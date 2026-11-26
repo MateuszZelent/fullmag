@@ -1536,6 +1536,7 @@ def _render_scene_document_bootstrap(
     handles: list[str] = []
     snapshot_handles: dict[str, str] = {}
     snapshot_handles_by_id: dict[str, str] = {}
+    mechanics_handles_by_id: dict[str, str] = {}
     for index, raw_object in enumerate(objects):
         if not isinstance(raw_object, Mapping):
             raise ValueError(f"SceneDocument geometry {index} must be an object.")
@@ -1557,13 +1558,13 @@ def _render_scene_document_bootstrap(
                     f"{auxiliary} = study.solid({shape}, "
                     f"name={_python_literal(name)}, object_id={_python_literal(object_id)}{key_arg})"
                 )
+                mechanics_handles_by_id[object_id] = auxiliary
             else:
                 lines.append(
                     f"{auxiliary} = study.geometry_object({shape}, "
                     f"name={_python_literal(name)}, type={_python_literal(role)}, "
                     f"object_id={_python_literal(object_id)}{key_arg})"
                 )
-            snapshot_handles_by_id[object_id] = auxiliary
             mesh = raw_object.get("mesh")
             if isinstance(mesh, Mapping):
                 lines.extend(_render_object_id_mesh_workflow(object_id, dict(mesh), source_root=Path.cwd()))
@@ -1579,6 +1580,7 @@ def _render_scene_document_bootstrap(
         handles.append(handle)
         snapshot_handles[name] = handle
         snapshot_handles_by_id[object_id] = handle
+        mechanics_handles_by_id[object_id] = handle
         material = raw_object.get("material")
         physics_stack = raw_object.get("physics_stack")
         explicit_dmi_kinds = (
@@ -1746,7 +1748,8 @@ def _render_scene_document_bootstrap(
             magnetoelastic_modules=builder.get("magnetoelastic_modules") or (),
             acoustic_drives=builder.get("acoustic_drives") or (),
             mechanical_bcs=builder.get("mechanical_bcs") or (),
-            vars_by_object_id=snapshot_handles_by_id,
+            vars_by_object_id=mechanics_handles_by_id,
+            magnet_vars_by_object_id=snapshot_handles_by_id,
         )
     )
 
@@ -15736,6 +15739,10 @@ def _validate_stage_compatibility(
 
 def _stage_signature(problem: Problem, *, ignore_uniform_field: bool = False) -> dict[str, object]:
     runtime_metadata = _normalize_mapping(problem.runtime_metadata)
+    elasticity_by_object = {
+        module.object_id: module.elasticity
+        for module in problem.elasticity_modules
+    }
     return {
         "name": problem.name,
         "runtime": problem.runtime.to_runtime_metadata(),
@@ -15766,7 +15773,10 @@ def _stage_signature(problem: Problem, *, ignore_uniform_field: bool = False) ->
         "current_modules": _stage_current_module_signatures(problem),
         "spin_torque_modules": [module.to_ir_module() for module in problem.spin_torques],
         "elasticity_modules": [module.to_ir() for module in problem.elasticity_modules],
-        "magnetoelastic_modules": [module.to_ir() for module in problem.magnetoelastic_modules],
+        "magnetoelastic_modules": [
+            module.to_ir(elasticity=elasticity_by_object.get(module.object_id))
+            for module in problem.magnetoelastic_modules
+        ],
         "acoustic_drives": [drive.to_ir() for drive in problem.acoustic_drives],
         "mechanical_bcs": [bc.to_ir() for bc in problem.mechanical_bcs],
         "excitation_analysis": problem.excitation_analysis.to_ir()
@@ -16081,12 +16091,10 @@ def _render_elasticity_expr(payload: Mapping[str, object]) -> str:
         f"rho={_py_float_roundtrip(float(payload['density_kg_m3']))}",
     ]
     if sym == "isotropic":
-        lam = float(stiffness["lambda_pa"])
-        mu = float(stiffness["mu_pa"])
-        e_val = (mu * (3.0 * lam + 2.0 * mu)) / (lam + mu)
-        nu_val = lam / (2.0 * (lam + mu))
-        parts.append(f"E={_py_float_roundtrip(e_val)}")
-        parts.append(f"nu={_py_float_roundtrip(nu_val)}")
+        # Emit exact Lame constants (C12=lambda_pa, C44=mu_pa) so IEEE-754
+        # (lambda_pa, mu_pa) round-trips bit-for-bit without (E, nu) drift.
+        parts.append(f"C12={_py_float_roundtrip(float(stiffness['lambda_pa']))}")
+        parts.append(f"C44={_py_float_roundtrip(float(stiffness['mu_pa']))}")
     elif sym == "cubic":
         for py_key, ir_key in (("C11", "c11_pa"), ("C12", "c12_pa"), ("C44", "c44_pa")):
             parts.append(f"{py_key}={_py_float_roundtrip(float(stiffness[ir_key]))}")
@@ -16199,14 +16207,21 @@ def _render_mechanics_payload_lines(
     acoustic_drives: Sequence[object],
     mechanical_bcs: Sequence[object],
     vars_by_object_id: Mapping[str, str],
+    magnet_vars_by_object_id: Mapping[str, str] | None = None,
 ) -> list[str]:
     lines: list[str] = []
+    allowed_mel_vars = (
+        magnet_vars_by_object_id if magnet_vars_by_object_id is not None else vars_by_object_id
+    )
     for raw_mod in elasticity_modules:
         mod = _normalize_mapping(raw_mod)
         oid = str(mod.get("object_id") or "")
         var = vars_by_object_id.get(oid)
         if var is None:
-            raise ValueError(f"elasticity module references unknown object_id {oid!r}")
+            raise ValueError(
+                f"elasticity module references unknown or non-mechanical object_id {oid!r} "
+                "(only magnet and solid handles support elasticity)"
+            )
         lines.append(f"{var}.elasticity = {_render_elasticity_expr(mod)}")
         abl = mod.get("absorbing_boundary")
         if isinstance(abl, Mapping):
@@ -16218,9 +16233,12 @@ def _render_mechanics_payload_lines(
     for raw_mel in magnetoelastic_modules:
         mel = _normalize_mapping(raw_mel)
         oid = str(mel.get("object_id") or "")
-        var = vars_by_object_id.get(oid)
+        var = allowed_mel_vars.get(oid)
         if var is None:
-            raise ValueError(f"magnetoelastic module references unknown object_id {oid!r}")
+            raise ValueError(
+                f"magnetoelastic module targets non-magnetic or unknown object_id {oid!r} "
+                "(only magnet handles support magnetoelastic coupling)"
+            )
         lines.append(f"{var}.magnetoelastic = {_render_magnetoelastic_expr(mel)}")
 
     for raw_bc in mechanical_bcs:
@@ -16297,7 +16315,12 @@ def _render_mechanics_payload_lines(
         kind = str(drive.get("kind") or "").strip().lower()
         oid = str(drive.get("object_id") or "")
         target_var = vars_by_object_id.get(oid)
-        target_arg = f"target={target_var}" if target_var is not None else f"object_id={_py_repr(oid)}"
+        if target_var is None:
+            raise ValueError(
+                f"acoustic drive {drive.get('drive_id')!r} targets unknown or non-mechanical "
+                f"object_id {oid!r} (only magnet and solid handles support acoustic drives)"
+            )
+        target_arg = f"target={target_var}"
         if kind == "idt_surface_traction":
             parts = [
                 f"drive_id={_py_repr(str(drive['drive_id']))}",
@@ -16397,20 +16420,29 @@ def _render_mechanics_modules_and_drives(
         raise ValueError("multidomain mechanics authoring requires the canonical study API surface")
 
     vars_by_object_id: dict[str, str] = {}
+    magnet_vars_by_object_id: dict[str, str] = {}
     geometries_override = overrides.get("geometries")
     if isinstance(geometries_override, list):
         for raw_geo in geometries_override:
             geo = _normalize_mapping(raw_geo)
+            role = str(geo.get("role") or "magnet").lower()
+            if role not in {"magnet", "solid"}:
+                continue
             name = str(geo.get("name", ""))
             oid = str(geo.get("object_id") or geo.get("id") or name)
             var_name = magnet_vars.get(name, _safe_identifier(name or "body"))
             vars_by_object_id[oid] = var_name
+            if role == "magnet":
+                magnet_vars_by_object_id[oid] = var_name
     else:
         for magnet in problem.magnets:
             oid = magnet.object_id if magnet.object_id is not None else magnet.name
             vars_by_object_id[oid] = magnet_vars[magnet.name]
+            magnet_vars_by_object_id[oid] = magnet_vars[magnet.name]
         for geometry in problem.auxiliary_geometries:
             gname = geometry.geometry_name
+            if problem.auxiliary_geometry_roles.get(gname) != "solid":
+                continue
             oid = problem.auxiliary_geometry_object_ids.get(gname, gname)
             vars_by_object_id[oid] = _safe_identifier(gname)
 
@@ -16420,6 +16452,7 @@ def _render_mechanics_modules_and_drives(
         acoustic_drives=acoustic_drives,  # type: ignore[arg-type]
         mechanical_bcs=mechanical_bcs,  # type: ignore[arg-type]
         vars_by_object_id=vars_by_object_id,
+        magnet_vars_by_object_id=magnet_vars_by_object_id,
     )
     return ["# Mechanics & Acoustic Drives", *body] if body else []
 

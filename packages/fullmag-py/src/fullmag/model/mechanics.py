@@ -670,10 +670,37 @@ class Elasticity:
                 raise ValueError(f"Elasticity(symmetry={sym!r}) requires {name}")
             return _require_finite_scalar(val, name)
 
+        provided = {
+            name
+            for name, val in (
+                ("C11", C11),
+                ("C12", C12),
+                ("C13", C13),
+                ("C14", C14),
+                ("C22", C22),
+                ("C23", C23),
+                ("C33", C33),
+                ("C44", C44),
+                ("C55", C55),
+                ("C66", C66),
+                ("E", E),
+                ("nu", nu),
+                ("voigt_21", voigt_21),
+            )
+            if val is not None
+        }
+
+        def _reject_unexpected(allowed: set[str], label: str | None = None) -> None:
+            extra = sorted(provided - allowed)
+            if extra:
+                ctx = label or f"Elasticity(symmetry={sym!r})"
+                raise ValueError(
+                    f"{ctx} does not accept incompatible elastic constant(s): {', '.join(extra)}"
+                )
+
         if sym == "isotropic":
             if E is not None or nu is not None:
-                if any(v is not None for v in (C11, C12, C13, C14, C22, C23, C33, C44, C55, C66, voigt_21)):
-                    raise ValueError("isotropic Elasticity accepts either (E, nu) or (C11, C12), not both")
+                _reject_unexpected({"E", "nu"}, "isotropic Elasticity with (E, nu)")
                 e_val = _require_positive_scalar(_req(E, "E"), "E")
                 nu_val = _req(nu, "nu")
                 if nu_val <= -1.0 or nu_val >= 0.5:
@@ -686,7 +713,8 @@ class Elasticity:
                 self.nu = nu_val
                 self.lambda_pa = lam
                 self.mu_pa = mu
-            elif C11 is not None and C12 is not None:
+            elif C11 is not None:
+                _reject_unexpected({"C11", "C12", "C44"}, "isotropic Elasticity with (C11, C12)")
                 c11 = _req(C11, "C11")
                 c12 = _req(C12, "C12")
                 lam = c12
@@ -700,8 +728,18 @@ class Elasticity:
                 if (lam + mu) != 0.0:
                     self.E = (mu * (3.0 * lam + 2.0 * mu)) / (lam + mu)
                     self.nu = lam / (2.0 * (lam + mu))
+            elif C12 is not None or C44 is not None:
+                _reject_unexpected({"C12", "C44"}, "isotropic Elasticity with Lame (C12, C44)")
+                lam = _req(C12, "C12")
+                mu = _req(C44, "C44")
+                self.lambda_pa = lam
+                self.mu_pa = mu
+                if (lam + mu) != 0.0:
+                    self.E = (mu * (3.0 * lam + 2.0 * mu)) / (lam + mu)
+                    self.nu = lam / (2.0 * (lam + mu))
             else:
-                raise ValueError("isotropic Elasticity requires (E, nu) or (C11, C12)")
+                _reject_unexpected(set(), "isotropic Elasticity")
+                raise ValueError("isotropic Elasticity requires (E, nu), (C11, C12), or (C12, C44)")
             c11 = self.lambda_pa + 2.0 * self.mu_pa  # type: ignore[operator]
             c12 = self.lambda_pa  # type: ignore[assignment]
             c44 = self.mu_pa  # type: ignore[assignment]
@@ -715,6 +753,7 @@ class Elasticity:
                 mat[i][i] = c44
 
         elif sym == "cubic":
+            _reject_unexpected({"C11", "C12", "C44"})
             c11 = _req(C11, "C11")
             c12 = _req(C12, "C12")
             c44 = _req(C44, "C44")
@@ -728,6 +767,7 @@ class Elasticity:
                 mat[i][i] = c44
 
         elif sym == "hexagonal":
+            _reject_unexpected({"C11", "C12", "C13", "C33", "C44"})
             c11 = _req(C11, "C11")
             c12 = _req(C12, "C12")
             c13 = _req(C13, "C13")
@@ -743,6 +783,7 @@ class Elasticity:
             mat[5][5] = c66
 
         elif sym == "trigonal_3m":
+            _reject_unexpected({"C11", "C12", "C13", "C14", "C33", "C44"})
             c11 = _req(C11, "C11")
             c12 = _req(C12, "C12")
             c13 = _req(C13, "C13")
@@ -770,6 +811,7 @@ class Elasticity:
             mat[5][5] = c66
 
         elif sym == "tetragonal_4mmm":
+            _reject_unexpected({"C11", "C12", "C13", "C33", "C44", "C66"})
             c11 = _req(C11, "C11")
             c12 = _req(C12, "C12")
             c13 = _req(C13, "C13")
@@ -785,6 +827,7 @@ class Elasticity:
             mat[5][5] = c66
 
         elif sym == "orthorhombic":
+            _reject_unexpected({"C11", "C12", "C13", "C22", "C23", "C33", "C44", "C55", "C66"})
             c11 = _req(C11, "C11")
             c12 = _req(C12, "C12")
             c13 = _req(C13, "C13")
@@ -808,6 +851,7 @@ class Elasticity:
             mat[5][5] = c66
 
         elif sym == "anisotropic":
+            _reject_unexpected({"voigt_21"})
             if voigt_21 is None:
                 raise ValueError("anisotropic Elasticity requires voigt_21 (21 upper-triangular entries)")
             mat = _matrix6_from_upper21(voigt_21, "voigt_21")
@@ -975,10 +1019,10 @@ class Elasticity:
             raise ValueError(f"unsupported stiffness symmetry {raw_sym!r}")
         kwargs: dict[str, object] = {"symmetry": sym, "rho": rho}
         if sym == "isotropic":
-            lam = float(stiffness["lambda_pa"])  # type: ignore[arg-type]
-            mu = float(stiffness["mu_pa"])  # type: ignore[arg-type]
-            kwargs["E"] = (mu * (3.0 * lam + 2.0 * mu)) / (lam + mu)
-            kwargs["nu"] = lam / (2.0 * (lam + mu))
+            # Pass exact Lame constants (C12=lambda_pa, C44=mu_pa) to preserve
+            # IEEE-754 bit identity without lossy (E, nu) conversions.
+            kwargs["C12"] = float(stiffness["lambda_pa"])  # type: ignore[arg-type]
+            kwargs["C44"] = float(stiffness["mu_pa"])  # type: ignore[arg-type]
         elif sym == "cubic":
             kwargs["C11"] = float(stiffness["c11_pa"])  # type: ignore[arg-type]
             kwargs["C12"] = float(stiffness["c12_pa"])  # type: ignore[arg-type]
@@ -1031,7 +1075,7 @@ class Elasticity:
 # ── Magnetoelastic coupling ───────────────────────────────
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class MagnetoelasticCoupling:
     """Magnetoelastic coupling attached to a ferromagnetic object (``Omega_FM``).
 

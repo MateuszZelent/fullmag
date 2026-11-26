@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import inspect
 import json
 import math
 from pathlib import Path
@@ -15,6 +17,7 @@ from fullmag.runtime.scene_document import (
 )
 from fullmag.runtime.scene_document_ir import scene_document_to_problem_ir
 from fullmag.runtime.script_builder import (
+    _stage_signature,
     export_builder_draft,
     render_loaded_problem_as_script,
     render_scene_document_as_script,
@@ -774,3 +777,319 @@ study.stages.add_frequency_response(
     assert len(lowered_ir["magnetoelastic_modules"]) == 1
     assert len(lowered_ir["acoustic_drives"]) == 2
     assert len(lowered_ir["mechanical_bcs"]) == 1
+
+
+def test_elasticity_rejects_incompatible_constants_per_symmetry() -> None:
+    spd_21 = [
+        200e9, 50e9, 40e9, 5e9, 0.0, 0.0,
+        210e9, 45e9, -5e9, 0.0, 0.0,
+        220e9, 0.0, 0.0, 0.0,
+        70e9, 0.0, 0.0,
+        75e9, 5e9,
+        80e9,
+    ]
+    # Isotropic rejects incompatible extras alongside (E, nu), (C11, C12), and (C12, C44)
+    with pytest.raises(ValueError):
+        fm.Elasticity(symmetry="isotropic", rho=7000.0, E=200e9, nu=0.3, C11=250e9)
+    with pytest.raises(ValueError):
+        fm.Elasticity(symmetry="isotropic", rho=7000.0, C11=260e9, C12=110e9, C13=50e9)
+    with pytest.raises(ValueError):
+        fm.Elasticity(symmetry="isotropic", rho=7000.0, C11=260e9, C12=110e9, voigt_21=spd_21)
+    with pytest.raises(ValueError):
+        fm.Elasticity(symmetry="isotropic", rho=7000.0, C12=110e9, C44=75e9, C13=50e9)
+
+    # Cubic rejects non-cubic constants
+    with pytest.raises(ValueError):
+        fm.Elasticity(symmetry="cubic", rho=5170.0, C11=269e9, C12=107.7e9, C44=76.4e9, C14=1e9)
+    with pytest.raises(ValueError):
+        fm.Elasticity(symmetry="cubic", rho=5170.0, C11=269e9, C12=107.7e9, C44=76.4e9, C66=76.4e9)
+    with pytest.raises(ValueError):
+        fm.Elasticity(symmetry="cubic", rho=5170.0, C11=269e9, C12=107.7e9, C44=76.4e9, E=200e9)
+
+    # Hexagonal rejects dependent/irrelevant constants (e.g. C66, C14)
+    with pytest.raises(ValueError):
+        fm.Elasticity(
+            symmetry="hexagonal", rho=8900.0, C11=307e9, C12=165e9, C13=103e9, C33=358e9, C44=75.5e9, C66=71e9
+        )
+    with pytest.raises(ValueError):
+        fm.Elasticity(
+            symmetry="hexagonal", rho=8900.0, C11=307e9, C12=165e9, C13=103e9, C33=358e9, C44=75.5e9, C14=5e9
+        )
+
+    # Trigonal 3m rejects dependent/irrelevant constants (e.g. C66, C55)
+    with pytest.raises(ValueError):
+        fm.Elasticity(
+            symmetry="trigonal_3m",
+            rho=4647.0,
+            C11=203e9,
+            C12=53e9,
+            C13=75e9,
+            C14=9e9,
+            C33=245e9,
+            C44=60e9,
+            C66=75e9,
+        )
+
+    # Tetragonal 4/mmm rejects C14, C22
+    with pytest.raises(ValueError):
+        fm.Elasticity(
+            symmetry="tetragonal_4mmm",
+            rho=7500.0,
+            C11=220e9,
+            C12=100e9,
+            C13=90e9,
+            C33=240e9,
+            C44=70e9,
+            C66=80e9,
+            C14=5e9,
+        )
+
+    # Orthorhombic rejects C14, E
+    with pytest.raises(ValueError):
+        fm.Elasticity(
+            symmetry="orthorhombic",
+            rho=6000.0,
+            C11=200e9,
+            C12=60e9,
+            C13=50e9,
+            C22=210e9,
+            C23=55e9,
+            C33=220e9,
+            C44=70e9,
+            C55=75e9,
+            C66=80e9,
+            C14=1e9,
+        )
+
+    # Anisotropic rejects scalar constants alongside voigt_21
+    with pytest.raises(ValueError):
+        fm.Elasticity(symmetry="anisotropic", rho=5500.0, voigt_21=spd_21, C11=200e9)
+    with pytest.raises(ValueError):
+        fm.Elasticity(symmetry="anisotropic", rho=5500.0, voigt_21=spd_21, E=200e9)
+
+
+def test_isotropic_elasticity_bit_exact_roundtrip_non_dyadic_and_near_incompressible(
+    tmp_path: Path,
+) -> None:
+    source_script = """import fullmag as fm
+
+study = fm.study("isotropic_bit_exact")
+study.engine("fem")
+study.mode("strict")
+
+sub_non_dyadic = study.solid(
+    fm.Box(1.0e-6, 1.0e-6, 500e-9).translate((0.0, 0.0, -250e-9)),
+    name="IsoNonDyadic",
+    object_id="iso-nondyadic-id",
+)
+sub_near_incomp = study.solid(
+    fm.Box(1.0e-6, 1.0e-6, 500e-9).translate((0.0, 0.0, -750e-9)),
+    name="IsoNearIncompressible",
+    object_id="iso-incomp-id",
+)
+film = study.geometry(
+    fm.Box(1.0e-6, 1.0e-6, 50e-9).translate((0.0, 0.0, 25e-9)),
+    name="Film",
+    object_id="film-id",
+)
+film.Ms = 800e3
+film.Aex = 13e-12
+film.alpha = 0.01
+film.m = fm.texture.uniform(1.0, 0.0, 0.0)
+
+# Non-dyadic (C11, C12) and near-incompressible (nu = 0.495) isotropic solids
+sub_non_dyadic.elasticity = fm.Elasticity(
+    symmetry="isotropic", rho=7123.0, C11=260.0e9, C12=110.0e9
+)
+sub_near_incomp.elasticity = fm.Elasticity(
+    symmetry="isotropic", rho=1200.0, E=200.0e9, nu=0.495
+)
+study.stages.add_relax(stage_id="relax_eq", tolA=1e-2, dt=1e-13, mechanics="quasistatic")
+"""
+    src_path = tmp_path / "iso_original.py"
+    src_path.write_text(source_script, encoding="utf-8")
+
+    loaded_1 = load_problem_from_script(src_path, lightweight_assets=True)
+    ir_original = _norm_ir_for_roundtrip(
+        loaded_1.stages[0].problem.to_ir(include_geometry_assets=False)
+    )
+
+    # Verify Elasticity.from_module_ir preserves exact IEEE-754 lambda_pa and mu_pa
+    for mod_ir in ir_original["elasticity_modules"]:
+        _, _, rebuilt_el = fm.Elasticity.from_module_ir(mod_ir)
+        assert rebuilt_el.stiffness_to_ir() == mod_ir["stiffness"]
+
+    # Full SceneDocument -> script_builder -> load_problem_from_script & exec() round-trip
+    scene = json.loads(json.dumps(build_scene_document_from_builder(export_builder_draft(loaded_1))))
+    rendered = render_scene_document_as_script(scene)
+
+    rt_path = tmp_path / "iso_roundtrip.py"
+    rt_path.write_text(rendered, encoding="utf-8")
+    loaded_2 = load_problem_from_script(rt_path, lightweight_assets=True)
+    ir_reloaded = _norm_ir_for_roundtrip(
+        loaded_2.stages[0].problem.to_ir(include_geometry_assets=False)
+    )
+    assert ir_reloaded == ir_original
+
+    fm.reset()
+    ns: dict[str, object] = {}
+    exec(compile(rendered, "<iso_roundtrip>", "exec"), ns)
+    exec_study = ns["study"]
+    assert isinstance(exec_study, fm.StudyBuilder)
+    ir_exec = _norm_ir_for_roundtrip(exec_study.to_ir(stage_index=0, include_geometry_assets=False))
+    assert ir_exec == ir_original
+
+
+def test_stage_signature_resolves_lazy_magnetoelastic_lambda() -> None:
+    box = fm.Box(100e-9, 100e-9, 10e-9, name="film_geom")
+    mat = fm.Material(name="film_mat", Ms=800e3, A=13e-12, alpha=0.01)
+    magnet = fm.Ferromagnet(
+        name="film",
+        geometry=box,
+        material=mat,
+        m0=fm.texture.uniform(1.0, 0.0, 0.0),
+        object_id="film-id",
+    )
+    elasticity_mod = fm.ObjectElasticityModule(
+        id="film-id:elasticity",
+        object_id="film-id",
+        elasticity=fm.Elasticity(symmetry="cubic", rho=5170.0, C11=250.0e9, C12=150.0e9, C44=80.0e9),
+    )
+    lazy_mel_mod = fm.ObjectMagnetoelasticModule(
+        id="film-id:magnetoelastic",
+        object_id="film-id",
+        coupling=fm.MagnetoelasticCoupling(kind="cubic", lambda_100=20.0e-6, lambda_111=10.0e-6),
+        resolved_law=None,
+    )
+    problem = fm.Problem(
+        name="lazy_stage_sig",
+        magnets=(magnet,),
+        energy=(fm.Exchange(),),
+        study=fm.TimeEvolution(dynamics=fm.LLG(), outputs=(), constraints=()),
+        elasticity_modules=(elasticity_mod,),
+        magnetoelastic_modules=(lazy_mel_mod,),
+    )
+    sig = _stage_signature(problem)
+    mel_sigs = sig["magnetoelastic_modules"]
+    assert len(mel_sigs) == 1
+    assert mel_sigs[0]["law"]["b1"] == pytest.approx(-3.0e6, rel=1e-12)
+    assert mel_sigs[0]["law"]["b2"] == pytest.approx(-2.4e6, rel=1e-12)
+
+
+def test_scene_document_script_keeps_auxiliaries_out_of_magnet_and_mechanics_handles(
+    tmp_path: Path,
+) -> None:
+    source_script = """import fullmag as fm
+
+study = fm.study("aux_handle_isolation")
+study.engine("fem")
+study.mode("strict")
+
+film = study.geometry(
+    fm.Box(200e-9, 200e-9, 20e-9).translate((0.0, 0.0, 10e-9)),
+    name="Film",
+    object_id="film-id",
+)
+film.Ms = 800e3
+film.Aex = 13e-12
+film.alpha = 0.01
+film.m = fm.texture.uniform(1.0, 0.0, 0.0)
+sub = study.solid(
+    fm.Box(200e-9, 200e-9, 100e-9).translate((0.0, 0.0, -50e-9)),
+    name="Substrate",
+    object_id="sub-id",
+)
+ant = study.antenna_object(
+    fm.Box(20e-9, 200e-9, 10e-9).translate((0.0, 0.0, 30e-9)),
+    name="Antenna",
+    object_id="ant-id",
+)
+study.stages.add_run(1.0e-9, stage_id="run_1")
+"""
+    path = tmp_path / "aux_iso.py"
+    path.write_text(source_script, encoding="utf-8")
+    loaded = load_problem_from_script(path, lightweight_assets=True)
+    base_scene = build_scene_document_from_builder(export_builder_draft(loaded))
+
+    # 1. Magnet-only stage guards must reject solid and antenna IDs
+    for bad_id in ("sub-id", "ant-id"):
+        scene_damp = copy.deepcopy(base_scene)
+        scene_damp["study"]["study_pipeline"]["nodes"][0]["payload"]["gilbert_damping_by_object"] = {
+            bad_id: 0.05
+        }
+        with pytest.raises(ValueError, match="unknown magnetic object"):
+            render_scene_document_as_script(scene_damp)
+
+        scene_mag = copy.deepcopy(base_scene)
+        scene_mag["study"]["study_pipeline"]["version"] = "study_pipeline.v2"
+        scene_mag["study"]["study_pipeline"]["nodes"][0]["payload"]["magnetization_assignments"] = {
+            "schema_version": "fullmag.magnetization-assignments.v1",
+            "assignments": [
+                {
+                    "object_id": bad_id,
+                    "region_id": None,
+                    "initializer": {"kind": "uniform", "direction": [1.0, 0.0, 0.0]},
+                }
+            ],
+        }
+        with pytest.raises(ValueError, match="unknown magnetization assignment object"):
+            render_scene_document_as_script(scene_mag)
+
+    # 2. Non-mechanical antenna auxiliary must be rejected by elasticity, magnetoelastic, and acoustic_drives
+    scene_ant_el = copy.deepcopy(base_scene)
+    scene_ant_el["elasticity_modules"] = [
+        {
+            "id": "ant-id:elasticity",
+            "object_id": "ant-id",
+            "density_kg_m3": 8900.0,
+            "stiffness": {"symmetry": "isotropic", "lambda_pa": 1.0e11, "mu_pa": 5.0e10},
+            "damping": {"kind": "none"},
+            "thermal_bath_enabled": False,
+        }
+    ]
+    with pytest.raises(ValueError, match="ant-id"):
+        render_scene_document_as_script(scene_ant_el)
+
+    scene_ant_drive = copy.deepcopy(base_scene)
+    scene_ant_drive["acoustic_drives"] = [
+        {
+            "kind": "picosecond_laser_strain",
+            "drive_id": "bad-drive",
+            "object_id": "ant-id",
+            "surface": "z+",
+            "sigma_peak_pa": 1.0e8,
+            "absorption_depth_m": 15e-9,
+            "spot_radius_m": None,
+            "t0_s": 1e-12,
+            "tau_rise_s": 0.2e-12,
+            "tau_cool_s": 20e-12,
+        }
+    ]
+    with pytest.raises(ValueError, match="ant-id"):
+        render_scene_document_as_script(scene_ant_drive)
+
+    # 3. Solid and antenna must both be rejected by magnetoelastic_modules
+    for non_mag_id in ("sub-id", "ant-id"):
+        scene_mel = copy.deepcopy(base_scene)
+        scene_mel["magnetoelastic_modules"] = [
+            {
+                "id": f"{non_mag_id}:mel",
+                "object_id": non_mag_id,
+                "law": {"kind": "cubic", "name": "bad", "b1": 1e5, "b2": 1e5},
+                "include_lattice_rotation": True,
+                "include_shape_rotation": False,
+                "include_barnett_gyromagnetic": False,
+                "anisotropy_reference": "stress_free",
+            }
+        ]
+        with pytest.raises(ValueError, match=non_mag_id):
+            render_scene_document_as_script(scene_mel)
+
+
+def test_magnetoelastic_coupling_requires_keyword_only_arguments() -> None:
+    sig = inspect.signature(fm.MagnetoelasticCoupling)
+    assert all(
+        param.kind is inspect.Parameter.KEYWORD_ONLY for param in sig.parameters.values()
+    )
+    with pytest.raises(TypeError):
+        fm.MagnetoelasticCoupling("cubic")  # type: ignore[misc]
