@@ -601,6 +601,42 @@ pub(crate) fn initial_step_update(
                 magnetization_carrier: None,
             }
         }
+        BackendPlanIR::FdmEigen(fdm) => fullmag_runner::StepUpdate {
+            coupled_checkpoint: None,
+            stats,
+            grid: fdm.base_fdm.grid.cells,
+            fem_mesh_generation_id: None,
+            magnetization: Some(flatten_magnetization(&fdm.base_fdm.initial_magnetization)),
+            preview_field: None,
+            cached_preview_fields: None,
+            hysteresis_field_m_t: None,
+            hysteresis_point_index: None,
+            hysteresis_settle_step_index: None,
+            hysteresis_settle_step_kind: None,
+            hysteresis_settle_step_method: None,
+            scalar_row_due: false,
+            terminal_field_snapshot: false,
+            finished: false,
+            magnetization_carrier: None,
+        },
+        BackendPlanIR::FdmFrequencyResponse(fdm) => fullmag_runner::StepUpdate {
+            coupled_checkpoint: None,
+            stats,
+            grid: fdm.base_fdm.grid.cells,
+            fem_mesh_generation_id: None,
+            magnetization: Some(flatten_magnetization(&fdm.base_fdm.initial_magnetization)),
+            preview_field: None,
+            cached_preview_fields: None,
+            hysteresis_field_m_t: None,
+            hysteresis_point_index: None,
+            hysteresis_settle_step_index: None,
+            hysteresis_settle_step_kind: None,
+            hysteresis_settle_step_method: None,
+            scalar_row_due: false,
+            terminal_field_snapshot: false,
+            finished: false,
+            magnetization_carrier: None,
+        },
     }
 }
 
@@ -792,6 +828,42 @@ pub(crate) fn final_stage_step_update(
             finished,
             magnetization_carrier: None,
         },
+        BackendPlanIR::FdmEigen(fdm) => fullmag_runner::StepUpdate {
+            coupled_checkpoint: None,
+            stats,
+            grid: fdm.base_fdm.grid.cells,
+            fem_mesh_generation_id: None,
+            magnetization: Some(flatten_magnetization(final_magnetization)),
+            preview_field: None,
+            cached_preview_fields: None,
+            hysteresis_field_m_t: None,
+            hysteresis_point_index: None,
+            hysteresis_settle_step_index: None,
+            hysteresis_settle_step_kind: None,
+            hysteresis_settle_step_method: None,
+            scalar_row_due: true,
+            terminal_field_snapshot: false,
+            finished,
+            magnetization_carrier: None,
+        },
+        BackendPlanIR::FdmFrequencyResponse(fdm) => fullmag_runner::StepUpdate {
+            coupled_checkpoint: None,
+            stats,
+            grid: fdm.base_fdm.grid.cells,
+            fem_mesh_generation_id: None,
+            magnetization: Some(flatten_magnetization(final_magnetization)),
+            preview_field: None,
+            cached_preview_fields: None,
+            hysteresis_field_m_t: None,
+            hysteresis_point_index: None,
+            hysteresis_settle_step_index: None,
+            hysteresis_settle_step_kind: None,
+            hysteresis_settle_step_method: None,
+            scalar_row_due: true,
+            terminal_field_snapshot: false,
+            finished,
+            magnetization_carrier: None,
+        },
     })
 }
 
@@ -909,6 +981,42 @@ pub(crate) fn snapshot_step_update_from_stats(
             finished,
             magnetization_carrier: None,
         },
+        BackendPlanIR::FdmEigen(fdm) => fullmag_runner::StepUpdate {
+            coupled_checkpoint: None,
+            stats,
+            grid: fdm.base_fdm.grid.cells,
+            fem_mesh_generation_id: None,
+            magnetization: Some(flatten_magnetization(magnetization)),
+            preview_field: None,
+            cached_preview_fields: None,
+            hysteresis_field_m_t: None,
+            hysteresis_point_index: None,
+            hysteresis_settle_step_index: None,
+            hysteresis_settle_step_kind: None,
+            hysteresis_settle_step_method: None,
+            scalar_row_due: true,
+            terminal_field_snapshot: false,
+            finished,
+            magnetization_carrier: None,
+        },
+        BackendPlanIR::FdmFrequencyResponse(fdm) => fullmag_runner::StepUpdate {
+            coupled_checkpoint: None,
+            stats,
+            grid: fdm.base_fdm.grid.cells,
+            fem_mesh_generation_id: None,
+            magnetization: Some(flatten_magnetization(magnetization)),
+            preview_field: None,
+            cached_preview_fields: None,
+            hysteresis_field_m_t: None,
+            hysteresis_point_index: None,
+            hysteresis_settle_step_index: None,
+            hysteresis_settle_step_kind: None,
+            hysteresis_settle_step_method: None,
+            scalar_row_due: true,
+            terminal_field_snapshot: false,
+            finished,
+            magnetization_carrier: None,
+        },
     }
 }
 
@@ -991,6 +1099,8 @@ pub(crate) fn validate_imported_magnetization(
         BackendPlanIR::Fem(fem) => fem.mesh.nodes.len(),
         BackendPlanIR::FemEigen(fem) => fem.mesh.nodes.len(),
         BackendPlanIR::FemFrequencyResponse(fem) => fem.mesh.nodes.len(),
+        BackendPlanIR::FdmEigen(fdm) => fdm.base_fdm.initial_magnetization.len(),
+        BackendPlanIR::FdmFrequencyResponse(fdm) => fdm.base_fdm.initial_magnetization.len(),
     };
     if magnetization.len() != expected_vectors {
         bail!(
@@ -1155,7 +1265,9 @@ fn planned_fem_mesh_node_count(problem: &ProblemIR) -> Result<Option<usize>> {
         BackendPlanIR::FemFrequencyResponse(fem) => Some(fem.mesh.nodes.len()),
         BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::Fdm(_)
-        | BackendPlanIR::FdmMultilayer(_) => None,
+        | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_) => None,
     })
 }
 
@@ -1232,6 +1344,12 @@ pub(crate) fn continuation_source_from_backend_plan(
         BackendPlanIR::Fem(plan) => ContinuationSource::Fem(plan.mesh.clone()),
         BackendPlanIR::FemEigen(plan) => ContinuationSource::Fem(plan.mesh.clone()),
         BackendPlanIR::FemFrequencyResponse(plan) => ContinuationSource::Fem(plan.mesh.clone()),
+        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
+            ContinuationSource::Unsupported(
+                "UnsupportedCapability(\"fdm_coupled_spectral_pending_task14\"): coupled FDM spectral continuation is pending Task 14"
+                    .to_string(),
+            )
+        }
     }
 }
 
@@ -1298,6 +1416,9 @@ pub(crate) fn resample_continuation_if_cross_backend(
     match (source, &next_plan.backend_plan) {
         (_, BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)) => bail!("retained-current H-only inspection cannot receive magnetic continuation state"),
         (_, BackendPlanIR::AntennaFieldOnly(_)) => bail!("field_only cannot receive magnetic continuation state"),
+        (_, BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_)) => {
+            bail!("UnsupportedCapability(\"fdm_coupled_spectral_pending_task14\"): coupled FDM spectral execution is pending Task 14")
+        }
         (ContinuationSource::Fdm(_), BackendPlanIR::Fem(_))
         | (ContinuationSource::Fdm(_), BackendPlanIR::FemEigen(_))
         | (ContinuationSource::Fdm(_), BackendPlanIR::FemFrequencyResponse(_)) => {
@@ -2762,6 +2883,10 @@ mod tests {
             demag_solver_policy: None,
             periodic_constraint_sets: Vec::new(),
             equilibrium_provenance: None,
+            include_mechanics: false,
+            mechanical_plan: None,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         }
     }
 

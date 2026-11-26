@@ -6,11 +6,12 @@ use fullmag_fdm_demag::{
 use fullmag_ir::{
     AxisBoundary, BackendPlanIR, BackendTarget, CommonPlanMeta, ConstraintActivationIR,
     DiscretizationHintsIR, EnergyTermIR, ExchangeBoundaryCondition, ExchangeCouplingModeIR,
-    ExecutionPlanIR, ExecutionPrecision, FdmDemagPeriodicityIR, FdmFftPlanIR, FdmGridCertificateIR, FdmLayerPlanIR,
-    FdmMaterialIR, FdmMultilayerPlanIR, FdmMultilayerSummaryIR, FdmPlanIR, FdmPrecisionPolicyIR,
+    ExecutionPlanIR, ExecutionPrecision, FdmDemagPeriodicityIR, FdmEigenPlanIR, FdmFftPlanIR,
+    FdmFrequencyResponsePlanIR, FdmGridCertificateIR, FdmLayerPlanIR, FdmMaterialIR,
+    FdmMultilayerPlanIR, FdmMultilayerSummaryIR, FdmPlanIR, FdmPrecisionPolicyIR,
     FrozenReferencePolicyIR, GeometryEntryIR, GridDimensions, InitialMagnetizationIR,
     IntegratorChoice, OutputPlanIR, ProblemIR, ProvenancePlanIR, RegionFrameIR, RegionShapeIR,
-    RelaxationAlgorithmIR, SeedPolicy, SelectionMembershipPolicyIR, ThermalSeedConfig,
+    RelaxationAlgorithmIR, SeedPolicy, SelectionMembershipPolicyIR, StudyIR, ThermalSeedConfig,
     TimeDependenceIR, IR_VERSION,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,7 +52,8 @@ use crate::util::{
 };
 
 use crate::validate::{
-    planned_study_controls, validate_executable_outputs, validate_grid_asset_cell_size,
+    planned_study_controls, validate_eigen_outputs, validate_executable_outputs,
+    validate_frequency_response_outputs, validate_grid_asset_cell_size,
 };
 use crate::{BoundaryMembership, GeometryPredicate};
 
@@ -2533,6 +2535,7 @@ pub(crate) fn plan_fdm(
     let mut has_bulk_dmi = material_bulk_dmi.is_some();
     let mut has_rotated_interfacial_dmi = false;
     let mut has_nonzero_rotated_interfacial_dmi = false;
+    let mut has_magnetoelastic = false;
     let mut external_field = None;
     let mut has_thermal_noise = false;
     let mut thermal_temperature = problem.temperature;
@@ -2626,11 +2629,8 @@ pub(crate) fn plan_fdm(
                     seed: *seed,
                 });
             }
-            other => {
-                errors.push(format!(
-                    "energy term '{:?}' is semantic-only in the current FDM executable path",
-                    other
-                ));
+            EnergyTermIR::Magnetoelastic { .. } => {
+                has_magnetoelastic = true;
             }
         }
     }
@@ -2674,11 +2674,13 @@ pub(crate) fn plan_fdm(
             correction = boundary_correction.unwrap_or("?"),
         ));
     }
+    let has_any_mechanics = has_magnetoelastic || crate::mechanics::problem_has_v2_mechanics(problem);
     if !(enable_exchange
         || enable_demag
         || external_field.is_some()
         || has_static_field_map
         || has_rotated_interfacial_dmi
+        || has_any_mechanics
         || has_referenced_material_anisotropy(problem))
     {
         errors.push(
@@ -2823,7 +2825,8 @@ pub(crate) fn plan_fdm(
         has_rotated_interfacial_dmi,
         has_rotated_interfacial_dmi,
         false,
-        false,
+        has_any_mechanics,
+        crate::mechanics::problem_has_bidirectional_mechanics(problem),
         problem
             .energy_terms
             .iter()
@@ -3615,6 +3618,37 @@ pub(crate) fn plan_fdm(
         });
     }
 
+    let mechanics_lowering = crate::mechanics::lower_fdm_mechanics(
+        problem,
+        native_origin,
+        grid_cells,
+        cell_size,
+        fixed_timestep,
+        false,
+    )?;
+    let magnet_delta_kc1 = magnet
+        .object_id
+        .as_deref()
+        .and_then(|oid| mechanics_lowering.delta_kc1_by_object.get(oid).copied())
+        .or_else(|| {
+            mechanics_lowering
+                .delta_kc1_by_object
+                .get(magnet.name.as_str())
+                .copied()
+        })
+        .or_else(|| {
+            mechanics_lowering
+                .delta_kc1_by_object
+                .get(geometry_name)
+                .copied()
+        })
+        .unwrap_or(0.0);
+    let resolved_cubic_kc1 = if magnet_delta_kc1 != 0.0 {
+        Some(material.cubic_anisotropy_kc1.unwrap_or(0.0) + magnet_delta_kc1)
+    } else {
+        material.cubic_anisotropy_kc1
+    };
+
     let mut fdm_plan = FdmPlanIR {
         origin_m: native_origin,
         grid: GridDimensions { cells: grid_cells },
@@ -3637,7 +3671,7 @@ pub(crate) fn plan_fdm(
             uniaxial_anisotropy_ku1: material.uniaxial_anisotropy,
             uniaxial_anisotropy_ku2: material.uniaxial_anisotropy_k2,
             anisotropy_axis: material.anisotropy_axis,
-            cubic_anisotropy_kc1: material.cubic_anisotropy_kc1,
+            cubic_anisotropy_kc1: resolved_cubic_kc1,
             cubic_anisotropy_kc2: material.cubic_anisotropy_kc2,
             cubic_anisotropy_kc3: material.cubic_anisotropy_kc3,
             cubic_anisotropy_axis1: material.cubic_anisotropy_axis1,
@@ -3724,9 +3758,10 @@ pub(crate) fn plan_fdm(
         bulk_dmi: None,
         dind_field: None,
         dbulk_field: None,
-        mel_b1: None,
-        mel_b2: None,
-        mel_uniform_strain: None,
+        mel_b1: mechanics_lowering.legacy_mel_b1,
+        mel_b2: mechanics_lowering.legacy_mel_b2,
+        mel_uniform_strain: mechanics_lowering.legacy_mel_uniform_strain,
+        elastodynamics: mechanics_lowering.elastodynamics,
         sot_current_density: sot.current_density,
         sot_xi_dl: sot.xi_dl,
         sot_xi_fl: sot.xi_fl,
@@ -4613,7 +4648,8 @@ pub(crate) fn plan_fdm_multilayer(
                 .to_string(),
         );
     }
-    if problem.temperature.unwrap_or(0.0) > 0.0 {
+    let has_elastic_thermal_bath = crate::mechanics::problem_has_elastic_thermal_bath(problem);
+    if problem.temperature.unwrap_or(0.0) > 0.0 && !has_elastic_thermal_bath {
         errors.push(
             "thermal_noise is not executable in the current public multilayer FDM path; staged CPU/GPU multilayer RHS coverage is not implemented yet"
                 .to_string(),
@@ -4649,6 +4685,7 @@ pub(crate) fn plan_fdm_multilayer(
     let mut rotated_interfacial_dmi = None;
     let mut rotated_dmi_object_ids: Option<&[String]> = None;
     let mut bulk_dmi = None;
+    let mut has_magnetoelastic = false;
     for term in &problem.energy_terms {
         match term {
             fullmag_ir::EnergyTermIR::Exchange => {
@@ -4711,6 +4748,10 @@ pub(crate) fn plan_fdm_multilayer(
                         .to_string(),
                 );
             }
+            fullmag_ir::EnergyTermIR::Magnetoelastic { .. } => {
+                has_magnetoelastic = true;
+            }
+            fullmag_ir::EnergyTermIR::ThermalNoise { .. } if has_elastic_thermal_bath => {}
             other => {
                 errors.push(format!(
                     "energy term '{:?}' is semantic-only in the current public multilayer FDM path",
@@ -4781,10 +4822,13 @@ pub(crate) fn plan_fdm_multilayer(
             );
         }
     }
+    let has_any_mechanics =
+        has_magnetoelastic || crate::mechanics::problem_has_v2_mechanics(problem);
     if !(enable_exchange
         || enable_demag
         || external_field.is_some()
         || rotated_interfacial_dmi.is_some()
+        || has_any_mechanics
         || has_referenced_material_anisotropy(problem))
     {
         errors.push(
@@ -4808,8 +4852,9 @@ pub(crate) fn plan_fdm_multilayer(
         rotated_interfacial_dmi.is_some(),
         rotated_interfacial_dmi.is_some(),
         false,
-        false,
-        false,
+        has_any_mechanics,
+        crate::mechanics::problem_has_bidirectional_mechanics(problem),
+        has_elastic_thermal_bath,
         false,
         !problem.field_drives.is_empty(),
         // Keep transport output declarations legal across stages whose
@@ -5643,6 +5688,33 @@ pub(crate) fn plan_fdm_multilayer(
     let frozen_spins =
         resolve_fdm_multilayer_frozen_spins(problem, &layers, &grid_certificate.grid_fingerprint)?;
 
+    let mut layers = layers;
+    let mechanics_lowering = crate::mechanics::lower_fdm_mechanics(
+        problem,
+        common_origin,
+        common_cells,
+        convolution_cell_size,
+        fixed_timestep,
+        false,
+    )?;
+    for layer in &mut layers {
+        let delta_kc1 = mechanics_lowering
+            .delta_kc1_by_object
+            .get(layer.object_id.as_str())
+            .copied()
+            .or_else(|| {
+                mechanics_lowering
+                    .delta_kc1_by_object
+                    .get(layer.magnet_name.as_str())
+                    .copied()
+            })
+            .unwrap_or(0.0);
+        if delta_kc1 != 0.0 {
+            layer.material.cubic_anisotropy_kc1 =
+                Some(layer.material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+        }
+    }
+
     let plan = FdmMultilayerPlanIR {
         mode: selected_mode.clone(),
         common_cells,
@@ -5668,6 +5740,7 @@ pub(crate) fn plan_fdm_multilayer(
         fixed_timestep,
         field_refresh,
         relaxation,
+        elastodynamics: mechanics_lowering.elastodynamics,
         planner_summary: FdmMultilayerSummaryIR {
             requested_strategy: requested_strategy.to_string(),
             selected_strategy: "multilayer_convolution".to_string(),
@@ -5771,6 +5844,249 @@ pub(crate) fn plan_fdm_multilayer(
                     resolved_integrator: integrator,
                 }
             }),
+            fem_eigen_execution_resolution: None,
+            physics_graph: None,
+        },
+    })
+}
+
+fn build_base_fdm_for_coupled_spectral(
+    problem: &ProblemIR,
+    dynamics: &fullmag_ir::DynamicsIR,
+    resolved_backend: BackendTarget,
+) -> Result<(FdmPlanIR, Vec<fullmag_ir::MaterialFieldPlan>, fullmag_ir::FdmElastodynamicsPlanIR), PlanError> {
+    if !crate::mechanics::problem_has_v2_mechanics(problem) {
+        return Err(PlanError {
+            reasons: vec![
+                "fdm_coupled_spectral_requires_elasticity_modules: coupled FDM eigenmodes / frequency_response requires elasticity_modules"
+                    .to_string(),
+            ],
+        });
+    }
+    let mut proxy = problem.clone();
+    let mut proxy_dynamics = dynamics.clone();
+    let fullmag_ir::DynamicsIR::Llg {
+        ref mut fixed_timestep,
+        ref mut adaptive_timestep,
+        ref mut mechanics,
+        ..
+    } = proxy_dynamics;
+    if fixed_timestep.is_none() {
+        *fixed_timestep = Some(1e-13);
+    }
+    *adaptive_timestep = None;
+    *mechanics = None;
+    proxy.study = StudyIR::TimeEvolution {
+        dynamics: proxy_dynamics,
+        sampling: fullmag_ir::SamplingIR {
+            table_autosave: None,
+            stage_autosave: None,
+            outputs: vec![fullmag_ir::OutputIR::Field {
+                name: "m".to_string(),
+                every_seconds: 1e-12,
+            }],
+        },
+        mechanics: None,
+    };
+    proxy.elasticity_modules.clear();
+    proxy.magnetoelastic_modules.clear();
+    proxy.acoustic_drives.clear();
+    proxy.physics_graph = None;
+
+    let base_exec = plan_fdm(&proxy, resolved_backend)?;
+    let BackendPlanIR::Fdm(mut base_fdm) = base_exec.backend_plan else {
+        return Err(PlanError {
+            reasons: vec![
+                "fdm_coupled_spectral_base_plan_error: coupled FDM spectral studies currently require single-grid FDM base lowering"
+                    .to_string(),
+            ],
+        });
+    };
+    let mechanics_lowering = crate::mechanics::lower_fdm_mechanics(
+        problem,
+        base_fdm.origin_m,
+        base_fdm.grid.cells,
+        base_fdm.cell_size,
+        base_fdm.fixed_timestep,
+        true,
+    )?;
+    if let Some(magnet) = problem.magnets.first() {
+        let delta_kc1 = magnet
+            .object_id
+            .as_deref()
+            .and_then(|oid| mechanics_lowering.delta_kc1_by_object.get(oid).copied())
+            .or_else(|| {
+                mechanics_lowering
+                    .delta_kc1_by_object
+                    .get(magnet.name.as_str())
+                    .copied()
+            })
+            .unwrap_or(0.0);
+        if delta_kc1 != 0.0 {
+            base_fdm.material.cubic_anisotropy_kc1 =
+                Some(base_fdm.material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+        }
+    }
+    let Some(elastodynamics) = mechanics_lowering.elastodynamics else {
+        return Err(PlanError {
+            reasons: vec![
+                "fdm_coupled_spectral_missing_elastodynamics: failed to lower FdmElastodynamicsPlanIR"
+                    .to_string(),
+            ],
+        });
+    };
+    Ok((base_fdm, base_exec.common.material_field_plans, elastodynamics))
+}
+
+pub(crate) fn plan_fdm_eigen(
+    problem: &ProblemIR,
+    resolved_backend: BackendTarget,
+) -> Result<ExecutionPlanIR, PlanError> {
+    let StudyIR::Eigenmodes {
+        dynamics,
+        operator,
+        count,
+        target,
+        equilibrium,
+        k_sampling,
+        normalization,
+        damping_policy,
+        spin_wave_bc,
+        equilibrium_mechanics,
+        mechanical_damping_policy,
+        sampling,
+        ..
+    } = &problem.study
+    else {
+        unreachable!("plan_fdm_eigen is only called for StudyIR::Eigenmodes");
+    };
+
+    crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
+    let certified_eq = crate::mechanics::validate_certified_equilibrium_mechanical_state(
+        equilibrium_mechanics.as_ref(),
+        problem.equilibrium_mechanical_state.as_ref(),
+        true,
+    )?
+    .expect("required certified equilibrium mechanical state");
+
+    let mut errors = Vec::new();
+    validate_eigen_outputs(&sampling.outputs, k_sampling.as_ref(), false, &mut errors);
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+
+    let (base_fdm, material_field_plans, elastodynamics) =
+        build_base_fdm_for_coupled_spectral(problem, dynamics, resolved_backend)?;
+
+    Ok(ExecutionPlanIR {
+        common: CommonPlanMeta {
+            ir_version: IR_VERSION.to_string(),
+            requested_backend: problem.backend_policy.requested_backend,
+            resolved_backend,
+            execution_mode: problem.validation_profile.execution_mode,
+            material_field_plans,
+        },
+        backend_plan: BackendPlanIR::FdmEigen(FdmEigenPlanIR {
+            base_fdm,
+            elastodynamics,
+            operator: operator.clone(),
+            count: *count,
+            target: target.clone(),
+            equilibrium: equilibrium.clone(),
+            equilibrium_mechanics: certified_eq,
+            k_sampling: k_sampling.clone(),
+            normalization: *normalization,
+            damping_policy: *damping_policy,
+            mechanical_damping_policy: *mechanical_damping_policy,
+            spin_wave_bc: spin_wave_bc.clone(),
+        }),
+        output_plan: OutputPlanIR {
+            outputs: crate::sampling::runtime_outputs(problem),
+        },
+        provenance: ProvenancePlanIR {
+            notes: vec![
+                "FDM coupled magnon-phonon eigenmodes plan (runtime execution pending Task 14)"
+                    .to_string(),
+            ],
+            integrator_resolution: None,
+            fem_eigen_execution_resolution: None,
+            physics_graph: None,
+        },
+    })
+}
+
+pub(crate) fn plan_fdm_frequency_response(
+    problem: &ProblemIR,
+    resolved_backend: BackendTarget,
+) -> Result<ExecutionPlanIR, PlanError> {
+    let StudyIR::FrequencyResponse {
+        dynamics,
+        operator,
+        equilibrium,
+        k_sampling,
+        normalization,
+        damping_policy,
+        spin_wave_bc,
+        excitation,
+        frequencies_hz,
+        solver_policy,
+        equilibrium_mechanics,
+        mechanical_damping_policy,
+        sampling,
+        ..
+    } = &problem.study
+    else {
+        unreachable!("plan_fdm_frequency_response is only called for StudyIR::FrequencyResponse");
+    };
+
+    crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
+    let certified_eq = crate::mechanics::validate_certified_equilibrium_mechanical_state(
+        equilibrium_mechanics.as_ref(),
+        problem.equilibrium_mechanical_state.as_ref(),
+        false,
+    )?;
+
+    let mut errors = Vec::new();
+    validate_frequency_response_outputs(&sampling.outputs, &mut errors);
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+
+    let (base_fdm, material_field_plans, elastodynamics) =
+        build_base_fdm_for_coupled_spectral(problem, dynamics, resolved_backend)?;
+
+    Ok(ExecutionPlanIR {
+        common: CommonPlanMeta {
+            ir_version: IR_VERSION.to_string(),
+            requested_backend: problem.backend_policy.requested_backend,
+            resolved_backend,
+            execution_mode: problem.validation_profile.execution_mode,
+            material_field_plans,
+        },
+        backend_plan: BackendPlanIR::FdmFrequencyResponse(FdmFrequencyResponsePlanIR {
+            base_fdm,
+            elastodynamics,
+            operator: operator.clone(),
+            equilibrium: equilibrium.clone(),
+            equilibrium_mechanics: certified_eq,
+            k_sampling: k_sampling.clone(),
+            normalization: *normalization,
+            damping_policy: *damping_policy,
+            mechanical_damping_policy: *mechanical_damping_policy,
+            spin_wave_bc: spin_wave_bc.clone(),
+            excitation: excitation.clone(),
+            frequencies_hz: frequencies_hz.clone(),
+            solver_policy: solver_policy.clone(),
+        }),
+        output_plan: OutputPlanIR {
+            outputs: crate::sampling::runtime_outputs(problem),
+        },
+        provenance: ProvenancePlanIR {
+            notes: vec![
+                "FDM coupled magnon-phonon frequency-response plan (runtime execution pending Task 14)"
+                    .to_string(),
+            ],
+            integrator_resolution: None,
             fem_eigen_execution_resolution: None,
             physics_graph: None,
         },

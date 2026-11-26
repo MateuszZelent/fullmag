@@ -3495,7 +3495,10 @@ fn fem_mesh_payload_from_backend_plan(
         BackendPlanIR::Fem(fem) => Some(fullmag_runner::FemMeshPayload::from(fem)),
         BackendPlanIR::FemEigen(fem) => Some(fullmag_runner::FemMeshPayload::from(fem)),
         BackendPlanIR::FemFrequencyResponse(fem) => Some(fullmag_runner::FemMeshPayload::from(fem)),
-        BackendPlanIR::Fdm(_) | BackendPlanIR::FdmMultilayer(_)
+        BackendPlanIR::Fdm(_)
+        | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => None,
     }
 }
@@ -3786,7 +3789,10 @@ fn adaptive_remesh_backend_legality_reason(backend_plan: &BackendPlanIR) -> Opti
         BackendPlanIR::Fem(plan) => Some(plan.domain_mesh_mode),
         BackendPlanIR::FemEigen(plan) => Some(plan.domain_mesh_mode),
         BackendPlanIR::FemFrequencyResponse(plan) => Some(plan.domain_mesh_mode),
-        BackendPlanIR::Fdm(_) | BackendPlanIR::FdmMultilayer(_)
+        BackendPlanIR::Fdm(_)
+        | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => None,
     };
     matches!(
@@ -4180,7 +4186,11 @@ pub(super) fn prepare_solved_antenna_drive_activation(
         BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => {
             bail!("retained-current H-only inspection is not a qualified solved LLG drive basis")
         }
-        BackendPlanIR::AntennaFieldOnly(_) | BackendPlanIR::FemEigen(_) | BackendPlanIR::FemFrequencyResponse(_) => {
+        BackendPlanIR::AntennaFieldOnly(_)
+        | BackendPlanIR::FemEigen(_)
+        | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_) => {
             bail!("solved antenna drives are supported only by the FEM time-evolution LLG lane")
         }
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
@@ -4288,6 +4298,8 @@ pub(super) fn attach_solved_antenna_drive_bases(
         | BackendPlanIR::AntennaFieldOnly(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::FemEigen(_)
         | BackendPlanIR::FemFrequencyResponse(_) => unreachable!(
             "backend lane was validated before antenna solution assets were materialized"
@@ -7644,6 +7656,8 @@ fn backend_plan_family(backend_plan: &BackendPlanIR) -> &'static str {
         BackendPlanIR::AntennaExternalLeadInspection(_) => "antenna_external_lead_inspection",
         BackendPlanIR::Fdm(_) => "fdm",
         BackendPlanIR::FdmMultilayer(_) => "fdm_multilayer",
+        BackendPlanIR::FdmEigen(_) => "fdm_eigen",
+        BackendPlanIR::FdmFrequencyResponse(_) => "fdm_frequency_response",
         BackendPlanIR::Fem(_) => "fem",
         BackendPlanIR::FemEigen(_) => "fem_eigen",
         BackendPlanIR::FemFrequencyResponse(_) => "fem_frequency_response",
@@ -8019,6 +8033,8 @@ fn current_stage_magnetization_vectors(
         BackendPlanIR::Fem(fem) => fem.initial_magnetization.clone(),
         BackendPlanIR::FemEigen(fem) => fem.equilibrium_magnetization.clone(),
         BackendPlanIR::FemFrequencyResponse(fem) => fem.equilibrium_magnetization.clone(),
+        BackendPlanIR::FdmEigen(fdm) => fdm.base_fdm.initial_magnetization.clone(),
+        BackendPlanIR::FdmFrequencyResponse(fdm) => fdm.base_fdm.initial_magnetization.clone(),
     }
 }
 
@@ -12489,6 +12505,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
                 | BackendPlanIR::AntennaFieldOnly(_)
                 | BackendPlanIR::AntennaExternalLeadInspection(_)
+                | BackendPlanIR::FdmEigen(_)
+                | BackendPlanIR::FdmFrequencyResponse(_)
                 | BackendPlanIR::Fem(_)
                 | BackendPlanIR::FemEigen(_)
                 | BackendPlanIR::FemFrequencyResponse(_) => [0, 0, 0],
@@ -14640,6 +14658,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
                     | BackendPlanIR::AntennaFieldOnly(_)
                     | BackendPlanIR::AntennaExternalLeadInspection(_)
+                    | BackendPlanIR::FdmEigen(_)
+                    | BackendPlanIR::FdmFrequencyResponse(_)
                     | BackendPlanIR::Fem(_)
                     | BackendPlanIR::FemEigen(_)
                     | BackendPlanIR::FemFrequencyResponse(_) => [0, 0, 0],

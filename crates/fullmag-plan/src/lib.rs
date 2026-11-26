@@ -35,6 +35,7 @@ mod mask_field;
 mod magnetization_textures_v2;
 mod material;
 mod material_transition;
+mod mechanics;
 mod mesh;
 mod oersted;
 mod physics_graph;
@@ -317,23 +318,35 @@ pub fn plan(problem: &ProblemIR) -> Result<ExecutionPlanIR, PlanError> {
                     ],
                 });
             }
-            if matches!(problem.study, StudyIR::Eigenmodes { .. }) {
-                return Err(PlanError {
-                    reasons: vec![
-                        "StudyIR::Eigenmodes is currently executable only with backend='fem'"
-                            .to_string(),
-                    ],
-                });
-            }
-            if matches!(problem.study, StudyIR::FrequencyResponse { .. }) {
-                return Err(PlanError {
-                    reasons: vec![
-                        "StudyIR::FrequencyResponse is not executable on backend='fdm'; use backend='fem' for the dense validation frequency-response path or wait for a production FDM frequency-domain backend"
-                            .to_string(),
-                    ],
-                });
-            }
-            if routes_to_fdm_multilayer(problem) {
+            if let StudyIR::Eigenmodes {
+                include_mechanics, ..
+            } = problem.study
+            {
+                if include_mechanics {
+                    fdm::plan_fdm_eigen(problem, resolved_backend)
+                } else {
+                    return Err(PlanError {
+                        reasons: vec![
+                            "StudyIR::Eigenmodes is currently executable only with backend='fem'"
+                                .to_string(),
+                        ],
+                    });
+                }
+            } else if let StudyIR::FrequencyResponse {
+                include_mechanics, ..
+            } = problem.study
+            {
+                if include_mechanics {
+                    fdm::plan_fdm_frequency_response(problem, resolved_backend)
+                } else {
+                    return Err(PlanError {
+                        reasons: vec![
+                            "StudyIR::FrequencyResponse is not executable on backend='fdm'; use backend='fem' for the dense validation frequency-response path or wait for a production FDM frequency-domain backend"
+                                .to_string(),
+                        ],
+                    });
+                }
+            } else if routes_to_fdm_multilayer(problem) {
                 fdm::plan_fdm_multilayer(problem, resolved_backend)
             } else {
                 fdm::plan_fdm(problem, resolved_backend)

@@ -571,7 +571,10 @@ fn effective_execution_request(
                 fullmag_ir::ExecutionDevice::Gpu => "gpu".to_string(),
             }
         }
-        BackendPlanIR::Fdm(_) | BackendPlanIR::FdmMultilayer(_) => {
+        BackendPlanIR::Fdm(_)
+        | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_) => {
             requested_registry_device_for_fdm(problem)
         }
         BackendPlanIR::Fem(_)
@@ -1035,6 +1038,18 @@ fn mesh_runtime_metadata(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Valu
                 |pair| pair.pair_id.as_str(),
             ),
             "mesh_build_report": fem.mesh_build_report,
+        }),
+        BackendPlanIR::FdmEigen(plan) => serde_json::json!({
+            "scope": "fdm_eigen",
+            "grid": plan.base_fdm.grid,
+            "mech_grid": plan.elastodynamics.mech_grid,
+            "status": "fdm_coupled_spectral_pending_task14",
+        }),
+        BackendPlanIR::FdmFrequencyResponse(plan) => serde_json::json!({
+            "scope": "fdm_frequency_response",
+            "grid": plan.base_fdm.grid,
+            "mech_grid": plan.elastodynamics.mech_grid,
+            "status": "fdm_coupled_spectral_pending_task14",
         }),
     }
 }
@@ -4736,6 +4751,8 @@ fn periodic_mesh(plan: &fullmag_ir::ExecutionPlanIR) -> Option<&fullmag_ir::Mesh
         BackendPlanIR::FemFrequencyResponse(fem) => Some(&fem.mesh),
         BackendPlanIR::Fdm(_)
         | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => None,
     }
 }
@@ -4760,6 +4777,8 @@ fn periodic_material_fields(
         ),
         BackendPlanIR::Fdm(_)
         | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::FemEigen(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::FemFrequencyResponse(_) => (None, None, None, None),
@@ -6284,6 +6303,22 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             "n_elements": fem.mesh.cell_count(),
             "frequency_count": fem.frequencies_hz.values_hz.len(),
             "operator": fem.operator,
+        }),
+        BackendPlanIR::FdmEigen(plan) => serde_json::json!({
+            "backend": "fdm_eigen",
+            "grid": plan.base_fdm.grid,
+            "mech_grid": plan.elastodynamics.mech_grid,
+            "mode_count": plan.count,
+            "operator": plan.operator,
+            "status": "fdm_coupled_spectral_pending_task14",
+        }),
+        BackendPlanIR::FdmFrequencyResponse(plan) => serde_json::json!({
+            "backend": "fdm_frequency_response",
+            "grid": plan.base_fdm.grid,
+            "mech_grid": plan.elastodynamics.mech_grid,
+            "frequency_count": plan.frequencies_hz.values_hz.len(),
+            "operator": plan.operator,
+            "status": "fdm_coupled_spectral_pending_task14",
         }),
     }
 }

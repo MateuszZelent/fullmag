@@ -279,6 +279,10 @@ pub struct FdmMultilayerPlanIR {
     pub field_refresh: Option<FieldRefreshPolicyIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaxation: Option<RelaxationControlIR>,
+    /// Multi-domain elastodynamics / quasistatic mechanics plan lowered onto
+    /// the common multilayer envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastodynamics: Option<crate::plan::FdmElastodynamicsPlanIR>,
     pub planner_summary: FdmMultilayerSummaryIR,
 }
 
@@ -609,6 +613,8 @@ struct FdmMultilayerPlanWireIR {
     field_refresh: Option<FieldRefreshPolicyIR>,
     #[serde(default)]
     relaxation: Option<RelaxationControlIR>,
+    #[serde(default)]
+    elastodynamics: Option<crate::plan::FdmElastodynamicsPlanIR>,
     planner_summary: FdmMultilayerSummaryIR,
 }
 
@@ -825,6 +831,7 @@ impl<'de> Deserialize<'de> for FdmMultilayerPlanIR {
             fixed_timestep: wire.fixed_timestep,
             field_refresh: wire.field_refresh,
             relaxation: wire.relaxation,
+            elastodynamics: wire.elastodynamics,
             planner_summary: wire.planner_summary,
         };
         plan.validate()
@@ -1233,6 +1240,7 @@ mod multilayer_contract_tests {
             fixed_timestep: Some(1e-13),
             field_refresh: None,
             relaxation: None,
+            elastodynamics: None,
             planner_summary: FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

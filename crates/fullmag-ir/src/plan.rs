@@ -416,6 +416,8 @@ pub enum BackendPlanIR {
     AntennaExternalLeadInspection(AntennaExternalLeadInspectionBackendPlanIR),
     Fdm(FdmPlanIR),
     FdmMultilayer(FdmMultilayerPlanIR),
+    FdmEigen(FdmEigenPlanIR),
+    FdmFrequencyResponse(FdmFrequencyResponsePlanIR),
     Fem(FemPlanIR),
     FemEigen(FemEigenPlanIR),
     FemFrequencyResponse(FemFrequencyResponsePlanIR),
@@ -1127,6 +1129,199 @@ pub struct FdmPlanIR {
     /// Uniform prescribed strain tensor in Voigt order [ε₁₁, ε₂₂, ε₃₃, 2ε₂₃, 2ε₁₃, 2ε₁₂].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mel_uniform_strain: Option<[f64; 6]>,
+
+    // ── Multi-domain elastodynamics / quasistatic mechanics plan ──
+    /// Full multi-domain elastodynamics / quasistatic mechanics plan for FDM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastodynamics: Option<FdmElastodynamicsPlanIR>,
+}
+
+fn default_true_plan() -> bool {
+    true
+}
+
+fn plan_flag_is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FdmMechanicalModeIR {
+    PrescribedStrain,
+    Quasistatic,
+    ExplicitVerlet,
+    ImexZHevi,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FdmMechanicalLayoutIR {
+    Virieux3d,
+    VirieuxSplitAnis,
+    #[serde(rename = "lebedev_4grid", alias = "lebedev", alias = "lebedev4_grid")]
+    Lebedev4Grid,
+    #[serde(rename = "plane_stress_2d", alias = "plane_stress2_d")]
+    PlaneStress2D,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FdmMechanicalSolverKindIR {
+    SpectralZThomasPcg,
+    DirectCudssMkl,
+    GeometricMg,
+    ExplicitOnly,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedElasticMaterialPlanIR {
+    pub material_id: u16,
+    pub object_id: String,
+    pub geometry_name: String,
+    pub is_ferromagnet: bool,
+    pub density_kg_m3: f64,
+    /// Lab-frame symmetric 6x6 Voigt stiffness upper triangle `[C11..C16, C22..C26, ..., C66]` [Pa],
+    /// rotated via Bond matrix `C_V^lab = M_sigma(R) C_V^cryst M_sigma(R)^T`.
+    pub stiffness_voigt_lab_upper_pa: [f64; 21],
+    /// Lab-frame crystal rotation matrix `R in SO(3)` (identity when omitted).
+    pub crystal_rotation_so3: [[f64; 3]; 3],
+    /// Conditional interface stabilizer `theta_c in (0, 1]` (audit 06 §1.1).
+    pub theta_c: f64,
+    /// True iff `theta_c < 1.0` was triggered by a sharp adjacent shear-modulus jump.
+    pub interface_stabilizer_active: bool,
+    /// Minimum eigenvalue of `C_V^lab` [Pa].
+    pub stiffness_min_eigenvalue_pa: f64,
+    /// Exact Kelvin-Mandel stiffness spectral norm `||C_KM||_2` [Pa] (audit 06 §1.2).
+    pub kelvin_mandel_stiffness_norm_pa: f64,
+    /// Maximum elastic wave speed `max_{n in S^2} sqrt(lambda_max(Gamma(n)) / rho)` [m/s].
+    pub v_max_m_s: f64,
+    /// Certified Kelvin-Mandel upper bound `sqrt(||C_KM||_2 / rho)` [m/s].
+    pub v_max_kelvin_mandel_upper_m_s: f64,
+    /// Maximum kinematic viscosity `max_{n in S^2} lambda_max(Gamma_eta(n)) / rho` [m^2/s].
+    pub nu_max_m2_s: f64,
+    /// Adaptive vertical elastic HEVI stabilization multiplier `alpha_{z,c} >= 1.0`.
+    pub alpha_z: f64,
+    /// Adaptive vertical Kelvin-Voigt viscous HEVI multiplier `alpha_{KV,z,c} >= 2.0` (audit 06 §1.2).
+    pub alpha_kv_z: f64,
+    /// Resolved mechanical damping model (lab frame for Kelvin-Voigt / Combined).
+    pub damping: crate::MechanicalDampingIR,
+    /// Effective Voigt-average Poisson ratio `nu_eff`.
+    pub nu_eff: f64,
+    /// Magnetoelastic coupling law (populated for FM objects with coupling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetostriction_law: Option<MagnetostrictionLawIR>,
+    /// Whether antisymmetric lattice-rotation torque & stress are enabled.
+    #[serde(default)]
+    pub include_lattice_rotation: bool,
+    /// Thermodynamic reference state for magnetocrystalline anisotropy.
+    #[serde(default)]
+    pub anisotropy_reference: crate::AnisotropyReferenceIR,
+    /// Cubic anisotropy renormalization `Delta K_{c1}^{ms}` [J/m^3] added under `StressFree`.
+    #[serde(default)]
+    pub delta_kc1_ms_j_m3: f64,
+    /// Whether elastic thermal bath (Langevin stress) is active for this object.
+    #[serde(default)]
+    pub thermal_bath_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMechanicalBcPlanIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    pub surface: String,
+    pub bc: MechanicalBoundaryConditionIR,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedAcousticDrivePlanIR {
+    pub drive_id: String,
+    pub object_id: String,
+    pub geometry_name: String,
+    pub drive: crate::AcousticDriveIR,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FdmElastodynamicsPlanIR {
+    pub mode: FdmMechanicalModeIR,
+    pub layout: FdmMechanicalLayoutIR,
+    pub mech_grid: GridDimensions,
+    pub mech_origin_m: [f64; 3],
+    pub mech_cell_m: [f64; 3],
+    pub mag_subgrid_offset: [u32; 3],
+    /// Per-cell elastic material ID on `mech_grid` (`0` = air/void, `1..=N` = `materials_voigt_lab`).
+    pub material_id_mask: Vec<u16>,
+    /// Whether `mech_grid` contains any air/void cells (`material_id == 0`).
+    pub has_air_voids: bool,
+    pub materials_voigt_lab: Vec<ResolvedElasticMaterialPlanIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_conditions: Vec<ResolvedFdmMechanicalBcPlanIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acoustic_drives: Vec<ResolvedAcousticDrivePlanIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loads: Vec<MechanicalLoadIR>,
+    pub cfl_safety: f64,
+    pub dt_explicit_cfl_s: f64,
+    pub dt_imex_z_cfl_s: f64,
+    pub v_imex_m_s: f64,
+    pub subcycle_ratio_k: u32,
+    pub resolved_linear_solver: FdmMechanicalSolverKindIR,
+    pub free_component_count: u32,
+    pub expected_rbm_nullspace_dim: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_picard_iterations: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picard_tolerance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_dt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_temperature_k: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_rng_seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absorbing_layers: Vec<crate::SpatialAbsorbingLayerIR>,
+}
+
+/// Coupled magnon-phonon eigenmodes plan for the FDM lane (execution pending Task 14).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FdmEigenPlanIR {
+    pub base_fdm: FdmPlanIR,
+    pub elastodynamics: FdmElastodynamicsPlanIR,
+    pub operator: EigenOperatorConfigIR,
+    pub count: u32,
+    pub target: EigenTargetIR,
+    pub equilibrium: EquilibriumSourceIR,
+    pub equilibrium_mechanics: crate::EquilibriumMechanicalStateIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_sampling: Option<KSamplingIR>,
+    pub normalization: EigenNormalizationIR,
+    pub damping_policy: EigenDampingPolicyIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_damping_policy: Option<EigenDampingPolicyIR>,
+    #[serde(default)]
+    pub spin_wave_bc: SpinWaveBoundaryConditionIR,
+}
+
+/// Coupled magnon-phonon frequency-response plan for the FDM lane (execution pending Task 14).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FdmFrequencyResponsePlanIR {
+    pub base_fdm: FdmPlanIR,
+    pub elastodynamics: FdmElastodynamicsPlanIR,
+    pub operator: EigenOperatorConfigIR,
+    pub equilibrium: EquilibriumSourceIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium_mechanics: Option<crate::EquilibriumMechanicalStateIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_sampling: Option<KSamplingIR>,
+    pub normalization: FrequencyResponseNormalizationIR,
+    pub damping_policy: EigenDampingPolicyIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_damping_policy: Option<EigenDampingPolicyIR>,
+    #[serde(default)]
+    pub spin_wave_bc: SpinWaveBoundaryConditionIR,
+    pub excitation: FrequencyExcitationIR,
+    pub frequencies_hz: FrequencySweepIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver_policy: Option<crate::FrequencyResponseSolverPolicyIR>,
 }
 
 impl FdmPlanIR {
@@ -1817,6 +2012,26 @@ pub enum FemMechanicalModeIR {
     Elastodynamics,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FemMechanicalTimeSchemeIR {
+    #[default]
+    Quasistatic,
+    GeneralizedAlpha,
+    CentralDifference,
+    PrescribedStrain,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FemMechanicalSolverKindIR {
+    #[default]
+    DirectCudssMkl,
+    PcgBoomeramgRbm,
+    MpiSuperluDistMumps,
+    ExplicitLumpedMass,
+}
+
 /// Self-contained native FEM mechanics contract.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FemMechanicalPlanIR {
@@ -1836,6 +2051,30 @@ pub struct FemMechanicalPlanIR {
     pub picard_tolerance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mechanical_dt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub materials_voigt_lab: Vec<ResolvedElasticMaterialPlanIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acoustic_drives: Vec<ResolvedAcousticDrivePlanIR>,
+    #[serde(default)]
+    pub time_scheme: FemMechanicalTimeSchemeIR,
+    #[serde(default)]
+    pub linear_solver: FemMechanicalSolverKindIR,
+    #[serde(default)]
+    pub use_mitc6_ans_eas: bool,
+    #[serde(default)]
+    pub use_b_bar_sri: bool,
+    #[serde(default = "default_true_plan")]
+    pub exclude_air_elements: bool,
+    #[serde(default)]
+    pub free_component_count: u32,
+    #[serde(default)]
+    pub expected_rbm_nullspace_dim: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_temperature_k: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_rng_seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absorbing_layers: Vec<crate::SpatialAbsorbingLayerIR>,
 }
 
 fn default_de_bv_dispersion_max_relative_error() -> f64 {
@@ -2037,6 +2276,14 @@ pub struct FemEigenPlanIR {
         skip_serializing_if = "crate::MagnetostaticBoundaryConditionIR::is_open"
     )]
     pub magnetostatic_bc: crate::MagnetostaticBoundaryConditionIR,
+    #[serde(default, skip_serializing_if = "plan_flag_is_false")]
+    pub include_mechanics: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_plan: Option<FemMechanicalPlanIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium_mechanics: Option<crate::EquilibriumMechanicalStateIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_damping_policy: Option<EigenDampingPolicyIR>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2100,6 +2347,14 @@ pub struct FemFrequencyResponsePlanIR {
     pub periodic_constraint_sets: Vec<PeriodicConstraintSetIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equilibrium_provenance: Option<FemFrequencyDomainEquilibriumProvenanceIR>,
+    #[serde(default, skip_serializing_if = "plan_flag_is_false")]
+    pub include_mechanics: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_plan: Option<FemMechanicalPlanIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium_mechanics: Option<crate::EquilibriumMechanicalStateIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_damping_policy: Option<EigenDampingPolicyIR>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

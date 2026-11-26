@@ -392,6 +392,9 @@ pub(crate) fn resolve_with_registry(
             BackendPlanIR::FemFrequencyResponse(_) => {
                 resolve_fem_engine_with_registry(problem, registry, explicit_selection, None, false)
             }
+            BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
+                Err(crate::fdm_coupled_spectral_pending_task14())
+            }
             BackendPlanIR::AntennaExternalLeadInspection(inspection) => {
                 resolve_antenna_inspection_runtime(inspection, Some(registry))
             }
@@ -487,6 +490,9 @@ pub(crate) fn resolve_with_registry(
                     resolved_precision: runtime_precision(problem).to_string(),
                     fem_crossover_decision: None,
                 })
+            }
+            BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
+                Err(crate::fdm_coupled_spectral_pending_task14())
             }
             BackendPlanIR::AntennaExternalLeadInspection(inspection) => {
                 resolve_antenna_inspection_runtime(inspection, None)

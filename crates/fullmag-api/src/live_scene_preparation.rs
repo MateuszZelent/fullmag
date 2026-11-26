@@ -575,6 +575,8 @@ fn prepared_fem_mesh(
         | fullmag_ir::BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | fullmag_ir::BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
         | fullmag_ir::BackendPlanIR::Fdm(_)
         | fullmag_ir::BackendPlanIR::FdmMultilayer(_)
+        | fullmag_ir::BackendPlanIR::FdmEigen(_)
+        | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_)
         | fullmag_ir::BackendPlanIR::AntennaExternalLeadInspection(_) => None,
     }
 }

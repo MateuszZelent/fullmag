@@ -2707,6 +2707,8 @@ impl FemStageExecutionContext {
             }
             fullmag_ir::BackendPlanIR::Fdm(_)
             | fullmag_ir::BackendPlanIR::FdmMultilayer(_)
+            | fullmag_ir::BackendPlanIR::FdmEigen(_)
+            | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_)
             | fullmag_ir::BackendPlanIR::AntennaExternalLeadInspection(_)
             | fullmag_ir::BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
             | fullmag_ir::BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | fullmag_ir::BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => {
@@ -2997,6 +2999,8 @@ impl StageFemMeshAsset {
             }
             fullmag_ir::BackendPlanIR::Fdm(_)
             | fullmag_ir::BackendPlanIR::FdmMultilayer(_)
+            | fullmag_ir::BackendPlanIR::FdmEigen(_)
+            | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_)
             | fullmag_ir::BackendPlanIR::AntennaExternalLeadInspection(_)
             | fullmag_ir::BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
             | fullmag_ir::BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | fullmag_ir::BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => None,

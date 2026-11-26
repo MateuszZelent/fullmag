@@ -74,6 +74,9 @@ fn known_physics_graph_module_kind(kind: &str) -> bool {
             | "oersted_field"
             | "regional_field_drive"
             | "external_field"
+            | "elasticity"
+            | "magnetoelastic"
+            | "acoustic_drive"
     )
 }
 
@@ -771,6 +774,22 @@ pub fn physics_graph_realization_provenance(
                 .unwrap_or_else(|| "unavailable".to_string()),
             realize_fdm_multilayer_modules(plan, &modules, &executed),
         ),
+        BackendPlanIR::FdmEigen(plan) => (
+            plan.base_fdm
+                .grid_certificate
+                .as_ref()
+                .map(|certificate| certificate.grid_fingerprint.clone())
+                .unwrap_or_else(|| "unavailable".to_string()),
+            realize_fdm_modules(&plan.base_fdm, &modules, &executed),
+        ),
+        BackendPlanIR::FdmFrequencyResponse(plan) => (
+            plan.base_fdm
+                .grid_certificate
+                .as_ref()
+                .map(|certificate| certificate.grid_fingerprint.clone())
+                .unwrap_or_else(|| "unavailable".to_string()),
+            realize_fdm_modules(&plan.base_fdm, &modules, &executed),
+        ),
     };
     let realizations = realizations.map_err(|reasons| {
         reasons
@@ -1391,7 +1410,10 @@ fn canonical_graph_sha256(graph: &Value) -> Result<String, String> {
 
 fn backend_lane(backend_plan: &BackendPlanIR) -> BackendTarget {
     match backend_plan {
-        BackendPlanIR::Fdm(_) | BackendPlanIR::FdmMultilayer(_) => BackendTarget::Fdm,
+        BackendPlanIR::Fdm(_)
+        | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_) => BackendTarget::Fdm,
         BackendPlanIR::AntennaRetainedDirectFieldInspection(_)
         | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
         | BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
@@ -1442,6 +1464,20 @@ fn mesh_revision(backend_plan: &BackendPlanIR) -> Result<u64, Vec<String>> {
             "common_cells": plan.common_cells,
             "grid_fingerprint": plan.grid_certificate.as_ref().map(|certificate| &certificate.grid_fingerprint),
             "topology_tokens": fullmag_ir::fdm_multilayer_topology_tokens(&plan.mode, &plan.layers),
+        }),
+        BackendPlanIR::FdmEigen(plan) => serde_json::json!({
+            "backend": "fdm_eigen",
+            "origin_m": plan.base_fdm.origin_m,
+            "grid": plan.base_fdm.grid,
+            "cell_size": plan.base_fdm.cell_size,
+            "grid_fingerprint": plan.base_fdm.grid_certificate.as_ref().map(|certificate| &certificate.grid_fingerprint),
+        }),
+        BackendPlanIR::FdmFrequencyResponse(plan) => serde_json::json!({
+            "backend": "fdm_frequency_response",
+            "origin_m": plan.base_fdm.origin_m,
+            "grid": plan.base_fdm.grid,
+            "cell_size": plan.base_fdm.cell_size,
+            "grid_fingerprint": plan.base_fdm.grid_certificate.as_ref().map(|certificate| &certificate.grid_fingerprint),
         }),
         BackendPlanIR::Fem(plan) => serde_json::json!({
             "backend": "fem",
@@ -1678,6 +1714,7 @@ mod tests {
             fixed_timestep: Some(1.0e-13),
             field_refresh: None,
             relaxation: None,
+            elastodynamics: None,
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

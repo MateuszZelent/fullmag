@@ -685,6 +685,7 @@ pub(crate) fn validate_executable_outputs(
     enable_e_rotated_dmi: bool,
     allow_h_dmi_bulk: bool,
     enable_magnetoelastic: bool,
+    enable_bidirectional_mechanics: bool,
     enable_thermal: bool,
     enable_antenna_field: bool,
     enable_regional_field_drive: bool,
@@ -722,7 +723,17 @@ pub(crate) fn validate_executable_outputs(
         "max_h_eff",
         "E_mel",
     ];
-    let mechanical_fields = ["u", "u_dot", "eps", "sigma"];
+    let mechanical_fields = [
+        "u",
+        "u_dot",
+        "eps",
+        "sigma",
+        "omega_rot",
+        "sigma_rot",
+        "eden_el",
+        "eden_mel",
+        "eden_kin_el",
+    ];
     let transport_fields = [
         "V_electric",
         "J_charge",
@@ -792,7 +803,9 @@ pub(crate) fn validate_executable_outputs(
                         "field output 'H_drive' requires at least one RegionalFieldDrive or mask antenna"
                             .to_string(),
                     );
-                } else if mechanical_fields.contains(&name.as_str()) {
+                } else if mechanical_fields.contains(&name.as_str())
+                    && !enable_bidirectional_mechanics
+                {
                     errors.push(format!(
                         "field output '{name}' requires the quasistatic/elastodynamic mechanics solver, which is not executable yet"
                     ));
@@ -833,7 +846,9 @@ pub(crate) fn validate_executable_outputs(
                     );
                 } else if name == "E_mel" && !enable_magnetoelastic {
                     errors.push("scalar output 'E_mel' requires Magnetoelastic(...)".to_string());
-                } else if mechanical_scalars.contains(&name.as_str()) {
+                } else if mechanical_scalars.contains(&name.as_str())
+                    && !enable_bidirectional_mechanics
+                {
                     errors.push(format!(
                         "scalar output '{name}' requires the quasistatic/elastodynamic mechanics solver, which is not executable yet"
                     ));
@@ -889,7 +904,9 @@ pub(crate) fn validate_executable_outputs(
                         "snapshot field 'H_ant' requires at least one antenna current module"
                             .to_string(),
                     );
-                } else if mechanical_fields.contains(&field.as_str()) {
+                } else if mechanical_fields.contains(&field.as_str())
+                    && !enable_bidirectional_mechanics
+                {
                     errors.push(format!(
                         "snapshot field '{field}' requires the quasistatic/elastodynamic mechanics solver, which is not executable yet"
                     ));

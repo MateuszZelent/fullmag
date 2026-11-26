@@ -3373,6 +3373,19 @@ class Problem:
             runtime_metadata["modal_solver_policy"] = self.study.solver_policy.to_ir()
         if isinstance(self.study, Eigenmodes) and self.study.equilibrium_acceptance == "force":
             runtime_metadata["modal_equilibrium_acceptance"] = "force"
+        if isinstance(self.study, TimeEvolution):
+            mech_policy: dict[str, object] = {}
+            if self.study.mechanical_scheme != "auto":
+                mech_policy["mechanical_scheme"] = self.study.mechanical_scheme
+            if self.study.mechanical_solver != "auto":
+                mech_policy["mechanical_solver"] = self.study.mechanical_solver
+            if mech_policy:
+                runtime_metadata["mechanical_policy"] = mech_policy
+        elif isinstance(self.study, Relaxation):
+            if self.study.mechanical_solver != "auto":
+                runtime_metadata["mechanical_policy"] = {
+                    "mechanical_solver": self.study.mechanical_solver,
+                }
         effective_study_pipeline = _normalize_study_pipeline_value(study_pipeline)
         if effective_study_pipeline is None:
             effective_study_pipeline = _normalize_study_pipeline_value(

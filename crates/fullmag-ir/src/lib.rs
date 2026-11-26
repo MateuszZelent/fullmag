@@ -558,6 +558,10 @@ pub struct ProblemIR {
     /// carries normalized identity, scope, activation and dependency state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physics_graph: Option<serde_json::Value>,
+    /// Canonical physics object inventory emitted by `fm.study(...)` (including
+    /// non-magnetic `Solid` objects with explicit `object_id != name`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub physics_objects: Vec<PhysicsObjectIR>,
 }
 
 impl<'de> Deserialize<'de> for ProblemIR {
@@ -662,6 +666,8 @@ impl<'de> Deserialize<'de> for ProblemIR {
             mesh_semantics: Option<MeshSemanticsIR>,
             #[serde(default)]
             physics_graph: Option<serde_json::Value>,
+            #[serde(default)]
+            physics_objects: Vec<PhysicsObjectIR>,
         }
 
         let wire = ProblemIRWire::deserialize(value).map_err(D::Error::custom)?;
@@ -716,6 +722,7 @@ impl<'de> Deserialize<'de> for ProblemIR {
             pbc: wire.pbc,
             mesh_semantics: wire.mesh_semantics,
             physics_graph: wire.physics_graph,
+            physics_objects: wire.physics_objects,
         })
     }
 }
@@ -880,6 +887,7 @@ impl ProblemIR {
             pbc: None,
             mesh_semantics: None,
             physics_graph: None,
+            physics_objects: Vec::new(),
         }
     }
 

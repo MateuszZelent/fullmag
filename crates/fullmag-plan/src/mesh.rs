@@ -2203,6 +2203,15 @@ pub(crate) fn reject_unsupported_mixed_topology(
     let Some((cell_families, facet_families)) = mixed_topology_families(mesh) else {
         return Ok(());
     };
+    // Multi-domain magnetoelastic FEM plans explicitly support Prism6/Hex8 (MITC6/ANS + EAS-1)
+    // and mixed mechanical/air topologies governed by the mechanics planner contract.
+    if crate::mechanics::problem_has_v2_mechanics(problem)
+        && cell_families
+            .iter()
+            .all(|family| matches!(*family, "tet4" | "prism6" | "hex8" | "pyramid5"))
+    {
+        return Ok(());
+    }
     let topology = format!(
         "cells=[{}],facets=[{}]",
         cell_families.join(","),

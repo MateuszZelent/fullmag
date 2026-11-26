@@ -4023,6 +4023,7 @@ fn build_native_stacked_cuda_plan(
             oersted_time_dep_t_on: 0.0,
             oersted_time_dep_t_off: 0.0,
             oersted_realization: None,
+            elastodynamics: None,
         },
         layers,
         global_grid,
@@ -4487,6 +4488,7 @@ fn single_layer_cuda_plan(plan: &FdmMultilayerPlanIR, layer: &FdmLayerPlanIR) ->
         oersted_time_dep_t_on: 0.0,
         oersted_time_dep_t_off: 0.0,
         oersted_realization: None,
+        elastodynamics: None,
     }
 }
 

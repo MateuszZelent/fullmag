@@ -4421,6 +4421,54 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
     for region in &problem.regions {
         known_v03_owners.insert(region.name.as_str());
     }
+    for object in &problem.physics_objects {
+        if !geometry_names.contains(object.geometry_id.as_str()) {
+            errors.push(format!(
+                "physics_objects entry '{}' references unknown geometry '{}'",
+                object.object_id, object.geometry_id
+            ));
+        }
+        known_v03_owners.insert(object.object_id.as_str());
+        known_v03_owners.insert(object.name.as_str());
+        if matches!(object.object_type, crate::PhysicsObjectTypeIR::Ferromagnet) {
+            ferromagnet_v03_owners.insert(object.object_id.as_str());
+            ferromagnet_v03_owners.insert(object.name.as_str());
+            ferromagnet_v03_owners.insert(object.geometry_id.as_str());
+        }
+    }
+    let mut graph_owner_strings: Vec<(String, bool)> = Vec::new();
+    if let Some(objects) = problem
+        .physics_graph
+        .as_ref()
+        .and_then(|graph| graph.get("objects"))
+        .and_then(|value| value.as_array())
+    {
+        for object in objects {
+            let Some(obj) = object.as_object() else {
+                continue;
+            };
+            let is_fm = obj
+                .get("type")
+                .and_then(|value| value.as_str())
+                .is_some_and(|kind| kind == "ferromagnet");
+            if let Some(id) = obj.get("object_id").and_then(|value| value.as_str()) {
+                if !id.trim().is_empty() {
+                    graph_owner_strings.push((id.to_string(), is_fm));
+                }
+            }
+            if let Some(name) = obj.get("name").and_then(|value| value.as_str()) {
+                if !name.trim().is_empty() {
+                    graph_owner_strings.push((name.to_string(), is_fm));
+                }
+            }
+        }
+    }
+    for (owner, is_fm) in &graph_owner_strings {
+        known_v03_owners.insert(owner.as_str());
+        if *is_fm {
+            ferromagnet_v03_owners.insert(owner.as_str());
+        }
+    }
     for magnet in &problem.magnets {
         known_v03_owners.insert(magnet.name.as_str());
         ferromagnet_v03_owners.insert(magnet.name.as_str());

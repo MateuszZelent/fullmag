@@ -626,6 +626,8 @@ pub fn frozen_spins_runtime_status_for_backend_plan(
             plan.initial_magnetization.as_slice(),
         ),
         BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::FemEigen(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::FemFrequencyResponse(_) => return Ok(None),
@@ -2175,6 +2177,8 @@ fn require_supported_fem_topology(
         ),
         BackendPlanIR::Fdm(_)
         | BackendPlanIR::FdmMultilayer(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => return Ok(()),
     };
     let mut cell_families = mesh.cells.types.clone();
@@ -2701,6 +2705,12 @@ pub(crate) fn field_only_plan_not_executable_as_llg() -> RunError {
     }
 }
 
+pub(crate) fn fdm_coupled_spectral_pending_task14() -> RunError {
+    RunError {
+        message: "UnsupportedCapability(\"fdm_coupled_spectral_pending_task14\"): coupled FDM eigenmodes / frequency_response runtime execution is pending Task 14".to_string(),
+    }
+}
+
 pub(crate) fn require_resolved_runtime_sampling(
     problem: &ProblemIR,
     plan: &fullmag_ir::ExecutionPlanIR,
@@ -3165,7 +3175,10 @@ fn validate_parallel_execution_workflow(
                     }
                 }
             }
-            BackendPlanIR::Fdm(_) | BackendPlanIR::FdmMultilayer(_) => {
+            BackendPlanIR::Fdm(_)
+            | BackendPlanIR::FdmMultilayer(_)
+            | BackendPlanIR::FdmEigen(_)
+            | BackendPlanIR::FdmFrequencyResponse(_) => {
                 return Err(RunError {
                     message: "parallel_execution adaptive is unsupported for FDM and time-integration workflows; use serial execution".into(),
                 });
@@ -3828,6 +3841,9 @@ fn run_planned_problem_with_artifact_context(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
+        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
+            Err(fdm_coupled_spectral_pending_task14())
+        }
         BackendPlanIR::FemFrequencyResponse(response) => {
             let stage_context =
                 types::FemStageExecutionContext::from_backend_plan(&plan.backend_plan)
@@ -4488,6 +4504,9 @@ fn run_planned_problem_with_callback_artifact_context(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
+        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
+            Err(fdm_coupled_spectral_pending_task14())
+        }
         BackendPlanIR::FemFrequencyResponse(response) => {
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
                 response,
@@ -4584,6 +4603,8 @@ fn run_planned_problem_with_callback_artifact_context(
         ],
         BackendPlanIR::Fem(_)
         | BackendPlanIR::FemEigen(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::FemFrequencyResponse(_) => [0, 0, 0],
     };
@@ -5178,6 +5199,9 @@ fn run_planned_problem_with_live_preview_artifact_context(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
+        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
+            Err(fdm_coupled_spectral_pending_task14())
+        }
         BackendPlanIR::FemFrequencyResponse(response) => {
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
                 response,
@@ -5258,6 +5282,8 @@ fn run_planned_problem_with_live_preview_artifact_context(
         ],
         BackendPlanIR::Fem(_)
         | BackendPlanIR::FemEigen(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::FemFrequencyResponse(_) => [0, 0, 0],
     };
@@ -5275,6 +5301,8 @@ fn run_planned_problem_with_live_preview_artifact_context(
         ),
         BackendPlanIR::Fem(_)
         | BackendPlanIR::FemEigen(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_)
         | BackendPlanIR::FemFrequencyResponse(_) => None,
     };
@@ -5973,6 +6001,9 @@ pub fn snapshot_planned_problem_preview(
                 "interactive preview snapshot is not supported for FEM frequency-response plans"
                     .to_string(),
         }),
+        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
+            Err(fdm_coupled_spectral_pending_task14())
+        }
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
@@ -6029,6 +6060,9 @@ pub fn snapshot_planned_problem_vector_fields(
                 "interactive vector-field snapshots are not supported for FEM frequency-response plans"
                     .to_string(),
         }),
+        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
+            Err(fdm_coupled_spectral_pending_task14())
+        }
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
@@ -6399,6 +6433,9 @@ pub fn resolve_planned_runtime_engine(
                 accelerator: accelerator.to_string(),
             })
         }
+        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
+            Err(fdm_coupled_spectral_pending_task14())
+        }
     }
 }
 
@@ -6609,6 +6646,9 @@ pub fn resolve_planned_runtime_capabilities(
                     dispatch::FemEngine::CpuNative,
                 ),
             ))
+        }
+        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
+            Err(fdm_coupled_spectral_pending_task14())
         }
     }
 }

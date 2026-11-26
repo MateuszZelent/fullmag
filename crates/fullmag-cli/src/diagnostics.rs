@@ -468,5 +468,37 @@ pub(crate) fn diagnose_initial_backend_plan(
             None,
             magnetization_is_uniform(&plan.equilibrium_magnetization),
         ),
+        BackendPlanIR::FdmEigen(plan) => diagnose_initial_state(
+            plan.base_fdm.initial_magnetization.len(),
+            None,
+            None,
+            None,
+            plan.base_fdm.enable_exchange,
+            plan.base_fdm.enable_demag,
+            plan.base_fdm.external_field,
+            if plan.base_fdm.material.damping.is_finite() {
+                plan.base_fdm.material.damping
+            } else {
+                0.0
+            },
+            None,
+            magnetization_is_uniform(&plan.base_fdm.initial_magnetization),
+        ),
+        BackendPlanIR::FdmFrequencyResponse(plan) => diagnose_initial_state(
+            plan.base_fdm.initial_magnetization.len(),
+            None,
+            None,
+            None,
+            plan.base_fdm.enable_exchange,
+            plan.base_fdm.enable_demag,
+            plan.base_fdm.external_field,
+            if plan.base_fdm.material.damping.is_finite() {
+                plan.base_fdm.material.damping
+            } else {
+                0.0
+            },
+            None,
+            magnetization_is_uniform(&plan.base_fdm.initial_magnetization),
+        ),
     }
 }

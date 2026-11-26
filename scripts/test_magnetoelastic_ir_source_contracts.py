@@ -241,27 +241,27 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
     def test_f_fem_planners_fail_closed_on_coupled_mechanics(self) -> None:
         fem_rs = read_text("crates/fullmag-plan/src/fem.rs")
 
-        # plan_fem_frequency_response must bind (not wildcard-ignore) and reject coupled mechanics
+        # plan_fem_frequency_response must bind (not wildcard-ignore) coupled mechanics fields,
+        # reject stray equilibrium/damping metadata when !include_mechanics, and validate
+        # certified equilibrium_mechanical_state when include_mechanics=true (Task 5).
         freq_fn = fem_rs.split("pub(crate) fn plan_fem_frequency_response")[1]
         self.assertNotIn("include_mechanics: _", freq_fn)
         self.assertNotIn("equilibrium_mechanics: _", freq_fn)
         self.assertNotIn("mechanical_damping_policy: _", freq_fn)
-        self.assertRegex(
-            freq_fn,
-            r"\*include_mechanics\s*\|\|\s*equilibrium_mechanics\.is_some\(\)\s*\|\|\s*mechanical_damping_policy\.is_some\(\)",
-        )
+        self.assertIn("validate_certified_equilibrium_mechanical_state", freq_fn)
+        self.assertIn("validate_deferred_v2_1_flags_and_gpu", freq_fn)
+        self.assertIn("equilibrium_mechanics and mechanical_damping_policy require include_mechanics=true", freq_fn)
 
-        # plan_fem_eigen must likewise bind and reject coupled mechanics
+        # plan_fem_eigen must likewise bind coupled mechanics fields and enforce certified equilibrium.
         eigen_fn = fem_rs.split("pub(crate) fn plan_fem_eigen")[1].split(
             "pub(crate) fn plan_fem_frequency_response"
         )[0]
         self.assertIn("include_mechanics,", eigen_fn)
         self.assertIn("equilibrium_mechanics,", eigen_fn)
         self.assertIn("mechanical_damping_policy,", eigen_fn)
-        self.assertRegex(
-            eigen_fn,
-            r"\*include_mechanics\s*\|\|\s*equilibrium_mechanics\.is_some\(\)\s*\|\|\s*mechanical_damping_policy\.is_some\(\)",
-        )
+        self.assertIn("validate_certified_equilibrium_mechanical_state", eigen_fn)
+        self.assertIn("validate_deferred_v2_1_flags_and_gpu", eigen_fn)
+        self.assertIn("equilibrium_mechanics and mechanical_damping_policy require include_mechanics=true", eigen_fn)
 
     def test_g_v03_to_v04_migration_fails_closed_on_v2_mechanics_owners(self) -> None:
         phys_rs = read_text("crates/fullmag-ir/src/physics_object.rs")
