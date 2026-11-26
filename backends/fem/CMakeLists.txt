@@ -462,11 +462,15 @@ add_library(fullmag_fem SHARED ${FEM_SOURCES})
 fullmag_configure_runtime_source_snapshot(fullmag_fem)
 target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_BUILD_SHARED=1)
 
+option(FULLMAG_FEM_WITH_MKL
+    "Enable Intel oneMKL PARDISO and Sparse BLAS (GNU OpenMP threading) in FEM" ON)
+
 set(FULLMAG_CUDSS_ROOT "$ENV{FULLMAG_CUDSS_ROOT}" CACHE PATH
-    "Private CUDA 12 cuDSS SDK for the native open-airbox modal factor")
+    "Private CUDA 12 cuDSS SDK for native FEM sparse direct solvers")
+set(FULLMAG_FEM_CUDSS_SUPPORTED FALSE)
 set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED FALSE)
 if(UNIX AND NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
-   FULLMAG_ENABLE_FEM_GPU AND FULLMAG_FEM_WITH_SLEPC AND FULLMAG_CUDSS_ROOT)
+   FULLMAG_ENABLE_FEM_GPU AND FULLMAG_CUDSS_ROOT)
     unset(FULLMAG_CUDSS_INCLUDE_DIR)
     unset(FULLMAG_CUDSS_INCLUDE_DIR CACHE)
     unset(FULLMAG_CUDSS_LIBRARY)
@@ -475,20 +479,28 @@ if(UNIX AND NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
         PATHS "${FULLMAG_CUDSS_ROOT}/include" NO_DEFAULT_PATH REQUIRED)
     find_library(FULLMAG_CUDSS_LIBRARY cudss
         PATHS "${FULLMAG_CUDSS_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
-    target_sources(fullmag_fem PRIVATE
-        gpu/frequency_domain/modal_cudss_shift.cpp
-        gpu/frequency_domain/modal_cudss_device_graph.cpp
-        gpu/frequency_domain/modal_augmented_ritz.cu
-        gpu/frequency_domain/modal_augmented_window.cpp
-        gpu/frequency_domain/modal_augmented_window_count.cpp
-    )
     target_include_directories(fullmag_fem PRIVATE "${FULLMAG_CUDSS_INCLUDE_DIR}")
     target_link_libraries(fullmag_fem PRIVATE
         "${FULLMAG_CUDSS_LIBRARY}" CUDA::cublas CUDA::cusparse CUDA::cusolver
     )
-    target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1
-        FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
-    set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED TRUE)
+    target_compile_definitions(fullmag_fem PRIVATE
+        FULLMAG_FEM_CUDSS_ENABLED=1
+        FULLMAG_FEM_CUDSS_POISSON_ENABLED=1
+    )
+    set(FULLMAG_FEM_CUDSS_SUPPORTED TRUE)
+    if(FULLMAG_FEM_WITH_SLEPC)
+        target_sources(fullmag_fem PRIVATE
+            gpu/frequency_domain/modal_cudss_shift.cpp
+            gpu/frequency_domain/modal_cudss_device_graph.cpp
+            gpu/frequency_domain/modal_augmented_ritz.cu
+            gpu/frequency_domain/modal_augmented_window.cpp
+            gpu/frequency_domain/modal_augmented_window_count.cpp
+        )
+        target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1)
+        set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED TRUE)
+    endif()
+else()
+    target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUDSS_ENABLED=0)
 endif()
 if(FULLMAG_FEM_CUPTI_TRACE_SUPPORTED)
     target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUPTI_TRACE_ENABLED=1
@@ -541,6 +553,36 @@ if(FULLMAG_USE_MFEM_STACK)
     endif()
     if(MFEM_USE_OPENMP)
         target_link_libraries(fullmag_fem PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    if(MFEM_USE_MPI)
+        if(NOT TARGET MPI::MPI_CXX)
+            find_package(MPI REQUIRED COMPONENTS CXX)
+        endif()
+        target_link_libraries(fullmag_fem PRIVATE MPI::MPI_CXX)
+        target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MPI=1)
+    else()
+        target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MPI=0)
+    endif()
+    if(FULLMAG_FEM_WITH_MKL)
+        include("${CMAKE_SOURCE_DIR}/cmake/FindFullmagMkl.cmake")
+        fullmag_find_mkl()
+        if(TARGET Fullmag::MklGnuThread)
+            target_link_libraries(fullmag_fem PRIVATE Fullmag::MklGnuThread)
+            target_compile_definitions(fullmag_fem PRIVATE
+                FULLMAG_WITH_MKL=1
+                FULLMAG_FEM_WITH_MKL=1
+            )
+        else()
+            target_compile_definitions(fullmag_fem PRIVATE
+                FULLMAG_WITH_MKL=0
+                FULLMAG_FEM_WITH_MKL=0
+            )
+        endif()
+    else()
+        target_compile_definitions(fullmag_fem PRIVATE
+            FULLMAG_WITH_MKL=0
+            FULLMAG_FEM_WITH_MKL=0
+        )
     endif()
     if(FULLMAG_FEM_WITH_SLEPC)
         target_compile_definitions(fullmag_fem PUBLIC FULLMAG_FEM_WITH_SLEPC=1)
@@ -1880,7 +1922,7 @@ target_include_directories(fem_cudss_poisson_budget_contract PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
-if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+if(FULLMAG_FEM_CUDSS_SUPPORTED)
     target_compile_definitions(fem_cudss_poisson_budget_contract
         PRIVATE FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
     target_link_libraries(fem_cudss_poisson_budget_contract PRIVATE CUDA::cudart)

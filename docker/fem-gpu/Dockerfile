@@ -61,6 +61,11 @@ ENV LIBCEED_REF=v0.12.0
 ENV HYPRE_REF=v3.1.0
 ENV PETSC_REF=v3.24.6
 ENV SLEPC_REF=v3.24.3
+ENV METIS_REF=v5.1.0-p12
+ENV METIS_SOURCE_COMMIT=69fb26dd042836aa16f26fb939b540c5ca71133d
+ENV PARMETIS_REF=v4.0.3-p9
+ENV PARMETIS_SOURCE_COMMIT=f5e3aab04fd5fe6e09fa02f885c1c29d349f9f8b
+ENV METIS_PREFIX=/opt/fullmag-metis
 ENV INSTALL_PREFIX=/opt/fullmag-deps
 ENV CUDA_HOME=/usr/local/cuda
 ENV CUDA_PATH=/usr/local/cuda
@@ -187,6 +192,55 @@ RUN git clone --depth 1 --branch ${HYPRE_REF} https://github.com/hypre-space/hyp
     HYPRE_CONFIGURE_FLAGS="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${configure_flags[@]}")" \
     python3 -c 'import hashlib,json,os,re; from pathlib import Path; p=Path(os.environ["INSTALL_PREFIX"])/"include/HYPRE_config.h"; s=p.read_text(); names=("HYPRE_USING_UMPIRE","HYPRE_USING_UMPIRE_DEVICE","HYPRE_USING_DEVICE_MALLOC_ASYNC","HYPRE_USING_THRUST_ASYNC"); macros={n: bool(re.search(r"^#define\s+"+re.escape(n)+r"\s+1(?:\s|$)",s,re.M)) for n in names}; out={"hypre_gpu_architectures":os.environ["HYPRE_GPU_ARCHITECTURES"],"hypre_memory_variant":os.environ["HYPRE_MEMORY_VARIANT"],"hypre_configure_flags":json.loads(os.environ["HYPRE_CONFIGURE_FLAGS"]),"hypre_config_macros":macros,"hypre_config_header_sha256":hashlib.sha256(p.read_bytes()).hexdigest()}; q=Path(os.environ["INSTALL_PREFIX"])/"share/fullmag/hypre-build-metadata.json"; q.write_text(json.dumps(out,indent=2,sort_keys=True)+chr(10))'
 
+# Build METIS 5 and ParMETIS into a neutral, CUDA-free prefix (/opt/fullmag-metis)
+# before both MFEM prefixes and both PETSc builds so /opt/fullmag-mfem-cpu stays
+# completely isolated from /opt/fullmag-deps and shares one ABI-consistent METIS/ParMETIS.
+RUN git clone --depth 1 --branch "${METIS_REF}" https://bitbucket.org/petsc/pkg-metis.git /tmp/build/metis && \
+    test "$(git -C /tmp/build/metis rev-parse HEAD)" = "${METIS_SOURCE_COMMIT}" && \
+    git clone --depth 1 --branch "${PARMETIS_REF}" https://bitbucket.org/petsc/pkg-parmetis.git /tmp/build/parmetis && \
+    test "$(git -C /tmp/build/parmetis rev-parse HEAD)" = "${PARMETIS_SOURCE_COMMIT}" && \
+    env -u LD_LIBRARY_PATH -u CMAKE_PREFIX_PATH -u PKG_CONFIG_PATH \
+      cmake -S /tmp/build/metis -B /tmp/build/metis/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=gcc \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_INSTALL_PREFIX="${METIS_PREFIX}" \
+        -DCMAKE_INSTALL_RPATH="${METIS_PREFIX}/lib" \
+        -DGKLIB_PATH=/tmp/build/metis/GKlib \
+        -DGKRAND=1 \
+        -DSHARED=1 \
+        -DMATH_LIB=-lm && \
+    env -u LD_LIBRARY_PATH -u CMAKE_PREFIX_PATH -u PKG_CONFIG_PATH \
+      cmake --build /tmp/build/metis/build -j"$(nproc)" && \
+    env -u LD_LIBRARY_PATH -u CMAKE_PREFIX_PATH -u PKG_CONFIG_PATH \
+      cmake --install /tmp/build/metis/build && \
+    env -u LD_LIBRARY_PATH -u CMAKE_PREFIX_PATH -u PKG_CONFIG_PATH \
+      cmake -S /tmp/build/parmetis -B /tmp/build/parmetis/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=mpicc \
+        -DCMAKE_C_FLAGS="-O3 -fPIC" \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_INSTALL_PREFIX="${METIS_PREFIX}" \
+        -DCMAKE_INSTALL_RPATH="${METIS_PREFIX}/lib" \
+        -DGKLIB_PATH=/tmp/build/parmetis/headers \
+        -DMETIS_PATH="${METIS_PREFIX}" \
+        -DGKRAND=1 \
+        -DSHARED=1 && \
+    env -u LD_LIBRARY_PATH -u CMAKE_PREFIX_PATH -u PKG_CONFIG_PATH \
+      cmake --build /tmp/build/parmetis/build -j"$(nproc)" && \
+    env -u LD_LIBRARY_PATH -u CMAKE_PREFIX_PATH -u PKG_CONFIG_PATH \
+      cmake --install /tmp/build/parmetis/build && \
+    chmod -R a+rX "${METIS_PREFIX}" && \
+    printf '%s\n' "${METIS_PREFIX}/lib" > /etc/ld.so.conf.d/fullmag-metis.conf && \
+    ldconfig && \
+    test -r "${METIS_PREFIX}/include/metis.h" && \
+    test -r "${METIS_PREFIX}/include/parmetis.h" && \
+    for lib in "${METIS_PREFIX}/lib/libmetis.so" "${METIS_PREFIX}/lib/libparmetis.so"; do \
+      test -r "${lib}"; \
+      ldd_out="$(ldd "${lib}")"; \
+      [[ "${ldd_out}" != *"not found"* && "${ldd_out}" != *"cuda"* && "${ldd_out}" != *"/opt/fullmag-deps"* ]]; \
+    done
+
 # Layer order follows build cost and dependency edges, not topic.  Neither
 # MFEM installation uses PETSc or SLEPc (MFEM_USE_PETSC/SLEPC stay off), so
 # both MFEM prefixes are built before PETSc: a PETSc/SLEPc configuration
@@ -220,7 +274,9 @@ RUN [[ "${FULLMAG_MFEM_BUILD_JOBS}" =~ ^[1-9][0-9]*$ ]] && \
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
       -DMFEM_USE_MPI=YES \
       -DMFEM_USE_OPENMP=YES \
-      -DMFEM_USE_METIS=NO \
+      -DMFEM_USE_METIS=YES \
+      -DMFEM_USE_METIS_5=YES \
+      -DMETIS_DIR=/opt/fullmag-metis \
       -DMFEM_USE_CUDA=YES \
       -DCMAKE_CUDA_ARCHITECTURES="${FULLMAG_CUDA_ARCHITECTURES}" \
       -DMFEM_USE_CEED=YES \
@@ -266,7 +322,9 @@ RUN cmake -S /tmp/build/mfem -B /tmp/build/mfem/build-cpu -G Ninja \
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
       -DMFEM_USE_MPI=YES \
       -DMFEM_USE_OPENMP=YES \
-      -DMFEM_USE_METIS=NO \
+      -DMFEM_USE_METIS=YES \
+      -DMFEM_USE_METIS_5=YES \
+      -DMETIS_DIR=/opt/fullmag-metis \
       -DMFEM_USE_CUDA=NO \
       -DMFEM_USE_CEED=YES \
       -DCEED_DIR=/opt/fullmag-mfem-cpu \
@@ -283,11 +341,10 @@ COPY docker/fem-gpu/patches/petsc-3.24.6-multiarch-nvcc.diff /tmp/build/petsc-3.
 ARG FULLMAG_PETSC_CUDA_ARCHITECTURES="80,89,90"
 ENV FULLMAG_PETSC_CUDA_ARCHITECTURES=${FULLMAG_PETSC_CUDA_ARCHITECTURES}
 # Sparse direct and dense kernels for both PETSc installations: MUMPS (with
-# ScaLAPACK) and METIS ordering for the exact modal Poisson LU, and OpenBLAS
-# instead of the reference netlib BLAS/LAPACK.  PETSc pins the downloaded
-# package versions for this PETSC_SOURCE_COMMIT; the resolved macros are
-# recorded in share/fullmag/petsc-build-metadata.json of each prefix.
-ARG FULLMAG_PETSC_EXTERNAL_PACKAGE_FLAGS="--download-openblas --download-metis --download-scalapack --download-mumps"
+# ScaLAPACK) and prebuilt METIS/ParMETIS from /opt/fullmag-metis for exact
+# modal/mechanical direct solves and multi-constraint partitioning, plus
+# OpenBLAS instead of reference netlib BLAS/LAPACK.
+ARG FULLMAG_PETSC_EXTERNAL_PACKAGE_FLAGS="--download-openblas --with-metis-dir=/opt/fullmag-metis --with-parmetis-dir=/opt/fullmag-metis --download-scalapack --download-mumps"
 ENV FULLMAG_PETSC_EXTERNAL_PACKAGE_FLAGS=${FULLMAG_PETSC_EXTERNAL_PACKAGE_FLAGS}
 COPY --chmod=755 docker/fem-gpu/write_petsc_build_metadata.py /usr/local/sbin/fullmag-write-petsc-build-metadata.py
 RUN git clone --depth 1 --branch ${PETSC_REF} https://gitlab.com/petsc/petsc.git /tmp/build/petsc && \
@@ -317,7 +374,7 @@ RUN git clone --depth 1 --branch ${PETSC_REF} https://gitlab.com/petsc/petsc.git
     make PETSC_DIR=/tmp/build/petsc PETSC_ARCH=arch-linux-cuda -j"$(nproc)" all && \
     make PETSC_DIR=/tmp/build/petsc PETSC_ARCH=arch-linux-cuda install && \
     python3 /usr/local/sbin/fullmag-write-petsc-build-metadata.py \
-      --prefix "${INSTALL_PREFIX}" --require MUMPS METIS SCALAPACK OPENBLAS
+      --prefix "${INSTALL_PREFIX}" --require MUMPS METIS PARMETIS SCALAPACK OPENBLAS
 
 COPY docker/fem-gpu/patches/slepc-3.24.3-krylov-residual-work.diff /tmp/build/slepc-3.24.3-krylov-residual-work.diff
 RUN git clone --depth 1 --branch ${SLEPC_REF} https://gitlab.com/slepc/slepc.git /tmp/build/slepc && \
@@ -345,7 +402,7 @@ RUN git clone --no-hardlinks /tmp/build/petsc /tmp/build/petsc-cpu && \
     make PETSC_DIR=/tmp/build/petsc-cpu PETSC_ARCH=arch-linux-cpu -j"${FULLMAG_CPU_DEPENDENCY_BUILD_JOBS}" all && \
     make PETSC_DIR=/tmp/build/petsc-cpu PETSC_ARCH=arch-linux-cpu install && \
     python3 /usr/local/sbin/fullmag-write-petsc-build-metadata.py \
-      --prefix /opt/fullmag-mfem-cpu --require MUMPS METIS SCALAPACK OPENBLAS
+      --prefix /opt/fullmag-mfem-cpu --require MUMPS METIS PARMETIS SCALAPACK OPENBLAS
 
 RUN git clone --no-hardlinks /tmp/build/slepc /tmp/build/slepc-cpu && \
     test "$(git -C /tmp/build/slepc-cpu rev-parse HEAD)" = "${SLEPC_SOURCE_COMMIT}" && \
@@ -481,6 +538,8 @@ RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
 
 COPY --from=deps /opt/fullmag-deps /opt/fullmag-deps
 COPY --from=deps /opt/fullmag-mfem-cpu /opt/fullmag-mfem-cpu
+COPY --from=deps /opt/fullmag-metis /opt/fullmag-metis
+RUN printf '%s\n' '/opt/fullmag-metis/lib' > /etc/ld.so.conf.d/fullmag-metis.conf && ldconfig
 COPY docker/fem-gpu/write_dependency_versions.py /usr/local/sbin/fullmag-write-dependency-versions.py
 
 # Nsight Systems/Compute are capture-time capabilities, not build prerequisites.
@@ -564,6 +623,42 @@ RUN set -eu; \
     ldconfig; \
     python3 /usr/local/sbin/fullmag-record-cudss-dependency.py \
       "${INSTALL_PREFIX}/share/fullmag/dependency-versions.json" "${cudss_version}" "${cudss_url}" "${cudss_sha256}" "${cudss_library}"
+
+# Pinned Intel oneMKL development package (amd64 only; arm64 stays a clean no-op).
+# Fullmag links strictly against the GNU OpenMP threading layer (libmkl_gnu_thread.so
+# + libgomp.so) and intentionally keeps Intel's OpenMP runtime directory out of ld.so.conf.d.
+ARG FULLMAG_ONEMKL_DEBIAN_VERSION="2025.0.1-14"
+ENV FULLMAG_ONEMKL_DEBIAN_VERSION=${FULLMAG_ONEMKL_DEBIAN_VERSION}
+ENV MKLROOT=/opt/intel/oneapi/mkl/latest
+RUN set -eu; \
+    arch="$(dpkg --print-architecture)"; \
+    if [ "${arch}" = "amd64" ]; then \
+      mkdir -p /etc/apt/keyrings; \
+      curl -fsSL --connect-timeout 30 --max-time 120 --retry 2 --retry-delay 2 --retry-connrefused \
+        https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+        -o /etc/apt/keyrings/oneapi-archive-keyring.asc; \
+      chmod 0644 /etc/apt/keyrings/oneapi-archive-keyring.asc; \
+      printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/oneapi-archive-keyring.asc] https://apt.repos.intel.com/oneapi all main\n' \
+        > /tmp/fullmag-oneapi.list; \
+      apt-get -o Dir::Etc::sourcelist=/tmp/fullmag-oneapi.list -o Dir::Etc::sourceparts=- \
+        -o APT::Update::Error-Mode=any update; \
+      apt-get -o Dir::Etc::sourcelist=/tmp/fullmag-oneapi.list -o Dir::Etc::sourceparts=- \
+        install -y --no-install-recommends "intel-oneapi-mkl-devel=${FULLMAG_ONEMKL_DEBIAN_VERSION}"; \
+      rm -rf /tmp/fullmag-oneapi.list /var/lib/apt/lists/*; \
+      test -r "${MKLROOT}/include/mkl_pardiso.h"; \
+      test -r "${MKLROOT}/include/mkl_spblas.h"; \
+      mkl_lib_dir="${MKLROOT}/lib"; \
+      if [ ! -r "${mkl_lib_dir}/libmkl_gnu_thread.so" ] && [ -r "${MKLROOT}/lib/intel64/libmkl_gnu_thread.so" ]; then \
+        mkl_lib_dir="${MKLROOT}/lib/intel64"; \
+      fi; \
+      test -r "${mkl_lib_dir}/libmkl_intel_lp64.so"; \
+      test -r "${mkl_lib_dir}/libmkl_gnu_thread.so"; \
+      test -r "${mkl_lib_dir}/libmkl_core.so"; \
+      printf '%s\n' "${mkl_lib_dir}" > /etc/ld.so.conf.d/fullmag-mkl.conf; \
+      ldconfig; \
+    else \
+      echo "Intel oneMKL skipped on non-amd64 architecture: ${arch}"; \
+    fi
 
 ARG FULLMAG_HYPRE_MEMORY_VARIANT="baseline"
 ENV FULLMAG_HYPRE_MEMORY_VARIANT=${FULLMAG_HYPRE_MEMORY_VARIANT}

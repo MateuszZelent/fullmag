@@ -165,6 +165,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../native/cmake/ImportFullmagFdm.cmake");
     println!("cargo:rerun-if-changed=../../native/cmake/RequireFemGpu.cmake");
     println!("cargo:rerun-if-changed=../../native/cmake/FindFullmagMfem.cmake");
+    println!("cargo:rerun-if-changed=../../native/cmake/FindFullmagMkl.cmake");
     println!("cargo:rerun-if-changed=../../native/cmake/FindFullmagWindowsModal.cmake");
     println!("cargo:rerun-if-changed=../../backends/fem/CMakeLists.txt");
     rerun_if_changed_tree("../../backends/fem/core");
@@ -180,6 +181,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FULLMAG_FEM_REQUIRE_GPU");
     println!("cargo:rerun-if-env-changed=FULLMAG_FEM_ENABLE_CUDA");
     println!("cargo:rerun-if-env-changed=FULLMAG_FEM_WITH_SLEPC");
+    println!("cargo:rerun-if-env-changed=FULLMAG_FEM_WITH_MKL");
+    println!("cargo:rerun-if-env-changed=FULLMAG_CUDSS_ROOT");
+    println!("cargo:rerun-if-env-changed=MKLROOT");
     println!("cargo:rerun-if-env-changed=FULLMAG_ENABLE_NVTX");
 
     if std::env::var_os("CARGO_FEATURE_BUILD_NATIVE").is_none() {
@@ -244,6 +248,7 @@ fn main() {
         .arg("-UPETSc_*")
         .arg("-USLEPc_*")
         .arg("-UMFEM_DIR")
+        .arg("-UFULLMAG_MKL_*")
         .arg("-UCMAKE_PREFIX_PATH")
         .arg(format!("-DCMAKE_BUILD_TYPE={}", cmake_build_type))
         .arg(format!(
@@ -282,6 +287,18 @@ fn main() {
     // Clear a previous CMake cache entry when the operator removes the prefix.
     let prefix = std::env::var("FULLMAG_FEM_DEPENDENCY_PREFIX").unwrap_or_default();
     configure.arg(format!("-DFULLMAG_FEM_DEPENDENCY_PREFIX={prefix}"));
+    // Explicitly pass cuDSS and oneMKL roots so CMakeCache.txt always refreshes
+    // when these toolchain paths are set, changed, or cleared.
+    let cudss_root = std::env::var("FULLMAG_CUDSS_ROOT").unwrap_or_default();
+    configure.arg(format!("-DFULLMAG_CUDSS_ROOT={}", cudss_root.trim()));
+    let mkl_root = std::env::var("MKLROOT").unwrap_or_default();
+    configure.arg(format!("-DMKLROOT={}", mkl_root.trim()));
+    if let Ok(with_mkl) = std::env::var("FULLMAG_FEM_WITH_MKL") {
+        let trimmed = with_mkl.trim();
+        if !trimmed.is_empty() {
+            configure.arg(format!("-DFULLMAG_FEM_WITH_MKL={trimmed}"));
+        }
+    }
     if let Ok(value) = std::env::var("FULLMAG_CUDA_ARCHITECTURES") {
         let value = value.trim();
         if !value.is_empty() {

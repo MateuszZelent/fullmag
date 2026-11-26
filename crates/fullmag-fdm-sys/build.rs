@@ -43,6 +43,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../native/cmake/ImportFullmagFdm.cmake");
     println!("cargo:rerun-if-changed=../../native/cmake/RequireFemGpu.cmake");
     println!("cargo:rerun-if-changed=../../native/cmake/FindFullmagMfem.cmake");
+    println!("cargo:rerun-if-changed=../../native/cmake/FindFullmagMkl.cmake");
     println!("cargo:rerun-if-changed=../../native/cmake/FindFullmagWindowsModal.cmake");
     println!("cargo:rerun-if-changed=../../backends/fdm/CMakeLists.txt");
     println!("cargo:rerun-if-changed=../../backends/fdm/api");
@@ -53,6 +54,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FULLMAG_FDM_NATIVE_BUILD_ROOT");
     println!("cargo:rerun-if-env-changed=FULLMAG_DIRECT_COMPOSE");
     println!("cargo:rerun-if-env-changed=FULLMAG_FDM_CUDA_ARCHITECTURES");
+    println!("cargo:rerun-if-env-changed=FULLMAG_CUDSS_ROOT");
+    println!("cargo:rerun-if-env-changed=MKLROOT");
+    println!("cargo:rerun-if-env-changed=FULLMAG_FDM_ENABLE_MKL");
+    println!("cargo:rerun-if-env-changed=FULLMAG_FDM_ENABLE_MPI");
 
     let build_native_cuda = std::env::var_os("CARGO_FEATURE_BUILD_NATIVE").is_some();
     let build_native_cpu = std::env::var_os("CARGO_FEATURE_BUILD_NATIVE_CPU").is_some();
@@ -109,6 +114,24 @@ fn main() {
         "-DFULLMAG_FDM_CUDA_ARCHITECTURES={}",
         fdm_cuda_architectures.trim()
     ));
+    // Explicitly pass cuDSS and oneMKL roots so CMakeCache.txt always refreshes
+    // when these toolchain paths are set, changed, or cleared.
+    let cudss_root = std::env::var("FULLMAG_CUDSS_ROOT").unwrap_or_default();
+    configure.arg(format!("-DFULLMAG_CUDSS_ROOT={}", cudss_root.trim()));
+    let mkl_root = std::env::var("MKLROOT").unwrap_or_default();
+    configure.arg(format!("-DMKLROOT={}", mkl_root.trim()));
+    if let Ok(enable_mkl) = std::env::var("FULLMAG_FDM_ENABLE_MKL") {
+        let trimmed = enable_mkl.trim();
+        if !trimmed.is_empty() {
+            configure.arg(format!("-DFULLMAG_FDM_ENABLE_MKL={trimmed}"));
+        }
+    }
+    if let Ok(enable_mpi) = std::env::var("FULLMAG_FDM_ENABLE_MPI") {
+        let trimmed = enable_mpi.trim();
+        if !trimmed.is_empty() {
+            configure.arg(format!("-DFULLMAG_FDM_ENABLE_MPI={trimmed}"));
+        }
+    }
     let configure_status = configure
         .status()
         .expect("cmake not found; install cmake, set FULLMAG_CMAKE, or set FULLMAG_FDM_LIB_DIR to a prebuilt native backend");
