@@ -1,0 +1,121 @@
+{
+  "document": {
+    "path": "docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "Mode 1 prescribed_strain implemented; SubMesh, MITC6/EAS-1, Generalized-alpha, oneMKL PARDISO, and ParMETIS planned in PR-5."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "documented",
+      "reason": "Mode 1 CUDA kernels source-visible; GpuElasticCudssSolver, libCEED, and dual-path Hypre 3.1.0 planned in PR-5; GPU runtime parity not yet qualified."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "FDM small-strain magnetoelasticity is owned by docs/physics/0710-fdm-magnetoelastic-small-strain.md."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "FDM small-strain magnetoelasticity is owned by docs/physics/0710-fdm-magnetoelastic-small-strain.md."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-fem-submesh-weak-form",
+      "symbols": ["u_h_w_h", "M_D_K", "K_tilde", "rho_inf", "c_M", "phi_stiff", "Sigma_mag", "B_bar", "Z_LK", "d_null", "zeta_mel", "tau_res"],
+      "sources": ["source-fem-cpu-prescribed", "source-fem-gpu-prescribed", "source-ir-fem-plan", "source-bc-fem", "source-output-fem"]
+    }
+  ],
+  "symbols": [
+    {"id": "u_h_w_h", "latex": "$\\mathbf{u}_h, \\mathbf{w}_h$", "meaning": "finite-element displacement and test fields in $\\mathcal{U}_h$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "M_D_K", "latex": "$\\mathbf{M}, \\mathbf{D}, \\mathbf{K}$", "meaning": "consistent mass, damping, and elastic stiffness matrices", "si_unit": "$\\mathrm{kg}, \\mathrm{N\\,s\\,m^{-1}}, \\mathrm{N\\,m^{-1}}$"},
+    {"id": "K_tilde", "latex": "$\\widetilde{\\mathbf{K}}(\\Delta t)$", "meaning": "mass-scaled Generalized-$\\alpha$ dynamic matrix", "si_unit": "$\\mathrm{kg}$"},
+    {"id": "rho_inf", "latex": "$\\rho_\\infty$", "meaning": "Generalized-$\\alpha$ high-frequency spectral radius", "si_unit": "$1$"},
+    {"id": "c_M", "latex": "$c_M$", "meaning": "Chung–Hulbert mass coefficient $1 - \\alpha_m = (2-\\rho_\\infty)/(1+\\rho_\\infty)$", "si_unit": "$1$"},
+    {"id": "phi_stiff", "latex": "$\\phi_{\\text{stiff}}$", "meaning": "super-CFL kinematic predictor stiffness filter", "si_unit": "$1$"},
+    {"id": "Sigma_mag", "latex": "$\\boldsymbol{\\Sigma}^{\\text{mag}}$", "meaning": "combined asymmetric magnetic stress $\\boldsymbol{\\sigma}^{\\text{mel}} + \\boldsymbol{\\sigma}^{\\text{rot}}$", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "B_bar", "latex": "$\\bar{\\mathbf{B}}$", "meaning": "anti-locking projected strain-displacement matrix", "si_unit": "$\\mathrm{m^{-1}}$"},
+    {"id": "Z_LK", "latex": "$\\mathbf{Z}_{\\text{LK}}$", "meaning": "Lysmer–Kuhlemeyer boundary impedance tensor", "si_unit": "$\\mathrm{kg\\,m^{-2}\\,s^{-1}}$"},
+    {"id": "d_null", "latex": "$d_{\\text{null}}$", "meaning": "total multi-component rigid-body nullspace dimension", "si_unit": "$1$"},
+    {"id": "zeta_mel", "latex": "$\\zeta_{\\text{mel}}$", "meaning": "dimensionless magnetoelastic coupling strength parameter", "si_unit": "$1$"},
+    {"id": "tau_res", "latex": "$\\tau_{\\text{rel}}, \\tau_{\\text{abs}}$", "meaning": "explicit Euclidean residual acceptance tolerances", "si_unit": "$1, \\mathrm{kg\\,m}$"}
+  ],
+  "sources": [
+    {
+      "id": "source-fem-cpu-prescribed",
+      "path": "backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp",
+      "symbol": "compute_magnetoelastic_field",
+      "responsibility": "Mode 1 FEM CPU prescribed-strain evaluator with Voigt engineering-shear conversion."
+    },
+    {
+      "id": "source-fem-gpu-prescribed",
+      "path": "backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu",
+      "symbol": "fullmag_cuda_magnetoelastic_field_energy_blocks",
+      "responsibility": "Mode 1 FEM GPU prescribed-strain CUDA kernel launcher."
+    },
+    {
+      "id": "source-ir-fem-plan",
+      "path": "docs/specs/problem-ir-magnetoelastic-v1.md",
+      "symbol": "DOC-ANCHOR:mel-ir-fem-submesh-solver-plan",
+      "responsibility": "Planned v2 FEM SubMesh, MITC6/EAS-1, split quadrature, Tet policy, multi-component RBM, Generalized-alpha, cuDSS, Hypre, and ParMETIS contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "source-bc-fem",
+      "path": "docs/specs/mechanical-bc-policy-v0.md",
+      "symbol": "DOC-ANCHOR:mel-bc-free-surface-and-interface",
+      "responsibility": "Planned v2 FEM natural free-surface and FM/NM variational BC contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "source-output-fem",
+      "path": "docs/specs/output-naming-policy-magnetoelastic-v1.md",
+      "symbol": "DOC-ANCHOR:mel-output-canonical-fields-and-scalars",
+      "responsibility": "Planned v2 FEM mechanical observable export contract.",
+      "evidence_status": "planned_contract"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "fm.FemMechanicsOptions.displacement_order",
+        "type": "int",
+        "default": "1",
+        "si_unit": "$1$",
+        "validation": "1 or 2",
+        "meaning": "polynomial order $p_u$ of $\\mathcal{U}_h$",
+        "backend_support": "FEM CPU/GPU (planned v2)",
+        "problem_ir": "fem_plan.mechanics.displacement_order"
+      },
+      {
+        "python": "fm.FemMechanicsOptions.rho_inf",
+        "type": "float",
+        "default": "0.90",
+        "si_unit": "$1$",
+        "validation": "0.0 <= rho_inf <= 1.0",
+        "meaning": "Generalized-$\\alpha$ spectral radius at infinity",
+        "backend_support": "FEM CPU/GPU (planned v2)",
+        "problem_ir": "fem_plan.mechanics.rho_inf"
+      },
+      {
+        "python": "fm.FemMechanicsOptions.linear_solver",
+        "type": "str",
+        "default": "\"auto\"",
+        "si_unit": "$1$",
+        "validation": "auto, direct, or krylov_amg",
+        "meaning": "mechanical linear solver policy",
+        "backend_support": "FEM CPU/GPU (planned v2)",
+        "problem_ir": "fem_plan.mechanics.linear_solver"
+      }
+    ]
+  }
+}

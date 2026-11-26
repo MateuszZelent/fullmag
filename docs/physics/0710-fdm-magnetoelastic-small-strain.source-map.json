@@ -1,0 +1,128 @@
+{
+  "document": {
+    "path": "docs/physics/0710-fdm-magnetoelastic-small-strain.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "documented",
+      "reason": "Mode 1 prescribed_strain AoS/SoA implemented; staggered Virieux, Schur BDF2 closure, and IMEX-z HEVI planned in PR-4."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "planned",
+      "reason": "CUDA 3.5D Virieux ping-pong and IMEX-z Thomas kernels planned in PR-4; GPU runtime parity not yet qualified."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "FEM small-strain magnetoelasticity is owned by docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "FEM small-strain magnetoelasticity is owned by docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-fdm-virieux-adjoint",
+      "symbols": ["u_f", "v_f", "m_c", "H_mel_c", "U_elim", "theta_c", "V_c"],
+      "sources": ["source-fdm-hmel", "source-fdm-soa", "source-ir-fdm-plan", "source-bc-fdm-schur"]
+    },
+    {
+      "id": "eq-fdm-imex-z-hevi",
+      "symbols": ["C_KM", "eta_KM", "alpha_z", "alpha_kv_z", "T_z", "dt_imex_hyp", "c_safety"],
+      "sources": ["source-ir-fdm-plan", "source-bc-fdm-pml"]
+    }
+  ],
+  "symbols": [
+    {"id": "u_f", "latex": "$\\mathbf{u}_f$", "meaning": "face-staggered mechanical displacement", "si_unit": "$\\mathrm{m}$"},
+    {"id": "v_f", "latex": "$\\mathbf{v}_f$", "meaning": "face-staggered mechanical velocity", "si_unit": "$\\mathrm{m\\,s^{-1}}$"},
+    {"id": "m_c", "latex": "$\\mathbf{m}_c$", "meaning": "cell-centered reduced magnetization", "si_unit": "$1$"},
+    {"id": "H_mel_c", "latex": "$\\mathbf{H}_{\\text{mel},c}$", "meaning": "cell-centered magnetoelastic effective field", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "U_elim", "latex": "$\\mathcal{U}_{\\text{mech+mel},h}^{\\text{elim}}$", "meaning": "Schur-eliminated discrete mechanical and coupling potential", "si_unit": "$\\mathrm{J}$"},
+    {"id": "theta_c", "latex": "$\\theta_c$", "meaning": "interface-only anisotropic stiffness stabilizer", "si_unit": "$1$"},
+    {"id": "C_KM", "latex": "$\\mathbf{C}_{\\text{KM},c}$", "meaning": "Kelvin–Mandel orthonormal stiffness matrix", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "eta_KM", "latex": "$\\boldsymbol{\\eta}_{\\text{KM},c}$", "meaning": "Kelvin–Mandel orthonormal viscosity matrix", "si_unit": "$\\mathrm{Pa\\,s}$"},
+    {"id": "alpha_z", "latex": "$\\alpha_{z,c}$", "meaning": "IMEX-$z$ vertical elastic stabilization factor", "si_unit": "$1$"},
+    {"id": "alpha_kv_z", "latex": "$\\alpha_{\\text{KV},z,c}$", "meaning": "IMEX-$z$ adaptive vertical viscous stabilization factor", "si_unit": "$1$"},
+    {"id": "T_z", "latex": "$\\mathbf{T}_z$", "meaning": "column scalar tridiagonal Thomas operator", "si_unit": "$\\mathrm{kg}$"},
+    {"id": "dt_imex_hyp", "latex": "$\\Delta t_{\\text{IMEX-}z}^{\\text{hyp}}$", "meaning": "horizontal hyperbolic CFL limit for IMEX-$z$", "si_unit": "$\\mathrm{s}$"},
+    {"id": "V_c", "latex": "$V_c$", "meaning": "FDM cell volume $\\Delta x \\Delta y \\Delta z$", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "c_safety", "latex": "$c_{\\text{safety}}$", "meaning": "CFL safety factor", "si_unit": "$1$"}
+  ],
+  "sources": [
+    {
+      "id": "source-fdm-hmel",
+      "path": "crates/fullmag-engine/src/magnetoelastic.rs",
+      "symbol": "h_mel_single_with_ms",
+      "responsibility": "Mode 1 prescribed-strain single-cell effective field evaluator (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-soa",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fields/magnetoelastic.rs",
+      "symbol": "magnetoelastic_field_add_into_soa",
+      "responsibility": "Mode 1 FDM CPU SoA hot-path field accumulator."
+    },
+    {
+      "id": "source-ir-fdm-plan",
+      "path": "docs/specs/problem-ir-magnetoelastic-v1.md",
+      "symbol": "DOC-ANCHOR:mel-ir-fdm-virieux-imex-plan",
+      "responsibility": "Planned v2 FDM Virieux, stabilizer, Kelvin-Mandel CFL, Hermite multirate, and IMEX-z HEVI contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "source-bc-fdm-schur",
+      "path": "docs/specs/mechanical-bc-policy-v0.md",
+      "symbol": "DOC-ANCHOR:mel-bc-free-surface-and-interface",
+      "responsibility": "Planned v2 FDM viscoelastic BDF2 Schur ghost closure on 6 faces and 12 corner edges.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "source-bc-fdm-pml",
+      "path": "docs/specs/mechanical-bc-policy-v0.md",
+      "symbol": "DOC-ANCHOR:mel-bc-periodic-absorbing-pml",
+      "responsibility": "Planned v2 FDM periodic, impedance, and ADE-CFS-PML boundary contract.",
+      "evidence_status": "planned_contract"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "fm.FdmMechanicsOptions.layout",
+        "type": "str",
+        "default": "\"virieux_split_anis\"",
+        "si_unit": "$1$",
+        "validation": "virieux_split_anis, plane_stress_2d, or lebedev",
+        "meaning": "staggered FDM mechanical grid layout",
+        "backend_support": "FDM CPU/GPU (planned v2)",
+        "problem_ir": "fdm_plan.mechanics.mechanical_layout"
+      },
+      {
+        "python": "fm.FdmMechanicsOptions.time_scheme",
+        "type": "str",
+        "default": "\"auto\"",
+        "si_unit": "$1$",
+        "validation": "auto, velocity_verlet, imex_z_hevi, or hht_alpha",
+        "meaning": "FDM elastodynamics time integration scheme",
+        "backend_support": "FDM CPU/GPU (planned v2)",
+        "problem_ir": "fdm_plan.mechanics.time_scheme"
+      },
+      {
+        "python": "fm.FdmMechanicsOptions.cfl_safety",
+        "type": "float",
+        "default": "0.90",
+        "si_unit": "$1$",
+        "validation": "0 < cfl_safety <= 0.95",
+        "meaning": "safety multiplier applied to Kelvin–Mandel CFL",
+        "backend_support": "FDM CPU/GPU (planned v2)",
+        "problem_ir": "fdm_plan.mechanics.cfl_safety"
+      }
+    ]
+  }
+}

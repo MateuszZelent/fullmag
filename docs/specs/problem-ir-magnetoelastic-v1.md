@@ -1,115 +1,130 @@
 # ProblemIR Magnetoelastic Extension v1
 
-- Status: draft
-- Last updated: 2026-03-31
+- Status: reference contract (v1 backward-compatible + v2 bidirectional phonon-magnetoelastic extension)
+- Last updated: 2026-11-26
 - Parent spec: `docs/specs/problem-ir-v0.md`
-- Related physics: `docs/physics/0700-shared-magnetoelastic-semantics.md`
+- Related physics notes: `docs/physics/0700-shared-magnetoelastic-semantics.md`, `docs/physics/0710-fdm-magnetoelastic-small-strain.md`, `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`, `docs/physics/0725-coupled-magnon-polaron-frequency-domain.md`
 
 ---
 
 ## 1. Purpose
 
-This spec defines the magnetoelastic extensions to `ProblemIR`. All new types are additive —
-existing IRs without magnetoelastic fields remain valid via `#[serde(default)]`.
+This specification defines the canonical `ProblemIR` schema for magnetoelasticity and bidirectional
+phonon–magnon coupling across `FDM CPU`, `FDM GPU`, `FEM CPU`, and `FEM GPU`. All v1 fields from
+`crates/fullmag-ir/src/mechanics.rs` remain backward compatible via `#[serde(default)]`, while v2
+adds multi-domain $\Omega_{\text{mech}} = \Omega_{\text{FM}} \cup \Omega_{\text{NM}}$ elasticity,
+full crystal symmetry with Bond rotation $\mathbf{R} \in SO(3)$, Melcher lattice rotation
+$\omega_{ij}$, explicit `anisotropy_reference`, acoustic drives, FDT thermal phonon baths, and
+coupled frequency-domain $(k, \omega)$ descriptors.
 
-## 2. New top-level sections
+---
 
-### 2.1 `ElasticMaterialIR`
+## 2. Legacy v1 additive sections (preserved for backward compatibility)
+
+Existing `crates/fullmag-ir/src/mechanics.rs` structures (`ElasticMaterialIR`, `ElasticBodyIR`,
+`MagnetostrictionLawIR`, `MechanicalBoundaryConditionIR`, `MechanicalLoadIR`,
+`EnergyTermIR::Magnetoelastic`, `MechanicsIR`) remain valid and continue to deserialize unchanged.
+
+(mel-ir-elasticity-module)=
+## 3. Multi-domain elasticity module (`ObjectElasticityModuleIR`)
+
+The computational universe decomposes into $\overline{\Omega_{\text{universe}}} = \overline{\Omega_{\text{FM}}} \cup \overline{\Omega_{\text{NM}}} \cup \overline{\Omega_{\text{air}}}$
+with $\Omega_{\text{mech}} := \operatorname{int}(\overline{\Omega_{\text{FM}}} \cup \overline{\Omega_{\text{NM}}})$.
+Air/vacuum $\Omega_{\text{air}}$ never carries mechanical DOFs. Both ferromagnetic objects
+($\Omega_{\text{FM}}$) and non-magnetic phonon solids ($\Omega_{\text{NM}}$, e.g. $\text{GGG}$,
+$\text{LiNbO}_3$, $\text{SiO}_2$, $\text{Al}$) attach an explicit `ObjectElasticityModuleIR`:
 
 ```rust
-pub struct ElasticMaterialIR {
-    pub name: String,
-    pub c11: f64,                           // Pa
-    pub c12: f64,                           // Pa
-    pub c44: f64,                           // Pa
-    pub density: f64,                       // kg/m³
-    pub mechanical_damping: Option<f64>,    // dimensionless (for elastodynamics)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "symmetry", rename_all = "snake_case")]
+pub enum StiffnessTensorIR {
+    Isotropic { lambda_pa: f64, mu_pa: f64 },
+    Cubic { c11_pa: f64, c12_pa: f64, c44_pa: f64 },
+    Tetragonal4mmm { c11_pa: f64, c12_pa: f64, c13_pa: f64, c33_pa: f64, c44_pa: f64, c66_pa: f64 },
+    Hexagonal { c11_pa: f64, c12_pa: f64, c13_pa: f64, c33_pa: f64, c44_pa: f64 },
+    Trigonal3m { c11_pa: f64, c12_pa: f64, c13_pa: f64, c14_pa: f64, c33_pa: f64, c44_pa: f64 },
+    Orthorhombic {
+        c11_pa: f64, c12_pa: f64, c13_pa: f64,
+        c22_pa: f64, c23_pa: f64, c33_pa: f64,
+        c44_pa: f64, c55_pa: f64, c66_pa: f64,
+    },
+    /// Symmetric 6x6 Voigt matrix in [11, 22, 33, 23, 13, 12] order, upper triangle row-major.
+    AnisotropicVoigt21 { upper_triangle_pa: [f64; 21] },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MechanicalDampingIR {
+    None,
+    MassProportional { eta_m_per_s: f64 },
+    KelvinVoigt { viscosity_voigt_pa_s: [f64; 21] },
+    Rayleigh { alpha_r_per_s: f64, beta_r_s: f64 },
+    Combined { eta_m_per_s: f64, viscosity_voigt_pa_s: [f64; 21] },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ObjectElasticityModuleIR {
+    pub id: String,
+    pub object_id: String,
+    pub density_kg_m3: f64,
+    pub stiffness: StiffnessTensorIR,
+    pub crystal_rotation_so3: Option<[[f64; 3]; 3]>,
+    pub damping: MechanicalDampingIR,
+    pub absorbing_boundary: Option<AbsorbingBoundaryIR>,
+    pub thermal_bath_enabled: bool,
 }
 ```
 
-Validation:
-- `name` non-empty and unique,
-- `c11`, `c12`, `c44` finite and positive,
-- `density` positive,
-- `mechanical_damping` non-negative when present.
+Validation rules:
+- Born mechanical stability: $\mathbf{C}_V^{\text{lab}} = \mathbf{M}_\sigma(\mathbf{R})\mathbf{C}_V^{\text{cryst}}\mathbf{M}_\sigma^{\mathsf{T}}(\mathbf{R}) \succ 0$ (all 6 eigenvalues strictly positive).
+- `density_kg_m3 > 0`, `crystal_rotation_so3` orthonormal with $\det\mathbf{R} = +1$ (within $10^{-12}$).
+- `MechanicalDampingIR` variants are mutually disjoint (no double-counting between `Rayleigh` and `Combined`), with $\eta_M \ge 0$ and $\boldsymbol{\eta}_V \succeq 0$; default damping is strictly `None` (`0.0`).
 
-### 2.2 `ElasticBodyIR`
+(mel-ir-magnetoelastic-module)=
+## 4. Magnetoelastic coupling module (`ObjectMagnetoelasticModuleIR`)
 
-```rust
-pub struct ElasticBodyIR {
-    pub name: String,
-    pub geometry: String,           // references GeometryIR entry
-    pub elastic_material: String,   // references ElasticMaterialIR
-}
-```
-
-Validation:
-- `name` non-empty and unique,
-- `geometry` references an existing geometry entry,
-- `elastic_material` references an existing `ElasticMaterialIR`.
-
-### 2.3 `MagnetostrictionLawIR`
+Attached exclusively to ferromagnetic objects (`object_id` $\in \Omega_{\text{FM}}$):
 
 ```rust
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MagnetostrictionLawIR {
     Cubic { name: String, b1: f64, b2: f64 },
     Isotropic { name: String, lambda_s: f64 },
+    Hexagonal { name: String, b1_pa: f64, b2_pa: f64, b3_pa: f64, b4_pa: f64 },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnisotropyReferenceIR {
+    #[default]
+    StressFree,
+    Clamped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ObjectMagnetoelasticModuleIR {
+    pub id: String,
+    pub object_id: String,
+    pub law: MagnetostrictionLawIR,
+    pub include_lattice_rotation: bool,
+    pub include_shape_rotation: bool,
+    pub include_barnett_gyromagnetic: bool,
+    pub anisotropy_reference: AnisotropyReferenceIR,
 }
 ```
 
-Validation:
-- `name` non-empty and unique,
-- `b1`, `b2`, `lambda_s` finite (may be negative — sign encodes coupling direction).
+Validation and semantic rules:
+- Bidirectional modes create a `PhysicsGraphIR` dependency `elasticity_to_magnetoelastic` requiring an active `ObjectElasticityModuleIR` on the same `object_id`; missing elasticity fails closed (`magnetoelastic_requires_object_elasticity`).
+- `AnisotropyReferenceIR::StressFree` (default) adds $\Delta K_{c1}^{\text{ms}} = \frac{B_2^2}{2 C_{44}} - \frac{B_1^2}{C_{11}-C_{12}}$ internally so $(K_{c1}^{\text{free}}, U_{\text{eigen}})$ and $(K_{c1}^{\text{clamped}}, E_{\text{el}} + E_{\text{mel}}^{\text{sym}})$ match up to an additive constant.
+- `include_lattice_rotation = true` enables consistent $\mathcal{O}(\omega^2)$ Melcher–Bonsall coupling across $E_{\text{rot}}$, $\mathbf{H}_{\text{mel}}^{\text{rot}}$, and $\boldsymbol{\sigma}^{\text{rot}}$.
+- `include_shape_rotation = true` (thin-film $kd \ll 1$ surface-tilt correction) and `include_barnett_gyromagnetic = true` (rotational Gilbert dissipation $\partial_t\mathbf{m} - \boldsymbol{\Omega}_{\text{lat}}\times\mathbf{m}$) are represented in IR and fail closed in the v2.0 planner until v2.1 qualification.
 
-### 2.4 `MechanicalBoundaryConditionIR`
-
-See `docs/specs/mechanical-bc-policy-v0.md` for full spec.
-
-### 2.5 `MechanicalLoadIR`
-
-```rust
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum MechanicalLoadIR {
-    BodyForce { f: [f64; 3] },              // N/m³
-    PrescribedStrain { strain: [f64; 6] },  // Voigt notation
-    PrescribedStress { stress: [f64; 6] },  // Voigt notation, Pa
-}
-```
-
-### 2.6 `EnergyTermIR::Magnetoelastic`
-
-New variant in the existing `EnergyTermIR` enum:
+(mel-ir-mechanics-modes-and-drives)=
+## 5. Execution modes, acoustic drives, and equilibrium handoff
 
 ```rust
-Magnetoelastic {
-    magnet: String,   // references MagnetIR name
-    body: String,     // references ElasticBodyIR name
-    law: String,      // references MagnetostrictionLawIR name
-}
-```
-
-Validation:
-- `magnet` references an existing `MagnetIR`,
-- `body` references an existing `ElasticBodyIR`,
-- `law` references an existing `MagnetostrictionLawIR`,
-- the `MagnetIR` geometry and `ElasticBodyIR` geometry must be compatible (same or overlapping domain).
-
-### 2.7 `MechanicsIR` — dynamics block
-
-Extension to `DynamicsIR::Llg`:
-
-```rust
-pub enum DynamicsIR {
-    Llg {
-        gyromagnetic_ratio: f64,
-        integrator: String,
-        fixed_timestep: Option<f64>,
-        adaptive_timestep: Option<AdaptiveTimeStepIR>,
-        mechanics: Option<MechanicsIR>,   // NEW
-    },
-}
-
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MechanicsIR {
     PrescribedStrain,
@@ -118,57 +133,65 @@ pub enum MechanicsIR {
         picard_tolerance: f64,
     },
     Elastodynamics {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         mechanical_dt: Option<f64>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AcousticDriveIR {
+    IdtTraction {
+        drive_id: String,
+        object_id: String,
+        surface: String,
+        center_m: [f64; 3],
+        direction: [f64; 3],
+        pitch_m: f64,
+        finger_pairs: u32,
+        traction_amplitude_pa: [f64; 3],
+        frequency_hz: f64,
+    },
+    PiezoVolumeStress {
+        drive_id: String,
+        object_id: String,
+        piezo_tensor_c_m2: [f64; 18],
+        e_field_v_m: [f64; 3],
+    },
+    ThomsenLaserPulse {
+        drive_id: String,
+        object_id: String,
+        sigma_peak_pa: f64,
+        optical_penetration_m: f64,
+        beam_radius_m: f64,
+        rise_time_s: f64,
+        cool_time_s: f64,
     },
 }
 ```
 
-## 3. Extended `ProblemIR`
+- **Equilibrium handoff (`EquilibriumMechanicalStateIR`):** A quasistatic relaxation stage (`add_relax(..., mechanics="quasistatic")`) publishes a certified `(m0, u0, eps0, H_mel0)` snapshot with `elastic_residual_norm <= 1e-10` and Fredholm balance verification per free component $s$, consumed by downstream `add_run`, `add_eigenmodes`, and `add_frequency_response` stages.
+- **No silent fallback:** Requested execution lane, mechanics mode, and solver policy are preserved separately from resolved backend realization in provenance.
 
-```rust
-pub struct ProblemIR {
-    // ... all existing fields unchanged ...
+(mel-ir-fdm-virieux-imex-plan)=
+## 6. FDM planner contract (`FdmMechanicalPlanIR`)
 
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub elastic_bodies: Vec<ElasticBodyIR>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub elastic_materials: Vec<ElasticMaterialIR>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub magnetostriction_laws: Vec<MagnetostrictionLawIR>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mechanical_bcs: Vec<MechanicalBoundaryConditionIR>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mechanical_loads: Vec<MechanicalLoadIR>,
-}
-```
+- `mechanical_layout`: `"virieux_split_anis"` (production default, requiring $N_\alpha^{\text{mech}} \ge 2$ on non-periodic axes), `"plane_stress_2d"` (dedicated monolayer mode for $N_z^{\text{mech}} = 1$), or `"lebedev"` (4-subgrid layout recommended when interface stabilizer $\min_c \theta_c < 0.5$). Legacy collocated layouts are disallowed for production bidirectional FDM.
+- Interface stabilizer $\theta_c \in (0, 1]$ applies **strictly on heterogeneous interface cells** where $\underline{C}_{aa,c}^{\text{harm}} < C'_{aa,c} - \epsilon_{\text{tol}}$, with $\theta_c \equiv 1$ unconditionally on homogeneous cells and soft single-cell layers.
+- Time integrators: explicit symplectic `Velocity-Verlet` with Kelvin–Mandel CFL bound and `Stage-Synchronized Hermite Multirate` (mandatory Hermite corrector preserving FSAL, coupled error norm $\eta = \max(\eta_m, \eta_u)$); vertically implicit `IMEX-z HEVI` ($\beta_z = 1/2$, 3 scalar Thomas solves per column, adaptive viscous multiplier $\alpha_{\text{KV},z,c}$, 2-stage trapezoidal `PC2`); and 3D implicit `HHT-alpha`/`Newmark-beta`.
 
-All new fields use `#[serde(default)]` so existing IR payloads deserialize without changes.
+(mel-ir-fem-submesh-solver-plan)=
+## 7. FEM planner contract (`FemMechanicalPlanIR`)
 
-## 4. Backward compatibility
+- Extracts conformal `mfem::SubMesh` / `mfem::ParSubMesh` over $\Omega_{\text{mech}} = \Omega_{\text{FM}} \cup \Omega_{\text{NM}}$, discarding $\Omega_{\text{air}}$ and all `Pyramid5` transition elements, with `FaceKey` boundary-attribute reconstruction on $\partial\Omega_{\text{mech}} \cap \partial\Omega_{\text{air}}$.
+- Element policy: `Prism6` uses `MITC6/ANS + EAS-1` with split quadrature (`3x2 = 6` pts for stiffness vs. `6x2 = 12` pts of order $2p_m + p_u$ for $m^2\nabla w$, elevated to $4p_m + p_u$ when fourth-order anisotropies $K_{c1}, K_{u2}$ enter $\boldsymbol{\sigma}^{\text{rot}}$); `Tet4` fails closed for $\nu_{\text{eff}} \ge 0.48$; `Tet10` applies $\bar{\mathbf{B}}$ ($P_2/P_0$) for $0.45 < \nu_{\text{eff}} < 0.499$ and fails closed for $\nu_{\text{eff}} \ge 0.499$ pending `v2.1` Taylor–Hood $P_2/P_1^{\text{cont}}$.
+- Multi-component RBM nullspace handling ($d_{\text{null}} \le 6 N_{\text{free\_comp}}$, reduced $6 \to 4$ on easy-axis equilibria), quadrature-point FDT noise sampling for consistent mass matrices, `Generalized-alpha` ($c_M = 1 - \alpha_m = \frac{2-\rho_\infty}{1+\rho_\infty}$) with stiffness filter $\phi_{\text{stiff}}$ and 1-iteration Defect-Correction `RK45`.
+- Linear solvers: `GpuElasticCudssSolver` (cuDSS SPD + Frozen-Factor PCG accepted strictly via explicit Euclidean residual $\|b - Ax\|_2 \le \tau_{\text{rel}}\|b\|_2 + \tau_{\text{abs}}$), dual-path `Hypre 3.1.0` GPU `BoomerAMG`, `oneMKL PARDISO` (upper CSR for symmetric/Hermitian, full CSR for `mtype = 13`), and 3-weight `ParMETIS` (`ncon = 3`, `adjwgt = 50` on $\Gamma_{\text{FM/NM}}$).
 
-- Existing `ProblemIR` payloads with no magnetoelastic fields deserialize identically.
-- Empty vectors (`elastic_bodies: []`) are skipped during serialization.
-- `DynamicsIR::Llg.mechanics` defaults to `None`.
-- No changes to any existing field names or semantics.
+(mel-ir-coupled-frequency-domain)=
+## 8. Coupled frequency-domain contract (`modal_eigen` and `driven_response`)
 
-## 5. Validation rules
-
-### 5.1 Semantic validation (Rust-side)
-
-When `Magnetoelastic` energy term is present:
-- at least one `ElasticBodyIR` must exist,
-- at least one `ElasticMaterialIR` must exist,
-- at least one `MagnetostrictionLawIR` must exist,
-- referenced names must resolve.
-
-When `mechanics` is `Some(...)` in `DynamicsIR`:
-- at least one `Magnetoelastic` energy term must exist,
-- `picard_tolerance` and `max_picard_iterations` must be positive (for quasistatic),
-- `mechanical_dt` must be positive when provided (for elastodynamics).
-
-### 5.2 Capability check
-
-The planner must verify that the requested backend supports the mechanics mode:
-- `PrescribedStrain`: requires at least `internal-reference` for `Magnetoelastic`,
-- `QuasistaticElasticity`: requires `public-executable` for `Magnetoelastic`,
-- `Elastodynamics`: not yet supported (rejected by planner).
+Extends `StudyIR` frequency-domain stages with `include_mechanics: bool`, `equilibrium_source: Option<String>`, and `mechanical_damping_policy`:
+- Canonical phasor convention $\exp(+\mathrm{i}\omega t)$ with $\lambda = \mathrm{i}\omega = -\Gamma + \mathrm{i}\omega_r$ ($\Gamma = \operatorname{Im}\omega \ge 0$) and Floquet phase `exp_minus_i_k_dot_delta_r`.
+- Mandatory diagonal congruence scaling $\widetilde{L}_{\text{mp}} = E_{\text{scale}}^{-1} S_L^{\mathsf{T}} L_{\text{mp}} S$, $\widetilde{B}_{\text{mp}} = \omega_{\text{ref}} E_{\text{scale}}^{-1} S_L^{\mathsf{T}} B_{\text{mp}} S$ reducing $\kappa \sim 10^{21}$ to $\mathcal{O}(1)$.
+- Exact Schur elimination of $\delta\mathbf{v}$ inside shift-and-invert solves, lossless HBAR Sylvester inertia counting (`MUMPS ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0`, `INFOG(1)==0, INFOG(28)==0`, checking the full static Hessian kernel $\mathcal{H}_{\text{stat}}$), two-matrix `SLEPc EPS_GNHEP` (`STSINVERT`, `STSetShift(st, omega_target)`, `EPS_TARGET_MAGNITUDE`) as default/fallback for `EPS_GHIEP`, and unscaled physical hybridization index $\chi_{\text{ph}}^{(n)}$ from $\Psi^{(n)} = S\widetilde{\Psi}^{(n)}$.

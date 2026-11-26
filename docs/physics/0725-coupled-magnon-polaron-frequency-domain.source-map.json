@@ -1,0 +1,124 @@
+{
+  "document": {
+    "path": "docs/physics/0725-coupled-magnon-polaron-frequency-domain.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "planned",
+      "reason": "Coupled 3D floquet_airbox and 2.5D waveguide pencil with SLEPc/MUMPS planned in PR-6; runtime parity not yet qualified."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "planned",
+      "reason": "Congruently scaled complex cuDSS shift-invert and driven response planned in PR-6; GPU runtime parity not yet qualified."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "planned",
+      "reason": "Congruently scaled 1D-in-z Virieux Floquet-Bloch operator planned in PR-6."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "planned",
+      "reason": "Congruently scaled 1D-in-z Virieux Floquet-Bloch cuSOLVER lane planned in PR-6; GPU runtime parity not yet qualified."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-mp-coupled-pencil",
+      "symbols": ["L_B_mp", "omega_lambda", "K_qu_uq", "nu_herm"],
+      "sources": ["source-native-pencil-base", "source-ir-mp-fd"]
+    },
+    {
+      "id": "eq-mp-congruent-scaling",
+      "symbols": ["L_B_tilde", "S_mats", "u_phi_ref", "E_scale", "omega_lambda"],
+      "sources": ["source-ir-mp-fd"]
+    },
+    {
+      "id": "eq-mp-anticrossing-gap",
+      "symbols": ["H_me_gap", "df_mp", "chi_ph", "M_track", "S_mats"],
+      "sources": ["source-ir-mp-fd", "source-output-mp-fd", "source-py-fd-stage"]
+    }
+  ],
+  "symbols": [
+    {"id": "L_B_mp", "latex": "$L_{\\text{mp}}, B_{\\text{mp}}$", "meaning": "coupled magnon–polaron stiffness and gyrotropic-mass pencil matrices", "si_unit": "$\\mathrm{J}, \\mathrm{J\\,s}$"},
+    {"id": "L_B_tilde", "latex": "$\\widetilde{L}_{\\text{mp}}, \\widetilde{B}_{\\text{mp}}$", "meaning": "congruently scaled dimensionless pencil matrices", "si_unit": "$1$"},
+    {"id": "S_mats", "latex": "$S, S_L^{\\mathsf{T}}$", "meaning": "right and left diagonal congruence scaling matrices", "si_unit": "$1, \\mathrm{m}, \\mathrm{m\\,s^{-1}}, \\mathrm{A}$"},
+    {"id": "u_phi_ref", "latex": "$u_{\\text{ref}}, \\phi_{\\text{ref}}$", "meaning": "displacement and scalar-potential congruence scales", "si_unit": "$\\mathrm{m}, \\mathrm{A}$"},
+    {"id": "E_scale", "latex": "$E_{\\text{scale}}$", "meaning": "characteristic modal energy scale", "si_unit": "$\\mathrm{J}$"},
+    {"id": "omega_lambda", "latex": "$\\omega, \\lambda$", "meaning": "angular frequency and modal eigenvalue $\\lambda = \\mathrm{i}\\omega$", "si_unit": "$\\mathrm{rad\\,s^{-1}}, \\mathrm{s^{-1}}$"},
+    {"id": "K_qu_uq", "latex": "$K_{qu}, K_{uq}$", "meaning": "cross-coupling magnetoelastic and rotational tangent blocks", "si_unit": "$\\mathrm{N}$"},
+    {"id": "H_me_gap", "latex": "$H_{\\text{me,gap}}$", "meaning": "Turov–Shavrov frozen-lattice effective field gap", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "df_mp", "latex": "$\\Delta f_{\\text{mp}}$", "meaning": "magnon–polaron anticrossing frequency gap", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "chi_ph", "latex": "$\\chi_{\\text{ph}}^{(n)}$", "meaning": "dimensionless phonon participation hybridization index", "si_unit": "$1$"},
+    {"id": "M_track", "latex": "$\\mathcal{M}_{\\text{track}}$", "meaning": "dimensionally uniform branch-tracking energy metric", "si_unit": "$\\mathrm{J}$"},
+    {"id": "nu_herm", "latex": "$\\nu_-^{\\text{Herm}}$", "meaning": "lossless Hermitian Sylvester negative eigenvalue count", "si_unit": "$1$"}
+  ],
+  "sources": [
+    {
+      "id": "source-py-fd-stage",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "frequency_response_stage",
+      "responsibility": "Existing stage-first frequency-response lowering and Floquet metadata entrypoint."
+    },
+    {
+      "id": "source-native-pencil-base",
+      "path": "backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp",
+      "symbol": "apply_Aomega",
+      "responsibility": "Existing phase-aware magnetic linearized dynamic pencil operator."
+    },
+    {
+      "id": "source-ir-mp-fd",
+      "path": "docs/specs/problem-ir-magnetoelastic-v1.md",
+      "symbol": "DOC-ANCHOR:mel-ir-coupled-frequency-domain",
+      "responsibility": "Planned v2 coupled frequency-domain pencil, congruence scaling, Schur elimination, MUMPS HBAR inertia, and SLEPc contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "source-output-mp-fd",
+      "path": "docs/specs/output-naming-policy-magnetoelastic-v1.md",
+      "symbol": "DOC-ANCHOR:mel-output-canonical-fields-and-scalars",
+      "responsibility": "Planned v2 unscaled mode_hybridization_index observable contract.",
+      "evidence_status": "planned_contract"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "study.stages.add_eigenmodes.include_mechanics",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "$1$",
+        "validation": "boolean requiring active elasticity",
+        "meaning": "enable coupled magnon–polaron eigenproblem",
+        "backend_support": "FEM/FDM CPU/GPU (planned PR-6)",
+        "problem_ir": "studies[].eigenmodes.include_mechanics"
+      },
+      {
+        "python": "study.stages.add_eigenmodes.equilibrium_source",
+        "type": "str",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "valid prior coupled relax stage id",
+        "meaning": "certified $(\\mathbf{m}_0, \\mathbf{u}_0)$ handoff source",
+        "backend_support": "FEM/FDM CPU/GPU (planned PR-6)",
+        "problem_ir": "studies[].eigenmodes.equilibrium_source"
+      },
+      {
+        "python": "study.stages.add_frequency_response.include_mechanics",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "$1$",
+        "validation": "boolean requiring active elasticity",
+        "meaning": "enable coupled harmonic response and $S_{21}(\\omega)$",
+        "backend_support": "FEM/FDM CPU/GPU (planned PR-6)",
+        "problem_ir": "studies[].frequency_response.include_mechanics"
+      }
+    ]
+  }
+}

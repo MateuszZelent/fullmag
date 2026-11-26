@@ -1,320 +1,567 @@
 # Shared magnetoelastic semantics
 
-- Status: draft
+- Status: reference contract (v2 bidirectional phonon–magnetoelastic foundation)
 - Owners: fullmag-core
-- Last updated: 2026-03-31
+- Last updated: 2026-11-26
 - Related specs: `docs/specs/problem-ir-magnetoelastic-v1.md`, `docs/specs/mechanical-bc-policy-v0.md`, `docs/specs/output-naming-policy-magnetoelastic-v1.md`
-- Related physics notes: `docs/physics/0710-fdm-magnetoelastic-small-strain.md`, `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`
+- Related physics notes: `docs/physics/0710-fdm-magnetoelastic-small-strain.md`, `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`, `docs/physics/0725-coupled-magnon-polaron-frequency-domain.md`
 
+---
+
+(shared-mel-problem-statement)=
 ## 1. Problem statement
 
-Magnetoelastic coupling models the bidirectional interaction between magnetization dynamics and
-mechanical deformation in ferromagnetic solids. It is essential for:
-
-- magnetostrictive actuators and sensors,
-- spin-wave strain coupling,
-- stress-induced anisotropy in thin films and multilayers,
-- domain-wall dynamics under mechanical loads.
-
-FullMag must treat magnetoelasticity as **one energy term** with **three execution modes**,
-not as three independent features. The shared semantics define the physics; the backend and
-planner decide the numerical realization.
-
-### 1.1 Scope
-
-This note covers:
-
-- small-strain magnetoelastic interactions,
-- linear elasticity with isotropic and cubic crystal symmetry,
-- magnetostriction coupling via the B1/B2 (cubic) and λ_s (isotropic) formalism,
-- full bidirectional coupling through energy-consistent field derivation.
-
-### 1.2 Intentionally out of scope
-
-- Finite strain / large deformation,
-- nonlinear constitutive laws,
-- thermodynamic Helmholtz free-energy models,
-- magnetomechanical hysteresis,
-- thermal coupling.
-
-## 2. Physical model
-
-### 2.1 Governing equations
-
-The total energy functional is:
-
-$$
-E_{\text{tot}} = E_{\text{mag}}[\mathbf{m}] + E_{\text{el}}[\mathbf{u}] + E_{\text{mel}}[\mathbf{m}, \mathbf{u}]
-$$
-
-where:
-
-- $E_{\text{mag}}[\mathbf{m}]$ contains the standard micromagnetic contributions (exchange, demag, Zeeman, anisotropy),
-- $E_{\text{el}}[\mathbf{u}]$ is the elastic strain energy,
-- $E_{\text{mel}}[\mathbf{m}, \mathbf{u}]$ is the magnetoelastic coupling energy.
-
-#### Elastic energy
-
-$$
-E_{\text{el}} = \frac{1}{2} \int_\Omega \boldsymbol{\sigma} : \boldsymbol{\varepsilon}^{\text{el}} \, dV
-= \frac{1}{2} \int_\Omega (\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}^{\text{mag}}) : \mathbf{C} : (\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}^{\text{mag}}) \, dV
-$$
-
-where the elastic strain is $\boldsymbol{\varepsilon}^{\text{el}} = \boldsymbol{\varepsilon}(\mathbf{u}) - \boldsymbol{\varepsilon}^{\text{mag}}(\mathbf{m})$.
-
-#### Strain-displacement relation (small strain)
-
-$$
-\varepsilon_{ij} = \frac{1}{2}\left(\frac{\partial u_i}{\partial x_j} + \frac{\partial u_j}{\partial x_i}\right)
-$$
-
-#### Constitutive law
-
-$$
-\sigma_{ij} = C_{ijkl} \left(\varepsilon_{kl} - \varepsilon_{kl}^{\text{mag}}\right)
-$$
-
-For cubic symmetry, the stiffness tensor in Voigt notation has three independent constants: $C_{11}$, $C_{12}$, $C_{44}$.
-
-For isotropic symmetry: $C_{11} = \lambda + 2\mu$, $C_{12} = \lambda$, $C_{44} = \mu$, with Lamé constants $\lambda$, $\mu$.
-
-#### Magnetostrictive eigenstrain — cubic symmetry
-
-$$
-\varepsilon^{\text{mag}}_{ij} = \frac{3}{2} \lambda_{100} \left(m_i m_j - \frac{1}{3}\delta_{ij}\right) \quad (i = j)
-$$
-$$
-\varepsilon^{\text{mag}}_{ij} = \frac{3}{2} \lambda_{111} m_i m_j \quad (i \neq j)
-$$
-
-In the B1/B2 formulation (using tensor strain $\varepsilon_{ij}$, with $B_2 = -3\lambda_{111}C_{44}$):
-
-$$
-e_{\text{mel}} = B_1 \left(\varepsilon_{11}(m_1^2 - \tfrac{1}{3}) + \varepsilon_{22}(m_2^2 - \tfrac{1}{3}) + \varepsilon_{33}(m_3^2 - \tfrac{1}{3})\right) + 2 B_2 (\varepsilon_{12} m_1 m_2 + \varepsilon_{13} m_1 m_3 + \varepsilon_{23} m_2 m_3)
-$$
-
-> **Note:** The factor 2 in front of $B_2$ arises because $\varepsilon_{ij}$ are *tensor* (symmetric)
-> strain components.  In engineering-shear convention ($\gamma_{ij} = 2\varepsilon_{ij}$) the
-> equivalent formula reads $B_2 (\gamma_{12} m_1 m_2 + \ldots)$ without the explicit 2.
-
-The coupling constants relate to magnetostriction constants as:
-
-$$
-B_1 = -\frac{3}{2} \lambda_{100} (C_{11} - C_{12}), \qquad B_2 = -3 \lambda_{111} C_{44}
-$$
-
-#### Magnetostrictive eigenstrain — isotropic symmetry
-
-For isotropic magnetostriction ($\lambda_{100} = \lambda_{111} = \lambda_s$):
-
-$$
-\varepsilon^{\text{mag}}_{ij} = \frac{3}{2} \lambda_s \left(m_i m_j - \frac{1}{3}\delta_{ij}\right)
-$$
-
-#### Magnetoelastic effective field
-
-The variational derivative of $E_{\text{mel}}$ with respect to $\mathbf{m}$ produces the
-magnetoelastic effective field contribution:
-
-$$
-\mathbf{H}_{\text{mel}} = -\frac{1}{\mu_0 M_s} \frac{\delta E_{\text{mel}}}{\delta \mathbf{m}}
-$$
-
-For cubic B1/B2 coupling:
-
-$$
-H_{\text{mel},1} = -\frac{1}{\mu_0 M_s} \left(2 B_1 \varepsilon_{11} m_1 + 2 B_2 (\varepsilon_{12} m_2 + \varepsilon_{13} m_3)\right)
-$$
-
-(and cyclic permutations for components 2, 3).
-
-#### Equilibrium of elasticity (quasistatic mode)
-
-$$
-\nabla \cdot \boldsymbol{\sigma} = \mathbf{0}
-$$
-
-with mechanical boundary conditions on $\partial \Omega$.
-
-#### Elastodynamics (full dynamic mode)
-
-$$
-\rho \ddot{\mathbf{u}} = \nabla \cdot \boldsymbol{\sigma} + \mathbf{f}
-$$
-
-coupled with LLG for $\mathbf{m}$ and $\dot{\mathbf{u}} = \mathbf{v}$.
-
-### 2.2 Symbols and SI units
-
-| Symbol | Name | Unit |
-|--------|------|------|
-| $\mathbf{m}$ | reduced magnetization $\mathbf{M}/M_s$ | 1 |
-| $\mathbf{u}$ | displacement | m |
-| $\mathbf{v} = \dot{\mathbf{u}}$ | velocity | m/s |
-| $\boldsymbol{\varepsilon}$ | strain tensor | 1 |
-| $\boldsymbol{\varepsilon}^{\text{mag}}$ | magnetostrictive eigenstrain | 1 |
-| $\boldsymbol{\sigma}$ | stress tensor | Pa |
-| $\mathbf{C}$ | elastic stiffness tensor | Pa |
-| $C_{11}, C_{12}, C_{44}$ | cubic elastic constants | Pa |
-| $\rho$ | mass density | kg/m³ |
-| $\eta_{\text{mech}}$ | mechanical damping coefficient | 1 |
-| $B_1, B_2$ | magnetoelastic coupling constants | Pa |
-| $\lambda_{100}, \lambda_{111}$ | magnetostriction constants | 1 |
-| $\lambda_s$ | isotropic saturation magnetostriction | 1 |
-| $\mathbf{H}_{\text{mel}}$ | magnetoelastic effective field | A/m |
-| $E_{\text{mel}}$ | magnetoelastic coupling energy | J |
-| $E_{\text{el}}$ | elastic strain energy | J |
-| $E_{\text{kin,el}}$ | mechanical kinetic energy | J |
-
-### 2.3 Assumptions and approximations
-
-1. **Small strain**: $\|\boldsymbol{\varepsilon}\| \ll 1$. No geometric nonlinearity; reference and deformed configurations coincide.
-2. **Linear elasticity**: stress–strain relation is linear (Hookean).
-3. **Saturated magnetization**: $|\mathbf{m}| = 1$ everywhere (standard micromagnetic assumption).
-4. **Crystal orientation**: defaults to lab frame; optional rotation matrix for oriented grains.
-5. **No thermal effects**: temperature is not a state variable.
-6. **Eigenstrain decomposition**: total strain = elastic + magnetostrictive. This is physically correct for small deformations but loses accuracy for finite strains.
-
-### 2.4 Three execution modes
-
-The three modes are controlled by the dynamics/study specification, not by the energy term.
-The energy term `Magnetoelastic` is always the same; the planner selects the mode:
-
-| Mode | State variables | Mechanical solve | Use case |
-|------|----------------|-----------------|----------|
-| **Prescribed strain/stress** | $\mathbf{m}$ | none | stress-induced anisotropy |
-| **Quasistatic elasticity** | $\mathbf{m}, \mathbf{u}$ | $\nabla \cdot \boldsymbol{\sigma} = 0$ | magnetostrictive actuation |
-| **Elastodynamics** | $\mathbf{m}, \mathbf{u}, \mathbf{v}$ | $\rho \ddot{\mathbf{u}} = \nabla \cdot \boldsymbol{\sigma}$ | spin-wave / acoustic coupling |
-
-## 3. Numerical interpretation
-
-### 3.1 FDM
-
-See `docs/physics/0710-fdm-magnetoelastic-small-strain.md` for full FDM treatment.
-
-Summary:
-- V1: collocated grid (same as magnetization grid),
-- Strain via central differences,
-- Ghost-cell / traction closure for free-surface Neumann BC,
-- CG iterative solver for quasistatic elasticity,
-- Explicit Verlet/Newmark for elastodynamics (deferred).
-
-### 3.2 FEM
-
-See `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md` for full FEM treatment.
-
-Summary:
-- $U_h \subset [H^1(\Omega_s)]^d$ for displacement,
-- Standard Galerkin weak form for elasticity,
-- MFEM + libCEED + hypre linear solve,
-- Transfer operators between magnetic and mechanical meshes.
-
-### 3.3 Hybrid
-
-Deferred. The architecture is designed to allow FEM elasticity coupled with FDM micromagnetics
-through transfer operators in the planner, consistent with the existing hybrid demag approach.
-
-## 4. API, IR, and planner impact
-
-### 4.1 Python API surface
-
-```python
-import fullmag as fm
-
-# Material / body / coupling
-mat_el = fm.ElasticMaterial(
-    name="CoFe_elastic",
-    C11=2.41e11, C12=1.46e11, C44=1.12e11,     # Pa
-    rho=8900.0,                                   # kg/m³
-)
-body = fm.ElasticBody(name="solid1", geometry=geom, elastic_material=mat_el)
-law = fm.MagnetostrictionLaw(name="CoFe_ms", kind="cubic", B1=-6.95e6, B2=-5.62e6)
-
-# Energy term
-mel = fm.Magnetoelastic(magnet="mag1", body="solid1", law="CoFe_ms")
-
-# Dynamics — mode selection
-study = fm.TimeEvolution(
-    dynamics=fm.LLG(...),
-    mechanics=fm.QuasistaticElasticity(max_picard_iterations=3),
-    ...
-)
+Magnetoelastic and magnetorotational coupling governs the bidirectional exchange of energy and
+angular momentum between magnetization dynamics $\mathbf{m}(\mathbf{x}, t)$ and mechanical lattice
+deformation $(\mathbf{u}(\mathbf{x}, t), \mathbf{v}(\mathbf{x}, t))$ in ferromagnetic solids and
+multilayer heterostructures. Fullmag treats magnetoelasticity as **one unified variational
+interaction** spanning four execution modes across all four backend lanes (`FDM CPU`, `FDM GPU`,
+`FEM CPU`, `FEM GPU`):
+
+1. **Prescribed strain/stress (`prescribed_strain` / `prescribed_stress`):** one-way Villari
+   effective field $\mathbf{H}_{\text{mel}}$ from an externally supplied strain or stress field.
+2. **Quasistatic elasticity and coupled relaxation (`quasistatic` / `stages.add_relax`):**
+   self-consistent static equilibrium $(\mathbf{m}_0, \mathbf{u}_0)$ solving
+   $\mathbf{m}_0 \times \mathbf{H}_{\text{eff}}[\mathbf{m}_0, \mathbf{u}_0] = \mathbf{0}$ in
+   $\Omega_{\text{FM}}$ and $\nabla\cdot\boldsymbol{\sigma}(\mathbf{m}_0, \mathbf{u}_0) + \mathbf{f}_{\text{ext}} = \mathbf{0}$
+   in $\Omega_{\text{mech}}$ under a strict multi-component Fredholm compatibility contract.
+3. **Full time-domain elastodynamics (`elastodynamics` / `stages.add_run`):** simultaneous
+   evolution of $(\mathbf{m}, \mathbf{u}, \mathbf{v})$ with exact continuum power balance,
+   surface acoustic waves (SAW), interdigital transducer (IDT) drives, picosecond Thomsen laser
+   pulses, fluctuation–dissipation (FDT) Langevin thermal baths, and absorbing boundaries
+   (`ABL` / displacement-form `ADE-CFS-PML`).
+4. **Coupled frequency-domain analysis (`stages.add_eigenmodes` / `stages.add_frequency_response`):**
+   congruently scaled $(k, \omega)$ magnon–polaron eigenmodes and driven responses around a
+   certified equilibrium $(\mathbf{m}_0, \mathbf{u}_0)$ (detailed in `0725`).
+
+### Support and qualification matrix
+
+| Solver | Device | Status | Scope and evidence summary |
+|---|---|---|---|
+| FDM | CPU | `documented` | Mode 1 `prescribed_strain` (AoS + SoA) implemented in `crates/fullmag-engine`; bidirectional Virieux/IMEX-$z$ (`0710`) and spectral (`0725`) contracts planned in PR-2..PR-6. |
+| FDM | GPU | `documented` | Shared continuum physics applies identically; CUDA Virieux/IMEX-$z$ and Mode 1/2/3 GPU kernels planned in PR-4 (`0710`), runtime parity not yet qualified. |
+| FEM | CPU | `documented` | Mode 1 `prescribed_strain` implemented in `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp`; `SubMesh`/PARDISO/ParMETIS bidirectional FEM (`0720`) and coupled `(k, ω)` (`0725`) planned in PR-5..PR-6. |
+| FEM | GPU | `documented` | Mode 1 CUDA kernels source-visible in `magnetoelastic_kernels.cu`; `cuDSS`/`libCEED`/`Hypre` bidirectional FEM (`0720`) planned in PR-5, GPU runtime parity not yet qualified. |
+
+---
+
+(shared-mel-governing-equations)=
+## 2. Governing equations
+
+### 2.1 Multi-domain topology ($\Omega_{\text{FM}} \cup \Omega_{\text{NM}} \cup \Omega_{\text{air}}$)
+
+The computational universe decomposes into three disjoint physical subdomains:
+
+```{math}
+:label: eq-mel-domain-decomposition
+\overline{\Omega_{\text{universe}}} = \overline{\Omega_{\text{FM}}} \cup \overline{\Omega_{\text{NM}}} \cup \overline{\Omega_{\text{air}}},
+\qquad
+\Omega_{\text{mech}} := \operatorname{int}\!\left(\overline{\Omega_{\text{FM}}} \cup \overline{\Omega_{\text{NM}}}\right),
+\qquad
+\Omega_{\text{mech}} \cap \Omega_{\text{air}} = \emptyset.
 ```
 
-### 4.2 ProblemIR representation
+- $\Omega_{\text{FM}}$ holds ferromagnetic bodies ($M_s > 0$: e.g., YIG, CoFeB, Ni, Py, Terfenol-D).
+- $\Omega_{\text{NM}}$ holds non-magnetic elastic phonon media ($\rho > 0, \mathbf{C} \succ 0, M_s = 0$: e.g., GGG, $\text{LiNbO}_3$, $\text{LiTaO}_3$, $\text{SiO}_2$, Al, Pt).
+- $\Omega_{\text{air}}$ serves solely to close the magnetostatic scalar potential $\phi$ and **never carries mechanical DOFs** $(\mathbf{u}, \mathbf{v})$.
 
-New top-level sections in `ProblemIR`:
-- `elastic_bodies: Vec<ElasticBodyIR>`
-- `elastic_materials: Vec<ElasticMaterialIR>`
-- `magnetostriction_laws: Vec<MagnetostrictionLawIR>`
-- `mechanical_bcs: Vec<MechanicalBoundaryConditionIR>`
-- `mechanical_loads: Vec<MechanicalLoadIR>`
+### 2.2 Small-distortion kinematics, Voigt isometry, and Bond transformation
 
-New `EnergyTermIR` variant: `Magnetoelastic { magnet, body, law }`.
+The displacement gradient decomposes into symmetric strain $\varepsilon_{ij}$ and antisymmetric
+lattice rotation $\omega_{ij}$ (with rotation vector $\boldsymbol{\theta} := \frac{1}{2}\nabla\times\mathbf{u}$,
+$\omega_{ij} = -\epsilon_{ijk}\theta_k$):
 
-Extended `DynamicsIR::Llg` with optional `mechanics: Option<MechanicsIR>`.
+$$
+\frac{\partial u_i}{\partial x_j} = \varepsilon_{ij} + \omega_{ij}, \qquad
+\varepsilon_{ij} := \frac{1}{2}\left(\frac{\partial u_i}{\partial x_j} + \frac{\partial u_j}{\partial x_i}\right), \qquad
+\omega_{ij} := \frac{1}{2}\left(\frac{\partial u_i}{\partial x_j} - \frac{\partial u_j}{\partial x_i}\right) = -\omega_{ji}.
+$$
 
-### 4.3 Planner and capability-matrix impact
+Across all Fullmag layers, Voigt indices `0..5` follow the canonical order `[11, 22, 33, 23, 13, 12]`.
+Engineering shear strain $\boldsymbol{\varepsilon}_V = \mathbf{W}_V \boldsymbol{\varepsilon}_{\text{ten}}$
+is used in internal Hooke operators $\boldsymbol{\sigma}^{\text{el}}_V = \mathbf{C}_V^{\text{lab}} \boldsymbol{\varepsilon}_V$,
+FEM $\mathbf{B}_e$ matrices, and `PrescribedStrain` IR inputs, whereas exported `eps` fields store
+tensor components $\boldsymbol{\varepsilon}_{\text{ten}}$ (no factor $2$). For any crystal
+orientation $\mathbf{R}(\mathbf{x}) \in SO(3)$ whose columns are crystal axes in the lab frame,
+the lab-frame stiffness obeys the exact Bond congruence transformation:
 
-- `FdmPlanIR` gains optional `mechanical_grid: { cells, cell_size, origin }` and `mechanical_material`.
-- `FemPlanIR` gains optional `mechanical_space: { order, mesh_asset }`.
-- Capability matrix entry: `Magnetoelastic` starts at `semantic-only`, progresses through `internal-reference` to `public-executable`.
+```{math}
+:label: eq-mel-voigt-isometry
+\boldsymbol{\varepsilon}_V := \mathbf{W}_V \boldsymbol{\varepsilon}_{\text{ten}}, \quad
+\mathbf{W}_V := \operatorname{diag}(1, 1, 1, 2, 2, 2), \quad
+\boldsymbol{\sigma}^{\text{sym}} : \boldsymbol{\varepsilon} = \boldsymbol{\sigma}_V^{\mathsf{T}} \boldsymbol{\varepsilon}_V, \quad
+\mathbf{C}_V^{\text{lab}} = \mathbf{M}_\sigma(\mathbf{R})\,\mathbf{C}_V^{\text{cryst}}\,\mathbf{M}_\sigma^{\mathsf{T}}(\mathbf{R}),
+```
 
-## 5. Validation strategy
+where the $6\times 6$ stress Bond matrix $\mathbf{M}_\sigma(\mathbf{R})$ satisfies
+$\boldsymbol{\sigma}_V^{\text{lab}} = \mathbf{M}_\sigma(\mathbf{R})\boldsymbol{\sigma}_V^{\text{cryst}}$
+and $\boldsymbol{\varepsilon}_V^{\text{cryst}} = \mathbf{M}_\sigma^{\mathsf{T}}(\mathbf{R})\boldsymbol{\varepsilon}_V^{\text{lab}}$:
 
-### 5.1 Analytical checks
+$$
+\mathbf{M}_\sigma(\mathbf{R}) = \begin{pmatrix}
+R_{11}^2 & R_{12}^2 & R_{13}^2 & 2 R_{12} R_{13} & 2 R_{11} R_{13} & 2 R_{11} R_{12} \\
+R_{21}^2 & R_{22}^2 & R_{23}^2 & 2 R_{22} R_{23} & 2 R_{21} R_{23} & 2 R_{21} R_{22} \\
+R_{31}^2 & R_{32}^2 & R_{33}^2 & 2 R_{32} R_{33} & 2 R_{31} R_{33} & 2 R_{31} R_{32} \\
+R_{21} R_{31} & R_{22} R_{32} & R_{23} R_{33} & R_{22} R_{33} + R_{23} R_{32} & R_{21} R_{33} + R_{23} R_{31} & R_{21} R_{32} + R_{22} R_{31} \\
+R_{11} R_{31} & R_{12} R_{32} & R_{13} R_{33} & R_{12} R_{33} + R_{13} R_{32} & R_{11} R_{33} + R_{13} R_{31} & R_{11} R_{32} + R_{12} R_{31} \\
+R_{11} R_{21} & R_{12} R_{22} & R_{13} R_{23} & R_{12} R_{23} + R_{13} R_{22} & R_{11} R_{23} + R_{13} R_{21} & R_{11} R_{22} + R_{12} R_{21}
+\end{pmatrix}.
+$$
 
-1. **Derivative consistency**: finite-difference check $-\delta E_{\text{mel}}/\delta \mathbf{m} \leftrightarrow \mathbf{H}_{\text{mel}}$ with tolerance $< 10^{-6}$.
-2. **Zero coupling**: $B_1 = B_2 = 0 \Rightarrow \mathbf{H}_{\text{mel}} = 0$, $E_{\text{mel}} = 0$.
-3. **Stress consistency**: $\boldsymbol{\sigma} = \mathbf{C}:(\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}^{\text{mag}})$ verified pointwise.
-4. **Uniform strain in cubic material**: known preferred-axis shift under uniaxial strain.
-5. **Clamped bar**: known displacement profile under uniform magnetization.
-6. **Magnetization-driven deformation**: thin strip under uniform $\mathbf{m}$ rotation.
+### 2.3 Symmetric magnetoelastic energy, consistent anisotropy pairs, and legacy Mode 1 offset
 
-### 5.2 Cross-backend checks
+In cubic crystal axes $\langle 100 \rangle$, the canonical traceless symmetric magnetoelastic
+energy density, coupling constants $(B_1, B_2)$, magnetostrictive eigenstrain
+$\boldsymbol{\varepsilon}^{\text{mag}}(\mathbf{m})$, and exact anisotropy renormalization
+$\Delta K_{c1}^{\text{ms}}$ linking `stress_free` and `clamped` references are:
 
-- FDM vs FEM for Box geometry, same material, same initial conditions.
-- Compare: $E_{\text{mel}}$, $E_{\text{el}}$, average $\mathbf{u}$, average $\boldsymbol{\sigma}$.
-- Convergence rate study with mesh refinement (FDM: grid spacing, FEM: element size).
+```{math}
+:label: eq-mel-cubic-eigenstrain
+\begin{aligned}
+e_{\text{mel}}^{\text{sym,cub}}(\mathbf{m}, \boldsymbol{\varepsilon}) &= B_1 \sum_{i=1}^3 \varepsilon_{ii}\!\left(m_i^2 - \frac{1}{3}\right) + 2 B_2 \left(\varepsilon_{23} m_2 m_3 + \varepsilon_{13} m_1 m_3 + \varepsilon_{12} m_1 m_2\right), \\
+B_1 &= -\frac{3}{2}\lambda_{100}(C_{11} - C_{12}), \qquad B_2 = -3\lambda_{111} C_{44}, \qquad
+\varepsilon^{\text{mag}}_{ii} = \frac{3}{2}\lambda_{100}\!\left(m_i^2 - \frac{1}{3}\right), \quad \varepsilon^{\text{mag}}_{ij} = \frac{3}{2}\lambda_{111} m_i m_j \;\; (i \neq j), \\
+K_{c1}^{\text{clamped}} &= K_{c1}^{\text{free}} + \Delta K_{c1}^{\text{ms}}, \qquad
+\Delta K_{c1}^{\text{ms}} := \frac{B_2^2}{2 C_{44}} - \frac{B_1^2}{C_{11} - C_{12}} = \frac{9}{2}\lambda_{111}^2 C_{44} - \frac{9}{4}\lambda_{100}^2(C_{11} - C_{12}).
+\end{aligned}
+```
 
-### 5.3 Regression tests
+- **Isotropic limit** ($\lambda_{100} = \lambda_{111} = \lambda_s$, $C_{11} - C_{12} = 2 C_{44} = 2\mu$):
+  $B_1 = B_2 = B_{\text{iso}} = -3\lambda_s \mu$, $\Delta K_{c1}^{\text{ms}} \equiv 0$, and
+  $e_{\text{mel}}^{\text{sym,iso}} = B_{\text{iso}}(\mathbf{m}^{\mathsf{T}}\boldsymbol{\varepsilon}\mathbf{m} - \frac{1}{3}\operatorname{tr}\boldsymbol{\varepsilon})$.
+- **Hexagonal symmetry** ($c \parallel \hat{\mathbf{c}}_3$, four independent Fullmag constants
+  $B_1^{\text{hex}}, B_2^{\text{hex}}, B_3^{\text{hex}}, B_4^{\text{hex}}$):
+  $$
+  e_{\text{mel}}^{\text{sym,hex}} = B_1^{\text{hex}}\!\left(\tilde{\varepsilon}_{11}\tilde{m}_1^2 + 2\tilde{\varepsilon}_{12}\tilde{m}_1\tilde{m}_2 + \tilde{\varepsilon}_{22}\tilde{m}_2^2 - \tfrac{1}{3}(\tilde{\varepsilon}_{11}+\tilde{\varepsilon}_{22})\right)
+  + B_2^{\text{hex}}(\tilde{\varepsilon}_{11}+\tilde{\varepsilon}_{22})\!\left(\tilde{m}_3^2-\tfrac{1}{3}\right)
+  + B_3^{\text{hex}}\tilde{\varepsilon}_{33}\!\left(\tilde{m}_3^2-\tfrac{1}{3}\right)
+  + 2 B_4^{\text{hex}}(\tilde{\varepsilon}_{13}\tilde{m}_1\tilde{m}_3 + \tilde{\varepsilon}_{23}\tilde{m}_2\tilde{m}_3).
+  $$
+- **Consistent anisotropy pairs (Kittel 1949):** Expanding the eigenstrain functional
+  $U_{\text{eigen}}[\mathbf{m}, \mathbf{u}] := \frac{1}{2}\int_{\Omega_{\text{mech}}} (\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}^{\text{mag}}):\mathbf{C}:(\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}^{\text{mag}})\,dV$
+  yields the exact identity $e_{\text{ani}}(K_{c1}^{\text{clamped}}) + e_{\text{el}} + e_{\text{mel}}^{\text{sym}} = e_{\text{ani}}(K_{c1}^{\text{free}}) + U_{\text{eigen}} - E_0^{\text{const}}$.
+  Therefore the two physically consistent, double-counting-free pairs are
+  $(K_{c1}^{\text{free}}, U_{\text{eigen}})$ (`anisotropy_reference = "stress_free"`, default in v2,
+  implemented by adding $\Delta K_{c1}^{\text{ms}}$ internally to $K_{c1}^{\text{free}}$) and
+  $(K_{c1}^{\text{clamped}}, E_{\text{el}} + E_{\text{mel}}^{\text{sym}})$ (`anisotropy_reference = "clamped"`).
+- **Isotropic offset relative to legacy Mode 1 (`prescribed_strain`):** Existing one-way Mode 1
+  kernels in `crates/fullmag-engine/src/magnetoelastic.rs` (`e_mel_density_single`, line 195) and
+  `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp` (`compute_magnetoelastic_field`, line 66)
+  compute $e_{\text{mel}}^{\text{legacy}} = B_1\sum_i m_i^2\varepsilon_{ii} + 2B_2(\dots) = e_{\text{mel}}^{\text{sym,cub}} + \frac{1}{3}B_1\operatorname{tr}\boldsymbol{\varepsilon}$.
+  For prescribed strain with $|\mathbf{m}|=1$, the isotropic offset $-\frac{1}{3}B_1\operatorname{tr}\boldsymbol{\varepsilon}$
+  does not alter $\mathbf{H}_{\text{mel}}^{\text{sym}}$ or LLG trajectories, whereas for pure
+  hydrostatic strain $\varepsilon_{ii}=a$ legacy Mode 1 reports $B_1 a$ while canonical traceless v2
+  reports $0$ (mandatory in bidirectional mechanics to prevent an unphysical hydrostatic stress
+  $+\frac{1}{3}B_1\mathbf{I}_3$ in demagnetized states).
 
-- CPU FDM vs CUDA FDM parity (after GPU Phase 3A).
-- Provenance completeness for magnetoelastic runs.
-- All outputs in SI with canonical names per output-naming-policy.
+### 2.4 Melcher–Bonsall rotational coupling to consistent order $\mathcal{O}(\omega^2)$
 
-## 6. Completeness checklist
+Objectivity of magnetocrystalline anisotropy under rigid lattice rotation $\mathbf{R}_{\text{lat}} = \exp(\boldsymbol{\omega})$
+replaces $\mathbf{m}$ by $\mathbf{m}_{\text{lat}} = \mathbf{R}_{\text{lat}}^{\mathsf{T}}\mathbf{m} = (\mathbf{I} - \boldsymbol{\omega} + \frac{1}{2}\boldsymbol{\omega}^2)\mathbf{m} + \mathcal{O}(\omega^3)$.
+Truncating **consistently to $\mathcal{O}(\omega^2)$ across all three quantities**
+$(E_{\text{mel}}^{\text{rot}}, \mathbf{H}_{\text{mel}}^{\text{rot}}, \boldsymbol{\sigma}^{\text{rot}})$
+preserves the exact Goldstone zero mode $\omega_{\text{Goldstone}} = 0$ and linearized angular
+momentum conservation:
 
-- [ ] Python API
-- [ ] ProblemIR
-- [ ] Planner
-- [ ] Capability matrix
-- [ ] FDM backend
-- [ ] FEM backend
-- [ ] Hybrid backend
-- [ ] Outputs / observables
-- [ ] Tests / benchmarks
-- [ ] Documentation
+```{math}
+:label: eq-mel-rotational-melcher
+\begin{aligned}
+e_{\text{mel}}^{\text{rot}}(\mathbf{m}, \boldsymbol{\omega}) &= e_{\text{rot}}^{(1)}(\mathbf{m}, \boldsymbol{\omega}) + e_{\text{rot}}^{(2)}(\mathbf{m}, \boldsymbol{\omega}), \\
+e_{\text{rot}}^{(1)}(\mathbf{m}, \boldsymbol{\omega}) &= -\frac{\partial e_{\text{ani}}(\mathbf{m})}{\partial m_i}\,\omega_{ij} m_j
+= \mu_0 M_s\,H_{\text{ani},i}(\mathbf{m})\,\omega_{ij} m_j
+\;\xrightarrow{K_{u1}}\; -2 K_{u1}(\mathbf{m}\cdot\hat{\mathbf{e}}_u)\,(m_i \omega_{ij} e_{u,j}), \\
+e_{\text{rot}}^{(2)}(\mathbf{m}, \boldsymbol{\omega}) &= \frac{1}{2}\frac{\partial e_{\text{ani}}}{\partial m_i}\,\omega_{ik}\omega_{kj} m_j + \frac{1}{2}\frac{\partial^2 e_{\text{ani}}}{\partial m_i \partial m_k}\,\omega_{ij} m_j\,\omega_{kl} m_l, \\
+\sigma^{\text{rot}}_{ij} &:= \frac{\partial e_{\text{mel}}^{\text{rot}}}{\partial(\partial_j u_i)} = -\sigma^{\text{rot}}_{ji}, \qquad
+\sigma^{\text{rot},(1)}_{ij}(\mathbf{m}) = \frac{1}{2}\mu_0 M_s\left(H_{\text{ani},i} m_j - H_{\text{ani},j} m_i\right).
+\end{aligned}
+```
 
-## 7. Known limits and deferred work
+For uniaxial anisotropy $K_{u1}[1 - (\mathbf{m}\cdot\hat{\mathbf{e}}_u)^2]$, the leading rotational
+field and stress have the unambiguous signs
+$H_{\text{mel},u,i}^{\text{rot},(1)} = +\frac{2 K_{u1}}{\mu_0 M_s}[(m_k\omega_{kl}e_{u,l})e_{u,i} + (\mathbf{m}\cdot\hat{\mathbf{e}}_u)\omega_{ij}e_{u,j}]$
+and $\sigma^{\text{rot},(1)}_{u,ij} = -K_{u1}(\mathbf{m}\cdot\hat{\mathbf{e}}_u)(m_i e_{u,j} - m_j e_{u,i})$,
+yielding Melcher's transverse-acoustic birefringence ratio $|B_2 - K_{u1}| / |B_2 + K_{u1}|$ for
+single-polarization in-plane TA matrix elements (and $\sqrt{2}|B_2 - K_{u1}| / |B_2 + K_{u1}|$ for
+the full 3D collinear doublet vs. perpendicular singlet). For cubic anisotropy $K_{c1}$,
+$e_{\text{rot},\text{cub}}^{(1)} = 2 K_{c1}[m_1 m_2(m_1^2-m_2^2)\omega_{12} + m_2 m_3(m_2^2-m_3^2)\omega_{23} + m_1 m_3(m_1^2-m_3^2)\omega_{13}]$
+together with $e_{\text{rot},\text{cub}}^{(2)}$ enters $\mathbf{K}_{uu}^{\text{rot}}$.
 
-1. Finite-strain / geometric nonlinearity.
-2. Nonlinear constitutive laws.
-3. Thermodynamic Helmholtz free-energy formulation.
-4. Magnetomechanical hysteresis.
-5. Interface magnetoelastic coupling (inter-body).
-6. Full elastodynamics CFL/stability analysis.
-7. CUDA GPU acceleration for mechanical solver.
-8. Piezoelectric / multiferroic coupling.
+### 2.5 Equations of motion, free surface, $\Gamma_{\text{FM/NM}}$ jump, and multi-component Fredholm contract
 
-## 8. References
+The total (generally asymmetric) stress is $\sigma_{ij} = \sigma^{\text{el}}_{ij} + \sigma^{\text{mel}}_{ij} + \sigma^{\text{rot}}_{ij} + \sigma^{\text{visc}}_{ij} + \sigma^{\text{drive}}_{ij}$,
+where $\sigma^{\text{visc}}_{ij} = \eta^{\text{lab}}_{ijkl}\dot{\varepsilon}_{kl}(\mathbf{v})$.
+Elastodynamics evolves $\partial_t\mathbf{u} = \mathbf{v}$ and
+$\rho\partial_t\mathbf{v} = \nabla\cdot\boldsymbol{\sigma} + \mathbf{f}_{\text{ext}} - \eta_M\rho\mathbf{v}$
+on $\Omega_{\text{mech}}$ coupled with LLG on $\Omega_{\text{FM}}$ using
+$\mathbf{H}_{\text{eff}} = \mathbf{H}_{\text{mag}} + \mathbf{H}_{\text{mel}}^{\text{sym}} + \mathbf{H}_{\text{mel}}^{\text{rot}}$.
+Variation of the action $\delta\mathcal{S} = 0$ yields the exact free-surface traction condition on
+$\partial\Omega_{\text{free}} \cap \partial\Omega_{\text{FM}}$ and jump condition across the
+bonded heterostructure interface $\Gamma_{\text{FM/NM}}$ ($\mathbf{n} \equiv \mathbf{n}_{\text{FM}\to\text{NM}}$):
 
-1. Shu, Y.C., Lin, M.P., Wu, K.C. "Micromagnetic modeling of magnetostrictive materials under
-   intrinsic stress." *Mechanics of Materials*, 36(10), 975–997, 2004.
-2. Liang, C.Y., et al. "Finite difference magnetoelastic simulator." *PMC*, 2023.
-   DOI: 10.1038/s41524-023-01073-w
-3. Pfeiler, C.M., Ruggeri, M., Stiftner, B., et al. "A decoupled, convergent and fully linear
-   algorithm for the Landau–Lifshitz–Gilbert equation with magnetoelastic effects." *arXiv:2309.00605*, 2023.
-4. Kouhia, R., et al. "Nonlinear magnetomechanical problems." *NSCM-21*, Tampere, 2008.
-5. Exl, L., et al. "Micromagnetic energy and variational principles." In: *Computational
-   Micromagnetics*, Springer, 2019.
+```{math}
+:label: eq-mel-free-surface-traction
+\left(\boldsymbol{\sigma}^{\text{el}} + \boldsymbol{\sigma}^{\text{visc}}\right) \cdot \mathbf{n}
+= -\left(\boldsymbol{\sigma}^{\text{mel}} + \boldsymbol{\sigma}^{\text{rot}}\right) \cdot \mathbf{n}
+\qquad \text{on } \partial\Omega_{\text{free}} \cap \partial\Omega_{\text{FM}},
+```
+
+```{math}
+:label: eq-mel-fm-nm-jump
+\llbracket \mathbf{u} \rrbracket_{\Gamma_{\text{FM/NM}}} = \mathbf{0}, \qquad
+\llbracket \mathbf{v} \rrbracket_{\Gamma_{\text{FM/NM}}} = \mathbf{0}, \qquad
+\left(\boldsymbol{\sigma}^{\text{el}}_{\text{NM}} + \boldsymbol{\sigma}^{\text{visc}}_{\text{NM}}
+- \boldsymbol{\sigma}^{\text{el}}_{\text{FM}} - \boldsymbol{\sigma}^{\text{visc}}_{\text{FM}}\right) \cdot \mathbf{n}
+= \left(\boldsymbol{\sigma}^{\text{mel}}_{\text{FM}} + \boldsymbol{\sigma}^{\text{rot}}_{\text{FM}}\right) \cdot \mathbf{n}.
+```
+
+**Multi-component Fredholm contract in quasistatics ($\Omega_{\text{mech}} = \bigsqcup_{s=1}^{N_{\text{comp}}} \Omega_{\text{mech}}^{(s)}$):**
+Each unconstrained connected component $s$ contributes up to $6$ rigid-body modes
+($d_{\text{null}} = \sum_s d_{\text{null}}^{(s)} \le 6 N_{\text{free\_comp}}$, reduced from $6$ to $4$
+when $\mathbf{K}_{\text{rot,2}}(\mathbf{m}_0) \succ 0$ stiffens transverse rotations on an easy axis).
+Symmetric $\boldsymbol{\sigma}^{\text{mel}}$ is automatically self-equilibrated on every component $s$.
+When `include_lattice_rotation = true`, admissibility of unconstrained rotations on component $s$
+requires **both** zero net magnetic torque
+$\boldsymbol{\tau}_{\text{mag}}^{(s)} := \int_{\Omega_{\text{FM}}\cap\Omega_{\text{mech}}^{(s)}} \mu_0 M_s (\mathbf{H}_{\text{ani}} \times \mathbf{m})\,dV = \mathbf{0}$
+and positive semidefiniteness of the **full static Hessian**
+$\mathbf{K}_{\text{stat}}(\mathbf{m}_0) = \mathbf{K} + \mathbf{K}_{\text{rot,2}}(\mathbf{m}_0) \succeq \mathbf{0}$.
+Collinear equilibria ($\mathbf{m}_0 \parallel \mathbf{H}_{\text{ext}} \parallel \hat{\mathbf{e}}_{\text{easy}}$)
+satisfy $\boldsymbol{\tau}_{\text{mag}}^{(s)} = \mathbf{0}$ and are admissible; nonzero net torque or
+negative curvature on a free component fails closed and requires clamping ($\partial\Omega_{D,s} \neq \emptyset$)
+or full `elastodynamics`.
+
+### 2.6 Continuum power identity, acoustic drives (IDT / Thomsen), FDT thermal bath, and ADE-CFS-PML
+
+With potential energy $E_{\text{pot}}[\mathbf{m}, \mathbf{u}, t] := E_{\text{mag}} + E_{\text{el}} + E_{\text{mel}}^{\text{sym}} + E_{\text{mel}}^{\text{rot}}$
+and total Hamiltonian $E_{\text{tot}}(t) \equiv \mathcal{H}_{\text{tot}}(t) := T[\mathbf{v}] + E_{\text{pot}}[\mathbf{m}, \mathbf{u}, t]$,
+any smooth solution satisfies the exact power balance (counting internal drive stress power
+$-\int_{\Omega_{\text{mech}}}\boldsymbol{\sigma}^{\text{drive}}:\nabla\mathbf{v}\,dV$ **exactly once**):
+
+```{math}
+:label: eq-mel-power-identity
+\begin{aligned}
+\frac{d E_{\text{tot}}}{dt} &= P_{\text{drive}}(t) - P_{\text{Gilbert}}(t) - P_{\text{mech}}(t), \\
+P_{\text{drive}}(t) &= -\mu_0 \int_{\Omega_{\text{FM}}} M_s\,\mathbf{m}\cdot\partial_t\mathbf{H}_{\text{ext}}\,dV
++ \int_{\Omega_{\text{mech}}} \mathbf{f}_{\text{ext}}\cdot\mathbf{v}\,dV
+- \int_{\Omega_{\text{mech}}} \sigma^{\text{drive}}_{ij}\,\frac{\partial v_i}{\partial x_j}\,dV
++ \int_{\partial\Omega_N} \mathbf{t}_{\text{ext}}\cdot\mathbf{v}\,dS
++ \int_{\partial\Omega_D} (\boldsymbol{\sigma}\cdot\mathbf{n})\cdot\mathbf{v}_D\,dS, \\
+P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left(\eta_M\rho|\mathbf{v}|^2 + \dot{\varepsilon}_{ij}\eta^{\text{lab}}_{ijkl}\dot{\varepsilon}_{kl}\right) dV \ge 0.
+\end{aligned}
+```
+
+- **Acoustic drives:** Surface interdigital transducers (`IDT`) apply $\mathbf{t}_{\text{drive}}(\mathbf{x}, t) = \mathbf{t}_0 \Phi_{\text{IDT}}(\mathbf{x}_\parallel) g_{\text{env}}(t)\cos(\omega_{\text{drive}} t + \phi_0)$
+  on $\partial\Omega_N$ (or surrogate volume piezoelectric stress $\sigma^{\text{piezo}}_{ij} = -e^{\text{lab}}_{kij} E_k$).
+  Ultrafast optical pump–probe excitation applies a Thomsen thermoelastic stress pulse
+  $\sigma^{\text{laser}}_{ij}(\mathbf{x}, t) = -\beta^{\text{th,lab}}_{ij}\Delta T(\mathbf{x}, t)$,
+  generating the exact 1D bipolar strain pulse
+  $\varepsilon_{zz}(z, t) = \varepsilon_0[e^{-z/\zeta_{\text{opt}}} - \frac{1}{2}e^{-|z-c_L t|/\zeta_{\text{opt}}}\operatorname{sgn}(z-c_L t) - \frac{1}{2}e^{-(z+c_L t)/\zeta_{\text{opt}}}]$
+  with phase inversion upon free-surface reflection.
+- **Langevin thermal bath (FDT):** For fixed temperature $T > 0$ and an **autonomous static
+  potential** $E_{\text{pot},0}[\mathbf{m}, \mathbf{u}]$ (Hamiltonian $\mathcal{H}_0 = T[\mathbf{v}] + E_{\text{pot},0}[\mathbf{m}, \mathbf{u}]$,
+  stationary Gibbs–Boltzmann distribution $\propto \exp(-\mathcal{H}_0 / (k_B T))$), three
+  independent Gaussian white noises satisfy
+  $\langle f^{\text{th}}_i(\mathbf{x}, t) f^{\text{th}}_j(\mathbf{x}', t')\rangle = 2 k_B T \eta_M\rho\delta_{ij}\delta(\mathbf{x}-\mathbf{x}')\delta(t-t')$
+  and $\langle \boldsymbol{\sigma}^{\text{th}}_V(\mathbf{x}, t) (\boldsymbol{\sigma}^{\text{th}}_V(\mathbf{x}', t'))^{\mathsf{T}}\rangle = 2 k_B T \boldsymbol{\eta}_V^{\text{lab}}\delta(\mathbf{x}-\mathbf{x}')\delta(t-t')$
+  (alongside Brown's magnetic thermal field). Excluding zero RBM modes, every real harmonic eigenmode
+  $\omega_n > 0$ equilibrates to $\langle E_{\text{kin},n}\rangle = \frac{1}{2}k_B T$ and
+  $\langle E_{\text{pot},n}\rangle = \frac{1}{2}k_B T$, i.e. **$\langle E_{\text{tot},n}\rangle = k_B T$
+  total energy per mode**.
+- **Displacement-form `ADE-CFS-PML` (no time integral):** Under $\exp(+\mathrm{i}\omega t)$ with
+  complex stretch $s_j(x_j, \omega) = \kappa_{\text{PML},j} + d_{\text{PML},j}/(\alpha_{\text{CFS},j} + \mathrm{i}\omega)$,
+  exact partial fractions yield a local first-order memory ODE for $\psi_{ij}(\mathbf{x}, t)$:
+
+```{math}
+:label: eq-mel-ade-cfs-pml
+\frac{1}{s_j(\omega)} = \frac{1}{\kappa_{\text{PML},j}} - \frac{d_{\text{PML},j} / \kappa_{\text{PML},j}^2}{\left(\alpha_{\text{CFS},j} + d_{\text{PML},j} / \kappa_{\text{PML},j}\right) + \mathrm{i}\omega}, \qquad
+\frac{\partial \psi_{ij}}{\partial t} + \left(\alpha_{\text{CFS},j} + \frac{d_{\text{PML},j}}{\kappa_{\text{PML},j}}\right)\psi_{ij} = -\frac{d_{\text{PML},j}}{\kappa_{\text{PML},j}^2}\frac{\partial u_i}{\partial x_j}, \qquad
+\widetilde{\frac{\partial u_i}{\partial x_j}} = \frac{1}{\kappa_{\text{PML},j}}\frac{\partial u_i}{\partial x_j} + \psi_{ij}.
+```
+
+---
+
+(shared-mel-symbols-and-si-units)=
+## 3. Symbols and SI units
+
+| Token | Meaning | SI unit |
+|---|---|---|
+| $\mathbf{m}$ | reduced magnetization $\mathbf{M}/M_s$ | $1$ |
+| $M_s$ | saturation magnetization | $\mathrm{A\,m^{-1}}$ |
+| $\mu_0$ | vacuum permeability | $\mathrm{T\,m\,A^{-1}}$ |
+| $\mathbf{u}$ | mechanical displacement vector | $\mathrm{m}$ |
+| $\mathbf{v}$ | mechanical velocity $\partial_t \mathbf{u}$ | $\mathrm{m\,s^{-1}}$ |
+| $\boldsymbol{\varepsilon}$ | symmetric small-strain tensor | $1$ |
+| $\boldsymbol{\varepsilon}_V$ | engineering Voigt strain vector | $1$ |
+| $\boldsymbol{\varepsilon}_{\text{ten}}$ | tensor-shear Voigt strain vector | $1$ |
+| $\boldsymbol{\varepsilon}^{\text{mag}}$ | magnetostrictive eigenstrain tensor | $1$ |
+| $\boldsymbol{\omega}$ | antisymmetric lattice rotation tensor | $1$ |
+| $\boldsymbol{\sigma}$ | total first-order stress tensor | $\mathrm{Pa}$ |
+| $\boldsymbol{\sigma}^{\text{rot}}$ | antisymmetric Melcher rotational stress tensor | $\mathrm{Pa}$ |
+| $\mathbf{C}_V^{\text{lab}}$ | lab-frame Voigt elastic stiffness matrix | $\mathrm{Pa}$ |
+| $\mathbf{M}_\sigma$ | stress Bond rotation matrix | $1$ |
+| $\mathbf{R}$ | crystal-to-lab rotation matrix in $SO(3)$ | $1$ |
+| $\rho$ | mass density | $\mathrm{kg\,m^{-3}}$ |
+| $B_1, B_2$ | cubic magnetoelastic coupling constants | $\mathrm{Pa}$ |
+| $\lambda_{100}, \lambda_{111}$ | cubic saturation magnetostriction constants | $1$ |
+| $\Delta K_{c1}^{\text{ms}}$ | magnetostrictive cubic anisotropy renormalization | $\mathrm{J\,m^{-3}}$ |
+| $K_{u1}$ | first-order uniaxial anisotropy constant | $\mathrm{J\,m^{-3}}$ |
+| $\eta_M$ | mass-proportional mechanical damping rate | $\mathrm{s^{-1}}$ |
+| $\boldsymbol{\eta}^{\text{lab}}$ | Kelvin–Voigt phonon viscosity tensor | $\mathrm{Pa\,s}$ |
+| $\mathbf{H}_{\text{mel}}$ | total magnetoelastic and rotational effective field | $\mathrm{A\,m^{-1}}$ |
+| $E_{\text{tot}}$ | total coupled Hamiltonian $T + E_{\text{pot}}$ | $\mathrm{J}$ |
+| $\psi_{ij}$ | ADE-CFS-PML displacement-gradient memory field | $1$ |
+| $\kappa_{\text{PML},j}$ | CFS-PML real coordinate stretch factor | $1$ |
+| $d_{\text{PML},j}$ | CFS-PML wave-attenuation profile | $\mathrm{s^{-1}}$ |
+| $\alpha_{\text{CFS},j}$ | CFS-PML complex frequency shift | $\mathrm{rad\,s^{-1}}$ |
+| $\Omega_{\text{FM}}, \Omega_{\text{NM}}, \Omega_{\text{air}}$ | ferromagnetic, non-magnetic elastic, and air subdomains | $\mathrm{m^3}$ |
+| $\Gamma_{\text{FM/NM}}$ | bonded internal interface between $\Omega_{\text{FM}}$ and $\Omega_{\text{NM}}$ | $\mathrm{m^2}$ |
+
+---
+
+(shared-mel-assumptions-and-validity)=
+## 4. Assumptions and validity
+
+1. **Small displacement gradient:** $\|\nabla\mathbf{u}\| \ll 1$, so reference and deformed domains
+   coincide, Hooke's law is linear, and Melcher rotational invariance is expanded consistently to
+   $\mathcal{O}(\omega^2)$ (or exact Rodrigues $\exp(\boldsymbol{\omega})$).
+2. **Saturated micromagnetism:** $|\mathbf{m}| = 1$ in $\Omega_{\text{FM}}$; LLB dynamics near
+   $T_C$ and finite-strain Mooney–Rivlin/Murnaghan anharmonicity are outside v2 scope.
+3. **Angular momentum balance scope:** Linearized total angular momentum
+   $\mathbf{J}_{\text{tot}} = \mathbf{L}_{\text{lat}} + \mathbf{S}_{\text{spin}}$
+   ($\mathbf{L}_{\text{lat}} = \int_{\Omega_{\text{mech}}} \mathbf{x}\times\rho\mathbf{v}\,dV$)
+   is conserved exactly for rotationally invariant internal interactions included in the model
+   (exchange + magnetocrystalline anisotropy with Melcher $\boldsymbol{\sigma}^{\text{rot}}$,
+   with `demag = False` or a uniformly magnetized sphere and $B_{1,2} = 0$); fixed-domain dipole
+   fields on non-spherical bodies and neglected $\mathcal{O}(\varepsilon\omega)$ finite-strain terms
+   introduce controlled $\mathcal{O}(\|\nabla\mathbf{u}\|)$ corrections.
+4. **Deferred v2.1 flags (fail closed in v2.0):** `include_shape_rotation = True` (Xu et al.
+   thin-film surface-tilt correction valid only for $kd \ll 1$ and evaluated strictly on
+   $\varepsilon_{xz} - \omega_{xz}$, never on $\omega_{xz}$ alone) and
+   `include_barnett_gyromagnetic = True` (laboratory-frame rotational Gilbert dissipation on
+   $\partial_t\mathbf{m} - \boldsymbol{\Omega}_{\text{lat}}\times\mathbf{m}$) are defined in
+   IR and rejected fail-closed by the v2.0 planner.
+5. **Anisotropic PML stability:** When a crystal slowness surface violates the
+   Bécache–Fauqueux–Joly criterion ($v_{g,j} k_j < 0$ for $\omega > 0$), uniaxial PML is unstable
+   and the planner enforces multi-axial M-PML or unconditionally dissipative acoustic ABL.
+
+---
+
+(shared-mel-python-api)=
+## 5. Python API
+
+| Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
+|---|---|---|---|---|---|---|---|
+| `fm.Elasticity.stiffness` | `StiffnessTensor` | `required` | $\mathrm{Pa}$ | Born SPD $\mathbf{C}_V^{\text{lab}} \succ 0$ | elastic stiffness tensor in Voigt order | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].stiffness` |
+| `fm.Elasticity.rho` | `float` | `required` | $\mathrm{kg\,m^{-3}}$ | finite $\rho > 0$ | mechanical mass density | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].density_kg_m3` |
+| `fm.MagnetoelasticCoupling.B1` | `float` | `required` | $\mathrm{Pa}$ | finite real scalar | cubic normal magnetoelastic constant | FDM/FEM CPU/GPU | `magnetoelastic_modules[].law.b1` |
+| `fm.MagnetoelasticCoupling.B2` | `float` | `required` | $\mathrm{Pa}$ | finite real scalar | cubic shear magnetoelastic constant | FDM/FEM CPU/GPU | `magnetoelastic_modules[].law.b2` |
+| `fm.MagnetoelasticCoupling.include_rotation` | `bool` | `True` | $1$ | boolean | enable Melcher $\mathcal{O}(\omega^2)$ lattice-rotation coupling | FDM/FEM CPU/GPU (planned v2) | `magnetoelastic_modules[].include_lattice_rotation` |
+| `fm.MagnetoelasticCoupling.anisotropy_reference` | `str` | `"stress_free"` | $1$ | `"stress_free" or "clamped"` | reference state for cubic anisotropy $K_{c1}$ | FDM/FEM CPU/GPU (planned v2) | `magnetoelastic_modules[].anisotropy_reference` |
+
+```python
+# %% Stage-first bilayer YIG/GGG authoring (shared continuum contract)
+import fullmag as fm
+
+study = fm.study("yig_ggg_bidirectional_contract")
+study.engine("fem")
+study.device("cpu", precision="double")
+study.mode("strict")
+
+# %% Declare ferromagnetic film (Omega_FM) and non-magnetic substrate (Omega_NM)
+ggg = study.solid(
+    fm.Box(8.0e-6, 1.0e-6, 1.5e-6).translated(0.0, 0.0, -0.75e-6),
+    name="GGG_substrate",
+    object_id="ggg-id",
+)
+yig = study.geometry(
+    fm.Box(6.0e-6, 1.0e-6, 100.0e-9).translated(0.0, 0.0, 50.0e-9),
+    name="YIG_film",
+    object_id="yig-id",
+)
+yig.Ms = 140.0e3
+yig.Aex = 3.7e-12
+yig.alpha = 2.0e-4
+yig.m = fm.init.UniformMagnetization((0.70710678, 0.70710678, 0.0))
+
+# %% Attach elasticity (Omega_mech = Omega_FM union Omega_NM) and magnetoelastic coupling
+yig.elasticity = fm.Elasticity(
+    symmetry="cubic",
+    C11=269.0e9,
+    C12=107.7e9,
+    C44=76.4e9,
+    rho=5170.0,
+)
+ggg.elasticity = fm.Elasticity(
+    symmetry="cubic",
+    C11=285.7e9,
+    C12=114.9e9,
+    C44=90.2e9,
+    rho=7080.0,
+)
+yig.magnetoelastic = fm.MagnetoelasticCoupling(
+    kind="cubic",
+    B1=3.48e5,
+    B2=6.96e5,
+    include_rotation=True,
+    anisotropy_reference="stress_free",
+)
+ggg.mechanical_bc.clamped(faces=("z-",))
+
+# %% Coupled quasistatic relaxation followed by elastodynamics
+study.exchange()
+study.b_ext(0.085, theta=90.0, phi=45.0)
+study.stages.add_relax(stage_id="relax_eq", mechanics="quasistatic", elastic_rtol=1.0e-10)
+study.stages.add_run(stage_id="phonon_dynamics", until=5.0e-9, mechanics="elastodynamics")
+```
+
+---
+
+(shared-mel-problem-ir)=
+## 6. ProblemIR
+
+All magnetoelastic authoring lowers into `ProblemIR` + `PhysicsGraphIR` as specified in
+`docs/specs/problem-ir-magnetoelastic-v1.md`:
+
+- `elasticity_modules: Vec<ObjectElasticityModuleIR>` defines $\Omega_{\text{mech}}$ across both
+  ferromagnetic and non-magnetic objects, preserving `StiffnessTensorIR`, `crystal_rotation_so3`,
+  disjoint `MechanicalDampingIR`, `absorbing_boundary`, and `thermal_bath_enabled`.
+- `magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>` attaches exclusively to objects in
+  $\Omega_{\text{FM}}$, carrying `MagnetostrictionLawIR` (`Cubic`, `Isotropic`, `Hexagonal` with
+  $B_1^{\text{hex}}..B_4^{\text{hex}}$), `include_lattice_rotation`, and `anisotropy_reference`.
+- `mechanical_bcs: Vec<MechanicalBoundaryConditionIR>` carries `TractionFree`, `Clamped`,
+  `PrescribedDisplacement`, `PrescribedTraction`, `Periodic`, `LysmerKuhlemeyer`, and `AdeCfsPml`.
+- `acoustic_drives: Vec<AcousticDriveIR>` encodes `IdtTraction`, `PiezoVolumeStress`, and
+  `ThomsenLaserPulse` drives.
+- Legacy v1 records (`ElasticMaterialIR`, `ElasticBodyIR`, `MagnetostrictionLawIR`, `MechanicsIR`)
+  remain backward-compatible for Mode 1 `prescribed_strain`.
+
+---
+
+(shared-mel-round-trip-and-failure-semantics)=
+## 7. Round-trip and failure semantics
+
+- **Requested intent vs. resolved execution:** `ProblemIR` preserves user requested intent
+  (requested engine, device, mechanics mode, `anisotropy_reference`, `include_lattice_rotation`,
+  solver policy) separately from resolved execution recorded in planner outputs and
+  `ExecutionReceipt` provenance. Silent fallback across lanes, devices, or physical models is
+  forbidden.
+- **Validation errors:** The validator rejects non-positive density, non-SPD stiffness tensors
+  (violating Born stability), non-$SO(3)$ crystal rotation matrices, missing `ObjectElasticityModuleIR`
+  on a ferromagnet with bidirectional `Magnetoelastic`, unknown output names, and double-specified
+  damping (`Rayleigh` combined with `KelvinVoigt`/`MassProportional`).
+- **Unsupported combinations:** Quasistatic free components with nonzero net magnetic torque
+  $\boldsymbol{\tau}_{\text{mag}}^{(s)} \neq \mathbf{0}$ or indefinite $\mathbf{K}_{\text{stat}}$,
+  deferred v2.1 flags (`include_shape_rotation=True`, `include_barnett_gyromagnetic=True`), and
+  not-yet-qualified runtime lanes return explicit capability diagnostics rather than degrading.
+
+---
+
+(shared-mel-discrete-realization)=
+## 8. Discrete realization
+
+Shared continuum physics is realized through two distinct spatial discretizations and one shared
+spectral contract:
+
+- **FDM (`0710-fdm-magnetoelastic-small-strain.md`):** Staggered Virieux grid ($N_\alpha^{\text{mech}} \ge 2$,
+  plus dedicated `PLANE_STRESS_2D` for $N_z = 1$), interface-only anisotropic stabilizer $\theta_c$,
+  viscoelastic L-stable `BDF2` Schur ghost-cell closure on 6 faces and 12 corner edges, Kelvin–Mandel
+  CFL, `Velocity-Verlet` + Hermite multirate corrector, and viscous `IMEX-z HEVI` (`PC2`).
+- **FEM (`0720-fem-magnetoelastic-small-strain-mfem-gpu.md`):** Conformal `SubMesh`/`ParSubMesh`
+  excluding $\Omega_{\text{air}}$ and `Pyramid5` with `FaceKey` boundary reconstruction,
+  `MITC6/ANS + EAS-1` + split `Prism6` quadrature (`6` vs. `12` pts), `Generalized-alpha` +
+  `GpuElasticCudssSolver` / `Hypre 3.1.0` / `oneMKL PARDISO` / 3-weight `ParMETIS`.
+- **Frequency-domain $(k, \omega)$ (`0725-coupled-magnon-polaron-frequency-domain.md`):**
+  Congruently scaled coupled pencil, Schur $\delta\mathbf{v}$ elimination, lossless HBAR Sylvester
+  inertia, and physical hybridization index $\chi_{\text{ph}}^{(n)}$.
+
+---
+
+(shared-mel-implementation-mapping)=
+## 9. Implementation mapping
+
+Existing Mode 1 prescribed-strain symbols live in `crates/fullmag-ir/src/mechanics.rs`,
+`crates/fullmag-engine/src/magnetoelastic.rs`, `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp`,
+`backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu`, and
+`packages/fullmag-py/src/fullmag/model/{mechanics,energy}.py`. Bidirectional v2 IR, boundary, and
+output extensions are anchored via `DOC-ANCHOR` entries in `docs/specs/*.md` (`planned_contract`)
+and will be replaced by Rust/C++/CUDA declaration symbols across PR-2..PR-6.
+
+---
+
+(shared-mel-validation)=
+## 10. Validation
+
+Every execution lane must pass the eight unified physics gates `G1`–`G8`:
+
+1. **G1 Variational FD & free cube:** Central-difference check of $\mathbf{H}_{\text{mel}}$ and
+   $\boldsymbol{\sigma}$ to $< 10^{-9}$ across cubic, hexagonal ($B_4^{\text{hex}}$), trigonal $3m$,
+   Bond rotation $\mathbf{R}$, and $\mathcal{O}(\omega^2)$ rotation; free cube relaxes to
+   $\varepsilon_{xx} = +\lambda_{100}$ in direct norm $\frac{1}{2}\|\boldsymbol{\varepsilon}-\boldsymbol{\varepsilon}^{\text{mag}}\|_{\mathbf{C}}^2$,
+   plus verification of the $\frac{1}{3}B_1\operatorname{tr}\boldsymbol{\varepsilon}$ offset vs. legacy Mode 1.
+2. **G2 Flauger 1D Ni/Al bilayer & cantilever:** For 1D Ni/Al ($C_{11} = 254\,\mathrm{GPa}$,
+   $C_{12} = 155\,\mathrm{GPa}$, $\lambda_{100} = -46\times 10^{-6}$, $\mathbf{m} = (1,1,0)/\sqrt{2}$,
+   $\varepsilon_{yy} = \varepsilon_{zz} = 0$, free end $\sigma^{\text{tot}}_{ix} = 0$), exact gradient
+   $\partial_x u_x = -4.48228\times 10^{-6}$ and exact total normal stress vector in Ni:
+   $(\sigma^{\text{tot}}_{xx}, \sigma^{\text{tot}}_{yy}, \sigma^{\text{tot}}_{zz}) = (0,\; +0.443746,\; -2.971754)\,\mathrm{MPa}$,
+   plus exact elastic stress jump across $\Gamma_{\text{FM/NM}}$.
+3. **G3 Rayleigh SAW, Thomsen pulse, and ADE-CFS-PML:** Isotropic and trigonal $\text{YZ-LiNbO}_3$
+   Rayleigh phase velocity ($< 0.5\%$), bipolar Thomsen free-surface inversion, exact ADE-CFS-PML
+   transfer function $s^{-1} = 0.466667 + 0.066667\mathrm{i}$ at $\kappa=2, \alpha=d=1, \omega=3$,
+   and reflection $R(\omega) < 10^{-3}$.
+4. **G4 Turov–Shavrov frozen-lattice gap ($\mathbf{k}=\mathbf{0}$):** For YIG ($B_1 = 0.348\,\mathrm{MPa}$,
+   $B_2 = 0.696\,\mathrm{MPa}$, $C_{11}-C_{12} = 161.3\,\mathrm{GPa}$, $C_{44} = 76.4\,\mathrm{GPa}$,
+   $M_s = 140\,\mathrm{kA/m}$), `stress_free` shifts are **$36.040\,\mathrm{A/m}$** ($[001]$) and
+   **$17.704\,\mathrm{A/m}$** ($[111]$), while `clamped` shifts are **$8.535\,\mathrm{A/m}$** ($[001]$)
+   and **$36.040\,\mathrm{A/m}$** ($[111]$).
+5. **G5–G8:** YIG anticrossing split (isolated TA vs. 3D doublet, `0725`), passive YIG/GGG
+   transmission ($T_{u,v} = 0.8805, T_\sigma = 1.1195, T_P = 0.9857$) + active HBAR pumping,
+   Melcher birefringence + power balance + angular momentum conservation, and 4-lane/MPI parity +
+   FDT equipartition $\langle E_{\text{tot},n}\rangle = k_B T$ per harmonic mode ($< 3\%$).
+
+---
+
+(shared-mel-limitations)=
+## 11. Limitations
+
+- Finite-strain hyperelasticity, third-order Murnaghan anharmonicity, LLB temperature-dependent
+  $M_s(T)$, and fully self-consistent electrostatic–piezoelectric Maxwell–Poisson coupling are out of
+  scope for v2.0.
+- `include_shape_rotation` (thin-film $kd \ll 1$) and `include_barnett_gyromagnetic` are specified
+  in IR but fail closed until v2.1.
+- Only Mode 1 prescribed-strain CPU/GPU paths exist in the repository at the current baseline;
+  bidirectional runtime execution and GPU/MPI parity remain unverified until PR-4..PR-8.
+
+---
+
+(shared-mel-scientific-bibliography)=
+## 12. Scientific bibliography
+
+1. C. Kittel, *Physical Theory of Ferromagnetic Domains*, Rev. Mod. Phys. **21**, 541 (1949); C. Kittel, *Interaction of Spin Waves and Ultrasonic Waves in Ferromagnetic Crystals*, Phys. Rev. **110**, 836 (1958).
+2. R. L. Melcher, *Experimental Verification of First-Order Rotational Effects in the Magnetoelastic Properties of an Antiferromagnet*, Phys. Rev. Lett. **25**, 1201 (1970); R. L. Melcher, *Elastic Properties of $\text{MnF}_2$*, Phys. Rev. B **2**, 733 (1970); R. L. Melcher, *Rotationally Invariant Theory of Spin-Phonon Interactions in Paramagnets*, Phys. Rev. Lett. **28**, 165 (1972).
+3. L. Bonsall and R. L. Melcher, *Rotational invariance, finite strain theory, and spin-lattice interactions in paramagnets; application to the rare-earth vanadates*, Phys. Rev. B **14**, 1128 (1976).
+4. E. A. Turov and V. G. Shavrov, *Broken symmetry and magnetoacoustic effects in ferro- and antiferromagnetics*, Sov. Phys. Usp. **26**, 593 (1983).
+5. C. Thomsen, H. T. Grahn, H. J. Maris, and J. Tauc, *Surface generation and detection of phonons by picosecond light pulses*, Phys. Rev. B **34**, 4129 (1986).
+6. E. Bécache, S. Fauqueux, and P. Joly, *Stability of perfectly matched layers, group velocities and anisotropic waves*, J. Comput. Phys. **188**, 399 (2003).
+7. Y. C. Shu, M. P. Lin, and K. C. Wu, *Micromagnetic modeling of magnetostrictive materials under intrinsic stress*, Mech. Mater. **36**, 975 (2004).
+8. C.-Y. Liang, S. M. Keller, A. E. Sepulveda, A. Bur, W.-Y. Sun, K. Wetzlar, and G. P. Carman, *Modeling of magnetoelastic nanostructures with a fully coupled mechanical-micromagnetic model*, Nanotechnology **25**, 435701 (2014); J. Appl. Phys. **118**, 174101 (2015).
+9. M. Xu, K. Yamamoto, J. Puebla, K. Baumgaertl, B. Rana, K. Miura, H. Takahashi, D. Grundler, S. Maekawa, and Y. Otani, *Nonreciprocal surface acoustic wave propagation via magneto-rotation coupling* ($\text{Ta}/\text{CoFeB}(1.6\,\text{nm})/\text{MgO}$ heterostructure and SAW attenuation rectification), Sci. Adv. **6**, eabb1724 (2020), `arXiv:2001.05135`.
+10. F. Vanderveken, J. Mulkers, J. Leliaert, B. Van Waeyenberge, B. Sorée, O. Zografos, F. Ciubotaru, and C. Adelmann, *Finite difference magnetoelastic simulator*, Open Res. Europe **1**, 35 (2021).
+11. H. Normington and M. Ruggeri, *A decoupled, convergent and fully linear algorithm for the Landau–Lifshitz–Gilbert equation with magnetoelastic effects* (tangent-plane LLG coupled with **implicit Euler BDF1** for mechanics), Comput. Math. Appl. **187**, 1–29 (2025), `arXiv:2309.00605`.
+12. P. Flauger, M. Küß, M. K. Steinbauer, F. Bruckner, B. Emhofer, E. Nysten, M. Weiß, D. Suess, H. J. Krenner, M. Albrecht, and C. Abert, *Modeling magnetoelastic wave interactions in magnetic films and heterostructures: A finite-difference approach*, Phys. Rev. Applied **25**, 034050 (2026).
+
+---
+
+(shared-mel-source-code-index)=
+## 13. Source-code index
+
+| Path | Symbol | Responsibility | Evidence status |
+|---|---|---|---|
+| `crates/fullmag-ir/src/mechanics.rs` | `MagnetostrictionLawIR` | Backward-compatible v1 magnetostriction IR enum. | `implemented` |
+| `crates/fullmag-engine/src/magnetoelastic.rs` | `e_mel_density_single` | Legacy Mode 1 prescribed-strain cubic energy density (documenting $+\frac{1}{3}B_1\operatorname{tr}\boldsymbol{\varepsilon}$ offset). | `implemented` |
+| `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp` | `compute_magnetoelastic_field` | Legacy Mode 1 FEM CPU prescribed-strain field and energy evaluator. | `implemented` |
+| `packages/fullmag-py/src/fullmag/model/energy.py` | `class Magnetoelastic` | Existing Python Mode 1 magnetoelastic energy constructor and IR lowering. | `implemented` |
+| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-elasticity-module` | Planned v2 multi-domain elasticity IR, Bond rotation, and damping contract. | `planned_contract` |
+| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-magnetoelastic-module` | Planned v2 magnetoelastic IR, Melcher $\mathcal{O}(\omega^2)$ rotation, and `anisotropy_reference` contract. | `planned_contract` |
+| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-mechanics-modes-and-drives` | Planned v2 execution modes, IDT/Thomsen drives, and equilibrium handoff contract. | `planned_contract` |
+| `docs/specs/mechanical-bc-policy-v0.md` | `DOC-ANCHOR:mel-bc-free-surface-and-interface` | Planned v2 total-traction free-surface and $\Gamma_{\text{FM/NM}}$ jump policy. | `planned_contract` |
+| `docs/specs/mechanical-bc-policy-v0.md` | `DOC-ANCHOR:mel-bc-periodic-absorbing-pml` | Planned v2 periodic, Lysmer–Kuhlemeyer, and displacement-form `ADE-CFS-PML` policy. | `planned_contract` |
+| `docs/specs/output-naming-policy-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-output-canonical-fields-and-scalars` | Planned v2 canonical field/scalar observable dictionary (`u_dot`, `eden_*`, `omega_rot`, `sigma_rot`, `mode_hybridization_index`). | `planned_contract` |
