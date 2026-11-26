@@ -1766,8 +1766,13 @@ pub(crate) fn build_interactive_command_stage(
             let mut dynamics = required_study_dynamics(&ir.study, "interactive run command")?;
             resolve_interactive_llg_policy(&mut dynamics, command)?;
             let sampling = ir.study.sampling().clone();
+            let mechanics = ir.study.mechanics().cloned();
             ir.problem_meta.entrypoint_kind = "interactive_run".to_string();
-            ir.study = fullmag_ir::StudyIR::TimeEvolution { dynamics, sampling };
+            ir.study = fullmag_ir::StudyIR::TimeEvolution {
+                dynamics,
+                sampling,
+                mechanics,
+            };
 
             Ok(Some(ResolvedScriptStage::solver(
                 ir,
@@ -1834,12 +1839,14 @@ pub(crate) fn build_interactive_command_stage(
                 }
             }
 
+            let mechanics = ir.study.mechanics().cloned();
             ir.problem_meta.entrypoint_kind = "interactive_relax".to_string();
             ir.study = fullmag_ir::StudyIR::Relaxation {
                 algorithm,
                 dynamics: dynamics.clone(),
                 stop: stop.clone(),
                 sampling,
+                mechanics,
             };
 
             let until_seconds = resolve_relaxation_until_seconds(&dynamics, &stop);

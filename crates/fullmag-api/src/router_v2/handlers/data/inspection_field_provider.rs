@@ -437,7 +437,15 @@ pub(crate) fn validate_scope(
 
 pub(crate) fn capability(field: &ResolvedSpatialField<'_>) -> Result<fullmag_runner::ResolvedQuantityCapability,ApiError> {
     let spec=fullmag_quantities::quantity_spec(&field.quantity_id).ok_or_else(|| invalid("unknown artifact quantity"))?;
-    if spec.domain==fullmag_quantities::QuantityDomain::MagneticOnly {return Err(invalid("inspection provider cannot supply magnetic-only quantities"));}
+    match spec.domain {
+        fullmag_quantities::QuantityDomain::MagneticOnly => {
+            return Err(invalid("inspection provider cannot supply magnetic-only quantities"));
+        }
+        fullmag_quantities::QuantityDomain::MechanicalDomain => {
+            return Err(invalid("mechanical_domain_not_yet_materialized: inspection provider cannot supply mechanical-domain quantities"));
+        }
+        fullmag_quantities::QuantityDomain::FullDomain => {}
+    }
     let locator=locator(field)?;
     Ok(fullmag_runner::ResolvedQuantityCapability {
         quantity_id:field.quantity_id.clone(),provider:fullmag_runner::QuantityProviderCapability::Available,

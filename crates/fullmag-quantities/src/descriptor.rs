@@ -29,6 +29,7 @@ impl QuantityLocation {
 #[serde(rename_all = "snake_case")]
 pub enum QuantityDomain {
     MagneticOnly,
+    MechanicalDomain,
     FullDomain,
 }
 
@@ -36,7 +37,25 @@ impl QuantityDomain {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::MagneticOnly => "magnetic_only",
+            Self::MechanicalDomain => "mechanical_domain",
             Self::FullDomain => "full_domain",
+        }
+    }
+}
+
+/// Canonical tensor storage/symmetry kind for `QuantityShape::TensorField`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuantityTensorKind {
+    SpinCurrentFlowMajor9,
+    SymmetricVoigt6,
+}
+
+impl QuantityTensorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SpinCurrentFlowMajor9 => "spin_current_flow_major_9",
+            Self::SymmetricVoigt6 => "symmetric_voigt_6",
         }
     }
 }
@@ -70,18 +89,52 @@ pub struct QuantityTensorDescriptor {
     pub component_labels: Vec<String>,
 }
 
-/// Explicit projections of a flow-major tensor; `full` is deliberately absent.
+/// Explicit projections of canonical tensor fields; `full` is deliberately absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuantityTensorProjection {
     C0, C1, C2, C3, C4, C5, C6, C7, C8,
     Frobenius, SpinFlowX, SpinFlowY, SpinFlowZ,
+    Xx, Yy, Zz, Yz, Xz, Xy, Trace, VonMises,
 }
 
+/// Exactly 13 projections for 9-component flow-major `spin_current_tensor`.
+pub const FLOW_MAJOR_9_PROJECTIONS: [QuantityTensorProjection; 13] = [
+    QuantityTensorProjection::C0,
+    QuantityTensorProjection::C1,
+    QuantityTensorProjection::C2,
+    QuantityTensorProjection::C3,
+    QuantityTensorProjection::C4,
+    QuantityTensorProjection::C5,
+    QuantityTensorProjection::C6,
+    QuantityTensorProjection::C7,
+    QuantityTensorProjection::C8,
+    QuantityTensorProjection::Frobenius,
+    QuantityTensorProjection::SpinFlowX,
+    QuantityTensorProjection::SpinFlowY,
+    QuantityTensorProjection::SpinFlowZ,
+];
+
+/// Exactly 8 projections for 6-component symmetric Voigt tensors (`eps`, `sigma`).
+pub const SYMMETRIC_VOIGT_6_PROJECTIONS: [QuantityTensorProjection; 8] = [
+    QuantityTensorProjection::Xx,
+    QuantityTensorProjection::Yy,
+    QuantityTensorProjection::Zz,
+    QuantityTensorProjection::Yz,
+    QuantityTensorProjection::Xz,
+    QuantityTensorProjection::Xy,
+    QuantityTensorProjection::Trace,
+    QuantityTensorProjection::VonMises,
+];
+
 impl QuantityTensorProjection {
-    pub const ALL: [Self; 13] = [Self::C0, Self::C1, Self::C2, Self::C3, Self::C4,
+    pub const ALL: [Self; 21] = [
+        Self::C0, Self::C1, Self::C2, Self::C3, Self::C4,
         Self::C5, Self::C6, Self::C7, Self::C8, Self::Frobenius,
-        Self::SpinFlowX, Self::SpinFlowY, Self::SpinFlowZ];
+        Self::SpinFlowX, Self::SpinFlowY, Self::SpinFlowZ,
+        Self::Xx, Self::Yy, Self::Zz, Self::Yz, Self::Xz, Self::Xy,
+        Self::Trace, Self::VonMises,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -90,6 +143,9 @@ impl QuantityTensorProjection {
             Self::C6 => "c6", Self::C7 => "c7", Self::C8 => "c8",
             Self::Frobenius => "frobenius", Self::SpinFlowX => "spin_flow_x",
             Self::SpinFlowY => "spin_flow_y", Self::SpinFlowZ => "spin_flow_z",
+            Self::Xx => "xx", Self::Yy => "yy", Self::Zz => "zz",
+            Self::Yz => "yz", Self::Xz => "xz", Self::Xy => "xy",
+            Self::Trace => "trace", Self::VonMises => "von_mises",
         }
     }
 
@@ -111,6 +167,22 @@ impl QuantityTensorDescriptor {
         self.rank == 2 && self.shape == [3, 3] && self.layout == "flow_major"
             && self.axes == ["flow", "spin"] && self.component_labels.len() == 9
             && self.component_labels.iter().all(|label| !label.trim().is_empty())
+    }
+
+    pub fn supports_symmetric_voigt_6_projections(&self) -> bool {
+        self.rank == 2 && self.shape == [3, 3] && self.layout == "symmetric_voigt_6"
+            && self.axes == ["spatial", "spatial"] && self.component_labels.len() == 6
+            && self.component_labels.iter().all(|label| !label.trim().is_empty())
+    }
+
+    pub fn tensor_kind(&self) -> Option<QuantityTensorKind> {
+        if self.supports_flow_major_projections() {
+            Some(QuantityTensorKind::SpinCurrentFlowMajor9)
+        } else if self.supports_symmetric_voigt_6_projections() {
+            Some(QuantityTensorKind::SymmetricVoigt6)
+        } else {
+            None
+        }
     }
 }
 
@@ -143,10 +215,18 @@ pub struct QuantitySpec {
 impl QuantitySpec {
     /// Algebraically supported projections; runtime capability is resolved separately.
     pub fn tensor_projections(&self) -> Vec<QuantityTensorProjection> {
-        if self.shape == QuantityShape::TensorField && self.n_comp == 9
-            && self.tensor_descriptor().is_some_and(|descriptor| descriptor.supports_flow_major_projections()) {
-            QuantityTensorProjection::ALL.to_vec()
-        } else { Vec::new() }
+        if self.shape != QuantityShape::TensorField {
+            return Vec::new();
+        }
+        match self.tensor_descriptor().and_then(|d| d.tensor_kind()) {
+            Some(QuantityTensorKind::SpinCurrentFlowMajor9) if self.n_comp == 9 => {
+                FLOW_MAJOR_9_PROJECTIONS.to_vec()
+            }
+            Some(QuantityTensorKind::SymmetricVoigt6) if self.n_comp == 6 => {
+                SYMMETRIC_VOIGT_6_PROJECTIONS.to_vec()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Legacy accessor — old code used `spec.kind` instead of `spec.shape`.

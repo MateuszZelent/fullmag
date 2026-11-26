@@ -252,8 +252,9 @@ pub fn register_standard_providers(registry: &mut QuantityRegistry) {
         HDmiRotated,
         HMel,
         U,
-        Eps,
-        Sigma,
+        UDot,
+        OmegaRot,
+        SigmaRot,
         HAniCubic,
         HDmiBulk,
         HOe,
@@ -284,6 +285,9 @@ pub fn register_standard_providers(registry: &mut QuantityRegistry) {
         EdenDmi,
         EdenRotatedDmi,
         EdenTotal,
+        EdenEl,
+        EdenMel,
+        EdenKinEl,
         MatMs,
         MatAex,
         MatAlpha,
@@ -294,7 +298,10 @@ pub fn register_standard_providers(registry: &mut QuantityRegistry) {
         registry.register(Box::new(SpatialScalarFieldProvider::new(id)));
     }
 
-    registry.register(Box::new(TensorFieldProvider::new(SpinCurrentTensor)));
+    // Tensor fields
+    for id in [SpinCurrentTensor, Eps, Sigma] {
+        registry.register(Box::new(TensorFieldProvider::new(id)));
+    }
 
     // Global scalars (with their metric keys from the catalog)
     let scalars: &[(QuantityId, &str)] = &[
@@ -306,8 +313,10 @@ pub fn register_standard_providers(registry: &mut QuantityRegistry) {
         (EDmi, "e_dmi"),
         (ERotatedDmi, "e_rotated_dmi"),
         (EEl, "e_el"),
+        (EMel, "e_mel"),
         (EKinEl, "e_kin_el"),
         (ElasticResidualNorm, "elastic_residual_norm"),
+        (ModeHybridizationIndex, "mode_hybridization_index"),
         (ETotal, "e_total"),
     ];
     for &(id, key) in scalars {

@@ -23746,7 +23746,15 @@
           "spin_potential",
           "spin_current_tensor",
           "torque_stt",
-          "torque_sot"
+          "torque_sot",
+          "u_dot",
+          "E_mel",
+          "eden_el",
+          "eden_mel",
+          "eden_kin_el",
+          "omega_rot",
+          "sigma_rot",
+          "mode_hybridization_index"
         ],
         "type": "string"
       },

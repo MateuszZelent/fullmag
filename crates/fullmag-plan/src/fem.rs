@@ -2921,6 +2921,13 @@ fn resolve_fem_magnetoelastic_plan(
                 )],
             });
         }
+        MagnetostrictionLawIR::Hexagonal { name, .. } => {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "hexagonal magnetostriction law '{name}' is not executable in legacy one-way prescribed-strain FEM; requires v2 multidomain magnetoelastic planner"
+                )],
+            });
+        }
     };
     Ok(Some((
         FemMagnetoelasticPlanIR {
@@ -6946,6 +6953,9 @@ pub(crate) fn plan_fem_frequency_response(
         frequencies_hz,
         solver_policy,
         sampling,
+        include_mechanics: _,
+        equilibrium_mechanics: _,
+        mechanical_damping_policy: _,
     } = &problem.study
     else {
         unreachable!("plan_fem_frequency_response is only called for StudyIR::FrequencyResponse");
@@ -7069,6 +7079,9 @@ pub(crate) fn plan_fem_frequency_response(
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     let eigen_plan = plan_fem_eigen(&eigen_proxy, resolved_backend)?;

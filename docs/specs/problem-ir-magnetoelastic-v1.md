@@ -70,7 +70,7 @@ pub struct ObjectElasticityModuleIR {
     pub stiffness: StiffnessTensorIR,
     pub crystal_rotation_so3: Option<[[f64; 3]; 3]>,
     pub damping: MechanicalDampingIR,
-    pub absorbing_boundary: Option<AbsorbingBoundaryIR>,
+    pub absorbing_boundary: Option<crate::SpatialAbsorbingLayerIR>,
     pub thermal_bath_enabled: bool,
 }
 ```
@@ -79,6 +79,7 @@ Validation rules:
 - Born mechanical stability: $\mathbf{C}_V^{\text{lab}} = \mathbf{M}_\sigma(\mathbf{R})\mathbf{C}_V^{\text{cryst}}\mathbf{M}_\sigma^{\mathsf{T}}(\mathbf{R}) \succ 0$ (all 6 eigenvalues strictly positive).
 - `density_kg_m3 > 0`, `crystal_rotation_so3` orthonormal with $\det\mathbf{R} = +1$ (within $10^{-12}$).
 - `MechanicalDampingIR` variants are mutually disjoint (no double-counting between `Rayleigh` and `Combined`), with $\eta_M \ge 0$ and $\boldsymbol{\eta}_V \succeq 0$; default damping is strictly `None` (`0.0`).
+- Non-magnetic phonon solids ($\Omega_{\text{NM}}$) use `PhysicsObjectTypeIR::Solid` (`role = "solid"` in `SceneDocument`) and attach `ObjectElasticityModuleIR` without requiring magnetic material or magnetization assets; `PeriodicUnknownFamilyIR::DisplacementDynamic` carries Bloch-periodic displacement DOFs.
 
 (mel-ir-magnetoelastic-module)=
 ## 4. Magnetoelastic coupling module (`ObjectMagnetoelasticModuleIR`)
@@ -119,6 +120,7 @@ Validation and semantic rules:
 - `AnisotropyReferenceIR::StressFree` (default) adds $\Delta K_{c1}^{\text{ms}} = \frac{B_2^2}{2 C_{44}} - \frac{B_1^2}{C_{11}-C_{12}}$ internally so $(K_{c1}^{\text{free}}, U_{\text{eigen}})$ and $(K_{c1}^{\text{clamped}}, E_{\text{el}} + E_{\text{mel}}^{\text{sym}})$ match up to an additive constant.
 - `include_lattice_rotation = true` enables consistent $\mathcal{O}(\omega^2)$ Melcher–Bonsall coupling across $E_{\text{rot}}$, $\mathbf{H}_{\text{mel}}^{\text{rot}}$, and $\boldsymbol{\sigma}^{\text{rot}}$.
 - `include_shape_rotation = true` (thin-film $kd \ll 1$ surface-tilt correction) and `include_barnett_gyromagnetic = true` (rotational Gilbert dissipation $\partial_t\mathbf{m} - \boldsymbol{\Omega}_{\text{lat}}\times\mathbf{m}$) are represented in IR and fail closed in the v2.0 planner until v2.1 qualification.
+- **Hydrostatic isotropic energy offset between legacy Mode 1 and traceless Modes 2–3:** Legacy one-way `prescribed_strain` (`crates/fullmag-engine/src/magnetoelastic.rs:195`) evaluates $e_{\text{mel}}^{\text{legacy}} = B_1 \sum_i m_i^2 \varepsilon_{ii} + 2 B_2 (\varepsilon_{yz} m_y m_z + \varepsilon_{xz} m_x m_z + \varepsilon_{xy} m_x m_y)$, whereas the canonical traceless bidirectional v2 form subtracts the isotropic hydrostatic offset $-\frac{1}{3}B_1\operatorname{tr}\boldsymbol{\varepsilon}$: $e_{\text{mel}}^{\text{sym,cub}} = B_1 \sum_i \varepsilon_{ii}(m_i^2 - \frac{1}{3}) + 2 B_2 (\varepsilon_{yz} m_y m_z + \varepsilon_{xz} m_x m_z + \varepsilon_{xy} m_x m_y)$. Consequently, for hydrostatic strain $\varepsilon_{xx} = \varepsilon_{yy} = \varepsilon_{zz} = a$ with $|\mathbf{m}| = 1$, legacy Mode 1 yields $e_{\text{mel}}^{\text{legacy}} = B_1 a$ while traceless Modes 2–3 (`quasistatic` and `elastodynamics`) yield exactly $0$ (eliminating unphysical hydrostatic stress $-\frac{1}{3}B_1 \mathbf{I}$); for pure shear ($\operatorname{tr}\boldsymbol{\varepsilon} = 0$), both conventions produce the identical energy density and effective field, and for prescribed strain with $|\mathbf{m}| = 1$ the LLG torque $\mathbf{m}\times\mathbf{H}_{\text{mel}}$ is unchanged.
 
 (mel-ir-mechanics-modes-and-drives)=
 ## 5. Execution modes, acoustic drives, and equilibrium handoff
@@ -141,7 +143,7 @@ pub enum MechanicsIR {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AcousticDriveIR {
-    IdtTraction {
+    IdtSurfaceTraction {
         drive_id: String,
         object_id: String,
         surface: String,
@@ -149,24 +151,37 @@ pub enum AcousticDriveIR {
         direction: [f64; 3],
         pitch_m: f64,
         finger_pairs: u32,
+        metallization_ratio: f64,
+        aperture_m: f64,
         traction_amplitude_pa: [f64; 3],
         frequency_hz: f64,
+        phase_rad: f64,
+        envelope: Option<crate::TimeEnvelopeIR>,
     },
-    PiezoVolumeStress {
+    PicosecondLaserStrain {
         drive_id: String,
         object_id: String,
-        piezo_tensor_c_m2: [f64; 18],
-        e_field_v_m: [f64; 3],
-    },
-    ThomsenLaserPulse {
-        drive_id: String,
-        object_id: String,
+        surface: String,
         sigma_peak_pa: f64,
-        optical_penetration_m: f64,
-        beam_radius_m: f64,
-        rise_time_s: f64,
-        cool_time_s: f64,
+        absorption_depth_m: f64,
+        spot_radius_m: Option<f64>,
+        t0_s: f64,
+        tau_rise_s: f64,
+        tau_cool_s: f64,
     },
+    HarmonicSurfaceTraction {
+        drive_id: String,
+        object_id: String,
+        surface: String,
+        traction_phasor_pa: [[f64; 2]; 3],
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EquilibriumMechanicalStateIR {
+    pub u0_tensor_id: String,
+    pub eps0_tensor_id: Option<String>,
+    pub elastic_residual_norm: f64,
 }
 ```
 
@@ -174,9 +189,9 @@ pub enum AcousticDriveIR {
 - **No silent fallback:** Requested execution lane, mechanics mode, and solver policy are preserved separately from resolved backend realization in provenance.
 
 (mel-ir-fdm-virieux-imex-plan)=
-## 6. FDM planner contract (`FdmMechanicalPlanIR`)
+## 6. FDM planner contract (`FdmElastodynamicsPlanIR`)
 
-- `mechanical_layout`: `"virieux_split_anis"` (production default, requiring $N_\alpha^{\text{mech}} \ge 2$ on non-periodic axes), `"plane_stress_2d"` (dedicated monolayer mode for $N_z^{\text{mech}} = 1$), or `"lebedev"` (4-subgrid layout recommended when interface stabilizer $\min_c \theta_c < 0.5$). Legacy collocated layouts are disallowed for production bidirectional FDM.
+- `layout`: `"virieux_split_anis"` (production default, requiring $N_\alpha^{\text{mech}} \ge 2$ on non-periodic axes), `"plane_stress_2d"` (dedicated monolayer mode for $N_z^{\text{mech}} = 1$), or `"lebedev"` (4-subgrid layout recommended when interface stabilizer $\min_c \theta_c < 0.5$). Legacy collocated layouts are disallowed for production bidirectional FDM.
 - Interface stabilizer $\theta_c \in (0, 1]$ applies **strictly on heterogeneous interface cells** where $\underline{C}_{aa,c}^{\text{harm}} < C'_{aa,c} - \epsilon_{\text{tol}}$, with $\theta_c \equiv 1$ unconditionally on homogeneous cells and soft single-cell layers.
 - Time integrators: explicit symplectic `Velocity-Verlet` with Kelvin–Mandel CFL bound and `Stage-Synchronized Hermite Multirate` (mandatory Hermite corrector preserving FSAL, coupled error norm $\eta = \max(\eta_m, \eta_u)$); vertically implicit `IMEX-z HEVI` ($\beta_z = 1/2$, 3 scalar Thomas solves per column, adaptive viscous multiplier $\alpha_{\text{KV},z,c}$, 2-stage trapezoidal `PC2`); and 3D implicit `HHT-alpha`/`Newmark-beta`.
 

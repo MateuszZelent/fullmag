@@ -144,6 +144,22 @@ pub enum MaterializedDatasetQuantityResource {
     TorqueStt,
     #[serde(rename = "torque_sot")]
     TorqueSot,
+    #[serde(rename = "u_dot")]
+    UDot,
+    #[serde(rename = "E_mel")]
+    EMel,
+    #[serde(rename = "eden_el")]
+    EdenEl,
+    #[serde(rename = "eden_mel")]
+    EdenMel,
+    #[serde(rename = "eden_kin_el")]
+    EdenKinEl,
+    #[serde(rename = "omega_rot")]
+    OmegaRot,
+    #[serde(rename = "sigma_rot")]
+    SigmaRot,
+    #[serde(rename = "mode_hybridization_index")]
+    ModeHybridizationIndex,
 }
 
 impl From<QuantityId> for MaterializedDatasetQuantityResource {
@@ -205,6 +221,14 @@ impl From<QuantityId> for MaterializedDatasetQuantityResource {
             QuantityId::SpinCurrentTensor => Self::SpinCurrentTensor,
             QuantityId::TorqueStt => Self::TorqueStt,
             QuantityId::TorqueSot => Self::TorqueSot,
+            QuantityId::UDot => Self::UDot,
+            QuantityId::EMel => Self::EMel,
+            QuantityId::EdenEl => Self::EdenEl,
+            QuantityId::EdenMel => Self::EdenMel,
+            QuantityId::EdenKinEl => Self::EdenKinEl,
+            QuantityId::OmegaRot => Self::OmegaRot,
+            QuantityId::SigmaRot => Self::SigmaRot,
+            QuantityId::ModeHybridizationIndex => Self::ModeHybridizationIndex,
         }
     }
 }

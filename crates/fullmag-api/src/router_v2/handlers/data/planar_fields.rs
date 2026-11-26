@@ -633,10 +633,18 @@ async fn build_planar_field_from_source(
             "quantity_unavailable: quantity '{quantity_id}' is unknown"
         ))
     })?;
-    if matches!(&source, PlanarDataSource::Default)
-        && spec.domain == fullmag_quantities::QuantityDomain::MagneticOnly
-    {
-        target_definition = fullmag_ir::MonitorTargetIR::MagneticDomain;
+    match spec.domain {
+        fullmag_quantities::QuantityDomain::MechanicalDomain => {
+            return Err(ApiError::unprocessable(format!(
+                "mechanical_domain_not_yet_materialized: planar field '{quantity_id}' mechanical domain is not yet materialized"
+            )));
+        }
+        fullmag_quantities::QuantityDomain::MagneticOnly => {
+            if matches!(&source, PlanarDataSource::Default) {
+                target_definition = fullmag_ir::MonitorTargetIR::MagneticDomain;
+            }
+        }
+        fullmag_quantities::QuantityDomain::FullDomain => {}
     }
     let n_comp = spec.n_comp as usize;
     let current_field_revision = field_quantity_revision(snapshot, quantity_id);

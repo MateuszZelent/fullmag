@@ -2124,6 +2124,7 @@ pub enum PeriodicUnknownFamilyIR {
     MagnetizationDynamic,
     MagnetostaticPotentialStatic,
     MagnetostaticPotentialDynamic,
+    DisplacementDynamic,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

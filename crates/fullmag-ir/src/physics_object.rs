@@ -1,13 +1,14 @@
 use crate::{
-    AbsorbingBoundaryIR, AirBoxPolicyIR, AntennaFieldSolveStageIR, AntennaPortModeIR,
-    AntennaSpectrumRequestIR, AntennaTargetProjectionRefIR, BackendPolicyIR, CouplingIR,
-    CurrentModuleIR, ElasticBodyIR, ElasticMaterialIR, EnergyTermIR, ExcitationAnalysisIR,
-    FdmPeriodicityIR, GeometryAssetsIR, GeometryIR, InitialMagnetizationIR,
-    MagnetostaticBoundaryConditionIR, MagnetostrictionLawIR,
+    AbsorbingBoundaryIR, AcousticDriveIR, AirBoxPolicyIR, AntennaFieldSolveStageIR,
+    AntennaPortModeIR, AntennaSpectrumRequestIR, AntennaTargetProjectionRefIR, BackendPolicyIR,
+    CouplingIR, CurrentModuleIR, ElasticBodyIR, ElasticMaterialIR, EnergyTermIR,
+    EquilibriumMechanicalStateIR, ExcitationAnalysisIR, FdmPeriodicityIR, GeometryAssetsIR,
+    GeometryIR, InitialMagnetizationIR, MagnetostaticBoundaryConditionIR, MagnetostrictionLawIR,
     MaterialIR, MaterialParameterAssignmentIR, MechanicalBoundaryConditionIR, MechanicalLoadIR,
-    MeshSemanticsIR, ObjectRegionIR, PlanarMonitorIR, ProblemIR, ProblemMeta, RegionIR,
-    RegionRefIR, RegionalFieldDriveIR, SolvedAntennaDriveIR, SpinTorqueModuleIR,
-    SpinTransportModuleIR, StudyIRV04, SurfaceRefIR, ValidationProfileIR,
+    MeshSemanticsIR, ObjectElasticityModuleIR, ObjectMagnetoelasticModuleIR, ObjectRegionIR,
+    PlanarMonitorIR, ProblemIR, ProblemMeta, RegionIR, RegionRefIR, RegionalFieldDriveIR,
+    SolvedAntennaDriveIR, SpinTorqueModuleIR, SpinTransportModuleIR, StudyIRV04, SurfaceRefIR,
+    ValidationProfileIR,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -25,6 +26,7 @@ pub const PROBLEM_IR_V04_VERSION: &str = "0.4.0";
 pub enum PhysicsObjectTypeIR {
     Geometry,
     Ferromagnet,
+    Solid,
     Conductor,
     Electrode,
     Antenna,
@@ -279,6 +281,14 @@ pub struct ProblemIRV04 {
     pub mechanical_bcs: Vec<MechanicalBoundaryConditionIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_loads: Vec<MechanicalLoadIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elasticity_modules: Vec<ObjectElasticityModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acoustic_drives: Vec<AcousticDriveIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium_mechanical_state: Option<EquilibriumMechanicalStateIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub air_box_policy: Option<AirBoxPolicyIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,6 +383,14 @@ struct ProblemIRV04Wire {
     #[serde(default)]
     mechanical_loads: Vec<MechanicalLoadIR>,
     #[serde(default)]
+    elasticity_modules: Vec<ObjectElasticityModuleIR>,
+    #[serde(default)]
+    magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
+    #[serde(default)]
+    acoustic_drives: Vec<AcousticDriveIR>,
+    #[serde(default)]
+    equilibrium_mechanical_state: Option<EquilibriumMechanicalStateIR>,
+    #[serde(default)]
     air_box_policy: Option<AirBoxPolicyIR>,
     #[serde(default)]
     pbc: Option<FdmPeriodicityIR>,
@@ -431,6 +449,10 @@ impl From<ProblemIRV04Wire> for ProblemIRV04 {
             magnetostriction_laws: wire.magnetostriction_laws,
             mechanical_bcs: wire.mechanical_bcs,
             mechanical_loads: wire.mechanical_loads,
+            elasticity_modules: wire.elasticity_modules,
+            magnetoelastic_modules: wire.magnetoelastic_modules,
+            acoustic_drives: wire.acoustic_drives,
+            equilibrium_mechanical_state: wire.equilibrium_mechanical_state,
             air_box_policy: wire.air_box_policy,
             pbc: wire.pbc,
             mesh_semantics: wire.mesh_semantics,
@@ -857,10 +879,10 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
             .get("legacy_object_type")
             .or_else(|| geometry_entries[*index].get("role"))
             .and_then(Value::as_str);
-        let object_type = if hint == Some("antenna") {
-            PhysicsObjectTypeIR::Antenna
-        } else {
-            PhysicsObjectTypeIR::Geometry
+        let object_type = match hint {
+            Some("antenna") => PhysicsObjectTypeIR::Antenna,
+            Some("solid") => PhysicsObjectTypeIR::Solid,
+            _ => PhysicsObjectTypeIR::Geometry,
         };
         let alias_pointer = format!("/geometry/entries/{index}/name");
         insert_legacy_object_alias(
@@ -980,6 +1002,24 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
                 )
             })?;
             surface.insert("object_id".to_string(), Value::String(object_id.clone()));
+        }
+    }
+    for key in [
+        "elasticity_modules",
+        "magnetoelastic_modules",
+        "acoustic_drives",
+    ] {
+        if let Some(entries) = root.get_mut(key).and_then(Value::as_array_mut) {
+            for (index, entry) in entries.iter_mut().enumerate() {
+                let entry = entry
+                    .as_object_mut()
+                    .ok_or_else(|| format!("/{key}/{index}: expected an object"))?;
+                if let Some(legacy_owner) = entry.get("object_id").and_then(Value::as_str) {
+                    if let Some(object_id) = object_id_by_legacy_name.get(legacy_owner) {
+                        entry.insert("object_id".to_string(), Value::String(object_id.clone()));
+                    }
+                }
+            }
         }
     }
 

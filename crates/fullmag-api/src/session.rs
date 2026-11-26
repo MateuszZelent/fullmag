@@ -2172,8 +2172,10 @@ fn is_antenna_field_only(current: &SessionStateResponse) -> bool {
 /// Inspection artifacts keep their existing independent, typed owner.
 fn clear_magnetic_carriers_for_field_only(current: &mut SessionStateResponse) {
     let magnetic = |quantity: &str| {
-        fullmag_quantities::quantity_spec(quantity).is_some_and(|spec| {
-            spec.domain == fullmag_quantities::QuantityDomain::MagneticOnly
+        fullmag_quantities::quantity_spec(quantity).is_some_and(|spec| match spec.domain {
+            fullmag_quantities::QuantityDomain::MagneticOnly => true,
+            fullmag_quantities::QuantityDomain::MechanicalDomain => true,
+            fullmag_quantities::QuantityDomain::FullDomain => false,
         })
     };
     let removed_latest: Vec<_> = current.latest_fields.entries()

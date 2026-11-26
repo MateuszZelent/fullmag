@@ -1017,6 +1017,9 @@ fn same_runtime_state_topology(previous: &ProblemIR, current: &ProblemIR) -> boo
         && previous.magnetostriction_laws == current.magnetostriction_laws
         && previous.mechanical_bcs == current.mechanical_bcs
         && previous.mechanical_loads == current.mechanical_loads
+        && previous.elasticity_modules == current.elasticity_modules
+        && previous.magnetoelastic_modules == current.magnetoelastic_modules
+        && previous.acoustic_drives == current.acoustic_drives
         && previous.air_box_policy == current.air_box_policy
         && previous.pbc == current.pbc
         && previous.mesh_semantics == current.mesh_semantics
@@ -2601,8 +2604,13 @@ fn materialize_pipeline_run(
     let sampling = time_domain_sampling_from(ir.study.sampling());
     let entrypoint_kind = payload_string(payload, "entrypoint_kind")
         .unwrap_or_else(|| "study_pipeline_run".to_string());
+    let mechanics = ir.study.mechanics().cloned();
     ir.problem_meta.entrypoint_kind = entrypoint_kind.clone();
-    ir.study = fullmag_ir::StudyIR::TimeEvolution { dynamics, sampling };
+    ir.study = fullmag_ir::StudyIR::TimeEvolution {
+        dynamics,
+        sampling,
+        mechanics,
+    };
     attach_stage_autosave_from_payload(&mut ir, payload, "run")?;
     let until_seconds = resolve_script_until_seconds(
         &ir,
@@ -2658,7 +2666,10 @@ fn script_imported_run_replays_its_captured_dynamics_and_sampling_after_duration
     invalid.insert("gilbert_damping_by_object".into(), serde_json::json!({"unknown-magnet": 1.0}));
     assert!(materialize("script_imported", &invalid).is_err());
     assert_eq!(stage.until_seconds, 8e-12);
-    let fullmag_ir::StudyIR::TimeEvolution { dynamics, sampling } = &stage.ir.study else {
+    let fullmag_ir::StudyIR::TimeEvolution {
+        dynamics, sampling, ..
+    } = &stage.ir.study
+    else {
         panic!("expected an imported Run");
     };
     let fullmag_ir::DynamicsIR::Llg {
@@ -2884,7 +2895,10 @@ fn apply_imported_run_capture(ir: &mut ProblemIR, payload: &BTreeMap<String, Val
     if let Some(value) = payload.get("gilbert_damping_by_object") {
         apply_run_damping(ir, value)?;
     }
-    let fullmag_ir::StudyIR::TimeEvolution { dynamics, sampling } = &mut ir.study else {
+    let fullmag_ir::StudyIR::TimeEvolution {
+        dynamics, sampling, ..
+    } = &mut ir.study
+    else {
         bail!("script-imported Run did not materialize a time-evolution stage");
     };
     let fullmag_ir::DynamicsIR::Llg {
@@ -2988,11 +3002,13 @@ pub fn materialize_pipeline_relax(
     } else {
         None
     };
+    let mechanics = ir.study.mechanics().cloned();
     ir.study = fullmag_ir::StudyIR::Relaxation {
         algorithm,
         dynamics,
         stop: payload_relax_stop(payload, true)?,
         sampling,
+        mechanics,
     };
     attach_stage_autosave_from_payload(&mut ir, payload, "relax")?;
     ir.validate_before_execution_profile_binding()
@@ -3207,6 +3223,9 @@ pub fn materialize_pipeline_eigenmodes(
         magnetostatic_bc: default_magnetostatic_bc,
         sampling: eigen_sampling_from(&sampling, count),
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
     Ok(ResolvedScriptStage::solver(ir, 0.0, entrypoint_kind))
@@ -3336,6 +3355,9 @@ fn materialize_pipeline_frequency_response(
             values_hz: frequencies_hz,
         },
         solver_policy: payload_frequency_solver_policy(payload, default_solver_policy)?,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
         sampling: fullmag_ir::SamplingIR {
             table_autosave: sampling.table_autosave,
             stage_autosave: None,

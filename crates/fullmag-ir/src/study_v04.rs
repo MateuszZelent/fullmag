@@ -1,12 +1,13 @@
 use crate::waveguide_mesh::WaveguideCrossSectionMeshIR;
 use crate::{
     AdaptiveRefinementIR, BiasFieldSweepIR, DynamicsIR, EigenDampingPolicyIR, EigenNormalizationIR,
-    EigenOperatorConfigIR, EigenTargetIR, EquilibriumSourceIR, FieldOrientationIR, FieldScheduleIR,
-    FieldUnitProvenanceIR, FieldWindowIR, FrequencyExcitationIR, FrequencyResponseNormalizationIR,
-    FrequencyResponseSolverPolicyIR, FrequencySweepIR, HysteresisAngularFamilyIR,
-    HysteresisStorageIR, KSamplingIR, MagnetostaticBoundaryConditionIR, MeasurementAxisIR,
-    MinorLoopIR, ModeTrackingIR, RegionRefIR, RelaxStopIR, RelaxationAlgorithmIR, SamplingIR,
-    SaturationProbeIR, SettlePipelineIR, SpinWaveBoundaryConditionIR, WaveguideFrameIR,
+    EigenOperatorConfigIR, EigenTargetIR, EquilibriumMechanicalStateIR, EquilibriumSourceIR,
+    FieldOrientationIR, FieldScheduleIR, FieldUnitProvenanceIR, FieldWindowIR,
+    FrequencyExcitationIR, FrequencyResponseNormalizationIR, FrequencyResponseSolverPolicyIR,
+    FrequencySweepIR, HysteresisAngularFamilyIR, HysteresisStorageIR, KSamplingIR,
+    MagnetostaticBoundaryConditionIR, MeasurementAxisIR, MechanicsIR, MinorLoopIR, ModeTrackingIR,
+    RegionRefIR, RelaxStopIR, RelaxationAlgorithmIR, SamplingIR, SaturationProbeIR,
+    SettlePipelineIR, SpinWaveBoundaryConditionIR, WaveguideFrameIR,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -96,6 +97,8 @@ pub enum StudyIRV04 {
         dynamics: DynamicsIR,
         #[serde(deserialize_with = "crate::v04_spectral_wire::deserialize_sampling")]
         sampling: SamplingIR,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mechanics: Option<MechanicsIR>,
         spatial_representation: SpatialRepresentationIR,
     },
     Relaxation {
@@ -105,6 +108,8 @@ pub enum StudyIRV04 {
         stop: RelaxStopIR,
         #[serde(deserialize_with = "crate::v04_spectral_wire::deserialize_sampling")]
         sampling: SamplingIR,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mechanics: Option<MechanicsIR>,
         spatial_representation: SpatialRepresentationIR,
     },
     Eigenmodes {
@@ -134,6 +139,12 @@ pub enum StudyIRV04 {
         magnetostatic_bc: Option<MagnetostaticBoundaryConditionIR>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode_tracking: Option<ModeTrackingIR>,
+        #[serde(default, skip_serializing_if = "crate::study::study_flag_is_false")]
+        include_mechanics: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        equilibrium_mechanics: Option<EquilibriumMechanicalStateIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mechanical_damping_policy: Option<EigenDampingPolicyIR>,
         #[serde(deserialize_with = "crate::v04_spectral_wire::deserialize_sampling")]
         sampling: SamplingIR,
         spatial_representation: SpatialRepresentationIR,
@@ -163,6 +174,12 @@ pub enum StudyIRV04 {
         frequencies_hz: FrequencySweepIR,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         solver_policy: Option<FrequencyResponseSolverPolicyIR>,
+        #[serde(default, skip_serializing_if = "crate::study::study_flag_is_false")]
+        include_mechanics: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        equilibrium_mechanics: Option<EquilibriumMechanicalStateIR>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mechanical_damping_policy: Option<EigenDampingPolicyIR>,
         #[serde(deserialize_with = "crate::v04_spectral_wire::deserialize_sampling")]
         sampling: SamplingIR,
         spatial_representation: SpatialRepresentationIR,
@@ -277,26 +294,60 @@ impl StudyIRV04 {
         }
     }
 
+    pub fn mechanics(&self) -> Option<&MechanicsIR> {
+        match self {
+            Self::TimeEvolution {
+                dynamics,
+                mechanics,
+                ..
+            } => mechanics.as_ref().or_else(|| {
+                let DynamicsIR::Llg { mechanics, .. } = dynamics;
+                mechanics.as_ref()
+            }),
+            Self::Relaxation {
+                dynamics,
+                mechanics,
+                ..
+            } => mechanics.as_ref().or_else(|| {
+                dynamics.as_ref().and_then(|dynamics| {
+                    let DynamicsIR::Llg { mechanics, .. } = dynamics;
+                    mechanics.as_ref()
+                })
+            }),
+            Self::Eigenmodes { dynamics, .. } | Self::FrequencyResponse { dynamics, .. } => {
+                let DynamicsIR::Llg { mechanics, .. } = dynamics;
+                mechanics.as_ref()
+            }
+            Self::Hysteresis { .. } => None,
+        }
+    }
+
     /// Builds a validation-only V03 projection after V04 boundary guards; never serialized.
     pub(crate) fn legacy_validation_view(&self) -> crate::StudyIR {
         match self {
             Self::TimeEvolution {
-                dynamics, sampling, ..
+                dynamics,
+                sampling,
+                mechanics,
+                ..
             } => crate::StudyIR::TimeEvolution {
                 dynamics: dynamics.clone(),
                 sampling: sampling.clone(),
+                mechanics: mechanics.clone(),
             },
             Self::Relaxation {
                 algorithm,
                 dynamics,
                 stop,
                 sampling,
+                mechanics,
                 ..
             } => crate::StudyIR::Relaxation {
                 algorithm: algorithm.clone(),
                 dynamics: dynamics.clone(),
                 stop: stop.clone(),
                 sampling: sampling.clone(),
+                mechanics: mechanics.clone(),
             },
             Self::Eigenmodes {
                 dynamics,
@@ -311,6 +362,9 @@ impl StudyIRV04 {
                 spin_wave_bc,
                 magnetostatic_bc,
                 mode_tracking,
+                include_mechanics,
+                equilibrium_mechanics,
+                mechanical_damping_policy,
                 sampling,
                 ..
             } => crate::StudyIR::Eigenmodes {
@@ -328,6 +382,9 @@ impl StudyIRV04 {
                 // this projection; this default is never serialized as V04 intent.
                 magnetostatic_bc: magnetostatic_bc.clone().unwrap_or_default(),
                 mode_tracking: mode_tracking.clone(),
+                include_mechanics: *include_mechanics,
+                equilibrium_mechanics: equilibrium_mechanics.clone(),
+                mechanical_damping_policy: *mechanical_damping_policy,
                 sampling: sampling.clone(),
             },
             Self::FrequencyResponse {
@@ -342,6 +399,9 @@ impl StudyIRV04 {
                 excitation,
                 frequencies_hz,
                 solver_policy,
+                include_mechanics,
+                equilibrium_mechanics,
+                mechanical_damping_policy,
                 sampling,
                 ..
             } => crate::StudyIR::FrequencyResponse {
@@ -356,6 +416,9 @@ impl StudyIRV04 {
                 excitation: excitation.clone(),
                 frequencies_hz: frequencies_hz.clone(),
                 solver_policy: solver_policy.clone(),
+                include_mechanics: *include_mechanics,
+                equilibrium_mechanics: equilibrium_mechanics.clone(),
+                mechanical_damping_policy: *mechanical_damping_policy,
                 sampling: sampling.clone(),
             },
             Self::Hysteresis {
@@ -506,13 +569,20 @@ pub(crate) fn validate_v04_study_wire(value: &Value) -> Result<(), String> {
         .and_then(Value::as_str)
         .ok_or_else(|| "/study/kind: expected a study kind string".to_string())?;
     let allowed_study_fields: &[&str] = match kind {
-        "time_evolution" => &["kind", "dynamics", "sampling", "spatial_representation"],
+        "time_evolution" => &[
+            "kind",
+            "dynamics",
+            "sampling",
+            "mechanics",
+            "spatial_representation",
+        ],
         "relaxation" => &[
             "kind",
             "algorithm",
             "dynamics",
             "stop",
             "sampling",
+            "mechanics",
             "spatial_representation",
         ],
         "eigenmodes" => &[
@@ -529,6 +599,9 @@ pub(crate) fn validate_v04_study_wire(value: &Value) -> Result<(), String> {
             "spin_wave_bc",
             "magnetostatic_bc",
             "mode_tracking",
+            "include_mechanics",
+            "equilibrium_mechanics",
+            "mechanical_damping_policy",
             "sampling",
             "spatial_representation",
         ],
@@ -545,6 +618,9 @@ pub(crate) fn validate_v04_study_wire(value: &Value) -> Result<(), String> {
             "excitation",
             "frequencies_hz",
             "solver_policy",
+            "include_mechanics",
+            "equilibrium_mechanics",
+            "mechanical_damping_policy",
             "sampling",
             "spatial_representation",
         ],

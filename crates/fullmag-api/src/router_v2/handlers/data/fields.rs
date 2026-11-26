@@ -3050,8 +3050,16 @@ fn target_quantity_support(
     if capability_supports_quantity(snapshot, spec.id.as_str()) == Some(false) {
         return (false, Some("quantity_not_supported"));
     }
-    if scope_kind == "airbox" && spec.domain.as_str() == "magnetic_only" {
-        return (false, Some("quantity_domain_mismatch"));
+    match spec.domain {
+        fullmag_quantities::QuantityDomain::MechanicalDomain => {
+            return (false, Some("mechanical_domain_not_yet_materialized"));
+        }
+        fullmag_quantities::QuantityDomain::MagneticOnly => {
+            if scope_kind == "airbox" {
+                return (false, Some("quantity_domain_mismatch"));
+            }
+        }
+        fullmag_quantities::QuantityDomain::FullDomain => {}
     }
     if scope_kind != "airbox" && quantity_spatial_domain(spec.id.as_str()) == "airbox_only" {
         return (false, Some("quantity_domain_mismatch"));
@@ -3226,12 +3234,22 @@ pub async fn get_field_meta(
         .map(|s| s.shape.as_api_kind().to_string())
         .unwrap_or_else(|| "vector_field".into());
     let unit = quantity_unit(quantity_id).to_string();
-    if query.scope_kind.as_deref() == Some("airbox")
-        && quantity_spatial_domain(quantity_id) == "magnetic_only"
-    {
-        return Err(ApiError::unprocessable(format!(
-            "unsupported_scope: field '{quantity_id}' is not available on airbox scope"
-        )));
+    if let Some(spec) = spec {
+        match spec.domain {
+            fullmag_quantities::QuantityDomain::MechanicalDomain => {
+                return Err(ApiError::unprocessable(format!(
+                    "mechanical_domain_not_yet_materialized: field '{quantity_id}' mechanical domain is not yet materialized"
+                )));
+            }
+            fullmag_quantities::QuantityDomain::MagneticOnly => {
+                if query.scope_kind.as_deref() == Some("airbox") {
+                    return Err(ApiError::unprocessable(format!(
+                        "unsupported_scope: field '{quantity_id}' is not available on airbox scope"
+                    )));
+                }
+            }
+            fullmag_quantities::QuantityDomain::FullDomain => {}
+        }
     }
     let location = current_fem_damping_uses_nodes(snapshot, quantity_id).then_some("node")
         .or_else(|| current_fem_nodal_projection_kind(snapshot, quantity_id)).map(str::to_string).or_else(|| snapshot
@@ -4090,12 +4108,23 @@ fn resolve_field_scope(
         }
         let scope =
             resolve_fdm_field_scope(query, snapshot, raw_point_count, scope_kind, geometry_scope)?;
-        if quantity_spatial_domain(quantity_id) == "magnetic_only"
-            && scope.domain == ResolvedFieldScopeDomain::Air
-        {
-            return Err(ApiError::not_found(format!(
-                "field '{quantity_id}' is not available on airbox grid scope"
-            )));
+        if let Some(spec) = quantity_spec(quantity_id) {
+            match spec.domain {
+                fullmag_quantities::QuantityDomain::MechanicalDomain => {
+                    return Err(ApiError::unprocessable(format!(
+                        "mechanical_domain_not_yet_materialized: field '{quantity_id}' mechanical domain is not yet materialized"
+                    )));
+                }
+                fullmag_quantities::QuantityDomain::MagneticOnly
+                    if scope.domain == ResolvedFieldScopeDomain::Air =>
+                {
+                    return Err(ApiError::not_found(format!(
+                        "field '{quantity_id}' is not available on airbox grid scope"
+                    )));
+                }
+                fullmag_quantities::QuantityDomain::MagneticOnly
+                | fullmag_quantities::QuantityDomain::FullDomain => {}
+            }
         }
         return Ok(Some(scope));
     }
@@ -4139,12 +4168,23 @@ fn resolve_field_scope(
             )));
         }
     };
-    if quantity_spatial_domain(quantity_id) == "magnetic_only"
-        && scope.domain == ResolvedFieldScopeDomain::Air
-    {
-        return Err(ApiError::unprocessable(format!(
-            "unsupported_scope: field '{quantity_id}' is not available on airbox mesh scope"
-        )));
+    if let Some(spec) = quantity_spec(quantity_id) {
+        match spec.domain {
+            fullmag_quantities::QuantityDomain::MechanicalDomain => {
+                return Err(ApiError::unprocessable(format!(
+                    "mechanical_domain_not_yet_materialized: field '{quantity_id}' mechanical domain is not yet materialized"
+                )));
+            }
+            fullmag_quantities::QuantityDomain::MagneticOnly
+                if scope.domain == ResolvedFieldScopeDomain::Air =>
+            {
+                return Err(ApiError::unprocessable(format!(
+                    "unsupported_scope: field '{quantity_id}' is not available on airbox mesh scope"
+                )));
+            }
+            fullmag_quantities::QuantityDomain::MagneticOnly
+            | fullmag_quantities::QuantityDomain::FullDomain => {}
+        }
     }
     let node_indices = scope
         .node_indices
@@ -4321,12 +4361,23 @@ fn resolve_fdm_field_scope_from_carrier(
     } else {
         ResolvedFieldScopeDomain::Magnetic
     };
-    if quantity_spatial_domain(quantity_id) == "magnetic_only"
-        && domain == ResolvedFieldScopeDomain::Air
-    {
-        return Err(ApiError::unprocessable(format!(
-            "unsupported_scope: field '{quantity_id}' is not available on airbox grid scope"
-        )));
+    if let Some(spec) = quantity_spec(quantity_id) {
+        match spec.domain {
+            fullmag_quantities::QuantityDomain::MechanicalDomain => {
+                return Err(ApiError::unprocessable(format!(
+                    "mechanical_domain_not_yet_materialized: field '{quantity_id}' mechanical domain is not yet materialized"
+                )));
+            }
+            fullmag_quantities::QuantityDomain::MagneticOnly
+                if domain == ResolvedFieldScopeDomain::Air =>
+            {
+                return Err(ApiError::unprocessable(format!(
+                    "unsupported_scope: field '{quantity_id}' is not available on airbox grid scope"
+                )));
+            }
+            fullmag_quantities::QuantityDomain::MagneticOnly
+            | fullmag_quantities::QuantityDomain::FullDomain => {}
+        }
     }
     Ok(ResolvedFieldScope {
         domain,

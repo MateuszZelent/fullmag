@@ -81,6 +81,10 @@ pub fn scene_document_from_script_builder(builder: &ScriptBuilderState) -> Scene
         antenna_target_projections: builder.antenna_target_projections.clone(),
         solved_antenna_drives: builder.solved_antenna_drives.clone(),
         antenna_spectrum_requests: builder.antenna_spectrum_requests.clone(),
+        elasticity_modules: Vec::new(),
+        magnetoelastic_modules: Vec::new(),
+        acoustic_drives: Vec::new(),
+        mechanical_bcs: Vec::new(),
         study: SceneStudyState {
             shared_domain_mesh_source: builder.shared_domain_mesh_source.clone(),
             interactive_session_requested: builder.interactive_session_requested,
@@ -920,6 +924,18 @@ pub fn scene_document_to_script_builder_overrides(
             .collect::<Vec<_>>(),
         "antenna_spectrum_requests": builder.antenna_spectrum_requests.iter()
             .map(|request| serde_json::to_value(request).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+        "elasticity_modules": scene.elasticity_modules.iter()
+            .map(|module| serde_json::to_value(module).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+        "magnetoelastic_modules": scene.magnetoelastic_modules.iter()
+            .map(|module| serde_json::to_value(module).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+        "acoustic_drives": scene.acoustic_drives.iter()
+            .map(|drive| serde_json::to_value(drive).unwrap_or(Value::Null))
+            .collect::<Vec<_>>(),
+        "mechanical_bcs": scene.mechanical_bcs.iter()
+            .map(|bc| serde_json::to_value(bc).unwrap_or(Value::Null))
             .collect::<Vec<_>>(),
         "excitation_analysis": builder.excitation_analysis.as_ref().map(|analysis| serde_json::json!({
             "source": analysis.source,

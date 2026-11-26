@@ -2095,5 +2095,34 @@ mod tensor_projection_capability_tests {
         carrier.payload_state = FieldPayloadState::LegacyUnverified;
         assert!(resolve(available, request, QuantityMaterializationCapability::Materialized, &[carrier]).is_empty());
         assert!(!spec.interactive_preview && !spec.supports_preview_2d && !spec.supports_preview_3d);
+
+        // SymmetricVoigt6 tensors (`eps`, `sigma`) expose 8 algebraic projections while keeping
+        // interactive preview disabled until PR-7 mechanical carrier materialization.
+        for voigt_id in ["eps", "sigma"] {
+            let voigt_spec = fullmag_quantities::quantity_spec(voigt_id).unwrap();
+            assert_eq!(voigt_spec.shape, fullmag_quantities::QuantityShape::TensorField);
+            assert_eq!(voigt_spec.n_comp, 6);
+            assert_eq!(voigt_spec.tensor_projections().len(), 8);
+            assert!(!voigt_spec.interactive_preview && !voigt_spec.supports_preview_2d && !voigt_spec.supports_preview_3d);
+            let mut exposed_spec = voigt_spec.clone();
+            exposed_spec.ui_exposed = true;
+            let voigt_carrier = FieldCarrierDescriptor {
+                carrier_id: "mech_mesh".into(), carrier_fingerprint: "mech_fp".into(),
+                scope: "mechanical_domain".into(), scope_kind: "mechanical_domain".into(), scope_id: None,
+                components: 6, indexing: "cell".into(), view: "full".into(),
+                payload_version: None, payload_state: FieldPayloadState::Current,
+            };
+            assert_eq!(
+                resolve_quantity_projection_capabilities(
+                    &exposed_spec,
+                    available,
+                    request,
+                    QuantityMaterializationCapability::Materialized,
+                    &[voigt_carrier],
+                )
+                .len(),
+                8
+            );
+        }
     }
 }

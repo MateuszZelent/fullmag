@@ -24,6 +24,7 @@ pub use fullmag_quantities::{
     QuantityLocation,
     QuantityReduction,
     QuantityShape,
+    QuantityTensorKind,
 };
 
 pub use fullmag_quantities::QuantitySpec;
@@ -196,7 +197,15 @@ fn fdm_plan_enables_quantity(plan: &FdmPlanIR, id: QuantityId) -> bool {
         | QuantityId::SpinPotential
         | QuantityId::SpinCurrentTensor
         | QuantityId::TorqueStt
-        | QuantityId::TorqueSot => false,
+        | QuantityId::TorqueSot
+        | QuantityId::UDot
+        | QuantityId::EMel
+        | QuantityId::EdenEl
+        | QuantityId::EdenMel
+        | QuantityId::EdenKinEl
+        | QuantityId::OmegaRot
+        | QuantityId::SigmaRot
+        | QuantityId::ModeHybridizationIndex => false,
     }
 }
 
@@ -267,7 +276,15 @@ fn fdm_multilayer_quantity_is_active(plan: &FdmMultilayerPlanIR, id: QuantityId)
         | QuantityId::SpinPotential
         | QuantityId::SpinCurrentTensor
         | QuantityId::TorqueStt
-        | QuantityId::TorqueSot => false,
+        | QuantityId::TorqueSot
+        | QuantityId::UDot
+        | QuantityId::EMel
+        | QuantityId::EdenEl
+        | QuantityId::EdenMel
+        | QuantityId::EdenKinEl
+        | QuantityId::OmegaRot
+        | QuantityId::SigmaRot
+        | QuantityId::ModeHybridizationIndex => false,
     }
 }
 
@@ -381,7 +398,15 @@ fn fem_plan_enables_quantity(plan: &FemPlanIR, id: QuantityId) -> bool {
         | QuantityId::MatDind
         | QuantityId::MatDbulk
         | QuantityId::DmDt
-        | QuantityId::TorqueSot => false,
+        | QuantityId::TorqueSot
+        | QuantityId::UDot
+        | QuantityId::EMel
+        | QuantityId::EdenEl
+        | QuantityId::EdenMel
+        | QuantityId::EdenKinEl
+        | QuantityId::OmegaRot
+        | QuantityId::SigmaRot
+        | QuantityId::ModeHybridizationIndex => false,
     }
 }
 

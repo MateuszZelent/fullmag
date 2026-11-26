@@ -4288,6 +4288,26 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
                     ));
                 }
             }
+            crate::MagnetostrictionLawIR::Hexagonal {
+                b1_pa,
+                b2_pa,
+                b3_pa,
+                b4_pa,
+                ..
+            } => {
+                for (field, value) in [
+                    ("b1_pa", *b1_pa),
+                    ("b2_pa", *b2_pa),
+                    ("b3_pa", *b3_pa),
+                    ("b4_pa", *b4_pa),
+                ] {
+                    if !value.is_finite() {
+                        errors.push(format!(
+                            "magnetostriction_laws[{index}].{field} must be finite"
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -4360,21 +4380,11 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
         }
     }
 
-    let mechanics = match &problem.study {
-        crate::StudyIR::TimeEvolution { dynamics, .. }
-        | crate::StudyIR::Eigenmodes { dynamics, .. }
-        | crate::StudyIR::FrequencyResponse { dynamics, .. } => match dynamics {
-            DynamicsIR::Llg { mechanics, .. } => mechanics.as_ref(),
-        },
-        crate::StudyIR::Relaxation { dynamics, .. } => dynamics.as_ref().and_then(|dynamics| {
-            let DynamicsIR::Llg { mechanics, .. } = dynamics;
-            mechanics.as_ref()
-        }),
-        crate::StudyIR::Hysteresis { .. }
-        | crate::StudyIR::FieldOnly { .. }
-        | crate::StudyIR::AntennaFieldSolve { .. } => None,
-    };
-    if mechanics.is_some() && !has_magnetoelastic {
+    let mechanics = problem.study.mechanics();
+    let has_mechanics_model = has_magnetoelastic
+        || !problem.elasticity_modules.is_empty()
+        || !problem.magnetoelastic_modules.is_empty();
+    if mechanics.is_some() && !has_mechanics_model {
         errors.push("llg.mechanics requires a Magnetoelastic energy term".to_string());
     }
     match mechanics {

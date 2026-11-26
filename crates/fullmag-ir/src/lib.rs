@@ -525,6 +525,18 @@ pub struct ProblemIR {
     /// External mechanical loads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_loads: Vec<MechanicalLoadIR>,
+    /// Multi-domain object elasticity modules (Ω_FM and Ω_NM solids).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elasticity_modules: Vec<ObjectElasticityModuleIR>,
+    /// Ferromagnet magnetoelastic coupling modules (Ω_FM).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
+    /// Acoustic / optoacoustic surface and harmonic drives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acoustic_drives: Vec<AcousticDriveIR>,
+    /// Certified equilibrium mechanical state handoff from quasistatic relaxation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium_mechanical_state: Option<EquilibriumMechanicalStateIR>,
 
     /// User-configurable policy for air-box construction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -634,6 +646,14 @@ impl<'de> Deserialize<'de> for ProblemIR {
             #[serde(default)]
             mechanical_loads: Vec<MechanicalLoadIR>,
             #[serde(default)]
+            elasticity_modules: Vec<ObjectElasticityModuleIR>,
+            #[serde(default)]
+            magnetoelastic_modules: Vec<ObjectMagnetoelasticModuleIR>,
+            #[serde(default)]
+            acoustic_drives: Vec<AcousticDriveIR>,
+            #[serde(default)]
+            equilibrium_mechanical_state: Option<EquilibriumMechanicalStateIR>,
+            #[serde(default)]
             air_box_policy: Option<AirBoxPolicyIR>,
             #[serde(default)]
             pbc: Option<FdmPeriodicityIR>,
@@ -687,6 +707,10 @@ impl<'de> Deserialize<'de> for ProblemIR {
             magnetostriction_laws: wire.magnetostriction_laws,
             mechanical_bcs: wire.mechanical_bcs,
             mechanical_loads: wire.mechanical_loads,
+            elasticity_modules: wire.elasticity_modules,
+            magnetoelastic_modules: wire.magnetoelastic_modules,
+            acoustic_drives: wire.acoustic_drives,
+            equilibrium_mechanical_state: wire.equilibrium_mechanical_state,
             air_box_policy: wire.air_box_policy,
             pbc: wire.pbc,
             mesh_semantics: wire.mesh_semantics,
@@ -792,6 +816,7 @@ impl ProblemIR {
                         },
                     ],
                 },
+                mechanics: None,
             },
             backend_policy: BackendPolicyIR {
                 requested_backend: BackendTarget::Fdm,
@@ -846,6 +871,10 @@ impl ProblemIR {
             magnetostriction_laws: vec![],
             mechanical_bcs: vec![],
             mechanical_loads: vec![],
+            elasticity_modules: vec![],
+            magnetoelastic_modules: vec![],
+            acoustic_drives: vec![],
+            equilibrium_mechanical_state: None,
             air_box_policy: None,
             pbc: None,
             mesh_semantics: None,
