@@ -604,9 +604,9 @@ pub(crate) fn initial_step_update(
         BackendPlanIR::FdmEigen(fdm) => fullmag_runner::StepUpdate {
             coupled_checkpoint: None,
             stats,
-            grid: fdm.base_fdm.grid.cells,
+            grid: fdm.fdm_base.grid.cells,
             fem_mesh_generation_id: None,
-            magnetization: Some(flatten_magnetization(&fdm.base_fdm.initial_magnetization)),
+            magnetization: Some(flatten_magnetization(&fdm.fdm_base.initial_magnetization)),
             preview_field: None,
             cached_preview_fields: None,
             hysteresis_field_m_t: None,
@@ -622,9 +622,9 @@ pub(crate) fn initial_step_update(
         BackendPlanIR::FdmFrequencyResponse(fdm) => fullmag_runner::StepUpdate {
             coupled_checkpoint: None,
             stats,
-            grid: fdm.base_fdm.grid.cells,
+            grid: fdm.fdm_base.grid.cells,
             fem_mesh_generation_id: None,
-            magnetization: Some(flatten_magnetization(&fdm.base_fdm.initial_magnetization)),
+            magnetization: Some(flatten_magnetization(&fdm.fdm_base.initial_magnetization)),
             preview_field: None,
             cached_preview_fields: None,
             hysteresis_field_m_t: None,
@@ -831,7 +831,7 @@ pub(crate) fn final_stage_step_update(
         BackendPlanIR::FdmEigen(fdm) => fullmag_runner::StepUpdate {
             coupled_checkpoint: None,
             stats,
-            grid: fdm.base_fdm.grid.cells,
+            grid: fdm.fdm_base.grid.cells,
             fem_mesh_generation_id: None,
             magnetization: Some(flatten_magnetization(final_magnetization)),
             preview_field: None,
@@ -849,7 +849,7 @@ pub(crate) fn final_stage_step_update(
         BackendPlanIR::FdmFrequencyResponse(fdm) => fullmag_runner::StepUpdate {
             coupled_checkpoint: None,
             stats,
-            grid: fdm.base_fdm.grid.cells,
+            grid: fdm.fdm_base.grid.cells,
             fem_mesh_generation_id: None,
             magnetization: Some(flatten_magnetization(final_magnetization)),
             preview_field: None,
@@ -984,7 +984,7 @@ pub(crate) fn snapshot_step_update_from_stats(
         BackendPlanIR::FdmEigen(fdm) => fullmag_runner::StepUpdate {
             coupled_checkpoint: None,
             stats,
-            grid: fdm.base_fdm.grid.cells,
+            grid: fdm.fdm_base.grid.cells,
             fem_mesh_generation_id: None,
             magnetization: Some(flatten_magnetization(magnetization)),
             preview_field: None,
@@ -1002,7 +1002,7 @@ pub(crate) fn snapshot_step_update_from_stats(
         BackendPlanIR::FdmFrequencyResponse(fdm) => fullmag_runner::StepUpdate {
             coupled_checkpoint: None,
             stats,
-            grid: fdm.base_fdm.grid.cells,
+            grid: fdm.fdm_base.grid.cells,
             fem_mesh_generation_id: None,
             magnetization: Some(flatten_magnetization(magnetization)),
             preview_field: None,
@@ -1099,8 +1099,8 @@ pub(crate) fn validate_imported_magnetization(
         BackendPlanIR::Fem(fem) => fem.mesh.nodes.len(),
         BackendPlanIR::FemEigen(fem) => fem.mesh.nodes.len(),
         BackendPlanIR::FemFrequencyResponse(fem) => fem.mesh.nodes.len(),
-        BackendPlanIR::FdmEigen(fdm) => fdm.base_fdm.initial_magnetization.len(),
-        BackendPlanIR::FdmFrequencyResponse(fdm) => fdm.base_fdm.initial_magnetization.len(),
+        BackendPlanIR::FdmEigen(fdm) => fdm.fdm_base.initial_magnetization.len(),
+        BackendPlanIR::FdmFrequencyResponse(fdm) => fdm.fdm_base.initial_magnetization.len(),
     };
     if magnetization.len() != expected_vectors {
         bail!(

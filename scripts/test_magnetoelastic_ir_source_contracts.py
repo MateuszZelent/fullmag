@@ -337,6 +337,29 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
             ir_val,
         )
 
+    def test_j_fix_round1_v03_v04_migration_preparation_topology_and_fredholm_sign(self) -> None:
+        # Critical #2: migrate_v0_3_problem_ir_to_v0_4_in_place consumes root.remove("physics_objects")
+        phys_rs = read_text("crates/fullmag-ir/src/physics_object.rs")
+        mig_fn = phys_rs.split("fn migrate_v0_3_problem_ir_to_v0_4_in_place(")[1]
+        self.assertIn('root.remove("physics_objects")', mig_fn)
+
+        # Important #2: validate_virieux_3d_topology must NOT silently skip grids > 2_000_000
+        mech_rs = read_text("crates/fullmag-plan/src/mechanics.rs")
+        virieux_fn = mech_rs.split("fn validate_virieux_3d_topology(")[1].split("fn rotate_vec_by_quat_xyzw(")[0]
+        self.assertNotIn("2_000_000", virieux_fn)
+        self.assertNotIn("RollerSymmetry", virieux_fn)
+
+        # Important #3: preparation.rs explicitly rejects FdmEigen/FdmFrequencyResponse with pending_task14
+        prep_rs = read_text("crates/fullmag-plan/src/preparation.rs")
+        prep_fn = prep_rs.split("impl<'a> FdmPreparationEvidence<'a>")[1].split("fn new(")[0]
+        self.assertIn("BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_)", prep_fn)
+        self.assertIn("fdm_coupled_spectral_pending_task14", prep_fn)
+
+        # Important #4: lattice_torque_density must be +(m x grad_m e_ani), NOT -(m x grad_m e_ani)
+        torque_fn = mech_rs.split("fn lattice_torque_density(")[1].split("fn rotational_hessian(")[0]
+        self.assertNotIn("[-mx_g[0]", torque_fn)
+        self.assertIn("cross3(m, g)", torque_fn)
+
 
 if __name__ == "__main__":
     unittest.main()

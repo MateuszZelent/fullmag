@@ -775,20 +775,20 @@ pub fn physics_graph_realization_provenance(
             realize_fdm_multilayer_modules(plan, &modules, &executed),
         ),
         BackendPlanIR::FdmEigen(plan) => (
-            plan.base_fdm
+            plan.fdm_base
                 .grid_certificate
                 .as_ref()
                 .map(|certificate| certificate.grid_fingerprint.clone())
                 .unwrap_or_else(|| "unavailable".to_string()),
-            realize_fdm_modules(&plan.base_fdm, &modules, &executed),
+            realize_fdm_modules(&plan.fdm_base, &modules, &executed),
         ),
         BackendPlanIR::FdmFrequencyResponse(plan) => (
-            plan.base_fdm
+            plan.fdm_base
                 .grid_certificate
                 .as_ref()
                 .map(|certificate| certificate.grid_fingerprint.clone())
                 .unwrap_or_else(|| "unavailable".to_string()),
-            realize_fdm_modules(&plan.base_fdm, &modules, &executed),
+            realize_fdm_modules(&plan.fdm_base, &modules, &executed),
         ),
     };
     let realizations = realizations.map_err(|reasons| {
@@ -1467,17 +1467,17 @@ fn mesh_revision(backend_plan: &BackendPlanIR) -> Result<u64, Vec<String>> {
         }),
         BackendPlanIR::FdmEigen(plan) => serde_json::json!({
             "backend": "fdm_eigen",
-            "origin_m": plan.base_fdm.origin_m,
-            "grid": plan.base_fdm.grid,
-            "cell_size": plan.base_fdm.cell_size,
-            "grid_fingerprint": plan.base_fdm.grid_certificate.as_ref().map(|certificate| &certificate.grid_fingerprint),
+            "origin_m": plan.fdm_base.origin_m,
+            "grid": plan.fdm_base.grid,
+            "cell_size": plan.fdm_base.cell_size,
+            "grid_fingerprint": plan.fdm_base.grid_certificate.as_ref().map(|certificate| &certificate.grid_fingerprint),
         }),
         BackendPlanIR::FdmFrequencyResponse(plan) => serde_json::json!({
             "backend": "fdm_frequency_response",
-            "origin_m": plan.base_fdm.origin_m,
-            "grid": plan.base_fdm.grid,
-            "cell_size": plan.base_fdm.cell_size,
-            "grid_fingerprint": plan.base_fdm.grid_certificate.as_ref().map(|certificate| &certificate.grid_fingerprint),
+            "origin_m": plan.fdm_base.origin_m,
+            "grid": plan.fdm_base.grid,
+            "cell_size": plan.fdm_base.cell_size,
+            "grid_fingerprint": plan.fdm_base.grid_certificate.as_ref().map(|certificate| &certificate.grid_fingerprint),
         }),
         BackendPlanIR::Fem(plan) => serde_json::json!({
             "backend": "fem",

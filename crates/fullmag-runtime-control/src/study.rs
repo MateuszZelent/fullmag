@@ -4333,8 +4333,8 @@ pub fn validate_requested_execution(
             }
             fullmag_ir::BackendPlanIR::Fdm(plan) => Some(plan.precision),
             fullmag_ir::BackendPlanIR::FdmMultilayer(plan) => Some(plan.precision),
-            fullmag_ir::BackendPlanIR::FdmEigen(plan) => Some(plan.base_fdm.precision),
-            fullmag_ir::BackendPlanIR::FdmFrequencyResponse(plan) => Some(plan.base_fdm.precision),
+            fullmag_ir::BackendPlanIR::FdmEigen(plan) => Some(plan.fdm_base.precision),
+            fullmag_ir::BackendPlanIR::FdmFrequencyResponse(plan) => Some(plan.fdm_base.precision),
             fullmag_ir::BackendPlanIR::FemEigen(plan) => Some(plan.precision),
             fullmag_ir::BackendPlanIR::FemFrequencyResponse(plan) => Some(plan.precision),
             // The current generic FEM plan has no separate resolved-precision

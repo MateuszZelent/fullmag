@@ -377,16 +377,18 @@ pub(crate) fn execution_plan_log_lines(
             lines.push("Backend plan: fdm_eigen (fdm_coupled_spectral_pending_task14)".to_string());
             lines.push(format!(
                 "Magnetic grid: {}x{}x{}",
-                fdm.base_fdm.grid.cells[0],
-                fdm.base_fdm.grid.cells[1],
-                fdm.base_fdm.grid.cells[2]
+                fdm.fdm_base.grid.cells[0],
+                fdm.fdm_base.grid.cells[1],
+                fdm.fdm_base.grid.cells[2]
             ));
-            lines.push(format!(
-                "Mechanical grid: {}x{}x{}",
-                fdm.elastodynamics.mech_grid.cells[0],
-                fdm.elastodynamics.mech_grid.cells[1],
-                fdm.elastodynamics.mech_grid.cells[2]
-            ));
+            if let Some(elasto) = &fdm.elastodynamics {
+                lines.push(format!(
+                    "Mechanical grid: {}x{}x{}",
+                    elasto.mech_grid.cells[0],
+                    elasto.mech_grid.cells[1],
+                    elasto.mech_grid.cells[2]
+                ));
+            }
             lines.push(format!("Requested modes: {}", fdm.count));
         }
         BackendPlanIR::FdmFrequencyResponse(fdm) => {
@@ -396,16 +398,18 @@ pub(crate) fn execution_plan_log_lines(
             );
             lines.push(format!(
                 "Magnetic grid: {}x{}x{}",
-                fdm.base_fdm.grid.cells[0],
-                fdm.base_fdm.grid.cells[1],
-                fdm.base_fdm.grid.cells[2]
+                fdm.fdm_base.grid.cells[0],
+                fdm.fdm_base.grid.cells[1],
+                fdm.fdm_base.grid.cells[2]
             ));
-            lines.push(format!(
-                "Mechanical grid: {}x{}x{}",
-                fdm.elastodynamics.mech_grid.cells[0],
-                fdm.elastodynamics.mech_grid.cells[1],
-                fdm.elastodynamics.mech_grid.cells[2]
-            ));
+            if let Some(elasto) = &fdm.elastodynamics {
+                lines.push(format!(
+                    "Mechanical grid: {}x{}x{}",
+                    elasto.mech_grid.cells[0],
+                    elasto.mech_grid.cells[1],
+                    elasto.mech_grid.cells[2]
+                ));
+            }
             lines.push(format!(
                 "Frequency points: {}",
                 fdm.frequencies_hz.values_hz.len()
@@ -645,15 +649,15 @@ pub(crate) fn current_artifact_layout(
         }
         BackendPlanIR::FdmEigen(fdm) => serde_json::json!({
             "backend": "fdm_eigen",
-            "grid": fdm.base_fdm.grid.cells,
-            "mech_grid": fdm.elastodynamics.mech_grid.cells,
+            "grid": fdm.fdm_base.grid.cells,
+            "mech_grid": fdm.elastodynamics.as_ref().map(|e| e.mech_grid.cells),
             "mode_count": fdm.count,
             "status": "fdm_coupled_spectral_pending_task14",
         }),
         BackendPlanIR::FdmFrequencyResponse(fdm) => serde_json::json!({
             "backend": "fdm_frequency_response",
-            "grid": fdm.base_fdm.grid.cells,
-            "mech_grid": fdm.elastodynamics.mech_grid.cells,
+            "grid": fdm.fdm_base.grid.cells,
+            "mech_grid": fdm.elastodynamics.as_ref().map(|e| e.mech_grid.cells),
             "frequency_count": fdm.frequencies_hz.values_hz.len(),
             "status": "fdm_coupled_spectral_pending_task14",
         }),

@@ -544,6 +544,41 @@ def test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer() -> None:
         rel_tol=1e-9,
     )
 
+    # Verify V03 -> V04 migration preserves explicit object_id != name (Critical #2)
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as handle:
+        json.dump(ir_single, handle)
+        v03_path = handle.name
+    try:
+        mig_proc = subprocess.run(
+            [CLI_BIN, "validate-json", "--migrate-v04", v03_path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert mig_proc.returncode == 0, (
+            f"V03->V04 migration with solid object_id='ggg-id' failed (exit={mig_proc.returncode}):\n"
+            f"{mig_proc.stderr}\n{mig_proc.stdout}"
+        )
+        mig_json_start = mig_proc.stdout.find("{")
+        assert mig_json_start >= 0, f"expected migrated V04 JSON output, got:\n{mig_proc.stdout}"
+        v04_doc = json.loads(mig_proc.stdout[mig_json_start:])
+        assert v04_doc["ir_version"] == "0.4.0"
+        assert "physics_objects" not in v04_doc, "V04 migrated doc must remove legacy physics_objects"
+        v04_objs = {o["object_id"]: o for o in v04_doc["objects"]}
+        assert "ggg-id" in v04_objs and v04_objs["ggg-id"]["type"] == "solid", (
+            f"V04 migration lost solid object_id='ggg-id': {v04_objs}"
+        )
+        assert any(m["object_id"] == "ggg-id" for m in v04_doc["elasticity_modules"])
+    finally:
+        Path(v03_path).unlink(missing_ok=True)
+
+    # Check brief-aligned FdmElastodynamicsPlanIR schema fields (Important #1)
+    assert elasto["requested_linear_solver"] in {"auto", "explicit_only", "spectral_z_thomas_pcg", "direct_cudss_mkl", "geometric_mg"}
+    assert elasto["resolved_linear_solver"] in {"explicit_only", "spectral_z_thomas_pcg", "direct_cudss_mkl", "geometric_mg"}
+    assert elasto["include_lattice_rotation"] is True
+    assert isinstance(elasto["hht_alpha"], float)
+    assert elasto["mode"] in {"verlet_subcycled", "imex_z_hevi", "implicit_hht", "quasistatic"}
+
     # Check Kelvin-Mandel CFL without double rho division
     km_yig = kelvin_mandel_norm(c_yig_lab_ref)
     assert math.isclose(mats["yig-id"]["kelvin_mandel_stiffness_norm_pa"], km_yig, rel_tol=1e-9)
@@ -685,6 +720,87 @@ def test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer() -> None:
     assert math.isclose(m_kv["alpha_kv_z"], 5.6, rel_tol=1e-6), (
         f"06 §1.2 violation: expected alpha_kv_z == 5.6, got {m_kv['alpha_kv_z']}"
     )
+
+    # Critical #1: Parabolic Kelvin-Voigt viscous stability limits on dt_explicit_cfl_s & dt_imex_z_cfl_s (03 §3.1, §3.3)
+    elasto_kv = plan_kv["backend_plan"]["elastodynamics"]
+    dx_kv, dy_kv, dz_kv = elasto_kv["mech_cell_m"]
+    inv_h_xy_sq = 1.0 / dx_kv**2 + 1.0 / dy_kv**2
+    inv_h_3d_sq = inv_h_xy_sq + 1.0 / dz_kv**2
+    nu_max_3d = m_kv["nu_max_m2_s"]
+    # Horizontal nu_max_xy over n = (cos phi, sin phi, 0) for eta_visc (diag=1, (2,3,4) offdiag=0.9)
+    def christoffel_np(mat6: np.ndarray, n: np.ndarray) -> np.ndarray:
+        nx, ny, nz = float(n[0]), float(n[1]), float(n[2])
+        b = np.array([
+            [nx, 0.0, 0.0],
+            [0.0, ny, 0.0],
+            [0.0, 0.0, nz],
+            [0.0, nz, ny],
+            [nz, 0.0, nx],
+            [ny, nx, 0.0],
+        ], dtype=float)
+        return b.T @ mat6 @ b
+
+    nu_max_xy = max(
+        float(np.linalg.eigvalsh(christoffel_np(eta_visc, np.array([math.cos(p), math.sin(p), 0.0])))[-1]) / 1000.0
+        for p in np.linspace(0.0, math.pi, 256, endpoint=False)
+    )
+    dt_exp_hyp_kv = 1.0 / (m_kv["v_max_m_s"] * math.sqrt(inv_h_3d_sq))
+    zeta_kv = dt_exp_hyp_kv * (2.0 * nu_max_3d * inv_h_3d_sq)
+    expected_dt_exp_kv = elasto_kv["cfl_safety"] * dt_exp_hyp_kv / (zeta_kv + math.sqrt(1.0 + zeta_kv**2))
+    assert math.isclose(elasto_kv["dt_explicit_cfl_s"], expected_dt_exp_kv, rel_tol=1e-3), (
+        f"Critical #1 violation: dt_explicit_cfl_s={elasto_kv['dt_explicit_cfl_s']:.6e} vs viscous limit {expected_dt_exp_kv:.6e}"
+    )
+    dt_imex_hyp_kv = 1.0 / (elasto_kv["v_imex_m_s"] * math.sqrt(inv_h_xy_sq))
+    zeta_kv_xy = dt_imex_hyp_kv * (4.0 * nu_max_xy * inv_h_xy_sq)
+    expected_dt_imex_kv = elasto_kv["cfl_safety"] * dt_imex_hyp_kv / (zeta_kv_xy + math.sqrt(1.0 + zeta_kv_xy**2))
+    dt_kv_xy_parab = 1.0 / (4.0 * nu_max_xy * inv_h_xy_sq)
+    assert elasto_kv["dt_imex_z_cfl_s"] < dt_kv_xy_parab, (
+        f"Critical #1 violation: dt_imex_z_cfl_s={elasto_kv['dt_imex_z_cfl_s']:.6e} exceeds horizontal viscous limit {dt_kv_xy_parab:.6e}"
+    )
+    assert math.isclose(elasto_kv["dt_imex_z_cfl_s"], expected_dt_imex_kv, rel_tol=1e-3), (
+        f"Critical #1 violation: dt_imex_z_cfl_s={elasto_kv['dt_imex_z_cfl_s']:.6e} vs viscous IMEX limit {expected_dt_imex_kv:.6e}"
+    )
+
+    # 1f. Critical #4: Unbounded zeta in R maximization for compute_material_v_imex (soft-shear SPD crystal)
+    # C11=C22=200 GPa, C33=20 GPa, C13=60 GPa, C23=0, C44=C55=0.5 GPa, C66=50 GPa, rho=1000 kg/m^3 -> peak near |zeta|~7.5 (~315 GPa)
+    c_soft = np.zeros((6, 6), dtype=float)
+    c_soft[0, 0] = c_soft[1, 1] = 200.0e9
+    c_soft[2, 2] = 20.0e9
+    c_soft[0, 2] = c_soft[2, 0] = 60.0e9
+    c_soft[3, 3] = c_soft[4, 4] = 0.5e9
+    c_soft[5, 5] = 50.0e9
+    assert float(np.linalg.eigvalsh(c_soft)[0]) > 0.0, "soft-shear counterexample must be SPD"
+    fm.reset()
+    s_soft = fm.study("soft_shear_unbounded_zeta_v_imex")
+    s_soft.engine("fdm")
+    s_soft.device("cpu", precision="double")
+    s_soft.cell(10e-9, 10e-9, 1e-9)
+    bs = s_soft.geometry(fm.Box(40e-9, 40e-9, 4e-9), name="soft_body", object_id="soft-id")
+    bs.Ms = 140e3; bs.Aex = 3.7e-12; bs.alpha = 0.01
+    bs.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    bs.elasticity = fm.Elasticity(symmetry="anisotropic", voigt_21=mat6_to_upper21(c_soft), rho=1000.0)
+    bs.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=1e5, B2=1e5, include_rotation=False)
+    s_soft.exchange()
+    s_soft.stages.add_run(1e-11, mechanics="elastodynamics", mechanical_scheme="imex_z")
+    plan_soft = expect_plan_ok("Soft-shear unbounded zeta v_imex", s_soft.to_ir(stage_index=0, include_geometry_assets=False))
+    v_imex_soft = plan_soft["backend_plan"]["elastodynamics"]["v_imex_m_s"]
+    # Independent NumPy unbounded zeta = tan(theta) reference
+    cz_soft = christoffel_np(c_soft, np.array([0.0, 0.0, 1.0]))
+    lam_ref = 0.0
+    for phi in np.linspace(0.0, math.pi, 128, endpoint=False):
+        cp, sp = math.cos(phi), math.sin(phi)
+        for th in np.linspace(-1.55, 1.55, 401):
+            z = math.tan(th)
+            g = christoffel_np(c_soft, np.array([cp, sp, z])) - 2.0 * z * z * np.diag(np.diag(cz_soft))
+            lam_ref = max(lam_ref, float(np.linalg.eigvalsh(g)[-1]))
+    v_imex_ref = math.sqrt(lam_ref / 1000.0)
+    assert lam_ref > 312.0e9, f"counterexample peak sanity failed: {lam_ref/1e9:.2f} GPa"
+    assert v_imex_soft >= math.sqrt(312.0e9 / 1000.0), (
+        f"Critical #4 violation: v_imex={v_imex_soft:.3f} m/s underestimated (capped |zeta|<=4 gives ~16981 m/s vs {v_imex_ref:.3f} m/s)"
+    )
+    assert math.isclose(v_imex_soft, v_imex_ref, rel_tol=1e-3), (
+        f"Critical #4 mismatch: v_imex={v_imex_soft:.3f} vs ref={v_imex_ref:.3f}"
+    )
     print("  Test 1 PASSED.")
 
 
@@ -808,6 +924,28 @@ def test_2_monolayer_plane_stress_and_spectral_solver_guards() -> None:
     expect_plan_err(
         "Virieux 3D rejects non-periodic N_x=1 with N_z=4",
         s_thin_x.to_ir(stage_index=0, include_geometry_assets=False),
+        "virieux_3d_topology_invalid",
+    )
+
+    # 2f. Important #2: Unclamped 1-cell protrusion on top (z+) of a z--clamped substrate MUST fail closed
+    fm.reset()
+    s_prot = fm.study("fdm_virieux_top_protrusion")
+    s_prot.engine("fdm")
+    s_prot.device("cpu", precision="double")
+    s_prot.cell(10e-9, 10e-9, 10e-9)
+    sub_p = s_prot.solid(fm.Box(40e-9, 40e-9, 20e-9).translate((0.0, 0.0, -10e-9)), name="sub_base", object_id="sub-base-id")
+    tip_p = s_prot.geometry(fm.Box(10e-9, 10e-9, 10e-9).translate((0.0, 0.0, 5e-9)), name="top_tip", object_id="top-tip-id")
+    tip_p.Ms = 140e3; tip_p.Aex = 3.7e-12; tip_p.alpha = 0.01
+    tip_p.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    sub_p.elasticity = fm.Elasticity(symmetry="cubic", C11=285.7e9, C12=114.9e9, C44=90.2e9, rho=7080.0)
+    tip_p.elasticity = fm.Elasticity(symmetry="cubic", C11=269e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    tip_p.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5, include_rotation=False)
+    sub_p.mechanical_bc.clamped(faces=("z-",))
+    s_prot.exchange()
+    s_prot.stages.add_run(1e-11, mechanics="elastodynamics", mechanical_scheme="verlet")
+    expect_plan_err(
+        "Important #2: unclamped 1-cell top protrusion on z--clamped substrate rejected",
+        s_prot.to_ir(stage_index=0, include_geometry_assets=False),
         "virieux_3d_topology_invalid",
     )
     print("  Test 2 PASSED.")
@@ -1087,6 +1225,7 @@ def test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu() -> N
     }
     plan_fdm_eig = expect_plan_ok("FDM coupled eigenmodes certified equilibrium", ir_fdm_eig_ok)
     assert plan_fdm_eig["backend_plan"]["kind"] == "fdm_eigen"
+    assert "fdm_base" in plan_fdm_eig["backend_plan"], "Important #1: FdmEigenPlanIR must expose fdm_base"
     assert plan_fdm_eig["backend_plan"]["elastodynamics"] is not None
 
     # Coupled FDM frequency_response -> BackendPlanIR::FdmFrequencyResponse
@@ -1101,6 +1240,12 @@ def test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu() -> N
     ffr.elasticity = fm.Elasticity(symmetry="cubic", C11=269e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
     ffr.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5)
     ffr.mechanical_bc.clamped(faces=("z-",))
+    s_fdm_fr.acoustic_drives.add_harmonic_traction(
+        drive_id="harm_top",
+        target=ffr,
+        surface="z+",
+        traction_phasor_pa=[[1.0e5, 0.0], [0.0, 0.0], [0.0, 0.0]],
+    )
     s_fdm_fr.exchange()
     s_fdm_fr.b_ext(0.0, 0.0, 0.2)
     s_fdm_fr.stages.add_frequency_response(frequencies_hz=[4.0e9, 5.0e9], include_mechanics=True)
@@ -1112,7 +1257,212 @@ def test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu() -> N
     }
     plan_fdm_fr = expect_plan_ok("FDM coupled frequency_response", ir_fdm_fr)
     assert plan_fdm_fr["backend_plan"]["kind"] == "fdm_frequency_response"
+    assert "fdm_base" in plan_fdm_fr["backend_plan"], "Important #1: FdmFrequencyResponsePlanIR must expose fdm_base"
+    assert len(plan_fdm_fr["backend_plan"]["acoustic_drives"]) == 1
     assert plan_fdm_fr["backend_plan"]["elastodynamics"] is not None
+
+    # Critical #5: Coupled FEM FrequencyResponse with fe_order=2 (Tet10) + EnergyTermIR::Magnetoelastic
+    fm.reset()
+    s_fem_fr = fm.study("fem_coupled_freq_resp_tet10")
+    s_fem_fr.engine("fem")
+    s_fem_fr.device("cpu", precision="double")
+    s_fem_fr.mode("strict")
+    s_fem_fr.objects.mesh.defaults(hmax=20e-9, order=2)
+    frb = s_fem_fr.geometry(fm.Box(40e-9, 40e-9, 20e-9), name="fem_fr_body", object_id="fem-fr-id")
+    frb.Ms = 140e3; frb.Aex = 3.7e-12; frb.alpha = 2e-4
+    frb.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    frb.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.485, rho=5170.0)
+    frb.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5)
+    frb.mechanical_bc.clamped(faces=("z-",))
+    s_fem_fr.exchange()
+    s_fem_fr.disable_demag()
+    s_fem_fr.b_ext(0.0, 0.0, 0.2)
+    s_fem_fr.stages.add_frequency_response(
+        frequencies_hz=[4.0e9, 5.0e9],
+        include_demag=False,
+        include_mechanics=True,
+    )
+    ir_fem_fr = s_fem_fr.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_fem_fr["geometry_assets"] = make_single_body_fem_assets(
+        ir_fem_fr["geometry"]["entries"][0]["name"], cell_kind="tet4", fe_order=2
+    )
+    ir_fem_fr["study"]["equilibrium_mechanics"] = {
+        "u0_tensor_id": "u0_fem_fr",
+        "eps0_tensor_id": "eps0_fem_fr",
+        "elastic_residual_norm": 1.0e-12,
+    }
+    plan_fem_fr = expect_plan_ok("Critical #5: FEM coupled frequency_response Tet10 + Magnetoelastic", ir_fem_fr)
+    bp_fem_fr = plan_fem_fr["backend_plan"]
+    assert bp_fem_fr["kind"] == "fem_frequency_response"
+    assert bp_fem_fr["fe_order"] == 2
+    assert bp_fem_fr["include_mechanics"] is True
+    mp_fem_fr = bp_fem_fr["mechanical_plan"]
+    assert mp_fem_fr is not None
+    assert mp_fem_fr["use_b_bar_sri"] is True
+    assert mp_fem_fr["mech_object_ids"] == ["fem-fr-id"]
+    assert mp_fem_fr["requested_linear_solver"] in {"auto", "direct_cudss_mkl", "pcg_boomeramg_rbm", "mpi_superlu_dist_mumps", "explicit_lumped_mass"}
+    assert mp_fem_fr["resolved_linear_solver"] in {"direct_cudss_mkl", "pcg_boomeramg_rbm", "mpi_superlu_dist_mumps", "explicit_lumped_mass"}
+    assert "absorbing_boundaries" in mp_fem_fr
+
+    # Critical #3: Multi-body bonded FM + NM FEM shared-domain mesh (with air elements marker=0)
+    def make_bonded_fm_nm_air_asset(fm_geom: str, nm_geom: str, *, include_nm_cells: bool = True, fe_order: int = 1) -> dict[str, Any]:
+        # Two stacked 20x20x20 nm boxes sharing the z=0 interface nodes (4..7) + 1 air tet (marker 0)
+        # Nodes 0..3: z=-20 nm (NM bottom); Nodes 4..7: z=0 (shared FM/NM interface); Nodes 8..11: z=+20 nm (FM top); Node 12: air apex z=+40 nm
+        nodes = [
+            [-10e-9, -10e-9, -20e-9], [10e-9, -10e-9, -20e-9], [10e-9, 10e-9, -20e-9], [-10e-9, 10e-9, -20e-9],
+            [-10e-9, -10e-9, 0.0],    [10e-9, -10e-9, 0.0],    [10e-9, 10e-9, 0.0],    [-10e-9, 10e-9, 0.0],
+            [-10e-9, -10e-9, 20e-9],  [10e-9, -10e-9, 20e-9],  [10e-9, 10e-9, 20e-9],  [-10e-9, 10e-9, 20e-9],
+            [0.0, 0.0, 40e-9],
+        ]
+        # 5-tet decomposition of [n0..n7]
+        def box_tets(base: list[int]) -> list[list[int]]:
+            b0, b1, b2, b3, b4, b5, b6, b7 = base
+            return [
+                [b0, b1, b2, b5],
+                [b0, b2, b3, b7],
+                [b0, b4, b5, b7],
+                [b2, b5, b6, b7],
+                [b0, b2, b7, b5],
+            ]
+        fm_tets = box_tets([4, 5, 6, 7, 8, 9, 10, 11])
+        nm_tets = box_tets([0, 1, 2, 3, 4, 5, 6, 7]) if include_nm_cells else []
+        air_tets = [[8, 9, 10, 12]]
+        all_tets = fm_tets + nm_tets + air_tets
+        markers = [1] * len(fm_tets) + [2] * len(nm_tets) + [0] * len(air_tets)
+        facets = [[0, 2, 1], [0, 3, 2], [8, 9, 10], [8, 10, 11]]
+        return {
+            "fem_mesh_assets": [],
+            "fem_domain_mesh_asset": {
+                "mesh_source": "synthetic_bonded_fm_nm_air",
+                "mesh": {
+                    "mesh_name": "bonded_fm_nm_air_tet",
+                    "nodes": nodes,
+                    "cells": {
+                        "types": ["tet4"] * len(all_tets),
+                        "offsets": [4 * i for i in range(len(all_tets) + 1)],
+                        "nodes": [idx for tet in all_tets for idx in tet],
+                        "global_ordinals": list(range(len(all_tets))),
+                    },
+                    "element_markers": markers,
+                    "facets": {
+                        "types": ["tri3"] * len(facets),
+                        "offsets": [3 * i for i in range(len(facets) + 1)],
+                        "nodes": [idx for f in facets for idx in f],
+                        "global_ordinals": list(range(len(facets))),
+                        "roles": ["exterior"] * len(facets),
+                    },
+                    "boundary_markers": [1] * len(facets),
+                },
+                "region_markers": [
+                    {"geometry_name": fm_geom, "marker": 1},
+                    {"geometry_name": nm_geom, "marker": 2},
+                ],
+                "object_region_markers": [],
+            },
+            "fdm_grid_assets": [],
+        }
+
+    def build_bonded_fm_nm_ir(*, fe_order: int, nm_nu: float, include_nm_cells: bool = True) -> dict[str, Any]:
+        fm.reset()
+        s_bn = fm.study("fem_bonded_fm_nm")
+        s_bn.engine("fem"); s_bn.device("cpu", precision="double"); s_bn.mode("strict")
+        s_bn.objects.mesh.defaults(hmax=20e-9, order=fe_order)
+        fm_top = s_bn.geometry(fm.Box(20e-9, 20e-9, 20e-9).translate((0.0, 0.0, 10e-9)), name="fm_top", object_id="fm-top-id")
+        nm_sub = s_bn.solid(fm.Box(20e-9, 20e-9, 20e-9).translate((0.0, 0.0, -10e-9)), name="nm_sub", object_id="nm-sub-id")
+        fm_top.Ms = 800e3; fm_top.Aex = 13e-12; fm_top.alpha = 0.05; fm_top.Ku1 = 1e5; fm_top.anisU = (0.0, 0.0, 1.0)
+        fm_top.m = fm.texture.uniform(0.0, 0.0, 1.0)
+        fm_top.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.30, rho=7800.0)
+        nm_sub.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=nm_nu, rho=7080.0)
+        fm_top.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=1e6, B2=1e6, include_rotation=True)
+        # Clamp ONLY the non-magnetic substrate on z-; FM top is unclamped and feels oblique H_ext!
+        nm_sub.mechanical_bc.clamped(faces=("z-",))
+        s_bn.exchange(); s_bn.disable_demag(); s_bn.b_ext(0.15, 0.0, 0.15)
+        s_bn.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+        ir_bn = s_bn.to_ir(stage_index=0, include_geometry_assets=False)
+        geoms = [g["name"] for g in ir_bn["geometry"]["entries"]]
+        ir_bn["geometry_assets"] = make_bonded_fm_nm_air_asset(geoms[0], geoms[1], include_nm_cells=include_nm_cells, fe_order=fe_order)
+        return ir_bn
+
+    # 3(f)-1: Tet4 with NM nu=0.485 MUST fail closed (NM cells MUST NOT be dropped!)
+    expect_plan_err(
+        "Critical #3: Bonded FM+NM Tet4 with NM nu=0.485 blocked",
+        build_bonded_fm_nm_ir(fe_order=1, nm_nu=0.485),
+        "tet4_volumetric_locking_blocked_for_nu_ge_0_48",
+    )
+    # 3(f)-2: Tet10 with NM nu=0.485 MUST succeed, set use_b_bar_sri=True, and DSU-merge FM+clamped NM (free_component_count==0)!
+    plan_bn_ok = expect_plan_ok(
+        "Critical #3: Bonded FM+NM Tet10 B-bar + DSU interface pinning",
+        build_bonded_fm_nm_ir(fe_order=2, nm_nu=0.485),
+    )
+    mp_bn = plan_bn_ok["backend_plan"]["mechanics"]
+    assert mp_bn["use_b_bar_sri"] is True
+    assert mp_bn["exclude_air_elements"] is True
+    assert mp_bn["free_component_count"] == 0, (
+        f"Critical #3: bonded FM+clamped NM must form 1 pinned component (0 free), got {mp_bn['free_component_count']}"
+    )
+    assert set(mp_bn["mech_object_ids"]) == {"fm-top-id", "nm-sub-id"}
+    # 3(f)-3: Declared elastic NM object with 0 mesh cells MUST fail closed!
+    expect_plan_err(
+        "Critical #3: Unmapped NM solid with zero cells fails closed",
+        build_bonded_fm_nm_ir(fe_order=1, nm_nu=0.30, include_nm_cells=False),
+        "fem_elastic_object_unmapped_zero_cells",
+    )
+
+    # Important #4: Fredholm edge cases
+    # 3(a)-5: Nonuniform vortex texture with ZERO anisotropy and ZERO B_ext MUST be accepted (no .max(1.0) false reject)
+    fm.reset()
+    s_vort = fm.study("fdm_free_zero_ani_vortex")
+    s_vort.engine("fdm"); s_vort.device("cpu", precision="double"); s_vort.cell(10e-9, 10e-9, 10e-9)
+    vb = s_vort.geometry(fm.Box(40e-9, 40e-9, 20e-9), name="vort_body", object_id="vort-id")
+    vb.Ms = 800e3; vb.Aex = 13e-12; vb.alpha = 0.05
+    vb.m = fm.texture.vortex(core_radius=10e-9)
+    vb.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=7800.0)
+    vb.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=True)
+    s_vort.exchange(); s_vort.disable_demag()
+    s_vort.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+    expect_plan_ok(
+        "Important #4: Nonuniform vortex with zero anisotropy and zero B_ext accepted",
+        s_vort.to_ir(stage_index=0, include_geometry_assets=False),
+    )
+
+    # 3(a)-6: Laterally periodic (x,y) free film with oblique H_ext and include_rotation=True MUST be accepted (RBM dim == 3)
+    fm.reset()
+    s_pbc_free = fm.study("fdm_pbc_xy_free_oblique")
+    s_pbc_free.engine("fdm"); s_pbc_free.device("cpu", precision="double"); s_pbc_free.cell(10e-9, 10e-9, 10e-9)
+    s_pbc_free.pbc(x=True, y=True, z=False)
+    pb = s_pbc_free.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="pbc_body", object_id="pbc-id")
+    pb.Ms = 800e3; pb.Aex = 13e-12; pb.alpha = 0.05; pb.Ku1 = 1e5; pb.anisU = (0.0, 0.0, 1.0)
+    pb.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    pb.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=7800.0)
+    pb.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=1e6, B2=1e6, include_rotation=True)
+    s_pbc_free.exchange(); s_pbc_free.disable_demag(); s_pbc_free.b_ext(0.15, 0.0, 0.15)
+    s_pbc_free.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+    plan_pbc_free = expect_plan_ok(
+        "Important #4: Periodic (x,y) free slab eliminates rigid rotations -> accepted",
+        s_pbc_free.to_ir(stage_index=0, include_geometry_assets=False),
+    )
+    assert plan_pbc_free["backend_plan"]["elastodynamics"]["expected_rbm_nullspace_dim"] == 3, (
+        f"2 periodic axes eliminate all 3 rigid rotations (3 translations left), got {plan_pbc_free['backend_plan']['elastodynamics']['expected_rbm_nullspace_dim']}"
+    )
+
+    # 3(a)-7: Free body with Kc3-only anisotropy on unstable axis [1,1,1] (Kc3 > 0) -> fail-closed
+    fm.reset()
+    s_kc3 = fm.study("fdm_free_kc3_only")
+    s_kc3.engine("fdm"); s_kc3.device("cpu", precision="double"); s_kc3.cell(10e-9, 10e-9, 10e-9)
+    kb = s_kc3.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="kc3_body", object_id="kc3-id")
+    kb.Ms = 800e3; kb.Aex = 13e-12; kb.alpha = 0.05
+    kb.m = fm.texture.uniform(1.0, 1.0, 1.0)
+    kb.elasticity = fm.Elasticity(symmetry="cubic", C11=269e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    kb.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=True)
+    s_kc3.exchange(); s_kc3.disable_demag()
+    s_kc3.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+    ir_kc3 = s_kc3.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_kc3["materials"][0]["cubic_anisotropy_kc3"] = 5.0e5  # [111] is unstable max for Kc3 > 0!
+    expect_plan_err(
+        "Important #4: Kc3-only free body on unstable [111] fails closed",
+        ir_kc3,
+        "free_body_rotational_torque_requires_clamped_bc_or_elastodynamics",
+    )
 
     # 3(e). Forced device="gpu" without GPU -> FAIL CLOSED (no silent fallback to CPU)
     ir_fem_gpu = _build_fem_single_body_ir(device="gpu", mechanics="elastodynamics")

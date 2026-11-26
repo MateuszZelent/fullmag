@@ -142,6 +142,8 @@ pub(crate) enum Command {
     },
     ValidateJson {
         path: PathBuf,
+        #[arg(long, default_value_t = false)]
+        migrate_v04: bool,
     },
     /// Export only the immutable preparation inputs of one verified saved antenna source.
     ExportAntennaSourcePreparation {

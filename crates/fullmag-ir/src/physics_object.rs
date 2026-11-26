@@ -832,6 +832,7 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
             .map_err(|error| format!("/magnets/{index}/initial_magnetization: {error}"))?;
         let absorbing_boundary = magnet
             .get("absorbing_boundary")
+            .filter(|value| !value.is_null())
             .cloned()
             .map(serde_json::from_value)
             .transpose()
@@ -860,8 +861,120 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
         magnetization_modules.push(module);
     }
 
+    let mut claimed_geometry_ids = magnetic_geometry_ids.clone();
+
+    let legacy_physics_objects = root.get("physics_objects").cloned();
+    let graph_fallback_objects = root
+        .get("physics_graph")
+        .and_then(Value::as_object)
+        .and_then(|graph| graph.get("objects"))
+        .and_then(Value::as_array)
+        .cloned();
+    let mut explicit_non_magnetic_sources: Vec<(String, Vec<Value>)> = Vec::new();
+    if let Some(value) = legacy_physics_objects {
+        let entries = value
+            .as_array()
+            .ok_or_else(|| "/physics_objects: expected an array".to_string())?
+            .clone();
+        explicit_non_magnetic_sources.push(("/physics_objects".to_string(), entries));
+    }
+    if let Some(entries) = graph_fallback_objects {
+        explicit_non_magnetic_sources.push(("/physics_graph/objects".to_string(), entries));
+    }
+    for (source_prefix, entries) in explicit_non_magnetic_sources {
+        for (index, entry) in entries.iter().enumerate() {
+            let entry = object_at(entry, &format!("{source_prefix}/{index}"))?;
+            let object_id = required_string(
+                entry.get("object_id").unwrap_or(&Value::Null),
+                &format!("{source_prefix}/{index}/object_id"),
+            )?;
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| object_id.clone());
+            let geometry_id = match entry.get("geometry_id") {
+                Some(val) if !val.is_null() => {
+                    required_string(val, &format!("{source_prefix}/{index}/geometry_id"))?
+                }
+                _ => {
+                    if source_prefix == "/physics_graph/objects" {
+                        continue;
+                    }
+                    return Err(format!(
+                        "{source_prefix}/{index}/geometry_id: missing required string"
+                    ));
+                }
+            };
+            if claimed_geometry_ids.contains(&geometry_id) {
+                continue;
+            }
+            if !geometry_by_name.contains_key(&geometry_id) {
+                return Err(format!(
+                    "{source_prefix}/{index}/geometry_id: unresolved geometry '{geometry_id}'"
+                ));
+            }
+            if !seen_object_ids.insert(object_id.clone()) {
+                return Err(format!(
+                    "{source_prefix}/{index}/object_id: duplicate migrated object_id '{object_id}'"
+                ));
+            }
+            if !seen_names.insert(name.clone()) {
+                return Err(format!(
+                    "{source_prefix}/{index}/name: duplicate migrated object name '{name}'"
+                ));
+            }
+            let object_type = match entry
+                .get("type")
+                .or_else(|| entry.get("object_type"))
+                .or_else(|| entry.get("kind"))
+                .and_then(Value::as_str)
+            {
+                Some("antenna") => PhysicsObjectTypeIR::Antenna,
+                Some("solid") => PhysicsObjectTypeIR::Solid,
+                Some("ferromagnet") => PhysicsObjectTypeIR::Ferromagnet,
+                Some("conductor") => PhysicsObjectTypeIR::Conductor,
+                Some("electrode") => PhysicsObjectTypeIR::Electrode,
+                Some("geometry") | None => PhysicsObjectTypeIR::Geometry,
+                Some(other) => {
+                    serde_json::from_value::<PhysicsObjectTypeIR>(Value::String(other.to_string()))
+                        .map_err(|error| {
+                            format!("{source_prefix}/{index}/object_type: {error}")
+                        })?
+                }
+            };
+            let alias_pointer = format!("{source_prefix}/{index}/object_id");
+            insert_legacy_object_alias(
+                &mut object_id_by_legacy_name,
+                &object_id,
+                &object_id,
+                &alias_pointer,
+            )?;
+            insert_legacy_object_alias(
+                &mut object_id_by_legacy_name,
+                &name,
+                &object_id,
+                &format!("{source_prefix}/{index}/name"),
+            )?;
+            insert_legacy_object_alias(
+                &mut object_id_by_legacy_name,
+                &geometry_id,
+                &object_id,
+                &format!("{source_prefix}/{index}/geometry_id"),
+            )?;
+            claimed_geometry_ids.insert(geometry_id.clone());
+            objects.push(PhysicsObjectIR::new(
+                object_id,
+                name,
+                object_type,
+                geometry_id,
+            ));
+        }
+    }
+
     for (name, index) in &geometry_by_name {
-        if magnetic_geometry_ids.contains(name) {
+        if claimed_geometry_ids.contains(name) {
             continue;
         }
         let object_id = object_id_for(name);
@@ -1031,6 +1144,7 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
     }
 
     root.remove("magnets");
+    root.remove("physics_objects");
     root.insert("study".to_string(), migrated_study);
     root.insert(
         "ir_version".to_string(),

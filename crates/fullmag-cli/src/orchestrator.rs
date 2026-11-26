@@ -8033,8 +8033,8 @@ fn current_stage_magnetization_vectors(
         BackendPlanIR::Fem(fem) => fem.initial_magnetization.clone(),
         BackendPlanIR::FemEigen(fem) => fem.equilibrium_magnetization.clone(),
         BackendPlanIR::FemFrequencyResponse(fem) => fem.equilibrium_magnetization.clone(),
-        BackendPlanIR::FdmEigen(fdm) => fdm.base_fdm.initial_magnetization.clone(),
-        BackendPlanIR::FdmFrequencyResponse(fdm) => fdm.base_fdm.initial_magnetization.clone(),
+        BackendPlanIR::FdmEigen(fdm) => fdm.fdm_base.initial_magnetization.clone(),
+        BackendPlanIR::FdmFrequencyResponse(fdm) => fdm.fdm_base.initial_magnetization.clone(),
     }
 }
 

@@ -5975,7 +5975,7 @@ pub(crate) fn plan_fdm_eigen(
         return Err(PlanError { reasons: errors });
     }
 
-    let (base_fdm, material_field_plans, elastodynamics) =
+    let (fdm_base, material_field_plans, elastodynamics) =
         build_base_fdm_for_coupled_spectral(problem, dynamics, resolved_backend)?;
 
     Ok(ExecutionPlanIR {
@@ -5987,13 +5987,13 @@ pub(crate) fn plan_fdm_eigen(
             material_field_plans,
         },
         backend_plan: BackendPlanIR::FdmEigen(FdmEigenPlanIR {
-            base_fdm,
-            elastodynamics,
+            fdm_base,
+            elastodynamics: Some(elastodynamics),
             operator: operator.clone(),
             count: *count,
             target: target.clone(),
             equilibrium: equilibrium.clone(),
-            equilibrium_mechanics: certified_eq,
+            equilibrium_mechanics: Some(certified_eq),
             k_sampling: k_sampling.clone(),
             normalization: *normalization,
             damping_policy: *damping_policy,
@@ -6052,8 +6052,9 @@ pub(crate) fn plan_fdm_frequency_response(
         return Err(PlanError { reasons: errors });
     }
 
-    let (base_fdm, material_field_plans, elastodynamics) =
+    let (fdm_base, material_field_plans, elastodynamics) =
         build_base_fdm_for_coupled_spectral(problem, dynamics, resolved_backend)?;
+    let acoustic_drives = elastodynamics.acoustic_drives.clone();
 
     Ok(ExecutionPlanIR {
         common: CommonPlanMeta {
@@ -6064,8 +6065,8 @@ pub(crate) fn plan_fdm_frequency_response(
             material_field_plans,
         },
         backend_plan: BackendPlanIR::FdmFrequencyResponse(FdmFrequencyResponsePlanIR {
-            base_fdm,
-            elastodynamics,
+            fdm_base,
+            elastodynamics: Some(elastodynamics),
             operator: operator.clone(),
             equilibrium: equilibrium.clone(),
             equilibrium_mechanics: certified_eq,
@@ -6075,6 +6076,7 @@ pub(crate) fn plan_fdm_frequency_response(
             mechanical_damping_policy: *mechanical_damping_policy,
             spin_wave_bc: spin_wave_bc.clone(),
             excitation: excitation.clone(),
+            acoustic_drives,
             frequencies_hz: frequencies_hz.clone(),
             solver_policy: solver_policy.clone(),
         }),

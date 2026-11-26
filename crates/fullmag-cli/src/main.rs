@@ -435,10 +435,27 @@ fn main() -> Result<()> {
                 }))?
             );
         }
-        Command::ValidateJson { path } => {
-            let ir = read_ir(&path)?;
-            validate_ir(&ir)?;
-            println!("IR validation passed for {}", path.display());
+        Command::ValidateJson { path, migrate_v04 } => {
+            if migrate_v04 {
+                let raw = std::fs::read_to_string(&path)?;
+                let mut value: serde_json::Value = serde_json::from_str(&raw)?;
+                fullmag_ir::migrate_v0_3_problem_ir_to_v0_4(&mut value).map_err(|err| {
+                    anyhow::anyhow!("V03 -> V04 migration failed for {}: {err}", path.display())
+                })?;
+                let v04: fullmag_ir::ProblemIRV04 = serde_json::from_value(value.clone())?;
+                v04.validate().map_err(|reasons| {
+                    anyhow::anyhow!(
+                        "V04 validation failed for {}:\n  - {}",
+                        path.display(),
+                        reasons.join("\n  - ")
+                    )
+                })?;
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                let ir = read_ir(&path)?;
+                validate_ir(&ir)?;
+                println!("IR validation passed for {}", path.display());
+            }
         }
         Command::PlanJson {
             path,

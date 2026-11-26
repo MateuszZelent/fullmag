@@ -1305,6 +1305,12 @@ impl<'a> FdmPreparationEvidence<'a> {
                     &multilayer.mode,
                 )
             }
+            BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
+                Err(PreparationPlanError::Contract(
+                    "UnsupportedCapability(\"fdm_coupled_spectral_pending_task14\"): coupled FDM eigenmodes/frequency_response preparation is pending Task 14"
+                        .into(),
+                ))
+            }
             _ => Err(PreparationPlanError::Contract(
                 "preparation materialization currently supports FDM execution plans only; FEM requires native space evidence".into(),
             )),

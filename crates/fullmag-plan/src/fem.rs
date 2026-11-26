@@ -2937,6 +2937,7 @@ fn resolve_fem_magnetoelastic_plan(
         },
         FemMechanicalPlanIR {
             mode: FemMechanicalModeIR::PrescribedStrain,
+            mech_object_ids: vec![body.name.clone()],
             body,
             elastic_material,
             magnetostriction_law: law_ir,
@@ -2949,15 +2950,16 @@ fn resolve_fem_magnetoelastic_plan(
             materials_voigt_lab: Vec::new(),
             acoustic_drives: Vec::new(),
             time_scheme: fullmag_ir::FemMechanicalTimeSchemeIR::PrescribedStrain,
-            linear_solver: fullmag_ir::FemMechanicalSolverKindIR::ExplicitLumpedMass,
+            requested_linear_solver: fullmag_ir::FemMechanicalSolverKindIR::Auto,
+            resolved_linear_solver: fullmag_ir::FemMechanicalSolverKindIR::ExplicitLumpedMass,
             use_mitc6_ans_eas: false,
             use_b_bar_sri: false,
             exclude_air_elements: true,
             free_component_count: 0,
             expected_rbm_nullspace_dim: 0,
-            thermal_temperature_k: None,
-            thermal_rng_seed: None,
-            absorbing_layers: Vec::new(),
+            thermal_temperature_k: 0.0,
+            thermal_rng_seed: 0,
+            absorbing_boundaries: Vec::new(),
         },
     )))
 }
@@ -2969,6 +2971,22 @@ fn geometry_to_object_id_map(
         .iter()
         .map(|entry| (entry.geometry_name.as_str(), entry.magnet_name.as_str()))
         .collect()
+}
+
+fn geometry_to_object_id_map_with_solids<'a>(
+    problem: &'a ProblemIR,
+    magnet_entries: &'a [crate::mesh::MagnetPlanningEntry],
+) -> BTreeMap<&'a str, &'a str> {
+    let mut map = geometry_to_object_id_map(magnet_entries);
+    if crate::mechanics::problem_has_v2_mechanics(problem) {
+        for obj in &problem.physics_objects {
+            map.entry(obj.geometry_id.as_str())
+                .or_insert(obj.object_id.as_str());
+            map.entry(obj.name.as_str())
+                .or_insert(obj.object_id.as_str());
+        }
+    }
+    map
 }
 
 fn plan_object_ids_match(a: &str, b: &str) -> bool {
@@ -4735,7 +4753,7 @@ pub(crate) fn plan_fem(
 
     let base_material =
         selected_material.expect("validation should have caught missing FEM material");
-    let geometry_to_object_id = geometry_to_object_id_map(&magnet_entries);
+    let geometry_to_object_id = geometry_to_object_id_map_with_solids(problem, &magnet_entries);
     let (mesh, raw_object_segments, mesh_source, mut initial_magnetization) =
         if let Some(domain_asset) = resolved_domain_mesh_asset.as_ref() {
             let mut initial = vec![[0.0, 0.0, 0.0]; domain_asset.mesh.nodes.len()];
@@ -6049,6 +6067,14 @@ pub(crate) fn plan_fem_eigen(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
 ) -> Result<ExecutionPlanIR, PlanError> {
+    plan_fem_eigen_with_mechanics_proxy(problem, resolved_backend, false)
+}
+
+fn plan_fem_eigen_with_mechanics_proxy(
+    problem: &ProblemIR,
+    resolved_backend: BackendTarget,
+    allow_coupled_mechanics_proxy: bool,
+) -> Result<ExecutionPlanIR, PlanError> {
     let mut errors = Vec::new();
 
     let fem_hints = match &problem.backend_policy.discretization_hints {
@@ -6401,7 +6427,8 @@ pub(crate) fn plan_fem_eigen(
                     "RotatedInterfacialDmi is not implemented for eigen execution".to_string(),
                 );
             }
-            fullmag_ir::EnergyTermIR::Magnetoelastic { .. } if *include_mechanics => {}
+            fullmag_ir::EnergyTermIR::Magnetoelastic { .. }
+                if *include_mechanics || allow_coupled_mechanics_proxy => {}
             other => {
                 errors.push(format!(
                     "energy term '{:?}' is not yet executable in the FEM eigen baseline",
@@ -6668,7 +6695,7 @@ pub(crate) fn plan_fem_eigen(
             ],
         });
     }
-    let geometry_to_object_id = geometry_to_object_id_map(&magnet_entries);
+    let geometry_to_object_id = geometry_to_object_id_map_with_solids(problem, &magnet_entries);
     let (mesh, raw_object_segments, mesh_source, mut equilibrium_magnetization) =
         if let Some(domain_asset) = resolved_domain_mesh_asset.as_ref() {
             let mut equilibrium = vec![[0.0, 0.0, 0.0]; domain_asset.mesh.nodes.len()];
@@ -6812,7 +6839,7 @@ pub(crate) fn plan_fem_eigen(
     }
 
     // Phase-0C: enforce P1-only constraint (eigen path), allowing P2 for coupled mechanics.
-    let allow_order_2_mechanics = *include_mechanics
+    let allow_order_2_mechanics = (*include_mechanics || allow_coupled_mechanics_proxy)
         && crate::mechanics::problem_has_v2_mechanics(problem)
         && fem_hints.order == 2;
     if fem_hints.order != 1 && !allow_order_2_mechanics {
@@ -7217,7 +7244,11 @@ pub(crate) fn plan_fem_frequency_response(
         mechanical_damping_policy: None,
     };
 
-    let eigen_plan = plan_fem_eigen(&eigen_proxy, resolved_backend)?;
+    let eigen_plan = plan_fem_eigen_with_mechanics_proxy(
+        &eigen_proxy,
+        resolved_backend,
+        *include_mechanics,
+    )?;
     let BackendPlanIR::FemEigen(mut eigen) = eigen_plan.backend_plan else {
         unreachable!("FEM eigen proxy must produce BackendPlanIR::FemEigen");
     };

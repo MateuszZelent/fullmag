@@ -1149,8 +1149,10 @@ fn plan_flag_is_false(value: &bool) -> bool {
 pub enum FdmMechanicalModeIR {
     PrescribedStrain,
     Quasistatic,
-    ExplicitVerlet,
+    #[serde(alias = "explicit_verlet")]
+    VerletSubcycled,
     ImexZHevi,
+    ImplicitHht,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1164,9 +1166,11 @@ pub enum FdmMechanicalLayoutIR {
     PlaneStress2D,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FdmMechanicalSolverKindIR {
+    #[default]
+    Auto,
     SpectralZThomasPcg,
     DirectCudssMkl,
     GeometricMg,
@@ -1244,6 +1248,9 @@ pub struct ResolvedAcousticDrivePlanIR {
 pub struct FdmElastodynamicsPlanIR {
     pub mode: FdmMechanicalModeIR,
     pub layout: FdmMechanicalLayoutIR,
+    #[serde(default)]
+    pub requested_linear_solver: FdmMechanicalSolverKindIR,
+    pub resolved_linear_solver: FdmMechanicalSolverKindIR,
     pub mech_grid: GridDimensions,
     pub mech_origin_m: [f64; 3],
     pub mech_cell_m: [f64; 3],
@@ -1259,12 +1266,19 @@ pub struct FdmElastodynamicsPlanIR {
     pub acoustic_drives: Vec<ResolvedAcousticDrivePlanIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loads: Vec<MechanicalLoadIR>,
+    #[serde(default)]
+    pub include_lattice_rotation: bool,
+    #[serde(default)]
+    pub thermal_temperature_k: f64,
+    #[serde(default)]
+    pub thermal_rng_seed: u64,
+    #[serde(default)]
+    pub hht_alpha: f64,
     pub cfl_safety: f64,
     pub dt_explicit_cfl_s: f64,
     pub dt_imex_z_cfl_s: f64,
     pub v_imex_m_s: f64,
     pub subcycle_ratio_k: u32,
-    pub resolved_linear_solver: FdmMechanicalSolverKindIR,
     pub free_component_count: u32,
     pub expected_rbm_nullspace_dim: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1273,10 +1287,6 @@ pub struct FdmElastodynamicsPlanIR {
     pub picard_tolerance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mechanical_dt: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thermal_temperature_k: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thermal_rng_seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub absorbing_layers: Vec<crate::SpatialAbsorbingLayerIR>,
 }
@@ -1284,13 +1294,16 @@ pub struct FdmElastodynamicsPlanIR {
 /// Coupled magnon-phonon eigenmodes plan for the FDM lane (execution pending Task 14).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FdmEigenPlanIR {
-    pub base_fdm: FdmPlanIR,
-    pub elastodynamics: FdmElastodynamicsPlanIR,
+    #[serde(alias = "base_fdm")]
+    pub fdm_base: FdmPlanIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastodynamics: Option<FdmElastodynamicsPlanIR>,
     pub operator: EigenOperatorConfigIR,
     pub count: u32,
     pub target: EigenTargetIR,
     pub equilibrium: EquilibriumSourceIR,
-    pub equilibrium_mechanics: crate::EquilibriumMechanicalStateIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equilibrium_mechanics: Option<crate::EquilibriumMechanicalStateIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k_sampling: Option<KSamplingIR>,
     pub normalization: EigenNormalizationIR,
@@ -1304,8 +1317,10 @@ pub struct FdmEigenPlanIR {
 /// Coupled magnon-phonon frequency-response plan for the FDM lane (execution pending Task 14).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FdmFrequencyResponsePlanIR {
-    pub base_fdm: FdmPlanIR,
-    pub elastodynamics: FdmElastodynamicsPlanIR,
+    #[serde(alias = "base_fdm")]
+    pub fdm_base: FdmPlanIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elastodynamics: Option<FdmElastodynamicsPlanIR>,
     pub operator: EigenOperatorConfigIR,
     pub equilibrium: EquilibriumSourceIR,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1319,6 +1334,8 @@ pub struct FdmFrequencyResponsePlanIR {
     #[serde(default)]
     pub spin_wave_bc: SpinWaveBoundaryConditionIR,
     pub excitation: FrequencyExcitationIR,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acoustic_drives: Vec<ResolvedAcousticDrivePlanIR>,
     pub frequencies_hz: FrequencySweepIR,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub solver_policy: Option<crate::FrequencyResponseSolverPolicyIR>,
@@ -2026,6 +2043,7 @@ pub enum FemMechanicalTimeSchemeIR {
 #[serde(rename_all = "snake_case")]
 pub enum FemMechanicalSolverKindIR {
     #[default]
+    Auto,
     DirectCudssMkl,
     PcgBoomeramgRbm,
     MpiSuperluDistMumps,
@@ -2039,6 +2057,8 @@ pub struct FemMechanicalPlanIR {
     pub body: crate::ElasticBodyIR,
     pub elastic_material: crate::ElasticMaterialIR,
     pub magnetostriction_law: MagnetostrictionLawIR,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mech_object_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub boundary_conditions: Vec<MechanicalBoundaryConditionIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2058,7 +2078,9 @@ pub struct FemMechanicalPlanIR {
     #[serde(default)]
     pub time_scheme: FemMechanicalTimeSchemeIR,
     #[serde(default)]
-    pub linear_solver: FemMechanicalSolverKindIR,
+    pub requested_linear_solver: FemMechanicalSolverKindIR,
+    #[serde(default, alias = "linear_solver")]
+    pub resolved_linear_solver: FemMechanicalSolverKindIR,
     #[serde(default)]
     pub use_mitc6_ans_eas: bool,
     #[serde(default)]
@@ -2069,12 +2091,12 @@ pub struct FemMechanicalPlanIR {
     pub free_component_count: u32,
     #[serde(default)]
     pub expected_rbm_nullspace_dim: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thermal_temperature_k: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thermal_rng_seed: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub absorbing_layers: Vec<crate::SpatialAbsorbingLayerIR>,
+    #[serde(default)]
+    pub thermal_temperature_k: f64,
+    #[serde(default)]
+    pub thermal_rng_seed: u64,
+    #[serde(default, alias = "absorbing_layers")]
+    pub absorbing_boundaries: Vec<crate::SpatialAbsorbingLayerIR>,
 }
 
 fn default_de_bv_dispersion_max_relative_error() -> f64 {
