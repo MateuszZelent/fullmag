@@ -50,6 +50,13 @@ _KNOWN_SCALARS = {
     "e_dmi",
     "e_rotated_dmi",
     "e_total",
+    # Magnetoelastic / mechanical scalars
+    "E_el",
+    "E_mel",
+    "E_kin_el",
+    "e_el",
+    "e_mel",
+    "e_kin_el",
 }
 
 _U32_MAX = 0xFFFF_FFFF
@@ -134,6 +141,8 @@ _KNOWN_FIELDS = {
     # Second wave (QB-17)
     "dm_dt", "torque_stt", "torque_sot",
     "eden_ex", "eden_demag", "eden_ext", "eden_drive", "eden_ani", "eden_dmi", "eden_total",
+    # Magnetoelastic / phonon fields
+    "u", "u_dot", "eps", "sigma", "eden_el", "eden_mel", "eden_kin_el", "omega_rot", "sigma_rot",
 }
 _COMPONENTS = {"x", "y", "z"}
 

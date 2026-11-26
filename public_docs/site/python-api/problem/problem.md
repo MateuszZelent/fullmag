@@ -116,6 +116,10 @@ constraint = FrozenSpins(
 | `Problem.magnetostriction_laws` | sequence | `()` | mixed | magnetostriction laws | `magnetostriction_laws` |
 | `Problem.mechanical_bcs` | sequence | `()` | mixed | mechanical boundary conditions | `mechanical_bcs` |
 | `Problem.mechanical_loads` | sequence | `()` | mixed | mechanical loads | `mechanical_loads` |
+| `Problem.elasticity_modules` | `Sequence[ObjectElasticityModule]` | `()` | mixed | object-scoped multidomain linear elasticity modules (unique IDs and object bindings) | `elasticity_modules` |
+| `Problem.magnetoelastic_modules` | `Sequence[ObjectMagnetoelasticModule]` | `()` | mixed | object-scoped ferromagnet magnetoelastic coupling modules (FM objects only) | `magnetoelastic_modules` |
+| `Problem.acoustic_drives` | `Sequence[AcousticDrive]` | `()` | mixed | IDT, picosecond laser, and harmonic surface acoustic drives | `acoustic_drives` |
+| `Problem.equilibrium_mechanical_state` | `EquilibriumMechanicalState \| None` | `None` | mixed | optional certified equilibrium mechanical state handoff from quasistatic relaxation | `equilibrium_mechanical_state` |
 | `Problem.selections` | `Sequence[SelectionDefinition]` | `()` | $1$ | unique definitions; reference existence, cycles, and complexity validated | canonical selection definitions |
 | `Problem.magnetization_constraints` | `Sequence[FrozenSpins]` | `()` | $1$ | typed constraints; selection/object/region/stage references validated | canonical magnetization constraints |
 | `Problem.parameters` | `ParameterLibrary \| None` | `None` | mixed | optional versioned SI-normalized authoring parameter library; resolved at construction (unknown references, cycles, dimension conflicts rejected), lowered as authoring metadata only | `parameters` |

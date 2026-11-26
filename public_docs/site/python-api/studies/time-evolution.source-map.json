@@ -93,6 +93,56 @@
         "meaning": "optional scalar-table sampling",
         "backend_support": "planner/runtime-dependent",
         "problem_ir": "`study.sampling.table_autosave`"
+      },
+      {
+        "python": "TimeEvolution.mechanics",
+        "type": "`Literal[\"none\", \"prescribed_strain\", \"quasistatic\", \"elastodynamics\"]`",
+        "default": "`\"none\"`",
+        "si_unit": "1",
+        "validation": "validated coupling mode",
+        "meaning": "optional mechanical/elastodynamic coupling mode",
+        "backend_support": "capability-gated by target and lane",
+        "problem_ir": "`study.mechanics`"
+      },
+      {
+        "python": "TimeEvolution.mechanical_scheme",
+        "type": "`Literal[\"auto\", \"verlet\", \"imex_z\", \"implicit_hht\", \"central_difference\", \"generalized_alpha\"]`",
+        "default": "`\"auto\"`",
+        "si_unit": "1",
+        "validation": "validated time-integration scheme",
+        "meaning": "mechanical time-stepping scheme for elastodynamics",
+        "backend_support": "capability-gated by target and lane",
+        "problem_ir": "stage mechanics policy"
+      },
+      {
+        "python": "TimeEvolution.mechanical_solver",
+        "type": "`Literal[\"auto\", \"direct\", \"iterative\"]`",
+        "default": "`\"auto\"`",
+        "si_unit": "1",
+        "validation": "validated linear solver choice",
+        "meaning": "linear solver policy for elastic subproblems",
+        "backend_support": "capability-gated by target and lane",
+        "problem_ir": "stage mechanics policy"
+      },
+      {
+        "python": "TimeEvolution.elastic_rtol",
+        "type": "`float`",
+        "default": "`1e-10`",
+        "si_unit": "1",
+        "validation": "strictly positive finite tolerance",
+        "meaning": "Picard convergence tolerance for quasistatic elasticity",
+        "backend_support": "capability-gated by target and lane",
+        "problem_ir": "`study.mechanics.picard_tolerance`"
+      },
+      {
+        "python": "TimeEvolution.mechanical_dt",
+        "type": "`float | None`",
+        "default": "`None`",
+        "si_unit": "s",
+        "validation": "strictly positive finite time step when provided",
+        "meaning": "optional explicit elastodynamics sub-step",
+        "backend_support": "capability-gated by target and lane",
+        "problem_ir": "`study.mechanics.mechanical_dt`"
       }
     ]
   }

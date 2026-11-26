@@ -58,11 +58,18 @@ from fullmag.model.spin_torque import (
 )
 from fullmag.model.spin_transport import DriftDiffusionSpinTorque, SpinDriftDiffusion
 from fullmag.model.mechanics import (
+    AcousticDrive,
     ElasticBody,
     ElasticMaterial,
+    EquilibriumMechanicalState,
+    HarmonicSurfaceTraction,
+    IdtSurfaceTraction,
     MagnetostrictionLaw,
     MechanicalBoundaryCondition,
     MechanicalLoad,
+    ObjectElasticityModule,
+    ObjectMagnetoelasticModule,
+    PicosecondLaserStrain,
 )
 from fullmag.model.physics_scope import build_physics_graph
 from fullmag.model.parameters import ParameterLibrary
@@ -2802,6 +2809,10 @@ class Problem:
     magnetostriction_laws: Sequence[MagnetostrictionLaw] = ()
     mechanical_bcs: Sequence[MechanicalBoundaryCondition] = ()
     mechanical_loads: Sequence[MechanicalLoad] = ()
+    elasticity_modules: Sequence[ObjectElasticityModule] = ()
+    magnetoelastic_modules: Sequence[ObjectMagnetoelasticModule] = ()
+    acoustic_drives: Sequence[AcousticDrive] = ()
+    equilibrium_mechanical_state: EquilibriumMechanicalState | None = None
     selections: Sequence[SelectionDefinition] = ()
     magnetization_constraints: Sequence[FrozenSpins] = ()
     # Optional versioned authoring parameter library.  It is lowered as
@@ -2829,7 +2840,7 @@ class Problem:
             ).lower()
             for name, role in self.auxiliary_geometry_roles.items()
         }
-        allowed_roles = {"geometry", "conductor", "electrode", "antenna"}
+        allowed_roles = {"geometry", "conductor", "electrode", "antenna", "solid"}
         invalid_roles = sorted(set(roles.values()) - allowed_roles)
         if invalid_roles:
             raise ValueError(
@@ -3016,6 +3027,61 @@ class Problem:
             if any(not isinstance(value, expected) for value in values):
                 raise TypeError(f"Problem.{name} must contain {expected.__name__} objects")
             ensure_unique_names((value.id for value in values), f"{name} ids")
+        known_object_ids = {
+            *(magnet.object_id if magnet.object_id is not None else magnet.name for magnet in self.magnets),
+            *(self.auxiliary_geometry_object_ids.get(name, name) for name in self.auxiliary_geometry_roles),
+        }
+        if any(not isinstance(module, ObjectElasticityModule) for module in self.elasticity_modules):
+            raise TypeError("Problem.elasticity_modules must contain ObjectElasticityModule objects")
+        ensure_unique_names((module.id for module in self.elasticity_modules), "elasticity_modules ids")
+        ensure_unique_names(
+            (module.object_id for module in self.elasticity_modules),
+            "elasticity_modules object_ids",
+        )
+        for module in self.elasticity_modules:
+            if module.object_id not in known_object_ids:
+                raise ValueError(
+                    f"elasticity module {module.id!r} references unknown object_id {module.object_id!r}"
+                )
+        if any(not isinstance(module, ObjectMagnetoelasticModule) for module in self.magnetoelastic_modules):
+            raise TypeError(
+                "Problem.magnetoelastic_modules must contain ObjectMagnetoelasticModule objects"
+            )
+        ensure_unique_names(
+            (module.id for module in self.magnetoelastic_modules),
+            "magnetoelastic_modules ids",
+        )
+        ensure_unique_names(
+            (module.object_id for module in self.magnetoelastic_modules),
+            "magnetoelastic_modules object_ids",
+        )
+        for module in self.magnetoelastic_modules:
+            if module.object_id not in known_object_ids:
+                raise ValueError(
+                    f"magnetoelastic module {module.id!r} references unknown object_id {module.object_id!r}"
+                )
+            if module.object_id not in magnetic_object_ids:
+                raise ValueError(
+                    f"magnetoelastic module {module.id!r} targets non-magnetic object {module.object_id!r}; "
+                    "magnetoelastic coupling requires a ferromagnetic object"
+                )
+        if any(
+            not isinstance(drive, (IdtSurfaceTraction, PicosecondLaserStrain, HarmonicSurfaceTraction))
+            for drive in self.acoustic_drives
+        ):
+            raise TypeError("Problem.acoustic_drives must contain canonical AcousticDrive objects")
+        ensure_unique_names((drive.drive_id for drive in self.acoustic_drives), "acoustic_drives drive_ids")
+        for drive in self.acoustic_drives:
+            if drive.object_id not in known_object_ids:
+                raise ValueError(
+                    f"acoustic drive {drive.drive_id!r} references unknown object_id {drive.object_id!r}"
+                )
+        if self.equilibrium_mechanical_state is not None and not isinstance(
+            self.equilibrium_mechanical_state, EquilibriumMechanicalState
+        ):
+            raise TypeError(
+                "Problem.equilibrium_mechanical_state must be an EquilibriumMechanicalState or None"
+            )
         magnet_by_object_id = {
             magnet.object_id: magnet
             for magnet in self.magnets
@@ -3469,6 +3535,16 @@ class Problem:
             for name, role in self.auxiliary_geometry_roles.items()
         ]
 
+        elasticity_by_object = {
+            module.object_id: module.elasticity for module in self.elasticity_modules
+        }
+        elasticity_modules_ir = [module.to_ir() for module in self.elasticity_modules]
+        magnetoelastic_modules_ir = [
+            module.to_ir(elasticity=elasticity_by_object.get(module.object_id))
+            for module in self.magnetoelastic_modules
+        ]
+        acoustic_drives_ir = [drive.to_ir() for drive in self.acoustic_drives]
+
         result = {
             "ir_version": IR_VERSION,
             "problem_meta": {
@@ -3560,6 +3636,18 @@ class Problem:
             "magnetostriction_laws": [ml.to_ir() for ml in self.magnetostriction_laws],
             "mechanical_bcs": [bc.to_ir() for bc in self.mechanical_bcs],
             "mechanical_loads": [ml.to_ir() for ml in self.mechanical_loads],
+            **({"elasticity_modules": elasticity_modules_ir} if elasticity_modules_ir else {}),
+            **(
+                {"magnetoelastic_modules": magnetoelastic_modules_ir}
+                if magnetoelastic_modules_ir
+                else {}
+            ),
+            **({"acoustic_drives": acoustic_drives_ir} if acoustic_drives_ir else {}),
+            **(
+                {"equilibrium_mechanical_state": self.equilibrium_mechanical_state.to_ir()}
+                if self.equilibrium_mechanical_state is not None
+                else {}
+            ),
             # Periodic boundary conditions
             **({"pbc": pbc_ir} if pbc_ir is not None else {}),
         }
@@ -3816,7 +3904,7 @@ class Problem:
         for geometry in self.auxiliary_geometries:
             geometry_name = geometry.geometry_name
             role = self.auxiliary_geometry_roles.get(geometry_name)
-            if role not in {"conductor", "electrode", "geometry", "antenna"}:
+            if role not in {"conductor", "electrode", "geometry", "antenna", "solid"}:
                 continue
             if geometry_name in seen and seen[geometry_name] != geometry_name:
                 raise ValueError(
