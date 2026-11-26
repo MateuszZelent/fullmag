@@ -195,7 +195,8 @@ RUN git clone --depth 1 --branch ${HYPRE_REF} https://github.com/hypre-space/hyp
 # Build METIS 5 and ParMETIS into a neutral, CUDA-free prefix (/opt/fullmag-metis)
 # before both MFEM prefixes and both PETSc builds so /opt/fullmag-mfem-cpu stays
 # completely isolated from /opt/fullmag-deps and shares one ABI-consistent METIS/ParMETIS.
-RUN git clone --depth 1 --branch "${METIS_REF}" https://bitbucket.org/petsc/pkg-metis.git /tmp/build/metis && \
+RUN set -eu; \
+    git clone --depth 1 --branch "${METIS_REF}" https://bitbucket.org/petsc/pkg-metis.git /tmp/build/metis && \
     test "$(git -C /tmp/build/metis rev-parse HEAD)" = "${METIS_SOURCE_COMMIT}" && \
     git clone --depth 1 --branch "${PARMETIS_REF}" https://bitbucket.org/petsc/pkg-parmetis.git /tmp/build/parmetis && \
     test "$(git -C /tmp/build/parmetis rev-parse HEAD)" = "${PARMETIS_SOURCE_COMMIT}" && \
@@ -238,6 +239,7 @@ RUN git clone --depth 1 --branch "${METIS_REF}" https://bitbucket.org/petsc/pkg-
     for lib in "${METIS_PREFIX}/lib/libmetis.so" "${METIS_PREFIX}/lib/libparmetis.so"; do \
       test -r "${lib}"; \
       ldd_out="$(ldd "${lib}")"; \
+      test -n "${ldd_out}"; \
       [[ "${ldd_out}" != *"not found"* && "${ldd_out}" != *"cuda"* && "${ldd_out}" != *"/opt/fullmag-deps"* ]]; \
     done
 

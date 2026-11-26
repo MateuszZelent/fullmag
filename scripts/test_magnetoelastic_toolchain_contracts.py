@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import types
@@ -34,6 +37,24 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
         self.assertIn("cargo:rerun-if-env-changed=MKLROOT", fdm_build)
         self.assertIn("cargo:rerun-if-env-changed=FULLMAG_CUDSS_ROOT", fem_build)
         self.assertIn("cargo:rerun-if-env-changed=MKLROOT", fem_build)
+
+        # MKL/MPI toggles must always be forwarded to CMake (defaulting to ON)
+        # so clearing an env var resets any previously cached OFF in CMakeCache.txt.
+        self.assertRegex(
+            fdm_build,
+            r'(?s)unwrap_or_else\(\|\|\s*"ON"\.to_string\(\)\).*?-DFULLMAG_FDM_ENABLE_MKL=',
+        )
+        self.assertRegex(
+            fdm_build,
+            r'(?s)unwrap_or_else\(\|\|\s*"ON"\.to_string\(\)\).*?-DFULLMAG_FDM_ENABLE_MPI=',
+        )
+        self.assertRegex(
+            fem_build,
+            r'(?s)unwrap_or_else\(\|\|\s*"ON"\.to_string\(\)\).*?-DFULLMAG_FEM_WITH_MKL=',
+        )
+        self.assertNotIn('if let Ok(enable_mkl) = std::env::var("FULLMAG_FDM_ENABLE_MKL")', fdm_build)
+        self.assertNotIn('if let Ok(enable_mpi) = std::env::var("FULLMAG_FDM_ENABLE_MPI")', fdm_build)
+        self.assertNotIn('if let Ok(with_mkl) = std::env::var("FULLMAG_FEM_WITH_MKL")', fem_build)
 
         # Verify cuDSS detection itself is NOT gated on FULLMAG_FEM_WITH_SLEPC,
         # while modal_cudss_* sources stay guarded by if(FULLMAG_FEM_WITH_SLEPC).
@@ -91,6 +112,18 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
         self.assertIn("-DCMAKE_PREFIX_PATH=/opt/fullmag-mfem-cpu", gpu_df)
         self.assertIn("COPY --from=deps /opt/fullmag-metis /opt/fullmag-metis", gpu_df)
         self.assertIn("COPY --from=deps /opt/fullmag-metis /opt/fullmag-metis", cpu_df)
+
+        # METIS/ParMETIS isolation RUN block must fail fast on any command or empty ldd output.
+        metis_run_match = re.search(
+            r"RUN\s+set\s+-eu;[^\n]*\n(?:[^\n]*\n)*?.*pkg-metis\.git.*pkg-parmetis\.git.*?"
+            r'test\s+-n\s+"\$\{ldd_out\}".*?"not found"',
+            gpu_df,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(
+            metis_run_match,
+            "fem-gpu METIS/ParMETIS RUN block must start with 'RUN set -eu;' and verify test -n \"${ldd_out}\"",
+        )
 
         # PETSc uses prebuilt METIS + ParMETIS in /opt/fullmag-metis (never re-downloads them).
         self.assertIn("--with-metis-dir=/opt/fullmag-metis", gpu_df)
@@ -167,9 +200,38 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
                 container_script=container_script,
                 bind_to="core",
                 omp_threads=2,
+                scratch_root="/tmp/fullmag-mpi-testrun",
             )
             self.assertIn("exec", exec_args)
             self.assertIn("a" * 64, exec_args)
+            self.assertIn("--workdir", exec_args)
+            self.assertEqual(exec_args[exec_args.index("--workdir") + 1], "/tmp")
+            self.assertIn("HOME=/tmp", exec_args)
+            self.assertIn("FULLMAG_API_PORT=0", exec_args)
+            self.assertIn("FULLMAG_STATE_ROOT=/tmp/fullmag-mpi-testrun/state", exec_args)
+            self.assertIn("FULLMAG_STATE_DIR=/tmp/fullmag-mpi-testrun/state", exec_args)
+            self.assertIn(
+                "FULLMAG_RUNTIME_CONTROL_ROOT=/tmp/fullmag-mpi-testrun/runtime-control",
+                exec_args,
+            )
+            self.assertIn(
+                "FULLMAG_RUNTIME_SERVICES_ROOT=/tmp/fullmag-mpi-testrun/runtime-control/runtime-services",
+                exec_args,
+            )
+            self.assertIn(
+                "FULLMAG_WORKSPACE_STATE_DIR=/tmp/fullmag-mpi-testrun/workspace-state",
+                exec_args,
+            )
+            self.assertIn(
+                "FULLMAG_PROJECT_STORAGE_ROOT=/tmp/fullmag-mpi-testrun/storage",
+                exec_args,
+            )
+            self.assertIn("FULLMAG_RUNS_ROOT=/tmp/fullmag-mpi-testrun/runs", exec_args)
+            self.assertIn(
+                "FULLMAG_FEM_MESH_CACHE_DIR=/tmp/fullmag-mpi-testrun/fem-mesh-cache",
+                exec_args,
+            )
+            self.assertIn("CUDA_CACHE_PATH=/tmp/fullmag-mpi-testrun/cuda-cache", exec_args)
             self.assertIn("mpirun", exec_args)
             self.assertIn("--allow-run-as-root", exec_args)
             self.assertIn("--bind-to", exec_args)
@@ -177,9 +239,48 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
             self.assertEqual(exec_args[bind_idx + 1], "core")
             np_idx = exec_args.index("-np")
             self.assertEqual(exec_args[np_idx + 1], "4")
-            self.assertIn("/opt/fullmag/package/bin/fullmag-bin", exec_args)
-            self.assertIn(container_script, exec_args)
+            cli_idx = exec_args.index("/opt/fullmag/package/bin/fullmag-bin")
+            script_idx = exec_args.index(container_script)
+            self.assertGreater(script_idx, cli_idx)
+            # Writable CLI storage flags appear after script path (preserving is_script_mode)
+            # and keep output_dir and temp_dir disjoint under the isolated /tmp scratch root.
+            ws_idx = exec_args.index("--workspace-root")
+            out_idx = exec_args.index("--output-dir")
+            tmp_idx = exec_args.index("--temp-dir")
+            self.assertGreater(ws_idx, script_idx)
+            self.assertGreater(out_idx, script_idx)
+            self.assertGreater(tmp_idx, script_idx)
+            self.assertEqual(exec_args[ws_idx + 1], "/tmp/fullmag-mpi-testrun/workspace")
+            self.assertEqual(exec_args[out_idx + 1], "/tmp/fullmag-mpi-testrun/output/demo_mpi.zarr")
+            self.assertEqual(exec_args[tmp_idx + 1], "/tmp/fullmag-mpi-testrun/temp")
+            self.assertIn("--existing-output", exec_args)
+            self.assertEqual(exec_args[exec_args.index("--existing-output") + 1], "timestamp")
             self.assertIn("OMP_NUM_THREADS=2", exec_args)
+
+            # Respect explicit caller overrides in extra_cli_args without duplicating flags.
+            custom_args = module.build_docker_exec_mpi_args(
+                backend_container_id="a" * 64,
+                np=1,
+                container_script=container_script,
+                scratch_root="/tmp/fullmag-mpi-custom",
+                extra_cli_args=("--output-dir", "/opt/fullmag/script-output/custom.zarr"),
+            )
+            self.assertEqual(custom_args.count("--output-dir"), 1)
+            self.assertEqual(
+                custom_args[custom_args.index("--output-dir") + 1],
+                "/opt/fullmag/script-output/custom.zarr",
+            )
+            self.assertNotIn("--existing-output", custom_args)
+
+            # Reject unsafe scratch roots pointing into build, control, or read-only source trees.
+            for forbidden in ("/build/mpi", "/opt/fullmag/runtime-control/mpi", "/opt/fullmag/source/mpi"):
+                with self.assertRaises(ValueError):
+                    module.build_docker_exec_mpi_args(
+                        backend_container_id="a" * 64,
+                        np=1,
+                        container_script=container_script,
+                        scratch_root=forbidden,
+                    )
 
             # Verify dry-run uses group discovery cleanly without calling docker exec.
             fake_pins = types.SimpleNamespace(
@@ -203,6 +304,78 @@ class MagnetoelasticToolchainContractTests(unittest.TestCase):
             self.assertEqual(plan["np"], 2)
             self.assertEqual(plan["backend_container_id"], "a" * 64)
             self.assertEqual(plan["container_script"], "/opt/fullmag/source/examples/demo_mpi.py")
+            self.assertTrue(plan["scratch_root"].startswith("/tmp/fullmag-mpi-"))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX executable shell fixture")
+    def test_just_storage_shell_dispatches_docker_dev_mpi_script_directly_and_fails_closed(self) -> None:
+        shell = REPO_ROOT / "scripts" / "just_storage_shell.sh"
+        with tempfile.TemporaryDirectory(prefix="fullmag-mpi-shell-") as tmp:
+            probe = Path(tmp) / "python-probe"
+            probe_log = Path(tmp) / "probe.jsonl"
+            probe.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['FULLMAG_STORAGE_PROBE_LOG'], 'a', encoding='utf-8') as stream:\n"
+                "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "if sys.argv[1:2] == ['-c']:\n"
+                "    raise SystemExit(0)\n"
+                "print(json.dumps(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            probe.chmod(0o700)
+
+            def dispatch(recipe: str) -> subprocess.CompletedProcess[str]:
+                probe_log.write_text("", encoding="utf-8")
+                return subprocess.run(
+                    ["bash", str(shell), recipe],
+                    env={
+                        **os.environ,
+                        "FULLMAG_STORAGE_PYTHON": str(probe),
+                        "FULLMAG_STORAGE_PROBE_LOG": str(probe_log),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+
+            prefix = f'python "{REPO_ROOT}/scripts/docker_dev_mpi.py" --repo-root "{REPO_ROOT}" '
+            cases = (
+                (
+                    "--np '2' --script 'examples/fdm_cpu_relax_smoke.py'  ",
+                    ["-B", str(REPO_ROOT / "scripts" / "docker_dev_mpi.py"), "--repo-root", str(REPO_ROOT), "--np", "2", "--script", "examples/fdm_cpu_relax_smoke.py"],
+                ),
+                (
+                    "--np '2' --script 'examples/fdm_cpu_relax_smoke.py' --source-root '/selected/worktree' ",
+                    ["-B", str(REPO_ROOT / "scripts" / "docker_dev_mpi.py"), "--repo-root", str(REPO_ROOT), "--np", "2", "--script", "examples/fdm_cpu_relax_smoke.py", "--source-root", "/selected/worktree"],
+                ),
+                (
+                    "--np '2' --script 'examples/fdm_cpu_relax_smoke.py'  --port '3371'",
+                    ["-B", str(REPO_ROOT / "scripts" / "docker_dev_mpi.py"), "--repo-root", str(REPO_ROOT), "--np", "2", "--script", "examples/fdm_cpu_relax_smoke.py", "--port", "3371"],
+                ),
+                (
+                    "--np '4' --script 'examples/fdm_cpu_relax_smoke.py' --source-root '/selected/worktree' --port '3371'",
+                    ["-B", str(REPO_ROOT / "scripts" / "docker_dev_mpi.py"), "--repo-root", str(REPO_ROOT), "--np", "4", "--script", "examples/fdm_cpu_relax_smoke.py", "--source-root", "/selected/worktree", "--port", "3371"],
+                ),
+            )
+            for suffix, expected in cases:
+                with self.subTest(suffix=suffix):
+                    result = dispatch(prefix + suffix)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), expected)
+                    calls = [json.loads(line) for line in probe_log.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[1], expected)
+
+            # Malformed or smuggled recipes must fail closed with exit code 2 without invoking the runner.
+            for bad_suffix in (
+                "--np '2' --script 'examples/fdm_cpu_relax_smoke.py'; true",
+                "--np 'abc' --script 'examples/fdm_cpu_relax_smoke.py'",
+                "--np '2' --script 'examples/fdm_cpu_relax_smoke.py' --port 'notaport'",
+            ):
+                with self.subTest(bad_suffix=bad_suffix):
+                    result = dispatch(prefix + bad_suffix)
+                    self.assertEqual(result.returncode, 2, f"Expected exit 2 for {bad_suffix!r}, got {result.returncode}: {result.stderr}")
 
 
 if __name__ == "__main__":

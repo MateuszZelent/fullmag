@@ -6,7 +6,13 @@ checkout/worktree through ``docker_dev_defaults`` (read-only control-volume
 receipt verification) and executes:
 
     mpirun --allow-run-as-root --bind-to <policy> -np <np> \
-        /opt/fullmag/package/bin/fullmag-cli --headless /opt/fullmag/source/<script>
+        /opt/fullmag/package/bin/fullmag-bin --headless /opt/fullmag/source/<script> ...
+
+All execution state, working directory, HOME, workspace history, output bundle,
+and temporary scratch are isolated under a writable ``/tmp/fullmag-mpi-<id>``
+root (unless explicitly overridden by caller CLI flags), so read-only
+``/opt/fullmag/source`` never hits ``EROFS`` and managed ``/build`` and
+``/opt/fullmag/runtime-control`` volumes remain untouched.
 
 This runner never mutates Compose services, control volumes, or
 ``docker_group_ledger_bootstrap.py`` ledger/lock files.
@@ -21,6 +27,7 @@ import re
 import subprocess
 import sys
 from typing import Any
+import uuid
 
 from docker_build_control import BuildControlError
 from docker_dev_defaults import DiscoveryError, ScriptPins, _discover_pins, resolve_defaults
@@ -33,9 +40,11 @@ CONTAINER_CLI_CANDIDATES = (
     "/opt/fullmag/package/bin/fullmag-bin",
     "/opt/fullmag/package/bin/fullmag-cli",
 )
+ALLOWED_SCRATCH_PREFIXES = ("/tmp/", "/opt/fullmag/script-output/")
 VALID_BIND_TO_POLICIES = frozenset({"core", "socket", "numa", "none", "hwthread"})
 MAX_MPI_RANKS = 1024
 CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+SAFE_SCRATCH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 
 
 def validate_np(value: object) -> int:
@@ -65,6 +74,37 @@ def validate_omp_threads(value: int | None) -> int | None:
     if isinstance(value, bool) or value < 1 or value > MAX_MPI_RANKS:
         raise ValueError(f"omp-threads must be between 1 and {MAX_MPI_RANKS}, got {value!r}")
     return int(value)
+
+
+def make_scratch_root(run_id: str | None = None) -> str:
+    """Return an isolated writable scratch root under ``/tmp`` for one MPI batch run."""
+    token = run_id if run_id is not None else uuid.uuid4().hex[:12]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", token):
+        raise ValueError(f"invalid MPI scratch run identifier: {token!r}")
+    return f"/tmp/fullmag-mpi-{token}"
+
+
+def validate_scratch_root(scratch_root: str) -> PurePosixPath:
+    """Ensure ``scratch_root`` stays strictly inside allowed writable container roots."""
+    if not isinstance(scratch_root, str) or not scratch_root.strip():
+        raise ValueError("scratch_root must be a non-empty absolute POSIX path")
+    normalized = scratch_root.strip().rstrip("/")
+    if not SAFE_SCRATCH_RE.fullmatch(normalized):
+        raise ValueError(f"scratch_root contains unsupported characters: {scratch_root!r}")
+    path = PurePosixPath(normalized)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"scratch_root must be an absolute path without '..': {scratch_root!r}")
+    if not any(normalized.startswith(prefix) for prefix in ALLOWED_SCRATCH_PREFIXES):
+        allowed = ", ".join(ALLOWED_SCRATCH_PREFIXES)
+        raise ValueError(
+            f"scratch_root must reside inside an allowed writable root ({allowed}), got {scratch_root!r}"
+        )
+    return path
+
+
+def _has_cli_flag(extra_cli_args: Sequence[str], flag: str) -> bool:
+    prefix = flag + "="
+    return any(arg == flag or arg.startswith(prefix) for arg in extra_cli_args)
 
 
 def resolve_container_script_path(source_root: Path, script: Path | str) -> str:
@@ -169,6 +209,7 @@ def build_docker_exec_mpi_args(
     cli_binary: str = CONTAINER_CLI_BINARY,
     bind_to: str = "core",
     omp_threads: int | None = None,
+    scratch_root: str | None = None,
     extra_cli_args: Sequence[str] = (),
 ) -> list[str]:
     """Build the ``docker`` argv executing ``mpirun`` inside the backend container."""
@@ -179,18 +220,80 @@ def build_docker_exec_mpi_args(
     validated_np = validate_np(np)
     validated_bind = validate_bind_to(bind_to)
     validated_omp = validate_omp_threads(omp_threads)
+    resolved_scratch = validate_scratch_root(
+        scratch_root if scratch_root is not None else make_scratch_root()
+    )
+    script_stem = PurePosixPath(container_script).stem or "mpi_script"
+
+    state_dir = str(resolved_scratch / "state")
+    runtime_control_dir = str(resolved_scratch / "runtime-control")
+    runtime_services_dir = str(resolved_scratch / "runtime-control" / "runtime-services")
+    workspace_state_dir = str(resolved_scratch / "workspace-state")
+    storage_dir = str(resolved_scratch / "storage")
+    runs_dir = str(resolved_scratch / "runs")
+    fem_mesh_cache_dir = str(resolved_scratch / "fem-mesh-cache")
+    cuda_cache_dir = str(resolved_scratch / "cuda-cache")
+    workspace_root = str(resolved_scratch / "workspace")
+    output_dir = str(resolved_scratch / "output" / f"{script_stem}.zarr")
+    temp_dir = str(resolved_scratch / "temp")
 
     args: list[str] = [
         "exec",
+        "--workdir",
+        "/tmp",
+        "--env",
+        "HOME=/tmp",
+        "--env",
+        "TMPDIR=/tmp",
+        "--env",
+        "FULLMAG_API_PORT=0",
         "--env",
         "FULLMAG_MPI_BATCH=1",
         "--env",
         "OMP_PROC_BIND=close",
         "--env",
         "OMP_PLACES=cores",
+        "--env",
+        f"FULLMAG_STATE_ROOT={state_dir}",
+        "--env",
+        f"FULLMAG_STATE_DIR={state_dir}",
+        "--env",
+        f"FULLMAG_RUNTIME_CONTROL_ROOT={runtime_control_dir}",
+        "--env",
+        f"FULLMAG_RUNTIME_SERVICES_ROOT={runtime_services_dir}",
+        "--env",
+        f"FULLMAG_WORKSPACE_STATE_DIR={workspace_state_dir}",
+        "--env",
+        f"FULLMAG_PROJECT_STORAGE_ROOT={storage_dir}",
+        "--env",
+        f"FULLMAG_RUNS_ROOT={runs_dir}",
+        "--env",
+        f"FULLMAG_FEM_MESH_CACHE_DIR={fem_mesh_cache_dir}",
+        "--env",
+        f"CUDA_CACHE_PATH={cuda_cache_dir}",
+        "--env",
+        f"XDG_STATE_HOME={state_dir}",
+        "--env",
+        f"XDG_CACHE_HOME={resolved_scratch / 'cache'}",
+        "--env",
+        f"XDG_CONFIG_HOME={resolved_scratch / 'config'}",
+        "--env",
+        f"XDG_DATA_HOME={resolved_scratch / 'data'}",
     ]
     if validated_omp is not None:
         args.extend(["--env", f"OMP_NUM_THREADS={validated_omp}"])
+
+    # Place storage flags AFTER `<container_script>` so fullmag-cli's `is_script_mode`
+    # recognizes script mode before scanning `--temp-dir` / `--existing-output`.
+    cli_storage_args: list[str] = []
+    if not _has_cli_flag(extra_cli_args, "--workspace-root"):
+        cli_storage_args.extend(["--workspace-root", workspace_root])
+    if not _has_cli_flag(extra_cli_args, "--output-dir"):
+        cli_storage_args.extend(["--output-dir", output_dir])
+    if not _has_cli_flag(extra_cli_args, "--temp-dir"):
+        cli_storage_args.extend(["--temp-dir", temp_dir])
+    if validated_np > 1 and not _has_cli_flag(extra_cli_args, "--existing-output"):
+        cli_storage_args.extend(["--existing-output", "timestamp"])
 
     args.extend([
         backend_container_id,
@@ -203,6 +306,7 @@ def build_docker_exec_mpi_args(
         cli_binary,
         "--headless",
         container_script,
+        *cli_storage_args,
         *extra_cli_args,
     ])
     return args
@@ -217,6 +321,7 @@ def run_mpi_script(
     port: int | None = None,
     bind_to: str = "core",
     omp_threads: int | None = None,
+    scratch_root: str | None = None,
     extra_cli_args: Sequence[str] = (),
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -224,6 +329,9 @@ def run_mpi_script(
     validated_np = validate_np(np)
     validated_bind = validate_bind_to(bind_to)
     validated_omp = validate_omp_threads(omp_threads)
+    resolved_scratch = str(
+        validate_scratch_root(scratch_root if scratch_root is not None else make_scratch_root())
+    )
 
     pins = discover_backend_pins(Path(repo_root), source_root=source_root, port=port)
     container_script = resolve_container_script_path(pins.source_root, script)
@@ -235,6 +343,7 @@ def run_mpi_script(
         cli_binary=cli_binary,
         bind_to=validated_bind,
         omp_threads=validated_omp,
+        scratch_root=resolved_scratch,
         extra_cli_args=extra_cli_args,
     )
     command = docker_argv(*docker_args)
@@ -252,6 +361,7 @@ def run_mpi_script(
             "config_sha256": pins.config_sha256,
             "backend_container_id": pins.backend_container_id,
             "container_script": container_script,
+            "scratch_root": resolved_scratch,
             "command": command,
         }
 
@@ -268,6 +378,7 @@ def run_mpi_script(
         "config_sha256": pins.config_sha256,
         "backend_container_id": pins.backend_container_id,
         "container_script": container_script,
+        "scratch_root": resolved_scratch,
         "command": command,
     }
 
@@ -316,6 +427,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional OMP_NUM_THREADS override per MPI rank",
     )
     parser.add_argument(
+        "--scratch-root",
+        default=None,
+        help="Optional isolated writable scratch root under /tmp/ or /opt/fullmag/script-output/",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate group pins and emit the resolved MPI command JSON without executing",
@@ -340,6 +456,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             port=args.port,
             bind_to=args.bind_to,
             omp_threads=args.omp_threads,
+            scratch_root=args.scratch_root,
             extra_cli_args=args.extra_cli_args,
             dry_run=bool(args.dry_run),
         )

@@ -293,12 +293,12 @@ fn main() {
     configure.arg(format!("-DFULLMAG_CUDSS_ROOT={}", cudss_root.trim()));
     let mkl_root = std::env::var("MKLROOT").unwrap_or_default();
     configure.arg(format!("-DMKLROOT={}", mkl_root.trim()));
-    if let Ok(with_mkl) = std::env::var("FULLMAG_FEM_WITH_MKL") {
-        let trimmed = with_mkl.trim();
-        if !trimmed.is_empty() {
-            configure.arg(format!("-DFULLMAG_FEM_WITH_MKL={trimmed}"));
-        }
-    }
+    let with_mkl = std::env::var("FULLMAG_FEM_WITH_MKL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "ON".to_string());
+    configure.arg(format!("-DFULLMAG_FEM_WITH_MKL={with_mkl}"));
     if let Ok(value) = std::env::var("FULLMAG_CUDA_ARCHITECTURES") {
         let value = value.trim();
         if !value.is_empty() {

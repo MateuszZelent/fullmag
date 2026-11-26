@@ -120,18 +120,18 @@ fn main() {
     configure.arg(format!("-DFULLMAG_CUDSS_ROOT={}", cudss_root.trim()));
     let mkl_root = std::env::var("MKLROOT").unwrap_or_default();
     configure.arg(format!("-DMKLROOT={}", mkl_root.trim()));
-    if let Ok(enable_mkl) = std::env::var("FULLMAG_FDM_ENABLE_MKL") {
-        let trimmed = enable_mkl.trim();
-        if !trimmed.is_empty() {
-            configure.arg(format!("-DFULLMAG_FDM_ENABLE_MKL={trimmed}"));
-        }
-    }
-    if let Ok(enable_mpi) = std::env::var("FULLMAG_FDM_ENABLE_MPI") {
-        let trimmed = enable_mpi.trim();
-        if !trimmed.is_empty() {
-            configure.arg(format!("-DFULLMAG_FDM_ENABLE_MPI={trimmed}"));
-        }
-    }
+    let enable_mkl = std::env::var("FULLMAG_FDM_ENABLE_MKL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "ON".to_string());
+    configure.arg(format!("-DFULLMAG_FDM_ENABLE_MKL={enable_mkl}"));
+    let enable_mpi = std::env::var("FULLMAG_FDM_ENABLE_MPI")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "ON".to_string());
+    configure.arg(format!("-DFULLMAG_FDM_ENABLE_MPI={enable_mpi}"));
     let configure_status = configure
         .status()
         .expect("cmake not found; install cmake, set FULLMAG_CMAKE, or set FULLMAG_FDM_LIB_DIR to a prebuilt native backend");
