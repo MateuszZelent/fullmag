@@ -87,34 +87,44 @@
   "public_api": {
     "parameters": [
       {
-        "python": "fm.FemMechanicsOptions.displacement_order",
-        "type": "int",
-        "default": "1",
+        "python": "study.stages.add_run.mechanics",
+        "type": "str",
+        "default": "\"none\"",
         "si_unit": "$1$",
-        "validation": "1 or 2",
-        "meaning": "polynomial order $p_u$ of $\\mathcal{U}_h$",
+        "validation": "none, prescribed_strain, quasistatic, or elastodynamics",
+        "meaning": "mechanical execution mode for the FEM run stage",
         "backend_support": "FEM CPU/GPU (planned v2)",
-        "problem_ir": "fem_plan.mechanics.displacement_order"
+        "problem_ir": "studies[].run.mechanics"
       },
       {
-        "python": "fm.FemMechanicsOptions.rho_inf",
-        "type": "float",
-        "default": "0.90",
-        "si_unit": "$1$",
-        "validation": "0.0 <= rho_inf <= 1.0",
-        "meaning": "Generalized-$\\alpha$ spectral radius at infinity",
-        "backend_support": "FEM CPU/GPU (planned v2)",
-        "problem_ir": "fem_plan.mechanics.rho_inf"
-      },
-      {
-        "python": "fm.FemMechanicsOptions.linear_solver",
+        "python": "study.stages.add_run.mechanical_scheme",
         "type": "str",
         "default": "\"auto\"",
         "si_unit": "$1$",
-        "validation": "auto, direct, or krylov_amg",
-        "meaning": "mechanical linear solver policy",
+        "validation": "auto, generalized_alpha, or central_difference",
+        "meaning": "FEM elastodynamics time-integration scheme",
         "backend_support": "FEM CPU/GPU (planned v2)",
-        "problem_ir": "fem_plan.mechanics.linear_solver"
+        "problem_ir": "FemPlanIR.mechanical_plan.time_scheme"
+      },
+      {
+        "python": "study.stages.add_run.mechanical_solver",
+        "type": "str",
+        "default": "\"auto\"",
+        "si_unit": "$1$",
+        "validation": "auto, direct, or iterative",
+        "meaning": "requested mechanical linear solver policy (`direct` = cuDSS/PARDISO, `iterative` = libCEED+Hypre BoomerAMG)",
+        "backend_support": "FEM CPU/GPU (planned v2)",
+        "problem_ir": "FemPlanIR.mechanical_plan.requested_linear_solver"
+      },
+      {
+        "python": "study.stages.add_relax.elastic_rtol",
+        "type": "float",
+        "default": "1e-10",
+        "si_unit": "$1$",
+        "validation": "finite elastic_rtol > 0",
+        "meaning": "relative residual tolerance for quasistatic mechanical equilibrium",
+        "backend_support": "FEM CPU/GPU (planned v2)",
+        "problem_ir": "studies[].relax.elastic_rtol"
       }
     ]
   }

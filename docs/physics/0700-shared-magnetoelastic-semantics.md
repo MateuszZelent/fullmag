@@ -138,8 +138,9 @@ K_{c1}^{\text{clamped}} &= K_{c1}^{\text{free}} + \Delta K_{c1}^{\text{ms}}, \qq
   + 2 B_4^{\text{hex}}(\tilde{\varepsilon}_{13}\tilde{m}_1\tilde{m}_3 + \tilde{\varepsilon}_{23}\tilde{m}_2\tilde{m}_3).
   $$
 - **Consistent anisotropy pairs (Kittel 1949):** Expanding the eigenstrain functional
-  $U_{\text{eigen}}[\mathbf{m}, \mathbf{u}] := \frac{1}{2}\int_{\Omega_{\text{mech}}} (\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}^{\text{mag}}):\mathbf{C}:(\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}^{\text{mag}})\,dV$
-  yields the exact identity $e_{\text{ani}}(K_{c1}^{\text{clamped}}) + e_{\text{el}} + e_{\text{mel}}^{\text{sym}} = e_{\text{ani}}(K_{c1}^{\text{free}}) + U_{\text{eigen}} - E_0^{\text{const}}$.
+  $U_{\text{eigen}}[\mathbf{m}, \mathbf{u}] := \frac{1}{2}\int_{\Omega_{\text{mech}}} (\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}^{\text{mag}}):\mathbf{C}:(\boldsymbol{\varepsilon} - \boldsymbol{\varepsilon}^{\text{mag}})\,dV$ [$\mathrm{J}$]
+  yields the exact integrated-energy identity $E_{\text{ani}}(K_{c1}^{\text{clamped}}) + E_{\text{el}} + E_{\text{mel}}^{\text{sym}} = E_{\text{ani}}(K_{c1}^{\text{free}}) + U_{\text{eigen}} - E_0^{\text{const}}$
+  (equivalently, in pointwise energy densities [$\mathrm{J\,m^{-3}}$]: $e_{\text{ani}}(K_{c1}^{\text{clamped}}) + e_{\text{el}} + e_{\text{mel}}^{\text{sym}} = e_{\text{ani}}(K_{c1}^{\text{free}}) + u_{\text{eigen}} - e_0^{\text{const}}$).
   Therefore the two physically consistent, double-counting-free pairs are
   $(K_{c1}^{\text{free}}, U_{\text{eigen}})$ (`anisotropy_reference = "stress_free"`, default in v2,
   implemented by adding $\Delta K_{c1}^{\text{ms}}$ internally to $K_{c1}^{\text{free}}$) and
@@ -350,10 +351,14 @@ P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left(\eta_M\rho|\mathbf{v}|^2
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `fm.Elasticity.stiffness` | `StiffnessTensor` | `required` | $\mathrm{Pa}$ | Born SPD $\mathbf{C}_V^{\text{lab}} \succ 0$ | elastic stiffness tensor in Voigt order | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].stiffness` |
+| `fm.Elasticity.symmetry` | `str` | `required` | $1$ | `isotropic, cubic, hexagonal, trigonal_3m, tetragonal_4mmm, orthorhombic, or anisotropic` | crystal symmetry class selecting stiffness parameterization | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].stiffness.symmetry` |
+| `fm.Elasticity.C11` | `float \| None` | `None` | $\mathrm{Pa}$ | Born SPD with sibling elastic constants | longitudinal elastic stiffness constant $C_{11}$ | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].stiffness.c11_pa` |
+| `fm.Elasticity.C12` | `float \| None` | `None` | $\mathrm{Pa}$ | Born SPD with sibling elastic constants | off-diagonal elastic stiffness constant $C_{12}$ | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].stiffness.c12_pa` |
+| `fm.Elasticity.C44` | `float \| None` | `None` | $\mathrm{Pa}$ | finite $C_{44} > 0$ and Born SPD | shear elastic stiffness constant $C_{44}$ | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].stiffness.c44_pa` |
+| `fm.Elasticity.voigt_21` | `Sequence[float] \| None` | `None` | $\mathrm{Pa}$ | 21 finite entries forming Born SPD 6x6 matrix | full upper-triangle Voigt stiffness for `symmetry="anisotropic"` | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].stiffness.upper_triangle_pa` |
 | `fm.Elasticity.rho` | `float` | `required` | $\mathrm{kg\,m^{-3}}$ | finite $\rho > 0$ | mechanical mass density | FDM/FEM CPU/GPU (planned v2) | `elasticity_modules[].density_kg_m3` |
-| `fm.MagnetoelasticCoupling.B1` | `float` | `required` | $\mathrm{Pa}$ | finite real scalar | cubic normal magnetoelastic constant | FDM/FEM CPU/GPU | `magnetoelastic_modules[].law.b1` |
-| `fm.MagnetoelasticCoupling.B2` | `float` | `required` | $\mathrm{Pa}$ | finite real scalar | cubic shear magnetoelastic constant | FDM/FEM CPU/GPU | `magnetoelastic_modules[].law.b2` |
+| `fm.MagnetoelasticCoupling.B1` | `float \| None` | `None` | $\mathrm{Pa}$ | finite real scalar (or derived from lambda_100) | cubic normal magnetoelastic constant | FDM/FEM CPU/GPU | `magnetoelastic_modules[].law.b1` |
+| `fm.MagnetoelasticCoupling.B2` | `float \| None` | `None` | $\mathrm{Pa}$ | finite real scalar (or derived from lambda_111) | cubic shear magnetoelastic constant | FDM/FEM CPU/GPU | `magnetoelastic_modules[].law.b2` |
 | `fm.MagnetoelasticCoupling.include_rotation` | `bool` | `True` | $1$ | boolean | enable Melcher $\mathcal{O}(\omega^2)$ lattice-rotation coupling | FDM/FEM CPU/GPU (planned v2) | `magnetoelastic_modules[].include_lattice_rotation` |
 | `fm.MagnetoelasticCoupling.anisotropy_reference` | `str` | `"stress_free"` | $1$ | `"stress_free" or "clamped"` | reference state for cubic anisotropy $K_{c1}$ | FDM/FEM CPU/GPU (planned v2) | `magnetoelastic_modules[].anisotropy_reference` |
 
@@ -368,12 +373,12 @@ study.mode("strict")
 
 # %% Declare ferromagnetic film (Omega_FM) and non-magnetic substrate (Omega_NM)
 ggg = study.solid(
-    fm.Box(8.0e-6, 1.0e-6, 1.5e-6).translated(0.0, 0.0, -0.75e-6),
+    fm.Box(8.0e-6, 1.0e-6, 1.5e-6).translate((0.0, 0.0, -0.75e-6)),
     name="GGG_substrate",
     object_id="ggg-id",
 )
 yig = study.geometry(
-    fm.Box(6.0e-6, 1.0e-6, 100.0e-9).translated(0.0, 0.0, 50.0e-9),
+    fm.Box(6.0e-6, 1.0e-6, 100.0e-9).translate((0.0, 0.0, 50.0e-9)),
     name="YIG_film",
     object_id="yig-id",
 )

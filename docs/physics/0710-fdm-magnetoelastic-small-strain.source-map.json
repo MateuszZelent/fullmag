@@ -94,34 +94,44 @@
   "public_api": {
     "parameters": [
       {
-        "python": "fm.FdmMechanicsOptions.layout",
+        "python": "study.stages.add_run.mechanics",
         "type": "str",
-        "default": "\"virieux_split_anis\"",
+        "default": "\"none\"",
         "si_unit": "$1$",
-        "validation": "virieux_split_anis, plane_stress_2d, or lebedev",
-        "meaning": "staggered FDM mechanical grid layout",
+        "validation": "none, prescribed_strain, quasistatic, or elastodynamics",
+        "meaning": "mechanical execution mode for the FDM run stage",
         "backend_support": "FDM CPU/GPU (planned v2)",
-        "problem_ir": "fdm_plan.mechanics.mechanical_layout"
+        "problem_ir": "FdmPlanIR.elastodynamics.mode"
       },
       {
-        "python": "fm.FdmMechanicsOptions.time_scheme",
+        "python": "study.stages.add_run.mechanical_scheme",
         "type": "str",
         "default": "\"auto\"",
         "si_unit": "$1$",
-        "validation": "auto, velocity_verlet, imex_z_hevi, or hht_alpha",
-        "meaning": "FDM elastodynamics time integration scheme",
+        "validation": "auto, verlet, imex_z, or implicit_hht",
+        "meaning": "FDM elastodynamics time-integration scheme",
         "backend_support": "FDM CPU/GPU (planned v2)",
-        "problem_ir": "fdm_plan.mechanics.time_scheme"
+        "problem_ir": "FdmPlanIR.elastodynamics.mode"
       },
       {
-        "python": "fm.FdmMechanicsOptions.cfl_safety",
-        "type": "float",
-        "default": "0.90",
+        "python": "study.stages.add_run.mechanical_solver",
+        "type": "str",
+        "default": "\"auto\"",
         "si_unit": "$1$",
-        "validation": "0 < cfl_safety <= 0.95",
-        "meaning": "safety multiplier applied to Kelvin–Mandel CFL",
+        "validation": "auto, direct, or iterative",
+        "meaning": "requested mechanical linear solver policy for quasistatic/implicit FDM",
         "backend_support": "FDM CPU/GPU (planned v2)",
-        "problem_ir": "fdm_plan.mechanics.cfl_safety"
+        "problem_ir": "FdmPlanIR.elastodynamics.requested_linear_solver"
+      },
+      {
+        "python": "study.stages.add_relax.elastic_rtol",
+        "type": "float",
+        "default": "1e-10",
+        "si_unit": "$1$",
+        "validation": "finite elastic_rtol > 0",
+        "meaning": "relative residual tolerance for quasistatic mechanical equilibrium",
+        "backend_support": "FDM CPU/GPU (planned v2)",
+        "problem_ir": "studies[].relax.elastic_rtol"
       }
     ]
   }

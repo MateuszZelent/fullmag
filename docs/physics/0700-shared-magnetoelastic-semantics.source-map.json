@@ -173,14 +173,54 @@
   "public_api": {
     "parameters": [
       {
-        "python": "fm.Elasticity.stiffness",
-        "type": "StiffnessTensor",
+        "python": "fm.Elasticity.symmetry",
+        "type": "str",
         "default": "required",
-        "si_unit": "$\\mathrm{Pa}$",
-        "validation": "Born SPD $\\mathbf{C}_V^{\\text{lab}} \\succ 0$",
-        "meaning": "elastic stiffness tensor in Voigt order",
+        "si_unit": "$1$",
+        "validation": "isotropic, cubic, hexagonal, trigonal_3m, tetragonal_4mmm, orthorhombic, or anisotropic",
+        "meaning": "crystal symmetry class selecting stiffness parameterization",
         "backend_support": "FDM/FEM CPU/GPU (planned v2)",
-        "problem_ir": "elasticity_modules[].stiffness"
+        "problem_ir": "elasticity_modules[].stiffness.symmetry"
+      },
+      {
+        "python": "fm.Elasticity.C11",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Pa}$",
+        "validation": "Born SPD with sibling elastic constants",
+        "meaning": "longitudinal elastic stiffness constant $C_{11}$",
+        "backend_support": "FDM/FEM CPU/GPU (planned v2)",
+        "problem_ir": "elasticity_modules[].stiffness.c11_pa"
+      },
+      {
+        "python": "fm.Elasticity.C12",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Pa}$",
+        "validation": "Born SPD with sibling elastic constants",
+        "meaning": "off-diagonal elastic stiffness constant $C_{12}$",
+        "backend_support": "FDM/FEM CPU/GPU (planned v2)",
+        "problem_ir": "elasticity_modules[].stiffness.c12_pa"
+      },
+      {
+        "python": "fm.Elasticity.C44",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Pa}$",
+        "validation": "finite $C_{44} > 0$ and Born SPD",
+        "meaning": "shear elastic stiffness constant $C_{44}$",
+        "backend_support": "FDM/FEM CPU/GPU (planned v2)",
+        "problem_ir": "elasticity_modules[].stiffness.c44_pa"
+      },
+      {
+        "python": "fm.Elasticity.voigt_21",
+        "type": "Sequence[float] | None",
+        "default": "None",
+        "si_unit": "$\\mathrm{Pa}$",
+        "validation": "21 finite entries forming Born SPD 6x6 matrix",
+        "meaning": "full upper-triangle Voigt stiffness for `symmetry=\"anisotropic\"`",
+        "backend_support": "FDM/FEM CPU/GPU (planned v2)",
+        "problem_ir": "elasticity_modules[].stiffness.upper_triangle_pa"
       },
       {
         "python": "fm.Elasticity.rho",
@@ -194,20 +234,20 @@
       },
       {
         "python": "fm.MagnetoelasticCoupling.B1",
-        "type": "float",
-        "default": "required",
+        "type": "float | None",
+        "default": "None",
         "si_unit": "$\\mathrm{Pa}$",
-        "validation": "finite real scalar",
+        "validation": "finite real scalar (or derived from lambda_100)",
         "meaning": "cubic normal magnetoelastic constant",
         "backend_support": "FDM/FEM CPU/GPU",
         "problem_ir": "magnetoelastic_modules[].law.b1"
       },
       {
         "python": "fm.MagnetoelasticCoupling.B2",
-        "type": "float",
-        "default": "required",
+        "type": "float | None",
+        "default": "None",
         "si_unit": "$\\mathrm{Pa}$",
-        "validation": "finite real scalar",
+        "validation": "finite real scalar (or derived from lambda_111)",
         "meaning": "cubic shear magnetoelastic constant",
         "backend_support": "FDM/FEM CPU/GPU",
         "problem_ir": "magnetoelastic_modules[].law.b2"

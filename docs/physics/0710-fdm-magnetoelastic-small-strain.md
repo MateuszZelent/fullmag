@@ -226,9 +226,10 @@ unconditionally stable stiff $\mathcal{O}(\Delta t)$ convergence when $\Delta t\
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `fm.FdmMechanicsOptions.layout` | `str` | `"virieux_split_anis"` | $1$ | `virieux_split_anis, plane_stress_2d, or lebedev` | staggered FDM mechanical grid layout | FDM CPU/GPU (planned v2) | `fdm_plan.mechanics.mechanical_layout` |
-| `fm.FdmMechanicsOptions.time_scheme` | `str` | `"auto"` | $1$ | `auto, velocity_verlet, imex_z_hevi, or hht_alpha` | FDM elastodynamics time integration scheme | FDM CPU/GPU (planned v2) | `fdm_plan.mechanics.time_scheme` |
-| `fm.FdmMechanicsOptions.cfl_safety` | `float` | `0.90` | $1$ | `0 < cfl_safety <= 0.95` | safety multiplier applied to Kelvin–Mandel CFL | FDM CPU/GPU (planned v2) | `fdm_plan.mechanics.cfl_safety` |
+| `study.stages.add_run.mechanics` | `str` | `"none"` | $1$ | `none, prescribed_strain, quasistatic, or elastodynamics` | mechanical execution mode for the FDM run stage | FDM CPU/GPU (planned v2) | `FdmPlanIR.elastodynamics.mode` |
+| `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `auto, verlet, imex_z, or implicit_hht` | FDM elastodynamics time-integration scheme | FDM CPU/GPU (planned v2) | `FdmPlanIR.elastodynamics.mode` |
+| `study.stages.add_run.mechanical_solver` | `str` | `"auto"` | $1$ | `auto, direct, or iterative` | requested mechanical linear solver policy for quasistatic/implicit FDM | FDM CPU/GPU (planned v2) | `FdmPlanIR.elastodynamics.requested_linear_solver` |
+| `study.stages.add_relax.elastic_rtol` | `float` | `1e-10` | $1$ | `finite elastic_rtol > 0` | relative residual tolerance for quasistatic mechanical equilibrium | FDM CPU/GPU (planned v2) | `studies[].relax.elastic_rtol` |
 
 ```python
 # %% FDM thin-film bilayer with IMEX-z HEVI elastodynamics
@@ -238,11 +239,11 @@ study = fm.study("fdm_virieux_imex_z_contract")
 study.engine("fdm")
 study.device("cpu", precision="double")
 study.mode("strict")
-study.grid(cells=(64, 64, 8), cell_size=(10.0e-9, 10.0e-9, 1.0e-9))
+study.cell(10.0e-9, 10.0e-9, 1.0e-9)
 
 film = study.geometry(fm.Box(640.0e-9, 640.0e-9, 4.0e-9), name="YIG", object_id="yig-fdm")
 sub = study.solid(
-    fm.Box(640.0e-9, 640.0e-9, 4.0e-9).translated(0.0, 0.0, -4.0e-9),
+    fm.Box(640.0e-9, 640.0e-9, 4.0e-9).translate((0.0, 0.0, -4.0e-9)),
     name="GGG",
     object_id="ggg-fdm",
 )
@@ -256,8 +257,19 @@ film.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96
 sub.mechanical_bc.clamped(faces=("z-",))
 
 study.exchange()
-study.stages.add_relax(stage_id="relax_qs", mechanics="quasistatic", elastic_rtol=1.0e-10)
-study.stages.add_run(stage_id="run_hevi", until=2.0e-9, mechanics="elastodynamics")
+study.stages.add_relax(
+    stage_id="relax_qs",
+    mechanics="quasistatic",
+    elastic_rtol=1.0e-10,
+    mechanical_solver="auto",
+)
+study.stages.add_run(
+    stage_id="run_hevi",
+    until=2.0e-9,
+    mechanics="elastodynamics",
+    mechanical_scheme="imex_z",
+    mechanical_solver="auto",
+)
 ```
 
 ---
@@ -265,26 +277,33 @@ study.stages.add_run(stage_id="run_hevi", until=2.0e-9, mechanics="elastodynamic
 (fdm-mel-problem-ir)=
 ## 6. ProblemIR
 
-`ProblemIR` remains identical to `0700`; FDM lowering emits `FdmMechanicalPlanIR` (`docs/specs/problem-ir-magnetoelastic-v1.md`)
-carrying the mechanical sub-box offsets $(o_x, o_y, o_z)$, 3-state `domain_mask`, selected layout
-(`virieux_split_anis`, `plane_stress_2d`, or `lebedev`), stabilizer metadata $\min_c \theta_c$,
-viscoelastic `BDF2` boundary closure tolerances, and resolved time scheme (`velocity_verlet`,
-`imex_z_hevi`, or `hht_alpha`).
+`ProblemIR` remains identical to `0700`; FDM lowering populates `FdmPlanIR.elastodynamics` (and
+`FdmMultilayerPlanIR.elastodynamics`) with `FdmElastodynamicsPlanIR` (`docs/specs/problem-ir-magnetoelastic-v1.md`),
+carrying `mag_subgrid_offset`, `mech_grid`, `mech_cell_m`, resolved layout (`VirieuxSplitAnis`,
+`PlaneStress2D`, or `Lebedev4Grid`), resolved mode (`PrescribedStrain`, `Quasistatic`,
+`VerletSubcycled`, `ImexZHevi`, or `ImplicitHht`), requested vs. resolved linear solver
+(`DirectCudssMkl`, `SpectralZThomasPcg`, or `GeometricMg`), Bond-rotated `materials_voigt_lab`
+with per-cell stabilizer $\theta_c$, Kelvin–Mandel CFL bounds (`cfl_safety`, `dt_explicit_cfl_s`,
+`dt_imex_z_cfl_s`), and viscoelastic `BDF2` boundary closure tolerances.
 
 ---
 
 (fdm-mel-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
-- **Requested intent and resolved execution:** Requested layout (`auto` vs. explicit `virieux_split_anis` /
-  `lebedev`) and time scheme are preserved as requested intent while the resolved execution record
-  logs the chosen scheme, `min_theta_c`, Kelvin–Mandel CFL limits, and `fsal_reused` counters.
+- **Requested intent and resolved execution:** Requested `mechanical_scheme` (`auto`, `verlet`,
+  `imex_z`, `implicit_hht`) and `mechanical_solver` (`auto`, `direct`, `iterative`) are preserved
+  as requested intent while `FdmPlanIR.elastodynamics` and the execution receipt record the
+  resolved mode, layout, `resolved_linear_solver`, `min_theta_c`, Kelvin–Mandel CFL limits, and
+  `fsal_reused` counters.
 - **Validation errors:** Rejects non-periodic 3D Virieux axes with $N_\alpha^{\text{mech}} = 1$
-  unless `plane_stress_2d` applies, rejects non-positive `cfl_safety` or `cfl_safety > 0.95`, and
+  unless `PlaneStress2D` applies, rejects non-positive `elastic_rtol` or invalid `cfl_safety`, and
   fails closed if `K_gg` boundary iterations fail the a posteriori residual bound.
-- **Unsupported combinations:** Requesting bidirectional FDM on a lane not yet qualified, or
-  requesting collocated FDM for Modes 2–3, returns an explicit capability diagnostic without silent
-  fallback.
+- **Unsupported combinations:** Requesting FEM-only `mechanical_scheme` values
+  (`generalized_alpha`, `central_difference`) on FDM, requesting `SpectralZThomasPcg` on non-periodic
+  lateral boundaries or $\Omega_{\text{air}}$ voids, requesting bidirectional FDM on a lane not yet
+  qualified, or requesting collocated FDM for Modes 2–3 returns an explicit capability diagnostic
+  without silent fallback.
 
 ---
 

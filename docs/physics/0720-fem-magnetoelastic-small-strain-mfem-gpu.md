@@ -200,9 +200,10 @@ magnetic accuracy to 2nd order.
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `fm.FemMechanicsOptions.displacement_order` | `int` | `1` | $1$ | `1 or 2` | polynomial order $p_u$ of $\mathcal{U}_h$ | FEM CPU/GPU (planned v2) | `fem_plan.mechanics.displacement_order` |
-| `fm.FemMechanicsOptions.rho_inf` | `float` | `0.90` | $1$ | `0.0 <= rho_inf <= 1.0` | Generalized-$\alpha$ spectral radius at infinity | FEM CPU/GPU (planned v2) | `fem_plan.mechanics.rho_inf` |
-| `fm.FemMechanicsOptions.linear_solver` | `str` | `"auto"` | $1$ | `auto, direct, or krylov_amg` | mechanical linear solver policy | FEM CPU/GPU (planned v2) | `fem_plan.mechanics.linear_solver` |
+| `study.stages.add_run.mechanics` | `str` | `"none"` | $1$ | `none, prescribed_strain, quasistatic, or elastodynamics` | mechanical execution mode for the FEM run stage | FEM CPU/GPU (planned v2) | `studies[].run.mechanics` |
+| `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `auto, generalized_alpha, or central_difference` | FEM elastodynamics time-integration scheme | FEM CPU/GPU (planned v2) | `FemPlanIR.mechanical_plan.time_scheme` |
+| `study.stages.add_run.mechanical_solver` | `str` | `"auto"` | $1$ | `auto, direct, or iterative` | requested mechanical linear solver policy (`direct` = cuDSS/PARDISO, `iterative` = libCEED+Hypre BoomerAMG) | FEM CPU/GPU (planned v2) | `FemPlanIR.mechanical_plan.requested_linear_solver` |
+| `study.stages.add_relax.elastic_rtol` | `float` | `1e-10` | $1$ | `finite elastic_rtol > 0` | relative residual tolerance for quasistatic mechanical equilibrium | FEM CPU/GPU (planned v2) | `studies[].relax.elastic_rtol` |
 
 ```python
 # %% FEM multilayer prism mesh with Generalized-alpha and auto direct/AMG policy
@@ -213,8 +214,8 @@ study.engine("fem")
 study.device("gpu", precision="double")
 study.mode("strict")
 
-sub = study.solid(fm.Box(2.0e-6, 0.5e-6, 0.5e-6).translated(0.0, 0.0, -0.25e-6), name="GGG", object_id="ggg-fem")
-film = study.geometry(fm.Box(2.0e-6, 0.5e-6, 50.0e-9).translated(0.0, 0.0, 25.0e-9), name="YIG", object_id="yig-fem")
+sub = study.solid(fm.Box(2.0e-6, 0.5e-6, 0.5e-6).translate((0.0, 0.0, -0.25e-6)), name="GGG", object_id="ggg-fem")
+film = study.geometry(fm.Box(2.0e-6, 0.5e-6, 50.0e-9).translate((0.0, 0.0, 25.0e-9)), name="YIG", object_id="yig-fem")
 film.Ms = 140.0e3
 film.Aex = 3.7e-12
 film.alpha = 2.0e-4
@@ -226,8 +227,19 @@ sub.mechanical_bc.clamped(faces=("z-",))
 
 study.exchange()
 study.demag(realization="poisson_robin")
-study.stages.add_relax(stage_id="relax_fem", mechanics="quasistatic", elastic_rtol=1.0e-10)
-study.stages.add_run(stage_id="run_fem", until=2.0e-9, mechanics="elastodynamics")
+study.stages.add_relax(
+    stage_id="relax_fem",
+    mechanics="quasistatic",
+    elastic_rtol=1.0e-10,
+    mechanical_solver="auto",
+)
+study.stages.add_run(
+    stage_id="run_fem",
+    until=2.0e-9,
+    mechanics="elastodynamics",
+    mechanical_scheme="generalized_alpha",
+    mechanical_solver="auto",
+)
 ```
 
 ---
@@ -235,23 +247,27 @@ study.stages.add_run(stage_id="run_fem", until=2.0e-9, mechanics="elastodynamics
 (fem-mel-problem-ir)=
 ## 6. ProblemIR
 
-Lowers shared `ProblemIR` magnetoelastic modules into `FemMechanicalPlanIR`
-(`docs/specs/problem-ir-magnetoelastic-v1.md`), recording `displacement_order`, `prism6_mitc6_eas1`,
-split quadrature orders, `rho_inf`, `linear_solver`, multi-component RBM pinning metadata, and
-3-weight `ParMETIS` partitioning flags (`ncon = 3`).
+Lowers shared `ProblemIR` magnetoelastic modules into `FemPlanIR.mechanical_plan`
+(`FemMechanicalPlanIR`, `docs/specs/problem-ir-magnetoelastic-v1.md`), recording `mech_object_ids`,
+`exclude_air_elements: true`, `use_mitc6_ans_eas`, `use_b_bar_sri`, split quadrature orders,
+`time_scheme`, `requested_linear_solver`, `resolved_linear_solver`, `acoustic_drives`,
+`absorbing_boundaries`, multi-component RBM pinning metadata, and 3-weight `ParMETIS` partitioning
+flags (`ncon = 3`).
 
 ---
 
 (fem-mel-round-trip-and-failure-semantics)=
 ## 7. Round-trip and failure semantics
 
-- **Requested intent and resolved execution:** Explicit `linear_solver = "direct"` fails closed
+- **Requested intent and resolved execution:** Explicit `mechanical_solver = "direct"` fails closed
   when `cuDSS` VRAM preflight exceeds $B = \min(M_{\text{free}} - \max(512\,\text{MiB}, M_{\text{total}}/20), B_{\text{cap}})$,
-  whereas `linear_solver = "auto"` resolves either `cudss_direct` or `ceed_hypre_pcg_amg` and
-  records exact operator bits in `ExecutionReceipt` provenance.
-- **Validation errors:** Rejects `displacement_order` outside `{1, 2}`, `rho_inf` outside `[0, 1]`,
+  whereas `mechanical_solver = "auto"` resolves either `cudss_direct` or `ceed_hypre_pcg_amg` and
+  records `requested_linear_solver`, `resolved_linear_solver`, and exact operator bits in
+  `ExecutionReceipt` provenance.
+- **Validation errors:** Rejects non-positive `elastic_rtol`, `rho_inf` outside `[0, 1]`,
   `Tet4` with $\nu_{\text{eff}} \ge 0.48$, and `Tet10` with $\nu_{\text{eff}} \ge 0.499$ in `v2.0`.
-- **Unsupported combinations:** Requesting `FEM GPU` bidirectional mechanics before PR-5 runtime
+- **Unsupported combinations:** Requesting FDM-only `mechanical_scheme` values (`verlet`, `imex_z`,
+  `implicit_hht`) on FEM, requesting `FEM GPU` bidirectional mechanics before PR-5 runtime
   qualification, or requesting `v2.1` Taylor–Hood on `v2.0`, returns explicit capability errors
   without silent CPU fallback.
 
