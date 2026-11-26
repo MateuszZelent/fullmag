@@ -322,6 +322,32 @@ impl StudyIRV04 {
         }
     }
 
+    pub fn has_conflicting_mechanics(&self) -> bool {
+        match self {
+            Self::TimeEvolution {
+                dynamics,
+                mechanics: Some(study_mechanics),
+                ..
+            } => {
+                let DynamicsIR::Llg { mechanics, .. } = dynamics;
+                mechanics
+                    .as_ref()
+                    .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics)
+            }
+            Self::Relaxation {
+                dynamics: Some(dynamics),
+                mechanics: Some(study_mechanics),
+                ..
+            } => {
+                let DynamicsIR::Llg { mechanics, .. } = dynamics;
+                mechanics
+                    .as_ref()
+                    .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics)
+            }
+            _ => false,
+        }
+    }
+
     /// Builds a validation-only V03 projection after V04 boundary guards; never serialized.
     pub(crate) fn legacy_validation_view(&self) -> crate::StudyIR {
         match self {
@@ -512,6 +538,13 @@ impl StudyIRV04 {
                     "study.magnetostatic_bc is required for full_3d spectral studies".to_string(),
                 );
             }
+        }
+
+        if self.has_conflicting_mechanics() {
+            errors.push(
+                "study.mechanics conflicts with study.dynamics.mechanics; specify identical mechanics or omit one"
+                    .to_string(),
+            );
         }
 
         errors.extend(crate::validate_study_contracts(

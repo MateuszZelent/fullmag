@@ -6021,11 +6021,26 @@ pub(crate) fn plan_fem_eigen(
         spin_wave_bc,
         magnetostatic_bc,
         mode_tracking,
+        include_mechanics,
+        equilibrium_mechanics,
+        mechanical_damping_policy,
         ..
     } = &problem.study
     else {
         unreachable!("plan_fem_eigen is only called for StudyIR::Eigenmodes");
     };
+
+    if *include_mechanics
+        || equilibrium_mechanics.is_some()
+        || mechanical_damping_policy.is_some()
+    {
+        return Err(PlanError {
+            reasons: vec![
+                "FEM coupled magnetoelastic eigenmodes (include_mechanics / equilibrium_mechanics / mechanical_damping_policy) are not yet supported by the FEM eigen planner"
+                    .to_string(),
+            ],
+        });
+    }
 
     if bias_field_sweep.is_some() {
         let mut reasons = Vec::new();
@@ -6953,13 +6968,25 @@ pub(crate) fn plan_fem_frequency_response(
         frequencies_hz,
         solver_policy,
         sampling,
-        include_mechanics: _,
-        equilibrium_mechanics: _,
-        mechanical_damping_policy: _,
+        include_mechanics,
+        equilibrium_mechanics,
+        mechanical_damping_policy,
     } = &problem.study
     else {
         unreachable!("plan_fem_frequency_response is only called for StudyIR::FrequencyResponse");
     };
+
+    if *include_mechanics
+        || equilibrium_mechanics.is_some()
+        || mechanical_damping_policy.is_some()
+    {
+        return Err(PlanError {
+            reasons: vec![
+                "FEM coupled magnetoelastic frequency response (include_mechanics / equilibrium_mechanics / mechanical_damping_policy) are not yet supported by the FEM frequency-response planner"
+                    .to_string(),
+            ],
+        });
+    }
 
     let mut errors = Vec::new();
     validate_frequency_response_outputs(&sampling.outputs, &mut errors);

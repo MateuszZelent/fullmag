@@ -1009,16 +1009,23 @@ fn migrate_v0_3_problem_ir_to_v0_4_in_place(value: &mut Value) -> Result<(), Str
         "magnetoelastic_modules",
         "acoustic_drives",
     ] {
-        if let Some(entries) = root.get_mut(key).and_then(Value::as_array_mut) {
+        if let Some(entries_value) = root.get_mut(key) {
+            let entries = entries_value
+                .as_array_mut()
+                .ok_or_else(|| format!("/{key}: expected an array"))?;
             for (index, entry) in entries.iter_mut().enumerate() {
                 let entry = entry
                     .as_object_mut()
                     .ok_or_else(|| format!("/{key}/{index}: expected an object"))?;
-                if let Some(legacy_owner) = entry.get("object_id").and_then(Value::as_str) {
-                    if let Some(object_id) = object_id_by_legacy_name.get(legacy_owner) {
-                        entry.insert("object_id".to_string(), Value::String(object_id.clone()));
-                    }
-                }
+                let owner_pointer = format!("/{key}/{index}/object_id");
+                let legacy_owner = required_string(
+                    entry.get("object_id").unwrap_or(&Value::Null),
+                    &owner_pointer,
+                )?;
+                let object_id = object_id_by_legacy_name.get(&legacy_owner).ok_or_else(|| {
+                    format!("{owner_pointer}: unresolved legacy object '{legacy_owner}'")
+                })?;
+                entry.insert("object_id".to_string(), Value::String(object_id.clone()));
             }
         }
     }

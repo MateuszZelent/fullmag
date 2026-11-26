@@ -238,6 +238,105 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
         self.assertIn("`layout`", spec)
         self.assertNotIn("FdmMechanicalPlanIR", spec)
 
+    def test_f_fem_planners_fail_closed_on_coupled_mechanics(self) -> None:
+        fem_rs = read_text("crates/fullmag-plan/src/fem.rs")
+
+        # plan_fem_frequency_response must bind (not wildcard-ignore) and reject coupled mechanics
+        freq_fn = fem_rs.split("pub(crate) fn plan_fem_frequency_response")[1]
+        self.assertNotIn("include_mechanics: _", freq_fn)
+        self.assertNotIn("equilibrium_mechanics: _", freq_fn)
+        self.assertNotIn("mechanical_damping_policy: _", freq_fn)
+        self.assertRegex(
+            freq_fn,
+            r"\*include_mechanics\s*\|\|\s*equilibrium_mechanics\.is_some\(\)\s*\|\|\s*mechanical_damping_policy\.is_some\(\)",
+        )
+
+        # plan_fem_eigen must likewise bind and reject coupled mechanics
+        eigen_fn = fem_rs.split("pub(crate) fn plan_fem_eigen")[1].split(
+            "pub(crate) fn plan_fem_frequency_response"
+        )[0]
+        self.assertIn("include_mechanics,", eigen_fn)
+        self.assertIn("equilibrium_mechanics,", eigen_fn)
+        self.assertIn("mechanical_damping_policy,", eigen_fn)
+        self.assertRegex(
+            eigen_fn,
+            r"\*include_mechanics\s*\|\|\s*equilibrium_mechanics\.is_some\(\)\s*\|\|\s*mechanical_damping_policy\.is_some\(\)",
+        )
+
+    def test_g_v03_to_v04_migration_fails_closed_on_v2_mechanics_owners(self) -> None:
+        phys_rs = read_text("crates/fullmag-ir/src/physics_object.rs")
+        section = phys_rs.split('"elasticity_modules",')[1].split('root.remove("magnets")')[0]
+        self.assertIn(".as_array_mut()", section)
+        self.assertIn("expected an array", section)
+        self.assertIn("required_string(", section)
+        self.assertIn("unresolved legacy object", section)
+
+    def test_h_resolve_field_scope_hoists_mechanical_domain_guard_before_early_returns(self) -> None:
+        fields_rs = read_text("crates/fullmag-api/src/router_v2/handlers/data/fields.rs")
+        fn_body = fields_rs.split("fn resolve_field_scope(")[1].split("fn resolve_fdm_field_scope_from_carrier(")[0]
+        guard_pos = fn_body.find("QuantityDomain::MechanicalDomain")
+        first_return_pos = fn_body.find("return Ok(")
+        self.assertGreater(guard_pos, 0, "resolve_field_scope must check QuantityDomain::MechanicalDomain")
+        self.assertGreater(first_return_pos, guard_pos, "MechanicalDomain guard must precede all early returns in resolve_field_scope")
+        self.assertEqual(
+            fn_body.count("mechanical_domain_not_yet_materialized"),
+            1,
+            "resolve_field_scope must hoist one MechanicalDomain guard instead of duplicating match blocks",
+        )
+
+    def test_i_v2_mechanics_validation_shared_across_ir_v03_v04_and_authoring(self) -> None:
+        ir_val = read_text("crates/fullmag-ir/src/validation.rs")
+        ir_lib = read_text("crates/fullmag-ir/src/lib.rs")
+        study_rs = read_text("crates/fullmag-ir/src/study.rs")
+        study_v04_rs = read_text("crates/fullmag-ir/src/study_v04.rs")
+        auth_val = read_text("crates/fullmag-authoring/src/validation.rs")
+
+        # Shared canonical helper exported from fullmag-ir and called in v0.3, v0.4, and authoring
+        self.assertIn("pub fn validate_v2_mechanics_components<'a>(", ir_val)
+        self.assertIn("validate_v2_mechanics_components", ir_lib)
+        self.assertIn("validate_v2_mechanics_components(", auth_val)
+        self.assertNotIn("1e-9", auth_val.split("fn validate_scene_mechanics")[1].split("fn validate_dmi_scope_exclusivity")[0])
+
+        # Exact 1e-12 SO(3) tolerance in shared validation
+        v2_val_section = ir_val.split("const VOIGT21_DIAGONAL_INDICES")[1].split("pub(crate) fn validate_unique_names")[0]
+        self.assertIn("const SO3_TOLERANCE: f64 = 1e-12;", v2_val_section)
+        self.assertNotIn("1e-9", v2_val_section)
+
+        # Physical checks: stiffness positivity/Born, Kelvin-Voigt diagonal indices, absorbing boundary,
+        # duplicate object_id, mechanical_bcs (incl. AdeCfsPml), acoustic_drives + envelope, equilibrium state
+        for token in (
+            "3.0 * lambda_pa + 2.0 * mu_pa",
+            "c11_pa + 2.0 * c12_pa",
+            "[0, 6, 11, 15, 18, 20]",
+            "validate_absorbing_boundary_config",
+            "AdeCfsPml",
+            "target_reflection",
+            "metallization_ratio",
+            "finger_pairs",
+            "absorption_depth_m",
+            "validate_time_envelope",
+            "u0_tensor_id",
+            "elastic_residual_norm",
+            "duplicate elasticity module",
+            "duplicate magnetoelastic module",
+        ):
+            self.assertIn(token, ir_val, f"fullmag-ir/src/validation.rs missing {token}")
+
+        # ProblemIRV04::validate (validate_physics_object_problem) calls validate_v2_mechanics_components
+        v04_fn = ir_val.split("pub(crate) fn validate_physics_object_problem(")[1].split("fn validate_object_region_reference(")[0]
+        self.assertIn("validate_v2_mechanics_components(", v04_fn)
+        self.assertIn("validate_study_mechanics_contract(", v04_fn)
+
+        # Conflicting StudyIR.mechanics vs DynamicsIR::Llg.mechanics rejected (no silent shadowing)
+        self.assertIn("pub fn has_conflicting_mechanics(", study_rs)
+        self.assertIn("pub fn has_conflicting_mechanics(", study_v04_rs)
+        self.assertIn("conflicts with study.dynamics.mechanics", ir_val)
+        self.assertIn("conflicts with study.dynamics.mechanics", study_v04_rs)
+        self.assertIn(
+            "llg.mechanics requires a Magnetoelastic energy term or elasticity_modules / magnetoelastic_modules",
+            ir_val,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

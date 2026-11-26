@@ -1962,6 +1962,32 @@ impl StudyIR {
             | StudyIR::Hysteresis { .. } => None,
         }
     }
+
+    pub fn has_conflicting_mechanics(&self) -> bool {
+        match self {
+            StudyIR::TimeEvolution {
+                dynamics,
+                mechanics: Some(study_mechanics),
+                ..
+            } => {
+                let DynamicsIR::Llg { mechanics, .. } = dynamics;
+                mechanics
+                    .as_ref()
+                    .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics)
+            }
+            StudyIR::Relaxation {
+                dynamics: Some(dynamics),
+                mechanics: Some(study_mechanics),
+                ..
+            } => {
+                let DynamicsIR::Llg { mechanics, .. } = dynamics;
+                mechanics
+                    .as_ref()
+                    .is_some_and(|llg_mechanics| llg_mechanics != study_mechanics)
+            }
+            _ => false,
+        }
+    }
 }
 
 pub(crate) fn study_flag_is_false(value: &bool) -> bool {

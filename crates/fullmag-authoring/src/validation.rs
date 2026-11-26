@@ -504,230 +504,38 @@ fn validate_scene_mechanics(
     scene: &SceneDocument,
     object_ids: &BTreeSet<String>,
 ) -> Result<(), SceneDocumentValidationError> {
-    let mut elasticity_ids = BTreeSet::new();
-    for (index, module) in scene.elasticity_modules.iter().enumerate() {
-        if module.id.trim().is_empty() || !elasticity_ids.insert(module.id.as_str()) {
-            return Err(SceneDocumentValidationError::new(format!(
-                "elasticity_modules[{index}].id must be non-empty and unique"
-            )));
-        }
-        if !object_ids.contains(&module.object_id) {
-            return Err(SceneDocumentValidationError::new(format!(
-                "elasticity_modules[{index}] references missing object '{}'",
-                module.object_id
-            )));
-        }
-        if !module.density_kg_m3.is_finite() || module.density_kg_m3 <= 0.0 {
-            return Err(SceneDocumentValidationError::new(format!(
-                "elasticity_modules[{index}].density_kg_m3 must be finite and > 0"
-            )));
-        }
-        let stiffness_finite = match &module.stiffness {
-            fullmag_ir::StiffnessTensorIR::Isotropic { lambda_pa, mu_pa } => {
-                lambda_pa.is_finite() && mu_pa.is_finite()
-            }
-            fullmag_ir::StiffnessTensorIR::Cubic {
-                c11_pa,
-                c12_pa,
-                c44_pa,
-            } => c11_pa.is_finite() && c12_pa.is_finite() && c44_pa.is_finite(),
-            fullmag_ir::StiffnessTensorIR::Hexagonal {
-                c11_pa,
-                c12_pa,
-                c13_pa,
-                c33_pa,
-                c44_pa,
-            } => [c11_pa, c12_pa, c13_pa, c33_pa, c44_pa]
+    let known_object_ids: BTreeSet<&str> = object_ids.iter().map(String::as_str).collect();
+    let ferromagnet_object_ids: BTreeSet<&str> = scene
+        .objects
+        .iter()
+        .filter(|object| object.role == "magnet")
+        .map(|object| object.id.as_str())
+        .collect();
+    let object_region_ids: BTreeSet<(&str, &str)> = scene
+        .objects
+        .iter()
+        .flat_map(|object| {
+            object
+                .regions
                 .iter()
-                .all(|v| v.is_finite()),
-            fullmag_ir::StiffnessTensorIR::Trigonal3m {
-                c11_pa,
-                c12_pa,
-                c13_pa,
-                c14_pa,
-                c33_pa,
-                c44_pa,
-            } => [c11_pa, c12_pa, c13_pa, c14_pa, c33_pa, c44_pa]
-                .iter()
-                .all(|v| v.is_finite()),
-            fullmag_ir::StiffnessTensorIR::Tetragonal4mmm {
-                c11_pa,
-                c12_pa,
-                c13_pa,
-                c33_pa,
-                c44_pa,
-                c66_pa,
-            } => [c11_pa, c12_pa, c13_pa, c33_pa, c44_pa, c66_pa]
-                .iter()
-                .all(|v| v.is_finite()),
-            fullmag_ir::StiffnessTensorIR::Orthorhombic {
-                c11_pa,
-                c12_pa,
-                c13_pa,
-                c22_pa,
-                c23_pa,
-                c33_pa,
-                c44_pa,
-                c55_pa,
-                c66_pa,
-            } => [
-                c11_pa, c12_pa, c13_pa, c22_pa, c23_pa, c33_pa, c44_pa, c55_pa, c66_pa,
-            ]
-            .iter()
-            .all(|v| v.is_finite()),
-            fullmag_ir::StiffnessTensorIR::AnisotropicVoigt21 { upper_triangle_pa } => {
-                upper_triangle_pa.iter().all(|v| v.is_finite())
-            }
-        };
-        if !stiffness_finite {
-            return Err(SceneDocumentValidationError::new(format!(
-                "elasticity_modules[{index}].stiffness must contain finite values"
-            )));
-        }
-        if let Some(rot) = module.crystal_rotation_so3 {
-            if rot.iter().flatten().any(|v| !v.is_finite()) {
-                return Err(SceneDocumentValidationError::new(format!(
-                    "elasticity_modules[{index}].crystal_rotation_so3 must be finite"
-                )));
-            }
-            for i in 0..3 {
-                for j in 0..3 {
-                    let dot = rot[0][i] * rot[0][j] + rot[1][i] * rot[1][j] + rot[2][i] * rot[2][j];
-                    let expected = if i == j { 1.0 } else { 0.0 };
-                    if (dot - expected).abs() > 1e-9 {
-                        return Err(SceneDocumentValidationError::new(format!(
-                            "elasticity_modules[{index}].crystal_rotation_so3 must be orthonormal"
-                        )));
-                    }
-                }
-            }
-            let det = rot[0][0] * (rot[1][1] * rot[2][2] - rot[1][2] * rot[2][1])
-                - rot[0][1] * (rot[1][0] * rot[2][2] - rot[1][2] * rot[2][0])
-                + rot[0][2] * (rot[1][0] * rot[2][1] - rot[1][1] * rot[2][0]);
-            if (det - 1.0).abs() > 1e-9 {
-                return Err(SceneDocumentValidationError::new(format!(
-                    "elasticity_modules[{index}].crystal_rotation_so3 must have det(R) == +1"
-                )));
-            }
-        }
-        match &module.damping {
-            fullmag_ir::MechanicalDampingIR::None => {}
-            fullmag_ir::MechanicalDampingIR::MassProportional { eta_m_per_s } => {
-                if !eta_m_per_s.is_finite() || *eta_m_per_s < 0.0 {
-                    return Err(SceneDocumentValidationError::new(format!(
-                        "elasticity_modules[{index}].damping.eta_m_per_s must be finite and >= 0"
-                    )));
-                }
-            }
-            fullmag_ir::MechanicalDampingIR::KelvinVoigt {
-                viscosity_voigt_pa_s,
-            } => {
-                if viscosity_voigt_pa_s.iter().any(|v| !v.is_finite()) {
-                    return Err(SceneDocumentValidationError::new(format!(
-                        "elasticity_modules[{index}].damping.viscosity_voigt_pa_s must be finite"
-                    )));
-                }
-            }
-            fullmag_ir::MechanicalDampingIR::Rayleigh {
-                alpha_r_per_s,
-                beta_r_s,
-            } => {
-                if !alpha_r_per_s.is_finite()
-                    || *alpha_r_per_s < 0.0
-                    || !beta_r_s.is_finite()
-                    || *beta_r_s < 0.0
-                {
-                    return Err(SceneDocumentValidationError::new(format!(
-                        "elasticity_modules[{index}].damping rayleigh coefficients must be finite and >= 0"
-                    )));
-                }
-            }
-            fullmag_ir::MechanicalDampingIR::Combined {
-                eta_m_per_s,
-                viscosity_voigt_pa_s,
-            } => {
-                if !eta_m_per_s.is_finite()
-                    || *eta_m_per_s < 0.0
-                    || viscosity_voigt_pa_s.iter().any(|v| !v.is_finite())
-                {
-                    return Err(SceneDocumentValidationError::new(format!(
-                        "elasticity_modules[{index}].damping combined parameters must be finite with eta_m_per_s >= 0"
-                    )));
-                }
-            }
-        }
+                .map(move |region| (object.id.as_str(), region.region_id.as_str()))
+        })
+        .collect();
+    let mut errors = Vec::new();
+    fullmag_ir::validate_v2_mechanics_components(
+        &scene.elasticity_modules,
+        &scene.magnetoelastic_modules,
+        &scene.acoustic_drives,
+        &scene.mechanical_bcs,
+        None,
+        &known_object_ids,
+        &ferromagnet_object_ids,
+        &object_region_ids,
+        &mut errors,
+    );
+    if !errors.is_empty() {
+        return Err(SceneDocumentValidationError::new(errors.join("\n")));
     }
-
-    let mut mel_ids = BTreeSet::new();
-    for (index, module) in scene.magnetoelastic_modules.iter().enumerate() {
-        if module.id.trim().is_empty() || !mel_ids.insert(module.id.as_str()) {
-            return Err(SceneDocumentValidationError::new(format!(
-                "magnetoelastic_modules[{index}].id must be non-empty and unique"
-            )));
-        }
-        let Some(object) = scene
-            .objects
-            .iter()
-            .find(|candidate| candidate.id == module.object_id)
-        else {
-            return Err(SceneDocumentValidationError::new(format!(
-                "magnetoelastic_modules[{index}] references missing object '{}'",
-                module.object_id
-            )));
-        };
-        if object.role != "magnet" {
-            return Err(SceneDocumentValidationError::new(format!(
-                "magnetoelastic_modules[{index}] targets non-magnetic object '{}' (role '{}'); magnetoelastic coupling requires a ferromagnet",
-                module.object_id, object.role
-            )));
-        }
-        match &module.law {
-            fullmag_ir::MagnetostrictionLawIR::Cubic { b1, b2, .. } => {
-                if !b1.is_finite() || !b2.is_finite() {
-                    return Err(SceneDocumentValidationError::new(format!(
-                        "magnetoelastic_modules[{index}].law cubic constants must be finite"
-                    )));
-                }
-            }
-            fullmag_ir::MagnetostrictionLawIR::Isotropic { lambda_s, .. } => {
-                if !lambda_s.is_finite() {
-                    return Err(SceneDocumentValidationError::new(format!(
-                        "magnetoelastic_modules[{index}].law.lambda_s must be finite"
-                    )));
-                }
-            }
-            fullmag_ir::MagnetostrictionLawIR::Hexagonal {
-                b1_pa,
-                b2_pa,
-                b3_pa,
-                b4_pa,
-                ..
-            } => {
-                if ![b1_pa, b2_pa, b3_pa, b4_pa].iter().all(|v| v.is_finite()) {
-                    return Err(SceneDocumentValidationError::new(format!(
-                        "magnetoelastic_modules[{index}].law hexagonal constants must be finite"
-                    )));
-                }
-            }
-        }
-    }
-
-    let mut drive_ids = BTreeSet::new();
-    for (index, drive) in scene.acoustic_drives.iter().enumerate() {
-        let drive_id = drive.drive_id();
-        let object_id = drive.object_id();
-        if drive_id.trim().is_empty() || !drive_ids.insert(drive_id) {
-            return Err(SceneDocumentValidationError::new(format!(
-                "acoustic_drives[{index}].drive_id must be non-empty and unique"
-            )));
-        }
-        if !object_ids.contains(object_id) {
-            return Err(SceneDocumentValidationError::new(format!(
-                "acoustic_drives[{index}] references missing object '{object_id}'"
-            )));
-        }
-    }
-
     Ok(())
 }
 

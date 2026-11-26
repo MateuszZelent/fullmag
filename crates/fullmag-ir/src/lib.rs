@@ -109,6 +109,7 @@ pub use waveguide_frame::{
     WAVEGUIDE_GEOMETRY_TOLERANCE,
 };
 use validation::*;
+pub use validation::validate_v2_mechanics_components;
 
 pub const IR_VERSION: &str = "0.3.0";
 pub const CURRENT_IR_VERSION: &str = IR_VERSION;
