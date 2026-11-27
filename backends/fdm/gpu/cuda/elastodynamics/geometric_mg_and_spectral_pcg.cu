@@ -114,9 +114,9 @@ __global__ void gmg_diag_scale_kernel(
 
 __global__ void gmg_residual_sub_kernel(
     const double *__restrict__ r,
-    const double *__restrict__ az,
+    const double *az,
     uint32_t n,
-    double *__restrict__ out_res)
+    double *out_res)
 {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out_res[i] = r[i] - az[i];
@@ -196,10 +196,10 @@ __global__ void gmg_scale_sqrt_dinv_kernel(
 }
 
 __global__ void gmg_scale_vec_kernel(
-    const double *__restrict__ in_v,
+    const double *in_v,
     double scale,
     uint32_t n,
-    double *__restrict__ out_v)
+    double *out_v)
 {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out_v[i] = scale * in_v[i];
@@ -1000,9 +1000,14 @@ bool elasto_gmg_init(Context &ctx) {
     gmg.n_dof = ws->n_dof;
 
     const std::vector<double> h_diag = compute_exact_stiffness_diagonal(*ws);
+    double fine_max_diag = 0.0;
+    for (uint32_t d = 0; d < ws->n_dof; ++d) {
+        fine_max_diag = std::max(fine_max_diag, h_diag[d]);
+    }
+    const double diag_cutoff = std::max(1.0e-30, 1.0e-10 * fine_max_diag);
     std::vector<double> h_diag_inv(ws->n_dof, 0.0);
     for (uint32_t d = 0; d < ws->n_dof; ++d) {
-        h_diag_inv[d] = (h_diag[d] > 1.0e-30) ? (1.0 / h_diag[d]) : 0.0;
+        h_diag_inv[d] = (h_diag[d] > diag_cutoff) ? (1.0 / h_diag[d]) : 0.0;
     }
 
     auto alloc_f64 = [&](double *&p, size_t cnt, const char *lbl) -> bool {
@@ -1067,6 +1072,27 @@ bool elasto_gmg_init(Context &ctx) {
         cudaMemset(gmg.d_p, 0, ws->n_dof * sizeof(double));
         cudaMemset(gmg.d_ap, 0, ws->n_dof * sizeof(double));
         cudaMemset(gmg.d_z, 0, ws->n_dof * sizeof(double));
+        auto zero_f64 = [](double *ptr, uint64_t cnt) {
+            if (ptr != nullptr && cnt > 0u) cudaMemset(ptr, 0, static_cast<size_t>(cnt) * sizeof(double));
+        };
+        zero_f64(ws->u_matvec_scratch.x, ws->padded_fx_count);
+        zero_f64(ws->u_matvec_scratch.y, ws->padded_fy_count);
+        zero_f64(ws->u_matvec_scratch.z, ws->padded_fz_count);
+        zero_f64(ws->d_bdy_ghost_gamma_scratch, ws->n_ghost);
+        zero_f64(ws->d_cell_eps_voigt, 6u * ws->n_cells);
+        zero_f64(ws->d_cell_omega, 3u * ws->n_cells);
+        zero_f64(ws->d_cell_sigma_norm, 3u * ws->n_cells);
+        zero_f64(ws->d_cell_anis_shear, 3u * ws->n_cells);
+        zero_f64(ws->d_cell_mel_rot, 3u * ws->n_cells);
+        for (int fam = 0; fam < 3; ++fam) {
+            zero_f64(ws->d_edge_eps[fam], ws->n_edges[fam]);
+            zero_f64(ws->d_edge_omega[fam], ws->n_edges[fam]);
+            zero_f64(ws->d_edge_sigma_sym[fam], ws->n_edges[fam]);
+            zero_f64(ws->d_edge_sigma_rot[fam], ws->n_edges[fam]);
+        }
+        zero_f64(ws->d_fx, ws->n_fx);
+        zero_f64(ws->d_fy, ws->n_fy);
+        zero_f64(ws->d_fz, ws->n_fz);
         gmg.omega_fine = std::min(0.67, 1.0 / (1.25 * std::max(lambda_fine, 1.0)));
     }
 
@@ -1158,28 +1184,47 @@ bool elasto_gmg_init(Context &ctx) {
             }
         }
 
-        /* Convert coarse operator to compact host CSR & extract diagonal */
+        /* Filter collapsed free/RBM coarse aggregates whose diagonal is <= 1e-10 * fine_max_diag
+         * (FP64 cancellation noise on rigid-body modes), removing BOTH their rows AND incident
+         * columns symmetrically so A_l remains strictly symmetric PSD and gersh_ub stays clean! */
+        std::vector<uint8_t> active_coarse(n_coarse, 0u);
+        std::vector<double> h_cdiag_inv(n_coarse, 0.0);
+        uint32_t active_count = 0u;
+        for (uint32_t r = 0; r < n_coarse; ++r) {
+            auto it = cur_rows[r].find(r);
+            const double dval = (it != cur_rows[r].end()) ? it->second : 0.0;
+            if (dval > diag_cutoff) {
+                active_coarse[r] = 1u;
+                h_cdiag_inv[r] = 1.0 / dval;
+                active_count++;
+            }
+        }
+        if (active_count == 0u) break;
+
+        /* Convert filtered coarse operator to compact host CSR */
         std::vector<int32_t> h_row_ptr(n_coarse + 1u, 0);
         std::vector<int32_t> h_col_idx;
         std::vector<double> h_vals;
-        std::vector<double> h_cdiag_inv(n_coarse, 0.0);
-        bool any_positive_diag = false;
         for (uint32_t r = 0; r < n_coarse; ++r) {
             h_row_ptr[r] = static_cast<int32_t>(h_col_idx.size());
-            double dval = 0.0;
-            for (const auto &kv : cur_rows[r]) {
-                if (std::fabs(kv.second) <= 0.0) continue;
-                h_col_idx.push_back(static_cast<int32_t>(kv.first));
-                h_vals.push_back(kv.second);
-                if (kv.first == r) dval = kv.second;
+            if (!active_coarse[r]) {
+                cur_rows[r].clear();
+                continue;
             }
-            if (dval > 1.0e-30) {
-                h_cdiag_inv[r] = 1.0 / dval;
-                any_positive_diag = true;
+            for (auto it = cur_rows[r].begin(); it != cur_rows[r].end(); ) {
+                const uint32_t c = it->first;
+                const double val = it->second;
+                if (!active_coarse[c] || std::fabs(val) <= 0.0) {
+                    it = cur_rows[r].erase(it);
+                } else {
+                    h_col_idx.push_back(static_cast<int32_t>(c));
+                    h_vals.push_back(val);
+                    ++it;
+                }
             }
         }
         h_row_ptr[n_coarse] = static_cast<int32_t>(h_col_idx.size());
-        if (!any_positive_diag || h_col_idx.empty()) break;
+        if (h_col_idx.empty()) break;
 
         const auto [pow_est, gersh_ub] = estimate_csr_lambda_max(n_coarse, h_row_ptr, h_col_idx, h_vals, h_cdiag_inv);
         const double omega_lvl = std::min(

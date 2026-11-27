@@ -745,6 +745,46 @@ def _build_high_ar_high_nu_void_gmg_relax_ir(*, device: str) -> dict[str, Any]:
     return ir
 
 
+def _build_free_unclamped_8x8x4_void_gmg_relax_ir(*, device: str) -> dict[str, Any]:
+    """Stress test for GMG Galerkin RBM aggregate filtering: completely unclamped (6 RBMs)
+    8x8x4 non-box cylinder with Omega_air void where coarsening collapses the free z-axis
+    while parent_n > 12."""
+    fm.reset()
+    s = fm.study(f"t8_gmg_free_8x8x4_void_{device}")
+    s.engine("fdm")
+    s.device(device, precision="double")
+    s.mode("strict")
+    s.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    disk = s.geometry(fm.Cylinder(radius=40.0e-9, height=40.0e-9), name="disk", object_id="disk-free-id")
+    disk.Ms = 8.0e5
+    disk.Aex = 1.3e-11
+    disk.alpha = 0.5
+    disk.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    disk.elasticity = fm.Elasticity(
+        symmetry="cubic", C11=240.0e9, C12=100.0e9, C44=70.0e9, rho=8000.0
+    )
+    disk.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=-4.2e6, B2=0.0, include_rotation=False, anisotropy_reference="clamped"
+    )
+    # Intentionally NO mechanical_bc -> completely free-standing body with 6 RBMs!
+    s.exchange()
+    s.disable_demag()
+    s.stages.add_relax(
+        algorithm="projected_gradient_bb",
+        mechanics="quasistatic",
+        mechanical_solver="iterative",
+        elastic_rtol=1.0e-12,
+        tolT=5.0e-10,
+        max_steps=100,
+    )
+    ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+    ir["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": "m", "every_seconds": 1.0e-12},
+        {"kind": "field", "name": "eps", "every_seconds": 1.0e-12},
+    ]
+    return ir
+
+
 def _build_pbc_spectral_pcg_relax_ir(*, device: str) -> dict[str, Any]:
     fm.reset()
     s = fm.study(f"t8_spectral_pcg_{device}")
@@ -848,6 +888,20 @@ def test_group3_quasistatic_solvers_vram_oom_and_fp32() -> None:
         f"GeometricMG high-AR(10)/high-nu(0.42) CPU<->GPU rel diff={gmg_hi_diff:.3e} >= 1e-10"
     )
 
+    ir_gmg_free_cpu = _build_free_unclamped_8x8x4_void_gmg_relax_ir(device="cpu")
+    ir_gmg_free_gpu = _build_free_unclamped_8x8x4_void_gmg_relax_ir(device="gpu")
+    _, out_gmg_free_cpu = expect_run_ok("gmg_free_8x8x4_cpu", ir_gmg_free_cpu, until=1.0e-11)
+    _, out_gmg_free_gpu = expect_run_ok("gmg_free_8x8x4_gpu", ir_gmg_free_gpu, until=1.0e-11)
+    assert_strict_gpu_residency(
+        "gmg_free_8x8x4_gpu", out_gmg_free_gpu, required_bit=BIT_MECH_ITERATIVE
+    )
+    eps_gmg_free_cpu = field_array(load_latest_field(out_gmg_free_cpu, "eps"))
+    eps_gmg_free_gpu = field_array(load_latest_field(out_gmg_free_gpu, "eps"))
+    gmg_free_diff = rel_l2_diff(eps_gmg_free_gpu, eps_gmg_free_cpu)
+    assert gmg_free_diff < 1.0e-10, (
+        f"GeometricMG free-standing 8x8x4 void (6 RBMs) CPU<->GPU rel diff={gmg_free_diff:.3e} >= 1e-10"
+    )
+
     # 3D: SpectralZThomasPCG (PBC without Omega_air void)
     ir_spec_cpu = _build_pbc_spectral_pcg_relax_ir(device="cpu")
     ir_spec_gpu = _build_pbc_spectral_pcg_relax_ir(device="gpu")
@@ -898,7 +952,7 @@ def test_group3_quasistatic_solvers_vram_oom_and_fp32() -> None:
 
     print(
         f"  [PASS] Group 3: cuDSS cube & multilayer diff={ml_diff:.2e}, "
-        f"GMG diff={gmg_diff:.2e} (AR10/nu0.42 diff={gmg_hi_diff:.2e}), "
+        f"GMG diff={gmg_diff:.2e} (AR10/nu0.42={gmg_hi_diff:.2e}, free8x8x4={gmg_free_diff:.2e}), "
         f"SpectralPCG diff={spec_diff:.2e}, "
         f"VRAM fail-closed rc={rc_oom}, FP32 m_err={fp32_m_err:.2e}, u_err={fp32_u_err:.2e}"
     )
