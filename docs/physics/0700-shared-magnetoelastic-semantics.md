@@ -190,7 +190,8 @@ together with $e_{\text{rot},\text{cub}}^{(2)}$ enters $\mathbf{K}_{uu}^{\text{r
 ### 2.5 Equations of motion, free surface, $\Gamma_{\text{FM/NM}}$ jump, and multi-component Fredholm contract
 
 The total (generally asymmetric) stress is $\sigma_{ij} = \sigma^{\text{el}}_{ij} + \sigma^{\text{mel}}_{ij} + \sigma^{\text{rot}}_{ij} + \sigma^{\text{visc}}_{ij} + \sigma^{\text{drive}}_{ij}$,
-where $\sigma^{\text{visc}}_{ij} = \eta^{\text{lab}}_{ijkl}\dot{\varepsilon}_{kl}(\mathbf{v})$.
+where $\sigma^{\text{visc}}_{ij} = \eta^{\text{lab}}_{ijkl}\varepsilon_{kl}(\mathbf{v}) = \eta^{\text{lab}}_{ijkl}\dot{\varepsilon}_{kl}(\mathbf{u})$
+(equivalently $\boldsymbol{\sigma}^{\text{visc}} = \boldsymbol{\eta}^{\text{lab}}:\boldsymbol{\varepsilon}(\mathbf{v}) = \boldsymbol{\eta}^{\text{lab}}:\dot{\boldsymbol{\varepsilon}}(\mathbf{u})$, units $\mathrm{Pa}$).
 Elastodynamics evolves $\partial_t\mathbf{u} = \mathbf{v}$ and
 $\rho\partial_t\mathbf{v} = \nabla\cdot\boldsymbol{\sigma} + \mathbf{f}_{\text{ext}} - \eta_M\rho\mathbf{v}$
 on $\Omega_{\text{mech}}$ coupled with LLG on $\Omega_{\text{FM}}$ using
@@ -216,6 +217,7 @@ jump condition across internal interfaces).
 \llbracket \mathbf{v} \rrbracket_{\Gamma_{\text{FM/NM}}} = \mathbf{0}, \qquad
 \left(\boldsymbol{\sigma}^{\text{el}}_{\text{NM}} + \boldsymbol{\sigma}^{\text{visc}}_{\text{NM}}
 - \boldsymbol{\sigma}^{\text{el}}_{\text{FM}} - \boldsymbol{\sigma}^{\text{visc}}_{\text{FM}}\right) \cdot \mathbf{n}
++ \llbracket \boldsymbol{\sigma}^{\text{drive}} \cdot \mathbf{n} \rrbracket_{\Gamma_{\text{FM/NM}}}
 = \left(\boldsymbol{\sigma}^{\text{mel}}_{\text{FM}} + \boldsymbol{\sigma}^{\text{rot}}_{\text{FM}}\right) \cdot \mathbf{n}.
 ```
 

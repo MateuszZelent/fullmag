@@ -2285,11 +2285,598 @@ def test_4_external_audit_p0_p1_p2_remediations() -> None:
     print("  Test 4 PASSED.")
 
 
+# ---------------------------------------------------------------------------
+# Test 5: External Audit #2 Closure — Strict Mechanical BC Validation/Resolution
+#         (FDM & FEM) and Exact Surface-Quadrature Fredholm Integration
+# ---------------------------------------------------------------------------
+
+
+def make_kuhn6_periodic_box_mesh_asset(
+    geometry_name: str,
+    origin: tuple[float, float, float],
+    size: tuple[float, float, float],
+    *,
+    pair_id: str = "x_faces",
+    marker: int = 1,
+) -> dict[str, Any]:
+    """Build a positively-oriented mirrored 6-tet Kuhn cube with exact 1-to-1 x-periodic pairs."""
+    ox, oy, oz = origin
+    lx, ly, lz = size
+    nodes = [
+        [ox, oy, oz],
+        [ox + lx, oy, oz],
+        [ox + lx, oy + ly, oz],
+        [ox, oy + ly, oz],
+        [ox, oy, oz + lz],
+        [ox + lx, oy, oz + lz],
+        [ox + lx, oy + ly, oz + lz],
+        [ox, oy + ly, oz + lz],
+    ]
+    raw_tets = [
+        [0, 1, 2, 6],
+        [0, 1, 5, 6],
+        [0, 3, 2, 6],
+        [0, 3, 7, 6],
+        [0, 4, 5, 6],
+        [0, 4, 7, 6],
+    ]
+    tets: list[list[int]] = []
+    for tet in raw_tets:
+        pts = [np.array(nodes[i], dtype=float) for i in tet]
+        if float(np.linalg.det(np.column_stack([pts[1] - pts[0], pts[2] - pts[0], pts[3] - pts[0]]))) < 0.0:
+            tet = [tet[0], tet[2], tet[1], tet[3]]
+        tets.append(tet)
+    boundary_triangles = derive_outward_tet_boundary_triangles(nodes, tets)
+    assert len(boundary_triangles) == 12
+    return {
+        "geometry_name": geometry_name,
+        "mesh_name": f"{geometry_name}_kuhn6_periodic",
+        "mesh": {
+            "mesh_name": f"{geometry_name}_kuhn6_periodic",
+            "nodes": nodes,
+            "cells": {
+                "types": ["tet4"] * len(tets),
+                "offsets": [4 * i for i in range(len(tets) + 1)],
+                "nodes": [idx for tet in tets for idx in tet],
+                "global_ordinals": list(range(len(tets))),
+            },
+            "element_markers": [marker] * len(tets),
+            "facets": {
+                "types": ["tri3"] * len(boundary_triangles),
+                "offsets": [3 * i for i in range(len(boundary_triangles) + 1)],
+                "nodes": [idx for tri in boundary_triangles for idx in tri],
+                "global_ordinals": list(range(len(boundary_triangles))),
+                "roles": ["exterior"] * len(boundary_triangles),
+            },
+            "boundary_markers": [1] * len(boundary_triangles),
+            "periodic_boundary_pairs": [
+                {
+                    "pair_id": pair_id,
+                    "marker_a": 10,
+                    "marker_b": 11,
+                    "translation": [lx, 0.0, 0.0],
+                    "tolerance": 1.0e-12,
+                    "axis_hint": "x",
+                }
+            ],
+            "periodic_node_pairs": [
+                {"pair_id": pair_id, "node_a": 0, "node_b": 1},
+                {"pair_id": pair_id, "node_a": 3, "node_b": 2},
+                {"pair_id": pair_id, "node_a": 4, "node_b": 5},
+                {"pair_id": pair_id, "node_a": 7, "node_b": 6},
+            ],
+        },
+        "fe_order": 1,
+        "hmax": max(size),
+        "mesher": "synthetic_audit2_kuhn6",
+    }
+
+
+def make_prism6_cylinder_mesh_asset(
+    geometry_name: str,
+    radius: float,
+    height: float,
+    *,
+    n_sectors: int = 64,
+    marker: int = 1,
+) -> tuple[dict[str, Any], float]:
+    """Build an N-sector extruded Prism6 circular cylinder mesh and return (asset, exact_cap_area)."""
+    z0, z1 = -0.5 * height, 0.5 * height
+    nodes: list[list[float]] = [[0.0, 0.0, z0]]
+    for k in range(n_sectors):
+        ang = 2.0 * math.pi * k / n_sectors
+        nodes.append([radius * math.cos(ang), radius * math.sin(ang), z0])
+    nodes.append([0.0, 0.0, z1])
+    for k in range(n_sectors):
+        ang = 2.0 * math.pi * k / n_sectors
+        nodes.append([radius * math.cos(ang), radius * math.sin(ang), z1])
+
+    top_center = n_sectors + 1
+    prisms: list[list[int]] = []
+    tri_facets: list[list[int]] = []
+    quad_facets: list[list[int]] = []
+    for k in range(n_sectors):
+        k_next = (k + 1) % n_sectors
+        b0, b1, b2 = 0, 1 + k, 1 + k_next
+        t0, t1, t2 = top_center, top_center + 1 + k, top_center + 1 + k_next
+        prisms.append([b0, b1, b2, t0, t1, t2])
+        tri_facets.append([b0, b2, b1])
+        tri_facets.append([t0, t1, t2])
+        quad_facets.append([b1, b2, t2, t1])
+
+    facet_types = ["tri3"] * len(tri_facets) + ["quad4"] * len(quad_facets)
+    facet_nodes: list[int] = []
+    facet_offsets = [0]
+    for f in tri_facets + quad_facets:
+        facet_nodes.extend(f)
+        facet_offsets.append(len(facet_nodes))
+    cap_area = 0.5 * n_sectors * (radius**2) * math.sin(2.0 * math.pi / n_sectors)
+    asset = {
+        "geometry_name": geometry_name,
+        "mesh_name": f"{geometry_name}_prism6_cyl",
+        "mesh": {
+            "mesh_name": f"{geometry_name}_prism6_cyl",
+            "nodes": nodes,
+            "cells": {
+                "types": ["prism6"] * len(prisms),
+                "offsets": [6 * i for i in range(len(prisms) + 1)],
+                "nodes": [idx for pr in prisms for idx in pr],
+                "global_ordinals": list(range(len(prisms))),
+            },
+            "element_markers": [marker] * len(prisms),
+            "facets": {
+                "types": facet_types,
+                "offsets": facet_offsets,
+                "nodes": facet_nodes,
+                "global_ordinals": list(range(len(facet_types))),
+                "roles": ["exterior"] * len(facet_types),
+            },
+            "boundary_markers": [1] * len(facet_types),
+        },
+        "fe_order": 1,
+        "hmax": max(2.0 * radius, height),
+        "mesher": "synthetic_audit2_cyl",
+    }
+    return asset, cap_area
+
+
+def make_stepped_monolithic_fem_asset(
+    geom_name: str,
+    *,
+    cap_x_offset: float,
+) -> dict[str, Any]:
+    """Conformal monolithic Tet4 stepped L-shape (cap_x_offset=20 nm) or T-shape (cap_x_offset=0 nm):
+    bottom z=-20 nm spans [-40, +40]x[-20, +20] nm (area 3200 nm^2, center x=0);
+    top z=+20 nm spans [cap_x_offset-20, cap_x_offset+20]x[-20, +20] nm (area 1600 nm^2, center x=cap_x_offset)."""
+    xs = [-40e-9, -20e-9, 0.0, 20e-9, 40e-9]
+    ys = [-20e-9, 20e-9]
+    zs = [-20e-9, 0.0, 20e-9]
+    node_idx: dict[tuple[int, int, int], int] = {}
+    nodes: list[list[float]] = []
+
+    def get_node(ix: int, iy: int, iz: int) -> int:
+        key = (ix, iy, iz)
+        if key not in node_idx:
+            node_idx[key] = len(nodes)
+            nodes.append([xs[ix], ys[iy], zs[iz]])
+        return node_idx[key]
+
+    def add_box_kuhn6(ix: int, iz: int) -> list[list[int]]:
+        n0 = get_node(ix, 0, iz)
+        n1 = get_node(ix + 1, 0, iz)
+        n2 = get_node(ix + 1, 1, iz)
+        n3 = get_node(ix, 1, iz)
+        n4 = get_node(ix, 0, iz + 1)
+        n5 = get_node(ix + 1, 0, iz + 1)
+        n6 = get_node(ix + 1, 1, iz + 1)
+        n7 = get_node(ix, 1, iz + 1)
+        raw = [
+            [n0, n1, n2, n6],
+            [n0, n1, n5, n6],
+            [n0, n3, n2, n6],
+            [n0, n3, n7, n6],
+            [n0, n4, n5, n6],
+            [n0, n4, n7, n6],
+        ]
+        out: list[list[int]] = []
+        for tet in raw:
+            pts = [np.array(nodes[i], dtype=float) for i in tet]
+            if float(np.linalg.det(np.column_stack([pts[1] - pts[0], pts[2] - pts[0], pts[3] - pts[0]]))) < 0.0:
+                tet = [tet[0], tet[2], tet[1], tet[3]]
+            out.append(tet)
+        return out
+
+    all_tets: list[list[int]] = []
+    for ix in range(4):
+        all_tets.extend(add_box_kuhn6(ix, 0))
+    cap_ix_range = (2, 3) if cap_x_offset > 0.0 else (1, 2)
+    for ix in cap_ix_range:
+        all_tets.extend(add_box_kuhn6(ix, 1))
+    facets = derive_outward_tet_boundary_triangles(nodes, all_tets)
+    return {
+        "fem_mesh_assets": [
+            {
+                "geometry_name": geom_name,
+                "mesh_name": "stepped_monolithic_tet",
+                "mesh": {
+                    "mesh_name": "stepped_monolithic_tet",
+                    "nodes": nodes,
+                    "cells": {
+                        "types": ["tet4"] * len(all_tets),
+                        "offsets": [4 * i for i in range(len(all_tets) + 1)],
+                        "nodes": [idx for tet in all_tets for idx in tet],
+                        "global_ordinals": list(range(len(all_tets))),
+                    },
+                    "element_markers": [1] * len(all_tets),
+                    "facets": {
+                        "types": ["tri3"] * len(facets),
+                        "offsets": [3 * i for i in range(len(facets) + 1)],
+                        "nodes": [idx for f in facets for idx in f],
+                        "global_ordinals": list(range(len(facets))),
+                        "roles": ["exterior"] * len(facets),
+                    },
+                    "boundary_markers": [1] * len(facets),
+                },
+                "fe_order": 1,
+                "hmax": 20e-9,
+                "mesher": "synthetic_audit2_stepped",
+            }
+        ],
+        "fem_domain_mesh_asset": None,
+        "fdm_grid_assets": [],
+    }
+
+
+def test_5_external_audit2_strict_bc_and_surface_quadrature_fredholm() -> None:
+    print("[Test 5] External Audit #2: strict mechanical BC validation (FDM & FEM) and exact surface-quadrature Fredholm...")
+
+    def _build_fdm_base(*, mechanics: str = "elastodynamics") -> dict[str, Any]:
+        fm.reset()
+        s = fm.study("audit2_fdm_bc")
+        s.engine("fdm"); s.device("cpu", precision="double"); s.cell(10e-9, 10e-9, 10e-9)
+        film = s.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="film", object_id="film-id")
+        film.Ms = 140e3; film.Aex = 3.7e-12; film.alpha = 0.01
+        film.m = fm.texture.uniform(0.0, 0.0, 1.0)
+        film.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+        film.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5, include_rotation=False)
+        s.exchange(); s.disable_demag()
+        if mechanics == "quasistatic":
+            s.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+        else:
+            s.stages.add_run(1e-12, mechanics="elastodynamics", mechanical_scheme="verlet")
+        return s.to_ir(stage_index=0, include_geometry_assets=False)
+
+    def _build_fem_base(*, mechanics: str = "elastodynamics", periodic_mesh: bool = False) -> dict[str, Any]:
+        ir = _build_fem_single_body_ir(
+            clamped=False,
+            include_rotation=False,
+            mechanics=mechanics,
+        )
+        if periodic_mesh:
+            geom_name = ir["geometry"]["entries"][0]["name"]
+            ir["pbc"] = {"axes": ["periodic", "open", "open"], "demag": "open"}
+            ir["geometry_assets"] = {
+                "fem_mesh_assets": [
+                    make_kuhn6_periodic_box_mesh_asset(
+                        geom_name, (0.0, 0.0, 0.0), (40e-9, 40e-9, 20e-9), pair_id="x_faces"
+                    )
+                ],
+                "fem_domain_mesh_asset": None,
+                "fdm_grid_assets": [],
+            }
+        return ir
+
+    # ------------------------------------------------------------------
+    # 5A. All 4 invalid mechanical BC families MUST fail closed on BOTH FDM CPU & FEM CPU!
+    # ------------------------------------------------------------------
+    for lane, builder, oid in (
+        ("FDM CPU", _build_fdm_base, "film-id"),
+        ("FEM CPU", _build_fem_base, "fem-body-id"),
+    ):
+        # 1a. Unassigned unscoped face selector
+        ir_uface = builder()
+        ir_uface["mechanical_bcs"] = [{"kind": "clamped", "surface": "unassigned_face_38"}]
+        expect_plan_err(f"{lane} unassigned_face_38", ir_uface, "unassigned_mechanical_bc_face")
+
+        # 1b. Unassigned scoped face selector
+        ir_sface = builder()
+        ir_sface["mechanical_bcs"] = [{"kind": "clamped", "surface": f"{oid}:unassigned_face_38"}]
+        expect_plan_err(f"{lane} scoped unassigned_face_38", ir_sface, "unassigned_mechanical_bc_face")
+
+        # 2. Unassigned owner (also verify V03 validate-json AND --migrate-v04 reject!)
+        ir_uown = builder()
+        ir_uown["mechanical_bcs"] = [{"kind": "clamped", "surface": "unassigned_owner_38:z+"}]
+        expect_plan_err(f"{lane} unassigned_owner_38:z+", ir_uown, "unassigned_mechanical_bc_owner")
+        c_v03, o_v03 = run_validate_json(ir_uown, migrate_v04=False)
+        assert c_v03 != 0 and "unassigned_mechanical_bc_owner" in o_v03, f"{lane} V03 validate-json must reject unassigned owner: {o_v03}"
+        c_v04, o_v04 = run_validate_json(ir_uown, migrate_v04=True)
+        assert c_v04 != 0, f"{lane} V04 migration/validate-json must reject unassigned owner: {o_v04}"
+
+        # 3a. Conflicting Dirichlet prescribed_displacement on the SAME face ([0,0,0] vs [1e-9,0,0])
+        ir_conf_same = builder()
+        ir_conf_same["mechanical_bcs"] = [
+            {"kind": "prescribed_displacement", "surface": f"{oid}:z+", "u": [0.0, 0.0, 0.0]},
+            {"kind": "prescribed_displacement", "surface": f"{oid}:z+", "u": [1.0e-9, 0.0, 0.0]},
+        ]
+        expect_plan_err(f"{lane} conflicting prescribed_displacement same face", ir_conf_same, "conflicting_mechanical_dirichlet_bc")
+
+        # 3b. Conflicting Dirichlet across global vs scoped on same face (caught geometrically by planner!)
+        ir_conf_glob = builder()
+        ir_conf_glob["mechanical_bcs"] = [
+            {"kind": "clamped", "surface": "z+"},
+            {"kind": "prescribed_displacement", "surface": f"{oid}:z+", "u": [0.0, 1.0e-9, 0.0]},
+        ]
+        expect_plan_err(f"{lane} conflicting global vs scoped Dirichlet", ir_conf_glob, "conflicting_mechanical_dirichlet_bc")
+
+        # 3c. Conflicting Dirichlet on adjacent faces sharing an edge/node (x- u_x=1nm vs z- clamped u_x=0)
+        ir_conf_edge = builder()
+        ir_conf_edge["mechanical_bcs"] = [
+            {"kind": "prescribed_displacement", "surface": f"{oid}:x-", "u": [1.0e-9, 0.0, 0.0]},
+            {"kind": "clamped", "surface": f"{oid}:z-"},
+        ]
+        expect_plan_err(f"{lane} conflicting Dirichlet on shared edge", ir_conf_edge, "conflicting_mechanical_dirichlet_bc")
+
+        # 3d. Conflicting RollerSymmetry (u_z=0) vs PrescribedDisplacement (u_z=1nm) on z+
+        ir_conf_rol = builder()
+        ir_conf_rol["mechanical_bcs"] = [
+            {"kind": "roller_symmetry", "surface": f"{oid}:z+"},
+            {"kind": "prescribed_displacement", "surface": f"{oid}:z+", "u": [0.0, 0.0, 1.0e-9]},
+        ]
+        expect_plan_err(f"{lane} conflicting roller_symmetry vs prescribed_displacement", ir_conf_rol, "conflicting_mechanical_dirichlet_bc")
+
+        # 4a. Unmatched Periodic BC pair_id="unassigned_pair_38"
+        ir_uper = builder()
+        ir_uper["mechanical_bcs"] = [{"kind": "periodic", "pair_id": "unassigned_pair_38"}]
+        expect_plan_err(f"{lane} unmatched periodic unassigned_pair_38", ir_uper, "unassigned_mechanical_periodic_pair")
+
+    # 4b. Mismatched Periodic geometry MUST fail closed on BOTH FDM and FEM:
+    # - FDM: stepped body whose x- slice has 4 active cells and x+ slice has 8 active cells
+    fm.reset()
+    s_per_bad = fm.study("audit2_fdm_periodic_mismatch")
+    s_per_bad.engine("fdm"); s_per_bad.device("cpu", precision="double"); s_per_bad.cell(10e-9, 10e-9, 10e-9)
+    b_low = s_per_bad.solid(fm.Box(40e-9, 20e-9, 20e-9).translate((0.0, 0.0, -10e-9)), name="base", object_id="base-id")
+    b_top = s_per_bad.geometry(fm.Box(20e-9, 20e-9, 20e-9).translate((10e-9, 0.0, 10e-9)), name="cap", object_id="cap-id")
+    b_top.Ms = 140e3; b_top.Aex = 3.7e-12; b_top.alpha = 0.01; b_top.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    b_low.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+    b_top.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+    b_top.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=False)
+    s_per_bad.exchange(); s_per_bad.disable_demag()
+    s_per_bad.stages.add_run(1e-12, mechanics="elastodynamics", mechanical_scheme="verlet")
+    ir_fdm_per_bad = s_per_bad.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_fdm_per_bad["mechanical_bcs"] = [{"kind": "periodic", "pair_id": "x_faces"}]
+    expect_plan_err("FDM mismatched opposite periodic faces", ir_fdm_per_bad, "invalid_mechanical_periodic_pair")
+
+    # - FEM: 5-tet box has mismatched triangulation diagonals on x- vs x+ -> fails 1-to-1 facet bijection!
+    ir_fem_per_bad = _build_fem_base()
+    ir_fem_per_bad["pbc"] = {"axes": ["periodic", "open", "open"], "demag": "open"}
+    fem_mesh_bad = ir_fem_per_bad["geometry_assets"]["fem_mesh_assets"][0]["mesh"]
+    fem_mesh_bad["periodic_boundary_pairs"] = [
+        {"pair_id": "x_faces", "marker_a": 10, "marker_b": 11, "translation": [40e-9, 0.0, 0.0], "tolerance": 1e-12, "axis_hint": "x"}
+    ]
+    fem_mesh_bad["periodic_node_pairs"] = [
+        {"pair_id": "x_faces", "node_a": 0, "node_b": 1},
+        {"pair_id": "x_faces", "node_a": 3, "node_b": 2},
+        {"pair_id": "x_faces", "node_a": 4, "node_b": 5},
+        {"pair_id": "x_faces", "node_a": 7, "node_b": 6},
+    ]
+    ir_fem_per_bad["mechanical_bcs"] = [{"kind": "periodic", "pair_id": "x_faces"}]
+    expect_plan_err("FEM non-mirrored 5-tet periodic facet mismatch", ir_fem_per_bad, "invalid_mechanical_periodic_pair")
+
+    # ------------------------------------------------------------------
+    # 5B. Positive control BC tests on BOTH FDM CPU & FEM CPU
+    # ------------------------------------------------------------------
+    for lane, open_builder, per_builder, oid in (
+        ("FDM CPU", lambda: _build_fdm_base(), lambda: _build_fdm_base(), "film-id"),
+        ("FEM CPU", lambda: _build_fem_base(periodic_mesh=False), lambda: _build_fem_base(periodic_mesh=True), "fem-body-id"),
+    ):
+        # Compatible traction + clamped opposite face
+        ir_tr = open_builder()
+        ir_tr["mechanical_bcs"] = [
+            {"kind": "clamped", "surface": f"{oid}:z-"},
+            {"kind": "prescribed_traction", "surface": f"{oid}:z+", "t": [0.0, 0.0, 1.0e6]},
+        ]
+        expect_plan_ok(f"{lane} valid clamped z- + prescribed_traction z+", ir_tr)
+
+        # Compatible Dirichlet on shared edge: x- clamped (u=0) + z- roller_symmetry (u_z=0) + identical duplicate
+        ir_compat = open_builder()
+        ir_compat["mechanical_bcs"] = [
+            {"kind": "clamped", "surface": f"{oid}:x-"},
+            {"kind": "roller_symmetry", "surface": f"{oid}:z-"},
+            {"kind": "prescribed_displacement", "surface": f"{oid}:x+", "u": [1.0e-9, 0.0, 0.0]},
+            {"kind": "prescribed_displacement", "surface": "x+", "u": [1.0e-9, 0.0, 0.0]},
+        ]
+        expect_plan_ok(f"{lane} compatible clamped x-, roller z-, identical prescribed_displacement x+", ir_compat)
+
+        # Valid paired Periodic BC (x_faces) + clamped z-
+        ir_per_ok = per_builder()
+        ir_per_ok["mechanical_bcs"] = [
+            {"kind": "periodic", "pair_id": "x_faces"},
+            {"kind": "clamped", "surface": f"{oid}:z-"},
+        ]
+        expect_plan_ok(f"{lane} valid paired periodic x_faces + clamped z-", ir_per_ok)
+
+        # Valid free Periodic BC (x_faces only) -> 4 RBMs (3 trans + 1 axial rot around x)!
+        ir_per_free = per_builder()
+        ir_per_free["mechanical_bcs"] = [{"kind": "periodic", "pair_id": "x_faces"}]
+        plan_pf = expect_plan_ok(f"{lane} valid free periodic x_faces", ir_per_free)
+        bp_pf = plan_pf["backend_plan"]
+        rbm_pf = (
+            bp_pf["elastodynamics"]["expected_rbm_nullspace_dim"]
+            if bp_pf["kind"] == "fdm"
+            else bp_pf["mechanics"]["expected_rbm_nullspace_dim"]
+        )
+        assert rbm_pf == 4, f"{lane} single periodic axis must leave 4 RBMs, got {rbm_pf}"
+
+        # Clamping a periodic seam face itself MUST fail closed (empty exposed support)!
+        ir_per_clash = per_builder()
+        ir_per_clash["mechanical_bcs"] = [
+            {"kind": "periodic", "pair_id": "x_faces"},
+            {"kind": "clamped", "surface": f"{oid}:x-"},
+        ]
+        expect_plan_err(f"{lane} clamped on periodic seam x- fails empty support", ir_per_clash, "mechanical_bc_empty_support")
+
+    # ------------------------------------------------------------------
+    # 5C. Exact Surface-Quadrature Fredholm Integration (FDM Voxels + FEM Facets)
+    # ------------------------------------------------------------------
+    # 5C-1 (FDM): Free cylinder R=100 nm, H=40 nm under +1 MPa traction on z+
+    # Discretized on 10 nm grid: 316 active cells per xy slice (31.60 nN) vs bbox 400 cells (40.00 nN)!
+    fm.reset()
+    s_cyl = fm.study("audit2_fdm_cylinder_fredholm")
+    s_cyl.engine("fdm"); s_cyl.device("cpu", precision="double"); s_cyl.cell(10e-9, 10e-9, 10e-9)
+    cyl = s_cyl.geometry(fm.Cylinder(radius=100e-9, height=40e-9), name="cyl", object_id="cyl-id")
+    cyl.Ms = 140e3; cyl.Aex = 3.7e-12; cyl.alpha = 0.01; cyl.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    cyl.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+    cyl.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=False)
+    cyl.mechanical_bc.prescribed_traction(faces=("z+",), t=(0.0, 0.0, 1.0e6))
+    s_cyl.exchange(); s_cyl.disable_demag()
+    s_cyl.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+    ir_cyl_exact = s_cyl.to_ir(stage_index=0, include_geometry_assets=False)
+    # Exact actual-area counter body force: f_z = -t_z / H => V_cyl * f_z = -A_cyl * t_z = -31.60 nN
+    ir_cyl_exact["mechanical_loads"] = [{"kind": "body_force", "f": [0.0, 0.0, -1.0e6 / 40e-9]}]
+    plan_cyl_ok = expect_plan_ok("FDM free cylinder R=100nm exact surface-quadrature balanced", ir_cyl_exact)
+    n_cyl_cells = sum(1 for cid in plan_cyl_ok["backend_plan"]["elastodynamics"]["material_id_mask"] if cid > 0)
+    a_cyl_disc = (n_cyl_cells // 4) * (10e-9 * 10e-9)
+    a_bbox = (200e-9) * (200e-9)
+    assert a_cyl_disc < 0.85 * a_bbox, f"sanity: cylinder disk area {a_cyl_disc} should be ~pi/4 of bbox {a_bbox}"
+
+    # BBOX-area counter-load (-40.00 nN equivalent!) MUST be REJECTED as unbalanced!
+    ir_cyl_bbox_wrong = copy.deepcopy(ir_cyl_exact)
+    ir_cyl_bbox_wrong["mechanical_loads"] = [
+        {"kind": "body_force", "f": [0.0, 0.0, -(a_bbox * 1.0e6) / (a_cyl_disc * 40e-9)]}
+    ]
+    expect_plan_err(
+        "FDM free cylinder R=100nm bbox-area counter-load rejected",
+        ir_cyl_bbox_wrong,
+        "quasistatic_unbalanced_external_load_on_free_component",
+    )
+
+    # 5C-2 (FDM): Coaxial cylinder (R=100nm) bonded on square base (200x200nm):
+    # +1 MPa on cyl-id:z+ vs -1 MPa (bbox area) on base-id:z- -> REJECTED; vs exact area ratio -> ACCEPTED!
+    fm.reset()
+    s_coax = fm.study("audit2_fdm_coax_cyl_base")
+    s_coax.engine("fdm"); s_coax.device("cpu", precision="double"); s_coax.cell(10e-9, 10e-9, 10e-9)
+    sq_base = s_coax.solid(fm.Box(200e-9, 200e-9, 20e-9).translate((0.0, 0.0, -10e-9)), name="base", object_id="base-id")
+    top_cyl = s_coax.geometry(fm.Cylinder(radius=100e-9, height=20e-9).translate((0.0, 0.0, 10e-9)), name="cyl", object_id="cyl-id")
+    top_cyl.Ms = 140e3; top_cyl.Aex = 3.7e-12; top_cyl.alpha = 0.01; top_cyl.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    sq_base.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+    top_cyl.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+    top_cyl.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=False)
+    s_coax.exchange(); s_coax.disable_demag()
+    s_coax.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+    ir_coax = s_coax.to_ir(stage_index=0, include_geometry_assets=False)
+
+    ir_coax_bbox = copy.deepcopy(ir_coax)
+    ir_coax_bbox["mechanical_bcs"] = [
+        {"kind": "prescribed_traction", "surface": "cyl-id:z+", "t": [0.0, 0.0, 1.0e6]},
+        {"kind": "prescribed_traction", "surface": "base-id:z-", "t": [0.0, 0.0, -1.0e6]},
+    ]
+    expect_plan_err(
+        "FDM coaxial cylinder-on-square bbox counter-traction rejected",
+        ir_coax_bbox,
+        "quasistatic_unbalanced_external_load_on_free_component",
+    )
+    ir_coax_exact = copy.deepcopy(ir_coax)
+    ir_coax_exact["mechanical_bcs"] = [
+        {"kind": "prescribed_traction", "surface": "cyl-id:z+", "t": [0.0, 0.0, 1.0e6]},
+        {"kind": "prescribed_traction", "surface": "base-id:z-", "t": [0.0, 0.0, -1.0e6 * (a_cyl_disc / a_bbox)]},
+    ]
+    expect_plan_ok("FDM coaxial cylinder-on-square exact-area counter-traction accepted", ir_coax_exact)
+
+    # 5C-3 (FEM): Free 64-sector Prism6 cylinder R=100nm, H=40nm under +1 MPa on z+:
+    # Bbox counter-load (-40.00 nN) -> REJECTED; exact facet-area counter-load (-31.365 nN) -> ACCEPTED!
+    fm.reset()
+    s_fcyl = fm.study("audit2_fem_cylinder_fredholm")
+    s_fcyl.engine("fem"); s_fcyl.device("cpu", precision="double"); s_fcyl.mode("strict")
+    s_fcyl.objects.mesh.defaults(hmax=40e-9, order=1)
+    fcyl = s_fcyl.geometry(fm.Cylinder(radius=100e-9, height=40e-9), name="fem_cyl", object_id="fem-cyl-id")
+    fcyl.Ms = 140e3; fcyl.Aex = 3.7e-12; fcyl.alpha = 0.01; fcyl.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    fcyl.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+    fcyl.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=False)
+    fcyl.mechanical_bc.prescribed_traction(faces=("z+",), t=(0.0, 0.0, 1.0e6))
+    s_fcyl.exchange(); s_fcyl.disable_demag()
+    s_fcyl.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+    ir_fcyl = s_fcyl.to_ir(stage_index=0, include_geometry_assets=False)
+    cyl_asset, fem_cap_area = make_prism6_cylinder_mesh_asset(
+        ir_fcyl["geometry"]["entries"][0]["name"], radius=100e-9, height=40e-9, n_sectors=64
+    )
+    ir_fcyl["geometry_assets"] = {"fem_mesh_assets": [cyl_asset], "fem_domain_mesh_asset": None, "fdm_grid_assets": []}
+
+    ir_fcyl_bbox = copy.deepcopy(ir_fcyl)
+    ir_fcyl_bbox["mechanical_loads"] = [
+        {"kind": "body_force", "f": [0.0, 0.0, -(a_bbox * 1.0e6) / (fem_cap_area * 40e-9)]}
+    ]
+    expect_plan_err(
+        "FEM free cylinder R=100nm bbox-area counter-load rejected",
+        ir_fcyl_bbox,
+        "quasistatic_unbalanced_external_load_on_free_component",
+    )
+    ir_fcyl_exact = copy.deepcopy(ir_fcyl)
+    ir_fcyl_exact["mechanical_loads"] = [{"kind": "body_force", "f": [0.0, 0.0, -1.0e6 / 40e-9]}]
+    expect_plan_ok("FEM free cylinder R=100nm exact facet-area counter-load accepted", ir_fcyl_exact)
+
+    # 5C-4 (FDM & FEM): Asymmetric off-center loaded cap produces non-zero net torque (with zero net force!)
+    # -> REJECTED; symmetric centered cap -> ACCEPTED!
+    def _build_fdm_stepped_torque_ir(*, cap_x_offset: float) -> dict[str, Any]:
+        fm.reset()
+        st = fm.study(f"audit2_fdm_torque_{cap_x_offset}")
+        st.engine("fdm"); st.device("cpu", precision="double"); st.mode("strict")
+        st.cell(10e-9, 10e-9, 10e-9)
+        cap = st.geometry(fm.Box(40e-9, 40e-9, 20e-9).translate((cap_x_offset, 0.0, 10e-9)), name="cap", object_id="cap-id")
+        base = st.solid(fm.Box(80e-9, 40e-9, 20e-9).translate((0.0, 0.0, -10e-9)), name="base", object_id="base-id")
+        cap.Ms = 140e3; cap.Aex = 3.7e-12; cap.alpha = 0.01; cap.m = fm.texture.uniform(0.0, 0.0, 1.0)
+        base.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+        cap.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+        cap.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=False)
+        # Force-balanced: cap:z+ (area 40x40) * +1 MPa == +1.6 nN; base:z- (area 80x40) * -0.5 MPa == -1.6 nN
+        cap.mechanical_bc.prescribed_traction(faces=("z+",), t=(0.0, 0.0, 1.0e6))
+        base.mechanical_bc.prescribed_traction(faces=("z-",), t=(0.0, 0.0, -0.5e6))
+        st.exchange(); st.disable_demag()
+        st.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+        return st.to_ir(stage_index=0, include_geometry_assets=False)
+
+    def _build_fem_stepped_torque_ir(*, cap_x_offset: float) -> dict[str, Any]:
+        fm.reset()
+        st = fm.study(f"audit2_fem_torque_{cap_x_offset}")
+        st.engine("fem"); st.device("cpu", precision="double"); st.mode("strict")
+        st.objects.mesh.defaults(hmax=20e-9, order=1)
+        stepped_shape = (
+            fm.Box(80e-9, 40e-9, 20e-9).translate((0.0, 0.0, -10e-9))
+            | fm.Box(40e-9, 40e-9, 20e-9).translate((cap_x_offset, 0.0, 10e-9))
+        )
+        body = st.geometry(stepped_shape, name="stepped", object_id="stepped-id")
+        body.Ms = 140e3; body.Aex = 3.7e-12; body.alpha = 0.01; body.m = fm.texture.uniform(0.0, 0.0, 1.0)
+        body.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+        body.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=False)
+        # Force-balanced: top z=+20 nm face (area 40x40) * +1 MPa == +1.6 nN; bottom z=-20 nm (80x40) * -0.5 MPa == -1.6 nN
+        body.mechanical_bc.prescribed_traction(faces=("z+",), t=(0.0, 0.0, 1.0e6))
+        body.mechanical_bc.prescribed_traction(faces=("z-",), t=(0.0, 0.0, -0.5e6))
+        st.exchange(); st.disable_demag()
+        st.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+        ir_t = st.to_ir(stage_index=0, include_geometry_assets=False)
+        geom_name = ir_t["geometry"]["entries"][0]["name"]
+        ir_t["geometry_assets"] = make_stepped_monolithic_fem_asset(geom_name, cap_x_offset=cap_x_offset)
+        return ir_t
+
+    for lane_name, builder in (("FDM", _build_fdm_stepped_torque_ir), ("FEM", _build_fem_stepped_torque_ir)):
+        expect_plan_err(
+            f"{lane_name} asymmetric off-center cap non-zero torque rejected",
+            builder(cap_x_offset=20e-9),
+            "quasistatic_unbalanced_external_load_on_free_component",
+        )
+        expect_plan_ok(
+            f"{lane_name} symmetric centered cap zero torque accepted",
+            builder(cap_x_offset=0.0),
+        )
+
+    print("  Test 5 PASSED.")
+
+
 def main() -> int:
     test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer()
     test_2_monolayer_plane_stress_and_spectral_solver_guards()
     test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu()
     test_4_external_audit_p0_p1_p2_remediations()
+    test_5_external_audit2_strict_bc_and_surface_quadrature_fredholm()
     print("ALL TASK 5 PLANNER CONTRACT TESTS PASSED.")
     return 0
 

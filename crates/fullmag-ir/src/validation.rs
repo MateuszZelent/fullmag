@@ -4487,33 +4487,50 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
             cloned
         })
         .collect();
-    for (index, bc) in problem.mechanical_bcs.iter().enumerate() {
-        let mut check_surface = |surface: &str, pointer: String| {
-            if let Some((owner_prefix, face_suffix)) = surface.split_once(':') {
-                if !owner_prefix.trim().is_empty() && !face_suffix.trim().is_empty() {
-                    if let Err(err) = alias_table.resolve(owner_prefix, &pointer) {
-                        errors.push(err);
+    let canonical_bcs: Vec<crate::MechanicalBoundaryConditionIR> = problem
+        .mechanical_bcs
+        .iter()
+        .enumerate()
+        .map(|(index, bc)| {
+            let mut cloned = bc.clone();
+            let mut resolve_surface = |surface: &mut String, pointer: String| {
+                if let Some((owner_prefix, face_suffix)) = surface.split_once(':') {
+                    let owner_t = owner_prefix.trim();
+                    let face_t = face_suffix.trim();
+                    if !owner_t.is_empty() && !face_t.is_empty() {
+                        match alias_table.resolve(owner_t, &pointer) {
+                            Ok(canonical) => {
+                                *surface = format!("{canonical}:{face_t}");
+                            }
+                            Err(err) if err.contains("ambiguous legacy object alias") => {
+                                errors.push(err);
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
-            }
-        };
-        match bc {
-            crate::MechanicalBoundaryConditionIR::TractionFree { surface }
-            | crate::MechanicalBoundaryConditionIR::Clamped { surface }
-            | crate::MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, .. }
-            | crate::MechanicalBoundaryConditionIR::PrescribedTraction { surface, .. }
-            | crate::MechanicalBoundaryConditionIR::RollerSymmetry { surface }
-            | crate::MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
-                check_surface(surface, format!("mechanical_bcs[{index}].surface"));
-            }
-            crate::MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } => {
-                for (fidx, face) in faces.iter().enumerate() {
-                    check_surface(face, format!("mechanical_bcs[{index}].faces[{fidx}]"));
+            };
+            match &mut cloned {
+                crate::MechanicalBoundaryConditionIR::TractionFree { surface }
+                | crate::MechanicalBoundaryConditionIR::Clamped { surface }
+                | crate::MechanicalBoundaryConditionIR::PrescribedDisplacement {
+                    surface, ..
                 }
+                | crate::MechanicalBoundaryConditionIR::PrescribedTraction { surface, .. }
+                | crate::MechanicalBoundaryConditionIR::RollerSymmetry { surface }
+                | crate::MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+                    resolve_surface(surface, format!("mechanical_bcs[{index}].surface"));
+                }
+                crate::MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } => {
+                    for (fidx, face) in faces.iter_mut().enumerate() {
+                        resolve_surface(face, format!("mechanical_bcs[{index}].faces[{fidx}]"));
+                    }
+                }
+                crate::MechanicalBoundaryConditionIR::Periodic { .. } => {}
             }
-            crate::MechanicalBoundaryConditionIR::Periodic { .. } => {}
-        }
-    }
+            cloned
+        })
+        .collect();
 
     let v03_object_region_owned: Vec<(String, &str)> = problem
         .object_regions
@@ -4534,7 +4551,7 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
         &canonical_elasticity,
         &canonical_magnetoelastic,
         &canonical_drives,
-        &problem.mechanical_bcs,
+        &canonical_bcs,
         problem.equilibrium_mechanical_state.as_ref(),
         &known_v03_owners,
         &ferromagnet_v03_owners,
@@ -5266,8 +5283,178 @@ pub fn validate_v2_mechanics_components<'a>(
         validate_acoustic_drive(&label, drive, errors);
     }
 
+    let has_v2_elasticity = !elasticity_modules.is_empty();
+    let validate_surface_ref = |pointer: &str,
+                                raw_surface: &str,
+                                errors: &mut Vec<String>|
+     -> Option<(Option<String>, crate::MechanicalFaceSelector)> {
+        if raw_surface.trim().is_empty() {
+            return None;
+        }
+        match crate::parse_mechanical_surface_spec(raw_surface) {
+            Err(err) => {
+                errors.push(format!("{pointer}: {err}"));
+                None
+            }
+            Ok((owner_opt, selector)) => {
+                if let Some(owner) = owner_opt {
+                    if !known_object_ids.contains(owner) {
+                        errors.push(format!(
+                            "unassigned_mechanical_bc_owner: {pointer} references unknown object '{owner}'"
+                        ));
+                        return None;
+                    }
+                    if has_v2_elasticity && !elasticity_objects.contains(owner) {
+                        errors.push(format!(
+                            "unassigned_mechanical_bc_owner: {pointer} references object '{owner}' which has no elasticity module"
+                        ));
+                        return None;
+                    }
+                }
+                Some((owner_opt.map(str::to_string), selector))
+            }
+        }
+    };
+
+    const DIRICHLET_COMP_NAMES: [&str; 3] = ["x", "y", "z"];
+    const FACE_NAMES: [&str; 6] = ["x-", "x+", "y-", "y+", "z-", "z+"];
+    let mut seen_periodic_pairs: BTreeSet<String> = BTreeSet::new();
+    let mut scoped_dirichlet: BTreeMap<(Option<String>, usize), [Option<(f64, usize)>; 3]> =
+        BTreeMap::new();
+    let mut reported_dirichlet_conflicts: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
+
     for (index, bc) in mechanical_bcs.iter().enumerate() {
-        validate_mechanical_boundary_condition(&format!("mechanical_bcs[{index}]"), bc, errors);
+        let label = format!("mechanical_bcs[{index}]");
+        validate_mechanical_boundary_condition(&label, bc, errors);
+
+        match bc {
+            crate::MechanicalBoundaryConditionIR::TractionFree { surface }
+            | crate::MechanicalBoundaryConditionIR::PrescribedTraction { surface, .. }
+            | crate::MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+                let _ = validate_surface_ref(&format!("{label}.surface"), surface, errors);
+            }
+            crate::MechanicalBoundaryConditionIR::Clamped { surface } => {
+                if let Some((owner_opt, selector)) =
+                    validate_surface_ref(&format!("{label}.surface"), surface, errors)
+                {
+                    for f in 0..6 {
+                        if !selector.faces[f] {
+                            continue;
+                        }
+                        let slot = scoped_dirichlet
+                            .entry((owner_opt.clone(), f))
+                            .or_insert([None; 3]);
+                        for comp in 0..3 {
+                            if let Some((prev_val, prev_idx)) = slot[comp] {
+                                let tol = 1e-15 * (1.0 + prev_val.abs());
+                                if prev_val.abs() > tol
+                                    && reported_dirichlet_conflicts.insert((prev_idx, index, comp))
+                                {
+                                    let scope = owner_opt
+                                        .as_deref()
+                                        .map_or_else(
+                                            || FACE_NAMES[f].to_string(),
+                                            |o| format!("{o}:{}", FACE_NAMES[f]),
+                                        );
+                                    errors.push(format!(
+                                        "conflicting_mechanical_dirichlet_bc: mechanical_bcs[{prev_idx}] and mechanical_bcs[{index}] assign conflicting displacement component u_{} ({prev_val:.6e} m vs 0.000000e0 m) on surface '{scope}'",
+                                        DIRICHLET_COMP_NAMES[comp]
+                                    ));
+                                }
+                            } else {
+                                slot[comp] = Some((0.0, index));
+                            }
+                        }
+                    }
+                }
+            }
+            crate::MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, u } => {
+                if let Some((owner_opt, selector)) =
+                    validate_surface_ref(&format!("{label}.surface"), surface, errors)
+                {
+                    if vector3_is_finite(u) {
+                        for f in 0..6 {
+                            if !selector.faces[f] {
+                                continue;
+                            }
+                            let slot = scoped_dirichlet
+                                .entry((owner_opt.clone(), f))
+                                .or_insert([None; 3]);
+                            for comp in 0..3 {
+                                let val = u[comp];
+                                if let Some((prev_val, prev_idx)) = slot[comp] {
+                                    let tol = 1e-15 * (1.0 + val.abs().max(prev_val.abs()));
+                                    if (val - prev_val).abs() > tol
+                                        && reported_dirichlet_conflicts
+                                            .insert((prev_idx, index, comp))
+                                    {
+                                        let scope = owner_opt.as_deref().map_or_else(
+                                            || FACE_NAMES[f].to_string(),
+                                            |o| format!("{o}:{}", FACE_NAMES[f]),
+                                        );
+                                        errors.push(format!(
+                                            "conflicting_mechanical_dirichlet_bc: mechanical_bcs[{prev_idx}] and mechanical_bcs[{index}] assign conflicting displacement component u_{} ({prev_val:.6e} m vs {val:.6e} m) on surface '{scope}'",
+                                            DIRICHLET_COMP_NAMES[comp]
+                                        ));
+                                    }
+                                } else {
+                                    slot[comp] = Some((val, index));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            crate::MechanicalBoundaryConditionIR::RollerSymmetry { surface } => {
+                if let Some((owner_opt, selector)) =
+                    validate_surface_ref(&format!("{label}.surface"), surface, errors)
+                {
+                    for f in 0..6 {
+                        if !selector.faces[f] {
+                            continue;
+                        }
+                        let comp = f / 2;
+                        let slot = scoped_dirichlet
+                            .entry((owner_opt.clone(), f))
+                            .or_insert([None; 3]);
+                        if let Some((prev_val, prev_idx)) = slot[comp] {
+                            let tol = 1e-15 * (1.0 + prev_val.abs());
+                            if prev_val.abs() > tol
+                                && reported_dirichlet_conflicts.insert((prev_idx, index, comp))
+                            {
+                                let scope = owner_opt.as_deref().map_or_else(
+                                    || FACE_NAMES[f].to_string(),
+                                    |o| format!("{o}:{}", FACE_NAMES[f]),
+                                );
+                                errors.push(format!(
+                                    "conflicting_mechanical_dirichlet_bc: mechanical_bcs[{prev_idx}] and mechanical_bcs[{index}] assign conflicting displacement component u_{} ({prev_val:.6e} m vs 0.000000e0 m) on surface '{scope}'",
+                                    DIRICHLET_COMP_NAMES[comp]
+                                ));
+                            }
+                        } else {
+                            slot[comp] = Some((0.0, index));
+                        }
+                    }
+                }
+            }
+            crate::MechanicalBoundaryConditionIR::Periodic { pair_id } => {
+                let trimmed = pair_id.trim();
+                if !trimmed.is_empty() && !seen_periodic_pairs.insert(trimmed.to_string()) {
+                    errors.push(format!(
+                        "duplicate_mechanical_periodic_pair: {label}.pair_id '{trimmed}' is specified more than once"
+                    ));
+                }
+            }
+            crate::MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } => {
+                for (fidx, face) in faces.iter().enumerate() {
+                    let _ = validate_surface_ref(
+                        &format!("{label}.faces[{fidx}]"),
+                        face,
+                        errors,
+                    );
+                }
+            }
+        }
     }
 
     if let Some(state) = equilibrium_mechanical_state {

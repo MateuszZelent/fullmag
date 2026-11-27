@@ -71,6 +71,7 @@ $$
 \llbracket \mathbf{v} \rrbracket_{\Gamma_{\text{FM/NM}}} = \mathbf{0}, \qquad
 \left(\boldsymbol{\sigma}^{\text{el}}_{\text{NM}} + \boldsymbol{\sigma}^{\text{visc}}_{\text{NM}}
 - \boldsymbol{\sigma}^{\text{el}}_{\text{FM}} - \boldsymbol{\sigma}^{\text{visc}}_{\text{FM}}\right) \cdot \mathbf{n}
++ \llbracket \boldsymbol{\sigma}^{\text{drive}} \cdot \mathbf{n} \rrbracket_{\Gamma_{\text{FM/NM}}}
 = \left(\boldsymbol{\sigma}^{\text{mel}}_{\text{FM}} + \boldsymbol{\sigma}^{\text{rot}}_{\text{FM}}\right) \cdot \mathbf{n}.
 $$
 
@@ -115,18 +116,41 @@ opposite outward normals $\mathbf{n}_{\text{dst}} = -\mathbf{n}_{\text{src}}$:
 
 ### 2.6 Local Lysmer–Kuhlemeyer impedance BC (`LysmerKuhlemeyer`)
 
-On truncated substrate boundaries $\Gamma_{\text{imp}}$, the first-order non-reflecting impedance
-condition sets:
+On truncated substrate boundaries $\Gamma_{\text{imp}}$, the first-order passive non-reflecting
+impedance condition sets $\mathbf{t} = \boldsymbol{\sigma} \cdot \mathbf{n}\big|_{\Gamma_{\text{imp}}} = -\mathbf{Z}(\mathbf{x})\,\mathbf{v}$,
+with the isotropic Lysmer–Kuhlemeyer impedance tensor:
 
 $$
 \boldsymbol{\sigma} \cdot \mathbf{n}\big|_{\Gamma_{\text{imp}}} = -\mathbf{Z}_{\text{LK}}(\mathbf{x})\,\mathbf{v},
 \qquad
-\mathbf{Z}_{\text{LK}} = \rho\left[c_L (\mathbf{n} \otimes \mathbf{n}) + c_T (\mathbf{I}_3 - \mathbf{n} \otimes \mathbf{n})\right].
+\mathbf{Z}_{\text{LK}} = \rho\left[c_P\,\mathbf{n}\mathbf{n}^{\mathsf{T}} + c_S(\mathbf{I}_3 - \mathbf{n}\mathbf{n}^{\mathsf{T}})\right]
 $$
 
-Because $\mathbf{Z}_{\text{LK}} = \mathbf{Z}_{\text{LK}}^{\mathsf{T}} \succ 0$, this term adds a
-strictly non-negative boundary dissipation integral $\int_{\Gamma_{\text{imp}}} \mathbf{w}_h \cdot \mathbf{Z}_{\text{LK}}\mathbf{v}_h\,dS$
-preserving SPD structure of the dynamic FEM matrix.
+(where $c_P \equiv c_L$ and $c_S \equiv c_T$ are the longitudinal and shear wave speeds).
+
+- **Passivity vs. weak-form / dynamic-stiffness structure:** For any passive impedance
+  $\mathbf{t} = -\mathbf{Z}\mathbf{v}$ ($\frac{1}{2}(\mathbf{Z} + \mathbf{Z}^{\mathsf{T}}) \succeq \mathbf{0}$),
+  the outgoing boundary power is strictly nonnegative,
+  $$
+  P_{\text{imp}}(t) = -\int_{\Gamma_{\text{imp}}} \mathbf{v}^{\mathsf{T}} \mathbf{t}\,dS
+  = \int_{\Gamma_{\text{imp}}} \mathbf{v}^{\mathsf{T}} \mathbf{Z}\mathbf{v}\,dS \ge 0.
+  $$
+  However, the boundary weak form $\int_{\Gamma_{\text{imp}}} \mathbf{w}^{\mathsf{T}} \mathbf{Z}\mathbf{v}\,dS$
+  is **not** symmetric in general (for general passive $\mathbf{Z}$ or distinct test/velocity fields
+  $\mathbf{w} \neq \mathbf{v}$), and in the frequency domain the assembled dynamic stiffness
+  $\mathbf{K} - \omega^2\mathbf{M} + \mathrm{i}\omega\mathbf{D}$ is complex (not a real SPD matrix).
+  (In implicit time stepping such as Generalized-$\alpha$, a symmetric $\mathbf{Z} = \mathbf{Z}^{\mathsf{T}} \succ \mathbf{0}$
+  adds a symmetric positive-semidefinite real damping matrix $\mathbf{D}_{\text{imp}} \succeq \mathbf{0}$
+  to the effective real tangent $\alpha_m\mathbf{M} + \alpha_f\gamma\Delta t\,\mathbf{D} + \alpha_f\beta\Delta t^2\mathbf{K}$.)
+- **Incidence accuracy and anisotropic generalization:** The isotropic impedance
+  $\mathbf{Z}_{\text{LK}} = \rho[c_P\mathbf{n}\mathbf{n}^{\mathsf{T}} + c_S(\mathbf{I}_3 - \mathbf{n}\mathbf{n}^{\mathsf{T}})]$
+  is **exact at normal incidence** ($\theta = 0$), whereas at oblique incidence angle $\theta$ a plane
+  SH wave suffers power reflection
+  $R(\theta) = \left(\frac{1 - \cos\theta}{1 + \cos\theta}\right)^2$, yielding
+  $R(60^\circ) = 1/9$ ($11.1\%$ reflected power) at $\theta = 60^\circ$; broadband oblique-incidence
+  absorption ($R < 10^{-3}$) therefore requires `AdeCfsPml` or acoustic `ABL`. In general anisotropic
+  crystals, the exact normal-incidence impedance generalizes to the Christoffel impedance matrix
+  $\mathbf{Z}(\mathbf{n}) = \sqrt{\rho\,\mathbf{Q}(\mathbf{n})}$, where $Q_{ik}(\mathbf{n}) = C^{\text{lab}}_{ijkl} n_j n_l$.
 
 ### 2.7 Displacement-form ADE-CFS-PML (`AdeCfsPml`) and acoustic ABL
 

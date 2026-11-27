@@ -1251,16 +1251,9 @@ impl StaggeredVirieuxGrid {
         let mut periodic = periodic_axes;
         for bc in &plan.boundary_conditions {
             if let MechanicalBoundaryConditionIR::Periodic { pair_id } = &bc.bc {
-                let low = pair_id.to_ascii_lowercase();
-                if low.contains('x') {
-                    periodic[0] = true;
-                }
-                if low.contains('y') {
-                    periodic[1] = true;
-                }
-                if low.contains('z') {
-                    periodic[2] = true;
-                }
+                let axis = fullmag_ir::parse_canonical_fdm_periodic_axis(pair_id)
+                    .map_err(EngineError::new)?;
+                periodic[axis] = true;
             }
         }
 

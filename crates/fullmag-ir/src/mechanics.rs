@@ -174,6 +174,101 @@ pub enum MechanicalBoundaryConditionIR {
     },
 }
 
+/// Parsed mechanical boundary face selector (`[x-, x+, y-, y+, z-, z+]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MechanicalFaceSelector {
+    pub faces: [bool; 6],
+    /// `true` when `all`/`outer`/`exterior`/`boundary` was requested (matches curved exterior facets too).
+    pub all_exterior: bool,
+}
+
+/// Strictly parse `<face_spec>` or `<owner>:<face_spec>` for a mechanical BC surface.
+///
+/// Fails closed on empty owner/face components or any unrecognized face selector token.
+pub fn parse_mechanical_surface_spec(
+    raw: &str,
+) -> Result<(Option<&str>, MechanicalFaceSelector), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("unassigned_mechanical_bc_face: surface selector must not be empty".to_string());
+    }
+    let (owner_opt, face_spec) = if let Some((owner, face)) = trimmed.split_once(':') {
+        let owner_t = owner.trim();
+        let face_t = face.trim();
+        if owner_t.is_empty() {
+            return Err(format!(
+                "unassigned_mechanical_bc_owner: surface selector '{raw}' has an empty owner prefix before ':'"
+            ));
+        }
+        if face_t.is_empty() {
+            return Err(format!(
+                "unassigned_mechanical_bc_face: surface selector '{raw}' has an empty face selector after ':'"
+            ));
+        }
+        (Some(owner_t), face_t)
+    } else {
+        (None, trimmed)
+    };
+
+    let mut faces = [false; 6];
+    let mut all_exterior = false;
+    let mut token_count = 0usize;
+    for part in face_spec.split([',', ';', ' ', '\t']) {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        token_count += 1;
+        match tok.to_ascii_lowercase().as_str() {
+            "x-" | "xmin" | "x_min" | "left" | "-x" => faces[0] = true,
+            "x+" | "xmax" | "x_max" | "right" | "+x" => faces[1] = true,
+            "y-" | "ymin" | "y_min" | "front" | "-y" => faces[2] = true,
+            "y+" | "ymax" | "y_max" | "back" | "+y" => faces[3] = true,
+            "z-" | "zmin" | "z_min" | "bottom" | "-z" => faces[4] = true,
+            "z+" | "zmax" | "z_max" | "top" | "+z" => faces[5] = true,
+            "all" | "outer" | "exterior" | "boundary" => {
+                faces = [true; 6];
+                all_exterior = true;
+            }
+            _ => {
+                return Err(format!(
+                    "unassigned_mechanical_bc_face: unrecognized mechanical boundary face token '{tok}' in surface '{raw}'; expected x-/x+/y-/y+/z-/z+ or all/outer/exterior/boundary"
+                ));
+            }
+        }
+    }
+    if token_count == 0 {
+        return Err(format!(
+            "unassigned_mechanical_bc_face: surface selector '{raw}' contains no valid face tokens"
+        ));
+    }
+    Ok((
+        owner_opt,
+        MechanicalFaceSelector {
+            faces,
+            all_exterior,
+        },
+    ))
+}
+
+/// Strictly parse canonical FDM periodic axis `pair_id` into axis index `0 (x)`, `1 (y)`, or `2 (z)`.
+///
+/// Fails closed on unassigned or non-canonical `pair_id` tokens (e.g. `unassigned_pair_38`).
+pub fn parse_canonical_fdm_periodic_axis(pair_id: &str) -> Result<usize, String> {
+    let low = pair_id.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "x" | "x_faces" | "x_pair" | "periodic_x" | "x-x+" | "x+x-" | "x-:x+" | "x+:x-"
+        | "x-,x+" | "x+,x-" | "x-/x+" | "x+/x-" | "xmin_xmax" | "x_min_x_max" => Ok(0),
+        "y" | "y_faces" | "y_pair" | "periodic_y" | "y-y+" | "y+y-" | "y-:y+" | "y+:y-"
+        | "y-,y+" | "y+,y-" | "y-/y+" | "y+/y-" | "ymin_ymax" | "y_min_y_max" => Ok(1),
+        "z" | "z_faces" | "z_pair" | "periodic_z" | "z-z+" | "z+z-" | "z-:z+" | "z+:z-"
+        | "z-,z+" | "z+,z-" | "z-/z+" | "z+/z-" | "zmin_zmax" | "z_min_z_max" => Ok(2),
+        _ => Err(format!(
+            "unassigned_mechanical_periodic_pair: mechanical periodic pair_id '{pair_id}' does not resolve to a canonical FDM axis pair (x/y/z, x_faces/y_faces/z_faces, x_pair/y_pair/z_pair, x-x+/y-y+/z-z+)"
+        )),
+    }
+}
+
 /// Multi-domain elasticity module attached to an FM (`Ω_FM`) or NM (`Ω_NM`) object.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ObjectElasticityModuleIR {

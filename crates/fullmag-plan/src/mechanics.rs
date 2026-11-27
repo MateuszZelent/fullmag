@@ -13,16 +13,16 @@
 //! - Certified `EquilibriumMechanicalStateIR` gate & forced-GPU fail-closed guard.
 
 use fullmag_ir::{
-    AbsorbingBoundaryProfileIR, AnisotropyReferenceIR, AxisBoundary, ElasticBodyIR,
-    ElasticMaterialIR, EnergyTermIR, EquilibriumMechanicalStateIR, FdmElastodynamicsPlanIR,
-    FdmMechanicalLayoutIR, FdmMechanicalModeIR, FdmMechanicalSolverKindIR, FemCellTypeIR,
-    FemMagnetoelasticPlanIR, FemMechanicalModeIR, FemMechanicalPlanIR, FemMechanicalSolverKindIR,
-    FemMechanicalTimeSchemeIR, FemMeshPartIR, FemObjectSegmentIR, GeometryEntryIR, GridDimensions,
-    InitialMagnetizationIR, InterfaceCellThetaPlanIR, MagnetIR, MagnetostrictionLawIR, MaterialIR,
-    MechanicalBoundaryConditionIR, MechanicalDampingIR, MechanicalLoadIR, MechanicsIR, MeshIR,
-    ObjectMagnetoelasticModuleIR, PhysicsObjectTypeIR, ProblemIR, ResolvedAbsorbingLayerPlanIR,
-    ResolvedAcousticDrivePlanIR, ResolvedElasticMaterialPlanIR, ResolvedFdmMechanicalBcPlanIR,
-    StiffnessTensorIR, StudyIR,
+    parse_canonical_fdm_periodic_axis, parse_mechanical_surface_spec, AbsorbingBoundaryProfileIR,
+    AnisotropyReferenceIR, AxisBoundary, ElasticBodyIR, ElasticMaterialIR, EnergyTermIR,
+    EquilibriumMechanicalStateIR, FdmElastodynamicsPlanIR, FdmMechanicalLayoutIR,
+    FdmMechanicalModeIR, FdmMechanicalSolverKindIR, FemCellTypeIR, FemMagnetoelasticPlanIR,
+    FemMechanicalModeIR, FemMechanicalPlanIR, FemMechanicalSolverKindIR, FemMechanicalTimeSchemeIR,
+    FemMeshPartIR, FemObjectSegmentIR, GeometryEntryIR, GridDimensions, InitialMagnetizationIR,
+    InterfaceCellThetaPlanIR, MagnetIR, MagnetostrictionLawIR, MaterialIR,
+    MechanicalBoundaryConditionIR, MechanicalDampingIR, MechanicalLoadIR, MechanicsIR, MeshIR, ObjectMagnetoelasticModuleIR, PhysicsObjectTypeIR, ProblemIR,
+    ResolvedAbsorbingLayerPlanIR, ResolvedAcousticDrivePlanIR, ResolvedElasticMaterialPlanIR,
+    ResolvedFdmMechanicalBcPlanIR, StiffnessTensorIR, StudyIR,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -2015,6 +2015,15 @@ fn orthonormal_tangent_pair(normal: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     (e1, e2)
 }
 
+const CARDINAL_NORMALS: [[f64; 3]; 6] = [
+    [-1.0, 0.0, 0.0],
+    [1.0, 0.0, 0.0],
+    [0.0, -1.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, -1.0],
+    [0.0, 0.0, 1.0],
+];
+
 struct MechanicalComponentInfo {
     /// Per-material volume [m^3] belonging to this geometric connected component.
     material_volumes: BTreeMap<usize, f64>,
@@ -2022,14 +2031,8 @@ struct MechanicalComponentInfo {
     centroid: [f64; 3],
     /// World bounding box `(min, max)` [m].
     bbox: ([f64; 3], [f64; 3]),
-    /// Global domain faces `[x-, x+, y-, y+, z-, z+]` touched by this component.
-    touches_global_face: [bool; 6],
-    /// Per-material object faces `[x-, x+, y-, y+, z-, z+]` touched by this component.
-    touches_object_face: BTreeMap<usize, [bool; 6]>,
     /// Material indices present in this component.
     member_indices: Vec<usize>,
-    /// All object aliases belonging to this component.
-    aliases: BTreeSet<String>,
 }
 
 struct SharedContactPoint {
@@ -2038,69 +2041,878 @@ struct SharedContactPoint {
     point: [f64; 3],
 }
 
-fn match_surface_to_component(
-    surface: &str,
-    comp: &MechanicalComponentInfo,
-    mat_aliases: &[BTreeSet<String>],
-) -> (bool, [bool; 6]) {
-    if let Some((owner, face_spec)) = surface.split_once(':') {
-        let owner_trimmed = owner.trim();
-        if !comp.aliases.contains(owner_trimmed) {
-            return (false, [false; 6]);
+/// One concrete exposed exterior boundary face (FDM voxel face or FEM exterior facet).
+struct ExposedBoundaryFace {
+    comp_idx: usize,
+    mat_idx: usize,
+    normal: [f64; 3],
+    area: f64,
+    centroid: [f64; 3],
+    /// Cardinal face match mask `[x-, x+, y-, y+, z-, z+]` for object-scoped selector.
+    object_face_mask: [bool; 6],
+    /// Cardinal face match mask `[x-, x+, y-, y+, z-, z+]` for global (unscoped) selector.
+    global_face_mask: [bool; 6],
+    /// Quantized vertex keys for shared-node Dirichlet conflict detection.
+    vertex_keys: Vec<[i64; 3]>,
+}
+
+struct FemMechanicalBoundaryFacet {
+    comp_idx: usize,
+    mat_idx: usize,
+    face_nodes: Vec<u32>,
+    qverts: Vec<[i64; 3]>,
+    normal: [f64; 3],
+    area: f64,
+    centroid: [f64; 3],
+}
+
+struct ResolvedConcreteMechanicalBcs {
+    /// For each entry in `problem.mechanical_bcs`, the matched exposed face indices.
+    matched_faces_by_bc: Vec<Vec<usize>>,
+    /// Unit lattice vectors from validated `Periodic` BCs + `problem.pbc`.
+    periodic_axis_vecs: Vec<[f64; 3]>,
+}
+
+fn push_unique_axis_vec(axes: &mut Vec<[f64; 3]>, dir: [f64; 3]) {
+    let unit = normalize3(dir);
+    if !axes.iter().any(|existing| dot3(*existing, unit).abs() > 1.0 - 1e-6) {
+        axes.push(unit);
+    }
+}
+
+/// Strictly resolve FDM `MechanicalBoundaryConditionIR::Periodic` entries against `mech_grid`
+/// and merge validated periodic axes with `problem.pbc`.
+fn resolve_fdm_periodic_bcs(
+    problem: &ProblemIR,
+    dims: [usize; 3],
+    material_id_mask: &[u16],
+    pbc_periodic: [bool; 3],
+) -> Result<([bool; 3], Vec<[f64; 3]>), PlanError> {
+    let [nx, ny, nz] = dims;
+    let axis_names = ["x", "y", "z"];
+    let mut bc_axes = [false; 3];
+    let mut seen_pair_ids: BTreeSet<String> = BTreeSet::new();
+    let mut errors = Vec::new();
+
+    for (index, bc) in problem.mechanical_bcs.iter().enumerate() {
+        let MechanicalBoundaryConditionIR::Periodic { pair_id } = bc else {
+            continue;
+        };
+        let pid = pair_id.trim();
+        if !seen_pair_ids.insert(pid.to_string()) {
+            errors.push(format!(
+                "duplicate_mechanical_periodic_pair: mechanical_bcs[{index}] duplicates periodic pair_id '{pid}'"
+            ));
+            continue;
         }
-        let parsed = parse_clamped_face_mask(face_spec);
-        if !parsed.iter().any(|&b| b) {
-            // Non-cardinal named surface on this object.
-            return (true, [false; 6]);
+        let axis = match parse_canonical_fdm_periodic_axis(pid) {
+            Ok(a) => a,
+            Err(err) => {
+                errors.push(format!("mechanical_bcs[{index}]: {err}"));
+                continue;
+            }
+        };
+        if bc_axes[axis] {
+            errors.push(format!(
+                "duplicate_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') targets axis '{}' which already has a periodic mechanical BC",
+                axis_names[axis]
+            ));
+            continue;
         }
-        let mut matched = [false; 6];
-        let mut any = false;
-        for (&m_idx, obj_faces) in &comp.touches_object_face {
-            if mat_aliases
-                .get(m_idx)
-                .is_some_and(|set| set.contains(owner_trimmed))
-            {
-                for f in 0..6 {
-                    if parsed[f] && obj_faces[f] {
-                        matched[f] = true;
-                        any = true;
+        if dims[axis] < 2 {
+            errors.push(format!(
+                "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') along axis '{}' requires >= 2 cells so opposite faces are distinct (got {})",
+                axis_names[axis], dims[axis]
+            ));
+            continue;
+        }
+
+        // Verify both opposite slices along `axis` have non-empty active mechanical support
+        // with an exact 1-to-1 matching transverse active footprint (equal face count & area).
+        let mut active_minus = 0usize;
+        let mut active_plus = 0usize;
+        let mut mismatches = 0usize;
+        match axis {
+            0 => {
+                for iz in 0..nz {
+                    for iy in 0..ny {
+                        let a0 = material_id_mask[(iz * ny + iy) * nx] > 0;
+                        let a1 = material_id_mask[(iz * ny + iy) * nx + (nx - 1)] > 0;
+                        active_minus += usize::from(a0);
+                        active_plus += usize::from(a1);
+                        if a0 != a1 {
+                            mismatches += 1;
+                        }
+                    }
+                }
+            }
+            1 => {
+                for iz in 0..nz {
+                    for ix in 0..nx {
+                        let a0 = material_id_mask[(iz * ny) * nx + ix] > 0;
+                        let a1 = material_id_mask[(iz * ny + (ny - 1)) * nx + ix] > 0;
+                        active_minus += usize::from(a0);
+                        active_plus += usize::from(a1);
+                        if a0 != a1 {
+                            mismatches += 1;
+                        }
+                    }
+                }
+            }
+            _ => {
+                for iy in 0..ny {
+                    for ix in 0..nx {
+                        let a0 = material_id_mask[iy * nx + ix] > 0;
+                        let a1 = material_id_mask[((nz - 1) * ny + iy) * nx + ix] > 0;
+                        active_minus += usize::from(a0);
+                        active_plus += usize::from(a1);
+                        if a0 != a1 {
+                            mismatches += 1;
+                        }
                     }
                 }
             }
         }
-        (any, matched)
-    } else {
-        let parsed = parse_clamped_face_mask(surface);
-        if !parsed.iter().any(|&b| b) {
-            // Unscoped non-cardinal global named surface.
-            return (true, [false; 6]);
+        if active_minus == 0 || active_plus == 0 {
+            errors.push(format!(
+                "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') has empty opposite boundary support along '{}' (minus_faces={active_minus}, plus_faces={active_plus})",
+                axis_names[axis]
+            ));
+            continue;
         }
-        let mut matched = [false; 6];
-        let mut any = false;
-        for f in 0..6 {
-            if parsed[f] && comp.touches_global_face[f] {
-                matched[f] = true;
-                any = true;
-            }
+        if mismatches > 0 {
+            errors.push(format!(
+                "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') has mismatched opposite boundary geometry along '{}' ({mismatches} unmatched transverse face pairs; minus_faces={active_minus}, plus_faces={active_plus})",
+                axis_names[axis]
+            ));
+            continue;
         }
-        (any, matched)
+        bc_axes[axis] = true;
     }
+
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+
+    let mech_periodic = [
+        pbc_periodic[0] || bc_axes[0],
+        pbc_periodic[1] || bc_axes[1],
+        pbc_periodic[2] || bc_axes[2],
+    ];
+    let mut periodic_axis_vecs = Vec::new();
+    if mech_periodic[0] {
+        push_unique_axis_vec(&mut periodic_axis_vecs, [1.0, 0.0, 0.0]);
+    }
+    if mech_periodic[1] {
+        push_unique_axis_vec(&mut periodic_axis_vecs, [0.0, 1.0, 0.0]);
+    }
+    if mech_periodic[2] {
+        push_unique_axis_vec(&mut periodic_axis_vecs, [0.0, 0.0, 1.0]);
+    }
+    Ok((mech_periodic, periodic_axis_vecs))
 }
 
-fn face_normal_area_center(face_idx: usize, bbox: ([f64; 3], [f64; 3])) -> ([f64; 3], f64, [f64; 3]) {
-    let (mn, mx) = bbox;
-    let dx = (mx[0] - mn[0]).max(1e-18);
-    let dy = (mx[1] - mn[1]).max(1e-18);
-    let dz = (mx[2] - mn[2]).max(1e-18);
-    let mid = [0.5 * (mn[0] + mx[0]), 0.5 * (mn[1] + mx[1]), 0.5 * (mn[2] + mx[2])];
-    match face_idx {
-        0 => ([-1.0, 0.0, 0.0], dy * dz, [mn[0], mid[1], mid[2]]),
-        1 => ([1.0, 0.0, 0.0], dy * dz, [mx[0], mid[1], mid[2]]),
-        2 => ([0.0, -1.0, 0.0], dx * dz, [mid[0], mn[1], mid[2]]),
-        3 => ([0.0, 1.0, 0.0], dx * dz, [mid[0], mx[1], mid[2]]),
-        4 => ([0.0, 0.0, -1.0], dx * dy, [mid[0], mid[1], mn[2]]),
-        _ => ([0.0, 0.0, 1.0], dx * dy, [mid[0], mid[1], mx[2]]),
+/// Build the concrete list of exposed exterior voxel faces on `mech_grid`.
+fn build_fdm_exposed_faces(
+    dims: [usize; 3],
+    mech_origin_m: [f64; 3],
+    cell_size: [f64; 3],
+    mech_periodic: [bool; 3],
+    material_id_mask: &[u16],
+    cell_to_comp: &[usize],
+) -> Vec<ExposedBoundaryFace> {
+    let [nx, ny, nz] = dims;
+    let [dx, dy, dz] = cell_size;
+    let mut faces = Vec::new();
+
+    let is_active_cell = |ix: isize, iy: isize, iz: isize| -> bool {
+        let resolve = |c: isize, n: usize, per: bool| -> Option<usize> {
+            if c >= 0 && (c as usize) < n {
+                Some(c as usize)
+            } else if per && n > 0 {
+                Some(c.rem_euclid(n as isize) as usize)
+            } else {
+                None
+            }
+        };
+        let (Some(x), Some(y), Some(z)) = (
+            resolve(ix, nx, mech_periodic[0]),
+            resolve(iy, ny, mech_periodic[1]),
+            resolve(iz, nz, mech_periodic[2]),
+        ) else {
+            return false;
+        };
+        material_id_mask[(z * ny + y) * nx + x] > 0
+    };
+
+    let wrap_vertex = |v: usize, n: usize, per: bool| -> i64 {
+        if per && n > 0 {
+            (v % n) as i64
+        } else {
+            v as i64
+        }
+    };
+
+    for iz in 0..nz {
+        let z0 = mech_origin_m[2] + (iz as f64) * dz;
+        let zc = z0 + 0.5 * dz;
+        for iy in 0..ny {
+            let y0 = mech_origin_m[1] + (iy as f64) * dy;
+            let yc = y0 + 0.5 * dy;
+            for ix in 0..nx {
+                let flat = (iz * ny + iy) * nx + ix;
+                let mat_id = material_id_mask[flat];
+                if mat_id == 0 {
+                    continue;
+                }
+                let mat_idx = (mat_id - 1) as usize;
+                let comp_idx = cell_to_comp[flat];
+                let x0 = mech_origin_m[0] + (ix as f64) * dx;
+                let xc = x0 + 0.5 * dx;
+
+                let x_i = ix as isize;
+                let y_i = iy as isize;
+                let z_i = iz as isize;
+                let candidates: [(usize, bool, bool, f64, [f64; 3], [(usize, usize, usize); 4]); 6] = [
+                    (
+                        0,
+                        !is_active_cell(x_i - 1, y_i, z_i),
+                        !mech_periodic[0] && ix == 0,
+                        dy * dz,
+                        [x0, yc, zc],
+                        [(ix, iy, iz), (ix, iy + 1, iz), (ix, iy, iz + 1), (ix, iy + 1, iz + 1)],
+                    ),
+                    (
+                        1,
+                        !is_active_cell(x_i + 1, y_i, z_i),
+                        !mech_periodic[0] && ix + 1 == nx,
+                        dy * dz,
+                        [x0 + dx, yc, zc],
+                        [
+                            (ix + 1, iy, iz),
+                            (ix + 1, iy + 1, iz),
+                            (ix + 1, iy, iz + 1),
+                            (ix + 1, iy + 1, iz + 1),
+                        ],
+                    ),
+                    (
+                        2,
+                        !is_active_cell(x_i, y_i - 1, z_i),
+                        !mech_periodic[1] && iy == 0,
+                        dx * dz,
+                        [xc, y0, zc],
+                        [(ix, iy, iz), (ix + 1, iy, iz), (ix, iy, iz + 1), (ix + 1, iy, iz + 1)],
+                    ),
+                    (
+                        3,
+                        !is_active_cell(x_i, y_i + 1, z_i),
+                        !mech_periodic[1] && iy + 1 == ny,
+                        dx * dz,
+                        [xc, y0 + dy, zc],
+                        [
+                            (ix, iy + 1, iz),
+                            (ix + 1, iy + 1, iz),
+                            (ix, iy + 1, iz + 1),
+                            (ix + 1, iy + 1, iz + 1),
+                        ],
+                    ),
+                    (
+                        4,
+                        !is_active_cell(x_i, y_i, z_i - 1),
+                        !mech_periodic[2] && iz == 0,
+                        dx * dy,
+                        [xc, yc, z0],
+                        [(ix, iy, iz), (ix + 1, iy, iz), (ix, iy + 1, iz), (ix + 1, iy + 1, iz)],
+                    ),
+                    (
+                        5,
+                        !is_active_cell(x_i, y_i, z_i + 1),
+                        !mech_periodic[2] && iz + 1 == nz,
+                        dx * dy,
+                        [xc, yc, z0 + dz],
+                        [
+                            (ix, iy, iz + 1),
+                            (ix + 1, iy, iz + 1),
+                            (ix, iy + 1, iz + 1),
+                            (ix + 1, iy + 1, iz + 1),
+                        ],
+                    ),
+                ];
+
+                for (f, exposed, on_global, area, centroid, corners) in candidates {
+                    if !exposed {
+                        continue;
+                    }
+                    let mut object_face_mask = [false; 6];
+                    object_face_mask[f] = true;
+                    let mut global_face_mask = [false; 6];
+                    global_face_mask[f] = on_global;
+                    let vertex_keys = corners
+                        .iter()
+                        .map(|&(vx, vy, vz)| {
+                            [
+                                wrap_vertex(vx, nx, mech_periodic[0]),
+                                wrap_vertex(vy, ny, mech_periodic[1]),
+                                wrap_vertex(vz, nz, mech_periodic[2]),
+                            ]
+                        })
+                        .collect();
+                    faces.push(ExposedBoundaryFace {
+                        comp_idx,
+                        mat_idx,
+                        normal: CARDINAL_NORMALS[f],
+                        area,
+                        centroid,
+                        object_face_mask,
+                        global_face_mask,
+                        vertex_keys,
+                    });
+                }
+            }
+        }
     }
+    faces
+}
+
+/// Strictly validate FEM `MechanicalBoundaryConditionIR::Periodic` pairs against
+/// `mesh.periodic_boundary_pairs`, `mesh.periodic_node_pairs`, and mechanical exterior facets.
+fn resolve_fem_periodic_bcs(
+    problem: &ProblemIR,
+    mesh: &MeshIR,
+    boundary_facets: &[FemMechanicalBoundaryFacet],
+    face_tol: f64,
+) -> Result<(BTreeSet<Vec<[i64; 3]>>, Vec<[f64; 3]>), PlanError> {
+    let mut periodic_axis_vecs = Vec::new();
+    if let Some(pbc) = problem.pbc.as_ref() {
+        if matches!(pbc.axes[0], AxisBoundary::Periodic) {
+            push_unique_axis_vec(&mut periodic_axis_vecs, [1.0, 0.0, 0.0]);
+        }
+        if matches!(pbc.axes[1], AxisBoundary::Periodic) {
+            push_unique_axis_vec(&mut periodic_axis_vecs, [0.0, 1.0, 0.0]);
+        }
+        if matches!(pbc.axes[2], AxisBoundary::Periodic) {
+            push_unique_axis_vec(&mut periodic_axis_vecs, [0.0, 0.0, 1.0]);
+        }
+    }
+
+    let mech_boundary_nodes: BTreeSet<u32> = boundary_facets
+        .iter()
+        .flat_map(|f| f.face_nodes.iter().copied())
+        .collect();
+    let mut seen_pair_ids: BTreeSet<String> = BTreeSet::new();
+    let mut periodic_seam_face_keys: BTreeSet<Vec<[i64; 3]>> = BTreeSet::new();
+    let mut errors = Vec::new();
+
+    for (index, bc) in problem.mechanical_bcs.iter().enumerate() {
+        let MechanicalBoundaryConditionIR::Periodic { pair_id } = bc else {
+            continue;
+        };
+        let pid = pair_id.trim();
+        if pid.is_empty() {
+            errors.push(format!(
+                "unassigned_mechanical_periodic_pair: mechanical_bcs[{index}].pair_id must not be empty"
+            ));
+            continue;
+        }
+        if !seen_pair_ids.insert(pid.to_string()) {
+            errors.push(format!(
+                "duplicate_mechanical_periodic_pair: mechanical_bcs[{index}] duplicates periodic pair_id '{pid}'"
+            ));
+            continue;
+        }
+        let matching_pairs: Vec<&fullmag_ir::MeshPeriodicBoundaryPairIR> = mesh
+            .periodic_boundary_pairs
+            .iter()
+            .filter(|pair| pair.pair_id == pid)
+            .collect();
+        if matching_pairs.is_empty() {
+            errors.push(format!(
+                "unassigned_mechanical_periodic_pair: mechanical_bcs[{index}] references periodic pair_id '{pid}' which is not defined in mesh.periodic_boundary_pairs"
+            ));
+            continue;
+        }
+
+        let mut translation_opt: Option<[f64; 3]> = None;
+        let mut pair_tol = face_tol;
+        let mut translation_err = false;
+        for pair in &matching_pairs {
+            let Some(t) = pair.translation else {
+                errors.push(format!(
+                    "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') periodic boundary pair is missing a finite lattice translation vector"
+                ));
+                translation_err = true;
+                break;
+            };
+            if !t.iter().all(|v| v.is_finite()) || norm3(t) <= 1e-18 {
+                errors.push(format!(
+                    "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') periodic translation {:?} must be finite and non-zero",
+                    t
+                ));
+                translation_err = true;
+                break;
+            }
+            if let Some(tol) = pair.tolerance {
+                if tol.is_finite() && tol > 0.0 {
+                    pair_tol = pair_tol.max(tol);
+                }
+            }
+            if let Some(prev) = translation_opt {
+                let diff = [t[0] - prev[0], t[1] - prev[1], t[2] - prev[2]];
+                if norm3(diff) > pair_tol {
+                    errors.push(format!(
+                        "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') has inconsistent periodic_boundary_pairs translations {:?} vs {:?}",
+                        prev, t
+                    ));
+                    translation_err = true;
+                    break;
+                }
+            } else {
+                translation_opt = Some(t);
+            }
+        }
+        if translation_err {
+            continue;
+        }
+        let translation = translation_opt.expect("non-empty matching_pairs checked above");
+
+        let mut node_map: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut src_nodes: BTreeSet<u32> = BTreeSet::new();
+        let mut dst_nodes: BTreeSet<u32> = BTreeSet::new();
+        let mut pair_bad = false;
+        for np in mesh
+            .periodic_node_pairs
+            .iter()
+            .filter(|np| np.pair_id == pid)
+        {
+            let a = np.node_a;
+            let b = np.node_b;
+            if (a as usize) >= mesh.nodes.len() || (b as usize) >= mesh.nodes.len() || a == b {
+                errors.push(format!(
+                    "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') has invalid periodic node pair ({a}, {b})"
+                ));
+                pair_bad = true;
+                break;
+            }
+            let a_mech = mech_boundary_nodes.contains(&a);
+            let b_mech = mech_boundary_nodes.contains(&b);
+            if !a_mech && !b_mech {
+                // Air-only periodic seam node pair outside Omega_mech.
+                continue;
+            }
+            if a_mech != b_mech {
+                errors.push(format!(
+                    "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') pairs mechanical boundary node with non-mechanical/interior node ({a}, {b})"
+                ));
+                pair_bad = true;
+                break;
+            }
+            let pa = mesh.nodes[a as usize];
+            let pb = mesh.nodes[b as usize];
+            let residual = [
+                (pb[0] - pa[0]) - translation[0],
+                (pb[1] - pa[1]) - translation[1],
+                (pb[2] - pa[2]) - translation[2],
+            ];
+            if norm3(residual) > pair_tol {
+                errors.push(format!(
+                    "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') node pair ({a}, {b}) violates translation bijection (residual={:.3e} m > tol={:.3e} m)",
+                    norm3(residual),
+                    pair_tol
+                ));
+                pair_bad = true;
+                break;
+            }
+            if !src_nodes.insert(a) || !dst_nodes.insert(b) {
+                errors.push(format!(
+                    "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') periodic node pairs do not form a 1-to-1 bijection"
+                ));
+                pair_bad = true;
+                break;
+            }
+            node_map.insert(a, b);
+        }
+        if pair_bad {
+            continue;
+        }
+        if node_map.is_empty() || !src_nodes.is_disjoint(&dst_nodes) {
+            errors.push(format!(
+                "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') resolved no disjoint mechanical boundary periodic node bijection"
+            ));
+            continue;
+        }
+
+        let mut src_facets: Vec<&FemMechanicalBoundaryFacet> = Vec::new();
+        let mut dst_facets: Vec<&FemMechanicalBoundaryFacet> = Vec::new();
+        for facet in boundary_facets {
+            if facet.face_nodes.iter().all(|nid| src_nodes.contains(nid)) {
+                src_facets.push(facet);
+            } else if facet.face_nodes.iter().all(|nid| dst_nodes.contains(nid)) {
+                dst_facets.push(facet);
+            }
+        }
+        if src_facets.is_empty() || dst_facets.is_empty() {
+            errors.push(format!(
+                "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') requires non-empty paired opposing mechanical boundary facets (src={}, dst={})",
+                src_facets.len(),
+                dst_facets.len()
+            ));
+            continue;
+        }
+        if src_facets.len() != dst_facets.len() {
+            errors.push(format!(
+                "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') has unequal opposing facet counts (src={}, dst={})",
+                src_facets.len(),
+                dst_facets.len()
+            ));
+            continue;
+        }
+
+        let mut area_src = 0.0_f64;
+        let mut area_dst = 0.0_f64;
+        let mut n_src = [0.0_f64; 3];
+        let mut n_dst = [0.0_f64; 3];
+        for f in &src_facets {
+            area_src += f.area;
+            for a in 0..3 {
+                n_src[a] += f.area * f.normal[a];
+            }
+        }
+        for f in &dst_facets {
+            area_dst += f.area;
+            for a in 0..3 {
+                n_dst[a] += f.area * f.normal[a];
+            }
+        }
+        let area_tol = 1e-6 * area_src.max(area_dst).max(1e-30);
+        if (area_src - area_dst).abs() > area_tol {
+            errors.push(format!(
+                "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') opposing facet areas mismatch ({area_src:.6e} m^2 vs {area_dst:.6e} m^2)"
+            ));
+            continue;
+        }
+        let normal_dot = dot3(normalize3(n_src), normalize3(n_dst));
+        if normal_dot > -0.99 {
+            errors.push(format!(
+                "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') paired surfaces do not have opposing outward normals (n_src . n_dst = {normal_dot:.6})"
+            ));
+            continue;
+        }
+
+        let dst_node_sets: BTreeSet<Vec<u32>> = dst_facets
+            .iter()
+            .map(|f| {
+                let mut sorted = f.face_nodes.clone();
+                sorted.sort_unstable();
+                sorted
+            })
+            .collect();
+        let mut matched_dst: BTreeSet<Vec<u32>> = BTreeSet::new();
+        let mut bijection_ok = true;
+        for f in &src_facets {
+            let mut mapped: Vec<u32> = f
+                .face_nodes
+                .iter()
+                .filter_map(|nid| node_map.get(nid).copied())
+                .collect();
+            mapped.sort_unstable();
+            if mapped.len() != f.face_nodes.len()
+                || !dst_node_sets.contains(&mapped)
+                || !matched_dst.insert(mapped)
+            {
+                bijection_ok = false;
+                break;
+            }
+        }
+        if !bijection_ok {
+            errors.push(format!(
+                "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') source and destination facets do not form a 1-to-1 translation bijection"
+            ));
+            continue;
+        }
+
+        let mut overlap = false;
+        for f in src_facets.iter().chain(dst_facets.iter()) {
+            if !periodic_seam_face_keys.insert(f.qverts.clone()) {
+                overlap = true;
+            }
+        }
+        if overlap {
+            errors.push(format!(
+                "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') overlaps boundary facets already claimed by another periodic pair"
+            ));
+            continue;
+        }
+        push_unique_axis_vec(&mut periodic_axis_vecs, translation);
+    }
+
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+    Ok((periodic_seam_face_keys, periodic_axis_vecs))
+}
+
+/// Strictly resolve all mechanical BCs against concrete exposed boundary faces/facets and
+/// fail closed on unknown face selectors, unknown/non-elastic owners, empty support, or
+/// conflicting Dirichlet constraints on any shared face/facet or shared boundary vertex.
+fn validate_and_resolve_concrete_mechanical_bcs(
+    problem: &ProblemIR,
+    exposed_faces: &[ExposedBoundaryFace],
+    mat_aliases: &[BTreeSet<String>],
+    periodic_axis_vecs: Vec<[f64; 3]>,
+) -> Result<ResolvedConcreteMechanicalBcs, PlanError> {
+    const COMP_NAMES: [&str; 3] = ["x", "y", "z"];
+    let mut errors = Vec::new();
+    let mut matched_faces_by_bc: Vec<Vec<usize>> = Vec::with_capacity(problem.mechanical_bcs.len());
+
+    let resolve_surface =
+        |pointer: &str, raw_surface: &str, errors: &mut Vec<String>| -> Option<Vec<usize>> {
+            let (owner_opt, selector) = match parse_mechanical_surface_spec(raw_surface) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    errors.push(format!("{pointer}: {err}"));
+                    return None;
+                }
+            };
+            if let Some(owner) = owner_opt {
+                let owner_known = mat_aliases.iter().any(|set| set.contains(owner));
+                if !owner_known {
+                    errors.push(format!(
+                        "unassigned_mechanical_bc_owner: {pointer} references unknown or non-elastic owner '{owner}' in surface '{raw_surface}'"
+                    ));
+                    return None;
+                }
+            }
+            let matched: Vec<usize> = exposed_faces
+                .iter()
+                .enumerate()
+                .filter_map(|(face_idx, face)| {
+                    if let Some(owner) = owner_opt {
+                        if !mat_aliases
+                            .get(face.mat_idx)
+                            .is_some_and(|set| set.contains(owner))
+                        {
+                            return None;
+                        }
+                    }
+                    if selector.all_exterior {
+                        return Some(face_idx);
+                    }
+                    let mask = if owner_opt.is_some() {
+                        &face.object_face_mask
+                    } else {
+                        &face.global_face_mask
+                    };
+                    if (0..6).any(|f| selector.faces[f] && mask[f]) {
+                        Some(face_idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if matched.is_empty() {
+                errors.push(format!(
+                    "mechanical_bc_empty_support: {pointer} surface '{raw_surface}' resolved to 0 exposed exterior mechanical boundary faces"
+                ));
+                return None;
+            }
+            Some(matched)
+        };
+
+    let mut face_dirichlet: Vec<[Option<(f64, usize)>; 3]> = vec![[None; 3]; exposed_faces.len()];
+    let mut face_roller_oblique: Vec<Vec<([f64; 3], usize)>> = vec![Vec::new(); exposed_faces.len()];
+    let mut vertex_dirichlet: BTreeMap<[i64; 3], [Option<(f64, usize)>; 3]> = BTreeMap::new();
+    let mut vertex_roller_oblique: BTreeMap<[i64; 3], Vec<([f64; 3], usize)>> = BTreeMap::new();
+    let mut reported_conflicts: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
+
+    let mut record_comp = |slot: &mut [Option<(f64, usize)>; 3],
+                           comp: usize,
+                           val: f64,
+                           bc_idx: usize,
+                           where_label: &str,
+                           errors: &mut Vec<String>| {
+        if let Some((prev_val, prev_bc)) = slot[comp] {
+            let tol = 1e-15 * (1.0 + val.abs().max(prev_val.abs()));
+            if (val - prev_val).abs() > tol
+                && reported_conflicts.insert((prev_bc.min(bc_idx), prev_bc.max(bc_idx), comp))
+            {
+                errors.push(format!(
+                    "conflicting_mechanical_dirichlet_bc: mechanical_bcs[{prev_bc}] and mechanical_bcs[{bc_idx}] assign conflicting displacement component u_{} ({prev_val:.6e} m vs {val:.6e} m) on {where_label}",
+                    COMP_NAMES[comp]
+                ));
+            }
+        } else {
+            slot[comp] = Some((val, bc_idx));
+        }
+    };
+
+    for (bc_idx, bc) in problem.mechanical_bcs.iter().enumerate() {
+        let label = format!("mechanical_bcs[{bc_idx}]");
+        match bc {
+            MechanicalBoundaryConditionIR::Periodic { .. } => {
+                matched_faces_by_bc.push(Vec::new());
+            }
+            MechanicalBoundaryConditionIR::TractionFree { surface }
+            | MechanicalBoundaryConditionIR::PrescribedTraction { surface, .. }
+            | MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+                let matched =
+                    resolve_surface(&format!("{label}.surface"), surface, &mut errors)
+                        .unwrap_or_default();
+                matched_faces_by_bc.push(matched);
+            }
+            MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } => {
+                let mut union_set = BTreeSet::new();
+                for (fidx, face_str) in faces.iter().enumerate() {
+                    if let Some(m) =
+                        resolve_surface(&format!("{label}.faces[{fidx}]"), face_str, &mut errors)
+                    {
+                        union_set.extend(m);
+                    }
+                }
+                matched_faces_by_bc.push(union_set.into_iter().collect());
+            }
+            MechanicalBoundaryConditionIR::Clamped { surface } => {
+                let matched =
+                    resolve_surface(&format!("{label}.surface"), surface, &mut errors)
+                        .unwrap_or_default();
+                for &face_idx in &matched {
+                    for comp in 0..3 {
+                        record_comp(
+                            &mut face_dirichlet[face_idx],
+                            comp,
+                            0.0,
+                            bc_idx,
+                            "shared boundary face",
+                            &mut errors,
+                        );
+                    }
+                    for &vk in &exposed_faces[face_idx].vertex_keys {
+                        let vslot = vertex_dirichlet.entry(vk).or_insert([None; 3]);
+                        for comp in 0..3 {
+                            record_comp(
+                                vslot,
+                                comp,
+                                0.0,
+                                bc_idx,
+                                "shared boundary node/edge",
+                                &mut errors,
+                            );
+                        }
+                    }
+                }
+                matched_faces_by_bc.push(matched);
+            }
+            MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, u } => {
+                let matched =
+                    resolve_surface(&format!("{label}.surface"), surface, &mut errors)
+                        .unwrap_or_default();
+                for &face_idx in &matched {
+                    for comp in 0..3 {
+                        record_comp(
+                            &mut face_dirichlet[face_idx],
+                            comp,
+                            u[comp],
+                            bc_idx,
+                            "shared boundary face",
+                            &mut errors,
+                        );
+                    }
+                    for &vk in &exposed_faces[face_idx].vertex_keys {
+                        let vslot = vertex_dirichlet.entry(vk).or_insert([None; 3]);
+                        for comp in 0..3 {
+                            record_comp(
+                                vslot,
+                                comp,
+                                u[comp],
+                                bc_idx,
+                                "shared boundary node/edge",
+                                &mut errors,
+                            );
+                        }
+                    }
+                }
+                matched_faces_by_bc.push(matched);
+            }
+            MechanicalBoundaryConditionIR::RollerSymmetry { surface } => {
+                let matched =
+                    resolve_surface(&format!("{label}.surface"), surface, &mut errors)
+                        .unwrap_or_default();
+                for &face_idx in &matched {
+                    let n = exposed_faces[face_idx].normal;
+                    let cardinal_axis = (0..3).find(|&a| n[a].abs() > 1.0 - 1e-6);
+                    if let Some(axis) = cardinal_axis {
+                        record_comp(
+                            &mut face_dirichlet[face_idx],
+                            axis,
+                            0.0,
+                            bc_idx,
+                            "shared boundary face",
+                            &mut errors,
+                        );
+                        for &vk in &exposed_faces[face_idx].vertex_keys {
+                            let vslot = vertex_dirichlet.entry(vk).or_insert([None; 3]);
+                            record_comp(
+                                vslot,
+                                axis,
+                                0.0,
+                                bc_idx,
+                                "shared boundary node/edge",
+                                &mut errors,
+                            );
+                        }
+                    } else {
+                        face_roller_oblique[face_idx].push((n, bc_idx));
+                        for &vk in &exposed_faces[face_idx].vertex_keys {
+                            vertex_roller_oblique.entry(vk).or_default().push((n, bc_idx));
+                        }
+                    }
+                }
+                matched_faces_by_bc.push(matched);
+            }
+        }
+    }
+
+    // Verify any oblique RollerSymmetry normal constraint `n . u = 0` against prescribed 3-vectors.
+    let mut check_oblique = |slot: &[Option<(f64, usize)>; 3],
+                             obliques: &[([f64; 3], usize)],
+                             where_label: &str,
+                             errors: &mut Vec<String>| {
+        if obliques.is_empty() {
+            return;
+        }
+        if let (Some((u0, b0)), Some((u1, _)), Some((u2, _))) = (slot[0], slot[1], slot[2]) {
+            let u = [u0, u1, u2];
+            let tol = 1e-15 * (1.0 + norm3(u));
+            for &(n, r_bc) in obliques {
+                let un = dot3(n, u);
+                if un.abs() > tol && reported_conflicts.insert((b0.min(r_bc), b0.max(r_bc), 3)) {
+                    errors.push(format!(
+                        "conflicting_mechanical_dirichlet_bc: mechanical_bcs[{b0}] and roller_symmetry mechanical_bcs[{r_bc}] disagree on normal displacement u . n = {un:.6e} m on {where_label}"
+                    ));
+                }
+            }
+        }
+    };
+    for (face_idx, obliques) in face_roller_oblique.iter().enumerate() {
+        check_oblique(
+            &face_dirichlet[face_idx],
+            obliques,
+            "shared boundary face",
+            &mut errors,
+        );
+    }
+    for (vk, obliques) in &vertex_roller_oblique {
+        if let Some(slot) = vertex_dirichlet.get(vk) {
+            check_oblique(slot, obliques, "shared boundary node/edge", &mut errors);
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+    Ok(ResolvedConcreteMechanicalBcs {
+        matched_faces_by_bc,
+        periodic_axis_vecs,
+    })
 }
 
 struct FredholmSummary {
@@ -2112,18 +2924,22 @@ struct FredholmSummary {
 /// (04 §4.1.2, 06 §1.6) across geometric connected components and shared-vertex contacts.
 ///
 /// Builds the explicit orthonormal RBM nullspace basis `R in R^{6k x r}` from:
-/// - `Clamped` / `PrescribedDisplacement` BCs,
-/// - `RollerSymmetry` plane-normal constraints (`t . n = 0`, `omega x n = 0`),
-/// - `Periodic` axis constraints,
+/// - `Clamped` / `PrescribedDisplacement` BCs resolved to concrete exposed faces/facets,
+/// - `RollerSymmetry` plane-normal constraints (`t . n = 0`, `omega x n = 0`) from actual face normals,
+/// - validated `Periodic` axis constraints,
 /// - shared-vertex hinge constraints `u_a(p) = u_b(p)` between non-face-bonded components.
-/// In quasistatics, enforces both external force/moment equilibrium `R^T f_ext = 0` and
-/// analytical magnetic/anisotropy rotational equilibrium & PSD stability on `R`.
+/// In quasistatics, integrates external traction force `F = sum_f A_f t` and torque
+/// `M = sum_f A_f (r_f - r_c) x t` by exact surface quadrature over actual exposed faces/facets,
+/// enforcing both `R^T f_ext = 0` and analytical magnetic/anisotropy rotational equilibrium & PSD stability on `R`.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_multicomponent_fredholm(
     problem: &ProblemIR,
     materials: &[ResolvedElasticMaterialPlanIR],
     propagated_cubic_axes: &[Option<[[f64; 3]; 2]>],
     components: &[MechanicalComponentInfo],
     shared_contacts: &[SharedContactPoint],
+    exposed_faces: &[ExposedBoundaryFace],
+    resolved_bcs: &ResolvedConcreteMechanicalBcs,
     is_quasistatic: bool,
 ) -> Result<FredholmSummary, PlanError> {
     if components.is_empty() {
@@ -2139,54 +2955,7 @@ fn evaluate_multicomponent_fredholm(
         .iter()
         .map(|m| (m.name.as_str(), m))
         .collect();
-    let mat_aliases: Vec<BTreeSet<String>> = materials
-        .iter()
-        .map(|m| object_aliases(problem, &m.object_id, &m.geometry_name))
-        .collect();
-
-    // Determine periodic axes from problem.pbc and mechanical_bcs::Periodic.
-    let mut pbc_axes = problem.pbc.as_ref().map_or([false; 3], |pbc| {
-        [
-            matches!(pbc.axes[0], AxisBoundary::Periodic),
-            matches!(pbc.axes[1], AxisBoundary::Periodic),
-            matches!(pbc.axes[2], AxisBoundary::Periodic),
-        ]
-    });
-    let mut extra_periodic_pairs = BTreeSet::new();
-    for bc in &problem.mechanical_bcs {
-        if let MechanicalBoundaryConditionIR::Periodic { pair_id } = bc {
-            let low = pair_id.trim().to_ascii_lowercase();
-            extra_periodic_pairs.insert(low.clone());
-            if low == "x" || low.ends_with("_x") || low.starts_with("x_") || low.contains("x-") {
-                pbc_axes[0] = true;
-            } else if low == "y" || low.ends_with("_y") || low.starts_with("y_") || low.contains("y-") {
-                pbc_axes[1] = true;
-            } else if low == "z" || low.ends_with("_z") || low.starts_with("z_") || low.contains("z-") {
-                pbc_axes[2] = true;
-            }
-        }
-    }
-    let periodic_axis_vecs: Vec<[f64; 3]> = {
-        let mut axes = Vec::new();
-        if pbc_axes[0] {
-            axes.push([1.0, 0.0, 0.0]);
-        }
-        if pbc_axes[1] {
-            axes.push([0.0, 1.0, 0.0]);
-        }
-        if pbc_axes[2] {
-            axes.push([0.0, 0.0, 1.0]);
-        }
-        if axes.len() < extra_periodic_pairs.len() {
-            // Unrecognized pair_id names: conservatively treat count >= 2 as eliminating all 3 rotations.
-            if extra_periodic_pairs.len() >= 2 {
-                axes = vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-            } else if axes.is_empty() {
-                axes.push([1.0, 0.0, 0.0]);
-            }
-        }
-        axes
-    };
+    let periodic_axis_vecs = &resolved_bcs.periodic_axis_vecs;
 
     // Group geometric components into contact clusters via shared-vertex hinges.
     let mut cluster_dsu = DisjointSet::new(components.len());
@@ -2239,12 +3008,10 @@ fn evaluate_multicomponent_fredholm(
             rows.push(row);
         };
 
-        for (loc, &c_idx) in cluster_comps.iter().enumerate() {
-            let comp = &components[c_idx];
+        // Periodic axes constrain rigid rotations orthogonal to each periodic lattice vector.
+        for loc in 0..k {
             let base = 6 * loc;
-
-            // Periodic axes constrain rotations orthogonal to each periodic axis.
-            for &axis in &periodic_axis_vecs {
+            for &axis in periodic_axis_vecs {
                 let (e1, e2) = orthonormal_tangent_pair(axis);
                 let mut r1 = vec![0.0_f64; n_dof];
                 let mut r2 = vec![0.0_f64; n_dof];
@@ -2255,46 +3022,60 @@ fn evaluate_multicomponent_fredholm(
                 constraint_rows.push(r1);
                 constraint_rows.push(r2);
             }
+        }
 
-            for bc in &problem.mechanical_bcs {
-                match bc {
-                    MechanicalBoundaryConditionIR::Clamped { surface }
-                    | MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, .. } => {
-                        let (matched, _) = match_surface_to_component(surface, comp, &mat_aliases);
-                        if matched {
-                            for d in 0..6 {
-                                add_unit_row(&mut constraint_rows, base + d);
-                            }
+        // Resolve RBM constraints directly from matched concrete exposed faces/facets.
+        let mut comp_fully_clamped = vec![false; k];
+        let mut comp_roller_normals: Vec<Vec<[f64; 3]>> = vec![Vec::new(); k];
+        for (bc_idx, bc) in problem.mechanical_bcs.iter().enumerate() {
+            let matched = &resolved_bcs.matched_faces_by_bc[bc_idx];
+            match bc {
+                MechanicalBoundaryConditionIR::Clamped { .. }
+                | MechanicalBoundaryConditionIR::PrescribedDisplacement { .. } => {
+                    for &face_idx in matched {
+                        let face = &exposed_faces[face_idx];
+                        if let Some(&loc) = local_index.get(&face.comp_idx) {
+                            comp_fully_clamped[loc] = true;
                         }
                     }
-                    MechanicalBoundaryConditionIR::RollerSymmetry { surface } => {
-                        let (matched, face_mask) =
-                            match_surface_to_component(surface, comp, &mat_aliases);
-                        if matched {
-                            for f in 0..6 {
-                                if !face_mask[f] {
-                                    continue;
-                                }
-                                let (n, _, _) = face_normal_area_center(f, comp.bbox);
-                                let (e1, e2) = orthonormal_tangent_pair(n);
-                                // t . n = 0
-                                let mut rt = vec![0.0_f64; n_dof];
-                                // omega . e1 = 0, omega . e2 = 0 (since omega x d . n = 0 for all d in plane)
-                                let mut rw1 = vec![0.0_f64; n_dof];
-                                let mut rw2 = vec![0.0_f64; n_dof];
-                                for a in 0..3 {
-                                    rt[base + a] = n[a];
-                                    rw1[base + 3 + a] = e1[a];
-                                    rw2[base + 3 + a] = e2[a];
-                                }
-                                constraint_rows.push(rt);
-                                constraint_rows.push(rw1);
-                                constraint_rows.push(rw2);
-                            }
-                        }
-                    }
-                    _ => {}
                 }
+                MechanicalBoundaryConditionIR::RollerSymmetry { .. } => {
+                    for &face_idx in matched {
+                        let face = &exposed_faces[face_idx];
+                        if let Some(&loc) = local_index.get(&face.comp_idx) {
+                            let n = normalize3(face.normal);
+                            if !comp_roller_normals[loc]
+                                .iter()
+                                .any(|existing| dot3(*existing, n).abs() > 1.0 - 1e-6)
+                            {
+                                comp_roller_normals[loc].push(n);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for loc in 0..k {
+            let base = 6 * loc;
+            if comp_fully_clamped[loc] {
+                for d in 0..6 {
+                    add_unit_row(&mut constraint_rows, base + d);
+                }
+            }
+            for &n in &comp_roller_normals[loc] {
+                let (e1, e2) = orthonormal_tangent_pair(n);
+                let mut rt = vec![0.0_f64; n_dof];
+                let mut rw1 = vec![0.0_f64; n_dof];
+                let mut rw2 = vec![0.0_f64; n_dof];
+                for a in 0..3 {
+                    rt[base + a] = n[a];
+                    rw1[base + 3 + a] = e1[a];
+                    rw2[base + 3 + a] = e2[a];
+                }
+                constraint_rows.push(rt);
+                constraint_rows.push(rw1);
+                constraint_rows.push(rw2);
             }
         }
 
@@ -2400,48 +3181,38 @@ fn evaluate_multicomponent_fredholm(
         }
 
         // 1. Quasistatic external load Fredholm balance: R^T f_ext == 0.
+        // Integrated by EXACT discrete surface quadrature over matched exposed voxel faces / FEM facets!
         let mut f_ext = vec![0.0_f64; n_dof];
         let mut ext_load_scale = 0.0_f64;
+        for (bc_idx, bc) in problem.mechanical_bcs.iter().enumerate() {
+            let MechanicalBoundaryConditionIR::PrescribedTraction { t, .. } = bc else {
+                continue;
+            };
+            for &face_idx in &resolved_bcs.matched_faces_by_bc[bc_idx] {
+                let face = &exposed_faces[face_idx];
+                let Some(&loc) = local_index.get(&face.comp_idx) else {
+                    continue;
+                };
+                let comp = &components[face.comp_idx];
+                let base = 6 * loc;
+                let force = [face.area * t[0], face.area * t[1], face.area * t[2]];
+                let lever = [
+                    face.centroid[0] - comp.centroid[0],
+                    face.centroid[1] - comp.centroid[1],
+                    face.centroid[2] - comp.centroid[2],
+                ];
+                let moment = cross3(lever, force);
+                for a in 0..3 {
+                    f_ext[base + a] += force[a];
+                    f_ext[base + 3 + a] += moment[a] / l_ref;
+                }
+                ext_load_scale += norm3(force) + norm3(moment) / l_ref;
+            }
+        }
         for (loc, &c_idx) in cluster_comps.iter().enumerate() {
             let comp = &components[c_idx];
             let base = 6 * loc;
             let comp_vol: f64 = comp.material_volumes.values().sum();
-            for bc in &problem.mechanical_bcs {
-                if let MechanicalBoundaryConditionIR::PrescribedTraction { surface, t } = bc {
-                    let (matched, face_mask) =
-                        match_surface_to_component(surface, comp, &mat_aliases);
-                    if matched {
-                        let any_face = face_mask.iter().any(|&b| b);
-                        if any_face {
-                            for f in 0..6 {
-                                if !face_mask[f] {
-                                    continue;
-                                }
-                                let (_, area, center) = face_normal_area_center(f, comp.bbox);
-                                let force = [area * t[0], area * t[1], area * t[2]];
-                                let lever = [
-                                    center[0] - comp.centroid[0],
-                                    center[1] - comp.centroid[1],
-                                    center[2] - comp.centroid[2],
-                                ];
-                                let moment = cross3(lever, force);
-                                for a in 0..3 {
-                                    f_ext[base + a] += force[a];
-                                    f_ext[base + 3 + a] += moment[a] / l_ref;
-                                }
-                                ext_load_scale += norm3(force) + norm3(moment) / l_ref;
-                            }
-                        } else if norm3(*t) > 0.0 {
-                            let area = l_ref * l_ref;
-                            let force = [area * t[0], area * t[1], area * t[2]];
-                            for a in 0..3 {
-                                f_ext[base + a] += force[a];
-                            }
-                            ext_load_scale += norm3(force);
-                        }
-                    }
-                }
-            }
             for load in &problem.mechanical_loads {
                 match load {
                     MechanicalLoadIR::BodyForce { f } => {
@@ -2651,23 +3422,6 @@ struct DisjointSet {
     parent: Vec<usize>,
 }
 
-fn parse_clamped_face_mask(face_spec: &str) -> [bool; 6] {
-    let mut mask = [false; 6];
-    for raw in face_spec.split([',', ';', ' ']) {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "x-" | "xmin" | "x_min" | "left" | "-x" => mask[0] = true,
-            "x+" | "xmax" | "x_max" | "right" | "+x" => mask[1] = true,
-            "y-" | "ymin" | "y_min" | "front" | "-y" => mask[2] = true,
-            "y+" | "ymax" | "y_max" | "back" | "+y" => mask[3] = true,
-            "z-" | "zmin" | "z_min" | "bottom" | "-z" => mask[4] = true,
-            "z+" | "zmax" | "z_max" | "top" | "+z" => mask[5] = true,
-            "all" | "outer" | "exterior" | "boundary" => mask = [true; 6],
-            _ => {}
-        }
-    }
-    mask
-}
-
 /// Validates 3D Virieux staggered-grid mask topology (02 §2.1):
 /// 1. Every non-periodic 3D axis has at least 2 cells (`N_alpha >= 2`).
 /// 2. Every active cell not pinned by a clamped/prescribed-displacement face belongs to at least
@@ -2710,20 +3464,20 @@ fn validate_virieux_3d_topology(
             | MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, .. } => surface,
             _ => continue,
         };
-        if let Some((owner, face_spec)) = surface.split_once(':') {
-            let owner_trimmed = owner.trim();
-            let fmask = parse_clamped_face_mask(face_spec);
+        let Ok((owner_opt, selector)) = parse_mechanical_surface_spec(surface) else {
+            continue;
+        };
+        if let Some(owner_trimmed) = owner_opt {
             for (m_idx, aliases) in obj_aliases.iter().enumerate() {
                 if aliases.contains(owner_trimmed) {
                     for f in 0..6 {
-                        per_object_clamped_faces[m_idx][f] |= fmask[f];
+                        per_object_clamped_faces[m_idx][f] |= selector.faces[f];
                     }
                 }
             }
         } else {
-            let fmask = parse_clamped_face_mask(surface);
             for f in 0..6 {
-                global_clamped_faces[f] |= fmask[f];
+                global_clamped_faces[f] |= selector.faces[f];
             }
         }
     }
@@ -3123,8 +3877,6 @@ pub(crate) fn lower_fdm_mechanics(
     // Voxelize material_id_mask (0 = air/void, 1..=M = material index + 1).
     let mut material_id_mask = vec![0u16; total_cells];
     let mut cell_counts = vec![0u64; rows.len()];
-    let mut obj_cell_min = vec![[usize::MAX; 3]; rows.len()];
-    let mut obj_cell_max = vec![[0usize; 3]; rows.len()];
     for iz in 0..nz {
         let z = mech_origin_m[2] + (iz as f64 + 0.5) * cell_size[2];
         for iy in 0..ny {
@@ -3136,12 +3888,6 @@ pub(crate) fn lower_fdm_mechanics(
                     if shape.contains([x, y, z]).unwrap_or(false) {
                         material_id_mask[idx] = (m_idx + 1) as u16;
                         cell_counts[m_idx] += 1;
-                        obj_cell_min[m_idx][0] = obj_cell_min[m_idx][0].min(ix);
-                        obj_cell_min[m_idx][1] = obj_cell_min[m_idx][1].min(iy);
-                        obj_cell_min[m_idx][2] = obj_cell_min[m_idx][2].min(iz);
-                        obj_cell_max[m_idx][0] = obj_cell_max[m_idx][0].max(ix);
-                        obj_cell_max[m_idx][1] = obj_cell_max[m_idx][1].max(iy);
-                        obj_cell_max[m_idx][2] = obj_cell_max[m_idx][2].max(iz);
                         break;
                     }
                 }
@@ -3170,13 +3916,18 @@ pub(crate) fn lower_fdm_mechanics(
         ]
     });
 
+    // Strictly resolve & validate Periodic mechanical BCs against mech_grid geometry.
+    let (mech_periodic, periodic_axis_vecs) =
+        resolve_fdm_periodic_bcs(problem, [nx, ny, nz], &material_id_mask, pbc_periodic)?;
+
     // Compute exact localized 4-cell Virieux shear-edge stabilizers (P1.3).
     let interface_cell_thetas =
-        compute_fdm_interface_thetas([nx, ny, nz], pbc_periodic, &material_id_mask, &mut rows);
+        compute_fdm_interface_thetas([nx, ny, nz], mech_periodic, &material_id_mask, &mut rows);
 
     // Build exact 3D active-voxel connected components via BFS on material_id_mask (P1.6).
     let cell_vol = cell_size[0] * cell_size[1] * cell_size[2];
     let mut visited = vec![false; total_cells];
+    let mut cell_to_comp = vec![0usize; total_cells];
     let mut components: Vec<MechanicalComponentInfo> = Vec::new();
     let mut queue: VecDeque<(usize, usize, usize)> = VecDeque::new();
     for sz in 0..nz {
@@ -3186,6 +3937,7 @@ pub(crate) fn lower_fdm_mechanics(
                 if visited[start_flat] || material_id_mask[start_flat] == 0 {
                     continue;
                 }
+                let comp_idx = components.len();
                 visited[start_flat] = true;
                 queue.push_back((sx, sy, sz));
                 let mut mat_vols: BTreeMap<usize, f64> = BTreeMap::new();
@@ -3193,11 +3945,10 @@ pub(crate) fn lower_fdm_mechanics(
                 let mut sum_pos = [0.0_f64; 3];
                 let mut bmin = [f64::INFINITY; 3];
                 let mut bmax = [f64::NEG_INFINITY; 3];
-                let mut touches_global = [false; 6];
-                let mut touches_obj: BTreeMap<usize, [bool; 6]> = BTreeMap::new();
 
                 while let Some((ix, iy, iz)) = queue.pop_front() {
                     let flat = (iz * ny + iy) * nx + ix;
+                    cell_to_comp[flat] = comp_idx;
                     let m_idx = (material_id_mask[flat] - 1) as usize;
                     *mat_vols.entry(m_idx).or_insert(0.0) += cell_vol;
                     total_island_cells += 1;
@@ -3215,44 +3966,6 @@ pub(crate) fn lower_fdm_mechanics(
                     bmax[1] = bmax[1].max(y0 + cell_size[1]);
                     bmax[2] = bmax[2].max(z0 + cell_size[2]);
 
-                    if !pbc_periodic[0] && ix == 0 {
-                        touches_global[0] = true;
-                    }
-                    if !pbc_periodic[0] && ix + 1 == nx {
-                        touches_global[1] = true;
-                    }
-                    if !pbc_periodic[1] && iy == 0 {
-                        touches_global[2] = true;
-                    }
-                    if !pbc_periodic[1] && iy + 1 == ny {
-                        touches_global[3] = true;
-                    }
-                    if !pbc_periodic[2] && iz == 0 {
-                        touches_global[4] = true;
-                    }
-                    if !pbc_periodic[2] && iz + 1 == nz {
-                        touches_global[5] = true;
-                    }
-                    let ofaces = touches_obj.entry(m_idx).or_insert([false; 6]);
-                    if !pbc_periodic[0] && ix == obj_cell_min[m_idx][0] {
-                        ofaces[0] = true;
-                    }
-                    if !pbc_periodic[0] && ix == obj_cell_max[m_idx][0] {
-                        ofaces[1] = true;
-                    }
-                    if !pbc_periodic[1] && iy == obj_cell_min[m_idx][1] {
-                        ofaces[2] = true;
-                    }
-                    if !pbc_periodic[1] && iy == obj_cell_max[m_idx][1] {
-                        ofaces[3] = true;
-                    }
-                    if !pbc_periodic[2] && iz == obj_cell_min[m_idx][2] {
-                        ofaces[4] = true;
-                    }
-                    if !pbc_periodic[2] && iz == obj_cell_max[m_idx][2] {
-                        ofaces[5] = true;
-                    }
-
                     // 6-connected active-voxel neighbors (with PBC wrapping).
                     let nbrs = [
                         (ix as isize - 1, iy as isize, iz as isize),
@@ -3265,21 +3978,21 @@ pub(crate) fn lower_fdm_mechanics(
                     for (nx_i, ny_i, nz_i) in nbrs {
                         let rx = if nx_i >= 0 && (nx_i as usize) < nx {
                             Some(nx_i as usize)
-                        } else if pbc_periodic[0] && nx > 1 {
+                        } else if mech_periodic[0] && nx > 1 {
                             Some(nx_i.rem_euclid(nx as isize) as usize)
                         } else {
                             None
                         };
                         let ry = if ny_i >= 0 && (ny_i as usize) < ny {
                             Some(ny_i as usize)
-                        } else if pbc_periodic[1] && ny > 1 {
+                        } else if mech_periodic[1] && ny > 1 {
                             Some(ny_i.rem_euclid(ny as isize) as usize)
                         } else {
                             None
                         };
                         let rz = if nz_i >= 0 && (nz_i as usize) < nz {
                             Some(nz_i as usize)
-                        } else if pbc_periodic[2] && nz > 1 {
+                        } else if mech_periodic[2] && nz > 1 {
                             Some(nz_i.rem_euclid(nz as isize) as usize)
                         } else {
                             None
@@ -3296,11 +4009,6 @@ pub(crate) fn lower_fdm_mechanics(
 
                 let inv_cnt = 1.0 / (total_island_cells.max(1) as f64);
                 let member_indices: Vec<usize> = mat_vols.keys().copied().collect();
-                let mut aliases = BTreeSet::new();
-                for &m_idx in &member_indices {
-                    let r = &rows[m_idx].resolved;
-                    aliases.extend(object_aliases(problem, &r.object_id, &r.geometry_name));
-                }
                 components.push(MechanicalComponentInfo {
                     material_volumes: mat_vols,
                     centroid: [
@@ -3309,14 +4017,33 @@ pub(crate) fn lower_fdm_mechanics(
                         sum_pos[2] * inv_cnt,
                     ],
                     bbox: (bmin, bmax),
-                    touches_global_face: touches_global,
-                    touches_object_face: touches_obj,
                     member_indices,
-                    aliases,
                 });
             }
         }
     }
+
+    // Build concrete exposed exterior voxel faces and strictly validate & resolve all mechanical BCs.
+    let exposed_faces = build_fdm_exposed_faces(
+        [nx, ny, nz],
+        mech_origin_m,
+        cell_size,
+        mech_periodic,
+        &material_id_mask,
+        &cell_to_comp,
+    );
+    let materials_resolved: Vec<ResolvedElasticMaterialPlanIR> =
+        rows.iter().map(|r| r.resolved.clone()).collect();
+    let mat_aliases: Vec<BTreeSet<String>> = materials_resolved
+        .iter()
+        .map(|m| object_aliases(problem, &m.object_id, &m.geometry_name))
+        .collect();
+    let resolved_bcs = validate_and_resolve_concrete_mechanical_bcs(
+        problem,
+        &exposed_faces,
+        &mat_aliases,
+        periodic_axis_vecs,
+    )?;
 
     // Layout selection: N_z == 1 -> automatic PlaneStress2D!
     let policy = extract_mechanical_policy(problem);
@@ -3334,8 +4061,6 @@ pub(crate) fn lower_fdm_mechanics(
         FdmMechanicalLayoutIR::Virieux3d
     };
 
-    let materials_resolved: Vec<ResolvedElasticMaterialPlanIR> =
-        rows.iter().map(|r| r.resolved.clone()).collect();
     let propagated_axes_by_mat: Vec<Option<[[f64; 3]; 2]>> =
         rows.iter().map(|r| r.propagated_cubic_axes).collect();
 
@@ -3347,7 +4072,7 @@ pub(crate) fn lower_fdm_mechanics(
             problem,
             &materials_resolved,
             [nx, ny, nz],
-            pbc_periodic,
+            mech_periodic,
             &material_id_mask,
             has_air_voids,
         )?;
@@ -3476,11 +4201,13 @@ pub(crate) fn lower_fdm_mechanics(
         &propagated_axes_by_mat,
         &components,
         &[],
+        &exposed_faces,
+        &resolved_bcs,
         mode == FdmMechanicalModeIR::Quasistatic,
     )?;
 
     // Linear solver selection, SpectralZThomasPcg guard, & manual scheme/solver compatibility (P2.2).
-    let lateral_periodic = pbc_periodic[0] && pbc_periodic[1];
+    let lateral_periodic = mech_periodic[0] && mech_periodic[1];
     let spectral_eligible = lateral_periodic && !has_air_voids && mech_cells[2] > 1;
     let (requested_linear_solver, resolved_linear_solver) = match policy.mechanical_solver.as_deref()
     {
@@ -3698,14 +4425,16 @@ pub(crate) struct FemMechanicsLoweringOutput {
     pub cubic_axes_by_object: BTreeMap<String, [[f64; 3]; 2]>,
 }
 
-fn cell_volume(mesh: &MeshIR, cell_idx: usize) -> f64 {
+fn cell_volume_and_centroid(mesh: &MeshIR, cell_idx: usize) -> (f64, [f64; 3]) {
     let start = mesh.cells.offsets.get(cell_idx).copied().unwrap_or(0) as usize;
     let end = mesh.cells.offsets.get(cell_idx + 1).copied().unwrap_or(start as u32) as usize;
     if end <= start || end > mesh.cells.nodes.len() {
-        return 0.0;
+        return (0.0, [0.0; 3]);
     }
     let nodes = &mesh.cells.nodes[start..end];
-    let tet_vol = |i0: u32, i1: u32, i2: u32, i3: u32| -> f64 {
+    let mut total_vol = 0.0_f64;
+    let mut wsum = [0.0_f64; 3];
+    let mut accum_tet = |i0: u32, i1: u32, i2: u32, i3: u32| {
         let p0 = mesh.nodes[i0 as usize];
         let p1 = mesh.nodes[i1 as usize];
         let p2 = mesh.nodes[i2 as usize];
@@ -3713,29 +4442,60 @@ fn cell_volume(mesh: &MeshIR, cell_idx: usize) -> f64 {
         let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
         let b = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
         let c = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
-        (dot3(a, cross3(b, c))).abs() / 6.0
+        let v = (dot3(a, cross3(b, c))).abs() / 6.0;
+        total_vol += v;
+        for d in 0..3 {
+            wsum[d] += v * 0.25 * (p0[d] + p1[d] + p2[d] + p3[d]);
+        }
     };
     match mesh.cells.types.get(cell_idx).copied() {
         Some(FemCellTypeIR::Tet4) if nodes.len() >= 4 => {
-            tet_vol(nodes[0], nodes[1], nodes[2], nodes[3])
+            accum_tet(nodes[0], nodes[1], nodes[2], nodes[3]);
         }
         Some(FemCellTypeIR::Prism6) if nodes.len() >= 6 => {
-            tet_vol(nodes[0], nodes[1], nodes[2], nodes[3])
-                + tet_vol(nodes[1], nodes[2], nodes[3], nodes[4])
-                + tet_vol(nodes[2], nodes[3], nodes[4], nodes[5])
+            accum_tet(nodes[0], nodes[1], nodes[2], nodes[3]);
+            accum_tet(nodes[1], nodes[2], nodes[3], nodes[4]);
+            accum_tet(nodes[2], nodes[3], nodes[4], nodes[5]);
         }
         Some(FemCellTypeIR::Hex8) if nodes.len() >= 8 => {
-            tet_vol(nodes[0], nodes[1], nodes[3], nodes[4])
-                + tet_vol(nodes[1], nodes[2], nodes[3], nodes[6])
-                + tet_vol(nodes[4], nodes[5], nodes[6], nodes[1])
-                + tet_vol(nodes[4], nodes[6], nodes[7], nodes[3])
-                + tet_vol(nodes[1], nodes[3], nodes[4], nodes[6])
+            accum_tet(nodes[0], nodes[1], nodes[3], nodes[4]);
+            accum_tet(nodes[1], nodes[2], nodes[3], nodes[6]);
+            accum_tet(nodes[4], nodes[5], nodes[6], nodes[1]);
+            accum_tet(nodes[4], nodes[6], nodes[7], nodes[3]);
+            accum_tet(nodes[1], nodes[3], nodes[4], nodes[6]);
         }
         Some(FemCellTypeIR::Pyramid5) if nodes.len() >= 5 => {
-            tet_vol(nodes[0], nodes[1], nodes[2], nodes[4])
-                + tet_vol(nodes[0], nodes[2], nodes[3], nodes[4])
+            accum_tet(nodes[0], nodes[1], nodes[2], nodes[4]);
+            accum_tet(nodes[0], nodes[2], nodes[3], nodes[4]);
         }
-        _ => 0.0,
+        _ => {}
+    }
+    if total_vol > 0.0 {
+        (
+            total_vol,
+            [
+                wsum[0] / total_vol,
+                wsum[1] / total_vol,
+                wsum[2] / total_vol,
+            ],
+        )
+    } else {
+        let mut avg = [0.0_f64; 3];
+        let mut cnt = 0usize;
+        for &nid in nodes {
+            if let Some(&p) = mesh.nodes.get(nid as usize) {
+                for d in 0..3 {
+                    avg[d] += p[d];
+                }
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            let inv = 1.0 / (cnt as f64);
+            (0.0, [avg[0] * inv, avg[1] * inv, avg[2] * inv])
+        } else {
+            (0.0, [0.0; 3])
+        }
     }
 }
 
@@ -3793,6 +4553,57 @@ fn polygon_face_area(mesh: &MeshIR, face_nodes: &[u32]) -> f64 {
         area += 0.5 * norm3(cross3(e1, e2));
     }
     area
+}
+
+fn polygon_face_area_centroid_normal(
+    mesh: &MeshIR,
+    face_nodes: &[u32],
+    interior_ref: [f64; 3],
+) -> (f64, [f64; 3], [f64; 3]) {
+    if face_nodes.len() < 3 {
+        return (0.0, [0.0; 3], [0.0, 0.0, 1.0]);
+    }
+    let Some(&p0) = mesh.nodes.get(face_nodes[0] as usize) else {
+        return (0.0, [0.0; 3], [0.0, 0.0, 1.0]);
+    };
+    let mut total_area = 0.0_f64;
+    let mut wcenter = [0.0_f64; 3];
+    let mut vec_area = [0.0_f64; 3];
+    for k in 1..(face_nodes.len() - 1) {
+        let (Some(&p1), Some(&p2)) = (
+            mesh.nodes.get(face_nodes[k] as usize),
+            mesh.nodes.get(face_nodes[k + 1] as usize),
+        ) else {
+            return (0.0, [0.0; 3], [0.0, 0.0, 1.0]);
+        };
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let cr = cross3(e1, e2);
+        let tri_area = 0.5 * norm3(cr);
+        total_area += tri_area;
+        for d in 0..3 {
+            wcenter[d] += tri_area * (p0[d] + p1[d] + p2[d]) / 3.0;
+            vec_area[d] += 0.5 * cr[d];
+        }
+    }
+    if total_area <= 0.0 {
+        return (0.0, p0, [0.0, 0.0, 1.0]);
+    }
+    let centroid = [
+        wcenter[0] / total_area,
+        wcenter[1] / total_area,
+        wcenter[2] / total_area,
+    ];
+    let mut normal = normalize3(vec_area);
+    let to_interior = [
+        interior_ref[0] - centroid[0],
+        interior_ref[1] - centroid[1],
+        interior_ref[2] - centroid[2],
+    ];
+    if dot3(normal, to_interior) > 0.0 {
+        normal = [-normal[0], -normal[1], -normal[2]];
+    }
+    (total_area, centroid, normal)
 }
 
 pub(crate) fn lower_fem_v2_mechanics(
@@ -4058,7 +4869,7 @@ pub(crate) fn lower_fem_v2_mechanics(
     };
 
     let mut cell_dsu = DisjointSet::new(cell_count);
-    let mut face_owner_cell: BTreeMap<Vec<[i64; 3]>, usize> = BTreeMap::new();
+    let mut face_owners: BTreeMap<Vec<[i64; 3]>, (usize, Vec<u32>, usize)> = BTreeMap::new();
     for ci in 0..cell_count {
         if cell_to_mat[ci].is_none() {
             continue;
@@ -4079,16 +4890,18 @@ pub(crate) fn lower_fem_v2_mechanics(
             if qverts.len() < 3 {
                 continue;
             }
-            if let Some(&prev_ci) = face_owner_cell.get(&qverts) {
-                cell_dsu.union(prev_ci, ci);
+            if let Some((prev_ci, _, count)) = face_owners.get_mut(&qverts) {
+                cell_dsu.union(*prev_ci, ci);
+                *count += 1;
             } else {
-                face_owner_cell.insert(qverts, ci);
+                face_owners.insert(qverts, (ci, face, 1));
             }
         }
     }
 
     let mut root_to_comp_idx: BTreeMap<usize, usize> = BTreeMap::new();
     let mut comp_cells: Vec<Vec<usize>> = Vec::new();
+    let mut cell_to_comp: Vec<Option<usize>> = vec![None; cell_count];
     for ci in 0..cell_count {
         if cell_to_mat[ci].is_none() {
             continue;
@@ -4100,86 +4913,44 @@ pub(crate) fn lower_fem_v2_mechanics(
             idx
         });
         comp_cells[comp_idx].push(ci);
+        cell_to_comp[ci] = Some(comp_idx);
     }
 
     let mut components: Vec<MechanicalComponentInfo> = Vec::with_capacity(comp_cells.len());
     let mut vertex_components: BTreeMap<[i64; 3], (BTreeSet<usize>, [f64; 3])> = BTreeMap::new();
+    let mut cell_centroids = vec![[0.0_f64; 3]; cell_count];
     for (comp_idx, cells) in comp_cells.iter().enumerate() {
         let mut mat_vols: BTreeMap<usize, f64> = BTreeMap::new();
         let mut total_vol = 0.0_f64;
         let mut weighted_center = [0.0_f64; 3];
         let mut bmin = [f64::INFINITY; 3];
         let mut bmax = [f64::NEG_INFINITY; 3];
-        let mut touches_global = [false; 6];
-        let mut touches_obj: BTreeMap<usize, [bool; 6]> = BTreeMap::new();
 
         for &ci in cells {
             let m_idx = cell_to_mat[ci].expect("active mechanical cell");
-            let vol = cell_volume(mesh, ci).max(1e-30);
+            let (vol_raw, c_center) = cell_volume_and_centroid(mesh, ci);
+            let vol = vol_raw.max(1e-30);
+            cell_centroids[ci] = c_center;
             *mat_vols.entry(m_idx).or_insert(0.0) += vol;
             total_vol += vol;
+            for a in 0..3 {
+                weighted_center[a] += vol * c_center[a];
+            }
 
             let start = mesh.cells.offsets.get(ci).copied().unwrap_or(0) as usize;
             let end = mesh.cells.offsets.get(ci + 1).copied().unwrap_or(start as u32) as usize;
             let nodes = &mesh.cells.nodes[start..end.min(mesh.cells.nodes.len())];
-            let mut csum = [0.0_f64; 3];
-            let mut ncnt = 0usize;
-            let ofaces = touches_obj.entry(m_idx).or_insert([false; 6]);
             for &nid in nodes {
                 if let Some(&pos) = mesh.nodes.get(nid as usize) {
                     for a in 0..3 {
-                        csum[a] += pos[a];
                         bmin[a] = bmin[a].min(pos[a]);
                         bmax[a] = bmax[a].max(pos[a]);
-                    }
-                    ncnt += 1;
-                    if (pos[0] - glob_bmin[0]).abs() <= face_tol {
-                        touches_global[0] = true;
-                    }
-                    if (pos[0] - glob_bmax[0]).abs() <= face_tol {
-                        touches_global[1] = true;
-                    }
-                    if (pos[1] - glob_bmin[1]).abs() <= face_tol {
-                        touches_global[2] = true;
-                    }
-                    if (pos[1] - glob_bmax[1]).abs() <= face_tol {
-                        touches_global[3] = true;
-                    }
-                    if (pos[2] - glob_bmin[2]).abs() <= face_tol {
-                        touches_global[4] = true;
-                    }
-                    if (pos[2] - glob_bmax[2]).abs() <= face_tol {
-                        touches_global[5] = true;
-                    }
-                    if (pos[0] - obj_bmin[m_idx][0]).abs() <= face_tol {
-                        ofaces[0] = true;
-                    }
-                    if (pos[0] - obj_bmax[m_idx][0]).abs() <= face_tol {
-                        ofaces[1] = true;
-                    }
-                    if (pos[1] - obj_bmin[m_idx][1]).abs() <= face_tol {
-                        ofaces[2] = true;
-                    }
-                    if (pos[1] - obj_bmax[m_idx][1]).abs() <= face_tol {
-                        ofaces[3] = true;
-                    }
-                    if (pos[2] - obj_bmin[m_idx][2]).abs() <= face_tol {
-                        ofaces[4] = true;
-                    }
-                    if (pos[2] - obj_bmax[m_idx][2]).abs() <= face_tol {
-                        ofaces[5] = true;
                     }
                     let qk = quantize_coord(pos);
                     let entry = vertex_components
                         .entry(qk)
                         .or_insert_with(|| (BTreeSet::new(), pos));
                     entry.0.insert(comp_idx);
-                }
-            }
-            if ncnt > 0 {
-                let inv_n = 1.0 / (ncnt as f64);
-                for a in 0..3 {
-                    weighted_center[a] += vol * csum[a] * inv_n;
                 }
             }
         }
@@ -4197,21 +4968,98 @@ pub(crate) fn lower_fem_v2_mechanics(
             ]
         };
         let member_indices: Vec<usize> = mat_vols.keys().copied().collect();
-        let mut aliases = BTreeSet::new();
-        for &m_idx in &member_indices {
-            let mat = &materials[m_idx];
-            aliases.extend(object_aliases(problem, &mat.object_id, &mat.geometry_name));
-        }
         components.push(MechanicalComponentInfo {
             material_volumes: mat_vols,
             centroid,
             bbox: (bmin, bmax),
-            touches_global_face: touches_global,
-            touches_object_face: touches_obj,
             member_indices,
-            aliases,
         });
     }
+
+    // Reconstruct exact exterior mechanical boundary facets (owner count == 1 on Omega_mech),
+    // validate Periodic pairs against mesh.periodic_boundary_pairs / periodic_node_pairs,
+    // and strictly validate & resolve all mechanical BCs against concrete exposed facets.
+    let mut all_boundary_facets: Vec<FemMechanicalBoundaryFacet> = Vec::new();
+    for (qverts, (ci, face_nodes, count)) in face_owners {
+        if count != 1 {
+            continue;
+        }
+        let (Some(comp_idx), Some(mat_idx)) = (cell_to_comp[ci], cell_to_mat[ci]) else {
+            continue;
+        };
+        let (area, centroid, normal) =
+            polygon_face_area_centroid_normal(mesh, &face_nodes, cell_centroids[ci]);
+        if area <= 1e-24 {
+            continue;
+        }
+        all_boundary_facets.push(FemMechanicalBoundaryFacet {
+            comp_idx,
+            mat_idx,
+            face_nodes,
+            qverts,
+            normal,
+            area,
+            centroid,
+        });
+    }
+    let (periodic_seam_face_keys, periodic_axis_vecs) =
+        resolve_fem_periodic_bcs(problem, mesh, &all_boundary_facets, face_tol)?;
+
+    let mut exposed_faces: Vec<ExposedBoundaryFace> = Vec::with_capacity(all_boundary_facets.len());
+    for facet in all_boundary_facets {
+        if periodic_seam_face_keys.contains(&facet.qverts) {
+            continue;
+        }
+        let mut object_face_mask = [false; 6];
+        let mut global_face_mask = [false; 6];
+        for f in 0..6 {
+            if dot3(facet.normal, CARDINAL_NORMALS[f]) <= 0.9 {
+                continue;
+            }
+            let axis = f / 2;
+            let is_max = (f % 2) == 1;
+            let obj_target = if is_max {
+                obj_bmax[facet.mat_idx][axis]
+            } else {
+                obj_bmin[facet.mat_idx][axis]
+            };
+            let glob_target = if is_max {
+                glob_bmax[axis]
+            } else {
+                glob_bmin[axis]
+            };
+            object_face_mask[f] = facet.face_nodes.iter().all(|&nid| {
+                mesh.nodes
+                    .get(nid as usize)
+                    .is_some_and(|p| (p[axis] - obj_target).abs() <= face_tol)
+            });
+            global_face_mask[f] = facet.face_nodes.iter().all(|&nid| {
+                mesh.nodes
+                    .get(nid as usize)
+                    .is_some_and(|p| (p[axis] - glob_target).abs() <= face_tol)
+            });
+        }
+        exposed_faces.push(ExposedBoundaryFace {
+            comp_idx: facet.comp_idx,
+            mat_idx: facet.mat_idx,
+            normal: facet.normal,
+            area: facet.area,
+            centroid: facet.centroid,
+            object_face_mask,
+            global_face_mask,
+            vertex_keys: facet.qverts,
+        });
+    }
+    let mat_aliases: Vec<BTreeSet<String>> = materials
+        .iter()
+        .map(|m| object_aliases(problem, &m.object_id, &m.geometry_name))
+        .collect();
+    let resolved_bcs = validate_and_resolve_concrete_mechanical_bcs(
+        problem,
+        &exposed_faces,
+        &mat_aliases,
+        periodic_axis_vecs,
+    )?;
 
     // Collect shared-vertex contact hinges between distinct face-bonded components.
     // Single-point contact -> 3 translation constraints (12 - 3 = 9 RBMs);
@@ -4302,6 +5150,8 @@ pub(crate) fn lower_fem_v2_mechanics(
         &propagated_axes_by_mat,
         &components,
         &shared_contacts,
+        &exposed_faces,
+        &resolved_bcs,
         mode == FemMechanicalModeIR::QuasistaticElasticity,
     )?;
 
