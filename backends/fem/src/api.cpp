@@ -7878,8 +7878,7 @@ int fullmag_fem_solve_coupled_magnon_polaron_v1(
     }
     if (desc->abi_version != FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION ||
         desc->struct_size != sizeof(fullmag_fem_magnon_polaron_desc_v1)) {
-        fullmag_fem_set_handle_error(
-            desc->backend_handle,
+        fullmag_fem_set_global_error(
             "fullmag_fem_solve_coupled_magnon_polaron_v1 received unsupported abi_version or struct_size");
         return FULLMAG_FEM_ERR_INVALID;
     }
@@ -7892,6 +7891,13 @@ int fullmag_fem_solve_coupled_magnon_polaron_v1(
             desc->backend_handle,
             desc->mechanics,
             "fullmag_fem_solve_coupled_magnon_polaron_v1")) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if ((desc->k_point_count > 0 && desc->k_vectors_rad_per_m == nullptr) ||
+        (desc->freq_count > 0 && desc->frequencies_hz == nullptr)) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle,
+            "fullmag_fem_solve_coupled_magnon_polaron_v1 received null spectral array pointer with non-zero count");
         return FULLMAG_FEM_ERR_INVALID;
     }
     if (out->out_omega_re_rad_s == nullptr ||

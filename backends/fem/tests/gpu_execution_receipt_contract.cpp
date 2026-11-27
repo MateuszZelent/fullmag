@@ -255,6 +255,66 @@ void krylov_and_direct_linear_solves_publish_distinct_receipts() {
     }
 }
 
+void mechanics_linear_solve_bits_are_validated() {
+    check(FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION ==
+              FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION,
+          "mechanics RHS/projection bit must match public ABI");
+    check(FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE ==
+              FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE,
+          "mechanics direct-solve bit must match public ABI");
+    check(FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG ==
+              FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG,
+          "mechanics frozen-factor PCG bit must match public ABI");
+    check(FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG ==
+              FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
+          "mechanics Krylov AMG bit must match public ABI");
+
+    const uint64_t base =
+        FEM_GPU_OPERATOR_EXCHANGE |
+        FEM_GPU_OPERATOR_LLG_RHS |
+        FEM_GPU_OPERATOR_RK_STEPPER;
+
+    for (const uint64_t valid_mech : {
+             FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION |
+                 FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE |
+                 FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG,
+             FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION |
+                 FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
+         }) {
+        FemGpuExecutionReceiptRuntimeState state{};
+        const uint64_t required = base | valid_mech;
+        gpu_execution_receipt_resolve_plan(
+            state, required, required, 0, 0, FemGpuExecutionClass::DeviceResident, 0,
+            FULLMAG_FEM_PRECISION_DOUBLE, FULLMAG_FEM_INTEGRATOR_RK45_DP54);
+        gpu_execution_receipt_begin_attempt(state);
+        gpu_execution_receipt_note_device(state, required);
+        gpu_execution_receipt_commit_attempt(state);
+        const FemGpuExecutionSnapshot receipt = gpu_execution_receipt_snapshot(state);
+        check(receipt.plan_resolved && receipt.accounting_valid,
+              "valid mechanics linear-solve bit combinations must resolve and commit");
+        check(receipt.accepted_step_count == 1,
+              "valid mechanics linear-solve attempt must be accepted");
+    }
+
+    for (const uint64_t invalid_mech : {
+             FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION |
+                 FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE |
+                 FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
+             static_cast<uint64_t>(FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE),
+             static_cast<uint64_t>(FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG),
+             static_cast<uint64_t>(FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG),
+         }) {
+        FemGpuExecutionReceiptRuntimeState state{};
+        const uint64_t required = base | invalid_mech;
+        gpu_execution_receipt_resolve_plan(
+            state, required, required, 0, 0, FemGpuExecutionClass::DeviceResident, 0,
+            FULLMAG_FEM_PRECISION_DOUBLE, FULLMAG_FEM_INTEGRATOR_RK45_DP54);
+        const FemGpuExecutionSnapshot receipt = gpu_execution_receipt_snapshot(state);
+        check(!receipt.plan_resolved && !receipt.accounting_valid,
+              "conflicting or orphan mechanics linear-solve bits must fail closed");
+    }
+}
+
 void rejected_attempt_does_not_publish_partial_masks() {
     FemGpuExecutionReceiptRuntimeState state{};
     const uint64_t required = FEM_GPU_OPERATOR_LLG_RHS |
@@ -821,6 +881,7 @@ int main() {
     late_outer_attempt_transfer_is_rejected_before_commit();
     explicit_hybrid_publishes_device_and_host_masks();
     krylov_and_direct_linear_solves_publish_distinct_receipts();
+    mechanics_linear_solve_bits_are_validated();
     rejected_attempt_does_not_publish_partial_masks();
     initial_torque_observation_records_device_fields_without_a_step();
     failed_attempt_does_not_publish_partial_masks();

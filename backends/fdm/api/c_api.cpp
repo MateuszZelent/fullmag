@@ -4513,6 +4513,11 @@ int fullmag_fdm_solve_floquet_1d_v1(
     if (desc_status != FULLMAG_FDM_OK) {
         return desc_status;
     }
+    if ((desc->nz_mag > 0 && desc->m0_layers_xyz == nullptr) ||
+        (desc->nz_mech > 0 && desc->u0_layers_xyz == nullptr) ||
+        (desc->k_point_count > 0 && desc->k_xy_rad_per_m == nullptr)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
     if (out->out_omega_re_rad_s == nullptr ||
         out->out_omega_im_rad_s == nullptr ||
         out->out_hybridization_chi_ph == nullptr) {

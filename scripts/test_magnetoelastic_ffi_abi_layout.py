@@ -154,6 +154,13 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
             "residency.rs mapped operator names must match all 23 FDM operator bits",
         )
 
+        evidence_py = _read("scripts/fdm_gpu_strict_residency_evidence.py")
+        self.assertIn(
+            "KNOWN_OPERATOR_MASK = (1 << 23) - 1",
+            evidence_py,
+            "scripts/fdm_gpu_strict_residency_evidence.py must be synchronized to 23 FDM bits",
+        )
+
     def test_fem_operator_mask_is_synchronized_to_17_bits_and_excludes_both_direct_solves(
         self,
     ) -> None:
@@ -225,6 +232,19 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
         mirrored_block = runtime_info.split("let mirrored: [(&str, u64); 17] = [")[1].split("];")[0]
         for name, _ in expected_fem_ops:
             self.assertIn(f'"{name}"', mirrored_block)
+
+        # Verify explicit positive & negative mechanics receipt consistency tests exist in both C++ and Rust.
+        cpp_contract = _read("backends/fem/tests/gpu_execution_receipt_contract.cpp")
+        self.assertIn("mechanics_linear_solve_bits_are_validated", cpp_contract)
+        for bit_name in (
+            "FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION",
+            "FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE",
+            "FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG",
+            "FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG",
+        ):
+            self.assertIn(bit_name, cpp_contract)
+
+        self.assertIn("gpu_execution_receipt_validates_mechanics_linear_solve_bits", runtime_info)
 
     def test_fdm_elastodynamics_c_and_rust_abi_declarations_and_layout_assertions(self) -> None:
         fdm_header = _read("native/include/fullmag_fdm.h")
@@ -540,6 +560,12 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
         cap_fn = fdm_api.split("uint64_t fullmag_fdm_capability_bits_v1(void)")[1].split("}")[0]
         self.assertNotIn("FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1", cap_fn)
 
+        # Floquet 1D spectral stub must validate non-zero counts against null pointers.
+        floquet_fn = fdm_api.split("int fullmag_fdm_solve_floquet_1d_v1(")[1].split("int fullmag_fdm_cpu_hpc_backend_create_v1(")[0]
+        self.assertIn("desc->nz_mag > 0 && desc->m0_layers_xyz == nullptr", floquet_fn)
+        self.assertIn("desc->nz_mech > 0 && desc->u0_layers_xyz == nullptr", floquet_fn)
+        self.assertIn("desc->k_point_count > 0 && desc->k_xy_rad_per_m == nullptr", floquet_fn)
+
         fem_api = _read("backends/fem/src/api.cpp")
         for fn_name in (
             "fullmag_fem_backend_configure_mechanics_v1",
@@ -550,6 +576,19 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
             self.assertIn(f"int {fn_name}(", fem_api)
         self.assertIn("FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION", fem_api)
         self.assertIn("FULLMAG_FEM_ERR_UNAVAILABLE", fem_api)
+
+        # Critical memory-safety invariant: ABI mismatch branch in magnon-polaron entrypoint
+        # must NEVER read desc->backend_handle (offset 8) before struct_size is verified!
+        mp_fn = fem_api.split("int fullmag_fem_solve_coupled_magnon_polaron_v1(")[1]
+        abi_branch = mp_fn.split("if (desc->backend_handle == nullptr)")[0]
+        self.assertNotIn(
+            "desc->backend_handle",
+            abi_branch,
+            "ABI/struct_size check must not dereference or read desc->backend_handle before struct_size is verified",
+        )
+        self.assertIn("fullmag_fem_set_global_error(", abi_branch)
+        self.assertIn("desc->k_point_count > 0 && desc->k_vectors_rad_per_m == nullptr", mp_fn)
+        self.assertIn("desc->freq_count > 0 && desc->frequencies_hz == nullptr", mp_fn)
 
 
 if __name__ == "__main__":

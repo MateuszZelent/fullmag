@@ -1113,6 +1113,53 @@ mod tests {
     }
 
     #[test]
+    fn gpu_execution_receipt_validates_mechanics_linear_solve_bits() {
+        let base = ffi::FULLMAG_FEM_GPU_OPERATOR_EXCHANGE
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_LLG_RHS
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_RK_STEPPER;
+        let receipt_for = |mech_bits: u64| {
+            let mask = base | mech_bits;
+            ffi::fullmag_fem_gpu_execution_receipt_v1 {
+                required_operator_mask: mask,
+                resolved_device_operator_mask: mask,
+                executed_device_operator_mask: mask,
+                ..execution_receipt_fixture()
+            }
+        };
+
+        for valid_mech in [
+            ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION
+                | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE
+                | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG,
+            ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION
+                | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
+        ] {
+            assert!(
+                NativeFemGpuExecutionReceipt::from_ffi(receipt_for(valid_mech)).is_ok(),
+                "valid mechanics bit mask {valid_mech:#x} must be accepted"
+            );
+        }
+
+        for invalid_mech in [
+            ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION
+                | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE
+                | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
+            ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE,
+            ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG,
+            ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
+        ] {
+            let err = NativeFemGpuExecutionReceipt::from_ffi(receipt_for(invalid_mech))
+                .expect_err("conflicting or orphan mechanics bit mask must be rejected");
+            assert!(
+                err.message
+                    .contains("conflicting_linear_solve_operator_bits"),
+                "unexpected error for {invalid_mech:#x}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
     fn gpu_demag_linear_solver_maps_native_values() {
         assert_eq!(
             gpu_demag_linear_solver_name(ffi::FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_UNAVAILABLE)
