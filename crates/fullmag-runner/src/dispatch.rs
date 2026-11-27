@@ -217,6 +217,7 @@ pub(crate) struct FemPlanEngineResolution {
 fn fdm_engine_id(engine: FdmEngine) -> &'static str {
     match engine {
         FdmEngine::CpuReference => "fdm_cpu_reference",
+        FdmEngine::CpuNativeHpc => "fdm_cpu_native_hpc",
         FdmEngine::CudaFdm => "fdm_cuda",
     }
 }
@@ -672,6 +673,9 @@ fn resolve_fdm_engine_with_registry(
 
     let mut engine = match resolved.device.as_str() {
         "gpu" => FdmEngine::CudaFdm,
+        _ if crate::solver_runtime::selection::explicit_fdm_cpu_native_hpc_requested(problem) => {
+            FdmEngine::CpuNativeHpc
+        }
         _ => FdmEngine::CpuReference,
     };
     let mut fallback = resolved.fallback;
@@ -1584,7 +1588,7 @@ pub(crate) fn resolve_with_registry_for_plan(
                     resolved_backend: "fdm".to_string(),
                     resolved_device: match resolution.engine {
                         FdmEngine::CudaFdm => "gpu".to_string(),
-                        FdmEngine::CpuReference => "cpu".to_string(),
+                        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => "cpu".to_string(),
                     },
                     resolved_precision: runtime_precision(problem).to_string(),
                     fem_crossover_decision: None,
@@ -1600,7 +1604,7 @@ pub(crate) fn resolve_with_registry_for_plan(
                     resolved_backend: "fdm".to_string(),
                     resolved_device: match resolution.engine {
                         FdmEngine::CudaFdm => "gpu".to_string(),
-                        FdmEngine::CpuReference => "cpu".to_string(),
+                        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => "cpu".to_string(),
                     },
                     resolved_precision: runtime_precision(problem).to_string(),
                     fem_crossover_decision: None,
@@ -1673,7 +1677,7 @@ pub(crate) fn resolve_with_registry_for_plan(
     }?;
     let fdm_mechanics_permitted = match resolved.engine {
         DispatchEngine::Fdm(FdmEngine::CpuReference) => true,
-        DispatchEngine::Fdm(FdmEngine::CudaFdm) => !preview_enabled,
+        DispatchEngine::Fdm(FdmEngine::CpuNativeHpc | FdmEngine::CudaFdm) => !preview_enabled,
         _ => false,
     };
     if !fdm_mechanics_permitted {
@@ -1738,6 +1742,9 @@ pub(crate) fn snapshot_fdm_preview(
     }
     match engine {
         FdmEngine::CpuReference => cpu_reference::snapshot_preview(plan, request),
+        FdmEngine::CpuNativeHpc => Err(RunError {
+            message: "fdm_cpu_native_hpc does not support interactive preview snapshots; use fdm_cpu_reference or batch execution".to_string(),
+        }),
         FdmEngine::CudaFdm => snapshot_native_fdm_preview(plan, request),
     }
 }
@@ -1753,6 +1760,9 @@ pub(crate) fn snapshot_fdm_vector_fields(
         FdmEngine::CpuReference => {
             cpu_reference::snapshot_vector_fields(plan, &quantities, request)
         }
+        FdmEngine::CpuNativeHpc => Err(RunError {
+            message: "fdm_cpu_native_hpc does not support interactive vector-field snapshots; use fdm_cpu_reference or batch execution".to_string(),
+        }),
         FdmEngine::CudaFdm => snapshot_native_fdm_vector_fields(plan, &quantities, request),
     }
 }
@@ -1903,7 +1913,7 @@ pub fn stage_step_time_frame(
 
 fn fdm_stage_step_time_frame(engine_id: &str) -> Result<StageStepTimeFrame, RunError> {
     match engine_id {
-        "fdm_cpu_reference" => Ok(StageStepTimeFrame::Absolute),
+        "fdm_cpu_reference" | "fdm_cpu_native_hpc" => Ok(StageStepTimeFrame::Absolute),
         "fdm_cuda" => Ok(StageStepTimeFrame::StageLocal),
         engine => Err(RunError {
             message: format!("unknown FDM stage step clock for engine '{engine}'"),

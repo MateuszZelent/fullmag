@@ -225,6 +225,12 @@ pub(crate) enum Command {
         #[arg(long)]
         case: String,
     },
+    /// Execute a kernel-level verification probe on the ADR-0032 native CPU HPC FDM backend.
+    #[command(name = "fdm-cpu-hpc-probe", hide = true)]
+    FdmCpuHpcProbe {
+        #[arg(long)]
+        case: String,
+    },
     /// Resume an exact FDM CPU checkpoint, including Frozen Spins state.
     ResumeJson {
         /// Canonical ProblemIR JSON used to recreate and validate the plan.

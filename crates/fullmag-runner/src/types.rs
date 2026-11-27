@@ -4892,6 +4892,43 @@ pub struct ExecutionProvenance {
     /// Measured body-only Fredkin-Koehler FEM/BEM operator provenance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_bem_demag: Option<FemBemDemagProvenance>,
+    /// ADR-0032 explicit execution realization identifier (e.g. "fdm_cpu_native_hpc").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_realization: Option<String>,
+    /// Resolved sparse direct/iterative linear solver identifier
+    /// (e.g. "mkl_pardiso_incore" | "mkl_pardiso_ooc").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_linear_solver: Option<String>,
+    /// Native CPU HPC (`fdm_cpu_native_hpc`) SIMD/OpenMP/MKL/OpenMPI provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fdm_cpu_native_hpc: Option<FdmCpuNativeHpcProvenance>,
+}
+
+/// Runtime provenance emitted by the explicit ADR-0032 `fdm_cpu_native_hpc` engine.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FdmCpuNativeHpcProvenance {
+    pub simd_isa: String,
+    pub avx512_supported: bool,
+    pub brick_tile: [u32; 3],
+    pub omp_max_threads: u32,
+    pub proc_maps_has_libgomp: bool,
+    pub proc_maps_has_libiomp5: bool,
+    pub mkl_mtype: i64,
+    pub mkl_ooc_mode: i64,
+    pub mkl_iparm_23: i64,
+    pub mkl_iparm_24: i64,
+    pub mkl_iparm_59: i64,
+    pub mkl_csr_storage: String,
+    pub n_dof: u32,
+    pub rbm_modes: u32,
+    pub mpi_world_size: i32,
+    pub mpi_rank: i32,
+    pub mpi_grid: [i32; 3],
+    pub mpi_halo_width: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpi_parity_rel_u_diff: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpi_parity_rel_e_el_diff: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

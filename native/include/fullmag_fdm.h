@@ -3005,6 +3005,73 @@ int fullmag_fdm_gpu_mechanics_probe_v1(
     char *out_json,
     uint64_t out_cap);
 
+/* ============================================================================
+ * Append-only ADR-0032 Native CPU HPC Elastodynamics Helpers (v1)
+ * (`fdm_cpu_native_hpc`: AVX-512 64x8x8 + OpenMP + MKL PARDISO + OpenMPI)
+ * ============================================================================ */
+
+int fullmag_fdm_cpu_hpc_backend_create_ext_v1(
+    const fullmag_fdm_elastodynamics_desc_v1 *desc,
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *ext,
+    fullmag_fdm_cpu_hpc_backend **out_handle);
+int fullmag_fdm_cpu_hpc_solve_quasistatic_at_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    double time_s,
+    double *out_rel_residual);
+int fullmag_fdm_cpu_hpc_advance_stage_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    double t_start_s,
+    double dt_stage_s,
+    const double *m_start_aos,
+    const double *m_end_aos);
+int fullmag_fdm_cpu_hpc_advance_hermite_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    double t_start_s,
+    double h_step_s,
+    const double *m0_aos,
+    const double *h_dm0_aos,
+    const double *m1_aos,
+    const double *h_dm1_aos,
+    double atol_u,
+    double rtol_u,
+    double *out_eta_u);
+int fullmag_fdm_cpu_hpc_eval_h_mel_and_energies_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    double time_s,
+    double *out_h_mel_aos,
+    double *out_e_el,
+    double *out_e_kin_el,
+    double *out_e_mel,
+    double *out_residual_norm,
+    double *out_max_disp_m,
+    double *out_max_strain);
+int fullmag_fdm_cpu_hpc_snapshot_save_v1(
+    fullmag_fdm_cpu_hpc_backend *handle);
+int fullmag_fdm_cpu_hpc_snapshot_restore_v1(
+    fullmag_fdm_cpu_hpc_backend *handle);
+int fullmag_fdm_cpu_hpc_copy_mech_field_f64_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    uint32_t field_id,
+    double *out_host,
+    uint64_t out_len);
+int fullmag_fdm_cpu_hpc_get_runtime_info_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    char *out_json,
+    uint64_t out_cap);
+int fullmag_fdm_cpu_hpc_run_mpi_parity_check_v1(
+    const fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_mech_aos,
+    uint32_t n_steps,
+    double dt_sub_s,
+    char *out_json,
+    uint64_t out_cap);
+int fullmag_fdm_cpu_hpc_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

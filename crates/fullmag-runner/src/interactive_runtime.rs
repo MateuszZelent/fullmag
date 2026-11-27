@@ -2058,6 +2058,11 @@ impl InteractiveFdmPreviewRuntime {
                     total_steps: 0,
                 })
             }
+            FdmEngine::CpuNativeHpc => {
+                return Err(RunError {
+                    message: "interactive live preview is not supported on fdm_cpu_native_hpc; use batch execution or fdm_cpu_reference".to_string(),
+                });
+            }
             FdmEngine::CudaFdm => {
                 #[cfg(feature = "cuda")]
                 {
@@ -6527,6 +6532,9 @@ fn cpu_execution_provenance(plan: &FdmPlanIR) -> Result<ExecutionProvenance, Run
         effective_fem_omp_threads: None,
         fem_poisson_demag: None,
         fem_bem_demag: None,
+        resolved_realization: None,
+        resolved_linear_solver: None,
+        fdm_cpu_native_hpc: None,
     })
 }
 
@@ -6661,6 +6669,9 @@ fn cuda_execution_provenance(
         effective_fem_omp_threads: None,
         fem_poisson_demag: None,
         fem_bem_demag: None,
+        resolved_realization: None,
+        resolved_linear_solver: None,
+        fdm_cpu_native_hpc: None,
     })
 }
 
@@ -6838,6 +6849,9 @@ fn fem_gpu_execution_provenance(
         effective_fem_omp_threads: None,
         fem_poisson_demag: None,
         fem_bem_demag: None,
+        resolved_realization: None,
+        resolved_linear_solver: None,
+        fdm_cpu_native_hpc: None,
     };
     crate::relaxation::apply_energy_minimizer_provenance(&mut provenance, plan.relaxation.as_ref());
     crate::relaxation::apply_fem_direct_minimizer_policy_provenance(

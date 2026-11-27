@@ -2774,6 +2774,78 @@ extern "C" {
         out_json: *mut c_char,
         out_cap: u64,
     ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_backend_create_ext_v1(
+        desc: *const fullmag_fdm_elastodynamics_desc_v1,
+        ext: *const fullmag_fdm_elastodynamics_ext_desc_v1,
+        out_handle: *mut *mut fullmag_fdm_cpu_hpc_backend,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_solve_quasistatic_at_v1(
+        handle: *mut fullmag_fdm_cpu_hpc_backend,
+        m_mech_aos: *const f64,
+        time_s: f64,
+        out_rel_residual: *mut f64,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_advance_stage_v1(
+        handle: *mut fullmag_fdm_cpu_hpc_backend,
+        t_start_s: f64,
+        dt_stage_s: f64,
+        m_start_aos: *const f64,
+        m_end_aos: *const f64,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_advance_hermite_v1(
+        handle: *mut fullmag_fdm_cpu_hpc_backend,
+        t_start_s: f64,
+        h_step_s: f64,
+        m0_aos: *const f64,
+        h_dm0_aos: *const f64,
+        m1_aos: *const f64,
+        h_dm1_aos: *const f64,
+        atol_u: f64,
+        rtol_u: f64,
+        out_eta_u: *mut f64,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_eval_h_mel_and_energies_v1(
+        handle: *mut fullmag_fdm_cpu_hpc_backend,
+        m_mech_aos: *const f64,
+        time_s: f64,
+        out_h_mel_aos: *mut f64,
+        out_e_el: *mut f64,
+        out_e_kin_el: *mut f64,
+        out_e_mel: *mut f64,
+        out_residual_norm: *mut f64,
+        out_max_disp_m: *mut f64,
+        out_max_strain: *mut f64,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_snapshot_save_v1(
+        handle: *mut fullmag_fdm_cpu_hpc_backend,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_snapshot_restore_v1(
+        handle: *mut fullmag_fdm_cpu_hpc_backend,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_copy_mech_field_f64_v1(
+        handle: *const fullmag_fdm_cpu_hpc_backend,
+        field_id: u32,
+        out_host: *mut f64,
+        out_len: u64,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_get_runtime_info_v1(
+        handle: *const fullmag_fdm_cpu_hpc_backend,
+        out_json: *mut c_char,
+        out_cap: u64,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_run_mpi_parity_check_v1(
+        handle: *const fullmag_fdm_cpu_hpc_backend,
+        m_mech_aos: *const f64,
+        n_steps: u32,
+        dt_sub_s: f64,
+        out_json: *mut c_char,
+        out_cap: u64,
+    ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_probe_v1(
+        case_name: *const c_char,
+        out_json: *mut c_char,
+        out_cap: u64,
+    ) -> i32;
 }
 
 #[cfg(test)]

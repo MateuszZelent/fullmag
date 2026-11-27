@@ -11613,14 +11613,26 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         if !antenna_external_lead_inspection::is_carrier(&execution_plan) {
             emit_initial_state_warnings(Some(&live_workspace), &stage.ir, &execution_plan)?;
         }
-        let use_live_callback = matches!(
-            &execution_plan.backend_plan,
-            BackendPlanIR::Fdm(_)
-                | BackendPlanIR::FdmMultilayer(_)
-                | BackendPlanIR::Fem(_)
-                | BackendPlanIR::FemEigen(_)
-                | BackendPlanIR::FemFrequencyResponse(_)
-        );
+        let has_bidirectional_fdm_mechanics = match &execution_plan.backend_plan {
+            BackendPlanIR::Fdm(fdm) => fdm
+                .elastodynamics
+                .as_ref()
+                .is_some_and(|ed| ed.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain),
+            BackendPlanIR::FdmMultilayer(ml) => ml
+                .elastodynamics
+                .as_ref()
+                .is_some_and(|ed| ed.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain),
+            _ => false,
+        };
+        let use_live_callback = !(args.headless && has_bidirectional_fdm_mechanics)
+            && matches!(
+                &execution_plan.backend_plan,
+                BackendPlanIR::Fdm(_)
+                    | BackendPlanIR::FdmMultilayer(_)
+                    | BackendPlanIR::Fem(_)
+                    | BackendPlanIR::FemEigen(_)
+                    | BackendPlanIR::FemFrequencyResponse(_)
+            );
         let is_final_stage = stage_index + 1 == stage_count;
         let is_session_final_stage = is_final_stage && !interactive_requested;
         let current_stage_id = format!("stage-{stage_index:03}");

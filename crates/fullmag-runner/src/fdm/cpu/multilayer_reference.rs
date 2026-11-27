@@ -416,6 +416,9 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         effective_fem_omp_threads: None,
         fem_poisson_demag: None,
         fem_bem_demag: None,
+        resolved_realization: None,
+        resolved_linear_solver: None,
+        fdm_cpu_native_hpc: None,
     };
     if direct_multilayer_bb {
         crate::relaxation::apply_energy_minimizer_provenance(

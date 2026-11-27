@@ -59,6 +59,9 @@ pub(crate) fn resolve_fdm_engine_with_registry(
 
     let engine = match resolved.device.as_str() {
         "gpu" => FdmEngine::CudaFdm,
+        _ if crate::solver_runtime::selection::explicit_fdm_cpu_native_hpc_requested(problem) => {
+            FdmEngine::CpuNativeHpc
+        }
         _ => FdmEngine::CpuReference,
     };
     let fallback = resolved.fallback;
@@ -413,7 +416,7 @@ pub(crate) fn resolve_with_registry(
                     resolved_backend: "fdm".to_string(),
                     resolved_device: match resolution.engine {
                         FdmEngine::CudaFdm => "gpu".to_string(),
-                        FdmEngine::CpuReference => "cpu".to_string(),
+                        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => "cpu".to_string(),
                     },
                     resolved_precision: runtime_precision(problem).to_string(),
                     fem_crossover_decision: None,
@@ -429,7 +432,7 @@ pub(crate) fn resolve_with_registry(
                     resolved_backend: "fdm".to_string(),
                     resolved_device: match resolution.engine {
                         FdmEngine::CudaFdm => "gpu".to_string(),
-                        FdmEngine::CpuReference => "cpu".to_string(),
+                        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => "cpu".to_string(),
                     },
                     resolved_precision: runtime_precision(problem).to_string(),
                     fem_crossover_decision: None,

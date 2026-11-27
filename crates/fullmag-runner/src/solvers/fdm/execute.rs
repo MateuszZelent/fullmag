@@ -4,6 +4,7 @@ use fullmag_ir::{FdmMultilayerPlanIR, FdmPlanIR, OutputIR};
 
 use crate::artifact_pipeline::ArtifactPipelineSender;
 use crate::fdm::cpu::multilayer_reference;
+use crate::fdm::cpu::native_hpc as cpu_native_hpc;
 use crate::fdm::cpu::reference as cpu_reference;
 use crate::fdm::gpu::cuda::execute::execute_cuda_fdm;
 #[cfg(feature = "cuda")]
@@ -136,6 +137,14 @@ pub(crate) fn execute_fdm_in_mode_with_terminal_context<'a>(
         FdmEngine::CpuReference => cpu_reference::execute_reference_fdm_with_terminal_context(
             plan, until_seconds, outputs, live, artifact_writer, None, terminal,
         ),
+        FdmEngine::CpuNativeHpc => cpu_native_hpc::execute_native_hpc_fdm(
+            plan,
+            until_seconds,
+            outputs,
+            live,
+            artifact_writer,
+            terminal,
+        ),
         FdmEngine::CudaFdm => {
             if live.is_some() {
                 crate::validate_fdm_plan_mechanics_execution_support(plan)?;
@@ -176,6 +185,13 @@ pub(crate) fn execute_fdm_multilayer<'a>(
 ) -> Result<ExecutedRun, RunError> {
     match engine {
         FdmEngine::CpuReference => multilayer_reference::execute_reference_fdm_multilayer(
+            plan,
+            until_seconds,
+            outputs,
+            live,
+            artifact_writer,
+        ),
+        FdmEngine::CpuNativeHpc => cpu_native_hpc::execute_native_hpc_fdm_multilayer(
             plan,
             until_seconds,
             outputs,

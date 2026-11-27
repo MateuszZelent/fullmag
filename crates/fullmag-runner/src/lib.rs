@@ -2866,6 +2866,12 @@ pub fn validate_execution_plan_mechanics_support_for_device(
     }
 }
 
+/// Run a kernel-level native CPU HPC verification probe directly against `fdm_cpu_native_hpc`
+/// (AVX-512 / OpenMP / Intel oneMKL PARDISO / OpenMPI).
+pub fn run_fdm_cpu_hpc_probe(case: &str) -> Result<String, RunError> {
+    crate::fdm::cpu::native_hpc::run_cpu_hpc_probe_json(case)
+}
+
 /// Run a kernel-level CUDA GPU mechanics verification probe directly against `fdm_gpu_cuda`.
 pub fn run_fdm_gpu_mechanics_probe(case: &str) -> Result<String, RunError> {
     #[cfg(feature = "cuda")]
@@ -3440,7 +3446,7 @@ fn append_fdm_multilayer_observation_snapshot(
     }
     let execution_engine = executed.provenance.execution_engine.as_str();
     let lane = match execution_engine {
-        "cpu_reference_multilayer" => FdmMultilayerObservationLane::Cpu,
+        "cpu_reference_multilayer" | "fdm_cpu_native_hpc" => FdmMultilayerObservationLane::Cpu,
         "cuda_assisted_multilayer"
         | "cuda_native_multilayer_convolution"
         | "cuda_native_multilayer_single_grid" => FdmMultilayerObservationLane::Gpu,
@@ -6579,6 +6585,11 @@ pub fn resolve_planned_runtime_engine(
             let engine = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?.engine;
             let (engine_id, engine_label, accelerator) = match engine {
                 dispatch::FdmEngine::CpuReference => ("fdm_cpu_reference", "CPU FDM", "cpu"),
+                dispatch::FdmEngine::CpuNativeHpc => (
+                    "fdm_cpu_native_hpc",
+                    "CPU Native HPC FDM (AVX-512/MKL/MPI)",
+                    "cpu",
+                ),
                 dispatch::FdmEngine::CudaFdm => ("fdm_cuda", "CUDA FDM", "cuda"),
             };
             Ok(RuntimeEngineInfo {
@@ -6594,6 +6605,11 @@ pub fn resolve_planned_runtime_engine(
                 dispatch::FdmEngine::CpuReference => {
                     ("fdm_multilayer_cpu_reference", "CPU FDM Multilayer", "cpu")
                 }
+                dispatch::FdmEngine::CpuNativeHpc => (
+                    "fdm_cpu_native_hpc",
+                    "CPU Native HPC FDM Multilayer (AVX-512/MKL/MPI)",
+                    "cpu",
+                ),
                 dispatch::FdmEngine::CudaFdm => {
                     ("fdm_multilayer_cuda", "CUDA FDM Multilayer", "cuda")
                 }
@@ -7012,6 +7028,11 @@ pub(crate) fn resolve_planned_session_runtime_with_registry_and_preview(
                     "fdm_cpu_reference",
                     "../../bin/fullmag-bin",
                 ),
+                dispatch::FdmEngine::CpuNativeHpc => (
+                    "cpu-native-hpc",
+                    "fdm_cpu_native_hpc",
+                    "../../bin/fullmag-bin",
+                ),
                 dispatch::FdmEngine::CudaFdm => {
                     ("fdm-cuda", "fdm_cuda", "bin/fullmag-fdm-cuda-bin")
                 }
@@ -7044,6 +7065,11 @@ pub(crate) fn resolve_planned_session_runtime_with_registry_and_preview(
                 dispatch::FdmEngine::CpuReference => (
                     "cpu-reference",
                     "fdm_multilayer_cpu_reference",
+                    "../../bin/fullmag-bin",
+                ),
+                dispatch::FdmEngine::CpuNativeHpc => (
+                    "cpu-native-hpc",
+                    "fdm_cpu_native_hpc",
                     "../../bin/fullmag-bin",
                 ),
                 dispatch::FdmEngine::CudaFdm => (

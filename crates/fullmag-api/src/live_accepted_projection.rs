@@ -1353,7 +1353,8 @@ fn running_runtime_capabilities(
 
 fn planned_realization_lane(engine: fullmag_runner::RuntimeEngineId) -> Option<&'static str> {
     match engine {
-        fullmag_runner::RuntimeEngineId::FdmCpuReference => Some("fdm_cpu"),
+        fullmag_runner::RuntimeEngineId::FdmCpuReference
+        | fullmag_runner::RuntimeEngineId::FdmCpuNativeHpc => Some("fdm_cpu"),
         fullmag_runner::RuntimeEngineId::FdmCuda => Some("fdm_gpu"),
         fullmag_runner::RuntimeEngineId::FemCpuNative => Some("fem_cpu"),
         fullmag_runner::RuntimeEngineId::FemNativeGpu => Some("fem_gpu"),
@@ -3898,7 +3899,8 @@ async fn apply_projection(
                 changed = true;
             }
             let resolved_lane = match capabilities.engine_id {
-                fullmag_runner::RuntimeEngineId::FdmCpuReference => Some(("fdm", "cpu")),
+                fullmag_runner::RuntimeEngineId::FdmCpuReference
+                | fullmag_runner::RuntimeEngineId::FdmCpuNativeHpc => Some(("fdm", "cpu")),
                 fullmag_runner::RuntimeEngineId::FdmCuda => Some(("fdm", "gpu")),
                 fullmag_runner::RuntimeEngineId::FemCpuNative => Some(("fem", "cpu")),
                 fullmag_runner::RuntimeEngineId::FemNativeGpu => Some(("fem", "gpu")),

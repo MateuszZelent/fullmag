@@ -11,6 +11,11 @@ set(FDM_SOURCES
     api/c_api.cpp
     api/error.cpp
     api/plan_ingestion_v2.cpp
+    cpu/elastodynamics/staggered_operators_avx512.cpp
+    cpu/elastodynamics/imex_z_thomas_avx512.cpp
+    cpu/elastodynamics/cpu_hpc_workspace.cpp
+    cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp
+    cpu/elastodynamics/mpi_halo_exchange.cpp
     gpu/cuda/transport/layout_abi_v1.cpp
     gpu/cuda/transport/checkpoint_abi_v1.cpp
     gpu/cuda/transport/charge/checkpoint_codec.cpp
@@ -222,7 +227,7 @@ function(fullmag_fdm_configure_simd_sources)
         if(_src MATCHES "_avx512\\.cpp$")
             if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
                 set_source_files_properties("${_src}" PROPERTIES
-                    COMPILE_OPTIONS "-mavx512f;-mavx512vl;-mavx512bw;-mfma"
+                    COMPILE_OPTIONS "-mavx512f;-mavx512dq;-mavx512vl;-mavx512bw;-mfma"
                     COMPILE_DEFINITIONS "FULLMAG_FDM_SIMD_AVX512=1;FULLMAG_FDM_SIMD_CPUID_AVX2_FALLBACK=1"
                 )
             elseif(MSVC)
@@ -247,6 +252,16 @@ function(fullmag_fdm_configure_simd_sources)
     endforeach()
 endfunction()
 fullmag_fdm_configure_simd_sources(${FDM_SOURCES})
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(SOURCE
+        cpu/elastodynamics/staggered_operators_avx512.cpp
+        cpu/elastodynamics/imex_z_thomas_avx512.cpp
+        cpu/elastodynamics/cpu_hpc_workspace.cpp
+        cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp
+        cpu/elastodynamics/mpi_halo_exchange.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -Wall -Wextra -Wpedantic -Werror
+    )
+endif()
 
 if(FULLMAG_ENABLE_CUDA)
     target_compile_definitions(fullmag_fdm PRIVATE FULLMAG_HAS_CUDA=1)

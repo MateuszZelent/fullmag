@@ -274,7 +274,7 @@ fn fdm_multilayer_transfer_realization(
         return None;
     };
     let realization = match execution_provenance.execution_engine.as_str() {
-        "cpu_reference_multilayer" => "volume_weighted_overlap_adjoint",
+        "cpu_reference_multilayer" | "fdm_cpu_native_hpc" => "volume_weighted_overlap_adjoint",
         // The native CUDA push/pull lane currently has a different pull map;
         // keep it explicit so an oracle cannot silently assume CPU semantics.
         "cuda_assisted_multilayer" | "cuda_native_multilayer_single_grid" => "runtime_specific",
@@ -615,7 +615,7 @@ fn canonical_engine_identity(engine: &str) -> &str {
 
 fn actual_engine_backend_and_device(engine: &str) -> std::io::Result<(&'static str, &'static str)> {
     let resolved = match canonical_engine_identity(engine) {
-        "fdm_cpu_reference" | "cpu_reference_multilayer" => ("fdm", "cpu"),
+        "fdm_cpu_reference" | "fdm_cpu_native_hpc" | "cpu_reference_multilayer" => ("fdm", "cpu"),
         "fdm_cuda"
         | "cuda_fdm_charge_only"
         | "cuda_assisted_multilayer"
@@ -687,9 +687,13 @@ fn validate_direct_minimizer_realization(
             crate::relaxation::native_direct_minimizer_realization(control.algorithm, true)
         }
         BackendPlanIR::Fdm(_) if resolved_device == "cpu" => {
-            Some(crate::relaxation::expected_cpu_direct_minimizer_realization(
-                provenance.fdm_cpu_state_layout.as_ref(),
-            ))
+            if provenance.execution_engine == "fdm_cpu_native_hpc" {
+                Some("fdm_cpu_native_hpc_direct_minimizer")
+            } else {
+                Some(crate::relaxation::expected_cpu_direct_minimizer_realization(
+                    provenance.fdm_cpu_state_layout.as_ref(),
+                ))
+            }
         }
         BackendPlanIR::Fdm(_) if resolved_device == "gpu" => {
             crate::relaxation::cuda_fdm_direct_minimizer_realization(control.algorithm)
@@ -12599,6 +12603,9 @@ mod tests {
             effective_fem_omp_threads: None,
             fem_poisson_demag: None,
             fem_bem_demag: None,
+            resolved_realization: None,
+            resolved_linear_solver: None,
+            fdm_cpu_native_hpc: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -13509,6 +13516,9 @@ mod tests {
             effective_fem_omp_threads: None,
             fem_poisson_demag: None,
             fem_bem_demag: None,
+            resolved_realization: None,
+            resolved_linear_solver: None,
+            fdm_cpu_native_hpc: None,
         };
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)

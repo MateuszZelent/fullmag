@@ -117,7 +117,9 @@ fn has_nonzero_external_field(field: Option<[f64; 3]>) -> bool {
 
 fn fdm_quantity_is_active(engine: FdmEngine, plan: &FdmPlanIR, id: QuantityId) -> bool {
     let engine_exposes = match engine {
-        FdmEngine::CpuReference => crate::fdm::cpu::reference::can_materialize_preview_quantity(id),
+        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => {
+            crate::fdm::cpu::reference::can_materialize_preview_quantity(id)
+        }
         FdmEngine::CudaFdm => crate::fdm::gpu::cuda::native::can_materialize_preview_quantity(id),
     };
     engine_exposes && fdm_plan_enables_quantity(plan, id)

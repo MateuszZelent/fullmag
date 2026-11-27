@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeEngineId {
     FdmCpuReference,
+    FdmCpuNativeHpc,
     FdmCuda,
     FemCpuNative,
     FemNativeGpu,
@@ -20,6 +21,7 @@ impl RuntimeEngineId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::FdmCpuReference => "fdm_cpu_reference",
+            Self::FdmCpuNativeHpc => "fdm_cpu_native_hpc",
             Self::FdmCuda => "fdm_cuda",
             Self::FemCpuNative => "fem_cpu_native",
             Self::FemNativeGpu => "fem_native_gpu",
@@ -738,13 +740,16 @@ pub(crate) fn capabilities_for_fdm_engine(
     profile: FdmCapabilityProfile,
 ) -> BackendCapabilities {
     let mut capabilities = match engine {
-        FdmEngine::CpuReference => BackendCapabilities {
+        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => BackendCapabilities {
             supports_frequency_response: DEFERRED_STUDY_CAPABILITY,
             supports_coupled_magnetoelastic_quasistatic: true,
             supports_coupled_magnetoelastic_elastodynamic: true,
             supports_frequency_domain_elastodynamics: DEFERRED_STUDY_CAPABILITY,
             supports_coupled_eigenmodes: DEFERRED_STUDY_CAPABILITY,
-            engine_id: RuntimeEngineId::FdmCpuReference,
+            engine_id: match engine {
+                FdmEngine::CpuNativeHpc => RuntimeEngineId::FdmCpuNativeHpc,
+                _ => RuntimeEngineId::FdmCpuReference,
+            },
             capability_profile_version: "2026-07-28".to_string(),
             supported_terms: fdm_supported_terms(profile, false),
             term_scopes: fdm_term_scopes(profile, false),
@@ -906,7 +911,10 @@ pub(crate) fn capabilities_for_fdm_engine(
             "Frozen Spins source execution is available for the resolved FDM single-grid double-precision lane; production qualification remains receipt-scoped.",
             "single_grid; precision=double; membership=static|snapshot_at_activation; reference=capture_current_at_activation",
         ),
-        (FdmEngine::CpuReference, FdmCapabilityProfile::Multilayer) => (
+        (
+            FdmEngine::CpuReference | FdmEngine::CpuNativeHpc,
+            FdmCapabilityProfile::Multilayer,
+        ) => (
             FeatureCapabilityStatus::DevelopmentExecutable,
             "Frozen Spins source execution is available for CPU double-precision multilayer plans in canonical native-layer order; production qualification remains receipt-scoped.",
             "multilayer_native_layer_order; device=cpu; precision=double; explicit_rk|abm3; checkpoint=history_resume",
