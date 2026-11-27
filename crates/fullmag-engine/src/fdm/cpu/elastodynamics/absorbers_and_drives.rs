@@ -822,7 +822,10 @@ pub struct AdeCfsPmlEngine {
 }
 
 impl AdeCfsPmlEngine {
-    pub fn build(plan: &FdmElastodynamicsPlanIR, grid: &StaggeredVirieuxGrid) -> Self {
+    pub fn build(
+        plan: &FdmElastodynamicsPlanIR,
+        grid: &StaggeredVirieuxGrid,
+    ) -> Result<Self, EngineError> {
         let mut axes = [
             PmlAxisProfile {
                 active_minus: false,
@@ -882,14 +885,19 @@ impl AdeCfsPmlEngine {
                 let kappa_max = 1.0;
 
                 for face in faces {
-                    let Ok((_, selector)) = fullmag_ir::parse_mechanical_surface_spec(face) else {
-                        continue;
-                    };
+                    let (_, selector) = fullmag_ir::parse_mechanical_surface_spec(face).map_err(|err| {
+                        EngineError::new(format!(
+                            "invalid ADE-CFS-PML mechanical boundary face '{face}': {err}"
+                        ))
+                    })?;
                     for fc in 0..6 {
                         if !selector.faces[fc] {
                             continue;
                         }
                         let axis = fc / 2;
+                        if grid.periodic[axis] {
+                            continue;
+                        }
                         let is_plus = (fc % 2) == 1;
                         enabled = true;
                         if is_plus {
@@ -906,7 +914,7 @@ impl AdeCfsPmlEngine {
             }
         }
 
-        Self { enabled, axes }
+        Ok(Self { enabled, axes })
     }
 
     /// Apply ADE-CFS-PML coordinate stretching to cell normal strains `e_aa = d_a u_a`

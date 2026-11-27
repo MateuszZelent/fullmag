@@ -723,6 +723,12 @@ def test_group_2_theta_c_imex_z_bdf2_plane_stress_hht() -> None:
     assert leb["unsupported_features_failed_closed"] is True, (
         "Lebedev4Grid must fail closed on PrescribedTraction, thermal bath, LysmerKuhlemeyer, and unknown object_id!"
     )
+    assert leb["all_exterior_roller_interface_free"] is True, (
+        "Lebedev4Grid all_exterior RollerSymmetry must NOT pin internal bonded interface nodes!"
+    )
+    assert leb["all_exterior_roller_step_corners_ok"] is True, (
+        "Lebedev4Grid all_exterior RollerSymmetry must constrain both s=3 face and s=0 corner on stepped shoulders!"
+    )
     print(
         f"  Lebedev4Grid triclinic interface: E0={leb['elastic_energy_initial']:.3e} J, "
         f"fd_err={leb['force_fd_rel_err']:.3e}, drift={leb['verlet_max_energy_drift']:.3e}, "
@@ -860,15 +866,22 @@ def test_group_3_melcher_verlet_dp45_pml_drives_fdt() -> None:
     assert rc_abm != 0, f"single-grid Abm3 with bidirectional mechanics must fail closed, got rc=0:\n{out_abm}"
     print("  E2E Abm3 fail-closed guard: OK")
 
-    # 3(d). Displacement-form ADE-CFS-PML reflection R < 1e-3 + local transfer function check
+    # 3(d). Displacement-form ADE-CFS-PML reflection R < 1e-3 + local transfer function + periodic/invalid guards
     pml = run_mechanics_probe("ade_cfs_pml_reflection")
     assert pml["transfer_func_err"] < 1.0e-14
     assert pml["reflection_coeff"] < 1.0e-3, (
         f"ADE-CFS-PML reflection R={pml['reflection_coeff']:.3e} >= 1e-3"
     )
+    assert pml["periodic_x_skipped"] is True, (
+        "ADE-CFS-PML 'all' on x-periodic grid must skip x-axis while activating y/z!"
+    )
+    assert pml["invalid_face_failed_closed"] is True, (
+        "ADE-CFS-PML must fail closed on unrecognized face tokens!"
+    )
     print(
         f"  ADE-CFS-PML: transfer_err={pml['transfer_func_err']:.3e}, "
-        f"reflection R={pml['reflection_coeff']:.3e} (< 1e-3)"
+        f"reflection R={pml['reflection_coeff']:.3e} (< 1e-3), "
+        f"periodic_x_skipped={pml['periodic_x_skipped']}, invalid_fail_closed={pml['invalid_face_failed_closed']}"
     )
 
     # 3(e). Acoustic drives (IDT, Thomsen bipolar pulse) & per-object SpongeAbl

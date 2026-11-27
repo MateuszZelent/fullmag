@@ -2809,7 +2809,13 @@ def test_5_external_audit2_strict_bc_and_surface_quadrature_fredholm() -> None:
                         "global_ordinals": list(range(num_facets)),
                         "roles": ["exterior"] * num_facets,
                     },
-                    "boundary_markers": a_asset["mesh"]["boundary_markers"] + b_asset["mesh"]["boundary_markers"],
+                    "boundary_markers": (
+                        [10 if m == 10 else 1 for m in a_asset["mesh"]["boundary_markers"]]
+                        + [
+                            11 if (m == (11 if opposing else 10)) else 1
+                            for m in b_asset["mesh"]["boundary_markers"]
+                        ]
+                    ),
                     "periodic_boundary_pairs": [
                         {
                             "pair_id": "x_faces",
@@ -2852,9 +2858,99 @@ def test_5_external_audit2_strict_bc_and_surface_quadrature_fredholm() -> None:
         _build_two_disjoint_periodic_fem_ir(opposing=True, conflicting=False),
     )
     expect_plan_err(
-        "FEM non-opposing periodic facet normals rejected",
+        "FEM non-opposing periodic facet normals rejected (aggregate)",
         _build_two_disjoint_periodic_fem_ir(opposing=False, conflicting=False),
         "invalid_mechanical_periodic_pair",
+    )
+
+    # Strengthened per-facet opposing normal regression:
+    # Big box (60x40x40 nm, A=1600 nm^2): x- (normal -x) -> x+ (normal +x), dot=-1.
+    # Tiny disjoint cubes A ([0,10]x[60,70]x[0,10], A=100 nm^2) & B ([60,70]x[60,70]x[0,10]):
+    #   x- (normal -x) -> x- (normal -x), dot=+1, with identical translation T=[60nm, 0, 0]!
+    # Aggregate normals: n_src=(-1700,0,0), n_dst=(+1500,0,0) => normalize(n_src).normalize(n_dst) = -1.0 (PASSES aggregate!),
+    # yet individual tiny matched facets have dot=+1.0 > -0.99 => MUST trigger per-facet error!
+    ir_per_facet_bad = _build_fem_base(periodic_mesh=False)
+    pf_geom_name = ir_per_facet_bad["geometry"]["entries"][0]["name"]
+    big_box = make_kuhn6_periodic_box_mesh_asset(pf_geom_name, (0.0, 0.0, 0.0), (60e-9, 40e-9, 40e-9), marker=1)
+    tiny_a = make_kuhn6_periodic_box_mesh_asset(pf_geom_name, (0.0, 60e-9, 0.0), (10e-9, 10e-9, 10e-9), marker=1)
+    tiny_b = make_kuhn6_periodic_box_mesh_asset(pf_geom_name, (60e-9, 60e-9, 0.0), (10e-9, 10e-9, 10e-9), marker=1)
+    pf_nodes = big_box["mesh"]["nodes"] + tiny_a["mesh"]["nodes"] + tiny_b["mesh"]["nodes"]
+    pf_cell_nodes = (
+        big_box["mesh"]["cells"]["nodes"]
+        + [i + 8 for i in tiny_a["mesh"]["cells"]["nodes"]]
+        + [i + 16 for i in tiny_b["mesh"]["cells"]["nodes"]]
+    )
+    pf_num_cells = 18
+    pf_facet_nodes = (
+        big_box["mesh"]["facets"]["nodes"]
+        + [i + 8 for i in tiny_a["mesh"]["facets"]["nodes"]]
+        + [i + 16 for i in tiny_b["mesh"]["facets"]["nodes"]]
+    )
+    pf_num_facets = 36
+    ir_per_facet_bad["pbc"] = {"axes": ["periodic", "open", "open"], "demag": "open"}
+    ir_per_facet_bad["geometry_assets"] = {
+        "fem_mesh_assets": [
+            {
+                "geometry_name": pf_geom_name,
+                "mesh_name": f"{pf_geom_name}_per_facet_normal_bad",
+                "mesh": {
+                    "mesh_name": f"{pf_geom_name}_per_facet_normal_bad",
+                    "nodes": pf_nodes,
+                    "cells": {
+                        "types": ["tet4"] * pf_num_cells,
+                        "offsets": [4 * i for i in range(pf_num_cells + 1)],
+                        "nodes": pf_cell_nodes,
+                        "global_ordinals": list(range(pf_num_cells)),
+                    },
+                    "element_markers": [1] * pf_num_cells,
+                    "facets": {
+                        "types": ["tri3"] * pf_num_facets,
+                        "offsets": [3 * i for i in range(pf_num_facets + 1)],
+                        "nodes": pf_facet_nodes,
+                        "global_ordinals": list(range(pf_num_facets)),
+                        "roles": ["exterior"] * pf_num_facets,
+                    },
+                    "boundary_markers": (
+                        big_box["mesh"]["boundary_markers"]
+                        + [10 if m == 10 else 1 for m in tiny_a["mesh"]["boundary_markers"]]
+                        + [11 if m == 10 else 1 for m in tiny_b["mesh"]["boundary_markers"]]
+                    ),
+                    "periodic_boundary_pairs": [
+                        {
+                            "pair_id": "x_faces",
+                            "marker_a": 10,
+                            "marker_b": 11,
+                            "translation": [60e-9, 0.0, 0.0],
+                            "tolerance": 1.0e-12,
+                            "axis_hint": "x",
+                        }
+                    ],
+                    "periodic_node_pairs": [
+                        # Big box: opposing x- (0,3,4,7) -> x+ (1,2,5,6)
+                        {"pair_id": "x_faces", "node_a": 0, "node_b": 1},
+                        {"pair_id": "x_faces", "node_a": 3, "node_b": 2},
+                        {"pair_id": "x_faces", "node_a": 4, "node_b": 5},
+                        {"pair_id": "x_faces", "node_a": 7, "node_b": 6},
+                        # Tiny A -> Tiny B: same-side x- (8,11,12,15) -> x- (16,19,20,23)
+                        {"pair_id": "x_faces", "node_a": 8, "node_b": 16},
+                        {"pair_id": "x_faces", "node_a": 11, "node_b": 19},
+                        {"pair_id": "x_faces", "node_a": 12, "node_b": 20},
+                        {"pair_id": "x_faces", "node_a": 15, "node_b": 23},
+                    ],
+                },
+                "fe_order": 1,
+                "hmax": 60e-9,
+                "mesher": "synthetic_audit2_per_facet_normal",
+            }
+        ],
+        "fem_domain_mesh_asset": None,
+        "fdm_grid_assets": [],
+    }
+    ir_per_facet_bad["mechanical_bcs"] = [{"kind": "periodic", "pair_id": "x_faces"}]
+    expect_plan_err(
+        "FEM per-facet opposing normal check rejects same-side sub-facet despite opposing aggregate normal",
+        ir_per_facet_bad,
+        "matched periodic facets do not have opposing outward normals",
     )
 
     # ------------------------------------------------------------------

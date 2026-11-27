@@ -1827,9 +1827,62 @@ fn probe_ade_cfs_pml_reflection() -> Result<String, EngineError> {
     }
 
     let reflection_coeff = refl_peak / inc_peak.max(1.0e-30);
+
+    // 3. Verify ADE-CFS-PML with "all" on x-periodic grid skips x-axis (activating only y/z)
+    //    and fails closed on unrecognized face tokens.
+    let mat_p = make_material_plan(1, "pbox", false, rho, &c_iso, MechanicalDampingIR::None, None, false, false);
+    let mut plan_per_pml = make_base_plan(
+        [4, 4, 4],
+        [dx, dx, dx],
+        FdmMechanicalLayoutIR::Virieux3d,
+        FdmMechanicalModeIR::VerletSubcycled,
+        vec![mat_p.clone()],
+        vec![1; 64],
+    );
+    plan_per_pml.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+        object_id: None,
+        surface: "all".to_string(),
+        bc: MechanicalBoundaryConditionIR::AdeCfsPml {
+            faces: vec!["all".to_string()],
+            width_m: 10.0 * dx,
+            target_reflection: 1.0e-6,
+            f0_hz: 10.0e9,
+        },
+    });
+    let eng_per_pml = FdmCpuElastodynamicsEngine::new(&plan_per_pml, [true, false, false])?;
+    let periodic_x_skipped = eng_per_pml.pml.enabled
+        && !eng_per_pml.pml.axes[0].active_minus
+        && !eng_per_pml.pml.axes[0].active_plus
+        && eng_per_pml.pml.axes[1].active_minus
+        && eng_per_pml.pml.axes[1].active_plus
+        && eng_per_pml.pml.axes[2].active_minus
+        && eng_per_pml.pml.axes[2].active_plus;
+
+    let mut plan_bad_pml = make_base_plan(
+        [4, 4, 4],
+        [dx, dx, dx],
+        FdmMechanicalLayoutIR::Virieux3d,
+        FdmMechanicalModeIR::VerletSubcycled,
+        vec![mat_p],
+        vec![1; 64],
+    );
+    plan_bad_pml.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+        object_id: None,
+        surface: "unassigned_pml_face".to_string(),
+        bc: MechanicalBoundaryConditionIR::AdeCfsPml {
+            faces: vec!["unassigned_pml_face".to_string()],
+            width_m: 10.0 * dx,
+            target_reflection: 1.0e-6,
+            f0_hz: 10.0e9,
+        },
+    });
+    let invalid_face_failed_closed =
+        FdmCpuElastodynamicsEngine::new(&plan_bad_pml, [false, false, false]).is_err();
+
     Ok(format!(
-        "{{\"transfer_func_err\":{:.16e},\"reflection_coeff\":{:.16e}}}",
-        transfer_func_err, reflection_coeff
+        "{{\"transfer_func_err\":{:.16e},\"reflection_coeff\":{:.16e},\
+          \"periodic_x_skipped\":{},\"invalid_face_failed_closed\":{}}}",
+        transfer_func_err, reflection_coeff, periodic_x_skipped, invalid_face_failed_closed
     ))
 }
 
@@ -2387,16 +2440,111 @@ fn probe_lebedev4_triclinic_interface() -> Result<String, EngineError> {
     let unsupported_features_failed_closed =
         tr_rejected && th_rejected && lk_rejected && bad_oid_rejected;
 
+    // 5. Verify Lebedev4Grid `all_exterior` RollerSymmetry:
+    //    (a) on bonded 2-layer stack (iz=0 triclinic_A, iz=1 triclinic_B), `triclinic_A:all`
+    //        MUST NOT pin internal bonded interface nodes at z=10nm while constraining exposed z=0!
+    let mut plan_stack = plan.clone();
+    plan_stack.material_id_mask = vec![1, 1, 1, 1, 2, 2, 2, 2];
+    plan_stack.boundary_conditions = vec![ResolvedFdmMechanicalBcPlanIR {
+        object_id: Some("triclinic_A".to_string()),
+        surface: "all".to_string(),
+        bc: MechanicalBoundaryConditionIR::RollerSymmetry {
+            surface: "triclinic_A:all".to_string(),
+        },
+    }];
+    let eng_stack = FdmCpuElastodynamicsEngine::new(&plan_stack, [false, false, false])?;
+    let leb_stack = eng_stack
+        .lebedev
+        .as_ref()
+        .ok_or_else(|| EngineError::new("expected Lebedev4Grid on bonded stack"))?;
+    let eps_p = 1.0e-15;
+    let stack_iface_corner_free = leb_stack.disp_nodes[0].iter().any(|n| {
+        n.active
+            && (n.pos[0] - 10.0e-9).abs() < eps_p
+            && (n.pos[1] - 10.0e-9).abs() < eps_p
+            && (n.pos[2] - 10.0e-9).abs() < eps_p
+            && n.dirichlet_mask == [false, false, false]
+    });
+    let stack_iface_zfaces_free = leb_stack.disp_nodes[3]
+        .iter()
+        .filter(|n| n.active && (n.pos[2] - 10.0e-9).abs() < eps_p)
+        .all(|n| n.dirichlet_mask == [false, false, false]);
+    let stack_bottom_zfaces_pinned = leb_stack.disp_nodes[3]
+        .iter()
+        .filter(|n| n.active && n.pos[2].abs() < eps_p)
+        .all(|n| n.dirichlet_mask[2]);
+    let all_exterior_roller_interface_free =
+        stack_iface_corner_free && stack_iface_zfaces_free && stack_bottom_zfaces_pinned;
+
+    //    (b) on stepped 4x2x2 body (base iz=0 all 1, cap iz=1 ix in 1..3), `all` RollerSymmetry
+    //        MUST constrain both s=3 face-center and s=0 corner on the exposed lower shoulder (z=10nm),
+    //        while leaving interior node (x=20nm, y=10nm, z=10nm) free!
+    let mut step_mask = vec![0u16; 4 * 2 * 2];
+    for iy in 0..2 {
+        for ix in 0..4 {
+            step_mask[iy * 4 + ix] = 1;
+        }
+        for ix in 1..3 {
+            step_mask[(2 + iy) * 4 + ix] = 1;
+        }
+    }
+    let mut plan_step = make_base_plan(
+        [4, 2, 2],
+        [10.0e-9; 3],
+        FdmMechanicalLayoutIR::Lebedev4Grid,
+        FdmMechanicalModeIR::VerletSubcycled,
+        vec![plan.materials_voigt_lab[0].clone()],
+        step_mask,
+    );
+    plan_step.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+        object_id: None,
+        surface: "all".to_string(),
+        bc: MechanicalBoundaryConditionIR::RollerSymmetry {
+            surface: "all".to_string(),
+        },
+    });
+    let eng_step = FdmCpuElastodynamicsEngine::new(&plan_step, [false, false, false])?;
+    let leb_step = eng_step
+        .lebedev
+        .as_ref()
+        .ok_or_else(|| EngineError::new("expected Lebedev4Grid on stepped body"))?;
+    let shoulder_face_pinned = leb_step.disp_nodes[3].iter().any(|n| {
+        n.active
+            && (n.pos[0] - 5.0e-9).abs() < eps_p
+            && (n.pos[1] - 5.0e-9).abs() < eps_p
+            && (n.pos[2] - 10.0e-9).abs() < eps_p
+            && n.dirichlet_mask[2]
+    });
+    let shoulder_corner_pinned = leb_step.disp_nodes[0].iter().any(|n| {
+        n.active
+            && n.pos[0].abs() < eps_p
+            && (n.pos[1] - 10.0e-9).abs() < eps_p
+            && (n.pos[2] - 10.0e-9).abs() < eps_p
+            && n.dirichlet_mask[2]
+    });
+    let step_interior_free = leb_step.disp_nodes[0].iter().any(|n| {
+        n.active
+            && (n.pos[0] - 20.0e-9).abs() < eps_p
+            && (n.pos[1] - 10.0e-9).abs() < eps_p
+            && (n.pos[2] - 10.0e-9).abs() < eps_p
+            && n.dirichlet_mask == [false, false, false]
+    });
+    let all_exterior_roller_step_corners_ok =
+        shoulder_face_pinned && shoulder_corner_pinned && step_interior_free;
+
     Ok(format!(
         "{{\"lebedev_active\":true,\"theta_all_one\":{},\"elastic_energy_initial\":{:.16e},\
           \"force_fd_rel_err\":{:.16e},\"verlet_max_energy_drift\":{:.16e},\
-          \"quasistatic_rel_residual\":{:.16e},\"unsupported_features_failed_closed\":{}}}",
+          \"quasistatic_rel_residual\":{:.16e},\"unsupported_features_failed_closed\":{},\
+          \"all_exterior_roller_interface_free\":{},\"all_exterior_roller_step_corners_ok\":{}}}",
         theta_all_one,
         e_el0,
         force_fd_rel_err,
         max_rel_drift,
         qs_rep.rel_residual,
-        unsupported_features_failed_closed
+        unsupported_features_failed_closed,
+        all_exterior_roller_interface_free,
+        all_exterior_roller_step_corners_ok
     ))
 }
 

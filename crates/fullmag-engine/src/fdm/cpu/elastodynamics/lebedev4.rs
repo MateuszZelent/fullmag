@@ -322,19 +322,10 @@ impl Lebedev4Grid {
             }
         };
 
-        let mut disp_node_mats: [Vec<Vec<u16>>; 4] =
-            std::array::from_fn(|s| vec![Vec::new(); disp_nodes[s].len()]);
-        let mut disp_node_cell_count: [Vec<u8>; 4] =
-            std::array::from_fn(|s| vec![0u8; disp_nodes[s].len()]);
         let mut mat_bounds: Vec<([f64; 3], [f64; 3], bool)> =
             vec![([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], false); virieux.materials.len() + 1];
-        let mut record_node_mat = |s: usize, i: usize, mid: u16| {
-            disp_node_cell_count[s][i] = disp_node_cell_count[s][i].saturating_add(1);
-            let v = &mut disp_node_mats[s][i];
-            if !v.contains(&mid) {
-                v.push(mid);
-            }
-        };
+        let mut mat_cell_min: Vec<[usize; 3]> = vec![[usize::MAX; 3]; virieux.materials.len() + 1];
+        let mut mat_cell_max: Vec<[usize; 3]> = vec![[0usize; 3]; virieux.materials.len() + 1];
 
         for iz in 0..nz {
             for iy in 0..ny {
@@ -356,9 +347,12 @@ impl Lebedev4Grid {
                         c_min[1] + cell_m[1],
                         c_min[2] + cell_m[2],
                     ];
+                    let c_idx = [ix, iy, iz];
                     for a in 0..3 {
                         mb.0[a] = mb.0[a].min(c_min[a]);
                         mb.1[a] = mb.1[a].max(c_max[a]);
+                        mat_cell_min[mid as usize][a] = mat_cell_min[mid as usize][a].min(c_idx[a]);
+                        mat_cell_max[mid as usize][a] = mat_cell_max[mid as usize][a].max(c_idx[a]);
                     }
                     let cell_mass = mat.density * vc;
                     let cell_bf = [body_force[0] * vc, body_force[1] * vc, body_force[2] * vc];
@@ -377,7 +371,6 @@ impl Lebedev4Grid {
                                 disp_nodes[0][i].active = true;
                                 disp_nodes[0][i].mass += m0;
                                 damp_num[0][i] += m0 * mat.rayleigh_mass_damping;
-                                record_node_mat(0, i, mid);
                                 for a in 0..3 {
                                     disp_nodes[0][i].static_force[a] += cell_bf[a] / 32.0;
                                 }
@@ -391,7 +384,6 @@ impl Lebedev4Grid {
                         disp_nodes[1][i].active = true;
                         disp_nodes[1][i].mass += m1;
                         damp_num[1][i] += m1 * mat.rayleigh_mass_damping;
-                        record_node_mat(1, i, mid);
                         for a in 0..3 {
                             disp_nodes[1][i].static_force[a] += cell_bf[a] / 8.0;
                         }
@@ -402,7 +394,6 @@ impl Lebedev4Grid {
                         disp_nodes[2][i].active = true;
                         disp_nodes[2][i].mass += m1;
                         damp_num[2][i] += m1 * mat.rayleigh_mass_damping;
-                        record_node_mat(2, i, mid);
                         for a in 0..3 {
                             disp_nodes[2][i].static_force[a] += cell_bf[a] / 8.0;
                         }
@@ -413,7 +404,6 @@ impl Lebedev4Grid {
                         disp_nodes[3][i].active = true;
                         disp_nodes[3][i].mass += m1;
                         damp_num[3][i] += m1 * mat.rayleigh_mass_damping;
-                        record_node_mat(3, i, mid);
                         for a in 0..3 {
                             disp_nodes[3][i].static_force[a] += cell_bf[a] / 8.0;
                         }
@@ -440,8 +430,29 @@ impl Lebedev4Grid {
         ];
         let eps_pos = 1.0e-6 * cell_m[0].min(cell_m[1]).min(cell_m[2]);
 
+        let cell_is_active = |ix: isize, iy: isize, iz: isize| -> bool {
+            let resolve = |c: isize, n: usize, p: bool| -> Option<usize> {
+                if c >= 0 && (c as usize) < n {
+                    Some(c as usize)
+                } else if p && n > 0 {
+                    Some(c.rem_euclid(n as isize) as usize)
+                } else {
+                    None
+                }
+            };
+            let (Some(x), Some(y), Some(z)) = (
+                resolve(ix, nx, periodic[0]),
+                resolve(iy, ny, periodic[1]),
+                resolve(iz, nz, periodic[2]),
+            ) else {
+                return false;
+            };
+            virieux.material_id_mask[virieux.cell_idx(x, y, z)] > 0
+        };
+
         // (owner_mat_id, face_code, u_dir, target_coord: None means all_exterior)
         let mut full_dirichlet_rules: Vec<(Option<u16>, usize, [f64; 3], Option<f64>)> = Vec::new();
+        let dims = [nx, ny, nz];
         for bc in &plan.boundary_conditions {
             // Fail closed on any mechanical BC kind not implemented on Lebedev4Grid.
             let f_str = match &bc.bc {
@@ -506,129 +517,173 @@ impl Lebedev4Grid {
                 None
             };
 
-            if selector.all_exterior {
-                match &bc.bc {
-                    MechanicalBoundaryConditionIR::Clamped { .. }
-                    | MechanicalBoundaryConditionIR::PrescribedDisplacement { .. } => {
-                        let u_val = match &bc.bc {
-                            MechanicalBoundaryConditionIR::PrescribedDisplacement { u, .. } => *u,
-                            _ => [0.0; 3],
+            // Register half-step boundary Dirichlet rules for Clamped / PrescribedDisplacement,
+            // consistently skipping periodic axes.
+            match &bc.bc {
+                MechanicalBoundaryConditionIR::Clamped { .. }
+                | MechanicalBoundaryConditionIR::PrescribedDisplacement { .. } => {
+                    let u_val = match &bc.bc {
+                        MechanicalBoundaryConditionIR::PrescribedDisplacement { u, .. } => *u,
+                        _ => [0.0; 3],
+                    };
+                    for fc in 0..6 {
+                        let axis = fc / 2;
+                        let is_max = (fc % 2) == 1;
+                        if periodic[axis] || (!selector.all_exterior && !selector.faces[fc]) {
+                            continue;
+                        }
+                        let target_coord = if selector.all_exterior {
+                            None
+                        } else if let Some(mid) = owner_mat {
+                            let (o_min, o_max, _) = mat_bounds[mid as usize];
+                            Some(if is_max { o_max[axis] } else { o_min[axis] })
+                        } else {
+                            Some(if is_max { box_max[axis] } else { box_min[axis] })
                         };
-                        for fc in 0..6 {
-                            if !periodic[fc / 2] {
-                                full_dirichlet_rules.push((owner_mat, fc, u_val, None));
-                            }
-                        }
-                        for s in 0..4 {
-                            let full_inc = if s == 0 { 8u8 } else { 2u8 };
-                            for (i, node) in disp_nodes[s].iter_mut().enumerate() {
-                                if !node.active || disp_node_cell_count[s][i] >= full_inc {
-                                    continue;
-                                }
-                                if let Some(mid) = owner_mat {
-                                    if !disp_node_mats[s][i].contains(&mid) {
-                                        continue;
-                                    }
-                                }
-                                node.dirichlet_mask = [true, true, true];
-                                node.dirichlet_value = u_val;
-                            }
-                        }
+                        full_dirichlet_rules.push((owner_mat, fc, u_val, target_coord));
                     }
-                    MechanicalBoundaryConditionIR::RollerSymmetry { .. } => {
+                }
+                _ => {}
+            }
+
+            // Constrain ONLY Lebedev displacement nodes lying on actual void/air-exposed exterior
+            // voxel faces (never internal bonded interfaces between stacked objects), covering
+            // both the face-center node (subgrid axis+1) and all 4 voxel corners (subgrid 0).
+            for iz in 0..nz {
+                for iy in 0..ny {
+                    for ix in 0..nx {
+                        let mid = virieux.material_id_mask[virieux.cell_idx(ix, iy, iz)];
+                        if mid == 0 {
+                            continue;
+                        }
+                        if owner_mat.is_some_and(|want| want != mid) {
+                            continue;
+                        }
+                        let coords = [ix, iy, iz];
                         for fc in 0..6 {
                             let axis = fc / 2;
                             let is_max = (fc % 2) == 1;
                             if periodic[axis] {
                                 continue;
                             }
-                            let target_coord = if let Some(mid) = owner_mat {
-                                let (o_min, o_max, _) = mat_bounds[mid as usize];
-                                if is_max { o_max[axis] } else { o_min[axis] }
-                            } else if is_max {
-                                box_max[axis]
-                            } else {
-                                box_min[axis]
-                            };
-                            for s in 0..4 {
-                                let is_axis_face_subgrid = s == axis + 1;
-                                for (i, node) in disp_nodes[s].iter_mut().enumerate() {
-                                    if !node.active {
-                                        continue;
+                            if !selector.all_exterior {
+                                if !selector.faces[fc] {
+                                    continue;
+                                }
+                                let target_idx = if owner_mat.is_some() {
+                                    if is_max {
+                                        mat_cell_max[mid as usize][axis]
+                                    } else {
+                                        mat_cell_min[mid as usize][axis]
                                     }
-                                    let on_plane = (node.pos[axis] - target_coord).abs() <= eps_pos;
-                                    let exposed_axis_face =
-                                        is_axis_face_subgrid && disp_node_cell_count[s][i] < 2;
-                                    if !on_plane && !exposed_axis_face {
-                                        continue;
-                                    }
-                                    if let Some(mid) = owner_mat {
-                                        if !disp_node_mats[s][i].contains(&mid) {
-                                            continue;
-                                        }
-                                    }
-                                    node.dirichlet_mask[axis] = true;
-                                    node.dirichlet_value[axis] = 0.0;
+                                } else if is_max {
+                                    dims[axis] - 1
+                                } else {
+                                    0
+                                };
+                                if coords[axis] != target_idx {
+                                    continue;
                                 }
                             }
-                        }
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-
-            for fc in 0..6 {
-                if !selector.faces[fc] {
-                    continue;
-                }
-                let axis = fc / 2;
-                let is_max = (fc % 2) == 1;
-                if periodic[axis] {
-                    continue;
-                }
-                let target_coord = if let Some(mid) = owner_mat {
-                    let (o_min, o_max, _) = mat_bounds[mid as usize];
-                    if is_max { o_max[axis] } else { o_min[axis] }
-                } else if is_max {
-                    box_max[axis]
-                } else {
-                    box_min[axis]
-                };
-
-                match &bc.bc {
-                    MechanicalBoundaryConditionIR::Clamped { .. } => {
-                        full_dirichlet_rules.push((owner_mat, fc, [0.0; 3], Some(target_coord)));
-                    }
-                    MechanicalBoundaryConditionIR::PrescribedDisplacement { u, .. } => {
-                        full_dirichlet_rules.push((owner_mat, fc, *u, Some(target_coord)));
-                    }
-                    _ => {}
-                }
-                for s in 0..4 {
-                    for (i, node) in disp_nodes[s].iter_mut().enumerate() {
-                        if !node.active || (node.pos[axis] - target_coord).abs() > eps_pos {
-                            continue;
-                        }
-                        if let Some(mid) = owner_mat {
-                            if !disp_node_mats[s][i].contains(&mid) {
+                            let delta = if is_max { 1isize } else { -1isize };
+                            let nbr_active = match axis {
+                                0 => cell_is_active(ix as isize + delta, iy as isize, iz as isize),
+                                1 => cell_is_active(ix as isize, iy as isize + delta, iz as isize),
+                                _ => cell_is_active(ix as isize, iy as isize, iz as isize + delta),
+                            };
+                            if nbr_active {
+                                // Internal bonded interface face — never constrain.
                                 continue;
                             }
-                        }
-                        match &bc.bc {
-                            MechanicalBoundaryConditionIR::Clamped { .. } => {
-                                node.dirichlet_mask = [true, true, true];
-                                node.dirichlet_value = [0.0; 3];
+
+                            let (face_sub, face_idx_node, corner_nodes): (usize, usize, [usize; 4]) = match fc {
+                                0 => (
+                                    1,
+                                    sub_idx(1, wrap(ix, nx, periodic[0]), iy, iz),
+                                    [
+                                        sub_idx(0, wrap(ix, nx, periodic[0]), wrap(iy, ny, periodic[1]), wrap(iz, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix, nx, periodic[0]), wrap(iy + 1, ny, periodic[1]), wrap(iz, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix, nx, periodic[0]), wrap(iy, ny, periodic[1]), wrap(iz + 1, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix, nx, periodic[0]), wrap(iy + 1, ny, periodic[1]), wrap(iz + 1, nz, periodic[2])),
+                                    ],
+                                ),
+                                1 => (
+                                    1,
+                                    sub_idx(1, wrap(ix + 1, nx, periodic[0]), iy, iz),
+                                    [
+                                        sub_idx(0, wrap(ix + 1, nx, periodic[0]), wrap(iy, ny, periodic[1]), wrap(iz, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix + 1, nx, periodic[0]), wrap(iy + 1, ny, periodic[1]), wrap(iz, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix + 1, nx, periodic[0]), wrap(iy, ny, periodic[1]), wrap(iz + 1, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix + 1, nx, periodic[0]), wrap(iy + 1, ny, periodic[1]), wrap(iz + 1, nz, periodic[2])),
+                                    ],
+                                ),
+                                2 => (
+                                    2,
+                                    sub_idx(2, ix, wrap(iy, ny, periodic[1]), iz),
+                                    [
+                                        sub_idx(0, wrap(ix, nx, periodic[0]), wrap(iy, ny, periodic[1]), wrap(iz, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix + 1, nx, periodic[0]), wrap(iy, ny, periodic[1]), wrap(iz, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix, nx, periodic[0]), wrap(iy, ny, periodic[1]), wrap(iz + 1, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix + 1, nx, periodic[0]), wrap(iy, ny, periodic[1]), wrap(iz + 1, nz, periodic[2])),
+                                    ],
+                                ),
+                                3 => (
+                                    2,
+                                    sub_idx(2, ix, wrap(iy + 1, ny, periodic[1]), iz),
+                                    [
+                                        sub_idx(0, wrap(ix, nx, periodic[0]), wrap(iy + 1, ny, periodic[1]), wrap(iz, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix + 1, nx, periodic[0]), wrap(iy + 1, ny, periodic[1]), wrap(iz, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix, nx, periodic[0]), wrap(iy + 1, ny, periodic[1]), wrap(iz + 1, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix + 1, nx, periodic[0]), wrap(iy + 1, ny, periodic[1]), wrap(iz + 1, nz, periodic[2])),
+                                    ],
+                                ),
+                                4 => (
+                                    3,
+                                    sub_idx(3, ix, iy, wrap(iz, nz, periodic[2])),
+                                    [
+                                        sub_idx(0, wrap(ix, nx, periodic[0]), wrap(iy, ny, periodic[1]), wrap(iz, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix + 1, nx, periodic[0]), wrap(iy, ny, periodic[1]), wrap(iz, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix, nx, periodic[0]), wrap(iy + 1, ny, periodic[1]), wrap(iz, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix + 1, nx, periodic[0]), wrap(iy + 1, ny, periodic[1]), wrap(iz, nz, periodic[2])),
+                                    ],
+                                ),
+                                _ => (
+                                    3,
+                                    sub_idx(3, ix, iy, wrap(iz + 1, nz, periodic[2])),
+                                    [
+                                        sub_idx(0, wrap(ix, nx, periodic[0]), wrap(iy, ny, periodic[1]), wrap(iz + 1, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix + 1, nx, periodic[0]), wrap(iy, ny, periodic[1]), wrap(iz + 1, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix, nx, periodic[0]), wrap(iy + 1, ny, periodic[1]), wrap(iz + 1, nz, periodic[2])),
+                                        sub_idx(0, wrap(ix + 1, nx, periodic[0]), wrap(iy + 1, ny, periodic[1]), wrap(iz + 1, nz, periodic[2])),
+                                    ],
+                                ),
+                            };
+
+                            let mut apply_to = |s: usize, idx: usize| {
+                                let node = &mut disp_nodes[s][idx];
+                                if !node.active {
+                                    return;
+                                }
+                                match &bc.bc {
+                                    MechanicalBoundaryConditionIR::Clamped { .. } => {
+                                        node.dirichlet_mask = [true, true, true];
+                                        node.dirichlet_value = [0.0; 3];
+                                    }
+                                    MechanicalBoundaryConditionIR::RollerSymmetry { .. } => {
+                                        node.dirichlet_mask[axis] = true;
+                                        node.dirichlet_value[axis] = 0.0;
+                                    }
+                                    MechanicalBoundaryConditionIR::PrescribedDisplacement { u, .. } => {
+                                        node.dirichlet_mask = [true, true, true];
+                                        node.dirichlet_value = *u;
+                                    }
+                                    _ => {}
+                                }
+                            };
+                            apply_to(face_sub, face_idx_node);
+                            for ci in corner_nodes {
+                                apply_to(0, ci);
                             }
-                            MechanicalBoundaryConditionIR::RollerSymmetry { .. } => {
-                                node.dirichlet_mask[axis] = true;
-                                node.dirichlet_value[axis] = 0.0;
-                            }
-                            MechanicalBoundaryConditionIR::PrescribedDisplacement { u, .. } => {
-                                node.dirichlet_mask = [true, true, true];
-                                node.dirichlet_value = *u;
-                            }
-                            _ => {}
                         }
                     }
                 }
