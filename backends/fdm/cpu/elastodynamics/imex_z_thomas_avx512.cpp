@@ -184,15 +184,59 @@ void imex_z_solve_cyclic_tridiag_8cols_avx512(
     const double *rhs_compact,
     double *sol_compact)
 {
-    if (col_len <= 2u) {
-        imex_z_solve_tridiag_8cols_avx512(
-            dim_x, dim_y, col_len, faces, k_diag, k_off, c_diag, c_off, dt, rhs_compact, sol_compact);
-        return;
-    }
+    if (col_len == 0u || dim_x == 0u || dim_y == 0u) return;
     const uint64_t plane_stride = static_cast<uint64_t>(dim_x) * dim_y;
     const double half_dt = 0.5 * dt;
     const double half_dt2 = 0.5 * dt * dt;
 
+    if (col_len == 1u) {
+        imex_z_solve_tridiag_8cols_avx512(
+            dim_x, dim_y, col_len, faces, k_diag, k_off, c_diag, c_off, dt, rhs_compact, sol_compact);
+        return;
+    }
+
+    if (col_len == 2u) {
+        /* Exact periodic 2-node ring: both forward edge off[0] and wrap edge off[1] couple z=0 and z=1! */
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (uint32_t iy = 0; iy < dim_y; ++iy) {
+            for (uint32_t ix = 0; ix < dim_x; ++ix) {
+                const uint64_t col = static_cast<uint64_t>(iy) * dim_x + ix;
+                const uint64_t cb0 = col * 2u;
+                const uint64_t f0 = col;
+                const uint64_t f1 = plane_stride + col;
+                const auto &i0 = faces[f0];
+                const auto &i1 = faces[f1];
+                double d0 = 1.0, d1 = 1.0, r0 = 0.0, r1 = 0.0;
+                if (i0.active && !i0.is_dirichlet) {
+                    const double g0 = i0.rayleigh_damping + i0.abl_damping + i0.impedance_normal / i0.mass;
+                    d0 = i0.mass * (1.0 + half_dt * g0) + half_dt * c_diag[cb0] + half_dt2 * k_diag[cb0];
+                    r0 = rhs_compact[f0];
+                }
+                if (i1.active && !i1.is_dirichlet) {
+                    const double g1 = i1.rayleigh_damping + i1.abl_damping + i1.impedance_normal / i1.mass;
+                    d1 = i1.mass * (1.0 + half_dt * g1) + half_dt * c_diag[cb0 + 1u] + half_dt2 * k_diag[cb0 + 1u];
+                    r1 = rhs_compact[f1];
+                }
+                const double o_fwd = half_dt * c_off[cb0] + half_dt2 * k_off[cb0];
+                const double o_wrap = half_dt * c_off[cb0 + 1u] + half_dt2 * k_off[cb0 + 1u];
+                const double o01 = (i0.active && !i0.is_dirichlet && i1.active && !i1.is_dirichlet)
+                                   ? (o_fwd + o_wrap) : 0.0;
+                const double det = d0 * d1 - o01 * o01;
+                if (std::fabs(det) > 1.0e-300) {
+                    sol_compact[f0] = (d1 * r0 - o01 * r1) / det;
+                    sol_compact[f1] = (d0 * r1 - o01 * r0) / det;
+                } else {
+                    sol_compact[f0] = 0.0;
+                    sol_compact[f1] = 0.0;
+                }
+            }
+        }
+        return;
+    }
+
+#if defined(__AVX512F__)
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
     #pragma omp parallel for schedule(static)
 #endif
@@ -207,7 +251,6 @@ void imex_z_solve_cyclic_tridiag_8cols_avx512(
 
         for (uint32_t ix0 = 0; ix0 < dim_x; ix0 += 8u) {
             const uint32_t lanes = std::min(8u, dim_x - ix0);
-#if defined(__AVX512F__)
             const __m512d v_one = _mm512_set1_pd(1.0);
             const __m512d v_zero = _mm512_setzero_pd();
             const __m512d v_eps = _mm512_set1_pd(1.0e-300);
@@ -307,14 +350,83 @@ void imex_z_solve_cyclic_tridiag_8cols_avx512(
                                        static_cast<uint64_t>(iy) * dim_x + ix0;
                 _mm512_mask_storeu_pd(&sol_compact[z_off], k_tail, vsol);
             }
-#else
-            (void)diag_v; (void)off_v; (void)rhs_v; (void)cp; (void)dp; (void)y_v; (void)z_v;
-            imex_z_solve_tridiag_8cols_avx512(
-                dim_x, dim_y, col_len, faces, k_diag, k_off, c_diag, c_off, dt, rhs_compact, sol_compact);
-            return;
-#endif
         }
     }
+#else
+    /* Portable OpenMP scalar Sherman-Morrison cyclic Thomas fallback (valid OpenMP on non-AVX-512 / ARM64!) */
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (uint32_t iy = 0; iy < dim_y; ++iy) {
+        std::vector<double> diag(col_len, 1.0);
+        std::vector<double> off(col_len, 0.0);
+        std::vector<double> rhs_c(col_len, 0.0);
+        std::vector<double> w_diag(col_len, 1.0);
+        std::vector<double> u_vec(col_len, 0.0);
+        std::vector<double> cp(col_len, 0.0);
+        std::vector<double> dp(col_len, 0.0);
+        std::vector<double> y_vec(col_len, 0.0);
+        std::vector<double> z_vec(col_len, 0.0);
+
+        auto solve_tri = [&](const double *d_in, const double *o_in, const double *r_in, double *s_out) {
+            const double inv0 = (std::fabs(d_in[0]) > 1.0e-300) ? (1.0 / d_in[0]) : 0.0;
+            cp[0] = o_in[0] * inv0;
+            dp[0] = r_in[0] * inv0;
+            for (uint32_t iz = 1u; iz < col_len; ++iz) {
+                const double ai = o_in[iz - 1u];
+                const double m = d_in[iz] - ai * cp[iz - 1u];
+                const double inv_m = (std::fabs(m) > 1.0e-300) ? (1.0 / m) : 0.0;
+                cp[iz] = (iz + 1u < col_len) ? (o_in[iz] * inv_m) : 0.0;
+                dp[iz] = (r_in[iz] - ai * dp[iz - 1u]) * inv_m;
+            }
+            s_out[col_len - 1u] = dp[col_len - 1u];
+            for (int iz = static_cast<int>(col_len) - 2; iz >= 0; --iz) {
+                s_out[iz] = dp[iz] - cp[iz] * s_out[iz + 1];
+            }
+        };
+
+        for (uint32_t ix = 0; ix < dim_x; ++ix) {
+            const uint64_t col = static_cast<uint64_t>(iy) * dim_x + ix;
+            const uint64_t c_base = col * col_len;
+            for (uint32_t iz = 0; iz < col_len; ++iz) {
+                const uint64_t f = static_cast<uint64_t>(iz) * plane_stride + col;
+                const auto &info = faces[f];
+                if (!info.active || info.is_dirichlet) {
+                    diag[iz] = 1.0;
+                    rhs_c[iz] = 0.0;
+                } else {
+                    const double gamma = info.rayleigh_damping + info.abl_damping + info.impedance_normal / info.mass;
+                    diag[iz] = info.mass * (1.0 + half_dt * gamma) +
+                               half_dt * c_diag[c_base + iz] + half_dt2 * k_diag[c_base + iz];
+                    rhs_c[iz] = rhs_compact[f];
+                }
+                off[iz] = half_dt * c_off[c_base + iz] + half_dt2 * k_off[c_base + iz];
+            }
+            const double wrap = off[col_len - 1u];
+            if (std::fabs(wrap) > 1.0e-300) {
+                const double gamma_sm = -diag[0];
+                for (uint32_t iz = 0; iz < col_len; ++iz) { w_diag[iz] = diag[iz]; u_vec[iz] = 0.0; }
+                w_diag[0] = diag[0] - gamma_sm;
+                w_diag[col_len - 1u] = diag[col_len - 1u] - (wrap * wrap) / gamma_sm;
+                u_vec[0] = gamma_sm;
+                u_vec[col_len - 1u] = wrap;
+                solve_tri(w_diag.data(), off.data(), rhs_c.data(), y_vec.data());
+                solve_tri(w_diag.data(), off.data(), u_vec.data(), z_vec.data());
+                const double num = y_vec[0] + (wrap / gamma_sm) * y_vec[col_len - 1u];
+                const double den = 1.0 + z_vec[0] + (wrap / gamma_sm) * z_vec[col_len - 1u];
+                const double fact = (std::fabs(den) > 1.0e-300) ? (num / den) : 0.0;
+                for (uint32_t iz = 0; iz < col_len; ++iz) {
+                    sol_compact[static_cast<uint64_t>(iz) * plane_stride + col] = y_vec[iz] - fact * z_vec[iz];
+                }
+            } else {
+                solve_tri(diag.data(), off.data(), rhs_c.data(), y_vec.data());
+                for (uint32_t iz = 0; iz < col_len; ++iz) {
+                    sol_compact[static_cast<uint64_t>(iz) * plane_stride + col] = y_vec[iz];
+                }
+            }
+        }
+    }
+#endif
 }
 
 } // namespace cpu

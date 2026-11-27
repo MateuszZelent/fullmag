@@ -122,12 +122,17 @@ pub(crate) fn execute_fdm_in_mode_with_terminal_context<'a>(
             });
         }
     }
-    if matches!(engine, FdmEngine::CpuReference) {
+    if matches!(engine, FdmEngine::CpuReference | FdmEngine::CpuNativeHpc) {
         let unsupported = unsupported_cpu_fdm_terms(plan, outputs);
         if !unsupported.is_empty() {
+            let label = match engine {
+                FdmEngine::CpuReference => "CPU reference FDM",
+                FdmEngine::CpuNativeHpc => "CPU native HPC FDM",
+                FdmEngine::CudaFdm => "CUDA FDM",
+            };
             return Err(RunError {
                 message: format!(
-                    "CPU reference FDM engine cannot execute this plan faithfully; unsupported terms: [{}]",
+                    "{label} engine cannot execute this plan faithfully; unsupported terms: [{}]",
                     unsupported.join(", ")
                 ),
             });

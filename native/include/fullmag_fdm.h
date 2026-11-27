@@ -3071,6 +3071,19 @@ int fullmag_fdm_cpu_hpc_probe_v1(
     const char *case_name,
     char *out_json,
     uint64_t out_cap);
+int fullmag_fdm_cpu_hpc_advance_hermite_stages_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    double t_start_s,
+    double h_step_s,
+    const double *stage_nodes,
+    uint32_t stage_node_count,
+    const double *m0_aos,
+    const double *h_dm0_aos,
+    const double *m1_aos,
+    const double *h_dm1_aos,
+    double atol_u,
+    double rtol_u,
+    double *out_eta_u);
 
 #ifdef __cplusplus
 }

@@ -903,9 +903,10 @@ bool elasto_imex_z_substep_fp64(
         }
     }
 
-    /* Refresh boundary ghost shear with real velocities at t_end and commit L-stable BDF2 history
-     * (uses d_m_start matching Task 7 imex_z_hevi.rs:1126,1389!) */
-    if (!elasto_solve_boundary_ghost_shear_fp64(ctx, d_m_start, t_start + dt_sub, dt_sub, true, stream)) {
+    /* Refresh boundary ghost shear with post-step magnetization d_m_end & real velocities at t_end
+     * and commit L-stable BDF2 history (matching Task 7 imex_z_hevi.rs & Task 9 cpu_hpc_workspace.cpp) */
+    const double *d_m_post = (d_m_end != nullptr) ? d_m_end : d_m_start;
+    if (!elasto_solve_boundary_ghost_shear_fp64(ctx, d_m_post, t_start + dt_sub, dt_sub, true, stream)) {
         return false;
     }
 

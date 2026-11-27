@@ -911,13 +911,15 @@ pub(crate) fn capabilities_for_fdm_engine(
             "Frozen Spins source execution is available for the resolved FDM single-grid double-precision lane; production qualification remains receipt-scoped.",
             "single_grid; precision=double; membership=static|snapshot_at_activation; reference=capture_current_at_activation",
         ),
-        (
-            FdmEngine::CpuReference | FdmEngine::CpuNativeHpc,
-            FdmCapabilityProfile::Multilayer,
-        ) => (
+        (FdmEngine::CpuReference, FdmCapabilityProfile::Multilayer) => (
             FeatureCapabilityStatus::DevelopmentExecutable,
-            "Frozen Spins source execution is available for CPU double-precision multilayer plans in canonical native-layer order; production qualification remains receipt-scoped.",
+            "Frozen Spins source execution is available for CPU reference double-precision multilayer plans in canonical native-layer order; production qualification remains receipt-scoped.",
             "multilayer_native_layer_order; device=cpu; precision=double; explicit_rk|abm3; checkpoint=history_resume",
+        ),
+        (FdmEngine::CpuNativeHpc, FdmCapabilityProfile::Multilayer) => (
+            FeatureCapabilityStatus::Unsupported,
+            "Frozen Spins multilayer execution is fail-closed on fdm_cpu_native_hpc; use fdm_cpu_reference for multilayer frozen spins or the single-grid fdm_cpu_native_hpc lane.",
+            "multilayer; device=cpu; realization=fdm_cpu_native_hpc; reason_code=frozen_spins_fdm_multilayer_cpu_native_hpc_unsupported",
         ),
         (FdmEngine::CudaFdm, FdmCapabilityProfile::Multilayer) => (
             FeatureCapabilityStatus::Unsupported,

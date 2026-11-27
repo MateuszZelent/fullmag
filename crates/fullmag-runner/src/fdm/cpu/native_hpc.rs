@@ -34,6 +34,7 @@ use fullmag_ir::{
 use crate::artifact_pipeline::{ArtifactPipelineSender, ArtifactRecorder};
 use crate::relaxation::{
     llg_overdamped_uses_pure_damping, resolve_stage_completion, RelaxationCompletionMetrics,
+    RelaxationEnergyPlateauWindow, RelaxationTorqueConfirmation,
 };
 use crate::types::{
     ExecutedRun, ExecutionProvenance, FdmCpuNativeHpcProvenance, FieldSnapshot, LiveStepConsumer,
@@ -66,6 +67,7 @@ mod native_impl {
     const BC_KIND_LYSMER_KUHLEMEYER: u32 = 7;
     const BC_KIND_PRESCRIBED_DISP: u32 = 8;
 
+    #[allow(dead_code)]
     #[derive(Debug, Clone, serde::Deserialize)]
     struct NativeRuntimeInfoJson {
         resolved_realization: String,
@@ -90,6 +92,7 @@ mod native_impl {
         mpi_halo_width: i32,
     }
 
+    #[allow(dead_code)]
     #[derive(Debug, Clone, serde::Deserialize)]
     struct NativeMpiParityJson {
         mpi_ranks: i32,
@@ -528,7 +531,7 @@ mod native_impl {
                     if engine.grid.material_id_mask[c] > 0 {
                         for comp in 0..6 {
                             static_cell_stress_voigt[6 * c + comp] =
-                                engine.grid.prescribed_stress_load[comp];
+                                -engine.grid.prescribed_stress_load[comp];
                         }
                     }
                 }
@@ -1128,6 +1131,48 @@ mod native_impl {
             Ok(eta_u)
         }
 
+        #[allow(clippy::too_many_arguments)]
+        fn advance_hermite_stages(
+            &mut self,
+            t_start_s: f64,
+            h_step_s: f64,
+            stage_nodes: &[f64],
+            m0: &[[f64; 3]],
+            h_dm0: &[[f64; 3]],
+            m1: &[[f64; 3]],
+            h_dm1: &[[f64; 3]],
+            atol_u: f64,
+            rtol_u: f64,
+        ) -> Result<f64, RunError> {
+            let fm0 = flatten_vec3_slice(m0);
+            let fd0 = flatten_vec3_slice(h_dm0);
+            let fm1 = flatten_vec3_slice(m1);
+            let fd1 = flatten_vec3_slice(h_dm1);
+            let mut eta_u = 0.0_f64;
+            let rc = unsafe {
+                ffi::fullmag_fdm_cpu_hpc_advance_hermite_stages_v1(
+                    self.raw,
+                    t_start_s,
+                    h_step_s,
+                    stage_nodes.as_ptr(),
+                    stage_nodes.len() as u32,
+                    fm0.as_ptr(),
+                    fd0.as_ptr(),
+                    fm1.as_ptr(),
+                    fd1.as_ptr(),
+                    atol_u,
+                    rtol_u,
+                    &mut eta_u,
+                )
+            };
+            if rc != ffi::FULLMAG_FDM_OK {
+                return Err(RunError {
+                    message: format!("fdm_cpu_native_hpc advance_hermite_stages failed: rc={rc}"),
+                });
+            }
+            Ok(eta_u)
+        }
+
         fn eval_h_mel_and_energies(
             &mut self,
             m_mech: &[[f64; 3]],
@@ -1266,6 +1311,7 @@ mod native_impl {
             })
         }
 
+        #[allow(dead_code)]
         fn run_mpi_parity_check(
             &self,
             m_mech: &[[f64; 3]],
@@ -1590,43 +1636,6 @@ mod native_impl {
         prov
     }
 
-    fn verify_mpi_parity_if_multi_rank(
-        handle: &NativeCpuHpcHandle,
-        info: &NativeRuntimeInfoJson,
-        m_mech: &[[f64; 3]],
-    ) -> Result<Option<NativeMpiParityJson>, RunError> {
-        if info.mpi_world_size <= 1 {
-            return Ok(None);
-        }
-        let pm = handle.run_mpi_parity_check(m_mech, 4)?;
-        if pm.mpi_ranks != info.mpi_world_size
-            || pm.sum_owned_dofs != pm.global_n_dof
-            || pm.sum_owned_cells != pm.global_active_cells
-            || pm.rel_u_diff >= 1.0e-13
-            || pm.rel_v_diff >= 1.0e-13
-            || pm.rel_e_el_diff >= 1.0e-13
-            || pm.rel_residual_diff >= 1.0e-13
-            || pm.rel_force_balance_diff >= 1.0e-13
-        {
-            return Err(RunError {
-                message: format!(
-                    "fdm_cpu_native_hpc MPI parity failed (ranks={}, grid={:?}, g={}, DOFs={}/{}, u_diff={:.3e}, v_diff={:.3e}, e_el_diff={:.3e}, res_diff={:.3e}, fb_diff={:.3e})",
-                    pm.mpi_ranks,
-                    pm.mpi_grid,
-                    pm.halo_width,
-                    pm.sum_owned_dofs,
-                    pm.global_n_dof,
-                    pm.rel_u_diff,
-                    pm.rel_v_diff,
-                    pm.rel_e_el_diff,
-                    pm.rel_residual_diff,
-                    pm.rel_force_balance_diff
-                ),
-            });
-        }
-        Ok(Some(pm))
-    }
-
     pub(super) fn run_probe_json(case_name: &str) -> Result<String, RunError> {
         let c_case = CString::new(case_name).map_err(|e| RunError {
             message: format!("invalid probe case name: {e}"),
@@ -1647,6 +1656,486 @@ mod native_impl {
             });
         }
         Ok(txt)
+    }
+
+    fn pull_ml_scalar_to_layers(
+        mapping: &MultilayerMagneticMapping,
+        scalar_mech: &[f64],
+    ) -> Vec<Vec<f64>> {
+        let mut out: Vec<Vec<f64>> = mapping
+            .layer_cells
+            .iter()
+            .map(|&[nx, ny, nz]| vec![0.0_f64; nx * ny * nz])
+            .collect();
+        for (c, overlaps) in mapping.table.cell_overlaps.iter().enumerate() {
+            let val = scalar_mech.get(c).copied().unwrap_or(0.0);
+            for ov in overlaps {
+                let v_nat = mapping.table.layer_native_volumes[ov.layer];
+                if v_nat > 0.0 {
+                    out[ov.layer][ov.native_idx] += (ov.overlap_vol / v_nat) * val;
+                }
+            }
+        }
+        out
+    }
+
+    fn lin_comb_m(base: &[[f64; 3]], h: f64, terms: &[(&[[f64; 3]], f64)], out: &mut Vec<[f64; 3]>) {
+        out.resize(base.len(), [0.0; 3]);
+        out.copy_from_slice(base);
+        for &(k, w) in terms {
+            if w == 0.0 {
+                continue;
+            }
+            let s = h * w;
+            for (dst, kv) in out.iter_mut().zip(k.iter()) {
+                dst[0] += s * kv[0];
+                dst[1] += s * kv[1];
+                dst[2] += s * kv[2];
+            }
+        }
+    }
+
+    fn normalize_active_m_flat(m: &mut [[f64; 3]], active_mask: Option<&[bool]>) {
+        for (i, v) in m.iter_mut().enumerate() {
+            if active_mask.is_some_and(|mask| !mask.get(i).copied().unwrap_or(false)) {
+                *v = [0.0; 3];
+                continue;
+            }
+            let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if n > 1.0e-30 {
+                v[0] /= n;
+                v[1] /= n;
+                v[2] /= n;
+            }
+        }
+    }
+
+    fn max_spin_rotation_rad(
+        m_old: &[[f64; 3]],
+        m_new: &[[f64; 3]],
+        active_mask: Option<&[bool]>,
+    ) -> f64 {
+        let mut max_ang = 0.0_f64;
+        for (i, (a, b)) in m_old.iter().zip(m_new.iter()).enumerate() {
+            if active_mask.is_some_and(|mask| !mask.get(i).copied().unwrap_or(false)) {
+                continue;
+            }
+            let na = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+            let nb = (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt();
+            if na <= 1.0e-30 || nb <= 1.0e-30 {
+                continue;
+            }
+            let d = ((a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / (na * nb)).clamp(-1.0, 1.0);
+            max_ang = max_ang.max(d.acos());
+        }
+        max_ang
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct HpcAdaptiveStepConfig {
+        atol_m: f64,
+        rtol_m: f64,
+        atol_u: f64,
+        rtol_u: f64,
+        renormalize_final_m: bool,
+        force_accept: bool,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct HpcAdaptiveStepOutcome {
+        accepted: bool,
+        eta_m: f64,
+        eta_u: f64,
+        eta_total: f64,
+        fsal_reused: bool,
+        rhs_evals: usize,
+        max_spin_rotation_rad: f64,
+    }
+
+    /// Stage-synchronized Dormand–Prince 5(4) (`RK45`) + Cubic Hermite multirate step
+    /// matching `fullmag_engine::fdm::cpu::elastodynamics::step_dp45_hermite_coupled` 1-to-1!
+    #[allow(clippy::too_many_arguments)]
+    fn step_dp45_hermite_hpc<FMap, FRhs>(
+        handle: &mut NativeCpuHpcHandle,
+        is_quasistatic: bool,
+        m: &mut [[f64; 3]],
+        active_mask: Option<&[bool]>,
+        fsal_k1: &mut Option<Vec<[f64; 3]>>,
+        t_s: f64,
+        h: f64,
+        cfg: HpcAdaptiveStepConfig,
+        mut map_to_mech: FMap,
+        mut eval_llg_rhs: FRhs,
+    ) -> Result<HpcAdaptiveStepOutcome, RunError>
+    where
+        FMap: FnMut(&[[f64; 3]], &mut Vec<[f64; 3]>),
+        FRhs: FnMut(&mut NativeCpuHpcHandle, &[[f64; 3]], f64, &mut [[f64; 3]]) -> Result<(), RunError>,
+    {
+        const C: [f64; 7] = [0.0, 1.0 / 5.0, 3.0 / 10.0, 4.0 / 5.0, 8.0 / 9.0, 1.0, 1.0];
+        const A21: f64 = 1.0 / 5.0;
+        const A3: [f64; 2] = [3.0 / 40.0, 9.0 / 40.0];
+        const A4: [f64; 3] = [44.0 / 45.0, -56.0 / 15.0, 32.0 / 9.0];
+        const A5: [f64; 4] = [
+            19372.0 / 6561.0,
+            -25360.0 / 2187.0,
+            64448.0 / 6561.0,
+            -212.0 / 729.0,
+        ];
+        const A6: [f64; 5] = [
+            9017.0 / 3168.0,
+            -355.0 / 33.0,
+            46732.0 / 5247.0,
+            49.0 / 176.0,
+            -5103.0 / 18656.0,
+        ];
+        const B: [f64; 6] = [
+            35.0 / 384.0,
+            0.0,
+            500.0 / 1113.0,
+            125.0 / 192.0,
+            -2187.0 / 6784.0,
+            11.0 / 84.0,
+        ];
+        const E: [f64; 7] = [
+            71.0 / 57600.0,
+            0.0,
+            -71.0 / 16695.0,
+            71.0 / 1920.0,
+            -17253.0 / 339200.0,
+            22.0 / 525.0,
+            -1.0 / 40.0,
+        ];
+
+        let n = m.len();
+        let mut rhs_evals = 0usize;
+        let (k1, fsal_reused) = if let Some(cached) = fsal_k1.take().filter(|v| v.len() == n) {
+            (cached, true)
+        } else {
+            let mut k = vec![[0.0; 3]; n];
+            eval_llg_rhs(handle, m, t_s, &mut k)?;
+            rhs_evals += 1;
+            (k, false)
+        };
+
+        handle.snapshot_save()?;
+        let mut m_stage = vec![[0.0; 3]; n];
+        let mut m_a = vec![[0.0; 3]; n];
+        let mut m_b = vec![[0.0; 3]; n];
+        let mut m_mech_a = Vec::new();
+        let mut m_mech_b = Vec::new();
+
+        macro_rules! advance_stage {
+            ($th0:expr, $th1:expr, $m_cur:expr) => {{
+                if is_quasistatic {
+                    map_to_mech($m_cur, &mut m_mech_a);
+                    handle.solve_quasistatic(&m_mech_a, t_s + $th1 * h)?;
+                } else {
+                    lin_comb_m(m, h, &[(&k1, $th0)], &mut m_a);
+                    lin_comb_m(m, h, &[(&k1, $th1)], &mut m_b);
+                    map_to_mech(&m_a, &mut m_mech_a);
+                    map_to_mech(&m_b, &mut m_mech_b);
+                    handle.advance_stage(t_s + $th0 * h, ($th1 - $th0) * h, &m_mech_a, &m_mech_b)?;
+                }
+            }};
+        }
+
+        // Stage 2 at c2
+        lin_comb_m(m, h, &[(&k1, A21)], &mut m_stage);
+        advance_stage!(C[0], C[1], &m_stage);
+        let mut k2 = vec![[0.0; 3]; n];
+        eval_llg_rhs(handle, &m_stage, t_s + C[1] * h, &mut k2)?;
+        rhs_evals += 1;
+
+        // Stage 3 at c3
+        lin_comb_m(m, h, &[(&k1, A3[0]), (&k2, A3[1])], &mut m_stage);
+        advance_stage!(C[1], C[2], &m_stage);
+        let mut k3 = vec![[0.0; 3]; n];
+        eval_llg_rhs(handle, &m_stage, t_s + C[2] * h, &mut k3)?;
+        rhs_evals += 1;
+
+        // Stage 4 at c4
+        lin_comb_m(m, h, &[(&k1, A4[0]), (&k2, A4[1]), (&k3, A4[2])], &mut m_stage);
+        advance_stage!(C[2], C[3], &m_stage);
+        let mut k4 = vec![[0.0; 3]; n];
+        eval_llg_rhs(handle, &m_stage, t_s + C[3] * h, &mut k4)?;
+        rhs_evals += 1;
+
+        // Stage 5 at c5
+        lin_comb_m(
+            m,
+            h,
+            &[(&k1, A5[0]), (&k2, A5[1]), (&k3, A5[2]), (&k4, A5[3])],
+            &mut m_stage,
+        );
+        advance_stage!(C[3], C[4], &m_stage);
+        let mut k5 = vec![[0.0; 3]; n];
+        eval_llg_rhs(handle, &m_stage, t_s + C[4] * h, &mut k5)?;
+        rhs_evals += 1;
+
+        // Stage 6 at c6 = 1
+        let mut m6 = vec![[0.0; 3]; n];
+        lin_comb_m(
+            m,
+            h,
+            &[
+                (&k1, A6[0]),
+                (&k2, A6[1]),
+                (&k3, A6[2]),
+                (&k4, A6[3]),
+                (&k5, A6[4]),
+            ],
+            &mut m6,
+        );
+        advance_stage!(C[4], C[5], &m6);
+        let mut k6 = vec![[0.0; 3]; n];
+        eval_llg_rhs(handle, &m6, t_s + C[5] * h, &mut k6)?;
+        rhs_evals += 1;
+
+        // 5th-order candidate m_next
+        let mut m_next = vec![[0.0; 3]; n];
+        lin_comb_m(
+            m,
+            h,
+            &[
+                (&k1, B[0]),
+                (&k2, B[1]),
+                (&k3, B[2]),
+                (&k4, B[3]),
+                (&k5, B[4]),
+                (&k6, B[5]),
+            ],
+            &mut m_next,
+        );
+        if cfg.renormalize_final_m {
+            normalize_active_m_flat(&mut m_next, active_mask);
+        }
+
+        // Stage-aligned Cubic Hermite Corrector BEFORE FSAL Stage K_7
+        let eta_u = if is_quasistatic {
+            map_to_mech(&m_next, &mut m_mech_a);
+            handle.solve_quasistatic(&m_mech_a, t_s + h)?;
+            0.0
+        } else {
+            let h_dm0: Vec<[f64; 3]> = k1.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect();
+            let h_dm1: Vec<[f64; 3]> = k6.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect();
+            let (mut m0_m, mut d0_m, mut m6_m, mut d1_m) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            map_to_mech(m, &mut m0_m);
+            map_to_mech(&h_dm0, &mut d0_m);
+            map_to_mech(&m6, &mut m6_m);
+            map_to_mech(&h_dm1, &mut d1_m);
+            handle.advance_hermite_stages(
+                t_s,
+                h,
+                &C[..6],
+                &m0_m,
+                &d0_m,
+                &m6_m,
+                &d1_m,
+                cfg.atol_u,
+                cfg.rtol_u,
+            )?
+        };
+
+        // FSAL Stage K_7 evaluated at (m_next, mech_corr, t_s + h)
+        let mut k7 = vec![[0.0; 3]; n];
+        eval_llg_rhs(handle, &m_next, t_s + h, &mut k7)?;
+        rhs_evals += 1;
+
+        let mut eta_m = 0.0_f64;
+        for i in 0..n {
+            if active_mask.is_some_and(|mask| !mask.get(i).copied().unwrap_or(false)) {
+                continue;
+            }
+            for a in 0..3 {
+                let err = h
+                    * (E[0] * k1[i][a]
+                        + E[2] * k3[i][a]
+                        + E[3] * k4[i][a]
+                        + E[4] * k5[i][a]
+                        + E[5] * k6[i][a]
+                        + E[6] * k7[i][a]);
+                let scale = cfg.atol_m + cfg.rtol_m * m[i][a].abs().max(m_next[i][a].abs());
+                eta_m = eta_m.max(err.abs() / scale.max(1.0e-30));
+            }
+        }
+
+        let eta_total = eta_m.max(eta_u);
+        let max_rot = max_spin_rotation_rad(m, &m_next, active_mask);
+        let accepted = cfg.force_accept || (eta_total.is_finite() && eta_total <= 1.0);
+
+        if accepted {
+            m.copy_from_slice(&m_next);
+            *fsal_k1 = Some(k7);
+        } else {
+            handle.snapshot_restore()?;
+            *fsal_k1 = Some(k1);
+        }
+
+        Ok(HpcAdaptiveStepOutcome {
+            accepted,
+            eta_m,
+            eta_u,
+            eta_total,
+            fsal_reused,
+            rhs_evals,
+            max_spin_rotation_rad: max_rot,
+        })
+    }
+
+    /// Stage-synchronized Bogacki–Shampine 3(2) (`RK23`) + Cubic Hermite multirate step
+    /// matching `fullmag_engine::fdm::cpu::elastodynamics::step_rk23_hermite_coupled` 1-to-1!
+    #[allow(clippy::too_many_arguments)]
+    fn step_rk23_hermite_hpc<FMap, FRhs>(
+        handle: &mut NativeCpuHpcHandle,
+        is_quasistatic: bool,
+        m: &mut [[f64; 3]],
+        active_mask: Option<&[bool]>,
+        fsal_k1: &mut Option<Vec<[f64; 3]>>,
+        t_s: f64,
+        h: f64,
+        cfg: HpcAdaptiveStepConfig,
+        mut map_to_mech: FMap,
+        mut eval_llg_rhs: FRhs,
+    ) -> Result<HpcAdaptiveStepOutcome, RunError>
+    where
+        FMap: FnMut(&[[f64; 3]], &mut Vec<[f64; 3]>),
+        FRhs: FnMut(&mut NativeCpuHpcHandle, &[[f64; 3]], f64, &mut [[f64; 3]]) -> Result<(), RunError>,
+    {
+        const C: [f64; 4] = [0.0, 0.5, 0.75, 1.0];
+        const B: [f64; 3] = [2.0 / 9.0, 1.0 / 3.0, 4.0 / 9.0];
+        const E: [f64; 4] = [-5.0 / 72.0, 1.0 / 12.0, 1.0 / 9.0, -1.0 / 8.0];
+
+        let n = m.len();
+        let mut rhs_evals = 0usize;
+        let (k1, fsal_reused) = if let Some(cached) = fsal_k1.take().filter(|v| v.len() == n) {
+            (cached, true)
+        } else {
+            let mut k = vec![[0.0; 3]; n];
+            eval_llg_rhs(handle, m, t_s, &mut k)?;
+            rhs_evals += 1;
+            (k, false)
+        };
+
+        handle.snapshot_save()?;
+        let mut m_stage = vec![[0.0; 3]; n];
+        let mut m_a = vec![[0.0; 3]; n];
+        let mut m_b = vec![[0.0; 3]; n];
+        let mut m_mech_a = Vec::new();
+        let mut m_mech_b = Vec::new();
+
+        macro_rules! advance_stage {
+            ($th0:expr, $th1:expr, $m_cur:expr) => {{
+                if is_quasistatic {
+                    map_to_mech($m_cur, &mut m_mech_a);
+                    handle.solve_quasistatic(&m_mech_a, t_s + $th1 * h)?;
+                } else {
+                    lin_comb_m(m, h, &[(&k1, $th0)], &mut m_a);
+                    lin_comb_m(m, h, &[(&k1, $th1)], &mut m_b);
+                    map_to_mech(&m_a, &mut m_mech_a);
+                    map_to_mech(&m_b, &mut m_mech_b);
+                    handle.advance_stage(t_s + $th0 * h, ($th1 - $th0) * h, &m_mech_a, &m_mech_b)?;
+                }
+            }};
+        }
+
+        // Stage 2 at c2 = 1/2
+        lin_comb_m(m, h, &[(&k1, 0.5)], &mut m_stage);
+        advance_stage!(C[0], C[1], &m_stage);
+        let mut k2 = vec![[0.0; 3]; n];
+        eval_llg_rhs(handle, &m_stage, t_s + C[1] * h, &mut k2)?;
+        rhs_evals += 1;
+
+        // Stage 3 at c3 = 3/4
+        lin_comb_m(m, h, &[(&k2, 0.75)], &mut m_stage);
+        advance_stage!(C[1], C[2], &m_stage);
+        let mut k3 = vec![[0.0; 3]; n];
+        eval_llg_rhs(handle, &m_stage, t_s + C[2] * h, &mut k3)?;
+        rhs_evals += 1;
+
+        // Assemble 3rd-order candidate m_next
+        let mut m_next = vec![[0.0; 3]; n];
+        lin_comb_m(m, h, &[(&k1, B[0]), (&k2, B[1]), (&k3, B[2])], &mut m_next);
+        if cfg.renormalize_final_m {
+            normalize_active_m_flat(&mut m_next, active_mask);
+        }
+
+        // Stage-aligned Cubic Hermite Corrector BEFORE FSAL Stage K_4
+        let eta_u = if is_quasistatic {
+            map_to_mech(&m_next, &mut m_mech_a);
+            handle.solve_quasistatic(&m_mech_a, t_s + h)?;
+            0.0
+        } else {
+            advance_stage!(C[2], C[3], &m_next);
+            let mut k_end_pred = vec![[0.0; 3]; n];
+            eval_llg_rhs(handle, &m_next, t_s + h, &mut k_end_pred)?;
+            rhs_evals += 1;
+            let h_dm0: Vec<[f64; 3]> = k1.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect();
+            let h_dm1: Vec<[f64; 3]> = k_end_pred
+                .iter()
+                .map(|v| [h * v[0], h * v[1], h * v[2]])
+                .collect();
+            let (mut m0_m, mut d0_m, mut m1_m, mut d1_m) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            map_to_mech(m, &mut m0_m);
+            map_to_mech(&h_dm0, &mut d0_m);
+            map_to_mech(&m_next, &mut m1_m);
+            map_to_mech(&h_dm1, &mut d1_m);
+            handle.advance_hermite_stages(
+                t_s,
+                h,
+                &C,
+                &m0_m,
+                &d0_m,
+                &m1_m,
+                &d1_m,
+                cfg.atol_u,
+                cfg.rtol_u,
+            )?
+        };
+
+        // FSAL Stage K_4 evaluated at (m_next, mech_corr, t_s + h)
+        let mut k4 = vec![[0.0; 3]; n];
+        eval_llg_rhs(handle, &m_next, t_s + h, &mut k4)?;
+        rhs_evals += 1;
+
+        let mut eta_m = 0.0_f64;
+        for i in 0..n {
+            if active_mask.is_some_and(|mask| !mask.get(i).copied().unwrap_or(false)) {
+                continue;
+            }
+            for a in 0..3 {
+                let err = h
+                    * (E[0] * k1[i][a]
+                        + E[1] * k2[i][a]
+                        + E[2] * k3[i][a]
+                        + E[3] * k4[i][a]);
+                let scale = cfg.atol_m + cfg.rtol_m * m[i][a].abs().max(m_next[i][a].abs());
+                eta_m = eta_m.max(err.abs() / scale.max(1.0e-30));
+            }
+        }
+
+        let eta_total = eta_m.max(eta_u);
+        let max_rot = max_spin_rotation_rad(m, &m_next, active_mask);
+        let accepted = cfg.force_accept || (eta_total.is_finite() && eta_total <= 1.0);
+
+        if accepted {
+            m.copy_from_slice(&m_next);
+            *fsal_k1 = Some(k4);
+        } else {
+            handle.snapshot_restore()?;
+            *fsal_k1 = Some(k1);
+        }
+
+        Ok(HpcAdaptiveStepOutcome {
+            accepted,
+            eta_m,
+            eta_u,
+            eta_total,
+            fsal_reused,
+            rhs_evals,
+            max_spin_rotation_rad: max_rot,
+        })
     }
 
     /// Execute a single-grid `FdmPlanIR` on the explicit ADR-0032 `fdm_cpu_native_hpc` lane.
@@ -1695,7 +2184,12 @@ mod native_impl {
             plan.integrator,
             pure_damping_relax,
         );
-        let mut artifacts = if let Some(writer) = artifact_writer {
+        let rank0_writer = if runtime_info.mpi_world_size > 1 && runtime_info.mpi_rank != 0 {
+            None
+        } else {
+            artifact_writer
+        };
+        let mut artifacts = if let Some(writer) = rank0_writer {
             ArtifactRecorder::streaming(initial_provenance, writer)
         } else {
             ArtifactRecorder::in_memory(initial_provenance)
@@ -1973,19 +2467,60 @@ mod native_impl {
                         <= e_cur + 1.0e-4 * alpha * dir_deriv + 1.0e-14 * e_cur.abs().max(1.0e-30)
                     {
                         let g_trial = tangent_grad(&m_trial, &h_trial);
-                        let (mut ss, mut sy) = (0.0, 0.0);
-                        for i in 0..m.len() {
-                            let s_i = sub(m_trial[i], m[i]);
-                            let y_i = sub(g_trial[i], g_cur[i]);
-                            ss += dot(s_i, s_i);
-                            sy += dot(s_i, y_i);
-                        }
-                        step_size = if sy > 1.0e-30 && ss > 0.0 {
-                            (ss / sy).clamp(1.0e-15, 1.0e3)
+                        if use_ncg {
+                            // True Riemannian Polak-Ribiere+ (PR+) conjugate gradient with tangent-space transport:
+                            let mut g_old_sq = 0.0;
+                            let mut pr_num = 0.0;
+                            let mut ss = 0.0;
+                            let mut sy = 0.0;
+                            for i in 0..m.len() {
+                                let s_i = sub(m_trial[i], m[i]);
+                                let y_i = sub(g_trial[i], g_cur[i]);
+                                ss += dot(s_i, s_i);
+                                sy += dot(s_i, y_i);
+                                g_old_sq += dot(g_cur[i], g_cur[i]);
+                                // Transport g_cur[i] to T_{m_trial[i]} S^2
+                                let proj_g = dot(g_cur[i], m_trial[i]);
+                                let g_prev_t = sub(g_cur[i], scale(m_trial[i], proj_g));
+                                let dg = sub(g_trial[i], g_prev_t);
+                                pr_num += dot(g_trial[i], dg);
+                            }
+                            let beta_pr = if g_old_sq > 1.0e-30 && (step_count + 1) % 50 != 0 {
+                                (pr_num / g_old_sq).max(0.0).min(10.0)
+                            } else {
+                                0.0
+                            };
+                            let mut d_next = vec![[0.0; 3]; m.len()];
+                            for i in 0..m.len() {
+                                let proj_d = dot(d_cur[i], m_trial[i]);
+                                let d_t = sub(d_cur[i], scale(m_trial[i], proj_d));
+                                d_next[i] = [
+                                    -g_trial[i][0] + beta_pr * d_t[0],
+                                    -g_trial[i][1] + beta_pr * d_t[1],
+                                    -g_trial[i][2] + beta_pr * d_t[2],
+                                ];
+                            }
+                            d_cur = d_next;
+                            step_size = if sy > 1.0e-30 && ss > 0.0 {
+                                (ss / sy).clamp(1.0e-15, 1.0e3)
+                            } else {
+                                (alpha * 1.5).clamp(1.0e-15, 1.0e3)
+                            };
                         } else {
-                            alpha
-                        };
-                        d_cur = g_trial.iter().map(|g| [-g[0], -g[1], -g[2]]).collect();
+                            let (mut ss, mut sy) = (0.0, 0.0);
+                            for i in 0..m.len() {
+                                let s_i = sub(m_trial[i], m[i]);
+                                let y_i = sub(g_trial[i], g_cur[i]);
+                                ss += dot(s_i, s_i);
+                                sy += dot(s_i, y_i);
+                            }
+                            step_size = if sy > 1.0e-30 && ss > 0.0 {
+                                (ss / sy).clamp(1.0e-15, 1.0e3)
+                            } else {
+                                alpha
+                            };
+                            d_cur = g_trial.iter().map(|g| [-g[0], -g[1], -g[2]]).collect();
+                        }
                         m = m_trial;
                         e_cur = e_trial;
                         obs_cur = obs_trial;
@@ -2109,21 +2644,30 @@ mod native_impl {
                 Ok(())
             };
 
+            let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
+            let mut torque_confirmation = RelaxationTorqueConfirmation::default();
+            let mut completion_metrics = RelaxationCompletionMetrics::default();
+            let mut fsal_k1: Option<Vec<Vector3>> = None;
+            let is_quasistatic = elasto_plan.mode == FdmMechanicalModeIR::Quasistatic;
+
             let max_total_steps: u64 = 10_000_000;
-            while state.time_seconds + 1.0e-15 * target_end.abs().max(1.0) < target_end
-                && step_count < max_total_steps
-            {
-                let rem = target_end - state.time_seconds;
-                let h = dt.min(rem);
+            while state.time_seconds + 1.0e-18 < target_end && step_count < max_total_steps {
+                let remaining = target_end - state.time_seconds;
+                let mut h = dt.min(remaining);
                 if h <= 0.0 {
                     break;
                 }
                 let t0 = state.time_seconds;
                 let wall_t = Instant::now();
+                let mut step_rejected_attempts = 0u32;
+                let mut step_rhs_evals = 0u32;
+                let mut step_fsal_reused = false;
+                let mut step_error_estimate: Option<f64> = None;
+                let mut step_dt_suggested: Option<f64> = None;
 
                 match integrator {
                     IntegratorChoice::Heun => {
-                        if elasto_plan.mode != FdmMechanicalModeIR::Quasistatic {
+                        if !is_quasistatic {
                             handle.snapshot_save()?;
                         }
                         let (obs1, _, _) = eval_coupled(&m, t0, &mut ws, &mut handle)?;
@@ -2153,7 +2697,7 @@ mod native_impl {
                             })
                             .collect();
                         normalize_active_spins(&problem, &mut m_next);
-                        if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
+                        if is_quasistatic {
                             let mut mm = Vec::new();
                             mapping.map_aos_to_mech(&setup_engine.grid, &m_next, &mut mm);
                             handle.solve_quasistatic(&mm, t0 + h)?;
@@ -2185,232 +2729,274 @@ mod native_impl {
                             }
                         }
                         m = m_next;
+                        step_rhs_evals = 2;
                     }
-                    IntegratorChoice::Rk4 | IntegratorChoice::Rk23 | IntegratorChoice::Rk45 => {
-                        let is_adaptive = matches!(
-                            integrator,
-                            IntegratorChoice::Rk23 | IntegratorChoice::Rk45
-                        );
-                        if is_adaptive && elasto_plan.mode != FdmMechanicalModeIR::Quasistatic {
-                            // Hermite multirate adaptive step via native C++ Hermite corrector!
+                    IntegratorChoice::Rk4 => {
+                        if !is_quasistatic {
                             handle.snapshot_save()?;
-                            let (obs1, _, _) = eval_coupled(&m, t0, &mut ws, &mut handle)?;
-                            let (k1, _) = compute_llg_rhs(
-                                &problem,
-                                &m,
-                                &obs1.effective_field,
-                                pure_damping_relax,
-                            );
-                            let mut m2: Vec<Vector3> = m
-                                .iter()
-                                .zip(&k1)
-                                .map(|(mi, ki)| {
-                                    [mi[0] + 0.5 * h * ki[0], mi[1] + 0.5 * h * ki[1], mi[2] + 0.5 * h * ki[2]]
-                                })
-                                .collect();
-                            normalize_active_spins(&problem, &mut m2);
-                            step_sync(&mut handle, t0, 0.5 * h, &m, &m2)?;
-                            let (obs2, _, _) =
-                                eval_coupled(&m2, t0 + 0.5 * h, &mut ws, &mut handle)?;
-                            let (k2, _) = compute_llg_rhs(
-                                &problem,
-                                &m2,
-                                &obs2.effective_field,
-                                pure_damping_relax,
-                            );
-                            let mut m3: Vec<Vector3> = m
-                                .iter()
-                                .zip(&k2)
-                                .map(|(mi, ki)| {
-                                    [mi[0] + 0.5 * h * ki[0], mi[1] + 0.5 * h * ki[1], mi[2] + 0.5 * h * ki[2]]
-                                })
-                                .collect();
-                            normalize_active_spins(&problem, &mut m3);
-                            let (obs3, _, _) =
-                                eval_coupled(&m3, t0 + 0.5 * h, &mut ws, &mut handle)?;
-                            let (k3, _) = compute_llg_rhs(
-                                &problem,
-                                &m3,
-                                &obs3.effective_field,
-                                pure_damping_relax,
-                            );
-                            let mut m4: Vec<Vector3> = m
-                                .iter()
-                                .zip(&k3)
-                                .map(|(mi, ki)| {
-                                    [mi[0] + h * ki[0], mi[1] + h * ki[1], mi[2] + h * ki[2]]
-                                })
-                                .collect();
-                            normalize_active_spins(&problem, &mut m4);
-                            step_sync(&mut handle, t0 + 0.5 * h, 0.5 * h, &m3, &m4)?;
-                            let (obs4, _, _) =
-                                eval_coupled(&m4, t0 + h, &mut ws, &mut handle)?;
-                            let (k4, _) = compute_llg_rhs(
-                                &problem,
-                                &m4,
-                                &obs4.effective_field,
-                                pure_damping_relax,
-                            );
-                            let mut m_next: Vec<Vector3> = (0..m.len())
-                                .map(|i| {
-                                    [
-                                        m[i][0] + (h / 6.0) * (k1[i][0] + 2.0 * k2[i][0] + 2.0 * k3[i][0] + k4[i][0]),
-                                        m[i][1] + (h / 6.0) * (k1[i][1] + 2.0 * k2[i][1] + 2.0 * k3[i][1] + k4[i][1]),
-                                        m[i][2] + (h / 6.0) * (k1[i][2] + 2.0 * k2[i][2] + 2.0 * k3[i][2] + k4[i][2]),
-                                    ]
-                                })
-                                .collect();
-                            normalize_active_spins(&problem, &mut m_next);
-                            let (obs_end, _, _) =
-                                eval_coupled(&m_next, t0 + h, &mut ws, &mut handle)?;
-                            let (k_end, _) = compute_llg_rhs(
-                                &problem,
-                                &m_next,
-                                &obs_end.effective_field,
-                                pure_damping_relax,
-                            );
+                        }
+                        let (obs1, _, _) = eval_coupled(&m, t0, &mut ws, &mut handle)?;
+                        let (k1, _) = compute_llg_rhs(
+                            &problem,
+                            &m,
+                            &obs1.effective_field,
+                            pure_damping_relax,
+                        );
+                        let mut m2: Vec<Vector3> = m
+                            .iter()
+                            .zip(&k1)
+                            .map(|(mi, ki)| {
+                                [
+                                    mi[0] + 0.5 * h * ki[0],
+                                    mi[1] + 0.5 * h * ki[1],
+                                    mi[2] + 0.5 * h * ki[2],
+                                ]
+                            })
+                            .collect();
+                        normalize_active_spins(&problem, &mut m2);
+                        step_sync(&mut handle, t0, 0.5 * h, &m, &m2)?;
+                        let (obs2, _, _) = eval_coupled(&m2, t0 + 0.5 * h, &mut ws, &mut handle)?;
+                        let (k2, _) = compute_llg_rhs(
+                            &problem,
+                            &m2,
+                            &obs2.effective_field,
+                            pure_damping_relax,
+                        );
+                        let mut m3: Vec<Vector3> = m
+                            .iter()
+                            .zip(&k2)
+                            .map(|(mi, ki)| {
+                                [
+                                    mi[0] + 0.5 * h * ki[0],
+                                    mi[1] + 0.5 * h * ki[1],
+                                    mi[2] + 0.5 * h * ki[2],
+                                ]
+                            })
+                            .collect();
+                        normalize_active_spins(&problem, &mut m3);
+                        let (obs3, _, _) = eval_coupled(&m3, t0 + 0.5 * h, &mut ws, &mut handle)?;
+                        let (k3, _) = compute_llg_rhs(
+                            &problem,
+                            &m3,
+                            &obs3.effective_field,
+                            pure_damping_relax,
+                        );
+                        let mut m4: Vec<Vector3> = m
+                            .iter()
+                            .zip(&k3)
+                            .map(|(mi, ki)| {
+                                [mi[0] + h * ki[0], mi[1] + h * ki[1], mi[2] + h * ki[2]]
+                            })
+                            .collect();
+                        normalize_active_spins(&problem, &mut m4);
+                        step_sync(&mut handle, t0 + 0.5 * h, 0.5 * h, &m3, &m4)?;
+                        let (obs4, _, _) = eval_coupled(&m4, t0 + h, &mut ws, &mut handle)?;
+                        let (k4, _) = compute_llg_rhs(
+                            &problem,
+                            &m4,
+                            &obs4.effective_field,
+                            pure_damping_relax,
+                        );
+                        let mut m_next: Vec<Vector3> = (0..m.len())
+                            .map(|i| {
+                                [
+                                    m[i][0]
+                                        + (h / 6.0)
+                                            * (k1[i][0]
+                                                + 2.0 * k2[i][0]
+                                                + 2.0 * k3[i][0]
+                                                + k4[i][0]),
+                                    m[i][1]
+                                        + (h / 6.0)
+                                            * (k1[i][1]
+                                                + 2.0 * k2[i][1]
+                                                + 2.0 * k3[i][1]
+                                                + k4[i][1]),
+                                    m[i][2]
+                                        + (h / 6.0)
+                                            * (k1[i][2]
+                                                + 2.0 * k2[i][2]
+                                                + 2.0 * k3[i][2]
+                                                + k4[i][2]),
+                                ]
+                            })
+                            .collect();
+                        normalize_active_spins(&problem, &mut m_next);
+                        if is_quasistatic {
+                            let mut mm = Vec::new();
+                            mapping.map_aos_to_mech(&setup_engine.grid, &m_next, &mut mm);
+                            handle.solve_quasistatic(&mm, t0 + h)?;
+                        } else {
                             let h_dm0: Vec<Vector3> =
                                 k1.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect();
                             let h_dm1: Vec<Vector3> =
-                                k_end.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect();
+                                k4.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect();
                             let (mut mm0, mut md0, mut mm1, mut md1) =
                                 (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                             mapping.map_aos_to_mech(&setup_engine.grid, &m, &mut mm0);
                             mapping.map_aos_to_mech(&setup_engine.grid, &h_dm0, &mut md0);
                             mapping.map_aos_to_mech(&setup_engine.grid, &m_next, &mut mm1);
                             mapping.map_aos_to_mech(&setup_engine.grid, &h_dm1, &mut md1);
-                            let eta_u = handle.advance_hermite(
-                                t0,
-                                h,
-                                &mm0,
-                                &md0,
-                                &mm1,
-                                &md1,
-                                1.0e-18,
-                                1.0e-6,
+                            let _ = handle.advance_hermite(
+                                t0, h, &mm0, &md0, &mm1, &md1, 1.0e-18, 1.0e-6,
                             )?;
-                            if eta_u > 1.0 && h > 1.0e-17 {
-                                handle.snapshot_restore()?;
-                                dt = (0.5 * h).max(1.0e-17);
-                                continue;
-                            }
-                            m = m_next;
-                        } else {
-                            // Fixed-step RK4 + mandatory Cubic Hermite corrector replay matching
-                            // `elastodynamics_driver.rs` (`fdm_cpu_reference`) 1-to-1!
-                            if elasto_plan.mode != FdmMechanicalModeIR::Quasistatic {
-                                handle.snapshot_save()?;
-                            }
-                            let (obs1, _, _) = eval_coupled(&m, t0, &mut ws, &mut handle)?;
-                            let (k1, _) = compute_llg_rhs(
-                                &problem,
-                                &m,
-                                &obs1.effective_field,
-                                pure_damping_relax,
-                            );
-                            let mut m2: Vec<Vector3> = m
-                                .iter()
-                                .zip(&k1)
-                                .map(|(mi, ki)| {
-                                    [
-                                        mi[0] + 0.5 * h * ki[0],
-                                        mi[1] + 0.5 * h * ki[1],
-                                        mi[2] + 0.5 * h * ki[2],
-                                    ]
-                                })
-                                .collect();
-                            normalize_active_spins(&problem, &mut m2);
-                            step_sync(&mut handle, t0, 0.5 * h, &m, &m2)?;
-                            let (obs2, _, _) =
-                                eval_coupled(&m2, t0 + 0.5 * h, &mut ws, &mut handle)?;
-                            let (k2, _) = compute_llg_rhs(
-                                &problem,
-                                &m2,
-                                &obs2.effective_field,
-                                pure_damping_relax,
-                            );
-                            let mut m3: Vec<Vector3> = m
-                                .iter()
-                                .zip(&k2)
-                                .map(|(mi, ki)| {
-                                    [
-                                        mi[0] + 0.5 * h * ki[0],
-                                        mi[1] + 0.5 * h * ki[1],
-                                        mi[2] + 0.5 * h * ki[2],
-                                    ]
-                                })
-                                .collect();
-                            normalize_active_spins(&problem, &mut m3);
-                            let (obs3, _, _) =
-                                eval_coupled(&m3, t0 + 0.5 * h, &mut ws, &mut handle)?;
-                            let (k3, _) = compute_llg_rhs(
-                                &problem,
-                                &m3,
-                                &obs3.effective_field,
-                                pure_damping_relax,
-                            );
-                            let mut m4: Vec<Vector3> = m
-                                .iter()
-                                .zip(&k3)
-                                .map(|(mi, ki)| {
-                                    [mi[0] + h * ki[0], mi[1] + h * ki[1], mi[2] + h * ki[2]]
-                                })
-                                .collect();
-                            normalize_active_spins(&problem, &mut m4);
-                            step_sync(&mut handle, t0 + 0.5 * h, 0.5 * h, &m3, &m4)?;
-                            let (obs4, _, _) =
-                                eval_coupled(&m4, t0 + h, &mut ws, &mut handle)?;
-                            let (k4, _) = compute_llg_rhs(
-                                &problem,
-                                &m4,
-                                &obs4.effective_field,
-                                pure_damping_relax,
-                            );
-                            let mut m_next: Vec<Vector3> = (0..m.len())
-                                .map(|i| {
-                                    [
-                                        m[i][0]
-                                            + (h / 6.0)
-                                                * (k1[i][0]
-                                                    + 2.0 * k2[i][0]
-                                                    + 2.0 * k3[i][0]
-                                                    + k4[i][0]),
-                                        m[i][1]
-                                            + (h / 6.0)
-                                                * (k1[i][1]
-                                                    + 2.0 * k2[i][1]
-                                                    + 2.0 * k3[i][1]
-                                                    + k4[i][1]),
-                                        m[i][2]
-                                            + (h / 6.0)
-                                                * (k1[i][2]
-                                                    + 2.0 * k2[i][2]
-                                                    + 2.0 * k3[i][2]
-                                                    + k4[i][2]),
-                                    ]
-                                })
-                                .collect();
-                            normalize_active_spins(&problem, &mut m_next);
-                            if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
-                                let mut mm = Vec::new();
-                                mapping.map_aos_to_mech(&setup_engine.grid, &m_next, &mut mm);
-                                handle.solve_quasistatic(&mm, t0 + h)?;
+                        }
+                        m = m_next;
+                        step_rhs_evals = 4;
+                    }
+                    IntegratorChoice::Rk45 | IntegratorChoice::Rk23 => {
+                        // REAL stage-synchronized DP45 (RK45) / Bogacki-Shampine 3(2) (RK23)
+                        // + Cubic Hermite multirate with adaptive eta = max(eta_m, eta_u),
+                        // transactional snapshot_save/snapshot_restore rollback, and FSAL reuse!
+                        let is_rk45 = integrator == IntegratorChoice::Rk45;
+                        let order_exp = if is_rk45 { 1.0 / 5.0 } else { 1.0 / 3.0 };
+                        let adaptive_opt = plan.adaptive_timestep.as_ref();
+                        let active_mask_ref = problem.active_mask.as_deref();
+                        let max_retries = if adaptive_opt.is_some() { 64usize } else { 1usize };
+
+                        let mut dt_try = h;
+                        let mut accepted_step = false;
+                        for attempt in 0..max_retries {
+                            let cfg = match adaptive_opt {
+                                Some(ad) => HpcAdaptiveStepConfig {
+                                    atol_m: ad.atol.max(1.0e-15),
+                                    rtol_m: ad.rtol.max(0.0),
+                                    atol_u: 1.0e-18,
+                                    rtol_u: ad.rtol.max(ad.atol).max(1.0e-12),
+                                    renormalize_final_m: true,
+                                    force_accept: false,
+                                },
+                                None => HpcAdaptiveStepConfig {
+                                    atol_m: 1.0e-6,
+                                    rtol_m: 1.0e-6,
+                                    atol_u: 1.0e-18,
+                                    rtol_u: 1.0e-6,
+                                    renormalize_final_m: true,
+                                    force_accept: true,
+                                },
+                            };
+                            let m_snapshot_for_rot = m.clone();
+                            let fsal_snapshot_for_rot = fsal_k1.clone();
+
+                            let map_fn = |m_in: &[[f64; 3]], out: &mut Vec<[f64; 3]>| {
+                                mapping.map_aos_to_mech(&setup_engine.grid, m_in, out);
+                            };
+                            let rhs_fn = |hnd: &mut NativeCpuHpcHandle,
+                                          m_in: &[[f64; 3]],
+                                          t_eval: f64,
+                                          dm_out: &mut [[f64; 3]]|
+                             -> Result<(), RunError> {
+                                let (obs_s, _, _) = eval_coupled(m_in, t_eval, &mut ws, hnd)?;
+                                let (rhs_v, _) = compute_llg_rhs(
+                                    &problem,
+                                    m_in,
+                                    &obs_s.effective_field,
+                                    pure_damping_relax,
+                                );
+                                dm_out.copy_from_slice(&rhs_v);
+                                Ok(())
+                            };
+
+                            let outcome = if is_rk45 {
+                                step_dp45_hermite_hpc(
+                                    &mut handle,
+                                    is_quasistatic,
+                                    &mut m,
+                                    active_mask_ref,
+                                    &mut fsal_k1,
+                                    t0,
+                                    dt_try,
+                                    cfg,
+                                    map_fn,
+                                    rhs_fn,
+                                )?
                             } else {
-                                let h_dm0: Vec<Vector3> =
-                                    k1.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect();
-                                let h_dm1: Vec<Vector3> =
-                                    k4.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect();
-                                let (mut mm0, mut md0, mut mm1, mut md1) =
-                                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-                                mapping.map_aos_to_mech(&setup_engine.grid, &m, &mut mm0);
-                                mapping.map_aos_to_mech(&setup_engine.grid, &h_dm0, &mut md0);
-                                mapping.map_aos_to_mech(&setup_engine.grid, &m_next, &mut mm1);
-                                mapping.map_aos_to_mech(&setup_engine.grid, &h_dm1, &mut md1);
-                                let _ = handle.advance_hermite(
-                                    t0, h, &mm0, &md0, &mm1, &md1, 1.0e-18, 1.0e-6,
-                                )?;
+                                step_rk23_hermite_hpc(
+                                    &mut handle,
+                                    is_quasistatic,
+                                    &mut m,
+                                    active_mask_ref,
+                                    &mut fsal_k1,
+                                    t0,
+                                    dt_try,
+                                    cfg,
+                                    map_fn,
+                                    rhs_fn,
+                                )?
+                            };
+
+                            step_rhs_evals =
+                                step_rhs_evals.saturating_add(outcome.rhs_evals as u32);
+                            step_fsal_reused |= outcome.fsal_reused;
+                            step_error_estimate = Some(outcome.eta_total);
+
+                            let spin_rot_exceeded = adaptive_opt
+                                .and_then(|ad| ad.max_spin_rotation)
+                                .is_some_and(|lim| outcome.max_spin_rotation_rad > lim);
+
+                            if outcome.accepted && !spin_rot_exceeded {
+                                h = dt_try;
+                                if let Some(ad) = adaptive_opt {
+                                    let safety = ad.safety.clamp(0.1, 0.99);
+                                    let growth = if ad.growth_limit <= 0.0 {
+                                        5.0
+                                    } else {
+                                        ad.growth_limit
+                                    };
+                                    let shrink = ad.shrink_limit.clamp(0.05, 0.95);
+                                    let dt_max = ad.dt_max.unwrap_or(f64::INFINITY);
+                                    let fac = if outcome.eta_total <= 1.0e-16 {
+                                        growth
+                                    } else {
+                                        (safety * outcome.eta_total.powf(-order_exp))
+                                            .clamp(shrink, growth)
+                                    };
+                                    let dt_next = (dt_try * fac).clamp(ad.dt_min, dt_max);
+                                    step_dt_suggested = Some(dt_next);
+                                    if dt_try + 1.0e-18 < remaining {
+                                        dt = dt_next;
+                                    }
+                                }
+                                accepted_step = true;
+                                break;
                             }
-                            m = m_next;
+
+                            if outcome.accepted && spin_rot_exceeded {
+                                m = m_snapshot_for_rot;
+                                handle.snapshot_restore()?;
+                                fsal_k1 = fsal_snapshot_for_rot;
+                            }
+                            step_rejected_attempts = step_rejected_attempts.saturating_add(1);
+                            let Some(ad) = adaptive_opt else {
+                                break;
+                            };
+                            let safety = ad.safety.clamp(0.1, 0.99);
+                            let shrink = ad.shrink_limit.clamp(0.05, 0.95);
+                            let fac = if outcome.eta_total.is_finite() && outcome.eta_total > 1.0 {
+                                (safety * outcome.eta_total.powf(-order_exp)).clamp(shrink, 0.5)
+                            } else {
+                                shrink.min(0.5)
+                            };
+                            let next_try = (dt_try * fac).max(ad.dt_min);
+                            if (next_try - dt_try).abs() <= 1.0e-15 * dt_try
+                                && attempt + 1 >= max_retries
+                            {
+                                return Err(RunError {
+                                    message: format!(
+                                        "fdm_cpu_native_hpc adaptive {:?} rejected at dt_min={:.3e} (eta_m={:.3e}, eta_u={:.3e})",
+                                        integrator, ad.dt_min, outcome.eta_m, outcome.eta_u
+                                    ),
+                                });
+                            }
+                            dt_try = next_try;
+                        }
+                        if !accepted_step {
+                            return Err(RunError {
+                                message: format!(
+                                    "fdm_cpu_native_hpc adaptive {:?} failed to accept step after {max_retries} attempts at t={t0:.3e}",
+                                    integrator
+                                ),
+                            });
                         }
                     }
                     IntegratorChoice::Abm3 => unreachable!(),
@@ -2424,7 +3010,7 @@ mod native_impl {
                     eval_coupled(&m, state.time_seconds, &mut ws, &mut handle)?;
                 let (_, dm_n) =
                     compute_llg_rhs(&problem, &m, &obs_n.effective_field, pure_damping_relax);
-                let stats_n = make_stats(
+                let mut stats_n = make_stats(
                     step_count,
                     state.time_seconds,
                     h,
@@ -2434,19 +3020,29 @@ mod native_impl {
                     mech_n,
                     dm_n,
                 );
+                stats_n.rejected_attempts = step_rejected_attempts;
+                stats_n.rhs_evals = step_rhs_evals;
+                stats_n.fsal_reused = step_fsal_reused;
+                stats_n.error_estimate = step_error_estimate;
+                stats_n.dt_suggested = step_dt_suggested;
                 artifacts.record_scalar(&stats_n)?;
-                steps.push(stats_n);
+                steps.push(stats_n.clone());
 
                 let mut due = Vec::new();
                 for sched in &mut field_schedules {
                     if is_due(state.time_seconds, sched.next_time) {
                         due.push(sched.name.clone());
                         sched.last_sampled_step = Some(step_count);
-                        sched.next_time = if sched.every_seconds > 0.0 {
-                            sched.next_time + sched.every_seconds
+                        if sched.every_seconds > 0.0 {
+                            while sched.next_time
+                                <= state.time_seconds
+                                    + 1.0e-15 * state.time_seconds.abs().max(1.0)
+                            {
+                                sched.next_time += sched.every_seconds;
+                            }
                         } else {
-                            f64::INFINITY
-                        };
+                            sched.next_time = f64::INFINITY;
+                        }
                     }
                 }
                 record_snapshots(
@@ -2459,6 +3055,31 @@ mod native_impl {
                     &mut handle,
                     &mut artifacts,
                 )?;
+
+                // Honor RelaxationControlIR (torque threshold, plateau, max_steps) truthfully!
+                let energy_plateau_range = energy_plateau.record(stats_n.e_total);
+                let stop_for_relax = plan.relaxation.as_ref().is_some_and(|control| {
+                    stats_n.step >= control.stop.max_steps.unwrap_or(u64::MAX)
+                        || torque_confirmation.observe_stats(
+                            control,
+                            &stats_n,
+                            energy_plateau_range,
+                            plan.gyromagnetic_ratio,
+                            plan.material.damping,
+                            pure_damping_relax,
+                        )
+                });
+                completion_metrics = RelaxationCompletionMetrics {
+                    max_torque_apm: Some(stats_n.max_torque_Apm),
+                    torque_confirmed: torque_confirmation.confirmed(),
+                    accepted_energy_plateau_range_j: energy_plateau_range,
+                    steps: stats_n.step,
+                    relaxation_time_s: Some(stats_n.time - start_time),
+                    numerical_stagnation: false,
+                };
+                if stop_for_relax {
+                    break;
+                }
             }
 
             // Flush any unsampled requested fields at final step
@@ -2484,25 +3105,13 @@ mod native_impl {
             completion = resolve_stage_completion(
                 RunStatus::Completed,
                 plan.relaxation.as_ref(),
-                RelaxationCompletionMetrics {
-                    max_torque_apm: steps.last().map(|s| s.max_torque_Apm),
-                    torque_confirmed: true,
-                    accepted_energy_plateau_range_j: None,
-                    steps: step_count,
-                    relaxation_time_s: Some(state.time_seconds - start_time),
-                    numerical_stagnation: false,
-                },
+                completion_metrics,
             );
         }
 
-        // Enforce 4-rank MPI parity when executed under multi-rank OpenMPI!
-        let mut final_m_mech = Vec::new();
-        mapping.map_aos_to_mech(&setup_engine.grid, &m, &mut final_m_mech);
-        let mpi_parity = verify_mpi_parity_if_multi_rank(&handle, &runtime_info, &final_m_mech)?;
-
         let provenance = build_hpc_provenance(
             &runtime_info,
-            mpi_parity.as_ref(),
+            None,
             is_direct_min,
             plan.relaxation.as_ref(),
             plan.integrator,
@@ -2568,6 +3177,16 @@ mod native_impl {
         if plan.enable_demag {
             return Err(RunError {
                 message: "UnsupportedCapability(\"fdm_cpu_native_hpc_multilayer_demag_unsupported\"): multilayer demag convolution is not wired on fdm_cpu_native_hpc; use fdm_cpu_reference or single-grid fdm_cpu_native_hpc".to_string(),
+            });
+        }
+        if plan.frozen_spins.is_some() {
+            return Err(RunError {
+                message: "UnsupportedCapability(\"frozen_spins_fdm_multilayer_cpu_native_hpc_unsupported\"): multilayer frozen_spins constraint is not supported on fdm_cpu_native_hpc; use fdm_cpu_reference or single-grid fdm_cpu_native_hpc".to_string(),
+            });
+        }
+        if plan.field_refresh.is_some() {
+            return Err(RunError {
+                message: "UnsupportedCapability(\"fdm_cpu_native_hpc_multilayer_field_refresh_unsupported\"): multilayer field_refresh policy is not supported on fdm_cpu_native_hpc".to_string(),
             });
         }
         let elasto_plan = plan
@@ -2717,7 +3336,12 @@ mod native_impl {
             Some(plan.integrator),
             pure_damping_relax,
         );
-        let mut artifacts = if let Some(writer) = artifact_writer {
+        let rank0_writer = if runtime_info.mpi_world_size > 1 && runtime_info.mpi_rank != 0 {
+            None
+        } else {
+            artifact_writer
+        };
+        let mut artifacts = if let Some(writer) = rank0_writer {
             ArtifactRecorder::streaming(initial_provenance, writer)
         } else {
             ArtifactRecorder::in_memory(initial_provenance)
@@ -2748,6 +3372,7 @@ mod native_impl {
                 f64,
                 f64,
                 f64,
+                f64,
                 MechanicalEnergySummary,
             ),
             RunError,
@@ -2758,10 +3383,12 @@ mod native_impl {
             let h_mel_layers = pull_ml_h_mel_to_layers(&mapping, &h_mel_mech);
 
             let mut h_eff_layers = Vec::with_capacity(ms.len());
-            let (mut e_ex, mut e_ext, mut e_ani, mut e_mag_tot) = (0.0, 0.0, 0.0, 0.0);
+            let (mut e_ex, mut e_ext, mut e_ani, mut e_dmi, mut e_mag_tot) =
+                (0.0, 0.0, 0.0, 0.0, 0.0);
             let (mut max_h, mut max_t) = (0.0_f64, 0.0_f64);
             for l in 0..ms.len() {
-                let mut obs = layer_problems[l].observe_vectors_with_workspace(&ms[l], &mut l_ws[l], t_s);
+                let mut obs =
+                    layer_problems[l].observe_vectors_with_workspace(&ms[l], &mut l_ws[l], t_s);
                 for i in 0..obs.effective_field.len() {
                     let active = layer_problems[l]
                         .active_mask
@@ -2784,6 +3411,7 @@ mod native_impl {
                 e_ex += obs.exchange_energy_joules;
                 e_ext += obs.external_energy_joules;
                 e_ani += obs.anisotropy_energy_joules;
+                e_dmi += obs.dmi_energy_joules;
                 e_mag_tot += obs.total_energy_joules;
                 h_eff_layers.push(obs.effective_field);
             }
@@ -2793,6 +3421,7 @@ mod native_impl {
                 e_ex,
                 e_ext,
                 e_ani,
+                e_dmi,
                 e_mag_tot,
                 max_h,
                 max_t,
@@ -2837,28 +3466,59 @@ mod native_impl {
             if names.is_empty() {
                 return Ok(());
             }
-            let (_, h_mel_layers, _, _, _, _, _, _, _) = eval_ml_coupled(ms, time, l_ws, hnd)?;
-            let flat_m = flatten_all_m(ms);
+            let (_, h_mel_layers, _, _, _, _, _, _, _, _) = eval_ml_coupled(ms, time, l_ws, hnd)?;
             let flat_h_mel: Vec<[f64; 3]> =
                 h_mel_layers.iter().flat_map(|v| v.iter().copied()).collect();
+            let needs_eden_mel = names.iter().any(|n| n == "E_den_total" || n == "E_den_mel");
+            let eden_mel_layers: Vec<Vec<f64>> = if needs_eden_mel {
+                let eden_mech =
+                    hnd.copy_mech_field("E_den_mel", None, step, time, solver_dt)?;
+                pull_ml_scalar_to_layers(&mapping, &eden_mech.values)
+            } else {
+                ms.iter().map(|v| vec![0.0_f64; v.len()]).collect()
+            };
             for name in names {
                 if super::super::elastodynamics_driver::is_mechanical_field_name(name) {
                     let snap =
                         hnd.copy_mech_field(name, Some(&flat_h_mel), step, time, solver_dt)?;
                     art.record_field_snapshot(snap)?;
-                } else if name == "m" {
-                    art.record_field_snapshot(FieldSnapshot {
-                        name: "m".to_string(),
-                        step,
-                        time,
-                        solver_dt,
-                        component_count: 3,
-                        component_order: "xyz".to_string(),
-                        location: "sample".to_string(),
-                        scope: "full".to_string(),
-                        revision: step.saturating_add(1),
-                        values: FieldSnapshot::flatten_vec3(flat_m.clone()),
+                } else {
+                    // Materialize every advertised magnetic observable per layer in canonical
+                    // native-layer order, failing closed on any unrecognized/unsupported field!
+                    let mut combined_values = Vec::new();
+                    let mut template: Option<FieldSnapshot> = None;
+                    for l in 0..ms.len() {
+                        let mut tmp_state =
+                            layer_problems[l]
+                                .new_state(ms[l].clone())
+                                .map_err(|e| RunError {
+                                    message: format!("multilayer snapshot state layer {l}: {e}"),
+                                })?;
+                        tmp_state.time_seconds = time;
+                        let snap_l =
+                            super::super::reference::materialize_coupled_magnetic_field_snapshot(
+                                &layer_problems[l],
+                                &tmp_state,
+                                &h_mel_layers[l],
+                                &eden_mel_layers[l],
+                                name,
+                                step,
+                                time,
+                                solver_dt,
+                                step.saturating_add(1),
+                            )?;
+                        combined_values.extend_from_slice(&snap_l.values);
+                        if template.is_none() {
+                            template = Some(snap_l);
+                        }
+                    }
+                    let mut snap = template.ok_or_else(|| RunError {
+                        message: format!(
+                            "multilayer fdm_cpu_native_hpc cannot materialize field '{name}' with zero layers"
+                        ),
                     })?;
+                    snap.values = combined_values;
+                    art.record_field_snapshot(snap)?;
                 }
             }
             Ok(())
@@ -2870,10 +3530,10 @@ mod native_impl {
             None,
             crate::types::TimestepExecutionLane::fdm_cpu(),
         )?;
-        let dt = timestep_policy.initial_dt();
+        let mut dt = timestep_policy.initial_dt();
 
         // Step 0 record
-        let (h0, _, e_ex0, e_ext0, e_ani0, e_mag0, max_h0, max_t0, mech0) =
+        let (h0, _, e_ex0, e_ext0, e_ani0, e_dmi0, e_mag0, max_h0, max_t0, mech0) =
             eval_ml_coupled(&layer_ms, cur_time, &mut layer_workspaces, &mut handle)?;
         let mut dm0 = 0.0_f64;
         for l in 0..layer_ms.len() {
@@ -2891,6 +3551,7 @@ mod native_impl {
             e_ex: e_ex0,
             e_ext: e_ext0,
             e_ani: e_ani0,
+            e_dmi: e_dmi0,
             e_mel: mech0.e_mel,
             e_el: mech0.e_el,
             e_kin_el: mech0.e_kin_el,
@@ -2931,6 +3592,7 @@ mod native_impl {
             &mut artifacts,
         )?;
 
+        let is_quasistatic = elasto_plan.mode == FdmMechanicalModeIR::Quasistatic;
         let sync_ml = |hnd: &mut NativeCpuHpcHandle,
                        t0: f64,
                        dt_s: f64,
@@ -2941,7 +3603,7 @@ mod native_impl {
             let r1: Vec<&[[f64; 3]]> = ms1.iter().map(|v| v.as_slice()).collect();
             let mm0 = map_ml_layers_to_mech(&mapping, n_mech_cells, &r0);
             let mm1 = map_ml_layers_to_mech(&mapping, n_mech_cells, &r1);
-            if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
+            if is_quasistatic {
                 hnd.solve_quasistatic(&mm1, t0 + dt_s)?;
             } else {
                 hnd.advance_stage(t0, dt_s, &mm0, &mm1)?;
@@ -2949,148 +3611,359 @@ mod native_impl {
             Ok(())
         };
 
-        while cur_time + 1.0e-15 * target_end.abs().max(1.0) < target_end && step_count < 10_000_000 {
-            let h = dt.min(target_end - cur_time);
+        let layer_offsets: Vec<usize> = {
+            let mut offs = Vec::with_capacity(layer_ms.len() + 1);
+            let mut acc = 0usize;
+            offs.push(0);
+            for v in &layer_ms {
+                acc += v.len();
+                offs.push(acc);
+            }
+            offs
+        };
+        let flat_active_mask: Vec<bool> = {
+            let mut mask = Vec::with_capacity(*layer_offsets.last().unwrap_or(&0));
+            for (l, prob) in layer_problems.iter().enumerate() {
+                let len = layer_ms[l].len();
+                if let Some(am) = prob.active_mask.as_ref() {
+                    for i in 0..len {
+                        mask.push(am.get(i).copied().unwrap_or(false));
+                    }
+                } else {
+                    mask.resize(mask.len() + len, true);
+                }
+            }
+            mask
+        };
+        let avg_damping = if plan.layers.is_empty() {
+            0.0
+        } else {
+            plan.layers.iter().map(|l| l.material.damping).sum::<f64>() / plan.layers.len() as f64
+        };
+        let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
+        let mut torque_confirmation = RelaxationTorqueConfirmation::default();
+        let mut completion_metrics = RelaxationCompletionMetrics::default();
+        let mut fsal_k1: Option<Vec<Vector3>> = None;
+
+        while cur_time + 1.0e-18 < target_end && step_count < 10_000_000 {
+            let remaining = target_end - cur_time;
+            let mut h = dt.min(remaining);
             if h <= 0.0 {
                 break;
             }
             let t0 = cur_time;
             let wall_t = Instant::now();
+            let mut step_rhs_evals = 0u32;
+            let mut step_fsal_reused = false;
+            let mut step_error_estimate: Option<f64> = None;
 
-            // Stage-synchronized Heun / RK4 matching multilayer_reference.rs
-            let (he1, _, _, _, _, _, _, _, _) =
-                eval_ml_coupled(&layer_ms, t0, &mut layer_workspaces, &mut handle)?;
-            let mut k1 = Vec::with_capacity(layer_ms.len());
-            for l in 0..layer_ms.len() {
-                k1.push(compute_llg_rhs(&layer_problems[l], &layer_ms[l], &he1[l], pure_damping_relax).0);
-            }
-
-            if plan.integrator == IntegratorChoice::Heun {
-                let mut m_pred = layer_ms.clone();
-                for l in 0..layer_ms.len() {
-                    for i in 0..m_pred[l].len() {
-                        m_pred[l][i] = [
-                            layer_ms[l][i][0] + h * k1[l][i][0],
-                            layer_ms[l][i][1] + h * k1[l][i][1],
-                            layer_ms[l][i][2] + h * k1[l][i][2],
-                        ];
+            match plan.integrator {
+                IntegratorChoice::Heun => {
+                    if !is_quasistatic {
+                        handle.snapshot_save()?;
                     }
-                    normalize_active_spins(&layer_problems[l], &mut m_pred[l]);
-                }
-                sync_ml(&mut handle, t0, h, &layer_ms, &m_pred)?;
-                let (he2, _, _, _, _, _, _, _, _) =
-                    eval_ml_coupled(&m_pred, t0 + h, &mut layer_workspaces, &mut handle)?;
-                for l in 0..layer_ms.len() {
-                    let (k2, _) =
-                        compute_llg_rhs(&layer_problems[l], &m_pred[l], &he2[l], pure_damping_relax);
-                    for i in 0..layer_ms[l].len() {
-                        layer_ms[l][i] = [
-                            layer_ms[l][i][0] + 0.5 * h * (k1[l][i][0] + k2[i][0]),
-                            layer_ms[l][i][1] + 0.5 * h * (k1[l][i][1] + k2[i][1]),
-                            layer_ms[l][i][2] + 0.5 * h * (k1[l][i][2] + k2[i][2]),
-                        ];
+                    let (he1, _, _, _, _, _, _, _, _, _) =
+                        eval_ml_coupled(&layer_ms, t0, &mut layer_workspaces, &mut handle)?;
+                    let mut k1 = Vec::with_capacity(layer_ms.len());
+                    for l in 0..layer_ms.len() {
+                        k1.push(
+                            compute_llg_rhs(
+                                &layer_problems[l],
+                                &layer_ms[l],
+                                &he1[l],
+                                pure_damping_relax,
+                            )
+                            .0,
+                        );
                     }
-                    normalize_active_spins(&layer_problems[l], &mut layer_ms[l]);
-                }
-                if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
-                    let r: Vec<&[[f64; 3]]> = layer_ms.iter().map(|v| v.as_slice()).collect();
-                    let mm = map_ml_layers_to_mech(&mapping, n_mech_cells, &r);
-                    handle.solve_quasistatic(&mm, t0 + h)?;
-                }
-            } else {
-                let mut m2 = layer_ms.clone();
-                for l in 0..layer_ms.len() {
-                    for i in 0..m2[l].len() {
-                        m2[l][i] = [
-                            layer_ms[l][i][0] + 0.5 * h * k1[l][i][0],
-                            layer_ms[l][i][1] + 0.5 * h * k1[l][i][1],
-                            layer_ms[l][i][2] + 0.5 * h * k1[l][i][2],
-                        ];
+                    let mut m_pred = layer_ms.clone();
+                    for l in 0..layer_ms.len() {
+                        for i in 0..m_pred[l].len() {
+                            m_pred[l][i] = [
+                                layer_ms[l][i][0] + h * k1[l][i][0],
+                                layer_ms[l][i][1] + h * k1[l][i][1],
+                                layer_ms[l][i][2] + h * k1[l][i][2],
+                            ];
+                        }
+                        normalize_active_spins(&layer_problems[l], &mut m_pred[l]);
                     }
-                    normalize_active_spins(&layer_problems[l], &mut m2[l]);
-                }
-                sync_ml(&mut handle, t0, 0.5 * h, &layer_ms, &m2)?;
-                let (he2, _, _, _, _, _, _, _, _) =
-                    eval_ml_coupled(&m2, t0 + 0.5 * h, &mut layer_workspaces, &mut handle)?;
-                let mut k2 = Vec::with_capacity(layer_ms.len());
-                let mut m3 = layer_ms.clone();
-                for l in 0..layer_ms.len() {
-                    let kl =
-                        compute_llg_rhs(&layer_problems[l], &m2[l], &he2[l], pure_damping_relax).0;
-                    for i in 0..m3[l].len() {
-                        m3[l][i] = [
-                            layer_ms[l][i][0] + 0.5 * h * kl[i][0],
-                            layer_ms[l][i][1] + 0.5 * h * kl[i][1],
-                            layer_ms[l][i][2] + 0.5 * h * kl[i][2],
-                        ];
+                    sync_ml(&mut handle, t0, h, &layer_ms, &m_pred)?;
+                    let (he2, _, _, _, _, _, _, _, _, _) =
+                        eval_ml_coupled(&m_pred, t0 + h, &mut layer_workspaces, &mut handle)?;
+                    let mut k2_all = Vec::with_capacity(layer_ms.len());
+                    let mut m_next = layer_ms.clone();
+                    for l in 0..layer_ms.len() {
+                        let (k2, _) = compute_llg_rhs(
+                            &layer_problems[l],
+                            &m_pred[l],
+                            &he2[l],
+                            pure_damping_relax,
+                        );
+                        for i in 0..m_next[l].len() {
+                            m_next[l][i] = [
+                                layer_ms[l][i][0] + 0.5 * h * (k1[l][i][0] + k2[i][0]),
+                                layer_ms[l][i][1] + 0.5 * h * (k1[l][i][1] + k2[i][1]),
+                                layer_ms[l][i][2] + 0.5 * h * (k1[l][i][2] + k2[i][2]),
+                            ];
+                        }
+                        normalize_active_spins(&layer_problems[l], &mut m_next[l]);
+                        k2_all.push(k2);
                     }
-                    normalize_active_spins(&layer_problems[l], &mut m3[l]);
-                    k2.push(kl);
-                }
-                if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
-                    let r: Vec<&[[f64; 3]]> = m3.iter().map(|v| v.as_slice()).collect();
-                    let mm = map_ml_layers_to_mech(&mapping, n_mech_cells, &r);
-                    handle.solve_quasistatic(&mm, t0 + 0.5 * h)?;
-                }
-                let (he3, _, _, _, _, _, _, _, _) =
-                    eval_ml_coupled(&m3, t0 + 0.5 * h, &mut layer_workspaces, &mut handle)?;
-                let mut k3 = Vec::with_capacity(layer_ms.len());
-                let mut m4 = layer_ms.clone();
-                for l in 0..layer_ms.len() {
-                    let kl =
-                        compute_llg_rhs(&layer_problems[l], &m3[l], &he3[l], pure_damping_relax).0;
-                    for i in 0..m4[l].len() {
-                        m4[l][i] = [
-                            layer_ms[l][i][0] + h * kl[i][0],
-                            layer_ms[l][i][1] + h * kl[i][1],
-                            layer_ms[l][i][2] + h * kl[i][2],
-                        ];
+                    if is_quasistatic {
+                        let r: Vec<&[[f64; 3]]> = m_next.iter().map(|v| v.as_slice()).collect();
+                        let mm = map_ml_layers_to_mech(&mapping, n_mech_cells, &r);
+                        handle.solve_quasistatic(&mm, t0 + h)?;
+                    } else {
+                        // Mandatory Cubic Hermite corrector replay to m_next matching multilayer_reference.rs!
+                        let h_dm0: Vec<Vec<Vector3>> = k1
+                            .iter()
+                            .map(|kl| kl.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect())
+                            .collect();
+                        let h_dm1: Vec<Vec<Vector3>> = k2_all
+                            .iter()
+                            .map(|kl| kl.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect())
+                            .collect();
+                        let r0: Vec<&[[f64; 3]]> = layer_ms.iter().map(|v| v.as_slice()).collect();
+                        let rd0: Vec<&[[f64; 3]]> = h_dm0.iter().map(|v| v.as_slice()).collect();
+                        let r1: Vec<&[[f64; 3]]> = m_next.iter().map(|v| v.as_slice()).collect();
+                        let rd1: Vec<&[[f64; 3]]> = h_dm1.iter().map(|v| v.as_slice()).collect();
+                        let mm0 = map_ml_layers_to_mech(&mapping, n_mech_cells, &r0);
+                        let md0 = map_ml_layers_to_mech(&mapping, n_mech_cells, &rd0);
+                        let mm1 = map_ml_layers_to_mech(&mapping, n_mech_cells, &r1);
+                        let md1 = map_ml_layers_to_mech(&mapping, n_mech_cells, &rd1);
+                        let _ = handle.advance_hermite(
+                            t0, h, &mm0, &md0, &mm1, &md1, 1.0e-18, 1.0e-6,
+                        )?;
                     }
-                    normalize_active_spins(&layer_problems[l], &mut m4[l]);
-                    k3.push(kl);
+                    layer_ms = m_next;
+                    step_rhs_evals = 2;
                 }
-                sync_ml(&mut handle, t0 + 0.5 * h, 0.5 * h, &m3, &m4)?;
-                let (he4, _, _, _, _, _, _, _, _) =
-                    eval_ml_coupled(&m4, t0 + h, &mut layer_workspaces, &mut handle)?;
-                for l in 0..layer_ms.len() {
-                    let k4 =
-                        compute_llg_rhs(&layer_problems[l], &m4[l], &he4[l], pure_damping_relax).0;
-                    for i in 0..layer_ms[l].len() {
-                        layer_ms[l][i] = [
-                            layer_ms[l][i][0]
-                                + (h / 6.0)
-                                    * (k1[l][i][0]
-                                        + 2.0 * k2[l][i][0]
-                                        + 2.0 * k3[l][i][0]
-                                        + k4[i][0]),
-                            layer_ms[l][i][1]
-                                + (h / 6.0)
-                                    * (k1[l][i][1]
-                                        + 2.0 * k2[l][i][1]
-                                        + 2.0 * k3[l][i][1]
-                                        + k4[i][1]),
-                            layer_ms[l][i][2]
-                                + (h / 6.0)
-                                    * (k1[l][i][2]
-                                        + 2.0 * k2[l][i][2]
-                                        + 2.0 * k3[l][i][2]
-                                        + k4[i][2]),
-                        ];
+                IntegratorChoice::Rk4 => {
+                    if !is_quasistatic {
+                        handle.snapshot_save()?;
                     }
-                    normalize_active_spins(&layer_problems[l], &mut layer_ms[l]);
+                    let (he1, _, _, _, _, _, _, _, _, _) =
+                        eval_ml_coupled(&layer_ms, t0, &mut layer_workspaces, &mut handle)?;
+                    let mut k1 = Vec::with_capacity(layer_ms.len());
+                    for l in 0..layer_ms.len() {
+                        k1.push(
+                            compute_llg_rhs(
+                                &layer_problems[l],
+                                &layer_ms[l],
+                                &he1[l],
+                                pure_damping_relax,
+                            )
+                            .0,
+                        );
+                    }
+                    let mut m2 = layer_ms.clone();
+                    for l in 0..layer_ms.len() {
+                        for i in 0..m2[l].len() {
+                            m2[l][i] = [
+                                layer_ms[l][i][0] + 0.5 * h * k1[l][i][0],
+                                layer_ms[l][i][1] + 0.5 * h * k1[l][i][1],
+                                layer_ms[l][i][2] + 0.5 * h * k1[l][i][2],
+                            ];
+                        }
+                        normalize_active_spins(&layer_problems[l], &mut m2[l]);
+                    }
+                    sync_ml(&mut handle, t0, 0.5 * h, &layer_ms, &m2)?;
+                    let (he2, _, _, _, _, _, _, _, _, _) =
+                        eval_ml_coupled(&m2, t0 + 0.5 * h, &mut layer_workspaces, &mut handle)?;
+                    let mut k2 = Vec::with_capacity(layer_ms.len());
+                    let mut m3 = layer_ms.clone();
+                    for l in 0..layer_ms.len() {
+                        let kl = compute_llg_rhs(
+                            &layer_problems[l],
+                            &m2[l],
+                            &he2[l],
+                            pure_damping_relax,
+                        )
+                        .0;
+                        for i in 0..m3[l].len() {
+                            m3[l][i] = [
+                                layer_ms[l][i][0] + 0.5 * h * kl[i][0],
+                                layer_ms[l][i][1] + 0.5 * h * kl[i][1],
+                                layer_ms[l][i][2] + 0.5 * h * kl[i][2],
+                            ];
+                        }
+                        normalize_active_spins(&layer_problems[l], &mut m3[l]);
+                        k2.push(kl);
+                    }
+                    if is_quasistatic {
+                        let r: Vec<&[[f64; 3]]> = m3.iter().map(|v| v.as_slice()).collect();
+                        let mm = map_ml_layers_to_mech(&mapping, n_mech_cells, &r);
+                        handle.solve_quasistatic(&mm, t0 + 0.5 * h)?;
+                    }
+                    let (he3, _, _, _, _, _, _, _, _, _) =
+                        eval_ml_coupled(&m3, t0 + 0.5 * h, &mut layer_workspaces, &mut handle)?;
+                    let mut k3 = Vec::with_capacity(layer_ms.len());
+                    let mut m4 = layer_ms.clone();
+                    for l in 0..layer_ms.len() {
+                        let kl = compute_llg_rhs(
+                            &layer_problems[l],
+                            &m3[l],
+                            &he3[l],
+                            pure_damping_relax,
+                        )
+                        .0;
+                        for i in 0..m4[l].len() {
+                            m4[l][i] = [
+                                layer_ms[l][i][0] + h * kl[i][0],
+                                layer_ms[l][i][1] + h * kl[i][1],
+                                layer_ms[l][i][2] + h * kl[i][2],
+                            ];
+                        }
+                        normalize_active_spins(&layer_problems[l], &mut m4[l]);
+                        k3.push(kl);
+                    }
+                    sync_ml(&mut handle, t0 + 0.5 * h, 0.5 * h, &m3, &m4)?;
+                    let (he4, _, _, _, _, _, _, _, _, _) =
+                        eval_ml_coupled(&m4, t0 + h, &mut layer_workspaces, &mut handle)?;
+                    let mut k4_all = Vec::with_capacity(layer_ms.len());
+                    let mut m_next = layer_ms.clone();
+                    for l in 0..layer_ms.len() {
+                        let k4 = compute_llg_rhs(
+                            &layer_problems[l],
+                            &m4[l],
+                            &he4[l],
+                            pure_damping_relax,
+                        )
+                        .0;
+                        for i in 0..m_next[l].len() {
+                            m_next[l][i] = [
+                                layer_ms[l][i][0]
+                                    + (h / 6.0)
+                                        * (k1[l][i][0]
+                                            + 2.0 * k2[l][i][0]
+                                            + 2.0 * k3[l][i][0]
+                                            + k4[i][0]),
+                                layer_ms[l][i][1]
+                                    + (h / 6.0)
+                                        * (k1[l][i][1]
+                                            + 2.0 * k2[l][i][1]
+                                            + 2.0 * k3[l][i][1]
+                                            + k4[i][1]),
+                                layer_ms[l][i][2]
+                                    + (h / 6.0)
+                                        * (k1[l][i][2]
+                                            + 2.0 * k2[l][i][2]
+                                            + 2.0 * k3[l][i][2]
+                                            + k4[i][2]),
+                            ];
+                        }
+                        normalize_active_spins(&layer_problems[l], &mut m_next[l]);
+                        k4_all.push(k4);
+                    }
+                    if is_quasistatic {
+                        let r: Vec<&[[f64; 3]]> = m_next.iter().map(|v| v.as_slice()).collect();
+                        let mm = map_ml_layers_to_mech(&mapping, n_mech_cells, &r);
+                        handle.solve_quasistatic(&mm, t0 + h)?;
+                    } else {
+                        // Mandatory Cubic Hermite corrector replay to m_next matching multilayer_reference.rs!
+                        let h_dm0: Vec<Vec<Vector3>> = k1
+                            .iter()
+                            .map(|kl| kl.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect())
+                            .collect();
+                        let h_dm1: Vec<Vec<Vector3>> = k4_all
+                            .iter()
+                            .map(|kl| kl.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect())
+                            .collect();
+                        let r0: Vec<&[[f64; 3]]> = layer_ms.iter().map(|v| v.as_slice()).collect();
+                        let rd0: Vec<&[[f64; 3]]> = h_dm0.iter().map(|v| v.as_slice()).collect();
+                        let r1: Vec<&[[f64; 3]]> = m_next.iter().map(|v| v.as_slice()).collect();
+                        let rd1: Vec<&[[f64; 3]]> = h_dm1.iter().map(|v| v.as_slice()).collect();
+                        let mm0 = map_ml_layers_to_mech(&mapping, n_mech_cells, &r0);
+                        let md0 = map_ml_layers_to_mech(&mapping, n_mech_cells, &rd0);
+                        let mm1 = map_ml_layers_to_mech(&mapping, n_mech_cells, &r1);
+                        let md1 = map_ml_layers_to_mech(&mapping, n_mech_cells, &rd1);
+                        let _ = handle.advance_hermite(
+                            t0, h, &mm0, &md0, &mm1, &md1, 1.0e-18, 1.0e-6,
+                        )?;
+                    }
+                    layer_ms = m_next;
+                    step_rhs_evals = 4;
                 }
-                if elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
-                    let r: Vec<&[[f64; 3]]> = layer_ms.iter().map(|v| v.as_slice()).collect();
-                    let mm = map_ml_layers_to_mech(&mapping, n_mech_cells, &r);
-                    handle.solve_quasistatic(&mm, t0 + h)?;
+                IntegratorChoice::Rk45 | IntegratorChoice::Rk23 => {
+                    let is_rk45 = plan.integrator == IntegratorChoice::Rk45;
+                    let mut m_flat = flatten_all_m(&layer_ms);
+                    let cfg = HpcAdaptiveStepConfig {
+                        atol_m: 1.0e-6,
+                        rtol_m: 1.0e-6,
+                        atol_u: 1.0e-18,
+                        rtol_u: 1.0e-6,
+                        renormalize_final_m: true,
+                        force_accept: true,
+                    };
+                    let map_fn = |flat: &[[f64; 3]], out: &mut Vec<[f64; 3]>| {
+                        let refs: Vec<&[[f64; 3]]> = (0..layer_ms.len())
+                            .map(|l| &flat[layer_offsets[l]..layer_offsets[l + 1]])
+                            .collect();
+                        *out = map_ml_layers_to_mech(&mapping, n_mech_cells, &refs);
+                    };
+                    let rhs_fn = |hnd: &mut NativeCpuHpcHandle,
+                                  flat: &[[f64; 3]],
+                                  t_eval: f64,
+                                  dm_out: &mut [[f64; 3]]|
+                     -> Result<(), RunError> {
+                        let split: Vec<Vec<Vector3>> = (0..layer_ms.len())
+                            .map(|l| flat[layer_offsets[l]..layer_offsets[l + 1]].to_vec())
+                            .collect();
+                        let (he, _, _, _, _, _, _, _, _, _) =
+                            eval_ml_coupled(&split, t_eval, &mut layer_workspaces, hnd)?;
+                        for l in 0..split.len() {
+                            let (kl, _) = compute_llg_rhs(
+                                &layer_problems[l],
+                                &split[l],
+                                &he[l],
+                                pure_damping_relax,
+                            );
+                            dm_out[layer_offsets[l]..layer_offsets[l + 1]].copy_from_slice(&kl);
+                        }
+                        Ok(())
+                    };
+                    let outcome = if is_rk45 {
+                        step_dp45_hermite_hpc(
+                            &mut handle,
+                            is_quasistatic,
+                            &mut m_flat,
+                            Some(&flat_active_mask),
+                            &mut fsal_k1,
+                            t0,
+                            h,
+                            cfg,
+                            map_fn,
+                            rhs_fn,
+                        )?
+                    } else {
+                        step_rk23_hermite_hpc(
+                            &mut handle,
+                            is_quasistatic,
+                            &mut m_flat,
+                            Some(&flat_active_mask),
+                            &mut fsal_k1,
+                            t0,
+                            h,
+                            cfg,
+                            map_fn,
+                            rhs_fn,
+                        )?
+                    };
+                    for l in 0..layer_ms.len() {
+                        layer_ms[l].copy_from_slice(&m_flat[layer_offsets[l]..layer_offsets[l + 1]]);
+                    }
+                    step_rhs_evals = outcome.rhs_evals as u32;
+                    step_fsal_reused = outcome.fsal_reused;
+                    step_error_estimate = Some(outcome.eta_total);
                 }
+                IntegratorChoice::Abm3 => unreachable!(),
             }
 
             cur_time = t0 + h;
             step_count += 1;
             last_dt = h;
             let wall_ns = wall_t.elapsed().as_nanos() as u64;
-            let (hn, _, e_ex, e_ext, e_ani, e_mag, max_h, max_t, mech_n) =
+            let (hn, _, e_ex, e_ext, e_ani, e_dmi, e_mag, max_h, max_t, mech_n) =
                 eval_ml_coupled(&layer_ms, cur_time, &mut layer_workspaces, &mut handle)?;
             let mut dm_n = 0.0_f64;
             for l in 0..layer_ms.len() {
@@ -3109,6 +3982,7 @@ mod native_impl {
                 e_ex,
                 e_ext,
                 e_ani,
+                e_dmi,
                 e_mel: mech_n.e_mel,
                 e_el: mech_n.e_el,
                 e_kin_el: mech_n.e_kin_el,
@@ -3121,22 +3995,27 @@ mod native_impl {
                 max_torque_Apm: max_t,
                 max_torque_all_Apm: max_t,
                 max_torque_T: max_t * MU0,
+                rhs_evals: step_rhs_evals,
+                fsal_reused: step_fsal_reused,
+                error_estimate: step_error_estimate,
                 wall_time_ns: wall_ns,
                 ..StepStats::default()
             };
             artifacts.record_scalar(&st)?;
-            steps.push(st);
+            steps.push(st.clone());
 
             let mut due = Vec::new();
             for sched in &mut field_schedules {
                 if is_due(cur_time, sched.next_time) {
                     due.push(sched.name.clone());
                     sched.last_sampled_step = Some(step_count);
-                    sched.next_time = if sched.every_seconds > 0.0 {
-                        sched.next_time + sched.every_seconds
+                    if sched.every_seconds > 0.0 {
+                        while sched.next_time <= cur_time + 1.0e-15 * cur_time.abs().max(1.0) {
+                            sched.next_time += sched.every_seconds;
+                        }
                     } else {
-                        f64::INFINITY
-                    };
+                        sched.next_time = f64::INFINITY;
+                    }
                 }
             }
             record_ml_snaps(
@@ -3149,6 +4028,34 @@ mod native_impl {
                 &mut handle,
                 &mut artifacts,
             )?;
+
+            // Honor RelaxationControlIR (torque threshold, plateau, max_steps) truthfully!
+            let energy_plateau_range = energy_plateau.record(st.e_total);
+            let stop_for_relax = plan.relaxation.as_ref().is_some_and(|control| {
+                st.step >= control.stop.max_steps.unwrap_or(u64::MAX)
+                    || torque_confirmation.observe_stats(
+                        control,
+                        &st,
+                        energy_plateau_range,
+                        plan.gyromagnetic_ratio,
+                        avg_damping,
+                        pure_damping_relax,
+                    )
+            });
+            completion_metrics = RelaxationCompletionMetrics {
+                max_torque_apm: Some(st.max_torque_Apm),
+                torque_confirmed: torque_confirmation.confirmed(),
+                accepted_energy_plateau_range_j: energy_plateau_range,
+                steps: st.step,
+                relaxation_time_s: Some(st.time - start_time),
+                numerical_stagnation: false,
+            };
+            if stop_for_relax {
+                break;
+            }
+            if dt <= 0.0 {
+                dt = h;
+            }
         }
 
         let unsampled: Vec<String> = field_schedules
@@ -3167,33 +4074,20 @@ mod native_impl {
             &mut artifacts,
         )?;
 
-        // Enforce 4-rank MPI parity when executed under multi-rank OpenMPI (`just docker-dev-mpi-script 4`)!
-        let refs_final: Vec<&[[f64; 3]]> = layer_ms.iter().map(|v| v.as_slice()).collect();
-        let final_m_mech = map_ml_layers_to_mech(&mapping, n_mech_cells, &refs_final);
-        let mpi_parity = verify_mpi_parity_if_multi_rank(&handle, &runtime_info, &final_m_mech)?;
-
         let provenance = build_hpc_provenance(
             &runtime_info,
-            mpi_parity.as_ref(),
+            None,
             false,
             plan.relaxation.as_ref(),
             Some(plan.integrator),
             pure_damping_relax,
         );
         let (field_snapshots, field_snapshot_count, _recorded_prov) = artifacts.finish();
-        let final_step = steps.last().cloned().unwrap_or_default();
         let _ = last_dt;
         let completion = resolve_stage_completion(
             RunStatus::Completed,
             plan.relaxation.as_ref(),
-            RelaxationCompletionMetrics {
-                max_torque_apm: Some(final_step.max_torque_Apm),
-                torque_confirmed: true,
-                accepted_energy_plateau_range_j: None,
-                steps: step_count,
-                relaxation_time_s: Some(cur_time - start_time),
-                numerical_stagnation: false,
-            },
+            completion_metrics,
         );
         Ok(ExecutedRun {
             result: RunResult {

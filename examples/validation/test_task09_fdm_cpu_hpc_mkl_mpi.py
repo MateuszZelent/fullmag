@@ -87,7 +87,7 @@ def _rotation_z_crystal_axes(angle_deg: float) -> fm.CrystalOrientation:
     )
 
 
-def _build_mpi_heterogeneous_study() -> None:
+def _build_mpi_heterogeneous_study():
     """Author a 20x20x4 heterogeneous rotated-crystal interface study for 4-rank (2x2x1) MPI."""
     fm.reset()
     s = fm.study("t9_mpi_column_halo_g2_heterogeneous")
@@ -154,6 +154,7 @@ def _build_mpi_heterogeneous_study() -> None:
         mechanical_scheme="verlet",
         mechanical_dt=1.0e-13,
     )
+    return s
 
 
 # When loaded by `fullmag-bin --headless` (e.g. via `just docker-dev-mpi-script 4 ...`),
@@ -169,6 +170,7 @@ def run_problem_direct(
     until: float = 1.0e-12,
     extra_env: dict[str, str] | None = None,
     keep_dir: Path | None = None,
+    mpi_np: int = 1,
 ) -> tuple[int, dict[str, Any] | None, Path, str]:
     cli_bin = _find_cli_binary()
     if keep_dir is None:
@@ -182,16 +184,19 @@ def run_problem_direct(
     env = os.environ.copy()
     if extra_env:
         env.update(extra_env)
+    cmd = [
+        cli_bin,
+        "run-problem-json-direct",
+        str(ir_path),
+        "--until",
+        f"{until:.12e}",
+        "--output-dir",
+        str(out_dir),
+    ]
+    if mpi_np > 1:
+        cmd = ["mpirun", "--allow-run-as-root", "-np", str(mpi_np), *cmd]
     proc = subprocess.run(
-        [
-            cli_bin,
-            "run-problem-json-direct",
-            str(ir_path),
-            "--until",
-            f"{until:.12e}",
-            "--output-dir",
-            str(out_dir),
-        ],
+        cmd,
         capture_output=True,
         text=True,
         env=env,
@@ -203,7 +208,11 @@ def run_problem_direct(
     if proc.returncode == 0:
         idx = stdout.find("{")
         if idx >= 0:
-            parsed = json.loads(stdout[idx:])
+            decoder = json.JSONDecoder()
+            try:
+                parsed, _ = decoder.raw_decode(stdout[idx:])
+            except json.JSONDecodeError:
+                parsed = None
     combined = "\n".join(p for p in (stderr, stdout) if p)
     return proc.returncode, parsed, out_dir, combined
 
@@ -214,13 +223,35 @@ def expect_run_ok(
     *,
     until: float = 1.0e-12,
     extra_env: dict[str, str] | None = None,
+    mpi_np: int = 1,
 ) -> tuple[dict[str, Any], Path]:
     rc, parsed, out_dir, combined = run_problem_direct(
-        ir, until=until, extra_env=extra_env
+        ir, until=until, extra_env=extra_env, mpi_np=mpi_np
     )
     if rc != 0 or parsed is None:
         raise AssertionError(f"[{label}] expected run SUCCESS, got exit={rc}:\n{combined}")
     return parsed, out_dir
+
+
+def expect_run_fail(
+    label: str,
+    ir: dict[str, Any],
+    *,
+    until: float = 1.0e-12,
+    extra_env: dict[str, str] | None = None,
+    mpi_np: int = 1,
+    expect_substring: str | None = None,
+) -> str:
+    rc, _parsed, _out_dir, combined = run_problem_direct(
+        ir, until=until, extra_env=extra_env, mpi_np=mpi_np
+    )
+    if rc == 0:
+        raise AssertionError(f"[{label}] expected FAIL-CLOSED non-zero exit, got exit=0:\n{combined}")
+    if expect_substring and expect_substring.lower() not in combined.lower():
+        raise AssertionError(
+            f"[{label}] expected '{expect_substring}' in failure output, got:\n{combined}"
+        )
+    return combined
 
 
 def run_cpu_hpc_probe(
@@ -264,6 +295,21 @@ def load_latest_field(out_dir: Path, name: str) -> dict[str, Any]:
         files = sorted(field_dir.glob("step_*.json"))
         if files:
             return json.loads(files[-1].read_text(encoding="utf-8"))
+        # Multilayer fields store per-layer snapshots under `fields/<name>/layer-*/step_*.json`
+        layer_dirs = sorted(p for p in field_dir.iterdir() if p.is_dir() and p.name.startswith("layer-"))
+        if layer_dirs:
+            combined_vals: list[float] = []
+            template: dict[str, Any] | None = None
+            for ldir in layer_dirs:
+                lfiles = sorted(ldir.glob("step_*.json"))
+                if lfiles:
+                    ldata = json.loads(lfiles[-1].read_text(encoding="utf-8"))
+                    if template is None:
+                        template = dict(ldata)
+                    combined_vals.extend(ldata.get("values", []))
+            if template is not None:
+                template["values"] = combined_vals
+                return template
     if name == "m":
         m_final = out_dir / "m_final.json"
         if m_final.is_file():
@@ -401,6 +447,18 @@ def test_group0_c_abi_cpu_hpc_lifecycle() -> None:
     ]
     solve_fn.restype = ctypes.c_int
 
+    step_fn = lib.fullmag_fdm_cpu_hpc_step_elastodynamics_v1
+    step_fn.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    step_fn.restype = ctypes.c_int
+
     destroy_fn = lib.fullmag_fdm_cpu_hpc_backend_destroy_v1
     destroy_fn.argtypes = [ctypes.c_void_p]
     destroy_fn.restype = None
@@ -418,7 +476,38 @@ def test_group0_c_abi_cpu_hpc_lifecycle() -> None:
     destroy_fn(handle)
     assert rc_s == 0, f"fullmag_fdm_cpu_hpc_solve_quasistatic_v1 failed with rc={rc_s}"
     assert rel_res.value < 1.0e-12, f"C ABI quasistatic rel_residual={rel_res.value:.3e} >= 1e-12"
-    print(f"  [PASS] Group 0: C ABI create/solve/destroy OK, rel_residual={rel_res.value:.3e}")
+
+    # Verify step_elastodynamics_v1 populates real non-zero eta_u for non-zero dm_dt
+    desc.mode = 3  # VERLET_SUBCYC
+    desc.adaptive_u_atol_m = 1.0e-18
+    desc.adaptive_u_rtol = 1.0e-6
+    h_elasto = ctypes.c_void_p()
+    rc_e = create_fn(ctypes.byref(desc), ctypes.byref(h_elasto))
+    assert rc_e == 0 and h_elasto.value, f"Verlet C ABI create failed rc={rc_e}"
+    dm_dt_soa = (ctypes.c_double * (3 * n_cells))(
+        *([0.0] * n_cells + [2.0e11] * n_cells + [1.0e11] * n_cells)
+    )
+    h_mel_soa = (ctypes.c_double * (3 * n_cells))()
+    eta_u = ctypes.c_double(-1.0)
+    rc_st = step_fn(h_elasto, m_soa, dm_dt_soa, 0.0, 2.0e-12, h_mel_soa, ctypes.byref(eta_u))
+    destroy_fn(h_elasto)
+    assert rc_st == 0, f"fullmag_fdm_cpu_hpc_step_elastodynamics_v1 failed rc={rc_st}"
+    assert math.isfinite(eta_u.value) and eta_u.value > 0.0, (
+        f"Expected real positive eta_u from step_elastodynamics_v1, got {eta_u.value}"
+    )
+
+    # Verify out-of-range material_id fails closed cleanly (never OOB!)
+    bad_mid = (ctypes.c_uint8 * n_cells)(*([99] + [1] * (n_cells - 1)))
+    desc.material_id = bad_mid
+    h_bad = ctypes.c_void_p()
+    rc_bad = create_fn(ctypes.byref(desc), ctypes.byref(h_bad))
+    assert rc_bad != 0 and not h_bad.value, (
+        f"Expected fail-closed rejection for out-of-range material_id=99, got rc={rc_bad}"
+    )
+    print(
+        f"  [PASS] Group 0: C ABI create/solve/step/destroy OK, rel_residual={rel_res.value:.3e}, "
+        f"step eta_u={eta_u.value:.3e}, OOB material_id rejected (rc={rc_bad})"
+    )
 
 
 # ===========================================================================
@@ -673,9 +762,151 @@ def test_group1_mkl_pardiso_parity_maps_provenance_p01() -> None:
     assert math.isclose(v_cm, 1.0e-3, rel_tol=1.0e-2), f"P0.1 HPC vz_cm={v_cm:.6e}"
     assert math.isclose(u_cm, 1.0e-16, rel_tol=5.0e-2), f"P0.1 HPC uz_cm={u_cm:.6e}"
 
+    # 1E: Quasistatic include_rotation=True (exact O(omega^2) K_rot(m) + active RBM eigen-reduction
+    #     + coarse-space deflation preconditioner) parity < 1e-12 vs fdm_cpu_reference!
+    fm.reset()
+    s_rot = fm.study("t9_quasistatic_krot_parity")
+    s_rot.engine("fdm")
+    s_rot.device("cpu", precision="double")
+    s_rot.mode("strict")
+    s_rot.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    cb_rot = s_rot.geometry(fm.Box(40.0e-9, 40.0e-9, 40.0e-9), name="rot_cube", object_id="rot-id")
+    cb_rot.Ms = 8.0e5
+    cb_rot.Aex = 1.3e-11
+    cb_rot.alpha = 0.05
+    cb_rot.Ku1 = 4.5e5
+    cb_rot.anisU = (0.0, 0.0, 1.0)
+    m_rot0 = np.array([0.5, 0.35, math.sqrt(1.0 - 0.25 - 0.1225)], dtype=float)
+    cb_rot.m = fm.texture.uniform(float(m_rot0[0]), float(m_rot0[1]), float(m_rot0[2]))
+    cb_rot.elasticity = fm.Elasticity(
+        symmetry="cubic",
+        C11=240.0e9,
+        C12=110.0e9,
+        C44=85.0e9,
+        rho=7900.0,
+        crystal_axes=_rotation_z_crystal_axes(18.0),
+    )
+    cb_rot.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic",
+        B1=-4.5e6,
+        B2=-7.2e6,
+        include_rotation=True,
+        anisotropy_reference="clamped",
+    )
+    cb_rot.mechanical_bc.clamped(faces=("z-",))
+    s_rot.exchange()
+    s_rot.disable_demag()
+    s_rot.solver(integrator="rk4", fix_dt=1.0e-13)
+    s_rot.stages.add_run(
+        2.0e-13,
+        mechanics="quasistatic",
+        mechanical_solver="direct",
+        elastic_rtol=1.0e-13,
+    )
+    ir_rot = s_rot.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_rot["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": "u", "every_seconds": 2.0e-13},
+        {"kind": "field", "name": "eps", "every_seconds": 2.0e-13},
+        {"kind": "field", "name": "m", "every_seconds": 2.0e-13},
+    ]
+    sum_rot_ref, out_rot_ref = expect_run_ok("krot_qs_ref", ir_rot, until=2.0e-13)
+    sum_rot_hpc, out_rot_hpc = expect_run_ok("krot_qs_hpc", ir_rot, until=2.0e-13, extra_env=hpc_env)
+    rot_eps_diff = rel_l2_diff(
+        field_array(load_latest_field(out_rot_hpc, "eps")),
+        field_array(load_latest_field(out_rot_ref, "eps")),
+    )
+    rot_m_diff = rel_l2_diff(
+        field_array(load_latest_field(out_rot_hpc, "m")),
+        field_array(load_latest_field(out_rot_ref, "m")),
+    )
+    rot_e_el_diff = abs(float(sum_rot_hpc["final_e_el"]) - float(sum_rot_ref["final_e_el"])) / max(
+        abs(float(sum_rot_ref["final_e_el"])), 1.0e-30
+    )
+    assert rot_eps_diff < 1.0e-12, f"K_rot quasistatic eps diff={rot_eps_diff:.3e} >= 1e-12"
+    assert rot_m_diff < 1.0e-12, f"K_rot quasistatic m diff={rot_m_diff:.3e} >= 1e-12"
+    assert rot_e_el_diff < 1.0e-12, f"K_rot quasistatic E_el diff={rot_e_el_diff:.3e} >= 1e-12"
+
+    # 1F: Fredholm compatibility fail-closed check on free body with unbalanced external traction
+    fm.reset()
+    s_fred = fm.study("t9_fredholm_unbalanced")
+    s_fred.engine("fdm")
+    s_fred.device("cpu", precision="double")
+    s_fred.mode("strict")
+    s_fred.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    cb_f = s_fred.geometry(fm.Box(30.0e-9, 30.0e-9, 30.0e-9), name="free_unbal", object_id="unbal-id")
+    cb_f.Ms = 140.0e3
+    cb_f.Aex = 3.7e-12
+    cb_f.alpha = 0.05
+    cb_f.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    cb_f.elasticity = fm.Elasticity(symmetry="isotropic", E=200.0e9, nu=0.3, rho=5000.0)
+    cb_f.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=-1.0e6, B2=-1.0e6, include_rotation=False, anisotropy_reference="clamped"
+    )
+    cb_f.mechanical_bc.prescribed_traction(faces=("z+",), t=(0.0, 0.0, 1.0e7))
+    s_fred.exchange()
+    s_fred.disable_demag()
+    s_fred.solver(fix_dt=1.0e-13)
+    s_fred.stages.add_run(1.0e-13, mechanics="quasistatic", mechanical_solver="direct")
+    ir_fred = s_fred.to_ir(stage_index=0, include_geometry_assets=False)
+    expect_run_fail("fredholm_unbalanced_hpc", ir_fred, until=1.0e-13, extra_env=hpc_env)
+
+    # 1G: Adjoint-exact PlaneStress2D (N_z == 1, rotated cubic, pb != 0) parity < 1e-12 vs fdm_cpu_reference!
+    fm.reset()
+    s_ps = fm.study("t9_plane_stress_2d_parity")
+    s_ps.engine("fdm")
+    s_ps.device("cpu", precision="double")
+    s_ps.mode("strict")
+    s_ps.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    flm = s_ps.geometry(fm.Box(60.0e-9, 60.0e-9, 10.0e-9), name="mono", object_id="mono-id")
+    flm.Ms = 8.0e5
+    flm.Aex = 1.3e-11
+    flm.alpha = 0.05
+    m_ps = np.array([0.5, 0.5, math.sqrt(0.5)], dtype=float)
+    flm.m = fm.texture.uniform(float(m_ps[0]), float(m_ps[1]), float(m_ps[2]))
+    flm.elasticity = fm.Elasticity(
+        symmetry="cubic",
+        C11=240.0e9,
+        C12=110.0e9,
+        C44=95.0e9,
+        rho=7900.0,
+        crystal_axes=_rotation_z_crystal_axes(25.0),
+    )
+    flm.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=-6.0e6, B2=-9.0e6, include_rotation=False, anisotropy_reference="clamped"
+    )
+    s_ps.exchange()
+    s_ps.disable_demag()
+    s_ps.b_ext(0.05, 0.02, 0.0)
+    s_ps.solver(integrator="rk4", fix_dt=1.0e-13)
+    s_ps.stages.add_run(3.0e-13, mechanics="elastodynamics", mechanical_scheme="verlet")
+    ir_ps = s_ps.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_ps["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": "u", "every_seconds": 3.0e-13},
+        {"kind": "field", "name": "eps", "every_seconds": 3.0e-13},
+        {"kind": "field", "name": "m", "every_seconds": 3.0e-13},
+    ]
+    sum_ps_ref, out_ps_ref = expect_run_ok("ps2d_ref", ir_ps, until=3.0e-13)
+    sum_ps_hpc, out_ps_hpc = expect_run_ok("ps2d_hpc", ir_ps, until=3.0e-13, extra_env=hpc_env)
+    for key in ("final_e_el", "final_e_mel", "final_e_kin_el", "final_total_energy"):
+        vr, vh = float(sum_ps_ref[key]), float(sum_ps_hpc[key])
+        rel = abs(vh - vr) / max(abs(vr), 1.0e-30)
+        assert rel < 1.0e-12, f"PlaneStress2D {key} mismatch: ref={vr:.15e}, hpc={vh:.15e}, rel={rel:.3e}"
+    ps_u_diff = rel_l2_diff(
+        field_array(load_latest_field(out_ps_hpc, "u")),
+        field_array(load_latest_field(out_ps_ref, "u")),
+    )
+    ps_eps_diff = rel_l2_diff(
+        field_array(load_latest_field(out_ps_hpc, "eps")),
+        field_array(load_latest_field(out_ps_ref, "eps")),
+    )
+    assert ps_u_diff < 1.0e-12 and ps_eps_diff < 1.0e-12, (
+        f"PlaneStress2D field diff u={ps_u_diff:.3e}, eps={ps_eps_diff:.3e}"
+    )
+
     print(
         f"  [PASS] Group 1: MKL mtype=2 err={p_spd['rel_error']:.2e}, mtype=13 err={p_cplx['rel_error']:.2e}, "
         f"OOC 12-RBM diff={p_ooc['free_free_incore_vs_ooc_diff']:.2e}, "
+        f"K_rot eps={rot_eps_diff:.2e}, PlaneStress2D u={ps_u_diff:.2e}, "
         f"maps(libgomp={p_spd['maps_has_libgomp']}, libiomp5={p_spd['maps_has_libiomp5']}), "
         f"P0.1 vz={v_cm:.4e}, uz={u_cm:.4e}"
     )
@@ -816,45 +1047,306 @@ def test_group2_omp_determinism_and_verlet_imex_parity() -> None:
             f"HPC vs ref u={u_ref_diff:.2e}, m={m_ref_diff:.2e}"
         )
 
+    # 2B: Real adaptive Dormand-Prince Rk45 & Bogacki-Shampine Rk23 + Hermite + FSAL parity < 1e-12
+    hpc_env = {"FULLMAG_FDM_EXECUTION": "fdm_cpu_native_hpc"}
+    for integ in ("rk45", "rk23"):
+        fm.reset()
+        sa = fm.study(f"t9_adaptive_{integ}")
+        sa.engine("fdm")
+        sa.device("cpu", precision="double")
+        sa.mode("strict")
+        sa.cell(10.0e-9, 10.0e-9, 10.0e-9)
+        ca = sa.geometry(fm.Box(40.0e-9, 40.0e-9, 40.0e-9), name="cube", object_id="cube-id")
+        ca.Ms = 140.0e3
+        ca.Aex = 3.7e-12
+        ca.alpha = 0.05
+        m0a = np.array([0.75, 0.55, math.sqrt(1.0 - 0.75**2 - 0.55**2)], dtype=float)
+        ca.m = fm.texture.uniform(float(m0a[0]), float(m0a[1]), float(m0a[2]))
+        ca.elasticity = fm.Elasticity(symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+        ca.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=-4.839e6, B2=-3.438e6, include_rotation=False, anisotropy_reference="clamped"
+        )
+        ca.mechanical_bc.clamped(faces=("z-",))
+        sa.exchange()
+        sa.disable_demag()
+        sa.b_ext(0.08, 0.03, 0.0)
+        sa.solver(integrator=integ, max_err=1.0e-6, dt_min=1.0e-15, dt_max=1.0e-12)
+        sa.stages.add_run(1.0e-12, mechanics="elastodynamics", mechanical_scheme="verlet")
+        ir_a = sa.to_ir(stage_index=0, include_geometry_assets=False)
+        ir_a["study"]["sampling"]["outputs"] = [
+            {"kind": "field", "name": "m", "every_seconds": 1.0e-12},
+            {"kind": "field", "name": "u", "every_seconds": 1.0e-12},
+        ]
+        sum_r, out_r = expect_run_ok(f"adapt_{integ}_ref", ir_a, until=1.0e-12)
+        sum_h, out_h = expect_run_ok(f"adapt_{integ}_hpc", ir_a, until=1.0e-12, extra_env=hpc_env)
+        meta_h = load_metadata(out_h)
+        assert meta_h["execution_provenance"]["resolved_integrator"] == integ, meta_h["execution_provenance"]
+        assert int(sum_h["total_steps"]) == int(sum_r["total_steps"]), (
+            f"Adaptive {integ} step count mismatch: hpc={sum_h['total_steps']} vs ref={sum_r['total_steps']}"
+        )
+        du = rel_l2_diff(field_array(load_latest_field(out_h, "u")), field_array(load_latest_field(out_r, "u")))
+        dm = rel_l2_diff(field_array(load_latest_field(out_h, "m")), field_array(load_latest_field(out_r, "m")))
+        assert du < 1.0e-12 and dm < 1.0e-12, f"Adaptive {integ} parity mismatch: du={du:.3e}, dm={dm:.3e}"
+        print(f"  [PASS] Group 2B (adaptive {integ}): steps={sum_h['total_steps']}, u={du:.2e}, m={dm:.2e}")
+
+    # 2C: NonlinearCg (true Riemannian PR+) parity & LlgOverdamped stopping / truthful torque_confirmed
+    fm.reset()
+    sncg = fm.study("t9_nonlinear_cg_parity")
+    sncg.engine("fdm")
+    sncg.device("cpu", precision="double")
+    sncg.mode("strict")
+    sncg.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    cncg = sncg.geometry(fm.Box(30.0e-9, 30.0e-9, 30.0e-9), name="cube", object_id="cube-id")
+    cncg.Ms = 140.0e3
+    cncg.Aex = 3.7e-12
+    cncg.alpha = 0.05
+    m_ncg = np.array([0.85, 0.45, math.sqrt(1.0 - 0.85**2 - 0.45**2)], dtype=float)
+    cncg.m = fm.texture.uniform(float(m_ncg[0]), float(m_ncg[1]), float(m_ncg[2]))
+    cncg.elasticity = fm.Elasticity(symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    cncg.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=-4.839e6, B2=-3.438e6, include_rotation=False, anisotropy_reference="clamped"
+    )
+    sncg.exchange()
+    sncg.disable_demag()
+    sncg.b_ext(0.2, 0.0, 0.0)
+    sncg.stages.add_relax(algorithm="nonlinear_cg", mechanics="quasistatic", elastic_rtol=1.0e-13, max_steps=60)
+    ir_ncg = sncg.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_ncg["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": "m", "every_seconds": 1.0e-12},
+        {"kind": "field", "name": "eps", "every_seconds": 1.0e-12},
+    ]
+    _, out_ncg_ref = expect_run_ok("ncg_ref", ir_ncg, until=1.0e-11)
+    _, out_ncg_hpc = expect_run_ok("ncg_hpc", ir_ncg, until=1.0e-11, extra_env=hpc_env)
+    ncg_m_diff = rel_l2_diff(field_array(load_latest_field(out_ncg_hpc, "m")), field_array(load_latest_field(out_ncg_ref, "m")))
+    ncg_eps_diff = rel_l2_diff(field_array(load_latest_field(out_ncg_hpc, "eps")), field_array(load_latest_field(out_ncg_ref, "eps")))
+    assert ncg_m_diff < 1.0e-11 and ncg_eps_diff < 1.0e-11, (
+        f"NonlinearCg PR+ parity mismatch: m={ncg_m_diff:.3e}, eps={ncg_eps_diff:.3e}"
+    )
+
+    # LlgOverdamped max_steps=3 before torque convergence -> MUST stop at step 3 with torque_confirmed == False!
+    fm.reset()
+    s_ov = fm.study("t9_llg_overdamped_stop")
+    s_ov.engine("fdm")
+    s_ov.device("cpu", precision="double")
+    s_ov.mode("strict")
+    s_ov.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    cov = s_ov.geometry(fm.Box(30.0e-9, 30.0e-9, 30.0e-9), name="cube", object_id="cube-id")
+    cov.Ms = 140.0e3
+    cov.Aex = 3.7e-12
+    cov.alpha = 0.2
+    cov.m = fm.texture.uniform(0.6, 0.8, 0.0)
+    cov.elasticity = fm.Elasticity(symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    cov.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=-4.839e6, B2=-3.438e6, include_rotation=False, anisotropy_reference="clamped"
+    )
+    s_ov.exchange()
+    s_ov.disable_demag()
+    s_ov.b_ext(0.3, 0.0, 0.0)
+    s_ov.stages.add_relax(
+        algorithm="llg_overdamped",
+        dt=1.0e-13,
+        mechanics="quasistatic",
+        mechanical_solver="direct",
+        elastic_rtol=1.0e-12,
+        tolT=1.0e-9,
+        max_steps=3,
+    )
+    ir_ov = s_ov.to_ir(stage_index=0, include_geometry_assets=False)
+    sum_ov, out_ov = expect_run_ok("llg_overdamped_cap", ir_ov, until=1.0e-10, extra_env=hpc_env)
+    meta_ov = load_metadata(out_ov)
+    comp_ov = meta_ov.get("stage_completion") or meta_ov.get("completion") or {}
+    assert comp_ov.get("converged") is False, f"Expected truthful converged=False at max_steps=3: {comp_ov}"
+    assert comp_ov.get("reason") == "max_steps", f"Expected reason='max_steps', got: {comp_ov}"
+    assert int(round(float(comp_ov.get("metric_value", -1)))) == 3, (
+        f"Expected LlgOverdamped to stop at max_steps=3, got: {comp_ov}"
+    )
+    print(f"  [PASS] Group 2C: NonlinearCg PR+ m={ncg_m_diff:.2e}, eps={ncg_eps_diff:.2e}; LlgOverdamped max_steps=3 honored (converged=False)")
+
+    # 2D: ADE-CFS-PML Verlet parity vs fdm_cpu_reference (< 1e-12)
+    fm.reset()
+    s_pml = fm.study("t9_ade_cfs_pml_parity")
+    s_pml.engine("fdm")
+    s_pml.device("cpu", precision="double")
+    s_pml.mode("strict")
+    s_pml.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    cpml = s_pml.geometry(fm.Box(100.0e-9, 40.0e-9, 40.0e-9), name="bar", object_id="bar-id")
+    cpml.Ms = 140.0e3
+    cpml.Aex = 3.7e-12
+    cpml.alpha = 0.05
+    cpml.m = fm.texture.uniform(0.7, 0.7, 0.141421356)
+    cpml.elasticity = fm.Elasticity(symmetry="isotropic", E=200.0e9, nu=0.3, rho=5000.0)
+    cpml.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=-3.0e6, B2=-3.0e6, include_rotation=False, anisotropy_reference="clamped"
+    )
+    cpml.mechanical_bc.ade_cfs_pml(faces=("x+",), width_m=30.0e-9, target_reflection=1.0e-5, f0_hz=5.0e9)
+    s_pml.exchange()
+    s_pml.disable_demag()
+    s_pml.b_ext(0.05, 0.0, 0.0)
+    s_pml.solver(integrator="rk4", fix_dt=1.0e-13)
+    s_pml.stages.add_run(4.0e-13, mechanics="elastodynamics", mechanical_scheme="verlet")
+    ir_pml = s_pml.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_pml["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": "u", "every_seconds": 4.0e-13},
+        {"kind": "field", "name": "m", "every_seconds": 4.0e-13},
+    ]
+    _, out_pml_ref = expect_run_ok("pml_ref", ir_pml, until=4.0e-13)
+    _, out_pml_hpc = expect_run_ok("pml_hpc", ir_pml, until=4.0e-13, extra_env=hpc_env)
+    pml_u_diff = rel_l2_diff(field_array(load_latest_field(out_pml_hpc, "u")), field_array(load_latest_field(out_pml_ref, "u")))
+    pml_m_diff = rel_l2_diff(field_array(load_latest_field(out_pml_hpc, "m")), field_array(load_latest_field(out_pml_ref, "m")))
+    assert pml_u_diff < 1.0e-12 and pml_m_diff < 1.0e-12, f"ADE-CFS-PML parity diff: u={pml_u_diff:.3e}, m={pml_m_diff:.3e}"
+    print(f"  [PASS] Group 2D (ADE-CFS-PML): u={pml_u_diff:.2e}, m={pml_m_diff:.2e}")
+
 
 # ===========================================================================
-# GROUP 3: 4-Rank OpenMPI Column Halo (2x2x1, g=2) vs 1-Rank Parity (< 1e-13)
+# GROUP 3: 4-Rank OpenMPI Column Halo (2x2x1, g=2) — Open & Periodic-X/Y Probes
+#          + Real 4-Rank E2E Simulation on Shared Output Directory (< 1e-12)
 # ===========================================================================
 
 
 def test_group3_mpi_4rank_column_halo_parity() -> None:
-    print("[Group 3] 4-rank OpenMPI (2x2x1) column halo g=2 vs 1-rank parity (< 1e-13)...")
-    probe = run_cpu_hpc_probe("mpi_column_halo_g2", mpi_np=4)
-    assert int(probe["mpi_ranks"]) == 4, f"Expected 4 MPI ranks: {probe}"
-    assert probe["mpi_grid"] == [2, 2, 1], f"Expected 2x2x1 column grid: {probe}"
-    assert int(probe["halo_width"]) == 2, f"Expected halo width g=2: {probe}"
-    assert int(probe["min_interior_cells_per_rank"]) > 0, (
-        f"Expected non-empty overlapped interior [2g, n_loc - 2g) on all ranks: {probe}"
-    )
-    assert float(probe["min_theta_c_interface"]) < 1.0, (
-        f"Expected active localized interface stabilizer theta_c < 1: {probe}"
-    )
-    assert int(probe["sum_owned_dofs"]) == int(probe["global_n_dof"]), (
-        f"DOF partitioning mismatch: {probe}"
-    )
-    assert int(probe["sum_owned_cells"]) == int(probe["global_active_cells"]), (
-        f"Cell partitioning mismatch: {probe}"
-    )
-    assert float(probe["rel_u_diff"]) < 1.0e-13, f"np=4 vs np=1 u diff >= 1e-13: {probe}"
-    assert float(probe["rel_v_diff"]) < 1.0e-13, f"np=4 vs np=1 v diff >= 1e-13: {probe}"
-    assert float(probe["rel_e_el_diff"]) < 1.0e-13, f"np=4 vs np=1 E_el diff >= 1e-13: {probe}"
-    assert float(probe["rel_e_kin_diff"]) < 1.0e-13, f"np=4 vs np=1 E_kin diff >= 1e-13: {probe}"
-    assert float(probe["rel_residual_diff"]) < 1.0e-13, f"np=4 vs np=1 residual diff >= 1e-13: {probe}"
-    assert float(probe["rel_force_balance_diff"]) < 1.0e-13, (
-        f"np=4 vs np=1 force balance diff >= 1e-13: {probe}"
+    print("[Group 3] 4-rank OpenMPI (2x2x1) column halo g=2 (open + periodic-XY) & E2E parity...")
+    for case_name in ("mpi_column_halo_g2", "mpi_column_halo_g2_periodic_xy"):
+        probe = run_cpu_hpc_probe(case_name, mpi_np=4)
+        assert int(probe["mpi_ranks"]) == 4, f"Expected 4 MPI ranks ({case_name}): {probe}"
+        assert probe["mpi_grid"] == [2, 2, 1], f"Expected 2x2x1 column grid ({case_name}): {probe}"
+        assert int(probe["halo_width"]) == 2, f"Expected halo width g=2 ({case_name}): {probe}"
+        assert int(probe["min_interior_cells_per_rank"]) > 0, (
+            f"Expected non-empty overlapped interior [2g, n_loc - 2g) on all ranks ({case_name}): {probe}"
+        )
+        assert float(probe["min_theta_c_interface"]) < 1.0, (
+            f"Expected active localized interface stabilizer theta_c < 1 ({case_name}): {probe}"
+        )
+        assert int(probe["sum_owned_dofs"]) == int(probe["global_n_dof"]), (
+            f"DOF partitioning mismatch ({case_name}): {probe}"
+        )
+        assert int(probe["sum_owned_cells"]) == int(probe["global_active_cells"]), (
+            f"Cell partitioning mismatch ({case_name}): {probe}"
+        )
+        assert float(probe["rel_u_diff"]) < 1.0e-13, f"np=4 vs np=1 u diff >= 1e-13 ({case_name}): {probe}"
+        assert float(probe["rel_v_diff"]) < 1.0e-13, f"np=4 vs np=1 v diff >= 1e-13 ({case_name}): {probe}"
+        assert float(probe["rel_e_el_diff"]) < 1.0e-13, f"np=4 vs np=1 E_el diff >= 1e-13 ({case_name}): {probe}"
+        assert float(probe["rel_e_kin_diff"]) < 1.0e-13, f"np=4 vs np=1 E_kin diff >= 1e-13 ({case_name}): {probe}"
+        assert float(probe["rel_residual_diff"]) < 1.0e-13, f"np=4 vs np=1 residual diff >= 1e-13 ({case_name}): {probe}"
+        assert float(probe["rel_force_balance_diff"]) < 1.0e-13, (
+            f"np=4 vs np=1 force balance diff >= 1e-13 ({case_name}): {probe}"
+        )
+        print(
+            f"  [PASS] Group 3 ({case_name}): MPI {probe['mpi_grid']} g={probe['halo_width']} "
+            f"(DOFs={probe['sum_owned_dofs']}/{probe['global_n_dof']}, "
+            f"min_theta_c={probe['min_theta_c_interface']:.4f}), "
+            f"u_diff={probe['rel_u_diff']:.2e}, v_diff={probe['rel_v_diff']:.2e}, "
+            f"E_el_diff={probe['rel_e_el_diff']:.2e}, force_diff={probe['rel_force_balance_diff']:.2e}"
+        )
+
+    # 3C: Real 4-rank E2E MPI execution on heterogeneous rotated-crystal study with shared --output-dir!
+    s_mpi = _build_mpi_heterogeneous_study()
+    ir_mpi = s_mpi.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_mpi["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": "m", "every_seconds": 3.0e-13},
+        {"kind": "field", "name": "u", "every_seconds": 3.0e-13},
+        {"kind": "field", "name": "H_ex", "every_seconds": 3.0e-13},
+    ]
+    mpi_env = {"FULLMAG_MPI_BATCH": "1", "OMP_NUM_THREADS": "1"}
+    hpc1_env = {"FULLMAG_FDM_EXECUTION": "fdm_cpu_native_hpc", "OMP_NUM_THREADS": "1"}
+    sum_e2e_1, out_e2e_1 = expect_run_ok("mpi_e2e_np1", ir_mpi, until=3.0e-13, extra_env=hpc1_env, mpi_np=1)
+    sum_e2e_4, out_e2e_4 = expect_run_ok("mpi_e2e_np4", ir_mpi, until=3.0e-13, extra_env=mpi_env, mpi_np=4)
+    meta_4 = load_metadata(out_e2e_4)
+    hpc_prov_4 = meta_4["execution_provenance"]["fdm_cpu_native_hpc"]
+    assert hpc_prov_4["mpi_world_size"] == 4, hpc_prov_4
+    assert hpc_prov_4["mpi_grid"] == [2, 2, 1], hpc_prov_4
+    assert hpc_prov_4["mpi_halo_width"] == 2, hpc_prov_4
+    for key in ("final_e_el", "final_e_mel", "final_e_kin_el", "final_total_energy"):
+        v1, v4 = float(sum_e2e_1[key]), float(sum_e2e_4[key])
+        rel = abs(v4 - v1) / max(abs(v1), 1.0e-30)
+        assert rel < 1.0e-12, f"Real 4-rank E2E {key} mismatch vs 1-rank: v1={v1:.15e}, v4={v4:.15e}, rel={rel:.3e}"
+    e2e_u_diff = rel_l2_diff(field_array(load_latest_field(out_e2e_4, "u")), field_array(load_latest_field(out_e2e_1, "u")))
+    e2e_m_diff = rel_l2_diff(field_array(load_latest_field(out_e2e_4, "m")), field_array(load_latest_field(out_e2e_1, "m")))
+    e2e_hex_diff = rel_l2_diff(field_array(load_latest_field(out_e2e_4, "H_ex")), field_array(load_latest_field(out_e2e_1, "H_ex")))
+    assert e2e_u_diff < 1.0e-12 and e2e_m_diff < 1.0e-12 and e2e_hex_diff < 1.0e-12, (
+        f"Real 4-rank E2E field mismatch: u={e2e_u_diff:.3e}, m={e2e_m_diff:.3e}, H_ex={e2e_hex_diff:.3e}"
     )
     print(
-        f"  [PASS] Group 3: MPI {probe['mpi_grid']} g={probe['halo_width']} "
-        f"(DOFs={probe['sum_owned_dofs']}/{probe['global_n_dof']}, "
-        f"min_theta_c={probe['min_theta_c_interface']:.4f}), "
-        f"u_diff={probe['rel_u_diff']:.2e}, v_diff={probe['rel_v_diff']:.2e}, "
-        f"E_el_diff={probe['rel_e_el_diff']:.2e}, force_diff={probe['rel_force_balance_diff']:.2e}"
+        f"  [PASS] Group 3C (Real 4-rank E2E shared --output-dir): "
+        f"u={e2e_u_diff:.2e}, m={e2e_m_diff:.2e}, H_ex={e2e_hex_diff:.2e}"
     )
+
+
+# ===========================================================================
+# GROUP 4: Fail-Closed Guards & Selection Hygiene (Findings #1, #3, #12)
+# ===========================================================================
+
+
+def test_group4_fail_closed_and_selection_guards() -> None:
+    print("[Group 4] Selection hygiene (FULLMAG_MPI_BATCH=1 pure micromag) & fail-closed guards...")
+    hpc_env = {"FULLMAG_FDM_EXECUTION": "fdm_cpu_native_hpc"}
+
+    # 4A: FULLMAG_MPI_BATCH=1 on a pure-micromagnetic study MUST stay on fdm_cpu_reference!
+    fm.reset()
+    s_pure = fm.study("t9_pure_micromag_mpi_batch_guard")
+    s_pure.engine("fdm")
+    s_pure.device("cpu", precision="double")
+    s_pure.mode("strict")
+    s_pure.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    b_pure = s_pure.geometry(fm.Box(40.0e-9, 40.0e-9, 20.0e-9), name="film", object_id="film-id")
+    b_pure.Ms = 8.0e5
+    b_pure.Aex = 1.3e-11
+    b_pure.alpha = 0.05
+    b_pure.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    s_pure.exchange()
+    s_pure.disable_demag()
+    s_pure.b_ext(0.0, 0.1, 0.0)
+    s_pure.solver(integrator="rk4", fix_dt=1.0e-13)
+    s_pure.stages.add_run(2.0e-13)
+    ir_pure = s_pure.to_ir(stage_index=0, include_geometry_assets=False)
+    _, out_pure = expect_run_ok(
+        "pure_micromag_mpi_batch",
+        ir_pure,
+        until=2.0e-13,
+        extra_env={"FULLMAG_MPI_BATCH": "1"},
+    )
+    eng_pure = load_metadata(out_pure)["execution_provenance"]["execution_engine"]
+    assert eng_pure in ("cpu_reference", "fdm_cpu_reference"), (
+        f"FULLMAG_MPI_BATCH=1 hijacked pure-micromagnetic CPU study onto '{eng_pure}'!"
+    )
+
+    # 4B: Multilayer unrecognized output field MUST fail closed (never silently drop!)
+    s_bad = _build_mpi_heterogeneous_study()
+    ir_bad_field = s_bad.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_bad_field["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": "nonexistent_observable_xyz", "every_seconds": 3.0e-13},
+    ]
+    expect_run_fail("ml_unknown_field_fail_closed", ir_bad_field, until=3.0e-13, extra_env=hpc_env)
+
+    # 4C: Multi-rank MPI with ADE-CFS-PML MUST fail closed explicitly (never silently omit PML!)
+    fm.reset()
+    s_mpml = fm.study("t9_mpi_pml_fail_closed")
+    s_mpml.engine("fdm")
+    s_mpml.device("cpu", precision="double")
+    s_mpml.mode("strict")
+    s_mpml.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    bm = s_mpml.geometry(fm.Box(100.0e-9, 100.0e-9, 20.0e-9), name="bar", object_id="bar-id")
+    bm.Ms = 140.0e3
+    bm.Aex = 3.7e-12
+    bm.alpha = 0.05
+    bm.m = fm.texture.uniform(0.7, 0.7, 0.141421356)
+    bm.elasticity = fm.Elasticity(symmetry="isotropic", E=200.0e9, nu=0.3, rho=5000.0)
+    bm.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=-3.0e6, B2=-3.0e6, include_rotation=False, anisotropy_reference="clamped"
+    )
+    bm.mechanical_bc.ade_cfs_pml(faces=("x+",), width_m=30.0e-9, target_reflection=1.0e-5, f0_hz=5.0e9)
+    s_mpml.exchange()
+    s_mpml.disable_demag()
+    s_mpml.solver(integrator="rk4", fix_dt=1.0e-13)
+    s_mpml.stages.add_run(2.0e-13, mechanics="elastodynamics", mechanical_scheme="verlet")
+    ir_mpml = s_mpml.to_ir(stage_index=0, include_geometry_assets=False)
+    expect_run_fail(
+        "mpi_pml_fail_closed",
+        ir_mpml,
+        until=2.0e-13,
+        extra_env={"FULLMAG_MPI_BATCH": "1"},
+        mpi_np=4,
+    )
+    print(f"  [PASS] Group 4: pure-micromag engine='{eng_pure}', unknown ML field & MPI PML fail-closed OK")
 
 
 def main() -> None:
@@ -862,6 +1354,7 @@ def main() -> None:
     test_group1_mkl_pardiso_parity_maps_provenance_p01()
     test_group2_omp_determinism_and_verlet_imex_parity()
     test_group3_mpi_4rank_column_halo_parity()
+    test_group4_fail_closed_and_selection_guards()
     print("\nALL TASK 9 FDM CPU NATIVE HPC (AVX-512 / MKL PARDISO / OpenMP / OpenMPI) CHECKS PASSED!")
 
 

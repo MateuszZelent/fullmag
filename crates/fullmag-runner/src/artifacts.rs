@@ -2706,6 +2706,17 @@ fn validate_immutable_generation_references(
     }
     Ok(())
 }
+pub(crate) fn is_non_zero_mpi_rank() -> bool {
+    for key in ["OMPI_COMM_WORLD_RANK", "PMIX_RANK", "PMI_RANK"] {
+        if let Ok(val) = std::env::var(key) {
+            if let Ok(rank) = val.trim().parse::<u32>() {
+                return rank != 0;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn write_artifacts(
     output_dir: &Path,
     problem: &fullmag_ir::ProblemIR,
@@ -2713,6 +2724,18 @@ pub(crate) fn write_artifacts(
     executed: &ExecutedRun,
     streamed: Option<&ArtifactPipelineSummary>,
 ) -> std::io::Result<()> {
+    // Under multi-rank MPI execution (OpenMPI/PMIx/PMI), ONLY rank 0 writes
+    // shared output-directory artifacts (metadata.json, scalars.csv, Zarr, fields/*)
+    // so concurrent ranks never clobber or race on shared files.
+    let non_zero_mpi_rank = is_non_zero_mpi_rank()
+        || executed
+            .provenance
+            .fdm_cpu_native_hpc
+            .as_ref()
+            .is_some_and(|h| h.mpi_world_size > 1 && h.mpi_rank != 0);
+    if non_zero_mpi_rank {
+        return Ok(());
+    }
     // Serialize final writes before any member is changed. No stale lease is
     // automatically removed: recovery requires checking its active owner.
     let has_frequency_generation_artifacts = executed.auxiliary_artifacts.iter().any(|artifact| {

@@ -4859,25 +4859,50 @@ int fullmag_fdm_cpu_hpc_step_elastodynamics_v1(
     auto &ws = handle->ws;
     const uint64_t nc = ws.n_cells;
     std::vector<double> m0(3u * nc, 0.0), m1(3u * nc, 0.0);
+    std::vector<double> h_dm0(3u * nc, 0.0), h_dm1(3u * nc, 0.0);
     for (uint64_t c = 0; c < nc; ++c) {
         const double mx = m_start_soa[0u * nc + c];
         const double my = m_start_soa[1u * nc + c];
         const double mz = m_start_soa[2u * nc + c];
+        const double hdx = dt_stage_s * dm_dt_soa[0u * nc + c];
+        const double hdy = dt_stage_s * dm_dt_soa[1u * nc + c];
+        const double hdz = dt_stage_s * dm_dt_soa[2u * nc + c];
         m0[3u * c + 0u] = mx;
         m0[3u * c + 1u] = my;
         m0[3u * c + 2u] = mz;
-        double nx_ = mx + dt_stage_s * dm_dt_soa[0u * nc + c];
-        double ny_ = my + dt_stage_s * dm_dt_soa[1u * nc + c];
-        double nz_ = mz + dt_stage_s * dm_dt_soa[2u * nc + c];
+        h_dm0[3u * c + 0u] = hdx;
+        h_dm0[3u * c + 1u] = hdy;
+        h_dm0[3u * c + 2u] = hdz;
+        double nx_ = mx + hdx;
+        double ny_ = my + hdy;
+        double nz_ = mz + hdz;
         const double nrm = std::sqrt(nx_ * nx_ + ny_ * ny_ + nz_ * nz_);
         if (nrm > 1.0e-30) { nx_ /= nrm; ny_ /= nrm; nz_ /= nrm; }
         m1[3u * c + 0u] = nx_;
         m1[3u * c + 1u] = ny_;
         m1[3u * c + 2u] = nz_;
+        const double dot1 = hdx * nx_ + hdy * ny_ + hdz * nz_;
+        h_dm1[3u * c + 0u] = hdx - dot1 * nx_;
+        h_dm1[3u * c + 1u] = hdy - dot1 * ny_;
+        h_dm1[3u * c + 2u] = hdz - dot1 * nz_;
     }
-    fullmag::fdm::cpu::cpu_hpc_advance_stage_subcycled(ws, t0_s, dt_stage_s, m0.data(), m1.data());
-    fullmag::fdm::cpu::cpu_hpc_eval_h_mel_and_energies(ws, m1.data(), t0_s + dt_stage_s, out_h_mel_soa, true);
-    *out_eta_u = ws.last_eta_u;
+
+    /* Save pre-step snapshot -> run frozen-m0 predictor -> run Hermite corrector to measure true eta_u! */
+    fullmag::fdm::cpu::cpu_hpc_snapshot_save(ws, ws.snapshot_slot);
+    ws.has_snapshot = true;
+    if (!fullmag::fdm::cpu::cpu_hpc_advance_stage_subcycled(ws, t0_s, dt_stage_s, m0.data(), m0.data())) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    double eta_u = 0.0;
+    if (!fullmag::fdm::cpu::cpu_hpc_advance_hermite_corrector(
+            ws, t0_s, dt_stage_s, m0.data(), h_dm0.data(), m1.data(), h_dm1.data(),
+            ws.adaptive_u_atol_m, ws.adaptive_u_rtol, eta_u)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (!fullmag::fdm::cpu::cpu_hpc_eval_h_mel_and_energies(ws, m1.data(), t0_s + dt_stage_s, out_h_mel_soa, true)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    *out_eta_u = eta_u;
     return FULLMAG_FDM_OK;
 }
 
@@ -4918,9 +4943,10 @@ int fullmag_fdm_cpu_hpc_advance_stage_v1(
         !std::isfinite(t_start_s) || !std::isfinite(dt_stage_s)) {
         return FULLMAG_FDM_ERR_INVALID;
     }
-    fullmag::fdm::cpu::cpu_hpc_advance_stage_subcycled(
-        handle->ws, t_start_s, dt_stage_s, m_start_aos, m_end_aos);
-    return FULLMAG_FDM_OK;
+    return fullmag::fdm::cpu::cpu_hpc_advance_stage_subcycled(
+               handle->ws, t_start_s, dt_stage_s, m_start_aos, m_end_aos)
+               ? FULLMAG_FDM_OK
+               : FULLMAG_FDM_ERR_INVALID;
 }
 
 int fullmag_fdm_cpu_hpc_advance_hermite_v1(
@@ -4939,10 +4965,37 @@ int fullmag_fdm_cpu_hpc_advance_hermite_v1(
         m1_aos == nullptr || h_dm1_aos == nullptr || out_eta_u == nullptr) {
         return FULLMAG_FDM_ERR_INVALID;
     }
-    fullmag::fdm::cpu::cpu_hpc_advance_hermite_corrector(
-        handle->ws, t_start_s, h_step_s, m0_aos, h_dm0_aos, m1_aos, h_dm1_aos,
-        atol_u, rtol_u, *out_eta_u);
-    return FULLMAG_FDM_OK;
+    return fullmag::fdm::cpu::cpu_hpc_advance_hermite_corrector(
+               handle->ws, t_start_s, h_step_s, m0_aos, h_dm0_aos, m1_aos, h_dm1_aos,
+               atol_u, rtol_u, *out_eta_u)
+               ? FULLMAG_FDM_OK
+               : FULLMAG_FDM_ERR_INVALID;
+}
+
+int fullmag_fdm_cpu_hpc_advance_hermite_stages_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    double t_start_s,
+    double h_step_s,
+    const double *stage_nodes,
+    uint32_t stage_node_count,
+    const double *m0_aos,
+    const double *h_dm0_aos,
+    const double *m1_aos,
+    const double *h_dm1_aos,
+    double atol_u,
+    double rtol_u,
+    double *out_eta_u)
+{
+    if (handle == nullptr || stage_nodes == nullptr || stage_node_count < 2u ||
+        m0_aos == nullptr || h_dm0_aos == nullptr ||
+        m1_aos == nullptr || h_dm1_aos == nullptr || out_eta_u == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return fullmag::fdm::cpu::cpu_hpc_advance_hermite_corrector_on_stages(
+               handle->ws, t_start_s, h_step_s, stage_nodes, stage_node_count,
+               m0_aos, h_dm0_aos, m1_aos, h_dm1_aos, atol_u, rtol_u, *out_eta_u)
+               ? FULLMAG_FDM_OK
+               : FULLMAG_FDM_ERR_INVALID;
 }
 
 int fullmag_fdm_cpu_hpc_eval_h_mel_and_energies_v1(
@@ -4961,7 +5014,9 @@ int fullmag_fdm_cpu_hpc_eval_h_mel_and_energies_v1(
         return FULLMAG_FDM_ERR_INVALID;
     }
     auto &ws = handle->ws;
-    fullmag::fdm::cpu::cpu_hpc_eval_h_mel_and_energies(ws, m_mech_aos, time_s, nullptr, true);
+    if (!fullmag::fdm::cpu::cpu_hpc_eval_h_mel_and_energies(ws, m_mech_aos, time_s, nullptr, true)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
     if (out_h_mel_aos != nullptr) {
         std::memcpy(out_h_mel_aos, ws.cell_h_mel_mech.data(),
                     static_cast<size_t>(3u * ws.n_cells) * sizeof(double));

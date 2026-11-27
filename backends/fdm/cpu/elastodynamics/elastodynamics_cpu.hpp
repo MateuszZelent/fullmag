@@ -450,6 +450,7 @@ struct CpuImexZData {
     std::vector<double> v_stage_x, v_stage_y, v_stage_z;
     std::vector<double> rhs_x, rhs_y, rhs_z;
     std::vector<double> sol_x, sol_y, sol_z;
+    std::vector<double> vert_x, vert_y, vert_z;
 };
 
 /* ── Live /proc/self/maps OpenMP Hygiene Report ── */
@@ -556,7 +557,7 @@ public:
     uint32_t n_dof() const { return static_cast<uint32_t>(n_); }
 
 private:
-    bool configure_ooc_scratch(std::string &err_out);
+    bool configure_ooc_scratch(int64_t ooc_mode, std::string &err_out);
     void cleanup_ooc_scratch();
 
     void *pt_[64]{};
@@ -570,13 +571,17 @@ private:
 
     std::vector<int64_t> ia_;
     std::vector<int64_t> ja_;
+    std::vector<long long int> ia_mkl_;
+    std::vector<long long int> ja_mkl_;
     std::vector<double> values_;
+    std::vector<double> rhs_scratch_;
     std::vector<int32_t> pinned_flags_;
     std::vector<double> work_rhs_;
     std::vector<double> work_sol_;
 
     std::string ooc_temp_dir_;
     std::string ooc_cfg_path_;
+    std::string ooc_data_prefix_;
 };
 
 /* ── 2D Column OpenMPI Decomposition (Px x Py x 1) with Halo g in {1, 2} ── */
@@ -632,10 +637,27 @@ public:
     uint32_t nx_loc() const { return nx_loc_; }
     uint32_t ny_loc() const { return ny_loc_; }
     uint32_t nz() const { return nz_; }
+    uint64_t last_interior_cells() const { return last_interior_cells_; }
+
+    /* Precompute owned + 8-neighbor ghost edge exchange lists (O(perimeter) slabs) */
+    void build_ghost_exchange_maps(const CpuHpcWorkspace &ws);
+
+    /* True distributed Verlet substep executed directly by `cpu_hpc_verlet_substep` when
+     * `mpi_world_size > 1`: strictly owned updates, 8-neighbor g-slab non-blocking MPI
+     * exchange overlapped with interior `[x0 + 2g, x1 - 2g) x [y0 + 2g, y1 - 2g)`, collar-only
+     * post-wait pass, and distributed 8-neighbor-slab ghost closure (ZERO full-grid clones!). */
+    bool distributed_verlet_substep(
+        CpuHpcWorkspace &ws,
+        const double *m_start_global,
+        const double *m_end_global,
+        double t_start,
+        double dt_sub,
+        uint64_t &out_interior_cells,
+        std::string &err_out);
 
     /* Non-blocking simultaneous 8-neighbor halo exchange on a padded local face array
      * (W, E, S, N walls of width g + SW, SE, NW, NE corner pillars of g x g x nz)
-     * overlapped 100% with caller's interior `[int_x0, int_x1) x [int_y0, int_y1)` callback! */
+     * overlapped 100% with caller's interior `[x0 + 2g, x1 - 2g) x [y0 + 2g, y1 - 2g)`! */
     bool exchange_and_overlap_verlet_step(
         CpuHpcWorkspace &global_ref_ws,
         CpuHpcWorkspace &local_ws,
@@ -645,6 +667,31 @@ public:
         double dt_sub,
         uint64_t &out_interior_cells,
         std::string &err_out);
+
+    /* Deterministic rank-ordered global scalar sum (Kahan across ranks 0..P-1) & global max */
+    bool deterministic_allreduce_sum(double local_val, double &global_val) const;
+    bool allreduce_max(double local_val, double &global_val) const;
+
+    /* Exchange owned cell-centered array slices `[x0, x1) x [y0, y1) x [0, nz)` across ranks */
+    bool allgather_owned_cells_f64(
+        const CpuHpcWorkspace &ws,
+        uint32_t comps,
+        const double *local_owned_grid,
+        double *global_out) const;
+
+    /* Ownership predicate for staggered faces (x, y, z) under this rank's 2D column subdomain */
+    bool owns_face(const CpuHpcWorkspace &ws, uint8_t axis, int32_t face_idx) const;
+
+    /* Non-blocking 8-neighbor g-slab halo refresh of (u, v) */
+    bool sync_uv_halo(CpuHpcWorkspace &ws) const;
+
+    /* Non-mutating static/elastic (dt = 0) distributed 8-neighbor-slab ghost closure for H_mel & energies */
+    bool solve_ghost_closure_static_mpi(
+        CpuHpcWorkspace &ws,
+        const double *m_mech_global,
+        double time_s,
+        std::vector<double> &out_ghost,
+        std::string &err_out) const;
 
     /* Run full distributed multi-step Verlet evolution on (Px x Py x 1) with g=2
      * and verify parity against 1-rank global oracle (< 1e-13). */
@@ -668,6 +715,12 @@ private:
     uint8_t periodic_[3]{};
     uint32_t x0_ = 0, y0_ = 0;
     uint32_t nx_loc_ = 0, ny_loc_ = 0;
+    uint64_t last_interior_cells_ = 0;
+    bool ghost_maps_built_ = false;
+    std::vector<uint32_t> owned_ghost_indices_;
+    std::vector<uint8_t> ghost_is_owned_;
+    std::vector<uint32_t> send_ghost_indices_[8];
+    std::vector<uint32_t> recv_ghost_indices_[8];
     /* Opaque MPI_Comm handle stored as void-pointer to keep header MPI-free when MPI disabled */
     void *comm_cart_opaque_ = nullptr;
 };
@@ -689,6 +742,8 @@ struct CpuHpcWorkspace {
     double dt_mech_s = 1.0e-13;
     double cfl_safety = 0.85;
     double elastic_rtol = 1.0e-12;
+    double adaptive_u_atol_m = 1.0e-18;
+    double adaptive_u_rtol = 1.0e-6;
     uint32_t elastic_max_iter = 2000;
     uint32_t subcycle_step_id = 0;
 
@@ -764,6 +819,46 @@ struct CpuHpcWorkspace {
     std::vector<double> m_mech_work;
     std::vector<double> m_mech_stage_a;
     std::vector<double> m_mech_stage_b;
+
+    /* Pre-allocated zero-heap-allocation hot-loop scratch buffers */
+    AlignedPaddedF64Buffer scratch_zero_x;
+    AlignedPaddedF64Buffer scratch_zero_y;
+    AlignedPaddedF64Buffer scratch_zero_z;
+    AlignedPaddedF64Buffer scratch_work_x;
+    AlignedPaddedF64Buffer scratch_work_y;
+    AlignedPaddedF64Buffer scratch_work_z;
+    std::vector<double> scratch_exx;
+    std::vector<double> scratch_eyy;
+    std::vector<double> scratch_ezz;
+    std::vector<double> scratch_cell_max_u;
+    std::vector<double> scratch_cell_max_e;
+    std::vector<double> scratch_local_ghost;
+    std::vector<double> ghost_g_edot;
+    std::vector<double> ghost_e_eps[3];
+    std::vector<double> ghost_e_omg[3];
+    std::vector<double> ghost_e_edot[3];
+    std::vector<double> ghost_c_eps;
+    std::vector<double> ghost_c_edot;
+    std::vector<double> ghost_c_omg;
+    std::vector<double> ghost_c_anis;
+    std::vector<double> ghost_c_rot;
+    std::vector<double> ghost_rhs;
+    std::vector<double> ghost_diag;
+    std::vector<double> ghost_ap;
+    std::vector<double> ghost_r;
+    std::vector<double> ghost_z;
+    std::vector<double> ghost_p;
+    std::vector<double> visc_g;
+    std::vector<double> visc_ee[3];
+    std::vector<double> visc_ce;
+    std::vector<double> visc_csn;
+    std::vector<double> visc_cas;
+    std::vector<double> visc_esym[3];
+    std::vector<double> visc_erot[3];
+    std::vector<double> matvec_fx;
+    std::vector<double> matvec_fy;
+    std::vector<double> matvec_fz;
+    std::vector<double> matvec_g_lin;
 
     /* Subsystems */
     CpuAdeCfsPmlState pml;
@@ -853,20 +948,22 @@ bool cpu_hpc_workspace_init(
 
 void cpu_hpc_build_rbm_nullspace(CpuHpcWorkspace &ws);
 void cpu_hpc_rbm_project(const CpuHpcWorkspace &ws, std::vector<double> &vec);
-void cpu_hpc_assemble_quasistatic_rhs(
+bool cpu_hpc_assemble_quasistatic_rhs(
     CpuHpcWorkspace &ws,
     const double *m_mech,
     double time_s,
     std::vector<double> &rhs_dof);
-void cpu_hpc_apply_stiffness_matvec(
+bool cpu_hpc_apply_stiffness_matvec(
     CpuHpcWorkspace &ws,
     const std::vector<double> &x_dof,
     std::vector<double> &y_dof,
+    const double *m_mech = nullptr,
     double linear_viscous_ratio = 0.0);
 void cpu_hpc_scatter_dof_to_u(CpuHpcWorkspace &ws, const std::vector<double> &x_dof);
 void cpu_hpc_gather_u_to_dof(const CpuHpcWorkspace &ws, std::vector<double> &x_dof);
+void cpu_hpc_eval_drives_at_time(CpuHpcWorkspace &ws, double time_s);
 
-void cpu_hpc_evaluate_forces(
+bool cpu_hpc_evaluate_forces(
     CpuHpcWorkspace &ws,
     const double *m_mech,
     double time_s,
@@ -874,7 +971,7 @@ void cpu_hpc_evaluate_forces(
     bool update_bdf2_hist,
     bool advance_pml);
 
-void cpu_hpc_verlet_substep(
+bool cpu_hpc_verlet_substep(
     CpuHpcWorkspace &ws,
     const double *m_start,
     const double *m_end,
@@ -882,21 +979,35 @@ void cpu_hpc_verlet_substep(
     double dt_sub);
 
 void cpu_hpc_imex_z_init(CpuHpcWorkspace &ws);
-void cpu_hpc_imex_z_substep(
+bool cpu_hpc_imex_z_substep(
     CpuHpcWorkspace &ws,
     const double *m_start,
     const double *m_end,
     double t_start,
     double dt_sub);
 
-void cpu_hpc_advance_stage_subcycled(
+bool cpu_hpc_advance_stage_subcycled(
     CpuHpcWorkspace &ws,
     double t_start,
     double dt_stage,
     const double *m_start,
     const double *m_end);
 
-void cpu_hpc_advance_hermite_corrector(
+bool cpu_hpc_advance_hermite_corrector_on_stages(
+    CpuHpcWorkspace &ws,
+    double t_start,
+    double h_step,
+    const double *stage_nodes,
+    uint32_t stage_node_count,
+    const double *m0,
+    const double *h_dm0,
+    const double *m1,
+    const double *h_dm1,
+    double atol_u,
+    double rtol_u,
+    double &out_eta_u);
+
+bool cpu_hpc_advance_hermite_corrector(
     CpuHpcWorkspace &ws,
     double t_start,
     double h_step,
@@ -908,7 +1019,7 @@ void cpu_hpc_advance_hermite_corrector(
     double rtol_u,
     double &out_eta_u);
 
-void cpu_hpc_eval_h_mel_and_energies(
+bool cpu_hpc_eval_h_mel_and_energies(
     CpuHpcWorkspace &ws,
     const double *m_mech,
     double time_s,
@@ -1075,6 +1186,9 @@ inline void eval_rotational_mel_cpu(
     double sig_rot_out[3],
     double de_dm_out[3])
 {
+    /* Exact Melcher-Bonsall O(omega^2) rotational coupling matching
+     * `staggered_grid.rs::eval_melcher_rotational_o2` (`03:257-290`, `0700:171-188`).
+     * Stress `sig_rot_out` is strictly affine in `omega_vec` so `sig_rot(w) - sig_rot(0) = K_rot(m) w`! */
     e_rot_out = 0.0;
     sig_rot_out[0] = sig_rot_out[1] = sig_rot_out[2] = 0.0;
     de_dm_out[0] = de_dm_out[1] = de_dm_out[2] = 0.0;
@@ -1083,96 +1197,143 @@ inline void eval_rotational_mel_cpu(
     const double wyz = omega_vec[0];
     const double wxz = omega_vec[1];
     const double wxy = omega_vec[2];
-    const double mx = m_lab[0], my = m_lab[1], mz = m_lab[2];
 
-    const double wmx =  wxy * my + wxz * mz;
-    const double wmy = -wxy * mx + wyz * mz;
-    const double wmz = -wxz * mx - wyz * my;
-    const double w2mx =  wxy * wmy + wxz * wmz;
-    const double w2my = -wxy * wmx + wyz * wmz;
-    const double w2mz = -wxz * wmx - wyz * wmy;
-
-    const double mp[3] = {
-        mx - wmx + 0.5 * w2mx,
-        my - wmy + 0.5 * w2my,
-        mz - wmz + 0.5 * w2mz,
+    auto mul_w = [&](const double v[3], double out[3]) {
+        out[0] =  wxy * v[1] + wxz * v[2];
+        out[1] = -wxy * v[0] + wyz * v[2];
+        out[2] = -wxz * v[0] - wyz * v[1];
     };
 
-    auto eval_aniso_at = [&](const double mv[3], double &e_val, double g[3]) {
-        e_val = 0.0;
-        g[0] = g[1] = g[2] = 0.0;
-        if (mat.has_uniaxial) {
-            const double md = mv[0] * mat.u_axis[0] + mv[1] * mat.u_axis[1] + mv[2] * mat.u_axis[2];
-            const double s2 = 1.0 - md * md;
-            e_val += mat.ku1 * s2 + mat.ku2 * s2 * s2;
-            const double d = -2.0 * (mat.ku1 + 2.0 * mat.ku2 * s2) * md;
-            g[0] += d * mat.u_axis[0];
-            g[1] += d * mat.u_axis[1];
-            g[2] += d * mat.u_axis[2];
-        }
-        if (mat.has_cubic) {
-            const double m1 = mv[0] * mat.c1[0] + mv[1] * mat.c1[1] + mv[2] * mat.c1[2];
-            const double m2 = mv[0] * mat.c2[0] + mv[1] * mat.c2[1] + mv[2] * mat.c2[2];
-            const double m3 = mv[0] * mat.c3[0] + mv[1] * mat.c3[1] + mv[2] * mat.c3[2];
-            const double a1 = m1 * m1, a2 = m2 * m2, a3 = m3 * m3;
-            const double p2 = a1 * a2 + a2 * a3 + a3 * a1;
-            const double p3 = a1 * a2 * a3;
-            e_val += mat.kc1 * p2 + mat.kc2 * p3 + mat.kc3 * p2 * p2;
-            const double c_p2 = 2.0 * (mat.kc1 + 2.0 * mat.kc3 * p2);
-            const double d1 = c_p2 * m1 * (a2 + a3) + 2.0 * mat.kc2 * m1 * a2 * a3;
-            const double d2 = c_p2 * m2 * (a1 + a3) + 2.0 * mat.kc2 * m2 * a1 * a3;
-            const double d3 = c_p2 * m3 * (a1 + a2) + 2.0 * mat.kc2 * m3 * a1 * a2;
-            g[0] += d1 * mat.c1[0] + d2 * mat.c2[0] + d3 * mat.c3[0];
-            g[1] += d1 * mat.c1[1] + d2 * mat.c2[1] + d3 * mat.c3[1];
-            g[2] += d1 * mat.c1[2] + d2 * mat.c2[2] + d3 * mat.c3[2];
-        }
-    };
+    /* 1. Uniaxial K_u1 exact O(omega^2) expansion */
+    if (mat.has_uniaxial && mat.ku1 != 0.0) {
+        const double ku = mat.ku1;
+        const double nu[3] = {mat.u_axis[0], mat.u_axis[1], mat.u_axis[2]};
+        const double d0 = m_lab[0] * nu[0] + m_lab[1] * nu[1] + m_lab[2] * nu[2];
+        double v1[3]{}, v2[3]{}, wm[3]{};
+        mul_w(nu, v1);
+        mul_w(v1, v2);
+        mul_w(m_lab, wm);
+        const double s1 = m_lab[0] * v1[0] + m_lab[1] * v1[1] + m_lab[2] * v1[2];
+        const double s2 = m_lab[0] * v2[0] + m_lab[1] * v2[1] + m_lab[2] * v2[2];
 
-    double e0 = 0.0, g0[3]{};
-    double ep = 0.0, gp[3]{};
-    eval_aniso_at(m_lab, e0, g0);
-    eval_aniso_at(mp, ep, gp);
-    e_rot_out = ep - e0;
-
-    auto apply_dW = [](int k, const double v[3], double out[3]) {
-        if (k == 0) {
-            out[0] = 0.0; out[1] = v[2]; out[2] = -v[1];
-        } else if (k == 1) {
-            out[0] = v[2]; out[1] = 0.0; out[2] = -v[0];
-        } else {
-            out[0] = v[1]; out[1] = -v[0]; out[2] = 0.0;
+        e_rot_out += -2.0 * ku * d0 * s1 - ku * (s1 * s1 + d0 * s2);
+        for (int a = 0; a < 3; ++a) {
+            de_dm_out[a] += -2.0 * ku * (nu[a] * s1 + d0 * v1[a])
+                            - ku * (2.0 * s1 * v1[a] + nu[a] * s2 + d0 * v2[a]);
         }
-    };
-    const double wm[3] = {wmx, wmy, wmz};
-    for (int k = 0; k < 3; ++k) {
-        double dWm[3]{}, dW_Wm[3]{}, W_dWm[3]{};
-        apply_dW(k, m_lab, dWm);
-        apply_dW(k, wm, dW_Wm);
-        W_dWm[0] =  wxy * dWm[1] + wxz * dWm[2];
-        W_dWm[1] = -wxy * dWm[0] + wyz * dWm[2];
-        W_dWm[2] = -wxz * dWm[0] - wyz * dWm[1];
-        const double dmp[3] = {
-            -dWm[0] + 0.5 * (dW_Wm[0] + W_dWm[0]),
-            -dWm[1] + 0.5 * (dW_Wm[1] + W_dWm[1]),
-            -dWm[2] + 0.5 * (dW_Wm[2] + W_dWm[2]),
-        };
-        const double de_dw = gp[0] * dmp[0] + gp[1] * dmp[1] + gp[2] * dmp[2];
-        sig_rot_out[k] = 0.5 * de_dw;
+        static constexpr int kPairs[3][2] = {{1, 2}, {0, 2}, {0, 1}};
+        for (int idx = 0; idx < 3; ++idx) {
+            const int a = kPairs[idx][0];
+            const int b = kPairs[idx][1];
+            sig_rot_out[idx] +=
+                -ku * (d0 + s1) * (m_lab[a] * nu[b] - m_lab[b] * nu[a])
+                - 0.5 * ku * d0 * (m_lab[a] * v1[b] - m_lab[b] * v1[a] - wm[a] * nu[b] + wm[b] * nu[a]);
+        }
     }
 
-    const double wgp[3] = {
-         wxy * gp[1] + wxz * gp[2],
-        -wxy * gp[0] + wyz * gp[2],
-        -wxz * gp[0] - wyz * gp[1],
-    };
-    const double w2gp[3] = {
-         wxy * wgp[1] + wxz * wgp[2],
-        -wxy * wgp[0] + wyz * wgp[2],
-        -wxz * wgp[0] - wyz * wgp[1],
-    };
-    de_dm_out[0] = (gp[0] + wgp[0] + 0.5 * w2gp[0]) - g0[0];
-    de_dm_out[1] = (gp[1] + wgp[1] + 0.5 * w2gp[1]) - g0[1];
-    de_dm_out[2] = (gp[2] + wgp[2] + 0.5 * w2gp[2]) - g0[2];
+    /* 2. Cubic K_c1 exact O(omega^2) expansion */
+    if (mat.has_cubic && mat.kc1 != 0.0) {
+        const double kc = mat.kc1;
+        /* Columns of R are mat.c1, mat.c2, mat.c3 (matching `cubic_rot` in staggered_grid.rs!) */
+        const double r[3][3] = {
+            {mat.c1[0], mat.c2[0], mat.c3[0]},
+            {mat.c1[1], mat.c2[1], mat.c3[1]},
+            {mat.c1[2], mat.c2[2], mat.c3[2]},
+        };
+        const double mc[3] = {
+            r[0][0] * m_lab[0] + r[1][0] * m_lab[1] + r[2][0] * m_lab[2],
+            r[0][1] * m_lab[0] + r[1][1] * m_lab[1] + r[2][1] * m_lab[2],
+            r[0][2] * m_lab[0] + r[1][2] * m_lab[1] + r[2][2] * m_lab[2],
+        };
+        const double w_mat[3][3] = {
+            {0.0, wxy, wxz},
+            {-wxy, 0.0, wyz},
+            {-wxz, -wyz, 0.0},
+        };
+        double wr[3][3]{}, wc[3][3]{};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                wr[i][j] = w_mat[i][0] * r[0][j] + w_mat[i][1] * r[1][j] + w_mat[i][2] * r[2][j];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                wc[i][j] = r[0][i] * wr[0][j] + r[1][i] * wr[1][j] + r[2][i] * wr[2][j];
+
+        const double wc_yz = 0.5 * (wc[1][2] - wc[2][1]);
+        const double wc_xz = 0.5 * (wc[0][2] - wc[2][0]);
+        const double wc_xy = 0.5 * (wc[0][1] - wc[1][0]);
+        auto mul_wc = [&](const double v[3], double out[3]) {
+            out[0] =  wc_xy * v[1] + wc_xz * v[2];
+            out[1] = -wc_xy * v[0] + wc_yz * v[2];
+            out[2] = -wc_xz * v[0] - wc_yz * v[1];
+        };
+
+        const double m1 = mc[0], m2 = mc[1], m3 = mc[2];
+        const double g[3] = {
+            2.0 * kc * m1 * (m2 * m2 + m3 * m3),
+            2.0 * kc * m2 * (m1 * m1 + m3 * m3),
+            2.0 * kc * m3 * (m1 * m1 + m2 * m2),
+        };
+        const double h[3][3] = {
+            {2.0 * kc * (m2 * m2 + m3 * m3), 4.0 * kc * m1 * m2, 4.0 * kc * m1 * m3},
+            {4.0 * kc * m1 * m2, 2.0 * kc * (m1 * m1 + m3 * m3), 4.0 * kc * m2 * m3},
+            {4.0 * kc * m1 * m3, 4.0 * kc * m2 * m3, 2.0 * kc * (m1 * m1 + m2 * m2)},
+        };
+        double a_vec[3]{}, b_vec[3]{}, wg[3]{}, w2g[3]{}, ha[3]{}, hb[3]{}, wha[3]{};
+        mul_wc(mc, a_vec);
+        mul_wc(a_vec, b_vec);
+        for (int i = 0; i < 3; ++i) {
+            ha[i] = h[i][0] * a_vec[0] + h[i][1] * a_vec[1] + h[i][2] * a_vec[2];
+            hb[i] = h[i][0] * b_vec[0] + h[i][1] * b_vec[1] + h[i][2] * b_vec[2];
+        }
+        mul_wc(g, wg);
+        mul_wc(wg, w2g);
+        mul_wc(ha, wha);
+
+        e_rot_out += -(g[0] * a_vec[0] + g[1] * a_vec[1] + g[2] * a_vec[2])
+                     + 0.5 * (g[0] * b_vec[0] + g[1] * b_vec[1] + g[2] * b_vec[2])
+                     + 0.5 * (a_vec[0] * ha[0] + a_vec[1] * ha[1] + a_vec[2] * ha[2]);
+
+        double de_dmc[3]{};
+        for (int k = 0; k < 3; ++k) {
+            double sum_a2_other = 0.0, sum_ma_other = 0.0;
+            for (int i = 0; i < 3; ++i) {
+                if (i != k) {
+                    sum_a2_other += a_vec[i] * a_vec[i];
+                    sum_ma_other += mc[i] * a_vec[i];
+                }
+            }
+            const double d_quad_h = 2.0 * kc * (mc[k] * sum_a2_other + 2.0 * a_vec[k] * sum_ma_other);
+            de_dmc[k] = -ha[k] + wg[k] + 0.5 * hb[k] + 0.5 * w2g[k] - wha[k] + d_quad_h;
+        }
+        for (int i = 0; i < 3; ++i) {
+            de_dm_out[i] += r[i][0] * de_dmc[0] + r[i][1] * de_dmc[1] + r[i][2] * de_dmc[2];
+        }
+
+        const double p[3] = {
+            -g[0] + ha[0] - 0.5 * wg[0],
+            -g[1] + ha[1] - 0.5 * wg[1],
+            -g[2] + ha[2] - 0.5 * wg[2],
+        };
+        double sc_mat[3][3]{};
+        static constexpr int kPairs[3][2] = {{1, 2}, {0, 2}, {0, 1}};
+        for (int idx = 0; idx < 3; ++idx) {
+            const int a = kPairs[idx][0];
+            const int b = kPairs[idx][1];
+            const double val = 0.5 * (p[a] * mc[b] - p[b] * mc[a] + 0.5 * (g[a] * a_vec[b] - g[b] * a_vec[a]));
+            sc_mat[a][b] = val;
+            sc_mat[b][a] = -val;
+        }
+        double sr[3][3]{}, s_lab[3][3]{};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                sr[i][j] = sc_mat[i][0] * r[j][0] + sc_mat[i][1] * r[j][1] + sc_mat[i][2] * r[j][2];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                s_lab[i][j] = r[i][0] * sr[0][j] + r[i][1] * sr[1][j] + r[i][2] * sr[2][j];
+        sig_rot_out[0] += 0.5 * (s_lab[1][2] - s_lab[2][1]);
+        sig_rot_out[1] += 0.5 * (s_lab[0][2] - s_lab[2][0]);
+        sig_rot_out[2] += 0.5 * (s_lab[0][1] - s_lab[1][0]);
+    }
 }
 
 inline double bdf_step_scalar_cpu(

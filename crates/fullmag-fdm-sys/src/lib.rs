@@ -2846,6 +2846,20 @@ extern "C" {
         out_json: *mut c_char,
         out_cap: u64,
     ) -> i32;
+    pub fn fullmag_fdm_cpu_hpc_advance_hermite_stages_v1(
+        handle: *mut fullmag_fdm_cpu_hpc_backend,
+        t_start_s: f64,
+        h_step_s: f64,
+        stage_nodes: *const f64,
+        stage_node_count: u32,
+        m0_aos: *const f64,
+        h_dm0_aos: *const f64,
+        m1_aos: *const f64,
+        h_dm1_aos: *const f64,
+        atol_u: f64,
+        rtol_u: f64,
+        out_eta_u: *mut f64,
+    ) -> i32;
 }
 
 #[cfg(test)]

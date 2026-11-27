@@ -1,6 +1,6 @@
 //! Runtime selection helpers for user/env policy, registry lookup, and device hints.
 
-use fullmag_ir::{ExecutionDevice, FdmPlanIR, FemPlanIR, ProblemIR};
+use fullmag_ir::{ExecutionDevice, FdmPlanIR, FemPlanIR, MechanicsIR, ProblemIR};
 use serde_json::Value;
 
 use crate::fdm::gpu::cuda::native as native_fdm;
@@ -82,7 +82,11 @@ pub(crate) fn explicit_fdm_cpu_native_hpc_requested(problem: &ProblemIR) -> bool
         return true;
     }
     let mpi_batch = env_flag_enabled(std::env::var("FULLMAG_MPI_BATCH").ok().as_deref());
-    mpi_batch && runtime_fdm_policy(problem) != "cuda"
+    let has_bidirectional_mechanics = matches!(
+        problem.study.mechanics(),
+        Some(MechanicsIR::QuasistaticElasticity { .. } | MechanicsIR::Elastodynamics { .. })
+    );
+    mpi_batch && has_bidirectional_mechanics && runtime_fdm_policy(problem) != "cuda"
 }
 
 pub(crate) fn requested_registry_device_for_fdm(problem: &ProblemIR) -> String {

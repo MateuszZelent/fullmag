@@ -37,6 +37,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -236,6 +237,115 @@ SymSparseBuilder assemble_base_stiffness_cpu(const CpuHpcWorkspace &ws) {
 
 } // namespace
 
+namespace {
+
+std::mutex g_ooc_env_mutex;
+
+struct ScopedOocEnvGuard {
+    bool active = false;
+    std::unique_lock<std::mutex> lock;
+    bool had_cfg = false, had_path = false, had_keep = false;
+    std::string prev_cfg, prev_path, prev_keep;
+
+    ScopedOocEnvGuard(bool enable, const std::string &cfg_path, const std::string &data_prefix)
+        : active(enable && !cfg_path.empty())
+    {
+        if (!active) return;
+        lock = std::unique_lock<std::mutex>(g_ooc_env_mutex);
+#if defined(__linux__)
+        if (const char *v = std::getenv("MKL_PARDISO_OOC_CFG_FILE")) { had_cfg = true; prev_cfg = v; }
+        if (const char *v = std::getenv("MKL_PARDISO_OOC_PATH")) { had_path = true; prev_path = v; }
+        if (const char *v = std::getenv("MKL_PARDISO_OOC_KEEP_FILE")) { had_keep = true; prev_keep = v; }
+        ::setenv("MKL_PARDISO_OOC_CFG_FILE", cfg_path.c_str(), 1);
+        ::setenv("MKL_PARDISO_OOC_PATH", data_prefix.c_str(), 1);
+        ::setenv("MKL_PARDISO_OOC_KEEP_FILE", "0", 1);
+#else
+        (void)data_prefix;
+#endif
+    }
+
+    ~ScopedOocEnvGuard() {
+        if (!active) return;
+#if defined(__linux__)
+        if (had_cfg) ::setenv("MKL_PARDISO_OOC_CFG_FILE", prev_cfg.c_str(), 1);
+        else ::unsetenv("MKL_PARDISO_OOC_CFG_FILE");
+        if (had_path) ::setenv("MKL_PARDISO_OOC_PATH", prev_path.c_str(), 1);
+        else ::unsetenv("MKL_PARDISO_OOC_PATH");
+        if (had_keep) ::setenv("MKL_PARDISO_OOC_KEEP_FILE", prev_keep.c_str(), 1);
+        else ::unsetenv("MKL_PARDISO_OOC_KEEP_FILE");
+#endif
+    }
+
+    ScopedOocEnvGuard(const ScopedOocEnvGuard &) = delete;
+    ScopedOocEnvGuard &operator=(const ScopedOocEnvGuard &) = delete;
+};
+
+/* Exact symmetric Jacobi eigensolver for small N x N Rayleigh matrix G_{ab} = b_a^T (K_FDM + K_rot) b_b */
+void symmetric_jacobi_eigen(
+    std::vector<std::vector<double>> &a,
+    std::vector<double> &eigs,
+    std::vector<std::vector<double>> &vecs)
+{
+    const size_t n = a.size();
+    eigs.assign(n, 0.0);
+    vecs.assign(n, std::vector<double>(n, 0.0));
+    for (size_t i = 0; i < n; ++i) vecs[i][i] = 1.0;
+    for (int sweep = 0; sweep < 64; ++sweep) {
+        double max_off = 0.0;
+        for (size_t p = 0; p < n; ++p) {
+            for (size_t q = p + 1u; q < n; ++q) {
+                const double apq = a[p][q];
+                max_off = std::max(max_off, std::fabs(apq));
+                if (std::fabs(apq) <= 1.0e-18) continue;
+                const double tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+                const double t = (tau >= 0.0)
+                    ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                    : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+                const double c = 1.0 / std::sqrt(1.0 + t * t);
+                const double s = t * c;
+                a[p][p] -= t * apq;
+                a[q][q] += t * apq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+                for (size_t r = 0; r < n; ++r) {
+                    if (r != p && r != q) {
+                        const double arp = a[r][p], arq = a[r][q];
+                        a[r][p] = c * arp - s * arq;
+                        a[p][r] = a[r][p];
+                        a[r][q] = s * arp + c * arq;
+                        a[q][r] = a[r][q];
+                    }
+                }
+                for (size_t r = 0; r < n; ++r) {
+                    const double vrp = vecs[r][p], vrq = vecs[r][q];
+                    vecs[r][p] = c * vrp - s * vrq;
+                    vecs[r][q] = s * vrp + c * vrq;
+                }
+            }
+        }
+        if (max_off <= 1.0e-16) break;
+    }
+    for (size_t i = 0; i < n; ++i) eigs[i] = a[i][i];
+}
+
+void project_out_basis(
+    const std::vector<std::vector<double>> &basis,
+    std::vector<double> &vec)
+{
+    const uint64_t n = static_cast<uint64_t>(vec.size());
+    for (const auto &q : basis) {
+        if (q.size() != vec.size()) continue;
+        const double d = deterministic_tree_dot_f64(q.data(), vec.data(), n);
+        if (d == 0.0) continue;
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (uint64_t i = 0; i < n; ++i) vec[i] -= d * q[i];
+    }
+}
+
+} // namespace
+
 MklPardisoElasticSolver::MklPardisoElasticSolver() {
     std::memset(pt_, 0, sizeof(pt_));
     std::memset(iparm_, 0, sizeof(iparm_));
@@ -245,7 +355,7 @@ MklPardisoElasticSolver::~MklPardisoElasticSolver() {
     release();
 }
 
-bool MklPardisoElasticSolver::configure_ooc_scratch(std::string &err_out) {
+bool MklPardisoElasticSolver::configure_ooc_scratch(int64_t ooc_mode, std::string &err_out) {
     cleanup_ooc_scratch();
     const uint64_t seq = ++g_ooc_dir_seq;
     long pid_val = 0;
@@ -263,7 +373,7 @@ bool MklPardisoElasticSolver::configure_ooc_scratch(std::string &err_out) {
         return false;
     }
 
-    const std::string data_prefix = ooc_temp_dir_ + "/pardiso_ooc_data";
+    ooc_data_prefix_ = ooc_temp_dir_ + "/pardiso_ooc_data";
     ooc_cfg_path_ = ooc_temp_dir_ + "/pardiso_ooc.cfg";
     {
         std::ofstream cfg(ooc_cfg_path_, std::ios::out | std::ios::trunc);
@@ -272,52 +382,56 @@ bool MklPardisoElasticSolver::configure_ooc_scratch(std::string &err_out) {
             cleanup_ooc_scratch();
             return false;
         }
-        cfg << "MKL_PARDISO_OOC_PATH = " << data_prefix << "\n";
-        cfg << "MKL_PARDISO_OOC_MAX_CORE_SIZE = 16\n";
+        cfg << "MKL_PARDISO_OOC_PATH = " << ooc_data_prefix_ << "\n";
+        /* Only cap in-core RAM to 16 MB when iparm[59] == 2 (forced NVMe OOC);
+         * leave Auto OOC (iparm[59] == 1) free to use MKL's default RAM threshold! */
+        if (ooc_mode == 2) {
+            cfg << "MKL_PARDISO_OOC_MAX_CORE_SIZE = 16\n";
+        }
         cfg << "MKL_PARDISO_OOC_MAX_SWAP_SIZE = 0\n";
         cfg << "MKL_PARDISO_OOC_KEEP_FILE = 0\n";
     }
-#if defined(__linux__)
-    ::setenv("MKL_PARDISO_OOC_CFG_FILE", ooc_cfg_path_.c_str(), 1);
-    ::setenv("MKL_PARDISO_OOC_PATH", data_prefix.c_str(), 1);
-    ::setenv("MKL_PARDISO_OOC_KEEP_FILE", "0", 1);
-#endif
     return true;
 }
 
 void MklPardisoElasticSolver::cleanup_ooc_scratch() {
+    std::lock_guard<std::mutex> lock(g_ooc_env_mutex);
     if (!ooc_temp_dir_.empty()) {
         std::error_code ec;
         std::filesystem::remove_all(ooc_temp_dir_, ec);
         ooc_temp_dir_.clear();
         ooc_cfg_path_.clear();
+        ooc_data_prefix_.clear();
     }
 }
 
 void MklPardisoElasticSolver::release() {
 #if defined(FULLMAG_WITH_MKL) && FULLMAG_WITH_MKL
     if (factorized_ && n_ > 0) {
+        ScopedOocEnvGuard env_guard(ooc_mode_ == 1 || ooc_mode_ == 2, ooc_cfg_path_, ooc_data_prefix_);
         long long int maxfct = 1, mnum = 1, mtype = static_cast<long long int>(mtype_);
         long long int phase = -1, n = static_cast<long long int>(n_), nrhs = 1, msglvl = 0, error = 0;
         long long int iparm_mkl[64];
         for (int i = 0; i < 64; ++i) iparm_mkl[i] = static_cast<long long int>(iparm_[i]);
-        std::vector<long long int> ia_mkl(ia_.begin(), ia_.end());
-        std::vector<long long int> ja_mkl(ja_.begin(), ja_.end());
         double ddum = 0.0;
         long long int idum = 0;
         pardiso_64(pt_, &maxfct, &mnum, &mtype, &phase, &n,
                    values_.empty() ? static_cast<void *>(&ddum) : static_cast<void *>(values_.data()),
-                   ia_mkl.data(), ja_mkl.data(), &idum, &nrhs, iparm_mkl, &msglvl,
+                   ia_mkl_.data(), ja_mkl_.data(), &idum, &nrhs, iparm_mkl, &msglvl,
                    &ddum, &ddum, &error);
     }
 #endif
     std::memset(pt_, 0, sizeof(pt_));
     std::memset(iparm_, 0, sizeof(iparm_));
     factorized_ = false;
+    ooc_mode_ = 0;
     n_ = 0;
     ia_.clear();
     ja_.clear();
+    ia_mkl_.clear();
+    ja_mkl_.clear();
     values_.clear();
+    rhs_scratch_.clear();
     pinned_flags_.clear();
     work_rhs_.clear();
     work_sol_.clear();
@@ -367,7 +481,7 @@ bool MklPardisoElasticSolver::factorize_csr(
 #else
     /* Configure OOC scratch directory strictly under /tmp before calling pardiso_64! */
     if (ooc_mode == 1 || ooc_mode == 2) {
-        if (!configure_ooc_scratch(err_out)) return false;
+        if (!configure_ooc_scratch(ooc_mode, err_out)) return false;
     }
 
     n_ = n;
@@ -379,7 +493,10 @@ bool MklPardisoElasticSolver::factorize_csr(
         : CsrStorageKind::UpperTriangleWithDiagonal;
     ia_ = ia;
     ja_ = ja;
+    ia_mkl_.assign(ia_.begin(), ia_.end());
+    ja_mkl_.assign(ja_.begin(), ja_.end());
     values_ = values;
+    rhs_scratch_.assign(static_cast<size_t>(n_) * (is_complex_ ? 2u : 1u), 0.0);
 
     std::memset(pt_, 0, sizeof(pt_));
     std::memset(iparm_, 0, sizeof(iparm_));
@@ -430,8 +547,6 @@ bool MklPardisoElasticSolver::factorize_csr(
 
     long long int iparm_mkl[64];
     for (int i = 0; i < 64; ++i) iparm_mkl[i] = static_cast<long long int>(iparm_[i]);
-    std::vector<long long int> ia_mkl(ia_.begin(), ia_.end());
-    std::vector<long long int> ja_mkl(ja_.begin(), ja_.end());
 
     long long int maxfct = 1, mnum = 1;
     long long int mtype_mkl = static_cast<long long int>(mtype_);
@@ -439,37 +554,44 @@ bool MklPardisoElasticSolver::factorize_csr(
     long long int nrhs = 1, msglvl = 0, error = 0, idum = 0;
     double ddum = 0.0;
 
-    /* Phase 11: Symbolic analysis & METIS reordering */
-    long long int phase = 11;
-    pardiso_64(pt_, &maxfct, &mnum, &mtype_mkl, &phase, &n_mkl,
-               values_.data(), ia_mkl.data(), ja_mkl.data(), &idum, &nrhs,
-               iparm_mkl, &msglvl, &ddum, &ddum, &error);
-    if (error != 0) {
-        err_out = "MklPardisoElasticSolver: pardiso_64 phase 11 (analysis) failed with error=" +
-                  std::to_string(error) + " (mtype=" + std::to_string(mtype_) +
-                  ", ooc=" + std::to_string(ooc_mode_) + ")";
-        factorized_ = true;
-        release();
-        return false;
-    }
+    {
+        ScopedOocEnvGuard env_guard(ooc_mode == 1 || ooc_mode == 2, ooc_cfg_path_, ooc_data_prefix_);
 
-    /* Phase 22: Numerical factorization */
-    phase = 22;
-    pardiso_64(pt_, &maxfct, &mnum, &mtype_mkl, &phase, &n_mkl,
-               values_.data(), ia_mkl.data(), ja_mkl.data(), &idum, &nrhs,
-               iparm_mkl, &msglvl, &ddum, &ddum, &error);
-    if (error != 0) {
-        err_out = "MklPardisoElasticSolver: pardiso_64 phase 22 (factorize) failed with error=" +
-                  std::to_string(error) + " (mtype=" + std::to_string(mtype_) +
-                  ", ooc=" + std::to_string(ooc_mode_) + ")";
-        factorized_ = true;
-        release();
-        return false;
+        /* Phase 11: Symbolic analysis & METIS reordering */
+        long long int phase = 11;
+        pardiso_64(pt_, &maxfct, &mnum, &mtype_mkl, &phase, &n_mkl,
+                   values_.data(), ia_mkl_.data(), ja_mkl_.data(), &idum, &nrhs,
+                   iparm_mkl, &msglvl, &ddum, &ddum, &error);
+        if (error != 0) {
+            err_out = "MklPardisoElasticSolver: pardiso_64 phase 11 (analysis) failed with error=" +
+                      std::to_string(error) + " (mtype=" + std::to_string(mtype_) +
+                      ", ooc=" + std::to_string(ooc_mode_) + ")";
+            factorized_ = true;
+            /* Unlock before release() acquires mutex */
+            goto fail_cleanup;
+        }
+
+        /* Phase 22: Numerical factorization */
+        phase = 22;
+        pardiso_64(pt_, &maxfct, &mnum, &mtype_mkl, &phase, &n_mkl,
+                   values_.data(), ia_mkl_.data(), ja_mkl_.data(), &idum, &nrhs,
+                   iparm_mkl, &msglvl, &ddum, &ddum, &error);
+        if (error != 0) {
+            err_out = "MklPardisoElasticSolver: pardiso_64 phase 22 (factorize) failed with error=" +
+                      std::to_string(error) + " (mtype=" + std::to_string(mtype_) +
+                      ", ooc=" + std::to_string(ooc_mode_) + ")";
+            factorized_ = true;
+            goto fail_cleanup;
+        }
     }
 
     for (int i = 0; i < 64; ++i) iparm_[i] = static_cast<int64_t>(iparm_mkl[i]);
     factorized_ = true;
     return true;
+
+fail_cleanup:
+    release();
+    return false;
 #endif
 }
 
@@ -491,13 +613,12 @@ bool MklPardisoElasticSolver::solve_csr(
     return false;
 #else
     const size_t vec_doubles = static_cast<size_t>(n_) * (is_complex_ ? 2u : 1u);
-    std::vector<double> rhs_copy(rhs, rhs + vec_doubles);
+    if (rhs_scratch_.size() != vec_doubles) rhs_scratch_.resize(vec_doubles);
+    std::memcpy(rhs_scratch_.data(), rhs, vec_doubles * sizeof(double));
     std::memset(sol, 0, vec_doubles * sizeof(double));
 
     long long int iparm_mkl[64];
     for (int i = 0; i < 64; ++i) iparm_mkl[i] = static_cast<long long int>(iparm_[i]);
-    std::vector<long long int> ia_mkl(ia_.begin(), ia_.end());
-    std::vector<long long int> ja_mkl(ja_.begin(), ja_.end());
 
     long long int maxfct = 1, mnum = 1;
     long long int mtype_mkl = static_cast<long long int>(mtype_);
@@ -505,9 +626,12 @@ bool MklPardisoElasticSolver::solve_csr(
     long long int n_mkl = static_cast<long long int>(n_);
     long long int nrhs = 1, msglvl = 0, error = 0, idum = 0;
 
-    pardiso_64(pt_, &maxfct, &mnum, &mtype_mkl, &phase, &n_mkl,
-               values_.data(), ia_mkl.data(), ja_mkl.data(), &idum, &nrhs,
-               iparm_mkl, &msglvl, rhs_copy.data(), sol, &error);
+    {
+        ScopedOocEnvGuard env_guard(ooc_mode_ == 1 || ooc_mode_ == 2, ooc_cfg_path_, ooc_data_prefix_);
+        pardiso_64(pt_, &maxfct, &mnum, &mtype_mkl, &phase, &n_mkl,
+                   values_.data(), ia_mkl_.data(), ja_mkl_.data(), &idum, &nrhs,
+                   iparm_mkl, &msglvl, rhs_scratch_.data(), sol, &error);
+    }
     if (error != 0) {
         err_out = "MklPardisoElasticSolver: pardiso_64 phase 33 (solve) failed with error=" +
                   std::to_string(error);
@@ -614,20 +738,122 @@ bool MklPardisoElasticSolver::solve_elastic(
         if (!init_elastic(ws, ws.mkl_ooc_mode, err_out)) return false;
     }
 
-    /* 1. Assemble exact quasistatic RHS & project orthogonal to RBM nullspace */
+    /* 1. Assemble exact quasistatic RHS (including symmetric + rotational MEL & static loads) */
     std::vector<double> rhs;
-    cpu_hpc_assemble_quasistatic_rhs(ws, m_mech, time_s, rhs);
-    cpu_hpc_rbm_project(ws, rhs);
+    if (!cpu_hpc_assemble_quasistatic_rhs(ws, m_mech, time_s, rhs)) {
+        err_out = ws.last_error.empty()
+            ? "MklPardisoElasticSolver::solve_elastic: boundary ghost closure failed during RHS assembly"
+            : ws.last_error;
+        return false;
+    }
+
+    const double raw_rhs_norm = std::sqrt(std::max(deterministic_tree_dot_f64(rhs.data(), rhs.data(), ws.n_dof), 0.0));
+    if (raw_rhs_norm <= 1.0e-300) {
+        std::vector<double> zero_u(ws.n_dof, 0.0);
+        cpu_hpc_scatter_dof_to_u(ws, zero_u);
+        ws.last_residual_norm = 0.0;
+        if (!cpu_hpc_eval_h_mel_and_energies(ws, m_mech, time_s, nullptr, true)) {
+            err_out = ws.last_error.empty() ? "MklPardisoElasticSolver::solve_elastic: energy eval failed" : ws.last_error;
+            return false;
+        }
+        return true;
+    }
+
+    /* 2. Resolve exact active RBM nullspace of K_stat = K_FDM + K_rot(m) & check rotational stability */
+    const std::vector<std::vector<double>> *active_rbm_ptr = &ws.rbm.basis;
+    std::vector<std::vector<double>> active_rbm_rot;
+    std::vector<std::vector<double>> stiff_rbm;
+    std::vector<double> stiff_eigs;
+
+    if (ws.include_rotation && m_mech != nullptr && !ws.rbm.basis.empty()) {
+        double c_max = 1.0;
+        for (size_t i = 1; i < ws.materials.size(); ++i) {
+            c_max = std::max(c_max, std::max(ws.materials[i].c_voigt[0][0],
+                                             std::max(ws.materials[i].c_voigt[1][1],
+                                                      ws.materials[i].c_voigt[2][2])));
+        }
+        const double h_min = std::max(std::min(ws.dx, std::min(ws.dy, ws.dz)), 1.0e-30);
+        const double k_scale = c_max * ws.vc / (h_min * h_min);
+        const double zero_eig_tol = 1.0e-9 * k_scale;
+        const double neg_eig_tol = -1.0e-7 * k_scale;
+
+        const size_t m_dim = ws.rbm.basis.size();
+        std::vector<std::vector<double>> g_mat(m_dim, std::vector<double>(m_dim, 0.0));
+        std::vector<double> kb(ws.n_dof, 0.0);
+        for (size_t b = 0; b < m_dim; ++b) {
+            if (!cpu_hpc_apply_stiffness_matvec(ws, ws.rbm.basis[b], kb, m_mech, 0.0)) {
+                err_out = ws.last_error.empty()
+                    ? "MklPardisoElasticSolver::solve_elastic: stiffness matvec failed during RBM stability check"
+                    : ws.last_error;
+                return false;
+            }
+            for (size_t a = 0; a <= b; ++a) {
+                const double val = deterministic_tree_dot_f64(ws.rbm.basis[a].data(), kb.data(), ws.n_dof);
+                g_mat[a][b] = val;
+                g_mat[b][a] = val;
+            }
+        }
+        std::vector<double> eigs;
+        std::vector<std::vector<double>> evecs;
+        symmetric_jacobi_eigen(g_mat, eigs, evecs);
+        for (size_t k = 0; k < m_dim; ++k) {
+            if (eigs[k] < neg_eig_tol) {
+                std::ostringstream oss;
+                oss << "quasistatic rotational instability: K_FDM + K_rot(m) has negative rigid-body eigenvalue "
+                    << eigs[k] << " (scale " << k_scale
+                    << "); constrain rotations with a Dirichlet BC or switch to elastodynamics";
+                err_out = oss.str();
+                return false;
+            }
+            std::vector<double> mode(ws.n_dof, 0.0);
+            for (size_t a = 0; a < m_dim; ++a) {
+                const double w = evecs[a][k];
+                if (w == 0.0) continue;
+                for (uint32_t d = 0; d < ws.n_dof; ++d) mode[d] += w * ws.rbm.basis[a][d];
+            }
+            const double nrm = std::sqrt(std::max(deterministic_tree_dot_f64(mode.data(), mode.data(), ws.n_dof), 0.0));
+            if (nrm <= 1.0e-14) continue;
+            const double inv = 1.0 / nrm;
+            for (double &v : mode) v *= inv;
+            if (std::fabs(eigs[k]) <= zero_eig_tol) {
+                active_rbm_rot.push_back(std::move(mode));
+            } else {
+                stiff_rbm.push_back(std::move(mode));
+                stiff_eigs.push_back(eigs[k]);
+            }
+        }
+        active_rbm_ptr = &active_rbm_rot;
+    }
+
+    /* 3. Strict Fredholm compatibility check BEFORE projecting out RBM modes! (`03` §3.3.C, `quasistatic.rs:626`) */
+    const double fredholm_tol = 1.0e-6 * raw_rhs_norm + 1.0e-22;
+    for (size_t k = 0; k < active_rbm_ptr->size(); ++k) {
+        const double proj = deterministic_tree_dot_f64((*active_rbm_ptr)[k].data(), rhs.data(), ws.n_dof);
+        if (std::fabs(proj) > fredholm_tol) {
+            std::ostringstream oss;
+            oss << "quasistatic Fredholm compatibility violation on RBM mode " << k
+                << ": |q^T f| = " << std::fabs(proj) << " > " << fredholm_tol
+                << " (||f|| = " << raw_rhs_norm
+                << "); add mechanical constraints or switch to elastodynamics";
+            err_out = oss.str();
+            return false;
+        }
+    }
+    project_out_basis(*active_rbm_ptr, rhs);
 
     const double rhs_norm = std::sqrt(std::max(deterministic_tree_dot_f64(rhs.data(), rhs.data(), ws.n_dof), 0.0));
     if (rhs_norm <= 1.0e-300) {
         std::vector<double> zero_u(ws.n_dof, 0.0);
         cpu_hpc_scatter_dof_to_u(ws, zero_u);
         ws.last_residual_norm = 0.0;
-        cpu_hpc_eval_h_mel_and_energies(ws, m_mech, time_s, nullptr, true);
+        if (!cpu_hpc_eval_h_mel_and_energies(ws, m_mech, time_s, nullptr, true)) {
+            err_out = ws.last_error.empty() ? "MklPardisoElasticSolver::solve_elastic: energy eval failed" : ws.last_error;
+            return false;
+        }
         return true;
     }
 
+    /* Preconditioner: MKL PARDISO pinned K_base^{-1} + exact coarse-space inverse on K_rot-stiffened RBM modes */
     auto apply_precond = [&](const std::vector<double> &in_vec, std::vector<double> &out_vec) -> bool {
         work_rhs_ = in_vec;
         for (uint32_t d = 0; d < ws.n_dof; ++d) {
@@ -635,60 +861,99 @@ bool MklPardisoElasticSolver::solve_elastic(
         }
         out_vec.assign(ws.n_dof, 0.0);
         if (!solve_csr(work_rhs_.data(), out_vec.data(), err_out)) return false;
-        cpu_hpc_rbm_project(ws, out_vec);
+        for (size_t k = 0; k < stiff_rbm.size(); ++k) {
+            const double proj = deterministic_tree_dot_f64(stiff_rbm[k].data(), in_vec.data(), ws.n_dof);
+            const double coeff = proj / stiff_eigs[k];
+            for (uint32_t d = 0; d < ws.n_dof; ++d) out_vec[d] += coeff * stiff_rbm[k][d];
+        }
+        project_out_basis(*active_rbm_ptr, out_vec);
         return true;
     };
 
-    /* 2. Direct MKL PARDISO solve (exact in 1 shot for all orthotropic/isotropic/cubic systems!) */
+    /* 4. Direct MKL PARDISO solve (exact in 1 shot for all orthotropic/isotropic/cubic systems without K_rot!) */
     std::vector<double> x(ws.n_dof, 0.0);
     if (!apply_precond(rhs, x)) return false;
 
-    /* 3. Verify true residual against exact full operator K_h (incl. rotated DeltaC_anis & ghost closure) */
+    /* 5. Verify true residual against exact full operator (K_FDM + K_rot(m))_elim */
     std::vector<double> kx(ws.n_dof, 0.0);
-    cpu_hpc_apply_stiffness_matvec(ws, x, kx, 0.0);
-    cpu_hpc_rbm_project(ws, kx);
+    if (!cpu_hpc_apply_stiffness_matvec(ws, x, kx, m_mech, 0.0)) {
+        err_out = ws.last_error.empty() ? "MklPardisoElasticSolver: initial residual matvec failed" : ws.last_error;
+        return false;
+    }
+    project_out_basis(*active_rbm_ptr, kx);
 
     std::vector<double> r(ws.n_dof, 0.0);
     for (uint32_t d = 0; d < ws.n_dof; ++d) r[d] = rhs[d] - kx[d];
     double res_norm = std::sqrt(std::max(deterministic_tree_dot_f64(r.data(), r.data(), ws.n_dof), 0.0));
     double rel_res = res_norm / rhs_norm;
 
-    /* 4. MKL-PARDISO-preconditioned projected PCG refinement when rotated anisotropy / ghost coupling differs from K_base */
-    const double target_rtol = std::min(ws.elastic_rtol, 1.0e-13);
+    /* 6. MKL-PARDISO-preconditioned projected PCG refinement for rotated DeltaC_anis / ghost coupling / K_rot(m) */
+    const double requested_rtol = std::max(ws.elastic_rtol, 1.0e-14);
+    const double target_rtol = std::min(requested_rtol, 1.0e-13);
     if (rel_res > target_rtol) {
         std::vector<double> z(ws.n_dof, 0.0), p(ws.n_dof, 0.0), ap(ws.n_dof, 0.0);
         if (!apply_precond(r, z)) return false;
         p = z;
         double rz = deterministic_tree_dot_f64(r.data(), z.data(), ws.n_dof);
-        const uint32_t max_it = std::min<uint32_t>(std::max<uint32_t>(ws.elastic_max_iter, 64u), 512u);
+        const uint32_t max_it = std::min<uint32_t>(std::max<uint32_t>(ws.elastic_max_iter, 256u), 2048u);
         for (uint32_t it = 0; it < max_it; ++it) {
-            cpu_hpc_apply_stiffness_matvec(ws, p, ap, 0.0);
-            cpu_hpc_rbm_project(ws, ap);
+            if (!cpu_hpc_apply_stiffness_matvec(ws, p, ap, m_mech, 0.0)) {
+                err_out = ws.last_error.empty() ? "MklPardisoElasticSolver: PCG matvec failed" : ws.last_error;
+                return false;
+            }
+            project_out_basis(*active_rbm_ptr, ap);
             const double pap = deterministic_tree_dot_f64(p.data(), ap.data(), ws.n_dof);
-            if (!std::isfinite(pap) || pap <= 1.0e-300) break;
+            if (!std::isfinite(pap) || pap <= 1.0e-300) {
+                if (rel_res <= requested_rtol) break;
+                std::ostringstream oss;
+                oss << "MklPardisoElasticSolver: PCG breakdown at iter " << it
+                    << " (p^T K p = " << pap << ", rel_res = " << rel_res
+                    << " > rtol = " << requested_rtol << ")";
+                err_out = oss.str();
+                return false;
+            }
             const double alpha = rz / pap;
             for (uint32_t d = 0; d < ws.n_dof; ++d) {
                 x[d] += alpha * p[d];
                 r[d] -= alpha * ap[d];
             }
-            cpu_hpc_rbm_project(ws, r);
+            project_out_basis(*active_rbm_ptr, r);
             res_norm = std::sqrt(std::max(deterministic_tree_dot_f64(r.data(), r.data(), ws.n_dof), 0.0));
             rel_res = res_norm / rhs_norm;
             if (rel_res <= target_rtol) break;
             if (!apply_precond(r, z)) return false;
             const double rz_new = deterministic_tree_dot_f64(r.data(), z.data(), ws.n_dof);
-            const double beta = (std::fabs(rz) > 1.0e-300) ? (rz_new / rz) : 0.0;
+            if (!std::isfinite(rz_new) || std::fabs(rz) <= 1.0e-300) {
+                if (rel_res <= requested_rtol) break;
+                std::ostringstream oss;
+                oss << "MklPardisoElasticSolver: PCG stagnation at iter " << it
+                    << " (rz = " << rz << ", rel_res = " << rel_res << ")";
+                err_out = oss.str();
+                return false;
+            }
+            const double beta = rz_new / rz;
             for (uint32_t d = 0; d < ws.n_dof; ++d) p[d] = z[d] + beta * p[d];
             rz = rz_new;
         }
-        cpu_hpc_rbm_project(ws, x);
+        project_out_basis(*active_rbm_ptr, x);
+    }
+
+    if (!std::isfinite(rel_res) || rel_res > requested_rtol) {
+        std::ostringstream oss;
+        oss << "MklPardisoElasticSolver: quasistatic PCG failed to converge: rel_res="
+            << rel_res << " > elastic_rtol=" << requested_rtol;
+        err_out = oss.str();
+        return false;
     }
 
     cpu_hpc_scatter_dof_to_u(ws, x);
     ws.last_residual_norm = rel_res;
     out_rel_residual = rel_res;
     ws.forces_valid = false;
-    cpu_hpc_eval_h_mel_and_energies(ws, m_mech, time_s, nullptr, true);
+    if (!cpu_hpc_eval_h_mel_and_energies(ws, m_mech, time_s, nullptr, true)) {
+        err_out = ws.last_error.empty() ? "MklPardisoElasticSolver::solve_elastic: energy eval failed" : ws.last_error;
+        return false;
+    }
     return true;
 }
 

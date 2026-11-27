@@ -72,15 +72,30 @@ void numa_first_touch_zero_3d(
     if (buf.ptr == nullptr || buf.alloc_count == 0) return;
     const uint64_t plane_stride = static_cast<uint64_t>(pitch_y) * pitch_x;
     const uint64_t grid_elems = static_cast<uint64_t>(nz_alloc) * plane_stride;
+    const uint32_t nbz = (nz_alloc + kBrickZ - 1u) / kBrickZ;
+    const uint32_t nby = (pitch_y + kBrickY - 1u) / kBrickY;
 
+    /* NUMA First-Touch collapsed over (bz, by) 64x8x8 brick tiles matching solver kernels (`03` §5.1)! */
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for collapse(2) schedule(static)
 #endif
-    for (uint32_t iz = 0; iz < nz_alloc; ++iz) {
-        const uint64_t z_off = static_cast<uint64_t>(iz) * plane_stride;
-        if (z_off < buf.alloc_count) {
-            const uint64_t len = std::min<uint64_t>(plane_stride, buf.alloc_count - z_off);
-            std::memset(buf.ptr + z_off, 0, static_cast<size_t>(len) * sizeof(double));
+    for (uint32_t bz = 0; bz < nbz; ++bz) {
+        for (uint32_t by = 0; by < nby; ++by) {
+            const uint32_t iz0 = bz * kBrickZ;
+            const uint32_t iz1 = std::min(iz0 + kBrickZ, nz_alloc);
+            const uint32_t iy0 = by * kBrickY;
+            const uint32_t iy1 = std::min(iy0 + kBrickY, pitch_y);
+            for (uint32_t iz = iz0; iz < iz1; ++iz) {
+                for (uint32_t iy = iy0; iy < iy1; ++iy) {
+                    const uint64_t row_off =
+                        static_cast<uint64_t>(iz) * plane_stride +
+                        static_cast<uint64_t>(iy) * pitch_x;
+                    if (row_off < buf.alloc_count) {
+                        const uint64_t len = std::min<uint64_t>(pitch_x, buf.alloc_count - row_off);
+                        std::memset(buf.ptr + row_off, 0, static_cast<size_t>(len) * sizeof(double));
+                    }
+                }
+            }
         }
     }
     if (grid_elems < buf.alloc_count) {
@@ -857,7 +872,7 @@ void compute_edge_kinematics_cpu(
 }
 
 void compute_cell_strains_and_rotations_cpu(
-    const CpuHpcWorkspace &ws,
+    CpuHpcWorkspace &ws,
     const double *ux, const double *uy, const double *uz,
     const double *edge_eps_yz, const double *edge_eps_xz, const double *edge_eps_xy,
     const double *edge_omg_yz, const double *edge_omg_xz, const double *edge_omg_xy,
@@ -865,15 +880,22 @@ void compute_cell_strains_and_rotations_cpu(
     double *out_cell_omega)
 {
     const uint64_t nc = ws.n_cells;
-    std::vector<double> exx(nc, 0.0), eyy(nc, 0.0), ezz(nc, 0.0);
+    if (ws.scratch_exx.size() != nc) {
+        ws.scratch_exx.assign(nc, 0.0);
+        ws.scratch_eyy.assign(nc, 0.0);
+        ws.scratch_ezz.assign(nc, 0.0);
+    }
+    double *exx = ws.scratch_exx.data();
+    double *eyy = ws.scratch_eyy.data();
+    double *ezz = ws.scratch_ezz.data();
     if (cpu_supports_avx512()) {
         compute_normal_strains_brick_avx512(
             ws.dims, ws.material_id_mask.data(), ux, uy, uz,
-            ws.plane_stress_2d, exx.data(), eyy.data(), ezz.data());
+            ws.plane_stress_2d, exx, eyy, ezz);
     } else {
         compute_normal_strains_brick_portable(
             ws.dims, ws.material_id_mask.data(), ux, uy, uz,
-            ws.plane_stress_2d, exx.data(), eyy.data(), ezz.data());
+            ws.plane_stress_2d, exx, eyy, ezz);
     }
 
     const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
@@ -1359,29 +1381,51 @@ bool solve_boundary_ghost_closure_cpu(
         return true;
     }
 
-    /* Coupled surface ghost system K_gg * gamma = r_g: Variant A (damped Jacobi) -> Variant B (exact PCG) */
-    std::vector<double> zero_x(ws.u.x.alloc_count, 0.0);
-    std::vector<double> zero_y(ws.u.y.alloc_count, 0.0);
-    std::vector<double> zero_z(ws.u.z.alloc_count, 0.0);
-    std::vector<double> g_edot(ng, 0.0);
-
-    std::vector<double> e_eps[3], e_omg[3], e_edot[3];
-    for (int f = 0; f < 3; ++f) {
-        e_eps[f].resize(ws.n_edges[f], 0.0);
-        if (has_rot_on_ghost) e_omg[f].resize(ws.n_edges[f], 0.0);
-        if (use_bdf_visc) e_edot[f].resize(ws.n_edges[f], 0.0);
+    /* Coupled surface ghost system K_gg * gamma = r_g: Variant A (damped Jacobi) -> Variant B (exact PCG)
+     * Uses strictly pre-allocated workspace scratch buffers (zero hot-loop heap allocations!). */
+    if (ws.scratch_zero_x.alloc_count < ws.u.x.alloc_count) {
+        ws.scratch_zero_x.allocate_uninitialized(ws.u.x.count);
+        numa_first_touch_zero_1d(ws.scratch_zero_x);
     }
-    std::vector<double> c_eps(6u * ws.n_cells, 0.0);
-    std::vector<double> c_edot(use_bdf_visc ? (6u * ws.n_cells) : 0u, 0.0);
-    std::vector<double> c_omg(has_rot_on_ghost ? (3u * ws.n_cells) : 0u, 0.0);
-    std::vector<double> c_anis(3u * ws.n_cells, 0.0);
-    std::vector<double> c_rot(has_rot_on_ghost ? (3u * ws.n_cells) : 0u, 0.0);
+    if (ws.scratch_zero_y.alloc_count < ws.u.y.alloc_count) {
+        ws.scratch_zero_y.allocate_uninitialized(ws.u.y.count);
+        numa_first_touch_zero_1d(ws.scratch_zero_y);
+    }
+    if (ws.scratch_zero_z.alloc_count < ws.u.z.alloc_count) {
+        ws.scratch_zero_z.allocate_uninitialized(ws.u.z.count);
+        numa_first_touch_zero_1d(ws.scratch_zero_z);
+    }
+    if (ws.ghost_g_edot.size() != ng) ws.ghost_g_edot.assign(ng, 0.0);
+    for (int f = 0; f < 3; ++f) {
+        if (ws.ghost_e_eps[f].size() != ws.n_edges[f]) ws.ghost_e_eps[f].assign(ws.n_edges[f], 0.0);
+        if (has_rot_on_ghost && ws.ghost_e_omg[f].size() != ws.n_edges[f]) ws.ghost_e_omg[f].assign(ws.n_edges[f], 0.0);
+        if (use_bdf_visc && ws.ghost_e_edot[f].size() != ws.n_edges[f]) ws.ghost_e_edot[f].assign(ws.n_edges[f], 0.0);
+    }
+    if (ws.ghost_c_eps.size() != 6u * ws.n_cells) ws.ghost_c_eps.assign(6u * ws.n_cells, 0.0);
+    if (use_bdf_visc && ws.ghost_c_edot.size() != 6u * ws.n_cells) ws.ghost_c_edot.assign(6u * ws.n_cells, 0.0);
+    if (has_rot_on_ghost && ws.ghost_c_omg.size() != 3u * ws.n_cells) ws.ghost_c_omg.assign(3u * ws.n_cells, 0.0);
+    if (ws.ghost_c_anis.size() != 3u * ws.n_cells) ws.ghost_c_anis.assign(3u * ws.n_cells, 0.0);
+    if (has_rot_on_ghost && ws.ghost_c_rot.size() != 3u * ws.n_cells) ws.ghost_c_rot.assign(3u * ws.n_cells, 0.0);
+
+    const double *zero_x = ws.scratch_zero_x.data();
+    const double *zero_y = ws.scratch_zero_y.data();
+    const double *zero_z = ws.scratch_zero_z.data();
+    auto &g_edot = ws.ghost_g_edot;
+    auto *e_eps = ws.ghost_e_eps;
+    auto *e_omg = ws.ghost_e_omg;
+    auto *e_edot = ws.ghost_e_edot;
+    auto &c_eps = ws.ghost_c_eps;
+    auto &c_edot = ws.ghost_c_edot;
+    auto &c_omg = ws.ghost_c_omg;
+    auto &c_anis = ws.ghost_c_anis;
+    auto &c_rot = ws.ghost_c_rot;
 
     auto eval_grad = [&](const std::vector<double> &gamma_in,
                          const double *ux_in, const double *uy_in, const double *uz_in,
                          bool include_rhs,
                          std::vector<double> &grad_out) {
-        grad_out.assign(ng, 0.0);
+        if (grad_out.size() != ng) grad_out.resize(ng);
+        std::fill(grad_out.begin(), grad_out.end(), 0.0);
         const bool hom_dir = homogeneous_dirichlet || !include_rhs;
         double *ep_ptrs[3] = {e_eps[0].data(), e_eps[1].data(), e_eps[2].data()};
         double *om_ptrs[3] = {
@@ -1417,9 +1461,9 @@ bool solve_boundary_ghost_closure_cpu(
                         : ((gamma_in[gi] - en) / dt_step);
                 }
             }
-            const double *vx_eff = (include_rhs && vx != nullptr) ? vx : zero_x.data();
-            const double *vy_eff = (include_rhs && vy != nullptr) ? vy : zero_y.data();
-            const double *vz_eff = (include_rhs && vz != nullptr) ? vz : zero_z.data();
+            const double *vx_eff = (include_rhs && vx != nullptr) ? vx : zero_x;
+            const double *vy_eff = (include_rhs && vy != nullptr) ? vy : zero_y;
+            const double *vz_eff = (include_rhs && vz != nullptr) ? vz : zero_z;
             double *ed_ptrs[3] = {e_edot[0].data(), e_edot[1].data(), e_edot[2].data()};
             compute_edge_kinematics_cpu(ws, vx_eff, vy_eff, vz_eff, g_edot.data(), true, ed_ptrs, nullptr);
             compute_cell_strains_and_rotations_cpu(
@@ -1492,7 +1536,17 @@ bool solve_boundary_ghost_closure_cpu(
         }
     };
 
-    std::vector<double> rhs(ng, 0.0), diag(ng, 1.0), ap(ng, 0.0);
+    if (ws.ghost_rhs.size() != ng) {
+        ws.ghost_rhs.resize(ng); ws.ghost_diag.resize(ng); ws.ghost_ap.resize(ng);
+        ws.ghost_r.resize(ng); ws.ghost_z.resize(ng); ws.ghost_p.resize(ng);
+    }
+    auto &rhs = ws.ghost_rhs;
+    auto &diag = ws.ghost_diag;
+    auto &ap = ws.ghost_ap;
+    auto &r = ws.ghost_r;
+    auto &z = ws.ghost_z;
+    auto &p = ws.ghost_p;
+
     eval_grad(ghost_eps_out, ux, uy, uz, true, rhs);
     const double visc_w = use_linear_visc ? linear_viscous_ratio : bdf_alpha_over_dt;
     for (uint32_t gi = 0; gi < ng; ++gi) {
@@ -1517,7 +1571,7 @@ bool solve_boundary_ghost_closure_cpu(
     /* Variant A: 12 damped Jacobi sweeps on K_gg */
     bool converged = false;
     for (int it = 0; it < 12; ++it) {
-        eval_grad(ghost_eps_out, zero_x.data(), zero_y.data(), zero_z.data(), false, ap);
+        eval_grad(ghost_eps_out, zero_x, zero_y, zero_z, false, ap);
         double r2 = 0.0;
         for (uint32_t gi = 0; gi < ng; ++gi) {
             const double ri = rhs[gi] - ap[gi];
@@ -1528,8 +1582,7 @@ bool solve_boundary_ghost_closure_cpu(
     }
 
     /* True a-posteriori residual check -> Variant B exact SPD Jacobi-PCG fallback */
-    eval_grad(ghost_eps_out, zero_x.data(), zero_y.data(), zero_z.data(), false, ap);
-    std::vector<double> r(ng, 0.0), z(ng, 0.0), p(ng, 0.0);
+    eval_grad(ghost_eps_out, zero_x, zero_y, zero_z, false, ap);
     for (uint32_t gi = 0; gi < ng; ++gi) {
         r[gi] = rhs[gi] - ap[gi];
         z[gi] = r[gi] / diag[gi];
@@ -1542,7 +1595,7 @@ bool solve_boundary_ghost_closure_cpu(
         double rz = deterministic_tree_dot_f64(r.data(), z.data(), ng);
         const uint32_t max_b = std::min<uint32_t>(std::max<uint32_t>(ng + 32u, 64u), 512u);
         for (uint32_t it = 0; it < max_b; ++it) {
-            eval_grad(p, zero_x.data(), zero_y.data(), zero_z.data(), false, ap);
+            eval_grad(p, zero_x, zero_y, zero_z, false, ap);
             const double pap = deterministic_tree_dot_f64(p.data(), ap.data(), ng);
             if (!std::isfinite(pap) || pap <= 1.0e-300) break;
             const double alpha = rz / pap;
@@ -1554,10 +1607,17 @@ bool solve_boundary_ghost_closure_cpu(
             r_norm = std::sqrt(std::max(deterministic_tree_dot_f64(r.data(), r.data(), ng), 0.0));
             if (r_norm <= tol) { converged = true; break; }
             const double rz_new = deterministic_tree_dot_f64(r.data(), z.data(), ng);
-            const double beta = (rz > 1.0e-300) ? (rz_new / rz) : 0.0;
+            const double beta = (std::fabs(rz) > 1.0e-300) ? (rz_new / rz) : 0.0;
             for (uint32_t gi = 0; gi < ng; ++gi) p[gi] = z[gi] + beta * p[gi];
             rz = rz_new;
         }
+    }
+    if (!converged) {
+        std::ostringstream oss;
+        oss << "solve_boundary_ghost_closure_cpu: Variant B PCG failed to converge: rel_res="
+            << (r_norm / std::max(rhs_norm, 1.0e-300)) << " > " << kGhostRtol;
+        ws.last_error = oss.str();
+        return false;
     }
     return true;
 }
@@ -1642,6 +1702,9 @@ void imex_z_solve_cols_portable(
                     sol_compact[f] = y_vec[iz] - fact * z_vec[iz];
                 }
             } else {
+                if (periodic_z && col_len == 2u && std::fabs(wrap) > 1.0e-300) {
+                    off[0] += wrap;
+                }
                 solve_tridiag_col_scalar(col_len, diag.data(), off.data(), rhs_c.data(), cp.data(), dp.data(), y_vec.data());
                 for (uint32_t iz = 0; iz < col_len; ++iz) {
                     const uint64_t f = static_cast<uint64_t>(iz) * plane_stride + col;
@@ -1675,6 +1738,9 @@ void imex_apply_vertical_op_cpu(
                 if (periodic_z && col_len >= 3u) {
                     if (iz == 0u) acc += wrap * in_compact[(static_cast<uint64_t>(col_len - 1u)) * plane_stride + col];
                     else if (iz + 1u == col_len) acc += wrap * in_compact[col];
+                } else if (periodic_z && col_len == 2u) {
+                    if (iz == 0u) acc += wrap * in_compact[plane_stride + col];
+                    else acc += wrap * in_compact[col];
                 }
                 out_compact[f] = acc;
             }
@@ -1682,7 +1748,7 @@ void imex_apply_vertical_op_cpu(
     }
 }
 
-void eval_pure_viscous_force_cpu(
+bool eval_pure_viscous_force_cpu(
     CpuHpcWorkspace &ws,
     const std::vector<double> &vx_comp,
     const std::vector<double> &vy_comp,
@@ -1691,57 +1757,78 @@ void eval_pure_viscous_force_cpu(
     std::vector<double> &out_fy,
     std::vector<double> &out_fz)
 {
-    AlignedPaddedF64Buffer px, py, pz;
-    px.allocate_uninitialized(ws.u.x.count);
-    py.allocate_uninitialized(ws.u.y.count);
-    pz.allocate_uninitialized(ws.u.z.count);
+    /* Reuse pre-allocated scratch buffers (zero hot-loop aligned_alloc/madvise/heap allocations!) */
+    if (ws.scratch_work_x.alloc_count < ws.u.x.alloc_count) {
+        ws.scratch_work_x.allocate_uninitialized(ws.u.x.count);
+    }
+    if (ws.scratch_work_y.alloc_count < ws.u.y.alloc_count) {
+        ws.scratch_work_y.allocate_uninitialized(ws.u.y.count);
+    }
+    if (ws.scratch_work_z.alloc_count < ws.u.z.alloc_count) {
+        ws.scratch_work_z.allocate_uninitialized(ws.u.z.count);
+    }
+    auto &px = ws.scratch_work_x;
+    auto &py = ws.scratch_work_y;
+    auto &pz = ws.scratch_work_z;
     numa_first_touch_zero_1d(px);
     numa_first_touch_zero_1d(py);
     numa_first_touch_zero_1d(pz);
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (uint64_t f = 0; f < ws.n_fx; ++f) px[ws.dims.compact_fx_to_padded(static_cast<int32_t>(f))] = vx_comp[f];
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (uint64_t f = 0; f < ws.n_fy; ++f) py[ws.dims.compact_fy_to_padded(static_cast<int32_t>(f))] = vy_comp[f];
     if (!ws.plane_stress_2d) {
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
         for (uint64_t f = 0; f < ws.n_fz; ++f) pz[ws.dims.compact_fz_to_padded(static_cast<int32_t>(f))] = vz_comp[f];
     }
 
-    std::vector<double> g_visc;
-    solve_boundary_ghost_closure_cpu(
-        ws, px.data(), py.data(), pz.data(),
-        nullptr, nullptr, nullptr, nullptr, 0.0,
-        false, true, true, 0.0, true, false, false, false, g_visc);
+    if (!solve_boundary_ghost_closure_cpu(
+            ws, px.data(), py.data(), pz.data(),
+            nullptr, nullptr, nullptr, nullptr, 0.0,
+            false, true, true, 0.0, true, false, false, false, ws.visc_g)) {
+        return false;
+    }
 
-    std::vector<double> ee[3];
-    for (int fam = 0; fam < 3; ++fam) ee[fam].resize(ws.n_edges[fam], 0.0);
-    double *ep_ptrs[3] = {ee[0].data(), ee[1].data(), ee[2].data()};
-    compute_edge_kinematics_cpu(ws, px.data(), py.data(), pz.data(), g_visc.data(), true, ep_ptrs, nullptr);
+    for (int fam = 0; fam < 3; ++fam) {
+        if (ws.visc_ee[fam].size() != ws.n_edges[fam]) ws.visc_ee[fam].resize(ws.n_edges[fam]);
+        if (ws.visc_esym[fam].size() != ws.n_edges[fam]) ws.visc_esym[fam].resize(ws.n_edges[fam]);
+        if (ws.visc_erot[fam].size() != ws.n_edges[fam]) ws.visc_erot[fam].resize(ws.n_edges[fam]);
+    }
+    if (ws.visc_ce.size() != 6u * ws.n_cells) ws.visc_ce.resize(6u * ws.n_cells);
+    if (ws.visc_csn.size() != 3u * ws.n_cells) ws.visc_csn.resize(3u * ws.n_cells);
+    if (ws.visc_cas.size() != 3u * ws.n_cells) ws.visc_cas.resize(3u * ws.n_cells);
 
-    std::vector<double> ce(6u * ws.n_cells, 0.0), csn(3u * ws.n_cells, 0.0), cas(3u * ws.n_cells, 0.0);
+    double *ep_ptrs[3] = {ws.visc_ee[0].data(), ws.visc_ee[1].data(), ws.visc_ee[2].data()};
+    compute_edge_kinematics_cpu(ws, px.data(), py.data(), pz.data(), ws.visc_g.data(), true, ep_ptrs, nullptr);
+
     compute_cell_strains_and_rotations_cpu(
         ws, px.data(), py.data(), pz.data(),
-        ee[0].data(), ee[1].data(), ee[2].data(),
-        nullptr, nullptr, nullptr, ce.data(), nullptr);
+        ws.visc_ee[0].data(), ws.visc_ee[1].data(), ws.visc_ee[2].data(),
+        nullptr, nullptr, nullptr, ws.visc_ce.data(), nullptr);
     compute_cell_stresses_cpu(
-        ws, nullptr, ce.data(), nullptr, nullptr, nullptr,
-        true, true, true, 0.0, false, csn.data(), cas.data(), nullptr);
+        ws, nullptr, ws.visc_ce.data(), nullptr, nullptr, nullptr,
+        true, true, true, 0.0, false, ws.visc_csn.data(), ws.visc_cas.data(), nullptr);
 
-    std::vector<double> esym[3], erot[3];
-    for (int fam = 0; fam < 3; ++fam) {
-        esym[fam].resize(ws.n_edges[fam], 0.0);
-        erot[fam].resize(ws.n_edges[fam], 0.0);
-    }
-    const double *ee_const[3] = {ee[0].data(), ee[1].data(), ee[2].data()};
-    double *osym[3] = {esym[0].data(), esym[1].data(), esym[2].data()};
-    double *orot[3] = {erot[0].data(), erot[1].data(), erot[2].data()};
-    compute_edge_stresses_cpu(ws, ee_const, ee_const, cas.data(), nullptr, true, true, 0.0, osym, orot);
+    const double *ee_const[3] = {ws.visc_ee[0].data(), ws.visc_ee[1].data(), ws.visc_ee[2].data()};
+    double *osym[3] = {ws.visc_esym[0].data(), ws.visc_esym[1].data(), ws.visc_esym[2].data()};
+    double *orot[3] = {ws.visc_erot[0].data(), ws.visc_erot[1].data(), ws.visc_erot[2].data()};
+    compute_edge_stresses_cpu(ws, ee_const, ee_const, ws.visc_cas.data(), nullptr, true, true, 0.0, osym, orot);
 
-    const double *osym_c[3] = {esym[0].data(), esym[1].data(), esym[2].data()};
-    const double *orot_c[3] = {erot[0].data(), erot[1].data(), erot[2].data()};
-    out_fx.assign(ws.n_fx, 0.0);
-    out_fy.assign(ws.n_fy, 0.0);
-    out_fz.assign(ws.n_fz, 0.0);
+    const double *osym_c[3] = {ws.visc_esym[0].data(), ws.visc_esym[1].data(), ws.visc_esym[2].data()};
+    const double *orot_c[3] = {ws.visc_erot[0].data(), ws.visc_erot[1].data(), ws.visc_erot[2].data()};
+    if (out_fx.size() != ws.n_fx) out_fx.resize(ws.n_fx);
+    if (out_fy.size() != ws.n_fy) out_fy.resize(ws.n_fy);
+    if (out_fz.size() != ws.n_fz) out_fz.resize(ws.n_fz);
     assemble_nodal_forces_deterministic_cpu(
-        ws, csn.data(), osym_c, orot_c, nullptr, false, false,
+        ws, ws.visc_csn.data(), osym_c, orot_c, nullptr, false, false,
         out_fx.data(), out_fy.data(), out_fz.data());
+    return true;
 }
 
 /* ── Face/Edge Coordinate Helpers for RBM Discovery ── */
@@ -1863,6 +1950,8 @@ bool cpu_hpc_workspace_init(
                       ? ext->thermal_seed : desc.thermal_rng_seed;
     ws.cfl_safety = (desc.cfl_safety > 0.0 && desc.cfl_safety <= 1.0) ? desc.cfl_safety : 0.85;
     ws.elastic_rtol = (desc.linear_tol > 0.0) ? desc.linear_tol : 1.0e-12;
+    ws.adaptive_u_atol_m = (desc.adaptive_u_atol_m > 0.0) ? desc.adaptive_u_atol_m : 1.0e-13;
+    ws.adaptive_u_rtol = (desc.adaptive_u_rtol > 0.0) ? desc.adaptive_u_rtol : 1.0e-6;
     ws.elastic_max_iter = (desc.linear_max_iter > 0u) ? desc.linear_max_iter : 2000u;
     ws.dt_mech_s = (ext != nullptr && ext->dt_mech_s > 0.0) ? ext->dt_mech_s : 0.0;
 
@@ -1922,7 +2011,14 @@ bool cpu_hpc_workspace_init(
     ws.dims.inv_dz = ws.inv_dz;
     ws.dims.vc = ws.vc;
 
-    /* Material ID mask (1-based; 0 = air/void) */
+    /* Materials table must be present before validating per-cell material IDs */
+    const uint32_t m_count = desc.material_count;
+    if (m_count == 0u || desc.materials == nullptr) {
+        err_out = "fdm_cpu_native_hpc: missing mechanical material table";
+        return false;
+    }
+
+    /* Material ID mask (1-based; 0 = air/void; strictly bounds-checked <= material_count) */
     ws.material_id_mask.assign(ws.n_cells, 0u);
     ws.has_omega_air = false;
     if (ext != nullptr && ext->material_id_u16 != nullptr) {
@@ -1940,15 +2036,19 @@ bool cpu_hpc_workspace_init(
         }
     }
     for (uint64_t c = 0; c < ws.n_cells; ++c) {
-        if (ws.material_id_mask[c] == 0u) { ws.has_omega_air = true; break; }
+        const uint16_t mid = ws.material_id_mask[c];
+        if (mid == 0u) {
+            ws.has_omega_air = true;
+        } else if (static_cast<uint32_t>(mid) > m_count) {
+            std::ostringstream oss;
+            oss << "fdm_cpu_native_hpc: material_id[" << c << "]=" << mid
+                << " exceeds material_count=" << m_count;
+            err_out = oss.str();
+            return false;
+        }
     }
 
     /* Materials (1-based; index 0 is void/air) */
-    const uint32_t m_count = desc.material_count;
-    if (m_count == 0u || desc.materials == nullptr) {
-        err_out = "fdm_cpu_native_hpc: missing mechanical material table";
-        return false;
-    }
     ws.materials.assign(static_cast<size_t>(m_count) + 1u, CpuElasticMaterial{});
     ws.has_any_kv = false;
     ws.has_any_aniso_coupling = false;
@@ -2136,20 +2236,21 @@ bool cpu_hpc_workspace_init(
         }
 
         if (spec.kind == FULLMAG_FDM_MECH_BC_ADE_CFS_PML) {
-            ws.pml.enabled = true;
             for (int f = 0; f < 6; ++f) {
                 if (!spec.faces[f]) continue;
                 const int ax = f / 2;
+                if (ws.periodic[ax]) continue;
+                ws.pml.enabled = true;
                 const double h_ax = (ax == 0) ? ws.dx : ((ax == 1) ? ws.dy : ws.dz);
                 const double width = (ext && ext->bc_pml_width_m && ext->bc_pml_width_m[i] > 0.0)
                                      ? ext->bc_pml_width_m[i]
                                      : (std::max(b.absorber_cells, 1u) * h_ax);
-                const double r0 = (b.target_reflection > 0.0 && b.target_reflection < 1.0)
-                                  ? b.target_reflection : 1.0e-6;
+                const double r0 = (b.target_reflection > 0.0)
+                                  ? std::min(std::max(b.target_reflection, 1.0e-12), 0.5) : 1.0e-6;
                 const double p_ord = 3.0;
                 const double d_max = -(p_ord + 1.0) * std::max(max_v_global, 1.0) * std::log(r0) /
-                                     (2.0 * std::max(width, 1.0e-12));
-                const double alpha_max = (b.cfs_f0_hz > 0.0) ? (kPi * b.cfs_f0_hz) : 0.0;
+                                     (2.0 * std::max(width, 1.0e-15));
+                const double alpha_max = (b.cfs_f0_hz > 0.0) ? (2.0 * kPi * b.cfs_f0_hz) : 0.0;
                 auto &pa = ws.pml.axes[ax];
                 if (f % 2 == 0) pa.active_minus = 1u; else pa.active_plus = 1u;
                 pa.width_m = std::max(pa.width_m, width);
@@ -2817,6 +2918,57 @@ bool cpu_hpc_workspace_init(
     ws.m_mech_stage_a.assign(3u * ws.n_cells, 0.0);
     ws.m_mech_stage_b.assign(3u * ws.n_cells, 0.0);
 
+    /* Pre-allocate ALL hot-loop scratch buffers once (zero per-step aligned_alloc / madvise / std::vector!) */
+    if (!ws.scratch_zero_x.allocate_uninitialized(ws.u.x.count) ||
+        !ws.scratch_zero_y.allocate_uninitialized(ws.u.y.count) ||
+        !ws.scratch_zero_z.allocate_uninitialized(ws.u.z.count) ||
+        !ws.scratch_work_x.allocate_uninitialized(ws.u.x.count) ||
+        !ws.scratch_work_y.allocate_uninitialized(ws.u.y.count) ||
+        !ws.scratch_work_z.allocate_uninitialized(ws.u.z.count)) {
+        err_out = "fdm_cpu_native_hpc: scratch 64B-aligned allocation failed";
+        return false;
+    }
+    numa_first_touch_zero_1d(ws.scratch_zero_x);
+    numa_first_touch_zero_1d(ws.scratch_zero_y);
+    numa_first_touch_zero_1d(ws.scratch_zero_z);
+    numa_first_touch_zero_1d(ws.scratch_work_x);
+    numa_first_touch_zero_1d(ws.scratch_work_y);
+    numa_first_touch_zero_1d(ws.scratch_work_z);
+    ws.scratch_exx.assign(ws.n_cells, 0.0);
+    ws.scratch_eyy.assign(ws.n_cells, 0.0);
+    ws.scratch_ezz.assign(ws.n_cells, 0.0);
+    ws.scratch_cell_max_u.assign(ws.n_cells, 0.0);
+    ws.scratch_cell_max_e.assign(ws.n_cells, 0.0);
+    ws.scratch_local_ghost.assign(ws.n_ghost, 0.0);
+    ws.ghost_g_edot.assign(ws.n_ghost, 0.0);
+    ws.ghost_rhs.assign(ws.n_ghost, 0.0);
+    ws.ghost_diag.assign(ws.n_ghost, 0.0);
+    ws.ghost_ap.assign(ws.n_ghost, 0.0);
+    ws.ghost_r.assign(ws.n_ghost, 0.0);
+    ws.ghost_z.assign(ws.n_ghost, 0.0);
+    ws.ghost_p.assign(ws.n_ghost, 0.0);
+    ws.ghost_c_eps.assign(6u * ws.n_cells, 0.0);
+    ws.ghost_c_edot.assign(6u * ws.n_cells, 0.0);
+    ws.ghost_c_omg.assign(3u * ws.n_cells, 0.0);
+    ws.ghost_c_anis.assign(3u * ws.n_cells, 0.0);
+    ws.ghost_c_rot.assign(3u * ws.n_cells, 0.0);
+    ws.visc_g.assign(ws.n_ghost, 0.0);
+    ws.visc_ce.assign(6u * ws.n_cells, 0.0);
+    ws.visc_csn.assign(3u * ws.n_cells, 0.0);
+    ws.visc_cas.assign(3u * ws.n_cells, 0.0);
+    for (int f = 0; f < 3; ++f) {
+        ws.ghost_e_eps[f].assign(ws.n_edges[f], 0.0);
+        ws.ghost_e_omg[f].assign(ws.n_edges[f], 0.0);
+        ws.ghost_e_edot[f].assign(ws.n_edges[f], 0.0);
+        ws.visc_ee[f].assign(ws.n_edges[f], 0.0);
+        ws.visc_esym[f].assign(ws.n_edges[f], 0.0);
+        ws.visc_erot[f].assign(ws.n_edges[f], 0.0);
+    }
+    ws.matvec_fx.assign(ws.n_fx, 0.0);
+    ws.matvec_fy.assign(ws.n_fy, 0.0);
+    ws.matvec_fz.assign(ws.n_fz, 0.0);
+    ws.matvec_g_lin.assign(ws.n_ghost, 0.0);
+
     if (ws.pml.enabled) {
         ws.pml.psi_cell_eps.assign(3u * ws.n_cells, 0.0);
         for (int f = 0; f < 3; ++f) ws.pml.psi_edge_gamma[f].assign(2u * ws.n_edges[f], 0.0);
@@ -2859,10 +3011,20 @@ bool cpu_hpc_workspace_init(
     int mpi_size = 1, mpi_rank = 0;
     MpiCartesianColumnHalo::query_world(mpi_size, mpi_rank);
     ws.mpi_halo = std::make_unique<MpiCartesianColumnHalo>();
-    if (mpi_size > 1) {
-        const int g_halo = (ws.nx >= 8u && ws.ny >= 8u) ? 2 : 1;
-        std::string mpi_err;
-        (void)ws.mpi_halo->init(ws.nx, ws.ny, ws.nz, ws.periodic, g_halo, mpi_err);
+    if (mpi_size > 1 && ws.mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+        if (ws.pml.enabled) {
+            err_out = "UnsupportedCapability(\"fdm_cpu_native_hpc_mpi_pml_unsupported\"): ADE-CFS-PML is not supported in distributed multi-rank MPI mode";
+            return false;
+        }
+        if (ws.mode == FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI) {
+            err_out = "UnsupportedCapability(\"fdm_cpu_native_hpc_mpi_imex_z_unsupported\"): IMEX-z HEVI is not supported in distributed multi-rank MPI mode";
+            return false;
+        }
+        const int g_halo = (ws.nx >= 4u && ws.ny >= 4u) ? 2 : 1;
+        if (!ws.mpi_halo->init(ws.nx, ws.ny, ws.nz, ws.periodic, g_halo, err_out)) {
+            return false;
+        }
+        ws.mpi_halo->build_ghost_exchange_maps(ws);
     }
 
     return true;
@@ -3089,21 +3251,27 @@ void cpu_hpc_gather_u_to_dof(const CpuHpcWorkspace &ws, std::vector<double> &x_d
     }
 }
 
+void cpu_hpc_eval_drives_at_time(CpuHpcWorkspace &ws, double time_s) {
+    eval_drives_at_time_cpu(ws, time_s);
+}
+
 /* Assemble exact quasistatic RHS f_qs = F(u_free=0, u_dir=u_D, m, t) so K_h * u_free = f_qs */
-void cpu_hpc_assemble_quasistatic_rhs(
+bool cpu_hpc_assemble_quasistatic_rhs(
     CpuHpcWorkspace &ws,
     const double *m_mech,
     double time_s,
     std::vector<double> &rhs_dof)
 {
     rhs_dof.assign(ws.n_dof, 0.0);
-    if (ws.n_dof == 0u) return;
+    if (ws.n_dof == 0u) return true;
 
-    /* Evaluate forces with u_free = 0 (keeping Dirichlet faces at u_D!) and v = 0 */
-    AlignedPaddedF64Buffer ux0, uy0, uz0;
-    ux0.allocate_uninitialized(ws.u.x.count);
-    uy0.allocate_uninitialized(ws.u.y.count);
-    uz0.allocate_uninitialized(ws.u.z.count);
+    /* Evaluate forces with u_free = 0 (keeping Dirichlet faces at u_D!) and v = 0 using pre-allocated scratch */
+    auto &ux0 = ws.scratch_work_x;
+    auto &uy0 = ws.scratch_work_y;
+    auto &uz0 = ws.scratch_work_z;
+    if (ux0.alloc_count < ws.u.x.alloc_count) ux0.allocate_uninitialized(ws.u.x.count);
+    if (uy0.alloc_count < ws.u.y.alloc_count) uy0.allocate_uninitialized(ws.u.y.count);
+    if (uz0.alloc_count < ws.u.z.alloc_count) uz0.allocate_uninitialized(ws.u.z.count);
     numa_first_touch_zero_1d(ux0);
     numa_first_touch_zero_1d(uy0);
     numa_first_touch_zero_1d(uz0);
@@ -3125,16 +3293,17 @@ void cpu_hpc_assemble_quasistatic_rhs(
 
     if (ws.drives.has_any) eval_drives_at_time_cpu(ws, time_s);
 
-    std::vector<double> g_qs;
-    solve_boundary_ghost_closure_cpu(
-        ws, ux0.data(), uy0.data(), uz0.data(),
-        nullptr, nullptr, nullptr, m_mech, 0.0,
-        false, false, false, 0.0, false, true,
-        !ws.drives.ghost_entries.empty(), !ws.drives.cell_entries.empty(), g_qs);
+    if (!solve_boundary_ghost_closure_cpu(
+            ws, ux0.data(), uy0.data(), uz0.data(),
+            nullptr, nullptr, nullptr, m_mech, 0.0,
+            false, false, false, 0.0, false, true,
+            !ws.drives.ghost_entries.empty(), !ws.drives.cell_entries.empty(), ws.matvec_g_lin)) {
+        return false;
+    }
 
     double *ep_ptrs[3] = {ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data()};
     double *om_ptrs[3] = {ws.edge_omega[0].data(), ws.edge_omega[1].data(), ws.edge_omega[2].data()};
-    compute_edge_kinematics_cpu(ws, ux0.data(), uy0.data(), uz0.data(), g_qs.data(), false, ep_ptrs, om_ptrs);
+    compute_edge_kinematics_cpu(ws, ux0.data(), uy0.data(), uz0.data(), ws.matvec_g_lin.data(), false, ep_ptrs, om_ptrs);
     compute_cell_strains_and_rotations_cpu(
         ws, ux0.data(), uy0.data(), uz0.data(),
         ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data(),
@@ -3165,23 +3334,28 @@ void cpu_hpc_assemble_quasistatic_rhs(
         const int32_t f = ws.dof_face_idx[d];
         rhs_dof[d] = (ax == 0u) ? ws.fx[f] : ((ax == 1u) ? ws.fy[f] : ws.fz[f]);
     }
+    return true;
 }
 
-/* Exact homogeneous linear stiffness matvec y = (K_h + ratio * C_KV) * x
- * including localized theta_c, PlaneStress2D, and coupled anisotropic ghost elimination! */
-void cpu_hpc_apply_stiffness_matvec(
+/* Exact homogeneous linear stiffness matvec y = (K_h + K_rot(m) + ratio * C_KV) * x
+ * including localized theta_c, PlaneStress2D, O(omega^2) rotational stiffness K_rot(m),
+ * and coupled anisotropic/rotational ghost elimination! */
+bool cpu_hpc_apply_stiffness_matvec(
     CpuHpcWorkspace &ws,
     const std::vector<double> &x_dof,
     std::vector<double> &y_dof,
+    const double *m_mech,
     double linear_viscous_ratio)
 {
     y_dof.assign(ws.n_dof, 0.0);
-    if (ws.n_dof == 0u) return;
+    if (ws.n_dof == 0u) return true;
 
-    AlignedPaddedF64Buffer ux, uy, uz;
-    ux.allocate_uninitialized(ws.u.x.count);
-    uy.allocate_uninitialized(ws.u.y.count);
-    uz.allocate_uninitialized(ws.u.z.count);
+    auto &ux = ws.scratch_work_x;
+    auto &uy = ws.scratch_work_y;
+    auto &uz = ws.scratch_work_z;
+    if (ux.alloc_count < ws.u.x.alloc_count) ux.allocate_uninitialized(ws.u.x.count);
+    if (uy.alloc_count < ws.u.y.alloc_count) uy.allocate_uninitialized(ws.u.y.count);
+    if (uz.alloc_count < ws.u.z.alloc_count) uz.allocate_uninitialized(ws.u.z.count);
     numa_first_touch_zero_1d(ux);
     numa_first_touch_zero_1d(uy);
     numa_first_touch_zero_1d(uz);
@@ -3197,48 +3371,64 @@ void cpu_hpc_apply_stiffness_matvec(
         else uz[ws.dims.compact_fz_to_padded(f)] = x_dof[d];
     }
 
-    std::vector<double> g_lin;
-    solve_boundary_ghost_closure_cpu(
-        ws, ux.data(), uy.data(), uz.data(),
-        nullptr, nullptr, nullptr, nullptr, 0.0,
-        false, false, true, linear_viscous_ratio, true, false, false, false, g_lin);
+    const bool use_rot = ws.include_rotation && (m_mech != nullptr);
+    if (!solve_boundary_ghost_closure_cpu(
+            ws, ux.data(), uy.data(), uz.data(),
+            nullptr, nullptr, nullptr, use_rot ? m_mech : nullptr, 0.0,
+            false, false, true, linear_viscous_ratio, true, false, false, false, ws.matvec_g_lin)) {
+        return false;
+    }
 
     double *ep_ptrs[3] = {ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data()};
-    compute_edge_kinematics_cpu(ws, ux.data(), uy.data(), uz.data(), g_lin.data(), true, ep_ptrs, nullptr);
+    double *om_ptrs[3] = {
+        use_rot ? ws.edge_omega[0].data() : nullptr,
+        use_rot ? ws.edge_omega[1].data() : nullptr,
+        use_rot ? ws.edge_omega[2].data() : nullptr,
+    };
+    compute_edge_kinematics_cpu(ws, ux.data(), uy.data(), uz.data(), ws.matvec_g_lin.data(), true,
+                                ep_ptrs, use_rot ? om_ptrs : nullptr);
     compute_cell_strains_and_rotations_cpu(
         ws, ux.data(), uy.data(), uz.data(),
         ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data(),
-        nullptr, nullptr, nullptr, ws.cell_eps_voigt.data(), nullptr);
+        om_ptrs[0], om_ptrs[1], om_ptrs[2],
+        ws.cell_eps_voigt.data(), use_rot ? ws.cell_omega.data() : nullptr);
     compute_cell_stresses_cpu(
-        ws, ws.cell_eps_voigt.data(), nullptr, nullptr, nullptr, nullptr,
+        ws, ws.cell_eps_voigt.data(), nullptr,
+        use_rot ? ws.cell_omega.data() : nullptr,
+        use_rot ? m_mech : nullptr, nullptr,
         linear_viscous_ratio > 0.0, false, true, linear_viscous_ratio, false,
-        ws.cell_sigma_norm.data(), ws.cell_anis_shear.data(), nullptr);
+        ws.cell_sigma_norm.data(), ws.cell_anis_shear.data(),
+        use_rot ? ws.cell_mel_rot.data() : nullptr);
 
     const double *ep_c[3] = {ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data()};
     double *osym[3] = {ws.edge_sigma_sym[0].data(), ws.edge_sigma_sym[1].data(), ws.edge_sigma_sym[2].data()};
     double *orot[3] = {ws.edge_sigma_rot[0].data(), ws.edge_sigma_rot[1].data(), ws.edge_sigma_rot[2].data()};
-    compute_edge_stresses_cpu(ws, ep_c, nullptr, ws.cell_anis_shear.data(), nullptr,
+    compute_edge_stresses_cpu(ws, ep_c, nullptr, ws.cell_anis_shear.data(),
+                              use_rot ? ws.cell_mel_rot.data() : nullptr,
                               linear_viscous_ratio > 0.0, false, linear_viscous_ratio, osym, orot);
 
     const double *osym_c[3] = {ws.edge_sigma_sym[0].data(), ws.edge_sigma_sym[1].data(), ws.edge_sigma_sym[2].data()};
     const double *orot_c[3] = {ws.edge_sigma_rot[0].data(), ws.edge_sigma_rot[1].data(), ws.edge_sigma_rot[2].data()};
-    std::vector<double> fx_t(ws.n_fx, 0.0), fy_t(ws.n_fy, 0.0), fz_t(ws.n_fz, 0.0);
+    if (ws.matvec_fx.size() != ws.n_fx) ws.matvec_fx.resize(ws.n_fx);
+    if (ws.matvec_fy.size() != ws.n_fy) ws.matvec_fy.resize(ws.n_fy);
+    if (ws.matvec_fz.size() != ws.n_fz) ws.matvec_fz.resize(ws.n_fz);
     assemble_nodal_forces_deterministic_cpu(
         ws, ws.cell_sigma_norm.data(), osym_c, orot_c,
-        nullptr, false, false, fx_t.data(), fy_t.data(), fz_t.data());
+        nullptr, false, false, ws.matvec_fx.data(), ws.matvec_fy.data(), ws.matvec_fz.data());
 
-    /* Force is -K_h * x, so K_h * x = -F */
+    /* Force is -(K_h + K_rot) * x, so (K_h + K_rot) * x = -F */
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
     #pragma omp parallel for schedule(static)
 #endif
     for (uint32_t d = 0; d < ws.n_dof; ++d) {
         const uint8_t ax = ws.dof_axis[d];
         const int32_t f = ws.dof_face_idx[d];
-        y_dof[d] = -((ax == 0u) ? fx_t[f] : ((ax == 1u) ? fy_t[f] : fz_t[f]));
+        y_dof[d] = -((ax == 0u) ? ws.matvec_fx[f] : ((ax == 1u) ? ws.matvec_fy[f] : ws.matvec_fz[f]));
     }
+    return true;
 }
 
-void cpu_hpc_evaluate_forces(
+bool cpu_hpc_evaluate_forces(
     CpuHpcWorkspace &ws,
     const double *m_mech,
     double time_s,
@@ -3252,11 +3442,13 @@ void cpu_hpc_evaluate_forces(
     const bool use_bdf2 = use_bdf_visc && can_use_bdf2_cpu(ws, dt_step);
 
     /* 1. Ghost closure WITHOUT mutating bdf2_hist yet! */
-    solve_boundary_ghost_closure_cpu(
-        ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
-        ws.v.x.data(), ws.v.y.data(), ws.v.z.data(),
-        m_mech, dt_step, use_bdf_visc, false, false, 0.0, false, true,
-        !ws.drives.ghost_entries.empty(), !ws.drives.cell_entries.empty(), ws.ghost_eps);
+    if (!solve_boundary_ghost_closure_cpu(
+            ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
+            ws.v.x.data(), ws.v.y.data(), ws.v.z.data(),
+            m_mech, dt_step, use_bdf_visc, false, false, 0.0, false, true,
+            !ws.drives.ghost_entries.empty(), !ws.drives.cell_entries.empty(), ws.ghost_eps)) {
+        return false;
+    }
 
     /* 2. Edge kinematics */
     double *ep_ptrs[3] = {ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data()};
@@ -3358,9 +3550,11 @@ void cpu_hpc_evaluate_forces(
         }
     }
 
-    /* 6. Velocity kinematics for Kelvin-Voigt (reading PRE-UPDATE bdf2_hist!) */
+    /* 6. Velocity kinematics for Kelvin-Voigt (reading PRE-UPDATE bdf2_hist, zero heap alloc!) */
     if (ws.has_any_kv) {
-        std::vector<double> g_edot(ws.n_ghost, 0.0);
+        if (ws.ghost_g_edot.size() != ws.n_ghost) ws.ghost_g_edot.resize(ws.n_ghost);
+        auto &g_edot = ws.ghost_g_edot;
+        std::fill(g_edot.begin(), g_edot.end(), 0.0);
         if (dt_step > 0.0) {
             for (uint32_t gi = 0; gi < ws.n_ghost; ++gi) {
                 const double en = ws.bdf2_hist[2u * gi + 0u];
@@ -3551,19 +3745,34 @@ void cpu_hpc_evaluate_forces(
 
     if (ws.drives.has_any) apply_drive_face_forces_cpu(ws);
     ws.forces_valid = true;
+    return true;
 }
 
-void cpu_hpc_verlet_substep(
+bool cpu_hpc_verlet_substep(
     CpuHpcWorkspace &ws,
     const double *m_start,
     const double *m_end,
     double t_start,
     double dt_sub)
 {
-    if (dt_sub <= 0.0) return;
+    if (dt_sub <= 0.0) return true;
+
+    /* True distributed OpenMPI 2D column-halo execution when world_size > 1 */
+    if (ws.mpi_halo && ws.mpi_halo->active() && ws.mpi_halo->world_size() > 1) {
+        uint64_t int_cells = 0;
+        std::string mpi_err;
+        if (!ws.mpi_halo->distributed_verlet_substep(
+                ws, m_start, m_end, t_start, dt_sub, int_cells, mpi_err)) {
+            ws.last_error = mpi_err;
+            return false;
+        }
+        return true;
+    }
 
     if (!ws.forces_valid) {
-        cpu_hpc_evaluate_forces(ws, m_start, t_start, dt_sub, false, false);
+        if (!cpu_hpc_evaluate_forces(ws, m_start, t_start, dt_sub, false, false)) {
+            return false;
+        }
     }
 
     const uint64_t off_y = ws.n_fx;
@@ -3611,7 +3820,9 @@ void cpu_hpc_verlet_substep(
     std::swap(ws.v, ws.v_next);
 
     /* 2. Force evaluation at (u^{n+1}, v^{n+1/2}, m_end, t_start + dt_sub) + BDF2 & PML advance */
-    cpu_hpc_evaluate_forces(ws, m_end, t_start + dt_sub, dt_sub, true, true);
+    if (!cpu_hpc_evaluate_forces(ws, m_end, t_start + dt_sub, dt_sub, true, true)) {
+        return false;
+    }
 
     /* 3. Half-kick 2 */
     if (use_avx512) {
@@ -3644,6 +3855,7 @@ void cpu_hpc_verlet_substep(
     }
 
     ws.subcycle_step_id += 1u;
+    return true;
 }
 
 /* ============================================================================
@@ -3685,6 +3897,7 @@ void cpu_hpc_imex_z_init(CpuHpcWorkspace &ws) {
                     if (e.f_p_m >= 0 && e.f_p_p >= 0) {
                         const uint32_t zm = static_cast<uint32_t>(e.f_p_m / (fx_nx * ny));
                         const uint32_t zp = static_cast<uint32_t>(e.f_p_p / (fx_nx * ny));
+                        if (zm == zp) continue; /* periodic_z with nz == 1: self-difference is identically 0! */
                         const bool ok_m = ws.faces_x[e.f_p_m].active && !ws.faces_x[e.f_p_m].is_dirichlet;
                         const bool ok_p = ws.faces_x[e.f_p_p].active && !ws.faces_x[e.f_p_p].is_dirichlet;
                         if (ok_m) { im.kx_d[base + zm] += wk; im.cx_d[base + zm] += wc; }
@@ -3728,6 +3941,7 @@ void cpu_hpc_imex_z_init(CpuHpcWorkspace &ws) {
                     if (e.f_p_m >= 0 && e.f_p_p >= 0) {
                         const uint32_t zm = static_cast<uint32_t>(e.f_p_m / (nx * fy_ny));
                         const uint32_t zp = static_cast<uint32_t>(e.f_p_p / (nx * fy_ny));
+                        if (zm == zp) continue; /* periodic_z with nz == 1: self-difference is identically 0! */
                         const bool ok_m = ws.faces_y[e.f_p_m].active && !ws.faces_y[e.f_p_m].is_dirichlet;
                         const bool ok_p = ws.faces_y[e.f_p_p].active && !ws.faces_y[e.f_p_p].is_dirichlet;
                         if (ok_m) { im.ky_d[base + zm] += wk; im.cy_d[base + zm] += wc; }
@@ -3765,6 +3979,7 @@ void cpu_hpc_imex_z_init(CpuHpcWorkspace &ws) {
                     const double wc = ws.vc * inv_dz2 * m.alpha_kv_z * m.eta_voigt[2][2];
                     const uint32_t z0 = iz;
                     const uint32_t z1 = per_z ? ((iz + 1u) % nz) : (iz + 1u);
+                    if (z0 == z1) continue; /* periodic_z with nz == 1: self-difference is identically 0! */
                     const uint64_t f0 = (static_cast<uint64_t>(z0) * ny + iy) * nx + ix;
                     const uint64_t f1 = (static_cast<uint64_t>(z1) * ny + iy) * nx + ix;
                     const bool ok0 = ws.faces_z[f0].active && !ws.faces_z[f0].is_dirichlet;
@@ -3788,27 +4003,29 @@ void cpu_hpc_imex_z_init(CpuHpcWorkspace &ws) {
     im.v_stage_x.assign(ws.n_fx, 0.0); im.v_stage_y.assign(ws.n_fy, 0.0); im.v_stage_z.assign(ws.n_fz, 0.0);
     im.rhs_x.assign(ws.n_fx, 0.0); im.rhs_y.assign(ws.n_fy, 0.0); im.rhs_z.assign(ws.n_fz, 0.0);
     im.sol_x.assign(ws.n_fx, 0.0); im.sol_y.assign(ws.n_fy, 0.0); im.sol_z.assign(ws.n_fz, 0.0);
+    im.vert_x.assign(ws.n_fx, 0.0); im.vert_y.assign(ws.n_fy, 0.0); im.vert_z.assign(ws.n_fz, 0.0);
     im.has_u_prev = false;
     im.cached_dt = -1.0;
     im.initialized = true;
 }
 
-void cpu_hpc_imex_z_substep(
+bool cpu_hpc_imex_z_substep(
     CpuHpcWorkspace &ws,
     const double *m_start,
-    const double * /*m_end*/,
+    const double *m_end,
     double t_start,
     double dt_sub)
 {
-    if (dt_sub <= 0.0) return;
+    if (dt_sub <= 0.0) return true;
     if (!ws.imex_z.initialized) cpu_hpc_imex_z_init(ws);
     auto &im = ws.imex_z;
 
     /* 1. Pure elastic + magnetoelastic + drive force decoupled from KV */
     const bool saved_kv = ws.has_any_kv;
     ws.has_any_kv = false;
-    cpu_hpc_evaluate_forces(ws, m_start, t_start, dt_sub, false, true);
+    const bool force_ok = cpu_hpc_evaluate_forces(ws, m_start, t_start, dt_sub, false, true);
     ws.has_any_kv = saved_kv;
+    if (!force_ok) return false;
     im.f_el0_x = ws.fx;
     im.f_el0_y = ws.fy;
     im.f_el0_z = ws.fz;
@@ -3869,7 +4086,13 @@ void cpu_hpc_imex_z_substep(
         }
     };
 
-    std::vector<double> vert_x(ws.n_fx, 0.0), vert_y(ws.n_fy, 0.0), vert_z(ws.n_fz, 0.0);
+    if (im.vert_x.size() != ws.n_fx) im.vert_x.assign(ws.n_fx, 0.0);
+    if (im.vert_y.size() != ws.n_fy) im.vert_y.assign(ws.n_fy, 0.0);
+    if (im.vert_z.size() != ws.n_fz) im.vert_z.assign(ws.n_fz, 0.0);
+    auto &vert_x = im.vert_x;
+    auto &vert_y = im.vert_y;
+    auto &vert_z = im.vert_z;
+
     auto apply_vert_all = [&](bool use_visc,
                               const std::vector<double> &ix_, const std::vector<double> &iy_, const std::vector<double> &iz_) {
         imex_apply_vertical_op_cpu(ws.fx_nx, ws.ny, ws.nz,
@@ -3889,18 +4112,35 @@ void cpu_hpc_imex_z_substep(
     const uint64_t off_z = ws.n_fx + ws.n_fy;
 
     if (!can_use_2step) {
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
         for (uint64_t f = 0; f < ws.n_fx; ++f) im.v_stage_x[f] = ws.v.x[ws.dims.compact_fx_to_padded(static_cast<int32_t>(f))];
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
         for (uint64_t f = 0; f < ws.n_fy; ++f) im.v_stage_y[f] = ws.v.y[ws.dims.compact_fy_to_padded(static_cast<int32_t>(f))];
-        for (uint64_t f = 0; f < ws.n_fz; ++f) im.v_stage_z[f] = ws.v.z[ws.dims.compact_fz_to_padded(static_cast<int32_t>(f))];
+        if (!ws.plane_stress_2d) {
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (uint64_t f = 0; f < ws.n_fz; ++f) im.v_stage_z[f] = ws.v.z[ws.dims.compact_fz_to_padded(static_cast<int32_t>(f))];
+        }
         if (ws.has_any_kv) {
-            eval_pure_viscous_force_cpu(ws, im.v_stage_x, im.v_stage_y, im.v_stage_z, im.f_rem0_x, im.f_rem0_y, im.f_rem0_z);
+            if (!eval_pure_viscous_force_cpu(ws, im.v_stage_x, im.v_stage_y, im.v_stage_z, im.f_rem0_x, im.f_rem0_y, im.f_rem0_z)) {
+                return false;
+            }
             apply_vert_all(true, im.v_stage_x, im.v_stage_y, im.v_stage_z);
         }
         auto build_startup = [&](const std::vector<CpuFaceInfo> &faces,
                                  const std::vector<double> &vc, const std::vector<double> &fe,
                                  const std::vector<double> &fr, const std::vector<double> &cv,
                                  uint64_t f_off, std::vector<double> &rhs) {
-            for (size_t i = 0; i < faces.size(); ++i) {
+            const size_t nf = faces.size();
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (size_t i = 0; i < nf; ++i) {
                 const auto &info = faces[i];
                 if (!info.active || info.is_dirichlet) { rhs[i] = 0.0; continue; }
                 const double rem = ws.has_any_kv ? (fr[i] + cv[i]) : 0.0;
@@ -3920,7 +4160,11 @@ void cpu_hpc_imex_z_substep(
                                   const std::vector<double> &du, uint64_t f_off,
                                   AlignedPaddedF64Buffer &up, AlignedPaddedF64Buffer &vp,
                                   std::vector<double> &u_prev) {
-            for (size_t i = 0; i < faces.size(); ++i) {
+            const size_t nf = faces.size();
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (size_t i = 0; i < nf; ++i) {
                 const uint64_t p = (ax == 0u) ? ws.dims.compact_fx_to_padded(static_cast<int32_t>(i))
                                  : ((ax == 1u) ? ws.dims.compact_fy_to_padded(static_cast<int32_t>(i))
                                                : ws.dims.compact_fz_to_padded(static_cast<int32_t>(i)));
@@ -3945,9 +4189,18 @@ void cpu_hpc_imex_z_substep(
         im.has_u_prev = true;
         im.cached_dt = dt_sub;
     } else {
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
         for (uint64_t f = 0; f < ws.n_fx; ++f) im.v_stage_x[f] = ws.u.x[ws.dims.compact_fx_to_padded(static_cast<int32_t>(f))] - im.u_prev_x[f];
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
         for (uint64_t f = 0; f < ws.n_fy; ++f) im.v_stage_y[f] = ws.u.y[ws.dims.compact_fy_to_padded(static_cast<int32_t>(f))] - im.u_prev_y[f];
         if (!ws.plane_stress_2d) {
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
             for (uint64_t f = 0; f < ws.n_fz; ++f) im.v_stage_z[f] = ws.u.z[ws.dims.compact_fz_to_padded(static_cast<int32_t>(f))] - im.u_prev_z[f];
         }
         apply_vert_all(false, im.v_stage_x, im.v_stage_y, im.v_stage_z);
@@ -3956,7 +4209,11 @@ void cpu_hpc_imex_z_substep(
         auto build_b_base = [&](const std::vector<CpuFaceInfo> &faces,
                                 const std::vector<double> &diff, const std::vector<double> &kzd,
                                 uint64_t f_off, std::vector<double> &b_io) {
-            for (size_t i = 0; i < faces.size(); ++i) {
+            const size_t nf = faces.size();
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (size_t i = 0; i < nf; ++i) {
                 const auto &info = faces[i];
                 if (!info.active || info.is_dirichlet) { b_io[i] = 0.0; continue; }
                 const double th = deterministic_thermal_impulse_cpu(
@@ -3976,21 +4233,43 @@ void cpu_hpc_imex_z_substep(
             solve_tz_all(im.f_el0_x, im.f_el0_y, im.f_el0_z, im.sol_x, im.sol_y, im.sol_z);
         } else {
             /* PC2 Stage 1 (Predictor): T_z * du_pred = b_base - dt * C_KV,rem * diff */
-            eval_pure_viscous_force_cpu(ws, im.v_stage_x, im.v_stage_y, im.v_stage_z, im.f_rem0_x, im.f_rem0_y, im.f_rem0_z);
+            if (!eval_pure_viscous_force_cpu(ws, im.v_stage_x, im.v_stage_y, im.v_stage_z, im.f_rem0_x, im.f_rem0_y, im.f_rem0_z)) {
+                return false;
+            }
             apply_vert_all(true, im.v_stage_x, im.v_stage_y, im.v_stage_z);
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
             for (size_t i = 0; i < ws.n_fx; ++i) im.rhs_x[i] = im.f_el0_x[i] + dt_sub * (im.f_rem0_x[i] + vert_x[i]);
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
             for (size_t i = 0; i < ws.n_fy; ++i) im.rhs_y[i] = im.f_el0_y[i] + dt_sub * (im.f_rem0_y[i] + vert_y[i]);
             if (!ws.plane_stress_2d) {
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+                #pragma omp parallel for schedule(static)
+#endif
                 for (size_t i = 0; i < ws.n_fz; ++i) im.rhs_z[i] = im.f_el0_z[i] + dt_sub * (im.f_rem0_z[i] + vert_z[i]);
             }
             solve_tz_all(im.rhs_x, im.rhs_y, im.rhs_z, im.v_stage_x, im.v_stage_y, im.v_stage_z);
 
             /* PC2 Stage 2 (Corrector): T_z * du^{n+1} = b_base - 0.5*dt * C_KV,rem * du_pred */
-            eval_pure_viscous_force_cpu(ws, im.v_stage_x, im.v_stage_y, im.v_stage_z, im.f_rem0_x, im.f_rem0_y, im.f_rem0_z);
+            if (!eval_pure_viscous_force_cpu(ws, im.v_stage_x, im.v_stage_y, im.v_stage_z, im.f_rem0_x, im.f_rem0_y, im.f_rem0_z)) {
+                return false;
+            }
             apply_vert_all(true, im.v_stage_x, im.v_stage_y, im.v_stage_z);
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
             for (size_t i = 0; i < ws.n_fx; ++i) im.rhs_x[i] = im.f_el0_x[i] + 0.5 * dt_sub * (im.f_rem0_x[i] + vert_x[i]);
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
             for (size_t i = 0; i < ws.n_fy; ++i) im.rhs_y[i] = im.f_el0_y[i] + 0.5 * dt_sub * (im.f_rem0_y[i] + vert_y[i]);
             if (!ws.plane_stress_2d) {
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+                #pragma omp parallel for schedule(static)
+#endif
                 for (size_t i = 0; i < ws.n_fz; ++i) im.rhs_z[i] = im.f_el0_z[i] + 0.5 * dt_sub * (im.f_rem0_z[i] + vert_z[i]);
             }
             solve_tz_all(im.rhs_x, im.rhs_y, im.rhs_z, im.sol_x, im.sol_y, im.sol_z);
@@ -4000,7 +4279,11 @@ void cpu_hpc_imex_z_substep(
                                 const std::vector<double> &du,
                                 AlignedPaddedF64Buffer &up, AlignedPaddedF64Buffer &vp,
                                 std::vector<double> &u_prev) {
-            for (size_t i = 0; i < faces.size(); ++i) {
+            const size_t nf = faces.size();
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (size_t i = 0; i < nf; ++i) {
                 const uint64_t p = (ax == 0u) ? ws.dims.compact_fx_to_padded(static_cast<int32_t>(i))
                                  : ((ax == 1u) ? ws.dims.compact_fy_to_padded(static_cast<int32_t>(i))
                                                : ws.dims.compact_fz_to_padded(static_cast<int32_t>(i)));
@@ -4022,14 +4305,17 @@ void cpu_hpc_imex_z_substep(
         if (!ws.plane_stress_2d) commit_2step(2u, ws.faces_z, im.sol_z, ws.u.z, ws.v.z, im.u_prev_z);
     }
 
-    /* Refresh boundary ghost shear with real velocities & commit L-stable BDF2 history */
+    /* Refresh boundary ghost shear with post-step magnetization m_end & real velocities, commit BDF2 */
+    const double *m_post = (m_end != nullptr) ? m_end : m_start;
     if (ws.n_ghost > 0u) {
         if (ws.drives.has_any) eval_drives_at_time_cpu(ws, t_start + dt_sub);
-        solve_boundary_ghost_closure_cpu(
-            ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
-            ws.v.x.data(), ws.v.y.data(), ws.v.z.data(),
-            m_start, dt_sub, ws.has_any_kv, false, false, 0.0, false, true,
-            !ws.drives.ghost_entries.empty(), !ws.drives.cell_entries.empty(), ws.ghost_eps);
+        if (!solve_boundary_ghost_closure_cpu(
+                ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
+                ws.v.x.data(), ws.v.y.data(), ws.v.z.data(),
+                m_post, dt_sub, ws.has_any_kv, false, false, 0.0, false, true,
+                !ws.drives.ghost_entries.empty(), !ws.drives.cell_entries.empty(), ws.ghost_eps)) {
+            return false;
+        }
         if (ws.has_any_kv) {
             for (uint32_t gi = 0; gi < ws.n_ghost; ++gi) {
                 ws.bdf2_hist[2u * gi + 1u] = ws.bdf2_hist[2u * gi + 0u];
@@ -4039,22 +4325,24 @@ void cpu_hpc_imex_z_substep(
             ws.bdf2_last_dt = dt_sub;
         }
     }
+    ws.forces_valid = false;
     ws.subcycle_step_id += 1u;
+    return true;
 }
 
-void cpu_hpc_advance_stage_subcycled(
+bool cpu_hpc_advance_stage_subcycled(
     CpuHpcWorkspace &ws,
     double t_start,
     double dt_stage,
     const double *m_start,
     const double *m_end)
 {
-    if (dt_stage <= 0.0) return;
+    if (dt_stage <= 0.0) return true;
     const uint32_t n_sub = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(dt_stage / std::max(ws.dt_mech_s, 1.0e-30))));
     const double dt_sub = dt_stage / static_cast<double>(n_sub);
 
     auto lerp_m = [&](double alpha, std::vector<double> &out) {
-        out.resize(3u * ws.n_cells);
+        if (out.size() != 3u * ws.n_cells) out.resize(3u * ws.n_cells);
         const double w0 = 1.0 - alpha;
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
         #pragma omp parallel for schedule(static)
@@ -4076,17 +4364,24 @@ void cpu_hpc_advance_stage_subcycled(
         lerp_m(a1, ws.m_mech_stage_b);
         const double ts = t_start + static_cast<double>(s) * dt_sub;
         if (ws.mode == FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI) {
-            cpu_hpc_imex_z_substep(ws, ws.m_mech_stage_a.data(), ws.m_mech_stage_b.data(), ts, dt_sub);
+            if (!cpu_hpc_imex_z_substep(ws, ws.m_mech_stage_a.data(), ws.m_mech_stage_b.data(), ts, dt_sub)) {
+                return false;
+            }
         } else {
-            cpu_hpc_verlet_substep(ws, ws.m_mech_stage_a.data(), ws.m_mech_stage_b.data(), ts, dt_sub);
+            if (!cpu_hpc_verlet_substep(ws, ws.m_mech_stage_a.data(), ws.m_mech_stage_b.data(), ts, dt_sub)) {
+                return false;
+            }
         }
     }
+    return true;
 }
 
-void cpu_hpc_advance_hermite_corrector(
+bool cpu_hpc_advance_hermite_corrector_on_stages(
     CpuHpcWorkspace &ws,
     double t_start,
     double h_step,
+    const double *stage_nodes,
+    uint32_t stage_node_count,
     const double *m0,
     const double *h_dm0,
     const double *m1,
@@ -4096,7 +4391,9 @@ void cpu_hpc_advance_hermite_corrector(
     double &out_eta_u)
 {
     out_eta_u = 0.0;
-    if (h_step <= 0.0 || !ws.has_snapshot) return;
+    if (h_step <= 0.0 || !ws.has_snapshot) return true;
+
+    const bool mpi_active = (ws.mpi_halo && ws.mpi_halo->active() && ws.mpi_halo->world_size() > 1);
 
     /* Capture predictor state u_pred before rewinding to pre-step snapshot */
     std::vector<double> u_pred_dof;
@@ -4107,11 +4404,8 @@ void cpu_hpc_advance_hermite_corrector(
     std::vector<double> u_ref_dof;
     cpu_hpc_gather_u_to_dof(ws, u_ref_dof);
 
-    const uint32_t n_sub = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(h_step / std::max(ws.dt_mech_s, 1.0e-30))));
-    const double dt_sub = h_step / static_cast<double>(n_sub);
-
     auto eval_hermite = [&](double theta, std::vector<double> &out) {
-        out.resize(3u * ws.n_cells);
+        if (out.size() != 3u * ws.n_cells) out.resize(3u * ws.n_cells);
         const double t = std::min(std::max(theta, 0.0), 1.0);
         const double t2 = t * t, t3 = t2 * t;
         const double h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
@@ -4134,50 +4428,120 @@ void cpu_hpc_advance_hermite_corrector(
         }
     };
 
-    for (uint32_t s = 0; s < n_sub; ++s) {
-        const double a0 = static_cast<double>(s) / static_cast<double>(n_sub);
-        const double a1 = static_cast<double>(s + 1u) / static_cast<double>(n_sub);
-        eval_hermite(a0, ws.m_mech_stage_a);
-        eval_hermite(a1, ws.m_mech_stage_b);
-        const double ts = t_start + static_cast<double>(s) * dt_sub;
-        if (ws.mode == FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI) {
-            cpu_hpc_imex_z_substep(ws, ws.m_mech_stage_a.data(), ws.m_mech_stage_b.data(), ts, dt_sub);
-        } else {
-            cpu_hpc_verlet_substep(ws, ws.m_mech_stage_a.data(), ws.m_mech_stage_b.data(), ts, dt_sub);
+    const double default_nodes[2] = {0.0, 1.0};
+    const double *nodes = (stage_nodes != nullptr && stage_node_count >= 2u) ? stage_nodes : default_nodes;
+    const uint32_t n_nodes = (stage_nodes != nullptr && stage_node_count >= 2u) ? stage_node_count : 2u;
+
+    for (uint32_t w = 0; w + 1u < n_nodes; ++w) {
+        const double c0 = nodes[w];
+        const double c1 = nodes[w + 1u];
+        const double dc = c1 - c0;
+        if (dc <= 0.0) continue;
+        const double dt_window = dc * h_step;
+        const double t_w0 = t_start + c0 * h_step;
+        const uint32_t n_sub = std::max<uint32_t>(1u, static_cast<uint32_t>(std::ceil(dt_window / std::max(ws.dt_mech_s, 1.0e-30))));
+        const double dt_sub = dt_window / static_cast<double>(n_sub);
+
+        for (uint32_t s = 0; s < n_sub; ++s) {
+            const double th0 = c0 + dc * (static_cast<double>(s) / static_cast<double>(n_sub));
+            const double th1 = c0 + dc * (static_cast<double>(s + 1u) / static_cast<double>(n_sub));
+            eval_hermite(th0, ws.m_mech_stage_a);
+            eval_hermite(th1, ws.m_mech_stage_b);
+            const double ts = t_w0 + static_cast<double>(s) * dt_sub;
+            if (ws.mode == FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI) {
+                if (!cpu_hpc_imex_z_substep(ws, ws.m_mech_stage_a.data(), ws.m_mech_stage_b.data(), ts, dt_sub)) {
+                    return false;
+                }
+            } else {
+                if (!cpu_hpc_verlet_substep(ws, ws.m_mech_stage_a.data(), ws.m_mech_stage_b.data(), ts, dt_sub)) {
+                    return false;
+                }
+            }
         }
     }
 
     std::vector<double> u_corr_dof;
     cpu_hpc_gather_u_to_dof(ws, u_corr_dof);
-    double max_eta = 0.0;
+    double local_max_eta = 0.0;
     for (uint32_t d = 0; d < ws.n_dof; ++d) {
+        if (mpi_active && !ws.mpi_halo->owns_face(ws, ws.dof_axis[d], ws.dof_face_idx[d])) {
+            continue;
+        }
         const double scale = atol_u + rtol_u * std::max(std::fabs(u_ref_dof[d]), std::fabs(u_corr_dof[d]));
         const double eta = std::fabs(u_corr_dof[d] - u_pred_dof[d]) / std::max(scale, 1.0e-300);
-        if (eta > max_eta) max_eta = eta;
+        if (eta > local_max_eta) local_max_eta = eta;
+    }
+    double max_eta = local_max_eta;
+    if (mpi_active) {
+        if (!ws.mpi_halo->allreduce_max(local_max_eta, max_eta)) {
+            ws.last_error = "cpu_hpc_advance_hermite_corrector_on_stages: MPI allreduce_max failed";
+            return false;
+        }
     }
     ws.last_eta_u = max_eta;
     out_eta_u = max_eta;
+    return true;
+}
+
+bool cpu_hpc_advance_hermite_corrector(
+    CpuHpcWorkspace &ws,
+    double t_start,
+    double h_step,
+    const double *m0,
+    const double *h_dm0,
+    const double *m1,
+    const double *h_dm1,
+    double atol_u,
+    double rtol_u,
+    double &out_eta_u)
+{
+    static constexpr double kSingleWindow[2] = {0.0, 1.0};
+    return cpu_hpc_advance_hermite_corrector_on_stages(
+        ws, t_start, h_step, kSingleWindow, 2u, m0, h_dm0, m1, h_dm1, atol_u, rtol_u, out_eta_u);
 }
 
 /* ============================================================================
  * Non-Mutating H_mel, Energies (Deterministic Block-Tree Kahan), & Field Copy
  * ============================================================================ */
 
-void cpu_hpc_eval_h_mel_and_energies(
+bool cpu_hpc_eval_h_mel_and_energies(
     CpuHpcWorkspace &ws,
     const double *m_mech,
     double time_s,
     double *out_h_mel_soa,
     bool solve_ghost_if_needed)
 {
-    std::vector<double> local_ghost = ws.ghost_eps;
-    if (solve_ghost_if_needed && ws.n_ghost > 0u && (!ws.has_any_kv || ws.bdf2_valid_steps == 0u)) {
-        if (ws.drives.has_any) eval_drives_at_time_cpu(ws, time_s);
-        solve_boundary_ghost_closure_cpu(
-            ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
-            ws.v.x.data(), ws.v.y.data(), ws.v.z.data(),
-            m_mech, 0.0, false, false, false, 0.0, false, true,
-            !ws.drives.ghost_entries.empty(), !ws.drives.cell_entries.empty(), local_ghost);
+    const bool mpi_active = (ws.mpi_halo && ws.mpi_halo->active() && ws.mpi_halo->world_size() > 1);
+    if (ws.drives.has_any) eval_drives_at_time_cpu(ws, time_s);
+    const double *cell_drv_ptr = ws.drives.cell_entries.empty() ? nullptr : ws.cell_drive_stress.data();
+
+    if (ws.scratch_local_ghost.size() != ws.n_ghost) ws.scratch_local_ghost.resize(ws.n_ghost);
+    auto &local_ghost = ws.scratch_local_ghost;
+    local_ghost = ws.ghost_eps;
+
+    if (mpi_active) {
+        /* Ensure u and v halo slabs are synchronized before owned-cell energy & field evaluation */
+        if (!ws.mpi_halo->sync_uv_halo(ws)) {
+            ws.last_error = "cpu_hpc_eval_h_mel_and_energies: MPI sync_uv_halo failed";
+            return false;
+        }
+        if (solve_ghost_if_needed && ws.n_ghost > 0u && (!ws.has_any_kv || ws.bdf2_valid_steps == 0u)) {
+            std::string g_err;
+            if (!ws.mpi_halo->solve_ghost_closure_static_mpi(ws, m_mech, time_s, local_ghost, g_err)) {
+                ws.last_error = g_err;
+                return false;
+            }
+        }
+    } else {
+        if (solve_ghost_if_needed && ws.n_ghost > 0u && (!ws.has_any_kv || ws.bdf2_valid_steps == 0u)) {
+            if (!solve_boundary_ghost_closure_cpu(
+                    ws, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
+                    ws.v.x.data(), ws.v.y.data(), ws.v.z.data(),
+                    m_mech, 0.0, false, false, false, 0.0, false, true,
+                    !ws.drives.ghost_entries.empty(), !ws.drives.cell_entries.empty(), local_ghost)) {
+                return false;
+            }
+        }
     }
 
     double *ep_ptrs[3] = {ws.edge_eps[0].data(), ws.edge_eps[1].data(), ws.edge_eps[2].data()};
@@ -4190,12 +4554,32 @@ void cpu_hpc_eval_h_mel_and_energies(
     const uint32_t ey_yz = ws.fy_ny, ex_xz = ws.fx_nx, ex_xy = ws.fx_nx, ey_xy = ws.fy_ny;
     const double *static_stress = ws.static_cell_stress_voigt.empty() ? nullptr : ws.static_cell_stress_voigt.data();
 
-    std::vector<double> cell_max_u(nc, 0.0), cell_max_e(nc, 0.0);
+    const uint32_t own_x0 = mpi_active ? ws.mpi_halo->x0() : 0u;
+    const uint32_t own_x1 = mpi_active ? (ws.mpi_halo->x0() + ws.mpi_halo->nx_loc()) : nx;
+    const uint32_t own_y0 = mpi_active ? ws.mpi_halo->y0() : 0u;
+    const uint32_t own_y1 = mpi_active ? (ws.mpi_halo->y0() + ws.mpi_halo->ny_loc()) : ny;
+
+    if (ws.scratch_cell_max_u.size() != nc) ws.scratch_cell_max_u.resize(nc);
+    if (ws.scratch_cell_max_e.size() != nc) ws.scratch_cell_max_e.resize(nc);
+    auto &cell_max_u = ws.scratch_cell_max_u;
+    auto &cell_max_e = ws.scratch_cell_max_e;
+    if (mpi_active) {
+        std::fill(ws.cell_eden_el.begin(), ws.cell_eden_el.end(), 0.0);
+        std::fill(ws.cell_eden_mel.begin(), ws.cell_eden_mel.end(), 0.0);
+        std::fill(ws.cell_eden_kin.begin(), ws.cell_eden_kin.end(), 0.0);
+        std::fill(cell_max_u.begin(), cell_max_u.end(), 0.0);
+        std::fill(cell_max_e.begin(), cell_max_e.end(), 0.0);
+    }
 
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
     #pragma omp parallel for schedule(static)
 #endif
     for (uint64_t c = 0; c < nc; ++c) {
+        const uint32_t ix = static_cast<uint32_t>(c % nx);
+        const uint32_t iy = static_cast<uint32_t>((c / nx) % ny);
+        if (mpi_active && (ix < own_x0 || ix >= own_x1 || iy < own_y0 || iy >= own_y1)) {
+            continue;
+        }
         const uint16_t mid = ws.material_id_mask[c];
         if (mid == 0u) {
             for (int k = 0; k < 6; ++k) {
@@ -4205,15 +4589,18 @@ void cpu_hpc_eval_h_mel_and_energies(
             ws.cell_h_mel_mech[3u * c + 0u] = 0.0;
             ws.cell_h_mel_mech[3u * c + 1u] = 0.0;
             ws.cell_h_mel_mech[3u * c + 2u] = 0.0;
+            ws.cell_mel_rot[3u * c + 0u] = 0.0;
+            ws.cell_mel_rot[3u * c + 1u] = 0.0;
+            ws.cell_mel_rot[3u * c + 2u] = 0.0;
             ws.cell_eden_el[c] = 0.0;
             ws.cell_eden_mel[c] = 0.0;
             ws.cell_eden_kin[c] = 0.0;
+            cell_max_u[c] = 0.0;
+            cell_max_e[c] = 0.0;
             continue;
         }
 
         const auto &mat = ws.materials[mid];
-        const uint32_t ix = static_cast<uint32_t>(c % nx);
-        const uint32_t iy = static_cast<uint32_t>((c / nx) % ny);
         const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(nx) * ny));
         const uint32_t ixp = ws.periodic[0] ? ((ix + 1u) % nx) : (ix + 1u);
         const uint32_t iyp = ws.periodic[1] ? ((iy + 1u) % ny) : (iy + 1u);
@@ -4276,6 +4663,7 @@ void cpu_hpc_eval_h_mel_and_energies(
             double rhs[3]{};
             for (int i = 0; i < 3; ++i) {
                 double s = -sig_mel_tmp[oo_idx[i]];
+                if (cell_drv_ptr) s -= cell_drv_ptr[6u * c + oo_idx[i]];
                 if (static_stress) s -= static_stress[6u * c + oo_idx[i]];
                 for (int j = 0; j < 3; ++j) s -= mat.ps2d_c_io[j][i] * e_in[j];
                 rhs[i] = s;
@@ -4295,6 +4683,9 @@ void cpu_hpc_eval_h_mel_and_energies(
         const double om_v[3] = {om_yz, om_xz, om_xy};
         double e_rot = 0.0, sig_rot[3]{}, de_rot_dm[3]{};
         eval_rotational_mel_cpu(mat, m_lab, om_v, e_rot, sig_rot, de_rot_dm);
+        ws.cell_mel_rot[3u * c + 0u] = sig_rot[0];
+        ws.cell_mel_rot[3u * c + 1u] = sig_rot[1];
+        ws.cell_mel_rot[3u * c + 2u] = sig_rot[2];
 
         double de_ref_dm[3]{}, e_ref_offset = 0.0;
         if (mat.anisotropy_reference_stress_free && std::fabs(mat.delta_kc1_ms) > 0.0) {
@@ -4323,7 +4714,9 @@ void cpu_hpc_eval_h_mel_and_energies(
 
         const double th = ws.theta_cell[c];
         for (int i = 0; i < 6; ++i) {
-            double s = sig_mel[i] + (static_stress ? static_stress[6u * c + i] : 0.0);
+            double s = sig_mel[i] +
+                       (cell_drv_ptr ? cell_drv_ptr[6u * c + i] : 0.0) +
+                       (static_stress ? static_stress[6u * c + i] : 0.0);
             for (int j = 0; j < 6; ++j) {
                 const bool is_ortho = (i < 3 && j < 3) || (i >= 3 && i == j);
                 s += (is_ortho ? mat.c_voigt[i][j] : (th * mat.delta_c_anis[i][j])) * e_v[j];
@@ -4333,9 +4726,25 @@ void cpu_hpc_eval_h_mel_and_energies(
 
         double e_el_norm = 0.0;
         if (ws.plane_stress_2d) {
-            const double ein[3] = {e_v[0], e_v[1], e_v[5]};
-            for (int i = 0; i < 3; ++i)
-                for (int j = 0; j < 3; ++j) e_el_norm += 0.5 * ein[i] * mat.ps2d_c_in_eff[i][j] * ein[j];
+            /* Adjoint-exact condensed PlaneStress2D elastic energy (matches staggered_grid.rs:2538-2561):
+             * 0.5 * q_ps(theta_c) + 0.5 * pb^T * C_oo^{-1} * pb + e_el_edge_share */
+            const double ea[3] = {e_v[0], e_v[1], e_v[5]};
+            const double q_ps =
+                ea[0] * (mat.ps2d_c_in_eff[0][0] * ea[0] + mat.ps2d_c_in_eff[0][1] * ea[1]) +
+                ea[1] * (mat.ps2d_c_in_eff[1][0] * ea[0] + mat.ps2d_c_in_eff[1][1] * ea[1]) +
+                2.0 * th * ea[2] * (mat.ps2d_c_in_eff[2][0] * ea[0] + mat.ps2d_c_in_eff[2][1] * ea[1]);
+            const double pb[3] = {
+                sig_mel[2] + (cell_drv_ptr ? cell_drv_ptr[6u * c + 2u] : 0.0) + (static_stress ? static_stress[6u * c + 2u] : 0.0),
+                sig_mel[3] + (cell_drv_ptr ? cell_drv_ptr[6u * c + 3u] : 0.0) + (static_stress ? static_stress[6u * c + 3u] : 0.0),
+                sig_mel[4] + (cell_drv_ptr ? cell_drv_ptr[6u * c + 4u] : 0.0) + (static_stress ? static_stress[6u * c + 4u] : 0.0),
+            };
+            double q_pb = 0.0;
+            for (int i = 0; i < 3; ++i) {
+                double s = 0.0;
+                for (int j = 0; j < 3; ++j) s += mat.ps2d_c_oo_inv[i][j] * pb[j];
+                q_pb += pb[i] * s;
+            }
+            e_el_norm = 0.5 * q_ps + 0.5 * q_pb + e_el_edge_share;
         } else {
             for (int i = 0; i < 3; ++i)
                 for (int j = 0; j < 3; ++j) e_el_norm += 0.5 * e_v[i] * mat.c_voigt[i][j] * e_v[j];
@@ -4368,11 +4777,35 @@ void cpu_hpc_eval_h_mel_and_energies(
     }
 
     /* Strictly deterministic Kahan-Babuska block-tree reductions (OMP_NUM_THREADS=1 == 4!) */
-    ws.last_e_el = ws.vc * deterministic_tree_sum_f64(ws.cell_eden_el.data(), nc);
-    ws.last_e_kin_el = ws.vc * deterministic_tree_sum_f64(ws.cell_eden_kin.data(), nc);
-    ws.last_e_mel = ws.vc * deterministic_tree_sum_f64(ws.cell_eden_mel.data(), nc);
-    ws.last_max_disp_m = deterministic_tree_max_abs_f64(cell_max_u.data(), nc);
-    ws.last_max_strain = deterministic_tree_max_abs_f64(cell_max_e.data(), nc);
+    double loc_e_el = ws.vc * deterministic_tree_sum_f64(ws.cell_eden_el.data(), nc);
+    double loc_e_kin = ws.vc * deterministic_tree_sum_f64(ws.cell_eden_kin.data(), nc);
+    double loc_e_mel = ws.vc * deterministic_tree_sum_f64(ws.cell_eden_mel.data(), nc);
+    double loc_max_u = deterministic_tree_max_abs_f64(cell_max_u.data(), nc);
+    double loc_max_e = deterministic_tree_max_abs_f64(cell_max_e.data(), nc);
+
+    if (mpi_active) {
+        if (!ws.mpi_halo->deterministic_allreduce_sum(loc_e_el, ws.last_e_el) ||
+            !ws.mpi_halo->deterministic_allreduce_sum(loc_e_kin, ws.last_e_kin_el) ||
+            !ws.mpi_halo->deterministic_allreduce_sum(loc_e_mel, ws.last_e_mel) ||
+            !ws.mpi_halo->allreduce_max(loc_max_u, ws.last_max_disp_m) ||
+            !ws.mpi_halo->allreduce_max(loc_max_e, ws.last_max_strain)) {
+            ws.last_error = "cpu_hpc_eval_h_mel_and_energies: MPI global reduction failed";
+            return false;
+        }
+        /* Gather global H_mel from each rank's owned subdomain cells so LLG sees exact global H_mel */
+        std::vector<double> global_h_mel(3u * nc, 0.0);
+        if (!ws.mpi_halo->allgather_owned_cells_f64(ws, 3u, ws.cell_h_mel_mech.data(), global_h_mel.data())) {
+            ws.last_error = "cpu_hpc_eval_h_mel_and_energies: MPI allgather H_mel failed";
+            return false;
+        }
+        ws.cell_h_mel_mech.swap(global_h_mel);
+    } else {
+        ws.last_e_el = loc_e_el;
+        ws.last_e_kin_el = loc_e_kin;
+        ws.last_e_mel = loc_e_mel;
+        ws.last_max_disp_m = loc_max_u;
+        ws.last_max_strain = loc_max_e;
+    }
 
     if (out_h_mel_soa != nullptr) {
         for (uint64_t c = 0; c < nc; ++c) {
@@ -4381,6 +4814,7 @@ void cpu_hpc_eval_h_mel_and_energies(
             out_h_mel_soa[2u * nc + c] = ws.cell_h_mel_mech[3u * c + 2u];
         }
     }
+    return true;
 }
 
 bool cpu_hpc_reconstruct_and_copy_field_f64(
@@ -4398,61 +4832,94 @@ bool cpu_hpc_reconstruct_and_copy_field_f64(
     else if (field_id == FULLMAG_FDM_MECH_FIELD_EPS || field_id == FULLMAG_FDM_MECH_FIELD_SIGMA) comps = 6u;
     if (out_len != static_cast<uint64_t>(comps) * nc) return false;
 
+    const bool mpi_active = (ws.mpi_halo && ws.mpi_halo->active() && ws.mpi_halo->world_size() > 1);
     const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
     const uint32_t ey_yz = ws.fy_ny, ex_xz = ws.fx_nx, ex_xy = ws.fx_nx, ey_xy = ws.fy_ny;
+    const uint32_t own_x0 = mpi_active ? ws.mpi_halo->x0() : 0u;
+    const uint32_t own_x1 = mpi_active ? (ws.mpi_halo->x0() + ws.mpi_halo->nx_loc()) : nx;
+    const uint32_t own_y0 = mpi_active ? ws.mpi_halo->y0() : 0u;
+    const uint32_t own_y1 = mpi_active ? (ws.mpi_halo->y0() + ws.mpi_halo->ny_loc()) : ny;
+
+    std::vector<double> mpi_local_buf;
+    double *dst = out_host;
+    if (mpi_active && field_id != FULLMAG_FDM_MECH_FIELD_H_MEL) {
+        mpi_local_buf.assign(static_cast<size_t>(comps) * nc, 0.0);
+        dst = mpi_local_buf.data();
+    }
 
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
     #pragma omp parallel for schedule(static)
 #endif
     for (uint64_t c = 0; c < nc; ++c) {
-        const uint16_t mid = ws.material_id_mask[c];
         const uint32_t ix = static_cast<uint32_t>(c % nx);
         const uint32_t iy = static_cast<uint32_t>((c / nx) % ny);
+        if (mpi_active && field_id != FULLMAG_FDM_MECH_FIELD_H_MEL &&
+            (ix < own_x0 || ix >= own_x1 || iy < own_y0 || iy >= own_y1)) {
+            continue;
+        }
+        const uint16_t mid = ws.material_id_mask[c];
         const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(nx) * ny));
         const uint32_t ixp = ws.periodic[0] ? ((ix + 1u) % nx) : (ix + 1u);
         const uint32_t iyp = ws.periodic[1] ? ((iy + 1u) % ny) : (iy + 1u);
         const uint32_t izp = ws.periodic[2] ? ((iz + 1u) % nz) : (iz + 1u);
 
         if (field_id == FULLMAG_FDM_MECH_FIELD_U) {
-            if (mid == 0u) { out_host[3u*c] = out_host[3u*c+1u] = out_host[3u*c+2u] = 0.0; continue; }
-            out_host[3u*c+0u] = 0.5 * (ws.u.x[ws.dims.idx_fx_xyz(ix, iy, iz)] + ws.u.x[ws.dims.idx_fx_xyz(ixp, iy, iz)]);
-            out_host[3u*c+1u] = 0.5 * (ws.u.y[ws.dims.idx_fy_xyz(ix, iy, iz)] + ws.u.y[ws.dims.idx_fy_xyz(ix, iyp, iz)]);
-            out_host[3u*c+2u] = ws.plane_stress_2d ? 0.0 : 0.5 * (ws.u.z[ws.dims.idx_fz_xyz(ix, iy, iz)] + ws.u.z[ws.dims.idx_fz_xyz(ix, iy, izp)]);
+            if (mid == 0u) { dst[3u*c] = dst[3u*c+1u] = dst[3u*c+2u] = 0.0; continue; }
+            dst[3u*c+0u] = 0.5 * (ws.u.x[ws.dims.idx_fx_xyz(ix, iy, iz)] + ws.u.x[ws.dims.idx_fx_xyz(ixp, iy, iz)]);
+            dst[3u*c+1u] = 0.5 * (ws.u.y[ws.dims.idx_fy_xyz(ix, iy, iz)] + ws.u.y[ws.dims.idx_fy_xyz(ix, iyp, iz)]);
+            dst[3u*c+2u] = ws.plane_stress_2d ? 0.0 : 0.5 * (ws.u.z[ws.dims.idx_fz_xyz(ix, iy, iz)] + ws.u.z[ws.dims.idx_fz_xyz(ix, iy, izp)]);
         } else if (field_id == FULLMAG_FDM_MECH_FIELD_U_DOT) {
-            if (mid == 0u) { out_host[3u*c] = out_host[3u*c+1u] = out_host[3u*c+2u] = 0.0; continue; }
-            out_host[3u*c+0u] = 0.5 * (ws.v.x[ws.dims.idx_fx_xyz(ix, iy, iz)] + ws.v.x[ws.dims.idx_fx_xyz(ixp, iy, iz)]);
-            out_host[3u*c+1u] = 0.5 * (ws.v.y[ws.dims.idx_fy_xyz(ix, iy, iz)] + ws.v.y[ws.dims.idx_fy_xyz(ix, iyp, iz)]);
-            out_host[3u*c+2u] = ws.plane_stress_2d ? 0.0 : 0.5 * (ws.v.z[ws.dims.idx_fz_xyz(ix, iy, iz)] + ws.v.z[ws.dims.idx_fz_xyz(ix, iy, izp)]);
+            if (mid == 0u) { dst[3u*c] = dst[3u*c+1u] = dst[3u*c+2u] = 0.0; continue; }
+            dst[3u*c+0u] = 0.5 * (ws.v.x[ws.dims.idx_fx_xyz(ix, iy, iz)] + ws.v.x[ws.dims.idx_fx_xyz(ixp, iy, iz)]);
+            dst[3u*c+1u] = 0.5 * (ws.v.y[ws.dims.idx_fy_xyz(ix, iy, iz)] + ws.v.y[ws.dims.idx_fy_xyz(ix, iyp, iz)]);
+            dst[3u*c+2u] = ws.plane_stress_2d ? 0.0 : 0.5 * (ws.v.z[ws.dims.idx_fz_xyz(ix, iy, iz)] + ws.v.z[ws.dims.idx_fz_xyz(ix, iy, izp)]);
         } else if (field_id == FULLMAG_FDM_MECH_FIELD_EPS) {
-            out_host[6u*c+0u] = ws.cell_eps_voigt[6u*c+0u];
-            out_host[6u*c+1u] = ws.cell_eps_voigt[6u*c+1u];
-            out_host[6u*c+2u] = ws.cell_eps_voigt[6u*c+2u];
-            out_host[6u*c+3u] = 0.5 * ws.cell_eps_voigt[6u*c+3u];
-            out_host[6u*c+4u] = 0.5 * ws.cell_eps_voigt[6u*c+4u];
-            out_host[6u*c+5u] = 0.5 * ws.cell_eps_voigt[6u*c+5u];
+            dst[6u*c+0u] = ws.cell_eps_voigt[6u*c+0u];
+            dst[6u*c+1u] = ws.cell_eps_voigt[6u*c+1u];
+            dst[6u*c+2u] = ws.cell_eps_voigt[6u*c+2u];
+            dst[6u*c+3u] = 0.5 * ws.cell_eps_voigt[6u*c+3u];
+            dst[6u*c+4u] = 0.5 * ws.cell_eps_voigt[6u*c+4u];
+            dst[6u*c+5u] = 0.5 * ws.cell_eps_voigt[6u*c+5u];
         } else if (field_id == FULLMAG_FDM_MECH_FIELD_SIGMA) {
-            for (int k = 0; k < 6; ++k) out_host[6u*c+k] = ws.cell_sigma_voigt[6u*c+k];
+            for (int k = 0; k < 6; ++k) dst[6u*c+k] = ws.cell_sigma_voigt[6u*c+k];
         } else if (field_id == FULLMAG_FDM_MECH_FIELD_EDEN_EL) {
-            out_host[c] = ws.cell_eden_el[c];
+            dst[c] = ws.cell_eden_el[c];
         } else if (field_id == FULLMAG_FDM_MECH_FIELD_EDEN_MEL) {
-            out_host[c] = ws.cell_eden_mel[c];
+            dst[c] = ws.cell_eden_mel[c];
         } else if (field_id == FULLMAG_FDM_MECH_FIELD_EDEN_KIN_EL) {
-            out_host[c] = ws.cell_eden_kin[c];
+            dst[c] = ws.cell_eden_kin[c];
         } else if (field_id == FULLMAG_FDM_MECH_FIELD_H_MEL) {
-            out_host[3u*c+0u] = ws.cell_h_mel_mech[3u*c+0u];
-            out_host[3u*c+1u] = ws.cell_h_mel_mech[3u*c+1u];
-            out_host[3u*c+2u] = ws.cell_h_mel_mech[3u*c+2u];
-        } else if (field_id == FULLMAG_FDM_MECH_FIELD_OMEGA_ROT || field_id == FULLMAG_FDM_MECH_FIELD_SIGMA_ROT) {
-            if (mid == 0u) { out_host[3u*c] = out_host[3u*c+1u] = out_host[3u*c+2u] = 0.0; continue; }
-            const auto &s0 = (field_id == FULLMAG_FDM_MECH_FIELD_OMEGA_ROT) ? ws.edge_omega[0] : ws.edge_sigma_rot[0];
-            const auto &s1 = (field_id == FULLMAG_FDM_MECH_FIELD_OMEGA_ROT) ? ws.edge_omega[1] : ws.edge_sigma_rot[1];
-            const auto &s2 = (field_id == FULLMAG_FDM_MECH_FIELD_OMEGA_ROT) ? ws.edge_omega[2] : ws.edge_sigma_rot[2];
+            dst[3u*c+0u] = ws.cell_h_mel_mech[3u*c+0u];
+            dst[3u*c+1u] = ws.cell_h_mel_mech[3u*c+1u];
+            dst[3u*c+2u] = ws.cell_h_mel_mech[3u*c+2u];
+        } else if (field_id == FULLMAG_FDM_MECH_FIELD_OMEGA_ROT) {
+            if (mid == 0u) { dst[3u*c] = dst[3u*c+1u] = dst[3u*c+2u] = 0.0; continue; }
             auto e_yz = [&](uint32_t y_, uint32_t z_) -> uint64_t { return (static_cast<uint64_t>(z_) * ey_yz + y_) * nx + ix; };
             auto e_xz = [&](uint32_t x_, uint32_t z_) -> uint64_t { return (static_cast<uint64_t>(z_) * ny + iy) * ex_xz + x_; };
             auto e_xy = [&](uint32_t x_, uint32_t y_) -> uint64_t { return (static_cast<uint64_t>(iz) * ey_xy + y_) * ex_xy + x_; };
-            out_host[3u*c+0u] = ws.plane_stress_2d ? 0.0 : 0.25 * (s0[e_yz(iy,iz)] + s0[e_yz(iyp,iz)] + s0[e_yz(iy,izp)] + s0[e_yz(iyp,izp)]);
-            out_host[3u*c+1u] = ws.plane_stress_2d ? 0.0 : 0.25 * (s1[e_xz(ix,iz)] + s1[e_xz(ixp,iz)] + s1[e_xz(ix,izp)] + s1[e_xz(ixp,izp)]);
-            out_host[3u*c+2u] = 0.25 * (s2[e_xy(ix,iy)] + s2[e_xy(ixp,iy)] + s2[e_xy(ix,iyp)] + s2[e_xy(ixp,iyp)]);
+            dst[3u*c+0u] = ws.plane_stress_2d ? 0.0 : 0.25 * (ws.edge_omega[0][e_yz(iy,iz)] + ws.edge_omega[0][e_yz(iyp,iz)] + ws.edge_omega[0][e_yz(iy,izp)] + ws.edge_omega[0][e_yz(iyp,izp)]);
+            dst[3u*c+1u] = ws.plane_stress_2d ? 0.0 : 0.25 * (ws.edge_omega[1][e_xz(ix,iz)] + ws.edge_omega[1][e_xz(ixp,iz)] + ws.edge_omega[1][e_xz(ix,izp)] + ws.edge_omega[1][e_xz(ixp,izp)]);
+            dst[3u*c+2u] = 0.25 * (ws.edge_omega[2][e_xy(ix,iy)] + ws.edge_omega[2][e_xy(ixp,iy)] + ws.edge_omega[2][e_xy(ix,iyp)] + ws.edge_omega[2][e_xy(ixp,iyp)]);
+        } else if (field_id == FULLMAG_FDM_MECH_FIELD_SIGMA_ROT) {
+            if (mid == 0u) { dst[3u*c] = dst[3u*c+1u] = dst[3u*c+2u] = 0.0; continue; }
+            if (mpi_active) {
+                dst[3u*c+0u] = ws.plane_stress_2d ? 0.0 : ws.cell_mel_rot[3u*c+0u];
+                dst[3u*c+1u] = ws.plane_stress_2d ? 0.0 : ws.cell_mel_rot[3u*c+1u];
+                dst[3u*c+2u] = ws.cell_mel_rot[3u*c+2u];
+            } else {
+                auto e_yz = [&](uint32_t y_, uint32_t z_) -> uint64_t { return (static_cast<uint64_t>(z_) * ey_yz + y_) * nx + ix; };
+                auto e_xz = [&](uint32_t x_, uint32_t z_) -> uint64_t { return (static_cast<uint64_t>(z_) * ny + iy) * ex_xz + x_; };
+                auto e_xy = [&](uint32_t x_, uint32_t y_) -> uint64_t { return (static_cast<uint64_t>(iz) * ey_xy + y_) * ex_xy + x_; };
+                dst[3u*c+0u] = ws.plane_stress_2d ? 0.0 : 0.25 * (ws.edge_sigma_rot[0][e_yz(iy,iz)] + ws.edge_sigma_rot[0][e_yz(iyp,iz)] + ws.edge_sigma_rot[0][e_yz(iy,izp)] + ws.edge_sigma_rot[0][e_yz(iyp,izp)]);
+                dst[3u*c+1u] = ws.plane_stress_2d ? 0.0 : 0.25 * (ws.edge_sigma_rot[1][e_xz(ix,iz)] + ws.edge_sigma_rot[1][e_xz(ixp,iz)] + ws.edge_sigma_rot[1][e_xz(ix,izp)] + ws.edge_sigma_rot[1][e_xz(ixp,izp)]);
+                dst[3u*c+2u] = 0.25 * (ws.edge_sigma_rot[2][e_xy(ix,iy)] + ws.edge_sigma_rot[2][e_xy(ixp,iy)] + ws.edge_sigma_rot[2][e_xy(ix,iyp)] + ws.edge_sigma_rot[2][e_xy(ixp,iyp)]);
+            }
+        }
+    }
+
+    if (mpi_active && field_id != FULLMAG_FDM_MECH_FIELD_H_MEL) {
+        if (!ws.mpi_halo->allgather_owned_cells_f64(ws, comps, mpi_local_buf.data(), out_host)) {
+            return false;
         }
     }
     return true;
@@ -4838,8 +5305,11 @@ bool cpu_hpc_run_probe(
         return true;
     }
 
-    if (cname == "mpi_column_halo_g2" || cname == "simd_and_omp_determinism") {
+    if (cname == "mpi_column_halo_g2" ||
+        cname == "mpi_column_halo_g2_periodic_xy" ||
+        cname == "simd_and_omp_determinism") {
         /* 20x20x4 heterogeneous rotated-crystal bilayer with shear corners eps_xy and localized theta_c < 1! */
+        const bool is_periodic_xy = (cname == "mpi_column_halo_g2_periodic_xy");
         const uint32_t nx = 20, ny = 20, nz = 4;
         const uint64_t nc = static_cast<uint64_t>(nx) * ny * nz;
         std::vector<uint8_t> dom(nc, 1u), mat_id(nc, 1u);
@@ -4898,6 +5368,13 @@ bool cpu_hpc_run_probe(
             }
         }
 
+        fullmag_fdm_mech_bc_desc_v1 bcs_per[5]{};
+        bcs_per[0].face_id = 0u; bcs_per[0].kind = FULLMAG_FDM_MECH_BC_PERIODIC;
+        bcs_per[1].face_id = 1u; bcs_per[1].kind = FULLMAG_FDM_MECH_BC_PERIODIC;
+        bcs_per[2].face_id = 2u; bcs_per[2].kind = FULLMAG_FDM_MECH_BC_PERIODIC;
+        bcs_per[3].face_id = 3u; bcs_per[3].kind = FULLMAG_FDM_MECH_BC_PERIODIC;
+        bcs_per[4].face_id = 4u; bcs_per[4].kind = FULLMAG_FDM_MECH_BC_CLAMPED;
+
         fullmag_fdm_elastodynamics_desc_v1 desc{};
         desc.abi_version = FULLMAG_FDM_ELASTODYNAMICS_ABI_V1;
         desc.struct_size = sizeof(desc);
@@ -4911,11 +5388,15 @@ bool cpu_hpc_run_probe(
         desc.domain_mask = dom.data();
         desc.material_id = mat_id.data();
         desc.cell_count = nc;
+        if (is_periodic_xy) {
+            desc.boundary_conditions = bcs_per;
+            desc.boundary_condition_count = 5u;
+        }
 
         CpuHpcWorkspace ws;
         if (!cpu_hpc_workspace_init(ws, desc, nullptr, err_out)) return false;
 
-        if (cname == "mpi_column_halo_g2") {
+        if (cname == "mpi_column_halo_g2" || cname == "mpi_column_halo_g2_periodic_xy") {
             MpiHaloParityMetrics pm{};
             const double dt_sub = 0.5 * ws.dt_mech_s;
             if (!MpiCartesianColumnHalo::run_distributed_parity_check(ws, m_mech, 6, dt_sub, pm, err_out)) {
@@ -4928,7 +5409,8 @@ bool cpu_hpc_run_probe(
                 return true;
             }
             const auto maps = inspect_proc_self_maps_omp_hygiene();
-            oss << "{\"case\":\"mpi_column_halo_g2\","
+            oss << "{\"case\":\"" << cname << "\","
+                << "\"periodic_xy\":" << (is_periodic_xy ? "true" : "false") << ","
                 << "\"mpi_ranks\":" << pm.mpi_ranks << ","
                 << "\"mpi_grid\":[" << pm.mpi_grid[0] << "," << pm.mpi_grid[1] << "," << pm.mpi_grid[2] << "],"
                 << "\"halo_width\":" << pm.halo_width << ","
@@ -4954,9 +5436,15 @@ bool cpu_hpc_run_probe(
         /* simd_and_omp_determinism: run 8 Verlet steps with current OMP_NUM_THREADS and emit exact energies/norms */
         const double dt_sub = 0.5 * ws.dt_mech_s;
         for (int s = 0; s < 8; ++s) {
-            cpu_hpc_verlet_substep(ws, m_mech.data(), m_mech.data(), s * dt_sub, dt_sub);
+            if (!cpu_hpc_verlet_substep(ws, m_mech.data(), m_mech.data(), s * dt_sub, dt_sub)) {
+                err_out = ws.last_error.empty() ? "simd_and_omp_determinism verlet substep failed" : ws.last_error;
+                return false;
+            }
         }
-        cpu_hpc_eval_h_mel_and_energies(ws, m_mech.data(), 8.0 * dt_sub, nullptr, true);
+        if (!cpu_hpc_eval_h_mel_and_energies(ws, m_mech.data(), 8.0 * dt_sub, nullptr, true)) {
+            err_out = ws.last_error.empty() ? "simd_and_omp_determinism eval failed" : ws.last_error;
+            return false;
+        }
         std::vector<double> u_dof;
         cpu_hpc_gather_u_to_dof(ws, u_dof);
         const double u_norm = std::sqrt(deterministic_tree_dot_f64(u_dof.data(), u_dof.data(), u_dof.size()));

@@ -2143,6 +2143,22 @@ fn writer_loop(
     field_storage: FieldArtifactStorage,
     regular_zarr_stage_id: Option<String>,
 ) -> Result<ArtifactPipelineSummary, String> {
+    if crate::artifacts::is_non_zero_mpi_rank() {
+        // Under multi-rank MPI, only rank 0 owns the shared output directory.
+        // Non-zero ranks drain the channel without creating or clobbering disk files.
+        while let Ok(job) = rx.recv() {
+            let _ = queue_depth.try_update(Ordering::Relaxed, Ordering::Relaxed, |depth| {
+                Some(depth.saturating_sub(1))
+            });
+            if matches!(job, ArtifactJob::Shutdown) {
+                break;
+            }
+        }
+        return Ok(ArtifactPipelineSummary {
+            output_dir: Some(output_dir.to_path_buf()),
+            ..ArtifactPipelineSummary::default()
+        });
+    }
     fs::create_dir_all(output_dir)
         .map_err(|error| format!("failed to prepare output directory: {}", error))?;
 
