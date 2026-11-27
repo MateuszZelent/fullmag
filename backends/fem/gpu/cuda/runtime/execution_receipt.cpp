@@ -17,6 +17,18 @@ static_assert(
     FEM_GPU_OPERATOR_PROJECTED_GRADIENT_BB == FULLMAG_FEM_GPU_OPERATOR_PROJECTED_GRADIENT_BB);
 static_assert(FEM_GPU_OPERATOR_NONLINEAR_CG == FULLMAG_FEM_GPU_OPERATOR_NONLINEAR_CG);
 static_assert(FEM_GPU_OPERATOR_DIRECT_SOLVE == FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE);
+static_assert(
+    FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION ==
+    FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION);
+static_assert(
+    FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE ==
+    FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE);
+static_assert(
+    FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG ==
+    FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG);
+static_assert(
+    FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG ==
+    FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG);
 
 namespace {
 
@@ -73,11 +85,21 @@ bool plan_class_matches_masks(
 
 // A demag solve has one linear-solve realization: a preconditioned Krylov
 // solve or a direct factorization, never both (docs/physics/0997).
+// Similarly, a coupled mechanics direct solve excludes mechanics Krylov AMG,
+// and any mechanics linear-solve bit requires the mechanics RHS/projection bit.
 bool linear_solve_bits_are_consistent(uint64_t required) {
     const bool krylov = (required & FEM_GPU_OPERATOR_PRECONDITIONER) != 0;
     const bool direct = (required & FEM_GPU_OPERATOR_DIRECT_SOLVE) != 0;
+    const bool mech_direct = (required & FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE) != 0;
+    const bool mech_krylov = (required & FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG) != 0;
+    const bool mech_rhs =
+        (required & FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION) != 0;
+    const bool mech_solve = mech_direct || mech_krylov ||
+        (required & FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG) != 0;
     return !(krylov && direct) &&
-        (!direct || (required & FEM_GPU_OPERATOR_DEMAG_SOLVE) != 0);
+        (!direct || (required & FEM_GPU_OPERATOR_DEMAG_SOLVE) != 0) &&
+        !(mech_direct && mech_krylov) &&
+        (!mech_solve || mech_rhs);
 }
 
 bool plan_masks_are_valid(

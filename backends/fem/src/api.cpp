@@ -1669,6 +1669,35 @@ constexpr fullmag_fem_mesh_abi_record make_mesh_abi_record() {
     return record;
 }
 
+bool validate_fem_mechanics_desc_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc,
+    const char *entrypoint_name
+) {
+    if (desc == nullptr) {
+        fullmag_fem_set_handle_error(
+            handle,
+            std::string(entrypoint_name) + " received null mechanics descriptor");
+        return false;
+    }
+    if (desc->abi_version != FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION ||
+        desc->struct_size != sizeof(fullmag_fem_mechanics_desc_v1)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            std::string(entrypoint_name) + " received unsupported abi_version or struct_size");
+        return false;
+    }
+    if ((desc->region_count > 0 && desc->regions == nullptr) ||
+        (desc->boundary_condition_count > 0 && desc->boundary_conditions == nullptr) ||
+        (desc->acoustic_drive_count > 0 && desc->acoustic_drives == nullptr)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            std::string(entrypoint_name) + " received null array pointer with non-zero count");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 extern "C" {
@@ -7767,6 +7796,117 @@ int fullmag_fem_backend_upload_strain(
 
 int fullmag_fem_eigen_dense(fullmag_fem_eigen_dense_desc *desc) {
     return fullmag::fem::solve_dense_generalized_eigenproblem(desc);
+}
+
+int fullmag_fem_backend_configure_mechanics_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc
+) {
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_configure_mechanics_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!validate_fem_mechanics_desc_v1(
+            handle, desc, "fullmag_fem_backend_configure_mechanics_v1")) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    fullmag_fem_set_handle_error(
+        handle,
+        "fullmag_fem_backend_configure_mechanics_v1: native FEM mechanics solver is not yet attached");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+}
+
+int fullmag_fem_backend_get_gpu_mechanics_amg_coarse_relax_type_v1(
+    fullmag_fem_backend *handle,
+    int32_t *out_relax_type
+) {
+    if (out_relax_type == nullptr) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_get_gpu_mechanics_amg_coarse_relax_type_v1 received null out_relax_type");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_gpu_mechanics_amg_coarse_relax_type_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_relax_type = -1;
+    fullmag_fem_set_handle_error(
+        handle,
+        "fullmag_fem_backend_get_gpu_mechanics_amg_coarse_relax_type_v1: native FEM GPU mechanics AMG solver is not yet attached");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+}
+
+int fullmag_fem_backend_get_mechanics_solver_stats_v1(
+    fullmag_fem_backend *handle,
+    uint32_t *out_max_pcg_iters,
+    uint32_t *out_dt_refactor_count,
+    double *out_max_rel_residual
+) {
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_mechanics_solver_stats_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (out_max_pcg_iters == nullptr ||
+        out_dt_refactor_count == nullptr ||
+        out_max_rel_residual == nullptr) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_get_mechanics_solver_stats_v1 received null output pointer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_max_pcg_iters = 0;
+    *out_dt_refactor_count = 0;
+    *out_max_rel_residual = 0.0;
+    fullmag_fem_set_handle_error(
+        handle,
+        "fullmag_fem_backend_get_mechanics_solver_stats_v1: native FEM mechanics solver is not yet attached");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+}
+
+int fullmag_fem_solve_coupled_magnon_polaron_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    fullmag_fem_magnon_polaron_result_v1 *out
+) {
+    if (desc == nullptr || out == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_solve_coupled_magnon_polaron_v1 received null desc or out");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (desc->abi_version != FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION ||
+        desc->struct_size != sizeof(fullmag_fem_magnon_polaron_desc_v1)) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle,
+            "fullmag_fem_solve_coupled_magnon_polaron_v1 received unsupported abi_version or struct_size");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (desc->backend_handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_solve_coupled_magnon_polaron_v1 received null backend_handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!validate_fem_mechanics_desc_v1(
+            desc->backend_handle,
+            desc->mechanics,
+            "fullmag_fem_solve_coupled_magnon_polaron_v1")) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (out->out_omega_re_rad_s == nullptr ||
+        out->out_omega_im_rad_s == nullptr ||
+        out->out_hybridization_chi_ph == nullptr ||
+        out->out_max_block_residual == nullptr) {
+        fullmag_fem_set_handle_error(
+            desc->backend_handle,
+            "fullmag_fem_solve_coupled_magnon_polaron_v1 received null required output buffer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    fullmag_fem_set_handle_error(
+        desc->backend_handle,
+        "fullmag_fem_solve_coupled_magnon_polaron_v1: coupled FEM magnon-polaron solver is not yet attached");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
 }
 
 } // extern "C"

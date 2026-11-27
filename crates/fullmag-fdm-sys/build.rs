@@ -28,6 +28,7 @@ fn main() {
     generate_plan_desc_layout_assertions();
     generate_execution_receipt_layout_assertions();
     generate_execution_receipt_value_assertions();
+    generate_elastodynamics_abi_v1_assertions();
 
     if let Ok(lib_dir) = std::env::var("FULLMAG_FDM_LIB_DIR") {
         println!("cargo:rustc-link-search=native={}", lib_dir);
@@ -260,7 +261,7 @@ fn generate_execution_receipt_value_assertions() {
         operator_location_count, 5,
         "operator location value count drift"
     );
-    assert_eq!(operator_mask_count, 19, "operator mask value count drift");
+    assert_eq!(operator_mask_count, 23, "operator mask value count drift");
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(
         out_dir.join("execution_receipt_v1_value_assertions.rs"),
@@ -448,4 +449,160 @@ fn generate_plan_desc_layout_assertions() {
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     std::fs::write(out_dir.join("plan_desc_v2_layout_assertions.rs"), generated)
         .expect("writing generated plan descriptor layout assertions should succeed");
+}
+
+fn generate_elastodynamics_abi_v1_assertions() {
+    let structs: &[(&str, usize, usize, &[(&str, usize)])] = &[
+        (
+            "fullmag_fdm_elastic_material_v1",
+            480,
+            8,
+            &[
+                ("density_kg_m3", 0),
+                ("c_voigt_upper_pa", 8),
+                ("eta_voigt_upper_pas", 176),
+                ("rayleigh_gamma_inv_s", 344),
+                ("b_mel_sym_pa", 352),
+                ("crystal_rot_row_major", 400),
+                ("symmetry_class", 472),
+                ("reserved0", 476),
+            ],
+        ),
+        (
+            "fullmag_fdm_mech_bc_desc_v1",
+            56,
+            8,
+            &[
+                ("face_id", 0),
+                ("kind", 4),
+                ("absorber_cells", 8),
+                ("drive_expr_id", 12),
+                ("target_reflection", 16),
+                ("cfs_f0_hz", 24),
+                ("prescribed_value", 32),
+            ],
+        ),
+        (
+            "fullmag_fdm_acoustic_drive_desc_v1",
+            136,
+            8,
+            &[
+                ("drive_kind", 0),
+                ("face_id", 4),
+                ("geometry_params", 8),
+                ("waveform_params", 72),
+            ],
+        ),
+        (
+            "fullmag_fdm_mech_checkpoint_v1",
+            48,
+            8,
+            &[
+                ("abi_version", 0),
+                ("struct_size", 4),
+                ("pitched_element_count", 8),
+                ("u_xyz_host", 16),
+                ("v_xyz_host", 24),
+                ("pml_psi_host", 32),
+                ("pml_psi_bytes", 40),
+            ],
+        ),
+        (
+            "fullmag_fdm_elastodynamics_desc_v1",
+            200,
+            8,
+            &[
+                ("abi_version", 0),
+                ("struct_size", 4),
+                ("mode", 8),
+                ("layout", 12),
+                ("linear_solver", 16),
+                ("mech_grid", 24),
+                ("mag_subgrid_offset", 64),
+                ("include_rotational_mel", 76),
+                ("hht_alpha", 80),
+                ("cfl_safety", 88),
+                ("linear_tol", 96),
+                ("adaptive_u_atol_m", 104),
+                ("adaptive_u_rtol", 112),
+                ("thermal_temperature_k", 120),
+                ("thermal_rng_seed", 128),
+                ("linear_max_iter", 136),
+                ("material_count", 140),
+                ("materials", 144),
+                ("domain_mask", 152),
+                ("material_id", 160),
+                ("cell_count", 168),
+                ("boundary_conditions", 176),
+                ("boundary_condition_count", 184),
+                ("acoustic_drive_count", 188),
+                ("acoustic_drives", 192),
+            ],
+        ),
+        (
+            "fullmag_fdm_floquet_1d_desc_v1",
+            96,
+            8,
+            &[
+                ("abi_version", 0),
+                ("struct_size", 4),
+                ("elastodynamics", 8),
+                ("m0_layers_xyz", 16),
+                ("u0_layers_xyz", 24),
+                ("k_xy_rad_per_m", 32),
+                ("gyromagnetic_ratio", 40),
+                ("gilbert_alpha", 48),
+                ("external_field_a_per_m", 56),
+                ("nz_mag", 80),
+                ("nz_mech", 84),
+                ("k_point_count", 88),
+                ("requested_mode_count", 92),
+            ],
+        ),
+        (
+            "fullmag_fdm_floquet_1d_result_v1",
+            32,
+            8,
+            &[
+                ("out_omega_re_rad_s", 0),
+                ("out_omega_im_rad_s", 8),
+                ("out_hybridization_chi_ph", 16),
+                ("out_eigenvectors_re_im", 24),
+            ],
+        ),
+    ];
+
+    let mut generated = String::from(
+        "const _: () = {\n\
+         \x20   assert!(FULLMAG_FDM_ERR_UNSUPPORTED == -7);\n\
+         \x20   assert!(FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 == 1);\n\
+         \x20   assert!(FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 == (1_u64 << 2));\n\
+         \x20   assert!(FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_VERLET == (1_u64 << 19));\n\
+         \x20   assert!(FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_IMEX_Z == (1_u64 << 20));\n\
+         \x20   assert!(FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE == (1_u64 << 21));\n\
+         \x20   assert!(FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE == (1_u64 << 22));\n\
+         \x20   assert!(std::mem::size_of::<fullmag_fdm_mech_mode>() == 4);\n\
+         \x20   assert!(std::mem::size_of::<fullmag_fdm_mech_layout>() == 4);\n\
+         \x20   assert!(std::mem::size_of::<fullmag_fdm_mech_linear_solver>() == 4);\n\
+         \x20   assert!(std::mem::size_of::<fullmag_fdm_mech_bc_kind>() == 4);\n",
+    );
+    for (struct_name, size, align, fields) in structs {
+        generated.push_str(&format!(
+            "    assert!(std::mem::size_of::<{struct_name}>() == {size});\n\
+             \x20   assert!(std::mem::align_of::<{struct_name}>() == {align});\n"
+        ));
+        for (field, offset) in *fields {
+            generated.push_str(&format!(
+                "    assert!(std::mem::offset_of!({struct_name}, {field}) == {offset});\n"
+            ));
+        }
+    }
+    generated.push_str("};\n");
+
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    std::fs::write(
+        out_dir.join("elastodynamics_abi_v1_layout_assertions.rs"),
+        generated,
+    )
+    .expect("writing generated elastodynamics ABI v1 layout assertions should succeed");
 }

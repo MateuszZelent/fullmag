@@ -4387,3 +4387,191 @@ void fullmag_fdm_backend_destroy(fullmag_fdm_backend *handle) {
     delete ctx;
 #endif
 }
+
+/* ── Append-only FDM Elastodynamics, Floquet 1D & CPU HPC ABI v1 ── */
+
+namespace {
+
+int validate_elastodynamics_desc_v1(
+    const fullmag_fdm_elastodynamics_desc_v1 *desc)
+{
+    if (desc == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (desc->abi_version != FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 ||
+        desc->struct_size != sizeof(fullmag_fdm_elastodynamics_desc_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    if ((desc->material_count > 0 && desc->materials == nullptr) ||
+        (desc->cell_count > 0 &&
+         (desc->domain_mask == nullptr || desc->material_id == nullptr)) ||
+        (desc->boundary_condition_count > 0 &&
+         desc->boundary_conditions == nullptr) ||
+        (desc->acoustic_drive_count > 0 &&
+         desc->acoustic_drives == nullptr)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+}
+
+int validate_mech_checkpoint_v1(
+    const fullmag_fdm_mech_checkpoint_v1 *ckpt)
+{
+    if (ckpt == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ckpt->abi_version != FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 ||
+        ckpt->struct_size != sizeof(fullmag_fdm_mech_checkpoint_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    if ((ckpt->pitched_element_count > 0 &&
+         (ckpt->u_xyz_host == nullptr || ckpt->v_xyz_host == nullptr)) ||
+        (ckpt->pml_psi_bytes > 0 && ckpt->pml_psi_host == nullptr)) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+}
+
+} // namespace
+
+int fullmag_fdm_context_bind_elastodynamics_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_elastodynamics_desc_v1 *desc)
+{
+    if (handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int desc_status = validate_elastodynamics_desc_v1(desc);
+    if (desc_status != FULLMAG_FDM_OK) {
+#if FULLMAG_HAS_CUDA
+        auto *ctx = reinterpret_cast<Context *>(handle);
+        ctx->last_error = desc_status == FULLMAG_FDM_ERR_ABI
+            ? "fullmag_fdm_context_bind_elastodynamics_v1 ABI version/size mismatch"
+            : "fullmag_fdm_context_bind_elastodynamics_v1 invalid descriptor";
+#endif
+        return desc_status;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    ctx->last_error =
+        "fullmag_fdm_context_bind_elastodynamics_v1: FDM GPU elastodynamics solver not yet attached";
+#endif
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_get_mech_checkpoint_v1(
+    const fullmag_fdm_backend *handle,
+    fullmag_fdm_mech_checkpoint_v1 *out_ckpt)
+{
+    if (handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int ckpt_status = validate_mech_checkpoint_v1(out_ckpt);
+    if (ckpt_status != FULLMAG_FDM_OK) {
+        return ckpt_status;
+    }
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_set_mech_checkpoint_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mech_checkpoint_v1 *ckpt)
+{
+    if (handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const int ckpt_status = validate_mech_checkpoint_v1(ckpt);
+    if (ckpt_status != FULLMAG_FDM_OK) {
+#if FULLMAG_HAS_CUDA
+        auto *ctx = reinterpret_cast<Context *>(handle);
+        ctx->last_error = ckpt_status == FULLMAG_FDM_ERR_ABI
+            ? "fullmag_fdm_set_mech_checkpoint_v1 ABI version/size mismatch"
+            : "fullmag_fdm_set_mech_checkpoint_v1 invalid checkpoint descriptor";
+#endif
+        return ckpt_status;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    ctx->last_error =
+        "fullmag_fdm_set_mech_checkpoint_v1: FDM mechanical checkpoint restore not yet attached";
+#endif
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_solve_floquet_1d_v1(
+    const fullmag_fdm_floquet_1d_desc_v1 *desc,
+    fullmag_fdm_floquet_1d_result_v1 *out)
+{
+    if (desc == nullptr || out == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (desc->abi_version != FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 ||
+        desc->struct_size != sizeof(fullmag_fdm_floquet_1d_desc_v1)) {
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    const int desc_status = validate_elastodynamics_desc_v1(desc->elastodynamics);
+    if (desc_status != FULLMAG_FDM_OK) {
+        return desc_status;
+    }
+    if (out->out_omega_re_rad_s == nullptr ||
+        out->out_omega_im_rad_s == nullptr ||
+        out->out_hybridization_chi_ph == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_cpu_hpc_backend_create_v1(
+    const fullmag_fdm_elastodynamics_desc_v1 *desc,
+    fullmag_fdm_cpu_hpc_backend **out_handle)
+{
+    if (out_handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    *out_handle = nullptr;
+    const int desc_status = validate_elastodynamics_desc_v1(desc);
+    if (desc_status != FULLMAG_FDM_OK) {
+        return desc_status;
+    }
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_cpu_hpc_solve_quasistatic_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_soa,
+    double *out_u_soa,
+    double *out_rel_residual)
+{
+    if (handle == nullptr || m_soa == nullptr ||
+        out_u_soa == nullptr || out_rel_residual == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+int fullmag_fdm_cpu_hpc_step_elastodynamics_v1(
+    fullmag_fdm_cpu_hpc_backend *handle,
+    const double *m_start_soa,
+    const double *dm_dt_soa,
+    double t0_s,
+    double dt_stage_s,
+    double *out_h_mel_soa,
+    double *out_eta_u)
+{
+    if (handle == nullptr || m_start_soa == nullptr || dm_dt_soa == nullptr ||
+        out_h_mel_soa == nullptr || out_eta_u == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (!std::isfinite(t0_s) || !std::isfinite(dt_stage_s) || dt_stage_s <= 0.0) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+}
+
+void fullmag_fdm_cpu_hpc_backend_destroy_v1(
+    fullmag_fdm_cpu_hpc_backend *handle)
+{
+    if (handle == nullptr) {
+        return;
+    }
+}

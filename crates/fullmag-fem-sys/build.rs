@@ -88,6 +88,140 @@ fn generate_gpu_execution_receipt_abi_assertions(out_dir: &std::path::Path) {
     .expect("writing GPU execution receipt ABI assertions should succeed");
 }
 
+fn generate_mechanics_abi_v1_assertions(out_dir: &std::path::Path) {
+    let structs: &[(&str, usize, usize, &[(&str, usize)])] = &[
+        (
+            "fullmag_fem_elastic_region_desc_v1",
+            472,
+            8,
+            &[
+                ("cell_marker", 0),
+                ("symmetry_class", 4),
+                ("density_kg_per_m3", 8),
+                ("c_voigt_upper_pa", 16),
+                ("crystal_rotation_row_major", 184),
+                ("eta_mass_per_s", 256),
+                ("eta_kv_voigt_upper_pa_s", 264),
+                ("b_mel_constants_pa", 432),
+                ("include_lattice_rotation", 464),
+                ("reserved_pad", 468),
+            ],
+        ),
+        (
+            "fullmag_fem_mech_bc_desc_v1",
+            64,
+            8,
+            &[
+                ("facet_marker", 0),
+                ("bc_kind", 4),
+                ("value_xyz", 8),
+                ("pml_width_m", 32),
+                ("pml_target_reflection", 40),
+                ("pml_f0_hz", 48),
+                ("waveform_drive_index", 56),
+                ("reserved_pad", 60),
+            ],
+        ),
+        (
+            "fullmag_fem_acoustic_drive_desc_v1",
+            136,
+            8,
+            &[
+                ("drive_kind", 0),
+                ("target_marker", 4),
+                ("geometry_params", 8),
+                ("waveform_params", 72),
+            ],
+        ),
+        (
+            "fullmag_fem_mechanics_desc_v1",
+            128,
+            8,
+            &[
+                ("abi_version", 0),
+                ("struct_size", 4),
+                ("mode", 8),
+                ("displacement_order", 12),
+                ("time_scheme", 16),
+                ("linear_solver_policy", 20),
+                ("rho_inf", 24),
+                ("mech_rel_tol", 32),
+                ("dt_refactor_min_ratio", 40),
+                ("dt_refactor_max_ratio", 48),
+                ("max_frozen_pcg_iters", 56),
+                ("strong_coupling_corrector", 60),
+                ("thermal_temperature_k", 64),
+                ("thermal_rng_seed", 72),
+                ("regions", 80),
+                ("region_count", 88),
+                ("boundary_conditions", 96),
+                ("boundary_condition_count", 104),
+                ("acoustic_drives", 112),
+                ("acoustic_drive_count", 120),
+            ],
+        ),
+        (
+            "fullmag_fem_magnon_polaron_desc_v1",
+            88,
+            8,
+            &[
+                ("abi_version", 0),
+                ("struct_size", 4),
+                ("backend_handle", 8),
+                ("mechanics", 16),
+                ("m0_nodal_soa", 24),
+                ("u0_mech_nodal", 32),
+                ("k_vectors_rad_per_m", 40),
+                ("frequencies_hz", 48),
+                ("target_omega_rad_s", 56),
+                ("modal_residual_tol", 64),
+                ("k_point_count", 72),
+                ("freq_count", 76),
+                ("requested_mode_count", 80),
+                ("waveguide_2p5d_axis_z", 84),
+            ],
+        ),
+        (
+            "fullmag_fem_magnon_polaron_result_v1",
+            40,
+            8,
+            &[
+                ("out_omega_re_rad_s", 0),
+                ("out_omega_im_rad_s", 8),
+                ("out_hybridization_chi_ph", 16),
+                ("out_max_block_residual", 24),
+                ("out_modes_q_u_re_im", 32),
+            ],
+        ),
+    ];
+
+    let mut generated = String::from(
+        "const _: () = {\n\
+         \x20   assert!(FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION == 1);\n\
+         \x20   assert!(FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION == (1_u64 << 13));\n\
+         \x20   assert!(FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE == (1_u64 << 14));\n\
+         \x20   assert!(FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG == (1_u64 << 15));\n\
+         \x20   assert!(FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG == (1_u64 << 16));\n",
+    );
+    for (struct_name, size, align, fields) in structs {
+        generated.push_str(&format!(
+            "    assert!(std::mem::size_of::<{struct_name}>() == {size});\n\
+             \x20   assert!(std::mem::align_of::<{struct_name}>() == {align});\n"
+        ));
+        for (field, offset) in *fields {
+            generated.push_str(&format!(
+                "    assert!(std::mem::offset_of!({struct_name}, {field}) == {offset});\n"
+            ));
+        }
+    }
+    generated.push_str("};\n");
+    std::fs::write(
+        out_dir.join("mechanics_abi_v1_layout_assertions.rs"),
+        generated,
+    )
+    .expect("writing FEM mechanics ABI v1 layout assertions should succeed");
+}
+
 fn emit_unix_runtime_rpath(path: &str) {
     // Cargo's target may differ from the host running this build script.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -124,6 +258,7 @@ fn cargo_makeflags_for_unix_makefiles(
 fn main() {
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     generate_gpu_execution_receipt_abi_assertions(&out_dir);
+    generate_mechanics_abi_v1_assertions(&out_dir);
     // Capsules preserve source mtimes. A later capture can therefore contain
     // changed C++ older than objects built by an earlier concurrent job.
     println!("cargo:rerun-if-env-changed=FULLMAG_SOURCE_SNAPSHOT_SHA256");

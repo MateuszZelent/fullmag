@@ -60,6 +60,12 @@ pub const FULLMAG_FEM_GPU_OPERATOR_NONLINEAR_CG: u64 = 1 << 11;
 /// The linear solve applied a sparse direct factorization; no Krylov iteration
 /// and no preconditioner ran. Excludes `FULLMAG_FEM_GPU_OPERATOR_PRECONDITIONER`.
 pub const FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE: u64 = 1 << 12;
+/// Append-only coupled mechanics GPU operator bits (13..16).
+pub const FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION: u64 = 1 << 13;
+pub const FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE: u64 = 1 << 14;
+pub const FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG: u64 = 1 << 15;
+pub const FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG: u64 = 1 << 16;
+pub const FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION: u32 = 1;
 /// `fullmag_fem_gpu_demag_linear_solver_v1` values.
 pub const FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_UNAVAILABLE: u32 = 0;
 pub const FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_HYPRE_KRYLOV: u32 = 1;
@@ -3870,6 +3876,125 @@ extern "C" {
     /// Returns `FULLMAG_FEM_ERR_UNAVAILABLE` (-2) when the GPU/cuSolver stack
     /// is not compiled in; the caller should fall back to the CPU path.
     pub fn fullmag_fem_eigen_dense(desc: *mut fullmag_fem_eigen_dense_desc) -> i32;
+}
+
+// ── Append-only FEM Mechanics & Coupled Magnon-Polaron ABI v1 ──
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_elastic_region_desc_v1 {
+    pub cell_marker: u32,
+    pub symmetry_class: u32,
+    pub density_kg_per_m3: f64,
+    pub c_voigt_upper_pa: [f64; 21],
+    pub crystal_rotation_row_major: [f64; 9],
+    pub eta_mass_per_s: f64,
+    pub eta_kv_voigt_upper_pa_s: [f64; 21],
+    pub b_mel_constants_pa: [f64; 4],
+    pub include_lattice_rotation: u32,
+    pub reserved_pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_mech_bc_desc_v1 {
+    pub facet_marker: u32,
+    pub bc_kind: u32,
+    pub value_xyz: [f64; 3],
+    pub pml_width_m: f64,
+    pub pml_target_reflection: f64,
+    pub pml_f0_hz: f64,
+    pub waveform_drive_index: u32,
+    pub reserved_pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_acoustic_drive_desc_v1 {
+    pub drive_kind: u32,
+    pub target_marker: u32,
+    pub geometry_params: [f64; 8],
+    pub waveform_params: [f64; 8],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_mechanics_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub mode: u32,
+    pub displacement_order: u32,
+    pub time_scheme: u32,
+    pub linear_solver_policy: u32,
+    pub rho_inf: f64,
+    pub mech_rel_tol: f64,
+    pub dt_refactor_min_ratio: f64,
+    pub dt_refactor_max_ratio: f64,
+    pub max_frozen_pcg_iters: u32,
+    pub strong_coupling_corrector: u32,
+    pub thermal_temperature_k: f64,
+    pub thermal_rng_seed: u64,
+    pub regions: *const fullmag_fem_elastic_region_desc_v1,
+    pub region_count: u64,
+    pub boundary_conditions: *const fullmag_fem_mech_bc_desc_v1,
+    pub boundary_condition_count: u64,
+    pub acoustic_drives: *const fullmag_fem_acoustic_drive_desc_v1,
+    pub acoustic_drive_count: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_magnon_polaron_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub backend_handle: *mut fullmag_fem_backend,
+    pub mechanics: *const fullmag_fem_mechanics_desc_v1,
+    pub m0_nodal_soa: *const f64,
+    pub u0_mech_nodal: *const f64,
+    pub k_vectors_rad_per_m: *const f64,
+    pub frequencies_hz: *const f64,
+    pub target_omega_rad_s: f64,
+    pub modal_residual_tol: f64,
+    pub k_point_count: u32,
+    pub freq_count: u32,
+    pub requested_mode_count: u32,
+    pub waveguide_2p5d_axis_z: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_magnon_polaron_result_v1 {
+    pub out_omega_re_rad_s: *mut f64,
+    pub out_omega_im_rad_s: *mut f64,
+    pub out_hybridization_chi_ph: *mut f64,
+    pub out_max_block_residual: *mut f64,
+    pub out_modes_q_u_re_im: *mut f64,
+}
+
+include!(concat!(
+    env!("OUT_DIR"),
+    "/mechanics_abi_v1_layout_assertions.rs"
+));
+
+extern "C" {
+    pub fn fullmag_fem_backend_configure_mechanics_v1(
+        handle: *mut fullmag_fem_backend,
+        desc: *const fullmag_fem_mechanics_desc_v1,
+    ) -> i32;
+    pub fn fullmag_fem_backend_get_gpu_mechanics_amg_coarse_relax_type_v1(
+        handle: *mut fullmag_fem_backend,
+        out_relax_type: *mut i32,
+    ) -> i32;
+    pub fn fullmag_fem_backend_get_mechanics_solver_stats_v1(
+        handle: *mut fullmag_fem_backend,
+        out_max_pcg_iters: *mut u32,
+        out_dt_refactor_count: *mut u32,
+        out_max_rel_residual: *mut f64,
+    ) -> i32;
+    pub fn fullmag_fem_solve_coupled_magnon_polaron_v1(
+        desc: *const fullmag_fem_magnon_polaron_desc_v1,
+        out: *mut fullmag_fem_magnon_polaron_result_v1,
+    ) -> i32;
 }
 
 // ── FND-010: compile-time FFI enum parity checks ──

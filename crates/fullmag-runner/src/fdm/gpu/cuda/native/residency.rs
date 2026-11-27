@@ -48,7 +48,7 @@ fn finalize_receipt_result<T>(
     }
 }
 
-const KNOWN_OPERATOR_MASK: u64 = (1_u64 << 19) - 1;
+const KNOWN_OPERATOR_MASK: u64 = (1_u64 << 23) - 1;
 
 #[cfg(test)]
 pub(super) fn known_operator_mask() -> u64 {
@@ -1352,6 +1352,26 @@ pub(super) fn query_execution_receipt(
             ffi::FULLMAG_FDM_OPERATOR_GPU_TRANSPORT,
             "gpu_transport",
             "cuda_m1_transport",
+        ),
+        (
+            ffi::FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_VERLET,
+            "elastodynamics_verlet",
+            "cuda_elastodynamics_verlet",
+        ),
+        (
+            ffi::FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_IMEX_Z,
+            "elastodynamics_imex_z",
+            "cuda_elastodynamics_imex_z",
+        ),
+        (
+            ffi::FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE,
+            "mech_direct_solve",
+            "cuda_mech_cudss_direct",
+        ),
+        (
+            ffi::FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE,
+            "mech_iterative_solve",
+            "cuda_mech_iterative_solve",
         ),
     ] {
         push_operator(

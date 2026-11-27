@@ -3707,6 +3707,15 @@ typedef enum {
  * and requires FULLMAG_FEM_GPU_OPERATOR_DEMAG_SOLVE (docs/physics/0997).
  */
 #define FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE (UINT64_C(1) << 12)
+/*
+ * Append-only coupled mechanics GPU operators (bits 13..16).
+ * FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE excludes
+ * FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG.
+ */
+#define FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION (UINT64_C(1) << 13)
+#define FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE (UINT64_C(1) << 14)
+#define FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG (UINT64_C(1) << 15)
+#define FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG (UINT64_C(1) << 16)
 
 typedef struct {
     uint32_t abi_version;
@@ -4523,6 +4532,204 @@ typedef struct {
 } fullmag_fem_eigen_dense_desc;
 
 FULLMAG_FEM_API int fullmag_fem_eigen_dense(fullmag_fem_eigen_dense_desc *desc);
+
+/* ── Append-only FEM Mechanics & Coupled Magnon-Polaron ABI v1 ── */
+
+#define FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION 1u
+
+typedef struct fullmag_fem_elastic_region_desc_v1 {
+    uint32_t cell_marker;              /* canonical region marker in Omega_mech (> 0) */
+    uint32_t symmetry_class;           /* 0=Isotropic, 1=Cubic, 2=Hexagonal, 3=Trigonal3m, 4=Tetragonal, 5=Orthorhombic, 6=AnisotropicVoigt21 */
+    double density_kg_per_m3;
+    double c_voigt_upper_pa[21];       /* row-major upper triangle of 6x6 Voigt stiffness [11,22,33,23,13,12] */
+    double crystal_rotation_row_major[9]; /* R in SO(3): crystal axes -> lab frame */
+    double eta_mass_per_s;             /* mass-proportional damping eta_M >= 0 */
+    double eta_kv_voigt_upper_pa_s[21];/* Kelvin-Voigt viscosity eta_KV >= 0 */
+    double b_mel_constants_pa[4];      /* [B1, B2, 0, 0] for cubic or [B1..B4] for hexagonal */
+    uint32_t include_lattice_rotation; /* 0 or 1 (Melcher rotational stress sigma^rot) */
+    uint32_t reserved_pad;
+} fullmag_fem_elastic_region_desc_v1;
+
+typedef struct fullmag_fem_mech_bc_desc_v1 {
+    uint32_t facet_marker;
+    uint32_t bc_kind;                  /* 1=DirichletClamped, 2=SlipNormal, 3=TractionDrive, 4=LysmerKuhlemeyer, 5=AdeCfsPml */
+    double value_xyz[3];               /* u_D [m] or t_drive [Pa] */
+    double pml_width_m;                /* for bc_kind == 5 (AdeCfsPml) */
+    double pml_target_reflection;      /* R_0 */
+    double pml_f0_hz;                  /* f_0 [Hz] */
+    uint32_t waveform_drive_index;
+    uint32_t reserved_pad;
+} fullmag_fem_mech_bc_desc_v1;
+
+typedef struct fullmag_fem_acoustic_drive_desc_v1 {
+    uint32_t drive_kind;               /* 1=IdtSurface, 2=PicosecondLaserStrain, 3=HarmonicTraction */
+    uint32_t target_marker;            /* facet_marker or cell_marker */
+    double geometry_params[8];
+    double waveform_params[8];
+} fullmag_fem_acoustic_drive_desc_v1;
+
+typedef struct fullmag_fem_mechanics_desc_v1 {
+    uint32_t abi_version;              /* FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION */
+    uint32_t struct_size;              /* sizeof(fullmag_fem_mechanics_desc_v1) */
+    uint32_t mode;                     /* 0=Disabled, 1=PrescribedStrain, 2=Quasistatic, 3=Elastodynamic */
+    uint32_t displacement_order;       /* p_u in {1, 2} */
+    uint32_t time_scheme;              /* 1=GeneralizedAlpha, 2=CentralDifference, 3=TangentPlaneImex */
+    uint32_t linear_solver_policy;     /* 0=Auto, 1=CudssDirect, 2=MklPardiso, 3=Mumps, 4=HypreBoomerAmg */
+    double rho_inf;
+    double mech_rel_tol;
+    double dt_refactor_min_ratio;      /* default 0.80 (opt. 0.50) */
+    double dt_refactor_max_ratio;      /* default 1.25 (opt. 2.00) */
+    uint32_t max_frozen_pcg_iters;     /* budget 12 for [0.80,1.25] or 24 for [0.50,2.00]; explicit ||b-Ax||_2 acceptance */
+    uint32_t strong_coupling_corrector;
+    double thermal_temperature_k;
+    uint64_t thermal_rng_seed;
+    const fullmag_fem_elastic_region_desc_v1 *regions;
+    uint64_t region_count;
+    const fullmag_fem_mech_bc_desc_v1 *boundary_conditions;
+    uint64_t boundary_condition_count;
+    const fullmag_fem_acoustic_drive_desc_v1 *acoustic_drives;
+    uint64_t acoustic_drive_count;
+} fullmag_fem_mechanics_desc_v1;
+
+typedef struct fullmag_fem_magnon_polaron_desc_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    fullmag_fem_backend *backend_handle;
+    const fullmag_fem_mechanics_desc_v1 *mechanics;
+    const double *m0_nodal_soa;
+    const double *u0_mech_nodal;
+    const double *k_vectors_rad_per_m; /* 3 * k_point_count */
+    const double *frequencies_hz;      /* freq_count (for driven_response; NULL for modal_eigen) */
+    double target_omega_rad_s;
+    double modal_residual_tol;         /* default 1e-8 */
+    uint32_t k_point_count;
+    uint32_t freq_count;
+    uint32_t requested_mode_count;
+    uint32_t waveguide_2p5d_axis_z;    /* 0=3D Floquet, 1=2.5D xy cross-section with e^{-i k_z z} */
+} fullmag_fem_magnon_polaron_desc_v1;
+
+typedef struct fullmag_fem_magnon_polaron_result_v1 {
+    double *out_omega_re_rad_s;
+    double *out_omega_im_rad_s;
+    double *out_hybridization_chi_ph;
+    double *out_max_block_residual;
+    double *out_modes_q_u_re_im;       /* optional eigenmodes / driven-response buffer */
+} fullmag_fem_magnon_polaron_result_v1;
+
+#if defined(__cplusplus)
+static_assert(sizeof(fullmag_fem_gpu_execution_receipt_v1) == 136,
+              "frozen fullmag_fem_gpu_execution_receipt_v1 size changed");
+
+static_assert(sizeof(fullmag_fem_elastic_region_desc_v1) == 472,
+              "fullmag_fem_elastic_region_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fem_elastic_region_desc_v1) == 8,
+              "fullmag_fem_elastic_region_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_elastic_region_desc_v1, cell_marker) == 0, "cell_marker offset");
+static_assert(offsetof(fullmag_fem_elastic_region_desc_v1, symmetry_class) == 4, "symmetry_class offset");
+static_assert(offsetof(fullmag_fem_elastic_region_desc_v1, density_kg_per_m3) == 8, "density_kg_per_m3 offset");
+static_assert(offsetof(fullmag_fem_elastic_region_desc_v1, c_voigt_upper_pa) == 16, "c_voigt_upper_pa offset");
+static_assert(offsetof(fullmag_fem_elastic_region_desc_v1, crystal_rotation_row_major) == 184, "crystal_rotation_row_major offset");
+static_assert(offsetof(fullmag_fem_elastic_region_desc_v1, eta_mass_per_s) == 256, "eta_mass_per_s offset");
+static_assert(offsetof(fullmag_fem_elastic_region_desc_v1, eta_kv_voigt_upper_pa_s) == 264, "eta_kv_voigt_upper_pa_s offset");
+static_assert(offsetof(fullmag_fem_elastic_region_desc_v1, b_mel_constants_pa) == 432, "b_mel_constants_pa offset");
+static_assert(offsetof(fullmag_fem_elastic_region_desc_v1, include_lattice_rotation) == 464, "include_lattice_rotation offset");
+static_assert(offsetof(fullmag_fem_elastic_region_desc_v1, reserved_pad) == 468, "reserved_pad offset");
+
+static_assert(sizeof(fullmag_fem_mech_bc_desc_v1) == 64,
+              "fullmag_fem_mech_bc_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mech_bc_desc_v1) == 8,
+              "fullmag_fem_mech_bc_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mech_bc_desc_v1, facet_marker) == 0, "facet_marker offset");
+static_assert(offsetof(fullmag_fem_mech_bc_desc_v1, bc_kind) == 4, "bc_kind offset");
+static_assert(offsetof(fullmag_fem_mech_bc_desc_v1, value_xyz) == 8, "value_xyz offset");
+static_assert(offsetof(fullmag_fem_mech_bc_desc_v1, pml_width_m) == 32, "pml_width_m offset");
+static_assert(offsetof(fullmag_fem_mech_bc_desc_v1, pml_target_reflection) == 40, "pml_target_reflection offset");
+static_assert(offsetof(fullmag_fem_mech_bc_desc_v1, pml_f0_hz) == 48, "pml_f0_hz offset");
+static_assert(offsetof(fullmag_fem_mech_bc_desc_v1, waveform_drive_index) == 56, "waveform_drive_index offset");
+static_assert(offsetof(fullmag_fem_mech_bc_desc_v1, reserved_pad) == 60, "reserved_pad offset");
+
+static_assert(sizeof(fullmag_fem_acoustic_drive_desc_v1) == 136,
+              "fullmag_fem_acoustic_drive_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fem_acoustic_drive_desc_v1) == 8,
+              "fullmag_fem_acoustic_drive_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_acoustic_drive_desc_v1, drive_kind) == 0, "drive_kind offset");
+static_assert(offsetof(fullmag_fem_acoustic_drive_desc_v1, target_marker) == 4, "target_marker offset");
+static_assert(offsetof(fullmag_fem_acoustic_drive_desc_v1, geometry_params) == 8, "geometry_params offset");
+static_assert(offsetof(fullmag_fem_acoustic_drive_desc_v1, waveform_params) == 72, "waveform_params offset");
+
+static_assert(sizeof(fullmag_fem_mechanics_desc_v1) == 128,
+              "fullmag_fem_mechanics_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fem_mechanics_desc_v1) == 8,
+              "fullmag_fem_mechanics_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, abi_version) == 0, "abi_version offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, struct_size) == 4, "struct_size offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, mode) == 8, "mode offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, displacement_order) == 12, "displacement_order offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, time_scheme) == 16, "time_scheme offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, linear_solver_policy) == 20, "linear_solver_policy offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, rho_inf) == 24, "rho_inf offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, mech_rel_tol) == 32, "mech_rel_tol offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, dt_refactor_min_ratio) == 40, "dt_refactor_min_ratio offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, dt_refactor_max_ratio) == 48, "dt_refactor_max_ratio offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, max_frozen_pcg_iters) == 56, "max_frozen_pcg_iters offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, strong_coupling_corrector) == 60, "strong_coupling_corrector offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, thermal_temperature_k) == 64, "thermal_temperature_k offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, thermal_rng_seed) == 72, "thermal_rng_seed offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, regions) == 80, "regions offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, region_count) == 88, "region_count offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, boundary_conditions) == 96, "boundary_conditions offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, boundary_condition_count) == 104, "boundary_condition_count offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, acoustic_drives) == 112, "acoustic_drives offset");
+static_assert(offsetof(fullmag_fem_mechanics_desc_v1, acoustic_drive_count) == 120, "acoustic_drive_count offset");
+
+static_assert(sizeof(fullmag_fem_magnon_polaron_desc_v1) == 88,
+              "fullmag_fem_magnon_polaron_desc_v1 size mismatch");
+static_assert(alignof(fullmag_fem_magnon_polaron_desc_v1) == 8,
+              "fullmag_fem_magnon_polaron_desc_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, abi_version) == 0, "abi_version offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, struct_size) == 4, "struct_size offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, backend_handle) == 8, "backend_handle offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, mechanics) == 16, "mechanics offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, m0_nodal_soa) == 24, "m0_nodal_soa offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, u0_mech_nodal) == 32, "u0_mech_nodal offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, k_vectors_rad_per_m) == 40, "k_vectors_rad_per_m offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, frequencies_hz) == 48, "frequencies_hz offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, target_omega_rad_s) == 56, "target_omega_rad_s offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, modal_residual_tol) == 64, "modal_residual_tol offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, k_point_count) == 72, "k_point_count offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, freq_count) == 76, "freq_count offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, requested_mode_count) == 80, "requested_mode_count offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_desc_v1, waveguide_2p5d_axis_z) == 84, "waveguide_2p5d_axis_z offset");
+
+static_assert(sizeof(fullmag_fem_magnon_polaron_result_v1) == 40,
+              "fullmag_fem_magnon_polaron_result_v1 size mismatch");
+static_assert(alignof(fullmag_fem_magnon_polaron_result_v1) == 8,
+              "fullmag_fem_magnon_polaron_result_v1 align mismatch");
+static_assert(offsetof(fullmag_fem_magnon_polaron_result_v1, out_omega_re_rad_s) == 0, "out_omega_re_rad_s offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_result_v1, out_omega_im_rad_s) == 8, "out_omega_im_rad_s offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_result_v1, out_hybridization_chi_ph) == 16, "out_hybridization_chi_ph offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_result_v1, out_max_block_residual) == 24, "out_max_block_residual offset");
+static_assert(offsetof(fullmag_fem_magnon_polaron_result_v1, out_modes_q_u_re_im) == 32, "out_modes_q_u_re_im offset");
+#endif
+
+FULLMAG_FEM_API int fullmag_fem_backend_configure_mechanics_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc
+);
+FULLMAG_FEM_API int fullmag_fem_backend_get_gpu_mechanics_amg_coarse_relax_type_v1(
+    fullmag_fem_backend *handle,
+    int32_t *out_relax_type
+);
+FULLMAG_FEM_API int fullmag_fem_backend_get_mechanics_solver_stats_v1(
+    fullmag_fem_backend *handle,
+    uint32_t *out_max_pcg_iters,
+    uint32_t *out_dt_refactor_count,
+    double *out_max_rel_residual
+);
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    fullmag_fem_magnon_polaron_result_v1 *out
+);
 
 #ifdef __cplusplus
 }
