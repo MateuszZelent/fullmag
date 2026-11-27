@@ -14,6 +14,7 @@
  */
 
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "fsal_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -172,6 +173,11 @@ static bool compute_rhs_into(Context &ctx, DeviceVectorField &rhs_out,
 
 /* ── Full RK4 step ── */
 
+__global__ void rk4_elasto_scale_buf_kernel(double * __restrict__ buf, uint64_t len, double scale) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < len) buf[i] *= scale;
+}
+
 void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats) {
     int n = static_cast<int>(ctx.cell_count);
     int grid = (n + 255) / 256;
@@ -182,6 +188,20 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
 
     // Save original m
     copy_field_d2d(ctx.tmp, ctx.m, ctx.cell_count);
+
+    if (ctx.elasto_ws != nullptr) {
+        auto *ws = ctx.elasto_ws;
+        if (!elastodynamics::elasto_snapshot_state_to_pre_step(ctx, nullptr)) return;
+        if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time, false, nullptr)) return;
+        } else {
+            if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.tmp, ws->d_hermite_m0, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time, true, nullptr)) {
+                return;
+            }
+        }
+    }
 
     // Stage 1: k1 = RHS(m0)
     if (!compute_rhs_into(ctx, ctx.k1, n, grid, gamma_bar, alpha,
@@ -194,6 +214,20 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
         static_cast<const double*>(ctx.k1.x), static_cast<const double*>(ctx.k1.y), static_cast<const double*>(ctx.k1.z),
         static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
         n, 0.5 * dt);
+    if (ctx.elasto_ws != nullptr) {
+        auto *ws = ctx.elasto_ws;
+        if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + 0.5 * dt, false, nullptr)) return;
+        } else {
+            if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, nullptr) ||
+                !elastodynamics::elasto_advance_stage_subcycled(
+                    ctx, step_start_time, 0.5 * dt, ws->d_hermite_m0, ws->d_cell_m_stage_b, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + 0.5 * dt, true, nullptr)) {
+                return;
+            }
+        }
+    }
     if (!compute_rhs_into(ctx, ctx.k2, n, grid, gamma_bar, alpha,
                           step_start_time + 0.5 * dt, 2)) return;
     if (abort_step_from_tmp(ctx, false)) return;
@@ -204,6 +238,18 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
         static_cast<const double*>(ctx.k2.x), static_cast<const double*>(ctx.k2.y), static_cast<const double*>(ctx.k2.z),
         static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
         n, 0.5 * dt);
+    if (ctx.elasto_ws != nullptr) {
+        auto *ws = ctx.elasto_ws;
+        if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + 0.5 * dt, false, nullptr)) return;
+        } else {
+            if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_a, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + 0.5 * dt, true, nullptr)) {
+                return;
+            }
+        }
+    }
     if (!compute_rhs_into(ctx, ctx.k3, n, grid, gamma_bar, alpha,
                           step_start_time + 0.5 * dt, 3)) return;
     if (abort_step_from_tmp(ctx, false)) return;
@@ -214,6 +260,20 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
         static_cast<const double*>(ctx.k3.x), static_cast<const double*>(ctx.k3.y), static_cast<const double*>(ctx.k3.z),
         static_cast<double*>(ctx.m.x), static_cast<double*>(ctx.m.y), static_cast<double*>(ctx.m.z),
         n, dt);
+    if (ctx.elasto_ws != nullptr) {
+        auto *ws = ctx.elasto_ws;
+        if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, nullptr)) return;
+        } else {
+            if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, nullptr) ||
+                !elastodynamics::elasto_advance_stage_subcycled(
+                    ctx, step_start_time + 0.5 * dt, 0.5 * dt, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, nullptr)) {
+                return;
+            }
+        }
+    }
     if (!compute_rhs_into(ctx, ctx.k4, n, grid, gamma_bar, alpha,
                           step_start_time + dt, 4)) return;
     if (abort_step_from_tmp(ctx, false)) return;
@@ -229,6 +289,29 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
         n, dt / 6.0);
     launch_project_frozen_fp64(ctx, nullptr);
     if (abort_step_from_tmp(ctx, false)) return;
+
+    if (ctx.elasto_ws != nullptr) {
+        auto *ws = ctx.elasto_ws;
+        if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, nullptr)) return;
+        } else {
+            const uint32_t m3_blocks = static_cast<uint32_t>((3u * ws->n_cells + 255u) / 256u);
+            if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k1, ws->d_hermite_h_dm0, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_hermite_m1, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k4, ws->d_hermite_h_dm1, nullptr)) return;
+            rk4_elasto_scale_buf_kernel<<<m3_blocks, 256u>>>(ws->d_hermite_h_dm0, 3u * ws->n_cells, dt);
+            rk4_elasto_scale_buf_kernel<<<m3_blocks, 256u>>>(ws->d_hermite_h_dm1, 3u * ws->n_cells, dt);
+            constexpr double c_rk4[3] = {0.0, 0.5, 1.0};
+            double eta_u = 0.0;
+            if (!elastodynamics::elasto_advance_hermite_corrector_on_stages(
+                    ctx, step_start_time, dt, c_rk4, 3u,
+                    ws->d_hermite_m0, ws->d_hermite_h_dm0,
+                    ws->d_hermite_m1, ws->d_hermite_h_dm1,
+                    1.0e-18, 1.0e-6, eta_u, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, nullptr)) return;
+        }
+    }
 
     // Close the transport transaction on the final accepted magnetization for
     // every stats mode.  The diagnostic branch below only consumes this view.
@@ -265,6 +348,11 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
     double e_cubic = reduce_cubic_anisotropy_energy_fp64(ctx);
     double e_dmi = reduce_dmi_energy_fp64(ctx);
     double e_mel = reduce_magnetoelastic_energy_fp64(ctx);
+    double e_el = 0.0, e_kin_el = 0.0;
+    if (ctx.elasto_ws != nullptr) {
+        double res = 0.0, max_u = 0.0, max_eps = 0.0;
+        elastodynamics::elasto_get_scalars(ctx, e_el, e_kin_el, e_mel, res, max_u, max_eps);
+    }
     double max_h_eff = reduce_max_norm_fp64(ctx, ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count);
     double max_h_demag = ctx.enable_demag
         ? reduce_max_norm_fp64(ctx, ctx.h_demag.x, ctx.h_demag.y, ctx.h_demag.z, ctx.cell_count)
@@ -302,7 +390,7 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
     stats->anisotropy_energy_joules = e_aniso;
     stats->cubic_energy_joules = e_cubic;
     stats->dmi_energy_joules = e_dmi;
-    stats->total_energy_joules = e_ex + e_demag + e_ext + e_aniso + e_cubic + e_dmi + e_mel;
+    stats->total_energy_joules = e_ex + e_demag + e_ext + e_aniso + e_cubic + e_dmi + e_mel + e_el + e_kin_el;
     stats->max_effective_field_amplitude = max_h_eff;
     stats->max_demag_field_amplitude = max_h_demag;
     stats->max_rhs_amplitude = max_dm_dt;

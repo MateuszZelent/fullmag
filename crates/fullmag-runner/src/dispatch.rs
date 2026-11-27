@@ -1671,7 +1671,12 @@ pub(crate) fn resolve_with_registry_for_plan(
             }
         },
     }?;
-    if !matches!(resolved.engine, DispatchEngine::Fdm(FdmEngine::CpuReference)) {
+    let fdm_mechanics_permitted = match resolved.engine {
+        DispatchEngine::Fdm(FdmEngine::CpuReference) => true,
+        DispatchEngine::Fdm(FdmEngine::CudaFdm) => !preview_enabled,
+        _ => false,
+    };
+    if !fdm_mechanics_permitted {
         crate::validate_execution_plan_mechanics_support(plan)?;
     }
     Ok(resolved)

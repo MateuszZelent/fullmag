@@ -595,6 +595,7 @@ fn adaptive_batch_execution_eligible(
     plan.adaptive_timestep.is_some()
         && plan.relaxation.is_none()
         && plan.spin_transport_plans.is_empty()
+        && plan.elastodynamics.is_none()
         // The native batch path captures the RHS in a CUDA graph and freezes
         // scalar parameters at capture time. J(t) requires host-selected RK
         // stages and event clipping, so it must use the regular step loop.
@@ -993,6 +994,13 @@ pub(crate) fn execute_cuda_fdm(
     } else {
         NativeFdmBackend::create_with_stats_policy(plan, observation_policy.native)?
     };
+    if plan
+        .elastodynamics
+        .as_ref()
+        .is_some_and(|e| e.mode == fullmag_ir::FdmMechanicalModeIR::Quasistatic)
+    {
+        backend.solve_mech_quasistatic(0.0)?;
+    }
     if let Some(session) = gpu_transport.as_ref() {
         let binding = session.llg_binding().map_err(|error| RunError {
             message: format!("materializing public GPU M1 LLG binding failed: {error}"),
@@ -1164,6 +1172,7 @@ pub(crate) fn execute_cuda_fdm(
         None
     };
 
+    let mut any_fsal_reused = false;
     if let Some(direct_minimizer) = direct_minimizer_control(plan.relaxation.as_ref()) {
         let outcome = crate::fdm::gpu::cuda::direct_minimizer::execute_direct_minimizer(
             &mut backend,
@@ -1188,6 +1197,7 @@ pub(crate) fn execute_cuda_fdm(
     } else {
         let mut dt = initial_dt.expect("LLG execution requires a resolved timestep policy");
         let mut last_live_stats_snapshot: Option<Instant> = None;
+        let mut prev_fsal_saved = backend.fsal_rhs_evaluations_saved();
         while current_time < until_seconds {
             if use_adaptive_batch {
                 if current_time + OUTPUT_TIME_TOLERANCE >= until_seconds {
@@ -1345,6 +1355,11 @@ pub(crate) fn execute_cuda_fdm(
             if let Some(next_dt) = stats.dt_suggested {
                 dt = next_dt;
             }
+            let fsal_saved_now = backend.fsal_rhs_evaluations_saved();
+            let step_fsal_reused = fsal_saved_now > prev_fsal_saved;
+            prev_fsal_saved = fsal_saved_now;
+            any_fsal_reused |= step_fsal_reused;
+            stats.fsal_reused = step_fsal_reused;
             let due_scalar_row = scalar_row_due(&scalar_schedules, stats.time);
             let native_relaxation_full = plan.relaxation.is_some()
                 && observation_policy.native.mode == NativeStatsMode::Full;
@@ -1355,8 +1370,10 @@ pub(crate) fn execute_cuda_fdm(
             if native_relaxation_control && due_scalar_row {
                 stats = backend
                     .snapshot_step_stats_with_policy(plan.grid.cells, NativeStatsPolicy::full(1))?;
+                stats.fsal_reused = step_fsal_reused;
             } else if native_stats_observed {
                 stats = backend.snapshot_step_stats(plan.grid.cells)?;
+                stats.fsal_reused = step_fsal_reused;
             }
             // Requested/None native policies never fill energies or torque in
             // the step itself; such a step returns them as zeros. A live
@@ -1686,6 +1703,7 @@ pub(crate) fn execute_cuda_fdm(
 
     let final_magnetization = backend.copy_m(cell_count)?;
     if let Some(final_stats) = latest_stats.as_mut() {
+        final_stats.fsal_reused |= any_fsal_reused;
         apply_average_m_to_step_stats_with_active_mask(
             final_stats,
             &final_magnetization,

@@ -290,6 +290,14 @@ fn build_resident_step_stats(
         hot_loop_control_scalar_host_sync_count: scalar_host_syncs,
         ..StepStats::default()
     };
+    if backend.has_elastodynamics() {
+        if let Ok((e_el, e_kin_el, e_mel, res, _, _)) = backend.get_mech_scalars() {
+            stats.e_el = e_el;
+            stats.e_kin_el = e_kin_el;
+            stats.e_mel = e_mel;
+            stats.elastic_residual_norm = res;
+        }
+    }
     ensure_single_object_scalars(&mut stats, "free");
     let evaluation_counts = snapshot_trial_evaluation_counts(energy_evaluations);
     let scalar_metrics = stats
@@ -619,29 +627,33 @@ fn execute_resident_projected_gradient_bb(
 
         let Some(trial_eval) = accepted_trial else {
             current_eval = restore_resident_state(backend, &mut packed)?;
-            if unrepresentable {
-                if control.stop.torque_tolerance_apm.is_some_and(|threshold| {
-                    current_eval.max_torque_apm.is_finite()
-                        && current_eval.max_torque_apm <= threshold
-                }) && control.stop.energy_tolerance_j.is_none()
-                {
-                    for _ in 0..2 {
-                        let fresh = evaluate_resident_bb(backend, &mut packed)?;
-                        current_eval = fresh;
-                        if torque_confirmation.observe(
-                            control,
-                            energy_plateau.range(),
-                            fresh.max_torque_apm,
-                        ) {
-                            torque_confirmed = true;
-                            break;
-                        }
+            let torque_below_threshold = control.stop.torque_tolerance_apm.is_some_and(|threshold| {
+                current_eval.max_torque_apm.is_finite()
+                    && current_eval.max_torque_apm <= threshold
+            });
+            // Match CPU direct-minimizer energy-precision-floor behavior: if the
+            // restored accepted state already satisfies the torque threshold and
+            // no energy-decrease tolerance is required, confirm stationary torque
+            // rather than failing Armijo at FP64 ULP floor (e.g. 1e-12 A/m).
+            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
+                for _ in 0..2 {
+                    let fresh = evaluate_resident_bb(backend, &mut packed)?;
+                    current_eval = fresh;
+                    if torque_confirmation.observe(
+                        control,
+                        energy_plateau.range(),
+                        fresh.max_torque_apm,
+                    ) {
+                        torque_confirmed = true;
+                        break;
                     }
-                    if !torque_confirmed {
-                        numerical_stagnation = true;
-                    }
-                    break;
                 }
+                if !torque_confirmed {
+                    numerical_stagnation = true;
+                }
+                break;
+            }
+            if unrepresentable {
                 numerical_stagnation = true;
                 break;
             }

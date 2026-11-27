@@ -6,6 +6,7 @@
  */
 
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "fullmag_time_expression.h"
 
 #include <cuda_runtime.h>
@@ -3330,17 +3331,21 @@ bool context_alloc_device(Context &ctx) {
 }
 
 static bool copy_field_d2d_async(
+    Context &ctx,
     DeviceVectorField &destination,
     const DeviceVectorField &source,
     size_t bytes,
     cudaStream_t stream)
 {
-    return (::cudaMemcpyAsync)(destination.x, source.x, bytes,
-                               cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
-        (::cudaMemcpyAsync)(destination.y, source.y, bytes,
-                            cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
-        (::cudaMemcpyAsync)(destination.z, source.z, bytes,
-                            cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+    return fullmag_fdm_receipt_cuda_memcpy_async(
+               ctx, destination.x, source.x, bytes,
+               cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+        fullmag_fdm_receipt_cuda_memcpy_async(
+            ctx, destination.y, source.y, bytes,
+            cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+        fullmag_fdm_receipt_cuda_memcpy_async(
+            ctx, destination.z, source.z, bytes,
+            cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
 }
 
 static void capture_pre_step_metadata(Context &ctx) {
@@ -3388,7 +3393,7 @@ bool context_capture_pre_step_state(Context &ctx) {
             total_cells += layer.cell_count;
             const size_t bytes = static_cast<size_t>(layer.cell_count) * scalar_bytes;
             if (!copy_field_d2d_async(
-                    layer.pre_step_m, layer.m, bytes, stream)) {
+                    ctx, layer.pre_step_m, layer.m, bytes, stream)) {
                 ctx.step_transaction_accounting_valid = false;
                 ctx.last_error = "failed to capture multilayer pre-step magnetization";
                 return false;
@@ -3445,11 +3450,11 @@ bool context_capture_pre_step_state(Context &ctx) {
     ctx.gpu_transport_pre_step_m_valid = true;
     if (ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3) {
         if (!copy_field_d2d_async(
-                ctx.gpu_transport_pre_step_abm_f_n, ctx.abm_f_n, bytes, stream) ||
+                ctx, ctx.gpu_transport_pre_step_abm_f_n, ctx.abm_f_n, bytes, stream) ||
             !copy_field_d2d_async(
-                ctx.gpu_transport_pre_step_abm_f_n1, ctx.abm_f_n1, bytes, stream) ||
+                ctx, ctx.gpu_transport_pre_step_abm_f_n1, ctx.abm_f_n1, bytes, stream) ||
             !copy_field_d2d_async(
-                ctx.gpu_transport_pre_step_abm_f_n2, ctx.abm_f_n2, bytes, stream) ||
+                ctx, ctx.gpu_transport_pre_step_abm_f_n2, ctx.abm_f_n2, bytes, stream) ||
             cudaStreamSynchronize(stream) != cudaSuccess) {
             ctx.gpu_transport_pre_step_m_valid = false;
             ctx.step_transaction_accounting_valid = false;
@@ -3495,7 +3500,7 @@ bool context_rollback_pre_step_state(Context &ctx) {
             }
             total_cells += layer.cell_count;
             const size_t bytes = static_cast<size_t>(layer.cell_count) * scalar_bytes;
-            if (!copy_field_d2d_async(layer.m, layer.pre_step_m, bytes, stream)) {
+            if (!copy_field_d2d_async(ctx, layer.m, layer.pre_step_m, bytes, stream)) {
                 context_discard_step_transaction_rollback_sample(ctx);
                 ctx.last_error = "failed to restore multilayer pre-step magnetization";
                 return false;
@@ -3558,11 +3563,11 @@ bool context_rollback_pre_step_state(Context &ctx) {
     }
     if (ctx.gpu_transport_pre_step_abm_valid &&
         (!copy_field_d2d_async(
-             ctx.abm_f_n, ctx.gpu_transport_pre_step_abm_f_n, bytes, stream) ||
+             ctx, ctx.abm_f_n, ctx.gpu_transport_pre_step_abm_f_n, bytes, stream) ||
          !copy_field_d2d_async(
-             ctx.abm_f_n1, ctx.gpu_transport_pre_step_abm_f_n1, bytes, stream) ||
+             ctx, ctx.abm_f_n1, ctx.gpu_transport_pre_step_abm_f_n1, bytes, stream) ||
          !copy_field_d2d_async(
-             ctx.abm_f_n2, ctx.gpu_transport_pre_step_abm_f_n2, bytes, stream) ||
+             ctx, ctx.abm_f_n2, ctx.gpu_transport_pre_step_abm_f_n2, bytes, stream) ||
          cudaStreamSynchronize(stream) != cudaSuccess)) {
         context_discard_step_transaction_rollback_sample(ctx);
         ctx.last_error = "failed to restore pre-step ABM history";
@@ -3637,6 +3642,7 @@ void context_commit_checkpoint_import_staging(
 }
 
 void context_free_device(Context &ctx) {
+    elastodynamics::elasto_free_workspace(ctx);
     destroy_async_preview_snapshot_pool(ctx);
     destroy_async_field_snapshot_pool(ctx);
     context_destroy_compute_stream(ctx);

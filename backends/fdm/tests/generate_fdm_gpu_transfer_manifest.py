@@ -751,7 +751,7 @@ def main() -> int:
     parser.add_argument("--root", type=Path)
     parser.add_argument("--manifest", type=Path)
     args = parser.parse_args()
-    root = (args.root or Path(__file__).resolve().parents[2]).resolve()
+    root = (args.root or Path(__file__).resolve().parents[3]).resolve()
     manifest = args.manifest or root / "backends/fdm/tests/fdm_gpu_host_transfer_callsites_v1.json"
     try:
         if args.self_test:

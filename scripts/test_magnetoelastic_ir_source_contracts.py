@@ -380,7 +380,7 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
             ("crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs", "FdmCpuElastodynamicsEngine::new("),
             ("crates/fullmag-runner/src/solvers/fdm/execute.rs", "validate_fdm_plan_mechanics_execution_support("),
             ("crates/fullmag-runner/src/solvers/fdm/execute.rs", "validate_fdm_multilayer_plan_mechanics_execution_support("),
-            ("crates/fullmag-runner/src/fdm/gpu/cuda/native.rs", "validate_fdm_plan_mechanics_execution_support("),
+            ("crates/fullmag-runner/src/fdm/gpu/cuda/native.rs", "ensure_cuda_elastodynamics_supported("),
             ("crates/fullmag-runner/src/fdm/gpu/cuda/multilayer.rs", "validate_fdm_multilayer_plan_mechanics_execution_support("),
             ("crates/fullmag-runner/src/native_fem.rs", "validate_fem_plan_mechanics_execution_support("),
             ("crates/fullmag-runner/src/frequency_response.rs", "validate_fem_frequency_response_mechanics_execution_support("),

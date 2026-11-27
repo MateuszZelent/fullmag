@@ -12,8 +12,8 @@
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "planned",
-      "reason": "CUDA 3.5D Virieux ping-pong and IMEX-z Thomas kernels planned in Task 8; GPU runtime parity not yet qualified."
+      "status": "implemented",
+      "reason": "Native CUDA FDM GPU engine implemented in backends/fdm/gpu/cuda/elastodynamics/ (race-free 3.5D ping-pong FP64/FP32 Verlet, L-stable BDF2 Schur closure, adaptive DP45+Hermite+FSAL with CUDA graph rollback and v4 checkpointing, 3-scalar batched IMEX-z HEVI PC2 Thomas/cyclic-Thomas, matrix-free ImplicitHht PCG, ADE-CFS-PML/SpongeAbl/drives/Philox FDT, cuDSS SPD Cholesky with VRAM budget fail-closed guard, matrix-free GeometricMG, SpectralZThomasPCG, and single-layer/multilayer Danskin PG-BB)."
     },
     {
       "solver": "FEM",
@@ -39,7 +39,10 @@
         "source-fdm-lebedev4",
         "source-fdm-bdf2-schur",
         "source-fdm-quasistatic-rbm",
-        "source-fdm-cpu-engine"
+        "source-fdm-cpu-engine",
+        "source-fdm-gpu-workspace",
+        "source-fdm-gpu-cudss",
+        "source-fdm-gpu-gmg-spectral"
       ]
     },
     {
@@ -49,7 +52,12 @@
         "source-fdm-imex-z-hevi",
         "source-fdm-verlet-hermite",
         "source-fdm-implicit-hht",
-        "source-fdm-pml-drives-fdt"
+        "source-fdm-pml-drives-fdt",
+        "source-fdm-gpu-verlet-fp64",
+        "source-fdm-gpu-verlet-fp32",
+        "source-fdm-gpu-imex-z",
+        "source-fdm-gpu-implicit-hht",
+        "source-fdm-gpu-pml-drives-fdt"
       ]
     }
   ],
@@ -135,6 +143,54 @@
       "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/mod.rs",
       "symbol": "FdmCpuElastodynamicsEngine",
       "responsibility": "Reference Rust FDM CPU elastodynamics engine facade supporting single-grid and VolumeWeightedTransfer multilayer execution."
+    },
+    {
+      "id": "source-fdm-gpu-workspace",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/workspace.cu",
+      "symbol": "elasto_bind_workspace",
+      "responsibility": "Setup-only CUDA ElastodynamicsDeviceWorkspace allocation with 128-byte guard bands, exact partial-fill multilayer Push/Pull maps, H_mel/energy kernels, non-mutating observable readback, and checkpoint serialization (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-verlet-fp64",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp64.cu",
+      "symbol": "elasto_verlet_substep_fp64",
+      "responsibility": "Race-free 2-kernel 3.5D ping-pong FP64 Velocity-Verlet, localized theta_c, PlaneStress2D, Melcher O(omega^2), L-stable viscoelastic BDF2 ghost closure, and Cubic Hermite multirate corrector (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-verlet-fp32",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp32.cu",
+      "symbol": "elasto_verlet_substep_fp32",
+      "responsibility": "Incremental-perturbation (u_ref_fp64 + du_fp32) 3.5D ping-pong FP32 Velocity-Verlet kernel (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-imex-z",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/imex_z_thomas.cu",
+      "symbol": "elasto_imex_z_substep_fp64",
+      "responsibility": "3-scalar batched Thomas and cyclic Sherman-Morrison Thomas along z with adaptive alpha_KV_z and 2-stage trapezoidal PC2 + decoupled BDF2 closure (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-implicit-hht",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/implicit_hht_gpu.cu",
+      "symbol": "elasto_hht_substep_fp64",
+      "responsibility": "Matrix-free GPU Jacobi-PCG solver for 3D ImplicitHht with rotational stiffness K_rot(m) and Kelvin-Voigt damping (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-pml-drives-fdt",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/absorbers_drives_fdt.cu",
+      "symbol": "elasto_apply_pml_strain_stretch",
+      "responsibility": "Displacement-form ADE-CFS-PML, per-object SpongeAbl, Lysmer-Kuhlemeyer impedance, device-evaluated AcousticDriveIR (IDT/Thomsen/Harmonic/Tabulated), and Philox FDT Langevin thermostat (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-cudss",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/elastic_cudss_solver.cu",
+      "symbol": "elasto_cudss_solve",
+      "responsibility": "FdmElasticCudssSolver (CUDSS_MTYPE_SPD, CUDSS_MVIEW_LOWER) with multi-component RBM nullspace projection, 3-2-1 pinning, Morton Z-order, and fail-closed VRAM budget guard (FDM GPU)."
+    },
+    {
+      "id": "source-fdm-gpu-gmg-spectral",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/geometric_mg_and_spectral_pcg.cu",
+      "symbol": "elasto_solve_quasistatic",
+      "responsibility": "Matrix-free SPD GeometricMG (with Omega_air voids), pre-allocated cuFFT + Z-Thomas SpectralZThomasPCG (PBC without voids), and unified quasistatic dispatcher (FDM GPU)."
     }
   ],
   "public_api": {

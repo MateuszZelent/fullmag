@@ -1575,7 +1575,7 @@ __global__ void magnetoelastic_energy_blocks_kernel(
 template <typename Scalar>
 static double reduce_magnetoelastic_energy(Context &ctx) {
     // Count only real reductions so runs without MEL keep their counters.
-    if (!ctx.has_magnetoelastic) {
+    if (ctx.elasto_ws != nullptr || !ctx.has_magnetoelastic) {
         return 0.0;
     }
     ++ctx.endpoint_field_cache.energy_reduction_count;

@@ -1708,13 +1708,30 @@ def test_4_external_audit_p0_p1_p2_remediations() -> None:
     )
     assert rc_qs == 0, f"P0.1 FDM cpu quasistatic relax (m_only) expected exit=0, got {rc_qs}:\n{out_qs}"
 
+    # Task 8: FDM GPU bidirectional mechanics now executes cleanly via native CUDA fdm_gpu_cuda
+    # with strict P0.1 save-list invariance (`m_only` == `m_u_eps` == `empty`), while FEM CPU/GPU,
+    # hysteresis, live-preview, and coupled spectral stay strictly fail-closed!
+    gpu_exec_summaries: dict[str, dict[str, Any]] = {}
     for out_mode in ("m_only", "m_u_eps", "empty"):
-        expect_run_err(
-            f"P0.1 FDM gpu elastodynamics ({out_mode})",
+        rc_g, out_g = run_problem_direct(
             _build_coupled_fdm_exec_ir("gpu", mechanics="elastodynamics", outputs=out_mode),
-            "fdm_bidirectional_mechanics_pending_task7_task8_task9",
             until=2e-14,
         )
+        assert rc_g == 0, f"P0.1 FDM gpu elastodynamics ({out_mode}) expected exit=0, got {rc_g}:\n{out_g}"
+        idx_g = out_g.find("{")
+        assert idx_g >= 0, f"P0.1 FDM gpu elastodynamics ({out_mode}) missing JSON summary:\n{out_g}"
+        gpu_exec_summaries[out_mode] = json.loads(out_g[idx_g:])
+    for key in ("final_total_energy", "final_e_el", "final_e_mel", "final_e_kin_el"):
+        assert (
+            gpu_exec_summaries["m_only"][key]
+            == gpu_exec_summaries["m_u_eps"][key]
+            == gpu_exec_summaries["empty"][key]
+        ), f"P0.1 FDM gpu save-list invariance broken for {key}: {gpu_exec_summaries}"
+    rc_gqs, out_gqs = run_problem_direct(
+        _build_coupled_fdm_exec_ir("gpu", mechanics="quasistatic", outputs="m_only"),
+        until=2e-14,
+    )
+    assert rc_gqs == 0, f"P0.1 FDM gpu quasistatic relax (m_only) expected exit=0, got {rc_gqs}:\n{out_gqs}"
 
     def _build_coupled_fem_exec_ir(device: str, *, mechanics: str = "elastodynamics", outputs: str = "m_only") -> dict[str, Any]:
         fm.reset()

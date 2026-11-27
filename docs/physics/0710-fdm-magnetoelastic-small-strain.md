@@ -27,7 +27,7 @@ FSAL-preserving `Velocity-Verlet` + Hermite multirate integrator, and a vertical
 | Solver | Device | Status | Scope and evidence summary |
 |---|---|---|---|
 | FDM | CPU | `implemented` | Mode 1 `prescribed_strain` (AoS + SoA) plus reference Rust Modes 2–3 staggered Virieux, `PlaneStress2D`, viscoelastic `BDF2` Schur closure, Melcher $\mathcal{O}(\omega^2)$, `Verlet`/Hermite multirate, viscous `IMEX-z HEVI` (`PC2`), `ImplicitHht`, multi-component RBM quasistatic PCG, `ADE-CFS-PML`, IDT/Thomsen/ABL, FDT Langevin, and `VolumeWeightedTransfer` multilayer coupling implemented in `crates/fullmag-engine/src/fdm/cpu/elastodynamics/`. |
-| FDM | GPU | `planned` | CUDA 3.5D ping-pong Virieux kernels, `IMEX-z` scalar Thomas solves, and `cuDSS`/GMG quasistatic solvers planned in PR-4; GPU runtime parity not yet qualified. |
+| FDM | GPU | `implemented` | Native CUDA `fdm_gpu_cuda` engine in `backends/fdm/gpu/cuda/elastodynamics/`: race-free 2-kernel 3.5D ping-pong FP64/FP32 Verlet (`verlet_3p5d_fp64.cu`, `verlet_3p5d_fp32.cu`), L-stable viscoelastic `BDF2` Schur ghost closure, adaptive `DP45`+Hermite+FSAL with CUDA graph rollback (`adaptive_graph.cu`) and `llg_checkpoint.cpp` persistence, 3-scalar batched `IMEX-z HEVI` (`PC2`) Thomas/cyclic-Thomas (`imex_z_thomas.cu`), matrix-free `ImplicitHht` PCG (`implicit_hht_gpu.cu`), `ADE-CFS-PML` / `SpongeAbl` / IDT / Thomsen / Philox FDT (`absorbers_drives_fdt.cu`), `cuDSS` SPD Cholesky (`elastic_cudss_solver.cu`), matrix-free `GeometricMG` and `SpectralZThomasPCG` (`geometric_mg_and_spectral_pcg.cu`), and single-layer/multilayer Danskin `PG-BB` (`single_layer_bb.cu`, `multilayer_bb.cu`) with zero step allocations (`step_device_allocation_count == 0`) and FP64 parity `< 1e-11` vs `fdm_cpu_reference`. |
 | FEM | CPU | `not-applicable` | FEM small-strain magnetoelasticity is owned by `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`. |
 | FEM | GPU | `not-applicable` | FEM small-strain magnetoelasticity is owned by `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`. |
 
@@ -337,7 +337,13 @@ The complete reference Rust FDM CPU bidirectional elastodynamics engine resides 
 `verlet_multirate.rs`, `imex_z_hevi.rs`, `implicit_hht.rs`, `quasistatic.rs`,
 `absorbers_and_drives.rs`, `mod.rs`) and is wired into single-grid and multilayer CPU runners via
 `crates/fullmag-runner/src/fdm/cpu/{elastodynamics_driver.rs,reference.rs,multilayer_reference.rs}`.
-FDM GPU CUDA 3.5D ping-pong kernels remain planned for Task 8.
+The native CUDA FDM GPU engine (`fdm_gpu_cuda`) resides in
+`backends/fdm/gpu/cuda/elastodynamics/` (`elastodynamics_gpu.hpp`, `workspace.cu`,
+`verlet_3p5d_fp64.cu`, `verlet_3p5d_fp32.cu`, `imex_z_thomas.cu`, `implicit_hht_gpu.cu`,
+`absorbers_drives_fdt.cu`, `elastic_cudss_solver.cu`, `geometric_mg_and_spectral_pcg.cu`) and is
+wired into `demag_fp64.cu`, `demag_fp32.cu`, `single_layer_bb.cu`, `multilayer_bb.cu`,
+`llg_dp45_fp64.cu`, `llg_dp45_fp32.cu`, `adaptive_graph.cu`, `llg_checkpoint.cpp`, `c_api.cpp`, and
+`crates/fullmag-runner/src/fdm/gpu/cuda/{elastodynamics_binding.rs,native.rs,execute.rs,artifacts.rs,direct_minimizer.rs,multilayer_bb.rs}`.
 
 ---
 
@@ -400,3 +406,11 @@ FDM GPU CUDA 3.5D ping-pong kernels remain planned for Task 8.
 | `crates/fullmag-engine/src/fdm/cpu/elastodynamics/quasistatic.rs` | `solve_quasistatic_equilibrium` | Multi-component quasistatic PCG solver with per-component RBM nullspace projection, 3-2-1 pinning, and Fredholm compatibility check (FDM CPU). | `implemented` |
 | `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `AdeCfsPmlEngine` | Displacement-form `ADE-CFS-PML`, per-object `SpongeAbl`, IDT/Thomsen/Harmonic acoustic drives, and FDT Langevin thermal bath (FDM CPU). | `implemented` |
 | `crates/fullmag-engine/src/fdm/cpu/elastodynamics/mod.rs` | `FdmCpuElastodynamicsEngine` | Reference Rust FDM CPU elastodynamics engine facade supporting single-grid and `VolumeWeightedTransfer` multilayer execution. | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/workspace.cu` | `elasto_bind_workspace` | Setup-only CUDA `ElastodynamicsDeviceWorkspace` allocation with 128-byte guard bands, exact partial-fill multilayer Push/Pull maps, `H_mel`/energy kernels, non-mutating observable readback, and checkpoint serialization (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp64.cu` | `elasto_verlet_substep_fp64` | Race-free 2-kernel 3.5D ping-pong FP64 Velocity-Verlet, localized $\theta_c$, `PlaneStress2D`, Melcher $\mathcal{O}(\omega^2)$, L-stable viscoelastic `BDF2` ghost closure, and Cubic Hermite multirate corrector (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/verlet_3p5d_fp32.cu` | `elasto_verlet_substep_fp32` | Incremental-perturbation (`u_ref_fp64 + du_fp32`) 3.5D ping-pong FP32 Velocity-Verlet kernel (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/imex_z_thomas.cu` | `elasto_imex_z_substep_fp64` | 3-scalar batched Thomas and cyclic Sherman–Morrison Thomas along $z$ with adaptive $\alpha_{\text{KV},z,c}$ and 2-stage trapezoidal `PC2` + decoupled `BDF2` closure (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/implicit_hht_gpu.cu` | `elasto_hht_substep_fp64` | Matrix-free GPU Jacobi-PCG solver for 3D `ImplicitHht` with rotational stiffness $\mathbf{K}_{\text{rot}}(\mathbf{m})$ and Kelvin–Voigt damping (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/absorbers_drives_fdt.cu` | `elasto_apply_pml_strain_stretch` | Displacement-form `ADE-CFS-PML`, per-object `SpongeAbl`, `LysmerKuhlemeyer`, device-evaluated `AcousticDriveIR` (IDT/Thomsen/Harmonic/Tabulated), and deterministic Philox FDT Langevin thermostat (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/elastic_cudss_solver.cu` | `elasto_cudss_solve` | `FdmElasticCudssSolver` (`CUDSS_MTYPE_SPD`, `CUDSS_MVIEW_LOWER`) with multi-component RBM nullspace projection, 3-2-1 pinning, Morton Z-order, and fail-closed VRAM budget guard (FDM GPU). | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/geometric_mg_and_spectral_pcg.cu` | `elasto_solve_quasistatic` | Matrix-free SPD `GeometricMG` (with $\Omega_{\text{air}}$ voids), pre-allocated `cuFFT` + Z-Thomas `SpectralZThomasPCG` (`PBC` without voids), and unified quasistatic dispatcher (FDM GPU). | `implemented` |

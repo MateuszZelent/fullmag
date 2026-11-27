@@ -220,6 +220,11 @@ pub(crate) enum Command {
         #[arg(long)]
         case: String,
     },
+    #[command(name = "fdm-gpu-mechanics-probe", hide = true)]
+    FdmGpuMechanicsProbe {
+        #[arg(long)]
+        case: String,
+    },
     /// Resume an exact FDM CPU checkpoint, including Frozen Spins state.
     ResumeJson {
         /// Canonical ProblemIR JSON used to recreate and validate the plan.

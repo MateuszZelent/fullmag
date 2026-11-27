@@ -2841,6 +2841,170 @@ int fullmag_fdm_cpu_hpc_step_elastodynamics_v1(
 void fullmag_fdm_cpu_hpc_backend_destroy_v1(
     fullmag_fdm_cpu_hpc_backend *handle);
 
+/* ============================================================================
+ * Append-only FDM GPU Elastodynamics Extended Binding & Runtime Helpers (v1)
+ * ============================================================================ */
+
+#define FULLMAG_FDM_MECH_FIELD_U 0u
+#define FULLMAG_FDM_MECH_FIELD_U_DOT 1u
+#define FULLMAG_FDM_MECH_FIELD_EPS 2u
+#define FULLMAG_FDM_MECH_FIELD_SIGMA 3u
+#define FULLMAG_FDM_MECH_FIELD_EDEN_EL 4u
+#define FULLMAG_FDM_MECH_FIELD_EDEN_MEL 5u
+#define FULLMAG_FDM_MECH_FIELD_EDEN_KIN_EL 6u
+#define FULLMAG_FDM_MECH_FIELD_OMEGA_ROT 7u
+#define FULLMAG_FDM_MECH_FIELD_SIGMA_ROT 8u
+#define FULLMAG_FDM_MECH_FIELD_H_MEL 9u
+
+typedef struct fullmag_fdm_drive_face_entry_v1 {
+    uint8_t axis;
+    uint8_t pad0;
+    uint16_t pad1;
+    uint32_t drive_idx;
+    uint32_t face_idx;
+    uint32_t pad2;
+    double re_force_n;
+    double im_force_n;
+} fullmag_fdm_drive_face_entry_v1;
+
+typedef struct fullmag_fdm_drive_ghost_entry_v1 {
+    uint32_t drive_idx;
+    uint32_t ghost_idx;
+    double re_tp;
+    double im_tp;
+    double re_tq;
+    double im_tq;
+} fullmag_fdm_drive_ghost_entry_v1;
+
+typedef struct fullmag_fdm_drive_cell_entry_v1 {
+    uint32_t drive_idx;
+    uint32_t cell_idx;
+    double peak_iso_stress_pa;
+} fullmag_fdm_drive_cell_entry_v1;
+
+typedef struct fullmag_fdm_drive_meta_v1 {
+    uint32_t kind;
+    uint32_t env_kind;
+    uint32_t interp_mode;
+    uint32_t extrap_mode;
+    double frequency_hz;
+    double phase_rad;
+    double t0_s;
+    double tau_rise_s;
+    double tau_cool_s;
+    double env_p0;
+    double env_p1;
+    double env_p2;
+    double env_p3;
+    uint32_t table_offset;
+    uint32_t table_count;
+} fullmag_fdm_drive_meta_v1;
+
+typedef struct fullmag_fdm_elastodynamics_ext_desc_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    double mech_origin_m[3];
+    uint32_t mag_subgrid_offset[3];
+    uint32_t solver_override;
+    double dt_mech_s;
+    uint8_t periodic_override[3];
+    uint8_t has_periodic_override;
+    uint8_t plane_stress_2d;
+    uint8_t include_rotation;
+    uint8_t thermal_bath;
+    uint8_t pad0;
+    double temperature_k;
+    uint64_t thermal_seed;
+    const uint16_t *material_id_u16;
+    const double *theta_cell_override;
+    const double *mat_ms;
+    const double *mat_beta_k;
+    const double *mat_alpha_z;
+    const double *mat_alpha_kv_z;
+    const double *mat_delta_kc1_ms;
+    const double *mat_theta_c;
+    const double *mat_crystal_rot;
+    const uint8_t *mat_mel_law_kind;
+    const double *mat_b3;
+    const double *mat_b4;
+    const double *mat_iso_b;
+    const uint8_t *mat_include_rotation;
+    const uint8_t *mat_is_ferromagnet;
+    const uint8_t *mat_aniso_ref_stress_free;
+    const uint8_t *mat_thermal_bath;
+    const double *mat_ku1;
+    const double *mat_ku2;
+    const double *mat_u_axis;
+    const double *mat_kc1;
+    const double *mat_kc2;
+    const double *mat_kc3;
+    const double *mat_c1;
+    const double *mat_c2;
+    const double *mat_c3;
+    const uint8_t *mat_has_uniaxial;
+    const uint8_t *mat_has_cubic;
+    const uint32_t *bc_kind_override;
+    const double *bc_pml_width_m;
+    const double *bc_vec_values;
+    const double *bc_impedance_vals;
+    const uint8_t *bc_faces_mask;
+    const uint32_t *bc_owner_material_id;
+    const double *abl_face_x;
+    const double *abl_face_y;
+    const double *abl_face_z;
+    const double *static_cell_stress_voigt;
+    const double *static_face_force_x;
+    const double *static_face_force_y;
+    const double *static_face_force_z;
+    uint32_t push_entry_count;
+    uint32_t pull_layer_count;
+    const uint32_t *push_offsets;
+    const uint32_t *push_layer_idx;
+    const uint32_t *push_mag_cell;
+    const double *push_weights;
+    const uint32_t *const *pull_offsets;
+    const uint32_t *const *pull_mech_cell;
+    const double *const *pull_weights;
+    const uint64_t *pull_layer_cell_counts;
+    uint32_t drive_meta_count;
+    uint32_t drive_table_count;
+    uint32_t drive_face_count;
+    uint32_t drive_ghost_count;
+    uint32_t drive_cell_count;
+    uint32_t pad1;
+    const fullmag_fdm_drive_meta_v1 *drive_meta;
+    const double *drive_table_t;
+    const double *drive_table_v;
+    const fullmag_fdm_drive_face_entry_v1 *drive_face_entries;
+    const fullmag_fdm_drive_ghost_entry_v1 *drive_ghost_entries;
+    const fullmag_fdm_drive_cell_entry_v1 *drive_cell_entries;
+} fullmag_fdm_elastodynamics_ext_desc_v1;
+
+int fullmag_fdm_context_bind_elastodynamics_ext_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_elastodynamics_desc_v1 *desc,
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *ext);
+int fullmag_fdm_backend_get_mech_scalars_v1(
+    const fullmag_fdm_backend *handle,
+    double *out_e_el,
+    double *out_e_kin_el,
+    double *out_e_mel,
+    double *out_residual_norm,
+    double *out_max_disp_m,
+    double *out_max_strain);
+int fullmag_fdm_backend_copy_mech_field_f64_v1(
+    const fullmag_fdm_backend *handle,
+    uint32_t field_id,
+    double *out_host,
+    uint64_t out_len);
+int fullmag_fdm_backend_solve_mech_quasistatic_v1(
+    fullmag_fdm_backend *handle,
+    double time_s);
+int fullmag_fdm_gpu_mechanics_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

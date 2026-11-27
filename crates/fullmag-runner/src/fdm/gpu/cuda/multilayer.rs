@@ -470,7 +470,13 @@ pub(crate) fn execute_cuda_fdm_multilayer_with_live(
     live: Option<(&[u32; 3], crate::LiveFieldCadence, Option<&serde_json::Value>, &mut dyn FnMut(StepUpdate) -> StepAction)>,
     artifact_writer: Option<ArtifactPipelineSender>,
 ) -> Result<ExecutedRun, RunError> {
-    crate::validate_fdm_multilayer_plan_mechanics_execution_support(plan)?;
+    if live.is_some() {
+        crate::validate_fdm_multilayer_plan_mechanics_execution_support(plan)?;
+    } else {
+        crate::fdm::gpu::cuda::elastodynamics_binding::ensure_cuda_elastodynamics_supported(
+            plan.elastodynamics.as_ref(),
+        )?;
+    }
     if plan
         .relaxation
         .as_ref()
@@ -2156,11 +2162,28 @@ fn snapshot_native_multilayer_observables(
         ] {
             zero_outside_active(field, active_mask);
         }
-        let h_eff = canonical_snapshot_effective_field(
-            &native_h_eff,
-            [&h_ex, &h_demag, &h_ext, &h_ani, &h_dmi, &h_rotated_dmi],
-            &layer.layer_id,
-        )?;
+        let h_eff = if plan.elastodynamics.is_some() {
+            // Native GPU multilayer H_eff already includes H_mel pulled from the
+            // unified mechanical mesh via DeviceMultilayerPullMap.
+            if native_h_eff
+                .iter()
+                .any(|v| !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite())
+            {
+                return Err(RunError {
+                    message: format!(
+                        "native multilayer snapshot H_eff for '{}' contains non-finite values",
+                        layer.layer_id
+                    ),
+                });
+            }
+            native_h_eff
+        } else {
+            canonical_snapshot_effective_field(
+                &native_h_eff,
+                [&h_ex, &h_demag, &h_ext, &h_ani, &h_dmi, &h_rotated_dmi],
+                &layer.layer_id,
+            )?
+        };
 
         let cell_volume = context.problem.cell_size.volume();
         let ms = context.problem.material.saturation_magnetisation;
@@ -2254,8 +2277,18 @@ fn snapshot_native_multilayer_observables(
         values.insert("max_h_demag".to_string(), max_h_demag);
     }
     let max_torque_apm = max_torque_residual_apm_from_field(&magnetization, &effective_field);
-    let total_energy =
-        exchange_energy + demag_energy + external_energy + anisotropy_energy + dmi_energy;
+    let mech_energy = if plan.elastodynamics.is_some() {
+        let (e_el, e_kin_el, e_mel, _, _, _) = backend.get_mech_scalars()?;
+        e_el + e_kin_el + e_mel
+    } else {
+        0.0
+    };
+    let total_energy = exchange_energy
+        + demag_energy
+        + external_energy
+        + anisotropy_energy
+        + dmi_energy
+        + mech_energy;
     let observables = StateObservables {
         magnetization,
         torque_field,

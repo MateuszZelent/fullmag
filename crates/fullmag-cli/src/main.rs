@@ -521,6 +521,11 @@ fn main() -> Result<()> {
                 .map_err(|e| anyhow!("{}", e))?;
             println!("{payload}");
         }
+        Command::FdmGpuMechanicsProbe { case } => {
+            let payload = fullmag_runner::run_fdm_gpu_mechanics_probe(&case)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            println!("{payload}");
+        }
         Command::RunScriptAccepted { script, project, execution_profile, resources, idempotency_key, api_url, submit_only, prepare_only } => {
             let result=accepted_script_run::submit_script(&script,&project,&execution_profile,&resources,&idempotency_key,api_url.as_deref(),submit_only,prepare_only)?;
             println!("{}",serde_json::to_string_pretty(&result)?);
@@ -1125,6 +1130,11 @@ fn direct_run_summary(
             .iter()
             .map(|step| u64::from(step.rhs_evals))
             .sum::<u64>(),
+        "fsal_reused_steps": result
+            .steps
+            .iter()
+            .filter(|step| step.fsal_reused)
+            .count(),
         "output_dir": output_dir.display().to_string(),
     })
 }
@@ -1145,6 +1155,7 @@ fn is_script_mode(raw_args: &[OsString]) -> bool {
         "submit-run-json",
         "run-problem-json-direct",
         "fdm-cpu-mechanics-probe",
+        "fdm-gpu-mechanics-probe",
         "resume-json",
         "resolve-runtime-invocation",
         "__eigen-k-worker",

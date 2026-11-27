@@ -1304,7 +1304,7 @@ impl AdeCfsPmlEngine {
 
 /// Precomputed spatial weights for a single acoustic drive.
 #[derive(Debug, Clone)]
-enum CompiledAcousticDrive {
+pub enum CompiledAcousticDrive {
     /// Surface traction drive with precomputed per-face normal forces [N] per unit time-factor
     /// and per-ghost-edge tangential tractions [Pa] per unit time-factor.
     Idt {
@@ -1336,7 +1336,7 @@ enum CompiledAcousticDrive {
 /// Evaluates all `AcousticDriveIR` terms at simulation time `t_s`.
 #[derive(Debug, Clone, Default)]
 pub struct AcousticDriveEvaluator {
-    drives: Vec<CompiledAcousticDrive>,
+    pub drives: Vec<CompiledAcousticDrive>,
     pub has_cell_stresses: bool,
     pub has_ghost_tractions: bool,
     pub has_face_forces: bool,

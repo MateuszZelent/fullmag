@@ -6,6 +6,7 @@
  */
 
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "../runtime/adaptive_controller.cuh"
 #include "../runtime/adaptive_metrics.cuh"
 #include "fsal_policy.hpp"
@@ -542,7 +543,23 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     // The stage kernels below run on the orchestration (legacy default)
     // stream; a copy on the nonblocking compute stream would not be ordered
     // against them and races with their reads of tmp/k1.
-    copy_field_d2d_fp32(ctx.tmp, ctx.m, ctx.cell_count, context_orchestration_stream(ctx));
+    cudaStream_t stream = context_orchestration_stream(ctx);
+    copy_field_d2d_fp32(ctx.tmp, ctx.m, ctx.cell_count, stream);
+
+    const bool has_elasto = (ctx.elasto_ws != nullptr);
+    const bool is_elasto_qs = has_elasto && (ctx.elasto_ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC);
+    if (has_elasto) {
+        if (!is_elasto_qs) {
+            if (!elastodynamics::elasto_sync_fp32_from_fp64(ctx, stream)) return;
+        }
+        if (!elastodynamics::elasto_snapshot_state_to_pre_step(ctx, stream)) return;
+    }
+
+    auto restore_elasto_on_abort = [&]() {
+        if (has_elasto) {
+            (void)elastodynamics::elasto_restore_state_from_pre_step(ctx, stream);
+        }
+    };
 
     for (;;) {
         ctx.trial_dt = dt;
@@ -551,12 +568,35 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         const FsalReuseDecision fsal_decision = rhs_allows_fsal_reuse(ctx, dt);
         context_note_fsal_decision(ctx, fsal_decision);
         if (fsal_decision.allowed) {
-            copy_field_d2d_fp32(ctx.k1, ctx.k_fsal, ctx.cell_count, context_orchestration_stream(ctx));
+            copy_field_d2d_fp32(ctx.k1, ctx.k_fsal, ctx.cell_count, stream);
         } else {
+            if (has_elasto) {
+                if (is_elasto_qs) {
+                    if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time, false, stream)) {
+                        restore_elasto_on_abort();
+                        return;
+                    }
+                } else {
+                    if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ctx.elasto_ws->d_cell_m_mech, stream) ||
+                        !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time, true, stream)) {
+                        restore_elasto_on_abort();
+                        return;
+                    }
+                }
+            }
             if (!compute_rhs_into_fp32(ctx, ctx.k1, n, grid, gamma_bar_f, alpha_f,
-                                       step_start_time)) return;
+                                       step_start_time)) {
+                restore_elasto_on_abort();
+                return;
+            }
         }
-        if (abort_step_from_tmp(ctx)) return;
+        if (has_elasto && !is_elasto_qs) {
+            if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.tmp, ctx.elasto_ws->d_hermite_m0, stream)) {
+                restore_elasto_on_abort();
+                return;
+            }
+        }
+        if (abort_step_from_tmp(ctx)) { restore_elasto_on_abort(); return; }
 
         // Stage 2
         rk23_stage_1_fp32_kernel<<<grid, 256>>>(
@@ -564,9 +604,29 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             static_cast<const float*>(ctx.k1.x), static_cast<const float*>(ctx.k1.y), static_cast<const float*>(ctx.k1.z),
             static_cast<float*>(ctx.m.x), static_cast<float*>(ctx.m.y), static_cast<float*>(ctx.m.z),
             n, dt_f, A21, nullptr);
+        if (has_elasto) {
+            if (is_elasto_qs) {
+                if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + static_cast<double>(A21) * dt, false, stream)) {
+                    restore_elasto_on_abort();
+                    return;
+                }
+            } else {
+                auto *ws = ctx.elasto_ws;
+                if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, stream) ||
+                    !elastodynamics::elasto_advance_stage_subcycled(ctx, step_start_time, static_cast<double>(A21) * dt, ws->d_hermite_m0, ws->d_cell_m_stage_b, stream) ||
+                    !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, stream) ||
+                    !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + static_cast<double>(A21) * dt, true, stream)) {
+                    restore_elasto_on_abort();
+                    return;
+                }
+            }
+        }
         if (!compute_rhs_into_fp32(ctx, ctx.k2, n, grid, gamma_bar_f, alpha_f,
-                                   step_start_time + static_cast<double>(A21) * dt)) return;
-        if (abort_step_from_tmp(ctx)) return;
+                                   step_start_time + static_cast<double>(A21) * dt)) {
+            restore_elasto_on_abort();
+            return;
+        }
+        if (abort_step_from_tmp(ctx)) { restore_elasto_on_abort(); return; }
 
         // Stage 3
         rk23_stage_1_fp32_kernel<<<grid, 256>>>(
@@ -574,9 +634,29 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             static_cast<const float*>(ctx.k2.x), static_cast<const float*>(ctx.k2.y), static_cast<const float*>(ctx.k2.z),
             static_cast<float*>(ctx.m.x), static_cast<float*>(ctx.m.y), static_cast<float*>(ctx.m.z),
             n, dt_f, A32, nullptr);
+        if (has_elasto) {
+            if (is_elasto_qs) {
+                if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + static_cast<double>(A32) * dt, false, stream)) {
+                    restore_elasto_on_abort();
+                    return;
+                }
+            } else {
+                auto *ws = ctx.elasto_ws;
+                if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_a, stream) ||
+                    !elastodynamics::elasto_advance_stage_subcycled(ctx, step_start_time + static_cast<double>(A21) * dt, static_cast<double>(A32 - A21) * dt, ws->d_cell_m_stage_b, ws->d_cell_m_stage_a, stream) ||
+                    !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, stream) ||
+                    !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + static_cast<double>(A32) * dt, true, stream)) {
+                    restore_elasto_on_abort();
+                    return;
+                }
+            }
+        }
         if (!compute_rhs_into_fp32(ctx, ctx.k3, n, grid, gamma_bar_f, alpha_f,
-                                   step_start_time + static_cast<double>(A32) * dt)) return;
-        if (abort_step_from_tmp(ctx)) return;
+                                   step_start_time + static_cast<double>(A32) * dt)) {
+            restore_elasto_on_abort();
+            return;
+        }
+        if (abort_step_from_tmp(ctx)) { restore_elasto_on_abort(); return; }
 
         // 3rd-order solution
         rk23_stage_3_fp32_kernel<<<grid, 256>>>(
@@ -586,12 +666,33 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             static_cast<const float*>(ctx.k3.x), static_cast<const float*>(ctx.k3.y), static_cast<const float*>(ctx.k3.z),
             static_cast<float*>(ctx.m.x), static_cast<float*>(ctx.m.y), static_cast<float*>(ctx.m.z),
             n, dt_f, B1, B2, B3, nullptr);
-        if (abort_step_from_tmp(ctx)) return;
+        if (abort_step_from_tmp(ctx)) { restore_elasto_on_abort(); return; }
+
+        if (has_elasto) {
+            if (is_elasto_qs) {
+                if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, stream)) {
+                    restore_elasto_on_abort();
+                    return;
+                }
+            } else {
+                auto *ws = ctx.elasto_ws;
+                if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, stream) ||
+                    !elastodynamics::elasto_advance_stage_subcycled(ctx, step_start_time + static_cast<double>(A32) * dt, (1.0 - static_cast<double>(A32)) * dt, ws->d_cell_m_stage_a, ws->d_cell_m_stage_b, stream) ||
+                    !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, stream) ||
+                    !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, stream)) {
+                    restore_elasto_on_abort();
+                    return;
+                }
+            }
+        }
 
         if (!ctx.adaptive_enabled) {
             if (!compute_rhs_into_fp32(ctx, ctx.k_fsal, n, grid, gamma_bar_f, alpha_f,
-                                       step_start_time + dt)) return;
-            if (abort_step_from_tmp(ctx)) return;
+                                       step_start_time + dt)) {
+                restore_elasto_on_abort();
+                return;
+            }
+            if (abort_step_from_tmp(ctx)) { restore_elasto_on_abort(); return; }
             launch_project_frozen_fp32(ctx, nullptr);
             context_stage_fsal_accepted_step(ctx, dt);
             context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);
@@ -607,8 +708,11 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
         // FSAL: k4 = RHS(y3)
         if (!compute_rhs_into_fp32(ctx, ctx.k_fsal, n, grid, gamma_bar_f, alpha_f,
-                                   step_start_time + dt)) return;
-        if (abort_step_from_tmp(ctx)) return;
+                                   step_start_time + dt)) {
+            restore_elasto_on_abort();
+            return;
+        }
+        if (abort_step_from_tmp(ctx)) { restore_elasto_on_abort(); return; }
 
         // Error estimate (fp64 accumulators)
         rk23_error_fp32_kernel<<<grid, 256>>>(
@@ -629,7 +733,8 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         if (policy.dt_min_exhausted) {
             context_invalidate_fsal_cache(
                 ctx, FULLMAG_FDM_FSAL_INVALIDATION_STEP_ERROR);
-            copy_field_d2d_fp32(ctx.m, ctx.tmp, ctx.cell_count, context_orchestration_stream(ctx));
+            copy_field_d2d_fp32(ctx.m, ctx.tmp, ctx.cell_count, stream);
+            restore_elasto_on_abort();
             context_refresh_observables(ctx);
             ctx.last_error = "dt_min_exhausted";
             return;
@@ -637,7 +742,8 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         if (policy.failed) {
             context_invalidate_fsal_cache(
                 ctx, FULLMAG_FDM_FSAL_INVALIDATION_STEP_ERROR);
-            copy_field_d2d_fp32(ctx.m, ctx.tmp, ctx.cell_count, context_orchestration_stream(ctx));
+            copy_field_d2d_fp32(ctx.m, ctx.tmp, ctx.cell_count, stream);
+            restore_elasto_on_abort();
             context_refresh_observables(ctx);
             return;
         }
@@ -657,10 +763,16 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             double e_ex = ctx.enable_exchange ? launch_exchange_energy_fp32(ctx) : 0.0;
             double e_demag = launch_demag_energy_fp32(ctx);
             double e_ext = launch_external_energy_fp32(ctx);
-    double e_aniso = reduce_uniaxial_anisotropy_energy_fp32(ctx);
-    double e_cubic = reduce_cubic_anisotropy_energy_fp32(ctx);
-    double e_dmi = reduce_dmi_energy_fp32(ctx);
-    double e_mel = reduce_magnetoelastic_energy_fp32(ctx);
+            double e_aniso = reduce_uniaxial_anisotropy_energy_fp32(ctx);
+            double e_cubic = reduce_cubic_anisotropy_energy_fp32(ctx);
+            double e_dmi = reduce_dmi_energy_fp32(ctx);
+            double e_mel = reduce_magnetoelastic_energy_fp32(ctx);
+            double e_el = 0.0;
+            double e_kin_el = 0.0;
+            if (has_elasto) {
+                double res = 0.0, max_u = 0.0, max_eps = 0.0;
+                elastodynamics::elasto_get_scalars(ctx, e_el, e_kin_el, e_mel, res, max_u, max_eps);
+            }
             double max_h_eff = reduce_max_norm_fp32(ctx, ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count);
             double max_h_demag = ctx.enable_demag
                 ? reduce_max_norm_fp32(ctx, ctx.h_demag.x, ctx.h_demag.y, ctx.h_demag.z, ctx.cell_count)
@@ -676,9 +788,9 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
             stats->demag_energy_joules = e_demag;
             stats->external_energy_joules = e_ext;
             stats->anisotropy_energy_joules = e_aniso;
-    stats->cubic_energy_joules = e_cubic;
-    stats->dmi_energy_joules = e_dmi;
-            stats->total_energy_joules = e_ex + e_demag + e_ext + e_aniso + e_cubic + e_dmi + e_mel;
+            stats->cubic_energy_joules = e_cubic;
+            stats->dmi_energy_joules = e_dmi;
+            stats->total_energy_joules = e_ex + e_demag + e_ext + e_aniso + e_cubic + e_dmi + e_mel + e_el + e_kin_el;
             stats->max_effective_field_amplitude = max_h_eff;
             stats->max_demag_field_amplitude = max_h_demag;
             stats->max_rhs_amplitude = max_dm_dt;
@@ -690,7 +802,8 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         dt = policy.dt_candidate;
         context_invalidate_fsal_cache(
             ctx, FULLMAG_FDM_FSAL_INVALIDATION_REJECTED_STEP); // fsal_rejected_step
-        copy_field_d2d_fp32(ctx.m, ctx.tmp, ctx.cell_count, context_orchestration_stream(ctx));
+        copy_field_d2d_fp32(ctx.m, ctx.tmp, ctx.cell_count, stream);
+        restore_elasto_on_abort();
     }
 }
 

@@ -556,9 +556,10 @@ class MagnetoelasticFfiAbiLayoutTests(unittest.TestCase):
             self.assertIn(f"{fn_name}(", fdm_api)
         self.assertIn("FULLMAG_FDM_ELASTODYNAMICS_ABI_V1", fdm_api)
         self.assertIn("FULLMAG_FDM_ERR_UNSUPPORTED", fdm_api)
-        # Capability bit must NOT be advertised until Task 8 attaches the solver.
+        # Task 8 attached the native CUDA FDM GPU elastodynamics solver and advertises
+        # FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1 when built with FULLMAG_HAS_CUDA.
         cap_fn = fdm_api.split("uint64_t fullmag_fdm_capability_bits_v1(void)")[1].split("}")[0]
-        self.assertNotIn("FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1", cap_fn)
+        self.assertIn("FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1", cap_fn)
 
         # Floquet 1D spectral stub must validate non-zero counts against null pointers.
         floquet_fn = fdm_api.split("int fullmag_fdm_solve_floquet_1d_v1(")[1].split("int fullmag_fdm_cpu_hpc_backend_create_v1(")[0]

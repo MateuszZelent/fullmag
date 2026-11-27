@@ -115,6 +115,10 @@ struct AsyncPreviewSnapshotPool {
     bool initialized = false;
 };
 
+namespace elastodynamics {
+struct ElastodynamicsDeviceWorkspace;
+} // namespace elastodynamics
+
 struct Context;
 
 using GpuTransportRhsEvaluator = bool (*)(
@@ -890,6 +894,13 @@ struct Context {
     fullmag_fdm_interrupt_poll_fn interrupt_poll = nullptr;
     void *interrupt_poll_user_data = nullptr;
     bool step_interrupted = false;
+
+    // Native CUDA elastodynamics workspace (Task 8: fdm_gpu_cuda).
+    elastodynamics::ElastodynamicsDeviceWorkspace *elasto_ws = nullptr;
+    bool has_elastodynamics_v1 = false;
+    uint32_t elasto_mode = 0;
+    uint32_t elasto_scheme = 0;
+    uint32_t elasto_solver_resolved = 0;
 };
 
 inline bool context_gpu_workspace_checked_add(
@@ -2227,6 +2238,22 @@ inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
         }
     }
     if (ctx.gpu_transport_rhs.active) required_operator_mask |= FULLMAG_FDM_OPERATOR_GPU_TRANSPORT;
+    if (ctx.has_elastodynamics_v1) {
+        required_operator_mask |= FULLMAG_FDM_OPERATOR_MAGNETOELASTIC;
+        if (ctx.elasto_mode == FULLMAG_FDM_MECH_MODE_VERLET_SUBCYC) {
+            required_operator_mask |= FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_VERLET;
+        } else if (ctx.elasto_mode == FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI) {
+            required_operator_mask |= FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_IMEX_Z;
+        } else if (ctx.elasto_mode == FULLMAG_FDM_MECH_MODE_IMPLICIT_HHT) {
+            required_operator_mask |= FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE;
+        } else if (ctx.elasto_mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (ctx.elasto_solver_resolved == FULLMAG_FDM_LINEAR_SOLVER_DIRECT_CUDSS_MKL) {
+                required_operator_mask |= FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE;
+            } else {
+                required_operator_mask |= FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE;
+            }
+        }
+    }
     return required_operator_mask;
 }
 

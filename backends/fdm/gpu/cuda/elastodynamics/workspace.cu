@@ -1,0 +1,3623 @@
+/*
+ * workspace.cu — ElastodynamicsDeviceWorkspace setup, topology builder,
+ * guard-band allocations, multilayer Push/Pull maps, H_mel & energy kernels,
+ * observable reconstruction, rollback snapshots, and checkpoint serialization.
+ *
+ * All device allocations go strictly through `context_gpu_workspace_cuda_malloc`
+ * BEFORE closing `gpu_workspace_setup_complete = true`, guaranteeing
+ * `step_device_allocation_count == 0` during stepping.
+ * All host<->device transfers go strictly through
+ * `fullmag_fdm_receipt_cuda_memcpy[_async]`.
+ */
+
+#include "elastodynamics_gpu.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <queue>
+#include <string>
+#include <vector>
+
+namespace fullmag {
+namespace fdm {
+
+extern void set_cuda_error(Context &ctx, const char *operation, cudaError_t err);
+
+namespace elastodynamics {
+
+namespace {
+
+inline uint32_t align_up_u32(uint32_t value, uint32_t align) {
+    return ((value + align - 1u) / align) * align;
+}
+
+template <typename T>
+bool ws_alloc(Context &ctx, T *&ptr, uint64_t count, const char *label) {
+    ptr = nullptr;
+    if (count == 0) return true;
+    void *raw = nullptr;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(T);
+    const cudaError_t err = context_gpu_workspace_cuda_malloc(ctx, &raw, bytes);
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, label, err);
+        return false;
+    }
+    const cudaError_t zerr = cudaMemset(raw, 0, bytes);
+    if (zerr != cudaSuccess) {
+        context_gpu_workspace_cuda_free(ctx, raw);
+        set_cuda_error(ctx, label, zerr);
+        return false;
+    }
+    ptr = static_cast<T *>(raw);
+    return true;
+}
+
+template <typename T>
+void ws_free(Context &ctx, T *&ptr) {
+    if (ptr != nullptr) {
+        (void)context_gpu_workspace_cuda_free(ctx, ptr);
+        ptr = nullptr;
+    }
+}
+
+template <typename T>
+bool ws_h2d(Context &ctx, T *dst, const T *src, uint64_t count, const char *label) {
+    if (count == 0) return true;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(T);
+    const cudaError_t err = fullmag_fdm_receipt_cuda_memcpy(
+        ctx, dst, src, bytes, cudaMemcpyHostToDevice);
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, label, err);
+        return false;
+    }
+    return true;
+}
+
+template <typename T>
+bool ws_d2h(Context &ctx, T *dst, const T *src, uint64_t count, const char *label) {
+    if (count == 0) return true;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(T);
+    const cudaError_t err = fullmag_fdm_receipt_cuda_memcpy(
+        ctx, dst, src, bytes, cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, label, err);
+        return false;
+    }
+    return true;
+}
+
+template <typename T>
+bool ws_d2d_async(
+    Context &ctx, T *dst, const T *src, uint64_t count, cudaStream_t stream, const char *label)
+{
+    if (count == 0 || dst == nullptr || src == nullptr) return true;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(T);
+    const cudaError_t err = fullmag_fdm_receipt_cuda_memcpy_async(
+        ctx, dst, src, bytes, cudaMemcpyDeviceToDevice, stream);
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, label, err);
+        return false;
+    }
+    return true;
+}
+
+bool alloc_padded_fp64(Context &ctx, const ElastodynamicsDeviceWorkspace &ws,
+                       PaddedFaceFieldFp64 &f, const char *label)
+{
+    return ws_alloc(ctx, f.x, ws.padded_fx_count, label) &&
+           ws_alloc(ctx, f.y, ws.padded_fy_count, label) &&
+           ws_alloc(ctx, f.z, ws.padded_fz_count, label);
+}
+
+void free_padded_fp64(Context &ctx, PaddedFaceFieldFp64 &f) {
+    ws_free(ctx, f.x);
+    ws_free(ctx, f.y);
+    ws_free(ctx, f.z);
+}
+
+bool alloc_padded_fp32(Context &ctx, const ElastodynamicsDeviceWorkspace &ws,
+                       PaddedFaceFieldFp32 &f, const char *label)
+{
+    return ws_alloc(ctx, f.x, ws.padded_fx_count, label) &&
+           ws_alloc(ctx, f.y, ws.padded_fy_count, label) &&
+           ws_alloc(ctx, f.z, ws.padded_fz_count, label);
+}
+
+void free_padded_fp32(Context &ctx, PaddedFaceFieldFp32 &f) {
+    ws_free(ctx, f.x);
+    ws_free(ctx, f.y);
+    ws_free(ctx, f.z);
+}
+
+bool copy_padded_fp64_async(
+    Context &ctx, const ElastodynamicsDeviceWorkspace &ws,
+    PaddedFaceFieldFp64 &dst, const PaddedFaceFieldFp64 &src,
+    cudaStream_t stream, const char *label)
+{
+    return ws_d2d_async(ctx, dst.x, src.x, ws.padded_fx_count, stream, label) &&
+           ws_d2d_async(ctx, dst.y, src.y, ws.padded_fy_count, stream, label) &&
+           ws_d2d_async(ctx, dst.z, src.z, ws.padded_fz_count, stream, label);
+}
+
+bool copy_padded_fp32_async(
+    Context &ctx, const ElastodynamicsDeviceWorkspace &ws,
+    PaddedFaceFieldFp32 &dst, const PaddedFaceFieldFp32 &src,
+    cudaStream_t stream, const char *label)
+{
+    return ws_d2d_async(ctx, dst.x, src.x, ws.padded_fx_count, stream, label) &&
+           ws_d2d_async(ctx, dst.y, src.y, ws.padded_fy_count, stream, label) &&
+           ws_d2d_async(ctx, dst.z, src.z, ws.padded_fz_count, stream, label);
+}
+
+/* Build 6x6 Bond stress transformation matrix M_sigma from 3x3 SO(3) rotation R */
+void compute_bond_m_sigma(const double r[3][3], double m[6][6]) {
+    const double r00 = r[0][0], r01 = r[0][1], r02 = r[0][2];
+    const double r10 = r[1][0], r11 = r[1][1], r12 = r[1][2];
+    const double r20 = r[2][0], r21 = r[2][1], r22 = r[2][2];
+
+    m[0][0] = r00*r00; m[0][1] = r01*r01; m[0][2] = r02*r02;
+    m[0][3] = 2.0*r01*r02; m[0][4] = 2.0*r00*r02; m[0][5] = 2.0*r00*r01;
+
+    m[1][0] = r10*r10; m[1][1] = r11*r11; m[1][2] = r12*r12;
+    m[1][3] = 2.0*r11*r12; m[1][4] = 2.0*r10*r12; m[1][5] = 2.0*r10*r11;
+
+    m[2][0] = r20*r20; m[2][1] = r21*r21; m[2][2] = r22*r22;
+    m[2][3] = 2.0*r21*r22; m[2][4] = 2.0*r20*r22; m[2][5] = 2.0*r20*r21;
+
+    m[3][0] = r10*r20; m[3][1] = r11*r21; m[3][2] = r12*r22;
+    m[3][3] = r11*r22 + r12*r21; m[3][4] = r10*r22 + r12*r20; m[3][5] = r10*r21 + r11*r20;
+
+    m[4][0] = r00*r20; m[4][1] = r01*r21; m[4][2] = r02*r22;
+    m[4][3] = r01*r22 + r02*r21; m[4][4] = r00*r22 + r02*r20; m[4][5] = r00*r21 + r01*r20;
+
+    m[5][0] = r00*r10; m[5][1] = r01*r11; m[5][2] = r02*r12;
+    m[5][3] = r01*r12 + r02*r11; m[5][4] = r00*r12 + r02*r10; m[5][5] = r00*r11 + r01*r10;
+}
+
+void unpack_upper21(const double u21[21], double mat[6][6]) {
+    int k = 0;
+    for (int i = 0; i < 6; ++i) {
+        for (int j = i; j < 6; ++j) {
+            mat[i][j] = u21[k];
+            mat[j][i] = u21[k];
+            ++k;
+        }
+    }
+}
+
+void build_plane_stress_condensation(DeviceElasticMaterial &mat) {
+    /* In-plane Voigt indices: {0 (xx), 1 (yy), 5 (xy)};
+     * Out-of-plane Voigt indices: {2 (zz), 3 (yz), 4 (xz)}. */
+    static constexpr int in_idx[3] = {0, 1, 5};
+    static constexpr int oo_idx[3] = {2, 3, 4};
+
+    double c_oo[3][3]{}, c_io[3][3]{}, c_in[3][3]{};
+    double eta_oo[3][3]{}, eta_io[3][3]{}, eta_in[3][3]{};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            c_oo[i][j] = mat.c_voigt[oo_idx[i]][oo_idx[j]];
+            c_io[i][j] = mat.c_voigt[in_idx[i]][oo_idx[j]];
+            c_in[i][j] = mat.c_voigt[in_idx[i]][in_idx[j]];
+            eta_oo[i][j] = mat.eta_voigt[oo_idx[i]][oo_idx[j]];
+            eta_io[i][j] = mat.eta_voigt[in_idx[i]][oo_idx[j]];
+            eta_in[i][j] = mat.eta_voigt[in_idx[i]][in_idx[j]];
+            mat.ps2d_c_io[i][j] = c_io[i][j];
+        }
+    }
+    /* Compute c_oo_inv via 3 solves */
+    for (int col = 0; col < 3; ++col) {
+        double rhs[3] = {0.0, 0.0, 0.0};
+        rhs[col] = 1.0;
+        double x[3] = {0.0, 0.0, 0.0};
+        solve_3x3_device(c_oo, rhs, x);
+        for (int r = 0; r < 3; ++r) mat.ps2d_c_oo_inv[r][col] = x[r];
+    }
+    /* C_in_eff = C_in - C_io * C_oo^-1 * C_oi; S = C_oo^-1 * C_oi */
+    double S[3][3]{};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            double s = 0.0;
+            for (int k = 0; k < 3; ++k) s += mat.ps2d_c_oo_inv[i][k] * c_io[j][k];
+            S[i][j] = s;
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            double sub = 0.0;
+            for (int k = 0; k < 3; ++k) sub += c_io[i][k] * S[k][j];
+            mat.ps2d_c_in_eff[i][j] = c_in[i][j] - sub;
+        }
+    }
+    /* Symmetric viscoelastic condensation: eta_eff = eta_in - eta_io*S - S^T*eta_oi + S^T*eta_oo*S */
+    double eta_S[3][3]{};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            double s = 0.0;
+            for (int k = 0; k < 3; ++k) s += eta_oo[i][k] * S[k][j];
+            eta_S[i][j] = s;
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            double t1 = 0.0, t2 = 0.0, t3 = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                t1 += eta_io[i][k] * S[k][j];
+                t2 += S[k][i] * eta_io[j][k];
+                t3 += S[k][i] * eta_S[k][j];
+            }
+            mat.ps2d_eta_in_eff[i][j] = eta_in[i][j] - t1 - t2 + t3;
+        }
+    }
+}
+
+/* ── Host Virieux Topology Builder (1-to-1 with Task 7 StaggeredVirieuxGrid::build) ── */
+struct BcSpec {
+    uint32_t kind;
+    uint32_t owner_mat;
+    uint8_t faces[6];
+    double vec[3];
+    double z_p;
+    double z_s;
+};
+
+void build_virieux_topology_host(
+    ElastodynamicsDeviceWorkspace &ws,
+    const fullmag_fdm_elastodynamics_desc_v1 &desc,
+    const ElastodynamicsExtendedBinding *ext)
+{
+    const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
+    const uint32_t fx_nx = ws.fx_nx, fy_ny = ws.fy_ny, fz_nz = ws.fz_nz;
+    const uint64_t n_cells = ws.n_cells;
+    const double dx = ws.dx, dy = ws.dy, dz = ws.dz, vc = ws.vc;
+
+    auto cell_idx = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+        return static_cast<int32_t>((static_cast<uint64_t>(iz) * ny + iy) * nx + ix);
+    };
+    auto fx_idx = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+        return static_cast<int32_t>((static_cast<uint64_t>(iz) * ny + iy) * fx_nx + ix);
+    };
+    auto fy_idx = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+        return static_cast<int32_t>((static_cast<uint64_t>(iz) * fy_ny + iy) * nx + ix);
+    };
+    auto fz_idx = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+        return static_cast<int32_t>((static_cast<uint64_t>(iz) * ny + iy) * nx + ix);
+    };
+
+    /* Parse mechanical boundary conditions */
+    std::vector<BcSpec> bcs;
+    bcs.reserve(desc.boundary_condition_count);
+    for (uint32_t i = 0; i < desc.boundary_condition_count; ++i) {
+        const auto &b = desc.boundary_conditions[i];
+        BcSpec spec{};
+        spec.kind = (ext && ext->bc_kind_override) ? ext->bc_kind_override[i] : static_cast<uint32_t>(b.kind);
+        spec.owner_mat = (ext && ext->bc_owner_material_id) ? ext->bc_owner_material_id[i] : 0u;
+        if (ext && ext->bc_faces_mask) {
+            for (int f = 0; f < 6; ++f) spec.faces[f] = ext->bc_faces_mask[i * 6u + f];
+        } else if (b.face_id < 6u) {
+            spec.faces[b.face_id] = 1u;
+        }
+        if (ext && ext->bc_vec_values) {
+            spec.vec[0] = ext->bc_vec_values[i * 3u + 0u];
+            spec.vec[1] = ext->bc_vec_values[i * 3u + 1u];
+            spec.vec[2] = ext->bc_vec_values[i * 3u + 2u];
+        } else {
+            spec.vec[0] = b.prescribed_value[0];
+            spec.vec[1] = b.prescribed_value[1];
+            spec.vec[2] = b.prescribed_value[2];
+        }
+        if (ext && ext->bc_impedance_vals) {
+            spec.z_p = ext->bc_impedance_vals[i * 2u + 0u];
+            spec.z_s = ext->bc_impedance_vals[i * 2u + 1u];
+        } else {
+            spec.z_p = b.prescribed_value[0];
+            spec.z_s = b.prescribed_value[1];
+        }
+        bcs.push_back(spec);
+    }
+
+    /* Helper: query boundary conditions on exterior face (axis in 0..2, sign in {-1, +1})
+     * belonging to active cell c with material_id mat_id */
+    auto eval_boundary_face_bc = [&](
+        uint32_t axis, int8_t outward_sign, uint16_t mat_id,
+        bool &is_dir_norm, double &u_dir_norm, double &t_norm_pa, double &z_norm_pa_s_m,
+        bool &is_dir_tang, double u_dir_tang[3], double t_tang_pa[3], double &z_tang_pa_s_m)
+    {
+        is_dir_norm = false; u_dir_norm = 0.0; t_norm_pa = 0.0; z_norm_pa_s_m = 0.0;
+        is_dir_tang = false;
+        u_dir_tang[0] = u_dir_tang[1] = u_dir_tang[2] = 0.0;
+        t_tang_pa[0] = t_tang_pa[1] = t_tang_pa[2] = 0.0;
+        z_tang_pa_s_m = 0.0;
+
+        const uint32_t face_code = axis * 2u + (outward_sign > 0 ? 1u : 0u);
+        for (const auto &bc : bcs) {
+            if (!bc.faces[face_code]) continue;
+            if (bc.owner_mat != 0u && bc.owner_mat != static_cast<uint32_t>(mat_id)) continue;
+            switch (bc.kind) {
+                case FULLMAG_FDM_MECH_BC_CLAMPED:
+                    is_dir_norm = true; u_dir_norm = 0.0;
+                    is_dir_tang = true;
+                    u_dir_tang[0] = u_dir_tang[1] = u_dir_tang[2] = 0.0;
+                    break;
+                case FULLMAG_FDM_MECH_BC_PRESCRIBED_DISP:
+                    is_dir_norm = true; u_dir_norm = bc.vec[axis];
+                    is_dir_tang = true;
+                    u_dir_tang[0] = bc.vec[0];
+                    u_dir_tang[1] = bc.vec[1];
+                    u_dir_tang[2] = bc.vec[2];
+                    break;
+                case FULLMAG_FDM_MECH_BC_ROLLER_SYMMETRY:
+                    is_dir_norm = true; u_dir_norm = 0.0;
+                    break;
+                case FULLMAG_FDM_MECH_BC_PRESCRIBED_TRACTION:
+                    t_norm_pa += bc.vec[axis];
+                    t_tang_pa[0] += bc.vec[0];
+                    t_tang_pa[1] += bc.vec[1];
+                    t_tang_pa[2] += bc.vec[2];
+                    break;
+                case FULLMAG_FDM_MECH_BC_LYSMER_KUHLEMEYER: {
+                    double zp = bc.z_p;
+                    double zs = bc.z_s;
+                    if (zp <= 0.0 || zs <= 0.0) {
+                        const auto &mat = ws.h_materials[mat_id];
+                        const double c_nn = mat.c_voigt[axis][axis];
+                        const uint32_t sh_a = (axis == 0) ? 5u : ((axis == 1) ? 5u : 4u);
+                        const double c_ss = mat.c_voigt[sh_a][sh_a];
+                        if (zp <= 0.0) zp = std::sqrt(std::max(mat.rho * c_nn, 0.0));
+                        if (zs <= 0.0) zs = std::sqrt(std::max(mat.rho * c_ss, 0.0));
+                    }
+                    z_norm_pa_s_m += zp;
+                    z_tang_pa_s_m += zs;
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    };
+
+    /* Connected components via 6-neighbor BFS on active mechanical cells */
+    std::vector<int32_t> cell_comp(n_cells, -1);
+    int32_t n_comp = 0;
+    std::queue<uint64_t> q;
+    for (uint64_t start = 0; start < n_cells; ++start) {
+        if (ws.h_material_id_mask[start] == 0u || cell_comp[start] >= 0) continue;
+        const int32_t cid = n_comp++;
+        cell_comp[start] = cid;
+        q.push(start);
+        while (!q.empty()) {
+            const uint64_t cur = q.front(); q.pop();
+            const uint32_t cx = static_cast<uint32_t>(cur % nx);
+            const uint32_t cy = static_cast<uint32_t>((cur / nx) % ny);
+            const uint32_t cz = static_cast<uint32_t>(cur / (static_cast<uint64_t>(nx) * ny));
+            auto try_nbr = [&](uint32_t nx_, uint32_t ny_, uint32_t nz_) {
+                const uint64_t nb = (static_cast<uint64_t>(nz_) * ny + ny_) * nx + nx_;
+                if (ws.h_material_id_mask[nb] != 0u && cell_comp[nb] < 0) {
+                    cell_comp[nb] = cid;
+                    q.push(nb);
+                }
+            };
+            if (cx > 0) try_nbr(cx - 1, cy, cz); else if (ws.periodic[0]) try_nbr(nx - 1, cy, cz);
+            if (cx + 1 < nx) try_nbr(cx + 1, cy, cz); else if (ws.periodic[0]) try_nbr(0, cy, cz);
+            if (cy > 0) try_nbr(cx, cy - 1, cz); else if (ws.periodic[1]) try_nbr(cx, ny - 1, cz);
+            if (cy + 1 < ny) try_nbr(cx, cy + 1, cz); else if (ws.periodic[1]) try_nbr(cx, 0, cz);
+            if (cz > 0) try_nbr(cx, cy, cz - 1); else if (ws.periodic[2]) try_nbr(cx, cy, nz - 1);
+            if (cz + 1 < nz) try_nbr(cx, cy, cz + 1); else if (ws.periodic[2]) try_nbr(cx, cy, 0);
+        }
+    }
+
+    /* Helper to build faces along axis in {0, 1, 2} */
+    auto build_faces = [&](uint32_t axis, std::vector<DeviceFaceInfo> &faces_out,
+                           const double *abl_arr, const double *static_force_arr)
+    {
+        const uint32_t fnx = (axis == 0u) ? fx_nx : nx;
+        const uint32_t fny = (axis == 1u) ? fy_ny : ny;
+        const uint32_t fnz = (axis == 2u) ? fz_nz : nz;
+        const double area = vc / ((axis == 0u) ? dx : ((axis == 1u) ? dy : dz));
+        faces_out.assign(static_cast<size_t>(fnx) * fny * fnz, DeviceFaceInfo{});
+
+        for (uint32_t iz = 0; iz < fnz; ++iz) {
+            for (uint32_t iy = 0; iy < fny; ++iy) {
+                for (uint32_t ix = 0; ix < fnx; ++ix) {
+                    const uint64_t f = (static_cast<uint64_t>(iz) * fny + iy) * fnx + ix;
+                    int32_t cm = -1, cp = -1;
+                    if (axis == 0u) {
+                        if (ix > 0) cm = cell_idx(ix - 1, iy, iz);
+                        else if (ws.periodic[0]) cm = cell_idx(nx - 1, iy, iz);
+                        if (ix < nx) cp = cell_idx(ix, iy, iz);
+                        else if (ws.periodic[0]) cp = cell_idx(0, iy, iz);
+                    } else if (axis == 1u) {
+                        if (iy > 0) cm = cell_idx(ix, iy - 1, iz);
+                        else if (ws.periodic[1]) cm = cell_idx(ix, ny - 1, iz);
+                        if (iy < ny) cp = cell_idx(ix, iy, iz);
+                        else if (ws.periodic[1]) cp = cell_idx(ix, 0, iz);
+                    } else {
+                        if (iz > 0) cm = cell_idx(ix, iy, iz - 1);
+                        else if (ws.periodic[2]) cm = cell_idx(ix, iy, nz - 1);
+                        if (iz < nz) cp = cell_idx(ix, iy, iz);
+                        else if (ws.periodic[2]) cp = cell_idx(ix, iy, 0);
+                    }
+                    const uint16_t mat_m = (cm >= 0) ? ws.h_material_id_mask[cm] : 0u;
+                    const uint16_t mat_p = (cp >= 0) ? ws.h_material_id_mask[cp] : 0u;
+                    if (mat_m == 0u) cm = -1;
+                    if (mat_p == 0u) cp = -1;
+
+                    DeviceFaceInfo info{};
+                    info.c_minus = cm;
+                    info.c_plus = cp;
+                    info.dof_idx = -1;
+                    info.comp_id = -1;
+                    if (cm < 0 && cp < 0) {
+                        info.active = 0u;
+                        faces_out[f] = info;
+                        continue;
+                    }
+                    info.active = 1u;
+                    info.comp_id = (cm >= 0) ? cell_comp[cm] : cell_comp[cp];
+                    if (cm >= 0 && cp >= 0) {
+                        info.outward_sign = 0;
+                        info.control_volume = vc;
+                        const auto &mm = ws.h_materials[mat_m];
+                        const auto &mp = ws.h_materials[mat_p];
+                        info.mass = 0.5 * (mm.rho + mp.rho) * vc;
+                        info.rayleigh_damping =
+                            (0.5 * (mm.rho * mm.alpha_m + mp.rho * mp.alpha_m) * vc) /
+                            std::max(info.mass, 1.0e-30);
+                    } else {
+                        const uint16_t mat_a = (cm >= 0) ? mat_m : mat_p;
+                        info.outward_sign = (cm >= 0) ? int8_t{+1} : int8_t{-1};
+                        info.control_volume = 0.5 * vc;
+                        const auto &ma = ws.h_materials[mat_a];
+                        info.mass = 0.5 * ma.rho * vc;
+                        info.rayleigh_damping = ma.alpha_m;
+
+                        bool is_dir_n = false, is_dir_t = false;
+                        double u_dir_n = 0.0, t_n = 0.0, z_n = 0.0, z_t = 0.0;
+                        double u_dir_t[3]{}, t_t[3]{};
+                        eval_boundary_face_bc(
+                            axis, info.outward_sign, mat_a,
+                            is_dir_n, u_dir_n, t_n, z_n,
+                            is_dir_t, u_dir_t, t_t, z_t);
+                        info.is_dirichlet = is_dir_n ? 1u : 0u;
+                        info.dirichlet_value = u_dir_n;
+                        info.static_force_n += area * t_n;
+                        info.impedance_normal += area * z_n;
+                    }
+                    if (ws.plane_stress_2d && axis == 2u) {
+                        info.is_dirichlet = 1u;
+                        info.dirichlet_value = 0.0;
+                    }
+                    if (abl_arr != nullptr) info.abl_damping = abl_arr[f];
+                    if (static_force_arr != nullptr) info.static_force_n += static_force_arr[f];
+                    faces_out[f] = info;
+                }
+            }
+        }
+    };
+
+    build_faces(0u, ws.h_faces_x,
+                ext ? ext->abl_face_x : nullptr,
+                ext ? ext->static_face_force_x : nullptr);
+    build_faces(1u, ws.h_faces_y,
+                ext ? ext->abl_face_y : nullptr,
+                ext ? ext->static_face_force_y : nullptr);
+    build_faces(2u, ws.h_faces_z,
+                ext ? ext->abl_face_z : nullptr,
+                ext ? ext->static_face_force_z : nullptr);
+
+    /* Build 3 staggered edge families (Yz=0, Xz=1, Xy=2) matching Task 7 exactly */
+    ws.h_ghost_edges.clear();
+    for (uint8_t fam = 0u; fam < 3u; ++fam) {
+        const uint32_t p = (fam == kEdgeYz) ? 1u : 0u;
+        const uint32_t q = (fam == kEdgeXy) ? 1u : 2u;
+        const uint32_t shear_v = (fam == kEdgeYz) ? 3u : ((fam == kEdgeXz) ? 4u : 5u);
+        const uint32_t ex = (fam == kEdgeYz) ? nx : fx_nx;
+        const uint32_t ey = (fam == kEdgeXz) ? ny : fy_ny;
+        const uint32_t ez = (fam == kEdgeXy) ? nz : fz_nz;
+        ws.edge_dims[fam][0] = ex;
+        ws.edge_dims[fam][1] = ey;
+        ws.edge_dims[fam][2] = ez;
+        ws.n_edges[fam] = static_cast<uint64_t>(ex) * ey * ez;
+        ws.h_edges[fam].assign(ws.n_edges[fam], DeviceEdgeInfo{});
+
+        auto edge_flat = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+            return static_cast<int32_t>((static_cast<uint64_t>(iz) * ey + iy) * ex + ix);
+        };
+        auto wrap_cell_idx = [&](int32_t cx, int32_t cy, int32_t cz) -> int32_t {
+            if (cx < 0) { if (ws.periodic[0]) cx += static_cast<int32_t>(nx); else return -1; }
+            if (cx >= static_cast<int32_t>(nx)) { if (ws.periodic[0]) cx -= static_cast<int32_t>(nx); else return -1; }
+            if (cy < 0) { if (ws.periodic[1]) cy += static_cast<int32_t>(ny); else return -1; }
+            if (cy >= static_cast<int32_t>(ny)) { if (ws.periodic[1]) cy -= static_cast<int32_t>(ny); else return -1; }
+            if (cz < 0) { if (ws.periodic[2]) cz += static_cast<int32_t>(nz); else return -1; }
+            if (cz >= static_cast<int32_t>(nz)) { if (ws.periodic[2]) cz -= static_cast<int32_t>(nz); else return -1; }
+            const int32_t c = cell_idx(static_cast<uint32_t>(cx), static_cast<uint32_t>(cy), static_cast<uint32_t>(cz));
+            return (ws.h_material_id_mask[c] != 0u) ? c : -1;
+        };
+
+        auto face_active = [&](uint32_t axis, int32_t f) -> bool {
+            if (f < 0) return false;
+            if (axis == 0u) return ws.h_faces_x[f].active != 0u;
+            if (axis == 1u) return ws.h_faces_y[f].active != 0u;
+            return ws.h_faces_z[f].active != 0u;
+        };
+        auto face_lookup = [&](uint32_t axis, int32_t x_, int32_t y_, int32_t z_) -> int32_t {
+            const uint32_t fnx = (axis == 0u) ? fx_nx : nx;
+            const uint32_t fny = (axis == 1u) ? fy_ny : ny;
+            const uint32_t fnz = (axis == 2u) ? fz_nz : nz;
+            if (x_ < 0) { if (ws.periodic[0]) x_ += static_cast<int32_t>(fnx); else return -1; }
+            if (x_ >= static_cast<int32_t>(fnx)) { if (ws.periodic[0]) x_ -= static_cast<int32_t>(fnx); else return -1; }
+            if (y_ < 0) { if (ws.periodic[1]) y_ += static_cast<int32_t>(fny); else return -1; }
+            if (y_ >= static_cast<int32_t>(fny)) { if (ws.periodic[1]) y_ -= static_cast<int32_t>(fny); else return -1; }
+            if (z_ < 0) { if (ws.periodic[2]) z_ += static_cast<int32_t>(fnz); else return -1; }
+            if (z_ >= static_cast<int32_t>(fnz)) { if (ws.periodic[2]) z_ -= static_cast<int32_t>(fnz); else return -1; }
+            int32_t f = -1;
+            if (axis == 0u) f = fx_idx(x_, y_, z_);
+            else if (axis == 1u) f = fy_idx(x_, y_, z_);
+            else f = fz_idx(x_, y_, z_);
+            return face_active(axis, f) ? f : -1;
+        };
+
+        const double area_q = vc / ((q == 0u) ? dx : ((q == 1u) ? dy : dz));
+        const double area_p = vc / ((p == 0u) ? dx : ((p == 1u) ? dy : dz));
+
+        for (uint32_t iz = 0; iz < ez; ++iz) {
+            for (uint32_t iy = 0; iy < ey; ++iy) {
+                for (uint32_t ix = 0; ix < ex; ++ix) {
+                    const int32_t ei = edge_flat(ix, iy, iz);
+                    DeviceEdgeInfo e{};
+                    e.family = fam;
+                    e.kind = kEdgeAir;
+                    e.f_p_m = e.f_p_p = e.f_q_m = e.f_q_p = -1;
+                    e.ghost_idx = -1;
+                    e.opp_edge_idx = -1;
+                    for (int k = 0; k < 4; ++k) { e.cells[k] = -1; e.opp_corner_cells[k] = -1; }
+
+                    /* 4 incident cells around edge (ix, iy, iz) in (p, q) plane */
+                    int32_t cand[4];
+                    if (fam == kEdgeYz) {
+                        cand[0] = wrap_cell_idx(ix, static_cast<int32_t>(iy) - 1, static_cast<int32_t>(iz) - 1);
+                        cand[1] = wrap_cell_idx(ix, static_cast<int32_t>(iy),     static_cast<int32_t>(iz) - 1);
+                        cand[2] = wrap_cell_idx(ix, static_cast<int32_t>(iy) - 1, static_cast<int32_t>(iz));
+                        cand[3] = wrap_cell_idx(ix, static_cast<int32_t>(iy),     static_cast<int32_t>(iz));
+                    } else if (fam == kEdgeXz) {
+                        cand[0] = wrap_cell_idx(static_cast<int32_t>(ix) - 1, iy, static_cast<int32_t>(iz) - 1);
+                        cand[1] = wrap_cell_idx(static_cast<int32_t>(ix),     iy, static_cast<int32_t>(iz) - 1);
+                        cand[2] = wrap_cell_idx(static_cast<int32_t>(ix) - 1, iy, static_cast<int32_t>(iz));
+                        cand[3] = wrap_cell_idx(static_cast<int32_t>(ix),     iy, static_cast<int32_t>(iz));
+                    } else {
+                        cand[0] = wrap_cell_idx(static_cast<int32_t>(ix) - 1, static_cast<int32_t>(iy) - 1, iz);
+                        cand[1] = wrap_cell_idx(static_cast<int32_t>(ix),     static_cast<int32_t>(iy) - 1, iz);
+                        cand[2] = wrap_cell_idx(static_cast<int32_t>(ix) - 1, static_cast<int32_t>(iy),     iz);
+                        cand[3] = wrap_cell_idx(static_cast<int32_t>(ix),     static_cast<int32_t>(iy),     iz);
+                    }
+                    uint8_t n_mech = 0u;
+                    for (int k = 0; k < 4; ++k) {
+                        if (cand[k] >= 0) e.cells[n_mech++] = cand[k];
+                    }
+                    e.n_mech = n_mech;
+                    if (n_mech == 0u) {
+                        ws.h_edges[fam][ei] = e;
+                        continue;
+                    }
+                    if (ws.plane_stress_2d && (fam == kEdgeYz || fam == kEdgeXz)) {
+                        e.kind = kEdgeAir;
+                        ws.h_edges[fam][ei] = e;
+                        continue;
+                    }
+
+                    /* Harmonic c_eff and eta_eff across active incident cells */
+                    double inv_c_sum = 0.0;
+                    double eta_sum = 0.0;
+                    double inv_eta_sum = 0.0;
+                    bool all_visc = true;
+                    for (uint8_t k = 0; k < n_mech; ++k) {
+                        const auto &m = ws.h_materials[ws.h_material_id_mask[e.cells[k]]];
+                        const double cs = (ws.plane_stress_2d && fam == kEdgeXy)
+                                          ? m.ps2d_c_in_eff[2][2]
+                                          : m.c_voigt[shear_v][shear_v];
+                        const double es = (ws.plane_stress_2d && fam == kEdgeXy)
+                                          ? m.ps2d_eta_in_eff[2][2]
+                                          : m.eta_voigt[shear_v][shear_v];
+                        inv_c_sum += 1.0 / std::max(cs, 1.0e-30);
+                        eta_sum += es;
+                        if (es > 0.0) inv_eta_sum += 1.0 / es;
+                        else all_visc = false;
+                    }
+                    e.c_eff = static_cast<double>(n_mech) / inv_c_sum;
+                    e.eta_eff = (all_visc && inv_eta_sum > 0.0)
+                                ? (static_cast<double>(n_mech) / inv_eta_sum)
+                                : (eta_sum / static_cast<double>(n_mech));
+                    e.volume = 0.25 * static_cast<double>(n_mech) * vc;
+
+                    /* Adjacent tangential velocity/displacement faces */
+                    if (fam == kEdgeYz) {
+                        e.f_p_m = face_lookup(1u, ix, iy, static_cast<int32_t>(iz) - 1);
+                        e.f_p_p = face_lookup(1u, ix, iy, static_cast<int32_t>(iz));
+                        e.f_q_m = face_lookup(2u, ix, static_cast<int32_t>(iy) - 1, iz);
+                        e.f_q_p = face_lookup(2u, ix, static_cast<int32_t>(iy),     iz);
+                    } else if (fam == kEdgeXz) {
+                        e.f_p_m = face_lookup(0u, ix, iy, static_cast<int32_t>(iz) - 1);
+                        e.f_p_p = face_lookup(0u, ix, iy, static_cast<int32_t>(iz));
+                        e.f_q_m = face_lookup(2u, static_cast<int32_t>(ix) - 1, iy, iz);
+                        e.f_q_p = face_lookup(2u, static_cast<int32_t>(ix),     iy, iz);
+                    } else {
+                        e.f_p_m = face_lookup(0u, ix, static_cast<int32_t>(iy) - 1, iz);
+                        e.f_p_p = face_lookup(0u, ix, static_cast<int32_t>(iy),     iz);
+                        e.f_q_m = face_lookup(1u, static_cast<int32_t>(ix) - 1, iy, iz);
+                        e.f_q_p = face_lookup(1u, static_cast<int32_t>(ix),     iy, iz);
+                    }
+
+                    const bool has_g1 = (e.f_p_m >= 0 && e.f_p_p >= 0);
+                    const bool has_g2 = (e.f_q_m >= 0 && e.f_q_p >= 0);
+
+                    /* Determine boundary BCs on missing q-side (controls g1) & missing p-side (controls g2) */
+                    bool q_is_dir = false;
+                    if (!has_g1) {
+                        e.sign_q = (e.f_p_m >= 0) ? int8_t{+1} : int8_t{-1};
+                        int n_bc = 0;
+                        double u_dp = 0.0, t_pq = 0.0, imp_p = 0.0;
+                        for (uint8_t k = 0; k < n_mech; ++k) {
+                            const uint16_t mid = ws.h_material_id_mask[e.cells[k]];
+                            bool dn = false, dt = false;
+                            double udn = 0.0, tn = 0.0, zn = 0.0, zt = 0.0;
+                            double udt[3]{}, tt[3]{};
+                            eval_boundary_face_bc(q, e.sign_q, mid, dn, udn, tn, zn, dt, udt, tt, zt);
+                            if (dt) q_is_dir = true;
+                            u_dp += udt[p];
+                            t_pq += tt[p];
+                            imp_p += 0.5 * area_q * zt;
+                            ++n_bc;
+                        }
+                        if (n_bc > 0) {
+                            e.u_dirichlet_p = u_dp / n_bc;
+                            e.static_t_p_on_q = t_pq / n_bc;
+                            e.impedance_p = imp_p / n_bc;
+                        }
+                    }
+                    bool p_is_dir = false;
+                    if (!has_g2) {
+                        e.sign_p = (e.f_q_m >= 0) ? int8_t{+1} : int8_t{-1};
+                        int n_bc = 0;
+                        double u_dq = 0.0, t_qp = 0.0, imp_q = 0.0;
+                        for (uint8_t k = 0; k < n_mech; ++k) {
+                            const uint16_t mid = ws.h_material_id_mask[e.cells[k]];
+                            bool dn = false, dt = false;
+                            double udn = 0.0, tn = 0.0, zn = 0.0, zt = 0.0;
+                            double udt[3]{}, tt[3]{};
+                            eval_boundary_face_bc(p, e.sign_p, mid, dn, udn, tn, zn, dt, udt, tt, zt);
+                            if (dt) p_is_dir = true;
+                            u_dq += udt[q];
+                            t_qp += tt[q];
+                            imp_q += 0.5 * area_p * zt;
+                            ++n_bc;
+                        }
+                        if (n_bc > 0) {
+                            e.u_dirichlet_q = u_dq / n_bc;
+                            e.static_t_q_on_p = t_qp / n_bc;
+                            e.impedance_q = imp_q / n_bc;
+                        }
+                    }
+
+                    if (has_g1 && has_g2) {
+                        e.kind = kEdgeInterior;
+                    } else if (!has_g1 && has_g2) {
+                        e.kind = q_is_dir ? kEdgeDirichletQ : kEdgeGhostQ;
+                    } else if (has_g1 && !has_g2) {
+                        e.kind = p_is_dir ? kEdgeDirichletP : kEdgeGhostP;
+                    } else {
+                        if (q_is_dir && p_is_dir) e.kind = kEdgeCornerBothDirichlet;
+                        else if (!q_is_dir && !p_is_dir) e.kind = kEdgeCornerBothFree;
+                        else if (q_is_dir && !p_is_dir) e.kind = kEdgeGhostP;
+                        else e.kind = kEdgeGhostQ;
+                    }
+
+                    if (e.kind == kEdgeGhostQ || e.kind == kEdgeGhostP || e.kind == kEdgeCornerBothFree) {
+                        e.ghost_idx = static_cast<int32_t>(ws.h_ghost_edges.size());
+                        DeviceGhostEdgeRef gref{};
+                        gref.family = fam;
+                        gref.edge_idx = ei;
+                        gref.primary_cell = e.cells[0];
+                        gref.primary_mat = static_cast<int32_t>(ws.h_material_id_mask[e.cells[0]]);
+                        gref.static_t_p_on_q = e.static_t_p_on_q;
+                        gref.static_t_q_on_p = e.static_t_q_on_p;
+                        ws.h_ghost_edges.push_back(gref);
+                    }
+
+                    if (e.kind == kEdgeCornerBothFree && n_mech == 1u) {
+                        const uint64_t c0 = static_cast<uint64_t>(e.cells[0]);
+                        const uint32_t cx = static_cast<uint32_t>(c0 % nx);
+                        const uint32_t cy = static_cast<uint32_t>((c0 / nx) % ny);
+                        const uint32_t cz = static_cast<uint32_t>(c0 / (static_cast<uint64_t>(nx) * ny));
+                        uint32_t ox = cx, oy = cy, oz = cz;
+                        if (fam == kEdgeYz) {
+                            oy = (iy == cy) ? ((cy + 1u) % fy_ny) : cy;
+                            oz = (iz == cz) ? ((cz + 1u) % fz_nz) : cz;
+                        } else if (fam == kEdgeXz) {
+                            ox = (ix == cx) ? ((cx + 1u) % fx_nx) : cx;
+                            oz = (iz == cz) ? ((cz + 1u) % fz_nz) : cz;
+                        } else {
+                            ox = (ix == cx) ? ((cx + 1u) % fx_nx) : cx;
+                            oy = (iy == cy) ? ((cy + 1u) % fy_ny) : cy;
+                        }
+                        e.opp_edge_idx = edge_flat(ox, oy, oz);
+                    }
+
+                    ws.h_edges[fam][ei] = e;
+                }
+            }
+        }
+
+        /* Inverse adjoint links (`opp_corner_cells`) for Theorem 1.1 corner rotation transpose */
+        for (uint64_t ei = 0; ei < ws.n_edges[fam]; ++ei) {
+            const auto &e = ws.h_edges[fam][ei];
+            if (e.kind == kEdgeCornerBothFree && e.opp_edge_idx >= 0) {
+                auto &target = ws.h_edges[fam][e.opp_edge_idx];
+                if (target.opp_corner_count < 4u) {
+                    target.opp_corner_cells[target.opp_corner_count++] = e.cells[0];
+                }
+            }
+        }
+
+        /* Wire Lysmer-Kuhlemeyer shear impedances onto adjacent tangential faces */
+        for (uint64_t ei = 0; ei < ws.n_edges[fam]; ++ei) {
+            const auto &e = ws.h_edges[fam][ei];
+            if (e.impedance_p > 0.0 && (e.kind == kEdgeGhostQ || e.kind == kEdgeCornerBothFree)) {
+                const int32_t fp_in = (e.f_p_m >= 0) ? e.f_p_m : e.f_p_p;
+                if (fp_in >= 0) {
+                    if (p == 0u) ws.h_faces_x[fp_in].impedance_normal += e.impedance_p;
+                    else if (p == 1u) ws.h_faces_y[fp_in].impedance_normal += e.impedance_p;
+                    else ws.h_faces_z[fp_in].impedance_normal += e.impedance_p;
+                }
+            }
+            if (e.impedance_q > 0.0 && (e.kind == kEdgeGhostP || e.kind == kEdgeCornerBothFree)) {
+                const int32_t fq_in = (e.f_q_m >= 0) ? e.f_q_m : e.f_q_p;
+                if (fq_in >= 0) {
+                    if (q == 0u) ws.h_faces_x[fq_in].impedance_normal += e.impedance_q;
+                    else if (q == 1u) ws.h_faces_y[fq_in].impedance_normal += e.impedance_q;
+                    else ws.h_faces_z[fq_in].impedance_normal += e.impedance_q;
+                }
+            }
+        }
+    }
+    ws.n_ghost = static_cast<uint32_t>(ws.h_ghost_edges.size());
+
+    /* Assign contiguous DOF indices for all active non-Dirichlet faces */
+    ws.h_dof_axis.clear();
+    ws.h_dof_face_idx.clear();
+    auto assign_dofs = [&](uint8_t axis, std::vector<DeviceFaceInfo> &faces) {
+        for (size_t f = 0; f < faces.size(); ++f) {
+            if (faces[f].active && !faces[f].is_dirichlet) {
+                faces[f].dof_idx = static_cast<int32_t>(ws.h_dof_axis.size());
+                ws.h_dof_axis.push_back(axis);
+                ws.h_dof_face_idx.push_back(static_cast<int32_t>(f));
+            }
+        }
+    };
+    assign_dofs(0u, ws.h_faces_x);
+    assign_dofs(1u, ws.h_faces_y);
+    assign_dofs(2u, ws.h_faces_z);
+    ws.n_dof = static_cast<uint32_t>(ws.h_dof_axis.size());
+}
+
+/* ── Device Kernels for Push/Pull, H_mel, Energies, and Observables ── */
+
+template <typename Scalar>
+__global__ void push_single_grid_m_to_mech_kernel(
+    const Scalar *__restrict__ mx,
+    const Scalar *__restrict__ my,
+    const Scalar *__restrict__ mz,
+    const uint8_t *__restrict__ active_mask,
+    int has_active_mask,
+    uint32_t mag_nx, uint32_t mag_ny, uint32_t mag_nz,
+    uint32_t ox, uint32_t oy, uint32_t oz,
+    uint32_t mech_nx, uint32_t mech_ny, uint32_t mech_nz,
+    double *__restrict__ m_mech_out)
+{
+    const uint64_t c = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t n_cells = static_cast<uint64_t>(mech_nx) * mech_ny * mech_nz;
+    if (c >= n_cells) return;
+
+    const uint32_t ix = static_cast<uint32_t>(c % mech_nx);
+    const uint32_t iy = static_cast<uint32_t>((c / mech_nx) % mech_ny);
+    const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(mech_nx) * mech_ny));
+    double vx = 0.0, vy = 0.0, vz = 0.0;
+    if (ix >= ox && iy >= oy && iz >= oz) {
+        const uint32_t lx = ix - ox, ly = iy - oy, lz = iz - oz;
+        if (lx < mag_nx && ly < mag_ny && lz < mag_nz) {
+            const uint64_t mi = (static_cast<uint64_t>(lz) * mag_ny + ly) * mag_nx + lx;
+            if (!has_active_mask || active_mask[mi] != 0u) {
+                vx = static_cast<double>(mx[mi]);
+                vy = static_cast<double>(my[mi]);
+                vz = static_cast<double>(mz[mi]);
+            }
+        }
+    }
+    m_mech_out[3u * c + 0u] = vx;
+    m_mech_out[3u * c + 1u] = vy;
+    m_mech_out[3u * c + 2u] = vz;
+}
+
+template <typename Scalar>
+__global__ void push_multilayer_m_to_mech_kernel(
+    const uint32_t *__restrict__ offsets,
+    const DeviceOverlapEntry *__restrict__ entries,
+    const double *__restrict__ total_weight,
+    const Scalar *const *__restrict__ layer_mx,
+    const Scalar *const *__restrict__ layer_my,
+    const Scalar *const *__restrict__ layer_mz,
+    uint64_t n_cells,
+    double *__restrict__ m_mech_out)
+{
+    const uint64_t c = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= n_cells) return;
+    const uint32_t begin = offsets[c];
+    const uint32_t end = offsets[c + 1u];
+    double sx = 0.0, sy = 0.0, sz = 0.0;
+    for (uint32_t k = begin; k < end; ++k) {
+        const auto &e = entries[k];
+        const double w = e.weight;
+        sx += w * static_cast<double>(layer_mx[e.layer_idx][e.src_idx]);
+        sy += w * static_cast<double>(layer_my[e.layer_idx][e.src_idx]);
+        sz += w * static_cast<double>(layer_mz[e.layer_idx][e.src_idx]);
+    }
+    const double tw = total_weight[c];
+    if (tw > 1.0e-30) {
+        const double inv = 1.0 / tw;
+        sx *= inv; sy *= inv; sz *= inv;
+    }
+    m_mech_out[3u * c + 0u] = sx;
+    m_mech_out[3u * c + 1u] = sy;
+    m_mech_out[3u * c + 2u] = sz;
+}
+
+/* Compute exact cell-centered strains, stresses, H_mel_mech, and energy densities */
+__global__ void compute_cell_h_mel_and_energies_kernel(
+    const PaddedGridDims dims,
+    const uint16_t *__restrict__ mat_mask,
+    const DeviceElasticMaterial *__restrict__ materials,
+    const double *__restrict__ theta_cell,
+    const double *__restrict__ ux,
+    const double *__restrict__ uy,
+    const double *__restrict__ uz,
+    const double *__restrict__ vx,
+    const double *__restrict__ vy,
+    const double *__restrict__ vz,
+    const DeviceFaceInfo *__restrict__ faces_x,
+    const DeviceFaceInfo *__restrict__ faces_y,
+    const DeviceFaceInfo *__restrict__ faces_z,
+    const double *__restrict__ edge_eps_yz,
+    const double *__restrict__ edge_eps_xz,
+    const double *__restrict__ edge_eps_xy,
+    const double *__restrict__ edge_omega_yz,
+    const double *__restrict__ edge_omega_xz,
+    const double *__restrict__ edge_omega_xy,
+    const DeviceEdgeInfo *__restrict__ edges_yz,
+    const DeviceEdgeInfo *__restrict__ edges_xz,
+    const DeviceEdgeInfo *__restrict__ edges_xy,
+    const double *__restrict__ m_mech,
+    const double *__restrict__ static_cell_stress,
+    bool plane_stress_2d,
+    double *__restrict__ cell_eps_voigt,
+    double *__restrict__ cell_sigma_voigt,
+    double *__restrict__ cell_h_mel_mech,
+    double *__restrict__ cell_eden_el,
+    double *__restrict__ cell_eden_mel,
+    double *__restrict__ cell_eden_kin,
+    double *__restrict__ energy_reduce)
+{
+    const uint64_t c = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t n_cells = static_cast<uint64_t>(dims.nx) * dims.ny * dims.nz;
+    if (c >= n_cells) return;
+
+    const uint16_t mid = mat_mask[c];
+    if (mid == 0u) {
+        for (int k = 0; k < 6; ++k) {
+            cell_eps_voigt[6u * c + k] = 0.0;
+            cell_sigma_voigt[6u * c + k] = 0.0;
+        }
+        cell_h_mel_mech[3u * c + 0u] = 0.0;
+        cell_h_mel_mech[3u * c + 1u] = 0.0;
+        cell_h_mel_mech[3u * c + 2u] = 0.0;
+        cell_eden_el[c] = 0.0;
+        cell_eden_mel[c] = 0.0;
+        cell_eden_kin[c] = 0.0;
+        return;
+    }
+
+    const auto &mat = materials[mid];
+    const uint32_t ix = static_cast<uint32_t>(c % dims.nx);
+    const uint32_t iy = static_cast<uint32_t>((c / dims.nx) % dims.ny);
+    const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(dims.nx) * dims.ny));
+    const uint32_t ixp = dims.periodic[0] ? ((ix + 1u) % dims.nx) : (ix + 1u);
+    const uint32_t iyp = dims.periodic[1] ? ((iy + 1u) % dims.ny) : (iy + 1u);
+    const uint32_t izp = dims.periodic[2] ? ((iz + 1u) % dims.nz) : (iz + 1u);
+
+    const double uxm = ux[dims.idx_fx_xyz(ix,  iy,  iz)];
+    const double uxp = ux[dims.idx_fx_xyz(ixp, iy,  iz)];
+    const double uym = uy[dims.idx_fy_xyz(ix,  iy,  iz)];
+    const double uyp = uy[dims.idx_fy_xyz(ix,  iyp, iz)];
+    const double uzm = uz[dims.idx_fz_xyz(ix,  iy,  iz)];
+    const double uzp = uz[dims.idx_fz_xyz(ix,  iy,  izp)];
+
+    const double exx = (uxp - uxm) * dims.inv_dx;
+    const double eyy = (uyp - uym) * dims.inv_dy;
+    const double ezz = plane_stress_2d ? 0.0 : ((uzp - uzm) * dims.inv_dz);
+
+    /* Average 4 surrounding edges for each shear family (Yz, Xz, Xy) */
+    const uint32_t ey_yz = dims.fy_ny, ez_yz = dims.fz_nz;
+    const uint32_t ex_xz = dims.fx_nx, ez_xz = dims.fz_nz;
+    const uint32_t ex_xy = dims.fx_nx, ey_xy = dims.fy_ny;
+
+    auto e_yz = [&](uint32_t y_, uint32_t z_) -> uint64_t {
+        return (static_cast<uint64_t>(z_) * ey_yz + y_) * dims.nx + ix;
+    };
+    auto e_xz = [&](uint32_t x_, uint32_t z_) -> uint64_t {
+        return (static_cast<uint64_t>(z_) * dims.ny + iy) * ex_xz + x_;
+    };
+    auto e_xy = [&](uint32_t x_, uint32_t y_) -> uint64_t {
+        return (static_cast<uint64_t>(iz) * ey_xy + y_) * ex_xy + x_;
+    };
+
+    double eps_yz_avg = 0.0, eps_xz_avg = 0.0, eps_xy_avg = 0.0;
+    double om_yz_avg = 0.0, om_xz_avg = 0.0, om_xy_avg = 0.0;
+    double e_el_edge_share = 0.0;
+
+    if (!plane_stress_2d) {
+        const uint64_t yz_ids[4] = {e_yz(iy, iz), e_yz(iyp, iz), e_yz(iy, izp), e_yz(iyp, izp)};
+        for (int k = 0; k < 4; ++k) {
+            const double ep = edge_eps_yz[yz_ids[k]];
+            eps_yz_avg += 0.25 * ep;
+            om_yz_avg  += 0.25 * edge_omega_yz[yz_ids[k]];
+            e_el_edge_share += 0.5 * edges_yz[yz_ids[k]].c_eff * (2.0 * ep) * (2.0 * ep) * 0.25;
+        }
+        const uint64_t xz_ids[4] = {e_xz(ix, iz), e_xz(ixp, iz), e_xz(ix, izp), e_xz(ixp, izp)};
+        for (int k = 0; k < 4; ++k) {
+            const double ep = edge_eps_xz[xz_ids[k]];
+            eps_xz_avg += 0.25 * ep;
+            om_xz_avg  += 0.25 * edge_omega_xz[xz_ids[k]];
+            e_el_edge_share += 0.5 * edges_xz[xz_ids[k]].c_eff * (2.0 * ep) * (2.0 * ep) * 0.25;
+        }
+    }
+    const uint64_t xy_ids[4] = {e_xy(ix, iy), e_xy(ixp, iy), e_xy(ix, iyp), e_xy(ixp, iyp)};
+    for (int k = 0; k < 4; ++k) {
+        const double ep = edge_eps_xy[xy_ids[k]];
+        eps_xy_avg += 0.25 * ep;
+        om_xy_avg  += 0.25 * edge_omega_xy[xy_ids[k]];
+        e_el_edge_share += 0.5 * edges_xy[xy_ids[k]].c_eff * (2.0 * ep) * (2.0 * ep) * 0.25;
+    }
+
+    double e_v[6] = {exx, eyy, ezz, 2.0 * eps_yz_avg, 2.0 * eps_xz_avg, 2.0 * eps_xy_avg};
+    const double m_lab[3] = {m_mech[3u * c + 0u], m_mech[3u * c + 1u], m_mech[3u * c + 2u]};
+
+    /* PlaneStress2D exact out-of-plane recovery for full 6-component strain/stress */
+    if (plane_stress_2d) {
+        double sig_mel_tmp[6]{};
+        eval_symmetric_mel_stress_only_device(mat, m_lab, sig_mel_tmp);
+        const double e_in[3] = {e_v[0], e_v[1], e_v[5]};
+        static constexpr int oo_idx[3] = {2, 3, 4};
+        double rhs[3]{};
+        for (int i = 0; i < 3; ++i) {
+            double s = -sig_mel_tmp[oo_idx[i]];
+            if (static_cell_stress) s -= static_cell_stress[6u * c + oo_idx[i]];
+            for (int j = 0; j < 3; ++j) s -= mat.ps2d_c_io[j][i] * e_in[j];
+            rhs[i] = s;
+        }
+        for (int i = 0; i < 3; ++i) {
+            double val = 0.0;
+            for (int j = 0; j < 3; ++j) val += mat.ps2d_c_oo_inv[i][j] * rhs[j];
+            e_v[oo_idx[i]] = val;
+        }
+    }
+
+    for (int k = 0; k < 6; ++k) cell_eps_voigt[6u * c + k] = e_v[k];
+
+    /* Symmetric magnetoelastic energy, stress, and dE_mel/dm */
+    double e_mel_sym = 0.0;
+    double sig_mel[6]{};
+    double de_dm[3]{};
+    eval_symmetric_mel_device(mat, m_lab, e_v, e_mel_sym, sig_mel, de_dm);
+
+    /* Melcher O(omega^2) rotational energy and dE_rot/dm */
+    const double om_v[3] = {om_yz_avg, om_xz_avg, om_xy_avg};
+    double e_rot = 0.0;
+    double sig_rot[3]{};
+    double de_rot_dm[3]{};
+    eval_rotational_mel_device(mat, m_lab, om_v, e_rot, sig_rot, de_rot_dm);
+
+    /* Stress-free anisotropy reference delta_Kc1 offset (0710 §2.4):
+     * When stress_free, subtract clamped-vs-stress-free cubic offset so H_eff matches! */
+    double de_ref_dm[3]{0.0, 0.0, 0.0};
+    double e_ref_offset = 0.0;
+    if (mat.anisotropy_reference_stress_free && fabs(mat.delta_kc1_ms) > 0.0) {
+        const double m1 = mat.crystal_rot[0][0] * m_lab[0] + mat.crystal_rot[1][0] * m_lab[1] + mat.crystal_rot[2][0] * m_lab[2];
+        const double m2 = mat.crystal_rot[0][1] * m_lab[0] + mat.crystal_rot[1][1] * m_lab[1] + mat.crystal_rot[2][1] * m_lab[2];
+        const double m3 = mat.crystal_rot[0][2] * m_lab[0] + mat.crystal_rot[1][2] * m_lab[1] + mat.crystal_rot[2][2] * m_lab[2];
+        const double a1 = m1 * m1, a2 = m2 * m2, a3 = m3 * m3;
+        const double dkc1 = mat.delta_kc1_ms;
+        e_ref_offset = dkc1 * (a1 * a2 + a2 * a3 + a3 * a1);
+        const double dc[3] = {
+            2.0 * dkc1 * m1 * (a2 + a3),
+            2.0 * dkc1 * m2 * (a1 + a3),
+            2.0 * dkc1 * m3 * (a1 + a2),
+        };
+        for (int i = 0; i < 3; ++i) {
+            de_ref_dm[i] = mat.crystal_rot[i][0] * dc[0]
+                         + mat.crystal_rot[i][1] * dc[1]
+                         + mat.crystal_rot[i][2] * dc[2];
+        }
+    }
+
+    const double total_de_dm[3] = {
+        de_dm[0] + de_rot_dm[0] + de_ref_dm[0],
+        de_dm[1] + de_rot_dm[1] + de_ref_dm[1],
+        de_dm[2] + de_rot_dm[2] + de_ref_dm[2],
+    };
+    if (mat.is_magnetic && mat.ms > 0.0) {
+        const double inv_mu0_ms = -1.0 / (kMu0 * mat.ms);
+        cell_h_mel_mech[3u * c + 0u] = inv_mu0_ms * total_de_dm[0];
+        cell_h_mel_mech[3u * c + 1u] = inv_mu0_ms * total_de_dm[1];
+        cell_h_mel_mech[3u * c + 2u] = inv_mu0_ms * total_de_dm[2];
+    } else {
+        cell_h_mel_mech[3u * c + 0u] = 0.0;
+        cell_h_mel_mech[3u * c + 1u] = 0.0;
+        cell_h_mel_mech[3u * c + 2u] = 0.0;
+    }
+
+    /* Full symmetric Cauchy stress sigma = C_h * e + sigma_mel + static_stress */
+    const double th = theta_cell[c];
+    for (int i = 0; i < 6; ++i) {
+        double s = sig_mel[i] + (static_cell_stress ? static_cell_stress[6u * c + i] : 0.0);
+        for (int j = 0; j < 6; ++j) {
+            const bool is_ortho = (i < 3 && j < 3) || (i >= 3 && i == j);
+            const double cij = is_ortho ? mat.c_voigt[i][j] : (th * mat.delta_c_anis[i][j]);
+            s += cij * e_v[j];
+        }
+        cell_sigma_voigt[6u * c + i] = s;
+    }
+
+    /* Exact discrete elastic energy density matching discrete stiffness K_h:
+     *   0.5 * e_norm^T C_nn e_norm + edge_shear_energy + 0.5 * theta_c * e^T DeltaC_anis e */
+    double e_el_norm = 0.0;
+    if (plane_stress_2d) {
+        const double ein[3] = {e_v[0], e_v[1], e_v[5]};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                e_el_norm += 0.5 * ein[i] * mat.ps2d_c_in_eff[i][j] * ein[j];
+    } else {
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                e_el_norm += 0.5 * e_v[i] * mat.c_voigt[i][j] * e_v[j];
+        double e_anis = 0.0;
+        if (mat.has_aniso_coupling) {
+            for (int i = 0; i < 6; ++i)
+                for (int j = 0; j < 6; ++j)
+                    e_anis += 0.5 * th * e_v[i] * mat.delta_c_anis[i][j] * e_v[j];
+        }
+        e_el_norm += e_el_edge_share + e_anis;
+    }
+
+    /* Kinetic energy density averaged from cell's 6 faces (matching exact lumped face masses) */
+    const double vxm = vx[dims.idx_fx_xyz(ix,  iy,  iz)];
+    const double vxp = vx[dims.idx_fx_xyz(ixp, iy,  iz)];
+    const double vym = vy[dims.idx_fy_xyz(ix,  iy,  iz)];
+    const double vyp = vy[dims.idx_fy_xyz(ix,  iyp, iz)];
+    const double vzm = plane_stress_2d ? 0.0 : vz[dims.idx_fz_xyz(ix, iy, iz)];
+    const double vzp = plane_stress_2d ? 0.0 : vz[dims.idx_fz_xyz(ix, iy, izp)];
+    const double eden_kin = 0.25 * mat.rho * (vxm*vxm + vxp*vxp + vym*vym + vyp*vyp + vzm*vzm + vzp*vzp);
+
+    const double eden_mel = e_mel_sym + e_rot + e_ref_offset;
+    cell_eden_el[c] = e_el_norm;
+    cell_eden_mel[c] = eden_mel;
+    cell_eden_kin[c] = eden_kin;
+    (void)energy_reduce;
+}
+
+/* Strictly deterministic ordered energy reduction (zero atomicAdd ULP drift -> bitwise P0.1!) */
+__global__ void reduce_mech_energies_deterministic_kernel(
+    const double *__restrict__ cell_eden_el,
+    const double *__restrict__ cell_eden_kin,
+    const double *__restrict__ cell_eden_mel,
+    uint64_t n_cells,
+    double vc,
+    double *__restrict__ energy_reduce)
+{
+    __shared__ double s_el[256];
+    __shared__ double s_kin[256];
+    __shared__ double s_mel[256];
+    const uint32_t tid = threadIdx.x;
+    double l_el = 0.0, l_kin = 0.0, l_mel = 0.0;
+    for (uint64_t c = tid; c < n_cells; c += 256u) {
+        l_el  += cell_eden_el[c];
+        l_kin += cell_eden_kin[c];
+        l_mel += cell_eden_mel[c];
+    }
+    s_el[tid] = l_el;
+    s_kin[tid] = l_kin;
+    s_mel[tid] = l_mel;
+    __syncthreads();
+    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_el[tid]  += s_el[tid + s];
+            s_kin[tid] += s_kin[tid + s];
+            s_mel[tid] += s_mel[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        energy_reduce[0] = s_el[0] * vc;
+        energy_reduce[1] = s_kin[0] * vc;
+        energy_reduce[2] = s_mel[0] * vc;
+    }
+}
+
+/* Pull H_mel from mech grid -> single magnetic grid */
+template <typename Scalar>
+__global__ void pull_single_grid_h_mel_kernel(
+    const double *__restrict__ cell_h_mel_mech,
+    const uint8_t *__restrict__ active_mask,
+    int has_active_mask,
+    uint32_t mag_nx, uint32_t mag_ny, uint32_t mag_nz,
+    uint32_t ox, uint32_t oy, uint32_t oz,
+    uint32_t mech_nx, uint32_t mech_ny, uint32_t mech_nz,
+    Scalar *__restrict__ hx_out,
+    Scalar *__restrict__ hy_out,
+    Scalar *__restrict__ hz_out)
+{
+    const uint64_t mi = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t n_mag = static_cast<uint64_t>(mag_nx) * mag_ny * mag_nz;
+    if (mi >= n_mag) return;
+    if (has_active_mask && active_mask[mi] == 0u) {
+        hx_out[mi] = static_cast<Scalar>(0);
+        hy_out[mi] = static_cast<Scalar>(0);
+        hz_out[mi] = static_cast<Scalar>(0);
+        return;
+    }
+    const uint32_t lx = static_cast<uint32_t>(mi % mag_nx);
+    const uint32_t ly = static_cast<uint32_t>((mi / mag_nx) % mag_ny);
+    const uint32_t lz = static_cast<uint32_t>(mi / (static_cast<uint64_t>(mag_nx) * mag_ny));
+    const uint32_t gx = lx + ox, gy = ly + oy, gz = lz + oz;
+    if (gx < mech_nx && gy < mech_ny && gz < mech_nz) {
+        const uint64_t c = (static_cast<uint64_t>(gz) * mech_ny + gy) * mech_nx + gx;
+        hx_out[mi] = static_cast<Scalar>(cell_h_mel_mech[3u * c + 0u]);
+        hy_out[mi] = static_cast<Scalar>(cell_h_mel_mech[3u * c + 1u]);
+        hz_out[mi] = static_cast<Scalar>(cell_h_mel_mech[3u * c + 2u]);
+    } else {
+        hx_out[mi] = static_cast<Scalar>(0);
+        hy_out[mi] = static_cast<Scalar>(0);
+        hz_out[mi] = static_cast<Scalar>(0);
+    }
+}
+
+/* Pull H_mel from mech grid -> multilayer layer L via exact volume-weighted PullMap */
+template <typename Scalar>
+__global__ void pull_multilayer_h_mel_kernel(
+    const double *__restrict__ cell_h_mel_mech,
+    const uint32_t *__restrict__ offsets,
+    const DeviceOverlapEntry *__restrict__ entries,
+    uint64_t layer_cells,
+    Scalar *__restrict__ hx_out,
+    Scalar *__restrict__ hy_out,
+    Scalar *__restrict__ hz_out)
+{
+    const uint64_t mi = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (mi >= layer_cells) return;
+    const uint32_t begin = offsets[mi];
+    const uint32_t end = offsets[mi + 1u];
+    double hx = 0.0, hy = 0.0, hz = 0.0;
+    for (uint32_t k = begin; k < end; ++k) {
+        const auto &e = entries[k];
+        const uint64_t c = e.src_idx;
+        hx += e.weight * cell_h_mel_mech[3u * c + 0u];
+        hy += e.weight * cell_h_mel_mech[3u * c + 1u];
+        hz += e.weight * cell_h_mel_mech[3u * c + 2u];
+    }
+    hx_out[mi] = static_cast<Scalar>(hx);
+    hy_out[mi] = static_cast<Scalar>(hy);
+    hz_out[mi] = static_cast<Scalar>(hz);
+}
+
+/* Reconstruct cell-centered displacement / velocity / rotation / tensor strain */
+__global__ void reconstruct_cell_mech_field_kernel(
+    const PaddedGridDims dims,
+    const uint16_t *__restrict__ mat_mask,
+    const double *__restrict__ ux,
+    const double *__restrict__ uy,
+    const double *__restrict__ uz,
+    const double *__restrict__ vx,
+    const double *__restrict__ vy,
+    const double *__restrict__ vz,
+    const double *__restrict__ cell_eps_voigt,
+    const double *__restrict__ cell_sigma_voigt,
+    const double *__restrict__ cell_eden_el,
+    const double *__restrict__ cell_eden_mel,
+    const double *__restrict__ cell_eden_kin,
+    const double *__restrict__ edge_omega_yz,
+    const double *__restrict__ edge_omega_xz,
+    const double *__restrict__ edge_omega_xy,
+    const double *__restrict__ edge_sigma_rot_yz,
+    const double *__restrict__ edge_sigma_rot_xz,
+    const double *__restrict__ edge_sigma_rot_xy,
+    bool plane_stress_2d,
+    uint32_t field_id,
+    double *__restrict__ out_buf)
+{
+    const uint64_t c = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t n_cells = static_cast<uint64_t>(dims.nx) * dims.ny * dims.nz;
+    if (c >= n_cells) return;
+
+    const uint16_t mid = mat_mask[c];
+    const uint32_t ix = static_cast<uint32_t>(c % dims.nx);
+    const uint32_t iy = static_cast<uint32_t>((c / dims.nx) % dims.ny);
+    const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(dims.nx) * dims.ny));
+    const uint32_t ixp = dims.periodic[0] ? ((ix + 1u) % dims.nx) : (ix + 1u);
+    const uint32_t iyp = dims.periodic[1] ? ((iy + 1u) % dims.ny) : (iy + 1u);
+    const uint32_t izp = dims.periodic[2] ? ((iz + 1u) % dims.nz) : (iz + 1u);
+
+    if (field_id == kMechFieldU) {
+        if (mid == 0u) {
+            out_buf[3u * c + 0u] = out_buf[3u * c + 1u] = out_buf[3u * c + 2u] = 0.0;
+            return;
+        }
+        out_buf[3u * c + 0u] = 0.5 * (ux[dims.idx_fx_xyz(ix, iy, iz)] + ux[dims.idx_fx_xyz(ixp, iy, iz)]);
+        out_buf[3u * c + 1u] = 0.5 * (uy[dims.idx_fy_xyz(ix, iy, iz)] + uy[dims.idx_fy_xyz(ix, iyp, iz)]);
+        out_buf[3u * c + 2u] = plane_stress_2d ? 0.0
+            : 0.5 * (uz[dims.idx_fz_xyz(ix, iy, iz)] + uz[dims.idx_fz_xyz(ix, iy, izp)]);
+    } else if (field_id == kMechFieldUDot) {
+        if (mid == 0u) {
+            out_buf[3u * c + 0u] = out_buf[3u * c + 1u] = out_buf[3u * c + 2u] = 0.0;
+            return;
+        }
+        out_buf[3u * c + 0u] = 0.5 * (vx[dims.idx_fx_xyz(ix, iy, iz)] + vx[dims.idx_fx_xyz(ixp, iy, iz)]);
+        out_buf[3u * c + 1u] = 0.5 * (vy[dims.idx_fy_xyz(ix, iy, iz)] + vy[dims.idx_fy_xyz(ix, iyp, iz)]);
+        out_buf[3u * c + 2u] = plane_stress_2d ? 0.0
+            : 0.5 * (vz[dims.idx_fz_xyz(ix, iy, iz)] + vz[dims.idx_fz_xyz(ix, iy, izp)]);
+    } else if (field_id == kMechFieldEps) {
+        /* Canonical public tensor shear convention: [xx, yy, zz, eps_yz, eps_xz, eps_xy] = [e0, e1, e2, 0.5*e3, 0.5*e4, 0.5*e5] */
+        out_buf[6u * c + 0u] = cell_eps_voigt[6u * c + 0u];
+        out_buf[6u * c + 1u] = cell_eps_voigt[6u * c + 1u];
+        out_buf[6u * c + 2u] = cell_eps_voigt[6u * c + 2u];
+        out_buf[6u * c + 3u] = 0.5 * cell_eps_voigt[6u * c + 3u];
+        out_buf[6u * c + 4u] = 0.5 * cell_eps_voigt[6u * c + 4u];
+        out_buf[6u * c + 5u] = 0.5 * cell_eps_voigt[6u * c + 5u];
+    } else if (field_id == kMechFieldSigma) {
+        for (int k = 0; k < 6; ++k) out_buf[6u * c + k] = cell_sigma_voigt[6u * c + k];
+    } else if (field_id == kMechFieldEdenEl) {
+        out_buf[c] = cell_eden_el[c];
+    } else if (field_id == kMechFieldEdenMel) {
+        out_buf[c] = cell_eden_mel[c];
+    } else if (field_id == kMechFieldEdenKinEl) {
+        out_buf[c] = cell_eden_kin[c];
+    } else if (field_id == kMechFieldOmegaRot || field_id == kMechFieldSigmaRot) {
+        if (mid == 0u) {
+            out_buf[3u * c + 0u] = out_buf[3u * c + 1u] = out_buf[3u * c + 2u] = 0.0;
+            return;
+        }
+        const double *s0 = (field_id == kMechFieldOmegaRot) ? edge_omega_yz : edge_sigma_rot_yz;
+        const double *s1 = (field_id == kMechFieldOmegaRot) ? edge_omega_xz : edge_sigma_rot_xz;
+        const double *s2 = (field_id == kMechFieldOmegaRot) ? edge_omega_xy : edge_sigma_rot_xy;
+        const uint32_t ey_yz = dims.fy_ny, ex_xz = dims.fx_nx, ex_xy = dims.fx_nx, ey_xy = dims.fy_ny;
+        auto e_yz = [&](uint32_t y_, uint32_t z_) -> uint64_t { return (static_cast<uint64_t>(z_) * ey_yz + y_) * dims.nx + ix; };
+        auto e_xz = [&](uint32_t x_, uint32_t z_) -> uint64_t { return (static_cast<uint64_t>(z_) * dims.ny + iy) * ex_xz + x_; };
+        auto e_xy = [&](uint32_t x_, uint32_t y_) -> uint64_t { return (static_cast<uint64_t>(iz) * ey_xy + y_) * ex_xy + x_; };
+        out_buf[3u * c + 0u] = plane_stress_2d ? 0.0 : 0.25 * (s0[e_yz(iy, iz)] + s0[e_yz(iyp, iz)] + s0[e_yz(iy, izp)] + s0[e_yz(iyp, izp)]);
+        out_buf[3u * c + 1u] = plane_stress_2d ? 0.0 : 0.25 * (s1[e_xz(ix, iz)] + s1[e_xz(ixp, iz)] + s1[e_xz(ix, izp)] + s1[e_xz(ixp, izp)]);
+        out_buf[3u * c + 2u] = 0.25 * (s2[e_xy(ix, iy)] + s2[e_xy(ixp, iy)] + s2[e_xy(ix, iyp)] + s2[e_xy(ixp, iyp)]);
+    }
+}
+
+__global__ void compute_edge_kinematics_for_observables_kernel(
+    const PaddedGridDims dims,
+    const DeviceEdgeInfo *__restrict__ edges,
+    uint64_t n_edges,
+    const double *__restrict__ ux,
+    const double *__restrict__ uy,
+    const double *__restrict__ uz,
+    const double *__restrict__ ghost_eps,
+    double *__restrict__ out_eps,
+    double *__restrict__ out_omega)
+{
+    const uint64_t ei = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (ei >= n_edges) return;
+    const auto &e = edges[ei];
+    if (e.kind == kEdgeAir) {
+        out_eps[ei] = 0.0;
+        out_omega[ei] = 0.0;
+        return;
+    }
+    double g1 = 0.0, g2 = 0.0;
+    edge_known_gammas_device(e, dims, ux, uy, uz, false, g1, g2);
+    if (e.kind == kEdgeInterior || e.kind == kEdgeDirichletQ ||
+        e.kind == kEdgeDirichletP || e.kind == kEdgeCornerBothDirichlet) {
+        out_eps[ei] = 0.5 * (g1 + g2);
+        out_omega[ei] = 0.5 * (g1 - g2);
+    } else if (e.kind == kEdgeGhostQ) {
+        const double eps = ghost_eps[e.ghost_idx];
+        out_eps[ei] = eps;
+        out_omega[ei] = eps - g2;
+    } else if (e.kind == kEdgeGhostP) {
+        const double eps = ghost_eps[e.ghost_idx];
+        out_eps[ei] = eps;
+        out_omega[ei] = g1 - eps;
+    } else if (e.kind == kEdgeCornerBothFree) {
+        out_eps[ei] = ghost_eps[e.ghost_idx];
+        out_omega[ei] = 0.0;
+    }
+}
+
+__global__ void copy_corner_rotations_kernel(
+    const DeviceEdgeInfo *__restrict__ edges,
+    uint64_t n_edges,
+    double *__restrict__ out_omega)
+{
+    const uint64_t ei = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (ei >= n_edges) return;
+    const auto &e = edges[ei];
+    if (e.kind == kEdgeCornerBothFree && e.opp_edge_idx >= 0) {
+        out_omega[ei] = out_omega[e.opp_edge_idx];
+    }
+}
+
+} // namespace
+
+/* ============================================================================
+ * Public Internal API: Bind / Free / Push / Pull / Energies / Observables
+ * ============================================================================ */
+
+bool elasto_bind_workspace(
+    Context &ctx,
+    const fullmag_fdm_elastodynamics_desc_v1 &desc,
+    const ElastodynamicsExtendedBinding *ext)
+{
+    if (desc.abi_version != FULLMAG_FDM_ELASTODYNAMICS_ABI_V1 ||
+        desc.struct_size != sizeof(fullmag_fdm_elastodynamics_desc_v1)) {
+        ctx.last_error = "elastodynamics_v1 ABI version or struct_size mismatch";
+        return false;
+    }
+    if (desc.mech_grid.nx == 0 || desc.mech_grid.ny == 0 || desc.mech_grid.nz == 0 ||
+        desc.mech_grid.dx <= 0.0 || desc.mech_grid.dy <= 0.0 || desc.mech_grid.dz <= 0.0 ||
+        desc.material_count == 0 || desc.materials == nullptr ||
+        (desc.material_id == nullptr && (ext == nullptr || ext->material_id_u16 == nullptr))) {
+        ctx.last_error = "elastodynamics_v1 descriptor has invalid grid or materials";
+        return false;
+    }
+    if (ctx.step_count != 0 || ctx.gpu_workspace_observed_step_count != 0) {
+        ctx.last_error = "elastodynamics_v1 must be bound during setup before step 1";
+        return false;
+    }
+
+    /* Reopen setup allocation phase while pre-allocating elastodynamics workspace
+     * (guaranteed step_count == 0, so step_device_allocation_count stays 0!). */
+    ctx.gpu_workspace_setup_complete = false;
+
+    elasto_free_workspace(ctx);
+    auto *ws = new ElastodynamicsDeviceWorkspace();
+    ctx.elasto_ws = ws;
+
+    ws->mode = static_cast<uint32_t>(desc.mode);
+    /* In frozen ABI v1, mode encodes Verlet / IMEX-z / ImplicitHHT directly! */
+    ws->scheme = (desc.mode == FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI)
+                 ? FULLMAG_FDM_MECH_SCHEME_IMEX_Z
+                 : ((desc.mode == FULLMAG_FDM_MECH_MODE_IMPLICIT_HHT)
+                    ? FULLMAG_FDM_MECH_SCHEME_IMPLICIT_HHT
+                    : FULLMAG_FDM_MECH_SCHEME_VERLET);
+    ws->solver_requested = (ext && ext->solver_override != 0u)
+                           ? ext->solver_override
+                           : static_cast<uint32_t>(desc.linear_solver);
+    ws->precision = static_cast<uint32_t>(ctx.precision);
+    ws->plane_stress_2d = ext ? ext->plane_stress_2d
+                              : (desc.layout == FULLMAG_FDM_MECH_LAYOUT_PLANE_STRESS_2D || desc.mech_grid.nz == 1u);
+    ws->include_rotation = (ext && ext->include_rotation) || (desc.include_rotational_mel != 0u);
+    ws->thermal_bath_active = (ext && ext->thermal_bath) || (desc.thermal_temperature_k > 0.0);
+    ws->temperature_k = (ext && ext->temperature_k > 0.0) ? ext->temperature_k : desc.thermal_temperature_k;
+    ws->thermal_seed = (ext && ext->thermal_seed != 0)
+                       ? ext->thermal_seed
+                       : ((desc.thermal_rng_seed != 0) ? desc.thermal_rng_seed : ctx.thermal_seed);
+    ws->dt_mech_s = (ext && ext->dt_mech_s > 0.0) ? ext->dt_mech_s : 0.0;
+    ws->elastic_rtol = (desc.linear_tol > 0.0) ? desc.linear_tol : 1.0e-11;
+    ws->elastic_max_iter = (desc.linear_max_iter > 0u) ? desc.linear_max_iter : 2000u;
+
+    ws->nx = desc.mech_grid.nx;
+    ws->ny = desc.mech_grid.ny;
+    ws->nz = desc.mech_grid.nz;
+    if (ext && ext->has_periodic_override) {
+        ws->periodic[0] = ext->periodic_override[0] ? 1u : 0u;
+        ws->periodic[1] = ext->periodic_override[1] ? 1u : 0u;
+        ws->periodic[2] = ext->periodic_override[2] ? 1u : 0u;
+    } else {
+        ws->periodic[0] = ctx.periodic_x ? 1u : 0u;
+        ws->periodic[1] = ctx.periodic_y ? 1u : 0u;
+        ws->periodic[2] = ctx.periodic_z ? 1u : 0u;
+    }
+    ws->fx_nx = ws->periodic[0] ? ws->nx : (ws->nx + 1u);
+    ws->fy_ny = ws->periodic[1] ? ws->ny : (ws->ny + 1u);
+    ws->fz_nz = ws->periodic[2] ? ws->nz : (ws->nz + 1u);
+    ws->n_cells = static_cast<uint64_t>(ws->nx) * ws->ny * ws->nz;
+    ws->n_fx = static_cast<uint64_t>(ws->fx_nx) * ws->ny * ws->nz;
+    ws->n_fy = static_cast<uint64_t>(ws->nx) * ws->fy_ny * ws->nz;
+    ws->n_fz = static_cast<uint64_t>(ws->nx) * ws->ny * ws->fz_nz;
+    ws->dx = desc.mech_grid.dx;
+    ws->dy = desc.mech_grid.dy;
+    ws->dz = desc.mech_grid.dz;
+    ws->inv_dx = 1.0 / ws->dx;
+    ws->inv_dy = 1.0 / ws->dy;
+    ws->inv_dz = 1.0 / ws->dz;
+    ws->vc = ws->dx * ws->dy * ws->dz;
+    for (int a = 0; a < 3; ++a) {
+        ws->origin[a] = ext ? ext->mech_origin_m[a] : 0.0;
+        ws->mag_subgrid_offset[a] = ext ? ext->mag_subgrid_offset[a] : desc.mag_subgrid_offset[a];
+    }
+
+    /* 128-byte aligned guard-band padded layout (03 §4.1):
+     *   pad_x = E_128 (16 for FP64, 32 for FP32), pitch_y = ny + 3, nz_alloc = nz + 3 */
+    const uint32_t e128 = (ctx.precision == FULLMAG_FDM_PRECISION_SINGLE)
+                          ? kGuardAlignFp32 : kGuardAlignFp64;
+    ws->pad_x = e128;
+    ws->pitch_x_fx = align_up_u32(e128 + ws->fx_nx + 2u, e128);
+    ws->pitch_x_cell = align_up_u32(e128 + ws->nx + 2u, e128);
+    ws->pitch_y_cell = ws->ny + 3u;
+    ws->pitch_y_fy = ws->fy_ny + 3u;
+    ws->nz_alloc_cell = ws->nz + 3u;
+    ws->nz_alloc_fz = ws->fz_nz + 3u;
+    ws->padded_fx_count = static_cast<uint64_t>(ws->nz_alloc_cell) * ws->pitch_y_cell * ws->pitch_x_fx;
+    ws->padded_fy_count = static_cast<uint64_t>(ws->nz_alloc_cell) * ws->pitch_y_fy * ws->pitch_x_cell;
+    ws->padded_fz_count = static_cast<uint64_t>(ws->nz_alloc_fz) * ws->pitch_y_cell * ws->pitch_x_cell;
+
+    /* Copy material mask and detect Omega_air */
+    ws->h_material_id_mask.resize(static_cast<size_t>(ws->n_cells), 0u);
+    if (ext && ext->material_id_u16 != nullptr) {
+        std::memcpy(ws->h_material_id_mask.data(), ext->material_id_u16,
+                    static_cast<size_t>(ws->n_cells) * sizeof(uint16_t));
+    } else {
+        for (uint64_t c = 0; c < ws->n_cells; ++c) {
+            const uint8_t m_id = desc.material_id[c];
+            const bool active_c = (desc.domain_mask == nullptr) || (desc.domain_mask[c] != 0u);
+            ws->h_material_id_mask[c] = active_c ? static_cast<uint16_t>(m_id) : 0u;
+        }
+    }
+    ws->has_omega_air = false;
+    for (uint64_t c = 0; c < ws->n_cells; ++c) {
+        if (ws->h_material_id_mask[c] == 0u) { ws->has_omega_air = true; break; }
+    }
+
+    /* Build 1-based material LUT */
+    ws->material_count = desc.material_count;
+    ws->h_materials.assign(desc.material_count + 1u, DeviceElasticMaterial{});
+    for (uint32_t i = 0; i < desc.material_count; ++i) {
+        const auto &src = desc.materials[i];
+        const uint32_t mid = i + 1u;
+        DeviceElasticMaterial mat{};
+        mat.material_id = mid;
+        mat.rho = src.density_kg_m3;
+        mat.alpha_m = src.rayleigh_gamma_inv_s;
+        mat.beta_k = (ext && ext->mat_beta_k) ? ext->mat_beta_k[i] : 0.0;
+        mat.b1 = src.b_mel_sym_pa[0];
+        mat.b2 = src.b_mel_sym_pa[1];
+        mat.ms = (ext && ext->mat_ms) ? ext->mat_ms[i] : ctx.Ms;
+        mat.is_magnetic = (ext && ext->mat_is_ferromagnet) ? ext->mat_is_ferromagnet[i]
+                          : ((mat.ms > 0.0 && (mat.b1 != 0.0 || mat.b2 != 0.0)) ? 1u : 0u);
+        mat.mel_law_kind = (ext && ext->mat_mel_law_kind) ? ext->mat_mel_law_kind[i]
+                           : ((mat.is_magnetic && (mat.b1 != 0.0 || mat.b2 != 0.0)) ? kMelCubic : kMelNone);
+        mat.b3 = (ext && ext->mat_b3) ? ext->mat_b3[i] : src.b_mel_sym_pa[2];
+        mat.b4 = (ext && ext->mat_b4) ? ext->mat_b4[i] : src.b_mel_sym_pa[3];
+        mat.iso_b_pa = (ext && ext->mat_iso_b) ? ext->mat_iso_b[i] : src.b_mel_sym_pa[0];
+        mat.include_rotation = (ext && ext->mat_include_rotation) ? ext->mat_include_rotation[i]
+                               : (ws->include_rotation ? 1u : 0u);
+        mat.theta_c_plan = (ext && ext->mat_theta_c) ? ext->mat_theta_c[i] : 1.0;
+        mat.alpha_z = (ext && ext->mat_alpha_z) ? std::max(ext->mat_alpha_z[i], 1.0) : 1.0;
+        mat.alpha_kv_z = (ext && ext->mat_alpha_kv_z) ? std::max(ext->mat_alpha_kv_z[i], 2.0) : 2.0;
+        mat.delta_kc1_ms = (ext && ext->mat_delta_kc1_ms) ? ext->mat_delta_kc1_ms[i] : 0.0;
+        mat.anisotropy_reference_stress_free =
+            (ext && ext->mat_aniso_ref_stress_free) ? ext->mat_aniso_ref_stress_free[i] : 0u;
+        mat.thermal_bath = (ext && ext->mat_thermal_bath) ? ext->mat_thermal_bath[i]
+                           : (ws->thermal_bath_active ? 1u : 0u);
+        if (ext && ext->mat_has_uniaxial) mat.has_uniaxial = ext->mat_has_uniaxial[i];
+        if (ext && ext->mat_has_cubic) mat.has_cubic = ext->mat_has_cubic[i];
+        if (ext && ext->mat_ku1) mat.ku1 = ext->mat_ku1[i];
+        if (ext && ext->mat_ku2) mat.ku2 = ext->mat_ku2[i];
+        if (ext && ext->mat_u_axis) {
+            mat.u_axis[0] = ext->mat_u_axis[3u * i + 0u];
+            mat.u_axis[1] = ext->mat_u_axis[3u * i + 1u];
+            mat.u_axis[2] = ext->mat_u_axis[3u * i + 2u];
+        }
+        if (ext && ext->mat_kc1) mat.kc1 = ext->mat_kc1[i];
+        if (ext && ext->mat_kc2) mat.kc2 = ext->mat_kc2[i];
+        if (ext && ext->mat_kc3) mat.kc3 = ext->mat_kc3[i];
+        if (ext && ext->mat_c1) {
+            for (int a = 0; a < 3; ++a) mat.c1[a] = ext->mat_c1[3u * i + a];
+        } else { mat.c1[0] = 1.0; }
+        if (ext && ext->mat_c2) {
+            for (int a = 0; a < 3; ++a) mat.c2[a] = ext->mat_c2[3u * i + a];
+        } else { mat.c2[1] = 1.0; }
+        if (ext && ext->mat_c3) {
+            for (int a = 0; a < 3; ++a) mat.c3[a] = ext->mat_c3[3u * i + a];
+        } else { mat.c3[2] = 1.0; }
+
+        if (ext && ext->mat_crystal_rot) {
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    mat.crystal_rot[r][c] = ext->mat_crystal_rot[9u * i + 3u * r + c];
+        } else {
+            double norm_sq = 0.0;
+            for (int k = 0; k < 9; ++k) norm_sq += src.crystal_rot_row_major[k] * src.crystal_rot_row_major[k];
+            if (norm_sq > 0.5) {
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        mat.crystal_rot[r][c] = src.crystal_rot_row_major[3 * r + c];
+            } else {
+                mat.crystal_rot[0][0] = mat.crystal_rot[1][1] = mat.crystal_rot[2][2] = 1.0;
+            }
+        }
+        compute_bond_m_sigma(mat.crystal_rot, mat.bond_m_sigma);
+
+        unpack_upper21(src.c_voigt_upper_pa, mat.c_voigt);
+        unpack_upper21(src.eta_voigt_upper_pas, mat.eta_voigt);
+
+        double max_c = 0.0, max_c_anis = 0.0, max_eta = 0.0, max_eta_anis = 0.0;
+        for (int r = 0; r < 6; ++r) {
+            for (int c = 0; c < 6; ++c) {
+                max_c = std::max(max_c, std::abs(mat.c_voigt[r][c]));
+                max_eta = std::max(max_eta, std::abs(mat.eta_voigt[r][c]));
+                const bool is_ortho = (r < 3 && c < 3) || (r >= 3 && r == c);
+                if (!is_ortho) {
+                    mat.delta_c_anis[r][c] = mat.c_voigt[r][c];
+                    mat.delta_eta_anis[r][c] = mat.eta_voigt[r][c];
+                    max_c_anis = std::max(max_c_anis, std::abs(mat.c_voigt[r][c]));
+                    max_eta_anis = std::max(max_eta_anis, std::abs(mat.eta_voigt[r][c]));
+                }
+            }
+        }
+        mat.has_aniso_coupling = (max_c > 0.0 && max_c_anis > 1.0e-14 * max_c) ? 1u : 0u;
+        mat.has_kv = (max_eta > 0.0) ? 1u : 0u;
+        mat.has_aniso_kv = (max_eta > 0.0 && max_eta_anis > 1.0e-14 * max_eta) ? 1u : 0u;
+        if (mat.has_kv) ws->has_any_kv = true;
+        if (mat.has_aniso_coupling) ws->has_any_aniso_coupling = true;
+        if (mat.include_rotation) ws->include_rotation = true;
+        if (mat.thermal_bath) ws->thermal_bath_active = true;
+
+        /* Upper bound on wave speed */
+        double c_diag_max = 0.0;
+        for (int r = 0; r < 6; ++r) c_diag_max = std::max(c_diag_max, mat.c_voigt[r][r]);
+        mat.v_max = std::sqrt(std::max(c_diag_max, 0.0) / std::max(mat.rho, 1.0e-30));
+
+        if (ws->plane_stress_2d) build_plane_stress_condensation(mat);
+        ws->h_materials[mid] = mat;
+    }
+
+    /* Localized theta_c (exact 1.0 in interior, planner overrides on multi-material interfaces) */
+    ws->h_theta_cell.assign(ws->n_cells, 1.0);
+    if (ext && ext->theta_cell_override != nullptr) {
+        std::memcpy(ws->h_theta_cell.data(), ext->theta_cell_override,
+                    static_cast<size_t>(ws->n_cells) * sizeof(double));
+    }
+
+    /* Build staggered face & edge topology */
+    build_virieux_topology_host(*ws, desc, ext);
+
+    /* Allocate and upload device topology & workspace arrays */
+    bool ok =
+        ws_alloc(ctx, ws->d_materials, ws->h_materials.size(), "elasto.materials") &&
+        ws_h2d(ctx, ws->d_materials, ws->h_materials.data(), ws->h_materials.size(), "elasto.materials.h2d") &&
+        ws_alloc(ctx, ws->d_material_id_mask, ws->n_cells, "elasto.mat_mask") &&
+        ws_h2d(ctx, ws->d_material_id_mask, ws->h_material_id_mask.data(), ws->n_cells, "elasto.mat_mask.h2d") &&
+        ws_alloc(ctx, ws->d_theta_cell, ws->n_cells, "elasto.theta_cell") &&
+        ws_h2d(ctx, ws->d_theta_cell, ws->h_theta_cell.data(), ws->n_cells, "elasto.theta_cell.h2d") &&
+        ws_alloc(ctx, ws->d_anis_cell_shear_buf, 3u * ws->n_cells, "elasto.anis_cell_shear_buf") &&
+        ws_alloc(ctx, ws->d_faces_x, ws->n_fx, "elasto.faces_x") &&
+        ws_h2d(ctx, ws->d_faces_x, ws->h_faces_x.data(), ws->n_fx, "elasto.faces_x.h2d") &&
+        ws_alloc(ctx, ws->d_faces_y, ws->n_fy, "elasto.faces_y") &&
+        ws_h2d(ctx, ws->d_faces_y, ws->h_faces_y.data(), ws->n_fy, "elasto.faces_y.h2d") &&
+        ws_alloc(ctx, ws->d_faces_z, ws->n_fz, "elasto.faces_z") &&
+        ws_h2d(ctx, ws->d_faces_z, ws->h_faces_z.data(), ws->n_fz, "elasto.faces_z.h2d") &&
+        ws_alloc(ctx, ws->d_dof_axis, ws->n_dof, "elasto.dof_axis") &&
+        ws_h2d(ctx, ws->d_dof_axis, ws->h_dof_axis.data(), ws->n_dof, "elasto.dof_axis.h2d") &&
+        ws_alloc(ctx, ws->d_dof_face_idx, ws->n_dof, "elasto.dof_face_idx") &&
+        ws_h2d(ctx, ws->d_dof_face_idx, ws->h_dof_face_idx.data(), ws->n_dof, "elasto.dof_face_idx.h2d");
+
+    for (int fam = 0; ok && fam < 3; ++fam) {
+        ok = ws_alloc(ctx, ws->d_edges[fam], ws->n_edges[fam], "elasto.edges") &&
+             ws_h2d(ctx, ws->d_edges[fam], ws->h_edges[fam].data(), ws->n_edges[fam], "elasto.edges.h2d") &&
+             ws_alloc(ctx, ws->d_edge_eps[fam], ws->n_edges[fam], "elasto.edge_eps") &&
+             ws_alloc(ctx, ws->d_edge_eps_rate[fam], ws->n_edges[fam], "elasto.edge_eps_rate") &&
+             ws_alloc(ctx, ws->d_edge_omega[fam], ws->n_edges[fam], "elasto.edge_omega") &&
+             ws_alloc(ctx, ws->d_edge_sigma_sym[fam], ws->n_edges[fam], "elasto.edge_sigma_sym") &&
+             ws_alloc(ctx, ws->d_edge_sigma_rot[fam], ws->n_edges[fam], "elasto.edge_sigma_rot");
+    }
+
+    if (ok && ws->n_ghost > 0u) {
+        ok = ws_alloc(ctx, ws->d_ghost_edges, ws->n_ghost, "elasto.ghost_edges") &&
+             ws_h2d(ctx, ws->d_ghost_edges, ws->h_ghost_edges.data(), ws->n_ghost, "elasto.ghost_edges.h2d") &&
+             ws_alloc(ctx, ws->d_bdy_ghost_gamma_buf, ws->n_ghost, "elasto.bdy_ghost_gamma_buf") &&
+             ws_alloc(ctx, ws->d_bdy_eps_hist_buf, 2u * ws->n_ghost, "elasto.bdy_eps_hist_buf") &&
+             ws_alloc(ctx, ws->d_bdy_ghost_gamma_pre, ws->n_ghost, "elasto.bdy_ghost_gamma_pre") &&
+             ws_alloc(ctx, ws->d_bdy_eps_hist_pre, 2u * ws->n_ghost, "elasto.bdy_eps_hist_pre") &&
+             ws_alloc(ctx, ws->d_bdy_ghost_gamma_pred, ws->n_ghost, "elasto.bdy_ghost_gamma_pred") &&
+             ws_alloc(ctx, ws->d_bdy_eps_hist_pred, 2u * ws->n_ghost, "elasto.bdy_eps_hist_pred") &&
+             ws_alloc(ctx, ws->d_bdy_dyn_traction, 2u * ws->n_ghost, "elasto.bdy_dyn_traction");
+    }
+
+    if (ok && ext && ext->static_cell_stress_voigt != nullptr) {
+        ok = ws_alloc(ctx, ws->d_static_cell_stress_voigt, 6u * ws->n_cells, "elasto.static_cell_stress") &&
+             ws_h2d(ctx, ws->d_static_cell_stress_voigt, ext->static_cell_stress_voigt,
+                    6u * ws->n_cells, "elasto.static_cell_stress.h2d");
+    }
+
+    /* Primary + ping-pong + rollback + predictor padded buffers */
+    ok = ok &&
+         alloc_padded_fp64(ctx, *ws, ws->u, "elasto.u") &&
+         alloc_padded_fp64(ctx, *ws, ws->v, "elasto.v") &&
+         alloc_padded_fp64(ctx, *ws, ws->u_next, "elasto.u_next") &&
+         alloc_padded_fp64(ctx, *ws, ws->v_next, "elasto.v_next") &&
+         alloc_padded_fp64(ctx, *ws, ws->u_pre_step, "elasto.u_pre") &&
+         alloc_padded_fp64(ctx, *ws, ws->v_pre_step, "elasto.v_pre") &&
+         alloc_padded_fp64(ctx, *ws, ws->u_pred, "elasto.u_pred") &&
+         alloc_padded_fp64(ctx, *ws, ws->v_pred, "elasto.v_pred") &&
+         ws_alloc(ctx, ws->d_fx, ws->n_fx, "elasto.fx") &&
+         ws_alloc(ctx, ws->d_fy, ws->n_fy, "elasto.fy") &&
+         ws_alloc(ctx, ws->d_fz, ws->n_fz, "elasto.fz") &&
+         ws_alloc(ctx, ws->d_fx_pre, ws->n_fx, "elasto.fx_pre") &&
+         ws_alloc(ctx, ws->d_fy_pre, ws->n_fy, "elasto.fy_pre") &&
+         ws_alloc(ctx, ws->d_fz_pre, ws->n_fz, "elasto.fz_pre") &&
+         ws_alloc(ctx, ws->d_fx_pred, ws->n_fx, "elasto.fx_pred") &&
+         ws_alloc(ctx, ws->d_fy_pred, ws->n_fy, "elasto.fy_pred") &&
+         ws_alloc(ctx, ws->d_fz_pred, ws->n_fz, "elasto.fz_pred") &&
+         ws_alloc(ctx, ws->d_cell_eps_voigt, 6u * ws->n_cells, "elasto.cell_eps_voigt") &&
+         ws_alloc(ctx, ws->d_cell_sigma_norm, 3u * ws->n_cells, "elasto.cell_sigma_norm") &&
+         ws_alloc(ctx, ws->d_cell_sigma_voigt, 6u * ws->n_cells, "elasto.cell_sigma_voigt") &&
+         ws_alloc(ctx, ws->d_cell_m_mech, 3u * ws->n_cells, "elasto.cell_m_mech") &&
+         ws_alloc(ctx, ws->d_cell_m_stage_a, 3u * ws->n_cells, "elasto.cell_m_a") &&
+         ws_alloc(ctx, ws->d_cell_m_stage_b, 3u * ws->n_cells, "elasto.cell_m_b") &&
+         ws_alloc(ctx, ws->d_cell_dm_stage_a, 3u * ws->n_cells, "elasto.cell_dm_a") &&
+         ws_alloc(ctx, ws->d_cell_dm_stage_b, 3u * ws->n_cells, "elasto.cell_dm_b") &&
+        ws_alloc(ctx, ws->d_hermite_m0, 3u * ws->n_cells, "elasto.hermite_m0") &&
+        ws_alloc(ctx, ws->d_hermite_h_dm0, 3u * ws->n_cells, "elasto.hermite_h_dm0") &&
+        ws_alloc(ctx, ws->d_hermite_m1, 3u * ws->n_cells, "elasto.hermite_m1") &&
+        ws_alloc(ctx, ws->d_hermite_h_dm1, 3u * ws->n_cells, "elasto.hermite_h_dm1") &&
+         ws_alloc(ctx, ws->d_cell_h_mel_mech, 3u * ws->n_cells, "elasto.cell_h_mel_mech") &&
+         ws_alloc(ctx, ws->d_cell_eden_el, ws->n_cells, "elasto.cell_eden_el") &&
+         ws_alloc(ctx, ws->d_cell_eden_mel, ws->n_cells, "elasto.cell_eden_mel") &&
+         ws_alloc(ctx, ws->d_cell_eden_kin, ws->n_cells, "elasto.cell_eden_kin") &&
+         ws_alloc(ctx, ws->d_energy_reduce, 8u, "elasto.energy_reduce");
+
+    /* FP32 incremental perturbation buffers when precision == SINGLE */
+    if (ok && ctx.precision == FULLMAG_FDM_PRECISION_SINGLE) {
+        ok = alloc_padded_fp64(ctx, *ws, ws->u_ref_fp64, "elasto.u_ref_fp64") &&
+             alloc_padded_fp32(ctx, *ws, ws->du_fp32, "elasto.du_fp32") &&
+             alloc_padded_fp32(ctx, *ws, ws->v_fp32, "elasto.v_fp32") &&
+             alloc_padded_fp32(ctx, *ws, ws->du_next_fp32, "elasto.du_next_fp32") &&
+             alloc_padded_fp32(ctx, *ws, ws->v_next_fp32, "elasto.v_next_fp32") &&
+             alloc_padded_fp32(ctx, *ws, ws->du_pre_fp32, "elasto.du_pre_fp32") &&
+             alloc_padded_fp32(ctx, *ws, ws->v_pre_fp32, "elasto.v_pre_fp32") &&
+             alloc_padded_fp32(ctx, *ws, ws->du_pred_fp32, "elasto.du_pred_fp32") &&
+             alloc_padded_fp32(ctx, *ws, ws->v_pred_fp32, "elasto.v_pred_fp32");
+    }
+
+    /* H_mel magnetic-grid buffers (single-grid OR multilayer) */
+    const size_t mag_elem_bytes =
+        (ctx.precision == FULLMAG_FDM_PRECISION_SINGLE) ? sizeof(float) : sizeof(double);
+    if (ok && !ctx.has_multilayer_plan_v2) {
+        auto alloc_raw = [&](void *&p, uint64_t count, const char *lbl) -> bool {
+            if (count == 0) return true;
+            cudaError_t err = context_gpu_workspace_cuda_malloc(ctx, &p, count * mag_elem_bytes);
+            if (err != cudaSuccess) { set_cuda_error(ctx, lbl, err); return false; }
+            err = cudaMemset(p, 0, count * mag_elem_bytes);
+            if (err != cudaSuccess) { set_cuda_error(ctx, lbl, err); return false; }
+            return true;
+        };
+        ok = alloc_raw(ws->d_mag_h_mel_x, ctx.cell_count, "elasto.mag_h_mel_x") &&
+             alloc_raw(ws->d_mag_h_mel_y, ctx.cell_count, "elasto.mag_h_mel_y") &&
+             alloc_raw(ws->d_mag_h_mel_z, ctx.cell_count, "elasto.mag_h_mel_z");
+    } else if (ok && ctx.has_multilayer_plan_v2) {
+        const size_t nl = ctx.multilayer_layers.size();
+        ws->d_layer_h_mel_x.assign(nl, nullptr);
+        ws->d_layer_h_mel_y.assign(nl, nullptr);
+        ws->d_layer_h_mel_z.assign(nl, nullptr);
+        ws->layer_cell_counts.resize(nl);
+        for (size_t l = 0; ok && l < nl; ++l) {
+            const uint64_t lc = ctx.multilayer_layers[l].cell_count;
+            ws->layer_cell_counts[l] = lc;
+            const size_t bytes = lc * mag_elem_bytes;
+            for (void **slot : {&ws->d_layer_h_mel_x[l], &ws->d_layer_h_mel_y[l], &ws->d_layer_h_mel_z[l]}) {
+                cudaError_t err = context_gpu_workspace_cuda_malloc(ctx, slot, bytes);
+                if (err != cudaSuccess) { set_cuda_error(ctx, "elasto.layer_h_mel", err); ok = false; break; }
+                err = cudaMemset(*slot, 0, bytes);
+                if (err != cudaSuccess) { set_cuda_error(ctx, "elasto.layer_h_mel.zero", err); ok = false; break; }
+            }
+        }
+    }
+
+    /* Multilayer exact partial-fill Push/Pull overlap maps */
+    if (ok && ext && ext->push_offsets != nullptr && ext->push_entry_count > 0u) {
+        std::vector<DeviceOverlapEntry> push_entries(ext->push_entry_count);
+        std::vector<double> total_w(ws->n_cells, 0.0);
+        for (uint64_t c = 0; c < ws->n_cells; ++c) {
+            for (uint32_t k = ext->push_offsets[c]; k < ext->push_offsets[c + 1u]; ++k) {
+                push_entries[k].layer_idx = ext->push_layer_idx[k];
+                push_entries[k].src_idx = ext->push_mag_cell[k];
+                push_entries[k].weight = ext->push_weights[k];
+                total_w[c] += ext->push_weights[k];
+            }
+        }
+        ws->push_map.entry_count = ext->push_entry_count;
+        ws->push_map.active = true;
+        ok = ws_alloc(ctx, ws->push_map.offsets, ws->n_cells + 1u, "elasto.push_offsets") &&
+             ws_h2d(ctx, ws->push_map.offsets, ext->push_offsets, ws->n_cells + 1u, "elasto.push_offsets.h2d") &&
+             ws_alloc(ctx, ws->push_map.entries, ext->push_entry_count, "elasto.push_entries") &&
+             ws_h2d(ctx, ws->push_map.entries, push_entries.data(), ext->push_entry_count, "elasto.push_entries.h2d") &&
+             ws_alloc(ctx, ws->push_map.total_weight, ws->n_cells, "elasto.push_total_w") &&
+             ws_h2d(ctx, ws->push_map.total_weight, total_w.data(), ws->n_cells, "elasto.push_total_w.h2d");
+    }
+    if (ok && ext && ext->pull_layer_count > 0u && ext->pull_offsets != nullptr) {
+        ws->pull_map.active = true;
+        ws->pull_map.layer_offsets.assign(ext->pull_layer_count, nullptr);
+        ws->pull_map.layer_entries.assign(ext->pull_layer_count, nullptr);
+        ws->pull_map.layer_entry_counts.assign(ext->pull_layer_count, 0u);
+        ws->pull_map.layer_cell_counts.assign(ext->pull_layer_count, 0u);
+        for (uint32_t l = 0; ok && l < ext->pull_layer_count; ++l) {
+            const uint64_t lc = ext->pull_layer_cell_counts[l];
+            const uint32_t ec = ext->pull_offsets[l][lc];
+            ws->pull_map.layer_cell_counts[l] = lc;
+            ws->pull_map.layer_entry_counts[l] = ec;
+            std::vector<DeviceOverlapEntry> entries(ec);
+            for (uint32_t k = 0; k < ec; ++k) {
+                entries[k].layer_idx = l;
+                entries[k].src_idx = ext->pull_mech_cell[l][k];
+                entries[k].weight = ext->pull_weights[l][k];
+            }
+            ok = ws_alloc(ctx, ws->pull_map.layer_offsets[l], lc + 1u, "elasto.pull_offsets") &&
+                 ws_h2d(ctx, ws->pull_map.layer_offsets[l], ext->pull_offsets[l], lc + 1u, "elasto.pull_offsets.h2d") &&
+                 ws_alloc(ctx, ws->pull_map.layer_entries[l], ec, "elasto.pull_entries") &&
+                 ws_h2d(ctx, ws->pull_map.layer_entries[l], entries.data(), ec, "elasto.pull_entries.h2d");
+        }
+    }
+
+    /* Initialize absorbers, drives, FDT, RBM nullspace, and mode-specific solvers (ALL during setup!) */
+    if (ok) ok = elasto_absorbers_drives_init(ctx, desc, ext);
+    if (ok && (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC ||
+               ws->scheme == FULLMAG_FDM_MECH_SCHEME_IMPLICIT_HHT)) {
+        ok = elasto_rbm_build(ctx);
+    }
+
+    if (ok && ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+        const bool pbc_xy_no_void =
+            (ws->periodic[0] != 0u && ws->periodic[1] != 0u && !ws->has_omega_air && !ws->plane_stress_2d);
+        if (ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_DIRECT) {
+            ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_DIRECT;
+            ok = elasto_cudss_init(ctx);
+        } else if (ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_SPECTRAL_Z_THOMAS_PCG ||
+                   (ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_ITERATIVE && pbc_xy_no_void)) {
+            ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_SPECTRAL_Z_THOMAS_PCG;
+            ok = elasto_spectral_pcg_init(ctx);
+        } else if (ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_GEOMETRIC_MG ||
+                   ws->solver_requested == FULLMAG_FDM_MECH_SOLVER_ITERATIVE) {
+            ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_GEOMETRIC_MG;
+            ok = elasto_gmg_init(ctx);
+        } else {
+            /* AUTO: prefer cuDSS when within VRAM budget, otherwise SpectralZThomasPCG (PBC, no void) or GeometricMG */
+            if (ws->n_dof <= 300000u && elasto_cudss_init(ctx)) {
+                ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_DIRECT;
+            } else {
+                ctx.last_error.clear();
+                elasto_cudss_free(ctx);
+                if (pbc_xy_no_void) {
+                    ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_SPECTRAL_Z_THOMAS_PCG;
+                    ok = elasto_spectral_pcg_init(ctx);
+                } else {
+                    ws->solver_resolved = FULLMAG_FDM_MECH_SOLVER_GEOMETRIC_MG;
+                    ok = elasto_gmg_init(ctx);
+                }
+            }
+        }
+    } else if (ok && (ws->mode == FULLMAG_FDM_MECH_MODE_VERLET_SUBCYC ||
+                      ws->mode == FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI ||
+                      ws->mode == FULLMAG_FDM_MECH_MODE_IMPLICIT_HHT)) {
+        if (ws->scheme == FULLMAG_FDM_MECH_SCHEME_IMEX_Z) {
+            ok = elasto_imex_z_init(ctx);
+        } else if (ws->scheme == FULLMAG_FDM_MECH_SCHEME_IMPLICIT_HHT) {
+            ok = elasto_hht_init(ctx);
+        }
+        if (ok) {
+            ok = context_ensure_coupled_elasto_rollback_graph(ctx);
+        }
+    }
+
+    /* Initialize t=0 boundary ghost shear strains & H_mel during setup (non-quasistatic)
+     * so Step 0 observables and initial H_eff match Task 7 CPU oracle exactly! */
+    if (ok && ws->mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+        const bool has_m = ctx.has_multilayer_plan_v2
+            ? !ctx.multilayer_layers.empty()
+            : (ctx.m.x != nullptr);
+        if (has_m) {
+            ok = elasto_compute_h_mel_and_energies(ctx, ctx.current_time, true, nullptr);
+            if (ok) cudaDeviceSynchronize();
+        }
+    }
+
+    if (!ok) {
+        elasto_free_workspace(ctx);
+        return false;
+    }
+
+    /* Update Context flags & seal setup workspace + operator residency! */
+    ctx.has_elastodynamics_v1 = true;
+    ctx.elasto_mode = ws->mode;
+    ctx.elasto_scheme = ws->scheme;
+    ctx.elasto_solver_resolved = ws->solver_resolved;
+    context_mark_gpu_workspace_setup_complete(ctx);
+    fullmag_fdm_commit_operator_residency(ctx);
+    return true;
+}
+
+void elasto_free_workspace(Context &ctx) {
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) return;
+
+    if (ws->coupled_verlet_step_exec) {
+        cudaGraphExecDestroy(ws->coupled_verlet_step_exec);
+        ws->coupled_verlet_step_exec = nullptr;
+    }
+    if (ws->coupled_verlet_step_graph) {
+        cudaGraphDestroy(ws->coupled_verlet_step_graph);
+        ws->coupled_verlet_step_graph = nullptr;
+    }
+
+    elasto_cudss_free(ctx);
+    elasto_gmg_free(ctx);
+    elasto_spectral_pcg_free(ctx);
+    elasto_imex_z_free(ctx);
+    elasto_hht_free(ctx);
+    elasto_rbm_free(ctx);
+    elasto_absorbers_drives_free(ctx);
+
+    ws_free(ctx, ws->push_map.offsets);
+    ws_free(ctx, ws->push_map.entries);
+    ws_free(ctx, ws->push_map.total_weight);
+    for (auto *&p : ws->pull_map.layer_offsets) ws_free(ctx, p);
+    for (auto *&p : ws->pull_map.layer_entries) ws_free(ctx, p);
+
+    if (ws->d_mag_h_mel_x) { context_gpu_workspace_cuda_free(ctx, ws->d_mag_h_mel_x); ws->d_mag_h_mel_x = nullptr; }
+    if (ws->d_mag_h_mel_y) { context_gpu_workspace_cuda_free(ctx, ws->d_mag_h_mel_y); ws->d_mag_h_mel_y = nullptr; }
+    if (ws->d_mag_h_mel_z) { context_gpu_workspace_cuda_free(ctx, ws->d_mag_h_mel_z); ws->d_mag_h_mel_z = nullptr; }
+    for (auto *&p : ws->d_layer_h_mel_x) if (p) { context_gpu_workspace_cuda_free(ctx, p); p = nullptr; }
+    for (auto *&p : ws->d_layer_h_mel_y) if (p) { context_gpu_workspace_cuda_free(ctx, p); p = nullptr; }
+    for (auto *&p : ws->d_layer_h_mel_z) if (p) { context_gpu_workspace_cuda_free(ctx, p); p = nullptr; }
+
+    free_padded_fp64(ctx, ws->u);
+    free_padded_fp64(ctx, ws->v);
+    free_padded_fp64(ctx, ws->u_next);
+    free_padded_fp64(ctx, ws->v_next);
+    free_padded_fp64(ctx, ws->u_pre_step);
+    free_padded_fp64(ctx, ws->v_pre_step);
+    free_padded_fp64(ctx, ws->u_pred);
+    free_padded_fp64(ctx, ws->v_pred);
+    free_padded_fp64(ctx, ws->u_ref_fp64);
+    free_padded_fp32(ctx, ws->du_fp32);
+    free_padded_fp32(ctx, ws->v_fp32);
+    free_padded_fp32(ctx, ws->du_next_fp32);
+    free_padded_fp32(ctx, ws->v_next_fp32);
+    free_padded_fp32(ctx, ws->du_pre_fp32);
+    free_padded_fp32(ctx, ws->v_pre_fp32);
+    free_padded_fp32(ctx, ws->du_pred_fp32);
+    free_padded_fp32(ctx, ws->v_pred_fp32);
+
+    ws_free(ctx, ws->d_fx); ws_free(ctx, ws->d_fy); ws_free(ctx, ws->d_fz);
+    ws_free(ctx, ws->d_fx_pre); ws_free(ctx, ws->d_fy_pre); ws_free(ctx, ws->d_fz_pre);
+    ws_free(ctx, ws->d_fx_pred); ws_free(ctx, ws->d_fy_pred); ws_free(ctx, ws->d_fz_pred);
+
+    ws_free(ctx, ws->d_bdy_ghost_gamma_buf);
+    ws_free(ctx, ws->d_bdy_eps_hist_buf);
+    ws_free(ctx, ws->d_bdy_ghost_gamma_pre);
+    ws_free(ctx, ws->d_bdy_eps_hist_pre);
+    ws_free(ctx, ws->d_bdy_ghost_gamma_pred);
+    ws_free(ctx, ws->d_bdy_eps_hist_pred);
+    ws_free(ctx, ws->d_bdy_dyn_traction);
+
+    ws_free(ctx, ws->d_cell_eps_voigt);
+    ws_free(ctx, ws->d_cell_sigma_norm);
+    ws_free(ctx, ws->d_cell_sigma_voigt);
+    ws_free(ctx, ws->d_cell_m_mech);
+    ws_free(ctx, ws->d_cell_m_stage_a);
+    ws_free(ctx, ws->d_cell_m_stage_b);
+    ws_free(ctx, ws->d_cell_dm_stage_a);
+    ws_free(ctx, ws->d_cell_dm_stage_b);
+    ws_free(ctx, ws->d_hermite_m0);
+    ws_free(ctx, ws->d_hermite_h_dm0);
+    ws_free(ctx, ws->d_hermite_m1);
+    ws_free(ctx, ws->d_hermite_h_dm1);
+    ws_free(ctx, ws->d_cell_h_mel_mech);
+    ws_free(ctx, ws->d_cell_eden_el);
+    ws_free(ctx, ws->d_cell_eden_mel);
+    ws_free(ctx, ws->d_cell_eden_kin);
+    ws_free(ctx, ws->d_energy_reduce);
+
+    for (int fam = 0; fam < 3; ++fam) {
+        ws_free(ctx, ws->d_edges[fam]);
+        ws_free(ctx, ws->d_edge_eps[fam]);
+        ws_free(ctx, ws->d_edge_eps_rate[fam]);
+        ws_free(ctx, ws->d_edge_omega[fam]);
+        ws_free(ctx, ws->d_edge_sigma_sym[fam]);
+        ws_free(ctx, ws->d_edge_sigma_rot[fam]);
+    }
+    ws_free(ctx, ws->d_ghost_edges);
+    ws_free(ctx, ws->d_static_cell_stress_voigt);
+    ws_free(ctx, ws->d_dof_axis);
+    ws_free(ctx, ws->d_dof_face_idx);
+    ws_free(ctx, ws->d_faces_x);
+    ws_free(ctx, ws->d_faces_y);
+    ws_free(ctx, ws->d_faces_z);
+    ws_free(ctx, ws->d_anis_cell_shear_buf);
+    ws_free(ctx, ws->d_theta_cell);
+    ws_free(ctx, ws->d_material_id_mask);
+    ws_free(ctx, ws->d_materials);
+
+    delete ws;
+    ctx.elasto_ws = nullptr;
+    ctx.has_elastodynamics_v1 = false;
+}
+
+bool elasto_push_magnetization_to_mech(
+    Context &ctx,
+    const DeviceVectorField &m_single,
+    double *d_m_mech_out,
+    cudaStream_t stream)
+{
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) return true;
+    const uint32_t threads = 256u;
+    const uint32_t blocks = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
+    if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+        push_single_grid_m_to_mech_kernel<double><<<blocks, threads, 0, stream>>>(
+            static_cast<const double *>(m_single.x),
+            static_cast<const double *>(m_single.y),
+            static_cast<const double *>(m_single.z),
+            ctx.active_mask, ctx.has_active_mask ? 1 : 0,
+            ctx.nx, ctx.ny, ctx.nz,
+            ws->mag_subgrid_offset[0], ws->mag_subgrid_offset[1], ws->mag_subgrid_offset[2],
+            ws->nx, ws->ny, ws->nz, d_m_mech_out);
+    } else {
+        push_single_grid_m_to_mech_kernel<float><<<blocks, threads, 0, stream>>>(
+            static_cast<const float *>(m_single.x),
+            static_cast<const float *>(m_single.y),
+            static_cast<const float *>(m_single.z),
+            ctx.active_mask, ctx.has_active_mask ? 1 : 0,
+            ctx.nx, ctx.ny, ctx.nz,
+            ws->mag_subgrid_offset[0], ws->mag_subgrid_offset[1], ws->mag_subgrid_offset[2],
+            ws->nx, ws->ny, ws->nz, d_m_mech_out);
+    }
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) { set_cuda_error(ctx, "push_single_grid_m_to_mech", err); return false; }
+    return true;
+}
+
+/* Kernel accumulating one layer's contribution into m_mech_out (avoids pointer-array allocation!) */
+template <typename Scalar>
+__global__ void push_multilayer_single_layer_accum_kernel(
+    const uint32_t *__restrict__ offsets,
+    const DeviceOverlapEntry *__restrict__ entries,
+    const double *__restrict__ total_weight,
+    uint32_t target_layer,
+    const Scalar *__restrict__ lmx,
+    const Scalar *__restrict__ lmy,
+    const Scalar *__restrict__ lmz,
+    uint64_t n_cells,
+    bool first_layer,
+    bool last_layer,
+    double *__restrict__ m_mech_out)
+{
+    const uint64_t c = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= n_cells) return;
+    double sx = first_layer ? 0.0 : m_mech_out[3u * c + 0u];
+    double sy = first_layer ? 0.0 : m_mech_out[3u * c + 1u];
+    double sz = first_layer ? 0.0 : m_mech_out[3u * c + 2u];
+    const uint32_t begin = offsets[c];
+    const uint32_t end = offsets[c + 1u];
+    for (uint32_t k = begin; k < end; ++k) {
+        const auto &e = entries[k];
+        if (e.layer_idx == target_layer) {
+            sx += e.weight * static_cast<double>(lmx[e.src_idx]);
+            sy += e.weight * static_cast<double>(lmy[e.src_idx]);
+            sz += e.weight * static_cast<double>(lmz[e.src_idx]);
+        }
+    }
+    if (last_layer) {
+        const double tw = total_weight[c];
+        if (tw > 1.0e-30) {
+            const double inv = 1.0 / tw;
+            sx *= inv; sy *= inv; sz *= inv;
+        }
+    }
+    m_mech_out[3u * c + 0u] = sx;
+    m_mech_out[3u * c + 1u] = sy;
+    m_mech_out[3u * c + 2u] = sz;
+}
+
+bool elasto_push_multilayer_m_to_mech(
+    Context &ctx,
+    double *d_m_mech_out,
+    cudaStream_t stream)
+{
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr || !ws->push_map.active) return true;
+    const uint32_t nl = static_cast<uint32_t>(ctx.multilayer_layers.size());
+    const uint32_t threads = 256u;
+    const uint32_t blocks = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
+    for (uint32_t l = 0; l < nl; ++l) {
+        const auto &lyr = ctx.multilayer_layers[l];
+        if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+            push_multilayer_single_layer_accum_kernel<double><<<blocks, threads, 0, stream>>>(
+                ws->push_map.offsets, ws->push_map.entries, ws->push_map.total_weight,
+                l,
+                static_cast<const double *>(lyr.m.x),
+                static_cast<const double *>(lyr.m.y),
+                static_cast<const double *>(lyr.m.z),
+                ws->n_cells, l == 0u, l + 1u == nl, d_m_mech_out);
+        } else {
+            push_multilayer_single_layer_accum_kernel<float><<<blocks, threads, 0, stream>>>(
+                ws->push_map.offsets, ws->push_map.entries, ws->push_map.total_weight,
+                l,
+                static_cast<const float *>(lyr.m.x),
+                static_cast<const float *>(lyr.m.y),
+                static_cast<const float *>(lyr.m.z),
+                ws->n_cells, l == 0u, l + 1u == nl, d_m_mech_out);
+        }
+    }
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) { set_cuda_error(ctx, "push_multilayer_m_to_mech", err); return false; }
+    return true;
+}
+
+bool elasto_compute_h_mel_and_energies(
+    Context &ctx,
+    double time_s,
+    bool write_mag_h_mel,
+    cudaStream_t stream)
+{
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) return true;
+    (void)time_s;
+
+    if (ctx.has_multilayer_plan_v2) {
+        if (!elasto_push_multilayer_m_to_mech(ctx, ws->d_cell_m_mech, stream)) return false;
+    } else {
+        if (!elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, stream)) return false;
+    }
+
+    const PaddedGridDims dims = make_padded_dims(*ws);
+    const uint32_t threads = 256u;
+
+    /* Solve exact static boundary ghost shear closure matching Task 7 CPU mod.rs:1933
+     * whenever non-viscous or at t=0 (bdf2_valid_steps == 0) so H_mel & E_el/E_mel are exact! */
+    if (ws->n_ghost > 0u && (!ws->has_any_kv || ws->bdf2_valid_steps == 0u)) {
+        const bool saved_kv = ws->has_any_kv;
+        ws->has_any_kv = false;
+        const bool ok_ghost = elasto_solve_boundary_ghost_shear_fp64(
+            ctx, ws->d_cell_m_mech, time_s, 0.0, false, stream);
+        ws->has_any_kv = saved_kv;
+        if (!ok_ghost) return false;
+    }
+
+    /* Update edge kinematics from current (u, ghost_eps) without mutating primary state */
+    for (int fam = 0; fam < 3; ++fam) {
+        if (ws->n_edges[fam] == 0u) continue;
+        const uint32_t eblocks = static_cast<uint32_t>((ws->n_edges[fam] + threads - 1u) / threads);
+        compute_edge_kinematics_for_observables_kernel<<<eblocks, threads, 0, stream>>>(
+            dims, ws->d_edges[fam], ws->n_edges[fam],
+            ws->u.x, ws->u.y, ws->u.z, ws->d_bdy_ghost_gamma_buf,
+            ws->d_edge_eps[fam], ws->d_edge_omega[fam]);
+        copy_corner_rotations_kernel<<<eblocks, threads, 0, stream>>>(
+            ws->d_edges[fam], ws->n_edges[fam], ws->d_edge_omega[fam]);
+    }
+
+    cudaMemsetAsync(ws->d_energy_reduce, 0, 8u * sizeof(double), stream);
+    const uint32_t cblocks = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
+    compute_cell_h_mel_and_energies_kernel<<<cblocks, threads, 0, stream>>>(
+        dims, ws->d_material_id_mask, ws->d_materials, ws->d_theta_cell,
+        ws->u.x, ws->u.y, ws->u.z, ws->v.x, ws->v.y, ws->v.z,
+        ws->d_faces_x, ws->d_faces_y, ws->d_faces_z,
+        ws->d_edge_eps[0], ws->d_edge_eps[1], ws->d_edge_eps[2],
+        ws->d_edge_omega[0], ws->d_edge_omega[1], ws->d_edge_omega[2],
+        ws->d_edges[0], ws->d_edges[1], ws->d_edges[2],
+        ws->d_cell_m_mech, ws->d_static_cell_stress_voigt, ws->plane_stress_2d,
+        ws->d_cell_eps_voigt, ws->d_cell_sigma_voigt, ws->d_cell_h_mel_mech,
+        ws->d_cell_eden_el, ws->d_cell_eden_mel, ws->d_cell_eden_kin,
+        ws->d_energy_reduce);
+    reduce_mech_energies_deterministic_kernel<<<1u, 256u, 0, stream>>>(
+        ws->d_cell_eden_el, ws->d_cell_eden_kin, ws->d_cell_eden_mel,
+        ws->n_cells, dims.vc, ws->d_energy_reduce);
+
+    if (write_mag_h_mel) {
+        if (!ctx.has_multilayer_plan_v2) {
+            const uint32_t mblocks = static_cast<uint32_t>((ctx.cell_count + threads - 1u) / threads);
+            if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+                pull_single_grid_h_mel_kernel<double><<<mblocks, threads, 0, stream>>>(
+                    ws->d_cell_h_mel_mech, ctx.active_mask, ctx.has_active_mask ? 1 : 0,
+                    ctx.nx, ctx.ny, ctx.nz,
+                    ws->mag_subgrid_offset[0], ws->mag_subgrid_offset[1], ws->mag_subgrid_offset[2],
+                    ws->nx, ws->ny, ws->nz,
+                    static_cast<double *>(ws->d_mag_h_mel_x),
+                    static_cast<double *>(ws->d_mag_h_mel_y),
+                    static_cast<double *>(ws->d_mag_h_mel_z));
+            } else {
+                pull_single_grid_h_mel_kernel<float><<<mblocks, threads, 0, stream>>>(
+                    ws->d_cell_h_mel_mech, ctx.active_mask, ctx.has_active_mask ? 1 : 0,
+                    ctx.nx, ctx.ny, ctx.nz,
+                    ws->mag_subgrid_offset[0], ws->mag_subgrid_offset[1], ws->mag_subgrid_offset[2],
+                    ws->nx, ws->ny, ws->nz,
+                    static_cast<float *>(ws->d_mag_h_mel_x),
+                    static_cast<float *>(ws->d_mag_h_mel_y),
+                    static_cast<float *>(ws->d_mag_h_mel_z));
+            }
+        } else if (ws->pull_map.active) {
+            for (size_t l = 0; l < ws->pull_map.layer_offsets.size(); ++l) {
+                const uint64_t lc = ws->pull_map.layer_cell_counts[l];
+                const uint32_t lblocks = static_cast<uint32_t>((lc + threads - 1u) / threads);
+                if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+                    pull_multilayer_h_mel_kernel<double><<<lblocks, threads, 0, stream>>>(
+                        ws->d_cell_h_mel_mech,
+                        ws->pull_map.layer_offsets[l], ws->pull_map.layer_entries[l], lc,
+                        static_cast<double *>(ws->d_layer_h_mel_x[l]),
+                        static_cast<double *>(ws->d_layer_h_mel_y[l]),
+                        static_cast<double *>(ws->d_layer_h_mel_z[l]));
+                } else {
+                    pull_multilayer_h_mel_kernel<float><<<lblocks, threads, 0, stream>>>(
+                        ws->d_cell_h_mel_mech,
+                        ws->pull_map.layer_offsets[l], ws->pull_map.layer_entries[l], lc,
+                        static_cast<float *>(ws->d_layer_h_mel_x[l]),
+                        static_cast<float *>(ws->d_layer_h_mel_y[l]),
+                        static_cast<float *>(ws->d_layer_h_mel_z[l]));
+                }
+            }
+        }
+    }
+
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, "elasto_compute_h_mel_and_energies", err);
+        return false;
+    }
+    return true;
+}
+
+bool elasto_get_scalars(
+    Context &ctx,
+    double &e_el,
+    double &e_kin_el,
+    double &e_mel,
+    double &residual_norm,
+    double &max_disp_m,
+    double &max_strain)
+{
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) {
+        e_el = e_kin_el = e_mel = residual_norm = max_disp_m = max_strain = 0.0;
+        return true;
+    }
+    /* Synchronize both compute & orchestration streams so cudaStreamNonBlocking work
+     * (multilayer_effective_field / multilayer_bb / single_layer_bb) never races with scalar readback! */
+    cudaStream_t cs = context_compute_stream(ctx);
+    cudaStream_t os = context_orchestration_stream(ctx);
+    if (cs != nullptr) cudaStreamSynchronize(cs);
+    if (os != nullptr && os != cs) cudaStreamSynchronize(os);
+    cudaStream_t stream = (cs != nullptr) ? cs : os;
+
+    if (ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
+        if (!elasto_sync_fp64_from_fp32(ctx, stream)) return false;
+    }
+    if (!elasto_compute_h_mel_and_energies(ctx, ctx.current_time, false, stream)) return false;
+    double host_red[8]{};
+    cudaError_t err = fullmag_fdm_receipt_cuda_memcpy_async(
+        ctx, host_red, ws->d_energy_reduce, sizeof(host_red), cudaMemcpyDeviceToHost, stream);
+    if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(stream);
+    }
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, "elasto_get_scalars.d2h", err);
+        return false;
+    }
+    ws->last_e_el = host_red[0];
+    ws->last_e_kin_el = host_red[1];
+    ws->last_e_mel = host_red[2];
+    e_el = ws->last_e_el;
+    e_kin_el = ws->last_e_kin_el;
+    e_mel = ws->last_e_mel;
+    residual_norm = ws->last_residual_norm;
+    max_disp_m = ws->last_max_disp_m;
+    max_strain = ws->last_max_strain;
+    return true;
+}
+
+bool elasto_reconstruct_and_copy_field_f64(
+    Context &ctx,
+    uint32_t field_id,
+    double *host_out,
+    uint64_t host_len)
+{
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr || host_out == nullptr) {
+        ctx.last_error = "elastodynamics workspace not bound";
+        return false;
+    }
+    /* Synchronize both compute & orchestration streams before non-mutating snapshot readback */
+    cudaStream_t cs = context_compute_stream(ctx);
+    cudaStream_t os = context_orchestration_stream(ctx);
+    if (cs != nullptr) cudaStreamSynchronize(cs);
+    if (os != nullptr && os != cs) cudaStreamSynchronize(os);
+    cudaStream_t stream = (cs != nullptr) ? cs : os;
+
+    if (ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
+        if (!elasto_sync_fp64_from_fp32(ctx, stream)) return false;
+    }
+    /* Non-mutating recomputation of cell observables (strict P0.1 save-list invariance!) */
+    if (!elasto_compute_h_mel_and_energies(ctx, ctx.current_time, field_id == kMechFieldHMel, stream)) {
+        return false;
+    }
+    cudaStreamSynchronize(stream);
+
+    if (field_id == kMechFieldHMel) {
+        /* Copy H_mel on magnetic grid (single-grid or concatenated multilayer) */
+        if (!ctx.has_multilayer_plan_v2) {
+            if (host_len != 3u * ctx.cell_count) {
+                ctx.last_error = "H_mel output buffer size mismatch";
+                return false;
+            }
+            if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+                std::vector<double> hx(ctx.cell_count), hy(ctx.cell_count), hz(ctx.cell_count);
+                if (!ws_d2h(ctx, hx.data(), static_cast<const double *>(ws->d_mag_h_mel_x), ctx.cell_count, "h_mel.x") ||
+                    !ws_d2h(ctx, hy.data(), static_cast<const double *>(ws->d_mag_h_mel_y), ctx.cell_count, "h_mel.y") ||
+                    !ws_d2h(ctx, hz.data(), static_cast<const double *>(ws->d_mag_h_mel_z), ctx.cell_count, "h_mel.z")) {
+                    return false;
+                }
+                for (uint64_t i = 0; i < ctx.cell_count; ++i) {
+                    host_out[3u * i + 0u] = hx[i];
+                    host_out[3u * i + 1u] = hy[i];
+                    host_out[3u * i + 2u] = hz[i];
+                }
+            } else {
+                std::vector<float> hx(ctx.cell_count), hy(ctx.cell_count), hz(ctx.cell_count);
+                if (!ws_d2h(ctx, hx.data(), static_cast<const float *>(ws->d_mag_h_mel_x), ctx.cell_count, "h_mel.x") ||
+                    !ws_d2h(ctx, hy.data(), static_cast<const float *>(ws->d_mag_h_mel_y), ctx.cell_count, "h_mel.y") ||
+                    !ws_d2h(ctx, hz.data(), static_cast<const float *>(ws->d_mag_h_mel_z), ctx.cell_count, "h_mel.z")) {
+                    return false;
+                }
+                for (uint64_t i = 0; i < ctx.cell_count; ++i) {
+                    host_out[3u * i + 0u] = hx[i];
+                    host_out[3u * i + 1u] = hy[i];
+                    host_out[3u * i + 2u] = hz[i];
+                }
+            }
+            return true;
+        }
+        uint64_t total_cells = 0;
+        for (uint64_t lc : ws->layer_cell_counts) total_cells += lc;
+        if (host_len != 3u * total_cells) {
+            ctx.last_error = "multilayer H_mel output buffer size mismatch";
+            return false;
+        }
+        uint64_t off = 0;
+        for (size_t l = 0; l < ws->layer_cell_counts.size(); ++l) {
+            const uint64_t lc = ws->layer_cell_counts[l];
+            std::vector<double> hx(lc), hy(lc), hz(lc);
+            if (!ws_d2h(ctx, hx.data(), static_cast<const double *>(ws->d_layer_h_mel_x[l]), lc, "ml.h_mel.x") ||
+                !ws_d2h(ctx, hy.data(), static_cast<const double *>(ws->d_layer_h_mel_y[l]), lc, "ml.h_mel.y") ||
+                !ws_d2h(ctx, hz.data(), static_cast<const double *>(ws->d_layer_h_mel_z[l]), lc, "ml.h_mel.z")) {
+                return false;
+            }
+            for (uint64_t i = 0; i < lc; ++i) {
+                host_out[3u * (off + i) + 0u] = hx[i];
+                host_out[3u * (off + i) + 1u] = hy[i];
+                host_out[3u * (off + i) + 2u] = hz[i];
+            }
+            off += lc;
+        }
+        return true;
+    }
+
+    uint32_t comps = 1u;
+    if (field_id == kMechFieldU || field_id == kMechFieldUDot ||
+        field_id == kMechFieldOmegaRot || field_id == kMechFieldSigmaRot) comps = 3u;
+    else if (field_id == kMechFieldEps || field_id == kMechFieldSigma) comps = 6u;
+    if (host_len != static_cast<uint64_t>(comps) * ws->n_cells) {
+        ctx.last_error = "mechanical snapshot output buffer size mismatch";
+        return false;
+    }
+
+    /* Reuse pre-allocated 6*n_cells scratch buffer d_cell_sigma_voigt? NO — keep d_cell_sigma_voigt intact,
+     * use d_cell_m_stage_a / d_cell_m_stage_b (6*n_cells combined!) or copy directly!
+     * Wait: for Sigma/EdenEl/EdenMel/EdenKinEl, they ALREADY reside in dedicated device buffers!
+     * For U/UDot/OmegaRot/SigmaRot (3*n_cells), d_cell_m_stage_b is 3*n_cells pre-allocated!
+     * For Eps (6*n_cells), copy d_cell_eps_voigt to host and scale shear components by 0.5 on host!
+     * ZERO device allocations during observation! */
+    if (field_id == kMechFieldSigma) {
+        return ws_d2h(ctx, host_out, ws->d_cell_sigma_voigt, host_len, "elasto.copy.sigma");
+    }
+    if (field_id == kMechFieldEps) {
+        if (!ws_d2h(ctx, host_out, ws->d_cell_eps_voigt, host_len, "elasto.copy.eps")) return false;
+        for (uint64_t c = 0; c < ws->n_cells; ++c) {
+            host_out[6u * c + 3u] *= 0.5;
+            host_out[6u * c + 4u] *= 0.5;
+            host_out[6u * c + 5u] *= 0.5;
+        }
+        return true;
+    }
+    if (field_id == kMechFieldEdenEl) {
+        return ws_d2h(ctx, host_out, ws->d_cell_eden_el, host_len, "elasto.copy.eden_el");
+    }
+    if (field_id == kMechFieldEdenMel) {
+        return ws_d2h(ctx, host_out, ws->d_cell_eden_mel, host_len, "elasto.copy.eden_mel");
+    }
+    if (field_id == kMechFieldEdenKinEl) {
+        return ws_d2h(ctx, host_out, ws->d_cell_eden_kin, host_len, "elasto.copy.eden_kin");
+    }
+
+    const PaddedGridDims dims = make_padded_dims(*ws);
+    const uint32_t threads = 256u;
+    const uint32_t cblocks = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
+    reconstruct_cell_mech_field_kernel<<<cblocks, threads, 0, stream>>>(
+        dims, ws->d_material_id_mask,
+        ws->u.x, ws->u.y, ws->u.z, ws->v.x, ws->v.y, ws->v.z,
+        ws->d_cell_eps_voigt, ws->d_cell_sigma_voigt,
+        ws->d_cell_eden_el, ws->d_cell_eden_mel, ws->d_cell_eden_kin,
+        ws->d_edge_omega[0], ws->d_edge_omega[1], ws->d_edge_omega[2],
+        ws->d_edge_sigma_rot[0], ws->d_edge_sigma_rot[1], ws->d_edge_sigma_rot[2],
+        ws->plane_stress_2d, field_id, ws->d_cell_m_stage_b);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, "reconstruct_cell_mech_field", err);
+        return false;
+    }
+    cudaStreamSynchronize(stream);
+    return ws_d2h(ctx, host_out, ws->d_cell_m_stage_b, host_len, "elasto.copy.reconstructed");
+}
+
+/* ── Transactional Rollback & Predictor Snapshot Helpers (ZERO allocations!) ── */
+
+static bool copy_pml_state_async(
+    Context &ctx, ElastodynamicsDeviceWorkspace &ws, int dir, cudaStream_t stream)
+{
+    /* dir: 0 = primary -> pre, 1 = pre -> primary, 2 = primary -> pred, 3 = pred -> primary */
+    if (!ws.pml.enabled) return true;
+    auto sel = [&](double *p, double *pre, double *pred, double *&dst, double *&src) {
+        if (dir == 0) { dst = pre; src = p; }
+        else if (dir == 1) { dst = p; src = pre; }
+        else if (dir == 2) { dst = pred; src = p; }
+        else { dst = p; src = pred; }
+    };
+    double *dst = nullptr, *src = nullptr;
+    sel(ws.pml.psi_cell_eps, ws.pml.psi_cell_eps_pre, ws.pml.psi_cell_eps_pred, dst, src);
+    if (!ws_d2d_async(ctx, dst, src, 3u * ws.n_cells, stream, "pml.cell")) return false;
+    for (int f = 0; f < 3; ++f) {
+        sel(ws.pml.psi_edge_gamma[f], ws.pml.psi_edge_gamma_pre[f], ws.pml.psi_edge_gamma_pred[f], dst, src);
+        if (!ws_d2d_async(ctx, dst, src, 2u * ws.n_edges[f], stream, "pml.edge")) return false;
+    }
+    sel(ws.pml.psi_face_x, ws.pml.psi_face_x_pre, ws.pml.psi_face_x_pred, dst, src);
+    if (!ws_d2d_async(ctx, dst, src, 3u * ws.n_fx, stream, "pml.fx")) return false;
+    sel(ws.pml.psi_face_y, ws.pml.psi_face_y_pre, ws.pml.psi_face_y_pred, dst, src);
+    if (!ws_d2d_async(ctx, dst, src, 3u * ws.n_fy, stream, "pml.fy")) return false;
+    sel(ws.pml.psi_face_z, ws.pml.psi_face_z_pre, ws.pml.psi_face_z_pred, dst, src);
+    return ws_d2d_async(ctx, dst, src, 3u * ws.n_fz, stream, "pml.fz");
+}
+
+bool elasto_snapshot_state_to_pre_step(Context &ctx, cudaStream_t stream) {
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) return true;
+    bool ok = copy_padded_fp64_async(ctx, *ws, ws->u_pre_step, ws->u, stream, "snap.u_pre") &&
+              copy_padded_fp64_async(ctx, *ws, ws->v_pre_step, ws->v, stream, "snap.v_pre") &&
+              ws_d2d_async(ctx, ws->d_fx_pre, ws->d_fx, ws->n_fx, stream, "snap.fx_pre") &&
+              ws_d2d_async(ctx, ws->d_fy_pre, ws->d_fy, ws->n_fy, stream, "snap.fy_pre") &&
+              ws_d2d_async(ctx, ws->d_fz_pre, ws->d_fz, ws->n_fz, stream, "snap.fz_pre") &&
+              ws_d2d_async(ctx, ws->d_bdy_ghost_gamma_pre, ws->d_bdy_ghost_gamma_buf, ws->n_ghost, stream, "snap.g_pre") &&
+              ws_d2d_async(ctx, ws->d_bdy_eps_hist_pre, ws->d_bdy_eps_hist_buf, 2u * ws->n_ghost, stream, "snap.h_pre") &&
+              copy_pml_state_async(ctx, *ws, 0, stream);
+    if (ok && ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
+        ok = copy_padded_fp32_async(ctx, *ws, ws->du_pre_fp32, ws->du_fp32, stream, "snap.du32_pre") &&
+             copy_padded_fp32_async(ctx, *ws, ws->v_pre_fp32, ws->v_fp32, stream, "snap.v32_pre");
+    }
+    if (ok && ws->imex_z.initialized) {
+        ok = ws_d2d_async(ctx, ws->imex_z.d_u_prev_pre_x, ws->imex_z.d_u_prev_x, ws->n_fx, stream, "snap.imex.x") &&
+             ws_d2d_async(ctx, ws->imex_z.d_u_prev_pre_y, ws->imex_z.d_u_prev_y, ws->n_fy, stream, "snap.imex.y") &&
+             ws_d2d_async(ctx, ws->imex_z.d_u_prev_pre_z, ws->imex_z.d_u_prev_z, ws->n_fz, stream, "snap.imex.z");
+        ws->imex_z.has_u_prev_pre = ws->imex_z.has_u_prev;
+    }
+    if (ok && ws->hht.initialized) {
+        ok = ws_d2d_async(ctx, ws->hht.d_ax_pre, ws->hht.d_ax, ws->n_fx, stream, "snap.hht.ax") &&
+             ws_d2d_async(ctx, ws->hht.d_ay_pre, ws->hht.d_ay, ws->n_fy, stream, "snap.hht.ay") &&
+             ws_d2d_async(ctx, ws->hht.d_az_pre, ws->hht.d_az, ws->n_fz, stream, "snap.hht.az");
+        ws->hht.accel_init_pre = ws->hht.accel_initialized;
+    }
+    ws->bdf2_valid_steps_pre = ws->bdf2_valid_steps;
+    ws->forces_valid_pre = ws->forces_valid;
+    ws->subcycle_step_id_pre = ws->subcycle_step_id;
+    return ok;
+}
+
+bool elasto_restore_state_from_pre_step(Context &ctx, cudaStream_t stream) {
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) return true;
+    bool uv_ok = false;
+    if (ws->coupled_graph_valid && ws->coupled_verlet_step_exec != nullptr) {
+        uv_ok = context_launch_coupled_elasto_rollback_graph(ctx, stream);
+    } else {
+        uv_ok = copy_padded_fp64_async(ctx, *ws, ws->u, ws->u_pre_step, stream, "rest.u_pre") &&
+                copy_padded_fp64_async(ctx, *ws, ws->v, ws->v_pre_step, stream, "rest.v_pre");
+    }
+    bool ok = uv_ok &&
+              ws_d2d_async(ctx, ws->d_fx, ws->d_fx_pre, ws->n_fx, stream, "rest.fx_pre") &&
+              ws_d2d_async(ctx, ws->d_fy, ws->d_fy_pre, ws->n_fy, stream, "rest.fy_pre") &&
+              ws_d2d_async(ctx, ws->d_fz, ws->d_fz_pre, ws->n_fz, stream, "rest.fz_pre") &&
+              ws_d2d_async(ctx, ws->d_bdy_ghost_gamma_buf, ws->d_bdy_ghost_gamma_pre, ws->n_ghost, stream, "rest.g_pre") &&
+              ws_d2d_async(ctx, ws->d_bdy_eps_hist_buf, ws->d_bdy_eps_hist_pre, 2u * ws->n_ghost, stream, "rest.h_pre") &&
+              copy_pml_state_async(ctx, *ws, 1, stream);
+    if (ok && ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
+        ok = copy_padded_fp32_async(ctx, *ws, ws->du_fp32, ws->du_pre_fp32, stream, "rest.du32_pre") &&
+             copy_padded_fp32_async(ctx, *ws, ws->v_fp32, ws->v_pre_fp32, stream, "rest.v32_pre");
+    }
+    if (ok && ws->imex_z.initialized) {
+        ok = ws_d2d_async(ctx, ws->imex_z.d_u_prev_x, ws->imex_z.d_u_prev_pre_x, ws->n_fx, stream, "rest.imex.x") &&
+             ws_d2d_async(ctx, ws->imex_z.d_u_prev_y, ws->imex_z.d_u_prev_pre_y, ws->n_fy, stream, "rest.imex.y") &&
+             ws_d2d_async(ctx, ws->imex_z.d_u_prev_z, ws->imex_z.d_u_prev_pre_z, ws->n_fz, stream, "rest.imex.z");
+        ws->imex_z.has_u_prev = ws->imex_z.has_u_prev_pre;
+    }
+    if (ok && ws->hht.initialized) {
+        ok = ws_d2d_async(ctx, ws->hht.d_ax, ws->hht.d_ax_pre, ws->n_fx, stream, "rest.hht.ax") &&
+             ws_d2d_async(ctx, ws->hht.d_ay, ws->hht.d_ay_pre, ws->n_fy, stream, "rest.hht.ay") &&
+             ws_d2d_async(ctx, ws->hht.d_az, ws->hht.d_az_pre, ws->n_fz, stream, "rest.hht.az");
+        ws->hht.accel_initialized = ws->hht.accel_init_pre;
+    }
+    ws->bdf2_valid_steps = ws->bdf2_valid_steps_pre;
+    ws->forces_valid = ws->forces_valid_pre;
+    ws->subcycle_step_id = ws->subcycle_step_id_pre;
+    return ok;
+}
+
+bool elasto_snapshot_state_to_pred(Context &ctx, cudaStream_t stream) {
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) return true;
+    bool ok = copy_padded_fp64_async(ctx, *ws, ws->u_pred, ws->u, stream, "snap.u_pred") &&
+              copy_padded_fp64_async(ctx, *ws, ws->v_pred, ws->v, stream, "snap.v_pred") &&
+              ws_d2d_async(ctx, ws->d_fx_pred, ws->d_fx, ws->n_fx, stream, "snap.fx_pred") &&
+              ws_d2d_async(ctx, ws->d_fy_pred, ws->d_fy, ws->n_fy, stream, "snap.fy_pred") &&
+              ws_d2d_async(ctx, ws->d_fz_pred, ws->d_fz, ws->n_fz, stream, "snap.fz_pred") &&
+              ws_d2d_async(ctx, ws->d_bdy_ghost_gamma_pred, ws->d_bdy_ghost_gamma_buf, ws->n_ghost, stream, "snap.g_pred") &&
+              ws_d2d_async(ctx, ws->d_bdy_eps_hist_pred, ws->d_bdy_eps_hist_buf, 2u * ws->n_ghost, stream, "snap.h_pred") &&
+              copy_pml_state_async(ctx, *ws, 2, stream);
+    if (ok && ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
+        ok = copy_padded_fp32_async(ctx, *ws, ws->du_pred_fp32, ws->du_fp32, stream, "snap.du32_pred") &&
+             copy_padded_fp32_async(ctx, *ws, ws->v_pred_fp32, ws->v_fp32, stream, "snap.v32_pred");
+    }
+    ws->bdf2_valid_steps_pred = ws->bdf2_valid_steps;
+    ws->forces_valid_pred = ws->forces_valid;
+    ws->subcycle_step_id_pred = ws->subcycle_step_id;
+    return ok;
+}
+
+bool elasto_restore_state_from_pred(Context &ctx, cudaStream_t stream) {
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) return true;
+    bool ok = copy_padded_fp64_async(ctx, *ws, ws->u, ws->u_pred, stream, "rest.u_pred") &&
+              copy_padded_fp64_async(ctx, *ws, ws->v, ws->v_pred, stream, "rest.v_pred") &&
+              ws_d2d_async(ctx, ws->d_fx, ws->d_fx_pred, ws->n_fx, stream, "rest.fx_pred") &&
+              ws_d2d_async(ctx, ws->d_fy, ws->d_fy_pred, ws->n_fy, stream, "rest.fy_pred") &&
+              ws_d2d_async(ctx, ws->d_fz, ws->d_fz_pred, ws->n_fz, stream, "rest.fz_pred") &&
+              ws_d2d_async(ctx, ws->d_bdy_ghost_gamma_buf, ws->d_bdy_ghost_gamma_pred, ws->n_ghost, stream, "rest.g_pred") &&
+              ws_d2d_async(ctx, ws->d_bdy_eps_hist_buf, ws->d_bdy_eps_hist_pred, 2u * ws->n_ghost, stream, "rest.h_pred") &&
+              copy_pml_state_async(ctx, *ws, 3, stream);
+    if (ok && ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
+        ok = copy_padded_fp32_async(ctx, *ws, ws->du_fp32, ws->du_pred_fp32, stream, "rest.du32_pred") &&
+             copy_padded_fp32_async(ctx, *ws, ws->v_fp32, ws->v_pred_fp32, stream, "rest.v32_pred");
+    }
+    ws->bdf2_valid_steps = ws->bdf2_valid_steps_pred;
+    ws->forces_valid = ws->forces_valid_pred;
+    ws->subcycle_step_id = ws->subcycle_step_id_pred;
+    return ok;
+}
+
+/* ── Mechanical State Checkpoint Serialization (used by llg_checkpoint.cpp & C ABI) ── */
+
+struct MechCheckpointBlockHeader {
+    uint64_t magic;
+    uint64_t padded_fx;
+    uint64_t padded_fy;
+    uint64_t padded_fz;
+    uint64_t n_ghost;
+    uint64_t pml_doubles;
+    uint32_t bdf2_valid_steps;
+    uint32_t subcycle_step_id;
+    uint32_t flags; /* bit0=forces_valid, bit1=imex_has_u_prev, bit2=hht_accel_init */
+    uint32_t reserved;
+};
+
+static uint64_t pml_total_doubles(const ElastodynamicsDeviceWorkspace &ws) {
+    if (!ws.pml.enabled) return 0u;
+    return 3u * ws.n_cells +
+           2u * (ws.n_edges[0] + ws.n_edges[1] + ws.n_edges[2]) +
+           3u * (ws.n_fx + ws.n_fy + ws.n_fz);
+}
+
+uint64_t elasto_checkpoint_payload_bytes(const Context &ctx) {
+    const auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) return 0u;
+    const uint64_t uv_doubles = 2u * (ws->padded_fx_count + ws->padded_fy_count + ws->padded_fz_count);
+    const uint64_t force_doubles = ws->n_fx + ws->n_fy + ws->n_fz;
+    const uint64_t ghost_doubles = 3u * ws->n_ghost; /* ghost_eps + 2*bdf2_hist */
+    const uint64_t pml_d = pml_total_doubles(*ws);
+    const uint64_t imex_d = ws->imex_z.initialized ? (ws->n_fx + ws->n_fy + ws->n_fz) : 0u;
+    const uint64_t hht_d = ws->hht.initialized ? (ws->n_fx + ws->n_fy + ws->n_fz) : 0u;
+    return sizeof(MechCheckpointBlockHeader) +
+           (uv_doubles + force_doubles + ghost_doubles + pml_d + imex_d + hht_d) * sizeof(double);
+}
+
+bool elasto_checkpoint_export_raw(Context &ctx, std::byte *dst, uint64_t capacity) {
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) return true;
+    const uint64_t needed = elasto_checkpoint_payload_bytes(ctx);
+    if (capacity < needed) return false;
+
+    MechCheckpointBlockHeader hdr{};
+    hdr.magic = UINT64_C(0x464d4d4543484350); /* "FMMECHCP" */
+    hdr.padded_fx = ws->padded_fx_count;
+    hdr.padded_fy = ws->padded_fy_count;
+    hdr.padded_fz = ws->padded_fz_count;
+    hdr.n_ghost = ws->n_ghost;
+    hdr.pml_doubles = pml_total_doubles(*ws);
+    hdr.bdf2_valid_steps = ws->bdf2_valid_steps;
+    hdr.subcycle_step_id = ws->subcycle_step_id;
+    hdr.flags = (ws->forces_valid ? 1u : 0u) |
+                (ws->imex_z.has_u_prev ? 2u : 0u) |
+                (ws->hht.accel_initialized ? 4u : 0u);
+    std::memcpy(dst, &hdr, sizeof(hdr));
+    uint64_t off = sizeof(hdr);
+
+    auto write_dev = [&](const double *d_ptr, uint64_t cnt) -> bool {
+        if (cnt == 0u) return true;
+        const size_t bytes = static_cast<size_t>(cnt) * sizeof(double);
+        if (fullmag_fdm_receipt_cuda_memcpy(ctx, dst + off, d_ptr, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return false;
+        }
+        off += bytes;
+        return true;
+    };
+
+    if (!write_dev(ws->u.x, ws->padded_fx_count) ||
+        !write_dev(ws->u.y, ws->padded_fy_count) ||
+        !write_dev(ws->u.z, ws->padded_fz_count) ||
+        !write_dev(ws->v.x, ws->padded_fx_count) ||
+        !write_dev(ws->v.y, ws->padded_fy_count) ||
+        !write_dev(ws->v.z, ws->padded_fz_count) ||
+        !write_dev(ws->d_fx, ws->n_fx) ||
+        !write_dev(ws->d_fy, ws->n_fy) ||
+        !write_dev(ws->d_fz, ws->n_fz) ||
+        !write_dev(ws->d_bdy_ghost_gamma_buf, ws->n_ghost) ||
+        !write_dev(ws->d_bdy_eps_hist_buf, 2u * ws->n_ghost)) {
+        return false;
+    }
+    if (ws->pml.enabled) {
+        if (!write_dev(ws->pml.psi_cell_eps, 3u * ws->n_cells) ||
+            !write_dev(ws->pml.psi_edge_gamma[0], 2u * ws->n_edges[0]) ||
+            !write_dev(ws->pml.psi_edge_gamma[1], 2u * ws->n_edges[1]) ||
+            !write_dev(ws->pml.psi_edge_gamma[2], 2u * ws->n_edges[2]) ||
+            !write_dev(ws->pml.psi_face_x, 3u * ws->n_fx) ||
+            !write_dev(ws->pml.psi_face_y, 3u * ws->n_fy) ||
+            !write_dev(ws->pml.psi_face_z, 3u * ws->n_fz)) {
+            return false;
+        }
+    }
+    if (ws->imex_z.initialized) {
+        if (!write_dev(ws->imex_z.d_u_prev_x, ws->n_fx) ||
+            !write_dev(ws->imex_z.d_u_prev_y, ws->n_fy) ||
+            !write_dev(ws->imex_z.d_u_prev_z, ws->n_fz)) {
+            return false;
+        }
+    }
+    if (ws->hht.initialized) {
+        if (!write_dev(ws->hht.d_ax, ws->n_fx) ||
+            !write_dev(ws->hht.d_ay, ws->n_fy) ||
+            !write_dev(ws->hht.d_az, ws->n_fz)) {
+            return false;
+        }
+    }
+    return off == needed;
+}
+
+bool elasto_checkpoint_import_raw(Context &ctx, const std::byte *src, uint64_t bytes) {
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) return true;
+    const uint64_t needed = elasto_checkpoint_payload_bytes(ctx);
+    if (bytes != needed || bytes < sizeof(MechCheckpointBlockHeader)) return false;
+
+    MechCheckpointBlockHeader hdr{};
+    std::memcpy(&hdr, src, sizeof(hdr));
+    if (hdr.magic != UINT64_C(0x464d4d4543484350) ||
+        hdr.padded_fx != ws->padded_fx_count ||
+        hdr.padded_fy != ws->padded_fy_count ||
+        hdr.padded_fz != ws->padded_fz_count ||
+        hdr.n_ghost != ws->n_ghost ||
+        hdr.pml_doubles != pml_total_doubles(*ws)) {
+        return false;
+    }
+
+    uint64_t off = sizeof(hdr);
+    auto read_dev = [&](double *d_ptr, uint64_t cnt) -> bool {
+        if (cnt == 0u) return true;
+        const size_t sz = static_cast<size_t>(cnt) * sizeof(double);
+        if (fullmag_fdm_receipt_cuda_memcpy(ctx, d_ptr, src + off, sz, cudaMemcpyHostToDevice) != cudaSuccess) {
+            return false;
+        }
+        off += sz;
+        return true;
+    };
+
+    if (!read_dev(ws->u.x, ws->padded_fx_count) ||
+        !read_dev(ws->u.y, ws->padded_fy_count) ||
+        !read_dev(ws->u.z, ws->padded_fz_count) ||
+        !read_dev(ws->v.x, ws->padded_fx_count) ||
+        !read_dev(ws->v.y, ws->padded_fy_count) ||
+        !read_dev(ws->v.z, ws->padded_fz_count) ||
+        !read_dev(ws->d_fx, ws->n_fx) ||
+        !read_dev(ws->d_fy, ws->n_fy) ||
+        !read_dev(ws->d_fz, ws->n_fz) ||
+        !read_dev(ws->d_bdy_ghost_gamma_buf, ws->n_ghost) ||
+        !read_dev(ws->d_bdy_eps_hist_buf, 2u * ws->n_ghost)) {
+        return false;
+    }
+    if (ws->pml.enabled) {
+        if (!read_dev(ws->pml.psi_cell_eps, 3u * ws->n_cells) ||
+            !read_dev(ws->pml.psi_edge_gamma[0], 2u * ws->n_edges[0]) ||
+            !read_dev(ws->pml.psi_edge_gamma[1], 2u * ws->n_edges[1]) ||
+            !read_dev(ws->pml.psi_edge_gamma[2], 2u * ws->n_edges[2]) ||
+            !read_dev(ws->pml.psi_face_x, 3u * ws->n_fx) ||
+            !read_dev(ws->pml.psi_face_y, 3u * ws->n_fy) ||
+            !read_dev(ws->pml.psi_face_z, 3u * ws->n_fz)) {
+            return false;
+        }
+    }
+    if (ws->imex_z.initialized) {
+        if (!read_dev(ws->imex_z.d_u_prev_x, ws->n_fx) ||
+            !read_dev(ws->imex_z.d_u_prev_y, ws->n_fy) ||
+            !read_dev(ws->imex_z.d_u_prev_z, ws->n_fz)) {
+            return false;
+        }
+    }
+    if (ws->hht.initialized) {
+        if (!read_dev(ws->hht.d_ax, ws->n_fx) ||
+            !read_dev(ws->hht.d_ay, ws->n_fy) ||
+            !read_dev(ws->hht.d_az, ws->n_fz)) {
+            return false;
+        }
+    }
+    ws->bdf2_valid_steps = hdr.bdf2_valid_steps;
+    ws->subcycle_step_id = hdr.subcycle_step_id;
+    ws->forces_valid = (hdr.flags & 1u) != 0u;
+    ws->imex_z.has_u_prev = (hdr.flags & 2u) != 0u;
+    ws->hht.accel_initialized = (hdr.flags & 4u) != 0u;
+    if (ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
+        if (!elasto_sync_fp32_from_fp64(ctx, nullptr)) return false;
+    }
+    return off == needed;
+}
+
+/* ── C-API Bridge Helpers (invoked from backends/fdm/api/c_api.cpp) ── */
+
+bool elasto_bind_workspace_ext_c(
+    Context &ctx,
+    const fullmag_fdm_elastodynamics_desc_v1 &desc,
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *ext_c)
+{
+    if (ext_c == nullptr) {
+        return elasto_bind_workspace(ctx, desc, nullptr);
+    }
+    ElastodynamicsExtendedBinding ext{};
+    for (int a = 0; a < 3; ++a) {
+        ext.mech_origin_m[a] = ext_c->mech_origin_m[a];
+        ext.mag_subgrid_offset[a] = ext_c->mag_subgrid_offset[a];
+        ext.periodic_override[a] = ext_c->periodic_override[a];
+    }
+    ext.dt_mech_s = ext_c->dt_mech_s;
+    ext.solver_override = ext_c->solver_override;
+    ext.has_periodic_override = (ext_c->has_periodic_override != 0u);
+    ext.plane_stress_2d = (ext_c->plane_stress_2d != 0u);
+    ext.include_rotation = (ext_c->include_rotation != 0u);
+    ext.thermal_bath = (ext_c->thermal_bath != 0u);
+    ext.temperature_k = ext_c->temperature_k;
+    ext.thermal_seed = ext_c->thermal_seed;
+    ext.material_id_u16 = ext_c->material_id_u16;
+    ext.theta_cell_override = ext_c->theta_cell_override;
+    ext.mat_ms = ext_c->mat_ms;
+    ext.mat_beta_k = ext_c->mat_beta_k;
+    ext.mat_alpha_z = ext_c->mat_alpha_z;
+    ext.mat_alpha_kv_z = ext_c->mat_alpha_kv_z;
+    ext.mat_delta_kc1_ms = ext_c->mat_delta_kc1_ms;
+    ext.mat_theta_c = ext_c->mat_theta_c;
+    ext.mat_crystal_rot = ext_c->mat_crystal_rot;
+    ext.mat_mel_law_kind = ext_c->mat_mel_law_kind;
+    ext.mat_b3 = ext_c->mat_b3;
+    ext.mat_b4 = ext_c->mat_b4;
+    ext.mat_iso_b = ext_c->mat_iso_b;
+    ext.mat_include_rotation = ext_c->mat_include_rotation;
+    ext.mat_is_ferromagnet = ext_c->mat_is_ferromagnet;
+    ext.mat_aniso_ref_stress_free = ext_c->mat_aniso_ref_stress_free;
+    ext.mat_thermal_bath = ext_c->mat_thermal_bath;
+    ext.mat_ku1 = ext_c->mat_ku1;
+    ext.mat_ku2 = ext_c->mat_ku2;
+    ext.mat_u_axis = ext_c->mat_u_axis;
+    ext.mat_kc1 = ext_c->mat_kc1;
+    ext.mat_kc2 = ext_c->mat_kc2;
+    ext.mat_kc3 = ext_c->mat_kc3;
+    ext.mat_c1 = ext_c->mat_c1;
+    ext.mat_c2 = ext_c->mat_c2;
+    ext.mat_c3 = ext_c->mat_c3;
+    ext.mat_has_uniaxial = ext_c->mat_has_uniaxial;
+    ext.mat_has_cubic = ext_c->mat_has_cubic;
+    ext.bc_kind_override = ext_c->bc_kind_override;
+    ext.bc_pml_width_m = ext_c->bc_pml_width_m;
+    ext.bc_vec_values = ext_c->bc_vec_values;
+    ext.bc_impedance_vals = ext_c->bc_impedance_vals;
+    ext.bc_faces_mask = ext_c->bc_faces_mask;
+    ext.bc_owner_material_id = ext_c->bc_owner_material_id;
+    ext.abl_face_x = ext_c->abl_face_x;
+    ext.abl_face_y = ext_c->abl_face_y;
+    ext.abl_face_z = ext_c->abl_face_z;
+    ext.static_cell_stress_voigt = ext_c->static_cell_stress_voigt;
+    ext.static_face_force_x = ext_c->static_face_force_x;
+    ext.static_face_force_y = ext_c->static_face_force_y;
+    ext.static_face_force_z = ext_c->static_face_force_z;
+    ext.push_entry_count = ext_c->push_entry_count;
+    ext.push_offsets = ext_c->push_offsets;
+    ext.push_layer_idx = ext_c->push_layer_idx;
+    ext.push_mag_cell = ext_c->push_mag_cell;
+    ext.push_weights = ext_c->push_weights;
+    ext.pull_layer_count = ext_c->pull_layer_count;
+    ext.pull_offsets = ext_c->pull_offsets;
+    ext.pull_mech_cell = ext_c->pull_mech_cell;
+    ext.pull_weights = ext_c->pull_weights;
+    ext.pull_layer_cell_counts = ext_c->pull_layer_cell_counts;
+    ext.drive_meta_count = ext_c->drive_meta_count;
+    ext.drive_table_count = ext_c->drive_table_count;
+    ext.drive_table_t = ext_c->drive_table_t;
+    ext.drive_table_v = ext_c->drive_table_v;
+    ext.drive_face_count = ext_c->drive_face_count;
+    ext.drive_ghost_count = ext_c->drive_ghost_count;
+    ext.drive_cell_count = ext_c->drive_cell_count;
+    static_assert(sizeof(DeviceAcousticDriveMeta) == sizeof(fullmag_fdm_drive_meta_v1), "drive meta layout");
+    static_assert(sizeof(DeviceDriveFaceEntry) == sizeof(fullmag_fdm_drive_face_entry_v1), "drive face layout");
+    static_assert(sizeof(DeviceDriveGhostEntry) == sizeof(fullmag_fdm_drive_ghost_entry_v1), "drive ghost layout");
+    static_assert(sizeof(DeviceDriveCellStressEntry) == sizeof(fullmag_fdm_drive_cell_entry_v1), "drive cell layout");
+    ext.drive_meta = reinterpret_cast<const DeviceAcousticDriveMeta *>(ext_c->drive_meta);
+    ext.drive_face_entries = reinterpret_cast<const DeviceDriveFaceEntry *>(ext_c->drive_face_entries);
+    ext.drive_ghost_entries = reinterpret_cast<const DeviceDriveGhostEntry *>(ext_c->drive_ghost_entries);
+    ext.drive_cell_entries = reinterpret_cast<const DeviceDriveCellStressEntry *>(ext_c->drive_cell_entries);
+    return elasto_bind_workspace(ctx, desc, &ext);
+}
+
+int elasto_get_mech_checkpoint_v1_struct(
+    Context &ctx,
+    fullmag_fdm_mech_checkpoint_v1 *out_ckpt)
+{
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) {
+        ctx.last_error = "fullmag_fdm_get_mech_checkpoint_v1: elastodynamics workspace not bound";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const uint64_t pitched_total = ws->padded_fx_count + ws->padded_fy_count + ws->padded_fz_count;
+    const uint64_t raw_bytes = elasto_checkpoint_payload_bytes(ctx);
+    if (out_ckpt->u_xyz_host == nullptr && out_ckpt->v_xyz_host == nullptr && out_ckpt->pml_psi_host == nullptr) {
+        out_ckpt->pitched_element_count = pitched_total;
+        out_ckpt->pml_psi_bytes = raw_bytes;
+        return FULLMAG_FDM_OK;
+    }
+    if (out_ckpt->u_xyz_host != nullptr && out_ckpt->v_xyz_host != nullptr) {
+        if (out_ckpt->pitched_element_count < pitched_total) {
+            ctx.last_error = "fullmag_fdm_get_mech_checkpoint_v1: pitched_element_count too small";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
+            if (!elasto_sync_fp64_from_fp32(ctx, nullptr)) return FULLMAG_FDM_ERR_CUDA;
+        }
+        double *u_dst = static_cast<double *>(out_ckpt->u_xyz_host);
+        double *v_dst = static_cast<double *>(out_ckpt->v_xyz_host);
+        if (!ws_d2h(ctx, u_dst, ws->u.x, ws->padded_fx_count, "ckpt.u.x") ||
+            !ws_d2h(ctx, u_dst + ws->padded_fx_count, ws->u.y, ws->padded_fy_count, "ckpt.u.y") ||
+            !ws_d2h(ctx, u_dst + ws->padded_fx_count + ws->padded_fy_count, ws->u.z, ws->padded_fz_count, "ckpt.u.z") ||
+            !ws_d2h(ctx, v_dst, ws->v.x, ws->padded_fx_count, "ckpt.v.x") ||
+            !ws_d2h(ctx, v_dst + ws->padded_fx_count, ws->v.y, ws->padded_fy_count, "ckpt.v.y") ||
+            !ws_d2h(ctx, v_dst + ws->padded_fx_count + ws->padded_fy_count, ws->v.z, ws->padded_fz_count, "ckpt.v.z")) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+    }
+    if (out_ckpt->pml_psi_host != nullptr) {
+        if (out_ckpt->pml_psi_bytes < raw_bytes) {
+            ctx.last_error = "fullmag_fdm_get_mech_checkpoint_v1: pml_psi_bytes too small";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (!elasto_checkpoint_export_raw(
+                ctx, reinterpret_cast<std::byte *>(out_ckpt->pml_psi_host), out_ckpt->pml_psi_bytes)) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+    }
+    return FULLMAG_FDM_OK;
+}
+
+int elasto_set_mech_checkpoint_v1_struct(
+    Context &ctx,
+    const fullmag_fdm_mech_checkpoint_v1 *ckpt)
+{
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) {
+        ctx.last_error = "fullmag_fdm_set_mech_checkpoint_v1: elastodynamics workspace not bound";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ckpt->pml_psi_host != nullptr && ckpt->pml_psi_bytes > 0u) {
+        if (!elasto_checkpoint_import_raw(
+                ctx, reinterpret_cast<const std::byte *>(ckpt->pml_psi_host), ckpt->pml_psi_bytes)) {
+            return FULLMAG_FDM_ERR_ABI;
+        }
+        return FULLMAG_FDM_OK;
+    }
+    const uint64_t pitched_total = ws->padded_fx_count + ws->padded_fy_count + ws->padded_fz_count;
+    if (ckpt->u_xyz_host != nullptr && ckpt->v_xyz_host != nullptr &&
+        ckpt->pitched_element_count == pitched_total) {
+        const double *u_src = static_cast<const double *>(ckpt->u_xyz_host);
+        const double *v_src = static_cast<const double *>(ckpt->v_xyz_host);
+        if (!ws_h2d(ctx, ws->u.x, u_src, ws->padded_fx_count, "ckpt.set.u.x") ||
+            !ws_h2d(ctx, ws->u.y, u_src + ws->padded_fx_count, ws->padded_fy_count, "ckpt.set.u.y") ||
+            !ws_h2d(ctx, ws->u.z, u_src + ws->padded_fx_count + ws->padded_fy_count, ws->padded_fz_count, "ckpt.set.u.z") ||
+            !ws_h2d(ctx, ws->v.x, v_src, ws->padded_fx_count, "ckpt.set.v.x") ||
+            !ws_h2d(ctx, ws->v.y, v_src + ws->padded_fx_count, ws->padded_fy_count, "ckpt.set.v.y") ||
+            !ws_h2d(ctx, ws->v.z, v_src + ws->padded_fx_count + ws->padded_fy_count, ws->padded_fz_count, "ckpt.set.v.z")) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+        ws->forces_valid = false;
+        if (ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
+            if (!elasto_sync_fp32_from_fp64(ctx, nullptr)) return FULLMAG_FDM_ERR_CUDA;
+        }
+        return FULLMAG_FDM_OK;
+    }
+    ctx.last_error = "fullmag_fdm_set_mech_checkpoint_v1: invalid payload pointers or element count";
+    return FULLMAG_FDM_ERR_INVALID;
+}
+
+/* ── Kernel-Level GPU Mechanics Verification Probes (`fullmag_fdm_gpu_mechanics_probe_v1`) ── */
+
+namespace {
+
+static void fill_cubic_upper21(double c11, double c12, double c44, double out21[21]) {
+    double c[6][6]{};
+    c[0][0] = c[1][1] = c[2][2] = c11;
+    c[0][1] = c[1][0] = c[0][2] = c[2][0] = c[1][2] = c[2][1] = c12;
+    c[3][3] = c[4][4] = c[5][5] = c44;
+    int idx = 0;
+    for (int i = 0; i < 6; ++i) {
+        for (int j = i; j < 6; ++j) out21[idx++] = c[i][j];
+    }
+}
+
+/* Exact 6x6 companion spectral radius for 3-DOF PC2 vertical Fourier mode */
+static double pc2_companion_spectral_radius_3x3(
+    const double k_tot[3][3],
+    const double d_tot[3][3],
+    const double k_imp[3],
+    const double d_imp[3],
+    double dt)
+{
+    double tz_inv[3]{};
+    for (int i = 0; i < 3; ++i) {
+        tz_inv[i] = 1.0 / (1.0 + 0.5 * dt * d_imp[i] + 0.5 * dt * dt * k_imp[i]);
+    }
+    double d_rem[3][3]{};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            d_rem[i][j] = d_tot[i][j] - ((i == j) ? d_imp[i] : 0.0);
+        }
+    }
+    /* Companion matrix M (6x6) mapping [u^n; u^{n-1}] -> [u^{n+1}; u^n] */
+    double M[6][6]{};
+    for (int col = 0; col < 6; ++col) {
+        double un[3]{}, up[3]{};
+        if (col < 3) un[col] = 1.0; else up[col - 3] = 1.0;
+        double diff[3] = {un[0] - up[0], un[1] - up[1], un[2] - up[2]};
+        double b_base[3]{};
+        for (int i = 0; i < 3; ++i) {
+            double ku = 0.0;
+            for (int j = 0; j < 3; ++j) ku += k_tot[i][j] * un[j];
+            b_base[i] = (2.0 + dt * dt * k_imp[i]) * diff[i] - dt * dt * ku;
+        }
+        double du_pred[3]{};
+        for (int i = 0; i < 3; ++i) {
+            double dr = 0.0;
+            for (int j = 0; j < 3; ++j) dr += d_rem[i][j] * diff[j];
+            du_pred[i] = tz_inv[i] * (b_base[i] - dt * dr);
+        }
+        double un1[3]{};
+        for (int i = 0; i < 3; ++i) {
+            double dr = 0.0;
+            for (int j = 0; j < 3; ++j) dr += d_rem[i][j] * du_pred[j];
+            un1[i] = up[i] + tz_inv[i] * (b_base[i] - 0.5 * dt * dr);
+        }
+        for (int r = 0; r < 3; ++r) {
+            M[r][col] = un1[r];
+            M[r + 3][col] = un[r];
+        }
+    }
+    /* Gelfand's formula lim_{k->inf} ||M^k||_F^(1/k) = rho(M) via 48 repeated squarings
+     * (k = 2^48 = 2.81e14 => (sqrt(6))^(1/2^48) = 1 + 3.2e-15, avoiding overflow via avg_log)! */
+    double A[6][6];
+    for (int i = 0; i < 6; ++i) for (int j = 0; j < 6; ++j) A[i][j] = M[i][j];
+    double avg_log = 0.0;
+    double power = 1.0;
+    for (int sq = 0; sq < 48; ++sq) {
+        double B[6][6]{};
+        for (int i = 0; i < 6; ++i) {
+            for (int k = 0; k < 6; ++k) {
+                const double aik = A[i][k];
+                for (int j = 0; j < 6; ++j) B[i][j] += aik * A[k][j];
+            }
+        }
+        double fro = 0.0;
+        for (int i = 0; i < 6; ++i) for (int j = 0; j < 6; ++j) fro += B[i][j] * B[i][j];
+        fro = std::sqrt(fro);
+        if (!(fro > 0.0) || !std::isfinite(fro)) return 0.0;
+        const double inv_f = 1.0 / fro;
+        for (int i = 0; i < 6; ++i) for (int j = 0; j < 6; ++j) A[i][j] = B[i][j] * inv_f;
+        power *= 2.0;
+        avg_log += std::log(fro) / power;
+    }
+    return std::exp(avg_log);
+}
+
+static fullmag_fdm_plan_desc_v2 make_minimal_probe_plan(
+    uint32_t nx, uint32_t ny, uint32_t nz,
+    double dx, double dy, double dz,
+    double ms, double aex, double alpha,
+    double dt_s, fullmag_fdm_integrator integrator, int adaptive)
+{
+    fullmag_fdm_plan_desc_v2 plan{};
+    plan.abi_version = FULLMAG_FDM_PLAN_DESC_ABI_V2;
+    plan.struct_size = sizeof(plan);
+    plan.base.grid.nx = nx;
+    plan.base.grid.ny = ny;
+    plan.base.grid.nz = nz;
+    plan.base.grid.dx = dx;
+    plan.base.grid.dy = dy;
+    plan.base.grid.dz = dz;
+    plan.base.material.saturation_magnetisation = ms;
+    plan.base.material.exchange_stiffness = aex;
+    plan.base.material.damping = alpha;
+    plan.base.material.gyromagnetic_ratio = 2.211e5;
+    plan.base.integrator = integrator;
+    plan.base.precision = FULLMAG_FDM_PRECISION_DOUBLE;
+    plan.base.enable_demag = 0;
+    plan.base.enable_exchange = 1;
+    plan.base.has_external_field = 1;
+    plan.base.external_field_am[0] = 6.0e4;
+    plan.base.external_field_am[1] = 1.5e4;
+    plan.base.external_field_am[2] = 0.0;
+    plan.base.stats_mode = FULLMAG_FDM_STATS_FULL;
+    plan.base.stats_stride = 1u;
+    plan.time_policy.adaptive_enabled = adaptive;
+    plan.time_policy.adaptive_tolerance_mode = FULLMAG_FDM_ADAPTIVE_ADVANCED;
+    plan.time_policy.adaptive_atol = 1.0e-7;
+    plan.time_policy.adaptive_rtol = 1.0e-7;
+    plan.time_policy.adaptive_dt_min = 1.0e-16;
+    plan.time_policy.adaptive_dt_max = dt_s * 2.0;
+    plan.time_policy.adaptive_safety = 0.9;
+    plan.time_policy.adaptive_growth_limit = 2.0;
+    plan.time_policy.adaptive_shrink_limit = 0.2;
+    return plan;
+}
+
+static bool probe_imex_z_bilayer_5000(std::string &out_json, std::string &err_out) {
+    /* Thin bilayer: nx=4, ny=4, nz=8, dx=dy=25 nm, dz=0.25 nm (aspect ratio 100!) */
+    const uint32_t nx = 4u, ny = 4u, nz = 8u;
+    const double dx = 25.0e-9, dy = 25.0e-9, dz = 0.25e-9;
+    const uint64_t n_cells = static_cast<uint64_t>(nx) * ny * nz;
+    const double c_p_max = std::sqrt(269.0e9 / 5170.0); /* YIG: 7213.4 m/s (faster than GGG 6344 m/s) */
+    const double dt_imex_z = 1.0 / (c_p_max * std::sqrt(1.0 / (dx * dx) + 1.0 / (dy * dy)));
+    const double dt_90 = 0.90 * dt_imex_z;
+
+    auto run_bilayer_gpu = [&](bool with_aniso_kv, double eta0, double dt_step, int n_steps,
+                               std::vector<double> &u_final_out, double &e_init_out,
+                               double &e_max_out, double &e_end_out,
+                               uint64_t &step_allocs_out) -> bool {
+        fullmag_fdm_plan_desc_v2 plan = make_minimal_probe_plan(
+            nx, ny, nz, dx, dy, dz, 140.0e3, 3.7e-12, 0.01, dt_step, FULLMAG_FDM_INTEGRATOR_RK4, 0);
+        std::vector<double> m0(3u * n_cells, 0.0);
+        for (uint64_t c = 0; c < n_cells; ++c) {
+            m0[3u * c + 0u] = 1.0;
+        }
+        plan.base.initial_magnetization_xyz = m0.data();
+        plan.base.initial_magnetization_len = m0.size();
+        fullmag_fdm_backend *handle = fullmag_fdm_backend_create_time_policy_v2(&plan);
+        if (handle == nullptr) {
+            err_out = "imex_z probe: failed to create FDM GPU backend";
+            return false;
+        }
+        auto *ctx = reinterpret_cast<Context *>(handle);
+
+        /* Build 2-material thin bilayer: bottom 4 cells YIG, top 4 cells GGG */
+        fullmag_fdm_elastic_material_v1 mats[2]{};
+        mats[0].density_kg_m3 = 5170.0;
+        fill_cubic_upper21(269.0e9, 107.7e9, 76.4e9, mats[0].c_voigt_upper_pa);
+        mats[1].density_kg_m3 = 7080.0;
+        fill_cubic_upper21(285.0e9, 114.0e9, 90.0e9, mats[1].c_voigt_upper_pa);
+
+        double alpha_kv_z_arr[2] = {2.0, 2.0};
+        if (with_aniso_kv) {
+            /* Exact Audit 06 §1.2 full anisotropic Kelvin-Voigt: diag = eta0, off = 0.9 * eta0 */
+            double eta_mat[6][6]{};
+            for (int i = 0; i < 6; ++i) eta_mat[i][i] = eta0;
+            eta_mat[2][3] = eta_mat[3][2] = 0.9 * eta0;
+            eta_mat[2][4] = eta_mat[4][2] = 0.9 * eta0;
+            eta_mat[3][4] = eta_mat[4][3] = 0.9 * eta0;
+            int idx = 0;
+            for (int i = 0; i < 6; ++i) {
+                for (int j = i; j < 6; ++j) {
+                    mats[0].eta_voigt_upper_pas[idx] = eta_mat[i][j];
+                    mats[1].eta_voigt_upper_pas[idx] = eta_mat[i][j];
+                    ++idx;
+                }
+            }
+            /* alpha_KV_z = max(2.0, 2.0 * lambda_max([[1,0.9,0.9],[0.9,1,0.9],[0.9,0.9,1]])) = 5.6 */
+            alpha_kv_z_arr[0] = 5.6;
+            alpha_kv_z_arr[1] = 5.6;
+        }
+
+        std::vector<uint8_t> domain_mask(n_cells, 1u);
+        std::vector<uint8_t> mat_id(n_cells, 1u);
+        for (uint32_t iz = 0; iz < nz; ++iz) {
+            for (uint32_t iy = 0; iy < ny; ++iy) {
+                for (uint32_t ix = 0; ix < nx; ++ix) {
+                    const uint64_t c = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
+                    mat_id[c] = (iz < 4u) ? 1u : 2u;
+                }
+            }
+        }
+        fullmag_fdm_mech_bc_desc_v1 bc_clamp{};
+        bc_clamp.face_id = 4u; /* z- */
+        bc_clamp.kind = FULLMAG_FDM_MECH_BC_CLAMPED;
+
+        fullmag_fdm_elastodynamics_desc_v1 edesc{};
+        edesc.abi_version = FULLMAG_FDM_ELASTODYNAMICS_ABI_V1;
+        edesc.struct_size = sizeof(edesc);
+        edesc.mode = FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI;
+        edesc.layout = FULLMAG_FDM_MECH_LAYOUT_VIRIEUX_SPLIT_ANIS;
+        edesc.linear_solver = FULLMAG_FDM_LINEAR_SOLVER_AUTO;
+        edesc.mech_grid = plan.base.grid;
+        edesc.cfl_safety = 0.9;
+        edesc.material_count = 2u;
+        edesc.materials = mats;
+        edesc.domain_mask = domain_mask.data();
+        edesc.material_id = mat_id.data();
+        edesc.cell_count = n_cells;
+        edesc.boundary_conditions = &bc_clamp;
+        edesc.boundary_condition_count = 1u;
+
+        fullmag_fdm_elastodynamics_ext_desc_v1 ext{};
+        ext.abi_version = FULLMAG_FDM_ELASTODYNAMICS_ABI_V1;
+        ext.struct_size = sizeof(ext);
+        ext.dt_mech_s = dt_step;
+        ext.periodic_override[0] = 1u;
+        ext.periodic_override[1] = 1u;
+        ext.periodic_override[2] = 0u;
+        ext.has_periodic_override = 1u;
+        ext.mat_alpha_kv_z = alpha_kv_z_arr;
+
+        if (fullmag_fdm_context_bind_elastodynamics_ext_v1(handle, &edesc, &ext) != FULLMAG_FDM_OK) {
+            err_out = "imex_z probe: bind failed: " + ctx->last_error;
+            fullmag_fdm_backend_destroy(handle);
+            return false;
+        }
+
+        /* Seed vertical standing-wave IC directly in padded u buffers on host -> H2D */
+        auto *ws = ctx->elasto_ws;
+        const double lz = static_cast<double>(nz) * dz;
+        std::vector<double> ux(ws->padded_fx_count, 0.0);
+        std::vector<double> uy(ws->padded_fy_count, 0.0);
+        std::vector<double> uz(ws->padded_fz_count, 0.0);
+        for (uint32_t iz = 0; iz < nz; ++iz) {
+            const double zc = (static_cast<double>(iz) + 0.5) * dz;
+            const double amp_x = 1.0e-12 * std::sin(0.5 * kPi * zc / lz);
+            const double amp_y = 0.4e-12 * std::sin(0.5 * kPi * zc / lz);
+            for (uint32_t iy = 0; iy < ny; ++iy) {
+                for (uint32_t ix = 0; ix < ws->fx_nx; ++ix) {
+                    const uint64_t f = (static_cast<uint64_t>(iz) * ny + iy) * ws->fx_nx + ix;
+                    if (ws->h_faces_x[f].active && !ws->h_faces_x[f].is_dirichlet) {
+                        ux[ws->idx_fx(ix, iy, iz)] = amp_x;
+                    }
+                }
+                for (uint32_t ix = 0; ix < nx; ++ix) {
+                    const uint64_t f = (static_cast<uint64_t>(iz) * ws->fy_ny + iy) * nx + ix;
+                    if (ws->h_faces_y[f].active && !ws->h_faces_y[f].is_dirichlet) {
+                        uy[ws->idx_fy(ix, iy, iz)] = amp_y;
+                    }
+                }
+            }
+        }
+        for (uint32_t iz = 0; iz < ws->fz_nz; ++iz) {
+            const double zf = static_cast<double>(iz) * dz;
+            const double amp_z = 0.6e-12 * std::sin(0.5 * kPi * zf / lz);
+            for (uint32_t iy = 0; iy < ny; ++iy) {
+                for (uint32_t ix = 0; ix < nx; ++ix) {
+                    const uint64_t f = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
+                    if (ws->h_faces_z[f].active && !ws->h_faces_z[f].is_dirichlet) {
+                        uz[ws->idx_fz(ix, iy, iz)] = amp_z;
+                    }
+                }
+            }
+        }
+        if (!ws_h2d(*ctx, ws->u.x, ux.data(), ws->padded_fx_count, "probe.ux") ||
+            !ws_h2d(*ctx, ws->u.y, uy.data(), ws->padded_fy_count, "probe.uy") ||
+            !ws_h2d(*ctx, ws->u.z, uz.data(), ws->padded_fz_count, "probe.uz")) {
+            err_out = "imex_z probe: failed to upload IC";
+            fullmag_fdm_backend_destroy(handle);
+            return false;
+        }
+
+        double e_el = 0.0, e_kin = 0.0, e_mel = 0.0, res = 0.0, max_u = 0.0, max_e = 0.0;
+        if (!elasto_get_scalars(*ctx, e_el, e_kin, e_mel, res, max_u, max_e)) {
+            err_out = "imex_z probe: initial energy eval failed: " + ctx->last_error;
+            fullmag_fdm_backend_destroy(handle);
+            return false;
+        }
+        e_init_out = e_el + e_kin;
+        e_max_out = e_init_out;
+
+        for (int step = 0; step < n_steps; ++step) {
+            if (!elasto_imex_z_substep_fp64(
+                    *ctx, ws->d_cell_m_mech, ws->d_cell_m_mech,
+                    static_cast<double>(step) * dt_step, dt_step, nullptr)) {
+                err_out = "imex_z probe: substep failed: " + ctx->last_error;
+                fullmag_fdm_backend_destroy(handle);
+                return false;
+            }
+            if ((step + 1) % 500 == 0 || step + 1 == n_steps) {
+                if (!elasto_get_scalars(*ctx, e_el, e_kin, e_mel, res, max_u, max_e)) {
+                    err_out = "imex_z probe: scalar read failed";
+                    fullmag_fdm_backend_destroy(handle);
+                    return false;
+                }
+                const double etot = e_el + e_kin;
+                if (!std::isfinite(etot)) {
+                    e_max_out = std::numeric_limits<double>::infinity();
+                    e_end_out = std::numeric_limits<double>::infinity();
+                    break;
+                }
+                if (etot > e_max_out) e_max_out = etot;
+                e_end_out = etot;
+            }
+        }
+        u_final_out.assign(3u * n_cells, 0.0);
+        elasto_reconstruct_and_copy_field_f64(*ctx, kMechFieldU, u_final_out.data(), u_final_out.size());
+        fullmag_fdm_gpu_workspace_telemetry_v1 ws_tel{};
+        ws_tel.abi_version = FULLMAG_FDM_GPU_WORKSPACE_TELEMETRY_ABI_V1;
+        ws_tel.struct_size = sizeof(ws_tel);
+        fullmag_fdm_backend_get_gpu_workspace_telemetry_v1(handle, &ws_tel);
+        step_allocs_out = ws_tel.step_device_allocation_count;
+        fullmag_fdm_backend_destroy(handle);
+        return true;
+    };
+
+    /* 1. 5000 steps lossless on thin bilayer (dx=dy=25nm, dz=0.25nm, dt=0.90*dt_imex_z) */
+    std::vector<double> u_lossless;
+    double e0_ll = 0.0, emax_ll = 0.0, eend_ll = 0.0;
+    uint64_t allocs_ll = 0;
+    if (!run_bilayer_gpu(false, 0.0, dt_90, 5000, u_lossless, e0_ll, emax_ll, eend_ll, allocs_ll)) return false;
+
+    /* 2. 5000 steps full anisotropic Kelvin-Voigt (off=0.9*diag, alpha_KV_z=5.6) */
+    std::vector<double> u_kv;
+    double e0_kv = 0.0, emax_kv = 0.0, eend_kv = 0.0;
+    uint64_t allocs_kv = 0;
+    if (!run_bilayer_gpu(true, 0.01, dt_90, 5000, u_kv, e0_kv, emax_kv, eend_kv, allocs_kv)) return false;
+
+    /* Exact vertical-mode companion spectral radius for lossless AND full anisotropic KV (off=0.9*diag) */
+    double lossless_max_xi = 0.0;
+    double kv_aniso_max_xi = 0.0;
+    const double eta_z_norm[3][3] = {{1.0, 0.9, 0.9}, {0.9, 1.0, 0.9}, {0.9, 0.9, 1.0}};
+    for (int m = 1; m <= 64; ++m) {
+        const double ph = kPi * static_cast<double>(m) / 64.0;
+        const double s2 = std::pow(2.0 * std::sin(0.5 * ph) / dz, 2.0);
+        const double interp = std::cos(0.5 * ph);
+        const double w[3] = {interp, interp, 1.0};
+        const double k_diag[3] = {76.4e9 / 5170.0 * s2, 76.4e9 / 5170.0 * s2, 269.0e9 / 5170.0 * s2};
+        double k_tot[3][3]{};
+        double d_zero[3][3]{};
+        double d_tot[3][3]{};
+        double d_zero_diag[3]{};
+        double d_imp[3]{};
+        const double nu = 0.01 / 5170.0;
+        for (int i = 0; i < 3; ++i) {
+            k_tot[i][i] = k_diag[i];
+            d_imp[i] = 5.6 * nu * s2;
+            for (int j = 0; j < 3; ++j) {
+                const double bij = (i == j) ? 1.0 : (w[i] * w[j] * eta_z_norm[i][j]);
+                d_tot[i][j] = nu * s2 * bij;
+            }
+        }
+        const double r_ll = pc2_companion_spectral_radius_3x3(k_tot, d_zero, k_diag, d_zero_diag, dt_90);
+        const double r_kv = pc2_companion_spectral_radius_3x3(k_tot, d_tot, k_diag, d_imp, dt_90);
+        if (r_ll > lossless_max_xi) lossless_max_xi = r_ll;
+        if (r_kv > kv_aniso_max_xi) kv_aniso_max_xi = r_kv;
+    }
+
+    const bool lossless_stable =
+        std::isfinite(emax_ll) && std::isfinite(eend_ll) && (e0_ll > 0.0) && (emax_ll <= 4.0 * e0_ll);
+    const bool kv_aniso_stable =
+        std::isfinite(emax_kv) && std::isfinite(eend_kv) && (e0_kv > 0.0) && (eend_kv <= e0_kv * (1.0 + 1.0e-9));
+
+    /* 3. PC2 O(dt^2) resolved viscous convergence & O(dt) stiff convergence on REAL GPU bilayer! */
+    auto l2_diff = [](const std::vector<double> &a, const std::vector<double> &b) -> double {
+        double s = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = a[i] - b[i];
+            s += d * d;
+        }
+        return std::sqrt(s);
+    };
+    /* Resolved viscous regime: eta0 = 1e-4 Pa*s, off = 0.9*diag, T = 8e-14 s (dt = 1e-14, 5e-15, ref 6.25e-16) */
+    std::vector<double> u_res_c, u_res_f, u_res_ref;
+    double d1, d2, d3;
+    uint64_t a1 = 0, a2 = 0, a3 = 0;
+    if (!run_bilayer_gpu(true, 1.0e-4, 1.0e-14, 8, u_res_c, d1, d2, d3, a1) ||
+        !run_bilayer_gpu(true, 1.0e-4, 5.0e-15, 16, u_res_f, d1, d2, d3, a2) ||
+        !run_bilayer_gpu(true, 1.0e-4, 6.25e-16, 128, u_res_ref, d1, d2, d3, a3)) {
+        return false;
+    }
+    const double e_res_c = l2_diff(u_res_c, u_res_ref);
+    const double e_res_f = l2_diff(u_res_f, u_res_ref);
+    const double pc2_resolved_order_ratio = e_res_c / std::max(e_res_f, 1.0e-300);
+
+    /* Stiff viscous regime:
+     * (a) Real GPU bilayer stability with stiff eta0 = 0.05 Pa*s (dt*nu*s_z^2 >> 1);
+     * (b) Smoothly-forced stiff asymptotic PC2 mode (dt*alpha_KV_z*s2 = 1120 & 560 >> 1, matching 03:759)
+     *     verifying unconditional stability + exact O(dt) order reduction (error ratio ~= 2.0)! */
+    std::vector<double> u_st_gpu;
+    double e0_st = 0.0, emax_st = 0.0, eend_st = 0.0;
+    uint64_t a4 = 0;
+    if (!run_bilayer_gpu(true, 0.05, 5.0e-13, 40, u_st_gpu, e0_st, emax_st, eend_st, a4)) {
+        return false;
+    }
+    auto run_stiff_forced_pc2 = [&](double dt_s, double t_end) -> std::array<double, 3> {
+        const double s2 = 2.0e5;
+        const double alpha_z = 5.6;
+        const double eta_m[3][3] = {{1.0, 0.9, 0.9}, {0.9, 1.0, 0.9}, {0.9, 0.9, 1.0}};
+        double d_tot[3][3]{}, d_rem[3][3]{}, k_imp[3]{}, d_imp[3]{}, tz_inv[3]{};
+        for (int i = 0; i < 3; ++i) {
+            k_imp[i] = s2;
+            d_imp[i] = alpha_z * s2;
+            tz_inv[i] = 1.0 / (1.0 + 0.5 * dt_s * dt_s * k_imp[i] + 0.5 * dt_s * d_imp[i]);
+            for (int j = 0; j < 3; ++j) {
+                d_tot[i][j] = s2 * eta_m[i][j];
+                d_rem[i][j] = d_tot[i][j] - ((i == j) ? d_imp[i] : 0.0);
+            }
+        }
+        auto force_at = [&](double t) -> std::array<double, 3> {
+            return {
+                s2 * (1.0 + 0.3 * std::sin(5.0 * t)),
+                s2 * (0.7 + 0.25 * std::cos(4.0 * t)),
+                s2 * (-0.5 + 0.2 * std::sin(3.0 * t))
+            };
+        };
+        std::array<double, 3> u_prev = {0.2, -0.1, 0.15};
+        const auto f0 = force_at(0.0);
+        /* Solve D_tot * v0 = f0 - K * u0 for smooth slow-manifold initial velocity (3x3 exact) */
+        double rhs0[3] = {f0[0] - s2 * u_prev[0], f0[1] - s2 * u_prev[1], f0[2] - s2 * u_prev[2]};
+        double v0[3]{};
+        /* Inverse of [[1,0.9,0.9],[0.9,1,0.9],[0.9,0.9,1]] * s2: diag = 1.9/(0.1*2.8*s2), off = -0.9/(0.1*2.8*s2) */
+        const double inv_den = 1.0 / (0.28 * s2);
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                v0[i] += ((i == j ? 1.9 : -0.9) * inv_den) * rhs0[j];
+            }
+        }
+        std::array<double, 3> u_curr{};
+        for (int i = 0; i < 3; ++i) {
+            double drv = 0.0;
+            for (int j = 0; j < 3; ++j) drv += d_rem[i][j] * v0[j];
+            u_curr[i] = u_prev[i] + tz_inv[i] * (dt_s * v0[i] + 0.5 * dt_s * dt_s * (f0[i] - s2 * u_prev[i] - drv));
+        }
+        const int n_steps = static_cast<int>(std::llround(t_end / dt_s));
+        for (int step = 1; step < n_steps; ++step) {
+            const auto fn = force_at(static_cast<double>(step) * dt_s);
+            double diff[3] = {u_curr[0] - u_prev[0], u_curr[1] - u_prev[1], u_curr[2] - u_prev[2]};
+            double b_base[3]{}, du_pred[3]{};
+            for (int i = 0; i < 3; ++i) {
+                b_base[i] = (2.0 + dt_s * dt_s * k_imp[i]) * diff[i] + dt_s * dt_s * (fn[i] - s2 * u_curr[i]);
+            }
+            for (int i = 0; i < 3; ++i) {
+                double dr = 0.0;
+                for (int j = 0; j < 3; ++j) dr += d_rem[i][j] * diff[j];
+                du_pred[i] = tz_inv[i] * (b_base[i] - dt_s * dr);
+            }
+            std::array<double, 3> u_next{};
+            for (int i = 0; i < 3; ++i) {
+                double dr = 0.0;
+                for (int j = 0; j < 3; ++j) dr += d_rem[i][j] * du_pred[j];
+                u_next[i] = u_prev[i] + tz_inv[i] * (b_base[i] - 0.5 * dt_s * dr);
+            }
+            u_prev = u_curr;
+            u_curr = u_next;
+        }
+        return u_curr;
+    };
+    auto vec3_err = [](const std::array<double, 3> &a, const std::array<double, 3> &b) -> double {
+        const double d0 = a[0] - b[0], d1 = a[1] - b[1], d2 = a[2] - b[2];
+        return std::sqrt(d0 * d0 + d1 * d1 + d2 * d2);
+    };
+    const auto u_st_ref = run_stiff_forced_pc2(2.0e-6, 0.2);
+    const double e_st_c = vec3_err(run_stiff_forced_pc2(1.0e-3, 0.2), u_st_ref);
+    const double e_st_f = vec3_err(run_stiff_forced_pc2(5.0e-4, 0.2), u_st_ref);
+    const double kv_stiff_order_ratio = e_st_c / std::max(e_st_f, 1.0e-300);
+    const bool kv_stiff_stable = std::isfinite(eend_st) && (e0_st > 0.0) && (eend_st <= e0_st * (1.0 + 1.0e-9));
+    const uint64_t total_step_allocs = allocs_ll + allocs_kv + a1 + a2 + a3 + a4;
+
+    char buf[1024];
+    std::snprintf(
+        buf, sizeof(buf),
+        "{\"case\":\"imex_z_bilayer_5000\",\"steps\":5000,"
+        "\"lossless_stable\":%s,\"lossless_max_xi\":%.15g,"
+        "\"lossless_energy_ratio\":%.15g,"
+        "\"kv_aniso_stable\":%s,\"kv_aniso_max_xi\":%.15g,"
+        "\"kv_aniso_energy_ratio\":%.15g,"
+        "\"pc2_resolved_order_ratio\":%.15g,"
+        "\"kv_stiff_stable\":%s,\"kv_stiff_order_ratio\":%.15g,"
+        "\"step_device_allocation_count\":%llu}",
+        lossless_stable ? "true" : "false", lossless_max_xi,
+        (e0_ll > 0.0) ? (eend_ll / e0_ll) : 0.0,
+        kv_aniso_stable ? "true" : "false", kv_aniso_max_xi,
+        (e0_kv > 0.0) ? (eend_kv / e0_kv) : 0.0,
+        pc2_resolved_order_ratio,
+        kv_stiff_stable ? "true" : "false", kv_stiff_order_ratio,
+        static_cast<unsigned long long>(total_step_allocs));
+    out_json = buf;
+    return true;
+}
+
+static bool probe_checkpoint_roundtrip(std::string &out_json, std::string &err_out) {
+    const uint32_t nx = 4u, ny = 4u, nz = 4u;
+    const double dx = 10.0e-9, dy = 10.0e-9, dz = 10.0e-9;
+    const uint64_t n_cells = static_cast<uint64_t>(nx) * ny * nz;
+
+    auto create_coupled_ctx = [&](fullmag_fdm_backend *&handle_out) -> bool {
+        fullmag_fdm_plan_desc_v2 plan = make_minimal_probe_plan(
+            nx, ny, nz, dx, dy, dz, 8.0e5, 1.3e-11, 0.05, 3.0e-13,
+            FULLMAG_FDM_INTEGRATOR_DP45, 1);
+        std::vector<double> m0(3u * n_cells, 0.0);
+        const double inv_n = 1.0 / std::sqrt(0.8 * 0.8 + 0.5 * 0.5 + 0.3 * 0.3);
+        for (uint64_t c = 0; c < n_cells; ++c) {
+            m0[3u * c + 0u] = 0.8 * inv_n;
+            m0[3u * c + 1u] = 0.5 * inv_n;
+            m0[3u * c + 2u] = 0.3 * inv_n;
+        }
+        plan.base.initial_magnetization_xyz = m0.data();
+        plan.base.initial_magnetization_len = m0.size();
+        handle_out = fullmag_fdm_backend_create_time_policy_v2(&plan);
+        if (handle_out == nullptr) {
+            err_out = "checkpoint probe: backend_create_time_policy_v2 failed";
+            return false;
+        }
+        fullmag_fdm_elastic_material_v1 mat{};
+        mat.density_kg_m3 = 8000.0;
+        fill_cubic_upper21(240.0e9, 100.0e9, 70.0e9, mat.c_voigt_upper_pa);
+        mat.b_mel_sym_pa[0] = 1.2e7;
+        mat.b_mel_sym_pa[1] = 0.8e7;
+        std::vector<uint8_t> dmask(n_cells, 1u);
+        std::vector<uint8_t> mid(n_cells, 1u);
+        fullmag_fdm_mech_bc_desc_v1 bc{};
+        bc.face_id = 4u; /* z- */
+        bc.kind = FULLMAG_FDM_MECH_BC_CLAMPED;
+        fullmag_fdm_elastodynamics_desc_v1 edesc{};
+        edesc.abi_version = FULLMAG_FDM_ELASTODYNAMICS_ABI_V1;
+        edesc.struct_size = sizeof(edesc);
+        edesc.mode = FULLMAG_FDM_MECH_MODE_VERLET_SUBCYC;
+        edesc.layout = FULLMAG_FDM_MECH_LAYOUT_VIRIEUX_SPLIT_ANIS;
+        edesc.linear_solver = FULLMAG_FDM_LINEAR_SOLVER_AUTO;
+        edesc.mech_grid = plan.base.grid;
+        edesc.cfl_safety = 0.8;
+        edesc.adaptive_u_atol_m = 1.0e-14;
+        edesc.adaptive_u_rtol = 1.0e-6;
+        edesc.material_count = 1u;
+        edesc.materials = &mat;
+        edesc.domain_mask = dmask.data();
+        edesc.material_id = mid.data();
+        edesc.cell_count = n_cells;
+        edesc.boundary_conditions = &bc;
+        edesc.boundary_condition_count = 1u;
+        double mat_ms = 8.0e5;
+        uint8_t mat_fm = 1u;
+        fullmag_fdm_elastodynamics_ext_desc_v1 ext{};
+        ext.abi_version = FULLMAG_FDM_ELASTODYNAMICS_ABI_V1;
+        ext.struct_size = sizeof(ext);
+        ext.mat_ms = &mat_ms;
+        ext.mat_is_ferromagnet = &mat_fm;
+        if (fullmag_fdm_context_bind_elastodynamics_ext_v1(handle_out, &edesc, &ext) != FULLMAG_FDM_OK) {
+            err_out = "checkpoint probe: bind_elastodynamics failed";
+            fullmag_fdm_backend_destroy(handle_out);
+            handle_out = nullptr;
+            return false;
+        }
+        /* Register execution identity v3 so v4 checkpoint export/import is authorized */
+        fullmag_fdm_execution_receipt_v1 rcpt{};
+        rcpt.abi_version = FULLMAG_FDM_EXECUTION_RECEIPT_ABI_V1;
+        rcpt.struct_size = sizeof(rcpt);
+        fullmag_fdm_backend_execution_receipt_v1(handle_out, &rcpt);
+        fullmag_fdm_checkpoint_execution_identity_v3 id{};
+        id.abi_version = FULLMAG_FDM_CHECKPOINT_EXECUTION_IDENTITY_ABI_V3;
+        id.struct_size = sizeof(id);
+        id.requested_backend = FULLMAG_FDM_CHECKPOINT_BACKEND_FDM;
+        id.resolved_backend = FULLMAG_FDM_CHECKPOINT_BACKEND_FDM;
+        id.executed_backend = FULLMAG_FDM_CHECKPOINT_BACKEND_FDM;
+        id.requested_policy = FULLMAG_FDM_CHECKPOINT_POLICY_STRICT;
+        id.resolved_policy = FULLMAG_FDM_CHECKPOINT_POLICY_STRICT;
+        id.executed_policy = FULLMAG_FDM_CHECKPOINT_POLICY_STRICT;
+        id.requested_realization = FULLMAG_FDM_CHECKPOINT_REALIZATION_CUDA_FDM;
+        id.resolved_realization = FULLMAG_FDM_CHECKPOINT_REALIZATION_CUDA_FDM;
+        id.executed_realization = FULLMAG_FDM_CHECKPOINT_REALIZATION_CUDA_FDM;
+        id.requested_device = FULLMAG_FDM_CHECKPOINT_DEVICE_GPU;
+        id.resolved_device = FULLMAG_FDM_CHECKPOINT_DEVICE_GPU;
+        id.executed_device = FULLMAG_FDM_CHECKPOINT_DEVICE_GPU;
+        id.requested_precision = FULLMAG_FDM_PRECISION_DOUBLE;
+        id.resolved_precision = FULLMAG_FDM_PRECISION_DOUBLE;
+        id.executed_precision = FULLMAG_FDM_PRECISION_DOUBLE;
+        id.requested_integrator = FULLMAG_FDM_INTEGRATOR_DP45;
+        id.resolved_integrator = FULLMAG_FDM_INTEGRATOR_DP45;
+        id.executed_integrator = FULLMAG_FDM_INTEGRATOR_DP45;
+        id.device_ordinal = rcpt.device_ordinal;
+        if (fullmag_fdm_backend_set_checkpoint_execution_identity_v3(handle_out, &id) != FULLMAG_FDM_OK) {
+            err_out = "checkpoint probe: set_checkpoint_execution_identity_v3 failed";
+            fullmag_fdm_backend_destroy(handle_out);
+            handle_out = nullptr;
+            return false;
+        }
+        return true;
+    };
+
+    /* Reference run: 16 continuous adaptive DP45+Hermite+FSAL steps */
+    fullmag_fdm_backend *h_ref = nullptr;
+    if (!create_coupled_ctx(h_ref)) return false;
+    double dt_ref = 3.0e-13;
+    for (int s = 0; s < 16; ++s) {
+        fullmag_fdm_step_stats st{};
+        if (fullmag_fdm_backend_step(h_ref, dt_ref, &st) != FULLMAG_FDM_OK) {
+            err_out = "checkpoint probe: ref step_dp45 failed";
+            fullmag_fdm_backend_destroy(h_ref);
+            return false;
+        }
+        if (st.suggested_next_dt > 0.0) dt_ref = st.suggested_next_dt;
+    }
+
+    /* Split run: 8 steps -> export v4 checkpoint -> fresh ctx -> import v4 -> 8 more steps */
+    fullmag_fdm_backend *h_a = nullptr;
+    if (!create_coupled_ctx(h_a)) { fullmag_fdm_backend_destroy(h_ref); return false; }
+    double dt_split = 3.0e-13;
+    for (int s = 0; s < 8; ++s) {
+        fullmag_fdm_step_stats st{};
+        if (fullmag_fdm_backend_step(h_a, dt_split, &st) != FULLMAG_FDM_OK) {
+            err_out = "checkpoint probe: part1 step_dp45 failed";
+            fullmag_fdm_backend_destroy(h_a); fullmag_fdm_backend_destroy(h_ref);
+            return false;
+        }
+        if (st.suggested_next_dt > 0.0) dt_split = st.suggested_next_dt;
+    }
+    uint64_t ckpt_bytes = 0;
+    if (fullmag_fdm_backend_llg_checkpoint_query_size_v4(h_a, &ckpt_bytes) != FULLMAG_FDM_OK || ckpt_bytes == 0) {
+        err_out = "checkpoint probe: query_size_v4 failed";
+        fullmag_fdm_backend_destroy(h_a); fullmag_fdm_backend_destroy(h_ref);
+        return false;
+    }
+    std::vector<std::byte> blob(static_cast<size_t>(ckpt_bytes));
+    fullmag_fdm_llg_checkpoint_info_v4 info{};
+    if (fullmag_fdm_backend_llg_checkpoint_export_v4(h_a, blob.data(), ckpt_bytes, &info) != FULLMAG_FDM_OK) {
+        err_out = "checkpoint probe: export_v4 failed";
+        fullmag_fdm_backend_destroy(h_a); fullmag_fdm_backend_destroy(h_ref);
+        return false;
+    }
+    fullmag_fdm_backend_destroy(h_a);
+
+    fullmag_fdm_backend *h_b = nullptr;
+    if (!create_coupled_ctx(h_b)) { fullmag_fdm_backend_destroy(h_ref); return false; }
+    if (fullmag_fdm_backend_llg_checkpoint_import_v4(h_b, blob.data(), ckpt_bytes, &info) != FULLMAG_FDM_OK) {
+        auto *ctx_b = reinterpret_cast<Context *>(h_b);
+        err_out = "checkpoint probe: import_v4 failed: " + ctx_b->last_error;
+        fullmag_fdm_backend_destroy(h_b); fullmag_fdm_backend_destroy(h_ref);
+        return false;
+    }
+    for (int s = 0; s < 8; ++s) {
+        fullmag_fdm_step_stats st{};
+        if (fullmag_fdm_backend_step(h_b, dt_split, &st) != FULLMAG_FDM_OK) {
+            err_out = "checkpoint probe: part2 step_dp45 failed";
+            fullmag_fdm_backend_destroy(h_b); fullmag_fdm_backend_destroy(h_ref);
+            return false;
+        }
+        if (st.suggested_next_dt > 0.0) dt_split = st.suggested_next_dt;
+    }
+
+    /* Inspect residency & FSAL BEFORE observation D2H copies! */
+    fullmag_fdm_execution_receipt_v1 rcpt_ref{}, rcpt_b{};
+    rcpt_ref.abi_version = rcpt_b.abi_version = FULLMAG_FDM_EXECUTION_RECEIPT_ABI_V1;
+    rcpt_ref.struct_size = rcpt_b.struct_size = sizeof(rcpt_ref);
+    fullmag_fdm_backend_execution_receipt_v1(h_ref, &rcpt_ref);
+    fullmag_fdm_backend_execution_receipt_v1(h_b, &rcpt_b);
+
+    fullmag_fdm_gpu_workspace_telemetry_v1 ws_ref{}, ws_b{};
+    ws_ref.abi_version = ws_b.abi_version = FULLMAG_FDM_GPU_WORKSPACE_TELEMETRY_ABI_V1;
+    ws_ref.struct_size = ws_b.struct_size = sizeof(ws_ref);
+    fullmag_fdm_backend_get_gpu_workspace_telemetry_v1(h_ref, &ws_ref);
+    fullmag_fdm_backend_get_gpu_workspace_telemetry_v1(h_b, &ws_b);
+
+    fullmag_fdm_fsal_telemetry_v2 fsal_ref{}, fsal_b{};
+    fsal_ref.abi_version = fsal_b.abi_version = FULLMAG_FDM_FSAL_TELEMETRY_ABI_V2;
+    fsal_ref.struct_size = fsal_b.struct_size = sizeof(fsal_ref);
+    fullmag_fdm_backend_get_fsal_telemetry_v2(h_ref, &fsal_ref);
+    fullmag_fdm_backend_get_fsal_telemetry_v2(h_b, &fsal_b);
+
+    std::vector<double> m_ref(3u * n_cells), m_b(3u * n_cells);
+    std::vector<double> u_ref(3u * n_cells), u_b(3u * n_cells);
+    std::vector<double> v_ref(3u * n_cells), v_b(3u * n_cells);
+    fullmag_fdm_backend_copy_field_f64(h_ref, FULLMAG_FDM_OBSERVABLE_M, m_ref.data(), m_ref.size());
+    fullmag_fdm_backend_copy_field_f64(h_b, FULLMAG_FDM_OBSERVABLE_M, m_b.data(), m_b.size());
+    fullmag_fdm_backend_copy_mech_field_f64_v1(h_ref, FULLMAG_FDM_MECH_FIELD_U, u_ref.data(), u_ref.size());
+    fullmag_fdm_backend_copy_mech_field_f64_v1(h_b, FULLMAG_FDM_MECH_FIELD_U, u_b.data(), u_b.size());
+    fullmag_fdm_backend_copy_mech_field_f64_v1(h_ref, FULLMAG_FDM_MECH_FIELD_U_DOT, v_ref.data(), v_ref.size());
+    fullmag_fdm_backend_copy_mech_field_f64_v1(h_b, FULLMAG_FDM_MECH_FIELD_U_DOT, v_b.data(), v_b.size());
+
+    auto max_diff = [](const std::vector<double> &a, const std::vector<double> &b) -> double {
+        double md = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) md = std::max(md, std::fabs(a[i] - b[i]));
+        return md;
+    };
+    const double dm = max_diff(m_ref, m_b);
+    const double du = max_diff(u_ref, u_b);
+    const double dv = max_diff(v_ref, v_b);
+    const int fsal_reused = (fsal_ref.rhs_evaluations_saved >= 1u && fsal_b.rhs_evaluations_saved >= 1u) ? 1 : 0;
+    const uint64_t step_allocs = ws_ref.step_device_allocation_count + ws_b.step_device_allocation_count;
+    const uint64_t hot_d2h = rcpt_ref.hot_loop_full_vector_d2h_bytes + rcpt_b.hot_loop_full_vector_d2h_bytes;
+
+    fullmag_fdm_backend_destroy(h_b);
+    fullmag_fdm_backend_destroy(h_ref);
+
+    char buf[768];
+    std::snprintf(
+        buf, sizeof(buf),
+        "{\"case\":\"checkpoint_roundtrip\","
+        "\"checkpoint_bytes\":%llu,"
+        "\"fsal_reused\":%d,"
+        "\"fsal_saved_ref\":%llu,\"fsal_saved_resumed\":%llu,"
+        "\"step_device_allocation_count\":%llu,"
+        "\"hot_loop_full_vector_d2h_bytes\":%llu,"
+        "\"max_m_diff\":%.15g,\"max_u_diff\":%.15g,\"max_v_diff\":%.15g}",
+        static_cast<unsigned long long>(ckpt_bytes),
+        fsal_reused,
+        static_cast<unsigned long long>(fsal_ref.rhs_evaluations_saved),
+        static_cast<unsigned long long>(fsal_b.rhs_evaluations_saved),
+        static_cast<unsigned long long>(step_allocs),
+        static_cast<unsigned long long>(hot_d2h),
+        dm, du, dv);
+    out_json = buf;
+    return true;
+}
+
+} // namespace
+
+bool elasto_run_gpu_mechanics_probe(
+    const char *case_name,
+    std::string &out_json,
+    std::string &err_out)
+{
+    if (case_name == nullptr) {
+        err_out = "case_name must not be null";
+        return false;
+    }
+    const std::string c(case_name);
+    if (c == "imex_z_bilayer_5000") {
+        return probe_imex_z_bilayer_5000(out_json, err_out);
+    }
+    if (c == "checkpoint_roundtrip") {
+        return probe_checkpoint_roundtrip(out_json, err_out);
+    }
+    err_out = "unknown GPU mechanics probe case: " + c;
+    return false;
+}
+
+} // namespace elastodynamics
+} // namespace fdm
+} // namespace fullmag

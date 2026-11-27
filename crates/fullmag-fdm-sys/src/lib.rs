@@ -2599,6 +2599,183 @@ extern "C" {
     pub fn fullmag_fdm_cpu_hpc_backend_destroy_v1(handle: *mut fullmag_fdm_cpu_hpc_backend);
 }
 
+pub const FULLMAG_FDM_MECH_FIELD_U: u32 = 0;
+pub const FULLMAG_FDM_MECH_FIELD_U_DOT: u32 = 1;
+pub const FULLMAG_FDM_MECH_FIELD_EPS: u32 = 2;
+pub const FULLMAG_FDM_MECH_FIELD_SIGMA: u32 = 3;
+pub const FULLMAG_FDM_MECH_FIELD_EDEN_EL: u32 = 4;
+pub const FULLMAG_FDM_MECH_FIELD_EDEN_MEL: u32 = 5;
+pub const FULLMAG_FDM_MECH_FIELD_EDEN_KIN_EL: u32 = 6;
+pub const FULLMAG_FDM_MECH_FIELD_OMEGA_ROT: u32 = 7;
+pub const FULLMAG_FDM_MECH_FIELD_SIGMA_ROT: u32 = 8;
+pub const FULLMAG_FDM_MECH_FIELD_H_MEL: u32 = 9;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct fullmag_fdm_drive_face_entry_v1 {
+    pub axis: u8,
+    pub pad0: u8,
+    pub pad1: u16,
+    pub drive_idx: u32,
+    pub face_idx: u32,
+    pub pad2: u32,
+    pub re_force_n: f64,
+    pub im_force_n: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct fullmag_fdm_drive_ghost_entry_v1 {
+    pub drive_idx: u32,
+    pub ghost_idx: u32,
+    pub re_tp: f64,
+    pub im_tp: f64,
+    pub re_tq: f64,
+    pub im_tq: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct fullmag_fdm_drive_cell_entry_v1 {
+    pub drive_idx: u32,
+    pub cell_idx: u32,
+    pub peak_iso_stress_pa: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct fullmag_fdm_drive_meta_v1 {
+    pub kind: u32,
+    pub env_kind: u32,
+    pub interp_mode: u32,
+    pub extrap_mode: u32,
+    pub frequency_hz: f64,
+    pub phase_rad: f64,
+    pub t0_s: f64,
+    pub tau_rise_s: f64,
+    pub tau_cool_s: f64,
+    pub env_p0: f64,
+    pub env_p1: f64,
+    pub env_p2: f64,
+    pub env_p3: f64,
+    pub table_offset: u32,
+    pub table_count: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_elastodynamics_ext_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub mech_origin_m: [f64; 3],
+    pub mag_subgrid_offset: [u32; 3],
+    pub solver_override: u32,
+    pub dt_mech_s: f64,
+    pub periodic_override: [u8; 3],
+    pub has_periodic_override: u8,
+    pub plane_stress_2d: u8,
+    pub include_rotation: u8,
+    pub thermal_bath: u8,
+    pub pad0: u8,
+    pub temperature_k: f64,
+    pub thermal_seed: u64,
+    pub material_id_u16: *const u16,
+    pub theta_cell_override: *const f64,
+    pub mat_ms: *const f64,
+    pub mat_beta_k: *const f64,
+    pub mat_alpha_z: *const f64,
+    pub mat_alpha_kv_z: *const f64,
+    pub mat_delta_kc1_ms: *const f64,
+    pub mat_theta_c: *const f64,
+    pub mat_crystal_rot: *const f64,
+    pub mat_mel_law_kind: *const u8,
+    pub mat_b3: *const f64,
+    pub mat_b4: *const f64,
+    pub mat_iso_b: *const f64,
+    pub mat_include_rotation: *const u8,
+    pub mat_is_ferromagnet: *const u8,
+    pub mat_aniso_ref_stress_free: *const u8,
+    pub mat_thermal_bath: *const u8,
+    pub mat_ku1: *const f64,
+    pub mat_ku2: *const f64,
+    pub mat_u_axis: *const f64,
+    pub mat_kc1: *const f64,
+    pub mat_kc2: *const f64,
+    pub mat_kc3: *const f64,
+    pub mat_c1: *const f64,
+    pub mat_c2: *const f64,
+    pub mat_c3: *const f64,
+    pub mat_has_uniaxial: *const u8,
+    pub mat_has_cubic: *const u8,
+    pub bc_kind_override: *const u32,
+    pub bc_pml_width_m: *const f64,
+    pub bc_vec_values: *const f64,
+    pub bc_impedance_vals: *const f64,
+    pub bc_faces_mask: *const u8,
+    pub bc_owner_material_id: *const u32,
+    pub abl_face_x: *const f64,
+    pub abl_face_y: *const f64,
+    pub abl_face_z: *const f64,
+    pub static_cell_stress_voigt: *const f64,
+    pub static_face_force_x: *const f64,
+    pub static_face_force_y: *const f64,
+    pub static_face_force_z: *const f64,
+    pub push_entry_count: u32,
+    pub pull_layer_count: u32,
+    pub push_offsets: *const u32,
+    pub push_layer_idx: *const u32,
+    pub push_mag_cell: *const u32,
+    pub push_weights: *const f64,
+    pub pull_offsets: *const *const u32,
+    pub pull_mech_cell: *const *const u32,
+    pub pull_weights: *const *const f64,
+    pub pull_layer_cell_counts: *const u64,
+    pub drive_meta_count: u32,
+    pub drive_table_count: u32,
+    pub drive_face_count: u32,
+    pub drive_ghost_count: u32,
+    pub drive_cell_count: u32,
+    pub pad1: u32,
+    pub drive_meta: *const fullmag_fdm_drive_meta_v1,
+    pub drive_table_t: *const f64,
+    pub drive_table_v: *const f64,
+    pub drive_face_entries: *const fullmag_fdm_drive_face_entry_v1,
+    pub drive_ghost_entries: *const fullmag_fdm_drive_ghost_entry_v1,
+    pub drive_cell_entries: *const fullmag_fdm_drive_cell_entry_v1,
+}
+
+extern "C" {
+    pub fn fullmag_fdm_context_bind_elastodynamics_ext_v1(
+        handle: *mut fullmag_fdm_backend,
+        desc: *const fullmag_fdm_elastodynamics_desc_v1,
+        ext: *const fullmag_fdm_elastodynamics_ext_desc_v1,
+    ) -> i32;
+    pub fn fullmag_fdm_backend_get_mech_scalars_v1(
+        handle: *const fullmag_fdm_backend,
+        out_e_el: *mut f64,
+        out_e_kin_el: *mut f64,
+        out_e_mel: *mut f64,
+        out_residual_norm: *mut f64,
+        out_max_disp_m: *mut f64,
+        out_max_strain: *mut f64,
+    ) -> i32;
+    pub fn fullmag_fdm_backend_copy_mech_field_f64_v1(
+        handle: *const fullmag_fdm_backend,
+        field_id: u32,
+        out_host: *mut f64,
+        out_len: u64,
+    ) -> i32;
+    pub fn fullmag_fdm_backend_solve_mech_quasistatic_v1(
+        handle: *mut fullmag_fdm_backend,
+        time_s: f64,
+    ) -> i32;
+    pub fn fullmag_fdm_gpu_mechanics_probe_v1(
+        case_name: *const c_char,
+        out_json: *mut c_char,
+        out_cap: u64,
+    ) -> i32;
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;

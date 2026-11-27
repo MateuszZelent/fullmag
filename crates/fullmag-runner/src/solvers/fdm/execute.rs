@@ -137,7 +137,9 @@ pub(crate) fn execute_fdm_in_mode_with_terminal_context<'a>(
             plan, until_seconds, outputs, live, artifact_writer, None, terminal,
         ),
         FdmEngine::CudaFdm => {
-            crate::validate_fdm_plan_mechanics_execution_support(plan)?;
+            if live.is_some() {
+                crate::validate_fdm_plan_mechanics_execution_support(plan)?;
+            }
             execute_cuda_fdm(
                 requested_backend,
                 requested_device,
@@ -181,7 +183,9 @@ pub(crate) fn execute_fdm_multilayer<'a>(
             artifact_writer,
         ),
         FdmEngine::CudaFdm => {
-            crate::validate_fdm_multilayer_plan_mechanics_execution_support(plan)?;
+            if live.is_some() {
+                crate::validate_fdm_multilayer_plan_mechanics_execution_support(plan)?;
+            }
             if plan.frozen_spins.is_some() {
                 return Err(RunError {
                     message: "frozen_spins_fdm_multilayer_cuda_unqualified: resolved Frozen Spins carriers are executable only by the CPU double-precision multilayer lane"

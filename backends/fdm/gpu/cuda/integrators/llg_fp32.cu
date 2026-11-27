@@ -6,6 +6,7 @@
  */
 
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "fsal_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -441,6 +442,11 @@ double reduce_current_rhs_norm_fp32(Context &ctx) {
     return reduce_max_norm_fp32(ctx, ctx.k1.x, ctx.k1.y, ctx.k1.z, ctx.cell_count);
 }
 
+__global__ void heun_elasto_scale_buf_fp32_kernel(double * __restrict__ buf, uint64_t len, double scale) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < len) buf[i] *= scale;
+}
+
 void launch_heun_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stats) {
     int n = static_cast<int>(ctx.cell_count);
     int grid = (n + BLOCK_SIZE - 1) / BLOCK_SIZE;
@@ -455,6 +461,21 @@ void launch_heun_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     cudaMemcpy(ctx.tmp.x, ctx.m.x, bytes, cudaMemcpyDeviceToDevice);
     cudaMemcpy(ctx.tmp.y, ctx.m.y, bytes, cudaMemcpyDeviceToDevice);
     cudaMemcpy(ctx.tmp.z, ctx.m.z, bytes, cudaMemcpyDeviceToDevice);
+
+    if (ctx.elasto_ws != nullptr) {
+        auto *ws = ctx.elasto_ws;
+        if (!elastodynamics::elasto_snapshot_state_to_pre_step(ctx, nullptr)) return;
+        if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time, false, nullptr)) return;
+        } else {
+            if (!elastodynamics::elasto_sync_fp32_from_fp64(ctx, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.tmp, ws->d_hermite_m0, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time, true, nullptr)) {
+                return;
+            }
+        }
+    }
 
     // Step 1: field contributions at m
     if (ctx.enable_exchange) {
@@ -503,6 +524,21 @@ void launch_heun_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     }
     if (abort_step_from_tmp(ctx, false)) return;
 
+    if (ctx.elasto_ws != nullptr) {
+        auto *ws = ctx.elasto_ws;
+        if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, nullptr)) return;
+        } else {
+            if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_stage_b, nullptr) ||
+                !elastodynamics::elasto_advance_stage_subcycled(
+                    ctx, step_start_time, dt, ws->d_hermite_m0, ws->d_cell_m_stage_b, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, nullptr)) {
+                return;
+            }
+        }
+    }
+
     // Step 4: field contributions at predicted m
     if (ctx.enable_exchange) {
         launch_exchange_field_fp32(ctx);
@@ -548,6 +584,33 @@ void launch_heun_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     }
     if (abort_step_from_tmp(ctx, false)) return;
 
+    if (ctx.elasto_ws != nullptr) {
+        auto *ws = ctx.elasto_ws;
+        if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, nullptr)) return;
+        } else {
+            const uint32_t m3_blocks = static_cast<uint32_t>((3u * ws->n_cells + 255u) / 256u);
+            if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k1, ws->d_hermite_h_dm0, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_hermite_m1, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.h_ex, ws->d_hermite_h_dm1, nullptr)) {
+                return;
+            }
+            heun_elasto_scale_buf_fp32_kernel<<<m3_blocks, 256u>>>(ws->d_hermite_h_dm0, 3u * ws->n_cells, dt);
+            heun_elasto_scale_buf_fp32_kernel<<<m3_blocks, 256u>>>(ws->d_hermite_h_dm1, 3u * ws->n_cells, dt);
+            constexpr double c_heun[2] = {0.0, 1.0};
+            double eta_u = 0.0;
+            if (!elastodynamics::elasto_advance_hermite_corrector_on_stages(
+                    ctx, step_start_time, dt, c_heun, 2u,
+                    ws->d_hermite_m0, ws->d_hermite_h_dm0,
+                    ws->d_hermite_m1, ws->d_hermite_h_dm1,
+                    1.0e-15, 1.0e-5, eta_u, nullptr) ||
+                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
+                !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, nullptr)) {
+                return;
+            }
+        }
+    }
+
     const uint64_t accepted_step = ctx.step_count + 1;
     const bool fill_control_stats =
         fullmag_fdm_should_fill_control_stats_for_step(ctx, accepted_step);
@@ -585,7 +648,12 @@ void launch_heun_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     double e_cubic = reduce_cubic_anisotropy_energy_fp32(ctx);
     double e_dmi = reduce_dmi_energy_fp32(ctx);
     double e_mel = reduce_magnetoelastic_energy_fp32(ctx);
-    double e_total = e_ex + e_demag + e_ext + e_aniso + e_cubic + e_dmi + e_mel;
+    double e_el = 0.0, e_kin_el = 0.0;
+    if (ctx.elasto_ws != nullptr) {
+        double res = 0.0, max_u = 0.0, max_eps = 0.0;
+        elastodynamics::elasto_get_scalars(ctx, e_el, e_kin_el, e_mel, res, max_u, max_eps);
+    }
+    double e_total = e_ex + e_demag + e_ext + e_aniso + e_cubic + e_dmi + e_mel + e_el + e_kin_el;
 
     double max_h_eff = reduce_max_norm_fp32(ctx, ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count);
     double max_h_demag =

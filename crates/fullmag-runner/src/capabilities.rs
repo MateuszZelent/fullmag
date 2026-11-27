@@ -828,8 +828,8 @@ pub(crate) fn capabilities_for_fdm_engine(
         },
         FdmEngine::CudaFdm => BackendCapabilities {
             supports_frequency_response: DEFERRED_STUDY_CAPABILITY,
-            supports_coupled_magnetoelastic_quasistatic: DEFERRED_STUDY_CAPABILITY,
-            supports_coupled_magnetoelastic_elastodynamic: DEFERRED_STUDY_CAPABILITY,
+            supports_coupled_magnetoelastic_quasistatic: true,
+            supports_coupled_magnetoelastic_elastodynamic: true,
             supports_frequency_domain_elastodynamics: DEFERRED_STUDY_CAPABILITY,
             supports_coupled_eigenmodes: DEFERRED_STUDY_CAPABILITY,
             engine_id: RuntimeEngineId::FdmCuda,
@@ -865,14 +865,24 @@ pub(crate) fn capabilities_for_fdm_engine(
                 QuantityId::HExt,
                 QuantityId::HAni,
                 QuantityId::HDmiRotated,
+                QuantityId::HMel,
                 QuantityId::HEff,
                 QuantityId::HOe,
+                QuantityId::U,
+                QuantityId::UDot,
+                QuantityId::Eps,
+                QuantityId::Sigma,
                 QuantityId::EdenEx,
                 QuantityId::EdenDemag,
                 QuantityId::EdenExt,
                 QuantityId::EdenAni,
                 QuantityId::EdenDmi,
                 QuantityId::EdenRotatedDmi,
+                QuantityId::EdenEl,
+                QuantityId::EdenMel,
+                QuantityId::EdenKinEl,
+                QuantityId::OmegaRot,
+                QuantityId::SigmaRot,
                 QuantityId::EdenTotal,
             ]),
             scalar_outputs: vec![
@@ -880,6 +890,9 @@ pub(crate) fn capabilities_for_fdm_engine(
                 "E_demag".to_string(),
                 "E_ext".to_string(),
                 "E_rotated_dmi".to_string(),
+                "E_mel".to_string(),
+                "E_el".to_string(),
+                "E_kin_el".to_string(),
                 "E_total".to_string(),
             ],
             resolved_quantity_registry: None,
@@ -1615,16 +1628,19 @@ mod tests {
                 "{} must not advertise driven frequency response execution",
                 capability.engine_id.as_str()
             );
-            let expect_fdm_cpu_two_way = capability.engine_id == RuntimeEngineId::FdmCpuReference;
+            let expect_fdm_two_way = matches!(
+                capability.engine_id,
+                RuntimeEngineId::FdmCpuReference | RuntimeEngineId::FdmCuda
+            );
             assert_eq!(
                 capability.supports_coupled_magnetoelastic_quasistatic,
-                expect_fdm_cpu_two_way,
+                expect_fdm_two_way,
                 "{} unexpected quasistatic two-way magnetoelasticity flag",
                 capability.engine_id.as_str()
             );
             assert_eq!(
                 capability.supports_coupled_magnetoelastic_elastodynamic,
-                expect_fdm_cpu_two_way,
+                expect_fdm_two_way,
                 "{} unexpected elastodynamic magnetoelasticity flag",
                 capability.engine_id.as_str()
             );

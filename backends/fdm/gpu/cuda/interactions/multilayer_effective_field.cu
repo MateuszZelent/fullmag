@@ -8,6 +8,7 @@
  */
 
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 
 #include <cuda_runtime.h>
 #include <limits>
@@ -39,6 +40,9 @@ __global__ void multilayer_effective_field_kernel(
     const Scalar *__restrict__ h_ani_x,
     const Scalar *__restrict__ h_ani_y,
     const Scalar *__restrict__ h_ani_z,
+    const Scalar *__restrict__ h_mel_x,
+    const Scalar *__restrict__ h_mel_y,
+    const Scalar *__restrict__ h_mel_z,
     const uint8_t *__restrict__ active_mask,
     Scalar *__restrict__ h_eff_x,
     Scalar *__restrict__ h_eff_y,
@@ -63,17 +67,20 @@ __global__ void multilayer_effective_field_kernel(
                 static_cast<double>(h_demag_x[idx]) +
                 static_cast<double>(h_dmi_x[idx]) +
                 (h_rotated_dmi_x != nullptr ? static_cast<double>(h_rotated_dmi_x[idx]) : 0.0) +
-                static_cast<double>(h_ani_x[idx]);
+                static_cast<double>(h_ani_x[idx]) +
+                (h_mel_x != nullptr ? static_cast<double>(h_mel_x[idx]) : 0.0);
     double hy = static_cast<double>(h_ex_y[idx]) +
                 static_cast<double>(h_demag_y[idx]) +
                 static_cast<double>(h_dmi_y[idx]) +
                 (h_rotated_dmi_y != nullptr ? static_cast<double>(h_rotated_dmi_y[idx]) : 0.0) +
-                static_cast<double>(h_ani_y[idx]);
+                static_cast<double>(h_ani_y[idx]) +
+                (h_mel_y != nullptr ? static_cast<double>(h_mel_y[idx]) : 0.0);
     double hz = static_cast<double>(h_ex_z[idx]) +
                 static_cast<double>(h_demag_z[idx]) +
                 static_cast<double>(h_dmi_z[idx]) +
                 (h_rotated_dmi_z != nullptr ? static_cast<double>(h_rotated_dmi_z[idx]) : 0.0) +
-                static_cast<double>(h_ani_z[idx]);
+                static_cast<double>(h_ani_z[idx]) +
+                (h_mel_z != nullptr ? static_cast<double>(h_mel_z[idx]) : 0.0);
 
     if (has_external_field) {
         hx += h_ext_x;
@@ -109,11 +116,36 @@ bool launch_multilayer_effective_field_impl(Context &ctx, const char *operation)
     }
 
     cudaStream_t stream = context_compute_stream(ctx);
-    for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
+    if (ctx.elasto_ws != nullptr) {
+        if (ctx.elasto_ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (!elastodynamics::elasto_solve_quasistatic(ctx, ctx.current_time, true, stream)) {
+                context_end_compute_stream_work(ctx, operation);
+                return false;
+            }
+        } else {
+            if (!elastodynamics::elasto_push_multilayer_m_to_mech(
+                    ctx, ctx.elasto_ws->d_cell_m_mech, stream) ||
+                !elastodynamics::elasto_compute_h_mel_and_energies(
+                    ctx, ctx.current_time, true, stream)) {
+                context_end_compute_stream_work(ctx, operation);
+                return false;
+            }
+        }
+    }
+    for (size_t li = 0; li < ctx.multilayer_layers.size(); ++li) {
+        DeviceMultilayerLayer &layer = ctx.multilayer_layers[li];
         int grid = 0;
         if (!layer_launch_grid(ctx, layer.cell_count, operation, grid)) {
             context_end_compute_stream_work(ctx, operation);
             return false;
+        }
+        const Scalar *h_mel_x = nullptr;
+        const Scalar *h_mel_y = nullptr;
+        const Scalar *h_mel_z = nullptr;
+        if (ctx.elasto_ws != nullptr && li < ctx.elasto_ws->d_layer_h_mel_x.size()) {
+            h_mel_x = static_cast<const Scalar *>(ctx.elasto_ws->d_layer_h_mel_x[li]);
+            h_mel_y = static_cast<const Scalar *>(ctx.elasto_ws->d_layer_h_mel_y[li]);
+            h_mel_z = static_cast<const Scalar *>(ctx.elasto_ws->d_layer_h_mel_z[li]);
         }
 
         multilayer_effective_field_kernel<Scalar><<<grid, BLOCK_SIZE, 0, stream>>>(
@@ -132,6 +164,9 @@ bool launch_multilayer_effective_field_impl(Context &ctx, const char *operation)
             static_cast<const Scalar *>(layer.h_ani.x),
             static_cast<const Scalar *>(layer.h_ani.y),
             static_cast<const Scalar *>(layer.h_ani.z),
+            h_mel_x,
+            h_mel_y,
+            h_mel_z,
             layer.active_mask,
             static_cast<Scalar *>(layer.tmp.x),
             static_cast<Scalar *>(layer.tmp.y),
@@ -152,6 +187,9 @@ bool launch_multilayer_effective_field_impl(Context &ctx, const char *operation)
     if (!context_end_compute_stream_work(ctx, operation)) return false;
     fullmag_fdm_note_operator_device_execution(
         ctx, FULLMAG_FDM_OPERATOR_MULTILAYER_INTERACTIONS);
+    if (ctx.elasto_ws != nullptr) {
+        fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_MAGNETOELASTIC);
+    }
     if (ctx.has_external_field) {
         fullmag_fdm_note_operator_device_execution(
             ctx, FULLMAG_FDM_OPERATOR_EXTERNAL_FIELD);

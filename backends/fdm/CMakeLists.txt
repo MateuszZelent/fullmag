@@ -63,6 +63,14 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/demag/multilayer_convolution.cu
         gpu/cuda/demag/newell_gpu_fp64.cu
         gpu/cuda/demag/newell_gpu_fp32.cu
+        gpu/cuda/elastodynamics/workspace.cu
+        gpu/cuda/elastodynamics/verlet_3p5d_fp64.cu
+        gpu/cuda/elastodynamics/verlet_3p5d_fp32.cu
+        gpu/cuda/elastodynamics/imex_z_thomas.cu
+        gpu/cuda/elastodynamics/implicit_hht_gpu.cu
+        gpu/cuda/elastodynamics/absorbers_drives_fdt.cu
+        gpu/cuda/elastodynamics/elastic_cudss_solver.cu
+        gpu/cuda/elastodynamics/geometric_mg_and_spectral_pcg.cu
     )
 else()
     list(APPEND FDM_SOURCES

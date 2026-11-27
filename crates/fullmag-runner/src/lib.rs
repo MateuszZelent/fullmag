@@ -2807,17 +2807,19 @@ pub fn validate_execution_plan_mechanics_support(
 /// Device- and workflow-aware P0.1 mechanics execution guard.
 ///
 /// Lifts the Task 5 fail-closed gate STRICTLY ONLY for non-hysteresis FDM CPU
-/// double-precision single-grid (`FdmPlanIR`) and multilayer (`FdmMultilayerPlanIR`)
-/// plans executed by `FdmCpuElastodynamicsEngine`. All FDM GPU, FEM CPU/GPU,
-/// coupled spectral (`Eigenmodes`/`FrequencyResponse`), hysteresis, and
-/// interactive streaming paths remain strictly fail-closed.
+/// (double precision, `FdmCpuElastodynamicsEngine`) and FDM GPU (`fdm_gpu_cuda`,
+/// double or single precision) single-grid (`FdmPlanIR`) and multilayer
+/// (`FdmMultilayerPlanIR`) plans. All FEM CPU/GPU, coupled spectral
+/// (`Eigenmodes`/`FrequencyResponse`), hysteresis, and interactive/live-preview
+/// streaming paths remain strictly fail-closed.
 pub fn validate_execution_plan_mechanics_support_for_device(
     problem: &ProblemIR,
     plan: &fullmag_ir::ExecutionPlanIR,
 ) -> Result<(), RunError> {
     let requested_device =
         crate::solver_runtime::selection::requested_registry_device_for_fdm(problem);
-    let cpu_allowed = matches!(requested_device.as_str(), "cpu" | "auto");
+    let cpu_requested = requested_device == "cpu";
+    let gpu_or_auto = matches!(requested_device.as_str(), "gpu" | "auto");
     let is_hysteresis = matches!(problem.study, fullmag_ir::StudyIR::Hysteresis { .. });
     match &plan.backend_plan {
         BackendPlanIR::Fdm(fdm) => {
@@ -2826,10 +2828,18 @@ pub fn validate_execution_plan_mechanics_support_for_device(
                 .as_ref()
                 .is_some_and(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
             {
-                if !cpu_allowed
-                    || is_hysteresis
-                    || fdm.precision != fullmag_ir::ExecutionPrecision::Double
-                {
+                let precision_ok = if cpu_requested {
+                    fdm.precision == fullmag_ir::ExecutionPrecision::Double
+                } else if gpu_or_auto {
+                    matches!(
+                        fdm.precision,
+                        fullmag_ir::ExecutionPrecision::Double
+                            | fullmag_ir::ExecutionPrecision::Single
+                    )
+                } else {
+                    false
+                };
+                if is_hysteresis || !precision_ok {
                     return Err(fdm_bidirectional_mechanics_pending_error());
                 }
             }
@@ -2841,16 +2851,62 @@ pub fn validate_execution_plan_mechanics_support_for_device(
                 .as_ref()
                 .is_some_and(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
             {
-                if !cpu_allowed
-                    || is_hysteresis
-                    || ml.precision != fullmag_ir::ExecutionPrecision::Double
-                {
+                let precision_ok = if cpu_requested {
+                    ml.precision == fullmag_ir::ExecutionPrecision::Double
+                } else if gpu_or_auto {
+                    matches!(
+                        ml.precision,
+                        fullmag_ir::ExecutionPrecision::Double
+                            | fullmag_ir::ExecutionPrecision::Single
+                    )
+                } else {
+                    false
+                };
+                if is_hysteresis || !precision_ok {
                     return Err(fdm_bidirectional_mechanics_pending_error());
                 }
             }
             Ok(())
         }
         _ => validate_execution_plan_mechanics_support(plan),
+    }
+}
+
+/// Run a kernel-level CUDA GPU mechanics verification probe directly against `fdm_gpu_cuda`.
+pub fn run_fdm_gpu_mechanics_probe(case: &str) -> Result<String, RunError> {
+    #[cfg(feature = "cuda")]
+    {
+        let c_case = std::ffi::CString::new(case).map_err(|_| RunError {
+            message: "GPU mechanics probe case name contains interior NUL byte".to_string(),
+        })?;
+        let mut buf = vec![0u8; 65536];
+        let rc = unsafe {
+            fullmag_fdm_sys::fullmag_fdm_gpu_mechanics_probe_v1(
+                c_case.as_ptr(),
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len() as u64,
+            )
+        };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if rc != fullmag_fdm_sys::FULLMAG_FDM_OK {
+            return Err(RunError {
+                message: if text.is_empty() {
+                    format!("fullmag_fdm_gpu_mechanics_probe_v1 failed (rc={rc})")
+                } else {
+                    text
+                },
+            });
+        }
+        Ok(text)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = case;
+        Err(RunError {
+            message: "fullmag-runner built without cuda feature; GPU mechanics probe unavailable"
+                .to_string(),
+        })
     }
 }
 
