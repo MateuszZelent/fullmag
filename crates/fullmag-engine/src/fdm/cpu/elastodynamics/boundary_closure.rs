@@ -6,7 +6,7 @@
 use crate::EngineError;
 
 use super::staggered_grid::{
-    eval_melcher_rotational_o2, solve_3x3, CellMagneticAnisotropy, EdgeClosureKind, EdgeFamily,
+    solve_3x3, CellMagneticAnisotropy, EdgeClosureKind, EdgeFamily, MechanicalMagneticSource,
     StaggeredVirieuxGrid,
 };
 
@@ -193,8 +193,13 @@ pub struct GhostClosureConfig {
     pub variant_a_omega: f64,
     /// When true, drops constant eigenstresses (`sigma_mel_sym` and `sigma_rot(omega=0)`)
     /// so the ghost closure applies ONLY the exact symmetric linear Schur operator
-    /// `(K_FDM + K_rot(m))` for homogeneous linear matvecs (`HHT-alpha`, `PCG`, `K_sym`).
+    /// `(K_FDM + K_rot(m) + linear_viscous_ratio * C_KV)` for homogeneous linear matvecs.
     pub linear_homogeneous_only: bool,
+    /// Ratio `c_v / c_k` used when `linear_homogeneous_only` is true (`ImplicitHht` Jacobian).
+    pub linear_viscous_ratio: f64,
+    /// When true, solves the pure homogeneous Kelvin–Voigt viscous free-surface closure
+    /// (`C = 0, edot = e(u_in, gamma)`, zero loads) used by `IMEX-z HEVI` `eval_pure_viscous_force`.
+    pub viscous_only: bool,
 }
 
 impl Default for GhostClosureConfig {
@@ -206,6 +211,8 @@ impl Default for GhostClosureConfig {
             variant_b_max_iters: 256,
             variant_a_omega: 0.85,
             linear_homogeneous_only: false,
+            linear_viscous_ratio: 0.0,
+            viscous_only: false,
         }
     }
 }
@@ -252,6 +259,38 @@ pub fn solve_boundary_ghost_closure(
     config: GhostClosureConfig,
     ghost_eps_out: &mut Vec<f64>,
 ) -> Result<GhostClosureDiagnostics, EngineError> {
+    solve_boundary_ghost_closure_with_source(
+        grid,
+        ux,
+        uy,
+        uz,
+        MechanicalMagneticSource::from_option(m_mech, ani_mech),
+        cell_drive_stress,
+        dyn_tractions,
+        visc_step,
+        include_static_loads,
+        homogeneous_dirichlet,
+        config,
+        ghost_eps_out,
+    )
+}
+
+/// Unified boundary ghost closure accepting either SingleGrid or exact Multilayer magnetic sources.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_boundary_ghost_closure_with_source(
+    grid: &StaggeredVirieuxGrid,
+    ux: &[f64],
+    uy: &[f64],
+    uz: &[f64],
+    mag_src: MechanicalMagneticSource<'_>,
+    cell_drive_stress: Option<&[[f64; 6]]>,
+    dyn_tractions: Option<&DynamicGhostTractions>,
+    visc_step: Option<&ViscoelasticGhostStep<'_>>,
+    include_static_loads: bool,
+    homogeneous_dirichlet: bool,
+    config: GhostClosureConfig,
+    ghost_eps_out: &mut Vec<f64>,
+) -> Result<GhostClosureDiagnostics, EngineError> {
     let n_ghosts = grid.ghost_edges.len();
     ghost_eps_out.resize(n_ghosts, 0.0);
     if n_ghosts == 0 {
@@ -259,7 +298,13 @@ pub fn solve_boundary_ghost_closure(
     }
 
     let n_cells = grid.cell_count();
-    let use_visc = visc_step.is_some() && grid.has_any_viscosity;
+    let use_visc = !config.viscous_only
+        && !config.linear_homogeneous_only
+        && visc_step.is_some_and(|vs| vs.dt > 0.0)
+        && grid.has_any_viscosity;
+    let use_linear_visc = config.linear_homogeneous_only
+        && config.linear_viscous_ratio > 0.0
+        && grid.has_any_viscosity;
     let (bdf_alpha_over_dt, bdf_use_2) = match visc_step {
         Some(vs) if use_visc && vs.dt > 0.0 => {
             let b2 = vs.history.can_use_bdf2(vs.dt);
@@ -269,21 +314,68 @@ pub fn solve_boundary_ghost_closure(
         _ => (0.0, false),
     };
 
+    // Helper: tangential Lysmer–Kuhlemeyer absorbing shear traction t_p = -(Z_p/A_q) * v_p
+    // and t_q = -(Z_q/A_p) * v_q when velocity is available.
+    let lk_tangential_tractions = |e: &super::staggered_grid::EdgeInfo| -> (f64, f64) {
+        let Some(vs) = visc_step else {
+            return (0.0, 0.0);
+        };
+        if !include_static_loads || config.linear_homogeneous_only || config.viscous_only {
+            return (0.0, 0.0);
+        }
+        let (p, q) = e.family.axes();
+        let face_vel = |axis: usize, idx: usize| -> f64 {
+            match axis {
+                0 => vs.vx[idx],
+                1 => vs.vy[idx],
+                _ => vs.vz[idx],
+            }
+        };
+        let mut tp_lk = 0.0;
+        if e.impedance_p > 0.0 && e.volume > 0.0 {
+            let fp_in = if e.fp_minus != usize::MAX {
+                e.fp_minus
+            } else {
+                e.fp_plus
+            };
+            if fp_in != usize::MAX {
+                let area_q = 2.0 * e.volume / grid.cell_m[q];
+                tp_lk = -(e.impedance_p / area_q) * face_vel(p, fp_in);
+            }
+        }
+        let mut tq_lk = 0.0;
+        if e.impedance_q > 0.0 && e.volume > 0.0 {
+            let fq_in = if e.fq_minus != usize::MAX {
+                e.fq_minus
+            } else {
+                e.fq_plus
+            };
+            if fq_in != usize::MAX {
+                let area_p = 2.0 * e.volume / grid.cell_m[p];
+                tq_lk = -(e.impedance_q / area_p) * face_vel(q, fq_in);
+            }
+        }
+        (tp_lk, tq_lk)
+    };
+
     // Precompute cell-center symmetric mel stresses (independent of u and gamma!).
     let mut cell_mel_sym = vec![[0.0_f64; 6]; n_cells];
     let mut has_rot_on_ghost = false;
-    if let (Some(m_arr), Some(ani_arr)) = (m_mech, ani_mech) {
+    if !config.viscous_only && mag_src.is_some() {
         for c in 0..n_cells {
             if let Some(mat) = grid.cell_material(c) {
-                if mat.is_ferromagnet && ani_arr[c].ms > 0.0 {
+                if mat.is_ferromagnet {
                     if !config.linear_homogeneous_only {
-                        cell_mel_sym[c] = mat.symmetric_mel_stress_lab(m_arr[c]);
+                        cell_mel_sym[c] = mag_src.cell_symmetric_mel_stress(grid, c);
                     }
-                    if mat.include_lattice_rotation
-                        && grid.include_lattice_rotation
-                        && (ani_arr[c].ku1 != 0.0 || ani_arr[c].kc1 != 0.0)
-                    {
-                        has_rot_on_ghost = true;
+                    if mat.include_lattice_rotation && grid.include_lattice_rotation {
+                        let (_, s0) = mag_src.cell_melcher_rotational(grid, c, [0.0; 3]);
+                        let k0 = mag_src.cell_melcher_stiffness_3x3(grid, c);
+                        let has_s0 = s0[0] != 0.0 || s0[1] != 0.0 || s0[2] != 0.0;
+                        let has_k0 = k0.iter().any(|r| r.iter().any(|&v| v != 0.0));
+                        if has_s0 || has_k0 {
+                            has_rot_on_ghost = true;
+                        }
                     }
                 }
             }
@@ -317,6 +409,17 @@ pub fn solve_boundary_ghost_closure(
 
     // Fast exact decoupled path: zero anisotropy and zero boundary rotation.
     if !is_coupled {
+        if config.viscous_only || (config.linear_homogeneous_only && !has_rot_on_ghost) {
+            ghost_eps_out.fill(0.0);
+            return Ok(GhostClosureDiagnostics {
+                variant_used: GhostClosureVariant::ExactUncoupled,
+                variant_a_triggered_fallback: false,
+                iterations: 0,
+                residual_norm: 0.0,
+                rhs_norm: 0.0,
+                rel_residual: 0.0,
+            });
+        }
         let is_ps2d = grid.layout == fullmag_ir::FdmMechanicalLayoutIR::PlaneStress2D;
         for g_idx in 0..n_ghosts {
             let (fam_i, ei) = grid.ghost_edges[g_idx];
@@ -337,9 +440,12 @@ pub fn solve_boundary_ghost_closure(
                         if let Some(ps) = &mat.plane_stress {
                             let p_mel = cell_mel_sym[c];
                             let pb = [
-                                p_mel[2] + cell_drive_stress.map_or(0.0, |d| d[c][2]),
-                                p_mel[3] + cell_drive_stress.map_or(0.0, |d| d[c][3]),
-                                p_mel[4] + cell_drive_stress.map_or(0.0, |d| d[c][4]),
+                                p_mel[2] + cell_drive_stress.map_or(0.0, |d| d[c][2])
+                                    - if include_static_loads { grid.prescribed_stress_load[2] } else { 0.0 },
+                                p_mel[3] + cell_drive_stress.map_or(0.0, |d| d[c][3])
+                                    - if include_static_loads { grid.prescribed_stress_load[3] } else { 0.0 },
+                                p_mel[4] + cell_drive_stress.map_or(0.0, |d| d[c][4])
+                                    - if include_static_loads { grid.prescribed_stress_load[4] } else { 0.0 },
                             ];
                             let mut corr = 0.0;
                             for j in 0..3 {
@@ -354,10 +460,11 @@ pub fn solve_boundary_ghost_closure(
             }
             sig_mel_in *= inv_n;
 
+            let (tp_lk, tq_lk) = lk_tangential_tractions(e);
             let dt_p = dyn_tractions.map_or(0.0, |d| d.t_p_on_q.get(g_idx).copied().unwrap_or(0.0));
             let dt_q = dyn_tractions.map_or(0.0, |d| d.t_q_on_p.get(g_idx).copied().unwrap_or(0.0));
-            let t_p = if include_static_loads { e.static_t_p_on_q } else { 0.0 } + dt_p;
-            let t_q = if include_static_loads { e.static_t_q_on_p } else { 0.0 } + dt_q;
+            let t_p = if include_static_loads { e.static_t_p_on_q } else { 0.0 } + dt_p + tp_lk;
+            let t_q = if include_static_loads { e.static_t_q_on_p } else { 0.0 } + dt_q + tq_lk;
             let t_target = match e.kind {
                 EdgeClosureKind::GhostQ => (e.sign_q as f64) * t_p,
                 EdgeClosureKind::GhostP => (e.sign_p as f64) * t_q,
@@ -429,42 +536,69 @@ pub fn solve_boundary_ghost_closure(
         );
 
         // Evaluate Melcher rotational stress sigma_[ab](m, omega(u, gamma))
-        if has_rot_on_ghost {
-            if let (Some(m_arr), Some(ani_arr)) = (m_mech, ani_mech) {
-                for c in 0..n_cells {
-                    if let Some(mat) = grid.cell_material(c) {
-                        if mat.is_ferromagnet
-                            && mat.include_lattice_rotation
-                            && grid.include_lattice_rotation
-                            && ani_arr[c].ms > 0.0
-                        {
-                            let (_, s_rot, _) = eval_melcher_rotational_o2(m_arr[c], cell_o_buf[c], &ani_arr[c]);
-                            if include_rhs && !config.linear_homogeneous_only {
-                                cell_rot_buf[c] = s_rot;
-                            } else {
-                                // Pure linear operator K_gg * gamma: subtract constant sigma_rot(omega=0)!
-                                let (_, s_rot0, _) = eval_melcher_rotational_o2(m_arr[c], [0.0; 3], &ani_arr[c]);
-                                cell_rot_buf[c] = [
-                                    s_rot[0] - s_rot0[0],
-                                    s_rot[1] - s_rot0[1],
-                                    s_rot[2] - s_rot0[2],
-                                ];
-                            }
-                            continue;
+        if has_rot_on_ghost && mag_src.is_some() {
+            for c in 0..n_cells {
+                if let Some(mat) = grid.cell_material(c) {
+                    if mat.is_ferromagnet && mat.include_lattice_rotation && grid.include_lattice_rotation {
+                        let (_, s_rot) = mag_src.cell_melcher_rotational(grid, c, cell_o_buf[c]);
+                        if include_rhs && !config.linear_homogeneous_only {
+                            cell_rot_buf[c] = s_rot;
+                        } else {
+                            // Pure linear operator K_gg * gamma: subtract constant sigma_rot(omega=0)!
+                            let (_, s_rot0) = mag_src.cell_melcher_rotational(grid, c, [0.0; 3]);
+                            cell_rot_buf[c] = [
+                                s_rot[0] - s_rot0[0],
+                                s_rot[1] - s_rot0[1],
+                                s_rot[2] - s_rot0[2],
+                            ];
                         }
+                        continue;
                     }
-                    cell_rot_buf[c] = [0.0; 3];
                 }
+                cell_rot_buf[c] = [0.0; 3];
             }
         } else {
             cell_rot_buf.fill([0.0; 3]);
         }
 
-        // BDF2 viscous strain-rate on ghost edges:
-        // d(eps)/dt = alpha_bdf/dt * eps^{n+1} - hist/dt (when include_rhs) or alpha_bdf/dt * gamma (linear op)
+        // BDF2 / linear-viscous / viscous-only strain-rate on ghost edges:
         let mut cell_edot_work: Option<Vec<[f64; 6]>> = None;
         let mut edge_edot_work: Option<[Vec<f64>; 3]> = None;
-        if let Some(vs) = visc_step.filter(|vs| use_visc && vs.dt > 0.0) {
+        let zero_cell_e_visc: Option<Vec<[f64; 6]>> = if config.viscous_only {
+            Some(vec![[0.0; 6]; n_cells])
+        } else {
+            None
+        };
+        let zero_edge_e_visc: Option<[Vec<f64>; 3]> = if config.viscous_only {
+            Some([
+                vec![0.0; grid.edges[0].len()],
+                vec![0.0; grid.edges[1].len()],
+                vec![0.0; grid.edges[2].len()],
+            ])
+        } else {
+            None
+        };
+
+        if config.viscous_only {
+            cell_edot_work = Some(cell_e_buf.clone());
+            edge_edot_work = Some(edge_eps_buf.clone());
+        } else if use_linear_visc {
+            let rv = config.linear_viscous_ratio;
+            let mut c_ed = cell_e_buf.clone();
+            for v in &mut c_ed {
+                for a in 0..6 {
+                    v[a] *= rv;
+                }
+            }
+            let mut e_ed = edge_eps_buf.clone();
+            for f in 0..3 {
+                for v in &mut e_ed[f] {
+                    *v *= rv;
+                }
+            }
+            cell_edot_work = Some(c_ed);
+            edge_edot_work = Some(e_ed);
+        } else if let Some(vs) = visc_step.filter(|vs| use_visc && vs.dt > 0.0) {
             let mut e_edot = edge_edot_fixed
                 .clone()
                 .unwrap_or_else(|| [vec![0.0; grid.edges[0].len()], vec![0.0; grid.edges[1].len()], vec![0.0; grid.edges[2].len()]]);
@@ -520,18 +654,28 @@ pub fn solve_boundary_ghost_closure(
             edge_edot_work = Some(e_edot);
         }
 
-        let zero_mel = if include_rhs { None } else { Some(vec![[0.0_f64; 6]; n_cells]) };
+        let zero_mel = if include_rhs && !config.viscous_only && !config.linear_homogeneous_only {
+            None
+        } else {
+            Some(vec![[0.0_f64; 6]; n_cells])
+        };
         let mel_slice = zero_mel.as_deref().unwrap_or(&cell_mel_sym);
-        let drv_slice = if include_rhs { cell_drive_stress } else { None };
+        let drv_slice = if include_rhs && !config.viscous_only && !config.linear_homogeneous_only {
+            cell_drive_stress
+        } else {
+            None
+        };
+        let c_e_slice = zero_cell_e_visc.as_deref().unwrap_or(&cell_e_buf);
+        let e_e_ref = zero_edge_e_visc.as_ref().unwrap_or(&edge_eps_buf);
         grid.compute_stresses_from_kinematics(
-            &cell_e_buf,
+            c_e_slice,
             cell_edot_work.as_deref(),
-            &edge_eps_buf,
+            e_e_ref,
             edge_edot_work.as_ref(),
             mel_slice,
             &cell_rot_buf,
             drv_slice,
-            include_static_loads && include_rhs,
+            include_static_loads && include_rhs && !config.viscous_only && !config.linear_homogeneous_only,
             &mut cell_norm_buf,
             &mut edge_sym_buf,
             &mut edge_rot_buf,
@@ -543,11 +687,12 @@ pub fn solve_boundary_ghost_closure(
             let s_sym = edge_sym_buf[fam_i][ei];
             let s_rot = edge_rot_buf[fam_i][ei];
 
-            let t_target = if include_rhs {
+            let t_target = if include_rhs && !config.viscous_only && !config.linear_homogeneous_only {
+                let (tp_lk, tq_lk) = lk_tangential_tractions(e);
                 let dt_p = dyn_tractions.map_or(0.0, |d| d.t_p_on_q.get(g_idx).copied().unwrap_or(0.0));
                 let dt_q = dyn_tractions.map_or(0.0, |d| d.t_q_on_p.get(g_idx).copied().unwrap_or(0.0));
-                let t_p = if include_static_loads { e.static_t_p_on_q } else { 0.0 } + dt_p;
-                let t_q = if include_static_loads { e.static_t_q_on_p } else { 0.0 } + dt_q;
+                let t_p = if include_static_loads { e.static_t_p_on_q } else { 0.0 } + dt_p + tp_lk;
+                let t_q = if include_static_loads { e.static_t_q_on_p } else { 0.0 } + dt_q + tq_lk;
                 match e.kind {
                     EdgeClosureKind::GhostQ => (e.sign_q as f64) * t_p,
                     EdgeClosureKind::GhostP => (e.sign_p as f64) * t_q,
@@ -584,8 +729,14 @@ pub fn solve_boundary_ghost_closure(
     for g_idx in 0..n_ghosts {
         let (fam_i, ei) = grid.ghost_edges[g_idx];
         let e = &grid.edges[fam_i][ei];
-        // Native diagonal: 2 * V_e * (2 * c_eff + 2 * alpha_bdf/dt * eta_eff)
-        let mut d = 4.0 * e.volume * (e.c_eff + bdf_alpha_over_dt * e.eta_eff);
+        let eff_mod = if config.viscous_only {
+            e.eta_eff
+        } else if use_linear_visc {
+            e.c_eff + config.linear_viscous_ratio * e.eta_eff
+        } else {
+            e.c_eff + bdf_alpha_over_dt * e.eta_eff
+        };
+        let mut d = 4.0 * e.volume * eff_mod;
         if d <= 0.0 {
             d = 1.0;
         }

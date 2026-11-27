@@ -12,9 +12,11 @@ use super::absorbers_and_drives::{
     AcousticDriveEvaluator, AdeCfsPmlEngine, AdeCfsPmlState, ThermalMechanicalBath,
 };
 use super::boundary_closure::Bdf2SurfaceHistory;
-use super::implicit_hht::apply_linear_stiffness_viscous_action;
-use super::staggered_grid::{CellMagneticAnisotropy, StaggeredVirieuxGrid};
-use super::verlet_multirate::{evaluate_total_forces, ForceEvalScratch};
+use super::implicit_hht::apply_linear_stiffness_viscous_action_src;
+use super::staggered_grid::{
+    CellMagneticAnisotropy, MechanicalMagneticSource, StaggeredVirieuxGrid,
+};
+use super::verlet_multirate::{evaluate_total_forces_ex, ForceEvalScratch};
 
 /// Orthonormal rigid-body nullspace mode stored across `(ux, uy, uz)` face arrays.
 #[derive(Debug, Clone)]
@@ -115,6 +117,19 @@ pub fn build_rbm_nullspace(
     grid: &StaggeredVirieuxGrid,
     m_now: Option<&[[f64; 3]]>,
     ani_mech: Option<&[CellMagneticAnisotropy]>,
+    scratch: &mut ForceEvalScratch,
+) -> Result<(Vec<RbmMode>, Vec<(u8, usize)>), EngineError> {
+    build_rbm_nullspace_src(
+        grid,
+        MechanicalMagneticSource::from_option(m_now, ani_mech),
+        scratch,
+    )
+}
+
+/// Unified RBM nullspace discovery accepting SingleGrid or Multilayer magnetic sources.
+pub fn build_rbm_nullspace_src(
+    grid: &StaggeredVirieuxGrid,
+    mag_src: MechanicalMagneticSource<'_>,
     scratch: &mut ForceEvalScratch,
 ) -> Result<(Vec<RbmMode>, Vec<(u8, usize)>), EngineError> {
     let nfx = grid.n_fx;
@@ -304,15 +319,14 @@ pub fn build_rbm_nullspace(
         // Compute exact Rayleigh matrix G_{ab} = b_a^T (K_FDM + K_rot) b_b.
         let mut g_mat = [[0.0_f64; 6]; 6];
         for b in 0..m_dim {
-            apply_linear_stiffness_viscous_action(
+            apply_linear_stiffness_viscous_action_src(
                 grid,
                 &basis[b].0,
                 &basis[b].1,
                 &basis[b].2,
                 1.0,
                 0.0,
-                m_now,
-                ani_mech,
+                mag_src,
                 scratch,
                 &mut ghost_tmp,
                 &mut kx,
@@ -465,6 +479,50 @@ pub fn solve_quasistatic_equilibrium(
     ani_mech: Option<&[CellMagneticAnisotropy]>,
     drives: &AcousticDriveEvaluator,
     pml: &AdeCfsPmlEngine,
+    thermal: &ThermalMechanicalBath,
+    t_s: f64,
+    rtol: f64,
+    max_iters: usize,
+) -> Result<QuasistaticSolveReport, EngineError> {
+    solve_quasistatic_equilibrium_src(
+        grid,
+        ux,
+        uy,
+        uz,
+        vx,
+        vy,
+        vz,
+        ghost_eps,
+        bdf2_hist,
+        pml_state,
+        scratch,
+        MechanicalMagneticSource::from_option(m_now, ani_mech),
+        drives,
+        pml,
+        thermal,
+        t_s,
+        rtol,
+        max_iters,
+    )
+}
+
+/// Unified quasistatic equilibrium solver supporting SingleGrid and Multilayer magnetic sources.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_quasistatic_equilibrium_src(
+    grid: &StaggeredVirieuxGrid,
+    ux: &mut [f64],
+    uy: &mut [f64],
+    uz: &mut [f64],
+    vx: &mut [f64],
+    vy: &mut [f64],
+    vz: &mut [f64],
+    ghost_eps: &mut Vec<f64>,
+    bdf2_hist: &mut Bdf2SurfaceHistory,
+    pml_state: &mut AdeCfsPmlState,
+    scratch: &mut ForceEvalScratch,
+    mag_src: MechanicalMagneticSource<'_>,
+    drives: &AcousticDriveEvaluator,
+    pml: &AdeCfsPmlEngine,
     _thermal: &ThermalMechanicalBath,
     t_s: f64,
     rtol: f64,
@@ -484,7 +542,7 @@ pub fn solve_quasistatic_equilibrium(
     vz.fill(0.0);
 
     // 1. Discover exact per-component RBM nullspace & check static rotational PSD stability.
-    let (rbm_modes, pin_dofs) = build_rbm_nullspace(grid, m_now, ani_mech, scratch)?;
+    let (rbm_modes, pin_dofs) = build_rbm_nullspace_src(grid, mag_src, scratch)?;
 
     // 2. Lift inhomogeneous Dirichlet values: `u_lift` has `dirichlet_value` on Dirichlet faces, `0` on free faces.
     let mut u_lift_x = vec![0.0_f64; nfx];
@@ -523,7 +581,7 @@ pub fn solve_quasistatic_equilibrium(
     let mut bx = vec![0.0_f64; nfx];
     let mut by = vec![0.0_f64; nfy];
     let mut bz = vec![0.0_f64; nfz];
-    evaluate_total_forces(
+    evaluate_total_forces_ex(
         grid,
         &u_lift_x,
         &u_lift_y,
@@ -531,14 +589,14 @@ pub fn solve_quasistatic_equilibrium(
         &zero_vx,
         &zero_vy,
         &zero_vz,
-        m_now,
-        ani_mech,
+        mag_src,
         drives,
         &no_pml,
         &no_thermal,
         t_s,
         0.0,
         0,
+        false,
         false,
         ghost_eps,
         bdf2_hist,
@@ -634,15 +692,14 @@ pub fn solve_quasistatic_equilibrium(
     let mut ghost_tmp = vec![0.0_f64; grid.ghost_edges.len()];
 
     if norm3(&wx, &wy, &wz) > 0.0 {
-        apply_linear_stiffness_viscous_action(
+        apply_linear_stiffness_viscous_action_src(
             grid,
             &wx,
             &wy,
             &wz,
             1.0,
             0.0,
-            m_now,
-            ani_mech,
+            mag_src,
             scratch,
             &mut ghost_tmp,
             &mut kwx,
@@ -714,15 +771,14 @@ pub fn solve_quasistatic_equilibrium(
 
         for it in 1..=max_pcg_iters {
             iters = it;
-            apply_linear_stiffness_viscous_action(
+            apply_linear_stiffness_viscous_action_src(
                 grid,
                 &px,
                 &py,
                 &pz,
                 1.0,
                 0.0,
-                m_now,
-                ani_mech,
+                mag_src,
                 scratch,
                 &mut ghost_tmp,
                 &mut kwx,
@@ -798,7 +854,7 @@ pub fn solve_quasistatic_equilibrium(
     let mut true_rx = vec![0.0_f64; nfx];
     let mut true_ry = vec![0.0_f64; nfy];
     let mut true_rz = vec![0.0_f64; nfz];
-    evaluate_total_forces(
+    evaluate_total_forces_ex(
         grid,
         ux,
         uy,
@@ -806,14 +862,14 @@ pub fn solve_quasistatic_equilibrium(
         &zero_vx,
         &zero_vy,
         &zero_vz,
-        m_now,
-        ani_mech,
+        mag_src,
         drives,
         &no_pml,
         &no_thermal,
         t_s,
         0.0,
         0,
+        false,
         false,
         ghost_eps,
         bdf2_hist,

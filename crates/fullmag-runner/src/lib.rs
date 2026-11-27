@@ -4471,7 +4471,7 @@ fn run_planned_problem_with_callback_artifact_context(
         return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
-    validate_execution_plan_mechanics_support_for_device(problem, plan)?;
+    validate_execution_plan_mechanics_support(plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
     let execution_problem = bind_fem_execution_stage_identity(problem, plan)?;
     let problem = execution_problem.as_ref();
@@ -5152,7 +5152,7 @@ fn run_planned_problem_with_live_preview_artifact_context(
         return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
-    validate_execution_plan_mechanics_support_for_device(problem, plan)?;
+    validate_execution_plan_mechanics_support(plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
     let execution_problem = bind_fem_execution_stage_identity(problem, plan)?;
     let problem = execution_problem.as_ref();

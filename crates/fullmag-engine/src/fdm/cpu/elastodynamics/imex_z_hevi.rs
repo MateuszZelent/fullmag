@@ -12,12 +12,14 @@ use super::absorbers_and_drives::{
     ThermalMechanicalBath,
 };
 use super::boundary_closure::{
-    solve_boundary_ghost_closure, Bdf2SurfaceHistory, GhostClosureConfig,
+    solve_boundary_ghost_closure_with_source, Bdf2SurfaceHistory, GhostClosureConfig,
+    ViscoelasticGhostStep,
 };
 use super::staggered_grid::{
-    CellMagneticAnisotropy, EdgeClosureKind, EdgeFamily, StaggeredVirieuxGrid,
+    CellMagneticAnisotropy, EdgeClosureKind, EdgeFamily, MechanicalMagneticSource,
+    StaggeredVirieuxGrid,
 };
-use super::verlet_multirate::{evaluate_total_forces, ForceEvalScratch};
+use super::verlet_multirate::{evaluate_total_forces_ex, ForceEvalScratch};
 
 /// Persistent `u^{n-1}` history buffer for 2-step `IMEX-z HEVI` (`PC2`).
 #[derive(Debug, Clone, Default)]
@@ -698,7 +700,8 @@ impl VerticalImexOperators {
     }
 }
 
-/// Evaluate pure linear Kelvin–Voigt damping force `-C_KV * v` (zero elastic stiffness, zero loads).
+/// Evaluate pure linear Kelvin–Voigt damping force `-C_KV * v` (zero elastic stiffness, zero loads)
+/// using exact homogeneous viscoelastic free-surface Schur ghost closure (`viscous_only = true`).
 fn eval_pure_viscous_force(
     grid: &StaggeredVirieuxGrid,
     vx: &[f64],
@@ -708,20 +711,39 @@ fn eval_pure_viscous_force(
     out_fx: &mut [f64],
     out_fy: &mut [f64],
     out_fz: &mut [f64],
-) {
+) -> Result<(), EngineError> {
     if !grid.has_any_viscosity {
         out_fx.fill(0.0);
         out_fy.fill(0.0);
         out_fz.fill(0.0);
-        return;
+        return Ok(());
     }
     scratch.ensure_sizes(grid);
-    let zero_ghost = vec![0.0_f64; grid.ghost_edges.len()];
+    let mut ghost_edot = vec![0.0_f64; grid.ghost_edges.len()];
+    if !ghost_edot.is_empty() {
+        let _ = solve_boundary_ghost_closure_with_source(
+            grid,
+            vx,
+            vy,
+            vz,
+            MechanicalMagneticSource::None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            GhostClosureConfig {
+                viscous_only: true,
+                ..GhostClosureConfig::default()
+            },
+            &mut ghost_edot,
+        )?;
+    }
     grid.compute_edge_kinematics(
         vx,
         vy,
         vz,
-        &zero_ghost,
+        &ghost_edot,
         true,
         &mut scratch.edge_edot,
         &mut scratch.edge_odot,
@@ -764,6 +786,70 @@ fn eval_pure_viscous_force(
         out_fy,
         out_fz,
     );
+    Ok(())
+}
+
+/// Helper to refresh boundary `ghost_eps` with active drives and real velocities at `t_end`
+/// and commit the viscoelastic BDF2 surface history cleanly.
+#[allow(clippy::too_many_arguments)]
+fn refresh_and_commit_imex_ghost_history(
+    grid: &StaggeredVirieuxGrid,
+    ux: &[f64],
+    uy: &[f64],
+    uz: &[f64],
+    vx: &[f64],
+    vy: &[f64],
+    vz: &[f64],
+    mag_src: MechanicalMagneticSource<'_>,
+    drives: &AcousticDriveEvaluator,
+    t_end: f64,
+    dt: f64,
+    ghost_eps: &mut Vec<f64>,
+    bdf2_hist: &mut Bdf2SurfaceHistory,
+    scratch: &mut ForceEvalScratch,
+) -> Result<(), EngineError> {
+    let nc = grid.cell_count();
+    let ng = grid.ghost_edges.len();
+    drives.eval_stresses_and_tractions(
+        t_end,
+        nc,
+        ng,
+        &mut scratch.cell_drive_stress,
+        &mut scratch.ghost_tractions,
+    );
+    let cell_drv_opt = (!scratch.cell_drive_stress.is_empty())
+        .then_some(scratch.cell_drive_stress.as_slice());
+    let dyn_tr_opt = drives.has_ghost_tractions.then_some(&scratch.ghost_tractions);
+    let visc_dt = if grid.has_any_viscosity && dt > 0.0 {
+        dt
+    } else {
+        0.0
+    };
+    let visc_step = (visc_dt > 0.0 || grid.has_any_shear_impedance).then_some(ViscoelasticGhostStep {
+        dt: visc_dt,
+        history: bdf2_hist,
+        vx,
+        vy,
+        vz,
+    });
+    let _ = solve_boundary_ghost_closure_with_source(
+        grid,
+        ux,
+        uy,
+        uz,
+        mag_src,
+        cell_drv_opt,
+        dyn_tr_opt,
+        visc_step.as_ref(),
+        true,
+        false,
+        GhostClosureConfig::default(),
+        ghost_eps,
+    )?;
+    if grid.has_any_viscosity && dt > 0.0 {
+        bdf2_hist.commit(ghost_eps, dt);
+    }
+    Ok(())
 }
 
 /// Advance one `IMEX-z HEVI (beta_z = 1/2, PC2)` step of size `dt` (`03:747-756`).
@@ -792,30 +878,80 @@ pub fn step_imex_z_hevi(
     dt: f64,
     step_id: u64,
 ) -> Result<(), EngineError> {
+    step_imex_z_hevi_src(
+        grid,
+        vert_ops,
+        ux,
+        uy,
+        uz,
+        vx,
+        vy,
+        vz,
+        hist,
+        ghost_eps,
+        bdf2_hist,
+        pml_state,
+        scratch,
+        MechanicalMagneticSource::from_option(m_now, ani_mech),
+        abl,
+        pml,
+        drives,
+        thermal,
+        t_now,
+        dt,
+        step_id,
+    )
+}
+
+/// Unified `IMEX-z HEVI (beta_z = 1/2, PC2)` step supporting SingleGrid and Multilayer magnetic sources,
+/// exact viscoelastic free-surface closure, and discrete FDT Langevin mass-damping kicks.
+#[allow(clippy::too_many_arguments)]
+pub fn step_imex_z_hevi_src(
+    grid: &StaggeredVirieuxGrid,
+    vert_ops: &VerticalImexOperators,
+    ux: &mut [f64],
+    uy: &mut [f64],
+    uz: &mut [f64],
+    vx: &mut [f64],
+    vy: &mut [f64],
+    vz: &mut [f64],
+    hist: &mut ImexZHistory,
+    ghost_eps: &mut Vec<f64>,
+    bdf2_hist: &mut Bdf2SurfaceHistory,
+    pml_state: &mut AdeCfsPmlState,
+    scratch: &mut ForceEvalScratch,
+    mag_src: MechanicalMagneticSource<'_>,
+    abl: &PerObjectAblDamping,
+    pml: &AdeCfsPmlEngine,
+    drives: &AcousticDriveEvaluator,
+    thermal: &ThermalMechanicalBath,
+    t_now: f64,
+    dt: f64,
+    step_id: u64,
+) -> Result<(), EngineError> {
     if dt <= 0.0 {
         return Ok(());
     }
     let nfx = grid.n_fx;
     let nfy = grid.n_fy;
     let nfz = grid.n_fz;
+    let off_y = nfx as u64;
+    let off_z = (nfx + nfy) as u64;
 
-    // 1. Evaluate elastic + magnetoelastic + drive force `f^n - K_FDM * u^n` (with zero velocity!).
-    let zero_vx = vec![0.0_f64; nfx];
-    let zero_vy = vec![0.0_f64; nfy];
-    let zero_vz = vec![0.0_f64; nfz];
+    // 1. Evaluate elastic + magnetoelastic + drive force `f^n - K_FDM * u^n` WITHOUT
+    //    mutating `bdf2_hist` with zero velocities (`use_viscous_bdf2 = false`)!
     let mut f_el_x = vec![0.0_f64; nfx];
     let mut f_el_y = vec![0.0_f64; nfy];
     let mut f_el_z = vec![0.0_f64; nfz];
-    evaluate_total_forces(
+    evaluate_total_forces_ex(
         grid,
         ux,
         uy,
         uz,
-        &zero_vx,
-        &zero_vy,
-        &zero_vz,
-        m_now,
-        ani_mech,
+        vx,
+        vy,
+        vz,
+        mag_src,
         drives,
         pml,
         thermal,
@@ -823,6 +959,7 @@ pub fn step_imex_z_hevi(
         dt,
         step_id,
         true,
+        false,
         ghost_eps,
         bdf2_hist,
         pml_state,
@@ -838,8 +975,6 @@ pub fn step_imex_z_hevi(
 
     if !can_use_2step {
         // Unconditionally vertically stable 2nd-order startup step using the EXACT same T_z:
-        // T_z * (u^1 - u^0) = dt * M * v^0 + 0.5 * dt^2 * (f^0 - K_FDM u^0 - C_KV,rem v^0 - M*gamma*v^0)
-        // Wait: T_z already has 0.5*dt*M*gamma on LHS, so M*gamma*v^0 cancels identically just like C_KV,z^imp!
         let mut rhs_x = vec![0.0_f64; nfx];
         let mut rhs_y = vec![0.0_f64; nfy];
         let mut rhs_z = vec![0.0_f64; nfz];
@@ -859,7 +994,7 @@ pub fn step_imex_z_hevi(
                 &mut neg_crem_x,
                 &mut neg_crem_y,
                 &mut neg_crem_z,
-            );
+            )?;
             let mut czv_x = vec![0.0_f64; nfx];
             let mut czv_y = vec![0.0_f64; nfy];
             let mut czv_z = vec![0.0_f64; nfz];
@@ -877,17 +1012,41 @@ pub fn step_imex_z_hevi(
 
         for (i, info) in grid.faces_x.iter().enumerate() {
             if info.active && !info.is_dirichlet {
-                rhs_x[i] = dt * info.mass * vx[i] + half_dt2 * (f_el_x[i] + neg_crem_x[i]);
+                let th_v = thermal.half_kick_velocity_impulse(
+                    info.rayleigh_damping,
+                    info.mass,
+                    dt,
+                    step_id,
+                    1,
+                    i as u64,
+                );
+                rhs_x[i] = dt * info.mass * (vx[i] + th_v) + half_dt2 * (f_el_x[i] + neg_crem_x[i]);
             }
         }
         for (i, info) in grid.faces_y.iter().enumerate() {
             if info.active && !info.is_dirichlet {
-                rhs_y[i] = dt * info.mass * vy[i] + half_dt2 * (f_el_y[i] + neg_crem_y[i]);
+                let th_v = thermal.half_kick_velocity_impulse(
+                    info.rayleigh_damping,
+                    info.mass,
+                    dt,
+                    step_id,
+                    1,
+                    off_y + i as u64,
+                );
+                rhs_y[i] = dt * info.mass * (vy[i] + th_v) + half_dt2 * (f_el_y[i] + neg_crem_y[i]);
             }
         }
         for (i, info) in grid.faces_z.iter().enumerate() {
             if info.active && !info.is_dirichlet {
-                rhs_z[i] = dt * info.mass * vz[i] + half_dt2 * (f_el_z[i] + neg_crem_z[i]);
+                let th_v = thermal.half_kick_velocity_impulse(
+                    info.rayleigh_damping,
+                    info.mass,
+                    dt,
+                    step_id,
+                    1,
+                    off_z + i as u64,
+                );
+                rhs_z[i] = dt * info.mass * (vz[i] + th_v) + half_dt2 * (f_el_z[i] + neg_crem_z[i]);
             }
         }
 
@@ -907,8 +1066,16 @@ pub fn step_imex_z_hevi(
         let inv_dt = 1.0 / dt;
         for (i, info) in grid.faces_x.iter().enumerate() {
             if info.active && !info.is_dirichlet {
+                let th2 = thermal.half_kick_velocity_impulse(
+                    info.rayleigh_damping,
+                    info.mass,
+                    dt,
+                    step_id,
+                    2,
+                    i as u64,
+                );
                 ux[i] += du_x[i];
-                vx[i] = du_x[i] * inv_dt;
+                vx[i] = du_x[i] * inv_dt + th2;
             } else if info.active && info.is_dirichlet {
                 ux[i] = info.dirichlet_value;
                 vx[i] = 0.0;
@@ -916,8 +1083,16 @@ pub fn step_imex_z_hevi(
         }
         for (i, info) in grid.faces_y.iter().enumerate() {
             if info.active && !info.is_dirichlet {
+                let th2 = thermal.half_kick_velocity_impulse(
+                    info.rayleigh_damping,
+                    info.mass,
+                    dt,
+                    step_id,
+                    2,
+                    off_y + i as u64,
+                );
                 uy[i] += du_y[i];
-                vy[i] = du_y[i] * inv_dt;
+                vy[i] = du_y[i] * inv_dt + th2;
             } else if info.active && info.is_dirichlet {
                 uy[i] = info.dirichlet_value;
                 vy[i] = 0.0;
@@ -925,18 +1100,42 @@ pub fn step_imex_z_hevi(
         }
         for (i, info) in grid.faces_z.iter().enumerate() {
             if info.active && !info.is_dirichlet {
+                let th2 = thermal.half_kick_velocity_impulse(
+                    info.rayleigh_damping,
+                    info.mass,
+                    dt,
+                    step_id,
+                    2,
+                    off_z + i as u64,
+                );
                 uz[i] += du_z[i];
-                vz[i] = du_z[i] * inv_dt;
+                vz[i] = du_z[i] * inv_dt + th2;
             } else if info.active && info.is_dirichlet {
                 uz[i] = info.dirichlet_value;
                 vz[i] = 0.0;
             }
         }
+        refresh_and_commit_imex_ghost_history(
+            grid,
+            ux,
+            uy,
+            uz,
+            vx,
+            vy,
+            vz,
+            mag_src,
+            drives,
+            t_now + dt,
+            dt,
+            ghost_eps,
+            bdf2_hist,
+            scratch,
+        )?;
         return Ok(());
     }
 
     // 2. General 2-step IMEX-z HEVI (PC2) (`03:747-756`):
-    //    b_base = (2 M_rho + dt^2 K_z^imp)(u^n - u^{n-1}) + dt^2 (f^n - K_FDM u^n)
+    //    b_base = (2 M_rho + dt^2 K_z^imp)(u^n - u^{n-1}) + dt^2 (f^n - K_FDM u^n) + dt * M_rho * (dv_th1 + dv_th2)
     let mut diff_x = vec![0.0_f64; nfx];
     let mut diff_y = vec![0.0_f64; nfy];
     let mut diff_z = vec![0.0_f64; nfz];
@@ -970,20 +1169,71 @@ pub fn step_imex_z_hevi(
     let mut b_base_z = vec![0.0_f64; nfz];
     for (i, info) in grid.faces_x.iter().enumerate() {
         if info.active && !info.is_dirichlet {
-            b_base_x[i] =
-                2.0 * info.mass * diff_x[i] + dt2 * kz_diff_x[i] + dt2 * f_el_x[i];
+            let th_dv = thermal.half_kick_velocity_impulse(
+                info.rayleigh_damping,
+                info.mass,
+                dt,
+                step_id,
+                1,
+                i as u64,
+            ) + thermal.half_kick_velocity_impulse(
+                info.rayleigh_damping,
+                info.mass,
+                dt,
+                step_id,
+                2,
+                i as u64,
+            );
+            b_base_x[i] = 2.0 * info.mass * diff_x[i]
+                + dt2 * kz_diff_x[i]
+                + dt2 * f_el_x[i]
+                + dt * info.mass * th_dv;
         }
     }
     for (i, info) in grid.faces_y.iter().enumerate() {
         if info.active && !info.is_dirichlet {
-            b_base_y[i] =
-                2.0 * info.mass * diff_y[i] + dt2 * kz_diff_y[i] + dt2 * f_el_y[i];
+            let th_dv = thermal.half_kick_velocity_impulse(
+                info.rayleigh_damping,
+                info.mass,
+                dt,
+                step_id,
+                1,
+                off_y + i as u64,
+            ) + thermal.half_kick_velocity_impulse(
+                info.rayleigh_damping,
+                info.mass,
+                dt,
+                step_id,
+                2,
+                off_y + i as u64,
+            );
+            b_base_y[i] = 2.0 * info.mass * diff_y[i]
+                + dt2 * kz_diff_y[i]
+                + dt2 * f_el_y[i]
+                + dt * info.mass * th_dv;
         }
     }
     for (i, info) in grid.faces_z.iter().enumerate() {
         if info.active && !info.is_dirichlet {
-            b_base_z[i] =
-                2.0 * info.mass * diff_z[i] + dt2 * kz_diff_z[i] + dt2 * f_el_z[i];
+            let th_dv = thermal.half_kick_velocity_impulse(
+                info.rayleigh_damping,
+                info.mass,
+                dt,
+                step_id,
+                1,
+                off_z + i as u64,
+            ) + thermal.half_kick_velocity_impulse(
+                info.rayleigh_damping,
+                info.mass,
+                dt,
+                step_id,
+                2,
+                off_z + i as u64,
+            );
+            b_base_z[i] = 2.0 * info.mass * diff_z[i]
+                + dt2 * kz_diff_z[i]
+                + dt2 * f_el_z[i]
+                + dt * info.mass * th_dv;
         }
     }
 
@@ -1018,7 +1268,7 @@ pub fn step_imex_z_hevi(
             &mut neg_crem_x,
             &mut neg_crem_y,
             &mut neg_crem_z,
-        );
+        )?;
         let mut cz_x = vec![0.0_f64; nfx];
         let mut cz_y = vec![0.0_f64; nfy];
         let mut cz_z = vec![0.0_f64; nfz];
@@ -1062,7 +1312,7 @@ pub fn step_imex_z_hevi(
             &mut neg_crem_x,
             &mut neg_crem_y,
             &mut neg_crem_z,
-        );
+        )?;
         vert_ops.apply(
             grid,
             true,
@@ -1135,21 +1385,21 @@ pub fn step_imex_z_hevi(
         hist.uz_prev[i] = u_old;
     }
     hist.last_dt = dt;
-    // Update ghost_eps for final u^{n+1} (consistent observables)
-    let _ = solve_boundary_ghost_closure(
+    refresh_and_commit_imex_ghost_history(
         grid,
         ux,
         uy,
         uz,
-        m_now,
-        ani_mech,
-        None,
-        None,
-        None,
-        true,
-        false,
-        GhostClosureConfig::default(),
+        vx,
+        vy,
+        vz,
+        mag_src,
+        drives,
+        t_now + dt,
+        dt,
         ghost_eps,
+        bdf2_hist,
+        scratch,
     )?;
 
     Ok(())

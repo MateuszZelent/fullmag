@@ -11,11 +11,11 @@ use super::absorbers_and_drives::{
     ThermalMechanicalBath,
 };
 use super::boundary_closure::{
-    solve_boundary_ghost_closure, Bdf2SurfaceHistory, DynamicGhostTractions, GhostClosureConfig,
-    ViscoelasticGhostStep,
+    solve_boundary_ghost_closure_with_source, Bdf2SurfaceHistory, DynamicGhostTractions,
+    GhostClosureConfig, ViscoelasticGhostStep,
 };
 use super::staggered_grid::{
-    eval_melcher_rotational_o2, CellMagneticAnisotropy, StaggeredVirieuxGrid,
+    CellMagneticAnisotropy, MechanicalMagneticSource, StaggeredVirieuxGrid,
 };
 
 /// Compute the certified explicit Verlet CFL timestep `dt_cfl` [s] from grid spacing
@@ -124,6 +124,62 @@ pub fn evaluate_total_forces(
     fy_out: &mut [f64],
     fz_out: &mut [f64],
 ) -> Result<(), EngineError> {
+    evaluate_total_forces_ex(
+        grid,
+        ux,
+        uy,
+        uz,
+        vx,
+        vy,
+        vz,
+        MechanicalMagneticSource::from_option(m_mech, ani_mech),
+        drives,
+        pml,
+        thermal,
+        t_s,
+        dt_visc_pml,
+        step_id,
+        advance_history,
+        true,
+        ghost_eps,
+        bdf2_hist,
+        pml_state,
+        scratch,
+        fx_out,
+        fy_out,
+        fz_out,
+    )
+}
+
+/// Extended total-force evaluation accepting unified SingleGrid/Multilayer magnetic sources
+/// and optional `use_viscous_bdf2` switch (`false` lets `IMEX-z HEVI` compute pure elastic
+/// forces without mutating `bdf2_hist` with zero velocities).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_total_forces_ex(
+    grid: &StaggeredVirieuxGrid,
+    ux: &[f64],
+    uy: &[f64],
+    uz: &[f64],
+    vx: &[f64],
+    vy: &[f64],
+    vz: &[f64],
+    mag_src: MechanicalMagneticSource<'_>,
+    drives: &AcousticDriveEvaluator,
+    pml: &AdeCfsPmlEngine,
+    thermal: &ThermalMechanicalBath,
+    t_s: f64,
+    dt_visc_pml: f64,
+    step_id: u64,
+    advance_history: bool,
+    use_viscous_bdf2: bool,
+    ghost_eps: &mut Vec<f64>,
+    bdf2_hist: &mut Bdf2SurfaceHistory,
+    pml_state: &mut AdeCfsPmlState,
+    scratch: &mut ForceEvalScratch,
+    fx_out: &mut [f64],
+    fy_out: &mut [f64],
+    fz_out: &mut [f64],
+) -> Result<(), EngineError> {
     scratch.ensure_sizes(grid);
     let nc = grid.cell_count();
     let ng = grid.ghost_edges.len();
@@ -146,21 +202,25 @@ pub fn evaluate_total_forces(
     let cell_drv_opt = (!scratch.cell_drive_stress.is_empty()).then_some(scratch.cell_drive_stress.as_slice());
     let dyn_tr_opt = drives.has_ghost_tractions.then_some(&scratch.ghost_tractions);
 
-    // 2. Solve boundary ghost closure (exact static or L-stable BDF2 viscoelastic).
-    let visc_step = (grid.has_any_viscosity && dt_visc_pml > 0.0).then_some(ViscoelasticGhostStep {
-        dt: dt_visc_pml,
+    // 2. Solve boundary ghost closure (exact static or L-stable BDF2 viscoelastic + LK shear impedance).
+    let visc_dt = if use_viscous_bdf2 && grid.has_any_viscosity && dt_visc_pml > 0.0 {
+        dt_visc_pml
+    } else {
+        0.0
+    };
+    let visc_step = (visc_dt > 0.0 || grid.has_any_shear_impedance).then_some(ViscoelasticGhostStep {
+        dt: visc_dt,
         history: bdf2_hist,
         vx,
         vy,
         vz,
     });
-    let _diag = solve_boundary_ghost_closure(
+    let _diag = solve_boundary_ghost_closure_with_source(
         grid,
         ux,
         uy,
         uz,
-        m_mech,
-        ani_mech,
+        mag_src,
         cell_drv_opt,
         dyn_tr_opt,
         visc_step.as_ref(),
@@ -213,7 +273,7 @@ pub fn evaluate_total_forces(
     }
 
     // 4. Optional velocity kinematics for Kelvin–Voigt viscosity (using BDF2/BDF1 rate on ghost edges!).
-    let (cell_edot_opt, edge_edot_opt) = if grid.has_any_viscosity {
+    let (cell_edot_opt, edge_edot_opt) = if use_viscous_bdf2 && grid.has_any_viscosity {
         // Construct ghost strain-rate from BDF2/BDF1 on ghost edges for consistent viscous stress.
         let mut ghost_edot = vec![0.0_f64; ng];
         if dt_visc_pml > 0.0 && bdf2_hist.eps_n.len() == ng {
@@ -253,25 +313,24 @@ pub fn evaluate_total_forces(
         (None, None)
     };
 
-    if advance_history && grid.has_any_viscosity && dt_visc_pml > 0.0 {
+    if advance_history && use_viscous_bdf2 && grid.has_any_viscosity && dt_visc_pml > 0.0 {
         bdf2_hist.commit(ghost_eps, dt_visc_pml);
     }
 
     // 5. Magnetoelastic symmetric + Melcher O(omega^2) rotational stresses.
     scratch.cell_mel_sym.fill([0.0; 6]);
     scratch.cell_mel_rot.fill([0.0; 3]);
-    if let (Some(m_arr), Some(ani_arr)) = (m_mech, ani_mech) {
+    if mag_src.is_some() {
         for c in 0..nc {
             let Some(mat) = grid.cell_material(c) else {
                 continue;
             };
-            if !mat.is_ferromagnet || ani_arr[c].ms <= 0.0 {
+            if !mat.is_ferromagnet {
                 continue;
             }
-            scratch.cell_mel_sym[c] = mat.symmetric_mel_stress_lab(m_arr[c]);
+            scratch.cell_mel_sym[c] = mag_src.cell_symmetric_mel_stress(grid, c);
             if mat.include_lattice_rotation && grid.include_lattice_rotation {
-                let (_, s_rot, _) =
-                    eval_melcher_rotational_o2(m_arr[c], scratch.cell_omega[c], &ani_arr[c]);
+                let (_, s_rot) = mag_src.cell_melcher_rotational(grid, c, scratch.cell_omega[c]);
                 scratch.cell_mel_rot[c] = s_rot;
             }
         }
@@ -348,6 +407,62 @@ pub fn step_verlet_substep(
     dt: f64,
     step_id: u64,
 ) -> Result<(), EngineError> {
+    step_verlet_substep_src(
+        grid,
+        ux,
+        uy,
+        uz,
+        vx,
+        vy,
+        vz,
+        fx_cache,
+        fy_cache,
+        fz_cache,
+        forces_valid,
+        ghost_eps,
+        bdf2_hist,
+        pml_state,
+        scratch,
+        MechanicalMagneticSource::from_option(m_start, ani_mech),
+        MechanicalMagneticSource::from_option(m_end, ani_mech),
+        abl,
+        pml,
+        drives,
+        thermal,
+        t_start,
+        dt,
+        step_id,
+    )
+}
+
+/// Unified Velocity-Verlet substep supporting SingleGrid and exact Multilayer magnetic sources.
+#[allow(clippy::too_many_arguments)]
+pub fn step_verlet_substep_src(
+    grid: &StaggeredVirieuxGrid,
+    ux: &mut [f64],
+    uy: &mut [f64],
+    uz: &mut [f64],
+    vx: &mut [f64],
+    vy: &mut [f64],
+    vz: &mut [f64],
+    fx_cache: &mut [f64],
+    fy_cache: &mut [f64],
+    fz_cache: &mut [f64],
+    forces_valid: &mut bool,
+    ghost_eps: &mut Vec<f64>,
+    bdf2_hist: &mut Bdf2SurfaceHistory,
+    pml_state: &mut AdeCfsPmlState,
+    scratch: &mut ForceEvalScratch,
+    src_start: MechanicalMagneticSource<'_>,
+    src_end: MechanicalMagneticSource<'_>,
+    abl: &PerObjectAblDamping,
+    pml: &AdeCfsPmlEngine,
+    drives: &AcousticDriveEvaluator,
+    thermal: &ThermalMechanicalBath,
+    t_start: f64,
+    dt: f64,
+    step_id: u64,
+) -> Result<(), EngineError> {
     if dt <= 0.0 {
         return Ok(());
     }
@@ -355,7 +470,7 @@ pub fn step_verlet_substep(
 
     // Ensure cached F(t_start) is available (zero extra work on consecutive substeps!).
     if !*forces_valid {
-        evaluate_total_forces(
+        evaluate_total_forces_ex(
             grid,
             ux,
             uy,
@@ -363,8 +478,7 @@ pub fn step_verlet_substep(
             vx,
             vy,
             vz,
-            m_start,
-            ani_mech,
+            src_start,
             drives,
             pml,
             thermal,
@@ -372,6 +486,7 @@ pub fn step_verlet_substep(
             dt,
             step_id,
             false,
+            true,
             ghost_eps,
             bdf2_hist,
             pml_state,
@@ -466,7 +581,7 @@ pub fn step_verlet_substep(
 
     // Force evaluation at t_end = t_start + dt using u^{n+1} and v^{n+1/2}.
     let t_end = t_start + dt;
-    evaluate_total_forces(
+    evaluate_total_forces_ex(
         grid,
         ux,
         uy,
@@ -474,14 +589,14 @@ pub fn step_verlet_substep(
         vx,
         vy,
         vz,
-        m_end,
-        ani_mech,
+        src_end,
         drives,
         pml,
         thermal,
         t_end,
         dt,
         step_id,
+        true,
         true,
         ghost_eps,
         bdf2_hist,

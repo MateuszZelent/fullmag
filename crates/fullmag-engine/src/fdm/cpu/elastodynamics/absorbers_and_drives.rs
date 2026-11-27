@@ -45,6 +45,360 @@ pub fn gaussian_pair(seed: u64, step: u64, index: u64) -> (f64, f64) {
     (mag * theta.cos(), mag * theta.sin())
 }
 
+/// Compiled time envelope with materialized tabulated samples (if `Tabulated`).
+#[derive(Debug, Clone)]
+pub enum CompiledTimeEnvelope {
+    Inline(TimeEnvelopeIR),
+    Tabulated {
+        points: Vec<(f64, f64)>,
+        interpolation: fullmag_ir::TimeEnvelopeInterpolationIR,
+        extrapolation: fullmag_ir::TimeEnvelopeExtrapolationIR,
+    },
+}
+
+/// Minimal dependency-free JSON parser for materialized tabulated time envelopes.
+/// Supports:
+/// - `{"times_s": [...], "values": [...]}` (or `"times"`)
+/// - `{"points": [[t, v], ...]}` or `{"points": [{"time_s": t, "value": v}, ...]}`
+/// - `[[t, v], ...]` or `[{"time_s": t, "value": v}, ...]`
+fn parse_tabulated_json_points(
+    src: &str,
+    artifact_ref: &str,
+    out: &mut Vec<(f64, f64)>,
+) -> Result<(), EngineError> {
+    #[derive(Debug)]
+    enum JVal {
+        Num(f64),
+        Arr(Vec<JVal>),
+        Obj(Vec<(String, JVal)>),
+        Other,
+    }
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn peek(&mut self) -> Option<u8> {
+            self.skip_ws();
+            self.bytes.get(self.pos).copied()
+        }
+        fn parse_str(&mut self) -> Result<String, String> {
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return Err("expected '\"'".to_string());
+            }
+            self.pos += 1;
+            let mut s = String::new();
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                self.pos += 1;
+                if b == b'"' {
+                    return Ok(s);
+                }
+                if b == b'\\' {
+                    if self.pos >= self.bytes.len() {
+                        return Err("unterminated escape".to_string());
+                    }
+                    let esc = self.bytes[self.pos];
+                    self.pos += 1;
+                    s.push(esc as char);
+                } else {
+                    s.push(b as char);
+                }
+            }
+            Err("unterminated string".to_string())
+        }
+        fn parse_val(&mut self) -> Result<JVal, String> {
+            match self.peek().ok_or_else(|| "unexpected EOF".to_string())? {
+                b'{' => {
+                    self.pos += 1;
+                    let mut entries = Vec::new();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Ok(JVal::Obj(entries));
+                    }
+                    loop {
+                        let key = self.parse_str()?;
+                        if self.peek() != Some(b':') {
+                            return Err("expected ':'".to_string());
+                        }
+                        self.pos += 1;
+                        let val = self.parse_val()?;
+                        entries.push((key, val));
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => {
+                                self.pos += 1;
+                                return Ok(JVal::Obj(entries));
+                            }
+                            _ => return Err("expected ',' or '}'".to_string()),
+                        }
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    let mut items = Vec::new();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Ok(JVal::Arr(items));
+                    }
+                    loop {
+                        items.push(self.parse_val()?);
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b']') => {
+                                self.pos += 1;
+                                return Ok(JVal::Arr(items));
+                            }
+                            _ => return Err("expected ',' or ']'".to_string()),
+                        }
+                    }
+                }
+                b'"' => {
+                    let _ = self.parse_str()?;
+                    Ok(JVal::Other)
+                }
+                b't' | b'f' | b'n' => {
+                    while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic() {
+                        self.pos += 1;
+                    }
+                    Ok(JVal::Other)
+                }
+                _ => {
+                    let start = self.pos;
+                    while self.pos < self.bytes.len() {
+                        let b = self.bytes[self.pos];
+                        if b.is_ascii_digit()
+                            || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')
+                        {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|_| "invalid utf-8 number".to_string())?;
+                    let v = slice
+                        .parse::<f64>()
+                        .map_err(|e| format!("invalid number '{slice}': {e}"))?;
+                    Ok(JVal::Num(v))
+                }
+            }
+        }
+    }
+
+    let mut parser = Parser {
+        bytes: src.as_bytes(),
+        pos: 0,
+    };
+    let root = parser.parse_val().map_err(|e| {
+        EngineError::new(format!(
+            "invalid JSON in tabulated time envelope '{artifact_ref}': {e}"
+        ))
+    })?;
+    let extract_arr = |arr: &[JVal], dst: &mut Vec<(f64, f64)>| {
+        for item in arr {
+            match item {
+                JVal::Arr(pair) if pair.len() >= 2 => {
+                    if let (JVal::Num(t), JVal::Num(v)) = (&pair[0], &pair[1]) {
+                        dst.push((*t, *v));
+                    }
+                }
+                JVal::Obj(entries) => {
+                    let t = entries
+                        .iter()
+                        .find(|(k, _)| k == "time_s" || k == "t")
+                        .and_then(|(_, v)| match v {
+                            JVal::Num(x) => Some(*x),
+                            _ => None,
+                        });
+                    let v = entries
+                        .iter()
+                        .find(|(k, _)| k == "value" || k == "v")
+                        .and_then(|(_, v)| match v {
+                            JVal::Num(x) => Some(*x),
+                            _ => None,
+                        });
+                    if let (Some(t), Some(v)) = (t, v) {
+                        dst.push((t, v));
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    match &root {
+        JVal::Arr(arr) => extract_arr(arr, out),
+        JVal::Obj(entries) => {
+            if let Some((_, JVal::Arr(arr))) = entries.iter().find(|(k, _)| k == "points") {
+                extract_arr(arr, out);
+            } else {
+                let ts = entries
+                    .iter()
+                    .find(|(k, _)| k == "times_s" || k == "times")
+                    .and_then(|(_, v)| match v {
+                        JVal::Arr(a) => Some(a),
+                        _ => None,
+                    });
+                let vs = entries
+                    .iter()
+                    .find(|(k, _)| k == "values")
+                    .and_then(|(_, v)| match v {
+                        JVal::Arr(a) => Some(a),
+                        _ => None,
+                    });
+                match (ts, vs) {
+                    (Some(ts), Some(vs)) => {
+                        if ts.len() != vs.len() {
+                            return Err(EngineError::new(format!(
+                                "tabulated time envelope '{artifact_ref}' times_s ({}) and values ({}) lengths differ",
+                                ts.len(),
+                                vs.len()
+                            )));
+                        }
+                        for (t_v, v_v) in ts.iter().zip(vs.iter()) {
+                            if let (JVal::Num(t), JVal::Num(v)) = (t_v, v_v) {
+                                out.push((*t, *v));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(EngineError::new(format!(
+                            "tabulated time envelope '{artifact_ref}' must be a JSON array, object with 'points', or object with 'times_s'+'values'"
+                        )));
+                    }
+                }
+            }
+        }
+        _ => {
+            return Err(EngineError::new(format!(
+                "tabulated time envelope '{artifact_ref}' root JSON value must be an array or object"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Load and validate a `TimeEnvelopeIR` into a `CompiledTimeEnvelope`.
+/// Materializes `TimeEnvelopeIR::Tabulated` from JSON or two-column CSV on disk,
+/// and fails closed if the artifact cannot be read or contains invalid data.
+pub fn compile_time_envelope(env: &TimeEnvelopeIR) -> Result<CompiledTimeEnvelope, EngineError> {
+    match env {
+        TimeEnvelopeIR::Tabulated {
+            artifact_ref,
+            interpolation,
+            extrapolation,
+            ..
+        } => {
+            let path = std::path::Path::new(artifact_ref);
+            let raw = std::fs::read_to_string(path).map_err(|e| {
+                EngineError::new(format!(
+                    "tabulated time envelope requires materialized artifact '{artifact_ref}': {e}"
+                ))
+            })?;
+            let mut points: Vec<(f64, f64)> = Vec::new();
+            let trimmed = raw.trim();
+            if trimmed.starts_with('[') || trimmed.starts_with('{') {
+                parse_tabulated_json_points(trimmed, artifact_ref, &mut points)?;
+            } else {
+                for line in trimmed.lines() {
+                    let l = line.trim();
+                    if l.is_empty() || l.starts_with('#') {
+                        continue;
+                    }
+                    let cols: Vec<&str> = l
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if cols.len() >= 2 {
+                        if let (Ok(t), Ok(v)) = (cols[0].parse::<f64>(), cols[1].parse::<f64>()) {
+                            points.push((t, v));
+                        }
+                    }
+                }
+            }
+            if points.is_empty() || points.iter().any(|(t, v)| !t.is_finite() || !v.is_finite()) {
+                return Err(EngineError::new(format!(
+                    "tabulated time envelope '{artifact_ref}' has no valid finite (time_s, value) rows"
+                )));
+            }
+            for w in points.windows(2) {
+                if w[1].0 <= w[0].0 {
+                    return Err(EngineError::new(format!(
+                        "tabulated time envelope '{artifact_ref}' times must be strictly increasing ({} <= {})",
+                        w[1].0, w[0].0
+                    )));
+                }
+            }
+            Ok(CompiledTimeEnvelope::Tabulated {
+                points,
+                interpolation: *interpolation,
+                extrapolation: *extrapolation,
+            })
+        }
+        other => Ok(CompiledTimeEnvelope::Inline(other.clone())),
+    }
+}
+
+/// Evaluate a compiled time envelope at time `t_s` [s].
+pub fn eval_compiled_time_envelope(env: Option<&CompiledTimeEnvelope>, t_s: f64) -> f64 {
+    let Some(env) = env else {
+        return 1.0;
+    };
+    match env {
+        CompiledTimeEnvelope::Inline(ir) => eval_time_envelope(Some(ir), t_s),
+        CompiledTimeEnvelope::Tabulated {
+            points,
+            interpolation,
+            extrapolation,
+        } => {
+            if points.is_empty() {
+                return 0.0;
+            }
+            let first = points[0];
+            let last = points[points.len() - 1];
+            if t_s < first.0 {
+                return match extrapolation {
+                    fullmag_ir::TimeEnvelopeExtrapolationIR::Zero => 0.0,
+                    fullmag_ir::TimeEnvelopeExtrapolationIR::Hold => first.1,
+                    fullmag_ir::TimeEnvelopeExtrapolationIR::Error => 0.0,
+                };
+            }
+            if t_s > last.0 {
+                return match extrapolation {
+                    fullmag_ir::TimeEnvelopeExtrapolationIR::Zero => 0.0,
+                    fullmag_ir::TimeEnvelopeExtrapolationIR::Hold => last.1,
+                    fullmag_ir::TimeEnvelopeExtrapolationIR::Error => 0.0,
+                };
+            }
+            if t_s == first.0 {
+                return first.1;
+            }
+            if t_s == last.0 {
+                return last.1;
+            }
+            let upper = points
+                .partition_point(|&(t, _)| t <= t_s)
+                .min(points.len() - 1);
+            let lower = upper.saturating_sub(1);
+            let (t0, v0) = points[lower];
+            let (t1, v1) = points[upper];
+            match interpolation {
+                fullmag_ir::TimeEnvelopeInterpolationIR::Previous => v0,
+                fullmag_ir::TimeEnvelopeInterpolationIR::Linear => {
+                    let dt = (t1 - t0).max(1.0e-300);
+                    v0 + ((t_s - t0) / dt) * (v1 - v0)
+                }
+            }
+        }
+    }
+}
+
 /// Evaluate a `TimeEnvelopeIR` at simulation time `t_s`.
 pub fn eval_time_envelope(env: Option<&TimeEnvelopeIR>, t_s: f64) -> f64 {
     let Some(env) = env else {
@@ -80,16 +434,15 @@ pub fn eval_time_envelope(env: Option<&TimeEnvelopeIR>, t_s: f64) -> f64 {
             if t_s >= last.time_s {
                 return last.value;
             }
-            for w in points.windows(2) {
-                let p0 = &w[0];
-                let p1 = &w[1];
-                if t_s >= p0.time_s && t_s <= p1.time_s {
-                    let dt = (p1.time_s - p0.time_s).max(1.0e-300);
-                    let frac = (t_s - p0.time_s) / dt;
-                    return p0.value + frac * (p1.value - p0.value);
-                }
-            }
-            last.value
+            let upper = points
+                .partition_point(|p| p.time_s <= t_s)
+                .min(points.len() - 1);
+            let lower = upper.saturating_sub(1);
+            let p0 = &points[lower];
+            let p1 = &points[upper];
+            let dt = (p1.time_s - p0.time_s).max(1.0e-300);
+            let frac = (t_s - p0.time_s) / dt;
+            p0.value + frac * (p1.value - p0.value)
         }
         TimeEnvelopeIR::Sinc {
             amplitude,
@@ -101,7 +454,7 @@ pub fn eval_time_envelope(env: Option<&TimeEnvelopeIR>, t_s: f64) -> f64 {
             let s = if x.abs() < 1.0e-12 { 1.0 } else { x.sin() / x };
             offset + amplitude * s
         }
-        TimeEnvelopeIR::Tabulated { .. } => 1.0,
+        TimeEnvelopeIR::Tabulated { .. } => 0.0,
     }
 }
 
@@ -935,7 +1288,7 @@ enum CompiledAcousticDrive {
     Idt {
         frequency_hz: f64,
         phase_rad: f64,
-        envelope: Option<TimeEnvelopeIR>,
+        envelope: Option<CompiledTimeEnvelope>,
         /// `(axis 0..3, face_idx, force_per_unit_factor_N)`
         face_forces: Vec<(u8, usize, f64)>,
         /// `(ghost_idx, t_p_on_q_Pa, t_q_on_p_Pa)`
@@ -1187,10 +1540,14 @@ impl AcousticDriveEvaluator {
                         }
                     }
 
+                    let compiled_env = match envelope.as_ref() {
+                        Some(env) => Some(compile_time_envelope(env)?),
+                        None => None,
+                    };
                     drives.push(CompiledAcousticDrive::Idt {
                         frequency_hz: *frequency_hz,
                         phase_rad: *phase_rad,
-                        envelope: envelope.clone(),
+                        envelope: compiled_env,
                         face_forces,
                         ghost_tractions,
                     });
@@ -1392,8 +1749,9 @@ impl AcousticDriveEvaluator {
                     ghost_tractions: gts,
                     ..
                 } => {
-                    let fac = (2.0 * PI * frequency_hz * t_s + phase_rad).sin()
-                        * eval_time_envelope(envelope.as_ref(), t_s);
+                    // Per 0700-shared-magnetoelastic-semantics.md:257: cos(2*pi*f*t + phi) * envelope(t)
+                    let fac = (2.0 * PI * frequency_hz * t_s + phase_rad).cos()
+                        * eval_compiled_time_envelope(envelope.as_ref(), t_s);
                     if fac != 0.0 && !gts.is_empty() {
                         for &(g_idx, tp, tq) in gts {
                             ghost_tractions.t_p_on_q[g_idx] += fac * tp;
@@ -1454,8 +1812,8 @@ impl AcousticDriveEvaluator {
                         face_forces,
                         ..
                     } => {
-                        let fac = (2.0 * PI * frequency_hz * t_s + phase_rad).sin()
-                            * eval_time_envelope(envelope.as_ref(), t_s);
+                        let fac = (2.0 * PI * frequency_hz * t_s + phase_rad).cos()
+                            * eval_compiled_time_envelope(envelope.as_ref(), t_s);
                         if fac == 0.0 {
                             continue;
                         }

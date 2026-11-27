@@ -704,6 +704,15 @@ pub(crate) fn validate_executable_outputs(
         "H_rotated_dmi",
         "H_mel",
         "H_therm",
+        "FrozenSpins",
+        "frozen_spins",
+        "eden_ex",
+        "eden_demag",
+        "eden_ext",
+        "eden_ani",
+        "eden_dmi",
+        "eden_rotated_dmi",
+        "eden_total",
     ];
     let allowed_scalars = [
         "E_ex",
@@ -759,7 +768,8 @@ pub(crate) fn validate_executable_outputs(
                     && !mechanical_fields.contains(&name.as_str())
                     && !(enable_oersted && name == "H_oe")
                     && !(enable_antenna_field && name == "H_ant")
-                    && !(enable_regional_field_drive && name == "H_drive")
+                    && !(enable_regional_field_drive
+                        && (name == "H_drive" || name == "eden_drive"))
                     && !(allow_h_dmi_bulk && name == "H_dmi_bulk")
                     && !(enable_h_rotated_dmi && name == "H_rotated_dmi")
                     && !(enable_spin_transport && transport_fields.contains(&name.as_str()))
@@ -768,19 +778,21 @@ pub(crate) fn validate_executable_outputs(
                         "field output '{}' is not executable in the current executable path; allowed fields are m, H_ex, H_demag, demag_phi, H_ext, H_oe, H_dmi, H_dmi_bulk, H_mel, and H_eff",
                         name
                     ));
-                } else if name == "H_ex" && !enable_exchange {
-                    errors.push("field output 'H_ex' requires Exchange()".to_string());
-                } else if name == "H_demag" && !enable_demag {
-                    errors.push("field output 'H_demag' requires Demag()".to_string());
+                } else if (name == "H_ex" || name == "eden_ex") && !enable_exchange {
+                    errors.push(format!("field output '{name}' requires Exchange()"));
+                } else if (name == "H_demag" || name == "eden_demag") && !enable_demag {
+                    errors.push(format!("field output '{name}' requires Demag()"));
                 } else if name == "demag_phi" && !enable_demag {
                     errors.push("field output 'demag_phi' requires Demag()".to_string());
-                } else if name == "H_ext" && !enable_zeeman {
-                    errors.push("field output 'H_ext' requires Zeeman(...)".to_string());
-                } else if name == "H_dmi" && !enable_h_dmi {
-                    errors.push("field output 'H_dmi' requires InterfacialDmi(...)".to_string());
+                } else if (name == "H_ext" || name == "eden_ext") && !enable_zeeman {
+                    errors.push(format!("field output '{name}' requires Zeeman(...)"));
+                } else if (name == "H_dmi" || name == "eden_dmi") && !enable_h_dmi {
+                    errors.push(format!("field output '{name}' requires InterfacialDmi(...)"));
                 } else if name == "H_dmi_bulk" && !enable_h_dmi_bulk {
                     errors.push("field output 'H_dmi_bulk' requires BulkDmi(...)".to_string());
-                } else if name == "H_rotated_dmi" && !enable_h_rotated_dmi {
+                } else if (name == "H_rotated_dmi" || name == "eden_rotated_dmi")
+                    && !enable_h_rotated_dmi
+                {
                     errors.push(format!(
                         "field output '{name}' requires RotatedInterfacialDmi(...)"
                     ));

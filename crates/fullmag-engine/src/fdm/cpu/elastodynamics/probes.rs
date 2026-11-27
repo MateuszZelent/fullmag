@@ -14,24 +14,31 @@ use fullmag_ir::{
     MagnetostrictionLawIR, MechanicalBoundaryConditionIR, MechanicalDampingIR,
     ResolvedAbsorbingLayerPlanIR, ResolvedAcousticDrivePlanIR, ResolvedElasticMaterialPlanIR,
     ResolvedFdmMechanicalBcPlanIR, SpatialAbsorbingGeometryIR, SpatialAbsorbingLayerIR,
-    TimeEnvelopeIR,
+    TimeEnvelopeExtrapolationIR, TimeEnvelopeIR, TimeEnvelopeInterpolationIR,
 };
 
 use crate::magnetoelastic::{e_mel_density_single, h_mel_single_with_ms, MagnetoelasticParams};
 use crate::{EngineError, MU0};
 
-use super::absorbers_and_drives::{ade_cfs_pml_inverse_s, KB_J_PER_K};
+use super::absorbers_and_drives::{
+    ade_cfs_pml_inverse_s, compile_time_envelope, eval_compiled_time_envelope, KB_J_PER_K,
+};
 use super::boundary_closure::{
-    bdf_step_scalar, solve_boundary_ghost_closure, Bdf2SurfaceHistory, GhostClosureConfig,
+    bdf_step_scalar, solve_boundary_ghost_closure, solve_boundary_ghost_closure_with_source,
+    Bdf2SurfaceHistory, GhostClosureConfig,
 };
 use super::imex_z_hevi::{max_diag_precond_eig_3x3, pc2_companion_spectral_radius_3x3};
 use super::implicit_hht::apply_linear_stiffness_viscous_action;
 use super::staggered_grid::{
     bond_stress_matrix, compute_localized_interface_theta, kelvin_mandel_spectral_norm,
-    symmetric_eigenvalues_6x6, CellMagneticAnisotropy, ElasticMaterialData, StaggeredVirieuxGrid,
+    symmetric_eigenvalues_6x6, CellMagneticAnisotropy, ElasticMaterialData,
+    MechanicalMagneticSource, MultilayerCellOverlap, MultilayerOverlapTable, StaggeredVirieuxGrid,
 };
-use super::verlet_multirate::{evaluate_total_forces, ForceEvalScratch};
-use super::{FdmCpuElastodynamicsEngine, StaggeredMechanicalState};
+use super::verlet_multirate::{evaluate_total_forces, evaluate_total_forces_ex, ForceEvalScratch};
+use super::{
+    step_dp45_hermite_coupled, CoupledMechanicsTarget, CoupledMultirateStepConfig,
+    FdmCpuElastodynamicsEngine, MultilayerMagneticMapping, StaggeredMechanicalState,
+};
 
 fn mat6_to_upper21(m: &[[f64; 6]; 6]) -> [f64; 21] {
     let mut out = [0.0_f64; 21];
@@ -160,6 +167,9 @@ pub fn run_probe(case: &str) -> Result<String, EngineError> {
         "ade_cfs_pml_reflection" => probe_ade_cfs_pml_reflection(),
         "acoustic_drives_and_abl" => probe_acoustic_drives_and_abl(),
         "fdt_langevin_equipartition" => probe_fdt_langevin_equipartition(),
+        "lebedev4_triclinic_interface" => probe_lebedev4_triclinic_interface(),
+        "multilayer_partial_fill_adjoint" => probe_multilayer_partial_fill_adjoint(),
+        "lysmer_kuhlemeyer_and_tabulated_envelope" => probe_lysmer_kuhlemeyer_and_tabulated_envelope(),
         _ => Err(EngineError::new(format!(
             "unknown fdm-cpu-mechanics-probe case '{case}'"
         ))),
@@ -485,10 +495,158 @@ fn probe_viscous_hevi_pc2() -> Result<String, EngineError> {
     let e_stiff_f = vec_err(run_pc2_ode(2.0e5, 0.0005, 0.2, true), u_ref_stiff);
     let stiff_ratio = e_stiff_c / e_stiff_f.max(1.0e-30);
 
+    // Real production FdmCpuElastodynamicsEngine (ImexZHevi) with anisotropic Kelvin–Voigt viscosity
+    // on a thin 3D slab (dx = dy = 50 nm, dz = 2 nm) with free z+ surface and clamped z- base!
+    let c_slab = cubic_mat6(269.0e9, 107.7e9, 76.4e9);
+    let mut eta_aniso = [[0.0_f64; 6]; 6];
+    let eta0 = 0.02_f64; // Pa s -> nu ~ 4e-6 m^2/s -> stiff vertical parabolic CFL!
+    for i in 0..6 {
+        eta_aniso[i][i] = eta0;
+    }
+    // Strong anisotropic shear/normal Kelvin–Voigt cross-coupling:
+    eta_aniso[2][3] = 0.45 * eta0;
+    eta_aniso[3][2] = 0.45 * eta0;
+    eta_aniso[2][4] = 0.45 * eta0;
+    eta_aniso[4][2] = 0.45 * eta0;
+    eta_aniso[3][4] = 0.35 * eta0;
+    eta_aniso[4][3] = 0.35 * eta0;
+    let mut mat_imex = make_material_plan(
+        1,
+        "thin_slab",
+        false,
+        5170.0,
+        &c_slab,
+        MechanicalDampingIR::KelvinVoigt {
+            viscosity_voigt_pa_s: mat6_to_upper21(&eta_aniso),
+        },
+        None,
+        false,
+        false,
+    );
+    let eta_z_block = [
+        [eta_aniso[4][4], eta_aniso[4][3], eta_aniso[4][2]],
+        [eta_aniso[3][4], eta_aniso[3][3], eta_aniso[3][2]],
+        [eta_aniso[2][4], eta_aniso[2][3], eta_aniso[2][2]],
+    ];
+    mat_imex.alpha_kv_z = (2.0 * max_diag_precond_eig_3x3(&eta_z_block)).max(2.0);
+    let mut plan_imex = make_base_plan(
+        [3, 3, 4],
+        [50.0e-9, 50.0e-9, 2.0e-9],
+        FdmMechanicalLayoutIR::VirieuxSplitAnis,
+        FdmMechanicalModeIR::ImexZHevi,
+        vec![mat_imex],
+        vec![1; 36],
+    );
+    plan_imex.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+        object_id: Some("thin_slab".to_string()),
+        surface: "z-".to_string(),
+        bc: MechanicalBoundaryConditionIR::Clamped { surface: "z-".to_string() },
+    });
+    let mut eng_imex = FdmCpuElastodynamicsEngine::new(&plan_imex, [true, true, false])?;
+    let init_imex_state = |eng: &FdmCpuElastodynamicsEngine| -> StaggeredMechanicalState {
+        let mut st = eng.initial_state();
+        let lz = 4.0 * 2.0e-9;
+        for i in 0..eng.grid.n_fx {
+            if eng.grid.faces_x[i].active && !eng.grid.faces_x[i].is_dirichlet {
+                let z = eng.grid.face_position(0, i)[2];
+                st.ux[i] = 1.0e-12 * (0.5 * PI * z / lz).sin();
+            }
+        }
+        for i in 0..eng.grid.n_fz {
+            if eng.grid.faces_z[i].active && !eng.grid.faces_z[i].is_dirichlet {
+                let z = eng.grid.face_position(2, i)[2];
+                st.uz[i] = 0.6e-12 * (0.5 * PI * z / lz).sin();
+            }
+        }
+        st
+    };
+    let mut st_stiff = init_imex_state(&eng_imex);
+    let dt_stiff = (10.0 * eng_imex.dt_explicit_cfl_s).min(2.0e-12);
+    eng_imex.mechanical_dt = Some(dt_stiff);
+    let e_init = {
+        let r0 = eng_imex.reconstruct_cell_observables(&mut st_stiff, None, None, 0.0)?;
+        r0.energies.e_el + r0.energies.e_kin_el
+    };
+    for step in 0..40 {
+        eng_imex.advance_stage_subcycled(
+            &mut st_stiff,
+            step as f64 * dt_stiff,
+            dt_stiff,
+            None,
+            None,
+            None,
+        )?;
+    }
+    let e_final = {
+        let rf = eng_imex.reconstruct_cell_observables(&mut st_stiff, None, None, 40.0 * dt_stiff)?;
+        rf.energies.e_el + rf.energies.e_kin_el
+    };
+    let engine_stiff_stable = e_final.is_finite()
+        && e_init > 0.0
+        && e_final <= e_init * 1.02
+        && st_stiff.bdf2_hist.step_count >= 40;
+
+    // Resolved-regime temporal convergence on the real production ImexZHevi engine (weak viscosity -> O(dt^2))
+    let mut mat_res = make_material_plan(
+        1,
+        "thin_slab",
+        false,
+        5170.0,
+        &c_slab,
+        MechanicalDampingIR::KelvinVoigt {
+            viscosity_voigt_pa_s: mat6_to_upper21(&{
+                let mut e = [[0.0; 6]; 6];
+                for i in 0..6 {
+                    e[i][i] = 1.0e-4;
+                }
+                e[2][3] = 0.3e-4;
+                e[3][2] = 0.3e-4;
+                e
+            }),
+        },
+        None,
+        false,
+        false,
+    );
+    mat_res.alpha_kv_z = 4.0;
+    let mut plan_res = plan_imex.clone();
+    plan_res.materials_voigt_lab = vec![mat_res];
+    let mut eng_res = FdmCpuElastodynamicsEngine::new(&plan_res, [true, true, false])?;
+    let run_engine_t = |eng: &mut FdmCpuElastodynamicsEngine, n_steps: usize, t_tot: f64| -> Result<Vec<f64>, EngineError> {
+        let mut st = init_imex_state(eng);
+        let dt_s = t_tot / (n_steps as f64);
+        eng.mechanical_dt = Some(dt_s);
+        for k in 0..n_steps {
+            eng.advance_stage_subcycled(&mut st, k as f64 * dt_s, dt_s, None, None, None)?;
+        }
+        let mut out = st.ux;
+        out.extend_from_slice(&st.uy);
+        out.extend_from_slice(&st.uz);
+        Ok(out)
+    };
+    let t_conv = 4.0e-13_f64;
+    let u_eng_ref = run_engine_t(&mut eng_res, 64, t_conv)?;
+    let u_eng_c = run_engine_t(&mut eng_res, 8, t_conv)?;
+    let u_eng_f = run_engine_t(&mut eng_res, 16, t_conv)?;
+    let l2_diff = |a: &[f64], b: &[f64]| -> f64 {
+        a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f64>().sqrt()
+    };
+    let engine_resolved_order =
+        (l2_diff(&u_eng_c, &u_eng_ref) / l2_diff(&u_eng_f, &u_eng_ref).max(1.0e-30)).log2();
+
     Ok(format!(
         "{{\"alpha_kv_z\":{:.16e},\"spectral_radius_max\":{:.16e},\
-          \"resolved_error_ratio\":{:.16e},\"stiff_error_ratio\":{:.16e}}}",
-        alpha_kv_z, max_rad, resolved_ratio, stiff_ratio
+          \"resolved_error_ratio\":{:.16e},\"stiff_error_ratio\":{:.16e},\
+          \"engine_stiff_stable\":{},\"engine_stiff_energy_ratio\":{:.16e},\
+          \"engine_bdf2_steps\":{},\"engine_resolved_order\":{:.16e}}}",
+        alpha_kv_z,
+        max_rad,
+        resolved_ratio,
+        stiff_ratio,
+        engine_stiff_stable,
+        e_final / e_init.max(1.0e-30),
+        st_stiff.bdf2_hist.step_count,
+        engine_resolved_order
     ))
 }
 
@@ -633,6 +791,7 @@ fn probe_viscoelastic_bdf2_free_surface() -> Result<String, EngineError> {
         variant_b_max_iters: 512,
         variant_a_omega: 0.6,
         linear_homogeneous_only: false,
+        ..GhostClosureConfig::default()
     };
     let diag = solve_boundary_ghost_closure(
         &grid, &ux, &uy, &uz, None, None, None, None, None, false, false, cfg, &mut ghost,
@@ -703,9 +862,177 @@ fn probe_plane_stress_2d_anisotropic() -> Result<String, EngineError> {
         }
     }
 
+    // 2. Variational energy consistency with nonzero p_b(m) AND nonzero cell_drive_stress:
+    //    verify d(E_el + E_mel + E_drv)/dm == -mu0 * Ms * V * H_mel to < 1e-11!
+    let mut c_fm = cubic_mat6(269.0e9, 107.7e9, 76.4e9);
+    c_fm[0][3] = 35.0e9;
+    c_fm[3][0] = 35.0e9;
+    c_fm[1][4] = -25.0e9;
+    c_fm[4][1] = -25.0e9;
+    c_fm[5][2] = 20.0e9;
+    c_fm[2][5] = 20.0e9;
+    let mut eta_ps = [[0.0_f64; 6]; 6];
+    for i in 0..6 {
+        eta_ps[i][i] = 2.0e-3;
+    }
+    eta_ps[0][3] = 0.8e-3;
+    eta_ps[3][0] = 0.8e-3;
+    let mat_fm = make_material_plan(
+        1,
+        "ps2d_fm",
+        true,
+        5170.0,
+        &c_fm,
+        MechanicalDampingIR::KelvinVoigt {
+            viscosity_voigt_pa_s: mat6_to_upper21(&eta_ps),
+        },
+        Some(MagnetostrictionLawIR::Cubic {
+            name: "yig".to_string(),
+            b1: 3.48e5,
+            b2: 6.96e5,
+        }),
+        false,
+        false,
+    );
+    let mut plan_fm = make_base_plan(
+        [2, 2, 1],
+        [10.0e-9, 10.0e-9, 2.0e-9],
+        FdmMechanicalLayoutIR::PlaneStress2D,
+        FdmMechanicalModeIR::VerletSubcycled,
+        vec![mat_fm],
+        vec![1; 4],
+    );
+    // Add nonzero cell drive stress (including out-of-plane sigma_zz!)
+    plan_fm.acoustic_drives.push(ResolvedAcousticDrivePlanIR {
+        drive_id: "drv_ps2d".to_string(),
+        object_id: "ps2d_fm".to_string(),
+        geometry_name: "ps2d_fm".to_string(),
+        drive: AcousticDriveIR::PicosecondLaserStrain {
+            drive_id: "drv_ps2d".to_string(),
+            object_id: "ps2d_fm".to_string(),
+            surface: "z+".to_string(),
+            sigma_peak_pa: 5.0e6,
+            absorption_depth_m: 1.0e-6,
+            spot_radius_m: None,
+            t0_s: 0.0,
+            tau_rise_s: 0.1e-9,
+            tau_cool_s: 100.0e-9,
+        },
+    });
+    let mut eng_fm = FdmCpuElastodynamicsEngine::new(&plan_fm, [false, false, false])?;
+    let mut st_fm = eng_fm.initial_state();
+    for i in 0..eng_fm.grid.n_fx {
+        let p = eng_fm.grid.face_position(0, i);
+        st_fm.ux[i] = 2.0e-6 * p[0] - 1.0e-6 * p[1];
+    }
+    for i in 0..eng_fm.grid.n_fy {
+        let p = eng_fm.grid.face_position(1, i);
+        st_fm.uy[i] = 1.5e-6 * p[0] + 3.0e-6 * p[1];
+    }
+    let ani_fm = vec![
+        CellMagneticAnisotropy {
+            ms: 140.0e3,
+            ku1: 0.0,
+            anis_u: [0.0, 0.0, 1.0],
+            kc1: 0.0,
+            cubic_rot: CellMagneticAnisotropy::identity_axes(),
+        };
+        4
+    ];
+    // Tilted m so p_zz, p_yz, p_xz are ALL strongly non-zero!
+    let m_base_raw = [0.48_f64, -0.52_f64, 0.706_f64];
+    let mn = (m_base_raw[0].powi(2) + m_base_raw[1].powi(2) + m_base_raw[2].powi(2)).sqrt();
+    let m_base = vec![[m_base_raw[0] / mn, m_base_raw[1] / mn, m_base_raw[2] / mn]; 4];
+    let dm_raw = [0.6_f64, 0.5_f64, -0.2_f64];
+    let dot_md = dm_raw[0] * m_base[0][0] + dm_raw[1] * m_base[0][1] + dm_raw[2] * m_base[0][2];
+    let dm_vec = vec![
+        [
+            dm_raw[0] - dot_md * m_base[0][0],
+            dm_raw[1] - dot_md * m_base[0][1],
+            dm_raw[2] - dot_md * m_base[0][2],
+        ];
+        4
+    ];
+    let mut h_ps = Vec::new();
+    let _sum_base = eng_fm.eval_h_mel_and_energies_on_mech_grid(
+        &mut st_fm,
+        &m_base,
+        &ani_fm,
+        0.5e-9,
+        &mut h_ps,
+    )?;
+    let ana_dm: f64 = (0..4)
+        .map(|c| {
+            -eng_fm.grid.vc
+                * MU0
+                * ani_fm[c].ms
+                * (h_ps[c][0] * dm_vec[c][0] + h_ps[c][1] * dm_vec[c][1] + h_ps[c][2] * dm_vec[c][2])
+        })
+        .sum();
+    // Evaluate total condensed potential U_cond(m) = E_el + E_mel + int p_drv . e*(u, m) dV!
+    let eval_u_ps2d = |eng: &mut FdmCpuElastodynamicsEngine, m_in: &[[f64; 3]]| -> Result<f64, EngineError> {
+        let mut st_tmp = st_fm.clone();
+        let mut h_tmp = Vec::new();
+        let s = eng.eval_h_mel_and_energies_on_mech_grid(&mut st_tmp, m_in, &ani_fm, 0.5e-9, &mut h_tmp)?;
+        // Add drive potential V_c * sum_c p_drv . e_v^*(c)
+        let mut e_drv = 0.0;
+        let rec = eng.reconstruct_cell_observables(&mut st_tmp, Some(m_in), Some(&ani_fm), 0.5e-9)?;
+        let drv = &eng.scratch.cell_drive_stress;
+        if !drv.is_empty() {
+            for c in 0..4 {
+                let et = rec.eps_tensor[c];
+                let ev = [et[0], et[1], et[2], 2.0 * et[3], 2.0 * et[4], 2.0 * et[5]];
+                for a in 0..6 {
+                    e_drv += eng.grid.vc * drv[c][a] * ev[a];
+                }
+            }
+        }
+        Ok(s.e_el + s.e_mel + e_drv)
+    };
+    let eps_m = 1.0e-4_f64;
+    let shift_m = |h: f64| -> Vec<[f64; 3]> {
+        m_base
+            .iter()
+            .zip(&dm_vec)
+            .map(|(mi, d)| [mi[0] + h * d[0], mi[1] + h * d[1], mi[2] + h * d[2]])
+            .collect()
+    };
+    let up1 = eval_u_ps2d(&mut eng_fm, &shift_m(eps_m))?;
+    let um1 = eval_u_ps2d(&mut eng_fm, &shift_m(-eps_m))?;
+    let up2 = eval_u_ps2d(&mut eng_fm, &shift_m(2.0 * eps_m))?;
+    let um2 = eval_u_ps2d(&mut eng_fm, &shift_m(-2.0 * eps_m))?;
+    let fd_dm = (8.0 * (up1 - um1) - (up2 - um2)) / (12.0 * eps_m);
+    let ps2d_variational_grad_rel_err = (fd_dm - ana_dm).abs() / fd_dm.abs().max(1.0e-30);
+
+    // 3. Condensed Kelvin–Voigt viscosity damping in PlaneStress2D (no drives, initial velocity -> energy decays!)
+    let mut plan_visc = plan_fm.clone();
+    plan_visc.acoustic_drives.clear();
+    let mut eng_visc = FdmCpuElastodynamicsEngine::new(&plan_visc, [false, false, false])?;
+    let mut st_v = eng_visc.initial_state();
+    for i in 0..eng_visc.grid.n_fx {
+        let p = eng_visc.grid.face_position(0, i);
+        st_v.ux[i] = 1.0e-12 * (p[0] * 1.0e8);
+        st_v.vx[i] = 1.0 * (p[0] * 1.0e8 - 1.0);
+    }
+    let e_v0 = {
+        let r = eng_visc.reconstruct_cell_observables(&mut st_v, None, None, 0.0)?;
+        r.energies.e_el + r.energies.e_kin_el
+    };
+    let dt_v = 0.25 * eng_visc.dt_explicit_cfl_s;
+    eng_visc.mechanical_dt = Some(dt_v);
+    for k in 0..40 {
+        eng_visc.advance_stage_subcycled(&mut st_v, k as f64 * dt_v, dt_v, None, None, None)?;
+    }
+    let e_v1 = {
+        let r = eng_visc.reconstruct_cell_observables(&mut st_v, None, None, 40.0 * dt_v)?;
+        r.energies.e_el + r.energies.e_kin_el
+    };
+    let ps2d_viscous_energy_ratio = e_v1 / e_v0.max(1.0e-30);
+
     Ok(format!(
-        "{{\"gamma_yz\":{:.16e},\"sigma_zz\":{:.16e},\"sigma_yz\":{:.16e},\"sigma_xz\":{:.16e}}}",
-        gamma_yz, sig3d[2], sig3d[3], sig3d[4]
+        "{{\"gamma_yz\":{:.16e},\"sigma_zz\":{:.16e},\"sigma_yz\":{:.16e},\"sigma_xz\":{:.16e},\
+          \"ps2d_variational_grad_rel_err\":{:.16e},\"ps2d_viscous_energy_ratio\":{:.16e}}}",
+        gamma_yz, sig3d[2], sig3d[3], sig3d[4], ps2d_variational_grad_rel_err, ps2d_viscous_energy_ratio
     ))
 }
 
@@ -1086,24 +1413,21 @@ fn probe_dp45_hermite_orders() -> Result<String, EngineError> {
     let alpha_g = 0.05_f64;
     let h_ext = [0.0_f64, 0.0, 1.0e6]; // strong field -> fast precession omega ~ 2.2e11 rad/s!
 
-    // Standard Dormand–Prince DP45 tableau (7 stages, FSAL: c_7 = 1, a_{7j} = b_j)
-    const C: [f64; 7] = [0.0, 1.0 / 5.0, 3.0 / 10.0, 4.0 / 5.0, 8.0 / 9.0, 1.0, 1.0];
-    const A21: f64 = 1.0 / 5.0;
-    const A3: [f64; 2] = [3.0 / 40.0, 9.0 / 40.0];
-    const A4: [f64; 3] = [44.0 / 45.0, -56.0 / 15.0, 32.0 / 9.0];
-    const A5: [f64; 4] = [19372.0 / 6561.0, -25360.0 / 2187.0, 64448.0 / 6561.0, -212.0 / 729.0];
-    const A6: [f64; 5] = [9017.0 / 3168.0, -355.0 / 33.0, 46732.0 / 5247.0, 49.0 / 176.0, -5103.0 / 18656.0];
-    const B: [f64; 6] = [35.0 / 384.0, 0.0, 500.0 / 1113.0, 125.0 / 192.0, -2187.0 / 6784.0, 11.0 / 84.0];
+    // Exercise the REAL production `step_dp45_hermite_coupled` directly (zero local DP45 reimplementation!).
+    let target = CoupledMechanicsTarget::SingleGrid {
+        ani_mech: &ani_mech,
+        mapping: None,
+    };
 
-    let llg_rhs = |eng: &mut FdmCpuElastodynamicsEngine,
-                   st: &mut StaggeredMechanicalState,
-                   m: &[[f64; 3]],
-                   t: f64|
-     -> Result<Vec<[f64; 3]>, EngineError> {
+    let llg_rhs_into = |eng: &mut FdmCpuElastodynamicsEngine,
+                        st: &mut StaggeredMechanicalState,
+                        m: &[[f64; 3]],
+                        t: f64,
+                        dm_out: &mut [[f64; 3]]|
+     -> Result<(), EngineError> {
         let mut h_mel = Vec::new();
         let _ = eng.eval_h_mel_and_energies_on_mech_grid(st, m, &ani_mech, t, &mut h_mel)?;
         let pre = -gamma_0 / (1.0 + alpha_g * alpha_g);
-        let mut dm = vec![[0.0; 3]; nc];
         for c in 0..nc {
             let hc = [
                 h_ext[0] + h_mel[c][0],
@@ -1121,32 +1445,16 @@ fn probe_dp45_hermite_orders() -> Result<String, EngineError> {
                 mc[2] * mxh[0] - mc[0] * mxh[2],
                 mc[0] * mxh[1] - mc[1] * mxh[0],
             ];
-            dm[c] = [
+            dm_out[c] = [
                 pre * (mxh[0] + alpha_g * mxmxh[0]),
                 pre * (mxh[1] + alpha_g * mxmxh[1]),
                 pre * (mxh[2] + alpha_g * mxmxh[2]),
             ];
         }
-        Ok(dm)
+        Ok(())
     };
 
-    let lin_comb = |base: &[[f64; 3]], h: f64, ks: &[(&Vec<[f64; 3]>, f64)]| -> Vec<[f64; 3]> {
-        let mut out = base.to_vec();
-        for &(k, w) in ks {
-            if w == 0.0 {
-                continue;
-            }
-            let s = h * w;
-            for i in 0..out.len() {
-                out[i][0] += s * k[i][0];
-                out[i][1] += s * k[i][1];
-                out[i][2] += s * k[i][2];
-            }
-        }
-        out
-    };
-
-    // Run DP45 + Hermite multirate over [0, T] with macro-step `h_macro` and mechanical substep `dt_mech`
+    // Run REAL production `step_dp45_hermite_coupled` over [0, T] with macro-step `h_macro` and `dt_mech`
     // (or `freeze_u = true` for frozen-strain order 5.0 test).
     let run_dp45 = |eng: &mut FdmCpuElastodynamicsEngine,
                     h_macro: f64,
@@ -1157,121 +1465,107 @@ fn probe_dp45_hermite_orders() -> Result<String, EngineError> {
         let m0_u = [0.6_f64, 0.5_f64, (1.0 - 0.36 - 0.25_f64).sqrt()];
         let mut m = vec![m0_u; nc];
         let mut st = eng.initial_state();
-        // Initial non-zero strain so frozen-strain test still has non-trivial H_mel!
         for i in 0..eng.grid.n_fx {
             if eng.grid.faces_x[i].active && !eng.grid.faces_x[i].is_dirichlet {
                 st.ux[i] = 1.0e-12 * (eng.grid.face_position(0, i)[0] * 1e8);
             }
         }
         eng.mechanical_dt = Some(dt_mech);
-        let mut k1 = llg_rhs(eng, &mut st, &m, 0.0)?;
+        let mut fsal_k1: Option<Vec<[f64; 3]>> = None;
         let mut fsal_reused = 0usize;
         let mut eta_u_positive = false;
+        let cfg = CoupledMultirateStepConfig {
+            atol_m: 1.0e-6,
+            rtol_m: 1.0e-6,
+            atol_u: 1.0e-18,
+            rtol_u: 1.0e-6,
+            renormalize_final_m: false,
+            freeze_mechanics: freeze_u,
+            force_accept: true,
+        };
 
         for step in 0..n_macro {
             let t0 = step as f64 * h_macro;
-            if step > 0 {
+            let out = step_dp45_hermite_coupled(
+                eng,
+                &mut st,
+                &mut m,
+                None,
+                &mut fsal_k1,
+                &target,
+                t0,
+                h_macro,
+                cfg,
+                &llg_rhs_into,
+            )?;
+            if out.fsal_reused {
                 fsal_reused += 1;
             }
-            let st_pre = st.clone();
-
-            // Helper for linear predictor trajectory m_pred(theta) = m + theta * h * k1 (03:674)
-            let m_lin = |th: f64| -> Vec<[f64; 3]> {
-                let mut out = vec![[0.0; 3]; nc];
-                for i in 0..nc {
-                    out[i] = [
-                        m[i][0] + th * h_macro * k1[i][0],
-                        m[i][1] + th * h_macro * k1[i][1],
-                        m[i][2] + th * h_macro * k1[i][2],
-                    ];
-                }
-                out
-            };
-
-            let mut st_pred = st_pre.clone();
-            // Stage 2 at c2
-            if !freeze_u {
-                let ma = m_lin(C[0]);
-                let mb = m_lin(C[1]);
-                eng.advance_stage_subcycled(&mut st_pred, t0, (C[1] - C[0]) * h_macro, Some(&ma), Some(&mb), Some(&ani_mech))?;
+            if out.eta_u > 0.0 {
+                eta_u_positive = true;
             }
-            let m2 = lin_comb(&m, h_macro, &[(&k1, A21)]);
-            let k2 = llg_rhs(eng, &mut st_pred, &m2, t0 + C[1] * h_macro)?;
-
-            // Stage 3 at c3
-            if !freeze_u {
-                let ma = m_lin(C[1]);
-                let mb = m_lin(C[2]);
-                eng.advance_stage_subcycled(&mut st_pred, t0 + C[1] * h_macro, (C[2] - C[1]) * h_macro, Some(&ma), Some(&mb), Some(&ani_mech))?;
-            }
-            let m3 = lin_comb(&m, h_macro, &[(&k1, A3[0]), (&k2, A3[1])]);
-            let k3 = llg_rhs(eng, &mut st_pred, &m3, t0 + C[2] * h_macro)?;
-
-            // Stage 4 at c4
-            if !freeze_u {
-                let ma = m_lin(C[2]);
-                let mb = m_lin(C[3]);
-                eng.advance_stage_subcycled(&mut st_pred, t0 + C[2] * h_macro, (C[3] - C[2]) * h_macro, Some(&ma), Some(&mb), Some(&ani_mech))?;
-            }
-            let m4 = lin_comb(&m, h_macro, &[(&k1, A4[0]), (&k2, A4[1]), (&k3, A4[2])]);
-            let k4 = llg_rhs(eng, &mut st_pred, &m4, t0 + C[3] * h_macro)?;
-
-            // Stage 5 at c5
-            if !freeze_u {
-                let ma = m_lin(C[3]);
-                let mb = m_lin(C[4]);
-                eng.advance_stage_subcycled(&mut st_pred, t0 + C[3] * h_macro, (C[4] - C[3]) * h_macro, Some(&ma), Some(&mb), Some(&ani_mech))?;
-            }
-            let m5 = lin_comb(&m, h_macro, &[(&k1, A5[0]), (&k2, A5[1]), (&k3, A5[2]), (&k4, A5[3])]);
-            let k5 = llg_rhs(eng, &mut st_pred, &m5, t0 + C[4] * h_macro)?;
-
-            // Stage 6 at c6 = 1
-            if !freeze_u {
-                let ma = m_lin(C[4]);
-                let mb = m_lin(C[5]);
-                eng.advance_stage_subcycled(&mut st_pred, t0 + C[4] * h_macro, (C[5] - C[4]) * h_macro, Some(&ma), Some(&mb), Some(&ani_mech))?;
-            }
-            let m6 = lin_comb(&m, h_macro, &[(&k1, A6[0]), (&k2, A6[1]), (&k3, A6[2]), (&k4, A6[3]), (&k5, A6[4])]);
-            let k6 = llg_rhs(eng, &mut st_pred, &m6, t0 + C[5] * h_macro)?;
-
-            // 5th-order magnetic update
-            let m_next = lin_comb(
-                &m,
-                h_macro,
-                &[(&k1, B[0]), (&k2, B[1]), (&k3, B[2]), (&k4, B[3]), (&k5, B[4]), (&k6, B[5])],
-            );
-
-            // Mandatory cubic Hermite corrector BEFORE FSAL K_7 (03:679)!
-            if !freeze_u {
-                let h_dm0: Vec<[f64; 3]> = k1.iter().map(|v| [h_macro * v[0], h_macro * v[1], h_macro * v[2]]).collect();
-                let h_dm1: Vec<[f64; 3]> = k6.iter().map(|v| [h_macro * v[0], h_macro * v[1], h_macro * v[2]]).collect();
-                let mut st_corr = st_pre.clone();
-                let eta_u = eng.advance_hermite_corrector(
-                    &st_pre,
-                    &st_pred,
-                    &mut st_corr,
-                    t0,
-                    h_macro,
-                    &m,
-                    &h_dm0,
-                    &m6,
-                    &h_dm1,
-                    Some(&ani_mech),
-                    1.0e-18,
-                    1.0e-6,
-                )?;
-                if eta_u > 0.0 {
-                    eta_u_positive = true;
-                }
-                st = st_corr;
-            }
-            // FSAL stage K_7 = f(m_{n+1}, u^{n+1,corr}, t_{n+1}) -> directly becomes K_1 of next step!
-            let k7 = llg_rhs(eng, &mut st, &m_next, t0 + h_macro)?;
-            m = m_next;
-            k1 = k7;
         }
         Ok((m, st.ux, fsal_reused, eta_u_positive))
     };
+
+    // Also verify REAL adaptive rejection + transactional StaggeredMechanicalState rollback when h is too large!
+    let mut adaptive_rollback_verified = false;
+    {
+        let m0_u = [0.6_f64, 0.5_f64, (1.0 - 0.36 - 0.25_f64).sqrt()];
+        let mut m_ad = vec![m0_u; nc];
+        let mut st_ad = engine.initial_state();
+        for i in 0..engine.grid.n_fx {
+            if engine.grid.faces_x[i].active && !engine.grid.faces_x[i].is_dirichlet {
+                st_ad.ux[i] = 1.0e-12 * (engine.grid.face_position(0, i)[0] * 1e8);
+            }
+        }
+        let ux_before = st_ad.ux.clone();
+        let step_before = st_ad.step_counter;
+        engine.mechanical_dt = Some(0.5e-12);
+        let mut fsal_ad: Option<Vec<[f64; 3]>> = None;
+        let strict_cfg = CoupledMultirateStepConfig {
+            atol_m: 1.0e-7,
+            rtol_m: 1.0e-7,
+            atol_u: 1.0e-20,
+            rtol_u: 1.0e-7,
+            renormalize_final_m: true,
+            freeze_mechanics: false,
+            force_accept: false,
+        };
+        let rej = step_dp45_hermite_coupled(
+            &mut engine,
+            &mut st_ad,
+            &mut m_ad,
+            None,
+            &mut fsal_ad,
+            &target,
+            0.0,
+            2.0e-11,
+            strict_cfg,
+            &llg_rhs_into,
+        )?;
+        if !rej.accepted
+            && rej.eta_total > 1.0
+            && st_ad.ux == ux_before
+            && st_ad.step_counter == step_before
+            && fsal_ad.is_some()
+        {
+            // Retry at smaller step reusing FSAL k1 -> must accept!
+            let acc = step_dp45_hermite_coupled(
+                &mut engine,
+                &mut st_ad,
+                &mut m_ad,
+                None,
+                &mut fsal_ad,
+                &target,
+                0.0,
+                2.0e-14,
+                strict_cfg,
+                &llg_rhs_into,
+            )?;
+            adaptive_rollback_verified = acc.accepted && acc.fsal_reused && acc.eta_total <= 1.0;
+        }
+    }
 
     let err_m_u = |a: &(Vec<[f64; 3]>, Vec<f64>, usize, bool),
                    b: &(Vec<[f64; 3]>, Vec<f64>, usize, bool),
@@ -1322,8 +1616,8 @@ fn probe_dp45_hermite_orders() -> Result<String, EngineError> {
     Ok(format!(
         "{{\"order_fixed_ratio\":{:.16e},\"order_subcycled\":{:.16e},\
           \"order_frozen_strain\":{:.16e},\"fsal_reused_steps\":{},\
-          \"hermite_eta_u_positive\":{}}}",
-        order_fixed, order_sub, order_frozen, f1.2, f1.3
+          \"hermite_eta_u_positive\":{},\"adaptive_rollback_verified\":{}}}",
+        order_fixed, order_sub, order_frozen, f1.2, f1.3, adaptive_rollback_verified
     ))
 }
 
@@ -1698,12 +1992,656 @@ fn probe_fdt_langevin_equipartition() -> Result<String, EngineError> {
     let mean_epot_per_mode = (sum_epot / samples as f64) / n_dof as f64;
     let mean_etot_per_mode = mean_ekin_per_mode + mean_epot_per_mode;
 
+    // Also verify FDT thermal bath equipartition on ImexZHevi and ImplicitHht (Finding 8)!
+    let mut plan_imex = plan.clone();
+    plan_imex.mode = FdmMechanicalModeIR::ImexZHevi;
+    let mut eng_imex = FdmCpuElastodynamicsEngine::new(&plan_imex, [false, true, true])?;
+    let mut st_imex = eng_imex.initial_state();
+    eng_imex.mechanical_dt = Some(dt);
+    let mut sum_ekin_imex = 0.0_f64;
+    for step in 0..3000 {
+        eng_imex.advance_stage_subcycled(&mut st_imex, step as f64 * dt, dt, None, None, None)?;
+        if step >= 600 {
+            sum_ekin_imex += eng_imex.grid.kinetic_energy(&st_imex.vx, &st_imex.vy, &st_imex.vz);
+        }
+    }
+    let imex_ekin_ratio = ((sum_ekin_imex / 2400.0) / n_dof as f64) / (0.5 * kbt);
+
+    let mut plan_hht = plan.clone();
+    plan_hht.mode = FdmMechanicalModeIR::ImplicitHht;
+    plan_hht.hht_alpha = 0.0;
+    let mut eng_hht = FdmCpuElastodynamicsEngine::new(&plan_hht, [false, true, true])?;
+    let mut st_hht = eng_hht.initial_state();
+    let dt_hht = 5.0e-13_f64;
+    eng_hht.mechanical_dt = Some(dt_hht);
+    let mut sum_ekin_hht = 0.0_f64;
+    for step in 0..2000 {
+        eng_hht.advance_stage_subcycled(&mut st_hht, step as f64 * dt_hht, dt_hht, None, None, None)?;
+        if step >= 400 {
+            sum_ekin_hht += eng_hht.grid.kinetic_energy(&st_hht.vx, &st_hht.vy, &st_hht.vz);
+        }
+    }
+    let hht_ekin_ratio = ((sum_ekin_hht / 1600.0) / n_dof as f64) / (0.5 * kbt);
+
     Ok(format!(
         "{{\"nonzero_mode_count\":{},\"mean_ekin_over_half_kbt\":{:.16e},\
-          \"mean_epot_over_half_kbt\":{:.16e},\"mean_etot_over_kbt\":{:.16e}}}",
+          \"mean_epot_over_half_kbt\":{:.16e},\"mean_etot_over_kbt\":{:.16e},\
+          \"imex_ekin_over_half_kbt\":{:.16e},\"hht_ekin_over_half_kbt\":{:.16e}}}",
         n_dof,
         mean_ekin_per_mode / (0.5 * kbt),
         mean_epot_per_mode / (0.5 * kbt),
-        mean_etot_per_mode / kbt
+        mean_etot_per_mode / kbt,
+        imex_ekin_ratio,
+        hht_ekin_ratio
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Probe 12: Real 4-subgrid Lebedev4Grid on heterogeneous triclinic interface
+// ---------------------------------------------------------------------------
+fn probe_lebedev4_triclinic_interface() -> Result<String, EngineError> {
+    // Heterogeneous triclinic A/B checkerboard in 3D with strong off-diagonal couplings!
+    let mut c_a = cubic_mat6(269.0e9, 107.7e9, 76.4e9);
+    c_a[0][3] = 32.0e9;
+    c_a[3][0] = 32.0e9;
+    c_a[0][5] = 45.0e9;
+    c_a[5][0] = 45.0e9;
+    c_a[1][4] = -28.0e9;
+    c_a[4][1] = -28.0e9;
+    c_a[3][5] = 22.0e9;
+    c_a[5][3] = 22.0e9;
+
+    let mut c_b = isotropic_mat6(40.0e9, 0.28);
+    c_b[0][4] = -6.0e9;
+    c_b[4][0] = -6.0e9;
+    c_b[2][5] = 5.0e9;
+    c_b[5][2] = 5.0e9;
+
+    let mat_a = make_material_plan(
+        1,
+        "triclinic_A",
+        true,
+        5170.0,
+        &c_a,
+        MechanicalDampingIR::None,
+        Some(MagnetostrictionLawIR::Cubic {
+            name: "yig".to_string(),
+            b1: 3.48e5,
+            b2: 6.96e5,
+        }),
+        true,
+        false,
+    );
+    let mat_b = make_material_plan(
+        2,
+        "triclinic_B",
+        false,
+        2400.0,
+        &c_b,
+        MechanicalDampingIR::None,
+        None,
+        false,
+        false,
+    );
+    let mut mask = Vec::with_capacity(8);
+    for iz in 0..2 {
+        for iy in 0..2 {
+            for ix in 0..2 {
+                mask.push(if (ix + iy + iz) % 2 == 0 { 1 } else { 2 });
+            }
+        }
+    }
+    let mut plan = make_base_plan(
+        [2, 2, 2],
+        [10.0e-9; 3],
+        FdmMechanicalLayoutIR::Lebedev4Grid,
+        FdmMechanicalModeIR::VerletSubcycled,
+        vec![mat_a, mat_b],
+        mask,
+    );
+    plan.include_lattice_rotation = true;
+    plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+        object_id: None,
+        surface: "z-".to_string(),
+        bc: MechanicalBoundaryConditionIR::Clamped { surface: "z-".to_string() },
+    });
+
+    let mut engine = FdmCpuElastodynamicsEngine::new(&plan, [false, false, false])?;
+    let leb = engine
+        .lebedev
+        .as_ref()
+        .ok_or_else(|| EngineError::new("expected Lebedev4Grid to be active"))?
+        .clone();
+    let theta_all_one = engine.grid.theta_cell.iter().all(|&t| (t - 1.0).abs() <= 1.0e-15);
+
+    let ani_mech = vec![
+        CellMagneticAnisotropy {
+            ms: 140.0e3,
+            ku1: 1.5e5,
+            anis_u: [0.0, 0.0, 1.0],
+            kc1: -5.0e4,
+            cubic_rot: CellMagneticAnisotropy::identity_axes(),
+        };
+        8
+    ];
+    let m_field = vec![[0.6_f64, 0.48_f64, (1.0 - 0.36 - 0.2304_f64).sqrt()]; 8];
+
+    // 1. Check strict SPD elastic energy and central-FD power identity `<F, v> == -dU/du . v`!
+    let mut st = engine.initial_state();
+    {
+        let ls = st.lebedev.as_mut().unwrap();
+        for s in 0..4 {
+            for (i, n) in leb.disp_nodes[s].iter().enumerate() {
+                if !n.active {
+                    continue;
+                }
+                let p = n.pos;
+                let u_val = [
+                    1.0e-12 * (0.4 * p[0] * 1e8 + 0.7 * p[1] * 1e8 + 0.3 * p[2] * 1e8),
+                    1.0e-12 * (-0.5 * p[0] * 1e8 + 0.6 * p[1] * 1e8 + 0.2 * p[2] * 1e8),
+                    1.0e-12 * (0.3 * p[0] * 1e8 - 0.4 * p[1] * 1e8 + 0.8 * p[2] * 1e8),
+                ];
+                let v_val = [
+                    1.0e-3 * (0.5 * p[0] * 1e8 - 0.3 * p[1] * 1e8 + 0.6 * p[2] * 1e8),
+                    1.0e-3 * (0.2 * p[0] * 1e8 + 0.4 * p[1] * 1e8 - 0.5 * p[2] * 1e8),
+                    1.0e-3 * (-0.4 * p[0] * 1e8 + 0.7 * p[1] * 1e8 + 0.2 * p[2] * 1e8),
+                ];
+                for a in 0..3 {
+                    if !n.dirichlet_mask[a] {
+                        ls.u[s][i][a] = u_val[a];
+                        ls.v[s][i][a] = v_val[a];
+                    }
+                }
+            }
+        }
+    }
+    let ls_ref = st.lebedev.as_ref().unwrap().clone();
+    let mut f_buf: [Vec<[f64; 3]>; 4] = std::array::from_fn(|s| vec![[0.0; 3]; leb.disp_nodes[s].len()]);
+    let (e_el0, _e_mel0) = leb.evaluate_forces_and_energies(
+        &ls_ref.u,
+        None,
+        Some(&m_field),
+        Some(&ani_mech),
+        None,
+        true,
+        Some(&mut f_buf),
+        None,
+    );
+    let mut f_dot_v = 0.0;
+    for s in 0..4 {
+        for i in 0..f_buf[s].len() {
+            for a in 0..3 {
+                f_dot_v += f_buf[s][i][a] * ls_ref.v[s][i][a];
+            }
+        }
+    }
+    let eps_u = 1.0e-12_f64;
+    let mut u_p = ls_ref.u.clone();
+    let mut u_m = ls_ref.u.clone();
+    for s in 0..4 {
+        for i in 0..u_p[s].len() {
+            for a in 0..3 {
+                u_p[s][i][a] += eps_u * ls_ref.v[s][i][a];
+                u_m[s][i][a] -= eps_u * ls_ref.v[s][i][a];
+            }
+        }
+    }
+    let (ep_el, ep_mel) = leb.evaluate_forces_and_energies(
+        &u_p,
+        None,
+        Some(&m_field),
+        Some(&ani_mech),
+        None,
+        true,
+        None,
+        None,
+    );
+    let (em_el, em_mel) = leb.evaluate_forces_and_energies(
+        &u_m,
+        None,
+        Some(&m_field),
+        Some(&ani_mech),
+        None,
+        true,
+        None,
+        None,
+    );
+    let fd_du = ((ep_el + ep_mel) - (em_el + em_mel)) / (2.0 * eps_u);
+    let force_fd_rel_err = (fd_du + f_dot_v).abs() / fd_du.abs().max(1.0e-30);
+
+    // 2. Symplectic Verlet evolution on real Lebedev4Grid over 100 steps -> strictly bounded total energy!
+    let dt = 0.10 * engine.dt_explicit_cfl_s;
+    engine.mechanical_dt = Some(dt);
+    let mut h_tmp = Vec::new();
+    let s0 = engine.eval_h_mel_and_energies_on_mech_grid(&mut st, &m_field, &ani_mech, 0.0, &mut h_tmp)?;
+    let e_tot_0 = s0.e_el + s0.e_mel + s0.e_kin_el;
+    let mut max_rel_drift = 0.0_f64;
+    for k in 0..100 {
+        engine.advance_stage_subcycled(
+            &mut st,
+            k as f64 * dt,
+            dt,
+            Some(&m_field),
+            Some(&m_field),
+            Some(&ani_mech),
+        )?;
+        let sk = engine.eval_h_mel_and_energies_on_mech_grid(
+            &mut st,
+            &m_field,
+            &ani_mech,
+            (k + 1) as f64 * dt,
+            &mut h_tmp,
+        )?;
+        let e_tot_k = sk.e_el + sk.e_mel + sk.e_kin_el;
+        max_rel_drift = max_rel_drift.max((e_tot_k - e_tot_0).abs() / e_tot_0.abs().max(1.0e-30));
+    }
+
+    // 3. Quasistatic equilibrium solve on Lebedev4Grid
+    let mut st_qs = engine.initial_state();
+    let qs_rep = engine.solve_quasistatic(&mut st_qs, Some(&m_field), Some(&ani_mech), 0.0)?;
+
+    Ok(format!(
+        "{{\"lebedev_active\":true,\"theta_all_one\":{},\"elastic_energy_initial\":{:.16e},\
+          \"force_fd_rel_err\":{:.16e},\"verlet_max_energy_drift\":{:.16e},\
+          \"quasistatic_rel_residual\":{:.16e}}}",
+        theta_all_one, e_el0, force_fd_rel_err, max_rel_drift, qs_rep.rel_residual
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Probe 13: Multilayer exact partial-fill (f_c = 0.5) & overlapping-layer adjointness
+// ---------------------------------------------------------------------------
+fn probe_multilayer_partial_fill_adjoint() -> Result<String, EngineError> {
+    let c_yig = cubic_mat6(269.0e9, 107.7e9, 76.4e9);
+    let mat = make_material_plan(
+        1,
+        "ml_slab",
+        true,
+        5170.0,
+        &c_yig,
+        MechanicalDampingIR::None,
+        Some(MagnetostrictionLawIR::Cubic {
+            name: "yig".to_string(),
+            b1: 3.48e5,
+            b2: 6.96e5,
+        }),
+        true,
+        false,
+    );
+    let mut plan = make_base_plan(
+        [2, 2, 2],
+        [10.0e-9; 3],
+        FdmMechanicalLayoutIR::VirieuxSplitAnis,
+        FdmMechanicalModeIR::VerletSubcycled,
+        vec![mat],
+        vec![1; 8],
+    );
+    plan.include_lattice_rotation = true;
+    let engine = FdmCpuElastodynamicsEngine::new(&plan, [false, false, false])?;
+    let grid = &engine.grid;
+    let nc = grid.cell_count();
+    let vc = grid.vc;
+
+    // Layer 0: partial fill f_c = 0.5 on cells 0..4 (z=0), V_nat = 0.5 * vc, Ms = 140 kA/m, Ku1 = 2e5, u = [0, 0, 1]
+    // Layer 1: overlaps cells 2..6 (f_c = 0.35 on cells 2,3; f_c = 0.75 on cells 4,5), Ms = 800 kA/m,
+    //          Ku1 = 4.5e5, u = [1/sqrt(2), 1/sqrt(2), 0], Kc1 = -6e4, rotated cubic axes!
+    let mut cell_overlaps = vec![Vec::new(); nc];
+    for c in 0..4 {
+        cell_overlaps[c].push(MultilayerCellOverlap {
+            layer: 0,
+            native_idx: c,
+            overlap_vol: 0.5 * vc,
+        });
+    }
+    for (idx, &c) in [2usize, 3, 4, 5].iter().enumerate() {
+        let frac = if c < 4 { 0.35 } else { 0.75 };
+        cell_overlaps[c].push(MultilayerCellOverlap {
+            layer: 1,
+            native_idx: idx,
+            overlap_vol: frac * vc,
+        });
+    }
+    let inv_s2 = 1.0 / 2.0_f64.sqrt();
+    let ani_l0 = vec![
+        CellMagneticAnisotropy {
+            ms: 140.0e3,
+            ku1: 2.0e5,
+            anis_u: [0.0, 0.0, 1.0],
+            kc1: -3.0e4,
+            cubic_rot: CellMagneticAnisotropy::identity_axes(),
+        };
+        4
+    ];
+    let ani_l1 = vec![
+        CellMagneticAnisotropy {
+            ms: 800.0e3,
+            ku1: 4.5e5,
+            anis_u: [inv_s2, inv_s2, 0.0],
+            kc1: -6.0e4,
+            cubic_rot: CellMagneticAnisotropy::rotation_from_two_axes([1.0, 0.4, -0.2], [-0.4, 1.0, 0.3]),
+        };
+        4
+    ];
+    let table = MultilayerOverlapTable {
+        cell_overlaps,
+        layer_anis: vec![ani_l0, ani_l1],
+        layer_native_volumes: vec![0.5 * vc, 0.6 * vc],
+    };
+    let mapping = MultilayerMagneticMapping::from_overlap_table(table, vec![[2, 2, 1], [2, 2, 1]]);
+
+    // Non-uniform smooth displacement u, velocity v, and distinct layer magnetizations m0, m1 + tangents dm0, dm1
+    let mut ux = vec![0.0; grid.n_fx];
+    let mut uy = vec![0.0; grid.n_fy];
+    let mut uz = vec![0.0; grid.n_fz];
+    let mut vx = vec![0.0; grid.n_fx];
+    let mut vy = vec![0.0; grid.n_fy];
+    let mut vz = vec![0.0; grid.n_fz];
+    for i in 0..grid.n_fx {
+        let p = grid.face_position(0, i);
+        let (x, y, z) = (p[0] * 1e8, p[1] * 1e8, p[2] * 1e8);
+        ux[i] = 1e-13 * (0.4 * x + 0.6 * y - 0.3 * z + 0.15 * y * z);
+        vx[i] = 1e-3 * (0.3 * x - 0.7 * y + 0.5 * z);
+    }
+    for i in 0..grid.n_fy {
+        let p = grid.face_position(1, i);
+        let (x, y, z) = (p[0] * 1e8, p[1] * 1e8, p[2] * 1e8);
+        uy[i] = 1e-13 * (-0.5 * x + 0.3 * y + 0.7 * z - 0.1 * x * z);
+        vy[i] = 1e-3 * (0.5 * x + 0.6 * y - 0.4 * z);
+    }
+    for i in 0..grid.n_fz {
+        let p = grid.face_position(2, i);
+        let (x, y, z) = (p[0] * 1e8, p[1] * 1e8, p[2] * 1e8);
+        uz[i] = 1e-13 * (0.6 * x - 0.2 * y + 0.5 * z + 0.2 * x * y);
+        vz[i] = 1e-3 * (-0.6 * x + 0.4 * y + 0.3 * z);
+    }
+
+    let make_m_dm = |seed: f64| -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+        let mut mv = Vec::with_capacity(4);
+        let mut dmv = Vec::with_capacity(4);
+        for i in 0..4 {
+            let f = seed + i as f64 * 0.37;
+            let raw = [0.5 + 0.3 * f.sin(), -0.4 + 0.25 * f.cos(), 0.7 + 0.1 * (2.0 * f).sin()];
+            let n = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]).sqrt();
+            let mi = [raw[0] / n, raw[1] / n, raw[2] / n];
+            let tr = [0.7 * f.cos(), 0.4 * f.sin(), -0.5];
+            let dot = tr[0] * mi[0] + tr[1] * mi[1] + tr[2] * mi[2];
+            mv.push(mi);
+            dmv.push([tr[0] - dot * mi[0], tr[1] - dot * mi[1], tr[2] - dot * mi[2]]);
+        }
+        (mv, dmv)
+    };
+    let (m0, dm0) = make_m_dm(0.5);
+    let (m1, dm1) = make_m_dm(2.1);
+
+    let eval_u_ml = |ux_i: &[f64],
+                     uy_i: &[f64],
+                     uz_i: &[f64],
+                     ml0: &[[f64; 3]],
+                     ml1: &[[f64; 3]]|
+     -> Result<f64, EngineError> {
+        let refs = [ml0, ml1];
+        let src = MechanicalMagneticSource::Multilayer {
+            table: &mapping.table,
+            layer_ms: &refs,
+        };
+        let mut g = vec![0.0; grid.ghost_edges.len()];
+        solve_boundary_ghost_closure_with_source(
+            grid, ux_i, uy_i, uz_i, src, None, None, None, false, false,
+            GhostClosureConfig::default(), &mut g,
+        )?;
+        let mut ee = [Vec::new(), Vec::new(), Vec::new()];
+        let mut eo = [Vec::new(), Vec::new(), Vec::new()];
+        grid.compute_edge_kinematics(ux_i, uy_i, uz_i, &g, false, &mut ee, &mut eo);
+        let mut ce = vec![[0.0; 6]; nc];
+        let mut co = vec![[0.0; 3]; nc];
+        grid.compute_cell_strains_and_rotations(ux_i, uy_i, uz_i, &ee, &eo, &mut ce, &mut co);
+        let e_el = grid.evaluate_elastic_energy_with_mag_source(&ce, &ee, src, None, false);
+        let e_mel = grid.accumulate_h_mel_multilayer(
+            &mapping.table,
+            &refs,
+            &ce,
+            &co,
+            None,
+            false,
+            None,
+            None,
+        );
+        Ok(e_el + e_mel)
+    };
+
+    // Analytical forces F and layer H_mel
+    let refs = [m0.as_slice(), m1.as_slice()];
+    let src = MechanicalMagneticSource::Multilayer {
+        table: &mapping.table,
+        layer_ms: &refs,
+    };
+    let mut ghost = vec![0.0; grid.ghost_edges.len()];
+    let mut bdf_h = Bdf2SurfaceHistory::zeros(grid.ghost_edges.len());
+    let mut pml_s = super::absorbers_and_drives::AdeCfsPmlState::default();
+    let mut scratch = ForceEvalScratch::default();
+    let mut fx = vec![0.0; grid.n_fx];
+    let mut fy = vec![0.0; grid.n_fy];
+    let mut fz = vec![0.0; grid.n_fz];
+    let zvx = vec![0.0; grid.n_fx];
+    let zvy = vec![0.0; grid.n_fy];
+    let zvz = vec![0.0; grid.n_fz];
+    evaluate_total_forces_ex(
+        grid, &ux, &uy, &uz, &zvx, &zvy, &zvz, src,
+        &engine.drives, &engine.pml, &engine.thermal, 0.0, 0.0, 0, false, false,
+        &mut ghost, &mut bdf_h, &mut pml_s, &mut scratch, &mut fx, &mut fy, &mut fz,
+    )?;
+
+    // Check force FD: -<F, v> == dU/du . v
+    let neg_f_dot_v: f64 = -(fx.iter().zip(&vx).map(|(a, b)| a * b).sum::<f64>()
+        + fy.iter().zip(&vy).map(|(a, b)| a * b).sum::<f64>()
+        + fz.iter().zip(&vz).map(|(a, b)| a * b).sum::<f64>());
+    let eps_u = 1.0e-13_f64;
+    let uxp: Vec<f64> = ux.iter().zip(&vx).map(|(u, v)| u + eps_u * v).collect();
+    let uyp: Vec<f64> = uy.iter().zip(&vy).map(|(u, v)| u + eps_u * v).collect();
+    let uzp: Vec<f64> = uz.iter().zip(&vz).map(|(u, v)| u + eps_u * v).collect();
+    let uxm: Vec<f64> = ux.iter().zip(&vx).map(|(u, v)| u - eps_u * v).collect();
+    let uym: Vec<f64> = uy.iter().zip(&vy).map(|(u, v)| u - eps_u * v).collect();
+    let uzm: Vec<f64> = uz.iter().zip(&vz).map(|(u, v)| u - eps_u * v).collect();
+    let fd_du = (eval_u_ml(&uxp, &uyp, &uzp, &m0, &m1)? - eval_u_ml(&uxm, &uym, &uzm, &m0, &m1)?)
+        / (2.0 * eps_u);
+    let fd_force_rel_err = (fd_du - neg_f_dot_v).abs() / fd_du.abs().max(1.0e-30);
+
+    // Check H_mel FD across BOTH partial-fill + overlapping layers!
+    let mut h0 = vec![[0.0; 3]; 4];
+    let mut h1 = vec![[0.0; 3]; 4];
+    {
+        let mut h_refs: [&mut [[f64; 3]]; 2] = [h0.as_mut_slice(), h1.as_mut_slice()];
+        let _ = grid.accumulate_h_mel_multilayer(
+            &mapping.table,
+            &refs,
+            &scratch.cell_e_voigt,
+            &scratch.cell_omega,
+            None,
+            false,
+            Some(&mut h_refs),
+            None,
+        );
+    }
+    let mut ana_dm = 0.0_f64;
+    for (l_idx, (hl, dml)) in [(&h0, &dm0), (&h1, &dm1)].iter().enumerate() {
+        let v_nat = mapping.table.layer_native_volumes[l_idx];
+        for i in 0..4 {
+            let ms = mapping.table.layer_anis[l_idx][i].ms;
+            ana_dm += -v_nat
+                * MU0
+                * ms
+                * (hl[i][0] * dml[i][0] + hl[i][1] * dml[i][1] + hl[i][2] * dml[i][2]);
+        }
+    }
+    let eps_m = 1.0e-4_f64;
+    let shift = |base: &[[f64; 3]], d: &[[f64; 3]], h: f64| -> Vec<[f64; 3]> {
+        base.iter()
+            .zip(d)
+            .map(|(a, b)| [a[0] + h * b[0], a[1] + h * b[1], a[2] + h * b[2]])
+            .collect()
+    };
+    let up1 = eval_u_ml(&ux, &uy, &uz, &shift(&m0, &dm0, eps_m), &shift(&m1, &dm1, eps_m))?;
+    let um1 = eval_u_ml(&ux, &uy, &uz, &shift(&m0, &dm0, -eps_m), &shift(&m1, &dm1, -eps_m))?;
+    let up2 = eval_u_ml(&ux, &uy, &uz, &shift(&m0, &dm0, 2.0 * eps_m), &shift(&m1, &dm1, 2.0 * eps_m))?;
+    let um2 = eval_u_ml(&ux, &uy, &uz, &shift(&m0, &dm0, -2.0 * eps_m), &shift(&m1, &dm1, -2.0 * eps_m))?;
+    let fd_dm = (8.0 * (up1 - um1) - (up2 - um2)) / (12.0 * eps_m);
+    let fd_h_mel_rel_err = (fd_dm - ana_dm).abs() / fd_dm.abs().max(1.0e-30);
+
+    Ok(format!(
+        "{{\"fd_force_rel_err\":{:.16e},\"fd_h_mel_rel_err\":{:.16e}}}",
+        fd_force_rel_err, fd_h_mel_rel_err
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Probe 14: Lysmer–Kuhlemeyer shear impedance, IDT cos() phase, & Tabulated envelope
+// ---------------------------------------------------------------------------
+fn probe_lysmer_kuhlemeyer_and_tabulated_envelope() -> Result<String, EngineError> {
+    // 1. Shear wave (u_x propagating along z) hitting Lysmer–Kuhlemeyer vs TractionFree z+ boundary!
+    let c_iso = isotropic_mat6(200.0e9, 0.3);
+    let rho = 5000.0_f64;
+    let dz = 10.0e-9_f64;
+    let nz = 48u32;
+    let v_t = (c_iso[4][4] / rho).sqrt();
+    let build_shear_bar = |use_lk: bool| -> Result<FdmCpuElastodynamicsEngine, EngineError> {
+        let mat = make_material_plan(1, "bar", false, rho, &c_iso, MechanicalDampingIR::None, None, false, false);
+        let mut plan = make_base_plan(
+            [1, 1, nz],
+            [dz, dz, dz],
+            FdmMechanicalLayoutIR::Virieux3d,
+            FdmMechanicalModeIR::VerletSubcycled,
+            vec![mat],
+            vec![1; nz as usize],
+        );
+        plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+            object_id: Some("bar".to_string()),
+            surface: "z-".to_string(),
+            bc: MechanicalBoundaryConditionIR::Clamped { surface: "z-".to_string() },
+        });
+        if use_lk {
+            plan.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+                object_id: Some("bar".to_string()),
+                surface: "z+".to_string(),
+                bc: MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface: "z+".to_string() },
+            });
+        }
+        FdmCpuElastodynamicsEngine::new(&plan, [true, true, false])
+    };
+    let mut eng_lk = build_shear_bar(true)?;
+    let mut eng_free = build_shear_bar(false)?;
+    let mut st_lk = eng_lk.initial_state();
+    let mut st_free = eng_free.initial_state();
+    let z0 = 24.0 * dz;
+    let sig = 4.0 * dz;
+    for (eng, st) in [(&eng_lk, &mut st_lk), (&eng_free, &mut st_free)] {
+        for i in 0..eng.grid.n_fx {
+            if eng.grid.faces_x[i].active && !eng.grid.faces_x[i].is_dirichlet {
+                let z = eng.grid.face_position(0, i)[2];
+                let arg = (z - z0) / sig;
+                let u0 = 1.0e-12 * (-0.5 * arg * arg).exp();
+                let v0 = v_t * ((z - z0) / (sig * sig)) * u0; // pure +z propagating shear pulse!
+                st.ux[i] = u0;
+                st.vx[i] = v0;
+            }
+        }
+    }
+    let dt = 0.35 * dz / v_t;
+    eng_lk.mechanical_dt = Some(dt);
+    eng_free.mechanical_dt = Some(dt);
+    // Run 120 steps (~42 cells travel -> pulse reaches z+ at 24 cells and gets absorbed by LK!)
+    for step in 0..120 {
+        let t = step as f64 * dt;
+        eng_lk.advance_stage_subcycled(&mut st_lk, t, dt, None, None, None)?;
+        eng_free.advance_stage_subcycled(&mut st_free, t, dt, None, None, None)?;
+    }
+    let e_lk = {
+        let r = eng_lk.reconstruct_cell_observables(&mut st_lk, None, None, 120.0 * dt)?;
+        r.energies.e_el + r.energies.e_kin_el
+    };
+    let e_free = {
+        let r = eng_free.reconstruct_cell_observables(&mut st_free, None, None, 120.0 * dt)?;
+        r.energies.e_el + r.energies.e_kin_el
+    };
+    let lk_shear_energy_ratio = e_lk / e_free.max(1.0e-30);
+
+    // 2. IDT cos(2*pi*f*t + phi) at t = 0 with phase = 0 must be NONZERO (+1.0)!
+    let mat_idt = make_material_plan(1, "slab", false, rho, &c_iso, MechanicalDampingIR::None, None, false, false);
+    let mut plan_idt = make_base_plan(
+        [8, 2, 2],
+        [10.0e-9; 3],
+        FdmMechanicalLayoutIR::Virieux3d,
+        FdmMechanicalModeIR::VerletSubcycled,
+        vec![mat_idt],
+        vec![1; 32],
+    );
+    plan_idt.acoustic_drives.push(ResolvedAcousticDrivePlanIR {
+        drive_id: "idt_cos".to_string(),
+        object_id: "slab".to_string(),
+        geometry_name: "slab".to_string(),
+        drive: AcousticDriveIR::IdtSurfaceTraction {
+            drive_id: "idt_cos".to_string(),
+            object_id: "slab".to_string(),
+            surface: "z+".to_string(),
+            center_m: [40.0e-9, 10.0e-9, 20.0e-9],
+            direction: [1.0, 0.0, 0.0],
+            pitch_m: 40.0e-9,
+            finger_pairs: 2,
+            metallization_ratio: 0.5,
+            aperture_m: 20.0e-9,
+            traction_amplitude_pa: [1.0e6, 0.0, 2.0e6],
+            frequency_hz: 5.0e9,
+            phase_rad: 0.0,
+            envelope: Some(TimeEnvelopeIR::Constant { value: 1.0 }),
+        },
+    });
+    let eng_idt = FdmCpuElastodynamicsEngine::new(&plan_idt, [false, false, false])?;
+    let mut dummy_cell = Vec::new();
+    let mut gt = super::boundary_closure::DynamicGhostTractions::default();
+    eng_idt.drives.eval_stresses_and_tractions(
+        0.0,
+        eng_idt.grid.cell_count(),
+        eng_idt.grid.ghost_edges.len(),
+        &mut dummy_cell,
+        &mut gt,
+    );
+    let mut fx0 = vec![0.0; eng_idt.grid.n_fx];
+    let mut fy0 = vec![0.0; eng_idt.grid.n_fy];
+    let mut fz0 = vec![0.0; eng_idt.grid.n_fz];
+    eng_idt.drives.add_face_forces(&eng_idt.grid, &gt, 0.0, &mut fx0, &mut fy0, &mut fz0);
+    let max_fz_t0 = fz0.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    let idt_t0_cos_nonzero = max_fz_t0 > 1.0e-12;
+
+    // 3. TimeEnvelopeIR::Tabulated real JSON file loading + piecewise-linear interpolation + fail-closed missing artifact!
+    let tmp_path = std::env::temp_dir().join("fullmag_task07_tabulated_env_probe.json");
+    std::fs::write(
+        &tmp_path,
+        r#"{"times_s": [0.0, 1.0e-9, 2.0e-9], "values": [0.0, 2.0, 1.0]}"#,
+    )
+    .map_err(|e| EngineError::new(format!("failed to write temp tabulated envelope: {e}")))?;
+    let tab_env = TimeEnvelopeIR::Tabulated {
+        artifact_ref: tmp_path.to_string_lossy().to_string(),
+        interpolation: TimeEnvelopeInterpolationIR::Linear,
+        extrapolation: TimeEnvelopeExtrapolationIR::Zero,
+        bandwidth_hz: None,
+    };
+    let compiled = compile_time_envelope(&tab_env)?;
+    let v_mid = eval_compiled_time_envelope(Some(&compiled), 0.5e-9);
+    let v_late = eval_compiled_time_envelope(Some(&compiled), 1.5e-9);
+    let v_after = eval_compiled_time_envelope(Some(&compiled), 3.0e-9);
+    let _ = std::fs::remove_file(&tmp_path);
+    let tabulated_interp_err = (v_mid - 1.0).abs().max((v_late - 1.5).abs()).max(v_after.abs());
+
+    let missing_env = TimeEnvelopeIR::Tabulated {
+        artifact_ref: "/nonexistent/fullmag_missing_tabulated_envelope.json".to_string(),
+        interpolation: TimeEnvelopeInterpolationIR::Linear,
+        extrapolation: TimeEnvelopeExtrapolationIR::Zero,
+        bandwidth_hz: None,
+    };
+    let missing_artifact_failed_closed = compile_time_envelope(&missing_env).is_err();
+
+    Ok(format!(
+        "{{\"lk_shear_energy_ratio\":{:.16e},\"idt_t0_cos_nonzero\":{},\
+          \"tabulated_interp_err\":{:.16e},\"missing_artifact_failed_closed\":{}}}",
+        lk_shear_energy_ratio, idt_t0_cos_nonzero, tabulated_interp_err, missing_artifact_failed_closed
     ))
 }

@@ -414,7 +414,20 @@ def test_group_1_free_cube_rbm_hydrostatic_impulse_multilayer() -> None:
     assert math.isclose(vz_cm, 1.0e-3, rel_tol=1.0e-2), f"vz_cm={vz_cm} != 1e-3"
     assert math.isclose(uz_cm, 1.0e-16, rel_tol=5.0e-2), f"uz_cm={uz_cm} != 1e-16"
 
-    # 1(f). Multilayer FDM (FdmMultilayerPlanIR) with VolumeWeightedTransfer
+    # 1(f). Multilayer FDM (FdmMultilayerPlanIR) with VolumeWeightedTransfer,
+    #       exact partial-fill/overlapping adjointness probe, & fail-closed checks
+    ml_adj = run_mechanics_probe("multilayer_partial_fill_adjoint")
+    assert ml_adj["fd_force_rel_err"] < 1.0e-10, (
+        f"multilayer partial-fill force FD error too large: {ml_adj['fd_force_rel_err']:.3e}"
+    )
+    assert ml_adj["fd_h_mel_rel_err"] < 1.0e-10, (
+        f"multilayer partial-fill H_mel FD error too large: {ml_adj['fd_h_mel_rel_err']:.3e}"
+    )
+    print(
+        f"  Multilayer partial-fill adjoint: fd_f={ml_adj['fd_force_rel_err']:.3e}, "
+        f"fd_H_mel={ml_adj['fd_h_mel_rel_err']:.3e}"
+    )
+
     fm.reset()
     sm = fm.study("t7_multilayer_fdm")
     sm.engine("fdm"); sm.device("cpu", precision="double"); sm.mode("strict")
@@ -437,6 +450,128 @@ def test_group_1_free_cube_rbm_hydrostatic_impulse_multilayer() -> None:
     eps_ml = field_array(load_latest_field(out_ml, "eps"))
     assert np.all(np.isfinite(eps_ml)) and np.max(np.abs(eps_ml)) > 0.0
     print(f"  Multilayer FDM CPU: steps={sum_ml['total_steps']}, max|eps|={np.max(np.abs(eps_ml)):.3e}")
+
+    # Multilayer fail-closed checks: ABM3 and PG-BB must NOT silently bypass mechanics!
+    ir_ml_abm3 = json.loads(json.dumps(ir_ml))
+    ir_ml_abm3["study"]["dynamics"]["integrator"] = "abm3"
+    rc_ml_abm3, _, _, out_ml_abm3 = run_problem_direct(ir_ml_abm3, until=2.0e-13)
+    assert rc_ml_abm3 != 0, f"multilayer Abm3 with bidirectional mechanics must fail closed, got rc=0:\n{out_ml_abm3}"
+
+    fm.reset()
+    sm_bb = fm.study("t7_multilayer_bb_fail_closed")
+    sm_bb.engine("fdm"); sm_bb.device("cpu", precision="double"); sm_bb.mode("strict")
+    sm_bb.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    lb1 = sm_bb.geometry(fm.Box(20.0e-9, 20.0e-9, 20.0e-9).translate((0.0, 0.0, -10.0e-9)), name="layer1", object_id="lb1-id")
+    lb2 = sm_bb.geometry(fm.Box(20.0e-9, 20.0e-9, 20.0e-9).translate((0.0, 0.0, +10.0e-9)), name="layer2", object_id="lb2-id")
+    for lyr in (lb1, lb2):
+        lyr.Ms = 140.0e3; lyr.Aex = 3.7e-12; lyr.alpha = 0.05
+        lyr.m = fm.texture.uniform(1.0, 0.0, 0.0)
+        lyr.elasticity = fm.Elasticity(symmetry="cubic", C11=c11, C12=c12, C44=c44, rho=5170.0)
+        lyr.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=b1, B2=b2, include_rotation=False, anisotropy_reference="clamped"
+        )
+    sm_bb.exchange(); sm_bb.disable_demag()
+    sm_bb.stages.add_relax(algorithm="projected_gradient_bb", mechanics="quasistatic", elastic_rtol=1.0e-12)
+    ir_ml_bb = sm_bb.to_ir(stage_index=0, include_geometry_assets=False)
+    rc_ml_bb, _, _, out_ml_bb = run_problem_direct(ir_ml_bb, until=1.0e-12)
+    assert rc_ml_bb != 0, f"multilayer PG-BB with bidirectional mechanics must fail closed, got rc=0:\n{out_ml_bb}"
+    print("  Multilayer fail-closed guards (Abm3 & PG-BB): OK")
+
+    # 1(g). Exact observable snapshot materialization (Finding 4):
+    #       H_ani, eden_total, eden_el, eden_mel must have exact shapes & physical values!
+    fm.reset()
+    so = fm.study("t7_observable_materialization")
+    so.engine("fdm"); so.device("cpu", precision="double"); so.mode("strict")
+    so.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    co = so.geometry(fm.Box(20.0e-9, 20.0e-9, 20.0e-9), name="obs_cube", object_id="obs-id")
+    co.Ms = 140.0e3; co.Aex = 3.7e-12; co.alpha = 0.05
+    co.Ku1 = 2.0e5; co.anisU = (0.0, 0.0, 1.0)
+    m_tilt = np.array([0.6, 0.0, 0.8])
+    co.m = fm.texture.uniform(float(m_tilt[0]), float(m_tilt[1]), float(m_tilt[2]))
+    co.elasticity = fm.Elasticity(symmetry="cubic", C11=c11, C12=c12, C44=c44, rho=5170.0)
+    co.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=b1, B2=b2, include_rotation=False, anisotropy_reference="clamped"
+    )
+    so.exchange(); so.disable_demag()
+    so.solver(fix_dt=1.0e-13)
+    so.stages.add_run(1.0e-13, mechanics="quasistatic", elastic_rtol=1.0e-12)
+    ir_obs = so.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_obs["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": "m", "every_seconds": 1.0e-13},
+        {"kind": "field", "name": "H_ani", "every_seconds": 1.0e-13},
+        {"kind": "field", "name": "eden_ani", "every_seconds": 1.0e-13},
+        {"kind": "field", "name": "eden_el", "every_seconds": 1.0e-13},
+        {"kind": "field", "name": "eden_mel", "every_seconds": 1.0e-13},
+        {"kind": "field", "name": "eden_total", "every_seconds": 1.0e-13},
+    ]
+    sum_obs, out_obs = expect_run_ok("observable materialization", ir_obs, until=1.0e-13)
+    m_snap = field_array(load_latest_field(out_obs, "m"))
+    h_ani_snap = load_latest_field(out_obs, "H_ani")
+    h_ani = field_array(h_ani_snap)
+    eden_total_snap = load_latest_field(out_obs, "eden_total")
+    eden_total = field_array(eden_total_snap)
+    eden_el_snap = load_latest_field(out_obs, "eden_el")
+    eden_el = field_array(eden_el_snap)
+    eden_mel_snap = load_latest_field(out_obs, "eden_mel")
+    eden_mel = field_array(eden_mel_snap)
+    assert h_ani_snap["component_count"] == 3 and h_ani.shape == (8, 3)
+    assert eden_total_snap["component_count"] == 1 and eden_total.shape == (8,)
+    assert eden_el_snap["component_count"] == 1 and eden_el.shape == (8,)
+    assert eden_mel_snap["component_count"] == 1 and eden_mel.shape == (8,)
+    mu0 = 4.0 * math.pi * 1.0e-7
+    h_ani_expected = np.zeros_like(m_snap)
+    h_ani_expected[:, 2] = (2.0 * 2.0e5 / (mu0 * 140.0e3)) * m_snap[:, 2]
+    h_ani_rel_err = float(np.max(np.abs(h_ani - h_ani_expected)) / np.max(np.abs(h_ani_expected)))
+    assert h_ani_rel_err < 1.0e-10, f"H_ani snapshot mismatch: rel_err={h_ani_rel_err:.3e}"
+    vc_obs = (10.0e-9) ** 3
+    e_el_from_eden = float(np.sum(eden_el) * vc_obs)
+    e_mel_from_eden = float(np.sum(eden_mel) * vc_obs)
+    e_tot_from_eden = float(np.sum(eden_total) * vc_obs)
+    assert math.isclose(e_el_from_eden, float(sum_obs["final_e_el"]), rel_tol=1.0e-10)
+    assert math.isclose(e_mel_from_eden, float(sum_obs["final_e_mel"]), rel_tol=1.0e-10)
+    # Note: eden_total on magnetic cells equals E_mag + E_mel (E_el lives on mech_grid).
+    e_tot_mag_plus_mel = float(sum_obs["final_total_energy"]) - float(sum_obs["final_e_el"])
+    assert math.isclose(e_tot_from_eden, e_tot_mag_plus_mel, rel_tol=1.0e-9), (
+        f"eden_total integral {e_tot_from_eden:.6e} != E_mag+E_mel {e_tot_mag_plus_mel:.6e}"
+    )
+    print(f"  Observable materialization: H_ani rel_err={h_ani_rel_err:.3e}, eden_total/el/mel shapes & integrals OK")
+
+    # 1(h). anisotropy_reference="stress_free" vs "clamped" + explicit Kc1_eff = Kc1 + delta_Kc1 (Finding 10)
+    delta_kc1 = (b2 * b2) / (2.0 * c44) - (b1 * b1) / (c11 - c12)
+    kc1_base = -1.0e4
+    ref_results: dict[str, tuple[dict[str, Any], np.ndarray]] = {}
+    for tag, ref_mode, kc1_val in [
+        ("stress_free", "stress_free", kc1_base),
+        ("clamped_shifted", "clamped", kc1_base + delta_kc1),
+    ]:
+        fm.reset()
+        sr = fm.study(f"t7_aniso_ref_{tag}")
+        sr.engine("fdm"); sr.device("cpu", precision="double"); sr.mode("strict")
+        sr.cell(10.0e-9, 10.0e-9, 10.0e-9)
+        cr = sr.geometry(fm.Box(20.0e-9, 20.0e-9, 20.0e-9), name="cube", object_id="cube-id")
+        cr.Ms = 140.0e3; cr.Aex = 3.7e-12; cr.alpha = 0.05
+        cr.Kc1 = kc1_val
+        cr.anisC1 = (1.0, 0.0, 0.0)
+        cr.anisC2 = (0.0, 1.0, 0.0)
+        m_t = np.array([0.6, 0.5, math.sqrt(1.0 - 0.36 - 0.25)])
+        cr.m = fm.texture.uniform(float(m_t[0]), float(m_t[1]), float(m_t[2]))
+        cr.elasticity = fm.Elasticity(symmetry="cubic", C11=c11, C12=c12, C44=c44, rho=5170.0)
+        cr.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=b1, B2=b2, include_rotation=False, anisotropy_reference=ref_mode
+        )
+        sr.exchange(); sr.disable_demag()
+        sr.solver(fix_dt=1.0e-13)
+        sr.stages.add_run(2.0e-13, mechanics="quasistatic", elastic_rtol=1.0e-12)
+        ir_r = sr.to_ir(stage_index=0, include_geometry_assets=False)
+        ir_r["study"]["sampling"]["outputs"] = [{"kind": "field", "name": "m", "every_seconds": 1.0e-13}]
+        s_r, o_r = expect_run_ok(f"anisotropy_reference {tag}", ir_r, until=2.0e-13)
+        ref_results[tag] = (s_r, field_array(load_latest_field(o_r, "m")))
+    e_sf = float(ref_results["stress_free"][0]["final_total_energy"])
+    e_cl = float(ref_results["clamped_shifted"][0]["final_total_energy"])
+    m_diff = float(np.max(np.abs(ref_results["stress_free"][1] - ref_results["clamped_shifted"][1])))
+    assert math.isclose(e_sf, e_cl, rel_tol=1.0e-12), f"stress_free E={e_sf} != clamped+deltaKc1 E={e_cl}"
+    assert m_diff < 1.0e-12, f"stress_free vs clamped+deltaKc1 m_diff={m_diff:.3e}"
+    print(f"  anisotropy_reference='stress_free' equivalence (delta_Kc1={delta_kc1:.3f} J/m^3): dE={abs(e_sf - e_cl):.3e}, dm={m_diff:.3e}")
 
     print("  Group 1 PASSED.")
 
@@ -478,14 +613,25 @@ def test_group_2_theta_c_imex_z_bdf2_plane_stress_hht() -> None:
     assert 1.7 <= hevi["stiff_error_ratio"] <= 2.4, (
         f"stiff viscous PC2 error ratio must be ~2.0 (O(dt)), got {hevi['stiff_error_ratio']}"
     )
+    assert hevi["engine_stiff_stable"] is True, (
+        f"real ImexZHevi anisotropic KV engine unstable: ratio={hevi['engine_stiff_energy_ratio']}"
+    )
+    assert hevi["engine_bdf2_steps"] >= 40, (
+        f"real ImexZHevi did not commit BDF2 surface history: steps={hevi['engine_bdf2_steps']}"
+    )
+    assert 1.7 <= hevi["engine_resolved_order"] <= 2.35, (
+        f"real ImexZHevi resolved viscous order must be ~2.0, got {hevi['engine_resolved_order']}"
+    )
     print(
         f"  Viscous IMEX-z HEVI (PC2): alpha_kv_z={hevi['alpha_kv_z']:.4f}, "
         f"max|xi|={hevi['spectral_radius_max']:.6f}, "
         f"resolved_ratio={hevi['resolved_error_ratio']:.3f} (O(dt^2)), "
-        f"stiff_ratio={hevi['stiff_error_ratio']:.3f} (O(dt))"
+        f"stiff_ratio={hevi['stiff_error_ratio']:.3f} (O(dt)), "
+        f"engine_order={hevi['engine_resolved_order']:.3f}, bdf2_steps={hevi['engine_bdf2_steps']}"
     )
 
     # Real end-to-end thin-film YIG/GGG bilayer run with IMEX-z HEVI & ImplicitHht
+    # plus Finding 10 verification of distinct mech_grid layout metadata vs magnetic grid!
     for scheme in ("imex_z", "implicit_hht"):
         fm.reset()
         st = fm.study(f"t7_thin_film_{scheme}")
@@ -506,13 +652,24 @@ def test_group_2_theta_c_imex_z_bdf2_plane_stress_hht() -> None:
         st.stages.add_run(1.5e-12, mechanics="elastodynamics", mechanical_scheme=scheme)
         ir_t = st.to_ir(stage_index=0, include_geometry_assets=False)
         ir_t["study"]["sampling"]["outputs"] = [
+            {"kind": "field", "name": "m", "every_seconds": 5.0e-13},
             {"kind": "field", "name": "u", "every_seconds": 5.0e-13},
             {"kind": "field", "name": "eps", "every_seconds": 5.0e-13},
         ]
         sum_t, out_t = expect_run_ok(f"YIG/GGG thin-film {scheme}", ir_t, until=1.5e-12)
-        u_t = field_array(load_latest_field(out_t, "u"))
+        u_snap = load_latest_field(out_t, "u")
+        m_snap_t = load_latest_field(out_t, "m")
+        u_t = field_array(u_snap)
         assert np.all(np.isfinite(u_t)) and np.max(np.abs(u_t)) > 0.0
-        print(f"  YIG/GGG {scheme}: steps={sum_t['total_steps']}, max|u|={np.max(np.abs(u_t)):.3e} m")
+        assert u_snap["layout"]["backend"] == "fdm_mech_grid", f"expected fdm_mech_grid layout, got {u_snap['layout']}"
+        assert u_snap["layout"]["grid_cells"] == [2, 2, 4], f"expected mech_grid [2,2,4], got {u_snap['layout']}"
+        assert u_snap["layout"]["total_cell_count"] == 16
+        assert u_t.shape == (16, 3)
+        assert m_snap_t["layout"]["grid_cells"] == [2, 2, 2], f"expected mag grid [2,2,2], got {m_snap_t['layout']}"
+        print(
+            f"  YIG/GGG {scheme}: steps={sum_t['total_steps']}, max|u|={np.max(np.abs(u_t)):.3e} m, "
+            f"mech_grid={u_snap['layout']['grid_cells']} vs mag_grid={m_snap_t['layout']['grid_cells']}"
+        )
 
     # 2(c). L-stable viscoelastic BDF2 (with BDF1 startup) free-surface closure
     bdf2 = run_mechanics_probe("viscoelastic_bdf2_free_surface")
@@ -533,15 +690,36 @@ def test_group_2_theta_c_imex_z_bdf2_plane_stress_hht() -> None:
         f"varA->B_fallback={bdf2['variant_a_triggered_fallback']} (res={bdf2['variant_b_residual_rel']:.3e})"
     )
 
-    # 2(d). Exact 3-equation anisotropic PlaneStress2D Schur condensation (audit 07 §5 P1)
+    # 2(d). Exact 3-equation anisotropic PlaneStress2D Schur condensation (audit 07 §5 P1 + Finding 7)
     ps2d = run_mechanics_probe("plane_stress_2d_anisotropic")
     assert abs(ps2d["gamma_yz"] - (-0.0006)) < 1.0e-14
     assert abs(ps2d["sigma_zz"]) < 1.0e-9
     assert abs(ps2d["sigma_yz"]) < 1.0e-9
     assert abs(ps2d["sigma_xz"]) < 1.0e-9
+    assert ps2d["ps2d_variational_grad_rel_err"] < 1.0e-10, (
+        f"PlaneStress2D variational H_mel gradient error too large: {ps2d['ps2d_variational_grad_rel_err']:.3e}"
+    )
+    assert 0.0 < ps2d["ps2d_viscous_energy_ratio"] < 0.99, (
+        f"PlaneStress2D condensed Kelvin–Voigt damping ratio out of range: {ps2d['ps2d_viscous_energy_ratio']}"
+    )
     print(
         f"  PlaneStress2D (C14=0.6 GPa): gamma_yz={ps2d['gamma_yz']:.6f} (expect -0.000600), "
-        f"max|sigma_oop|={max(abs(ps2d['sigma_zz']), abs(ps2d['sigma_yz']), abs(ps2d['sigma_xz'])):.3e}"
+        f"var_grad_err={ps2d['ps2d_variational_grad_rel_err']:.3e}, "
+        f"visc_ratio={ps2d['ps2d_viscous_energy_ratio']:.4f}"
+    )
+
+    # 2(e). Real 4-subgrid Lisitsa–Vishnevskiy Lebedev4Grid on heterogeneous triclinic interface (Finding 2)
+    leb = run_mechanics_probe("lebedev4_triclinic_interface")
+    assert leb["lebedev_active"] is True
+    assert leb["theta_all_one"] is True
+    assert leb["elastic_energy_initial"] > 0.0
+    assert leb["force_fd_rel_err"] < 1.0e-10, f"Lebedev4 force FD error: {leb['force_fd_rel_err']:.3e}"
+    assert leb["verlet_max_energy_drift"] < 1.0e-3, f"Lebedev4 Verlet energy drift: {leb['verlet_max_energy_drift']:.3e}"
+    assert leb["quasistatic_rel_residual"] < 1.0e-11, f"Lebedev4 quasistatic residual: {leb['quasistatic_rel_residual']:.3e}"
+    print(
+        f"  Lebedev4Grid triclinic interface: E0={leb['elastic_energy_initial']:.3e} J, "
+        f"fd_err={leb['force_fd_rel_err']:.3e}, drift={leb['verlet_max_energy_drift']:.3e}, "
+        f"qs_res={leb['quasistatic_rel_residual']:.3e}"
     )
 
     print("  Group 2 PASSED.")
@@ -583,18 +761,87 @@ def test_group_3_melcher_verlet_dp45_pml_drives_fdt() -> None:
         f"secular_drift={verlet['secular_drift_rel']:.3e}"
     )
 
-    # 3(c). DP45 + Hermite multirate orders: 2.0 (fixed ratio), 3.0 (subcycled), 5.0 (frozen strain) + FSAL
+    # 3(c). Production DP45 + Hermite multirate orders: 2.0, 3.0, 5.0 + FSAL + adaptive rollback (Finding 3)
     dp45 = run_mechanics_probe("dp45_hermite_orders")
     assert 1.8 <= dp45["order_fixed_ratio"] <= 2.25, f"expected order ~2.0, got {dp45['order_fixed_ratio']}"
     assert 2.75 <= dp45["order_subcycled"] <= 3.3, f"expected order ~3.0, got {dp45['order_subcycled']}"
     assert 4.7 <= dp45["order_frozen_strain"] <= 5.4, f"expected order ~5.0, got {dp45['order_frozen_strain']}"
     assert dp45["fsal_reused_steps"] > 0 and dp45["hermite_eta_u_positive"] is True
+    assert dp45["adaptive_rollback_verified"] is True, "adaptive DP45+Hermite transactional rollback failed!"
     print(
-        f"  DP45 + Hermite orders: fixed_ratio={dp45['order_fixed_ratio']:.3f} (expect 2.0), "
+        f"  DP45 + Hermite orders (production): fixed_ratio={dp45['order_fixed_ratio']:.3f} (expect 2.0), "
         f"subcycled={dp45['order_subcycled']:.3f} (expect 3.0), "
         f"frozen={dp45['order_frozen_strain']:.3f} (expect 5.0), "
-        f"fsal_reused_steps={dp45['fsal_reused_steps']}"
+        f"fsal_reused={dp45['fsal_reused_steps']}, rollback={dp45['adaptive_rollback_verified']}"
     )
+
+    # 3(c2). E2E production adaptive Rk45, adaptive Rk23, Riemannian NonlinearCg, and fail-closed Abm3!
+    c11, c12, c44 = 269.0e9, 107.7e9, 76.4e9
+    lam100, lam111 = 20.0e-6, 15.0e-6
+    b1_c = -1.5 * lam100 * (c11 - c12)
+    b2_c = -3.0 * lam111 * c44
+    for integ in ("rk45", "rk23"):
+        fm.reset()
+        sa = fm.study(f"t7_adaptive_{integ}")
+        sa.engine("fdm"); sa.device("cpu", precision="double"); sa.mode("strict")
+        sa.cell(10.0e-9, 10.0e-9, 10.0e-9)
+        ca = sa.geometry(fm.Box(20.0e-9, 20.0e-9, 20.0e-9), name="cube", object_id="cube-id")
+        ca.Ms = 140.0e3; ca.Aex = 3.7e-12; ca.alpha = 0.05
+        ca.m = fm.texture.uniform(0.6, 0.5, math.sqrt(1.0 - 0.36 - 0.25))
+        ca.elasticity = fm.Elasticity(symmetry="cubic", C11=c11, C12=c12, C44=c44, rho=5170.0)
+        ca.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=b1_c, B2=b2_c, include_rotation=False, anisotropy_reference="clamped"
+        )
+        ca.mechanical_bc.clamped(faces=("z-",))
+        sa.exchange(); sa.disable_demag()
+        sa.solver(integrator=integ, dt_min=1.0e-15, dt_max=5.0e-13, max_err=1.0e-6)
+        sa.stages.add_run(1.0e-12, mechanics="elastodynamics", mechanical_scheme="verlet", mechanical_dt=1.0e-13)
+        ir_a = sa.to_ir(stage_index=0, include_geometry_assets=False)
+        sum_a, _ = expect_run_ok(f"E2E adaptive {integ}", ir_a, until=1.0e-12)
+        assert int(sum_a["total_steps"]) >= 1 and math.isfinite(float(sum_a["final_e_el"]))
+        print(f"  E2E adaptive {integ}: steps={sum_a['total_steps']}, E_el={sum_a['final_e_el']:.3e} J")
+
+    # E2E NonlinearCg relaxation on free cube along [100] -> exact <eps_xx> == +20e-6
+    fm.reset()
+    sncg = fm.study("t7_nonlinear_cg_relax")
+    sncg.engine("fdm"); sncg.device("cpu", precision="double"); sncg.mode("strict")
+    sncg.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    cncg = sncg.geometry(fm.Box(30.0e-9, 30.0e-9, 30.0e-9), name="cube", object_id="cube-id")
+    cncg.Ms = 140.0e3; cncg.Aex = 3.7e-12; cncg.alpha = 0.05
+    cncg.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    cncg.elasticity = fm.Elasticity(symmetry="cubic", C11=c11, C12=c12, C44=c44, rho=5170.0)
+    cncg.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=b1_c, B2=b2_c, include_rotation=False, anisotropy_reference="clamped"
+    )
+    sncg.exchange(); sncg.disable_demag()
+    sncg.stages.add_relax(algorithm="nonlinear_cg", mechanics="quasistatic", elastic_rtol=1.0e-12)
+    ir_ncg = sncg.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_ncg["study"]["sampling"]["outputs"] = [{"kind": "field", "name": "eps", "every_seconds": 1.0e-12}]
+    _, out_ncg = expect_run_ok("E2E NonlinearCg quasistatic relax", ir_ncg, until=1.0e-11)
+    eps_ncg = field_array(load_latest_field(out_ncg, "eps"))
+    assert abs(float(np.mean(eps_ncg[:, 0])) - 20.0e-6) < 1.0e-12
+    print(f"  E2E NonlinearCg quasistatic relax: <eps_xx>={np.mean(eps_ncg[:, 0]):.9e} (expect 20.0e-6)")
+
+    # E2E Abm3 must fail closed (NEVER silently run Heun!)
+    fm.reset()
+    sabm = fm.study("t7_abm3_fail_closed")
+    sabm.engine("fdm"); sabm.device("cpu", precision="double"); sabm.mode("strict")
+    sabm.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    cabm = sabm.geometry(fm.Box(20.0e-9, 20.0e-9, 20.0e-9), name="cube", object_id="cube-id")
+    cabm.Ms = 140.0e3; cabm.Aex = 3.7e-12; cabm.alpha = 0.05
+    cabm.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    cabm.elasticity = fm.Elasticity(symmetry="cubic", C11=c11, C12=c12, C44=c44, rho=5170.0)
+    cabm.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=b1_c, B2=b2_c, include_rotation=False, anisotropy_reference="clamped"
+    )
+    sabm.exchange(); sabm.disable_demag()
+    sabm.solver(fix_dt=1.0e-13)
+    sabm.stages.add_run(2.0e-13, mechanics="elastodynamics", mechanical_scheme="verlet", mechanical_dt=1.0e-13)
+    ir_abm = sabm.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_abm["study"]["dynamics"]["integrator"] = "abm3"
+    rc_abm, _, _, out_abm = run_problem_direct(ir_abm, until=2.0e-13)
+    assert rc_abm != 0, f"single-grid Abm3 with bidirectional mechanics must fail closed, got rc=0:\n{out_abm}"
+    print("  E2E Abm3 fail-closed guard: OK")
 
     # 3(d). Displacement-form ADE-CFS-PML reflection R < 1e-3 + local transfer function check
     pml = run_mechanics_probe("ade_cfs_pml_reflection")
@@ -618,7 +865,25 @@ def test_group_3_melcher_verlet_dp45_pml_drives_fdt() -> None:
         f"abl_ratio={drives['abl_energy_damped_ratio']:.4f}"
     )
 
-    # 3(f). FDT Langevin thermal bath equipartition: <E_tot,n> = k_B T per harmonic mode omega_n > 0
+    # 3(e2). Lysmer–Kuhlemeyer shear impedance, IDT cos() phase at t=0, & Tabulated envelope (Finding 9)
+    lk_tab = run_mechanics_probe("lysmer_kuhlemeyer_and_tabulated_envelope")
+    assert lk_tab["lk_shear_energy_ratio"] < 0.25, (
+        f"Lysmer–Kuhlemeyer shear reflection too large: ratio={lk_tab['lk_shear_energy_ratio']:.4f}"
+    )
+    assert lk_tab["idt_t0_cos_nonzero"] is True, "IDT drive must use cos(2*pi*f*t + phi) (nonzero at t=0, phi=0)"
+    assert lk_tab["tabulated_interp_err"] < 1.0e-14, (
+        f"Tabulated envelope interpolation error: {lk_tab['tabulated_interp_err']:.3e}"
+    )
+    assert lk_tab["missing_artifact_failed_closed"] is True, (
+        "Missing Tabulated envelope artifact must fail closed!"
+    )
+    print(
+        f"  LK shear & Tabulated: lk_ratio={lk_tab['lk_shear_energy_ratio']:.4f}, "
+        f"idt_cos_t0={lk_tab['idt_t0_cos_nonzero']}, tab_err={lk_tab['tabulated_interp_err']:.3e}, "
+        f"missing_fail_closed={lk_tab['missing_artifact_failed_closed']}"
+    )
+
+    # 3(f). FDT Langevin thermal bath equipartition: Verlet + ImexZHevi + ImplicitHht (Finding 8)
     fdt = run_mechanics_probe("fdt_langevin_equipartition")
     assert fdt["nonzero_mode_count"] >= 6
     assert abs(fdt["mean_ekin_over_half_kbt"] - 1.0) < 0.12, (
@@ -630,11 +895,17 @@ def test_group_3_melcher_verlet_dp45_pml_drives_fdt() -> None:
     assert abs(fdt["mean_etot_over_kbt"] - 1.0) < 0.10, (
         f"FDT <E_tot>/(kBT) = {fdt['mean_etot_over_kbt']:.4f}"
     )
+    assert 0.70 <= fdt["imex_ekin_over_half_kbt"] <= 1.30, (
+        f"FDT ImexZHevi <E_kin>/(0.5 kBT) = {fdt['imex_ekin_over_half_kbt']:.4f}"
+    )
+    assert 0.70 <= fdt["hht_ekin_over_half_kbt"] <= 1.30, (
+        f"FDT ImplicitHht <E_kin>/(0.5 kBT) = {fdt['hht_ekin_over_half_kbt']:.4f}"
+    )
     print(
         f"  FDT Langevin ({fdt['nonzero_mode_count']} modes): "
-        f"<E_kin>/(0.5 kBT)={fdt['mean_ekin_over_half_kbt']:.4f}, "
-        f"<E_pot>/(0.5 kBT)={fdt['mean_epot_over_half_kbt']:.4f}, "
-        f"<E_tot>/(kBT)={fdt['mean_etot_over_kbt']:.4f}"
+        f"Verlet E_tot/kBT={fdt['mean_etot_over_kbt']:.4f}, "
+        f"ImexZ E_kin/(0.5kBT)={fdt['imex_ekin_over_half_kbt']:.4f}, "
+        f"HHT E_kin/(0.5kBT)={fdt['hht_ekin_over_half_kbt']:.4f}"
     )
 
     print("  Group 3 PASSED.")

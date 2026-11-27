@@ -7,7 +7,7 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "implemented",
-      "reason": "Reference Rust FDM CPU engine implemented in crates/fullmag-engine/src/fdm/cpu/elastodynamics/ (staggered Virieux, localized interface theta_c, PlaneStress2D 3-eq Schur condensation, viscoelastic BDF2 Schur ghost closure, Melcher O(omega^2), Verlet/Hermite multirate, viscous IMEX-z HEVI PC2, ImplicitHht, multi-component RBM quasistatic PCG, ADE-CFS-PML, IDT/Thomsen/ABL, FDT Langevin, and VolumeWeightedTransfer multilayer coupling)."
+      "reason": "Reference Rust FDM CPU engine implemented in crates/fullmag-engine/src/fdm/cpu/elastodynamics/ (staggered Virieux, 4-subgrid Lisitsa-Vishnevskiy Lebedev4Grid, localized interface theta_c, PlaneStress2D 3-eq Schur condensation, viscoelastic BDF2 Schur ghost closure, Melcher O(omega^2), adaptive DP45/RK23+Hermite multirate, viscous IMEX-z HEVI PC2, ImplicitHht, multi-component RBM quasistatic PCG, ADE-CFS-PML, Lysmer-Kuhlemeyer shear impedance, IDT/Thomsen/Tabulated drives, FDT Langevin, and exact variational partial-fill multilayer overlap coupling)."
     },
     {
       "solver": "FDM",
@@ -36,6 +36,7 @@
         "source-fdm-hmel",
         "source-fdm-soa",
         "source-fdm-virieux-grid",
+        "source-fdm-lebedev4",
         "source-fdm-bdf2-schur",
         "source-fdm-quasistatic-rbm",
         "source-fdm-cpu-engine"
@@ -86,6 +87,12 @@
       "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs",
       "symbol": "StaggeredVirieuxGrid",
       "responsibility": "Staggered 3D Virieux grid, localized interface theta_c stabilizer, PlaneStress2D 3-equation anisotropic Schur condensation, and exact Theorem 1.1 Melcher O(omega^2) adjoint operators (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-lebedev4",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/lebedev4.rs",
+      "symbol": "Lebedev4Grid",
+      "responsibility": "Full 4-subgrid Lisitsa-Vishnevskiy Lebedev staggered elastodynamics grid with harmonic 6x6 compliance averaging (theta_c == 1.0) and exact 3x3/5x5 Schur free-surface elimination (FDM CPU)."
     },
     {
       "id": "source-fdm-bdf2-schur",

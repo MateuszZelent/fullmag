@@ -5906,6 +5906,35 @@ fn write_canonical_field_snapshot_file(
         field_provenance["executed_physics_module_ids"] =
             serde_json::json!(provenance.executed_physics_module_ids);
     }
+    let effective_layout = if snapshot.scope == "mech_grid" {
+        if let Some(mech_layout) = context.layout.get("mech_grid_layout") {
+            if let Some(expected) = mech_layout
+                .get("total_cell_count")
+                .and_then(serde_json::Value::as_u64)
+            {
+                if expected as usize != snapshot.sample_count() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "mechanical field snapshot '{}' has {} samples, expected {} from mech_grid layout",
+                            snapshot.name,
+                            snapshot.sample_count(),
+                            expected
+                        ),
+                    ));
+                }
+            }
+            mech_layout.clone()
+        } else {
+            context.layout.clone()
+        }
+    } else {
+        let mut mag_layout = context.layout.clone();
+        if let Some(obj) = mag_layout.as_object_mut() {
+            obj.remove("mech_grid_layout");
+        }
+        mag_layout
+    };
     let field_json = serde_json::json!({
         "observable": snapshot.name,
         "unit": field_unit(&snapshot.name),
@@ -5917,7 +5946,7 @@ fn write_canonical_field_snapshot_file(
         "location": snapshot.location,
         "scope": snapshot.scope,
         "revision": snapshot.revision,
-        "layout": context.layout,
+        "layout": effective_layout,
         "provenance": field_provenance,
         "values": values,
     });
@@ -6209,7 +6238,7 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                 .map(|mask| mask.iter().filter(|is_active| **is_active).count())
                 .unwrap_or(total_cells);
             let inactive_cell_count = total_cells.saturating_sub(active_cell_count);
-            serde_json::json!({
+            let mut layout = serde_json::json!({
                 "backend": "fdm",
                 "origin_m": fdm.origin_m,
                 "grid_cells": fdm.grid.cells,
@@ -6228,7 +6257,34 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                 } else {
                     0.0
                 },
-            })
+            });
+            if let Some(el) = fdm.elastodynamics.as_ref() {
+                let mech_total = el.mech_grid.cells[0] as usize
+                    * el.mech_grid.cells[1] as usize
+                    * el.mech_grid.cells[2] as usize;
+                let mech_active = el
+                    .material_id_mask
+                    .iter()
+                    .filter(|&&mid| mid != 0)
+                    .count();
+                if let Some(obj) = layout.as_object_mut() {
+                    obj.insert(
+                        "mech_grid_layout".to_string(),
+                        serde_json::json!({
+                            "backend": "fdm_mech_grid",
+                            "origin_m": el.mech_origin_m,
+                            "grid_cells": el.mech_grid.cells,
+                            "cell_size": el.mech_cell_m,
+                            "total_cell_count": mech_total,
+                            "active_cell_count": mech_active,
+                            "inactive_cell_count": mech_total.saturating_sub(mech_active),
+                            "mag_subgrid_offset": el.mag_subgrid_offset,
+                            "mechanical_layout": format!("{:?}", el.layout),
+                        }),
+                    );
+                }
+            }
+            layout
         }
         BackendPlanIR::FdmMultilayer(ml) => {
             let mut value_offset = 0usize;
@@ -6248,7 +6304,7 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                     Ok(descriptor)
                 })
                 .collect::<std::io::Result<Vec<_>>>();
-            match layers {
+            let mut layout = match layers {
                 Ok(layers) => serde_json::json!({
                     "backend": "fdm_multilayer",
                     "mode": ml.mode,
@@ -6266,7 +6322,34 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
                     "layout_error": error.to_string(),
                     "planner_summary": ml.planner_summary,
                 }),
+            };
+            if let Some(el) = ml.elastodynamics.as_ref() {
+                let mech_total = el.mech_grid.cells[0] as usize
+                    * el.mech_grid.cells[1] as usize
+                    * el.mech_grid.cells[2] as usize;
+                let mech_active = el
+                    .material_id_mask
+                    .iter()
+                    .filter(|&&mid| mid != 0)
+                    .count();
+                if let Some(obj) = layout.as_object_mut() {
+                    obj.insert(
+                        "mech_grid_layout".to_string(),
+                        serde_json::json!({
+                            "backend": "fdm_mech_grid",
+                            "origin_m": el.mech_origin_m,
+                            "grid_cells": el.mech_grid.cells,
+                            "cell_size": el.mech_cell_m,
+                            "total_cell_count": mech_total,
+                            "active_cell_count": mech_active,
+                            "inactive_cell_count": mech_total.saturating_sub(mech_active),
+                            "mag_subgrid_offset": el.mag_subgrid_offset,
+                            "mechanical_layout": format!("{:?}", el.layout),
+                        }),
+                    );
+                }
             }
+            layout
         }
         BackendPlanIR::Fem(fem) => serde_json::json!({
             "backend": "fem",

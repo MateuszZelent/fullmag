@@ -41,8 +41,10 @@ pub use fdm::{
     ExchangeOperator, ExchangeOperatorInputs, ExchangePairMode, ExchangePairRule,
 };
 pub use fdm::{
-    FdmCpuElastodynamicsEngine, MechanicalEnergySummary, MultilayerMagneticMapping,
-    ReconstructedCellMechanics, SingleGridMagneticMapping, StaggeredMechanicalState,
+    step_dp45_hermite_coupled, step_rk23_hermite_coupled, CoupledMechanicsTarget,
+    CoupledMultirateStepConfig, CoupledMultirateStepOutcome, FdmCpuElastodynamicsEngine,
+    MechanicalEnergySummary, MultilayerMagneticMapping, ReconstructedCellMechanics,
+    SingleGridMagneticMapping, StaggeredMechanicalState,
 };
 pub use fdm::{
     compute_newell_kernel_spectra, compute_newell_kernel_spectra_thin_film_2d,

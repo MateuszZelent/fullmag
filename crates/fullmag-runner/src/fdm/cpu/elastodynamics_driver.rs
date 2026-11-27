@@ -10,9 +10,10 @@
 use std::time::Instant;
 
 use fullmag_engine::{
-    dot, normalized, scale, sub, ExchangeLlgProblem, ExchangeLlgState, FdmCpuElastodynamicsEngine,
-    FftWorkspace, MechanicalEnergySummary, ReconstructedCellMechanics, SingleGridMagneticMapping,
-    StaggeredMechanicalState, Vector3, MU0,
+    dot, normalized, scale, step_dp45_hermite_coupled, step_rk23_hermite_coupled, sub,
+    CoupledMechanicsTarget, CoupledMultirateStepConfig, EngineError, ExchangeLlgProblem,
+    ExchangeLlgState, FdmCpuElastodynamicsEngine, FftWorkspace, MechanicalEnergySummary,
+    ReconstructedCellMechanics, SingleGridMagneticMapping, StaggeredMechanicalState, Vector3, MU0,
 };
 use fullmag_ir::{
     AxisBoundary, ExecutionPrecision, FdmElastodynamicsPlanIR, FdmMechanicalModeIR, FdmPlanIR,
@@ -515,9 +516,11 @@ fn record_coupled_field_snapshots(
     if names.is_empty() {
         return Ok(());
     }
-    let need_mech = names.iter().any(|n| is_mechanical_field_name(n));
+    let need_mech = names
+        .iter()
+        .any(|n| is_mechanical_field_name(n) || n == "eden_total");
     let mut state_clone = mech_state.clone();
-    let (obs, h_mel_mag, _) = eval_coupled_fields_and_energies(
+    let (_obs, h_mel_mag, _) = eval_coupled_fields_and_energies(
         problem,
         ws,
         mech_engine,
@@ -545,6 +548,44 @@ fn record_coupled_field_snapshots(
         None
     };
 
+    // Map coupled magnetoelastic energy density from mech_grid -> mag_grid for eden_total.
+    let mut eden_mel_mag = vec![0.0_f64; m.len()];
+    if let Some(rec) = rec_opt.as_ref() {
+        let [mnx, mny, mnz] = mapping.mag_cells;
+        let [ox, oy, oz] = mapping.mag_subgrid_offset;
+        for iz in 0..mnz {
+            for iy in 0..mny {
+                for ix in 0..mnx {
+                    let mag_idx = iz * mny * mnx + iy * mnx + ix;
+                    if mapping
+                        .active_mask
+                        .as_ref()
+                        .is_some_and(|mask| !mask.get(mag_idx).copied().unwrap_or(false))
+                    {
+                        continue;
+                    }
+                    let gx = ix + ox;
+                    let gy = iy + oy;
+                    let gz = iz + oz;
+                    if gx < mech_engine.grid.nx
+                        && gy < mech_engine.grid.ny
+                        && gz < mech_engine.grid.nz
+                    {
+                        let c = mech_engine.grid.cell_idx(gx, gy, gz);
+                        eden_mel_mag[mag_idx] = rec.eden_mel[c];
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tmp_state = problem
+        .new_state(m.to_vec())
+        .map_err(|e| RunError {
+            message: format!("building snapshot magnetic state failed: {e}"),
+        })?;
+    tmp_state.time_seconds = time;
+
     for name in names {
         if is_mechanical_field_name(name) {
             let rec = rec_opt.as_ref().expect("reconstructed above");
@@ -558,27 +599,18 @@ fn record_coupled_field_snapshots(
             )?;
             artifacts.record_field_snapshot(snap)?;
         } else {
-            let vec_values = match name.as_str() {
-                "m" => m.to_vec(),
-                "H_ex" => obs.exchange_field.clone(),
-                "H_demag" => obs.demag_field.clone(),
-                "H_ext" => obs.external_field.clone(),
-                "H_dmi" => obs.dmi_field.clone(),
-                "H_eff" => obs.effective_field.clone(),
-                _ => m.to_vec(),
-            };
-            artifacts.record_field_snapshot(FieldSnapshot {
-                name: name.clone(),
+            let snap = super::reference::materialize_coupled_magnetic_field_snapshot(
+                problem,
+                &tmp_state,
+                &h_mel_mag,
+                &eden_mel_mag,
+                name,
                 step,
                 time,
                 solver_dt,
-                component_count: 3,
-                component_order: "xyz".to_string(),
-                location: "sample".to_string(),
-                scope: "full".to_string(),
-                revision: step.saturating_add(1),
-                values: FieldSnapshot::flatten_vec3(vec_values),
-            })?;
+                step.saturating_add(1),
+            )?;
+            artifacts.record_field_snapshot(snap)?;
         }
     }
     Ok(())
@@ -595,7 +627,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
     until_seconds: f64,
     outputs: &[OutputIR],
     mut artifacts: ArtifactRecorder,
-    mut provenance: ExecutionProvenance,
+    provenance: ExecutionProvenance,
 ) -> Result<ExecutedRun, RunError> {
     if plan.precision != ExecutionPrecision::Double {
         return Err(RunError {
@@ -691,9 +723,12 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             g
         };
 
+        let use_nonlinear_cg = control.algorithm == RelaxationAlgorithmIR::NonlinearCg;
         let (mut e_cur, h_init, mut obs_cur, mut mech_cur) =
             eval_red(&m, &mut ws, &mut mech_engine, &mut mech_state)?;
         let mut g_cur = tangent_grad(&m, &h_init);
+        // Initial descent direction d_0 = -g_0 (for both PG-BB and Riemannian Polak-Ribiere+ NCG).
+        let mut d_cur: Vec<Vector3> = g_cur.iter().map(|g| [-g[0], -g[1], -g[2]]).collect();
         let mut step_size = 1.0 / (obs_cur.max_effective_field_amplitude.max(1.0));
         let mut converged = obs_cur.max_torque_Apm <= torque_threshold;
 
@@ -701,13 +736,28 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             let mut accepted = false;
             let mut alpha = step_size;
             let mut m_trial = vec![[0.0; 3]; m.len()];
-            let dir_deriv: f64 = g_cur
+            // Directional derivative dE/dalpha = sum_i mu0 * Ms_i * V_c * <g_i, d_i> (must be < 0!)
+            let mut dir_deriv: f64 = g_cur
                 .iter()
+                .zip(&d_cur)
                 .enumerate()
-                .map(|(i, gi)| {
-                    -MU0 * problem.ms_at(i) * problem.cell_size.volume() * dot(*gi, *gi)
+                .map(|(i, (gi, di))| {
+                    MU0 * problem.ms_at(i) * problem.cell_size.volume() * dot(*gi, *di)
                 })
                 .sum();
+            if use_nonlinear_cg && dir_deriv >= 0.0 {
+                // Non-descent conjugate direction -> restart steepest descent d = -g!
+                for i in 0..d_cur.len() {
+                    d_cur[i] = [-g_cur[i][0], -g_cur[i][1], -g_cur[i][2]];
+                }
+                dir_deriv = g_cur
+                    .iter()
+                    .enumerate()
+                    .map(|(i, gi)| {
+                        -MU0 * problem.ms_at(i) * problem.cell_size.volume() * dot(*gi, *gi)
+                    })
+                    .sum();
+            }
             if dir_deriv.abs() <= 1.0e-300 {
                 converged = true;
                 break;
@@ -722,7 +772,11 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         m_trial[i] = [0.0; 3];
                         continue;
                     }
-                    let trial = sub(m[i], scale(g_cur[i], alpha));
+                    let trial = [
+                        m[i][0] + alpha * d_cur[i][0],
+                        m[i][1] + alpha * d_cur[i][1],
+                        m[i][2] + alpha * d_cur[i][2],
+                    ];
                     m_trial[i] = normalized(trial).unwrap_or(m[i]);
                 }
                 normalize_active_spins(&problem, &mut m_trial);
@@ -731,19 +785,62 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                     eval_red(&m_trial, &mut ws, &mut mech_engine, &mut trial_mech)?;
                 if e_trial <= e_cur + 1.0e-4 * alpha * dir_deriv + 1.0e-14 * e_cur.abs().max(1.0e-30) {
                     let g_trial = tangent_grad(&m_trial, &h_trial);
-                    // Barzilai-Borwein step size update
-                    let mut ss = 0.0;
-                    let mut sy = 0.0;
-                    for i in 0..m.len() {
-                        let s_i = sub(m_trial[i], m[i]);
-                        let y_i = sub(g_trial[i], g_cur[i]);
-                        ss += dot(s_i, s_i);
-                        sy += dot(s_i, y_i);
-                    }
-                    if sy > 1.0e-30 && ss > 0.0 {
-                        step_size = (ss / sy).clamp(1.0e-15, 1.0e3);
+                    // Update step size & next search direction according to algorithm:
+                    if use_nonlinear_cg {
+                        // Riemannian Polak-Ribiere+ (PR+) conjugate gradient with tangent-space transport:
+                        let mut g_old_sq = 0.0;
+                        let mut pr_num = 0.0;
+                        let mut ss = 0.0;
+                        let mut sy = 0.0;
+                        for i in 0..m.len() {
+                            let s_i = sub(m_trial[i], m[i]);
+                            let y_i = sub(g_trial[i], g_cur[i]);
+                            ss += dot(s_i, s_i);
+                            sy += dot(s_i, y_i);
+                            g_old_sq += dot(g_cur[i], g_cur[i]);
+                            // Transport g_cur[i] to T_{m_trial[i]} S^2
+                            let proj_g = dot(g_cur[i], m_trial[i]);
+                            let g_prev_t = sub(g_cur[i], scale(m_trial[i], proj_g));
+                            let dg = sub(g_trial[i], g_prev_t);
+                            pr_num += dot(g_trial[i], dg);
+                        }
+                        let beta_pr = if g_old_sq > 1.0e-30 && (step_count + 1) % 50 != 0 {
+                            (pr_num / g_old_sq).max(0.0).min(10.0)
+                        } else {
+                            0.0
+                        };
+                        let mut d_next = vec![[0.0; 3]; m.len()];
+                        for i in 0..m.len() {
+                            let proj_d = dot(d_cur[i], m_trial[i]);
+                            let d_t = sub(d_cur[i], scale(m_trial[i], proj_d));
+                            d_next[i] = [
+                                -g_trial[i][0] + beta_pr * d_t[0],
+                                -g_trial[i][1] + beta_pr * d_t[1],
+                                -g_trial[i][2] + beta_pr * d_t[2],
+                            ];
+                        }
+                        d_cur = d_next;
+                        step_size = if sy > 1.0e-30 && ss > 0.0 {
+                            (ss / sy).clamp(1.0e-15, 1.0e3)
+                        } else {
+                            (alpha * 1.5).clamp(1.0e-15, 1.0e3)
+                        };
                     } else {
-                        step_size = alpha;
+                        // Projected Gradient Barzilai-Borwein (PG-BB)
+                        let mut ss = 0.0;
+                        let mut sy = 0.0;
+                        for i in 0..m.len() {
+                            let s_i = sub(m_trial[i], m[i]);
+                            let y_i = sub(g_trial[i], g_cur[i]);
+                            ss += dot(s_i, s_i);
+                            sy += dot(s_i, y_i);
+                        }
+                        step_size = if sy > 1.0e-30 && ss > 0.0 {
+                            (ss / sy).clamp(1.0e-15, 1.0e3)
+                        } else {
+                            alpha
+                        };
+                        d_cur = g_trial.iter().map(|g| [-g[0], -g[1], -g[2]]).collect();
                     }
                     m = m_trial;
                     mech_state = trial_mech;
@@ -817,6 +914,11 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             crate::types::TimestepExecutionLane::fdm_cpu(),
         )?;
         let integrator = plan.integrator.unwrap_or(IntegratorChoice::Heun);
+        if integrator == IntegratorChoice::Abm3 {
+            return Err(RunError {
+                message: "IntegratorChoice::Abm3 is not supported for bidirectional FDM CPU elastodynamics; select Rk45, Rk23, Rk4, or Heun".to_string(),
+            });
+        }
         let mut dt = timestep_policy.initial_dt();
         let target_end_time = start_time + until_seconds;
 
@@ -875,18 +977,29 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
         let mut completion_metrics = RelaxationCompletionMetrics::default();
         let mut m_mech_0 = Vec::new();
         let mut m_mech_1 = Vec::new();
+        let mut fsal_k1: Option<Vec<Vector3>> = None;
 
         while state.time_seconds + 1.0e-18 < target_end_time {
             let wall_start = Instant::now();
             let remaining = target_end_time - state.time_seconds;
-            let dt_step = dt.min(remaining);
+            let mut dt_step = dt.min(remaining);
             if dt_step <= 0.0 {
                 break;
             }
             let t0 = state.time_seconds;
+            let mut step_rejected_attempts = 0u32;
+            let mut step_rhs_evals = 0u32;
+            let mut step_fsal_reused = false;
+            let mut step_error_estimate: Option<f64> = None;
+            let mut step_dt_suggested: Option<f64> = None;
 
             match integrator {
-                IntegratorChoice::Heun | IntegratorChoice::Abm3 => {
+                IntegratorChoice::Abm3 => {
+                    return Err(RunError {
+                        message: "IntegratorChoice::Abm3 is not supported for bidirectional FDM CPU elastodynamics".to_string(),
+                    });
+                }
+                IntegratorChoice::Heun => {
                     // Coupled Heun predictor-corrector with stage-synchronized mechanics
                     let (obs0, _, _) = eval_coupled_fields_and_energies(
                         &problem, &mut ws, &mut mech_engine, &mut mech_state, &mapping, &m, t0,
@@ -990,9 +1103,10 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                         }
                     }
                     m = m_next;
+                    step_rhs_evals = 2;
                 }
-                IntegratorChoice::Rk4 | IntegratorChoice::Rk23 | IntegratorChoice::Rk45 => {
-                    // Coupled RK4 / DP45+Hermite multirate step
+                IntegratorChoice::Rk4 => {
+                    // Coupled fixed-step RK4 + Hermite multirate step
                     let mut mech_work = mech_state.clone();
                     let (obs1, _, _) = eval_coupled_fields_and_energies(
                         &problem, &mut ws, &mut mech_engine, &mut mech_work, &mapping, &m, t0,
@@ -1123,6 +1237,166 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                             message: format!("Hermite corrector failed: {e}"),
                         })?;
                     m = m_next;
+                    step_rhs_evals = 4;
+                }
+                IntegratorChoice::Rk45 | IntegratorChoice::Rk23 => {
+                    // REAL production stage-synchronized DP45 (RK45) / Bogacki-Shampine 3(2) (RK23)
+                    // + Cubic Hermite multirate with adaptive eta = max(eta_m, eta_u), transactional
+                    // rollback, and exact FSAL reuse!
+                    let is_rk45 = integrator == IntegratorChoice::Rk45;
+                    let order_exp = if is_rk45 { 1.0 / 5.0 } else { 1.0 / 3.0 };
+                    let adaptive_opt = plan.adaptive_timestep.as_ref();
+                    let target = CoupledMechanicsTarget::SingleGrid {
+                        ani_mech: &mapping.ani_mech,
+                        mapping: Some(&mapping),
+                    };
+                    let active_mask_ref = problem.active_mask.as_deref();
+                    let max_retries = if adaptive_opt.is_some() { 64usize } else { 1usize };
+
+                    let mut dt_try = dt_step;
+                    let mut accepted_step = false;
+                    for attempt in 0..max_retries {
+                        let cfg = match adaptive_opt {
+                            Some(ad) => CoupledMultirateStepConfig {
+                                atol_m: ad.atol.max(1.0e-15),
+                                rtol_m: ad.rtol.max(0.0),
+                                atol_u: 1.0e-18,
+                                rtol_u: ad.rtol.max(ad.atol).max(1.0e-12),
+                                renormalize_final_m: true,
+                                freeze_mechanics: false,
+                                force_accept: false,
+                            },
+                            None => CoupledMultirateStepConfig {
+                                force_accept: true,
+                                ..CoupledMultirateStepConfig::default()
+                            },
+                        };
+                        let m_snapshot_for_rot = m.clone();
+                        let mech_snapshot_for_rot = mech_state.clone();
+                        let fsal_snapshot_for_rot = fsal_k1.clone();
+
+                        let rhs_fn = |eng: &mut FdmCpuElastodynamicsEngine,
+                                      st: &mut StaggeredMechanicalState,
+                                      m_in: &[[f64; 3]],
+                                      t_eval: f64,
+                                      dm_out: &mut [[f64; 3]]|
+                         -> Result<(), EngineError> {
+                            let (obs_s, _, _) = eval_coupled_fields_and_energies(
+                                &problem, &mut ws, eng, st, &mapping, m_in, t_eval,
+                            )
+                            .map_err(|e| EngineError::new(e.message))?;
+                            let (rhs_v, _) = compute_llg_rhs_from_heff(
+                                &problem,
+                                m_in,
+                                &obs_s.effective_field,
+                                pure_damping_relax,
+                            );
+                            dm_out.copy_from_slice(&rhs_v);
+                            Ok(())
+                        };
+
+                        let outcome = if is_rk45 {
+                            step_dp45_hermite_coupled(
+                                &mut mech_engine,
+                                &mut mech_state,
+                                &mut m,
+                                active_mask_ref,
+                                &mut fsal_k1,
+                                &target,
+                                t0,
+                                dt_try,
+                                cfg,
+                                rhs_fn,
+                            )
+                        } else {
+                            step_rk23_hermite_coupled(
+                                &mut mech_engine,
+                                &mut mech_state,
+                                &mut m,
+                                active_mask_ref,
+                                &mut fsal_k1,
+                                &target,
+                                t0,
+                                dt_try,
+                                cfg,
+                                rhs_fn,
+                            )
+                        }
+                        .map_err(|e| RunError {
+                            message: format!("coupled adaptive RK step failed at step {step_count}: {e}"),
+                        })?;
+
+                        step_rhs_evals = step_rhs_evals.saturating_add(outcome.rhs_evals as u32);
+                        step_fsal_reused |= outcome.fsal_reused;
+                        step_error_estimate = Some(outcome.eta_total);
+
+                        let spin_rot_exceeded = adaptive_opt
+                            .and_then(|ad| ad.max_spin_rotation)
+                            .is_some_and(|lim| outcome.max_spin_rotation_rad > lim);
+
+                        if outcome.accepted && !spin_rot_exceeded {
+                            dt_step = dt_try;
+                            if let Some(ad) = adaptive_opt {
+                                let safety = ad.safety.clamp(0.1, 0.99);
+                                let growth = if ad.growth_limit <= 0.0 {
+                                    5.0
+                                } else {
+                                    ad.growth_limit
+                                };
+                                let shrink = ad.shrink_limit.clamp(0.05, 0.95);
+                                let dt_max = ad.dt_max.unwrap_or(f64::INFINITY);
+                                let fac = if outcome.eta_total <= 1.0e-16 {
+                                    growth
+                                } else {
+                                    (safety * outcome.eta_total.powf(-order_exp))
+                                        .clamp(shrink, growth)
+                                };
+                                let dt_next = (dt_try * fac).clamp(ad.dt_min, dt_max);
+                                step_dt_suggested = Some(dt_next);
+                                if dt_try + 1.0e-18 < remaining {
+                                    dt = dt_next;
+                                }
+                            }
+                            accepted_step = true;
+                            break;
+                        }
+
+                        // If spin_rot_exceeded caused rejection after outcome.accepted, restore state!
+                        if outcome.accepted && spin_rot_exceeded {
+                            m = m_snapshot_for_rot;
+                            mech_state = mech_snapshot_for_rot;
+                            fsal_k1 = fsal_snapshot_for_rot;
+                        }
+                        step_rejected_attempts = step_rejected_attempts.saturating_add(1);
+                        let Some(ad) = adaptive_opt else {
+                            break;
+                        };
+                        let safety = ad.safety.clamp(0.1, 0.99);
+                        let shrink = ad.shrink_limit.clamp(0.05, 0.95);
+                        let fac = if outcome.eta_total.is_finite() && outcome.eta_total > 1.0 {
+                            (safety * outcome.eta_total.powf(-order_exp)).clamp(shrink, 0.5)
+                        } else {
+                            shrink.min(0.5)
+                        };
+                        let next_try = (dt_try * fac).max(ad.dt_min);
+                        if (next_try - dt_try).abs() <= 1.0e-15 * dt_try && attempt + 1 >= max_retries {
+                            return Err(RunError {
+                                message: format!(
+                                    "coupled adaptive {:?} rejected at dt_min={:.3e} (eta_m={:.3e}, eta_u={:.3e})",
+                                    integrator, ad.dt_min, outcome.eta_m, outcome.eta_u
+                                ),
+                            });
+                        }
+                        dt_try = next_try;
+                    }
+                    if !accepted_step {
+                        return Err(RunError {
+                            message: format!(
+                                "coupled adaptive {:?} failed to accept step after {max_retries} attempts at t={t0:.3e}",
+                                integrator
+                            ),
+                        });
+                    }
                 }
             }
 
@@ -1145,7 +1419,7 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
             )?;
             let (_, max_dm_dt) =
                 compute_llg_rhs_from_heff(&problem, &m, &obs.effective_field, pure_damping_relax);
-            let latest_stats = build_coupled_step_stats(
+            let mut latest_stats = build_coupled_step_stats(
                 step_count,
                 state.time_seconds,
                 dt_step,
@@ -1156,6 +1430,11 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
                 mech_e,
                 max_dm_dt,
             );
+            latest_stats.rejected_attempts = step_rejected_attempts;
+            latest_stats.rhs_evals = step_rhs_evals;
+            latest_stats.fsal_reused = step_fsal_reused;
+            latest_stats.error_estimate = step_error_estimate;
+            latest_stats.dt_suggested = step_dt_suggested;
             artifacts.record_scalar(&latest_stats)?;
             steps.push(latest_stats.clone());
 

@@ -206,6 +206,7 @@ pub fn kelvin_mandel_spectral_norm(mat: &[[f64; 6]; 6]) -> f64 {
 #[derive(Debug, Clone)]
 pub struct PlaneStressCondensation {
     pub c_tilde_aa: [[f64; 3]; 3],
+    pub eta_tilde_aa: [[f64; 3]; 3],
     pub c_bb_inv: [[f64; 3]; 3],
     pub c_bb_inv_ba: [[f64; 3]; 3],
     pub c_ab_c_bb_inv: [[f64; 3]; 3],
@@ -213,18 +214,33 @@ pub struct PlaneStressCondensation {
 
 impl PlaneStressCondensation {
     pub fn from_stiffness(c: &[[f64; 6]; 6]) -> Result<Self, EngineError> {
+        Self::from_stiffness_and_viscosity(c, &[[0.0; 6]; 6])
+    }
+
+    pub fn from_stiffness_and_viscosity(
+        c: &[[f64; 6]; 6],
+        eta: &[[f64; 6]; 6],
+    ) -> Result<Self, EngineError> {
         const A: [usize; 3] = [0, 1, 5];
         const B: [usize; 3] = [2, 3, 4];
         let mut c_aa = [[0.0; 3]; 3];
         let mut c_ab = [[0.0; 3]; 3];
         let mut c_ba = [[0.0; 3]; 3];
         let mut c_bb = [[0.0; 3]; 3];
+        let mut eta_aa = [[0.0; 3]; 3];
+        let mut eta_ab = [[0.0; 3]; 3];
+        let mut eta_ba = [[0.0; 3]; 3];
+        let mut eta_bb = [[0.0; 3]; 3];
         for i in 0..3 {
             for j in 0..3 {
                 c_aa[i][j] = c[A[i]][A[j]];
                 c_ab[i][j] = c[A[i]][B[j]];
                 c_ba[i][j] = c[B[i]][A[j]];
                 c_bb[i][j] = c[B[i]][B[j]];
+                eta_aa[i][j] = eta[A[i]][A[j]];
+                eta_ab[i][j] = eta[A[i]][B[j]];
+                eta_ba[i][j] = eta[B[i]][A[j]];
+                eta_bb[i][j] = eta[B[i]][B[j]];
             }
         }
         let c_bb_inv = invert_3x3(&c_bb)?;
@@ -252,16 +268,44 @@ impl PlaneStressCondensation {
                 c_tilde_aa[i][j] -= corr;
             }
         }
-        // Enforce exact symmetry.
+        // Variationally consistent PSD projected in-plane viscosity:
+        //   eta_tilde_aa = [I, -L^T] eta [I; -L], where L = C_bb^{-1} C_ba (guaranteed PSD!).
+        let mut eta_tilde_aa = eta_aa;
+        let mut eta_bb_l = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut s = 0.0;
+                for k in 0..3 {
+                    s += eta_bb[i][k] * c_bb_inv_ba[k][j];
+                }
+                eta_bb_l[i][j] = s;
+            }
+        }
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut corr = 0.0;
+                for k in 0..3 {
+                    corr += -eta_ab[i][k] * c_bb_inv_ba[k][j]
+                        - c_bb_inv_ba[k][i] * eta_ba[k][j]
+                        + c_bb_inv_ba[k][i] * eta_bb_l[k][j];
+                }
+                eta_tilde_aa[i][j] += corr;
+            }
+        }
+        // Enforce exact symmetry on both condensed 3x3 tensors.
         for i in 0..3 {
             for j in (i + 1)..3 {
-                let avg = 0.5 * (c_tilde_aa[i][j] + c_tilde_aa[j][i]);
-                c_tilde_aa[i][j] = avg;
-                c_tilde_aa[j][i] = avg;
+                let avg_c = 0.5 * (c_tilde_aa[i][j] + c_tilde_aa[j][i]);
+                c_tilde_aa[i][j] = avg_c;
+                c_tilde_aa[j][i] = avg_c;
+                let avg_e = 0.5 * (eta_tilde_aa[i][j] + eta_tilde_aa[j][i]);
+                eta_tilde_aa[i][j] = avg_e;
+                eta_tilde_aa[j][i] = avg_e;
             }
         }
         Ok(Self {
             c_tilde_aa,
+            eta_tilde_aa,
             c_bb_inv,
             c_bb_inv_ba,
             c_ab_c_bb_inv,
@@ -270,7 +314,7 @@ impl PlaneStressCondensation {
 
     /// Reconstruct out-of-plane engineering strains `e_b = [eps_zz, 2*eps_yz, 2*eps_xz]`
     /// from in-plane engineering strains `e_a = [eps_xx, eps_yy, 2*eps_xy]` and
-    /// out-of-plane magnetoelastic stress `p_b = [sigma_zz^mel, sigma_yz^mel, sigma_xz^mel]`.
+    /// out-of-plane eigenstress `p_b = [p_zz, p_yz, p_xz]`.
     #[inline]
     pub fn reconstruct_eb(&self, e_a: [f64; 3], p_b: [f64; 3]) -> [f64; 3] {
         let mut e_b = [0.0; 3];
@@ -284,14 +328,57 @@ impl PlaneStressCondensation {
         e_b
     }
 
-    /// Condensed in-plane stress `sigma_a = C_tilde_aa * e_a + (p_a - C_ab C_bb^-1 p_b)`.
+    /// Out-of-plane elastic self-energy density `0.5 * p_b^T C_bb^{-1} p_b` induced by
+    /// eliminating `e_b* = -C_bb^{-1}(C_ba e_a + p_b)`.
+    #[inline]
+    pub fn pb_elastic_energy_density(&self, p_b: [f64; 3]) -> f64 {
+        let mut q = 0.0;
+        for i in 0..3 {
+            let mut s = 0.0;
+            for j in 0..3 {
+                s += self.c_bb_inv[i][j] * p_b[j];
+            }
+            q += p_b[i] * s;
+        }
+        0.5 * q
+    }
+
+    /// Condensed in-plane stress `sigma_a = C_tilde_aa(theta) * e_a + (p_a - C_ab C_bb^-1 p_b)`.
     #[inline]
     pub fn condensed_inplane_stress(&self, e_a: [f64; 3], p_a: [f64; 3], p_b: [f64; 3]) -> [f64; 3] {
+        self.condensed_inplane_stress_theta(e_a, p_a, p_b, 1.0)
+    }
+
+    /// Condensed in-plane stress with localized interface stabilizer `theta` on normal–shear entries `(0,2)/(1,2)`.
+    #[inline]
+    pub fn condensed_inplane_stress_theta(
+        &self,
+        e_a: [f64; 3],
+        p_a: [f64; 3],
+        p_b: [f64; 3],
+        theta: f64,
+    ) -> [f64; 3] {
         let mut out = [0.0; 3];
         for i in 0..3 {
             let mut s = p_a[i];
             for j in 0..3 {
-                s += self.c_tilde_aa[i][j] * e_a[j] - self.c_ab_c_bb_inv[i][j] * p_b[j];
+                let w = if (i == 2) != (j == 2) { theta } else { 1.0 };
+                s += w * self.c_tilde_aa[i][j] * e_a[j] - self.c_ab_c_bb_inv[i][j] * p_b[j];
+            }
+            out[i] = s;
+        }
+        out
+    }
+
+    /// Condensed in-plane Kelvin–Voigt viscous stress `eta_tilde_aa(theta) * edot_a`.
+    #[inline]
+    pub fn condensed_inplane_viscous_stress(&self, edot_a: [f64; 3], theta: f64) -> [f64; 3] {
+        let mut out = [0.0; 3];
+        for i in 0..3 {
+            let mut s = 0.0;
+            for j in 0..3 {
+                let w = if (i == 2) != (j == 2) { theta } else { 1.0 };
+                s += w * self.eta_tilde_aa[i][j] * edot_a[j];
             }
             out[i] = s;
         }
@@ -397,7 +484,9 @@ impl ElasticMaterialData {
 
         let bond_m_sigma = bond_stress_matrix(&row.crystal_rotation_so3);
         let plane_stress = if is_plane_stress {
-            Some(PlaneStressCondensation::from_stiffness(&c_lab)?)
+            Some(PlaneStressCondensation::from_stiffness_and_viscosity(
+                &c_lab, &eta_lab,
+            )?)
         } else {
             None
         };
@@ -572,6 +661,185 @@ pub struct CellMagneticAnisotropy {
     pub kc1: f64,
     /// Orthonormal crystal axes `[a1, a2, a3]` as columns of `R_cub` (`r[row][col]`).
     pub cubic_rot: [[f64; 3]; 3],
+}
+
+/// Sparse overlap entry linking a mechanical cell to one active magnetic layer native cell.
+#[derive(Debug, Clone, Copy)]
+pub struct MultilayerCellOverlap {
+    pub layer: usize,
+    pub native_idx: usize,
+    pub overlap_vol: f64,
+}
+
+/// Exact volume-weighted overlap table for multilayer magnetic-to-mechanical coupling.
+/// Preserves exact discrete adjointness on partial-fill (`0 < f_c <= 1`) and overlapping
+/// multi-layer cells without unit renormalization or anisotropy overwriting.
+#[derive(Debug, Clone, Default)]
+pub struct MultilayerOverlapTable {
+    /// For each mechanical cell `c`: active `(layer, native_idx, overlap_vol)` pairs.
+    pub cell_overlaps: Vec<Vec<MultilayerCellOverlap>>,
+    /// Per-layer per-native-cell anisotropy & Ms parameters.
+    pub layer_anis: Vec<Vec<CellMagneticAnisotropy>>,
+    /// Native cell volume `V_nat_l = dx_l * dy_l * dz_l` for each layer `l`.
+    pub layer_native_volumes: Vec<f64>,
+}
+
+/// Unified variational magnetic source for both single-grid and multilayer FDM CPU engines.
+#[derive(Clone, Copy)]
+pub enum MechanicalMagneticSource<'a> {
+    None,
+    SingleGrid {
+        m_mech: &'a [[f64; 3]],
+        ani_mech: &'a [CellMagneticAnisotropy],
+    },
+    Multilayer {
+        table: &'a MultilayerOverlapTable,
+        layer_ms: &'a [&'a [[f64; 3]]],
+    },
+}
+
+impl<'a> MechanicalMagneticSource<'a> {
+    #[inline]
+    pub fn from_option(
+        m_mech: Option<&'a [[f64; 3]]>,
+        ani_mech: Option<&'a [CellMagneticAnisotropy]>,
+    ) -> Self {
+        match (m_mech, ani_mech) {
+            (Some(m), Some(a)) => Self::SingleGrid { m_mech: m, ani_mech: a },
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Volume-averaged symmetric magnetoelastic stress in mechanical cell `c` [Pa].
+    #[inline]
+    pub fn cell_symmetric_mel_stress(&self, grid: &StaggeredVirieuxGrid, c: usize) -> [f64; 6] {
+        let Some(mat) = grid.cell_material(c) else {
+            return [0.0; 6];
+        };
+        if !mat.is_ferromagnet {
+            return [0.0; 6];
+        }
+        match *self {
+            Self::None => [0.0; 6],
+            Self::SingleGrid { m_mech, ani_mech } => {
+                if ani_mech[c].ms <= 0.0 {
+                    [0.0; 6]
+                } else {
+                    mat.symmetric_mel_stress_lab(m_mech[c])
+                }
+            }
+            Self::Multilayer { table, layer_ms } => {
+                let mut out = [0.0_f64; 6];
+                let inv_vc = 1.0 / grid.vc;
+                for ov in &table.cell_overlaps[c] {
+                    let ani = &table.layer_anis[ov.layer][ov.native_idx];
+                    if ani.ms <= 0.0 {
+                        continue;
+                    }
+                    let sm = mat.symmetric_mel_stress_lab(layer_ms[ov.layer][ov.native_idx]);
+                    let w = ov.overlap_vol * inv_vc;
+                    for a in 0..6 {
+                        out[a] += w * sm[a];
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Volume-averaged Melcher `O(omega^2)` rotational `(e_rot_density, sigma_rot [yz, xz, xy])` in cell `c`.
+    #[inline]
+    pub fn cell_melcher_rotational(
+        &self,
+        grid: &StaggeredVirieuxGrid,
+        c: usize,
+        omega: [f64; 3],
+    ) -> (f64, [f64; 3]) {
+        let Some(mat) = grid.cell_material(c) else {
+            return (0.0, [0.0; 3]);
+        };
+        if !mat.is_ferromagnet || !mat.include_lattice_rotation || !grid.include_lattice_rotation {
+            return (0.0, [0.0; 3]);
+        }
+        match *self {
+            Self::None => (0.0, [0.0; 3]),
+            Self::SingleGrid { m_mech, ani_mech } => {
+                if ani_mech[c].ms <= 0.0 {
+                    (0.0, [0.0; 3])
+                } else {
+                    let (er, sr, _) = eval_melcher_rotational_o2(m_mech[c], omega, &ani_mech[c]);
+                    (er, sr)
+                }
+            }
+            Self::Multilayer { table, layer_ms } => {
+                let mut e_sum = 0.0_f64;
+                let mut s_sum = [0.0_f64; 3];
+                let inv_vc = 1.0 / grid.vc;
+                for ov in &table.cell_overlaps[c] {
+                    let ani = &table.layer_anis[ov.layer][ov.native_idx];
+                    if ani.ms <= 0.0 || (ani.ku1 == 0.0 && ani.kc1 == 0.0) {
+                        continue;
+                    }
+                    let (er, sr, _) =
+                        eval_melcher_rotational_o2(layer_ms[ov.layer][ov.native_idx], omega, ani);
+                    let w = ov.overlap_vol * inv_vc;
+                    e_sum += w * er;
+                    for r in 0..3 {
+                        s_sum[r] += w * sr[r];
+                    }
+                }
+                (e_sum, s_sum)
+            }
+        }
+    }
+
+    /// Volume-averaged 3x3 Melcher rotational stiffness `d(sigma_rot)/d(omega)` in cell `c`.
+    #[inline]
+    pub fn cell_melcher_stiffness_3x3(
+        &self,
+        grid: &StaggeredVirieuxGrid,
+        c: usize,
+    ) -> [[f64; 3]; 3] {
+        let Some(mat) = grid.cell_material(c) else {
+            return [[0.0; 3]; 3];
+        };
+        if !mat.is_ferromagnet || !mat.include_lattice_rotation || !grid.include_lattice_rotation {
+            return [[0.0; 3]; 3];
+        }
+        match *self {
+            Self::None => [[0.0; 3]; 3],
+            Self::SingleGrid { m_mech, ani_mech } => {
+                if ani_mech[c].ms <= 0.0 || (ani_mech[c].ku1 == 0.0 && ani_mech[c].kc1 == 0.0) {
+                    [[0.0; 3]; 3]
+                } else {
+                    melcher_rotational_stiffness_3x3(m_mech[c], &ani_mech[c])
+                }
+            }
+            Self::Multilayer { table, layer_ms } => {
+                let mut k_sum = [[0.0_f64; 3]; 3];
+                let inv_vc = 1.0 / grid.vc;
+                for ov in &table.cell_overlaps[c] {
+                    let ani = &table.layer_anis[ov.layer][ov.native_idx];
+                    if ani.ms <= 0.0 || (ani.ku1 == 0.0 && ani.kc1 == 0.0) {
+                        continue;
+                    }
+                    let km = melcher_rotational_stiffness_3x3(layer_ms[ov.layer][ov.native_idx], ani);
+                    let w = ov.overlap_vol * inv_vc;
+                    for r in 0..3 {
+                        for col in 0..3 {
+                            k_sum[r][col] += w * km[r][col];
+                        }
+                    }
+                }
+                k_sum
+            }
+        }
+    }
 }
 
 impl CellMagneticAnisotropy {
@@ -943,6 +1211,7 @@ pub struct StaggeredVirieuxGrid {
     pub theta_cell: Vec<f64>,
     pub has_any_anisotropy: bool,
     pub has_any_viscosity: bool,
+    pub has_any_shear_impedance: bool,
     pub include_lattice_rotation: bool,
     pub faces_x: Vec<FaceDofInfo>,
     pub faces_y: Vec<FaceDofInfo>,
@@ -1012,7 +1281,9 @@ impl StaggeredVirieuxGrid {
             }
         }
 
-        let has_any_anisotropy = materials.iter().any(|m| m.has_anisotropic_coupling);
+        let has_any_anisotropy = materials
+            .iter()
+            .any(|m| m.has_anisotropic_coupling || m.has_anisotropic_viscosity);
         let has_any_viscosity = materials.iter().any(|m| m.has_viscosity);
         let cell_m = plan.mech_cell_m;
         let vc = cell_m[0] * cell_m[1] * cell_m[2];
@@ -1261,9 +1532,9 @@ impl StaggeredVirieuxGrid {
             faces
         };
 
-        let faces_x = build_faces(0);
-        let faces_y = build_faces(1);
-        let faces_z = build_faces(2);
+        let mut faces_x = build_faces(0);
+        let mut faces_y = build_faces(1);
+        let mut faces_z = build_faces(2);
 
         let face_idx = |axis: usize, ix: isize, iy: isize, iz: isize| -> Option<usize> {
             let wrap_face = |idx: isize, n_cell: usize, n_face: usize, p: bool| -> Option<usize> {
@@ -1393,7 +1664,13 @@ impl StaggeredVirieuxGrid {
                                 mat.c_lab[v_idx][v_idx]
                             };
                             inv_c_sum += 1.0 / c_sh;
-                            let eta_v = mat.eta_lab[v_idx][v_idx];
+                            let eta_v = if is_plane_stress && fam == EdgeFamily::Xy {
+                                mat.plane_stress
+                                    .as_ref()
+                                    .map_or(mat.eta_lab[v_idx][v_idx], |ps| ps.eta_tilde_aa[2][2])
+                            } else {
+                                mat.eta_lab[v_idx][v_idx]
+                            };
                             if eta_v > 0.0 {
                                 inv_eta_sum += 1.0 / eta_v;
                             } else {
@@ -1667,6 +1944,54 @@ impl StaggeredVirieuxGrid {
         let edges_xz = build_edges(EdgeFamily::Xz, &mut ghost_edges);
         let edges_xy = build_edges(EdgeFamily::Xy, &mut ghost_edges);
 
+        // Wire Lysmer–Kuhlemeyer tangential shear impedances (`e.impedance_p` / `e.impedance_q`)
+        // onto adjacent tangential faces for unconditionally stable Crank–Nicolson shear absorption!
+        let mut has_any_shear_impedance = false;
+        for (fam_i, list) in [&edges_yz, &edges_xz, &edges_xy].iter().enumerate() {
+            let fam = match fam_i {
+                0 => EdgeFamily::Yz,
+                1 => EdgeFamily::Xz,
+                _ => EdgeFamily::Xy,
+            };
+            let (p, q) = fam.axes();
+            for e in list.iter() {
+                if e.impedance_p > 0.0
+                    && matches!(e.kind, EdgeClosureKind::GhostQ | EdgeClosureKind::CornerBothFree)
+                {
+                    has_any_shear_impedance = true;
+                    let fp_in = if e.fp_minus != usize::MAX {
+                        e.fp_minus
+                    } else {
+                        e.fp_plus
+                    };
+                    if fp_in != usize::MAX {
+                        match p {
+                            0 => faces_x[fp_in].impedance_normal += e.impedance_p,
+                            1 => faces_y[fp_in].impedance_normal += e.impedance_p,
+                            _ => faces_z[fp_in].impedance_normal += e.impedance_p,
+                        }
+                    }
+                }
+                if e.impedance_q > 0.0
+                    && matches!(e.kind, EdgeClosureKind::GhostP | EdgeClosureKind::CornerBothFree)
+                {
+                    has_any_shear_impedance = true;
+                    let fq_in = if e.fq_minus != usize::MAX {
+                        e.fq_minus
+                    } else {
+                        e.fq_plus
+                    };
+                    if fq_in != usize::MAX {
+                        match q {
+                            0 => faces_x[fq_in].impedance_normal += e.impedance_q,
+                            1 => faces_y[fq_in].impedance_normal += e.impedance_q,
+                            _ => faces_z[fq_in].impedance_normal += e.impedance_q,
+                        }
+                    }
+                }
+            }
+        }
+
         // Connected components via 6-neighbor BFS on active voxels.
         let mut cell_component = vec![usize::MAX; n_cells];
         let mut n_components = 0usize;
@@ -1718,6 +2043,7 @@ impl StaggeredVirieuxGrid {
             theta_cell,
             has_any_anisotropy,
             has_any_viscosity,
+            has_any_shear_impedance,
             include_lattice_rotation: plan.include_lattice_rotation,
             faces_x,
             faces_y,
@@ -2118,19 +2444,66 @@ impl StaggeredVirieuxGrid {
         cell_e_voigt: &[[f64; 6]],
         edge_eps: &[Vec<f64>; 3],
     ) -> f64 {
+        self.evaluate_elastic_energy_with_sources(cell_e_voigt, edge_eps, None, None, None, false)
+    }
+
+    /// Evaluate exact discrete elastic strain energy `E_el = 0.5 * int e_v^T C e_v dV`,
+    /// including the exact out-of-plane self-energy `0.5 * p_b^T C_bb^{-1} p_b` in `PlaneStress2D`
+    /// so `E_el + E_mel` equals the exact condensed variational potential `U_cond` and
+    /// `d(E_el + E_mel)/dm == -mu0 * Ms * V * H_mel` identically even when `p_b != 0`!
+    pub fn evaluate_elastic_energy_with_sources(
+        &self,
+        cell_e_voigt: &[[f64; 6]],
+        edge_eps: &[Vec<f64>; 3],
+        m_mech: Option<&[[f64; 3]]>,
+        ani_mech: Option<&[CellMagneticAnisotropy]>,
+        cell_drive_stress: Option<&[[f64; 6]]>,
+        include_static_loads: bool,
+    ) -> f64 {
+        self.evaluate_elastic_energy_with_mag_source(
+            cell_e_voigt,
+            edge_eps,
+            MechanicalMagneticSource::from_option(m_mech, ani_mech),
+            cell_drive_stress,
+            include_static_loads,
+        )
+    }
+
+    /// Unified elastic energy evaluation supporting both SingleGrid and Multilayer magnetic sources.
+    pub fn evaluate_elastic_energy_with_mag_source(
+        &self,
+        cell_e_voigt: &[[f64; 6]],
+        edge_eps: &[Vec<f64>; 3],
+        mag_src: MechanicalMagneticSource<'_>,
+        cell_drive_stress: Option<&[[f64; 6]]>,
+        include_static_loads: bool,
+    ) -> f64 {
         let mut energy = 0.0_f64;
         if self.layout == FdmMechanicalLayoutIR::PlaneStress2D {
+            let p_load = if include_static_loads {
+                self.prescribed_stress_load
+            } else {
+                [0.0; 6]
+            };
             for c in 0..self.cell_count() {
                 let Some(mat) = self.cell_material(c) else {
                     continue;
                 };
                 if let Some(ps) = &mat.plane_stress {
                     let ea = [cell_e_voigt[c][0], cell_e_voigt[c][1], cell_e_voigt[c][5]];
-                    // Normal 2x2 + off-diagonal shear coupling (diagonal C_tilde_66 is summed on edges below)
+                    let th = self.theta_cell[c];
+                    // Normal 2x2 + theta-scaled off-diagonal shear coupling (diagonal C_tilde_66 is summed on edges below)
                     let q = ea[0] * (ps.c_tilde_aa[0][0] * ea[0] + ps.c_tilde_aa[0][1] * ea[1])
                         + ea[1] * (ps.c_tilde_aa[1][0] * ea[0] + ps.c_tilde_aa[1][1] * ea[1])
-                        + 2.0 * ea[2] * (ps.c_tilde_aa[2][0] * ea[0] + ps.c_tilde_aa[2][1] * ea[1]);
-                    energy += 0.5 * self.vc * q;
+                        + 2.0 * th * ea[2] * (ps.c_tilde_aa[2][0] * ea[0] + ps.c_tilde_aa[2][1] * ea[1]);
+                    let p_mel = mag_src.cell_symmetric_mel_stress(self, c);
+                    let p_drv = cell_drive_stress.map_or([0.0; 6], |d| d[c]);
+                    let pb = [
+                        p_mel[2] + p_drv[2] - p_load[2],
+                        p_mel[3] + p_drv[3] - p_load[3],
+                        p_mel[4] + p_drv[4] - p_load[4],
+                    ];
+                    energy += self.vc * (0.5 * q + ps.pb_elastic_energy_density(pb));
                 }
             }
             for (ei, e) in self.edges[2].iter().enumerate() {
@@ -2483,6 +2856,7 @@ impl StaggeredVirieuxGrid {
 
             if is_ps2d {
                 if let Some(ps) = &mat.plane_stress {
+                    let th = self.theta_cell[c];
                     let ea = [e[0], e[1], e[5]];
                     let pa = [
                         p_mel[0] + p_drv[0] - p_load[0],
@@ -2494,11 +2868,22 @@ impl StaggeredVirieuxGrid {
                         p_mel[3] + p_drv[3] - p_load[3],
                         p_mel[4] + p_drv[4] - p_load[4],
                     ];
-                    let sa = ps.condensed_inplane_stress(ea, pa, pb);
+                    let mut sa = ps.condensed_inplane_stress_theta(ea, pa, pb, th);
+                    let mut shear_anis = sa[2] - ps.c_tilde_aa[2][2] * ea[2];
+                    if let Some(edot_all) = cell_edot_voigt {
+                        if mat.has_viscosity {
+                            let ed = edot_all[c];
+                            let edot_a = [ed[0], ed[1], ed[5]];
+                            let sv = ps.condensed_inplane_viscous_stress(edot_a, th);
+                            sa[0] += sv[0];
+                            sa[1] += sv[1];
+                            shear_anis += sv[2] - ps.eta_tilde_aa[2][2] * edot_a[2];
+                        }
+                    }
                     out_cell_norm[c] = [sa[0], sa[1], 0.0];
-                    // Subtract native edge diagonal C_tilde_66 * (2*avg_eps_xy) so edge carries native shear
+                    // Subtract native edge diagonal C_tilde_66 & eta_tilde_66 so edge carries native shear
                     // (eliminating checkerboard modes!) while cell carries off-diagonal + mel + drive!
-                    cell_anis_shear[c] = [0.0, 0.0, sa[2] - ps.c_tilde_aa[2][2] * ea[2]];
+                    cell_anis_shear[c] = [0.0, 0.0, shear_anis];
                 }
                 continue;
             }
@@ -2780,9 +3165,38 @@ impl StaggeredVirieuxGrid {
         cell_omega: &[[f64; 3]],
         out_h_mel: &mut Vec<[f64; 3]>,
     ) -> f64 {
+        self.compute_h_mel_on_mech_grid_with_drives(
+            m_mech,
+            ani_mech,
+            cell_e_voigt,
+            cell_omega,
+            None,
+            true,
+            out_h_mel,
+        )
+    }
+
+    /// Compute `H_mel` including `cell_drive_stress` and `prescribed_stress_load` inside
+    /// `PlaneStress2D` out-of-plane strain reconstruction `e_b* = -C_bb^{-1}(C_ba e_a + p_b)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_h_mel_on_mech_grid_with_drives(
+        &self,
+        m_mech: &[[f64; 3]],
+        ani_mech: &[CellMagneticAnisotropy],
+        cell_e_voigt: &[[f64; 6]],
+        cell_omega: &[[f64; 3]],
+        cell_drive_stress: Option<&[[f64; 6]]>,
+        include_static_loads: bool,
+        out_h_mel: &mut Vec<[f64; 3]>,
+    ) -> f64 {
         out_h_mel.resize(self.cell_count(), [0.0; 3]);
         let mut total_e_mel = 0.0_f64;
         let is_ps2d = self.layout == FdmMechanicalLayoutIR::PlaneStress2D;
+        let p_load = if include_static_loads {
+            self.prescribed_stress_load
+        } else {
+            [0.0; 6]
+        };
         for c in 0..self.cell_count() {
             let Some(mat) = self.cell_material(c) else {
                 out_h_mel[c] = [0.0; 3];
@@ -2797,8 +3211,13 @@ impl StaggeredVirieuxGrid {
             if is_ps2d {
                 if let Some(ps) = &mat.plane_stress {
                     let p_mel = mat.symmetric_mel_stress_lab(m);
+                    let p_drv = cell_drive_stress.map_or([0.0; 6], |d| d[c]);
                     let ea = [e_v[0], e_v[1], e_v[5]];
-                    let pb = [p_mel[2], p_mel[3], p_mel[4]];
+                    let pb = [
+                        p_mel[2] + p_drv[2] - p_load[2],
+                        p_mel[3] + p_drv[3] - p_load[3],
+                        p_mel[4] + p_drv[4] - p_load[4],
+                    ];
                     let eb = ps.reconstruct_eb(ea, pb);
                     e_v[2] = eb[0];
                     e_v[3] = eb[1];
@@ -2821,32 +3240,89 @@ impl StaggeredVirieuxGrid {
         }
         total_e_mel
     }
-}
 
-/// Optional 4-subgrid Lisitsa-Vishnevskiy Lebedev extension (used when `layout == Lebedev4Grid`).
-/// Stores 4 displacement subgrids so full 6-component `eps` and `sigma` are collocated with
-/// exact `theta_c == 1.0` even across arbitrary anisotropic material interfaces.
-#[derive(Debug, Clone, Default)]
-pub struct Lebedev4SubgridAux {
-    /// Additional 3 subgrids `(s = 1, 2, 3)` beyond the primary Virieux faces (`s = 0`).
-    pub sub_u: [[Vec<f64>; 3]; 3],
-    pub sub_v: [[Vec<f64>; 3]; 3],
-}
+    /// Accumulate exact variational multilayer `H_mel` directly into every native magnetic layer
+    /// and return `(total_e_mel, cell_eden_mel)` satisfying exact discrete adjointness `< 1e-15`
+    /// for arbitrary partial-fill (`0 < f_c <= 1`) and overlapping heterogeneous layers!
+    #[allow(clippy::too_many_arguments)]
+    pub fn accumulate_h_mel_multilayer(
+        &self,
+        table: &MultilayerOverlapTable,
+        layer_ms: &[&[[f64; 3]]],
+        cell_e_voigt: &[[f64; 6]],
+        cell_omega: &[[f64; 3]],
+        cell_drive_stress: Option<&[[f64; 6]]>,
+        include_static_loads: bool,
+        mut layer_h_out: Option<&mut [&mut [[f64; 3]]]>,
+        mut cell_eden_mel_out: Option<&mut [f64]>,
+    ) -> f64 {
+        let mut total_e_mel = 0.0_f64;
+        let is_ps2d = self.layout == FdmMechanicalLayoutIR::PlaneStress2D;
+        let p_load = if include_static_loads {
+            self.prescribed_stress_load
+        } else {
+            [0.0; 6]
+        };
+        let mag_src = MechanicalMagneticSource::Multilayer { table, layer_ms };
+        let inv_vc = 1.0 / self.vc;
 
-impl Lebedev4SubgridAux {
-    pub fn zeros(n_fx: usize, n_fy: usize, n_fz: usize) -> Self {
-        Self {
-            sub_u: [
-                [vec![0.0; n_fx], vec![0.0; n_fy], vec![0.0; n_fz]],
-                [vec![0.0; n_fx], vec![0.0; n_fy], vec![0.0; n_fz]],
-                [vec![0.0; n_fx], vec![0.0; n_fy], vec![0.0; n_fz]],
-            ],
-            sub_v: [
-                [vec![0.0; n_fx], vec![0.0; n_fy], vec![0.0; n_fz]],
-                [vec![0.0; n_fx], vec![0.0; n_fy], vec![0.0; n_fz]],
-                [vec![0.0; n_fx], vec![0.0; n_fy], vec![0.0; n_fz]],
-            ],
+        for c in 0..self.cell_count() {
+            if let Some(ref mut ed) = cell_eden_mel_out {
+                ed[c] = 0.0;
+            }
+            let Some(mat) = self.cell_material(c) else {
+                continue;
+            };
+            if !mat.is_ferromagnet || table.cell_overlaps[c].is_empty() {
+                continue;
+            }
+            let mut e_v = cell_e_voigt[c];
+            if is_ps2d {
+                if let Some(ps) = &mat.plane_stress {
+                    let p_mel = mag_src.cell_symmetric_mel_stress(self, c);
+                    let p_drv = cell_drive_stress.map_or([0.0; 6], |d| d[c]);
+                    let ea = [e_v[0], e_v[1], e_v[5]];
+                    let pb = [
+                        p_mel[2] + p_drv[2] - p_load[2],
+                        p_mel[3] + p_drv[3] - p_load[3],
+                        p_mel[4] + p_drv[4] - p_load[4],
+                    ];
+                    let eb = ps.reconstruct_eb(ea, pb);
+                    e_v[2] = eb[0];
+                    e_v[3] = eb[1];
+                    e_v[4] = eb[2];
+                }
+            }
+            let mut cell_e = 0.0_f64;
+            for ov in &table.cell_overlaps[c] {
+                let ani = &table.layer_anis[ov.layer][ov.native_idx];
+                if ani.ms <= 0.0 {
+                    continue;
+                }
+                let m = layer_ms[ov.layer][ov.native_idx];
+                let (e_sym, _, de_sym_dm) = mat.eval_symmetric_mel(m, e_v);
+                let (e_rot, _, de_rot_dm) =
+                    if mat.include_lattice_rotation && self.include_lattice_rotation {
+                        eval_melcher_rotational_o2(m, cell_omega[c], ani)
+                    } else {
+                        (0.0, [0.0; 3], [0.0; 3])
+                    };
+                cell_e += ov.overlap_vol * (e_sym + e_rot);
+                if let Some(ref mut h_layers) = layer_h_out {
+                    let v_nat = table.layer_native_volumes[ov.layer];
+                    let factor = -ov.overlap_vol / (MU0 * ani.ms * v_nat);
+                    let dst = &mut h_layers[ov.layer][ov.native_idx];
+                    dst[0] += factor * (de_sym_dm[0] + de_rot_dm[0]);
+                    dst[1] += factor * (de_sym_dm[1] + de_rot_dm[1]);
+                    dst[2] += factor * (de_sym_dm[2] + de_rot_dm[2]);
+                }
+            }
+            total_e_mel += cell_e;
+            if let Some(ref mut ed) = cell_eden_mel_out {
+                ed[c] = cell_e * inv_vc;
+            }
         }
+        total_e_mel
     }
 }
 

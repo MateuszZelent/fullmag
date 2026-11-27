@@ -12,12 +12,12 @@ use super::absorbers_and_drives::{
     ThermalMechanicalBath,
 };
 use super::boundary_closure::{
-    solve_boundary_ghost_closure, Bdf2SurfaceHistory, GhostClosureConfig,
+    solve_boundary_ghost_closure_with_source, Bdf2SurfaceHistory, GhostClosureConfig,
 };
 use super::staggered_grid::{
-    melcher_rotational_stiffness_3x3, CellMagneticAnisotropy, StaggeredVirieuxGrid,
+    CellMagneticAnisotropy, MechanicalMagneticSource, StaggeredVirieuxGrid,
 };
-use super::verlet_multirate::{evaluate_total_forces, ForceEvalScratch};
+use super::verlet_multirate::{evaluate_total_forces_ex, ForceEvalScratch};
 
 /// Persistent acceleration buffer `a^n` for `HHT-alpha`.
 #[derive(Debug, Clone, Default)]
@@ -61,20 +61,58 @@ pub fn apply_linear_stiffness_viscous_action(
     yy: &mut [f64],
     yz: &mut [f64],
 ) -> Result<(), EngineError> {
-    scratch.ensure_sizes(grid);
-    let nc = grid.cell_count();
-    let ng = grid.ghost_edges.len();
-
-    // Exact linear Schur ghost elimination for homogeneous Dirichlet & zero static loads,
-    // including the exact linearized Melcher rotational stiffness K_rot(m) so that
-    // K_eff = (K_FDM + K_rot)_elim is strictly symmetric to machine precision!
-    let _ = solve_boundary_ghost_closure(
+    apply_linear_stiffness_viscous_action_src(
         grid,
         px,
         py,
         pz,
-        m_now,
-        ani_mech,
+        c_k,
+        c_v,
+        MechanicalMagneticSource::from_option(m_now, ani_mech),
+        scratch,
+        ghost_buf,
+        yx,
+        yy,
+        yz,
+    )
+}
+
+/// Unified linear stiffness + rotational stiffness + Kelvin–Voigt operator supporting SingleGrid & Multilayer.
+/// Solves the exact consistent viscoelastic Schur ghost closure for `(C + (c_v / c_k) * eta)` and
+/// reuses the solved `ghost_buf` for both elastic and viscous kinematics!
+#[allow(clippy::too_many_arguments)]
+pub fn apply_linear_stiffness_viscous_action_src(
+    grid: &StaggeredVirieuxGrid,
+    px: &[f64],
+    py: &[f64],
+    pz: &[f64],
+    c_k: f64,
+    c_v: f64,
+    mag_src: MechanicalMagneticSource<'_>,
+    scratch: &mut ForceEvalScratch,
+    ghost_buf: &mut Vec<f64>,
+    yx: &mut [f64],
+    yy: &mut [f64],
+    yz: &mut [f64],
+) -> Result<(), EngineError> {
+    scratch.ensure_sizes(grid);
+    let nc = grid.cell_count();
+    let lin_visc_ratio = if grid.has_any_viscosity && c_v > 0.0 && c_k.abs() > 1.0e-30 {
+        c_v / c_k
+    } else {
+        0.0
+    };
+
+    // Exact linear Schur ghost elimination for homogeneous Dirichlet & zero static loads,
+    // including the exact linearized Melcher rotational stiffness K_rot(m) and linear
+    // viscoelastic ratio c_v / c_k so K_eff = (c_k*(K_FDM + K_rot) + c_v*C_KV)_elim
+    // matches the viscoelastic HHT residual and is strictly symmetric!
+    let _ = solve_boundary_ghost_closure_with_source(
+        grid,
+        px,
+        py,
+        pz,
+        mag_src,
         None,
         None,
         None,
@@ -82,6 +120,7 @@ pub fn apply_linear_stiffness_viscous_action(
         true,
         GhostClosureConfig {
             linear_homogeneous_only: true,
+            linear_viscous_ratio: lin_visc_ratio,
             ..GhostClosureConfig::default()
         },
         ghost_buf,
@@ -109,30 +148,44 @@ pub fn apply_linear_stiffness_viscous_action(
     // Build linearized Melcher rotational stress K_rot(m) * omega(p) if active.
     scratch.cell_mel_sym.fill([0.0; 6]);
     scratch.cell_mel_rot.fill([0.0; 3]);
-    if grid.include_lattice_rotation {
-        if let (Some(m_arr), Some(ani_arr)) = (m_now, ani_mech) {
-            for c in 0..nc {
-                let Some(mat) = grid.cell_material(c) else {
-                    continue;
-                };
-                if mat.is_ferromagnet
-                    && mat.include_lattice_rotation
-                    && ani_arr[c].ms > 0.0
-                    && (ani_arr[c].ku1 != 0.0 || ani_arr[c].kc1 != 0.0)
-                {
-                    let krot = melcher_rotational_stiffness_3x3(m_arr[c], &ani_arr[c]);
-                    let w = scratch.cell_omega[c];
-                    for r in 0..3 {
-                        scratch.cell_mel_rot[c][r] =
-                            krot[r][0] * w[0] + krot[r][1] * w[1] + krot[r][2] * w[2];
-                    }
+    if grid.include_lattice_rotation && mag_src.is_some() {
+        for c in 0..nc {
+            let Some(mat) = grid.cell_material(c) else {
+                continue;
+            };
+            if mat.is_ferromagnet && mat.include_lattice_rotation {
+                let krot = mag_src.cell_melcher_stiffness_3x3(grid, c);
+                let w = scratch.cell_omega[c];
+                for r in 0..3 {
+                    scratch.cell_mel_rot[c][r] =
+                        krot[r][0] * w[0] + krot[r][1] * w[1] + krot[r][2] * w[2];
                 }
             }
         }
     }
 
-    // Compute -K * p via compute_stresses_from_kinematics (with elastic only) + optional viscous C_KV * p.
-    // Scale strain by c_k and velocity-strain by c_v so one pass yields -(c_k K + c_v C_KV) p!
+    // Reuse the EXACT solved ghost_buf kinematics for Kelvin–Voigt viscosity (scaled by c_v)
+    // BEFORE scaling cell_e_voigt / edge_eps by c_k!
+    let (cell_edot_opt, edge_edot_opt) = if grid.has_any_viscosity && c_v > 0.0 {
+        for c in 0..nc {
+            for a in 0..6 {
+                scratch.cell_edot_voigt[c][a] = c_v * scratch.cell_e_voigt[c][a];
+            }
+        }
+        for fam in 0..3 {
+            for (dst, &src) in scratch.edge_edot[fam].iter_mut().zip(&scratch.edge_eps[fam]) {
+                *dst = c_v * src;
+            }
+        }
+        (
+            Some(scratch.cell_edot_voigt.as_slice()),
+            Some(&scratch.edge_edot),
+        )
+    } else {
+        (None, None)
+    };
+
+    // Scale elastic strain & rotational stress by c_k so one pass yields -(c_k K + c_v C_KV) p!
     if (c_k - 1.0).abs() > 1.0e-15 {
         for c in 0..nc {
             for a in 0..6 {
@@ -148,45 +201,6 @@ pub fn apply_linear_stiffness_viscous_action(
             }
         }
     }
-
-    let (cell_edot_opt, edge_edot_opt) = if grid.has_any_viscosity && c_v > 0.0 {
-        // Compute unscaled viscous kinematics for p (scaled by c_v)
-        let zero_g = vec![0.0_f64; ng];
-        grid.compute_edge_kinematics(
-            px,
-            py,
-            pz,
-            &zero_g,
-            true,
-            &mut scratch.edge_edot,
-            &mut scratch.edge_odot,
-        );
-        grid.compute_cell_strains_and_rotations(
-            px,
-            py,
-            pz,
-            &scratch.edge_edot,
-            &scratch.edge_odot,
-            &mut scratch.cell_edot_voigt,
-            &mut scratch.cell_odot,
-        );
-        for c in 0..nc {
-            for a in 0..6 {
-                scratch.cell_edot_voigt[c][a] *= c_v;
-            }
-        }
-        for fam in 0..3 {
-            for v in &mut scratch.edge_edot[fam] {
-                *v *= c_v;
-            }
-        }
-        (
-            Some(scratch.cell_edot_voigt.as_slice()),
-            Some(&scratch.edge_edot),
-        )
-    } else {
-        (None, None)
-    };
 
     grid.compute_stresses_from_kinematics(
         &scratch.cell_e_voigt,
@@ -252,6 +266,63 @@ pub fn step_implicit_hht(
     rtol: f64,
     max_iters: usize,
 ) -> Result<(), EngineError> {
+    step_implicit_hht_src(
+        grid,
+        hht_alpha,
+        ux,
+        uy,
+        uz,
+        vx,
+        vy,
+        vz,
+        hht_state,
+        ghost_eps,
+        bdf2_hist,
+        pml_state,
+        scratch,
+        MechanicalMagneticSource::from_option(m_start, ani_mech),
+        MechanicalMagneticSource::from_option(m_end, ani_mech),
+        abl,
+        pml,
+        drives,
+        thermal,
+        t_start,
+        dt,
+        step_id,
+        rtol,
+        max_iters,
+    )
+}
+
+/// Unified 3D implicit `HHT-alpha` step supporting SingleGrid/Multilayer sources,
+/// exact viscoelastic Schur Jacobian consistency, and symmetric FDT Langevin velocity kicks.
+#[allow(clippy::too_many_arguments)]
+pub fn step_implicit_hht_src(
+    grid: &StaggeredVirieuxGrid,
+    hht_alpha: f64,
+    ux: &mut [f64],
+    uy: &mut [f64],
+    uz: &mut [f64],
+    vx: &mut [f64],
+    vy: &mut [f64],
+    vz: &mut [f64],
+    hht_state: &mut ImplicitHhtState,
+    ghost_eps: &mut Vec<f64>,
+    bdf2_hist: &mut Bdf2SurfaceHistory,
+    pml_state: &mut AdeCfsPmlState,
+    scratch: &mut ForceEvalScratch,
+    src_start: MechanicalMagneticSource<'_>,
+    src_end: MechanicalMagneticSource<'_>,
+    abl: &PerObjectAblDamping,
+    pml: &AdeCfsPmlEngine,
+    drives: &AcousticDriveEvaluator,
+    thermal: &ThermalMechanicalBath,
+    t_start: f64,
+    dt: f64,
+    step_id: u64,
+    rtol: f64,
+    max_iters: usize,
+) -> Result<(), EngineError> {
     if dt <= 0.0 {
         return Ok(());
     }
@@ -262,12 +333,48 @@ pub fn step_implicit_hht(
     let nfx = grid.n_fx;
     let nfy = grid.n_fy;
     let nfz = grid.n_fz;
+    let off_y = nfx as u64;
+    let off_z = (nfx + nfy) as u64;
+
+    // Exact piecewise-constant FDT Langevin mass-damping thermal force f_th over [t_n, t_{n+1}]:
+    // f_th = (M / dt) * (dv_1 + dv_2) has Var(f_th) = 2 * M * eta_M * k_B * T / dt.
+    // Adding f_th/M to a_n during predictor, f_th to RHS, and subtracting f_th/M from stored a_{n+1}
+    // yields EXACT all-orders discrete equipartition E[0.5 M v^2] == 0.5 k_B T == E[0.5 u^T K u] for ANY dt!
+    let mut f_th_x = vec![0.0_f64; nfx];
+    let mut f_th_y = vec![0.0_f64; nfy];
+    let mut f_th_z = vec![0.0_f64; nfz];
+    if thermal.enabled {
+        let inv_dt = 1.0 / dt;
+        for (i, info) in grid.faces_x.iter().enumerate() {
+            if info.active && !info.is_dirichlet {
+                let dv1 = thermal.half_kick_velocity_impulse(info.rayleigh_damping, info.mass, dt, step_id, 1, i as u64);
+                let dv2 = thermal.half_kick_velocity_impulse(info.rayleigh_damping, info.mass, dt, step_id, 2, i as u64);
+                f_th_x[i] = info.mass * inv_dt * (dv1 + dv2);
+            }
+        }
+        for (i, info) in grid.faces_y.iter().enumerate() {
+            if info.active && !info.is_dirichlet {
+                let dv1 = thermal.half_kick_velocity_impulse(info.rayleigh_damping, info.mass, dt, step_id, 1, off_y + i as u64);
+                let dv2 = thermal.half_kick_velocity_impulse(info.rayleigh_damping, info.mass, dt, step_id, 2, off_y + i as u64);
+                f_th_y[i] = info.mass * inv_dt * (dv1 + dv2);
+            }
+        }
+        if !is_ps2d {
+            for (i, info) in grid.faces_z.iter().enumerate() {
+                if info.active && !info.is_dirichlet {
+                    let dv1 = thermal.half_kick_velocity_impulse(info.rayleigh_damping, info.mass, dt, step_id, 1, off_z + i as u64);
+                    let dv2 = thermal.half_kick_velocity_impulse(info.rayleigh_damping, info.mass, dt, step_id, 2, off_z + i as u64);
+                    f_th_z[i] = info.mass * inv_dt * (dv1 + dv2);
+                }
+            }
+        }
+    }
 
     // 1. Evaluate residual force F^n = f^n - K u^n - C_KV v^n at t_start.
     let mut fn_x = vec![0.0_f64; nfx];
     let mut fn_y = vec![0.0_f64; nfy];
     let mut fn_z = vec![0.0_f64; nfz];
-    evaluate_total_forces(
+    evaluate_total_forces_ex(
         grid,
         ux,
         uy,
@@ -275,8 +382,7 @@ pub fn step_implicit_hht(
         vx,
         vy,
         vz,
-        m_start,
-        ani_mech,
+        src_start,
         drives,
         pml,
         thermal,
@@ -284,6 +390,7 @@ pub fn step_implicit_hht(
         dt,
         step_id,
         false,
+        true,
         ghost_eps,
         bdf2_hist,
         pml_state,
@@ -362,18 +469,33 @@ pub fn step_implicit_hht(
     let mut vt_x = vec![0.0_f64; nfx];
     let mut vt_y = vec![0.0_f64; nfy];
     let mut vt_z = vec![0.0_f64; nfz];
-    for i in 0..nfx {
-        at_x[i] = -inv_b_dt * vx[i] - c_a * hht_state.ax[i];
-        vt_x[i] = c_v_v * vx[i] + c_v_a * hht_state.ax[i];
+    for (i, info) in grid.faces_x.iter().enumerate() {
+        let a_eff = if info.active && !info.is_dirichlet && info.mass > 0.0 {
+            hht_state.ax[i] + f_th_x[i] / info.mass
+        } else {
+            hht_state.ax[i]
+        };
+        at_x[i] = -inv_b_dt * vx[i] - c_a * a_eff;
+        vt_x[i] = c_v_v * vx[i] + c_v_a * a_eff;
     }
-    for i in 0..nfy {
-        at_y[i] = -inv_b_dt * vy[i] - c_a * hht_state.ay[i];
-        vt_y[i] = c_v_v * vy[i] + c_v_a * hht_state.ay[i];
+    for (i, info) in grid.faces_y.iter().enumerate() {
+        let a_eff = if info.active && !info.is_dirichlet && info.mass > 0.0 {
+            hht_state.ay[i] + f_th_y[i] / info.mass
+        } else {
+            hht_state.ay[i]
+        };
+        at_y[i] = -inv_b_dt * vy[i] - c_a * a_eff;
+        vt_y[i] = c_v_v * vy[i] + c_v_a * a_eff;
     }
     if !is_ps2d {
-        for i in 0..nfz {
-            at_z[i] = -inv_b_dt * vz[i] - c_a * hht_state.az[i];
-            vt_z[i] = c_v_v * vz[i] + c_v_a * hht_state.az[i];
+        for (i, info) in grid.faces_z.iter().enumerate() {
+            let a_eff = if info.active && !info.is_dirichlet && info.mass > 0.0 {
+                hht_state.az[i] + f_th_z[i] / info.mass
+            } else {
+                hht_state.az[i]
+            };
+            at_z[i] = -inv_b_dt * vz[i] - c_a * a_eff;
+            vt_z[i] = c_v_v * vz[i] + c_v_a * a_eff;
         }
     }
 
@@ -382,7 +504,7 @@ pub fn step_implicit_hht(
     let mut fnp1_x = vec![0.0_f64; nfx];
     let mut fnp1_y = vec![0.0_f64; nfy];
     let mut fnp1_z = vec![0.0_f64; nfz];
-    evaluate_total_forces(
+    evaluate_total_forces_ex(
         grid,
         ux,
         uy,
@@ -390,8 +512,7 @@ pub fn step_implicit_hht(
         &vt_x,
         &vt_y,
         &vt_z,
-        m_end,
-        ani_mech,
+        src_end,
         drives,
         pml,
         thermal,
@@ -399,6 +520,7 @@ pub fn step_implicit_hht(
         dt,
         step_id,
         false,
+        true,
         ghost_eps,
         bdf2_hist,
         pml_state,
@@ -416,14 +538,14 @@ pub fn step_implicit_hht(
         if info.active && !info.is_dirichlet {
             let g_f = info.rayleigh_damping + abl.face_x[i] + info.impedance_normal / info.mass;
             let f1 = fnp1_x[i] - info.mass * g_f * vt_x[i];
-            rhs_x[i] = (1.0 + alpha) * f1 - alpha * fn_x[i] - info.mass * at_x[i];
+            rhs_x[i] = (1.0 + alpha) * f1 - alpha * fn_x[i] + f_th_x[i] - info.mass * at_x[i];
         }
     }
     for (i, info) in grid.faces_y.iter().enumerate() {
         if info.active && !info.is_dirichlet {
             let g_f = info.rayleigh_damping + abl.face_y[i] + info.impedance_normal / info.mass;
             let f1 = fnp1_y[i] - info.mass * g_f * vt_y[i];
-            rhs_y[i] = (1.0 + alpha) * f1 - alpha * fn_y[i] - info.mass * at_y[i];
+            rhs_y[i] = (1.0 + alpha) * f1 - alpha * fn_y[i] + f_th_y[i] - info.mass * at_y[i];
         }
     }
     if !is_ps2d {
@@ -431,7 +553,7 @@ pub fn step_implicit_hht(
             if info.active && !info.is_dirichlet {
                 let g_f = info.rayleigh_damping + abl.face_z[i] + info.impedance_normal / info.mass;
                 let f1 = fnp1_z[i] - info.mass * g_f * vt_z[i];
-                rhs_z[i] = (1.0 + alpha) * f1 - alpha * fn_z[i] - info.mass * at_z[i];
+                rhs_z[i] = (1.0 + alpha) * f1 - alpha * fn_z[i] + f_th_z[i] - info.mass * at_z[i];
             }
         }
     }
@@ -508,15 +630,14 @@ pub fn step_implicit_hht(
         let mut rel_res = 1.0_f64;
         for it in 1..=max_iters.max(64) {
             iters = it;
-            apply_linear_stiffness_viscous_action(
+            apply_linear_stiffness_viscous_action_src(
                 grid,
                 &px,
                 &py,
                 &pz,
                 c_k,
                 c_v,
-                m_end,
-                ani_mech,
+                src_end,
                 scratch,
                 &mut ghost_tmp,
                 &mut apx,
@@ -664,11 +785,33 @@ pub fn step_implicit_hht(
         }
     }
 
+    // Remove piecewise-constant interval force f_th from stored deterministic acceleration a_{n+1}^{det}
+    // so step n+1 does not correlate with step n's thermal force.
+    if thermal.enabled {
+        for (i, info) in grid.faces_x.iter().enumerate() {
+            if info.active && !info.is_dirichlet && info.mass > 0.0 {
+                hht_state.ax[i] -= f_th_x[i] / info.mass;
+            }
+        }
+        for (i, info) in grid.faces_y.iter().enumerate() {
+            if info.active && !info.is_dirichlet && info.mass > 0.0 {
+                hht_state.ay[i] -= f_th_y[i] / info.mass;
+            }
+        }
+        if !is_ps2d {
+            for (i, info) in grid.faces_z.iter().enumerate() {
+                if info.active && !info.is_dirichlet && info.mass > 0.0 {
+                    hht_state.az[i] -= f_th_z[i] / info.mass;
+                }
+            }
+        }
+    }
+
     // 6. Refresh consistent ghost closure & commit BDF2/PML history at t_end.
     let mut dummy_fx = vec![0.0; nfx];
     let mut dummy_fy = vec![0.0; nfy];
     let mut dummy_fz = vec![0.0; nfz];
-    evaluate_total_forces(
+    evaluate_total_forces_ex(
         grid,
         ux,
         uy,
@@ -676,14 +819,14 @@ pub fn step_implicit_hht(
         vx,
         vy,
         vz,
-        m_end,
-        ani_mech,
+        src_end,
         drives,
         pml,
         thermal,
         t_end,
         dt,
         step_id,
+        true,
         true,
         ghost_eps,
         bdf2_hist,
