@@ -1238,13 +1238,16 @@ def test_group3_mpi_4rank_column_halo_parity() -> None:
             f"E_el_diff={probe['rel_e_el_diff']:.2e}, force_diff={probe['rel_force_balance_diff']:.2e}"
         )
 
-    # 3C: Real 4-rank E2E MPI execution on heterogeneous rotated-crystal study with shared --output-dir!
+    # 3C: Real 4-rank E2E MPI execution on heterogeneous rotated-crystal multilayer study
+    #     with shared --output-dir + canonical multilayer eden_total / eden_mel + honest capabilities!
     s_mpi = _build_mpi_heterogeneous_study()
     ir_mpi = s_mpi.to_ir(stage_index=0, include_geometry_assets=False)
     ir_mpi["study"]["sampling"]["outputs"] = [
         {"kind": "field", "name": "m", "every_seconds": 3.0e-13},
         {"kind": "field", "name": "u", "every_seconds": 3.0e-13},
         {"kind": "field", "name": "H_ex", "every_seconds": 3.0e-13},
+        {"kind": "field", "name": "eden_mel", "every_seconds": 3.0e-13},
+        {"kind": "field", "name": "eden_total", "every_seconds": 3.0e-13},
     ]
     mpi_env = {"FULLMAG_MPI_BATCH": "1", "OMP_NUM_THREADS": "1"}
     hpc1_env = {"FULLMAG_FDM_EXECUTION": "fdm_cpu_native_hpc", "OMP_NUM_THREADS": "1"}
@@ -1255,6 +1258,16 @@ def test_group3_mpi_4rank_column_halo_parity() -> None:
     assert hpc_prov_4["mpi_world_size"] == 4, hpc_prov_4
     assert hpc_prov_4["mpi_grid"] == [2, 2, 1], hpc_prov_4
     assert hpc_prov_4["mpi_halo_width"] == 2, hpc_prov_4
+    # Honest capabilities check on multilayer fdm_cpu_native_hpc (no fake demag / no preview quantities!)
+    caps_ml = meta_4.get("backend_capabilities") or meta_4.get("capabilities") or {}
+    if caps_ml:
+        assert caps_ml.get("preview_quantities", []) == [], f"CpuNativeHpc must not advertise preview_quantities: {caps_ml}"
+        assert "demag_tensor_fft_newell" not in caps_ml.get("supported_terms", []), (
+            f"Multilayer CpuNativeHpc must not advertise demag_tensor_fft_newell: {caps_ml}"
+        )
+        assert caps_ml.get("supported_demag_realizations", []) == [], (
+            f"Multilayer CpuNativeHpc must not advertise demag realizations: {caps_ml}"
+        )
     for key in ("final_e_el", "final_e_mel", "final_e_kin_el", "final_total_energy"):
         v1, v4 = float(sum_e2e_1[key]), float(sum_e2e_4[key])
         rel = abs(v4 - v1) / max(abs(v1), 1.0e-30)
@@ -1262,12 +1275,118 @@ def test_group3_mpi_4rank_column_halo_parity() -> None:
     e2e_u_diff = rel_l2_diff(field_array(load_latest_field(out_e2e_4, "u")), field_array(load_latest_field(out_e2e_1, "u")))
     e2e_m_diff = rel_l2_diff(field_array(load_latest_field(out_e2e_4, "m")), field_array(load_latest_field(out_e2e_1, "m")))
     e2e_hex_diff = rel_l2_diff(field_array(load_latest_field(out_e2e_4, "H_ex")), field_array(load_latest_field(out_e2e_1, "H_ex")))
-    assert e2e_u_diff < 1.0e-12 and e2e_m_diff < 1.0e-12 and e2e_hex_diff < 1.0e-12, (
-        f"Real 4-rank E2E field mismatch: u={e2e_u_diff:.3e}, m={e2e_m_diff:.3e}, H_ex={e2e_hex_diff:.3e}"
+    eden_mel_4 = field_array(load_latest_field(out_e2e_4, "eden_mel"))
+    eden_mel_1 = field_array(load_latest_field(out_e2e_1, "eden_mel"))
+    eden_tot_4 = field_array(load_latest_field(out_e2e_4, "eden_total"))
+    eden_tot_1 = field_array(load_latest_field(out_e2e_1, "eden_total"))
+    assert float(np.linalg.norm(eden_mel_4)) > 0.0, "Expected non-zero multilayer eden_mel snapshot"
+    assert float(np.linalg.norm(eden_tot_4)) > 0.0, "Expected non-zero multilayer eden_total snapshot"
+    e2e_emel_diff = rel_l2_diff(eden_mel_4, eden_mel_1)
+    e2e_etot_diff = rel_l2_diff(eden_tot_4, eden_tot_1)
+    assert (
+        e2e_u_diff < 1.0e-12
+        and e2e_m_diff < 1.0e-12
+        and e2e_hex_diff < 1.0e-12
+        and e2e_emel_diff < 1.0e-12
+        and e2e_etot_diff < 1.0e-12
+    ), (
+        f"Real 4-rank E2E field mismatch: u={e2e_u_diff:.3e}, m={e2e_m_diff:.3e}, "
+        f"H_ex={e2e_hex_diff:.3e}, eden_mel={e2e_emel_diff:.3e}, eden_total={e2e_etot_diff:.3e}"
     )
     print(
         f"  [PASS] Group 3C (Real 4-rank E2E shared --output-dir): "
-        f"u={e2e_u_diff:.2e}, m={e2e_m_diff:.2e}, H_ex={e2e_hex_diff:.2e}"
+        f"u={e2e_u_diff:.2e}, m={e2e_m_diff:.2e}, H_ex={e2e_hex_diff:.2e}, "
+        f"eden_mel={e2e_emel_diff:.2e}, eden_total={e2e_etot_diff:.2e}"
+    )
+
+    # 3D: 4-rank vs 1-rank MPI parity for:
+    #     (i) isotropic Lysmer-Kuhlemeyer tangential shear impedance (!is_coupled_ghost && has_any_lk_ghost_)
+    #         verifying fresh v^{n+1/2} halo exchange BEFORE ghost closure (< 1e-12 vs 1-rank & CPU ref!),
+    #     (ii) include_rotation=True SIGMA_ROT 4-edge average readback parity (< 1e-12 vs 1-rank)!
+    fm.reset()
+    s_lk = fm.study("t9_mpi_lk_tangential_parity")
+    s_lk.engine("fdm")
+    s_lk.device("cpu", precision="double")
+    s_lk.mode("strict")
+    s_lk.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    b_lk = s_lk.geometry(fm.Box(160.0e-9, 160.0e-9, 40.0e-9), name="slab_lk", object_id="slab-lk-id")
+    b_lk.Ms = 140.0e3
+    b_lk.Aex = 3.7e-12
+    b_lk.alpha = 0.05
+    b_lk.m = fm.texture.uniform(0.7, 0.7, math.sqrt(1.0 - 0.98))
+    b_lk.elasticity = fm.Elasticity(symmetry="isotropic", E=200.0e9, nu=0.3, rho=5000.0)
+    b_lk.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=-4.0e6, B2=-6.0e6, include_rotation=False, anisotropy_reference="clamped"
+    )
+    b_lk.mechanical_bc.clamped(faces=("z-",))
+    b_lk.mechanical_bc.lysmer_kuhlemeyer(faces=("x+", "y+"))
+    s_lk.exchange()
+    s_lk.disable_demag()
+    s_lk.b_ext(0.08, 0.02, 0.0)
+    s_lk.solver(integrator="rk4", fix_dt=1.0e-13)
+    s_lk.stages.add_run(4.0e-13, mechanics="elastodynamics", mechanical_scheme="verlet")
+    ir_lk = s_lk.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_lk["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": "u", "every_seconds": 4.0e-13},
+        {"kind": "field", "name": "u_dot", "every_seconds": 4.0e-13},
+        {"kind": "field", "name": "m", "every_seconds": 4.0e-13},
+    ]
+    _, out_lk_ref = expect_run_ok("mpi_lk_ref", ir_lk, until=4.0e-13)
+    _, out_lk_1 = expect_run_ok("mpi_lk_np1", ir_lk, until=4.0e-13, extra_env=hpc1_env, mpi_np=1)
+    _, out_lk_4 = expect_run_ok("mpi_lk_np4", ir_lk, until=4.0e-13, extra_env=mpi_env, mpi_np=4)
+    lk_u_14 = rel_l2_diff(field_array(load_latest_field(out_lk_4, "u")), field_array(load_latest_field(out_lk_1, "u")))
+    lk_v_14 = rel_l2_diff(field_array(load_latest_field(out_lk_4, "u_dot")), field_array(load_latest_field(out_lk_1, "u_dot")))
+    lk_u_ref = rel_l2_diff(field_array(load_latest_field(out_lk_4, "u")), field_array(load_latest_field(out_lk_ref, "u")))
+    assert lk_u_14 < 1.0e-12 and lk_v_14 < 1.0e-12 and lk_u_ref < 1.0e-12, (
+        f"4-rank LK MPI parity mismatch: u(4v1)={lk_u_14:.3e}, v(4v1)={lk_v_14:.3e}, u(4vref)={lk_u_ref:.3e}"
+    )
+
+    fm.reset()
+    s_sr = fm.study("t9_mpi_sigma_rot_parity")
+    s_sr.engine("fdm")
+    s_sr.device("cpu", precision="double")
+    s_sr.mode("strict")
+    s_sr.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    b_sr = s_sr.geometry(fm.Box(160.0e-9, 160.0e-9, 40.0e-9), name="slab_rot", object_id="slab-rot-id")
+    b_sr.Ms = 8.0e5
+    b_sr.Aex = 1.3e-11
+    b_sr.alpha = 0.05
+    b_sr.Ku1 = 4.5e5
+    b_sr.anisU = (0.0, 0.0, 1.0)
+    b_sr.m = fm.texture.uniform(0.5, 0.35, math.sqrt(1.0 - 0.25 - 0.1225))
+    b_sr.elasticity = fm.Elasticity(
+        symmetry="cubic", C11=240.0e9, C12=110.0e9, C44=85.0e9, rho=7900.0,
+        crystal_axes=_rotation_z_crystal_axes(18.0),
+    )
+    b_sr.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=-4.5e6, B2=-7.2e6, include_rotation=True, anisotropy_reference="clamped"
+    )
+    b_sr.mechanical_bc.clamped(faces=("z-",))
+    b_sr.mechanical_bc.lysmer_kuhlemeyer(faces=("x+", "y+"))
+    s_sr.exchange()
+    s_sr.disable_demag()
+    s_sr.b_ext(0.06, 0.02, 0.0)
+    s_sr.solver(integrator="rk4", fix_dt=1.0e-13)
+    s_sr.stages.add_run(3.0e-13, mechanics="elastodynamics", mechanical_scheme="verlet")
+    ir_sr = s_sr.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_sr["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": "u", "every_seconds": 3.0e-13},
+        {"kind": "field", "name": "sigma_rot", "every_seconds": 3.0e-13},
+    ]
+    _, out_sr_1 = expect_run_ok("mpi_srot_np1", ir_sr, until=3.0e-13, extra_env=hpc1_env, mpi_np=1)
+    _, out_sr_4 = expect_run_ok("mpi_srot_np4", ir_sr, until=3.0e-13, extra_env=mpi_env, mpi_np=4)
+    sr_1 = field_array(load_latest_field(out_sr_1, "sigma_rot"))
+    sr_4 = field_array(load_latest_field(out_sr_4, "sigma_rot"))
+    assert float(np.linalg.norm(sr_4)) > 0.0, "Expected non-zero sigma_rot field with include_rotation=True"
+    sr_diff = rel_l2_diff(sr_4, sr_1)
+    sr_u_diff = rel_l2_diff(field_array(load_latest_field(out_sr_4, "u")), field_array(load_latest_field(out_sr_1, "u")))
+    assert sr_diff < 1.0e-12 and sr_u_diff < 1.0e-12, (
+        f"4-rank SIGMA_ROT MPI parity mismatch: sigma_rot={sr_diff:.3e}, u={sr_u_diff:.3e}"
+    )
+    print(
+        f"  [PASS] Group 3D (4-rank LK & SIGMA_ROT parity): "
+        f"LK u(4v1)={lk_u_14:.2e}, v(4v1)={lk_v_14:.2e}, u(4vref)={lk_u_ref:.2e}; "
+        f"sigma_rot(4v1)={sr_diff:.2e}, u_rot(4v1)={sr_u_diff:.2e}"
     )
 
 

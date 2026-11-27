@@ -451,6 +451,10 @@ struct CpuImexZData {
     std::vector<double> rhs_x, rhs_y, rhs_z;
     std::vector<double> sol_x, sol_y, sol_z;
     std::vector<double> vert_x, vert_y, vert_z;
+    /* Pre-allocated per-thread scratch for zero-allocation OpenMP Thomas / cyclic-Thomas column solves */
+    int col_scratch_threads = 1;
+    size_t col_scratch_stride = 0;
+    std::vector<double> col_scratch;
 };
 
 /* ── Live /proc/self/maps OpenMP Hygiene Report ── */
@@ -717,10 +721,46 @@ private:
     uint32_t nx_loc_ = 0, ny_loc_ = 0;
     uint64_t last_interior_cells_ = 0;
     bool ghost_maps_built_ = false;
+    bool has_any_lk_ghost_ = false;
+    /* Precomputed clean ghost-free overlapped interior box (zero per-step scans/allocs!) */
+    uint32_t clean_x0_ = 0, clean_x1_ = 0, clean_y0_ = 0, clean_y1_ = 0;
+    uint32_t clean_fx_x1_ = 0, clean_fy_y1_ = 0;
+    uint32_t clean_z0_ = 0, clean_z1_ = 0, clean_fz_z1_ = 0;
     std::vector<uint32_t> owned_ghost_indices_;
     std::vector<uint8_t> ghost_is_owned_;
     std::vector<uint32_t> send_ghost_indices_[8];
     std::vector<uint32_t> recv_ghost_indices_[8];
+    /* Precomputed coupled-ghost touched cell table (ZERO unordered_map / allocs in hot loop!) */
+    std::vector<int32_t> ghost_touch_cells_;
+    std::vector<int32_t> owned_ghost_cell_local_idx_; /* 4 * owned_ghost_indices_.size() */
+    std::vector<int32_t> owned_ghost_opp_local_idx_;  /* 4 * owned_ghost_indices_.size() */
+    /* Precomputed Cartesian rank subdomain bounds [r*4 + {x0,x1,y0,y1}] */
+    std::vector<uint32_t> rank_box_bounds_;
+    /* Persistent zero-allocation hot-loop scratch buffers */
+    mutable std::vector<double> loc_sigma_norm_;
+    mutable std::vector<double> loc_anis_shear_;
+    mutable std::vector<double> loc_mel_rot_;
+    mutable std::vector<double> uv_send_bufs_[8];
+    mutable std::vector<double> uv_recv_bufs_[8];
+    mutable std::vector<double> ghost_send_bufs_[8];
+    mutable std::vector<double> ghost_recv_bufs_[8];
+    mutable std::vector<double> g_edot_scratch_;
+    mutable std::vector<double> g_edot_tmp_scratch_;
+    mutable std::vector<double> g_work_scratch_;
+    mutable std::vector<double> p_full_scratch_;
+    mutable std::vector<double> tc_anis_;
+    mutable std::vector<double> tc_rot_;
+    mutable std::vector<double> rhs_own_;
+    mutable std::vector<double> diag_own_;
+    mutable std::vector<double> ap_own_;
+    mutable std::vector<double> r_own_;
+    mutable std::vector<double> z_own_;
+    mutable std::vector<double> p_own_;
+    mutable std::vector<double> allgather_vals_;
+    mutable std::vector<double> allgather_send_pack_;
+    mutable std::vector<double> allgather_recv_all_;
+    mutable std::vector<int> allgather_recv_counts_;
+    mutable std::vector<int> allgather_displs_;
     /* Opaque MPI_Comm handle stored as void-pointer to keep header MPI-free when MPI disabled */
     void *comm_cart_opaque_ = nullptr;
 };
@@ -859,6 +899,17 @@ struct CpuHpcWorkspace {
     std::vector<double> matvec_fy;
     std::vector<double> matvec_fz;
     std::vector<double> matvec_g_lin;
+    /* Persistent Hermite / MPI / C ABI stage scratch buffers (zero per-step heap allocs) */
+    std::vector<double> scratch_u_pred_dof;
+    std::vector<double> scratch_u_ref_dof;
+    std::vector<double> scratch_u_corr_dof;
+    std::vector<double> scratch_mpi_cell_3;
+    mutable std::vector<double> scratch_mpi_copy_buf;
+    std::vector<double> c_api_m0;
+    std::vector<double> c_api_m1;
+    std::vector<double> c_api_h_dm0;
+    std::vector<double> c_api_h_dm1;
+    std::vector<double> c_api_u_aos;
 
     /* Subsystems */
     CpuAdeCfsPmlState pml;
@@ -916,7 +967,7 @@ void compute_normal_strains_brick_avx512(
     bool plane_stress_2d,
     double *out_exx, double *out_eyy, double *out_ezz);
 
-/* Computes 8-column vectorized scalar Thomas solve along z (non-periodic) */
+/* Computes 8-column vectorized scalar Thomas solve along z (non-periodic, zero heap allocs) */
 void imex_z_solve_tridiag_8cols_avx512(
     uint32_t dim_x, uint32_t dim_y, uint32_t col_len,
     const CpuFaceInfo *faces,
@@ -924,9 +975,11 @@ void imex_z_solve_tridiag_8cols_avx512(
     const double *c_diag, const double *c_off,
     double dt,
     const double *rhs_compact,
-    double *sol_compact);
+    double *sol_compact,
+    double *thread_scratch,
+    size_t thread_stride);
 
-/* Computes 8-column vectorized Sherman-Morrison cyclic Thomas solve along z (periodic_z) */
+/* Computes 8-column vectorized Sherman-Morrison cyclic Thomas solve along z (periodic_z, zero heap allocs) */
 void imex_z_solve_cyclic_tridiag_8cols_avx512(
     uint32_t dim_x, uint32_t dim_y, uint32_t col_len,
     const CpuFaceInfo *faces,
@@ -934,7 +987,9 @@ void imex_z_solve_cyclic_tridiag_8cols_avx512(
     const double *c_diag, const double *c_off,
     double dt,
     const double *rhs_compact,
-    double *sol_compact);
+    double *sol_compact,
+    double *thread_scratch,
+    size_t thread_stride);
 
 /* ============================================================================
  * Core CPU HPC Engine Functions (cpu_hpc_workspace.cpp)

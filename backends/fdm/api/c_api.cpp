@@ -4826,7 +4826,8 @@ int fullmag_fdm_cpu_hpc_solve_quasistatic_v1(
         ws.last_error = err;
         return FULLMAG_FDM_ERR_INVALID;
     }
-    std::vector<double> u_aos(3u * nc, 0.0);
+    auto &u_aos = ws.c_api_u_aos;
+    if (u_aos.size() != 3u * nc) u_aos.resize(3u * nc, 0.0);
     if (!fullmag::fdm::cpu::cpu_hpc_reconstruct_and_copy_field_f64(
             ws, FULLMAG_FDM_MECH_FIELD_U, u_aos.data(), u_aos.size())) {
         return FULLMAG_FDM_ERR_INVALID;
@@ -4858,8 +4859,14 @@ int fullmag_fdm_cpu_hpc_step_elastodynamics_v1(
     }
     auto &ws = handle->ws;
     const uint64_t nc = ws.n_cells;
-    std::vector<double> m0(3u * nc, 0.0), m1(3u * nc, 0.0);
-    std::vector<double> h_dm0(3u * nc, 0.0), h_dm1(3u * nc, 0.0);
+    auto &m0 = ws.c_api_m0;
+    auto &m1 = ws.c_api_m1;
+    auto &h_dm0 = ws.c_api_h_dm0;
+    auto &h_dm1 = ws.c_api_h_dm1;
+    if (m0.size() != 3u * nc) m0.resize(3u * nc, 0.0);
+    if (m1.size() != 3u * nc) m1.resize(3u * nc, 0.0);
+    if (h_dm0.size() != 3u * nc) h_dm0.resize(3u * nc, 0.0);
+    if (h_dm1.size() != 3u * nc) h_dm1.resize(3u * nc, 0.0);
     for (uint64_t c = 0; c < nc; ++c) {
         const double mx = m_start_soa[0u * nc + c];
         const double my = m_start_soa[1u * nc + c];

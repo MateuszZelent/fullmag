@@ -9,8 +9,9 @@
 
 #include "elastodynamics_cpu.hpp"
 
+#include <algorithm>
 #include <cmath>
-#include <vector>
+#include <cstring>
 
 #if defined(__AVX512F__)
 #include <immintrin.h>
@@ -31,21 +32,29 @@ void imex_z_solve_tridiag_8cols_avx512(
     const double *c_diag, const double *c_off,
     double dt,
     const double *rhs_compact,
-    double *sol_compact)
+    double *sol_compact,
+    double *thread_scratch,
+    size_t thread_stride)
 {
-    if (col_len == 0u || dim_x == 0u || dim_y == 0u) return;
+    if (col_len == 0u || dim_x == 0u || dim_y == 0u || thread_scratch == nullptr) return;
     const uint64_t plane_stride = static_cast<uint64_t>(dim_x) * dim_y;
     const double half_dt = 0.5 * dt;
     const double half_dt2 = 0.5 * dt * dt;
+    const size_t chunk = static_cast<size_t>(col_len) * 8u;
 
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
     #pragma omp parallel for schedule(static)
 #endif
     for (uint32_t iy = 0; iy < dim_y; ++iy) {
-        std::vector<double> c_prime(static_cast<size_t>(col_len) * 8u, 0.0);
-        std::vector<double> d_prime(static_cast<size_t>(col_len) * 8u, 0.0);
-        std::vector<double> off_buf(static_cast<size_t>(col_len) * 8u, 0.0);
-        std::vector<double> sol_buf(static_cast<size_t>(col_len) * 8u, 0.0);
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+        const int tid = omp_get_thread_num();
+#else
+        const int tid = 0;
+#endif
+        double *tbuf = thread_scratch + static_cast<size_t>(tid) * thread_stride;
+        double *c_prime = tbuf;
+        double *d_prime = c_prime + chunk;
+        double *off_buf = d_prime + chunk;
 
         for (uint32_t ix0 = 0; ix0 < dim_x; ix0 += 8u) {
             const uint32_t lanes = std::min(8u, dim_x - ix0);
@@ -129,7 +138,6 @@ void imex_z_solve_tridiag_8cols_avx512(
                 _mm512_mask_storeu_pd(&sol_compact[z_off], k_tail, v_next);
             }
 #else
-            (void)sol_buf;
             for (uint32_t l = 0; l < lanes; ++l) {
                 const uint32_t ix = ix0 + l;
                 const uint64_t col = static_cast<uint64_t>(iy) * dim_x + ix;
@@ -182,16 +190,19 @@ void imex_z_solve_cyclic_tridiag_8cols_avx512(
     const double *c_diag, const double *c_off,
     double dt,
     const double *rhs_compact,
-    double *sol_compact)
+    double *sol_compact,
+    double *thread_scratch,
+    size_t thread_stride)
 {
-    if (col_len == 0u || dim_x == 0u || dim_y == 0u) return;
+    if (col_len == 0u || dim_x == 0u || dim_y == 0u || thread_scratch == nullptr) return;
     const uint64_t plane_stride = static_cast<uint64_t>(dim_x) * dim_y;
     const double half_dt = 0.5 * dt;
     const double half_dt2 = 0.5 * dt * dt;
 
     if (col_len == 1u) {
         imex_z_solve_tridiag_8cols_avx512(
-            dim_x, dim_y, col_len, faces, k_diag, k_off, c_diag, c_off, dt, rhs_compact, sol_compact);
+            dim_x, dim_y, col_len, faces, k_diag, k_off, c_diag, c_off, dt, rhs_compact, sol_compact,
+            thread_scratch, thread_stride);
         return;
     }
 
@@ -237,17 +248,24 @@ void imex_z_solve_cyclic_tridiag_8cols_avx512(
     }
 
 #if defined(__AVX512F__)
+    const size_t chunk = static_cast<size_t>(col_len) * 8u;
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
     #pragma omp parallel for schedule(static)
 #endif
     for (uint32_t iy = 0; iy < dim_y; ++iy) {
-        std::vector<double> diag_v(static_cast<size_t>(col_len) * 8u, 1.0);
-        std::vector<double> off_v(static_cast<size_t>(col_len) * 8u, 0.0);
-        std::vector<double> rhs_v(static_cast<size_t>(col_len) * 8u, 0.0);
-        std::vector<double> cp(static_cast<size_t>(col_len) * 8u, 0.0);
-        std::vector<double> dp(static_cast<size_t>(col_len) * 8u, 0.0);
-        std::vector<double> y_v(static_cast<size_t>(col_len) * 8u, 0.0);
-        std::vector<double> z_v(static_cast<size_t>(col_len) * 8u, 0.0);
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+        const int tid = omp_get_thread_num();
+#else
+        const int tid = 0;
+#endif
+        double *tbuf = thread_scratch + static_cast<size_t>(tid) * thread_stride;
+        double *diag_v = tbuf;
+        double *off_v  = diag_v + chunk;
+        double *rhs_v  = off_v  + chunk;
+        double *cp     = rhs_v  + chunk;
+        double *dp     = cp     + chunk;
+        double *y_v    = dp     + chunk;
+        double *z_v    = y_v    + chunk;
 
         for (uint32_t ix0 = 0; ix0 < dim_x; ix0 += 8u) {
             const uint32_t lanes = std::min(8u, dim_x - ix0);
@@ -325,11 +343,11 @@ void imex_z_solve_cyclic_tridiag_8cols_avx512(
                 }
             };
 
-            solve_vec_tridiag(rhs_v.data(), y_v.data());
-            std::fill(rhs_v.begin(), rhs_v.end(), 0.0);
+            solve_vec_tridiag(rhs_v, y_v);
+            std::memset(rhs_v, 0, chunk * sizeof(double));
             _mm512_storeu_pd(&rhs_v[0], v_gamma);
             _mm512_storeu_pd(&rhs_v[static_cast<size_t>(col_len - 1u) * 8u], v_wrap);
-            solve_vec_tridiag(rhs_v.data(), z_v.data());
+            solve_vec_tridiag(rhs_v, z_v);
 
             const __m512d v_wg = _mm512_div_pd(v_wrap, v_gamma);
             const __m512d v_num = _mm512_fmadd_pd(
@@ -353,20 +371,27 @@ void imex_z_solve_cyclic_tridiag_8cols_avx512(
         }
     }
 #else
-    /* Portable OpenMP scalar Sherman-Morrison cyclic Thomas fallback (valid OpenMP on non-AVX-512 / ARM64!) */
+    /* Portable OpenMP scalar Sherman-Morrison cyclic Thomas fallback (zero per-row heap allocs) */
+    const size_t sc = static_cast<size_t>(col_len);
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
     #pragma omp parallel for schedule(static)
 #endif
     for (uint32_t iy = 0; iy < dim_y; ++iy) {
-        std::vector<double> diag(col_len, 1.0);
-        std::vector<double> off(col_len, 0.0);
-        std::vector<double> rhs_c(col_len, 0.0);
-        std::vector<double> w_diag(col_len, 1.0);
-        std::vector<double> u_vec(col_len, 0.0);
-        std::vector<double> cp(col_len, 0.0);
-        std::vector<double> dp(col_len, 0.0);
-        std::vector<double> y_vec(col_len, 0.0);
-        std::vector<double> z_vec(col_len, 0.0);
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+        const int tid = omp_get_thread_num();
+#else
+        const int tid = 0;
+#endif
+        double *tbuf   = thread_scratch + static_cast<size_t>(tid) * thread_stride;
+        double *diag   = tbuf;
+        double *off    = diag   + sc;
+        double *rhs_c  = off    + sc;
+        double *w_diag = rhs_c  + sc;
+        double *u_vec  = w_diag + sc;
+        double *cp     = u_vec  + sc;
+        double *dp     = cp     + sc;
+        double *y_vec  = dp     + sc;
+        double *z_vec  = y_vec  + sc;
 
         auto solve_tri = [&](const double *d_in, const double *o_in, const double *r_in, double *s_out) {
             const double inv0 = (std::fabs(d_in[0]) > 1.0e-300) ? (1.0 / d_in[0]) : 0.0;
@@ -410,8 +435,8 @@ void imex_z_solve_cyclic_tridiag_8cols_avx512(
                 w_diag[col_len - 1u] = diag[col_len - 1u] - (wrap * wrap) / gamma_sm;
                 u_vec[0] = gamma_sm;
                 u_vec[col_len - 1u] = wrap;
-                solve_tri(w_diag.data(), off.data(), rhs_c.data(), y_vec.data());
-                solve_tri(w_diag.data(), off.data(), u_vec.data(), z_vec.data());
+                solve_tri(w_diag, off, rhs_c, y_vec);
+                solve_tri(w_diag, off, u_vec, z_vec);
                 const double num = y_vec[0] + (wrap / gamma_sm) * y_vec[col_len - 1u];
                 const double den = 1.0 + z_vec[0] + (wrap / gamma_sm) * z_vec[col_len - 1u];
                 const double fact = (std::fabs(den) > 1.0e-300) ? (num / den) : 0.0;
@@ -419,7 +444,7 @@ void imex_z_solve_cyclic_tridiag_8cols_avx512(
                     sol_compact[static_cast<uint64_t>(iz) * plane_stride + col] = y_vec[iz] - fact * z_vec[iz];
                 }
             } else {
-                solve_tri(diag.data(), off.data(), rhs_c.data(), y_vec.data());
+                solve_tri(diag, off, rhs_c, y_vec);
                 for (uint32_t iz = 0; iz < col_len; ++iz) {
                     sol_compact[static_cast<uint64_t>(iz) * plane_stride + col] = y_vec[iz];
                 }

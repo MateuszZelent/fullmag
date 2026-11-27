@@ -740,16 +740,13 @@ pub(crate) fn capabilities_for_fdm_engine(
     profile: FdmCapabilityProfile,
 ) -> BackendCapabilities {
     let mut capabilities = match engine {
-        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => BackendCapabilities {
+        FdmEngine::CpuReference => BackendCapabilities {
             supports_frequency_response: DEFERRED_STUDY_CAPABILITY,
             supports_coupled_magnetoelastic_quasistatic: true,
             supports_coupled_magnetoelastic_elastodynamic: true,
             supports_frequency_domain_elastodynamics: DEFERRED_STUDY_CAPABILITY,
             supports_coupled_eigenmodes: DEFERRED_STUDY_CAPABILITY,
-            engine_id: match engine {
-                FdmEngine::CpuNativeHpc => RuntimeEngineId::FdmCpuNativeHpc,
-                _ => RuntimeEngineId::FdmCpuReference,
-            },
+            engine_id: RuntimeEngineId::FdmCpuReference,
             capability_profile_version: "2026-07-28".to_string(),
             supported_terms: fdm_supported_terms(profile, false),
             term_scopes: fdm_term_scopes(profile, false),
@@ -831,6 +828,103 @@ pub(crate) fn capabilities_for_fdm_engine(
             approximate_operators: Vec::new(),
             supports_lossy_fallback_override: false,
         },
+        FdmEngine::CpuNativeHpc => {
+            let mut supported_terms = fdm_supported_terms(profile, false);
+            let supported_demag_realizations = match profile {
+                FdmCapabilityProfile::SingleGrid => vec!["tensor_fft_newell".to_string()],
+                FdmCapabilityProfile::Multilayer => {
+                    // Multilayer demag convolution is fail-closed on fdm_cpu_native_hpc.
+                    supported_terms.retain(|term| term != "demag_tensor_fft_newell");
+                    Vec::new()
+                }
+            };
+            let snapshot_quantities = match profile {
+                FdmCapabilityProfile::SingleGrid => quantity_names(&[
+                    QuantityId::M,
+                    QuantityId::FrozenSpins,
+                    QuantityId::HEx,
+                    QuantityId::HDemag,
+                    QuantityId::HExt,
+                    QuantityId::HAni,
+                    QuantityId::HDmi,
+                    QuantityId::HDmiRotated,
+                    QuantityId::HMel,
+                    QuantityId::HEff,
+                    QuantityId::U,
+                    QuantityId::UDot,
+                    QuantityId::Eps,
+                    QuantityId::Sigma,
+                    QuantityId::EdenEx,
+                    QuantityId::EdenDemag,
+                    QuantityId::EdenExt,
+                    QuantityId::EdenDrive,
+                    QuantityId::EdenAni,
+                    QuantityId::EdenDmi,
+                    QuantityId::EdenRotatedDmi,
+                    QuantityId::EdenEl,
+                    QuantityId::EdenMel,
+                    QuantityId::EdenKinEl,
+                    QuantityId::OmegaRot,
+                    QuantityId::SigmaRot,
+                    QuantityId::EdenTotal,
+                ]),
+                FdmCapabilityProfile::Multilayer => quantity_names(&[
+                    QuantityId::M,
+                    QuantityId::HEx,
+                    QuantityId::HExt,
+                    QuantityId::HAni,
+                    QuantityId::HDmi,
+                    QuantityId::HDmiRotated,
+                    QuantityId::HMel,
+                    QuantityId::HEff,
+                    QuantityId::U,
+                    QuantityId::UDot,
+                    QuantityId::Eps,
+                    QuantityId::Sigma,
+                    QuantityId::EdenEx,
+                    QuantityId::EdenExt,
+                    QuantityId::EdenDrive,
+                    QuantityId::EdenAni,
+                    QuantityId::EdenDmi,
+                    QuantityId::EdenRotatedDmi,
+                    QuantityId::EdenEl,
+                    QuantityId::EdenMel,
+                    QuantityId::EdenKinEl,
+                    QuantityId::OmegaRot,
+                    QuantityId::SigmaRot,
+                    QuantityId::EdenTotal,
+                ]),
+            };
+            BackendCapabilities {
+                supports_frequency_response: DEFERRED_STUDY_CAPABILITY,
+                supports_coupled_magnetoelastic_quasistatic: true,
+                supports_coupled_magnetoelastic_elastodynamic: true,
+                supports_frequency_domain_elastodynamics: DEFERRED_STUDY_CAPABILITY,
+                supports_coupled_eigenmodes: DEFERRED_STUDY_CAPABILITY,
+                engine_id: RuntimeEngineId::FdmCpuNativeHpc,
+                capability_profile_version: "2026-07-28".to_string(),
+                supported_terms,
+                term_scopes: fdm_term_scopes(profile, false),
+                feature_capabilities: mixed_p1_feature_capabilities(None),
+                supported_demag_realizations,
+                // Live preview is fail-closed on fdm_cpu_native_hpc (batch/HPC lane only).
+                preview_quantities: Vec::new(),
+                snapshot_quantities,
+                scalar_outputs: vec![
+                    "E_ex".to_string(),
+                    "E_demag".to_string(),
+                    "E_ext".to_string(),
+                    "E_rotated_dmi".to_string(),
+                    "E_mel".to_string(),
+                    "E_el".to_string(),
+                    "E_kin_el".to_string(),
+                    "E_total".to_string(),
+                ],
+                resolved_quantity_registry: None,
+                approximate_operators: Vec::new(),
+                supports_lossy_fallback_override: false,
+            }
+        }
         FdmEngine::CudaFdm => BackendCapabilities {
             supports_frequency_response: DEFERRED_STUDY_CAPABILITY,
             supports_coupled_magnetoelastic_quasistatic: true,

@@ -529,6 +529,9 @@ void eval_subdomain_region_forces(
     const std::vector<double> *ghost_edot,
     bool use_visc,
     const SkipRegion &skip,
+    std::vector<double> &loc_sigma_norm,
+    std::vector<double> &loc_anis_shear,
+    std::vector<double> &loc_mel_rot,
     std::vector<double> &fx_out,
     std::vector<double> &fy_out,
     std::vector<double> &fz_out)
@@ -566,9 +569,11 @@ void eval_subdomain_region_forces(
     const double *g_edot_ptr = (use_visc && ghost_edot != nullptr && !ghost_edot->empty())
                                ? ghost_edot->data() : nullptr;
 
-    std::vector<double> loc_sigma_norm(static_cast<size_t>(loc_nx) * loc_ny * nz * 3u, 0.0);
-    std::vector<double> loc_anis_shear(static_cast<size_t>(loc_nx) * loc_ny * nz * 3u, 0.0);
-    std::vector<double> loc_mel_rot(need_rot ? (static_cast<size_t>(loc_nx) * loc_ny * nz * 3u) : 0u, 0.0);
+    /* Reuse caller-owned persistent buffers (ZERO per-step heap allocations!) */
+    const size_t need_sz = static_cast<size_t>(loc_nx) * loc_ny * nz * 3u;
+    if (loc_sigma_norm.size() < need_sz) loc_sigma_norm.resize(need_sz, 0.0);
+    if (loc_anis_shear.size() < need_sz) loc_anis_shear.resize(need_sz, 0.0);
+    if (need_rot && loc_mel_rot.size() < need_sz) loc_mel_rot.resize(need_sz, 0.0);
 
     auto wrap_global_x = [&](int32_t x_signed) -> uint32_t {
         int32_t r = x_signed % static_cast<int32_t>(nx);
@@ -620,8 +625,22 @@ void eval_subdomain_region_forces(
                     iy >= skip.y0 + 1u && iy + 1u < skip.y1) {
                     continue;
                 }
+                const size_t lc = (static_cast<size_t>(iz) * loc_ny + ly) * loc_nx + lx;
                 const uint64_t c = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
-                if (ws.material_id_mask[c] == 0u) continue;
+                if (ws.material_id_mask[c] == 0u) {
+                    loc_sigma_norm[3u * lc + 0u] = 0.0;
+                    loc_sigma_norm[3u * lc + 1u] = 0.0;
+                    loc_sigma_norm[3u * lc + 2u] = 0.0;
+                    loc_anis_shear[3u * lc + 0u] = 0.0;
+                    loc_anis_shear[3u * lc + 1u] = 0.0;
+                    loc_anis_shear[3u * lc + 2u] = 0.0;
+                    if (need_rot) {
+                        loc_mel_rot[3u * lc + 0u] = 0.0;
+                        loc_mel_rot[3u * lc + 1u] = 0.0;
+                        loc_mel_rot[3u * lc + 2u] = 0.0;
+                    }
+                    continue;
+                }
                 double sn[3]{}, sh[3]{}, sr[3]{};
                 eval_cell_stress_at(
                     ws, c,
@@ -632,7 +651,6 @@ void eval_subdomain_region_forces(
                     ghost_eps.empty() ? nullptr : ghost_eps.data(),
                     g_edot_ptr, m_mech, use_visc, false, true, has_cell_drv, need_rot,
                     sn, sh, sr);
-                const size_t lc = (static_cast<size_t>(iz) * loc_ny + ly) * loc_nx + lx;
                 loc_sigma_norm[3u * lc + 0u] = sn[0];
                 loc_sigma_norm[3u * lc + 1u] = sn[1];
                 loc_sigma_norm[3u * lc + 2u] = sn[2];
@@ -714,12 +732,7 @@ void eval_subdomain_region_forces(
                 const double dt_v = (has_ghost_drv && ed.ghost_idx >= 0)
                     ? ws.dyn_ghost_traction[2u * ed.ghost_idx + (lnk.is_q_axis ? 1u : 0u)]
                     : 0.0;
-                double tp_lk = 0.0, tq_lk = 0.0;
-                if (ed.impedance_p > 0.0 || ed.impedance_q > 0.0) {
-                    lk_tangential_tractions_mpi(ed, ws.dims, ws.v.x.data(), ws.v.y.data(), ws.v.z.data(), tp_lk, tq_lk);
-                }
-                const double lk = lnk.is_q_axis ? tq_lk : tp_lk;
-                const double t_tot = st + dt_v + lk;
+                const double t_tot = st + dt_v;
                 if (t_tot != 0.0) acc += lnk.coeff * t_tot;
             }
         }
@@ -1018,10 +1031,42 @@ void MpiCartesianColumnHalo::release() {
         neighbors_[i] = -1;
         send_ghost_indices_[i].clear();
         recv_ghost_indices_[i].clear();
+        uv_send_bufs_[i].clear();
+        uv_recv_bufs_[i].clear();
+        ghost_send_bufs_[i].clear();
+        ghost_recv_bufs_[i].clear();
     }
     owned_ghost_indices_.clear();
     ghost_is_owned_.clear();
+    ghost_touch_cells_.clear();
+    owned_ghost_cell_local_idx_.clear();
+    owned_ghost_opp_local_idx_.clear();
+    rank_box_bounds_.clear();
+    loc_sigma_norm_.clear();
+    loc_anis_shear_.clear();
+    loc_mel_rot_.clear();
+    g_edot_scratch_.clear();
+    g_edot_tmp_scratch_.clear();
+    g_work_scratch_.clear();
+    p_full_scratch_.clear();
+    tc_anis_.clear();
+    tc_rot_.clear();
+    rhs_own_.clear();
+    diag_own_.clear();
+    ap_own_.clear();
+    r_own_.clear();
+    z_own_.clear();
+    p_own_.clear();
+    allgather_vals_.clear();
+    allgather_send_pack_.clear();
+    allgather_recv_all_.clear();
+    allgather_recv_counts_.clear();
+    allgather_displs_.clear();
     ghost_maps_built_ = false;
+    has_any_lk_ghost_ = false;
+    clean_x0_ = clean_x1_ = clean_y0_ = clean_y1_ = 0;
+    clean_fx_x1_ = clean_fy_y1_ = 0;
+    clean_z0_ = clean_z1_ = clean_fz_z1_ = 0;
     last_interior_cells_ = 0;
 }
 
@@ -1097,6 +1142,53 @@ bool MpiCartesianColumnHalo::init(
         }
     }
 
+    /* Precompute Cartesian rank box bounds and persistent zero-alloc hot-loop scratch buffers */
+    rank_box_bounds_.assign(static_cast<size_t>(world_size_) * 4u, 0u);
+    for (int r = 0; r < world_size_; ++r) {
+        int rc_r[3]{0, 0, 0};
+        MPI_Cart_coords(*comm_ptr, r, 3, rc_r);
+        const SubdomainBox rb = compute_subdomain_box(nx, ny, dims_, rc_r, periodic_, halo_width_);
+        rank_box_bounds_[static_cast<size_t>(r) * 4u + 0u] = rb.x0;
+        rank_box_bounds_[static_cast<size_t>(r) * 4u + 1u] = rb.x1;
+        rank_box_bounds_[static_cast<size_t>(r) * 4u + 2u] = rb.y0;
+        rank_box_bounds_[static_cast<size_t>(r) * 4u + 3u] = rb.y1;
+    }
+    allgather_vals_.assign(static_cast<size_t>(world_size_), 0.0);
+    allgather_recv_counts_.assign(static_cast<size_t>(world_size_), 0);
+    allgather_displs_.assign(static_cast<size_t>(world_size_), 0);
+    allgather_send_pack_.assign(static_cast<size_t>(nx_loc_) * ny_loc_ * nz_ * 6u, 0.0);
+    allgather_recv_all_.assign(static_cast<size_t>(nx) * ny * nz_ * 6u, 0.0);
+
+    const size_t max_loc_cells = static_cast<size_t>(nx_loc_ + 2u) * (ny_loc_ + 2u) * nz_;
+    loc_sigma_norm_.assign(max_loc_cells * 3u, 0.0);
+    loc_anis_shear_.assign(max_loc_cells * 3u, 0.0);
+    loc_mel_rot_.assign(max_loc_cells * 3u, 0.0);
+
+    const uint32_t fz_nz_max = periodic_[2] ? nz_ : (nz_ + 1u);
+    const uint32_t g_u = static_cast<uint32_t>(halo_width_);
+    for (int d = 0; d < 8; ++d) {
+        if (neighbors_[d] == MPI_PROC_NULL || neighbors_[d] == cart_rank_) continue;
+        uint32_t sx0, sx1, sy0, sy1, sfx1, sfy1;
+        compute_halo_rect(my_box, d, g_u, sx0, sx1, sy0, sy1, sfx1, sfy1);
+        const size_t sn_ux = static_cast<size_t>(sfx1 - sx0) * (sy1 - sy0) * nz_;
+        const size_t sn_uy = static_cast<size_t>(sx1 - sx0) * (sfy1 - sy0) * nz_;
+        const size_t sn_uz = static_cast<size_t>(sx1 - sx0) * (sy1 - sy0) * fz_nz_max;
+        uv_send_bufs_[d].assign(2u * (sn_ux + sn_uy + sn_uz), 0.0);
+
+        int nbr_coords[3] = {
+            (coords_[0] + kNbrDx[d] + dims_[0]) % dims_[0],
+            (coords_[1] + kNbrDy[d] + dims_[1]) % dims_[1],
+            0
+        };
+        const SubdomainBox nbr_box = compute_subdomain_box(nx, ny, dims_, nbr_coords, periodic_, halo_width_);
+        uint32_t rx0, rx1, ry0, ry1, rfx1, rfy1;
+        compute_halo_rect(nbr_box, kNbrOpp[d], g_u, rx0, rx1, ry0, ry1, rfx1, rfy1);
+        const size_t rn_ux = static_cast<size_t>(rfx1 - rx0) * (ry1 - ry0) * nz_;
+        const size_t rn_uy = static_cast<size_t>(rx1 - rx0) * (rfy1 - ry0) * nz_;
+        const size_t rn_uz = static_cast<size_t>(rx1 - rx0) * (ry1 - ry0) * fz_nz_max;
+        uv_recv_bufs_[d].assign(2u * (rn_ux + rn_uy + rn_uz), 0.0);
+    }
+
     active_ = true;
     return true;
 #endif
@@ -1105,17 +1197,34 @@ bool MpiCartesianColumnHalo::init(
 void MpiCartesianColumnHalo::build_ghost_exchange_maps(const CpuHpcWorkspace &ws) {
     owned_ghost_indices_.clear();
     ghost_is_owned_.assign(ws.n_ghost, 0u);
+    ghost_touch_cells_.clear();
+    owned_ghost_cell_local_idx_.clear();
+    owned_ghost_opp_local_idx_.clear();
+    has_any_lk_ghost_ = false;
     for (int d = 0; d < 8; ++d) {
         send_ghost_indices_[d].clear();
         recv_ghost_indices_[d].clear();
+        ghost_send_bufs_[d].clear();
+        ghost_recv_bufs_[d].clear();
     }
     ghost_maps_built_ = true;
-    if (!active_ || ws.n_ghost == 0u) return;
 
     const SubdomainBox my_box = compute_subdomain_box(
         nx_global_, ny_global_, dims_, coords_, periodic_, halo_width_);
+    clean_x0_ = my_box.int_x0;
+    clean_x1_ = my_box.int_x1;
+    clean_y0_ = my_box.int_y0;
+    clean_y1_ = my_box.int_y1;
+    clean_fx_x1_ = my_box.int_fx_x1;
+    clean_fy_y1_ = my_box.int_fy_y1;
+    clean_z0_ = 0u;
+    clean_z1_ = ws.nz;
+    clean_fz_z1_ = ws.fz_nz;
+
+    if (!active_ || ws.n_ghost == 0u) return;
+
     const uint32_t g = static_cast<uint32_t>(halo_width_);
-    const uint32_t nx = ws.nx, ny = ws.ny;
+    const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
 
     /* Precompute send/recv cell bounding rectangles for all 8 neighbors */
     uint32_t s_rx0[8]{}, s_rx1[8]{}, s_ry0[8]{}, s_ry1[8]{};
@@ -1141,10 +1250,25 @@ void MpiCartesianColumnHalo::build_ghost_exchange_maps(const CpuHpcWorkspace &ws
         compute_halo_rect(nbr_box, kNbrOpp[d], g, r_rx0[d], r_rx1[d], r_ry0[d], r_ry1[d], dummy_fx, dummy_fy);
     }
 
-    /* Partition ghost edges strictly by owner rank of `primary_cell`, and populate
-     * O(perimeter) 8-neighbor send/recv index lists in identical deterministic gi order! */
+    /* Partition ghost edges strictly by owner rank of `primary_cell`, detect LK shear impedance,
+     * and populate O(perimeter) 8-neighbor send/recv index lists in deterministic gi order! */
+    bool ghost_on_x_minus = false, ghost_on_x_plus = false;
+    bool ghost_on_y_minus = false, ghost_on_y_plus = false;
     for (uint32_t gi = 0; gi < ws.n_ghost; ++gi) {
-        const int32_t pc = ws.ghost_edges[gi].primary_cell;
+        const auto &gref = ws.ghost_edges[gi];
+        const auto &e = ws.edges[gref.family][gref.edge_idx];
+        if (e.impedance_p > 0.0 || e.impedance_q > 0.0) has_any_lk_ghost_ = true;
+        for (uint8_t k = 0; k < e.n_mech; ++k) {
+            const int32_t c = e.cells[k];
+            if (c < 0) continue;
+            const uint32_t cx = static_cast<uint32_t>(static_cast<uint64_t>(c) % nx);
+            const uint32_t cy = static_cast<uint32_t>((static_cast<uint64_t>(c) / nx) % ny);
+            if (cx == 0u) ghost_on_x_minus = true;
+            if (cx + 1u == nx) ghost_on_x_plus = true;
+            if (cy == 0u) ghost_on_y_minus = true;
+            if (cy + 1u == ny) ghost_on_y_plus = true;
+        }
+        const int32_t pc = gref.primary_cell;
         if (pc < 0) continue;
         const uint32_t ix = static_cast<uint32_t>(static_cast<uint64_t>(pc) % nx);
         const uint32_t iy = static_cast<uint32_t>((static_cast<uint64_t>(pc) / nx) % ny);
@@ -1166,6 +1290,132 @@ void MpiCartesianColumnHalo::build_ghost_exchange_maps(const CpuHpcWorkspace &ws
             }
         }
     }
+
+    /* Pre-allocate 8-neighbor ghost slab buffers & owned-ghost PCG vectors (ZERO hot-loop allocs!) */
+    for (int d = 0; d < 8; ++d) {
+        ghost_send_bufs_[d].assign(send_ghost_indices_[d].size(), 0.0);
+        ghost_recv_bufs_[d].assign(recv_ghost_indices_[d].size(), 0.0);
+    }
+    g_edot_scratch_.assign(ws.n_ghost, 0.0);
+    g_edot_tmp_scratch_.assign(ws.n_ghost, 0.0);
+    g_work_scratch_.assign(ws.n_ghost, 0.0);
+    p_full_scratch_.assign(ws.n_ghost, 0.0);
+
+    const size_t n_own = owned_ghost_indices_.size();
+    owned_ghost_cell_local_idx_.assign(4u * n_own, -1);
+    owned_ghost_opp_local_idx_.assign(4u * n_own, -1);
+    std::unordered_map<int32_t, int32_t> cell_to_local;
+    cell_to_local.reserve(n_own * 2u + 16u);
+    auto reg_cell = [&](int32_t c) -> int32_t {
+        if (c < 0) return -1;
+        auto it = cell_to_local.find(c);
+        if (it != cell_to_local.end()) return it->second;
+        const int32_t ti = static_cast<int32_t>(ghost_touch_cells_.size());
+        cell_to_local.emplace(c, ti);
+        ghost_touch_cells_.push_back(c);
+        return ti;
+    };
+    for (size_t oi = 0; oi < n_own; ++oi) {
+        const uint32_t gi = owned_ghost_indices_[oi];
+        const auto &gref = ws.ghost_edges[gi];
+        const auto &e = ws.edges[gref.family][gref.edge_idx];
+        for (uint8_t k = 0; k < e.n_mech && k < 4u; ++k) {
+            owned_ghost_cell_local_idx_[4u * oi + k] = reg_cell(e.cells[k]);
+        }
+        for (uint8_t k = 0; k < e.opp_corner_count && k < 4u; ++k) {
+            owned_ghost_opp_local_idx_[4u * oi + k] = reg_cell(e.opp_corner_cells[k]);
+        }
+    }
+    const size_t n_tc = ghost_touch_cells_.size();
+    tc_anis_.assign(3u * n_tc, 0.0);
+    tc_rot_.assign(3u * n_tc, 0.0);
+    rhs_own_.assign(n_own, 0.0);
+    diag_own_.assign(n_own, 1.0);
+    ap_own_.assign(n_own, 0.0);
+    r_own_.assign(n_own, 0.0);
+    z_own_.assign(n_own, 0.0);
+    p_own_.assign(n_own, 0.0);
+
+    /* Precompute exact ghost-free clean overlap box inside `[int_x0, int_x1) x [int_y0, int_y1)`:
+     * 1) Trim 2 cells off any non-periodic free outer wall so open outer-wall ghosts do not
+     *    pollute the entire Z-column of an otherwise clean interior.
+     * 2) Scan ALL ghost edges (including interior air cavities!) against the expanded 1-cell border
+     *    `[cx0 - 1, cx1] x [cy0 - 1, cy1]` (wrapping on periodic X/Y) AND mark `iz, iz +/- 1`
+     *    (wrapping on periodic Z) so overlapped interior NEVER touches any ghost edge! */
+    uint32_t cx0 = my_box.int_x0, cx1 = my_box.int_x1;
+    uint32_t cy0 = my_box.int_y0, cy1 = my_box.int_y1;
+    if (!my_box.has_w && cx0 == 0u && !ws.periodic[0] && ghost_on_x_minus) {
+        cx0 = std::min<uint32_t>(2u, cx1);
+    }
+    if (!my_box.has_e && cx1 == nx && !ws.periodic[0] && ghost_on_x_plus) {
+        cx1 = (cx1 > cx0 + 2u) ? (cx1 - 2u) : cx0;
+    }
+    if (!my_box.has_s && cy0 == 0u && !ws.periodic[1] && ghost_on_y_minus) {
+        cy0 = std::min<uint32_t>(2u, cy1);
+    }
+    if (!my_box.has_n && cy1 == ny && !ws.periodic[1] && ghost_on_y_plus) {
+        cy1 = (cy1 > cy0 + 2u) ? (cy1 - 2u) : cy0;
+    }
+
+    clean_x0_ = cx0;
+    clean_x1_ = cx1;
+    clean_y0_ = cy0;
+    clean_y1_ = cy1;
+    clean_fx_x1_ = (cx1 < my_box.x1 || my_box.has_e) ? cx1 : my_box.fx_x1;
+    clean_fy_y1_ = (cy1 < my_box.y1 || my_box.has_n) ? cy1 : my_box.fy_y1;
+
+    if (cx1 > cx0 && cy1 > cy0 && nz > 0u) {
+        auto in_expanded_axis = [](uint32_t coord, uint32_t lo, uint32_t hi, uint32_t n_glob, bool per) -> bool {
+            if (hi <= lo) return false;
+            if (coord >= lo && coord < hi) return true;
+            if (lo > 0u) {
+                if (coord == lo - 1u) return true;
+            } else if (per && coord == n_glob - 1u) {
+                return true;
+            }
+            if (hi < n_glob) {
+                if (coord == hi) return true;
+            } else if (per && coord == 0u) {
+                return true;
+            }
+            return false;
+        };
+        std::vector<uint8_t> z_touched(nz, 0u);
+        auto mark_cell = [&](int32_t c) {
+            if (c < 0) return;
+            const uint32_t ix = static_cast<uint32_t>(static_cast<uint64_t>(c) % nx);
+            const uint32_t iy = static_cast<uint32_t>((static_cast<uint64_t>(c) / nx) % ny);
+            const uint32_t iz = static_cast<uint32_t>(static_cast<uint64_t>(c) / (static_cast<uint64_t>(nx) * ny));
+            if (in_expanded_axis(ix, cx0, cx1, nx, ws.periodic[0] != 0u) &&
+                in_expanded_axis(iy, cy0, cy1, ny, ws.periodic[1] != 0u)) {
+                z_touched[iz] = 1u;
+                if (iz > 0u) z_touched[iz - 1u] = 1u;
+                else if (ws.periodic[2] != 0u) z_touched[nz - 1u] = 1u;
+                if (iz + 1u < nz) z_touched[iz + 1u] = 1u;
+                else if (ws.periodic[2] != 0u) z_touched[0u] = 1u;
+            }
+        };
+        for (uint32_t gi = 0; gi < ws.n_ghost; ++gi) {
+            const auto &gref = ws.ghost_edges[gi];
+            const auto &e = ws.edges[gref.family][gref.edge_idx];
+            for (uint8_t k = 0; k < e.n_mech; ++k) mark_cell(e.cells[k]);
+            for (uint8_t k = 0; k < e.opp_corner_count; ++k) mark_cell(e.opp_corner_cells[k]);
+        }
+        uint32_t best_lo = 0u, best_hi = 0u, cur = 0u;
+        while (cur < nz) {
+            while (cur < nz && z_touched[cur]) ++cur;
+            uint32_t s = cur;
+            while (cur < nz && !z_touched[cur]) ++cur;
+            if (cur - s > best_hi - best_lo) { best_lo = s; best_hi = cur; }
+        }
+        clean_z0_ = best_lo;
+        clean_z1_ = best_hi;
+        clean_fz_z1_ = (best_hi == nz) ? ws.fz_nz : best_hi;
+    } else {
+        clean_z0_ = 0u;
+        clean_z1_ = 0u;
+        clean_fz_z1_ = 0u;
+    }
 }
 
 bool MpiCartesianColumnHalo::deterministic_allreduce_sum(double local_val, double &global_val) const {
@@ -1173,10 +1423,12 @@ bool MpiCartesianColumnHalo::deterministic_allreduce_sum(double local_val, doubl
 #if defined(FULLMAG_FDM_HAS_MPI) && FULLMAG_FDM_HAS_MPI
     if (!active_ || world_size_ <= 1 || comm_cart_opaque_ == nullptr) return true;
     MPI_Comm comm = *static_cast<MPI_Comm *>(comm_cart_opaque_);
-    std::vector<double> all_vals(static_cast<size_t>(world_size_), 0.0);
-    MPI_Allgather(&local_val, 1, MPI_DOUBLE, all_vals.data(), 1, MPI_DOUBLE, comm);
+    if (allgather_vals_.size() < static_cast<size_t>(world_size_)) {
+        allgather_vals_.assign(static_cast<size_t>(world_size_), 0.0);
+    }
+    MPI_Allgather(&local_val, 1, MPI_DOUBLE, allgather_vals_.data(), 1, MPI_DOUBLE, comm);
     KahanSum ks;
-    for (int r = 0; r < world_size_; ++r) ks.add(all_vals[r]);
+    for (int r = 0; r < world_size_; ++r) ks.add(allgather_vals_[r]);
     global_val = ks.value();
 #endif
     return true;
@@ -1212,54 +1464,56 @@ bool MpiCartesianColumnHalo::allgather_owned_cells_f64(
     MPI_Comm comm = *static_cast<MPI_Comm *>(comm_cart_opaque_);
     const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
 
-    /* Pack ONLY this rank's owned cells [x0, x1) x [y0, y1) x [0, nz) */
-    const size_t my_cells = static_cast<size_t>(nx_loc_) * ny_loc_ * nz;
-    std::vector<double> send_pack(my_cells * comps, 0.0);
+    /* Pack ONLY this rank's owned cells [x0, x1) x [y0, y1) x [0, nz) using pre-allocated buffers */
+    const size_t send_len = static_cast<size_t>(nx_loc_) * ny_loc_ * nz * comps;
+    if (allgather_send_pack_.size() < send_len) allgather_send_pack_.resize(send_len, 0.0);
     size_t pos = 0;
     for (uint32_t iz = 0; iz < nz; ++iz) {
         for (uint32_t iy = y0_; iy < y0_ + ny_loc_; ++iy) {
             for (uint32_t ix = x0_; ix < x0_ + nx_loc_; ++ix) {
                 const uint64_t c = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
                 for (uint32_t k = 0; k < comps; ++k) {
-                    send_pack[pos++] = local_owned_grid[c * comps + k];
+                    allgather_send_pack_[pos++] = local_owned_grid[c * comps + k];
                 }
             }
         }
     }
 
-    /* Compute rank box extents & MPI_Allgatherv displacements from Cartesian topology */
-    std::vector<int> recv_counts(static_cast<size_t>(world_size_), 0);
-    std::vector<int> displs(static_cast<size_t>(world_size_), 0);
-    std::vector<SubdomainBox> rank_boxes(static_cast<size_t>(world_size_));
     int total_elems = 0;
     for (int r = 0; r < world_size_; ++r) {
-        int rc[3]{0, 0, 0};
-        MPI_Cart_coords(comm, r, 3, rc);
-        rank_boxes[r] = compute_subdomain_box(nx, ny, dims_, rc, periodic_, halo_width_);
+        const uint32_t bx0 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 0u];
+        const uint32_t bx1 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 1u];
+        const uint32_t by0 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 2u];
+        const uint32_t by1 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 3u];
         const int cnt = static_cast<int>(
-            static_cast<uint64_t>(rank_boxes[r].x1 - rank_boxes[r].x0) *
-            static_cast<uint64_t>(rank_boxes[r].y1 - rank_boxes[r].y0) *
+            static_cast<uint64_t>(bx1 - bx0) *
+            static_cast<uint64_t>(by1 - by0) *
             static_cast<uint64_t>(nz) * comps);
-        recv_counts[r] = cnt;
-        displs[r] = total_elems;
+        allgather_recv_counts_[r] = cnt;
+        allgather_displs_[r] = total_elems;
         total_elems += cnt;
     }
 
-    std::vector<double> recv_all(static_cast<size_t>(total_elems), 0.0);
+    if (allgather_recv_all_.size() < static_cast<size_t>(total_elems)) {
+        allgather_recv_all_.resize(static_cast<size_t>(total_elems), 0.0);
+    }
     MPI_Allgatherv(
-        send_pack.data(), static_cast<int>(send_pack.size()), MPI_DOUBLE,
-        recv_all.data(), recv_counts.data(), displs.data(), MPI_DOUBLE, comm);
+        allgather_send_pack_.data(), static_cast<int>(send_len), MPI_DOUBLE,
+        allgather_recv_all_.data(), allgather_recv_counts_.data(), allgather_displs_.data(), MPI_DOUBLE, comm);
 
     /* Unpack each rank's disjoint owned box into global_out */
     for (int r = 0; r < world_size_; ++r) {
-        const auto &b = rank_boxes[r];
-        size_t rp = static_cast<size_t>(displs[r]);
+        const uint32_t bx0 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 0u];
+        const uint32_t bx1 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 1u];
+        const uint32_t by0 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 2u];
+        const uint32_t by1 = rank_box_bounds_[static_cast<size_t>(r) * 4u + 3u];
+        size_t rp = static_cast<size_t>(allgather_displs_[r]);
         for (uint32_t iz = 0; iz < nz; ++iz) {
-            for (uint32_t iy = b.y0; iy < b.y1; ++iy) {
-                for (uint32_t ix = b.x0; ix < b.x1; ++ix) {
+            for (uint32_t iy = by0; iy < by1; ++iy) {
+                for (uint32_t ix = bx0; ix < bx1; ++ix) {
                     const uint64_t c = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
                     for (uint32_t k = 0; k < comps; ++k) {
-                        global_out[c * comps + k] = recv_all[rp++];
+                        global_out[c * comps + k] = allgather_recv_all_[rp++];
                     }
                 }
             }
@@ -1302,7 +1556,6 @@ bool MpiCartesianColumnHalo::sync_uv_halo(CpuHpcWorkspace &ws) const {
         nx_global_, ny_global_, dims_, coords_, periodic_, halo_width_);
     const uint32_t g = static_cast<uint32_t>(halo_width_);
 
-    std::vector<double> send_bufs[8], recv_bufs[8];
     uint32_t r_rx0[8]{}, r_rx1[8]{}, r_ry0[8]{}, r_ry1[8]{}, r_fx1[8]{}, r_fy1[8]{};
     MPI_Request reqs[16];
     for (int i = 0; i < 16; ++i) reqs[i] = MPI_REQUEST_NULL;
@@ -1311,7 +1564,7 @@ bool MpiCartesianColumnHalo::sync_uv_halo(CpuHpcWorkspace &ws) const {
         if (neighbors_[d] == MPI_PROC_NULL || neighbors_[d] == cart_rank_) continue;
         uint32_t sx0, sx1, sy0, sy1, sfx1, sfy1;
         compute_halo_rect(my_box, d, g, sx0, sx1, sy0, sy1, sfx1, sfy1);
-        pack_face_halo_rect(ws, sx0, sx1, sy0, sy1, sfx1, sfy1, send_bufs[d]);
+        pack_face_halo_rect(ws, sx0, sx1, sy0, sy1, sfx1, sfy1, uv_send_bufs_[d]);
 
         int nbr_coords[3] = {
             (coords_[0] + kNbrDx[d] + dims_[0]) % dims_[0],
@@ -1325,18 +1578,19 @@ bool MpiCartesianColumnHalo::sync_uv_halo(CpuHpcWorkspace &ws) const {
         const size_t n_ux = static_cast<size_t>(r_fx1[d] - r_rx0[d]) * (r_ry1[d] - r_ry0[d]) * ws.nz;
         const size_t n_uy = static_cast<size_t>(r_rx1[d] - r_rx0[d]) * (r_fy1[d] - r_ry0[d]) * ws.nz;
         const size_t n_uz = static_cast<size_t>(r_rx1[d] - r_rx0[d]) * (r_ry1[d] - r_ry0[d]) * ws.fz_nz;
-        recv_bufs[d].resize(2u * (n_ux + n_uy + n_uz), 0.0);
+        const size_t recv_len = 2u * (n_ux + n_uy + n_uz);
+        if (uv_recv_bufs_[d].size() < recv_len) uv_recv_bufs_[d].resize(recv_len, 0.0);
 
-        MPI_Irecv(recv_bufs[d].data(), static_cast<int>(recv_bufs[d].size()), MPI_DOUBLE,
+        MPI_Irecv(uv_recv_bufs_[d].data(), static_cast<int>(recv_len), MPI_DOUBLE,
                   neighbors_[d], 300 + kNbrOpp[d], comm, &reqs[2 * d + 0]);
-        MPI_Isend(send_bufs[d].data(), static_cast<int>(send_bufs[d].size()), MPI_DOUBLE,
+        MPI_Isend(uv_send_bufs_[d].data(), static_cast<int>(uv_send_bufs_[d].size()), MPI_DOUBLE,
                   neighbors_[d], 300 + d, comm, &reqs[2 * d + 1]);
     }
     MPI_Waitall(16, reqs, MPI_STATUSES_IGNORE);
     for (int d = 0; d < 8; ++d) {
         if (neighbors_[d] == MPI_PROC_NULL || neighbors_[d] == cart_rank_) continue;
         unpack_face_halo_rect(
-            ws, r_rx0[d], r_rx1[d], r_ry0[d], r_ry1[d], r_fx1[d], r_fy1[d], recv_bufs[d]);
+            ws, r_rx0[d], r_rx1[d], r_ry0[d], r_ry1[d], r_fx1[d], r_fy1[d], uv_recv_bufs_[d]);
     }
     return true;
 #endif
@@ -1371,22 +1625,19 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
     const bool is_coupled_ghost = ws.has_any_aniso_coupling || need_rot;
 
     auto exchange_ghost_slabs = [&](std::vector<double> &g_vec) {
-        std::vector<double> sbuf[8], rbuf[8];
         MPI_Request reqs[16];
         for (int i = 0; i < 16; ++i) reqs[i] = MPI_REQUEST_NULL;
         for (int d = 0; d < 8; ++d) {
             if (neighbors_[d] == MPI_PROC_NULL || neighbors_[d] == cart_rank_) continue;
             if (!recv_ghost_indices_[d].empty()) {
-                rbuf[d].resize(recv_ghost_indices_[d].size(), 0.0);
-                MPI_Irecv(rbuf[d].data(), static_cast<int>(rbuf[d].size()), MPI_DOUBLE,
+                MPI_Irecv(ghost_recv_bufs_[d].data(), static_cast<int>(recv_ghost_indices_[d].size()), MPI_DOUBLE,
                           neighbors_[d], 400 + kNbrOpp[d], comm, &reqs[2 * d + 0]);
             }
             if (!send_ghost_indices_[d].empty()) {
-                sbuf[d].resize(send_ghost_indices_[d].size(), 0.0);
                 for (size_t k = 0; k < send_ghost_indices_[d].size(); ++k) {
-                    sbuf[d][k] = g_vec[send_ghost_indices_[d][k]];
+                    ghost_send_bufs_[d][k] = g_vec[send_ghost_indices_[d][k]];
                 }
-                MPI_Isend(sbuf[d].data(), static_cast<int>(sbuf[d].size()), MPI_DOUBLE,
+                MPI_Isend(ghost_send_bufs_[d].data(), static_cast<int>(send_ghost_indices_[d].size()), MPI_DOUBLE,
                           neighbors_[d], 400 + d, comm, &reqs[2 * d + 1]);
             }
         }
@@ -1394,7 +1645,7 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
         for (int d = 0; d < 8; ++d) {
             if (neighbors_[d] == MPI_PROC_NULL || neighbors_[d] == cart_rank_) continue;
             for (size_t k = 0; k < recv_ghost_indices_[d].size(); ++k) {
-                g_vec[recv_ghost_indices_[d][k]] = rbuf[d][k];
+                g_vec[recv_ghost_indices_[d][k]] = ghost_recv_bufs_[d][k];
             }
         }
     };
@@ -1437,12 +1688,10 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
             const double inv_n = (e.n_mech > 0u) ? (1.0 / static_cast<double>(e.n_mech)) : 1.0;
             sig_mel_in *= inv_n;
 
-            double tp_lk = 0.0, tq_lk = 0.0;
-            lk_tangential_tractions_mpi(e, ws.dims, ws.v.x.data(), ws.v.y.data(), ws.v.z.data(), tp_lk, tq_lk);
             const double dtp = has_ghost_drv ? ws.dyn_ghost_traction[2u * gi + 0u] : 0.0;
             const double dtq = has_ghost_drv ? ws.dyn_ghost_traction[2u * gi + 1u] : 0.0;
-            const double tp = gref.static_t_p_on_q + dtp + tp_lk;
-            const double tq = gref.static_t_q_on_p + dtq + tq_lk;
+            const double tp = gref.static_t_p_on_q + dtp;
+            const double tq = gref.static_t_q_on_p + dtq;
 
             double t_target = 0.0;
             if (e.kind == kEdgeGhostQ) t_target = static_cast<double>(e.sign_q) * tp;
@@ -1456,32 +1705,14 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
         return true;
     }
 
-    /* Coupled static (dt = 0) ghost closure via distributed 8-neighbor-slab Variant A -> B PCG */
+    /* Coupled static (dt = 0) ghost closure via distributed 8-neighbor-slab Variant A -> B PCG
+     * using precomputed ghost_touch_cells_ & persistent buffers (ZERO heap / unordered_map allocs!) */
     const size_t n_own = owned_ghost_indices_.size();
-    std::vector<int32_t> touched_cells;
-    std::unordered_map<int32_t, size_t> cell_to_local;
-    for (uint32_t gi : owned_ghost_indices_) {
-        const auto &gref = ws.ghost_edges[gi];
-        const auto &e = ws.edges[gref.family][gref.edge_idx];
-        for (uint8_t k = 0; k < e.n_mech; ++k) {
-            const int32_t c = e.cells[k];
-            if (c >= 0 && cell_to_local.find(c) == cell_to_local.end()) {
-                cell_to_local[c] = touched_cells.size();
-                touched_cells.push_back(c);
-            }
-        }
-        for (uint8_t k = 0; k < e.opp_corner_count; ++k) {
-            const int32_t cc = e.opp_corner_cells[k];
-            if (cc >= 0 && cell_to_local.find(cc) == cell_to_local.end()) {
-                cell_to_local[cc] = touched_cells.size();
-                touched_cells.push_back(cc);
-            }
-        }
-    }
-    const size_t n_tc = touched_cells.size();
-    std::vector<double> tc_anis(3u * n_tc, 0.0);
-    std::vector<double> tc_rot(need_rot ? (3u * n_tc) : 0u, 0.0);
-    std::vector<double> g_work(ws.n_ghost, 0.0);
+    const size_t n_tc = ghost_touch_cells_.size();
+    auto &tc_anis = tc_anis_;
+    auto &tc_rot = tc_rot_;
+    auto &g_work = g_work_scratch_;
+    std::fill(g_work.begin(), g_work.end(), 0.0);
 
     auto eval_owned_grad = [&](std::vector<double> &gamma_full,
                                const double *ux_in, const double *uy_in, const double *uz_in,
@@ -1490,7 +1721,7 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
         exchange_ghost_slabs(gamma_full);
         const bool hom_dir = !include_rhs;
         for (size_t ti = 0; ti < n_tc; ++ti) {
-            const int32_t c = touched_cells[ti];
+            const int32_t c = ghost_touch_cells_[ti];
             const uint16_t mid = ws.material_id_mask[c];
             if (mid == 0u) {
                 tc_anis[3u * ti] = tc_anis[3u * ti + 1u] = tc_anis[3u * ti + 2u] = 0.0;
@@ -1604,7 +1835,7 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
             }
         }
 
-        grad_owned.assign(n_own, 0.0);
+        std::fill(grad_owned.begin(), grad_owned.end(), 0.0);
         for (size_t oi = 0; oi < n_own; ++oi) {
             const uint32_t gi = owned_ghost_indices_[oi];
             const auto &gref = ws.ghost_edges[gi];
@@ -1612,19 +1843,17 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
             if (e.kind == kEdgeAir || e.n_mech == 0u) continue;
             const double inv_n = 1.0 / static_cast<double>(e.n_mech);
             double sum_sym = 0.0, sum_rot = 0.0;
-            for (uint8_t k = 0; k < e.n_mech; ++k) {
-                const int32_t c = e.cells[k];
-                if (c < 0) continue;
-                const size_t ti = cell_to_local.at(c);
-                sum_sym += tc_anis[3u * ti + gref.family];
-                if (need_rot) sum_rot += tc_rot[3u * ti + gref.family];
+            for (uint8_t k = 0; k < e.n_mech && k < 4u; ++k) {
+                const int32_t ti = owned_ghost_cell_local_idx_[4u * oi + k];
+                if (ti < 0) continue;
+                sum_sym += tc_anis[3u * static_cast<size_t>(ti) + gref.family];
+                if (need_rot) sum_rot += tc_rot[3u * static_cast<size_t>(ti) + gref.family];
             }
             if (need_rot) {
-                for (uint8_t k = 0; k < e.opp_corner_count; ++k) {
-                    const int32_t cc = e.opp_corner_cells[k];
-                    if (cc < 0) continue;
-                    const size_t ti = cell_to_local.at(cc);
-                    sum_rot += tc_rot[3u * ti + gref.family];
+                for (uint8_t k = 0; k < e.opp_corner_count && k < 4u; ++k) {
+                    const int32_t ti = owned_ghost_opp_local_idx_[4u * oi + k];
+                    if (ti < 0) continue;
+                    sum_rot += tc_rot[3u * static_cast<size_t>(ti) + gref.family];
                 }
             }
             const double s_sym = inv_n * sum_sym + 2.0 * e.c_eff * gamma_full[gi];
@@ -1632,12 +1861,10 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
 
             double t_target = 0.0;
             if (include_rhs) {
-                double tp_lk = 0.0, tq_lk = 0.0;
-                lk_tangential_tractions_mpi(e, ws.dims, ws.v.x.data(), ws.v.y.data(), ws.v.z.data(), tp_lk, tq_lk);
                 const double dtp = has_ghost_drv ? ws.dyn_ghost_traction[2u * gi + 0u] : 0.0;
                 const double dtq = has_ghost_drv ? ws.dyn_ghost_traction[2u * gi + 1u] : 0.0;
-                const double tp = gref.static_t_p_on_q + dtp + tp_lk;
-                const double tq = gref.static_t_q_on_p + dtq + tq_lk;
+                const double tp = gref.static_t_p_on_q + dtp;
+                const double tq = gref.static_t_q_on_p + dtq;
                 if (e.kind == kEdgeGhostQ) t_target = static_cast<double>(e.sign_q) * tp;
                 else if (e.kind == kEdgeGhostP) t_target = static_cast<double>(e.sign_p) * tq;
                 else t_target = 0.5 * (static_cast<double>(e.sign_q) * tp + static_cast<double>(e.sign_p) * tq);
@@ -1656,7 +1883,9 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
         return glob;
     };
 
-    std::vector<double> rhs_own(n_own, 0.0), diag_own(n_own, 1.0), ap_own(n_own, 0.0);
+    auto &rhs_own = rhs_own_;
+    auto &diag_own = diag_own_;
+    auto &ap_own = ap_own_;
     eval_owned_grad(g_work, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(), true, rhs_own);
     for (size_t oi = 0; oi < n_own; ++oi) {
         const uint32_t gi = owned_ghost_indices_[oi];
@@ -1693,8 +1922,11 @@ bool MpiCartesianColumnHalo::solve_ghost_closure_static_mpi(
     }
 
     eval_owned_grad(g_work, zx, zy, zz, false, ap_own);
-    std::vector<double> r_own(n_own, 0.0), z_own(n_own, 0.0), p_own(n_own, 0.0);
-    std::vector<double> p_full(ws.n_ghost, 0.0);
+    auto &r_own = r_own_;
+    auto &z_own = z_own_;
+    auto &p_own = p_own_;
+    auto &p_full = p_full_scratch_;
+    std::fill(p_full.begin(), p_full.end(), 0.0);
     for (size_t oi = 0; oi < n_own; ++oi) {
         r_own[oi] = rhs_own[oi] - ap_own[oi];
         z_own[oi] = r_own[oi] / diag_own[oi];
@@ -1772,9 +2004,9 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
     const uint32_t g = static_cast<uint32_t>(halo_width_);
     const bool has_interior = (my_box.int_x1 > my_box.int_x0) && (my_box.int_y1 > my_box.int_y0);
 
-    /* Helper 1: 8-neighbor non-blocking (u, v) halo slab exchange overlapped 100% with interior_fn! */
+    /* Helper 1: 8-neighbor non-blocking (u, v) halo slab exchange overlapped 100% with interior_fn!
+     * Reuses pre-allocated uv_send_bufs_ / uv_recv_bufs_ (ZERO per-substep heap allocations!) */
     auto exchange_uv_with_overlap = [&](auto &&interior_fn) {
-        std::vector<double> send_bufs[8], recv_bufs[8];
         uint32_t r_rx0[8]{}, r_rx1[8]{}, r_ry0[8]{}, r_ry1[8]{}, r_fx1[8]{}, r_fy1[8]{};
         MPI_Request reqs[16];
         for (int i = 0; i < 16; ++i) reqs[i] = MPI_REQUEST_NULL;
@@ -1784,7 +2016,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
 
             uint32_t sx0, sx1, sy0, sy1, sfx1, sfy1;
             compute_halo_rect(my_box, d, g, sx0, sx1, sy0, sy1, sfx1, sfy1);
-            pack_face_halo_rect(ws, sx0, sx1, sy0, sy1, sfx1, sfy1, send_bufs[d]);
+            pack_face_halo_rect(ws, sx0, sx1, sy0, sy1, sfx1, sfy1, uv_send_bufs_[d]);
 
             int nbr_coords[3] = {
                 (coords_[0] + kNbrDx[d] + dims_[0]) % dims_[0],
@@ -1798,12 +2030,13 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
             const size_t n_ux = static_cast<size_t>(r_fx1[d] - r_rx0[d]) * (r_ry1[d] - r_ry0[d]) * ws.nz;
             const size_t n_uy = static_cast<size_t>(r_rx1[d] - r_rx0[d]) * (r_fy1[d] - r_ry0[d]) * ws.nz;
             const size_t n_uz = static_cast<size_t>(r_rx1[d] - r_rx0[d]) * (r_ry1[d] - r_ry0[d]) * ws.fz_nz;
-            recv_bufs[d].resize(2u * (n_ux + n_uy + n_uz), 0.0);
+            const size_t recv_len = 2u * (n_ux + n_uy + n_uz);
+            if (uv_recv_bufs_[d].size() < recv_len) uv_recv_bufs_[d].resize(recv_len, 0.0);
 
             /* Simultaneous 8-neighbor non-blocking MPI_Irecv + MPI_Isend (16 requests) */
-            MPI_Irecv(recv_bufs[d].data(), static_cast<int>(recv_bufs[d].size()), MPI_DOUBLE,
+            MPI_Irecv(uv_recv_bufs_[d].data(), static_cast<int>(recv_len), MPI_DOUBLE,
                       neighbors_[d], 100 + kNbrOpp[d], comm, &reqs[2 * d + 0]);
-            MPI_Isend(send_bufs[d].data(), static_cast<int>(send_bufs[d].size()), MPI_DOUBLE,
+            MPI_Isend(uv_send_bufs_[d].data(), static_cast<int>(uv_send_bufs_[d].size()), MPI_DOUBLE,
                       neighbors_[d], 100 + d, comm, &reqs[2 * d + 1]);
         }
 
@@ -1814,29 +2047,26 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
         for (int d = 0; d < 8; ++d) {
             if (neighbors_[d] == MPI_PROC_NULL || neighbors_[d] == cart_rank_) continue;
             unpack_face_halo_rect(
-                ws, r_rx0[d], r_rx1[d], r_ry0[d], r_ry1[d], r_fx1[d], r_fy1[d], recv_bufs[d]);
+                ws, r_rx0[d], r_rx1[d], r_ry0[d], r_ry1[d], r_fx1[d], r_fy1[d], uv_recv_bufs_[d]);
         }
     };
 
-    /* Helper 2: 8-neighbor O(perimeter) non-blocking ghost-slab exchange (ZERO full-grid Allreduce!) */
+    /* Helper 2: 8-neighbor O(perimeter) non-blocking ghost-slab exchange (ZERO allocs, ZERO full-grid Allreduce!) */
     auto exchange_ghost_slabs = [&](std::vector<double> &g_vec) {
         if (ws.n_ghost == 0u) return;
-        std::vector<double> sbuf[8], rbuf[8];
         MPI_Request reqs[16];
         for (int i = 0; i < 16; ++i) reqs[i] = MPI_REQUEST_NULL;
         for (int d = 0; d < 8; ++d) {
             if (neighbors_[d] == MPI_PROC_NULL || neighbors_[d] == cart_rank_) continue;
             if (!recv_ghost_indices_[d].empty()) {
-                rbuf[d].resize(recv_ghost_indices_[d].size(), 0.0);
-                MPI_Irecv(rbuf[d].data(), static_cast<int>(rbuf[d].size()), MPI_DOUBLE,
+                MPI_Irecv(ghost_recv_bufs_[d].data(), static_cast<int>(recv_ghost_indices_[d].size()), MPI_DOUBLE,
                           neighbors_[d], 200 + kNbrOpp[d], comm, &reqs[2 * d + 0]);
             }
             if (!send_ghost_indices_[d].empty()) {
-                sbuf[d].resize(send_ghost_indices_[d].size(), 0.0);
                 for (size_t k = 0; k < send_ghost_indices_[d].size(); ++k) {
-                    sbuf[d][k] = g_vec[send_ghost_indices_[d][k]];
+                    ghost_send_bufs_[d][k] = g_vec[send_ghost_indices_[d][k]];
                 }
-                MPI_Isend(sbuf[d].data(), static_cast<int>(sbuf[d].size()), MPI_DOUBLE,
+                MPI_Isend(ghost_send_bufs_[d].data(), static_cast<int>(send_ghost_indices_[d].size()), MPI_DOUBLE,
                           neighbors_[d], 200 + d, comm, &reqs[2 * d + 1]);
             }
         }
@@ -1844,12 +2074,12 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
         for (int d = 0; d < 8; ++d) {
             if (neighbors_[d] == MPI_PROC_NULL || neighbors_[d] == cart_rank_) continue;
             for (size_t k = 0; k < recv_ghost_indices_[d].size(); ++k) {
-                g_vec[recv_ghost_indices_[d][k]] = rbuf[d][k];
+                g_vec[recv_ghost_indices_[d][k]] = ghost_recv_bufs_[d][k];
             }
         }
     };
 
-    /* Determine whether surface ghost closure is coupled (anisotropic or rotational) */
+    /* Determine whether surface ghost closure is coupled OR reads face velocities (LK shear impedance) */
     bool has_any_aniso_kv = false;
     for (size_t i = 1; i < ws.materials.size(); ++i) {
         if (ws.materials[i].has_aniso_kv) { has_any_aniso_kv = true; break; }
@@ -1858,48 +2088,13 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
     const bool is_coupled_ghost =
         (ws.n_ghost > 0u) &&
         (ws.has_any_aniso_coupling || (ws.has_any_kv && has_any_aniso_kv) || has_rot_ghost);
-
-    /* Identify which z-layers in interior [int_x0, int_x1) x [int_y0, int_y1) are completely
-     * free of coupled ghost edges so we can overlap them 100% during (u, v) MPI exchange! */
-    uint32_t non_ghost_z0 = 0u, non_ghost_z1 = ws.nz;
-    uint32_t non_ghost_fz_z1 = ws.fz_nz;
-    if (is_coupled_ghost && has_interior) {
-        std::vector<uint8_t> z_touched_by_ghost(ws.nz, 0u);
-        for (uint32_t gi : owned_ghost_indices_) {
-            const auto &gref = ws.ghost_edges[gi];
-            const auto &e = ws.edges[gref.family][gref.edge_idx];
-            for (uint8_t k = 0; k < e.n_mech; ++k) {
-                const int32_t c = e.cells[k];
-                if (c < 0) continue;
-                const uint32_t ix = static_cast<uint32_t>(static_cast<uint64_t>(c) % ws.nx);
-                const uint32_t iy = static_cast<uint32_t>((static_cast<uint64_t>(c) / ws.nx) % ws.ny);
-                const uint32_t iz = static_cast<uint32_t>(static_cast<uint64_t>(c) / (static_cast<uint64_t>(ws.nx) * ws.ny));
-                if (ix >= my_box.int_x0 && ix < my_box.int_x1 && iy >= my_box.int_y0 && iy < my_box.int_y1) {
-                    /* Mark iz and +/-1 neighbors because faces at iz touch cells iz-1..iz+1 */
-                    z_touched_by_ghost[iz] = 1u;
-                    if (iz > 0u) z_touched_by_ghost[iz - 1u] = 1u;
-                    if (iz + 1u < ws.nz) z_touched_by_ghost[iz + 1u] = 1u;
-                }
-            }
-        }
-        /* Find largest contiguous clean [z0, z1) band */
-        uint32_t best_lo = 0u, best_hi = 0u;
-        uint32_t cur = 0u;
-        while (cur < ws.nz) {
-            while (cur < ws.nz && z_touched_by_ghost[cur]) ++cur;
-            uint32_t s = cur;
-            while (cur < ws.nz && !z_touched_by_ghost[cur]) ++cur;
-            if (cur - s > best_hi - best_lo) { best_lo = s; best_hi = cur; }
-        }
-        non_ghost_z0 = best_lo;
-        non_ghost_z1 = best_hi;
-        non_ghost_fz_z1 = (best_hi == ws.nz) ? ws.fz_nz : best_hi;
-    }
+    const bool need_uv_before_ghost = is_coupled_ghost || has_any_lk_ghost_;
 
     /* Helper 3: True distributed ghost closure strictly on owned + 8-neighbor halo slabs!
-     * ZERO full-grid Allreduce, ZERO workspace clone, ZERO full-grid force evaluation! */
+     * ZERO full-grid Allreduce, ZERO workspace clone, ZERO heap/unordered_map allocations! */
     auto solve_ghost_distributed = [&](const double *m_cur, double eval_time, bool use_visc_bdf,
-                                       bool commit_bdf2_hist, std::vector<double> &ghost_edot_out) -> bool {
+                                       bool commit_bdf2_hist, bool &has_g_edot_out) -> bool {
+        has_g_edot_out = false;
         if (ws.n_ghost == 0u) return true;
         if (ws.drives.has_any) cpu_hpc_eval_drives_at_time(ws, eval_time);
 
@@ -1975,33 +2170,14 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
             }
             exchange_ghost_slabs(ws.ghost_eps);
         } else {
-            /* Coupled surface K_gg * gamma = r_g via distributed 8-neighbor-slab Variant A -> B PCG!
-             * Precompute unique cells touched by owned ghost edges (strictly O(surface), NOT 3D volume!). */
-            std::vector<int32_t> touch_cells;
-            std::unordered_map<int32_t, size_t> cell_to_local;
-            touch_cells.reserve(owned_ghost_indices_.size() * 2u);
-            auto reg_cell = [&](int32_t c) {
-                if (c < 0) return;
-                if (cell_to_local.find(c) == cell_to_local.end()) {
-                    cell_to_local[c] = touch_cells.size();
-                    touch_cells.push_back(c);
-                }
-            };
-            for (uint32_t gi : owned_ghost_indices_) {
-                const auto &gref = ws.ghost_edges[gi];
-                const auto &e = ws.edges[gref.family][gref.edge_idx];
-                for (uint8_t k = 0; k < e.n_mech; ++k) reg_cell(e.cells[k]);
-                if (need_rot) {
-                    for (uint8_t k = 0; k < e.opp_corner_count; ++k) reg_cell(e.opp_corner_cells[k]);
-                }
-            }
-
+            /* Coupled surface K_gg * gamma = r_g via distributed 8-neighbor-slab Variant A -> B PCG
+             * using precomputed ghost_touch_cells_ & persistent scratch (ZERO hot-loop heap allocs!) */
             const size_t n_own = owned_ghost_indices_.size();
-            const size_t n_tc = touch_cells.size();
-            std::vector<double> tc_anis(3u * n_tc, 0.0);
-            std::vector<double> tc_rot(need_rot ? (3u * n_tc) : 0u, 0.0);
-            std::vector<double> g_work(ws.n_ghost, 0.0);
-            std::vector<double> g_edot_tmp(use_bdf ? ws.n_ghost : 0u, 0.0);
+            const size_t n_tc = ghost_touch_cells_.size();
+            auto &tc_anis = tc_anis_;
+            auto &tc_rot = tc_rot_;
+            auto &g_work = g_work_scratch_;
+            auto &g_edot_tmp = g_edot_tmp_scratch_;
 
             auto eval_owned_grad = [&](std::vector<double> &gamma_full,
                                        const double *ux_in, const double *uy_in, const double *uz_in,
@@ -2029,7 +2205,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                 #pragma omp parallel for schedule(static)
 #endif
                 for (size_t ti = 0; ti < n_tc; ++ti) {
-                    const uint64_t c = static_cast<uint64_t>(touch_cells[ti]);
+                    const uint64_t c = static_cast<uint64_t>(ghost_touch_cells_[ti]);
                     double sn[3]{}, sh[3]{}, sr[3]{};
                     eval_cell_stress_at(
                         ws, c, ux_in, uy_in, uz_in,
@@ -2047,7 +2223,7 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                     }
                 }
 
-                grad_owned.assign(n_own, 0.0);
+                std::fill(grad_owned.begin(), grad_owned.end(), 0.0);
 #if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
                 #pragma omp parallel for schedule(static)
 #endif
@@ -2058,19 +2234,17 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                     if (e.kind == kEdgeAir || e.n_mech == 0u) continue;
                     const double inv_n = 1.0 / static_cast<double>(e.n_mech);
                     double sum_sym = 0.0, sum_rot = 0.0;
-                    for (uint8_t k = 0; k < e.n_mech; ++k) {
-                        const int32_t c = e.cells[k];
-                        if (c < 0) continue;
-                        const size_t ti = cell_to_local.at(c);
-                        sum_sym += tc_anis[3u * ti + gref.family];
-                        if (need_rot) sum_rot += tc_rot[3u * ti + gref.family];
+                    for (uint8_t k = 0; k < e.n_mech && k < 4u; ++k) {
+                        const int32_t ti = owned_ghost_cell_local_idx_[4u * oi + k];
+                        if (ti < 0) continue;
+                        sum_sym += tc_anis[3u * static_cast<size_t>(ti) + gref.family];
+                        if (need_rot) sum_rot += tc_rot[3u * static_cast<size_t>(ti) + gref.family];
                     }
                     if (need_rot) {
-                        for (uint8_t k = 0; k < e.opp_corner_count; ++k) {
-                            const int32_t cc = e.opp_corner_cells[k];
-                            if (cc < 0) continue;
-                            const size_t ti = cell_to_local.at(cc);
-                            sum_rot += tc_rot[3u * ti + gref.family];
+                        for (uint8_t k = 0; k < e.opp_corner_count && k < 4u; ++k) {
+                            const int32_t ti = owned_ghost_opp_local_idx_[4u * oi + k];
+                            if (ti < 0) continue;
+                            sum_rot += tc_rot[3u * static_cast<size_t>(ti) + gref.family];
                         }
                     }
                     double s_sym = inv_n * sum_sym + 2.0 * e.c_eff * gamma_full[gi];
@@ -2103,7 +2277,9 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                 return glob;
             };
 
-            std::vector<double> rhs_own(n_own, 0.0), diag_own(n_own, 1.0), ap_own(n_own, 0.0);
+            auto &rhs_own = rhs_own_;
+            auto &diag_own = diag_own_;
+            auto &ap_own = ap_own_;
             std::fill(g_work.begin(), g_work.end(), 0.0);
             eval_owned_grad(g_work, ws.u.x.data(), ws.u.y.data(), ws.u.z.data(),
                             ws.v.x.data(), ws.v.y.data(), ws.v.z.data(), true, rhs_own);
@@ -2147,8 +2323,11 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
 
                 /* True a-posteriori residual check -> Distributed Variant B SPD Jacobi-PCG */
                 eval_owned_grad(g_work, zx, zy, zz, zx, zy, zz, false, ap_own);
-                std::vector<double> r_own(n_own, 0.0), z_own(n_own, 0.0), p_own(n_own, 0.0);
-                std::vector<double> p_full(ws.n_ghost, 0.0);
+                auto &r_own = r_own_;
+                auto &z_own = z_own_;
+                auto &p_own = p_own_;
+                auto &p_full = p_full_scratch_;
+                std::fill(p_full.begin(), p_full.end(), 0.0);
                 for (size_t oi = 0; oi < n_own; ++oi) {
                     r_own[oi] = rhs_own[oi] - ap_own[oi];
                     z_own[oi] = r_own[oi] / diag_own[oi];
@@ -2195,15 +2374,16 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
 
         /* Compute ghost strain-rate for KV viscosity & commit BDF2 history strictly on owned ghosts */
         if (use_bdf) {
-            ghost_edot_out.assign(ws.n_ghost, 0.0);
+            std::fill(g_edot_scratch_.begin(), g_edot_scratch_.end(), 0.0);
             for (uint32_t gi : owned_ghost_indices_) {
                 const double en = ws.bdf2_hist[2u * gi + 0u];
                 const double enm1 = ws.bdf2_hist[2u * gi + 1u];
-                ghost_edot_out[gi] = bdf2
+                g_edot_scratch_[gi] = bdf2
                     ? ((3.0 * ws.ghost_eps[gi] - 4.0 * en + enm1) / (2.0 * dt_sub))
                     : ((ws.ghost_eps[gi] - en) / dt_sub);
             }
-            exchange_ghost_slabs(ghost_edot_out);
+            exchange_ghost_slabs(g_edot_scratch_);
+            has_g_edot_out = true;
             if (commit_bdf2_hist) {
                 for (uint32_t gi : owned_ghost_indices_) {
                     ws.bdf2_hist[2u * gi + 1u] = ws.bdf2_hist[2u * gi + 0u];
@@ -2212,8 +2392,6 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                 ws.bdf2_valid_steps += 1u;
                 ws.bdf2_last_dt = dt_sub;
             }
-        } else {
-            ghost_edot_out.clear();
         }
         return true;
     };
@@ -2223,17 +2401,18 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                                       bool use_visc_bdf, bool commit_bdf2_hist,
                                       uint64_t &out_int_cells) -> bool {
         if (ws.drives.has_any) cpu_hpc_eval_drives_at_time(ws, eval_time);
-        std::vector<double> g_edot;
+        bool has_g_edot = false;
         SkipRegion skip{};
 
-        if (!is_coupled_ghost) {
-            /* Uncoupled or no ghost edges:
-             * 1) Pre-evaluate interior owned uncoupled ghost edges (depends ONLY on local data!)
+        if (!need_uv_before_ghost) {
+            /* Uncoupled & zero LK tangential impedance (depends ONLY on local m_cur, drives, BDF2 history):
+             * 1) Pre-evaluate owned uncoupled ghost edges & exchange O(perimeter) ghost slabs
              * 2) Launch 16 non-blocking MPI_Irecv/MPI_Isend overlapped with FULL interior [x0+2g, x1-2g) x [y0+2g, y1-2g)
-             * 3) After MPI_Waitall: finalize collar/halo ghost edges and evaluate ONLY the collar (owned \ interior)! */
+             * 3) After MPI_Waitall: evaluate ONLY the collar (owned \ interior)! */
             if (ws.n_ghost > 0u) {
-                if (!solve_ghost_distributed(m_cur, eval_time, use_visc_bdf, commit_bdf2_hist, g_edot)) return false;
+                if (!solve_ghost_distributed(m_cur, eval_time, use_visc_bdf, commit_bdf2_hist, has_g_edot)) return false;
             }
+            const std::vector<double> *g_edot_ptr = has_g_edot ? &g_edot_scratch_ : nullptr;
             out_int_cells = has_interior
                 ? (static_cast<uint64_t>(my_box.int_x1 - my_box.int_x0) *
                    static_cast<uint64_t>(my_box.int_y1 - my_box.int_y0) * ws.nz)
@@ -2247,8 +2426,8 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                         my_box.int_x0, my_box.int_fx_x1, my_box.int_y0, my_box.int_y1,
                         my_box.int_y0, my_box.int_fy_y1, my_box.int_x0, my_box.int_x1,
                         my_box.int_x0, my_box.int_x1, my_box.int_y0, my_box.int_y1, 0u, ws.fz_nz,
-                        ws.ghost_eps, g_edot.empty() ? nullptr : &g_edot, use_visc_bdf && ws.has_any_kv,
-                        no_skip, ws.fx, ws.fy, ws.fz);
+                        ws.ghost_eps, g_edot_ptr, use_visc_bdf && ws.has_any_kv,
+                        no_skip, loc_sigma_norm_, loc_anis_shear_, loc_mel_rot_, ws.fx, ws.fy, ws.fz);
                 }
             });
             if (has_interior) {
@@ -2265,40 +2444,44 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                 my_box.x0, my_box.fx_x1, my_box.y0, my_box.y1,
                 my_box.y0, my_box.fy_y1, my_box.x0, my_box.x1,
                 my_box.x0, my_box.x1, my_box.y0, my_box.y1, 0u, ws.fz_nz,
-                ws.ghost_eps, g_edot.empty() ? nullptr : &g_edot, use_visc_bdf && ws.has_any_kv,
-                skip, ws.fx, ws.fy, ws.fz);
+                ws.ghost_eps, g_edot_ptr, use_visc_bdf && ws.has_any_kv,
+                skip, loc_sigma_norm_, loc_anis_shear_, loc_mel_rot_, ws.fx, ws.fy, ws.fz);
         } else {
-            /* Coupled anisotropic / rotational surface:
-             * 1) Launch 16 non-blocking MPI_Irecv/MPI_Isend for (u, v) overlapped with all
-             *    non-ghost-coupled interior z-layers in [x0+2g, x1-2g) x [y0+2g, y1-2g)!
-             * 2) After MPI_Waitall: run distributed 8-neighbor-slab K_gg PCG (zero full-grid clone!)
-             * 3) Evaluate strictly the remaining owned faces (collar + ghost-coupled z-layers),
-             *    NEVER recomputing already-computed interior faces! */
-            const bool have_clean_int = has_interior && (non_ghost_z1 > non_ghost_z0);
-            out_int_cells = has_interior
-                ? (static_cast<uint64_t>(my_box.int_x1 - my_box.int_x0) *
-                   static_cast<uint64_t>(my_box.int_y1 - my_box.int_y0) * ws.nz)
+            /* Coupled anisotropic / rotational surface OR LK tangential impedance (depends on fresh u, v):
+             * 1) Launch 16 non-blocking MPI_Irecv/MPI_Isend for (u, v) overlapped strictly with the
+             *    precomputed ghost-free interior box `[clean_x0_, clean_x1_) x [clean_y0_, clean_y1_) x [clean_z0_, clean_z1_)`
+             *    (guaranteed zero ghost-edge / air-cavity touches in its 1-cell border!)
+             * 2) Report `out_int_cells` TRUTHFULLY (0 when `have_clean_int == false`!)
+             * 3) After MPI_Waitall: run distributed 8-neighbor-slab ghost closure with fresh (u, v^{n+1/2})!
+             * 4) Evaluate strictly the remaining owned faces (owned \ clean_interior), NEVER recomputing! */
+            const bool have_clean_int =
+                (clean_x1_ > clean_x0_) && (clean_y1_ > clean_y0_) && (clean_z1_ > clean_z0_);
+            out_int_cells = have_clean_int
+                ? (static_cast<uint64_t>(clean_x1_ - clean_x0_) *
+                   static_cast<uint64_t>(clean_y1_ - clean_y0_) *
+                   static_cast<uint64_t>(clean_z1_ - clean_z0_))
                 : 0u;
             exchange_uv_with_overlap([&]() {
                 if (have_clean_int) {
                     SkipRegion no_skip{};
                     eval_subdomain_region_forces(
                         ws, m_cur,
-                        my_box.int_x0, my_box.int_x1, my_box.int_y0, my_box.int_y1, non_ghost_z0, non_ghost_z1,
-                        my_box.int_x0, my_box.int_fx_x1, my_box.int_y0, my_box.int_y1,
-                        my_box.int_y0, my_box.int_fy_y1, my_box.int_x0, my_box.int_x1,
-                        my_box.int_x0, my_box.int_x1, my_box.int_y0, my_box.int_y1, non_ghost_z0, non_ghost_fz_z1,
+                        clean_x0_, clean_x1_, clean_y0_, clean_y1_, clean_z0_, clean_z1_,
+                        clean_x0_, clean_fx_x1_, clean_y0_, clean_y1_,
+                        clean_y0_, clean_fy_y1_, clean_x0_, clean_x1_,
+                        clean_x0_, clean_x1_, clean_y0_, clean_y1_, clean_z0_, clean_fz_z1_,
                         ws.ghost_eps, nullptr, use_visc_bdf && ws.has_any_kv,
-                        no_skip, ws.fx, ws.fy, ws.fz);
+                        no_skip, loc_sigma_norm_, loc_anis_shear_, loc_mel_rot_, ws.fx, ws.fy, ws.fz);
                 }
             });
-            if (!solve_ghost_distributed(m_cur, eval_time, use_visc_bdf, commit_bdf2_hist, g_edot)) return false;
+            if (!solve_ghost_distributed(m_cur, eval_time, use_visc_bdf, commit_bdf2_hist, has_g_edot)) return false;
+            const std::vector<double> *g_edot_ptr = has_g_edot ? &g_edot_scratch_ : nullptr;
             if (have_clean_int) {
                 skip.active = true;
-                skip.x0 = my_box.int_x0; skip.x1 = my_box.int_x1;
-                skip.y0 = my_box.int_y0; skip.y1 = my_box.int_y1;
-                skip.fx_x1 = my_box.int_fx_x1; skip.fy_y1 = my_box.int_fy_y1;
-                skip.z0 = non_ghost_z0; skip.z1 = non_ghost_z1; skip.fz_z1 = non_ghost_fz_z1;
+                skip.x0 = clean_x0_; skip.x1 = clean_x1_;
+                skip.y0 = clean_y0_; skip.y1 = clean_y1_;
+                skip.fx_x1 = clean_fx_x1_; skip.fy_y1 = clean_fy_y1_;
+                skip.z0 = clean_z0_; skip.z1 = clean_z1_; skip.fz_z1 = clean_fz_z1_;
             }
             eval_subdomain_region_forces(
                 ws, m_cur,
@@ -2306,8 +2489,8 @@ bool MpiCartesianColumnHalo::distributed_verlet_substep(
                 my_box.x0, my_box.fx_x1, my_box.y0, my_box.y1,
                 my_box.y0, my_box.fy_y1, my_box.x0, my_box.x1,
                 my_box.x0, my_box.x1, my_box.y0, my_box.y1, 0u, ws.fz_nz,
-                ws.ghost_eps, g_edot.empty() ? nullptr : &g_edot, use_visc_bdf && ws.has_any_kv,
-                skip, ws.fx, ws.fy, ws.fz);
+                ws.ghost_eps, g_edot_ptr, use_visc_bdf && ws.has_any_kv,
+                skip, loc_sigma_norm_, loc_anis_shear_, loc_mel_rot_, ws.fx, ws.fy, ws.fz);
         }
         return true;
     };

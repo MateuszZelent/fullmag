@@ -3189,6 +3189,18 @@ mod native_impl {
                 message: "UnsupportedCapability(\"fdm_cpu_native_hpc_multilayer_field_refresh_unsupported\"): multilayer field_refresh policy is not supported on fdm_cpu_native_hpc".to_string(),
             });
         }
+        if let Some(layer) = plan
+            .layers
+            .iter()
+            .find(|layer| layer.transfer_kind == "unsupported")
+        {
+            return Err(RunError {
+                message: format!(
+                    "FDM multilayer runtime refuses unsupported transfer_kind='unsupported' for layer_id='{}' magnet_name='{}' before context or kernel allocation",
+                    layer.layer_id, layer.magnet_name
+                ),
+            });
+        }
         let elasto_plan = plan
             .elastodynamics
             .as_ref()
@@ -3298,6 +3310,18 @@ mod native_impl {
             .map_err(|e| RunError {
                 message: format!("layer '{}' problem: {e}", layer.magnet_name),
             })?;
+            prob = prob
+                .with_spatial_fields(
+                    layer.material.ms_field.clone(),
+                    layer.material.a_field.clone(),
+                    layer.material.alpha_field.clone(),
+                )
+                .map_err(|e| RunError {
+                    message: format!(
+                        "spatial material fields for layer '{}' magnet '{}': {e}",
+                        layer.layer_id, layer.magnet_name
+                    ),
+                })?;
             if let Some(pbc) = plan.periodicity.as_ref() {
                 let map_axis = |a: &AxisBoundary| match a {
                     AxisBoundary::Periodic => EngineAxisBoundary::Periodic,
@@ -3469,10 +3493,10 @@ mod native_impl {
             let (_, h_mel_layers, _, _, _, _, _, _, _, _) = eval_ml_coupled(ms, time, l_ws, hnd)?;
             let flat_h_mel: Vec<[f64; 3]> =
                 h_mel_layers.iter().flat_map(|v| v.iter().copied()).collect();
-            let needs_eden_mel = names.iter().any(|n| n == "E_den_total" || n == "E_den_mel");
+            let needs_eden_mel = names.iter().any(|n| n == "eden_total" || n == "eden_mel");
             let eden_mel_layers: Vec<Vec<f64>> = if needs_eden_mel {
                 let eden_mech =
-                    hnd.copy_mech_field("E_den_mel", None, step, time, solver_dt)?;
+                    hnd.copy_mech_field("eden_mel", None, step, time, solver_dt)?;
                 pull_ml_scalar_to_layers(&mapping, &eden_mech.values)
             } else {
                 ms.iter().map(|v| vec![0.0_f64; v.len()]).collect()

@@ -5849,10 +5849,10 @@ pub(crate) fn write_field_snapshot_artifact(
         return write_canonical_field_snapshot_file(&snapshot_path, context, provenance, snapshot);
     };
 
-    if snapshot.component_count != 3 {
+    if snapshot.component_count != 3 && snapshot.component_count != 1 {
         return Err(Error::new(
             ErrorKind::InvalidData,
-            "multilayer field snapshots require three components",
+            "multilayer field snapshots require one or three components",
         ));
     }
 
@@ -5873,7 +5873,13 @@ pub(crate) fn write_field_snapshot_artifact(
         ));
     }
 
-    write_multilayer_field_manifest(&observable_dir, context, &snapshot.name, &layers)?;
+    write_multilayer_field_manifest(
+        &observable_dir,
+        context,
+        &snapshot.name,
+        snapshot.component_count,
+        &layers,
+    )?;
 
     for layer in &layers {
         let layer_dir = observable_dir.join(&layer.directory);
@@ -5889,6 +5895,8 @@ pub(crate) fn write_field_snapshot_artifact(
             snapshot.step,
             snapshot.time,
             snapshot.solver_dt,
+            snapshot.component_count,
+            &snapshot.component_order,
             snapshot.revision,
             layer,
             &snapshot.values[start..end],
@@ -6069,15 +6077,22 @@ fn write_multilayer_field_manifest(
     observable_dir: &Path,
     context: &FieldArtifactContext,
     observable: &str,
+    component_count: u8,
     layers: &[MultilayerFieldLayer],
 ) -> std::io::Result<()> {
+    let component_order = if component_count == 1 {
+        serde_json::json!(["scalar"])
+    } else {
+        serde_json::json!(["x", "y", "z"])
+    };
     let manifest = serde_json::json!({
         "schema_version": "fdm_multilayer_field_manifest.v1",
         "observable": observable,
         "unit": field_unit(observable),
         "build_identity": build_identity_json(),
         "storage_layout": "per_layer_json",
-        "component_order": ["x", "y", "z"],
+        "component_count": component_count,
+        "component_order": component_order,
         "layer_count": layers.len(),
         "layers": layers.iter().map(|layer| layer.manifest_entry.clone()).collect::<Vec<_>>(),
         "layout": context.layout.clone(),
@@ -6093,6 +6108,7 @@ fn write_multilayer_field_manifest(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_layer_field_file(
     path: &Path,
     context: &FieldArtifactContext,
@@ -6101,20 +6117,31 @@ fn write_layer_field_file(
     step: u64,
     time: f64,
     solver_dt: f64,
+    component_count: u8,
+    component_order: &str,
     revision: u64,
     layer: &MultilayerFieldLayer,
     values: &[f64],
 ) -> std::io::Result<()> {
-    if values.len() % 3 != 0 {
+    let json_values = if component_count == 3 {
+        if values.len() % 3 != 0 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "multilayer field snapshot values are not divisible by three",
+            ));
+        }
+        serde_json::json!(values
+            .chunks_exact(3)
+            .map(|value| [value[0], value[1], value[2]])
+            .collect::<Vec<_>>())
+    } else if component_count == 1 {
+        serde_json::json!(values)
+    } else {
         return Err(Error::new(
             ErrorKind::InvalidData,
-            "multilayer field snapshot values are not divisible by three",
+            "multilayer field snapshots require one or three components",
         ));
-    }
-    let nested_values = values
-        .chunks_exact(3)
-        .map(|value| [value[0], value[1], value[2]])
-        .collect::<Vec<_>>();
+    };
     let mut field_provenance = artifact_provenance_json(context, provenance);
     if !provenance.transport_modules.is_empty() {
         field_provenance["transport_modules"] = serde_json::json!(provenance.transport_modules);
@@ -6125,15 +6152,15 @@ fn write_layer_field_file(
         "step": step,
         "time": time,
         "solver_dt": solver_dt,
-        "component_count": 3,
-        "component_order": "xyz",
+        "component_count": component_count,
+        "component_order": if component_count == 3 { "xyz" } else { component_order },
         "location": "cell",
         "scope": "layer",
         "revision": revision,
         "layer": layer.manifest_entry.clone(),
         "layout": context.layout.clone(),
         "provenance": field_provenance,
-        "values": nested_values,
+        "values": json_values,
     });
     fs::write(path, serde_json::to_string_pretty(&field_json).unwrap())
 }
