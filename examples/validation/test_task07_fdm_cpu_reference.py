@@ -616,8 +616,11 @@ def test_group_2_theta_c_imex_z_bdf2_plane_stress_hht() -> None:
     assert hevi["engine_stiff_stable"] is True, (
         f"real ImexZHevi anisotropic KV engine unstable: ratio={hevi['engine_stiff_energy_ratio']}"
     )
-    assert hevi["engine_bdf2_steps"] >= 40, (
-        f"real ImexZHevi did not commit BDF2 surface history: steps={hevi['engine_bdf2_steps']}"
+    assert hevi["engine_stiff_cfl_ratio"] > 5.0, (
+        f"real ImexZHevi stiff probe did not exceed vertical explicit CFL (>5x): {hevi['engine_stiff_cfl_ratio']}"
+    )
+    assert hevi["engine_bdf2_steps"] == 40, (
+        f"real ImexZHevi must take exactly 40 stiff steps (zero subcycling), got {hevi['engine_bdf2_steps']}"
     )
     assert 1.7 <= hevi["engine_resolved_order"] <= 2.35, (
         f"real ImexZHevi resolved viscous order must be ~2.0, got {hevi['engine_resolved_order']}"
@@ -627,7 +630,8 @@ def test_group_2_theta_c_imex_z_bdf2_plane_stress_hht() -> None:
         f"max|xi|={hevi['spectral_radius_max']:.6f}, "
         f"resolved_ratio={hevi['resolved_error_ratio']:.3f} (O(dt^2)), "
         f"stiff_ratio={hevi['stiff_error_ratio']:.3f} (O(dt)), "
-        f"engine_order={hevi['engine_resolved_order']:.3f}, bdf2_steps={hevi['engine_bdf2_steps']}"
+        f"engine_order={hevi['engine_resolved_order']:.3f}, "
+        f"stiff_cfl={hevi['engine_stiff_cfl_ratio']:.1f}x, bdf2_steps={hevi['engine_bdf2_steps']}"
     )
 
     # Real end-to-end thin-film YIG/GGG bilayer run with IMEX-z HEVI & ImplicitHht
@@ -716,10 +720,13 @@ def test_group_2_theta_c_imex_z_bdf2_plane_stress_hht() -> None:
     assert leb["force_fd_rel_err"] < 1.0e-10, f"Lebedev4 force FD error: {leb['force_fd_rel_err']:.3e}"
     assert leb["verlet_max_energy_drift"] < 1.0e-3, f"Lebedev4 Verlet energy drift: {leb['verlet_max_energy_drift']:.3e}"
     assert leb["quasistatic_rel_residual"] < 1.0e-11, f"Lebedev4 quasistatic residual: {leb['quasistatic_rel_residual']:.3e}"
+    assert leb["unsupported_features_failed_closed"] is True, (
+        "Lebedev4Grid must fail closed on PrescribedTraction, thermal bath, LysmerKuhlemeyer, and unknown object_id!"
+    )
     print(
         f"  Lebedev4Grid triclinic interface: E0={leb['elastic_energy_initial']:.3e} J, "
         f"fd_err={leb['force_fd_rel_err']:.3e}, drift={leb['verlet_max_energy_drift']:.3e}, "
-        f"qs_res={leb['quasistatic_rel_residual']:.3e}"
+        f"qs_res={leb['quasistatic_rel_residual']:.3e}, fail_closed={leb['unsupported_features_failed_closed']}"
     )
 
     print("  Group 2 PASSED.")
@@ -768,10 +775,20 @@ def test_group_3_melcher_verlet_dp45_pml_drives_fdt() -> None:
     assert 4.7 <= dp45["order_frozen_strain"] <= 5.4, f"expected order ~5.0, got {dp45['order_frozen_strain']}"
     assert dp45["fsal_reused_steps"] > 0 and dp45["hermite_eta_u_positive"] is True
     assert dp45["adaptive_rollback_verified"] is True, "adaptive DP45+Hermite transactional rollback failed!"
+    assert 4.6 <= dp45["quasistatic_dp45_order"] <= 5.5, (
+        f"Quasistatic DP45 order must preserve ~5.0 (exact stage equilibrium), got {dp45['quasistatic_dp45_order']}"
+    )
+    assert dp45["quasistatic_final_residual"] < 1.0e-12, (
+        f"Quasistatic DP45 committed m_next equilibrium residual too high: {dp45['quasistatic_final_residual']:.3e}"
+    )
+    assert dp45["quasistatic_fsal_err"] < 1.0e-13, (
+        f"Quasistatic DP45 FSAL k7 mismatch at committed (m_next, u*(m_next)): {dp45['quasistatic_fsal_err']:.3e}"
+    )
     print(
         f"  DP45 + Hermite orders (production): fixed_ratio={dp45['order_fixed_ratio']:.3f} (expect 2.0), "
         f"subcycled={dp45['order_subcycled']:.3f} (expect 3.0), "
         f"frozen={dp45['order_frozen_strain']:.3f} (expect 5.0), "
+        f"qs_order={dp45['quasistatic_dp45_order']:.3f} (res={dp45['quasistatic_final_residual']:.2e}, fsal={dp45['quasistatic_fsal_err']:.2e}), "
         f"fsal_reused={dp45['fsal_reused_steps']}, rollback={dp45['adaptive_rollback_verified']}"
     )
 
@@ -877,10 +894,14 @@ def test_group_3_melcher_verlet_dp45_pml_drives_fdt() -> None:
     assert lk_tab["missing_artifact_failed_closed"] is True, (
         "Missing Tabulated envelope artifact must fail closed!"
     )
+    assert lk_tab["extrapolation_error_failed_closed"] is True, (
+        "TimeEnvelopeExtrapolationIR::Error out-of-range evaluation must fail closed!"
+    )
     print(
         f"  LK shear & Tabulated: lk_ratio={lk_tab['lk_shear_energy_ratio']:.4f}, "
         f"idt_cos_t0={lk_tab['idt_t0_cos_nonzero']}, tab_err={lk_tab['tabulated_interp_err']:.3e}, "
-        f"missing_fail_closed={lk_tab['missing_artifact_failed_closed']}"
+        f"missing_fail_closed={lk_tab['missing_artifact_failed_closed']}, "
+        f"extrap_err_fail_closed={lk_tab['extrapolation_error_failed_closed']}"
     )
 
     # 3(f). FDT Langevin thermal bath equipartition: Verlet + ImexZHevi + ImplicitHht (Finding 8)

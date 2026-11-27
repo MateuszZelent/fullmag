@@ -49,6 +49,32 @@ pub fn compute_explicit_cfl_s(grid: &StaggeredVirieuxGrid, cfl_safety: f64) -> f
     }
 }
 
+/// Compute horizontal `(x, y)` IMEX-z HEVI CFL timestep [s] when the vertical `z` stiffness
+/// and Kelvin–Voigt viscosity are treated implicitly (independent of `dz`).
+pub fn compute_imex_z_cfl_s(grid: &StaggeredVirieuxGrid, cfl_safety: f64) -> f64 {
+    let inv_h_xy2 = 1.0 / (grid.cell_m[0] * grid.cell_m[0])
+        + 1.0 / (grid.cell_m[1] * grid.cell_m[1]);
+    let inv_h_xy = inv_h_xy2.sqrt().max(1.0e-30);
+    let mut dt_min = f64::INFINITY;
+    for mat in &grid.materials {
+        let v = mat.v_max.max(1.0e-30);
+        let dt_hyp = 1.0 / (v * inv_h_xy);
+        let dt_mat = if mat.nu_max > 0.0 {
+            let dt_par = 1.0 / (2.0 * mat.nu_max * inv_h_xy2);
+            let zeta = dt_hyp / dt_par;
+            dt_hyp * ((1.0 + zeta * zeta).sqrt() - zeta)
+        } else {
+            dt_hyp
+        };
+        dt_min = dt_min.min(dt_mat);
+    }
+    if !dt_min.is_finite() || dt_min <= 0.0 {
+        1.0e-15
+    } else {
+        cfl_safety.clamp(0.05, 0.99) * dt_min
+    }
+}
+
 /// Reusable scratch buffers for force evaluation on `StaggeredVirieuxGrid`.
 #[derive(Debug, Clone, Default)]
 pub struct ForceEvalScratch {
@@ -191,7 +217,7 @@ pub fn evaluate_total_forces_ex(
         ng,
         &mut scratch.cell_drive_stress,
         &mut scratch.ghost_tractions,
-    );
+    )?;
     if thermal.enabled && thermal.has_kv_noise && dt_visc_pml > 0.0 && advance_history {
         if scratch.cell_drive_stress.is_empty() {
             scratch.cell_drive_stress.resize(nc, [0.0; 6]);
@@ -373,7 +399,7 @@ pub fn evaluate_total_forces_ex(
             advance_history,
         );
     }
-    drives.add_face_forces(grid, &scratch.ghost_tractions, t_s, fx_out, fy_out, fz_out);
+    drives.add_face_forces(grid, &scratch.ghost_tractions, t_s, fx_out, fy_out, fz_out)?;
     Ok(())
 }
 

@@ -346,41 +346,56 @@ pub fn compile_time_envelope(env: &TimeEnvelopeIR) -> Result<CompiledTimeEnvelop
 }
 
 /// Evaluate a compiled time envelope at time `t_s` [s].
-pub fn eval_compiled_time_envelope(env: Option<&CompiledTimeEnvelope>, t_s: f64) -> f64 {
+/// Fails closed (`Err(EngineError)`) when a `Tabulated` envelope with
+/// `TimeEnvelopeExtrapolationIR::Error` is evaluated outside `[t_first, t_last]`.
+pub fn eval_compiled_time_envelope(
+    env: Option<&CompiledTimeEnvelope>,
+    t_s: f64,
+) -> Result<f64, EngineError> {
     let Some(env) = env else {
-        return 1.0;
+        return Ok(1.0);
     };
     match env {
-        CompiledTimeEnvelope::Inline(ir) => eval_time_envelope(Some(ir), t_s),
+        CompiledTimeEnvelope::Inline(ir) => Ok(eval_time_envelope(Some(ir), t_s)),
         CompiledTimeEnvelope::Tabulated {
             points,
             interpolation,
             extrapolation,
         } => {
             if points.is_empty() {
-                return 0.0;
+                return Ok(0.0);
             }
             let first = points[0];
             let last = points[points.len() - 1];
             if t_s < first.0 {
                 return match extrapolation {
-                    fullmag_ir::TimeEnvelopeExtrapolationIR::Zero => 0.0,
-                    fullmag_ir::TimeEnvelopeExtrapolationIR::Hold => first.1,
-                    fullmag_ir::TimeEnvelopeExtrapolationIR::Error => 0.0,
+                    fullmag_ir::TimeEnvelopeExtrapolationIR::Zero => Ok(0.0),
+                    fullmag_ir::TimeEnvelopeExtrapolationIR::Hold => Ok(first.1),
+                    fullmag_ir::TimeEnvelopeExtrapolationIR::Error => Err(EngineError::new(
+                        format!(
+                            "tabulated time envelope evaluated below domain: t_s={t_s:.6e} < {:.6e}",
+                            first.0
+                        ),
+                    )),
                 };
             }
             if t_s > last.0 {
                 return match extrapolation {
-                    fullmag_ir::TimeEnvelopeExtrapolationIR::Zero => 0.0,
-                    fullmag_ir::TimeEnvelopeExtrapolationIR::Hold => last.1,
-                    fullmag_ir::TimeEnvelopeExtrapolationIR::Error => 0.0,
+                    fullmag_ir::TimeEnvelopeExtrapolationIR::Zero => Ok(0.0),
+                    fullmag_ir::TimeEnvelopeExtrapolationIR::Hold => Ok(last.1),
+                    fullmag_ir::TimeEnvelopeExtrapolationIR::Error => Err(EngineError::new(
+                        format!(
+                            "tabulated time envelope evaluated above domain: t_s={t_s:.6e} > {:.6e}",
+                            last.0
+                        ),
+                    )),
                 };
             }
             if t_s == first.0 {
-                return first.1;
+                return Ok(first.1);
             }
             if t_s == last.0 {
-                return last.1;
+                return Ok(last.1);
             }
             let upper = points
                 .partition_point(|&(t, _)| t <= t_s)
@@ -389,10 +404,10 @@ pub fn eval_compiled_time_envelope(env: Option<&CompiledTimeEnvelope>, t_s: f64)
             let (t0, v0) = points[lower];
             let (t1, v1) = points[upper];
             match interpolation {
-                fullmag_ir::TimeEnvelopeInterpolationIR::Previous => v0,
+                fullmag_ir::TimeEnvelopeInterpolationIR::Previous => Ok(v0),
                 fullmag_ir::TimeEnvelopeInterpolationIR::Linear => {
                     let dt = (t1 - t0).max(1.0e-300);
-                    v0 + ((t_s - t0) / dt) * (v1 - v0)
+                    Ok(v0 + ((t_s - t0) / dt) * (v1 - v0))
                 }
             }
         }
@@ -1723,7 +1738,7 @@ impl AcousticDriveEvaluator {
         n_ghosts: usize,
         cell_drive_stress: &mut Vec<[f64; 6]>,
         ghost_tractions: &mut DynamicGhostTractions,
-    ) {
+    ) -> Result<(), EngineError> {
         if self.has_cell_stresses {
             cell_drive_stress.resize(n_cells, [0.0; 6]);
             cell_drive_stress.fill([0.0; 6]);
@@ -1751,7 +1766,7 @@ impl AcousticDriveEvaluator {
                 } => {
                     // Per 0700-shared-magnetoelastic-semantics.md:257: cos(2*pi*f*t + phi) * envelope(t)
                     let fac = (2.0 * PI * frequency_hz * t_s + phase_rad).cos()
-                        * eval_compiled_time_envelope(envelope.as_ref(), t_s);
+                        * eval_compiled_time_envelope(envelope.as_ref(), t_s)?;
                     if fac != 0.0 && !gts.is_empty() {
                         for &(g_idx, tp, tq) in gts {
                             ghost_tractions.t_p_on_q[g_idx] += fac * tp;
@@ -1789,6 +1804,7 @@ impl AcousticDriveEvaluator {
                 }
             }
         }
+        Ok(())
     }
 
     /// Add dynamic normal surface traction forces AND tangential ghost-edge traction work
@@ -1801,7 +1817,7 @@ impl AcousticDriveEvaluator {
         fx: &mut [f64],
         fy: &mut [f64],
         fz: &mut [f64],
-    ) {
+    ) -> Result<(), EngineError> {
         if self.has_face_forces {
             for drive in &self.drives {
                 match drive {
@@ -1813,7 +1829,7 @@ impl AcousticDriveEvaluator {
                         ..
                     } => {
                         let fac = (2.0 * PI * frequency_hz * t_s + phase_rad).cos()
-                            * eval_compiled_time_envelope(envelope.as_ref(), t_s);
+                            * eval_compiled_time_envelope(envelope.as_ref(), t_s)?;
                         if fac == 0.0 {
                             continue;
                         }
@@ -1885,6 +1901,7 @@ impl AcousticDriveEvaluator {
                 }
             }
         }
+        Ok(())
     }
 }
 

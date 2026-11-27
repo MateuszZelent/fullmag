@@ -322,6 +322,17 @@ impl Lebedev4Grid {
             }
         };
 
+        let mut disp_node_mats: [Vec<Vec<u16>>; 4] =
+            std::array::from_fn(|s| vec![Vec::new(); disp_nodes[s].len()]);
+        let mut mat_bounds: Vec<([f64; 3], [f64; 3], bool)> =
+            vec![([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], false); virieux.materials.len() + 1];
+        let mut record_node_mat = |s: usize, i: usize, mid: u16| {
+            let v = &mut disp_node_mats[s][i];
+            if !v.contains(&mid) {
+                v.push(mid);
+            }
+        };
+
         for iz in 0..nz {
             for iy in 0..ny {
                 for ix in 0..nx {
@@ -329,6 +340,23 @@ impl Lebedev4Grid {
                     let Some(mat) = virieux.cell_material(c) else {
                         continue;
                     };
+                    let mid = mat.material_id;
+                    let mb = &mut mat_bounds[mid as usize];
+                    mb.2 = true;
+                    let c_min = [
+                        origin[0] + ix as f64 * cell_m[0],
+                        origin[1] + iy as f64 * cell_m[1],
+                        origin[2] + iz as f64 * cell_m[2],
+                    ];
+                    let c_max = [
+                        c_min[0] + cell_m[0],
+                        c_min[1] + cell_m[1],
+                        c_min[2] + cell_m[2],
+                    ];
+                    for a in 0..3 {
+                        mb.0[a] = mb.0[a].min(c_min[a]);
+                        mb.1[a] = mb.1[a].max(c_max[a]);
+                    }
                     let cell_mass = mat.density * vc;
                     let cell_bf = [body_force[0] * vc, body_force[1] * vc, body_force[2] * vc];
 
@@ -346,6 +374,7 @@ impl Lebedev4Grid {
                                 disp_nodes[0][i].active = true;
                                 disp_nodes[0][i].mass += m0;
                                 damp_num[0][i] += m0 * mat.rayleigh_mass_damping;
+                                record_node_mat(0, i, mid);
                                 for a in 0..3 {
                                     disp_nodes[0][i].static_force[a] += cell_bf[a] / 32.0;
                                 }
@@ -359,6 +388,7 @@ impl Lebedev4Grid {
                         disp_nodes[1][i].active = true;
                         disp_nodes[1][i].mass += m1;
                         damp_num[1][i] += m1 * mat.rayleigh_mass_damping;
+                        record_node_mat(1, i, mid);
                         for a in 0..3 {
                             disp_nodes[1][i].static_force[a] += cell_bf[a] / 8.0;
                         }
@@ -369,6 +399,7 @@ impl Lebedev4Grid {
                         disp_nodes[2][i].active = true;
                         disp_nodes[2][i].mass += m1;
                         damp_num[2][i] += m1 * mat.rayleigh_mass_damping;
+                        record_node_mat(2, i, mid);
                         for a in 0..3 {
                             disp_nodes[2][i].static_force[a] += cell_bf[a] / 8.0;
                         }
@@ -379,6 +410,7 @@ impl Lebedev4Grid {
                         disp_nodes[3][i].active = true;
                         disp_nodes[3][i].mass += m1;
                         damp_num[3][i] += m1 * mat.rayleigh_mass_damping;
+                        record_node_mat(3, i, mid);
                         for a in 0..3 {
                             disp_nodes[3][i].static_force[a] += cell_bf[a] / 8.0;
                         }
@@ -418,38 +450,88 @@ impl Lebedev4Grid {
         ];
         let eps_pos = 1.0e-6 * cell_m[0].min(cell_m[1]).min(cell_m[2]);
 
-        let mut full_dirichlet_faces: [Option<[f64; 3]>; 6] = [None; 6];
+        // (owner_mat_id, face_code, u_dir, target_coord)
+        let mut full_dirichlet_rules: Vec<(Option<u16>, usize, [f64; 3], f64)> = Vec::new();
         for bc in &plan.boundary_conditions {
+            // Fail closed on any mechanical BC kind not implemented on Lebedev4Grid.
             let f_str = match &bc.bc {
+                MechanicalBoundaryConditionIR::TractionFree { .. } => continue,
                 MechanicalBoundaryConditionIR::Clamped { surface }
                 | MechanicalBoundaryConditionIR::RollerSymmetry { surface }
                 | MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, .. } => {
                     surface.as_str()
                 }
-                _ => continue,
+                MechanicalBoundaryConditionIR::PrescribedTraction { surface, .. } => {
+                    return Err(EngineError::new(format!(
+                        "Lebedev4Grid does not yet support PrescribedTraction boundary condition on surface '{surface}'"
+                    )));
+                }
+                MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+                    return Err(EngineError::new(format!(
+                        "Lebedev4Grid does not yet support LysmerKuhlemeyer boundary condition on surface '{surface}'"
+                    )));
+                }
+                MechanicalBoundaryConditionIR::AdeCfsPml { .. } => {
+                    return Err(EngineError::new(
+                        "Lebedev4Grid does not yet support AdeCfsPml absorbing boundaries",
+                    ));
+                }
+                MechanicalBoundaryConditionIR::Periodic { pair_id } => {
+                    return Err(EngineError::new(format!(
+                        "Lebedev4Grid does not yet support explicit Periodic pair BC '{pair_id}'"
+                    )));
+                }
             };
-            let Some(fc) = parse_face(f_str) else {
-                continue;
+            let Some(fc) = parse_face(f_str).or_else(|| parse_face(&bc.surface)) else {
+                return Err(EngineError::new(format!(
+                    "Lebedev4Grid cannot resolve mechanical BC surface '{f_str}'"
+                )));
             };
             let axis = fc / 2;
             let is_max = (fc % 2) == 1;
             if periodic[axis] {
                 continue;
             }
+            let (owner_mat, target_coord) = if let Some(oid) = bc.object_id.as_deref() {
+                let mat_id = virieux
+                    .materials
+                    .iter()
+                    .find(|m| m.object_id == oid || m.geometry_name == oid)
+                    .map(|m| m.material_id)
+                    .ok_or_else(|| {
+                        EngineError::new(format!(
+                            "Lebedev4Grid mechanical BC references unknown object_id '{oid}'"
+                        ))
+                    })?;
+                let (o_min, o_max, active) = mat_bounds[mat_id as usize];
+                if !active {
+                    return Err(EngineError::new(format!(
+                        "Lebedev4Grid mechanical BC object_id '{oid}' has no active cells on mech_grid"
+                    )));
+                }
+                (Some(mat_id), if is_max { o_max[axis] } else { o_min[axis] })
+            } else {
+                (None, if is_max { box_max[axis] } else { box_min[axis] })
+            };
+
             match &bc.bc {
                 MechanicalBoundaryConditionIR::Clamped { .. } => {
-                    full_dirichlet_faces[fc] = Some([0.0; 3]);
+                    full_dirichlet_rules.push((owner_mat, fc, [0.0; 3], target_coord));
                 }
                 MechanicalBoundaryConditionIR::PrescribedDisplacement { u, .. } => {
-                    full_dirichlet_faces[fc] = Some(*u);
+                    full_dirichlet_rules.push((owner_mat, fc, *u, target_coord));
                 }
                 _ => {}
             }
-            let target_coord = if is_max { box_max[axis] } else { box_min[axis] };
             for s in 0..4 {
-                for node in &mut disp_nodes[s] {
+                for (i, node) in disp_nodes[s].iter_mut().enumerate() {
                     if !node.active || (node.pos[axis] - target_coord).abs() > eps_pos {
                         continue;
+                    }
+                    if let Some(mid) = owner_mat {
+                        if !disp_node_mats[s][i].contains(&mid) {
+                            continue;
+                        }
                     }
                     match &bc.bc {
                         MechanicalBoundaryConditionIR::Clamped { .. } => {
@@ -703,20 +785,34 @@ impl Lebedev4Grid {
                             ],
                         };
                         for a in 0..3 {
-                            if disp_minus[a] == usize::MAX
-                                && disp_plus[a] != usize::MAX
-                                && (q_pos[a] - box_min[a]).abs() <= eps_pos
-                            {
-                                if let Some(u_dir) = full_dirichlet_faces[2 * a] {
-                                    dirichlet_face_minus[a] = Some(u_dir);
+                            if disp_minus[a] == usize::MAX && disp_plus[a] != usize::MAX {
+                                let fc_m = 2 * a;
+                                for &(owner_mat, fc, u_dir, target_coord) in &full_dirichlet_rules {
+                                    if fc == fc_m && (q_pos[a] - target_coord).abs() <= eps_pos {
+                                        let matches_owner = owner_mat.map_or(true, |mid| {
+                                            cells[..n_m]
+                                                .iter()
+                                                .any(|&c| virieux.material_id_mask[c] == mid)
+                                        });
+                                        if matches_owner {
+                                            dirichlet_face_minus[a] = Some(u_dir);
+                                        }
+                                    }
                                 }
                             }
-                            if disp_plus[a] == usize::MAX
-                                && disp_minus[a] != usize::MAX
-                                && (q_pos[a] - box_max[a]).abs() <= eps_pos
-                            {
-                                if let Some(u_dir) = full_dirichlet_faces[2 * a + 1] {
-                                    dirichlet_face_plus[a] = Some(u_dir);
+                            if disp_plus[a] == usize::MAX && disp_minus[a] != usize::MAX {
+                                let fc_p = 2 * a + 1;
+                                for &(owner_mat, fc, u_dir, target_coord) in &full_dirichlet_rules {
+                                    if fc == fc_p && (q_pos[a] - target_coord).abs() <= eps_pos {
+                                        let matches_owner = owner_mat.map_or(true, |mid| {
+                                            cells[..n_m]
+                                                .iter()
+                                                .any(|&c| virieux.material_id_mask[c] == mid)
+                                        });
+                                        if matches_owner {
+                                            dirichlet_face_plus[a] = Some(u_dir);
+                                        }
+                                    }
                                 }
                             }
                         }

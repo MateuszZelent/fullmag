@@ -537,6 +537,7 @@ fn probe_viscous_hevi_pc2() -> Result<String, EngineError> {
         vec![mat_imex],
         vec![1; 36],
     );
+    plan_imex.dt_imex_z_cfl_s = 2.5e-12;
     plan_imex.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
         object_id: Some("thin_slab".to_string()),
         surface: "z-".to_string(),
@@ -561,7 +562,10 @@ fn probe_viscous_hevi_pc2() -> Result<String, EngineError> {
         st
     };
     let mut st_stiff = init_imex_state(&eng_imex);
-    let dt_stiff = (10.0 * eng_imex.dt_explicit_cfl_s).min(2.0e-12);
+    // Genuine stiff vertical step strictly exceeding explicit CFL (> 5x dt_explicit_cfl_s)
+    // and strictly below horizontal IMEX-z CFL (so n_sub == 1, NO silent subcycling!).
+    let dt_stiff = (10.0 * eng_imex.dt_explicit_cfl_s).min(0.8 * eng_imex.dt_imex_z_cfl_s);
+    let engine_stiff_cfl_ratio = dt_stiff / eng_imex.dt_explicit_cfl_s.max(1.0e-30);
     eng_imex.mechanical_dt = Some(dt_stiff);
     let e_init = {
         let r0 = eng_imex.reconstruct_cell_observables(&mut st_stiff, None, None, 0.0)?;
@@ -584,7 +588,7 @@ fn probe_viscous_hevi_pc2() -> Result<String, EngineError> {
     let engine_stiff_stable = e_final.is_finite()
         && e_init > 0.0
         && e_final <= e_init * 1.02
-        && st_stiff.bdf2_hist.step_count >= 40;
+        && st_stiff.bdf2_hist.step_count == 40;
 
     // Resolved-regime temporal convergence on the real production ImexZHevi engine (weak viscosity -> O(dt^2))
     let mut mat_res = make_material_plan(
@@ -638,6 +642,7 @@ fn probe_viscous_hevi_pc2() -> Result<String, EngineError> {
         "{{\"alpha_kv_z\":{:.16e},\"spectral_radius_max\":{:.16e},\
           \"resolved_error_ratio\":{:.16e},\"stiff_error_ratio\":{:.16e},\
           \"engine_stiff_stable\":{},\"engine_stiff_energy_ratio\":{:.16e},\
+          \"engine_stiff_cfl_ratio\":{:.16e},\
           \"engine_bdf2_steps\":{},\"engine_resolved_order\":{:.16e}}}",
         alpha_kv_z,
         max_rad,
@@ -645,6 +650,7 @@ fn probe_viscous_hevi_pc2() -> Result<String, EngineError> {
         stiff_ratio,
         engine_stiff_stable,
         e_final / e_init.max(1.0e-30),
+        engine_stiff_cfl_ratio,
         st_stiff.bdf2_hist.step_count,
         engine_resolved_order
     ))
@@ -1613,11 +1619,117 @@ fn probe_dp45_hermite_orders() -> Result<String, EngineError> {
     let f3 = run_dp45(&mut engine, t_total / 8.0, t_total / 8.0, 8, true)?;
     let order_frozen = (err_m_u(&c3, &ref_frozen, false) / err_m_u(&f3, &ref_frozen, false).max(1e-30)).log2();
 
+    // 4. Quasistatic DP45 verification: exact RK stage equilibrium u*(m_stage) => O(h^5) convergence,
+    //    exact mechanical equilibrium at committed m_next (< 1e-12), and exact FSAL consistency!
+    let mut plan_qs = plan.clone();
+    plan_qs.mode = FdmMechanicalModeIR::Quasistatic;
+    plan_qs.picard_tolerance = Some(1.0e-14);
+    let mut eng_qs = FdmCpuElastodynamicsEngine::new(&plan_qs, [false, false, false])?;
+    let run_qs_dp45 = |eng: &mut FdmCpuElastodynamicsEngine,
+                       h_macro: f64,
+                       n_macro: usize|
+     -> Result<(Vec<[f64; 3]>, StaggeredMechanicalState, Option<Vec<[f64; 3]>>), EngineError> {
+        let m0_u = [0.6_f64, 0.5_f64, (1.0 - 0.36 - 0.25_f64).sqrt()];
+        let mut m = vec![m0_u; nc];
+        let mut st = eng.initial_state();
+        eng.solve_quasistatic(&mut st, Some(&m), Some(&ani_mech), 0.0)?;
+        let mut fsal_k1: Option<Vec<[f64; 3]>> = None;
+        let cfg_qs = CoupledMultirateStepConfig {
+            atol_m: 1.0e-6,
+            rtol_m: 1.0e-6,
+            atol_u: 1.0e-18,
+            rtol_u: 1.0e-6,
+            renormalize_final_m: false,
+            freeze_mechanics: false,
+            force_accept: true,
+        };
+        for step in 0..n_macro {
+            let t0 = step as f64 * h_macro;
+            let _ = step_dp45_hermite_coupled(
+                eng,
+                &mut st,
+                &mut m,
+                None,
+                &mut fsal_k1,
+                &target,
+                t0,
+                h_macro,
+                cfg_qs,
+                &llg_rhs_into,
+            )?;
+        }
+        Ok((m, st, fsal_k1))
+    };
+    let (m_qs_ref, _, _) = run_qs_dp45(&mut eng_qs, t_total / 32.0, 32)?;
+    let (m_qs_c, mut st_qs_c, fsal_qs_c) = run_qs_dp45(&mut eng_qs, t_total / 4.0, 4)?;
+    let (m_qs_f, _, _) = run_qs_dp45(&mut eng_qs, t_total / 8.0, 8)?;
+    let l2_m = |a: &[[f64; 3]], b: &[[f64; 3]]| -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x[0] - y[0]).powi(2) + (x[1] - y[1]).powi(2) + (x[2] - y[2]).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    let quasistatic_dp45_order =
+        (l2_m(&m_qs_c, &m_qs_ref) / l2_m(&m_qs_f, &m_qs_ref).max(1.0e-30)).log2();
+    // Verify committed (st_qs_c, m_qs_c) is in exact mechanical equilibrium: ||F_tot(u, m_next)|| / ||F_mel(m_next)||!
+    let mut fx_res = vec![0.0; eng_qs.grid.n_fx];
+    let mut fy_res = vec![0.0; eng_qs.grid.n_fy];
+    let mut fz_res = vec![0.0; eng_qs.grid.n_fz];
+    let mut fx_rhs = vec![0.0; eng_qs.grid.n_fx];
+    let mut fy_rhs = vec![0.0; eng_qs.grid.n_fy];
+    let mut fz_rhs = vec![0.0; eng_qs.grid.n_fz];
+    let zvx = vec![0.0; eng_qs.grid.n_fx];
+    let zvy = vec![0.0; eng_qs.grid.n_fy];
+    let zvz = vec![0.0; eng_qs.grid.n_fz];
+    let mut g_res = st_qs_c.ghost_eps.clone();
+    let mut b_res = Bdf2SurfaceHistory::zeros(g_res.len());
+    let mut p_res = super::absorbers_and_drives::AdeCfsPmlState::default();
+    let mut sc_res = ForceEvalScratch::default();
+    evaluate_total_forces(
+        &eng_qs.grid, &st_qs_c.ux, &st_qs_c.uy, &st_qs_c.uz, &zvx, &zvy, &zvz,
+        Some(&m_qs_c), Some(&ani_mech), &eng_qs.drives, &eng_qs.pml, &eng_qs.thermal,
+        t_total, 0.0, 0, false, &mut g_res, &mut b_res, &mut p_res, &mut sc_res,
+        &mut fx_res, &mut fy_res, &mut fz_res,
+    )?;
+    let zux = vec![0.0; eng_qs.grid.n_fx];
+    let zuy = vec![0.0; eng_qs.grid.n_fy];
+    let zuz = vec![0.0; eng_qs.grid.n_fz];
+    evaluate_total_forces(
+        &eng_qs.grid, &zux, &zuy, &zuz, &zvx, &zvy, &zvz,
+        Some(&m_qs_c), Some(&ani_mech), &eng_qs.drives, &eng_qs.pml, &eng_qs.thermal,
+        t_total, 0.0, 0, false, &mut g_res, &mut b_res, &mut p_res, &mut sc_res,
+        &mut fx_rhs, &mut fy_rhs, &mut fz_rhs,
+    )?;
+    let f_norm = |a: &[f64], b: &[f64], c: &[f64]| -> f64 {
+        (a.iter().map(|x| x * x).sum::<f64>()
+            + b.iter().map(|x| x * x).sum::<f64>()
+            + c.iter().map(|x| x * x).sum::<f64>())
+        .sqrt()
+    };
+    let quasistatic_final_residual =
+        f_norm(&fx_res, &fy_res, &fz_res) / f_norm(&fx_rhs, &fy_rhs, &fz_rhs).max(1.0e-30);
+    // Verify FSAL k7 matches fresh LLG RHS evaluated at (m_next, u*(m_next))!
+    let mut k_fresh = vec![[0.0; 3]; nc];
+    llg_rhs_into(&mut eng_qs, &mut st_qs_c, &m_qs_c, t_total, &mut k_fresh)?;
+    let k_cached = fsal_qs_c.unwrap_or_else(|| vec![[0.0; 3]; nc]);
+    let quasistatic_fsal_err = l2_m(&k_cached, &k_fresh) / l2_m(&k_fresh, &vec![[0.0; 3]; nc]).max(1.0e-30);
+
     Ok(format!(
         "{{\"order_fixed_ratio\":{:.16e},\"order_subcycled\":{:.16e},\
           \"order_frozen_strain\":{:.16e},\"fsal_reused_steps\":{},\
-          \"hermite_eta_u_positive\":{},\"adaptive_rollback_verified\":{}}}",
-        order_fixed, order_sub, order_frozen, f1.2, f1.3, adaptive_rollback_verified
+          \"hermite_eta_u_positive\":{},\"adaptive_rollback_verified\":{},\
+          \"quasistatic_dp45_order\":{:.16e},\"quasistatic_final_residual\":{:.16e},\
+          \"quasistatic_fsal_err\":{:.16e}}}",
+        order_fixed,
+        order_sub,
+        order_frozen,
+        f1.2,
+        f1.3,
+        adaptive_rollback_verified,
+        quasistatic_dp45_order,
+        quasistatic_final_residual,
+        quasistatic_fsal_err
     ))
 }
 
@@ -2240,11 +2352,51 @@ fn probe_lebedev4_triclinic_interface() -> Result<String, EngineError> {
     let mut st_qs = engine.initial_state();
     let qs_rep = engine.solve_quasistatic(&mut st_qs, Some(&m_field), Some(&ani_mech), 0.0)?;
 
+    // 4. Fail-closed checks on Lebedev4Grid for unsupported features (PrescribedTraction, Thermal, LK, unknown object_id)
+    let mut plan_tr = plan.clone();
+    plan_tr.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+        object_id: None,
+        surface: "z+".to_string(),
+        bc: MechanicalBoundaryConditionIR::PrescribedTraction {
+            surface: "z+".to_string(),
+            t: [0.0, 0.0, 1.0e6],
+        },
+    });
+    let tr_rejected = FdmCpuElastodynamicsEngine::new(&plan_tr, [false, false, false]).is_err();
+
+    let mut plan_th = plan.clone();
+    plan_th.thermal_temperature_k = 300.0;
+    plan_th.materials_voigt_lab[0].thermal_bath_enabled = true;
+    let th_rejected = FdmCpuElastodynamicsEngine::new(&plan_th, [false, false, false]).is_err();
+
+    let mut plan_lk = plan.clone();
+    plan_lk.boundary_conditions.push(ResolvedFdmMechanicalBcPlanIR {
+        object_id: None,
+        surface: "z+".to_string(),
+        bc: MechanicalBoundaryConditionIR::LysmerKuhlemeyer {
+            surface: "z+".to_string(),
+        },
+    });
+    let lk_rejected = FdmCpuElastodynamicsEngine::new(&plan_lk, [false, false, false]).is_err();
+
+    let mut plan_bad_oid = plan.clone();
+    plan_bad_oid.boundary_conditions[0].object_id = Some("nonexistent_body".to_string());
+    let bad_oid_rejected =
+        FdmCpuElastodynamicsEngine::new(&plan_bad_oid, [false, false, false]).is_err();
+
+    let unsupported_features_failed_closed =
+        tr_rejected && th_rejected && lk_rejected && bad_oid_rejected;
+
     Ok(format!(
         "{{\"lebedev_active\":true,\"theta_all_one\":{},\"elastic_energy_initial\":{:.16e},\
           \"force_fd_rel_err\":{:.16e},\"verlet_max_energy_drift\":{:.16e},\
-          \"quasistatic_rel_residual\":{:.16e}}}",
-        theta_all_one, e_el0, force_fd_rel_err, max_rel_drift, qs_rep.rel_residual
+          \"quasistatic_rel_residual\":{:.16e},\"unsupported_features_failed_closed\":{}}}",
+        theta_all_one,
+        e_el0,
+        force_fd_rel_err,
+        max_rel_drift,
+        qs_rep.rel_residual,
+        unsupported_features_failed_closed
     ))
 }
 
@@ -2603,15 +2755,18 @@ fn probe_lysmer_kuhlemeyer_and_tabulated_envelope() -> Result<String, EngineErro
         eng_idt.grid.ghost_edges.len(),
         &mut dummy_cell,
         &mut gt,
-    );
+    )?;
     let mut fx0 = vec![0.0; eng_idt.grid.n_fx];
     let mut fy0 = vec![0.0; eng_idt.grid.n_fy];
     let mut fz0 = vec![0.0; eng_idt.grid.n_fz];
-    eng_idt.drives.add_face_forces(&eng_idt.grid, &gt, 0.0, &mut fx0, &mut fy0, &mut fz0);
+    eng_idt
+        .drives
+        .add_face_forces(&eng_idt.grid, &gt, 0.0, &mut fx0, &mut fy0, &mut fz0)?;
     let max_fz_t0 = fz0.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
     let idt_t0_cos_nonzero = max_fz_t0 > 1.0e-12;
 
-    // 3. TimeEnvelopeIR::Tabulated real JSON file loading + piecewise-linear interpolation + fail-closed missing artifact!
+    // 3. TimeEnvelopeIR::Tabulated real JSON file loading + piecewise-linear interpolation
+    //    + fail-closed missing artifact + fail-closed TimeEnvelopeExtrapolationIR::Error out-of-range!
     let tmp_path = std::env::temp_dir().join("fullmag_task07_tabulated_env_probe.json");
     std::fs::write(
         &tmp_path,
@@ -2625,11 +2780,23 @@ fn probe_lysmer_kuhlemeyer_and_tabulated_envelope() -> Result<String, EngineErro
         bandwidth_hz: None,
     };
     let compiled = compile_time_envelope(&tab_env)?;
-    let v_mid = eval_compiled_time_envelope(Some(&compiled), 0.5e-9);
-    let v_late = eval_compiled_time_envelope(Some(&compiled), 1.5e-9);
-    let v_after = eval_compiled_time_envelope(Some(&compiled), 3.0e-9);
-    let _ = std::fs::remove_file(&tmp_path);
+    let v_mid = eval_compiled_time_envelope(Some(&compiled), 0.5e-9)?;
+    let v_late = eval_compiled_time_envelope(Some(&compiled), 1.5e-9)?;
+    let v_after = eval_compiled_time_envelope(Some(&compiled), 3.0e-9)?;
     let tabulated_interp_err = (v_mid - 1.0).abs().max((v_late - 1.5).abs()).max(v_after.abs());
+
+    let tab_err_env = TimeEnvelopeIR::Tabulated {
+        artifact_ref: tmp_path.to_string_lossy().to_string(),
+        interpolation: TimeEnvelopeInterpolationIR::Linear,
+        extrapolation: TimeEnvelopeExtrapolationIR::Error,
+        bandwidth_hz: None,
+    };
+    let compiled_err = compile_time_envelope(&tab_err_env)?;
+    let in_range_ok = (eval_compiled_time_envelope(Some(&compiled_err), 0.5e-9)? - 1.0).abs() < 1.0e-15;
+    let below_fails = eval_compiled_time_envelope(Some(&compiled_err), -1.0e-10).is_err();
+    let above_fails = eval_compiled_time_envelope(Some(&compiled_err), 3.0e-9).is_err();
+    let extrapolation_error_failed_closed = in_range_ok && below_fails && above_fails;
+    let _ = std::fs::remove_file(&tmp_path);
 
     let missing_env = TimeEnvelopeIR::Tabulated {
         artifact_ref: "/nonexistent/fullmag_missing_tabulated_envelope.json".to_string(),
@@ -2641,7 +2808,12 @@ fn probe_lysmer_kuhlemeyer_and_tabulated_envelope() -> Result<String, EngineErro
 
     Ok(format!(
         "{{\"lk_shear_energy_ratio\":{:.16e},\"idt_t0_cos_nonzero\":{},\
-          \"tabulated_interp_err\":{:.16e},\"missing_artifact_failed_closed\":{}}}",
-        lk_shear_energy_ratio, idt_t0_cos_nonzero, tabulated_interp_err, missing_artifact_failed_closed
+          \"tabulated_interp_err\":{:.16e},\"missing_artifact_failed_closed\":{},\
+          \"extrapolation_error_failed_closed\":{}}}",
+        lk_shear_energy_ratio,
+        idt_t0_cos_nonzero,
+        tabulated_interp_err,
+        missing_artifact_failed_closed,
+        extrapolation_error_failed_closed
     ))
 }

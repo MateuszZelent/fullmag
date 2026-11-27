@@ -49,8 +49,8 @@ use self::staggered_grid::{
     MultilayerCellOverlap, MultilayerOverlapTable, StaggeredVirieuxGrid,
 };
 use self::verlet_multirate::{
-    compute_explicit_cfl_s, compute_hermite_eta_u, eval_cubic_hermite_m, step_verlet_substep_src,
-    ForceEvalScratch,
+    compute_explicit_cfl_s, compute_hermite_eta_u, compute_imex_z_cfl_s, eval_cubic_hermite_m,
+    step_verlet_substep_src, ForceEvalScratch,
 };
 
 /// Mutable staggered mechanical state (`u`, `v`, force cache, ghost history, IMEX/HHT/PML states).
@@ -509,6 +509,11 @@ impl FdmCpuElastodynamicsEngine {
         periodic_axes: [bool; 3],
     ) -> Result<Self, EngineError> {
         let grid = StaggeredVirieuxGrid::build(plan, periodic_axes)?;
+        let vert_ops = VerticalImexOperators::build(&grid);
+        let abl = PerObjectAblDamping::build(plan, &grid);
+        let pml = AdeCfsPmlEngine::build(plan, &grid);
+        let drives = AcousticDriveEvaluator::build(plan, &grid)?;
+        let thermal = ThermalMechanicalBath::build(plan, &grid);
         let lebedev = if plan.layout == FdmMechanicalLayoutIR::Lebedev4Grid {
             if matches!(
                 plan.mode,
@@ -519,15 +524,30 @@ impl FdmCpuElastodynamicsEngine {
                     plan.mode
                 )));
             }
+            if pml.enabled {
+                return Err(EngineError::new(
+                    "Lebedev4Grid does not yet support AdeCfsPml absorbing boundaries",
+                ));
+            }
+            if abl.has_any {
+                return Err(EngineError::new(
+                    "Lebedev4Grid does not yet support SpongeAbl absorbing layers",
+                ));
+            }
+            if thermal.enabled {
+                return Err(EngineError::new(
+                    "Lebedev4Grid does not yet support thermal mechanical Langevin bath",
+                ));
+            }
+            if drives.has_face_forces || drives.has_ghost_tractions {
+                return Err(EngineError::new(
+                    "Lebedev4Grid does not yet support surface-traction acoustic drives",
+                ));
+            }
             Some(Lebedev4Grid::build(plan, &grid)?)
         } else {
             None
         };
-        let vert_ops = VerticalImexOperators::build(&grid);
-        let abl = PerObjectAblDamping::build(plan, &grid);
-        let pml = AdeCfsPmlEngine::build(plan, &grid);
-        let drives = AcousticDriveEvaluator::build(plan, &grid)?;
-        let thermal = ThermalMechanicalBath::build(plan, &grid);
         let dt_cfl_computed = compute_explicit_cfl_s(&grid, plan.cfl_safety);
         let dt_explicit_cfl_s = if plan.dt_explicit_cfl_s > 0.0 && plan.dt_explicit_cfl_s.is_finite()
         {
@@ -538,7 +558,7 @@ impl FdmCpuElastodynamicsEngine {
         let dt_imex_z_cfl_s = if plan.dt_imex_z_cfl_s > 0.0 && plan.dt_imex_z_cfl_s.is_finite() {
             plan.dt_imex_z_cfl_s
         } else {
-            dt_explicit_cfl_s
+            compute_imex_z_cfl_s(&grid, plan.cfl_safety)
         };
 
         Ok(Self {
@@ -591,7 +611,7 @@ impl FdmCpuElastodynamicsEngine {
                 ng,
                 &mut self.scratch.cell_drive_stress,
                 &mut self.scratch.ghost_tractions,
-            );
+            )?;
             let drv = (!self.scratch.cell_drive_stress.is_empty())
                 .then_some(self.scratch.cell_drive_stress.as_slice());
             let ls = state.lebedev.get_or_insert_with(|| Lebedev4State::zeros(leb));
@@ -783,14 +803,14 @@ impl FdmCpuElastodynamicsEngine {
                     ng,
                     &mut drv0,
                     &mut self.scratch.ghost_tractions,
-                );
+                )?;
                 self.drives.eval_stresses_and_tractions(
                     t_sub + dt_sub,
                     nc,
                     ng,
                     &mut drv1,
                     &mut self.scratch.ghost_tractions,
-                );
+                )?;
                 let ls = state.lebedev.get_or_insert_with(|| Lebedev4State::zeros(leb));
                 leb.step_verlet_substep(
                     ls,
@@ -1174,14 +1194,14 @@ impl FdmCpuElastodynamicsEngine {
                         ng,
                         &mut drv0,
                         &mut self.scratch.ghost_tractions,
-                    );
+                    )?;
                     self.drives.eval_stresses_and_tractions(
                         t_sub + dt_sub,
                         nc,
                         ng,
                         &mut drv1,
                         &mut self.scratch.ghost_tractions,
-                    );
+                    )?;
                     let ls = state_corr
                         .lebedev
                         .get_or_insert_with(|| Lebedev4State::zeros(leb));
@@ -1558,7 +1578,7 @@ impl FdmCpuElastodynamicsEngine {
             ng,
             &mut self.scratch.cell_drive_stress,
             &mut self.scratch.ghost_tractions,
-        );
+        )?;
         let cell_drv_opt = (!self.scratch.cell_drive_stress.is_empty())
             .then_some(self.scratch.cell_drive_stress.as_slice());
 
@@ -1730,7 +1750,7 @@ impl FdmCpuElastodynamicsEngine {
             ng,
             &mut self.scratch.cell_drive_stress,
             &mut self.scratch.ghost_tractions,
-        );
+        )?;
         let cell_drv_opt = (!self.scratch.cell_drive_stress.is_empty())
             .then_some(self.scratch.cell_drive_stress.as_slice());
         let dyn_tr_opt = self
@@ -1822,7 +1842,7 @@ impl FdmCpuElastodynamicsEngine {
                 ng,
                 &mut self.scratch.cell_drive_stress,
                 &mut self.scratch.ghost_tractions,
-            );
+            )?;
             let cell_drv_opt = (!self.scratch.cell_drive_stress.is_empty())
                 .then_some(self.scratch.cell_drive_stress.as_slice());
             let ls = state.lebedev.get_or_insert_with(|| Lebedev4State::zeros(leb));
@@ -1902,7 +1922,7 @@ impl FdmCpuElastodynamicsEngine {
             ng,
             &mut self.scratch.cell_drive_stress,
             &mut self.scratch.ghost_tractions,
-        );
+        )?;
         let cell_drv_opt = (!self.scratch.cell_drive_stress.is_empty())
             .then_some(self.scratch.cell_drive_stress.as_slice());
         let dyn_tr_opt = self
@@ -2443,41 +2463,83 @@ where
         }
     };
 
+    let is_quasistatic = engine.mode == FdmMechanicalModeIR::Quasistatic;
+    let solve_qs_stage = |eng: &mut FdmCpuElastodynamicsEngine,
+                          st: &mut StaggeredMechanicalState,
+                          m_flat: &[[f64; 3]],
+                          t_eval: f64,
+                          mma: &mut Vec<[f64; 3]>|
+     -> Result<(), EngineError> {
+        if cfg.freeze_mechanics {
+            return Ok(());
+        }
+        match target {
+            CoupledMechanicsTarget::SingleGrid { ani_mech, mapping } => {
+                map_flat_m_to_single_mech(&eng.grid, *mapping, m_flat, mma);
+                eng.solve_quasistatic(st, Some(mma), Some(*ani_mech), t_eval)?;
+                Ok(())
+            }
+            CoupledMechanicsTarget::Multilayer {
+                mapping,
+                layer_offsets,
+            } => {
+                let layers = split_flat_layers(m_flat, layer_offsets);
+                eng.solve_quasistatic_multilayer(st, mapping, &layers, t_eval)?;
+                Ok(())
+            }
+        }
+    };
+
     // Stage 2 at c2
-    advance_pred(engine, &mut mech_pred, C[0], C[1], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
     lin_comb_m(m, h, &[(&k1, A21)], &mut m_stage);
+    if is_quasistatic {
+        solve_qs_stage(engine, &mut mech_pred, &m_stage, t_s + C[1] * h, &mut m_mech_a)?;
+    } else {
+        advance_pred(engine, &mut mech_pred, C[0], C[1], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
+    }
     let mut k2 = vec![[0.0; 3]; n];
     eval_llg_rhs(engine, &mut mech_pred, &m_stage, t_s + C[1] * h, &mut k2)?;
     rhs_evals += 1;
 
     // Stage 3 at c3
-    advance_pred(engine, &mut mech_pred, C[1], C[2], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
     lin_comb_m(m, h, &[(&k1, A3[0]), (&k2, A3[1])], &mut m_stage);
+    if is_quasistatic {
+        solve_qs_stage(engine, &mut mech_pred, &m_stage, t_s + C[2] * h, &mut m_mech_a)?;
+    } else {
+        advance_pred(engine, &mut mech_pred, C[1], C[2], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
+    }
     let mut k3 = vec![[0.0; 3]; n];
     eval_llg_rhs(engine, &mut mech_pred, &m_stage, t_s + C[2] * h, &mut k3)?;
     rhs_evals += 1;
 
     // Stage 4 at c4
-    advance_pred(engine, &mut mech_pred, C[2], C[3], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
     lin_comb_m(m, h, &[(&k1, A4[0]), (&k2, A4[1]), (&k3, A4[2])], &mut m_stage);
+    if is_quasistatic {
+        solve_qs_stage(engine, &mut mech_pred, &m_stage, t_s + C[3] * h, &mut m_mech_a)?;
+    } else {
+        advance_pred(engine, &mut mech_pred, C[2], C[3], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
+    }
     let mut k4 = vec![[0.0; 3]; n];
     eval_llg_rhs(engine, &mut mech_pred, &m_stage, t_s + C[3] * h, &mut k4)?;
     rhs_evals += 1;
 
     // Stage 5 at c5
-    advance_pred(engine, &mut mech_pred, C[3], C[4], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
     lin_comb_m(
         m,
         h,
         &[(&k1, A5[0]), (&k2, A5[1]), (&k3, A5[2]), (&k4, A5[3])],
         &mut m_stage,
     );
+    if is_quasistatic {
+        solve_qs_stage(engine, &mut mech_pred, &m_stage, t_s + C[4] * h, &mut m_mech_a)?;
+    } else {
+        advance_pred(engine, &mut mech_pred, C[3], C[4], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
+    }
     let mut k5 = vec![[0.0; 3]; n];
     eval_llg_rhs(engine, &mut mech_pred, &m_stage, t_s + C[4] * h, &mut k5)?;
     rhs_evals += 1;
 
     // Stage 6 at c6 = 1
-    advance_pred(engine, &mut mech_pred, C[4], C[5], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
     let mut m6 = vec![[0.0; 3]; n];
     lin_comb_m(
         m,
@@ -2491,6 +2553,11 @@ where
         ],
         &mut m6,
     );
+    if is_quasistatic {
+        solve_qs_stage(engine, &mut mech_pred, &m6, t_s + C[5] * h, &mut m_mech_a)?;
+    } else {
+        advance_pred(engine, &mut mech_pred, C[4], C[5], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
+    }
     let mut k6 = vec![[0.0; 3]; n];
     eval_llg_rhs(engine, &mut mech_pred, &m6, t_s + C[5] * h, &mut k6)?;
     rhs_evals += 1;
@@ -2514,9 +2581,14 @@ where
         normalize_active_m(&mut m_next, active_mask);
     }
 
-    // Mandatory Cubic Hermite Corrector BEFORE FSAL Stage K_7 (`03:679-685`)!
+    // Mandatory Cubic Hermite Corrector (elastodynamics) OR exact equilibrium at m_next (Quasistatic)
+    // BEFORE FSAL Stage K_7 (`03:679-685`)!
     let mut mech_corr = mech_pre.clone();
     let eta_u = if cfg.freeze_mechanics || engine.mode == FdmMechanicalModeIR::PrescribedStrain {
+        0.0
+    } else if is_quasistatic {
+        mech_corr = mech_pred.clone();
+        solve_qs_stage(engine, &mut mech_corr, &m_next, t_s + h, &mut m_mech_a)?;
         0.0
     } else {
         let h_dm0: Vec<[f64; 3]> = k1.iter().map(|v| [h * v[0], h * v[1], h * v[2]]).collect();
@@ -2716,33 +2788,72 @@ where
         }
     };
 
+    let is_quasistatic = engine.mode == FdmMechanicalModeIR::Quasistatic;
+    let solve_qs_stage = |eng: &mut FdmCpuElastodynamicsEngine,
+                          st: &mut StaggeredMechanicalState,
+                          m_flat: &[[f64; 3]],
+                          t_eval: f64,
+                          mma: &mut Vec<[f64; 3]>|
+     -> Result<(), EngineError> {
+        if cfg.freeze_mechanics {
+            return Ok(());
+        }
+        match target {
+            CoupledMechanicsTarget::SingleGrid { ani_mech, mapping } => {
+                map_flat_m_to_single_mech(&eng.grid, *mapping, m_flat, mma);
+                eng.solve_quasistatic(st, Some(mma), Some(*ani_mech), t_eval)?;
+                Ok(())
+            }
+            CoupledMechanicsTarget::Multilayer {
+                mapping,
+                layer_offsets,
+            } => {
+                let layers = split_flat_layers(m_flat, layer_offsets);
+                eng.solve_quasistatic_multilayer(st, mapping, &layers, t_eval)?;
+                Ok(())
+            }
+        }
+    };
+
     // Stage 2 at c2 = 1/2
-    advance_pred(engine, &mut mech_pred, C[0], C[1], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
     lin_comb_m(m, h, &[(&k1, 0.5)], &mut m_stage);
+    if is_quasistatic {
+        solve_qs_stage(engine, &mut mech_pred, &m_stage, t_s + C[1] * h, &mut m_mech_a)?;
+    } else {
+        advance_pred(engine, &mut mech_pred, C[0], C[1], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
+    }
     let mut k2 = vec![[0.0; 3]; n];
     eval_llg_rhs(engine, &mut mech_pred, &m_stage, t_s + C[1] * h, &mut k2)?;
     rhs_evals += 1;
 
     // Stage 3 at c3 = 3/4
-    advance_pred(engine, &mut mech_pred, C[1], C[2], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
     lin_comb_m(m, h, &[(&k2, 0.75)], &mut m_stage);
+    if is_quasistatic {
+        solve_qs_stage(engine, &mut mech_pred, &m_stage, t_s + C[2] * h, &mut m_mech_a)?;
+    } else {
+        advance_pred(engine, &mut mech_pred, C[1], C[2], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
+    }
     let mut k3 = vec![[0.0; 3]; n];
     eval_llg_rhs(engine, &mut mech_pred, &m_stage, t_s + C[2] * h, &mut k3)?;
     rhs_evals += 1;
 
-    // Advance predictor mechanics to c4 = 1.0 and assemble 3rd-order candidate m_next
-    advance_pred(engine, &mut mech_pred, C[2], C[3], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
+    // Assemble 3rd-order candidate m_next
     let mut m_next = vec![[0.0; 3]; n];
     lin_comb_m(m, h, &[(&k1, B[0]), (&k2, B[1]), (&k3, B[2])], &mut m_next);
     if cfg.renormalize_final_m {
         normalize_active_m(&mut m_next, active_mask);
     }
 
-    // Cubic Hermite corrector using (m, h*k1) -> (m_next, h*k3_end) before FSAL k4
+    // Cubic Hermite corrector (elastodynamics) OR exact equilibrium at m_next (Quasistatic) before FSAL k4
     let mut mech_corr = mech_pre.clone();
     let eta_u = if cfg.freeze_mechanics || engine.mode == FdmMechanicalModeIR::PrescribedStrain {
         0.0
+    } else if is_quasistatic {
+        mech_corr = mech_pred.clone();
+        solve_qs_stage(engine, &mut mech_corr, &m_next, t_s + h, &mut m_mech_a)?;
+        0.0
     } else {
+        advance_pred(engine, &mut mech_pred, C[2], C[3], &mut m_a, &mut m_b, &mut m_mech_a, &mut m_mech_b)?;
         let mut k_end_pred = vec![[0.0; 3]; n];
         eval_llg_rhs(engine, &mut mech_pred, &m_next, t_s + h, &mut k_end_pred)?;
         rhs_evals += 1;

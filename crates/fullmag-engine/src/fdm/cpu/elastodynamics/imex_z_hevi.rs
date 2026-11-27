@@ -816,7 +816,7 @@ fn refresh_and_commit_imex_ghost_history(
         ng,
         &mut scratch.cell_drive_stress,
         &mut scratch.ghost_tractions,
-    );
+    )?;
     let cell_drv_opt = (!scratch.cell_drive_stress.is_empty())
         .then_some(scratch.cell_drive_stress.as_slice());
     let dyn_tr_opt = drives.has_ghost_tractions.then_some(&scratch.ghost_tractions);
