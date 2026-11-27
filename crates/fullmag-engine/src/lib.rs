@@ -41,6 +41,10 @@ pub use fdm::{
     ExchangeOperator, ExchangeOperatorInputs, ExchangePairMode, ExchangePairRule,
 };
 pub use fdm::{
+    FdmCpuElastodynamicsEngine, MechanicalEnergySummary, MultilayerMagneticMapping,
+    ReconstructedCellMechanics, SingleGridMagneticMapping, StaggeredMechanicalState,
+};
+pub use fdm::{
     compute_newell_kernel_spectra, compute_newell_kernel_spectra_thin_film_2d,
     compute_periodic_newell_kernel_spectra, run_reference_exchange_demo, Abm3CheckpointHistoryV1,
     Abm3StepTelemetry, AbmHistory, AbmHistorySoA, AdaptiveAttemptDecision, AdaptiveAttemptReason,

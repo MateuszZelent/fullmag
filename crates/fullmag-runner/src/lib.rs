@@ -2804,6 +2804,56 @@ pub fn validate_execution_plan_mechanics_support(
     }
 }
 
+/// Device- and workflow-aware P0.1 mechanics execution guard.
+///
+/// Lifts the Task 5 fail-closed gate STRICTLY ONLY for non-hysteresis FDM CPU
+/// double-precision single-grid (`FdmPlanIR`) and multilayer (`FdmMultilayerPlanIR`)
+/// plans executed by `FdmCpuElastodynamicsEngine`. All FDM GPU, FEM CPU/GPU,
+/// coupled spectral (`Eigenmodes`/`FrequencyResponse`), hysteresis, and
+/// interactive streaming paths remain strictly fail-closed.
+pub fn validate_execution_plan_mechanics_support_for_device(
+    problem: &ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> Result<(), RunError> {
+    let requested_device =
+        crate::solver_runtime::selection::requested_registry_device_for_fdm(problem);
+    let cpu_allowed = matches!(requested_device.as_str(), "cpu" | "auto");
+    let is_hysteresis = matches!(problem.study, fullmag_ir::StudyIR::Hysteresis { .. });
+    match &plan.backend_plan {
+        BackendPlanIR::Fdm(fdm) => {
+            if fdm
+                .elastodynamics
+                .as_ref()
+                .is_some_and(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
+            {
+                if !cpu_allowed
+                    || is_hysteresis
+                    || fdm.precision != fullmag_ir::ExecutionPrecision::Double
+                {
+                    return Err(fdm_bidirectional_mechanics_pending_error());
+                }
+            }
+            Ok(())
+        }
+        BackendPlanIR::FdmMultilayer(ml) => {
+            if ml
+                .elastodynamics
+                .as_ref()
+                .is_some_and(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
+            {
+                if !cpu_allowed
+                    || is_hysteresis
+                    || ml.precision != fullmag_ir::ExecutionPrecision::Double
+                {
+                    return Err(fdm_bidirectional_mechanics_pending_error());
+                }
+            }
+            Ok(())
+        }
+        _ => validate_execution_plan_mechanics_support(plan),
+    }
+}
+
 pub(crate) fn require_resolved_runtime_sampling(
     problem: &ProblemIR,
     plan: &fullmag_ir::ExecutionPlanIR,
@@ -3796,7 +3846,6 @@ fn require_magnetic_execution_plan(plan: &fullmag_ir::ExecutionPlanIR) -> Result
     ) {
         return Err(antenna_plan_requires_dedicated_inspection());
     }
-    validate_execution_plan_mechanics_support(plan)?;
     Ok(())
 }
 
@@ -3817,6 +3866,7 @@ fn run_planned_problem_with_artifact_context(
         return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
+    validate_execution_plan_mechanics_support_for_device(problem, plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
     let execution_problem = bind_fem_execution_stage_identity(problem, plan)?;
     let problem = execution_problem.as_ref();
@@ -4016,7 +4066,7 @@ pub fn run_planned_problem_with_hysteresis_stage_id(
     output_dir: &Path,
     hysteresis_stage_id: Option<&str>,
 ) -> Result<RunResult, RunError> {
-    validate_execution_plan_mechanics_support(plan)?;
+    validate_execution_plan_mechanics_support_for_device(problem, plan)?;
     require_resolved_runtime_sampling(problem, plan)?;
     require_physics_graph_runtime_provenance(problem, plan)?;
     if let fullmag_ir::StudyIR::Hysteresis { .. } = &problem.study {
@@ -4421,6 +4471,7 @@ fn run_planned_problem_with_callback_artifact_context(
         return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
+    validate_execution_plan_mechanics_support_for_device(problem, plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
     let execution_problem = bind_fem_execution_stage_identity(problem, plan)?;
     let problem = execution_problem.as_ref();
@@ -5101,6 +5152,7 @@ fn run_planned_problem_with_live_preview_artifact_context(
         return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
+    validate_execution_plan_mechanics_support_for_device(problem, plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
     let execution_problem = bind_fem_execution_stage_identity(problem, plan)?;
     let problem = execution_problem.as_ref();

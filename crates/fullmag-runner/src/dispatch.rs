@@ -1517,8 +1517,8 @@ pub(crate) fn resolve_with_registry_for_plan(
     explicit_selection: bool,
     preview_enabled: bool,
 ) -> Result<DispatchEngineResolution, RunError> {
-    crate::validate_execution_plan_mechanics_support(plan)?;
-    match registry {
+    crate::validate_execution_plan_mechanics_support_for_device(problem, plan)?;
+    let resolved = match registry {
         Some(registry) => match &plan.backend_plan {
             BackendPlanIR::AntennaFieldOnly(_)
             | BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
@@ -1670,7 +1670,11 @@ pub(crate) fn resolve_with_registry_for_plan(
                 resolve_antenna_inspection_runtime(inspection, None)
             }
         },
+    }?;
+    if !matches!(resolved.engine, DispatchEngine::Fdm(FdmEngine::CpuReference)) {
+        crate::validate_execution_plan_mechanics_support(plan)?;
     }
+    Ok(resolved)
 }
 
 pub(crate) fn resolve_fem_engine_for_plan_with_trail(

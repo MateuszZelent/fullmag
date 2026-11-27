@@ -214,6 +214,12 @@ pub(crate) enum Command {
         #[arg(long, default_value = "run_output")]
         output_dir: PathBuf,
     },
+    /// Execute a kernel-level verification probe on the reference Rust FDM CPU elastodynamics engine.
+    #[command(name = "fdm-cpu-mechanics-probe", hide = true)]
+    FdmCpuMechanicsProbe {
+        #[arg(long)]
+        case: String,
+    },
     /// Resume an exact FDM CPU checkpoint, including Frozen Spins state.
     ResumeJson {
         /// Canonical ProblemIR JSON used to recreate and validate the plan.

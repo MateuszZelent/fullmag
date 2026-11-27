@@ -26,7 +26,7 @@ FSAL-preserving `Velocity-Verlet` + Hermite multirate integrator, and a vertical
 
 | Solver | Device | Status | Scope and evidence summary |
 |---|---|---|---|
-| FDM | CPU | `documented` | Mode 1 `prescribed_strain` (AoS + SoA hot path) implemented in `crates/fullmag-engine`; Virieux staggered Modes 2–3, `IMEX-z HEVI`, and Sub-Box embedding planned in PR-4. |
+| FDM | CPU | `implemented` | Mode 1 `prescribed_strain` (AoS + SoA) plus reference Rust Modes 2–3 staggered Virieux, `PlaneStress2D`, viscoelastic `BDF2` Schur closure, Melcher $\mathcal{O}(\omega^2)$, `Verlet`/Hermite multirate, viscous `IMEX-z HEVI` (`PC2`), `ImplicitHht`, multi-component RBM quasistatic PCG, `ADE-CFS-PML`, IDT/Thomsen/ABL, FDT Langevin, and `VolumeWeightedTransfer` multilayer coupling implemented in `crates/fullmag-engine/src/fdm/cpu/elastodynamics/`. |
 | FDM | GPU | `planned` | CUDA 3.5D ping-pong Virieux kernels, `IMEX-z` scalar Thomas solves, and `cuDSS`/GMG quasistatic solvers planned in PR-4; GPU runtime parity not yet qualified. |
 | FEM | CPU | `not-applicable` | FEM small-strain magnetoelasticity is owned by `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`. |
 | FEM | GPU | `not-applicable` | FEM small-strain magnetoelasticity is owned by `docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md`. |
@@ -330,11 +330,14 @@ with per-cell stabilizer $\theta_c$, Kelvin–Mandel CFL bounds (`cfl_safety`, `
 (fdm-mel-implementation-mapping)=
 ## 9. Implementation mapping
 
-Existing Mode 1 CPU AoS and SoA prescribed-strain kernels reside in
+Mode 1 CPU AoS and SoA prescribed-strain kernels reside in
 `crates/fullmag-engine/src/magnetoelastic.rs` and `crates/fullmag-engine/src/fdm/cpu/fields/magnetoelastic.rs`.
-Staggered Virieux, interface stabilization $\theta_c$, viscoelastic `BDF2` Schur closure, and
-`IMEX-z HEVI` (`PC2`) are specified through `DOC-ANCHOR` entries in `docs/specs/*.md` (`planned_contract`)
-for PR-4 implementation.
+The complete reference Rust FDM CPU bidirectional elastodynamics engine resides in
+`crates/fullmag-engine/src/fdm/cpu/elastodynamics/` (`staggered_grid.rs`, `boundary_closure.rs`,
+`verlet_multirate.rs`, `imex_z_hevi.rs`, `implicit_hht.rs`, `quasistatic.rs`,
+`absorbers_and_drives.rs`, `mod.rs`) and is wired into single-grid and multilayer CPU runners via
+`crates/fullmag-runner/src/fdm/cpu/{elastodynamics_driver.rs,reference.rs,multilayer_reference.rs}`.
+FDM GPU CUDA 3.5D ping-pong kernels remain planned for Task 8.
 
 ---
 
@@ -389,6 +392,11 @@ for PR-4 implementation.
 |---|---|---|---|
 | `crates/fullmag-engine/src/magnetoelastic.rs` | `h_mel_single_with_ms` | Mode 1 prescribed-strain single-cell effective field evaluator (FDM CPU). | `implemented` |
 | `crates/fullmag-engine/src/fdm/cpu/fields/magnetoelastic.rs` | `magnetoelastic_field_add_into_soa` | Mode 1 FDM CPU SoA hot-path field accumulator. | `implemented` |
-| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-fdm-virieux-imex-plan` | Planned v2 FDM staggered Virieux, $\theta_c$ stabilizer, Kelvin–Mandel CFL, Hermite multirate, and `IMEX-z HEVI` (`PC2`) contract. | `planned_contract` |
-| `docs/specs/mechanical-bc-policy-v0.md` | `DOC-ANCHOR:mel-bc-free-surface-and-interface` | Planned v2 FDM viscoelastic `BDF2` Schur ghost closure on 6 faces and 12 corner edges. | `planned_contract` |
-| `docs/specs/mechanical-bc-policy-v0.md` | `DOC-ANCHOR:mel-bc-periodic-absorbing-pml` | Planned v2 FDM periodic, impedance, and `ADE-CFS-PML` boundary contract. | `planned_contract` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs` | `StaggeredVirieuxGrid` | Staggered 3D Virieux grid, localized interface $\theta_c$ stabilizer, `PlaneStress2D` 3-equation Schur condensation, and exact Theorem 1.1 Melcher $\mathcal{O}(\omega^2)$ adjoint operators (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/boundary_closure.rs` | `solve_boundary_ghost_closure` | Variational Schur ghost-cell elimination on 6 faces and 12 corner edges with L-stable viscoelastic `BDF2`/`BDF1` closure and Variant A $\to$ Variant B fallback (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/verlet_multirate.rs` | `step_verlet_substep` | Symplectic Velocity-Verlet substep, Kelvin–Mandel explicit CFL bound, and FSAL-preserving Hermite multirate coupling (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/imex_z_hevi.rs` | `step_imex_z_hevi` | Viscous `IMEX-z HEVI` ($\beta_z = 1/2$, `PC2`) integrator with adaptive $\alpha_z / \alpha_{\text{KV},z}$ and scalar per-column Thomas solves (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/implicit_hht.rs` | `step_implicit_hht` | Unconditionally stable 3D Implicit `HHT-α` elastodynamics integrator via matrix-free Jacobi-PCG (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/quasistatic.rs` | `solve_quasistatic_equilibrium` | Multi-component quasistatic PCG solver with per-component RBM nullspace projection, 3-2-1 pinning, and Fredholm compatibility check (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs` | `AdeCfsPmlEngine` | Displacement-form `ADE-CFS-PML`, per-object `SpongeAbl`, IDT/Thomsen/Harmonic acoustic drives, and FDT Langevin thermal bath (FDM CPU). | `implemented` |
+| `crates/fullmag-engine/src/fdm/cpu/elastodynamics/mod.rs` | `FdmCpuElastodynamicsEngine` | Reference Rust FDM CPU elastodynamics engine facade supporting single-grid and `VolumeWeightedTransfer` multilayer execution. | `implemented` |

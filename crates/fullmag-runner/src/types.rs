@@ -710,7 +710,15 @@ pub struct StepStats {
     pub e_dmi: f64,
     #[serde(default, alias = "E_rotated_dmi")]
     pub e_rotated_dmi: f64,
+    #[serde(default, alias = "E_mel")]
+    pub e_mel: f64,
+    #[serde(default, alias = "E_el")]
+    pub e_el: f64,
+    #[serde(default, alias = "E_kin_el")]
+    pub e_kin_el: f64,
     pub e_total: f64,
+    #[serde(default)]
+    pub elastic_residual_norm: f64,
     pub max_dm_dt: f64,
     /// Maximum total dynamic RHS norm in 1/s.
     ///
@@ -1123,7 +1131,11 @@ impl Default for StepStats {
             e_ani: 0.0,
             e_dmi: 0.0,
             e_rotated_dmi: 0.0,
+            e_mel: 0.0,
+            e_el: 0.0,
+            e_kin_el: 0.0,
             e_total: 0.0,
+            elastic_residual_norm: 0.0,
             max_dm_dt: 0.0,
             max_rhs_norm_per_s: 0.0,
             max_rhs_all_norm_per_s: 0.0,
@@ -1942,11 +1954,11 @@ impl StepStats {
             e_ani: self.e_ani,
             e_dmi: self.e_dmi,
             e_rotated_dmi: self.e_rotated_dmi,
-            e_mel: 0.0,
-            e_el: 0.0,
-            e_kin_el: 0.0,
+            e_mel: self.e_mel,
+            e_el: self.e_el,
+            e_kin_el: self.e_kin_el,
             e_total: self.e_total,
-            elastic_residual_norm: 0.0,
+            elastic_residual_norm: self.elastic_residual_norm,
             max_dm_dt: self.max_dm_dt,
             max_h_eff: self.max_h_eff,
             max_h_demag: self.max_h_demag,
@@ -5078,6 +5090,10 @@ pub(crate) struct FieldSnapshot {
 
 impl FieldSnapshot {
     pub(crate) fn flatten_vec3(values: Vec<[f64; 3]>) -> Vec<f64> {
+        values.into_iter().flatten().collect()
+    }
+
+    pub(crate) fn flatten_vec6(values: Vec<[f64; 6]>) -> Vec<f64> {
         values.into_iter().flatten().collect()
     }
 

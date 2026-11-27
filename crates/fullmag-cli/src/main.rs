@@ -516,6 +516,11 @@ fn main() -> Result<()> {
                 serde_json::to_string_pretty(&direct_run_summary(&result, &output_dir))?
             );
         }
+        Command::FdmCpuMechanicsProbe { case } => {
+            let payload = fullmag_engine::fdm::cpu::elastodynamics::probes::run_probe(&case)
+                .map_err(|e| anyhow!("{}", e))?;
+            println!("{payload}");
+        }
         Command::RunScriptAccepted { script, project, execution_profile, resources, idempotency_key, api_url, submit_only, prepare_only } => {
             let result=accepted_script_run::submit_script(&script,&project,&execution_profile,&resources,&idempotency_key,api_url.as_deref(),submit_only,prepare_only)?;
             println!("{}",serde_json::to_string_pretty(&result)?);
@@ -1070,6 +1075,10 @@ fn direct_run_summary(
         "total_steps": result.steps.len(),
         "final_energy": result.steps.last().map(|step| step.e_ex),
         "final_total_energy": result.steps.last().map(|step| step.e_total),
+        "final_e_mel": result.steps.last().map(|step| step.e_mel),
+        "final_e_el": result.steps.last().map(|step| step.e_el),
+        "final_e_kin_el": result.steps.last().map(|step| step.e_kin_el),
+        "final_elastic_residual_norm": result.steps.last().map(|step| step.elastic_residual_norm),
         "backend_create_wall_time_ns": result
             .steps
             .iter()
@@ -1135,6 +1144,7 @@ fn is_script_mode(raw_args: &[OsString]) -> bool {
         "run-script-accepted",
         "submit-run-json",
         "run-problem-json-direct",
+        "fdm-cpu-mechanics-probe",
         "resume-json",
         "resolve-runtime-invocation",
         "__eigen-k-worker",

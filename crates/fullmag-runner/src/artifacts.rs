@@ -5813,7 +5813,11 @@ pub(crate) fn write_field_snapshot_artifact(
     let observable_dir = fields_dir.join(&snapshot.name);
     fs::create_dir_all(&observable_dir)?;
 
-    let Some(layers) = multilayer_field_layers(&context.layout)? else {
+    let Some(layers) = (if snapshot.scope == "mech_grid" {
+        None
+    } else {
+        multilayer_field_layers(&context.layout)?
+    }) else {
         let snapshot_path = observable_dir.join(format!("step_{:06}.json", snapshot.step));
         return write_canonical_field_snapshot_file(&snapshot_path, context, provenance, snapshot);
     };

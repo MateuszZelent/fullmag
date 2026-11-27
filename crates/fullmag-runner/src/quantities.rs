@@ -146,7 +146,18 @@ fn fdm_plan_enables_quantity(plan: &FdmPlanIR, id: QuantityId) -> bool {
         QuantityId::HDmi => plan.interfacial_dmi.is_some(),
         QuantityId::HDmiRotated => plan.rotated_interfacial_dmi.is_some(),
         QuantityId::HDmiBulk => plan.bulk_dmi.is_some(),
-        QuantityId::HMel => plan.mel_b1.is_some() || plan.mel_b2.is_some(),
+        QuantityId::HMel => {
+            plan.mel_b1.is_some() || plan.mel_b2.is_some() || plan.elastodynamics.is_some()
+        }
+        QuantityId::U
+        | QuantityId::UDot
+        | QuantityId::Eps
+        | QuantityId::Sigma
+        | QuantityId::EdenEl
+        | QuantityId::EdenMel
+        | QuantityId::EdenKinEl
+        | QuantityId::OmegaRot
+        | QuantityId::SigmaRot => plan.elastodynamics.is_some(),
         QuantityId::HTherm => plan
             .temperature
             .is_some_and(|temperature| temperature > 0.0),
@@ -172,10 +183,7 @@ fn fdm_plan_enables_quantity(plan: &FdmPlanIR, id: QuantityId) -> bool {
             !plan.antenna_zeeman_masks.is_empty() || !plan.solved_antenna_drive_bases.is_empty()
         }
         QuantityId::VElectric | QuantityId::JCharge => !plan.fdm_gpu_charge_transports.is_empty(),
-        QuantityId::U
-        | QuantityId::DemagPhi
-        | QuantityId::Eps
-        | QuantityId::Sigma
+        QuantityId::DemagPhi
         | QuantityId::EEx
         | QuantityId::EDemag
         | QuantityId::EExt
@@ -198,13 +206,7 @@ fn fdm_plan_enables_quantity(plan: &FdmPlanIR, id: QuantityId) -> bool {
         | QuantityId::SpinCurrentTensor
         | QuantityId::TorqueStt
         | QuantityId::TorqueSot
-        | QuantityId::UDot
         | QuantityId::EMel
-        | QuantityId::EdenEl
-        | QuantityId::EdenMel
-        | QuantityId::EdenKinEl
-        | QuantityId::OmegaRot
-        | QuantityId::SigmaRot
         | QuantityId::ModeHybridizationIndex => false,
     }
 }
@@ -243,18 +245,24 @@ fn fdm_multilayer_quantity_is_active(plan: &FdmMultilayerPlanIR, id: QuantityId)
         // magnetoelastic, transport, or electric-field terms.  They must stay
         // unavailable rather than being inferred from another plan family.
         QuantityId::FrozenSpins => plan.frozen_spins.is_some(),
+        QuantityId::HMel
+        | QuantityId::U
+        | QuantityId::UDot
+        | QuantityId::Eps
+        | QuantityId::Sigma
+        | QuantityId::EdenEl
+        | QuantityId::EdenMel
+        | QuantityId::EdenKinEl
+        | QuantityId::OmegaRot
+        | QuantityId::SigmaRot => plan.elastodynamics.is_some(),
         QuantityId::HDrive
         | QuantityId::HOe
         | QuantityId::HAnt
-        | QuantityId::HMel
         | QuantityId::HTherm
         | QuantityId::EdenDrive
         | QuantityId::VElectric
         | QuantityId::JCharge
-        | QuantityId::U
         | QuantityId::DemagPhi
-        | QuantityId::Eps
-        | QuantityId::Sigma
         | QuantityId::EEx
         | QuantityId::EDemag
         | QuantityId::EExt
@@ -277,13 +285,7 @@ fn fdm_multilayer_quantity_is_active(plan: &FdmMultilayerPlanIR, id: QuantityId)
         | QuantityId::SpinCurrentTensor
         | QuantityId::TorqueStt
         | QuantityId::TorqueSot
-        | QuantityId::UDot
         | QuantityId::EMel
-        | QuantityId::EdenEl
-        | QuantityId::EdenMel
-        | QuantityId::EdenKinEl
-        | QuantityId::OmegaRot
-        | QuantityId::SigmaRot
         | QuantityId::ModeHybridizationIndex => false,
     }
 }

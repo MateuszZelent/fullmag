@@ -6,14 +6,14 @@
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "documented",
-      "reason": "Mode 1 prescribed_strain AoS/SoA implemented; staggered Virieux, Schur BDF2 closure, and IMEX-z HEVI planned in PR-4."
+      "status": "implemented",
+      "reason": "Reference Rust FDM CPU engine implemented in crates/fullmag-engine/src/fdm/cpu/elastodynamics/ (staggered Virieux, localized interface theta_c, PlaneStress2D 3-eq Schur condensation, viscoelastic BDF2 Schur ghost closure, Melcher O(omega^2), Verlet/Hermite multirate, viscous IMEX-z HEVI PC2, ImplicitHht, multi-component RBM quasistatic PCG, ADE-CFS-PML, IDT/Thomsen/ABL, FDT Langevin, and VolumeWeightedTransfer multilayer coupling)."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "planned",
-      "reason": "CUDA 3.5D Virieux ping-pong and IMEX-z Thomas kernels planned in PR-4; GPU runtime parity not yet qualified."
+      "reason": "CUDA 3.5D Virieux ping-pong and IMEX-z Thomas kernels planned in Task 8; GPU runtime parity not yet qualified."
     },
     {
       "solver": "FEM",
@@ -32,12 +32,24 @@
     {
       "id": "eq-fdm-virieux-adjoint",
       "symbols": ["u_f", "v_f", "m_c", "H_mel_c", "U_elim", "theta_c", "V_c"],
-      "sources": ["source-fdm-hmel", "source-fdm-soa", "source-ir-fdm-plan", "source-bc-fdm-schur"]
+      "sources": [
+        "source-fdm-hmel",
+        "source-fdm-soa",
+        "source-fdm-virieux-grid",
+        "source-fdm-bdf2-schur",
+        "source-fdm-quasistatic-rbm",
+        "source-fdm-cpu-engine"
+      ]
     },
     {
       "id": "eq-fdm-imex-z-hevi",
       "symbols": ["C_KM", "eta_KM", "alpha_z", "alpha_kv_z", "T_z", "dt_imex_hyp", "c_safety"],
-      "sources": ["source-ir-fdm-plan", "source-bc-fdm-pml"]
+      "sources": [
+        "source-fdm-imex-z-hevi",
+        "source-fdm-verlet-hermite",
+        "source-fdm-implicit-hht",
+        "source-fdm-pml-drives-fdt"
+      ]
     }
   ],
   "symbols": [
@@ -70,25 +82,52 @@
       "responsibility": "Mode 1 FDM CPU SoA hot-path field accumulator."
     },
     {
-      "id": "source-ir-fdm-plan",
-      "path": "docs/specs/problem-ir-magnetoelastic-v1.md",
-      "symbol": "DOC-ANCHOR:mel-ir-fdm-virieux-imex-plan",
-      "responsibility": "Planned v2 FDM Virieux, stabilizer, Kelvin-Mandel CFL, Hermite multirate, and IMEX-z HEVI contract.",
-      "evidence_status": "planned_contract"
+      "id": "source-fdm-virieux-grid",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/staggered_grid.rs",
+      "symbol": "StaggeredVirieuxGrid",
+      "responsibility": "Staggered 3D Virieux grid, localized interface theta_c stabilizer, PlaneStress2D 3-equation anisotropic Schur condensation, and exact Theorem 1.1 Melcher O(omega^2) adjoint operators (FDM CPU)."
     },
     {
-      "id": "source-bc-fdm-schur",
-      "path": "docs/specs/mechanical-bc-policy-v0.md",
-      "symbol": "DOC-ANCHOR:mel-bc-free-surface-and-interface",
-      "responsibility": "Planned v2 FDM viscoelastic BDF2 Schur ghost closure on 6 faces and 12 corner edges.",
-      "evidence_status": "planned_contract"
+      "id": "source-fdm-bdf2-schur",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/boundary_closure.rs",
+      "symbol": "solve_boundary_ghost_closure",
+      "responsibility": "Variational Schur ghost-cell elimination on 6 faces and 12 corner edges with L-stable viscoelastic BDF2/BDF1 closure and Variant A -> Variant B fallback (FDM CPU)."
     },
     {
-      "id": "source-bc-fdm-pml",
-      "path": "docs/specs/mechanical-bc-policy-v0.md",
-      "symbol": "DOC-ANCHOR:mel-bc-periodic-absorbing-pml",
-      "responsibility": "Planned v2 FDM periodic, impedance, and ADE-CFS-PML boundary contract.",
-      "evidence_status": "planned_contract"
+      "id": "source-fdm-verlet-hermite",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/verlet_multirate.rs",
+      "symbol": "step_verlet_substep",
+      "responsibility": "Symplectic Velocity-Verlet substep, Kelvin-Mandel explicit CFL bound, and FSAL-preserving Hermite multirate coupling (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-imex-z-hevi",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/imex_z_hevi.rs",
+      "symbol": "step_imex_z_hevi",
+      "responsibility": "Viscous IMEX-z HEVI (beta_z = 1/2, PC2) integrator with adaptive alpha_z / alpha_kv_z and scalar per-column Thomas solves (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-implicit-hht",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/implicit_hht.rs",
+      "symbol": "step_implicit_hht",
+      "responsibility": "Unconditionally stable 3D Implicit HHT-alpha elastodynamics integrator solved via matrix-free Jacobi-PCG (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-quasistatic-rbm",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/quasistatic.rs",
+      "symbol": "solve_quasistatic_equilibrium",
+      "responsibility": "Multi-component quasistatic PCG solver with exact per-component RBM nullspace projection, 3-2-1 pinning, and Fredholm compatibility check (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-pml-drives-fdt",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/absorbers_and_drives.rs",
+      "symbol": "AdeCfsPmlEngine",
+      "responsibility": "Displacement-form ADE-CFS-PML, per-object SpongeAbl, IDT/Thomsen/Harmonic acoustic drives, and FDT Langevin thermal bath (FDM CPU)."
+    },
+    {
+      "id": "source-fdm-cpu-engine",
+      "path": "crates/fullmag-engine/src/fdm/cpu/elastodynamics/mod.rs",
+      "symbol": "FdmCpuElastodynamicsEngine",
+      "responsibility": "Reference Rust FDM CPU elastodynamics engine facade supporting single-grid and VolumeWeightedTransfer multilayer execution."
     }
   ],
   "public_api": {

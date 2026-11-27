@@ -376,8 +376,10 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
 
         for rel_path, expected_call in (
             ("crates/fullmag-runner/src/dispatch.rs", "validate_execution_plan_mechanics_support("),
-            ("crates/fullmag-runner/src/fdm/cpu/reference.rs", "validate_fdm_plan_mechanics_execution_support("),
-            ("crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs", "validate_fdm_multilayer_plan_mechanics_execution_support("),
+            ("crates/fullmag-runner/src/fdm/cpu/reference.rs", "execute_coupled_single_grid_fdm_cpu("),
+            ("crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs", "FdmCpuElastodynamicsEngine::new("),
+            ("crates/fullmag-runner/src/solvers/fdm/execute.rs", "validate_fdm_plan_mechanics_execution_support("),
+            ("crates/fullmag-runner/src/solvers/fdm/execute.rs", "validate_fdm_multilayer_plan_mechanics_execution_support("),
             ("crates/fullmag-runner/src/fdm/gpu/cuda/native.rs", "validate_fdm_plan_mechanics_execution_support("),
             ("crates/fullmag-runner/src/fdm/gpu/cuda/multilayer.rs", "validate_fdm_multilayer_plan_mechanics_execution_support("),
             ("crates/fullmag-runner/src/native_fem.rs", "validate_fem_plan_mechanics_execution_support("),
@@ -390,8 +392,14 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
     def test_l_fix_round3_runner_bypasses_and_magnetic_abl_target_reflection_rejection(self) -> None:
         # 1. Remaining P0.1/P0.2 runner bypasses guarded across interactive, hysteresis, fem_reference, fem/relax, dispatch, eigen
         runner_lib = read_text("crates/fullmag-runner/src/lib.rs")
+        # Non-interactive entry allows FDM CPU double-precision via device-aware guard while rejecting hysteresis/GPU/FEM
+        hyst_entry_slice = runner_lib.split("pub fn run_planned_problem_with_hysteresis_stage_id(")[1][:800]
+        self.assertIn(
+            "validate_execution_plan_mechanics_support_for_device(",
+            hyst_entry_slice,
+            "run_planned_problem_with_hysteresis_stage_id missing device-aware mechanics support guard",
+        )
         for fn_name in (
-            "pub fn run_planned_problem_with_hysteresis_stage_id(",
             "pub fn run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root(",
             "pub fn run_problem_with_interactive_fdm_runtime_live_preview_interruptible(",
             "pub fn run_problem_with_interactive_fem_runtime_live_preview_interruptible(",

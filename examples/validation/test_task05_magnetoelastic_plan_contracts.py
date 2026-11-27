@@ -1673,31 +1673,48 @@ def test_4_external_audit_p0_p1_p2_remediations() -> None:
             s.stages.add_run(2e-14, mechanics="elastodynamics", mechanical_scheme="verlet")
         ir = s.to_ir(stage_index=0, include_geometry_assets=False)
         if outputs == "m_only":
-            ir["outputs"] = [{"kind": "field", "quantity": "m", "every_n": 1}]
+            ir["study"]["sampling"]["outputs"] = [{"kind": "field", "name": "m", "every_seconds": 1e-14}]
         elif outputs == "m_u_eps":
-            ir["outputs"] = [
-                {"kind": "field", "quantity": "m", "every_n": 1},
-                {"kind": "field", "quantity": "u", "every_n": 1},
-                {"kind": "field", "quantity": "eps", "every_n": 1},
+            ir["study"]["sampling"]["outputs"] = [
+                {"kind": "field", "name": "m", "every_seconds": 1e-14},
+                {"kind": "field", "name": "u", "every_seconds": 1e-14},
+                {"kind": "field", "name": "eps", "every_seconds": 1e-14},
             ]
         else:
-            ir["outputs"] = []
+            ir["study"]["sampling"]["outputs"] = []
         return ir
 
-    for device in ("cpu", "gpu"):
-        for out_mode in ("m_only", "m_u_eps", "empty"):
-            expect_run_err(
-                f"P0.1 FDM {device} elastodynamics ({out_mode})",
-                _build_coupled_fdm_exec_ir(device, mechanics="elastodynamics", outputs=out_mode),
-                "fdm_bidirectional_mechanics_pending_task7_task8_task9",
-                until=2e-14,
-            )
-    expect_run_err(
-        "P0.1 FDM cpu quasistatic relax (m_only)",
+    # Task 7: FDM CPU bidirectional mechanics now executes cleanly via FdmCpuElastodynamicsEngine
+    # with strict P0.1 save-list invariance, while FDM GPU MUST stay fail-closed until Task 8!
+    cpu_exec_summaries: dict[str, dict[str, Any]] = {}
+    for out_mode in ("m_only", "m_u_eps", "empty"):
+        rc_c, out_c = run_problem_direct(
+            _build_coupled_fdm_exec_ir("cpu", mechanics="elastodynamics", outputs=out_mode),
+            until=2e-14,
+        )
+        assert rc_c == 0, f"P0.1 FDM cpu elastodynamics ({out_mode}) expected exit=0, got {rc_c}:\n{out_c}"
+        idx_j = out_c.find("{")
+        assert idx_j >= 0, f"P0.1 FDM cpu elastodynamics ({out_mode}) missing JSON summary:\n{out_c}"
+        cpu_exec_summaries[out_mode] = json.loads(out_c[idx_j:])
+    for key in ("final_total_energy", "final_e_el", "final_e_mel", "final_e_kin_el"):
+        assert (
+            cpu_exec_summaries["m_only"][key]
+            == cpu_exec_summaries["m_u_eps"][key]
+            == cpu_exec_summaries["empty"][key]
+        ), f"P0.1 FDM cpu save-list invariance broken for {key}: {cpu_exec_summaries}"
+    rc_qs, out_qs = run_problem_direct(
         _build_coupled_fdm_exec_ir("cpu", mechanics="quasistatic", outputs="m_only"),
-        "fdm_bidirectional_mechanics_pending_task7_task8_task9",
         until=2e-14,
     )
+    assert rc_qs == 0, f"P0.1 FDM cpu quasistatic relax (m_only) expected exit=0, got {rc_qs}:\n{out_qs}"
+
+    for out_mode in ("m_only", "m_u_eps", "empty"):
+        expect_run_err(
+            f"P0.1 FDM gpu elastodynamics ({out_mode})",
+            _build_coupled_fdm_exec_ir("gpu", mechanics="elastodynamics", outputs=out_mode),
+            "fdm_bidirectional_mechanics_pending_task7_task8_task9",
+            until=2e-14,
+        )
 
     def _build_coupled_fem_exec_ir(device: str, *, mechanics: str = "elastodynamics", outputs: str = "m_only") -> dict[str, Any]:
         fm.reset()

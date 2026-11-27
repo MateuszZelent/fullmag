@@ -1165,7 +1165,9 @@ enum DirectPreviewValues {
 }
 
 pub(crate) fn can_materialize_preview_quantity(id: QuantityId) -> bool {
-    direct_field_values_available(id.as_str()) || direct_scalar_values_available(id.as_str())
+    direct_field_values_available(id.as_str())
+        || direct_scalar_values_available(id.as_str())
+        || super::elastodynamics_driver::is_mechanical_field_name(id.as_str())
 }
 
 fn select_direct_preview_values(
@@ -1627,7 +1629,6 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
     coupled_checkpoint: Option<serde_json::Value>,
     mut terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
 ) -> Result<ExecutedRun, RunError> {
-    crate::validate_fdm_plan_mechanics_execution_support(plan)?;
     if terminal.is_some() && coupled_checkpoint.is_some() {
         return Err(RunError { message: "terminal publication context cannot authorize checkpoint resume".into() });
     }
@@ -2037,7 +2038,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
     let mut artifacts = if let Some(writer) = artifact_writer {
         ArtifactRecorder::streaming(provenance.clone(), writer)
     } else {
-        ArtifactRecorder::in_memory(provenance)
+        ArtifactRecorder::in_memory(provenance.clone())
     };
 
     let mut scalar_schedules = collect_scalar_schedules(outputs)?;
@@ -2100,6 +2101,23 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
     let autosave_initial_field_names: Vec<String> = Vec::new();
     if terminal.is_some() { artifacts.begin_terminal_history(outputs)?; }
 
+
+    if let Some(elasto_plan) = plan
+        .elastodynamics
+        .as_ref()
+        .filter(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
+    {
+        return super::elastodynamics_driver::execute_coupled_single_grid_fdm_cpu(
+            plan,
+            elasto_plan,
+            problem,
+            state,
+            until_seconds,
+            outputs,
+            artifacts,
+            provenance,
+        );
+    }
 
     if default_scalar_trace {
         record_scalar_snapshot(
