@@ -420,18 +420,15 @@ struct GeometricMgLevel {
     double *d_b = nullptr;
     double *d_r = nullptr;
     double *d_tmp = nullptr;
+    /* Coarse Galerkin-diagonal / 6-neighbor stencil weights for multi-level V-cycle */
+    int32_t *d_coarse_deg = nullptr;
 };
 
 struct FdmGeometricMgSolver {
     bool initialized = false;
     uint32_t n_dof = 0;
-    /* Diagonal preconditioner + z-line tridiagonal smoother arrays */
+    /* Diagonal smoother inverse (pre-allocated at setup -> 0 step allocations!) */
     double *d_diag_inv = nullptr;
-    double *d_z_sub = nullptr;  /* per-DOF z-line lower off-diag */
-    double *d_z_diag = nullptr; /* per-DOF z-line main diag */
-    double *d_z_sup = nullptr;  /* per-DOF z-line upper off-diag */
-    double *d_z_cprime = nullptr;
-    double *d_z_dprime = nullptr;
     /* PCG scratch vectors (pre-allocated at setup -> 0 step allocations!) */
     double *d_r = nullptr;
     double *d_z = nullptr;
@@ -439,8 +436,9 @@ struct FdmGeometricMgSolver {
     double *d_ap = nullptr;
     double *d_b = nullptr;
     double *d_x = nullptr;
+    double *d_vtmp = nullptr;
     double *d_reduce = nullptr;
-    /* Coarse hierarchy for 2-level / V-cycle MG */
+    /* Coarse hierarchy for recursive multi-level V-cycle MG */
     std::vector<GeometricMgLevel> levels;
 };
 
@@ -479,13 +477,17 @@ struct FdmImexZWorkspace {
     double alpha_z = 1.0;
     double alpha_kv_z = 1.0;
     double cached_dt = -1.0;
+    double cached_dt_pre = -1.0;
+    double cached_dt_pred = -1.0;
     /* Batched z-line tridiagonal coefficients for (u_x, u_y, u_z) columns */
     double *d_fx_a = nullptr, *d_fx_b = nullptr, *d_fx_c = nullptr;
     double *d_fy_a = nullptr, *d_fy_b = nullptr, *d_fy_c = nullptr;
     double *d_fz_a = nullptr, *d_fz_b = nullptr, *d_fz_c = nullptr;
-    /* Scratch for Thomas / Sherman-Morrison cyclic solve & PC2 stage */
+    /* Scratch for Thomas / Sherman-Morrison cyclic solve (arbitrary nz!) & PC2 stage */
     double *d_scratch_fx = nullptr, *d_scratch_fy = nullptr, *d_scratch_fz = nullptr;
     double *d_scratch2_fx = nullptr, *d_scratch2_fy = nullptr, *d_scratch2_fz = nullptr;
+    double *d_cyc_w_fx = nullptr, *d_cyc_w_fy = nullptr, *d_cyc_w_fz = nullptr;
+    double *d_cyc_y_fx = nullptr, *d_cyc_y_fy = nullptr, *d_cyc_y_fz = nullptr;
     double *d_rhs_fx = nullptr, *d_rhs_fy = nullptr, *d_rhs_fz = nullptr;
     double *d_v_stage_x = nullptr, *d_v_stage_y = nullptr, *d_v_stage_z = nullptr;
     double *d_f_rem0_x = nullptr, *d_f_rem0_y = nullptr, *d_f_rem0_z = nullptr;
@@ -546,6 +548,8 @@ struct ElastodynamicsDeviceWorkspace {
     double dt_mech_s = 1.0e-13;
     double elastic_rtol = 1.0e-11;
     uint32_t elastic_max_iter = 2000;
+    double adaptive_u_atol_m = 1.0e-15;
+    double adaptive_u_rtol = 1.0e-6;
     uint32_t subcycle_step_id = 0;
     uint32_t subcycle_step_id_pre = 0;
     uint32_t subcycle_step_id_pred = 0;
@@ -618,6 +622,9 @@ struct ElastodynamicsDeviceWorkspace {
     PaddedFaceFieldFp64 v_pre_step{};
     PaddedFaceFieldFp64 u_pred{};
     PaddedFaceFieldFp64 v_pred{};
+    /* Dedicated matrix-free matvec & ghost-operator scratch (never aliases u_next or u_pred!) */
+    PaddedFaceFieldFp64 u_matvec_scratch{};
+    PaddedFaceFieldFp64 u_zero_scratch{};
 
     /* FP32 incremental perturbation state (verlet_3p5d_fp32.cu) */
     PaddedFaceFieldFp64 u_ref_fp64{};
@@ -632,19 +639,37 @@ struct ElastodynamicsDeviceWorkspace {
 
     /* Boundary ghost shear & BDF2 history buffers */
     double *d_bdy_ghost_gamma_buf = nullptr;      /* n_ghost */
+    double *d_bdy_ghost_gamma_scratch = nullptr;  /* n_ghost (dedicated matvec / IMEX-z scratch!) */
     double *d_bdy_eps_hist_buf = nullptr;         /* 2 * n_ghost: [eps^n, eps^{n-1}] */
     uint32_t bdf2_valid_steps = 0;
+    double bdf2_last_dt = 0.0;
     double *d_bdy_ghost_gamma_pre = nullptr;
     double *d_bdy_eps_hist_pre = nullptr;
     uint32_t bdf2_valid_steps_pre = 0;
+    double bdf2_last_dt_pre = 0.0;
     double *d_bdy_ghost_gamma_pred = nullptr;
     double *d_bdy_eps_hist_pred = nullptr;
     uint32_t bdf2_valid_steps_pred = 0;
+    double bdf2_last_dt_pred = 0.0;
     /* Dynamic tangential traction scratch [2 * n_ghost] = (t_p_on_q, t_q_on_p) */
     double *d_bdy_dyn_traction = nullptr;
+    /* Pre-allocated coupled ghost closure (Variant A Jacobi + Variant B PCG) scratch */
+    double *d_ghost_edot_buf = nullptr;           /* n_ghost */
+    double *d_ghost_rhs = nullptr;                /* n_ghost */
+    double *d_ghost_diag = nullptr;               /* n_ghost */
+    double *d_ghost_r = nullptr;                  /* n_ghost */
+    double *d_ghost_z = nullptr;                  /* n_ghost */
+    double *d_ghost_p = nullptr;                  /* n_ghost */
+    double *d_ghost_ap = nullptr;                 /* n_ghost */
+    double *d_ghost_scalars = nullptr;            /* 8 doubles: [rhs2, res2, rz, rz_new, pap, alpha, beta, converged] */
 
     /* Scratch cell/edge stress & kinematics buffers (all pre-allocated!) */
     double *d_cell_eps_voigt = nullptr;    /* 6 * n_cells */
+    double *d_cell_edot_voigt = nullptr;   /* 6 * n_cells */
+    double *d_cell_omega = nullptr;        /* 3 * n_cells */
+    double *d_cell_anis_shear = nullptr;   /* 3 * n_cells [yz, xz, xy] */
+    double *d_cell_mel_rot = nullptr;      /* 3 * n_cells [yz, xz, xy] */
+    double *d_cell_drive_stress = nullptr; /* 6 * n_cells */
     double *d_cell_sigma_norm = nullptr;   /* 3 * n_cells */
     double *d_cell_sigma_voigt = nullptr;  /* 6 * n_cells (observables / full stress) */
     double *d_cell_m_mech = nullptr;       /* 3 * n_cells (mapped magnetization on mech grid) */
@@ -865,6 +890,7 @@ bool elasto_restore_state_from_pre_step(Context &ctx, cudaStream_t stream);
 bool elasto_snapshot_state_to_pred(Context &ctx, cudaStream_t stream);
 bool elasto_restore_state_from_pred(Context &ctx, cudaStream_t stream);
 uint64_t elasto_checkpoint_payload_bytes(const Context &ctx);
+bool elasto_checkpoint_validate_raw(const Context &ctx, const std::byte *src, uint64_t bytes);
 bool elasto_checkpoint_export_raw(Context &ctx, std::byte *dst, uint64_t capacity);
 bool elasto_checkpoint_import_raw(Context &ctx, const std::byte *src, uint64_t bytes);
 bool context_ensure_coupled_elasto_rollback_graph(Context &ctx);
@@ -885,6 +911,39 @@ bool elasto_solve_boundary_ghost_shear_fp64(
     double time_s,
     double dt_step,
     bool update_bdf2_hist,
+    cudaStream_t stream);
+bool elasto_solve_boundary_ghost_closure_ex(
+    Context &ctx,
+    const double *ux,
+    const double *uy,
+    const double *uz,
+    const double *vx,
+    const double *vy,
+    const double *vz,
+    const double *d_m_mech,
+    double dt_step,
+    bool use_visc_bdf,
+    bool viscous_only,
+    bool linear_homogeneous_only,
+    double linear_viscous_ratio,
+    bool homogeneous_dirichlet,
+    bool include_static_loads,
+    bool has_dyn_traction,
+    bool has_cell_drive,
+    double *ghost_eps_out,
+    cudaStream_t stream);
+bool elasto_eval_pure_viscous_forces_fp64(
+    Context &ctx,
+    const double *vx,
+    const double *vy,
+    const double *vz,
+    double *d_fx_out,
+    double *d_fy_out,
+    double *d_fz_out,
+    cudaStream_t stream);
+bool elasto_commit_bdf2_ghost_history_fp64(
+    Context &ctx,
+    double dt_step,
     cudaStream_t stream);
 bool elasto_verlet_substep_fp64(
     Context &ctx,
@@ -971,6 +1030,10 @@ bool elasto_apply_drive_cell_stresses(
     Context &ctx,
     double *d_cell_sigma_norm,
     cudaStream_t stream);
+bool elasto_apply_drive_cell_stresses_voigt(
+    Context &ctx,
+    double *d_cell_drive_stress_voigt,
+    cudaStream_t stream);
 bool elasto_apply_drive_face_forces(
     Context &ctx,
     double *d_fx,
@@ -1045,11 +1108,17 @@ bool elasto_solve_quasistatic(
     bool is_multilayer,
     cudaStream_t stream);
 
-/* Matrix-free K_h * x operator (shared by GMG, SpectralPCG, HHT, residual checks) */
+/* Matrix-free K_h * x (and (K_h + ratio * C_KV) * x) operator (shared by GMG, SpectralPCG, HHT, cuDSS PCG) */
 bool elasto_apply_stiffness_matvec(
     Context &ctx,
     const double *d_x_dof,
     double *d_y_dof,
+    cudaStream_t stream);
+bool elasto_apply_stiffness_matvec_ex(
+    Context &ctx,
+    const double *d_x_dof,
+    double *d_y_dof,
+    double linear_viscous_ratio,
     cudaStream_t stream);
 bool elasto_assemble_quasistatic_rhs(
     Context &ctx,

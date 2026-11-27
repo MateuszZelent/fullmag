@@ -472,11 +472,10 @@ pub(crate) fn execute_cuda_fdm_multilayer_with_live(
 ) -> Result<ExecutedRun, RunError> {
     if live.is_some() {
         crate::validate_fdm_multilayer_plan_mechanics_execution_support(plan)?;
-    } else {
-        crate::fdm::gpu::cuda::elastodynamics_binding::ensure_cuda_elastodynamics_supported(
-            plan.elastodynamics.as_ref(),
-        )?;
     }
+    crate::fdm::gpu::cuda::elastodynamics_binding::ensure_cuda_elastodynamics_supported(
+        plan.elastodynamics.as_ref(),
+    )?;
     if plan
         .relaxation
         .as_ref()
@@ -488,6 +487,15 @@ pub(crate) fn execute_cuda_fdm_multilayer_with_live(
             live,
             artifact_writer,
         );
+    }
+    if plan
+        .elastodynamics
+        .as_ref()
+        .is_some_and(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
+    {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_gpu_multilayer_elastodynamics_lane_unsupported\"): native CUDA multilayer elastodynamics is supported only on the FP64 ProjectedGradientBb quasistatic relaxation lane; dynamic multilayer, native_stacked, and cuda_assisted_multilayer lanes are not yet wired for GPU elastodynamics".to_string(),
+        });
     }
     crate::fdm::reject_adaptive_multilayer_plan(plan)?;
     reject_cuda_multilayer_containment(plan.enable_demag, &plan.mode, &plan.layers)?;

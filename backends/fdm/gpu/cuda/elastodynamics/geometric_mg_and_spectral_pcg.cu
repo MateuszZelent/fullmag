@@ -111,6 +111,27 @@ __global__ void gmg_diag_scale_kernel(
     if (i < n) z[i] = omega * diag_inv[i] * r[i];
 }
 
+__global__ void gmg_residual_sub_kernel(
+    const double *__restrict__ r,
+    const double *__restrict__ az,
+    uint32_t n,
+    double *__restrict__ out_res)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out_res[i] = r[i] - az[i];
+}
+
+__global__ void gmg_diag_post_smooth_kernel(
+    const double *__restrict__ diag_inv,
+    const double *__restrict__ res,
+    double omega,
+    uint32_t n,
+    double *__restrict__ z_io)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) z_io[i] += omega * diag_inv[i] * res[i];
+}
+
 __global__ void gmg_restrict_add_kernel(
     const int32_t *__restrict__ fine_to_coarse,
     const double *__restrict__ r_fine,
@@ -415,7 +436,14 @@ __global__ void spectral_z_thomas_solve_kernel(
     }
 }
 
-/* Shared helper: apply GMG SPD additive multilevel preconditioner z = M_GMG^-1 r */
+/* Shared helper: apply symmetric multi-level Geometric Multigrid V-cycle
+ * preconditioner z = M_V^-1 r:
+ *   1. Pre-smooth (damped Jacobi): z_1 = S r (S = omega * D^-1)
+ *   2. Fine residual: r_1 = r - K_h z_1 (exact matrix-free K_h!)
+ *   3. Multi-level coarse correction: z_2 = z_1 + B_c r_1 (hierarchical restrict -> coarse solve -> prolongate)
+ *   4. Fine residual: r_2 = r - K_h z_2
+ *   5. Post-smooth (damped Jacobi): z = z_2 + S r_2
+ *   I - M_V A = (I - S A)(I - B_c A)(I - S A) => provably strictly symmetric SPD for PCG! */
 static bool apply_gmg_preconditioner(
     Context &ctx,
     const double *d_r,
@@ -426,24 +454,36 @@ static bool apply_gmg_preconditioner(
     auto &gmg = ws->gmg;
     const uint32_t threads = 256u;
     const uint32_t blocks = (gmg.n_dof + threads - 1u) / threads;
+    constexpr double kSmoothOmega = 0.45;
 
-    /* Fine-level exact diagonal term */
+    /* 1. Pre-smoothing on fine level */
     gmg_diag_scale_kernel<<<blocks, threads, 0, stream>>>(
-        gmg.d_diag_inv, d_r, 1.0, gmg.n_dof, d_z);
+        gmg.d_diag_inv, d_r, kSmoothOmega, gmg.n_dof, d_z);
 
-    /* Additive coarse geometric aggregation levels (provably strictly SPD!) */
-    for (size_t li = 0; li < gmg.levels.size(); ++li) {
-        auto &lvl = gmg.levels[li];
-        if (lvl.n_dof == 0u) continue;
-        cudaMemsetAsync(lvl.d_b, 0, lvl.n_dof * sizeof(double), stream);
-        gmg_restrict_add_kernel<<<blocks, threads, 0, stream>>>(
-            lvl.d_fine_to_coarse, d_r, gmg.n_dof, lvl.d_b);
-        const double omega_lvl = 0.5 / static_cast<double>(li + 1u);
-        gmg_prolong_add_kernel<<<blocks, threads, 0, stream>>>(
-            lvl.d_fine_to_coarse, lvl.d_b, lvl.d_diag_inv, omega_lvl, gmg.n_dof, d_z);
+    /* 2. Multi-level coarse-grid V-cycle correction on exact fine residual r_1 = r - K_h z_1 */
+    if (!gmg.levels.empty()) {
+        if (!elasto_apply_stiffness_matvec(ctx, d_z, gmg.d_vtmp, stream)) return false;
+        gmg_residual_sub_kernel<<<blocks, threads, 0, stream>>>(d_r, gmg.d_vtmp, gmg.n_dof, gmg.d_vtmp);
+
+        for (size_t li = 0; li < gmg.levels.size(); ++li) {
+            auto &lvl = gmg.levels[li];
+            if (lvl.n_dof == 0u) continue;
+            cudaMemsetAsync(lvl.d_b, 0, lvl.n_dof * sizeof(double), stream);
+            gmg_restrict_add_kernel<<<blocks, threads, 0, stream>>>(
+                lvl.d_fine_to_coarse, gmg.d_vtmp, gmg.n_dof, lvl.d_b);
+            const double omega_lvl = 0.45 / static_cast<double>(li + 1u);
+            gmg_prolong_add_kernel<<<blocks, threads, 0, stream>>>(
+                lvl.d_fine_to_coarse, lvl.d_b, lvl.d_diag_inv, omega_lvl, gmg.n_dof, d_z);
+        }
+
+        /* 3. Symmetric post-smoothing on exact updated residual r_2 = r - K_h z_2 */
+        if (!elasto_apply_stiffness_matvec(ctx, d_z, gmg.d_vtmp, stream)) return false;
+        gmg_residual_sub_kernel<<<blocks, threads, 0, stream>>>(d_r, gmg.d_vtmp, gmg.n_dof, gmg.d_vtmp);
+        gmg_diag_post_smooth_kernel<<<blocks, threads, 0, stream>>>(
+            gmg.d_diag_inv, gmg.d_vtmp, kSmoothOmega, gmg.n_dof, d_z);
     }
 
-    /* Project z orthogonal to multi-component RBM nullspace */
+    /* 4. Project z orthogonal to multi-component RBM nullspace */
     return elasto_rbm_project_dof_vector(ctx, d_z, stream);
 }
 
@@ -673,6 +713,7 @@ bool elasto_gmg_init(Context &ctx) {
         !alloc_f64(gmg.d_ap, ws->n_dof, "gmg.ap") ||
         !alloc_f64(gmg.d_b, ws->n_dof, "gmg.b") ||
         !alloc_f64(gmg.d_x, ws->n_dof, "gmg.x") ||
+        !alloc_f64(gmg.d_vtmp, ws->n_dof, "gmg.vtmp") ||
         !alloc_f64(gmg.d_reduce, 4u, "gmg.reduce")) {
         elasto_gmg_free(ctx);
         return false;
@@ -771,16 +812,20 @@ void elasto_gmg_free(Context &ctx) {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr) return;
     auto &gmg = ws->gmg;
-    auto freep = [](auto *&p) { if (p != nullptr) { cudaFree(p); p = nullptr; } };
+    auto freep = [&](auto *&p) {
+        if (p != nullptr) {
+            (void)context_gpu_workspace_cuda_free(ctx, p);
+            p = nullptr;
+        }
+    };
     freep(gmg.d_diag_inv);
-    freep(gmg.d_z_sub); freep(gmg.d_z_diag); freep(gmg.d_z_sup);
-    freep(gmg.d_z_cprime); freep(gmg.d_z_dprime);
     freep(gmg.d_r); freep(gmg.d_z); freep(gmg.d_p);
-    freep(gmg.d_ap); freep(gmg.d_b); freep(gmg.d_x); freep(gmg.d_reduce);
+    freep(gmg.d_ap); freep(gmg.d_b); freep(gmg.d_x); freep(gmg.d_vtmp); freep(gmg.d_reduce);
     for (auto &lvl : gmg.levels) {
         freep(lvl.d_fine_to_coarse);
         freep(lvl.d_diag_inv);
         freep(lvl.d_x); freep(lvl.d_b); freep(lvl.d_r); freep(lvl.d_tmp);
+        freep(lvl.d_coarse_deg);
     }
     gmg.levels.clear();
     gmg.initialized = false;
@@ -816,6 +861,36 @@ bool elasto_spectral_pcg_init(Context &ctx) {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr || ws->n_dof == 0u) return true;
     elasto_spectral_pcg_free(ctx);
+
+    /* Fail-closed domain & BC guard (task-8-brief.md: PBC/Roller without Omega_air!) */
+    if (ws->has_omega_air) {
+        ctx.last_error =
+            "fdm_mech_spectral_pcg_unsupported_domain: SpectralZThomasPCG requires a box domain without Omega_air void cells; use geometric_mg or direct";
+        return false;
+    }
+    bool has_open_free_xy = false;
+    if (!ws->periodic[0]) {
+        for (const auto &f : ws->h_faces_x) {
+            if (f.active && f.outward_sign != 0 && !f.is_dirichlet) {
+                has_open_free_xy = true;
+                break;
+            }
+        }
+    }
+    if (!has_open_free_xy && !ws->periodic[1]) {
+        for (const auto &f : ws->h_faces_y) {
+            if (f.active && f.outward_sign != 0 && !f.is_dirichlet) {
+                has_open_free_xy = true;
+                break;
+            }
+        }
+    }
+    if (has_open_free_xy) {
+        ctx.last_error =
+            "fdm_mech_spectral_pcg_unsupported_bc: SpectralZThomasPCG requires periodic or roller/clamped X,Y boundaries (not open Free X/Y faces); use geometric_mg or direct";
+        return false;
+    }
+
     auto &sp = ws->spectral_pcg;
     sp.n_dof = ws->n_dof;
     sp.nx = ws->nx;
@@ -849,10 +924,10 @@ bool elasto_spectral_pcg_init(Context &ctx) {
     int inembed_r[2] = {static_cast<int>(sp.ny), static_cast<int>(sp.nx)};
     int onembed_c[2] = {static_cast<int>(sp.ny), static_cast<int>(sp.nx_half)};
 
-    /* Create manual-work-area cuFFT plans (ZERO hidden allocations during solve!) */
-    cufftResult cr = cufftCreate(&sp.fft_r2c);
+    /* Create manual-work-area cuFFT plans via workspace tracker (ZERO hidden allocations during solve!) */
+    cufftResult cr = context_gpu_workspace_cufft_create(ctx, &sp.fft_r2c);
     if (cr != CUFFT_SUCCESS) { set_iter_cufft_error(ctx, "create_r2c", cr); elasto_spectral_pcg_free(ctx); return false; }
-    cr = cufftCreate(&sp.fft_c2r);
+    cr = context_gpu_workspace_cufft_create(ctx, &sp.fft_c2r);
     if (cr != CUFFT_SUCCESS) { set_iter_cufft_error(ctx, "create_c2r", cr); elasto_spectral_pcg_free(ctx); return false; }
     sp.fft_plans_valid = true;
 
@@ -922,7 +997,12 @@ void elasto_spectral_pcg_free(Context &ctx) {
         if (sp.fft_c2r != 0) { cufftDestroy(sp.fft_c2r); sp.fft_c2r = 0; }
         sp.fft_plans_valid = false;
     }
-    auto freep = [](auto *&p) { if (p != nullptr) { cudaFree(p); p = nullptr; } };
+    auto freep = [&](auto *&p) {
+        if (p != nullptr) {
+            (void)context_gpu_workspace_cuda_free(ctx, p);
+            p = nullptr;
+        }
+    };
     freep(sp.d_fft_work);
     freep(sp.d_real_xy); freep(sp.d_freq_xy);
     freep(sp.d_block_dl); freep(sp.d_block_dd); freep(sp.d_block_du); freep(sp.d_block_rhs);

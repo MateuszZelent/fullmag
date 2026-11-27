@@ -301,13 +301,13 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
                 !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.k4, ws->d_hermite_h_dm1, nullptr)) return;
             rk4_elasto_scale_buf_kernel<<<m3_blocks, 256u>>>(ws->d_hermite_h_dm0, 3u * ws->n_cells, dt);
             rk4_elasto_scale_buf_kernel<<<m3_blocks, 256u>>>(ws->d_hermite_h_dm1, 3u * ws->n_cells, dt);
-            constexpr double c_rk4[3] = {0.0, 0.5, 1.0};
+            constexpr double c_rk4[2] = {0.0, 1.0};
             double eta_u = 0.0;
             if (!elastodynamics::elasto_advance_hermite_corrector_on_stages(
-                    ctx, step_start_time, dt, c_rk4, 3u,
+                    ctx, step_start_time, dt, c_rk4, 2u,
                     ws->d_hermite_m0, ws->d_hermite_h_dm0,
                     ws->d_hermite_m1, ws->d_hermite_h_dm1,
-                    1.0e-18, 1.0e-6, eta_u, nullptr) ||
+                    ws->adaptive_u_atol_m, ws->adaptive_u_rtol, eta_u, nullptr) ||
                 !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
                 !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, nullptr)) return;
         }

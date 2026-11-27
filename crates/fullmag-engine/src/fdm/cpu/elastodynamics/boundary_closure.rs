@@ -206,7 +206,7 @@ impl Default for GhostClosureConfig {
     fn default() -> Self {
         Self {
             rtol: 1.0e-14,
-            atol: 1.0e-30,
+            atol: 0.0,
             variant_a_max_iters: 12,
             variant_b_max_iters: 256,
             variant_a_omega: 0.85,

@@ -632,7 +632,7 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
                     ctx, step_start_time, dt, c_heun, 2u,
                     ws->d_hermite_m0, ws->d_hermite_h_dm0,
                     ws->d_hermite_m1, ws->d_hermite_h_dm1,
-                    1.0e-18, 1.0e-6, eta_u, nullptr) ||
+                    ws->adaptive_u_atol_m, ws->adaptive_u_rtol, eta_u, nullptr) ||
                 !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
                 !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, nullptr)) {
                 return;

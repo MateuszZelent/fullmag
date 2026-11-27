@@ -380,47 +380,6 @@ __global__ void unpermute_vec_kernel(
     dst[inv_perm[pd]] = src_perm[pd];
 }
 
-__global__ void cudss_residual_reduce_kernel(
-    const double *__restrict__ kx,
-    const double *__restrict__ b,
-    uint32_t n_dof,
-    double *__restrict__ out_num,
-    double *__restrict__ out_den)
-{
-    __shared__ double sn[256];
-    __shared__ double sd[256];
-    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
-    double vn = 0.0, vd = 0.0;
-    if (d < n_dof) {
-        const double diff = kx[d] - b[d];
-        vn = diff * diff;
-        vd = b[d] * b[d];
-    }
-    sn[threadIdx.x] = vn;
-    sd[threadIdx.x] = vd;
-    __syncthreads();
-    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
-        if (threadIdx.x < s) {
-            sn[threadIdx.x] += sn[threadIdx.x + s];
-            sd[threadIdx.x] += sd[threadIdx.x + s];
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0u) {
-        atomicAdd(out_num, sn[0]);
-        atomicAdd(out_den, sd[0]);
-    }
-}
-
-__global__ void cudss_axpy_kernel(
-    double *__restrict__ x,
-    const double *__restrict__ dx,
-    uint32_t n_dof)
-{
-    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d < n_dof) x[d] += dx[d];
-}
-
 __global__ void cudss_residual_vec_kernel(
     const double *__restrict__ b,
     const double *__restrict__ kx,
@@ -431,8 +390,103 @@ __global__ void cudss_residual_vec_kernel(
     if (d < n_dof) r_out[d] = b[d] - kx[d];
 }
 
+__global__ void cudss_dot_kernel(
+    const double *__restrict__ a,
+    const double *__restrict__ b,
+    uint32_t n_dof,
+    double *__restrict__ out_sum)
+{
+    __shared__ double ssum[256];
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    ssum[threadIdx.x] = (d < n_dof) ? (a[d] * b[d]) : 0.0;
+    __syncthreads();
+    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
+        if (threadIdx.x < s) ssum[threadIdx.x] += ssum[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) atomicAdd(out_sum, ssum[0]);
+}
+
+__global__ void cudss_pcg_update_xr_kernel(
+    const double *__restrict__ p,
+    const double *__restrict__ ap,
+    double alpha,
+    uint32_t n_dof,
+    double *__restrict__ x,
+    double *__restrict__ r,
+    double *__restrict__ out_r2)
+{
+    __shared__ double ssum[256];
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    double rv = 0.0;
+    if (d < n_dof) {
+        x[d] += alpha * p[d];
+        const double ri = r[d] - alpha * ap[d];
+        r[d] = ri;
+        rv = ri * ri;
+    }
+    ssum[threadIdx.x] = rv;
+    __syncthreads();
+    for (uint32_t s = 128u; s > 0u; s >>= 1u) {
+        if (threadIdx.x < s) ssum[threadIdx.x] += ssum[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) atomicAdd(out_r2, ssum[0]);
+}
+
+__global__ void cudss_pcg_update_p_kernel(
+    const double *__restrict__ z,
+    double beta,
+    uint32_t n_dof,
+    double *__restrict__ p)
+{
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d < n_dof) p[d] = z[d] + beta * p[d];
+}
+
+/* Evaluate rigid-body candidate mode `kind` (0..2 = tx,ty,tz; 3..5 = rx,ry,rz) at (pos, axis) */
+static double eval_rbm_candidate(
+    int kind, uint8_t axis, const double pos[3], const double center[3], double span)
+{
+    if (kind == 0) return (axis == 0u) ? 1.0 : 0.0;
+    if (kind == 1) return (axis == 1u) ? 1.0 : 0.0;
+    if (kind == 2) return (axis == 2u) ? 1.0 : 0.0;
+    if (kind == 3) {
+        if (axis == 1u) return -(pos[2] - center[2]) / span;
+        if (axis == 2u) return +(pos[1] - center[1]) / span;
+        return 0.0;
+    }
+    if (kind == 4) {
+        if (axis == 0u) return +(pos[2] - center[2]) / span;
+        if (axis == 2u) return -(pos[0] - center[0]) / span;
+        return 0.0;
+    }
+    if (kind == 5) {
+        if (axis == 0u) return -(pos[1] - center[1]) / span;
+        if (axis == 1u) return +(pos[0] - center[0]) / span;
+        return 0.0;
+    }
+    return 0.0;
+}
+
+static void edge_world_coords(
+    const ElastodynamicsDeviceWorkspace &ws, uint8_t fam, uint64_t ei, double pos[3])
+{
+    const uint32_t ex = ws.edge_dims[fam][0];
+    const uint32_t ey = ws.edge_dims[fam][1];
+    const uint32_t ix = static_cast<uint32_t>(ei % ex);
+    const uint32_t iy = static_cast<uint32_t>((ei / ex) % ey);
+    const uint32_t iz = static_cast<uint32_t>(ei / (static_cast<uint64_t>(ex) * ey));
+    pos[0] = ws.origin[0] + (ix + ((fam == kEdgeYz) ? 0.5 : 0.0)) * ws.dx;
+    pos[1] = ws.origin[1] + (iy + ((fam == kEdgeXz) ? 0.5 : 0.0)) * ws.dy;
+    pos[2] = ws.origin[2] + (iz + ((fam == kEdgeXy) ? 0.5 : 0.0)) * ws.dz;
+}
+
 } // namespace
 
+/* Matrix-free O(N) Multi-Component RBM Nullspace Discovery:
+ * Computes exact per-component rigid-body modes purely from active face/edge
+ * Dirichlet constraints and periodic axes — ZERO host stiffness matrix assembly! */
 bool elasto_rbm_build(Context &ctx) {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr || ws->n_dof == 0u) return true;
@@ -450,19 +504,9 @@ bool elasto_rbm_build(Context &ctx) {
     const int32_t n_comp = max_comp + 1;
     if (n_comp <= 0) return true;
 
-    const HostSymMatrix k_host = assemble_host_stiffness_matrix(*ws);
-
-    double c_max = 1.0;
-    for (size_t i = 1; i < ws->h_materials.size(); ++i) {
-        c_max = std::max(c_max, std::max(ws->h_materials[i].c_voigt[0][0],
-                                         std::max(ws->h_materials[i].c_voigt[1][1],
-                                                  ws->h_materials[i].c_voigt[2][2])));
-    }
     const double h_min = std::max(std::min(ws->dx, std::min(ws->dy, ws->dz)), 1.0e-30);
-    const double k_scale = c_max * ws->vc / (h_min * h_min);
-    const double zero_eig_tol = 1.0e-9 * k_scale;
 
-    /* Precompute DOF world positions and component IDs */
+    /* Precompute DOF world positions and component IDs, and cell -> comp_id map */
     std::vector<double> dof_px(ws->n_dof), dof_py(ws->n_dof), dof_pz(ws->n_dof);
     std::vector<int32_t> dof_comp(ws->n_dof, -1);
     for (uint32_t d = 0; d < ws->n_dof; ++d) {
@@ -473,6 +517,64 @@ bool elasto_rbm_build(Context &ctx) {
         dof_px[d] = pos[0]; dof_py[d] = pos[1]; dof_pz[d] = pos[2];
         dof_comp[d] = (ax == 0u) ? ws->h_faces_x[f].comp_id
                     : ((ax == 1u) ? ws->h_faces_y[f].comp_id : ws->h_faces_z[f].comp_id);
+    }
+
+    std::vector<int32_t> cell_comp(ws->n_cells, -1);
+    auto register_face_cells = [&](const std::vector<DeviceFaceInfo> &faces) {
+        for (const auto &fi : faces) {
+            if (!fi.active || fi.comp_id < 0) continue;
+            if (fi.c_minus >= 0) cell_comp[fi.c_minus] = fi.comp_id;
+            if (fi.c_plus >= 0) cell_comp[fi.c_plus] = fi.comp_id;
+        }
+    };
+    register_face_cells(ws->h_faces_x);
+    register_face_cells(ws->h_faces_y);
+    register_face_cells(ws->h_faces_z);
+
+    /* Collect Dirichlet constraint points (axis, pos[3]) per component in O(N) */
+    struct DirConstraint {
+        uint8_t axis;
+        double pos[3];
+    };
+    std::vector<std::vector<DirConstraint>> comp_dir_constraints(static_cast<size_t>(n_comp));
+    auto collect_dir_faces = [&](uint8_t ax, const std::vector<DeviceFaceInfo> &faces) {
+        for (size_t f = 0; f < faces.size(); ++f) {
+            const auto &fi = faces[f];
+            if (!fi.active || !fi.is_dirichlet) continue;
+            int32_t cid = fi.comp_id;
+            if (cid < 0 && fi.c_minus >= 0) cid = cell_comp[fi.c_minus];
+            if (cid < 0 && fi.c_plus >= 0) cid = cell_comp[fi.c_plus];
+            if (cid < 0 || cid >= n_comp) continue;
+            double pos[3]; uint32_t ijk[3];
+            face_world_coords(*ws, ax, static_cast<int32_t>(f), pos, ijk);
+            comp_dir_constraints[cid].push_back({ax, {pos[0], pos[1], pos[2]}});
+        }
+    };
+    collect_dir_faces(0u, ws->h_faces_x);
+    collect_dir_faces(1u, ws->h_faces_y);
+    if (!ws->plane_stress_2d) collect_dir_faces(2u, ws->h_faces_z);
+
+    /* Also collect tangential Dirichlet constraints on boundary edges (DirichletQ / DirichletP / CornerBothDirichlet) */
+    for (uint8_t fam = 0u; fam < 3u; ++fam) {
+        if (ws->plane_stress_2d && fam != kEdgeXy) continue;
+        const uint8_t p = (fam == kEdgeYz) ? 1u : 0u;
+        const uint8_t q = (fam == kEdgeXy) ? 1u : 2u;
+        for (size_t ei = 0; ei < ws->h_edges[fam].size(); ++ei) {
+            const auto &e = ws->h_edges[fam][ei];
+            const bool dir_p = (e.kind == kEdgeDirichletQ || e.kind == kEdgeCornerBothDirichlet);
+            const bool dir_q = (e.kind == kEdgeDirichletP || e.kind == kEdgeCornerBothDirichlet);
+            if (!dir_p && !dir_q) continue;
+            double pos[3];
+            edge_world_coords(*ws, fam, ei, pos);
+            for (uint8_t k = 0; k < e.n_mech; ++k) {
+                const int32_t c = e.cells[k];
+                if (c < 0) continue;
+                const int32_t cid = cell_comp[c];
+                if (cid < 0 || cid >= n_comp) continue;
+                if (dir_p) comp_dir_constraints[cid].push_back({p, {pos[0], pos[1], pos[2]}});
+                if (dir_q) comp_dir_constraints[cid].push_back({q, {pos[0], pos[1], pos[2]}});
+            }
+        }
     }
 
     auto dot_vec = [](const std::vector<double> &a, const std::vector<double> &b) -> double {
@@ -507,68 +609,60 @@ bool elasto_rbm_build(Context &ctx) {
         const double span = std::max(h_min, std::max(bmax[0] - bmin[0],
                                                      std::max(bmax[1] - bmin[1], bmax[2] - bmin[2])));
 
-        std::vector<std::vector<double>> basis;
+        /* Build constraint Gram matrix G_bc[ck_a][ck_b] directly over Dirichlet constraints + periodic seam jumps! */
+        double g_mat[6][6]{};
+        for (const auto &dc : comp_dir_constraints[comp]) {
+            double vals[6]{};
+            for (int ck = 0; ck < n_cands; ++ck) {
+                vals[ck] = eval_rbm_candidate(cands[ck], dc.axis, dc.pos, center, span);
+            }
+            for (int a = 0; a < n_cands; ++a) {
+                for (int b = a; b < n_cands; ++b) {
+                    const double add = vals[a] * vals[b];
+                    g_mat[a][b] += add;
+                    if (a != b) g_mat[b][a] += add;
+                }
+            }
+        }
+        /* Periodic seam jumps strictly forbid rotations in any plane containing a periodic axis */
         for (int ck = 0; ck < n_cands; ++ck) {
             const int kind = cands[ck];
-            std::vector<double> v(ws->n_dof, 0.0);
-            for (uint32_t d = 0; d < ws->n_dof; ++d) {
-                if (dof_comp[d] != comp) continue;
-                const uint8_t ax = ws->h_dof_axis[d];
-                if (kind == 0 && ax == 0u) v[d] = 1.0;
-                else if (kind == 1 && ax == 1u) v[d] = 1.0;
-                else if (kind == 2 && ax == 2u) v[d] = 1.0;
-                else if (kind == 3) {
-                    if (ax == 1u) v[d] = -(dof_pz[d] - center[2]) / span;
-                    else if (ax == 2u) v[d] = +(dof_py[d] - center[1]) / span;
-                } else if (kind == 4) {
-                    if (ax == 0u) v[d] = +(dof_pz[d] - center[2]) / span;
-                    else if (ax == 2u) v[d] = -(dof_px[d] - center[0]) / span;
-                } else if (kind == 5) {
-                    if (ax == 0u) v[d] = -(dof_py[d] - center[1]) / span;
-                    else if (ax == 1u) v[d] = +(dof_px[d] - center[0]) / span;
-                }
-            }
-            for (const auto &b : basis) {
-                const double dp = dot_vec(v, b);
-                for (uint32_t d = 0; d < ws->n_dof; ++d) v[d] -= dp * b[d];
-            }
-            const double nrm = std::sqrt(dot_vec(v, v));
-            if (nrm > 1.0e-12) {
-                const double inv = 1.0 / nrm;
-                for (double &x : v) x *= inv;
-                basis.push_back(std::move(v));
-            }
+            bool forbidden_by_pbc = false;
+            if (kind == 3 && (ws->periodic[1] || ws->periodic[2])) forbidden_by_pbc = true;
+            if (kind == 4 && (ws->periodic[0] || ws->periodic[2])) forbidden_by_pbc = true;
+            if (kind == 5 && (ws->periodic[0] || ws->periodic[1])) forbidden_by_pbc = true;
+            if (forbidden_by_pbc) g_mat[ck][ck] += 1.0;
         }
-        const int m_dim = static_cast<int>(basis.size());
-        if (m_dim == 0) continue;
 
-        double g_mat[6][6]{};
-        std::vector<double> kb;
-        for (int b = 0; b < m_dim; ++b) {
-            k_host.matvec(basis[b], kb);
-            for (int a = 0; a <= b; ++a) {
-                const double val = dot_vec(basis[a], kb);
-                g_mat[a][b] = val;
-                g_mat[b][a] = val;
-            }
-        }
+        double trace = 0.0;
+        for (int a = 0; a < n_cands; ++a) trace += g_mat[a][a];
+        const double zero_eig_tol = 1.0e-11 * std::max(trace, 1.0);
+
         double eigs[6]{}, evecs[6][6]{};
-        symmetric_eigen_6x6(g_mat, m_dim, eigs, evecs);
-        for (int k = 0; k < m_dim; ++k) {
+        symmetric_eigen_6x6(g_mat, n_cands, eigs, evecs);
+
+        for (int k = 0; k < n_cands; ++k) {
             if (std::fabs(eigs[k]) <= zero_eig_tol) {
                 std::vector<double> mode(ws->n_dof, 0.0);
-                for (int a = 0; a < m_dim; ++a) {
-                    const double w = evecs[a][k];
-                    if (w == 0.0) continue;
-                    for (uint32_t d = 0; d < ws->n_dof; ++d) mode[d] += w * basis[a][d];
+                for (uint32_t d = 0; d < ws->n_dof; ++d) {
+                    if (dof_comp[d] != comp) continue;
+                    const double pos[3] = {dof_px[d], dof_py[d], dof_pz[d]};
+                    double val = 0.0;
+                    for (int a = 0; a < n_cands; ++a) {
+                        const double w = evecs[a][k];
+                        if (w != 0.0) {
+                            val += w * eval_rbm_candidate(cands[a], ws->h_dof_axis[d], pos, center, span);
+                        }
+                    }
+                    mode[d] = val;
                 }
-                /* Re-orthonormalize against all_modes */
+                /* Orthonormalize against already discovered modes */
                 for (const auto &prev : all_modes) {
                     const double dp = dot_vec(mode, prev);
                     for (uint32_t d = 0; d < ws->n_dof; ++d) mode[d] -= dp * prev[d];
                 }
                 const double nrm = std::sqrt(dot_vec(mode, mode));
-                if (nrm > 1.0e-14) {
+                if (nrm > 1.0e-12) {
                     const double inv = 1.0 / nrm;
                     for (double &x : mode) x *= inv;
                     all_modes.push_back(std::move(mode));
@@ -627,8 +721,8 @@ bool elasto_rbm_build(Context &ctx) {
 void elasto_rbm_free(Context &ctx) {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr) return;
-    if (ws->rbm.d_basis != nullptr) { cudaFree(ws->rbm.d_basis); ws->rbm.d_basis = nullptr; }
-    if (ws->rbm.d_dots != nullptr) { cudaFree(ws->rbm.d_dots); ws->rbm.d_dots = nullptr; }
+    if (ws->rbm.d_basis != nullptr) { (void)context_gpu_workspace_cuda_free(ctx, ws->rbm.d_basis); ws->rbm.d_basis = nullptr; }
+    if (ws->rbm.d_dots != nullptr) { (void)context_gpu_workspace_cuda_free(ctx, ws->rbm.d_dots); ws->rbm.d_dots = nullptr; }
     ws->rbm.pinned_dofs.clear();
     ws->rbm.total_modes = 0u;
     ws->rbm.has_any = false;
@@ -763,7 +857,7 @@ bool elasto_cudss_init(Context &ctx) {
         !alloc_f64(cs.d_x_perm, ws->n_dof, "x_perm") ||
         !alloc_f64(cs.d_rhs, ws->n_dof, "rhs") ||
         !alloc_f64(cs.d_sol, ws->n_dof, "sol") ||
-        !alloc_f64(cs.d_res_scratch, ws->n_dof + 4u, "res_scratch")) {
+        !alloc_f64(cs.d_res_scratch, 4u * ws->n_dof + 8u, "res_scratch")) {
         elasto_cudss_free(ctx);
         return false;
     }
@@ -902,7 +996,12 @@ void elasto_cudss_free(Context &ctx) {
 #endif
     if (cs.ev_pre != nullptr) { cudaEventDestroy(cs.ev_pre); cs.ev_pre = nullptr; }
     if (cs.ev_post != nullptr) { cudaEventDestroy(cs.ev_post); cs.ev_post = nullptr; }
-    auto freep = [](auto *&p) { if (p != nullptr) { cudaFree(p); p = nullptr; } };
+    auto freep = [&](auto *&p) {
+        if (p != nullptr) {
+            (void)context_gpu_workspace_cuda_free(ctx, p);
+            p = nullptr;
+        }
+    };
     freep(cs.d_perm); freep(cs.d_inv_perm);
     freep(cs.d_row_ptr); freep(cs.d_col_idx); freep(cs.d_values);
     freep(cs.d_b_perm); freep(cs.d_x_perm);
@@ -971,34 +1070,131 @@ bool elasto_cudss_solve(
     const uint32_t blocks = (cs.n_dof + threads - 1u) / threads;
     const int32_t *d_pinned_flags = cs.d_inv_perm + cs.n_dof;
 
-    /* 3. Permute RHS into Morton order (zeroing pinned entries) and solve via cached cuDSS Cholesky! */
-    permute_vec_and_zero_pins_kernel<<<blocks, threads, 0, stream>>>(
-        cs.d_rhs, cs.d_perm, d_pinned_flags, cs.n_dof, cs.d_b_perm);
-    if (!run_cudss_phase_solve_ordered("solve")) {
-        return false;
-    }
+    /* 3. Helper: apply cached SPD cuDSS Cholesky preconditioner M^-1 (RBM-projected!) */
+    double *d_r = cs.d_res_scratch;
+    double *d_z = cs.d_res_scratch + cs.n_dof;
+    double *d_p = cs.d_res_scratch + 2u * cs.n_dof;
+    double *d_ap = cs.d_res_scratch + 3u * cs.n_dof;
+    double *d_red = cs.d_res_scratch + 4u * cs.n_dof;
 
-    /* 4. Unpermute solution and project orthogonal to RBM nullspace */
-    unpermute_vec_kernel<<<blocks, threads, 0, stream>>>(
-        cs.d_x_perm, cs.d_inv_perm, cs.n_dof, cs.d_sol);
-    if (!elasto_rbm_project_dof_vector(ctx, cs.d_sol, stream)) return false;
-
-    /* 5. Optional iterative refinement when Melcher K_rot(m) or off-block anisotropic coupling is active */
-    const int max_ir = (ws->has_any_aniso_coupling || ws->include_rotation) ? 4 : 0;
-    for (int ir = 0; ir < max_ir; ++ir) {
-        if (!elasto_apply_stiffness_matvec(ctx, cs.d_sol, cs.d_res_scratch, stream)) return false;
-        cudss_residual_vec_kernel<<<blocks, threads, 0, stream>>>(
-            cs.d_rhs, cs.d_res_scratch, cs.n_dof, cs.d_res_scratch);
-        if (!elasto_rbm_project_dof_vector(ctx, cs.d_res_scratch, stream)) return false;
+    auto apply_cudss_precond = [&](const double *in_vec, double *out_vec, const char *lbl) -> bool {
         permute_vec_and_zero_pins_kernel<<<blocks, threads, 0, stream>>>(
-            cs.d_res_scratch, cs.d_perm, d_pinned_flags, cs.n_dof, cs.d_b_perm);
-        if (!run_cudss_phase_solve_ordered("ir_solve")) {
+            in_vec, cs.d_perm, d_pinned_flags, cs.n_dof, cs.d_b_perm);
+        if (!run_cudss_phase_solve_ordered(lbl)) return false;
+        unpermute_vec_kernel<<<blocks, threads, 0, stream>>>(
+            cs.d_x_perm, cs.d_inv_perm, cs.n_dof, out_vec);
+        return elasto_rbm_project_dof_vector(ctx, out_vec, stream);
+    };
+
+    /* Direct cached cuDSS solve for initial solution x0 */
+    if (!apply_cudss_precond(cs.d_rhs, cs.d_sol, "solve")) return false;
+
+    /* 4. Check exact relative residual ||K_h x0 - b|| / ||b|| (using exact full K_h incl. delta_c_anis & K_rot(m)!) */
+    if (!elasto_apply_stiffness_matvec(ctx, cs.d_sol, d_ap, stream)) return false;
+    cudss_residual_vec_kernel<<<blocks, threads, 0, stream>>>(cs.d_rhs, d_ap, cs.n_dof, d_r);
+    if (!elasto_rbm_project_dof_vector(ctx, d_r, stream)) return false;
+    cudaMemsetAsync(d_red, 0, 4u * sizeof(double), stream);
+    cudss_dot_kernel<<<blocks, threads, 0, stream>>>(d_r, d_r, cs.n_dof, &d_red[0]);
+    cudss_dot_kernel<<<blocks, threads, 0, stream>>>(cs.d_rhs, cs.d_rhs, cs.n_dof, &d_red[1]);
+
+    double init_norms[2] = {0.0, 0.0};
+    cudaError_t derr = fullmag_fdm_receipt_cuda_memcpy_async(
+        ctx, init_norms, d_red, 2u * sizeof(double), cudaMemcpyDeviceToHost, stream);
+    if (derr != cudaSuccess) { set_cudss_cuda_error(ctx, "res0.d2h", derr); return false; }
+    if (stream != nullptr) cudaStreamSynchronize(stream); else cudaDeviceSynchronize();
+    fullmag_fdm_record_control_scalar_d2h(ctx, 2u * sizeof(double));
+    fullmag_fdm_record_control_scalar_host_sync(ctx);
+
+    const double rhs_norm = std::sqrt(std::max(init_norms[1], 0.0));
+    double res_norm = std::sqrt(std::max(init_norms[0], 0.0));
+    double rel_res = (rhs_norm > 1.0e-300) ? (res_norm / rhs_norm) : 0.0;
+    const double rtol = std::max(ws->elastic_rtol, 1.0e-12);
+
+    /* 5. If exact K_h differs from SPD Cholesky factor (e.g. off-block delta_c_anis or Melcher K_rot(m)),
+     *    converge strictly via Preconditioned Conjugate Gradient (PCG) using cuDSS as M^-1! */
+    if (rhs_norm > 1.0e-300 && rel_res > rtol) {
+        if (!apply_cudss_precond(d_r, d_z, "pcg_z0")) return false;
+        fullmag_fdm_receipt_cuda_memcpy_async(
+            ctx, d_p, d_z, cs.n_dof * sizeof(double), cudaMemcpyDeviceToDevice, stream);
+        cudaMemsetAsync(&d_red[2], 0, sizeof(double), stream);
+        cudss_dot_kernel<<<blocks, threads, 0, stream>>>(d_r, d_z, cs.n_dof, &d_red[2]);
+        double rz = 0.0;
+        derr = fullmag_fdm_receipt_cuda_memcpy_async(
+            ctx, &rz, &d_red[2], sizeof(double), cudaMemcpyDeviceToHost, stream);
+        if (derr != cudaSuccess) { set_cudss_cuda_error(ctx, "pcg_rz0.d2h", derr); return false; }
+        if (stream != nullptr) cudaStreamSynchronize(stream); else cudaDeviceSynchronize();
+        fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(double));
+        fullmag_fdm_record_control_scalar_host_sync(ctx);
+
+        const uint32_t max_pcg = std::min<uint32_t>(std::max<uint32_t>(ws->elastic_max_iter, 64u), 256u);
+        for (uint32_t it = 0u; it < max_pcg && rel_res > rtol; ++it) {
+            if (!elasto_apply_stiffness_matvec(ctx, d_p, d_ap, stream)) return false;
+            if (!elasto_rbm_project_dof_vector(ctx, d_ap, stream)) return false;
+            cudaMemsetAsync(&d_red[0], 0, sizeof(double), stream);
+            cudss_dot_kernel<<<blocks, threads, 0, stream>>>(d_p, d_ap, cs.n_dof, &d_red[0]);
+            double pap = 0.0;
+            derr = fullmag_fdm_receipt_cuda_memcpy_async(
+                ctx, &pap, &d_red[0], sizeof(double), cudaMemcpyDeviceToHost, stream);
+            if (derr != cudaSuccess) { set_cudss_cuda_error(ctx, "pcg_pap.d2h", derr); return false; }
+            if (stream != nullptr) cudaStreamSynchronize(stream); else cudaDeviceSynchronize();
+            fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(double));
+            fullmag_fdm_record_control_scalar_host_sync(ctx);
+
+            if (!std::isfinite(pap) || pap <= 1.0e-300) break;
+            const double alpha = rz / pap;
+
+            cudaMemsetAsync(&d_red[0], 0, sizeof(double), stream);
+            cudss_pcg_update_xr_kernel<<<blocks, threads, 0, stream>>>(
+                d_p, d_ap, alpha, cs.n_dof, cs.d_sol, d_r, &d_red[0]);
+            if (!elasto_rbm_project_dof_vector(ctx, cs.d_sol, stream)) return false;
+
+            double r2 = 0.0;
+            derr = fullmag_fdm_receipt_cuda_memcpy_async(
+                ctx, &r2, &d_red[0], sizeof(double), cudaMemcpyDeviceToHost, stream);
+            if (derr != cudaSuccess) { set_cudss_cuda_error(ctx, "pcg_r2.d2h", derr); return false; }
+            if (stream != nullptr) cudaStreamSynchronize(stream); else cudaDeviceSynchronize();
+            fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(double));
+            fullmag_fdm_record_control_scalar_host_sync(ctx);
+
+            res_norm = std::sqrt(std::max(r2, 0.0));
+            rel_res = res_norm / rhs_norm;
+            if (rel_res <= rtol) break;
+
+            if (!apply_cudss_precond(d_r, d_z, "pcg_zk")) return false;
+            cudaMemsetAsync(&d_red[3], 0, sizeof(double), stream);
+            cudss_dot_kernel<<<blocks, threads, 0, stream>>>(d_r, d_z, cs.n_dof, &d_red[3]);
+            double rz_new = 0.0;
+            derr = fullmag_fdm_receipt_cuda_memcpy_async(
+                ctx, &rz_new, &d_red[3], sizeof(double), cudaMemcpyDeviceToHost, stream);
+            if (derr != cudaSuccess) { set_cudss_cuda_error(ctx, "pcg_rzn.d2h", derr); return false; }
+            if (stream != nullptr) cudaStreamSynchronize(stream); else cudaDeviceSynchronize();
+            fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(double));
+            fullmag_fdm_record_control_scalar_host_sync(ctx);
+
+            const double beta = (std::fabs(rz) > 1.0e-300) ? (rz_new / rz) : 0.0;
+            rz = rz_new;
+            cudss_pcg_update_p_kernel<<<blocks, threads, 0, stream>>>(d_z, beta, cs.n_dof, d_p);
+        }
+
+        /* Final true residual check against exact K_h (fail closed if unconverged!) */
+        if (!elasto_apply_stiffness_matvec(ctx, cs.d_sol, d_ap, stream)) return false;
+        cudss_residual_vec_kernel<<<blocks, threads, 0, stream>>>(cs.d_rhs, d_ap, cs.n_dof, d_r);
+        if (!elasto_rbm_project_dof_vector(ctx, d_r, stream)) return false;
+        cudaMemsetAsync(&d_red[0], 0, sizeof(double), stream);
+        cudss_dot_kernel<<<blocks, threads, 0, stream>>>(d_r, d_r, cs.n_dof, &d_red[0]);
+        double r2_fin = 0.0;
+        derr = fullmag_fdm_receipt_cuda_memcpy_async(
+            ctx, &r2_fin, &d_red[0], sizeof(double), cudaMemcpyDeviceToHost, stream);
+        if (derr != cudaSuccess) { set_cudss_cuda_error(ctx, "res_fin.d2h", derr); return false; }
+        if (stream != nullptr) cudaStreamSynchronize(stream); else cudaDeviceSynchronize();
+        fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(double));
+        fullmag_fdm_record_control_scalar_host_sync(ctx);
+        rel_res = std::sqrt(std::max(r2_fin, 0.0)) / rhs_norm;
+        if (rel_res > std::max(rtol * 100.0, 1.0e-7)) {
+            ctx.last_error = "fdm_gpu_cuda.elastic_cudss: PCG refinement failed to converge (rel_res=" +
+                             std::to_string(rel_res) + ", rtol=" + std::to_string(rtol) + ")";
             return false;
         }
-        unpermute_vec_kernel<<<blocks, threads, 0, stream>>>(
-            cs.d_x_perm, cs.d_inv_perm, cs.n_dof, cs.d_res_scratch);
-        cudss_axpy_kernel<<<blocks, threads, 0, stream>>>(cs.d_sol, cs.d_res_scratch, cs.n_dof);
-        if (!elasto_rbm_project_dof_vector(ctx, cs.d_sol, stream)) return false;
     }
 
     /* 6. Scatter equilibrium u_dof -> padded ws->u and refresh boundary ghost shear strains! */
@@ -1014,13 +1210,7 @@ bool elasto_cudss_solve(
     cudaMemsetAsync(ws->v.y, 0, ws->padded_fy_count * sizeof(double), stream);
     cudaMemsetAsync(ws->v.z, 0, ws->padded_fz_count * sizeof(double), stream);
 
-    /* Compute relative residual norm ||K_h u - b|| / ||b|| on device (no full-vector D2H!) */
-    if (!elasto_apply_stiffness_matvec(ctx, cs.d_sol, cs.d_res_scratch, stream)) return false;
-    cudaMemsetAsync(&ws->d_energy_reduce[6], 0, 2u * sizeof(double), stream);
-    cudss_residual_reduce_kernel<<<blocks, threads, 0, stream>>>(
-        cs.d_res_scratch, cs.d_rhs, cs.n_dof, &ws->d_energy_reduce[6], &ws->d_energy_reduce[7]);
-
-    ws->last_residual_norm = 0.0;
+    ws->last_residual_norm = rel_res;
     fullmag_fdm_mark_device_operator(ctx, FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) { set_cudss_cuda_error(ctx, "solve", err); return false; }

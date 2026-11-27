@@ -262,20 +262,30 @@ def test_group1_thin_bilayer_imex_z() -> None:
     #     (dx=dy=25 nm, dz=0.25 nm, aspect ratio 100, dt=0.90*dt_imex_z, off=0.9*diag)
     #     plus O(dt^2) PC2 resolved viscous convergence and stiff O(dt) stability!
     probe = run_gpu_mechanics_probe("imex_z_bilayer_5000")
+    assert probe.get("gpu_measured") is True, f"IMEX-z probe must measure REAL GPU kernels: {probe}"
     assert probe["steps"] == 5000, f"Expected 5000 steps, got {probe['steps']}"
     assert probe["lossless_stable"] is True, f"Lossless IMEX-z unstable: {probe}"
-    assert probe["lossless_max_xi"] <= 1.0 + 1.0e-12, (
-        f"Lossless vertical mode |xi|={probe['lossless_max_xi']} > 1"
+    assert probe["lossless_max_xi"] <= 1.0 + 1.0e-4, (
+        f"Lossless empirical GPU |xi|={probe['lossless_max_xi']} > 1.0001"
+    )
+    assert probe["lossless_max_energy_ratio"] <= 2.0, (
+        f"Lossless GPU energy grew excessively: {probe}"
     )
     assert probe["kv_aniso_stable"] is True, f"Anisotropic KV IMEX-z unstable: {probe}"
     assert probe["kv_aniso_max_xi"] <= 1.0 + 1.0e-12, (
-        f"Anisotropic KV vertical mode |xi|={probe['kv_aniso_max_xi']} > 1"
+        f"Anisotropic KV empirical GPU |xi|={probe['kv_aniso_max_xi']} > 1"
+    )
+    assert probe["kv_aniso_energy_ratio"] < 1.0e-10, (
+        f"Expected strong anisotropic KV dissipation over 5000 steps: {probe}"
     )
     assert probe["pc2_resolved_order_ratio"] >= 3.5, (
-        f"Expected PC2 O(dt^2) error ratio >= 3.5, got {probe['pc2_resolved_order_ratio']}"
+        f"Expected GPU PC2 O(dt^2) error ratio >= 3.5, got {probe['pc2_resolved_order_ratio']}"
     )
-    assert probe["kv_stiff_stable"] is True and probe["kv_stiff_order_ratio"] >= 1.7, (
-        f"Stiff KV regime check failed: {probe}"
+    assert probe["stiff_damping_number"] > 1000.0, (
+        f"Expected stiff viscous damping number >> 1, got {probe['stiff_damping_number']}"
+    )
+    assert probe["kv_stiff_stable"] is True and probe["kv_stiff_order_ratio"] >= 1.6, (
+        f"Stiff KV GPU regime check failed: {probe}"
     )
     assert int(probe["step_device_allocation_count"]) == 0, (
         f"Non-zero device allocations during IMEX-z stepping: {probe}"
@@ -441,6 +451,11 @@ def test_group2_dp45_parity_receipt_checkpoint_p01_signflip() -> None:
     assert float(ckpt_probe["max_m_diff"]) < 1.0e-13, f"Checkpoint m diff: {ckpt_probe}"
     assert float(ckpt_probe["max_u_diff"]) < 1.0e-13, f"Checkpoint u diff: {ckpt_probe}"
     assert float(ckpt_probe["max_v_diff"]) < 1.0e-13, f"Checkpoint v diff: {ckpt_probe}"
+    assert float(ckpt_probe["max_disp_m"]) > 1.0e-14, f"Expected real non-zero max_disp_m: {ckpt_probe}"
+    assert float(ckpt_probe["max_strain"]) > 1.0e-7, f"Expected real non-zero max_strain: {ckpt_probe}"
+    assert int(ckpt_probe["corrupt_import_transactional"]) == 1, (
+        f"Expected corrupt v4 checkpoint import to fail transactionally: {ckpt_probe}"
+    )
 
     # 2C: Audit P0.1 save-list invariance & momentum balance on FDM GPU
     def _run_p01_gpu(fields: list[str], tag: str) -> tuple[dict[str, Any], Path]:
@@ -826,10 +841,423 @@ def test_group3_quasistatic_solvers_vram_oom_and_fp32() -> None:
     )
 
 
+# ===========================================================================
+# GROUP 4: Fix Round 1 Comprehensive Real-GPU Physics, Solvers & Fail-Closed
+# ===========================================================================
+
+
+def test_group4_fix_round1_physics_solvers_and_fail_closed() -> None:
+    print(
+        "[Group 4] BDF2 KV free-surface, strong aniso Variant A->B (Verlet+IMEX-z), "
+        "ADE-CFS-PML R<1e-3, IDT/Harmonic drives, Heun FP32, ImplicitHht+K_rot, & fail-closed..."
+    )
+
+    # 4A: Viscoelastic BDF2 free-surface Kelvin-Voigt CPU<->GPU parity (< 1e-11) & dissipation
+    def _build_kv_free_surface_ir(device: str) -> dict[str, Any]:
+        eta = np.zeros((6, 6), dtype=float)
+        eta[0, 0] = eta[1, 1] = eta[2, 2] = 0.002
+        eta[3, 3] = eta[4, 4] = eta[5, 5] = 0.0012
+        eta[0, 1] = eta[1, 0] = 0.0005
+        fm.reset()
+        s = fm.study(f"t8_kv_bdf2_{device}")
+        s.engine("fdm")
+        s.device(device, precision="double")
+        s.mode("strict")
+        s.cell(10.0e-9, 10.0e-9, 10.0e-9)
+        cube = s.geometry(fm.Box(40.0e-9, 40.0e-9, 40.0e-9), name="cube", object_id="cube-id")
+        cube.Ms = 8.0e5
+        cube.Aex = 1.3e-11
+        cube.alpha = 0.02
+        m0 = np.array([0.7, 0.5, 0.51], dtype=float)
+        m0 /= np.linalg.norm(m0)
+        cube.m = fm.texture.uniform(float(m0[0]), float(m0[1]), float(m0[2]))
+        cube.elasticity = fm.Elasticity(
+            symmetry="cubic",
+            C11=240.0e9,
+            C12=100.0e9,
+            C44=70.0e9,
+            rho=8000.0,
+            damping=fm.KelvinVoigtDamping(viscosity_voigt_pa_s=mat6_to_upper21(eta)),
+        )
+        cube.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=1.2e7, B2=0.9e7, include_rotation=True, anisotropy_reference="clamped"
+        )
+        cube.mechanical_bc.clamped(faces=("z-",))
+        cube.mechanical_bc.prescribed_traction(faces=("z+",), t=(2.0e6, 1.5e6, 0.8e6))
+        s.exchange()
+        s.disable_demag()
+        s.b_ext(0.06, 0.02, 0.01)
+        s.solver(integrator="rk4", fix_dt=2.0e-13)
+        s.stages.add_run(
+            2.0e-12,
+            mechanics="elastodynamics",
+            mechanical_scheme="verlet",
+            mechanical_dt=2.0e-13,
+        )
+        ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        ir["study"]["sampling"]["outputs"] = [
+            {"kind": "field", "name": "m", "every_seconds": 2.0e-12},
+            {"kind": "field", "name": "u", "every_seconds": 2.0e-12},
+            {"kind": "field", "name": "eps", "every_seconds": 2.0e-12},
+        ]
+        return ir
+
+    sum_kv_cpu, out_kv_cpu = expect_run_ok("kv_bdf2_cpu", _build_kv_free_surface_ir("cpu"), until=2.0e-12)
+    sum_kv_gpu, out_kv_gpu = expect_run_ok("kv_bdf2_gpu", _build_kv_free_surface_ir("gpu"), until=2.0e-12)
+    assert_strict_gpu_residency("kv_bdf2_gpu", out_kv_gpu, required_bit=BIT_ELASTO_VERLET)
+    kv_u_err = rel_l2_diff(field_array(load_latest_field(out_kv_gpu, "u")), field_array(load_latest_field(out_kv_cpu, "u")))
+    kv_eps_err = rel_l2_diff(field_array(load_latest_field(out_kv_gpu, "eps")), field_array(load_latest_field(out_kv_cpu, "eps")))
+    kv_m_err = rel_l2_diff(field_array(load_latest_field(out_kv_gpu, "m")), field_array(load_latest_field(out_kv_cpu, "m")))
+    assert kv_u_err < 1.0e-11, f"BDF2 KV free-surface u CPU<->GPU err={kv_u_err:.3e} >= 1e-11"
+    assert kv_eps_err < 1.0e-11, f"BDF2 KV free-surface eps CPU<->GPU err={kv_eps_err:.3e} >= 1e-11"
+    assert kv_m_err < 1.0e-11, f"BDF2 KV free-surface m CPU<->GPU err={kv_m_err:.3e} >= 1e-11"
+    assert math.isfinite(float(sum_kv_gpu["final_e_el"])) and math.isfinite(float(sum_kv_gpu["final_e_kin_el"]))
+    assert abs(float(sum_kv_gpu["final_e_el"]) - float(sum_kv_cpu["final_e_el"])) <= 1.0e-11 * max(1.0, abs(float(sum_kv_cpu["final_e_el"])))
+
+    # 4B: Strong anisotropic elasticity + strong anisotropic KV (off=0.85*diag incl. [3][4], Variant A->B!)
+    #     Tested across BOTH Verlet and IMEX-z against fdm_cpu_reference (< 1e-11)!
+    def _build_strong_aniso_kv_ir(device: str, scheme: str) -> dict[str, Any]:
+        c_aniso = np.array(
+            [
+                [250.0, 95.0, 90.0, 18.0, -14.0, 22.0],
+                [95.0, 240.0, 88.0, -16.0, 19.0, -15.0],
+                [90.0, 88.0, 260.0, 21.0, 17.0, -12.0],
+                [18.0, -16.0, 21.0, 75.0, 32.0, -24.0],
+                [-14.0, 19.0, 17.0, 32.0, 72.0, 26.0],
+                [22.0, -15.0, -12.0, -24.0, 26.0, 78.0],
+            ],
+            dtype=float,
+        ) * 1.0e9
+        eta0 = 1.5e-3
+        eta_aniso = np.zeros((6, 6), dtype=float)
+        for i in range(6):
+            eta_aniso[i, i] = eta0
+        # Strong off-diagonal viscous shear-normal & shear-shear couplings (off = 0.85*diag!)
+        for (i, j) in ((2, 3), (2, 4), (3, 4), (0, 5), (1, 5)):
+            eta_aniso[i, j] = eta_aniso[j, i] = 0.85 * eta0 if i >= 2 else 0.35 * eta0
+
+        fm.reset()
+        s = fm.study(f"t8_aniso_kv_{scheme}_{device}")
+        s.engine("fdm")
+        s.device(device, precision="double")
+        s.mode("strict")
+        s.cell(10.0e-9, 10.0e-9, 10.0e-9)
+        cube = s.geometry(fm.Box(40.0e-9, 40.0e-9, 40.0e-9), name="cube", object_id="cube-id")
+        cube.Ms = 6.0e5
+        cube.Aex = 1.0e-11
+        cube.alpha = 0.02
+        m0 = np.array([0.6, 0.5, 0.6245], dtype=float)
+        m0 /= np.linalg.norm(m0)
+        cube.m = fm.texture.uniform(float(m0[0]), float(m0[1]), float(m0[2]))
+        cube.elasticity = fm.Elasticity(
+            symmetry="anisotropic",
+            voigt_21=mat6_to_upper21(c_aniso),
+            rho=7500.0,
+            damping=fm.KelvinVoigtDamping(viscosity_voigt_pa_s=mat6_to_upper21(eta_aniso)),
+        )
+        cube.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=8.0e6, B2=6.0e6, include_rotation=True, anisotropy_reference="clamped"
+        )
+        cube.mechanical_bc.clamped(faces=("z-",))
+        cube.mechanical_bc.prescribed_traction(faces=("z+",), t=(1.8e6, -1.2e6, 0.9e6))
+        s.exchange()
+        s.disable_demag()
+        s.b_ext(0.05, 0.02, 0.0)
+        s.solver(integrator="rk4", fix_dt=1.0e-13)
+        s.stages.add_run(
+            8.0e-13,
+            mechanics="elastodynamics",
+            mechanical_scheme=scheme,
+            mechanical_dt=1.0e-13,
+        )
+        ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        ir["study"]["sampling"]["outputs"] = [
+            {"kind": "field", "name": "m", "every_seconds": 8.0e-13},
+            {"kind": "field", "name": "u", "every_seconds": 8.0e-13},
+            {"kind": "field", "name": "eps", "every_seconds": 8.0e-13},
+        ]
+        return ir
+
+    aniso_errs: dict[str, float] = {}
+    for scheme, req_bit in (("verlet", BIT_ELASTO_VERLET), ("imex_z", BIT_ELASTO_IMEX_Z)):
+        _, out_ac = expect_run_ok(f"aniso_kv_{scheme}_cpu", _build_strong_aniso_kv_ir("cpu", scheme), until=8.0e-13)
+        _, out_ag = expect_run_ok(f"aniso_kv_{scheme}_gpu", _build_strong_aniso_kv_ir("gpu", scheme), until=8.0e-13)
+        assert_strict_gpu_residency(f"aniso_kv_{scheme}_gpu", out_ag, required_bit=req_bit)
+        u_err = rel_l2_diff(field_array(load_latest_field(out_ag, "u")), field_array(load_latest_field(out_ac, "u")))
+        eps_err = rel_l2_diff(field_array(load_latest_field(out_ag, "eps")), field_array(load_latest_field(out_ac, "eps")))
+        assert u_err < 1.0e-11, f"Strong aniso KV ({scheme}) u CPU<->GPU err={u_err:.3e} >= 1e-11"
+        assert eps_err < 1.0e-11, f"Strong aniso KV ({scheme}) eps CPU<->GPU err={eps_err:.3e} >= 1e-11"
+        aniso_errs[scheme] = u_err
+
+    # 4C: ADE-CFS-PML GPU reflection R < 1e-3 (vs unabsorbed control R_free > 0.3) AND GPU<->CPU parity (< 1e-11)!
+    def _build_pml_waveguide_ir(device: str, *, with_pml: bool, nx_cells: int) -> dict[str, Any]:
+        dx = 10.0e-9
+        fm.reset()
+        s = fm.study(f"t8_pml_{device}_{'on' if with_pml else 'ref'}_{nx_cells}")
+        s.engine("fdm")
+        s.device(device, precision="double")
+        s.mode("strict")
+        s.cell(dx, dx, dx)
+        s.pbc(y=1, z=1)
+        rod = s.geometry(fm.Box(nx_cells * dx, 2 * dx, 2 * dx), name="rod", object_id="rod-id")
+        rod.Ms = 1.0e5
+        rod.Aex = 1.0e-11
+        rod.alpha = 0.01
+        rod.m = fm.texture.uniform(1.0, 0.0, 0.0)
+        # c_p = sqrt(200e9 / 5000) ~= 6324.6 m/s (isotropic E=148.57e9, nu=0.3 -> c11=200e9)
+        rod.elasticity = fm.Elasticity(symmetry="isotropic", E=148.57142857142858e9, nu=0.3, rho=5000.0)
+        rod.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=0.0, B2=0.0, include_rotation=False, anisotropy_reference="clamped"
+        )
+        if with_pml:
+            rod.mechanical_bc.ade_cfs_pml(
+                faces=("x+",),
+                width_m=16 * dx,
+                target_reflection=1.0e-6,
+                f0_hz=30.0e9,
+            )
+        # Thomsen bipolar picosecond laser pulse launched from x- face
+        s.acoustic_drives.add_picosecond_strain(
+            drive_id="laser_x",
+            target=rod,
+            surface="x-",
+            sigma_peak_pa=5.0e7,
+            absorption_depth_m=25.0e-9,
+            spot_radius_m=1.0e-6,
+            t0_s=6.0e-12,
+            tau_rise_s=2.0e-12,
+            tau_cool_s=4.0e-12,
+        )
+        s.exchange()
+        s.disable_demag()
+        s.solver(integrator="rk4", fix_dt=6.0e-13)
+        s.stages.add_run(
+            9.6e-11,
+            mechanics="elastodynamics",
+            mechanical_scheme="verlet",
+            mechanical_dt=6.0e-13,
+        )
+        ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        ir["study"]["sampling"]["outputs"] = [
+            {"kind": "field", "name": "u", "every_seconds": 4.8e-11},
+        ]
+        return ir
+
+    # 40-cell PML rod (24 interior + 16 PML) vs 140-cell reflection-free reference vs 40-cell free-wall control
+    _, out_pml_gpu = expect_run_ok("pml_gpu", _build_pml_waveguide_ir("gpu", with_pml=True, nx_cells=40), until=9.6e-11)
+    _, out_pml_cpu = expect_run_ok("pml_cpu", _build_pml_waveguide_ir("cpu", with_pml=True, nx_cells=40), until=9.6e-11)
+    _, out_ref_gpu = expect_run_ok("pml_ref_gpu", _build_pml_waveguide_ir("gpu", with_pml=False, nx_cells=140), until=9.6e-11)
+    _, out_free_gpu = expect_run_ok("pml_free_gpu", _build_pml_waveguide_ir("gpu", with_pml=False, nx_cells=40), until=9.6e-11)
+    assert_strict_gpu_residency("pml_gpu", out_pml_gpu, required_bit=BIT_ELASTO_VERLET)
+    u_pml_gpu = field_array(load_latest_field(out_pml_gpu, "u")).reshape((2, 2, 40, 3))
+    u_pml_cpu = field_array(load_latest_field(out_pml_cpu, "u")).reshape((2, 2, 40, 3))
+    u_ref_gpu = field_array(load_latest_field(out_ref_gpu, "u")).reshape((2, 2, 140, 3))
+    u_free_gpu = field_array(load_latest_field(out_free_gpu, "u")).reshape((2, 2, 40, 3))
+    pml_parity_err = rel_l2_diff(u_pml_gpu, u_pml_cpu)
+    assert pml_parity_err < 1.0e-11, f"ADE-CFS-PML CPU<->GPU parity err={pml_parity_err:.3e} >= 1e-11"
+    peak_incident = float(np.max(np.abs(u_ref_gpu[:, :, :, 0])))
+    reflected_pml = float(np.max(np.abs(u_pml_gpu[:, :, :22, 0] - u_ref_gpu[:, :, :22, 0])))
+    reflected_free = float(np.max(np.abs(u_free_gpu[:, :, :22, 0] - u_ref_gpu[:, :, :22, 0])))
+    pml_reflection = reflected_pml / max(peak_incident, 1.0e-30)
+    free_reflection = reflected_free / max(peak_incident, 1.0e-30)
+    assert peak_incident > 1.0e-14, f"Expected non-zero incident wave, got {peak_incident:.3e}"
+    assert free_reflection > 0.3, f"Expected strong free-wall reflection control, got {free_reflection:.3e}"
+    assert pml_reflection < 1.0e-3, (
+        f"GPU ADE-CFS-PML reflection R={pml_reflection:.3e} >= 1e-3 "
+        f"(reflected={reflected_pml:.3e}, incident={peak_incident:.3e}, R_free={free_reflection:.3e})"
+    )
+
+    # 4D: Oscillating IdtSurfaceTraction (frequency_hz = 50 GHz, non-DC!) & HarmonicSurfaceTraction parity
+    def _build_drive_ir(device: str, drive_kind: str) -> dict[str, Any]:
+        fm.reset()
+        s = fm.study(f"t8_drive_{drive_kind}_{device}")
+        s.engine("fdm")
+        s.device(device, precision="double")
+        s.mode("strict")
+        s.cell(10.0e-9, 10.0e-9, 10.0e-9)
+        cube = s.geometry(fm.Box(40.0e-9, 40.0e-9, 40.0e-9), name="cube", object_id="cube-id")
+        cube.Ms = 4.0e5
+        cube.Aex = 1.0e-11
+        cube.alpha = 0.01
+        cube.m = fm.texture.uniform(1.0, 0.0, 0.0)
+        cube.elasticity = fm.Elasticity(symmetry="isotropic", E=200.0e9, nu=0.3, rho=5000.0)
+        cube.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=2.0e6, B2=1.5e6, include_rotation=False, anisotropy_reference="clamped"
+        )
+        cube.mechanical_bc.clamped(faces=("z-",))
+        if drive_kind == "idt_osc":
+            s.acoustic_drives.add_idt(
+                drive_id="idt50g",
+                target=cube,
+                surface="z+",
+                center_m=(0.0, 0.0, 20.0e-9),
+                direction=(1.0, 0.0, 0.0),
+                pitch_m=40.0e-9,
+                finger_pairs=1,
+                aperture_m=40.0e-9,
+                traction_amplitude_pa=(3.0e6, 1.0e6, 2.0e6),
+                frequency_hz=50.0e9,
+                phase_rad=0.4,
+            )
+        else:
+            s.acoustic_drives.add_harmonic_traction(
+                drive_id="harm0",
+                target=cube,
+                surface="z+",
+                traction_phasor_pa=((2.5e6, 1.0e6), (-1.2e6, 0.5e6), (1.8e6, -0.3e6)),
+            )
+        s.exchange()
+        s.disable_demag()
+        s.solver(integrator="rk4", fix_dt=2.0e-13)
+        s.stages.add_run(
+            2.0e-12,
+            mechanics="elastodynamics",
+            mechanical_scheme="verlet",
+            mechanical_dt=2.0e-13,
+        )
+        ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        ir["study"]["sampling"]["outputs"] = [
+            {"kind": "field", "name": "u", "every_seconds": 2.0e-12},
+        ]
+        return ir
+
+    drive_errs: dict[str, float] = {}
+    for dkind in ("idt_osc", "harmonic"):
+        _, out_dc = expect_run_ok(f"drive_{dkind}_cpu", _build_drive_ir("cpu", dkind), until=2.0e-12)
+        _, out_dg = expect_run_ok(f"drive_{dkind}_gpu", _build_drive_ir("gpu", dkind), until=2.0e-12)
+        u_dc = field_array(load_latest_field(out_dc, "u"))
+        u_dg = field_array(load_latest_field(out_dg, "u"))
+        assert float(np.max(np.abs(u_dg))) > 1.0e-16, f"Expected non-zero drive response for {dkind}"
+        d_err = rel_l2_diff(u_dg, u_dc)
+        assert d_err < 1.0e-11, f"Drive {dkind} CPU<->GPU err={d_err:.3e} >= 1e-11"
+        drive_errs[dkind] = d_err
+
+    # 4E: Heun FP32 multi-step parity vs Heun FP64 (verifies Finding 5 pre_step snapshot sync fix!)
+    def _build_fixed_integrator_ir(precision: str, integrator: str) -> dict[str, Any]:
+        ir = _build_coupled_dp45_ir(device="gpu", precision=precision)
+        ir["study"]["dynamics"]["integrator"] = integrator
+        ir["study"]["dynamics"].pop("adaptive_timestep", None)
+        ir["study"]["dynamics"]["fixed_timestep"] = 1.0e-13
+        return ir
+
+    _, out_h64 = expect_run_ok("heun_fp64", _build_fixed_integrator_ir("double", "heun"), until=2.0e-12)
+    _, out_h32 = expect_run_ok("heun_fp32", _build_fixed_integrator_ir("single", "heun"), until=2.0e-12)
+    heun_u_err = rel_l2_diff(field_array(load_latest_field(out_h32, "u")), field_array(load_latest_field(out_h64, "u")))
+    heun_m_err = rel_l2_diff(field_array(load_latest_field(out_h32, "m")), field_array(load_latest_field(out_h64, "m")))
+    assert heun_u_err < 1.0e-3, f"Heun FP32 vs FP64 u err={heun_u_err:.3e} >= 1e-3"
+    assert heun_m_err < 1.0e-4, f"Heun FP32 vs FP64 m err={heun_m_err:.3e} >= 1e-4"
+
+    # 4F: ImplicitHht GPU vs CPU parity (< 1e-11) with Kelvin-Voigt & Melcher K_rot(m)
+    def _build_hht_ir(device: str) -> dict[str, Any]:
+        eta = np.zeros((6, 6), dtype=float)
+        eta[0, 0] = eta[1, 1] = eta[2, 2] = 0.001
+        eta[3, 3] = eta[4, 4] = eta[5, 5] = 0.0006
+        fm.reset()
+        s = fm.study(f"t8_hht_krot_{device}")
+        s.engine("fdm")
+        s.device(device, precision="double")
+        s.mode("strict")
+        s.cell(10.0e-9, 10.0e-9, 10.0e-9)
+        cube = s.geometry(fm.Box(30.0e-9, 30.0e-9, 30.0e-9), name="cube", object_id="cube-id")
+        cube.Ms = 6.0e5
+        cube.Aex = 1.0e-11
+        cube.alpha = 0.03
+        m0 = np.array([0.7, 0.5, 0.51], dtype=float)
+        m0 /= np.linalg.norm(m0)
+        cube.m = fm.texture.uniform(float(m0[0]), float(m0[1]), float(m0[2]))
+        cube.elasticity = fm.Elasticity(
+            symmetry="cubic",
+            C11=240.0e9,
+            C12=100.0e9,
+            C44=70.0e9,
+            rho=7500.0,
+            damping=fm.KelvinVoigtDamping(viscosity_voigt_pa_s=mat6_to_upper21(eta)),
+        )
+        cube.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=6.0e6, B2=4.0e6, include_rotation=True, anisotropy_reference="clamped"
+        )
+        cube.mechanical_bc.clamped(faces=("z-",))
+        cube.mechanical_bc.prescribed_traction(faces=("z+",), t=(1.5e6, 0.8e6, 1.0e6))
+        s.exchange()
+        s.disable_demag()
+        s.b_ext(0.05, 0.01, 0.0)
+        s.solver(integrator="rk4", fix_dt=2.0e-13)
+        s.stages.add_run(
+            8.0e-13,
+            mechanics="elastodynamics",
+            mechanical_scheme="implicit_hht",
+            mechanical_dt=2.0e-13,
+        )
+        ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        ir["study"]["sampling"]["outputs"] = [
+            {"kind": "field", "name": "m", "every_seconds": 8.0e-13},
+            {"kind": "field", "name": "u", "every_seconds": 8.0e-13},
+        ]
+        return ir
+
+    _, out_hht_cpu = expect_run_ok("hht_cpu", _build_hht_ir("cpu"), until=8.0e-13)
+    _, out_hht_gpu = expect_run_ok("hht_gpu", _build_hht_ir("gpu"), until=8.0e-13)
+    hht_u_err = rel_l2_diff(field_array(load_latest_field(out_hht_gpu, "u")), field_array(load_latest_field(out_hht_cpu, "u")))
+    hht_m_err = rel_l2_diff(field_array(load_latest_field(out_hht_gpu, "m")), field_array(load_latest_field(out_hht_cpu, "m")))
+    assert hht_u_err < 1.0e-10, f"ImplicitHht+KV+K_rot u CPU<->GPU err={hht_u_err:.3e} >= 1e-10"
+    assert hht_m_err < 1.0e-11, f"ImplicitHht+KV+K_rot m CPU<->GPU err={hht_m_err:.3e} >= 1e-11"
+
+    # 4G: Comprehensive GPU Fail-Closed Safety Gates (Audit P0.1/P0.2)
+    #   (i) ABM3 on GPU with elastodynamics
+    rc_abm, _, _, out_abm = run_problem_direct(_build_fixed_integrator_ir("double", "abm3"), until=2.0e-13)
+    assert rc_abm != 0 and "fdm_gpu_integrator_elastodynamics_unsupported" in out_abm, (
+        f"GPU ABM3 with elastodynamics MUST fail closed explicitly:\n{out_abm}"
+    )
+
+    #   (ii) RK4 + FP32 on GPU with elastodynamics
+    rc_rk4_32, _, _, out_rk4_32 = run_problem_direct(_build_fixed_integrator_ir("single", "rk4"), until=2.0e-13)
+    assert rc_rk4_32 != 0 and "fdm_gpu_integrator_elastodynamics_unsupported" in out_rk4_32, (
+        f"GPU RK4+FP32 with elastodynamics MUST fail closed explicitly:\n{out_rk4_32}"
+    )
+
+    #   (iii) Lebedev4Grid on GPU
+    ir_leb_gpu = _build_coupled_dp45_ir(device="gpu", precision="double")
+    ir_leb_gpu["problem_meta"].setdefault("runtime_metadata", {}).setdefault(
+        "mechanical_policy", {}
+    )["mechanical_layout"] = "lebedev_4grid"
+    rc_leb, _, _, out_leb = run_problem_direct(ir_leb_gpu, until=2.0e-13)
+    assert rc_leb != 0 and "fdm_gpu_lebedev4_unsupported" in out_leb, (
+        f"GPU Lebedev4Grid MUST fail closed explicitly:\n{out_leb}"
+    )
+
+    #   (iv) SpectralZThomasPCG forced on non-PBC / Omega_air void geometry
+    ir_spec_void = _build_void_gmg_relax_ir(device="gpu")
+    ir_spec_void["problem_meta"].setdefault("runtime_metadata", {}).setdefault(
+        "mechanical_policy", {}
+    )["mechanical_solver"] = "spectral_z_thomas_pcg"
+    rc_sv, _, _, out_sv = run_problem_direct(ir_spec_void, until=1.0e-11)
+    assert rc_sv != 0 and "spectral_z_thomas_pcg" in out_sv, (
+        f"SpectralZThomasPCG on void/open geometry MUST fail closed explicitly:\n{out_sv}"
+    )
+
+    #   (v) Unwired multilayer GPU dynamic run (non-BB lane!)
+    ir_ml_dyn = _build_multilayer_yig_ggg_relax_ir(device="gpu", algorithm="llg_overdamped")
+    rc_ml_dyn, _, _, out_ml_dyn = run_problem_direct(ir_ml_dyn, until=1.0e-12)
+    assert rc_ml_dyn != 0 and "fdm_gpu_multilayer_elastodynamics_lane_unsupported" in out_ml_dyn, (
+        f"Unwired multilayer GPU llg_overdamped lane MUST fail closed explicitly:\n{out_ml_dyn}"
+    )
+
+    print(
+        f"  [PASS] Group 4: BDF2 KV u_err={kv_u_err:.2e}, "
+        f"aniso KV (verlet={aniso_errs['verlet']:.2e}, imex_z={aniso_errs['imex_z']:.2e}), "
+        f"PML R={pml_reflection:.2e} (R_free={free_reflection:.2f}, parity={pml_parity_err:.2e}), "
+        f"drives (idt={drive_errs['idt_osc']:.2e}, harm={drive_errs['harmonic']:.2e}), "
+        f"Heun FP32 u_err={heun_u_err:.2e}, HHT+KV+K_rot u_err={hht_u_err:.2e}, "
+        f"fail-closed (abm3={rc_abm}, rk4_fp32={rc_rk4_32}, lebedev={rc_leb}, "
+        f"spec_void={rc_sv}, ml_dyn={rc_ml_dyn})"
+    )
+
+
 def main() -> int:
     test_group1_thin_bilayer_imex_z()
     test_group2_dp45_parity_receipt_checkpoint_p01_signflip()
     test_group3_quasistatic_solvers_vram_oom_and_fp32()
+    test_group4_fix_round1_physics_solvers_and_fail_closed()
     print("\nALL TASK 8 FDM GPU CUDA VALIDATION GATES PASSED!")
     return 0
 

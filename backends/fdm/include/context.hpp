@@ -2808,12 +2808,19 @@ inline void restore_m_from_tmp(Context &ctx) {
     cudaMemcpy(ctx.m.z, ctx.tmp.z, bytes, cudaMemcpyDeviceToDevice);
 }
 
+namespace elastodynamics {
+bool elasto_restore_state_from_pre_step(Context &ctx, cudaStream_t stream);
+} // namespace elastodynamics
+
 inline void abort_step_after_interrupt(Context &ctx, bool invalidate_fsal = true) {
     ctx.step_interrupted = true;
     if (invalidate_fsal) {
         ctx.fsal_valid = false;
     }
     restore_m_from_tmp(ctx);
+    if (ctx.elasto_ws != nullptr) {
+        (void)elastodynamics::elasto_restore_state_from_pre_step(ctx, nullptr);
+    }
 }
 
 inline bool abort_step_from_tmp(Context &ctx, bool invalidate_fsal = true) {

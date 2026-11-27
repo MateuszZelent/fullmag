@@ -464,12 +464,14 @@ void launch_heun_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
     if (ctx.elasto_ws != nullptr) {
         auto *ws = ctx.elasto_ws;
+        if (ws->mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (!elastodynamics::elasto_sync_fp32_from_fp64(ctx, nullptr)) return;
+        }
         if (!elastodynamics::elasto_snapshot_state_to_pre_step(ctx, nullptr)) return;
         if (ws->mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
             if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time, false, nullptr)) return;
         } else {
-            if (!elastodynamics::elasto_sync_fp32_from_fp64(ctx, nullptr) ||
-                !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.tmp, ws->d_hermite_m0, nullptr) ||
+            if (!elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.tmp, ws->d_hermite_m0, nullptr) ||
                 !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
                 !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time, true, nullptr)) {
                 return;
@@ -603,7 +605,7 @@ void launch_heun_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
                     ctx, step_start_time, dt, c_heun, 2u,
                     ws->d_hermite_m0, ws->d_hermite_h_dm0,
                     ws->d_hermite_m1, ws->d_hermite_h_dm1,
-                    1.0e-15, 1.0e-5, eta_u, nullptr) ||
+                    ws->adaptive_u_atol_m, ws->adaptive_u_rtol, eta_u, nullptr) ||
                 !elastodynamics::elasto_push_magnetization_to_mech(ctx, ctx.m, ws->d_cell_m_mech, nullptr) ||
                 !elastodynamics::elasto_compute_h_mel_and_energies(ctx, step_start_time + dt, true, nullptr)) {
                 return;

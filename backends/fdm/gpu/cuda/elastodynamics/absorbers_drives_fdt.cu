@@ -187,6 +187,24 @@ __global__ void apply_drive_cell_stresses_kernel(
     }
 }
 
+__global__ void apply_drive_cell_stresses_voigt_kernel(
+    const DeviceDriveCellStressEntry *__restrict__ entries,
+    uint32_t count,
+    const double *__restrict__ factors,
+    double *__restrict__ cell_drive_stress_voigt)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const auto &e = entries[i];
+    const double g = factors[2u * e.drive_idx + 0u];
+    if (g != 0.0) {
+        const double s = g * e.peak_iso_stress_pa;
+        atomicAdd(&cell_drive_stress_voigt[6u * e.cell_idx + 0u], s);
+        atomicAdd(&cell_drive_stress_voigt[6u * e.cell_idx + 1u], s);
+        atomicAdd(&cell_drive_stress_voigt[6u * e.cell_idx + 2u], s);
+    }
+}
+
 __global__ void apply_drive_face_forces_kernel(
     const DeviceDriveFaceEntry *__restrict__ entries,
     uint32_t count,
@@ -690,7 +708,12 @@ bool elasto_absorbers_drives_init(
 void elasto_absorbers_drives_free(Context &ctx) {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr) return;
-    auto freep = [](auto *&p) { if (p != nullptr) { cudaFree(p); p = nullptr; } };
+    auto freep = [&](auto *&p) {
+        if (p != nullptr) {
+            (void)context_gpu_workspace_cuda_free(ctx, p);
+            p = nullptr;
+        }
+    };
     freep(ws->pml.psi_cell_eps); freep(ws->pml.psi_cell_eps_pre); freep(ws->pml.psi_cell_eps_pred);
     freep(ws->pml.psi_face_x); freep(ws->pml.psi_face_y); freep(ws->pml.psi_face_z);
     freep(ws->pml.psi_face_x_pre); freep(ws->pml.psi_face_y_pre); freep(ws->pml.psi_face_z_pre);
@@ -747,6 +770,23 @@ bool elasto_apply_drive_cell_stresses(Context &ctx, double *d_cell_sigma_norm, c
         ws->drives.d_drive_factors, d_cell_sigma_norm);
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) { set_abs_cuda_error(ctx, "drive_cells", err); return false; }
+    return true;
+}
+
+bool elasto_apply_drive_cell_stresses_voigt(
+    Context &ctx, double *d_cell_drive_stress_voigt, cudaStream_t stream)
+{
+    auto *ws = ctx.elasto_ws;
+    if (ws == nullptr || d_cell_drive_stress_voigt == nullptr) return true;
+    if (!ws->drives.has_cell_stresses || ws->drives.cell_entry_count == 0u) return true;
+    cudaMemsetAsync(d_cell_drive_stress_voigt, 0, 6u * ws->n_cells * sizeof(double), stream);
+    const uint32_t threads = 256u;
+    const uint32_t blocks = (ws->drives.cell_entry_count + threads - 1u) / threads;
+    apply_drive_cell_stresses_voigt_kernel<<<blocks, threads, 0, stream>>>(
+        ws->drives.d_cell_entries, ws->drives.cell_entry_count,
+        ws->drives.d_drive_factors, d_cell_drive_stress_voigt);
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) { set_abs_cuda_error(ctx, "drive_cells_voigt", err); return false; }
     return true;
 }
 

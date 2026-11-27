@@ -48,6 +48,20 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
     if let Some(message) = fullmag_plan::fdm_multilayer_cuda_projected_bb_error(plan) {
         return Err(RunError { message });
     }
+    if let Some(elasto) = plan.elastodynamics.as_ref() {
+        if elasto.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
+            if plan.precision != fullmag_ir::ExecutionPrecision::Double
+                || elasto.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic
+            {
+                return Err(RunError {
+                    message: format!(
+                        "UnsupportedCapability(\"fdm_gpu_multilayer_elastodynamics_lane_unsupported\"): native CUDA multilayer BB elastodynamics supports FP64 Quasistatic only (got precision={:?}, mode={:?})",
+                        plan.precision, elasto.mode
+                    ),
+                });
+            }
+        }
+    }
     reject_cuda_multilayer_containment(plan.enable_demag, &plan.mode, &plan.layers)?;
     validate_multilayer_grid_budget(plan, cuda_multilayer_kernel_admission_model(plan))?;
     validate_cuda_multilayer_execution_contract(plan)?;

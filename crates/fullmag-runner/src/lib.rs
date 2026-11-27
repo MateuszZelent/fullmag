@@ -2851,14 +2851,8 @@ pub fn validate_execution_plan_mechanics_support_for_device(
                 .as_ref()
                 .is_some_and(|e| e.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain)
             {
-                let precision_ok = if cpu_requested {
+                let precision_ok = if cpu_requested || gpu_or_auto {
                     ml.precision == fullmag_ir::ExecutionPrecision::Double
-                } else if gpu_or_auto {
-                    matches!(
-                        ml.precision,
-                        fullmag_ir::ExecutionPrecision::Double
-                            | fullmag_ir::ExecutionPrecision::Single
-                    )
                 } else {
                     false
                 };

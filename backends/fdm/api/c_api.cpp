@@ -534,6 +534,14 @@ int execute_single_grid_step_transaction(
             return FULLMAG_FDM_OK;
         },
         [&]() {
+            if (ctx.elasto_ws != nullptr &&
+                (ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3 ||
+                 (ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK4 &&
+                  ctx.precision == FULLMAG_FDM_PRECISION_SINGLE))) {
+                ctx.last_error =
+                    "fdm_gpu_integrator_elastodynamics_unsupported: bound elastodynamics is not supported for ABM3 or RK4+SINGLE on fdm_gpu_cuda";
+                return FULLMAG_FDM_ERR_UNSUPPORTED;
+            }
             if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
                 switch (ctx.integrator) {
                     case FULLMAG_FDM_INTEGRATOR_DP45:
@@ -646,6 +654,11 @@ int execute_multilayer_step_transaction(
             return FULLMAG_FDM_OK;
         },
         [&]() {
+            if (ctx.elasto_ws != nullptr) {
+                ctx.last_error =
+                    "fdm_gpu_multilayer_elastodynamics_lane_unsupported: multilayer dynamic time-stepping with bound elastodynamics is not supported on fdm_gpu_cuda (use ProjectedGradientBb quasistatic relaxation or CPU reference)";
+                return FULLMAG_FDM_ERR_UNSUPPORTED;
+            }
             if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
                 if (ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK23) {
                     launch_multilayer_rk23_step_fp64(ctx, dt_seconds, &trial_stats);
@@ -4511,9 +4524,32 @@ int fullmag_fdm_context_bind_elastodynamics_ext_v1(
     }
 #if FULLMAG_HAS_CUDA
     auto *ctx = reinterpret_cast<Context *>(handle);
+    if (desc->layout == FULLMAG_FDM_MECH_LAYOUT_LEBEDEV_4GRID) {
+        ctx->last_error =
+            "fdm_gpu_lebedev4_unsupported: Lebedev4Grid mechanical layout is not supported on fdm_gpu_cuda";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (!ctx->has_multilayer_plan_v2 &&
+        (ctx->integrator == FULLMAG_FDM_INTEGRATOR_ABM3 ||
+         (ctx->integrator == FULLMAG_FDM_INTEGRATOR_RK4 &&
+          ctx->precision == FULLMAG_FDM_PRECISION_SINGLE))) {
+        ctx->last_error =
+            "fdm_gpu_integrator_elastodynamics_unsupported: bound elastodynamics is not supported for ABM3 or RK4+SINGLE on fdm_gpu_cuda";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
+    if (ctx->has_multilayer_plan_v2 &&
+        (ctx->precision == FULLMAG_FDM_PRECISION_SINGLE ||
+         desc->mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC)) {
+        ctx->last_error =
+            "fdm_gpu_multilayer_elastodynamics_lane_unsupported: multilayer GPU elastodynamics supports FP64 quasistatic relaxation only";
+        return FULLMAG_FDM_ERR_UNSUPPORTED;
+    }
     if (!elastodynamics::elasto_bind_workspace_ext_c(*ctx, *desc, ext)) {
         if (ctx->last_error.empty()) {
             ctx->last_error = "fullmag_fdm_context_bind_elastodynamics_v1 workspace setup failed";
+        }
+        if (ctx->last_error.find("unsupported") != std::string::npos) {
+            return FULLMAG_FDM_ERR_UNSUPPORTED;
         }
         return FULLMAG_FDM_ERR_CUDA;
     }

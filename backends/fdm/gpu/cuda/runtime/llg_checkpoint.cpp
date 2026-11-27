@@ -790,6 +790,25 @@ int context_llg_checkpoint_import_v4(
 
     const bool include_fsal = (expected_mask & kArrayFsal) != 0;
     const bool include_abm_history = (expected_mask & kArrayAbmFn) != 0;
+    const bool include_mech = (expected_mask & kArrayMechState) != 0;
+    const uint64_t vec_bytes =
+        static_cast<uint64_t>(ctx.cell_count) * 3u *
+        (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE ? sizeof(double) : sizeof(float));
+    const uint64_t mag_vec_count =
+        1u + (include_fsal ? 1u : 0u) + (include_abm_history ? 3u : 0u);
+    const uint64_t expected_mech_offset = sizeof(header) + mag_vec_count * vec_bytes;
+    const uint64_t mech_bytes =
+        include_mech ? elastodynamics::elasto_checkpoint_payload_bytes(ctx) : 0u;
+    if (expected_mech_offset + mech_bytes != exact_bytes) {
+        ctx.last_error = "LLG checkpoint v4 import internal size mismatch";
+        return FULLMAG_FDM_ERR_INTERNAL;
+    }
+    if (include_mech &&
+        !elastodynamics::elasto_checkpoint_validate_raw(
+            ctx, payload.data() + expected_mech_offset, mech_bytes)) {
+        ctx.last_error = "LLG checkpoint v4 mechanical state block header mismatch";
+        return FULLMAG_FDM_ERR_ABI;
+    }
     if (!context_prepare_checkpoint_import_staging(
             ctx, include_fsal, include_abm_history)) {
         if (ctx.last_error.empty()) {
@@ -812,14 +831,20 @@ int context_llg_checkpoint_import_v4(
               ctx, ctx.gpu_transport_pre_step_abm_f_n2, payload.data(), offset)))) {
         return FULLMAG_FDM_ERR_CUDA;
     }
-    if ((expected_mask & kArrayMechState) != 0) {
-        const uint64_t mech_bytes = elastodynamics::elasto_checkpoint_payload_bytes(ctx);
+    if (offset != expected_mech_offset) {
+        ctx.last_error = "LLG checkpoint v4 import internal size mismatch";
+        return FULLMAG_FDM_ERR_INTERNAL;
+    }
+    if (include_mech) {
         if (!elastodynamics::elasto_checkpoint_import_raw(ctx, payload.data() + offset, mech_bytes)) {
             return FULLMAG_FDM_ERR_CUDA;
         }
         offset += mech_bytes;
     }
     if (offset != exact_bytes) {
+        if (include_mech) {
+            (void)elastodynamics::elasto_restore_state_from_pre_step(ctx, nullptr);
+        }
         ctx.last_error = "LLG checkpoint v4 import internal size mismatch";
         return FULLMAG_FDM_ERR_INTERNAL;
     }

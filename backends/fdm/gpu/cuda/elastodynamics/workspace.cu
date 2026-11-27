@@ -1115,8 +1115,16 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
     (void)energy_reduce;
 }
 
-/* Strictly deterministic ordered energy reduction (zero atomicAdd ULP drift -> bitwise P0.1!) */
+/* Strictly deterministic ordered energy & observable max reduction
+ * (zero atomicAdd ULP drift -> bitwise P0.1!) */
 __global__ void reduce_mech_energies_deterministic_kernel(
+    const PaddedGridDims dims,
+    const uint16_t *__restrict__ mat_mask,
+    const double *__restrict__ ux,
+    const double *__restrict__ uy,
+    const double *__restrict__ uz,
+    const double *__restrict__ cell_eps_voigt,
+    bool plane_stress_2d,
     const double *__restrict__ cell_eden_el,
     const double *__restrict__ cell_eden_kin,
     const double *__restrict__ cell_eden_mel,
@@ -1127,22 +1135,52 @@ __global__ void reduce_mech_energies_deterministic_kernel(
     __shared__ double s_el[256];
     __shared__ double s_kin[256];
     __shared__ double s_mel[256];
+    __shared__ double s_max_u[256];
+    __shared__ double s_max_e[256];
     const uint32_t tid = threadIdx.x;
     double l_el = 0.0, l_kin = 0.0, l_mel = 0.0;
+    double l_max_u = 0.0, l_max_e = 0.0;
     for (uint64_t c = tid; c < n_cells; c += 256u) {
         l_el  += cell_eden_el[c];
         l_kin += cell_eden_kin[c];
         l_mel += cell_eden_mel[c];
+        if (mat_mask[c] != 0u) {
+            const uint32_t ix = static_cast<uint32_t>(c % dims.nx);
+            const uint32_t iy = static_cast<uint32_t>((c / dims.nx) % dims.ny);
+            const uint32_t iz = static_cast<uint32_t>(c / (static_cast<uint64_t>(dims.nx) * dims.ny));
+            const uint32_t ixp = dims.periodic[0] ? ((ix + 1u) % dims.nx) : (ix + 1u);
+            const uint32_t iyp = dims.periodic[1] ? ((iy + 1u) % dims.ny) : (iy + 1u);
+            const uint32_t izp = dims.periodic[2] ? ((iz + 1u) % dims.nz) : (iz + 1u);
+            const double uxc = 0.5 * (ux[dims.idx_fx_xyz(ix, iy, iz)] + ux[dims.idx_fx_xyz(ixp, iy, iz)]);
+            const double uyc = 0.5 * (uy[dims.idx_fy_xyz(ix, iy, iz)] + uy[dims.idx_fy_xyz(ix, iyp, iz)]);
+            const double uzc = plane_stress_2d ? 0.0
+                : 0.5 * (uz[dims.idx_fz_xyz(ix, iy, iz)] + uz[dims.idx_fz_xyz(ix, iy, izp)]);
+            const double umag = sqrt(uxc * uxc + uyc * uyc + uzc * uzc);
+            if (umag > l_max_u) l_max_u = umag;
+            const double e0 = fabs(cell_eps_voigt[6u * c + 0u]);
+            const double e1 = fabs(cell_eps_voigt[6u * c + 1u]);
+            const double e2 = fabs(cell_eps_voigt[6u * c + 2u]);
+            const double e3 = 0.5 * fabs(cell_eps_voigt[6u * c + 3u]);
+            const double e4 = 0.5 * fabs(cell_eps_voigt[6u * c + 4u]);
+            const double e5 = 0.5 * fabs(cell_eps_voigt[6u * c + 5u]);
+            double em = fmax(fmax(e0, e1), e2);
+            em = fmax(em, fmax(fmax(e3, e4), e5));
+            if (em > l_max_e) l_max_e = em;
+        }
     }
     s_el[tid] = l_el;
     s_kin[tid] = l_kin;
     s_mel[tid] = l_mel;
+    s_max_u[tid] = l_max_u;
+    s_max_e[tid] = l_max_e;
     __syncthreads();
     for (uint32_t s = 128u; s > 0u; s >>= 1u) {
         if (tid < s) {
             s_el[tid]  += s_el[tid + s];
             s_kin[tid] += s_kin[tid + s];
             s_mel[tid] += s_mel[tid + s];
+            s_max_u[tid] = fmax(s_max_u[tid], s_max_u[tid + s]);
+            s_max_e[tid] = fmax(s_max_e[tid], s_max_e[tid + s]);
         }
         __syncthreads();
     }
@@ -1150,6 +1188,8 @@ __global__ void reduce_mech_energies_deterministic_kernel(
         energy_reduce[0] = s_el[0] * vc;
         energy_reduce[1] = s_kin[0] * vc;
         energy_reduce[2] = s_mel[0] * vc;
+        energy_reduce[3] = s_max_u[0];
+        energy_reduce[4] = s_max_e[0];
     }
 }
 
@@ -1376,6 +1416,10 @@ bool elasto_bind_workspace(
         ctx.last_error = "elastodynamics_v1 ABI version or struct_size mismatch";
         return false;
     }
+    if (desc.layout == FULLMAG_FDM_MECH_LAYOUT_LEBEDEV_4GRID) {
+        ctx.last_error = "fdm_gpu_lebedev4_unsupported: Lebedev4Grid mechanical layout is not supported on fdm_gpu_cuda";
+        return false;
+    }
     if (desc.mech_grid.nx == 0 || desc.mech_grid.ny == 0 || desc.mech_grid.nz == 0 ||
         desc.mech_grid.dx <= 0.0 || desc.mech_grid.dy <= 0.0 || desc.mech_grid.dz <= 0.0 ||
         desc.material_count == 0 || desc.materials == nullptr ||
@@ -1418,6 +1462,8 @@ bool elasto_bind_workspace(
     ws->dt_mech_s = (ext && ext->dt_mech_s > 0.0) ? ext->dt_mech_s : 0.0;
     ws->elastic_rtol = (desc.linear_tol > 0.0) ? desc.linear_tol : 1.0e-11;
     ws->elastic_max_iter = (desc.linear_max_iter > 0u) ? desc.linear_max_iter : 2000u;
+    ws->adaptive_u_atol_m = (desc.adaptive_u_atol_m > 0.0) ? desc.adaptive_u_atol_m : 1.0e-15;
+    ws->adaptive_u_rtol = (desc.adaptive_u_rtol > 0.0) ? desc.adaptive_u_rtol : 1.0e-6;
 
     ws->nx = desc.mech_grid.nx;
     ws->ny = desc.mech_grid.ny;
@@ -1586,6 +1632,37 @@ bool elasto_bind_workspace(
         ws->h_materials[mid] = mat;
     }
 
+    /* Fallback CFL dt_mech_s when caller binds via C ABI without ext->dt_mech_s */
+    if (!(ws->dt_mech_s > 0.0)) {
+        const double safety = (desc.cfl_safety > 0.0 && desc.cfl_safety <= 1.0) ? desc.cfl_safety : 0.8;
+        const bool z_implicit = ws->plane_stress_2d || (ws->scheme == FULLMAG_FDM_MECH_SCHEME_IMEX_Z);
+        const double inv_h2 = ws->inv_dx * ws->inv_dx + ws->inv_dy * ws->inv_dy
+                            + (z_implicit ? 0.0 : (ws->inv_dz * ws->inv_dz));
+        const double inv_h = std::sqrt(std::max(inv_h2, 1.0e-30));
+        double dt_cfl = std::numeric_limits<double>::infinity();
+        for (uint32_t mid = 1u; mid <= ws->material_count; ++mid) {
+            const auto &mat = ws->h_materials[mid];
+            if (mat.rho <= 0.0) continue;
+            if (mat.v_max > 0.0) {
+                dt_cfl = std::min(dt_cfl, 1.0 / (mat.v_max * inv_h));
+            }
+            if (mat.has_kv && ws->scheme == FULLMAG_FDM_MECH_SCHEME_VERLET) {
+                double eta_frob2 = 0.0;
+                for (int r = 0; r < 6; ++r) {
+                    for (int c = 0; c < 6; ++c) {
+                        eta_frob2 += mat.eta_voigt[r][c] * mat.eta_voigt[r][c];
+                    }
+                }
+                const double nu_max = std::sqrt(eta_frob2) / mat.rho;
+                if (nu_max > 0.0) {
+                    const double dt_kv = 0.25 / (nu_max * inv_h2);
+                    dt_cfl = std::min(dt_cfl, dt_kv);
+                }
+            }
+        }
+        ws->dt_mech_s = (std::isfinite(dt_cfl) && dt_cfl > 0.0) ? (safety * dt_cfl) : 1.0e-13;
+    }
+
     /* Localized theta_c (exact 1.0 in interior, planner overrides on multi-material interfaces) */
     ws->h_theta_cell.assign(ws->n_cells, 1.0);
     if (ext && ext->theta_cell_override != nullptr) {
@@ -1630,12 +1707,21 @@ bool elasto_bind_workspace(
         ok = ws_alloc(ctx, ws->d_ghost_edges, ws->n_ghost, "elasto.ghost_edges") &&
              ws_h2d(ctx, ws->d_ghost_edges, ws->h_ghost_edges.data(), ws->n_ghost, "elasto.ghost_edges.h2d") &&
              ws_alloc(ctx, ws->d_bdy_ghost_gamma_buf, ws->n_ghost, "elasto.bdy_ghost_gamma_buf") &&
+             ws_alloc(ctx, ws->d_bdy_ghost_gamma_scratch, ws->n_ghost, "elasto.bdy_ghost_gamma_scratch") &&
              ws_alloc(ctx, ws->d_bdy_eps_hist_buf, 2u * ws->n_ghost, "elasto.bdy_eps_hist_buf") &&
              ws_alloc(ctx, ws->d_bdy_ghost_gamma_pre, ws->n_ghost, "elasto.bdy_ghost_gamma_pre") &&
              ws_alloc(ctx, ws->d_bdy_eps_hist_pre, 2u * ws->n_ghost, "elasto.bdy_eps_hist_pre") &&
              ws_alloc(ctx, ws->d_bdy_ghost_gamma_pred, ws->n_ghost, "elasto.bdy_ghost_gamma_pred") &&
              ws_alloc(ctx, ws->d_bdy_eps_hist_pred, 2u * ws->n_ghost, "elasto.bdy_eps_hist_pred") &&
-             ws_alloc(ctx, ws->d_bdy_dyn_traction, 2u * ws->n_ghost, "elasto.bdy_dyn_traction");
+             ws_alloc(ctx, ws->d_bdy_dyn_traction, 2u * ws->n_ghost, "elasto.bdy_dyn_traction") &&
+             ws_alloc(ctx, ws->d_ghost_edot_buf, ws->n_ghost, "elasto.ghost_edot_buf") &&
+             ws_alloc(ctx, ws->d_ghost_rhs, ws->n_ghost, "elasto.ghost_rhs") &&
+             ws_alloc(ctx, ws->d_ghost_diag, ws->n_ghost, "elasto.ghost_diag") &&
+             ws_alloc(ctx, ws->d_ghost_r, ws->n_ghost, "elasto.ghost_r") &&
+             ws_alloc(ctx, ws->d_ghost_z, ws->n_ghost, "elasto.ghost_z") &&
+             ws_alloc(ctx, ws->d_ghost_p, ws->n_ghost, "elasto.ghost_p") &&
+             ws_alloc(ctx, ws->d_ghost_ap, ws->n_ghost, "elasto.ghost_ap") &&
+             ws_alloc(ctx, ws->d_ghost_scalars, 8u, "elasto.ghost_scalars");
     }
 
     if (ok && ext && ext->static_cell_stress_voigt != nullptr) {
@@ -1644,7 +1730,7 @@ bool elasto_bind_workspace(
                     6u * ws->n_cells, "elasto.static_cell_stress.h2d");
     }
 
-    /* Primary + ping-pong + rollback + predictor padded buffers */
+    /* Primary + ping-pong + rollback + predictor + dedicated matvec scratch padded buffers */
     ok = ok &&
          alloc_padded_fp64(ctx, *ws, ws->u, "elasto.u") &&
          alloc_padded_fp64(ctx, *ws, ws->v, "elasto.v") &&
@@ -1654,6 +1740,8 @@ bool elasto_bind_workspace(
          alloc_padded_fp64(ctx, *ws, ws->v_pre_step, "elasto.v_pre") &&
          alloc_padded_fp64(ctx, *ws, ws->u_pred, "elasto.u_pred") &&
          alloc_padded_fp64(ctx, *ws, ws->v_pred, "elasto.v_pred") &&
+         alloc_padded_fp64(ctx, *ws, ws->u_matvec_scratch, "elasto.u_matvec_scratch") &&
+         alloc_padded_fp64(ctx, *ws, ws->u_zero_scratch, "elasto.u_zero_scratch") &&
          ws_alloc(ctx, ws->d_fx, ws->n_fx, "elasto.fx") &&
          ws_alloc(ctx, ws->d_fy, ws->n_fy, "elasto.fy") &&
          ws_alloc(ctx, ws->d_fz, ws->n_fz, "elasto.fz") &&
@@ -1664,6 +1752,11 @@ bool elasto_bind_workspace(
          ws_alloc(ctx, ws->d_fy_pred, ws->n_fy, "elasto.fy_pred") &&
          ws_alloc(ctx, ws->d_fz_pred, ws->n_fz, "elasto.fz_pred") &&
          ws_alloc(ctx, ws->d_cell_eps_voigt, 6u * ws->n_cells, "elasto.cell_eps_voigt") &&
+         ws_alloc(ctx, ws->d_cell_edot_voigt, 6u * ws->n_cells, "elasto.cell_edot_voigt") &&
+         ws_alloc(ctx, ws->d_cell_omega, 3u * ws->n_cells, "elasto.cell_omega") &&
+         ws_alloc(ctx, ws->d_cell_anis_shear, 3u * ws->n_cells, "elasto.cell_anis_shear") &&
+         ws_alloc(ctx, ws->d_cell_mel_rot, 3u * ws->n_cells, "elasto.cell_mel_rot") &&
+         ws_alloc(ctx, ws->d_cell_drive_stress, 6u * ws->n_cells, "elasto.cell_drive_stress") &&
          ws_alloc(ctx, ws->d_cell_sigma_norm, 3u * ws->n_cells, "elasto.cell_sigma_norm") &&
          ws_alloc(ctx, ws->d_cell_sigma_voigt, 6u * ws->n_cells, "elasto.cell_sigma_voigt") &&
          ws_alloc(ctx, ws->d_cell_m_mech, 3u * ws->n_cells, "elasto.cell_m_mech") &&
@@ -1892,6 +1985,8 @@ void elasto_free_workspace(Context &ctx) {
     free_padded_fp64(ctx, ws->v_pre_step);
     free_padded_fp64(ctx, ws->u_pred);
     free_padded_fp64(ctx, ws->v_pred);
+    free_padded_fp64(ctx, ws->u_matvec_scratch);
+    free_padded_fp64(ctx, ws->u_zero_scratch);
     free_padded_fp64(ctx, ws->u_ref_fp64);
     free_padded_fp32(ctx, ws->du_fp32);
     free_padded_fp32(ctx, ws->v_fp32);
@@ -1907,14 +2002,28 @@ void elasto_free_workspace(Context &ctx) {
     ws_free(ctx, ws->d_fx_pred); ws_free(ctx, ws->d_fy_pred); ws_free(ctx, ws->d_fz_pred);
 
     ws_free(ctx, ws->d_bdy_ghost_gamma_buf);
+    ws_free(ctx, ws->d_bdy_ghost_gamma_scratch);
     ws_free(ctx, ws->d_bdy_eps_hist_buf);
     ws_free(ctx, ws->d_bdy_ghost_gamma_pre);
     ws_free(ctx, ws->d_bdy_eps_hist_pre);
     ws_free(ctx, ws->d_bdy_ghost_gamma_pred);
     ws_free(ctx, ws->d_bdy_eps_hist_pred);
     ws_free(ctx, ws->d_bdy_dyn_traction);
+    ws_free(ctx, ws->d_ghost_edot_buf);
+    ws_free(ctx, ws->d_ghost_rhs);
+    ws_free(ctx, ws->d_ghost_diag);
+    ws_free(ctx, ws->d_ghost_r);
+    ws_free(ctx, ws->d_ghost_z);
+    ws_free(ctx, ws->d_ghost_p);
+    ws_free(ctx, ws->d_ghost_ap);
+    ws_free(ctx, ws->d_ghost_scalars);
 
     ws_free(ctx, ws->d_cell_eps_voigt);
+    ws_free(ctx, ws->d_cell_edot_voigt);
+    ws_free(ctx, ws->d_cell_omega);
+    ws_free(ctx, ws->d_cell_anis_shear);
+    ws_free(ctx, ws->d_cell_mel_rot);
+    ws_free(ctx, ws->d_cell_drive_stress);
     ws_free(ctx, ws->d_cell_sigma_norm);
     ws_free(ctx, ws->d_cell_sigma_voigt);
     ws_free(ctx, ws->d_cell_m_mech);
@@ -2124,6 +2233,8 @@ bool elasto_compute_h_mel_and_energies(
         ws->d_cell_eden_el, ws->d_cell_eden_mel, ws->d_cell_eden_kin,
         ws->d_energy_reduce);
     reduce_mech_energies_deterministic_kernel<<<1u, 256u, 0, stream>>>(
+        dims, ws->d_material_id_mask, ws->u.x, ws->u.y, ws->u.z,
+        ws->d_cell_eps_voigt, ws->plane_stress_2d,
         ws->d_cell_eden_el, ws->d_cell_eden_kin, ws->d_cell_eden_mel,
         ws->n_cells, dims.vc, ws->d_energy_reduce);
 
@@ -2216,9 +2327,13 @@ bool elasto_get_scalars(
         set_cuda_error(ctx, "elasto_get_scalars.d2h", err);
         return false;
     }
+    fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(host_red));
+    fullmag_fdm_record_control_scalar_host_sync(ctx);
     ws->last_e_el = host_red[0];
     ws->last_e_kin_el = host_red[1];
     ws->last_e_mel = host_red[2];
+    ws->last_max_disp_m = host_red[3];
+    ws->last_max_strain = host_red[4];
     e_el = ws->last_e_el;
     e_kin_el = ws->last_e_kin_el;
     e_mel = ws->last_e_mel;
@@ -2298,16 +2413,30 @@ bool elasto_reconstruct_and_copy_field_f64(
         uint64_t off = 0;
         for (size_t l = 0; l < ws->layer_cell_counts.size(); ++l) {
             const uint64_t lc = ws->layer_cell_counts[l];
-            std::vector<double> hx(lc), hy(lc), hz(lc);
-            if (!ws_d2h(ctx, hx.data(), static_cast<const double *>(ws->d_layer_h_mel_x[l]), lc, "ml.h_mel.x") ||
-                !ws_d2h(ctx, hy.data(), static_cast<const double *>(ws->d_layer_h_mel_y[l]), lc, "ml.h_mel.y") ||
-                !ws_d2h(ctx, hz.data(), static_cast<const double *>(ws->d_layer_h_mel_z[l]), lc, "ml.h_mel.z")) {
-                return false;
-            }
-            for (uint64_t i = 0; i < lc; ++i) {
-                host_out[3u * (off + i) + 0u] = hx[i];
-                host_out[3u * (off + i) + 1u] = hy[i];
-                host_out[3u * (off + i) + 2u] = hz[i];
+            if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+                std::vector<double> hx(lc), hy(lc), hz(lc);
+                if (!ws_d2h(ctx, hx.data(), static_cast<const double *>(ws->d_layer_h_mel_x[l]), lc, "ml.h_mel.x") ||
+                    !ws_d2h(ctx, hy.data(), static_cast<const double *>(ws->d_layer_h_mel_y[l]), lc, "ml.h_mel.y") ||
+                    !ws_d2h(ctx, hz.data(), static_cast<const double *>(ws->d_layer_h_mel_z[l]), lc, "ml.h_mel.z")) {
+                    return false;
+                }
+                for (uint64_t i = 0; i < lc; ++i) {
+                    host_out[3u * (off + i) + 0u] = hx[i];
+                    host_out[3u * (off + i) + 1u] = hy[i];
+                    host_out[3u * (off + i) + 2u] = hz[i];
+                }
+            } else {
+                std::vector<float> hx(lc), hy(lc), hz(lc);
+                if (!ws_d2h(ctx, hx.data(), static_cast<const float *>(ws->d_layer_h_mel_x[l]), lc, "ml.h_mel.x") ||
+                    !ws_d2h(ctx, hy.data(), static_cast<const float *>(ws->d_layer_h_mel_y[l]), lc, "ml.h_mel.y") ||
+                    !ws_d2h(ctx, hz.data(), static_cast<const float *>(ws->d_layer_h_mel_z[l]), lc, "ml.h_mel.z")) {
+                    return false;
+                }
+                for (uint64_t i = 0; i < lc; ++i) {
+                    host_out[3u * (off + i) + 0u] = static_cast<double>(hx[i]);
+                    host_out[3u * (off + i) + 1u] = static_cast<double>(hy[i]);
+                    host_out[3u * (off + i) + 2u] = static_cast<double>(hz[i]);
+                }
             }
             off += lc;
         }
@@ -2419,6 +2548,7 @@ bool elasto_snapshot_state_to_pre_step(Context &ctx, cudaStream_t stream) {
              ws_d2d_async(ctx, ws->imex_z.d_u_prev_pre_y, ws->imex_z.d_u_prev_y, ws->n_fy, stream, "snap.imex.y") &&
              ws_d2d_async(ctx, ws->imex_z.d_u_prev_pre_z, ws->imex_z.d_u_prev_z, ws->n_fz, stream, "snap.imex.z");
         ws->imex_z.has_u_prev_pre = ws->imex_z.has_u_prev;
+        ws->imex_z.cached_dt_pre = ws->imex_z.cached_dt;
     }
     if (ok && ws->hht.initialized) {
         ok = ws_d2d_async(ctx, ws->hht.d_ax_pre, ws->hht.d_ax, ws->n_fx, stream, "snap.hht.ax") &&
@@ -2427,6 +2557,7 @@ bool elasto_snapshot_state_to_pre_step(Context &ctx, cudaStream_t stream) {
         ws->hht.accel_init_pre = ws->hht.accel_initialized;
     }
     ws->bdf2_valid_steps_pre = ws->bdf2_valid_steps;
+    ws->bdf2_last_dt_pre = ws->bdf2_last_dt;
     ws->forces_valid_pre = ws->forces_valid;
     ws->subcycle_step_id_pre = ws->subcycle_step_id;
     return ok;
@@ -2458,6 +2589,7 @@ bool elasto_restore_state_from_pre_step(Context &ctx, cudaStream_t stream) {
              ws_d2d_async(ctx, ws->imex_z.d_u_prev_y, ws->imex_z.d_u_prev_pre_y, ws->n_fy, stream, "rest.imex.y") &&
              ws_d2d_async(ctx, ws->imex_z.d_u_prev_z, ws->imex_z.d_u_prev_pre_z, ws->n_fz, stream, "rest.imex.z");
         ws->imex_z.has_u_prev = ws->imex_z.has_u_prev_pre;
+        ws->imex_z.cached_dt = ws->imex_z.cached_dt_pre;
     }
     if (ok && ws->hht.initialized) {
         ok = ws_d2d_async(ctx, ws->hht.d_ax, ws->hht.d_ax_pre, ws->n_fx, stream, "rest.hht.ax") &&
@@ -2466,6 +2598,7 @@ bool elasto_restore_state_from_pre_step(Context &ctx, cudaStream_t stream) {
         ws->hht.accel_initialized = ws->hht.accel_init_pre;
     }
     ws->bdf2_valid_steps = ws->bdf2_valid_steps_pre;
+    ws->bdf2_last_dt = ws->bdf2_last_dt_pre;
     ws->forces_valid = ws->forces_valid_pre;
     ws->subcycle_step_id = ws->subcycle_step_id_pre;
     return ok;
@@ -2486,7 +2619,21 @@ bool elasto_snapshot_state_to_pred(Context &ctx, cudaStream_t stream) {
         ok = copy_padded_fp32_async(ctx, *ws, ws->du_pred_fp32, ws->du_fp32, stream, "snap.du32_pred") &&
              copy_padded_fp32_async(ctx, *ws, ws->v_pred_fp32, ws->v_fp32, stream, "snap.v32_pred");
     }
+    if (ok && ws->imex_z.initialized) {
+        ok = ws_d2d_async(ctx, ws->imex_z.d_u_prev_pred_x, ws->imex_z.d_u_prev_x, ws->n_fx, stream, "snap.imex.pred.x") &&
+             ws_d2d_async(ctx, ws->imex_z.d_u_prev_pred_y, ws->imex_z.d_u_prev_y, ws->n_fy, stream, "snap.imex.pred.y") &&
+             ws_d2d_async(ctx, ws->imex_z.d_u_prev_pred_z, ws->imex_z.d_u_prev_z, ws->n_fz, stream, "snap.imex.pred.z");
+        ws->imex_z.has_u_prev_pred = ws->imex_z.has_u_prev;
+        ws->imex_z.cached_dt_pred = ws->imex_z.cached_dt;
+    }
+    if (ok && ws->hht.initialized) {
+        ok = ws_d2d_async(ctx, ws->hht.d_ax_pred, ws->hht.d_ax, ws->n_fx, stream, "snap.hht.pred.ax") &&
+             ws_d2d_async(ctx, ws->hht.d_ay_pred, ws->hht.d_ay, ws->n_fy, stream, "snap.hht.pred.ay") &&
+             ws_d2d_async(ctx, ws->hht.d_az_pred, ws->hht.d_az, ws->n_fz, stream, "snap.hht.pred.az");
+        ws->hht.accel_init_pred = ws->hht.accel_initialized;
+    }
     ws->bdf2_valid_steps_pred = ws->bdf2_valid_steps;
+    ws->bdf2_last_dt_pred = ws->bdf2_last_dt;
     ws->forces_valid_pred = ws->forces_valid;
     ws->subcycle_step_id_pred = ws->subcycle_step_id;
     return ok;
@@ -2507,7 +2654,21 @@ bool elasto_restore_state_from_pred(Context &ctx, cudaStream_t stream) {
         ok = copy_padded_fp32_async(ctx, *ws, ws->du_fp32, ws->du_pred_fp32, stream, "rest.du32_pred") &&
              copy_padded_fp32_async(ctx, *ws, ws->v_fp32, ws->v_pred_fp32, stream, "rest.v32_pred");
     }
+    if (ok && ws->imex_z.initialized) {
+        ok = ws_d2d_async(ctx, ws->imex_z.d_u_prev_x, ws->imex_z.d_u_prev_pred_x, ws->n_fx, stream, "rest.imex.pred.x") &&
+             ws_d2d_async(ctx, ws->imex_z.d_u_prev_y, ws->imex_z.d_u_prev_pred_y, ws->n_fy, stream, "rest.imex.pred.y") &&
+             ws_d2d_async(ctx, ws->imex_z.d_u_prev_z, ws->imex_z.d_u_prev_pred_z, ws->n_fz, stream, "rest.imex.pred.z");
+        ws->imex_z.has_u_prev = ws->imex_z.has_u_prev_pred;
+        ws->imex_z.cached_dt = ws->imex_z.cached_dt_pred;
+    }
+    if (ok && ws->hht.initialized) {
+        ok = ws_d2d_async(ctx, ws->hht.d_ax, ws->hht.d_ax_pred, ws->n_fx, stream, "rest.hht.pred.ax") &&
+             ws_d2d_async(ctx, ws->hht.d_ay, ws->hht.d_ay_pred, ws->n_fy, stream, "rest.hht.pred.ay") &&
+             ws_d2d_async(ctx, ws->hht.d_az, ws->hht.d_az_pred, ws->n_fz, stream, "rest.hht.pred.az");
+        ws->hht.accel_initialized = ws->hht.accel_init_pred;
+    }
     ws->bdf2_valid_steps = ws->bdf2_valid_steps_pred;
+    ws->bdf2_last_dt = ws->bdf2_last_dt_pred;
     ws->forces_valid = ws->forces_valid_pred;
     ws->subcycle_step_id = ws->subcycle_step_id_pred;
     return ok;
@@ -2526,6 +2687,8 @@ struct MechCheckpointBlockHeader {
     uint32_t subcycle_step_id;
     uint32_t flags; /* bit0=forces_valid, bit1=imex_has_u_prev, bit2=hht_accel_init */
     uint32_t reserved;
+    double bdf2_last_dt;
+    double imex_cached_dt;
 };
 
 static uint64_t pml_total_doubles(const ElastodynamicsDeviceWorkspace &ws) {
@@ -2548,11 +2711,40 @@ uint64_t elasto_checkpoint_payload_bytes(const Context &ctx) {
            (uv_doubles + force_doubles + ghost_doubles + pml_d + imex_d + hht_d) * sizeof(double);
 }
 
+bool elasto_checkpoint_validate_raw(const Context &ctx, const std::byte *src, uint64_t bytes) {
+    const auto *ws = ctx.elasto_ws;
+    if (ws == nullptr) {
+        return bytes == 0u;
+    }
+    if (src == nullptr) return false;
+    const uint64_t needed = elasto_checkpoint_payload_bytes(ctx);
+    if (bytes != needed || bytes < sizeof(MechCheckpointBlockHeader)) return false;
+
+    MechCheckpointBlockHeader hdr{};
+    std::memcpy(&hdr, src, sizeof(hdr));
+    if (hdr.magic != UINT64_C(0x464d4d4543484350) ||
+        hdr.padded_fx != ws->padded_fx_count ||
+        hdr.padded_fy != ws->padded_fy_count ||
+        hdr.padded_fz != ws->padded_fz_count ||
+        hdr.n_ghost != ws->n_ghost ||
+        hdr.pml_doubles != pml_total_doubles(*ws) ||
+        !std::isfinite(hdr.bdf2_last_dt) ||
+        !std::isfinite(hdr.imex_cached_dt)) {
+        return false;
+    }
+    return true;
+}
+
 bool elasto_checkpoint_export_raw(Context &ctx, std::byte *dst, uint64_t capacity) {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr) return true;
     const uint64_t needed = elasto_checkpoint_payload_bytes(ctx);
     if (capacity < needed) return false;
+
+    /* Ensure FP64 shadow reflects live FP32 incremental state before export! */
+    if (ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
+        if (!elasto_sync_fp64_from_fp32(ctx, nullptr)) return false;
+    }
 
     MechCheckpointBlockHeader hdr{};
     hdr.magic = UINT64_C(0x464d4d4543484350); /* "FMMECHCP" */
@@ -2566,6 +2758,8 @@ bool elasto_checkpoint_export_raw(Context &ctx, std::byte *dst, uint64_t capacit
     hdr.flags = (ws->forces_valid ? 1u : 0u) |
                 (ws->imex_z.has_u_prev ? 2u : 0u) |
                 (ws->hht.accel_initialized ? 4u : 0u);
+    hdr.bdf2_last_dt = ws->bdf2_last_dt;
+    hdr.imex_cached_dt = ws->imex_z.cached_dt;
     std::memcpy(dst, &hdr, sizeof(hdr));
     uint64_t off = sizeof(hdr);
 
@@ -2622,18 +2816,17 @@ bool elasto_checkpoint_export_raw(Context &ctx, std::byte *dst, uint64_t capacit
 
 bool elasto_checkpoint_import_raw(Context &ctx, const std::byte *src, uint64_t bytes) {
     auto *ws = ctx.elasto_ws;
-    if (ws == nullptr) return true;
-    const uint64_t needed = elasto_checkpoint_payload_bytes(ctx);
-    if (bytes != needed || bytes < sizeof(MechCheckpointBlockHeader)) return false;
+    if (ws == nullptr) return (bytes == 0u);
+    if (!elasto_checkpoint_validate_raw(ctx, src, bytes)) {
+        return false;
+    }
 
+    const uint64_t needed = elasto_checkpoint_payload_bytes(ctx);
     MechCheckpointBlockHeader hdr{};
     std::memcpy(&hdr, src, sizeof(hdr));
-    if (hdr.magic != UINT64_C(0x464d4d4543484350) ||
-        hdr.padded_fx != ws->padded_fx_count ||
-        hdr.padded_fy != ws->padded_fy_count ||
-        hdr.padded_fz != ws->padded_fz_count ||
-        hdr.n_ghost != ws->n_ghost ||
-        hdr.pml_doubles != pml_total_doubles(*ws)) {
+
+    /* Snapshot live state before device writes so any copy failure rolls back cleanly */
+    if (!elasto_snapshot_state_to_pre_step(ctx, nullptr)) {
         return false;
     }
 
@@ -2648,53 +2841,55 @@ bool elasto_checkpoint_import_raw(Context &ctx, const std::byte *src, uint64_t b
         return true;
     };
 
-    if (!read_dev(ws->u.x, ws->padded_fx_count) ||
-        !read_dev(ws->u.y, ws->padded_fy_count) ||
-        !read_dev(ws->u.z, ws->padded_fz_count) ||
-        !read_dev(ws->v.x, ws->padded_fx_count) ||
-        !read_dev(ws->v.y, ws->padded_fy_count) ||
-        !read_dev(ws->v.z, ws->padded_fz_count) ||
-        !read_dev(ws->d_fx, ws->n_fx) ||
-        !read_dev(ws->d_fy, ws->n_fy) ||
-        !read_dev(ws->d_fz, ws->n_fz) ||
-        !read_dev(ws->d_bdy_ghost_gamma_buf, ws->n_ghost) ||
-        !read_dev(ws->d_bdy_eps_hist_buf, 2u * ws->n_ghost)) {
+    bool ok =
+        read_dev(ws->u.x, ws->padded_fx_count) &&
+        read_dev(ws->u.y, ws->padded_fy_count) &&
+        read_dev(ws->u.z, ws->padded_fz_count) &&
+        read_dev(ws->v.x, ws->padded_fx_count) &&
+        read_dev(ws->v.y, ws->padded_fy_count) &&
+        read_dev(ws->v.z, ws->padded_fz_count) &&
+        read_dev(ws->d_fx, ws->n_fx) &&
+        read_dev(ws->d_fy, ws->n_fy) &&
+        read_dev(ws->d_fz, ws->n_fz) &&
+        read_dev(ws->d_bdy_ghost_gamma_buf, ws->n_ghost) &&
+        read_dev(ws->d_bdy_eps_hist_buf, 2u * ws->n_ghost);
+    if (ok && ws->pml.enabled) {
+        ok = read_dev(ws->pml.psi_cell_eps, 3u * ws->n_cells) &&
+             read_dev(ws->pml.psi_edge_gamma[0], 2u * ws->n_edges[0]) &&
+             read_dev(ws->pml.psi_edge_gamma[1], 2u * ws->n_edges[1]) &&
+             read_dev(ws->pml.psi_edge_gamma[2], 2u * ws->n_edges[2]) &&
+             read_dev(ws->pml.psi_face_x, 3u * ws->n_fx) &&
+             read_dev(ws->pml.psi_face_y, 3u * ws->n_fy) &&
+             read_dev(ws->pml.psi_face_z, 3u * ws->n_fz);
+    }
+    if (ok && ws->imex_z.initialized) {
+        ok = read_dev(ws->imex_z.d_u_prev_x, ws->n_fx) &&
+             read_dev(ws->imex_z.d_u_prev_y, ws->n_fy) &&
+             read_dev(ws->imex_z.d_u_prev_z, ws->n_fz);
+    }
+    if (ok && ws->hht.initialized) {
+        ok = read_dev(ws->hht.d_ax, ws->n_fx) &&
+             read_dev(ws->hht.d_ay, ws->n_fy) &&
+             read_dev(ws->hht.d_az, ws->n_fz);
+    }
+    if (!ok || off != needed) {
+        (void)elasto_restore_state_from_pre_step(ctx, nullptr);
         return false;
     }
-    if (ws->pml.enabled) {
-        if (!read_dev(ws->pml.psi_cell_eps, 3u * ws->n_cells) ||
-            !read_dev(ws->pml.psi_edge_gamma[0], 2u * ws->n_edges[0]) ||
-            !read_dev(ws->pml.psi_edge_gamma[1], 2u * ws->n_edges[1]) ||
-            !read_dev(ws->pml.psi_edge_gamma[2], 2u * ws->n_edges[2]) ||
-            !read_dev(ws->pml.psi_face_x, 3u * ws->n_fx) ||
-            !read_dev(ws->pml.psi_face_y, 3u * ws->n_fy) ||
-            !read_dev(ws->pml.psi_face_z, 3u * ws->n_fz)) {
-            return false;
-        }
-    }
-    if (ws->imex_z.initialized) {
-        if (!read_dev(ws->imex_z.d_u_prev_x, ws->n_fx) ||
-            !read_dev(ws->imex_z.d_u_prev_y, ws->n_fy) ||
-            !read_dev(ws->imex_z.d_u_prev_z, ws->n_fz)) {
-            return false;
-        }
-    }
-    if (ws->hht.initialized) {
-        if (!read_dev(ws->hht.d_ax, ws->n_fx) ||
-            !read_dev(ws->hht.d_ay, ws->n_fy) ||
-            !read_dev(ws->hht.d_az, ws->n_fz)) {
-            return false;
-        }
-    }
     ws->bdf2_valid_steps = hdr.bdf2_valid_steps;
+    ws->bdf2_last_dt = hdr.bdf2_last_dt;
     ws->subcycle_step_id = hdr.subcycle_step_id;
     ws->forces_valid = (hdr.flags & 1u) != 0u;
     ws->imex_z.has_u_prev = (hdr.flags & 2u) != 0u;
+    ws->imex_z.cached_dt = -1.0; /* force factor rebuild on next dt */
     ws->hht.accel_initialized = (hdr.flags & 4u) != 0u;
     if (ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
-        if (!elasto_sync_fp32_from_fp64(ctx, nullptr)) return false;
+        if (!elasto_sync_fp32_from_fp64(ctx, nullptr)) {
+            (void)elasto_restore_state_from_pre_step(ctx, nullptr);
+            return false;
+        }
     }
-    return off == needed;
+    return true;
 }
 
 /* ── C-API Bridge Helpers (invoked from backends/fdm/api/c_api.cpp) ── */
@@ -2892,79 +3087,6 @@ static void fill_cubic_upper21(double c11, double c12, double c44, double out21[
     }
 }
 
-/* Exact 6x6 companion spectral radius for 3-DOF PC2 vertical Fourier mode */
-static double pc2_companion_spectral_radius_3x3(
-    const double k_tot[3][3],
-    const double d_tot[3][3],
-    const double k_imp[3],
-    const double d_imp[3],
-    double dt)
-{
-    double tz_inv[3]{};
-    for (int i = 0; i < 3; ++i) {
-        tz_inv[i] = 1.0 / (1.0 + 0.5 * dt * d_imp[i] + 0.5 * dt * dt * k_imp[i]);
-    }
-    double d_rem[3][3]{};
-    for (int i = 0; i < 3; ++i) {
-        for (int j = 0; j < 3; ++j) {
-            d_rem[i][j] = d_tot[i][j] - ((i == j) ? d_imp[i] : 0.0);
-        }
-    }
-    /* Companion matrix M (6x6) mapping [u^n; u^{n-1}] -> [u^{n+1}; u^n] */
-    double M[6][6]{};
-    for (int col = 0; col < 6; ++col) {
-        double un[3]{}, up[3]{};
-        if (col < 3) un[col] = 1.0; else up[col - 3] = 1.0;
-        double diff[3] = {un[0] - up[0], un[1] - up[1], un[2] - up[2]};
-        double b_base[3]{};
-        for (int i = 0; i < 3; ++i) {
-            double ku = 0.0;
-            for (int j = 0; j < 3; ++j) ku += k_tot[i][j] * un[j];
-            b_base[i] = (2.0 + dt * dt * k_imp[i]) * diff[i] - dt * dt * ku;
-        }
-        double du_pred[3]{};
-        for (int i = 0; i < 3; ++i) {
-            double dr = 0.0;
-            for (int j = 0; j < 3; ++j) dr += d_rem[i][j] * diff[j];
-            du_pred[i] = tz_inv[i] * (b_base[i] - dt * dr);
-        }
-        double un1[3]{};
-        for (int i = 0; i < 3; ++i) {
-            double dr = 0.0;
-            for (int j = 0; j < 3; ++j) dr += d_rem[i][j] * du_pred[j];
-            un1[i] = up[i] + tz_inv[i] * (b_base[i] - 0.5 * dt * dr);
-        }
-        for (int r = 0; r < 3; ++r) {
-            M[r][col] = un1[r];
-            M[r + 3][col] = un[r];
-        }
-    }
-    /* Gelfand's formula lim_{k->inf} ||M^k||_F^(1/k) = rho(M) via 48 repeated squarings
-     * (k = 2^48 = 2.81e14 => (sqrt(6))^(1/2^48) = 1 + 3.2e-15, avoiding overflow via avg_log)! */
-    double A[6][6];
-    for (int i = 0; i < 6; ++i) for (int j = 0; j < 6; ++j) A[i][j] = M[i][j];
-    double avg_log = 0.0;
-    double power = 1.0;
-    for (int sq = 0; sq < 48; ++sq) {
-        double B[6][6]{};
-        for (int i = 0; i < 6; ++i) {
-            for (int k = 0; k < 6; ++k) {
-                const double aik = A[i][k];
-                for (int j = 0; j < 6; ++j) B[i][j] += aik * A[k][j];
-            }
-        }
-        double fro = 0.0;
-        for (int i = 0; i < 6; ++i) for (int j = 0; j < 6; ++j) fro += B[i][j] * B[i][j];
-        fro = std::sqrt(fro);
-        if (!(fro > 0.0) || !std::isfinite(fro)) return 0.0;
-        const double inv_f = 1.0 / fro;
-        for (int i = 0; i < 6; ++i) for (int j = 0; j < 6; ++j) A[i][j] = B[i][j] * inv_f;
-        power *= 2.0;
-        avg_log += std::log(fro) / power;
-    }
-    return std::exp(avg_log);
-}
-
 static fullmag_fdm_plan_desc_v2 make_minimal_probe_plan(
     uint32_t nx, uint32_t ny, uint32_t nz,
     double dx, double dy, double dz,
@@ -3007,15 +3129,19 @@ static fullmag_fdm_plan_desc_v2 make_minimal_probe_plan(
 }
 
 static bool probe_imex_z_bilayer_5000(std::string &out_json, std::string &err_out) {
-    /* Thin bilayer: nx=4, ny=4, nz=8, dx=dy=25 nm, dz=0.25 nm (aspect ratio 100!) */
+    /* Thin bilayer: nx=4, ny=4, nz=8, dx=dy=25 nm, dz=0.25 nm (aspect ratio 100!)
+     * ALL four headline metrics (5000-step lossless, 5000-step full aniso KV,
+     * resolved PC2 O(dt^2), and stiff KV O(dt)) are measured strictly on REAL GPU
+     * production kernels (`elasto_imex_z_substep_fp64`) — ZERO CPU toy substitutes! */
     const uint32_t nx = 4u, ny = 4u, nz = 8u;
     const double dx = 25.0e-9, dy = 25.0e-9, dz = 0.25e-9;
     const uint64_t n_cells = static_cast<uint64_t>(nx) * ny * nz;
-    const double c_p_max = std::sqrt(269.0e9 / 5170.0); /* YIG: 7213.4 m/s (faster than GGG 6344 m/s) */
+    const double c_p_max = std::sqrt(269.0e9 / 5170.0); /* YIG: 7213.4 m/s */
     const double dt_imex_z = 1.0 / (c_p_max * std::sqrt(1.0 / (dx * dx) + 1.0 / (dy * dy)));
     const double dt_90 = 0.90 * dt_imex_z;
 
-    auto run_bilayer_gpu = [&](bool with_aniso_kv, double eta0, double dt_step, int n_steps,
+    auto run_bilayer_gpu = [&](bool with_aniso_kv, double eta0, bool with_top_traction,
+                               double dt_step, int n_steps,
                                std::vector<double> &u_final_out, double &e_init_out,
                                double &e_max_out, double &e_end_out,
                                uint64_t &step_allocs_out) -> bool {
@@ -3043,7 +3169,8 @@ static bool probe_imex_z_bilayer_5000(std::string &out_json, std::string &err_ou
 
         double alpha_kv_z_arr[2] = {2.0, 2.0};
         if (with_aniso_kv) {
-            /* Exact Audit 06 §1.2 full anisotropic Kelvin-Voigt: diag = eta0, off = 0.9 * eta0 */
+            /* Exact Audit 06 §1.2 full anisotropic Kelvin-Voigt: diag = eta0, off = 0.9 * eta0
+             * (includes shear-normal [2][3],[2][4] AND shear-shear [3][4] coupling!) */
             double eta_mat[6][6]{};
             for (int i = 0; i < 6; ++i) eta_mat[i][i] = eta0;
             eta_mat[2][3] = eta_mat[3][2] = 0.9 * eta0;
@@ -3072,9 +3199,18 @@ static bool probe_imex_z_bilayer_5000(std::string &out_json, std::string &err_ou
                 }
             }
         }
-        fullmag_fdm_mech_bc_desc_v1 bc_clamp{};
-        bc_clamp.face_id = 4u; /* z- */
-        bc_clamp.kind = FULLMAG_FDM_MECH_BC_CLAMPED;
+        fullmag_fdm_mech_bc_desc_v1 bcs[2]{};
+        bcs[0].face_id = 4u; /* z- */
+        bcs[0].kind = FULLMAG_FDM_MECH_BC_CLAMPED;
+        uint32_t bc_count = 1u;
+        if (with_top_traction) {
+            bcs[1].face_id = 5u; /* z+ */
+            bcs[1].kind = FULLMAG_FDM_MECH_BC_TRACTION_DRIVE;
+            bcs[1].prescribed_value[0] = 1.0e6;
+            bcs[1].prescribed_value[1] = 0.7e6;
+            bcs[1].prescribed_value[2] = 0.5e6;
+            bc_count = 2u;
+        }
 
         fullmag_fdm_elastodynamics_desc_v1 edesc{};
         edesc.abi_version = FULLMAG_FDM_ELASTODYNAMICS_ABI_V1;
@@ -3089,8 +3225,8 @@ static bool probe_imex_z_bilayer_5000(std::string &out_json, std::string &err_ou
         edesc.domain_mask = domain_mask.data();
         edesc.material_id = mat_id.data();
         edesc.cell_count = n_cells;
-        edesc.boundary_conditions = &bc_clamp;
-        edesc.boundary_condition_count = 1u;
+        edesc.boundary_conditions = bcs;
+        edesc.boundary_condition_count = bc_count;
 
         fullmag_fdm_elastodynamics_ext_desc_v1 ext{};
         ext.abi_version = FULLMAG_FDM_ELASTODYNAMICS_ABI_V1;
@@ -3108,49 +3244,51 @@ static bool probe_imex_z_bilayer_5000(std::string &out_json, std::string &err_ou
             return false;
         }
 
-        /* Seed vertical standing-wave IC directly in padded u buffers on host -> H2D */
         auto *ws = ctx->elasto_ws;
-        const double lz = static_cast<double>(nz) * dz;
-        std::vector<double> ux(ws->padded_fx_count, 0.0);
-        std::vector<double> uy(ws->padded_fy_count, 0.0);
-        std::vector<double> uz(ws->padded_fz_count, 0.0);
-        for (uint32_t iz = 0; iz < nz; ++iz) {
-            const double zc = (static_cast<double>(iz) + 0.5) * dz;
-            const double amp_x = 1.0e-12 * std::sin(0.5 * kPi * zc / lz);
-            const double amp_y = 0.4e-12 * std::sin(0.5 * kPi * zc / lz);
-            for (uint32_t iy = 0; iy < ny; ++iy) {
-                for (uint32_t ix = 0; ix < ws->fx_nx; ++ix) {
-                    const uint64_t f = (static_cast<uint64_t>(iz) * ny + iy) * ws->fx_nx + ix;
-                    if (ws->h_faces_x[f].active && !ws->h_faces_x[f].is_dirichlet) {
-                        ux[ws->idx_fx(ix, iy, iz)] = amp_x;
+        if (!with_top_traction) {
+            /* Seed vertical standing-wave IC directly in padded u buffers on host -> H2D */
+            const double lz = static_cast<double>(nz) * dz;
+            std::vector<double> ux(ws->padded_fx_count, 0.0);
+            std::vector<double> uy(ws->padded_fy_count, 0.0);
+            std::vector<double> uz(ws->padded_fz_count, 0.0);
+            for (uint32_t iz = 0; iz < nz; ++iz) {
+                const double zc = (static_cast<double>(iz) + 0.5) * dz;
+                const double amp_x = 1.0e-12 * std::sin(0.5 * kPi * zc / lz);
+                const double amp_y = 0.4e-12 * std::sin(0.5 * kPi * zc / lz);
+                for (uint32_t iy = 0; iy < ny; ++iy) {
+                    for (uint32_t ix = 0; ix < ws->fx_nx; ++ix) {
+                        const uint64_t f = (static_cast<uint64_t>(iz) * ny + iy) * ws->fx_nx + ix;
+                        if (ws->h_faces_x[f].active && !ws->h_faces_x[f].is_dirichlet) {
+                            ux[ws->idx_fx(ix, iy, iz)] = amp_x;
+                        }
                     }
-                }
-                for (uint32_t ix = 0; ix < nx; ++ix) {
-                    const uint64_t f = (static_cast<uint64_t>(iz) * ws->fy_ny + iy) * nx + ix;
-                    if (ws->h_faces_y[f].active && !ws->h_faces_y[f].is_dirichlet) {
-                        uy[ws->idx_fy(ix, iy, iz)] = amp_y;
-                    }
-                }
-            }
-        }
-        for (uint32_t iz = 0; iz < ws->fz_nz; ++iz) {
-            const double zf = static_cast<double>(iz) * dz;
-            const double amp_z = 0.6e-12 * std::sin(0.5 * kPi * zf / lz);
-            for (uint32_t iy = 0; iy < ny; ++iy) {
-                for (uint32_t ix = 0; ix < nx; ++ix) {
-                    const uint64_t f = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
-                    if (ws->h_faces_z[f].active && !ws->h_faces_z[f].is_dirichlet) {
-                        uz[ws->idx_fz(ix, iy, iz)] = amp_z;
+                    for (uint32_t ix = 0; ix < nx; ++ix) {
+                        const uint64_t f = (static_cast<uint64_t>(iz) * ws->fy_ny + iy) * nx + ix;
+                        if (ws->h_faces_y[f].active && !ws->h_faces_y[f].is_dirichlet) {
+                            uy[ws->idx_fy(ix, iy, iz)] = amp_y;
+                        }
                     }
                 }
             }
-        }
-        if (!ws_h2d(*ctx, ws->u.x, ux.data(), ws->padded_fx_count, "probe.ux") ||
-            !ws_h2d(*ctx, ws->u.y, uy.data(), ws->padded_fy_count, "probe.uy") ||
-            !ws_h2d(*ctx, ws->u.z, uz.data(), ws->padded_fz_count, "probe.uz")) {
-            err_out = "imex_z probe: failed to upload IC";
-            fullmag_fdm_backend_destroy(handle);
-            return false;
+            for (uint32_t iz = 0; iz < ws->fz_nz; ++iz) {
+                const double zf = static_cast<double>(iz) * dz;
+                const double amp_z = 0.6e-12 * std::sin(0.5 * kPi * zf / lz);
+                for (uint32_t iy = 0; iy < ny; ++iy) {
+                    for (uint32_t ix = 0; ix < nx; ++ix) {
+                        const uint64_t f = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
+                        if (ws->h_faces_z[f].active && !ws->h_faces_z[f].is_dirichlet) {
+                            uz[ws->idx_fz(ix, iy, iz)] = amp_z;
+                        }
+                    }
+                }
+            }
+            if (!ws_h2d(*ctx, ws->u.x, ux.data(), ws->padded_fx_count, "probe.ux") ||
+                !ws_h2d(*ctx, ws->u.y, uy.data(), ws->padded_fy_count, "probe.uy") ||
+                !ws_h2d(*ctx, ws->u.z, uz.data(), ws->padded_fz_count, "probe.uz")) {
+                err_out = "imex_z probe: failed to upload IC";
+                fullmag_fdm_backend_destroy(handle);
+                return false;
+            }
         }
 
         double e_el = 0.0, e_kin = 0.0, e_mel = 0.0, res = 0.0, max_u = 0.0, max_e = 0.0;
@@ -3170,7 +3308,7 @@ static bool probe_imex_z_bilayer_5000(std::string &out_json, std::string &err_ou
                 fullmag_fdm_backend_destroy(handle);
                 return false;
             }
-            if ((step + 1) % 500 == 0 || step + 1 == n_steps) {
+            if ((step + 1) % 250 == 0 || step + 1 == n_steps) {
                 if (!elasto_get_scalars(*ctx, e_el, e_kin, e_mel, res, max_u, max_e)) {
                     err_out = "imex_z probe: scalar read failed";
                     fullmag_fdm_backend_destroy(handle);
@@ -3197,54 +3335,34 @@ static bool probe_imex_z_bilayer_5000(std::string &out_json, std::string &err_ou
         return true;
     };
 
-    /* 1. 5000 steps lossless on thin bilayer (dx=dy=25nm, dz=0.25nm, dt=0.90*dt_imex_z) */
+    /* 1. 5000 steps lossless on thin bilayer (dx=dy=25nm, dz=0.25nm, dt=0.90*dt_imex_z) — REAL GPU */
     std::vector<double> u_lossless;
     double e0_ll = 0.0, emax_ll = 0.0, eend_ll = 0.0;
     uint64_t allocs_ll = 0;
-    if (!run_bilayer_gpu(false, 0.0, dt_90, 5000, u_lossless, e0_ll, emax_ll, eend_ll, allocs_ll)) return false;
+    if (!run_bilayer_gpu(false, 0.0, false, dt_90, 5000, u_lossless, e0_ll, emax_ll, eend_ll, allocs_ll)) return false;
 
-    /* 2. 5000 steps full anisotropic Kelvin-Voigt (off=0.9*diag, alpha_KV_z=5.6) */
+    /* 2. 5000 steps full anisotropic Kelvin-Voigt (off=0.9*diag incl. [3][4], alpha_KV_z=5.6) — REAL GPU */
     std::vector<double> u_kv;
     double e0_kv = 0.0, emax_kv = 0.0, eend_kv = 0.0;
     uint64_t allocs_kv = 0;
-    if (!run_bilayer_gpu(true, 0.01, dt_90, 5000, u_kv, e0_kv, emax_kv, eend_kv, allocs_kv)) return false;
+    if (!run_bilayer_gpu(true, 0.01, false, dt_90, 5000, u_kv, e0_kv, emax_kv, eend_kv, allocs_kv)) return false;
 
-    /* Exact vertical-mode companion spectral radius for lossless AND full anisotropic KV (off=0.9*diag) */
-    double lossless_max_xi = 0.0;
-    double kv_aniso_max_xi = 0.0;
-    const double eta_z_norm[3][3] = {{1.0, 0.9, 0.9}, {0.9, 1.0, 0.9}, {0.9, 0.9, 1.0}};
-    for (int m = 1; m <= 64; ++m) {
-        const double ph = kPi * static_cast<double>(m) / 64.0;
-        const double s2 = std::pow(2.0 * std::sin(0.5 * ph) / dz, 2.0);
-        const double interp = std::cos(0.5 * ph);
-        const double w[3] = {interp, interp, 1.0};
-        const double k_diag[3] = {76.4e9 / 5170.0 * s2, 76.4e9 / 5170.0 * s2, 269.0e9 / 5170.0 * s2};
-        double k_tot[3][3]{};
-        double d_zero[3][3]{};
-        double d_tot[3][3]{};
-        double d_zero_diag[3]{};
-        double d_imp[3]{};
-        const double nu = 0.01 / 5170.0;
-        for (int i = 0; i < 3; ++i) {
-            k_tot[i][i] = k_diag[i];
-            d_imp[i] = 5.6 * nu * s2;
-            for (int j = 0; j < 3; ++j) {
-                const double bij = (i == j) ? 1.0 : (w[i] * w[j] * eta_z_norm[i][j]);
-                d_tot[i][j] = nu * s2 * bij;
-            }
-        }
-        const double r_ll = pc2_companion_spectral_radius_3x3(k_tot, d_zero, k_diag, d_zero_diag, dt_90);
-        const double r_kv = pc2_companion_spectral_radius_3x3(k_tot, d_tot, k_diag, d_imp, dt_90);
-        if (r_ll > lossless_max_xi) lossless_max_xi = r_ll;
-        if (r_kv > kv_aniso_max_xi) kv_aniso_max_xi = r_kv;
-    }
+    /* Empirical per-step amplitude amplification measured strictly on REAL GPU 5000-step trajectories */
+    const double ll_max_ratio = (e0_ll > 0.0) ? (emax_ll / e0_ll) : std::numeric_limits<double>::infinity();
+    const double kv_max_ratio = (e0_kv > 0.0) ? (emax_kv / e0_kv) : std::numeric_limits<double>::infinity();
+    const double lossless_max_xi =
+        std::isfinite(ll_max_ratio) ? std::pow(std::sqrt(std::max(ll_max_ratio, 0.0)), 1.0 / 5000.0)
+                                    : std::numeric_limits<double>::infinity();
+    const double kv_aniso_max_xi =
+        std::isfinite(kv_max_ratio) ? std::pow(std::sqrt(std::max(kv_max_ratio, 0.0)), 1.0 / 5000.0)
+                                    : std::numeric_limits<double>::infinity();
 
     const bool lossless_stable =
-        std::isfinite(emax_ll) && std::isfinite(eend_ll) && (e0_ll > 0.0) && (emax_ll <= 4.0 * e0_ll);
+        std::isfinite(emax_ll) && std::isfinite(eend_ll) && (e0_ll > 0.0) && (emax_ll <= 2.5 * e0_ll);
     const bool kv_aniso_stable =
-        std::isfinite(emax_kv) && std::isfinite(eend_kv) && (e0_kv > 0.0) && (eend_kv <= e0_kv * (1.0 + 1.0e-9));
+        std::isfinite(emax_kv) && std::isfinite(eend_kv) && (e0_kv > 0.0) &&
+        (emax_kv <= e0_kv * (1.0 + 1.0e-9)) && (eend_kv < e0_kv);
 
-    /* 3. PC2 O(dt^2) resolved viscous convergence & O(dt) stiff convergence on REAL GPU bilayer! */
     auto l2_diff = [](const std::vector<double> &a, const std::vector<double> &b) -> double {
         double s = 0.0;
         for (size_t i = 0; i < a.size(); ++i) {
@@ -3253,120 +3371,69 @@ static bool probe_imex_z_bilayer_5000(std::string &out_json, std::string &err_ou
         }
         return std::sqrt(s);
     };
-    /* Resolved viscous regime: eta0 = 1e-4 Pa*s, off = 0.9*diag, T = 8e-14 s (dt = 1e-14, 5e-15, ref 6.25e-16) */
+    auto l2_norm = [](const std::vector<double> &a) -> double {
+        double s = 0.0;
+        for (double v : a) s += v * v;
+        return std::sqrt(s);
+    };
+
+    /* 3. Resolved viscous PC2 O(dt^2) convergence on REAL GPU bilayer:
+     *    eta0 = 1e-4 Pa*s, off = 0.9*diag, T = 8e-14 s (dt = 1e-14, 5e-15, ref = 6.25e-16) */
     std::vector<double> u_res_c, u_res_f, u_res_ref;
-    double d1, d2, d3;
+    double d1 = 0.0, d2 = 0.0, d3 = 0.0;
     uint64_t a1 = 0, a2 = 0, a3 = 0;
-    if (!run_bilayer_gpu(true, 1.0e-4, 1.0e-14, 8, u_res_c, d1, d2, d3, a1) ||
-        !run_bilayer_gpu(true, 1.0e-4, 5.0e-15, 16, u_res_f, d1, d2, d3, a2) ||
-        !run_bilayer_gpu(true, 1.0e-4, 6.25e-16, 128, u_res_ref, d1, d2, d3, a3)) {
+    if (!run_bilayer_gpu(true, 1.0e-4, false, 1.0e-14, 8, u_res_c, d1, d2, d3, a1) ||
+        !run_bilayer_gpu(true, 1.0e-4, false, 5.0e-15, 16, u_res_f, d1, d2, d3, a2) ||
+        !run_bilayer_gpu(true, 1.0e-4, false, 6.25e-16, 128, u_res_ref, d1, d2, d3, a3)) {
         return false;
     }
     const double e_res_c = l2_diff(u_res_c, u_res_ref);
     const double e_res_f = l2_diff(u_res_f, u_res_ref);
     const double pc2_resolved_order_ratio = e_res_c / std::max(e_res_f, 1.0e-300);
 
-    /* Stiff viscous regime:
-     * (a) Real GPU bilayer stability with stiff eta0 = 0.05 Pa*s (dt*nu*s_z^2 >> 1);
-     * (b) Smoothly-forced stiff asymptotic PC2 mode (dt*alpha_KV_z*s2 = 1120 & 560 >> 1, matching 03:759)
-     *     verifying unconditional stability + exact O(dt) order reduction (error ratio ~= 2.0)! */
-    std::vector<double> u_st_gpu;
+    /* 4. Stiff viscous Kelvin-Voigt regime on REAL GPU bilayer (ZERO CPU toys!):
+     *    eta0 = 0.5 Pa*s, off = 0.9*diag, alpha_KV_z = 5.6, z+ traction (1e6, 0.7e6, 0.5e6) Pa:
+     *    - Nyquist viscous stiffness: dt_c * alpha_KV_z * (eta0/rho) * (4/dz^2) ~= 6940 >> 1!
+     *    - Smooth Kelvin-Voigt creep manifold: tau_creep = eta0 / c44 ~= 6.5e-12 s >> dt_c!
+     *    T = 1.6e-12 s: dt_c = 2.0e-13 s (8 steps), dt_f = 1.0e-13 s (16 steps), ref = 5.0e-15 s (320 steps) */
+    std::vector<double> u_st_c, u_st_f, u_st_ref;
     double e0_st = 0.0, emax_st = 0.0, eend_st = 0.0;
-    uint64_t a4 = 0;
-    if (!run_bilayer_gpu(true, 0.05, 5.0e-13, 40, u_st_gpu, e0_st, emax_st, eend_st, a4)) {
+    uint64_t a4 = 0, a5 = 0, a6 = 0;
+    if (!run_bilayer_gpu(true, 0.5, true, 2.0e-13, 8, u_st_c, e0_st, emax_st, eend_st, a4) ||
+        !run_bilayer_gpu(true, 0.5, true, 1.0e-13, 16, u_st_f, d1, d2, d3, a5) ||
+        !run_bilayer_gpu(true, 0.5, true, 5.0e-15, 320, u_st_ref, d1, d2, d3, a6)) {
         return false;
     }
-    auto run_stiff_forced_pc2 = [&](double dt_s, double t_end) -> std::array<double, 3> {
-        const double s2 = 2.0e5;
-        const double alpha_z = 5.6;
-        const double eta_m[3][3] = {{1.0, 0.9, 0.9}, {0.9, 1.0, 0.9}, {0.9, 0.9, 1.0}};
-        double d_tot[3][3]{}, d_rem[3][3]{}, k_imp[3]{}, d_imp[3]{}, tz_inv[3]{};
-        for (int i = 0; i < 3; ++i) {
-            k_imp[i] = s2;
-            d_imp[i] = alpha_z * s2;
-            tz_inv[i] = 1.0 / (1.0 + 0.5 * dt_s * dt_s * k_imp[i] + 0.5 * dt_s * d_imp[i]);
-            for (int j = 0; j < 3; ++j) {
-                d_tot[i][j] = s2 * eta_m[i][j];
-                d_rem[i][j] = d_tot[i][j] - ((i == j) ? d_imp[i] : 0.0);
-            }
-        }
-        auto force_at = [&](double t) -> std::array<double, 3> {
-            return {
-                s2 * (1.0 + 0.3 * std::sin(5.0 * t)),
-                s2 * (0.7 + 0.25 * std::cos(4.0 * t)),
-                s2 * (-0.5 + 0.2 * std::sin(3.0 * t))
-            };
-        };
-        std::array<double, 3> u_prev = {0.2, -0.1, 0.15};
-        const auto f0 = force_at(0.0);
-        /* Solve D_tot * v0 = f0 - K * u0 for smooth slow-manifold initial velocity (3x3 exact) */
-        double rhs0[3] = {f0[0] - s2 * u_prev[0], f0[1] - s2 * u_prev[1], f0[2] - s2 * u_prev[2]};
-        double v0[3]{};
-        /* Inverse of [[1,0.9,0.9],[0.9,1,0.9],[0.9,0.9,1]] * s2: diag = 1.9/(0.1*2.8*s2), off = -0.9/(0.1*2.8*s2) */
-        const double inv_den = 1.0 / (0.28 * s2);
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                v0[i] += ((i == j ? 1.9 : -0.9) * inv_den) * rhs0[j];
-            }
-        }
-        std::array<double, 3> u_curr{};
-        for (int i = 0; i < 3; ++i) {
-            double drv = 0.0;
-            for (int j = 0; j < 3; ++j) drv += d_rem[i][j] * v0[j];
-            u_curr[i] = u_prev[i] + tz_inv[i] * (dt_s * v0[i] + 0.5 * dt_s * dt_s * (f0[i] - s2 * u_prev[i] - drv));
-        }
-        const int n_steps = static_cast<int>(std::llround(t_end / dt_s));
-        for (int step = 1; step < n_steps; ++step) {
-            const auto fn = force_at(static_cast<double>(step) * dt_s);
-            double diff[3] = {u_curr[0] - u_prev[0], u_curr[1] - u_prev[1], u_curr[2] - u_prev[2]};
-            double b_base[3]{}, du_pred[3]{};
-            for (int i = 0; i < 3; ++i) {
-                b_base[i] = (2.0 + dt_s * dt_s * k_imp[i]) * diff[i] + dt_s * dt_s * (fn[i] - s2 * u_curr[i]);
-            }
-            for (int i = 0; i < 3; ++i) {
-                double dr = 0.0;
-                for (int j = 0; j < 3; ++j) dr += d_rem[i][j] * diff[j];
-                du_pred[i] = tz_inv[i] * (b_base[i] - dt_s * dr);
-            }
-            std::array<double, 3> u_next{};
-            for (int i = 0; i < 3; ++i) {
-                double dr = 0.0;
-                for (int j = 0; j < 3; ++j) dr += d_rem[i][j] * du_pred[j];
-                u_next[i] = u_prev[i] + tz_inv[i] * (b_base[i] - 0.5 * dt_s * dr);
-            }
-            u_prev = u_curr;
-            u_curr = u_next;
-        }
-        return u_curr;
-    };
-    auto vec3_err = [](const std::array<double, 3> &a, const std::array<double, 3> &b) -> double {
-        const double d0 = a[0] - b[0], d1 = a[1] - b[1], d2 = a[2] - b[2];
-        return std::sqrt(d0 * d0 + d1 * d1 + d2 * d2);
-    };
-    const auto u_st_ref = run_stiff_forced_pc2(2.0e-6, 0.2);
-    const double e_st_c = vec3_err(run_stiff_forced_pc2(1.0e-3, 0.2), u_st_ref);
-    const double e_st_f = vec3_err(run_stiff_forced_pc2(5.0e-4, 0.2), u_st_ref);
+    const double u_st_norm = l2_norm(u_st_ref);
+    const double e_st_c = l2_diff(u_st_c, u_st_ref);
+    const double e_st_f = l2_diff(u_st_f, u_st_ref);
     const double kv_stiff_order_ratio = e_st_c / std::max(e_st_f, 1.0e-300);
-    const bool kv_stiff_stable = std::isfinite(eend_st) && (e0_st > 0.0) && (eend_st <= e0_st * (1.0 + 1.0e-9));
-    const uint64_t total_step_allocs = allocs_ll + allocs_kv + a1 + a2 + a3 + a4;
+    const double stiff_damping_number = 2.0e-13 * 5.6 * (0.5 / 5170.0) * (4.0 / (dz * dz));
+    const bool kv_stiff_stable =
+        std::isfinite(emax_st) && std::isfinite(eend_st) &&
+        std::isfinite(u_st_norm) && (u_st_norm > 1.0e-18) &&
+        std::isfinite(e_st_c) && std::isfinite(e_st_f) && (e_st_f < e_st_c);
+    const uint64_t total_step_allocs = allocs_ll + allocs_kv + a1 + a2 + a3 + a4 + a5 + a6;
 
-    char buf[1024];
+    char buf[1280];
     std::snprintf(
         buf, sizeof(buf),
-        "{\"case\":\"imex_z_bilayer_5000\",\"steps\":5000,"
+        "{\"case\":\"imex_z_bilayer_5000\",\"gpu_measured\":true,\"steps\":5000,"
         "\"lossless_stable\":%s,\"lossless_max_xi\":%.15g,"
-        "\"lossless_energy_ratio\":%.15g,"
+        "\"lossless_max_energy_ratio\":%.15g,\"lossless_energy_ratio\":%.15g,"
         "\"kv_aniso_stable\":%s,\"kv_aniso_max_xi\":%.15g,"
-        "\"kv_aniso_energy_ratio\":%.15g,"
+        "\"kv_aniso_max_energy_ratio\":%.15g,\"kv_aniso_energy_ratio\":%.15g,"
         "\"pc2_resolved_order_ratio\":%.15g,"
         "\"kv_stiff_stable\":%s,\"kv_stiff_order_ratio\":%.15g,"
+        "\"stiff_damping_number\":%.15g,\"stiff_u_norm\":%.15g,"
         "\"step_device_allocation_count\":%llu}",
         lossless_stable ? "true" : "false", lossless_max_xi,
-        (e0_ll > 0.0) ? (eend_ll / e0_ll) : 0.0,
+        ll_max_ratio, (e0_ll > 0.0) ? (eend_ll / e0_ll) : 0.0,
         kv_aniso_stable ? "true" : "false", kv_aniso_max_xi,
-        (e0_kv > 0.0) ? (eend_kv / e0_kv) : 0.0,
+        kv_max_ratio, (e0_kv > 0.0) ? (eend_kv / e0_kv) : 0.0,
         pc2_resolved_order_ratio,
         kv_stiff_stable ? "true" : "false", kv_stiff_order_ratio,
+        stiff_damping_number, u_st_norm,
         static_cast<unsigned long long>(total_step_allocs));
     out_json = buf;
     return true;
@@ -3560,6 +3627,18 @@ static bool probe_checkpoint_roundtrip(std::string &out_json, std::string &err_o
     fullmag_fdm_backend_copy_mech_field_f64_v1(h_ref, FULLMAG_FDM_MECH_FIELD_U_DOT, v_ref.data(), v_ref.size());
     fullmag_fdm_backend_copy_mech_field_f64_v1(h_b, FULLMAG_FDM_MECH_FIELD_U_DOT, v_b.data(), v_b.size());
 
+    double sc_el = 0.0, sc_kin = 0.0, sc_mel = 0.0, sc_res = 0.0, sc_max_u = 0.0, sc_max_e = 0.0;
+    fullmag_fdm_backend_get_mech_scalars_v1(h_b, &sc_el, &sc_kin, &sc_mel, &sc_res, &sc_max_u, &sc_max_e);
+
+    /* Transactional rollback check: corrupt blob must fail closed WITHOUT mutating h_b state! */
+    std::vector<std::byte> bad_blob = blob;
+    if (!bad_blob.empty()) {
+        bad_blob[bad_blob.size() - 1u] ^= std::byte{0xFF};
+    }
+    const int bad_rc = fullmag_fdm_backend_llg_checkpoint_import_v4(h_b, bad_blob.data(), bad_blob.size(), &info);
+    std::vector<double> u_after_bad(3u * n_cells);
+    fullmag_fdm_backend_copy_mech_field_f64_v1(h_b, FULLMAG_FDM_MECH_FIELD_U, u_after_bad.data(), u_after_bad.size());
+
     auto max_diff = [](const std::vector<double> &a, const std::vector<double> &b) -> double {
         double md = 0.0;
         for (size_t i = 0; i < a.size(); ++i) md = std::max(md, std::fabs(a[i] - b[i]));
@@ -3568,6 +3647,8 @@ static bool probe_checkpoint_roundtrip(std::string &out_json, std::string &err_o
     const double dm = max_diff(m_ref, m_b);
     const double du = max_diff(u_ref, u_b);
     const double dv = max_diff(v_ref, v_b);
+    const double du_bad = max_diff(u_b, u_after_bad);
+    const int corrupt_rejected = (bad_rc != FULLMAG_FDM_OK && du_bad == 0.0) ? 1 : 0;
     const int fsal_reused = (fsal_ref.rhs_evaluations_saved >= 1u && fsal_b.rhs_evaluations_saved >= 1u) ? 1 : 0;
     const uint64_t step_allocs = ws_ref.step_device_allocation_count + ws_b.step_device_allocation_count;
     const uint64_t hot_d2h = rcpt_ref.hot_loop_full_vector_d2h_bytes + rcpt_b.hot_loop_full_vector_d2h_bytes;
@@ -3575,7 +3656,7 @@ static bool probe_checkpoint_roundtrip(std::string &out_json, std::string &err_o
     fullmag_fdm_backend_destroy(h_b);
     fullmag_fdm_backend_destroy(h_ref);
 
-    char buf[768];
+    char buf[1024];
     std::snprintf(
         buf, sizeof(buf),
         "{\"case\":\"checkpoint_roundtrip\","
@@ -3584,14 +3665,16 @@ static bool probe_checkpoint_roundtrip(std::string &out_json, std::string &err_o
         "\"fsal_saved_ref\":%llu,\"fsal_saved_resumed\":%llu,"
         "\"step_device_allocation_count\":%llu,"
         "\"hot_loop_full_vector_d2h_bytes\":%llu,"
-        "\"max_m_diff\":%.15g,\"max_u_diff\":%.15g,\"max_v_diff\":%.15g}",
+        "\"max_m_diff\":%.15g,\"max_u_diff\":%.15g,\"max_v_diff\":%.15g,"
+        "\"max_disp_m\":%.15g,\"max_strain\":%.15g,"
+        "\"corrupt_import_transactional\":%d}",
         static_cast<unsigned long long>(ckpt_bytes),
         fsal_reused,
         static_cast<unsigned long long>(fsal_ref.rhs_evaluations_saved),
         static_cast<unsigned long long>(fsal_b.rhs_evaluations_saved),
         static_cast<unsigned long long>(step_allocs),
         static_cast<unsigned long long>(hot_d2h),
-        dm, du, dv);
+        dm, du, dv, sc_max_u, sc_max_e, corrupt_rejected);
     out_json = buf;
     return true;
 }

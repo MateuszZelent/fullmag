@@ -945,6 +945,25 @@ pub(crate) fn execute_cuda_fdm(
         });
     }
     crate::solver_runtime::selection::reject_frozen_spins_cuda_plan_execution(plan)?;
+    if let Some(elasto) = plan.elastodynamics.as_ref() {
+        if elasto.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
+            super::elastodynamics_binding::ensure_cuda_elastodynamics_supported(Some(elasto))?;
+            if direct_minimizer_control(plan.relaxation.as_ref()).is_none() {
+                let integrator = plan.integrator.unwrap_or(fullmag_ir::IntegratorChoice::Heun);
+                if matches!(integrator, fullmag_ir::IntegratorChoice::Abm3)
+                    || (matches!(integrator, fullmag_ir::IntegratorChoice::Rk4)
+                        && plan.precision == fullmag_ir::ExecutionPrecision::Single)
+                {
+                    return Err(RunError {
+                        message: format!(
+                            "UnsupportedCapability(\"fdm_gpu_integrator_elastodynamics_unsupported\"): native CUDA FDM elastodynamics does not support integrator={integrator:?} with precision={:?}",
+                            plan.precision
+                        ),
+                    });
+                }
+            }
+        }
+    }
     if plan.frozen_spins.is_some() && direct_minimizer_control(plan.relaxation.as_ref()).is_some() {
         return Err(RunError {
             message: "frozen_spins_cuda_direct_minimizer_unqualified: native CUDA BB/NCG does not yet consume the resolved frozen reference during trial retractions".to_string(),

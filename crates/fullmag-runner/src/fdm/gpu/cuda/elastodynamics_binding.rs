@@ -37,6 +37,11 @@ pub(crate) fn ensure_cuda_elastodynamics_supported(
     if plan.mode == FdmMechanicalModeIR::PrescribedStrain {
         return Ok(());
     }
+    if plan.layout == FdmMechanicalLayoutIR::Lebedev4Grid {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_gpu_lebedev4_unsupported\"): Lebedev4Grid mechanical layout is not supported on fdm_gpu_cuda (use VirieuxSplitAnis / PlaneStress2D on GPU or fdm_cpu_reference)".to_string(),
+        });
+    }
     let caps = unsafe { ffi::fullmag_fdm_capability_bits_v1() };
     if (caps & ffi::FULLMAG_FDM_CAPABILITY_ELASTODYNAMICS_V1) == 0 {
         return Err(RunError {
@@ -684,6 +689,11 @@ pub(crate) fn bind_elastodynamics_to_handle(
                 face_forces,
                 ghost_tractions,
             } => {
+                // `AcousticDriveIR::HarmonicSurfaceTraction` carries a frequency-domain phasor
+                // (`[[re, im]; 3]`) without a `frequency_hz` field in IR (`crates/fullmag-ir/src/mechanics.rs`).
+                // In time-domain runs both CPU (`absorbers_and_drives.rs`) and GPU evaluate
+                // `Re(phasor)` (`frequency_hz = 0.0`); time-domain oscillating tractions use
+                // `AcousticDriveIR::IdtSurfaceTraction` (kind = 0, carrying `frequency_hz`).
                 meta.kind = 2;
                 meta.frequency_hz = 0.0;
                 for &(axis, face_idx, re_f, im_f) in face_forces {

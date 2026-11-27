@@ -947,8 +947,10 @@ static void launch_coupled_dp45_step_fp32(
         if (abort_step_from_tmp(ctx)) return;
 
         double eta_u = 0.0;
-        const double atol_u = 1.0e-15;
-        const double rtol_u = std::max(ctx.adaptive_rtol, std::max(ctx.adaptive_atol, 1.0e-5));
+        const double atol_u = (ws->adaptive_u_atol_m > 0.0) ? ws->adaptive_u_atol_m : 1.0e-15;
+        const double rtol_u = (ws->adaptive_u_rtol > 0.0)
+            ? ws->adaptive_u_rtol
+            : std::max(ctx.adaptive_rtol, std::max(ctx.adaptive_atol, 1.0e-5));
         if (is_quasistatic) {
             if (!elastodynamics::elasto_solve_quasistatic(ctx, step_start_time + dt, false, stream)) return;
         } else {
