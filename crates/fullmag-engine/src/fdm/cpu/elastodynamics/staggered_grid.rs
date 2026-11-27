@@ -1300,79 +1300,131 @@ impl StaggeredVirieuxGrid {
             }
         }
 
-        // Build per-object face BC lookup: `(Option<material_id>, face_code 0..6) -> FaceBcKind`.
-        // Face codes: 0=x-, 1=x+, 2=y-, 3=y+, 4=z-, 5=z+.
-        let parse_face_code = |s: &str| -> Option<usize> {
-            let trimmed = s.trim().to_ascii_lowercase();
-            let token = trimmed.rsplit_once(':').map_or(trimmed.as_str(), |(_, f)| f);
-            match token {
-                "x-" | "-x" | "xmin" | "left" => Some(0),
-                "x+" | "+x" | "xmax" | "right" => Some(1),
-                "y-" | "-y" | "ymin" | "front" => Some(2),
-                "y+" | "+y" | "ymax" | "back" => Some(3),
-                "z-" | "-z" | "zmin" | "bottom" => Some(4),
-                "z+" | "+z" | "zmax" | "top" => Some(5),
-                _ => None,
-            }
-        };
-        let resolve_mat_id = |owner: Option<&str>| -> Option<u16> {
-            let key = owner?;
-            materials
-                .iter()
-                .find(|m| m.object_id == key || m.geometry_name == key)
-                .map(|m| m.material_id)
-        };
-
-        let mut bc_rules: Vec<(Option<u16>, usize, FaceBcKind)> = Vec::new();
-        for resolved_bc in &plan.boundary_conditions {
-            let owner_mat = resolve_mat_id(resolved_bc.object_id.as_deref());
-            match &resolved_bc.bc {
-                MechanicalBoundaryConditionIR::TractionFree { surface } => {
-                    if let Some(fc) = parse_face_code(surface).or_else(|| parse_face_code(&resolved_bc.surface)) {
-                        bc_rules.push((owner_mat, fc, FaceBcKind::TractionFree));
+        // Compute per-material active-cell extremal bounds so owner-scoped cardinal BCs
+        // match planner `build_fdm_exposed_faces` and FEM extremal plane semantics 1:1.
+        let mut mat_cell_min = vec![[usize::MAX; 3]; materials.len()];
+        let mut mat_cell_max = vec![[0usize; 3]; materials.len()];
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let mid = plan.material_id_mask[(iz * ny + iy) * nx + ix];
+                    if mid > 0 {
+                        let m = (mid - 1) as usize;
+                        if m < materials.len() {
+                            mat_cell_min[m][0] = mat_cell_min[m][0].min(ix);
+                            mat_cell_min[m][1] = mat_cell_min[m][1].min(iy);
+                            mat_cell_min[m][2] = mat_cell_min[m][2].min(iz);
+                            mat_cell_max[m][0] = mat_cell_max[m][0].max(ix);
+                            mat_cell_max[m][1] = mat_cell_max[m][1].max(iy);
+                            mat_cell_max[m][2] = mat_cell_max[m][2].max(iz);
+                        }
                     }
                 }
-                MechanicalBoundaryConditionIR::Clamped { surface } => {
-                    if let Some(fc) = parse_face_code(surface).or_else(|| parse_face_code(&resolved_bc.surface)) {
-                        bc_rules.push((owner_mat, fc, FaceBcKind::Clamped));
-                    }
-                }
-                MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, u } => {
-                    if let Some(fc) = parse_face_code(surface).or_else(|| parse_face_code(&resolved_bc.surface)) {
-                        bc_rules.push((owner_mat, fc, FaceBcKind::PrescribedDisplacement(*u)));
-                    }
-                }
-                MechanicalBoundaryConditionIR::PrescribedTraction { surface, t } => {
-                    if let Some(fc) = parse_face_code(surface).or_else(|| parse_face_code(&resolved_bc.surface)) {
-                        bc_rules.push((owner_mat, fc, FaceBcKind::PrescribedTraction(*t)));
-                    }
-                }
-                MechanicalBoundaryConditionIR::RollerSymmetry { surface } => {
-                    if let Some(fc) = parse_face_code(surface).or_else(|| parse_face_code(&resolved_bc.surface)) {
-                        bc_rules.push((owner_mat, fc, FaceBcKind::RollerSymmetry));
-                    }
-                }
-                MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
-                    if let Some(fc) = parse_face_code(surface).or_else(|| parse_face_code(&resolved_bc.surface)) {
-                        bc_rules.push((owner_mat, fc, FaceBcKind::LysmerKuhlemeyer));
-                    }
-                }
-                MechanicalBoundaryConditionIR::Periodic { .. }
-                | MechanicalBoundaryConditionIR::AdeCfsPml { .. } => {}
             }
         }
 
-        let lookup_face_bc = |mat_id: u16, face_code: usize| -> FaceBcKind {
+        // Build per-object & global face BC rules using the canonical `fullmag_ir::parse_mechanical_surface_spec`
+        // parser (failing closed on unrecognized surfaces or unknown object owners).
+        struct BcRule {
+            owner_mat: Option<u16>,
+            selector: fullmag_ir::MechanicalFaceSelector,
+            kind: FaceBcKind,
+        }
+        let mut bc_rules: Vec<BcRule> = Vec::new();
+        for resolved_bc in &plan.boundary_conditions {
+            let (raw_surface, kind) = match &resolved_bc.bc {
+                MechanicalBoundaryConditionIR::TractionFree { surface } => {
+                    (surface.as_str(), FaceBcKind::TractionFree)
+                }
+                MechanicalBoundaryConditionIR::Clamped { surface } => {
+                    (surface.as_str(), FaceBcKind::Clamped)
+                }
+                MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, u } => {
+                    (surface.as_str(), FaceBcKind::PrescribedDisplacement(*u))
+                }
+                MechanicalBoundaryConditionIR::PrescribedTraction { surface, t } => {
+                    (surface.as_str(), FaceBcKind::PrescribedTraction(*t))
+                }
+                MechanicalBoundaryConditionIR::RollerSymmetry { surface } => {
+                    (surface.as_str(), FaceBcKind::RollerSymmetry)
+                }
+                MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+                    (surface.as_str(), FaceBcKind::LysmerKuhlemeyer)
+                }
+                MechanicalBoundaryConditionIR::Periodic { .. }
+                | MechanicalBoundaryConditionIR::AdeCfsPml { .. } => continue,
+            };
+            let surface_to_parse = if raw_surface.trim().is_empty() {
+                resolved_bc.surface.as_str()
+            } else {
+                raw_surface
+            };
+            let (parsed_owner, selector) = fullmag_ir::parse_mechanical_surface_spec(surface_to_parse)
+                .map_err(|err| {
+                    EngineError::new(format!(
+                        "invalid FDM mechanical BC surface '{surface_to_parse}': {err}"
+                    ))
+                })?;
+            let owner_mat = if let Some(key) = resolved_bc.object_id.as_deref().or(parsed_owner) {
+                let mat_id = materials
+                    .iter()
+                    .find(|m| m.object_id == key || m.geometry_name == key)
+                    .map(|m| m.material_id)
+                    .ok_or_else(|| {
+                        EngineError::new(format!(
+                            "FDM mechanical BC references unknown object_id '{key}'"
+                        ))
+                    })?;
+                Some(mat_id)
+            } else {
+                None
+            };
+            bc_rules.push(BcRule {
+                owner_mat,
+                selector,
+                kind,
+            });
+        }
+
+        let rule_matches = |rule: &BcRule, cell_idx: usize, face_code: usize| -> bool {
+            if rule.selector.all_exterior {
+                return true;
+            }
+            let axis = face_code / 2;
+            if !rule.selector.faces[face_code] || periodic[axis] {
+                return false;
+            }
+            let cx = cell_idx % nx;
+            let cy = (cell_idx / nx) % ny;
+            let cz = cell_idx / (nx * ny);
+            let coords = [cx, cy, cz];
+            let dims = [nx, ny, nz];
+            let is_max = (face_code % 2) == 1;
+            if let Some(mid) = rule.owner_mat {
+                let m = (mid - 1) as usize;
+                let target = if is_max {
+                    mat_cell_max[m][axis]
+                } else {
+                    mat_cell_min[m][axis]
+                };
+                coords[axis] == target
+            } else {
+                let target = if is_max { dims[axis] - 1 } else { 0 };
+                coords[axis] == target
+            }
+        };
+
+        let lookup_face_bc = |cell_idx: usize, mat_id: u16, face_code: usize| -> FaceBcKind {
             // Specific object match takes precedence over global match.
             let mut result = FaceBcKind::TractionFree;
-            for &(rule_mat, rule_face, kind) in &bc_rules {
-                if rule_face == face_code && rule_mat.is_none() {
-                    result = kind;
+            for rule in &bc_rules {
+                if rule.owner_mat.is_none() && rule_matches(rule, cell_idx, face_code) {
+                    result = rule.kind;
                 }
             }
-            for &(rule_mat, rule_face, kind) in &bc_rules {
-                if rule_face == face_code && rule_mat == Some(mat_id) {
-                    result = kind;
+            for rule in &bc_rules {
+                if rule.owner_mat == Some(mat_id) && rule_matches(rule, cell_idx, face_code) {
+                    result = rule.kind;
                 }
             }
             result
@@ -1486,7 +1538,7 @@ impl StaggeredVirieuxGrid {
                                 let bc = if is_plane_stress && axis == 2 {
                                     FaceBcKind::Clamped
                                 } else {
-                                    lookup_face_bc(mat_id, face_code)
+                                    lookup_face_bc(c_in, mat_id, face_code)
                                 };
                                 let (is_dir, dir_val, t_norm, imp_norm) = match bc {
                                     FaceBcKind::Clamped => (true, 0.0, 0.0, 0.0),
@@ -1764,7 +1816,7 @@ impl StaggeredVirieuxGrid {
                                 let c = cells[k];
                                 let mid = plan.material_id_mask[c];
                                 let mat = &materials[(mid - 1) as usize];
-                                match lookup_face_bc(mid, face_code_q) {
+                                match lookup_face_bc(c, mid, face_code_q) {
                                     FaceBcKind::Clamped => {
                                         any_dir = true;
                                     }
@@ -1799,7 +1851,7 @@ impl StaggeredVirieuxGrid {
                                 let c = cells[k];
                                 let mid = plan.material_id_mask[c];
                                 let mat = &materials[(mid - 1) as usize];
-                                match lookup_face_bc(mid, face_code_p) {
+                                match lookup_face_bc(c, mid, face_code_p) {
                                     FaceBcKind::Clamped => {
                                         any_dir = true;
                                     }

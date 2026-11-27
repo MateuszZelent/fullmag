@@ -929,6 +929,100 @@ def test_group_3_melcher_verlet_dp45_pml_drives_fdt() -> None:
         f"HHT E_kin/(0.5kBT)={fdt['hht_ekin_over_half_kbt']:.4f}"
     )
 
+    # 3(g). FDM CPU runtime mechanical BC surface parser & extremal-plane parity
+    #       (all, multi-face x-,x+, underscore aliases z_min/z_max, and monolithic stepped body)
+    def _build_cube_bc_ir(*, b1_val: float, b2_val: float, bcs: list[dict[str, Any]]) -> dict[str, Any]:
+        fm.reset()
+        st = fm.study("t7_runtime_bc_parser")
+        st.engine("fdm"); st.device("cpu", precision="double"); st.mode("strict")
+        st.cell(10.0e-9, 10.0e-9, 10.0e-9)
+        cb = st.geometry(fm.Box(30.0e-9, 30.0e-9, 30.0e-9), name="cube", object_id="cube-id")
+        cb.Ms = 140.0e3; cb.Aex = 3.7e-12; cb.alpha = 0.05
+        cb.m = fm.texture.uniform(1.0, 0.0, 0.0)
+        cb.elasticity = fm.Elasticity(symmetry="cubic", C11=c11, C12=c12, C44=c44, rho=5170.0)
+        cb.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=b1_val, B2=b2_val, include_rotation=False, anisotropy_reference="clamped"
+        )
+        st.exchange(); st.disable_demag()
+        st.stages.add_relax(algorithm="nonlinear_cg", mechanics="quasistatic", elastic_rtol=1.0e-12)
+        ir_bc = st.to_ir(stage_index=0, include_geometry_assets=False)
+        ir_bc["mechanical_bcs"] = bcs
+        ir_bc["study"]["sampling"]["outputs"] = [{"kind": "field", "name": "eps", "every_seconds": 1.0e-12}]
+        return ir_bc
+
+    # (i) "all" clamping suppresses all magnetostrictive strain
+    _, out_all = expect_run_ok(
+        "FDM runtime BC 'all' clamped",
+        _build_cube_bc_ir(b1_val=b1_c, b2_val=b2_c, bcs=[{"kind": "clamped", "surface": "all"}]),
+        until=1.0e-11,
+    )
+    eps_all = field_array(load_latest_field(out_all, "eps"))
+    max_eps_all = float(np.max(np.abs(eps_all)))
+    assert max_eps_all < 1.0e-12, f"'all' clamped cube must have ~0 strain, got max|eps|={max_eps_all:.3e}"
+
+    # (ii) multi-face "x-,x+" clamping enforces <eps_xx> == 0
+    _, out_xx = expect_run_ok(
+        "FDM runtime BC 'x-,x+' multi-face clamped",
+        _build_cube_bc_ir(b1_val=b1_c, b2_val=b2_c, bcs=[{"kind": "clamped", "surface": "x-,x+"}]),
+        until=1.0e-11,
+    )
+    eps_xx_mean = float(np.mean(field_array(load_latest_field(out_xx, "eps"))[:, 0]))
+    assert abs(eps_xx_mean) < 1.0e-12, f"'x-,x+' clamped cube must have <eps_xx>=0, got {eps_xx_mean:.3e}"
+
+    # (iii) underscore aliases "z_min" clamped + "z_max" prescribed_displacement -> exact <eps_zz> == 1e-4
+    _, out_zmax = expect_run_ok(
+        "FDM runtime BC 'z_min'/'z_max' prescribed displacement",
+        _build_cube_bc_ir(
+            b1_val=0.0,
+            b2_val=0.0,
+            bcs=[
+                {"kind": "clamped", "surface": "z_min"},
+                {"kind": "prescribed_displacement", "surface": "z_max", "u": [0.0, 0.0, 3.0e-12]},
+            ],
+        ),
+        until=1.0e-11,
+    )
+    eps_zz_mean = float(np.mean(field_array(load_latest_field(out_zmax, "eps"))[:, 2]))
+    assert abs(eps_zz_mean - 1.0e-4) < 1.0e-10, (
+        f"'z_min'+'z_max' uniaxial stretch must give <eps_zz>=1e-4, got {eps_zz_mean:.9e}"
+    )
+
+    # (iv) monolithic stepped FDM body: 'stepped-id:z+' traction loads ONLY top cap (iz=3), NOT lower shoulder (iz=1)!
+    fm.reset()
+    s_step = fm.study("t7_runtime_monolithic_stepped_extremal")
+    s_step.engine("fdm"); s_step.device("cpu", precision="double"); s_step.mode("strict")
+    s_step.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    step_geom = (
+        fm.Box(80.0e-9, 40.0e-9, 20.0e-9).translate((0.0, 0.0, -10.0e-9))
+        | fm.Box(40.0e-9, 40.0e-9, 20.0e-9).translate((0.0, 0.0, 10.0e-9))
+    )
+    sb = s_step.geometry(step_geom, name="stepped", object_id="stepped-id")
+    sb.Ms = 140.0e3; sb.Aex = 3.7e-12; sb.alpha = 0.05
+    sb.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    sb.elasticity = fm.Elasticity(symmetry="isotropic", E=200.0e9, nu=0.3, rho=5170.0)
+    sb.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=0.0, B2=0.0, include_rotation=False, anisotropy_reference="clamped"
+    )
+    sb.mechanical_bc.clamped(faces=("z-",))
+    sb.mechanical_bc.prescribed_traction(faces=("z+",), t=(0.0, 0.0, 1.0e7))
+    s_step.exchange(); s_step.disable_demag()
+    s_step.stages.add_relax(algorithm="nonlinear_cg", mechanics="quasistatic", elastic_rtol=1.0e-12)
+    ir_step = s_step.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_step["study"]["sampling"]["outputs"] = [{"kind": "field", "name": "eps", "every_seconds": 1.0e-12}]
+    _, out_step = expect_run_ok("FDM runtime monolithic stepped extremal z+ traction", ir_step, until=1.0e-11)
+    eps_step = field_array(load_latest_field(out_step, "eps")).reshape(4, 4, 8, 6)
+    cap_eps_zz = float(np.mean(eps_step[3, :, 2:6, 2]))
+    wing_eps_zz = float(np.mean(np.concatenate([eps_step[1, :, 0:1, 2].ravel(), eps_step[1, :, 7:8, 2].ravel()])))
+    assert cap_eps_zz > 3.0e-5, f"Loaded top cap must carry tensile eps_zz > 3e-5, got {cap_eps_zz:.3e}"
+    assert abs(wing_eps_zz) < 0.2 * cap_eps_zz, (
+        f"Unloaded lower shoulder wing must NOT receive z+ traction (wing={wing_eps_zz:.3e} vs cap={cap_eps_zz:.3e})"
+    )
+    print(
+        f"  Runtime BC parity (all/x-,x+/z_max/stepped): "
+        f"all_max_eps={max_eps_all:.2e}, xx_mean={eps_xx_mean:.2e}, "
+        f"zmax_eps_zz={eps_zz_mean:.6e}, stepped cap/wing={cap_eps_zz:.3e}/{wing_eps_zz:.3e}"
+    )
+
     print("  Group 3 PASSED.")
 
 

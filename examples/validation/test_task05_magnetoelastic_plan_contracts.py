@@ -2328,6 +2328,15 @@ def make_kuhn6_periodic_box_mesh_asset(
         tets.append(tet)
     boundary_triangles = derive_outward_tet_boundary_triangles(nodes, tets)
     assert len(boundary_triangles) == 12
+    tol_x = 1.0e-12 * max(1.0, abs(lx))
+    boundary_markers = []
+    for tri in boundary_triangles:
+        if all(abs(nodes[idx][0] - ox) <= tol_x for idx in tri):
+            boundary_markers.append(10)
+        elif all(abs(nodes[idx][0] - (ox + lx)) <= tol_x for idx in tri):
+            boundary_markers.append(11)
+        else:
+            boundary_markers.append(1)
     return {
         "geometry_name": geometry_name,
         "mesh_name": f"{geometry_name}_kuhn6_periodic",
@@ -2348,7 +2357,7 @@ def make_kuhn6_periodic_box_mesh_asset(
                 "global_ordinals": list(range(len(boundary_triangles))),
                 "roles": ["exterior"] * len(boundary_triangles),
             },
-            "boundary_markers": [1] * len(boundary_triangles),
+            "boundary_markers": boundary_markers,
             "periodic_boundary_pairs": [
                 {
                     "pair_id": pair_id,
@@ -2715,6 +2724,139 @@ def test_5_external_audit2_strict_bc_and_surface_quadrature_fredholm() -> None:
         ]
         expect_plan_err(f"{lane} clamped on periodic seam x- fails empty support", ir_per_clash, "mechanical_bc_empty_support")
 
+        # Implicit problem.pbc periodic axis (without explicit Periodic BC) MUST also exclude seam facets!
+        ir_pbc_only = per_builder()
+        ir_pbc_only["pbc"] = {"axes": ["periodic", "open", "open"], "demag": "open"}
+        ir_pbc_only["mechanical_bcs"] = [{"kind": "clamped", "surface": f"{oid}:x-"}]
+        expect_plan_err(
+            f"{lane} implicit pbc periodic seam excludes x- (empty support)",
+            ir_pbc_only,
+            "mechanical_bc_empty_support",
+        )
+
+        # Sub-femtometer nanoscale displacement conflict (0.0 vs 5e-16 m) MUST fail closed!
+        ir_subfm = open_builder()
+        ir_subfm["mechanical_bcs"] = [
+            {"kind": "prescribed_displacement", "surface": f"{oid}:z+", "u": [0.0, 0.0, 0.0]},
+            {"kind": "prescribed_displacement", "surface": f"{oid}:z+", "u": [5.0e-16, 0.0, 0.0]},
+        ]
+        expect_plan_err(
+            f"{lane} sub-femtometer Dirichlet conflict (5e-16 m vs 0)",
+            ir_subfm,
+            "conflicting_mechanical_dirichlet_bc",
+        )
+
+    # 5B-2 (FEM): Periodic-seam Dirichlet vertex canonicalization & per-facet opposing-normal check
+    def _build_two_disjoint_periodic_fem_ir(*, opposing: bool, conflicting: bool) -> dict[str, Any]:
+        fm.reset()
+        st = fm.study(f"audit2_fem_per_seam_{opposing}_{conflicting}")
+        st.engine("fem"); st.device("cpu", precision="double"); st.mode("strict")
+        st.objects.mesh.defaults(hmax=20e-9, order=1)
+        ba = st.geometry(fm.Box(20e-9, 20e-9, 20e-9).translate((10e-9, 10e-9, 10e-9)), name="body_a", object_id="body-a-id")
+        bb = st.solid(fm.Box(20e-9, 20e-9, 20e-9).translate((50e-9, 10e-9, 10e-9)), name="body_b", object_id="body-b-id")
+        ba.Ms = 140e3; ba.Aex = 3.7e-12; ba.alpha = 0.01; ba.m = fm.texture.uniform(0.0, 0.0, 1.0)
+        ba.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+        bb.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+        ba.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=False)
+        st.exchange(); st.disable_demag()
+        st.stages.add_run(1e-12, mechanics="elastodynamics", mechanical_scheme="generalized_alpha")
+        ir_2p = st.to_ir(stage_index=0, include_geometry_assets=False)
+        geoms = [g["name"] for g in ir_2p["geometry"]["entries"]]
+        a_asset = make_kuhn6_periodic_box_mesh_asset(geoms[0], (0.0, 0.0, 0.0), (20e-9, 20e-9, 20e-9), marker=1)
+        b_asset = make_kuhn6_periodic_box_mesh_asset(geoms[1], (40e-9, 0.0, 0.0), (20e-9, 20e-9, 20e-9), marker=2)
+        nodes = a_asset["mesh"]["nodes"] + b_asset["mesh"]["nodes"]
+        cell_nodes = a_asset["mesh"]["cells"]["nodes"] + [i + 8 for i in b_asset["mesh"]["cells"]["nodes"]]
+        num_cells = len(a_asset["mesh"]["cells"]["types"]) + len(b_asset["mesh"]["cells"]["types"])
+        facet_nodes = a_asset["mesh"]["facets"]["nodes"] + [i + 8 for i in b_asset["mesh"]["facets"]["nodes"]]
+        num_facets = len(a_asset["mesh"]["facets"]["types"]) + len(b_asset["mesh"]["facets"]["types"])
+        if opposing:
+            # Pair body_a x- (x=0, nodes 0,3,4,7, normal -x) with body_b x+ (x=60nm, nodes 9,10,13,14, normal +x)
+            translation = [60e-9, 0.0, 0.0]
+            node_pairs = [
+                {"pair_id": "x_faces", "node_a": 0, "node_b": 9},
+                {"pair_id": "x_faces", "node_a": 3, "node_b": 10},
+                {"pair_id": "x_faces", "node_a": 4, "node_b": 13},
+                {"pair_id": "x_faces", "node_a": 7, "node_b": 14},
+            ]
+        else:
+            # Pair body_a x- (x=0, normal -x) with body_b x- (x=40nm, SAME normal -x -> dot=+1 > -0.99!)
+            translation = [40e-9, 0.0, 0.0]
+            node_pairs = [
+                {"pair_id": "x_faces", "node_a": 0, "node_b": 8},
+                {"pair_id": "x_faces", "node_a": 3, "node_b": 11},
+                {"pair_id": "x_faces", "node_a": 4, "node_b": 12},
+                {"pair_id": "x_faces", "node_a": 7, "node_b": 15},
+            ]
+        ir_2p["pbc"] = {"axes": ["periodic", "open", "open"], "demag": "open"}
+        ir_2p["geometry_assets"] = {
+            "fem_mesh_assets": [],
+            "fem_domain_mesh_asset": {
+                "mesh_name": "two_periodic_disjoint_kuhn6",
+                "mesh": {
+                    "mesh_name": "two_periodic_disjoint_kuhn6",
+                    "nodes": nodes,
+                    "cells": {
+                        "types": ["tet4"] * num_cells,
+                        "offsets": [4 * i for i in range(num_cells + 1)],
+                        "nodes": cell_nodes,
+                        "global_ordinals": list(range(num_cells)),
+                    },
+                    "element_markers": [1] * 6 + [2] * 6,
+                    "facets": {
+                        "types": ["tri3"] * num_facets,
+                        "offsets": [3 * i for i in range(num_facets + 1)],
+                        "nodes": facet_nodes,
+                        "global_ordinals": list(range(num_facets)),
+                        "roles": ["exterior"] * num_facets,
+                    },
+                    "boundary_markers": a_asset["mesh"]["boundary_markers"] + b_asset["mesh"]["boundary_markers"],
+                    "periodic_boundary_pairs": [
+                        {
+                            "pair_id": "x_faces",
+                            "marker_a": 10,
+                            "marker_b": 11,
+                            "translation": translation,
+                            "tolerance": 1.0e-12,
+                            "axis_hint": "x",
+                        }
+                    ],
+                    "periodic_node_pairs": node_pairs,
+                },
+                "fe_order": 1,
+                "hmax": 20e-9,
+                "mesher": "synthetic_audit2_per2",
+                "region_markers": [
+                    {"geometry_name": geoms[0], "marker": 1},
+                    {"geometry_name": geoms[1], "marker": 2},
+                ],
+                "air_marker": None,
+                "outer_boundary_marker": None,
+            },
+            "fdm_grid_assets": [],
+        }
+        u_b = [1.0e-9, 0.0, 0.0] if conflicting else [0.0, 0.0, 0.0]
+        ir_2p["mechanical_bcs"] = [
+            {"kind": "periodic", "pair_id": "x_faces"},
+            {"kind": "prescribed_displacement", "surface": "body-a-id:z-", "u": [0.0, 0.0, 0.0]},
+            {"kind": "prescribed_displacement", "surface": "body-b-id:z-", "u": u_b},
+        ]
+        return ir_2p
+
+    expect_plan_err(
+        "FEM conflicting Dirichlet across periodic seam vertex canonicalization",
+        _build_two_disjoint_periodic_fem_ir(opposing=True, conflicting=True),
+        "conflicting_mechanical_dirichlet_bc",
+    )
+    expect_plan_ok(
+        "FEM compatible Dirichlet across periodic seam vertex canonicalization",
+        _build_two_disjoint_periodic_fem_ir(opposing=True, conflicting=False),
+    )
+    expect_plan_err(
+        "FEM non-opposing periodic facet normals rejected",
+        _build_two_disjoint_periodic_fem_ir(opposing=False, conflicting=False),
+        "invalid_mechanical_periodic_pair",
+    )
+
     # ------------------------------------------------------------------
     # 5C. Exact Surface-Quadrature Fredholm Integration (FDM Voxels + FEM Facets)
     # ------------------------------------------------------------------
@@ -2834,6 +2976,28 @@ def test_5_external_audit2_strict_bc_and_surface_quadrature_fredholm() -> None:
         st.stages.add_relax(dt=1e-13, mechanics="quasistatic")
         return st.to_ir(stage_index=0, include_geometry_assets=False)
 
+    def _build_fdm_monolithic_stepped_torque_ir(*, cap_x_offset: float) -> dict[str, Any]:
+        """Exact FDM counterpart of `_build_fem_stepped_torque_ir` on a single monolithic Box | Box body:
+        verifies FDM `object_face_mask` gates on per-object extremal planes (z+ = top cap 40x40 only,
+        NOT the lower shoulder at z=0!), matching FEM 1:1."""
+        fm.reset()
+        st = fm.study(f"audit2_fdm_mono_torque_{cap_x_offset}")
+        st.engine("fdm"); st.device("cpu", precision="double"); st.mode("strict")
+        st.cell(10e-9, 10e-9, 10e-9)
+        stepped_shape = (
+            fm.Box(80e-9, 40e-9, 20e-9).translate((0.0, 0.0, -10e-9))
+            | fm.Box(40e-9, 40e-9, 20e-9).translate((cap_x_offset, 0.0, 10e-9))
+        )
+        body = st.geometry(stepped_shape, name="stepped", object_id="stepped-id")
+        body.Ms = 140e3; body.Aex = 3.7e-12; body.alpha = 0.01; body.m = fm.texture.uniform(0.0, 0.0, 1.0)
+        body.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+        body.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=False)
+        body.mechanical_bc.prescribed_traction(faces=("z+",), t=(0.0, 0.0, 1.0e6))
+        body.mechanical_bc.prescribed_traction(faces=("z-",), t=(0.0, 0.0, -0.5e6))
+        st.exchange(); st.disable_demag()
+        st.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+        return st.to_ir(stage_index=0, include_geometry_assets=False)
+
     def _build_fem_stepped_torque_ir(*, cap_x_offset: float) -> dict[str, Any]:
         fm.reset()
         st = fm.study(f"audit2_fem_torque_{cap_x_offset}")
@@ -2857,7 +3021,11 @@ def test_5_external_audit2_strict_bc_and_surface_quadrature_fredholm() -> None:
         ir_t["geometry_assets"] = make_stepped_monolithic_fem_asset(geom_name, cap_x_offset=cap_x_offset)
         return ir_t
 
-    for lane_name, builder in (("FDM", _build_fdm_stepped_torque_ir), ("FEM", _build_fem_stepped_torque_ir)):
+    for lane_name, builder in (
+        ("FDM multi-body", _build_fdm_stepped_torque_ir),
+        ("FDM monolithic", _build_fdm_monolithic_stepped_torque_ir),
+        ("FEM monolithic", _build_fem_stepped_torque_ir),
+    ):
         expect_plan_err(
             f"{lane_name} asymmetric off-center cap non-zero torque rejected",
             builder(cap_x_offset=20e-9),

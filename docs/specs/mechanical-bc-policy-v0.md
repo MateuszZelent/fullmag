@@ -135,9 +135,10 @@ $$
   P_{\text{imp}}(t) = -\int_{\Gamma_{\text{imp}}} \mathbf{v}^{\mathsf{T}} \mathbf{t}\,dS
   = \int_{\Gamma_{\text{imp}}} \mathbf{v}^{\mathsf{T}} \mathbf{Z}\mathbf{v}\,dS \ge 0.
   $$
-  However, the boundary weak form $\int_{\Gamma_{\text{imp}}} \mathbf{w}^{\mathsf{T}} \mathbf{Z}\mathbf{v}\,dS$
-  is **not** symmetric in general (for general passive $\mathbf{Z}$ or distinct test/velocity fields
-  $\mathbf{w} \neq \mathbf{v}$), and in the frequency domain the assembled dynamic stiffness
+  However, the boundary bilinear form $b_{\text{imp}}(\mathbf{w}, \mathbf{v}) = \int_{\Gamma_{\text{imp}}} \mathbf{w}^{\mathsf{T}} \mathbf{Z}\mathbf{v}\,dS$
+  is **not** nonnegative for distinct test and velocity fields ($\mathbf{w} \neq \mathbf{v}$),
+  is **not** symmetric in general when $\mathbf{Z} \neq \mathbf{Z}^{\mathsf{T}}$ (for general passive $\mathbf{Z}$),
+  and in the frequency domain the assembled dynamic stiffness
   $\mathbf{K} - \omega^2\mathbf{M} + \mathrm{i}\omega\mathbf{D}$ is complex (not a real SPD matrix).
   (In implicit time stepping such as Generalized-$\alpha$, a symmetric $\mathbf{Z} = \mathbf{Z}^{\mathsf{T}} \succ \mathbf{0}$
   adds a symmetric positive-semidefinite real damping matrix $\mathbf{D}_{\text{imp}} \succeq \mathbf{0}$

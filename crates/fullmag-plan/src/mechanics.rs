@@ -2220,10 +2220,34 @@ fn build_fdm_exposed_faces(
     mech_periodic: [bool; 3],
     material_id_mask: &[u16],
     cell_to_comp: &[usize],
+    num_materials: usize,
 ) -> Vec<ExposedBoundaryFace> {
     let [nx, ny, nz] = dims;
     let [dx, dy, dz] = cell_size;
     let mut faces = Vec::new();
+
+    // Compute per-object active-cell extremal planes so owner-scoped cardinal BCs
+    // match FEM extremal plane semantics and `validate_virieux_3d_topology` 1:1.
+    let mut obj_cell_min = vec![[usize::MAX; 3]; num_materials];
+    let mut obj_cell_max = vec![[0usize; 3]; num_materials];
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let mat_id = material_id_mask[(iz * ny + iy) * nx + ix];
+                if mat_id > 0 {
+                    let m = (mat_id - 1) as usize;
+                    if m < num_materials {
+                        obj_cell_min[m][0] = obj_cell_min[m][0].min(ix);
+                        obj_cell_min[m][1] = obj_cell_min[m][1].min(iy);
+                        obj_cell_min[m][2] = obj_cell_min[m][2].min(iz);
+                        obj_cell_max[m][0] = obj_cell_max[m][0].max(ix);
+                        obj_cell_max[m][1] = obj_cell_max[m][1].max(iy);
+                        obj_cell_max[m][2] = obj_cell_max[m][2].max(iz);
+                    }
+                }
+            }
+        }
+    }
 
     let is_active_cell = |ix: isize, iy: isize, iz: isize| -> bool {
         let resolve = |c: isize, n: usize, per: bool| -> Option<usize> {
@@ -2339,12 +2363,25 @@ fn build_fdm_exposed_faces(
                     ),
                 ];
 
+                let on_object_by_face = if mat_idx < num_materials {
+                    [
+                        !mech_periodic[0] && ix == obj_cell_min[mat_idx][0],
+                        !mech_periodic[0] && ix == obj_cell_max[mat_idx][0],
+                        !mech_periodic[1] && iy == obj_cell_min[mat_idx][1],
+                        !mech_periodic[1] && iy == obj_cell_max[mat_idx][1],
+                        !mech_periodic[2] && iz == obj_cell_min[mat_idx][2],
+                        !mech_periodic[2] && iz == obj_cell_max[mat_idx][2],
+                    ]
+                } else {
+                    [false; 6]
+                };
+
                 for (f, exposed, on_global, area, centroid, corners) in candidates {
                     if !exposed {
                         continue;
                     }
                     let mut object_face_mask = [false; 6];
-                    object_face_mask[f] = true;
+                    object_face_mask[f] = on_object_by_face[f];
                     let mut global_face_mask = [false; 6];
                     global_face_mask[f] = on_global;
                     let vertex_keys = corners
@@ -2374,25 +2411,79 @@ fn build_fdm_exposed_faces(
     faces
 }
 
+struct ResolvedFemPeriodicSeam {
+    seam_face_keys: BTreeSet<Vec<[i64; 3]>>,
+    periodic_axis_vecs: Vec<[f64; 3]>,
+    canonical_vertex_map: BTreeMap<[i64; 3], [i64; 3]>,
+}
+
+fn uf_find_qvert(parent: &mut BTreeMap<[i64; 3], [i64; 3]>, k: [i64; 3]) -> [i64; 3] {
+    let mut cur = k;
+    while let Some(&p) = parent.get(&cur) {
+        if p == cur {
+            break;
+        }
+        cur = p;
+    }
+    let root = cur;
+    let mut c = k;
+    while let Some(&p) = parent.get(&c) {
+        if p == root {
+            break;
+        }
+        parent.insert(c, root);
+        c = p;
+    }
+    root
+}
+
+fn uf_union_qvert(parent: &mut BTreeMap<[i64; 3], [i64; 3]>, a: [i64; 3], b: [i64; 3]) {
+    parent.entry(a).or_insert(a);
+    parent.entry(b).or_insert(b);
+    let ra = uf_find_qvert(parent, a);
+    let rb = uf_find_qvert(parent, b);
+    if ra != rb {
+        if ra < rb {
+            parent.insert(rb, ra);
+        } else {
+            parent.insert(ra, rb);
+        }
+    }
+}
+
 /// Strictly validate FEM `MechanicalBoundaryConditionIR::Periodic` pairs against
-/// `mesh.periodic_boundary_pairs`, `mesh.periodic_node_pairs`, and mechanical exterior facets.
+/// `mesh.periodic_boundary_pairs`, `mesh.periodic_node_pairs`, and mechanical exterior facets,
+/// and also collect periodic seam exclusions and vertex equivalences for implicit `problem.pbc` axes.
 fn resolve_fem_periodic_bcs(
     problem: &ProblemIR,
     mesh: &MeshIR,
     boundary_facets: &[FemMechanicalBoundaryFacet],
     face_tol: f64,
-) -> Result<(BTreeSet<Vec<[i64; 3]>>, Vec<[f64; 3]>), PlanError> {
+    coord_tol: f64,
+) -> Result<ResolvedFemPeriodicSeam, PlanError> {
+    let quantize_coord = |p: [f64; 3]| -> [i64; 3] {
+        [
+            (p[0] / coord_tol).round() as i64,
+            (p[1] / coord_tol).round() as i64,
+            (p[2] / coord_tol).round() as i64,
+        ]
+    };
+    let pbc_periodic = problem.pbc.as_ref().map_or([false; 3], |pbc| {
+        [
+            matches!(pbc.axes[0], AxisBoundary::Periodic),
+            matches!(pbc.axes[1], AxisBoundary::Periodic),
+            matches!(pbc.axes[2], AxisBoundary::Periodic),
+        ]
+    });
     let mut periodic_axis_vecs = Vec::new();
-    if let Some(pbc) = problem.pbc.as_ref() {
-        if matches!(pbc.axes[0], AxisBoundary::Periodic) {
-            push_unique_axis_vec(&mut periodic_axis_vecs, [1.0, 0.0, 0.0]);
-        }
-        if matches!(pbc.axes[1], AxisBoundary::Periodic) {
-            push_unique_axis_vec(&mut periodic_axis_vecs, [0.0, 1.0, 0.0]);
-        }
-        if matches!(pbc.axes[2], AxisBoundary::Periodic) {
-            push_unique_axis_vec(&mut periodic_axis_vecs, [0.0, 0.0, 1.0]);
-        }
+    if pbc_periodic[0] {
+        push_unique_axis_vec(&mut periodic_axis_vecs, [1.0, 0.0, 0.0]);
+    }
+    if pbc_periodic[1] {
+        push_unique_axis_vec(&mut periodic_axis_vecs, [0.0, 1.0, 0.0]);
+    }
+    if pbc_periodic[2] {
+        push_unique_axis_vec(&mut periodic_axis_vecs, [0.0, 0.0, 1.0]);
     }
 
     let mech_boundary_nodes: BTreeSet<u32> = boundary_facets
@@ -2401,6 +2492,7 @@ fn resolve_fem_periodic_bcs(
         .collect();
     let mut seen_pair_ids: BTreeSet<String> = BTreeSet::new();
     let mut periodic_seam_face_keys: BTreeSet<Vec<[i64; 3]>> = BTreeSet::new();
+    let mut uf_parent: BTreeMap<[i64; 3], [i64; 3]> = BTreeMap::new();
     let mut errors = Vec::new();
 
     for (index, bc) in problem.mechanical_bcs.iter().enumerate() {
@@ -2598,34 +2690,50 @@ fn resolve_fem_periodic_bcs(
             continue;
         }
 
-        let dst_node_sets: BTreeSet<Vec<u32>> = dst_facets
+        let dst_by_nodes: BTreeMap<Vec<u32>, &FemMechanicalBoundaryFacet> = dst_facets
             .iter()
-            .map(|f| {
+            .map(|&f| {
                 let mut sorted = f.face_nodes.clone();
                 sorted.sort_unstable();
-                sorted
+                (sorted, f)
             })
             .collect();
         let mut matched_dst: BTreeSet<Vec<u32>> = BTreeSet::new();
         let mut bijection_ok = true;
-        for f in &src_facets {
-            let mut mapped: Vec<u32> = f
+        let mut per_facet_normal_err: Option<f64> = None;
+        for &src_f in &src_facets {
+            let mut mapped: Vec<u32> = src_f
                 .face_nodes
                 .iter()
                 .filter_map(|nid| node_map.get(nid).copied())
                 .collect();
             mapped.sort_unstable();
-            if mapped.len() != f.face_nodes.len()
-                || !dst_node_sets.contains(&mapped)
-                || !matched_dst.insert(mapped)
-            {
+            let Some(&dst_f) = (mapped.len() == src_f.face_nodes.len())
+                .then(|| dst_by_nodes.get(&mapped))
+                .flatten()
+            else {
                 bijection_ok = false;
+                break;
+            };
+            if !matched_dst.insert(mapped) {
+                bijection_ok = false;
+                break;
+            }
+            let fdot = dot3(src_f.normal, dst_f.normal);
+            if fdot > -0.99 {
+                per_facet_normal_err = Some(fdot);
                 break;
             }
         }
         if !bijection_ok {
             errors.push(format!(
                 "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') source and destination facets do not form a 1-to-1 translation bijection"
+            ));
+            continue;
+        }
+        if let Some(fdot) = per_facet_normal_err {
+            errors.push(format!(
+                "invalid_mechanical_periodic_pair: mechanical_bcs[{index}] ('{pid}') matched periodic facets do not have opposing outward normals (n_src_f . n_dst_f = {fdot:.6})"
             ));
             continue;
         }
@@ -2642,13 +2750,152 @@ fn resolve_fem_periodic_bcs(
             ));
             continue;
         }
+        for (&a, &b) in &node_map {
+            uf_union_qvert(
+                &mut uf_parent,
+                quantize_coord(mesh.nodes[a as usize]),
+                quantize_coord(mesh.nodes[b as usize]),
+            );
+        }
         push_unique_axis_vec(&mut periodic_axis_vecs, translation);
     }
 
     if !errors.is_empty() {
         return Err(PlanError { reasons: errors });
     }
-    Ok((periodic_seam_face_keys, periodic_axis_vecs))
+
+    // For periodic axes declared via `problem.pbc` without an explicit `MechanicalBoundaryConditionIR::Periodic`
+    // entry, exclude the corresponding periodic seam facets from `exposed_faces` and canonicalize paired
+    // seam vertices identically to FDM.
+    if pbc_periodic.iter().any(|&p| p) {
+        let pair_axis = |pair: &fullmag_ir::MeshPeriodicBoundaryPairIR| -> Option<usize> {
+            if let Some(hint) = pair.axis_hint.as_deref() {
+                match hint.trim().to_ascii_lowercase().as_str() {
+                    "x" | "0" => return Some(0),
+                    "y" | "1" => return Some(1),
+                    "z" | "2" => return Some(2),
+                    _ => {}
+                }
+            }
+            if let Some(t) = pair.translation {
+                if t.iter().all(|v| v.is_finite()) && norm3(t) > 1e-18 {
+                    let tn = normalize3(t);
+                    for axis in 0..3 {
+                        if tn[axis].abs() > 0.99 {
+                            return Some(axis);
+                        }
+                    }
+                }
+            }
+            fullmag_ir::parse_canonical_fdm_periodic_axis(&pair.pair_id).ok()
+        };
+
+        let mut handled_ids = seen_pair_ids.clone();
+        for pair in &mesh.periodic_boundary_pairs {
+            if handled_ids.contains(&pair.pair_id) {
+                continue;
+            }
+            let Some(axis) = pair_axis(pair) else {
+                continue;
+            };
+            if !pbc_periodic[axis] {
+                continue;
+            }
+            handled_ids.insert(pair.pair_id.clone());
+            let mut src_nodes: BTreeSet<u32> = BTreeSet::new();
+            let mut dst_nodes: BTreeSet<u32> = BTreeSet::new();
+            for np in mesh
+                .periodic_node_pairs
+                .iter()
+                .filter(|np| np.pair_id == pair.pair_id)
+            {
+                let (a, b) = (np.node_a, np.node_b);
+                if (a as usize) < mesh.nodes.len()
+                    && (b as usize) < mesh.nodes.len()
+                    && a != b
+                    && mech_boundary_nodes.contains(&a)
+                    && mech_boundary_nodes.contains(&b)
+                {
+                    src_nodes.insert(a);
+                    dst_nodes.insert(b);
+                    uf_union_qvert(
+                        &mut uf_parent,
+                        quantize_coord(mesh.nodes[a as usize]),
+                        quantize_coord(mesh.nodes[b as usize]),
+                    );
+                }
+            }
+            for facet in boundary_facets {
+                if facet.face_nodes.iter().all(|nid| src_nodes.contains(nid))
+                    || facet.face_nodes.iter().all(|nid| dst_nodes.contains(nid))
+                {
+                    periodic_seam_face_keys.insert(facet.qverts.clone());
+                }
+            }
+        }
+
+        // Also handle any `mesh.periodic_node_pairs` whose `pair_id` was not listed in `periodic_boundary_pairs`.
+        let mut orphan_groups: BTreeMap<&str, Vec<(u32, u32)>> = BTreeMap::new();
+        for np in &mesh.periodic_node_pairs {
+            if handled_ids.contains(&np.pair_id) {
+                continue;
+            }
+            let (a, b) = (np.node_a, np.node_b);
+            if (a as usize) < mesh.nodes.len()
+                && (b as usize) < mesh.nodes.len()
+                && a != b
+                && mech_boundary_nodes.contains(&a)
+                && mech_boundary_nodes.contains(&b)
+            {
+                orphan_groups
+                    .entry(np.pair_id.as_str())
+                    .or_default()
+                    .push((a, b));
+            }
+        }
+        for (_pid, pairs) in orphan_groups {
+            let mut src_nodes: BTreeSet<u32> = BTreeSet::new();
+            let mut dst_nodes: BTreeSet<u32> = BTreeSet::new();
+            let mut any_axis_match = false;
+            for (a, b) in pairs {
+                let pa = mesh.nodes[a as usize];
+                let pb = mesh.nodes[b as usize];
+                let d = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                if norm3(d) <= 1e-18 {
+                    continue;
+                }
+                let dn = normalize3(d);
+                if (0..3).any(|axis| pbc_periodic[axis] && dn[axis].abs() > 0.99) {
+                    any_axis_match = true;
+                    src_nodes.insert(a);
+                    dst_nodes.insert(b);
+                    uf_union_qvert(&mut uf_parent, quantize_coord(pa), quantize_coord(pb));
+                }
+            }
+            if any_axis_match {
+                for facet in boundary_facets {
+                    if facet.face_nodes.iter().all(|nid| src_nodes.contains(nid))
+                        || facet.face_nodes.iter().all(|nid| dst_nodes.contains(nid))
+                    {
+                        periodic_seam_face_keys.insert(facet.qverts.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let keys: Vec<[i64; 3]> = uf_parent.keys().copied().collect();
+    let mut canonical_vertex_map: BTreeMap<[i64; 3], [i64; 3]> = BTreeMap::new();
+    for k in keys {
+        let root = uf_find_qvert(&mut uf_parent, k);
+        canonical_vertex_map.insert(k, root);
+    }
+
+    Ok(ResolvedFemPeriodicSeam {
+        seam_face_keys: periodic_seam_face_keys,
+        periodic_axis_vecs,
+        canonical_vertex_map,
+    })
 }
 
 /// Strictly resolve all mechanical BCs against concrete exposed boundary faces/facets and
@@ -2731,7 +2978,7 @@ fn validate_and_resolve_concrete_mechanical_bcs(
                            where_label: &str,
                            errors: &mut Vec<String>| {
         if let Some((prev_val, prev_bc)) = slot[comp] {
-            let tol = 1e-15 * (1.0 + val.abs().max(prev_val.abs()));
+            let tol = 1e-12 * val.abs().max(prev_val.abs()) + 1e-24;
             if (val - prev_val).abs() > tol
                 && reported_conflicts.insert((prev_bc.min(bc_idx), prev_bc.max(bc_idx), comp))
             {
@@ -2881,7 +3128,7 @@ fn validate_and_resolve_concrete_mechanical_bcs(
         }
         if let (Some((u0, b0)), Some((u1, _)), Some((u2, _))) = (slot[0], slot[1], slot[2]) {
             let u = [u0, u1, u2];
-            let tol = 1e-15 * (1.0 + norm3(u));
+            let tol = 1e-12 * norm3(u) + 1e-24;
             for &(n, r_bc) in obliques {
                 let un = dot3(n, u);
                 if un.abs() > tol && reported_conflicts.insert((b0.min(r_bc), b0.max(r_bc), 3)) {
@@ -4031,6 +4278,7 @@ pub(crate) fn lower_fdm_mechanics(
         mech_periodic,
         &material_id_mask,
         &cell_to_comp,
+        rows.len(),
     );
     let materials_resolved: Vec<ResolvedElasticMaterialPlanIR> =
         rows.iter().map(|r| r.resolved.clone()).collect();
@@ -4331,7 +4579,14 @@ pub(crate) fn lower_fdm_mechanics(
                 | MechanicalBoundaryConditionIR::RollerSymmetry { surface }
                 | MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
                     if let Some((owner, face)) = surface.split_once(':') {
-                        (face.to_string(), Some(owner.to_string()))
+                        let owner_t = owner.trim();
+                        let canonical_oid = mat_aliases
+                            .iter()
+                            .enumerate()
+                            .find(|(_, aliases)| aliases.contains(owner_t))
+                            .map(|(m_idx, _)| materials_resolved[m_idx].object_id.clone())
+                            .unwrap_or_else(|| owner_t.to_string());
+                        (face.trim().to_string(), Some(canonical_oid))
                     } else {
                         (surface.clone(), None)
                     }
@@ -5002,12 +5257,12 @@ pub(crate) fn lower_fem_v2_mechanics(
             centroid,
         });
     }
-    let (periodic_seam_face_keys, periodic_axis_vecs) =
-        resolve_fem_periodic_bcs(problem, mesh, &all_boundary_facets, face_tol)?;
+    let fem_periodic =
+        resolve_fem_periodic_bcs(problem, mesh, &all_boundary_facets, face_tol, coord_tol)?;
 
     let mut exposed_faces: Vec<ExposedBoundaryFace> = Vec::with_capacity(all_boundary_facets.len());
     for facet in all_boundary_facets {
-        if periodic_seam_face_keys.contains(&facet.qverts) {
+        if fem_periodic.seam_face_keys.contains(&facet.qverts) {
             continue;
         }
         let mut object_face_mask = [false; 6];
@@ -5039,6 +5294,17 @@ pub(crate) fn lower_fem_v2_mechanics(
                     .is_some_and(|p| (p[axis] - glob_target).abs() <= face_tol)
             });
         }
+        let vertex_keys: Vec<[i64; 3]> = facet
+            .qverts
+            .into_iter()
+            .map(|vk| {
+                fem_periodic
+                    .canonical_vertex_map
+                    .get(&vk)
+                    .copied()
+                    .unwrap_or(vk)
+            })
+            .collect();
         exposed_faces.push(ExposedBoundaryFace {
             comp_idx: facet.comp_idx,
             mat_idx: facet.mat_idx,
@@ -5047,7 +5313,7 @@ pub(crate) fn lower_fem_v2_mechanics(
             centroid: facet.centroid,
             object_face_mask,
             global_face_mask,
-            vertex_keys: facet.qverts,
+            vertex_keys,
         });
     }
     let mat_aliases: Vec<BTreeSet<String>> = materials
@@ -5058,7 +5324,7 @@ pub(crate) fn lower_fem_v2_mechanics(
         problem,
         &exposed_faces,
         &mat_aliases,
-        periodic_axis_vecs,
+        fem_periodic.periodic_axis_vecs,
     )?;
 
     // Collect shared-vertex contact hinges between distinct face-bonded components.

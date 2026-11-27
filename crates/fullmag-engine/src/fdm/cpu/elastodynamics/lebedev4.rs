@@ -324,9 +324,12 @@ impl Lebedev4Grid {
 
         let mut disp_node_mats: [Vec<Vec<u16>>; 4] =
             std::array::from_fn(|s| vec![Vec::new(); disp_nodes[s].len()]);
+        let mut disp_node_cell_count: [Vec<u8>; 4] =
+            std::array::from_fn(|s| vec![0u8; disp_nodes[s].len()]);
         let mut mat_bounds: Vec<([f64; 3], [f64; 3], bool)> =
             vec![([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], false); virieux.materials.len() + 1];
         let mut record_node_mat = |s: usize, i: usize, mid: u16| {
+            disp_node_cell_count[s][i] = disp_node_cell_count[s][i].saturating_add(1);
             let v = &mut disp_node_mats[s][i];
             if !v.contains(&mid) {
                 v.push(mid);
@@ -427,21 +430,8 @@ impl Lebedev4Grid {
             }
         }
 
-        // Apply Dirichlet / Clamped / RollerSymmetry boundary conditions on outer faces across all 4 subgrids.
-        let parse_face = |token: &str| -> Option<usize> {
-            let t = token.trim().to_ascii_lowercase();
-            let base = t.rsplit_once(':').map_or(t.as_str(), |(_, f)| f);
-            match base {
-                "x-" | "-x" | "xmin" | "left" => Some(0),
-                "x+" | "+x" | "xmax" | "right" => Some(1),
-                "y-" | "-y" | "ymin" | "front" => Some(2),
-                "y+" | "+y" | "ymax" | "back" => Some(3),
-                "z-" | "-z" | "zmin" | "bottom" => Some(4),
-                "z+" | "+z" | "zmax" | "top" => Some(5),
-                _ => None,
-            }
-        };
-
+        // Apply Dirichlet / Clamped / RollerSymmetry boundary conditions on outer faces across all 4 subgrids
+        // using the canonical `fullmag_ir::parse_mechanical_surface_spec` parser.
         let box_min = origin;
         let box_max = [
             origin[0] + nx as f64 * cell_m[0],
@@ -450,8 +440,8 @@ impl Lebedev4Grid {
         ];
         let eps_pos = 1.0e-6 * cell_m[0].min(cell_m[1]).min(cell_m[2]);
 
-        // (owner_mat_id, face_code, u_dir, target_coord)
-        let mut full_dirichlet_rules: Vec<(Option<u16>, usize, [f64; 3], f64)> = Vec::new();
+        // (owner_mat_id, face_code, u_dir, target_coord: None means all_exterior)
+        let mut full_dirichlet_rules: Vec<(Option<u16>, usize, [f64; 3], Option<f64>)> = Vec::new();
         for bc in &plan.boundary_conditions {
             // Fail closed on any mechanical BC kind not implemented on Lebedev4Grid.
             let f_str = match &bc.bc {
@@ -482,17 +472,19 @@ impl Lebedev4Grid {
                     )));
                 }
             };
-            let Some(fc) = parse_face(f_str).or_else(|| parse_face(&bc.surface)) else {
-                return Err(EngineError::new(format!(
-                    "Lebedev4Grid cannot resolve mechanical BC surface '{f_str}'"
-                )));
+            let surface_to_parse = if f_str.trim().is_empty() {
+                bc.surface.as_str()
+            } else {
+                f_str
             };
-            let axis = fc / 2;
-            let is_max = (fc % 2) == 1;
-            if periodic[axis] {
-                continue;
-            }
-            let (owner_mat, target_coord) = if let Some(oid) = bc.object_id.as_deref() {
+            let (parsed_owner, selector) = fullmag_ir::parse_mechanical_surface_spec(surface_to_parse)
+                .map_err(|err| {
+                    EngineError::new(format!(
+                        "Lebedev4Grid cannot resolve mechanical BC surface '{surface_to_parse}': {err}"
+                    ))
+                })?;
+
+            let owner_mat = if let Some(oid) = bc.object_id.as_deref().or(parsed_owner) {
                 let mat_id = virieux
                     .materials
                     .iter()
@@ -503,50 +495,141 @@ impl Lebedev4Grid {
                             "Lebedev4Grid mechanical BC references unknown object_id '{oid}'"
                         ))
                     })?;
-                let (o_min, o_max, active) = mat_bounds[mat_id as usize];
+                let (_, _, active) = mat_bounds[mat_id as usize];
                 if !active {
                     return Err(EngineError::new(format!(
                         "Lebedev4Grid mechanical BC object_id '{oid}' has no active cells on mech_grid"
                     )));
                 }
-                (Some(mat_id), if is_max { o_max[axis] } else { o_min[axis] })
+                Some(mat_id)
             } else {
-                (None, if is_max { box_max[axis] } else { box_min[axis] })
+                None
             };
 
-            match &bc.bc {
-                MechanicalBoundaryConditionIR::Clamped { .. } => {
-                    full_dirichlet_rules.push((owner_mat, fc, [0.0; 3], target_coord));
-                }
-                MechanicalBoundaryConditionIR::PrescribedDisplacement { u, .. } => {
-                    full_dirichlet_rules.push((owner_mat, fc, *u, target_coord));
-                }
-                _ => {}
-            }
-            for s in 0..4 {
-                for (i, node) in disp_nodes[s].iter_mut().enumerate() {
-                    if !node.active || (node.pos[axis] - target_coord).abs() > eps_pos {
-                        continue;
+            if selector.all_exterior {
+                match &bc.bc {
+                    MechanicalBoundaryConditionIR::Clamped { .. }
+                    | MechanicalBoundaryConditionIR::PrescribedDisplacement { .. } => {
+                        let u_val = match &bc.bc {
+                            MechanicalBoundaryConditionIR::PrescribedDisplacement { u, .. } => *u,
+                            _ => [0.0; 3],
+                        };
+                        for fc in 0..6 {
+                            if !periodic[fc / 2] {
+                                full_dirichlet_rules.push((owner_mat, fc, u_val, None));
+                            }
+                        }
+                        for s in 0..4 {
+                            let full_inc = if s == 0 { 8u8 } else { 2u8 };
+                            for (i, node) in disp_nodes[s].iter_mut().enumerate() {
+                                if !node.active || disp_node_cell_count[s][i] >= full_inc {
+                                    continue;
+                                }
+                                if let Some(mid) = owner_mat {
+                                    if !disp_node_mats[s][i].contains(&mid) {
+                                        continue;
+                                    }
+                                }
+                                node.dirichlet_mask = [true, true, true];
+                                node.dirichlet_value = u_val;
+                            }
+                        }
                     }
-                    if let Some(mid) = owner_mat {
-                        if !disp_node_mats[s][i].contains(&mid) {
+                    MechanicalBoundaryConditionIR::RollerSymmetry { .. } => {
+                        for fc in 0..6 {
+                            let axis = fc / 2;
+                            let is_max = (fc % 2) == 1;
+                            if periodic[axis] {
+                                continue;
+                            }
+                            let target_coord = if let Some(mid) = owner_mat {
+                                let (o_min, o_max, _) = mat_bounds[mid as usize];
+                                if is_max { o_max[axis] } else { o_min[axis] }
+                            } else if is_max {
+                                box_max[axis]
+                            } else {
+                                box_min[axis]
+                            };
+                            for s in 0..4 {
+                                let is_axis_face_subgrid = s == axis + 1;
+                                for (i, node) in disp_nodes[s].iter_mut().enumerate() {
+                                    if !node.active {
+                                        continue;
+                                    }
+                                    let on_plane = (node.pos[axis] - target_coord).abs() <= eps_pos;
+                                    let exposed_axis_face =
+                                        is_axis_face_subgrid && disp_node_cell_count[s][i] < 2;
+                                    if !on_plane && !exposed_axis_face {
+                                        continue;
+                                    }
+                                    if let Some(mid) = owner_mat {
+                                        if !disp_node_mats[s][i].contains(&mid) {
+                                            continue;
+                                        }
+                                    }
+                                    node.dirichlet_mask[axis] = true;
+                                    node.dirichlet_value[axis] = 0.0;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            for fc in 0..6 {
+                if !selector.faces[fc] {
+                    continue;
+                }
+                let axis = fc / 2;
+                let is_max = (fc % 2) == 1;
+                if periodic[axis] {
+                    continue;
+                }
+                let target_coord = if let Some(mid) = owner_mat {
+                    let (o_min, o_max, _) = mat_bounds[mid as usize];
+                    if is_max { o_max[axis] } else { o_min[axis] }
+                } else if is_max {
+                    box_max[axis]
+                } else {
+                    box_min[axis]
+                };
+
+                match &bc.bc {
+                    MechanicalBoundaryConditionIR::Clamped { .. } => {
+                        full_dirichlet_rules.push((owner_mat, fc, [0.0; 3], Some(target_coord)));
+                    }
+                    MechanicalBoundaryConditionIR::PrescribedDisplacement { u, .. } => {
+                        full_dirichlet_rules.push((owner_mat, fc, *u, Some(target_coord)));
+                    }
+                    _ => {}
+                }
+                for s in 0..4 {
+                    for (i, node) in disp_nodes[s].iter_mut().enumerate() {
+                        if !node.active || (node.pos[axis] - target_coord).abs() > eps_pos {
                             continue;
                         }
-                    }
-                    match &bc.bc {
-                        MechanicalBoundaryConditionIR::Clamped { .. } => {
-                            node.dirichlet_mask = [true, true, true];
-                            node.dirichlet_value = [0.0; 3];
+                        if let Some(mid) = owner_mat {
+                            if !disp_node_mats[s][i].contains(&mid) {
+                                continue;
+                            }
                         }
-                        MechanicalBoundaryConditionIR::RollerSymmetry { .. } => {
-                            node.dirichlet_mask[axis] = true;
-                            node.dirichlet_value[axis] = 0.0;
+                        match &bc.bc {
+                            MechanicalBoundaryConditionIR::Clamped { .. } => {
+                                node.dirichlet_mask = [true, true, true];
+                                node.dirichlet_value = [0.0; 3];
+                            }
+                            MechanicalBoundaryConditionIR::RollerSymmetry { .. } => {
+                                node.dirichlet_mask[axis] = true;
+                                node.dirichlet_value[axis] = 0.0;
+                            }
+                            MechanicalBoundaryConditionIR::PrescribedDisplacement { u, .. } => {
+                                node.dirichlet_mask = [true, true, true];
+                                node.dirichlet_value = *u;
+                            }
+                            _ => {}
                         }
-                        MechanicalBoundaryConditionIR::PrescribedDisplacement { u, .. } => {
-                            node.dirichlet_mask = [true, true, true];
-                            node.dirichlet_value = *u;
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -788,7 +871,9 @@ impl Lebedev4Grid {
                             if disp_minus[a] == usize::MAX && disp_plus[a] != usize::MAX {
                                 let fc_m = 2 * a;
                                 for &(owner_mat, fc, u_dir, target_coord) in &full_dirichlet_rules {
-                                    if fc == fc_m && (q_pos[a] - target_coord).abs() <= eps_pos {
+                                    let on_target =
+                                        target_coord.map_or(true, |tc| (q_pos[a] - tc).abs() <= eps_pos);
+                                    if fc == fc_m && on_target {
                                         let matches_owner = owner_mat.map_or(true, |mid| {
                                             cells[..n_m]
                                                 .iter()
@@ -803,7 +888,9 @@ impl Lebedev4Grid {
                             if disp_plus[a] == usize::MAX && disp_minus[a] != usize::MAX {
                                 let fc_p = 2 * a + 1;
                                 for &(owner_mat, fc, u_dir, target_coord) in &full_dirichlet_rules {
-                                    if fc == fc_p && (q_pos[a] - target_coord).abs() <= eps_pos {
+                                    let on_target =
+                                        target_coord.map_or(true, |tc| (q_pos[a] - tc).abs() <= eps_pos);
+                                    if fc == fc_p && on_target {
                                         let matches_owner = owner_mat.map_or(true, |mid| {
                                             cells[..n_m]
                                                 .iter()

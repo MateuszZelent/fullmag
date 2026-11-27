@@ -5346,7 +5346,7 @@ pub fn validate_v2_mechanics_components<'a>(
                             .or_insert([None; 3]);
                         for comp in 0..3 {
                             if let Some((prev_val, prev_idx)) = slot[comp] {
-                                let tol = 1e-15 * (1.0 + prev_val.abs());
+                                let tol = 1e-12 * prev_val.abs() + 1e-24;
                                 if prev_val.abs() > tol
                                     && reported_dirichlet_conflicts.insert((prev_idx, index, comp))
                                 {
@@ -5383,7 +5383,7 @@ pub fn validate_v2_mechanics_components<'a>(
                             for comp in 0..3 {
                                 let val = u[comp];
                                 if let Some((prev_val, prev_idx)) = slot[comp] {
-                                    let tol = 1e-15 * (1.0 + val.abs().max(prev_val.abs()));
+                                    let tol = 1e-12 * val.abs().max(prev_val.abs()) + 1e-24;
                                     if (val - prev_val).abs() > tol
                                         && reported_dirichlet_conflicts
                                             .insert((prev_idx, index, comp))
@@ -5418,7 +5418,7 @@ pub fn validate_v2_mechanics_components<'a>(
                             .entry((owner_opt.clone(), f))
                             .or_insert([None; 3]);
                         if let Some((prev_val, prev_idx)) = slot[comp] {
-                            let tol = 1e-15 * (1.0 + prev_val.abs());
+                            let tol = 1e-12 * prev_val.abs() + 1e-24;
                             if prev_val.abs() > tol
                                 && reported_dirichlet_conflicts.insert((prev_idx, index, comp))
                             {

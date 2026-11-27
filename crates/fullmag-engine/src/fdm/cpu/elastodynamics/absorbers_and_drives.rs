@@ -882,27 +882,26 @@ impl AdeCfsPmlEngine {
                 let kappa_max = 1.0;
 
                 for face in faces {
-                    let f = face.trim().to_ascii_lowercase();
-                    let tok = f.rsplit_once(':').map_or(f.as_str(), |(_, s)| s);
-                    let (axis, is_plus) = match tok {
-                        "x-" | "-x" | "xmin" => (0, false),
-                        "x+" | "+x" | "xmax" => (0, true),
-                        "y-" | "-y" | "ymin" => (1, false),
-                        "y+" | "+y" | "ymax" => (1, true),
-                        "z-" | "-z" | "zmin" => (2, false),
-                        "z+" | "+z" | "zmax" => (2, true),
-                        _ => continue,
+                    let Ok((_, selector)) = fullmag_ir::parse_mechanical_surface_spec(face) else {
+                        continue;
                     };
-                    enabled = true;
-                    if is_plus {
-                        axes[axis].active_plus = true;
-                    } else {
-                        axes[axis].active_minus = true;
+                    for fc in 0..6 {
+                        if !selector.faces[fc] {
+                            continue;
+                        }
+                        let axis = fc / 2;
+                        let is_plus = (fc % 2) == 1;
+                        enabled = true;
+                        if is_plus {
+                            axes[axis].active_plus = true;
+                        } else {
+                            axes[axis].active_minus = true;
+                        }
+                        axes[axis].width_m = axes[axis].width_m.max(width);
+                        axes[axis].d_max = axes[axis].d_max.max(d_max);
+                        axes[axis].kappa_max = axes[axis].kappa_max.max(kappa_max);
+                        axes[axis].alpha_max = axes[axis].alpha_max.max(alpha_max);
                     }
-                    axes[axis].width_m = axes[axis].width_m.max(width);
-                    axes[axis].d_max = axes[axis].d_max.max(d_max);
-                    axes[axis].kappa_max = axes[axis].kappa_max.max(kappa_max);
-                    axes[axis].alpha_max = axes[axis].alpha_max.max(alpha_max);
                 }
             }
         }
