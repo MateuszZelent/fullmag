@@ -124,6 +124,92 @@ def expect_plan_err(
     return output
 
 
+def run_validate_json(
+    ir: dict[str, Any],
+    *,
+    migrate_v04: bool = False,
+) -> tuple[int, str]:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as handle:
+        json.dump(ir, handle)
+        ir_path = handle.name
+    try:
+        cmd = [CLI_BIN, "validate-json"]
+        if migrate_v04:
+            cmd.append("--migrate-v04")
+        cmd.append(ir_path)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        combined = "\n".join(part for part in (proc.stderr.strip(), proc.stdout.strip()) if part)
+        return proc.returncode, combined
+    finally:
+        Path(ir_path).unlink(missing_ok=True)
+
+
+def run_problem_direct(
+    ir: dict[str, Any],
+    *,
+    until: float = 1.0e-14,
+    env_overrides: dict[str, str] | None = None,
+) -> tuple[int, str]:
+    """Invoke `fullmag-bin run-problem-json-direct` against a temporary output directory."""
+    with tempfile.TemporaryDirectory(prefix="fullmag_task05_direct_") as tmpdir:
+        ir_path = Path(tmpdir) / "problem.json"
+        out_dir = Path(tmpdir) / "out"
+        ir_path.write_text(json.dumps(ir), encoding="utf-8")
+        env = os.environ.copy()
+        if env_overrides:
+            env.update(env_overrides)
+        proc = subprocess.run(
+            [
+                CLI_BIN,
+                "run-problem-json-direct",
+                str(ir_path),
+                "--until",
+                f"{until:.6e}",
+                "--output-dir",
+                str(out_dir),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        combined = "\n".join(part for part in (proc.stderr.strip(), proc.stdout.strip()) if part)
+        return proc.returncode, combined
+
+
+def expect_run_err(
+    label: str,
+    ir: dict[str, Any],
+    expected_substring: str,
+    *,
+    until: float = 1.0e-14,
+    env_overrides: dict[str, str] | None = None,
+) -> str:
+    code, output = run_problem_direct(ir, until=until, env_overrides=env_overrides)
+    if code == 0:
+        raise AssertionError(
+            f"[{label}] expected direct execution FAILURE containing {expected_substring!r}, but got exit=0:\n{output}"
+        )
+    if expected_substring not in output:
+        raise AssertionError(
+            f"[{label}] direct execution failure missing {expected_substring!r}:\n{output}"
+        )
+    return output
+
+
+def expect_run_ok(
+    label: str,
+    ir: dict[str, Any],
+    *,
+    until: float = 1.0e-14,
+    env_overrides: dict[str, str] | None = None,
+) -> str:
+    code, output = run_problem_direct(ir, until=until, env_overrides=env_overrides)
+    if code != 0:
+        raise AssertionError(f"[{label}] expected direct execution SUCCESS, got exit={code}:\n{output}")
+    return output
+
+
 # ---------------------------------------------------------------------------
 # Independent NumPy reference formulas (02 §3.4.5, 03 §1.2 & §3.1-3.3, 06)
 # ---------------------------------------------------------------------------
@@ -216,13 +302,48 @@ def kelvin_mandel_norm(c_voigt: np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 
 
+def derive_outward_tet_boundary_triangles(
+    nodes: list[list[float]],
+    tets: list[list[int]],
+) -> list[list[int]]:
+    """Derive exact single-owner outward-oriented exterior tri3 facets directly from Tet4 cells."""
+    face_owners: dict[tuple[int, int, int], list[tuple[tuple[int, int, int], int]]] = {}
+    for tet in tets:
+        v0, v1, v2, v3 = tet
+        for tri, opp in (
+            ((v0, v1, v2), v3),
+            ((v0, v1, v3), v2),
+            ((v0, v2, v3), v1),
+            ((v1, v2, v3), v0),
+        ):
+            key = tuple(sorted(tri))
+            face_owners.setdefault(key, []).append((tri, opp))
+    exterior: list[list[int]] = []
+    for key, owners in sorted(face_owners.items()):
+        assert len(owners) in (1, 2), f"non-manifold tet face {key} has {len(owners)} owners"
+        if len(owners) != 1:
+            continue
+        tri, opp = owners[0]
+        p0, p1, p2, po = (np.array(nodes[i], dtype=float) for i in (*tri, opp))
+        normal = np.cross(p1 - p0, p2 - p0)
+        # Outward normal points away from the opposite vertex of the owning tetrahedron.
+        if float(np.dot(normal, po - p0)) > 0.0:
+            exterior.append([tri[0], tri[2], tri[1]])
+        else:
+            exterior.append([tri[0], tri[1], tri[2]])
+    # Verify every emitted exterior facet belongs to exactly 1 tetrahedron.
+    for tri in exterior:
+        assert len(face_owners[tuple(sorted(tri))]) == 1
+    return exterior
+
+
 def make_tet_box_mesh_asset(
     geometry_name: str,
     origin: tuple[float, float, float],
     size: tuple[float, float, float],
     marker: int = 1,
 ) -> dict[str, Any]:
-    """Build a valid positively-oriented 5-tet mesh of one Box for FEM planning."""
+    """Build a valid positively-oriented 5-tet mesh of one Box with exact single-owner boundary facets."""
     ox, oy, oz = origin
     lx, ly, lz = size
     nodes = [
@@ -250,14 +371,8 @@ def make_tet_box_mesh_asset(
         if vol6 < 0.0:
             tet = [tet[0], tet[2], tet[1], tet[3]]
         tets.append(tet)
-    boundary_triangles = [
-        [0, 2, 1], [0, 3, 2],
-        [4, 5, 6], [4, 6, 7],
-        [0, 1, 5], [0, 5, 4],
-        [2, 3, 7], [2, 7, 6],
-        [1, 2, 6], [1, 6, 5],
-        [3, 0, 4], [3, 4, 7],
-    ]
+    boundary_triangles = derive_outward_tet_boundary_triangles(nodes, tets)
+    assert len(boundary_triangles) == 12, f"expected 12 exterior tri3 facets for 5-tet box, got {len(boundary_triangles)}"
     return {
         "geometry_name": geometry_name,
         "mesh_name": f"{geometry_name}_tet",
@@ -455,6 +570,8 @@ def test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer() -> None:
     yig.Aex = 3.7e-12
     yig.alpha = 2e-4
     yig.Kc1 = -610.0
+    yig.anisC1 = tuple(float(v) for v in r_111[:, 0])
+    yig.anisC2 = tuple(float(v) for v in r_111[:, 1])
     yig.m = fm.texture.uniform(1.0, 0.0, 0.0)
     yig.elasticity = fm.Elasticity(
         symmetry="cubic",
@@ -640,7 +757,9 @@ def test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer() -> None:
     b_hom.Ms = 140e3; b_hom.Aex = 3.7e-12; b_hom.alpha = 0.01
     b_hom.m = fm.texture.uniform(1.0, 0.0, 0.0)
     b_hom.elasticity = fm.Elasticity(symmetry="anisotropic", voigt_21=mat6_to_upper21(c_hom_pa), rho=5000.0)
-    b_hom.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=1e5, B2=1e5, include_rotation=False)
+    b_hom.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=1e5, B2=1e5, include_rotation=False, anisotropy_reference="clamped"
+    )
     s_hom.exchange()
     s_hom.stages.add_run(1e-11, mechanics="elastodynamics", mechanical_scheme="verlet")
     plan_hom = expect_plan_ok("Homogeneous SPD C16=0.99", s_hom.to_ir(stage_index=0, include_geometry_assets=False))
@@ -649,9 +768,12 @@ def test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer() -> None:
         f"06 §1.1 violation: homogeneous SPD C16=0.99 MUST keep theta_c == 1.0, got {m_hom['theta_c']}"
     )
     assert m_hom["interface_stabilizer_active"] is False
+    assert plan_hom["backend_plan"]["elastodynamics"].get("interface_cell_thetas", []) == []
 
-    # 1d. Sharp heterogeneous A/B interface (06 §1.1):
+    # 1d. Sharp heterogeneous lateral A|B interface (06 §1.1 & P1.3):
     # A: C11=1, C22=C33=1, C44=C55=1, C66=100, C16=9 (x 1e9 Pa); B: C_V = I (x 1e9 Pa)
+    # Lateral X-stacked A (4x4x2 cells) | B (4x4x2 cells) so xy (C66) shear edges cross the interface (2:2 occupancy),
+    # while interior cells of A away from the interface keep exact theta_cell == 1.0!
     c_a = np.eye(6, dtype=float)
     c_a[5, 5] = 100.0
     c_a[0, 5] = c_a[5, 0] = 9.0
@@ -661,17 +783,20 @@ def test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer() -> None:
     s_ab.engine("fdm")
     s_ab.device("cpu", precision="double")
     s_ab.cell(10e-9, 10e-9, 10e-9)
-    layer_a = s_ab.geometry(fm.Box(40e-9, 40e-9, 20e-9).translate((0.0, 0.0, 10e-9)), name="layerA", object_id="mat-a")
-    layer_b = s_ab.solid(fm.Box(40e-9, 40e-9, 20e-9).translate((0.0, 0.0, -10e-9)), name="layerB", object_id="mat-b")
+    layer_a = s_ab.geometry(fm.Box(40e-9, 40e-9, 20e-9).translate((20e-9, 0.0, 0.0)), name="layerA", object_id="mat-a")
+    layer_b = s_ab.solid(fm.Box(40e-9, 40e-9, 20e-9).translate((-20e-9, 0.0, 0.0)), name="layerB", object_id="mat-b")
     layer_a.Ms = 140e3; layer_a.Aex = 3.7e-12; layer_a.alpha = 0.01
     layer_a.m = fm.texture.uniform(1.0, 0.0, 0.0)
     layer_a.elasticity = fm.Elasticity(symmetry="anisotropic", voigt_21=mat6_to_upper21(c_a * 1e9), rho=5000.0)
     layer_b.elasticity = fm.Elasticity(symmetry="anisotropic", voigt_21=mat6_to_upper21(c_b * 1e9), rho=5000.0)
-    layer_a.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=1e5, B2=1e5, include_rotation=False)
+    layer_a.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=1e5, B2=1e5, include_rotation=False, anisotropy_reference="clamped"
+    )
     s_ab.exchange()
     s_ab.stages.add_run(1e-11, mechanics="elastodynamics", mechanical_scheme="verlet")
-    plan_ab = expect_plan_ok("Sharp A/B interface stabilizer", s_ab.to_ir(stage_index=0, include_geometry_assets=False))
-    mats_ab = {m["object_id"]: m for m in plan_ab["backend_plan"]["elastodynamics"]["materials_voigt_lab"]}
+    plan_ab = expect_plan_ok("Sharp A/B lateral interface stabilizer", s_ab.to_ir(stage_index=0, include_geometry_assets=False))
+    elasto_ab = plan_ab["backend_plan"]["elastodynamics"]
+    mats_ab = {m["object_id"]: m for m in elasto_ab["materials_voigt_lab"]}
     edge_harm = 200.0 / 101.0
     expected_theta_a = math.sqrt((1.0 - 0.05) * (edge_harm - 0.05)) / 9.0  # 0.15046028...
     assert math.isclose(mats_ab["mat-a"]["theta_c"], expected_theta_a, rel_tol=1e-5), (
@@ -681,6 +806,13 @@ def test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer() -> None:
     assert mats_ab["mat-b"]["theta_c"] == 1.0, (
         f"soft layer B must keep theta_B == 1.0, got {mats_ab['mat-b']['theta_c']}"
     )
+    # P1.3 localization: only the 8 interface cells of A (1 column x 4y x 2z = 8 out of 32 A cells)
+    # should have theta < 1.0; the 24 homogeneous interior cells of A remain exact theta == 1.0!
+    iface_cells = elasto_ab.get("interface_cell_thetas", [])
+    assert len(iface_cells) == 8, f"expected exactly 8 localized interface cells of A, got {len(iface_cells)}"
+    for entry in iface_cells:
+        assert entry["material_id"] == mats_ab["mat-a"]["material_id"]
+        assert math.isclose(entry["theta"], expected_theta_a, rel_tol=1e-5)
     # Verify stabilized interface energy is strictly positive (06 §1.1: E_h = 1 + 2*200/101 - 18*theta_A = +2.252121 > 0)
     e_h = 1.0 + 2.0 * edge_harm - 18.0 * mats_ab["mat-a"]["theta_c"]
     assert e_h > 2.25 and math.isclose(e_h, 2.252121, abs_tol=1e-4), f"expected E_h ~ 2.252121, got {e_h}"
@@ -708,7 +840,9 @@ def test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer() -> None:
         rho=1000.0,
         damping=fm.KelvinVoigtDamping(viscosity_voigt_pa_s=mat6_to_upper21(eta_visc)),
     )
-    b_kv.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=1e5, B2=1e5, include_rotation=False)
+    b_kv.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=1e5, B2=1e5, include_rotation=False, anisotropy_reference="clamped"
+    )
     s_kv.exchange()
     s_kv.stages.add_run(1e-11, mechanics="elastodynamics", mechanical_scheme="imex_z")
     plan_kv = expect_plan_ok("KM norm & viscous HEVI alpha_KV_z", s_kv.to_ir(stage_index=0, include_geometry_assets=False))
@@ -779,7 +913,9 @@ def test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer() -> None:
     bs.Ms = 140e3; bs.Aex = 3.7e-12; bs.alpha = 0.01
     bs.m = fm.texture.uniform(1.0, 0.0, 0.0)
     bs.elasticity = fm.Elasticity(symmetry="anisotropic", voigt_21=mat6_to_upper21(c_soft), rho=1000.0)
-    bs.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=1e5, B2=1e5, include_rotation=False)
+    bs.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=1e5, B2=1e5, include_rotation=False, anisotropy_reference="clamped"
+    )
     s_soft.exchange()
     s_soft.stages.add_run(1e-11, mechanics="elastodynamics", mechanical_scheme="imex_z")
     plan_soft = expect_plan_ok("Soft-shear unbounded zeta v_imex", s_soft.to_ir(stage_index=0, include_geometry_assets=False))
@@ -1314,22 +1450,33 @@ def test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu() -> N
             [-10e-9, -10e-9, 20e-9],  [10e-9, -10e-9, 20e-9],  [10e-9, 10e-9, 20e-9],  [-10e-9, 10e-9, 20e-9],
             [0.0, 0.0, 40e-9],
         ]
-        # 5-tet decomposition of [n0..n7]
+        # Positively oriented 5-tet decomposition of [n0..n7]
         def box_tets(base: list[int]) -> list[list[int]]:
             b0, b1, b2, b3, b4, b5, b6, b7 = base
-            return [
+            raw = [
                 [b0, b1, b2, b5],
                 [b0, b2, b3, b7],
                 [b0, b4, b5, b7],
                 [b2, b5, b6, b7],
                 [b0, b2, b7, b5],
             ]
+            oriented: list[list[int]] = []
+            for tet in raw:
+                pts = [np.array(nodes[i], dtype=float) for i in tet]
+                if float(np.linalg.det(np.column_stack([pts[1] - pts[0], pts[2] - pts[0], pts[3] - pts[0]]))) < 0.0:
+                    tet = [tet[0], tet[2], tet[1], tet[3]]
+                oriented.append(tet)
+            return oriented
         fm_tets = box_tets([4, 5, 6, 7, 8, 9, 10, 11])
         nm_tets = box_tets([0, 1, 2, 3, 4, 5, 6, 7]) if include_nm_cells else []
-        air_tets = [[8, 9, 10, 12]]
+        air_tet = [8, 9, 10, 12]
+        ap = [np.array(nodes[i], dtype=float) for i in air_tet]
+        if float(np.linalg.det(np.column_stack([ap[1] - ap[0], ap[2] - ap[0], ap[3] - ap[0]]))) < 0.0:
+            air_tet = [air_tet[0], air_tet[2], air_tet[1], air_tet[3]]
+        air_tets = [air_tet]
         all_tets = fm_tets + nm_tets + air_tets
         markers = [1] * len(fm_tets) + [2] * len(nm_tets) + [0] * len(air_tets)
-        facets = [[0, 2, 1], [0, 3, 2], [8, 9, 10], [8, 10, 11]]
+        facets = derive_outward_tet_boundary_triangles(nodes, all_tets)
         return {
             "fem_mesh_assets": [],
             "fem_domain_mesh_asset": {
@@ -1495,10 +1642,572 @@ def test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu() -> N
     print("  Test 3 PASSED.")
 
 
+# ---------------------------------------------------------------------------
+# Test 4: External Audit P0 / P1 / P2 Executable Closure Suite (Round 2)
+# ---------------------------------------------------------------------------
+
+
+def test_4_external_audit_p0_p1_p2_remediations() -> None:
+    print("[Test 4] External Audit P0.1/P0.2/P1.1-P1.8/P2.2 executable closure...")
+
+    # --- P0.1: Direct CLI execution MUST fail closed on ALL 4 lanes (FDM CPU/GPU, FEM CPU/GPU) ---
+    # regardless of save(m), save(m, u, eps), or empty outputs, AND for quasistatic relax!
+    def _build_coupled_fdm_exec_ir(device: str, *, mechanics: str = "elastodynamics", outputs: str = "m_only") -> dict[str, Any]:
+        fm.reset()
+        s = fm.study(f"p01_fdm_{device}_{mechanics}_{outputs}")
+        s.engine("fdm")
+        s.device(device, precision="double")
+        s.cell(10e-9, 10e-9, 10e-9)
+        film = s.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="film", object_id="film-id")
+        film.Ms = 140e3; film.Aex = 3.7e-12; film.alpha = 0.01
+        film.m = fm.texture.uniform(1.0, 0.0, 0.0)
+        film.elasticity = fm.Elasticity(symmetry="cubic", C11=269e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+        film.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5, include_rotation=True)
+        film.mechanical_bc.clamped(faces=("z-",))
+        s.exchange()
+        s.disable_demag()
+        s.solver(fix_dt=1e-14)
+        if mechanics == "quasistatic":
+            s.stages.add_relax(dt=1e-14, mechanics="quasistatic")
+        else:
+            s.stages.add_run(2e-14, mechanics="elastodynamics", mechanical_scheme="verlet")
+        ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        if outputs == "m_only":
+            ir["outputs"] = [{"kind": "field", "quantity": "m", "every_n": 1}]
+        elif outputs == "m_u_eps":
+            ir["outputs"] = [
+                {"kind": "field", "quantity": "m", "every_n": 1},
+                {"kind": "field", "quantity": "u", "every_n": 1},
+                {"kind": "field", "quantity": "eps", "every_n": 1},
+            ]
+        else:
+            ir["outputs"] = []
+        return ir
+
+    for device in ("cpu", "gpu"):
+        for out_mode in ("m_only", "m_u_eps", "empty"):
+            expect_run_err(
+                f"P0.1 FDM {device} elastodynamics ({out_mode})",
+                _build_coupled_fdm_exec_ir(device, mechanics="elastodynamics", outputs=out_mode),
+                "fdm_bidirectional_mechanics_pending_task7_task8_task9",
+                until=2e-14,
+            )
+    expect_run_err(
+        "P0.1 FDM cpu quasistatic relax (m_only)",
+        _build_coupled_fdm_exec_ir("cpu", mechanics="quasistatic", outputs="m_only"),
+        "fdm_bidirectional_mechanics_pending_task7_task8_task9",
+        until=2e-14,
+    )
+
+    def _build_coupled_fem_exec_ir(device: str, *, mechanics: str = "elastodynamics", outputs: str = "m_only") -> dict[str, Any]:
+        fm.reset()
+        s = fm.study(f"p01_fem_{device}_{mechanics}_{outputs}")
+        s.engine("fem")
+        s.device(device, precision="double")
+        s.mode("strict")
+        s.objects.mesh.defaults(hmax=20e-9, order=1)
+        film = s.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="film", object_id="film-id")
+        film.Ms = 140e3; film.Aex = 3.7e-12; film.alpha = 0.01
+        film.m = fm.texture.uniform(1.0, 0.0, 0.0)
+        film.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=5170.0)
+        film.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5, include_rotation=True)
+        film.mechanical_bc.clamped(faces=("z-",))
+        s.exchange()
+        s.disable_demag()
+        s.solver(fix_dt=1e-14)
+        if mechanics == "quasistatic":
+            s.stages.add_relax(dt=1e-14, mechanics="quasistatic")
+        else:
+            s.stages.add_run(2e-14, mechanics="elastodynamics", mechanical_scheme="generalized_alpha")
+        ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        ir["geometry_assets"] = make_single_body_fem_assets(
+            ir["geometry"]["entries"][0]["name"], cell_kind="tet4", fe_order=1
+        )
+        if outputs == "m_only":
+            ir["outputs"] = [{"kind": "field", "quantity": "m", "every_n": 1}]
+        elif outputs == "m_u_eps":
+            ir["outputs"] = [
+                {"kind": "field", "quantity": "m", "every_n": 1},
+                {"kind": "field", "quantity": "u", "every_n": 1},
+                {"kind": "field", "quantity": "eps", "every_n": 1},
+            ]
+        else:
+            ir["outputs"] = []
+        return ir
+
+    for device in ("cpu", "gpu"):
+        for out_mode in ("m_only", "m_u_eps"):
+            expect_run_err(
+                f"P0.1 FEM {device} elastodynamics ({out_mode})",
+                _build_coupled_fem_exec_ir(device, mechanics="elastodynamics", outputs=out_mode),
+                "fem_bidirectional_mechanics_pending_task10_task11",
+                until=2e-14,
+            )
+    expect_run_err(
+        "P0.1 FEM cpu quasistatic relax (m_only)",
+        _build_coupled_fem_exec_ir("cpu", mechanics="quasistatic", outputs="m_only"),
+        "fem_bidirectional_mechanics_pending_task10_task11",
+        until=2e-14,
+    )
+
+    # P0.1 Regression: legacy one-way PrescribedStrain on FDM CPU MUST still execute cleanly!
+    fm.reset()
+    s_leg = fm.study("p01_legacy_prescribed_strain")
+    s_leg.engine("fdm")
+    s_leg.device("cpu", precision="double")
+    s_leg.cell(10e-9, 10e-9, 10e-9)
+    lfilm = s_leg.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="film", object_id="film-id")
+    lfilm.Ms = 800e3; lfilm.Aex = 13e-12; lfilm.alpha = 0.05
+    lfilm.m = fm.texture.uniform(1.0, 0.1, 0.0)
+    s_leg.exchange()
+    s_leg.disable_demag()
+    s_leg.solver(fix_dt=1e-14)
+    s_leg.stages.add_run(2e-14)
+    ir_leg = s_leg.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_leg["elastic_materials"] = [{"name": "steel", "c11": 2.0e11, "c12": 1.0e11, "c44": 7.0e10, "density": 7800.0}]
+    ir_leg["elastic_bodies"] = [{"name": "body", "geometry": ir_leg["geometry"]["entries"][0]["name"], "elastic_material": "steel"}]
+    ir_leg["magnetostriction_laws"] = [{"kind": "cubic", "name": "law", "b1": 1.0e6, "b2": 1.0e6}]
+    ir_leg["mechanical_loads"] = [{"kind": "prescribed_strain", "strain": [1.0e-4, 0.0, 0.0, 0.0, 0.0, 0.0]}]
+    ir_leg["energy_terms"].append(
+        {"kind": "magnetoelastic", "magnet": ir_leg["magnets"][0]["name"], "body": "body", "law": "law"}
+    )
+    ir_leg["study"]["mechanics"] = {"kind": "prescribed_strain"}
+    ir_leg["study"]["dynamics"]["mechanics"] = {"kind": "prescribed_strain"}
+    expect_run_ok("P0.1 legacy PrescribedStrain regression (FDM CPU)", ir_leg, until=2e-14)
+
+    # --- P0.2: Direct CLI execution of coupled FEM FrequencyResponse & Eigenmodes MUST fail closed ---
+    fm.reset()
+    s_fr_p02 = fm.study("p02_fem_coupled_fr")
+    s_fr_p02.engine("fem")
+    s_fr_p02.device("cpu", precision="double")
+    s_fr_p02.mode("strict")
+    s_fr_p02.objects.mesh.defaults(hmax=20e-9, order=1)
+    fr_body = s_fr_p02.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="film", object_id="film-id")
+    fr_body.Ms = 140e3; fr_body.Aex = 3.7e-12; fr_body.alpha = 2e-4
+    fr_body.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    fr_body.elasticity = fm.Elasticity(symmetry="cubic", C11=269e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    fr_body.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5)
+    fr_body.mechanical_bc.clamped(faces=("z-",))
+    s_fr_p02.acoustic_drives.add_harmonic_traction(
+        drive_id="harm-top", target=fr_body, surface="z+", traction_phasor_pa=[[1e5, 0.0], [0.0, 0.0], [0.0, 0.0]]
+    )
+    s_fr_p02.exchange(); s_fr_p02.disable_demag(); s_fr_p02.b_ext(0.0, 0.0, 0.2)
+    s_fr_p02.stages.add_frequency_response(frequencies_hz=[4.0e9], include_demag=False, include_mechanics=True)
+    ir_fr_p02 = s_fr_p02.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_fr_p02["geometry_assets"] = make_single_body_fem_assets(
+        ir_fr_p02["geometry"]["entries"][0]["name"], cell_kind="tet4", fe_order=1
+    )
+    ir_fr_p02["study"]["equilibrium_mechanics"] = {
+        "u0_tensor_id": "absent-audit-u",
+        "eps0_tensor_id": "absent-audit-eps",
+        "elastic_residual_norm": 1.0e-12,
+    }
+    expect_run_err(
+        "P0.2 coupled FEM FrequencyResponse with absent equilibrium tensors fails closed",
+        ir_fr_p02,
+        "fem_coupled_spectral_pending_task13",
+    )
+
+    # --- P1.1: Non-PSD Kelvin-Voigt & Combined viscosity rejected by Rust IR validation ---
+    ir_kv_bad = _build_coupled_fdm_exec_ir("cpu")
+    non_psd = [0.0] * 21
+    for d in (0, 6, 11, 15, 18, 20):
+        non_psd[d] = 1.0
+    non_psd[1] = 2.0  # eta12 = eta21 = 2 -> lambda_min = -1!
+    ir_kv_bad["elasticity_modules"][0]["damping"] = {"kind": "kelvin_voigt", "viscosity_voigt_pa_s": non_psd}
+    code_kv, out_kv = run_validate_json(ir_kv_bad)
+    assert code_kv != 0 and "positive semi-definite" in out_kv, f"P1.1 KelvinVoigt non-PSD must fail: {out_kv}"
+    ir_kv_bad["elasticity_modules"][0]["damping"] = {
+        "kind": "combined",
+        "eta_m_per_s": 1e5,
+        "viscosity_voigt_pa_s": non_psd,
+    }
+    code_cb, out_cb = run_validate_json(ir_kv_bad)
+    assert code_cb != 0 and "positive semi-definite" in out_cb, f"P1.1 Combined non-PSD must fail: {out_cb}"
+
+    # PSD with zero modes (zero matrix and rank-1 matrix) accepted by Rust validate-json
+    ir_kv_zero = _build_coupled_fdm_exec_ir("cpu")
+    ir_kv_zero["elasticity_modules"][0]["damping"] = {"kind": "kelvin_voigt", "viscosity_voigt_pa_s": [0.0] * 21}
+    code_z, out_z = run_validate_json(ir_kv_zero)
+    assert code_z == 0, f"P1.1 zero viscosity matrix must pass: {out_z}"
+
+    # --- P1.2: Explicit mechanical_dt > CFL limit fails closed & subcycle_ratio_k > 100_000 fails closed ---
+    ir_cfl_bad = _build_coupled_fdm_exec_ir("cpu")
+    ir_cfl_bad["study"]["mechanics"] = {"kind": "elastodynamics", "mechanical_dt": 1.0e-10}
+    ir_cfl_bad["study"]["dynamics"]["mechanics"] = {"kind": "elastodynamics", "mechanical_dt": 1.0e-10}
+    expect_plan_err("P1.2 explicit mechanical_dt > CFL", ir_cfl_bad, "explicit_mechanical_dt_exceeds_cfl_limit")
+
+    ir_cfl_ok = _build_coupled_fdm_exec_ir("cpu")
+    ir_cfl_ok["study"]["mechanics"] = {"kind": "elastodynamics", "mechanical_dt": 1.0e-13}
+    ir_cfl_ok["study"]["dynamics"]["mechanics"] = {"kind": "elastodynamics", "mechanical_dt": 1.0e-13}
+    expect_plan_ok("P1.2 valid explicit mechanical_dt <= CFL", ir_cfl_ok)
+
+    ir_sub_bad = _build_coupled_fdm_exec_ir("cpu")
+    ir_sub_bad["study"]["dynamics"]["fixed_timestep"] = 1.0e-6  # 1 us >> 100_000 * dt_mech (~0.6 ps)
+    expect_plan_err("P1.2 subcycle_ratio > 100_000 fails closed", ir_sub_bad, "subcycle_ratio_exceeds_limit")
+
+    # --- P1.3: 1:3 lateral quadrant corner counterexample (C66=100, C16=9 vs 3x I_6) ---
+    c_a = np.eye(6, dtype=float)
+    c_a[5, 5] = 100.0
+    c_a[0, 5] = c_a[5, 0] = 9.0
+    c_b = np.eye(6, dtype=float)
+    fm.reset()
+    s_13 = fm.study("p13_1to3_corner")
+    s_13.engine("fdm"); s_13.device("cpu", precision="double"); s_13.cell(10e-9, 10e-9, 10e-9)
+    # 6x6x2 domain: quadrant A occupies x in [0, 30 nm], y in [0, 30 nm] (3x3x2 = 18 cells);
+    # B occupies the surrounding L-shape on x in [-30, 30 nm], y in [-30, 30 nm] -> corner cell of A touches 3 B cells on one xy edge!
+    quad_a = s_13.geometry(fm.Box(30e-9, 30e-9, 20e-9).translate((15e-9, 15e-9, 0.0)), name="quadA", object_id="quad-a")
+    quad_b = s_13.solid(fm.Box(60e-9, 60e-9, 20e-9), name="quadB", object_id="quad-b")
+    quad_a.Ms = 140e3; quad_a.Aex = 3.7e-12; quad_a.alpha = 0.01
+    quad_a.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    quad_a.elasticity = fm.Elasticity(symmetry="anisotropic", voigt_21=mat6_to_upper21(c_a * 1e9), rho=5000.0)
+    quad_b.elasticity = fm.Elasticity(symmetry="anisotropic", voigt_21=mat6_to_upper21(c_b * 1e9), rho=5000.0)
+    quad_a.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=1e5, B2=1e5, include_rotation=False, anisotropy_reference="clamped"
+    )
+    s_13.exchange()
+    s_13.stages.add_run(1e-11, mechanics="elastodynamics", mechanical_scheme="verlet")
+    plan_13 = expect_plan_ok("P1.3 1:3 lateral quadrant corner", s_13.to_ir(stage_index=0, include_geometry_assets=False))
+    elasto_13 = plan_13["backend_plan"]["elastodynamics"]
+    mats_13 = {m["object_id"]: m for m in elasto_13["materials_voigt_lab"]}
+    c66_harm_13 = 4.0 / (1.0 / 100.0 + 3.0)  # 1.328903654485 GPa
+    expected_theta_13 = math.sqrt((1.0 - 0.05) * (c66_harm_13 - 0.05)) / 9.0  # 0.122472...
+    theta_corner = mats_13["quad-a"]["theta_c"]
+    assert theta_corner <= 0.12808 and math.isclose(theta_corner, expected_theta_13, rel_tol=1e-4), (
+        f"P1.3 1:3 corner theta={theta_corner} vs expected {expected_theta_13}"
+    )
+    corner_block = np.array([[1.0, 9.0 * theta_corner], [9.0 * theta_corner, c66_harm_13]])
+    assert float(np.linalg.eigvalsh(corner_block)[0]) > 0.04, "P1.3 1:3 corner block must be strictly SPD"
+    # Interior cells of A (e.g. outer corner of A not touching B) must NOT appear in interface_cell_thetas (theta == 1.0)!
+    a_mat_id = mats_13["quad-a"]["material_id"]
+    a_total_cells = sum(1 for cid in elasto_13["material_id_mask"] if cid == a_mat_id)
+    iface_13 = elasto_13["interface_cell_thetas"]
+    assert 0 < len(iface_13) < a_total_cells, (
+        f"P1.3 stabilizer must be localized to interface cells (got {len(iface_13)} of {a_total_cells} A cells)"
+    )
+
+    # --- P1.5: StressFree on rotated cubic crystal propagates crystal axes, rejects mismatch & non-cubic ---
+    orient_45 = fm.CrystalOrientation.miller(x=(1, 1, 0), z=(0, 0, 1))
+    fm.reset()
+    s_rot = fm.study("p15_rotated_stress_free")
+    s_rot.engine("fdm"); s_rot.device("cpu", precision="double"); s_rot.cell(10e-9, 10e-9, 10e-9)
+    rf = s_rot.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="yig_rot", object_id="yig-rot-id")
+    rf.Ms = 140e3; rf.Aex = 3.7e-12; rf.alpha = 0.01
+    rf.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    rf.elasticity = fm.Elasticity(
+        symmetry="cubic", C11=269e9, C12=107.7e9, C44=76.4e9, rho=5170.0, crystal_axes=orient_45
+    )
+    rf.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=3.48e5, B2=6.96e5, anisotropy_reference="stress_free"
+    )
+    rf.mechanical_bc.clamped(faces=("z-",))
+    s_rot.exchange()
+    s_rot.stages.add_run(1e-11, mechanics="elastodynamics", mechanical_scheme="verlet")
+    ir_rot = s_rot.to_ir(stage_index=0, include_geometry_assets=False)
+    plan_rot = expect_plan_ok("P1.5 rotated stress_free propagates crystal axes", ir_rot)
+    r_mat = np.asarray(orient_45.matrix, dtype=float)
+    mat_rot = plan_rot["backend_plan"]["material"]
+    assert mat_rot["cubic_anisotropy_axis1"] is not None and mat_rot["cubic_anisotropy_axis2"] is not None
+    np.testing.assert_allclose(mat_rot["cubic_anisotropy_axis1"], r_mat[:, 0], atol=1e-12)
+    np.testing.assert_allclose(mat_rot["cubic_anisotropy_axis2"], r_mat[:, 1], atol=1e-12)
+
+    # Mismatched magnetic cubic axes (lab axes with nonzero Kc1 on 45°-rotated crystal) MUST fail closed!
+    ir_rot_mismatch = copy.deepcopy(ir_rot)
+    ir_rot_mismatch["materials"][0]["cubic_anisotropy_kc1"] = -610.0
+    ir_rot_mismatch["materials"][0]["cubic_anisotropy_axis1"] = [1.0, 0.0, 0.0]
+    ir_rot_mismatch["materials"][0]["cubic_anisotropy_axis2"] = [0.0, 1.0, 0.0]
+    expect_plan_err(
+        "P1.5 rotated stress_free misaligned with magnetic cubic axes",
+        ir_rot_mismatch,
+        "stress_free_crystal_orientation_mismatch_with_magnetic_cubic_axes",
+    )
+
+    # Non-cubic (hexagonal) stiffness with stress_free MUST fail closed!
+    fm.reset()
+    s_hex = fm.study("p15_noncubic_stress_free")
+    s_hex.engine("fdm"); s_hex.device("cpu", precision="double"); s_hex.cell(10e-9, 10e-9, 10e-9)
+    hb = s_hex.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="hex_body", object_id="hex-id")
+    hb.Ms = 800e3; hb.Aex = 13e-12; hb.alpha = 0.01; hb.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    hb.elasticity = fm.Elasticity(
+        symmetry="hexagonal", rho=8900.0, C11=307e9, C12=165e9, C13=103e9, C33=358e9, C44=75.5e9
+    )
+    hb.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=1e5, B2=1e5, anisotropy_reference="stress_free")
+    hb.mechanical_bc.clamped(faces=("z-",))
+    s_hex.exchange()
+    s_hex.stages.add_run(1e-11, mechanics="elastodynamics", mechanical_scheme="verlet")
+    expect_plan_err(
+        "P1.5 non-cubic stiffness under stress_free fails closed",
+        s_hex.to_ir(stage_index=0, include_geometry_assets=False),
+        "stress_free_anisotropy_reference_requires_cubic_or_isotropic_elasticity",
+    )
+
+    # --- P1.6: Analytical rotational Hessian invariance ([001], [111], [123], [221]),
+    # RollerSymmetry (3 RBMs + directional torque), unbalanced PrescribedTraction,
+    # FDM 2-island voxel BFS, and FEM face-bonded vs single-point hinge (9 RBMs!) vs gap (12 RBMs) ---
+    for axis in ((0.0, 0.0, 1.0), (1.0, 1.0, 1.0), (1.0, 2.0, 3.0), (2.0, 2.0, 1.0)):
+        fm.reset()
+        s_uni = fm.study(f"p16_uni_{axis}")
+        s_uni.engine("fdm"); s_uni.device("cpu", precision="double"); s_uni.cell(10e-9, 10e-9, 10e-9)
+        ub = s_uni.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="uni", object_id="uni-id")
+        ub.Ms = 800e3; ub.Aex = 13e-12; ub.alpha = 0.05; ub.Ku1 = 1e5; ub.anisU = axis
+        ub.m = fm.texture.uniform(*axis)
+        ub.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=7800.0)
+        ub.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=True)
+        s_uni.exchange(); s_uni.disable_demag()
+        s_uni.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+        p_uni = expect_plan_ok(f"P1.6 analytical rotational Hessian invariance axis={axis}", s_uni.to_ir(stage_index=0, include_geometry_assets=False))
+        assert p_uni["backend_plan"]["elastodynamics"]["expected_rbm_nullspace_dim"] == 4, (
+            f"axis={axis} must have exact RBM dim == 4 (3 trans + 1 axial rot), got {p_uni['backend_plan']['elastodynamics']['expected_rbm_nullspace_dim']}"
+        )
+
+    # RollerSymmetry on z- -> 3 RBMs (Tx, Ty, Rz): y-torque accepted, z-torque rejected!
+    def _build_roller_z_ir(b_ext: tuple[float, float, float]) -> dict[str, Any]:
+        fm.reset()
+        sr = fm.study("p16_roller_z")
+        sr.engine("fdm"); sr.device("cpu", precision="double"); sr.cell(10e-9, 10e-9, 10e-9)
+        rb = sr.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="roller_body", object_id="roller-id")
+        rb.Ms = 800e3; rb.Aex = 13e-12; rb.alpha = 0.05
+        rb.m = fm.texture.uniform(1.0, 0.0, 0.0)
+        rb.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=7800.0)
+        rb.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=1e6, B2=1e6, include_rotation=True)
+        rb.mechanical_bc.roller_symmetry(faces=("z-",))
+        sr.exchange(); sr.disable_demag(); sr.b_ext(*b_ext)
+        sr.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+        return sr.to_ir(stage_index=0, include_geometry_assets=False)
+
+    # m = x, B = z => tau = m x B = -y (orthogonal to free Rz!) -> ACCEPTED with 3 RBMs!
+    p_rol_ok = expect_plan_ok("P1.6 RollerSymmetry z- with y-torque accepted", _build_roller_z_ir((0.0, 0.0, 0.2)))
+    assert p_rol_ok["backend_plan"]["elastodynamics"]["expected_rbm_nullspace_dim"] == 3
+    # m = x, B = y => tau = m x B = +z (aligned with free Rz!) -> REJECTED!
+    expect_plan_err(
+        "P1.6 RollerSymmetry z- with z-torque rejected",
+        _build_roller_z_ir((0.0, 0.2, 0.0)),
+        "free_body_rotational_torque_requires_clamped_bc_or_elastodynamics",
+    )
+
+    # Unbalanced PrescribedTraction on free body in quasistatics -> REJECTED; balanced equal-opposite -> ACCEPTED!
+    fm.reset()
+    s_tr = fm.study("p16_traction_balance")
+    s_tr.engine("fdm"); s_tr.device("cpu", precision="double"); s_tr.cell(10e-9, 10e-9, 10e-9)
+    tb = s_tr.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="tr_body", object_id="tr-id")
+    tb.Ms = 800e3; tb.Aex = 13e-12; tb.alpha = 0.05; tb.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    tb.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=7800.0)
+    tb.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=False)
+    s_tr.exchange(); s_tr.disable_demag()
+    s_tr.stages.add_relax(dt=1e-13, mechanics="quasistatic")
+    ir_tr_unbal = s_tr.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_tr_unbal["mechanical_bcs"] = [{"kind": "prescribed_traction", "surface": "tr-id:x+", "t": [1.0e6, 0.0, 0.0]}]
+    expect_plan_err(
+        "P1.6 unbalanced PrescribedTraction on free component rejected",
+        ir_tr_unbal,
+        "quasistatic_unbalanced_external_load_on_free_component",
+    )
+    ir_tr_bal = copy.deepcopy(ir_tr_unbal)
+    ir_tr_bal["mechanical_bcs"].append({"kind": "prescribed_traction", "surface": "tr-id:x-", "t": [-1.0e6, 0.0, 0.0]})
+    expect_plan_ok("P1.6 balanced equal-opposite PrescribedTraction accepted", ir_tr_bal)
+
+    # FDM 2 disconnected voxel islands belonging to ONE elastic object -> 2 components, 12 RBMs!
+    fm.reset()
+    s_isl = fm.study("p16_fdm_two_islands")
+    s_isl.engine("fdm"); s_isl.device("cpu", precision="double"); s_isl.cell(10e-9, 10e-9, 10e-9)
+    two_boxes = fm.Box(20e-9, 20e-9, 20e-9).translate((-30e-9, 0.0, 0.0)) | fm.Box(20e-9, 20e-9, 20e-9).translate((30e-9, 0.0, 0.0))
+    ib = s_isl.geometry(two_boxes, name="two_islands", object_id="isl-id")
+    ib.Ms = 800e3; ib.Aex = 13e-12; ib.alpha = 0.05; ib.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    ib.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=7800.0)
+    ib.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=False)
+    s_isl.exchange(); s_isl.disable_demag()
+    s_isl.stages.add_run(1e-12, mechanics="elastodynamics", mechanical_scheme="verlet")
+    p_isl = expect_plan_ok("P1.6 FDM 2 disconnected voxel islands", s_isl.to_ir(stage_index=0, include_geometry_assets=False))
+    assert p_isl["backend_plan"]["elastodynamics"]["free_component_count"] == 2
+    assert p_isl["backend_plan"]["elastodynamics"]["expected_rbm_nullspace_dim"] == 12
+
+    # FEM single-point contact (ball-joint hinge -> 9 RBMs, NOT 6!) vs near-gap separation (12 RBMs)!
+    def _build_two_box_fem_contact(mode: str) -> dict[str, Any]:
+        # Box A: [-20, 0]^3 (marker 1); Box B: shifted so it shares:
+        #   "point": ONLY vertex (0,0,0) -> [0, 20]^3 (9 RBMs!)
+        #   "gap":   [1e-9, 21e-9] x [0, 20] x [0, 20] -> real 1 nm gap (12 RBMs!)
+        def box_nodes(ox: float, oy: float, oz: float, L: float = 20e-9) -> list[list[float]]:
+            return [
+                [ox, oy, oz], [ox + L, oy, oz], [ox + L, oy + L, oz], [ox, oy + L, oz],
+                [ox, oy, oz + L], [ox + L, oy, oz + L], [ox + L, oy + L, oz + L], [ox, oy + L, oz + L],
+            ]
+
+        def box_tets_oriented(pts: list[list[float]], base: list[int]) -> list[list[int]]:
+            b0, b1, b2, b3, b4, b5, b6, b7 = base
+            raw = [
+                [b0, b1, b2, b5], [b0, b2, b3, b7], [b0, b4, b5, b7], [b2, b5, b6, b7], [b0, b2, b7, b5],
+            ]
+            out = []
+            for tet in raw:
+                p = [np.array(pts[i], dtype=float) for i in tet]
+                if float(np.linalg.det(np.column_stack([p[1] - p[0], p[2] - p[0], p[3] - p[0]]))) < 0.0:
+                    tet = [tet[0], tet[2], tet[1], tet[3]]
+                out.append(tet)
+            return out
+
+        nodes_a = box_nodes(-20e-9, -20e-9, -20e-9)  # node 6 is (0, 0, 0)
+        if mode == "point":
+            nodes_b_full = box_nodes(0.0, 0.0, 0.0)  # node 0 is (0, 0, 0) -> share node 6!
+            nodes = nodes_a + nodes_b_full[1:]
+            b_idx = [6, 8, 9, 10, 11, 12, 13, 14]
+            b_shift = (10e-9, 10e-9, 10e-9)
+        else:
+            nodes_b_full = box_nodes(1e-9, 0.0, 0.0)  # 1 nm gap from (0,0,0)
+            nodes = nodes_a + nodes_b_full
+            b_idx = list(range(8, 16))
+            b_shift = (11e-9, 10e-9, 10e-9)
+        tets_a = box_tets_oriented(nodes, list(range(8)))
+        tets_b = box_tets_oriented(nodes, b_idx)
+        all_tets = tets_a + tets_b
+        markers = [1] * len(tets_a) + [2] * len(tets_b)
+        facets = derive_outward_tet_boundary_triangles(nodes, all_tets)
+
+        fm.reset()
+        sc = fm.study(f"p16_fem_{mode}")
+        sc.engine("fem"); sc.device("cpu", precision="double"); sc.mode("strict")
+        sc.objects.mesh.defaults(hmax=20e-9, order=1)
+        ba = sc.geometry(fm.Box(20e-9, 20e-9, 20e-9).translate((-10e-9, -10e-9, -10e-9)), name="boxA", object_id="box-a")
+        bb = sc.solid(fm.Box(20e-9, 20e-9, 20e-9).translate(b_shift), name="boxB", object_id="box-b")
+        ba.Ms = 800e3; ba.Aex = 13e-12; ba.alpha = 0.05; ba.m = fm.texture.uniform(1.0, 0.0, 0.0)
+        ba.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=7800.0)
+        bb.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=7800.0)
+        ba.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.0, B2=0.0, include_rotation=False)
+        sc.exchange(); sc.disable_demag()
+        sc.stages.add_run(1e-12, mechanics="elastodynamics", mechanical_scheme="generalized_alpha")
+        ir_c = sc.to_ir(stage_index=0, include_geometry_assets=False)
+        geoms = [g["name"] for g in ir_c["geometry"]["entries"]]
+        ir_c["geometry_assets"] = {
+            "fem_mesh_assets": [],
+            "fem_domain_mesh_asset": {
+                "mesh_source": f"synthetic_{mode}",
+                "mesh": {
+                    "mesh_name": f"contact_{mode}_tet",
+                    "nodes": nodes,
+                    "cells": {
+                        "types": ["tet4"] * len(all_tets),
+                        "offsets": [4 * i for i in range(len(all_tets) + 1)],
+                        "nodes": [idx for tet in all_tets for idx in tet],
+                        "global_ordinals": list(range(len(all_tets))),
+                    },
+                    "element_markers": markers,
+                    "facets": {
+                        "types": ["tri3"] * len(facets),
+                        "offsets": [3 * i for i in range(len(facets) + 1)],
+                        "nodes": [idx for f in facets for idx in f],
+                        "global_ordinals": list(range(len(facets))),
+                        "roles": ["exterior"] * len(facets),
+                    },
+                    "boundary_markers": [1] * len(facets),
+                },
+                "region_markers": [
+                    {"geometry_name": geoms[0], "marker": 1},
+                    {"geometry_name": geoms[1], "marker": 2},
+                ],
+                "object_region_markers": [],
+            },
+            "fdm_grid_assets": [],
+        }
+        return ir_c
+
+    p_pt = expect_plan_ok("P1.6 FEM single-point ball-joint hinge", _build_two_box_fem_contact("point"))
+    assert p_pt["backend_plan"]["mechanics"]["expected_rbm_nullspace_dim"] == 9, (
+        f"single-point contact MUST have exact 9 RBMs (NOT 6!), got {p_pt['backend_plan']['mechanics']['expected_rbm_nullspace_dim']}"
+    )
+    p_gap = expect_plan_ok("P1.6 FEM 1 nm near-gap separation", _build_two_box_fem_contact("gap"))
+    assert p_gap["backend_plan"]["mechanics"]["expected_rbm_nullspace_dim"] == 12, (
+        f"1 nm gap MUST have exact 12 RBMs, got {p_gap['backend_plan']['mechanics']['expected_rbm_nullspace_dim']}"
+    )
+
+    # --- P1.7: 1 nm thin substrate on 10 nm grid fails closed; ABL preserves object_id & target_reflection scaling ---
+    fm.reset()
+    s_thin = fm.study("p17_thin_sub_zero_cells")
+    s_thin.engine("fdm"); s_thin.device("cpu", precision="double"); s_thin.cell(10e-9, 10e-9, 10e-9)
+    tf = s_thin.geometry(fm.Box(40e-9, 40e-9, 40e-9).translate((0.0, 0.0, 20e-9)), name="fm", object_id="fm-id")
+    ts = s_thin.solid(fm.Box(40e-9, 40e-9, 1e-9).translate((0.0, 0.0, -0.5e-9)), name="sub1nm", object_id="sub-1nm")
+    tf.Ms = 140e3; tf.Aex = 3.7e-12; tf.alpha = 0.01; tf.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    tf.elasticity = fm.Elasticity(symmetry="cubic", C11=269e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    ts.elasticity = fm.Elasticity(symmetry="cubic", C11=285.7e9, C12=114.9e9, C44=90.2e9, rho=7080.0)
+    tf.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5, include_rotation=False)
+    s_thin.exchange()
+    s_thin.stages.add_run(1e-11, mechanics="elastodynamics", mechanical_scheme="verlet")
+    expect_plan_err(
+        "P1.7 1 nm substrate dropped to 0 cells fails closed",
+        s_thin.to_ir(stage_index=0, include_geometry_assets=False),
+        "elastic_object_unresolved_on_fdm_grid",
+    )
+
+    def _plan_abl_owner(owner: str, width_m: float) -> dict[str, Any]:
+        fm.reset()
+        sa = fm.study(f"p17_abl_{owner}_{width_m}")
+        sa.engine("fdm"); sa.device("cpu", precision="double"); sa.cell(10e-9, 10e-9, 10e-9)
+        f1 = sa.geometry(fm.Box(200e-9, 40e-9, 20e-9).translate((0.0, 0.0, 10e-9)), name="fm", object_id="fm-id")
+        s1 = sa.solid(fm.Box(200e-9, 40e-9, 20e-9).translate((0.0, 0.0, -10e-9)), name="nm", object_id="nm-id")
+        f1.Ms = 140e3; f1.Aex = 3.7e-12; f1.alpha = 0.01; f1.m = fm.texture.uniform(1.0, 0.0, 0.0)
+        f1.elasticity = fm.Elasticity(symmetry="cubic", C11=269e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+        s1.elasticity = fm.Elasticity(symmetry="cubic", C11=285.7e9, C12=114.9e9, C44=90.2e9, rho=7080.0)
+        target_el = f1.elasticity if owner == "fm" else s1.elasticity
+        target_el.absorbing_boundary(
+            total_width=width_m,
+            ramp_width=0.8 * width_m,
+            target_reflection=1.0e-4,
+            faces=("x+", "x-"),
+            frame="object",
+        )
+        f1.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5, include_rotation=False)
+        sa.exchange()
+        sa.stages.add_run(1e-11, mechanics="elastodynamics", mechanical_scheme="verlet")
+        return expect_plan_ok(f"P1.7 ABL owner={owner} width={width_m}", sa.to_ir(stage_index=0, include_geometry_assets=False))
+
+    p_abl_fm_100 = _plan_abl_owner("fm", 100e-9)
+    p_abl_nm_100 = _plan_abl_owner("nm", 100e-9)
+    p_abl_fm_1000 = _plan_abl_owner("fm", 1000e-9)
+    abl_fm = p_abl_fm_100["backend_plan"]["elastodynamics"]["absorbing_layers"][0]
+    abl_nm = p_abl_nm_100["backend_plan"]["elastodynamics"]["absorbing_layers"][0]
+    abl_fm_wide = p_abl_fm_1000["backend_plan"]["elastodynamics"]["absorbing_layers"][0]
+    assert abl_fm["object_id"] == "fm-id" and abl_nm["object_id"] == "nm-id", "P1.7 ABL must preserve object_id"
+    assert abl_fm["layer"]["target_reflection"] == 1.0e-4 and abl_fm["layer"]["max_damping"] == 0.0
+    assert math.isclose(
+        abl_fm["resolved_max_damping_per_s"] / abl_fm_wide["resolved_max_damping_per_s"], 10.0, rel_tol=1e-9
+    ), "P1.7 10x wider ABL must yield 10x smaller resolved_max_damping_per_s [s^-1]"
+
+    # --- P1.8: V03 validate-json and validate-json --migrate-v04 agree identically on film-id, film_geom, region_renamed ---
+    base_v03 = _build_coupled_fdm_exec_ir("cpu")
+    geom_name = base_v03["geometry"]["entries"][0]["name"]
+    base_v03["regions"][0]["name"] = "region_renamed"
+    base_v03["magnets"][0]["region"] = "region_renamed"
+    for alias in ("film-id", geom_name, "region_renamed"):
+        ir_alias = copy.deepcopy(base_v03)
+        ir_alias["elasticity_modules"][0]["object_id"] = alias
+        ir_alias["magnetoelastic_modules"][0]["object_id"] = alias
+        ir_alias["mechanical_bcs"] = [{"kind": "clamped", "surface": f"{alias}:z-"}]
+        c_val, o_val = run_validate_json(ir_alias, migrate_v04=False)
+        c_mig, o_mig = run_validate_json(ir_alias, migrate_v04=True)
+        assert c_val == 0, f"P1.8 validate-json failed for alias {alias!r}: {o_val}"
+        assert c_mig == 0, f"P1.8 validate-json --migrate-v04 failed for alias {alias!r}: {o_mig}"
+
+    # --- P2.2: Incompatible manual scheme + solver pairs fail closed on FDM and FEM ---
+    ir_fdm_bad_pair = _build_coupled_fdm_exec_ir("cpu")
+    ir_fdm_bad_pair["problem_meta"]["runtime_metadata"]["mechanical_policy"] = {
+        "mechanical_scheme": "verlet",
+        "mechanical_solver": "direct",
+    }
+    expect_plan_err("P2.2 FDM verlet + direct rejected", ir_fdm_bad_pair, "fdm_incompatible_mechanical_scheme_and_solver")
+
+    ir_fem_bad_pair = _build_coupled_fem_exec_ir("cpu")
+    ir_fem_bad_pair["problem_meta"]["runtime_metadata"]["mechanical_policy"] = {
+        "mechanical_scheme": "central_difference",
+        "mechanical_solver": "direct",
+    }
+    expect_plan_err("P2.2 FEM central_difference + direct rejected", ir_fem_bad_pair, "fem_incompatible_mechanical_scheme_and_solver")
+
+    print("  Test 4 PASSED.")
+
+
 def main() -> int:
     test_1_bond_theta_alpha_cfl_yig_ggg_single_and_multilayer()
     test_2_monolayer_plane_stress_and_spectral_solver_guards()
     test_3_fredholm_tet_incompressibility_deferred_flags_spectral_and_gpu()
+    test_4_external_audit_p0_p1_p2_remediations()
     print("ALL TASK 5 PLANNER CONTRACT TESTS PASSED.")
     return 0
 

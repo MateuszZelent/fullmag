@@ -3223,6 +3223,9 @@ fn execute_accepted_worker_start_with_snapshot(
         .resolved_input
         .validate_execution_for_problem(specification, immutable_problem)
         .context("validate accepted task execution before dispatch")?;
+    fullmag_runner::validate_execution_plan_mechanics_support(&accepted_step.execution_plan)
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .context("validate magnetoelastic runtime execution capability before dispatch")?;
     let request = &accepted_step.resolved_input.requested_execution;
     if matches!(&accepted_step.execution_plan.backend_plan,
         fullmag_ir::BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)) {

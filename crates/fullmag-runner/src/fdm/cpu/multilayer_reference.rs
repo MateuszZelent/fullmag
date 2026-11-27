@@ -166,6 +166,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
     artifact_writer: Option<ArtifactPipelineSender>,
     checkpoint: Option<serde_json::Value>,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fdm_multilayer_plan_mechanics_execution_support(plan)?;
     let direct_multilayer_bb = is_multilayer_projected_gradient_bb(plan);
     if direct_multilayer_bb {
         validate_multilayer_bb_scope(plan)?;

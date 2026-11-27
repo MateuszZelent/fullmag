@@ -311,6 +311,18 @@ pub fn validate_absorbing_boundary_config(
             layer.expression.as_deref(),
             errors,
         );
+        if let Some(refl) = layer.target_reflection {
+            if !refl.is_finite() || refl <= 0.0 || refl >= 1.0 {
+                errors.push(format!(
+                    "{path}.target_reflection must be finite and strictly in (0, 1)"
+                ));
+            }
+            if layer.max_damping > 0.0 {
+                errors.push(format!(
+                    "{path}: cannot specify both target_reflection and positive max_damping"
+                ));
+            }
+        }
         let finite = |p: &[f64; 3]| p.iter().all(|v| v.is_finite());
         let axis_ok = |p: &[f64; 3]| finite(p) && p.iter().any(|v| *v != 0.0);
         match &layer.geometry {

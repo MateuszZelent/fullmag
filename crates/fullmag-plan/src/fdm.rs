@@ -3648,6 +3648,28 @@ pub(crate) fn plan_fdm(
     } else {
         material.cubic_anisotropy_kc1
     };
+    let propagated_cubic_axes = magnet
+        .object_id
+        .as_deref()
+        .and_then(|oid| mechanics_lowering.cubic_axes_by_object.get(oid).copied())
+        .or_else(|| {
+            mechanics_lowering
+                .cubic_axes_by_object
+                .get(magnet.name.as_str())
+                .copied()
+        })
+        .or_else(|| {
+            mechanics_lowering
+                .cubic_axes_by_object
+                .get(geometry_name)
+                .copied()
+        });
+    let resolved_cubic_axis1 = material
+        .cubic_anisotropy_axis1
+        .or_else(|| propagated_cubic_axes.map(|axes| axes[0]));
+    let resolved_cubic_axis2 = material
+        .cubic_anisotropy_axis2
+        .or_else(|| propagated_cubic_axes.map(|axes| axes[1]));
 
     let mut fdm_plan = FdmPlanIR {
         origin_m: native_origin,
@@ -3674,8 +3696,8 @@ pub(crate) fn plan_fdm(
             cubic_anisotropy_kc1: resolved_cubic_kc1,
             cubic_anisotropy_kc2: material.cubic_anisotropy_kc2,
             cubic_anisotropy_kc3: material.cubic_anisotropy_kc3,
-            cubic_anisotropy_axis1: material.cubic_anisotropy_axis1,
-            cubic_anisotropy_axis2: material.cubic_anisotropy_axis2,
+            cubic_anisotropy_axis1: resolved_cubic_axis1,
+            cubic_anisotropy_axis2: resolved_cubic_axis2,
         },
         enable_exchange,
         enable_demag,
@@ -5712,6 +5734,24 @@ pub(crate) fn plan_fdm_multilayer(
         if delta_kc1 != 0.0 {
             layer.material.cubic_anisotropy_kc1 =
                 Some(layer.material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+            if let Some(axes) = mechanics_lowering
+                .cubic_axes_by_object
+                .get(layer.object_id.as_str())
+                .copied()
+                .or_else(|| {
+                    mechanics_lowering
+                        .cubic_axes_by_object
+                        .get(layer.magnet_name.as_str())
+                        .copied()
+                })
+            {
+                if layer.material.cubic_anisotropy_axis1.is_none() {
+                    layer.material.cubic_anisotropy_axis1 = Some(axes[0]);
+                }
+                if layer.material.cubic_anisotropy_axis2.is_none() {
+                    layer.material.cubic_anisotropy_axis2 = Some(axes[1]);
+                }
+            }
         }
     }
 
@@ -5925,6 +5965,24 @@ fn build_base_fdm_for_coupled_spectral(
         if delta_kc1 != 0.0 {
             base_fdm.material.cubic_anisotropy_kc1 =
                 Some(base_fdm.material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+            if let Some(axes) = magnet
+                .object_id
+                .as_deref()
+                .and_then(|oid| mechanics_lowering.cubic_axes_by_object.get(oid).copied())
+                .or_else(|| {
+                    mechanics_lowering
+                        .cubic_axes_by_object
+                        .get(magnet.name.as_str())
+                        .copied()
+                })
+            {
+                if base_fdm.material.cubic_anisotropy_axis1.is_none() {
+                    base_fdm.material.cubic_anisotropy_axis1 = Some(axes[0]);
+                }
+                if base_fdm.material.cubic_anisotropy_axis2.is_none() {
+                    base_fdm.material.cubic_anisotropy_axis2 = Some(axes[1]);
+                }
+            }
         }
     }
     let Some(elastodynamics) = mechanics_lowering.elastodynamics else {

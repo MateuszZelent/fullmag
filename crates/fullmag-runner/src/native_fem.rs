@@ -3592,6 +3592,7 @@ impl NativeFemBackend {
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
     ) -> Result<Self, RunError> {
+        crate::validate_fem_plan_mechanics_execution_support(plan)?;
         if plan.gpu_bb_preconditioner.is_some()
             && (!native_fem_plan_requests_gpu_mfem_device(plan)
                 || !plan.relaxation.as_ref().is_some_and(|control| {

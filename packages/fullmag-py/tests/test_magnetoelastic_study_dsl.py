@@ -1093,3 +1093,137 @@ def test_magnetoelastic_coupling_requires_keyword_only_arguments() -> None:
     )
     with pytest.raises(TypeError):
         fm.MagnetoelasticCoupling("cubic")  # type: ignore[misc]
+
+
+def test_kelvin_voigt_and_combined_damping_enforce_full_6x6_psd() -> None:
+    # Identity plus eta12 = eta21 = 2 has eigenvalues {-1, 3, 1, 1, 1, 1} -> non-PSD!
+    non_psd = [0.0] * 21
+    for diag_idx in (0, 6, 11, 15, 18, 20):
+        non_psd[diag_idx] = 1.0
+    non_psd[1] = 2.0
+    with pytest.raises(ValueError, match="positive semi-definite"):
+        fm.KelvinVoigtDamping(viscosity_voigt_pa_s=non_psd)
+    with pytest.raises(ValueError, match="positive semi-definite"):
+        fm.CombinedMechanicalDamping(eta_m_per_s=1.0e5, viscosity_voigt_pa_s=non_psd)
+
+    # Zero matrix and rank-1 singular PSD matrix (lambda_min == 0) must be accepted
+    zero_21 = [0.0] * 21
+    assert fm.KelvinVoigtDamping(viscosity_voigt_pa_s=zero_21).viscosity_voigt_pa_s == tuple(zero_21)
+    assert fm.CombinedMechanicalDamping(eta_m_per_s=0.0, viscosity_voigt_pa_s=zero_21).viscosity_voigt_pa_s == tuple(zero_21)
+
+    rank1_psd = [0.0] * 21
+    rank1_psd[0] = 1.0  # eta11 = 1
+    rank1_psd[1] = 1.0  # eta12 = 1
+    rank1_psd[6] = 1.0  # eta22 = 1 -> eigenvalues {2, 0, 0, 0, 0, 0}
+    kv_rank1 = fm.KelvinVoigtDamping(viscosity_voigt_pa_s=rank1_psd)
+    assert kv_rank1.viscosity_voigt_pa_s[1] == 1.0
+
+
+def test_magnetoelastic_energy_density_canonical_traceless_v2_and_fd_derivatives() -> None:
+    # Cubic: pure hydrostatic strain e11=e22=e33=a MUST give exact 0.0 for any unit m
+    mel_cubic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5)
+    for m in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0 / math.sqrt(3.0),) * 3, (0.6, 0.8, 0.0)):
+        e_hyd = mel_cubic.energy_density(m, [1.0e-3, 1.0e-3, 1.0e-3, 0.0, 0.0, 0.0])
+        assert abs(e_hyd) <= 1.0e-12
+
+    # Finite-difference check of dw/dm and dw/deps for cubic
+    m0 = (0.3, -0.5, math.sqrt(1.0 - 0.09 - 0.25))
+    eps0 = [1.2e-4, -0.7e-4, 0.4e-4, 2.0e-4, -1.5e-4, 0.9e-4]
+    h = 1.0e-7
+    b1, b2 = 3.48e5, 6.96e5
+    analytic_dm = (
+        2.0 * b1 * eps0[0] * m0[0] + b2 * (eps0[5] * m0[1] + eps0[4] * m0[2]),
+        2.0 * b1 * eps0[1] * m0[1] + b2 * (eps0[5] * m0[0] + eps0[3] * m0[2]),
+        2.0 * b1 * eps0[2] * m0[2] + b2 * (eps0[4] * m0[0] + eps0[3] * m0[1]),
+    )
+    for k in range(3):
+        mp = list(m0)
+        mm = list(m0)
+        mp[k] += h
+        mm[k] -= h
+        fd = (mel_cubic.energy_density(mp, eps0) - mel_cubic.energy_density(mm, eps0)) / (2.0 * h)
+        assert math.isclose(fd, analytic_dm[k], rel_tol=1.0e-7, abs_tol=1.0e-6)
+
+    analytic_deps = (
+        b1 * (m0[0] * m0[0] - 1.0 / 3.0),
+        b1 * (m0[1] * m0[1] - 1.0 / 3.0),
+        b1 * (m0[2] * m0[2] - 1.0 / 3.0),
+        b2 * m0[1] * m0[2],
+        b2 * m0[0] * m0[2],
+        b2 * m0[0] * m0[1],
+    )
+    for k in range(6):
+        ep = list(eps0)
+        em = list(eps0)
+        ep[k] += h
+        em[k] -= h
+        fd = (mel_cubic.energy_density(m0, ep) - mel_cubic.energy_density(m0, em)) / (2.0 * h)
+        assert math.isclose(fd, analytic_deps[k], rel_tol=1.0e-7, abs_tol=1.0e-6)
+
+    # Isotropic: pure hydrostatic strain ALSO gives exact 0.0
+    iso_el = fm.Elasticity(symmetry="isotropic", rho=8000.0, E=200e9, nu=0.3)
+    mel_iso = fm.MagnetoelasticCoupling(kind="isotropic", lambda_s=20e-6)
+    for m in ((1.0, 0.0, 0.0), (0.6, -0.8, 0.0)):
+        assert abs(
+            mel_iso.energy_density(m, [2.0e-3, 2.0e-3, 2.0e-3, 0.0, 0.0, 0.0], elasticity=iso_el)
+        ) <= 1.0e-12
+
+
+def test_elastic_absorbing_boundary_separates_target_reflection_from_max_damping_roundtrip(
+    tmp_path: Path,
+) -> None:
+    el = fm.Elasticity(symmetry="cubic", rho=5170.0, C11=269e9, C12=107.7e9, C44=76.4e9)
+    # Specifying both max_damping and target_reflection must fail closed
+    with pytest.raises(ValueError, match="not both"):
+        el.absorbing_boundary(total_width=100e-9, ramp_width=80e-9, max_damping=1.0e9, target_reflection=1e-4)
+
+    layer = el.absorbing_boundary(
+        total_width=100e-9,
+        ramp_width=80e-9,
+        target_reflection=1.0e-4,
+        faces=("x+", "x-"),
+    )
+    assert layer.max_damping == 0.0
+    assert layer.target_reflection == 1.0e-4
+    ir = layer.to_ir()
+    assert ir["max_damping"] == 0.0
+    assert ir["target_reflection"] == 1.0e-4
+    rebuilt = fm.SpatialAbsorbingLayer.from_ir(ir)
+    assert rebuilt == layer
+
+    # Round-trip through SceneDocument -> script_builder -> load_problem_from_script
+    src = """import fullmag as fm
+
+study = fm.study("abl_refl_roundtrip")
+study.engine("fdm")
+study.mode("strict")
+film = study.geometry(fm.Box(200e-9, 100e-9, 20e-9), name="YIG", object_id="yig-id")
+film.Ms = 140e3
+film.Aex = 3.7e-12
+film.alpha = 1e-4
+film.m = fm.texture.uniform(1.0, 0.0, 0.0)
+film.elasticity = fm.Elasticity(symmetry="cubic", rho=5170.0, C11=269e9, C12=107.7e9, C44=76.4e9)
+film.elasticity.absorbing_boundary(
+    total_width=40e-9,
+    ramp_width=30e-9,
+    target_reflection=1.0e-4,
+    faces=("x+", "x-"),
+)
+film.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5)
+study.stages.add_run(1e-12, stage_id="dyn", mechanics="elastodynamics")
+"""
+    p1 = tmp_path / "abl_refl.py"
+    p1.write_text(src, encoding="utf-8")
+    loaded_1 = load_problem_from_script(p1, lightweight_assets=True)
+    ir_1 = _norm_ir_for_roundtrip(loaded_1.stages[0].problem.to_ir(include_geometry_assets=False))
+    abl_ir = ir_1["elasticity_modules"][0]["absorbing_boundary"]
+    assert abl_ir["max_damping"] == 0.0
+    assert abl_ir["target_reflection"] == 1.0e-4
+
+    scene = json.loads(json.dumps(build_scene_document_from_builder(export_builder_draft(loaded_1))))
+    rendered = render_scene_document_as_script(scene)
+    p2 = tmp_path / "abl_refl_rt.py"
+    p2.write_text(rendered, encoding="utf-8")
+    loaded_2 = load_problem_from_script(p2, lightweight_assets=True)
+    ir_2 = _norm_ir_for_roundtrip(loaded_2.stages[0].problem.to_ir(include_geometry_assets=False))
+    assert ir_2 == ir_1

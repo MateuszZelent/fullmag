@@ -17318,6 +17318,8 @@ export interface components {
             ramp_width_m: number;
             region_id?: string | null;
             /** Format: double */
+            target_reflection?: number | null;
+            /** Format: double */
             total_width_m: number;
         };
         SpinAuthoringDeleteRequest: {

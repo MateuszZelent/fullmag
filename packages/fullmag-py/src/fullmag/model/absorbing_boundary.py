@@ -322,7 +322,8 @@ class SpatialAbsorbingLayer(_DampingRamp):
     geometry: AbsorbingGeometry
     total_width_m: float
     ramp_width_m: float
-    max_damping: float
+    max_damping: float = 0.0
+    target_reflection: float | None = None
     region_id: str | None = None
     enabled: bool = True
     profile: str = "smootherstep"
@@ -341,6 +342,15 @@ class SpatialAbsorbingLayer(_DampingRamp):
             raise TypeError("geometry must be an AbsorbingGeometry")
         for key in ("total_width_m", "ramp_width_m", "max_damping"):
             _finite_real(getattr(self, key), key)
+        if self.target_reflection is not None:
+            refl = _finite_real(self.target_reflection, "target_reflection")
+            if refl <= 0.0 or refl >= 1.0:
+                raise ValueError("target_reflection must be strictly in (0, 1)")
+            if self.max_damping > 0.0:
+                raise ValueError(
+                    "SpatialAbsorbingLayer cannot specify both target_reflection and positive max_damping"
+                )
+            object.__setattr__(self, "target_reflection", refl)
         self._validate_ramp()
         shape = self.geometry.to_ir()
         if shape.get("direction") == "outward" and self.total_width_m > shape["radius_m"]:
@@ -358,6 +368,8 @@ class SpatialAbsorbingLayer(_DampingRamp):
             "frame": self.frame, "total_width_m": self.total_width_m, "ramp_width_m": self.ramp_width_m,
             "max_damping": self.max_damping, "profile": self.profile, "geometry": self.geometry.to_ir(),
         }
+        if self.target_reflection is not None:
+            wire["target_reflection"] = self.target_reflection
         if self.expression is not None:
             wire["expression"] = self.expression
         if self.region_id is not None:

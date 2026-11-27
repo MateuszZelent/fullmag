@@ -5274,6 +5274,19 @@ pub(crate) fn plan_fem(
             if delta_kc1 != 0.0 {
                 material.cubic_anisotropy_kc1 =
                     Some(material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+                if let Some(axes) = first_magnet
+                    .object_id
+                    .as_deref()
+                    .and_then(|oid| lowered.cubic_axes_by_object.get(oid).copied())
+                    .or_else(|| lowered.cubic_axes_by_object.get(first_magnet.name.as_str()).copied())
+                {
+                    if material.cubic_anisotropy_axis1.is_none() {
+                        material.cubic_anisotropy_axis1 = Some(axes[0]);
+                    }
+                    if material.cubic_anisotropy_axis2.is_none() {
+                        material.cubic_anisotropy_axis2 = Some(axes[1]);
+                    }
+                }
             }
         }
         for rm in &mut region_materials {
@@ -5281,6 +5294,14 @@ pub(crate) fn plan_fem(
                 if delta_kc1 != 0.0 {
                     rm.material.cubic_anisotropy_kc1 =
                         Some(rm.material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+                    if let Some(&axes) = lowered.cubic_axes_by_object.get(rm.object_id.as_str()) {
+                        if rm.material.cubic_anisotropy_axis1.is_none() {
+                            rm.material.cubic_anisotropy_axis1 = Some(axes[0]);
+                        }
+                        if rm.material.cubic_anisotropy_axis2.is_none() {
+                            rm.material.cubic_anisotropy_axis2 = Some(axes[1]);
+                        }
+                    }
                 }
             }
         }
@@ -6919,6 +6940,19 @@ fn plan_fem_eigen_with_mechanics_proxy(
             if delta_kc1 != 0.0 {
                 material.cubic_anisotropy_kc1 =
                     Some(material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+                if let Some(axes) = first_magnet
+                    .object_id
+                    .as_deref()
+                    .and_then(|oid| lowered.cubic_axes_by_object.get(oid).copied())
+                    .or_else(|| lowered.cubic_axes_by_object.get(first_magnet.name.as_str()).copied())
+                {
+                    if material.cubic_anisotropy_axis1.is_none() {
+                        material.cubic_anisotropy_axis1 = Some(axes[0]);
+                    }
+                    if material.cubic_anisotropy_axis2.is_none() {
+                        material.cubic_anisotropy_axis2 = Some(axes[1]);
+                    }
+                }
             }
         }
         lowered.mechanics
@@ -7272,6 +7306,19 @@ pub(crate) fn plan_fem_frequency_response(
             if delta_kc1 != 0.0 {
                 eigen.material.cubic_anisotropy_kc1 =
                     Some(eigen.material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+                if let Some(axes) = first_magnet
+                    .object_id
+                    .as_deref()
+                    .and_then(|oid| lowered.cubic_axes_by_object.get(oid).copied())
+                    .or_else(|| lowered.cubic_axes_by_object.get(first_magnet.name.as_str()).copied())
+                {
+                    if eigen.material.cubic_anisotropy_axis1.is_none() {
+                        eigen.material.cubic_anisotropy_axis1 = Some(axes[0]);
+                    }
+                    if eigen.material.cubic_anisotropy_axis2.is_none() {
+                        eigen.material.cubic_anisotropy_axis2 = Some(axes[1]);
+                    }
+                }
             }
         }
         lowered.mechanics

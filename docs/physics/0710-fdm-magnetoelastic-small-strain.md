@@ -54,8 +54,16 @@ $\varepsilon_{ab} = \frac{1}{2}(D_b^- u_a + D_a^- u_b)$ and
 $\omega_{ab} = \frac{1}{2}(D_b^- u_a - D_a^- u_b)$.
 3D Virieux strictly requires $N_\alpha^{\text{mech}} \ge 2$ on every non-periodic axis (eliminating
 $N_x N_y + 3$ monolayer zero modes); monolayers with $N_z^{\text{mech}} = 1$ switch automatically to
-the dedicated **`PLANE_STRESS_2D`** reduced membrane model eliminating
-$\varepsilon_{zz}^* = -(C_{13}\varepsilon_{xx} + C_{23}\varepsilon_{yy} + \sigma_{zz}^{\text{mel}})/C_{33}$.
+the dedicated **`PLANE_STRESS_2D`** reduced membrane model enforcing the 3-equation traction-free
+plane-stress closure $\sigma_{zz}^{\text{tot}} = \sigma_{yz}^{\text{tot}} = \sigma_{xz}^{\text{tot}} = 0$
+via exact static Schur condensation of the out-of-plane engineering strains
+$\mathbf{e}_b = (\varepsilon_{zz}, 2\varepsilon_{yz}, 2\varepsilon_{xz})^{\mathsf{T}}$ onto the
+in-plane strains $\mathbf{e}_a = (\varepsilon_{xx}, \varepsilon_{yy}, 2\varepsilon_{xy})^{\mathsf{T}}$:
+$\mathbf{e}_b = -\mathbf{C}_{bb}^{-1}(\mathbf{C}_{ba}\mathbf{e}_a + \mathbf{p}_b)$
+with $\mathbf{p}_b = (\sigma_{zz}^{\text{mel}}, \sigma_{yz}^{\text{mel}}, \sigma_{xz}^{\text{mel}})^{\mathsf{T}}$
+and condensed in-plane stiffness $\widetilde{\mathbf{C}}_{aa} = \mathbf{C}_{aa} - \mathbf{C}_{ab}\mathbf{C}_{bb}^{-1}\mathbf{C}_{ba}$
+(which reduces in orthotropic/cubic symmetry where $\mathbf{C}_{ab}^{\text{shear}} = \mathbf{0}$ to
+the scalar closure $\varepsilon_{zz}^* = -(C_{13}\varepsilon_{xx} + C_{23}\varepsilon_{yy} + \sigma_{zz}^{\text{mel}})/C_{33}$).
 
 Cell-center shear reconstruction $\overline{\varepsilon}_{ab,c} = (\mathcal{I}_{c \leftarrow e_{ab}} \varepsilon_{ab})_c$
 and $\overline{\omega}_{ab,c} = (\mathcal{I}_{c \leftarrow e_{ab}} \omega_{ab})_c$ averages the 4
@@ -342,9 +350,12 @@ for PR-4 implementation.
   adaptive $\alpha_{\text{KV},z,c}$ + `PC2` achieves $\max|\xi| = 1.000000 \le 1$ (versus $|\xi| = 1.761$
   for fixed $\alpha_{\text{KV},z}=2$), $\mathcal{O}(\Delta t^2)$ convergence in the resolved viscous
   regime, and stable $\mathcal{O}(\Delta t)$ stiff convergence.
-- **Discrete adjointness & `G1`–`G8`:** Complex-step adjoint error $\le 10^{-15}$, free-cube
-  excess strain energy $\frac{1}{2}\|\boldsymbol{\varepsilon}_h - \boldsymbol{\varepsilon}^{\text{mag}}\|_{\mathbf{C}_h}^2 / E_{\text{scale}}^{\text{mel}} \sim 10^{-28}$,
-  and full `G1`–`G8` compliance.
+- **Discrete adjointness & `G1`–`G8` qualification targets (planned, Tasks 7–16):**
+  Target runtime qualification gates require complex-step discrete adjoint error $\le 10^{-15}$,
+  free-cube excess strain energy
+  $\frac{1}{2}\|\boldsymbol{\varepsilon}_h - \boldsymbol{\varepsilon}^{\text{mag}}\|_{\mathbf{C}_h}^2 / E_{\text{scale}}^{\text{mel}} \sim 10^{-28}$,
+  and full `G1`–`G8` compliance once the bidirectional FDM CPU/GPU kernels are implemented
+  (pending runtime qualification at the current planner-only baseline).
 
 ---
 

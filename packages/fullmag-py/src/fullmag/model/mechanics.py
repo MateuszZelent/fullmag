@@ -105,13 +105,66 @@ def _validate_voigt6x6_spd(matrix: Sequence[Sequence[float]], context: str) -> N
                 lower[i][j] = total / lower[j][j]
 
 
-def _validate_voigt21_psd_diagonal(entries: Sequence[float], field_name: str) -> tuple[float, ...]:
+def _sym_min_eigenvalue_6x6(matrix: Sequence[Sequence[float]]) -> float:
+    """Compute the exact minimum eigenvalue of a symmetric 6x6 matrix via cyclic Jacobi."""
+    a = [[float(matrix[i][j]) for j in range(6)] for i in range(6)]
+    frob = math.sqrt(sum(a[i][j] * a[i][j] for i in range(6) for j in range(6)))
+    if frob == 0.0:
+        return 0.0
+    eps = 1.0e-15 * frob
+    for _ in range(100):
+        max_off = 0.0
+        for p in range(6):
+            for q in range(p + 1, 6):
+                apq = a[p][q]
+                abs_apq = abs(apq)
+                if abs_apq > max_off:
+                    max_off = abs_apq
+                if abs_apq <= eps:
+                    continue
+                tau = (a[q][q] - a[p][p]) / (2.0 * apq)
+                if tau >= 0.0:
+                    t = 1.0 / (tau + math.hypot(1.0, tau))
+                else:
+                    t = -1.0 / (-tau + math.hypot(1.0, tau))
+                c = 1.0 / math.hypot(1.0, t)
+                s = t * c
+                a[p][p] -= t * apq
+                a[q][q] += t * apq
+                a[p][q] = 0.0
+                a[q][p] = 0.0
+                for k in range(6):
+                    if k == p or k == q:
+                        continue
+                    akp = a[k][p]
+                    akq = a[k][q]
+                    vkp = c * akp - s * akq
+                    vkq = s * akp + c * akq
+                    a[k][p] = vkp
+                    a[p][k] = vkp
+                    a[k][q] = vkq
+                    a[q][k] = vkq
+        if max_off <= eps:
+            break
+    return min(a[i][i] for i in range(6))
+
+
+def _validate_voigt21_psd(entries: Sequence[float], field_name: str) -> tuple[float, ...]:
     if isinstance(entries, (str, bytes)) or len(entries) != 21:
         raise ValueError(f"{field_name} must contain exactly 21 upper-triangular Voigt entries")
     resolved = tuple(_require_finite_scalar(v, f"{field_name}[{idx}]") for idx, v in enumerate(entries))
     for diag_idx in VOIGT21_DIAGONAL_INDICES:
         if resolved[diag_idx] < 0.0:
             raise ValueError(f"{field_name} diagonal entry at index {diag_idx} must be >= 0")
+    mat = _matrix6_from_upper21(resolved, field_name)
+    frob = math.sqrt(sum(mat[i][j] * mat[i][j] for i in range(6) for j in range(6)))
+    min_eig = _sym_min_eigenvalue_6x6(mat)
+    tol = 1.0e-12 * max(frob, 1.0)
+    if min_eig < -tol:
+        raise ValueError(
+            f"{field_name}: 6x6 Voigt viscosity tensor is not positive semi-definite "
+            f"(lambda_min={min_eig:.6e} < -{tol:.3e})"
+        )
     return resolved
 
 
@@ -372,7 +425,7 @@ class KelvinVoigtDamping:
                 "KelvinVoigtDamping requires viscosity_voigt_pa_s or KelvinVoigtDamping.from_fQ(...)"
             )
         if has_voigt:
-            resolved = _validate_voigt21_psd_diagonal(
+            resolved = _validate_voigt21_psd(
                 viscosity_voigt_pa_s,  # type: ignore[arg-type]
                 "viscosity_voigt_pa_s",
             )
@@ -487,7 +540,7 @@ class CombinedMechanicalDamping:
         object.__setattr__(
             self,
             "viscosity_voigt_pa_s",
-            _validate_voigt21_psd_diagonal(viscosity_voigt_pa_s, "viscosity_voigt_pa_s"),
+            _validate_voigt21_psd(viscosity_voigt_pa_s, "viscosity_voigt_pa_s"),
         )
 
     def to_ir(self, stiffness_voigt_6x6: Sequence[Sequence[float]] | None = None) -> dict[str, object]:
@@ -889,14 +942,22 @@ class Elasticity:
             return layer
         if total_width is None or ramp_width is None:
             raise TypeError("absorbing_boundary requires total_width and ramp_width")
-        resolved_damping = max_damping
-        if resolved_damping is None:
-            if target_reflection is None:
-                raise TypeError("absorbing_boundary requires max_damping or target_reflection")
+        if max_damping is not None and target_reflection is not None:
+            raise ValueError(
+                "absorbing_boundary accepts either max_damping [s^-1] or target_reflection in (0, 1), not both"
+            )
+        resolved_damping: float
+        resolved_reflection: float | None = None
+        if max_damping is not None:
+            resolved_damping = _require_non_negative_scalar(max_damping, "max_damping")
+        elif target_reflection is not None:
             refl = _require_positive_scalar(target_reflection, "target_reflection")
             if refl >= 1.0:
                 raise ValueError("target_reflection must be strictly in (0, 1)")
-            resolved_damping = -math.log(refl)
+            resolved_damping = 0.0
+            resolved_reflection = refl
+        else:
+            raise TypeError("absorbing_boundary requires max_damping or target_reflection")
         resolved = SpatialAbsorbingLayer(
             layer_id=layer_id or "elastic_abl",
             name=name or "elastic_abl",
@@ -904,6 +965,7 @@ class Elasticity:
             total_width_m=float(total_width),
             ramp_width_m=float(ramp_width),
             max_damping=float(resolved_damping),
+            target_reflection=resolved_reflection,
             profile=profile,
             frame=frame,
             expression=expression,
@@ -1253,15 +1315,21 @@ class MagnetoelasticCoupling:
             b1 = float(law["b1"])  # type: ignore[arg-type]
             b2 = float(law["b2"])  # type: ignore[arg-type]
             return (
-                b1 * (e11 * m1 * m1 + e22 * m2 * m2 + e33 * m3 * m3)
+                b1 * (e11 * m1 * m1 + e22 * m2 * m2 + e33 * m3 * m3 - (e11 + e22 + e33) / 3.0)
                 + b2 * (g12 * m1 * m2 + g23 * m2 * m3 + g13 * m1 * m3)
             )
-        # Isotropic: B1 = B2 = -3 * lambda_s * mu
+        # Isotropic: B1 = B2 = -3 * lambda_s * mu (canonical traceless v2 form)
         if elasticity is None or elasticity.mu_pa is None:
             raise ValueError("isotropic magnetoelastic energy_density requires isotropic elasticity (mu)")
         b_iso = -3.0 * float(law["lambda_s"]) * float(elasticity.mu_pa)  # type: ignore[arg-type]
         return b_iso * (
-            e11 * m1 * m1 + e22 * m2 * m2 + e33 * m3 * m3 + g12 * m1 * m2 + g23 * m2 * m3 + g13 * m1 * m3
+            e11 * m1 * m1
+            + e22 * m2 * m2
+            + e33 * m3 * m3
+            - (e11 + e22 + e33) / 3.0
+            + g12 * m1 * m2
+            + g23 * m2 * m3
+            + g13 * m1 * m3
         )
 
     def to_module_ir(

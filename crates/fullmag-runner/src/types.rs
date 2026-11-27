@@ -1942,6 +1942,7 @@ impl StepStats {
             e_ani: self.e_ani,
             e_dmi: self.e_dmi,
             e_rotated_dmi: self.e_rotated_dmi,
+            e_mel: 0.0,
             e_el: 0.0,
             e_kin_el: 0.0,
             e_total: self.e_total,

@@ -4411,85 +4411,129 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
         }
     }
 
-    let mut known_v03_owners: BTreeSet<&str> = geometry_names.clone();
-    let mut ferromagnet_v03_owners: BTreeSet<&str> = BTreeSet::new();
-    let region_geometry_map: BTreeMap<&str, &str> = problem
-        .regions
+    let alias_table = crate::physics_object::build_v03_owner_alias_table(problem, errors);
+    let known_v03_owners: BTreeSet<&str> = alias_table
+        .canonical_object_ids
         .iter()
-        .map(|region| (region.name.as_str(), region.geometry.as_str()))
+        .map(String::as_str)
         .collect();
-    for region in &problem.regions {
-        known_v03_owners.insert(region.name.as_str());
-    }
-    for object in &problem.physics_objects {
-        if !geometry_names.contains(object.geometry_id.as_str()) {
-            errors.push(format!(
-                "physics_objects entry '{}' references unknown geometry '{}'",
-                object.object_id, object.geometry_id
-            ));
-        }
-        known_v03_owners.insert(object.object_id.as_str());
-        known_v03_owners.insert(object.name.as_str());
-        if matches!(object.object_type, crate::PhysicsObjectTypeIR::Ferromagnet) {
-            ferromagnet_v03_owners.insert(object.object_id.as_str());
-            ferromagnet_v03_owners.insert(object.name.as_str());
-            ferromagnet_v03_owners.insert(object.geometry_id.as_str());
-        }
-    }
-    let mut graph_owner_strings: Vec<(String, bool)> = Vec::new();
-    if let Some(objects) = problem
-        .physics_graph
-        .as_ref()
-        .and_then(|graph| graph.get("objects"))
-        .and_then(|value| value.as_array())
-    {
-        for object in objects {
-            let Some(obj) = object.as_object() else {
-                continue;
-            };
-            let is_fm = obj
-                .get("type")
-                .and_then(|value| value.as_str())
-                .is_some_and(|kind| kind == "ferromagnet");
-            if let Some(id) = obj.get("object_id").and_then(|value| value.as_str()) {
-                if !id.trim().is_empty() {
-                    graph_owner_strings.push((id.to_string(), is_fm));
+    let ferromagnet_v03_owners: BTreeSet<&str> = alias_table
+        .ferromagnet_object_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let canonical_elasticity: Vec<crate::ObjectElasticityModuleIR> = problem
+        .elasticity_modules
+        .iter()
+        .enumerate()
+        .map(|(index, module)| {
+            let mut cloned = module.clone();
+            match alias_table.resolve(&module.object_id, &format!("elasticity_modules[{index}].object_id")) {
+                Ok(canonical) => cloned.object_id = canonical.to_string(),
+                Err(err) if err.contains("ambiguous legacy object alias") => {
+                    errors.push(err);
+                    cloned.object_id = String::new();
+                }
+                Err(_) => {}
+            }
+            cloned
+        })
+        .collect();
+    let canonical_magnetoelastic: Vec<crate::ObjectMagnetoelasticModuleIR> = problem
+        .magnetoelastic_modules
+        .iter()
+        .enumerate()
+        .map(|(index, module)| {
+            let mut cloned = module.clone();
+            match alias_table.resolve(&module.object_id, &format!("magnetoelastic_modules[{index}].object_id")) {
+                Ok(canonical) => cloned.object_id = canonical.to_string(),
+                Err(err) if err.contains("ambiguous legacy object alias") => {
+                    errors.push(err);
+                    cloned.object_id = String::new();
+                }
+                Err(_) => {}
+            }
+            cloned
+        })
+        .collect();
+    let canonical_drives: Vec<crate::AcousticDriveIR> = problem
+        .acoustic_drives
+        .iter()
+        .enumerate()
+        .map(|(index, drive)| {
+            let mut cloned = drive.clone();
+            let raw_owner = drive.object_id().to_string();
+            match alias_table.resolve(&raw_owner, &format!("acoustic_drives[{index}].object_id")) {
+                Ok(canonical) => match &mut cloned {
+                    crate::AcousticDriveIR::IdtSurfaceTraction { object_id, .. }
+                    | crate::AcousticDriveIR::PicosecondLaserStrain { object_id, .. }
+                    | crate::AcousticDriveIR::HarmonicSurfaceTraction { object_id, .. } => {
+                        *object_id = canonical.to_string();
+                    }
+                },
+                Err(err) if err.contains("ambiguous legacy object alias") => {
+                    errors.push(err);
+                    match &mut cloned {
+                        crate::AcousticDriveIR::IdtSurfaceTraction { object_id, .. }
+                        | crate::AcousticDriveIR::PicosecondLaserStrain { object_id, .. }
+                        | crate::AcousticDriveIR::HarmonicSurfaceTraction { object_id, .. } => {
+                            object_id.clear();
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+            cloned
+        })
+        .collect();
+    for (index, bc) in problem.mechanical_bcs.iter().enumerate() {
+        let mut check_surface = |surface: &str, pointer: String| {
+            if let Some((owner_prefix, face_suffix)) = surface.split_once(':') {
+                if !owner_prefix.trim().is_empty() && !face_suffix.trim().is_empty() {
+                    if let Err(err) = alias_table.resolve(owner_prefix, &pointer) {
+                        errors.push(err);
+                    }
                 }
             }
-            if let Some(name) = obj.get("name").and_then(|value| value.as_str()) {
-                if !name.trim().is_empty() {
-                    graph_owner_strings.push((name.to_string(), is_fm));
+        };
+        match bc {
+            crate::MechanicalBoundaryConditionIR::TractionFree { surface }
+            | crate::MechanicalBoundaryConditionIR::Clamped { surface }
+            | crate::MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, .. }
+            | crate::MechanicalBoundaryConditionIR::PrescribedTraction { surface, .. }
+            | crate::MechanicalBoundaryConditionIR::RollerSymmetry { surface }
+            | crate::MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+                check_surface(surface, format!("mechanical_bcs[{index}].surface"));
+            }
+            crate::MechanicalBoundaryConditionIR::AdeCfsPml { faces, .. } => {
+                for (fidx, face) in faces.iter().enumerate() {
+                    check_surface(face, format!("mechanical_bcs[{index}].faces[{fidx}]"));
                 }
             }
+            crate::MechanicalBoundaryConditionIR::Periodic { .. } => {}
         }
     }
-    for (owner, is_fm) in &graph_owner_strings {
-        known_v03_owners.insert(owner.as_str());
-        if *is_fm {
-            ferromagnet_v03_owners.insert(owner.as_str());
-        }
-    }
-    for magnet in &problem.magnets {
-        known_v03_owners.insert(magnet.name.as_str());
-        ferromagnet_v03_owners.insert(magnet.name.as_str());
-        ferromagnet_v03_owners.insert(magnet.region.as_str());
-        if let Some(object_id) = magnet.object_id.as_deref() {
-            known_v03_owners.insert(object_id);
-            ferromagnet_v03_owners.insert(object_id);
-        }
-        if let Some(&geom) = region_geometry_map.get(magnet.region.as_str()) {
-            ferromagnet_v03_owners.insert(geom);
-        }
-    }
-    let v03_object_region_ids: BTreeSet<(&str, &str)> = problem
+
+    let v03_object_region_owned: Vec<(String, &str)> = problem
         .object_regions
         .iter()
-        .map(|region| (region.owner_object.as_str(), region.region_id.as_str()))
+        .map(|region| {
+            let canonical = alias_table
+                .resolve(&region.owner_object, "object_regions.owner_object")
+                .map(str::to_string)
+                .unwrap_or_else(|_| region.owner_object.clone());
+            (canonical, region.region_id.as_str())
+        })
+        .collect();
+    let v03_object_region_ids: BTreeSet<(&str, &str)> = v03_object_region_owned
+        .iter()
+        .map(|(owner, region_id)| (owner.as_str(), *region_id))
         .collect();
     validate_v2_mechanics_components(
-        &problem.elasticity_modules,
-        &problem.magnetoelastic_modules,
-        &problem.acoustic_drives,
+        &canonical_elasticity,
+        &canonical_magnetoelastic,
+        &canonical_drives,
         &problem.mechanical_bcs,
         problem.equilibrium_mechanical_state.as_ref(),
         &known_v03_owners,
@@ -4746,6 +4790,103 @@ fn validate_crystal_rotation_so3(
     }
 }
 
+fn sym_min_eigenvalue_6x6(mut a: [[f64; 6]; 6]) -> (f64, f64) {
+    let mut frob_sq = 0.0_f64;
+    for row in &a {
+        for &v in row {
+            frob_sq += v * v;
+        }
+    }
+    let frob = frob_sq.sqrt();
+    if frob == 0.0 {
+        return (0.0, 0.0);
+    }
+    let eps = 1e-15 * frob;
+    for _ in 0..100 {
+        let mut max_off = 0.0_f64;
+        for p in 0..6 {
+            for q in (p + 1)..6 {
+                let apq = a[p][q];
+                let abs_apq = apq.abs();
+                if abs_apq > max_off {
+                    max_off = abs_apq;
+                }
+                if abs_apq <= eps {
+                    continue;
+                }
+                let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                a[p][p] -= t * apq;
+                a[q][q] += t * apq;
+                a[p][q] = 0.0;
+                a[q][p] = 0.0;
+                for k in 0..6 {
+                    if k == p || k == q {
+                        continue;
+                    }
+                    let akp = a[k][p];
+                    let akq = a[k][q];
+                    let vkp = c * akp - s * akq;
+                    let vkq = s * akp + c * akq;
+                    a[k][p] = vkp;
+                    a[p][k] = vkp;
+                    a[k][q] = vkq;
+                    a[q][k] = vkq;
+                }
+            }
+        }
+        if max_off <= eps {
+            break;
+        }
+    }
+    let mut min_eig = a[0][0];
+    for i in 1..6 {
+        if a[i][i] < min_eig {
+            min_eig = a[i][i];
+        }
+    }
+    (min_eig, frob)
+}
+
+fn validate_voigt21_psd(label: &str, viscosity_voigt_pa_s: &[f64; 21], errors: &mut Vec<String>) {
+    if viscosity_voigt_pa_s.iter().any(|v| !v.is_finite()) {
+        errors.push(format!("{label}.viscosity_voigt_pa_s must be finite"));
+        return;
+    }
+    if VOIGT21_DIAGONAL_INDICES
+        .iter()
+        .any(|&idx| viscosity_voigt_pa_s[idx] < 0.0)
+    {
+        errors.push(format!(
+            "{label}.viscosity_voigt_pa_s diagonal entries must be >= 0"
+        ));
+        return;
+    }
+    let mut mat = [[0.0_f64; 6]; 6];
+    let mut idx = 0usize;
+    for r in 0..6 {
+        for c in r..6 {
+            let v = viscosity_voigt_pa_s[idx];
+            mat[r][c] = v;
+            mat[c][r] = v;
+            idx += 1;
+        }
+    }
+    let (min_eig, frob) = sym_min_eigenvalue_6x6(mat);
+    let tol = 1e-12 * frob.max(1.0);
+    if !min_eig.is_finite() || min_eig < -tol {
+        errors.push(format!(
+            "{label}.viscosity_voigt_pa_s 6x6 Voigt viscosity tensor must be positive semi-definite (lambda_min={min_eig:.6e} < -{tol:.3e})"
+        ));
+    }
+}
+
 fn validate_mechanical_damping(
     label: &str,
     damping: &crate::MechanicalDampingIR,
@@ -4761,16 +4902,7 @@ fn validate_mechanical_damping(
         crate::MechanicalDampingIR::KelvinVoigt {
             viscosity_voigt_pa_s,
         } => {
-            if viscosity_voigt_pa_s.iter().any(|v| !v.is_finite()) {
-                errors.push(format!("{label}.viscosity_voigt_pa_s must be finite"));
-            } else if VOIGT21_DIAGONAL_INDICES
-                .iter()
-                .any(|&idx| viscosity_voigt_pa_s[idx] < 0.0)
-            {
-                errors.push(format!(
-                    "{label}.viscosity_voigt_pa_s diagonal entries must be >= 0"
-                ));
-            }
+            validate_voigt21_psd(label, viscosity_voigt_pa_s, errors);
         }
         crate::MechanicalDampingIR::Rayleigh {
             alpha_r_per_s,
@@ -4793,16 +4925,7 @@ fn validate_mechanical_damping(
             if !eta_m_per_s.is_finite() || *eta_m_per_s < 0.0 {
                 errors.push(format!("{label}.eta_m_per_s must be finite and >= 0"));
             }
-            if viscosity_voigt_pa_s.iter().any(|v| !v.is_finite()) {
-                errors.push(format!("{label}.viscosity_voigt_pa_s must be finite"));
-            } else if VOIGT21_DIAGONAL_INDICES
-                .iter()
-                .any(|&idx| viscosity_voigt_pa_s[idx] < 0.0)
-            {
-                errors.push(format!(
-                    "{label}.viscosity_voigt_pa_s diagonal entries must be >= 0"
-                ));
-            }
+            validate_voigt21_psd(label, viscosity_voigt_pa_s, errors);
         }
     }
 }

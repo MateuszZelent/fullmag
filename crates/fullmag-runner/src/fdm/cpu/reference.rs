@@ -1627,6 +1627,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
     coupled_checkpoint: Option<serde_json::Value>,
     mut terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fdm_plan_mechanics_execution_support(plan)?;
     if terminal.is_some() && coupled_checkpoint.is_some() {
         return Err(RunError { message: "terminal publication context cannot authorize checkpoint resume".into() });
     }

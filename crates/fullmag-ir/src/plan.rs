@@ -1245,6 +1245,22 @@ pub struct ResolvedAcousticDrivePlanIR {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InterfaceCellThetaPlanIR {
+    pub cell_index: u64,
+    pub material_id: u16,
+    pub theta: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedAbsorbingLayerPlanIR {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    pub layer: crate::SpatialAbsorbingLayerIR,
+    /// Resolved peak mass-proportional damping rate `Delta eta_M^max` [s^-1].
+    pub resolved_max_damping_per_s: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FdmElastodynamicsPlanIR {
     pub mode: FdmMechanicalModeIR,
     pub layout: FdmMechanicalLayoutIR,
@@ -1260,6 +1276,10 @@ pub struct FdmElastodynamicsPlanIR {
     /// Whether `mech_grid` contains any air/void cells (`material_id == 0`).
     pub has_air_voids: bool,
     pub materials_voigt_lab: Vec<ResolvedElasticMaterialPlanIR>,
+    /// Sparse per-cell localized interface stabilizers `theta_cell < 1.0` computed from exact
+    /// 4-cell Virieux shear-edge harmonic averages; cells not listed retain exact `theta_cell = 1.0`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_cell_thetas: Vec<InterfaceCellThetaPlanIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub boundary_conditions: Vec<ResolvedFdmMechanicalBcPlanIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1288,7 +1308,7 @@ pub struct FdmElastodynamicsPlanIR {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mechanical_dt: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub absorbing_layers: Vec<crate::SpatialAbsorbingLayerIR>,
+    pub absorbing_layers: Vec<ResolvedAbsorbingLayerPlanIR>,
 }
 
 /// Coupled magnon-phonon eigenmodes plan for the FDM lane (execution pending Task 14).
@@ -2096,7 +2116,7 @@ pub struct FemMechanicalPlanIR {
     #[serde(default)]
     pub thermal_rng_seed: u64,
     #[serde(default, alias = "absorbing_layers")]
-    pub absorbing_boundaries: Vec<crate::SpatialAbsorbingLayerIR>,
+    pub absorbing_boundaries: Vec<ResolvedAbsorbingLayerPlanIR>,
 }
 
 fn default_de_bv_dispersion_max_relative_error() -> f64 {

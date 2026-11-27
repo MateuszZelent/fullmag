@@ -1937,6 +1937,7 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
     planned_execution: Option<PlannedFemEigenExecution<'_>>,
     potential_publication: Option<&EigenPathPotentialPublication>,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fem_eigen_mechanics_execution_support(plan)?;
     let damping_factor = damping_imaginary_factor(plan.material.damping, plan.damping_policy)?;
     validate_modal_solver_policy_admission(plan, try_gpu, use_native_modal_production)?;
     crate::eigen::output_selection::validate_eigen_spectrum_quantities(outputs).map_err(

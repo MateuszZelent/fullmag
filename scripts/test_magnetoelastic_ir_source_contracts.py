@@ -360,6 +360,33 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
         self.assertNotIn("[-mx_g[0]", torque_fn)
         self.assertIn("cross3(m, g)", torque_fn)
 
+    def test_k_fix_round2_external_audit_contracts(self) -> None:
+        # P2.3: GlobalQuantityRow::scalar_value must wire e_mel / E_mel
+        step_data = read_text("crates/fullmag-quantities/src/step_data.rs")
+        self.assertIn('alias = "E_mel"', step_data)
+        self.assertIn('pub e_mel: f64', step_data)
+        self.assertIn('"e_mel" | "E_mel" => Some(self.e_mel)', step_data)
+
+        # P0.1 & P0.2: Defense-in-depth runtime execution guards across runner & API worker
+        runner_lib = read_text("crates/fullmag-runner/src/lib.rs")
+        self.assertIn("fdm_bidirectional_mechanics_pending_task7_task8_task9", runner_lib)
+        self.assertIn("fem_bidirectional_mechanics_pending_task10_task11", runner_lib)
+        self.assertIn("fem_coupled_spectral_pending_task13", runner_lib)
+        self.assertIn("pub fn validate_execution_plan_mechanics_support(", runner_lib)
+
+        for rel_path, expected_call in (
+            ("crates/fullmag-runner/src/dispatch.rs", "validate_execution_plan_mechanics_support("),
+            ("crates/fullmag-runner/src/fdm/cpu/reference.rs", "validate_fdm_plan_mechanics_execution_support("),
+            ("crates/fullmag-runner/src/fdm/cpu/multilayer_reference.rs", "validate_fdm_multilayer_plan_mechanics_execution_support("),
+            ("crates/fullmag-runner/src/fdm/gpu/cuda/native.rs", "validate_fdm_plan_mechanics_execution_support("),
+            ("crates/fullmag-runner/src/fdm/gpu/cuda/multilayer.rs", "validate_fdm_multilayer_plan_mechanics_execution_support("),
+            ("crates/fullmag-runner/src/native_fem.rs", "validate_fem_plan_mechanics_execution_support("),
+            ("crates/fullmag-runner/src/frequency_response.rs", "validate_fem_frequency_response_mechanics_execution_support("),
+            ("crates/fullmag-runner/src/fem/eigen_execution.rs", "validate_fem_eigen_mechanics_execution_support("),
+            ("crates/fullmag-api/src/accepted_study_worker.rs", "validate_execution_plan_mechanics_support("),
+        ):
+            self.assertIn(expected_call, read_text(rel_path), f"{rel_path} missing guard {expected_call}")
+
 
 if __name__ == "__main__":
     unittest.main()

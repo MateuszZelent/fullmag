@@ -46313,6 +46313,13 @@
               "null"
             ]
           },
+          "target_reflection": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "total_width_m": {
             "format": "double",
             "type": "number"

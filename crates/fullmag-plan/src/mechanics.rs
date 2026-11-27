@@ -13,17 +13,18 @@
 //! - Certified `EquilibriumMechanicalStateIR` gate & forced-GPU fail-closed guard.
 
 use fullmag_ir::{
-    AnisotropyReferenceIR, AxisBoundary, ElasticBodyIR, ElasticMaterialIR,
-    EnergyTermIR, EquilibriumMechanicalStateIR, FdmElastodynamicsPlanIR, FdmMechanicalLayoutIR,
-    FdmMechanicalModeIR, FdmMechanicalSolverKindIR, FemCellTypeIR, FemMagnetoelasticPlanIR,
-    FemMechanicalModeIR, FemMechanicalPlanIR, FemMechanicalSolverKindIR, FemMechanicalTimeSchemeIR,
-    FemMeshPartIR, FemObjectSegmentIR, GeometryEntryIR, GridDimensions, InitialMagnetizationIR,
-    MagnetIR, MagnetostrictionLawIR, MaterialIR, MechanicalBoundaryConditionIR,
-    MechanicalDampingIR, MechanicalLoadIR, MechanicsIR, MeshIR,
-    ObjectMagnetoelasticModuleIR, PhysicsObjectTypeIR, ProblemIR, ResolvedAcousticDrivePlanIR,
-    ResolvedElasticMaterialPlanIR, ResolvedFdmMechanicalBcPlanIR, StiffnessTensorIR, StudyIR,
+    AbsorbingBoundaryProfileIR, AnisotropyReferenceIR, AxisBoundary, ElasticBodyIR,
+    ElasticMaterialIR, EnergyTermIR, EquilibriumMechanicalStateIR, FdmElastodynamicsPlanIR,
+    FdmMechanicalLayoutIR, FdmMechanicalModeIR, FdmMechanicalSolverKindIR, FemCellTypeIR,
+    FemMagnetoelasticPlanIR, FemMechanicalModeIR, FemMechanicalPlanIR, FemMechanicalSolverKindIR,
+    FemMechanicalTimeSchemeIR, FemMeshPartIR, FemObjectSegmentIR, GeometryEntryIR, GridDimensions,
+    InitialMagnetizationIR, InterfaceCellThetaPlanIR, MagnetIR, MagnetostrictionLawIR, MaterialIR,
+    MechanicalBoundaryConditionIR, MechanicalDampingIR, MechanicalLoadIR, MechanicsIR, MeshIR,
+    ObjectMagnetoelasticModuleIR, PhysicsObjectTypeIR, ProblemIR, ResolvedAbsorbingLayerPlanIR,
+    ResolvedAcousticDrivePlanIR, ResolvedElasticMaterialPlanIR, ResolvedFdmMechanicalBcPlanIR,
+    StiffnessTensorIR, StudyIR,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::geometry::{extract_multilayer_geometry, ir_to_shape, shape_local_bounds};
 use crate::util::runtime_requests_cuda;
@@ -726,7 +727,8 @@ pub(crate) fn kelvin_mandel_norm(c: &Mat6) -> f64 {
     sym_eigenvalues_6x6(&c_km)[5].max(0.0)
 }
 
-/// Maximum of `lambda_max(Gamma(n_hat))` over `n_hat in S^2` (with local refinement).
+/// Maximum of `lambda_max(Gamma(n_hat))` over `n_hat in S^2` using dense hemispherical
+/// sampling plus multi-start local coordinate refinement across the top distinct peaks.
 pub(crate) fn spherical_max_christoffel(c: &Mat6) -> f64 {
     let scale = c
         .iter()
@@ -736,10 +738,10 @@ pub(crate) fn spherical_max_christoffel(c: &Mat6) -> f64 {
         return 0.0;
     }
 
+    let mut seeds: Vec<(f64, [f64; 3])> = Vec::with_capacity(8);
     let mut best_val = 0.0_f64;
-    let mut best_dir = [1.0, 0.0, 0.0];
 
-    let mut eval = |dir: [f64; 3]| {
+    let mut record = |dir: [f64; 3]| {
         let norm = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
         if norm <= 0.0 {
             return;
@@ -748,7 +750,21 @@ pub(crate) fn spherical_max_christoffel(c: &Mat6) -> f64 {
         let val = sym_eigenvalues_3x3(&christoffel_matrix(c, n))[2];
         if val > best_val {
             best_val = val;
-            best_dir = n;
+        }
+        if let Some(existing) = seeds.iter_mut().find(|(_, s)| dot3(*s, n).abs() > 0.94) {
+            if val > existing.0 {
+                *existing = (val, n);
+            }
+        } else if seeds.len() < 4 {
+            seeds.push((val, n));
+        } else if let Some((min_idx, &(min_val, _))) = seeds
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
+        {
+            if val > min_val {
+                seeds[min_idx] = (val, n);
+            }
         }
     };
 
@@ -769,62 +785,66 @@ pub(crate) fn spherical_max_christoffel(c: &Mat6) -> f64 {
         [1.0, 1.0, -1.0],
     ];
     for dir in high_sym {
-        eval(dir);
+        record(dir);
     }
 
     // Deterministic dense upper-hemisphere grid (Gamma(-n) == Gamma(n)).
-    let n_theta = 32usize;
-    let n_phi = 64usize;
+    let n_theta = 48usize;
+    let n_phi = 96usize;
     for it in 1..=n_theta {
         let theta = (it as f64 / n_theta as f64) * std::f64::consts::FRAC_PI_2;
         let sin_t = theta.sin();
         let cos_t = theta.cos();
         for ip in 0..n_phi {
             let phi = (ip as f64 / n_phi as f64) * std::f64::consts::TAU;
-            eval([sin_t * phi.cos(), sin_t * phi.sin(), cos_t]);
+            record([sin_t * phi.cos(), sin_t * phi.sin(), cos_t]);
         }
     }
 
-    // Coordinate pattern refinement on the unit sphere around `best_dir`.
-    let mut step = 0.08_f64;
-    for _ in 0..24 {
-        let base = best_dir;
-        let mut improved = false;
-        // Construct two tangent vectors orthogonal to `base`.
-        let helper = if base[2].abs() < 0.9 {
-            [0.0, 0.0, 1.0]
-        } else {
-            [1.0, 0.0, 0.0]
-        };
-        let t1 = normalize3(cross3(base, helper));
-        let t2 = normalize3(cross3(base, t1));
-        for &(du, dv) in &[
-            (step, 0.0),
-            (-step, 0.0),
-            (0.0, step),
-            (0.0, -step),
-            (step, step),
-            (step, -step),
-            (-step, step),
-            (-step, -step),
-        ] {
-            let cand = normalize3([
-                base[0] + du * t1[0] + dv * t2[0],
-                base[1] + du * t1[1] + dv * t2[1],
-                base[2] + du * t1[2] + dv * t2[2],
-            ]);
-            let val = sym_eigenvalues_3x3(&christoffel_matrix(c, cand))[2];
-            if val > best_val {
-                best_val = val;
-                best_dir = cand;
-                improved = true;
+    // Multi-start coordinate pattern refinement on S^2 around each top distinct peak.
+    for (mut val_seed, mut dir_seed) in seeds {
+        let mut step = 0.06_f64;
+        for _ in 0..32 {
+            let base = dir_seed;
+            let mut improved = false;
+            let helper = if base[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let t1 = normalize3(cross3(base, helper));
+            let t2 = normalize3(cross3(base, t1));
+            for &(du, dv) in &[
+                (step, 0.0),
+                (-step, 0.0),
+                (0.0, step),
+                (0.0, -step),
+                (step, step),
+                (step, -step),
+                (-step, step),
+                (-step, -step),
+            ] {
+                let cand = normalize3([
+                    base[0] + du * t1[0] + dv * t2[0],
+                    base[1] + du * t1[1] + dv * t2[1],
+                    base[2] + du * t1[2] + dv * t2[2],
+                ]);
+                let val = sym_eigenvalues_3x3(&christoffel_matrix(c, cand))[2];
+                if val > val_seed {
+                    val_seed = val;
+                    dir_seed = cand;
+                    improved = true;
+                }
+            }
+            if !improved {
+                step *= 0.5;
+                if step < 1e-12 {
+                    break;
+                }
             }
         }
-        if !improved {
-            step *= 0.5;
-            if step < 1e-10 {
-                break;
-            }
+        if val_seed > best_val {
+            best_val = val_seed;
         }
     }
     best_val.max(0.0)
@@ -1087,28 +1107,10 @@ fn has_shear_coupling_entries(c: &Mat6) -> bool {
     false
 }
 
-/// Conditional interface stabilizer `theta_c in (0, 1]` (03 §1.2, 06 §1.1).
-///
-/// Active ONLY when at least one adjacent shear modulus strictly reduces
-/// `C_{aa,c}^{harm}` below `C'_{aa,c}` for `a in {3, 4, 5}` (Voigt 44, 55, 66).
-pub(crate) fn compute_conditional_interface_theta(
-    c_lab: &Mat6,
-    adjacent_c_labs: &[&Mat6],
-) -> (f64, bool) {
-    let mut c_harm = [c_lab[3][3], c_lab[4][4], c_lab[5][5]];
-    for adj in adjacent_c_labs {
-        for (idx, a) in (3..6).enumerate() {
-            let ca = c_lab[a][a];
-            let cb = adj[a][a];
-            if ca > 0.0 && cb > 0.0 {
-                let h = 2.0 * ca * cb / (ca + cb);
-                if h < c_harm[idx] {
-                    c_harm[idx] = h;
-                }
-            }
-        }
-    }
-
+/// Computes conditional interface stabilizer `theta_c in (0, 1]` for a single cell
+/// given the minimum 4-cell Virieux harmonic shear moduli `c_harm = [C44_h, C55_h, C66_h]`
+/// across its incident `(yz, xz, xy)` shear edges (03 §1.2, 06 §1.1).
+pub(crate) fn compute_theta_from_c_harm(c_lab: &Mat6, c_harm: [f64; 3]) -> (f64, bool) {
     let shear_reduced = (0..3).any(|idx| {
         let a = idx + 3;
         let tol = 1e-12 * c_lab[a][a].abs().max(1.0);
@@ -1125,7 +1127,8 @@ pub(crate) fn compute_conditional_interface_theta(
     for r in 0..6 {
         for s in 0..6 {
             c_norm_sq += c_lab[r][s] * c_lab[r][s];
-            let is_shear_coupling = (r < 3 && s >= 3) || (r >= 3 && s < 3) || (r >= 3 && s >= 3 && r != s);
+            let is_shear_coupling =
+                (r < 3 && s >= 3) || (r >= 3 && s < 3) || (r >= 3 && s >= 3 && r != s);
             if is_shear_coupling {
                 delta_anis[r][s] = c_lab[r][s];
                 anis_norm_sq += c_lab[r][s] * c_lab[r][s];
@@ -1174,6 +1177,236 @@ pub(crate) fn compute_conditional_interface_theta(
     (theta_c, theta_c < 1.0 - 1e-12)
 }
 
+/// Compute localized per-cell interface stabilizers from actual 4-cell `(yz, xz, xy)`
+/// Virieux shear-edge stencils on `material_id_mask`, keeping exact `theta_cell == 1.0`
+/// in every homogeneous interior cell and certifying local positivity on arbitrary 1:3,
+/// 1:1:2, 2:2, and vacuum-adjacent corners.
+fn compute_fdm_interface_thetas(
+    dims: [usize; 3],
+    periodic: [bool; 3],
+    material_id_mask: &[u16],
+    rows: &mut [MaterialBuildRow],
+) -> Vec<InterfaceCellThetaPlanIR> {
+    let [nx, ny, nz] = dims;
+    let c_labs: Vec<Mat6> = rows.iter().map(|r| r.c_lab).collect();
+    let mut min_theta_per_mat = vec![1.0_f64; rows.len()];
+    let mut cache: BTreeMap<(usize, [u64; 3]), (f64, bool)> = BTreeMap::new();
+    let mut interface_cells: Vec<InterfaceCellThetaPlanIR> = Vec::new();
+
+    let cell_mat = |ix: isize, iy: isize, iz: isize| -> Option<usize> {
+        let resolve = |c: isize, n: usize, per: bool| -> Option<usize> {
+            if c >= 0 && (c as usize) < n {
+                Some(c as usize)
+            } else if per && n > 0 {
+                Some(c.rem_euclid(n as isize) as usize)
+            } else {
+                None
+            }
+        };
+        let x = resolve(ix, nx, periodic[0])?;
+        let y = resolve(iy, ny, periodic[1])?;
+        let z = resolve(iz, nz, periodic[2])?;
+        let id = material_id_mask[(z * ny + y) * nx + x];
+        if id > 0 {
+            Some((id - 1) as usize)
+        } else {
+            None
+        }
+    };
+
+    let edge_harm_4 = |coords: [(isize, isize, isize); 4], voigt_diag: usize| -> Option<f64> {
+        let mut count = 0usize;
+        let mut inv_sum = 0.0_f64;
+        for (x, y, z) in coords {
+            if let Some(m_idx) = cell_mat(x, y, z) {
+                let c_val = c_labs[m_idx][voigt_diag][voigt_diag];
+                if c_val > 0.0 {
+                    inv_sum += 1.0 / c_val;
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 && inv_sum > 0.0 {
+            Some((count as f64) / inv_sum)
+        } else {
+            None
+        }
+    };
+
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let flat = (iz * ny + iy) * nx + ix;
+                let mat_id = material_id_mask[flat];
+                if mat_id == 0 {
+                    continue;
+                }
+                let m_idx = (mat_id - 1) as usize;
+                let c_self = &c_labs[m_idx];
+                let mut c_harm = [c_self[3][3], c_self[4][4], c_self[5][5]];
+                let (x, y, z) = (ix as isize, iy as isize, iz as isize);
+
+                // yz shear edges (C44, Voigt index 3)
+                for dy in [-1isize, 0] {
+                    for dz in [-1isize, 0] {
+                        if let Some(h) = edge_harm_4(
+                            [
+                                (x, y + dy, z + dz),
+                                (x, y + dy + 1, z + dz),
+                                (x, y + dy, z + dz + 1),
+                                (x, y + dy + 1, z + dz + 1),
+                            ],
+                            3,
+                        ) {
+                            if h < c_harm[0] {
+                                c_harm[0] = h;
+                            }
+                        }
+                    }
+                }
+                // xz shear edges (C55, Voigt index 4)
+                for dx in [-1isize, 0] {
+                    for dz in [-1isize, 0] {
+                        if let Some(h) = edge_harm_4(
+                            [
+                                (x + dx, y, z + dz),
+                                (x + dx + 1, y, z + dz),
+                                (x + dx, y, z + dz + 1),
+                                (x + dx + 1, y, z + dz + 1),
+                            ],
+                            4,
+                        ) {
+                            if h < c_harm[1] {
+                                c_harm[1] = h;
+                            }
+                        }
+                    }
+                }
+                // xy shear edges (C66, Voigt index 5)
+                for dx in [-1isize, 0] {
+                    for dy in [-1isize, 0] {
+                        if let Some(h) = edge_harm_4(
+                            [
+                                (x + dx, y + dy, z),
+                                (x + dx + 1, y + dy, z),
+                                (x + dx, y + dy + 1, z),
+                                (x + dx + 1, y + dy + 1, z),
+                            ],
+                            5,
+                        ) {
+                            if h < c_harm[2] {
+                                c_harm[2] = h;
+                            }
+                        }
+                    }
+                }
+
+                let key = (
+                    m_idx,
+                    [c_harm[0].to_bits(), c_harm[1].to_bits(), c_harm[2].to_bits()],
+                );
+                let (theta, active) = *cache
+                    .entry(key)
+                    .or_insert_with(|| compute_theta_from_c_harm(c_self, c_harm));
+                if active {
+                    if theta < min_theta_per_mat[m_idx] {
+                        min_theta_per_mat[m_idx] = theta;
+                    }
+                    interface_cells.push(InterfaceCellThetaPlanIR {
+                        cell_index: flat as u64,
+                        material_id: mat_id,
+                        theta,
+                    });
+                }
+            }
+        }
+    }
+
+    for (m_idx, row) in rows.iter_mut().enumerate() {
+        let th = min_theta_per_mat[m_idx];
+        row.resolved.theta_c = th;
+        row.resolved.interface_stabilizer_active = th < 1.0 - 1e-12;
+    }
+    interface_cells
+}
+
+/// Checks whether two right-handed orthonormal triads represent the exact same cubic
+/// anisotropy crystal frame modulo the 24 proper cubic signed-permutation symmetries.
+fn triads_equivalent_under_cubic_symmetry(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
+    let mut col_used = [false; 3];
+    for i in 0..3 {
+        let mut matched_col = None;
+        for j in 0..3 {
+            let d = dot3(a[i], b[j]).abs();
+            if (d - 1.0).abs() <= 1e-6 {
+                if matched_col.is_some() {
+                    return false;
+                }
+                matched_col = Some(j);
+            } else if d > 1e-6 {
+                return false;
+            }
+        }
+        let Some(col) = matched_col else {
+            return false;
+        };
+        if col_used[col] {
+            return false;
+        }
+        col_used[col] = true;
+    }
+    true
+}
+
+fn crystal_axes_from_rotation(r: &Mat3) -> [[f64; 3]; 3] {
+    // v_lab = R * v_crystal => crystal basis vectors in lab frame are columns of R.
+    let c1 = normalize3([r[0][0], r[1][0], r[2][0]]);
+    let c2_raw = [r[0][1], r[1][1], r[2][1]];
+    let proj = dot3(c2_raw, c1);
+    let c2 = normalize3([
+        c2_raw[0] - proj * c1[0],
+        c2_raw[1] - proj * c1[1],
+        c2_raw[2] - proj * c1[2],
+    ]);
+    let c3 = normalize3(cross3(c1, c2));
+    [c1, c2, c3]
+}
+
+fn resolve_absorbing_layers(
+    problem: &ProblemIR,
+    rows: &[MaterialBuildRow],
+) -> Vec<ResolvedAbsorbingLayerPlanIR> {
+    let mut out = Vec::new();
+    for (module, row) in problem.elasticity_modules.iter().zip(rows.iter()) {
+        if let Some(layer) = &module.absorbing_boundary {
+            let resolved_max_damping_per_s = if let Some(refl) = layer.target_reflection {
+                let profile_integral = match layer.profile {
+                    AbsorbingBoundaryProfileIR::Quadratic => 1.0 / 3.0,
+                    AbsorbingBoundaryProfileIR::Logarithmic => {
+                        10.0 / 9.0 - 1.0 / 10.0_f64.ln()
+                    }
+                    AbsorbingBoundaryProfileIR::Linear
+                    | AbsorbingBoundaryProfileIR::Smootherstep
+                    | AbsorbingBoundaryProfileIR::Tanh
+                    | AbsorbingBoundaryProfileIR::Custom => 0.5,
+                };
+                let l_eff = ((layer.total_width_m - layer.ramp_width_m)
+                    + profile_integral * layer.ramp_width_m)
+                    .max(1e-30);
+                (-row.resolved.v_max_m_s * refl.ln()) / l_eff
+            } else {
+                layer.max_damping
+            };
+            out.push(ResolvedAbsorbingLayerPlanIR {
+                object_id: Some(module.object_id.clone()),
+                layer: layer.clone(),
+                resolved_max_damping_per_s,
+            });
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Resolve Per-Object Elastic Material Table
 // ---------------------------------------------------------------------------
@@ -1183,6 +1416,8 @@ struct MaterialBuildRow {
     c_lab: Mat6,
     c_cryst: Mat6,
     nu_max_xy_m2_s: f64,
+    /// Propagated crystal cubic axes `[c1, c2]` when `StressFree` requires crystal-frame `Delta K_{c1}^{ms}`.
+    propagated_cubic_axes: Option<[[f64; 3]; 2]>,
 }
 
 fn build_resolved_materials(
@@ -1194,6 +1429,11 @@ fn build_resolved_materials(
         .magnetoelastic_modules
         .iter()
         .map(|m| (m.object_id.as_str(), m))
+        .collect();
+    let material_by_name: BTreeMap<&str, &MaterialIR> = problem
+        .materials
+        .iter()
+        .map(|m| (m.name.as_str(), m))
         .collect();
 
     for (index, module) in problem.elasticity_modules.iter().enumerate() {
@@ -1239,9 +1479,73 @@ fn build_resolved_materials(
             .get(module.object_id.as_str())
             .copied()
             .or_else(|| mel_by_object.get(geometry_name.as_str()).copied());
+        let mut propagated_cubic_axes: Option<[[f64; 3]; 2]> = None;
         let (magnetostriction_law, include_lattice_rotation, anisotropy_reference, delta_kc1_ms_j_m3) =
             if let Some(m) = mel {
+                if m.anisotropy_reference == AnisotropyReferenceIR::StressFree {
+                    let stiffness_is_cubic_or_iso = matches!(
+                        module.stiffness,
+                        StiffnessTensorIR::Cubic { .. } | StiffnessTensorIR::Isotropic { .. }
+                    );
+                    let law_is_cubic_or_iso = matches!(
+                        m.law,
+                        MagnetostrictionLawIR::Cubic { .. }
+                            | MagnetostrictionLawIR::Isotropic { .. }
+                    );
+                    if !stiffness_is_cubic_or_iso || !law_is_cubic_or_iso {
+                        errors.push(format!(
+                            "stress_free_anisotropy_reference_requires_cubic_or_isotropic_elasticity: object '{}' requests anisotropy_reference='stress_free' with non-cubic elasticity or magnetoelastic law; use anisotropy_reference='clamped' or cubic/isotropic elasticity",
+                            module.object_id
+                        ));
+                    }
+                }
                 let dkc1 = compute_delta_kc1_ms(&c_cryst, &m.law, m.anisotropy_reference);
+                if m.anisotropy_reference == AnisotropyReferenceIR::StressFree
+                    && dkc1.abs() > 0.0
+                    && is_fm
+                {
+                    let el_triad = crystal_axes_from_rotation(&r);
+                    if let Some(magnet) =
+                        find_magnet_for_object(problem, &module.object_id, &geometry_name)
+                    {
+                        if let Some(mag_mat) = material_by_name.get(magnet.material.as_str()).copied()
+                        {
+                            let has_existing_cubic = mag_mat
+                                .cubic_anisotropy_kc1
+                                .is_some_and(|v| v != 0.0)
+                                || mag_mat.cubic_anisotropy_kc2.is_some_and(|v| v != 0.0)
+                                || mag_mat.cubic_anisotropy_kc3.is_some_and(|v| v != 0.0)
+                                || mag_mat.cubic_anisotropy_axis1.is_some()
+                                || mag_mat.cubic_anisotropy_axis2.is_some();
+                            if has_existing_cubic {
+                                let m1 = normalize3(
+                                    mag_mat.cubic_anisotropy_axis1.unwrap_or([1.0, 0.0, 0.0]),
+                                );
+                                let raw_m2 =
+                                    mag_mat.cubic_anisotropy_axis2.unwrap_or([0.0, 1.0, 0.0]);
+                                let proj = dot3(raw_m2, m1);
+                                let m2 = normalize3([
+                                    raw_m2[0] - proj * m1[0],
+                                    raw_m2[1] - proj * m1[1],
+                                    raw_m2[2] - proj * m1[2],
+                                ]);
+                                let m3 = normalize3(cross3(m1, m2));
+                                if !triads_equivalent_under_cubic_symmetry(el_triad, [m1, m2, m3]) {
+                                    errors.push(format!(
+                                        "stress_free_crystal_orientation_mismatch_with_magnetic_cubic_axes: object '{}' uses anisotropy_reference='stress_free' with rotated elastic crystal_rotation_so3 that does not align with magnetic cubic_anisotropy_axis1/2; align cubic_anisotropy_axis1/2 to the crystal orientation or use anisotropy_reference='clamped'",
+                                        module.object_id
+                                    ));
+                                } else if mag_mat.cubic_anisotropy_axis1.is_none()
+                                    && mag_mat.cubic_anisotropy_axis2.is_none()
+                                {
+                                    propagated_cubic_axes = Some([el_triad[0], el_triad[1]]);
+                                }
+                            } else {
+                                propagated_cubic_axes = Some([el_triad[0], el_triad[1]]);
+                            }
+                        }
+                    }
+                }
                 (
                     Some(m.law.clone()),
                     m.include_lattice_rotation,
@@ -1281,6 +1585,7 @@ fn build_resolved_materials(
             c_lab,
             c_cryst,
             nu_max_xy_m2_s: nu_max_xy,
+            propagated_cubic_axes,
         });
     }
 
@@ -1359,24 +1664,6 @@ fn normalize3(v: [f64; 3]) -> [f64; 3] {
     }
 }
 
-/// Rodrigues rotation `R(axis_angle) * v`.
-fn rodrigues_rotate(w: [f64; 3], v: [f64; 3]) -> [f64; 3] {
-    let theta = norm3(w);
-    if theta < 1e-15 {
-        return v;
-    }
-    let k = [w[0] / theta, w[1] / theta, w[2] / theta];
-    let c = theta.cos();
-    let s = theta.sin();
-    let kxv = cross3(k, v);
-    let kdv = dot3(k, v);
-    [
-        v[0] * c + kxv[0] * s + k[0] * kdv * (1.0 - c),
-        v[1] * c + kxv[1] * s + k[1] * kdv * (1.0 - c),
-        v[2] * c + kxv[2] * s + k[2] * kdv * (1.0 - c),
-    ]
-}
-
 struct MacrospinAnisotropy {
     ms: f64,
     ku1: f64,
@@ -1391,10 +1678,24 @@ struct MacrospinAnisotropy {
 }
 
 impl MacrospinAnisotropy {
-    fn from_material(material: &MaterialIR, delta_kc1_ms: f64) -> Self {
+    fn from_material(
+        material: &MaterialIR,
+        delta_kc1_ms: f64,
+        propagated_cubic_axes: Option<[[f64; 3]; 2]>,
+    ) -> Self {
         let u_axis = normalize3(material.anisotropy_axis.unwrap_or([0.0, 0.0, 1.0]));
-        let c1 = normalize3(material.cubic_anisotropy_axis1.unwrap_or([1.0, 0.0, 0.0]));
-        let raw_c2 = material.cubic_anisotropy_axis2.unwrap_or([0.0, 1.0, 0.0]);
+        let (raw_c1, raw_c2) = match (
+            material.cubic_anisotropy_axis1,
+            material.cubic_anisotropy_axis2,
+            propagated_cubic_axes,
+        ) {
+            (Some(a1), Some(a2), _) => (a1, a2),
+            (Some(a1), None, _) => (a1, [0.0, 1.0, 0.0]),
+            (None, Some(a2), _) => ([1.0, 0.0, 0.0], a2),
+            (None, None, Some([e1, e2])) => (e1, e2),
+            (None, None, None) => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        };
+        let c1 = normalize3(raw_c1);
         let proj = dot3(raw_c2, c1);
         let c2 = normalize3([
             raw_c2[0] - proj * c1[0],
@@ -1459,43 +1760,106 @@ impl MacrospinAnisotropy {
         g
     }
 
+    /// Exact analytical Euclidean Hessian `H_m = d^2 e_ani / (d m d m^T)` [J/m^3].
+    fn hess_m(&self, m: [f64; 3]) -> Mat3 {
+        let p = dot3(m, self.u_axis);
+        let uni_d2 = -2.0 * self.ku1 - 4.0 * self.ku2 * (1.0 - 3.0 * p * p);
+        let mut hm = [[0.0_f64; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                hm[i][j] = uni_d2 * self.u_axis[i] * self.u_axis[j];
+            }
+        }
+        if self.kc1 != 0.0 || self.kc2 != 0.0 || self.kc3 != 0.0 {
+            let a = [dot3(m, self.c1), dot3(m, self.c2), dot3(m, self.c3)];
+            let a2 = [a[0] * a[0], a[1] * a[1], a[2] * a[2]];
+            let sigma = a2[0] * a2[1] + a2[1] * a2[2] + a2[2] * a2[0];
+            let s = [
+                2.0 * a[0] * (a2[1] + a2[2]),
+                2.0 * a[1] * (a2[0] + a2[2]),
+                2.0 * a[2] * (a2[0] + a2[1]),
+            ];
+            let k1_eff = self.kc1 + 2.0 * self.kc3 * sigma;
+            let mut h_cryst = [[0.0_f64; 3]; 3];
+            for i in 0..3 {
+                let other_sum = match i {
+                    0 => a2[1] + a2[2],
+                    1 => a2[0] + a2[2],
+                    _ => a2[0] + a2[1],
+                };
+                let other_prod = match i {
+                    0 => a2[1] * a2[2],
+                    1 => a2[0] * a2[2],
+                    _ => a2[0] * a2[1],
+                };
+                h_cryst[i][i] = k1_eff * (2.0 * other_sum)
+                    + 2.0 * self.kc3 * s[i] * s[i]
+                    + self.kc2 * (2.0 * other_prod);
+                for j in (i + 1)..3 {
+                    let k = 3 - i - j;
+                    let sig_ij = 4.0 * a[i] * a[j];
+                    let p_ij = 4.0 * a[i] * a[j] * a2[k];
+                    let val = k1_eff * sig_ij + 2.0 * self.kc3 * s[i] * s[j] + self.kc2 * p_ij;
+                    h_cryst[i][j] = val;
+                    h_cryst[j][i] = val;
+                }
+            }
+            let c_axes = [self.c1, self.c2, self.c3];
+            for p_idx in 0..3 {
+                for q_idx in 0..3 {
+                    let coeff = h_cryst[p_idx][q_idx];
+                    if coeff == 0.0 {
+                        continue;
+                    }
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            hm[i][j] += coeff * c_axes[p_idx][i] * c_axes[q_idx][j];
+                        }
+                    }
+                }
+            }
+        }
+        hm
+    }
+
     /// Torque density on the lattice `tau_ani = -d e_ani / d omega = +(m x (d e_ani / d m))`.
     fn lattice_torque_density(&self, m: [f64; 3]) -> [f64; 3] {
         let g = self.grad_m(m);
         cross3(m, g)
     }
 
-    /// 3x3 rotational Hessian `H_rot,2 = d^2 e_ani(R(-omega) m) / (d omega d omega^T)` at `omega = 0`.
+    /// Exact analytical 3x3 rotational Hessian `H_rot,2 = d^2 e_ani(R(-omega) m) / (d omega d omega^T)`
+    /// at `omega = 0`:
+    /// `H_rot = -[m]_x H_m [m]_x + 1/2 (g m^T + m g^T) - (g . m) I_3`.
     fn rotational_hessian(&self, m: [f64; 3]) -> Mat3 {
-        let h = 1e-5_f64;
-        let e0 = self.energy_density(m);
-        let eval_w = |w: [f64; 3]| -> f64 {
-            let m_rot = rodrigues_rotate([-w[0], -w[1], -w[2]], m);
-            self.energy_density(m_rot)
-        };
+        let g = self.grad_m(m);
+        let hm = self.hess_m(m);
+        let mx = [
+            [0.0, -m[2], m[1]],
+            [m[2], 0.0, -m[0]],
+            [-m[1], m[0], 0.0],
+        ];
+        let mut tmp = [[0.0_f64; 3]; 3];
+        for a in 0..3 {
+            for b in 0..3 {
+                tmp[a][b] = hm[a][0] * mx[0][b] + hm[a][1] * mx[1][b] + hm[a][2] * mx[2][b];
+            }
+        }
+        let gm = dot3(g, m);
         let mut hess = [[0.0_f64; 3]; 3];
         for i in 0..3 {
-            let mut wp = [0.0; 3];
-            let mut wm = [0.0; 3];
-            wp[i] = h;
-            wm[i] = -h;
-            hess[i][i] = (eval_w(wp) - 2.0 * e0 + eval_w(wm)) / (h * h);
+            for j in 0..3 {
+                let quad = -(mx[i][0] * tmp[0][j] + mx[i][1] * tmp[1][j] + mx[i][2] * tmp[2][j]);
+                let geom = 0.5 * (g[i] * m[j] + m[i] * g[j]) - if i == j { gm } else { 0.0 };
+                hess[i][j] = quad + geom;
+            }
+        }
+        // Explicitly symmetrize to eliminate floating-point asymmetry.
+        for i in 0..3 {
             for j in (i + 1)..3 {
-                let mut wpp = [0.0; 3];
-                let mut wpm = [0.0; 3];
-                let mut wmp = [0.0; 3];
-                let mut wmm = [0.0; 3];
-                wpp[i] = h;
-                wpp[j] = h;
-                wpm[i] = h;
-                wpm[j] = -h;
-                wmp[i] = -h;
-                wmp[j] = h;
-                wmm[i] = -h;
-                wmm[j] = -h;
-                let val = (eval_w(wpp) - eval_w(wpm) - eval_w(wmp) + eval_w(wmm)) / (4.0 * h * h);
-                hess[i][j] = val;
-                hess[j][i] = val;
+                let avg = 0.5 * (hess[i][j] + hess[j][i]);
+                hess[i][j] = avg;
+                hess[j][i] = avg;
             }
         }
         hess
@@ -1557,26 +1921,186 @@ fn problem_zeeman_b_tesla(problem: &ProblemIR) -> [f64; 3] {
     b
 }
 
-fn bc_pins_component(
-    bcs: &[MechanicalBoundaryConditionIR],
-    component_aliases: &BTreeSet<String>,
-) -> bool {
-    for bc in bcs {
-        let surface = match bc {
-            MechanicalBoundaryConditionIR::Clamped { surface }
-            | MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, .. } => surface,
-            _ => continue,
-        };
-        if let Some((owner, _face)) = surface.split_once(':') {
-            if component_aliases.contains(owner.trim()) {
-                return true;
-            }
-        } else {
-            // Unscoped global clamped / prescribed-displacement BC constrains all components.
-            return true;
+fn sym_eigen_nxn(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let n = a.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut v = vec![vec![0.0_f64; n]; n];
+    for i in 0..n {
+        v[i][i] = 1.0;
+        for j in (i + 1)..n {
+            let avg = 0.5 * (a[i][j] + a[j][i]);
+            a[i][j] = avg;
+            a[j][i] = avg;
         }
     }
-    false
+    let mut frob_sq = 0.0_f64;
+    for row in &a {
+        for &val in row {
+            frob_sq += val * val;
+        }
+    }
+    let frob = frob_sq.sqrt();
+    if frob > 0.0 {
+        let eps = 1e-15 * frob;
+        for _ in 0..120 {
+            let mut max_off = 0.0_f64;
+            for p in 0..n {
+                for q in (p + 1)..n {
+                    let apq = a[p][q];
+                    let abs_apq = apq.abs();
+                    if abs_apq > max_off {
+                        max_off = abs_apq;
+                    }
+                    if abs_apq <= eps {
+                        continue;
+                    }
+                    let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+                    let t = if tau >= 0.0 {
+                        1.0 / (tau + (1.0 + tau * tau).sqrt())
+                    } else {
+                        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                    };
+                    let c = 1.0 / (1.0 + t * t).sqrt();
+                    let s = t * c;
+                    a[p][p] -= t * apq;
+                    a[q][q] += t * apq;
+                    a[p][q] = 0.0;
+                    a[q][p] = 0.0;
+                    for k in 0..n {
+                        if k != p && k != q {
+                            let akp = a[k][p];
+                            let akq = a[k][q];
+                            let vkp = c * akp - s * akq;
+                            let vkq = s * akp + c * akq;
+                            a[k][p] = vkp;
+                            a[p][k] = vkp;
+                            a[k][q] = vkq;
+                            a[q][k] = vkq;
+                        }
+                        let v_kp = v[k][p];
+                        let v_kq = v[k][q];
+                        v[k][p] = c * v_kp - s * v_kq;
+                        v[k][q] = s * v_kp + c * v_kq;
+                    }
+                }
+            }
+            if max_off <= eps {
+                break;
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| a[i][i].total_cmp(&a[j][j]));
+    let eigs: Vec<f64> = order.iter().map(|&i| a[i][i]).collect();
+    let mut sorted_v = vec![vec![0.0_f64; n]; n];
+    for (col_new, &col_old) in order.iter().enumerate() {
+        for row in 0..n {
+            sorted_v[row][col_new] = v[row][col_old];
+        }
+    }
+    (eigs, sorted_v)
+}
+
+fn orthonormal_tangent_pair(normal: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    let n = normalize3(normal);
+    let helper = if n[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let e1 = normalize3(cross3(n, helper));
+    let e2 = normalize3(cross3(n, e1));
+    (e1, e2)
+}
+
+struct MechanicalComponentInfo {
+    /// Per-material volume [m^3] belonging to this geometric connected component.
+    material_volumes: BTreeMap<usize, f64>,
+    /// Volume centroid [m].
+    centroid: [f64; 3],
+    /// World bounding box `(min, max)` [m].
+    bbox: ([f64; 3], [f64; 3]),
+    /// Global domain faces `[x-, x+, y-, y+, z-, z+]` touched by this component.
+    touches_global_face: [bool; 6],
+    /// Per-material object faces `[x-, x+, y-, y+, z-, z+]` touched by this component.
+    touches_object_face: BTreeMap<usize, [bool; 6]>,
+    /// Material indices present in this component.
+    member_indices: Vec<usize>,
+    /// All object aliases belonging to this component.
+    aliases: BTreeSet<String>,
+}
+
+struct SharedContactPoint {
+    comp_a: usize,
+    comp_b: usize,
+    point: [f64; 3],
+}
+
+fn match_surface_to_component(
+    surface: &str,
+    comp: &MechanicalComponentInfo,
+    mat_aliases: &[BTreeSet<String>],
+) -> (bool, [bool; 6]) {
+    if let Some((owner, face_spec)) = surface.split_once(':') {
+        let owner_trimmed = owner.trim();
+        if !comp.aliases.contains(owner_trimmed) {
+            return (false, [false; 6]);
+        }
+        let parsed = parse_clamped_face_mask(face_spec);
+        if !parsed.iter().any(|&b| b) {
+            // Non-cardinal named surface on this object.
+            return (true, [false; 6]);
+        }
+        let mut matched = [false; 6];
+        let mut any = false;
+        for (&m_idx, obj_faces) in &comp.touches_object_face {
+            if mat_aliases
+                .get(m_idx)
+                .is_some_and(|set| set.contains(owner_trimmed))
+            {
+                for f in 0..6 {
+                    if parsed[f] && obj_faces[f] {
+                        matched[f] = true;
+                        any = true;
+                    }
+                }
+            }
+        }
+        (any, matched)
+    } else {
+        let parsed = parse_clamped_face_mask(surface);
+        if !parsed.iter().any(|&b| b) {
+            // Unscoped non-cardinal global named surface.
+            return (true, [false; 6]);
+        }
+        let mut matched = [false; 6];
+        let mut any = false;
+        for f in 0..6 {
+            if parsed[f] && comp.touches_global_face[f] {
+                matched[f] = true;
+                any = true;
+            }
+        }
+        (any, matched)
+    }
+}
+
+fn face_normal_area_center(face_idx: usize, bbox: ([f64; 3], [f64; 3])) -> ([f64; 3], f64, [f64; 3]) {
+    let (mn, mx) = bbox;
+    let dx = (mx[0] - mn[0]).max(1e-18);
+    let dy = (mx[1] - mn[1]).max(1e-18);
+    let dz = (mx[2] - mn[2]).max(1e-18);
+    let mid = [0.5 * (mn[0] + mx[0]), 0.5 * (mn[1] + mx[1]), 0.5 * (mn[2] + mx[2])];
+    match face_idx {
+        0 => ([-1.0, 0.0, 0.0], dy * dz, [mn[0], mid[1], mid[2]]),
+        1 => ([1.0, 0.0, 0.0], dy * dz, [mx[0], mid[1], mid[2]]),
+        2 => ([0.0, -1.0, 0.0], dx * dz, [mid[0], mn[1], mid[2]]),
+        3 => ([0.0, 1.0, 0.0], dx * dz, [mid[0], mx[1], mid[2]]),
+        4 => ([0.0, 0.0, -1.0], dx * dy, [mid[0], mid[1], mn[2]]),
+        _ => ([0.0, 0.0, 1.0], dx * dy, [mid[0], mid[1], mx[2]]),
+    }
 }
 
 struct FredholmSummary {
@@ -1584,212 +2108,534 @@ struct FredholmSummary {
     expected_rbm_nullspace_dim: u32,
 }
 
-/// Evaluate the multi-component Fredholm rotational-torque solvability contract
-/// (04 §4.1.2, 06 §1.6) across all mechanical connected components.
+/// Evaluate the general multi-component Fredholm equilibrium & RBM nullspace contract
+/// (04 §4.1.2, 06 §1.6) across geometric connected components and shared-vertex contacts.
+///
+/// Builds the explicit orthonormal RBM nullspace basis `R in R^{6k x r}` from:
+/// - `Clamped` / `PrescribedDisplacement` BCs,
+/// - `RollerSymmetry` plane-normal constraints (`t . n = 0`, `omega x n = 0`),
+/// - `Periodic` axis constraints,
+/// - shared-vertex hinge constraints `u_a(p) = u_b(p)` between non-face-bonded components.
+/// In quasistatics, enforces both external force/moment equilibrium `R^T f_ext = 0` and
+/// analytical magnetic/anisotropy rotational equilibrium & PSD stability on `R`.
 fn evaluate_multicomponent_fredholm(
     problem: &ProblemIR,
     materials: &[ResolvedElasticMaterialPlanIR],
-    components: &[Vec<usize>],
-    object_volumes: &[f64],
+    propagated_cubic_axes: &[Option<[[f64; 3]; 2]>],
+    components: &[MechanicalComponentInfo],
+    shared_contacts: &[SharedContactPoint],
     is_quasistatic: bool,
 ) -> Result<FredholmSummary, PlanError> {
+    if components.is_empty() {
+        return Ok(FredholmSummary {
+            free_component_count: 0,
+            expected_rbm_nullspace_dim: 0,
+        });
+    }
+
     let b_ext = problem_zeeman_b_tesla(problem);
     let material_by_name: BTreeMap<&str, &MaterialIR> = problem
         .materials
         .iter()
         .map(|m| (m.name.as_str(), m))
         .collect();
+    let mat_aliases: Vec<BTreeSet<String>> = materials
+        .iter()
+        .map(|m| object_aliases(problem, &m.object_id, &m.geometry_name))
+        .collect();
 
-    let pbc_axes = problem.pbc.as_ref().map_or([false; 3], |pbc| {
+    // Determine periodic axes from problem.pbc and mechanical_bcs::Periodic.
+    let mut pbc_axes = problem.pbc.as_ref().map_or([false; 3], |pbc| {
         [
             matches!(pbc.axes[0], AxisBoundary::Periodic),
             matches!(pbc.axes[1], AxisBoundary::Periodic),
             matches!(pbc.axes[2], AxisBoundary::Periodic),
         ]
     });
-    let pbc_axis_count = pbc_axes.iter().filter(|&&p| p).count();
-    let mech_periodic_pairs: BTreeSet<&str> = problem
-        .mechanical_bcs
-        .iter()
-        .filter_map(|bc| match bc {
-            MechanicalBoundaryConditionIR::Periodic { pair_id } => Some(pair_id.as_str()),
-            _ => None,
-        })
-        .collect();
-    let periodic_count = pbc_axis_count.max(mech_periodic_pairs.len());
-    let single_periodic_axis: Option<[f64; 3]> = if pbc_axis_count == 1 && mech_periodic_pairs.len() <= 1 {
-        if pbc_axes[0] {
-            Some([1.0, 0.0, 0.0])
-        } else if pbc_axes[1] {
-            Some([0.0, 1.0, 0.0])
-        } else {
-            Some([0.0, 0.0, 1.0])
+    let mut extra_periodic_pairs = BTreeSet::new();
+    for bc in &problem.mechanical_bcs {
+        if let MechanicalBoundaryConditionIR::Periodic { pair_id } = bc {
+            let low = pair_id.trim().to_ascii_lowercase();
+            extra_periodic_pairs.insert(low.clone());
+            if low == "x" || low.ends_with("_x") || low.starts_with("x_") || low.contains("x-") {
+                pbc_axes[0] = true;
+            } else if low == "y" || low.ends_with("_y") || low.starts_with("y_") || low.contains("y-") {
+                pbc_axes[1] = true;
+            } else if low == "z" || low.ends_with("_z") || low.starts_with("z_") || low.contains("z-") {
+                pbc_axes[2] = true;
+            }
         }
-    } else {
-        None
+    }
+    let periodic_axis_vecs: Vec<[f64; 3]> = {
+        let mut axes = Vec::new();
+        if pbc_axes[0] {
+            axes.push([1.0, 0.0, 0.0]);
+        }
+        if pbc_axes[1] {
+            axes.push([0.0, 1.0, 0.0]);
+        }
+        if pbc_axes[2] {
+            axes.push([0.0, 0.0, 1.0]);
+        }
+        if axes.len() < extra_periodic_pairs.len() {
+            // Unrecognized pair_id names: conservatively treat count >= 2 as eliminating all 3 rotations.
+            if extra_periodic_pairs.len() >= 2 {
+                axes = vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+            } else if axes.is_empty() {
+                axes.push([1.0, 0.0, 0.0]);
+            }
+        }
+        axes
     };
+
+    // Group geometric components into contact clusters via shared-vertex hinges.
+    let mut cluster_dsu = DisjointSet::new(components.len());
+    for contact in shared_contacts {
+        if contact.comp_a < components.len() && contact.comp_b < components.len() {
+            cluster_dsu.union(contact.comp_a, contact.comp_b);
+        }
+    }
+    let mut clusters: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for c_idx in 0..components.len() {
+        clusters.entry(cluster_dsu.find(c_idx)).or_default().push(c_idx);
+    }
 
     let mut free_component_count = 0u32;
     let mut expected_rbm_nullspace_dim = 0u32;
     let mut errors = Vec::new();
 
-    for (comp_idx, member_indices) in components.iter().enumerate() {
-        let mut comp_aliases = BTreeSet::new();
-        for &idx in member_indices {
-            let mat = &materials[idx];
-            comp_aliases.extend(object_aliases(problem, &mat.object_id, &mat.geometry_name));
-        }
-        if bc_pins_component(&problem.mechanical_bcs, &comp_aliases) {
-            continue;
-        }
+    for (cluster_id, cluster_comps) in clusters.values().enumerate() {
+        let k = cluster_comps.len();
+        let n_dof = 6 * k;
+        let local_index: BTreeMap<usize, usize> = cluster_comps
+            .iter()
+            .enumerate()
+            .map(|(loc, &glob)| (glob, loc))
+            .collect();
 
-        free_component_count += 1;
-        // >= 2 periodic axes eliminate all 3 rigid rotations (leaving only 3 translations).
-        if periodic_count >= 2 {
-            expected_rbm_nullspace_dim += 3;
-            continue;
-        }
-        let base_rot_rbms: u32 = if periodic_count == 1 { 1 } else { 3 };
-        if !is_quasistatic {
-            expected_rbm_nullspace_dim += 3 + base_rot_rbms;
-            continue;
-        }
-
-        let mut any_rot_coupling = false;
-        let mut any_nonuniform_m0 = false;
-        let mut has_nonzero_ani_or_zeeman = false;
-        let mut tau_mag_0 = [0.0_f64; 3];
-        let mut tau_ani_0 = [0.0_f64; 3];
-        let mut tau_mag_eq = [0.0_f64; 3];
-        let mut tau_ani_eq = [0.0_f64; 3];
-        let mut hess_0 = [[0.0_f64; 3]; 3];
-        let mut hess_eq = [[0.0_f64; 3]; 3];
-        let mut energy_scale = 0.0_f64;
-
-        for &idx in member_indices {
-            let mat = &materials[idx];
-            if !mat.is_ferromagnet || !mat.include_lattice_rotation {
-                continue;
+        let mut cmin = [f64::INFINITY; 3];
+        let mut cmax = [f64::NEG_INFINITY; 3];
+        for &c_idx in cluster_comps {
+            let (mn, mx) = components[c_idx].bbox;
+            for a in 0..3 {
+                cmin[a] = cmin[a].min(mn[a]);
+                cmax[a] = cmax[a].max(mx[a]);
             }
-            any_rot_coupling = true;
-            let vol = object_volumes.get(idx).copied().unwrap_or(1.0).max(1e-30);
-            let Some(magnet) = find_magnet_for_object(problem, &mat.object_id, &mat.geometry_name)
-            else {
-                continue;
-            };
-            let Some(mag_mat) = material_by_name.get(magnet.material.as_str()).copied() else {
-                continue;
-            };
-            let macrospin = MacrospinAnisotropy::from_material(mag_mat, mat.delta_kc1_ms_j_m3);
-            let ani_zeeman_density = (macrospin.ku1.abs()
-                + macrospin.ku2.abs()
-                + macrospin.kc1.abs()
-                + macrospin.kc2.abs()
-                + macrospin.kc3.abs())
-            .max(macrospin.ms * norm3(b_ext));
-            if ani_zeeman_density > 0.0 {
-                has_nonzero_ani_or_zeeman = true;
-                energy_scale += vol * ani_zeeman_density;
-            }
+        }
+        let cluster_diag = ((cmax[0] - cmin[0]).powi(2)
+            + (cmax[1] - cmin[1]).powi(2)
+            + (cmax[2] - cmin[2]).powi(2))
+        .sqrt();
+        let l_ref = if cluster_diag.is_finite() && cluster_diag > 1e-18 {
+            cluster_diag
+        } else {
+            1.0
+        };
 
-            let m0 = match extract_uniform_initial_magnetization(
-                magnet.initial_magnetization.as_ref(),
-            ) {
-                Some(dir) => dir,
-                None => {
-                    any_nonuniform_m0 = true;
-                    [0.0, 0.0, 1.0]
+        let mut constraint_rows: Vec<Vec<f64>> = Vec::new();
+        let add_unit_row = |rows: &mut Vec<Vec<f64>>, dof_idx: usize| {
+            let mut row = vec![0.0_f64; n_dof];
+            row[dof_idx] = 1.0;
+            rows.push(row);
+        };
+
+        for (loc, &c_idx) in cluster_comps.iter().enumerate() {
+            let comp = &components[c_idx];
+            let base = 6 * loc;
+
+            // Periodic axes constrain rotations orthogonal to each periodic axis.
+            for &axis in &periodic_axis_vecs {
+                let (e1, e2) = orthonormal_tangent_pair(axis);
+                let mut r1 = vec![0.0_f64; n_dof];
+                let mut r2 = vec![0.0_f64; n_dof];
+                for a in 0..3 {
+                    r1[base + 3 + a] = e1[a];
+                    r2[base + 3 + a] = e2[a];
                 }
-            };
-            let m_eq = macrospin.relax_macrospin(m0, b_ext);
-
-            let tm0 = cross3(m0, b_ext);
-            let ta0 = macrospin.lattice_torque_density(m0);
-            let tmeq = cross3(m_eq, b_ext);
-            let taeq = macrospin.lattice_torque_density(m_eq);
-            for k in 0..3 {
-                tau_mag_0[k] += vol * macrospin.ms * tm0[k];
-                tau_ani_0[k] += vol * ta0[k];
-                tau_mag_eq[k] += vol * macrospin.ms * tmeq[k];
-                tau_ani_eq[k] += vol * taeq[k];
+                constraint_rows.push(r1);
+                constraint_rows.push(r2);
             }
-            let h0 = macrospin.rotational_hessian(m0);
-            let heq = macrospin.rotational_hessian(m_eq);
-            for r in 0..3 {
-                for c in 0..3 {
-                    hess_0[r][c] += vol * h0[r][c];
-                    hess_eq[r][c] += vol * heq[r][c];
+
+            for bc in &problem.mechanical_bcs {
+                match bc {
+                    MechanicalBoundaryConditionIR::Clamped { surface }
+                    | MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, .. } => {
+                        let (matched, _) = match_surface_to_component(surface, comp, &mat_aliases);
+                        if matched {
+                            for d in 0..6 {
+                                add_unit_row(&mut constraint_rows, base + d);
+                            }
+                        }
+                    }
+                    MechanicalBoundaryConditionIR::RollerSymmetry { surface } => {
+                        let (matched, face_mask) =
+                            match_surface_to_component(surface, comp, &mat_aliases);
+                        if matched {
+                            for f in 0..6 {
+                                if !face_mask[f] {
+                                    continue;
+                                }
+                                let (n, _, _) = face_normal_area_center(f, comp.bbox);
+                                let (e1, e2) = orthonormal_tangent_pair(n);
+                                // t . n = 0
+                                let mut rt = vec![0.0_f64; n_dof];
+                                // omega . e1 = 0, omega . e2 = 0 (since omega x d . n = 0 for all d in plane)
+                                let mut rw1 = vec![0.0_f64; n_dof];
+                                let mut rw2 = vec![0.0_f64; n_dof];
+                                for a in 0..3 {
+                                    rt[base + a] = n[a];
+                                    rw1[base + 3 + a] = e1[a];
+                                    rw2[base + 3 + a] = e2[a];
+                                }
+                                constraint_rows.push(rt);
+                                constraint_rows.push(rw1);
+                                constraint_rows.push(rw2);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
 
-        if !any_rot_coupling {
-            expected_rbm_nullspace_dim += 3 + base_rot_rbms;
-            continue;
+        // Shared-vertex hinge continuity equations: u_a(p) - u_b(p) = 0
+        // => t_a - [d_a]_x w_tilde_a - t_b + [d_b]_x w_tilde_b = 0.
+        for contact in shared_contacts {
+            let (Some(&la), Some(&lb)) = (
+                local_index.get(&contact.comp_a),
+                local_index.get(&contact.comp_b),
+            ) else {
+                continue;
+            };
+            if la == lb {
+                continue;
+            }
+            let ca = components[contact.comp_a].centroid;
+            let cb = components[contact.comp_b].centroid;
+            let da = [
+                (contact.point[0] - ca[0]) / l_ref,
+                (contact.point[1] - ca[1]) / l_ref,
+                (contact.point[2] - ca[2]) / l_ref,
+            ];
+            let db = [
+                (contact.point[0] - cb[0]) / l_ref,
+                (contact.point[1] - cb[1]) / l_ref,
+                (contact.point[2] - cb[2]) / l_ref,
+            ];
+            let neg_da_x = [
+                [0.0, da[2], -da[1]],
+                [-da[2], 0.0, da[0]],
+                [da[1], -da[0], 0.0],
+            ];
+            let pos_db_x = [
+                [0.0, -db[2], db[1]],
+                [db[2], 0.0, -db[0]],
+                [-db[1], db[0], 0.0],
+            ];
+            for coord in 0..3 {
+                let mut row = vec![0.0_f64; n_dof];
+                row[6 * la + coord] = 1.0;
+                row[6 * lb + coord] = -1.0;
+                for j in 0..3 {
+                    row[6 * la + 3 + j] = neg_da_x[coord][j];
+                    row[6 * lb + 3 + j] = pos_db_x[coord][j];
+                }
+                constraint_rows.push(row);
+            }
         }
 
-        let tol = 1e-8 * energy_scale.max(1e-30);
-        if let Some(axis) = single_periodic_axis {
-            // 1 periodic axis eliminates 2 rotations; check Fredholm solvability along `axis` only.
-            let proj_h = |h: &Mat3| -> f64 {
-                let mut sum = 0.0;
-                for r in 0..3 {
-                    for c in 0..3 {
-                        sum += axis[r] * h[r][c] * axis[c];
+        // Compute orthonormal RBM nullspace basis R (n_dof x r) from ker(A^T A).
+        let mut gram = vec![vec![0.0_f64; n_dof]; n_dof];
+        for row in &constraint_rows {
+            for i in 0..n_dof {
+                let ri = row[i];
+                if ri == 0.0 {
+                    continue;
+                }
+                for j in i..n_dof {
+                    let prod = ri * row[j];
+                    gram[i][j] += prod;
+                    if i != j {
+                        gram[j][i] += prod;
                     }
                 }
-                sum
-            };
-            let h0_axis = proj_h(&hess_0);
-            let heq_axis = proj_h(&hess_eq);
-            let tm_axis = dot3(tau_mag_0, axis).abs().max(dot3(tau_mag_eq, axis).abs());
-            let ta_axis = dot3(tau_ani_0, axis).abs().max(dot3(tau_ani_eq, axis).abs());
-            let torque_nonzero = tm_axis > tol || ta_axis > tol;
-            let hessian_indefinite = h0_axis < -tol || heq_axis < -tol;
-            if torque_nonzero || hessian_indefinite || (any_nonuniform_m0 && has_nonzero_ani_or_zeeman)
-            {
-                let names: Vec<&str> = member_indices
-                    .iter()
-                    .map(|&i| materials[i].object_id.as_str())
-                    .collect();
-                errors.push(format!(
-                    "free_body_rotational_torque_requires_clamped_bc_or_elastodynamics: free mechanical component {comp_idx} ({}) with include_lattice_rotation=true in quasistatics fails Fredholm rotational solvability/stability along periodic axis (|tau_mag|={tm_axis:.3e}, |tau_ani|={ta_axis:.3e}, H_rot={:.3e}); add a clamped/Dirichlet mechanical BC or switch to elastodynamics",
-                    names.join(","),
-                    h0_axis.min(heq_axis),
-                ));
-                continue;
             }
-            let stiffened_rot = u32::from(heq_axis > tol);
-            expected_rbm_nullspace_dim += 3 + 1u32.saturating_sub(stiffened_rot);
+        }
+        let (gram_eigs, gram_vecs) = sym_eigen_nxn(gram);
+        let gram_max = gram_eigs.last().copied().unwrap_or(0.0).max(1.0);
+        let null_tol = 1e-10 * gram_max;
+        let null_cols: Vec<usize> = gram_eigs
+            .iter()
+            .enumerate()
+            .filter_map(|(col, &lam)| if lam <= null_tol { Some(col) } else { None })
+            .collect();
+        let r_dim = null_cols.len();
+        if r_dim == 0 {
+            continue;
+        }
+        // R[i][col] for i in 0..n_dof, col in 0..r_dim
+        let mut r_basis = vec![vec![0.0_f64; r_dim]; n_dof];
+        for (j, &col) in null_cols.iter().enumerate() {
+            for i in 0..n_dof {
+                r_basis[i][j] = gram_vecs[i][col];
+            }
+        }
+
+        for loc in 0..k {
+            let mut block_sq = 0.0_f64;
+            for d in 0..6 {
+                for j in 0..r_dim {
+                    let v = r_basis[6 * loc + d][j];
+                    block_sq += v * v;
+                }
+            }
+            if block_sq.sqrt() > 1e-7 {
+                free_component_count += 1;
+            }
+        }
+
+        if !is_quasistatic {
+            expected_rbm_nullspace_dim += r_dim as u32;
             continue;
         }
 
-        let eigs_0 = sym_eigenvalues_3x3(&hess_0);
-        let eigs_eq = sym_eigenvalues_3x3(&hess_eq);
-        let torque_nonzero = norm3(tau_mag_0) > tol
-            || norm3(tau_ani_0) > tol
-            || norm3(tau_mag_eq) > tol
-            || norm3(tau_ani_eq) > tol;
-        let hessian_indefinite = eigs_0[0] < -tol || eigs_eq[0] < -tol;
+        // 1. Quasistatic external load Fredholm balance: R^T f_ext == 0.
+        let mut f_ext = vec![0.0_f64; n_dof];
+        let mut ext_load_scale = 0.0_f64;
+        for (loc, &c_idx) in cluster_comps.iter().enumerate() {
+            let comp = &components[c_idx];
+            let base = 6 * loc;
+            let comp_vol: f64 = comp.material_volumes.values().sum();
+            for bc in &problem.mechanical_bcs {
+                if let MechanicalBoundaryConditionIR::PrescribedTraction { surface, t } = bc {
+                    let (matched, face_mask) =
+                        match_surface_to_component(surface, comp, &mat_aliases);
+                    if matched {
+                        let any_face = face_mask.iter().any(|&b| b);
+                        if any_face {
+                            for f in 0..6 {
+                                if !face_mask[f] {
+                                    continue;
+                                }
+                                let (_, area, center) = face_normal_area_center(f, comp.bbox);
+                                let force = [area * t[0], area * t[1], area * t[2]];
+                                let lever = [
+                                    center[0] - comp.centroid[0],
+                                    center[1] - comp.centroid[1],
+                                    center[2] - comp.centroid[2],
+                                ];
+                                let moment = cross3(lever, force);
+                                for a in 0..3 {
+                                    f_ext[base + a] += force[a];
+                                    f_ext[base + 3 + a] += moment[a] / l_ref;
+                                }
+                                ext_load_scale += norm3(force) + norm3(moment) / l_ref;
+                            }
+                        } else if norm3(*t) > 0.0 {
+                            let area = l_ref * l_ref;
+                            let force = [area * t[0], area * t[1], area * t[2]];
+                            for a in 0..3 {
+                                f_ext[base + a] += force[a];
+                            }
+                            ext_load_scale += norm3(force);
+                        }
+                    }
+                }
+            }
+            for load in &problem.mechanical_loads {
+                match load {
+                    MechanicalLoadIR::BodyForce { f } => {
+                        let fvec = [comp_vol * f[0], comp_vol * f[1], comp_vol * f[2]];
+                        for a in 0..3 {
+                            f_ext[base + a] += fvec[a];
+                        }
+                        ext_load_scale += norm3(fvec);
+                    }
+                    MechanicalLoadIR::PrescribedStrain { .. }
+                    | MechanicalLoadIR::PrescribedStress { .. } => {}
+                }
+            }
+        }
 
-        if torque_nonzero || hessian_indefinite || (any_nonuniform_m0 && has_nonzero_ani_or_zeeman) {
-            let names: Vec<&str> = member_indices
+        let proj_vec = |vec: &[f64]| -> f64 {
+            let mut sq = 0.0_f64;
+            for j in 0..r_dim {
+                let mut s = 0.0_f64;
+                for i in 0..n_dof {
+                    s += r_basis[i][j] * vec[i];
+                }
+                sq += s * s;
+            }
+            sq.sqrt()
+        };
+
+        let ext_res = proj_vec(&f_ext);
+        if ext_load_scale > 0.0 && ext_res > 1e-8 * ext_load_scale {
+            let names: Vec<&str> = cluster_comps
                 .iter()
-                .map(|&i| materials[i].object_id.as_str())
+                .flat_map(|&c| components[c].member_indices.iter().map(|&m| materials[m].object_id.as_str()))
                 .collect();
             errors.push(format!(
-                "free_body_rotational_torque_requires_clamped_bc_or_elastodynamics: free mechanical component {comp_idx} ({}) with include_lattice_rotation=true in quasistatics fails Fredholm rotational solvability/stability (||tau_mag||={:.3e}, ||tau_ani||={:.3e}, lambda_min(H_rot)={:.3e}); add a clamped/Dirichlet mechanical BC or switch to elastodynamics",
+                "quasistatic_unbalanced_external_load_on_free_component: free mechanical cluster {cluster_id} ({}) fails Fredholm external equilibrium ||R^T f_ext||={ext_res:.3e} N > tol {:.3e} N (rbm_dim={r_dim}); balance external tractions/body forces or constrain rigid-body modes",
                 names.join(","),
-                norm3(tau_mag_eq).max(norm3(tau_mag_0)),
-                norm3(tau_ani_eq).max(norm3(tau_ani_0)),
-                eigs_0[0].min(eigs_eq[0]),
+                1e-8 * ext_load_scale,
             ));
             continue;
         }
 
-        // Zero net torque & PSD rotational stiffness K_stat >= 0 -> count stiffened rotations!
-        let stiffened_rot = eigs_eq.iter().filter(|&&lam| lam > tol).count() as u32;
-        expected_rbm_nullspace_dim += 3 + base_rot_rbms.saturating_sub(stiffened_rot);
+        // 2. Magnetic & anisotropy rotational torque + exact analytical rotational Hessian on R.
+        let mut any_rot_coupling = false;
+        let mut rot_rbm_active_on_fm = false;
+        let mut any_nonuniform_m0 = false;
+        let mut has_nonzero_ani_or_zeeman = false;
+        let mut g_mag_0 = vec![0.0_f64; n_dof];
+        let mut g_ani_0 = vec![0.0_f64; n_dof];
+        let mut g_mag_eq = vec![0.0_f64; n_dof];
+        let mut g_ani_eq = vec![0.0_f64; n_dof];
+        let mut h_0 = vec![vec![0.0_f64; n_dof]; n_dof];
+        let mut h_eq = vec![vec![0.0_f64; n_dof]; n_dof];
+        let mut energy_scale = 0.0_f64;
+
+        for (loc, &c_idx) in cluster_comps.iter().enumerate() {
+            let comp = &components[c_idx];
+            let base = 6 * loc;
+            let mut comp_has_fm_rot = false;
+            for (&m_idx, &vol_raw) in &comp.material_volumes {
+                let mat = &materials[m_idx];
+                if !mat.is_ferromagnet || !mat.include_lattice_rotation {
+                    continue;
+                }
+                any_rot_coupling = true;
+                comp_has_fm_rot = true;
+                let vol = vol_raw.max(1e-30);
+                let Some(magnet) =
+                    find_magnet_for_object(problem, &mat.object_id, &mat.geometry_name)
+                else {
+                    continue;
+                };
+                let Some(mag_mat) = material_by_name.get(magnet.material.as_str()).copied() else {
+                    continue;
+                };
+                let macrospin = MacrospinAnisotropy::from_material(
+                    mag_mat,
+                    mat.delta_kc1_ms_j_m3,
+                    propagated_cubic_axes.get(m_idx).copied().flatten(),
+                );
+                let ani_zeeman_density = (macrospin.ku1.abs()
+                    + macrospin.ku2.abs()
+                    + macrospin.kc1.abs()
+                    + macrospin.kc2.abs()
+                    + macrospin.kc3.abs())
+                .max(macrospin.ms * norm3(b_ext));
+                if ani_zeeman_density > 0.0 {
+                    has_nonzero_ani_or_zeeman = true;
+                    energy_scale += vol * ani_zeeman_density;
+                }
+
+                let m0 = match extract_uniform_initial_magnetization(
+                    magnet.initial_magnetization.as_ref(),
+                ) {
+                    Some(dir) => dir,
+                    None => {
+                        any_nonuniform_m0 = true;
+                        [0.0, 0.0, 1.0]
+                    }
+                };
+                let m_eq = macrospin.relax_macrospin(m0, b_ext);
+                let tm0 = cross3(m0, b_ext);
+                let ta0 = macrospin.lattice_torque_density(m0);
+                let tmeq = cross3(m_eq, b_ext);
+                let taeq = macrospin.lattice_torque_density(m_eq);
+                for a in 0..3 {
+                    g_mag_0[base + 3 + a] += (vol * macrospin.ms * tm0[a]) / l_ref;
+                    g_ani_0[base + 3 + a] += (vol * ta0[a]) / l_ref;
+                    g_mag_eq[base + 3 + a] += (vol * macrospin.ms * tmeq[a]) / l_ref;
+                    g_ani_eq[base + 3 + a] += (vol * taeq[a]) / l_ref;
+                }
+                let hm0 = macrospin.rotational_hessian(m0);
+                let hmeq = macrospin.rotational_hessian(m_eq);
+                let inv_l2 = 1.0 / (l_ref * l_ref);
+                for r in 0..3 {
+                    for c in 0..3 {
+                        h_0[base + 3 + r][base + 3 + c] += vol * hm0[r][c] * inv_l2;
+                        h_eq[base + 3 + r][base + 3 + c] += vol * hmeq[r][c] * inv_l2;
+                    }
+                }
+            }
+            if comp_has_fm_rot {
+                let mut rot_sq = 0.0_f64;
+                for a in 0..3 {
+                    for j in 0..r_dim {
+                        let v = r_basis[base + 3 + a][j];
+                        rot_sq += v * v;
+                    }
+                }
+                if rot_sq.sqrt() > 1e-7 {
+                    rot_rbm_active_on_fm = true;
+                }
+            }
+        }
+
+        if !any_rot_coupling || !rot_rbm_active_on_fm {
+            expected_rbm_nullspace_dim += r_dim as u32;
+            continue;
+        }
+
+        let proj_mat = |h: &[Vec<f64>]| -> Vec<Vec<f64>> {
+            let mut hr = vec![vec![0.0_f64; r_dim]; n_dof];
+            for i in 0..n_dof {
+                for p in 0..n_dof {
+                    let hip = h[i][p];
+                    if hip == 0.0 {
+                        continue;
+                    }
+                    for j in 0..r_dim {
+                        hr[i][j] += hip * r_basis[p][j];
+                    }
+                }
+            }
+            let mut out = vec![vec![0.0_f64; r_dim]; r_dim];
+            for a in 0..r_dim {
+                for b in a..r_dim {
+                    let mut s = 0.0_f64;
+                    for i in 0..n_dof {
+                        s += r_basis[i][a] * hr[i][b];
+                    }
+                    out[a][b] = s;
+                    out[b][a] = s;
+                }
+            }
+            out
+        };
+
+        let (eigs_0, _) = sym_eigen_nxn(proj_mat(&h_0));
+        let (eigs_eq, _) = sym_eigen_nxn(proj_mat(&h_eq));
+        let tol_g = 1e-8 * (energy_scale / l_ref).max(1e-30);
+        let tol_h = 1e-8 * (energy_scale / (l_ref * l_ref)).max(1e-30);
+
+        let tm_norm = proj_vec(&g_mag_0).max(proj_vec(&g_mag_eq));
+        let ta_norm = proj_vec(&g_ani_0).max(proj_vec(&g_ani_eq));
+        let min_h = eigs_0[0].min(eigs_eq[0]);
+        let torque_nonzero = tm_norm > tol_g || ta_norm > tol_g;
+        let hessian_indefinite = min_h < -tol_h;
+
+        if torque_nonzero || hessian_indefinite || (any_nonuniform_m0 && has_nonzero_ani_or_zeeman) {
+            let names: Vec<&str> = cluster_comps
+                .iter()
+                .flat_map(|&c| components[c].member_indices.iter().map(|&m| materials[m].object_id.as_str()))
+                .collect();
+            errors.push(format!(
+                "free_body_rotational_torque_requires_clamped_bc_or_elastodynamics: free mechanical cluster {cluster_id} ({}) with include_lattice_rotation=true in quasistatics fails Fredholm rotational solvability/stability (||R^T tau_mag||={:.3e}, ||R^T tau_ani||={:.3e}, lambda_min(R^T H_rot R)={:.3e}); add a clamped/Dirichlet mechanical BC or switch to elastodynamics",
+                names.join(","),
+                tm_norm * l_ref,
+                ta_norm * l_ref,
+                min_h * l_ref * l_ref,
+            ));
+            continue;
+        }
+
+        let stiffened_rot = eigs_eq.iter().filter(|&&lam| lam > tol_h).count() as u32;
+        expected_rbm_nullspace_dim += (r_dim as u32).saturating_sub(stiffened_rot);
     }
 
     if !errors.is_empty() {
@@ -2117,6 +2963,8 @@ pub(crate) struct FdmMechanicsLoweringOutput {
     pub legacy_mel_uniform_strain: Option<[f64; 6]>,
     /// Per-object `Delta K_{c1}^{ms}` to add onto FDM magnetic material(s).
     pub delta_kc1_by_object: BTreeMap<String, f64>,
+    /// Per-object crystal cubic axes `[c1, c2]` propagated under `StressFree` on rotated crystals.
+    pub cubic_axes_by_object: BTreeMap<String, [[f64; 3]; 2]>,
 }
 
 fn geometry_world_bounds(entry: &GeometryEntryIR) -> Result<([f64; 3], [f64; 3]), String> {
@@ -2156,6 +3004,7 @@ pub(crate) fn lower_fdm_mechanics(
             legacy_mel_b2: None,
             legacy_mel_uniform_strain: None,
             delta_kc1_by_object: BTreeMap::new(),
+            cubic_axes_by_object: BTreeMap::new(),
         });
     }
 
@@ -2192,6 +3041,7 @@ pub(crate) fn lower_fdm_mechanics(
             legacy_mel_b2: legacy_b2,
             legacy_mel_uniform_strain: strain,
             delta_kc1_by_object: BTreeMap::new(),
+            cubic_axes_by_object: BTreeMap::new(),
         });
     }
 
@@ -2212,7 +3062,6 @@ pub(crate) fn lower_fdm_mechanics(
     ];
 
     let mut compiled_shapes = Vec::with_capacity(rows.len());
-    let mut object_bounds = Vec::with_capacity(rows.len());
     let mut errors = Vec::new();
     for row in &rows {
         let Some(entry) = geometry_by_name.get(row.resolved.geometry_name.as_str()).copied() else {
@@ -2228,7 +3077,6 @@ pub(crate) fn lower_fdm_mechanics(
                     union_min[axis] = union_min[axis].min(bmin[axis]);
                     union_max[axis] = union_max[axis].max(bmax[axis]);
                 }
-                object_bounds.push((bmin, bmax));
             }
             Err(e) => {
                 errors.push(e);
@@ -2275,6 +3123,8 @@ pub(crate) fn lower_fdm_mechanics(
     // Voxelize material_id_mask (0 = air/void, 1..=M = material index + 1).
     let mut material_id_mask = vec![0u16; total_cells];
     let mut cell_counts = vec![0u64; rows.len()];
+    let mut obj_cell_min = vec![[usize::MAX; 3]; rows.len()];
+    let mut obj_cell_max = vec![[0usize; 3]; rows.len()];
     for iz in 0..nz {
         let z = mech_origin_m[2] + (iz as f64 + 0.5) * cell_size[2];
         for iy in 0..ny {
@@ -2286,15 +3136,32 @@ pub(crate) fn lower_fdm_mechanics(
                     if shape.contains([x, y, z]).unwrap_or(false) {
                         material_id_mask[idx] = (m_idx + 1) as u16;
                         cell_counts[m_idx] += 1;
+                        obj_cell_min[m_idx][0] = obj_cell_min[m_idx][0].min(ix);
+                        obj_cell_min[m_idx][1] = obj_cell_min[m_idx][1].min(iy);
+                        obj_cell_min[m_idx][2] = obj_cell_min[m_idx][2].min(iz);
+                        obj_cell_max[m_idx][0] = obj_cell_max[m_idx][0].max(ix);
+                        obj_cell_max[m_idx][1] = obj_cell_max[m_idx][1].max(iy);
+                        obj_cell_max[m_idx][2] = obj_cell_max[m_idx][2].max(iz);
                         break;
                     }
                 }
             }
         }
     }
+
+    // Fail-closed if ANY declared elastic object was dropped to 0 cells on the FDM grid (P1.7).
+    for (m_idx, row) in rows.iter().enumerate() {
+        if cell_counts[m_idx] == 0 {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "elastic_object_unresolved_on_fdm_grid: elastic object '{}' (geometry '{}') mapped to 0 cells on mechanical grid {:?} with cell size {:?} m; refine cell_size so every declared elastic body spans >= 1 cell (or >= 2 cells in 3D Virieux)",
+                    row.resolved.object_id, row.resolved.geometry_name, mech_cells, cell_size
+                )],
+            });
+        }
+    }
     let has_air_voids = material_id_mask.iter().any(|&id| id == 0);
 
-    // Build exact face-adjacency graph across material IDs (respecting periodic axes).
     let pbc_periodic = problem.pbc.as_ref().map_or([false; 3], |pbc| {
         [
             matches!(pbc.axes[0], AxisBoundary::Periodic),
@@ -2302,70 +3169,154 @@ pub(crate) fn lower_fdm_mechanics(
             matches!(pbc.axes[2], AxisBoundary::Periodic),
         ]
     });
-    let mut adj_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); rows.len()];
-    let mut dsu = DisjointSet::new(rows.len());
-    let mut link_cells = |a_id: u16, b_id: u16| {
-        if a_id > 0 && b_id > 0 && a_id != b_id {
-            let ia = (a_id - 1) as usize;
-            let ib = (b_id - 1) as usize;
-            adj_sets[ia].insert(ib);
-            adj_sets[ib].insert(ia);
-            dsu.union(ia, ib);
-        }
-    };
-    for iz in 0..nz {
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let id = material_id_mask[(iz * ny + iy) * nx + ix];
-                if id == 0 {
+
+    // Compute exact localized 4-cell Virieux shear-edge stabilizers (P1.3).
+    let interface_cell_thetas =
+        compute_fdm_interface_thetas([nx, ny, nz], pbc_periodic, &material_id_mask, &mut rows);
+
+    // Build exact 3D active-voxel connected components via BFS on material_id_mask (P1.6).
+    let cell_vol = cell_size[0] * cell_size[1] * cell_size[2];
+    let mut visited = vec![false; total_cells];
+    let mut components: Vec<MechanicalComponentInfo> = Vec::new();
+    let mut queue: VecDeque<(usize, usize, usize)> = VecDeque::new();
+    for sz in 0..nz {
+        for sy in 0..ny {
+            for sx in 0..nx {
+                let start_flat = (sz * ny + sy) * nx + sx;
+                if visited[start_flat] || material_id_mask[start_flat] == 0 {
                     continue;
                 }
-                if ix + 1 < nx {
-                    link_cells(id, material_id_mask[(iz * ny + iy) * nx + (ix + 1)]);
-                } else if pbc_periodic[0] && nx > 1 {
-                    link_cells(id, material_id_mask[(iz * ny + iy) * nx]);
+                visited[start_flat] = true;
+                queue.push_back((sx, sy, sz));
+                let mut mat_vols: BTreeMap<usize, f64> = BTreeMap::new();
+                let mut total_island_cells = 0u64;
+                let mut sum_pos = [0.0_f64; 3];
+                let mut bmin = [f64::INFINITY; 3];
+                let mut bmax = [f64::NEG_INFINITY; 3];
+                let mut touches_global = [false; 6];
+                let mut touches_obj: BTreeMap<usize, [bool; 6]> = BTreeMap::new();
+
+                while let Some((ix, iy, iz)) = queue.pop_front() {
+                    let flat = (iz * ny + iy) * nx + ix;
+                    let m_idx = (material_id_mask[flat] - 1) as usize;
+                    *mat_vols.entry(m_idx).or_insert(0.0) += cell_vol;
+                    total_island_cells += 1;
+
+                    let x0 = mech_origin_m[0] + (ix as f64) * cell_size[0];
+                    let y0 = mech_origin_m[1] + (iy as f64) * cell_size[1];
+                    let z0 = mech_origin_m[2] + (iz as f64) * cell_size[2];
+                    sum_pos[0] += x0 + 0.5 * cell_size[0];
+                    sum_pos[1] += y0 + 0.5 * cell_size[1];
+                    sum_pos[2] += z0 + 0.5 * cell_size[2];
+                    bmin[0] = bmin[0].min(x0);
+                    bmin[1] = bmin[1].min(y0);
+                    bmin[2] = bmin[2].min(z0);
+                    bmax[0] = bmax[0].max(x0 + cell_size[0]);
+                    bmax[1] = bmax[1].max(y0 + cell_size[1]);
+                    bmax[2] = bmax[2].max(z0 + cell_size[2]);
+
+                    if !pbc_periodic[0] && ix == 0 {
+                        touches_global[0] = true;
+                    }
+                    if !pbc_periodic[0] && ix + 1 == nx {
+                        touches_global[1] = true;
+                    }
+                    if !pbc_periodic[1] && iy == 0 {
+                        touches_global[2] = true;
+                    }
+                    if !pbc_periodic[1] && iy + 1 == ny {
+                        touches_global[3] = true;
+                    }
+                    if !pbc_periodic[2] && iz == 0 {
+                        touches_global[4] = true;
+                    }
+                    if !pbc_periodic[2] && iz + 1 == nz {
+                        touches_global[5] = true;
+                    }
+                    let ofaces = touches_obj.entry(m_idx).or_insert([false; 6]);
+                    if !pbc_periodic[0] && ix == obj_cell_min[m_idx][0] {
+                        ofaces[0] = true;
+                    }
+                    if !pbc_periodic[0] && ix == obj_cell_max[m_idx][0] {
+                        ofaces[1] = true;
+                    }
+                    if !pbc_periodic[1] && iy == obj_cell_min[m_idx][1] {
+                        ofaces[2] = true;
+                    }
+                    if !pbc_periodic[1] && iy == obj_cell_max[m_idx][1] {
+                        ofaces[3] = true;
+                    }
+                    if !pbc_periodic[2] && iz == obj_cell_min[m_idx][2] {
+                        ofaces[4] = true;
+                    }
+                    if !pbc_periodic[2] && iz == obj_cell_max[m_idx][2] {
+                        ofaces[5] = true;
+                    }
+
+                    // 6-connected active-voxel neighbors (with PBC wrapping).
+                    let nbrs = [
+                        (ix as isize - 1, iy as isize, iz as isize),
+                        (ix as isize + 1, iy as isize, iz as isize),
+                        (ix as isize, iy as isize - 1, iz as isize),
+                        (ix as isize, iy as isize + 1, iz as isize),
+                        (ix as isize, iy as isize, iz as isize - 1),
+                        (ix as isize, iy as isize, iz as isize + 1),
+                    ];
+                    for (nx_i, ny_i, nz_i) in nbrs {
+                        let rx = if nx_i >= 0 && (nx_i as usize) < nx {
+                            Some(nx_i as usize)
+                        } else if pbc_periodic[0] && nx > 1 {
+                            Some(nx_i.rem_euclid(nx as isize) as usize)
+                        } else {
+                            None
+                        };
+                        let ry = if ny_i >= 0 && (ny_i as usize) < ny {
+                            Some(ny_i as usize)
+                        } else if pbc_periodic[1] && ny > 1 {
+                            Some(ny_i.rem_euclid(ny as isize) as usize)
+                        } else {
+                            None
+                        };
+                        let rz = if nz_i >= 0 && (nz_i as usize) < nz {
+                            Some(nz_i as usize)
+                        } else if pbc_periodic[2] && nz > 1 {
+                            Some(nz_i.rem_euclid(nz as isize) as usize)
+                        } else {
+                            None
+                        };
+                        if let (Some(cx), Some(cy), Some(cz)) = (rx, ry, rz) {
+                            let nflat = (cz * ny + cy) * nx + cx;
+                            if !visited[nflat] && material_id_mask[nflat] > 0 {
+                                visited[nflat] = true;
+                                queue.push_back((cx, cy, cz));
+                            }
+                        }
+                    }
                 }
-                if iy + 1 < ny {
-                    link_cells(id, material_id_mask[(iz * ny + (iy + 1)) * nx + ix]);
-                } else if pbc_periodic[1] && ny > 1 {
-                    link_cells(id, material_id_mask[(iz * ny) * nx + ix]);
+
+                let inv_cnt = 1.0 / (total_island_cells.max(1) as f64);
+                let member_indices: Vec<usize> = mat_vols.keys().copied().collect();
+                let mut aliases = BTreeSet::new();
+                for &m_idx in &member_indices {
+                    let r = &rows[m_idx].resolved;
+                    aliases.extend(object_aliases(problem, &r.object_id, &r.geometry_name));
                 }
-                if iz + 1 < nz {
-                    link_cells(id, material_id_mask[((iz + 1) * ny + iy) * nx + ix]);
-                } else if pbc_periodic[2] && nz > 1 {
-                    link_cells(id, material_id_mask[iy * nx + ix]);
-                }
+                components.push(MechanicalComponentInfo {
+                    material_volumes: mat_vols,
+                    centroid: [
+                        sum_pos[0] * inv_cnt,
+                        sum_pos[1] * inv_cnt,
+                        sum_pos[2] * inv_cnt,
+                    ],
+                    bbox: (bmin, bmax),
+                    touches_global_face: touches_global,
+                    touches_object_face: touches_obj,
+                    member_indices,
+                    aliases,
+                });
             }
         }
     }
-
-    // Compute conditional interface stabilizer theta_c for each material (06 §1.1).
-    let c_labs: Vec<Mat6> = rows.iter().map(|r| r.c_lab).collect();
-    for i in 0..rows.len() {
-        let adj_refs: Vec<&Mat6> = adj_sets[i].iter().map(|&j| &c_labs[j]).collect();
-        let (theta_c, active) = compute_conditional_interface_theta(&c_labs[i], &adj_refs);
-        rows[i].resolved.theta_c = theta_c;
-        rows[i].resolved.interface_stabilizer_active = active;
-    }
-
-    // Group connected mechanical components and compute object volumes.
-    let mut comp_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for i in 0..rows.len() {
-        let root = dsu.find(i);
-        comp_map.entry(root).or_default().push(i);
-    }
-    let components: Vec<Vec<usize>> = comp_map.into_values().collect();
-    let cell_vol = cell_size[0] * cell_size[1] * cell_size[2];
-    let object_volumes: Vec<f64> = (0..rows.len())
-        .map(|i| {
-            if cell_counts[i] > 0 {
-                (cell_counts[i] as f64) * cell_vol
-            } else {
-                let (bmin, bmax) = object_bounds[i];
-                ((bmax[0] - bmin[0]) * (bmax[1] - bmin[1]) * (bmax[2] - bmin[2])).max(cell_vol)
-            }
-        })
-        .collect();
 
     // Layout selection: N_z == 1 -> automatic PlaneStress2D!
     let policy = extract_mechanical_policy(problem);
@@ -2385,6 +3336,8 @@ pub(crate) fn lower_fdm_mechanics(
 
     let materials_resolved: Vec<ResolvedElasticMaterialPlanIR> =
         rows.iter().map(|r| r.resolved.clone()).collect();
+    let propagated_axes_by_mat: Vec<Option<[[f64; 3]; 2]>> =
+        rows.iter().map(|r| r.propagated_cubic_axes).collect();
 
     if matches!(
         layout,
@@ -2493,16 +3446,40 @@ pub(crate) fn lower_fdm_mechanics(
         }
     };
 
-    // Multi-component Fredholm rotational-torque solvability check (06 §1.6).
+    // Fail-closed explicit mechanical_dt CFL check for explicit / IMEX-z modes (P1.2).
+    if matches!(
+        mode,
+        FdmMechanicalModeIR::VerletSubcycled | FdmMechanicalModeIR::ImexZHevi
+    ) {
+        if let Some(dt_user) = mechanical_dt {
+            let dt_limit = if mode == FdmMechanicalModeIR::ImexZHevi {
+                dt_imex_z_cfl_s
+            } else {
+                dt_explicit_cfl_s
+            };
+            if dt_user > dt_limit * (1.0 + 1e-12) {
+                return Err(PlanError {
+                    reasons: vec![format!(
+                        "explicit_mechanical_dt_exceeds_cfl_limit: requested mechanical_dt={dt_user:.3e} s exceeds stability limit {dt_limit:.3e} s for FDM mode {:?} ({:.2}x limit); reduce mechanical_dt, omit it for automatic CFL selection, or switch to implicit_hht",
+                        mode,
+                        dt_user / dt_limit.max(1e-30),
+                    )],
+                });
+            }
+        }
+    }
+
+    // Multi-component Fredholm equilibrium & rotational-torque contract (06 §1.6).
     let fredholm = evaluate_multicomponent_fredholm(
         problem,
         &materials_resolved,
+        &propagated_axes_by_mat,
         &components,
-        &object_volumes,
+        &[],
         mode == FdmMechanicalModeIR::Quasistatic,
     )?;
 
-    // Linear solver selection & SpectralZThomasPcg eligibility guard (Test 2b/2c/2d).
+    // Linear solver selection, SpectralZThomasPcg guard, & manual scheme/solver compatibility (P2.2).
     let lateral_periodic = pbc_periodic[0] && pbc_periodic[1];
     let spectral_eligible = lateral_periodic && !has_air_voids && mech_cells[2] > 1;
     let (requested_linear_solver, resolved_linear_solver) = match policy.mechanical_solver.as_deref()
@@ -2561,15 +3538,58 @@ pub(crate) fn lower_fdm_mechanics(
         }
     };
 
-    let dt_mech_eff = mechanical_dt.unwrap_or(match mode {
-        FdmMechanicalModeIR::ImexZHevi => dt_imex_z_cfl_s,
-        _ => dt_explicit_cfl_s,
-    });
-    let subcycle_ratio_k = match mag_fixed_timestep {
-        Some(dt_mag) if dt_mag > 0.0 && dt_mech_eff > 0.0 => {
-            (dt_mag / dt_mech_eff).ceil().clamp(1.0, 100_000.0) as u32
+    if requested_linear_solver != FdmMechanicalSolverKindIR::Auto {
+        let mode_is_explicit = matches!(
+            mode,
+            FdmMechanicalModeIR::VerletSubcycled | FdmMechanicalModeIR::PrescribedStrain
+        );
+        if mode_is_explicit && requested_linear_solver != FdmMechanicalSolverKindIR::ExplicitOnly {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "fdm_incompatible_mechanical_scheme_and_solver: explicit FDM mode {:?} cannot use linear solver {:?}; omit mechanical_solver ('auto') or specify 'explicit_only'",
+                    mode, requested_linear_solver
+                )],
+            });
         }
-        _ => 1,
+        if !mode_is_explicit && requested_linear_solver == FdmMechanicalSolverKindIR::ExplicitOnly {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "fdm_incompatible_mechanical_scheme_and_solver: implicit/quasistatic FDM mode {:?} requires a linear solver and cannot use 'explicit_only'",
+                    mode
+                )],
+            });
+        }
+    }
+
+    // Exact subcycle ratio K with fail-closed overflow guard (P1.2).
+    let subcycle_ratio_k = match mode {
+        FdmMechanicalModeIR::Quasistatic | FdmMechanicalModeIR::PrescribedStrain => 1,
+        FdmMechanicalModeIR::VerletSubcycled
+        | FdmMechanicalModeIR::ImexZHevi
+        | FdmMechanicalModeIR::ImplicitHht => {
+            let dt_mech_eff = match mode {
+                FdmMechanicalModeIR::ImexZHevi => mechanical_dt.unwrap_or(dt_imex_z_cfl_s),
+                FdmMechanicalModeIR::VerletSubcycled => mechanical_dt.unwrap_or(dt_explicit_cfl_s),
+                FdmMechanicalModeIR::ImplicitHht => {
+                    mechanical_dt.unwrap_or_else(|| mag_fixed_timestep.unwrap_or(dt_imex_z_cfl_s))
+                }
+                _ => dt_explicit_cfl_s,
+            };
+            match mag_fixed_timestep {
+                Some(dt_mag) if dt_mag > 0.0 && dt_mech_eff > 0.0 => {
+                    let ratio_f64 = (dt_mag / dt_mech_eff).ceil();
+                    if !ratio_f64.is_finite() || ratio_f64 > 100_000.0 {
+                        return Err(PlanError {
+                            reasons: vec![format!(
+                                "subcycle_ratio_exceeds_limit: required mechanical subcycle ratio ceil(dt_mag / dt_mech) = {ratio_f64:.0} exceeds maximum 100000 (dt_mag={dt_mag:.3e} s, dt_mech={dt_mech_eff:.3e} s); reduce magnetic timestep, refine/coarsen grid, or switch to imex_z / implicit_hht"
+                            )],
+                        });
+                    }
+                    ratio_f64.max(1.0) as u32
+                }
+                _ => 1,
+            }
+        }
     };
 
     let boundary_conditions = problem
@@ -2602,17 +3622,17 @@ pub(crate) fn lower_fdm_mechanics(
 
     let acoustic_drives = resolve_acoustic_drives(problem)?;
     let (thermal_temperature_k, thermal_rng_seed) = resolve_thermal_bath(problem);
-    let absorbing_layers: Vec<_> = problem
-        .elasticity_modules
-        .iter()
-        .filter_map(|m| m.absorbing_boundary.clone())
-        .collect();
+    let absorbing_layers = resolve_absorbing_layers(problem, &rows);
 
     let mut delta_kc1_by_object = BTreeMap::new();
-    for m in &materials_resolved {
+    let mut cubic_axes_by_object = BTreeMap::new();
+    for (idx, m) in materials_resolved.iter().enumerate() {
         if m.is_ferromagnet && m.delta_kc1_ms_j_m3 != 0.0 {
             for alias in object_aliases(problem, &m.object_id, &m.geometry_name) {
-                delta_kc1_by_object.insert(alias, m.delta_kc1_ms_j_m3);
+                delta_kc1_by_object.insert(alias.clone(), m.delta_kc1_ms_j_m3);
+                if let Some(axes) = propagated_axes_by_mat[idx] {
+                    cubic_axes_by_object.insert(alias, axes);
+                }
             }
         }
     }
@@ -2639,6 +3659,7 @@ pub(crate) fn lower_fdm_mechanics(
             material_id_mask,
             has_air_voids,
             materials_voigt_lab: materials_resolved,
+            interface_cell_thetas,
             boundary_conditions,
             acoustic_drives,
             loads: problem.mechanical_loads.clone(),
@@ -2662,6 +3683,7 @@ pub(crate) fn lower_fdm_mechanics(
         legacy_mel_b2: None,
         legacy_mel_uniform_strain: None,
         delta_kc1_by_object,
+        cubic_axes_by_object,
     })
 }
 
@@ -2673,6 +3695,7 @@ pub(crate) struct FemMechanicsLoweringOutput {
     pub magnetoelastic: Option<FemMagnetoelasticPlanIR>,
     pub mechanics: Option<FemMechanicalPlanIR>,
     pub delta_kc1_by_object: BTreeMap<String, f64>,
+    pub cubic_axes_by_object: BTreeMap<String, [[f64; 3]; 2]>,
 }
 
 fn cell_volume(mesh: &MeshIR, cell_idx: usize) -> f64 {
@@ -2716,6 +3739,62 @@ fn cell_volume(mesh: &MeshIR, cell_idx: usize) -> f64 {
     }
 }
 
+fn cell_faces_nodes(cell_type: FemCellTypeIR, nodes: &[u32]) -> Vec<Vec<u32>> {
+    match cell_type {
+        FemCellTypeIR::Tet4 if nodes.len() >= 4 => vec![
+            vec![nodes[0], nodes[1], nodes[2]],
+            vec![nodes[0], nodes[1], nodes[3]],
+            vec![nodes[0], nodes[2], nodes[3]],
+            vec![nodes[1], nodes[2], nodes[3]],
+        ],
+        FemCellTypeIR::Hex8 if nodes.len() >= 8 => vec![
+            vec![nodes[0], nodes[1], nodes[2], nodes[3]],
+            vec![nodes[4], nodes[5], nodes[6], nodes[7]],
+            vec![nodes[0], nodes[1], nodes[5], nodes[4]],
+            vec![nodes[1], nodes[2], nodes[6], nodes[5]],
+            vec![nodes[2], nodes[3], nodes[7], nodes[6]],
+            vec![nodes[3], nodes[0], nodes[4], nodes[7]],
+        ],
+        FemCellTypeIR::Prism6 if nodes.len() >= 6 => vec![
+            vec![nodes[0], nodes[1], nodes[2]],
+            vec![nodes[3], nodes[4], nodes[5]],
+            vec![nodes[0], nodes[1], nodes[4], nodes[3]],
+            vec![nodes[1], nodes[2], nodes[5], nodes[4]],
+            vec![nodes[2], nodes[0], nodes[3], nodes[5]],
+        ],
+        FemCellTypeIR::Pyramid5 if nodes.len() >= 5 => vec![
+            vec![nodes[0], nodes[1], nodes[2], nodes[3]],
+            vec![nodes[0], nodes[1], nodes[4]],
+            vec![nodes[1], nodes[2], nodes[4]],
+            vec![nodes[2], nodes[3], nodes[4]],
+            vec![nodes[3], nodes[0], nodes[4]],
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn polygon_face_area(mesh: &MeshIR, face_nodes: &[u32]) -> f64 {
+    if face_nodes.len() < 3 {
+        return 0.0;
+    }
+    let Some(&p0) = mesh.nodes.get(face_nodes[0] as usize) else {
+        return 0.0;
+    };
+    let mut area = 0.0_f64;
+    for k in 1..(face_nodes.len() - 1) {
+        let (Some(&p1), Some(&p2)) = (
+            mesh.nodes.get(face_nodes[k] as usize),
+            mesh.nodes.get(face_nodes[k + 1] as usize),
+        ) else {
+            return 0.0;
+        };
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        area += 0.5 * norm3(cross3(e1, e2));
+    }
+    area
+}
+
 pub(crate) fn lower_fem_v2_mechanics(
     problem: &ProblemIR,
     mesh: &MeshIR,
@@ -2729,6 +3808,8 @@ pub(crate) fn lower_fem_v2_mechanics(
     let rows = build_resolved_materials(problem)?;
     let materials: Vec<ResolvedElasticMaterialPlanIR> =
         rows.iter().map(|r| r.resolved.clone()).collect();
+    let propagated_axes_by_mat: Vec<Option<[[f64; 3]; 2]>> =
+        rows.iter().map(|r| r.propagated_cubic_axes).collect();
     if materials.is_empty() {
         return Err(PlanError {
             reasons: vec![
@@ -2882,45 +3963,16 @@ pub(crate) fn lower_fem_v2_mechanics(
     let mut mat_has_tet = vec![false; materials.len()];
     let mut mat_has_tet4 = vec![false; materials.len()];
     let mut mat_has_tet10 = vec![false; materials.len()];
-    let mut object_volumes = vec![0.0_f64; materials.len()];
 
-    // Build connected components across mechanical objects via shared mesh vertices AND
-    // coincident interface coordinates (shared-domain FEM segmentation splits shared interface
-    // nodes into duplicate coincident vertices per object segment for discontinuous M).
-    let mut bmin = [f64::INFINITY; 3];
-    let mut bmax = [f64::NEG_INFINITY; 3];
-    for p in &mesh.nodes {
-        for a in 0..3 {
-            bmin[a] = bmin[a].min(p[a]);
-            bmax[a] = bmax[a].max(p[a]);
-        }
-    }
-    let diag = ((bmax[0] - bmin[0]).powi(2)
-        + (bmax[1] - bmin[1]).powi(2)
-        + (bmax[2] - bmin[2]).powi(2))
-    .sqrt();
-    let coord_tol = if diag.is_finite() && diag > 0.0 {
-        (diag * 1e-9).max(1e-18)
-    } else {
-        1e-15
-    };
-    let quantize_coord = |p: [f64; 3]| -> [i64; 3] {
-        [
-            (p[0] / coord_tol).round() as i64,
-            (p[1] / coord_tol).round() as i64,
-            (p[2] / coord_tol).round() as i64,
-        ]
-    };
-
-    let mut dsu = DisjointSet::new(materials.len());
-    let mut node_owner: BTreeMap<u32, usize> = BTreeMap::new();
-    let mut coord_owner: BTreeMap<[i64; 3], usize> = BTreeMap::new();
+    let mut glob_bmin = [f64::INFINITY; 3];
+    let mut glob_bmax = [f64::NEG_INFINITY; 3];
+    let mut obj_bmin = vec![[f64::INFINITY; 3]; materials.len()];
+    let mut obj_bmax = vec![[f64::NEG_INFINITY; 3]; materials.len()];
     for ci in 0..cell_count {
         let Some(m_idx) = cell_to_mat[ci] else {
             continue;
         };
         mat_cell_counts[m_idx] += 1;
-        object_volumes[m_idx] += cell_volume(mesh, ci);
         match mesh.cells.types[ci] {
             FemCellTypeIR::Tet4 => {
                 mat_has_tet[m_idx] = true;
@@ -2940,17 +3992,12 @@ pub(crate) fn lower_fem_v2_mechanics(
         let start = mesh.cells.offsets.get(ci).copied().unwrap_or(0) as usize;
         let end = mesh.cells.offsets.get(ci + 1).copied().unwrap_or(start as u32) as usize;
         for &node_id in &mesh.cells.nodes[start..end.min(mesh.cells.nodes.len())] {
-            if let Some(&prev) = node_owner.get(&node_id) {
-                dsu.union(prev, m_idx);
-            } else {
-                node_owner.insert(node_id, m_idx);
-            }
             if let Some(&pos) = mesh.nodes.get(node_id as usize) {
-                let key = quantize_coord(pos);
-                if let Some(&prev) = coord_owner.get(&key) {
-                    dsu.union(prev, m_idx);
-                } else {
-                    coord_owner.insert(key, m_idx);
+                for a in 0..3 {
+                    glob_bmin[a] = glob_bmin[a].min(pos[a]);
+                    glob_bmax[a] = glob_bmax[a].max(pos[a]);
+                    obj_bmin[m_idx][a] = obj_bmin[m_idx][a].min(pos[a]);
+                    obj_bmax[m_idx][a] = obj_bmax[m_idx][a].max(pos[a]);
                 }
             }
         }
@@ -2984,16 +4031,203 @@ pub(crate) fn lower_fem_v2_mechanics(
         return Err(PlanError { reasons: errors });
     }
 
-    // Group connected mechanical components.
-    let mut comp_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for i in 0..materials.len() {
-        let root = dsu.find(i);
-        comp_map.entry(root).or_default().push(i);
+    // Build FEM face-bonded connected components (P1.6):
+    // Merge elements into the same rigid-body component ONLY when they share a non-degenerate
+    // face (>= 3 non-collinear shared/coincident vertices with area > 1e-24 m^2).
+    // Tight tolerance (1e-11 * diag) matches split-node conformal interfaces without bridging real gaps!
+    let diag = ((glob_bmax[0] - glob_bmin[0]).powi(2)
+        + (glob_bmax[1] - glob_bmin[1]).powi(2)
+        + (glob_bmax[2] - glob_bmin[2]).powi(2))
+    .sqrt();
+    let coord_tol = if diag.is_finite() && diag > 0.0 {
+        (diag * 1e-11).max(1e-20)
+    } else {
+        1e-18
+    };
+    let face_tol = if diag.is_finite() && diag > 0.0 {
+        (diag * 1e-6).max(1e-15)
+    } else {
+        1e-12
+    };
+    let quantize_coord = |p: [f64; 3]| -> [i64; 3] {
+        [
+            (p[0] / coord_tol).round() as i64,
+            (p[1] / coord_tol).round() as i64,
+            (p[2] / coord_tol).round() as i64,
+        ]
+    };
+
+    let mut cell_dsu = DisjointSet::new(cell_count);
+    let mut face_owner_cell: BTreeMap<Vec<[i64; 3]>, usize> = BTreeMap::new();
+    for ci in 0..cell_count {
+        if cell_to_mat[ci].is_none() {
+            continue;
+        }
+        let start = mesh.cells.offsets.get(ci).copied().unwrap_or(0) as usize;
+        let end = mesh.cells.offsets.get(ci + 1).copied().unwrap_or(start as u32) as usize;
+        let nodes = &mesh.cells.nodes[start..end.min(mesh.cells.nodes.len())];
+        for face in cell_faces_nodes(mesh.cells.types[ci], nodes) {
+            if polygon_face_area(mesh, &face) <= 1e-24 {
+                continue;
+            }
+            let mut qverts: Vec<[i64; 3]> = face
+                .iter()
+                .filter_map(|&nid| mesh.nodes.get(nid as usize).map(|&p| quantize_coord(p)))
+                .collect();
+            qverts.sort_unstable();
+            qverts.dedup();
+            if qverts.len() < 3 {
+                continue;
+            }
+            if let Some(&prev_ci) = face_owner_cell.get(&qverts) {
+                cell_dsu.union(prev_ci, ci);
+            } else {
+                face_owner_cell.insert(qverts, ci);
+            }
+        }
     }
-    let components: Vec<Vec<usize>> = comp_map.into_values().collect();
-    for v in &mut object_volumes {
-        if *v <= 0.0 {
-            *v = 1e-24;
+
+    let mut root_to_comp_idx: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut comp_cells: Vec<Vec<usize>> = Vec::new();
+    for ci in 0..cell_count {
+        if cell_to_mat[ci].is_none() {
+            continue;
+        }
+        let root = cell_dsu.find(ci);
+        let comp_idx = *root_to_comp_idx.entry(root).or_insert_with(|| {
+            let idx = comp_cells.len();
+            comp_cells.push(Vec::new());
+            idx
+        });
+        comp_cells[comp_idx].push(ci);
+    }
+
+    let mut components: Vec<MechanicalComponentInfo> = Vec::with_capacity(comp_cells.len());
+    let mut vertex_components: BTreeMap<[i64; 3], (BTreeSet<usize>, [f64; 3])> = BTreeMap::new();
+    for (comp_idx, cells) in comp_cells.iter().enumerate() {
+        let mut mat_vols: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut total_vol = 0.0_f64;
+        let mut weighted_center = [0.0_f64; 3];
+        let mut bmin = [f64::INFINITY; 3];
+        let mut bmax = [f64::NEG_INFINITY; 3];
+        let mut touches_global = [false; 6];
+        let mut touches_obj: BTreeMap<usize, [bool; 6]> = BTreeMap::new();
+
+        for &ci in cells {
+            let m_idx = cell_to_mat[ci].expect("active mechanical cell");
+            let vol = cell_volume(mesh, ci).max(1e-30);
+            *mat_vols.entry(m_idx).or_insert(0.0) += vol;
+            total_vol += vol;
+
+            let start = mesh.cells.offsets.get(ci).copied().unwrap_or(0) as usize;
+            let end = mesh.cells.offsets.get(ci + 1).copied().unwrap_or(start as u32) as usize;
+            let nodes = &mesh.cells.nodes[start..end.min(mesh.cells.nodes.len())];
+            let mut csum = [0.0_f64; 3];
+            let mut ncnt = 0usize;
+            let ofaces = touches_obj.entry(m_idx).or_insert([false; 6]);
+            for &nid in nodes {
+                if let Some(&pos) = mesh.nodes.get(nid as usize) {
+                    for a in 0..3 {
+                        csum[a] += pos[a];
+                        bmin[a] = bmin[a].min(pos[a]);
+                        bmax[a] = bmax[a].max(pos[a]);
+                    }
+                    ncnt += 1;
+                    if (pos[0] - glob_bmin[0]).abs() <= face_tol {
+                        touches_global[0] = true;
+                    }
+                    if (pos[0] - glob_bmax[0]).abs() <= face_tol {
+                        touches_global[1] = true;
+                    }
+                    if (pos[1] - glob_bmin[1]).abs() <= face_tol {
+                        touches_global[2] = true;
+                    }
+                    if (pos[1] - glob_bmax[1]).abs() <= face_tol {
+                        touches_global[3] = true;
+                    }
+                    if (pos[2] - glob_bmin[2]).abs() <= face_tol {
+                        touches_global[4] = true;
+                    }
+                    if (pos[2] - glob_bmax[2]).abs() <= face_tol {
+                        touches_global[5] = true;
+                    }
+                    if (pos[0] - obj_bmin[m_idx][0]).abs() <= face_tol {
+                        ofaces[0] = true;
+                    }
+                    if (pos[0] - obj_bmax[m_idx][0]).abs() <= face_tol {
+                        ofaces[1] = true;
+                    }
+                    if (pos[1] - obj_bmin[m_idx][1]).abs() <= face_tol {
+                        ofaces[2] = true;
+                    }
+                    if (pos[1] - obj_bmax[m_idx][1]).abs() <= face_tol {
+                        ofaces[3] = true;
+                    }
+                    if (pos[2] - obj_bmin[m_idx][2]).abs() <= face_tol {
+                        ofaces[4] = true;
+                    }
+                    if (pos[2] - obj_bmax[m_idx][2]).abs() <= face_tol {
+                        ofaces[5] = true;
+                    }
+                    let qk = quantize_coord(pos);
+                    let entry = vertex_components
+                        .entry(qk)
+                        .or_insert_with(|| (BTreeSet::new(), pos));
+                    entry.0.insert(comp_idx);
+                }
+            }
+            if ncnt > 0 {
+                let inv_n = 1.0 / (ncnt as f64);
+                for a in 0..3 {
+                    weighted_center[a] += vol * csum[a] * inv_n;
+                }
+            }
+        }
+        let centroid = if total_vol > 0.0 {
+            [
+                weighted_center[0] / total_vol,
+                weighted_center[1] / total_vol,
+                weighted_center[2] / total_vol,
+            ]
+        } else {
+            [
+                0.5 * (bmin[0] + bmax[0]),
+                0.5 * (bmin[1] + bmax[1]),
+                0.5 * (bmin[2] + bmax[2]),
+            ]
+        };
+        let member_indices: Vec<usize> = mat_vols.keys().copied().collect();
+        let mut aliases = BTreeSet::new();
+        for &m_idx in &member_indices {
+            let mat = &materials[m_idx];
+            aliases.extend(object_aliases(problem, &mat.object_id, &mat.geometry_name));
+        }
+        components.push(MechanicalComponentInfo {
+            material_volumes: mat_vols,
+            centroid,
+            bbox: (bmin, bmax),
+            touches_global_face: touches_global,
+            touches_object_face: touches_obj,
+            member_indices,
+            aliases,
+        });
+    }
+
+    // Collect shared-vertex contact hinges between distinct face-bonded components.
+    // Single-point contact -> 3 translation constraints (12 - 3 = 9 RBMs);
+    // Single-edge contact -> 5 constraints (12 - 5 = 7 RBMs).
+    let mut shared_contacts: Vec<SharedContactPoint> = Vec::new();
+    for (comp_set, point) in vertex_components.values() {
+        if comp_set.len() >= 2 {
+            let list: Vec<usize> = comp_set.iter().copied().collect();
+            let first = list[0];
+            for &other in &list[1..] {
+                shared_contacts.push(SharedContactPoint {
+                    comp_a: first,
+                    comp_b: other,
+                    point: *point,
+                });
+            }
         }
     }
 
@@ -3061,12 +4295,13 @@ pub(crate) fn lower_fem_v2_mechanics(
             }
         };
 
-    // Multi-component Fredholm rotational-torque solvability check (06 §1.6).
+    // Multi-component Fredholm equilibrium & rotational-torque contract (06 §1.6).
     let fredholm = evaluate_multicomponent_fredholm(
         problem,
         &materials,
+        &propagated_axes_by_mat,
         &components,
-        &object_volumes,
+        &shared_contacts,
         mode == FemMechanicalModeIR::QuasistaticElasticity,
     )?;
 
@@ -3115,13 +4350,38 @@ pub(crate) fn lower_fem_v2_mechanics(
         }
     };
 
+    // Manual FEM scheme/solver compatibility guard (P2.2).
+    if requested_linear_solver != FemMechanicalSolverKindIR::Auto {
+        let scheme_is_explicit = matches!(
+            time_scheme,
+            FemMechanicalTimeSchemeIR::CentralDifference
+                | FemMechanicalTimeSchemeIR::PrescribedStrain
+        );
+        if scheme_is_explicit
+            && requested_linear_solver != FemMechanicalSolverKindIR::ExplicitLumpedMass
+        {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "fem_incompatible_mechanical_scheme_and_solver: explicit FEM scheme {:?} cannot use linear solver {:?}; omit mechanical_solver ('auto') or specify 'explicit_lumped_mass'",
+                    time_scheme, requested_linear_solver
+                )],
+            });
+        }
+        if !scheme_is_explicit
+            && requested_linear_solver == FemMechanicalSolverKindIR::ExplicitLumpedMass
+        {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "fem_incompatible_mechanical_scheme_and_solver: implicit/quasistatic FEM scheme {:?} requires a linear solver and cannot use 'explicit_lumped_mass'",
+                    time_scheme
+                )],
+            });
+        }
+    }
+
     let acoustic_drives = resolve_acoustic_drives(problem)?;
     let (thermal_temperature_k, thermal_rng_seed) = resolve_thermal_bath(problem);
-    let absorbing_boundaries: Vec<_> = problem
-        .elasticity_modules
-        .iter()
-        .filter_map(|m| m.absorbing_boundary.clone())
-        .collect();
+    let absorbing_boundaries = resolve_absorbing_layers(problem, &rows);
     let mech_object_ids: Vec<String> = materials.iter().map(|m| m.object_id.clone()).collect();
 
     // Synthesize backward-compatible primary body/material/law fields from first FM (or first) object.
@@ -3175,10 +4435,14 @@ pub(crate) fn lower_fem_v2_mechanics(
     });
 
     let mut delta_kc1_by_object = BTreeMap::new();
-    for m in &materials {
+    let mut cubic_axes_by_object = BTreeMap::new();
+    for (idx, m) in materials.iter().enumerate() {
         if m.is_ferromagnet && m.delta_kc1_ms_j_m3 != 0.0 {
             for alias in object_aliases(problem, &m.object_id, &m.geometry_name) {
-                delta_kc1_by_object.insert(alias, m.delta_kc1_ms_j_m3);
+                delta_kc1_by_object.insert(alias.clone(), m.delta_kc1_ms_j_m3);
+                if let Some(axes) = propagated_axes_by_mat[idx] {
+                    cubic_axes_by_object.insert(alias, axes);
+                }
             }
         }
     }
@@ -3212,5 +4476,6 @@ pub(crate) fn lower_fem_v2_mechanics(
             absorbing_boundaries,
         }),
         delta_kc1_by_object,
+        cubic_axes_by_object,
     })
 }

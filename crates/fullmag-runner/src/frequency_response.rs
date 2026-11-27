@@ -331,6 +331,7 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     interrupt_requested: Option<&AtomicBool>,
     on_step: Option<&mut dyn FnMut(StepUpdate) -> StepAction>,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fem_frequency_response_mechanics_execution_support(plan)?;
     validate_frequency_response_artifact_identity(plan, artifact_identity)?;
     let fem_mesh_generation_id = stage_context.generation_id();
     let mut on_step = on_step;

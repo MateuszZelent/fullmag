@@ -201,10 +201,14 @@ bonded heterostructure interface $\Gamma_{\text{FM/NM}}$ ($\mathbf{n} \equiv \ma
 
 ```{math}
 :label: eq-mel-free-surface-traction
-\left(\boldsymbol{\sigma}^{\text{el}} + \boldsymbol{\sigma}^{\text{visc}}\right) \cdot \mathbf{n}
+\left(\boldsymbol{\sigma}^{\text{el}} + \boldsymbol{\sigma}^{\text{visc}} + \boldsymbol{\sigma}^{\text{drive}}\right) \cdot \mathbf{n}
 = -\left(\boldsymbol{\sigma}^{\text{mel}} + \boldsymbol{\sigma}^{\text{rot}}\right) \cdot \mathbf{n}
 \qquad \text{on } \partial\Omega_{\text{free}} \cap \partial\Omega_{\text{FM}},
 ```
+(so any interior drive stress $\boldsymbol{\sigma}^{\text{drive}}$ whose support reaches
+$\partial\Omega_{\text{free}}$ contributes directly to the total zero-traction boundary condition
+$\boldsymbol{\sigma}\cdot\mathbf{n} = \mathbf{0}$, and equivalently to the $\Gamma_{\text{FM/NM}}$
+jump condition across internal interfaces).
 
 ```{math}
 :label: eq-mel-fm-nm-jump
@@ -246,7 +250,7 @@ P_{\text{drive}}(t) &= -\mu_0 \int_{\Omega_{\text{FM}}} M_s\,\mathbf{m}\cdot\par
 - \int_{\Omega_{\text{mech}}} \sigma^{\text{drive}}_{ij}\,\frac{\partial v_i}{\partial x_j}\,dV
 + \int_{\partial\Omega_N} \mathbf{t}_{\text{ext}}\cdot\mathbf{v}\,dS
 + \int_{\partial\Omega_D} (\boldsymbol{\sigma}\cdot\mathbf{n})\cdot\mathbf{v}_D\,dS, \\
-P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left(\eta_M\rho|\mathbf{v}|^2 + \dot{\varepsilon}_{ij}\eta^{\text{lab}}_{ijkl}\dot{\varepsilon}_{kl}\right) dV \ge 0.
+P_{\text{mech}}(t) &= \int_{\Omega_{\text{mech}}} \left[\left(\eta_M + \Delta\eta_{\text{ABL}}(\mathbf{x})\right)\rho|\mathbf{v}|^2 + \dot{\varepsilon}_{ij}\eta^{\text{lab}}_{ijkl}\dot{\varepsilon}_{kl}\right] dV \ge 0.
 \end{aligned}
 ```
 

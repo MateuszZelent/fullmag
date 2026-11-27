@@ -186,7 +186,8 @@ or unconditionally dissipative acoustic ABL.
    and eliminated symmetrically from implicit/quasistatic systems.
 4. **Periodic / LysmerKuhlemeyer / AdeCfsPml:** Implemented via wrapped face/edge indexing (or Bloch
    phase factors in 1D-in-$z$ frequency-domain FDM), boundary face damper $-\mathbf{Z}_{\text{LK}}\mathbf{v}$,
-   and auxiliary memory arrays $(\psi_{ij}, \zeta_{ij})$ in PML padding layers.
+   and auxiliary ADE-CFS-PML memory variables $\psi_{\alpha,\Phi}$ (`0710`, Eq. `eq-fdm-ade-cfs-pml`)
+   allocated strictly inside the PML padding layers.
 
 ---
 

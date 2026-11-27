@@ -2711,6 +2711,99 @@ pub(crate) fn fdm_coupled_spectral_pending_task14() -> RunError {
     }
 }
 
+pub fn fdm_bidirectional_mechanics_pending_error() -> RunError {
+    RunError {
+        message: "UnsupportedCapability(\"fdm_bidirectional_mechanics_pending_task7_task8_task9\"): bidirectional FDM magnetoelastic elastodynamics / quasistatic runtime execution is pending Tasks 7-9".to_string(),
+    }
+}
+
+pub fn fem_bidirectional_mechanics_pending_error() -> RunError {
+    RunError {
+        message: "UnsupportedCapability(\"fem_bidirectional_mechanics_pending_task10_task11\"): bidirectional FEM magnetoelastic elastodynamics / quasistatic runtime execution is pending Tasks 10-11".to_string(),
+    }
+}
+
+pub fn fem_coupled_spectral_pending_error() -> RunError {
+    RunError {
+        message: "UnsupportedCapability(\"fem_coupled_spectral_pending_task13\"): coupled FEM magnetoelastic eigenmodes / frequency_response runtime execution is pending Task 13".to_string(),
+    }
+}
+
+pub fn validate_fdm_plan_mechanics_execution_support(
+    plan: &fullmag_ir::FdmPlanIR,
+) -> Result<(), RunError> {
+    if let Some(elasto) = plan.elastodynamics.as_ref() {
+        if elasto.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
+            return Err(fdm_bidirectional_mechanics_pending_error());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_fdm_multilayer_plan_mechanics_execution_support(
+    plan: &fullmag_ir::FdmMultilayerPlanIR,
+) -> Result<(), RunError> {
+    if let Some(elasto) = plan.elastodynamics.as_ref() {
+        if elasto.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
+            return Err(fdm_bidirectional_mechanics_pending_error());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_fem_plan_mechanics_execution_support(
+    plan: &fullmag_ir::FemPlanIR,
+) -> Result<(), RunError> {
+    if let Some(mech) = plan.mechanics.as_ref() {
+        if mech.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain {
+            return Err(fem_bidirectional_mechanics_pending_error());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_fem_eigen_mechanics_execution_support(
+    plan: &fullmag_ir::FemEigenPlanIR,
+) -> Result<(), RunError> {
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        return Err(fem_coupled_spectral_pending_error());
+    }
+    Ok(())
+}
+
+pub fn validate_fem_frequency_response_mechanics_execution_support(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+) -> Result<(), RunError> {
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        return Err(fem_coupled_spectral_pending_error());
+    }
+    Ok(())
+}
+
+pub fn validate_execution_plan_mechanics_support(
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> Result<(), RunError> {
+    match &plan.backend_plan {
+        BackendPlanIR::Fdm(fdm) => validate_fdm_plan_mechanics_execution_support(fdm),
+        BackendPlanIR::FdmMultilayer(ml) => {
+            validate_fdm_multilayer_plan_mechanics_execution_support(ml)
+        }
+        BackendPlanIR::Fem(fem) => validate_fem_plan_mechanics_execution_support(fem),
+        BackendPlanIR::FemEigen(eigen) => validate_fem_eigen_mechanics_execution_support(eigen),
+        BackendPlanIR::FemFrequencyResponse(fr) => {
+            validate_fem_frequency_response_mechanics_execution_support(fr)
+        }
+        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
+            Err(fdm_coupled_spectral_pending_task14())
+        }
+        BackendPlanIR::AntennaFieldOnly(_)
+        | BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
+        | BackendPlanIR::AntennaRetainedDirectFieldInspection(_)
+        | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)
+        | BackendPlanIR::AntennaExternalLeadInspection(_) => Ok(()),
+    }
+}
+
 pub(crate) fn require_resolved_runtime_sampling(
     problem: &ProblemIR,
     plan: &fullmag_ir::ExecutionPlanIR,
@@ -3703,6 +3796,7 @@ fn require_magnetic_execution_plan(plan: &fullmag_ir::ExecutionPlanIR) -> Result
     ) {
         return Err(antenna_plan_requires_dedicated_inspection());
     }
+    validate_execution_plan_mechanics_support(plan)?;
     Ok(())
 }
 
@@ -5939,6 +6033,7 @@ pub fn run_planned_problem_with_interactive_runtime_live_preview_interruptible(
     interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
+    require_magnetic_execution_plan(plan)?;
     require_resolved_runtime_sampling(problem, plan)?;
     require_physics_graph_runtime_provenance(problem, plan)?;
     runtime.execute_planned_streaming(

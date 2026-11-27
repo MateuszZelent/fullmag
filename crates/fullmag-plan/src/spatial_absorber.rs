@@ -450,6 +450,7 @@ pub(super) fn apply_absorbing_boundary_layer(
                 total_width_m: old.total_width_m,
                 ramp_width_m: old.ramp_width_m,
                 max_damping: old.max_damping,
+                target_reflection: None,
                 frame: old.frame,
                 profile: old.profile,
                 expression: old.expression.clone(),

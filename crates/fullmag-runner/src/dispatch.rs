@@ -1517,6 +1517,7 @@ pub(crate) fn resolve_with_registry_for_plan(
     explicit_selection: bool,
     preview_enabled: bool,
 ) -> Result<DispatchEngineResolution, RunError> {
+    crate::validate_execution_plan_mechanics_support(plan)?;
     match registry {
         Some(registry) => match &plan.backend_plan {
             BackendPlanIR::AntennaFieldOnly(_)
@@ -1677,6 +1678,7 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
     plan: &FemPlanIR,
     preview_enabled: bool,
 ) -> Result<FemPlanEngineResolution, RunError> {
+    crate::validate_fem_plan_mechanics_execution_support(plan)?;
     reject_frozen_spins_fem_execution(problem)?;
     reject_frozen_spins_fem_plan_execution(plan)?;
     if !native_fem::is_cpu_available() {
@@ -2804,6 +2806,7 @@ pub(crate) fn execute_fem_eigen_with_producer_identity_and_parallel_policy(
     parallel_policy: &fullmag_ir::ParallelExecutionPolicyIR,
     process_root: Option<&std::path::Path>,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fem_eigen_mechanics_execution_support(plan)?;
     // Adaptive policy is meaningful for independent Path points.  A Single
     // (or legacy no-sampling) plan remains one serial work item while the
     // requested policy stays in the execution provenance; rejecting it here

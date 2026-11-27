@@ -1769,6 +1769,7 @@ impl NativeFdmBackend {
         // This is the last typed boundary before the dense carrier is flattened
         // into nullable ABI pointers. Never let malformed or stale selection
         // evidence reach a device probe, allocation, or native repair path.
+        crate::validate_fdm_plan_mechanics_execution_support(plan)?;
         validate_native_frozen_spins_plan(plan)?;
         crate::antenna_fields::validate_fdm_antenna_sample_counts(
             plan,
