@@ -1462,8 +1462,8 @@ bool elasto_bind_workspace(
     ws->dt_mech_s = (ext && ext->dt_mech_s > 0.0) ? ext->dt_mech_s : 0.0;
     ws->elastic_rtol = (desc.linear_tol > 0.0) ? desc.linear_tol : 1.0e-11;
     ws->elastic_max_iter = (desc.linear_max_iter > 0u) ? desc.linear_max_iter : 2000u;
-    ws->adaptive_u_atol_m = (desc.adaptive_u_atol_m > 0.0) ? desc.adaptive_u_atol_m : 1.0e-15;
-    ws->adaptive_u_rtol = (desc.adaptive_u_rtol > 0.0) ? desc.adaptive_u_rtol : 1.0e-6;
+    ws->adaptive_u_atol_m = (desc.adaptive_u_atol_m > 0.0) ? desc.adaptive_u_atol_m : 0.0;
+    ws->adaptive_u_rtol = (desc.adaptive_u_rtol > 0.0) ? desc.adaptive_u_rtol : 0.0;
 
     ws->nx = desc.mech_grid.nx;
     ws->ny = desc.mech_grid.ny;
@@ -2881,7 +2881,7 @@ bool elasto_checkpoint_import_raw(Context &ctx, const std::byte *src, uint64_t b
     ws->subcycle_step_id = hdr.subcycle_step_id;
     ws->forces_valid = (hdr.flags & 1u) != 0u;
     ws->imex_z.has_u_prev = (hdr.flags & 2u) != 0u;
-    ws->imex_z.cached_dt = -1.0; /* force factor rebuild on next dt */
+    ws->imex_z.cached_dt = hdr.imex_cached_dt;
     ws->hht.accel_initialized = (hdr.flags & 4u) != 0u;
     if (ws->precision == FULLMAG_FDM_PRECISION_SINGLE) {
         if (!elasto_sync_fp32_from_fp64(ctx, nullptr)) {
@@ -3656,7 +3656,187 @@ static bool probe_checkpoint_roundtrip(std::string &out_json, std::string &err_o
     fullmag_fdm_backend_destroy(h_b);
     fullmag_fdm_backend_destroy(h_ref);
 
-    char buf[1024];
+    /* Part B: IMEX-z 2-step PC2 checkpoint save/resume bit-exact continuity check!
+     * Verifies hdr.imex_cached_dt & u_prev are restored so step 6 stays on 2-step PC2
+     * instead of degrading to 1st-order startup. */
+    const double imex_dt = 5.0e-13;
+    const double imex_dt_sub = 2.5e-13;
+    auto create_imex_ctx = [&](fullmag_fdm_backend *&handle_out) -> bool {
+        fullmag_fdm_plan_desc_v2 plan = make_minimal_probe_plan(
+            nx, ny, nz, dx, dy, dz, 8.0e5, 1.3e-11, 0.05, imex_dt,
+            FULLMAG_FDM_INTEGRATOR_RK4, 0);
+        std::vector<double> m0(3u * n_cells, 0.0);
+        const double inv_n = 1.0 / std::sqrt(0.75 * 0.75 + 0.55 * 0.55 + 0.35 * 0.35);
+        for (uint64_t c = 0; c < n_cells; ++c) {
+            m0[3u * c + 0u] = 0.75 * inv_n;
+            m0[3u * c + 1u] = 0.55 * inv_n;
+            m0[3u * c + 2u] = 0.35 * inv_n;
+        }
+        plan.base.initial_magnetization_xyz = m0.data();
+        plan.base.initial_magnetization_len = m0.size();
+        handle_out = fullmag_fdm_backend_create_time_policy_v2(&plan);
+        if (handle_out == nullptr) {
+            err_out = "checkpoint probe(imex): backend_create_time_policy_v2 failed";
+            return false;
+        }
+        fullmag_fdm_elastic_material_v1 mat{};
+        mat.density_kg_m3 = 8000.0;
+        fill_cubic_upper21(240.0e9, 100.0e9, 70.0e9, mat.c_voigt_upper_pa);
+        fill_cubic_upper21(4.0e-3, 1.5e-3, 1.2e-3, mat.eta_voigt_upper_pas);
+        mat.b_mel_sym_pa[0] = 1.2e7;
+        mat.b_mel_sym_pa[1] = 0.8e7;
+        std::vector<uint8_t> dmask(n_cells, 1u);
+        std::vector<uint8_t> mid(n_cells, 1u);
+        fullmag_fdm_mech_bc_desc_v1 bc{};
+        bc.face_id = 4u; /* z- clamped, z+ free */
+        bc.kind = FULLMAG_FDM_MECH_BC_CLAMPED;
+        fullmag_fdm_elastodynamics_desc_v1 edesc{};
+        edesc.abi_version = FULLMAG_FDM_ELASTODYNAMICS_ABI_V1;
+        edesc.struct_size = sizeof(edesc);
+        edesc.mode = FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI;
+        edesc.layout = FULLMAG_FDM_MECH_LAYOUT_VIRIEUX_SPLIT_ANIS;
+        edesc.linear_solver = FULLMAG_FDM_LINEAR_SOLVER_AUTO;
+        edesc.mech_grid = plan.base.grid;
+        edesc.cfl_safety = 0.8;
+        edesc.material_count = 1u;
+        edesc.materials = &mat;
+        edesc.domain_mask = dmask.data();
+        edesc.material_id = mid.data();
+        edesc.cell_count = n_cells;
+        edesc.boundary_conditions = &bc;
+        edesc.boundary_condition_count = 1u;
+        double mat_ms = 8.0e5;
+        double mat_alpha_kv_z = 2.0;
+        uint8_t mat_fm = 1u;
+        fullmag_fdm_elastodynamics_ext_desc_v1 ext{};
+        ext.abi_version = FULLMAG_FDM_ELASTODYNAMICS_ABI_V1;
+        ext.struct_size = sizeof(ext);
+        ext.dt_mech_s = imex_dt_sub;
+        ext.mat_ms = &mat_ms;
+        ext.mat_alpha_kv_z = &mat_alpha_kv_z;
+        ext.mat_is_ferromagnet = &mat_fm;
+        if (fullmag_fdm_context_bind_elastodynamics_ext_v1(handle_out, &edesc, &ext) != FULLMAG_FDM_OK) {
+            err_out = "checkpoint probe(imex): bind_elastodynamics failed";
+            fullmag_fdm_backend_destroy(handle_out);
+            handle_out = nullptr;
+            return false;
+        }
+        fullmag_fdm_execution_receipt_v1 rcpt{};
+        rcpt.abi_version = FULLMAG_FDM_EXECUTION_RECEIPT_ABI_V1;
+        rcpt.struct_size = sizeof(rcpt);
+        fullmag_fdm_backend_execution_receipt_v1(handle_out, &rcpt);
+        fullmag_fdm_checkpoint_execution_identity_v3 id{};
+        id.abi_version = FULLMAG_FDM_CHECKPOINT_EXECUTION_IDENTITY_ABI_V3;
+        id.struct_size = sizeof(id);
+        id.requested_backend = FULLMAG_FDM_CHECKPOINT_BACKEND_FDM;
+        id.resolved_backend = FULLMAG_FDM_CHECKPOINT_BACKEND_FDM;
+        id.executed_backend = FULLMAG_FDM_CHECKPOINT_BACKEND_FDM;
+        id.requested_policy = FULLMAG_FDM_CHECKPOINT_POLICY_STRICT;
+        id.resolved_policy = FULLMAG_FDM_CHECKPOINT_POLICY_STRICT;
+        id.executed_policy = FULLMAG_FDM_CHECKPOINT_POLICY_STRICT;
+        id.requested_realization = FULLMAG_FDM_CHECKPOINT_REALIZATION_CUDA_FDM;
+        id.resolved_realization = FULLMAG_FDM_CHECKPOINT_REALIZATION_CUDA_FDM;
+        id.executed_realization = FULLMAG_FDM_CHECKPOINT_REALIZATION_CUDA_FDM;
+        id.requested_device = FULLMAG_FDM_CHECKPOINT_DEVICE_GPU;
+        id.resolved_device = FULLMAG_FDM_CHECKPOINT_DEVICE_GPU;
+        id.executed_device = FULLMAG_FDM_CHECKPOINT_DEVICE_GPU;
+        id.requested_precision = FULLMAG_FDM_PRECISION_DOUBLE;
+        id.resolved_precision = FULLMAG_FDM_PRECISION_DOUBLE;
+        id.executed_precision = FULLMAG_FDM_PRECISION_DOUBLE;
+        id.requested_integrator = FULLMAG_FDM_INTEGRATOR_RK4;
+        id.resolved_integrator = FULLMAG_FDM_INTEGRATOR_RK4;
+        id.executed_integrator = FULLMAG_FDM_INTEGRATOR_RK4;
+        id.device_ordinal = rcpt.device_ordinal;
+        if (fullmag_fdm_backend_set_checkpoint_execution_identity_v3(handle_out, &id) != FULLMAG_FDM_OK) {
+            err_out = "checkpoint probe(imex): set_checkpoint_execution_identity_v3 failed";
+            fullmag_fdm_backend_destroy(handle_out);
+            handle_out = nullptr;
+            return false;
+        }
+        return true;
+    };
+
+    fullmag_fdm_backend *imex_ref = nullptr;
+    if (!create_imex_ctx(imex_ref)) return false;
+    for (int s = 0; s < 10; ++s) {
+        fullmag_fdm_step_stats st{};
+        if (fullmag_fdm_backend_step(imex_ref, imex_dt, &st) != FULLMAG_FDM_OK) {
+            err_out = "checkpoint probe(imex): ref step failed";
+            fullmag_fdm_backend_destroy(imex_ref);
+            return false;
+        }
+    }
+
+    fullmag_fdm_backend *imex_a = nullptr;
+    if (!create_imex_ctx(imex_a)) { fullmag_fdm_backend_destroy(imex_ref); return false; }
+    for (int s = 0; s < 5; ++s) {
+        fullmag_fdm_step_stats st{};
+        if (fullmag_fdm_backend_step(imex_a, imex_dt, &st) != FULLMAG_FDM_OK) {
+            err_out = "checkpoint probe(imex): part1 step failed";
+            fullmag_fdm_backend_destroy(imex_a); fullmag_fdm_backend_destroy(imex_ref);
+            return false;
+        }
+    }
+    uint64_t imex_ckpt_bytes = 0;
+    if (fullmag_fdm_backend_llg_checkpoint_query_size_v4(imex_a, &imex_ckpt_bytes) != FULLMAG_FDM_OK || imex_ckpt_bytes == 0) {
+        err_out = "checkpoint probe(imex): query_size_v4 failed";
+        fullmag_fdm_backend_destroy(imex_a); fullmag_fdm_backend_destroy(imex_ref);
+        return false;
+    }
+    std::vector<std::byte> imex_blob(static_cast<size_t>(imex_ckpt_bytes));
+    fullmag_fdm_llg_checkpoint_info_v4 imex_info{};
+    if (fullmag_fdm_backend_llg_checkpoint_export_v4(imex_a, imex_blob.data(), imex_ckpt_bytes, &imex_info) != FULLMAG_FDM_OK) {
+        err_out = "checkpoint probe(imex): export_v4 failed";
+        fullmag_fdm_backend_destroy(imex_a); fullmag_fdm_backend_destroy(imex_ref);
+        return false;
+    }
+    fullmag_fdm_backend_destroy(imex_a);
+
+    fullmag_fdm_backend *imex_b = nullptr;
+    if (!create_imex_ctx(imex_b)) { fullmag_fdm_backend_destroy(imex_ref); return false; }
+    if (fullmag_fdm_backend_llg_checkpoint_import_v4(imex_b, imex_blob.data(), imex_ckpt_bytes, &imex_info) != FULLMAG_FDM_OK) {
+        auto *ctx_ib = reinterpret_cast<Context *>(imex_b);
+        err_out = "checkpoint probe(imex): import_v4 failed: " + ctx_ib->last_error;
+        fullmag_fdm_backend_destroy(imex_b); fullmag_fdm_backend_destroy(imex_ref);
+        return false;
+    }
+    auto *ctx_ib = reinterpret_cast<Context *>(imex_b);
+    const int imex_cached_dt_restored =
+        (ctx_ib->elasto_ws != nullptr &&
+         ctx_ib->elasto_ws->imex_z.has_u_prev &&
+         std::fabs(ctx_ib->elasto_ws->imex_z.cached_dt - imex_dt_sub) <= 1.0e-12 * imex_dt_sub) ? 1 : 0;
+
+    for (int s = 0; s < 5; ++s) {
+        fullmag_fdm_step_stats st{};
+        if (fullmag_fdm_backend_step(imex_b, imex_dt, &st) != FULLMAG_FDM_OK) {
+            err_out = "checkpoint probe(imex): part2 step failed";
+            fullmag_fdm_backend_destroy(imex_b); fullmag_fdm_backend_destroy(imex_ref);
+            return false;
+        }
+    }
+    fullmag_fdm_gpu_workspace_telemetry_v1 imex_ws_ref{}, imex_ws_b{};
+    imex_ws_ref.abi_version = imex_ws_b.abi_version = FULLMAG_FDM_GPU_WORKSPACE_TELEMETRY_ABI_V1;
+    imex_ws_ref.struct_size = imex_ws_b.struct_size = sizeof(imex_ws_ref);
+    fullmag_fdm_backend_get_gpu_workspace_telemetry_v1(imex_ref, &imex_ws_ref);
+    fullmag_fdm_backend_get_gpu_workspace_telemetry_v1(imex_b, &imex_ws_b);
+
+    std::vector<double> im_ref(3u * n_cells), im_b(3u * n_cells);
+    std::vector<double> iu_ref(3u * n_cells), iu_b(3u * n_cells);
+    std::vector<double> iv_ref(3u * n_cells), iv_b(3u * n_cells);
+    fullmag_fdm_backend_copy_field_f64(imex_ref, FULLMAG_FDM_OBSERVABLE_M, im_ref.data(), im_ref.size());
+    fullmag_fdm_backend_copy_field_f64(imex_b, FULLMAG_FDM_OBSERVABLE_M, im_b.data(), im_b.size());
+    fullmag_fdm_backend_copy_mech_field_f64_v1(imex_ref, FULLMAG_FDM_MECH_FIELD_U, iu_ref.data(), iu_ref.size());
+    fullmag_fdm_backend_copy_mech_field_f64_v1(imex_b, FULLMAG_FDM_MECH_FIELD_U, iu_b.data(), iu_b.size());
+    fullmag_fdm_backend_copy_mech_field_f64_v1(imex_ref, FULLMAG_FDM_MECH_FIELD_U_DOT, iv_ref.data(), iv_ref.size());
+    fullmag_fdm_backend_copy_mech_field_f64_v1(imex_b, FULLMAG_FDM_MECH_FIELD_U_DOT, iv_b.data(), iv_b.size());
+    const double imex_dm = max_diff(im_ref, im_b);
+    const double imex_du = max_diff(iu_ref, iu_b);
+    const double imex_dv = max_diff(iv_ref, iv_b);
+    const uint64_t imex_allocs = imex_ws_ref.step_device_allocation_count + imex_ws_b.step_device_allocation_count;
+    fullmag_fdm_backend_destroy(imex_b);
+    fullmag_fdm_backend_destroy(imex_ref);
+
+    char buf[1536];
     std::snprintf(
         buf, sizeof(buf),
         "{\"case\":\"checkpoint_roundtrip\","
@@ -3667,14 +3847,19 @@ static bool probe_checkpoint_roundtrip(std::string &out_json, std::string &err_o
         "\"hot_loop_full_vector_d2h_bytes\":%llu,"
         "\"max_m_diff\":%.15g,\"max_u_diff\":%.15g,\"max_v_diff\":%.15g,"
         "\"max_disp_m\":%.15g,\"max_strain\":%.15g,"
-        "\"corrupt_import_transactional\":%d}",
+        "\"corrupt_import_transactional\":%d,"
+        "\"imex_cached_dt_restored\":%d,"
+        "\"imex_max_m_diff\":%.15g,\"imex_max_u_diff\":%.15g,\"imex_max_v_diff\":%.15g,"
+        "\"imex_step_allocs\":%llu}",
         static_cast<unsigned long long>(ckpt_bytes),
         fsal_reused,
         static_cast<unsigned long long>(fsal_ref.rhs_evaluations_saved),
         static_cast<unsigned long long>(fsal_b.rhs_evaluations_saved),
         static_cast<unsigned long long>(step_allocs),
         static_cast<unsigned long long>(hot_d2h),
-        dm, du, dv, sc_max_u, sc_max_e, corrupt_rejected);
+        dm, du, dv, sc_max_u, sc_max_e, corrupt_rejected,
+        imex_cached_dt_restored, imex_dm, imex_du, imex_dv,
+        static_cast<unsigned long long>(imex_allocs));
     out_json = buf;
     return true;
 }

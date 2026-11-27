@@ -456,6 +456,14 @@ def test_group2_dp45_parity_receipt_checkpoint_p01_signflip() -> None:
     assert int(ckpt_probe["corrupt_import_transactional"]) == 1, (
         f"Expected corrupt v4 checkpoint import to fail transactionally: {ckpt_probe}"
     )
+    # IMEX-z 2-step PC2 checkpoint continuity (hdr.imex_cached_dt & u_prev restored bit-exactly!)
+    assert int(ckpt_probe["imex_cached_dt_restored"]) == 1, (
+        f"Expected IMEX-z cached_dt + has_u_prev restored on checkpoint import: {ckpt_probe}"
+    )
+    assert float(ckpt_probe["imex_max_m_diff"]) == 0.0, f"IMEX-z ckpt m diff: {ckpt_probe}"
+    assert float(ckpt_probe["imex_max_u_diff"]) == 0.0, f"IMEX-z ckpt u diff: {ckpt_probe}"
+    assert float(ckpt_probe["imex_max_v_diff"]) == 0.0, f"IMEX-z ckpt v diff: {ckpt_probe}"
+    assert int(ckpt_probe["imex_step_allocs"]) == 0, f"IMEX-z ckpt step allocs: {ckpt_probe}"
 
     # 2C: Audit P0.1 save-list invariance & momentum balance on FDM GPU
     def _run_p01_gpu(fields: list[str], tag: str) -> tuple[dict[str, Any], Path]:
@@ -700,6 +708,43 @@ def _build_void_gmg_relax_ir(*, device: str) -> dict[str, Any]:
     return ir
 
 
+def _build_high_ar_high_nu_void_gmg_relax_ir(*, device: str) -> dict[str, Any]:
+    """Stress test for recursive SPD GMG V-cycle: nu=0.42 (lambda_max(D^-1 K_h) > 4.9),
+    aspect ratio AR=10 (dx=dy=20 nm, dz=2 nm), and non-box Cylinder void (Omega_air)."""
+    fm.reset()
+    s = fm.study(f"t8_gmg_hi_ar_nu_{device}")
+    s.engine("fdm")
+    s.device(device, precision="double")
+    s.mode("strict")
+    s.cell(20.0e-9, 20.0e-9, 2.0e-9)
+    disk = s.geometry(fm.Cylinder(radius=80.0e-9, height=8.0e-9), name="disk", object_id="disk-hi-id")
+    disk.Ms = 8.0e5
+    disk.Aex = 1.3e-11
+    disk.alpha = 0.5
+    disk.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    disk.elasticity = fm.Elasticity(symmetry="isotropic", E=200.0e9, nu=0.42, rho=8000.0)
+    disk.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=-4.2e6, B2=0.0, include_rotation=False, anisotropy_reference="clamped"
+    )
+    disk.mechanical_bc.clamped(faces=("z-",))
+    s.exchange()
+    s.disable_demag()
+    s.stages.add_relax(
+        algorithm="projected_gradient_bb",
+        mechanics="quasistatic",
+        mechanical_solver="iterative",
+        elastic_rtol=1.0e-12,
+        tolT=5.0e-10,
+        max_steps=100,
+    )
+    ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+    ir["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": "m", "every_seconds": 1.0e-12},
+        {"kind": "field", "name": "eps", "every_seconds": 1.0e-12},
+    ]
+    return ir
+
+
 def _build_pbc_spectral_pcg_relax_ir(*, device: str) -> dict[str, Any]:
     fm.reset()
     s = fm.study(f"t8_spectral_pcg_{device}")
@@ -773,7 +818,7 @@ def test_group3_quasistatic_solvers_vram_oom_and_fp32() -> None:
     ml_diff = rel_l2_diff(eps_ml_gpu, eps_ml_cpu)
     assert ml_diff < 1.0e-6, f"Multilayer YIG/GGG CPU<->GPU rel diff={ml_diff:.3e} >= 1e-6"
 
-    # 3C: GeometricMG with Omega_air void (non-box disk)
+    # 3C: GeometricMG with Omega_air void (non-box disk) + high-AR (AR=10) high-nu (nu=0.42) stress test!
     ir_gmg_cpu = _build_void_gmg_relax_ir(device="cpu")
     ir_gmg_gpu = _build_void_gmg_relax_ir(device="gpu")
     _, out_gmg_cpu = expect_run_ok("gmg_cpu", ir_gmg_cpu, until=1.0e-11)
@@ -785,6 +830,23 @@ def test_group3_quasistatic_solvers_vram_oom_and_fp32() -> None:
     eps_gmg_gpu = field_array(load_latest_field(out_gmg_gpu, "eps"))
     gmg_diff = rel_l2_diff(eps_gmg_gpu, eps_gmg_cpu)
     assert gmg_diff < 1.0e-9, f"GeometricMG CPU<->GPU rel diff={gmg_diff:.3e} >= 1e-9"
+
+    ir_gmg_hi_cpu = _build_high_ar_high_nu_void_gmg_relax_ir(device="cpu")
+    ir_gmg_hi_gpu = _build_high_ar_high_nu_void_gmg_relax_ir(device="gpu")
+    _, out_gmg_hi_cpu = expect_run_ok("gmg_hi_ar_nu_cpu", ir_gmg_hi_cpu, until=1.0e-11)
+    _, out_gmg_hi_gpu = expect_run_ok("gmg_hi_ar_nu_gpu", ir_gmg_hi_gpu, until=1.0e-11)
+    assert_strict_gpu_residency(
+        "gmg_hi_ar_nu_gpu", out_gmg_hi_gpu, required_bit=BIT_MECH_ITERATIVE
+    )
+    eps_gmg_hi_cpu = field_array(load_latest_field(out_gmg_hi_cpu, "eps"))
+    eps_gmg_hi_gpu = field_array(load_latest_field(out_gmg_hi_gpu, "eps"))
+    assert float(np.max(np.abs(eps_gmg_hi_gpu[:, 3:]))) > 1.0e-6, (
+        "Expected non-trivial 3D shear strains in clamped AR=10 nu=0.42 void cylinder"
+    )
+    gmg_hi_diff = rel_l2_diff(eps_gmg_hi_gpu, eps_gmg_hi_cpu)
+    assert gmg_hi_diff < 1.0e-10, (
+        f"GeometricMG high-AR(10)/high-nu(0.42) CPU<->GPU rel diff={gmg_hi_diff:.3e} >= 1e-10"
+    )
 
     # 3D: SpectralZThomasPCG (PBC without Omega_air void)
     ir_spec_cpu = _build_pbc_spectral_pcg_relax_ir(device="cpu")
@@ -836,7 +898,8 @@ def test_group3_quasistatic_solvers_vram_oom_and_fp32() -> None:
 
     print(
         f"  [PASS] Group 3: cuDSS cube & multilayer diff={ml_diff:.2e}, "
-        f"GMG diff={gmg_diff:.2e}, SpectralPCG diff={spec_diff:.2e}, "
+        f"GMG diff={gmg_diff:.2e} (AR10/nu0.42 diff={gmg_hi_diff:.2e}), "
+        f"SpectralPCG diff={spec_diff:.2e}, "
         f"VRAM fail-closed rc={rc_oom}, FP32 m_err={fp32_m_err:.2e}, u_err={fp32_u_err:.2e}"
     )
 

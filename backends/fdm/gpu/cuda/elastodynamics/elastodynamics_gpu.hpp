@@ -413,20 +413,27 @@ struct FdmElasticCudssSolver {
 struct GeometricMgLevel {
     uint32_t nx = 0, ny = 0, nz = 0;
     uint32_t n_dof = 0;
-    /* Coarse-to-fine prolongation / restriction maps on active DOFs */
+    uint32_t parent_n_dof = 0;
+    uint32_t nnz = 0;
+    double omega = 0.5;
+    /* Prolongation/restriction map from parent level (length = parent_n_dof) */
     int32_t *d_fine_to_coarse = nullptr;
+    /* Sparse symmetric Galerkin coarse operator A_l = P_{l-1}^T A_{l-1} P_{l-1} in CSR */
+    int32_t *d_row_ptr = nullptr;
+    int32_t *d_col_idx = nullptr;
+    double *d_vals = nullptr;
+    /* Coarse diagonal inverse and recursive V-cycle work buffers */
     double *d_diag_inv = nullptr;
     double *d_x = nullptr;
     double *d_b = nullptr;
     double *d_r = nullptr;
     double *d_tmp = nullptr;
-    /* Coarse Galerkin-diagonal / 6-neighbor stencil weights for multi-level V-cycle */
-    int32_t *d_coarse_deg = nullptr;
 };
 
 struct FdmGeometricMgSolver {
     bool initialized = false;
     uint32_t n_dof = 0;
+    double omega_fine = 0.5;
     /* Diagonal smoother inverse (pre-allocated at setup -> 0 step allocations!) */
     double *d_diag_inv = nullptr;
     /* PCG scratch vectors (pre-allocated at setup -> 0 step allocations!) */
@@ -548,8 +555,9 @@ struct ElastodynamicsDeviceWorkspace {
     double dt_mech_s = 1.0e-13;
     double elastic_rtol = 1.0e-11;
     uint32_t elastic_max_iter = 2000;
-    double adaptive_u_atol_m = 1.0e-15;
-    double adaptive_u_rtol = 1.0e-6;
+    /* 0.0 means unspecified -> precision-specific integrator fallback (FP64/FP32) remains active */
+    double adaptive_u_atol_m = 0.0;
+    double adaptive_u_rtol = 0.0;
     uint32_t subcycle_step_id = 0;
     uint32_t subcycle_step_id_pre = 0;
     uint32_t subcycle_step_id_pred = 0;

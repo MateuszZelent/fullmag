@@ -1031,20 +1031,18 @@ __global__ void ghost_pcg_update_p_kernel(
     double atol,
     const double *__restrict__ z,
     double *__restrict__ p_io,
-    double *__restrict__ scalars)
+    const double *__restrict__ scalars)
 {
     const uint32_t gi = blockIdx.x * blockDim.x + threadIdx.x;
     const double conv = scalars[7];
     const double pap = scalars[4];
     if (conv >= 0.5 || !isfinite(pap) || pap <= 1.0e-300) {
-        if (gi == 0u && (!isfinite(pap) || pap <= 1.0e-300)) scalars[7] = 1.0;
         return;
     }
     const double rhs_norm = sqrt(fmax(scalars[0], 0.0));
     const double res_norm = sqrt(fmax(scalars[1], 0.0));
     const double tol = rtol * rhs_norm + atol;
     if (res_norm <= tol) {
-        if (gi == 0u) scalars[7] = 1.0;
         return;
     }
     const double rz = scalars[2];
@@ -1055,12 +1053,24 @@ __global__ void ghost_pcg_update_p_kernel(
     }
 }
 
-__global__ void ghost_pcg_shift_rz_kernel(double *__restrict__ scalars) {
+__global__ void ghost_pcg_shift_rz_kernel(
+    double rtol,
+    double atol,
+    double *__restrict__ scalars)
+{
     if (threadIdx.x == 0u && blockIdx.x == 0u && scalars[7] < 0.5) {
-        scalars[2] = scalars[3];
-        scalars[1] = 0.0;
-        scalars[3] = 0.0;
-        scalars[4] = 0.0;
+        const double pap = scalars[4];
+        const double rhs_norm = sqrt(fmax(scalars[0], 0.0));
+        const double res_norm = sqrt(fmax(scalars[1], 0.0));
+        const double tol = rtol * rhs_norm + atol;
+        if (!isfinite(pap) || pap <= 1.0e-300 || res_norm <= tol) {
+            scalars[7] = 1.0;
+        } else {
+            scalars[2] = scalars[3];
+            scalars[1] = 0.0;
+            scalars[3] = 0.0;
+            scalars[4] = 0.0;
+        }
     }
 }
 
@@ -1665,7 +1675,8 @@ bool elasto_solve_boundary_ghost_closure_ex(
                 ghost_eps_out, ws->d_ghost_r, ws->d_ghost_z, ws->d_ghost_scalars);
             ghost_pcg_update_p_kernel<<<gb, threads, 0, stream>>>(
                 ws->n_ghost, kGhostRtol, kGhostAtol, ws->d_ghost_z, ws->d_ghost_p, ws->d_ghost_scalars);
-            ghost_pcg_shift_rz_kernel<<<1, 1, 0, stream>>>(ws->d_ghost_scalars);
+            ghost_pcg_shift_rz_kernel<<<1, 1, 0, stream>>>(
+                kGhostRtol, kGhostAtol, ws->d_ghost_scalars);
 
             if (!ctx.adaptive_graph_capture_active && ((it + 1u) % 8u == 0u || it + 1u == max_b)) {
                 double h_conv = 0.0;
@@ -2196,12 +2207,18 @@ bool elasto_advance_hermite_corrector_on_stages(
     }
 
     cudaMemsetAsync(&ws->d_energy_reduce[5], 0, sizeof(double), stream);
+    const double eff_atol_u = (atol_u > 0.0)
+        ? atol_u
+        : ((ws->precision == FULLMAG_FDM_PRECISION_SINGLE) ? 1.0e-15 : 1.0e-18);
+    const double eff_rtol_u = (rtol_u > 0.0)
+        ? rtol_u
+        : ((ws->precision == FULLMAG_FDM_PRECISION_SINGLE) ? 1.0e-5 : 1.0e-12);
     const uint32_t threads = 256u;
     auto launch_eta = [&](const double *r, const double *p, const double *c, uint64_t cnt) {
         if (cnt == 0u) return;
         const uint32_t b = static_cast<uint32_t>((cnt + threads - 1u) / threads);
         reduce_hermite_eta_u_kernel<<<b, threads, 0, stream>>>(
-            r, p, c, cnt, atol_u, rtol_u, &ws->d_energy_reduce[5]);
+            r, p, c, cnt, eff_atol_u, eff_rtol_u, &ws->d_energy_reduce[5]);
     };
     launch_eta(ws->u_pre_step.x, ws->u_pred.x, ws->u.x, ws->padded_fx_count);
     launch_eta(ws->u_pre_step.y, ws->u_pred.y, ws->u.y, ws->padded_fy_count);

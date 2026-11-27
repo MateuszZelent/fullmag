@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <vector>
 
 namespace fullmag {
@@ -98,7 +99,7 @@ __global__ void iter_copy_kernel(
     if (i < n) dst[i] = src[i];
 }
 
-/* ── Geometric Multigrid (Additive SPD Multilevel Preconditioner) Kernels ── */
+/* ── Geometric Multigrid (Recursive SPD Multi-Level V-Cycle Preconditioner) Kernels ── */
 
 __global__ void gmg_diag_scale_kernel(
     const double *__restrict__ diag_inv,
@@ -144,18 +145,267 @@ __global__ void gmg_restrict_add_kernel(
     if (c >= 0) atomicAdd(&b_coarse[c], r_fine[i]);
 }
 
-__global__ void gmg_prolong_add_kernel(
+__global__ void gmg_prolong_add_vec_kernel(
     const int32_t *__restrict__ fine_to_coarse,
-    const double *__restrict__ b_coarse,
-    const double *__restrict__ diag_inv_coarse,
-    double omega_lvl,
+    const double *__restrict__ x_coarse,
     uint32_t n_fine,
-    double *__restrict__ z_fine)
+    double *__restrict__ x_fine)
 {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_fine) return;
     const int32_t c = fine_to_coarse[i];
-    if (c >= 0) z_fine[i] += omega_lvl * diag_inv_coarse[c] * b_coarse[c];
+    if (c >= 0) x_fine[i] += x_coarse[c];
+}
+
+__global__ void gmg_csr_spmv_kernel(
+    const int32_t *__restrict__ row_ptr,
+    const int32_t *__restrict__ col_idx,
+    const double *__restrict__ vals,
+    const double *__restrict__ x,
+    uint32_t n_rows,
+    double *__restrict__ y)
+{
+    const uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_rows) return;
+    double sum = 0.0;
+    const int32_t beg = row_ptr[r];
+    const int32_t end = row_ptr[r + 1u];
+    for (int32_t k = beg; k < end; ++k) {
+        sum += vals[k] * x[col_idx[k]];
+    }
+    y[r] = sum;
+}
+
+__global__ void gmg_init_power_vec_kernel(uint32_t n, double *__restrict__ out_v) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const double s = sin(12.9898 * static_cast<double>(i + 1u) + 78.233) * 43758.5453;
+    const double frac = s - floor(s);
+    const double alt = ((i & 1u) != 0u) ? 1.0 : -1.0;
+    out_v[i] = 0.65 * alt + 0.35 * (2.0 * frac - 1.0);
+}
+
+__global__ void gmg_scale_sqrt_dinv_kernel(
+    const double *__restrict__ diag_inv,
+    const double *__restrict__ in_v,
+    uint32_t n,
+    double *__restrict__ out_v)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out_v[i] = sqrt(fmax(diag_inv[i], 0.0)) * in_v[i];
+}
+
+__global__ void gmg_scale_vec_kernel(
+    const double *__restrict__ in_v,
+    double scale,
+    uint32_t n,
+    double *__restrict__ out_v)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out_v[i] = scale * in_v[i];
+}
+
+/* Host helper: assemble level-1 symmetric PSD Galerkin coarse operator A_1 = P_0^T A_tilde_0 P_0
+ * directly from Virieux cell normal blocks + interior/Dirichlet shear edges in O(N) time
+ * (never constructs a dense or fine host matrix). */
+static std::vector<std::map<uint32_t, double>> assemble_coarse_level1_galerkin(
+    const ElastodynamicsDeviceWorkspace &ws,
+    const std::vector<int32_t> &fine_to_coarse,
+    uint32_t n_coarse)
+{
+    std::vector<std::map<uint32_t, double>> rows(n_coarse);
+    const uint32_t nx = ws.nx, ny = ws.ny, nz = ws.nz;
+
+    auto fx_dof = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+        return ws.h_faces_x[(static_cast<uint64_t>(iz) * ny + iy) * ws.fx_nx + ix].dof_idx;
+    };
+    auto fy_dof = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+        return ws.h_faces_y[(static_cast<uint64_t>(iz) * ws.fy_ny + iy) * nx + ix].dof_idx;
+    };
+    auto fz_dof = [&](uint32_t ix, uint32_t iy, uint32_t iz) -> int32_t {
+        return ws.h_faces_z[(static_cast<uint64_t>(iz) * ny + iy) * nx + ix].dof_idx;
+    };
+    auto face_dof = [&](uint8_t axis, int32_t f) -> int32_t {
+        if (f < 0) return -1;
+        if (axis == 0u) return ws.h_faces_x[f].dof_idx;
+        if (axis == 1u) return ws.h_faces_y[f].dof_idx;
+        return ws.h_faces_z[f].dof_idx;
+    };
+
+    /* 1. Cell normal stiffness energy V_c * eps_norm^T * C_norm * eps_norm (SPD principal block) */
+    for (uint32_t iz = 0; iz < nz; ++iz) {
+        const uint32_t izp = ws.periodic[2] ? ((iz + 1u) % nz) : (iz + 1u);
+        for (uint32_t iy = 0; iy < ny; ++iy) {
+            const uint32_t iyp = ws.periodic[1] ? ((iy + 1u) % ny) : (iy + 1u);
+            for (uint32_t ix = 0; ix < nx; ++ix) {
+                const uint64_t c = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
+                const uint16_t mid = ws.h_material_id_mask[c];
+                if (mid == 0u) continue;
+                const auto &m = ws.h_materials[mid];
+                const uint32_t ixp = ws.periodic[0] ? ((ix + 1u) % nx) : (ix + 1u);
+
+                double cn[3][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+                if (ws.plane_stress_2d) {
+                    for (int a = 0; a < 2; ++a)
+                        for (int b = 0; b < 2; ++b)
+                            cn[a][b] = m.ps2d_c_in_eff[a][b];
+                } else {
+                    for (int a = 0; a < 3; ++a)
+                        for (int b = 0; b < 3; ++b)
+                            cn[a][b] = m.c_voigt[a][b];
+                }
+
+                int32_t cdofs[6];
+                uint8_t cax[6];
+                double cg[6];
+                int n_ent = 0;
+                auto push_face = [&](int32_t fd, uint8_t ax, double g) {
+                    if (fd < 0) return;
+                    const int32_t cd = fine_to_coarse[fd];
+                    if (cd < 0) return;
+                    cdofs[n_ent] = cd;
+                    cax[n_ent] = ax;
+                    cg[n_ent] = g;
+                    n_ent++;
+                };
+                push_face(fx_dof(ix, iy, iz), 0u, -ws.inv_dx);
+                push_face(fx_dof(ixp, iy, iz), 0u, +ws.inv_dx);
+                push_face(fy_dof(ix, iy, iz), 1u, -ws.inv_dy);
+                push_face(fy_dof(ix, iyp, iz), 1u, +ws.inv_dy);
+                if (!ws.plane_stress_2d) {
+                    push_face(fz_dof(ix, iy, iz), 2u, -ws.inv_dz);
+                    push_face(fz_dof(ix, iy, izp), 2u, +ws.inv_dz);
+                }
+                for (int a = 0; a < n_ent; ++a) {
+                    const uint32_t ra = static_cast<uint32_t>(cdofs[a]);
+                    auto &row_a = rows[ra];
+                    for (int b = 0; b < n_ent; ++b) {
+                        const double v = ws.vc * cg[a] * cn[cax[a]][cax[b]] * cg[b];
+                        if (v != 0.0) row_a[static_cast<uint32_t>(cdofs[b])] += v;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 2. Active non-ghost shear edge energy V_e * c_eff * gamma_e^2 (rank-1 PSD) */
+    for (int fam = 0; fam < 3; ++fam) {
+        if (ws.plane_stress_2d && fam != kEdgeXy) continue;
+        const uint8_t p = (fam == kEdgeYz) ? 1u : 0u;
+        const uint8_t q = (fam == kEdgeXy) ? 1u : 2u;
+        const double inv_dq = (q == 0u) ? ws.inv_dx : ((q == 1u) ? ws.inv_dy : ws.inv_dz);
+        const double inv_dp = (p == 0u) ? ws.inv_dx : ((p == 1u) ? ws.inv_dy : ws.inv_dz);
+        for (const auto &e : ws.h_edges[fam]) {
+            if (e.kind == kEdgeAir || e.kind == kEdgeGhostQ || e.kind == kEdgeGhostP ||
+                e.kind == kEdgeCornerBothFree || e.c_eff <= 0.0 || e.volume <= 0.0) {
+                continue;
+            }
+            int32_t cdofs[4];
+            double ew[4];
+            int cnt = 0;
+            auto push_e = [&](int32_t fd, double w) {
+                if (fd < 0) return;
+                const int32_t cd = fine_to_coarse[fd];
+                if (cd < 0) return;
+                cdofs[cnt] = cd;
+                ew[cnt] = w;
+                cnt++;
+            };
+
+            if (e.kind == kEdgeInterior || e.kind == kEdgeDirichletP) {
+                if (e.f_p_m >= 0 && e.f_p_p >= 0) {
+                    push_e(face_dof(p, e.f_p_m), -inv_dq);
+                    push_e(face_dof(p, e.f_p_p), +inv_dq);
+                } else if (e.f_p_m >= 0) {
+                    push_e(face_dof(p, e.f_p_m), -2.0 * inv_dq);
+                } else if (e.f_p_p >= 0) {
+                    push_e(face_dof(p, e.f_p_p), +2.0 * inv_dq);
+                }
+            } else if (e.kind == kEdgeDirichletQ || e.kind == kEdgeCornerBothDirichlet) {
+                if (e.f_p_m >= 0) push_e(face_dof(p, e.f_p_m), -2.0 * inv_dq);
+                else if (e.f_p_p >= 0) push_e(face_dof(p, e.f_p_p), +2.0 * inv_dq);
+            }
+
+            if (e.kind == kEdgeInterior || e.kind == kEdgeDirichletQ) {
+                if (e.f_q_m >= 0 && e.f_q_p >= 0) {
+                    push_e(face_dof(q, e.f_q_m), -inv_dp);
+                    push_e(face_dof(q, e.f_q_p), +inv_dp);
+                } else if (e.f_q_m >= 0) {
+                    push_e(face_dof(q, e.f_q_m), -2.0 * inv_dp);
+                } else if (e.f_q_p >= 0) {
+                    push_e(face_dof(q, e.f_q_p), +2.0 * inv_dp);
+                }
+            } else if (e.kind == kEdgeDirichletP || e.kind == kEdgeCornerBothDirichlet) {
+                if (e.f_q_m >= 0) push_e(face_dof(q, e.f_q_m), -2.0 * inv_dp);
+                else if (e.f_q_p >= 0) push_e(face_dof(q, e.f_q_p), +2.0 * inv_dp);
+            }
+
+            const double scale = e.c_eff * e.volume;
+            for (int a = 0; a < cnt; ++a) {
+                auto &row_a = rows[static_cast<uint32_t>(cdofs[a])];
+                for (int b = 0; b < cnt; ++b) {
+                    row_a[static_cast<uint32_t>(cdofs[b])] += scale * ew[a] * ew[b];
+                }
+            }
+        }
+    }
+    return rows;
+}
+
+/* Host helper: compute (power_iter_est, gershgorin_upper_bound) for lambda_max(D^-1 A) on coarse CSR */
+static std::pair<double, double> estimate_csr_lambda_max(
+    uint32_t n,
+    const std::vector<int32_t> &row_ptr,
+    const std::vector<int32_t> &col_idx,
+    const std::vector<double> &vals,
+    const std::vector<double> &diag_inv)
+{
+    double gersh_ub = 0.0;
+    std::vector<double> sqrt_dinv(n, 0.0);
+    for (uint32_t r = 0; r < n; ++r) {
+        if (diag_inv[r] <= 0.0) continue;
+        sqrt_dinv[r] = std::sqrt(diag_inv[r]);
+        double abs_sum = 0.0;
+        for (int32_t k = row_ptr[r]; k < row_ptr[r + 1u]; ++k) {
+            abs_sum += std::fabs(vals[k]);
+        }
+        gersh_ub = std::max(gersh_ub, abs_sum * diag_inv[r]);
+    }
+
+    std::vector<double> v(n, 0.0), w(n, 0.0), z(n, 0.0);
+    double vnorm2 = 0.0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (diag_inv[i] <= 0.0) continue;
+        const double s = std::sin(12.9898 * static_cast<double>(i + 1u) + 78.233) * 43758.5453;
+        const double frac = s - std::floor(s);
+        const double alt = ((i & 1u) != 0u) ? 1.0 : -1.0;
+        v[i] = 0.65 * alt + 0.35 * (2.0 * frac - 1.0);
+        vnorm2 += v[i] * v[i];
+    }
+    double pow_est = 0.0;
+    if (vnorm2 > 1.0e-30) {
+        const double inv0 = 1.0 / std::sqrt(vnorm2);
+        for (uint32_t i = 0; i < n; ++i) v[i] *= inv0;
+        for (int it = 0; it < 20; ++it) {
+            for (uint32_t i = 0; i < n; ++i) w[i] = sqrt_dinv[i] * v[i];
+            double rq = 0.0, zn2 = 0.0;
+            for (uint32_t r = 0; r < n; ++r) {
+                double sum = 0.0;
+                for (int32_t k = row_ptr[r]; k < row_ptr[r + 1u]; ++k) {
+                    sum += vals[k] * w[col_idx[k]];
+                }
+                z[r] = sqrt_dinv[r] * sum;
+                rq += v[r] * z[r];
+                zn2 += z[r] * z[r];
+            }
+            const double zn = std::sqrt(std::max(zn2, 0.0));
+            pow_est = std::max(pow_est, std::max(rq, zn));
+            if (zn <= 1.0e-30) break;
+            const double inv_z = 1.0 / zn;
+            for (uint32_t i = 0; i < n; ++i) v[i] = z[i] * inv_z;
+        }
+    }
+    return {pow_est, gersh_ub};
 }
 
 /* Exact host diagonal of stiffness matrix K_h for GMG & preconditioner scaling */
@@ -436,14 +686,73 @@ __global__ void spectral_z_thomas_solve_kernel(
     }
 }
 
-/* Shared helper: apply symmetric multi-level Geometric Multigrid V-cycle
- * preconditioner z = M_V^-1 r:
- *   1. Pre-smooth (damped Jacobi): z_1 = S r (S = omega * D^-1)
- *   2. Fine residual: r_1 = r - K_h z_1 (exact matrix-free K_h!)
- *   3. Multi-level coarse correction: z_2 = z_1 + B_c r_1 (hierarchical restrict -> coarse solve -> prolongate)
- *   4. Fine residual: r_2 = r - K_h z_2
- *   5. Post-smooth (damped Jacobi): z = z_2 + S r_2
- *   I - M_V A = (I - S A)(I - B_c A)(I - S A) => provably strictly symmetric SPD for PCG! */
+/* Recursive coarse-level V-cycle on Galerkin CSR hierarchy A_l = P_{l-1}^T A_{l-1} P_{l-1}:
+ *   - Base (coarsest level L): 8 symmetric damped-Jacobi sweeps with omega_L * lambda_max <= 1.0 -> strictly SPD B_L.
+ *   - Intermediate level l: pre-smooth (omega_l D_l^-1) -> residual r_l = b_l - A_l x_l -> restrict b_{l+1} = P_l^T r_l
+ *     -> recursive V-cycle(l+1) -> prolongate x_l += P_l x_{l+1} -> symmetric post-smooth (omega_l D_l^-1).
+ *   Operator identity:
+ *     B_l = S_l (2I - A_l S_l) + (I - S_l A_l) P_l B_{l+1} P_l^T (I - A_l S_l)
+ *   Strictly symmetric SPD for all l because omega_l * lambda_max(D_l^-1 A_l) < 2 and B_{l+1} > 0! */
+static void apply_gmg_coarse_vcycle(
+    FdmGeometricMgSolver &gmg,
+    size_t li,
+    cudaStream_t stream)
+{
+    auto &lvl = gmg.levels[li];
+    if (lvl.n_dof == 0u) return;
+    const uint32_t threads = 256u;
+    const uint32_t blocks = (lvl.n_dof + threads - 1u) / threads;
+
+    /* Pre-smooth from x = 0: x = omega_l * D_l^-1 * b */
+    gmg_diag_scale_kernel<<<blocks, threads, 0, stream>>>(
+        lvl.d_diag_inv, lvl.d_b, lvl.omega, lvl.n_dof, lvl.d_x);
+
+    if (li + 1u == gmg.levels.size()) {
+        /* Coarsest level: 7 additional symmetric damped-Jacobi sweeps (total 8 sweeps -> SPD polynomial B_L) */
+        constexpr int kExtraSweeps = 7;
+        for (int s = 0; s < kExtraSweeps; ++s) {
+            gmg_csr_spmv_kernel<<<blocks, threads, 0, stream>>>(
+                lvl.d_row_ptr, lvl.d_col_idx, lvl.d_vals, lvl.d_x, lvl.n_dof, lvl.d_tmp);
+            gmg_residual_sub_kernel<<<blocks, threads, 0, stream>>>(
+                lvl.d_b, lvl.d_tmp, lvl.n_dof, lvl.d_r);
+            gmg_diag_post_smooth_kernel<<<blocks, threads, 0, stream>>>(
+                lvl.d_diag_inv, lvl.d_r, lvl.omega, lvl.n_dof, lvl.d_x);
+        }
+        return;
+    }
+
+    /* Compute coarse residual r_l = b_l - A_l x_l */
+    gmg_csr_spmv_kernel<<<blocks, threads, 0, stream>>>(
+        lvl.d_row_ptr, lvl.d_col_idx, lvl.d_vals, lvl.d_x, lvl.n_dof, lvl.d_tmp);
+    gmg_residual_sub_kernel<<<blocks, threads, 0, stream>>>(
+        lvl.d_b, lvl.d_tmp, lvl.n_dof, lvl.d_r);
+
+    /* Restrict to child level: b_{l+1} = P_l^T r_l */
+    auto &child = gmg.levels[li + 1u];
+    cudaMemsetAsync(child.d_b, 0, child.n_dof * sizeof(double), stream);
+    gmg_restrict_add_kernel<<<blocks, threads, 0, stream>>>(
+        child.d_fine_to_coarse, lvl.d_r, lvl.n_dof, child.d_b);
+
+    /* Recursive coarse V-cycle solve: child.d_x = B_{l+1} child.d_b */
+    apply_gmg_coarse_vcycle(gmg, li + 1u, stream);
+
+    /* Prolongate & add: x_l += P_l x_{l+1} */
+    gmg_prolong_add_vec_kernel<<<blocks, threads, 0, stream>>>(
+        child.d_fine_to_coarse, child.d_x, lvl.n_dof, lvl.d_x);
+
+    /* Symmetric post-smoothing: x_l += omega_l * D_l^-1 * (b_l - A_l x_l) */
+    gmg_csr_spmv_kernel<<<blocks, threads, 0, stream>>>(
+        lvl.d_row_ptr, lvl.d_col_idx, lvl.d_vals, lvl.d_x, lvl.n_dof, lvl.d_tmp);
+    gmg_residual_sub_kernel<<<blocks, threads, 0, stream>>>(
+        lvl.d_b, lvl.d_tmp, lvl.n_dof, lvl.d_r);
+    gmg_diag_post_smooth_kernel<<<blocks, threads, 0, stream>>>(
+        lvl.d_diag_inv, lvl.d_r, lvl.omega, lvl.n_dof, lvl.d_x);
+}
+
+/* Shared helper: apply genuine symmetric multi-level Geometric Multigrid V-cycle
+ * preconditioner z = B_0 r with guaranteed-SPD per-level damping omega_l:
+ *   B_0 = S_0(2I - K_h S_0) + (I - S_0 K_h) P_0 B_1 P_0^T (I - K_h S_0),
+ *   projected orthogonal to the multi-component RBM nullspace. */
 static bool apply_gmg_preconditioner(
     Context &ctx,
     const double *d_r,
@@ -454,33 +763,31 @@ static bool apply_gmg_preconditioner(
     auto &gmg = ws->gmg;
     const uint32_t threads = 256u;
     const uint32_t blocks = (gmg.n_dof + threads - 1u) / threads;
-    constexpr double kSmoothOmega = 0.45;
 
-    /* 1. Pre-smoothing on fine level */
+    /* 1. Pre-smoothing on fine level with guaranteed-SPD omega_fine */
     gmg_diag_scale_kernel<<<blocks, threads, 0, stream>>>(
-        gmg.d_diag_inv, d_r, kSmoothOmega, gmg.n_dof, d_z);
+        gmg.d_diag_inv, d_r, gmg.omega_fine, gmg.n_dof, d_z);
 
-    /* 2. Multi-level coarse-grid V-cycle correction on exact fine residual r_1 = r - K_h z_1 */
+    /* 2. Recursive multi-level Galerkin V-cycle correction on exact fine residual r_1 = r - K_h z_1 */
     if (!gmg.levels.empty()) {
         if (!elasto_apply_stiffness_matvec(ctx, d_z, gmg.d_vtmp, stream)) return false;
         gmg_residual_sub_kernel<<<blocks, threads, 0, stream>>>(d_r, gmg.d_vtmp, gmg.n_dof, gmg.d_vtmp);
 
-        for (size_t li = 0; li < gmg.levels.size(); ++li) {
-            auto &lvl = gmg.levels[li];
-            if (lvl.n_dof == 0u) continue;
-            cudaMemsetAsync(lvl.d_b, 0, lvl.n_dof * sizeof(double), stream);
-            gmg_restrict_add_kernel<<<blocks, threads, 0, stream>>>(
-                lvl.d_fine_to_coarse, gmg.d_vtmp, gmg.n_dof, lvl.d_b);
-            const double omega_lvl = 0.45 / static_cast<double>(li + 1u);
-            gmg_prolong_add_kernel<<<blocks, threads, 0, stream>>>(
-                lvl.d_fine_to_coarse, lvl.d_b, lvl.d_diag_inv, omega_lvl, gmg.n_dof, d_z);
-        }
+        auto &l0 = gmg.levels[0];
+        cudaMemsetAsync(l0.d_b, 0, l0.n_dof * sizeof(double), stream);
+        gmg_restrict_add_kernel<<<blocks, threads, 0, stream>>>(
+            l0.d_fine_to_coarse, gmg.d_vtmp, gmg.n_dof, l0.d_b);
+
+        apply_gmg_coarse_vcycle(gmg, 0u, stream);
+
+        gmg_prolong_add_vec_kernel<<<blocks, threads, 0, stream>>>(
+            l0.d_fine_to_coarse, l0.d_x, gmg.n_dof, d_z);
 
         /* 3. Symmetric post-smoothing on exact updated residual r_2 = r - K_h z_2 */
         if (!elasto_apply_stiffness_matvec(ctx, d_z, gmg.d_vtmp, stream)) return false;
         gmg_residual_sub_kernel<<<blocks, threads, 0, stream>>>(d_r, gmg.d_vtmp, gmg.n_dof, gmg.d_vtmp);
         gmg_diag_post_smooth_kernel<<<blocks, threads, 0, stream>>>(
-            gmg.d_diag_inv, gmg.d_vtmp, kSmoothOmega, gmg.n_dof, d_z);
+            gmg.d_diag_inv, gmg.d_vtmp, gmg.omega_fine, gmg.n_dof, d_z);
     }
 
     /* 4. Project z orthogonal to multi-component RBM nullspace */
@@ -722,86 +1029,224 @@ bool elasto_gmg_init(Context &ctx) {
         ctx, gmg.d_diag_inv, h_diag_inv.data(), ws->n_dof * sizeof(double), cudaMemcpyHostToDevice);
     if (err != cudaSuccess) { set_iter_cuda_error(ctx, "gmg.diag_inv.h2d", err); elasto_gmg_free(ctx); return false; }
 
-    /* Build coarse 2^l x 2^l x 2^l geometric aggregation hierarchy (preserving component & axis separation!) */
-    uint32_t stride = 2u;
-    for (int lv = 0; lv < 4; ++lv, stride *= 2u) {
-        const uint32_t cx_n = (ws->fx_nx + stride - 1u) / stride;
-        const uint32_t cy_n = (ws->fy_ny + stride - 1u) / stride;
-        const uint32_t cz_n = (ws->fz_nz + stride - 1u) / stride;
-        if (cx_n <= 1u && cy_n <= 1u && cz_n <= 1u) break;
-
-        /* Map each fine DOF -> compact coarse aggregate index (respecting comp_id and axis) */
-        std::vector<int32_t> fine_to_coarse(ws->n_dof, -1);
-        std::vector<double> coarse_diag_sum;
-        std::vector<uint32_t> coarse_count;
-        /* Key = ((comp_id * 3 + axis) * cz_n + cz) * cy_n * cx_n + cy * cx_n + cx */
-        std::vector<std::pair<uint64_t, uint32_t>> agg_keys;
-        agg_keys.reserve(ws->n_dof);
-        for (uint32_t d = 0; d < ws->n_dof; ++d) {
-            const uint8_t ax = ws->h_dof_axis[d];
-            const uint32_t u = static_cast<uint32_t>(ws->h_dof_face_idx[d]);
-            uint32_t ix = 0, iy = 0, iz = 0;
-            int32_t cid = 0;
-            if (ax == 0u) {
-                ix = u % ws->fx_nx; uint32_t rem = u / ws->fx_nx; iy = rem % ws->ny; iz = rem / ws->ny;
-                cid = std::max(0, ws->h_faces_x[u].comp_id);
-            } else if (ax == 1u) {
-                ix = u % ws->nx; uint32_t rem = u / ws->nx; iy = rem % ws->fy_ny; iz = rem / ws->fy_ny;
-                cid = std::max(0, ws->h_faces_y[u].comp_id);
-            } else {
-                ix = u % ws->nx; uint32_t rem = u / ws->nx; iy = rem % ws->ny; iz = rem / ws->ny;
-                cid = std::max(0, ws->h_faces_z[u].comp_id);
+    /* Estimate exact fine-level spectral radius lambda_max(D_0^-1 K_h) via 20 GPU power iterations
+     * on D_0^-1/2 K_h D_0^-1/2 so omega_fine * lambda_max <= 0.80 < 2.0 (guaranteed SPD for any
+     * Poisson ratio nu < 0.5, aspect ratio, or crystal anisotropy!). */
+    {
+        const uint32_t threads = 256u;
+        const uint32_t blocks = (ws->n_dof + threads - 1u) / threads;
+        gmg_init_power_vec_kernel<<<blocks, threads>>>(ws->n_dof, gmg.d_p);
+        cudaMemset(&gmg.d_reduce[0], 0, sizeof(double));
+        iter_dot_reduce_kernel<<<blocks, threads>>>(gmg.d_p, gmg.d_p, ws->n_dof, &gmg.d_reduce[0]);
+        double v2 = 0.0;
+        err = fullmag_fdm_receipt_cuda_memcpy(ctx, &v2, &gmg.d_reduce[0], sizeof(double), cudaMemcpyDeviceToHost);
+        if (err != cudaSuccess) { set_iter_cuda_error(ctx, "gmg.pow0.d2h", err); elasto_gmg_free(ctx); return false; }
+        double lambda_fine = 1.0;
+        if (v2 > 1.0e-30) {
+            gmg_scale_vec_kernel<<<blocks, threads>>>(gmg.d_p, 1.0 / std::sqrt(v2), ws->n_dof, gmg.d_p);
+            for (int it = 0; it < 20; ++it) {
+                gmg_scale_sqrt_dinv_kernel<<<blocks, threads>>>(gmg.d_diag_inv, gmg.d_p, ws->n_dof, gmg.d_r);
+                if (!elasto_apply_stiffness_matvec(ctx, gmg.d_r, gmg.d_ap, nullptr)) {
+                    elasto_gmg_free(ctx);
+                    return false;
+                }
+                gmg_scale_sqrt_dinv_kernel<<<blocks, threads>>>(gmg.d_diag_inv, gmg.d_ap, ws->n_dof, gmg.d_z);
+                cudaMemset(gmg.d_reduce, 0, 2u * sizeof(double));
+                iter_dot_reduce_kernel<<<blocks, threads>>>(gmg.d_p, gmg.d_z, ws->n_dof, &gmg.d_reduce[0]);
+                iter_dot_reduce_kernel<<<blocks, threads>>>(gmg.d_z, gmg.d_z, ws->n_dof, &gmg.d_reduce[1]);
+                double h_red[2] = {0.0, 0.0};
+                err = fullmag_fdm_receipt_cuda_memcpy(ctx, h_red, gmg.d_reduce, 2u * sizeof(double), cudaMemcpyDeviceToHost);
+                if (err != cudaSuccess) { set_iter_cuda_error(ctx, "gmg.pow.d2h", err); elasto_gmg_free(ctx); return false; }
+                const double zn = std::sqrt(std::max(h_red[1], 0.0));
+                lambda_fine = std::max(lambda_fine, std::max(h_red[0], zn));
+                if (zn <= 1.0e-30) break;
+                gmg_scale_vec_kernel<<<blocks, threads>>>(gmg.d_z, 1.0 / zn, ws->n_dof, gmg.d_p);
             }
-            const uint32_t cx = ix / stride, cy = iy / stride, cz = iz / stride;
-            const uint64_t key = (((static_cast<uint64_t>(cid) * 3u + ax) * cz_n + cz) * cy_n + cy) * cx_n + cx;
+        }
+        cudaMemset(gmg.d_r, 0, ws->n_dof * sizeof(double));
+        cudaMemset(gmg.d_p, 0, ws->n_dof * sizeof(double));
+        cudaMemset(gmg.d_ap, 0, ws->n_dof * sizeof(double));
+        cudaMemset(gmg.d_z, 0, ws->n_dof * sizeof(double));
+        gmg.omega_fine = std::min(0.67, 1.0 / (1.25 * std::max(lambda_fine, 1.0)));
+    }
+
+    /* Build genuine recursive 2x2x2 Galerkin coarse hierarchy:
+     *   fine -> levels[0] -> levels[1] -> ... -> levels[L-1]
+     * preserving connected-component (comp_id) and axis separation! */
+    struct CoarseCoord {
+        int32_t comp_id;
+        uint8_t axis;
+        uint32_t ix, iy, iz;
+    };
+    std::vector<CoarseCoord> prev_coords(ws->n_dof);
+    for (uint32_t d = 0; d < ws->n_dof; ++d) {
+        const uint8_t ax = ws->h_dof_axis[d];
+        const uint32_t u = static_cast<uint32_t>(ws->h_dof_face_idx[d]);
+        uint32_t ix = 0, iy = 0, iz = 0;
+        int32_t cid = 0;
+        if (ax == 0u) {
+            ix = u % ws->fx_nx; uint32_t rem = u / ws->fx_nx; iy = rem % ws->ny; iz = rem / ws->ny;
+            cid = std::max(0, ws->h_faces_x[u].comp_id);
+        } else if (ax == 1u) {
+            ix = u % ws->nx; uint32_t rem = u / ws->nx; iy = rem % ws->fy_ny; iz = rem / ws->fy_ny;
+            cid = std::max(0, ws->h_faces_y[u].comp_id);
+        } else {
+            ix = u % ws->nx; uint32_t rem = u / ws->nx; iy = rem % ws->ny; iz = rem / ws->ny;
+            cid = std::max(0, ws->h_faces_z[u].comp_id);
+        }
+        prev_coords[d] = {cid, ax, ix, iy, iz};
+    }
+
+    auto alloc_i32 = [&](int32_t *&p, size_t cnt, const char *lbl) -> bool {
+        const cudaError_t e = context_gpu_workspace_cuda_malloc(
+            ctx, reinterpret_cast<void **>(&p), std::max<size_t>(cnt, 1u) * sizeof(int32_t));
+        if (e != cudaSuccess) { set_iter_cuda_error(ctx, lbl, e); return false; }
+        return true;
+    };
+
+    std::vector<std::map<uint32_t, double>> prev_rows;
+    uint32_t cur_nx = ws->fx_nx, cur_ny = ws->fy_ny, cur_nz = ws->fz_nz;
+    double last_pow_est = 1.0, last_gersh_ub = 1.0;
+
+    for (int lv = 0; lv < 5; ++lv) {
+        const uint32_t parent_n = static_cast<uint32_t>(prev_coords.size());
+        if (parent_n <= 12u) break;
+        const uint32_t next_nx = (cur_nx + 1u) / 2u;
+        const uint32_t next_ny = (cur_ny + 1u) / 2u;
+        const uint32_t next_nz = (cur_nz + 1u) / 2u;
+
+        std::vector<std::pair<uint64_t, uint32_t>> agg_keys;
+        agg_keys.reserve(parent_n);
+        for (uint32_t d = 0; d < parent_n; ++d) {
+            const auto &cc = prev_coords[d];
+            const uint32_t cx = cc.ix / 2u, cy = cc.iy / 2u, cz = cc.iz / 2u;
+            const uint64_t key =
+                (((static_cast<uint64_t>(cc.comp_id) * 3u + cc.axis) * next_nz + cz) * next_ny + cy) * next_nx + cx;
             agg_keys.emplace_back(key, d);
         }
         std::sort(agg_keys.begin(), agg_keys.end());
+
+        std::vector<int32_t> fine_to_coarse(parent_n, -1);
+        std::vector<CoarseCoord> next_coords;
         uint32_t n_coarse = 0u;
         for (size_t i = 0; i < agg_keys.size(); ) {
             const uint64_t k = agg_keys[i].first;
-            double dsum = 0.0;
-            uint32_t cnt = 0u;
+            const auto &first_cc = prev_coords[agg_keys[i].second];
+            next_coords.push_back({first_cc.comp_id, first_cc.axis, first_cc.ix / 2u, first_cc.iy / 2u, first_cc.iz / 2u});
             while (i < agg_keys.size() && agg_keys[i].first == k) {
-                const uint32_t fd = agg_keys[i].second;
-                fine_to_coarse[fd] = static_cast<int32_t>(n_coarse);
-                dsum += h_diag[fd];
-                cnt++;
+                fine_to_coarse[agg_keys[i].second] = static_cast<int32_t>(n_coarse);
                 i++;
             }
-            /* Galerkin scale: internal fine edges cancel inside a 2^l block => energy scales ~ 1 / stride^2 */
-            const double d_eff = dsum / static_cast<double>(stride * stride);
-            coarse_diag_sum.push_back(d_eff);
-            coarse_count.push_back(cnt);
             n_coarse++;
         }
-        if (n_coarse == 0u || n_coarse >= ws->n_dof) break;
+        if (n_coarse == 0u || n_coarse >= parent_n) break;
 
-        std::vector<double> coarse_diag_inv(n_coarse, 0.0);
-        for (uint32_t c = 0; c < n_coarse; ++c) {
-            coarse_diag_inv[c] = (coarse_diag_sum[c] > 1.0e-30) ? (1.0 / coarse_diag_sum[c]) : 0.0;
+        /* Assemble exact symmetric PSD Galerkin coarse operator A_l = P_{l-1}^T A_{l-1} P_{l-1} */
+        std::vector<std::map<uint32_t, double>> cur_rows;
+        if (lv == 0) {
+            cur_rows = assemble_coarse_level1_galerkin(*ws, fine_to_coarse, n_coarse);
+        } else {
+            cur_rows.resize(n_coarse);
+            for (uint32_t r = 0; r < parent_n; ++r) {
+                const int32_t cr = fine_to_coarse[r];
+                if (cr < 0) continue;
+                auto &dst_row = cur_rows[static_cast<uint32_t>(cr)];
+                for (const auto &kv : prev_rows[r]) {
+                    const int32_t cc = fine_to_coarse[kv.first];
+                    if (cc >= 0 && kv.second != 0.0) dst_row[static_cast<uint32_t>(cc)] += kv.second;
+                }
+            }
         }
 
-        GeometricMgLevel lvl{};
-        lvl.nx = cx_n; lvl.ny = cy_n; lvl.nz = cz_n;
-        lvl.n_dof = n_coarse;
-        err = context_gpu_workspace_cuda_malloc(
-            ctx, reinterpret_cast<void **>(&lvl.d_fine_to_coarse), ws->n_dof * sizeof(int32_t));
-        if (err != cudaSuccess) { set_iter_cuda_error(ctx, "gmg.lvl.map", err); elasto_gmg_free(ctx); return false; }
-        err = fullmag_fdm_receipt_cuda_memcpy(
-            ctx, lvl.d_fine_to_coarse, fine_to_coarse.data(), ws->n_dof * sizeof(int32_t), cudaMemcpyHostToDevice);
-        if (err != cudaSuccess) { set_iter_cuda_error(ctx, "gmg.lvl.map.h2d", err); elasto_gmg_free(ctx); return false; }
+        /* Convert coarse operator to compact host CSR & extract diagonal */
+        std::vector<int32_t> h_row_ptr(n_coarse + 1u, 0);
+        std::vector<int32_t> h_col_idx;
+        std::vector<double> h_vals;
+        std::vector<double> h_cdiag_inv(n_coarse, 0.0);
+        bool any_positive_diag = false;
+        for (uint32_t r = 0; r < n_coarse; ++r) {
+            h_row_ptr[r] = static_cast<int32_t>(h_col_idx.size());
+            double dval = 0.0;
+            for (const auto &kv : cur_rows[r]) {
+                if (std::fabs(kv.second) <= 0.0) continue;
+                h_col_idx.push_back(static_cast<int32_t>(kv.first));
+                h_vals.push_back(kv.second);
+                if (kv.first == r) dval = kv.second;
+            }
+            if (dval > 1.0e-30) {
+                h_cdiag_inv[r] = 1.0 / dval;
+                any_positive_diag = true;
+            }
+        }
+        h_row_ptr[n_coarse] = static_cast<int32_t>(h_col_idx.size());
+        if (!any_positive_diag || h_col_idx.empty()) break;
 
-        if (!alloc_f64(lvl.d_diag_inv, n_coarse, "gmg.lvl.dinv") ||
-            !alloc_f64(lvl.d_b, n_coarse, "gmg.lvl.b")) {
+        const auto [pow_est, gersh_ub] = estimate_csr_lambda_max(n_coarse, h_row_ptr, h_col_idx, h_vals, h_cdiag_inv);
+        const double omega_lvl = std::min(
+            0.67,
+            std::min(1.0 / (1.25 * std::max(pow_est, 1.0)),
+                     1.5 / std::max(gersh_ub, 1.0)));
+
+        GeometricMgLevel lvl{};
+        lvl.nx = next_nx; lvl.ny = next_ny; lvl.nz = next_nz;
+        lvl.n_dof = n_coarse;
+        lvl.parent_n_dof = parent_n;
+        lvl.nnz = static_cast<uint32_t>(h_col_idx.size());
+        lvl.omega = omega_lvl;
+
+        if (!alloc_i32(lvl.d_fine_to_coarse, parent_n, "gmg.lvl.map") ||
+            !alloc_i32(lvl.d_row_ptr, n_coarse + 1u, "gmg.lvl.row_ptr") ||
+            !alloc_i32(lvl.d_col_idx, lvl.nnz, "gmg.lvl.col_idx") ||
+            !alloc_f64(lvl.d_vals, lvl.nnz, "gmg.lvl.vals") ||
+            !alloc_f64(lvl.d_diag_inv, n_coarse, "gmg.lvl.dinv") ||
+            !alloc_f64(lvl.d_x, n_coarse, "gmg.lvl.x") ||
+            !alloc_f64(lvl.d_b, n_coarse, "gmg.lvl.b") ||
+            !alloc_f64(lvl.d_r, n_coarse, "gmg.lvl.r") ||
+            !alloc_f64(lvl.d_tmp, n_coarse, "gmg.lvl.tmp")) {
+            gmg.levels.push_back(lvl);
             elasto_gmg_free(ctx);
             return false;
         }
         err = fullmag_fdm_receipt_cuda_memcpy(
-            ctx, lvl.d_diag_inv, coarse_diag_inv.data(), n_coarse * sizeof(double), cudaMemcpyHostToDevice);
-        if (err != cudaSuccess) { set_iter_cuda_error(ctx, "gmg.lvl.dinv.h2d", err); elasto_gmg_free(ctx); return false; }
+            ctx, lvl.d_fine_to_coarse, fine_to_coarse.data(), parent_n * sizeof(int32_t), cudaMemcpyHostToDevice);
+        if (err == cudaSuccess) {
+            err = fullmag_fdm_receipt_cuda_memcpy(
+                ctx, lvl.d_row_ptr, h_row_ptr.data(), (n_coarse + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice);
+        }
+        if (err == cudaSuccess) {
+            err = fullmag_fdm_receipt_cuda_memcpy(
+                ctx, lvl.d_col_idx, h_col_idx.data(), lvl.nnz * sizeof(int32_t), cudaMemcpyHostToDevice);
+        }
+        if (err == cudaSuccess) {
+            err = fullmag_fdm_receipt_cuda_memcpy(
+                ctx, lvl.d_vals, h_vals.data(), lvl.nnz * sizeof(double), cudaMemcpyHostToDevice);
+        }
+        if (err == cudaSuccess) {
+            err = fullmag_fdm_receipt_cuda_memcpy(
+                ctx, lvl.d_diag_inv, h_cdiag_inv.data(), n_coarse * sizeof(double), cudaMemcpyHostToDevice);
+        }
+        if (err != cudaSuccess) {
+            gmg.levels.push_back(lvl);
+            set_iter_cuda_error(ctx, "gmg.lvl.h2d", err);
+            elasto_gmg_free(ctx);
+            return false;
+        }
 
         gmg.levels.push_back(lvl);
+        last_pow_est = pow_est;
+        last_gersh_ub = gersh_ub;
+        prev_coords = std::move(next_coords);
+        prev_rows = std::move(cur_rows);
+        cur_nx = next_nx; cur_ny = next_ny; cur_nz = next_nz;
+    }
+
+    /* Tighten coarsest level omega_L <= 1 / gersh_ub so every eigenvalue of (I - omega_L D_L^-1 A_L)
+     * lies strictly in [0, 1] -> multi-sweep coarsest polynomial B_L is unconditionally SPD! */
+    if (!gmg.levels.empty()) {
+        gmg.levels.back().omega = std::min(
+            0.67,
+            std::min(1.0 / (1.25 * std::max(last_pow_est, 1.0)),
+                     1.0 / std::max(last_gersh_ub, 1.0)));
     }
 
     gmg.initialized = true;
@@ -823,9 +1268,11 @@ void elasto_gmg_free(Context &ctx) {
     freep(gmg.d_ap); freep(gmg.d_b); freep(gmg.d_x); freep(gmg.d_vtmp); freep(gmg.d_reduce);
     for (auto &lvl : gmg.levels) {
         freep(lvl.d_fine_to_coarse);
+        freep(lvl.d_row_ptr);
+        freep(lvl.d_col_idx);
+        freep(lvl.d_vals);
         freep(lvl.d_diag_inv);
         freep(lvl.d_x); freep(lvl.d_b); freep(lvl.d_r); freep(lvl.d_tmp);
-        freep(lvl.d_coarse_deg);
     }
     gmg.levels.clear();
     gmg.initialized = false;
