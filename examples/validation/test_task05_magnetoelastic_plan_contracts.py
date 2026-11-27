@@ -2200,6 +2200,71 @@ def test_4_external_audit_p0_p1_p2_remediations() -> None:
     }
     expect_plan_err("P2.2 FEM central_difference + direct rejected", ir_fem_bad_pair, "fem_incompatible_mechanical_scheme_and_solver")
 
+    # --- Fix Round 3: Magnetic SpatialAbsorbingLayer rejects target_reflection & max_damping <= 0, elastic keeps target_reflection ---
+    mag_abl_target_refl = _build_coupled_fdm_exec_ir("cpu")
+    mag_abl_target_refl["magnets"][0]["absorbing_boundary"] = {
+        "layers": [
+            {
+                "layer_id": "mag-abl-refl",
+                "name": "Magnetic ABL target_reflection",
+                "enabled": True,
+                "frame": "object",
+                "total_width_m": 20e-9,
+                "ramp_width_m": 10e-9,
+                "max_damping": 0.0,
+                "target_reflection": 1.0e-4,
+                "profile": "smootherstep",
+                "geometry": {"kind": "faces", "faces": ["x+", "x-"]},
+            }
+        ]
+    }
+    c_mval, o_mval = run_validate_json(mag_abl_target_refl, migrate_v04=False)
+    assert c_mval != 0 and "magnetic_absorbing_boundary_does_not_support_target_reflection" in o_mval, (
+        f"magnetic ABL target_reflection must fail validate-json, got rc={c_mval} out={o_mval}"
+    )
+    c_mmig, o_mmig = run_validate_json(mag_abl_target_refl, migrate_v04=True)
+    assert c_mmig != 0 and "magnetic_absorbing_boundary_does_not_support_target_reflection" in o_mmig, (
+        f"magnetic ABL target_reflection must fail validate-json --migrate-v04, got rc={c_mmig} out={o_mmig}"
+    )
+    expect_plan_err(
+        "Fix Round 3 magnetic ABL target_reflection fails plan-json",
+        mag_abl_target_refl,
+        "magnetic_absorbing_boundary_does_not_support_target_reflection",
+    )
+
+    mag_abl_zero_damp = copy.deepcopy(mag_abl_target_refl)
+    del mag_abl_zero_damp["magnets"][0]["absorbing_boundary"]["layers"][0]["target_reflection"]
+    c_zval, o_zval = run_validate_json(mag_abl_zero_damp, migrate_v04=False)
+    assert c_zval != 0 and "magnetic_absorbing_boundary_does_not_support_target_reflection" in o_zval, (
+        f"magnetic ABL max_damping=0 must fail validate-json, got rc={c_zval} out={o_zval}"
+    )
+    expect_plan_err(
+        "Fix Round 3 magnetic ABL max_damping=0 fails plan-json",
+        mag_abl_zero_damp,
+        "magnetic_absorbing_boundary_does_not_support_target_reflection",
+    )
+
+    # Elastic ABL with target_reflection=1e-4 & max_damping=0.0 still passes validate-json (v03+v04) and plan-json
+    el_abl_ok = _build_coupled_fdm_exec_ir("cpu")
+    el_abl_ok["elasticity_modules"][0]["absorbing_boundary"] = {
+        "layer_id": "el-abl-refl",
+        "name": "Elastic ABL target_reflection",
+        "enabled": True,
+        "frame": "object",
+        "total_width_m": 20e-9,
+        "ramp_width_m": 10e-9,
+        "max_damping": 0.0,
+        "target_reflection": 1.0e-4,
+        "profile": "smootherstep",
+        "geometry": {"kind": "faces", "faces": ["x+", "x-"]},
+    }
+    c_eval, o_eval = run_validate_json(el_abl_ok, migrate_v04=False)
+    assert c_eval == 0, f"elastic ABL target_reflection must pass validate-json: {o_eval}"
+    c_emig, o_emig = run_validate_json(el_abl_ok, migrate_v04=True)
+    assert c_emig == 0, f"elastic ABL target_reflection must pass validate-json --migrate-v04: {o_emig}"
+    p_el_ok = expect_plan_ok("Fix Round 3 elastic ABL target_reflection passes plan-json", el_abl_ok)
+    assert p_el_ok["backend_plan"]["elastodynamics"]["absorbing_layers"][0]["resolved_max_damping_per_s"] > 0.0
+
     print("  Test 4 PASSED.")
 
 

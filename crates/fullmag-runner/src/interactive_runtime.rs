@@ -1992,6 +1992,7 @@ impl InteractiveFdmPreviewRuntime {
                         .to_string(),
             });
         };
+        crate::validate_fdm_plan_mechanics_execution_support(fdm)?;
         let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?;
         Self::from_fdm_plan(
             fdm,
@@ -2006,6 +2007,7 @@ impl InteractiveFdmPreviewRuntime {
         problem: &ProblemIR,
         plan: &FdmPlanIR,
     ) -> Result<Self, RunError> {
+        crate::validate_fdm_plan_mechanics_execution_support(plan)?;
         let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, plan)?;
         Self::from_fdm_plan(
             plan,
@@ -2023,6 +2025,7 @@ impl InteractiveFdmPreviewRuntime {
         requested_device: &str,
         execution_mode: fullmag_ir::ExecutionMode,
     ) -> Result<Self, RunError> {
+        crate::validate_fdm_plan_mechanics_execution_support(plan)?;
         let _ = (requested_device, execution_mode);
         let inner = match engine {
             FdmEngine::CpuReference => {
@@ -2262,6 +2265,7 @@ impl InteractiveFdmPreviewRuntime {
         interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
         on_step: &mut dyn FnMut(StepUpdate) -> StepAction,
     ) -> Result<RunResult, RunError> {
+        crate::validate_fdm_plan_mechanics_execution_support(plan)?;
         match &mut self.inner {
             InteractiveFdmPreviewRuntimeInner::Cpu(runtime) => runtime.execute_with_live_preview(
                 plan,
@@ -2297,6 +2301,7 @@ impl InteractiveFdmPreviewRuntime {
         artifact_writer: Option<ArtifactPipelineSender>,
         on_step: &mut dyn FnMut(StepUpdate) -> StepAction,
     ) -> Result<ExecutedRun, RunError> {
+        crate::validate_fdm_plan_mechanics_execution_support(plan)?;
         match &mut self.inner {
             InteractiveFdmPreviewRuntimeInner::Cpu(runtime) => runtime
                 .execute_with_live_preview_streaming(
@@ -2347,6 +2352,7 @@ impl InteractiveFemPreviewRuntime {
                         .to_string(),
             });
         };
+        crate::validate_fem_plan_mechanics_execution_support(fem)?;
         let resolution = dispatch::resolve_fem_engine_for_plan_with_trail(problem, fem, false)?;
         eprintln!(
             "[fullmag-runner] interactive FEM engine: resolved_engine_id={} fallback={:?}",
@@ -2369,6 +2375,7 @@ impl InteractiveFemPreviewRuntime {
         stage_asset: Option<&crate::types::StageFemMeshAsset>,
         preview_enabled: bool,
     ) -> Result<Self, RunError> {
+        crate::validate_fem_plan_mechanics_execution_support(plan)?;
         let resolution =
             dispatch::resolve_fem_engine_for_plan_with_trail(problem, plan, preview_enabled)?;
         eprintln!(
@@ -2394,6 +2401,7 @@ impl InteractiveFemPreviewRuntime {
         stage_asset: Option<&crate::types::StageFemMeshAsset>,
         execution_mode: fullmag_ir::ExecutionMode,
     ) -> Result<Self, RunError> {
+        crate::validate_fem_plan_mechanics_execution_support(plan)?;
         #[cfg(not(feature = "fem-gpu"))]
         {
             let _ = (
@@ -2578,6 +2586,7 @@ impl InteractiveFemPreviewRuntime {
         interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
         on_step: &mut dyn FnMut(StepUpdate) -> StepAction,
     ) -> Result<RunResult, RunError> {
+        crate::validate_fem_plan_mechanics_execution_support(plan)?;
         match &mut self.inner {
             InteractiveFemPreviewRuntimeInner::Cpu(runtime) => runtime.execute_with_live_preview(
                 plan,
@@ -2610,6 +2619,7 @@ impl InteractiveFemPreviewRuntime {
         interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
         on_step: &mut dyn FnMut(StepUpdate) -> StepAction,
     ) -> Result<ExecutedRun, RunError> {
+        crate::validate_fem_plan_mechanics_execution_support(plan)?;
         match &mut self.inner {
             InteractiveFemPreviewRuntimeInner::Cpu(runtime) => runtime
                 .execute_with_live_preview_streaming(

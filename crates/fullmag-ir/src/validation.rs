@@ -5181,10 +5181,10 @@ pub fn validate_v2_mechanics_components<'a>(
         validate_mechanical_damping(&format!("{label}.damping"), &module.damping, errors);
         if let Some(layer) = &module.absorbing_boundary {
             let path = format!("{label}.absorbing_boundary");
+            crate::validate_elastic_absorbing_boundary_layer(&path, layer, errors);
             let config = crate::AbsorbingBoundaryIR::Layers(crate::AbsorbingBoundaryLayersIR {
                 layers: vec![layer.clone()],
             });
-            crate::validate_absorbing_boundary_config(&path, &config, errors);
             let owner = module.object_id.as_str();
             for region_id in config.referenced_regions() {
                 if !object_region_ids.contains(&(owner, region_id)) {

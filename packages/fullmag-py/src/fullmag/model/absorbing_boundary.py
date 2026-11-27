@@ -396,6 +396,18 @@ class AbsorbingBoundaryLayers:
             raise TypeError("layers must contain SpatialAbsorbingLayer instances")
         if len({layer.layer_id for layer in layers}) != len(layers):
             raise ValueError("absorbing layer IDs must be unique within an object")
+        for layer in layers:
+            if layer.target_reflection is not None:
+                raise ValueError(
+                    "magnetic_absorbing_boundary_does_not_support_target_reflection: "
+                    f"layer {layer.layer_id!r} cannot specify target_reflection on a magnetic absorbing boundary; "
+                    "specify positive max_damping instead"
+                )
+            if layer.max_damping <= 0.0:
+                raise ValueError(
+                    "magnetic_absorbing_boundary_does_not_support_target_reflection: "
+                    f"layer {layer.layer_id!r} on a magnetic absorbing boundary requires max_damping > 0"
+                )
         object.__setattr__(self, "layers", layers)
 
     def validate_regions(self, region_ids: set[str]) -> None:

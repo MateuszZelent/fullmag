@@ -461,6 +461,7 @@ pub(crate) fn run_planned_hysteresis_with_live_preview(
     stage_id: Option<&str>,
     on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
 ) -> Result<RunResult, RunError> {
+        crate::validate_execution_plan_mechanics_support(plan)?;
         let mut performance = crate::run_performance_integration::start(problem, plan, output_dir, "hysteresis_numeric_callbacks");
         let result = (|| {
     let (

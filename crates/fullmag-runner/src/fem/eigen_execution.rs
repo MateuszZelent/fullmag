@@ -1344,6 +1344,7 @@ pub(crate) fn execute_gpu_fem_eigen_with_handoff_and_progress_and_producer_ident
     state_artifact_sample_index: Option<usize>,
     producer_identity: Option<&FemRelaxationProducerStageIdentity>,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fem_eigen_mechanics_execution_support(plan)?;
     if shared_domain_k0_modal_requested(plan)
         && !native_shared_domain_magnetic_assembly_available(plan)
     {
@@ -1532,6 +1533,7 @@ fn execute_native_gpu_k0_kittel_modal(
     state_artifact_sample_index: Option<usize>,
     defer_mode_output_selection_binding: bool,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fem_eigen_mechanics_execution_support(plan)?;
     validate_eigen_equilibrium_certificate(plan, expected_handoff, None)?;
     let initial_magnetization = plan.equilibrium_magnetization.clone();
     let requested_modes = plan.count as usize;

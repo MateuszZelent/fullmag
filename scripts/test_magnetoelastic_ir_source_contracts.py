@@ -387,6 +387,99 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
         ):
             self.assertIn(expected_call, read_text(rel_path), f"{rel_path} missing guard {expected_call}")
 
+    def test_l_fix_round3_runner_bypasses_and_magnetic_abl_target_reflection_rejection(self) -> None:
+        # 1. Remaining P0.1/P0.2 runner bypasses guarded across interactive, hysteresis, fem_reference, fem/relax, dispatch, eigen
+        runner_lib = read_text("crates/fullmag-runner/src/lib.rs")
+        for fn_name in (
+            "pub fn run_planned_problem_with_hysteresis_stage_id(",
+            "pub fn run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root(",
+            "pub fn run_problem_with_interactive_fdm_runtime_live_preview_interruptible(",
+            "pub fn run_problem_with_interactive_fem_runtime_live_preview_interruptible(",
+            "pub fn create_planned_interactive_runtime_with_stage_fem_mesh_asset_preview_cadence_and_frozen_spins_lifecycle(",
+            "pub fn run_planned_problem_with_interactive_runtime_live_preview_interruptible(",
+        ):
+            fn_slice = runner_lib.split(fn_name)[1][:800]
+            self.assertIn(
+                "validate_execution_plan_mechanics_support(",
+                fn_slice,
+                f"{fn_name} in crates/fullmag-runner/src/lib.rs missing mechanics support guard",
+            )
+
+        hyst_rs = read_text("crates/fullmag-runner/src/hysteresis.rs")
+        self.assertIn(
+            "validate_execution_plan_mechanics_support(plan)?;",
+            hyst_rs.split("pub(crate) fn run_planned_hysteresis_with_live_preview(")[1][:800],
+        )
+
+        inter_rs = read_text("crates/fullmag-runner/src/interactive_runtime.rs")
+        fdm_inter = inter_rs.split("impl InteractiveFdmPreviewRuntime {")[1].split("impl InteractiveFemPreviewRuntime {")[0]
+        self.assertGreaterEqual(
+            fdm_inter.count("validate_fdm_plan_mechanics_execution_support("),
+            5,
+            "InteractiveFdmPreviewRuntime must guard create, create_from_plan, from_fdm_plan, execute_with_live_preview, execute_with_live_preview_streaming",
+        )
+        fem_inter = inter_rs.split("impl InteractiveFemPreviewRuntime {")[1].split("impl CpuInteractiveFdmPreviewRuntime {")[0]
+        self.assertGreaterEqual(
+            fem_inter.count("validate_fem_plan_mechanics_execution_support("),
+            5,
+            "InteractiveFemPreviewRuntime must guard create, create_from_plan, from_fem_plan, execute_with_live_preview, execute_with_live_preview_streaming",
+        )
+
+        unified_inter = read_text("crates/fullmag-runner/src/interactive/runtime.rs")
+        self.assertIn(
+            "validate_execution_plan_mechanics_support(&plan)?;",
+            unified_inter.split("pub fn execute_streaming(")[1][:700],
+        )
+        self.assertIn(
+            "validate_execution_plan_mechanics_support(plan)?;",
+            unified_inter.split("pub fn execute_planned_streaming(")[1][:700],
+        )
+
+        fem_relax_rs = read_text("crates/fullmag-runner/src/fem/relax/mod.rs")
+        self.assertGreaterEqual(
+            fem_relax_rs.count("validate_fem_plan_mechanics_execution_support(plan)?;"),
+            2,
+            "fem/relax/mod.rs must guard both execute_fem_relax_in_mode and execute_fem_relax_with_context_in_mode",
+        )
+        fem_ref_rs = read_text("crates/fullmag-runner/src/fem_reference.rs")
+        self.assertIn(
+            "validate_fem_plan_mechanics_execution_support(plan)?;",
+            fem_ref_rs.split("pub(crate) fn execute_reference_fem_with_context(")[1][:500],
+        )
+        dispatch_rs = read_text("crates/fullmag-runner/src/dispatch.rs")
+        self.assertIn(
+            "validate_fem_plan_mechanics_execution_support(&normalized_plan)?;",
+            dispatch_rs.split("FemStaticPbcLane::ReferenceReduction => {")[1][:250],
+        )
+        self.assertIn(
+            "validate_fem_eigen_mechanics_execution_support(plan)?;",
+            dispatch_rs.split("pub(crate) fn execute_fem_eigen_with_progress_and_producer_identity_and_parallel_policy(")[1][:600],
+        )
+        self.assertIn(
+            "validate_fem_eigen_mechanics_execution_support(plan)?;",
+            dispatch_rs.split("pub(crate) fn execute_fem_eigen_with_progress_and_stage_handoff_and_producer_identity_and_parallel_policy(")[1][:700],
+        )
+        eigen_exec_rs = read_text("crates/fullmag-runner/src/fem/eigen_execution.rs")
+        self.assertIn(
+            "validate_fem_eigen_mechanics_execution_support(plan)?;",
+            eigen_exec_rs.split("pub(crate) fn execute_gpu_fem_eigen_with_handoff_and_progress_and_producer_identity(")[1][:600],
+        )
+        self.assertIn(
+            "validate_fem_eigen_mechanics_execution_support(plan)?;",
+            eigen_exec_rs.split("fn execute_native_gpu_k0_kittel_modal(")[1][:600],
+        )
+
+        # 2. Magnetic SpatialAbsorbingLayer rejects target_reflection and max_damping <= 0 across IR, Plan, and Python
+        abl_ir = read_text("crates/fullmag-ir/src/absorbing_boundary.rs")
+        self.assertIn("pub fn validate_elastic_absorbing_boundary_layer(", abl_ir)
+        self.assertIn("magnetic_absorbing_boundary_does_not_support_target_reflection", abl_ir)
+        ir_val = read_text("crates/fullmag-ir/src/validation.rs")
+        self.assertIn("validate_elastic_absorbing_boundary_layer(", ir_val)
+        plan_abl = read_text("crates/fullmag-plan/src/spatial_absorber.rs")
+        self.assertIn("magnetic_absorbing_boundary_does_not_support_target_reflection", plan_abl)
+        py_abl = read_text("packages/fullmag-py/src/fullmag/model/absorbing_boundary.py")
+        self.assertIn("magnetic_absorbing_boundary_does_not_support_target_reflection", py_abl)
+
 
 if __name__ == "__main__":
     unittest.main()

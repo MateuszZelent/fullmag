@@ -4016,6 +4016,7 @@ pub fn run_planned_problem_with_hysteresis_stage_id(
     output_dir: &Path,
     hysteresis_stage_id: Option<&str>,
 ) -> Result<RunResult, RunError> {
+    validate_execution_plan_mechanics_support(plan)?;
     require_resolved_runtime_sampling(problem, plan)?;
     require_physics_graph_runtime_provenance(problem, plan)?;
     if let fullmag_ir::StudyIR::Hysteresis { .. } = &problem.study {
@@ -5517,6 +5518,7 @@ pub fn run_planned_problem_with_live_preview_interruptible_with_initial_snapshot
     hysteresis_stage_id: Option<&str>,
     mut on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
+    validate_execution_plan_mechanics_support(plan)?;
     require_resolved_runtime_sampling(problem, plan)?;
     if let fullmag_ir::StudyIR::Hysteresis { .. } = &problem.study {
         return hysteresis::run_planned_hysteresis_with_live_preview(
@@ -5608,6 +5610,7 @@ pub fn run_problem_with_interactive_fdm_runtime_live_preview_interruptible(
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
     let plan = fullmag_plan::plan(problem)?;
+    validate_execution_plan_mechanics_support(&plan)?;
     let mut performance = run_performance_integration::start(problem, &plan, output_dir, "live_callback");
     let result = (|| {
     let mut consumer = on_step;
@@ -5724,6 +5727,7 @@ pub fn run_problem_with_interactive_fem_runtime_live_preview_interruptible(
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
     let plan = fullmag_plan::plan(problem)?;
+    validate_execution_plan_mechanics_support(&plan)?;
     let mut performance = run_performance_integration::start(problem, &plan, output_dir, "live_callback");
     let result = (|| {
     let mut consumer = on_step;
@@ -5916,6 +5920,7 @@ pub fn create_planned_interactive_runtime_with_stage_fem_mesh_asset_preview_cade
     previous_frozen_spins_activation_set: Option<crate::constraints::FrozenSpinsActivationSet>,
     frozen_spins_explicit_reactivation: bool,
 ) -> Result<InteractiveRuntime, RunError> {
+    validate_execution_plan_mechanics_support(plan)?;
     require_supported_fem_topology(problem, plan)?;
     require_physics_graph_runtime_provenance(problem, plan)?;
     let (backend, requires_continuation_upload): (Box<dyn InteractiveBackend>, bool) =
@@ -6033,6 +6038,7 @@ pub fn run_planned_problem_with_interactive_runtime_live_preview_interruptible(
     interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
     on_step: impl FnMut(StepUpdate) -> StepAction + Send,
 ) -> Result<RunResult, RunError> {
+    validate_execution_plan_mechanics_support(plan)?;
     require_magnetic_execution_plan(plan)?;
     require_resolved_runtime_sampling(problem, plan)?;
     require_physics_graph_runtime_provenance(problem, plan)?;

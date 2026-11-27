@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod absorbing_boundary;
 pub use absorbing_boundary::{
-    validate_absorbing_boundary, validate_absorbing_boundary_config, AbsorbingBoundaryCoordinate,
+    validate_absorbing_boundary, validate_absorbing_boundary_config,
+    validate_elastic_absorbing_boundary_layer, AbsorbingBoundaryCoordinate,
     ResolvedAbsorbingBoundaryProfile,
 };
 mod time_expression;

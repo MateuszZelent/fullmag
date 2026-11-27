@@ -2552,6 +2552,7 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
             });
         }
         FemStaticPbcLane::ReferenceReduction => {
+            crate::validate_fem_plan_mechanics_execution_support(&normalized_plan)?;
             runtime_log_once(
                 "info",
                 &format!(
@@ -2911,6 +2912,7 @@ pub(crate) fn execute_fem_eigen_with_progress_and_producer_identity_and_parallel
     parallel_policy: &fullmag_ir::ParallelExecutionPolicyIR,
     process_root: Option<&std::path::Path>,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fem_eigen_mechanics_execution_support(plan)?;
     let mut executed = if let Some(executed) = {
         #[cfg(test)]
         {
@@ -2975,6 +2977,7 @@ pub(crate) fn execute_fem_eigen_with_progress_and_stage_handoff_and_producer_ide
     parallel_policy: &fullmag_ir::ParallelExecutionPolicyIR,
     process_root: Option<&std::path::Path>,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fem_eigen_mechanics_execution_support(plan)?;
     if matches!(plan.k_sampling, Some(fullmag_ir::KSamplingIR::Path { .. })) {
         let mut executed = crate::fem::execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
             execution,

@@ -462,6 +462,20 @@ pub(super) fn apply_absorbing_boundary_layer(
         }
         AbsorbingBoundaryIR::Layers(config) => config.layers.as_slice(),
     };
+    for layer in layers {
+        if layer.target_reflection.is_some() {
+            return Err(format!(
+                "magnetic_absorbing_boundary_does_not_support_target_reflection: layer '{}' on '{}' cannot use target_reflection on a magnetic absorbing boundary",
+                layer.layer_id, owner
+            ));
+        }
+        if !layer.max_damping.is_finite() || layer.max_damping <= 0.0 {
+            return Err(format!(
+                "magnetic_absorbing_boundary_does_not_support_target_reflection: layer '{}' on '{}' requires finite max_damping > 0",
+                layer.layer_id, owner
+            ));
+        }
+    }
     let mut compiled = Vec::new();
     let magnetic_bounds = std::cell::OnceCell::new();
     let sampled_bounds = || {
