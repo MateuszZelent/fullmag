@@ -249,6 +249,12 @@ pub(crate) enum Command {
         #[arg(long)]
         case: String,
     },
+    /// Execute a kernel-level verification probe on the coupled FEM magnon-polaron solver (Task 13).
+    #[command(name = "fem-magnon-polaron-probe", hide = true)]
+    FemMagnonPolaronProbe {
+        #[arg(long)]
+        case: String,
+    },
     /// Resume an exact FDM CPU checkpoint, including Frozen Spins state.
     ResumeJson {
         /// Canonical ProblemIR JSON used to recreate and validate the plan.

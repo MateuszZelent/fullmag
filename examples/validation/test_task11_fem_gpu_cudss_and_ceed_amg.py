@@ -1196,7 +1196,11 @@ def test_8_fail_closed_guards() -> None:
     }
     rc, _, out, err, _ = run_problem_json_direct(ir_fr, 1e-12, expect_ok=False)
     combined = (out + "\n" + err).lower()
-    assert rc != 0 and ("fem_coupled_spectral_pending_task13" in combined or "task13" in combined or "unavailable" in combined), combined
+    assert rc != 0 and (
+        "invalidequilibriummechanicalstate" in combined
+        or "u0_tensor_id" in combined
+        or "fem_coupled_spectral_pending_task13" in combined
+    ), combined
 
     # 8g. Coupled FEM Eigenmodes on GPU -> fail closed (Task 13)
     fm.reset()
@@ -1228,7 +1232,11 @@ def test_8_fail_closed_guards() -> None:
     }
     rc, _, out, err, _ = run_problem_json_direct(ir_eig, 1e-12, expect_ok=False)
     comb_eig = (out + "\n" + err).lower()
-    assert rc != 0 and ("fem_coupled_spectral_pending_task13" in comb_eig or "task13" in comb_eig or "unavailable" in comb_eig), comb_eig
+    assert rc != 0 and (
+        "invalidequilibriummechanicalstate" in comb_eig
+        or "u0_tensor_id" in comb_eig
+        or "fem_coupled_spectral_pending_task13" in comb_eig
+    ), comb_eig
     print(
         "  PASS: single-precision, ABM3, TangentPlaneImex, Hysteresis, Live-Preview, coupled FEM FR & coupled FEM Eigen all fail closed"
     )

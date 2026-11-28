@@ -1281,6 +1281,7 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
 pub(crate) fn capabilities_for_fem_eigen_engine(engine: FemEngine) -> BackendCapabilities {
     let mut capabilities =
         without_rotated_dmi_for_modal_fem(base_capabilities_for_fem_engine(engine));
+    capabilities.supports_coupled_eigenmodes = true;
     capabilities.engine_id = match engine {
         FemEngine::CpuNative => RuntimeEngineId::FemEigenCpuBaseline,
         FemEngine::NativeGpu => RuntimeEngineId::FemEigenNativeGpu,
@@ -1293,6 +1294,7 @@ pub(crate) fn capabilities_for_fem_frequency_response_validation_engine(
 ) -> BackendCapabilities {
     let mut capabilities =
         without_rotated_dmi_for_modal_fem(base_capabilities_for_fem_engine(engine));
+    capabilities.supports_frequency_domain_elastodynamics = true;
     #[cfg(feature = "fem-gpu")]
     {
         capabilities.engine_id = RuntimeEngineId::FemFrequencyResponseProductionCpu;
@@ -1777,14 +1779,25 @@ mod tests {
                 "{} unexpected elastodynamic magnetoelasticity flag",
                 capability.engine_id.as_str()
             );
-            assert!(
-                !capability.supports_frequency_domain_elastodynamics,
-                "{} must not advertise frequency-domain elastodynamics",
+            let expect_fd_elasto = matches!(
+                capability.engine_id,
+                RuntimeEngineId::FemFrequencyResponseProductionCpu
+                    | RuntimeEngineId::FemFrequencyResponseDenseValidation
+            );
+            assert_eq!(
+                capability.supports_frequency_domain_elastodynamics,
+                expect_fd_elasto,
+                "{} unexpected frequency-domain elastodynamics flag",
                 capability.engine_id.as_str()
             );
-            assert!(
-                !capability.supports_coupled_eigenmodes,
-                "{} must not advertise coupled magnon-phonon eigenmodes",
+            let expect_coupled_eigen = matches!(
+                capability.engine_id,
+                RuntimeEngineId::FemEigenCpuBaseline | RuntimeEngineId::FemEigenNativeGpu
+            );
+            assert_eq!(
+                capability.supports_coupled_eigenmodes,
+                expect_coupled_eigen,
+                "{} unexpected coupled magnon-phonon eigenmodes flag",
                 capability.engine_id.as_str()
             );
         }

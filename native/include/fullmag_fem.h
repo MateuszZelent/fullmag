@@ -4841,6 +4841,39 @@ FULLMAG_FEM_API int fullmag_fem_cpu_hpc_probe_v1(
     uint64_t out_json_capacity
 );
 
+/* ── Append-only Task 13 Coupled Magnon-Polaron Ext & Probe ABI ── */
+#define FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION 1u
+
+typedef struct fullmag_fem_magnon_polaron_ext_v1 {
+    uint32_t abi_version;              /* FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION */
+    uint32_t struct_size;              /* sizeof(fullmag_fem_magnon_polaron_ext_v1) */
+    uint32_t include_damping;          /* 0 = lossless, 1 = include alpha & D_uu */
+    uint32_t use_gpu;                  /* 0 = CPU (SLEPc/PARDISO), 1 = GPU (cuDSS) */
+    uint32_t use_sylvester_inertia;    /* 1 = lossless HBAR MUMPS Sylvester inertia windowing */
+    uint32_t periodic_axis_mask;       /* bit 0=x, bit 1=y, bit 2=z */
+    uint64_t u0_value_count;           /* 0 = 3*n_mech; else 3*n_mech or 3*n_parent (validated!) */
+    double omega_min_rad_s;            /* optional frequency window lower bound */
+    double omega_max_rad_s;            /* optional frequency window upper bound */
+    double h_rf_re_a_m[3];             /* uniform harmonic RF field real part [A/m] */
+    double h_rf_im_a_m[3];             /* uniform harmonic RF field imag part [A/m] */
+    double *out_absorbed_power_w;      /* optional [freq_count] */
+    double *out_disp_amplitude_m;      /* optional [freq_count] */
+    double *out_mean_delta_u_re_im;    /* optional [6 * freq_count] */
+    uint32_t *out_mode_count_found;    /* optional scalar */
+} fullmag_fem_magnon_polaron_ext_v1;
+
+FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_ext_v1(
+    const fullmag_fem_magnon_polaron_desc_v1 *desc,
+    const fullmag_fem_magnon_polaron_ext_v1 *ext,
+    fullmag_fem_magnon_polaron_result_v1 *out
+);
+
+FULLMAG_FEM_API int fullmag_fem_magnon_polaron_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_json_capacity
+);
+
 #ifdef __cplusplus
 }
 #endif

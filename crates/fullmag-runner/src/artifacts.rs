@@ -623,7 +623,9 @@ fn actual_engine_backend_and_device(engine: &str) -> std::io::Result<(&'static s
         | "cuda_native_multilayer_single_grid"
         | "cuda_native_multilayer_demag_v2"
         | "fdm_gpu_native" => ("fdm", "gpu"),
-        "fem_native_gpu" | "fem_eigen_native_gpu" => ("fem", "gpu"),
+        "fem_native_gpu"
+        | "fem_eigen_native_gpu"
+        | "native_fem.frequency_domain.production_gpu" => ("fem", "gpu"),
         "fem_cpu_native"
         | "fem_eigen_cpu_baseline"
         | "native_fem_cpu"

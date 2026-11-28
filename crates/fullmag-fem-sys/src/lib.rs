@@ -4109,6 +4109,41 @@ extern "C" {
     ) -> i32;
 }
 
+pub const FULLMAG_FEM_MAGNON_POLARON_EXT_V1_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_magnon_polaron_ext_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub include_damping: u32,
+    pub use_gpu: u32,
+    pub use_sylvester_inertia: u32,
+    pub periodic_axis_mask: u32,
+    pub u0_value_count: u64,
+    pub omega_min_rad_s: f64,
+    pub omega_max_rad_s: f64,
+    pub h_rf_re_a_m: [f64; 3],
+    pub h_rf_im_a_m: [f64; 3],
+    pub out_absorbed_power_w: *mut f64,
+    pub out_disp_amplitude_m: *mut f64,
+    pub out_mean_delta_u_re_im: *mut f64,
+    pub out_mode_count_found: *mut u32,
+}
+
+extern "C" {
+    pub fn fullmag_fem_solve_coupled_magnon_polaron_ext_v1(
+        desc: *const fullmag_fem_magnon_polaron_desc_v1,
+        ext: *const fullmag_fem_magnon_polaron_ext_v1,
+        out: *mut fullmag_fem_magnon_polaron_result_v1,
+    ) -> i32;
+    pub fn fullmag_fem_magnon_polaron_probe_v1(
+        case_name: *const c_char,
+        out_json: *mut c_char,
+        out_json_capacity: u64,
+    ) -> i32;
+}
+
 // ── FND-010: compile-time FFI enum parity checks ──
 
 #[cfg(test)]

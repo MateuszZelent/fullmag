@@ -2848,6 +2848,13 @@ pub(crate) fn execute_fem_eigen_with_producer_identity_and_parallel_policy(
     process_root: Option<&std::path::Path>,
 ) -> Result<ExecutedRun, RunError> {
     crate::validate_fem_eigen_mechanics_execution_support(plan)?;
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        let use_gpu = matches!(execution.lane(), FemEigenExecutionLane::Gpu);
+        let mut executed =
+            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu)?;
+        execution.bind_execution_provenance(&mut executed.provenance);
+        return Ok(executed);
+    }
     // Adaptive policy is meaningful for independent Path points.  A Single
     // (or legacy no-sampling) plan remains one serial work item while the
     // requested policy stays in the execution provenance; rejecting it here
@@ -2953,6 +2960,13 @@ pub(crate) fn execute_fem_eigen_with_progress_and_producer_identity_and_parallel
     process_root: Option<&std::path::Path>,
 ) -> Result<ExecutedRun, RunError> {
     crate::validate_fem_eigen_mechanics_execution_support(plan)?;
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        let use_gpu = matches!(execution.lane(), FemEigenExecutionLane::Gpu);
+        let mut executed =
+            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu)?;
+        execution.bind_execution_provenance(&mut executed.provenance);
+        return Ok(executed);
+    }
     let mut executed = if let Some(executed) = {
         #[cfg(test)]
         {
@@ -3018,6 +3032,13 @@ pub(crate) fn execute_fem_eigen_with_progress_and_stage_handoff_and_producer_ide
     process_root: Option<&std::path::Path>,
 ) -> Result<ExecutedRun, RunError> {
     crate::validate_fem_eigen_mechanics_execution_support(plan)?;
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        let use_gpu = matches!(execution.lane(), FemEigenExecutionLane::Gpu);
+        let mut executed =
+            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu)?;
+        execution.bind_execution_provenance(&mut executed.provenance);
+        return Ok(executed);
+    }
     if matches!(plan.k_sampling, Some(fullmag_ir::KSamplingIR::Path { .. })) {
         let mut executed = crate::fem::execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
             execution,

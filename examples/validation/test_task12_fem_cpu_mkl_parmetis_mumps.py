@@ -831,9 +831,9 @@ def test_6_fail_closed_guards() -> None:
     }
     rc_fr, _, _, comb_fr = run_problem_direct(ir_fr, until_s=1e-12, expect_ok=False)
     assert rc_fr != 0 and (
-        "fem_coupled_spectral_pending_task13" in comb_fr.lower()
-        or "task13" in comb_fr.lower()
-        or "unavailable" in comb_fr.lower()
+        "invalidequilibriummechanicalstate" in comb_fr.lower()
+        or "u0_tensor_id" in comb_fr.lower()
+        or "fem_coupled_spectral_pending_task13" in comb_fr.lower()
     ), comb_fr
 
     # Coupled FEM CPU Eigenmodes -> must remain fail-closed until Task 13
@@ -866,9 +866,9 @@ def test_6_fail_closed_guards() -> None:
     }
     rc_eig, _, _, comb_eig = run_problem_direct(ir_eig, until_s=1e-12, expect_ok=False)
     assert rc_eig != 0 and (
-        "fem_coupled_spectral_pending_task13" in comb_eig.lower()
-        or "task13" in comb_eig.lower()
-        or "unavailable" in comb_eig.lower()
+        "invalidequilibriummechanicalstate" in comb_eig.lower()
+        or "u0_tensor_id" in comb_eig.lower()
+        or "fem_coupled_spectral_pending_task13" in comb_eig.lower()
     ), comb_eig
 
     # Explicit HypreBoomerAMG ("iterative") under multi-rank MPI E2E -> must fail closed

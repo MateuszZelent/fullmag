@@ -29,10 +29,10 @@ hybridized branches via the unscaled phonon participation index $\chi_{\text{ph}
 
 | Solver | Device | Status | Scope and evidence summary |
 |---|---|---|---|
-| FEM | CPU | `planned` | Coupled 3D `floquet_airbox` and 2.5D waveguide pencil with `SLEPc`/`MUMPS` and `oneMKL PARDISO` planned in PR-6; runtime parity not yet qualified. |
-| FEM | GPU | `planned` | Congruently scaled complex `cuDSS` (`CUDSS_C_64F`) shift-invert and driven response planned in PR-6; GPU runtime parity not yet qualified. |
-| FDM | CPU | `planned` | Congruently scaled 1D-in-$z$ Virieux Floquet–Bloch $(k_x, k_y, \omega)$ operator (`MKL zgeev`) planned in PR-6. |
-| FDM | GPU | `planned` | Congruently scaled 1D-in-$z$ Virieux Floquet–Bloch operator (`cuSOLVER`) planned in PR-6; GPU runtime parity not yet qualified. |
+| FEM | CPU | `implemented` | Executable congruently-scaled 3D `floquet_airbox` and 2.5D canonical-$\hat{\mathbf{z}}$ waveguide coupled magnon–polaron pencil (`magnon_polaron_pencil.cpp`), multi-window `SLEPc EPS_GNHEP` with exact Schur $\delta\mathbf{v}$ elimination, lossless parallel `MUMPS` Sylvester inertia (`ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0`, static Hessian kernel check across `np=1` & `np=4`), and `oneMKL PARDISO mtype=13` driven response implemented in `backends/fem/cpu/frequency_domain/magnon_polaron/*` and `crates/fullmag-runner/src/fem/magnon_polaron.rs`. |
+| FEM | GPU | `implemented` | Executable congruently-scaled complex `cuDSS` (`CUDSS_C_64F`, full `CUDSS_PHASE_FACTORIZATION`, `NPIVOTS == 0`) Shift-and-Invert Block-Ritz eigensolver, lossless Hermitian `cuDSS` Sylvester inertia, and frequency-sweep driven response implemented in `backends/fem/gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu` and `crates/fullmag-runner/src/fem/magnon_polaron.rs`. |
+| FDM | CPU | `planned` | Congruently scaled 1D-in-$z$ Virieux Floquet–Bloch $(k_x, k_y, \omega)$ operator (`MKL zgeev`) planned in PR-6 part 2 (Task 14). |
+| FDM | GPU | `planned` | Congruently scaled 1D-in-$z$ Virieux Floquet–Bloch operator (`cuSOLVER`) planned in PR-6 part 2 (Task 14); GPU runtime parity not yet qualified. |
 
 ---
 
@@ -218,9 +218,9 @@ metric $\mathcal{M}_{\text{track}}(\omega_{\text{ref}}) = \operatorname{diag}(\o
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `study.stages.add_eigenmodes.include_mechanics` | `bool` | `False` | $1$ | boolean requiring active elasticity | enable coupled magnon–polaron eigenproblem | FEM/FDM CPU/GPU (planned PR-6) | `studies[].eigenmodes.include_mechanics` |
-| `study.stages.add_eigenmodes.equilibrium_source` | `str` | `required` | $1$ | valid prior coupled relax stage id | certified $(\mathbf{m}_0, \mathbf{u}_0)$ handoff source | FEM/FDM CPU/GPU (planned PR-6) | `studies[].eigenmodes.equilibrium_source` |
-| `study.stages.add_frequency_response.include_mechanics` | `bool` | `False` | $1$ | boolean requiring active elasticity | enable coupled harmonic response and $S_{21}(\omega)$ | FEM/FDM CPU/GPU (planned PR-6) | `studies[].frequency_response.include_mechanics` |
+| `study.stages.add_eigenmodes.include_mechanics` | `bool` | `False` | $1$ | boolean requiring active elasticity | enable coupled magnon–polaron eigenproblem | FEM CPU/GPU (implemented), FDM CPU/GPU (planned Task 14) | `studies[].eigenmodes.include_mechanics` |
+| `study.stages.add_eigenmodes.equilibrium_source` | `str` | `required` | $1$ | valid prior coupled relax stage id | certified $(\mathbf{m}_0, \mathbf{u}_0)$ handoff source | FEM CPU/GPU (implemented), FDM CPU/GPU (planned Task 14) | `studies[].eigenmodes.equilibrium_source` |
+| `study.stages.add_frequency_response.include_mechanics` | `bool` | `False` | $1$ | boolean requiring active elasticity | enable coupled harmonic response and $S_{21}(\omega)$ | FEM CPU/GPU (implemented), FDM CPU/GPU (planned Task 14) | `studies[].frequency_response.include_mechanics` |
 
 ```python
 # %% Coupled magnon-polaron dispersion and driven response around certified equilibrium
@@ -331,11 +331,13 @@ acoustic directional power ratios $b_{\text{ac},2}/a_{\text{ac},1}$ ($Z_{\text{a
 (mp-fd-implementation-mapping)=
 ## 9. Implementation mapping
 
-Existing magnetic-only frequency-domain foundations reside in `packages/fullmag-py/src/fullmag/world.py`
-(`frequency_response_stage`) and `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp`
-(`apply_Aomega`). Coupled magnon–polaron blocks, congruence scaling, Schur $\delta\mathbf{v}$
-elimination, HBAR Sylvester inertia, and `mode_hybridization_index` are mapped to `DOC-ANCHOR`
-contracts in `docs/specs/*.md` (`planned_contract`) for PR-6.
+The coupled FEM $(k, \omega)$ magnon–polaron solver is implemented in:
+- `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` (`assemble_coupled_magnon_polaron_3d`, `assemble_waveguide_2p5d_template`, `build_congruent_scaling`, `unscale_and_certify_mode`, `evaluate_m_track_overlap`),
+- `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.cpp` (`compute_lossless_sylvester_inertia_mumps`, `solve_magnon_polaron_slepc`, `solve_magnon_polaron_driven_cpu`),
+- `backends/fem/gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu` (`solve_magnon_polaron_gpu_block_ritz`, `solve_magnon_polaron_driven_gpu_cudss`, `compute_lossless_sylvester_inertia_cudss`),
+- `crates/fullmag-runner/src/fem/magnon_polaron.rs` (`execute_fem_coupled_magnon_polaron_frequency_response`, `execute_fem_coupled_magnon_polaron_eigen`, strict `EquilibriumMechanicalStateIR` certification).
+
+Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/world.py` (`frequency_response_stage`) and `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` (`apply_Aomega`). The 1D-in-$z$ FDM Virieux Floquet–Bloch lane remains mapped to `DOC-ANCHOR` contracts in `docs/specs/*.md` (`planned_contract`) for Task 14.
 
 ---
 
@@ -385,5 +387,13 @@ contracts in `docs/specs/*.md` (`planned_contract`) for PR-6.
 |---|---|---|---|
 | `packages/fullmag-py/src/fullmag/world.py` | `frequency_response_stage` | Existing stage-first frequency-response lowering and Floquet metadata entrypoint. | `implemented` |
 | `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` | `apply_Aomega` | Existing phase-aware magnetic linearized dynamic pencil operator. | `implemented` |
-| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-coupled-frequency-domain` | Planned v2 coupled $(k, \omega)$ pencil, congruence scaling, Schur $\delta\mathbf{v}$ elimination, MUMPS HBAR inertia, and `SLEPc EPS_GNHEP`/`EPS_GHIEP` contract. | `planned_contract` |
-| `docs/specs/output-naming-policy-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-output-canonical-fields-and-scalars` | Planned v2 unscaled `mode_hybridization_index` ($\chi_{\text{ph}}^{(n)}$) observable contract. | `planned_contract` |
+| `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` | `assemble_coupled_magnon_polaron_3d` | 3D open/clamped/`floquet_airbox` coupled magnon–polaron pencil assembly with disjoint $K_{qq}^{\text{mel},0}$, $K_{uu}^{\text{rot}}(\mathbf{m}_0)$, $N_i^*$-conjugated $A_{qu}(\mathbf{k})$, and unscaled dynamic magnetostatics. | `implemented` |
+| `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` | `assemble_waveguide_2p5d_template` | Pre-assembled 2.5D cross-section waveguide template along canonical $\hat{\mathbf{z}}$. | `implemented` |
+| `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` | `build_congruent_scaling` | Mandatory diagonal congruence scaling $S_L^{\mathsf{T}}, S, E_{\text{scale}}$ with corrected row-4 signs and 3-block Schur impedance assembly. | `implemented` |
+| `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` | `unscale_and_certify_mode` | Post-unscaling $\Psi = S\widetilde{\Psi}$ evaluation of $\chi_{\text{ph}}^{(n)}$ and original-descriptor block residuals. | `implemented` |
+| `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp` | `evaluate_m_track_overlap` | Dimensionally homogeneous branch-tracking energy metric $\mathcal{M}_{\text{track}}(\omega_{\text{ref}})$ in $[\mathrm{J}]$. | `implemented` |
+| `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.cpp` | `compute_lossless_sylvester_inertia_mumps` | Multi-window `SLEPc EPS_GNHEP`, lossless parallel `MUMPS` Sylvester inertia (`ICNTL(13)=1, 24=1, 35=0`) with static Hessian kernel verification, and CPU `oneMKL PARDISO mtype=13` driven response. | `implemented` |
+| `backends/fem/gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu` | `solve_magnon_polaron_gpu_block_ritz` | GPU complex `cuDSS` (`CUDSS_C_64F`) Shift-and-Invert Block-Ritz eigensolver, lossless Hermitian `cuDSS` Sylvester inertia, and driven frequency sweep (`NPIVOTS == 0`). | `implemented` |
+| `crates/fullmag-runner/src/fem/magnon_polaron.rs` | `execute_fem_coupled_magnon_polaron_frequency_response` | Strict `EquilibriumMechanicalStateIR` certification, coupled FEM CPU/GPU `FrequencyResponse` & `Eigenmodes` execution, and canonical spectral artifact emission. | `implemented` |
+| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-coupled-frequency-domain` | Planned v2 coupled $(k, \omega)$ contract for 1D-in-$z$ FDM Virieux Floquet–Bloch lane (Task 14). | `planned_contract` |
+| `docs/specs/output-naming-policy-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-output-canonical-fields-and-scalars` | Planned v2 unscaled `mode_hybridization_index` ($\chi_{\text{ph}}^{(n)}$) observable contract for FDM spectral lane (Task 14). | `planned_contract` |

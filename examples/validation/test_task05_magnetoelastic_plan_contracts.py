@@ -1887,7 +1887,7 @@ def test_4_external_audit_p0_p1_p2_remediations() -> None:
     expect_run_err(
         "P0.2 coupled FEM FrequencyResponse with absent equilibrium tensors fails closed",
         ir_fr_p02,
-        "fem_coupled_spectral_pending_task13",
+        "InvalidEquilibriumMechanicalState",
     )
 
     # --- P1.1: Non-PSD Kelvin-Voigt & Combined viscosity rejected by Rust IR validation ---

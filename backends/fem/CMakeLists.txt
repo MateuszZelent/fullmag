@@ -284,6 +284,7 @@ if(FULLMAG_USE_MFEM_STACK)
 
     list(APPEND FEM_SOURCES
         src/mfem_bridge.cpp
+        cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp
         cpu/mfem/transport/steady_transport.cpp
         cpu/mfem/transport/affine_rt0_element.cpp
         cpu/mfem/workflows/antenna_field_solve/charge_trace_workspace.cpp
@@ -298,6 +299,11 @@ if(FULLMAG_USE_MFEM_STACK)
         cpu/mfem/interactions/oersted/surface_rt0.cpp
         cpu/mfem/interactions/oersted/vector_potential.cpp
     )
+    if(FULLMAG_FEM_WITH_SLEPC)
+        list(APPEND FEM_SOURCES
+            cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.cpp
+        )
+    endif()
 
     # S11: CUDA fused kernels (LLG RHS, normalize, accumulate)
     if(FULLMAG_ENABLE_CUDA)
@@ -511,6 +517,7 @@ if(UNIX AND NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
             gpu/frequency_domain/modal_augmented_ritz.cu
             gpu/frequency_domain/modal_augmented_window.cpp
             gpu/frequency_domain/modal_augmented_window_count.cpp
+            gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu
         )
         target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1)
         set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED TRUE)

@@ -6,43 +6,62 @@
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "planned",
-      "reason": "Coupled 3D floquet_airbox and 2.5D waveguide pencil with SLEPc/MUMPS planned in PR-6; runtime parity not yet qualified."
+      "status": "implemented",
+      "reason": "Executable congruently-scaled 3D floquet_airbox and 2.5D canonical-z waveguide coupled magnon-polaron pencil (magnon_polaron_pencil.cpp), multi-window SLEPc EPS_GNHEP with exact Schur delta_v elimination, lossless parallel MUMPS Sylvester inertia (ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0, static Hessian kernel check across np=1 & np=4), and oneMKL PARDISO mtype=13 driven response implemented in backends/fem/cpu/frequency_domain/magnon_polaron/* and crates/fullmag-runner/src/fem/magnon_polaron.rs."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "planned",
-      "reason": "Congruently scaled complex cuDSS shift-invert and driven response planned in PR-6; GPU runtime parity not yet qualified."
+      "status": "implemented",
+      "reason": "Executable congruently-scaled complex cuDSS (CUDSS_C_64F, full CUDSS_PHASE_FACTORIZATION, NPIVOTS==0) Shift-and-Invert Block-Ritz eigensolver, lossless Hermitian cuDSS Sylvester inertia, and frequency-sweep driven response implemented in backends/fem/gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu and crates/fullmag-runner/src/fem/magnon_polaron.rs."
     },
     {
       "solver": "FDM",
       "device": "CPU",
       "status": "planned",
-      "reason": "Congruently scaled 1D-in-z Virieux Floquet-Bloch operator planned in PR-6."
+      "reason": "Congruently scaled 1D-in-z Virieux Floquet-Bloch operator planned in PR-6 part 2 (Task 14)."
     },
     {
       "solver": "FDM",
       "device": "GPU",
       "status": "planned",
-      "reason": "Congruently scaled 1D-in-z Virieux Floquet-Bloch cuSOLVER lane planned in PR-6; GPU runtime parity not yet qualified."
+      "reason": "Congruently scaled 1D-in-z Virieux Floquet-Bloch cuSOLVER lane planned in PR-6 part 2 (Task 14); GPU runtime parity not yet qualified."
     }
   ],
   "equations": [
     {
       "id": "eq-mp-coupled-pencil",
       "symbols": ["L_B_mp", "omega_lambda", "K_qu_uq", "nu_herm"],
-      "sources": ["source-native-pencil-base", "source-ir-mp-fd"]
+      "sources": [
+        "source-native-pencil-base",
+        "source-fem-mp-pencil-3d",
+        "source-fem-mp-waveguide-2p5d",
+        "source-fem-mp-slepc-hbar",
+        "source-fem-mp-gpu-cudss",
+        "source-ir-mp-fd"
+      ]
     },
     {
       "id": "eq-mp-congruent-scaling",
       "symbols": ["L_B_tilde", "S_mats", "u_phi_ref", "E_scale", "omega_lambda"],
-      "sources": ["source-ir-mp-fd"]
+      "sources": [
+        "source-fem-mp-congruent-scaling",
+        "source-fem-mp-slepc-hbar",
+        "source-fem-mp-gpu-cudss",
+        "source-ir-mp-fd"
+      ]
     },
     {
       "id": "eq-mp-anticrossing-gap",
       "symbols": ["H_me_gap", "df_mp", "chi_ph", "M_track", "S_mats"],
-      "sources": ["source-ir-mp-fd", "source-output-mp-fd", "source-py-fd-stage"]
+      "sources": [
+        "source-fem-mp-unscale-chi",
+        "source-fem-mp-m-track",
+        "source-fem-mp-runner-runtime",
+        "source-ir-mp-fd",
+        "source-output-mp-fd",
+        "source-py-fd-stage"
+      ]
     }
   ],
   "symbols": [
@@ -73,17 +92,65 @@
       "responsibility": "Existing phase-aware magnetic linearized dynamic pencil operator."
     },
     {
+      "id": "source-fem-mp-pencil-3d",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "assemble_coupled_magnon_polaron_3d",
+      "responsibility": "3D open/clamped/floquet_airbox coupled magnon-polaron pencil assembly with disjoint K_qq^{mel,0} (anti-double-counting of H_parallel_mel), K_uu^{rot}(m0), N_i*-conjugated A_qu(k) (A_uq = A_qu^H), and unscaled dynamic magnetostatics."
+    },
+    {
+      "id": "source-fem-mp-waveguide-2p5d",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "assemble_waveguide_2p5d_template",
+      "responsibility": "Pre-assembled 2.5D cross-section waveguide template along canonical z (K_uu(k_z) = K_uu^(0) + i*k_z*(K_uu^(1) - (K_uu^(1))^T) + k_z^2*K_uu^(2), A_qu(k_z) = A_qu^(0) - i*k_z*A_qu^(1))."
+    },
+    {
+      "id": "source-fem-mp-congruent-scaling",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "build_congruent_scaling",
+      "responsibility": "Mandatory diagonal congruence scaling L_tilde = E_scale^{-1} S_L^T L S and B_tilde = omega_ref E_scale^{-1} S_L^T B S with corrected row-4 signs (L_44=+M_uu, B_34=-M_uu, B_43=+M_uu) and 3-block Schur impedance assembly."
+    },
+    {
+      "id": "source-fem-mp-unscale-chi",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "unscale_and_certify_mode",
+      "responsibility": "Post-unscaling Psi = S * Psi_tilde evaluation of physical phonon participation ratio chi_ph in [0, 1] and original-descriptor block residuals max(eps_q, eps_phi, eps_u)."
+    },
+    {
+      "id": "source-fem-mp-m-track",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "evaluate_m_track_overlap",
+      "responsibility": "Dimensionally homogeneous branch-tracking inner product M_track(omega_ref) = diag(omega_ref * M_G_qq, 0, omega_ref^2 * M_uu) in [J]."
+    },
+    {
+      "id": "source-fem-mp-slepc-hbar",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.cpp",
+      "symbol": "compute_lossless_sylvester_inertia_mumps",
+      "responsibility": "Multi-window SLEPc EPS_GNHEP (STSINVERT + Schur delta_v PCSHELL), lossless parallel MUMPS Sylvester inertia (ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0, INFOG(1)==0, INFOG(28)==0) with static Hessian kernel check, and CPU oneMKL PARDISO mtype=13 driven response."
+    },
+    {
+      "id": "source-fem-mp-gpu-cudss",
+      "path": "backends/fem/gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu",
+      "symbol": "solve_magnon_polaron_gpu_block_ritz",
+      "responsibility": "GPU complex cuDSS (CUDSS_C_64F) Shift-and-Invert Block-Ritz eigensolver with device-resident Schur delta_v elimination, lossless Hermitian cuDSS Sylvester inertia, and full-factorization frequency-sweep driven response (NPIVOTS == 0)."
+    },
+    {
+      "id": "source-fem-mp-runner-runtime",
+      "path": "crates/fullmag-runner/src/fem/magnon_polaron.rs",
+      "symbol": "execute_fem_coupled_magnon_polaron_frequency_response",
+      "responsibility": "Strict EquilibriumMechanicalStateIR validation, coupled FEM CPU/GPU FrequencyResponse and Eigenmodes runtime wiring, and canonical spectral artifact emission."
+    },
+    {
       "id": "source-ir-mp-fd",
       "path": "docs/specs/problem-ir-magnetoelastic-v1.md",
       "symbol": "DOC-ANCHOR:mel-ir-coupled-frequency-domain",
-      "responsibility": "Planned v2 coupled frequency-domain pencil, congruence scaling, Schur elimination, MUMPS HBAR inertia, and SLEPc contract.",
+      "responsibility": "Planned v2 coupled frequency-domain contract covering FDM 1D-in-z Virieux Floquet-Bloch lane (Task 14).",
       "evidence_status": "planned_contract"
     },
     {
       "id": "source-output-mp-fd",
       "path": "docs/specs/output-naming-policy-magnetoelastic-v1.md",
       "symbol": "DOC-ANCHOR:mel-output-canonical-fields-and-scalars",
-      "responsibility": "Planned v2 unscaled mode_hybridization_index observable contract.",
+      "responsibility": "Planned v2 unscaled mode_hybridization_index observable contract for FDM spectral lane (Task 14).",
       "evidence_status": "planned_contract"
     }
   ],
@@ -96,7 +163,7 @@
         "si_unit": "$1$",
         "validation": "boolean requiring active elasticity",
         "meaning": "enable coupled magnon–polaron eigenproblem",
-        "backend_support": "FEM/FDM CPU/GPU (planned PR-6)",
+        "backend_support": "FEM CPU/GPU (implemented), FDM CPU/GPU (planned Task 14)",
         "problem_ir": "studies[].eigenmodes.include_mechanics"
       },
       {
@@ -106,7 +173,7 @@
         "si_unit": "$1$",
         "validation": "valid prior coupled relax stage id",
         "meaning": "certified $(\\mathbf{m}_0, \\mathbf{u}_0)$ handoff source",
-        "backend_support": "FEM/FDM CPU/GPU (planned PR-6)",
+        "backend_support": "FEM CPU/GPU (implemented), FDM CPU/GPU (planned Task 14)",
         "problem_ir": "studies[].eigenmodes.equilibrium_source"
       },
       {
@@ -116,7 +183,7 @@
         "si_unit": "$1$",
         "validation": "boolean requiring active elasticity",
         "meaning": "enable coupled harmonic response and $S_{21}(\\omega)$",
-        "backend_support": "FEM/FDM CPU/GPU (planned PR-6)",
+        "backend_support": "FEM CPU/GPU (implemented), FDM CPU/GPU (planned Task 14)",
         "problem_ir": "studies[].frequency_response.include_mechanics"
       }
     ]

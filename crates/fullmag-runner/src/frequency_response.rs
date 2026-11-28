@@ -332,6 +332,12 @@ pub(crate) fn execute_fem_frequency_response_validation_with_artifact_context(
     on_step: Option<&mut dyn FnMut(StepUpdate) -> StepAction>,
 ) -> Result<ExecutedRun, RunError> {
     crate::validate_fem_frequency_response_mechanics_execution_support(plan)?;
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        return crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_frequency_response(
+            plan,
+            output_dir,
+        );
+    }
     validate_frequency_response_artifact_identity(plan, artifact_identity)?;
     let fem_mesh_generation_id = stage_context.generation_id();
     let mut on_step = on_step;

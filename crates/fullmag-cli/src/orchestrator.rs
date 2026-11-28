@@ -10315,6 +10315,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     let mut continuation_certified_fields: Option<fullmag_runner::CertifiedFemEquilibriumFields> =
         None;
     let mut continuation_relax_handoff: Option<fullmag_runner::AcceptedFemRelaxStageHandoff> = None;
+    let mut continuation_equilibrium_mechanics: Option<fullmag_ir::EquilibriumMechanicalStateIR> =
+        None;
     let mut start_solver_command_id: Option<String> = None;
     // The first solver command may be consumed by the wait-for-compute gate
     // before the regular interactive command loop starts. Keep the applied
@@ -11574,6 +11576,29 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 }
             }
         }
+        // Resolve certified equilibrium_mechanics handoff from a prior converged coupled relax stage
+        // when the stage explicitly requests `u0_tensor_id == "stage_handoff:previous_relax"`.
+        match &mut stage.ir.study {
+            fullmag_ir::StudyIR::Eigenmodes {
+                include_mechanics: true,
+                equilibrium_mechanics,
+                ..
+            }
+            | fullmag_ir::StudyIR::FrequencyResponse {
+                include_mechanics: true,
+                equilibrium_mechanics,
+                ..
+            } => {
+                if equilibrium_mechanics.as_ref().is_some_and(|eq| {
+                    eq.u0_tensor_id.trim().eq_ignore_ascii_case("stage_handoff:previous_relax")
+                }) {
+                    if let Some(prev_eq) = continuation_equilibrium_mechanics.clone() {
+                        *equilibrium_mechanics = Some(prev_eq);
+                    }
+                }
+            }
+            _ => {}
+        }
         let stage_plan_reusable = stage.ir == materialized_stage_ir;
         if !stage_plan_reusable {
             validate_ir(&stage.ir)?;
@@ -11626,6 +11651,8 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 .mechanics
                 .as_ref()
                 .is_some_and(|m| m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain),
+            BackendPlanIR::FemEigen(fem) => fem.include_mechanics,
+            BackendPlanIR::FemFrequencyResponse(fem) => fem.include_mechanics,
             _ => false,
         };
         let use_live_callback = !(args.headless && has_bidirectional_mechanics)
@@ -12803,6 +12830,51 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         continuation_stage_source = Some(next_continuation_stage_source);
         continuation_fem_mesh_payload = next_continuation_fem_mesh_payload;
         continuation_relax_handoff = next_relax_handoff;
+        if matches!(&stage.ir.study, fullmag_ir::StudyIR::Relaxation { .. })
+            && stage_result.status == fullmag_runner::RunStatus::Completed
+            && !stage_failed
+            && matches!(
+                &execution_plan.backend_plan,
+                BackendPlanIR::Fem(fem) if fem.mechanics.is_some()
+            )
+        {
+            let u_dir = current_stage_artifact_dir.join("fields").join("u");
+            let mut latest_u: Option<PathBuf> = None;
+            for _attempt in 0..400 {
+                if let Ok(entries) = fs::read_dir(&u_dir) {
+                    let mut paths: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_file()
+                                && p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.starts_with("step_") && n.ends_with(".json"))
+                        })
+                        .collect();
+                    paths.sort();
+                    if let Some(last) = paths.pop() {
+                        latest_u = Some(last);
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if let Some(u_path) = latest_u {
+                let res_norm = stage_result
+                    .steps
+                    .last()
+                    .map(|s| s.elastic_residual_norm)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.0);
+                continuation_equilibrium_mechanics =
+                    Some(fullmag_ir::EquilibriumMechanicalStateIR {
+                        u0_tensor_id: u_path.to_string_lossy().into_owned(),
+                        eps0_tensor_id: None,
+                        elastic_residual_norm: res_norm,
+                    });
+            }
+        }
         continuation_source = Some(continuation_source_from_backend_plan(
             &execution_plan.backend_plan,
         ));

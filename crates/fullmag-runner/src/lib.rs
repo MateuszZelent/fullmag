@@ -2791,7 +2791,13 @@ pub fn validate_fem_eigen_mechanics_execution_support(
     plan: &fullmag_ir::FemEigenPlanIR,
 ) -> Result<(), RunError> {
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
-        return Err(fem_coupled_spectral_pending_error());
+        if plan.precision != fullmag_ir::ExecutionPrecision::Double {
+            return Err(fem_coupled_spectral_pending_error());
+        }
+        crate::fem::magnon_polaron::validate_equilibrium_mechanics_metadata(
+            plan.equilibrium_mechanics.as_ref(),
+            "eigenmodes",
+        )?;
     }
     Ok(())
 }
@@ -2800,7 +2806,13 @@ pub fn validate_fem_frequency_response_mechanics_execution_support(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> Result<(), RunError> {
     if plan.include_mechanics || plan.mechanical_plan.is_some() {
-        return Err(fem_coupled_spectral_pending_error());
+        if plan.precision != fullmag_ir::ExecutionPrecision::Double {
+            return Err(fem_coupled_spectral_pending_error());
+        }
+        crate::fem::magnon_polaron::validate_equilibrium_mechanics_metadata(
+            plan.equilibrium_mechanics.as_ref(),
+            "frequency_response",
+        )?;
     }
     Ok(())
 }
@@ -3030,6 +3042,48 @@ pub fn run_fem_cpu_hpc_probe(case: &str) -> Result<String, RunError> {
         Err(RunError {
             message:
                 "fullmag-runner built without fem-native/fem-gpu feature; FEM CPU HPC probe unavailable"
+                    .to_string(),
+        })
+    }
+}
+
+/// Run a kernel-level native FEM coupled magnon-polaron verification probe (Task 13):
+/// YIG anticrossing (3D TA doublet 112.6155 MHz + dark TA- vs 1-TA 79.6312 MHz),
+/// lossless YIG/GGG HBAR parallel MUMPS Sylvester inertia (np=1 & np=4) & GPU cuDSS,
+/// 2.5D cross-section waveguide along canonical z + M_track [J], and Audit #2 §5 floquet_airbox.
+pub fn run_fem_magnon_polaron_probe(case: &str) -> Result<String, RunError> {
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    {
+        let c_case = std::ffi::CString::new(case).map_err(|_| RunError {
+            message: "FEM magnon-polaron probe case name contains interior NUL byte".to_string(),
+        })?;
+        let mut buf = vec![0u8; 262144];
+        let rc = unsafe {
+            fullmag_fem_sys::fullmag_fem_magnon_polaron_probe_v1(
+                c_case.as_ptr(),
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len() as u64,
+            )
+        };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if rc != fullmag_fem_sys::FULLMAG_FEM_OK {
+            return Err(RunError {
+                message: if text.is_empty() {
+                    format!("fullmag_fem_magnon_polaron_probe_v1 failed (rc={rc})")
+                } else {
+                    text
+                },
+            });
+        }
+        Ok(text)
+    }
+    #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+    {
+        let _ = case;
+        Err(RunError {
+            message:
+                "fullmag-runner built without fem-native/fem-gpu feature; FEM magnon-polaron probe unavailable"
                     .to_string(),
         })
     }

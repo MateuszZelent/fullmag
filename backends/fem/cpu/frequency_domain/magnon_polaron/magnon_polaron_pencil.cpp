@@ -1,0 +1,2762 @@
+#include "cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <set>
+
+namespace fullmag::fem::magnon_polaron {
+
+namespace {
+
+inline double dot3(const Vec3 &a, const Vec3 &b) noexcept {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+inline Vec3 cross3(const Vec3 &a, const Vec3 &b) noexcept {
+    return {
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    };
+}
+
+inline double norm3(const Vec3 &a) noexcept {
+    return std::sqrt(dot3(a, a));
+}
+
+inline Vec3 normalize3(const Vec3 &a) noexcept {
+    const double n = norm3(a);
+    if (n <= 0.0) {
+        return {0.0, 0.0, 1.0};
+    }
+    return {a[0] / n, a[1] / n, a[2] / n};
+}
+
+inline Vec3 mat3_vec(const Mat3 &A, const Vec3 &v) noexcept {
+    return {
+        A[0][0] * v[0] + A[0][1] * v[1] + A[0][2] * v[2],
+        A[1][0] * v[0] + A[1][1] * v[1] + A[1][2] * v[2],
+        A[2][0] * v[0] + A[2][1] * v[1] + A[2][2] * v[2],
+    };
+}
+
+inline Vec3 mat3_t_vec(const Mat3 &A, const Vec3 &v) noexcept {
+    return {
+        A[0][0] * v[0] + A[1][0] * v[1] + A[2][0] * v[2],
+        A[0][1] * v[0] + A[1][1] * v[1] + A[2][1] * v[2],
+        A[0][2] * v[0] + A[1][2] * v[1] + A[2][2] * v[2],
+    };
+}
+
+inline Mat3 unpack_voigt_symmetric(const Vec6 &s) noexcept {
+    // Voigt ordering: [0]=xx, [1]=yy, [2]=zz, [3]=yz, [4]=xz, [5]=xy
+    return {{
+        {s[0], s[5], s[4]},
+        {s[5], s[1], s[3]},
+        {s[4], s[3], s[2]},
+    }};
+}
+
+inline double l2_norm_complex(const std::vector<Complex> &v) noexcept {
+    double acc = 0.0;
+    for (const auto &c : v) {
+        acc += std::norm(c);
+    }
+    return std::sqrt(acc);
+}
+
+inline ComplexCsrMatrix scale_csr(const ComplexCsrMatrix &in, Complex factor) {
+    ComplexCsrMatrix out = in;
+    for (auto &v : out.values) {
+        v *= factor;
+    }
+    return out;
+}
+
+/// Union-Find for periodic vertex equivalence classes.
+struct DisjointSet {
+    std::vector<int> parent;
+    explicit DisjointSet(int n) : parent(static_cast<size_t>(n)) {
+        std::iota(parent.begin(), parent.end(), 0);
+    }
+    int find(int x) {
+        while (parent[static_cast<size_t>(x)] != x) {
+            parent[static_cast<size_t>(x)] =
+                parent[static_cast<size_t>(parent[static_cast<size_t>(x)])];
+            x = parent[static_cast<size_t>(x)];
+        }
+        return x;
+    }
+    void unite(int a, int b) {
+        a = find(a);
+        b = find(b);
+        if (a != b) {
+            if (a < b) {
+                parent[static_cast<size_t>(b)] = a;
+            } else {
+                parent[static_cast<size_t>(a)] = b;
+            }
+        }
+    }
+};
+
+#if FULLMAG_HAS_MFEM_STACK
+
+/// Build periodic vertex equivalence map for any mfem::Mesh (2D or 3D).
+/// Returns reduced_node_count and fills node_to_reduced[n_verts].
+int build_periodic_vertex_map(
+    const mfem::Mesh &mesh,
+    uint32_t periodic_axis_mask,
+    std::vector<int> &node_to_reduced)
+{
+    const int n_verts = mesh.GetNV();
+    const int sdim = mesh.SpaceDimension();
+    node_to_reduced.resize(static_cast<size_t>(n_verts));
+    if (periodic_axis_mask == 0u || n_verts == 0) {
+        std::iota(node_to_reduced.begin(), node_to_reduced.end(), 0);
+        return n_verts;
+    }
+
+    std::array<double, 3> bmin{{1e300, 1e300, 1e300}};
+    std::array<double, 3> bmax{{-1e300, -1e300, -1e300}};
+    for (int v = 0; v < n_verts; ++v) {
+        const double *c = mesh.GetVertex(v);
+        for (int d = 0; d < sdim && d < 3; ++d) {
+            bmin[static_cast<size_t>(d)] = std::min(bmin[static_cast<size_t>(d)], c[d]);
+            bmax[static_cast<size_t>(d)] = std::max(bmax[static_cast<size_t>(d)], c[d]);
+        }
+    }
+    std::array<double, 3> span{{0.0, 0.0, 0.0}};
+    double max_span = 0.0;
+    for (int d = 0; d < sdim && d < 3; ++d) {
+        span[static_cast<size_t>(d)] = bmax[static_cast<size_t>(d)] - bmin[static_cast<size_t>(d)];
+        max_span = std::max(max_span, span[static_cast<size_t>(d)]);
+    }
+    const double tol = std::max(1.0e-12 * max_span, 1.0e-15);
+
+    // Map each vertex to its canonical wrapped coordinate tuple (quantized to tol)
+    // so identification is O(N log N) even on large meshes!
+    struct QuantKey {
+        int64_t q[3];
+        bool operator==(const QuantKey &o) const noexcept {
+            return q[0] == o.q[0] && q[1] == o.q[1] && q[2] == o.q[2];
+        }
+    };
+    struct QuantHash {
+        size_t operator()(const QuantKey &k) const noexcept {
+            uint64_t h = 1469598103934665603ull;
+            for (int d = 0; d < 3; ++d) {
+                h ^= static_cast<uint64_t>(k.q[d]);
+                h *= 1099511628211ull;
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+
+    const double inv_bucket = (tol > 0.0) ? (1.0 / (10.0 * tol)) : 1.0e12;
+    std::unordered_map<QuantKey, int, QuantHash> canonical_rep;
+    canonical_rep.reserve(static_cast<size_t>(n_verts));
+    int next_id = 0;
+
+    for (int v = 0; v < n_verts; ++v) {
+        const double *c = mesh.GetVertex(v);
+        QuantKey key{{0, 0, 0}};
+        for (int d = 0; d < sdim && d < 3; ++d) {
+            double rel = c[d] - bmin[static_cast<size_t>(d)];
+            if ((periodic_axis_mask & (1u << static_cast<uint32_t>(d))) != 0u &&
+                span[static_cast<size_t>(d)] > tol) {
+                // Wrap max face onto min face cleanly
+                if (std::abs(rel - span[static_cast<size_t>(d)]) <= 4.0 * tol) {
+                    rel = 0.0;
+                }
+            }
+            key.q[d] = static_cast<int64_t>(std::llround(rel * inv_bucket));
+        }
+        auto it = canonical_rep.find(key);
+        if (it == canonical_rep.end()) {
+            canonical_rep.emplace(key, next_id);
+            node_to_reduced[static_cast<size_t>(v)] = next_id;
+            ++next_id;
+        } else {
+            node_to_reduced[static_cast<size_t>(v)] = it->second;
+        }
+    }
+    return next_id;
+}
+
+#endif // FULLMAG_HAS_MFEM_STACK
+
+} // namespace
+
+// ============================================================================
+// ComplexCsrMatrix & ComplexCsrBuilder
+// ============================================================================
+
+void ComplexCsrMatrix::spmv(const std::vector<Complex> &x, std::vector<Complex> &y) const {
+    y.assign(static_cast<size_t>(n_rows), Complex{0.0, 0.0});
+    spmv_add(x, y, {1.0, 0.0});
+}
+
+void ComplexCsrMatrix::spmv_add(
+    const std::vector<Complex> &x,
+    std::vector<Complex> &y,
+    Complex alpha) const
+{
+    if (static_cast<int>(y.size()) < n_rows) {
+        y.resize(static_cast<size_t>(n_rows), Complex{0.0, 0.0});
+    }
+    for (int r = 0; r < n_rows; ++r) {
+        Complex sum{0.0, 0.0};
+        for (int k = row_offsets[static_cast<size_t>(r)];
+             k < row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+            sum += values[static_cast<size_t>(k)] * x[static_cast<size_t>(col_indices[static_cast<size_t>(k)])];
+        }
+        y[static_cast<size_t>(r)] += alpha * sum;
+    }
+}
+
+Complex ComplexCsrMatrix::quadratic_form(
+    const std::vector<Complex> &x,
+    const std::vector<Complex> &y) const
+{
+    Complex total{0.0, 0.0};
+    for (int r = 0; r < n_rows; ++r) {
+        Complex row_sum{0.0, 0.0};
+        for (int k = row_offsets[static_cast<size_t>(r)];
+             k < row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+            row_sum += values[static_cast<size_t>(k)] * y[static_cast<size_t>(col_indices[static_cast<size_t>(k)])];
+        }
+        total += std::conj(x[static_cast<size_t>(r)]) * row_sum;
+    }
+    return total;
+}
+
+double ComplexCsrMatrix::frobenius_norm() const noexcept {
+    double acc = 0.0;
+    for (const auto &v : values) {
+        acc += std::norm(v);
+    }
+    return std::sqrt(acc);
+}
+
+ComplexCsrMatrix ComplexCsrMatrix::adjoint() const {
+    ComplexCsrBuilder b(n_cols, n_rows);
+    b.reserve(values.size());
+    for (int r = 0; r < n_rows; ++r) {
+        for (int k = row_offsets[static_cast<size_t>(r)];
+             k < row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+            b.add(col_indices[static_cast<size_t>(k)], r, std::conj(values[static_cast<size_t>(k)]));
+        }
+    }
+    return b.finalize(false);
+}
+
+double ComplexCsrMatrix::hermitian_rel_error() const {
+    if (n_rows != n_cols) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const double fn = frobenius_norm();
+    if (fn == 0.0) {
+        return 0.0;
+    }
+    double diff2 = 0.0;
+    for (int r = 0; r < n_rows; ++r) {
+        for (int k = row_offsets[static_cast<size_t>(r)];
+             k < row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+            const int c = col_indices[static_cast<size_t>(k)];
+            const Complex v = values[static_cast<size_t>(k)];
+            const int beg = row_offsets[static_cast<size_t>(c)];
+            const int end = row_offsets[static_cast<size_t>(c + 1)];
+            auto it = std::lower_bound(col_indices.begin() + beg, col_indices.begin() + end, r);
+            const Complex opp = (it != col_indices.begin() + end && *it == r)
+                ? values[static_cast<size_t>(it - col_indices.begin())]
+                : Complex{0.0, 0.0};
+            diff2 += std::norm(v - std::conj(opp));
+        }
+    }
+    return std::sqrt(diff2) / fn;
+}
+
+double ComplexCsrMatrix::antihermitian_rel_error() const {
+    if (n_rows != n_cols) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const double fn = frobenius_norm();
+    if (fn == 0.0) {
+        return 0.0;
+    }
+    double diff2 = 0.0;
+    for (int r = 0; r < n_rows; ++r) {
+        for (int k = row_offsets[static_cast<size_t>(r)];
+             k < row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+            const int c = col_indices[static_cast<size_t>(k)];
+            const Complex v = values[static_cast<size_t>(k)];
+            const int beg = row_offsets[static_cast<size_t>(c)];
+            const int end = row_offsets[static_cast<size_t>(c + 1)];
+            auto it = std::lower_bound(col_indices.begin() + beg, col_indices.begin() + end, r);
+            const Complex opp = (it != col_indices.begin() + end && *it == r)
+                ? values[static_cast<size_t>(it - col_indices.begin())]
+                : Complex{0.0, 0.0};
+            diff2 += std::norm(v + std::conj(opp));
+        }
+    }
+    return std::sqrt(diff2) / fn;
+}
+
+ComplexCsrMatrix ComplexCsrMatrix::extract_lower_triangle(bool ensure_explicit_diagonal) const {
+    ComplexCsrBuilder b(n_rows, n_cols);
+    b.reserve(values.size() / 2u + static_cast<size_t>(n_rows));
+    for (int r = 0; r < n_rows; ++r) {
+        for (int k = row_offsets[static_cast<size_t>(r)];
+             k < row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+            const int c = col_indices[static_cast<size_t>(k)];
+            if (c <= r) {
+                b.add(r, c, values[static_cast<size_t>(k)]);
+            }
+        }
+    }
+    return b.finalize(ensure_explicit_diagonal);
+}
+
+std::vector<Complex> ComplexCsrMatrix::to_dense_row_major() const {
+    std::vector<Complex> dense(static_cast<size_t>(n_rows) * static_cast<size_t>(n_cols), {0.0, 0.0});
+    for (int r = 0; r < n_rows; ++r) {
+        for (int k = row_offsets[static_cast<size_t>(r)];
+             k < row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+            dense[static_cast<size_t>(r) * static_cast<size_t>(n_cols) +
+                  static_cast<size_t>(col_indices[static_cast<size_t>(k)])] =
+                values[static_cast<size_t>(k)];
+        }
+    }
+    return dense;
+}
+
+void ComplexCsrMatrix::append_real_split_triplets(
+    int row_block_offset,
+    int col_block_offset,
+    int full_complex_dim,
+    Complex scale,
+    std::vector<int> &rows_0based,
+    std::vector<int> &cols_0based,
+    std::vector<double> &vals) const
+{
+    for (int r = 0; r < n_rows; ++r) {
+        const int gr = row_block_offset + r;
+        for (int k = row_offsets[static_cast<size_t>(r)];
+             k < row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+            const int gc = col_block_offset + col_indices[static_cast<size_t>(k)];
+            const Complex v = scale * values[static_cast<size_t>(k)];
+            const double vr = v.real();
+            const double vi = v.imag();
+            if (vr != 0.0) {
+                rows_0based.push_back(gr);
+                cols_0based.push_back(gc);
+                vals.push_back(vr);
+                rows_0based.push_back(full_complex_dim + gr);
+                cols_0based.push_back(full_complex_dim + gc);
+                vals.push_back(vr);
+            }
+            if (vi != 0.0) {
+                rows_0based.push_back(gr);
+                cols_0based.push_back(full_complex_dim + gc);
+                vals.push_back(-vi);
+                rows_0based.push_back(full_complex_dim + gr);
+                cols_0based.push_back(gc);
+                vals.push_back(+vi);
+            }
+        }
+    }
+}
+
+ComplexCsrMatrix ComplexCsrBuilder::finalize(bool keep_explicit_diagonal, double drop_tol) {
+    ComplexCsrMatrix mat;
+    mat.n_rows = n_rows_;
+    mat.n_cols = n_cols_;
+    mat.row_offsets.assign(static_cast<size_t>(n_rows_ + 1), 0);
+
+    if (keep_explicit_diagonal) {
+        const int diag_n = std::min(n_rows_, n_cols_);
+        for (int i = 0; i < diag_n; ++i) {
+            entries_.push_back({i, i, Complex{0.0, 0.0}});
+        }
+    }
+
+    std::sort(entries_.begin(), entries_.end(), [](const Entry &a, const Entry &b) {
+        return (a.row != b.row) ? (a.row < b.row) : (a.col < b.col);
+    });
+
+    mat.col_indices.reserve(entries_.size());
+    mat.values.reserve(entries_.size());
+
+    size_t i = 0;
+    while (i < entries_.size()) {
+        const int r = entries_[i].row;
+        const int c = entries_[i].col;
+        Complex sum = entries_[i].val;
+        ++i;
+        while (i < entries_.size() && entries_[i].row == r && entries_[i].col == c) {
+            sum += entries_[i].val;
+            ++i;
+        }
+        const bool is_diag = (r == c);
+        if ((keep_explicit_diagonal && is_diag) || std::abs(sum) > drop_tol) {
+            mat.col_indices.push_back(c);
+            mat.values.push_back(sum);
+            ++mat.row_offsets[static_cast<size_t>(r + 1)];
+        }
+    }
+
+    for (int r = 0; r < n_rows_; ++r) {
+        mat.row_offsets[static_cast<size_t>(r + 1)] += mat.row_offsets[static_cast<size_t>(r)];
+    }
+    return mat;
+}
+
+// ============================================================================
+// Tangent Frames & Exact Disjoint Magnetoelastic Derivatives
+// ============================================================================
+
+bool build_tangent_frames(
+    const double *m0_soa,
+    uint32_t n_nodes,
+    std::vector<NodalTangentFrame> &out_frames,
+    std::string &error)
+{
+    error.clear();
+    if (m0_soa == nullptr || n_nodes == 0u) {
+        error = "build_tangent_frames: null or empty m0_soa";
+        return false;
+    }
+    out_frames.resize(n_nodes);
+    for (uint32_t i = 0; i < n_nodes; ++i) {
+        const Vec3 m_raw{
+            m0_soa[i],
+            m0_soa[n_nodes + i],
+            m0_soa[2u * n_nodes + i],
+        };
+        const double n = norm3(m_raw);
+        if (!std::isfinite(n) || n < 1.0e-12) {
+            error = "build_tangent_frames: non-finite or zero m0 at node " + std::to_string(i);
+            return false;
+        }
+        const Vec3 m0{m_raw[0] / n, m_raw[1] / n, m_raw[2] / n};
+        Vec3 e1{};
+        if (std::abs(m0[2]) > 0.9) {
+            // For m0 ~ +/-z, pick e1 aligned with +x so (e1, e2, m0) = (x, y, z) at m0 = +z!
+            const Vec3 ref{1.0, 0.0, 0.0};
+            const double proj = dot3(ref, m0);
+            e1 = normalize3({ref[0] - proj * m0[0], ref[1] - proj * m0[1], ref[2] - proj * m0[2]});
+        } else {
+            // For in-plane m0, pick e1 = z x m0 (in-plane) or z-perp, e2 = m0 x e1
+            e1 = normalize3(cross3({0.0, 0.0, 1.0}, m0));
+        }
+        const Vec3 e2 = normalize3(cross3(m0, e1));
+        out_frames[i] = {m0, e1, e2};
+    }
+    return true;
+}
+
+std::array<Mat3, 3> evaluate_d_sigma_mag_dm(
+    const ElasticRegionMaterial &mat,
+    const Vec3 &m0,
+    const Vec3 &theta0)
+{
+    std::array<Mat3, 3> out{};
+    if (!mat.is_ferromagnet) {
+        return out;
+    }
+
+    auto eval_total_sigma = [&](const Vec3 &m) -> Mat3 {
+        Mat3 s{};
+        if (mat.mel_kind != MagnetostrictionKind::None) {
+            const Vec6 s_voigt = evaluate_symmetric_mel_stress_lab(mat, m);
+            s = unpack_voigt_symmetric(s_voigt);
+        }
+        if (mat.include_lattice_rotation) {
+            const MelcherRotationalPointEval rot = evaluate_melcher_rotational_coupling(mat, m, theta0);
+            for (int a = 0; a < 3; ++a) {
+                for (int b = 0; b < 3; ++b) {
+                    s[a][b] += rot.sigma_rot[a][b];
+                }
+            }
+        }
+        return s;
+    };
+
+    // Total magnetic stress is an exact polynomial of degree <= 4 in m (no internal normalization).
+    // 4-point central difference with h = 0.25 has truncation error O(h^4 f^(5)) == 0 identically!
+    constexpr double h = 0.25;
+    for (int r = 0; r < 3; ++r) {
+        Vec3 mp1 = m0, mm1 = m0, mp2 = m0, mm2 = m0;
+        mp1[static_cast<size_t>(r)] += h;
+        mm1[static_cast<size_t>(r)] -= h;
+        mp2[static_cast<size_t>(r)] += 2.0 * h;
+        mm2[static_cast<size_t>(r)] -= 2.0 * h;
+
+        const Mat3 sp1 = eval_total_sigma(mp1);
+        const Mat3 sm1 = eval_total_sigma(mm1);
+        const Mat3 sp2 = eval_total_sigma(mp2);
+        const Mat3 sm2 = eval_total_sigma(mm2);
+
+        for (int a = 0; a < 3; ++a) {
+            for (int b = 0; b < 3; ++b) {
+                out[static_cast<size_t>(r)][a][b] =
+                    (8.0 * (sp1[a][b] - sm1[a][b]) - (sp2[a][b] - sm2[a][b])) / (12.0 * h);
+            }
+        }
+    }
+    return out;
+}
+
+Mat3 evaluate_d2_e_mel_dm2(
+    const ElasticRegionMaterial &mat,
+    const Vec3 &m0,
+    const Vec6 &eps0_voigt_lab,
+    const Vec3 &theta0)
+{
+    Mat3 hess{};
+    if (!mat.is_ferromagnet) {
+        return hess;
+    }
+
+    auto eval_grad_e_mel = [&](const Vec3 &m) -> Vec3 {
+        Vec3 grad{0.0, 0.0, 0.0};
+        if (mat.mel_kind != MagnetostrictionKind::None) {
+            double e_tmp = 0.0;
+            Vec3 neg_g{0.0, 0.0, 0.0};
+            evaluate_symmetric_mel_energy_and_neg_dm(mat, m, eps0_voigt_lab, e_tmp, neg_g);
+            grad[0] -= neg_g[0];
+            grad[1] -= neg_g[1];
+            grad[2] -= neg_g[2];
+        }
+        if (mat.include_lattice_rotation) {
+            const MelcherRotationalPointEval rot = evaluate_melcher_rotational_coupling(mat, m, theta0);
+            grad[0] -= rot.neg_de_rot_dm[0];
+            grad[1] -= rot.neg_de_rot_dm[1];
+            grad[2] -= rot.neg_de_rot_dm[2];
+        }
+        return grad;
+    };
+
+    // grad_e_mel(m) is an exact polynomial of degree <= 3 in m.
+    constexpr double h = 0.25;
+    for (int col = 0; col < 3; ++col) {
+        Vec3 mp1 = m0, mm1 = m0, mp2 = m0, mm2 = m0;
+        mp1[static_cast<size_t>(col)] += h;
+        mm1[static_cast<size_t>(col)] -= h;
+        mp2[static_cast<size_t>(col)] += 2.0 * h;
+        mm2[static_cast<size_t>(col)] -= 2.0 * h;
+
+        const Vec3 gp1 = eval_grad_e_mel(mp1);
+        const Vec3 gm1 = eval_grad_e_mel(mm1);
+        const Vec3 gp2 = eval_grad_e_mel(mp2);
+        const Vec3 gm2 = eval_grad_e_mel(mm2);
+
+        for (int row = 0; row < 3; ++row) {
+            hess[row][col] =
+                (8.0 * (gp1[row] - gm1[row]) - (gp2[row] - gm2[row])) / (12.0 * h);
+        }
+    }
+    for (int a = 0; a < 3; ++a) {
+        for (int b = a + 1; b < 3; ++b) {
+            const double sym = 0.5 * (hess[a][b] + hess[b][a]);
+            hess[a][b] = hess[b][a] = sym;
+        }
+    }
+    return hess;
+}
+
+void evaluate_magnetic_anisotropy_field_and_hessian(
+    const ElasticRegionMaterial &mat,
+    const Vec3 &m0,
+    Vec3 &out_neg_de_ani_dm,
+    Mat3 &out_hess_ani)
+{
+    out_neg_de_ani_dm = {0.0, 0.0, 0.0};
+    out_hess_ani = {};
+
+    // Uniaxial anisotropy: e_u = Ku1 * (1 - s^2) + Ku2 * (1 - s^2)^2, s = m . e_u
+    if (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0) {
+        const Vec3 &eu = mat.easy_axis_lab;
+        const double s = dot3(m0, eu);
+        const double de_ds = -2.0 * mat.ku1_j_m3 * s - 4.0 * mat.ku2_j_m3 * s * (1.0 - s * s);
+        const double d2e_ds2 = -2.0 * mat.ku1_j_m3 - 4.0 * mat.ku2_j_m3 * (1.0 - 3.0 * s * s);
+        for (int i = 0; i < 3; ++i) {
+            out_neg_de_ani_dm[i] -= de_ds * eu[i];
+            for (int j = 0; j < 3; ++j) {
+                out_hess_ani[i][j] += d2e_ds2 * eu[i] * eu[j];
+            }
+        }
+    }
+
+    // Cubic anisotropy: e_c = Kc1 * (mx^2 my^2 + my^2 mz^2 + mz^2 mx^2), mc = R^T * m
+    if (mat.kc1_j_m3 != 0.0) {
+        const Vec3 mc = mat3_t_vec(mat.crystal_rotation, m0);
+        const double x2 = mc[0] * mc[0];
+        const double y2 = mc[1] * mc[1];
+        const double z2 = mc[2] * mc[2];
+        const Vec3 gc{
+            2.0 * mat.kc1_j_m3 * mc[0] * (y2 + z2),
+            2.0 * mat.kc1_j_m3 * mc[1] * (z2 + x2),
+            2.0 * mat.kc1_j_m3 * mc[2] * (x2 + y2),
+        };
+        Mat3 hc{};
+        hc[0][0] = 2.0 * mat.kc1_j_m3 * (y2 + z2);
+        hc[1][1] = 2.0 * mat.kc1_j_m3 * (z2 + x2);
+        hc[2][2] = 2.0 * mat.kc1_j_m3 * (x2 + y2);
+        hc[0][1] = hc[1][0] = 4.0 * mat.kc1_j_m3 * mc[0] * mc[1];
+        hc[1][2] = hc[2][1] = 4.0 * mat.kc1_j_m3 * mc[1] * mc[2];
+        hc[0][2] = hc[2][0] = 4.0 * mat.kc1_j_m3 * mc[0] * mc[2];
+
+        const Vec3 gl = mat3_vec(mat.crystal_rotation, gc);
+        for (int i = 0; i < 3; ++i) {
+            out_neg_de_ani_dm[i] -= gl[i];
+        }
+        // H_lab = R * H_c * R^T
+        Mat3 tmp{};
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                double s = 0.0;
+                for (int k = 0; k < 3; ++k) {
+                    s += mat.crystal_rotation[i][k] * hc[k][j];
+                }
+                tmp[i][j] = s;
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                double s = 0.0;
+                for (int k = 0; k < 3; ++k) {
+                    s += tmp[i][k] * mat.crystal_rotation[j][k];
+                }
+                out_hess_ani[i][j] += s;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// CoupledMagnonPolaronPencil: Mandatory Congruent Scaling & Block Builders
+// ============================================================================
+
+void CoupledMagnonPolaronPencil::build_congruent_scaling(double omega_ref_rad_s) {
+    const double w_ref = (std::isfinite(omega_ref_rad_s) && omega_ref_rad_s > 0.0)
+        ? omega_ref_rad_s
+        : (kTwoPi * 5.0e9);
+
+    const double norm_aqq = A_qq.frobenius_norm();
+    const double norm_kuu = K_uu.frobenius_norm();
+    const double norm_muu = M_uu.frobenius_norm();
+    const double norm_pphi = P_phi.frobenius_norm();
+
+    // Physical reference scales (02 §6.3 L1340):
+    //   u_ref = sqrt(mu0 * Ms_ref / (gamma0 * rho_ref * omega_ref))
+    //   v_ref = omega_ref * u_ref
+    //   E_scale = mu0 * Ms_ref * omega_ref * V_ref / gamma0
+    const double ms_use = (ms_ref_a_m > 0.0) ? ms_ref_a_m : 140.0e3;
+    const double rho_use = (rho_ref_kg_m3 > 0.0) ? rho_ref_kg_m3 : 5170.0;
+    const double gamma_use = (gamma0_m_a_s > 0.0) ? gamma0_m_a_s : 2.211e5;
+
+    double u_ref = std::sqrt((kMu0 * ms_use) / (gamma_use * rho_use * w_ref));
+    // If purely mechanical or extreme aspect ratio, safeguard u_ref with Frobenius balance
+    if (norm_aqq > 0.0 && (norm_kuu + w_ref * w_ref * norm_muu) > 0.0) {
+        const double u_frob = std::sqrt(norm_aqq / (norm_kuu + w_ref * w_ref * norm_muu));
+        if (std::isfinite(u_frob) && u_frob > 0.0) {
+            // Keep physical scale when within 3 orders of Frobenius balance; else blend cleanly
+            const double ratio = u_ref / u_frob;
+            if (ratio < 1.0e-3 || ratio > 1.0e3) {
+                u_ref = u_frob;
+            }
+        }
+    }
+    const double v_ref = w_ref * u_ref;
+
+    // Characteristic modal energy scale E_scale [J]
+    const int n_fm_nodes = std::max(1, n_q / 2);
+    const double v_nodal = (fm_volume_m3 > 0.0) ? (fm_volume_m3 / static_cast<double>(n_fm_nodes)) : 1.0e-24;
+    double e_scale = (kMu0 * ms_use * w_ref * v_nodal) / gamma_use;
+    if (norm_aqq > 0.0 && n_q > 0) {
+        const double rms_aqq = norm_aqq / std::sqrt(static_cast<double>(n_q));
+        if (std::isfinite(rms_aqq) && rms_aqq > 0.0) {
+            e_scale = rms_aqq;
+        }
+    } else if (norm_muu > 0.0 && n_u > 0) {
+        e_scale = (w_ref * w_ref * u_ref * u_ref * norm_muu) / std::sqrt(static_cast<double>(n_u));
+    }
+    if (!std::isfinite(e_scale) || e_scale <= 0.0) {
+        e_scale = 1.0;
+    }
+
+    // Scalar potential reference scale phi_ref [A]:
+    // Balances |E_scale^{-1} * mu0 * phi_ref^2 * P_phi| ~ O(1)
+    double phi_ref = 1.0;
+    if (n_phi > 0 && norm_pphi > 0.0) {
+        const double rms_p = norm_pphi / std::sqrt(static_cast<double>(n_phi));
+        phi_ref = std::sqrt(e_scale / (kMu0 * std::max(rms_p, 1.0e-30)));
+    } else if (fm_volume_m3 > 0.0) {
+        phi_ref = ms_use * std::cbrt(fm_volume_m3);
+    }
+
+    scales.omega_ref_rad_s = w_ref;
+    scales.u_ref_m = u_ref;
+    scales.v_ref_m_s = v_ref;
+    scales.phi_ref_a = phi_ref;
+    scales.e_scale_j = e_scale;
+
+    const double inv_e = 1.0 / e_scale;
+
+    // Build congruently scaled dimensionless blocks:
+    //   S   = diag(I_q, phi_ref * I_phi, u_ref * I_u, v_ref * I_v)
+    //   S_L = diag(I_q, -mu0 * phi_ref * I_phi, u_ref * I_u, v_ref * I_v)
+    //   L_tilde = E_scale^{-1} * S_L^T * L * S
+    //   B_tilde = omega_ref * E_scale^{-1} * S_L^T * B * S
+    A_qq_s = scale_csr(A_qq, {inv_e, 0.0});
+    {
+        // B_qq_alpha = -G_qq - D_qq; B_qq_s = omega_ref * E_scale^{-1} * (-G_qq - D_qq)
+        ComplexCsrBuilder b(n_q, n_q);
+        b.reserve(static_cast<size_t>(G_qq.nnz() + D_qq.nnz()));
+        const double fac = -w_ref * inv_e;
+        for (int r = 0; r < n_q; ++r) {
+            for (int k = G_qq.row_offsets[static_cast<size_t>(r)];
+                 k < G_qq.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                b.add(r, G_qq.col_indices[static_cast<size_t>(k)], fac * G_qq.values[static_cast<size_t>(k)]);
+            }
+            for (int k = D_qq.row_offsets[static_cast<size_t>(r)];
+                 k < D_qq.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                b.add(r, D_qq.col_indices[static_cast<size_t>(k)], fac * D_qq.values[static_cast<size_t>(k)]);
+            }
+        }
+        B_qq_s = b.finalize(false);
+    }
+
+    if (n_phi > 0) {
+        A_qphi_s = scale_csr(A_qphi, {inv_e * phi_ref, 0.0});
+        // Row phi scaled by -mu0 * phi_ref => -mu0 * phi_ref * A_phiq == phi_ref * A_qphi^H!
+        A_phiq_s = scale_csr(A_phiq, {-kMu0 * inv_e * phi_ref, 0.0});
+        P_phi_s = scale_csr(P_phi, {-kMu0 * inv_e * phi_ref * phi_ref, 0.0});
+    } else {
+        A_qphi_s = ComplexCsrMatrix{};
+        A_phiq_s = ComplexCsrMatrix{};
+        P_phi_s = ComplexCsrMatrix{};
+    }
+
+    A_qu_s = scale_csr(A_qu, {inv_e * u_ref, 0.0});
+    A_uq_s = scale_csr(A_uq, {inv_e * u_ref, 0.0});
+    K_uu_s = scale_csr(K_uu, {inv_e * u_ref * u_ref, 0.0});
+    D_uu_s = scale_csr(D_uu, {w_ref * inv_e * u_ref * u_ref, 0.0});
+    M_uu_s = scale_csr(M_uu, {w_ref * w_ref * inv_e * u_ref * u_ref, 0.0});
+
+    // Record raw SI vs congruently scaled block scale ratio diagnostics
+    auto block_rms = [](const ComplexCsrMatrix &m) -> double {
+        if (m.n_rows <= 0) return 0.0;
+        return m.frobenius_norm() / std::sqrt(static_cast<double>(m.n_rows));
+    };
+    const double raw_k = block_rms(K_uu);
+    const double raw_m = block_rms(M_uu);
+    const double raw_a = block_rms(A_qq);
+    double raw_max = std::max({raw_k, raw_m, raw_a});
+    double raw_min = std::numeric_limits<double>::infinity();
+    for (double v : {raw_k, raw_m, raw_a}) {
+        if (v > 0.0) raw_min = std::min(raw_min, v);
+    }
+    scales.raw_si_scale_ratio = (raw_min > 0.0 && std::isfinite(raw_min)) ? (raw_max / raw_min) : 1.0;
+
+    const double sc_k = block_rms(K_uu_s);
+    const double sc_m = block_rms(M_uu_s);
+    const double sc_a = block_rms(A_qq_s);
+    double sc_max = std::max({sc_k, sc_m, sc_a});
+    double sc_min = std::numeric_limits<double>::infinity();
+    for (double v : {sc_k, sc_m, sc_a}) {
+        if (v > 0.0) sc_min = std::min(sc_min, v);
+    }
+    scales.scaled_scale_ratio = (sc_min > 0.0 && std::isfinite(sc_min)) ? (sc_max / sc_min) : 1.0;
+}
+
+ComplexCsrMatrix CoupledMagnonPolaronPencil::build_scaled_impedance_3block(Complex sigma_tilde) const {
+    const int n_tot = n_aug();
+    const int off_phi = n_q;
+    const int off_u = n_q + n_phi;
+
+    ComplexCsrBuilder b(n_tot, n_tot);
+    b.reserve(static_cast<size_t>(
+        A_qq_s.nnz() + B_qq_s.nnz() + A_qphi_s.nnz() + A_phiq_s.nnz() +
+        P_phi_s.nnz() + A_qu_s.nnz() + A_uq_s.nnz() + K_uu_s.nnz() +
+        D_uu_s.nnz() + M_uu_s.nnz()));
+
+    auto add_block = [&](const ComplexCsrMatrix &m, int r_off, int c_off, Complex fac) {
+        if (m.empty() || (fac.real() == 0.0 && fac.imag() == 0.0)) return;
+        for (int r = 0; r < m.n_rows; ++r) {
+            for (int k = m.row_offsets[static_cast<size_t>(r)];
+                 k < m.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                b.add(r_off + r, c_off + m.col_indices[static_cast<size_t>(k)],
+                      fac * m.values[static_cast<size_t>(k)]);
+            }
+        }
+    };
+
+    // Row 1 (q): (A_qq_s - sigma_tilde * B_qq_s) q + A_qphi_s phi + A_qu_s u
+    add_block(A_qq_s, 0, 0, {1.0, 0.0});
+    add_block(B_qq_s, 0, 0, -sigma_tilde);
+    add_block(A_qphi_s, 0, off_phi, {1.0, 0.0});
+    add_block(A_qu_s, 0, off_u, {1.0, 0.0});
+
+    // Row 2 (phi): A_phiq_s q + P_phi_s phi  (where P_phi_s = -mu0*phi_ref^2/E_scale * P_phi < 0)
+    add_block(A_phiq_s, off_phi, 0, {1.0, 0.0});
+    add_block(P_phi_s, off_phi, off_phi, {1.0, 0.0});
+
+    // Row 3 (u): A_uq_s q + (K_uu_s + sigma_tilde * D_uu_s + sigma_tilde^2 * M_uu_s) u
+    add_block(A_uq_s, off_u, 0, {1.0, 0.0});
+    add_block(K_uu_s, off_u, off_u, {1.0, 0.0});
+    add_block(D_uu_s, off_u, off_u, sigma_tilde);
+    add_block(M_uu_s, off_u, off_u, sigma_tilde * sigma_tilde);
+
+    return b.finalize(true);
+}
+
+void CoupledMagnonPolaronPencil::build_scaled_4block_L_and_iB(
+    ComplexCsrMatrix &out_L_tilde,
+    ComplexCsrMatrix &out_iB_tilde) const
+{
+    const int n_tot = n_full();
+    const int off_phi = n_q;
+    const int off_u = n_q + n_phi;
+    const int off_v = n_q + n_phi + n_u;
+
+    ComplexCsrBuilder bL(n_tot, n_tot);
+    ComplexCsrBuilder biB(n_tot, n_tot);
+
+    auto add_block = [](ComplexCsrBuilder &dst, const ComplexCsrMatrix &m, int r_off, int c_off, Complex fac) {
+        if (m.empty() || (fac.real() == 0.0 && fac.imag() == 0.0)) return;
+        for (int r = 0; r < m.n_rows; ++r) {
+            for (int k = m.row_offsets[static_cast<size_t>(r)];
+                 k < m.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                dst.add(r_off + r, c_off + m.col_indices[static_cast<size_t>(k)],
+                        fac * m.values[static_cast<size_t>(k)]);
+            }
+        }
+    };
+
+    // L_tilde (strictly Hermitian, row-4 L_44 = +M_uu_s):
+    //   [ A_qq_s    A_qphi_s   A_qu_s    0      ]
+    //   [ A_phiq_s  P_phi_s    0         0      ]
+    //   [ A_uq_s    0          K_uu_s    0      ]
+    //   [ 0         0          0        +M_uu_s ]
+    add_block(bL, A_qq_s, 0, 0, {1.0, 0.0});
+    add_block(bL, A_qphi_s, 0, off_phi, {1.0, 0.0});
+    add_block(bL, A_qu_s, 0, off_u, {1.0, 0.0});
+    add_block(bL, A_phiq_s, off_phi, 0, {1.0, 0.0});
+    add_block(bL, P_phi_s, off_phi, off_phi, {1.0, 0.0});
+    add_block(bL, A_uq_s, off_u, 0, {1.0, 0.0});
+    add_block(bL, K_uu_s, off_u, off_u, {1.0, 0.0});
+    add_block(bL, M_uu_s, off_v, off_v, {1.0, 0.0});
+
+    // i * B_tilde (strictly Hermitian when lossless, row-3/4 B_34 = -M_uu_s, B_43 = +M_uu_s):
+    //   [ i * B_qq_s   0   0            0           ]
+    //   [ 0            0   0            0           ]
+    //   [ 0            0  -i * D_uu_s  -i * M_uu_s  ]
+    //   [ 0            0  +i * M_uu_s   0           ]
+    add_block(biB, B_qq_s, 0, 0, {0.0, 1.0});
+    add_block(biB, D_uu_s, off_u, off_u, {0.0, -1.0});
+    add_block(biB, M_uu_s, off_u, off_v, {0.0, -1.0});
+    add_block(biB, M_uu_s, off_v, off_u, {0.0, +1.0});
+
+    out_L_tilde = bL.finalize(true);
+    out_iB_tilde = biB.finalize(false);
+}
+
+ComplexCsrMatrix CoupledMagnonPolaronPencil::build_scaled_static_hessian_3block() const {
+    return build_scaled_impedance_3block({0.0, 0.0});
+}
+
+// ============================================================================
+// Post-Unscaling Certification, Chi_ph, Residuals, Driven Power & M_track
+// ============================================================================
+
+UnscaledModeCertification unscale_and_certify_mode(
+    const CoupledMagnonPolaronPencil &pencil,
+    Complex omega_rad_s,
+    const std::vector<Complex> &q_tilde,
+    const std::vector<Complex> &phi_tilde,
+    const std::vector<Complex> &u_tilde,
+    const std::vector<Complex> *v_tilde_opt)
+{
+    UnscaledModeCertification cert{};
+    cert.omega_rad_s = omega_rad_s;
+    cert.frequency_hz = omega_rad_s.real() / kTwoPi;
+    cert.gamma_rad_s = omega_rad_s.imag();
+
+    const Complex lambda = Complex{0.0, 1.0} * omega_rad_s;
+
+    // 1. STRICT UNSCALING Psi = S * Psi_tilde to physical SI units FIRST!
+    cert.q.resize(static_cast<size_t>(pencil.n_q), {0.0, 0.0});
+    for (int i = 0; i < pencil.n_q && i < static_cast<int>(q_tilde.size()); ++i) {
+        cert.q[static_cast<size_t>(i)] = q_tilde[static_cast<size_t>(i)];
+    }
+    cert.phi.resize(static_cast<size_t>(pencil.n_phi), {0.0, 0.0});
+    for (int i = 0; i < pencil.n_phi && i < static_cast<int>(phi_tilde.size()); ++i) {
+        cert.phi[static_cast<size_t>(i)] = pencil.scales.phi_ref_a * phi_tilde[static_cast<size_t>(i)];
+    }
+    cert.u.resize(static_cast<size_t>(pencil.n_u), {0.0, 0.0});
+    for (int i = 0; i < pencil.n_u && i < static_cast<int>(u_tilde.size()); ++i) {
+        cert.u[static_cast<size_t>(i)] = pencil.scales.u_ref_m * u_tilde[static_cast<size_t>(i)];
+    }
+    cert.v.resize(static_cast<size_t>(pencil.n_u), {0.0, 0.0});
+    if (v_tilde_opt != nullptr && static_cast<int>(v_tilde_opt->size()) == pencil.n_u) {
+        for (int i = 0; i < pencil.n_u; ++i) {
+            cert.v[static_cast<size_t>(i)] = pencil.scales.v_ref_m_s * (*v_tilde_opt)[static_cast<size_t>(i)];
+        }
+    } else {
+        for (int i = 0; i < pencil.n_u; ++i) {
+            cert.v[static_cast<size_t>(i)] = lambda * cert.u[static_cast<size_t>(i)];
+        }
+    }
+
+    // 2. Physical diagonal sector energies (04 §3.4.5 L720-723) strictly on unscaled SI vectors!
+    double e_mag = 0.0;
+    if (pencil.n_q > 0) {
+        e_mag += 0.25 * pencil.A_qq.quadratic_form(cert.q, cert.q).real();
+    }
+    if (pencil.n_phi > 0) {
+        // Positive magnetostatic energy after Schur elimination: +(1/4)*mu0 * phi^H P phi!
+        e_mag += 0.25 * kMu0 * pencil.P_phi.quadratic_form(cert.phi, cert.phi).real();
+    }
+    double e_pot_mech = 0.0;
+    double e_kin_mech = 0.0;
+    if (pencil.n_u > 0) {
+        e_pot_mech = 0.25 * pencil.K_uu.quadratic_form(cert.u, cert.u).real();
+        // Use v = lambda * u for kinetic energy (exact modal velocity)
+        std::vector<Complex> v_modal(static_cast<size_t>(pencil.n_u));
+        for (int i = 0; i < pencil.n_u; ++i) {
+            v_modal[static_cast<size_t>(i)] = lambda * cert.u[static_cast<size_t>(i)];
+        }
+        e_kin_mech = 0.25 * pencil.M_uu.quadratic_form(v_modal, v_modal).real();
+    }
+    cert.e_mag_j = std::max(0.0, e_mag);
+    cert.e_pot_mech_j = std::max(0.0, e_pot_mech);
+    cert.e_kin_mech_j = std::max(0.0, e_kin_mech);
+    const double e_ph = cert.e_pot_mech_j + cert.e_kin_mech_j;
+    const double e_denom = cert.e_mag_j + e_ph;
+    cert.chi_ph = (e_denom > 0.0) ? std::clamp(e_ph / e_denom, 0.0, 1.0) : 0.0;
+
+    // 3. Original-descriptor unscaled block residuals (04 §3.4.5 L712-715)
+    //    Include dimensionally consistent coupled-mode row scales (from E_scale * ||z_tilde||)
+    //    so decoupled pure-phonon (q=0, A_qu u=0) or pure-magnon (u=0) modes never evaluate 0/0!
+    constexpr double eps_min = 1.0e-30;
+    const double z_tilde_norm = std::sqrt(
+        l2_norm_complex(q_tilde) * l2_norm_complex(q_tilde) +
+        l2_norm_complex(phi_tilde) * l2_norm_complex(phi_tilde) +
+        l2_norm_complex(u_tilde) * l2_norm_complex(u_tilde));
+    const double row_scale_q = pencil.scales.e_scale_j * z_tilde_norm;
+    const double row_scale_phi = (pencil.scales.phi_ref_a > 0.0)
+        ? (pencil.scales.e_scale_j / (kMu0 * pencil.scales.phi_ref_a)) * z_tilde_norm
+        : 0.0;
+    const double row_scale_u = (pencil.scales.u_ref_m > 0.0)
+        ? (pencil.scales.e_scale_j / pencil.scales.u_ref_m) * z_tilde_norm
+        : 0.0;
+
+    if (pencil.n_q > 0) {
+        std::vector<Complex> t_aqq, t_aqphi, t_aqu, t_gq, t_dq;
+        pencil.A_qq.spmv(cert.q, t_aqq);
+        if (pencil.n_phi > 0) {
+            pencil.A_qphi.spmv(cert.phi, t_aqphi);
+        } else {
+            t_aqphi.assign(static_cast<size_t>(pencil.n_q), {0.0, 0.0});
+        }
+        if (pencil.n_u > 0) {
+            pencil.A_qu.spmv(cert.u, t_aqu);
+        } else {
+            t_aqu.assign(static_cast<size_t>(pencil.n_q), {0.0, 0.0});
+        }
+        pencil.G_qq.spmv(cert.q, t_gq);
+        pencil.D_qq.spmv(cert.q, t_dq);
+
+        std::vector<Complex> bq(static_cast<size_t>(pencil.n_q));
+        std::vector<Complex> rq(static_cast<size_t>(pencil.n_q));
+        for (int i = 0; i < pencil.n_q; ++i) {
+            const size_t idx = static_cast<size_t>(i);
+            bq[idx] = -(t_gq[idx] + t_dq[idx]); // B_qq_alpha * q
+            rq[idx] = t_aqq[idx] + t_aqphi[idx] + t_aqu[idx] - lambda * bq[idx];
+        }
+        const double denom_q = std::max(
+            l2_norm_complex(t_aqq) + l2_norm_complex(t_aqphi) + l2_norm_complex(t_aqu) +
+            std::abs(lambda) * l2_norm_complex(bq),
+            row_scale_q) + eps_min;
+        cert.eps_q = l2_norm_complex(rq) / denom_q;
+    }
+
+    if (pencil.n_phi > 0) {
+        std::vector<Complex> t_pphi, t_aphiq;
+        pencil.P_phi.spmv(cert.phi, t_pphi);
+        pencil.A_phiq.spmv(cert.q, t_aphiq);
+        std::vector<Complex> rphi(static_cast<size_t>(pencil.n_phi));
+        for (int i = 0; i < pencil.n_phi; ++i) {
+            rphi[static_cast<size_t>(i)] =
+                t_pphi[static_cast<size_t>(i)] + t_aphiq[static_cast<size_t>(i)];
+        }
+        const double denom_phi = std::max(
+            l2_norm_complex(t_pphi) + l2_norm_complex(t_aphiq),
+            row_scale_phi) + eps_min;
+        cert.eps_phi = l2_norm_complex(rphi) / denom_phi;
+    }
+
+    if (pencil.n_u > 0) {
+        std::vector<Complex> t_auq, t_ku, t_du, t_mu;
+        if (pencil.n_q > 0) {
+            pencil.A_uq.spmv(cert.q, t_auq);
+        } else {
+            t_auq.assign(static_cast<size_t>(pencil.n_u), {0.0, 0.0});
+        }
+        pencil.K_uu.spmv(cert.u, t_ku);
+        pencil.D_uu.spmv(cert.u, t_du);
+        pencil.M_uu.spmv(cert.u, t_mu);
+
+        std::vector<Complex> ru(static_cast<size_t>(pencil.n_u));
+        const Complex lam2 = lambda * lambda;
+        for (int i = 0; i < pencil.n_u; ++i) {
+            const size_t idx = static_cast<size_t>(i);
+            ru[idx] = t_auq[idx] + t_ku[idx] + lambda * t_du[idx] + lam2 * t_mu[idx];
+        }
+        const double denom_u = std::max(
+            l2_norm_complex(t_auq) + l2_norm_complex(t_ku) +
+            std::abs(lambda) * l2_norm_complex(t_du) +
+            std::norm(lambda) * l2_norm_complex(t_mu),
+            row_scale_u) + eps_min;
+        cert.eps_u = l2_norm_complex(ru) / denom_u;
+    }
+
+    cert.max_block_residual = std::max({cert.eps_q, cert.eps_phi, cert.eps_u});
+    return cert;
+}
+
+UnscaledDrivenResponsePoint unscale_and_certify_driven_point(
+    const CoupledMagnonPolaronPencil &pencil,
+    double omega_rad_s,
+    const std::vector<Complex> &q_tilde,
+    const std::vector<Complex> &phi_tilde,
+    const std::vector<Complex> &u_tilde,
+    const std::vector<Complex> &f_q_drive,
+    const std::vector<Complex> &f_u_drive)
+{
+    UnscaledDrivenResponsePoint pt{};
+    pt.omega_rad_s = omega_rad_s;
+    pt.frequency_hz = omega_rad_s / kTwoPi;
+    const Complex iw{0.0, omega_rad_s};
+    const double w2 = omega_rad_s * omega_rad_s;
+
+    pt.q.assign(static_cast<size_t>(pencil.n_q), {0.0, 0.0});
+    for (int i = 0; i < pencil.n_q && i < static_cast<int>(q_tilde.size()); ++i) {
+        pt.q[static_cast<size_t>(i)] = q_tilde[static_cast<size_t>(i)];
+    }
+    pt.phi.assign(static_cast<size_t>(pencil.n_phi), {0.0, 0.0});
+    for (int i = 0; i < pencil.n_phi && i < static_cast<int>(phi_tilde.size()); ++i) {
+        pt.phi[static_cast<size_t>(i)] = pencil.scales.phi_ref_a * phi_tilde[static_cast<size_t>(i)];
+    }
+    pt.u.assign(static_cast<size_t>(pencil.n_u), {0.0, 0.0});
+    for (int i = 0; i < pencil.n_u && i < static_cast<int>(u_tilde.size()); ++i) {
+        pt.u[static_cast<size_t>(i)] = pencil.scales.u_ref_m * u_tilde[static_cast<size_t>(i)];
+    }
+
+    // Scatter free mechanical DOFs back to full mechanical vector space
+    pt.u_full.assign(pencil.full_u_dof_to_free.size(), {0.0, 0.0});
+    for (int f = 0; f < pencil.n_u && f < static_cast<int>(pencil.free_u_dof_to_full.size()); ++f) {
+        const int full_idx = pencil.free_u_dof_to_full[static_cast<size_t>(f)];
+        if (full_idx >= 0 && full_idx < static_cast<int>(pt.u_full.size())) {
+            pt.u_full[static_cast<size_t>(full_idx)] = pt.u[static_cast<size_t>(f)];
+        }
+    }
+
+    constexpr double eps_min = 1.0e-30;
+    const double x_tilde_norm = std::sqrt(
+        l2_norm_complex(q_tilde) * l2_norm_complex(q_tilde) +
+        l2_norm_complex(phi_tilde) * l2_norm_complex(phi_tilde) +
+        l2_norm_complex(u_tilde) * l2_norm_complex(u_tilde));
+    const double row_scale_q = pencil.scales.e_scale_j * x_tilde_norm;
+    const double row_scale_phi = (pencil.scales.phi_ref_a > 0.0)
+        ? (pencil.scales.e_scale_j / (kMu0 * pencil.scales.phi_ref_a)) * x_tilde_norm
+        : 0.0;
+    const double row_scale_u = (pencil.scales.u_ref_m > 0.0)
+        ? (pencil.scales.e_scale_j / pencil.scales.u_ref_m) * x_tilde_norm
+        : 0.0;
+
+    if (pencil.n_q > 0) {
+        std::vector<Complex> t_aqq, t_aqphi, t_aqu, t_gq, t_dq;
+        pencil.A_qq.spmv(pt.q, t_aqq);
+        if (pencil.n_phi > 0) pencil.A_qphi.spmv(pt.phi, t_aqphi);
+        else t_aqphi.assign(static_cast<size_t>(pencil.n_q), {0.0, 0.0});
+        if (pencil.n_u > 0) pencil.A_qu.spmv(pt.u, t_aqu);
+        else t_aqu.assign(static_cast<size_t>(pencil.n_q), {0.0, 0.0});
+        pencil.G_qq.spmv(pt.q, t_gq);
+        pencil.D_qq.spmv(pt.q, t_dq);
+
+        std::vector<Complex> rq(static_cast<size_t>(pencil.n_q));
+        for (int i = 0; i < pencil.n_q; ++i) {
+            const size_t idx = static_cast<size_t>(i);
+            const Complex fq = (idx < f_q_drive.size()) ? f_q_drive[idx] : Complex{0.0, 0.0};
+            rq[idx] = t_aqq[idx] + iw * (t_gq[idx] + t_dq[idx]) + t_aqphi[idx] + t_aqu[idx] - fq;
+        }
+        const double denom_q = std::max(
+            l2_norm_complex(t_aqq) + omega_rad_s * (l2_norm_complex(t_gq) + l2_norm_complex(t_dq)) +
+            l2_norm_complex(t_aqphi) + l2_norm_complex(t_aqu) + l2_norm_complex(f_q_drive),
+            row_scale_q) + eps_min;
+        pt.eps_q = l2_norm_complex(rq) / denom_q;
+    }
+
+    if (pencil.n_phi > 0) {
+        std::vector<Complex> t_pphi, t_aphiq;
+        pencil.P_phi.spmv(pt.phi, t_pphi);
+        pencil.A_phiq.spmv(pt.q, t_aphiq);
+        std::vector<Complex> rphi(static_cast<size_t>(pencil.n_phi));
+        for (int i = 0; i < pencil.n_phi; ++i) {
+            rphi[static_cast<size_t>(i)] = t_pphi[static_cast<size_t>(i)] + t_aphiq[static_cast<size_t>(i)];
+        }
+        pt.eps_phi = l2_norm_complex(rphi) /
+            (std::max(l2_norm_complex(t_pphi) + l2_norm_complex(t_aphiq), row_scale_phi) + eps_min);
+    }
+
+    if (pencil.n_u > 0) {
+        std::vector<Complex> t_auq, t_ku, t_du, t_mu;
+        if (pencil.n_q > 0) pencil.A_uq.spmv(pt.q, t_auq);
+        else t_auq.assign(static_cast<size_t>(pencil.n_u), {0.0, 0.0});
+        pencil.K_uu.spmv(pt.u, t_ku);
+        pencil.D_uu.spmv(pt.u, t_du);
+        pencil.M_uu.spmv(pt.u, t_mu);
+
+        std::vector<Complex> ru(static_cast<size_t>(pencil.n_u));
+        for (int i = 0; i < pencil.n_u; ++i) {
+            const size_t idx = static_cast<size_t>(i);
+            const Complex fu = (idx < f_u_drive.size()) ? f_u_drive[idx] : Complex{0.0, 0.0};
+            ru[idx] = t_auq[idx] + t_ku[idx] + iw * t_du[idx] - w2 * t_mu[idx] - fu;
+        }
+        const double denom_u = std::max(
+            l2_norm_complex(t_auq) + l2_norm_complex(t_ku) + omega_rad_s * l2_norm_complex(t_du) +
+            w2 * l2_norm_complex(t_mu) + l2_norm_complex(f_u_drive),
+            row_scale_u) + eps_min;
+        pt.eps_u = l2_norm_complex(ru) / denom_u;
+    }
+
+    pt.max_block_residual = std::max({pt.eps_q, pt.eps_phi, pt.eps_u});
+
+    // Period-averaged absorbed power (02 §6.3 L1381):
+    //   P_abs(omega) = -(omega/2) * Im(f_q^H q + f_u^H u) >= 0
+    Complex work{0.0, 0.0};
+    for (int i = 0; i < pencil.n_q && i < static_cast<int>(f_q_drive.size()); ++i) {
+        work += std::conj(f_q_drive[static_cast<size_t>(i)]) * pt.q[static_cast<size_t>(i)];
+    }
+    for (int i = 0; i < pencil.n_u && i < static_cast<int>(f_u_drive.size()); ++i) {
+        work += std::conj(f_u_drive[static_cast<size_t>(i)]) * pt.u[static_cast<size_t>(i)];
+    }
+    pt.absorbed_power_w = -0.5 * omega_rad_s * work.imag();
+    return pt;
+}
+
+BranchTrackingMetrics evaluate_m_track_overlap(
+    const CoupledMagnonPolaronPencil &pencil,
+    double omega_ref_rad_s,
+    const UnscaledModeCertification &mode_a,
+    const UnscaledModeCertification &mode_b)
+{
+    BranchTrackingMetrics m{};
+    const double w = (omega_ref_rad_s > 0.0) ? omega_ref_rad_s : pencil.scales.omega_ref_rad_s;
+    const double w2 = w * w;
+
+    auto inner = [&](const UnscaledModeCertification &x, const UnscaledModeCertification &y,
+                     double &mag_part, double &ph_part) -> Complex {
+        Complex c_mag{0.0, 0.0};
+        if (pencil.n_q > 0 && static_cast<int>(x.q.size()) == pencil.n_q &&
+            static_cast<int>(y.q.size()) == pencil.n_q) {
+            c_mag = w * pencil.M_G_qq.quadratic_form(x.q, y.q);
+        }
+        Complex c_ph{0.0, 0.0};
+        if (pencil.n_u > 0 && static_cast<int>(x.u.size()) == pencil.n_u &&
+            static_cast<int>(y.u.size()) == pencil.n_u) {
+            c_ph = w2 * pencil.M_uu.quadratic_form(x.u, y.u);
+        }
+        mag_part = c_mag.real();
+        ph_part = c_ph.real();
+        return c_mag + c_ph;
+    };
+
+    double mag_a = 0.0, ph_a = 0.0, mag_b = 0.0, ph_b = 0.0, mag_ab = 0.0, ph_ab = 0.0;
+    const double na = std::max(0.0, inner(mode_a, mode_a, mag_a, ph_a).real());
+    const double nb = std::max(0.0, inner(mode_b, mode_b, mag_b, ph_b).real());
+    const Complex ab = inner(mode_a, mode_b, mag_ab, ph_ab);
+
+    m.mag_norm_j = std::max(0.0, mag_a);
+    m.ph_norm_j = std::max(0.0, ph_a);
+    m.total_norm_j = na;
+    m.normalized_overlap = (na > 0.0 && nb > 0.0) ? std::min(1.0, std::abs(ab) / std::sqrt(na * nb)) : 0.0;
+    return m;
+}
+
+std::vector<std::vector<int>> track_branches_m_track(
+    const std::vector<const CoupledMagnonPolaronPencil *> &pencils,
+    const std::vector<std::vector<UnscaledModeCertification>> &modes_per_k,
+    double omega_ref_rad_s)
+{
+    const size_t nk = modes_per_k.size();
+    std::vector<std::vector<int>> branch_ids(nk);
+    if (nk == 0u) return branch_ids;
+
+    branch_ids[0].resize(modes_per_k[0].size());
+    std::iota(branch_ids[0].begin(), branch_ids[0].end(), 0);
+    int next_branch_id = static_cast<int>(modes_per_k[0].size());
+
+    for (size_t k = 1; k < nk; ++k) {
+        const auto &prev = modes_per_k[k - 1];
+        const auto &curr = modes_per_k[k];
+        const CoupledMagnonPolaronPencil *pencil = (k < pencils.size()) ? pencils[k] : nullptr;
+        branch_ids[k].assign(curr.size(), -1);
+        if (pencil == nullptr || prev.empty() || curr.empty()) {
+            for (size_t j = 0; j < curr.size(); ++j) {
+                branch_ids[k][j] = next_branch_id++;
+            }
+            continue;
+        }
+
+        // Compute M_track(omega_ref) overlap matrix S_{ij} = |<prev_i, curr_j>_{M_track}|
+        struct PairScore {
+            double score;
+            size_t i_prev;
+            size_t j_curr;
+        };
+        std::vector<PairScore> pairs;
+        pairs.reserve(prev.size() * curr.size());
+        for (size_t i = 0; i < prev.size(); ++i) {
+            for (size_t j = 0; j < curr.size(); ++j) {
+                const auto ov = evaluate_m_track_overlap(*pencil, omega_ref_rad_s, prev[i], curr[j]);
+                pairs.push_back({ov.normalized_overlap, i, j});
+            }
+        }
+        std::sort(pairs.begin(), pairs.end(), [](const PairScore &a, const PairScore &b) {
+            return a.score > b.score;
+        });
+
+        std::vector<bool> prev_used(prev.size(), false);
+        std::vector<bool> curr_used(curr.size(), false);
+        for (const auto &p : pairs) {
+            if (!prev_used[p.i_prev] && !curr_used[p.j_curr]) {
+                prev_used[p.i_prev] = true;
+                curr_used[p.j_curr] = true;
+                branch_ids[k][p.j_curr] = branch_ids[k - 1][p.i_prev];
+            }
+        }
+        for (size_t j = 0; j < curr.size(); ++j) {
+            if (branch_ids[k][j] < 0) {
+                branch_ids[k][j] = next_branch_id++;
+            }
+        }
+    }
+    return branch_ids;
+}
+
+// ============================================================================
+// 3D Coupled Magnon-Polaron FEM Assembler (Open / Clamped / 3D Floquet Airbox)
+// ============================================================================
+
+#if FULLMAG_HAS_MFEM_STACK
+
+bool assemble_coupled_magnon_polaron_3d(
+    const FemMeshRuntimeState &parent_mesh_state,
+    const MechanicalSubMeshSpace &mech_space,
+    const std::vector<ElasticRegionMaterial> &materials,
+    const MechanicalConstraintSet &constraints,
+    const double *m0_parent_soa,
+    const double *u0_mech_vdofs,
+    const MagnonPolaron3DAssemblyOptions &opts,
+    CoupledMagnonPolaronPencil &out_pencil,
+    std::string &error)
+{
+    error.clear();
+    out_pencil = CoupledMagnonPolaronPencil{};
+
+    if (mech_space.owned_parent_mesh == nullptr || mech_space.submesh == nullptr) {
+        error = "assemble_coupled_magnon_polaron_3d: uninitialized MechanicalSubMeshSpace";
+        return false;
+    }
+    if (m0_parent_soa == nullptr) {
+        error = "assemble_coupled_magnon_polaron_3d: certified equilibrium m0_parent_soa is null";
+        return false;
+    }
+    if (u0_mech_vdofs == nullptr) {
+        error = "assemble_coupled_magnon_polaron_3d: certified equilibrium u0_mech_vdofs is null";
+        return false;
+    }
+
+    const mfem::Mesh &parent_mesh = *mech_space.owned_parent_mesh;
+    const mfem::Mesh &submesh = *mech_space.submesh;
+    const uint32_t n_parent_nodes = static_cast<uint32_t>(parent_mesh.GetNV());
+    const uint32_t n_mech_nodes = static_cast<uint32_t>(submesh.GetNV());
+    const int n_mech_vdofs = 3 * static_cast<int>(n_mech_nodes);
+
+    // Map materials by element attribute marker
+    std::unordered_map<uint32_t, const ElasticRegionMaterial *> mat_by_marker;
+    double ms_ref = 0.0;
+    double rho_ref = 0.0;
+    for (const auto &mat : materials) {
+        mat_by_marker[mat.element_marker] = &mat;
+        if (mat.is_ferromagnet && mat.ms_a_m > 0.0 && ms_ref == 0.0) {
+            ms_ref = mat.ms_a_m;
+        }
+        if (mat.density_kg_m3 > 0.0 && rho_ref == 0.0) {
+            rho_ref = mat.density_kg_m3;
+        }
+    }
+    if (ms_ref <= 0.0) ms_ref = 140.0e3;
+    if (rho_ref <= 0.0) rho_ref = 5170.0;
+
+    // 1. Build tangent frames at all parent vertices
+    if (!build_tangent_frames(m0_parent_soa, n_parent_nodes, out_pencil.tangent_frames, error)) {
+        return false;
+    }
+
+    // 2. Periodic vertex identification (on parent mesh & consistently on mechanical submesh)
+    std::vector<int> parent_periodic_class;
+    const int n_parent_periodic =
+        build_periodic_vertex_map(parent_mesh, opts.periodic_axis_mask, parent_periodic_class);
+
+    // Identify FM vertices (vertices belonging to any FM element in submesh)
+    std::vector<uint8_t> parent_is_fm_node(n_parent_nodes, 0u);
+    std::vector<uint8_t> parent_elem_is_fm(static_cast<size_t>(parent_mesh.GetNE()), 0u);
+    for (int e = 0; e < submesh.GetNE(); ++e) {
+        const uint32_t marker = static_cast<uint32_t>(submesh.GetAttribute(e));
+        auto it = mat_by_marker.find(marker);
+        if (it != mat_by_marker.end() && it->second->is_ferromagnet) {
+            const uint32_t pe = mech_space.mech_elem_to_parent[static_cast<size_t>(e)];
+            if (pe < parent_elem_is_fm.size()) {
+                parent_elem_is_fm[pe] = 1u;
+            }
+            mfem::Array<int> ev;
+            submesh.GetElementVertices(e, ev);
+            for (int a = 0; a < ev.Size(); ++a) {
+                const uint32_t pv = mech_space.mech_vertex_to_parent[static_cast<size_t>(ev[a])];
+                if (pv < n_parent_nodes) {
+                    parent_is_fm_node[pv] = 1u;
+                }
+            }
+        }
+    }
+
+    // Assign compact reduced FM node indices (respecting periodic equivalence)
+    std::vector<int> periodic_class_to_fm_red(static_cast<size_t>(n_parent_periodic), -1);
+    out_pencil.full_fm_node_to_reduced.assign(n_parent_nodes, -1);
+    int n_fm_red = 0;
+    for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
+        if (!parent_is_fm_node[pv]) continue;
+        const int pcls = parent_periodic_class[pv];
+        int red = periodic_class_to_fm_red[static_cast<size_t>(pcls)];
+        if (red < 0) {
+            red = n_fm_red++;
+            periodic_class_to_fm_red[static_cast<size_t>(pcls)] = red;
+        }
+        out_pencil.full_fm_node_to_reduced[pv] = red;
+    }
+
+    // Assign compact free mechanical DOF indices (respecting periodic equivalence AND eliminating
+    // essential Dirichlet BCs + optional component freeze mask so ZERO spurious eigenvalues exist!)
+    std::vector<uint8_t> mech_vdof_essential(static_cast<size_t>(n_mech_vdofs), 0u);
+    for (int d : constraints.essential_dofs) {
+        if (d >= 0 && d < n_mech_vdofs) {
+            mech_vdof_essential[static_cast<size_t>(d)] = 1u;
+        }
+    }
+    if (opts.freeze_u_component_mask != 0u) {
+        for (uint32_t mv = 0; mv < n_mech_nodes; ++mv) {
+            for (int c = 0; c < 3; ++c) {
+                if ((opts.freeze_u_component_mask & (1u << static_cast<uint32_t>(c))) != 0u) {
+                    mech_vdof_essential[static_cast<size_t>(3u * mv + static_cast<uint32_t>(c))] = 1u;
+                }
+            }
+        }
+    }
+
+    // Propagate essential constraint across periodic equivalence classes
+    std::vector<std::array<uint8_t, 3>> pcls_u_essential(
+        static_cast<size_t>(n_parent_periodic), {0u, 0u, 0u});
+    for (uint32_t mv = 0; mv < n_mech_nodes; ++mv) {
+        const uint32_t pv = mech_space.mech_vertex_to_parent[mv];
+        const int pcls = parent_periodic_class[pv];
+        for (int c = 0; c < 3; ++c) {
+            if (mech_vdof_essential[static_cast<size_t>(3u * mv + static_cast<uint32_t>(c))]) {
+                pcls_u_essential[static_cast<size_t>(pcls)][static_cast<size_t>(c)] = 1u;
+            }
+        }
+    }
+
+    std::vector<std::array<int, 3>> pcls_to_u_free(
+        static_cast<size_t>(n_parent_periodic), {-1, -1, -1});
+    out_pencil.full_u_dof_to_free.assign(static_cast<size_t>(n_mech_vdofs), -1);
+    out_pencil.free_u_dof_to_full.clear();
+    int n_u_free = 0;
+    for (uint32_t mv = 0; mv < n_mech_nodes; ++mv) {
+        const uint32_t pv = mech_space.mech_vertex_to_parent[mv];
+        const int pcls = parent_periodic_class[pv];
+        for (int c = 0; c < 3; ++c) {
+            const int full_d = 3 * static_cast<int>(mv) + c;
+            if (pcls_u_essential[static_cast<size_t>(pcls)][static_cast<size_t>(c)]) {
+                continue;
+            }
+            int fd = pcls_to_u_free[static_cast<size_t>(pcls)][static_cast<size_t>(c)];
+            if (fd < 0) {
+                fd = n_u_free++;
+                pcls_to_u_free[static_cast<size_t>(pcls)][static_cast<size_t>(c)] = fd;
+                out_pencil.free_u_dof_to_full.push_back(full_d);
+            }
+            out_pencil.full_u_dof_to_free[static_cast<size_t>(full_d)] = fd;
+        }
+    }
+
+    // Assign compact magnetostatic potential phi DOFs (if demag enabled)
+    std::vector<int> parent_to_phi_free(n_parent_nodes, -1);
+    int n_phi_free = 0;
+    if (opts.include_demag) {
+        std::vector<uint8_t> pcls_phi_dirichlet(static_cast<size_t>(n_parent_periodic), 0u);
+        if (opts.airbox_dirichlet_outer) {
+            // Mark vertices on non-periodic exterior faces of parent mesh as Dirichlet phi = 0
+            std::array<double, 3> bmin{{1e300, 1e300, 1e300}};
+            std::array<double, 3> bmax{{-1e300, -1e300, -1e300}};
+            for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
+                const double *c = parent_mesh.GetVertex(static_cast<int>(pv));
+                for (int d = 0; d < 3; ++d) {
+                    bmin[static_cast<size_t>(d)] = std::min(bmin[static_cast<size_t>(d)], c[d]);
+                    bmax[static_cast<size_t>(d)] = std::max(bmax[static_cast<size_t>(d)], c[d]);
+                }
+            }
+            const double max_s = std::max({bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]});
+            const double tol = std::max(1.0e-10 * max_s, 1.0e-15);
+            for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
+                const double *c = parent_mesh.GetVertex(static_cast<int>(pv));
+                bool on_nonperiodic_outer = false;
+                for (int d = 0; d < 3; ++d) {
+                    if ((opts.periodic_axis_mask & (1u << static_cast<uint32_t>(d))) != 0u) {
+                        continue;
+                    }
+                    if (std::abs(c[d] - bmin[static_cast<size_t>(d)]) <= tol ||
+                        std::abs(c[d] - bmax[static_cast<size_t>(d)]) <= tol) {
+                        on_nonperiodic_outer = true;
+                        break;
+                    }
+                }
+                if (on_nonperiodic_outer) {
+                    pcls_phi_dirichlet[static_cast<size_t>(parent_periodic_class[pv])] = 1u;
+                }
+            }
+        }
+        std::vector<int> pcls_to_phi(static_cast<size_t>(n_parent_periodic), -1);
+        for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
+            const int pcls = parent_periodic_class[pv];
+            if (pcls_phi_dirichlet[static_cast<size_t>(pcls)]) continue;
+            int pd = pcls_to_phi[static_cast<size_t>(pcls)];
+            if (pd < 0) {
+                pd = n_phi_free++;
+                pcls_to_phi[static_cast<size_t>(pcls)] = pd;
+            }
+            parent_to_phi_free[pv] = pd;
+        }
+    }
+
+    const int n_q = 2 * n_fm_red;
+    out_pencil.n_q = n_q;
+    out_pencil.n_phi = n_phi_free;
+    out_pencil.n_u = n_u_free;
+    out_pencil.k_rad_per_m = opts.k_rad_per_m;
+    out_pencil.gamma0_m_a_s = opts.gamma0_m_a_s;
+    out_pencil.magnetic_a_qq_included_h_mel0 = opts.magnetic_a_qq_includes_h_mel0;
+    out_pencil.ms_ref_a_m = ms_ref;
+    out_pencil.rho_ref_kg_m3 = rho_ref;
+
+    ComplexCsrBuilder b_Aqq(n_q, n_q);
+    ComplexCsrBuilder b_Gqq(n_q, n_q);
+    ComplexCsrBuilder b_Dqq(n_q, n_q);
+    ComplexCsrBuilder b_MGqq(n_q, n_q);
+    ComplexCsrBuilder b_Aqu(n_q, n_u_free);
+    ComplexCsrBuilder b_Kuu(n_u_free, n_u_free);
+    ComplexCsrBuilder b_Duu(n_u_free, n_u_free);
+    ComplexCsrBuilder b_Muu(n_u_free, n_u_free);
+    ComplexCsrBuilder b_Pphi(n_phi_free, n_phi_free);
+    ComplexCsrBuilder b_Aphiq(n_phi_free, n_q);
+
+    bool any_damping = false;
+    double fm_volume = 0.0;
+
+    // 3. Assemble mechanical + magnetic + disjoint magnetoelastic + cross-coupling on Omega_mech
+    mfem::H1_FECollection p1_fec(1, 3);
+    mfem::FiniteElementSpace sub_scalar_fespace(const_cast<mfem::Mesh *>(&submesh), &p1_fec, 1);
+
+    const std::array<double, 3> &kvec = opts.k_rad_per_m;
+
+    for (int e = 0; e < submesh.GetNE(); ++e) {
+        const uint32_t marker = static_cast<uint32_t>(submesh.GetAttribute(e));
+        auto it_mat = mat_by_marker.find(marker);
+        if (it_mat == mat_by_marker.end()) {
+            error = "assemble_coupled_magnon_polaron_3d: missing ElasticRegionMaterial for marker " +
+                    std::to_string(marker);
+            return false;
+        }
+        const ElasticRegionMaterial &mat = *it_mat->second;
+
+        mfem::ElementTransformation *tr = sub_scalar_fespace.GetElementTransformation(e);
+        const mfem::FiniteElement *fe = sub_scalar_fespace.GetFE(e);
+        mfem::Array<int> edofs;
+        sub_scalar_fespace.GetElementDofs(e, edofs);
+        const int nd = edofs.Size();
+
+        const int q_order = std::max(2 * fe->GetOrder() + 2, 3);
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), q_order);
+
+        mfem::Vector shape(nd);
+        mfem::DenseMatrix dshape_ref(nd, 3);
+        mfem::DenseMatrix dshape_phys(nd, 3);
+
+        // Resolve element nodal indices (submesh vertex == scalar P1 dof)
+        std::vector<uint32_t> parent_verts(static_cast<size_t>(nd));
+        std::vector<int> q_red_nodes(static_cast<size_t>(nd), -1);
+        std::vector<std::array<int, 3>> u_free_idx(static_cast<size_t>(nd), {-1, -1, -1});
+        for (int a = 0; a < nd; ++a) {
+            const int mv = edofs[a];
+            const uint32_t pv = mech_space.mech_vertex_to_parent[static_cast<size_t>(mv)];
+            parent_verts[static_cast<size_t>(a)] = pv;
+            q_red_nodes[static_cast<size_t>(a)] = out_pencil.full_fm_node_to_reduced[pv];
+            for (int c = 0; c < 3; ++c) {
+                u_free_idx[static_cast<size_t>(a)][static_cast<size_t>(c)] =
+                    out_pencil.full_u_dof_to_free[static_cast<size_t>(3 * mv + c)];
+            }
+        }
+
+        // Compute static equilibrium u0 gradient, strain eps0_voigt, rotation theta0, and m0 at each qp
+        for (int q = 0; q < ir.GetNPoints(); ++q) {
+            const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+            tr->SetIntPoint(&ip);
+            const double w = ip.weight * tr->Weight();
+            if (w <= 0.0) continue;
+
+            fe->CalcShape(ip, shape);
+            fe->CalcDShape(ip, dshape_ref);
+            mfem::Mult(dshape_ref, tr->InverseJacobian(), dshape_phys);
+
+            if (mat.is_ferromagnet) {
+                fm_volume += w;
+            }
+
+            // Shifted gradients D_k phi_a = grad(phi_a) - i * k * phi_a
+            std::vector<std::array<Complex, 3>> dk_phi(static_cast<size_t>(nd));
+            for (int a = 0; a < nd; ++a) {
+                const double sa = shape(a);
+                for (int d = 0; d < 3; ++d) {
+                    dk_phi[static_cast<size_t>(a)][static_cast<size_t>(d)] =
+                        Complex(dshape_phys(a, d), -kvec[static_cast<size_t>(d)] * sa);
+                }
+            }
+
+            // Interpolate m0, grad(u0), Ms, Aex, alpha at quadrature point
+            Vec3 m0_qp{0.0, 0.0, 0.0};
+            Mat3 grad_u0{};
+            double ms_qp = mat.ms_a_m;
+            double aex_qp = opts.aex_uniform_j_m;
+            double alpha_qp = opts.include_damping ? opts.alpha_uniform : 0.0;
+            Vec3 h_demag0_qp{0.0, 0.0, 0.0};
+
+            if (!opts.nodal_ms.empty()) ms_qp = 0.0;
+            if (!opts.nodal_aex.empty()) aex_qp = 0.0;
+            if (opts.include_damping && !opts.nodal_alpha.empty()) alpha_qp = 0.0;
+
+            for (int a = 0; a < nd; ++a) {
+                const double sa = shape(a);
+                const int mv = edofs[a];
+                const uint32_t pv = parent_verts[static_cast<size_t>(a)];
+                const Vec3 &m_node = out_pencil.tangent_frames[pv].m0;
+                for (int c = 0; c < 3; ++c) {
+                    m0_qp[c] += sa * m_node[c];
+                    const double u0_c = u0_mech_vdofs[3 * mv + c];
+                    for (int d = 0; d < 3; ++d) {
+                        grad_u0[c][d] += dshape_phys(a, d) * u0_c;
+                    }
+                }
+                if (!opts.nodal_ms.empty() && pv < opts.nodal_ms.size()) {
+                    ms_qp += sa * opts.nodal_ms[pv];
+                }
+                if (!opts.nodal_aex.empty() && pv < opts.nodal_aex.size()) {
+                    aex_qp += sa * opts.nodal_aex[pv];
+                }
+                if (opts.include_damping && !opts.nodal_alpha.empty() && pv < opts.nodal_alpha.size()) {
+                    alpha_qp += sa * opts.nodal_alpha[pv];
+                }
+                if (opts.h_demag0_soa.size() == 3u * n_parent_nodes) {
+                    h_demag0_qp[0] += sa * opts.h_demag0_soa[pv];
+                    h_demag0_qp[1] += sa * opts.h_demag0_soa[n_parent_nodes + pv];
+                    h_demag0_qp[2] += sa * opts.h_demag0_soa[2u * n_parent_nodes + pv];
+                }
+            }
+            m0_qp = normalize3(m0_qp);
+
+            // Engineering Voigt static strain eps0_voigt & axial rotation theta0 = 0.5 * curl(u0)
+            const Vec6 eps0_voigt{
+                grad_u0[0][0],
+                grad_u0[1][1],
+                grad_u0[2][2],
+                grad_u0[1][2] + grad_u0[2][1],
+                grad_u0[0][2] + grad_u0[2][0],
+                grad_u0[0][1] + grad_u0[1][0],
+            };
+            const Vec3 theta0{
+                0.5 * (grad_u0[2][1] - grad_u0[1][2]),
+                0.5 * (grad_u0[0][2] - grad_u0[2][0]),
+                0.5 * (grad_u0[1][0] - grad_u0[0][1]),
+            };
+
+            // ----------------------------------------------------------------
+            // 3a. Mechanical blocks: M_uu, K_uu^el(k), K_uu^rot(m0, k), D_uu(k)
+            // ----------------------------------------------------------------
+            // Complex Voigt B_a(k) [6 x 3] for each node a
+            auto build_B = [&](int a) -> std::array<std::array<Complex, 3>, 6> {
+                const auto &g = dk_phi[static_cast<size_t>(a)];
+                constexpr Complex z{0.0, 0.0};
+                return {{
+                    {g[0], z, z},
+                    {z, g[1], z},
+                    {z, z, g[2]},
+                    {z, g[2], g[1]},
+                    {g[2], z, g[0]},
+                    {g[1], g[0], z},
+                }};
+            };
+
+            // Rotational stiffness K_rot_theta(m0) if lattice rotation active on FM element
+            MelcherRotationalPointEval rot_eval{};
+            bool has_krot = mat.is_ferromagnet && mat.include_lattice_rotation &&
+                            (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0 || mat.kc1_j_m3 != 0.0);
+            if (has_krot) {
+                rot_eval = evaluate_melcher_rotational_coupling(mat, m0_qp, theta0);
+            }
+
+            const bool elem_has_eta_m = opts.include_damping && (mat.eta_m_per_s > 0.0);
+            const bool elem_has_kv = opts.include_damping && mat.has_kelvin_voigt;
+            const bool elem_has_rayleigh = opts.include_damping && (mat.rayleigh_beta_s > 0.0);
+            if (elem_has_eta_m || elem_has_kv || elem_has_rayleigh) {
+                any_damping = true;
+            }
+
+            for (int a = 0; a < nd; ++a) {
+                const auto Ba = build_B(a);
+                // Precompute C * Ba [6 x 3]
+                std::array<std::array<Complex, 3>, 6> C_Ba{};
+                for (int p = 0; p < 6; ++p) {
+                    for (int c = 0; c < 3; ++c) {
+                        Complex s{0.0, 0.0};
+                        for (int r = 0; r < 6; ++r) {
+                            s += mat.c_lab[p][r] * Ba[r][c];
+                        }
+                        C_Ba[p][c] = s;
+                    }
+                }
+                std::array<std::array<Complex, 3>, 6> Eta_Ba{};
+                if (elem_has_kv) {
+                    for (int p = 0; p < 6; ++p) {
+                        for (int c = 0; c < 3; ++c) {
+                            Complex s{0.0, 0.0};
+                            for (int r = 0; r < 6; ++r) {
+                                s += mat.eta_lab[p][r] * Ba[r][c];
+                            }
+                            Eta_Ba[p][c] = s;
+                        }
+                    }
+                }
+
+                // Rotational curl matrix R_a(k) [3 x 3]
+                std::array<std::array<Complex, 3>, 3> Ra{};
+                std::array<std::array<Complex, 3>, 3> Krot_Ra{};
+                if (has_krot) {
+                    const auto &g = dk_phi[static_cast<size_t>(a)];
+                    constexpr Complex z{0.0, 0.0};
+                    Ra = {{
+                        {z, -0.5 * g[2], +0.5 * g[1]},
+                        {+0.5 * g[2], z, -0.5 * g[0]},
+                        {-0.5 * g[1], +0.5 * g[0], z},
+                    }};
+                    for (int p = 0; p < 3; ++p) {
+                        for (int c = 0; c < 3; ++c) {
+                            Complex s{0.0, 0.0};
+                            for (int r = 0; r < 3; ++r) {
+                                s += rot_eval.k_rot_theta[p][r] * Ra[r][c];
+                            }
+                            Krot_Ra[p][c] = s;
+                        }
+                    }
+                }
+
+                for (int b = 0; b < nd; ++b) {
+                    const auto Bb = build_B(b);
+                    std::array<std::array<Complex, 3>, 3> Rb{};
+                    if (has_krot) {
+                        const auto &g = dk_phi[static_cast<size_t>(b)];
+                        constexpr Complex z{0.0, 0.0};
+                        Rb = {{
+                            {z, -0.5 * g[2], +0.5 * g[1]},
+                            {+0.5 * g[2], z, -0.5 * g[0]},
+                            {-0.5 * g[1], +0.5 * g[0], z},
+                        }};
+                    }
+
+                    const double m_ab = w * mat.density_kg_m3 * shape(a) * shape(b);
+                    for (int ca = 0; ca < 3; ++ca) {
+                        const int row_u = u_free_idx[static_cast<size_t>(a)][static_cast<size_t>(ca)];
+                        if (row_u < 0) continue;
+                        for (int cb = 0; cb < 3; ++cb) {
+                            const int col_u = u_free_idx[static_cast<size_t>(b)][static_cast<size_t>(cb)];
+                            if (col_u < 0) continue;
+
+                            // Consistent mass M_uu
+                            if (ca == cb) {
+                                b_Muu.add(row_u, col_u, {m_ab, 0.0});
+                                if (elem_has_eta_m) {
+                                    b_Duu.add(row_u, col_u, {mat.eta_m_per_s * m_ab, 0.0});
+                                }
+                            }
+
+                            // Elastic stiffness K_uu^el(k) = int B_a(k)^H C B_b(k) dV
+                            // (C is real symmetric => (C * B_a)^H * B_b == B_a^H * C * B_b)
+                            Complex k_el{0.0, 0.0};
+                            for (int p = 0; p < 6; ++p) {
+                                k_el += std::conj(C_Ba[p][ca]) * Bb[p][cb];
+                            }
+                            k_el *= w;
+                            Complex k_tot = k_el;
+
+                            // Melcher rotational stiffness K_uu^rot(m0, k)
+                            if (has_krot) {
+                                Complex k_rot{0.0, 0.0};
+                                for (int p = 0; p < 3; ++p) {
+                                    k_rot += std::conj(Krot_Ra[p][ca]) * Rb[p][cb];
+                                }
+                                k_tot += w * k_rot;
+                            }
+                            b_Kuu.add(row_u, col_u, k_tot);
+
+                            // Damping: Kelvin-Voigt + Rayleigh beta * K_el
+                            if (elem_has_kv) {
+                                Complex d_kv{0.0, 0.0};
+                                for (int p = 0; p < 6; ++p) {
+                                    d_kv += std::conj(Eta_Ba[p][ca]) * Bb[p][cb];
+                                }
+                                b_Duu.add(row_u, col_u, w * d_kv);
+                            }
+                            if (elem_has_rayleigh) {
+                                b_Duu.add(row_u, col_u, mat.rayleigh_beta_s * k_el);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ----------------------------------------------------------------
+            // 3b. Magnetic & Disjoint Magnetoelastic blocks on FM elements ONLY
+            // ----------------------------------------------------------------
+            if (!mat.is_ferromagnet || ms_qp <= 0.0) {
+                continue;
+            }
+
+            if (alpha_qp > 0.0) {
+                any_damping = true;
+            }
+
+            // Static equilibrium field H_eff0 = H_ext + H_demag0 + H_ani0 + H_mel0(m0, u0)
+            Vec3 neg_de_ani_dm{0.0, 0.0, 0.0};
+            Mat3 hess_ani{};
+            evaluate_magnetic_anisotropy_field_and_hessian(mat, m0_qp, neg_de_ani_dm, hess_ani);
+
+            Vec3 neg_de_mel_dm{0.0, 0.0, 0.0};
+            if (mat.mel_kind != MagnetostrictionKind::None) {
+                double e_tmp = 0.0;
+                evaluate_symmetric_mel_energy_and_neg_dm(mat, m0_qp, eps0_voigt, e_tmp, neg_de_mel_dm);
+            }
+            if (has_krot) {
+                neg_de_mel_dm[0] += rot_eval.neg_de_rot_dm[0];
+                neg_de_mel_dm[1] += rot_eval.neg_de_rot_dm[1];
+                neg_de_mel_dm[2] += rot_eval.neg_de_rot_dm[2];
+            }
+
+            const double mu0_ms = kMu0 * ms_qp;
+            // Purely magnetic longitudinal stiffness mu0 * Ms * (m0 . H_mag0)
+            const double mu0_ms_hpar_mag =
+                mu0_ms * (dot3(m0_qp, opts.h_ext_a_m) + dot3(m0_qp, h_demag0_qp)) +
+                dot3(m0_qp, neg_de_ani_dm);
+            // Magnetoelastic longitudinal stiffness mu0 * Ms * (m0 . H_mel0)
+            const double mu0_ms_hpar_mel = dot3(m0_qp, neg_de_mel_dm);
+
+            // Disjoint second-derivative Hessian d^2(e_mel)/dm^2
+            const Mat3 hess_mel = evaluate_d2_e_mel_dm2(mat, m0_qp, eps0_voigt, theta0);
+
+            // Total local 3x3 tangent stiffness tensor:
+            //   - When magnetic_a_qq_includes_h_mel0 == true:
+            //     A_qq^{mag} receives full H_parallel = H_par_mag + H_par_mel,
+            //     and K_qq^{mel} adds ONLY hess_mel (anti-double-counting!).
+            //   - When magnetic_a_qq_includes_h_mel0 == false:
+            //     A_qq^{mag} receives H_par_mag only, and K_qq^{mel,0} adds H_par_mel * I + hess_mel!
+            // Both paths produce the EXACT same physical sum without ever double-counting H_par_mel!
+            const double mu0_ms_hpar_for_mag =
+                opts.magnetic_a_qq_includes_h_mel0 ? (mu0_ms_hpar_mag + mu0_ms_hpar_mel) : mu0_ms_hpar_mag;
+            const double mu0_ms_hpar_for_mel =
+                opts.magnetic_a_qq_includes_h_mel0 ? 0.0 : mu0_ms_hpar_mel;
+
+            Mat3 local_stiff_3x3{};
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    const double diag_par = (r == c) ? (mu0_ms_hpar_for_mag + mu0_ms_hpar_for_mel) : 0.0;
+                    local_stiff_3x3[r][c] = diag_par + hess_ani[r][c] + hess_mel[r][c];
+                }
+            }
+
+            // Cross-coupling tensor B^tot_{r, beta, gamma} = d(Sigma_mag_{beta,gamma}) / dm_r
+            const std::array<Mat3, 3> d_sigma_dm = evaluate_d_sigma_mag_dm(mat, m0_qp, theta0);
+            const double gyro_pref = mu0_ms / opts.gamma0_m_a_s;
+
+            for (int i = 0; i < nd; ++i) {
+                const int qi_node = q_red_nodes[static_cast<size_t>(i)];
+                if (qi_node < 0) continue;
+                const uint32_t pvi = parent_verts[static_cast<size_t>(i)];
+                const NodalTangentFrame &fi = out_pencil.tangent_frames[pvi];
+                const Vec3 e_i[2] = {fi.e1, fi.e2};
+                const double si = shape(i);
+
+                for (int j = 0; j < nd; ++j) {
+                    const int qj_node = q_red_nodes[static_cast<size_t>(j)];
+                    if (qj_node < 0) continue;
+                    const uint32_t pvj = parent_verts[static_cast<size_t>(j)];
+                    const NodalTangentFrame &fj = out_pencil.tangent_frames[pvj];
+                    const Vec3 e_j[2] = {fj.e1, fj.e2};
+                    const double sj = shape(j);
+
+                    // Shifted exchange inner product: (D_k N_i)^* . (D_k N_j)
+                    Complex grad_dot{0.0, 0.0};
+                    for (int d = 0; d < 3; ++d) {
+                        grad_dot += std::conj(dk_phi[static_cast<size_t>(i)][static_cast<size_t>(d)]) *
+                                    dk_phi[static_cast<size_t>(j)][static_cast<size_t>(d)];
+                    }
+                    const double mass_ij = w * si * sj;
+
+                    for (int a = 0; a < 2; ++a) {
+                        const int row_q = 2 * qi_node + a;
+                        const Vec3 he_a = mat3_vec(local_stiff_3x3, e_i[a]);
+                        for (int b = 0; b < 2; ++b) {
+                            const int col_q = 2 * qj_node + b;
+                            const double e_dot = dot3(e_i[a], e_j[b]);
+
+                            // A_qq = exchange + local curvature & anisotropy & disjoint mel Hessian
+                            Complex a_val = (2.0 * aex_qp * w * e_dot) * grad_dot +
+                                            Complex(mass_ij * dot3(he_a, e_j[b]), 0.0);
+                            b_Aqq.add(row_q, col_q, a_val);
+
+                            // Gyrotropic matrix G_qq: int (mu0 Ms / gamma0) N_i N_j e_{a,i} . (m0 x e_{b,j}) dV
+                            const double g_proj = dot3(e_i[a], cross3(m0_qp, e_j[b]));
+                            b_Gqq.add(row_q, col_q, {gyro_pref * mass_ij * g_proj, 0.0});
+
+                            // Metric mass M_G_qq & Gilbert damping D_qq
+                            const double mg_val = gyro_pref * mass_ij * e_dot;
+                            b_MGqq.add(row_q, col_q, {mg_val, 0.0});
+                            if (alpha_qp > 0.0) {
+                                b_Dqq.add(row_q, col_q, {alpha_qp * mg_val, 0.0});
+                            }
+                        }
+                    }
+                }
+
+                // ------------------------------------------------------------
+                // 3c. Cross-coupling A_qu(k): conjugation STRICTLY on N_i*(x)
+                //     (never on D_k phi_j)!
+                // ------------------------------------------------------------
+                for (int j = 0; j < nd; ++j) {
+                    const auto &gk_j = dk_phi[static_cast<size_t>(j)];
+                    for (int a = 0; a < 2; ++a) {
+                        const int row_q = 2 * qi_node + a;
+                        for (int beta = 0; beta < 3; ++beta) {
+                            const int col_u = u_free_idx[static_cast<size_t>(j)][static_cast<size_t>(beta)];
+                            if (col_u < 0) continue;
+                            Complex sum{0.0, 0.0};
+                            for (int r = 0; r < 3; ++r) {
+                                const double ear = e_i[a][static_cast<size_t>(r)];
+                                if (ear == 0.0) continue;
+                                Complex inner{0.0, 0.0};
+                                for (int gamma = 0; gamma < 3; ++gamma) {
+                                    inner += d_sigma_dm[static_cast<size_t>(r)][beta][gamma] *
+                                             gk_j[static_cast<size_t>(gamma)];
+                                }
+                                sum += ear * inner;
+                            }
+                            b_Aqu.add(row_q, col_u, (w * si) * sum);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Assemble dynamic magnetostatics P_phi(k) & A_phiq(k) on Omega_universe (if demag enabled)
+    if (opts.include_demag && n_phi_free > 0) {
+        mfem::FiniteElementSpace parent_scalar_fespace(
+            const_cast<mfem::Mesh *>(&parent_mesh), &p1_fec, 1);
+
+        for (int pe = 0; pe < parent_mesh.GetNE(); ++pe) {
+            mfem::ElementTransformation *tr = parent_scalar_fespace.GetElementTransformation(pe);
+            const mfem::FiniteElement *fe = parent_scalar_fespace.GetFE(pe);
+            mfem::Array<int> edofs;
+            parent_scalar_fespace.GetElementDofs(pe, edofs);
+            const int nd = edofs.Size();
+            const bool is_fm = (pe < static_cast<int>(parent_elem_is_fm.size())) &&
+                               (parent_elem_is_fm[static_cast<size_t>(pe)] != 0u);
+
+            const ElasticRegionMaterial *fm_mat = nullptr;
+            if (is_fm) {
+                const uint32_t marker = static_cast<uint32_t>(parent_mesh.GetAttribute(pe));
+                auto it = mat_by_marker.find(marker);
+                if (it != mat_by_marker.end()) {
+                    fm_mat = it->second;
+                }
+            }
+
+            const int q_order = std::max(2 * fe->GetOrder() + 1, 2);
+            const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), q_order);
+            mfem::Vector shape(nd);
+            mfem::DenseMatrix dshape_ref(nd, 3);
+            mfem::DenseMatrix dshape_phys(nd, 3);
+
+            for (int q = 0; q < ir.GetNPoints(); ++q) {
+                const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+                tr->SetIntPoint(&ip);
+                const double w = ip.weight * tr->Weight();
+                if (w <= 0.0) continue;
+
+                fe->CalcShape(ip, shape);
+                fe->CalcDShape(ip, dshape_ref);
+                mfem::Mult(dshape_ref, tr->InverseJacobian(), dshape_phys);
+
+                std::vector<std::array<Complex, 3>> dk_w(static_cast<size_t>(nd));
+                for (int a = 0; a < nd; ++a) {
+                    const double sa = shape(a);
+                    for (int d = 0; d < 3; ++d) {
+                        dk_w[static_cast<size_t>(a)][static_cast<size_t>(d)] =
+                            Complex(dshape_phys(a, d), -kvec[static_cast<size_t>(d)] * sa);
+                    }
+                }
+
+                // P(k)_{ij} = int (D_k w_i)^* . (D_k w_j) dV
+                for (int i = 0; i < nd; ++i) {
+                    const int pi = parent_to_phi_free[static_cast<size_t>(edofs[i])];
+                    if (pi < 0) continue;
+                    for (int j = 0; j < nd; ++j) {
+                        const int pj = parent_to_phi_free[static_cast<size_t>(edofs[j])];
+                        if (pj < 0) continue;
+                        Complex dot{0.0, 0.0};
+                        for (int d = 0; d < 3; ++d) {
+                            dot += std::conj(dk_w[static_cast<size_t>(i)][static_cast<size_t>(d)]) *
+                                   dk_w[static_cast<size_t>(j)][static_cast<size_t>(d)];
+                        }
+                        b_Pphi.add(pi, pj, w * dot);
+                    }
+
+                    // A_phiq(k)_{i,(j,b)} = -int_{FM} (D_k w_i)^* . (Ms N_j e_{b,j}) dV
+                    if (is_fm) {
+                        double ms_qp = (fm_mat != nullptr) ? fm_mat->ms_a_m : ms_ref;
+                        if (!opts.nodal_ms.empty()) {
+                            ms_qp = 0.0;
+                            for (int a = 0; a < nd; ++a) {
+                                const uint32_t pv = static_cast<uint32_t>(edofs[a]);
+                                if (pv < opts.nodal_ms.size()) ms_qp += shape(a) * opts.nodal_ms[pv];
+                            }
+                        }
+                        for (int j = 0; j < nd; ++j) {
+                            const uint32_t pvj = static_cast<uint32_t>(edofs[j]);
+                            const int qj = out_pencil.full_fm_node_to_reduced[pvj];
+                            if (qj < 0) continue;
+                            const NodalTangentFrame &fj = out_pencil.tangent_frames[pvj];
+                            const Vec3 e_j[2] = {fj.e1, fj.e2};
+                            const double sj = shape(j);
+                            for (int b = 0; b < 2; ++b) {
+                                Complex dot{0.0, 0.0};
+                                for (int d = 0; d < 3; ++d) {
+                                    dot += std::conj(dk_w[static_cast<size_t>(i)][static_cast<size_t>(d)]) *
+                                           e_j[b][static_cast<size_t>(d)];
+                                }
+                                b_Aphiq.add(pi, 2 * qj + b, (-w * ms_qp * sj) * dot);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Optional Robin DtN boundary term on non-periodic outer faces: int_Gamma beta w_i^* w_j dS
+        if (opts.airbox_robin_beta > 0.0 && !opts.airbox_dirichlet_outer) {
+            std::array<double, 3> bmin{{1e300, 1e300, 1e300}};
+            std::array<double, 3> bmax{{-1e300, -1e300, -1e300}};
+            for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
+                const double *c = parent_mesh.GetVertex(static_cast<int>(pv));
+                for (int d = 0; d < 3; ++d) {
+                    bmin[static_cast<size_t>(d)] = std::min(bmin[static_cast<size_t>(d)], c[d]);
+                    bmax[static_cast<size_t>(d)] = std::max(bmax[static_cast<size_t>(d)], c[d]);
+                }
+            }
+            const double max_s = std::max({bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]});
+            const double tol = std::max(1.0e-10 * max_s, 1.0e-15);
+
+            for (int be = 0; be < parent_mesh.GetNBE(); ++be) {
+                mfem::Array<int> bverts;
+                parent_mesh.GetBdrElementVertices(be, bverts);
+                // Check if all vertices lie on a non-periodic outer bounding plane
+                bool on_nonperiodic_cap = false;
+                for (int d = 0; d < 3; ++d) {
+                    if ((opts.periodic_axis_mask & (1u << static_cast<uint32_t>(d))) != 0u) continue;
+                    bool all_min = true, all_max = true;
+                    for (int a = 0; a < bverts.Size(); ++a) {
+                        const double *c = parent_mesh.GetVertex(bverts[a]);
+                        if (std::abs(c[d] - bmin[static_cast<size_t>(d)]) > tol) all_min = false;
+                        if (std::abs(c[d] - bmax[static_cast<size_t>(d)]) > tol) all_max = false;
+                    }
+                    if (all_min || all_max) {
+                        on_nonperiodic_cap = true;
+                        break;
+                    }
+                }
+                if (!on_nonperiodic_cap) continue;
+
+                mfem::ElementTransformation *btr = parent_scalar_fespace.GetBdrElementTransformation(be);
+                const mfem::FiniteElement *bfe = parent_scalar_fespace.GetBE(be);
+                mfem::Array<int> bdofs;
+                parent_scalar_fespace.GetBdrElementDofs(be, bdofs);
+                const int bnd = bdofs.Size();
+                const mfem::IntegrationRule &bir = mfem::IntRules.Get(bfe->GetGeomType(), 2 * bfe->GetOrder() + 1);
+                mfem::Vector bshape(bnd);
+                for (int q = 0; q < bir.GetNPoints(); ++q) {
+                    const mfem::IntegrationPoint &ip = bir.IntPoint(q);
+                    btr->SetIntPoint(&ip);
+                    const double ws = ip.weight * btr->Weight() * opts.airbox_robin_beta;
+                    bfe->CalcShape(ip, bshape);
+                    for (int i = 0; i < bnd; ++i) {
+                        const int pi = parent_to_phi_free[static_cast<size_t>(bdofs[i])];
+                        if (pi < 0) continue;
+                        for (int j = 0; j < bnd; ++j) {
+                            const int pj = parent_to_phi_free[static_cast<size_t>(bdofs[j])];
+                            if (pj < 0) continue;
+                            b_Pphi.add(pi, pj, {ws * bshape(i) * bshape(j), 0.0});
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Finalize all unscaled blocks and enforce exact adjoints A_uq = A_qu^H, A_qphi = -mu0 * A_phiq^H
+    out_pencil.fm_volume_m3 = fm_volume;
+    out_pencil.lossless = !any_damping;
+
+    out_pencil.A_qq = b_Aqq.finalize(true);
+    out_pencil.G_qq = b_Gqq.finalize(false);
+    out_pencil.D_qq = b_Dqq.finalize(false);
+    out_pencil.M_G_qq = b_MGqq.finalize(true);
+    out_pencil.A_qu = b_Aqu.finalize(false);
+    out_pencil.A_uq = out_pencil.A_qu.adjoint();
+    out_pencil.K_uu = b_Kuu.finalize(true);
+    out_pencil.D_uu = b_Duu.finalize(false);
+    out_pencil.M_uu = b_Muu.finalize(true);
+    if (n_phi_free > 0) {
+        out_pencil.P_phi = b_Pphi.finalize(true);
+        out_pencil.A_phiq = b_Aphiq.finalize(false);
+        out_pencil.A_qphi = scale_csr(out_pencil.A_phiq.adjoint(), {-kMu0, 0.0});
+    }
+
+    // 6. Mandatory congruent scaling (S_L^T, S, E_scale)
+    out_pencil.build_congruent_scaling(opts.target_omega_rad_s);
+    return true;
+}
+
+bool assemble_coupled_driven_rhs_3d(
+    const FemMeshRuntimeState &parent_mesh_state,
+    const MechanicalSubMeshSpace &mech_space,
+    const std::vector<ElasticRegionMaterial> &materials,
+    const CoupledMagnonPolaronPencil &pencil,
+    const std::array<Complex, 3> &h_rf_a_m,
+    const std::vector<fullmag_fem_acoustic_drive_desc_v1> &acoustic_drives,
+    std::vector<Complex> &out_f_q,
+    std::vector<Complex> &out_f_u,
+    std::string &error)
+{
+    error.clear();
+    (void)parent_mesh_state;
+    out_f_q.assign(static_cast<size_t>(pencil.n_q), {0.0, 0.0});
+    out_f_u.assign(static_cast<size_t>(pencil.n_u), {0.0, 0.0});
+
+    if (mech_space.submesh == nullptr) {
+        error = "assemble_coupled_driven_rhs_3d: uninitialized submesh";
+        return false;
+    }
+    const mfem::Mesh &submesh = *mech_space.submesh;
+    std::unordered_map<uint32_t, const ElasticRegionMaterial *> mat_by_marker;
+    for (const auto &mat : materials) {
+        mat_by_marker[mat.element_marker] = &mat;
+    }
+
+    mfem::H1_FECollection p1_fec(1, 3);
+    mfem::FiniteElementSpace sub_scalar_fespace(const_cast<mfem::Mesh *>(&submesh), &p1_fec, 1);
+
+    // 1. Magnetic RF drive: (f_q^drive)_{i,a} = int_{Omega_FM} mu0 * Ms * N_i * (e_{a,i} . h_rf) dV [J]
+    const bool has_h_rf =
+        (std::norm(h_rf_a_m[0]) + std::norm(h_rf_a_m[1]) + std::norm(h_rf_a_m[2])) > 0.0;
+    if (has_h_rf && pencil.n_q > 0) {
+        for (int e = 0; e < submesh.GetNE(); ++e) {
+            const uint32_t marker = static_cast<uint32_t>(submesh.GetAttribute(e));
+            auto it = mat_by_marker.find(marker);
+            if (it == mat_by_marker.end() || !it->second->is_ferromagnet || it->second->ms_a_m <= 0.0) {
+                continue;
+            }
+            const double mu0_ms = kMu0 * it->second->ms_a_m;
+            mfem::ElementTransformation *tr = sub_scalar_fespace.GetElementTransformation(e);
+            const mfem::FiniteElement *fe = sub_scalar_fespace.GetFE(e);
+            mfem::Array<int> edofs;
+            sub_scalar_fespace.GetElementDofs(e, edofs);
+            const int nd = edofs.Size();
+            const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder() + 1);
+            mfem::Vector shape(nd);
+
+            for (int q = 0; q < ir.GetNPoints(); ++q) {
+                const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+                tr->SetIntPoint(&ip);
+                const double w = ip.weight * tr->Weight();
+                fe->CalcShape(ip, shape);
+                for (int i = 0; i < nd; ++i) {
+                    const uint32_t pv = mech_space.mech_vertex_to_parent[static_cast<size_t>(edofs[i])];
+                    const int q_red = pencil.full_fm_node_to_reduced[pv];
+                    if (q_red < 0) continue;
+                    const NodalTangentFrame &fr = pencil.tangent_frames[pv];
+                    const Vec3 ea[2] = {fr.e1, fr.e2};
+                    for (int a = 0; a < 2; ++a) {
+                        Complex dot{0.0, 0.0};
+                        for (int c = 0; c < 3; ++c) {
+                            dot += ea[a][c] * h_rf_a_m[static_cast<size_t>(c)];
+                        }
+                        out_f_q[static_cast<size_t>(2 * q_red + a)] += (w * mu0_ms * shape(i)) * dot;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Mechanical harmonic acoustic drives:
+    //    drive_kind == 3 (HarmonicSurfaceTraction):
+    //      geometry_params[0..2] = Re(t_rf) [Pa], geometry_params[3..5] = Im(t_rf) [Pa]
+    //    drive_kind == 1 (IdtSurface):
+    //      geometry_params[0..2] = traction amplitude [Pa], geometry_params[3..5] = k_idt [rad/m]
+    if (!acoustic_drives.empty() && pencil.n_u > 0) {
+        for (const auto &drv : acoustic_drives) {
+            if (drv.drive_kind != 3u && drv.drive_kind != 1u) {
+                continue;
+            }
+            const uint32_t face_mask = drv.target_marker & 0x7fu;
+            const uint32_t region_marker = (drv.target_marker >> 16u) & 0xffffu;
+            const std::vector<int> matched_facets =
+                mech_space.match_boundary_facets(face_mask, region_marker);
+
+            for (int fidx : matched_facets) {
+                if (fidx < 0 || fidx >= static_cast<int>(mech_space.boundary_facets.size())) continue;
+                const int bdr_elem = mech_space.boundary_facets[static_cast<size_t>(fidx)].submesh_bdr_elem;
+                if (bdr_elem < 0 || bdr_elem >= submesh.GetNBE()) continue;
+
+                mfem::ElementTransformation *btr = sub_scalar_fespace.GetBdrElementTransformation(bdr_elem);
+                const mfem::FiniteElement *bfe = sub_scalar_fespace.GetBE(bdr_elem);
+                mfem::Array<int> bdofs;
+                sub_scalar_fespace.GetBdrElementDofs(bdr_elem, bdofs);
+                const int bnd = bdofs.Size();
+                const mfem::IntegrationRule &bir =
+                    mfem::IntRules.Get(bfe->GetGeomType(), 2 * bfe->GetOrder() + 2);
+                mfem::Vector bshape(bnd);
+                mfem::Vector xphys(3);
+
+                for (int q = 0; q < bir.GetNPoints(); ++q) {
+                    const mfem::IntegrationPoint &ip = bir.IntPoint(q);
+                    btr->SetIntPoint(&ip);
+                    const double ws = ip.weight * btr->Weight();
+                    bfe->CalcShape(ip, bshape);
+
+                    std::array<Complex, 3> t_rf{};
+                    if (drv.drive_kind == 3u) {
+                        for (int c = 0; c < 3; ++c) {
+                            t_rf[static_cast<size_t>(c)] = Complex(
+                                drv.geometry_params[c],
+                                drv.geometry_params[3 + c]);
+                        }
+                    } else {
+                        // IDT surface traction with spatial modulation exp(-i k_idt . x)
+                        btr->Transform(ip, xphys);
+                        const double phase = -(drv.geometry_params[3] * xphys(0) +
+                                               drv.geometry_params[4] * xphys(1) +
+                                               drv.geometry_params[5] * xphys(2));
+                        const Complex mod(std::cos(phase), std::sin(phase));
+                        for (int c = 0; c < 3; ++c) {
+                            t_rf[static_cast<size_t>(c)] = drv.geometry_params[c] * mod;
+                        }
+                    }
+
+                    for (int i = 0; i < bnd; ++i) {
+                        const int mv = bdofs[i];
+                        for (int c = 0; c < 3; ++c) {
+                            const int free_u =
+                                pencil.full_u_dof_to_free[static_cast<size_t>(3 * mv + c)];
+                            if (free_u < 0) continue;
+                            out_f_u[static_cast<size_t>(free_u)] +=
+                                (ws * bshape(i)) * t_rf[static_cast<size_t>(c)];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// 2.5D Cross-Section Waveguide Assembler along Canonical z (04 §3.4.4)
+// ============================================================================
+
+bool assemble_waveguide_2p5d_template(
+    mfem::Mesh &cross_section_mesh_2d,
+    const std::vector<ElasticRegionMaterial> &materials,
+    const std::vector<int> &essential_u_dofs,
+    const double *m0_2d_soa,
+    const double *u0_2d_vdofs,
+    double gamma0_m_a_s,
+    double alpha_uniform,
+    double aex_uniform_j_m,
+    const std::array<double, 3> &h_ext_a_m,
+    bool periodic_x,
+    bool periodic_y,
+    Waveguide2p5DTemplate &out_template,
+    std::string &error)
+{
+    error.clear();
+    out_template = Waveguide2p5DTemplate{};
+
+    if (cross_section_mesh_2d.Dimension() != 2) {
+        error = "assemble_waveguide_2p5d_template: requires 2D cross-section mesh in xy-plane";
+        return false;
+    }
+    if (m0_2d_soa == nullptr || u0_2d_vdofs == nullptr) {
+        error = "assemble_waveguide_2p5d_template: m0_2d_soa and u0_2d_vdofs must be non-null";
+        return false;
+    }
+
+    const int n_verts = cross_section_mesh_2d.GetNV();
+    const int n_vdofs = 3 * n_verts;
+
+    std::unordered_map<uint32_t, const ElasticRegionMaterial *> mat_by_marker;
+    double ms_ref = 0.0, rho_ref = 0.0;
+    for (const auto &mat : materials) {
+        mat_by_marker[mat.element_marker] = &mat;
+        if (mat.is_ferromagnet && mat.ms_a_m > 0.0 && ms_ref == 0.0) ms_ref = mat.ms_a_m;
+        if (mat.density_kg_m3 > 0.0 && rho_ref == 0.0) rho_ref = mat.density_kg_m3;
+    }
+    if (ms_ref <= 0.0) ms_ref = 140.0e3;
+    if (rho_ref <= 0.0) rho_ref = 5170.0;
+
+    if (!build_tangent_frames(m0_2d_soa, static_cast<uint32_t>(n_verts), out_template.tangent_frames, error)) {
+        return false;
+    }
+
+    uint32_t pmask = (periodic_x ? 1u : 0u) | (periodic_y ? 2u : 0u);
+    std::vector<int> v_to_pcls;
+    const int n_pcls = build_periodic_vertex_map(cross_section_mesh_2d, pmask, v_to_pcls);
+
+    // Identify FM vertices
+    std::vector<uint8_t> is_fm_v(static_cast<size_t>(n_verts), 0u);
+    for (int e = 0; e < cross_section_mesh_2d.GetNE(); ++e) {
+        auto it = mat_by_marker.find(static_cast<uint32_t>(cross_section_mesh_2d.GetAttribute(e)));
+        if (it != mat_by_marker.end() && it->second->is_ferromagnet) {
+            mfem::Array<int> ev;
+            cross_section_mesh_2d.GetElementVertices(e, ev);
+            for (int a = 0; a < ev.Size(); ++a) {
+                is_fm_v[static_cast<size_t>(ev[a])] = 1u;
+            }
+        }
+    }
+
+    std::vector<int> pcls_to_fm(static_cast<size_t>(n_pcls), -1);
+    std::vector<int> v_to_fm_red(static_cast<size_t>(n_verts), -1);
+    int n_fm_red = 0;
+    for (int v = 0; v < n_verts; ++v) {
+        if (!is_fm_v[static_cast<size_t>(v)]) continue;
+        const int pc = v_to_pcls[static_cast<size_t>(v)];
+        if (pcls_to_fm[static_cast<size_t>(pc)] < 0) {
+            pcls_to_fm[static_cast<size_t>(pc)] = n_fm_red++;
+        }
+        v_to_fm_red[static_cast<size_t>(v)] = pcls_to_fm[static_cast<size_t>(pc)];
+    }
+
+    std::vector<std::array<uint8_t, 3>> pcls_ess(static_cast<size_t>(n_pcls), {0u, 0u, 0u});
+    for (int d : essential_u_dofs) {
+        if (d >= 0 && d < n_vdofs) {
+            const int v = d / 3;
+            const int c = d % 3;
+            pcls_ess[static_cast<size_t>(v_to_pcls[static_cast<size_t>(v)])][static_cast<size_t>(c)] = 1u;
+        }
+    }
+    std::vector<std::array<int, 3>> pcls_to_u(static_cast<size_t>(n_pcls), {-1, -1, -1});
+    out_template.full_u_dof_to_free.assign(static_cast<size_t>(n_vdofs), -1);
+    out_template.free_u_dof_to_full.clear();
+    int n_u_free = 0;
+    for (int v = 0; v < n_verts; ++v) {
+        const int pc = v_to_pcls[static_cast<size_t>(v)];
+        for (int c = 0; c < 3; ++c) {
+            if (pcls_ess[static_cast<size_t>(pc)][static_cast<size_t>(c)]) continue;
+            int fd = pcls_to_u[static_cast<size_t>(pc)][static_cast<size_t>(c)];
+            if (fd < 0) {
+                fd = n_u_free++;
+                pcls_to_u[static_cast<size_t>(pc)][static_cast<size_t>(c)] = fd;
+                out_template.free_u_dof_to_full.push_back(3 * v + c);
+            }
+            out_template.full_u_dof_to_free[static_cast<size_t>(3 * v + c)] = fd;
+        }
+    }
+
+    const int n_q = 2 * n_fm_red;
+    out_template.n_q = n_q;
+    out_template.n_u = n_u_free;
+    out_template.gamma0_m_a_s = gamma0_m_a_s;
+    out_template.ms_ref_a_m = ms_ref;
+    out_template.rho_ref_kg_m3 = rho_ref;
+
+    ComplexCsrBuilder b_K0(n_u_free, n_u_free), b_K1(n_u_free, n_u_free), b_K2(n_u_free, n_u_free);
+    ComplexCsrBuilder b_Kr0(n_u_free, n_u_free), b_Kr1(n_u_free, n_u_free), b_Kr2(n_u_free, n_u_free);
+    ComplexCsrBuilder b_D0(n_u_free, n_u_free), b_D1(n_u_free, n_u_free), b_D2(n_u_free, n_u_free);
+    ComplexCsrBuilder b_M(n_u_free, n_u_free);
+    ComplexCsrBuilder b_Aqu0(n_q, n_u_free), b_Aqu1(n_q, n_u_free);
+    ComplexCsrBuilder b_Aqq0(n_q, n_q), b_Aqq2(n_q, n_q);
+    ComplexCsrBuilder b_Gqq(n_q, n_q), b_Dqq(n_q, n_q), b_MGqq(n_q, n_q);
+
+    mfem::H1_FECollection fec2d(1, 2);
+    mfem::FiniteElementSpace fes2d(&cross_section_mesh_2d, &fec2d, 1);
+
+    bool any_damp = (alpha_uniform > 0.0);
+    double fm_area = 0.0;
+
+    for (int e = 0; e < cross_section_mesh_2d.GetNE(); ++e) {
+        const uint32_t marker = static_cast<uint32_t>(cross_section_mesh_2d.GetAttribute(e));
+        auto it_mat = mat_by_marker.find(marker);
+        if (it_mat == mat_by_marker.end()) {
+            error = "assemble_waveguide_2p5d_template: missing material for marker " + std::to_string(marker);
+            return false;
+        }
+        const ElasticRegionMaterial &mat = *it_mat->second;
+        if (mat.eta_m_per_s > 0.0 || mat.has_kelvin_voigt || mat.rayleigh_beta_s > 0.0) {
+            any_damp = true;
+        }
+
+        mfem::ElementTransformation *tr = fes2d.GetElementTransformation(e);
+        const mfem::FiniteElement *fe = fes2d.GetFE(e);
+        mfem::Array<int> edofs;
+        fes2d.GetElementDofs(e, edofs);
+        const int nd = edofs.Size();
+
+        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe->GetGeomType(), 2 * fe->GetOrder() + 2);
+        mfem::Vector shape(nd);
+        mfem::DenseMatrix dshape_ref(nd, 2);
+        mfem::DenseMatrix dshape_phys(nd, 2);
+
+        for (int q = 0; q < ir.GetNPoints(); ++q) {
+            const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+            tr->SetIntPoint(&ip);
+            const double w = ip.weight * tr->Weight();
+            if (w <= 0.0) continue;
+
+            fe->CalcShape(ip, shape);
+            fe->CalcDShape(ip, dshape_ref);
+            mfem::Mult(dshape_ref, tr->InverseJacobian(), dshape_phys);
+            if (mat.is_ferromagnet) fm_area += w;
+
+            // Interpolate m0 and 2D static grad_u0 (dz u0 = 0 for uniform waveguide)
+            Vec3 m0_qp{0.0, 0.0, 0.0};
+            Mat3 grad_u0{};
+            for (int a = 0; a < nd; ++a) {
+                const int v = edofs[a];
+                const double sa = shape(a);
+                const Vec3 &mn = out_template.tangent_frames[static_cast<size_t>(v)].m0;
+                for (int c = 0; c < 3; ++c) {
+                    m0_qp[c] += sa * mn[c];
+                    const double u0c = u0_2d_vdofs[3 * v + c];
+                    grad_u0[c][0] += dshape_phys(a, 0) * u0c;
+                    grad_u0[c][1] += dshape_phys(a, 1) * u0c;
+                }
+            }
+            m0_qp = normalize3(m0_qp);
+            const Vec6 eps0_voigt{
+                grad_u0[0][0], grad_u0[1][1], 0.0,
+                grad_u0[2][1], grad_u0[2][0], grad_u0[0][1] + grad_u0[1][0],
+            };
+            const Vec3 theta0{
+                0.5 * grad_u0[2][1],
+                -0.5 * grad_u0[2][0],
+                0.5 * (grad_u0[1][0] - grad_u0[0][1]),
+            };
+
+            // Build real B_perp and B_par (04 §3.4.4 L687-688):
+            //   B(k_z) = B_perp + i * k_z * B_par, with B_par containing -phi_a!
+            auto build_Bperp = [&](int a) -> std::array<std::array<double, 3>, 6> {
+                const double gx = dshape_phys(a, 0);
+                const double gy = dshape_phys(a, 1);
+                return {{
+                    {gx, 0.0, 0.0},
+                    {0.0, gy, 0.0},
+                    {0.0, 0.0, 0.0},
+                    {0.0, 0.0, gy},
+                    {0.0, 0.0, gx},
+                    {gy, gx, 0.0},
+                }};
+            };
+            auto build_Bpar = [&](int a) -> std::array<std::array<double, 3>, 6> {
+                const double sa = shape(a);
+                return {{
+                    {0.0, 0.0, 0.0},
+                    {0.0, 0.0, 0.0},
+                    {0.0, 0.0, -sa},
+                    {0.0, -sa, 0.0},
+                    {-sa, 0.0, 0.0},
+                    {0.0, 0.0, 0.0},
+                }};
+            };
+
+            // Real rotational operators R_perp, R_par: theta(k_z) = (R_perp + i*k_z*R_par) u
+            auto build_Rperp = [&](int a) -> Mat3 {
+                const double gx = dshape_phys(a, 0);
+                const double gy = dshape_phys(a, 1);
+                return {{
+                    {0.0, 0.0, +0.5 * gy},
+                    {0.0, 0.0, -0.5 * gx},
+                    {-0.5 * gy, +0.5 * gx, 0.0},
+                }};
+            };
+            auto build_Rpar = [&](int a) -> Mat3 {
+                const double sa = shape(a);
+                // dz -> -i k_z => +i k_z * (-sa) in R_par
+                return {{
+                    {0.0, +0.5 * sa, 0.0},
+                    {-0.5 * sa, 0.0, 0.0},
+                    {0.0, 0.0, 0.0},
+                }};
+            };
+
+            const bool has_krot = mat.is_ferromagnet && mat.include_lattice_rotation &&
+                                  (mat.ku1_j_m3 != 0.0 || mat.ku2_j_m3 != 0.0 || mat.kc1_j_m3 != 0.0);
+            const MelcherRotationalPointEval rot_eval =
+                has_krot ? evaluate_melcher_rotational_coupling(mat, m0_qp, theta0)
+                         : MelcherRotationalPointEval{};
+
+            auto contract_B = [&](const std::array<std::array<double, 3>, 6> &Ba,
+                                  const Mat6 &M6,
+                                  const std::array<std::array<double, 3>, 6> &Bb,
+                                  int ca, int cb) -> double {
+                double s = 0.0;
+                for (int p = 0; p < 6; ++p) {
+                    double t = 0.0;
+                    for (int r = 0; r < 6; ++r) t += M6[p][r] * Bb[r][cb];
+                    s += Ba[p][ca] * t;
+                }
+                return s;
+            };
+
+            auto contract_R = [&](const Mat3 &Ra, const Mat3 &K3, const Mat3 &Rb, int ca, int cb) -> double {
+                double s = 0.0;
+                for (int p = 0; p < 3; ++p) {
+                    double t = 0.0;
+                    for (int r = 0; r < 3; ++r) t += K3[p][r] * Rb[r][cb];
+                    s += Ra[p][ca] * t;
+                }
+                return s;
+            };
+
+            for (int a = 0; a < nd; ++a) {
+                const auto Bpa = build_Bperp(a);
+                const auto Bza = build_Bpar(a);
+                const auto Rpa = build_Rperp(a);
+                const auto Rza = build_Rpar(a);
+                const int va = edofs[a];
+                for (int b = 0; b < nd; ++b) {
+                    const auto Bpb = build_Bperp(b);
+                    const auto Bzb = build_Bpar(b);
+                    const auto Rpb = build_Rperp(b);
+                    const auto Rzb = build_Rpar(b);
+                    const int vb = edofs[b];
+                    const double mab = w * mat.density_kg_m3 * shape(a) * shape(b);
+
+                    for (int ca = 0; ca < 3; ++ca) {
+                        const int ru = out_template.full_u_dof_to_free[static_cast<size_t>(3 * va + ca)];
+                        if (ru < 0) continue;
+                        for (int cb = 0; cb < 3; ++cb) {
+                            const int cu = out_template.full_u_dof_to_free[static_cast<size_t>(3 * vb + cb)];
+                            if (cu < 0) continue;
+
+                            if (ca == cb) {
+                                b_M.add(ru, cu, {mab, 0.0});
+                                if (mat.eta_m_per_s > 0.0) {
+                                    b_D0.add(ru, cu, {mat.eta_m_per_s * mab, 0.0});
+                                }
+                            }
+                            const double k0 = w * contract_B(Bpa, mat.c_lab, Bpb, ca, cb);
+                            const double k1 = w * contract_B(Bpa, mat.c_lab, Bzb, ca, cb);
+                            const double k2 = w * contract_B(Bza, mat.c_lab, Bzb, ca, cb);
+                            b_K0.add(ru, cu, {k0, 0.0});
+                            b_K1.add(ru, cu, {k1, 0.0});
+                            b_K2.add(ru, cu, {k2, 0.0});
+
+                            if (has_krot) {
+                                b_Kr0.add(ru, cu, {w * contract_R(Rpa, rot_eval.k_rot_theta, Rpb, ca, cb), 0.0});
+                                b_Kr1.add(ru, cu, {w * contract_R(Rpa, rot_eval.k_rot_theta, Rzb, ca, cb), 0.0});
+                                b_Kr2.add(ru, cu, {w * contract_R(Rza, rot_eval.k_rot_theta, Rzb, ca, cb), 0.0});
+                            }
+                            if (mat.has_kelvin_voigt) {
+                                b_D0.add(ru, cu, {w * contract_B(Bpa, mat.eta_lab, Bpb, ca, cb), 0.0});
+                                b_D1.add(ru, cu, {w * contract_B(Bpa, mat.eta_lab, Bzb, ca, cb), 0.0});
+                                b_D2.add(ru, cu, {w * contract_B(Bza, mat.eta_lab, Bzb, ca, cb), 0.0});
+                            }
+                            if (mat.rayleigh_beta_s > 0.0) {
+                                b_D0.add(ru, cu, {mat.rayleigh_beta_s * k0, 0.0});
+                                b_D1.add(ru, cu, {mat.rayleigh_beta_s * k1, 0.0});
+                                b_D2.add(ru, cu, {mat.rayleigh_beta_s * k2, 0.0});
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!mat.is_ferromagnet || mat.ms_a_m <= 0.0) continue;
+
+            // Magnetic + cross-coupling real k_z-independent blocks A_qu^(0), A_qu^(1)
+            Vec3 neg_de_ani_dm{0.0, 0.0, 0.0};
+            Mat3 hess_ani{};
+            evaluate_magnetic_anisotropy_field_and_hessian(mat, m0_qp, neg_de_ani_dm, hess_ani);
+            Vec3 neg_de_mel_dm{0.0, 0.0, 0.0};
+            if (mat.mel_kind != MagnetostrictionKind::None) {
+                double et = 0.0;
+                evaluate_symmetric_mel_energy_and_neg_dm(mat, m0_qp, eps0_voigt, et, neg_de_mel_dm);
+            }
+            if (has_krot) {
+                for (int c = 0; c < 3; ++c) neg_de_mel_dm[c] += rot_eval.neg_de_rot_dm[c];
+            }
+            const Mat3 hess_mel = evaluate_d2_e_mel_dm2(mat, m0_qp, eps0_voigt, theta0);
+            const double mu0_ms = kMu0 * mat.ms_a_m;
+            const double mu0_ms_hpar =
+                mu0_ms * dot3(m0_qp, h_ext_a_m) + dot3(m0_qp, neg_de_ani_dm) + dot3(m0_qp, neg_de_mel_dm);
+
+            Mat3 local_stiff{};
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    local_stiff[r][c] = ((r == c) ? mu0_ms_hpar : 0.0) + hess_ani[r][c] + hess_mel[r][c];
+                }
+            }
+
+            const std::array<Mat3, 3> d_sigma_dm = evaluate_d_sigma_mag_dm(mat, m0_qp, theta0);
+            const double gyro_pref = mu0_ms / gamma0_m_a_s;
+
+            for (int i = 0; i < nd; ++i) {
+                const int vi = edofs[i];
+                const int qi = v_to_fm_red[static_cast<size_t>(vi)];
+                if (qi < 0) continue;
+                const NodalTangentFrame &fi = out_template.tangent_frames[static_cast<size_t>(vi)];
+                const Vec3 e_i[2] = {fi.e1, fi.e2};
+                const double si = shape(i);
+
+                for (int j = 0; j < nd; ++j) {
+                    const int vj = edofs[j];
+                    const int qj = v_to_fm_red[static_cast<size_t>(vj)];
+                    if (qj < 0) continue;
+                    const NodalTangentFrame &fj = out_template.tangent_frames[static_cast<size_t>(vj)];
+                    const Vec3 e_j[2] = {fj.e1, fj.e2};
+                    const double sj = shape(j);
+                    const double grad_xy = dshape_phys(i, 0) * dshape_phys(j, 0) +
+                                           dshape_phys(i, 1) * dshape_phys(j, 1);
+                    const double mass_ij = w * si * sj;
+
+                    for (int a = 0; a < 2; ++a) {
+                        const int row_q = 2 * qi + a;
+                        const Vec3 he_a = mat3_vec(local_stiff, e_i[a]);
+                        for (int b = 0; b < 2; ++b) {
+                            const int col_q = 2 * qj + b;
+                            const double e_dot = dot3(e_i[a], e_j[b]);
+                            b_Aqq0.add(row_q, col_q, {2.0 * aex_uniform_j_m * w * grad_xy * e_dot +
+                                                      mass_ij * dot3(he_a, e_j[b]), 0.0});
+                            b_Aqq2.add(row_q, col_q, {2.0 * aex_uniform_j_m * mass_ij * e_dot, 0.0});
+                            const double g_proj = dot3(e_i[a], cross3(m0_qp, e_j[b]));
+                            b_Gqq.add(row_q, col_q, {gyro_pref * mass_ij * g_proj, 0.0});
+                            const double mg = gyro_pref * mass_ij * e_dot;
+                            b_MGqq.add(row_q, col_q, {mg, 0.0});
+                            if (alpha_uniform > 0.0) {
+                                b_Dqq.add(row_q, col_q, {alpha_uniform * mg, 0.0});
+                            }
+                        }
+                    }
+                }
+
+                // A_qu^(0) (in-plane d_x, d_y) & A_qu^(1) (out-of-plane gamma=z, enters as -i*k_z*A_qu^(1)!)
+                for (int j = 0; j < nd; ++j) {
+                    const int vj = edofs[j];
+                    const double sj = shape(j);
+                    const double gx = dshape_phys(j, 0);
+                    const double gy = dshape_phys(j, 1);
+                    for (int a = 0; a < 2; ++a) {
+                        const int row_q = 2 * qi + a;
+                        for (int beta = 0; beta < 3; ++beta) {
+                            const int cu = out_template.full_u_dof_to_free[static_cast<size_t>(3 * vj + beta)];
+                            if (cu < 0) continue;
+                            double s0 = 0.0, s1 = 0.0;
+                            for (int r = 0; r < 3; ++r) {
+                                const double ear = e_i[a][static_cast<size_t>(r)];
+                                s0 += ear * (d_sigma_dm[static_cast<size_t>(r)][beta][0] * gx +
+                                             d_sigma_dm[static_cast<size_t>(r)][beta][1] * gy);
+                                s1 += ear * (d_sigma_dm[static_cast<size_t>(r)][beta][2] * sj);
+                            }
+                            b_Aqu0.add(row_q, cu, {w * si * s0, 0.0});
+                            b_Aqu1.add(row_q, cu, {w * si * s1, 0.0});
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out_template.lossless = !any_damp;
+    out_template.fm_area_m2 = fm_area;
+    out_template.K_uu_0 = b_K0.finalize(true);
+    out_template.K_uu_1 = b_K1.finalize(false);
+    out_template.K_uu_2 = b_K2.finalize(true);
+    out_template.K_rot_0 = b_Kr0.finalize(false);
+    out_template.K_rot_1 = b_Kr1.finalize(false);
+    out_template.K_rot_2 = b_Kr2.finalize(false);
+    out_template.D_uu_0 = b_D0.finalize(false);
+    out_template.D_uu_1 = b_D1.finalize(false);
+    out_template.D_uu_2 = b_D2.finalize(false);
+    out_template.M_uu = b_M.finalize(true);
+    out_template.A_qu_0 = b_Aqu0.finalize(false);
+    out_template.A_qu_1 = b_Aqu1.finalize(false);
+    out_template.A_qq_0 = b_Aqq0.finalize(true);
+    out_template.A_qq_2 = b_Aqq2.finalize(false);
+    out_template.G_qq = b_Gqq.finalize(false);
+    out_template.D_qq = b_Dqq.finalize(false);
+    out_template.M_G_qq = b_MGqq.finalize(true);
+    return true;
+}
+
+CoupledMagnonPolaronPencil Waveguide2p5DTemplate::materialize_at_kz(
+    double k_z_rad_per_m,
+    double target_omega_rad_s) const
+{
+    CoupledMagnonPolaronPencil p{};
+    p.n_q = n_q;
+    p.n_phi = 0;
+    p.n_u = n_u;
+    p.lossless = lossless;
+    p.k_rad_per_m = {0.0, 0.0, k_z_rad_per_m};
+    p.gamma0_m_a_s = gamma0_m_a_s;
+    p.fm_volume_m3 = fm_area_m2; // per unit length along z
+    p.ms_ref_a_m = ms_ref_a_m;
+    p.rho_ref_kg_m3 = rho_ref_kg_m3;
+    p.full_u_dof_to_free = full_u_dof_to_free;
+    p.free_u_dof_to_full = free_u_dof_to_full;
+    p.tangent_frames = tangent_frames;
+
+    const double kz = k_z_rad_per_m;
+    const double kz2 = kz * kz;
+
+    auto combine_quad = [&](const ComplexCsrMatrix &m0, const ComplexCsrMatrix &m1,
+                            const ComplexCsrMatrix &m2, bool keep_diag) -> ComplexCsrMatrix {
+        ComplexCsrBuilder b(m0.n_rows, m0.n_cols);
+        auto add_m = [&](const ComplexCsrMatrix &m, Complex fac) {
+            if (m.empty() || (fac.real() == 0.0 && fac.imag() == 0.0)) return;
+            for (int r = 0; r < m.n_rows; ++r) {
+                for (int k = m.row_offsets[static_cast<size_t>(r)];
+                     k < m.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                    b.add(r, m.col_indices[static_cast<size_t>(k)], fac * m.values[static_cast<size_t>(k)]);
+                }
+            }
+        };
+        auto add_mT = [&](const ComplexCsrMatrix &m, Complex fac) {
+            if (m.empty() || (fac.real() == 0.0 && fac.imag() == 0.0)) return;
+            for (int r = 0; r < m.n_rows; ++r) {
+                for (int k = m.row_offsets[static_cast<size_t>(r)];
+                     k < m.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                    b.add(m.col_indices[static_cast<size_t>(k)], r, fac * m.values[static_cast<size_t>(k)]);
+                }
+            }
+        };
+        // M(k_z) = M^(0) + i*k_z*(M^(1) - (M^(1))^T) + k_z^2 * M^(2) (strictly Hermitian!)
+        add_m(m0, {1.0, 0.0});
+        add_m(m1, {0.0, +kz});
+        add_mT(m1, {0.0, -kz});
+        add_m(m2, {kz2, 0.0});
+        return b.finalize(keep_diag);
+    };
+
+    // K_uu(k_z) = K_el(k_z) + K_rot(k_z)
+    {
+        ComplexCsrMatrix k_el = combine_quad(K_uu_0, K_uu_1, K_uu_2, true);
+        if (!K_rot_0.empty() || !K_rot_1.empty() || !K_rot_2.empty()) {
+            ComplexCsrMatrix k_rot = combine_quad(K_rot_0, K_rot_1, K_rot_2, false);
+            ComplexCsrBuilder b(n_u, n_u);
+            for (int r = 0; r < n_u; ++r) {
+                for (int k = k_el.row_offsets[static_cast<size_t>(r)];
+                     k < k_el.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                    b.add(r, k_el.col_indices[static_cast<size_t>(k)], k_el.values[static_cast<size_t>(k)]);
+                }
+                for (int k = k_rot.row_offsets[static_cast<size_t>(r)];
+                     k < k_rot.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                    b.add(r, k_rot.col_indices[static_cast<size_t>(k)], k_rot.values[static_cast<size_t>(k)]);
+                }
+            }
+            p.K_uu = b.finalize(true);
+        } else {
+            p.K_uu = std::move(k_el);
+        }
+    }
+
+    p.D_uu = combine_quad(D_uu_0, D_uu_1, D_uu_2, false);
+    p.M_uu = M_uu;
+
+    // A_qq(k_z) = A_qq^(0) + k_z^2 * A_qq^(2)
+    {
+        ComplexCsrBuilder b(n_q, n_q);
+        for (int r = 0; r < n_q; ++r) {
+            for (int k = A_qq_0.row_offsets[static_cast<size_t>(r)];
+                 k < A_qq_0.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                b.add(r, A_qq_0.col_indices[static_cast<size_t>(k)], A_qq_0.values[static_cast<size_t>(k)]);
+            }
+            for (int k = A_qq_2.row_offsets[static_cast<size_t>(r)];
+                 k < A_qq_2.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                b.add(r, A_qq_2.col_indices[static_cast<size_t>(k)], kz2 * A_qq_2.values[static_cast<size_t>(k)]);
+            }
+        }
+        p.A_qq = b.finalize(true);
+    }
+    p.G_qq = G_qq;
+    p.D_qq = D_qq;
+    p.M_G_qq = M_G_qq;
+
+    // A_qu(k_z) = A_qu^(0) - i * k_z * A_qu^(1), A_uq(k_z) = A_qu(k_z)^H!
+    {
+        ComplexCsrBuilder b(n_q, n_u);
+        for (int r = 0; r < n_q; ++r) {
+            for (int k = A_qu_0.row_offsets[static_cast<size_t>(r)];
+                 k < A_qu_0.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                b.add(r, A_qu_0.col_indices[static_cast<size_t>(k)], A_qu_0.values[static_cast<size_t>(k)]);
+            }
+            for (int k = A_qu_1.row_offsets[static_cast<size_t>(r)];
+                 k < A_qu_1.row_offsets[static_cast<size_t>(r + 1)]; ++k) {
+                b.add(r, A_qu_1.col_indices[static_cast<size_t>(k)],
+                      Complex(0.0, -kz) * A_qu_1.values[static_cast<size_t>(k)]);
+            }
+        }
+        p.A_qu = b.finalize(false);
+        p.A_uq = p.A_qu.adjoint();
+    }
+
+    p.build_congruent_scaling(target_omega_rad_s);
+    return p;
+}
+
+#endif // FULLMAG_HAS_MFEM_STACK
+
+} // namespace fullmag::fem::magnon_polaron
