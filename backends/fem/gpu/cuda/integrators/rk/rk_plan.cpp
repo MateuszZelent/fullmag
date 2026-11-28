@@ -220,8 +220,8 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
             return plan;
         }
         if (!ctx.sot.active_node_mask.empty() &&
-            (ctx.gpu_state.device.mesh_regions.stt_active_node_mask == nullptr ||
-                ctx.gpu_state.device.mesh_regions.stt_active_node_count !=
+            (ctx.gpu_state.device.mesh_regions.sot_active_node_mask == nullptr ||
+                ctx.gpu_state.device.mesh_regions.sot_active_node_count !=
                     static_cast<uint64_t>(ctx.mesh.n_nodes))) {
             reason = "GPU RK prescribed SOT requires the canonical target-node mask on device";
             return plan;

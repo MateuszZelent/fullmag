@@ -242,6 +242,51 @@ __global__ void unpack_demag_fft_fp64_kernel(
     hz[idx] = hz_value;
 }
 
+__global__ void generate_thermal_noise_fp64_kernel(
+    double * __restrict__ th_x,
+    double * __restrict__ th_y,
+    double * __restrict__ th_z,
+    const uint8_t * __restrict__ active_mask,
+    int n,
+    int has_active_mask,
+    double thermal_sigma,
+    double thermal_base_prefactor,
+    double alpha_scalar,
+    const double * __restrict__ alpha_field,
+    double ms_scalar,
+    const double * __restrict__ ms_field,
+    uint64_t thermal_seed,
+    uint64_t thermal_step)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    if (has_active_mask && active_mask[idx] == 0) {
+        th_x[idx] = 0.0;
+        th_y[idx] = 0.0;
+        th_z[idx] = 0.0;
+        return;
+    }
+    double sigma = thermal_sigma;
+    if (alpha_field != nullptr || ms_field != nullptr) {
+        const double alpha_i = alpha_field != nullptr ? alpha_field[idx] : alpha_scalar;
+        const double ms_i = ms_field != nullptr ? ms_field[idx] : ms_scalar;
+        sigma = (thermal_base_prefactor > 0.0 && alpha_i > 0.0 && ms_i > 0.0)
+            ? sqrt(thermal_base_prefactor * alpha_i / ms_i)
+            : 0.0;
+    }
+    if (sigma <= 0.0) {
+        th_x[idx] = 0.0;
+        th_y[idx] = 0.0;
+        th_z[idx] = 0.0;
+        return;
+    }
+    curandStatePhilox4_32_10_t state;
+    curand_init(thermal_seed, idx, thermal_step, &state);
+    th_x[idx] = sigma * curand_normal_double(&state);
+    th_y[idx] = sigma * curand_normal_double(&state);
+    th_z[idx] = sigma * curand_normal_double(&state);
+}
+
 template<bool with_local_spin_torques>
 __global__ void combine_effective_field_fp64_kernel(
     const double * __restrict__ m_x,
@@ -293,9 +338,10 @@ __global__ void combine_effective_field_fp64_kernel(
     int nx, int ny, int nz,
     int periodic_x, int periodic_y, int periodic_z,
     double inv_2dx, double inv_2dy, double inv_2dz,
-    double thermal_sigma,
-    uint64_t thermal_seed,
-    uint64_t thermal_step,
+    const double * __restrict__ thermal_noise_x,
+    const double * __restrict__ thermal_noise_y,
+    const double * __restrict__ thermal_noise_z,
+    int has_thermal_noise,
     // Magnetoelastic (prescribed strain B1/B2)
     int has_magnetoelastic,
     double mel_b1,
@@ -516,13 +562,11 @@ __global__ void combine_effective_field_fp64_kernel(
         hz += h_demag_z[idx];
     }
 
-    // --- Thermal noise ---
-    if (thermal_sigma > 0.0) {
-        curandStatePhilox4_32_10_t state;
-        curand_init(thermal_seed, idx, thermal_step, &state);
-        hx += thermal_sigma * curand_normal_double(&state);
-        hy += thermal_sigma * curand_normal_double(&state);
-        hz += thermal_sigma * curand_normal_double(&state);
+    // --- Thermal noise (cached per accepted step interval) ---
+    if (has_thermal_noise) {
+        hx += thermal_noise_x[idx];
+        hy += thermal_noise_y[idx];
+        hz += thermal_noise_z[idx];
     }
 
     if (has_profile) {
@@ -848,17 +892,65 @@ static void launch_effective_field_fp64_impl(
     int n = static_cast<int>(ctx.cell_count);
     int grid = (n + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-    // Compute thermal noise amplitude (FDT)
+    // Compute thermal noise amplitude (FDT) and populate per-step RNG cache once per (step, dt).
     const double thermal_dt = ctx.trial_dt > 0.0 ? ctx.trial_dt : ctx.current_dt;
-    if (ctx.temperature > 0.0 && ctx.Ms > 0.0 && thermal_dt > 0.0) {
+    double thermal_base_prefactor = 0.0;
+    if (ctx.temperature > 0.0 && thermal_dt > 0.0) {
         double MU0 = 4.0 * kFullmagPi * 1e-7;
         double KB = 1.380649e-23;
         double V = ctx.dx * ctx.dy * ctx.dz;
-        ctx.thermal_sigma = sqrt(2.0 * ctx.alpha * KB * ctx.temperature / (ctx.gamma * MU0 * ctx.Ms * V * thermal_dt));
+        thermal_base_prefactor = 2.0 * KB * ctx.temperature / (ctx.gamma * MU0 * V * thermal_dt);
+        if (ctx.Ms > 0.0) {
+            ctx.thermal_sigma = sqrt(2.0 * ctx.alpha * KB * ctx.temperature / (ctx.gamma * MU0 * ctx.Ms * V * thermal_dt));
+        } else {
+            ctx.thermal_sigma = 0.0;
+        }
     } else {
         ctx.thermal_sigma = 0.0;
     }
-    if (ctx.thermal_sigma > 0.0) ctx.thermal_rng_draws += 3 * ctx.cell_count;
+    const bool thermal_active =
+        ctx.temperature > 0.0 && thermal_dt > 0.0 &&
+        (ctx.thermal_sigma > 0.0 ||
+         (thermal_base_prefactor > 0.0 &&
+          (ctx.alpha_field != nullptr || ctx.ms_field != nullptr)));
+    const bool has_thermal_cache =
+        thermal_active &&
+        ctx.thermal_noise.x != nullptr &&
+        ctx.thermal_noise.y != nullptr &&
+        ctx.thermal_noise.z != nullptr;
+    if (has_thermal_cache) {
+        const uint64_t dt_bits = endpoint_cache_double_bits(thermal_dt);
+        const uint64_t temperature_bits = endpoint_cache_double_bits(ctx.temperature);
+        const bool cache_hit =
+            ctx.thermal_noise_cache_valid &&
+            ctx.thermal_noise_cached_step_index == ctx.accepted_step_index &&
+            ctx.thermal_noise_cached_dt_bits == dt_bits &&
+            ctx.thermal_noise_cached_temperature_bits == temperature_bits &&
+            ctx.thermal_noise_cached_seed == ctx.thermal_seed;
+        if (!cache_hit) {
+            generate_thermal_noise_fp64_kernel<<<grid, BLOCK_SIZE, 0, stream>>>(
+                static_cast<double*>(ctx.thermal_noise.x),
+                static_cast<double*>(ctx.thermal_noise.y),
+                static_cast<double*>(ctx.thermal_noise.z),
+                ctx.active_mask,
+                n,
+                ctx.has_active_mask ? 1 : 0,
+                ctx.thermal_sigma,
+                thermal_base_prefactor,
+                ctx.alpha,
+                ctx.alpha_field,
+                ctx.Ms,
+                ctx.ms_field,
+                ctx.thermal_seed,
+                ctx.accepted_step_index);
+            ctx.thermal_noise_cache_valid = true;
+            ctx.thermal_noise_cached_step_index = ctx.accepted_step_index;
+            ctx.thermal_noise_cached_dt_bits = dt_bits;
+            ctx.thermal_noise_cached_temperature_bits = temperature_bits;
+            ctx.thermal_noise_cached_seed = ctx.thermal_seed;
+            ctx.thermal_rng_draws += 3 * ctx.cell_count;
+        }
+    }
 
     const bool has_profile =
         ctx.has_static_external_field_profile || ctx.has_oersted_field;
@@ -919,9 +1011,10 @@ static void launch_effective_field_fp64_impl(
         static_cast<int>(ctx.nx), static_cast<int>(ctx.ny), static_cast<int>(ctx.nz),
         ctx.periodic_x ? 1 : 0, ctx.periodic_y ? 1 : 0, ctx.periodic_z ? 1 : 0,
         0.5 / ctx.dx, 0.5 / ctx.dy, 0.5 / ctx.dz,
-        ctx.thermal_sigma,
-        ctx.thermal_seed,
-        ctx.accepted_step_index,
+        static_cast<const double*>(ctx.thermal_noise.x),
+        static_cast<const double*>(ctx.thermal_noise.y),
+        static_cast<const double*>(ctx.thermal_noise.z),
+        has_thermal_cache ? 1 : 0,
         // Magnetoelastic
         ctx.has_magnetoelastic ? 1 : 0,
         ctx.mel_b1,

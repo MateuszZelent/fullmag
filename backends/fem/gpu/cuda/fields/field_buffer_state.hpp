@@ -44,6 +44,18 @@ struct FemGpuFieldBufferDeviceState {
     // Raw cudaMalloc leaves h_drive uninitialized; start false and set true only
     // after an explicit cudaMemset/cudaMemsetAsync zeroes all three components.
     bool h_drive_zeroed = false;
+    // Cache key for deterministic Brown thermal field in h_therm across RK
+    // stages sharing the same (seed, step_count, dt, material parameters).
+    bool h_therm_cache_valid = false;
+    uint64_t h_therm_cached_seed = 0;
+    uint64_t h_therm_cached_step_count = 0;
+    double h_therm_cached_dt = 0.0;
+    double h_therm_cached_temperature = 0.0;
+    double h_therm_cached_gamma = 0.0;
+    double h_therm_cached_damping = 0.0;
+    bool h_therm_cached_use_alpha_field = false;
+    int h_therm_cached_node_count = 0;
+    uint64_t h_therm_kernel_launches = 0;
 };
 
 } // namespace fullmag::fem

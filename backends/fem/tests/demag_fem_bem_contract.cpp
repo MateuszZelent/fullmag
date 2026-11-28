@@ -1188,6 +1188,45 @@ void fem_bem_gpu_solver_helpers_are_guarded_from_cpu_builds() {
         "GPU FEM/BEM stream synchronization must not enter CPU compilation");
 }
 
+void fem_bem_linear_solve_initializes_mpi_before_checking_mpi_initialized() {
+    const std::filesystem::path root = fem_source_root();
+    const std::string linear_solve = read_text_file(
+        root / "cpu" / "mfem" / "interactions" / "demag_fem_bem_linear_solve.cpp");
+
+    const size_t should_pos = linear_solve.find("bool should_use_hypre_fem_bem_solver()");
+    const size_t serial_check_pos = linear_solve.find("fem_bem_forced_serial_solver()", should_pos);
+    const size_t ensure_in_should = linear_solve.find("ensure_mpi_initialized();", serial_check_pos);
+    const size_t mpi_init_check = linear_solve.find("MPI_Initialized(&initialized);", serial_check_pos);
+    check(
+        should_pos != std::string::npos &&
+            serial_check_pos != std::string::npos &&
+            ensure_in_should != std::string::npos &&
+            mpi_init_check != std::string::npos &&
+            serial_check_pos < ensure_in_should &&
+            ensure_in_should < mpi_init_check,
+        "should_use_hypre_fem_bem_solver must call ensure_mpi_initialized() after forced-serial check and before MPI_Initialized");
+
+    const size_t solve_pos = linear_solve.find("bool solve_demag_fem_bem_sparse_system(");
+    const size_t solve_ensure = linear_solve.find("ensure_mpi_initialized();", solve_pos);
+    const size_t solve_should = linear_solve.find("if (!should_use_hypre_fem_bem_solver())", solve_pos);
+    check(
+        solve_pos != std::string::npos &&
+            solve_ensure != std::string::npos &&
+            solve_should != std::string::npos &&
+            solve_ensure < solve_should,
+        "solve_demag_fem_bem_sparse_system must initialize MPI before querying should_use_hypre_fem_bem_solver");
+
+    const std::string mpi_init_header =
+        read_text_file(root / "cpu" / "mfem" / "runtime" / "mpi_init.hpp");
+    const std::string api_source = read_text_file(root / "src" / "api.cpp");
+    check(
+        mpi_init_header.find("inline std::mutex &mpi_lifecycle_mutex()") != std::string::npos &&
+            mpi_init_header.find("std::lock_guard<std::mutex> lock(mpi_lifecycle_mutex());") !=
+                std::string::npos &&
+            api_source.find("fullmag::fem::mpi_lifecycle_mutex()") != std::string::npos,
+        "ensure_mpi_initialized and fullmag_fem_configure_managed_openmpi_v1 must share mpi_lifecycle_mutex()");
+}
+
 } // namespace
 
 int main() {
@@ -1228,5 +1267,6 @@ int main() {
     fem_bem_telemetry_is_owned_by_telemetry_module();
     fem_bem_neumann_rhs_is_owned_by_rhs_module();
     fem_bem_gpu_solver_helpers_are_guarded_from_cpu_builds();
+    fem_bem_linear_solve_initializes_mpi_before_checking_mpi_initialized();
     return 0;
 }

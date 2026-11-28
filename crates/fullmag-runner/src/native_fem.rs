@@ -3411,73 +3411,127 @@ fn managed_fem_runtime_root() -> Option<PathBuf> {
     None
 }
 
-#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn set_env_if_missing(key: &str, value: impl AsRef<std::ffi::OsStr>) {
-    if std::env::var_os(key).is_none() {
-        std::env::set_var(key, value);
-    }
-}
-
-#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn configure_openmpi_loopback_oob_if_missing() {
-    set_env_if_missing("OMPI_MCA_oob", "tcp");
-    if std::env::var_os("OMPI_MCA_oob_tcp_if_include").is_none()
-        && std::env::var_os("OMPI_MCA_oob_tcp_if_exclude").is_none()
-    {
-        std::env::set_var("OMPI_MCA_oob_tcp_if_include", "lo");
-    }
-}
-
-#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn configure_pmix_loopback_ptl_if_missing() {
-    if std::env::var_os("PMIX_MCA_ptl_tcp_if_include").is_none()
-        && std::env::var_os("PMIX_MCA_ptl_tcp_if_exclude").is_none()
-    {
-        std::env::set_var("PMIX_MCA_ptl_tcp_if_include", "lo");
-    }
-}
-
-#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn configure_managed_openmpi_environment() {
-    let Some(runtime_root) = managed_fem_runtime_root() else {
-        return;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native", test))]
+fn managed_openmpi_defaults_for_root(
+    runtime_root: &std::path::Path,
+    has_env: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, String)> {
+    let mut defaults = Vec::new();
+    let mut push_if_missing = |key: &'static str, value: String| {
+        if !has_env(key) {
+            defaults.push((key, value));
+        }
     };
+
     let openmpi_root = runtime_root.join("openmpi");
     if openmpi_root
         .join("share/openmpi/help-mpi-runtime.txt")
         .is_file()
     {
-        set_env_if_missing("OPAL_PREFIX", &openmpi_root);
-        set_env_if_missing(
+        push_if_missing("OPAL_PREFIX", openmpi_root.to_string_lossy().into_owned());
+        push_if_missing(
             "OMPI_MCA_mca_base_component_path",
-            openmpi_root.join("lib/openmpi3"),
+            openmpi_root
+                .join("lib/openmpi3")
+                .to_string_lossy()
+                .into_owned(),
         );
-        set_env_if_missing("OMPI_MCA_orte_launch_agent", openmpi_root.join("bin/orted"));
-        set_env_if_missing("OMPI_MCA_ess", "singleton");
-        set_env_if_missing("OMPI_MCA_plm", "isolated");
-        set_env_if_missing("OMPI_MCA_pmix", "isolated");
-        set_env_if_missing("OMPI_MCA_ras", "simulator");
-        set_env_if_missing("OMPI_MCA_rmaps", "seq");
-        set_env_if_missing("OMPI_MCA_routed", "direct");
-        set_env_if_missing("OMPI_MCA_reachable", "weighted");
-        set_env_if_missing("OMPI_MCA_mca_base_component_show_load_errors", "0");
-        set_env_if_missing("OMPI_MCA_btl", "self");
-        configure_openmpi_loopback_oob_if_missing();
+        push_if_missing(
+            "OMPI_MCA_orte_launch_agent",
+            openmpi_root
+                .join("bin/orted")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        push_if_missing("OMPI_MCA_ess", "singleton".to_string());
+        push_if_missing("OMPI_MCA_plm", "isolated".to_string());
+        push_if_missing("OMPI_MCA_pmix", "isolated".to_string());
+        push_if_missing("OMPI_MCA_ras", "simulator".to_string());
+        push_if_missing("OMPI_MCA_rmaps", "seq".to_string());
+        push_if_missing("OMPI_MCA_routed", "direct".to_string());
+        push_if_missing("OMPI_MCA_reachable", "weighted".to_string());
+        push_if_missing(
+            "OMPI_MCA_mca_base_component_show_load_errors",
+            "0".to_string(),
+        );
+        push_if_missing("OMPI_MCA_btl", "self".to_string());
+        push_if_missing("OMPI_MCA_oob", "tcp".to_string());
+        if !has_env("OMPI_MCA_oob_tcp_if_include") && !has_env("OMPI_MCA_oob_tcp_if_exclude") {
+            push_if_missing("OMPI_MCA_oob_tcp_if_include", "lo".to_string());
+        }
     }
+
     let pmix_root = runtime_root.join("lib/pmix2");
     if pmix_root.join("share/pmix/help-pmix-runtime.txt").is_file() {
-        set_env_if_missing("PMIX_PREFIX", &pmix_root);
-        set_env_if_missing("PMIX_EXEC_PREFIX", &pmix_root);
-        set_env_if_missing("PMIX_DATADIR", pmix_root.join("share"));
-        set_env_if_missing("PMIX_PKGDATADIR", pmix_root.join("share/pmix"));
-        set_env_if_missing("PMIX_LIBDIR", pmix_root.join("lib"));
-        set_env_if_missing(
-            "PMIX_MCA_mca_base_component_path",
-            pmix_root.join("lib/pmix"),
+        push_if_missing("PMIX_PREFIX", pmix_root.to_string_lossy().into_owned());
+        push_if_missing("PMIX_EXEC_PREFIX", pmix_root.to_string_lossy().into_owned());
+        push_if_missing(
+            "PMIX_DATADIR",
+            pmix_root.join("share").to_string_lossy().into_owned(),
         );
-        set_env_if_missing("PMIX_MCA_pcompress_base_silence_warning", "1");
-        configure_pmix_loopback_ptl_if_missing();
+        push_if_missing(
+            "PMIX_PKGDATADIR",
+            pmix_root.join("share/pmix").to_string_lossy().into_owned(),
+        );
+        push_if_missing(
+            "PMIX_LIBDIR",
+            pmix_root.join("lib").to_string_lossy().into_owned(),
+        );
+        push_if_missing(
+            "PMIX_MCA_mca_base_component_path",
+            pmix_root.join("lib/pmix").to_string_lossy().into_owned(),
+        );
+        push_if_missing(
+            "PMIX_MCA_pcompress_base_silence_warning",
+            "1".to_string(),
+        );
+        if !has_env("PMIX_MCA_ptl_tcp_if_include") && !has_env("PMIX_MCA_ptl_tcp_if_exclude") {
+            push_if_missing("PMIX_MCA_ptl_tcp_if_include", "lo".to_string());
+        }
     }
+
+    defaults
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn configure_managed_openmpi_environment() {
+    static CONFIGURED: std::sync::Once = std::sync::Once::new();
+    CONFIGURED.call_once(|| {
+        let Some(runtime_root) = managed_fem_runtime_root() else {
+            return;
+        };
+        let defaults = managed_openmpi_defaults_for_root(&runtime_root, |key| {
+            std::env::var_os(key).is_some()
+        });
+        if defaults.is_empty() {
+            return;
+        }
+        let mut c_pairs = Vec::with_capacity(defaults.len());
+        for (key, value) in defaults {
+            if let (Ok(c_key), Ok(c_value)) =
+                (std::ffi::CString::new(key), std::ffi::CString::new(value))
+            {
+                c_pairs.push((c_key, c_value));
+            }
+        }
+        if c_pairs.is_empty() {
+            return;
+        }
+        let ffi_defaults: Vec<ffi::fullmag_fem_env_default_kv_v1> = c_pairs
+            .iter()
+            .map(|(k, v)| ffi::fullmag_fem_env_default_kv_v1 {
+                key: k.as_ptr(),
+                value: v.as_ptr(),
+            })
+            .collect();
+        let config = ffi::fullmag_fem_managed_openmpi_config_v1 {
+            abi_version: ffi::FULLMAG_FEM_MANAGED_OPENMPI_CONFIG_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_managed_openmpi_config_v1>() as u32,
+            defaults: ffi_defaults.as_ptr(),
+            default_count: ffi_defaults.len() as u64,
+        };
+        let _ = unsafe { ffi::fullmag_fem_configure_managed_openmpi_v1(&config) };
+    });
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -3522,6 +3576,20 @@ impl NativeFemBackend {
         self.stage_transport_provider
             .as_ref()
             .map(|provider| provider.telemetry())
+    }
+
+    pub fn current_time(&self) -> Result<f64, RunError> {
+        let mut time_seconds = 0.0_f64;
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_current_time(
+                self.handle as *const ffi::fullmag_fem_backend,
+                &mut time_seconds,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("reading native FEM current_time failed"));
+        }
+        Ok(time_seconds)
     }
 
     pub(crate) fn begin_stage(&mut self, stage_start_time_s: f64) -> Result<(), RunError> {
@@ -11871,29 +11939,96 @@ mod tests {
     #[test]
     fn managed_openmpi_defaults_use_isolated_single_rank_launch() {
         let source = include_str!("native_fem.rs");
+        let prod_source = source
+            .split("\nmod tests {")
+            .next()
+            .expect("production native_fem source before mod tests");
 
         assert!(
-            source.contains("set_env_if_missing(\"OMPI_MCA_ess\", \"singleton\")")
-                && source.contains("set_env_if_missing(\"OMPI_MCA_plm\", \"isolated\")")
-                && source.contains("set_env_if_missing(\"OMPI_MCA_pmix\", \"isolated\")"),
-            "managed native FEM OpenMPI setup must use singleton/isolated launch components"
+            !prod_source.contains("std::env::set_var")
+                && !prod_source.contains("std::env::remove_var"),
+            "production native_fem.rs must not mutate process-global env via std::env::set_var/remove_var"
         );
         assert!(
-            source.contains("set_env_if_missing(\"OMPI_MCA_ras\", \"simulator\")")
-                && source.contains("set_env_if_missing(\"OMPI_MCA_rmaps\", \"seq\")")
-                && source.contains("set_env_if_missing(\"OMPI_MCA_routed\", \"direct\")"),
-            "managed native FEM OpenMPI setup must avoid distributed host discovery for single-rank runs"
+            prod_source.contains("ffi::fullmag_fem_configure_managed_openmpi_v1("),
+            "managed OpenMPI configuration must pass explicit defaults across the native C ABI"
+        );
+
+        let unique = format!(
+            "fullmag_openmpi_defaults_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let ompi_help = root.join("openmpi/share/openmpi/help-mpi-runtime.txt");
+        let pmix_help = root.join("lib/pmix2/share/pmix/help-pmix-runtime.txt");
+        std::fs::create_dir_all(ompi_help.parent().expect("ompi parent"))
+            .expect("create fake openmpi dir");
+        std::fs::create_dir_all(pmix_help.parent().expect("pmix parent"))
+            .expect("create fake pmix dir");
+        std::fs::write(&ompi_help, "ok").expect("write ompi sentinel");
+        std::fs::write(&pmix_help, "ok").expect("write pmix sentinel");
+
+        let defaults: std::collections::BTreeMap<&'static str, String> =
+            super::managed_openmpi_defaults_for_root(&root, |_| false)
+                .into_iter()
+                .collect();
+        assert_eq!(defaults.get("OMPI_MCA_ess").map(String::as_str), Some("singleton"));
+        assert_eq!(defaults.get("OMPI_MCA_plm").map(String::as_str), Some("isolated"));
+        assert_eq!(defaults.get("OMPI_MCA_pmix").map(String::as_str), Some("isolated"));
+        assert_eq!(defaults.get("OMPI_MCA_ras").map(String::as_str), Some("simulator"));
+        assert_eq!(defaults.get("OMPI_MCA_rmaps").map(String::as_str), Some("seq"));
+        assert_eq!(defaults.get("OMPI_MCA_routed").map(String::as_str), Some("direct"));
+        assert_eq!(defaults.get("OMPI_MCA_oob").map(String::as_str), Some("tcp"));
+        assert_eq!(
+            defaults.get("OMPI_MCA_oob_tcp_if_include").map(String::as_str),
+            Some("lo")
+        );
+        assert_eq!(
+            defaults.get("PMIX_MCA_ptl_tcp_if_include").map(String::as_str),
+            Some("lo")
+        );
+
+        let overridden: std::collections::BTreeMap<&'static str, String> =
+            super::managed_openmpi_defaults_for_root(&root, |key| {
+                matches!(
+                    key,
+                    "OMPI_MCA_ess" | "OMPI_MCA_oob_tcp_if_exclude" | "PMIX_MCA_ptl_tcp_if_exclude"
+                )
+            })
+            .into_iter()
+            .collect();
+        assert!(!overridden.contains_key("OMPI_MCA_ess"));
+        assert!(!overridden.contains_key("OMPI_MCA_oob_tcp_if_include"));
+        assert!(!overridden.contains_key("PMIX_MCA_ptl_tcp_if_include"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_fem_gpu_h_ant_preview_uses_cheap_current_time_abi() {
+        let gpu_preview = include_str!("interactive_runtime/fem/gpu.rs");
+        let header = include_str!("../../../native/include/fullmag_fem.h");
+        let api = include_str!("../../../backends/fem/src/api.cpp");
+
+        assert!(
+            header.contains("fullmag_fem_backend_current_time(")
+                && api.contains("int fullmag_fem_backend_current_time(")
+                && api.contains("*out_time_seconds = handle->context.state.current_time;"),
+            "native FEM C ABI must expose a zero-sync host current_time getter"
+        );
+        let preview_block = source_block(
+            gpu_preview,
+            "pub(crate) fn snapshot_preview(",
+            "\n    pub(crate) fn snapshot_step_stats(",
         );
         assert!(
-            source.contains("configure_openmpi_loopback_oob_if_missing()")
-                && source.contains("set_env_if_missing(\"OMPI_MCA_oob\", \"tcp\")")
-                && source.contains(&format!("{}{}", "OMPI_MCA_oob", "_tcp_if_include")),
-            "managed native FEM OpenMPI setup must retain OpenMPI loopback OOB fallback"
-        );
-        assert!(
-            source.contains("configure_pmix_loopback_ptl_if_missing()")
-                && source.contains(&format!("{}{}", "PMIX_MCA_ptl", "_tcp_if_include")),
-            "managed native FEM OpenMPI setup must retain PMIx loopback PTL fallback"
+            preview_block.contains("self.backend.current_time()?")
+                && !preview_block.contains("snapshot_step_stats"),
+            "FEM GPU live H_ant preview must read scalar current_time instead of snapshot_step_stats"
         );
     }
 

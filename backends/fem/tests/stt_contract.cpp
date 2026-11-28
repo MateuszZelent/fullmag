@@ -1218,6 +1218,47 @@ void canonical_stt_gpu_plan_reaches_device_prerequisite_after_formula_qualificat
         "canonical Zhang-Li GPU plan must reach device prerequisites after formula qualification");
 }
 
+void gpu_stt_and_sot_masks_use_independent_device_slots() {
+    const std::filesystem::path root = fem_source_root();
+    const std::string mesh_regions =
+        read_text_file(root / "gpu" / "cuda" / "mesh" / "mesh_regions_state.hpp");
+    const std::string state_header =
+        read_text_file(root / "gpu" / "cuda" / "state" / "gpu_state.hpp");
+    const std::string runtime =
+        read_text_file(root / "gpu" / "cuda" / "runtime" / "gpu_state_runtime.cpp");
+    const std::string rk_sot =
+        read_text_file(root / "gpu" / "cuda" / "integrators" / "rk" / "rk_sot_torque.cu");
+    const std::string rk_slonc =
+        read_text_file(root / "gpu" / "cuda" / "integrators" / "rk" / "rk_slonczewski_torque.cu");
+    const std::string rk_plan =
+        read_text_file(root / "gpu" / "cuda" / "integrators" / "rk" / "rk_plan.cpp");
+
+    check(
+        mesh_regions.find("stt_active_node_mask") != std::string::npos &&
+            mesh_regions.find("sot_active_node_mask") != std::string::npos,
+        "GPU mesh_regions must maintain separate stt_active_node_mask and sot_active_node_mask");
+    check(
+        state_header.find("gpu_state_upload_stt_target_mask") != std::string::npos &&
+            state_header.find("gpu_state_upload_sot_target_mask") != std::string::npos,
+        "gpu_state.hpp must expose independent STT and SOT target-mask uploaders");
+    check(
+        runtime.find("gpu_state_upload_stt_target_mask") != std::string::npos &&
+            runtime.find("gpu_state_upload_sot_target_mask") != std::string::npos &&
+            runtime.find("direct_torque_target_mask") == std::string::npos,
+        "gpu_state_runtime.cpp must upload STT and SOT node masks independently without aliasing");
+    check(
+        rk_sot.find("sot_active_node_mask") != std::string::npos &&
+            rk_sot.find("stt_active_node_mask") == std::string::npos,
+        "rk_sot_torque.cu must read sot_active_node_mask rather than aliasing stt_active_node_mask");
+    check(
+        rk_slonc.find("stt_active_node_mask") != std::string::npos &&
+            rk_slonc.find("sot_active_node_mask") == std::string::npos,
+        "rk_slonczewski_torque.cu must read stt_active_node_mask");
+    check(
+        rk_plan.find("sot_active_node_mask") != std::string::npos,
+        "rk_plan.cpp must validate sot_active_node_mask for prescribed SOT");
+}
+
 } // namespace
 
 int main() {
@@ -1253,5 +1294,6 @@ int main() {
     prescribed_sot_plan_import_validates_append_only_descriptor();
     prescribed_sot_envelope_is_evaluated_at_rk_stage_time();
     prescribed_sot_event_alignment_handles_pulse_pwl_and_stage_local_time();
+    gpu_stt_and_sot_masks_use_independent_device_slots();
     return 0;
 }

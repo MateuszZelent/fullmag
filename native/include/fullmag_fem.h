@@ -4410,6 +4410,32 @@ FULLMAG_FEM_API int fullmag_fem_backend_apply_demag_tangent_with_potential_f64(
     uint64_t out_phi_len
 );
 
+/* Explicit managed OpenMPI/PMIx default configuration passed across FFI
+ * before MPI initialization without process-global Rust env mutation. */
+#define FULLMAG_FEM_MANAGED_OPENMPI_CONFIG_ABI_VERSION 1u
+typedef struct {
+    const char *key;
+    const char *value;
+} fullmag_fem_env_default_kv_v1;
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    const fullmag_fem_env_default_kv_v1 *defaults;
+    uint64_t default_count;
+} fullmag_fem_managed_openmpi_config_v1;
+
+FULLMAG_FEM_API int fullmag_fem_configure_managed_openmpi_v1(
+    const fullmag_fem_managed_openmpi_config_v1 *config
+);
+
+/* Read the backend's current physical time in seconds directly from host state
+ * with zero GPU synchronization, field evaluation, or device-to-host transfer. */
+FULLMAG_FEM_API int fullmag_fem_backend_current_time(
+    const fullmag_fem_backend *handle,
+    double *out_time_seconds
+);
+
 FULLMAG_FEM_API int fullmag_fem_backend_snapshot_stats(
     fullmag_fem_backend *handle,
     fullmag_fem_step_stats *out_stats

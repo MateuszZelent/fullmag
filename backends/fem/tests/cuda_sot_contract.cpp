@@ -2,7 +2,9 @@
 
 #include "context.hpp"
 #include "cpu/mfem/interactions/sot.hpp"
+#include "gpu/cuda/integrators/rk/rk_thermal_field.hpp"
 #include "gpu/cuda/interactions/sot/sot_kernels.hpp"
+#include "gpu/cuda/state/gpu_state.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -242,11 +244,206 @@ void canonical_prescribed_sot_matches_cpu_and_independent_oracle()
     }
 }
 
+void gpu_stt_and_sot_target_masks_do_not_alias_on_device()
+{
+    int device_count = 0;
+    const cudaError_t device_status = cudaGetDeviceCount(&device_count);
+    if (device_status != cudaSuccess || device_count == 0) {
+        return;
+    }
+
+    fullmag::fem::FemGpuState state{};
+    fullmag::fem::TransferAudit audit{};
+    std::string error;
+    const std::vector<double> init_m = {
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,
+        1.0, 0.0, 0.0,
+    };
+    check(
+        fullmag::fem::gpu_state_initialize(
+            state,
+            4u,
+            FULLMAG_FEM_INTEGRATOR_RK4,
+            true,
+            false,
+            init_m.data(),
+            static_cast<uint64_t>(init_m.size()),
+            audit,
+            error),
+        error.c_str());
+
+    const std::vector<uint8_t> stt_mask = {1u, 0u, 1u, 0u};
+    const std::vector<uint8_t> sot_mask = {0u, 1u, 0u, 1u};
+    check(
+        fullmag::fem::gpu_state_upload_stt_target_mask(
+            state, stt_mask.data(), static_cast<uint64_t>(stt_mask.size()), audit, error),
+        error.c_str());
+    check(
+        fullmag::fem::gpu_state_upload_sot_target_mask(
+            state, sot_mask.data(), static_cast<uint64_t>(sot_mask.size()), audit, error),
+        error.c_str());
+
+    check(
+        state.mesh_regions.stt_active_node_mask != nullptr &&
+            state.mesh_regions.sot_active_node_mask != nullptr &&
+            state.mesh_regions.stt_active_node_mask != state.mesh_regions.sot_active_node_mask,
+        "STT and SOT active node masks must occupy distinct device allocations");
+    check(
+        state.mesh_regions.stt_active_node_count == 4u &&
+            state.mesh_regions.sot_active_node_count == 4u,
+        "STT and SOT active node mask counts must track independently");
+
+    const auto gpu_stt = copy_from_device(state.mesh_regions.stt_active_node_mask, 4u);
+    const auto gpu_sot = copy_from_device(state.mesh_regions.sot_active_node_mask, 4u);
+    check(gpu_stt == stt_mask, "GPU STT mask bytes must remain uncorrupted by SOT upload");
+    check(gpu_sot == sot_mask, "GPU SOT mask bytes must match uploaded SOT mask");
+
+    fullmag::fem::gpu_state_destroy(state);
+}
+
+#if FULLMAG_HAS_CUDA_RUNTIME
+void gpu_rk_thermal_field_caches_across_stages_and_recomputes_on_dt_or_step()
+{
+    int device_count = 0;
+    const cudaError_t device_status = cudaGetDeviceCount(&device_count);
+    if (device_status != cudaSuccess || device_count == 0) {
+        return;
+    }
+
+    fullmag::fem::Context ctx{};
+    ctx.mesh.n_nodes = 4;
+    ctx.material_fields.material.saturation_magnetisation = 800.0e3;
+    ctx.material_fields.material.exchange_stiffness = 1.3e-11;
+    ctx.material_fields.material.damping = 0.05;
+    ctx.material_fields.material.gyromagnetic_ratio = kGammaMu0;
+    ctx.thermal_brown.temperature = 300.0;
+    ctx.thermal_brown.seed = 424242u;
+    ctx.adaptive_dt.current_dt = 1.0e-13;
+    ctx.state.step_count = 7u;
+
+    const std::vector<double> init_m(12u, 1.0);
+    const std::vector<double> vols(4u, 1.0e-24);
+    const std::vector<uint8_t> mag_mask(4u, 1u);
+    std::string error;
+    check(
+        fullmag::fem::gpu_state_initialize(
+            ctx.gpu_state.device,
+            4u,
+            FULLMAG_FEM_INTEGRATOR_RK45_DP54,
+            true,
+            false,
+            init_m.data(),
+            static_cast<uint64_t>(init_m.size()),
+            ctx.transfer_audit.audit,
+            error),
+        error.c_str());
+    check(
+        fullmag::fem::gpu_state_upload_runtime_coefficients(
+            ctx.gpu_state.device,
+            vols.data(),
+            static_cast<uint64_t>(vols.size()),
+            nullptr,
+            0u,
+            ctx.material_fields.material.saturation_magnetisation,
+            nullptr,
+            0u,
+            ctx.material_fields.material.exchange_stiffness,
+            nullptr,
+            0u,
+            ctx.material_fields.material.damping,
+            nullptr,
+            0u,
+            nullptr,
+            0u,
+            nullptr,
+            0u,
+            0.0,
+            nullptr,
+            0u,
+            0.0,
+            nullptr,
+            0u,
+            1.0,
+            nullptr,
+            0u,
+            nullptr,
+            0u,
+            nullptr,
+            0u,
+            nullptr,
+            0u,
+            nullptr,
+            0u,
+            mag_mask.data(),
+            static_cast<uint64_t>(mag_mask.size()),
+            nullptr,
+            0u,
+            nullptr,
+            0u,
+            ctx.transfer_audit.audit,
+            error),
+        error.c_str());
+
+    std::string reason;
+    check(
+        fullmag::fem::gpu_rk_compute_thermal_field_contribution(ctx, nullptr, 4, reason),
+        reason.c_str());
+    check_cuda(cudaDeviceSynchronize(), "sync thermal stage 0");
+    check(ctx.gpu_state.device.fields.h_therm_kernel_launches == 1u,
+          "first thermal stage must launch kernel once");
+    const auto hx_stage0 = copy_from_device(ctx.gpu_state.device.fields.h_therm.x, 4u);
+
+    // Stages 1..6 + final refresh share (seed, step_count, dt) -> zero additional launches.
+    for (int stage = 1; stage < 7; ++stage) {
+        check(
+            fullmag::fem::gpu_rk_compute_thermal_field_contribution(ctx, nullptr, 4, reason),
+            reason.c_str());
+    }
+    check_cuda(cudaDeviceSynchronize(), "sync cached thermal stages");
+    check(ctx.gpu_state.device.fields.h_therm_kernel_launches == 1u,
+          "repeated RK stages with same (seed, step_count, dt) must hit GPU thermal cache");
+    const auto hx_stage6 = copy_from_device(ctx.gpu_state.device.fields.h_therm.x, 4u);
+    check(hx_stage0 == hx_stage6, "cached GPU thermal field must remain bitwise identical");
+
+    // Adaptive retry with smaller dt must miss cache and scale sigma by sqrt(dt_old / dt_new) = 2.
+    ctx.adaptive_dt.current_dt = 0.25e-13;
+    check(
+        fullmag::fem::gpu_rk_compute_thermal_field_contribution(ctx, nullptr, 4, reason),
+        reason.c_str());
+    check_cuda(cudaDeviceSynchronize(), "sync thermal retry dt");
+    check(ctx.gpu_state.device.fields.h_therm_kernel_launches == 2u,
+          "dt change must invalidate GPU thermal cache and relaunch kernel");
+    const auto hx_retry = copy_from_device(ctx.gpu_state.device.fields.h_therm.x, 4u);
+    for (size_t i = 0; i < 4u; ++i) {
+        check_near(hx_retry[i], 2.0 * hx_stage0[i], "thermal field scales as 1/sqrt(dt) on retry");
+    }
+
+    // Next step advances step_count -> must miss cache and draw a fresh sample.
+    ctx.state.step_count += 1u;
+    check(
+        fullmag::fem::gpu_rk_compute_thermal_field_contribution(ctx, nullptr, 4, reason),
+        reason.c_str());
+    check_cuda(cudaDeviceSynchronize(), "sync thermal next step");
+    check(ctx.gpu_state.device.fields.h_therm_kernel_launches == 3u,
+          "step_count advance must invalidate GPU thermal cache and relaunch kernel");
+    const auto hx_next = copy_from_device(ctx.gpu_state.device.fields.h_therm.x, 4u);
+    check(hx_next != hx_retry, "next step must draw a distinct deterministic thermal field");
+
+    fullmag::fem::gpu_state_destroy(ctx.gpu_state.device);
+}
+#endif
+
 } // namespace
 
 int main()
 {
     canonical_prescribed_sot_matches_cpu_and_independent_oracle();
+    gpu_stt_and_sot_target_masks_do_not_alias_on_device();
+#if FULLMAG_HAS_CUDA_RUNTIME
+    gpu_rk_thermal_field_caches_across_stages_and_recomputes_on_dt_or_step();
+#endif
     std::printf("FEM CUDA prescribed-SOT numeric contract PASS\n");
     return 0;
 }

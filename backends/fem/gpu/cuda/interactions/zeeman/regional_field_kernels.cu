@@ -122,23 +122,22 @@ bool gpu_regional_field_drive_upload(Context &ctx, std::string &error)
     auto &fields = gpu.fields;
     if (!gpu.lifecycle.allocated) return true;
 
-    const uint64_t old_bytes = fields.regional_drive_device_bytes;
-    gpu_regional_field_drive_destroy(fields);
-    if (old_bytes <= gpu.lifecycle.device_bytes) gpu.lifecycle.device_bytes -= old_bytes;
     const uint64_t drive_count = ctx.zeeman.regional_drives.size();
     const uint64_t node_count = gpu.lifecycle.node_count;
     const size_t field_bytes = static_cast<size_t>(node_count) * sizeof(double);
-    if (!cuda_ok(cudaMemset(fields.h_drive.x, 0, field_bytes), "clear uploaded H_drive x", error) ||
-        !cuda_ok(cudaMemset(fields.h_drive.y, 0, field_bytes), "clear uploaded H_drive y", error) ||
-        !cuda_ok(cudaMemset(fields.h_drive.z, 0, field_bytes), "clear uploaded H_drive z", error)) {
-        fields.h_drive_zeroed = false;
-        return false;
-    }
     if (drive_count == 0) {
+        if (!cuda_ok(cudaMemset(fields.h_drive.x, 0, field_bytes), "clear uploaded H_drive x", error) ||
+            !cuda_ok(cudaMemset(fields.h_drive.y, 0, field_bytes), "clear uploaded H_drive y", error) ||
+            !cuda_ok(cudaMemset(fields.h_drive.z, 0, field_bytes), "clear uploaded H_drive z", error)) {
+            return false;
+        }
+        const uint64_t old_bytes = fields.regional_drive_device_bytes;
+        gpu_regional_field_drive_destroy(fields);
+        if (old_bytes <= gpu.lifecycle.device_bytes) gpu.lifecycle.device_bytes -= old_bytes;
         fields.h_drive_zeroed = true;
         return true;
     }
-    fields.h_drive_zeroed = false;
+
     if (node_count != 0 && drive_count > std::numeric_limits<uint64_t>::max() / node_count) {
         error = "regional field drive GPU basis size overflow";
         return false;
@@ -177,40 +176,89 @@ bool gpu_regional_field_drive_upload(Context &ctx, std::string &error)
         }
     }
 
-    uint64_t bytes = 0;
-    if (!gpu_device_allocate_double(fields.regional_drive_basis.x, basis_count, bytes, error) ||
-        !gpu_device_allocate_double(fields.regional_drive_basis.y, basis_count, bytes, error) ||
-        !gpu_device_allocate_double(fields.regional_drive_basis.z, basis_count, bytes, error) ||
-        !gpu_device_allocate_bytes(reinterpret_cast<void **>(&fields.regional_drive_descs),
-            descs.size() * sizeof(RegionalFieldDriveDeviceDesc), bytes, error) ||
+    // Allocate and populate new device buffers before releasing the previously
+    // committed regional-drive buffers so any failure leaves GPU state intact.
+    FemGpuComponentField new_basis{};
+    RegionalFieldDriveDeviceDesc *new_descs = nullptr;
+    double *new_point_times = nullptr;
+    double *new_point_values = nullptr;
+    auto free_drive_buffers = [](FemGpuComponentField &basis,
+                                 RegionalFieldDriveDeviceDesc *&drive_descs,
+                                 double *&times,
+                                 double *&values) {
+        gpu_device_free_component(basis);
+        gpu_device_free_bytes(reinterpret_cast<void *&>(drive_descs));
+        gpu_device_free_double(times);
+        gpu_device_free_double(values);
+    };
+
+    uint64_t new_bytes = 0;
+    if (!gpu_device_allocate_double(new_basis.x, basis_count, new_bytes, error) ||
+        !gpu_device_allocate_double(new_basis.y, basis_count, new_bytes, error) ||
+        !gpu_device_allocate_double(new_basis.z, basis_count, new_bytes, error) ||
+        !gpu_device_allocate_bytes(reinterpret_cast<void **>(&new_descs),
+            descs.size() * sizeof(RegionalFieldDriveDeviceDesc), new_bytes, error) ||
         (!point_times.empty() &&
-            (!gpu_device_allocate_double(fields.regional_drive_point_times, point_times.size(), bytes, error) ||
-             !gpu_device_allocate_double(fields.regional_drive_point_values, point_values.size(), bytes, error)))) {
-        gpu_regional_field_drive_destroy(fields);
+            (!gpu_device_allocate_double(new_point_times, point_times.size(), new_bytes, error) ||
+             !gpu_device_allocate_double(new_point_values, point_values.size(), new_bytes, error)))) {
+        free_drive_buffers(new_basis, new_descs, new_point_times, new_point_values);
         return false;
     }
     const auto copy = [&](void *dst, const void *src, size_t size, const char *label) {
         return size == 0 || cuda_ok(cudaMemcpy(dst, src, size, cudaMemcpyHostToDevice), label, error);
     };
-    if (!copy(fields.regional_drive_basis.x, basis_x.data(), basis_x.size() * sizeof(double), "upload drive basis x") ||
-        !copy(fields.regional_drive_basis.y, basis_y.data(), basis_y.size() * sizeof(double), "upload drive basis y") ||
-        !copy(fields.regional_drive_basis.z, basis_z.data(), basis_z.size() * sizeof(double), "upload drive basis z") ||
-        !copy(fields.regional_drive_descs, descs.data(), descs.size() * sizeof(RegionalFieldDriveDeviceDesc), "upload drive descriptors") ||
-        !copy(fields.regional_drive_point_times, point_times.data(), point_times.size() * sizeof(double), "upload drive PWL times") ||
-        !copy(fields.regional_drive_point_values, point_values.data(), point_values.size() * sizeof(double), "upload drive PWL values")) {
-        gpu_regional_field_drive_destroy(fields);
+    if (!copy(new_basis.x, basis_x.data(), basis_x.size() * sizeof(double), "upload drive basis x") ||
+        !copy(new_basis.y, basis_y.data(), basis_y.size() * sizeof(double), "upload drive basis y") ||
+        !copy(new_basis.z, basis_z.data(), basis_z.size() * sizeof(double), "upload drive basis z") ||
+        !copy(new_descs, descs.data(), descs.size() * sizeof(RegionalFieldDriveDeviceDesc), "upload drive descriptors") ||
+        !copy(new_point_times, point_times.data(), point_times.size() * sizeof(double), "upload drive PWL times") ||
+        !copy(new_point_values, point_values.data(), point_values.size() * sizeof(double), "upload drive PWL values")) {
+        free_drive_buffers(new_basis, new_descs, new_point_times, new_point_values);
         return false;
     }
+
+    FemGpuComponentField old_basis = fields.regional_drive_basis;
+    RegionalFieldDriveDeviceDesc *old_descs = fields.regional_drive_descs;
+    double *old_point_times = fields.regional_drive_point_times;
+    double *old_point_values = fields.regional_drive_point_values;
+    const uint64_t old_count = fields.regional_drive_count;
+    const uint64_t old_point_count = fields.regional_drive_point_count;
+    const uint64_t old_bytes = fields.regional_drive_device_bytes;
+    const bool old_zeroed = fields.h_drive_zeroed;
+
+    fields.regional_drive_basis = new_basis;
+    fields.regional_drive_descs = new_descs;
+    fields.regional_drive_point_times = new_point_times;
+    fields.regional_drive_point_values = new_point_values;
     fields.regional_drive_count = drive_count;
     fields.regional_drive_point_count = point_times.size();
-    fields.regional_drive_device_bytes = bytes;
-    gpu.lifecycle.device_bytes += bytes;
+    fields.regional_drive_device_bytes = new_bytes;
+    fields.h_drive_zeroed = false;
+
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream);
     if (!gpu_regional_field_drive_materialize_and_accumulate(
-            ctx, stream, static_cast<int>(node_count), ctx.state.current_time, false, error)) {
+            ctx, stream, static_cast<int>(node_count), ctx.state.current_time, false, error) ||
+        !cuda_ok(cudaStreamSynchronize(stream), "synchronize initial H_drive materialization", error)) {
+        fields.regional_drive_basis = old_basis;
+        fields.regional_drive_descs = old_descs;
+        fields.regional_drive_point_times = old_point_times;
+        fields.regional_drive_point_values = old_point_values;
+        fields.regional_drive_count = old_count;
+        fields.regional_drive_point_count = old_point_count;
+        fields.regional_drive_device_bytes = old_bytes;
+        fields.h_drive_zeroed = old_zeroed;
+        free_drive_buffers(new_basis, new_descs, new_point_times, new_point_values);
         return false;
     }
-    return cuda_ok(cudaStreamSynchronize(stream), "synchronize initial H_drive materialization", error);
+
+    free_drive_buffers(old_basis, old_descs, old_point_times, old_point_values);
+    if (old_bytes <= gpu.lifecycle.device_bytes) {
+        gpu.lifecycle.device_bytes -= old_bytes;
+    } else {
+        gpu.lifecycle.device_bytes = 0;
+    }
+    gpu.lifecycle.device_bytes += new_bytes;
+    return true;
 }
 
 bool gpu_regional_field_drive_materialize_and_accumulate(

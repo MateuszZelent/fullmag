@@ -1962,6 +1962,8 @@ pub struct fullmag_fdm_cpu_oersted_abi_layout_v1 {
 extern "C" {
     pub fn fullmag_fdm_is_available() -> i32;
 
+    pub fn fullmag_fdm_set_thread_cuda_device(ordinal: i32);
+
     pub fn fullmag_fdm_capability_bits_v1() -> u64;
 
     pub fn fullmag_fdm_backend_create(

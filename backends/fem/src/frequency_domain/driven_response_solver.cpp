@@ -127,24 +127,34 @@ bool append_format(std::string &out, char error_message[128], const char *format
 
 bool production_gpu_frequency_response_uses_hybrid_cpu_poisson() noexcept
 {
-    const char *raw = std::getenv("FULLMAG_FEM_GPU_DEMAG_MODE");
-    if (raw == nullptr) {
+    auto trimmed_env = [](const char *name) -> std::string {
+        const char *raw = std::getenv(name);
+        if (raw == nullptr) {
+            return {};
+        }
+        std::string value(raw);
+        value.erase(
+            value.begin(),
+            std::find_if(
+                value.begin(),
+                value.end(),
+                [](unsigned char ch) { return !std::isspace(ch); }));
+        value.erase(
+            std::find_if(
+                value.rbegin(),
+                value.rend(),
+                [](unsigned char ch) { return !std::isspace(ch); })
+                .base(),
+            value.end());
+        return value;
+    };
+    std::string mode = trimmed_env("FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE");
+    if (mode.empty()) {
+        mode = trimmed_env("FULLMAG_FEM_GPU_DEMAG_MODE");
+    }
+    if (mode.empty()) {
         return false;
     }
-    std::string mode(raw);
-    mode.erase(
-        mode.begin(),
-        std::find_if(
-            mode.begin(),
-            mode.end(),
-            [](unsigned char ch) { return !std::isspace(ch); }));
-    mode.erase(
-        std::find_if(
-            mode.rbegin(),
-            mode.rend(),
-            [](unsigned char ch) { return !std::isspace(ch); })
-            .base(),
-        mode.end());
     std::transform(
         mode.begin(),
         mode.end(),

@@ -41,6 +41,24 @@ uint64_t mix_double(uint64_t seed, double value) noexcept
     return mix_signature(seed, bits);
 }
 
+uint64_t mix_bytes(uint64_t seed, const std::vector<uint8_t> &values) noexcept
+{
+    seed = mix_signature(seed, static_cast<uint64_t>(values.size()));
+    size_t offset = 0;
+    while (offset + sizeof(uint64_t) <= values.size()) {
+        uint64_t word = 0;
+        std::memcpy(&word, values.data() + offset, sizeof(word));
+        seed = mix_signature(seed, word);
+        offset += sizeof(uint64_t);
+    }
+    if (offset < values.size()) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, values.data() + offset, values.size() - offset);
+        seed = mix_signature(seed, tail);
+    }
+    return seed;
+}
+
 bool waveform_kind_is_discontinuous_or_host(uint32_t kind) noexcept
 {
     switch (kind) {
@@ -120,6 +138,10 @@ uint64_t gpu_rk_fsal_operator_signature(const Context &ctx) noexcept
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.anisotropy.uniaxial_enabled));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.anisotropy.cubic_enabled));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.magnetoelastic.enabled));
+    signature = mix_signature(signature, static_cast<uint64_t>(ctx.magnetoelastic.uniform_strain));
+    signature = mix_signature(signature, ctx.magnetoelastic.strain_revision);
+    signature = mix_double(signature, ctx.magnetoelastic.b1);
+    signature = mix_double(signature, ctx.magnetoelastic.b2);
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.zeeman.has_external_field));
     signature = mix_double(signature, ctx.zeeman.external_field_am[0]);
     signature = mix_double(signature, ctx.zeeman.external_field_am[1]);
@@ -156,6 +178,8 @@ uint64_t gpu_rk_fsal_operator_signature(const Context &ctx) noexcept
     signature = mix_double(signature, ctx.stt.stack_normal[1]);
     signature = mix_double(signature, ctx.stt.stack_normal[2]);
     signature = mix_double(signature, ctx.stt.lande_g);
+    signature = mix_bytes(signature, ctx.stt.active_node_mask);
+    signature = mix_bytes(signature, ctx.stt.active_element_mask);
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.sot.enabled));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.sot.formula_version));
     signature = mix_double(signature, ctx.sot.current_density_am2);
@@ -173,9 +197,20 @@ uint64_t gpu_rk_fsal_operator_signature(const Context &ctx) noexcept
     signature = mix_double(signature, ctx.sot.envelope_t_off_s);
     signature = mix_double(signature, ctx.sot.envelope_center_s);
     signature = mix_double(signature, ctx.sot.envelope_bandwidth_hz);
+    signature = mix_signature(
+        signature, static_cast<uint64_t>(ctx.sot.envelope_point_times_s.size()));
+    for (double t : ctx.sot.envelope_point_times_s) {
+        signature = mix_double(signature, t);
+    }
+    signature = mix_signature(
+        signature, static_cast<uint64_t>(ctx.sot.envelope_point_values.size()));
+    for (double v : ctx.sot.envelope_point_values) {
+        signature = mix_double(signature, v);
+    }
     signature = mix_double(signature, ctx.sot.sigma[0]);
     signature = mix_double(signature, ctx.sot.sigma[1]);
     signature = mix_double(signature, ctx.sot.sigma[2]);
+    signature = mix_bytes(signature, ctx.sot.active_node_mask);
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.frozen_spins.enabled()));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.frozen_spins.frozen_count()));
     signature = mix_signature(signature, ctx.gpu_state.device.relaxation.state_generation);

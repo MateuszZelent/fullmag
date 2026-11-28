@@ -17,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <type_traits>
 #include <vector>
 
 namespace fullmag {
@@ -172,6 +173,7 @@ bool context_preflight_single_grid_workspace(
     uint64_t vector_field_count = 10;
     if (reserve_rotated_dmi) ++vector_field_count;
     if (ctx.has_frozen_mask) ++vector_field_count;
+    if (ctx.temperature > 0.0) ++vector_field_count;
     switch (ctx.integrator) {
     case FULLMAG_FDM_INTEGRATOR_DP45:
         vector_field_count += 7;
@@ -624,7 +626,10 @@ static void free_regional_field_drives(Context &ctx) {
     }
     ctx.regional_field_drive_count = 0;
     ctx.regional_field_drive_time_dependent = false;
+    ctx.regional_field_drive_has_discontinuity = false;
     ctx.regional_field_drive_point_count = 0;
+    ctx.regional_field_drive_params_host.clear();
+    ctx.regional_field_drive_points_host.clear();
     ctx.regional_field_drive_host_programs.clear();
     ctx.regional_field_drive_host_time_offsets.clear();
 }
@@ -1090,12 +1095,43 @@ static bool upload_cell_profile(
             return false;
         }
     }
-    return upload_vector_field_aos_f64(
-        ctx,
-        ctx.h_oe_static,
-        field_xyz,
-        ctx.cell_count,
-        label);
+    if (!upload_vector_field_aos_f64(
+            ctx,
+            ctx.h_oe_static,
+            field_xyz,
+            ctx.cell_count,
+            label)) {
+        ctx.h_oe_static_host_valid = false;
+        return false;
+    }
+    const uint64_t n = ctx.cell_count;
+    if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+        ctx.h_oe_static_host_f64_x.resize(n);
+        ctx.h_oe_static_host_f64_y.resize(n);
+        ctx.h_oe_static_host_f64_z.resize(n);
+        ctx.h_oe_static_host_f32_x.clear();
+        ctx.h_oe_static_host_f32_y.clear();
+        ctx.h_oe_static_host_f32_z.clear();
+        for (uint64_t i = 0; i < n; ++i) {
+            ctx.h_oe_static_host_f64_x[i] = field_xyz[i * 3 + 0];
+            ctx.h_oe_static_host_f64_y[i] = field_xyz[i * 3 + 1];
+            ctx.h_oe_static_host_f64_z[i] = field_xyz[i * 3 + 2];
+        }
+    } else {
+        ctx.h_oe_static_host_f32_x.resize(n);
+        ctx.h_oe_static_host_f32_y.resize(n);
+        ctx.h_oe_static_host_f32_z.resize(n);
+        ctx.h_oe_static_host_f64_x.clear();
+        ctx.h_oe_static_host_f64_y.clear();
+        ctx.h_oe_static_host_f64_z.clear();
+        for (uint64_t i = 0; i < n; ++i) {
+            ctx.h_oe_static_host_f32_x[i] = static_cast<float>(field_xyz[i * 3 + 0]);
+            ctx.h_oe_static_host_f32_y[i] = static_cast<float>(field_xyz[i * 3 + 1]);
+            ctx.h_oe_static_host_f32_z[i] = static_cast<float>(field_xyz[i * 3 + 2]);
+        }
+    }
+    ctx.h_oe_static_host_valid = true;
+    return true;
 }
 
 template <typename HostScalar>
@@ -3281,6 +3317,12 @@ bool context_alloc_device(Context &ctx) {
         if (!alloc_vector_field(ctx, ctx.h_oe_static)) return false;
     }
 
+    // Per-step cached stochastic thermal field buffer (allocated only when T > 0)
+    if (ctx.temperature > 0.0) {
+        if (!alloc_vector_field(ctx, ctx.thermal_noise)) return false;
+    }
+    ctx.thermal_noise_cache_valid = false;
+
     // Zero out working buffers
     size_t bytes = ctx.cell_count * scalar_size(ctx.precision);
     cudaMemset(ctx.h_ex.x, 0, bytes);
@@ -3312,6 +3354,11 @@ bool context_alloc_device(Context &ctx) {
     cudaMemset(ctx.work.x, 0, bytes);
     cudaMemset(ctx.work.y, 0, bytes);
     cudaMemset(ctx.work.z, 0, bytes);
+    if (ctx.temperature > 0.0) {
+        cudaMemset(ctx.thermal_noise.x, 0, bytes);
+        cudaMemset(ctx.thermal_noise.y, 0, bytes);
+        cudaMemset(ctx.thermal_noise.z, 0, bytes);
+    }
     cudaMemset(ctx.energy_density, 0, bytes);
 
     if (!initialize_async_field_snapshot_pool(ctx)) return false;
@@ -3371,6 +3418,7 @@ static void restore_pre_step_metadata(Context &ctx) {
     ctx.adaptive_previous_error = ctx.gpu_transport_pre_step_adaptive_previous_error;
     ctx.abm_startup = ctx.gpu_transport_pre_step_abm_startup;
     ctx.abm_last_dt = ctx.gpu_transport_pre_step_abm_last_dt;
+    ctx.thermal_noise_cache_valid = false;
 }
 
 bool context_capture_pre_step_state(Context &ctx) {
@@ -3676,6 +3724,16 @@ void context_free_device(Context &ctx) {
     free_vector_field(ctx.abm_f_n2);
     // Oersted static field
     free_vector_field(ctx.h_oe_static);
+    ctx.h_oe_static_host_f64_x.clear();
+    ctx.h_oe_static_host_f64_y.clear();
+    ctx.h_oe_static_host_f64_z.clear();
+    ctx.h_oe_static_host_f32_x.clear();
+    ctx.h_oe_static_host_f32_y.clear();
+    ctx.h_oe_static_host_f32_z.clear();
+    ctx.h_oe_static_host_valid = false;
+    // Cached per-step thermal noise field
+    free_vector_field(ctx.thermal_noise);
+    ctx.thermal_noise_cache_valid = false;
     // Regional time-domain field drives
     free_regional_field_drives(ctx);
     free_fft_workspace(ctx);
@@ -4927,6 +4985,12 @@ bool context_precompute_oersted_field(Context &ctx) {
         if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMemcpy(h_oe_y)", err); return false; }
         err = cudaMemcpy(ctx.h_oe_static.z, hz.data(), bytes, cudaMemcpyHostToDevice);
         if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMemcpy(h_oe_z)", err); return false; }
+        ctx.h_oe_static_host_f64_x = std::move(hx);
+        ctx.h_oe_static_host_f64_y = std::move(hy);
+        ctx.h_oe_static_host_f64_z = std::move(hz);
+        ctx.h_oe_static_host_f32_x.clear();
+        ctx.h_oe_static_host_f32_y.clear();
+        ctx.h_oe_static_host_f32_z.clear();
     } else {
         // Convert to float and upload
         std::vector<float> hx_f(n), hy_f(n), hz_f(n);
@@ -4942,7 +5006,14 @@ bool context_precompute_oersted_field(Context &ctx) {
         if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMemcpy(h_oe_y)", err); return false; }
         err = cudaMemcpy(ctx.h_oe_static.z, hz_f.data(), bytes, cudaMemcpyHostToDevice);
         if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMemcpy(h_oe_z)", err); return false; }
+        ctx.h_oe_static_host_f32_x = std::move(hx_f);
+        ctx.h_oe_static_host_f32_y = std::move(hy_f);
+        ctx.h_oe_static_host_f32_z = std::move(hz_f);
+        ctx.h_oe_static_host_f64_x.clear();
+        ctx.h_oe_static_host_f64_y.clear();
+        ctx.h_oe_static_host_f64_z.clear();
     }
+    ctx.h_oe_static_host_valid = true;
 
     return true;
 }
@@ -5144,16 +5215,17 @@ bool context_upload_regional_field_drives(
             }
             resolved.point_offset = static_cast<uint64_t>(piecewise_points.size() / 2u);
             resolved.point_count = descriptor.piecewise_point_count;
+            double prev_time_s = 0.0;
             for (uint64_t point = 0; point < descriptor.piecewise_point_count; ++point) {
                 const double time_s = descriptor.piecewise_points[2u * point];
                 const double value = descriptor.piecewise_points[2u * point + 1u];
                 if (!std::isfinite(time_s) || !std::isfinite(value) ||
-                    (!piecewise_points.empty() &&
-                     time_s <= piecewise_points.back())) {
+                    (point > 0 && time_s <= prev_time_s)) {
                     ctx.last_error =
                         "piecewise regional field drive times must be finite and strictly increasing";
                     return false;
                 }
+                prev_time_s = time_s;
                 piecewise_points.push_back(time_s);
                 piecewise_points.push_back(value);
             }
@@ -5314,7 +5386,14 @@ bool context_upload_regional_field_drives(
             }
             return drive.waveform != FULLMAG_FDM_REGIONAL_FIELD_DRIVE_CONSTANT;
         });
+    ctx.regional_field_drive_has_discontinuity = std::any_of(
+        params.begin(), params.end(), [&](const RegionalFieldDriveParams &drive) {
+            return drive.waveform == FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PULSE ||
+                drive.waveform == FULLMAG_FDM_REGIONAL_FIELD_DRIVE_HOST_MULTIPLIER;
+        });
     ctx.regional_field_drive_point_count = static_cast<uint64_t>(piecewise_points.size() / 2u);
+    ctx.regional_field_drive_params_host = std::move(params);
+    ctx.regional_field_drive_points_host = std::move(piecewise_points);
     ctx.regional_field_drive_host_programs = std::move(host_programs);
     ctx.regional_field_drive_host_time_offsets = std::move(host_time_offsets);
     return true;
@@ -5351,6 +5430,65 @@ bool context_upload_regional_field_drives(
     return context_upload_regional_field_drives(ctx, upgraded.data(), drive_count);
 }
 
+static double regional_field_drive_host_stable_sinc(double x) {
+    const double ax = std::fabs(x);
+    if (ax <= 1.0e-4) {
+        const double x2 = x * x;
+        return 1.0 - x2 / 6.0 + x2 * x2 / 120.0;
+    }
+    return std::sin(x) / x;
+}
+
+static double evaluate_regional_field_drive_host_multiplier(
+    const RegionalFieldDriveParams &params,
+    const std::vector<double> &piecewise_points,
+    const RegionalFieldDriveHostMultipliers &host,
+    double evaluation_time_s)
+{
+    constexpr double two_pi = 6.283185307179586476925286766559;
+    const double time_s = evaluation_time_s - params.time_offset_s;
+    switch (params.waveform) {
+    case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_CONSTANT:
+        return 1.0;
+    case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_SINUSOIDAL:
+        return params.offset + std::sin(
+            two_pi * params.frequency_hz * time_s + params.phase_rad);
+    case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PULSE:
+        return time_s >= params.t_on_s && time_s < params.t_off_s ? 1.0 : 0.0;
+    case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PIECEWISE_LINEAR: {
+        if (piecewise_points.empty() || params.point_count == 0) return 0.0;
+        const uint64_t first = 2u * params.point_offset;
+        const uint64_t last = first + 2u * (params.point_count - 1u);
+        if (last + 1u >= piecewise_points.size()) return 0.0;
+        if (time_s <= piecewise_points[first]) return piecewise_points[first + 1u];
+        if (time_s >= piecewise_points[last]) return piecewise_points[last + 1u];
+        uint64_t lo = 0;
+        uint64_t hi = params.point_count - 1u;
+        while (lo + 1u < hi) {
+            const uint64_t mid = lo + (hi - lo) / 2u;
+            if (piecewise_points[first + 2u * mid] <= time_s) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        const uint64_t lower = first + 2u * lo;
+        const uint64_t upper = first + 2u * hi;
+        const double u = (time_s - piecewise_points[lower]) /
+            (piecewise_points[upper] - piecewise_points[lower]);
+        return piecewise_points[lower + 1u] + u *
+            (piecewise_points[upper + 1u] - piecewise_points[lower + 1u]);
+    }
+    case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_SINC_PULSE:
+        return params.amplitude * regional_field_drive_host_stable_sinc(
+            two_pi * params.cutoff_hz * (time_s - params.t0_s));
+    case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_HOST_MULTIPLIER:
+        return host.value[params.host_multiplier_slot];
+    default:
+        return 0.0;
+    }
+}
+
 RegionalFieldDriveHostMultipliers context_regional_field_drive_host_multipliers(
     Context &ctx,
     double evaluation_time_s)
@@ -5376,6 +5514,18 @@ RegionalFieldDriveHostMultipliers context_regional_field_drive_host_multipliers(
         }
         host.value[slot] = value;
     }
+    const uint32_t drive_count = static_cast<uint32_t>(
+        std::min<size_t>(
+            ctx.regional_field_drive_params_host.size(),
+            kMaxPrecomputedRegionalDriveMultipliers));
+    for (uint32_t drive = 0; drive < drive_count; ++drive) {
+        host.precomputed[drive] = evaluate_regional_field_drive_host_multiplier(
+            ctx.regional_field_drive_params_host[drive],
+            ctx.regional_field_drive_points_host,
+            host,
+            evaluation_time_s);
+    }
+    host.precomputed_count = drive_count;
     return host;
 }
 
@@ -5575,16 +5725,38 @@ static bool context_download_field_impl(
                 return true;
             }
             const double scale = oersted_field_scale(ctx, ctx.current_time);
-            for (uint64_t i = 0; i < n; i++) {
-                const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
-                out_xyz[3 * i + 0] = 0.0;
-                out_xyz[3 * i + 1] = 0.0;
-                out_xyz[3 * i + 2] = 0.0;
-                if (!ctx.has_oersted_field || !is_active || scale == 0.0) {
-                    continue;
+            std::fill(out_xyz, out_xyz + (n * 3u), static_cast<HostScalar>(0.0));
+            if (!ctx.has_oersted_field || scale == 0.0) {
+                return true;
+            }
+            if (ctx.h_oe_static_host_valid) {
+                if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE &&
+                    ctx.h_oe_static_host_f64_x.size() == n) {
+                    for (uint64_t i = 0; i < n; ++i) {
+                        const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                        if (!is_active) continue;
+                        out_xyz[3 * i + 0] = static_cast<HostScalar>(scale * ctx.h_oe_static_host_f64_x[i]);
+                        out_xyz[3 * i + 1] = static_cast<HostScalar>(scale * ctx.h_oe_static_host_f64_y[i]);
+                        out_xyz[3 * i + 2] = static_cast<HostScalar>(scale * ctx.h_oe_static_host_f64_z[i]);
+                    }
+                    return true;
+                }
+                if (ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE &&
+                    ctx.h_oe_static_host_f32_x.size() == n) {
+                    for (uint64_t i = 0; i < n; ++i) {
+                        const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                        if (!is_active) continue;
+                        out_xyz[3 * i + 0] = static_cast<HostScalar>(scale * static_cast<double>(ctx.h_oe_static_host_f32_x[i]));
+                        out_xyz[3 * i + 1] = static_cast<HostScalar>(scale * static_cast<double>(ctx.h_oe_static_host_f32_y[i]));
+                        out_xyz[3 * i + 2] = static_cast<HostScalar>(scale * static_cast<double>(ctx.h_oe_static_host_f32_z[i]));
+                    }
+                    return true;
                 }
             }
-            const DeviceVectorField *oe_field = ctx.has_oersted_field ? &ctx.h_oe_static : nullptr;
+            const DeviceVectorField *oe_field = &ctx.h_oe_static;
+            if (oe_field->x == nullptr || oe_field->y == nullptr || oe_field->z == nullptr) {
+                return true;
+            }
             auto copy_components = [&](auto tag) -> bool {
                 using DeviceScalar = decltype(tag);
                 std::vector<DeviceScalar> hx(n), hy(n), hz(n);
@@ -5622,6 +5794,40 @@ static bool context_download_field_impl(
         }
         case FULLMAG_FDM_OBSERVABLE_H_EXT: {
             if (ctx.has_static_external_field_profile) {
+                if (ctx.h_oe_static_host_valid) {
+                    if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE &&
+                        ctx.h_oe_static_host_f64_x.size() == n) {
+                        for (uint64_t i = 0; i < n; ++i) {
+                            const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                            out_xyz[3u * i + 0] = is_active
+                                ? static_cast<HostScalar>(ctx.external_field[0] + ctx.h_oe_static_host_f64_x[i])
+                                : static_cast<HostScalar>(0.0);
+                            out_xyz[3u * i + 1] = is_active
+                                ? static_cast<HostScalar>(ctx.external_field[1] + ctx.h_oe_static_host_f64_y[i])
+                                : static_cast<HostScalar>(0.0);
+                            out_xyz[3u * i + 2] = is_active
+                                ? static_cast<HostScalar>(ctx.external_field[2] + ctx.h_oe_static_host_f64_z[i])
+                                : static_cast<HostScalar>(0.0);
+                        }
+                        return true;
+                    }
+                    if (ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE &&
+                        ctx.h_oe_static_host_f32_x.size() == n) {
+                        for (uint64_t i = 0; i < n; ++i) {
+                            const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                            out_xyz[3u * i + 0] = is_active
+                                ? static_cast<HostScalar>(ctx.external_field[0] + static_cast<double>(ctx.h_oe_static_host_f32_x[i]))
+                                : static_cast<HostScalar>(0.0);
+                            out_xyz[3u * i + 1] = is_active
+                                ? static_cast<HostScalar>(ctx.external_field[1] + static_cast<double>(ctx.h_oe_static_host_f32_y[i]))
+                                : static_cast<HostScalar>(0.0);
+                            out_xyz[3u * i + 2] = is_active
+                                ? static_cast<HostScalar>(ctx.external_field[2] + static_cast<double>(ctx.h_oe_static_host_f32_z[i]))
+                                : static_cast<HostScalar>(0.0);
+                        }
+                        return true;
+                    }
+                }
                 const DeviceVectorField *profile = &ctx.h_oe_static;
                 auto copy_profile = [&](auto tag) -> bool {
                     using DeviceScalar = decltype(tag);
@@ -6088,22 +6294,48 @@ static bool context_download_field_preview_impl(
                 const DeviceVectorField *profile = &ctx.h_oe_static;
                 auto copy_profile_preview = [&](auto tag) -> bool {
                     using DeviceScalar = decltype(tag);
-                    std::vector<DeviceScalar> hx(ctx.cell_count), hy(ctx.cell_count), hz(ctx.cell_count);
-                    size_t bytes = ctx.cell_count * sizeof(DeviceScalar);
-                    cudaError_t err = cudaMemcpy(hx.data(), profile->x, bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) {
-                        set_cuda_error(ctx, "cudaMemcpy(h_ext_profile_preview.x)", err);
-                        return false;
+                    const DeviceScalar *hx_ptr = nullptr;
+                    const DeviceScalar *hy_ptr = nullptr;
+                    const DeviceScalar *hz_ptr = nullptr;
+                    std::vector<DeviceScalar> hx, hy, hz;
+                    if constexpr (std::is_same_v<DeviceScalar, double>) {
+                        if (ctx.h_oe_static_host_valid &&
+                            ctx.h_oe_static_host_f64_x.size() == ctx.cell_count) {
+                            hx_ptr = ctx.h_oe_static_host_f64_x.data();
+                            hy_ptr = ctx.h_oe_static_host_f64_y.data();
+                            hz_ptr = ctx.h_oe_static_host_f64_z.data();
+                        }
+                    } else {
+                        if (ctx.h_oe_static_host_valid &&
+                            ctx.h_oe_static_host_f32_x.size() == ctx.cell_count) {
+                            hx_ptr = ctx.h_oe_static_host_f32_x.data();
+                            hy_ptr = ctx.h_oe_static_host_f32_y.data();
+                            hz_ptr = ctx.h_oe_static_host_f32_z.data();
+                        }
                     }
-                    err = cudaMemcpy(hy.data(), profile->y, bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) {
-                        set_cuda_error(ctx, "cudaMemcpy(h_ext_profile_preview.y)", err);
-                        return false;
-                    }
-                    err = cudaMemcpy(hz.data(), profile->z, bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) {
-                        set_cuda_error(ctx, "cudaMemcpy(h_ext_profile_preview.z)", err);
-                        return false;
+                    if (hx_ptr == nullptr) {
+                        hx.resize(ctx.cell_count);
+                        hy.resize(ctx.cell_count);
+                        hz.resize(ctx.cell_count);
+                        size_t bytes = ctx.cell_count * sizeof(DeviceScalar);
+                        cudaError_t err = cudaMemcpy(hx.data(), profile->x, bytes, cudaMemcpyDeviceToHost);
+                        if (err != cudaSuccess) {
+                            set_cuda_error(ctx, "cudaMemcpy(h_ext_profile_preview.x)", err);
+                            return false;
+                        }
+                        err = cudaMemcpy(hy.data(), profile->y, bytes, cudaMemcpyDeviceToHost);
+                        if (err != cudaSuccess) {
+                            set_cuda_error(ctx, "cudaMemcpy(h_ext_profile_preview.y)", err);
+                            return false;
+                        }
+                        err = cudaMemcpy(hz.data(), profile->z, bytes, cudaMemcpyDeviceToHost);
+                        if (err != cudaSuccess) {
+                            set_cuda_error(ctx, "cudaMemcpy(h_ext_profile_preview.z)", err);
+                            return false;
+                        }
+                        hx_ptr = hx.data();
+                        hy_ptr = hy.data();
+                        hz_ptr = hz.data();
                     }
                     for (uint32_t pz = 0; pz < preview_nz; ++pz) {
                         uint32_t z_start = z_origin + pz * z_stride;
@@ -6139,9 +6371,9 @@ static bool context_download_field_preview_impl(
                                             bool is_active =
                                                 !ctx.has_active_mask || ctx.active_mask_host[index] != 0;
                                             if (is_active) {
-                                                profile_x += static_cast<double>(hx[index]);
-                                                profile_y += static_cast<double>(hy[index]);
-                                                profile_z += static_cast<double>(hz[index]);
+                                                profile_x += static_cast<double>(hx_ptr[index]);
+                                                profile_y += static_cast<double>(hy_ptr[index]);
+                                                profile_z += static_cast<double>(hz_ptr[index]);
                                                 active_count += 1.0;
                                             }
                                             count += 1.0;
@@ -6465,7 +6697,7 @@ AsyncFieldSnapshot *context_begin_async_field_snapshot(
             field = &ctx.h_eff_visual;
             break;
         case FULLMAG_FDM_OBSERVABLE_H_OE:
-            if (ctx.has_static_external_field_profile) {
+            if (ctx.has_static_external_field_profile || !ctx.has_oersted_field) {
                 if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
                     auto *host = reinterpret_cast<double *>(snapshot->host_soa);
                     std::fill(host, host + (ctx.cell_count * 3u), 0.0);
@@ -6477,52 +6709,86 @@ AsyncFieldSnapshot *context_begin_async_field_snapshot(
                 return snapshot;
             }
             if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
-                if (!ctx.has_oersted_field) {
-                    auto *host = reinterpret_cast<double *>(snapshot->host_soa);
+                auto *host = reinterpret_cast<double *>(snapshot->host_soa);
+                const double scale = oersted_field_scale(ctx, ctx.current_time);
+                if (scale == 0.0) {
                     std::fill(host, host + (ctx.cell_count * 3u), 0.0);
                     snapshot->needs_wait = false;
                     return snapshot;
                 }
-                std::vector<double> hx(ctx.cell_count), hy(ctx.cell_count), hz(ctx.cell_count);
-                err = cudaMemcpy(hx.data(), ctx.h_oe_static.x, component_bytes, cudaMemcpyDeviceToHost);
-                if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_oe_x)", err);
-                err = cudaMemcpy(hy.data(), ctx.h_oe_static.y, component_bytes, cudaMemcpyDeviceToHost);
-                if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_oe_y)", err);
-                err = cudaMemcpy(hz.data(), ctx.h_oe_static.z, component_bytes, cudaMemcpyDeviceToHost);
-                if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_oe_z)", err);
-                auto *host = reinterpret_cast<double *>(snapshot->host_soa);
-                const double scale = oersted_field_scale(ctx, ctx.current_time);
+                if (ctx.h_oe_static_host_valid &&
+                    ctx.h_oe_static_host_f64_x.size() == ctx.cell_count) {
+                    for (uint64_t i = 0; i < ctx.cell_count; ++i) {
+                        const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                        host[i] = is_active ? ctx.h_oe_static_host_f64_x[i] * scale : 0.0;
+                        host[ctx.cell_count + i] =
+                            is_active ? ctx.h_oe_static_host_f64_y[i] * scale : 0.0;
+                        host[(ctx.cell_count * 2u) + i] =
+                            is_active ? ctx.h_oe_static_host_f64_z[i] * scale : 0.0;
+                    }
+                    snapshot->needs_wait = false;
+                    return snapshot;
+                }
+                // Fallback if h_oe_static was populated directly on device: stream into
+                // pinned host_soa asynchronously on io_stream without temporary vectors.
+                err = cudaMemcpyAsync(host, ctx.h_oe_static.x, component_bytes,
+                                      cudaMemcpyDeviceToHost, io_stream);
+                if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_oe_x)", err);
+                err = cudaMemcpyAsync(host + ctx.cell_count, ctx.h_oe_static.y, component_bytes,
+                                      cudaMemcpyDeviceToHost, io_stream);
+                if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_oe_y)", err);
+                err = cudaMemcpyAsync(host + (ctx.cell_count * 2u), ctx.h_oe_static.z, component_bytes,
+                                      cudaMemcpyDeviceToHost, io_stream);
+                if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_oe_z)", err);
+                err = cudaStreamSynchronize(io_stream);
+                if (err != cudaSuccess) return fail("cudaStreamSynchronize(snapshot.h_oe)", err);
                 for (uint64_t i = 0; i < ctx.cell_count; ++i) {
                     const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
-                    host[i] = (ctx.has_oersted_field && is_active) ? hx[i] * scale : 0.0;
+                    host[i] = is_active ? host[i] * scale : 0.0;
                     host[ctx.cell_count + i] =
-                        (ctx.has_oersted_field && is_active) ? hy[i] * scale : 0.0;
+                        is_active ? host[ctx.cell_count + i] * scale : 0.0;
                     host[(ctx.cell_count * 2u) + i] =
-                        (ctx.has_oersted_field && is_active) ? hz[i] * scale : 0.0;
+                        is_active ? host[(ctx.cell_count * 2u) + i] * scale : 0.0;
                 }
             } else {
-                if (!ctx.has_oersted_field) {
-                    auto *host = reinterpret_cast<float *>(snapshot->host_soa);
+                auto *host = reinterpret_cast<float *>(snapshot->host_soa);
+                const float scale = static_cast<float>(oersted_field_scale(ctx, ctx.current_time));
+                if (scale == 0.0f) {
                     std::fill(host, host + (ctx.cell_count * 3u), 0.0f);
                     snapshot->needs_wait = false;
                     return snapshot;
                 }
-                std::vector<float> hx(ctx.cell_count), hy(ctx.cell_count), hz(ctx.cell_count);
-                err = cudaMemcpy(hx.data(), ctx.h_oe_static.x, component_bytes, cudaMemcpyDeviceToHost);
-                if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_oe_x)", err);
-                err = cudaMemcpy(hy.data(), ctx.h_oe_static.y, component_bytes, cudaMemcpyDeviceToHost);
-                if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_oe_y)", err);
-                err = cudaMemcpy(hz.data(), ctx.h_oe_static.z, component_bytes, cudaMemcpyDeviceToHost);
-                if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_oe_z)", err);
-                auto *host = reinterpret_cast<float *>(snapshot->host_soa);
-                const float scale = static_cast<float>(oersted_field_scale(ctx, ctx.current_time));
+                if (ctx.h_oe_static_host_valid &&
+                    ctx.h_oe_static_host_f32_x.size() == ctx.cell_count) {
+                    for (uint64_t i = 0; i < ctx.cell_count; ++i) {
+                        const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                        host[i] = is_active ? ctx.h_oe_static_host_f32_x[i] * scale : 0.0f;
+                        host[ctx.cell_count + i] =
+                            is_active ? ctx.h_oe_static_host_f32_y[i] * scale : 0.0f;
+                        host[(ctx.cell_count * 2u) + i] =
+                            is_active ? ctx.h_oe_static_host_f32_z[i] * scale : 0.0f;
+                    }
+                    snapshot->needs_wait = false;
+                    return snapshot;
+                }
+                err = cudaMemcpyAsync(host, ctx.h_oe_static.x, component_bytes,
+                                      cudaMemcpyDeviceToHost, io_stream);
+                if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_oe_x)", err);
+                err = cudaMemcpyAsync(host + ctx.cell_count, ctx.h_oe_static.y, component_bytes,
+                                      cudaMemcpyDeviceToHost, io_stream);
+                if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_oe_y)", err);
+                err = cudaMemcpyAsync(host + (ctx.cell_count * 2u), ctx.h_oe_static.z, component_bytes,
+                                      cudaMemcpyDeviceToHost, io_stream);
+                if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_oe_z)", err);
+                err = cudaStreamSynchronize(io_stream);
+                if (err != cudaSuccess) return fail("cudaStreamSynchronize(snapshot.h_oe)", err);
                 for (uint64_t i = 0; i < ctx.cell_count; ++i) {
                     const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
-                    host[i] = (ctx.has_oersted_field && is_active) ? hx[i] * scale : 0.0f;
+                    host[i] = is_active ? host[i] * scale : 0.0f;
                     host[ctx.cell_count + i] =
-                        (ctx.has_oersted_field && is_active) ? hy[i] * scale : 0.0f;
+                        is_active ? host[ctx.cell_count + i] * scale : 0.0f;
                     host[(ctx.cell_count * 2u) + i] =
-                        (ctx.has_oersted_field && is_active) ? hz[i] * scale : 0.0f;
+                        is_active ? host[(ctx.cell_count * 2u) + i] * scale : 0.0f;
                 }
             }
             snapshot->needs_wait = false;
@@ -6530,34 +6796,76 @@ AsyncFieldSnapshot *context_begin_async_field_snapshot(
         case FULLMAG_FDM_OBSERVABLE_H_EXT:
             if (ctx.has_static_external_field_profile) {
                 if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
-                    std::vector<double> hx(ctx.cell_count), hy(ctx.cell_count), hz(ctx.cell_count);
-                    err = cudaMemcpy(hx.data(), ctx.h_oe_static.x, component_bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_ext_profile_x)", err);
-                    err = cudaMemcpy(hy.data(), ctx.h_oe_static.y, component_bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_ext_profile_y)", err);
-                    err = cudaMemcpy(hz.data(), ctx.h_oe_static.z, component_bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_ext_profile_z)", err);
                     auto *host = reinterpret_cast<double *>(snapshot->host_soa);
+                    if (ctx.h_oe_static_host_valid &&
+                        ctx.h_oe_static_host_f64_x.size() == ctx.cell_count) {
+                        for (uint64_t i = 0; i < ctx.cell_count; ++i) {
+                            const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                            host[i] = is_active ? ctx.external_field[0] + ctx.h_oe_static_host_f64_x[i] : 0.0;
+                            host[ctx.cell_count + i] =
+                                is_active ? ctx.external_field[1] + ctx.h_oe_static_host_f64_y[i] : 0.0;
+                            host[(ctx.cell_count * 2u) + i] =
+                                is_active ? ctx.external_field[2] + ctx.h_oe_static_host_f64_z[i] : 0.0;
+                        }
+                        snapshot->needs_wait = false;
+                        return snapshot;
+                    }
+                    err = cudaMemcpyAsync(host, ctx.h_oe_static.x, component_bytes,
+                                          cudaMemcpyDeviceToHost, io_stream);
+                    if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_ext_profile_x)", err);
+                    err = cudaMemcpyAsync(host + ctx.cell_count, ctx.h_oe_static.y, component_bytes,
+                                          cudaMemcpyDeviceToHost, io_stream);
+                    if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_ext_profile_y)", err);
+                    err = cudaMemcpyAsync(host + (ctx.cell_count * 2u), ctx.h_oe_static.z, component_bytes,
+                                          cudaMemcpyDeviceToHost, io_stream);
+                    if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_ext_profile_z)", err);
+                    err = cudaStreamSynchronize(io_stream);
+                    if (err != cudaSuccess) return fail("cudaStreamSynchronize(snapshot.h_ext_profile)", err);
                     for (uint64_t i = 0; i < ctx.cell_count; ++i) {
                         const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
-                        host[i] = is_active ? ctx.external_field[0] + hx[i] : 0.0;
-                        host[ctx.cell_count + i] = is_active ? ctx.external_field[1] + hy[i] : 0.0;
-                        host[(ctx.cell_count * 2u) + i] = is_active ? ctx.external_field[2] + hz[i] : 0.0;
+                        host[i] = is_active ? ctx.external_field[0] + host[i] : 0.0;
+                        host[ctx.cell_count + i] =
+                            is_active ? ctx.external_field[1] + host[ctx.cell_count + i] : 0.0;
+                        host[(ctx.cell_count * 2u) + i] =
+                            is_active ? ctx.external_field[2] + host[(ctx.cell_count * 2u) + i] : 0.0;
                     }
                 } else {
-                    std::vector<float> hx(ctx.cell_count), hy(ctx.cell_count), hz(ctx.cell_count);
-                    err = cudaMemcpy(hx.data(), ctx.h_oe_static.x, component_bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_ext_profile_x)", err);
-                    err = cudaMemcpy(hy.data(), ctx.h_oe_static.y, component_bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_ext_profile_y)", err);
-                    err = cudaMemcpy(hz.data(), ctx.h_oe_static.z, component_bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_ext_profile_z)", err);
                     auto *host = reinterpret_cast<float *>(snapshot->host_soa);
+                    if (ctx.h_oe_static_host_valid &&
+                        ctx.h_oe_static_host_f32_x.size() == ctx.cell_count) {
+                        for (uint64_t i = 0; i < ctx.cell_count; ++i) {
+                            const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                            host[i] = is_active
+                                ? static_cast<float>(ctx.external_field[0]) + ctx.h_oe_static_host_f32_x[i]
+                                : 0.0f;
+                            host[ctx.cell_count + i] = is_active
+                                ? static_cast<float>(ctx.external_field[1]) + ctx.h_oe_static_host_f32_y[i]
+                                : 0.0f;
+                            host[(ctx.cell_count * 2u) + i] = is_active
+                                ? static_cast<float>(ctx.external_field[2]) + ctx.h_oe_static_host_f32_z[i]
+                                : 0.0f;
+                        }
+                        snapshot->needs_wait = false;
+                        return snapshot;
+                    }
+                    err = cudaMemcpyAsync(host, ctx.h_oe_static.x, component_bytes,
+                                          cudaMemcpyDeviceToHost, io_stream);
+                    if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_ext_profile_x)", err);
+                    err = cudaMemcpyAsync(host + ctx.cell_count, ctx.h_oe_static.y, component_bytes,
+                                          cudaMemcpyDeviceToHost, io_stream);
+                    if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_ext_profile_y)", err);
+                    err = cudaMemcpyAsync(host + (ctx.cell_count * 2u), ctx.h_oe_static.z, component_bytes,
+                                          cudaMemcpyDeviceToHost, io_stream);
+                    if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_ext_profile_z)", err);
+                    err = cudaStreamSynchronize(io_stream);
+                    if (err != cudaSuccess) return fail("cudaStreamSynchronize(snapshot.h_ext_profile)", err);
                     for (uint64_t i = 0; i < ctx.cell_count; ++i) {
                         const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
-                        host[i] = is_active ? static_cast<float>(ctx.external_field[0]) + hx[i] : 0.0f;
-                        host[ctx.cell_count + i] = is_active ? static_cast<float>(ctx.external_field[1]) + hy[i] : 0.0f;
-                        host[(ctx.cell_count * 2u) + i] = is_active ? static_cast<float>(ctx.external_field[2]) + hz[i] : 0.0f;
+                        host[i] = is_active ? static_cast<float>(ctx.external_field[0]) + host[i] : 0.0f;
+                        host[ctx.cell_count + i] =
+                            is_active ? static_cast<float>(ctx.external_field[1]) + host[ctx.cell_count + i] : 0.0f;
+                        host[(ctx.cell_count * 2u) + i] =
+                            is_active ? static_cast<float>(ctx.external_field[2]) + host[(ctx.cell_count * 2u) + i] : 0.0f;
                     }
                 }
                 snapshot->needs_wait = false;
@@ -7255,37 +7563,39 @@ bool context_refresh_energy_density_observable(
     const bool wants_anisotropy =
         wants_total || observable == FULLMAG_FDM_OBSERVABLE_EDEN_ANI;
 
+    uint64_t required_mask = 0;
     if (wants_exchange && ctx.enable_exchange) {
-        if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
-            launch_exchange_field_fp64(ctx);
-        } else {
-            launch_exchange_field_fp32(ctx);
-        }
-        if (!ctx.last_error.empty()) return false;
+        required_mask |= OBSERVABLE_ENDPOINT_H_EX;
     }
     if (wants_demag && ctx.enable_demag) {
-        if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
-            launch_demag_field_fp64(ctx);
-        } else {
-            launch_demag_field_fp32(ctx);
-        }
-        if (!ctx.last_error.empty()) return false;
+        required_mask |= OBSERVABLE_ENDPOINT_H_DEMAG;
     }
     if (wants_anisotropy &&
         (ctx.has_uniaxial_anisotropy || ctx.has_cubic_anisotropy)) {
-        if (!context_ensure_observable_fields(
-                ctx, OBSERVABLE_ENDPOINT_H_ANI)) return false;
-        // The anisotropy kernels currently use the legacy default stream.
-        // Synchronize it before the scalar kernel is queued on the compute
-        // stream so the materialized value cannot observe stale H_ani data.
-        const cudaError_t err = cudaStreamSynchronize(nullptr);
+        required_mask |= OBSERVABLE_ENDPOINT_H_ANI;
+    }
+
+    const uint64_t refresh_exec_before =
+        ctx.endpoint_field_cache.refresh_execution_count;
+    if (required_mask != 0 &&
+        !context_ensure_observable_fields(ctx, required_mask)) {
+        return false;
+    }
+
+    // launch_energy_density_observable calls context_begin_compute_stream_work,
+    // which GPU-orders default-stream producers (exchange/anisotropy) before the
+    // energy-density kernel on ctx.compute_stream without stalling the default stream.
+    if (!launch_energy_density_observable(ctx, observable)) {
+        return false;
+    }
+    if (ctx.endpoint_field_cache.refresh_execution_count != refresh_exec_before) {
+        const cudaError_t err = cudaStreamSynchronize(context_compute_stream(ctx));
         if (err != cudaSuccess) {
-            set_cuda_error(ctx, "cudaStreamSynchronize(anisotropy)", err);
+            set_cuda_error(ctx, "cudaStreamSynchronize(energy_density)", err);
             return false;
         }
     }
-
-    return launch_energy_density_observable(ctx, observable);
+    return true;
 }
 
 } // namespace fdm

@@ -1401,6 +1401,15 @@ typedef struct FULLMAG_FDM_BINDING_ALIGN8 fullmag_fdm_gpu_transport_llg_binding_
  */
 int fullmag_fdm_is_available(void);
 
+/**
+ * Configure a thread-local CUDA device ordinal override for FDM backend
+ * availability probes and handle creation on the calling thread.
+ * Explicit environment variables (`FULLMAG_FDM_GPU_INDEX`,
+ * `FULLMAG_CUDA_DEVICE_INDEX`) take precedence over the thread-local override.
+ * Passing a negative ordinal clears the thread-local override.
+ */
+void fullmag_fdm_set_thread_cuda_device(int32_t ordinal);
+
 /** Return supported append-only FDM feature bits for ABI v1. */
 uint64_t fullmag_fdm_capability_bits_v1(void);
 

@@ -49,8 +49,8 @@ bool gpu_rk_add_prescribed_sot_torque(
         return false;
     }
     if (!ctx.sot.active_node_mask.empty() &&
-        (gpu.mesh_regions.stt_active_node_mask == nullptr ||
-            gpu.mesh_regions.stt_active_node_count != static_cast<uint64_t>(ctx.mesh.n_nodes))) {
+        (gpu.mesh_regions.sot_active_node_mask == nullptr ||
+            gpu.mesh_regions.sot_active_node_count != static_cast<uint64_t>(ctx.mesh.n_nodes))) {
         reason = "GPU RK prescribed SOT requires the canonical target-node mask on device";
         return false;
     }
@@ -61,7 +61,7 @@ bool gpu_rk_add_prescribed_sot_torque(
         gpu.materials.ms,
         gpu.materials.alpha,
         gpu.mesh_regions.magnetic_node_mask,
-        gpu.mesh_regions.stt_active_node_mask,
+        gpu.mesh_regions.sot_active_node_mask,
         rhs.x,
         rhs.y,
         rhs.z,
