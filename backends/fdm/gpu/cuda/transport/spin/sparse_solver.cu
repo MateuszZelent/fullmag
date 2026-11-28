@@ -1390,6 +1390,30 @@ bool same_grid(const Triple<uint64_t> &left, const Triple<uint64_t> &right) {
     return left[0] == right[0] && left[1] == right[1] && left[2] == right[2];
 }
 
+bool same_owner_and_shape(const Operator &input, const HierarchyCache &hierarchy) {
+    return hierarchy.valid &&
+        hierarchy.operator_revision == input.operator_revision &&
+        hierarchy.geometry_token == input.geometry_token &&
+        same_grid(hierarchy.fine_grid, input.grid) &&
+        hierarchy.cell_size[0] == input.cell_size[0] &&
+        hierarchy.cell_size[1] == input.cell_size[1] &&
+        hierarchy.cell_size[2] == input.cell_size[2];
+}
+
+uint64_t coarse_workspace_values(const HierarchyCache &hierarchy) {
+    uint64_t cells = 0;
+    for (uint32_t level = 1; level < hierarchy.level_count; ++level)
+        cells += hierarchy.levels[level].cells;
+    return 15 * cells;
+}
+
+bool workspace_matches(const Workspace &workspace, uint64_t unknowns,
+                       uint64_t coarse_values) {
+    return workspace.basis != nullptr && workspace.owned_bytes != 0 &&
+        workspace.reduction_blocks != 0 && workspace.vector_unknowns == unknowns &&
+        workspace.coarse_vector_values == coarse_values;
+}
+
 bool same_digest(const uint8_t left[32], const uint8_t right[32]) {
     return std::memcmp(left, right, 32) == 0;
 }
@@ -1417,14 +1441,12 @@ uint32_t allocate_workspace(const Operator &input,
                             const HierarchyCache &hierarchy,
                             Workspace *workspace) {
     const uint64_t unknowns = 3 * cells_of(input.grid);
-    if (workspace->vector_unknowns == unknowns && workspace->basis != nullptr)
+    const uint64_t coarse_values = coarse_workspace_values(hierarchy);
+    if (workspace_matches(*workspace, unknowns, coarse_values))
         return ok;
     release(workspace);
     workspace->vector_unknowns = unknowns;
-    uint64_t coarse_cells_sum = 0;
-    for (uint32_t level = 1; level < hierarchy.level_count; ++level)
-        coarse_cells_sum += hierarchy.levels[level].cells;
-    workspace->coarse_vector_values = 15 * coarse_cells_sum;
+    workspace->coarse_vector_values = coarse_values;
     int device = 0;
     cudaDeviceProp properties{};
     if (cudaGetDevice(&device) != cudaSuccess ||
@@ -1451,7 +1473,7 @@ uint32_t allocate_workspace(const Operator &input,
         return resource_limit;
     }
 
-    // All slices have the same lifetime and are released before field output.
+    // All slices share the lifetime of the owning workspace.
     // The result records need no stricter alignment than the double slices.
     static_assert(alignof(DeviceResult) <= alignof(double));
     static_assert(alignof(DevicePreconditionerAudit) <= alignof(double));
@@ -1515,6 +1537,13 @@ cudaError_t enqueue_initial_residual(const Operator &input, cudaStream_t stream,
         arguments, kThreads * sizeof(double), stream);
 }
 
+bool can_reuse_workspace(const Operator &input, const HierarchyCache &hierarchy,
+                         const Workspace &workspace) noexcept {
+    return input.geometry_token != nullptr && same_owner_and_shape(input, hierarchy) &&
+        workspace_matches(workspace, 3 * cells_of(input.grid),
+                          coarse_workspace_values(hierarchy));
+}
+
 uint32_t prepare(const Operator &input, cudaStream_t stream,
                  HierarchyCache *hierarchy, Workspace *workspace,
                  BuildMetrics *metrics) noexcept {
@@ -1523,14 +1552,8 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
         return invalid_argument;
     const uint64_t cells = cells_of(input.grid);
     const uint64_t unknowns = 3 * cells;
-    const bool same_owner_and_shape = hierarchy->valid &&
-        hierarchy->operator_revision == input.operator_revision &&
-        hierarchy->geometry_token == input.geometry_token &&
-        same_grid(hierarchy->fine_grid, input.grid) &&
-        hierarchy->cell_size[0] == input.cell_size[0] &&
-        hierarchy->cell_size[1] == input.cell_size[1] &&
-        hierarchy->cell_size[2] == input.cell_size[2];
-    if (same_owner_and_shape &&
+    const bool same_geometry = same_owner_and_shape(input, *hierarchy);
+    if (same_geometry &&
         same_digest(hierarchy->operator_digest, input.operator_digest)) {
         const uint32_t workspace_status =
             allocate_workspace(input, *hierarchy, workspace);
@@ -1545,15 +1568,18 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
         return metrics->peak_device_bytes <= input.resolved_device_budget_bytes
             ? ok : resource_limit;
     }
-    release(workspace);
-    const bool refresh_geometry = same_owner_and_shape && input.geometry_token != nullptr;
-    if (!refresh_geometry) release(hierarchy);
+    const bool refresh_geometry = same_geometry && input.geometry_token != nullptr;
+    if (!refresh_geometry) {
+        release(workspace);
+        release(hierarchy);
+    }
     hierarchy->valid = false;
 
     cudaEvent_t begin = nullptr;
     cudaEvent_t end = nullptr;
     if (cudaEventCreate(&begin) != cudaSuccess || cudaEventCreate(&end) != cudaSuccess) {
         if (begin != nullptr) (void)cudaEventDestroy(begin);
+        release(workspace);
         release(hierarchy);
         return cuda_failure;
     }
@@ -1575,6 +1601,7 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
         if (cudaPeekAtLastError() != cudaSuccess) {
             (void)cudaEventDestroy(begin);
             (void)cudaEventDestroy(end);
+            release(workspace);
             release(hierarchy);
             return cuda_failure;
         }

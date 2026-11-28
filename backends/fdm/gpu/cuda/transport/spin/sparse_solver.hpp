@@ -170,6 +170,10 @@ cudaError_t enqueue_initial_residual(const Operator &input, cudaStream_t stream,
                                      uint32_t blocks,
                                      double *result_and_scratch) noexcept;
 
+// A fixed geometry permits numeric AMG refresh without reallocating scratch.
+bool can_reuse_workspace(const Operator &input, const HierarchyCache &hierarchy,
+                         const Workspace &workspace) noexcept;
+
 uint32_t prepare(const Operator &input, cudaStream_t stream,
                  HierarchyCache *hierarchy, Workspace *workspace,
                  BuildMetrics *metrics) noexcept;

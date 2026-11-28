@@ -25,6 +25,8 @@
 namespace charge = fullmag::fdm::cpu::transport::v1;
 namespace spin = fullmag::fdm::cpu::transport::spin::v1;
 
+extern "C" uint32_t fullmag_fdm_gpu_transport_test_spin_workspace_bytes_v1(
+    fullmag_fdm_gpu_transport_context_handle_v1, uint64_t *);
 extern "C" uint32_t fullmag_fdm_gpu_transport_test_spin_audit_v1(
     fullmag_fdm_gpu_transport_context_handle_v1,
     uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *,
@@ -569,6 +571,14 @@ SpinAudit spin_audit(fullmag_fdm_gpu_transport_context_handle_v1 context) {
     return audit;
 }
 
+uint64_t spin_workspace_bytes(fullmag_fdm_gpu_transport_context_handle_v1 context) {
+    uint64_t bytes = 0;
+    require(fullmag_fdm_gpu_transport_test_spin_workspace_bytes_v1(context, &bytes) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+            "spin Krylov workspace audit failed");
+    return bytes;
+}
+
 std::vector<double> read_llg_m(fullmag_fdm_backend *llg, uint64_t count) {
     std::vector<double> result(3 * count);
     require(fullmag_fdm_backend_copy_field_f64(
@@ -878,8 +888,14 @@ void verify_bound_rk4_checkpoint_continuation(
     require(fullmag_fdm_backend_llg_checkpoint_export_v4(
                 continuous, llg_checkpoint.data(), size, &llg_metadata) ==
                 FULLMAG_FDM_OK, "bound LLG checkpoint export failed");
+    if (nonzero_seed) {
+        require(spin_workspace_bytes(binding.transport_context) > 0,
+                "accepted RK4 step discarded its Krylov workspace");
+    }
     const auto spin_checkpoint = require_bound_spin_checkpoint(
         binding.transport_context, snapshot, descriptor.descriptor_digest);
+    require(spin_workspace_bytes(binding.transport_context) == 0,
+            "full spin observation retained the Krylov workspace");
     const auto source = host_view(spin_checkpoint.payload.data(),
                                   spin_checkpoint.payload.size(), 1);
 

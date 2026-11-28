@@ -4289,6 +4289,21 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_test_charge_warm_start_readback_v1
     return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
 }
 
+extern "C" uint32_t fullmag_fdm_gpu_transport_test_spin_workspace_bytes_v1(
+    fullmag_fdm_gpu_transport_context_handle_v1 context, uint64_t *bytes) {
+    if (bytes == nullptr) return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
+    std::lock_guard<std::mutex> lock(registry_mutex);
+    if (context.registry_cookie != kCookie || context.type_tag != kContextTag ||
+        context.slot >= slots.size())
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+    const Slot &slot = slots[context.slot];
+    if (!same(context, context.slot, slot.generation) || !slot.active ||
+        slot.spin_solve_active)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+    *bytes = slot.spin_sparse_state.workspace.owned_bytes;
+    return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
+}
+
 extern "C" uint32_t fullmag_fdm_gpu_transport_test_spin_audit_v1(
     fullmag_fdm_gpu_transport_context_handle_v1 context,
     uint64_t *hierarchy_build_count, uint64_t *hierarchy_cache_hit_count,
