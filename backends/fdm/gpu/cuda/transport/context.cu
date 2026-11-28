@@ -64,6 +64,27 @@ struct LegacyChargeFaceV1 {
 };
 static_assert(sizeof(LegacyChargeFaceV1) == 40);
 
+struct SpinTorqueFsalKey {
+    bool valid = false;
+    uint64_t accepted_state_revision = 0;
+    uint64_t rhs_transport_revision = 0;
+    uint64_t gpu_transport_owner_id = 0;
+    uint64_t charge_snapshot_slot = UINT64_MAX;
+    uint64_t charge_snapshot_generation = 0;
+    uint64_t accepted_sequence = 0;
+    uint64_t source_revision = 0;
+    uint64_t operator_revision = 0;
+    uint64_t relative_tolerance_bits = 0;
+    uint64_t max_iterations = 0;
+    std::array<uint8_t, 32> candidate_digest{};
+};
+
+uint64_t double_bits_u64(double value) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
 struct Slot {
     uint64_t generation = 0;
     bool active = false;
@@ -115,17 +136,27 @@ struct Slot {
     ChargeBuffers accepted{};
     SpinBuffers spin_accepted{};
     SpinBuffers spin_trial{};
+    SpinBuffers spin_endpoint_spare{};
     SpinSparseState spin_sparse_state{};
+    size_t cached_device_free_bytes = 0;
+    size_t cached_device_total_bytes = 0;
+    bool cached_device_memory_valid = false;
     double *llg_m_stage = nullptr;
     double *llg_torque = nullptr;
+    double *llg_accepted_torque = nullptr;
     uint64_t llg_cells = 0;
     cudaEvent_t llg_m_ready = nullptr;
     cudaEvent_t llg_torque_ready = nullptr;
     uint64_t llg_stage_evaluation_count = 0;
+    uint64_t llg_torque_fsal_hit_count = 0;
     uint64_t llg_binding_owner_id = 0;
     uint64_t llg_binding_snapshot_slot = UINT64_MAX;
     uint64_t llg_binding_snapshot_generation = 0;
+    uint64_t llg_bound_state_revision = 0;
+    uint64_t llg_accepted_seed_state_revision = 0;
     bool llg_torque_in_flight = false;
+    bool llg_torque_fsal_hit_in_flight = false;
+    SpinTorqueFsalKey llg_accepted_torque_key{};
     bool llg_step_transaction_active = false;
     uint64_t llg_step_attempt_id = 0;
     bool llg_step_has_stage_time = false;
@@ -352,21 +383,32 @@ void release_spin_sparse_state(SpinSparseState &state) {
     fullmag::fdm::gpu::transport::spin::release(state);
 }
 
+void reset_llg_torque_fsal_cache(Slot &slot) {
+    slot.llg_accepted_torque_key = {};
+    slot.llg_torque_fsal_hit_in_flight = false;
+}
+
 void release_llg_binding_storage(Slot &slot) {
     if (slot.llg_m_ready != nullptr) (void)cudaEventDestroy(slot.llg_m_ready);
     if (slot.llg_torque_ready != nullptr) (void)cudaEventDestroy(slot.llg_torque_ready);
     if (slot.llg_m_stage != nullptr) (void)cudaFree(slot.llg_m_stage);
     if (slot.llg_torque != nullptr) (void)cudaFree(slot.llg_torque);
+    if (slot.llg_accepted_torque != nullptr) (void)cudaFree(slot.llg_accepted_torque);
     slot.llg_m_ready = nullptr;
     slot.llg_torque_ready = nullptr;
     slot.llg_m_stage = nullptr;
     slot.llg_torque = nullptr;
+    slot.llg_accepted_torque = nullptr;
     slot.llg_cells = 0;
     slot.llg_stage_evaluation_count = 0;
+    slot.llg_torque_fsal_hit_count = 0;
     slot.llg_binding_owner_id = 0;
     slot.llg_binding_snapshot_slot = UINT64_MAX;
     slot.llg_binding_snapshot_generation = 0;
+    slot.llg_bound_state_revision = 0;
+    slot.llg_accepted_seed_state_revision = 0;
     slot.llg_torque_in_flight = false;
+    reset_llg_torque_fsal_cache(slot);
     slot.llg_step_transaction_active = false;
     slot.llg_step_attempt_id = 0;
     slot.llg_step_has_stage_time = false;
@@ -892,14 +934,19 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_context_create_v1(
         slot.spin_sparse_state = {};
         slot.llg_m_stage = nullptr;
         slot.llg_torque = nullptr;
+        slot.llg_accepted_torque = nullptr;
         slot.llg_cells = 0;
         slot.llg_m_ready = nullptr;
         slot.llg_torque_ready = nullptr;
         slot.llg_stage_evaluation_count = 0;
+        slot.llg_torque_fsal_hit_count = 0;
         slot.llg_binding_owner_id = 0;
         slot.llg_binding_snapshot_slot = UINT64_MAX;
         slot.llg_binding_snapshot_generation = 0;
+        slot.llg_bound_state_revision = 0;
+        slot.llg_accepted_seed_state_revision = 0;
         slot.llg_torque_in_flight = false;
+        reset_llg_torque_fsal_cache(slot);
         slot.llg_step_transaction_active = false;
         slot.llg_step_attempt_id = 0;
         slot.llg_step_has_stage_time = false;
@@ -911,6 +958,10 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_context_create_v1(
         slot.spin_solve_active = false;
         slot.spin_solve_token = 0;
         release_spin_buffers(slot.spin_trial);
+        release_spin_buffers(slot.spin_endpoint_spare);
+        slot.cached_device_free_bytes = 0;
+        slot.cached_device_total_bytes = 0;
+        slot.cached_device_memory_valid = false;
         reset_spin_trial_metadata(slot);
         slot.spin_accepted_commit_count = 0;
         slot.spin_failed_rollback_count = 0;
@@ -981,7 +1032,9 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_context_destroy_v1(
     release_charge_buffers(slot.accepted);
     release_spin_buffers(slot.spin_accepted);
     release_spin_buffers(slot.spin_trial);
+    release_spin_buffers(slot.spin_endpoint_spare);
     release_spin_sparse_state(slot.spin_sparse_state);
+    slot.cached_device_memory_valid = false;
     release_charge_hierarchy(slot.hierarchy_cache);
     release_llg_binding_storage(slot);
     if (cudaStreamDestroy(slot.stream) != cudaSuccess) {
@@ -2263,6 +2316,7 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
     snapshot.parent_generation = context.generation;
     snapshot.accepted = parent.provisional;
     parent.provisional = {};
+    release_spin_buffers(snapshot.spin_endpoint_spare);
     snapshot.source_revision = parent.source_revision;
     snapshot.descriptor_revision = parent.descriptor_revision;
     snapshot.candidate_digest = content_digest;
@@ -2326,17 +2380,28 @@ static spin::SolveInput spin_snapshot_input(const Slot &parent, const Slot &snap
         charge.cells * sizeof(uint8_t) +
         (8 * charge.cells + charge.jx_count + charge.jy_count + charge.jz_count +
          4 * charge.interface_count) * sizeof(double) +
-        snapshot.spin_accepted.owned_bytes + snapshot.spin_trial.owned_bytes;
+        snapshot.spin_accepted.owned_bytes + snapshot.spin_trial.owned_bytes +
+        snapshot.spin_endpoint_spare.owned_bytes;
     for (uint64_t bytes : parent.static_payload_bytes)
         input.resident_external_bytes += bytes;
     return input;
 }
 
-static bool attach_spin_device_memory(spin::SolveInput &input) {
+static bool attach_spin_device_memory(
+    Slot &parent, spin::SolveInput &input, bool allow_cached = false) {
     size_t free_bytes = 0;
     size_t total_bytes = 0;
-    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes > total_bytes)
-        return false;
+    if (allow_cached && parent.cached_device_memory_valid) {
+        free_bytes = parent.cached_device_free_bytes;
+        total_bytes = parent.cached_device_total_bytes;
+    } else {
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess ||
+            free_bytes > total_bytes)
+            return false;
+        parent.cached_device_free_bytes = free_bytes;
+        parent.cached_device_total_bytes = total_bytes;
+        parent.cached_device_memory_valid = true;
+    }
     input.free_device_bytes = free_bytes;
     input.total_device_bytes = total_bytes;
     input.static_baseline_bytes = total_bytes - free_bytes;
@@ -2353,13 +2418,16 @@ static uint32_t materialize_accepted_spin(Slot &parent, Slot &snapshot) {
     if (cudaSetDevice(parent.device) != cudaSuccess)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
 
+    release_spin_buffers(snapshot.spin_endpoint_spare);
+    parent.cached_device_memory_valid = false;
     auto input = spin_snapshot_input(parent, snapshot);
     input.sparse_state = &parent.spin_sparse_state;
-    if (!attach_spin_device_memory(input))
+    if (!attach_spin_device_memory(parent, input, false))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     spin::SolveOutput output{};
     const uint32_t status = spin::materialize_endpoint(
         input, snapshot.spin_accepted, snapshot.spin_hierarchy_digest.data(), &output);
+    parent.cached_device_memory_valid = false;
     if (status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK)
         return status;
 
@@ -2474,7 +2542,20 @@ static uint32_t solve_steady_spin_impl(
     if (cudaSetDevice(parent.device) != cudaSuccess)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
 
+    const uint64_t retained_endpoint_bytes =
+        vector_values <= UINT64_MAX / (3 * sizeof(double))
+            ? 3 * vector_values * sizeof(double)
+            : 0;
+    const bool can_reuse_spare =
+        transactional && output_mode == spin::SolveOutputMode::RetainEndpoint &&
+        retained_endpoint_bytes != 0 &&
+        snapshot.spin_endpoint_spare.retained_endpoint != nullptr &&
+        snapshot.spin_endpoint_spare.owned_bytes == retained_endpoint_bytes;
     auto input = spin_snapshot_input(parent, snapshot);
+    if (can_reuse_spare &&
+        input.resident_external_bytes >= snapshot.spin_endpoint_spare.owned_bytes) {
+        input.resident_external_bytes -= snapshot.spin_endpoint_spare.owned_bytes;
+    }
     input.m_stage = reinterpret_cast<const double *>(static_cast<uintptr_t>(m_view->address));
     input.torque_destination = reinterpret_cast<double *>(
         static_cast<uintptr_t>(torque_view->address));
@@ -2508,12 +2589,27 @@ static uint32_t solve_steady_spin_impl(
         : snapshot.spin_accepted.owned_bytes;
     input.tracked_resident_bytes =
         input.resident_external_bytes - input.old_accepted_bytes;
-    if (!attach_spin_device_memory(input))
+    const bool allow_cached_device_memory =
+        transactional && parent.allocator_limit == 0 &&
+        parent.spin_sparse_state.storage.cells == cells &&
+        parent.spin_sparse_state.storage.interface_count ==
+            parent.static_views_host[2].element_count &&
+        parent.spin_sparse_state.workspace.basis != nullptr &&
+        parent.spin_sparse_state.workspace_reusable &&
+        (output_mode == spin::SolveOutputMode::TorqueOnly || can_reuse_spare);
+    if (!attach_spin_device_memory(parent, input, allow_cached_device_memory))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     if (parent.spin_solve_active || parent.spin_solve_token == UINT64_MAX)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     if (!reserve_telemetry_sequences(parent, 5))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    SpinBuffers spare_endpoint{};
+    if (can_reuse_spare) {
+        spare_endpoint = snapshot.spin_endpoint_spare;
+        snapshot.spin_endpoint_spare = {};
+        input.reusable_retained_endpoint = spare_endpoint.retained_endpoint;
+        input.reusable_retained_endpoint_bytes = spare_endpoint.owned_bytes;
+    }
     const uint64_t solve_token = ++parent.spin_solve_token;
     const uint64_t context_generation = parent.generation;
     const uint64_t snapshot_generation = snapshot.generation;
@@ -2544,7 +2640,24 @@ static uint32_t solve_steady_spin_impl(
         !snapshot.active || snapshot.generation != snapshot_generation ||
         !parent.spin_solve_active || parent.spin_solve_token != solve_token) {
         release_spin_buffers(output.buffers);
+        if (!output.reused_retained_endpoint)
+            release_spin_buffers(spare_endpoint);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+    }
+    if (output.reused_retained_endpoint) {
+        spare_endpoint = {};
+    } else if (spare_endpoint.retained_endpoint != nullptr) {
+        if (status == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+            snapshot.spin_endpoint_spare.retained_endpoint == nullptr) {
+            snapshot.spin_endpoint_spare = spare_endpoint;
+            spare_endpoint = {};
+        } else {
+            release_spin_buffers(spare_endpoint);
+        }
+    }
+    if (!allow_cached_device_memory ||
+        status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
+        parent.cached_device_memory_valid = false;
     }
     parent.spin_solve_active = false;
     parent.spin_memory_plan = output.memory_plan;
@@ -3781,6 +3894,7 @@ uint32_t checkpoint_import_impl(
         snapshot.accepted_sequence = data.accepted_sequence; snapshot.iterations = data.iterations;
         snapshot.component_balance = data.component_balance; snapshot.physical_residual = data.physical_residual;
         snapshot.candidate_digest = data.snapshot_digest; snapshot.snapshot_lineage = data.lineage;
+        release_spin_buffers(snapshot.spin_endpoint_spare);
         if (restore_spin) {
             snapshot.spin_accepted = restored_spin;
             snapshot.spin_iterations = spin_data.iterations;
@@ -4018,6 +4132,7 @@ extern "C" uint32_t fullmag_fdm_gpu_charge_snapshot_destroy_v1(
     release_charge_buffers(slot.accepted);
     release_spin_buffers(slot.spin_accepted);
     release_spin_buffers(slot.spin_trial);
+    release_spin_buffers(slot.spin_endpoint_spare);
     slot.active = false;
     slot.tombstone = true;
     slot.parent_slot = UINT64_MAX;
@@ -4404,7 +4519,10 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_test_retry_llg_drain_v1(
         if (snapshot.active &&
             snapshot.generation == slot.llg_binding_snapshot_generation) {
             release_spin_buffers(snapshot.spin_trial);
+            release_spin_buffers(snapshot.spin_endpoint_spare);
             release_spin_sparse_state(slot.spin_sparse_state);
+            slot.cached_device_memory_valid = false;
+            reset_llg_torque_fsal_cache(slot);
             ++slot.spin_failed_rollback_count;
             slot.llg_step_transaction_active = false;
             slot.llg_step_attempt_id = 0;
@@ -4475,18 +4593,20 @@ namespace {
 
 bool ensure_llg_binding_storage(Slot &slot, uint64_t cells) {
     if (slot.llg_cells == cells && slot.llg_m_stage != nullptr &&
-        slot.llg_torque != nullptr && slot.llg_m_ready != nullptr &&
-        slot.llg_torque_ready != nullptr) {
+        slot.llg_torque != nullptr && slot.llg_accepted_torque != nullptr &&
+        slot.llg_m_ready != nullptr && slot.llg_torque_ready != nullptr) {
         return true;
     }
     release_llg_binding_storage(slot);
-    if (cells == 0 || cells > UINT64_MAX / (6 * sizeof(double))) return false;
-    const uint64_t owned_bytes = 6 * cells * sizeof(double);
+    if (cells == 0 || cells > UINT64_MAX / (9 * sizeof(double))) return false;
+    const uint64_t owned_bytes = 9 * cells * sizeof(double);
     if (slot.allocator_limit != 0 && owned_bytes > slot.allocator_limit) return false;
     const size_t vector_bytes = static_cast<size_t>(3 * cells * sizeof(double));
     if (cudaMalloc(reinterpret_cast<void **>(&slot.llg_m_stage), vector_bytes) !=
             cudaSuccess ||
         cudaMalloc(reinterpret_cast<void **>(&slot.llg_torque), vector_bytes) !=
+            cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void **>(&slot.llg_accepted_torque), vector_bytes) !=
             cudaSuccess ||
         cudaEventCreateWithFlags(&slot.llg_m_ready, cudaEventDisableTiming) !=
             cudaSuccess ||
@@ -4497,6 +4617,26 @@ bool ensure_llg_binding_storage(Slot &slot, uint64_t cells) {
     }
     slot.llg_cells = cells;
     return true;
+}
+
+bool torque_fsal_key_matches(
+    const SpinTorqueFsalKey &key,
+    const Context &ctx,
+    const fullmag_fdm_gpu_transport_llg_binding_v1 &binding,
+    const Slot &snapshot)
+{
+    return key.valid &&
+        key.accepted_state_revision == ctx.accepted_state_revision &&
+        key.rhs_transport_revision == ctx.rhs_transport_revision &&
+        key.gpu_transport_owner_id == ctx.gpu_transport_owner_id &&
+        key.charge_snapshot_slot == binding.charge_snapshot.slot &&
+        key.charge_snapshot_generation == binding.charge_snapshot.generation &&
+        key.accepted_sequence == binding.accepted_sequence &&
+        key.source_revision == binding.source_revision &&
+        key.operator_revision == binding.operator_revision &&
+        key.relative_tolerance_bits == double_bits_u64(binding.relative_tolerance) &&
+        key.max_iterations == binding.max_iterations &&
+        key.candidate_digest == snapshot.candidate_digest;
 }
 
 bool device_field_matches(const DeviceVectorField &field, int device) {
@@ -4600,6 +4740,7 @@ bool evaluate_bound_gpu_transport_rhs(
     const auto binding = ctx.gpu_transport_rhs.descriptor;
     fullmag_fdm_gpu_transport_buffer_view_v1 m_view{};
     fullmag_fdm_gpu_transport_buffer_view_v1 torque_buffer_view{};
+    bool accepted_seed_valid = false;
     {
         std::lock_guard<std::mutex> lock(registry_mutex);
         const auto &context = binding.transport_context;
@@ -4643,6 +4784,7 @@ bool evaluate_bound_gpu_transport_rhs(
                 "GPU transport LLG stage time or attempt ordering is invalid";
             return false;
         }
+        const bool had_stage_time = parent.llg_step_has_stage_time;
         parent.llg_step_has_stage_time = true;
         parent.llg_step_last_stage_time = t_stage;
         if (parent.test_fail_llg_attempt_id == attempt_id &&
@@ -4652,6 +4794,53 @@ bool evaluate_bound_gpu_transport_rhs(
             ctx.last_error = "test-injected late GPU transport stage failure";
             return false;
         }
+        // FSAL stage-5 -> stage-1 transport torque reuse: when an explicit RK
+        // step begins on the exact committed state and binding tuple, reuse
+        // the double-buffered committed endpoint torque directly.
+        const bool integrator_stage1_is_accepted_m =
+            ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK4 ||
+            ctx.integrator == FULLMAG_FDM_INTEGRATOR_HEUN ||
+            ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
+            ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45;
+        if (role == GpuTransportStageRole::Rhs &&
+            stage_id == 1 &&
+            !had_stage_time &&
+            t_stage == ctx.current_time &&
+            integrator_stage1_is_accepted_m &&
+            parent.llg_accepted_torque != nullptr &&
+            torque_fsal_key_matches(
+                parent.llg_accepted_torque_key, ctx, binding, snapshot)) {
+            if (!reserve_telemetry_sequences(parent, 1)) {
+                ctx.last_error = "GPU transport telemetry sequence space exhausted";
+                return false;
+            }
+            parent.llg_torque_in_flight = true;
+            parent.llg_torque_fsal_hit_in_flight = true;
+            torque_view.x = parent.llg_accepted_torque;
+            torque_view.y = parent.llg_accepted_torque + ctx.cell_count;
+            torque_view.z = parent.llg_accepted_torque + 2 * ctx.cell_count;
+            append_charge_telemetry(
+                parent, FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
+                FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVED_TRANSPORT_RHS,
+                FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_SUCCESS,
+                0, 0, 1, attempt_id, stage_id, 0,
+                snapshot.spin_deterministic_compute_digest.data());
+            if (!import_transport_receipt_telemetry(ctx, parent)) {
+                parent.llg_torque_in_flight = false;
+                parent.llg_torque_fsal_hit_in_flight = false;
+                return false;
+            }
+            ctx.gpu_transport_test_completion_fault = parent.test_llg_completion_fault;
+            parent.test_llg_completion_fault = 0;
+            ++parent.llg_stage_evaluation_count;
+            ++parent.llg_torque_fsal_hit_count;
+            return true;
+        }
+        accepted_seed_valid =
+            ctx.step_count != 0 &&
+            (parent.llg_accepted_seed_state_revision == ctx.accepted_state_revision ||
+             (parent.llg_accepted_seed_state_revision == 0 &&
+              parent.llg_bound_state_revision == ctx.accepted_state_revision));
         if (cudaSetDevice(parent.device) != cudaSuccess ||
             cudaEventRecord(parent.llg_m_ready, context_compute_stream(ctx)) !=
                 cudaSuccess ||
@@ -4689,6 +4878,7 @@ bool evaluate_bound_gpu_transport_rhs(
         torque_buffer_view.pointer_space =
             FULLMAG_FDM_GPU_TRANSPORT_POINTER_SPACE_DEVICE_WRITE_ONLY;
         parent.llg_torque_in_flight = true;
+        parent.llg_torque_fsal_hit_in_flight = false;
     }
 
     fullmag_fdm_gpu_steady_spin_solve_request_v1 request{};
@@ -4717,7 +4907,7 @@ bool evaluate_bound_gpu_transport_rhs(
     const auto output_mode = role == GpuTransportStageRole::EndpointCandidate
         ? spin::SolveOutputMode::RetainEndpoint : spin::SolveOutputMode::TorqueOnly;
     const uint32_t status = solve_steady_spin_impl(
-        &request, &result, output_mode, ctx.step_count != 0);
+        &request, &result, output_mode, accepted_seed_valid);
     if (status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
         cudaStream_t transport_stream = nullptr;
         int device = -1;
@@ -4866,7 +5056,10 @@ bool context_bind_gpu_transport_rhs(
     parent.llg_binding_owner_id = ctx.gpu_transport_owner_id;
     parent.llg_binding_snapshot_slot = snapshot_handle.slot;
     parent.llg_binding_snapshot_generation = snapshot_handle.generation;
+    parent.llg_bound_state_revision = ctx.accepted_state_revision;
+    parent.llg_accepted_seed_state_revision = 0;
     parent.llg_torque_in_flight = false;
+    reset_llg_torque_fsal_cache(parent);
     ctx.gpu_transport_rhs.descriptor = binding;
     ctx.gpu_transport_rhs.evaluate = &evaluate_bound_gpu_transport_rhs;
     ctx.gpu_transport_rhs.torque_view = {};
@@ -4893,8 +5086,23 @@ bool context_unbind_gpu_transport_rhs(Context &ctx) {
         parent.spin_solve_active) {
         return false;
     }
+    if (parent.device >= 0) {
+        (void)cudaSetDevice(parent.device);
+        (void)cudaStreamSynchronize(context_compute_stream(ctx));
+    }
     const bool telemetry_imported =
         import_transport_receipt_telemetry(ctx, parent);
+    if (parent.llg_binding_snapshot_slot < slots.size()) {
+        Slot &bound_snapshot = slots[parent.llg_binding_snapshot_slot];
+        if (bound_snapshot.active &&
+            bound_snapshot.generation == parent.llg_binding_snapshot_generation) {
+            release_spin_buffers(bound_snapshot.spin_endpoint_spare);
+        }
+    }
+    parent.cached_device_memory_valid = false;
+    reset_llg_torque_fsal_cache(parent);
+    parent.llg_bound_state_revision = 0;
+    parent.llg_accepted_seed_state_revision = 0;
     parent.llg_binding_owner_id = 0;
     parent.llg_binding_snapshot_slot = UINT64_MAX;
     parent.llg_binding_snapshot_generation = 0;
@@ -4955,8 +5163,15 @@ bool context_retry_gpu_transport_step(Context &ctx) {
         snapshot.generation != binding.charge_snapshot.generation) {
         return false;
     }
+    if (parent.device >= 0) {
+        (void)cudaSetDevice(parent.device);
+        (void)cudaStreamSynchronize(context_compute_stream(ctx));
+    }
     release_spin_buffers(snapshot.spin_trial);
+    release_spin_buffers(snapshot.spin_endpoint_spare);
     release_spin_sparse_state(parent.spin_sparse_state);
+    parent.cached_device_memory_valid = false;
+    reset_llg_torque_fsal_cache(parent);
     ++parent.spin_failed_rollback_count;
     reset_spin_trial_metadata(parent);
     parent.test_last_retry_sparse_state_empty =
@@ -4989,6 +5204,23 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_test_retry_reset_audit_v1(
     return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
 }
 
+extern "C" uint32_t fullmag_fdm_gpu_transport_test_torque_fsal_hits_v1(
+    fullmag_fdm_gpu_transport_context_handle_v1 context,
+    uint64_t *hit_count)
+{
+    if (hit_count == nullptr)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
+    std::lock_guard<std::mutex> lock(registry_mutex);
+    if (context.registry_cookie != kCookie || context.type_tag != kContextTag ||
+        context.slot >= slots.size())
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+    const Slot &slot = slots[context.slot];
+    if (!same(context, context.slot, slot.generation) || !slot.active)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+    *hit_count = slot.llg_torque_fsal_hit_count;
+    return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
+}
+
 bool context_commit_gpu_transport_step(Context &ctx) {
     if (!ctx.gpu_transport_rhs.active) {
         ctx.gpu_transport_active_attempt_id = 0;
@@ -5011,9 +5243,49 @@ bool context_commit_gpu_transport_step(Context &ctx) {
         parent.llg_step_last_stage_time != ctx.pending_time ||
         !snapshot.active || snapshot.generation != binding.charge_snapshot.generation ||
         snapshot.spin_trial.retained_endpoint == nullptr) return false;
-    release_spin_buffers(snapshot.spin_accepted);
+    const bool reuse_old_endpoint =
+        snapshot.spin_accepted.retained_endpoint != nullptr &&
+        snapshot.spin_accepted.mu_x == nullptr;
+    if (reuse_old_endpoint) {
+        release_spin_buffers(snapshot.spin_endpoint_spare);
+        snapshot.spin_endpoint_spare = snapshot.spin_accepted;
+        snapshot.spin_accepted = {};
+    } else {
+        release_spin_buffers(snapshot.spin_accepted);
+    }
     snapshot.spin_accepted = snapshot.spin_trial;
     snapshot.spin_trial = {};
+    // Double-buffered swap: parent.llg_torque holds the accepted endpoint's
+    // converged torque and becomes the read-only FSAL torque for the next step.
+    if (parent.llg_accepted_torque != nullptr && parent.llg_torque != nullptr) {
+        std::swap(parent.llg_accepted_torque, parent.llg_torque);
+        const uint64_t committed_state_revision = ctx.accepted_state_revision + 1;
+        parent.llg_accepted_torque_key = {};
+        parent.llg_accepted_torque_key.valid = true;
+        parent.llg_accepted_torque_key.accepted_state_revision =
+            committed_state_revision;
+        parent.llg_accepted_torque_key.rhs_transport_revision =
+            ctx.rhs_transport_revision;
+        parent.llg_accepted_torque_key.gpu_transport_owner_id =
+            ctx.gpu_transport_owner_id;
+        parent.llg_accepted_torque_key.charge_snapshot_slot =
+            binding.charge_snapshot.slot;
+        parent.llg_accepted_torque_key.charge_snapshot_generation =
+            binding.charge_snapshot.generation;
+        parent.llg_accepted_torque_key.accepted_sequence =
+            binding.accepted_sequence;
+        parent.llg_accepted_torque_key.source_revision = binding.source_revision;
+        parent.llg_accepted_torque_key.operator_revision =
+            binding.operator_revision;
+        parent.llg_accepted_torque_key.relative_tolerance_bits =
+            double_bits_u64(binding.relative_tolerance);
+        parent.llg_accepted_torque_key.max_iterations = binding.max_iterations;
+        parent.llg_accepted_torque_key.candidate_digest =
+            snapshot.candidate_digest;
+        parent.llg_accepted_seed_state_revision = committed_state_revision;
+    } else {
+        reset_llg_torque_fsal_cache(parent);
+    }
     ++parent.spin_accepted_commit_count;
     parent.spin_hierarchy_build_count += parent.spin_trial_hierarchy_build_count;
     parent.spin_hierarchy_cache_hit_count += parent.spin_trial_hierarchy_cache_hit_count;
@@ -5058,11 +5330,18 @@ bool context_rollback_gpu_transport_step(Context &ctx) {
     if (parent.llg_binding_owner_id != ctx.gpu_transport_owner_id ||
         !parent.llg_step_transaction_active || parent.llg_torque_in_flight ||
         !snapshot.active) return false;
+    if (parent.device >= 0) {
+        (void)cudaSetDevice(parent.device);
+        (void)cudaStreamSynchronize(context_compute_stream(ctx));
+    }
     release_spin_buffers(snapshot.spin_trial);
+    release_spin_buffers(snapshot.spin_endpoint_spare);
     // Sparse operator/hierarchy/workspace state is mutated while solving trial
     // stages.  It is not accepted scientific state, so a rejected outer step
     // discards it explicitly; retry rebuilds from the accepted snapshot.
     release_spin_sparse_state(parent.spin_sparse_state);
+    parent.cached_device_memory_valid = false;
+    reset_llg_torque_fsal_cache(parent);
     ++parent.spin_failed_rollback_count;
     parent.llg_step_transaction_active = false;
     parent.llg_step_attempt_id = 0;
@@ -5128,6 +5407,13 @@ bool context_complete_gpu_transport_rhs(Context &ctx) {
             !parent.llg_torque_in_flight) {
             return false;
         }
+        if (parent.llg_torque_fsal_hit_in_flight &&
+            ctx.gpu_transport_test_completion_fault == 0) {
+            parent.llg_torque_in_flight = false;
+            parent.llg_torque_fsal_hit_in_flight = false;
+            ctx.gpu_transport_rhs.torque_view = {};
+            return true;
+        }
         device = parent.device;
         completion_event = parent.llg_torque_ready;
         hold_state = &parent.test_llg_hold_state;
@@ -5182,6 +5468,7 @@ bool context_complete_gpu_transport_rhs(Context &ctx) {
         }
         if (drain_confirmed) {
             parent.llg_torque_in_flight = false;
+            parent.llg_torque_fsal_hit_in_flight = false;
             parent.test_llg_hold_state.store(0, std::memory_order_release);
         }
     }

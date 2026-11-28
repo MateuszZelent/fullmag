@@ -12,7 +12,9 @@
 #include "fullmag_fdm.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -24,6 +26,236 @@ static void check(bool condition, const char *msg) {
         std::exit(1);
     }
 }
+
+namespace {
+
+constexpr double kTestPi = 3.141592653589793238462643383279502884;
+
+double test_newell_f(double x, double y, double z) {
+    const double x2 = x * x, y2 = y * y, z2 = z * z;
+    const double r2 = x2 + y2 + z2;
+    if (r2 < 1e-300) return 0.0;
+    const double r = std::sqrt(r2);
+    double result = (2.0 * x2 - y2 - z2) * r / 6.0;
+    const double rxz2 = x2 + z2;
+    if (rxz2 > 1e-300) {
+        const double arg = 2.0 * y * (y + r) / rxz2;
+        if (arg > -1.0) result += y * (z2 - x2) / 4.0 * std::log1p(arg);
+    }
+    const double rxy2 = x2 + y2;
+    if (rxy2 > 1e-300) {
+        const double arg = 2.0 * z * (z + r) / rxy2;
+        if (arg > -1.0) result += z * (y2 - x2) / 4.0 * std::log1p(arg);
+    }
+    if (std::fabs(x) > 1e-300) {
+        result -= x * y * z * std::atan(y * z / (x * r));
+    }
+    return result;
+}
+
+double test_newell_g(double x, double y, double z) {
+    const double x2 = x * x, y2 = y * y, z2 = z * z;
+    const double r2 = x2 + y2 + z2;
+    if (r2 < 1e-300) return 0.0;
+    const double r = std::sqrt(r2);
+    double result = -x * y * r / 3.0;
+    const double rxy2 = x2 + y2;
+    if (rxy2 > 1e-300) {
+        const double arg = 2.0 * z * (z + r) / rxy2;
+        if (arg > -1.0) result += x * y * z * std::log1p(arg) / 2.0;
+    }
+    const double ryz2 = y2 + z2;
+    if (ryz2 > 1e-300) {
+        const double arg = 2.0 * x * (x + r) / ryz2;
+        if (arg > -1.0) result += y * (3.0 * z2 - y2) * std::log1p(arg) / 12.0;
+    }
+    const double rxz2 = x2 + z2;
+    if (rxz2 > 1e-300) {
+        const double arg = 2.0 * y * (y + r) / rxz2;
+        if (arg > -1.0) result += x * (3.0 * z2 - x2) * std::log1p(arg) / 12.0;
+    }
+    if (std::fabs(z) > 1e-300) result -= z2 * z / 6.0 * std::atan(x * y / (z * r));
+    if (std::fabs(y) > 1e-300) result -= y2 * z / 2.0 * std::atan(x * z / (y * r));
+    if (std::fabs(x) > 1e-300) result -= x2 * z / 2.0 * std::atan(y * z / (x * r));
+    return result;
+}
+
+struct TestNewellSpectra {
+    uint32_t px = 0;
+    uint32_t py = 0;
+    uint32_t pz = 0;
+    std::array<std::vector<double>, 6> comp;
+};
+
+void dft_3d_real_to_interleaved(
+    const std::vector<double> &in,
+    uint32_t px, uint32_t py, uint32_t pz,
+    std::vector<double> &out_interleaved)
+{
+    const size_t total = static_cast<size_t>(px) * py * pz;
+    std::vector<std::complex<double>> buf(total);
+    for (size_t i = 0; i < total; ++i) buf[i] = {in[i], 0.0};
+
+    // 1D DFT along X
+    std::vector<std::complex<double>> tmp_x(px);
+    for (uint32_t z = 0; z < pz; ++z) {
+        for (uint32_t y = 0; y < py; ++y) {
+            const size_t row = (static_cast<size_t>(z) * py + y) * px;
+            for (uint32_t kx = 0; kx < px; ++kx) {
+                std::complex<double> s(0.0, 0.0);
+                for (uint32_t x = 0; x < px; ++x) {
+                    const double ang = -2.0 * kTestPi * static_cast<double>(kx * x) / px;
+                    s += buf[row + x] * std::complex<double>(std::cos(ang), std::sin(ang));
+                }
+                tmp_x[kx] = s;
+            }
+            for (uint32_t kx = 0; kx < px; ++kx) buf[row + kx] = tmp_x[kx];
+        }
+    }
+    // 1D DFT along Y
+    std::vector<std::complex<double>> tmp_y(py);
+    for (uint32_t z = 0; z < pz; ++z) {
+        for (uint32_t x = 0; x < px; ++x) {
+            for (uint32_t ky = 0; ky < py; ++ky) {
+                std::complex<double> s(0.0, 0.0);
+                for (uint32_t y = 0; y < py; ++y) {
+                    const double ang = -2.0 * kTestPi * static_cast<double>(ky * y) / py;
+                    s += buf[(static_cast<size_t>(z) * py + y) * px + x]
+                        * std::complex<double>(std::cos(ang), std::sin(ang));
+                }
+                tmp_y[ky] = s;
+            }
+            for (uint32_t ky = 0; ky < py; ++ky) {
+                buf[(static_cast<size_t>(z) * py + ky) * px + x] = tmp_y[ky];
+            }
+        }
+    }
+    // 1D DFT along Z
+    if (pz > 1) {
+        std::vector<std::complex<double>> tmp_z(pz);
+        for (uint32_t y = 0; y < py; ++y) {
+            for (uint32_t x = 0; x < px; ++x) {
+                for (uint32_t kz = 0; kz < pz; ++kz) {
+                    std::complex<double> s(0.0, 0.0);
+                    for (uint32_t z = 0; z < pz; ++z) {
+                        const double ang = -2.0 * kTestPi * static_cast<double>(kz * z) / pz;
+                        s += buf[(static_cast<size_t>(z) * py + y) * px + x]
+                            * std::complex<double>(std::cos(ang), std::sin(ang));
+                    }
+                    tmp_z[kz] = s;
+                }
+                for (uint32_t kz = 0; kz < pz; ++kz) {
+                    buf[(static_cast<size_t>(kz) * py + y) * px + x] = tmp_z[kz];
+                }
+            }
+        }
+    }
+
+    out_interleaved.resize(total * 2);
+    for (size_t i = 0; i < total; ++i) {
+        out_interleaved[2 * i] = buf[i].real();
+        out_interleaved[2 * i + 1] = buf[i].imag();
+    }
+}
+
+TestNewellSpectra build_test_newell_spectra(
+    uint32_t nx, uint32_t ny, uint32_t nz,
+    double dx, double dy, double dz)
+{
+    TestNewellSpectra spec;
+    spec.px = 2 * nx;
+    spec.py = 2 * ny;
+    spec.pz = (nz == 1) ? 1 : (2 * nz);
+    const size_t padded = static_cast<size_t>(spec.px) * spec.py * spec.pz;
+    std::array<std::vector<double>, 6> real_n;
+    for (int c = 0; c < 6; ++c) real_n[c].assign(padded, 0.0);
+
+    const uint32_t fsx = nx + 2, fsy = ny + 2, fsz = nz + 2;
+    std::vector<double> fg(static_cast<size_t>(fsx) * fsy * fsz * 6, 0.0);
+    auto fg_at = [&](int comp, int a, int b, int c) -> double {
+        const size_t flat = (static_cast<size_t>(c) * fsy + b) * fsx + a;
+        return fg[flat * 6 + comp];
+    };
+    for (uint32_t k = 0; k < fsz; ++k) {
+        for (uint32_t j = 0; j < fsy; ++j) {
+            for (uint32_t i = 0; i < fsx; ++i) {
+                const double x = (static_cast<int>(i) - 1) * dx;
+                const double y = (static_cast<int>(j) - 1) * dy;
+                const double z = (static_cast<int>(k) - 1) * dz;
+                const size_t base = ((static_cast<size_t>(k) * fsy + j) * fsx + i) * 6;
+                fg[base + 0] = test_newell_f(x, y, z);
+                fg[base + 1] = test_newell_f(y, x, z);
+                fg[base + 2] = test_newell_f(z, y, x);
+                fg[base + 3] = test_newell_g(x, y, z);
+                fg[base + 4] = test_newell_g(x, z, y);
+                fg[base + 5] = test_newell_g(y, z, x);
+            }
+        }
+    }
+    auto stencil = [&](int comp, int ci, int cj, int ck) -> double {
+        ci += 1; cj += 1; ck += 1;
+        const double v =
+            8.0 * fg_at(comp, ci, cj, ck)
+            - 4.0 * (fg_at(comp, ci + 1, cj, ck) + fg_at(comp, ci - 1, cj, ck)
+                   + fg_at(comp, ci, cj + 1, ck) + fg_at(comp, ci, cj - 1, ck)
+                   + fg_at(comp, ci, cj, ck + 1) + fg_at(comp, ci, cj, ck - 1))
+            + 2.0 * (fg_at(comp, ci - 1, cj - 1, ck) + fg_at(comp, ci - 1, cj + 1, ck)
+                   + fg_at(comp, ci + 1, cj - 1, ck) + fg_at(comp, ci + 1, cj + 1, ck)
+                   + fg_at(comp, ci - 1, cj, ck - 1) + fg_at(comp, ci - 1, cj, ck + 1)
+                   + fg_at(comp, ci + 1, cj, ck - 1) + fg_at(comp, ci + 1, cj, ck + 1)
+                   + fg_at(comp, ci, cj - 1, ck - 1) + fg_at(comp, ci, cj - 1, ck + 1)
+                   + fg_at(comp, ci, cj + 1, ck - 1) + fg_at(comp, ci, cj + 1, ck + 1))
+            - (fg_at(comp, ci - 1, cj - 1, ck - 1) + fg_at(comp, ci - 1, cj - 1, ck + 1)
+             + fg_at(comp, ci - 1, cj + 1, ck - 1) + fg_at(comp, ci + 1, cj - 1, ck - 1)
+             + fg_at(comp, ci - 1, cj + 1, ck + 1) + fg_at(comp, ci + 1, cj - 1, ck + 1)
+             + fg_at(comp, ci + 1, cj + 1, ck - 1) + fg_at(comp, ci + 1, cj + 1, ck + 1));
+        return v / (4.0 * kTestPi * dx * dy * dz);
+    };
+
+    for (uint32_t k = 0; k < nz; ++k) {
+        for (uint32_t j = 0; j < ny; ++j) {
+            for (uint32_t i = 0; i < nx; ++i) {
+                const double nxx = stencil(0, i, j, k);
+                const double nyy = stencil(1, i, j, k);
+                const double nzz = stencil(2, i, j, k);
+                const double nxy = stencil(3, i, j, k);
+                const double nxz = stencil(4, i, j, k);
+                const double nyz = stencil(5, i, j, k);
+                int xs[2] = {static_cast<int>(i), static_cast<int>(spec.px - i)};
+                int ys[2] = {static_cast<int>(j), static_cast<int>(spec.py - j)};
+                int zs[2] = {static_cast<int>(k), static_cast<int>(spec.pz - k)};
+                double sxa[2] = {1.0, -1.0}, sya[2] = {1.0, -1.0}, sza[2] = {1.0, -1.0};
+                int nxs = (i == 0) ? 1 : 2;
+                int nys = (j == 0) ? 1 : 2;
+                int nzs = (k == 0) ? 1 : 2;
+                for (int xi = 0; xi < nxs; ++xi) {
+                    for (int yi = 0; yi < nys; ++yi) {
+                        for (int zi = 0; zi < nzs; ++zi) {
+                            if (xs[xi] < 0 || xs[xi] >= static_cast<int>(spec.px) ||
+                                ys[yi] < 0 || ys[yi] >= static_cast<int>(spec.py) ||
+                                zs[zi] < 0 || zs[zi] >= static_cast<int>(spec.pz)) {
+                                continue;
+                            }
+                            const size_t p = (static_cast<size_t>(zs[zi]) * spec.py + ys[yi]) * spec.px + xs[xi];
+                            real_n[0][p] = nxx;
+                            real_n[1][p] = nyy;
+                            real_n[2][p] = nzz;
+                            real_n[3][p] = nxy * sxa[xi] * sya[yi];
+                            real_n[4][p] = nxz * sxa[xi] * sza[zi];
+                            real_n[5][p] = nyz * sya[yi] * sza[zi];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (int c = 0; c < 6; ++c) {
+        dft_3d_real_to_interleaved(real_n[c], spec.px, spec.py, spec.pz, spec.comp[c]);
+    }
+    return spec;
+}
+
+} // namespace
 
 int main() {
     std::printf("=== FDM backend smoke test ===\n");
@@ -383,7 +615,232 @@ int main() {
           "full-domain H_DEMAG must remain observable in an inactive airbox cell");
     fullmag_fdm_backend_destroy(demag_handle);
 
-    // 10. Destroy
+    // 10. Active magnetic Z-slab demag (pz = 2*nz_span) parity vs full-grid Newell
+    //     + lazy on-demand full-grid h_demag_visual / H_eff reconstruction.
+    {
+        const uint32_t sx = 4, sy = 4, sz = 7;
+        const uint64_t scells = static_cast<uint64_t>(sx) * sy * sz;
+        const double dx = 2e-9, dy = 2e-9, dz = 1e-9;
+
+        std::vector<double> m_slab(scells * 3, 0.0);
+        std::vector<uint8_t> mask_slab(scells, 0u);
+        std::vector<double> ms_slab(scells, 0.0);
+        for (uint32_t z = 5; z <= 6; ++z) {
+            for (uint32_t y = 0; y < sy; ++y) {
+                for (uint32_t x = 0; x < sx; ++x) {
+                    const uint64_t idx = (static_cast<uint64_t>(z) * sy + y) * sx + x;
+                    mask_slab[idx] = 1u;
+                    ms_slab[idx] = 9.0e5 + 1.0e5 * static_cast<double>((x + y + z) % 3);
+                    const double vx = 0.3 + 0.15 * static_cast<double>(x);
+                    const double vy = -0.2 + 0.12 * static_cast<double>(y) + 0.1 * static_cast<double>(z - 5);
+                    const double vz = 0.85 - 0.07 * static_cast<double>(x + y);
+                    const double norm = std::sqrt(vx * vx + vy * vy + vz * vz);
+                    m_slab[3 * idx + 0] = vx / norm;
+                    m_slab[3 * idx + 1] = vy / norm;
+                    m_slab[3 * idx + 2] = vz / norm;
+                }
+            }
+        }
+
+        const TestNewellSpectra full_spec = build_test_newell_spectra(sx, sy, sz, dx, dy, dz);
+        const TestNewellSpectra slab_spec = build_test_newell_spectra(sx, sy, 2, dx, dy, dz);
+
+        auto make_slab_plan = [&](const TestNewellSpectra &spec, fullmag_fdm_precision prec) {
+            fullmag_fdm_plan_desc p = {};
+            p.grid.nx = sx; p.grid.ny = sy; p.grid.nz = sz;
+            p.grid.dx = dx; p.grid.dy = dy; p.grid.dz = dz;
+            p.material.saturation_magnetisation = 1.0e6;
+            p.material.exchange_stiffness = 1.5e-11;
+            p.material.damping = 0.02;
+            p.material.gyromagnetic_ratio = 2.211e5;
+            p.precision = prec;
+            p.integrator = FULLMAG_FDM_INTEGRATOR_RK4;
+            p.enable_exchange = 1;
+            p.enable_demag = 1;
+            p.stats_mode = FULLMAG_FDM_STATS_FULL;
+            p.initial_magnetization_xyz = m_slab.data();
+            p.initial_magnetization_len = scells * 3;
+            p.active_mask = mask_slab.data();
+            p.active_mask_len = scells;
+            p.ms_field = ms_slab.data();
+            p.ms_field_len = scells;
+            p.demag_kernel_xx_spectrum = spec.comp[0].data();
+            p.demag_kernel_yy_spectrum = spec.comp[1].data();
+            p.demag_kernel_zz_spectrum = spec.comp[2].data();
+            p.demag_kernel_xy_spectrum = spec.comp[3].data();
+            p.demag_kernel_xz_spectrum = spec.comp[4].data();
+            p.demag_kernel_yz_spectrum = spec.comp[5].data();
+            p.demag_kernel_spectrum_len = spec.comp[0].size();
+            p.demag_fft_nx = spec.px;
+            p.demag_fft_ny = spec.py;
+            p.demag_fft_nz = spec.pz;
+            return p;
+        };
+
+        fullmag_fdm_plan_desc plan_full = make_slab_plan(full_spec, FULLMAG_FDM_PRECISION_DOUBLE);
+        fullmag_fdm_plan_desc plan_slab = make_slab_plan(slab_spec, FULLMAG_FDM_PRECISION_DOUBLE);
+        fullmag_fdm_backend *h_full = fullmag_fdm_backend_create(&plan_full);
+        fullmag_fdm_backend *h_slab = fullmag_fdm_backend_create(&plan_slab);
+        check(h_full != nullptr && fullmag_fdm_backend_last_error(h_full) == nullptr,
+              "full 7-layer demag handle create failed");
+        check(h_slab != nullptr && fullmag_fdm_backend_last_error(h_slab) == nullptr,
+              "slab 2-layer demag handle create failed");
+
+        fullmag_fdm_step_stats st_full = {}, st_slab = {};
+        check(fullmag_fdm_backend_snapshot_stats(h_full, &st_full) == FULLMAG_FDM_OK,
+              "full snapshot_stats failed");
+        check(fullmag_fdm_backend_snapshot_stats(h_slab, &st_slab) == FULLMAG_FDM_OK,
+              "slab snapshot_stats failed");
+        check(std::fabs(st_full.demag_energy_joules) > 0.0,
+              "full E_demag must be nonzero");
+        const double rel_e_demag =
+            std::fabs(st_full.demag_energy_joules - st_slab.demag_energy_joules)
+            / std::fabs(st_full.demag_energy_joules);
+        const double rel_max_hd =
+            std::fabs(st_full.max_demag_field_amplitude - st_slab.max_demag_field_amplitude)
+            / std::fabs(st_full.max_demag_field_amplitude);
+        std::printf("Opt3 Z-slab demag parity: rel_E_demag=%.2e rel_max_Hdemag=%.2e\n",
+                    rel_e_demag, rel_max_hd);
+        check(rel_e_demag < 1e-13, "Z-slab E_demag must match full-grid Newell to <1e-13");
+        check(rel_max_hd < 1e-13, "Z-slab max_H_demag must match full-grid Newell to <1e-13");
+
+        // Advance one RK4 step on both and verify exact m parity.
+        check(fullmag_fdm_backend_step(h_full, 8e-14, &st_full) == FULLMAG_FDM_OK,
+              "full RK4 step failed");
+        check(fullmag_fdm_backend_step(h_slab, 8e-14, &st_slab) == FULLMAG_FDM_OK,
+              "slab RK4 step failed");
+        std::vector<double> m_full_after(scells * 3, 0.0);
+        std::vector<double> m_slab_after(scells * 3, 0.0);
+        check(fullmag_fdm_backend_copy_field_f64(
+                  h_full, FULLMAG_FDM_OBSERVABLE_M, m_full_after.data(), scells * 3) == FULLMAG_FDM_OK,
+              "copy full M after RK4 failed");
+        check(fullmag_fdm_backend_copy_field_f64(
+                  h_slab, FULLMAG_FDM_OBSERVABLE_M, m_slab_after.data(), scells * 3) == FULLMAG_FDM_OK,
+              "copy slab M after RK4 failed");
+        double max_m_diff = 0.0;
+        for (size_t i = 0; i < scells * 3; ++i) {
+            max_m_diff = std::max(max_m_diff, std::fabs(m_full_after[i] - m_slab_after[i]));
+        }
+        std::printf("Opt3 Z-slab RK4 m parity: max_diff=%.2e\n", max_m_diff);
+        check(max_m_diff < 1e-13, "Z-slab RK4 magnetization must match full-grid to <1e-13");
+
+        // Lazy full-grid h_demag_visual reconstruction must match on ALL 7 planes including z=0..4!
+        std::vector<double> hd_full(scells * 3, 0.0), hd_slab(scells * 3, 0.0);
+        check(fullmag_fdm_backend_copy_field_f64(
+                  h_full, FULLMAG_FDM_OBSERVABLE_H_DEMAG, hd_full.data(), scells * 3) == FULLMAG_FDM_OK,
+              "copy full H_DEMAG failed");
+        check(fullmag_fdm_backend_copy_field_f64(
+                  h_slab, FULLMAG_FDM_OBSERVABLE_H_DEMAG, hd_slab.data(), scells * 3) == FULLMAG_FDM_OK,
+              "copy slab lazy full-grid H_DEMAG failed");
+        double max_hd_ref = 0.0, max_hd_diff = 0.0, max_nonmag_stray = 0.0;
+        const uint64_t nonmag_cells = static_cast<uint64_t>(sx) * sy * 5;
+        for (size_t i = 0; i < scells * 3; ++i) {
+            max_hd_ref = std::max(max_hd_ref, std::fabs(hd_full[i]));
+            max_hd_diff = std::max(max_hd_diff, std::fabs(hd_full[i] - hd_slab[i]));
+            if (i < nonmag_cells * 3) {
+                max_nonmag_stray = std::max(max_nonmag_stray, std::fabs(hd_slab[i]));
+            }
+        }
+        std::printf("Opt3 lazy full-grid H_DEMAG visual parity: rel=%.2e nonmag_stray=%.2e\n",
+                    max_hd_diff / max_hd_ref, max_nonmag_stray);
+        check(max_nonmag_stray > 1e2,
+              "lazy full-grid H_DEMAG visual must reconstruct nonzero stray field on non-magnetic z=0..4");
+        check(max_hd_diff / max_hd_ref < 1e-13,
+              "lazy full-grid H_DEMAG visual must match full-grid Newell on all 7 planes to <1e-13");
+
+        // Visual H_eff must also match on all 7 planes.
+        std::vector<double> heff_full(scells * 3, 0.0), heff_slab(scells * 3, 0.0);
+        check(fullmag_fdm_backend_copy_field_f64(
+                  h_full, FULLMAG_FDM_OBSERVABLE_H_EFF, heff_full.data(), scells * 3) == FULLMAG_FDM_OK,
+              "copy full H_EFF failed");
+        check(fullmag_fdm_backend_copy_field_f64(
+                  h_slab, FULLMAG_FDM_OBSERVABLE_H_EFF, heff_slab.data(), scells * 3) == FULLMAG_FDM_OK,
+              "copy slab H_EFF failed");
+        double max_heff_ref = 0.0, max_heff_diff = 0.0;
+        for (size_t i = 0; i < scells * 3; ++i) {
+            max_heff_ref = std::max(max_heff_ref, std::fabs(heff_full[i]));
+            max_heff_diff = std::max(max_heff_diff, std::fabs(heff_full[i] - heff_slab[i]));
+        }
+        std::printf("Opt3 lazy full-grid H_EFF visual parity: rel=%.2e\n",
+                    max_heff_diff / max_heff_ref);
+        check(max_heff_diff / max_heff_ref < 1e-13,
+              "Z-slab visual H_EFF must match full-grid on all 7 planes to <1e-13");
+
+        // On-demand lazy visual reconstruction must NOT mutate setup-only GPU
+        // workspace allocation or cuFFT plan counters.
+        fullmag_fdm_gpu_workspace_telemetry_v1 ws_slab = {};
+        ws_slab.abi_version = FULLMAG_FDM_GPU_WORKSPACE_TELEMETRY_ABI_V1;
+        ws_slab.struct_size = sizeof(ws_slab);
+        check(fullmag_fdm_backend_get_gpu_workspace_telemetry_v1(h_slab, &ws_slab) == FULLMAG_FDM_OK,
+              "get_gpu_workspace_telemetry_v1 on slab handle failed");
+        check(ws_slab.accounting_valid == 1 && ws_slab.setup_complete == 1,
+              "slab workspace accounting must remain valid after lazy visual H_DEMAG/H_EFF");
+        check(ws_slab.total_device_allocation_count == ws_slab.setup_device_allocation_count &&
+              ws_slab.total_device_allocation_bytes == ws_slab.setup_device_allocation_bytes &&
+              ws_slab.total_fft_plan_creation_count == ws_slab.setup_fft_plan_creation_count &&
+              ws_slab.step_device_allocation_count == 0 &&
+              ws_slab.step_device_allocation_bytes == 0 &&
+              ws_slab.step_fft_plan_creation_count == 0,
+              "lazy visual H_DEMAG/H_EFF must preserve setup-only GPU workspace counter invariants");
+
+        // 11. GPU moment-weighted average magnetization reduction parity (FP64 & FP32).
+        double cpu_avg[3] = {0.0, 0.0, 0.0};
+        double cpu_w = 0.0;
+        for (uint64_t i = 0; i < scells; ++i) {
+            if (mask_slab[i] == 0) continue;
+            const double w = ms_slab[i];
+            if (!std::isfinite(w) || w <= 0.0) continue;
+            cpu_avg[0] += w * m_slab_after[3 * i + 0];
+            cpu_avg[1] += w * m_slab_after[3 * i + 1];
+            cpu_avg[2] += w * m_slab_after[3 * i + 2];
+            cpu_w += w;
+        }
+        cpu_avg[0] /= cpu_w; cpu_avg[1] /= cpu_w; cpu_avg[2] /= cpu_w;
+
+        double gpu_avg_f64[3] = {0.0, 0.0, 0.0};
+        check(fullmag_fdm_backend_average_magnetization_f64(h_slab, gpu_avg_f64) == FULLMAG_FDM_OK,
+              "average_magnetization_f64 (FP64) failed");
+        const double avg_err_f64 = std::max({
+            std::fabs(gpu_avg_f64[0] - cpu_avg[0]),
+            std::fabs(gpu_avg_f64[1] - cpu_avg[1]),
+            std::fabs(gpu_avg_f64[2] - cpu_avg[2]),
+        });
+        std::printf("Opt3 GPU <m> parity (FP64): max_diff=%.2e\n", avg_err_f64);
+        check(avg_err_f64 < 1e-14, "GPU FP64 <m> must match CPU moment-weighted <m> to <1e-14");
+
+        // Also check FP32 average magnetization & FP32 slab demag creation/step.
+        fullmag_fdm_plan_desc plan_slab_f32 = make_slab_plan(slab_spec, FULLMAG_FDM_PRECISION_SINGLE);
+        fullmag_fdm_backend *h_slab_f32 = fullmag_fdm_backend_create(&plan_slab_f32);
+        check(h_slab_f32 != nullptr && fullmag_fdm_backend_last_error(h_slab_f32) == nullptr,
+              "FP32 slab demag handle create failed");
+        double cpu_avg_init[3] = {0.0, 0.0, 0.0};
+        double cpu_w_init = 0.0;
+        for (uint64_t i = 0; i < scells; ++i) {
+            if (mask_slab[i] == 0) continue;
+            const double w = ms_slab[i];
+            cpu_avg_init[0] += w * m_slab[3 * i + 0];
+            cpu_avg_init[1] += w * m_slab[3 * i + 1];
+            cpu_avg_init[2] += w * m_slab[3 * i + 2];
+            cpu_w_init += w;
+        }
+        cpu_avg_init[0] /= cpu_w_init; cpu_avg_init[1] /= cpu_w_init; cpu_avg_init[2] /= cpu_w_init;
+        double gpu_avg_f32[3] = {0.0, 0.0, 0.0};
+        check(fullmag_fdm_backend_average_magnetization_f64(h_slab_f32, gpu_avg_f32) == FULLMAG_FDM_OK,
+              "average_magnetization_f64 (FP32) failed");
+        const double avg_err_f32 = std::max({
+            std::fabs(gpu_avg_f32[0] - cpu_avg_init[0]),
+            std::fabs(gpu_avg_f32[1] - cpu_avg_init[1]),
+            std::fabs(gpu_avg_f32[2] - cpu_avg_init[2]),
+        });
+        std::printf("Opt3 GPU <m> parity (FP32): max_diff=%.2e\n", avg_err_f32);
+        check(avg_err_f32 < 1e-6, "GPU FP32 <m> must match CPU moment-weighted <m> to <1e-6");
+
+        fullmag_fdm_backend_destroy(h_slab_f32);
+        fullmag_fdm_backend_destroy(h_slab);
+        fullmag_fdm_backend_destroy(h_full);
+    }
+
+    // 12. Destroy
     fullmag_fdm_backend_destroy(handle);
     std::printf("Handle destroyed OK\n");
 
