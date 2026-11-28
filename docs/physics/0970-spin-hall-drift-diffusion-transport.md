@@ -34,6 +34,8 @@ angular-momentum accounting across FDM and FEM.
 The note is a target contract, not an implementation claim. Until the listed
 gates pass, capabilities must remain at their evidence-supported status.
 
+> **Scope Boundary with Multilayer MTJ Tunnel Transport (`1020`):** This note (`0970`) is the canonical owner for bulk metallic charge/spin drift-diffusion and metallic NM/FM interfaces (`TransparentSpinInterface`, `MixingConductanceSpinInterface`, `SpinMemoryLossReservoir`). Ballistic FM/MgO/FM tunnel barriers with angle- and bias-dependent chord conductance $g(\theta, \Delta\Phi)$, broken-$H^1$ subdomain-$P_1$ Robin jump discretization (`Formulation 2A`, `fem_charge_tunnel_broken_h1_robin.v1`), optional volumetric Fiorentini reference (`Formulation 2B`), and variable-$dz$ multilayer FDM tunnel transport are specified in [`docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md`](1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md) and [`docs/adr/0088-mtj-tunnel-barrier-and-multilayer-interface-architecture.md`](../adr/0088-mtj-tunnel-barrier-and-multilayer-interface-architecture.md), preserving all electrochemical potential, sign, and Gilbert-conversion conventions frozen here.
+
 (governing-equations)=
 ## 2. Physical model
 

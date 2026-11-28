@@ -38,7 +38,7 @@ problem. This note defines charge-source timing, global circuit closure,
 Oersted field/energy semantics, FDM cell-integrated convolution, FEM
 `H(curl)` vector potential, caching, rollback, observables, and qualification.
 
-It specifies a target contract and does not claim existing lanes satisfy it.
+It specifies a target contract and does not claim existing lanes satisfy it. For multilayer MTJs requiring simultaneous superposition of self-consistent 3D pillar Oersted fields ($\mathbf{J}_c(\mathbf{m}, t)$ across a tunnel barrier) and an external-circuit- or rectenna-driven elevated field-line antenna (`0950` `SolvedAntennaDrive`), see [`docs/physics/1030-mtj-lumped-external-circuit-bias-tee-and-rectenna-coupling.md`](1030-mtj-lumped-external-circuit-bias-tee-and-rectenna-coupling.md) and [`docs/adr/0089-mtj-external-circuit-and-electrical-observables-contract.md`](../adr/0089-mtj-external-circuit-and-electrical-observables-contract.md). Any Oersted or series-rectenna field whose current depends on $\mathbf{m}$ MUST follow the M2 `coupled_diagnostic_nonvariational` (`oersted_zeeman_work_snapshot`) energy rule defined in this note and remain excluded from variational `E_total`.
 
 (governing-equations)=
 ## 2. Governing equations and physical model
