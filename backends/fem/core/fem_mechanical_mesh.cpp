@@ -1579,6 +1579,8 @@ bool partition_multidomain_mesh_parmetis_ncon3(
     // 2. Build face-adjacency dual graph of parent mesh with adjwgt = 50 on Gamma_{FM/NM}!
     std::unordered_map<MechanicalFaceKey, uint32_t, MechanicalFaceKeyHash> face_first_owner;
     face_first_owner.reserve(static_cast<size_t>(n_elems) * 4u);
+    std::unordered_map<MechanicalFaceKey, uint8_t, MechanicalFaceKeyHash> mech_face_incidence;
+    mech_face_incidence.reserve(static_cast<size_t>(n_elems) * 2u);
 
     std::vector<std::vector<std::pair<uint32_t, int>>> adj(n_elems);
     std::vector<std::pair<uint32_t, uint32_t>> fm_nm_interface_edges;
@@ -1590,6 +1592,10 @@ bool partition_multidomain_mesh_parmetis_ncon3(
         const uint32_t type = parent_state.cell_types[e];
         enumerate_cell_face_keys(type, &parent_state.cell_nodes[start], local_faces);
         for (const auto &fk : local_faces) {
+            if (elem_is_mech[e] != 0u) {
+                uint8_t &cnt = mech_face_incidence[fk];
+                if (cnt < 2u) ++cnt;
+            }
             auto it = face_first_owner.find(fk);
             if (it == face_first_owner.end()) {
                 face_first_owner.emplace(fk, e);
@@ -1917,10 +1923,19 @@ bool partition_multidomain_mesh_parmetis_ncon3(
         }
     }
 
+    int64_t expected_mech_bdr_count = 0;
+    for (const auto &kv : mech_face_incidence) {
+        if (kv.second == 1u) {
+            ++expected_mech_bdr_count;
+        }
+    }
+
     int64_t local_reconstructed_ifaces = 0;
     int64_t local_facekey_mismatches = 0;
+    int64_t local_bdr_faces = 0;
     mfem::Array<int> bverts;
     for (int be = 0; be < psub.GetNBE(); ++be) {
+        ++local_bdr_faces;
         psub.GetBdrElementVertices(be, bverts);
         const uint8_t arity = static_cast<uint8_t>(bverts.Size());
         if (arity != 3u && arity != 4u) {
@@ -1942,38 +1957,61 @@ bool partition_multidomain_mesh_parmetis_ncon3(
             continue;
         }
         const MechanicalFaceKey fk = make_mechanical_face_key(gnodes, arity);
-        auto it = parent_facet_table.find(fk);
-        if (it != parent_facet_table.end()) {
-            const int expected_attr = static_cast<int>(it->second.marker);
-            out_result.par_mech_submesh->SetBdrAttribute(be, expected_attr);
-            if (it->second.role == FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE) {
-                ++local_reconstructed_ifaces;
-            }
-            if (out_result.par_mech_submesh->GetBdrAttribute(be) != expected_attr) {
+        auto inc_it = mech_face_incidence.find(fk);
+        if (inc_it == mech_face_incidence.end() || inc_it->second != 1u) {
+            ++local_facekey_mismatches;
+            continue;
+        }
+        if (!parent_facet_table.empty()) {
+            auto it = parent_facet_table.find(fk);
+            if (it != parent_facet_table.end()) {
+                const int expected_attr = static_cast<int>(it->second.marker);
+                if (expected_attr <= 0) {
+                    ++local_facekey_mismatches;
+                    continue;
+                }
+                if (it->second.role == FULLMAG_FEM_FACET_ROLE_EXTERIOR) {
+                    const int existing_attr = psub.GetBdrAttribute(be);
+                    if (existing_attr != expected_attr) {
+                        ++local_facekey_mismatches;
+                    }
+                } else {
+                    out_result.par_mech_submesh->SetBdrAttribute(be, expected_attr);
+                    if (it->second.role == FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE) {
+                        ++local_reconstructed_ifaces;
+                    }
+                }
+            } else {
+                // Boundary/interface facet on ParSubMesh is missing from parent_facet_table!
                 ++local_facekey_mismatches;
             }
         }
     }
     out_result.par_mech_submesh->SetAttributes();
 
-    int64_t local_checks[4] = {
+    int64_t local_checks[5] = {
         local_pyramids,
         local_air_verts,
         local_reconstructed_ifaces,
         local_facekey_mismatches,
+        local_bdr_faces,
     };
-    int64_t global_checks[4] = {0, 0, 0, 0};
-    MPI_Allreduce(local_checks, global_checks, 4, MPI_INT64_T, MPI_SUM, comm);
+    int64_t global_checks[5] = {0, 0, 0, 0, 0};
+    MPI_Allreduce(local_checks, global_checks, 5, MPI_INT64_T, MPI_SUM, comm);
 
     out_result.par_submesh_pyramid5_count = global_checks[0];
     out_result.par_submesh_air_only_vertex_count = global_checks[1];
     out_result.reconstructed_interface_face_count = global_checks[2];
-    out_result.facekey_mismatch_count = global_checks[3];
+    out_result.facekey_mismatch_count =
+        global_checks[3] + std::abs(global_checks[4] - expected_mech_bdr_count);
 
-    if (out_result.par_submesh_pyramid5_count != 0 || out_result.par_submesh_air_only_vertex_count != 0) {
+    if (out_result.par_submesh_pyramid5_count != 0 ||
+        out_result.par_submesh_air_only_vertex_count != 0 ||
+        out_result.facekey_mismatch_count != 0) {
         error = "partition_multidomain_mesh_parmetis_ncon3: ParSubMesh hygiene check failed (pyramids=" +
                 std::to_string(out_result.par_submesh_pyramid5_count) + ", air_verts=" +
-                std::to_string(out_result.par_submesh_air_only_vertex_count) + ")";
+                std::to_string(out_result.par_submesh_air_only_vertex_count) + ", facekey_mismatches=" +
+                std::to_string(out_result.facekey_mismatch_count) + ")";
         return false;
     }
     return true;

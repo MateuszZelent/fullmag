@@ -198,7 +198,8 @@ bool MpiHypreElasticAmgSolver::build_distributed_rbm_basis(
     MPI_Comm comm = par_fespace_mech.GetComm();
     mfem::ParMesh *pmesh = par_fespace_mech.GetParMesh();
 
-    // Compute global vertex centroid for well-conditioned rotational RBM modes.
+    // Compute global vertex centroid and characteristic body radius L_char so rotational
+    // RBM coordinates are O(1) dimensionless even on nanometer-scale magnets (100 nm)!
     double local_c[4] = {0.0, 0.0, 0.0, 0.0};
     for (int v = 0; v < pmesh->GetNV(); ++v) {
         const double *crd = pmesh->GetVertex(v);
@@ -213,34 +214,53 @@ bool MpiHypreElasticAmgSolver::build_distributed_rbm_basis(
     const double cy = (global_c[3] > 0.0) ? (global_c[1] / global_c[3]) : 0.0;
     const double cz = (global_c[3] > 0.0) ? (global_c[2] / global_c[3]) : 0.0;
 
+    double local_max_r = 0.0;
+    for (int v = 0; v < pmesh->GetNV(); ++v) {
+        const double *crd = pmesh->GetVertex(v);
+        const double dx = crd[0] - cx;
+        const double dy = crd[1] - cy;
+        const double dz = crd[2] - cz;
+        local_max_r = std::max(local_max_r, std::sqrt(dx * dx + dy * dy + dz * dz));
+    }
+    double l_char = 0.0;
+    MPI_Allreduce(&local_max_r, &l_char, 1, MPI_DOUBLE, MPI_MAX, comm);
+    if (!(l_char > 0.0) || !std::isfinite(l_char)) {
+        l_char = 1.0;
+    }
+    const double inv_l_char = 1.0 / l_char;
+
     std::vector<std::unique_ptr<mfem::HypreParVector>> raw_modes;
     raw_modes.reserve(6u);
     mfem::ParGridFunction gf(&par_fespace_mech);
 
     for (int mode = 0; mode < 6; ++mode) {
-        mfem::VectorFunctionCoefficient coeff(3, [mode, cx, cy, cz](const mfem::Vector &x, mfem::Vector &v) {
-            v.SetSize(3);
-            const double rx = x(0) - cx;
-            const double ry = x(1) - cy;
-            const double rz = x(2) - cz;
-            switch (mode) {
-                case 0: v(0) = 1.0; v(1) = 0.0; v(2) = 0.0; break;
-                case 1: v(0) = 0.0; v(1) = 1.0; v(2) = 0.0; break;
-                case 2: v(0) = 0.0; v(1) = 0.0; v(2) = 1.0; break;
-                case 3: v(0) = 0.0; v(1) = -rz; v(2) =  ry; break;
-                case 4: v(0) =  rz; v(1) = 0.0; v(2) = -rx; break;
-                case 5: v(0) = -ry; v(1) =  rx; v(2) = 0.0; break;
-                default: v = 0.0; break;
-            }
-        });
+        mfem::VectorFunctionCoefficient coeff(
+            3, [mode, cx, cy, cz, inv_l_char](const mfem::Vector &x, mfem::Vector &v) {
+                v.SetSize(3);
+                const double rx = (x(0) - cx) * inv_l_char;
+                const double ry = (x(1) - cy) * inv_l_char;
+                const double rz = (x(2) - cz) * inv_l_char;
+                switch (mode) {
+                    case 0: v(0) = 1.0; v(1) = 0.0; v(2) = 0.0; break;
+                    case 1: v(0) = 0.0; v(1) = 1.0; v(2) = 0.0; break;
+                    case 2: v(0) = 0.0; v(1) = 0.0; v(2) = 1.0; break;
+                    case 3: v(0) = 0.0; v(1) = -rz; v(2) =  ry; break;
+                    case 4: v(0) =  rz; v(1) = 0.0; v(2) = -rx; break;
+                    case 5: v(0) = -ry; v(1) =  rx; v(2) = 0.0; break;
+                    default: v = 0.0; break;
+                }
+            });
         gf.ProjectCoefficient(coeff);
         raw_modes.emplace_back(gf.GetTrueDofs());
     }
 
-    // Two-pass distributed M-Gram-Schmidt orthonormalization: R_a^T M R_b = delta_{ab}.
+    // Two-pass distributed M-Gram-Schmidt orthonormalization: R_a^T M R_b = delta_{ab},
+    // using a scale-invariant relative threshold so nanometer-scale rotational RBMs are preserved.
     mfem::HypreParVector mv(*raw_modes[0]);
     for (int m = 0; m < 6; ++m) {
         auto &vec = *raw_modes[static_cast<size_t>(m)];
+        m_par.Mult(vec, mv);
+        const double raw_nrm2 = global_inner_product(comm, vec, mv);
         for (int pass = 0; pass < 2; ++pass) {
             for (const auto &q : out_rbms) {
                 m_par.Mult(*q, mv);
@@ -250,7 +270,7 @@ bool MpiHypreElasticAmgSolver::build_distributed_rbm_basis(
         }
         m_par.Mult(vec, mv);
         const double nrm2 = global_inner_product(comm, vec, mv);
-        if (nrm2 > 1e-30) {
+        if (raw_nrm2 > 0.0 && nrm2 > 1e-24 * raw_nrm2) {
             vec *= (1.0 / std::sqrt(nrm2));
             out_rbms.push_back(std::move(raw_modes[static_cast<size_t>(m)]));
         }
@@ -396,7 +416,7 @@ double MpiHypreElasticAmgSolver::project_distributed_rbms_m_orthogonal(
         const double c = global_inner_product(comm, *r, mx);
         proj2 += c * c;
     }
-    return std::sqrt(proj2) / (x_m_norm + 1e-30);
+    return (x_m_norm > 0.0) ? (std::sqrt(proj2) / std::max(x_m_norm, 1e-300)) : 0.0;
 }
 
 bool MpiHypreElasticAmgSolver::solve_free_body_quasistatic(
@@ -428,16 +448,28 @@ bool MpiHypreElasticAmgSolver::solve_free_body_quasistatic(
     }
     mfem::Vector m_diag_loc;
     m_par.GetDiag(m_diag_loc);
+    double local_max_m = 0.0;
+    for (int i = 0; i < m_diag_loc.Size(); ++i) {
+        local_max_m = std::max(local_max_m, std::abs(m_diag_loc(i)));
+    }
+    double global_max_m = 0.0;
+    MPI_Allreduce(&local_max_m, &global_max_m, 1, MPI_DOUBLE, MPI_MAX, comm);
+    const double m_floor = std::max(global_max_m * 1e-30, 1e-300);
+
     const double *bp = b_par.HostRead();
     double local_f_minv2 = 0.0;
     for (int i = 0; i < b_par.Size(); ++i) {
-        const double md = std::max(m_diag_loc(i), 1e-30);
+        const double md = std::max(m_diag_loc(i), m_floor);
         local_f_minv2 += (bp[i] * bp[i]) / md;
     }
     double global_f_minv2 = 0.0;
     MPI_Allreduce(&local_f_minv2, &global_f_minv2, 1, MPI_DOUBLE, MPI_SUM, comm);
-    const double fredholm_defect = std::sqrt(r_dot_b2) / (std::sqrt(global_f_minv2) + 1e-30);
+    const double fredholm_denom = std::sqrt(global_f_minv2);
+    const double fredholm_defect =
+        (fredholm_denom > 0.0) ? (std::sqrt(r_dot_b2) / std::max(fredholm_denom, 1e-300)) : 0.0;
     if (fredholm_defect > config.fredholm_tol) {
+        out_diag.num_rbms = static_cast<int>(rbms.size());
+        out_diag.fredholm_defect = fredholm_defect;
         error =
             "distributed_quasistatic_fredholm_failed: unbalanced force/torque on free body (eta_rbm=" +
             std::to_string(fredholm_defect) + " > " + std::to_string(config.fredholm_tol) + ")";
@@ -492,6 +524,7 @@ bool MpiHypreElasticAmgSolver::solve_free_body_quasistatic(
 
     // 6. Certify true unpinned distributed equilibrium residual ||b - K x||_2 / ||b||_2!
     const double true_rel_res = compute_distributed_rel_residual(comm, k_par, x_par, b_par);
+    out_diag.num_rbms = static_cast<int>(rbms.size());
     out_diag.fredholm_defect = fredholm_defect;
     out_diag.rbm_orthogonality = rbm_orth;
     out_diag.rel_residual = true_rel_res;

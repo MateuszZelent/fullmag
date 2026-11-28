@@ -293,13 +293,23 @@ flags (`ncon = 3`).
     or isolated RAII `hypre_ParAMGData` migration (`hypre_amg_internal_migrate.cpp`).
   Both paths enforce GPU coarse-grid $\ell_1$-Jacobi `type 18` (`max_coarse_size = 96`, 4 sweeps)
   with zero hot-loop compute H2D/D2H bytes.
-- **CPU HPC (`oneMKL PARDISO` + 3-weight `ParMETIS`):** `oneMKL PARDISO` uses
-  `upper_triangle_csr_with_diagonal` for symmetric/Hermitian types (`mtype = 2`: `iparm[23]=1, iparm[24]=2`
-  In-Core; `mtype in {-2, 6, -4}` or OOC: `iparm[23]=0, iparm[24]=0`) and `full_csr_with_diagonal`
-  with `iparm[23]=10` for `mtype = 13` In-Core. Distributed MPI uses **3-weight `ParMETIS`**
-  (`ncon = 3` balancing $\Omega_{\text{FM}}$, $\Omega_{\text{mech}}$, and $D$, with `adjwgt = 50`
-  on $\Gamma_{\text{FM/NM}}$) so every rank owns $1/P \pm 3\%$ of FM and mechanical elements with
-  local FM/NM transfer.
+- **CPU HPC (`oneMKL PARDISO`, 3-weight `ParMETIS`, `MUMPS` BLR, distributed `HypreBoomerAMG`):**
+  `oneMKL PARDISO` uses `upper_triangle_csr_with_diagonal` for symmetric/Hermitian types
+  (`mtype = 2`: `iparm[7]=0, iparm[23]=1, iparm[24]=2` In-Core; `mtype in {-2, 6, -4}` or OOC:
+  `iparm[23]=0, iparm[24]=0`) and `full_csr_with_diagonal` with `iparm[23]=10` for `mtype = 13`
+  In-Core. Distributed multi-domain partitioning (`partition_multidomain_mesh_parmetis_ncon3`)
+  builds a **3-weight `ParMETIS`** decomposition (`ncon = 3` balancing $\Omega_{\text{FM}}$,
+  $\Omega_{\text{mech}}$, and $D$, with `adjwgt = 50` on $\Gamma_{\text{FM/NM}}$) and extracts
+  `mfem::ParSubMesh::CreateFromDomain` with distributed `FaceKey` reconstruction so every rank
+  owns $1/P \pm 5\%$ of FM and mechanical elements, paired directly with distributed
+  `MpiMumpsElasticSolver` (`HypreParMatrix` / `dmumps_c` BLR + exact Sylvester inertia) and
+  `MpiHypreElasticAmgSolver` (`SetElasticityOptions` on `ParFiniteElementSpace` with scale-invariant
+  6-RBM normalization). In current E2E time-domain / relaxation runs driven by the single-mesh
+  `FemMeshRuntimeState` context under `mpirun -np > 1`, `mechanical_solver = "direct"` / `"auto"`
+  uses replicated element assembly coupled to distributed `MpiMumpsElasticSolver` BLR over
+  `MPI_COMM_WORLD` (`resolved_linear_solver = "mumps_blr"`), whereas explicitly requesting
+  `HypreBoomerAMG` under multi-rank E2E fails closed (`fem_mpi_hypre_e2e_requires_distributed_parmesh`)
+  until full distributed `ParMesh` E2E magnetic/mechanical state migration lands.
 
 ---
 

@@ -859,7 +859,7 @@ void CpuMklPardisoSolver::populate_iparm_for_mode(int64_t mtype, int64_t ooc_mod
     iparm_[59] = ooc_mode; // 0 = In-Core, 1 = Auto OOC, 2 = Forced NVMe OOC
 
     if (is_spd) {
-        iparm_[7] = 2;  // Up to 2 refinement steps when residual exceeds machine precision
+        iparm_[7] = 0;  // 04 §5.1: no internal refinement inside phase=33 (external conditional refinement if needed)
         iparm_[9] = 8;
         iparm_[10] = 0;
         iparm_[12] = 0;
@@ -1480,11 +1480,18 @@ bool CpuMklPardisoSolver::solve_dynamic_frozen_pcg(
 
     const int64_t n = n_;
     const bool has_kr = use_krot && (dyn_triple_.krot_val.size() == dyn_triple_.ja.size());
+    auto coeff_differs = [](double a, double b, double rel_tol) -> bool {
+        const double scale = std::max(std::abs(a), std::abs(b));
+        if (scale == 0.0) {
+            return false;
+        }
+        return std::abs(a - b) > rel_tol * scale;
+    };
     const bool coeffs_changed =
         dyn_krot_dirty_ ||
-        std::abs(cM - last_assembled_cM_) > 1e-15 * std::max(1.0, std::abs(cM)) ||
-        std::abs(cD - last_assembled_cD_) > 1e-15 * std::max(1.0, std::abs(cD)) ||
-        std::abs(cK - last_assembled_cK_) > 1e-15 * std::max(1.0, std::abs(cK)) ||
+        coeff_differs(cM, last_assembled_cM_, 1e-14) ||
+        coeff_differs(cD, last_assembled_cD_, 1e-14) ||
+        coeff_differs(cK, last_assembled_cK_, 1e-14) ||
         (has_kr != last_assembled_use_krot_);
 
     if (coeffs_changed) {
@@ -1507,9 +1514,9 @@ bool CpuMklPardisoSolver::solve_dynamic_frozen_pcg(
         !dyn_krot_dirty_ &&
         !force_pcg &&
         std::abs(dt_ratio - 1.0) <= 1e-12 &&
-        std::abs(cM - cM_ref_) <= 1e-12 * std::max(1.0, std::abs(cM_ref_)) &&
-        std::abs(cD - cD_ref_) <= 1e-12 * std::max(1.0, std::abs(cD_ref_)) &&
-        std::abs(cK - cK_ref_) <= 1e-12 * std::max(1.0, std::abs(cK_ref_));
+        !coeff_differs(cM, cM_ref_, 1e-13) &&
+        !coeff_differs(cD, cD_ref_, 1e-13) &&
+        !coeff_differs(cK, cK_ref_, 1e-13);
 
     auto verify_direct_residual = [&](double &out_abs_r, double &out_rel_r) -> bool {
         if (!spmv_.apply(sol, pcg_ax_.data(), 1.0, 0.0, error)) {

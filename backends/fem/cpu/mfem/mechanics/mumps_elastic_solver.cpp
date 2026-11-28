@@ -244,13 +244,19 @@ bool MpiMumpsElasticSolver::factorize_distributed_triplets(
 
     inertia_ = {};
     inertia_.infog_status = static_cast<int>(id_.infog[0]);
-    if (config_.exact_sylvester_inertia || config_.symmetry == MumpsSymmetryKind::SymmetricIndefinite) {
+    if (config_.exact_sylvester_inertia &&
+        applied_icntl13_ == 1 &&
+        applied_icntl24_ == 1 &&
+        applied_icntl35_ == 0 &&
+        id_.infog[0] == 0) {
         const int64_t n_neg = static_cast<int64_t>(id_.infog[11]);  // INFOG(12)
         const int64_t n_zero = static_cast<int64_t>(id_.infog[27]); // INFOG(28)
-        inertia_.valid = (id_.infog[0] == 0);
+        inertia_.valid = true;
         inertia_.n_neg = n_neg;
         inertia_.n_zero = n_zero;
         inertia_.n_pos = global_n_ - n_neg - n_zero;
+    } else {
+        inertia_.valid = false;
     }
 
     factorized_ = true;

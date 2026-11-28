@@ -412,9 +412,10 @@ def test_1_mkl_pardiso_contracts_ooc_rbms_maps_and_cudss_parity() -> None:
     res = run_fem_cpu_hpc_probe("mkl_pardiso_contracts_and_parity")
     assert res["ok"] is True, res
 
-    # Exact iparm contracts for SPD mtype=2 In-Core
+    # Exact iparm contracts for SPD mtype=2 In-Core (04 §5.1: iparm[7]=0!)
     assert res["mtype2_incore_mtype"] == 2, res
     assert res["mtype2_incore_iparm1"] == 3, res
+    assert res["mtype2_incore_iparm7"] == 0, res
     assert res["mtype2_incore_iparm10"] == 0, res
     assert res["mtype2_incore_iparm12"] == 0, res
     assert res["mtype2_incore_iparm23"] == 1, res
@@ -511,11 +512,26 @@ def test_2_mkl_frozen_pcg_and_inspector_executor_spmv() -> None:
 
     assert res["budget_exhaustion_triggered_refactor"] is True, res
     assert res["budget_exhaustion_true_rel_res"] <= 1e-11, res
+
+    # Femtosecond dt_ref = 10 fs (1e-14 s) jumps: cK ~ 1.7e-29 << 1e-15;
+    # verifies K_tilde(dt) & spmv_ genuinely rebuild (pcg_iters >= 2, NOT stale 1-iter!)
+    # and match independent fresh direct solves to <= 1e-11!
+    assert res["fs10_jump_125_refactors"] == 0 and 2 <= res["fs10_jump_125_iters"] <= 12, res
+    assert res["fs10_jump_125_vs_exact"] <= 1e-11, res
+    assert res["fs10_jump_050_refactors"] == 0 and 2 <= res["fs10_jump_050_iters"] <= 24, res
+    assert res["fs10_jump_050_vs_exact"] <= 1e-11, res
+    assert res["fs10_jump_200_refactors"] == 0 and 2 <= res["fs10_jump_200_iters"] <= 24, res
+    assert res["fs10_jump_200_vs_exact"] <= 1e-11, res
+    assert res["fs10_budget_exhaustion_triggered_refactor"] is True, res
+    assert res["fs10_budget_exhaustion_vs_exact"] <= 1e-11, res
+
     assert res["elastodynamics_free_body_no_rbm_pin_ok"] is True, res
     print(
         f"  PASS: SpMV_err={res['spmv_rel_err']:.2e}, "
         f"PCG_iters(0.80={res['jump_080_iters']},1.25={res['jump_125_iters']},"
         f"0.50={res['jump_050_iters']},2.00={res['jump_200_iters']}), "
+        f"10fs_iters(12.5fs={res['fs10_jump_125_iters']},5fs={res['fs10_jump_050_iters']},20fs={res['fs10_jump_200_iters']},"
+        f"vs_exact={res['fs10_jump_200_vs_exact']:.2e}), "
         f"auto_refactor=True, free_body_dyn_no_pin=True"
     )
 
@@ -625,9 +641,43 @@ def test_3_e2e_fem_cpu_direct_incore_and_ooc_vs_gpu_cudss() -> None:
     assert float(pay_rk45["final_e_el"]) > 0.0
     assert int(pay_rk45["mech_dt_refactor_count"]) >= 1, pay_rk45
 
+    # E2E nanometer HyprePCG (mechanical_solver="iterative") with mech_abs_tol=1e-30:
+    # must match FEM GPU cuDSS to <= 1e-11 (proving atol=1e-18 overwrite is eliminated!)
+    ir_hypre = _build_fem_e2e_ir(
+        name="t12_e2e_cpu_hypre", device="cpu", mechanical_solver="iterative",
+        until_s=until_s, fixed_dt=dt, outputs=outs,
+    )
+    _, pay_hypre, out_hypre, _ = run_problem_direct(ir_hypre, until_s=until_s)
+    assert pay_hypre is not None
+    meta_hypre = json.loads((out_hypre / "metadata.json").read_text(encoding="utf-8"))
+    assert meta_hypre["execution_provenance"]["resolved_linear_solver"] == "hypre_boomeramg", meta_hypre["execution_provenance"]
+    u_hypre = _load_latest_mech_field(out_hypre, "u")
+    rel_u_hypre_mkl = float(np.linalg.norm(u_hypre - u_incore) / np.linalg.norm(u_incore))
+    rel_u_hypre_gpu = float(np.linalg.norm(u_hypre - u_gpu) / np.linalg.norm(u_gpu))
+    hypre_res = float(pay_hypre["final_elastic_residual_norm"])
+    assert hypre_res <= 1e-11, f"Nanometer E2E HyprePCG residual {hypre_res:.3e} > 1e-11"
+    assert rel_u_hypre_mkl <= 1e-11, f"Nanometer E2E HyprePCG vs MKL rel diff {rel_u_hypre_mkl:.3e} > 1e-11"
+    assert rel_u_hypre_gpu <= 2e-11, f"Nanometer E2E HyprePCG vs cuDSS rel diff {rel_u_hypre_gpu:.3e} > 2e-11"
+
+    # Under mpirun -np 2, setting FULLMAG_FEM_MKL_PARDISO_OOC_MODE=0 MUST NOT bypass MpiMumpsDirect!
+    _, pay_mpi_ooc0, out_mpi_ooc0, _ = run_problem_direct(
+        ir_cpu,
+        until_s=until_s,
+        extra_env={"FULLMAG_MPI_BATCH": "1", "FULLMAG_FEM_MKL_PARDISO_OOC_MODE": "0"},
+        mpi_np=2,
+    )
+    assert pay_mpi_ooc0 is not None
+    meta_mpi_ooc0 = json.loads((out_mpi_ooc0 / "metadata.json").read_text(encoding="utf-8"))
+    assert meta_mpi_ooc0["execution_provenance"]["resolved_linear_solver"] == "mumps_blr", (
+        f"FULLMAG_FEM_MKL_PARDISO_OOC_MODE=0 under MPI bypassed mumps_blr: "
+        f"{meta_mpi_ooc0['execution_provenance']}"
+    )
+
     print(
         f"  PASS: E2E rel_u(InCore vs cuDSS)={rel_u_incore_gpu:.2e}, "
-        f"rel_u(OOC vs cuDSS)={rel_u_ooc_gpu:.2e}, P0.1 exact, PGBB OOC OK, "
+        f"rel_u(OOC vs cuDSS)={rel_u_ooc_gpu:.2e}, "
+        f"Hypre(res={hypre_res:.2e}, vs_MKL={rel_u_hypre_mkl:.2e}, vs_cuDSS={rel_u_hypre_gpu:.2e}), "
+        f"MPI(OOC_MODE=0)->mumps_blr OK, P0.1 exact, PGBB OOC OK, "
         f"RK45(max_pcg={pay_rk45['mech_max_pcg_iters']}, refactors={pay_rk45['mech_dt_refactor_count']})"
     )
 
@@ -686,6 +736,8 @@ def test_5_mpi_mumps_blr_inertia_and_hypre_amg_parity() -> None:
         assert res["inertia_icntl13"] == 1, (np_ranks, res)
         assert res["inertia_icntl24"] == 1, (np_ranks, res)
         assert res["inertia_icntl35"] == 0, (np_ranks, res)
+        assert res["inertia_valid"] is True, (np_ranks, res)
+        assert res["blr_indef_inertia_valid"] is False, (np_ranks, res)
         assert res["inertia_n_neg"] == res["inertia_expected_n_neg"], (np_ranks, res)
         assert res["inertia_n_zero"] == res["inertia_expected_n_zero"], (np_ranks, res)
         assert res["inertia_n_pos"] == res["inertia_expected_n_pos"], (np_ranks, res)
@@ -695,6 +747,12 @@ def test_5_mpi_mumps_blr_inertia_and_hypre_amg_parity() -> None:
         assert res["hypre_dyn_vs_mumps_rel_diff"] <= 1e-9, (np_ranks, res)
         assert res["hypre_qs_free_vs_mumps_rel_diff"] <= 1e-9, (np_ranks, res)
         assert res["hypre_qs_free_rbm_orth"] <= 1e-12, (np_ranks, res)
+
+        # Nanometer-scale (100 nm x 100 nm x 50 nm) free-body 6-RBM MpiHypreElasticAmgSolver
+        assert res["nano_hypre_num_rbms"] == 6, (np_ranks, res)
+        assert res["nano_torque_fredholm_rejected"] is True, (np_ranks, res)
+        assert res["nano_hypre_rbm_orth"] <= 1e-12, (np_ranks, res)
+        assert res["nano_hypre_vs_mumps_rel_diff"] <= 1e-9, (np_ranks, res)
         results[np_ranks] = res
 
     ref = results[1]
@@ -715,8 +773,11 @@ def test_5_mpi_mumps_blr_inertia_and_hypre_amg_parity() -> None:
         f"  PASS: N=1,2,4 global_ndofs={ref['global_ndofs']}, "
         f"MUMPS_BLR(res={results[4]['mumps_blr_rel_residual']:.2e}, "
         f"force_bal={results[4]['mumps_blr_force_balance_rel']:.2e}), "
-        f"Inertia(neg={results[4]['inertia_n_neg']},zero={results[4]['inertia_n_zero']},pos={results[4]['inertia_n_pos']}), "
-        f"HypreAMG_vs_MUMPS(np=4,dyn={results[4]['hypre_dyn_vs_mumps_rel_diff']:.2e},free_qs={results[4]['hypre_qs_free_vs_mumps_rel_diff']:.2e})"
+        f"Inertia(exact={results[4]['inertia_n_neg']}/{results[4]['inertia_n_zero']}/{results[4]['inertia_n_pos']}, "
+        f"blr_valid={results[4]['blr_indef_inertia_valid']}), "
+        f"HypreAMG_vs_MUMPS(np=4,dyn={results[4]['hypre_dyn_vs_mumps_rel_diff']:.2e},"
+        f"free_qs={results[4]['hypre_qs_free_vs_mumps_rel_diff']:.2e},"
+        f"nano_6rbm={results[4]['nano_hypre_vs_mumps_rel_diff']:.2e})"
     )
 
 
@@ -807,7 +868,24 @@ def test_6_fail_closed_guards() -> None:
         or "unavailable" in comb_eig.lower()
     ), comb_eig
 
-    print("  PASS: TangentPlaneImex, coupled FEM FrequencyResponse & coupled FEM Eigenmodes strictly fail-closed")
+    # Explicit HypreBoomerAMG ("iterative") under multi-rank MPI E2E -> must fail closed
+    # instead of silently executing redundant MPI_COMM_SELF solves on every rank!
+    ir_mpi_hypre = _build_fem_e2e_ir(
+        name="t12_mpi_hypre_fail", device="cpu", mechanical_solver="iterative"
+    )
+    rc_mh, _, _, comb_mh = run_problem_direct(
+        ir_mpi_hypre,
+        until_s=1.0e-12,
+        extra_env={"FULLMAG_MPI_BATCH": "1"},
+        expect_ok=False,
+        mpi_np=2,
+    )
+    assert rc_mh != 0 and "fem_mpi_hypre_e2e_requires_distributed_parmesh" in comb_mh.lower(), comb_mh
+
+    print(
+        "  PASS: TangentPlaneImex, MPI E2E HypreBoomerAMG, coupled FEM FrequencyResponse "
+        "& coupled FEM Eigenmodes strictly fail-closed"
+    )
 
 
 def main() -> int:

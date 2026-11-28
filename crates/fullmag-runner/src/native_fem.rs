@@ -5275,7 +5275,7 @@ impl NativeFemBackend {
                 load_descs.as_ptr()
             },
             load_count: load_descs.len() as u64,
-            mech_abs_tol: 1.0e-18,
+            mech_abs_tol: 1.0e-30,
         };
 
         let rc = unsafe {

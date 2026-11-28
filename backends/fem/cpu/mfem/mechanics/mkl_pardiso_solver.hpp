@@ -141,7 +141,7 @@ bool select_pivoted_rbm_pin_dofs(
 struct CpuMklPardisoConfig {
     int64_t ooc_mode = 0; // 0 = In-Core, 1 = Auto OOC, 2 = Forced NVMe OOC
     double rel_tol = 1.0e-11;
-    double abs_tol = 1.0e-18;
+    double abs_tol = 1.0e-30;
     double dt_refactor_min_ratio = 0.80;
     double dt_refactor_max_ratio = 1.25;
     uint32_t max_frozen_pcg_iters = 12u;

@@ -47,6 +47,7 @@ struct MpiHypreElasticAmgDiagnostics {
     bool used_elasticity_options = false;
     int iterations = 0;
     int mpi_size = 1;
+    int num_rbms = 0;
     int64_t global_ndofs = 0;
     double rel_residual = 0.0;
     double fredholm_defect = 0.0;

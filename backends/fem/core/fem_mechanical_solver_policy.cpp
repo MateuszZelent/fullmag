@@ -106,11 +106,9 @@ bool resolve_fem_mechanical_cpu_solver_policy(
     }
 
     const int mpi_world_size = query_mpi_world_size_if_batch();
-    const bool explicit_ooc_env = (std::getenv("FULLMAG_FEM_MKL_PARDISO_OOC_MODE") != nullptr);
+    const bool explicit_ooc_env = (out_policy.mkl_ooc_mode == 1 || out_policy.mkl_ooc_mode == 2);
     const auto mkl_label = [&]() -> std::string {
-        return (out_policy.mkl_ooc_mode == 1 || out_policy.mkl_ooc_mode == 2)
-            ? "mkl_pardiso_ooc"
-            : "mkl_pardiso_incore";
+        return explicit_ooc_env ? "mkl_pardiso_ooc" : "mkl_pardiso_incore";
     };
 
     if (requested_linear_solver == kFemMechSolverMklPardiso) {
@@ -150,6 +148,14 @@ bool resolve_fem_mechanical_cpu_solver_policy(
     }
 
     if (requested_linear_solver == kFemMechSolverHypreBoomerAmg) {
+        if (mpi_world_size > 1) {
+            error =
+                "fem_mpi_hypre_e2e_requires_distributed_parmesh: explicit HypreBoomerAMG under "
+                "multi-rank MPI requires distributed ParMesh/ParSubMesh E2E assembly rather than "
+                "redundant MPI_COMM_SELF solves (use MpiHypreElasticAmgSolver on ParSubMesh or "
+                "mechanical_solver='direct' for distributed MPI MUMPS BLR)";
+            return false;
+        }
         out_policy.resolved_kind = FemMechanicalCpuSolverKind::HyprePcgBoomerAmgElasticity;
         out_policy.use_amg_elasticity_options = true;
         out_policy.label = "hypre_boomeramg";
@@ -166,6 +172,12 @@ bool resolve_fem_mechanical_cpu_solver_policy(
             return true;
         }
 #endif
+        if (mpi_world_size > 1 && !explicit_ooc_env) {
+            error =
+                "fem_mpi_mumps_unavailable: multi-rank FEM CPU auto solver requires distributed "
+                "MUMPS support rather than redundant single-rank solves";
+            return false;
+        }
 #if defined(FULLMAG_WITH_MKL) && FULLMAG_WITH_MKL
         if (mechanical_dof_count <= 150000u) {
             out_policy.resolved_kind = FemMechanicalCpuSolverKind::MklPardisoDirect;

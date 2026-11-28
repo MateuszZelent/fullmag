@@ -3679,6 +3679,7 @@ bool probe_hpc_mkl_pardiso_contracts_and_parity(std::string &out_json, std::stri
     }
     const int64_t m2_mtype = s_m2.mtype();
     const int64_t m2_ip1 = s_m2.iparm(1);
+    const int64_t m2_ip7 = s_m2.iparm(7);
     const int64_t m2_ip10 = s_m2.iparm(10);
     const int64_t m2_ip12 = s_m2.iparm(12);
     const int64_t m2_ip23 = s_m2.iparm(23);
@@ -4076,6 +4077,7 @@ bool probe_hpc_mkl_pardiso_contracts_and_parity(std::string &out_json, std::stri
         << "\"ok\":true,"
         << "\"mtype2_incore_mtype\":" << m2_mtype << ","
         << "\"mtype2_incore_iparm1\":" << m2_ip1 << ","
+        << "\"mtype2_incore_iparm7\":" << m2_ip7 << ","
         << "\"mtype2_incore_iparm10\":" << m2_ip10 << ","
         << "\"mtype2_incore_iparm12\":" << m2_ip12 << ","
         << "\"mtype2_incore_iparm23\":" << m2_ip23 << ","
@@ -4322,6 +4324,77 @@ bool probe_hpc_mkl_frozen_pcg_and_spmv(std::string &out_json, std::string &error
     if (!run_jump(dyn_exh, 2.00, rexh, refexh)) return false;
     const bool exh_triggered = (rexh.triggered_refactor && refexh >= 1u);
 
+    // 3d. Femtosecond dt_ref = 1.0e-14 s (10 fs) jump test:
+    //     cK ~ 0.17 * dt^2 ~ 1.7e-29 << 1e-15; verifies pure-relative coeffs_changed
+    //     genuinely updates K_tilde(dt) and spmv_ (NOT stale 1-iter convergence!) and
+    //     matches an independent freshly-factorized direct solve to <= 1e-11!
+    const double dt_fs_ref = 1.0e-14; // 10 fs
+    double cM_fs0, cD_fs0, cK_fs0;
+    ga_coeffs(dt_fs_ref, cM_fs0, cD_fs0, cK_fs0);
+    CpuMklPardisoConfig cfg_fs = cfg24;
+    cfg_fs.abs_tol = 1.0e-30;
+    CpuMklPardisoSolver dyn_fs;
+    if (!dyn_fs.initialize_dynamic_operators(fem_triple, cfg_fs, cM_fs0, cD_fs0, cK_fs0, dt_fs_ref, false, error)) {
+        return false;
+    }
+    auto solve_exact_direct_at_dt = [&](double dt, std::vector<double> &out_x_exact) -> bool {
+        double cM, cD, cK;
+        ga_coeffs(dt, cM, cD, cK);
+        std::vector<double> k_vals(fem_triple.ja.size(), 0.0);
+        for (size_t k = 0; k < fem_triple.ja.size(); ++k) {
+            k_vals[k] = cM * fem_triple.m_val[k] + cD * fem_triple.d_val[k] + cK * fem_triple.k_val[k];
+        }
+        CpuMklPardisoSolver exact_slv;
+        if (!exact_slv.factorize_csr(n, 2, 0, fem_triple.ia, fem_triple.ja, k_vals, error)) {
+            return false;
+        }
+        out_x_exact.assign(static_cast<size_t>(n), 0.0);
+        return exact_slv.solve_csr(dyn_rhs.data(), out_x_exact.data(), error);
+    };
+    auto rel_vec_diff = [&](const std::vector<double> &a, const std::vector<double> &b) -> double {
+        double d2 = 0.0, b2 = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = a[i] - b[i];
+            d2 += d * d;
+            b2 += b[i] * b[i];
+        }
+        return std::sqrt(d2) / std::max(std::sqrt(b2), 1e-300);
+    };
+    auto run_fs_jump = [&](CpuMklPardisoSolver &slv, double dt_jump, CpuMklFrozenPcgResult &out_r,
+                           double &out_vs_exact, uint32_t &out_dref) -> bool {
+        const uint32_t before = slv.dt_refactor_count();
+        double cM, cD, cK;
+        ga_coeffs(dt_jump, cM, cD, cK);
+        std::vector<double> x_frozen(static_cast<size_t>(n), 0.0);
+        if (!slv.solve_dynamic_frozen_pcg(
+                dyn_rhs.data(), x_frozen.data(), false, dt_jump, cM, cD, cK, false, true, false, out_r, error)) {
+            return false;
+        }
+        out_dref = slv.dt_refactor_count() - before;
+        std::vector<double> x_exact;
+        if (!solve_exact_direct_at_dt(dt_jump, x_exact)) return false;
+        out_vs_exact = rel_vec_diff(x_frozen, x_exact);
+        return true;
+    };
+    CpuMklFrozenPcgResult fs_r125{}, fs_r050{}, fs_r200{}, fs_rexh{};
+    double fs_err125 = 1.0, fs_err050 = 1.0, fs_err200 = 1.0, fs_errexh = 1.0;
+    uint32_t fs_ref125 = 0, fs_ref050 = 0, fs_ref200 = 0, fs_refexh = 0;
+    if (!run_fs_jump(dyn_fs, 1.25e-14, fs_r125, fs_err125, fs_ref125)) return false;
+    if (!run_fs_jump(dyn_fs, 0.50e-14, fs_r050, fs_err050, fs_ref050)) return false;
+    if (!run_fs_jump(dyn_fs, 2.00e-14, fs_r200, fs_err200, fs_ref200)) return false;
+
+    CpuMklPardisoConfig cfg_fs_exh = cfg_fs;
+    cfg_fs_exh.dt_refactor_min_ratio = 0.20;
+    cfg_fs_exh.dt_refactor_max_ratio = 5.00;
+    cfg_fs_exh.max_frozen_pcg_iters = 1u;
+    CpuMklPardisoSolver dyn_fs_exh;
+    if (!dyn_fs_exh.initialize_dynamic_operators(
+            fem_triple, cfg_fs_exh, cM_fs0, cD_fs0, cK_fs0, dt_fs_ref, false, error)) {
+        return false;
+    }
+    if (!run_fs_jump(dyn_fs_exh, 2.00e-14, fs_rexh, fs_errexh, fs_refexh)) return false;
+    const bool fs_exh_triggered = (fs_rexh.triggered_refactor && fs_refexh >= 1u);
+
     // 4. Free-body elastodynamics (cM > 0): ZERO essential BCs, ZERO RBM pinning!
     // Apply uniform unbalanced net force F_x -> verify exact center-of-mass momentum M * v_cm == F_net * t!
     bool free_dyn_ok = false;
@@ -4398,6 +4471,17 @@ bool probe_hpc_mkl_frozen_pcg_and_spmv(std::string &out_json, std::string &error
         << "\"jump_200_true_rel_res\":" << r200.true_rel_residual << ","
         << "\"budget_exhaustion_triggered_refactor\":" << (exh_triggered ? "true" : "false") << ","
         << "\"budget_exhaustion_true_rel_res\":" << rexh.true_rel_residual << ","
+        << "\"fs10_jump_125_iters\":" << fs_r125.pcg_iters << ","
+        << "\"fs10_jump_125_refactors\":" << fs_ref125 << ","
+        << "\"fs10_jump_125_vs_exact\":" << fs_err125 << ","
+        << "\"fs10_jump_050_iters\":" << fs_r050.pcg_iters << ","
+        << "\"fs10_jump_050_refactors\":" << fs_ref050 << ","
+        << "\"fs10_jump_050_vs_exact\":" << fs_err050 << ","
+        << "\"fs10_jump_200_iters\":" << fs_r200.pcg_iters << ","
+        << "\"fs10_jump_200_refactors\":" << fs_ref200 << ","
+        << "\"fs10_jump_200_vs_exact\":" << fs_err200 << ","
+        << "\"fs10_budget_exhaustion_triggered_refactor\":" << (fs_exh_triggered ? "true" : "false") << ","
+        << "\"fs10_budget_exhaustion_vs_exact\":" << fs_errexh << ","
         << "\"elastodynamics_free_body_no_rbm_pin_ok\":" << (free_dyn_ok ? "true" : "false")
         << "}";
     out_json = oss.str();
@@ -4804,6 +4888,120 @@ bool probe_hpc_mpi_mumps_blr_and_inertia_and_hypre_amg(std::string &out_json, st
         return false;
     }
 
+    // (D2) Non-exact BLR SymmetricIndefinite solve MUST report inertia().valid == false!
+    MumpsElasticConfig mcfg_blr_indef{};
+    mcfg_blr_indef.symmetry = MumpsSymmetryKind::SymmetricIndefinite;
+    mcfg_blr_indef.exact_sylvester_inertia = false;
+    mcfg_blr_indef.use_blr = true;
+    mcfg_blr_indef.blr_tol = 1.0e-9;
+    MpiMumpsElasticSolver mumps_blr_indef;
+    if (!mumps_blr_indef.factorize_sparse_matrix(MPI_COMM_WORLD, *A_inert, mcfg_blr_indef, error)) {
+        return false;
+    }
+    const bool blr_indef_inertia_valid = mumps_blr_indef.inertia().valid;
+
+    // (E) Nanometer-scale (100 nm x 100 nm x 50 nm) free-body 6-RBM MpiHypreElasticAmgSolver:
+    //     Unscaled rotational inertia I ~ 1e-33 kg*m^2 << 1e-30; verifies L_char normalization
+    //     preserves ALL 6 RBMs (num_rbms == 6), rejects unbalanced torque via Fredholm, and
+    //     matches distributed MUMPS BLR to <= 1e-9!
+    mfem::Mesh serial_nano = mfem::Mesh::MakeCartesian3D(
+        4, 4, 2, mfem::Element::HEXAHEDRON, 100.0e-9, 100.0e-9, 50.0e-9);
+    mfem::ParMesh par_nano(MPI_COMM_WORLD, serial_nano);
+    mfem::ParFiniteElementSpace par_fespace_nano(&par_nano, &fec, 3, mfem::Ordering::byVDIM);
+
+    mfem::ParBilinearForm k_nano_form(&par_fespace_nano);
+    k_nano_form.AddDomainIntegrator(new mfem::ElasticityIntegrator(lam_coeff, mu_coeff));
+    k_nano_form.Assemble();
+    k_nano_form.Finalize();
+    std::unique_ptr<mfem::HypreParMatrix> K_nano(k_nano_form.ParallelAssemble());
+
+    mfem::ParBilinearForm m_nano_form(&par_fespace_nano);
+    m_nano_form.AddDomainIntegrator(new mfem::VectorMassIntegrator(rho_coeff));
+    m_nano_form.Assemble();
+    m_nano_form.Finalize();
+    std::unique_ptr<mfem::HypreParMatrix> M_nano(m_nano_form.ParallelAssemble());
+
+    // E1. Pure unbalanced torque load (zero net force, non-zero net torque about center) MUST fail Fredholm!
+    mfem::VectorFunctionCoefficient torque_coeff(3, [](const mfem::Vector &x, mfem::Vector &f) {
+        f.SetSize(3);
+        const double rx = (x(0) - 50.0e-9) / 50.0e-9;
+        const double ry = (x(1) - 50.0e-9) / 50.0e-9;
+        f(0) = -1.0e14 * ry;
+        f(1) =  1.0e14 * rx;
+        f(2) =  0.0;
+    });
+    mfem::ParLinearForm b_torque_form(&par_fespace_nano);
+    b_torque_form.AddDomainIntegrator(new mfem::VectorDomainLFIntegrator(torque_coeff));
+    b_torque_form.Assemble();
+    std::unique_ptr<mfem::HypreParVector> b_nano_torque(b_torque_form.ParallelAssemble());
+    mfem::HypreParVector u_nano_torque(*b_nano_torque);
+    u_nano_torque = 0.0;
+    MpiHypreElasticAmgDiagnostics hdiag_torque{};
+    std::string torque_err;
+    const bool torque_ok = hypre_solver.solve_free_body_quasistatic(
+        *K_nano, *M_nano, *b_nano_torque, par_fespace_nano, hcfg, u_nano_torque, hdiag_torque, torque_err);
+    const bool nano_torque_fredholm_rejected =
+        (!torque_ok && torque_err.find("fredholm") != std::string::npos);
+
+    // E2. Balanced nanometer free-body load: verify num_rbms == 6, rbm_orth <= 1e-12, and parity vs MUMPS <= 1e-9!
+    mfem::VectorFunctionCoefficient f_nano_coeff(3, [](const mfem::Vector &x, mfem::Vector &f) {
+        f.SetSize(3);
+        const double sx = x(0) / 100.0e-9;
+        const double sy = x(1) / 100.0e-9;
+        const double sz = x(2) / 50.0e-9;
+        f(0) = 1.0e14 * std::cos(2.0 * kPi * sx) * (0.5 + sy);
+        f(1) = 1.0e14 * std::sin(2.0 * kPi * sy) * (0.3 + sz);
+        f(2) = 1.0e14 * std::cos(2.0 * kPi * sz) * (0.4 + sx);
+    });
+    mfem::ParLinearForm b_nano_form(&par_fespace_nano);
+    b_nano_form.AddDomainIntegrator(new mfem::VectorDomainLFIntegrator(f_nano_coeff));
+    b_nano_form.Assemble();
+    std::unique_ptr<mfem::HypreParVector> b_nano_raw(b_nano_form.ParallelAssemble());
+
+    std::vector<std::unique_ptr<mfem::HypreParVector>> rbms_nano;
+    if (!MpiHypreElasticAmgSolver::build_distributed_rbm_basis(
+            par_fespace_nano, *M_nano, rbms_nano, error)) {
+        return false;
+    }
+    mfem::HypreParVector b_nano_bal(*b_nano_raw);
+    mfem::HypreParVector mr_nano(*b_nano_raw);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const auto &r : rbms_nano) {
+            const double alpha = mfem::InnerProduct(MPI_COMM_WORLD, *r, b_nano_bal);
+            M_nano->Mult(*r, mr_nano);
+            b_nano_bal.Add(-alpha, mr_nano);
+        }
+    }
+
+    mfem::HypreParVector u_nano_hypre(*b_nano_raw);
+    u_nano_hypre = 0.0;
+    MpiHypreElasticAmgDiagnostics hdiag_nano{};
+    if (!hypre_solver.solve_free_body_quasistatic(
+            *K_nano, *M_nano, b_nano_bal, par_fespace_nano, hcfg, u_nano_hypre, hdiag_nano, error)) {
+        return false;
+    }
+
+    mfem::Array<int> pin_nano_tdofs;
+    if (!MpiHypreElasticAmgSolver::select_distributed_rbm_pin_tdofs(
+            MPI_COMM_WORLD, rbms_nano, pin_nano_tdofs, error)) {
+        return false;
+    }
+    std::unique_ptr<mfem::HypreParMatrix> K_nano_pinned(new mfem::HypreParMatrix(*K_nano));
+    eliminate_scaled(*K_nano_pinned, pin_nano_tdofs);
+    mfem::HypreParVector b_nano_pinned(b_nano_bal);
+    for (int k = 0; k < pin_nano_tdofs.Size(); ++k) b_nano_pinned(pin_nano_tdofs[k]) = 0.0;
+    MpiMumpsElasticSolver mumps_nano;
+    if (!mumps_nano.factorize_hypre_par_matrix(*K_nano_pinned, mcfg_blr, error)) return false;
+    mfem::HypreParVector u_nano_mumps(*b_nano_raw);
+    u_nano_mumps = 0.0;
+    MumpsSolveDiagnostics diag_nano_mumps{};
+    if (!mumps_nano.solve_hypre_par_vector(*K_nano_pinned, b_nano_pinned, u_nano_mumps, diag_nano_mumps, error)) {
+        return false;
+    }
+    MpiHypreElasticAmgSolver::project_distributed_rbms_m_orthogonal(
+        MPI_COMM_WORLD, *M_nano, rbms_nano, u_nano_mumps);
+    const double nano_hypre_vs_mumps = par_rel_diff(u_nano_hypre, u_nano_mumps);
+
     if (rank != 0) {
         out_json.clear();
         return true;
@@ -4840,12 +5038,18 @@ bool probe_hpc_mpi_mumps_blr_and_inertia_and_hypre_amg(std::string &out_json, st
         << "\"inertia_icntl13\":" << mumps_inert.applied_icntl13() << ","
         << "\"inertia_icntl24\":" << mumps_inert.applied_icntl24() << ","
         << "\"inertia_icntl35\":" << mumps_inert.applied_icntl35() << ","
+        << "\"inertia_valid\":" << (mumps_inert.inertia().valid ? "true" : "false") << ","
+        << "\"blr_indef_inertia_valid\":" << (blr_indef_inertia_valid ? "true" : "false") << ","
         << "\"inertia_n_neg\":" << mumps_inert.inertia().n_neg << ","
         << "\"inertia_n_zero\":" << mumps_inert.inertia().n_zero << ","
         << "\"inertia_n_pos\":" << mumps_inert.inertia().n_pos << ","
         << "\"inertia_expected_n_neg\":" << exp_neg << ","
         << "\"inertia_expected_n_zero\":" << exp_zero << ","
-        << "\"inertia_expected_n_pos\":" << exp_pos
+        << "\"inertia_expected_n_pos\":" << exp_pos << ","
+        << "\"nano_hypre_num_rbms\":" << hdiag_nano.num_rbms << ","
+        << "\"nano_torque_fredholm_rejected\":" << (nano_torque_fredholm_rejected ? "true" : "false") << ","
+        << "\"nano_hypre_rbm_orth\":" << hdiag_nano.rbm_orthogonality << ","
+        << "\"nano_hypre_vs_mumps_rel_diff\":" << nano_hypre_vs_mumps
         << "}";
     out_json = oss.str();
     return true;

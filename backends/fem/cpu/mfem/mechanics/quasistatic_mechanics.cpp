@@ -934,6 +934,22 @@ bool solve_cpu_spd_linear_system(
         for (int i = 0; i < n; ++i) {
             out_x(i) = x_vec[static_cast<size_t>(i)];
         }
+        // Conditional 1-step external iterative refinement with iparm[7]=0 (04 §5.1)
+        // when the raw backsolve residual exceeds 1e-12 * ||b_elim||_2.
+        mfem::Vector r_vec(n);
+        a_elim.Mult(out_x, r_vec);
+        r_vec.Neg();
+        r_vec += b_elim;
+        const double b_nrm = b_elim.Norml2();
+        if (b_nrm > 0.0 && r_vec.Norml2() > 1e-12 * b_nrm) {
+            std::vector<double> dx_vec(static_cast<size_t>(n), 0.0);
+            if (!pardiso.solve_csr(r_vec.GetData(), dx_vec.data(), error)) {
+                return false;
+            }
+            for (int i = 0; i < n; ++i) {
+                out_x(i) += dx_vec[static_cast<size_t>(i)];
+            }
+        }
         out_iterations = 1;
         solved = true;
     } else if (policy.resolved_kind == FemMechanicalCpuSolverKind::MpiMumpsDirect) {
@@ -1305,6 +1321,20 @@ bool QuasistaticMechanicsSolver::solve_for_load(
                 if (!mkl_solver_->solve_csr(b_elim.GetData(), u_rot_frame.GetData(), error)) {
                     return false;
                 }
+                if (cached_a_elim_) {
+                    mfem::Vector r_vec(n_vdofs);
+                    cached_a_elim_->Mult(u_rot_frame, r_vec);
+                    r_vec.Neg();
+                    r_vec += b_elim;
+                    const double b_nrm = b_elim.Norml2();
+                    if (b_nrm > 0.0 && r_vec.Norml2() > 1e-12 * b_nrm) {
+                        mfem::Vector du_vec(n_vdofs);
+                        if (!mkl_solver_->solve_csr(r_vec.GetData(), du_vec.GetData(), error)) {
+                            return false;
+                        }
+                        u_rot_frame += du_vec;
+                    }
+                }
                 out_diag.linear_iterations = 1;
                 resolved_solver_label_ = mkl_solver_->resolved_linear_solver_label();
             } else if (policy_.resolved_kind == FemMechanicalCpuSolverKind::MpiMumpsDirect &&
@@ -1514,10 +1544,28 @@ bool QuasistaticMechanicsSolver::solve_for_load(
                     if (!mkl_solver_->solve_csr(b_elim.GetData(), u_rot_frame.GetData(), error)) {
                         return false;
                     }
+                    // Conditional 1-step external iterative refinement with iparm[7]=0 (04 §5.1)
+                    // when the raw backsolve residual exceeds 1e-12 * ||b_elim||_2.
+                    {
+                        mfem::Vector r_vec(n_vdofs);
+                        a_elim.Mult(u_rot_frame, r_vec);
+                        r_vec.Neg();
+                        r_vec += b_elim;
+                        const double b_nrm = b_elim.Norml2();
+                        if (b_nrm > 0.0 && r_vec.Norml2() > 1e-12 * b_nrm) {
+                            mfem::Vector du_vec(n_vdofs);
+                            if (!mkl_solver_->solve_csr(r_vec.GetData(), du_vec.GetData(), error)) {
+                                return false;
+                            }
+                            u_rot_frame += du_vec;
+                        }
+                    }
                     out_diag.linear_iterations = 1;
                     resolved_solver_label_ = mkl_solver_->resolved_linear_solver_label();
                     if (k_rot_opt == nullptr) {
                         mkl_factor_valid_ = true;
+                        cached_a_elim_ = std::make_unique<mfem::SparseMatrix>(a_elim);
+                        cached_a_elim_->Finalize();
                         cached_solve_plan_ = solve_plan;
                         cached_au_ess_ = au_ess;
                         cached_diag_scale_ = diag_scale;
