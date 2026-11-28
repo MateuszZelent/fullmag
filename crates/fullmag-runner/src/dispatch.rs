@@ -1884,6 +1884,24 @@ pub fn stage_step_time_frame(
     Ok(frame)
 }
 
+/// Standalone scripted evolution publishes the CUDA FDM clock after adding
+/// the physical stage start. Retained interactive CUDA runtimes publish
+/// stage-local times and continue to use `stage_step_time_frame`.
+pub fn scripted_stage_step_time_frame(
+    problem: &ProblemIR,
+    plan: &ExecutionPlanIR,
+) -> Result<StageStepTimeFrame, RunError> {
+    let frame = stage_step_time_frame(problem, plan)?;
+    match (&plan.backend_plan, &problem.study, frame) {
+        (
+            BackendPlanIR::Fdm(fdm),
+            fullmag_ir::StudyIR::TimeEvolution { .. },
+            StageStepTimeFrame::StageLocal,
+        ) => Ok(crate::fdm::gpu::cuda::fdm_cuda_publication_time_frame(fdm)),
+        (_, _, frame) => Ok(frame),
+    }
+}
+
 fn fdm_stage_step_time_frame(engine_id: &str) -> Result<StageStepTimeFrame, RunError> {
     match engine_id {
         "fdm_cpu_reference" => Ok(StageStepTimeFrame::Absolute),

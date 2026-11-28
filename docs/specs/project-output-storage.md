@@ -79,6 +79,24 @@ rejestruje pełne skuteczne ścieżki, prywatny tmp, format i identyfikator wyko
 `output_storage_source_dir` wyjaśnia bazę ścieżek względnych. Nie używa się zmiany globalnych
 zmiennych `TMPDIR`/`TEMP` do sterowania równoległymi wykonaniami w procesie Pythona.
 
+### Zapis tylko magnetyzacji z wybranego etapu
+
+Skrypt FDM z etapami Run/Relax może zapisać jeden pełny stan magnetyzacji po
+zakończeniu etapu. Umieść `study.stages.add_save_state(artifact_name="pre-pulse",
+format="zarr", dataset="values")` między ostatnim etapem bez prądu a włączeniem
+impulsu. Włącz tryb zapisu przy uruchomieniu.
+
+```sh
+fullmag skrypt.py --headless --checkpoint-only --existing-output error
+```
+
+Katalog wyników zawiera `artifacts/states/pre-pulse.zarr.zip` i metadane przebiegu.
+Pola czasowe, tabele i automatyczne eksporty stanu początkowego i końcowego są
+wyłączone. Tryb odrzuca jawne harmonogramy zapisu. Lokalizację można ustawić
+flagą `--output-dir`. Zapisany stan można wczytać przy użyciu
+`fm.init.load_magnetization(path, dataset="values")`. Plik zawiera wektory
+magnetyzacji i nie zawiera historii integratora.
+
 ## Format i próbkowanie
 
 Wybrany format steruje istniejącymi writerami `StageAutosaveIR`: Zarr zapisuje tablice

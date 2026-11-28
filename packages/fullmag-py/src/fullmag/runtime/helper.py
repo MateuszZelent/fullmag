@@ -333,6 +333,16 @@ def build_parser() -> argparse.ArgumentParser:
     convert_state.add_argument("--input-dataset", help="Optional dataset path for zarr/h5 inputs.")
     convert_state.add_argument("--output-dataset", default="values", help="Dataset path for zarr/h5 outputs.")
     convert_state.add_argument("--sample", type=int, default=-1, help="Sample index for [T,N,3] inputs.")
+
+    write_state_stream = subparsers.add_parser(
+        "write-magnetization-state-f64le",
+        help=argparse.SUPPRESS,
+    )
+    write_state_stream.add_argument("--output-path", required=True)
+    write_state_stream.add_argument("--output-format", choices=("zarr", "h5"), required=True)
+    write_state_stream.add_argument("--output-dataset", default="values")
+    write_state_stream.add_argument("--vector-count", type=int, required=True)
+
     for authored in (export_ir, export_run_config, rewrite_script, export_builder, export_scene, rewrite_scene):
         authored.add_argument("--material-catalog-stdin", action="store_true", help=argparse.SUPPRESS)
 
@@ -679,6 +689,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "format": state.source_format or args.output_format,
                     "dataset": state.dataset,
                     "vector_count": len(state.values),
+                }
+            )
+        )
+        return 0
+
+    if args.command == "write-magnetization-state-f64le":
+        from fullmag.init.state_io import save_magnetization_from_f64le_stream
+
+        output_path = save_magnetization_from_f64le_stream(
+            args.output_path,
+            sys.stdin.buffer,
+            vector_count=args.vector_count,
+            format=args.output_format,
+            dataset=args.output_dataset,
+        )
+        print(
+            json.dumps(
+                {
+                    "output_path": str(Path(output_path).resolve()),
+                    "format": args.output_format,
+                    "dataset": args.output_dataset,
+                    "vector_count": args.vector_count,
                 }
             )
         )
