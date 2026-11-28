@@ -1877,11 +1877,22 @@ than a measured peak; provenance must identify estimate kind and the later
 measured high-water value separately. Warm-cache requirements are computed
 from the resolved resident hierarchy and must not be labelled as cold bounds.
 An insufficient budget fails closed before the
-first allocation and never enables CPU fallback. Because cache identity also
-depends on the assembled `m_stage` digest, a warm attempt uses the same cold
-upper bound for its pre-allocation gate; its exact retained-hierarchy
-requirement is published only as a post-cache-hit audit, never misreported as
-the earlier preflight. Provenance records the
+first allocation and never enables CPU fallback. A compatible Krylov workspace can remain resident between bound transport
+stages and accepted steps. The owning context, grid, cell sizes and operator
+revision fix its geometry and capacity. A change in the assembled `m_stage`
+digest refreshes the AMG diagonals for that geometry. An already-converged
+seed can leave the compatible workspace resident without allocating or using
+it. The budget counts resident storage, hierarchy and workspace once and
+reserves free memory for a compact endpoint when needed. Any overlap between
+a newly allocated workspace and the compact endpoint is also checked before
+it is kept. Full-field materialization evicts the workspace and refreshes the
+free-memory reading. Budget pressure, incompatible geometry, rollback and
+transport context destruction also release the scratch. The workspace is
+absent from checkpoints.
+
+With no compatible resident workspace, preflight uses the cold bound. A
+later cache hit can publish the exact retained-hierarchy requirement as a
+post-preflight audit. Provenance records the
 resolved policy, device total/free memory, static baseline, safety reserve,
 usable bytes, estimate kind, first/warm required bytes and measured high-water
 bytes. `memory_policy=fixed`
@@ -4118,6 +4129,8 @@ a qualified workload without the validation gates above.
 | Native FDM M1 spin regression | backends/fdm/tests/cpu_spin_transport_contract.cpp | main | independent mixing/reaction/torque algebra, local residual rejection, and six SHE contractions | native spin contract |
 | Native FDM GPU M1 spin solver | backends/fdm/gpu/cuda/transport/spin/device_solver.cu | solve_device | FP64 steady spin/direct-SHE, dynamic mixing and target-masked transport torque on the context-owned stream | managed GPU CPU-parity contract; partial and unvalidated |
 | FDM GPU M1 initial-residual probe | backends/fdm/gpu/cuda/transport/spin/sparse_solver.cu | initial_residual_kernel | Test FP64 true residual of the reused iterate before allocating GMRES workspace | threshold and zero/tiny RHS device regression |
+| FDM GPU M1 Krylov workspace residency | backends/fdm/gpu/cuda/transport/spin/sparse_solver.cu; backends/fdm/gpu/cuda/transport/spin/device_solver.cu | can_reuse_workspace; solve_device | Preserve compatible Krylov scratch across bound stages and account for its overlap with the endpoint | GPU operator parity and checkpoint contract |
+| FDM GPU M1 Krylov lifetime regression | backends/fdm/tests/gpu_m1_spin_operator_parity_v1_contract.cpp | main | Check retained scratch at an accepted boundary and eviction during full observations | native GPU and checkpoint parity contract |
 | FDM GPU M1 initial-residual regression | backends/fdm/tests/gpu_m1_spin_sparse_performance_v1_contract.cu | main | Compare the initial residual and threshold decisions against the existing GMRES path | GPU sparse performance contract |
 | Native FDM GPU M1 LLG binding ABI | native/include/fullmag_fdm.h | fullmag_fdm_context_bind_gpu_transport_v1 | append-only 144-byte binding record and public bind/unbind entry points | C11/C++/Rust layout and actual-device ownership contract |
 | Native FDM GPU M1 LLG binding | backends/fdm/gpu/cuda/transport/context.cu | context_bind_gpu_transport_rhs; context_begin_gpu_transport_step; context_commit_gpu_transport_step; context_rollback_gpu_transport_step | exclusive one-owner binding, stage trial state and accepted-step promotion/rollback | `just verify-fdm-gpu-m1-transport-llg-lifecycle-contract`; not production qualification |

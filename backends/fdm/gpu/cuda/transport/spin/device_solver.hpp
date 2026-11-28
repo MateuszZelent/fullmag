@@ -70,6 +70,7 @@ struct SparseState {
     SparseOperatorStorage storage{};
     sparse::HierarchyCache hierarchy{};
     sparse::Workspace workspace{};
+    bool workspace_reusable = false;
     uint64_t hierarchy_build_count = 0;
     uint64_t hierarchy_cache_hit_count = 0;
     uint64_t amg_apply_count = 0;
