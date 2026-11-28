@@ -350,6 +350,7 @@ enum ObservableEndpointFieldMask : uint64_t {
     OBSERVABLE_ENDPOINT_H_ANI = UINT64_C(1) << 2,
     OBSERVABLE_ENDPOINT_H_EFF = UINT64_C(1) << 3,
     OBSERVABLE_ENDPOINT_H_EFF_VISUAL = UINT64_C(1) << 4,
+    OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL = UINT64_C(1) << 5,
 };
 
 constexpr uint64_t OBSERVABLE_ENDPOINT_CORE_FIELDS =
@@ -359,7 +360,8 @@ constexpr uint64_t OBSERVABLE_ENDPOINT_CORE_FIELDS =
 constexpr uint64_t OBSERVABLE_ENDPOINT_ALL_FIELDS =
     OBSERVABLE_ENDPOINT_CORE_FIELDS |
     OBSERVABLE_ENDPOINT_H_ANI |
-    OBSERVABLE_ENDPOINT_H_EFF_VISUAL;
+    OBSERVABLE_ENDPOINT_H_EFF_VISUAL |
+    OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL;
 
 struct EndpointFieldCache {
     uint64_t accepted_state_revision = 0;
@@ -420,6 +422,11 @@ struct Context {
     bool has_region_mask = false;
     bool has_demag_tensor_kernel = false;
     bool thin_film_2d_demag = false;
+    // Active magnetic Z-slab [demag_z_min, demag_z_min + demag_z_span) when
+    // all nonzero magnetic moments reside in a strict contiguous Z subset.
+    bool demag_z_slab_active = false;
+    uint32_t demag_z_min = 0;
+    uint32_t demag_z_span = 0;
     double external_field[3] = {0.0, 0.0, 0.0};
     uint64_t active_cell_count = 0;
     uint64_t frozen_cell_count = 0;
@@ -3290,6 +3297,14 @@ bool context_refresh_energy_density_observable(
 
 /// Populate full current-step diagnostics from the current device state.
 bool context_fill_current_stats(Context &ctx, fullmag_fdm_step_stats *out_stats);
+
+/// Compute moment-weighted average magnetization (<mx>, <my>, <mz>) on GPU.
+bool reduce_average_m_fp64(Context &ctx, double out_avg_m[3]);
+bool reduce_average_m_fp32(Context &ctx, double out_avg_m[3]);
+
+/// Lazily materialize full-domain h_demag_visual when active Z-slab demag is used.
+bool launch_demag_visual_full_grid_fp64(Context &ctx);
+bool launch_demag_visual_full_grid_fp32(Context &ctx);
 
 /// Begin an asynchronous field snapshot with private staging + pinned host storage.
 AsyncFieldSnapshot *context_begin_async_field_snapshot(

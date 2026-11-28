@@ -63,6 +63,13 @@ struct Operator {
     // or release them.
     uint64_t resident_external_bytes = 0;
     uint64_t resolved_device_budget_bytes = 0;
+    // When false, prepare() skips per-call CUDA event timing syncs on fixed-geometry
+    // refreshes whose setup_milliseconds are not consumed by the caller.
+    bool measure_setup_time = true;
+    // When true, solve() permits reusing fixed-geometry coarse AMG diagonals
+    // whose operator_digest predates the current stage while apply_fine and
+    // fine block-Jacobi still evaluate the exact current operator A(m).
+    bool allow_stale_hierarchy = false;
 };
 
 struct Level {
@@ -105,6 +112,8 @@ struct Workspace {
     uint64_t coarse_vector_values = 0;
     uint64_t reduction_blocks = 0;
     uint64_t owned_bytes = 0;
+    cudaEvent_t timing_begin = nullptr;
+    cudaEvent_t timing_end = nullptr;
 };
 
 struct ByteLedger {

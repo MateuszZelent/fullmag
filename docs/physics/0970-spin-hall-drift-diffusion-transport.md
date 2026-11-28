@@ -1840,7 +1840,26 @@ uses the same solver controls. Exact import records its H2D transfer as setup
 before binding a new LLG context. The same operator
 and boundary conditions apply. Within a descriptor, CUDA can retain AMG
 coarsening and face weights across magnetization updates. It recomputes the
-coarse diagonals from the current reaction blocks. The usual small coarsest
+coarse diagonals from the current reaction blocks, and across transactional
+LLG stages with a resident workspace can also reuse fixed-geometry coarse
+AMG diagonals while `apply_fine` and the fine smoother evaluate the exact
+current operator $A(\mathbf{m})$; exceeding eight GMRES iterations or any
+nonconvergence triggers an immediate coarse diagonal refresh. For thin-film
+stacks ($2 \le N_z \le 16$), the fine smoother applies an on-the-fly
+zero-extra-VRAM Z-column $3\times 3$ block-Thomas sweep
+(`backends/fdm/gpu/cuda/transport/spin/sparse_solver.cu::zline_block_thomas`)
+covering vertical diffusion, local reaction blocks, and $z\leftrightarrow z\pm 1$
+mixing-conductance interface blocks. When the static descriptor and accepted
+charge snapshot are unchanged, `update_dynamic_sparse_cells_kernel` refreshes
+only magnetization-dependent local blocks (and dynamic RHS terms when
+polarization or $G_\uparrow \ne G_\downarrow$ depends on $\mathbf{m}$) while
+still validating finite $\mathbf{m}$ and hashing the full stage digest. For
+explicit RK integrators bound to GPU transport, the committed endpoint's
+converged torque is double-buffered (`llg_accepted_torque`) and reused on the
+next step's stage 1 only when the committed state revision, binding tuple,
+and charge snapshot digest match (`torque_fsal_key_matches`), while compact
+retained endpoints are double-buffered (`spin_endpoint_spare`) to avoid
+per-step allocations. The usual small coarsest
 level evaluates its Chebyshev recurrence in one thread block with the same
 coefficients and number of sweeps. The Python/IR, ABI and retained endpoint
 format remain unchanged.
@@ -4134,6 +4153,9 @@ a qualified workload without the validation gates above.
 | FDM GPU M1 Krylov workspace residency | backends/fdm/gpu/cuda/transport/spin/sparse_solver.cu; backends/fdm/gpu/cuda/transport/spin/device_solver.cu | can_reuse_workspace; solve_device | Preserve compatible Krylov scratch across bound stages and account for its overlap with the endpoint | GPU operator parity and checkpoint contract |
 | FDM GPU M1 Krylov lifetime regression | backends/fdm/tests/gpu_m1_spin_operator_parity_v1_contract.cpp | main | Check retained scratch at an accepted boundary and eviction during full observations | native GPU and checkpoint parity contract |
 | FDM GPU M1 initial-residual regression | backends/fdm/tests/gpu_m1_spin_sparse_performance_v1_contract.cu | main | Compare the initial residual and threshold decisions against the existing GMRES path | GPU sparse performance contract |
+| FDM GPU M1 Z-line fine smoother | backends/fdm/gpu/cuda/transport/spin/sparse_solver.cu | solve | Restarted GMRES with stale coarse AMG reuse and on-the-fly zero-extra-VRAM Z-column 3x3 block-Thomas fine smoother for thin-film stacks (2 <= Nz <= 16) | GPU operator parity Z-line linearity and bilayer audit |
+| FDM GPU M1 static assembly skip | backends/fdm/gpu/cuda/transport/spin/device_solver.cu | update_dynamic_sparse_cells_kernel | Skip static non-magnetic local-block and static RHS reassembly on unchanged descriptors and charge snapshots while hashing all finite m | GPU operator parity static-skip and NaN invalidation contract |
+| FDM GPU M1 FSAL stage-1 torque reuse | backends/fdm/gpu/cuda/transport/context.cu | evaluate_bound_gpu_transport_rhs | Double-buffered accepted endpoint torque reuse on explicit RK stage 1 with committed-state and binding invalidation | GPU operator parity FSAL bitwise parity and invalidation contract |
 | Native FDM GPU M1 LLG binding ABI | native/include/fullmag_fdm.h | fullmag_fdm_context_bind_gpu_transport_v1 | append-only 144-byte binding record and public bind/unbind entry points | C11/C++/Rust layout and actual-device ownership contract |
 | Native FDM GPU M1 LLG binding | backends/fdm/gpu/cuda/transport/context.cu | context_bind_gpu_transport_rhs; context_begin_gpu_transport_step; context_commit_gpu_transport_step; context_rollback_gpu_transport_step | exclusive one-owner binding, stage trial state and accepted-step promotion/rollback | `just verify-fdm-gpu-m1-transport-llg-lifecycle-contract`; not production qualification |
 | Native FDM GPU M1 torque RHS | backends/fdm/gpu/cuda/integrators/transport_rhs_fp64.cu | launch_add_gpu_transport_torque_fp64 | add Gilbert-form transport torque exactly once and pin transport storage through kernel completion | managed Heun/RK4 stage contract and compute-sanitizer; RK23/DP45 Task 6 integration remains under qualification |

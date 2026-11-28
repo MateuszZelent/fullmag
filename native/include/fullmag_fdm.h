@@ -1989,6 +1989,14 @@ int fullmag_fdm_backend_snapshot_stats(
     fullmag_fdm_step_stats *out_stats);
 
 /**
+ * Compute the moment-weighted average magnetization (<mx>, <my>, <mz>) over
+ * active cells directly on the GPU without transferring the full m field.
+ */
+int fullmag_fdm_backend_average_magnetization_f64(
+    fullmag_fdm_backend   *handle,
+    double                 out_avg_m[3]);
+
+/**
  * Query GPU device metadata.
  */
 int fullmag_fdm_backend_get_device_info(
