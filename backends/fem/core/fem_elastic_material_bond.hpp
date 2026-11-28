@@ -1,0 +1,176 @@
+#pragma once
+
+/*
+ * FEM elastic material, Bond congruence rotation, traceless v2 magnetoelastic
+ * constitutive laws (cubic, isotropic, hexagonal), and Melcher O(omega^2)
+ * rotational coupling.
+ *
+ * Voigt ordering across all Fullmag layers: [0]=xx, [1]=yy, [2]=zz, [3]=yz, [4]=xz, [5]=xy
+ * with engineering shear gamma_ij = 2 * eps_ij for i != j in internal strain vectors.
+ */
+
+#include "fullmag_fem.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+
+namespace fullmag::fem {
+
+using Mat3 = std::array<std::array<double, 3>, 3>;
+using Vec3 = std::array<double, 3>;
+using Vec6 = std::array<double, 6>;
+using Mat6 = std::array<std::array<double, 6>, 6>;
+
+enum class MagnetostrictionKind : uint32_t {
+    None = 0u,
+    Cubic = 1u,
+    Isotropic = 2u,
+    Hexagonal = 3u,
+};
+
+struct ElasticRegionMaterial {
+    uint32_t element_marker = 1u;
+    bool is_ferromagnet = false;
+    bool include_lattice_rotation = false;
+    double density_kg_m3 = 0.0;
+    double eta_m_per_s = 0.0;
+    double rayleigh_beta_s = 0.0;
+
+    // Lab-frame symmetric 6x6 elasticity C_V^lab [Pa] and Kelvin-Voigt viscosity eta_V^lab [Pa s].
+    Mat6 c_lab{};
+    Mat6 eta_lab{};
+    bool has_kelvin_voigt = false;
+
+    // Crystal-to-lab rotation R in SO(3) (columns = crystal axes in lab frame) and Bond M_sigma(R).
+    Mat3 crystal_rotation{};
+    Mat6 bond_m_sigma{};
+
+    // Effective isotropic elastic properties (for B-bar, LK impedance, CFL, Poisson guards).
+    double lambda_eff_pa = 0.0;
+    double mu_eff_pa = 0.0;
+    double nu_eff = 0.3;
+    double c_l_m_s = 0.0;
+    double c_t_m_s = 0.0;
+
+    // Traceless v2 magnetoelastic coupling constants [J/m^3 = Pa].
+    MagnetostrictionKind mel_kind = MagnetostrictionKind::None;
+    double b1_j_m3 = 0.0;
+    double b2_j_m3 = 0.0;
+    double b3_j_m3 = 0.0;
+    double b4_j_m3 = 0.0;
+
+    // Magnetic & magnetocrystalline anisotropy parameters for Melcher rotational coupling.
+    double ms_a_m = 0.0;
+    double ku1_j_m3 = 0.0;
+    double ku2_j_m3 = 0.0;
+    Vec3 easy_axis_lab{0.0, 0.0, 1.0};
+    double kc1_j_m3 = 0.0;
+
+    // Optional per-object sponge ABL damping profile (added to eta_m in ABL layer).
+    bool has_sponge_abl = false;
+    double abl_eta_max_per_s = 0.0;
+    double abl_thickness_m = 0.0;
+    double abl_exponent = 2.0;
+    uint32_t abl_face_mask = 0u; // bit 0..5 = x-, x+, y-, y+, z-, z+
+};
+
+struct MelcherRotationalPointEval {
+    double energy_density_j_m3 = 0.0;
+    // Antisymmetric rotational stress sigma_rot_ij = -sigma_rot_ji [Pa].
+    Mat3 sigma_rot{};
+    // First-order + second-order derivative -d(e_rot)/dm [J/m^3] (divide by mu0*Ms for H_mel_rot [A/m]).
+    Vec3 neg_de_rot_dm{0.0, 0.0, 0.0};
+    // Second-order rotational stiffness K_rot_theta (3x3 symmetric) in axial vector theta = 0.5 * curl(u):
+    // e_rot^(2) = 0.5 * theta^T * K_rot_theta * theta.
+    Mat3 k_rot_theta{};
+};
+
+/// Build the 6x6 stress Bond rotation matrix M_sigma(R) for R in SO(3)
+/// (docs/physics/0700-shared-magnetoelastic-semantics.md §2.2).
+Mat6 compute_bond_m_sigma(const Mat3 &r_cryst_to_lab);
+
+/// Rotate a symmetric 6x6 Voigt tensor C_lab = M_sigma * C_cryst * M_sigma^T.
+Mat6 rotate_voigt_tensor_to_lab(const Mat6 &t_cryst, const Mat6 &m_sigma);
+
+/// Construct an isotropic 6x6 Voigt stiffness matrix from (E, nu).
+Mat6 make_isotropic_voigt(double young_modulus_pa, double poisson_ratio);
+
+/// Construct a cubic 6x6 Voigt stiffness matrix in crystal axes from (C11, C12, C44).
+Mat6 make_cubic_voigt(double c11_pa, double c12_pa, double c44_pa);
+
+/// Compute effective Voigt-averaged isotropic (lambda_eff, mu_eff, nu_eff, c_L, c_T) from C_lab and rho.
+void compute_effective_isotropic_params(
+    const Mat6 &c_lab,
+    double density_kg_m3,
+    double &lambda_eff_pa,
+    double &mu_eff_pa,
+    double &nu_eff,
+    double &c_l_m_s,
+    double &c_t_m_s);
+
+/// Import and validate an ElasticRegionMaterial from the frozen C ABI v1 descriptor.
+bool import_elastic_region_material(
+    const fullmag_fem_elastic_region_desc_v1 &desc,
+    bool is_ferromagnet,
+    double default_ms_a_m,
+    double default_ku1_j_m3,
+    double default_ku2_j_m3,
+    const Vec3 &default_easy_axis_lab,
+    double default_kc1_j_m3,
+    ElasticRegionMaterial &out,
+    std::string &error);
+
+/// Evaluate traceless v2 symmetric magnetoelastic stress sigma_mel_V^lab [Pa]
+/// for a unit (or FE-interpolated) magnetization vector m_lab.
+/// Exact derivative: sigma_mel_V = d(e_mel^sym) / d(eps_V).
+Vec6 evaluate_symmetric_mel_stress_lab(
+    const ElasticRegionMaterial &mat,
+    const Vec3 &m_lab);
+
+/// Evaluate traceless v2 symmetric magnetoelastic energy density e_mel^sym(m, eps_V) [J/m^3]
+/// and exact discrete-variational derivative -d(e_mel^sym)/dm [J/m^3].
+void evaluate_symmetric_mel_energy_and_neg_dm(
+    const ElasticRegionMaterial &mat,
+    const Vec3 &m_lab,
+    const Vec6 &eps_voigt_lab,
+    double &out_energy_j_m3,
+    Vec3 &out_neg_de_dm);
+
+/// Evaluate exact magnetostrictive stress-free eigenstrain eps_mag_V^lab = -C_lab^{-1} sigma_mel_V^lab.
+bool compute_stress_free_eigenstrain_lab(
+    const ElasticRegionMaterial &mat,
+    const Vec3 &m_lab,
+    Vec6 &out_eps_mag_voigt_lab);
+
+/// Invert a symmetric 6x6 matrix (returns false if singular or non-finite).
+bool invert_symmetric_6x6(const Mat6 &a, Mat6 &inv_a);
+
+/// Compute lower-triangular PSD Cholesky/eigen square root L such that L * L^T = eta_lab (for FDT KV noise).
+bool compute_psd_sqrt_6x6(const Mat6 &eta_lab, Mat6 &out_l);
+
+/// Evaluate full Melcher O(omega^2) rotational energy, antisymmetric stress sigma_rot,
+/// exact -d(e_rot)/dm, and 3x3 rotational stiffness K_rot_theta(m) for axial rotation vector
+/// theta = 0.5 * curl(u) = (omega_32, omega_13, omega_21), where omega_ij = 0.5*(du_i/dx_j - du_j/dx_i).
+MelcherRotationalPointEval evaluate_melcher_rotational_coupling(
+    const ElasticRegionMaterial &mat,
+    const Vec3 &m_lab,
+    const Vec3 &theta_lab);
+
+/// Helper: convert antisymmetric 3x3 rotation tensor omega_ij to axial vector theta_k = -0.5 eps_ijk omega_ij.
+inline Vec3 omega_tensor_to_axial_theta(const Mat3 &omega) noexcept {
+    // omega_ij = -eps_ijk theta_k => omega_23 = -theta_1, omega_31 = -theta_2, omega_12 = -theta_3
+    // So theta_0 = omega_32 = -omega_23, theta_1 = omega_13, theta_2 = omega_21 = -omega_12.
+    return {omega[2][1], omega[0][2], omega[1][0]};
+}
+
+/// Helper: convert axial vector theta to antisymmetric 3x3 tensor omega_ij = -eps_ijk theta_k.
+inline Mat3 axial_theta_to_omega_tensor(const Vec3 &theta) noexcept {
+    return {{
+        {0.0, -theta[2], theta[1]},
+        {theta[2], 0.0, -theta[0]},
+        {-theta[1], theta[0], 0.0},
+    }};
+}
+
+} // namespace fullmag::fem

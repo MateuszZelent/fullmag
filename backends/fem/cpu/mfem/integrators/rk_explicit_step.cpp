@@ -15,6 +15,7 @@
 #include "cpu/mfem/interactions/stt.hpp"
 #include "cpu/mfem/interactions/sot.hpp"
 #include "cpu/mfem/interactions/transport_stage.hpp"
+#include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/integrators/adaptive_dt.hpp"
 #include "cpu/mfem/integrators/llg_rhs.hpp"
 #include "cpu/mfem/integrators/rk_explicit.hpp"
@@ -34,6 +35,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -61,6 +63,9 @@ bool rk_rhs_allows_fsal_reuse(const fullmag::fem::Context &ctx)
     // state. Without a separate query-only revision endpoint, reusing their
     // last-stage RHS across accepted-step boundaries would be speculative.
     if (ctx.oersted.has_stage_callback || ctx.stage_transport.has_stage_callback) {
+        return false;
+    }
+    if (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active) {
         return false;
     }
     return true;
@@ -214,7 +219,33 @@ bool context_step_explicit_rk_mfem(
         attempt_cache = ws.attempt_checkpoint.get();
     }
 
+    const bool mech_elasto_active =
+        ctx.cpu_mechanics != nullptr &&
+        ctx.cpu_mechanics->active &&
+        ctx.cpu_mechanics->mode == kFemMechModeElastodynamic;
+    std::optional<ElastodynamicsStateBackup> mech_backup;
+    if (mech_elasto_active) {
+        mech_backup = ctx.cpu_mechanics->dynamic_stepper.save_state();
+    }
+    auto reset_mech_stage_override = [&]() {
+        if (mech_elasto_active) {
+            ctx.cpu_mechanics->has_stage_u_override = false;
+        }
+    };
+    auto restore_mech_on_failure = [&]() {
+        if (mech_elasto_active && mech_backup.has_value()) {
+            ctx.cpu_mechanics->has_stage_u_override = false;
+            ctx.cpu_mechanics->dynamic_stepper.restore_state(*mech_backup);
+            ctx.cpu_mechanics->u_curr = ctx.cpu_mechanics->dynamic_stepper.u();
+            ctx.cpu_mechanics->v_curr = ctx.cpu_mechanics->dynamic_stepper.v();
+        }
+    };
+
     for (;;) {
+        if (mech_elasto_active && mech_backup.has_value()) {
+            ctx.cpu_mechanics->dynamic_stepper.restore_state(*mech_backup);
+            ctx.cpu_mechanics->has_stage_u_override = false;
+        }
         ctx.adaptive_dt.current_dt = dt;
         if (!begin_oersted_stage_attempt(
                 ctx,
@@ -247,6 +278,11 @@ bool context_step_explicit_rk_mfem(
         if (tab.fsal && fsal_reuse_allowed && ws.fsal_valid) {
             fsal_used = true;
         } else {
+            if (mech_elasto_active) {
+                ctx.cpu_mechanics->dynamic_stepper.predict_displacement_at_stage(
+                    tab.c[0], dt, ctx.cpu_mechanics->u_stage_override);
+                ctx.cpu_mechanics->has_stage_u_override = true;
+            }
             double exchange_energy_s0 = 0.0;
             double demag_energy_s0 = 0.0;
             if (!evaluate_rk_stage_rhs(
@@ -261,6 +297,7 @@ bool context_step_explicit_rk_mfem(
                     &demag_energy_s0,
                     &timings,
                     error)) {
+                restore_mech_on_failure();
                 if (ctx.interrupt.step_interrupted) {
                     ws.fsal_valid = false;
                     return true;
@@ -270,11 +307,17 @@ bool context_step_explicit_rk_mfem(
             total_rhs += 1;
         }
         if (poll_interrupt(ctx)) {
+            restore_mech_on_failure();
             ws.fsal_valid = false;
             return true;
         }
 
         for (int s = 1; s < tab.stages; ++s) {
+            if (mech_elasto_active) {
+                ctx.cpu_mechanics->dynamic_stepper.predict_displacement_at_stage(
+                    tab.c[s], dt, ctx.cpu_mechanics->u_stage_override);
+                ctx.cpu_mechanics->has_stage_u_override = true;
+            }
             for (size_t i = 0; i < dof_len; ++i) {
                 double accum = 0.0;
                 for (int j = 0; j < s; ++j) {
@@ -501,6 +544,122 @@ bool context_step_explicit_rk_mfem(
         }
         if (ctx.frozen_spins.enabled()) {
             ctx.frozen_spins.project_onto_reference(ws.m_candidate);
+        }
+        reset_mech_stage_override();
+
+        // Advance FEM CPU bidirectional elastodynamics across [t_n, t_n + dt],
+        // with optional 1-iteration Defect Correction (cubic Hermite U(s)) for implicit Generalized-alpha.
+        if (mech_elasto_active) {
+            auto &rt = *ctx.cpu_mechanics;
+            const uint32_t n_nodes = ctx.mesh.n_nodes;
+            std::vector<double> m_cand_soa(3u * static_cast<size_t>(n_nodes));
+            for (uint32_t i = 0; i < n_nodes; ++i) {
+                m_cand_soa[0u * n_nodes + i] = ws.m_candidate[3u * i + 0u];
+                m_cand_soa[1u * n_nodes + i] = ws.m_candidate[3u * i + 1u];
+                m_cand_soa[2u * n_nodes + i] = ws.m_candidate[3u * i + 2u];
+            }
+            ElastodynamicsStepDiagnostics mech_diag{};
+            if (!rt.dynamic_stepper.advance_step(
+                    ctx.state.current_time + dt,
+                    dt,
+                    m_cand_soa.data(),
+                    n_nodes,
+                    nullptr,
+                    mech_diag,
+                    error)) {
+                restore_mech_on_failure();
+                ws.fsal_valid = false;
+                return false;
+            }
+            if (rt.strong_coupling_corrector && !rt.dynamic_stepper.is_explicit() &&
+                mech_backup.has_value()) {
+                const mfem::Vector u_pred_end(rt.dynamic_stepper.u());
+                const mfem::Vector v_pred_end(rt.dynamic_stepper.v());
+                rt.dynamic_stepper.restore_state(*mech_backup);
+                // Re-evaluate RK stages with cubic Hermite displacement trajectory U(c_s).
+                for (int s = 0; s < tab.stages; ++s) {
+                    GeneralizedAlphaStepper::hermite_interpolate_displacement(
+                        mech_backup->u, mech_backup->v, u_pred_end, v_pred_end,
+                        tab.c[s], dt, rt.u_stage_override);
+                    rt.has_stage_u_override = true;
+                    if (s == 0) {
+                        if (!evaluate_rk_stage_rhs(
+                                ctx, ctx.state.m_xyz, ctx.state.current_time,
+                                stage_identity(target_step, attempt_identity, 0x100u),
+                                ws, ws.k[0], nullptr, nullptr, nullptr, &timings, error)) {
+                            restore_mech_on_failure();
+                            ws.fsal_valid = false;
+                            return false;
+                        }
+                    } else {
+                        for (size_t i = 0; i < dof_len; ++i) {
+                            double accum = 0.0;
+                            for (int j = 0; j < s; ++j) {
+                                accum += tab.a[s][j] * ws.k[j][i];
+                            }
+                            ws.m_stage[i] = ctx.state.m_xyz[i] + dt * accum;
+                        }
+                        if (!normalize_active_magnetization_aos(ctx, ws.m_stage, error) ||
+                            !project_static_periodic_aos_checked(ctx, ws.m_stage, error)) {
+                            restore_mech_on_failure();
+                            ws.fsal_valid = false;
+                            return false;
+                        }
+                        if (ctx.frozen_spins.enabled()) {
+                            ctx.frozen_spins.project_onto_reference(ws.m_stage);
+                        }
+                        if (!evaluate_rk_stage_rhs(
+                                ctx, ws.m_stage, ctx.state.current_time + tab.c[s] * dt,
+                                stage_identity(target_step, attempt_identity, 0x100u + static_cast<uint64_t>(s)),
+                                ws, ws.k[s], nullptr, nullptr, nullptr, &timings, error)) {
+                            restore_mech_on_failure();
+                            ws.fsal_valid = false;
+                            return false;
+                        }
+                    }
+                    total_rhs += 1;
+                }
+                rt.has_stage_u_override = false;
+                for (size_t i = 0; i < dof_len; ++i) {
+                    double accum = 0.0;
+                    for (int s = 0; s < tab.stages; ++s) {
+                        accum += tab.b_hi[s] * ws.k[s][i];
+                    }
+                    ws.m_candidate[i] = ctx.state.m_xyz[i] + dt * accum;
+                }
+                if (!normalize_active_magnetization_aos(ctx, ws.m_candidate, error) ||
+                    !project_static_periodic_aos_checked(ctx, ws.m_candidate, error)) {
+                    restore_mech_on_failure();
+                    ws.fsal_valid = false;
+                    return false;
+                }
+                if (ctx.frozen_spins.enabled()) {
+                    ctx.frozen_spins.project_onto_reference(ws.m_candidate);
+                }
+                for (uint32_t i = 0; i < n_nodes; ++i) {
+                    m_cand_soa[0u * n_nodes + i] = ws.m_candidate[3u * i + 0u];
+                    m_cand_soa[1u * n_nodes + i] = ws.m_candidate[3u * i + 1u];
+                    m_cand_soa[2u * n_nodes + i] = ws.m_candidate[3u * i + 2u];
+                }
+                if (!rt.dynamic_stepper.advance_step(
+                        ctx.state.current_time + dt,
+                        dt,
+                        m_cand_soa.data(),
+                        n_nodes,
+                        nullptr,
+                        mech_diag,
+                        error)) {
+                    restore_mech_on_failure();
+                    ws.fsal_valid = false;
+                    return false;
+                }
+            }
+            rt.u_curr = rt.dynamic_stepper.u();
+            rt.v_curr = rt.dynamic_stepper.v();
+            rt.e_el_j = mech_diag.e_el_j;
+            rt.e_kin_el_j = mech_diag.e_kin_el_j;
+            rt.elastic_residual_norm = mech_diag.linear_rel_residual;
+            final_stage_cache_valid = false;
         }
         if (final_stage_cache_valid) {
             auto &validity = ws.endpoint_telemetry.cache_validity;

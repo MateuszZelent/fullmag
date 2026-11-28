@@ -2807,11 +2807,12 @@ pub fn validate_execution_plan_mechanics_support(
 /// Device- and workflow-aware P0.1 mechanics execution guard.
 ///
 /// Lifts the Task 5 fail-closed gate STRICTLY ONLY for non-hysteresis FDM CPU
-/// (double precision, `FdmCpuElastodynamicsEngine`) and FDM GPU (`fdm_gpu_cuda`,
+/// (double precision, `FdmCpuElastodynamicsEngine`), FDM GPU (`fdm_gpu_cuda`,
 /// double or single precision) single-grid (`FdmPlanIR`) and multilayer
-/// (`FdmMultilayerPlanIR`) plans. All FEM CPU/GPU, coupled spectral
-/// (`Eigenmodes`/`FrequencyResponse`), hysteresis, and interactive/live-preview
-/// streaming paths remain strictly fail-closed.
+/// (`FdmMultilayerPlanIR`) plans, and FEM CPU (double precision, `CpuNative`)
+/// single-stage plans (Task 10). All FEM GPU (Task 11), coupled spectral
+/// (`Eigenmodes`/`FrequencyResponse`, Tasks 13-14), hysteresis, and
+/// interactive/live-preview streaming paths remain strictly fail-closed.
 pub fn validate_execution_plan_mechanics_support_for_device(
     problem: &ProblemIR,
     plan: &fullmag_ir::ExecutionPlanIR,
@@ -2862,7 +2863,68 @@ pub fn validate_execution_plan_mechanics_support_for_device(
             }
             Ok(())
         }
+        BackendPlanIR::Fem(fem) => {
+            if fem
+                .mechanics
+                .as_ref()
+                .is_some_and(|m| m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain)
+            {
+                let fem_requested_device =
+                    crate::solver_runtime::selection::effective_fem_device_request_for_plan(
+                        problem, fem,
+                    );
+                let fem_cpu_ok = fem_requested_device == "cpu"
+                    && fem.precision == fullmag_ir::ExecutionPrecision::Double
+                    && !is_hysteresis;
+                if !fem_cpu_ok {
+                    return Err(fem_bidirectional_mechanics_pending_error());
+                }
+            }
+            Ok(())
+        }
         _ => validate_execution_plan_mechanics_support(plan),
+    }
+}
+
+/// Run a kernel-level native FEM CPU mechanics verification probe directly against
+/// the production C++ MFEM operators (`MechanicalSubMeshSpace`, `MITC6/ANS+EAS-1`,
+/// `B-bar`, `QuasistaticMechanicsSolver`, `GeneralizedAlphaStepper`, `ADE-CFS-PML`,
+/// `QuadratureFdtLangevin`).
+pub fn run_fem_cpu_mechanics_probe(case: &str) -> Result<String, RunError> {
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    {
+        let c_case = std::ffi::CString::new(case).map_err(|_| RunError {
+            message: "FEM CPU mechanics probe case name contains interior NUL byte".to_string(),
+        })?;
+        let mut buf = vec![0u8; 131072];
+        let rc = unsafe {
+            fullmag_fem_sys::fullmag_fem_cpu_mechanics_probe_v1(
+                c_case.as_ptr(),
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len() as u64,
+            )
+        };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if rc != fullmag_fem_sys::FULLMAG_FEM_OK {
+            return Err(RunError {
+                message: if text.is_empty() {
+                    format!("fullmag_fem_cpu_mechanics_probe_v1 failed (rc={rc})")
+                } else {
+                    text
+                },
+            });
+        }
+        Ok(text)
+    }
+    #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+    {
+        let _ = case;
+        Err(RunError {
+            message:
+                "fullmag-runner built without fem-native/fem-gpu feature; FEM CPU mechanics probe unavailable"
+                    .to_string(),
+        })
     }
 }
 

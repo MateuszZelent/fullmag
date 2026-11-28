@@ -4731,6 +4731,48 @@ FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_v1(
     fullmag_fem_magnon_polaron_result_v1 *out
 );
 
+/* ── Append-only Task 10 FEM CPU Mechanics Energies, Field Export & Probe ABI ── */
+#define FULLMAG_FEM_MECHANICS_ENERGIES_V1_ABI_VERSION 1u
+
+typedef struct fullmag_fem_mechanics_energies_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t active;
+    uint32_t mode;
+    uint64_t mech_vertex_count;
+    double e_el_j;
+    double e_kin_el_j;
+    double e_mel_j;
+    double elastic_residual_norm;
+} fullmag_fem_mechanics_energies_v1;
+
+FULLMAG_FEM_API int fullmag_fem_backend_get_mechanics_energies_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mechanics_energies_v1 *out_energies
+);
+
+/* field_kind: 0=u(3), 1=u_dot(3), 2=eps(6), 3=sigma(6), 4=eden_el(1),
+ *             5=eden_mel(1), 6=eden_kin_el(1), 7=omega_rot(3), 8=sigma_rot(3). */
+FULLMAG_FEM_API int fullmag_fem_backend_copy_mechanics_field_f64_v1(
+    fullmag_fem_backend *handle,
+    uint32_t field_kind,
+    double *out_buf,
+    uint64_t out_len
+);
+
+FULLMAG_FEM_API int fullmag_fem_backend_copy_mech_vertex_to_parent_v1(
+    fullmag_fem_backend *handle,
+    uint32_t *out_indices,
+    uint64_t out_len,
+    uint64_t *out_count
+);
+
+FULLMAG_FEM_API int fullmag_fem_cpu_mechanics_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_json_capacity
+);
+
 #ifdef __cplusplus
 }
 #endif

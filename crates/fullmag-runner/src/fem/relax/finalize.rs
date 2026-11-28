@@ -749,6 +749,16 @@ pub(crate) fn finalize_native_fem_relaxation(
                 final_stats.time,
                 final_stats.dt,
             )?)?;
+        } else if engine == FemEngine::CpuNative
+            && super::snapshots::is_mechanics_field_snapshot(&name)
+        {
+            artifacts.record_field_snapshot(super::snapshots::build_mechanics_field_snapshot(
+                backend,
+                &name,
+                final_stats.step,
+                final_stats.time,
+                final_stats.dt,
+            )?)?;
         } else if artifacts.is_streaming() {
             let snapshot = backend.begin_field_snapshot(
                 &name,
@@ -794,6 +804,22 @@ pub(crate) fn finalize_native_fem_relaxation(
                     final_stats.time,
                     final_stats.dt,
                 )?)?;
+            }
+        } else if engine == FemEngine::CpuNative
+            && super::snapshots::is_mechanics_field_snapshot(&schedule.name)
+        {
+            let snap = super::snapshots::build_mechanics_field_snapshot(
+                backend,
+                &schedule.name,
+                final_stats.step,
+                final_stats.time,
+                final_stats.dt,
+            )?;
+            if copy_diagnostic {
+                diagnostic_field_snapshots.push(snap.clone());
+            }
+            if enqueue_payload {
+                artifacts.record_field_snapshot(snap)?;
             }
         } else if artifacts.is_streaming() {
             if enqueue_payload {

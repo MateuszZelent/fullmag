@@ -231,6 +231,12 @@ pub(crate) enum Command {
         #[arg(long)]
         case: String,
     },
+    /// Execute a kernel-level verification probe on the native FEM CPU mechanics core (Task 10).
+    #[command(name = "fem-cpu-mechanics-probe", hide = true)]
+    FemCpuMechanicsProbe {
+        #[arg(long)]
+        case: String,
+    },
     /// Resume an exact FDM CPU checkpoint, including Frozen Spins state.
     ResumeJson {
         /// Canonical ProblemIR JSON used to recreate and validate the plan.

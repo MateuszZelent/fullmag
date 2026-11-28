@@ -18,6 +18,7 @@
 #include "cpu/mfem/interactions/exchange.hpp"
 #include "cpu/mfem/interactions/exchange_runtime.hpp"
 #include "cpu/mfem/interactions/magnetoelastic.hpp"
+#include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/interactions/oersted.hpp"
 #include "cpu/mfem/interactions/thermal_brown.hpp"
 #include "cpu/mfem/interactions/zeeman.hpp"
@@ -43,6 +44,7 @@ bool has_any_field_or_direct_torque_term(const Context &ctx)
         || ctx.oersted.has_stage_callback
         || ctx.stage_transport.has_stage_callback
         || ctx.magnetoelastic.enabled
+        || (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active)
         || ctx.stt.zhang_li_enabled
         || ctx.stt.slonczewski_enabled
         || ctx.sot.enabled
@@ -214,7 +216,11 @@ bool compute_effective_fields_for_magnetization(
             add_thermal_brown_field(ctx, h_eff_xyz);
         }
 
-        if (ctx.magnetoelastic.enabled) {
+        if (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active) {
+            if (!evaluate_cpu_mechanics_h_mel(ctx, m_xyz, h_eff_xyz, error)) {
+                return false;
+            }
+        } else if (ctx.magnetoelastic.enabled) {
             compute_magnetoelastic_field(ctx, m_xyz);
             add_magnetoelastic_field(ctx, h_eff_xyz);
         } else {

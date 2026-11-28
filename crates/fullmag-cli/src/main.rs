@@ -533,6 +533,13 @@ fn main() -> Result<()> {
                 println!("{payload}");
             }
         }
+        Command::FemCpuMechanicsProbe { case } => {
+            let payload = fullmag_runner::run_fem_cpu_mechanics_probe(&case)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            if !payload.is_empty() {
+                println!("{payload}");
+            }
+        }
         Command::RunScriptAccepted { script, project, execution_profile, resources, idempotency_key, api_url, submit_only, prepare_only } => {
             let result=accepted_script_run::submit_script(&script,&project,&execution_profile,&resources,&idempotency_key,api_url.as_deref(),submit_only,prepare_only)?;
             println!("{}",serde_json::to_string_pretty(&result)?);
@@ -1085,6 +1092,9 @@ fn direct_run_summary(
     serde_json::json!({
         "status": result.status,
         "total_steps": result.steps.len(),
+        "final_mx": result.steps.last().map(|step| step.mx),
+        "final_my": result.steps.last().map(|step| step.my),
+        "final_mz": result.steps.last().map(|step| step.mz),
         "final_energy": result.steps.last().map(|step| step.e_ex),
         "final_total_energy": result.steps.last().map(|step| step.e_total),
         "final_e_mel": result.steps.last().map(|step| step.e_mel),
@@ -1164,6 +1174,7 @@ fn is_script_mode(raw_args: &[OsString]) -> bool {
         "fdm-cpu-mechanics-probe",
         "fdm-gpu-mechanics-probe",
         "fdm-cpu-hpc-probe",
+        "fem-cpu-mechanics-probe",
         "resume-json",
         "resolve-runtime-invocation",
         "__eigen-k-worker",

@@ -267,6 +267,16 @@ pub(crate) fn execute_direct_minimizer(
                     accepted_stats.time,
                     accepted_stats.dt,
                 )?)?
+            } else if engine == FemEngine::CpuNative
+                && super::snapshots::is_mechanics_field_snapshot(&name)
+            {
+                artifacts.record_field_snapshot(super::snapshots::build_mechanics_field_snapshot(
+                    backend,
+                    &name,
+                    accepted_stats.step,
+                    accepted_stats.time,
+                    accepted_stats.dt,
+                )?)?
             } else {
                 let snapshot = backend.begin_field_snapshot(
                     &name,

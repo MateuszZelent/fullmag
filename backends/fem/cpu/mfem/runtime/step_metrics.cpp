@@ -10,6 +10,7 @@
 #include "context.hpp"
 #include "cpu/mfem/interactions/demag_poisson.hpp"
 #include "cpu/mfem/interactions/zeeman.hpp"
+#include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "fem_common.hpp"
 
 #include <algorithm>
@@ -283,6 +284,9 @@ void fill_common_step_metrics(
         stats.exchange_energy_joules + stats.demag_energy_joules +
         stats.external_energy_joules + stats.drive_energy_joules + stats.anisotropy_energy_joules +
         stats.dmi_energy_joules + stats.magnetoelastic_energy_joules;
+    if (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active) {
+        stats.total_energy_joules += ctx.cpu_mechanics->e_el_j + ctx.cpu_mechanics->e_kin_el_j;
+    }
     stats.max_effective_field_amplitude = max_norm_aos(ctx.effective_field.h_xyz);
     stats.max_demag_field_amplitude = max_norm_aos(ctx.demag.h_xyz);
     stats.max_rhs_amplitude = max_rhs;

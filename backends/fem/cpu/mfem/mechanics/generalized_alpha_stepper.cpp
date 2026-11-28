@@ -1,0 +1,619 @@
+/*
+ * FEM CPU elastodynamics time integrators implementation:
+ * Explicit Central Difference (-D_L V^{n+1/2}) and mass-scaled Generalized-alpha
+ * with stiffness filter, cubic Hermite interpolation, and transaction rollback.
+ */
+
+#include "cpu/mfem/mechanics/generalized_alpha_stepper.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+#if FULLMAG_HAS_MFEM_STACK
+
+namespace fullmag::fem {
+namespace {
+
+constexpr double kCentralDiffCflSafety = 0.95;
+
+} // namespace
+
+bool GeneralizedAlphaStepper::initialize(
+    const MechanicalSubMeshSpace &mesh_space,
+    FemElasticOperators &ops,
+    const MechanicalConstraintSet &constraints,
+    const FemMechanicalSolverPolicy &policy,
+    uint32_t time_scheme,
+    double rho_inf,
+    const AcousticDriveAssembler *drives,
+    AdeCfsPmlState *pml_state,
+    QuadratureFdtLangevin *fdt_noise,
+    std::string &error)
+{
+    error.clear();
+    if (time_scheme != kFemMechSchemeCentralDifference &&
+        time_scheme != kFemMechSchemeGeneralizedAlpha) {
+        error = "GeneralizedAlphaStepper requires CentralDifference or GeneralizedAlpha scheme";
+        return false;
+    }
+    if (!std::isfinite(rho_inf) || rho_inf < 0.0 || rho_inf > 1.0) {
+        error = "GeneralizedAlphaStepper rho_inf must lie in [0, 1]";
+        return false;
+    }
+
+    mesh_space_ = &mesh_space;
+    ops_ = &ops;
+    constraints_ = constraints;
+    policy_ = policy;
+    time_scheme_ = time_scheme;
+    rho_inf_ = rho_inf;
+    drives_ = drives;
+    pml_state_ = pml_state;
+    fdt_noise_ = fdt_noise;
+
+    // Chung-Hulbert Generalized-alpha parameters:
+    //   1 - alpha_m = (2 - rho_inf) / (1 + rho_inf)
+    //   alpha_f = rho_inf / (1 + rho_inf)
+    //   gamma = 0.5 - alpha_m + alpha_f
+    //   beta = 0.25 * (1 - alpha_m + alpha_f)^2
+    alpha_m_ = (2.0 * rho_inf_ - 1.0) / (1.0 + rho_inf_);
+    alpha_f_ = rho_inf_ / (1.0 + rho_inf_);
+    gamma_ = 0.5 - alpha_m_ + alpha_f_;
+    const double d_ag = 1.0 - alpha_m_ + alpha_f_;
+    beta_ = 0.25 * d_ag * d_ag;
+
+    const int n = ops_->n_vdofs();
+    u_.SetSize(n);
+    v_.SetSize(n);
+    a_.SetSize(n);
+    f_prev_.SetSize(n);
+    u_ = 0.0;
+    v_ = 0.0;
+    a_ = 0.0;
+    f_prev_ = 0.0;
+    initialized_accel_ = false;
+    current_time_s_ = 0.0;
+    cached_keff_dt_ = -1.0;
+    cached_keff_.reset();
+
+    dt_cfl_s_ = estimate_spectral_cfl_dt();
+    enforce_essential_bcs_on_state();
+    return true;
+}
+
+double GeneralizedAlphaStepper::estimate_spectral_cfl_dt() const {
+    if (!ops_ || ops_->n_vdofs() == 0) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const int n = ops_->n_vdofs();
+    const mfem::SparseMatrix &k_mat = ops_->stiffness_matrix();
+    const mfem::Vector &m_lump = ops_->lumped_mass();
+
+    std::vector<uint8_t> ess_mask(static_cast<size_t>(n), 0u);
+    for (int d : constraints_.essential_dofs) {
+        if (d >= 0 && d < n) {
+            ess_mask[static_cast<size_t>(d)] = 1u;
+        }
+    }
+
+    // Power iteration for lambda_max(M_L^{-1/2} K M_L^{-1/2}) on unconstrained DOFs.
+    mfem::Vector q(n);
+    mfem::Vector w(n);
+    mfem::Vector tmp(n);
+    double nrm2 = 0.0;
+    for (int i = 0; i < n; ++i) {
+        if (ess_mask[static_cast<size_t>(i)] != 0u) {
+            q(i) = 0.0;
+            continue;
+        }
+        // Deterministic alternating pseudo-random seed so high-frequency modes are excited immediately.
+        const double val = ((i % 2 == 0) ? 1.0 : -1.0) * (1.0 + 0.13 * static_cast<double>((i * 37) % 17));
+        q(i) = val;
+        nrm2 += val * val;
+    }
+    if (nrm2 <= 0.0) {
+        return std::numeric_limits<double>::infinity();
+    }
+    q /= std::sqrt(nrm2);
+
+    double lambda_max = 0.0;
+    for (int iter = 0; iter < 60; ++iter) {
+        for (int i = 0; i < n; ++i) {
+            tmp(i) = (ess_mask[static_cast<size_t>(i)] == 0u)
+                ? (q(i) / std::sqrt(std::max(m_lump(i), 1e-30)))
+                : 0.0;
+        }
+        k_mat.Mult(tmp, w);
+        double rq = 0.0;
+        double wn2 = 0.0;
+        for (int i = 0; i < n; ++i) {
+            if (ess_mask[static_cast<size_t>(i)] != 0u) {
+                w(i) = 0.0;
+                continue;
+            }
+            w(i) /= std::sqrt(std::max(m_lump(i), 1e-30));
+            rq += q(i) * w(i);
+            wn2 += w(i) * w(i);
+        }
+        lambda_max = std::max(lambda_max, rq);
+        if (wn2 <= 1e-30) {
+            break;
+        }
+        q = w;
+        q /= std::sqrt(wn2);
+    }
+
+    if (!(lambda_max > 0.0) || !std::isfinite(lambda_max)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return 2.0 / std::sqrt(lambda_max);
+}
+
+double GeneralizedAlphaStepper::stiffness_filter(double dt_s) const noexcept {
+    if (!std::isfinite(dt_cfl_s_) || !(dt_cfl_s_ > 0.0) || !(dt_s > 0.0)) {
+        return 1.0;
+    }
+    const double ratio = dt_s / dt_cfl_s_;
+    return 1.0 / (1.0 + ratio * ratio);
+}
+
+void GeneralizedAlphaStepper::enforce_essential_bcs_on_state() {
+    const int n = u_.Size();
+    for (size_t k = 0; k < constraints_.essential_dofs.size(); ++k) {
+        const int d = constraints_.essential_dofs[k];
+        if (d >= 0 && d < n) {
+            u_(d) = (k < constraints_.essential_values.size())
+                ? constraints_.essential_values[k]
+                : 0.0;
+            v_(d) = 0.0;
+            a_(d) = 0.0;
+        }
+    }
+}
+
+void GeneralizedAlphaStepper::set_initial_state(const mfem::Vector &u0, const mfem::Vector &v0) {
+    if (u0.Size() == u_.Size()) {
+        u_ = u0;
+    }
+    if (v0.Size() == v_.Size()) {
+        v_ = v0;
+    }
+    a_ = 0.0;
+    initialized_accel_ = false;
+    enforce_essential_bcs_on_state();
+}
+
+bool GeneralizedAlphaStepper::assemble_total_rhs(
+    double t_s,
+    double dt_for_fdt_s,
+    const double *m_parent_soa,
+    uint32_t n_parent_nodes,
+    const mfem::Vector *f_ext_opt,
+    const mfem::Vector &u_for_pml,
+    mfem::Vector &out_f,
+    std::string &error) const
+{
+    error.clear();
+    const int n = ops_->n_vdofs();
+    out_f.SetSize(n);
+    out_f = 0.0;
+
+    if (m_parent_soa != nullptr && n_parent_nodes > 0u) {
+        if (!ops_->assemble_magnetoelastic_rhs(m_parent_soa, n_parent_nodes, out_f, error)) {
+            return false;
+        }
+    }
+    if (f_ext_opt != nullptr) {
+        if (f_ext_opt->Size() != n) {
+            error = "GeneralizedAlphaStepper: f_ext_opt size mismatch";
+            return false;
+        }
+        out_f += *f_ext_opt;
+    }
+    if (drives_ != nullptr && drives_->has_drives()) {
+        if (!drives_->add_drive_forces(t_s, out_f, error)) {
+            return false;
+        }
+    }
+    if (fdt_noise_ != nullptr && fdt_noise_->is_enabled() && dt_for_fdt_s > 0.0) {
+        mfem::Vector f_th(n);
+        fdt_noise_->sample_thermal_force(dt_for_fdt_s, f_th);
+        out_f += f_th;
+    }
+    if (pml_state_ != nullptr && pml_state_->is_enabled()) {
+        pml_state_->add_pml_rhs_correction(u_for_pml, out_f);
+    }
+    return true;
+}
+
+bool GeneralizedAlphaStepper::initialize_acceleration(
+    double t0_s,
+    const double *m_parent_soa,
+    uint32_t n_parent_nodes,
+    const mfem::Vector *f_ext_opt,
+    std::string &error)
+{
+    error.clear();
+    if (!ops_) {
+        error = "GeneralizedAlphaStepper not initialized";
+        return false;
+    }
+    const int n = ops_->n_vdofs();
+    enforce_essential_bcs_on_state();
+
+    if (ops_->has_any_rotation() && m_parent_soa != nullptr) {
+        if (!ops_->assemble_rotational_stiffness(m_parent_soa, n_parent_nodes, error)) {
+            return false;
+        }
+    }
+
+    if (!assemble_total_rhs(t0_s, 0.0, m_parent_soa, n_parent_nodes, f_ext_opt, u_, f_prev_, error)) {
+        return false;
+    }
+
+    // Residual r0 = f^0 - K U^0 - K_rot U^0 - D V^0
+    mfem::Vector r0(f_prev_);
+    mfem::Vector tmp(n);
+    ops_->stiffness_matrix().Mult(u_, tmp);
+    r0 -= tmp;
+    if (ops_->k_rot_matrix() != nullptr) {
+        ops_->k_rot_matrix()->Mult(u_, tmp);
+        r0 -= tmp;
+    }
+
+    if (is_explicit()) {
+        const mfem::Vector &m_l = ops_->lumped_mass();
+        const mfem::Vector &d_l = ops_->lumped_damping();
+        for (int i = 0; i < n; ++i) {
+            a_(i) = (r0(i) - d_l(i) * v_(i)) / m_l(i);
+        }
+    } else {
+        ops_->damping_matrix().Mult(v_, tmp);
+        r0 -= tmp;
+        std::vector<double> zero_ess(constraints_.essential_dofs.size(), 0.0);
+        double rel_res = 0.0;
+        int iters = 0;
+        if (!solve_cpu_spd_linear_system(
+                ops_->mass_matrix(),
+                r0,
+                constraints_.essential_dofs,
+                zero_ess,
+                policy_,
+                &ops_->u_fespace(),
+                a_,
+                rel_res,
+                iters,
+                error)) {
+            return false;
+        }
+    }
+
+    enforce_essential_bcs_on_state();
+    initialized_accel_ = true;
+    current_time_s_ = t0_s;
+    return true;
+}
+
+bool GeneralizedAlphaStepper::advance_step(
+    double t_next_s,
+    double dt_s,
+    const double *m_next_soa,
+    uint32_t n_parent_nodes,
+    const mfem::Vector *f_ext_next_opt,
+    ElastodynamicsStepDiagnostics &out_diag,
+    std::string &error)
+{
+    error.clear();
+    out_diag = {};
+    out_diag.dt_s = dt_s;
+    out_diag.dt_cfl_s = dt_cfl_s_;
+
+    if (!ops_) {
+        error = "GeneralizedAlphaStepper not initialized";
+        return false;
+    }
+    if (!std::isfinite(dt_s) || !(dt_s > 0.0)) {
+        error = "GeneralizedAlphaStepper requires finite positive dt_s";
+        return false;
+    }
+    if (!initialized_accel_) {
+        if (!initialize_acceleration(
+                t_next_s - dt_s, m_next_soa, n_parent_nodes, f_ext_next_opt, error)) {
+            return false;
+        }
+    }
+
+    const int n = ops_->n_vdofs();
+    mfem::Vector u_prev(u_);
+    mfem::Vector v_prev(v_);
+
+    if (is_explicit()) {
+        // Explicit Central Difference CFL fail-closed guard.
+        if (std::isfinite(dt_cfl_s_) && dt_s > kCentralDiffCflSafety * dt_cfl_s_) {
+            error =
+                "central_difference_cfl_violation: requested dt=" + std::to_string(dt_s) +
+                " s exceeds stability limit 0.95*dt_CFL=" +
+                std::to_string(kCentralDiffCflSafety * dt_cfl_s_) + " s";
+            return false;
+        }
+
+        // Exact centered-velocity leapfrog with -D_L V^{n+1/2}:
+        //   V^{n+1/2} = V^n + 0.5 * dt * A^n
+        //   U^{n+1}   = U^n + dt * V^{n+1/2}
+        //   (M_L + 0.5 * dt * D_L) A^{n+1} = f^{n+1} - K U^{n+1} - D_L V^{n+1/2}
+        //   V^{n+1}   = V^{n+1/2} + 0.5 * dt * A^{n+1}
+        std::vector<uint8_t> ess_mask(static_cast<size_t>(n), 0u);
+        for (int d : constraints_.essential_dofs) {
+            if (d >= 0 && d < n) {
+                ess_mask[static_cast<size_t>(d)] = 1u;
+            }
+        }
+
+        mfem::Vector v_half(n);
+        for (int i = 0; i < n; ++i) {
+            if (ess_mask[static_cast<size_t>(i)] != 0u) {
+                v_half(i) = 0.0;
+            } else {
+                v_half(i) = v_(i) + 0.5 * dt_s * a_(i);
+                u_(i) += dt_s * v_half(i);
+            }
+        }
+        enforce_essential_bcs_on_state();
+
+        // Advance displacement-form ADE-CFS-PML memory variables synchronously to t^{n+1}
+        // BEFORE evaluating f^{n+1} so psi^{n+1} and p_v^{n+1} match U^{n+1} with zero
+        // one-step splitting lag (eliminates discrete PML entrance impedance mismatch!).
+        if (pml_state_ != nullptr && pml_state_->is_enabled()) {
+            pml_state_->advance_memory(u_prev, u_, v_half, v_half, dt_s);
+        }
+
+        if (ops_->has_any_rotation() && m_next_soa != nullptr) {
+            if (!ops_->assemble_rotational_stiffness(m_next_soa, n_parent_nodes, error)) {
+                return false;
+            }
+        }
+
+        mfem::Vector f_next(n);
+        if (!assemble_total_rhs(
+                t_next_s, dt_s, m_next_soa, n_parent_nodes, f_ext_next_opt, u_, f_next, error)) {
+            return false;
+        }
+
+        mfem::Vector ku(n);
+        ops_->stiffness_matrix().Mult(u_, ku);
+        if (ops_->k_rot_matrix() != nullptr) {
+            mfem::Vector kru(n);
+            ops_->k_rot_matrix()->Mult(u_, kru);
+            ku += kru;
+        }
+
+        const mfem::Vector &m_l = ops_->lumped_mass();
+        const mfem::Vector &d_l = ops_->lumped_damping();
+        for (int i = 0; i < n; ++i) {
+            if (ess_mask[static_cast<size_t>(i)] != 0u) {
+                a_(i) = 0.0;
+                v_(i) = 0.0;
+            } else {
+                const double rhs_i = f_next(i) - ku(i) - d_l(i) * v_half(i);
+                const double denom = m_l(i) + 0.5 * dt_s * d_l(i);
+                a_(i) = rhs_i / denom;
+                v_(i) = v_half(i) + 0.5 * dt_s * a_(i);
+            }
+        }
+        f_prev_ = f_next;
+
+        current_time_s_ = t_next_s;
+        out_diag.linear_rel_residual = 0.0;
+        out_diag.linear_iterations = 1;
+        out_diag.e_el_j = ops_->compute_elastic_energy(u_);
+        out_diag.e_kin_el_j = ops_->compute_kinetic_energy(v_, true);
+        return true;
+    }
+
+    // Implicit Generalized-alpha in mass-scaled [kg] form:
+    //   c_M = 1 - alpha_m = (2 - rho_inf) / (1 + rho_inf)
+    //   c_f = 1 - alpha_f = 1 / (1 + rho_inf)
+    //   K_eff = c_M * M + c_f * gamma * dt * D + c_f * beta * dt^2 * K_tot
+    const double c_m = 1.0 - alpha_m_;
+    const double c_f = 1.0 - alpha_f_;
+
+    if (ops_->has_any_rotation() && m_next_soa != nullptr) {
+        if (!ops_->assemble_rotational_stiffness(m_next_soa, n_parent_nodes, error)) {
+            return false;
+        }
+    }
+
+    // Predictor displacement and velocity.
+    mfem::Vector u_pred(n);
+    mfem::Vector v_pred(n);
+    const double half_m_beta = 0.5 - beta_;
+    const double one_m_gamma = 1.0 - gamma_;
+    for (int i = 0; i < n; ++i) {
+        u_pred(i) = u_(i) + dt_s * v_(i) + dt_s * dt_s * half_m_beta * a_(i);
+        v_pred(i) = v_(i) + dt_s * one_m_gamma * a_(i);
+    }
+    // Enforce zero predictor acceleration/velocity on essential DOFs.
+    for (size_t k = 0; k < constraints_.essential_dofs.size(); ++k) {
+        const int d = constraints_.essential_dofs[k];
+        if (d >= 0 && d < n) {
+            u_pred(d) = (k < constraints_.essential_values.size())
+                ? constraints_.essential_values[k]
+                : 0.0;
+            v_pred(d) = 0.0;
+        }
+    }
+
+    mfem::Vector f_next(n);
+    if (!assemble_total_rhs(
+            t_next_s, dt_s, m_next_soa, n_parent_nodes, f_ext_next_opt, u_pred, f_next, error)) {
+        return false;
+    }
+
+    // Build or reuse K_eff [kg].
+    std::unique_ptr<mfem::SparseMatrix> k_eff_tmp;
+    const mfem::SparseMatrix *k_eff_ptr = nullptr;
+    const bool can_cache = !ops_->has_any_rotation();
+    if (can_cache && cached_keff_ != nullptr && std::abs(cached_keff_dt_ - dt_s) <= 1e-15 * dt_s) {
+        k_eff_ptr = cached_keff_.get();
+    } else {
+        std::unique_ptr<mfem::SparseMatrix> md(
+            mfem::Add(c_m, ops_->mass_matrix(), c_f * gamma_ * dt_s, ops_->damping_matrix()));
+        std::unique_ptr<mfem::SparseMatrix> keff(
+            mfem::Add(1.0, *md, c_f * beta_ * dt_s * dt_s, ops_->stiffness_matrix()));
+        if (ops_->k_rot_matrix() != nullptr) {
+            std::unique_ptr<mfem::SparseMatrix> keff2(
+                mfem::Add(1.0, *keff, c_f * beta_ * dt_s * dt_s, *ops_->k_rot_matrix()));
+            keff = std::move(keff2);
+        }
+        keff->Finalize();
+        if (can_cache) {
+            cached_keff_ = std::move(keff);
+            cached_keff_dt_ = dt_s;
+            k_eff_ptr = cached_keff_.get();
+        } else {
+            k_eff_tmp = std::move(keff);
+            k_eff_ptr = k_eff_tmp.get();
+        }
+    }
+
+    // RHS: r_eff = c_f * f^{n+1} + alpha_f * f^n - alpha_m * M A^n
+    //              - D (c_f * u_dot_pred + alpha_f * V^n)
+    //              - K_tot (c_f * u_pred + alpha_f * U^n)
+    mfem::Vector r_eff(n);
+    for (int i = 0; i < n; ++i) {
+        r_eff(i) = c_f * f_next(i) + alpha_f_ * f_prev_(i);
+    }
+    mfem::Vector tmp(n);
+    mfem::Vector u_alpha(n);
+    mfem::Vector v_alpha(n);
+    for (int i = 0; i < n; ++i) {
+        u_alpha(i) = c_f * u_pred(i) + alpha_f_ * u_(i);
+        v_alpha(i) = c_f * v_pred(i) + alpha_f_ * v_(i);
+    }
+    ops_->mass_matrix().Mult(a_, tmp);
+    r_eff.Add(-alpha_m_, tmp);
+    ops_->damping_matrix().Mult(v_alpha, tmp);
+    r_eff -= tmp;
+    ops_->stiffness_matrix().Mult(u_alpha, tmp);
+    r_eff -= tmp;
+    if (ops_->k_rot_matrix() != nullptr) {
+        ops_->k_rot_matrix()->Mult(u_alpha, tmp);
+        r_eff -= tmp;
+    }
+
+    mfem::Vector a_next(n);
+    std::vector<double> zero_ess(constraints_.essential_dofs.size(), 0.0);
+    if (!solve_cpu_spd_linear_system(
+            *k_eff_ptr,
+            r_eff,
+            constraints_.essential_dofs,
+            zero_ess,
+            policy_,
+            &ops_->u_fespace(),
+            a_next,
+            out_diag.linear_rel_residual,
+            out_diag.linear_iterations,
+            error)) {
+        return false;
+    }
+
+    // Corrector update: U^{n+1}, V^{n+1}, A^{n+1}.
+    for (int i = 0; i < n; ++i) {
+        a_(i) = a_next(i);
+        u_(i) = u_pred(i) + beta_ * dt_s * dt_s * a_next(i);
+        v_(i) = v_pred(i) + gamma_ * dt_s * a_next(i);
+    }
+    enforce_essential_bcs_on_state();
+    f_prev_ = f_next;
+
+    if (pml_state_ != nullptr && pml_state_->is_enabled()) {
+        pml_state_->advance_memory(u_prev, u_, v_prev, v_, dt_s);
+    }
+
+    current_time_s_ = t_next_s;
+    out_diag.e_el_j = ops_->compute_elastic_energy(u_);
+    out_diag.e_kin_el_j = ops_->compute_kinetic_energy(v_, false);
+    return true;
+}
+
+void GeneralizedAlphaStepper::predict_displacement_at_stage(
+    double stage_fraction_c,
+    double dt_s,
+    mfem::Vector &out_u_stage) const
+{
+    const int n = u_.Size();
+    out_u_stage.SetSize(n);
+    const double h = stage_fraction_c * dt_s;
+    const double phi = stiffness_filter(dt_s);
+    const double c_acc = 0.5 * phi * h * h;
+    for (int i = 0; i < n; ++i) {
+        out_u_stage(i) = u_(i) + h * v_(i) + c_acc * a_(i);
+    }
+    for (size_t k = 0; k < constraints_.essential_dofs.size(); ++k) {
+        const int d = constraints_.essential_dofs[k];
+        if (d >= 0 && d < n) {
+            out_u_stage(d) = (k < constraints_.essential_values.size())
+                ? constraints_.essential_values[k]
+                : 0.0;
+        }
+    }
+}
+
+void GeneralizedAlphaStepper::hermite_interpolate_displacement(
+    const mfem::Vector &u0,
+    const mfem::Vector &v0,
+    const mfem::Vector &u1,
+    const mfem::Vector &v1,
+    double s,
+    double dt_s,
+    mfem::Vector &out_u_stage)
+{
+    const int n = u0.Size();
+    out_u_stage.SetSize(n);
+    const double s2 = s * s;
+    const double s3 = s2 * s;
+    const double h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+    const double h10 = (s3 - 2.0 * s2 + s) * dt_s;
+    const double h01 = -2.0 * s3 + 3.0 * s2;
+    const double h11 = (s3 - s2) * dt_s;
+    for (int i = 0; i < n; ++i) {
+        out_u_stage(i) = h00 * u0(i) + h10 * v0(i) + h01 * u1(i) + h11 * v1(i);
+    }
+}
+
+ElastodynamicsStateBackup GeneralizedAlphaStepper::save_state() const {
+    ElastodynamicsStateBackup b{};
+    b.u = u_;
+    b.v = v_;
+    b.a = a_;
+    b.f_prev = f_prev_;
+    b.initialized_accel = initialized_accel_;
+    b.current_time_s = current_time_s_;
+    if (pml_state_ != nullptr) {
+        b.pml_backup = pml_state_->save_state();
+    }
+    if (fdt_noise_ != nullptr) {
+        b.fdt_rng_state = fdt_noise_->rng_state();
+    }
+    return b;
+}
+
+void GeneralizedAlphaStepper::restore_state(const ElastodynamicsStateBackup &backup) {
+    u_ = backup.u;
+    v_ = backup.v;
+    a_ = backup.a;
+    f_prev_ = backup.f_prev;
+    initialized_accel_ = backup.initialized_accel;
+    current_time_s_ = backup.current_time_s;
+    if (pml_state_ != nullptr) {
+        pml_state_->restore_state(backup.pml_backup);
+    }
+    if (fdt_noise_ != nullptr) {
+        fdt_noise_->set_rng_state(backup.fdt_rng_state);
+    }
+}
+
+} // namespace fullmag::fem
+
+#endif // FULLMAG_HAS_MFEM_STACK

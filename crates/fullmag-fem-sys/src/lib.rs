@@ -3997,6 +3997,48 @@ extern "C" {
     ) -> i32;
 }
 
+// ── Append-only Task 10 FEM CPU Mechanics Energies, Field Export & Probe ABI ──
+
+pub const FULLMAG_FEM_MECHANICS_ENERGIES_V1_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct fullmag_fem_mechanics_energies_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub active: u32,
+    pub mode: u32,
+    pub mech_vertex_count: u64,
+    pub e_el_j: f64,
+    pub e_kin_el_j: f64,
+    pub e_mel_j: f64,
+    pub elastic_residual_norm: f64,
+}
+
+extern "C" {
+    pub fn fullmag_fem_backend_get_mechanics_energies_v1(
+        handle: *mut fullmag_fem_backend,
+        out_energies: *mut fullmag_fem_mechanics_energies_v1,
+    ) -> i32;
+    pub fn fullmag_fem_backend_copy_mechanics_field_f64_v1(
+        handle: *mut fullmag_fem_backend,
+        field_kind: u32,
+        out_buf: *mut f64,
+        out_len: u64,
+    ) -> i32;
+    pub fn fullmag_fem_backend_copy_mech_vertex_to_parent_v1(
+        handle: *mut fullmag_fem_backend,
+        out_indices: *mut u32,
+        out_len: u64,
+        out_count: *mut u64,
+    ) -> i32;
+    pub fn fullmag_fem_cpu_mechanics_probe_v1(
+        case_name: *const c_char,
+        out_json: *mut c_char,
+        out_json_capacity: u64,
+    ) -> i32;
+}
+
 // ── FND-010: compile-time FFI enum parity checks ──
 
 #[cfg(test)]

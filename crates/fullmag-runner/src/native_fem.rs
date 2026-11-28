@@ -1015,7 +1015,11 @@ fn normalized_native_runtime_element_markers(
         return infer_native_runtime_element_markers(plan);
     }
 
-    let preserve_body_markers = preserve_mixed_body_markers_for_runtime(plan);
+    let preserve_body_markers = preserve_mixed_body_markers_for_runtime(plan)
+        || plan.mechanics.as_ref().is_some_and(|m| {
+            m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain
+                && m.materials_voigt_lab.len() > 1
+        });
 
     let distinct_nonzero = plan
         .mesh
@@ -1220,6 +1224,7 @@ pub(crate) struct NativeFemBackend {
     adaptive_max_error: Option<f64>,
     backend_create_wall_time_ns: Option<u64>,
     rotated_dmi_only: bool,
+    has_cpu_mechanics: bool,
     /// (core periodic map revision, local node count, map SHA-256); the map is
     /// copied and hashed again only when its native revision changes.
     local_node_map_identity: std::sync::Mutex<Option<(u64, u64, String)>>,
@@ -3592,7 +3597,12 @@ impl NativeFemBackend {
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
     ) -> Result<Self, RunError> {
-        crate::validate_fem_plan_mechanics_execution_support(plan)?;
+        let allow_cpu_mechanics = !native_fem_plan_requests_gpu_mfem_device(plan)
+            && plan.mfem_device_string.as_deref() == Some("cpu")
+            && plan.precision == fullmag_ir::ExecutionPrecision::Double;
+        if !allow_cpu_mechanics {
+            crate::validate_fem_plan_mechanics_execution_support(plan)?;
+        }
         if plan.gpu_bb_preconditioner.is_some()
             && (!native_fem_plan_requests_gpu_mfem_device(plan)
                 || !plan.relaxation.as_ref().is_some_and(|control| {
@@ -4437,8 +4447,10 @@ impl NativeFemBackend {
                 && plan.bulk_dmi.is_none()
                 && plan.dind_field.is_none()
                 && plan.dbulk_field.is_none(),
+            has_cpu_mechanics: false,
             local_node_map_identity: std::sync::Mutex::new(None),
         };
+        backend.configure_cpu_mechanics_if_needed(plan)?;
         if let Some(policy) = plan.gpu_bb_preconditioner {
             let rc = unsafe {
                 ffi::fullmag_fem_backend_set_gpu_bb_preconditioner(backend.handle, policy.native_id())
@@ -4474,6 +4486,559 @@ impl NativeFemBackend {
     fn apply_demag_solver_policy_to_step_stats(&self, stats: &mut StepStats) {
         stats.demag_solver = self.demag_solver.clone();
         stats.demag_preconditioner = self.demag_preconditioner.clone();
+    }
+
+    pub(crate) fn has_cpu_mechanics(&self) -> bool {
+        self.has_cpu_mechanics
+    }
+
+    fn configure_cpu_mechanics_if_needed(
+        &mut self,
+        plan: &fullmag_ir::FemPlanIR,
+    ) -> Result<(), RunError> {
+        let Some(mech) = plan.mechanics.as_ref() else {
+            return Ok(());
+        };
+        if mech.mode == fullmag_ir::FemMechanicalModeIR::PrescribedStrain {
+            return Ok(());
+        }
+        if native_fem_plan_requests_gpu_mfem_device(plan)
+            || plan.precision != fullmag_ir::ExecutionPrecision::Double
+        {
+            return Err(crate::fem_bidirectional_mechanics_pending_error());
+        }
+
+        let mode_code: u32 = match mech.mode {
+            fullmag_ir::FemMechanicalModeIR::PrescribedStrain => 1,
+            fullmag_ir::FemMechanicalModeIR::QuasistaticElasticity => 2,
+            fullmag_ir::FemMechanicalModeIR::Elastodynamics => 3,
+        };
+        let time_scheme_code: u32 = match mech.time_scheme {
+            fullmag_ir::FemMechanicalTimeSchemeIR::Quasistatic
+            | fullmag_ir::FemMechanicalTimeSchemeIR::GeneralizedAlpha
+            | fullmag_ir::FemMechanicalTimeSchemeIR::PrescribedStrain => 1,
+            fullmag_ir::FemMechanicalTimeSchemeIR::CentralDifference => 2,
+        };
+        let solver_policy_code: u32 = match mech.requested_linear_solver {
+            fullmag_ir::FemMechanicalSolverKindIR::Auto
+            | fullmag_ir::FemMechanicalSolverKindIR::DirectCudssMkl
+            | fullmag_ir::FemMechanicalSolverKindIR::ExplicitLumpedMass => 0,
+            fullmag_ir::FemMechanicalSolverKindIR::PcgBoomeramgRbm => 4,
+            fullmag_ir::FemMechanicalSolverKindIR::MpiSuperluDistMumps => 3,
+        };
+
+        // Helper: resolve cell marker for an elastic object by object_id / geometry_name.
+        let distinct_nonzero_markers: Vec<u32> = plan
+            .mesh
+            .element_markers
+            .iter()
+            .copied()
+            .filter(|m| *m != 0)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let resolve_object_marker = |object_id: &str, geometry_name: &str, fallback: u32| -> u32 {
+            for part in &plan.mesh_parts {
+                let matches = part.object_id.as_deref() == Some(object_id)
+                    || part.id == object_id
+                    || part.geometry_id.as_deref() == Some(geometry_name);
+                if !matches {
+                    continue;
+                }
+                match &part.element_selector {
+                    fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
+                        if let Some(&m) = markers.iter().find(|&&m| m != 0) {
+                            return m;
+                        }
+                    }
+                    fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                        let s = *start as usize;
+                        let e = s.saturating_add(*count as usize).min(plan.mesh.element_markers.len());
+                        if let Some(&m) = plan.mesh.element_markers[s..e].iter().find(|&&m| m != 0) {
+                            return m;
+                        }
+                    }
+                    fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
+                    | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
+                }
+            }
+            if distinct_nonzero_markers.len() == 1 {
+                return distinct_nonzero_markers[0];
+            }
+            if fallback != 0 {
+                fallback
+            } else {
+                distinct_nonzero_markers.first().copied().unwrap_or(1)
+            }
+        };
+
+        let mut object_to_marker: HashMap<String, u32> = HashMap::new();
+        let mut region_descs: Vec<ffi::fullmag_fem_elastic_region_desc_v1> = Vec::new();
+        if !mech.materials_voigt_lab.is_empty() {
+            for mat in &mech.materials_voigt_lab {
+                let cell_marker = resolve_object_marker(
+                    &mat.object_id,
+                    &mat.geometry_name,
+                    u32::from(mat.material_id),
+                );
+                object_to_marker.insert(mat.object_id.clone(), cell_marker);
+                object_to_marker.insert(mat.geometry_name.clone(), cell_marker);
+
+                let c = mat.stiffness_voigt_lab_upper_pa;
+                // Effective Voigt shear modulus for isotropic magnetostriction: B = -3 * mu_eff * lambda_s.
+                let mu_eff = (c[0] + c[6] + c[11] - c[1] - c[2] - c[7]
+                    + 3.0 * (c[15] + c[18] + c[20]))
+                    / 15.0;
+                let (symmetry_class, b_mel) = match mat.magnetostriction_law.as_ref() {
+                    Some(fullmag_ir::MagnetostrictionLawIR::Cubic { b1, b2, .. }) => {
+                        (1u32, [*b1, *b2, 0.0, 0.0])
+                    }
+                    Some(fullmag_ir::MagnetostrictionLawIR::Isotropic { lambda_s, .. }) => {
+                        let b = -3.0 * mu_eff * *lambda_s;
+                        (0u32, [b, b, 0.0, 0.0])
+                    }
+                    Some(fullmag_ir::MagnetostrictionLawIR::Hexagonal {
+                        b1_pa,
+                        b2_pa,
+                        b3_pa,
+                        b4_pa,
+                        ..
+                    }) => (2u32, [*b1_pa, *b2_pa, *b3_pa, *b4_pa]),
+                    None => (1u32, [0.0; 4]),
+                };
+                let (eta_mass_per_s, eta_kv_voigt_upper_pa_s) = match &mat.damping {
+                    fullmag_ir::MechanicalDampingIR::None => (0.0, [0.0; 21]),
+                    fullmag_ir::MechanicalDampingIR::MassProportional { eta_m_per_s } => {
+                        (*eta_m_per_s, [0.0; 21])
+                    }
+                    fullmag_ir::MechanicalDampingIR::KelvinVoigt {
+                        viscosity_voigt_pa_s,
+                    } => (0.0, *viscosity_voigt_pa_s),
+                    fullmag_ir::MechanicalDampingIR::Rayleigh {
+                        alpha_r_per_s,
+                        beta_r_s,
+                    } => {
+                        let mut kv = [0.0; 21];
+                        for k in 0..21 {
+                            kv[k] = *beta_r_s * c[k];
+                        }
+                        (*alpha_r_per_s, kv)
+                    }
+                    fullmag_ir::MechanicalDampingIR::Combined {
+                        eta_m_per_s,
+                        viscosity_voigt_pa_s,
+                    } => (*eta_m_per_s, *viscosity_voigt_pa_s),
+                };
+                let mut rot9 = [0.0; 9];
+                for r in 0..3 {
+                    for col in 0..3 {
+                        rot9[r * 3 + col] = mat.crystal_rotation_so3[r][col];
+                    }
+                }
+                region_descs.push(ffi::fullmag_fem_elastic_region_desc_v1 {
+                    cell_marker,
+                    symmetry_class,
+                    density_kg_per_m3: mat.density_kg_m3,
+                    c_voigt_upper_pa: c,
+                    crystal_rotation_row_major: rot9,
+                    eta_mass_per_s,
+                    eta_kv_voigt_upper_pa_s,
+                    b_mel_constants_pa: b_mel,
+                    include_lattice_rotation: u32::from(mat.include_lattice_rotation),
+                    reserved_pad: 0,
+                });
+            }
+        } else {
+            let cell_marker = distinct_nonzero_markers.first().copied().unwrap_or(1);
+            let em = &mech.elastic_material;
+            let mut c = [0.0; 21];
+            c[0] = em.c11;
+            c[1] = em.c12;
+            c[2] = em.c12;
+            c[6] = em.c11;
+            c[7] = em.c12;
+            c[11] = em.c11;
+            c[15] = em.c44;
+            c[18] = em.c44;
+            c[20] = em.c44;
+            let mu_eff = (3.0 * (em.c11 - em.c12) + 9.0 * em.c44) / 15.0;
+            let (symmetry_class, b_mel) = match &mech.magnetostriction_law {
+                fullmag_ir::MagnetostrictionLawIR::Cubic { b1, b2, .. } => {
+                    (1u32, [*b1, *b2, 0.0, 0.0])
+                }
+                fullmag_ir::MagnetostrictionLawIR::Isotropic { lambda_s, .. } => {
+                    let b = -3.0 * mu_eff * *lambda_s;
+                    (0u32, [b, b, 0.0, 0.0])
+                }
+                fullmag_ir::MagnetostrictionLawIR::Hexagonal {
+                    b1_pa,
+                    b2_pa,
+                    b3_pa,
+                    b4_pa,
+                    ..
+                } => (2u32, [*b1_pa, *b2_pa, *b3_pa, *b4_pa]),
+            };
+            region_descs.push(ffi::fullmag_fem_elastic_region_desc_v1 {
+                cell_marker,
+                symmetry_class,
+                density_kg_per_m3: em.density,
+                c_voigt_upper_pa: c,
+                crystal_rotation_row_major: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                eta_mass_per_s: em.mechanical_damping.unwrap_or(0.0),
+                eta_kv_voigt_upper_pa_s: [0.0; 21],
+                b_mel_constants_pa: b_mel,
+                include_lattice_rotation: 0,
+                reserved_pad: 0,
+            });
+        }
+
+        let encode_surface_marker =
+            |raw_surface: &str, default_owner: Option<&str>| -> Result<u32, RunError> {
+                let (owner_opt, sel) =
+                    fullmag_ir::parse_mechanical_surface_spec(raw_surface).map_err(|msg| {
+                        RunError {
+                            message: format!("FEM mechanics BC surface parse failed: {msg}"),
+                        }
+                    })?;
+                let mut mask: u32 = 0;
+                for (i, &enabled) in sel.faces.iter().enumerate() {
+                    if enabled {
+                        mask |= 1u32 << i;
+                    }
+                }
+                if sel.all_exterior {
+                    mask |= 1u32 << 6;
+                }
+                let owner_marker = owner_opt
+                    .or(default_owner)
+                    .and_then(|owner| object_to_marker.get(owner).copied())
+                    .unwrap_or(0);
+                Ok((mask & 0x7f) | ((owner_marker & 0xffff) << 16))
+            };
+
+        let mut bc_descs: Vec<ffi::fullmag_fem_mech_bc_desc_v1> = Vec::new();
+        for bc in &mech.boundary_conditions {
+            match bc {
+                fullmag_ir::MechanicalBoundaryConditionIR::TractionFree { .. } => {}
+                fullmag_ir::MechanicalBoundaryConditionIR::Clamped { surface } => {
+                    bc_descs.push(ffi::fullmag_fem_mech_bc_desc_v1 {
+                        facet_marker: encode_surface_marker(surface, None)?,
+                        bc_kind: 1,
+                        value_xyz: [0.0; 3],
+                        pml_width_m: 0.0,
+                        pml_target_reflection: 0.0,
+                        pml_f0_hz: 0.0,
+                        waveform_drive_index: 0,
+                        reserved_pad: 0,
+                    });
+                }
+                fullmag_ir::MechanicalBoundaryConditionIR::PrescribedDisplacement { surface, u } => {
+                    bc_descs.push(ffi::fullmag_fem_mech_bc_desc_v1 {
+                        facet_marker: encode_surface_marker(surface, None)?,
+                        bc_kind: 1,
+                        value_xyz: *u,
+                        pml_width_m: 0.0,
+                        pml_target_reflection: 0.0,
+                        pml_f0_hz: 0.0,
+                        waveform_drive_index: 0,
+                        reserved_pad: 0,
+                    });
+                }
+                fullmag_ir::MechanicalBoundaryConditionIR::RollerSymmetry { surface } => {
+                    bc_descs.push(ffi::fullmag_fem_mech_bc_desc_v1 {
+                        facet_marker: encode_surface_marker(surface, None)?,
+                        bc_kind: 2,
+                        value_xyz: [0.0; 3],
+                        pml_width_m: 0.0,
+                        pml_target_reflection: 0.0,
+                        pml_f0_hz: 0.0,
+                        waveform_drive_index: 0,
+                        reserved_pad: 0,
+                    });
+                }
+                fullmag_ir::MechanicalBoundaryConditionIR::PrescribedTraction { surface, t } => {
+                    bc_descs.push(ffi::fullmag_fem_mech_bc_desc_v1 {
+                        facet_marker: encode_surface_marker(surface, None)?,
+                        bc_kind: 3,
+                        value_xyz: *t,
+                        pml_width_m: 0.0,
+                        pml_target_reflection: 0.0,
+                        pml_f0_hz: 0.0,
+                        waveform_drive_index: 0,
+                        reserved_pad: 0,
+                    });
+                }
+                fullmag_ir::MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+                    bc_descs.push(ffi::fullmag_fem_mech_bc_desc_v1 {
+                        facet_marker: encode_surface_marker(surface, None)?,
+                        bc_kind: 4,
+                        value_xyz: [0.0; 3],
+                        pml_width_m: 0.0,
+                        pml_target_reflection: 0.0,
+                        pml_f0_hz: 0.0,
+                        waveform_drive_index: 0,
+                        reserved_pad: 0,
+                    });
+                }
+                fullmag_ir::MechanicalBoundaryConditionIR::AdeCfsPml {
+                    faces,
+                    width_m,
+                    target_reflection,
+                    f0_hz,
+                } => {
+                    let mut combined_mask: u32 = 0;
+                    for face in faces {
+                        combined_mask |= encode_surface_marker(face, None)? & 0x7f;
+                    }
+                    bc_descs.push(ffi::fullmag_fem_mech_bc_desc_v1 {
+                        facet_marker: combined_mask,
+                        bc_kind: 5,
+                        value_xyz: [0.0; 3],
+                        pml_width_m: *width_m,
+                        pml_target_reflection: *target_reflection,
+                        pml_f0_hz: *f0_hz,
+                        waveform_drive_index: 0,
+                        reserved_pad: 0,
+                    });
+                }
+                fullmag_ir::MechanicalBoundaryConditionIR::Periodic { pair_id } => {
+                    return Err(RunError {
+                        message: format!(
+                            "FEM CPU mechanics periodic BC '{pair_id}' is not supported on single-process Task 10 SubMesh"
+                        ),
+                    });
+                }
+            }
+        }
+
+        let mut drive_descs: Vec<ffi::fullmag_fem_acoustic_drive_desc_v1> = Vec::new();
+        for resolved_drive in &mech.acoustic_drives {
+            match &resolved_drive.drive {
+                fullmag_ir::AcousticDriveIR::IdtSurfaceTraction {
+                    object_id,
+                    surface,
+                    center_m,
+                    direction,
+                    pitch_m,
+                    traction_amplitude_pa,
+                    frequency_hz,
+                    phase_rad,
+                    ..
+                } => {
+                    let dir_norm = (direction[0] * direction[0]
+                        + direction[1] * direction[1]
+                        + direction[2] * direction[2])
+                        .sqrt();
+                    let k_mag = if *pitch_m > 0.0 {
+                        2.0 * std::f64::consts::PI / *pitch_m
+                    } else {
+                        0.0
+                    };
+                    let inv_d = if dir_norm > 0.0 { 1.0 / dir_norm } else { 0.0 };
+                    drive_descs.push(ffi::fullmag_fem_acoustic_drive_desc_v1 {
+                        drive_kind: 1,
+                        target_marker: encode_surface_marker(surface, Some(object_id.as_str()))?,
+                        geometry_params: [
+                            traction_amplitude_pa[0],
+                            traction_amplitude_pa[1],
+                            traction_amplitude_pa[2],
+                            k_mag * direction[0] * inv_d,
+                            k_mag * direction[1] * inv_d,
+                            k_mag * direction[2] * inv_d,
+                            0.0,
+                            0.0,
+                        ],
+                        waveform_params: [
+                            *frequency_hz,
+                            *phase_rad,
+                            0.0,
+                            0.0,
+                            0.0,
+                            center_m[0],
+                            center_m[1],
+                            center_m[2],
+                        ],
+                    });
+                }
+                fullmag_ir::AcousticDriveIR::PicosecondLaserStrain {
+                    object_id,
+                    surface,
+                    sigma_peak_pa,
+                    absorption_depth_m,
+                    spot_radius_m,
+                    t0_s,
+                    tau_rise_s,
+                    ..
+                } => {
+                    drive_descs.push(ffi::fullmag_fem_acoustic_drive_desc_v1 {
+                        drive_kind: 2,
+                        target_marker: encode_surface_marker(surface, Some(object_id.as_str()))?,
+                        geometry_params: [
+                            *sigma_peak_pa,
+                            *sigma_peak_pa,
+                            *sigma_peak_pa,
+                            0.0,
+                            0.0,
+                            0.0,
+                            *absorption_depth_m,
+                            spot_radius_m.unwrap_or(0.0),
+                        ],
+                        waveform_params: [0.0, 0.0, 0.0, *tau_rise_s, *t0_s, 0.0, 0.0, 0.0],
+                    });
+                }
+                fullmag_ir::AcousticDriveIR::HarmonicSurfaceTraction {
+                    object_id,
+                    surface,
+                    traction_phasor_pa,
+                    ..
+                } => {
+                    drive_descs.push(ffi::fullmag_fem_acoustic_drive_desc_v1 {
+                        drive_kind: 3,
+                        target_marker: encode_surface_marker(surface, Some(object_id.as_str()))?,
+                        geometry_params: [
+                            traction_phasor_pa[0][0],
+                            traction_phasor_pa[1][0],
+                            traction_phasor_pa[2][0],
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                        ],
+                        waveform_params: [0.0; 8],
+                    });
+                }
+            }
+        }
+
+        let desc = ffi::fullmag_fem_mechanics_desc_v1 {
+            abi_version: ffi::FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_desc_v1>() as u32,
+            mode: mode_code,
+            displacement_order: plan.fe_order.clamp(1, 2) as u32,
+            time_scheme: time_scheme_code,
+            linear_solver_policy: solver_policy_code,
+            rho_inf: 0.8,
+            mech_rel_tol: mech.picard_tolerance.unwrap_or(1e-10),
+            dt_refactor_min_ratio: 0.80,
+            dt_refactor_max_ratio: 1.25,
+            max_frozen_pcg_iters: 12,
+            strong_coupling_corrector: 1,
+            thermal_temperature_k: mech.thermal_temperature_k,
+            thermal_rng_seed: mech.thermal_rng_seed,
+            regions: region_descs.as_ptr(),
+            region_count: region_descs.len() as u64,
+            boundary_conditions: if bc_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                bc_descs.as_ptr()
+            },
+            boundary_condition_count: bc_descs.len() as u64,
+            acoustic_drives: if drive_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                drive_descs.as_ptr()
+            },
+            acoustic_drive_count: drive_descs.len() as u64,
+        };
+
+        let rc = unsafe { ffi::fullmag_fem_backend_configure_mechanics_v1(self.handle, &desc) };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM CPU mechanics configuration failed"));
+        }
+        self.has_cpu_mechanics = true;
+        Ok(())
+    }
+
+    fn apply_mechanics_energies_to_step_stats(
+        &self,
+        raw_e_mel: f64,
+        step_stats: &mut StepStats,
+    ) -> Result<(), RunError> {
+        step_stats.e_mel = raw_e_mel;
+        if !self.has_cpu_mechanics {
+            return Ok(());
+        }
+        let mut energies = ffi::fullmag_fem_mechanics_energies_v1::default();
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_get_mechanics_energies_v1(self.handle, &mut energies)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM CPU mechanics energy query failed"));
+        }
+        if energies.active != 0 {
+            step_stats.e_el = energies.e_el_j;
+            step_stats.e_kin_el = energies.e_kin_el_j;
+            step_stats.e_mel = energies.e_mel_j;
+            step_stats.elastic_residual_norm = energies.elastic_residual_norm;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_mechanics_field_snapshot(
+        &self,
+        name: &str,
+        step: u64,
+        time: f64,
+        solver_dt: f64,
+    ) -> Result<crate::types::FieldSnapshot, RunError> {
+        if !self.has_cpu_mechanics {
+            return Err(RunError {
+                message: format!(
+                    "FEM CPU mechanics field snapshot '{name}' requested without active mechanics runtime"
+                ),
+            });
+        }
+        let mut energies = ffi::fullmag_fem_mechanics_energies_v1::default();
+        let rc_e = unsafe {
+            ffi::fullmag_fem_backend_get_mechanics_energies_v1(self.handle, &mut energies)
+        };
+        if rc_e != ffi::FULLMAG_FEM_OK || energies.active == 0 {
+            return Err(self.last_error_or("FEM CPU mechanics energy/count query failed"));
+        }
+        let n_mech = energies.mech_vertex_count as usize;
+        let (field_kind, comps, order) = match name {
+            "u" => (0u32, 3usize, "xyz"),
+            "u_dot" => (1u32, 3usize, "xyz"),
+            "eps" => (2u32, 6usize, "xx,yy,zz,yz,xz,xy"),
+            "sigma" => (3u32, 6usize, "xx,yy,zz,yz,xz,xy"),
+            "eden_el" => (4u32, 1usize, "scalar"),
+            "eden_mel" => (5u32, 1usize, "scalar"),
+            "eden_kin_el" => (6u32, 1usize, "scalar"),
+            "omega_rot" => (7u32, 3usize, "yz,xz,xy"),
+            "sigma_rot" => (8u32, 3usize, "yz,xz,xy"),
+            other => {
+                return Err(RunError {
+                    message: format!("unsupported FEM CPU mechanics field snapshot '{other}'"),
+                });
+            }
+        };
+        let mut values = vec![0.0_f64; n_mech * comps];
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_copy_mechanics_field_f64_v1(
+                self.handle,
+                field_kind,
+                values.as_mut_ptr(),
+                values.len() as u64,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or(&format!(
+                "FEM CPU copy_mechanics_field '{name}' failed"
+            )));
+        }
+        Ok(crate::types::FieldSnapshot {
+            name: name.to_string(),
+            step,
+            time,
+            solver_dt,
+            component_count: comps as u8,
+            component_order: order.to_string(),
+            location: "node".to_string(),
+            scope: "mech_submesh".to_string(),
+            revision: step.saturating_add(1),
+            values,
+        })
     }
 
     pub fn set_interrupt_signal(&mut self, signal: Option<&AtomicBool>) -> Result<(), RunError> {
@@ -5089,6 +5654,10 @@ impl NativeFemBackend {
             ..StepStats::default()
         };
         copy_demag_diagnostics(&mut step_stats, &stats);
+        self.apply_mechanics_energies_to_step_stats(
+            stats.magnetoelastic_energy_joules,
+            &mut step_stats,
+        )?;
         step_stats.cpu_fixed_coupling = self.cpu_fixed_coupling_telemetry()?;
         self.apply_demag_solver_policy_to_step_stats(&mut step_stats);
         self.attach_backend_create_timing(&mut step_stats);
@@ -5549,6 +6118,10 @@ impl NativeFemBackend {
             ..StepStats::default()
         };
         copy_demag_diagnostics(&mut step_stats, &stats);
+        self.apply_mechanics_energies_to_step_stats(
+            stats.magnetoelastic_energy_joules,
+            &mut step_stats,
+        )?;
         step_stats.cpu_fixed_coupling = self.cpu_fixed_coupling_telemetry()?;
         self.apply_demag_solver_policy_to_step_stats(&mut step_stats);
         self.attach_backend_create_timing(&mut step_stats);
@@ -5903,6 +6476,10 @@ impl NativeFemBackend {
             ..StepStats::default()
         };
         copy_demag_diagnostics(&mut step_stats, &stats);
+        self.apply_mechanics_energies_to_step_stats(
+            stats.magnetoelastic_energy_joules,
+            &mut step_stats,
+        )?;
         step_stats.cpu_fixed_coupling = self.cpu_fixed_coupling_telemetry()?;
         self.apply_demag_solver_policy_to_step_stats(&mut step_stats);
         self.attach_representation_receipt(&mut step_stats)?;

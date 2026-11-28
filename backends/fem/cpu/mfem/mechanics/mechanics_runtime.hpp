@@ -1,0 +1,120 @@
+#pragma once
+
+/*
+ * FEM CPU bidirectional mechanics runtime controller (Context integration)
+ * and production-operator verification probe entrypoint.
+ */
+
+#include "fullmag_fem.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#if FULLMAG_HAS_MFEM_STACK
+#include "core/fem_elastic_material_bond.hpp"
+#include "core/fem_mechanical_mesh.hpp"
+#include "core/fem_mechanical_solver_policy.hpp"
+#include "cpu/mfem/mechanics/absorbers_drives_fdt.hpp"
+#include "cpu/mfem/mechanics/elastic_operators.hpp"
+#include "cpu/mfem/mechanics/generalized_alpha_stepper.hpp"
+#include "cpu/mfem/mechanics/quasistatic_mechanics.hpp"
+#include <mfem.hpp>
+#endif
+
+namespace fullmag::fem {
+
+struct Context;
+
+struct FemCpuMechanicsRuntime {
+    uint32_t mode = 0u; // 0=Disabled, 1=PrescribedStrain, 2=Quasistatic, 3=Elastodynamic
+    uint32_t time_scheme = 0u; // 0=Quasistatic, 1=GeneralizedAlpha, 2=CentralDifference
+    bool active = false;
+    bool strong_coupling_corrector = true;
+
+#if FULLMAG_HAS_MFEM_STACK
+    MechanicalSubMeshSpace mesh_space;
+    std::vector<ElasticRegionMaterial> materials;
+    MechanicalConstraintSet constraints;
+    FemMechanicalSolverPolicy solver_policy;
+    FemElasticOperators operators;
+    AcousticDriveAssembler drives;
+    AdeCfsPmlState pml_state;
+    QuadratureFdtLangevin fdt_noise;
+    QuasistaticMechanicsSolver quasistatic_solver;
+    GeneralizedAlphaStepper dynamic_stepper;
+
+    mfem::Vector u_curr;
+    mfem::Vector v_curr;
+    mfem::Vector f_curr;
+
+    // Stage displacement override during coupled RK sub-stage evaluation.
+    bool has_stage_u_override = false;
+    mfem::Vector u_stage_override;
+
+    // Previous accepted quasistatic state for primal-dual Delta E_mech* in PGBB / NCG.
+    bool has_prev_qs_state = false;
+    mfem::Vector u_prev_qs;
+    mfem::Vector f_prev_qs;
+#endif
+
+    double e_el_j = 0.0;
+    double e_kin_el_j = 0.0;
+    double e_mel_j = 0.0;
+    double elastic_residual_norm = 0.0;
+};
+
+/// Configure bidirectional FEM CPU mechanics on an initialized Context from frozen ABI v1.
+bool configure_cpu_mechanics_from_abi(
+    Context &ctx,
+    const fullmag_fem_mechanics_desc_v1 &desc,
+    std::string &error);
+
+/// Destroy and free any allocated FemCpuMechanicsRuntime on Context.
+void destroy_cpu_mechanics_runtime(Context &ctx);
+
+/// Evaluate bidirectional H_mel (solving quasistatics if in QUASISTATIC mode, or using
+/// current/stage-predicted displacement in ELASTODYNAMICS mode), store in ctx.magnetoelastic.h_xyz,
+/// and add to h_eff_xyz.
+bool evaluate_cpu_mechanics_h_mel(
+    Context &ctx,
+    const std::vector<double> &m_aos,
+    std::vector<double> &h_eff_aos,
+    std::string &error);
+
+/// Compute cancellation-free primal-dual energy increment Delta E_mech*(trial_m, prev_m)
+/// for PGBB / NCG direct minimizers in QUASISTATIC mode.
+bool compute_cpu_mechanics_primal_dual_increment(
+    Context &ctx,
+    const std::vector<double> &previous_m_aos,
+    const std::vector<double> &trial_m_aos,
+    double &out_delta_mech_j,
+    double &out_operand_abs_j,
+    std::string &error);
+
+/// Copy a reconstructed mechanical field (mapped onto parent nodes) for C ABI export.
+/// field_kind:
+///   0=u(3), 1=u_dot(3), 2=eps(6), 3=sigma(6), 4=eden_el(1),
+///   5=eden_mel(1), 6=eden_kin_el(1), 7=omega_rot(3), 8=sigma_rot(3).
+bool copy_cpu_mechanics_field_f64(
+    Context &ctx,
+    uint32_t field_kind,
+    double *out_buf,
+    uint64_t out_len,
+    std::string &error);
+
+/// Copy mech_vertex_to_parent index map for FMVP v5 ExplicitNodeIndices.
+bool copy_cpu_mechanics_vertex_to_parent(
+    const Context &ctx,
+    uint32_t *out_indices,
+    uint64_t out_len,
+    uint64_t &out_count,
+    std::string &error);
+
+/// Run a kernel-level verification probe directly against production Task 10 C++ operators.
+bool run_fem_cpu_mechanics_probe_json(
+    const char *case_name,
+    std::string &out_json,
+    std::string &error);
+
+} // namespace fullmag::fem

@@ -1,8 +1,8 @@
 # FEM magnetoelastic small-strain (MFEM CPU & GPU)
 
-- Status: reference contract (v2 SubMesh, MITC6/EAS-1, Generalized-$\alpha$, cuDSS / Hypre / PARDISO / ParMETIS)
+- Status: reference contract (`FEM CPU` v2 executable core implemented; `FEM GPU` / `oneMKL PARDISO` / `ParMETIS` planned)
 - Owners: fullmag-core
-- Last updated: 2026-11-26
+- Last updated: 2026-11-28
 - Parent note: `docs/physics/0700-shared-magnetoelastic-semantics.md`
 - Related specs: `docs/specs/problem-ir-magnetoelastic-v1.md`, `docs/specs/mechanical-bc-policy-v0.md`, `docs/specs/output-naming-policy-magnetoelastic-v1.md`
 - Related physics notes: `docs/physics/0410-fem-exchange-demag-zeeman-mfem-gpu.md`, `docs/physics/0725-coupled-magnon-polaron-frequency-domain.md`
@@ -29,8 +29,8 @@ both direct GPU Cholesky (`GpuElasticCudssSolver` with Frozen-Factor PCG) and ma
 
 | Solver | Device | Status | Scope and evidence summary |
 |---|---|---|---|
-| FEM | CPU | `documented` | Mode 1 `prescribed_strain` implemented in `magnetoelastic_prescribed_strain.cpp`; `SubMesh`, `MITC6/EAS-1`, `Generalized-α`, `oneMKL PARDISO`, and 3-weight `ParMETIS` planned in PR-5. |
-| FEM | GPU | `documented` | Mode 1 CUDA kernels source-visible in `magnetoelastic_kernels.cu`; `GpuElasticCudssSolver`, `libCEED`, and dual-path `Hypre 3.1.0` planned in PR-5; GPU runtime parity not yet qualified. |
+| FEM | CPU | `implemented` | Executable single-process `SubMesh` + `FaceKey`, `MITC6/ANS+EAS-1`, `Tet10` $\bar{\mathbf{B}}$, `HyprePCG+BoomerAMG`, `Central Difference`, `Generalized-α`, `ADE-CFS-PML`, acoustic drives, and quadrature FDT implemented in `backends/fem/cpu/mfem/mechanics/*`; `oneMKL PARDISO` and 3-weight `ParMETIS` planned in Task 12. |
+| FEM | GPU | `documented` | Mode 1 CUDA kernels source-visible in `magnetoelastic_kernels.cu`; `GpuElasticCudssSolver`, `libCEED`, and dual-path `Hypre 3.1.0` planned in Task 11 (fail-closed at runtime). |
 | FDM | CPU | `not-applicable` | FDM small-strain magnetoelasticity is owned by `docs/physics/0710-fdm-magnetoelastic-small-strain.md`. |
 | FDM | GPU | `not-applicable` | FDM small-strain magnetoelasticity is owned by `docs/physics/0710-fdm-magnetoelastic-small-strain.md`. |
 
@@ -200,10 +200,10 @@ magnetic accuracy to 2nd order.
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `study.stages.add_run.mechanics` | `str` | `"none"` | $1$ | `none, prescribed_strain, quasistatic, or elastodynamics` | mechanical execution mode for the FEM run stage | FEM CPU/GPU (planned v2) | `studies[].run.mechanics` |
-| `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `auto, generalized_alpha, or central_difference` | FEM elastodynamics time-integration scheme | FEM CPU/GPU (planned v2) | `FemPlanIR.mechanical_plan.time_scheme` |
-| `study.stages.add_run.mechanical_solver` | `str` | `"auto"` | $1$ | `auto, direct, or iterative` | requested mechanical linear solver policy (`direct` = cuDSS/PARDISO, `iterative` = libCEED+Hypre BoomerAMG) | FEM CPU/GPU (planned v2) | `FemPlanIR.mechanical_plan.requested_linear_solver` |
-| `study.stages.add_relax.elastic_rtol` | `float` | `1e-10` | $1$ | `finite elastic_rtol > 0` | relative residual tolerance for quasistatic mechanical equilibrium | FEM CPU/GPU (planned v2) | `studies[].relax.elastic_rtol` |
+| `study.stages.add_run.mechanics` | `str` | `"none"` | $1$ | `none, prescribed_strain, quasistatic, or elastodynamics` | mechanical execution mode for the FEM run stage | FEM CPU (implemented), FEM GPU (planned v2) | `studies[].run.mechanics` |
+| `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `auto, generalized_alpha, or central_difference` | FEM elastodynamics time-integration scheme | FEM CPU (implemented), FEM GPU (planned v2) | `FemPlanIR.mechanical_plan.time_scheme` |
+| `study.stages.add_run.mechanical_solver` | `str` | `"auto"` | $1$ | `auto, direct, or iterative` | requested mechanical linear solver policy (`direct` = cuDSS/PARDISO, `iterative` = libCEED+Hypre BoomerAMG) | FEM CPU (implemented), FEM GPU (planned v2) | `FemPlanIR.mechanical_plan.requested_linear_solver` |
+| `study.stages.add_relax.elastic_rtol` | `float` | `1e-10` | $1$ | `finite elastic_rtol > 0` | relative residual tolerance for quasistatic mechanical equilibrium | FEM CPU (implemented), FEM GPU (planned v2) | `studies[].relax.elastic_rtol` |
 
 ```python
 # %% FEM multilayer prism mesh with Generalized-alpha and auto direct/AMG policy
@@ -305,12 +305,14 @@ flags (`ncon = 3`).
 (fem-mel-implementation-mapping)=
 ## 9. Implementation mapping
 
-Existing Mode 1 FEM CPU/GPU prescribed-strain code resides in
-`backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp` and
-`backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu`. Bidirectional FEM
-`SubMesh`, `MITC6/EAS-1`, `Generalized-α`, `GpuElasticCudssSolver`, dual-path `Hypre 3.1.0`, and
-3-weight `ParMETIS` are mapped via `DOC-ANCHOR` contracts in `docs/specs/*.md` (`planned_contract`)
-for PR-5 implementation.
+Executable `FEM CPU` bidirectional mechanics resides in `backends/fem/core/fem_mechanical_mesh.{hpp,cpp}`,
+`backends/fem/core/fem_elastic_material_bond.{hpp,cpp}`, `backends/fem/core/fem_mechanical_solver_policy.{hpp,cpp}`,
+and `backends/fem/cpu/mfem/mechanics/{elastic_operators,absorbers_drives_fdt,quasistatic_mechanics,generalized_alpha_stepper,mechanics_runtime}.{hpp,cpp}`,
+wired through `backends/fem/src/api.cpp` and `crates/fullmag-runner/src/{native_fem.rs,dispatch.rs,fem/relax/*}`.
+Existing Mode 1 prescribed-strain code remains in `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp`
+and `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu`.
+`FEM GPU` (`GpuElasticCudssSolver`, dual-path `Hypre 3.1.0`) and MPI/HPC (`oneMKL PARDISO`, 3-weight `ParMETIS`) remain
+mapped via `DOC-ANCHOR` contracts in `docs/specs/*.md` (`planned_contract`) for Tasks 11–12.
 
 ---
 
@@ -334,8 +336,10 @@ for PR-5 implementation.
 
 - Extreme tetrahedral incompressibility ($\nu_{\text{eff}} \ge 0.499$) is blocked in `v2.0` until
   mixed Taylor–Hood $P_2 / P_1^{\text{cont}}$ lands in `v2.1`.
-- Non-conformal `mechanical_mesh_asset` mortar transfers are restricted to `extended` mode.
-- Bidirectional FEM CPU/GPU and MPI runtime parity remain unverified until PR-5..PR-8.
+- Non-conformal `mechanical_mesh_asset` mortar transfers are restricted to `extended` mode; touching
+  non-conforming mechanical solid interfaces fail closed during `SubMesh` validation.
+- Bidirectional `FEM GPU` (`cuDSS`/`libCEED`/`Hypre GPU`, Task 11), CPU HPC MPI (`oneMKL PARDISO`/3-weight `ParMETIS`, Task 12),
+  and coupled spectral (`Eigenmodes`/`FrequencyResponse`, Task 13) remain strictly fail-closed until their respective tasks land.
 
 ---
 
@@ -358,6 +362,14 @@ for PR-5 implementation.
 |---|---|---|---|
 | `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp` | `compute_magnetoelastic_field` | Mode 1 FEM CPU prescribed-strain evaluator with Voigt engineering-shear conversion. | `implemented` |
 | `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu` | `fullmag_cuda_magnetoelastic_field_energy_blocks` | Mode 1 FEM GPU prescribed-strain CUDA kernel launcher. | `implemented` |
-| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-fem-submesh-solver-plan` | Planned v2 FEM `SubMesh`, `MITC6/EAS-1`, split quadrature, `Tet` policy, multi-component RBM, `Generalized-α`, `cuDSS`, `Hypre`, and `ParMETIS` contract. | `planned_contract` |
-| `docs/specs/mechanical-bc-policy-v0.md` | `DOC-ANCHOR:mel-bc-free-surface-and-interface` | Planned v2 FEM natural free-surface and $\Gamma_{\text{FM/NM}}$ variational BC contract. | `planned_contract` |
-| `docs/specs/output-naming-policy-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-output-canonical-fields-and-scalars` | Planned v2 FEM mechanical observable export contract. | `planned_contract` |
+| `backends/fem/core/fem_mechanical_mesh.cpp` | `build_from_parent` | Vacuum-free `mfem::SubMesh` extraction (zero `Pyramid5`), `FaceKey` boundary reconstruction, non-conforming touching-interface rejection, and multi-component RBM / 3-2-1 isostatic pin builder. | `implemented` |
+| `backends/fem/core/fem_elastic_material_bond.cpp` | `compute_bond_m_sigma` | Lab-frame Bond $M_\sigma(\mathbf{R})$ congruence rotation, traceless v2 magnetoelastic stress/energy, and Melcher $\mathcal{O}(\omega^2)$ rotational stress & stiffness $\mathbf{K}_{\text{rot}}(\mathbf{m})$. | `implemented` |
+| `backends/fem/core/fem_mechanical_solver_policy.cpp` | `resolve_fem_mechanical_cpu_solver_policy` | Single-process FEM CPU linear solver selection policy (`HyprePCG + HypreBoomerAMG`, explicit lumped mass, dense direct fallback) with fail-closed gates for Tasks 11–12. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `compute_prism6_mitc6_eas1_element_stiffness` | `MITC6/ANS + EAS-1` anti-locking `Prism6` stiffness (rank 12, torsion 1/36), `Tet10`/`Hex8` $\bar{\mathbf{B}}$ ($P_2/P_0$), split `12`-pt magnetoelastic RHS quadrature, and exact discrete variational adjoint $\mathbf{H}_{\text{mel}}$. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp` | `sample_thermal_force` | Displacement-form `ADE-CFS-PML`, `SpongeAbl`, `LysmerKuhlemeyer`, IDT/Thomsen/Harmonic/Tabulated acoustic drives, and quadrature-sampled FDT Langevin noise matching $2k_B T \mathbf{D}_h \Delta t$. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/quasistatic_mechanics.cpp` | `solve_equilibrium` | Baseline CPU `HyprePCG + HypreBoomerAMG` (`SetElasticityOptions`) quasistatic elasticity solver with Fredholm check, RBM orthogonal projection, and primal-dual energy increment $\Delta\mathcal{E}_{\text{mech}}^*$ for `PGBB`/`NCG`. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/generalized_alpha_stepper.cpp` | `advance_step` | Explicit `Central Difference` ($-\mathbf{D}_L \mathbf{V}^{n+1/2}$) and mass-scaled Chung–Hulbert `Generalized-α` with stiffness filter $\phi_{\text{stiff}}$ and cubic Hermite Defect Correction. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/mechanics_runtime.cpp` | `configure_cpu_mechanics_from_abi` | `FEM CPU` mechanics runtime lifecycle controller wired into `Context`, `api.cpp`, effective field, RK explicit stepping, and nodal observable export. | `implemented` |
+| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-fem-submesh-solver-plan` | Planned v2 FEM GPU (`cuDSS`, `libCEED`, dual-path `Hypre 3.1.0`) and MPI HPC (`oneMKL PARDISO`, 3-weight `ParMETIS`) contract. | `planned_contract` |
+| `docs/specs/mechanical-bc-policy-v0.md` | `DOC-ANCHOR:mel-bc-free-surface-and-interface` | Planned v2 FEM GPU/MPI natural free-surface and $\Gamma_{\text{FM/NM}}$ variational BC contract. | `planned_contract` |
+| `docs/specs/output-naming-policy-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-output-canonical-fields-and-scalars` | Planned v2 FEM GPU/MPI mechanical observable export contract. | `planned_contract` |

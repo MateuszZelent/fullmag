@@ -1758,31 +1758,50 @@ def test_4_external_audit_p0_p1_p2_remediations() -> None:
             ir["geometry"]["entries"][0]["name"], cell_kind="tet4", fe_order=1
         )
         if outputs == "m_only":
-            ir["outputs"] = [{"kind": "field", "quantity": "m", "every_n": 1}]
+            ir["study"]["sampling"]["outputs"] = [{"kind": "field", "name": "m", "every_seconds": 1e-14}]
         elif outputs == "m_u_eps":
-            ir["outputs"] = [
-                {"kind": "field", "quantity": "m", "every_n": 1},
-                {"kind": "field", "quantity": "u", "every_n": 1},
-                {"kind": "field", "quantity": "eps", "every_n": 1},
+            ir["study"]["sampling"]["outputs"] = [
+                {"kind": "field", "name": "m", "every_seconds": 1e-14},
+                {"kind": "field", "name": "u", "every_seconds": 1e-14},
+                {"kind": "field", "name": "eps", "every_seconds": 1e-14},
             ]
         else:
-            ir["outputs"] = []
+            ir["study"]["sampling"]["outputs"] = []
         return ir
 
-    for device in ("cpu", "gpu"):
-        for out_mode in ("m_only", "m_u_eps"):
-            expect_run_err(
-                f"P0.1 FEM {device} elastodynamics ({out_mode})",
-                _build_coupled_fem_exec_ir(device, mechanics="elastodynamics", outputs=out_mode),
-                "fem_bidirectional_mechanics_pending_task10_task11",
-                until=2e-14,
-            )
-    expect_run_err(
-        "P0.1 FEM cpu quasistatic relax (m_only)",
+    # Task 10: FEM CPU double-precision bidirectional mechanics now executes cleanly via native
+    # MFEM SubMesh + MITC6/B-bar + Generalized-alpha / Hypre CPU with strict P0.1 save-list
+    # invariance (`m_only` == `m_u_eps` == `empty`), while FEM GPU (Task 11) & coupled spectral
+    # (Task 13) stay strictly fail-closed!
+    fem_cpu_exec_summaries: dict[str, dict[str, Any]] = {}
+    for out_mode in ("m_only", "m_u_eps", "empty"):
+        rc_fc, out_fc = run_problem_direct(
+            _build_coupled_fem_exec_ir("cpu", mechanics="elastodynamics", outputs=out_mode),
+            until=2e-14,
+        )
+        assert rc_fc == 0, f"P0.1 FEM cpu elastodynamics ({out_mode}) expected exit=0, got {rc_fc}:\n{out_fc}"
+        idx_fc = out_fc.find("{")
+        assert idx_fc >= 0, f"P0.1 FEM cpu elastodynamics ({out_mode}) missing JSON summary:\n{out_fc}"
+        fem_cpu_exec_summaries[out_mode] = json.loads(out_fc[idx_fc:])
+    for key in ("final_total_energy", "final_e_el", "final_e_mel", "final_e_kin_el"):
+        assert (
+            fem_cpu_exec_summaries["m_only"][key]
+            == fem_cpu_exec_summaries["m_u_eps"][key]
+            == fem_cpu_exec_summaries["empty"][key]
+        ), f"P0.1 FEM cpu save-list invariance broken for {key}: {fem_cpu_exec_summaries}"
+    rc_fcqs, out_fcqs = run_problem_direct(
         _build_coupled_fem_exec_ir("cpu", mechanics="quasistatic", outputs="m_only"),
-        "fem_bidirectional_mechanics_pending_task10_task11",
         until=2e-14,
     )
+    assert rc_fcqs == 0, f"P0.1 FEM cpu quasistatic relax (m_only) expected exit=0, got {rc_fcqs}:\n{out_fcqs}"
+
+    for out_mode in ("m_only", "m_u_eps"):
+        expect_run_err(
+            f"P0.1 FEM gpu elastodynamics ({out_mode})",
+            _build_coupled_fem_exec_ir("gpu", mechanics="elastodynamics", outputs=out_mode),
+            "fem_bidirectional_mechanics_pending_task10_task11",
+            until=2e-14,
+        )
 
     # P0.1 Regression: legacy one-way PrescribedStrain on FDM CPU MUST still execute cleanly!
     fm.reset()

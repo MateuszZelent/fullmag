@@ -38,6 +38,9 @@ set(FEM_SOURCES
     core/demag_linear_solve_validation.cpp
     core/demag_solver_policy.cpp
     core/fem_element_quadrature_material.cpp
+    core/fem_elastic_material_bond.cpp
+    core/fem_mechanical_mesh.cpp
+    core/fem_mechanical_solver_policy.cpp
     core/fem_material_fields.cpp
     core/fem_material_runtime.cpp
     core/fem_mesh.cpp
@@ -127,6 +130,11 @@ set(FEM_SOURCES
     cpu/mfem/interactions/magnetoelastic.cpp
     cpu/mfem/interactions/magnetoelastic_field.cpp
     cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp
+    cpu/mfem/mechanics/absorbers_drives_fdt.cpp
+    cpu/mfem/mechanics/elastic_operators.cpp
+    cpu/mfem/mechanics/generalized_alpha_stepper.cpp
+    cpu/mfem/mechanics/mechanics_runtime.cpp
+    cpu/mfem/mechanics/quasistatic_mechanics.cpp
     cpu/mfem/interactions/oersted.cpp
     cpu/mfem/interactions/transport_stage.cpp
     cpu/mfem/interactions/oersted_cylinder.cpp

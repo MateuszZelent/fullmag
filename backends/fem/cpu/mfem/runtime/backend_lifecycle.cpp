@@ -11,6 +11,7 @@
 #include "cpu/mfem/runtime/backend_lifecycle.hpp"
 
 #include "context.hpp"
+#include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/runtime/mfem_context.hpp"
 #include "core/fem_mesh.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_stats.hpp"
@@ -39,6 +40,7 @@ bool initialize_backend_runtime(
 
 void destroy_backend_runtime(Context &ctx)
 {
+    destroy_cpu_mechanics_runtime(ctx);
 #if FULLMAG_HAS_CUDA_RUNTIME
     gpu_rk_destroy_phase_timing_events(ctx);
 #endif

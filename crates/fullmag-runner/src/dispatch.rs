@@ -1675,12 +1675,13 @@ pub(crate) fn resolve_with_registry_for_plan(
             }
         },
     }?;
-    let fdm_mechanics_permitted = match resolved.engine {
+    let mechanics_permitted = match resolved.engine {
         DispatchEngine::Fdm(FdmEngine::CpuReference) => true,
         DispatchEngine::Fdm(FdmEngine::CpuNativeHpc | FdmEngine::CudaFdm) => !preview_enabled,
+        DispatchEngine::Fem(FemEngine::CpuNative) => !preview_enabled,
         _ => false,
     };
-    if !fdm_mechanics_permitted {
+    if !mechanics_permitted {
         crate::validate_execution_plan_mechanics_support(plan)?;
     }
     Ok(resolved)
@@ -1691,7 +1692,19 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
     plan: &FemPlanIR,
     preview_enabled: bool,
 ) -> Result<FemPlanEngineResolution, RunError> {
-    crate::validate_fem_plan_mechanics_execution_support(plan)?;
+    let requested_device = effective_fem_device_request_for_plan(problem, plan);
+    let bidirectional_mechanics = plan
+        .mechanics
+        .as_ref()
+        .is_some_and(|m| m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain);
+    let allow_cpu_mechanics = !preview_enabled
+        && requested_device == "cpu"
+        && plan.precision == fullmag_ir::ExecutionPrecision::Double
+        && !fem_gpu_execution_forced()
+        && !strict_fem_gpu_requested(problem);
+    if !allow_cpu_mechanics {
+        crate::validate_fem_plan_mechanics_execution_support(plan)?;
+    }
     reject_frozen_spins_fem_execution(problem)?;
     reject_frozen_spins_fem_plan_execution(plan)?;
     if !native_fem::is_cpu_available() {
@@ -1701,6 +1714,13 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
                  does not report native FEM CPU availability. Use the managed FEM runtime or rebuild \
                  the launcher with MFEM/libCEED/hypre CPU support."
                     .to_string(),
+        });
+    }
+    if bidirectional_mechanics {
+        return Ok(FemPlanEngineResolution {
+            engine: FemEngine::CpuNative,
+            fallback: None,
+            fem_crossover_decision: None,
         });
     }
     if !plan.spin_transport_plans.is_empty() {
@@ -1715,7 +1735,6 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
             fem_crossover_decision: None,
         });
     }
-    let requested_device = effective_fem_device_request_for_plan(problem, plan);
     let fem_crossover_decision =
         (requested_device == "auto").then(|| resolve_auto_fem_plan_device(plan, preview_enabled));
     apply_fem_gpu_plan_constraints(
@@ -3505,6 +3524,18 @@ fn record_native_fem_initial_field_snapshots(
                     current_stats.dt,
                 )?,
             )?;
+        } else if engine == FemEngine::CpuNative
+            && crate::fem::relax::snapshots::is_mechanics_field_snapshot(&name)
+        {
+            artifacts.record_field_snapshot(
+                crate::fem::relax::snapshots::build_mechanics_field_snapshot(
+                    backend,
+                    &name,
+                    current_stats.step,
+                    current_stats.time,
+                    current_stats.dt,
+                )?,
+            )?;
         } else if artifacts.is_streaming() {
             let snapshot = backend.begin_field_snapshot(
                 &name,
@@ -3566,6 +3597,23 @@ fn execute_native_fem(
     }
     let native_relaxation_step =
         crate::fem::relax::algorithm::native_step_control(plan.relaxation.as_ref());
+    if let Some(mech) = plan.mechanics.as_ref() {
+        if mech.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain {
+            if engine != FemEngine::CpuNative
+                || plan.precision != fullmag_ir::ExecutionPrecision::Double
+                || live.is_some()
+            {
+                return Err(crate::fem_bidirectional_mechanics_pending_error());
+            }
+            if native_relaxation_step.is_none() {
+                if let Some(fullmag_ir::IntegratorChoice::Abm3) = plan.integrator {
+                    return Err(RunError {
+                        message: "unsupported_fem_cpu_mechanics_integrator: ABM3 is not supported for bidirectional FEM CPU elastodynamics; use RK4, RK45, RK23, or Heun".to_string(),
+                    });
+                }
+            }
+        }
+    }
     let time_events = crate::time_events::build_native_fem_stage_event_schedule(
         &plan.field_drives,
         &plan.solved_antenna_drive_bases,

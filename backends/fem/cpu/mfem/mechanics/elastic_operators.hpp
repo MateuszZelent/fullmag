@@ -1,0 +1,214 @@
+#pragma once
+
+/*
+ * FEM CPU elastic operators on MechanicalSubMeshSpace:
+ *   - Consistent mass M and positive lumped mass M_L (row-sum p=1, HRZ p=2),
+ *   - Stiffness K with MITC6/ANS + EAS-1 on Prism6 (IntRules(PRISM, 2), 6 pts),
+ *     B-bar (P2/P0) on Tet10/Hex8 for 0.45 < nu_eff < 0.499, and fail-closed
+ *     locking guards (Tet4 nu >= 0.48, Tet10 nu >= 0.499),
+ *   - Damping D (mass-proportional + Kelvin-Voigt + Rayleigh + SpongeAbl +
+ *     Lysmer-Kuhlemeyer boundary impedance),
+ *   - Melcher O(omega^2) linearized rotational stiffness K_rot(m),
+ *   - Split-quadrature magnetoelastic RHS (IntRules(PRISM, 3), 12 pts; elevated
+ *     to 4*p_m+p_u for 4th-order anisotropy with rotation),
+ *   - Exact discrete variational adjoint H_mel = -(1/(mu0 Ms V_a)) dE_mel_h/dm_a,
+ *   - Nodal field & energy-density reconstruction for export.
+ */
+
+#include "core/fem_elastic_material_bond.hpp"
+#include "core/fem_mechanical_mesh.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#if FULLMAG_HAS_MFEM_STACK
+#include <mfem.hpp>
+#endif
+
+namespace fullmag::fem {
+
+struct MechanicalFieldSnapshotBuffers {
+    uint32_t n_parent_nodes = 0u;
+    std::vector<double> u_xyz;         // 3 * n_parent_nodes (AoS [ux, uy, uz])
+    std::vector<double> u_dot_xyz;     // 3 * n_parent_nodes
+    std::vector<double> eps_ten_6;     // 6 * n_parent_nodes (tensor shear: xx,yy,zz,yz,xz,xy)
+    std::vector<double> sigma_6;       // 6 * n_parent_nodes (total symmetric stress Pa)
+    std::vector<double> eden_el;       // n_parent_nodes [J/m^3]
+    std::vector<double> eden_mel;      // n_parent_nodes [J/m^3]
+    std::vector<double> eden_kin_el;   // n_parent_nodes [J/m^3]
+    std::vector<double> omega_rot_3;   // 3 * n_parent_nodes ([omega_yz, omega_xz, omega_xy])
+    std::vector<double> sigma_rot_3;   // 3 * n_parent_nodes ([sigma_rot_yz, sigma_rot_xz, sigma_rot_xy])
+
+    double e_el_j = 0.0;
+    double e_kin_el_j = 0.0;
+    double e_mel_j = 0.0;
+};
+
+#if FULLMAG_HAS_MFEM_STACK
+
+/// Return element vector DOFs in node-interleaved local order [ux0, uy0, uz0, ux1, uy1, uz1, ...]
+/// matching Ordering::byVDIM element stiffness/mass/load matrices (note: MFEM's GetElementVDofs
+/// always returns component-blocked [ux0..ux_{nd-1}, uy0..uy_{nd-1}, uz0..uz_{nd-1}]).
+inline void get_element_interleaved_vdofs(
+    const mfem::FiniteElementSpace &fespace,
+    int elem,
+    mfem::Array<int> &vdofs)
+{
+    mfem::Array<int> scalar_dofs;
+    fespace.GetElementDofs(elem, scalar_dofs);
+    const int nd = scalar_dofs.Size();
+    vdofs.SetSize(3 * nd);
+    for (int a = 0; a < nd; ++a) {
+        const int sd = scalar_dofs[a];
+        const bool neg = (sd < 0);
+        const int pos = neg ? (-1 - sd) : sd;
+        for (int c = 0; c < 3; ++c) {
+            const int g = fespace.DofToVDof(pos, c);
+            vdofs[3 * a + c] = neg ? (-1 - g) : g;
+        }
+    }
+}
+
+/// Return boundary-element vector DOFs in node-interleaved local order [ux0, uy0, uz0, ...].
+inline void get_bdr_element_interleaved_vdofs(
+    const mfem::FiniteElementSpace &fespace,
+    int bdr_elem,
+    mfem::Array<int> &vdofs)
+{
+    mfem::Array<int> scalar_dofs;
+    fespace.GetBdrElementDofs(bdr_elem, scalar_dofs);
+    const int nd = scalar_dofs.Size();
+    vdofs.SetSize(3 * nd);
+    for (int a = 0; a < nd; ++a) {
+        const int sd = scalar_dofs[a];
+        const bool neg = (sd < 0);
+        const int pos = neg ? (-1 - sd) : sd;
+        for (int c = 0; c < 3; ++c) {
+            const int g = fespace.DofToVDof(pos, c);
+            vdofs[3 * a + c] = neg ? (-1 - g) : g;
+        }
+    }
+}
+
+class FemElasticOperators {
+public:
+    FemElasticOperators() = default;
+
+    bool initialize(
+        const MechanicalSubMeshSpace &mesh_space,
+        const std::vector<ElasticRegionMaterial> &materials,
+        const MechanicalConstraintSet &constraints,
+        bool use_mitc6_ans_eas,
+        bool use_b_bar_sri,
+        std::string &error);
+
+    /// Assemble consistent M, positive lumped M_L, stiffness K, and damping D.
+    bool assemble_base_matrices(std::string &error);
+
+    /// Assemble Melcher O(omega^2) linearized rotational stiffness K_rot(m_parent_soa).
+    /// m_parent_soa has layout [mx_0..mx_{N-1}, my_0..my_{N-1}, mz_0..mz_{N-1}].
+    bool assemble_rotational_stiffness(
+        const double *m_parent_soa,
+        uint32_t n_parent_nodes,
+        std::string &error);
+
+    /// Assemble magnetoelastic + first-order rotational load vector f_mel (length n_vdofs)
+    /// using split quadrature (IntRules.Get(PRISM, 3) = 12 pts for Prism6).
+    bool assemble_magnetoelastic_rhs(
+        const double *m_parent_soa,
+        uint32_t n_parent_nodes,
+        mfem::Vector &out_f_mel,
+        std::string &error) const;
+
+    /// Exact discrete variational adjoint H_mel [A/m] (SoA layout on parent nodes) and total
+    /// discrete magnetoelastic energy E_mel_h(m, u) [J] on the exact same quadrature rule.
+    /// parent_node_volumes: lumped magnetic nodal volume V_a [m^3] for parent nodes.
+    /// out_h_mel_soa: accumulated or overwritten (overwritten here) [Hx.., Hy.., Hz..].
+    bool project_adjoint_h_mel(
+        const double *m_parent_soa,
+        uint32_t n_parent_nodes,
+        const std::vector<double> &parent_node_volumes,
+        const mfem::Vector &u_mech,
+        double *out_h_mel_soa,
+        double &out_e_mel_j,
+        std::string &error) const;
+
+    /// Compute elastic energy E_el = 0.5 * U^T K U and kinetic energy E_kin = 0.5 * V^T M V.
+    double compute_elastic_energy(const mfem::Vector &u_mech) const;
+    double compute_kinetic_energy(const mfem::Vector &v_mech, bool use_lumped_mass = false) const;
+
+    /// Reconstruct all nodal mechanical fields mapped onto parent nodes (air nodes = 0).
+    bool reconstruct_mechanical_fields(
+        const double *m_parent_soa,
+        uint32_t n_parent_nodes,
+        const mfem::Vector &u_mech,
+        const mfem::Vector &v_mech,
+        bool use_lumped_mass,
+        MechanicalFieldSnapshotBuffers &out_fields,
+        std::string &error) const;
+
+    /// Production MITC6/ANS + EAS-1 element stiffness computation for a single Prism6 element
+    /// (also directly callable by verification probes for exact rank=12 and torsion=1/36 checks).
+    static bool compute_prism6_mitc6_eas1_element_stiffness(
+        mfem::ElementTransformation &tr,
+        const mfem::FiniteElement &fe,
+        const Mat6 &c_lab,
+        mfem::DenseMatrix &out_ke);
+
+    /// Compute the exact 12-pt split quadrature order for a given element geometry and polynomial degrees.
+    static int magnetoelastic_quadrature_order(
+        mfem::Geometry::Type geom,
+        int p_m,
+        int p_u,
+        bool has_fourth_order_ani);
+
+    const mfem::FiniteElementSpace &u_fespace() const { return *u_fespace_; }
+    mfem::FiniteElementSpace &u_fespace() { return *u_fespace_; }
+    const mfem::H1_FECollection &fec() const { return *fec_; }
+    const mfem::SparseMatrix &mass_matrix() const { return *mass_mat_; }
+    const mfem::Vector &lumped_mass() const { return lumped_mass_; }
+    const mfem::Vector &lumped_damping() const { return lumped_damping_; }
+    const mfem::SparseMatrix &stiffness_matrix() const { return *stiff_mat_; }
+    const mfem::SparseMatrix &damping_matrix() const { return *damp_mat_; }
+    const mfem::SparseMatrix *k_rot_matrix() const { return has_any_rotation_ ? k_rot_mat_.get() : nullptr; }
+    bool has_any_rotation() const noexcept { return has_any_rotation_; }
+    int n_vdofs() const { return u_fespace_ ? u_fespace_->GetVSize() : 0; }
+    int n_scalar_dofs() const { return u_fespace_ ? u_fespace_->GetNDofs() : 0; }
+    const MechanicalSubMeshSpace *mesh_space() const noexcept { return mesh_space_; }
+    const ElasticRegionMaterial *material_for_element(int elem_idx) const;
+    const std::unordered_map<uint32_t, ElasticRegionMaterial> &materials_by_marker() const {
+        return materials_by_marker_;
+    }
+
+private:
+    bool element_uses_mitc6_eas1(mfem::Geometry::Type geom) const noexcept;
+    bool element_uses_b_bar(mfem::Geometry::Type geom, const ElasticRegionMaterial &mat) const noexcept;
+    double evaluate_sponge_abl_eta(int elem_idx, const Vec3 &x_phys, const ElasticRegionMaterial &mat) const noexcept;
+
+    const MechanicalSubMeshSpace *mesh_space_ = nullptr;
+    std::unordered_map<uint32_t, ElasticRegionMaterial> materials_by_marker_;
+    MechanicalConstraintSet constraints_;
+    bool use_mitc6_ans_eas_ = false;
+    bool use_b_bar_sri_ = false;
+    bool has_any_rotation_ = false;
+
+    std::unique_ptr<mfem::H1_FECollection> fec_;
+    std::unique_ptr<mfem::FiniteElementSpace> u_fespace_;
+    // Linear H1 space on SubMesh for exact m_h interpolation on parent vertices (p_m = 1).
+    std::unique_ptr<mfem::H1_FECollection> m_linear_fec_;
+
+    std::unique_ptr<mfem::SparseMatrix> mass_mat_;
+    std::unique_ptr<mfem::SparseMatrix> stiff_mat_;
+    std::unique_ptr<mfem::SparseMatrix> damp_mat_;
+    std::unique_ptr<mfem::SparseMatrix> k_rot_mat_;
+    mfem::Vector lumped_mass_;
+    mfem::Vector lumped_damping_;
+};
+
+#endif // FULLMAG_HAS_MFEM_STACK
+
+} // namespace fullmag::fem

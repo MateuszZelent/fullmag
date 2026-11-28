@@ -1088,8 +1088,8 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
     let mut capabilities = match engine {
         FemEngine::CpuNative => BackendCapabilities {
             supports_frequency_response: DEFERRED_STUDY_CAPABILITY,
-            supports_coupled_magnetoelastic_quasistatic: DEFERRED_STUDY_CAPABILITY,
-            supports_coupled_magnetoelastic_elastodynamic: DEFERRED_STUDY_CAPABILITY,
+            supports_coupled_magnetoelastic_quasistatic: true,
+            supports_coupled_magnetoelastic_elastodynamic: true,
             supports_frequency_domain_elastodynamics: DEFERRED_STUDY_CAPABILITY,
             supports_coupled_eigenmodes: DEFERRED_STUDY_CAPABILITY,
             engine_id: RuntimeEngineId::FemCpuNative,
@@ -1143,11 +1143,20 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 QuantityId::HAni,
                 QuantityId::HDmi,
                 QuantityId::HMel,
+                QuantityId::U,
+                QuantityId::UDot,
+                QuantityId::Eps,
+                QuantityId::Sigma,
                 QuantityId::EdenEx,
                 QuantityId::EdenDemag,
                 QuantityId::EdenExt,
                 QuantityId::EdenAni,
                 QuantityId::EdenDmi,
+                QuantityId::EdenEl,
+                QuantityId::EdenMel,
+                QuantityId::EdenKinEl,
+                QuantityId::OmegaRot,
+                QuantityId::SigmaRot,
                 QuantityId::EdenTotal,
             ]),
             scalar_outputs: vec![
@@ -1155,6 +1164,9 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 "E_demag".to_string(),
                 "E_ext".to_string(),
                 "E_rotated_dmi".to_string(),
+                "E_mel".to_string(),
+                "E_el".to_string(),
+                "E_kin_el".to_string(),
                 "E_total".to_string(),
             ],
             resolved_quantity_registry: None,
@@ -1284,6 +1296,8 @@ pub(crate) fn capabilities_for_fem_frequency_response_validation_engine(
 /// frequency-response capability profiles must not inherit it from the
 /// time-domain compatibility profile until those operators are implemented.
 fn without_rotated_dmi_for_modal_fem(mut capabilities: BackendCapabilities) -> BackendCapabilities {
+    capabilities.supports_coupled_magnetoelastic_quasistatic = DEFERRED_STUDY_CAPABILITY;
+    capabilities.supports_coupled_magnetoelastic_elastodynamic = DEFERRED_STUDY_CAPABILITY;
     capabilities
         .supported_terms
         .retain(|term| term != "rotated_interfacial_dmi");
@@ -1732,19 +1746,21 @@ mod tests {
                 "{} must not advertise driven frequency response execution",
                 capability.engine_id.as_str()
             );
-            let expect_fdm_two_way = matches!(
+            let expect_two_way = matches!(
                 capability.engine_id,
-                RuntimeEngineId::FdmCpuReference | RuntimeEngineId::FdmCuda
+                RuntimeEngineId::FdmCpuReference
+                    | RuntimeEngineId::FdmCuda
+                    | RuntimeEngineId::FemCpuNative
             );
             assert_eq!(
                 capability.supports_coupled_magnetoelastic_quasistatic,
-                expect_fdm_two_way,
+                expect_two_way,
                 "{} unexpected quasistatic two-way magnetoelasticity flag",
                 capability.engine_id.as_str()
             );
             assert_eq!(
                 capability.supports_coupled_magnetoelastic_elastodynamic,
-                expect_fdm_two_way,
+                expect_two_way,
                 "{} unexpected elastodynamic magnetoelasticity flag",
                 capability.engine_id.as_str()
             );

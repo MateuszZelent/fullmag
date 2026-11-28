@@ -16,6 +16,7 @@
 #include "cpu/mfem/interactions/demag.hpp"
 #include "cpu/mfem/interactions/dmi.hpp"
 #include "cpu/mfem/interactions/magnetoelastic.hpp"
+#include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/interactions/transport_stage.hpp"
 #include "cpu/mfem/runtime/availability.hpp"
 #include "cpu/mfem/runtime/backend_lifecycle.hpp"
@@ -7811,10 +7812,18 @@ int fullmag_fem_backend_configure_mechanics_v1(
             handle, desc, "fullmag_fem_backend_configure_mechanics_v1")) {
         return FULLMAG_FEM_ERR_INVALID;
     }
-    fullmag_fem_set_handle_error(
-        handle,
-        "fullmag_fem_backend_configure_mechanics_v1: native FEM mechanics solver is not yet attached");
-    return FULLMAG_FEM_ERR_UNAVAILABLE;
+    std::string error;
+    if (!fullmag::fem::configure_cpu_mechanics_from_abi(handle->context, *desc, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        if (error.find("pending_task11") != std::string::npos ||
+            error.find("pending_task12") != std::string::npos ||
+            error.find("MFEM stack") != std::string::npos) {
+            return FULLMAG_FEM_ERR_UNAVAILABLE;
+        }
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    handle->last_error.clear();
+    return FULLMAG_FEM_OK;
 }
 
 int fullmag_fem_backend_get_gpu_mechanics_amg_coarse_relax_type_v1(
@@ -7861,6 +7870,11 @@ int fullmag_fem_backend_get_mechanics_solver_stats_v1(
     *out_max_pcg_iters = 0;
     *out_dt_refactor_count = 0;
     *out_max_rel_residual = 0.0;
+    if (handle->context.cpu_mechanics != nullptr && handle->context.cpu_mechanics->active) {
+        *out_max_rel_residual = handle->context.cpu_mechanics->elastic_residual_norm;
+        handle->last_error.clear();
+        return FULLMAG_FEM_OK;
+    }
     fullmag_fem_set_handle_error(
         handle,
         "fullmag_fem_backend_get_mechanics_solver_stats_v1: native FEM mechanics solver is not yet attached");
@@ -7913,6 +7927,106 @@ int fullmag_fem_solve_coupled_magnon_polaron_v1(
         desc->backend_handle,
         "fullmag_fem_solve_coupled_magnon_polaron_v1: coupled FEM magnon-polaron solver is not yet attached");
     return FULLMAG_FEM_ERR_UNAVAILABLE;
+}
+
+int fullmag_fem_backend_get_mechanics_energies_v1(
+    fullmag_fem_backend *handle,
+    fullmag_fem_mechanics_energies_v1 *out_energies
+) {
+    if (handle == nullptr || out_energies == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_mechanics_energies_v1 received null pointer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_energies = {};
+    out_energies->abi_version = FULLMAG_FEM_MECHANICS_ENERGIES_V1_ABI_VERSION;
+    out_energies->struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_energies_v1));
+    if (handle->context.cpu_mechanics != nullptr && handle->context.cpu_mechanics->active) {
+        const auto &rt = *handle->context.cpu_mechanics;
+        out_energies->active = 1u;
+        out_energies->mode = rt.mode;
+#if FULLMAG_HAS_MFEM_STACK
+        out_energies->mech_vertex_count = rt.mesh_space.n_mech_vertices;
+#endif
+        out_energies->e_el_j = rt.e_el_j;
+        out_energies->e_kin_el_j = rt.e_kin_el_j;
+        out_energies->e_mel_j = rt.e_mel_j;
+        out_energies->elastic_residual_norm = rt.elastic_residual_norm;
+    }
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_copy_mechanics_field_f64_v1(
+    fullmag_fem_backend *handle,
+    uint32_t field_kind,
+    double *out_buf,
+    uint64_t out_len
+) {
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_copy_mechanics_field_f64_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    if (!fullmag::fem::copy_cpu_mechanics_field_f64(
+            handle->context, field_kind, out_buf, out_len, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_copy_mech_vertex_to_parent_v1(
+    fullmag_fem_backend *handle,
+    uint32_t *out_indices,
+    uint64_t out_len,
+    uint64_t *out_count
+) {
+    if (handle == nullptr || out_count == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_copy_mech_vertex_to_parent_v1 received null pointer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    uint64_t count = 0u;
+    std::string error;
+    if (!fullmag::fem::copy_cpu_mechanics_vertex_to_parent(
+            handle->context, out_indices, out_len, count, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_count = count;
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_cpu_mechanics_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_json_capacity
+) {
+    if (case_name == nullptr || out_json == nullptr || out_json_capacity == 0u) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_cpu_mechanics_probe_v1 received null or empty buffer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    out_json[0] = '\0';
+    std::string json;
+    std::string error;
+    if (!fullmag::fem::run_fem_cpu_mechanics_probe_json(case_name, json, error)) {
+        const size_t copy_len = std::min<size_t>(
+            error.size(), static_cast<size_t>(out_json_capacity - 1u));
+        std::copy_n(error.data(), copy_len, out_json);
+        out_json[copy_len] = '\0';
+        fullmag_fem_set_global_error(error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (json.size() + 1u > static_cast<size_t>(out_json_capacity)) {
+        const std::string msg = "fullmag_fem_cpu_mechanics_probe_v1 output JSON exceeded buffer capacity";
+        fullmag_fem_set_global_error(msg);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::copy(json.begin(), json.end(), out_json);
+    out_json[json.size()] = '\0';
+    return FULLMAG_FEM_OK;
 }
 
 } // extern "C"

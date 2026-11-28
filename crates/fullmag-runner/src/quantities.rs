@@ -341,7 +341,7 @@ fn fem_plan_enables_quantity(plan: &FemPlanIR, id: QuantityId) -> bool {
         QuantityId::HDmi => plan.interfacial_dmi.is_some() || has_values(&plan.dind_field),
         QuantityId::HDmiRotated => plan.rotated_interfacial_dmi.is_some(),
         QuantityId::HDmiBulk => plan.bulk_dmi.is_some() || has_values(&plan.dbulk_field),
-        QuantityId::HMel => plan.magnetoelastic.is_some(),
+        QuantityId::HMel => plan.magnetoelastic.is_some() || plan.mechanics.is_some(),
         QuantityId::HOe => {
             plan.has_oersted_cylinder
                 || plan.oersted_field_xyz.is_some()
