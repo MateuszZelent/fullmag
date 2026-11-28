@@ -63,6 +63,13 @@ struct Operator {
     // or release them.
     uint64_t resident_external_bytes = 0;
     uint64_t resolved_device_budget_bytes = 0;
+    // When false, prepare() skips per-call CUDA event timing syncs on fixed-geometry
+    // refreshes whose setup_milliseconds are not consumed by the caller.
+    bool measure_setup_time = true;
+    // When true, solve() permits reusing fixed-geometry coarse AMG diagonals
+    // whose operator_digest predates the current stage while apply_fine and
+    // fine block-Jacobi still evaluate the exact current operator A(m).
+    bool allow_stale_hierarchy = false;
 };
 
 struct Level {
@@ -105,6 +112,8 @@ struct Workspace {
     uint64_t coarse_vector_values = 0;
     uint64_t reduction_blocks = 0;
     uint64_t owned_bytes = 0;
+    cudaEvent_t timing_begin = nullptr;
+    cudaEvent_t timing_end = nullptr;
 };
 
 struct ByteLedger {
@@ -159,6 +168,20 @@ struct PreconditionerAuditMetrics {
     double down_phase_residuals[kMaximumLevels]{};
     double up_phase_residuals[kMaximumLevels]{};
 };
+
+// The probe uses the same reduction launch as GMRES. Zero means that
+// the probe cannot reproduce that launch on the current device.
+uint32_t initial_residual_blocks() noexcept;
+
+// result_and_scratch holds blocks + 2 doubles. The first receives the
+// relative residual. A non-finite result defers to the ordinary solve.
+cudaError_t enqueue_initial_residual(const Operator &input, cudaStream_t stream,
+                                     uint32_t blocks,
+                                     double *result_and_scratch) noexcept;
+
+// A fixed geometry permits numeric AMG refresh without reallocating scratch.
+bool can_reuse_workspace(const Operator &input, const HierarchyCache &hierarchy,
+                         const Workspace &workspace) noexcept;
 
 uint32_t prepare(const Operator &input, cudaStream_t stream,
                  HierarchyCache *hierarchy, Workspace *workspace,

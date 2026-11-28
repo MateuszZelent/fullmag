@@ -1891,6 +1891,24 @@ impl NativeFdmBackend {
         } else {
             Some(plan.region_mask.clone())
         };
+        let active_z_slab = if plan.enable_demag {
+            detect_active_demag_z_slab(
+                plan.grid.cells,
+                plan.active_mask.as_deref(),
+                plan.material.ms_field.as_deref(),
+                plan.material.saturation_magnetisation,
+                plan.periodicity.as_ref().is_some_and(|p| p.is_periodic(0)),
+                plan.periodicity.as_ref().is_some_and(|p| p.is_periodic(1)),
+                plan.periodicity.as_ref().is_some_and(|p| p.is_periodic(2)),
+                plan.boundary_correction.as_deref(),
+                plan.boundary_geometry
+                    .as_ref()
+                    .is_some_and(|bg| !bg.demag_corr_target_idx.is_empty()),
+            )
+        } else {
+            None
+        };
+        let demag_nz = active_z_slab.map_or(plan.grid.cells[2] as usize, |(_, span)| span as usize);
         let demag_kernel_spectra = if plan.enable_demag {
             if let Some(images) = centered_periodic_xy_images {
                 let kernel = fullmag_fdm_demag::try_compute_periodic_xy_kernel(
@@ -1933,7 +1951,7 @@ impl NativeFdmBackend {
                         .unwrap_or([false, false, false]),
                     image_counts,
                 ))
-            } else if plan.grid.cells[2] == 1 {
+            } else if demag_nz == 1 {
                 Some(fullmag_engine::compute_newell_kernel_spectra_thin_film_2d(
                     plan.grid.cells[0] as usize,
                     plan.grid.cells[1] as usize,
@@ -1945,7 +1963,7 @@ impl NativeFdmBackend {
                 Some(fullmag_engine::compute_newell_kernel_spectra(
                     plan.grid.cells[0] as usize,
                     plan.grid.cells[1] as usize,
-                    plan.grid.cells[2] as usize,
+                    demag_nz,
                     plan.cell_size[0],
                     plan.cell_size[1],
                     plan.cell_size[2],
@@ -3954,7 +3972,22 @@ impl NativeFdmBackend {
         })
     }
 
+    pub fn average_magnetization(&self) -> Result<[f64; 3], RunError> {
+        let mut avg = [0.0f64; 3];
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_average_magnetization_f64(
+                self.handle as *mut _,
+                avg.as_mut_ptr(),
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("average_magnetization failed"));
+        }
+        Ok(avg)
+    }
+
     pub fn snapshot_step_stats(&mut self, grid: [u32; 3]) -> Result<StepStats, RunError> {
+        let _ = grid;
         let mut stats = ffi::fullmag_fdm_step_stats {
             step: 0,
             time_seconds: 0.0,
@@ -3988,8 +4021,7 @@ impl NativeFdmBackend {
             return Err(self.last_error_or("snapshot_step_stats failed"));
         }
 
-        let cell_count = (grid[0] as usize) * (grid[1] as usize) * (grid[2] as usize);
-        let magnetization = self.copy_m(cell_count)?;
+        let [mx, my, mz] = self.average_magnetization()?;
         let native_metrics =
             validate_native_step_metrics(stats.max_torque_Apm, stats.max_rhs_amplitude)?;
         let (e_dmi, e_rotated_dmi) = self.split_dmi_energy(stats.dmi_energy_joules);
@@ -4004,6 +4036,9 @@ impl NativeFdmBackend {
             e_dmi,
             e_rotated_dmi,
             e_total: stats.total_energy_joules,
+            mx,
+            my,
+            mz,
             max_dm_dt: native_metrics.max_rhs_norm_per_s,
             max_rhs_norm_per_s: native_metrics.max_rhs_norm_per_s,
             max_h_eff: stats.max_effective_field_amplitude,
@@ -4017,12 +4052,6 @@ impl NativeFdmBackend {
             hot_loop_control_scalar_host_sync_count: stats.hot_loop_control_scalar_host_sync_count,
             ..StepStats::default()
         };
-        crate::scalar_metrics::apply_average_m_to_step_stats_with_active_mask(
-            &mut step_stats,
-            &magnetization,
-            self.active_mask.as_deref(),
-            self.ms_field.as_deref(),
-        );
         step_stats.per_object_scalars = single_object_scalars("free", &step_stats);
         Ok(step_stats)
     }
@@ -8115,4 +8144,157 @@ mod centered_pairwise_stage_telemetry_tests {
         assert!(validate_multilayer_stage_telemetry_impl(2, 1, 4, 3, 4, true).is_err());
         assert!(validate_multilayer_stage_telemetry(2, 1, 4, 4, 4).is_err());
     }
+
+    #[test]
+    fn detects_contiguous_active_magnetic_z_slab() {
+        let cells = [4u32, 4, 7];
+        let plane = 16usize;
+        let mut active = vec![false; plane * 7];
+        for idx in (5 * plane)..(7 * plane) {
+            active[idx] = true;
+        }
+        assert_eq!(
+            detect_active_demag_z_slab(
+                cells,
+                Some(&active),
+                None,
+                8.0e5,
+                false,
+                false,
+                false,
+                None,
+                false,
+            ),
+            Some((5, 2))
+        );
+        // Periodic or boundary-corrected plans fall back to full-grid demag.
+        assert_eq!(
+            detect_active_demag_z_slab(
+                cells,
+                Some(&active),
+                None,
+                8.0e5,
+                false,
+                false,
+                true,
+                None,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            detect_active_demag_z_slab(
+                cells,
+                Some(&active),
+                None,
+                8.0e5,
+                false,
+                false,
+                false,
+                Some("volume"),
+                false,
+            ),
+            None
+        );
+        // Single active magnetic layer resolves nz_span = 1 (2D thin-film path).
+        let mut one_plane = vec![false; plane * 7];
+        for idx in (3 * plane)..(4 * plane) {
+            one_plane[idx] = true;
+        }
+        assert_eq!(
+            detect_active_demag_z_slab(
+                cells,
+                Some(&one_plane),
+                None,
+                8.0e5,
+                false,
+                false,
+                false,
+                None,
+                false,
+            ),
+            Some((3, 1))
+        );
+        // Ms=0 planes are also excluded even when active_mask is all true.
+        let mut ms_field = vec![0.0f64; plane * 7];
+        for idx in (5 * plane)..(7 * plane) {
+            ms_field[idx] = 1.0e6;
+        }
+        assert_eq!(
+            detect_active_demag_z_slab(
+                cells,
+                None,
+                Some(&ms_field),
+                8.0e5,
+                false,
+                false,
+                false,
+                None,
+                false,
+            ),
+            Some((5, 2))
+        );
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn detect_active_demag_z_slab(
+    cells: [u32; 3],
+    active_mask: Option<&[bool]>,
+    ms_field: Option<&[f64]>,
+    ms_scalar: f64,
+    periodic_x: bool,
+    periodic_y: bool,
+    periodic_z: bool,
+    boundary_correction: Option<&str>,
+    has_demag_boundary_corr: bool,
+) -> Option<(u32, u32)> {
+    let [nx, ny, nz] = cells;
+    if nz <= 1
+        || periodic_x
+        || periodic_y
+        || periodic_z
+        || matches!(boundary_correction, Some("volume" | "full"))
+        || has_demag_boundary_corr
+        || (active_mask.is_none() && ms_field.is_none())
+    {
+        return None;
+    }
+    let plane_cells = (nx as usize).checked_mul(ny as usize)?;
+    let total_cells = plane_cells.checked_mul(nz as usize)?;
+    if active_mask.is_some_and(|mask| mask.len() != total_cells)
+        || ms_field.is_some_and(|field| field.len() != total_cells)
+    {
+        return None;
+    }
+    let mut z_min = nz;
+    let mut z_max = 0u32;
+    let mut found = false;
+    for z in 0..nz {
+        let base = (z as usize) * plane_cells;
+        let mut plane_active = false;
+        for offset in 0..plane_cells {
+            let idx = base + offset;
+            if active_mask.is_some_and(|mask| !mask[idx]) {
+                continue;
+            }
+            let ms = ms_field.map_or(ms_scalar, |field| field[idx]);
+            if ms.is_finite() && ms > 0.0 {
+                plane_active = true;
+                break;
+            }
+        }
+        if plane_active {
+            if !found {
+                z_min = z;
+            }
+            z_max = z;
+            found = true;
+        }
+    }
+    if !found {
+        return None;
+    }
+    let nz_span = z_max - z_min + 1;
+    (nz_span < nz).then_some((z_min, nz_span))
 }

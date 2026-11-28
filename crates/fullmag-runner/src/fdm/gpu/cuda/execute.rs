@@ -391,6 +391,20 @@ fn ensure_single_object_scalars(stats: &mut StepStats, object_id: &str) {
 }
 
 #[cfg(feature = "cuda")]
+fn plan_has_regional_drive_energy(plan: &FdmPlanIR) -> bool {
+    plan.regional_field_drive_bases
+        .iter()
+        .any(|resolved| resolved.drive.enabled)
+        || plan.solved_antenna_drive_bases.iter().any(|resolved| {
+            resolved.drive.activation.is_active_for(
+                plan.time_stage.study_kind,
+                plan.time_stage.active_stage_id.as_deref(),
+            )
+        })
+        || !plan.mask_field_term_bases.is_empty()
+}
+
+#[cfg(feature = "cuda")]
 pub(crate) fn apply_regional_drive_energy(
     plan: &FdmPlanIR,
     stats: &mut StepStats,
@@ -757,14 +771,20 @@ struct ResolvedObservationPolicy {
 
 #[cfg(feature = "cuda")]
 fn scalar_stats_quantity_mask(name: &str) -> u64 {
-    match name {
-        "E_ex" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_EX,
-        "E_demag" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_DEMAG,
-        "E_ext" | "E_drive" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_EXT,
-        "E_total" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_TOTAL,
+    match name.to_ascii_lowercase().as_str() {
+        "e_ex" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_EX,
+        "e_demag" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_DEMAG,
+        "e_ext" | "e_drive" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_EXT,
+        "e_ani" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_ANI,
+        "e_dmi" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_DMI,
+        "e_total" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_TOTAL,
         "max_dm_dt" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_MAX_RHS,
         "max_h_eff" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_MAX_H_EFF,
-        "time" | "step" | "solver_dt" | "mx" | "my" | "mz" => 0,
+        "max_h_demag" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_MAX_H_DEMAG,
+        "max_torque" | "max_torque_t" | "max_torque_apm" => {
+            fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_MAX_TORQUE
+        }
+        "t" | "time" | "step" | "solver_dt" | "mx" | "my" | "mz" => 0,
         _ => 0,
     }
 }
@@ -810,7 +830,7 @@ fn resolve_observation_policy(
     }
 
     let default_final_scalar = requested_quantity_ids.is_empty();
-    if default_final_scalar || live {
+    if default_final_scalar {
         mask |= fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_ALL;
     }
     if plan.relaxation.is_some() {
@@ -1114,7 +1134,9 @@ pub(crate) fn execute_cuda_fdm(
     let mut cancelled = false;
     let mut numerical_stagnation = false;
     let mut direct_minimizer_torque_confirmed = false;
-    let mut current_stats = if observation_policy.native.mode == NativeStatsMode::Control {
+    let mut current_stats = if observation_policy.native.mode == NativeStatsMode::Control
+        || !scalar_schedules.is_empty()
+    {
         backend.snapshot_step_stats_with_policy(plan.grid.cells, NativeStatsPolicy::full(1))?
     } else {
         backend.snapshot_step_stats(plan.grid.cells)?
@@ -1352,6 +1374,7 @@ pub(crate) fn execute_cuda_fdm(
             if let Some(next_dt) = stats.dt_suggested {
                 dt = next_dt;
             }
+            let has_regional_drive_energy = plan_has_regional_drive_energy(plan);
             let due_scalar_row = scalar_row_due(&scalar_schedules, stats.time);
             let native_relaxation_full = plan.relaxation.is_some()
                 && observation_policy.native.mode == NativeStatsMode::Full;
@@ -1359,11 +1382,13 @@ pub(crate) fn execute_cuda_fdm(
                 && observation_policy.native.mode == NativeStatsMode::Control;
             let native_stats_observed =
                 due_scalar_row && !native_relaxation_full && !native_relaxation_control;
-            if native_relaxation_control && due_scalar_row {
+            if (native_relaxation_control || native_stats_observed) && due_scalar_row {
+                // A scheduled scalars.csv / tableautosave row always records all
+                // scalar columns (E_ex, E_demag, E_ext, E_ani, E_total,
+                // max_torque_T, <m>), even when the schedule trigger output is
+                // only "mx". Request a full snapshot on those sparse rows.
                 stats = backend
                     .snapshot_step_stats_with_policy(plan.grid.cells, NativeStatsPolicy::full(1))?;
-            } else if native_stats_observed {
-                stats = backend.snapshot_step_stats(plan.grid.cells)?;
             }
             // Requested/None native policies never fill energies or torque in
             // the step itself; such a step returns them as zeros. A live
@@ -1378,7 +1403,20 @@ pub(crate) fn execute_cuda_fdm(
                 && last_live_stats_snapshot
                     .is_none_or(|last| last.elapsed() >= LIVE_STATS_SNAPSHOT_INTERVAL);
             if live_stats_due {
-                stats = backend.snapshot_step_stats(plan.grid.cells)?;
+                let observed = backend
+                    .snapshot_step_stats_with_policy(plan.grid.cells, NativeStatsPolicy::full(1))?;
+                stats = StepStats {
+                    dt_suggested: stats.dt_suggested,
+                    error_estimate: stats.error_estimate,
+                    rejected_attempts: stats.rejected_attempts,
+                    wall_time_ns: stats.wall_time_ns,
+                    hot_loop_d2h_bytes: stats.hot_loop_d2h_bytes,
+                    hot_loop_host_sync_count: stats.hot_loop_host_sync_count,
+                    hot_loop_control_scalar_d2h_bytes: stats.hot_loop_control_scalar_d2h_bytes,
+                    hot_loop_control_scalar_host_sync_count: stats
+                        .hot_loop_control_scalar_host_sync_count,
+                    ..observed
+                };
                 last_live_stats_snapshot = Some(Instant::now());
             }
             let step_stats_observed = !native_step_unobserved || live_stats_due;
@@ -1410,24 +1448,34 @@ pub(crate) fn execute_cuda_fdm(
             }
             let mut magnetization_cache: Option<Vec<[f64; 3]>> = None;
             if due_scalar_row {
-                if magnetization_cache.is_none() {
-                    magnetization_cache = Some(backend.copy_m(cell_count)?);
+                if has_regional_drive_energy {
+                    if magnetization_cache.is_none() {
+                        magnetization_cache = Some(backend.copy_m(cell_count)?);
+                    }
+                    apply_average_m_to_step_stats_with_active_mask(
+                        &mut sampled_stats,
+                        magnetization_cache
+                            .as_deref()
+                            .expect("magnetization cache initialized"),
+                        plan.active_mask.as_deref(),
+                        plan.material.ms_field.as_deref(),
+                    );
+                    apply_regional_drive_energy(
+                        plan,
+                        &mut sampled_stats,
+                        magnetization_cache
+                            .as_deref()
+                            .expect("magnetization cache initialized"),
+                    );
+                } else {
+                    if !native_stats_observed && !live_stats_due && !native_relaxation_control {
+                        let [mx, my, mz] = backend.average_magnetization()?;
+                        sampled_stats.mx = mx;
+                        sampled_stats.my = my;
+                        sampled_stats.mz = mz;
+                    }
+                    split_native_regional_drive_energy(&mut sampled_stats, 0.0);
                 }
-                apply_average_m_to_step_stats_with_active_mask(
-                    &mut sampled_stats,
-                    magnetization_cache
-                        .as_deref()
-                        .expect("magnetization cache initialized"),
-                    plan.active_mask.as_deref(),
-                    plan.material.ms_field.as_deref(),
-                );
-                apply_regional_drive_energy(
-                    plan,
-                    &mut sampled_stats,
-                    magnetization_cache
-                        .as_deref()
-                        .expect("magnetization cache initialized"),
-                );
             }
             if let Some(live) = live.as_mut() {
                 let heavy_payload_due = live.field_cadence.heavy_payload_due(stats.step);
@@ -1466,29 +1514,36 @@ pub(crate) fn execute_cuda_fdm(
                     && !native_stats_observed
                     && !native_relaxation_control
                 {
-                    stats = backend.snapshot_step_stats(plan.grid.cells)?;
+                    stats = backend.snapshot_step_stats_with_policy(
+                        plan.grid.cells,
+                        NativeStatsPolicy::full(1),
+                    )?;
                     ensure_single_object_scalars(&mut stats, "free");
                     sampled_stats = stats.clone();
                     latest_stats = Some(stats.clone());
                     current_stats = stats.clone();
-                    if magnetization_cache.is_none() {
-                        magnetization_cache = Some(backend.copy_m(cell_count)?);
+                    if has_regional_drive_energy {
+                        if magnetization_cache.is_none() {
+                            magnetization_cache = Some(backend.copy_m(cell_count)?);
+                        }
+                        apply_average_m_to_step_stats_with_active_mask(
+                            &mut sampled_stats,
+                            magnetization_cache
+                                .as_deref()
+                                .expect("magnetization cache initialized"),
+                            plan.active_mask.as_deref(),
+                            plan.material.ms_field.as_deref(),
+                        );
+                        apply_regional_drive_energy(
+                            plan,
+                            &mut sampled_stats,
+                            magnetization_cache
+                                .as_deref()
+                                .expect("magnetization cache initialized"),
+                        );
+                    } else {
+                        split_native_regional_drive_energy(&mut sampled_stats, 0.0);
                     }
-                    apply_average_m_to_step_stats_with_active_mask(
-                        &mut sampled_stats,
-                        magnetization_cache
-                            .as_deref()
-                            .expect("magnetization cache initialized"),
-                        plan.active_mask.as_deref(),
-                        plan.material.ms_field.as_deref(),
-                    );
-                    apply_regional_drive_energy(
-                        plan,
-                        &mut sampled_stats,
-                        magnetization_cache
-                            .as_deref()
-                            .expect("magnetization cache initialized"),
-                    );
                 }
                 let magnetization = if heavy_payload_due {
                     if magnetization_cache.is_none() {
@@ -1620,19 +1675,23 @@ pub(crate) fn execute_cuda_fdm(
                     NativeStatsPolicy::full(1),
                 )?;
                 ensure_single_object_scalars(&mut table_stats, "free");
-                if magnetization_cache.is_none() {
-                    magnetization_cache = Some(backend.copy_m(cell_count)?);
+                if has_regional_drive_energy {
+                    if magnetization_cache.is_none() {
+                        magnetization_cache = Some(backend.copy_m(cell_count)?);
+                    }
+                    let magnetization = magnetization_cache
+                        .as_deref()
+                        .expect("table snapshot magnetization cache initialized");
+                    apply_average_m_to_step_stats_with_active_mask(
+                        &mut table_stats,
+                        magnetization,
+                        plan.active_mask.as_deref(),
+                        plan.material.ms_field.as_deref(),
+                    );
+                    apply_regional_drive_energy(plan, &mut table_stats, magnetization);
+                } else {
+                    split_native_regional_drive_energy(&mut table_stats, 0.0);
                 }
-                let magnetization = magnetization_cache
-                    .as_deref()
-                    .expect("table snapshot magnetization cache initialized");
-                apply_average_m_to_step_stats_with_active_mask(
-                    &mut table_stats,
-                    magnetization,
-                    plan.active_mask.as_deref(),
-                    plan.material.ms_field.as_deref(),
-                );
-                apply_regional_drive_energy(plan, &mut table_stats, magnetization);
                 Some(table_stats)
             } else {
                 None
@@ -1674,14 +1733,15 @@ pub(crate) fn execute_cuda_fdm(
     }
 
     let has_accepted_step_table = artifacts.has_accepted_step_table();
+    let needs_terminal_table_stats = has_accepted_step_table || !scalar_schedules.is_empty();
     if latest_stats.is_some()
         && should_refresh_cuda_terminal_stats(
             observation_policy.native.quantity_mask,
-            has_accepted_step_table,
+            needs_terminal_table_stats,
             direct_minimizer_control(plan.relaxation.as_ref()).is_some(),
         )
     {
-        let mut final_stats = if has_accepted_step_table
+        let mut final_stats = if needs_terminal_table_stats
             || observation_policy.native.mode == NativeStatsMode::Control
         {
             backend.snapshot_step_stats_with_policy(plan.grid.cells, NativeStatsPolicy::full(1))?
@@ -2593,6 +2653,113 @@ mod adaptive_batch_tests {
             resolved.native.quantity_mask,
             fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_ALL
         );
+    }
+
+    #[test]
+    fn live_execution_with_explicit_outputs_avoids_unrequested_quantity_all() {
+        let mut plan = FdmPlanIR::default();
+        plan.fixed_timestep = Some(8.0e-14);
+        let outputs = vec![
+            OutputIR::Scalar {
+                name: "mx".to_string(),
+                every_seconds: 1.0e-11,
+            },
+            OutputIR::Scalar {
+                name: "E_total".to_string(),
+                every_seconds: 1.0e-11,
+            },
+        ];
+
+        let resolved = resolve_observation_policy(&plan, &outputs, true);
+
+        assert_eq!(resolved.native.mode, NativeStatsMode::Requested);
+        assert_eq!(
+            resolved.native.quantity_mask,
+            fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_TOTAL
+        );
+
+        let mag_only = vec![OutputIR::Scalar {
+            name: "mz".to_string(),
+            every_seconds: 1.0e-11,
+        }];
+        let resolved_mag_only = resolve_observation_policy(&plan, &mag_only, true);
+        assert_eq!(resolved_mag_only.native.mode, NativeStatsMode::None);
+        assert_eq!(resolved_mag_only.native.quantity_mask, 0);
+    }
+
+    #[test]
+    fn live_cuda_stats_include_energy_and_torque_between_scheduled_rows() {
+        if !super::super::native::is_cuda_available() {
+            eprintln!("skipping live CUDA observation contract: native CUDA unavailable");
+            return;
+        }
+        let plan = FdmPlanIR {
+            grid: GridDimensions { cells: [1, 1, 1] },
+            cell_size: [5.0e-9; 3],
+            region_mask: vec![0],
+            initial_magnetization: vec![[0.8, 0.0, 0.6]],
+            material: FdmMaterialIR {
+                name: "Py".to_string(),
+                saturation_magnetisation: 8.0e5,
+                damping: 0.1,
+                ..Default::default()
+            },
+            gyromagnetic_ratio: 2.211e5,
+            precision: ExecutionPrecision::Double,
+            integrator: Some(IntegratorChoice::Rk4),
+            fixed_timestep: Some(1.0e-15),
+            enable_exchange: false,
+            enable_demag: false,
+            external_field: Some([0.0, 0.0, 8.0e5]),
+            ..FdmPlanIR::default()
+        };
+        for name in ["mz", "E_demag"] {
+            let outputs = [OutputIR::Scalar {
+                name: name.to_string(),
+                every_seconds: 1.0e-12,
+            }];
+            let mut observed = None;
+            let mut on_step = |update: crate::types::StepUpdate| {
+                if update.stats.step == 1 && !update.finished && !update.scalar_row_due {
+                    assert!(update.magnetization.is_none());
+                    observed = Some(update.stats);
+                }
+                crate::types::StepAction::Continue
+            };
+            execute_cuda_fdm(
+                BackendTarget::Fdm,
+                "gpu",
+                ExecutionMode::Strict,
+                &plan,
+                2.0e-15,
+                &outputs,
+                Some(crate::types::LiveStepConsumer {
+                    grid: plan.grid.cells,
+                    field_cadence: crate::LiveFieldCadence::every_n_steps(u64::MAX),
+                    initial_snapshot: false,
+                    display_selection: None,
+                    interrupt_requested: None,
+                    on_step: &mut on_step,
+                }),
+                None,
+                None,
+            )
+            .expect("strict CUDA run with live observations must complete");
+            let stats = observed.expect("the first accepted step must publish a live snapshot");
+            assert!(stats.kind.is_physical_observation());
+            assert!(
+                stats.e_ext < 0.0,
+                "missing Zeeman energy with {name} output"
+            );
+            assert!(
+                stats.e_total < 0.0,
+                "missing total energy with {name} output"
+            );
+            assert!(
+                stats.max_torque_T > 0.0,
+                "missing torque with {name} output"
+            );
+        }
     }
 
     #[test]

@@ -1823,6 +1823,18 @@ result and synchronization record retain the iteration count of the last
 linear solve. The norm rescales finite entries when direct squaring
 underflows or overflows, so a small nonzero drive follows the nonzero-RHS path.
 
+For a reused device iterate, a GPU probe evaluates the same fine operator
+and FP64 norm before preparing AMG. Its result shares the assembly digest
+readback. A finite value within the configured tolerance reports zero
+iterations and leaves the seed intact. This path skips both hierarchy
+preparation and Krylov allocation. If the probe cannot use the same reduction
+launch on the device, or reports an undefined or out-of-tolerance residual,
+the existing GMRES path runs. That path owns the exact zero-RHS reset. A CUDA
+launch, readback or synchronization failure aborts the attempt. Endpoint provenance
+still hashes the current operator. The hierarchy counters advance only when
+the solve prepares or uses the cache. The probe requires one scalar result
+and bounded reduction scratch in the device memory budget.
+
 Retry discards the provisional iterate and reads the same committed seed.
 The compact endpoint and the fields reconstructed for observation or exact
 checkpoint restore hold the same FP64 spin potential. The verified continuation
@@ -1830,7 +1842,26 @@ uses the same solver controls. Exact import records its H2D transfer as setup
 before binding a new LLG context. The same operator
 and boundary conditions apply. Within a descriptor, CUDA can retain AMG
 coarsening and face weights across magnetization updates. It recomputes the
-coarse diagonals from the current reaction blocks. The usual small coarsest
+coarse diagonals from the current reaction blocks, and across transactional
+LLG stages with a resident workspace can also reuse fixed-geometry coarse
+AMG diagonals while `apply_fine` and the fine smoother evaluate the exact
+current operator $A(\mathbf{m})$; exceeding eight GMRES iterations or any
+nonconvergence triggers an immediate coarse diagonal refresh. For thin-film
+stacks ($2 \le N_z \le 16$), the fine smoother applies an on-the-fly
+zero-extra-VRAM Z-column $3\times 3$ block-Thomas sweep
+(`backends/fdm/gpu/cuda/transport/spin/sparse_solver.cu::zline_block_thomas`)
+covering vertical diffusion, local reaction blocks, and $z\leftrightarrow z\pm 1$
+mixing-conductance interface blocks. When the static descriptor and accepted
+charge snapshot are unchanged, `update_dynamic_sparse_cells_kernel` refreshes
+only magnetization-dependent local blocks (and dynamic RHS terms when
+polarization or $G_\uparrow \ne G_\downarrow$ depends on $\mathbf{m}$) while
+still validating finite $\mathbf{m}$ and hashing the full stage digest. For
+explicit RK integrators bound to GPU transport, the committed endpoint's
+converged torque is double-buffered (`llg_accepted_torque`) and reused on the
+next step's stage 1 only when the committed state revision, binding tuple,
+and charge snapshot digest match (`torque_fsal_key_matches`), while compact
+retained endpoints are double-buffered (`spin_endpoint_spare`) to avoid
+per-step allocations. The usual small coarsest
 level evaluates its Chebyshev recurrence in one thread block with the same
 coefficients and number of sweeps. The Python/IR, ABI and retained endpoint
 format remain unchanged.
@@ -1842,6 +1873,8 @@ Standalone full-field solves start from zero.
 selects the guess within the transaction.
 `backends/fdm/gpu/cuda/transport/spin/device_solver.cu::solve_device`
 holds the guess and emits opt-in iteration and residual observations.
+`backends/fdm/gpu/cuda/transport/spin/sparse_solver.cu::initial_residual_kernel`
+evaluates the existing stopping quantity before AMG preparation.
 `backends/fdm/gpu/cuda/transport/spin/sparse_solver.cu::persistent_gmres_kernel`
 checks the true residual and returns the exact solution for a zero RHS.
 `backends/fdm/gpu/cuda/transport/spin/device_solver.cu::hash_fp64_result_kernel`
@@ -1865,11 +1898,24 @@ than a measured peak; provenance must identify estimate kind and the later
 measured high-water value separately. Warm-cache requirements are computed
 from the resolved resident hierarchy and must not be labelled as cold bounds.
 An insufficient budget fails closed before the
-first allocation and never enables CPU fallback. Because cache identity also
-depends on the assembled `m_stage` digest, a warm attempt uses the same cold
-upper bound for its pre-allocation gate; its exact retained-hierarchy
-requirement is published only as a post-cache-hit audit, never misreported as
-the earlier preflight. Provenance records the
+first allocation and never enables CPU fallback. A compatible Krylov workspace
+can remain resident between bound transport stages and accepted steps. The
+owning context, grid, cell sizes and operator revision fix its geometry and
+capacity. A change in the assembled `m_stage`
+digest refreshes the AMG diagonals for that geometry. An already-converged
+seed can leave the compatible workspace resident without allocating or using
+it. The budget counts resident storage, hierarchy and workspace once and
+reserves free memory for a compact endpoint when needed. Any overlap between
+a newly allocated workspace and the compact endpoint is checked with a fresh
+free-memory reading while the workspace is resident. Full-field materialization
+evicts the workspace and refreshes the free-memory reading. Budget pressure,
+incompatible geometry, rollback and
+transport context destruction also release the scratch. The workspace is
+absent from checkpoints.
+
+With no compatible resident workspace, preflight uses the cold bound. A
+later cache hit can publish the exact retained-hierarchy requirement as a
+post-preflight audit. Provenance records the
 resolved policy, device total/free memory, static baseline, safety reserve,
 usable bytes, estimate kind, first/warm required bytes and measured high-water
 bytes. `memory_policy=fixed`
@@ -4105,6 +4151,13 @@ a qualified workload without the validation gates above.
 | Native FDM M1 charge regression | backends/fdm/tests/cpu_charge_transport_contract.cpp | main | oriented traces, conservative current, reversed orientation, and finite-conductance validation | native charge contract |
 | Native FDM M1 spin regression | backends/fdm/tests/cpu_spin_transport_contract.cpp | main | independent mixing/reaction/torque algebra, local residual rejection, and six SHE contractions | native spin contract |
 | Native FDM GPU M1 spin solver | backends/fdm/gpu/cuda/transport/spin/device_solver.cu | solve_device | FP64 steady spin/direct-SHE, dynamic mixing and target-masked transport torque on the context-owned stream | managed GPU CPU-parity contract; partial and unvalidated |
+| FDM GPU M1 initial-residual probe | backends/fdm/gpu/cuda/transport/spin/sparse_solver.cu | initial_residual_kernel | Test FP64 true residual of the reused iterate before allocating GMRES workspace | threshold and zero/tiny RHS device regression |
+| FDM GPU M1 Krylov workspace residency | backends/fdm/gpu/cuda/transport/spin/sparse_solver.cu; backends/fdm/gpu/cuda/transport/spin/device_solver.cu | can_reuse_workspace; solve_device | Preserve compatible Krylov scratch across bound stages and account for its overlap with the endpoint | GPU operator parity and checkpoint contract |
+| FDM GPU M1 Krylov lifetime regression | backends/fdm/tests/gpu_m1_spin_operator_parity_v1_contract.cpp | main | Check retained scratch at an accepted boundary and eviction during full observations | native GPU and checkpoint parity contract |
+| FDM GPU M1 initial-residual regression | backends/fdm/tests/gpu_m1_spin_sparse_performance_v1_contract.cu | main | Compare the initial residual and threshold decisions against the existing GMRES path | GPU sparse performance contract |
+| FDM GPU M1 Z-line fine smoother | backends/fdm/gpu/cuda/transport/spin/sparse_solver.cu | solve | Restarted GMRES with stale coarse AMG reuse and on-the-fly zero-extra-VRAM Z-column 3x3 block-Thomas fine smoother for thin-film stacks (2 <= Nz <= 16) | GPU operator parity Z-line linearity and bilayer audit |
+| FDM GPU M1 static assembly skip | backends/fdm/gpu/cuda/transport/spin/device_solver.cu | update_dynamic_sparse_cells_kernel | Skip static non-magnetic local-block and static RHS reassembly on unchanged descriptors and charge snapshots while hashing all finite m | GPU operator parity static-skip and NaN invalidation contract |
+| FDM GPU M1 FSAL stage-1 torque reuse | backends/fdm/gpu/cuda/transport/context.cu | evaluate_bound_gpu_transport_rhs | Double-buffered accepted endpoint torque reuse on explicit RK stage 1 with committed-state and binding invalidation | GPU operator parity FSAL bitwise parity and invalidation contract |
 | Native FDM GPU M1 LLG binding ABI | native/include/fullmag_fdm.h | fullmag_fdm_context_bind_gpu_transport_v1 | append-only 144-byte binding record and public bind/unbind entry points | C11/C++/Rust layout and actual-device ownership contract |
 | Native FDM GPU M1 LLG binding | backends/fdm/gpu/cuda/transport/context.cu | context_bind_gpu_transport_rhs; context_begin_gpu_transport_step; context_commit_gpu_transport_step; context_rollback_gpu_transport_step | exclusive one-owner binding, stage trial state and accepted-step promotion/rollback | `just verify-fdm-gpu-m1-transport-llg-lifecycle-contract`; not production qualification |
 | Native FDM GPU M1 torque RHS | backends/fdm/gpu/cuda/integrators/transport_rhs_fp64.cu | launch_add_gpu_transport_torque_fp64 | add Gilbert-form transport torque exactly once and pin transport storage through kernel completion | managed Heun/RK4 stage contract and compute-sanitizer; RK23/DP45 Task 6 integration remains under qualification |

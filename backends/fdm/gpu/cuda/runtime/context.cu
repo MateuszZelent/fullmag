@@ -217,7 +217,8 @@ bool context_preflight_single_grid_workspace(
     const uint64_t adaptive_metric_blocks = (ctx.cell_count + 255ULL) / 256ULL;
     if (adaptive_metric_blocks > maximum / 3) return overflow();
     const uint64_t scratch_len = std::max<uint64_t>(
-        ctx.cell_count, uint64_t{3} * adaptive_metric_blocks);
+        uint64_t{4},
+        std::max<uint64_t>(ctx.cell_count, uint64_t{3} * adaptive_metric_blocks));
     if (!add_product(scratch_len, uint64_t{2} * sizeof(double)) ||
         !add_bytes(sizeof(AdaptiveDeviceControl)) ||
         !add_bytes(sizeof(AdaptiveDeviceBatchState)) ||
@@ -2449,8 +2450,8 @@ static bool alloc_reduction_scratch(Context &ctx) {
     const uint64_t adaptive_metric_blocks =
         (ctx.cell_count + 255ULL) / 256ULL;
     const uint64_t scratch_len = std::max<uint64_t>(
-        ctx.cell_count,
-        uint64_t{3} * adaptive_metric_blocks);
+        uint64_t{4},
+        std::max<uint64_t>(ctx.cell_count, uint64_t{3} * adaptive_metric_blocks));
     cudaError_t err = cudaMalloc(reinterpret_cast<void **>(&ctx.reduction_scratch),
         scratch_len * sizeof(double));
     if (err != cudaSuccess) {
@@ -5542,7 +5543,7 @@ static bool context_download_field_impl(
         case FULLMAG_FDM_OBSERVABLE_H_EX:
             required_mask = OBSERVABLE_ENDPOINT_H_EX; break;
         case FULLMAG_FDM_OBSERVABLE_H_DEMAG:
-            required_mask = OBSERVABLE_ENDPOINT_H_DEMAG; break;
+            required_mask = OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL; break;
         case FULLMAG_FDM_OBSERVABLE_H_ANI:
             required_mask = OBSERVABLE_ENDPOINT_H_ANI; break;
         case FULLMAG_FDM_OBSERVABLE_H_EFF:
@@ -6038,7 +6039,7 @@ static bool context_download_field_preview_impl(
         case FULLMAG_FDM_OBSERVABLE_H_EX:
             required_mask = OBSERVABLE_ENDPOINT_H_EX; break;
         case FULLMAG_FDM_OBSERVABLE_H_DEMAG:
-            required_mask = OBSERVABLE_ENDPOINT_H_DEMAG; break;
+            required_mask = OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL; break;
         case FULLMAG_FDM_OBSERVABLE_H_ANI:
             required_mask = OBSERVABLE_ENDPOINT_H_ANI; break;
         case FULLMAG_FDM_OBSERVABLE_H_EFF:
@@ -6409,7 +6410,7 @@ AsyncFieldSnapshot *context_begin_async_field_snapshot(
             break;
         case FULLMAG_FDM_OBSERVABLE_H_DEMAG:
             if (!context_ensure_observable_fields(
-                    ctx, OBSERVABLE_ENDPOINT_H_DEMAG)) {
+                    ctx, OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL)) {
                 return fail_message(
                     ctx.last_error.empty() ? "failed to refresh H_demag snapshot"
                                            : ctx.last_error);
@@ -6787,6 +6788,12 @@ AsyncPreviewSnapshot *context_begin_async_preview_snapshot(
             field = &ctx.h_ex;
             break;
         case FULLMAG_FDM_OBSERVABLE_H_DEMAG:
+            if (!context_ensure_observable_fields(
+                    ctx, OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL)) {
+                return fail_message(
+                    ctx.last_error.empty() ? "failed to refresh H_demag preview snapshot"
+                                           : ctx.last_error);
+            }
             if (ctx.h_demag_visual.x == nullptr || ctx.h_demag_visual.y == nullptr ||
                 ctx.h_demag_visual.z == nullptr) {
                 return fail_message("demag_visual_buffer_unavailable");
@@ -7168,11 +7175,19 @@ bool context_ensure_observable_fields(Context &ctx, uint64_t required_mask) {
 
     ++cache.refresh_execution_count;
     uint64_t expanded_mask = required_mask;
-    if ((expanded_mask & (OBSERVABLE_ENDPOINT_H_EFF |
-                          OBSERVABLE_ENDPOINT_H_EFF_VISUAL)) != 0) {
+    if ((expanded_mask & OBSERVABLE_ENDPOINT_H_EFF) != 0) {
         expanded_mask |= OBSERVABLE_ENDPOINT_CORE_FIELDS;
     }
+    if ((expanded_mask & OBSERVABLE_ENDPOINT_H_EFF_VISUAL) != 0) {
+        expanded_mask |= OBSERVABLE_ENDPOINT_CORE_FIELDS |
+            OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL;
+    }
+    if (!ctx.demag_z_slab_active &&
+        (expanded_mask & OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL) != 0) {
+        expanded_mask |= OBSERVABLE_ENDPOINT_H_DEMAG;
+    }
     const uint64_t needed = expanded_mask & ~cache.valid_field_mask;
+    uint64_t published = needed;
     const double evaluation_time =
         ctx.accepted_step_pending ? ctx.pending_time : ctx.current_time;
     if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
@@ -7181,6 +7196,14 @@ bool context_ensure_observable_fields(Context &ctx, uint64_t required_mask) {
         }
         if ((needed & OBSERVABLE_ENDPOINT_H_DEMAG) != 0 && ctx.enable_demag) {
             launch_demag_field_fp64(ctx);
+            if (!ctx.demag_z_slab_active) {
+                published |= OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL;
+            }
+        }
+        if (ctx.demag_z_slab_active &&
+            (needed & OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL) != 0 &&
+            ctx.enable_demag) {
+            if (!launch_demag_visual_full_grid_fp64(ctx)) return false;
         }
         if ((needed & OBSERVABLE_ENDPOINT_H_ANI) != 0 &&
             !launch_anisotropy_observable(ctx)) return false;
@@ -7193,6 +7216,14 @@ bool context_ensure_observable_fields(Context &ctx, uint64_t required_mask) {
         }
         if ((needed & OBSERVABLE_ENDPOINT_H_DEMAG) != 0 && ctx.enable_demag) {
             launch_demag_field_fp32(ctx);
+            if (!ctx.demag_z_slab_active) {
+                published |= OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL;
+            }
+        }
+        if (ctx.demag_z_slab_active &&
+            (needed & OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL) != 0 &&
+            ctx.enable_demag) {
+            if (!launch_demag_visual_full_grid_fp32(ctx)) return false;
         }
         if ((needed & OBSERVABLE_ENDPOINT_H_ANI) != 0 &&
             !launch_anisotropy_observable(ctx)) return false;
@@ -7210,7 +7241,7 @@ bool context_ensure_observable_fields(Context &ctx, uint64_t required_mask) {
         set_cuda_error(ctx, "context_refresh_observables", err);
         return false;
     }
-    context_publish_endpoint_fields(ctx, needed);
+    context_publish_endpoint_fields(ctx, published);
     return true;
 }
 
@@ -7219,7 +7250,8 @@ void context_invalidate_observables(Context &ctx) {
 }
 
 bool context_refresh_demag_observable(Context &ctx) {
-    return context_ensure_observable_fields(ctx, OBSERVABLE_ENDPOINT_H_DEMAG);
+    return context_ensure_observable_fields(
+        ctx, OBSERVABLE_ENDPOINT_H_DEMAG | OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL);
 }
 
 static bool launch_anisotropy_observable(Context &ctx) {
@@ -7255,26 +7287,24 @@ bool context_refresh_energy_density_observable(
     const bool wants_anisotropy =
         wants_total || observable == FULLMAG_FDM_OBSERVABLE_EDEN_ANI;
 
+    uint64_t required_mask = 0;
     if (wants_exchange && ctx.enable_exchange) {
-        if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
-            launch_exchange_field_fp64(ctx);
-        } else {
-            launch_exchange_field_fp32(ctx);
-        }
-        if (!ctx.last_error.empty()) return false;
+        required_mask |= OBSERVABLE_ENDPOINT_H_EX;
     }
     if (wants_demag && ctx.enable_demag) {
-        if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
-            launch_demag_field_fp64(ctx);
-        } else {
-            launch_demag_field_fp32(ctx);
-        }
-        if (!ctx.last_error.empty()) return false;
+        required_mask |= OBSERVABLE_ENDPOINT_H_DEMAG;
     }
-    if (wants_anisotropy &&
-        (ctx.has_uniaxial_anisotropy || ctx.has_cubic_anisotropy)) {
-        if (!context_ensure_observable_fields(
-                ctx, OBSERVABLE_ENDPOINT_H_ANI)) return false;
+    const bool needs_anisotropy =
+        wants_anisotropy &&
+        (ctx.has_uniaxial_anisotropy || ctx.has_cubic_anisotropy);
+    if (needs_anisotropy) {
+        required_mask |= OBSERVABLE_ENDPOINT_H_ANI;
+    }
+    if (required_mask != 0 &&
+        !context_ensure_observable_fields(ctx, required_mask)) {
+        return false;
+    }
+    if (needs_anisotropy) {
         // The anisotropy kernels currently use the legacy default stream.
         // Synchronize it before the scalar kernel is queued on the compute
         // stream so the materialized value cannot observe stale H_ani data.

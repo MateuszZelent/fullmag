@@ -2256,6 +2256,11 @@ extern "C" {
         out_stats: *mut fullmag_fdm_step_stats,
     ) -> i32;
 
+    pub fn fullmag_fdm_backend_average_magnetization_f64(
+        handle: *mut fullmag_fdm_backend,
+        out_avg_m: *mut f64,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_get_device_info(
         handle: *mut fullmag_fdm_backend,
         out_info: *mut fullmag_fdm_device_info,
