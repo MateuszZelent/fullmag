@@ -66,6 +66,10 @@ struct Operator {
     // When false, prepare() skips per-call CUDA event timing syncs on fixed-geometry
     // refreshes whose setup_milliseconds are not consumed by the caller.
     bool measure_setup_time = true;
+    // When true, solve() permits reusing fixed-geometry coarse AMG diagonals
+    // whose operator_digest predates the current stage while apply_fine and
+    // fine block-Jacobi still evaluate the exact current operator A(m).
+    bool allow_stale_hierarchy = false;
 };
 
 struct Level {
@@ -168,6 +172,12 @@ struct PreconditionerAuditMetrics {
 uint32_t prepare(const Operator &input, cudaStream_t stream,
                  HierarchyCache *hierarchy, Workspace *workspace,
                  BuildMetrics *metrics) noexcept;
+
+uint32_t check_initial_residual(const Operator &input, cudaStream_t stream,
+                                const HierarchyCache &hierarchy,
+                                Workspace &workspace,
+                                double relative_tolerance,
+                                SolveMetrics *metrics) noexcept;
 
 uint32_t solve(const Operator &input, cudaStream_t stream,
                const HierarchyCache &hierarchy, Workspace &workspace,

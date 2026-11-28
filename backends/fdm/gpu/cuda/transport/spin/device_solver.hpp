@@ -79,6 +79,7 @@ struct SparseState {
     uint64_t cached_cold_grid[3]{};
     uint64_t cached_cold_interface_count = 0;
     memory::UpperBound cached_cold_memory{};
+    bool force_hierarchy_refresh = false;
 };
 
 struct SolveInput {

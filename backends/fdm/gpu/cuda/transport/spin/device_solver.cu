@@ -2405,12 +2405,104 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         (digest_words[i / 8] >> ((i % 8) * 8)) ^
         (input.operator_revision >> (i % 8)) ^ (0x5d+i*17));
     sparse::BuildMetrics build{};
-    const bool was_cached=state.hierarchy.valid && state.hierarchy.operator_revision==op.operator_revision &&
-        std::memcmp(state.hierarchy.operator_digest,op.operator_digest,32)==0;
-    uint32_t status=sparse::prepare(op,input.stream,&state.hierarchy,&state.workspace,&build);
-    trace_phase(was_cached ? "sparse_prepare_cache_hit" :
-                build.refreshed_fixed_geometry ? "sparse_prepare_refresh" : "sparse_prepare_build");
-    if(status!=0)return status==2?FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY:FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    const bool same_hierarchy_geometry =
+        state.hierarchy.valid &&
+        state.hierarchy.operator_revision == op.operator_revision &&
+        state.hierarchy.geometry_token == op.geometry_token &&
+        state.hierarchy.fine_grid[0] == op.grid[0] &&
+        state.hierarchy.fine_grid[1] == op.grid[1] &&
+        state.hierarchy.fine_grid[2] == op.grid[2] &&
+        state.hierarchy.cell_size[0] == op.cell_size[0] &&
+        state.hierarchy.cell_size[1] == op.cell_size[1] &&
+        state.hierarchy.cell_size[2] == op.cell_size[2];
+    const bool exact_digest_hit =
+        same_hierarchy_geometry &&
+        std::memcmp(state.hierarchy.operator_digest, op.operator_digest, 32) == 0;
+    const bool has_resident_workspace =
+        state.workspace.basis != nullptr &&
+        state.workspace.vector_unknowns == unknowns;
+    const bool transactional_mode =
+        input.output_mode != SolveOutputMode::FullFields;
+
+    // Auto-refresh threshold: coarse AMG diagonals stay reused across
+    // transactional stages while apply_fine and fine block-Jacobi evaluate the
+    // exact current A(m). Exceeding 8 GMRES iterations arms a coarse refresh.
+    constexpr uint64_t kStaleAmgRefreshIterationThreshold = 8;
+
+    uint32_t status = 0;
+    sparse::SolveMetrics metrics{};
+    bool used_residual_gate_hit = false;
+    bool used_stale_hierarchy = false;
+    bool was_cached = exact_digest_hit;
+
+    const auto populate_cached_build_metrics = [&]() {
+        build.fine_unknowns = unknowns;
+        build.coarse_unknowns =
+            state.hierarchy.levels[state.hierarchy.level_count - 1].cells * 3;
+        build.level_count = state.hierarchy.level_count;
+    };
+
+    const bool can_precheck_residual =
+        transactional_mode &&
+        (reuse_trial_solution || use_accepted_seed) &&
+        same_hierarchy_geometry &&
+        has_resident_workspace &&
+        !exact_digest_hit &&
+        state.force_hierarchy_refresh;
+
+    uint64_t gate_control_transfers = 0;
+    uint64_t gate_control_bytes = 0;
+    uint64_t gate_control_syncs = 0;
+    double gate_device_ms = 0.0;
+    uint64_t gate_peak_bytes = 0;
+
+    if (can_precheck_residual) {
+        status = sparse::check_initial_residual(
+            op, input.stream, state.hierarchy, state.workspace,
+            input.relative_tolerance, &metrics);
+        if (status == 0) {
+            used_residual_gate_hit = true;
+            was_cached = true;
+            populate_cached_build_metrics();
+            trace_phase("sparse_prepare_residual_gate_hit");
+        } else if (metrics.reason == sparse::ConvergenceReason::maximum_iterations ||
+                   metrics.reason == sparse::ConvergenceReason::non_finite) {
+            gate_control_transfers = metrics.control_transfer_count;
+            gate_control_bytes = metrics.control_transfer_bytes;
+            gate_control_syncs = metrics.control_host_sync_count;
+            gate_device_ms = metrics.solve_milliseconds;
+            gate_peak_bytes = metrics.peak_device_bytes;
+            metrics = {};
+        } else {
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        }
+    }
+
+    if (!used_residual_gate_hit) {
+        used_stale_hierarchy =
+            transactional_mode &&
+            same_hierarchy_geometry &&
+            !exact_digest_hit &&
+            !state.force_hierarchy_refresh &&
+            has_resident_workspace;
+        if (used_stale_hierarchy) {
+            op.allow_stale_hierarchy = true;
+            was_cached = true;
+            populate_cached_build_metrics();
+            trace_phase("sparse_prepare_stale_reuse");
+        } else {
+            op.allow_stale_hierarchy = false;
+            status = sparse::prepare(
+                op, input.stream, &state.hierarchy, &state.workspace, &build);
+            trace_phase(exact_digest_hit ? "sparse_prepare_cache_hit" :
+                        build.refreshed_fixed_geometry ? "sparse_prepare_refresh" :
+                                                         "sparse_prepare_build");
+            if (status != 0)
+                return status == 2 ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY
+                                   : FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+            state.force_hierarchy_refresh = false;
+        }
+    }
     if (was_cached) {
         uint64_t retained_coarse_cells = 0;
         for (uint32_t level = 1; level < state.hierarchy.level_count; ++level)
@@ -2442,29 +2534,77 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
             return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
         output->memory_plan = exact_warm_plan;
     }
-    if(was_cached) ++state.hierarchy_cache_hit_count; else ++state.hierarchy_build_count;
-    const auto solve = [&](sparse::SolveMetrics &metrics) {
+    const auto solve = [&](sparse::SolveMetrics &solve_metrics) {
         return sparse::solve(op, input.stream, state.hierarchy, state.workspace,
-                             input.relative_tolerance, input.max_iterations, &metrics);
+                             input.relative_tolerance, input.max_iterations,
+                             &solve_metrics);
     };
-    sparse::SolveMetrics metrics{};
-    status = solve(metrics);
-    const bool retry_cold = (reuse_trial_solution || use_accepted_seed) && status != 0 &&
-        metrics.forbidden_transfer_bytes == 0 &&
-        (metrics.reason == sparse::ConvergenceReason::maximum_iterations ||
-         metrics.reason == sparse::ConvergenceReason::non_finite);
-    const bool cold_reset_failed = retry_cold && clear_solution() != cudaSuccess;
-    if (retry_cold && !cold_reset_failed) {
-        const auto warm = metrics;
-        metrics = {};
+    bool retry_cold = false;
+    bool cold_reset_failed = false;
+    if (!used_residual_gate_hit) {
         status = solve(metrics);
-        output->failed_warm_iterations = warm.iterations;
-        metrics.amg_applications += warm.amg_applications;
-        metrics.control_transfer_count += warm.control_transfer_count;
-        metrics.control_transfer_bytes += warm.control_transfer_bytes;
-        metrics.control_host_sync_count += warm.control_host_sync_count;
-        metrics.solve_milliseconds += warm.solve_milliseconds;
-        metrics.peak_device_bytes = std::max(metrics.peak_device_bytes, warm.peak_device_bytes);
+        metrics.control_transfer_count += gate_control_transfers;
+        metrics.control_transfer_bytes += gate_control_bytes;
+        metrics.control_host_sync_count += gate_control_syncs;
+        metrics.solve_milliseconds += gate_device_ms;
+        metrics.peak_device_bytes =
+            std::max(metrics.peak_device_bytes, gate_peak_bytes);
+
+        if (used_stale_hierarchy && status != 0 &&
+            metrics.forbidden_transfer_bytes == 0 &&
+            (metrics.reason == sparse::ConvergenceReason::maximum_iterations ||
+             metrics.reason == sparse::ConvergenceReason::non_finite)) {
+            // Refresh stale coarse diagonals immediately before retrying.
+            const auto stale_attempt = metrics;
+            op.allow_stale_hierarchy = false;
+            sparse::BuildMetrics refresh_build{};
+            const uint32_t refresh_status = sparse::prepare(
+                op, input.stream, &state.hierarchy, &state.workspace, &refresh_build);
+            if (refresh_status == 0) {
+                build = refresh_build;
+                used_stale_hierarchy = false;
+                was_cached = false;
+                state.force_hierarchy_refresh = false;
+                metrics = {};
+                status = solve(metrics);
+                output->failed_warm_iterations += stale_attempt.iterations;
+                metrics.amg_applications += stale_attempt.amg_applications;
+                metrics.control_transfer_count += stale_attempt.control_transfer_count;
+                metrics.control_transfer_bytes += stale_attempt.control_transfer_bytes;
+                metrics.control_host_sync_count += stale_attempt.control_host_sync_count;
+                metrics.solve_milliseconds += stale_attempt.solve_milliseconds;
+                metrics.peak_device_bytes =
+                    std::max(metrics.peak_device_bytes, stale_attempt.peak_device_bytes);
+            }
+        }
+        if (used_stale_hierarchy && status == 0 &&
+            metrics.iterations > kStaleAmgRefreshIterationThreshold) {
+            state.force_hierarchy_refresh = true;
+        }
+        retry_cold = (reuse_trial_solution || use_accepted_seed) && status != 0 &&
+            metrics.forbidden_transfer_bytes == 0 &&
+            (metrics.reason == sparse::ConvergenceReason::maximum_iterations ||
+             metrics.reason == sparse::ConvergenceReason::non_finite);
+        cold_reset_failed = retry_cold && clear_solution() != cudaSuccess;
+        if (retry_cold && !cold_reset_failed) {
+            const auto warm = metrics;
+            metrics = {};
+            status = solve(metrics);
+            output->failed_warm_iterations += warm.iterations;
+            metrics.amg_applications += warm.amg_applications;
+            metrics.control_transfer_count += warm.control_transfer_count;
+            metrics.control_transfer_bytes += warm.control_transfer_bytes;
+            metrics.control_host_sync_count += warm.control_host_sync_count;
+            metrics.solve_milliseconds += warm.solve_milliseconds;
+            metrics.peak_device_bytes = std::max(metrics.peak_device_bytes, warm.peak_device_bytes);
+        }
+    }
+    if (was_cached) {
+        ++state.hierarchy_cache_hit_count;
+        if (used_residual_gate_hit || used_stale_hierarchy)
+            ++state.hierarchy.cache_hits;
+    } else {
+        ++state.hierarchy_build_count;
     }
     trace_phase("sparse_solve");
     if (trace_enabled) {
@@ -2544,8 +2684,8 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         state.fine_unknown_count = build.fine_unknowns;
         state.coarse_unknown_count = build.coarse_unknowns;
         state.hierarchy_levels = build.level_count;
-        std::memcpy(state.hierarchy_digest, state.hierarchy.operator_digest, 32);
-        std::memcpy(output->hierarchy_digest, state.hierarchy.operator_digest, 32);
+        std::memcpy(state.hierarchy_digest, op.operator_digest, 32);
+        std::memcpy(output->hierarchy_digest, op.operator_digest, 32);
         output->forbidden_transfer_bytes = metrics.forbidden_transfer_bytes;
     };
 
@@ -2680,7 +2820,7 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         for (uint32_t byte = 0; byte < 32; ++byte) {
             output->deterministic_compute_digest[byte] = uint8_t(
                 (result_words[byte / 8] >> ((byte % 8) * 8)) ^
-                state.hierarchy.operator_digest[byte] ^
+                op.operator_digest[byte] ^
                 input.accepted_snapshot_digest[byte]);
             digest_nonzero = digest_nonzero ||
                 output->deterministic_compute_digest[byte] != 0;

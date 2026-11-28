@@ -1119,6 +1119,58 @@ __global__ void preconditioner_audit_kernel(
     }
 }
 
+__global__ void initial_residual_check_kernel(Operator op, Workspace workspace,
+                                              double relative_tolerance,
+                                              DeviceResult *result) {
+    cg::grid_group grid_group = cg::this_grid();
+    const uint64_t cells = op.grid[0] * op.grid[1] * op.grid[2];
+    const uint64_t unknowns = 3 * cells;
+    double *residual = workspace.vector_a;
+    double *work = workspace.vector_c;
+    double *partials = workspace.reduction_partials;
+    double *scalar = workspace.small + kScalarOffset;
+
+    if (grid_group.thread_rank() == 0) {
+        result->iterations = 0;
+        result->amg_applications = 0;
+        result->reserved = 0;
+        result->reserved2 = 0;
+        result->restart_count = 0;
+        for (uint32_t i = 0; i < 32; ++i) result->restart_residuals[i] = 0.0;
+    }
+
+    const double rhs_norm =
+        deterministic_norm(op.rhs_soa, unknowns, partials, scalar, grid_group);
+    if (rhs_norm == 0.0) {
+        for (uint64_t i = grid_group.thread_rank(); i < unknowns;
+             i += grid_group.size())
+            op.solution_soa[i] = 0.0;
+        if (grid_group.thread_rank() == 0) {
+            result->reason = uint32_t(ConvergenceReason::converged);
+            result->relative_residual = 0.0;
+            result->restart_residuals[0] = 0.0;
+        }
+        return;
+    }
+    apply_fine(op, op.solution_soa, work, grid_group);
+    for (uint64_t i = grid_group.thread_rank(); i < unknowns;
+         i += grid_group.size())
+        residual[i] = op.rhs_soa[i] - work[i];
+    grid_group.sync();
+    const double relative =
+        deterministic_norm(residual, unknowns, partials, scalar, grid_group) /
+        rhs_norm;
+    if (grid_group.thread_rank() == 0) {
+        result->restart_residuals[0] = relative;
+        result->relative_residual = relative;
+        result->reason = !isfinite(relative)
+            ? uint32_t(ConvergenceReason::non_finite)
+            : (relative <= relative_tolerance
+                   ? uint32_t(ConvergenceReason::converged)
+                   : uint32_t(ConvergenceReason::maximum_iterations));
+    }
+}
+
 __global__ void persistent_gmres_kernel(Operator op, HierarchyCache hierarchy,
                                         Workspace workspace,
                                         double relative_tolerance,
@@ -1361,6 +1413,7 @@ struct CachedDeviceLaunchInfo {
     bool valid = false;
     int multi_processor_count = 0;
     bool cooperative_launch = false;
+    int residual_active_blocks_per_sm = 0;
     int gmres_active_blocks_per_sm = 0;
     int audit_active_blocks_per_sm = 0;
 };
@@ -1380,10 +1433,15 @@ bool get_cached_device_launch_info(CachedDeviceLaunchInfo *out_info) noexcept {
         }
     }
     cudaDeviceProp properties{};
+    int residual_blocks_per_sm = 0;
     int gmres_blocks_per_sm = 0;
     int audit_blocks_per_sm = 0;
     if (cudaGetDeviceProperties(&properties, device) != cudaSuccess) return false;
     if (properties.cooperativeLaunch) {
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &residual_blocks_per_sm, initial_residual_check_kernel, kThreads,
+                kThreads * sizeof(double)) != cudaSuccess)
+            residual_blocks_per_sm = 0;
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                 &gmres_blocks_per_sm, persistent_gmres_kernel, kThreads,
                 kThreads * sizeof(double)) != cudaSuccess)
@@ -1397,6 +1455,7 @@ bool get_cached_device_launch_info(CachedDeviceLaunchInfo *out_info) noexcept {
     info.valid = true;
     info.multi_processor_count = properties.multiProcessorCount;
     info.cooperative_launch = properties.cooperativeLaunch != 0;
+    info.residual_active_blocks_per_sm = residual_blocks_per_sm;
     info.gmres_active_blocks_per_sm = gmres_blocks_per_sm;
     info.audit_active_blocks_per_sm = audit_blocks_per_sm;
     if (device < kMaxCachedDevices) {
@@ -1747,13 +1806,84 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
     return ok;
 }
 
+uint32_t check_initial_residual(const Operator &input, cudaStream_t stream,
+                                const HierarchyCache &hierarchy,
+                                Workspace &workspace,
+                                double relative_tolerance,
+                                SolveMetrics *metrics) noexcept {
+    if (metrics == nullptr || stream == nullptr || !valid_operator(input) ||
+        !hierarchy.valid || hierarchy.operator_revision != input.operator_revision ||
+        !same_grid(hierarchy.fine_grid, input.grid) ||
+        hierarchy.geometry_token != input.geometry_token ||
+        hierarchy.cell_size[0] != input.cell_size[0] ||
+        hierarchy.cell_size[1] != input.cell_size[1] ||
+        hierarchy.cell_size[2] != input.cell_size[2] ||
+        workspace.basis == nullptr ||
+        workspace.vector_unknowns != 3 * cells_of(input.grid) ||
+        !std::isfinite(relative_tolerance) || relative_tolerance <= 0.0 ||
+        relative_tolerance >= 1.0)
+        return invalid_argument;
+    metrics->bytes = ledger_for(input, hierarchy, workspace);
+    metrics->peak_device_bytes = metrics->bytes.total_high_water;
+    if (metrics->peak_device_bytes > input.resolved_device_budget_bytes)
+        return resource_limit;
+
+    CachedDeviceLaunchInfo device_info{};
+    if (!get_cached_device_launch_info(&device_info) ||
+        !device_info.cooperative_launch ||
+        device_info.residual_active_blocks_per_sm <= 0)
+        return cuda_failure;
+    const uint32_t blocks = uint32_t(std::min<uint64_t>(
+        workspace.reduction_blocks,
+        uint64_t(device_info.residual_active_blocks_per_sm) *
+            device_info.multi_processor_count));
+    DeviceResult *device_result =
+        reinterpret_cast<DeviceResult *>(workspace.device_status);
+    void *arguments[] = {const_cast<Operator *>(&input), &workspace,
+                         &relative_tolerance, &device_result};
+    if (!ensure_timing_events(&workspace)) return cuda_failure;
+    (void)cudaEventRecord(workspace.timing_begin, stream);
+    if (cudaLaunchCooperativeKernel(
+            reinterpret_cast<void *>(initial_residual_check_kernel), blocks,
+            kThreads, arguments, kThreads * sizeof(double), stream) !=
+        cudaSuccess) {
+        return cuda_failure;
+    }
+    (void)cudaEventRecord(workspace.timing_end, stream);
+    DeviceResult host_result{};
+    if (cudaMemcpyAsync(&host_result, device_result, sizeof(host_result),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        return cuda_failure;
+    }
+    float milliseconds = 0.0f;
+    (void)cudaEventElapsedTime(&milliseconds, workspace.timing_begin,
+                               workspace.timing_end);
+    metrics->iterations = 0;
+    metrics->amg_applications = 0;
+    metrics->reason = static_cast<ConvergenceReason>(host_result.reason);
+    metrics->relative_residual = host_result.relative_residual;
+    metrics->restart_count = 0;
+    std::memcpy(metrics->restart_residuals, host_result.restart_residuals,
+                sizeof(metrics->restart_residuals));
+    metrics->forbidden_transfer_bytes = 0;
+    metrics->control_transfer_count = 1;
+    metrics->control_transfer_bytes = sizeof(host_result);
+    metrics->control_host_sync_count = 1;
+    metrics->solve_milliseconds = milliseconds;
+    metrics->apply_milliseconds = 0.0;
+    metrics->reduction_milliseconds = 0.0;
+    return metrics->reason == ConvergenceReason::converged ? ok : nonconverged;
+}
+
 uint32_t solve(const Operator &input, cudaStream_t stream,
                const HierarchyCache &hierarchy, Workspace &workspace,
                double relative_tolerance, uint64_t max_iterations,
                SolveMetrics *metrics) noexcept {
     if (metrics == nullptr || stream == nullptr || !valid_operator(input) ||
         !hierarchy.valid || hierarchy.operator_revision != input.operator_revision ||
-        !same_digest(hierarchy.operator_digest, input.operator_digest) ||
+        (!input.allow_stale_hierarchy &&
+         !same_digest(hierarchy.operator_digest, input.operator_digest)) ||
         !same_grid(hierarchy.fine_grid, input.grid) ||
         hierarchy.geometry_token != input.geometry_token ||
         hierarchy.cell_size[0] != input.cell_size[0] ||

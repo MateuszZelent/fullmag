@@ -44,6 +44,8 @@ extern "C" int fullmag_fdm_test_force_gpu_transport_adaptive_retry(
     fullmag_fdm_backend *);
 extern "C" uint32_t fullmag_fdm_gpu_transport_test_retry_reset_audit_v1(
     fullmag_fdm_gpu_transport_context_handle_v1, uint64_t *, uint64_t *);
+extern "C" uint32_t fullmag_fdm_gpu_transport_test_torque_fsal_hits_v1(
+    fullmag_fdm_gpu_transport_context_handle_v1, uint64_t *);
 
 namespace {
 
@@ -837,9 +839,36 @@ void set_checkpoint_identity(
           "checkpoint execution identity setup failed");
 }
 
+uint64_t query_torque_fsal_hits(
+    fullmag_fdm_gpu_transport_context_handle_v1 context)
+{
+    uint64_t hits = 0;
+    require(fullmag_fdm_gpu_transport_test_torque_fsal_hits_v1(context, &hits) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+            "torque FSAL hit count query failed");
+    return hits;
+}
+
+uint64_t advance_telemetry_cursor(
+    fullmag_fdm_gpu_transport_context_handle_v1 context,
+    uint64_t cursor)
+{
+    std::array<fullmag_fdm_gpu_transport_telemetry_v1, 128> records{};
+    while (true) {
+        uint64_t count = 0;
+        require(fullmag_fdm_gpu_transport_query_telemetry_v1(
+                    context, cursor, records.data(), records.size(), &count) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                "incremental transport telemetry cursor query failed");
+        if (count == 0) return cursor;
+        cursor = records[count - 1].audit_sequence;
+        if (count < records.size()) return cursor;
+    }
+}
+
 void require_warm_first_rk_stage(
     fullmag_fdm_gpu_transport_context_handle_v1 context, uint64_t cursor,
-    uint64_t cell_count)
+    uint64_t cell_count, bool expect_fsal_hit)
 {
     std::array<fullmag_fdm_gpu_transport_telemetry_v1, 32> records{};
     uint64_t count = 0;
@@ -848,16 +877,55 @@ void require_warm_first_rk_stage(
                 FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
             "warm RK4 stage telemetry query failed");
     bool copied_seed = false;
+    bool had_stage1_d2d = false;
+    bool had_stage1_scalar_d2h = false;
+    bool had_stage1_sync = false;
     bool converged_from_seed = false;
     for (uint64_t i = 0; i < count; ++i) {
         const auto &record = records[i];
         if (record.stage_id != 1) continue;
-        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D)
+        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D) {
+            had_stage1_d2d = true;
             copied_seed = record.count == 6 && record.bytes == 6 * cell_count * sizeof(double);
+        }
+        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H)
+            had_stage1_scalar_d2h = true;
+        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE)
+            had_stage1_sync = true;
         if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVED_TRANSPORT_RHS)
-            converged_from_seed = record.iteration == 0;
+            converged_from_seed = record.iteration == 0 && record.count == 1 && record.bytes == 0;
     }
-    require(copied_seed && converged_from_seed, "RK4 did not reuse the accepted spin solution");
+    if (expect_fsal_hit) {
+        require(converged_from_seed && !had_stage1_d2d && !had_stage1_scalar_d2h && !had_stage1_sync,
+                "RK4 stage 1 did not reuse the committed FSAL torque without a spin solve");
+    } else {
+        require(copied_seed && converged_from_seed,
+                "RK4 did not reuse the accepted spin solution");
+    }
+}
+
+void require_cold_first_rk_stage(
+    fullmag_fdm_gpu_transport_context_handle_v1 context, uint64_t cursor,
+    uint64_t cell_count)
+{
+    std::array<fullmag_fdm_gpu_transport_telemetry_v1, 32> records{};
+    uint64_t count = 0;
+    require(fullmag_fdm_gpu_transport_query_telemetry_v1(
+                context, cursor, records.data(), records.size(), &count) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+            "cold RK4 stage telemetry query failed");
+    bool staged_without_seed = false;
+    bool solved_stage1 = false;
+    for (uint64_t i = 0; i < count; ++i) {
+        const auto &record = records[i];
+        if (record.stage_id != 1) continue;
+        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D)
+            staged_without_seed = record.count == 3 && record.bytes == 3 * cell_count * sizeof(double);
+        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVED_TRANSPORT_RHS)
+            solved_stage1 = record.count == 1 && record.bytes == 0;
+    }
+    require(staged_without_seed && solved_stage1,
+            "RK4 stage 1 reused a stale accepted spin seed after state upload");
 }
 
 void verify_bound_rk4_checkpoint_continuation(
@@ -931,16 +999,26 @@ void verify_bound_rk4_checkpoint_continuation(
     auto restored_snapshot = snapshot;
     restored_snapshot.snapshot_handle = imported.snapshot_handle;
     restored_snapshot.accepted_sequence = imported.accepted_sequence;
+    uint64_t continuous_cursor = latest_telemetry_cursor(binding.transport_context);
+    uint64_t restored_cursor = latest_telemetry_cursor(restored_binding.transport_context);
     for (int step = 0; step < 2; ++step) {
-        const uint64_t continuous_cursor = latest_telemetry_cursor(binding.transport_context);
-        const uint64_t restored_cursor = latest_telemetry_cursor(restored_binding.transport_context);
+        continuous_cursor = advance_telemetry_cursor(binding.transport_context, continuous_cursor);
+        restored_cursor = advance_telemetry_cursor(restored_binding.transport_context, restored_cursor);
+        const uint64_t continuous_hits_before = query_torque_fsal_hits(binding.transport_context);
+        const uint64_t restored_hits_before = query_torque_fsal_hits(restored_binding.transport_context);
         fullmag_fdm_step_stats expected{}, actual{};
         require(fullmag_fdm_backend_step(continuous, dt, &expected) == FULLMAG_FDM_OK &&
                 fullmag_fdm_backend_step(restored, dt, &actual) == FULLMAG_FDM_OK &&
                 expected.time_seconds == actual.time_seconds && expected.step == actual.step,
                 "restored bound RK4 step failed");
-        require_warm_first_rk_stage(binding.transport_context, continuous_cursor, cell_count);
-        require_warm_first_rk_stage(restored_binding.transport_context, restored_cursor, cell_count);
+        const uint64_t continuous_hits_after = query_torque_fsal_hits(binding.transport_context);
+        const uint64_t restored_hits_after = query_torque_fsal_hits(restored_binding.transport_context);
+        require(continuous_hits_after == continuous_hits_before + 1,
+                "continuous bound RK4 step did not record an FSAL torque hit");
+        require(restored_hits_after == restored_hits_before + (step == 0 ? 0 : 1),
+                "restored bound RK4 step had unexpected FSAL torque hit behavior");
+        require_warm_first_rk_stage(binding.transport_context, continuous_cursor, cell_count, true);
+        require_warm_first_rk_stage(restored_binding.transport_context, restored_cursor, cell_count, step > 0);
         const auto left = read_llg_m(continuous, cell_count);
         const auto right = read_llg_m(restored, cell_count);
         require(left.size() == right.size() &&
@@ -1787,6 +1865,155 @@ GpuResult solve_gpu(const Scenario &scenario) {
         verify_bound_rk4_checkpoint_continuation(
             rk4_llg, llg_plan, create, descriptor, binding, snapshot, cells(scenario));
         fullmag_fdm_backend_destroy(rk4_llg);
+
+        // Verify Opt 2 FSAL stage-5 -> stage-1 torque reuse: exact bit parity,
+        // rebind invalidation, upload_magnetization invalidation (both FSAL
+        // and accepted warm seed), and rollback/retry invalidation.
+        {
+            constexpr double fsal_dt = 1.0e-18;
+            reset_transport();
+            fullmag_fdm_backend *fsal_llg = fullmag_fdm_backend_create(&llg_plan);
+            require(fsal_llg != nullptr &&
+                        fullmag_fdm_context_bind_gpu_transport_v1(fsal_llg, &binding) ==
+                            FULLMAG_FDM_OK,
+                    scenario.name + ": FSAL RK4 setup failed");
+            uint64_t fsal_cursor = latest_telemetry_cursor(created.context_handle);
+            require(fullmag_fdm_backend_step(fsal_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 0,
+                    scenario.name + ": cold RK4 step 1 unexpectedly hit FSAL");
+            fsal_cursor = advance_telemetry_cursor(created.context_handle, fsal_cursor);
+            require(fullmag_fdm_backend_step(fsal_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 1,
+                    scenario.name + ": warm RK4 step 2 did not hit FSAL");
+            require_warm_first_rk_stage(
+                created.context_handle, fsal_cursor, cells(scenario), true);
+            const std::vector<double> fsal_step2_m =
+                read_llg_m(fsal_llg, cells(scenario));
+            const std::vector<double> fsal_step2_mu = readback(
+                created.context_handle, snapshot,
+                FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_MU_S,
+                3 * cells(scenario));
+            const std::vector<double> fsal_step2_torque = readback(
+                created.context_handle, snapshot,
+                FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_TORQUE_STT,
+                3 * cells(scenario));
+            require(fullmag_fdm_context_unbind_gpu_transport_v1(fsal_llg) ==
+                        FULLMAG_FDM_OK,
+                    scenario.name + ": FSAL RK4 unbind failed");
+            fullmag_fdm_backend_destroy(fsal_llg);
+
+            reset_transport();
+            fullmag_fdm_backend *ref_llg = fullmag_fdm_backend_create(&llg_plan);
+            require(ref_llg != nullptr &&
+                        fullmag_fdm_context_bind_gpu_transport_v1(ref_llg, &binding) ==
+                            FULLMAG_FDM_OK,
+                    scenario.name + ": FSAL reference RK4 setup failed");
+            uint64_t ref_cursor = latest_telemetry_cursor(created.context_handle);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 0,
+                    scenario.name + ": FSAL reference step 1 failed");
+            // Unbind + rebind must invalidate cached FSAL torque.
+            require(fullmag_fdm_context_unbind_gpu_transport_v1(ref_llg) ==
+                        FULLMAG_FDM_OK &&
+                        fullmag_fdm_context_bind_gpu_transport_v1(ref_llg, &binding) ==
+                            FULLMAG_FDM_OK,
+                    scenario.name + ": FSAL rebind invalidation setup failed");
+            ref_cursor = advance_telemetry_cursor(created.context_handle, ref_cursor);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 0,
+                    scenario.name + ": rebind did not invalidate FSAL torque");
+            require_warm_first_rk_stage(
+                created.context_handle, ref_cursor, cells(scenario), false);
+            require_vectors_identical(
+                scenario.name + ": FSAL vs rebind step 2 m",
+                fsal_step2_m, read_llg_m(ref_llg, cells(scenario)));
+            require_vectors_identical(
+                scenario.name + ": FSAL vs rebind step 2 mu_s",
+                fsal_step2_mu,
+                readback(created.context_handle, snapshot,
+                         FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_MU_S,
+                         3 * cells(scenario)));
+            require_vectors_identical(
+                scenario.name + ": FSAL vs rebind step 2 torque",
+                fsal_step2_torque,
+                readback(created.context_handle, snapshot,
+                         FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_TORQUE_STT,
+                         3 * cells(scenario)));
+
+            // Step 3 must resume FSAL after the transient rebind miss.
+            ref_cursor = advance_telemetry_cursor(created.context_handle, ref_cursor);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 1,
+                    scenario.name + ": FSAL did not resume after rebind");
+            require_warm_first_rk_stage(
+                created.context_handle, ref_cursor, cells(scenario), true);
+
+            // Magnetization upload while bound must invalidate BOTH FSAL torque
+            // AND the stale accepted spin seed via accepted_state_revision.
+            std::vector<double> rotated_m(3 * cells(scenario), 0.0);
+            for (uint64_t cell = 0; cell < cells(scenario); ++cell) {
+                rotated_m[3 * cell + 0] = 0.6;
+                rotated_m[3 * cell + 1] = 0.0;
+                rotated_m[3 * cell + 2] = 0.8;
+            }
+            require(fullmag_fdm_backend_upload_magnetization_f64(
+                        ref_llg, rotated_m.data(), rotated_m.size()) ==
+                        FULLMAG_FDM_OK,
+                    scenario.name + ": bound magnetization upload failed");
+            ref_cursor = advance_telemetry_cursor(created.context_handle, ref_cursor);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 1,
+                    scenario.name + ": magnetization upload did not invalidate FSAL");
+            require_cold_first_rk_stage(
+                created.context_handle, ref_cursor, cells(scenario));
+
+            // Step 5 resumes FSAL on the newly committed rotated state.
+            ref_cursor = advance_telemetry_cursor(created.context_handle, ref_cursor);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 2,
+                    scenario.name + ": FSAL did not resume after magnetization upload");
+            require_warm_first_rk_stage(
+                created.context_handle, ref_cursor, cells(scenario), true);
+
+            // Late-stage rollback on attempt 6 must invalidate FSAL so the
+            // retry on attempt 7 misses FSAL and falls back to the accepted seed.
+            require(fullmag_fdm_gpu_transport_test_fail_llg_stage_v1(
+                        created.context_handle, 6, 5) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    scenario.name + ": FSAL rollback failure injection failed");
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_ERR_CUDA &&
+                        query_torque_fsal_hits(created.context_handle) == 3,
+                    scenario.name + ": FSAL rollback attempt did not fail as injected");
+            ref_cursor = advance_telemetry_cursor(created.context_handle, ref_cursor);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 3,
+                    scenario.name + ": rollback did not invalidate FSAL on retry");
+            require_warm_first_rk_stage(
+                created.context_handle, ref_cursor, cells(scenario), false);
+
+            // Step 8 resumes FSAL after the clean retry commit.
+            ref_cursor = advance_telemetry_cursor(created.context_handle, ref_cursor);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 4,
+                    scenario.name + ": FSAL did not resume after retry commit");
+            require_warm_first_rk_stage(
+                created.context_handle, ref_cursor, cells(scenario), true);
+
+            require(fullmag_fdm_context_unbind_gpu_transport_v1(ref_llg) ==
+                        FULLMAG_FDM_OK,
+                    scenario.name + ": FSAL reference RK4 unbind failed");
+            fullmag_fdm_backend_destroy(ref_llg);
+        }
     }
     (void)cudaFree(m_device);
     (void)cudaFree(torque_device);
