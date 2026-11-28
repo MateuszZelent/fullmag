@@ -34,6 +34,8 @@ constexpr uint32_t kIntermediateSmoothingSweeps = 2;
 constexpr uint32_t kFineSmoothingSweeps = 2;
 constexpr uint32_t kCoarseChebyshevDegree = 128;
 constexpr double kJacobiWeight = 2.0 / 3.0;
+constexpr uint32_t kMaxZLineDepth = 16;
+constexpr double kZLineWeight = 0.8;
 
 enum Status : uint32_t {
     ok = 0,
@@ -626,6 +628,30 @@ __device__ void prolong_geometric(const double *coarse, const Level &coarse_leve
     grid_group.sync();
 }
 
+__device__ void invert_3x3(const double a[9], double inv[9]) {
+    const double determinant =
+        a[0] * (a[4] * a[8] - a[5] * a[7]) -
+        a[1] * (a[3] * a[8] - a[5] * a[6]) +
+        a[2] * (a[3] * a[7] - a[4] * a[6]);
+    if (!isfinite(determinant) || fabs(determinant) < DBL_MIN) {
+        for (uint32_t i = 0; i < 9; ++i) inv[i] = 0.0;
+        inv[0] = fabs(a[0]) >= DBL_MIN ? 1.0 / a[0] : 1.0;
+        inv[4] = fabs(a[4]) >= DBL_MIN ? 1.0 / a[4] : 1.0;
+        inv[8] = fabs(a[8]) >= DBL_MIN ? 1.0 / a[8] : 1.0;
+        return;
+    }
+    const double inv_det = 1.0 / determinant;
+    inv[0] = (a[4] * a[8] - a[5] * a[7]) * inv_det;
+    inv[1] = (a[2] * a[7] - a[1] * a[8]) * inv_det;
+    inv[2] = (a[1] * a[5] - a[2] * a[4]) * inv_det;
+    inv[3] = (a[5] * a[6] - a[3] * a[8]) * inv_det;
+    inv[4] = (a[0] * a[8] - a[2] * a[6]) * inv_det;
+    inv[5] = (a[2] * a[3] - a[0] * a[5]) * inv_det;
+    inv[6] = (a[3] * a[7] - a[4] * a[6]) * inv_det;
+    inv[7] = (a[1] * a[6] - a[0] * a[7]) * inv_det;
+    inv[8] = (a[0] * a[4] - a[1] * a[3]) * inv_det;
+}
+
 __device__ void block_jacobi(const Operator &op, const double *input,
                              double *output, cg::grid_group grid_group) {
     const uint64_t cells = op.grid[0] * op.grid[1] * op.grid[2];
@@ -661,32 +687,175 @@ __device__ void block_jacobi(const Operator &op, const double *input,
         a[0] += diffusion_diagonal;
         a[4] += diffusion_diagonal;
         a[8] += diffusion_diagonal;
-        const double determinant =
-            a[0] * (a[4] * a[8] - a[5] * a[7]) -
-            a[1] * (a[3] * a[8] - a[5] * a[6]) +
-            a[2] * (a[3] * a[7] - a[4] * a[6]);
+        if (op.interface_row_offsets != nullptr) {
+            const uint64_t begin = op.interface_row_offsets[cell];
+            const uint64_t end = op.interface_row_offsets[cell + 1];
+            for (uint64_t entry = begin; entry < end; ++entry) {
+                if (op.interface_columns[entry] == cell) {
+                    for (uint32_t i = 0; i < 9; ++i)
+                        a[i] += op.interface_blocks_soa[
+                            uint64_t(i) * op.interface_nonzeros + entry];
+                }
+            }
+        }
+        double inverse[9];
+        invert_3x3(a, inverse);
         const double rhs[3]{input[cell], input[cells + cell],
                             input[2 * cells + cell]};
-        if (!isfinite(determinant) || fabs(determinant) < DBL_MIN) {
-            for (uint32_t component = 0; component < 3; ++component)
-                output[uint64_t(component) * cells + cell] =
-                    rhs[component] / a[component * 3 + component];
-            continue;
-        }
-        const double inverse[9]{
-            (a[4]*a[8]-a[5]*a[7])/determinant,
-            (a[2]*a[7]-a[1]*a[8])/determinant,
-            (a[1]*a[5]-a[2]*a[4])/determinant,
-            (a[5]*a[6]-a[3]*a[8])/determinant,
-            (a[0]*a[8]-a[2]*a[6])/determinant,
-            (a[2]*a[3]-a[0]*a[5])/determinant,
-            (a[3]*a[7]-a[4]*a[6])/determinant,
-            (a[1]*a[6]-a[0]*a[7])/determinant,
-            (a[0]*a[4]-a[1]*a[3])/determinant};
         for (uint32_t row = 0; row < 3; ++row)
             output[uint64_t(row) * cells + cell] =
-                inverse[3*row] * rhs[0] + inverse[3*row+1] * rhs[1] +
-                inverse[3*row+2] * rhs[2];
+                inverse[3 * row] * rhs[0] + inverse[3 * row + 1] * rhs[1] +
+                inverse[3 * row + 2] * rhs[2];
+    }
+    grid_group.sync();
+}
+
+// On-the-fly exact Z-column 3x3 block-Thomas solve (T_z^-1 input) including
+// vertical Z-diffusion, lateral diagonal diffusion, R_sf/R_J/R_phi blocks,
+// and asymmetric z<->z+-1 mixing-conductance interface blocks. Zero extra
+// global workspace VRAM; safe for in-place input == output.
+template <bool Accumulate>
+__device__ void zline_block_thomas(const Operator &op, const double *input,
+                                   double *output, double scale,
+                                   cg::grid_group grid_group) {
+    const uint64_t nx = op.grid[0];
+    const uint64_t ny = op.grid[1];
+    const uint32_t nz = static_cast<uint32_t>(op.grid[2]);
+    const uint64_t plane = nx * ny;
+    const uint64_t cells = plane * nz;
+
+    for (uint64_t col = grid_group.thread_rank(); col < plane;
+         col += grid_group.size()) {
+        const uint64_t x = col % nx;
+        const uint64_t y = col / nx;
+        double u_prime[kMaxZLineDepth - 1][9];
+        double y_rhs[kMaxZLineDepth][3];
+
+        // Forward elimination along z = 0 .. nz - 1.
+        for (uint32_t z = 0; z < nz; ++z) {
+            const uint64_t cell = col + uint64_t(z) * plane;
+            const double r[3]{input[cell], input[cells + cell],
+                              input[2 * cells + cell]};
+            if (!op.active[cell]) {
+                y_rhs[z][0] = r[0];
+                y_rhs[z][1] = r[1];
+                y_rhs[z][2] = r[2];
+                if (z + 1 < nz) {
+                    for (uint32_t k = 0; k < 9; ++k) u_prime[z][k] = 0.0;
+                }
+                continue;
+            }
+
+            double B[9];
+            for (uint32_t k = 0; k < 9; ++k)
+                B[k] = op.local_block_soa[uint64_t(k) * cells + cell];
+
+            double diag_diff = 0.0;
+            if (x > 0) diag_diff += fine_edge(op, 0, cell - 1, cell);
+            if (x + 1 < nx) diag_diff += fine_edge(op, 0, cell, cell + 1);
+            if (y > 0) diag_diff += fine_edge(op, 1, cell - nx, cell);
+            if (y + 1 < ny) diag_diff += fine_edge(op, 1, cell, cell + nx);
+            const double gz_minus = (z > 0) ? fine_edge(op, 2, cell - plane, cell) : 0.0;
+            const double gz_plus = (z + 1 < nz) ? fine_edge(op, 2, cell, cell + plane) : 0.0;
+            diag_diff += gz_minus + gz_plus;
+            B[0] += diag_diff;
+            B[4] += diag_diff;
+            B[8] += diag_diff;
+
+            double A[9]{-gz_minus, 0.0, 0.0, 0.0, -gz_minus, 0.0, 0.0, 0.0, -gz_minus};
+            double C[9]{-gz_plus, 0.0, 0.0, 0.0, -gz_plus, 0.0, 0.0, 0.0, -gz_plus};
+
+            if (op.interface_row_offsets != nullptr) {
+                const uint64_t begin = op.interface_row_offsets[cell];
+                const uint64_t end = op.interface_row_offsets[cell + 1];
+                for (uint64_t entry = begin; entry < end; ++entry) {
+                    const uint64_t col_cell = op.interface_columns[entry];
+                    if (col_cell == cell) {
+                        for (uint32_t k = 0; k < 9; ++k)
+                            B[k] += op.interface_blocks_soa[
+                                uint64_t(k) * op.interface_nonzeros + entry];
+                    } else if (z > 0 && col_cell == cell - plane) {
+                        for (uint32_t k = 0; k < 9; ++k)
+                            A[k] += op.interface_blocks_soa[
+                                uint64_t(k) * op.interface_nonzeros + entry];
+                    } else if (z + 1 < nz && col_cell == cell + plane) {
+                        for (uint32_t k = 0; k < 9; ++k)
+                            C[k] += op.interface_blocks_soa[
+                                uint64_t(k) * op.interface_nonzeros + entry];
+                    }
+                }
+            }
+
+            double w[3]{r[0], r[1], r[2]};
+            if (z > 0) {
+                const double *u_prev = u_prime[z - 1];
+                for (uint32_t row = 0; row < 3; ++row) {
+                    const double a0 = A[3 * row + 0];
+                    const double a1 = A[3 * row + 1];
+                    const double a2 = A[3 * row + 2];
+                    w[row] -= a0 * y_rhs[z - 1][0] + a1 * y_rhs[z - 1][1] +
+                              a2 * y_rhs[z - 1][2];
+                    for (uint32_t c = 0; c < 3; ++c) {
+                        B[3 * row + c] -= a0 * u_prev[0 * 3 + c] +
+                                          a1 * u_prev[1 * 3 + c] +
+                                          a2 * u_prev[2 * 3 + c];
+                    }
+                }
+            }
+
+            double inv_m[9];
+            invert_3x3(B, inv_m);
+            for (uint32_t row = 0; row < 3; ++row) {
+                y_rhs[z][row] = inv_m[3 * row + 0] * w[0] +
+                                inv_m[3 * row + 1] * w[1] +
+                                inv_m[3 * row + 2] * w[2];
+            }
+            if (z + 1 < nz) {
+                double *u_cur = u_prime[z];
+                for (uint32_t row = 0; row < 3; ++row) {
+                    const double m0 = inv_m[3 * row + 0];
+                    const double m1 = inv_m[3 * row + 1];
+                    const double m2 = inv_m[3 * row + 2];
+                    for (uint32_t c = 0; c < 3; ++c) {
+                        u_cur[3 * row + c] = m0 * C[0 * 3 + c] +
+                                             m1 * C[1 * 3 + c] +
+                                             m2 * C[2 * 3 + c];
+                    }
+                }
+            }
+        }
+
+        // Back-substitution along z = nz - 1 .. 0.
+        double x_sol[3]{y_rhs[nz - 1][0], y_rhs[nz - 1][1], y_rhs[nz - 1][2]};
+        const uint64_t top_cell = col + uint64_t(nz - 1) * plane;
+        for (uint32_t c = 0; c < 3; ++c) {
+            const uint64_t idx = uint64_t(c) * cells + top_cell;
+            if constexpr (Accumulate)
+                output[idx] += scale * x_sol[c];
+            else
+                output[idx] = scale * x_sol[c];
+        }
+        for (int z = int(nz) - 2; z >= 0; --z) {
+            const double *u_cur = u_prime[z];
+            double next_x[3];
+            for (uint32_t row = 0; row < 3; ++row) {
+                next_x[row] = y_rhs[z][row] -
+                              (u_cur[3 * row + 0] * x_sol[0] +
+                               u_cur[3 * row + 1] * x_sol[1] +
+                               u_cur[3 * row + 2] * x_sol[2]);
+            }
+            x_sol[0] = next_x[0];
+            x_sol[1] = next_x[1];
+            x_sol[2] = next_x[2];
+            const uint64_t cell = col + uint64_t(z) * plane;
+            for (uint32_t c = 0; c < 3; ++c) {
+                const uint64_t idx = uint64_t(c) * cells + cell;
+                if constexpr (Accumulate)
+                    output[idx] += scale * x_sol[c];
+                else
+                    output[idx] = scale * x_sol[c];
+            }
+        }
     }
     grid_group.sync();
 }
@@ -823,12 +992,21 @@ __device__ void amg_precondition(const Operator &op,
             ? requested_level_count
             : hierarchy.level_count;
     const uint64_t fine_cells = hierarchy.levels[0].cells;
-    for (uint64_t i = grid_group.thread_rank(); i < 3 * fine_cells;
-         i += grid_group.size())
-        output[i] = 0.0;
-    grid_group.sync();
-    for (uint32_t sweep = 0; sweep < kFineSmoothingSweeps; ++sweep)
-        fine_block_jacobi_sweep(op, input, output, scratch, grid_group);
+    const bool use_zline =
+        op.grid[2] >= 2 && op.grid[2] <= kMaxZLineDepth;
+    if (use_zline) {
+        // One damped exact Z-column 3x3 block-Thomas pre-smooth from x = 0
+        // (zero apply_fine calls), capturing vertical diffusion, R_J/R_phi,
+        // and asymmetric z<->z+-1 mixing-conductance interface blocks.
+        zline_block_thomas<false>(op, input, output, kZLineWeight, grid_group);
+    } else {
+        for (uint64_t i = grid_group.thread_rank(); i < 3 * fine_cells;
+             i += grid_group.size())
+            output[i] = 0.0;
+        grid_group.sync();
+        for (uint32_t sweep = 0; sweep < kFineSmoothingSweeps; ++sweep)
+            fine_block_jacobi_sweep(op, input, output, scratch, grid_group);
+    }
     if (level_count <= 1) return;
 
     // Multiplicative V-cycle: restrict the residual after the fine 3x3
@@ -966,8 +1144,17 @@ __device__ void amg_precondition(const Operator &op,
                           3 * hierarchy.levels[1].cells;
     prolong_geometric(level_one_x, hierarchy.levels[1], output, fine_cells,
                       op.grid, grid_group);
-    for (uint32_t sweep = 0; sweep < kFineSmoothingSweeps; ++sweep)
-        fine_block_jacobi_sweep(op, input, output, scratch, grid_group);
+    if (use_zline) {
+        apply_fine(op, output, scratch, grid_group);
+        for (uint64_t i = grid_group.thread_rank(); i < 3 * fine_cells;
+             i += grid_group.size())
+            scratch[i] = input[i] - scratch[i];
+        grid_group.sync();
+        zline_block_thomas<true>(op, scratch, output, kZLineWeight, grid_group);
+    } else {
+        for (uint32_t sweep = 0; sweep < kFineSmoothingSweeps; ++sweep)
+            fine_block_jacobi_sweep(op, input, output, scratch, grid_group);
+    }
     if (up_phase_residuals != nullptr) {
         apply_fine(op, output, scratch, grid_group);
         for (uint64_t i = grid_group.thread_rank(); i < 3 * fine_cells;

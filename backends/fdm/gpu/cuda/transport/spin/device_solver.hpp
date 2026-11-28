@@ -80,6 +80,16 @@ struct SparseState {
     uint64_t cached_cold_interface_count = 0;
     memory::UpperBound cached_cold_memory{};
     bool force_hierarchy_refresh = false;
+    bool static_assembly_valid = false;
+    bool static_rhs_valid = false;
+    bool has_dirichlet_boundary = false;
+    uint64_t static_operator_revision = 0;
+    const void *static_geometry_token = nullptr;
+    const double *static_accepted_jx = nullptr;
+    const double *static_accepted_jy = nullptr;
+    const double *static_accepted_jz = nullptr;
+    const double *static_accepted_delta_v = nullptr;
+    uint8_t static_snapshot_digest[32]{};
 };
 
 struct SolveInput {

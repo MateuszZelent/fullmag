@@ -813,6 +813,9 @@ __device__ void build_rhs(const SolveInput &in, double *rhs, uint64_t unknowns) 
 
 // Both digest kernels are launched with complete 32-thread warps.
 inline constexpr uint32_t kDigestThreads = 256;
+inline constexpr unsigned long long kDigestFlagNonFinite = 1ULL << 0;
+inline constexpr unsigned long long kDigestFlagRhsDependsOnM = 1ULL << 1;
+inline constexpr unsigned long long kDigestFlagHasDirichletBoundary = 1ULL << 2;
 
 __device__ void add_warp_digest_words(const unsigned long long (&sums)[4],
                                       unsigned long long *digest) {
@@ -828,6 +831,27 @@ __device__ void add_warp_digest_words(const unsigned long long (&sums)[4],
     }
 }
 
+__device__ void accumulate_cell_m_digest(uint64_t cell, const double m[3],
+                                         unsigned long long (&sums)[4]) {
+    for (uint32_t component = 0; component < 3; ++component) {
+        const double value = m[component];
+        unsigned long long mixed = __double_as_longlong(value) ^
+            (UINT64_C(0x9e3779b97f4a7c15) * (component + 1)) ^
+            (UINT64_C(0xd6e8feb86659fd93) * (cell + 1));
+        mixed ^= mixed >> 30;
+        mixed *= UINT64_C(0xbf58476d1ce4e5b9);
+        mixed ^= mixed >> 27;
+        mixed *= UINT64_C(0x94d049bb133111eb);
+        mixed ^= mixed >> 31;
+        for (uint32_t lane = 0; lane < 4; ++lane) {
+            unsigned long long lane_value = mixed ^
+                (UINT64_C(0x517cc1b727220a95) * (lane + 1));
+            lane_value ^= lane_value >> (13 + lane);
+            sums[lane] += lane_value;
+        }
+    }
+}
+
 __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
                                              double *conductivity,
                                              double *local, double *rhs,
@@ -835,6 +859,7 @@ __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
     const uint64_t cells = in.grid[0] * in.grid[1] * in.grid[2];
     const double volume = in.cell_size[0] * in.cell_size[1] * in.cell_size[2];
     unsigned long long sums[4]{};
+    unsigned long long local_flags = 0ULL;
     for (uint64_t cell = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          cell < cells; cell += uint64_t(blockDim.x) * gridDim.x) {
         const auto *cell_record = spin_cell(in, cell);
@@ -852,26 +877,10 @@ __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
         const double m[3]{in.m_stage[cell], in.m_stage[cells + cell],
                           in.m_stage[2 * cells + cell]};
         if (!isfinite(m[0]) || !isfinite(m[1]) || !isfinite(m[2])) {
-            atomicExch(digest + 4, 1ULL);
+            local_flags |= kDigestFlagNonFinite;
             continue;
         }
-        for (uint32_t component = 0; component < 3; ++component) {
-            const double value = m[component];
-            unsigned long long mixed = __double_as_longlong(value) ^
-                (UINT64_C(0x9e3779b97f4a7c15) * (component + 1)) ^
-                (UINT64_C(0xd6e8feb86659fd93) * (cell + 1));
-            mixed ^= mixed >> 30;
-            mixed *= UINT64_C(0xbf58476d1ce4e5b9);
-            mixed ^= mixed >> 27;
-            mixed *= UINT64_C(0x94d049bb133111eb);
-            mixed ^= mixed >> 31;
-            for (uint32_t lane = 0; lane < 4; ++lane) {
-                unsigned long long lane_value = mixed ^
-                    (UINT64_C(0x517cc1b727220a95) * (lane + 1));
-                lane_value ^= lane_value >> (13 + lane);
-                sums[lane] += lane_value;
-            }
-        }
+        accumulate_cell_m_digest(cell, m, sums);
         const double sf = material->spin_flip_length > 0.0
             ? material->spin_conductivity /
                   (2.0 * material->spin_flip_length * material->spin_flip_length) : 0.0;
@@ -894,6 +903,9 @@ __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
         const double area[3]{in.cell_size[1]*in.cell_size[2],
                              in.cell_size[0]*in.cell_size[2],
                              in.cell_size[0]*in.cell_size[1]};
+        if (material->polarization != 0.0) {
+            local_flags |= kDigestFlagRhsDependsOnM;
+        }
         for (uint32_t axis=0; axis<3; ++axis) for (int32_t side : {-1,1}) {
             const bool exterior = (side < 0 && coordinate[axis] == 0) ||
                                   (side > 0 && coordinate[axis] + 1 == extent[axis]);
@@ -902,6 +914,7 @@ __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
                 const auto *face_record = boundary(in, axis, side, cell);
                 if (face_record == nullptr || face_record->kind ==
                     FULLMAG_FDM_GPU_TRANSPORT_SPIN_BOUNDARY_INSULATING) continue;
+                local_flags |= kDigestFlagHasDirichletBoundary;
                 const uint64_t face = face_index(in, axis, x,y,z,
                     side < 0 ? 0 : extent[axis]);
                 constitutive_source(in, axis, cell, accepted_current(in,axis)[face], source);
@@ -926,6 +939,9 @@ __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
                 const auto *iface=interface_at(in,axis,face);
                 if (iface != nullptr && iface->kind ==
                     FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2) {
+                    if (iface->G_up != iface->G_down) {
+                        local_flags |= kDigestFlagRhsDependsOnM;
+                    }
                     double nf[3]{},pf[3]{},incoming[3]{},backflow[3]{},absorbed[3]{};
                     mixing_flux(in,*iface,nullptr,true,nf,pf,incoming,backflow,absorbed,nullptr);
                     for(uint32_t c=0;c<3;++c) source[c]=side<0?pf[c]:nf[c];
@@ -936,6 +952,113 @@ __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
                 rhs[uint64_t(c)*cells+cell] -= sign*area[axis]*source[c]/volume;
         }
     }
+    if (local_flags != 0ULL) atomicOr(digest + 4, local_flags);
+    add_warp_digest_words(sums, digest);
+}
+
+__global__ void update_dynamic_sparse_cells_kernel(
+    SolveInput in, const uint8_t *active, double *local, double *rhs,
+    bool static_rhs_valid, bool has_dirichlet_boundary,
+    unsigned long long *digest) {
+    const uint64_t cells = in.grid[0] * in.grid[1] * in.grid[2];
+    const double volume = in.cell_size[0] * in.cell_size[1] * in.cell_size[2];
+    unsigned long long sums[4]{};
+    unsigned long long local_flags = 0ULL;
+    for (uint64_t cell = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         cell < cells; cell += uint64_t(blockDim.x) * gridDim.x) {
+        if (active[cell] == 0) continue;
+
+        const double m[3]{in.m_stage[cell], in.m_stage[cells + cell],
+                          in.m_stage[2 * cells + cell]};
+        if (!isfinite(m[0]) || !isfinite(m[1]) || !isfinite(m[2])) {
+            local_flags |= kDigestFlagNonFinite;
+            continue;
+        }
+        accumulate_cell_m_digest(cell, m, sums);
+
+        const auto *cell_record = spin_cell(in, cell);
+        const auto *material = spin_material(in, cell_record->material_index);
+        const bool local_depends_on_m =
+            material->exchange_length > 0.0 || material->dephasing_length > 0.0;
+        if (!local_depends_on_m && static_rhs_valid) continue;
+
+        if (local_depends_on_m) {
+            const double sf = material->spin_flip_length > 0.0
+                ? material->spin_conductivity /
+                      (2.0 * material->spin_flip_length * material->spin_flip_length) : 0.0;
+            const double ex = material->exchange_length > 0.0
+                ? material->spin_conductivity /
+                      (2.0 * material->exchange_length * material->exchange_length) : 0.0;
+            const double dp = material->dephasing_length > 0.0
+                ? material->spin_conductivity /
+                      (2.0 * material->dephasing_length * material->dephasing_length) : 0.0;
+            const double cross[9]{0.0,m[2],-m[1], -m[2],0.0,m[0], m[1],-m[0],0.0};
+            for (uint32_t row = 0; row < 3; ++row)
+                for (uint32_t column = 0; column < 3; ++column)
+                    local[(row * 3 + column) * cells + cell] =
+                        (row == column ? sf + dp : 0.0) - dp * m[row] * m[column] +
+                        ex * cross[row * 3 + column];
+        }
+
+        if (!static_rhs_valid || (local_depends_on_m && has_dirichlet_boundary)) {
+            uint64_t x=0,y=0,z=0; coordinates(in, cell, &x, &y, &z);
+            const uint64_t coordinate[3]{x,y,z};
+            const uint64_t extent[3]{in.grid[0],in.grid[1],in.grid[2]};
+            const double area[3]{in.cell_size[1]*in.cell_size[2],
+                                 in.cell_size[0]*in.cell_size[2],
+                                 in.cell_size[0]*in.cell_size[1]};
+            if (!static_rhs_valid) {
+                for (uint32_t c = 0; c < 3; ++c)
+                    rhs[uint64_t(c) * cells + cell] = 0.0;
+            }
+            for (uint32_t axis=0; axis<3; ++axis) for (int32_t side : {-1,1}) {
+                const bool exterior = (side < 0 && coordinate[axis] == 0) ||
+                                      (side > 0 && coordinate[axis] + 1 == extent[axis]);
+                if (static_rhs_valid && !exterior) continue;
+                double source[3]{};
+                if (exterior) {
+                    const auto *face_record = boundary(in, axis, side, cell);
+                    if (face_record == nullptr || face_record->kind ==
+                        FULLMAG_FDM_GPU_TRANSPORT_SPIN_BOUNDARY_INSULATING) continue;
+                    const double coefficient = material->spin_conductivity /
+                                               (in.cell_size[axis]*in.cell_size[axis]);
+                    if (local_depends_on_m) {
+                        for (uint32_t c=0;c<3;++c)
+                            local[(c*3+c)*cells+cell] += coefficient;
+                    }
+                    if (static_rhs_valid) continue;
+                    const uint64_t face = face_index(in, axis, x,y,z,
+                        side < 0 ? 0 : extent[axis]);
+                    constitutive_source(in, axis, cell, accepted_current(in,axis)[face], source);
+                    if (face_record->kind ==
+                        FULLMAG_FDM_GPU_TRANSPORT_SPIN_BOUNDARY_SPECIFIED_POTENTIAL) {
+                        for (uint32_t c=0;c<3;++c) {
+                            rhs[uint64_t(c)*cells+cell] += coefficient *
+                                                           face_record->potential_xyz[c];
+                        }
+                    }
+                } else {
+                    uint64_t nc[3]{x,y,z}; nc[axis] = uint64_t(int64_t(nc[axis])+side);
+                    const uint64_t neighbor=cell_index(in,nc[0],nc[1],nc[2]);
+                    const uint64_t negative=side<0?neighbor:cell;
+                    const uint64_t positive=side<0?cell:neighbor;
+                    const uint64_t face=face_index(in,axis,x,y,z,
+                        side<0?coordinate[axis]:coordinate[axis]+1);
+                    const auto *iface=interface_at(in,axis,face);
+                    if (iface != nullptr && iface->kind ==
+                        FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2) {
+                        double nf[3]{},pf[3]{},incoming[3]{},backflow[3]{},absorbed[3]{};
+                        mixing_flux(in,*iface,nullptr,true,nf,pf,incoming,backflow,absorbed,nullptr);
+                        for(uint32_t c=0;c<3;++c) source[c]=side<0?pf[c]:nf[c];
+                    } else source_flux(in,axis,negative,positive,face,source);
+                }
+                const double sign=side<0?-1.0:1.0;
+                for(uint32_t c=0;c<3;++c)
+                    rhs[uint64_t(c)*cells+cell] -= sign*area[axis]*source[c]/volume;
+            }
+        }
+    }
+    if (local_flags != 0ULL) atomicOr(digest + 4, local_flags);
     add_warp_digest_words(sums, digest);
 }
 
@@ -2375,8 +2498,26 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
     }
     const uint32_t blocks = static_cast<uint32_t>(
         std::min<uint64_t>(65535, (cells + kDigestThreads - 1) / kDigestThreads));
-    assemble_sparse_cells_kernel<<<blocks,kDigestThreads,0,input.stream>>>(input,s.active,
-        s.spin_conductivity,s.local_block_soa,s.rhs_soa,s.digest_accumulator);
+    const bool reuse_static_assembly =
+        !rebuild_storage &&
+        state.static_assembly_valid &&
+        state.static_operator_revision == input.operator_revision &&
+        state.static_geometry_token == input.payloads[0] &&
+        state.static_accepted_jx == input.accepted_jx &&
+        state.static_accepted_jy == input.accepted_jy &&
+        state.static_accepted_jz == input.accepted_jz &&
+        state.static_accepted_delta_v == input.accepted_interface_delta_trace_v &&
+        std::memcmp(state.static_snapshot_digest, input.accepted_snapshot_digest, 32) == 0;
+    if (reuse_static_assembly) {
+        update_dynamic_sparse_cells_kernel<<<blocks, kDigestThreads, 0, input.stream>>>(
+            input, s.active, s.local_block_soa, s.rhs_soa,
+            state.static_rhs_valid, state.has_dirichlet_boundary,
+            s.digest_accumulator);
+    } else {
+        assemble_sparse_cells_kernel<<<blocks, kDigestThreads, 0, input.stream>>>(
+            input, s.active, s.spin_conductivity, s.local_block_soa, s.rhs_soa,
+            s.digest_accumulator);
+    }
     if(interface_entries) assemble_sparse_interfaces_kernel<<<uint32_t((interface_entries+255)/256),256,0,input.stream>>>(
         input,s.interface_record_indices,s.interface_roles,interface_entries,s.interface_blocks_soa);
     unsigned long long digest_words[5]{};
@@ -2385,7 +2526,21 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
        cudaStreamSynchronize(input.stream)!=cudaSuccess) {
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
-    if(digest_words[4]!=0) return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
+    if((digest_words[4] & kDigestFlagNonFinite) != 0)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
+    if (!reuse_static_assembly) {
+        state.static_assembly_valid = true;
+        state.static_rhs_valid = (digest_words[4] & kDigestFlagRhsDependsOnM) == 0;
+        state.has_dirichlet_boundary =
+            (digest_words[4] & kDigestFlagHasDirichletBoundary) != 0;
+        state.static_operator_revision = input.operator_revision;
+        state.static_geometry_token = input.payloads[0];
+        state.static_accepted_jx = input.accepted_jx;
+        state.static_accepted_jy = input.accepted_jy;
+        state.static_accepted_jz = input.accepted_jz;
+        state.static_accepted_delta_v = input.accepted_interface_delta_trace_v;
+        std::memcpy(state.static_snapshot_digest, input.accepted_snapshot_digest, 32);
+    }
     trace_phase("assembly_and_digest");
     sparse::Operator op{};
     for(uint32_t a=0;a<3;++a){op.grid[a]=input.grid[a];op.cell_size[a]=input.cell_size[a];}
