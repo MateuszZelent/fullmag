@@ -4773,6 +4773,7 @@ typedef struct fullmag_fem_mechanics_ext_v1 {
     uint64_t drive_envelope_count;
     const fullmag_fem_mech_load_desc_v1 *loads;
     uint64_t load_count;
+    double mech_abs_tol;               /* Task 11 append-only: tau_abs (<= 0 => default 1e-18) */
 } fullmag_fem_mechanics_ext_v1;
 
 FULLMAG_FEM_API int fullmag_fem_backend_configure_mechanics_ext_v1(
@@ -4815,6 +4816,13 @@ FULLMAG_FEM_API int fullmag_fem_backend_copy_mech_vertex_to_parent_v1(
 );
 
 FULLMAG_FEM_API int fullmag_fem_cpu_mechanics_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_json_capacity
+);
+
+/* ── Append-only Task 11 FEM GPU Mechanics Probe ABI ── */
+FULLMAG_FEM_API int fullmag_fem_gpu_mechanics_probe_v1(
     const char *case_name,
     char *out_json,
     uint64_t out_json_capacity

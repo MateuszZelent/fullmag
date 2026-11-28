@@ -16,6 +16,7 @@
 #include "gpu/cuda/integrators/rk/rk_step_transaction_device.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_stats_publication.hpp"
 #include "gpu/cuda/demag_poisson/hypre_stream_interop.hpp"
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 #include "gpu/cuda/runtime/performance_counters.hpp"
 
 #include <cuda_runtime.h>
@@ -512,6 +513,12 @@ bool finalize_step_stats_impl(
         timings.demag_energy_wall_time_ns;
     timing_delta.rhs_elapsed_ns = timings.rhs_wall_time_ns;
     gpu_performance_note(ctx.gpu_state.performance_counters, timing_delta);
+
+    if (gpu_mechanics_is_active(ctx)) {
+        if (!refresh_gpu_mechanics_energies(ctx, reason)) {
+            return false;
+        }
+    }
 
     std::array<double, kGpuFinalScalarSlots> scalars{};
     std::copy_n(scalar_storage.begin(), kGpuFinalScalarSlots, scalars.begin());

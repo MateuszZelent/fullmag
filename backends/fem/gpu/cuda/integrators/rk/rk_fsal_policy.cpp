@@ -15,6 +15,7 @@
 #include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 
 #include <cstdint>
 
@@ -36,6 +37,7 @@ bool gpu_rk_rhs_allows_fsal_reuse(const Context &ctx)
         ctx.oersted.has_stage_callback ||
         ctx.stage_transport.has_stage_callback ||
         ctx.frozen_spins.enabled() ||
+        gpu_mechanics_is_active(ctx) ||
         ctx.gpu_state.device.mesh_regions.has_periodic_reduced_nodes) {
         return false;
     }
@@ -57,6 +59,7 @@ uint64_t gpu_rk_fsal_operator_signature(const Context &ctx) noexcept
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.anisotropy.uniaxial_enabled));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.anisotropy.cubic_enabled));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.magnetoelastic.enabled));
+    signature = mix_signature(signature, gpu_mechanics_config_signature(ctx));
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.zeeman.has_external_field));
     signature = mix_signature(signature, ctx.zeeman.regional_drive_revision);
     signature = mix_signature(signature, static_cast<uint64_t>(ctx.oersted.has_cylinder));

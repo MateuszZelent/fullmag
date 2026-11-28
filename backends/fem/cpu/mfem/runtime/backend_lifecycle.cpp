@@ -15,6 +15,9 @@
 #include "cpu/mfem/runtime/mfem_context.hpp"
 #include "core/fem_mesh.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_stats.hpp"
+#if FULLMAG_HAS_CUDA_RUNTIME
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
+#endif
 #include "gpu/cuda/runtime/performance_counters.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 #include "gpu/cuda/transfer/transfer_audit.hpp"
@@ -42,6 +45,7 @@ void destroy_backend_runtime(Context &ctx)
 {
     destroy_cpu_mechanics_runtime(ctx);
 #if FULLMAG_HAS_CUDA_RUNTIME
+    destroy_gpu_mechanics_runtime(ctx);
     gpu_rk_destroy_phase_timing_events(ctx);
 #endif
 #if FULLMAG_HAS_MFEM_STACK

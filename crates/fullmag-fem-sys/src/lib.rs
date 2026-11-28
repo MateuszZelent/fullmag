@@ -4048,6 +4048,7 @@ pub struct fullmag_fem_mechanics_ext_v1 {
     pub drive_envelope_count: u64,
     pub loads: *const fullmag_fem_mech_load_desc_v1,
     pub load_count: u64,
+    pub mech_abs_tol: f64,
 }
 
 #[repr(C)]
@@ -4087,6 +4088,11 @@ extern "C" {
         out_count: *mut u64,
     ) -> i32;
     pub fn fullmag_fem_cpu_mechanics_probe_v1(
+        case_name: *const c_char,
+        out_json: *mut c_char,
+        out_json_capacity: u64,
+    ) -> i32;
+    pub fn fullmag_fem_gpu_mechanics_probe_v1(
         case_name: *const c_char,
         out_json: *mut c_char,
         out_json_capacity: u64,

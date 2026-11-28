@@ -719,6 +719,12 @@ pub struct StepStats {
     pub e_total: f64,
     #[serde(default)]
     pub elastic_residual_norm: f64,
+    #[serde(default)]
+    pub mech_amg_coarse_relax_type: i32,
+    #[serde(default)]
+    pub mech_max_pcg_iters: u32,
+    #[serde(default)]
+    pub mech_dt_refactor_count: u32,
     pub max_dm_dt: f64,
     /// Maximum total dynamic RHS norm in 1/s.
     ///
@@ -1136,6 +1142,9 @@ impl Default for StepStats {
             e_kin_el: 0.0,
             e_total: 0.0,
             elastic_residual_norm: 0.0,
+            mech_amg_coarse_relax_type: 0,
+            mech_max_pcg_iters: 0,
+            mech_dt_refactor_count: 0,
             max_dm_dt: 0.0,
             max_rhs_norm_per_s: 0.0,
             max_rhs_all_norm_per_s: 0.0,

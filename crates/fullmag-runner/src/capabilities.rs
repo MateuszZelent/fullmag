@@ -1175,8 +1175,8 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
         },
         FemEngine::NativeGpu => BackendCapabilities {
             supports_frequency_response: DEFERRED_STUDY_CAPABILITY,
-            supports_coupled_magnetoelastic_quasistatic: DEFERRED_STUDY_CAPABILITY,
-            supports_coupled_magnetoelastic_elastodynamic: DEFERRED_STUDY_CAPABILITY,
+            supports_coupled_magnetoelastic_quasistatic: true,
+            supports_coupled_magnetoelastic_elastodynamic: true,
             supports_frequency_domain_elastodynamics: DEFERRED_STUDY_CAPABILITY,
             supports_coupled_eigenmodes: DEFERRED_STUDY_CAPABILITY,
             engine_id: RuntimeEngineId::FemNativeGpu,
@@ -1228,11 +1228,20 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 QuantityId::HAni,
                 QuantityId::HDmi,
                 QuantityId::HMel,
+                QuantityId::U,
+                QuantityId::UDot,
+                QuantityId::Eps,
+                QuantityId::Sigma,
                 QuantityId::EdenEx,
                 QuantityId::EdenDemag,
                 QuantityId::EdenExt,
                 QuantityId::EdenAni,
                 QuantityId::EdenDmi,
+                QuantityId::EdenEl,
+                QuantityId::EdenMel,
+                QuantityId::EdenKinEl,
+                QuantityId::OmegaRot,
+                QuantityId::SigmaRot,
                 QuantityId::EdenTotal,
             ]),
             scalar_outputs: vec![
@@ -1240,6 +1249,9 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 "E_demag".to_string(),
                 "E_ext".to_string(),
                 "E_rotated_dmi".to_string(),
+                "E_mel".to_string(),
+                "E_el".to_string(),
+                "E_kin_el".to_string(),
                 "E_total".to_string(),
             ],
             resolved_quantity_registry: None,
@@ -1751,6 +1763,7 @@ mod tests {
                 RuntimeEngineId::FdmCpuReference
                     | RuntimeEngineId::FdmCuda
                     | RuntimeEngineId::FemCpuNative
+                    | RuntimeEngineId::FemNativeGpu
             );
             assert_eq!(
                 capability.supports_coupled_magnetoelastic_quasistatic,

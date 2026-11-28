@@ -3597,10 +3597,10 @@ impl NativeFemBackend {
         plan: &fullmag_ir::FemPlanIR,
         eager_initial_effective_field: bool,
     ) -> Result<Self, RunError> {
-        let allow_cpu_mechanics = !native_fem_plan_requests_gpu_mfem_device(plan)
-            && plan.mfem_device_string.as_deref() == Some("cpu")
+        let allow_native_mechanics = (native_fem_plan_requests_gpu_mfem_device(plan)
+            || plan.mfem_device_string.as_deref() == Some("cpu"))
             && plan.precision == fullmag_ir::ExecutionPrecision::Double;
-        if !allow_cpu_mechanics {
+        if !allow_native_mechanics {
             crate::validate_fem_plan_mechanics_execution_support(plan)?;
         }
         if plan.gpu_bb_preconditioner.is_some()
@@ -4502,11 +4502,10 @@ impl NativeFemBackend {
         if mech.mode == fullmag_ir::FemMechanicalModeIR::PrescribedStrain {
             return Ok(());
         }
-        if native_fem_plan_requests_gpu_mfem_device(plan)
-            || plan.precision != fullmag_ir::ExecutionPrecision::Double
-        {
+        if plan.precision != fullmag_ir::ExecutionPrecision::Double {
             return Err(crate::fem_bidirectional_mechanics_pending_error());
         }
+        let is_gpu_plan = native_fem_plan_requests_gpu_mfem_device(plan);
 
         let mode_code: u32 = match mech.mode {
             fullmag_ir::FemMechanicalModeIR::PrescribedStrain => 1,
@@ -4558,9 +4557,11 @@ impl NativeFemBackend {
                 }
                 0
             }
-            // Map DirectCudssMkl -> kFemMechSolverMklPardiso (2) so C++ fails closed until Task 12
-            // instead of silently falling back to Auto!
-            fullmag_ir::FemMechanicalSolverKindIR::DirectCudssMkl => 2,
+            // Map DirectCudssMkl -> kFemMechSolverCudssDirect (1) on FEM GPU,
+            // or kFemMechSolverMklPardiso (2) on FEM CPU (fails closed until Task 12).
+            fullmag_ir::FemMechanicalSolverKindIR::DirectCudssMkl => {
+                if is_gpu_plan { 1 } else { 2 }
+            }
             fullmag_ir::FemMechanicalSolverKindIR::MpiSuperluDistMumps => 3,
             fullmag_ir::FemMechanicalSolverKindIR::PcgBoomeramgRbm => 4,
         };
@@ -5274,6 +5275,7 @@ impl NativeFemBackend {
                 load_descs.as_ptr()
             },
             load_count: load_descs.len() as u64,
+            mech_abs_tol: 1.0e-18,
         };
 
         let rc = unsafe {
@@ -5342,6 +5344,31 @@ impl NativeFemBackend {
             step_stats.e_kin_el = energies.e_kin_el_j;
             step_stats.e_mel = energies.e_mel_j;
             step_stats.elastic_residual_norm = energies.elastic_residual_norm;
+            let mut relax_type: i32 = 0;
+            let rc_amg = unsafe {
+                ffi::fullmag_fem_backend_get_gpu_mechanics_amg_coarse_relax_type_v1(
+                    self.handle,
+                    &mut relax_type,
+                )
+            };
+            if rc_amg == ffi::FULLMAG_FEM_OK {
+                step_stats.mech_amg_coarse_relax_type = relax_type;
+            }
+            let mut max_pcg: u32 = 0;
+            let mut dt_refactors: u32 = 0;
+            let mut max_rel_res: f64 = 0.0;
+            let rc_stats = unsafe {
+                ffi::fullmag_fem_backend_get_mechanics_solver_stats_v1(
+                    self.handle,
+                    &mut max_pcg,
+                    &mut dt_refactors,
+                    &mut max_rel_res,
+                )
+            };
+            if rc_stats == ffi::FULLMAG_FEM_OK {
+                step_stats.mech_max_pcg_iters = max_pcg;
+                step_stats.mech_dt_refactor_count = dt_refactors;
+            }
         }
         Ok(())
     }

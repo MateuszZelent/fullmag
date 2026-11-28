@@ -11,6 +11,7 @@
 
 #include "context.hpp"
 #include "gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.hpp"
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 
 #include <cuda_runtime.h>
 
@@ -42,8 +43,17 @@ bool gpu_rk_compute_magnetoelastic_field_contribution(
     const FemGpuComponentField &m,
     cudaStream_t stream,
     int n,
+    double evaluation_time_s,
     std::string &reason)
 {
+    if (gpu_mechanics_is_active(ctx)) {
+        auto &gpu = ctx.gpu_state.device;
+        if (gpu.fields.h_mel.x == nullptr || gpu.fields.h_mel.y == nullptr || gpu.fields.h_mel.z == nullptr) {
+            reason = "GPU RK bidirectional mechanics requires device-resident H_mel buffers";
+            return false;
+        }
+        return evaluate_gpu_mechanics_h_mel(ctx, m, evaluation_time_s, nullptr, false, false, reason);
+    }
     if (!ctx.magnetoelastic.enabled) {
         return true;
     }

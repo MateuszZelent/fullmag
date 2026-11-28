@@ -749,7 +749,7 @@ pub(crate) fn finalize_native_fem_relaxation(
                 final_stats.time,
                 final_stats.dt,
             )?)?;
-        } else if engine == FemEngine::CpuNative
+        } else if backend.has_cpu_mechanics()
             && super::snapshots::is_mechanics_field_snapshot(&name)
         {
             artifacts.record_field_snapshot(super::snapshots::build_mechanics_field_snapshot(
@@ -805,7 +805,7 @@ pub(crate) fn finalize_native_fem_relaxation(
                     final_stats.dt,
                 )?)?;
             }
-        } else if engine == FemEngine::CpuNative
+        } else if backend.has_cpu_mechanics()
             && super::snapshots::is_mechanics_field_snapshot(&schedule.name)
         {
             let snap = super::snapshots::build_mechanics_field_snapshot(

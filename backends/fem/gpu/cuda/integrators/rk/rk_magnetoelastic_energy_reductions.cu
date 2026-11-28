@@ -12,6 +12,7 @@
 #include "context.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_stats.hpp"
 #include "gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.hpp"
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 #include "gpu/cuda/reductions/reduction_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -47,6 +48,17 @@ bool gpu_rk_reduce_final_magnetoelastic_energy_terms(
     int blocks,
     std::string &reason)
 {
+    if (gpu_mechanics_is_active(ctx)) {
+        auto &gpu = ctx.gpu_state.device;
+        return evaluate_gpu_mechanics_h_mel(
+            ctx,
+            gpu.magnetization.m,
+            ctx.state.current_time,
+            gpu_rk_final_scalar_result(gpu, GpuFinalScalarSlot::MagnetoelasticEnergy),
+            true,
+            false,
+            reason);
+    }
     if (!ctx.magnetoelastic.enabled) {
         return true;
     }

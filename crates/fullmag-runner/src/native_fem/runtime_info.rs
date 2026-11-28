@@ -436,17 +436,17 @@ fn linear_solve_operator_bits_are_consistent(required_operator_mask: u64) -> boo
     let demag_solve = required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_DEMAG_SOLVE != 0;
     let mech_direct =
         required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE != 0;
+    let mech_frozen =
+        required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG != 0;
     let mech_krylov =
         required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG != 0;
     let mech_rhs =
         required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION != 0;
-    let mech_solve = mech_direct
-        || mech_krylov
-        || (required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG
-            != 0);
+    let mech_solve = mech_direct || mech_krylov || mech_frozen;
     !(krylov && direct)
         && (!direct || demag_solve)
         && !(mech_direct && mech_krylov)
+        && !(mech_frozen && mech_krylov)
         && (!mech_solve || mech_rhs)
 }
 

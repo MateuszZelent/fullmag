@@ -11,6 +11,7 @@
 #include "context.hpp"
 #include "gpu/cuda/demag_poisson/poisson.hpp"
 #include "gpu/cuda/exchange/exchange_plan.hpp"
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 
 #include <algorithm>
@@ -28,7 +29,7 @@ bool has_local_field_operator(const Context &ctx)
         ctx.dmi.bulk_enabled ||
         ctx.zeeman.has_external_field ||
         ctx.anisotropy.uniaxial_enabled || ctx.anisotropy.cubic_enabled ||
-        ctx.magnetoelastic.enabled ||
+        ctx.magnetoelastic.enabled || gpu_mechanics_is_active(ctx) ||
         ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
         ctx.thermal_brown.temperature > 0.0;
 }
@@ -68,6 +69,9 @@ uint64_t gpu_rk_required_operator_mask(const Context &ctx)
             FEM_GPU_OPERATOR_DEMAG_SOLVE |
             FEM_GPU_OPERATOR_DEMAG_RECOVERY |
             demag_linear_solve_operator(ctx);
+    }
+    if (gpu_mechanics_is_active(ctx)) {
+        mask |= gpu_mechanics_required_operator_mask(ctx);
     }
     return mask;
 }
@@ -164,7 +168,7 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
         reason = "GPU RK device-resident path requires device-resident mesh geometry for DMI";
         return plan;
     }
-    if (ctx.magnetoelastic.enabled) {
+    if (ctx.magnetoelastic.enabled && !gpu_mechanics_is_active(ctx)) {
         const uint64_t per_node_strain_len = static_cast<uint64_t>(ctx.mesh.n_nodes) * 6ull;
         if (ctx.magnetoelastic.uniform_strain && ctx.magnetoelastic.strain_voigt.size() < 6u) {
             reason = "GPU RK device-resident path requires magnetoelastic strain data";
@@ -181,6 +185,13 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
             reason = "GPU RK device-resident path requires device-resident per-node magnetoelastic strain";
             return plan;
         }
+    }
+    if (gpu_mechanics_is_active(ctx) &&
+        (ctx.gpu_state.device.fields.h_mel.x == nullptr ||
+         ctx.gpu_state.device.fields.h_mel.y == nullptr ||
+         ctx.gpu_state.device.fields.h_mel.z == nullptr)) {
+        reason = "GPU RK device-resident bidirectional mechanics requires device H_mel buffers";
+        return plan;
     }
     if ((ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field) && ctx.oersted.h_xyz.empty()) {
         reason = "GPU RK device-resident path requires precomputed Oersted field data";

@@ -784,12 +784,13 @@ bool validate_supported_physics_topology(
         return true;
     }
 
-    // CPU v2 magnetoelastic FEM plans explicitly support Prism6/Hex8 (MITC6/ANS + EAS-1)
+    // v2 magnetoelastic FEM plans explicitly support Prism6/Hex8 (MITC6/ANS + EAS-1)
     // and mixed mechanical/airbox topologies (Tet4/Prism6/Hex8 mechanical + Pyramid5/Tet4 air,
-    // strictly forbidding Pyramid5 inside non-air regions) in double precision on CPU.
+    // strictly forbidding Pyramid5 inside non-air regions) in double precision on CPU and CUDA GPU.
     const std::string mfem_device_early =
         plan.mfem_device_string != nullptr ? plan.mfem_device_string : "";
-    if (plan.has_magnetoelastic != 0 && mfem_device_early == "cpu") {
+    if (plan.has_magnetoelastic != 0 &&
+        (mfem_device_early == "cpu" || mfem_device_early == "cuda")) {
         const bool all_valid_cells = !ctx.mesh.cell_types.empty() &&
             std::all_of(ctx.mesh.cell_types.begin(), ctx.mesh.cell_types.end(), [](uint32_t t) {
                 return t == FULLMAG_FEM_CELL_TET4 || t == FULLMAG_FEM_CELL_PRISM6 ||

@@ -12,6 +12,7 @@
 #include "gpu/cuda/integrators/rk/rk_energy_reductions.hpp"
 #include "gpu/cuda/integrators/rk/rk_rhs_runtime.hpp"
 #include "gpu/cuda/integrators/rk/rk_scalar_readback.hpp"
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 #include "gpu/cuda/relaxation/pgbb_kernels.hpp"
 #include "gpu/cuda/reductions/reduction_kernels.hpp"
 
@@ -154,7 +155,8 @@ bool unpack_energy_snapshot(
     add(GpuFinalScalarSlot::DmiEnergy,
         ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled);
     add(GpuFinalScalarSlot::BulkDmiEnergy, ctx.dmi.bulk_enabled);
-    add(GpuFinalScalarSlot::MagnetoelasticEnergy, ctx.magnetoelastic.enabled);
+    add(GpuFinalScalarSlot::MagnetoelasticEnergy,
+        ctx.magnetoelastic.enabled || gpu_mechanics_is_active(ctx));
     if (!std::isfinite(snapshot.total_energy_j)) {
         reason = non_finite_reason;
         return false;
@@ -394,14 +396,30 @@ bool direct_difference(
         reason = "GPU direct minimizer representable-chord increment is non-finite";
         return false;
     }
+    double mech_primal_dual_delta = 0.0;
+    double mech_primal_dual_absolute = 0.0;
+    if (gpu_mechanics_is_active(ctx) &&
+        ctx.gpu_mechanics->mode == kFemMechModeQuasistatic) {
+        double e_mel_trial = 0.0;
+        if (!evaluate_gpu_mechanics_primal_dual_increment(
+                ctx, gpu.magnetization.m, mech_primal_dual_delta, e_mel_trial, reason)) {
+            return false;
+        }
+        mech_primal_dual_absolute =
+            std::abs(mech_primal_dual_delta) +
+            std::abs(base.terms_j[static_cast<size_t>(GpuFinalScalarSlot::MagnetoelasticEnergy)]) +
+            std::abs(e_mel_trial);
+    }
     const double local_delta =
         scalars[kGpuFinalScalarSlots + kDirectLocalDeltaTailSlot];
     const double local_absolute =
         scalars[kGpuFinalScalarSlots + kDirectLocalAbsoluteTailSlot];
     const double direct_delta =
-        local_delta + exchange_delta + interfacial_dmi_delta + bulk_dmi_delta;
+        local_delta + exchange_delta + interfacial_dmi_delta + bulk_dmi_delta +
+        mech_primal_dual_delta;
     const double direct_absolute =
-        local_absolute + exchange_absolute + interfacial_dmi_absolute + bulk_dmi_absolute;
+        local_absolute + exchange_absolute + interfacial_dmi_absolute + bulk_dmi_absolute +
+        mech_primal_dual_absolute;
     result.local_delta_j =
         scalars[kGpuFinalScalarSlots + kDirectLocalDeltaTailSlot];
     result.demag_delta_j =
@@ -444,6 +462,7 @@ bool direct_difference(
         relaxation::reduction_roundoff_bound(reduction_counts.exchange) * exchange_absolute +
         relaxation::reduction_roundoff_bound(reduction_counts.interfacial_dmi) * interfacial_dmi_absolute +
         relaxation::reduction_roundoff_bound(reduction_counts.bulk_dmi) * bulk_dmi_absolute +
+        relaxation::reduction_roundoff_bound(8u) * mech_primal_dual_absolute +
         relaxation::reduction_roundoff_bound(4u) * direct_absolute;
     const double endpoint_roundoff_bound =
         relaxation::reduction_roundoff_bound(2u) *
@@ -528,7 +547,11 @@ GpuEnergyIncrementOwner gpu_energy_increment_owner(
             ? GpuEnergyIncrementOwner::Direct
             : GpuEnergyIncrementOwner::NotEnergy;
     case GpuFinalScalarSlot::MagnetoelasticEnergy:
-        return ctx.magnetoelastic.enabled
+        if (gpu_mechanics_is_active(ctx) &&
+            ctx.gpu_mechanics->mode == kFemMechModeQuasistatic) {
+            return GpuEnergyIncrementOwner::Direct;
+        }
+        return (ctx.magnetoelastic.enabled || gpu_mechanics_is_active(ctx))
             ? GpuEnergyIncrementOwner::EndpointResidual
             : GpuEnergyIncrementOwner::NotEnergy;
     case GpuFinalScalarSlot::MaxRhs:

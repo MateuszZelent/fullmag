@@ -540,6 +540,13 @@ fn main() -> Result<()> {
                 println!("{payload}");
             }
         }
+        Command::FemGpuMechanicsProbe { case } => {
+            let payload = fullmag_runner::run_fem_gpu_mechanics_probe(&case)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            if !payload.is_empty() {
+                println!("{payload}");
+            }
+        }
         Command::RunScriptAccepted { script, project, execution_profile, resources, idempotency_key, api_url, submit_only, prepare_only } => {
             let result=accepted_script_run::submit_script(&script,&project,&execution_profile,&resources,&idempotency_key,api_url.as_deref(),submit_only,prepare_only)?;
             println!("{}",serde_json::to_string_pretty(&result)?);
@@ -1101,6 +1108,9 @@ fn direct_run_summary(
         "final_e_el": result.steps.last().map(|step| step.e_el),
         "final_e_kin_el": result.steps.last().map(|step| step.e_kin_el),
         "final_elastic_residual_norm": result.steps.last().map(|step| step.elastic_residual_norm),
+        "mech_amg_coarse_relax_type": result.steps.last().map(|step| step.mech_amg_coarse_relax_type),
+        "mech_max_pcg_iters": result.steps.last().map(|step| step.mech_max_pcg_iters),
+        "mech_dt_refactor_count": result.steps.last().map(|step| step.mech_dt_refactor_count),
         "backend_create_wall_time_ns": result
             .steps
             .iter()
@@ -1175,6 +1185,7 @@ fn is_script_mode(raw_args: &[OsString]) -> bool {
         "fdm-gpu-mechanics-probe",
         "fdm-cpu-hpc-probe",
         "fem-cpu-mechanics-probe",
+        "fem-gpu-mechanics-probe",
         "resume-json",
         "resolve-runtime-invocation",
         "__eigen-k-worker",

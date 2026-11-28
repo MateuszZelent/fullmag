@@ -543,9 +543,9 @@ def test_6_e2e_audit2_active_passive_jump_and_sign_flip_and_pgbb_relax() -> None
 
 
 def test_7_fail_closed_guards() -> None:
-    print("[7/10] Verifying FEM GPU bidirectional mechanics stays strictly fail-closed...")
-    prob_gpu = _build_fem_sdk_ir(
-        name="t10_gpu_fail_closed",
+    print("[7/10] Verifying unsupported FEM GPU single-precision mechanics stays strictly fail-closed...")
+    prob_gpu_f32 = _build_fem_sdk_ir(
+        name="t10_gpu_f32_fail_closed",
         device="gpu",
         size=(20e-9, 10e-9, 10e-9),
         grid=(2, 1, 1),
@@ -553,16 +553,20 @@ def test_7_fail_closed_guards() -> None:
         until_s=1.0e-12,
         fixed_dt=5.0e-13,
     )
-    rc, _, stdout, stderr, _ = run_problem_json_direct(prob_gpu, 1.0e-12, expect_ok=False)
+    prob_gpu_f32["backend_policy"]["execution_precision"] = "single"
+    prob_gpu_f32.setdefault("problem_meta", {}).setdefault("runtime_metadata", {}).setdefault(
+        "runtime_selection", {}
+    )["execution_precision"] = "single"
+    rc, _, stdout, stderr, _ = run_problem_json_direct(prob_gpu_f32, 1.0e-12, expect_ok=False)
     combined = (stdout + "\n" + stderr).lower()
     assert rc != 0
     assert (
         "fem_bidirectional_mechanics_pending_task10_task11" in combined
+        or "single" in combined
         or "fem gpu" in combined
-        or "task 11" in combined
         or "unavailable" in combined
-    ), f"Unexpected FEM GPU fail-closed error: {combined}"
-    print("  PASS: FEM GPU bidirectional mechanics strictly fail-closed")
+    ), f"Unexpected FEM GPU single-precision fail-closed error: {combined}"
+    print("  PASS: FEM GPU single-precision bidirectional mechanics strictly fail-closed")
 
 
 def test_8_fix_round1_kernel_probes() -> None:

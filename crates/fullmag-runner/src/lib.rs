@@ -2898,10 +2898,10 @@ pub fn validate_execution_plan_mechanics_support_for_device(
                     crate::solver_runtime::selection::effective_fem_device_request_for_plan(
                         problem, fem,
                     );
-                let fem_cpu_ok = fem_requested_device == "cpu"
+                let fem_ok = matches!(fem_requested_device.as_str(), "cpu" | "gpu" | "auto")
                     && fem.precision == fullmag_ir::ExecutionPrecision::Double
                     && !is_hysteresis;
-                if !fem_cpu_ok {
+                if !fem_ok {
                     return Err(fem_bidirectional_mechanics_pending_error());
                 }
             }
@@ -2948,6 +2948,47 @@ pub fn run_fem_cpu_mechanics_probe(case: &str) -> Result<String, RunError> {
         Err(RunError {
             message:
                 "fullmag-runner built without fem-native/fem-gpu feature; FEM CPU mechanics probe unavailable"
+                    .to_string(),
+        })
+    }
+}
+
+/// Run a kernel-level native FEM GPU mechanics verification probe directly against
+/// the production CUDA classes (`GpuElasticCudssSolver`, `CeedElasticOperator`,
+/// `HypreElasticDeviceSolver`, `DeviceCsrTriple`, GPU PML/drives/Philox FDT/Defect-Corr).
+pub fn run_fem_gpu_mechanics_probe(case: &str) -> Result<String, RunError> {
+    #[cfg(feature = "fem-gpu")]
+    {
+        let c_case = std::ffi::CString::new(case).map_err(|_| RunError {
+            message: "FEM GPU mechanics probe case name contains interior NUL byte".to_string(),
+        })?;
+        let mut buf = vec![0u8; 131072];
+        let rc = unsafe {
+            fullmag_fem_sys::fullmag_fem_gpu_mechanics_probe_v1(
+                c_case.as_ptr(),
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len() as u64,
+            )
+        };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if rc != fullmag_fem_sys::FULLMAG_FEM_OK {
+            return Err(RunError {
+                message: if text.is_empty() {
+                    format!("fullmag_fem_gpu_mechanics_probe_v1 failed (rc={rc})")
+                } else {
+                    text
+                },
+            });
+        }
+        Ok(text)
+    }
+    #[cfg(not(feature = "fem-gpu"))]
+    {
+        let _ = case;
+        Err(RunError {
+            message:
+                "fullmag-runner built without fem-gpu feature; FEM GPU mechanics probe unavailable"
                     .to_string(),
         })
     }

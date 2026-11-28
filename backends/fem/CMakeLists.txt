@@ -376,6 +376,11 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/reductions/reduction_kernels.cu
             gpu/cuda/transfer/transfer_kernels.cu
             gpu/cuda/integrators/rk/rk_step.cu
+            gpu/cuda/mechanics/mechanical_state.cpp
+            gpu/cuda/mechanics/cudss_elastic_solver.cpp
+            gpu/cuda/mechanics/ceed_elastic_operator.cu
+            gpu/cuda/mechanics/hypre_elastic_device_solver.cpp
+            gpu/cuda/mechanics/mechanics_kernels.cu
         )
         if(FULLMAG_FEM_WITH_SLEPC)
             # The GPU modal lane calls PETSc/SLEPc directly.  Keep it out of
@@ -549,10 +554,24 @@ if(FULLMAG_USE_MFEM_STACK)
     if(FULLMAG_ENABLE_CUDA)
         target_compile_definitions(fullmag_fem PUBLIC FULLMAG_HAS_CUDA_RUNTIME=1)
         target_compile_definitions(fullmag_fem PUBLIC FULLMAG_HAS_CUSOLVER=1)
-        target_link_libraries(fullmag_fem PRIVATE CUDA::cudart CUDA::cusolver)
+        target_link_libraries(fullmag_fem PRIVATE CUDA::cudart CUDA::cusolver CUDA::cublas CUDA::cusparse CUDA::curand)
+        find_path(FULLMAG_CEED_INCLUDE_DIR ceed.h
+            HINTS "${CMAKE_PREFIX_PATH}" "/opt/fullmag-deps"
+            PATH_SUFFIXES include)
+        find_library(FULLMAG_CEED_LIBRARY ceed
+            HINTS "${CMAKE_PREFIX_PATH}" "/opt/fullmag-deps"
+            PATH_SUFFIXES lib lib64)
+        if(FULLMAG_CEED_INCLUDE_DIR AND FULLMAG_CEED_LIBRARY)
+            target_include_directories(fullmag_fem PRIVATE "${FULLMAG_CEED_INCLUDE_DIR}")
+            target_link_libraries(fullmag_fem PRIVATE "${FULLMAG_CEED_LIBRARY}")
+            target_compile_definitions(fullmag_fem PRIVATE FULLMAG_HAS_LIBCEED=1)
+        else()
+            target_compile_definitions(fullmag_fem PRIVATE FULLMAG_HAS_LIBCEED=0)
+        endif()
     else()
         target_compile_definitions(fullmag_fem PUBLIC FULLMAG_HAS_CUDA_RUNTIME=0)
         target_compile_definitions(fullmag_fem PUBLIC FULLMAG_HAS_CUSOLVER=0)
+        target_compile_definitions(fullmag_fem PRIVATE FULLMAG_HAS_LIBCEED=0)
     endif()
     if(TARGET MFEM::mfem)
         target_link_libraries(fullmag_fem PRIVATE MFEM::mfem)

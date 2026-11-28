@@ -12,8 +12,8 @@
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "documented",
-      "reason": "Mode 1 CUDA kernels source-visible in magnetoelastic_kernels.cu; GpuElasticCudssSolver, libCEED, and dual-path Hypre 3.1.0 planned in Task 11 (fail-closed at runtime)."
+      "status": "implemented",
+      "reason": "Executable GPU-resident GpuElasticCudssSolver (cuDSS Cholesky + CudssDeviceGraph + sync-free Frozen-Factor PCG with explicit Euclidean residual), CeedElasticOperator (libCEED PA + Hex27 LOR + Tet10/Prism15 p-MG), dual-path Hypre 3.1.0 GPU BoomerAMG (coarse_relax_type = 18, 6-RBM GM-2 migration), DeviceCsrTriple (without w_a), GPU ADE-CFS-PML/drives/Philox FDT/Defect-Correction RK45, and primal-dual PGBB/NCG implemented in backends/fem/gpu/cuda/mechanics/* with zero hot-loop compute H2D/D2H/host sync."
     },
     {
       "solver": "FDM",
@@ -43,6 +43,11 @@
         "source-fem-cpu-quasistatic",
         "source-fem-cpu-genalpha",
         "source-fem-cpu-runtime",
+        "source-fem-gpu-runtime",
+        "source-fem-gpu-cudss",
+        "source-fem-gpu-ceed",
+        "source-fem-gpu-hypre",
+        "source-fem-gpu-kernels",
         "source-ir-fem-plan",
         "source-bc-fem",
         "source-output-fem"
@@ -125,24 +130,54 @@
       "responsibility": "FEM CPU mechanics runtime lifecycle controller wired into Context, api.cpp, effective field, RK explicit stepping, and nodal observable export."
     },
     {
+      "id": "source-fem-gpu-runtime",
+      "path": "backends/fem/gpu/cuda/mechanics/mechanical_state.cpp",
+      "symbol": "configure_gpu_mechanics_from_abi",
+      "responsibility": "FEM GPU device-resident mechanics state, transactional GPU D2D snapshot/rollback, stiffness filter phi_stiff, primal-dual energy increment, and submesh export."
+    },
+    {
+      "id": "source-fem-gpu-cudss",
+      "path": "backends/fem/gpu/cuda/mechanics/cudss_elastic_solver.cpp",
+      "symbol": "run_frozen_pcg_device",
+      "responsibility": "GPU cuDSS SPD Cholesky solver (GpuElasticCudssSolver) with VRAM preflight, CudssElasticDeviceGraph capture, and sync-free CUBLAS_POINTER_MODE_DEVICE Frozen-Factor PCG with explicit Euclidean residual check."
+    },
+    {
+      "id": "source-fem-gpu-ceed",
+      "path": "backends/fem/gpu/cuda/mechanics/ceed_elastic_operator.cu",
+      "symbol": "build_coarse_sparse_matrix",
+      "responsibility": "libCEED partial-assembly elastic operator (CeedElasticOperator) with Hex27 LORDiscretization and Tet10/Prism15 P2->P1 p-MG coarse operator."
+    },
+    {
+      "id": "source-fem-gpu-hypre",
+      "path": "backends/fem/gpu/cuda/mechanics/hypre_elastic_device_solver.cpp",
+      "symbol": "setup_amg_path2_host_gm2_and_migrate",
+      "responsibility": "Dual-path Hypre 3.1.0 GPU BoomerAMG (HypreElasticDeviceSolver: Path I GPU-native elastodynamics PMIS NumFunctions=3; Path II GM-2 6*N_free_comp-RBM migration) with mandatory coarse_relax_type = 18 and zero hot-loop host transfers."
+    },
+    {
+      "id": "source-fem-gpu-kernels",
+      "path": "backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu",
+      "symbol": "launch_device_csr_triple_f_mel_kernel",
+      "responsibility": "DeviceCsrTriple variational force/adjoint kernels (strictly without w_a in f_mel), GPU ADE-CFS-PML, drives, Philox cuRAND FDT noise, Central Difference, Generalized-alpha, and nodal field reconstruction."
+    },
+    {
       "id": "source-ir-fem-plan",
       "path": "docs/specs/problem-ir-magnetoelastic-v1.md",
       "symbol": "DOC-ANCHOR:mel-ir-fem-submesh-solver-plan",
-      "responsibility": "Planned v2 FEM GPU (cuDSS, libCEED, dual-path Hypre 3.1.0) and MPI HPC (oneMKL PARDISO, 3-weight ParMETIS) contract.",
+      "responsibility": "Planned v2 MPI HPC (oneMKL PARDISO, 3-weight ParMETIS) contract.",
       "evidence_status": "planned_contract"
     },
     {
       "id": "source-bc-fem",
       "path": "docs/specs/mechanical-bc-policy-v0.md",
       "symbol": "DOC-ANCHOR:mel-bc-free-surface-and-interface",
-      "responsibility": "Planned v2 FEM GPU/MPI natural free-surface and FM/NM variational BC contract.",
+      "responsibility": "Planned v2 MPI natural free-surface and FM/NM variational BC contract.",
       "evidence_status": "planned_contract"
     },
     {
       "id": "source-output-fem",
       "path": "docs/specs/output-naming-policy-magnetoelastic-v1.md",
       "symbol": "DOC-ANCHOR:mel-output-canonical-fields-and-scalars",
-      "responsibility": "Planned v2 FEM GPU/MPI mechanical observable export contract.",
+      "responsibility": "Planned v2 MPI mechanical observable export contract.",
       "evidence_status": "planned_contract"
     }
   ],
@@ -155,7 +190,7 @@
         "si_unit": "$1$",
         "validation": "none, prescribed_strain, quasistatic, or elastodynamics",
         "meaning": "mechanical execution mode for the FEM run stage",
-        "backend_support": "FEM CPU (implemented), FEM GPU (planned v2)",
+        "backend_support": "FEM CPU (implemented), FEM GPU (implemented)",
         "problem_ir": "studies[].run.mechanics"
       },
       {
@@ -165,7 +200,7 @@
         "si_unit": "$1$",
         "validation": "auto, generalized_alpha, or central_difference",
         "meaning": "FEM elastodynamics time-integration scheme",
-        "backend_support": "FEM CPU (implemented), FEM GPU (planned v2)",
+        "backend_support": "FEM CPU (implemented), FEM GPU (implemented)",
         "problem_ir": "FemPlanIR.mechanical_plan.time_scheme"
       },
       {
@@ -175,7 +210,7 @@
         "si_unit": "$1$",
         "validation": "auto, direct, or iterative",
         "meaning": "requested mechanical linear solver policy (`direct` = cuDSS/PARDISO, `iterative` = libCEED+Hypre BoomerAMG)",
-        "backend_support": "FEM CPU (implemented), FEM GPU (planned v2)",
+        "backend_support": "FEM CPU (implemented), FEM GPU (implemented)",
         "problem_ir": "FemPlanIR.mechanical_plan.requested_linear_solver"
       },
       {
@@ -185,7 +220,7 @@
         "si_unit": "$1$",
         "validation": "finite elastic_rtol > 0",
         "meaning": "relative residual tolerance for quasistatic mechanical equilibrium",
-        "backend_support": "FEM CPU (implemented), FEM GPU (planned v2)",
+        "backend_support": "FEM CPU (implemented), FEM GPU (implemented)",
         "problem_ir": "studies[].relax.elastic_rtol"
       }
     ]

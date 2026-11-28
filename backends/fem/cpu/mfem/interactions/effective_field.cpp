@@ -19,6 +19,9 @@
 #include "cpu/mfem/interactions/exchange_runtime.hpp"
 #include "cpu/mfem/interactions/magnetoelastic.hpp"
 #include "cpu/mfem/mechanics/mechanics_runtime.hpp"
+#if FULLMAG_HAS_CUDA_RUNTIME
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
+#endif
 #include "cpu/mfem/interactions/oersted.hpp"
 #include "cpu/mfem/interactions/thermal_brown.hpp"
 #include "cpu/mfem/interactions/zeeman.hpp"
@@ -45,6 +48,9 @@ bool has_any_field_or_direct_torque_term(const Context &ctx)
         || ctx.stage_transport.has_stage_callback
         || ctx.magnetoelastic.enabled
         || (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active)
+#if FULLMAG_HAS_CUDA_RUNTIME
+        || gpu_mechanics_is_active(ctx)
+#endif
         || ctx.stt.zhang_li_enabled
         || ctx.stt.slonczewski_enabled
         || ctx.sot.enabled

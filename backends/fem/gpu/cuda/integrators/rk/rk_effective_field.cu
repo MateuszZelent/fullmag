@@ -15,6 +15,7 @@
 #include "gpu/cuda/fields/vector_field_kernels.hpp"
 #include "gpu/cuda/integrators/rk/rk_oersted_field.hpp"
 #include "gpu/cuda/interactions/zeeman/regional_field_kernels.cuh"
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 
 #include <cuda_runtime.h>
 
@@ -98,7 +99,7 @@ bool gpu_rk_accumulate_effective_field(
     if (!gpu_rk_accumulate_oersted_field(ctx, stream, n, evaluation_time_s, reason)) {
         return false;
     }
-    if (ctx.magnetoelastic.enabled) {
+    if (ctx.magnetoelastic.enabled || gpu_mechanics_is_active(ctx)) {
         fullmag_cuda_add_field_inplace(gpu.fields.h_mel.x, gpu.fields.h_eff.x, n, stream);
         fullmag_cuda_add_field_inplace(gpu.fields.h_mel.y, gpu.fields.h_eff.y, n, stream);
         fullmag_cuda_add_field_inplace(gpu.fields.h_mel.z, gpu.fields.h_eff.z, n, stream);

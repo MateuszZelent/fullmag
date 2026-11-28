@@ -1795,13 +1795,42 @@ def test_4_external_audit_p0_p1_p2_remediations() -> None:
     )
     assert rc_fcqs == 0, f"P0.1 FEM cpu quasistatic relax (m_only) expected exit=0, got {rc_fcqs}:\n{out_fcqs}"
 
-    for out_mode in ("m_only", "m_u_eps"):
-        expect_run_err(
-            f"P0.1 FEM gpu elastodynamics ({out_mode})",
+    # Task 11: FEM GPU double-precision bidirectional mechanics also executes cleanly via
+    # GpuElasticCudssSolver / libCEED PA + Hypre 3.1.0 GPU BoomerAMG with bitwise P0.1 save-list
+    # invariance (`m_only` == `m_u_eps` == `empty`), while single-precision FEM GPU & coupled
+    # spectral (Task 13) stay strictly fail-closed!
+    fem_gpu_exec_summaries: dict[str, dict[str, Any]] = {}
+    for out_mode in ("m_only", "m_u_eps", "empty"):
+        rc_fg, out_fg = run_problem_direct(
             _build_coupled_fem_exec_ir("gpu", mechanics="elastodynamics", outputs=out_mode),
-            "fem_bidirectional_mechanics_pending_task10_task11",
             until=2e-14,
         )
+        assert rc_fg == 0, f"P0.1 FEM gpu elastodynamics ({out_mode}) expected exit=0, got {rc_fg}:\n{out_fg}"
+        idx_fg = out_fg.find("{")
+        assert idx_fg >= 0, f"P0.1 FEM gpu elastodynamics ({out_mode}) missing JSON summary:\n{out_fg}"
+        fem_gpu_exec_summaries[out_mode] = json.loads(out_fg[idx_fg:])
+    for key in ("final_total_energy", "final_e_el", "final_e_mel", "final_e_kin_el"):
+        assert (
+            fem_gpu_exec_summaries["m_only"][key]
+            == fem_gpu_exec_summaries["m_u_eps"][key]
+            == fem_gpu_exec_summaries["empty"][key]
+        ), f"P0.1 FEM gpu save-list invariance broken for {key}: {fem_gpu_exec_summaries}"
+    rc_fgqs, out_fgqs = run_problem_direct(
+        _build_coupled_fem_exec_ir("gpu", mechanics="quasistatic", outputs="m_only"),
+        until=2e-14,
+    )
+    assert rc_fgqs == 0, f"P0.1 FEM gpu quasistatic relax (m_only) expected exit=0, got {rc_fgqs}:\n{out_fgqs}"
+    ir_fg_f32 = _build_coupled_fem_exec_ir("gpu", mechanics="elastodynamics", outputs="m_only")
+    ir_fg_f32["backend_policy"]["execution_precision"] = "single"
+    ir_fg_f32.setdefault("problem_meta", {}).setdefault("runtime_metadata", {}).setdefault(
+        "runtime_selection", {}
+    )["execution_precision"] = "single"
+    expect_run_err(
+        "P0.1 FEM gpu single-precision elastodynamics fail-closed",
+        ir_fg_f32,
+        "execution_precision='single'",
+        until=2e-14,
+    )
 
     # P0.1 Regression: legacy one-way PrescribedStrain on FDM CPU MUST still execute cleanly!
     fm.reset()

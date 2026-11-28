@@ -91,14 +91,15 @@ bool linear_solve_bits_are_consistent(uint64_t required) {
     const bool krylov = (required & FEM_GPU_OPERATOR_PRECONDITIONER) != 0;
     const bool direct = (required & FEM_GPU_OPERATOR_DIRECT_SOLVE) != 0;
     const bool mech_direct = (required & FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE) != 0;
+    const bool mech_frozen = (required & FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG) != 0;
     const bool mech_krylov = (required & FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG) != 0;
     const bool mech_rhs =
         (required & FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION) != 0;
-    const bool mech_solve = mech_direct || mech_krylov ||
-        (required & FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG) != 0;
+    const bool mech_solve = mech_direct || mech_krylov || mech_frozen;
     return !(krylov && direct) &&
         (!direct || (required & FEM_GPU_OPERATOR_DEMAG_SOLVE) != 0) &&
         !(mech_direct && mech_krylov) &&
+        !(mech_frozen && mech_krylov) &&
         (!mech_solve || mech_rhs);
 }
 

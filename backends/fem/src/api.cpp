@@ -56,6 +56,9 @@
 #include "gpu/cuda/runtime/performance_counters.hpp"
 #include "gpu/cuda/interactions/zeeman/regional_field_kernels.cuh"
 #include "gpu/cuda/state/gpu_state.hpp"
+#if FULLMAG_HAS_CUDA_RUNTIME
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
+#endif
 #include "gpu/cuda/transfer/component_transfer.hpp"
 #include "gpu/cuda/transfer/snapshot_pool.hpp"
 #include "gpu/cuda/transfer/transfer_audit.hpp"
@@ -7821,8 +7824,11 @@ int fullmag_fem_backend_configure_mechanics_ext_v1(
         return FULLMAG_FEM_ERR_INVALID;
     }
     if (ext != nullptr) {
+        const size_t min_ext_size =
+            offsetof(fullmag_fem_mechanics_ext_v1, load_count) + sizeof(uint64_t);
         if (ext->abi_version != FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION ||
-            ext->struct_size != sizeof(fullmag_fem_mechanics_ext_v1)) {
+            ext->struct_size < min_ext_size ||
+            ext->struct_size > sizeof(fullmag_fem_mechanics_ext_v1)) {
             fullmag_fem_set_handle_error(
                 handle,
                 "fullmag_fem_backend_configure_mechanics_ext_v1 received unsupported ext abi_version or struct_size");
@@ -7838,7 +7844,16 @@ int fullmag_fem_backend_configure_mechanics_ext_v1(
         }
     }
     std::string error;
-    if (!fullmag::fem::configure_cpu_mechanics_from_abi(handle->context, *desc, ext, error)) {
+    bool ok = false;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (handle->context.gpu_state.device.lifecycle.allocated) {
+        ok = fullmag::fem::configure_gpu_mechanics_from_abi(handle->context, *desc, ext, error);
+    } else
+#endif
+    {
+        ok = fullmag::fem::configure_cpu_mechanics_from_abi(handle->context, *desc, ext, error);
+    }
+    if (!ok) {
         fullmag_fem_set_handle_error(handle, error);
         if (error.find("pending_task11") != std::string::npos ||
             error.find("pending_task12") != std::string::npos ||
@@ -7867,6 +7882,20 @@ int fullmag_fem_backend_get_gpu_mechanics_amg_coarse_relax_type_v1(
         return FULLMAG_FEM_ERR_INVALID;
     }
     *out_relax_type = -1;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (fullmag::fem::gpu_mechanics_is_active(handle->context)) {
+        std::string error;
+        int32_t relax_type = 0;
+        if (!fullmag::fem::query_gpu_mechanics_amg_coarse_relax_type(
+                handle->context, relax_type, error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        *out_relax_type = relax_type;
+        handle->last_error.clear();
+        return FULLMAG_FEM_OK;
+    }
+#endif
     fullmag_fem_set_handle_error(
         handle,
         "fullmag_fem_backend_get_gpu_mechanics_amg_coarse_relax_type_v1: native FEM GPU mechanics AMG solver is not yet attached");
@@ -7895,6 +7924,19 @@ int fullmag_fem_backend_get_mechanics_solver_stats_v1(
     *out_max_pcg_iters = 0;
     *out_dt_refactor_count = 0;
     *out_max_rel_residual = 0.0;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (fullmag::fem::gpu_mechanics_is_active(handle->context)) {
+        std::string error;
+        if (!fullmag::fem::query_gpu_mechanics_solver_stats(
+                handle->context, *out_max_pcg_iters, *out_dt_refactor_count,
+                *out_max_rel_residual, error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        handle->last_error.clear();
+        return FULLMAG_FEM_OK;
+    }
+#endif
     if (handle->context.cpu_mechanics != nullptr && handle->context.cpu_mechanics->active) {
         const auto &rt = *handle->context.cpu_mechanics;
         *out_max_pcg_iters = rt.max_pcg_iters;
@@ -7969,6 +8011,16 @@ int fullmag_fem_backend_get_mechanics_energies_v1(
     *out_energies = {};
     out_energies->abi_version = FULLMAG_FEM_MECHANICS_ENERGIES_V1_ABI_VERSION;
     out_energies->struct_size = static_cast<uint32_t>(sizeof(fullmag_fem_mechanics_energies_v1));
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (fullmag::fem::gpu_mechanics_is_active(handle->context)) {
+        std::string error;
+        if (!fullmag::fem::query_gpu_mechanics_energies(handle->context, *out_energies, error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        return FULLMAG_FEM_OK;
+    }
+#endif
     if (handle->context.cpu_mechanics != nullptr && handle->context.cpu_mechanics->active) {
         const auto &rt = *handle->context.cpu_mechanics;
         out_energies->active = 1u;
@@ -7996,6 +8048,16 @@ int fullmag_fem_backend_copy_mechanics_field_f64_v1(
         return FULLMAG_FEM_ERR_INVALID;
     }
     std::string error;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (fullmag::fem::gpu_mechanics_is_active(handle->context)) {
+        if (!fullmag::fem::copy_gpu_mechanics_field_f64(
+                handle->context, field_kind, out_buf, out_len, error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        return FULLMAG_FEM_OK;
+    }
+#endif
     if (!fullmag::fem::copy_cpu_mechanics_field_f64(
             handle->context, field_kind, out_buf, out_len, error)) {
         fullmag_fem_set_handle_error(handle, error);
@@ -8017,6 +8079,17 @@ int fullmag_fem_backend_copy_mech_vertex_to_parent_v1(
     }
     uint64_t count = 0u;
     std::string error;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (fullmag::fem::gpu_mechanics_is_active(handle->context)) {
+        if (!fullmag::fem::copy_gpu_mechanics_vertex_to_parent(
+                handle->context, out_indices, out_len, count, error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        *out_count = count;
+        return FULLMAG_FEM_OK;
+    }
+#endif
     if (!fullmag::fem::copy_cpu_mechanics_vertex_to_parent(
             handle->context, out_indices, out_len, count, error)) {
         fullmag_fem_set_handle_error(handle, error);
@@ -8055,6 +8128,43 @@ int fullmag_fem_cpu_mechanics_probe_v1(
     std::copy(json.begin(), json.end(), out_json);
     out_json[json.size()] = '\0';
     return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_gpu_mechanics_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_json_capacity
+) {
+    if (case_name == nullptr || out_json == nullptr || out_json_capacity == 0u) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_gpu_mechanics_probe_v1 received null or empty buffer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    out_json[0] = '\0';
+#if FULLMAG_HAS_CUDA_RUNTIME
+    std::string json;
+    std::string error;
+    if (!fullmag::fem::run_fem_gpu_mechanics_probe_json(case_name, json, error)) {
+        const size_t copy_len = std::min<size_t>(
+            error.size(), static_cast<size_t>(out_json_capacity - 1u));
+        std::copy_n(error.data(), copy_len, out_json);
+        out_json[copy_len] = '\0';
+        fullmag_fem_set_global_error(error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (json.size() + 1u > static_cast<size_t>(out_json_capacity)) {
+        const std::string msg = "fullmag_fem_gpu_mechanics_probe_v1 output JSON exceeded buffer capacity";
+        fullmag_fem_set_global_error(msg);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::copy(json.begin(), json.end(), out_json);
+    out_json[json.size()] = '\0';
+    return FULLMAG_FEM_OK;
+#else
+    fullmag_fem_set_global_error(
+        "fullmag_fem_gpu_mechanics_probe_v1 requires CUDA FEM GPU build");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
 }
 
 } // extern "C"

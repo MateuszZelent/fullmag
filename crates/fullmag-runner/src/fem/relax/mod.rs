@@ -78,7 +78,7 @@ pub(crate) fn execute_fem_relax_in_mode<'a>(
     artifact_writer: Option<ArtifactPipelineSender>,
     execution_mode: ExecutionMode,
 ) -> Result<ExecutedRun, RunError> {
-    if engine != FemEngineKind::CpuNative
+    if !matches!(engine, FemEngineKind::CpuNative | FemEngineKind::NativeGpu)
         || plan.precision != fullmag_ir::ExecutionPrecision::Double
         || live.is_some()
     {
@@ -143,7 +143,7 @@ pub(crate) fn execute_fem_relax_with_context_in_mode<'a>(
     >,
     execution_mode: ExecutionMode,
 ) -> Result<ExecutedRun, RunError> {
-    if engine != FemEngineKind::CpuNative
+    if !matches!(engine, FemEngineKind::CpuNative | FemEngineKind::NativeGpu)
         || plan.precision != fullmag_ir::ExecutionPrecision::Double
         || live.is_some()
     {

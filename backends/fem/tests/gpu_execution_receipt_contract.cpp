@@ -300,6 +300,9 @@ void mechanics_linear_solve_bits_are_validated() {
              FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION |
                  FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE |
                  FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
+             FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION |
+                 FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG |
+                 FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
              static_cast<uint64_t>(FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE),
              static_cast<uint64_t>(FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG),
              static_cast<uint64_t>(FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG),
