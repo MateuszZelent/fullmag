@@ -700,7 +700,10 @@ void qualify_local_spin_torque_case(
     const auto forced_unfused = run_once(
         integrator, precision, true, false, step_count,
         physics_case);
-    const uint64_t stages = expected_rhs_stage_count(integrator) * (pulsed ? 2U : 1U);
+    // Pulsed Slonczewski disables FSAL staging in fixed-dt DP45, skipping wasted Stage 7 (6 stages/step).
+    const uint64_t stages = pulsed
+        ? (expected_rhs_stage_count(integrator) - 1U) * 2U
+        : expected_rhs_stage_count(integrator);
     const bool fused = integrator == FULLMAG_FDM_INTEGRATOR_DP45 &&
         precision == FULLMAG_FDM_PRECISION_DOUBLE;
     const auto expected_realization = fused

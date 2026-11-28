@@ -59,6 +59,12 @@ bool gpu_rk_add_slonczewski_torque(
         reason = "GPU RK Slonczewski STT requires device-resident Ms and alpha";
         return false;
     }
+    if (!ctx.stt.active_node_mask.empty() &&
+        (gpu.mesh_regions.stt_active_node_mask == nullptr ||
+            gpu.mesh_regions.stt_active_node_count != static_cast<uint64_t>(ctx.mesh.n_nodes))) {
+        reason = "GPU RK Slonczewski STT requires the canonical target-node mask on device";
+        return false;
+    }
     fullmag_cuda_add_slonczewski_stt_rhs(
         m.x,
         m.y,

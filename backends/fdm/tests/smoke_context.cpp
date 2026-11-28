@@ -367,9 +367,30 @@ int main() {
     check(no_stats.total_energy_joules == 0.0, "stats NONE step must skip energy reductions");
     check(no_stats.max_effective_field_amplitude == 0.0, "stats NONE step must skip norm reductions");
 
+    fullmag_fdm_step_stats none_snapshot = {};
+    rc = fullmag_fdm_backend_snapshot_stats(no_stats_handle, &none_snapshot);
+    check(rc == FULLMAG_FDM_OK, "snapshot_stats under stats NONE failed");
+    check(none_snapshot.step == 1, "stats NONE snapshot_stats must preserve step metadata");
+    check(none_snapshot.time_seconds > 0.0, "stats NONE snapshot_stats must preserve time metadata");
+    check(none_snapshot.dt_seconds == 1e-14, "stats NONE snapshot_stats must preserve dt metadata");
+    check(none_snapshot.total_energy_joules == 0.0,
+          "stats NONE snapshot_stats must skip energy reductions");
+    check(none_snapshot.max_effective_field_amplitude == 0.0 &&
+              none_snapshot.max_torque_Apm == 0.0 &&
+              none_snapshot.max_rhs_amplitude == 0.0,
+          "stats NONE snapshot_stats must skip norm reductions");
+
+    fullmag_fdm_stats_policy_v1 full_policy = {};
+    full_policy.abi_version = FULLMAG_FDM_STATS_POLICY_ABI_V1;
+    full_policy.struct_size = sizeof(full_policy);
+    full_policy.mode = FULLMAG_FDM_STATS_FULL;
+    full_policy.stride = 1;
+    rc = fullmag_fdm_backend_set_stats_policy_v1(no_stats_handle, &full_policy);
+    check(rc == FULLMAG_FDM_OK, "switching stats NONE handle to FULL policy failed");
+
     fullmag_fdm_step_stats snapshot_stats = {};
     rc = fullmag_fdm_backend_snapshot_stats(no_stats_handle, &snapshot_stats);
-    check(rc == FULLMAG_FDM_OK, "snapshot_stats after stats NONE step failed");
+    check(rc == FULLMAG_FDM_OK, "snapshot_stats after stats FULL policy failed");
     check(snapshot_stats.step == 1, "snapshot_stats must preserve step metadata");
     check(snapshot_stats.max_effective_field_amplitude > 0.0,
           "snapshot_stats must still compute full diagnostics on demand");
@@ -510,7 +531,7 @@ int main() {
     fullmag_fdm_plan_desc plan_direct_torque = plan;
     plan_direct_torque.enable_exchange = 0;
     plan_direct_torque.enable_demag = 0;
-    plan_direct_torque.stats_mode = FULLMAG_FDM_STATS_NONE;
+    plan_direct_torque.stats_mode = FULLMAG_FDM_STATS_FULL;
     plan_direct_torque.has_sot = 1;
     plan_direct_torque.sot_je = 1e12;
     plan_direct_torque.sot_xi_dl = 0.1;

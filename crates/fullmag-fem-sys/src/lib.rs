@@ -3913,6 +3913,11 @@ extern "C" {
         out_phi_len: u64,
     ) -> i32;
 
+    pub fn fullmag_fem_backend_current_time(
+        handle: *const fullmag_fem_backend,
+        out_time_seconds: *mut f64,
+    ) -> i32;
+
     pub fn fullmag_fem_backend_snapshot_stats(
         handle: *mut fullmag_fem_backend,
         out_stats: *mut fullmag_fem_step_stats,
@@ -7732,5 +7737,43 @@ extern "C" {
         request: *const fullmag_fem_frozen_rt0_direct_request_v1,
         result: *mut fullmag_fem_frozen_rt0_direct_result_v1,
         observer: *const fullmag_fem_antenna_operation_observer_v1,
+    ) -> i32;
+}
+
+pub const FULLMAG_FEM_MANAGED_OPENMPI_CONFIG_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_env_default_kv_v1 {
+    pub key: *const c_char,
+    pub value: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_managed_openmpi_config_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub defaults: *const fullmag_fem_env_default_kv_v1,
+    pub default_count: u64,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<fullmag_fem_env_default_kv_v1>() == 16);
+    assert!(std::mem::align_of::<fullmag_fem_env_default_kv_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_env_default_kv_v1, key) == 0);
+    assert!(std::mem::offset_of!(fullmag_fem_env_default_kv_v1, value) == 8);
+    assert!(std::mem::size_of::<fullmag_fem_managed_openmpi_config_v1>() == 24);
+    assert!(std::mem::align_of::<fullmag_fem_managed_openmpi_config_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_managed_openmpi_config_v1, abi_version) == 0);
+    assert!(std::mem::offset_of!(fullmag_fem_managed_openmpi_config_v1, struct_size) == 4);
+    assert!(std::mem::offset_of!(fullmag_fem_managed_openmpi_config_v1, defaults) == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_managed_openmpi_config_v1, default_count) == 16);
+};
+
+extern "C" {
+    pub fn fullmag_fem_configure_managed_openmpi_v1(
+        config: *const fullmag_fem_managed_openmpi_config_v1,
     ) -> i32;
 }

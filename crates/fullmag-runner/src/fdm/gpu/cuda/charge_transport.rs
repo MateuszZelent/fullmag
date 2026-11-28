@@ -1449,6 +1449,23 @@ pub(crate) fn execute_gpu_charge_transport(
 }
 
 #[cfg(feature = "cuda")]
+fn public_gpu_charge_device_ordinal() -> Result<i32, crate::types::RunError> {
+    if let Ok(value) = std::env::var("FULLMAG_FDM_GPU_INDEX")
+        .or_else(|_| std::env::var("FULLMAG_CUDA_DEVICE_INDEX"))
+    {
+        return value.parse::<i32>().map_err(|_| crate::types::RunError {
+            message: format!("invalid explicit CUDA device ordinal '{value}'"),
+        });
+    }
+    if let Some(index) = crate::solver_runtime::selection::fallback_runtime_gpu_index("fdm") {
+        return i32::try_from(index).map_err(|_| crate::types::RunError {
+            message: format!("runtime FDM GPU index {index} overflows i32"),
+        });
+    }
+    Ok(0)
+}
+
+#[cfg(feature = "cuda")]
 pub(crate) fn execute_public_gpu_charge_only(
     plan: &fullmag_ir::FdmPlanIR,
     artifact_writer: Option<crate::artifact_pipeline::ArtifactPipelineSender>,
@@ -1467,16 +1484,7 @@ pub(crate) fn execute_public_gpu_charge_only(
             ),
         });
     };
-    let device_ordinal = std::env::var("FULLMAG_FDM_GPU_INDEX")
-        .or_else(|_| std::env::var("FULLMAG_CUDA_DEVICE_INDEX"))
-        .ok()
-        .map(|value| {
-            value.parse::<i32>().map_err(|_| RunError {
-                message: format!("invalid explicit CUDA device ordinal '{value}'"),
-            })
-        })
-        .transpose()?
-        .unwrap_or(0);
+    let device_ordinal = public_gpu_charge_device_ordinal()?;
     let input =
         input_from_resolved(plan, descriptor, device_ordinal).map_err(|error| RunError {
             message: error.to_string(),
@@ -2381,5 +2389,30 @@ mod tests {
         ];
         input.gauge = GpuChargeGauge::ZeroMeanPerFreeComponent;
         input
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn public_gpu_charge_device_ordinal_uses_thread_local_fallback_when_env_unset() {
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({ "device": "gpu", "device_index": 2 }),
+        );
+        crate::solver_runtime::selection::apply_runtime_gpu_index(&problem, "fdm");
+
+        if std::env::var_os("FULLMAG_FDM_GPU_INDEX").is_none()
+            && std::env::var_os("FULLMAG_CUDA_DEVICE_INDEX").is_none()
+        {
+            assert_eq!(public_gpu_charge_device_ordinal().unwrap(), 2);
+        }
+
+        let clean_problem = fullmag_ir::ProblemIR::bootstrap_example();
+        crate::solver_runtime::selection::apply_runtime_gpu_index(&clean_problem, "fdm");
+        if std::env::var_os("FULLMAG_FDM_GPU_INDEX").is_none()
+            && std::env::var_os("FULLMAG_CUDA_DEVICE_INDEX").is_none()
+        {
+            assert_eq!(public_gpu_charge_device_ordinal().unwrap(), 0);
+        }
     }
 }

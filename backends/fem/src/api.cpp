@@ -27,6 +27,7 @@
 #include "cpu/mfem/runtime/mfem_host_access.hpp"
 #include "cpu/mfem/runtime/mfem_device.hpp"
 #include "cpu/mfem/runtime/mfem_mesh_builder.hpp"
+#include "cpu/mfem/runtime/mpi_init.hpp"
 #include "cpu/mfem/runtime/indexed_geometry.hpp"
 #include "cpu/mfem/runtime/runtime_build_info.hpp"
 #include "cpu/mfem/runtime/snapshot.hpp"
@@ -79,11 +80,13 @@
 #include <complex>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <exception>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <string_view>
@@ -6010,6 +6013,7 @@ int fullmag_fem_backend_begin_stage_v2(
     }
     ctx.zeeman.stage_start_time_s = waveform_origin_time_s;
     ctx.zeeman.regional_drive_revision += 1;
+    ctx.zeeman.h_drive_materialized = false;
     ctx.stepper.workspace.fsal_valid = false;
     ctx.gpu_state.device.rk.fsal_valid = false;
     ctx.gpu_state.device.rk.endpoint_valid = false;
@@ -6076,6 +6080,33 @@ int fullmag_fem_backend_reconfigure_regional_field_drives(
         return FULLMAG_FEM_ERR_INVALID;
     }
     auto &ctx = handle->context;
+    if (fullmag::fem::gpu_execution_receipt_attempt_active(
+            ctx.gpu_state.execution_receipt)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_reconfigure_regional_field_drives cannot reconfigure during an active GPU step attempt");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+
+    auto saved_drives = ctx.zeeman.regional_drives;
+    const double saved_stage_start_time_s = ctx.zeeman.stage_start_time_s;
+    auto saved_h_drive_xyz = ctx.zeeman.h_drive_xyz;
+    const bool saved_h_drive_materialized = ctx.zeeman.h_drive_materialized;
+    const double saved_last_evaluation_time_s = ctx.zeeman.last_evaluation_time_s;
+    const uint64_t saved_last_materialized_revision = ctx.zeeman.last_materialized_revision;
+    const double saved_last_materialized_stage_start_time_s =
+        ctx.zeeman.last_materialized_stage_start_time_s;
+    auto restore_zeeman_state = [&]() {
+        ctx.zeeman.regional_drives = std::move(saved_drives);
+        ctx.zeeman.stage_start_time_s = saved_stage_start_time_s;
+        ctx.zeeman.h_drive_xyz = std::move(saved_h_drive_xyz);
+        ctx.zeeman.h_drive_materialized = saved_h_drive_materialized;
+        ctx.zeeman.last_evaluation_time_s = saved_last_evaluation_time_s;
+        ctx.zeeman.last_materialized_revision = saved_last_materialized_revision;
+        ctx.zeeman.last_materialized_stage_start_time_s =
+            saved_last_materialized_stage_start_time_s;
+    };
+
     fullmag_fem_plan_desc plan{};
     plan.regional_field_drives = drives;
     plan.regional_field_drive_count = drive_count;
@@ -6083,19 +6114,28 @@ int fullmag_fem_backend_reconfigure_regional_field_drives(
     std::string error;
     if (!fullmag::fem::copy_regional_field_drive_plan(ctx, plan, error) ||
         !fullmag::fem::project_regional_field_drive_bases(ctx, error)) {
+        restore_zeeman_state();
         fullmag_fem_set_handle_error(handle, error);
         return FULLMAG_FEM_ERR_INVALID;
     }
 #if FULLMAG_HAS_CUDA_RUNTIME
     if (ctx.gpu_state.device.lifecycle.allocated &&
         !fullmag::fem::gpu_regional_field_drive_upload(ctx, error)) {
+        restore_zeeman_state();
         fullmag_fem_set_handle_error(handle, error);
         return FULLMAG_FEM_ERR_INTERNAL;
     }
 #endif
     ctx.zeeman.regional_drive_revision += 1;
+    ctx.zeeman.h_drive_materialized = false;
     ctx.stepper.workspace.fsal_valid = false;
+    fullmag::fem::gpu_relax_note_external_state_change(
+        ctx.gpu_state.device.relaxation);
+    fullmag::fem::gpu_demag_predictor_invalidate(
+        ctx.gpu_state.device.demag_poisson.predictor);
     ctx.gpu_state.device.rk.fsal_valid = false;
+    ctx.gpu_state.device.rk.fsal_time_seconds = 0.0;
+    ctx.gpu_state.device.rk.fsal_operator_signature = 0;
     ctx.gpu_state.device.rk.endpoint_valid = false;
     ctx.gpu_state.device.rk.endpoint_consumed = true;
     ctx.gpu_state.device.rk.endpoint_operator_signature = 0;
@@ -6895,6 +6935,69 @@ int fullmag_fem_backend_apply_demag_tangent_with_potential_f64(
         fullmag_fem_set_handle_error(handle, handle->last_error);
         return phi_status;
     }
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_configure_managed_openmpi_v1(
+    const fullmag_fem_managed_openmpi_config_v1 *config
+) {
+    if (config == nullptr ||
+        config->abi_version != FULLMAG_FEM_MANAGED_OPENMPI_CONFIG_ABI_VERSION ||
+        config->struct_size != sizeof(fullmag_fem_managed_openmpi_config_v1) ||
+        ((config->default_count == 0u) != (config->defaults == nullptr))) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_configure_managed_openmpi_v1 received invalid config descriptor");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    for (uint64_t i = 0; i < config->default_count; ++i) {
+        const auto &entry = config->defaults[i];
+        if (entry.key == nullptr || entry.key[0] == '\0' || entry.value == nullptr ||
+            std::string_view(entry.key).find('=') != std::string_view::npos) {
+            fullmag_fem_set_global_error(
+                "fullmag_fem_configure_managed_openmpi_v1 received invalid key/value entry");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(fullmag::fem::mpi_lifecycle_mutex());
+#if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+    int mpi_initialized = 0;
+    MPI_Initialized(&mpi_initialized);
+    if (mpi_initialized != 0) {
+        fullmag_fem_clear_global_error();
+        return FULLMAG_FEM_OK;
+    }
+#endif
+    for (uint64_t i = 0; i < config->default_count; ++i) {
+        const auto &entry = config->defaults[i];
+        if (std::getenv(entry.key) != nullptr) {
+            continue;
+        }
+#ifdef _WIN32
+        _putenv_s(entry.key, entry.value);
+#else
+        setenv(entry.key, entry.value, 0);
+#endif
+    }
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_current_time(
+    const fullmag_fem_backend *handle,
+    double *out_time_seconds
+) {
+    if (out_time_seconds == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_current_time received null out_time_seconds");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error("fullmag_fem_backend_current_time received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_time_seconds = handle->context.state.current_time;
+    fullmag_fem_clear_global_error();
     return FULLMAG_FEM_OK;
 }
 

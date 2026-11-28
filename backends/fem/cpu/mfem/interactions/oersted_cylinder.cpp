@@ -60,6 +60,9 @@ bool initialize_oersted_cylinder_field(Context &ctx, std::string &error)
     const double az = ctx.oersted.axis[2];
 
     ctx.oersted.h_basis_per_ampere_xyz.assign(static_cast<size_t>(ctx.mesh.n_nodes) * 3u, 0.0);
+    ctx.oersted.materialized_valid = false;
+    ctx.oersted.materialized_time_s = 0.0;
+    ctx.oersted.materialized_scale = 0.0;
     const size_t available_nodes = std::min(
         static_cast<size_t>(ctx.mesh.n_nodes),
         ctx.mesh.nodes_xyz.size() / 3u);

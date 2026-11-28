@@ -133,6 +133,9 @@ uint64_t mix_signature(uint64_t seed, uint64_t value) noexcept
 
 uint64_t double_signature(double value) noexcept
 {
+    if (value == 0.0) {
+        value = 0.0;
+    }
     uint64_t bits = 0;
     static_assert(sizeof(bits) == sizeof(value));
     std::memcpy(&bits, &value, sizeof(bits));
@@ -180,6 +183,14 @@ uint64_t ncg_configuration_signature(const Context &ctx) noexcept
         signature, static_cast<uint64_t>(ctx.dmi.bulk_enabled));
     signature = mix_signature(
         signature, static_cast<uint64_t>(ctx.magnetoelastic.enabled));
+    signature = mix_signature(
+        signature, static_cast<uint64_t>(ctx.magnetoelastic.uniform_strain));
+    signature = mix_signature(
+        signature, ctx.magnetoelastic.strain_revision);
+    signature = mix_signature(
+        signature, double_signature(ctx.magnetoelastic.b1));
+    signature = mix_signature(
+        signature, double_signature(ctx.magnetoelastic.b2));
     signature = mix_signature(signature, ctx.material_fields.Ms_field.size());
     signature = mix_signature(signature, ctx.material_fields.A_field.size());
     signature = mix_signature(signature, ctx.material_fields.Ku_field.size());

@@ -549,6 +549,62 @@ void test_fsal_policy_and_signature_matrix()
         "frozen spins re-import for signature check");
     check(gpu_rk_fsal_operator_signature(ctx) != base_sig,
           "operator signature must hash frozen_spins.enabled()");
+    ctx.frozen_spins = {};
+
+    // Magnetoelastic revision/couplings, SOT envelope knots/masks, and STT masks.
+    ctx.magnetoelastic.enabled = true;
+    const uint64_t mel_base = gpu_rk_fsal_operator_signature(ctx);
+    ctx.magnetoelastic.strain_revision += 1u;
+    check(gpu_rk_fsal_operator_signature(ctx) != mel_base,
+          "operator signature must hash magnetoelastic.strain_revision");
+    ctx.magnetoelastic.strain_revision = 0u;
+    ctx.magnetoelastic.b1 = 1.25e6;
+    check(gpu_rk_fsal_operator_signature(ctx) != mel_base,
+          "operator signature must hash magnetoelastic.b1");
+    ctx.magnetoelastic.b1 = 0.0;
+    ctx.magnetoelastic.b2 = -2.5e6;
+    check(gpu_rk_fsal_operator_signature(ctx) != mel_base,
+          "operator signature must hash magnetoelastic.b2");
+    ctx.magnetoelastic.b2 = 0.0;
+    ctx.magnetoelastic.uniform_strain = false;
+    check(gpu_rk_fsal_operator_signature(ctx) != mel_base,
+          "operator signature must hash magnetoelastic.uniform_strain");
+    ctx.magnetoelastic.uniform_strain = true;
+    ctx.magnetoelastic.enabled = false;
+
+    ctx.sot.enabled = true;
+    const uint64_t sot_base = gpu_rk_fsal_operator_signature(ctx);
+    ctx.sot.envelope_point_times_s = {0.0, 1.0e-9};
+    ctx.sot.envelope_point_values = {0.0, 1.0};
+    const uint64_t sot_pwl = gpu_rk_fsal_operator_signature(ctx);
+    check(sot_pwl != sot_base,
+          "operator signature must hash sot envelope points");
+    ctx.sot.envelope_point_values[1] = 2.0;
+    check(gpu_rk_fsal_operator_signature(ctx) != sot_pwl,
+          "operator signature must detect sot envelope point value mutation");
+    ctx.sot.envelope_point_times_s.clear();
+    ctx.sot.envelope_point_values.clear();
+    ctx.sot.active_node_mask = {1u, 0u};
+    check(gpu_rk_fsal_operator_signature(ctx) != sot_base,
+          "operator signature must hash sot.active_node_mask");
+    ctx.sot.active_node_mask.clear();
+    ctx.sot.enabled = false;
+
+    ctx.stt.slonczewski_enabled = true;
+    const uint64_t stt_base = gpu_rk_fsal_operator_signature(ctx);
+    ctx.stt.active_node_mask = {1u, 0u};
+    check(gpu_rk_fsal_operator_signature(ctx) != stt_base,
+          "operator signature must hash stt.active_node_mask");
+    ctx.stt.active_node_mask.clear();
+    ctx.stt.slonczewski_enabled = false;
+
+    ctx.stt.zhang_li_enabled = true;
+    const uint64_t zl_base = gpu_rk_fsal_operator_signature(ctx);
+    ctx.stt.active_element_mask = {1u, 0u};
+    check(gpu_rk_fsal_operator_signature(ctx) != zl_base,
+          "operator signature must hash stt.active_element_mask");
+    ctx.stt.active_element_mask.clear();
+    ctx.stt.zhang_li_enabled = false;
 }
 
 #if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_MFEM_STACK

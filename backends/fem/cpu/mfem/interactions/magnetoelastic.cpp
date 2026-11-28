@@ -8,9 +8,11 @@
 #include "cpu/mfem/interactions/magnetoelastic.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/demag_poisson/demag_predictor.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 
 #include <limits>
+#include <utility>
 
 namespace fullmag::fem {
 
@@ -22,6 +24,7 @@ void initialize_magnetoelastic_plan_fields(
     ctx.magnetoelastic.b1 = plan.mel_b1;
     ctx.magnetoelastic.b2 = plan.mel_b2;
     ctx.magnetoelastic.uniform_strain = plan.mel_uniform_strain != 0;
+    ctx.magnetoelastic.strain_revision = 0;
     ctx.magnetoelastic.strain_voigt.clear();
     if (ctx.magnetoelastic.enabled && plan.mel_strain_voigt != nullptr && plan.mel_strain_len > 0) {
         ctx.magnetoelastic.strain_voigt.assign(
@@ -47,6 +50,9 @@ bool upload_magnetoelastic_strain(
         return false;
     }
 
+    const bool saved_uniform = ctx.magnetoelastic.uniform_strain;
+    std::vector<double> saved_strain = ctx.magnetoelastic.strain_voigt;
+
     ctx.magnetoelastic.uniform_strain = uniform;
     ctx.magnetoelastic.strain_voigt.assign(
         strain_voigt,
@@ -59,11 +65,32 @@ bool upload_magnetoelastic_strain(
                 static_cast<uint64_t>(ctx.magnetoelastic.strain_voigt.size()),
                 ctx.transfer_audit.audit,
                 error)) {
+            ctx.magnetoelastic.uniform_strain = saved_uniform;
+            ctx.magnetoelastic.strain_voigt = std::move(saved_strain);
             return false;
         }
     }
 
-    if (ctx.magnetoelastic.enabled) {
+    ctx.magnetoelastic.strain_revision += 1;
+    ctx.stepper.workspace.fsal_valid = false;
+    ctx.gpu_state.device.rk.fsal_valid = false;
+    ctx.gpu_state.device.rk.fsal_time_seconds = 0.0;
+    ctx.gpu_state.device.rk.fsal_operator_signature = 0;
+    ctx.gpu_state.device.rk.endpoint_valid = false;
+    ctx.gpu_state.device.rk.endpoint_consumed = true;
+    ctx.gpu_state.device.rk.endpoint_operator_signature = 0;
+    gpu_relax_note_external_state_change(ctx.gpu_state.device.relaxation);
+    gpu_demag_predictor_invalidate(ctx.gpu_state.device.demag_poisson.predictor);
+
+    ctx.gpu_state.device.fields.accepted_observables_valid = false;
+    const bool gpu_authoritative_host_stale =
+        ctx.gpu_state.device.residency.source_of_truth ==
+            FULLMAG_FEM_RESIDENCY_DEVICE_SOURCE_OF_TRUTH &&
+        ctx.gpu_state.device.residency.host_state == FemGpuSyncState::HostStale;
+    if (gpu_authoritative_host_stale) {
+        ctx.magnetoelastic.h_xyz.clear();
+        ctx.magnetoelastic.energy_joules = 0.0;
+    } else if (ctx.magnetoelastic.enabled) {
         compute_magnetoelastic_field(ctx, ctx.state.m_xyz);
     }
     return true;

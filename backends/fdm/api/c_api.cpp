@@ -265,19 +265,20 @@ private:
     bool committed_ = false;
 };
 
+thread_local std::optional<int> g_thread_cuda_device_override = std::nullopt;
+
 std::optional<int> selected_cuda_device_from_env() {
     const char *specific = std::getenv("FULLMAG_FDM_GPU_INDEX");
     const char *generic = std::getenv("FULLMAG_CUDA_DEVICE_INDEX");
     const char *raw = specific != nullptr ? specific : generic;
-    if (raw == nullptr || *raw == '\0') {
-        return std::nullopt;
+    if (raw != nullptr && *raw != '\0') {
+        char *end = nullptr;
+        long parsed = std::strtol(raw, &end, 10);
+        if (end != raw && *end == '\0' && parsed >= 0) {
+            return static_cast<int>(parsed);
+        }
     }
-    char *end = nullptr;
-    long parsed = std::strtol(raw, &end, 10);
-    if (end == raw || *end != '\0' || parsed < 0) {
-        return std::nullopt;
-    }
-    return static_cast<int>(parsed);
+    return g_thread_cuda_device_override;
 }
 
 #if FULLMAG_HAS_CUDA
@@ -1137,6 +1138,14 @@ int fullmag_fdm_is_available(void) {
 #endif
 }
 
+void fullmag_fdm_set_thread_cuda_device(int32_t ordinal) {
+    if (ordinal < 0) {
+        g_thread_cuda_device_override = std::nullopt;
+    } else {
+        g_thread_cuda_device_override = static_cast<int>(ordinal);
+    }
+}
+
 uint64_t fullmag_fdm_capability_bits_v1(void) {
     // The single-grid CUDA integrators consume a device-resident Frozen Spins
     // mask after all physical RHS sources are assembled. Multilayer plans are
@@ -1682,8 +1691,6 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
             // Only a variable A: exchange itself is fully supported.
         } else if (plan->boundary_correction != FULLMAG_FDM_BOUNDARY_NONE) {
             owner = "boundary_correction";
-        } else if (plan->temperature > 0.0) {
-            owner = "thermal";
         } else if (ctx->has_zhang_li_stt || ctx->has_slonczewski_stt || ctx->has_sot) {
             owner = "spin_torque";
         } else if (reserve_rotated_dmi && plan->ms_field != nullptr &&
@@ -4430,8 +4437,21 @@ int fullmag_fdm_backend_set_slonczewski_time_expression_v1(
     fullmag_fdm_backend *handle, const double *program, uint64_t program_words,
     double stage_origin_s, const double *events_s, uint64_t event_count)
 {
+#if FULLMAG_HAS_CUDA
     if (handle == nullptr) return FULLMAG_FDM_ERR_INVALID;
     auto &ctx = *reinterpret_cast<Context *>(handle);
+    const GpuStepTransportAccess step_access(ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (reject_step_transaction_mutation(ctx, "slonczewski_time_expression_change")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx.has_multilayer_plan_v2 ||
+        ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE ||
+        ctx.integrator != FULLMAG_FDM_INTEGRATOR_DP45) {
+        ctx.last_error =
+            "slonczewski_time_expression_unsupported: requires single-grid FP64 DP45";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
     if (!ctx.has_slonczewski_stt || ctx.current_time != 0.0 ||
         !std::isfinite(stage_origin_s) || stage_origin_s < 0.0 ||
         fullmag_time_expression_reads_t(program, program_words) < 0 ||
@@ -4452,7 +4472,15 @@ int fullmag_fdm_backend_set_slonczewski_time_expression_v1(
     if (event_count > 0) {
         ctx.slonczewski_time_events_s.assign(events_s, events_s + event_count);
     }
+    context_note_field_source_revision_change(ctx);
+    context_invalidate_observables(ctx);
+    ctx.last_error.clear();
     return FULLMAG_FDM_OK;
+#else
+    (void)handle; (void)program; (void)program_words;
+    (void)stage_origin_s; (void)events_s; (void)event_count;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
 }
 
 /* ── Error ── */

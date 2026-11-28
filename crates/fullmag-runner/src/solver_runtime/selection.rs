@@ -498,20 +498,58 @@ pub(crate) fn fem_policy_requires_gpu(policy: &str) -> bool {
     matches!(policy, "gpu" | "all_in_gpu")
 }
 
+thread_local! {
+    static THREAD_FDM_GPU_INDEX: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static THREAD_FEM_GPU_INDEX: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Record the problem's `runtime_selection.device_index` in a thread-local
+/// slot instead of mutating process-global environment variables.
 pub(crate) fn apply_runtime_gpu_index(problem: &ProblemIR, backend: &str) {
-    let Some(index) = runtime_device_index(problem) else {
-        return;
-    };
+    let index = runtime_device_index(problem);
+    match backend {
+        "fdm" => {
+            THREAD_FDM_GPU_INDEX.with(|slot| slot.set(index));
+            sync_native_fdm_thread_cuda_device(index);
+        }
+        "fem" => THREAD_FEM_GPU_INDEX.with(|slot| slot.set(index)),
+        _ => {}
+    }
+}
+
+/// Synchronize the native CUDA FDM backend's thread-local device override with
+/// Rust's thread-local `runtime_selection.device_index` (`< 0` clears it).
+#[cfg(feature = "cuda")]
+pub(crate) fn sync_native_fdm_thread_cuda_device(index: Option<u32>) {
+    let ordinal = index
+        .and_then(|value| i32::try_from(value).ok())
+        .unwrap_or(-1);
+    unsafe {
+        fullmag_fdm_sys::fullmag_fdm_set_thread_cuda_device(ordinal);
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+pub(crate) fn sync_native_fdm_thread_cuda_device(_index: Option<u32>) {}
+
+/// Return the thread-local GPU device index requested via
+/// `ProblemIR.runtime_selection.device_index` when neither the backend-specific
+/// nor generic CUDA device environment variable is set.
+pub(crate) fn fallback_runtime_gpu_index(backend: &str) -> Option<u32> {
     let specific_env = match backend {
         "fdm" => "FULLMAG_FDM_GPU_INDEX",
         "fem" => "FULLMAG_FEM_GPU_INDEX",
-        _ => return,
+        _ => return None,
     };
-    if std::env::var_os(specific_env).is_none() {
-        std::env::set_var(specific_env, index.to_string());
+    if std::env::var_os(specific_env).is_some()
+        || std::env::var_os("FULLMAG_CUDA_DEVICE_INDEX").is_some()
+    {
+        return None;
     }
-    if std::env::var_os("FULLMAG_CUDA_DEVICE_INDEX").is_none() {
-        std::env::set_var("FULLMAG_CUDA_DEVICE_INDEX", index.to_string());
+    match backend {
+        "fdm" => THREAD_FDM_GPU_INDEX.with(|slot| slot.get()),
+        "fem" => THREAD_FEM_GPU_INDEX.with(|slot| slot.get()),
+        _ => None,
     }
 }
 
@@ -872,5 +910,61 @@ mod tests {
             super::reject_frozen_spins_fem_execution(&problem).is_ok(),
             "P1 FEM must accept frozen spins on qualified lanes"
         );
+    }
+
+    #[test]
+    fn apply_runtime_gpu_index_uses_thread_local_without_mutating_process_env() {
+        let _guard = ENV_LOCK.lock().expect("lock runtime GPU index environment");
+        let prev_fdm = std::env::var_os("FULLMAG_FDM_GPU_INDEX");
+        let prev_fem = std::env::var_os("FULLMAG_FEM_GPU_INDEX");
+        let prev_cuda = std::env::var_os("FULLMAG_CUDA_DEVICE_INDEX");
+        unsafe {
+            std::env::remove_var("FULLMAG_FDM_GPU_INDEX");
+            std::env::remove_var("FULLMAG_FEM_GPU_INDEX");
+            std::env::remove_var("FULLMAG_CUDA_DEVICE_INDEX");
+        }
+
+        let mut problem = ProblemIR::bootstrap_example();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "gpu", "device_index": 3}),
+        );
+        super::apply_runtime_gpu_index(&problem, "fdm");
+        super::apply_runtime_gpu_index(&problem, "fem");
+
+        assert!(std::env::var_os("FULLMAG_FDM_GPU_INDEX").is_none());
+        assert!(std::env::var_os("FULLMAG_FEM_GPU_INDEX").is_none());
+        assert!(std::env::var_os("FULLMAG_CUDA_DEVICE_INDEX").is_none());
+        assert_eq!(super::fallback_runtime_gpu_index("fdm"), Some(3));
+        assert_eq!(super::fallback_runtime_gpu_index("fem"), Some(3));
+
+        // Explicit environment variables retain higher precedence than ProblemIR metadata.
+        unsafe {
+            std::env::set_var("FULLMAG_FDM_GPU_INDEX", "1");
+        }
+        assert_eq!(super::fallback_runtime_gpu_index("fdm"), None);
+        assert_eq!(super::fallback_runtime_gpu_index("fem"), Some(3));
+        unsafe {
+            std::env::remove_var("FULLMAG_FDM_GPU_INDEX");
+        }
+
+        // Subsequent problems without device_index clear the thread-local slot.
+        let clean_problem = ProblemIR::bootstrap_example();
+        super::apply_runtime_gpu_index(&clean_problem, "fdm");
+        super::apply_runtime_gpu_index(&clean_problem, "fem");
+        assert_eq!(super::fallback_runtime_gpu_index("fdm"), None);
+        assert_eq!(super::fallback_runtime_gpu_index("fem"), None);
+
+        unsafe {
+            if let Some(value) = prev_fdm {
+                std::env::set_var("FULLMAG_FDM_GPU_INDEX", value);
+            }
+            if let Some(value) = prev_fem {
+                std::env::set_var("FULLMAG_FEM_GPU_INDEX", value);
+            }
+            if let Some(value) = prev_cuda {
+                std::env::set_var("FULLMAG_CUDA_DEVICE_INDEX", value);
+            }
+        }
     }
 }

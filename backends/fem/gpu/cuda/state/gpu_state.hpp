@@ -208,6 +208,14 @@ bool gpu_state_upload_stt_target_mask(
     TransferAudit &audit,
     std::string &error);
 
+/* Upload the optional canonical prescribed-SOT target-node mask. */
+bool gpu_state_upload_sot_target_mask(
+    FemGpuState &state,
+    const uint8_t *active_node_mask,
+    uint64_t active_node_mask_len,
+    TransferAudit &audit,
+    std::string &error);
+
 /* Upload the optional canonical Zhang-Li target-element mask. */
 bool gpu_state_upload_stt_element_mask(
     FemGpuState &state,

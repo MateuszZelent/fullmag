@@ -83,8 +83,20 @@ void reset_metadata(FemGpuState &state)
     state.mesh_regions.periodic_reduced_node_count = 0;
     state.mesh_regions.stt_active_node_mask = nullptr;
     state.mesh_regions.stt_active_node_count = 0;
+    state.mesh_regions.sot_active_node_mask = nullptr;
+    state.mesh_regions.sot_active_node_count = 0;
     state.mesh_regions.stt_active_element_mask = nullptr;
     state.mesh_regions.stt_active_element_count = 0;
+    state.fields.h_therm_cache_valid = false;
+    state.fields.h_therm_cached_seed = 0;
+    state.fields.h_therm_cached_step_count = 0;
+    state.fields.h_therm_cached_dt = 0.0;
+    state.fields.h_therm_cached_temperature = 0.0;
+    state.fields.h_therm_cached_gamma = 0.0;
+    state.fields.h_therm_cached_damping = 0.0;
+    state.fields.h_therm_cached_use_alpha_field = false;
+    state.fields.h_therm_cached_node_count = 0;
+    state.fields.h_therm_kernel_launches = 0;
     state.magnetoelastic.strain_voigt_len = 0;
     state.magnetoelastic.strain_uploaded = false;
     state.mesh_geometry.element_count = 0;
@@ -406,6 +418,7 @@ bool gpu_state_upload_local_vector_fields_aos(
         return false;
     }
     state.residency.device_state = FemGpuSyncState::DeviceClean;
+    state.fields.h_therm_cache_valid = false;
     state.rk.fsal_valid = false;
     invalidate_rk_endpoint(state);
     return true;
@@ -559,6 +572,7 @@ bool gpu_state_upload_runtime_coefficients(
         audit,
         error);
     if (uploaded) {
+        state.fields.h_therm_cache_valid = false;
         state.rk.fsal_valid = false;
         invalidate_rk_endpoint(state);
     }
@@ -595,16 +609,16 @@ bool gpu_state_upload_stt_target_mask(
 
 #if FULLMAG_HAS_CUDA_RUNTIME
     auto &mesh_regions = state.mesh_regions;
-    if (mesh_regions.stt_active_node_mask != nullptr) {
-        const uint64_t old_bytes = mesh_regions.stt_active_node_count;
-        gpu_device_free_u8(mesh_regions.stt_active_node_mask);
-        state.lifecycle.device_bytes =
-            old_bytes <= state.lifecycle.device_bytes
-                ? state.lifecycle.device_bytes - old_bytes
-                : 0;
-        mesh_regions.stt_active_node_count = 0;
-    }
     if (active_node_mask == nullptr) {
+        if (mesh_regions.stt_active_node_mask != nullptr) {
+            const uint64_t old_bytes = mesh_regions.stt_active_node_count;
+            gpu_device_free_u8(mesh_regions.stt_active_node_mask);
+            state.lifecycle.device_bytes =
+                old_bytes <= state.lifecycle.device_bytes
+                    ? state.lifecycle.device_bytes - old_bytes
+                    : 0;
+            mesh_regions.stt_active_node_count = 0;
+        }
         return true;
     }
 
@@ -629,6 +643,14 @@ bool gpu_state_upload_stt_target_mask(
         error = "cudaMemcpy FemGpuState STT target mask host->device failed";
         return false;
     }
+    if (mesh_regions.stt_active_node_mask != nullptr) {
+        const uint64_t old_bytes = mesh_regions.stt_active_node_count;
+        gpu_device_free_u8(mesh_regions.stt_active_node_mask);
+        state.lifecycle.device_bytes =
+            old_bytes <= state.lifecycle.device_bytes
+                ? state.lifecycle.device_bytes - old_bytes
+                : 0;
+    }
     record_host_to_device(audit, active_node_mask_len);
     mesh_regions.stt_active_node_mask = device_mask;
     mesh_regions.stt_active_node_count = active_node_mask_len;
@@ -636,6 +658,89 @@ bool gpu_state_upload_stt_target_mask(
 #else
     (void)audit;
     error = "FEM GPU STT target mask upload requires CUDA runtime support";
+    return false;
+#endif
+}
+
+bool gpu_state_upload_sot_target_mask(
+    FemGpuState &state,
+    const uint8_t *active_node_mask,
+    uint64_t active_node_mask_len,
+    TransferAudit &audit,
+    std::string &error)
+{
+    gpu_relax_invalidate_accepted_evaluation(state.relaxation);
+    if ((active_node_mask == nullptr) != (active_node_mask_len == 0)) {
+        error = "FEM GPU SOT target mask requires a pointer and non-zero length together";
+        return false;
+    }
+    if (active_node_mask_len != 0 &&
+        active_node_mask_len != state.lifecycle.node_count) {
+        error = "FEM GPU SOT target mask length must match FEM node count";
+        return false;
+    }
+    if (active_node_mask_len > std::numeric_limits<size_t>::max()) {
+        error = "FEM GPU SOT target mask is too large for device allocation";
+        return false;
+    }
+    if (!state.lifecycle.allocated) {
+        return true;
+    }
+
+    state.rk.fsal_valid = false;
+    invalidate_rk_endpoint(state);
+
+#if FULLMAG_HAS_CUDA_RUNTIME
+    auto &mesh_regions = state.mesh_regions;
+    if (active_node_mask == nullptr) {
+        if (mesh_regions.sot_active_node_mask != nullptr) {
+            const uint64_t old_bytes = mesh_regions.sot_active_node_count;
+            gpu_device_free_u8(mesh_regions.sot_active_node_mask);
+            state.lifecycle.device_bytes =
+                old_bytes <= state.lifecycle.device_bytes
+                    ? state.lifecycle.device_bytes - old_bytes
+                    : 0;
+            mesh_regions.sot_active_node_count = 0;
+        }
+        return true;
+    }
+
+    uint8_t *device_mask = nullptr;
+    if (!gpu_device_allocate_u8(
+            device_mask,
+            active_node_mask_len,
+            state.lifecycle.device_bytes,
+            error)) {
+        return false;
+    }
+    if (cudaMemcpy(
+            device_mask,
+            active_node_mask,
+            static_cast<size_t>(active_node_mask_len),
+            cudaMemcpyHostToDevice) != cudaSuccess) {
+        gpu_device_free_u8(device_mask);
+        state.lifecycle.device_bytes =
+            active_node_mask_len <= state.lifecycle.device_bytes
+                ? state.lifecycle.device_bytes - active_node_mask_len
+                : 0;
+        error = "cudaMemcpy FemGpuState SOT target mask host->device failed";
+        return false;
+    }
+    if (mesh_regions.sot_active_node_mask != nullptr) {
+        const uint64_t old_bytes = mesh_regions.sot_active_node_count;
+        gpu_device_free_u8(mesh_regions.sot_active_node_mask);
+        state.lifecycle.device_bytes =
+            old_bytes <= state.lifecycle.device_bytes
+                ? state.lifecycle.device_bytes - old_bytes
+                : 0;
+    }
+    record_host_to_device(audit, active_node_mask_len);
+    mesh_regions.sot_active_node_mask = device_mask;
+    mesh_regions.sot_active_node_count = active_node_mask_len;
+    return true;
+#else
+    (void)audit;
+    error = "FEM GPU SOT target mask upload requires CUDA runtime support";
     return false;
 #endif
 }
