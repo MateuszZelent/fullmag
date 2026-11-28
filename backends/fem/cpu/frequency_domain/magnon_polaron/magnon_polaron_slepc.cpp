@@ -31,11 +31,13 @@
 #include <cstring>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1046,12 +1048,15 @@ bool probe_hbar_sylvester_inertia(bool use_gpu, std::string &out_json, std::stri
     }
     int null_no_krot = -1;
     int null_with_krot = -1;
+    int null_no_krot_mumps = -1;
+    int null_with_krot_mumps = -1;
+    int hbar_null_mumps = -1;
     if (!compute_static_hessian_kernel_dim(
             pen_no_rot,
 #if defined(MFEM_USE_MPI)
             comm,
 #endif
-            null_no_krot, error)) {
+            null_no_krot, error, false)) {
         return false;
     }
     if (!compute_static_hessian_kernel_dim(
@@ -1059,7 +1064,31 @@ bool probe_hbar_sylvester_inertia(bool use_gpu, std::string &out_json, std::stri
 #if defined(MFEM_USE_MPI)
             comm,
 #endif
-            null_with_krot, error)) {
+            null_with_krot, error, false)) {
+        return false;
+    }
+    if (!compute_static_hessian_kernel_dim(
+            pen_no_rot,
+#if defined(MFEM_USE_MPI)
+            comm,
+#endif
+            null_no_krot_mumps, error, true)) {
+        return false;
+    }
+    if (!compute_static_hessian_kernel_dim(
+            pen_with_rot,
+#if defined(MFEM_USE_MPI)
+            comm,
+#endif
+            null_with_krot_mumps, error, true)) {
+        return false;
+    }
+    if (!compute_static_hessian_kernel_dim(
+            pencil,
+#if defined(MFEM_USE_MPI)
+            comm,
+#endif
+            hbar_null_mumps, error, true)) {
         return false;
     }
 
@@ -1119,6 +1148,9 @@ bool probe_hbar_sylvester_inertia(bool use_gpu, std::string &out_json, std::stri
             << "\"damped_inertia_rejected_fail_closed\":" << (damped_rejected ? "true" : "false") << ","
             << "\"free_body_null_dim_no_krot\":" << null_no_krot << ","
             << "\"free_body_null_dim_with_krot_easy_axis\":" << null_with_krot << ","
+            << "\"mumps_free_body_null_dim_no_krot\":" << null_no_krot_mumps << ","
+            << "\"mumps_free_body_null_dim_with_krot_easy_axis\":" << null_with_krot_mumps << ","
+            << "\"mumps_hbar_static_null_dim\":" << hbar_null_mumps << ","
             << "\"base_inertia_matches_static_hessian_kernel\":" << (slepc_res.base_inertia_matches_kernel ? "true" : "false") << ","
             << "\"dense_reference_mode_count\":" << dense_modes.size() << ","
             << "\"sylvester_inertia_mode_count\":" << slepc_res.sylvester_total_modes << ","
@@ -1639,7 +1671,8 @@ bool compute_static_hessian_kernel_dim(
     MPI_Comm comm,
 #endif
     int &out_null_dim_herm,
-    std::string &error)
+    std::string &error,
+    bool force_mumps)
 {
     error.clear();
     out_null_dim_herm = 0;
@@ -1652,7 +1685,7 @@ bool compute_static_hessian_kernel_dim(
     const ComplexCsrMatrix h_stat = pencil.build_scaled_static_hessian_3block();
     const int n2 = 2 * n_aug;
 
-    if (n_aug <= 600) {
+    if (!force_mumps && n_aug <= 600) {
         // Exact symmetric real-split eigendecomposition via LAPACK dsyev_
         std::vector<double> a_col(static_cast<size_t>(n2) * static_cast<size_t>(n2), 0.0);
         for (int r = 0; r < n_aug; ++r) {
@@ -1702,16 +1735,17 @@ bool compute_static_hessian_kernel_dim(
     const int rem_rows = n2 % mpi_size;
     const int row_begin = mpi_rank * base_rows + std::min(mpi_rank, rem_rows);
     const int row_end = row_begin + base_rows + (mpi_rank < rem_rows ? 1 : 0);
+    const int local_nr = row_end - row_begin;
 
     std::vector<int> rows, cols;
     std::vector<double> vals;
-    build_distributed_real_split_triplets(h_stat, row_begin, row_end, rows, cols, vals);
+    build_distributed_real_split_triplets(h_stat, row_begin, local_nr, rows, cols, vals);
     MumpsElasticConfig cfg{};
     cfg.symmetry = MumpsSymmetryKind::SymmetricIndefinite;
     cfg.use_blr = false;
     cfg.exact_sylvester_inertia = true;
     MpiMumpsElasticSolver mumps;
-    if (!mumps.factorize_distributed_triplets(comm, n2, row_begin, row_end, rows, cols, vals, cfg, error)) {
+    if (!mumps.factorize_distributed_triplets(comm, n2, row_begin, local_nr, rows, cols, vals, cfg, error)) {
         return false;
     }
     const auto &in = mumps.inertia();
@@ -2649,6 +2683,21 @@ bool execute_coupled_magnon_polaron_api(
             base_opts.h_demag0_soa[2u * n_nodes_demag + i] = h_demag0_aos[3u * i + 2u];
         }
 
+        // MechanicalSubMeshSpace::build attaches raw canonical facet_markers directly as
+        // boundary attributes on mech_space.owned_parent_mesh (see fem_mechanical_mesh.cpp:383).
+        const auto canonical_selector = ctx.poisson_demag.boundary_marker;
+        base_opts.airbox_outer_bdr_attr = (!ctx.mesh.facet_types.empty() &&
+            canonical_selector > 0 &&
+            canonical_selector <= static_cast<int64_t>(std::numeric_limits<int>::max()))
+            ? static_cast<int>(canonical_selector)
+            : 0;
+        base_opts.periodic_bdr_attrs.clear();
+        for (uint32_t pm : ctx.mesh.periodic_boundary_marker_set) {
+            if (pm > 0u && pm <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+                base_opts.periodic_bdr_attrs.push_back(static_cast<int>(pm));
+            }
+        }
+
         if (ctx.demag.realization == FULLMAG_FEM_DEMAG_AIRBOX_DIRICHLET) {
             base_opts.airbox_dirichlet_outer = true;
             base_opts.airbox_robin_beta = 0.0;
@@ -2676,6 +2725,12 @@ bool execute_coupled_magnon_polaron_api(
     if (desc.freq_count > 0u) {
         if (desc.frequencies_hz == nullptr) {
             error = "fullmag_fem_solve_coupled_magnon_polaron: frequencies_hz is null while freq_count > 0";
+            return false;
+        }
+        if (desc.k_point_count > 1u) {
+            error = "fullmag_fem_solve_coupled_magnon_polaron: driven FrequencyResponse supports at most "
+                    "1 k-point per sweep (got k_point_count=" +
+                    std::to_string(desc.k_point_count) + ")";
             return false;
         }
         std::vector<double> freqs(desc.frequencies_hz, desc.frequencies_hz + desc.freq_count);
@@ -3072,6 +3127,178 @@ bool probe_fix_round1_audit_checks(std::string &out_json, std::string &error) {
     const double grad_only_ref = 2.0 * hopts.aex_uniform_j_m * Q * Q * hp.fm_volume_m3;
     const double goldstone_cancellation_ratio = std::abs(goldstone_energy) / std::max(grad_only_ref, 1.0e-30);
 
+    // ------------------------------------------------------------------------
+    // NB#3a: Non-box (radially spherical-projected) airbox outer shell with
+    //        explicit boundary_marker = 99 & Robin beta > 0 (bounding-box
+    //        fallback matches 0 faces -> fail closed; marker=99 matches ALL
+    //        outer facets -> non-singular P_phi(k=0) and certified mode!)
+    // ------------------------------------------------------------------------
+    const double L_sph = 60.0e-9;
+    const double R_sph = 30.0e-9;
+    FemMeshRuntimeState sph_mesh = build_probe_tet4_box(
+        3, 3, 3, -0.5 * L_sph, -0.5 * L_sph, -0.5 * L_sph, L_sph, L_sph, L_sph,
+        [&](double cx, double cy, double cz) -> uint32_t {
+            const bool inside = (std::abs(cx) < 10.0e-9 &&
+                                 std::abs(cy) < 10.0e-9 &&
+                                 std::abs(cz) < 10.0e-9);
+            return inside ? 1u : 0u;
+        });
+    // Radially project outer-shell vertices onto sphere r = R_sph so ZERO outer faces lie
+    // on axis-aligned bounding planes (testing canonical boundary_marker = 99 matching!).
+    for (uint32_t i = 0; i < sph_mesh.n_nodes; ++i) {
+        double x = sph_mesh.nodes_xyz[3u * i + 0u];
+        double y = sph_mesh.nodes_xyz[3u * i + 1u];
+        double z = sph_mesh.nodes_xyz[3u * i + 2u];
+        const double mx = std::max({std::abs(x), std::abs(y), std::abs(z)});
+        if (mx > 0.5 * L_sph - 1.0e-12) {
+            const double r = std::sqrt(x * x + y * y + z * z);
+            if (r > 0.0) {
+                x *= (R_sph / r);
+                y *= (R_sph / r);
+                z *= (R_sph / r);
+            }
+        }
+        sph_mesh.nodes_xyz[3u * i + 0u] = x;
+        sph_mesh.nodes_xyz[3u * i + 1u] = y;
+        sph_mesh.nodes_xyz[3u * i + 2u] = z;
+    }
+    // Extract outer triangular faces (boundary faces shared by only 1 tet) and stamp marker = 99!
+    {
+        struct TriKey {
+            uint32_t a, b, c;
+            bool operator<(const TriKey &o) const {
+                return std::tie(a, b, c) < std::tie(o.a, o.b, o.c);
+            }
+        };
+        std::map<TriKey, std::pair<int, std::array<uint32_t, 3>>> face_counts;
+        constexpr int tf[4][3] = {{0, 1, 2}, {0, 1, 3}, {0, 2, 3}, {1, 2, 3}};
+        for (uint32_t e = 0; e < sph_mesh.n_elements; ++e) {
+            const uint32_t base = sph_mesh.cell_offsets[e];
+            for (int f = 0; f < 4; ++f) {
+                std::array<uint32_t, 3> tri{{
+                    sph_mesh.cell_nodes[base + tf[f][0]],
+                    sph_mesh.cell_nodes[base + tf[f][1]],
+                    sph_mesh.cell_nodes[base + tf[f][2]],
+                }};
+                std::array<uint32_t, 3> sorted = tri;
+                std::sort(sorted.begin(), sorted.end());
+                TriKey key{sorted[0], sorted[1], sorted[2]};
+                auto &ent = face_counts[key];
+                ent.first += 1;
+                ent.second = tri;
+            }
+        }
+        sph_mesh.facet_offsets.push_back(0u);
+        uint64_t ford = 0u;
+        for (const auto &kv : face_counts) {
+            if (kv.second.first != 1) continue;
+            const auto &tri = kv.second.second;
+            sph_mesh.facet_types.push_back(FULLMAG_FEM_FACET_TRI3);
+            sph_mesh.facet_roles.push_back(FULLMAG_FEM_FACET_ROLE_EXTERIOR);
+            for (uint32_t v : tri) sph_mesh.facet_nodes.push_back(v);
+            sph_mesh.facet_offsets.push_back(static_cast<uint32_t>(sph_mesh.facet_nodes.size()));
+            sph_mesh.facet_global_ordinals.push_back(ford++);
+            sph_mesh.facet_markers.push_back(99u);
+        }
+        sph_mesh.n_boundary_faces = static_cast<uint32_t>(sph_mesh.facet_types.size());
+    }
+
+    MechanicalSubMeshSpace sph_space;
+    if (!sph_space.build_from_parent(sph_mesh, {1u}, {1u}, 1, error)) {
+        return false;
+    }
+    std::vector<double> sm0(3u * sph_mesh.n_nodes, 0.0);
+    for (uint32_t i = 0; i < sph_mesh.n_nodes; ++i) sm0[2u * sph_mesh.n_nodes + i] = 1.0;
+    std::vector<double> su0(3u * sph_space.n_mech_vertices, 0.0);
+    mfem::FiniteElementSpace sph_u_fs(sph_space.submesh.get(), &u_fec, 3, mfem::Ordering::byVDIM);
+    MechanicalConstraintSet sph_bcs{};
+    if (!sph_space.resolve_boundary_conditions(sph_u_fs, {clamp}, sph_bcs, error)) {
+        return false;
+    }
+
+    ElasticRegionMaterial smat = make_yig_material(1u, true, 0.0, 0.0);
+    MagnonPolaron3DAssemblyOptions sopts{};
+    sopts.gamma0_m_a_s = gamma0;
+    sopts.aex_uniform_j_m = 3.7e-12;
+    sopts.h_ext_a_m = {0.0, 0.0, 3.0e5};
+    sopts.include_demag = true;
+    sopts.airbox_dirichlet_outer = false;
+    sopts.airbox_robin_beta = 1.0 / R_sph;
+    sopts.airbox_outer_bdr_attr = 99;
+    sopts.target_omega_rad_s = 0.0;
+
+    CoupledMagnonPolaronPencil sp_ok;
+    if (!assemble_coupled_magnon_polaron_3d(
+            sph_mesh, sph_space, {smat}, sph_bcs, sm0.data(), su0.data(), sopts, sp_ok, error)) {
+        return false;
+    }
+    MagnonPolaronEigenOptions seopts{};
+    seopts.requested_mode_count = 1;
+    seopts.target_omega_rad_s = std::min(0.01 * sp_ok.scales.omega_ref_rad_s, kTwoPi * 1.0e6);
+    seopts.modal_residual_tol = 1.0e-8;
+    seopts.slepc_tol = 1.0e-12;
+    MagnonPolaronEigenResult seres{};
+    if (!solve_magnon_polaron_slepc(
+            sp_ok, seopts,
+#if defined(MFEM_USE_MPI)
+            MPI_COMM_SELF,
+#endif
+            seres, error) || seres.modes.empty()) {
+        if (error.empty()) error = "NB#3 spherical airbox Robin solve returned no modes";
+        return false;
+    }
+
+    // Verify unmatched boundary marker (777) on curved sphere fails closed cleanly (0 outer facets)!
+    MagnonPolaron3DAssemblyOptions sopts_nomatch = sopts;
+    sopts_nomatch.airbox_outer_bdr_attr = 777;
+    CoupledMagnonPolaronPencil sp_fail;
+    std::string sp_fail_err;
+    const bool sphere_nomatch_rejected = !assemble_coupled_magnon_polaron_3d(
+        sph_mesh, sph_space, {smat}, sph_bcs, sm0.data(), su0.data(), sopts_nomatch, sp_fail, sp_fail_err);
+    // Also verify bounding-box fallback (attr=0) misses curved spherical faces compared to marker=99!
+    MagnonPolaron3DAssemblyOptions sopts_bbox = sopts;
+    sopts_bbox.airbox_outer_bdr_attr = 0;
+    CoupledMagnonPolaronPencil sp_bbox;
+    std::string sp_bbox_err;
+    const bool bbox_assembled = assemble_coupled_magnon_polaron_3d(
+        sph_mesh, sph_space, {smat}, sph_bcs, sm0.data(), su0.data(), sopts_bbox, sp_bbox, sp_bbox_err);
+    const int sphere_bbox_facets = bbox_assembled ? sp_bbox.assembled_airbox_outer_facets : 0;
+
+    // ------------------------------------------------------------------------
+    // NB#3b: 3D-periodic (0x7) box with airbox_robin_beta > 0 at k = 0 ->
+    //        0 outer Robin facets => automatic k=0 gauge pin => non-singular!
+    // ------------------------------------------------------------------------
+    MagnonPolaron3DAssemblyOptions p3opts{};
+    p3opts.gamma0_m_a_s = gamma0;
+    p3opts.aex_uniform_j_m = 3.7e-12;
+    p3opts.h_ext_a_m = {0.0, 0.0, 3.0e5};
+    p3opts.include_demag = true;
+    p3opts.periodic_axis_mask = 0x7u;
+    p3opts.airbox_dirichlet_outer = false;
+    p3opts.airbox_robin_beta = 1.0 / 20.0e-9;
+    p3opts.target_omega_rad_s = 0.0;
+
+    CoupledMagnonPolaronPencil p3_ok;
+    if (!assemble_coupled_magnon_polaron_3d(
+            box, space, {yig}, bcs, m0_soa.data(), u0_zero.data(), p3opts, p3_ok, error)) {
+        return false;
+    }
+    MagnonPolaronEigenOptions p3eopts{};
+    p3eopts.requested_mode_count = 1;
+    p3eopts.target_omega_rad_s = std::min(0.01 * p3_ok.scales.omega_ref_rad_s, kTwoPi * 1.0e6);
+    p3eopts.modal_residual_tol = 1.0e-8;
+    p3eopts.slepc_tol = 1.0e-12;
+    MagnonPolaronEigenResult p3res{};
+    if (!solve_magnon_polaron_slepc(
+            p3_ok, p3eopts,
+#if defined(MFEM_USE_MPI)
+            MPI_COMM_SELF,
+#endif
+            p3res, error) || p3res.modes.empty()) {
+        if (error.empty()) error = "NB#3 3D-periodic k=0 Robin gauge-pin solve returned no modes";
+        return false;
+    }
+
     std::ostringstream oss;
     oss << std::setprecision(15)
         << "{"
@@ -3082,7 +3309,17 @@ bool probe_fix_round1_audit_checks(std::string &out_json, std::string &error) {
         << "\"c2_corrupted_weak_block_max_res\":" << corrupt_cert.max_block_residual << ","
         << "\"c3_helical_goldstone_energy_j\":" << goldstone_energy << ","
         << "\"c3_helical_grad_only_ref_j\":" << grad_only_ref << ","
-        << "\"c3_helical_goldstone_cancellation_ratio\":" << goldstone_cancellation_ratio
+        << "\"c3_helical_goldstone_cancellation_ratio\":" << goldstone_cancellation_ratio << ","
+        << "\"nb3_sphere_outer_facets\":" << sp_ok.assembled_airbox_outer_facets << ","
+        << "\"nb3_sphere_bbox_fallback_facets\":" << sphere_bbox_facets << ","
+        << "\"nb3_sphere_gauge_pin_applied\":" << (sp_ok.phi_gauge_pin_applied ? "true" : "false") << ","
+        << "\"nb3_sphere_mode0_freq_hz\":" << seres.modes[0].frequency_hz << ","
+        << "\"nb3_sphere_mode0_res\":" << seres.modes[0].max_block_residual << ","
+        << "\"nb3_sphere_unmatched_rejected_fail_closed\":" << (sphere_nomatch_rejected ? "true" : "false") << ","
+        << "\"nb3_periodic3d_outer_facets\":" << p3_ok.assembled_airbox_outer_facets << ","
+        << "\"nb3_periodic3d_gauge_pin_applied\":" << (p3_ok.phi_gauge_pin_applied ? "true" : "false") << ","
+        << "\"nb3_periodic3d_mode0_freq_hz\":" << p3res.modes[0].frequency_hz << ","
+        << "\"nb3_periodic3d_mode0_res\":" << p3res.modes[0].max_block_residual
         << "}";
     out_json = oss.str();
     return true;

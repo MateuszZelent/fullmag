@@ -509,8 +509,18 @@ def test_2_hbar_sylvester_inertia_mpi_1_and_4_vs_dense() -> None:
         assert int(res["infog28"]) == 0, res
         assert res["damped_inertia_rejected_fail_closed"] is True, res
         # Static Hessian kernel verification including 6 -> 4 easy-axis K_rot reduction
+        # on BOTH dense reference AND distributed MUMPS (np=1 & np=4 -> NB#1)!
         assert int(res["free_body_null_dim_no_krot"]) == 6, res
         assert int(res["free_body_null_dim_with_krot_easy_axis"]) == 4, res
+        assert int(res["mumps_free_body_null_dim_no_krot"]) == 6, (
+            f"np={np_val} distributed MUMPS kernel dim (no K_rot) != 6: {res}"
+        )
+        assert int(res["mumps_free_body_null_dim_with_krot_easy_axis"]) == 4, (
+            f"np={np_val} distributed MUMPS kernel dim (with K_rot) != 4: {res}"
+        )
+        assert int(res["mumps_hbar_static_null_dim"]) == 0, (
+            f"np={np_val} distributed MUMPS HBAR static kernel dim != 0: {res}"
+        )
         assert res["base_inertia_matches_static_hessian_kernel"] is True, res
 
         n_dense = int(res["dense_reference_mode_count"])
@@ -1032,6 +1042,15 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     assert float(fr1["c3_helical_goldstone_cancellation_ratio"]) < 0.02, (
         f"C3 FAILURE: missing -2*A_ex*|grad m0|^2 unit-sphere exchange curvature: {fr1}"
     )
+    # NB#3: Spherical-shell airbox outer boundary_marker=99 + 3D-periodic 0x7 k=0 gauge pin!
+    assert int(fr1["nb3_sphere_outer_facets"]) > int(fr1["nb3_sphere_bbox_fallback_facets"]), fr1
+    assert int(fr1["nb3_sphere_outer_facets"]) >= 100, fr1
+    assert fr1["nb3_sphere_gauge_pin_applied"] is False, fr1
+    assert float(fr1["nb3_sphere_mode0_res"]) <= 1.0e-8, fr1
+    assert fr1["nb3_sphere_unmatched_rejected_fail_closed"] is True, fr1
+    assert int(fr1["nb3_periodic3d_outer_facets"]) == 0, fr1
+    assert fr1["nb3_periodic3d_gauge_pin_applied"] is True, fr1
+    assert float(fr1["nb3_periodic3d_mode0_res"]) <= 1.0e-8, fr1
 
     # C1 E2E include_demag=True (YIG thin slab inside 3x3x3 Tet4 airbox, airbox_robin vs no-demag!)
     def _make_airbox_tet4_asset(fm_geom_name: str) -> tuple[dict[str, Any], int]:
@@ -1331,13 +1350,103 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         f"C3 FAILURE: PicosecondLaserStrain not rejected fail-closed:\n{comb_las}"
     )
 
+    # NB#2 E2E: Independent magnetic vs mechanical damping policies!
+    # Build a coupled body with BOTH large alpha=0.05 AND large eta_m=5e8 s^-1:
+    #   - (Include, Ignore) -> magnon mode strongly damped, phonon modes near-lossless!
+    #   - (Ignore, Include) -> magnon mode near-lossless, phonon modes strongly damped!
+    def _build_mixed_damp_eigen_ir(mag_pol: str, mech_pol: str) -> dict[str, Any]:
+        fm.reset()
+        s = fm.study(f"t13_nb2_damp_{mag_pol}_{mech_pol}")
+        s.engine("fem")
+        s.device("cpu", precision="double")
+        s.mode("strict")
+        s.objects.mesh.defaults(hmax=10.0e-9, order=1)
+        body = s.geometry(fm.Box(20.0e-9, 20.0e-9, 20.0e-9), name="film", object_id="film-id")
+        body.Ms = 140.0e3
+        body.Aex = 3.7e-12
+        body.alpha = 0.05
+        body.m = fm.texture.uniform(0.0, 0.0, 1.0)
+        body.elasticity = fm.Elasticity(
+            symmetry="cubic",
+            C11=269.0e9,
+            C12=107.7e9,
+            C44=76.4e9,
+            rho=5170.0,
+            damping=fm.MassProportionalDamping(eta_m_per_s=5.0e8),
+        )
+        body.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic",
+            B1=0.348e6,
+            B2=0.696e6,
+            include_rotation=True,
+            anisotropy_reference="stress_free",
+        )
+        body.mechanical_bc.clamped(faces=("z-",))
+        s.exchange()
+        s.disable_demag()
+        s.b_ext(0.0, 0.0, 0.16)
+        s.stages.add_eigenmodes(
+            count=3,
+            equilibrium_source="provided",
+            include_demag=False,
+            include_mechanics=True,
+        )
+        ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        ir["geometry_assets"] = _make_tet4_box_asset(
+            ir["geometry"]["entries"][0]["name"], (20.0e-9, 20.0e-9, 20.0e-9), (2, 2, 2)
+        )
+        ir["study"]["damping_policy"] = mag_pol
+        ir["study"]["mechanical_damping_policy"] = mech_pol
+        ir["study"]["equilibrium_mechanics"] = certified_eq
+        return ir
+
+    _, _, out_mag_only, _ = run_problem_direct(_build_mixed_damp_eigen_ir("include", "ignore"), until_s=1.0e-12)
+    _, _, out_mech_only, _ = run_problem_direct(_build_mixed_damp_eigen_ir("ignore", "include"), until_s=1.0e-12)
+    spec_mag_only = json.loads(sorted(out_mag_only.rglob("eigen/spectrum.v2.json"))[-1].read_text())
+    spec_mech_only = json.loads(sorted(out_mech_only.rglob("eigen/spectrum.v2.json"))[-1].read_text())
+    modes_mag_only = spec_mag_only["modes"]
+    modes_mech_only = spec_mech_only["modes"]
+    assert len(modes_mag_only) >= 3 and len(modes_mech_only) >= 3
+    mag_mode_A = min(modes_mag_only, key=lambda m: float(m["chi_ph"]))
+    ph_mode_A = max(modes_mag_only, key=lambda m: float(m["chi_ph"]))
+    mag_mode_B = min(modes_mech_only, key=lambda m: float(m["chi_ph"]))
+    ph_mode_B = max(modes_mech_only, key=lambda m: float(m["chi_ph"]))
+    assert float(mag_mode_A["chi_ph"]) < 0.05 and float(ph_mode_A["chi_ph"]) > 0.95, (mag_mode_A, ph_mode_A)
+    assert float(mag_mode_B["chi_ph"]) < 0.05 and float(ph_mode_B["chi_ph"]) > 0.95, (mag_mode_B, ph_mode_B)
+    # Case A (mag=include, mech=ignore): magnon linewidth >> phonon linewidth!
+    assert abs(float(mag_mode_A["omega_im_rad_s"])) > 5.0e8, mag_mode_A
+    assert abs(float(ph_mode_A["omega_im_rad_s"])) < 1.0e7, ph_mode_A
+    # Case B (mag=ignore, mech=include): phonon linewidth >> magnon linewidth!
+    assert abs(float(ph_mode_B["omega_im_rad_s"])) > 1.0e8, ph_mode_B
+    assert abs(float(mag_mode_B["omega_im_rad_s"])) < 1.0e7, mag_mode_B
+
+    # NB#4 fail-closed checks:
+    #   (a) MechanicalBoundaryConditionIR::Periodic disagrees with spin_wave_bc=free / missing pairs
+    ir_mper = _build_coupled_eigen_ir(name="t13_nb4_mech_periodic_fail", device="cpu", equilibrium_mechanics=certified_eq)
+    ir_mper["mechanical_bcs"].append({"kind": "periodic", "pair_id": "x_pair"})
+    rc_mper, _, _, comb_mper = run_problem_direct(ir_mper, expect_ok=False)
+    assert rc_mper != 0 and "periodic" in comb_mper.lower(), (
+        f"NB#4 FAILURE: mechanical Periodic BC on non-periodic mesh did not fail closed:\n{comb_mper}"
+    )
+
+    #   (b) PeriodicAirboxK0 / FloquetAirbox with empty periodic_boundary_pairs fails closed!
+    ir_fl_empty = _build_coupled_eigen_ir(name="t13_nb4_floquet_airbox_empty_fail", device="cpu", equilibrium_mechanics=certified_eq)
+    ir_fl_empty["study"]["magnetostatic_bc"] = "floquet_airbox"
+    rc_fle, _, _, comb_fle = run_problem_direct(ir_fl_empty, expect_ok=False)
+    assert rc_fle != 0 and ("periodic" in comb_fle.lower() or "floquet" in comb_fle.lower() or "airbox" in comb_fle.lower()), (
+        f"NB#4 FAILURE: FloquetAirbox with empty periodic pairs did not fail closed:\n{comb_fle}"
+    )
+
     print(
         f"  PASS: Audit #1 P0.2 driven_response genuinely shifted on FEM CPU & FEM GPU "
         f"(CPU<->GPU parity OK), coupled Eigenmodes E2E CPU<->GPU OK, "
         f"C1 airbox demag shift={(f0_nodemag_cpu - f0_demag_cpu)/1e9:.3f} GHz (CPU=GPU), "
         f"C2 weak-block corrupt eps_u={fr1['c2_corrupted_weak_block_eps_u']:.3f}, "
         f"C3 helical Goldstone ratio={fr1['c3_helical_goldstone_cancellation_ratio']:.4f}, "
-        f"I6 multi-k branch_id OK, all unsupported features & FDM Task-14 fail closed"
+        f"NB#2 mixed damp (mag={abs(float(mag_mode_A['omega_im_rad_s'])):.2e}/{abs(float(ph_mode_A['omega_im_rad_s'])):.2e}, "
+        f"mech={abs(float(mag_mode_B['omega_im_rad_s'])):.2e}/{abs(float(ph_mode_B['omega_im_rad_s'])):.2e}), "
+        f"NB#3 sphere facets={fr1['nb3_sphere_outer_facets']} & 3D-pbc gauge pin OK, "
+        f"NB#4 mech-periodic & empty-airbox fail closed, I6 multi-k branch_id OK"
     )
 
 

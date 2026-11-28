@@ -1462,43 +1462,86 @@ bool assemble_coupled_magnon_polaron_3d(
 
     // Assign compact magnetostatic potential phi DOFs (if demag enabled)
     std::vector<int> parent_to_phi_free(n_parent_nodes, -1);
+    std::vector<int> airbox_outer_bdr_elems;
     int n_phi_free = 0;
+    bool phi_gauge_pin_applied = false;
     if (opts.include_demag) {
-        std::vector<uint8_t> pcls_phi_dirichlet(static_cast<size_t>(n_parent_periodic), 0u);
-        if (opts.airbox_dirichlet_outer) {
-            // Mark vertices on non-periodic exterior faces of parent mesh as Dirichlet phi = 0
-            std::array<double, 3> bmin{{1e300, 1e300, 1e300}};
-            std::array<double, 3> bmax{{-1e300, -1e300, -1e300}};
-            for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
-                const double *c = parent_mesh.GetVertex(static_cast<int>(pv));
-                for (int d = 0; d < 3; ++d) {
-                    bmin[static_cast<size_t>(d)] = std::min(bmin[static_cast<size_t>(d)], c[d]);
-                    bmax[static_cast<size_t>(d)] = std::max(bmax[static_cast<size_t>(d)], c[d]);
+        auto is_periodic_bdr_attr = [&](int attr) -> bool {
+            return std::find(opts.periodic_bdr_attrs.begin(),
+                             opts.periodic_bdr_attrs.end(),
+                             attr) != opts.periodic_bdr_attrs.end();
+        };
+        if (opts.airbox_dirichlet_outer || opts.airbox_robin_beta > 0.0) {
+            if (opts.airbox_outer_bdr_attr > 0) {
+                // Canonical boundary-attribute match (works for BOTH box AND spherical airboxes!)
+                for (int be = 0; be < parent_mesh.GetNBE(); ++be) {
+                    const int attr = parent_mesh.GetBdrAttribute(be);
+                    if (attr == opts.airbox_outer_bdr_attr && !is_periodic_bdr_attr(attr)) {
+                        airbox_outer_bdr_elems.push_back(be);
+                    }
+                }
+            } else {
+                // Synthetic probe fallback: axis-aligned non-periodic bounding-box planes
+                std::array<double, 3> bmin{{1e300, 1e300, 1e300}};
+                std::array<double, 3> bmax{{-1e300, -1e300, -1e300}};
+                for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
+                    const double *c = parent_mesh.GetVertex(static_cast<int>(pv));
+                    for (int d = 0; d < 3; ++d) {
+                        bmin[static_cast<size_t>(d)] = std::min(bmin[static_cast<size_t>(d)], c[d]);
+                        bmax[static_cast<size_t>(d)] = std::max(bmax[static_cast<size_t>(d)], c[d]);
+                    }
+                }
+                const double max_s = std::max({bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]});
+                const double tol = std::max(1.0e-10 * max_s, 1.0e-15);
+                for (int be = 0; be < parent_mesh.GetNBE(); ++be) {
+                    mfem::Array<int> bverts;
+                    parent_mesh.GetBdrElementVertices(be, bverts);
+                    bool on_nonperiodic_cap = false;
+                    for (int d = 0; d < 3; ++d) {
+                        if ((opts.periodic_axis_mask & (1u << static_cast<uint32_t>(d))) != 0u) continue;
+                        bool all_min = true, all_max = true;
+                        for (int a = 0; a < bverts.Size(); ++a) {
+                            const double *c = parent_mesh.GetVertex(bverts[a]);
+                            if (std::abs(c[d] - bmin[static_cast<size_t>(d)]) > tol) all_min = false;
+                            if (std::abs(c[d] - bmax[static_cast<size_t>(d)]) > tol) all_max = false;
+                        }
+                        if (all_min || all_max) {
+                            on_nonperiodic_cap = true;
+                            break;
+                        }
+                    }
+                    if (on_nonperiodic_cap) {
+                        airbox_outer_bdr_elems.push_back(be);
+                    }
                 }
             }
-            const double max_s = std::max({bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]});
-            const double tol = std::max(1.0e-10 * max_s, 1.0e-15);
-            for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
-                const double *c = parent_mesh.GetVertex(static_cast<int>(pv));
-                bool on_nonperiodic_outer = false;
-                for (int d = 0; d < 3; ++d) {
-                    if ((opts.periodic_axis_mask & (1u << static_cast<uint32_t>(d))) != 0u) {
-                        continue;
+            if (airbox_outer_bdr_elems.empty() && opts.periodic_axis_mask != 0x7u) {
+                error = "assemble_coupled_magnon_polaron_3d: airbox outer " +
+                        std::string(opts.airbox_dirichlet_outer ? "Dirichlet" : "Robin") +
+                        " BC matched zero outer boundary facets (airbox_outer_bdr_attr=" +
+                        std::to_string(opts.airbox_outer_bdr_attr) + ", periodic_axis_mask=" +
+                        std::to_string(opts.periodic_axis_mask) + ")";
+                return false;
+            }
+        }
+
+        std::vector<uint8_t> pcls_phi_dirichlet(static_cast<size_t>(n_parent_periodic), 0u);
+        if (opts.airbox_dirichlet_outer) {
+            for (int be : airbox_outer_bdr_elems) {
+                mfem::Array<int> bverts;
+                parent_mesh.GetBdrElementVertices(be, bverts);
+                for (int a = 0; a < bverts.Size(); ++a) {
+                    const uint32_t pv = static_cast<uint32_t>(bverts[a]);
+                    if (pv < n_parent_nodes) {
+                        pcls_phi_dirichlet[static_cast<size_t>(parent_periodic_class[pv])] = 1u;
                     }
-                    if (std::abs(c[d] - bmin[static_cast<size_t>(d)]) <= tol ||
-                        std::abs(c[d] - bmax[static_cast<size_t>(d)]) <= tol) {
-                        on_nonperiodic_outer = true;
-                        break;
-                    }
-                }
-                if (on_nonperiodic_outer) {
-                    pcls_phi_dirichlet[static_cast<size_t>(parent_periodic_class[pv])] = 1u;
                 }
             }
         }
         // Prevent singular homogeneous Neumann P_phi(k=0) gauge nullspace:
-        // when k == 0 and neither outer Dirichlet vertices nor Robin beta > 0 were applied,
-        // pin a single gauge reference potential phi(x_0) = 0 on a non-FM / boundary vertex.
+        // when k == 0 and neither outer Dirichlet vertices nor actual Robin boundary facets
+        // were matched (e.g. 2D-periodic film Neumann or 3D-periodic 0x7), pin a single gauge
+        // reference potential phi(x_0) = 0 on a non-FM / boundary vertex.
         const double k_norm_sq =
             opts.k_rad_per_m[0] * opts.k_rad_per_m[0] +
             opts.k_rad_per_m[1] * opts.k_rad_per_m[1] +
@@ -1506,7 +1549,9 @@ bool assemble_coupled_magnon_polaron_3d(
         const bool any_dirichlet_pinned =
             std::any_of(pcls_phi_dirichlet.begin(), pcls_phi_dirichlet.end(),
                         [](uint8_t v) { return v != 0u; });
-        if (k_norm_sq == 0.0 && !any_dirichlet_pinned && !(opts.airbox_robin_beta > 0.0) &&
+        const bool will_assemble_robin =
+            (opts.airbox_robin_beta > 0.0 && !opts.airbox_dirichlet_outer && !airbox_outer_bdr_elems.empty());
+        if (k_norm_sq == 0.0 && !any_dirichlet_pinned && !will_assemble_robin &&
             n_parent_periodic > 0) {
             int gauge_pcls = 0;
             for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
@@ -1516,6 +1561,7 @@ bool assemble_coupled_magnon_polaron_3d(
                 }
             }
             pcls_phi_dirichlet[static_cast<size_t>(gauge_pcls)] = 1u;
+            phi_gauge_pin_applied = true;
         }
         std::vector<int> pcls_to_phi(static_cast<size_t>(n_parent_periodic), -1);
         for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
@@ -1529,6 +1575,8 @@ bool assemble_coupled_magnon_polaron_3d(
             parent_to_phi_free[pv] = pd;
         }
     }
+    out_pencil.assembled_airbox_outer_facets = static_cast<int>(airbox_outer_bdr_elems.size());
+    out_pencil.phi_gauge_pin_applied = phi_gauge_pin_applied;
 
     const int n_q = 2 * n_fm_red;
     out_pencil.n_q = n_q;
@@ -2070,40 +2118,11 @@ bool assemble_coupled_magnon_polaron_3d(
             }
         }
 
-        // Optional Robin DtN boundary term on non-periodic outer faces: int_Gamma beta w_i^* w_j dS
-        if (opts.airbox_robin_beta > 0.0 && !opts.airbox_dirichlet_outer) {
-            std::array<double, 3> bmin{{1e300, 1e300, 1e300}};
-            std::array<double, 3> bmax{{-1e300, -1e300, -1e300}};
-            for (uint32_t pv = 0; pv < n_parent_nodes; ++pv) {
-                const double *c = parent_mesh.GetVertex(static_cast<int>(pv));
-                for (int d = 0; d < 3; ++d) {
-                    bmin[static_cast<size_t>(d)] = std::min(bmin[static_cast<size_t>(d)], c[d]);
-                    bmax[static_cast<size_t>(d)] = std::max(bmax[static_cast<size_t>(d)], c[d]);
-                }
-            }
-            const double max_s = std::max({bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]});
-            const double tol = std::max(1.0e-10 * max_s, 1.0e-15);
-
-            for (int be = 0; be < parent_mesh.GetNBE(); ++be) {
-                mfem::Array<int> bverts;
-                parent_mesh.GetBdrElementVertices(be, bverts);
-                // Check if all vertices lie on a non-periodic outer bounding plane
-                bool on_nonperiodic_cap = false;
-                for (int d = 0; d < 3; ++d) {
-                    if ((opts.periodic_axis_mask & (1u << static_cast<uint32_t>(d))) != 0u) continue;
-                    bool all_min = true, all_max = true;
-                    for (int a = 0; a < bverts.Size(); ++a) {
-                        const double *c = parent_mesh.GetVertex(bverts[a]);
-                        if (std::abs(c[d] - bmin[static_cast<size_t>(d)]) > tol) all_min = false;
-                        if (std::abs(c[d] - bmax[static_cast<size_t>(d)]) > tol) all_max = false;
-                    }
-                    if (all_min || all_max) {
-                        on_nonperiodic_cap = true;
-                        break;
-                    }
-                }
-                if (!on_nonperiodic_cap) continue;
-
+        // Optional Robin DtN boundary term on matched outer airbox faces (box OR sphere):
+        //   int_Gamma beta w_i^* w_j dS
+        if (opts.airbox_robin_beta > 0.0 && !opts.airbox_dirichlet_outer &&
+            !airbox_outer_bdr_elems.empty()) {
+            for (int be : airbox_outer_bdr_elems) {
                 mfem::ElementTransformation *btr = parent_scalar_fespace.GetBdrElementTransformation(be);
                 const mfem::FiniteElement *bfe = parent_scalar_fespace.GetBE(be);
                 mfem::Array<int> bdofs;

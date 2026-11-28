@@ -224,6 +224,8 @@ struct CoupledMagnonPolaronPencil {
     double fm_volume_m3 = 0.0;
     double ms_ref_a_m = 140.0e3;
     double rho_ref_kg_m3 = 5170.0;
+    int assembled_airbox_outer_facets = 0;
+    bool phi_gauge_pin_applied = false;
 
     /// Compute mandatory congruence scaling factors and build all scaled blocks.
     void build_congruent_scaling(double omega_ref_rad_s);
@@ -346,6 +348,11 @@ struct MagnonPolaron3DAssemblyOptions {
     // Optional airbox Robin coefficient beta on non-periodic outer boundaries (0 = natural/Dirichlet)
     double airbox_robin_beta = 0.0;
     bool airbox_dirichlet_outer = false;
+    // 1-based MFEM boundary attribute for outer airbox facets (box OR sphere!);
+    // 0 = fallback to non-periodic axis-aligned bounding-box planes for synthetic probes.
+    int airbox_outer_bdr_attr = 0;
+    // 1-based MFEM boundary attributes belonging to periodic seams (excluded from outer BCs).
+    std::vector<int> periodic_bdr_attrs;
     // Anti-double-counting contract: if true, magnetic H_parallel already includes H_mel0
     bool magnetic_a_qq_includes_h_mel0 = true;
     // Optional isolated single-TA polarization mask: bit 0=freeze ux, bit 1=freeze uy, bit 2=freeze uz

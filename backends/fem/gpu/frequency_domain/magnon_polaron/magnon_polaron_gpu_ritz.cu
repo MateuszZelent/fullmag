@@ -514,11 +514,15 @@ bool compute_lossless_sylvester_inertia_cudss(
     double omega_rad_s,
     int &out_nu_neg_herm,
     int &out_npivots,
-    std::string &error)
+    std::string &error,
+    double *out_eval_omega_rad_s)
 {
     error.clear();
     out_nu_neg_herm = 0;
     out_npivots = -1;
+    if (out_eval_omega_rad_s != nullptr) {
+        *out_eval_omega_rad_s = omega_rad_s;
+    }
 
     if (!pencil.lossless) {
         error = "sylvester_inertia_forbidden_for_damped_pencil: cuDSS CUDSS_DATA_INERTIA requires "
@@ -635,6 +639,9 @@ bool compute_lossless_sylvester_inertia_cudss(
             inertia[0] >= 0 && inertia[1] >= 0 && (inertia[0] + inertia[1] == n)) {
             out_nu_neg_herm = static_cast<int>(inertia[1]);
             out_npivots = 0;
+            if (out_eval_omega_rad_s != nullptr) {
+                *out_eval_omega_rad_s = w_eval;
+            }
             return true;
         }
     }
@@ -870,6 +877,7 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
     const CoupledMagnonPolaronPencil &pencil,
     double w_target,
     int req_modes,
+    int convergence_target,
     bool filter_window,
     double omega_min_rad_s,
     double omega_max_rad_s,
@@ -1354,7 +1362,8 @@ bool solve_magnon_polaron_gpu_block_ritz_single_shift(
         }
         deduplicate_physical_modes(best_modes, pencil.scales.u_ref_m);
 
-        if (static_cast<int>(best_modes.size()) >= req_use) {
+        const int conv_goal = (convergence_target > 0) ? convergence_target : req_use;
+        if (static_cast<int>(best_modes.size()) >= conv_goal) {
             break;
         }
 
@@ -1423,8 +1432,12 @@ bool solve_magnon_polaron_gpu_block_ritz(
 
         int nu_min = 0, npiv_min = 0;
         int nu_max = 0, npiv_max = 0;
-        if (!compute_lossless_sylvester_inertia_cudss(pencil, opts.omega_min_rad_s, nu_min, npiv_min, error) ||
-            !compute_lossless_sylvester_inertia_cudss(pencil, opts.omega_max_rad_s, nu_max, npiv_max, error)) {
+        double w_min_eval = opts.omega_min_rad_s;
+        double w_max_eval = opts.omega_max_rad_s;
+        if (!compute_lossless_sylvester_inertia_cudss(
+                pencil, opts.omega_min_rad_s, nu_min, npiv_min, error, &w_min_eval) ||
+            !compute_lossless_sylvester_inertia_cudss(
+                pencil, opts.omega_max_rad_s, nu_max, npiv_max, error, &w_max_eval)) {
             return false;
         }
         int max_npiv = std::max(npiv_min, npiv_max);
@@ -1438,10 +1451,10 @@ bool solve_magnon_polaron_gpu_block_ritz(
         out_result.sylvester_total_modes = total_modes;
         out_result.min_inertia.valid = true;
         out_result.min_inertia.nu_neg_herm = nu_min;
-        out_result.min_inertia.evaluated_omega_rad_s = opts.omega_min_rad_s;
+        out_result.min_inertia.evaluated_omega_rad_s = w_min_eval;
         out_result.max_inertia.valid = true;
         out_result.max_inertia.nu_neg_herm = nu_max;
-        out_result.max_inertia.evaluated_omega_rad_s = opts.omega_max_rad_s;
+        out_result.max_inertia.evaluated_omega_rad_s = w_max_eval;
 
         struct SliceWindow {
             double w_lo;
@@ -1451,7 +1464,7 @@ bool solve_magnon_polaron_gpu_block_ritz(
         };
         std::vector<SliceWindow> pending;
         std::vector<SliceWindow> leaves;
-        pending.push_back({opts.omega_min_rad_s, opts.omega_max_rad_s, nu_min, nu_max});
+        pending.push_back({w_min_eval, w_max_eval, nu_min, nu_max});
 
         const int max_per_win = std::max(2, opts.max_modes_per_window);
         const int max_bisections = std::max(64, 4 * total_modes + 32);
@@ -1472,12 +1485,14 @@ bool solve_magnon_polaron_gpu_block_ritz(
             }
             const double w_mid = 0.5 * (w.w_lo + w.w_hi);
             int nu_mid = 0, npiv_mid = 0;
-            if (!compute_lossless_sylvester_inertia_cudss(pencil, w_mid, nu_mid, npiv_mid, error)) {
+            double w_mid_eval = w_mid;
+            if (!compute_lossless_sylvester_inertia_cudss(
+                    pencil, w_mid, nu_mid, npiv_mid, error, &w_mid_eval)) {
                 return false;
             }
             max_npiv = std::max(max_npiv, npiv_mid);
-            pending.push_back({w_mid, w.w_hi, nu_mid, w.nu_hi});
-            pending.push_back({w.w_lo, w_mid, w.nu_lo, nu_mid});
+            pending.push_back({w_mid_eval, w.w_hi, nu_mid, w.nu_hi});
+            pending.push_back({w.w_lo, w_mid_eval, w.nu_lo, nu_mid});
         }
 
         std::sort(leaves.begin(), leaves.end(), [](const SliceWindow &a, const SliceWindow &b) {
@@ -1497,8 +1512,10 @@ bool solve_magnon_polaron_gpu_block_ritz(
             for (int si = 0; si < 3 && static_cast<int>(win_modes.size()) < expected; ++si) {
                 std::vector<UnscaledModeCertification> cand;
                 int npiv_s = 0;
+                // M2: oversample block size (expected + 4) while stopping early once
+                // all `expected` distinct Sylvester-certified modes in the leaf converge!
                 if (!solve_magnon_polaron_gpu_block_ritz_single_shift(
-                        pencil, shifts[static_cast<size_t>(si)], expected + 4,
+                        pencil, shifts[static_cast<size_t>(si)], expected + 4, expected,
                         true, leaf.w_lo, leaf.w_hi, resid_tol, cand, npiv_s, error)) {
                     return false;
                 }
@@ -1550,7 +1567,7 @@ bool solve_magnon_polaron_gpu_block_ritz(
     std::vector<UnscaledModeCertification> best_modes;
     int observed_npivots = 0;
     if (!solve_magnon_polaron_gpu_block_ritz_single_shift(
-            pencil, w_target, req_modes, filter_window,
+            pencil, w_target, req_modes, req_modes, filter_window,
             opts.omega_min_rad_s, opts.omega_max_rad_s, resid_tol,
             best_modes, observed_npivots, error)) {
         return false;

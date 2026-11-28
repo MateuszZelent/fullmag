@@ -218,81 +218,111 @@ fn axis_bit_from_translation(t: [f64; 3]) -> Result<u32, RunError> {
     Ok(bit)
 }
 
+fn infer_pair_axis_bit_by_id(pair_id: &str, mesh: &MeshIR) -> Result<u32, RunError> {
+    if let Some(pair) = mesh
+        .periodic_boundary_pairs
+        .iter()
+        .find(|p| p.pair_id == pair_id)
+    {
+        if let Some(tr) = pair.translation {
+            return axis_bit_from_translation(tr);
+        }
+    }
+    if let Some(np) = mesh
+        .periodic_node_pairs
+        .iter()
+        .find(|p| p.pair_id == pair_id)
+    {
+        let a = mesh.nodes.get(np.node_a as usize).ok_or_else(|| RunError {
+            message: format!("Out-of-range node_a in periodic_node_pairs for pair '{pair_id}'"),
+        })?;
+        let b = mesh.nodes.get(np.node_b as usize).ok_or_else(|| RunError {
+            message: format!("Out-of-range node_b in periodic_node_pairs for pair '{pair_id}'"),
+        })?;
+        return axis_bit_from_translation([b[0] - a[0], b[1] - a[1], b[2] - a[2]]);
+    }
+    Err(RunError {
+        message: format!(
+            "Periodic boundary pair '{pair_id}' not found or lacks both translation vector and \
+             periodic_node_pairs on mesh '{}'; refusing ambiguous axis-mask guess",
+            mesh.mesh_name
+        ),
+    })
+}
+
 fn resolve_periodic_axis_mask(
     bc: &fullmag_ir::SpinWaveBoundaryConditionIR,
     mesh: &MeshIR,
     magnetostatic_bc: MagnetostaticBoundaryConditionIR,
+    mech: &FemMechanicalPlanIR,
 ) -> Result<u32, RunError> {
-    match bc.kind() {
+    let sw_mask = match bc.kind() {
         SpinWaveBoundaryKindIR::Free => {
             if matches!(
                 magnetostatic_bc,
                 MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
                     | MagnetostaticBoundaryConditionIR::FloquetAirbox
-            ) && !mesh.periodic_boundary_pairs.is_empty()
-            {
+            ) {
                 let mut mask = 0u32;
+                let mut matched_any = false;
                 for pair in &mesh.periodic_boundary_pairs {
-                    if let Some(tr) = pair.translation {
-                        mask |= axis_bit_from_translation(tr)?;
+                    matched_any = true;
+                    mask |= infer_pair_axis_bit_by_id(&pair.pair_id, mesh)?;
+                }
+                if !matched_any {
+                    // Also check periodic_node_pairs when boundary pairs list is empty
+                    let mut seen = std::collections::BTreeSet::new();
+                    for np in &mesh.periodic_node_pairs {
+                        if seen.insert(np.pair_id.as_str()) {
+                            matched_any = true;
+                            mask |= infer_pair_axis_bit_by_id(&np.pair_id, mesh)?;
+                        }
                     }
                 }
-                if mask != 0 {
-                    return Ok(mask);
+                if !matched_any || mask == 0 {
+                    return Err(RunError {
+                        message: format!(
+                            "Coupled FEM magnon-polaron requested magnetostatic_bc={magnetostatic_bc:?} \
+                             but mesh '{}' has no periodic_boundary_pairs or periodic_node_pairs; \
+                             refusing silent open-boundary fallback",
+                            mesh.mesh_name
+                        ),
+                    });
                 }
-                return Err(RunError {
-                    message: "Coupled FEM magnon-polaron periodic/floquet airbox could not infer \
-                              periodic axis mask from mesh.periodic_boundary_pairs"
-                        .to_string(),
-                });
+                mask
+            } else {
+                0u32
             }
-            Ok(0)
         }
-        SpinWaveBoundaryKindIR::Pinned | SpinWaveBoundaryKindIR::SurfaceAnisotropy => Err(RunError {
-            message: format!(
-                "Coupled FEM magnon-polaron spectral solver does not yet support spin_wave_bc={:?}",
-                bc.kind()
-            ),
-        }),
+        SpinWaveBoundaryKindIR::Pinned | SpinWaveBoundaryKindIR::SurfaceAnisotropy => {
+            return Err(RunError {
+                message: format!(
+                    "Coupled FEM magnon-polaron spectral solver does not yet support spin_wave_bc={:?}",
+                    bc.kind()
+                ),
+            });
+        }
         SpinWaveBoundaryKindIR::Periodic | SpinWaveBoundaryKindIR::Floquet => {
             let selected_ids = bc.boundary_pair_ids();
             let mut mask = 0u32;
             let mut matched_any = false;
-            for pair in &mesh.periodic_boundary_pairs {
-                if !selected_ids.is_empty()
-                    && !selected_ids.iter().any(|id| *id == pair.pair_id.as_str())
-                {
-                    continue;
+            if !selected_ids.is_empty() {
+                for &pair_id in &selected_ids {
+                    matched_any = true;
+                    mask |= infer_pair_axis_bit_by_id(pair_id, mesh)?;
                 }
-                matched_any = true;
-                if let Some(tr) = pair.translation {
-                    mask |= axis_bit_from_translation(tr)?;
-                } else {
-                    // Fall back to explicit periodic_node_pairs coordinate difference for this pair_id
-                    if let Some(np) = mesh
-                        .periodic_node_pairs
-                        .iter()
-                        .find(|p| p.pair_id == pair.pair_id)
-                    {
-                        let a = mesh.nodes.get(np.node_a as usize).ok_or_else(|| RunError {
-                            message: "Out-of-range node_a in periodic_node_pairs".to_string(),
-                        })?;
-                        let b = mesh.nodes.get(np.node_b as usize).ok_or_else(|| RunError {
-                            message: "Out-of-range node_b in periodic_node_pairs".to_string(),
-                        })?;
-                        mask |= axis_bit_from_translation([
-                            b[0] - a[0],
-                            b[1] - a[1],
-                            b[2] - a[2],
-                        ])?;
-                    } else {
-                        return Err(RunError {
-                            message: format!(
-                                "Periodic boundary pair '{}' lacks both translation vector and \
-                                 periodic_node_pairs; refusing ambiguous axis-mask guess",
-                                pair.pair_id
-                            ),
-                        });
+            } else {
+                for pair in &mesh.periodic_boundary_pairs {
+                    matched_any = true;
+                    mask |= infer_pair_axis_bit_by_id(&pair.pair_id, mesh)?;
+                }
+                if !matched_any {
+                    let mut seen = std::collections::BTreeSet::new();
+                    for np in &mesh.periodic_node_pairs {
+                        if seen.insert(np.pair_id.as_str()) {
+                            matched_any = true;
+                            mask |= infer_pair_axis_bit_by_id(&np.pair_id, mesh)?;
+                        }
                     }
                 }
             }
@@ -307,9 +337,65 @@ fn resolve_periodic_axis_mask(
                     ),
                 });
             }
-            Ok(mask)
+            mask
+        }
+    };
+
+    // NB#4: Explicitly validate MechanicalBoundaryConditionIR::Periodic { pair_id } against
+    // mesh periodic pairs AND require exact consistency with the magnetic/airbox periodic axis mask.
+    let mut mech_periodic_ids: Vec<&str> = Vec::new();
+    for mbc in &mech.boundary_conditions {
+        if let MechanicalBoundaryConditionIR::Periodic { pair_id } = mbc {
+            mech_periodic_ids.push(pair_id.as_str());
         }
     }
+    if !mech_periodic_ids.is_empty() {
+        let mut mech_mask = 0u32;
+        for pair_id in &mech_periodic_ids {
+            mech_mask |= infer_pair_axis_bit_by_id(pair_id, mesh)?;
+        }
+        if sw_mask == 0 || mech_mask != sw_mask {
+            return Err(RunError {
+                message: format!(
+                    "Coupled FEM magnon-polaron mechanical Periodic boundary conditions \
+                     (pair_ids={mech_periodic_ids:?}, axis_mask=0x{mech_mask:x}) disagree with \
+                     magnetic/airbox spin_wave_bc={:?} / magnetostatic_bc={magnetostatic_bc:?} \
+                     (axis_mask=0x{sw_mask:x}); refusing silent drop of mechanical periodicity",
+                    bc.kind()
+                ),
+            });
+        }
+    }
+
+    Ok(sw_mask)
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn apply_independent_sector_damping_policies(
+    damping_policy: EigenDampingPolicyIR,
+    mechanical_damping_policy: Option<EigenDampingPolicyIR>,
+    fem_plan: &mut FemPlanIR,
+    mech: &FemMechanicalPlanIR,
+) -> (bool, FemMechanicalPlanIR) {
+    let include_mag_damping = matches!(damping_policy, EigenDampingPolicyIR::Include);
+    let include_mech_damping = matches!(
+        mechanical_damping_policy.unwrap_or(damping_policy),
+        EigenDampingPolicyIR::Include
+    );
+    if !include_mag_damping {
+        fem_plan.material.damping = 0.0;
+        for rm in &mut fem_plan.region_materials {
+            rm.material.damping = 0.0;
+        }
+    }
+    let mut mech_effective = mech.clone();
+    if !include_mech_damping {
+        mech_effective.elastic_material.mechanical_damping = Some(0.0);
+        for mat in &mut mech_effective.materials_voigt_lab {
+            mat.damping = fullmag_ir::MechanicalDampingIR::None;
+        }
+    }
+    (include_mag_damping || include_mech_damping, mech_effective)
 }
 
 fn validate_coupled_spectral_feature_support(
@@ -379,7 +465,15 @@ fn validate_coupled_spectral_feature_support(
                     ),
                 });
             }
-            _ => {}
+            MechanicalBoundaryConditionIR::TractionFree { .. }
+            | MechanicalBoundaryConditionIR::Clamped { .. }
+            | MechanicalBoundaryConditionIR::PrescribedDisplacement { .. }
+            | MechanicalBoundaryConditionIR::PrescribedTraction { .. }
+            | MechanicalBoundaryConditionIR::RollerSymmetry { .. }
+            | MechanicalBoundaryConditionIR::Periodic { .. } => {
+                // Supported directly (or validated for cross-sector consistency by
+                // resolve_periodic_axis_mask / C++ constraint resolver).
+            }
         }
     }
     Ok(())
@@ -776,8 +870,12 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         plan.bulk_dmi,
         mech,
     )?;
-    let periodic_axis_mask =
-        resolve_periodic_axis_mask(&plan.spin_wave_bc, &plan.mesh, plan.magnetostatic_bc)?;
+    let periodic_axis_mask = resolve_periodic_axis_mask(
+        &plan.spin_wave_bc,
+        &plan.mesh,
+        plan.magnetostatic_bc,
+        mech,
+    )?;
 
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     {
@@ -803,7 +901,13 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             plan.requested_device,
             fullmag_ir::ExecutionDevice::Gpu
         );
-        let fem_plan = build_fem_plan_from_frequency_response(plan, use_gpu);
+        let mut fem_plan = build_fem_plan_from_frequency_response(plan, use_gpu);
+        let (include_damping, mech_effective) = apply_independent_sector_damping_policies(
+            plan.damping_policy,
+            plan.mechanical_damping_policy,
+            &mut fem_plan,
+            mech,
+        );
         let backend = crate::native_fem::NativeFemBackend::create(&fem_plan)?;
 
         let m0_soa = magnetization_aos_to_soa(&plan.equilibrium_magnetization);
@@ -819,14 +923,12 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             plan.excitation.field_au_per_m[1] * phase_s,
             plan.excitation.field_au_per_m[2] * phase_s,
         ];
-        let include_damping = !matches!(plan.damping_policy, EigenDampingPolicyIR::Ignore)
-            || matches!(plan.mechanical_damping_policy, Some(EigenDampingPolicyIR::Include));
 
         let req = crate::native_fem::NativeCoupledMagnonPolaronRequest {
             mesh: &plan.mesh,
             mesh_parts: &plan.mesh_parts,
             fe_order: plan.fe_order,
-            mech,
+            mech: &mech_effective,
             m0_nodal_soa: &m0_soa,
             u0_nodal: &u0_nodal,
             k_vectors_rad_per_m: &k_vecs[..1],
@@ -1079,8 +1181,12 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                 .to_string(),
         });
     }
-    let periodic_axis_mask =
-        resolve_periodic_axis_mask(&plan.spin_wave_bc, &plan.mesh, plan.magnetostatic_bc)?;
+    let periodic_axis_mask = resolve_periodic_axis_mask(
+        &plan.spin_wave_bc,
+        &plan.mesh,
+        plan.magnetostatic_bc,
+        mech,
+    )?;
 
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     {
@@ -1092,16 +1198,17 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
 
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     {
-        let fem_plan = build_fem_plan_from_eigen(plan, use_gpu);
+        let mut fem_plan = build_fem_plan_from_eigen(plan, use_gpu);
+        let (include_damping, mech_effective) = apply_independent_sector_damping_policies(
+            plan.damping_policy,
+            plan.mechanical_damping_policy,
+            &mut fem_plan,
+            mech,
+        );
         let backend = crate::native_fem::NativeFemBackend::create(&fem_plan)?;
 
         let m0_soa = magnetization_aos_to_soa(&plan.equilibrium_magnetization);
         let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
-        let include_damping = matches!(plan.damping_policy, EigenDampingPolicyIR::Include)
-            || matches!(
-                plan.mechanical_damping_policy,
-                Some(EigenDampingPolicyIR::Include)
-            );
         let two_pi = 2.0 * std::f64::consts::PI;
         let (target_omega, omega_min, omega_max, use_sylvester) = match &plan.target {
             EigenTargetIR::Lowest => (0.0, 0.0, 0.0, false),
@@ -1121,7 +1228,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
             mesh: &plan.mesh,
             mesh_parts: &plan.mesh_parts,
             fe_order: plan.fe_order,
-            mech,
+            mech: &mech_effective,
             m0_nodal_soa: &m0_soa,
             u0_nodal: &u0_nodal,
             k_vectors_rad_per_m: &k_vecs,

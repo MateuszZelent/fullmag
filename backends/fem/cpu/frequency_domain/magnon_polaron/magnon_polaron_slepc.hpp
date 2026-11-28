@@ -99,7 +99,8 @@ bool compute_static_hessian_kernel_dim(
     MPI_Comm comm,
 #endif
     int &out_null_dim_herm,
-    std::string &error);
+    std::string &error,
+    bool force_mumps = false);
 
 /// Solve a single target/window with two-matrix SLEPc EPS_GNHEP
 /// (EPSKRYLOVSCHUR + STSINVERT + STSetShift + EPSSetTarget + EPS_TARGET_MAGNITUDE)
