@@ -559,6 +559,13 @@ fn main() -> Result<()> {
                 println!("{payload}");
             }
         }
+        Command::FemCpuHpcProbe { case } => {
+            let payload = fullmag_runner::run_fem_cpu_hpc_probe(&case)
+                .map_err(|e| anyhow!("{}", e.message))?;
+            if !payload.is_empty() {
+                println!("{payload}");
+            }
+        }
         Command::RunScriptAccepted { script, project, execution_profile, resources, idempotency_key, api_url, submit_only, prepare_only } => {
             let result=accepted_script_run::submit_script(&script,&project,&execution_profile,&resources,&idempotency_key,api_url.as_deref(),submit_only,prepare_only)?;
             println!("{}",serde_json::to_string_pretty(&result)?);
@@ -1198,6 +1205,7 @@ fn is_script_mode(raw_args: &[OsString]) -> bool {
         "fdm-cpu-hpc-probe",
         "fem-cpu-mechanics-probe",
         "fem-gpu-mechanics-probe",
+        "fem-cpu-hpc-probe",
         "resume-json",
         "resolve-runtime-invocation",
         "__eigen-k-worker",

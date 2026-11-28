@@ -8167,4 +8167,74 @@ int fullmag_fem_gpu_mechanics_probe_v1(
 #endif
 }
 
+int fullmag_fem_backend_get_mechanics_resolved_solver_v1(
+    fullmag_fem_backend *handle,
+    char *out_buf,
+    uint64_t out_capacity
+) {
+    if (handle == nullptr || out_buf == nullptr || out_capacity == 0u) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_mechanics_resolved_solver_v1 received null or empty buffer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    out_buf[0] = '\0';
+    std::string solver;
+    std::string error;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (fullmag::fem::gpu_mechanics_is_active(handle->context)) {
+        if (!fullmag::fem::query_gpu_mechanics_resolved_solver(
+                handle->context, solver, error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        const size_t copy_len = std::min<size_t>(
+            solver.size(), static_cast<size_t>(out_capacity - 1u));
+        std::copy_n(solver.data(), copy_len, out_buf);
+        out_buf[copy_len] = '\0';
+        return FULLMAG_FEM_OK;
+    }
+#endif
+    if (!fullmag::fem::query_cpu_mechanics_resolved_solver(
+            handle->context, solver, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    const size_t copy_len = std::min<size_t>(
+        solver.size(), static_cast<size_t>(out_capacity - 1u));
+    std::copy_n(solver.data(), copy_len, out_buf);
+    out_buf[copy_len] = '\0';
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_cpu_hpc_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_json_capacity
+) {
+    if (case_name == nullptr || out_json == nullptr || out_json_capacity == 0u) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_cpu_hpc_probe_v1 received null or empty buffer");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    out_json[0] = '\0';
+    std::string json;
+    std::string error;
+    if (!fullmag::fem::run_fem_cpu_hpc_probe_json(case_name, json, error)) {
+        const size_t copy_len = std::min<size_t>(
+            error.size(), static_cast<size_t>(out_json_capacity - 1u));
+        std::copy_n(error.data(), copy_len, out_json);
+        out_json[copy_len] = '\0';
+        fullmag_fem_set_global_error(error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (json.size() + 1u > static_cast<size_t>(out_json_capacity)) {
+        const std::string msg = "fullmag_fem_cpu_hpc_probe_v1 output JSON exceeded buffer capacity";
+        fullmag_fem_set_global_error(msg);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::copy(json.begin(), json.end(), out_json);
+    out_json[json.size()] = '\0';
+    return FULLMAG_FEM_OK;
+}
+
 } // extern "C"

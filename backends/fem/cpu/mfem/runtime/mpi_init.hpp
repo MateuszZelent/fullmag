@@ -14,16 +14,26 @@
 #ifdef MFEM_USE_MPI
 
 #include <cassert>
+#include <cstdlib>
 
 namespace fullmag::fem {
 
-/// Ensure MPI is initialized exactly once with MPI_THREAD_FUNNELED.
+/// Ensure MPI is initialized exactly once with MPI_THREAD_FUNNELED and finalized cleanly at exit.
 inline void ensure_mpi_initialized() {
     int initialized = 0;
     MPI_Initialized(&initialized);
     if (!initialized) {
         int provided = 0;
         MPI_Init_thread(nullptr, nullptr, MPI_THREAD_FUNNELED, &provided);
+        std::atexit([]() {
+            int init = 0;
+            int fin = 0;
+            MPI_Initialized(&init);
+            MPI_Finalized(&fin);
+            if (init && !fin) {
+                MPI_Finalize();
+            }
+        });
     }
 }
 

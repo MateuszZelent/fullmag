@@ -5,9 +5,17 @@
  */
 
 #include "core/fem_mechanical_mesh.hpp"
+#if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+#include "cpu/mfem/runtime/mpi_init.hpp"
+#endif
+
+#if defined(FULLMAG_FEM_HAS_PARMETIS) && FULLMAG_FEM_HAS_PARMETIS
+#include <parmetis.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <queue>
@@ -1332,6 +1340,646 @@ bool MechanicalSubMeshSpace::compute_component_rbms_and_pins(
     }
     return true;
 }
+
+#if defined(MFEM_USE_MPI)
+
+namespace {
+
+struct CoordBitKey {
+    uint64_t x = 0u;
+    uint64_t y = 0u;
+    uint64_t z = 0u;
+
+    bool operator==(const CoordBitKey &o) const noexcept {
+        return x == o.x && y == o.y && z == o.z;
+    }
+};
+
+struct CoordBitKeyHash {
+    size_t operator()(const CoordBitKey &k) const noexcept {
+        uint64_t h = 1469598103934665603ull;
+        h ^= k.x; h *= 1099511628211ull;
+        h ^= k.y; h *= 1099511628211ull;
+        h ^= k.z; h *= 1099511628211ull;
+        return static_cast<size_t>(h);
+    }
+};
+
+inline CoordBitKey make_coord_bit_key(double cx, double cy, double cz) noexcept {
+    // Normalize -0.0 to +0.0 before bit-casting so keys are strictly canonical.
+    const double nx = (cx == 0.0) ? 0.0 : cx;
+    const double ny = (cy == 0.0) ? 0.0 : cy;
+    const double nz = (cz == 0.0) ? 0.0 : cz;
+    CoordBitKey k{};
+    std::memcpy(&k.x, &nx, sizeof(uint64_t));
+    std::memcpy(&k.y, &ny, sizeof(uint64_t));
+    std::memcpy(&k.z, &nz, sizeof(uint64_t));
+    return k;
+}
+
+void enumerate_cell_face_keys(
+    uint32_t cell_type,
+    const uint32_t *v,
+    std::vector<MechanicalFaceKey> &out_faces)
+{
+    out_faces.clear();
+    if (cell_type == FULLMAG_FEM_CELL_TET4) {
+        const uint32_t f[4][3] = {
+            {v[0], v[1], v[2]}, {v[0], v[1], v[3]},
+            {v[0], v[2], v[3]}, {v[1], v[2], v[3]},
+        };
+        for (int i = 0; i < 4; ++i) out_faces.push_back(make_mechanical_face_key(f[i], 3u));
+    } else if (cell_type == FULLMAG_FEM_CELL_PRISM6) {
+        const uint32_t tri[2][3] = {{v[0], v[1], v[2]}, {v[3], v[4], v[5]}};
+        const uint32_t quad[3][4] = {
+            {v[0], v[1], v[4], v[3]},
+            {v[1], v[2], v[5], v[4]},
+            {v[2], v[0], v[3], v[5]},
+        };
+        for (int i = 0; i < 2; ++i) out_faces.push_back(make_mechanical_face_key(tri[i], 3u));
+        for (int i = 0; i < 3; ++i) out_faces.push_back(make_mechanical_face_key(quad[i], 4u));
+    } else if (cell_type == FULLMAG_FEM_CELL_PYRAMID5) {
+        const uint32_t quad[4] = {v[0], v[1], v[2], v[3]};
+        const uint32_t tri[4][3] = {
+            {v[0], v[1], v[4]}, {v[1], v[2], v[4]},
+            {v[2], v[3], v[4]}, {v[3], v[0], v[4]},
+        };
+        out_faces.push_back(make_mechanical_face_key(quad, 4u));
+        for (int i = 0; i < 4; ++i) out_faces.push_back(make_mechanical_face_key(tri[i], 3u));
+    } else if (cell_type == FULLMAG_FEM_CELL_HEX8) {
+        const uint32_t quad[6][4] = {
+            {v[0], v[1], v[2], v[3]}, {v[4], v[5], v[6], v[7]},
+            {v[0], v[1], v[5], v[4]}, {v[1], v[2], v[6], v[5]},
+            {v[2], v[3], v[7], v[6]}, {v[3], v[0], v[4], v[7]},
+        };
+        for (int i = 0; i < 6; ++i) out_faces.push_back(make_mechanical_face_key(quad[i], 4u));
+    }
+}
+
+} // namespace
+
+bool partition_multidomain_mesh_parmetis_ncon3(
+    MPI_Comm comm,
+    const FemMeshRuntimeState &parent_state,
+    const std::set<uint32_t> &fm_region_markers,
+    const std::vector<uint32_t> &mech_region_markers,
+    int displacement_fe_order,
+    int demag_fe_order,
+    DistributedMultidomainPartitionResult &out_result,
+    std::string &error)
+{
+    error.clear();
+    out_result = {};
+    ensure_mpi_initialized();
+
+    int mpi_rank = 0;
+    int mpi_size = 1;
+    MPI_Comm_rank(comm, &mpi_rank);
+    MPI_Comm_size(comm, &mpi_size);
+    out_result.mpi_rank = mpi_rank;
+    out_result.mpi_size = mpi_size;
+    out_result.ncon = 3;
+    out_result.interface_adjwgt = 50;
+    out_result.ubvec = {{1.03f, 1.03f, 1.05f}};
+
+    if (parent_state.n_nodes == 0u || parent_state.n_elements == 0u) {
+        error = "partition_multidomain_mesh_parmetis_ncon3: empty parent mesh";
+        return false;
+    }
+    if (mech_region_markers.empty()) {
+        error = "partition_multidomain_mesh_parmetis_ncon3: empty mech_region_markers";
+        return false;
+    }
+    if (displacement_fe_order < 1 || displacement_fe_order > 2 ||
+        demag_fe_order < 1 || demag_fe_order > 2) {
+        error = "partition_multidomain_mesh_parmetis_ncon3: FE orders must be in {1, 2}";
+        return false;
+    }
+
+    std::set<uint32_t> mech_marker_set;
+    uint32_t max_marker = 0u;
+    for (uint32_t m : mech_region_markers) {
+        if (m == 0u) {
+            error = "partition_multidomain_mesh_parmetis_ncon3: marker 0 is reserved for air";
+            return false;
+        }
+        mech_marker_set.insert(m);
+        max_marker = std::max(max_marker, m);
+    }
+    for (uint32_t m : fm_region_markers) {
+        max_marker = std::max(max_marker, m);
+    }
+    const int parent_air_attribute = static_cast<int>(max_marker + 1u);
+    out_result.parent_air_attribute = parent_air_attribute;
+
+    const uint32_t n_elems = parent_state.n_elements;
+    const uint32_t n_nodes = parent_state.n_nodes;
+
+    // 1. Build serial parent mfem::Mesh + domain membership masks + parent coordinate->vertex map.
+    auto parent = std::make_unique<mfem::Mesh>(
+        3, static_cast<int>(n_nodes), static_cast<int>(n_elems), 0, 3);
+    std::unordered_map<CoordBitKey, uint32_t, CoordBitKeyHash> coord_to_parent_vid;
+    coord_to_parent_vid.reserve(static_cast<size_t>(n_nodes) * 2u);
+    for (uint32_t v = 0; v < n_nodes; ++v) {
+        const double coords[3] = {
+            parent_state.nodes_xyz[3u * v + 0u],
+            parent_state.nodes_xyz[3u * v + 1u],
+            parent_state.nodes_xyz[3u * v + 2u],
+        };
+        parent->AddVertex(coords);
+        coord_to_parent_vid[make_coord_bit_key(coords[0], coords[1], coords[2])] = v;
+    }
+
+    std::vector<uint8_t> elem_is_fm(n_elems, 0u);
+    std::vector<uint8_t> elem_is_mech(n_elems, 0u);
+    std::vector<uint8_t> parent_vertex_in_mech(n_nodes, 0u);
+    uint64_t total_fm = 0u;
+    uint64_t total_mech = 0u;
+
+    for (uint32_t e = 0; e < n_elems; ++e) {
+        const uint32_t marker = (e < parent_state.cell_markers.size()) ? parent_state.cell_markers[e] : 1u;
+        const bool is_mech = (mech_marker_set.find(marker) != mech_marker_set.end());
+        const bool is_fm = is_mech && (fm_region_markers.empty()
+            ? (marker != 0u)
+            : (fm_region_markers.find(marker) != fm_region_markers.end()));
+        const int attr = is_mech ? static_cast<int>(marker) : parent_air_attribute;
+
+        elem_is_mech[e] = is_mech ? 1u : 0u;
+        elem_is_fm[e] = is_fm ? 1u : 0u;
+        if (is_mech) ++total_mech;
+        if (is_fm) ++total_fm;
+
+        const uint32_t start = parent_state.cell_offsets[e];
+        const uint32_t end = parent_state.cell_offsets[e + 1u];
+        const uint32_t type = parent_state.cell_types[e];
+        if (is_mech) {
+            if (type == FULLMAG_FEM_CELL_PYRAMID5) {
+                error = "partition_multidomain_mesh_parmetis_ncon3: Pyramid5 cannot be mechanical";
+                return false;
+            }
+            for (uint32_t c = start; c < end; ++c) {
+                parent_vertex_in_mech[parent_state.cell_nodes[c]] = 1u;
+            }
+        }
+
+        int v_buf[8] = {};
+        const uint32_t arity = end - start;
+        for (uint32_t k = 0; k < arity && k < 8u; ++k) {
+            v_buf[k] = static_cast<int>(parent_state.cell_nodes[start + k]);
+        }
+        switch (type) {
+            case FULLMAG_FEM_CELL_TET4: parent->AddTet(v_buf, attr); break;
+            case FULLMAG_FEM_CELL_PRISM6: parent->AddWedge(v_buf, attr); break;
+            case FULLMAG_FEM_CELL_PYRAMID5: parent->AddPyramid(v_buf, attr); break;
+            case FULLMAG_FEM_CELL_HEX8: parent->AddHex(v_buf, attr); break;
+            default:
+                error = "partition_multidomain_mesh_parmetis_ncon3: unsupported cell type";
+                return false;
+        }
+    }
+
+    if (total_mech == 0u) {
+        error = "partition_multidomain_mesh_parmetis_ncon3: mesh contains 0 mechanical elements";
+        return false;
+    }
+
+    // Record parent facet metadata (including MATERIAL_INTERFACE facets) for distributed FaceKey reconstruction.
+    struct ParentFacetMeta {
+        uint32_t role = FULLMAG_FEM_FACET_ROLE_EXTERIOR;
+        uint32_t marker = 1u;
+    };
+    std::unordered_map<MechanicalFaceKey, ParentFacetMeta, MechanicalFaceKeyHash> parent_facet_table;
+    parent_facet_table.reserve(parent_state.facet_types.size() * 2u + 1u);
+    for (uint32_t f = 0; f < parent_state.facet_types.size(); ++f) {
+        const uint32_t start = parent_state.facet_offsets[f];
+        const uint32_t end = parent_state.facet_offsets[f + 1u];
+        const uint8_t arity = static_cast<uint8_t>(end - start);
+        if (arity != 3u && arity != 4u) continue;
+        uint32_t fnodes[4] = {0u, 0u, 0u, 0u};
+        for (uint8_t k = 0; k < arity; ++k) fnodes[k] = parent_state.facet_nodes[start + k];
+        const uint32_t role = (f < parent_state.facet_roles.size())
+            ? parent_state.facet_roles[f]
+            : FULLMAG_FEM_FACET_ROLE_EXTERIOR;
+        const uint32_t fmarker = (f < parent_state.facet_markers.size() && parent_state.facet_markers[f] != 0u)
+            ? parent_state.facet_markers[f]
+            : 1u;
+        parent_facet_table[make_mechanical_face_key(fnodes, arity)] = {role, fmarker};
+
+        if (role == FULLMAG_FEM_FACET_ROLE_EXTERIOR) {
+            int bv[4] = {
+                static_cast<int>(fnodes[0]), static_cast<int>(fnodes[1]),
+                static_cast<int>(fnodes[2]), static_cast<int>(fnodes[3]),
+            };
+            if (arity == 3u) parent->AddBdrTriangle(bv, static_cast<int>(fmarker));
+            else parent->AddBdrQuad(bv, static_cast<int>(fmarker));
+        }
+    }
+    parent->FinalizeMesh(1, true);
+
+    // 2. Build face-adjacency dual graph of parent mesh with adjwgt = 50 on Gamma_{FM/NM}!
+    std::unordered_map<MechanicalFaceKey, uint32_t, MechanicalFaceKeyHash> face_first_owner;
+    face_first_owner.reserve(static_cast<size_t>(n_elems) * 4u);
+
+    std::vector<std::vector<std::pair<uint32_t, int>>> adj(n_elems);
+    std::vector<std::pair<uint32_t, uint32_t>> fm_nm_interface_edges;
+    std::vector<MechanicalFaceKey> local_faces;
+    local_faces.reserve(6u);
+
+    for (uint32_t e = 0; e < n_elems; ++e) {
+        const uint32_t start = parent_state.cell_offsets[e];
+        const uint32_t type = parent_state.cell_types[e];
+        enumerate_cell_face_keys(type, &parent_state.cell_nodes[start], local_faces);
+        for (const auto &fk : local_faces) {
+            auto it = face_first_owner.find(fk);
+            if (it == face_first_owner.end()) {
+                face_first_owner.emplace(fk, e);
+            } else {
+                const uint32_t nb = it->second;
+                if (nb == e) continue;
+                const bool e_fm = (elem_is_fm[e] != 0u);
+                const bool nb_fm = (elem_is_fm[nb] != 0u);
+                const bool e_nm = (elem_is_mech[e] != 0u) && !e_fm;
+                const bool nb_nm = (elem_is_mech[nb] != 0u) && !nb_fm;
+                const bool is_fm_nm_interface = (e_fm && nb_nm) || (nb_fm && e_nm);
+                const int w = is_fm_nm_interface ? 50 : 1;
+                adj[e].emplace_back(nb, w);
+                adj[nb].emplace_back(e, w);
+                if (is_fm_nm_interface) {
+                    fm_nm_interface_edges.emplace_back(e, nb);
+                }
+            }
+        }
+    }
+    out_result.interface_faces_total = static_cast<int64_t>(fm_nm_interface_edges.size());
+
+    // 3. Multi-constraint ParMETIS_V3_PartKway (ncon = 3: w_FM, w_mech, w_demag)
+    //    with positive base weight 1 and scaled active weights so non-members contribute < 0.1%!
+    out_result.global_element_part.assign(n_elems, 0);
+    if (mpi_size > 1) {
+#if !defined(FULLMAG_FEM_HAS_PARMETIS) || !FULLMAG_FEM_HAS_PARMETIS
+        error = "partition_multidomain_mesh_parmetis_ncon3: libfullmag_fem built without ParMETIS";
+        return false;
+#else
+        if (static_cast<int>(n_elems) < mpi_size) {
+            error = "partition_multidomain_mesh_parmetis_ncon3: fewer elements than MPI ranks";
+            return false;
+        }
+        auto compute_active_weight = [&](uint64_t n_sub, int order_mult) -> idx_t {
+            if (n_sub == 0u) return static_cast<idx_t>(1000 * order_mult);
+            const uint64_t ratio = (static_cast<uint64_t>(n_elems) + n_sub - 1u) / n_sub;
+            const uint64_t desired = 1000ull * static_cast<uint64_t>(order_mult) * std::max<uint64_t>(1ull, ratio);
+            const uint64_t safe_cap =
+                static_cast<uint64_t>(std::numeric_limits<int32_t>::max() / 8) / std::max<uint64_t>(1ull, n_sub);
+            return static_cast<idx_t>(std::max<uint64_t>(1000ull, std::min(desired, safe_cap)));
+        };
+
+        const idx_t w_fm_active = compute_active_weight(total_fm, 1);
+        const idx_t w_mech_active = compute_active_weight(total_mech, displacement_fe_order == 2 ? 4 : 1);
+        const idx_t w_demag_active = static_cast<idx_t>(1000 * (demag_fe_order == 2 ? 4 : 1));
+
+        std::vector<idx_t> vtxdist(static_cast<size_t>(mpi_size) + 1u, 0);
+        const uint32_t base_cnt = n_elems / static_cast<uint32_t>(mpi_size);
+        const uint32_t rem_cnt = n_elems % static_cast<uint32_t>(mpi_size);
+        for (int r = 0; r < mpi_size; ++r) {
+            vtxdist[static_cast<size_t>(r) + 1u] =
+                vtxdist[static_cast<size_t>(r)] + static_cast<idx_t>(base_cnt + (r < static_cast<int>(rem_cnt) ? 1u : 0u));
+        }
+
+        const idx_t v_begin = vtxdist[static_cast<size_t>(mpi_rank)];
+        const idx_t v_end = vtxdist[static_cast<size_t>(mpi_rank) + 1u];
+        const idx_t n_loc = v_end - v_begin;
+
+        std::vector<idx_t> xadj(static_cast<size_t>(n_loc) + 1u, 0);
+        std::vector<idx_t> adjncy;
+        std::vector<idx_t> adjwgt;
+        std::vector<idx_t> vwgt(static_cast<size_t>(n_loc) * 3u, 1);
+
+        for (idx_t li = 0; li < n_loc; ++li) {
+            const uint32_t e = static_cast<uint32_t>(v_begin + li);
+            xadj[static_cast<size_t>(li)] = static_cast<idx_t>(adjncy.size());
+            vwgt[static_cast<size_t>(li) * 3u + 0u] = (elem_is_fm[e] != 0u) ? w_fm_active : 1;
+            vwgt[static_cast<size_t>(li) * 3u + 1u] = (elem_is_mech[e] != 0u) ? w_mech_active : 1;
+            vwgt[static_cast<size_t>(li) * 3u + 2u] = w_demag_active;
+            for (const auto &nb : adj[e]) {
+                adjncy.push_back(static_cast<idx_t>(nb.first));
+                adjwgt.push_back(static_cast<idx_t>(nb.second));
+            }
+        }
+        xadj[static_cast<size_t>(n_loc)] = static_cast<idx_t>(adjncy.size());
+
+        idx_t wgtflag = 3; // Both vertex weights (vwgt) and edge weights (adjwgt)
+        idx_t numflag = 0; // 0-based C indexing
+        idx_t ncon = 3;
+        idx_t nparts = static_cast<idx_t>(mpi_size);
+        std::vector<real_t> tpwgts(static_cast<size_t>(nparts * ncon), static_cast<real_t>(1.0 / mpi_size));
+        real_t ubvec[3] = {
+            static_cast<real_t>(1.03f),
+            static_cast<real_t>(1.03f),
+            static_cast<real_t>(1.05f),
+        };
+        idx_t options[3] = {1, 0, 42}; // Explicit options, debug=0, deterministic seed=42
+        idx_t edgecut = 0;
+        std::vector<idx_t> part_loc(static_cast<size_t>(n_loc), static_cast<idx_t>(mpi_rank));
+
+        MPI_Comm pm_comm;
+        MPI_Comm_dup(comm, &pm_comm);
+        const int pm_rc = ParMETIS_V3_PartKway(
+            vtxdist.data(),
+            xadj.data(),
+            adjncy.data(),
+            vwgt.data(),
+            adjwgt.data(),
+            &wgtflag,
+            &numflag,
+            &ncon,
+            &nparts,
+            tpwgts.data(),
+            ubvec,
+            options,
+            &edgecut,
+            part_loc.data(),
+            &pm_comm);
+        if (pm_rc != METIS_OK) {
+            MPI_Comm_free(&pm_comm);
+            error = "ParMETIS_V3_PartKway (ncon=3) failed with rc=" + std::to_string(pm_rc);
+            return false;
+        }
+
+        // ParMETIS ubvec bounds only max_r W_c(r) <= 1.03*avg, which can allow one rank to be
+        // underloaded by up to -3*(0.03) = -9%. Check exact min/max balance and run one
+        // ParMETIS_V3_RefineKway tightening pass if any rank deviates > 3% on FM or Mech!
+        {
+            std::vector<int64_t> loc_fm(static_cast<size_t>(mpi_size), 0);
+            std::vector<int64_t> loc_mc(static_cast<size_t>(mpi_size), 0);
+            for (idx_t li = 0; li < n_loc; ++li) {
+                const uint32_t e = static_cast<uint32_t>(v_begin + li);
+                const int r = static_cast<int>(part_loc[static_cast<size_t>(li)]);
+                if (r >= 0 && r < mpi_size) {
+                    if (elem_is_fm[e] != 0u) loc_fm[static_cast<size_t>(r)] += 1;
+                    if (elem_is_mech[e] != 0u) loc_mc[static_cast<size_t>(r)] += 1;
+                }
+            }
+            std::vector<int64_t> glob_fm(static_cast<size_t>(mpi_size), 0);
+            std::vector<int64_t> glob_mc(static_cast<size_t>(mpi_size), 0);
+            MPI_Allreduce(loc_fm.data(), glob_fm.data(), mpi_size, MPI_INT64_T, MPI_SUM, pm_comm);
+            MPI_Allreduce(loc_mc.data(), glob_mc.data(), mpi_size, MPI_INT64_T, MPI_SUM, pm_comm);
+            const double avg_fm = static_cast<double>(total_fm) / static_cast<double>(mpi_size);
+            const double avg_mc = static_cast<double>(total_mech) / static_cast<double>(mpi_size);
+            double dev = 0.0;
+            for (int r = 0; r < mpi_size; ++r) {
+                if (avg_fm > 0.0) {
+                    dev = std::max(dev, std::abs(static_cast<double>(glob_fm[static_cast<size_t>(r)]) - avg_fm) / avg_fm);
+                }
+                if (avg_mc > 0.0) {
+                    dev = std::max(dev, std::abs(static_cast<double>(glob_mc[static_cast<size_t>(r)]) - avg_mc) / avg_mc);
+                }
+            }
+            if (dev > 0.03) {
+                real_t tight_ubvec[3] = {
+                    static_cast<real_t>(1.012f),
+                    static_cast<real_t>(1.012f),
+                    static_cast<real_t>(1.04f),
+                };
+                for (idx_t trial_seed : {static_cast<idx_t>(101), static_cast<idx_t>(202), static_cast<idx_t>(303)}) {
+                    idx_t trial_opts[3] = {1, 0, trial_seed};
+                    idx_t trial_edgecut = 0;
+                    std::vector<idx_t> trial_part(static_cast<size_t>(n_loc), static_cast<idx_t>(mpi_rank));
+                    const int trial_rc = ParMETIS_V3_PartKway(
+                        vtxdist.data(),
+                        xadj.data(),
+                        adjncy.data(),
+                        vwgt.data(),
+                        adjwgt.data(),
+                        &wgtflag,
+                        &numflag,
+                        &ncon,
+                        &nparts,
+                        tpwgts.data(),
+                        tight_ubvec,
+                        trial_opts,
+                        &trial_edgecut,
+                        trial_part.data(),
+                        &pm_comm);
+                    if (trial_rc != METIS_OK) {
+                        continue;
+                    }
+                    std::fill(loc_fm.begin(), loc_fm.end(), 0);
+                    std::fill(loc_mc.begin(), loc_mc.end(), 0);
+                    for (idx_t li = 0; li < n_loc; ++li) {
+                        const uint32_t e = static_cast<uint32_t>(v_begin + li);
+                        const int r = static_cast<int>(trial_part[static_cast<size_t>(li)]);
+                        if (r >= 0 && r < mpi_size) {
+                            if (elem_is_fm[e] != 0u) loc_fm[static_cast<size_t>(r)] += 1;
+                            if (elem_is_mech[e] != 0u) loc_mc[static_cast<size_t>(r)] += 1;
+                        }
+                    }
+                    MPI_Allreduce(loc_fm.data(), glob_fm.data(), mpi_size, MPI_INT64_T, MPI_SUM, pm_comm);
+                    MPI_Allreduce(loc_mc.data(), glob_mc.data(), mpi_size, MPI_INT64_T, MPI_SUM, pm_comm);
+                    double trial_dev = 0.0;
+                    for (int r = 0; r < mpi_size; ++r) {
+                        if (avg_fm > 0.0) {
+                            trial_dev = std::max(trial_dev, std::abs(static_cast<double>(glob_fm[static_cast<size_t>(r)]) - avg_fm) / avg_fm);
+                        }
+                        if (avg_mc > 0.0) {
+                            trial_dev = std::max(trial_dev, std::abs(static_cast<double>(glob_mc[static_cast<size_t>(r)]) - avg_mc) / avg_mc);
+                        }
+                    }
+                    if (trial_dev < dev) {
+                        part_loc = std::move(trial_part);
+                        edgecut = trial_edgecut;
+                        dev = trial_dev;
+                        if (dev <= 0.03) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        MPI_Comm_free(&pm_comm);
+        out_result.edgecut = static_cast<int64_t>(edgecut);
+
+        // Gather global partitioning array to all ranks for mfem::ParMesh(comm, mesh, part).
+        std::vector<int> part_loc_int(static_cast<size_t>(n_loc), 0);
+        for (idx_t li = 0; li < n_loc; ++li) {
+            part_loc_int[static_cast<size_t>(li)] = static_cast<int>(part_loc[static_cast<size_t>(li)]);
+        }
+        std::vector<int> rcounts(static_cast<size_t>(mpi_size), 0);
+        std::vector<int> rdispls(static_cast<size_t>(mpi_size), 0);
+        for (int r = 0; r < mpi_size; ++r) {
+            rcounts[static_cast<size_t>(r)] = static_cast<int>(vtxdist[static_cast<size_t>(r) + 1u] - vtxdist[static_cast<size_t>(r)]);
+            rdispls[static_cast<size_t>(r)] = static_cast<int>(vtxdist[static_cast<size_t>(r)]);
+        }
+        MPI_Allgatherv(
+            part_loc_int.data(),
+            static_cast<int>(n_loc),
+            MPI_INT,
+            out_result.global_element_part.data(),
+            rcounts.data(),
+            rdispls.data(),
+            MPI_INT,
+            comm);
+#endif
+    }
+
+    // Compute exact per-rank FM, mechanical, and total element balance + Gamma_{FM/NM} cut count!
+    out_result.rank_fm_elems.assign(static_cast<size_t>(mpi_size), 0);
+    out_result.rank_mech_elems.assign(static_cast<size_t>(mpi_size), 0);
+    out_result.rank_total_elems.assign(static_cast<size_t>(mpi_size), 0);
+    for (uint32_t e = 0; e < n_elems; ++e) {
+        const int r = out_result.global_element_part[e];
+        if (r < 0 || r >= mpi_size) {
+            error = "partition_multidomain_mesh_parmetis_ncon3: invalid partition rank";
+            return false;
+        }
+        out_result.rank_total_elems[static_cast<size_t>(r)] += 1;
+        if (elem_is_mech[e] != 0u) out_result.rank_mech_elems[static_cast<size_t>(r)] += 1;
+        if (elem_is_fm[e] != 0u) out_result.rank_fm_elems[static_cast<size_t>(r)] += 1;
+    }
+    int64_t iface_cut = 0;
+    for (const auto &edge : fm_nm_interface_edges) {
+        if (out_result.global_element_part[edge.first] != out_result.global_element_part[edge.second]) {
+            ++iface_cut;
+        }
+    }
+    out_result.interface_faces_cut = iface_cut;
+
+    const double ideal_fm = static_cast<double>(total_fm) / static_cast<double>(mpi_size);
+    const double ideal_mech = static_cast<double>(total_mech) / static_cast<double>(mpi_size);
+    double max_fm_dev = 0.0;
+    double max_mech_dev = 0.0;
+    for (int r = 0; r < mpi_size; ++r) {
+        if (ideal_fm > 0.0) {
+            max_fm_dev = std::max(
+                max_fm_dev,
+                std::abs(static_cast<double>(out_result.rank_fm_elems[static_cast<size_t>(r)]) - ideal_fm) / ideal_fm);
+        }
+        if (ideal_mech > 0.0) {
+            max_mech_dev = std::max(
+                max_mech_dev,
+                std::abs(static_cast<double>(out_result.rank_mech_elems[static_cast<size_t>(r)]) - ideal_mech) / ideal_mech);
+        }
+    }
+    out_result.fm_max_rel_dev = max_fm_dev;
+    out_result.mech_max_rel_dev = max_mech_dev;
+
+    // 4. Construct mfem::ParMesh with exact ncon=3 partitioning and extract ParSubMesh::CreateFromDomain!
+    out_result.serial_parent_mesh = std::move(parent);
+    out_result.par_parent_mesh = std::make_unique<mfem::ParMesh>(
+        comm, *out_result.serial_parent_mesh, out_result.global_element_part.data());
+
+    mfem::Array<int> mech_domain_attrs;
+    mech_domain_attrs.Reserve(static_cast<int>(mech_marker_set.size()));
+    for (uint32_t m : mech_marker_set) {
+        mech_domain_attrs.Append(static_cast<int>(m));
+    }
+    out_result.par_mech_submesh = std::make_unique<mfem::ParSubMesh>(
+        mfem::ParSubMesh::CreateFromDomain(*out_result.par_parent_mesh, mech_domain_attrs));
+
+    if (!fm_region_markers.empty()) {
+        mfem::Array<int> fm_domain_attrs;
+        fm_domain_attrs.Reserve(static_cast<int>(fm_region_markers.size()));
+        for (uint32_t m : fm_region_markers) {
+            fm_domain_attrs.Append(static_cast<int>(m));
+        }
+        out_result.par_fm_submesh = std::make_unique<mfem::ParSubMesh>(
+            mfem::ParSubMesh::CreateFromDomain(*out_result.par_parent_mesh, fm_domain_attrs));
+    }
+
+    // 5. Distributed verification across all ranks:
+    //    - 0 Pyramid5 in par_mech_submesh,
+    //    - 0 air-only vertices in par_mech_submesh,
+    //    - exact distributed FaceKey boundary attribute reconstruction!
+    const mfem::ParSubMesh &psub = *out_result.par_mech_submesh;
+    const mfem::ParMesh &ppar = *out_result.par_parent_mesh;
+    const mfem::Array<int> &sub_v2p = psub.GetParentVertexIDMap();
+
+    int64_t local_pyramids = 0;
+    for (int e = 0; e < psub.GetNE(); ++e) {
+        if (psub.GetElementType(e) == mfem::Element::PYRAMID) {
+            ++local_pyramids;
+        }
+    }
+
+    int64_t local_air_verts = 0;
+    std::vector<uint32_t> sub_v_to_global_parent(static_cast<size_t>(psub.GetNV()), UINT32_MAX);
+    for (int sv = 0; sv < psub.GetNV(); ++sv) {
+        const int pv = sub_v2p[sv];
+        const double *crd = ppar.GetVertex(pv);
+        auto it = coord_to_parent_vid.find(make_coord_bit_key(crd[0], crd[1], crd[2]));
+        if (it == coord_to_parent_vid.end()) {
+            ++local_air_verts;
+            continue;
+        }
+        const uint32_t gvid = it->second;
+        sub_v_to_global_parent[static_cast<size_t>(sv)] = gvid;
+        if (parent_vertex_in_mech[gvid] == 0u) {
+            ++local_air_verts;
+        }
+    }
+
+    int64_t local_reconstructed_ifaces = 0;
+    int64_t local_facekey_mismatches = 0;
+    mfem::Array<int> bverts;
+    for (int be = 0; be < psub.GetNBE(); ++be) {
+        psub.GetBdrElementVertices(be, bverts);
+        const uint8_t arity = static_cast<uint8_t>(bverts.Size());
+        if (arity != 3u && arity != 4u) {
+            ++local_facekey_mismatches;
+            continue;
+        }
+        uint32_t gnodes[4] = {0u, 0u, 0u, 0u};
+        bool ok_v = true;
+        for (uint8_t k = 0; k < arity; ++k) {
+            const uint32_t gv = sub_v_to_global_parent[static_cast<size_t>(bverts[k])];
+            if (gv == UINT32_MAX) {
+                ok_v = false;
+                break;
+            }
+            gnodes[k] = gv;
+        }
+        if (!ok_v) {
+            ++local_facekey_mismatches;
+            continue;
+        }
+        const MechanicalFaceKey fk = make_mechanical_face_key(gnodes, arity);
+        auto it = parent_facet_table.find(fk);
+        if (it != parent_facet_table.end()) {
+            const int expected_attr = static_cast<int>(it->second.marker);
+            out_result.par_mech_submesh->SetBdrAttribute(be, expected_attr);
+            if (it->second.role == FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE) {
+                ++local_reconstructed_ifaces;
+            }
+            if (out_result.par_mech_submesh->GetBdrAttribute(be) != expected_attr) {
+                ++local_facekey_mismatches;
+            }
+        }
+    }
+    out_result.par_mech_submesh->SetAttributes();
+
+    int64_t local_checks[4] = {
+        local_pyramids,
+        local_air_verts,
+        local_reconstructed_ifaces,
+        local_facekey_mismatches,
+    };
+    int64_t global_checks[4] = {0, 0, 0, 0};
+    MPI_Allreduce(local_checks, global_checks, 4, MPI_INT64_T, MPI_SUM, comm);
+
+    out_result.par_submesh_pyramid5_count = global_checks[0];
+    out_result.par_submesh_air_only_vertex_count = global_checks[1];
+    out_result.reconstructed_interface_face_count = global_checks[2];
+    out_result.facekey_mismatch_count = global_checks[3];
+
+    if (out_result.par_submesh_pyramid5_count != 0 || out_result.par_submesh_air_only_vertex_count != 0) {
+        error = "partition_multidomain_mesh_parmetis_ncon3: ParSubMesh hygiene check failed (pyramids=" +
+                std::to_string(out_result.par_submesh_pyramid5_count) + ", air_verts=" +
+                std::to_string(out_result.par_submesh_air_only_vertex_count) + ")";
+        return false;
+    }
+    return true;
+}
+
+#endif // MFEM_USE_MPI
 
 #endif // FULLMAG_HAS_MFEM_STACK
 

@@ -7,7 +7,7 @@
       "solver": "FEM",
       "device": "CPU",
       "status": "implemented",
-      "reason": "Executable single-process SubMesh + FaceKey, MITC6/ANS+EAS-1, Tet10 B-bar, HyprePCG+BoomerAMG, Central Difference, Generalized-alpha, ADE-CFS-PML, acoustic drives, and quadrature FDT implemented in backends/fem/cpu/mfem/mechanics/*; oneMKL PARDISO and 3-weight ParMETIS planned in Task 12."
+      "reason": "Executable single-node & MPI SubMesh + FaceKey, 3-constraint ParMETIS (ncon=3) + ParSubMesh::CreateFromDomain, MITC6/ANS+EAS-1, Tet10 B-bar, Intel oneMKL PARDISO (In-Core, NVMe OOC, Frozen-Factor PCG + mkl_sparse_d_mv Inspector-Executor), distributed MUMPS BLR & exact Sylvester inertia, distributed HyprePCG+BoomerAMG(SetElasticityOptions), Central Difference, Generalized-alpha, ADE-CFS-PML, acoustic drives, and quadrature FDT implemented in backends/fem/cpu/mfem/mechanics/*."
     },
     {
       "solver": "FEM",
@@ -43,6 +43,10 @@
         "source-fem-cpu-quasistatic",
         "source-fem-cpu-genalpha",
         "source-fem-cpu-runtime",
+        "source-fem-cpu-mkl-pardiso",
+        "source-fem-cpu-parmetis-ncon3",
+        "source-fem-cpu-mumps",
+        "source-fem-cpu-mpi-hypre",
         "source-fem-gpu-runtime",
         "source-fem-gpu-cudss",
         "source-fem-gpu-ceed",
@@ -97,7 +101,7 @@
       "id": "source-fem-cpu-policy",
       "path": "backends/fem/core/fem_mechanical_solver_policy.cpp",
       "symbol": "resolve_fem_mechanical_cpu_solver_policy",
-      "responsibility": "Single-process FEM CPU linear solver selection policy (HyprePCG + HypreBoomerAMG, explicit lumped mass, dense direct fallback) with fail-closed gates for Tasks 11-12."
+      "responsibility": "FEM CPU linear solver selection policy (oneMKL PARDISO In-Core/OOC, distributed MUMPS BLR, HyprePCG + HypreBoomerAMG, explicit lumped mass, dense direct fallback) with fail-closed TangentPlaneImex & GPU-on-CPU guards."
     },
     {
       "id": "source-fem-cpu-operators",
@@ -128,6 +132,30 @@
       "path": "backends/fem/cpu/mfem/mechanics/mechanics_runtime.cpp",
       "symbol": "configure_cpu_mechanics_from_abi",
       "responsibility": "FEM CPU mechanics runtime lifecycle controller wired into Context, api.cpp, effective field, RK explicit stepping, and nodal observable export."
+    },
+    {
+      "id": "source-fem-cpu-mkl-pardiso",
+      "path": "backends/fem/cpu/mfem/mechanics/mkl_pardiso_solver.cpp",
+      "symbol": "solve_dynamic_frozen_pcg",
+      "responsibility": "Intel oneMKL PARDISO (pardiso_64, GNU libgomp only) direct solver with upper/full CSR, NVMe OOC iparm[59] in {1,2}, Inspector-Executor mkl_sparse_d_mv, and Frozen-Factor PCG with explicit Euclidean residual acceptance."
+    },
+    {
+      "id": "source-fem-cpu-parmetis-ncon3",
+      "path": "backends/fem/core/fem_mechanical_mesh.cpp",
+      "symbol": "partition_multidomain_mesh_parmetis_ncon3",
+      "responsibility": "3-constraint ParMETIS (ncon=3, adjwgt=50 on Gamma_{FM/NM}, ubvec={1.03,1.03,1.05}) multi-domain mesh partitioning and mfem::ParSubMesh::CreateFromDomain extraction with distributed FaceKey reconstruction."
+    },
+    {
+      "id": "source-fem-cpu-mumps",
+      "path": "backends/fem/cpu/mfem/mechanics/mumps_elastic_solver.cpp",
+      "symbol": "factorize_hypre_par_matrix",
+      "responsibility": "Distributed MPI MUMPS (dmumps_c) direct solver with ParMETIS ordering (ICNTL(28)=2, ICNTL(29)=2), BLR compression (ICNTL(35)=1, CNTL(7)=1e-9), and exact lossless Sylvester inertia (ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0)."
+    },
+    {
+      "id": "source-fem-cpu-mpi-hypre",
+      "path": "backends/fem/cpu/mfem/mechanics/hypre_elastic_amg_solver.cpp",
+      "symbol": "solve_free_body_quasistatic",
+      "responsibility": "Distributed MPI HyprePCG + HypreBoomerAMG (SetElasticityOptions on ParFiniteElementSpace) elastic solver for elastodynamics and free-body distributed quasistatics."
     },
     {
       "id": "source-fem-gpu-runtime",

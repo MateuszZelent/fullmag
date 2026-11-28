@@ -4558,7 +4558,7 @@ impl NativeFemBackend {
                 0
             }
             // Map DirectCudssMkl -> kFemMechSolverCudssDirect (1) on FEM GPU,
-            // or kFemMechSolverMklPardiso (2) on FEM CPU (fails closed until Task 12).
+            // or kFemMechSolverMklPardiso (2) on FEM CPU (Task 12 HPC).
             fullmag_ir::FemMechanicalSolverKindIR::DirectCudssMkl => {
                 if is_gpu_plan { 1 } else { 2 }
             }
@@ -5371,6 +5371,30 @@ impl NativeFemBackend {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn mechanics_resolved_linear_solver(&self) -> Result<Option<String>, RunError> {
+        if !self.has_cpu_mechanics {
+            return Ok(None);
+        }
+        let mut buf = [0u8; 128];
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_get_mechanics_resolved_solver_v1(
+                self.handle,
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len() as u64,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM mechanics resolved linear solver query failed"));
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+        if text.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(text))
+        }
     }
 
     pub(crate) fn copy_mechanics_field_snapshot(

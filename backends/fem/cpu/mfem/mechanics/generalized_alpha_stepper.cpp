@@ -5,10 +5,12 @@
  */
 
 #include "cpu/mfem/mechanics/generalized_alpha_stepper.hpp"
+#include "cpu/mfem/runtime/mpi_init.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 
 #if FULLMAG_HAS_MFEM_STACK
 
@@ -16,6 +18,95 @@ namespace fullmag::fem {
 namespace {
 
 constexpr double kCentralDiffCflSafety = 0.95;
+
+#ifdef MFEM_USE_MPI
+MPI_Comm select_dynamic_mumps_comm(int local_n) {
+    ensure_mpi_initialized();
+    int world_size = 1;
+    MPI_Comm_size(MPI_COMM_WORLD, &world_size);
+    if (world_size <= 1) {
+        return fullmag_serial_comm();
+    }
+    int min_n = local_n;
+    int max_n = local_n;
+    MPI_Allreduce(&local_n, &min_n, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&local_n, &max_n, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (min_n == max_n && min_n == local_n && local_n > 0) {
+        return MPI_COMM_WORLD;
+    }
+    return fullmag_serial_comm();
+}
+#endif
+
+// Extract upper-triangular values of `mat` matching an existing union CSR pattern (ia, ja),
+// zeroing essential rows/columns. Returns false if `mat` contains a nonzero outside (ia, ja).
+bool extract_upper_values_matching_pattern(
+    const mfem::SparseMatrix &mat,
+    const std::vector<int64_t> &ia,
+    const std::vector<int64_t> &ja,
+    const std::vector<uint8_t> &ess_mask,
+    std::vector<double> &out_vals)
+{
+    const int n = mat.Height();
+    if (static_cast<int64_t>(ia.size()) != static_cast<int64_t>(n) + 1) {
+        return false;
+    }
+    out_vals.assign(ja.size(), 0.0);
+    const int *I = mat.GetI();
+    const int *J = mat.GetJ();
+    const double *D = mat.GetData();
+    for (int i = 0; i < n; ++i) {
+        if (ess_mask[static_cast<size_t>(i)] != 0u) {
+            continue;
+        }
+        const int64_t row_beg = ia[static_cast<size_t>(i)];
+        const int64_t row_end = ia[static_cast<size_t>(i) + 1u];
+        for (int k = I[i]; k < I[i + 1]; ++k) {
+            const int j = J[k];
+            const double v = D[k];
+            if (j < i || v == 0.0 || ess_mask[static_cast<size_t>(j)] != 0u) {
+                continue;
+            }
+            const auto it = std::lower_bound(
+                ja.begin() + row_beg, ja.begin() + row_end, static_cast<int64_t>(j));
+            if (it == ja.begin() + row_end || *it != static_cast<int64_t>(j)) {
+                return false;
+            }
+            out_vals[static_cast<size_t>(it - ja.begin())] += v;
+        }
+    }
+    return true;
+}
+
+void build_symmetrically_eliminated_sparse(
+    const mfem::SparseMatrix &a_in,
+    const std::vector<uint8_t> &ess_mask,
+    mfem::SparseMatrix &out_elim)
+{
+    const int n = a_in.Height();
+    out_elim = a_in;
+    out_elim.Finalize();
+    double diag_scale = 0.0;
+    for (int i = 0; i < n; ++i) {
+        diag_scale = std::max(
+            diag_scale,
+            std::abs(static_cast<const mfem::SparseMatrix &>(out_elim)(i, i)));
+    }
+    if (!(diag_scale > 0.0)) {
+        diag_scale = 1.0;
+    }
+    const int *I = out_elim.GetI();
+    const int *J = out_elim.GetJ();
+    double *D = out_elim.GetData();
+    for (int i = 0; i < n; ++i) {
+        for (int k = I[i]; k < I[i + 1]; ++k) {
+            const int j = J[k];
+            if (ess_mask[static_cast<size_t>(i)] != 0u || ess_mask[static_cast<size_t>(j)] != 0u) {
+                D[k] = (i == j) ? diag_scale : 0.0;
+            }
+        }
+    }
+}
 
 } // namespace
 
@@ -79,7 +170,22 @@ bool GeneralizedAlphaStepper::initialize(
     current_time_s_ = 0.0;
     cached_keff_dt_ = -1.0;
     dt_refactor_count_ = 0u;
+    max_pcg_iters_ = 0u;
     cached_keff_.reset();
+    cached_keff_elim_.reset();
+    mkl_dyn_solver_.reset();
+    mkl_dyn_initialized_ = false;
+    mkl_ess_mask_.assign(static_cast<size_t>(n), 0u);
+    for (int d : roller_plan_.rotated_ess_dofs) {
+        if (d >= 0 && d < n) {
+            mkl_ess_mask_[static_cast<size_t>(d)] = 1u;
+        }
+    }
+    mkl_union_ia_.clear();
+    mkl_union_ja_.clear();
+    mumps_dyn_solver_.reset();
+    mumps_dyn_valid_ = false;
+    resolved_solver_label_ = is_explicit() ? "explicit_lumped_mass" : policy_.label;
 
     dt_cfl_s_ = estimate_spectral_cfl_dt();
     enforce_essential_bcs_on_state();
@@ -458,6 +564,7 @@ bool GeneralizedAlphaStepper::advance_step(
         out_diag.linear_iterations = 1;
         out_diag.e_el_j = ops_->compute_elastic_energy(u_);
         out_diag.e_kin_el_j = ops_->compute_kinetic_energy(v_, true);
+        out_diag.resolved_linear_solver = resolved_solver_label_;
         return true;
     }
 
@@ -505,36 +612,142 @@ bool GeneralizedAlphaStepper::advance_step(
         return false;
     }
 
-    // Build or reuse K_eff [kg] (pre-rotated into roller_plan_ frame when oblique rollers are present).
+    const bool use_mkl_frozen_pcg =
+        (policy_.resolved_kind == FemMechanicalCpuSolverKind::MklPardisoDirect);
+    const bool use_mumps_cached =
+        (policy_.resolved_kind == FemMechanicalCpuSolverKind::MpiMumpsDirect);
+
+    const double c_d_step = c_f * gamma_ * dt_s;
+    const double c_k_step = c_f * beta_ * dt_s * dt_s;
+    const bool use_krot_step = (ops_->k_rot_matrix() != nullptr);
+
+    // Prepare persistent MKL PARDISO union CSR + Frozen-Factor PCG solver if active.
+    if (use_mkl_frozen_pcg) {
+        bool need_init = (!mkl_dyn_initialized_ || !mkl_dyn_solver_);
+        if (!need_init && use_krot_step) {
+            const mfem::SparseMatrix *krot_ptr = ops_->k_rot_matrix();
+            mfem::SparseMatrix krot_rot;
+            if (!roller_plan_.node_rotations.empty()) {
+                apply_nodal_rotations_to_sparse_matrix(
+                    *krot_ptr, roller_plan_.node_rotations, krot_rot);
+                krot_ptr = &krot_rot;
+            }
+            std::vector<double> new_krot_vals;
+            if (extract_upper_values_matching_pattern(
+                    *krot_ptr, mkl_union_ia_, mkl_union_ja_, mkl_ess_mask_, new_krot_vals)) {
+                if (!mkl_dyn_solver_->update_dynamic_krot_values(new_krot_vals, error)) {
+                    return false;
+                }
+            } else {
+                need_init = true;
+            }
+        }
+        if (need_init) {
+            const mfem::SparseMatrix *m_ptr = &ops_->mass_matrix();
+            const mfem::SparseMatrix *d_ptr = &ops_->damping_matrix();
+            const mfem::SparseMatrix *k_ptr = &ops_->stiffness_matrix();
+            const mfem::SparseMatrix *krot_ptr = ops_->k_rot_matrix();
+            mfem::SparseMatrix m_rot, d_rot, k_rot_mat, krot_rot;
+            if (!roller_plan_.node_rotations.empty()) {
+                apply_nodal_rotations_to_sparse_matrix(*m_ptr, roller_plan_.node_rotations, m_rot);
+                apply_nodal_rotations_to_sparse_matrix(*d_ptr, roller_plan_.node_rotations, d_rot);
+                apply_nodal_rotations_to_sparse_matrix(*k_ptr, roller_plan_.node_rotations, k_rot_mat);
+                m_ptr = &m_rot;
+                d_ptr = &d_rot;
+                k_ptr = &k_rot_mat;
+                if (krot_ptr != nullptr) {
+                    apply_nodal_rotations_to_sparse_matrix(*krot_ptr, roller_plan_.node_rotations, krot_rot);
+                    krot_ptr = &krot_rot;
+                }
+            }
+            MklUnionUpperCsrTriple triple;
+            double ess_diag_m = 1.0;
+            if (!build_union_upper_csr_triple(
+                    *m_ptr, *d_ptr, *k_ptr, krot_ptr, mkl_ess_mask_, triple, ess_diag_m, error)) {
+                return false;
+            }
+            mkl_union_ia_ = triple.ia;
+            mkl_union_ja_ = triple.ja;
+
+            CpuMklPardisoConfig cfg{};
+            cfg.ooc_mode = policy_.mkl_ooc_mode;
+            cfg.rel_tol = (policy_.rtol > 0.0) ? std::min(policy_.rtol, 1e-11) : 1e-11;
+            cfg.abs_tol = policy_.atol;
+            cfg.dt_refactor_min_ratio = policy_.dt_refactor_min_ratio;
+            cfg.dt_refactor_max_ratio = policy_.dt_refactor_max_ratio;
+            cfg.max_frozen_pcg_iters = policy_.max_frozen_pcg_iters;
+            cfg.ram_budget_mb = policy_.mkl_ram_budget_mb;
+
+            if (!mkl_dyn_solver_) {
+                mkl_dyn_solver_ = std::make_unique<CpuMklPardisoSolver>();
+            }
+            if (!mkl_dyn_solver_->initialize_dynamic_operators(
+                    triple, cfg, c_m, c_d_step, c_k_step, dt_s, use_krot_step, error)) {
+                mkl_dyn_initialized_ = false;
+                return false;
+            }
+            mkl_dyn_initialized_ = true;
+            resolved_solver_label_ = mkl_dyn_solver_->resolved_linear_solver_label();
+        }
+    }
+
+    // Build or reuse K_eff [kg] for non-MKL solvers (MUMPS BLR / HyprePCG / Dense fallback).
     std::unique_ptr<mfem::SparseMatrix> k_eff_tmp;
     const mfem::SparseMatrix *k_eff_ptr = nullptr;
-    const bool can_cache = !ops_->has_any_rotation();
-    if (can_cache && cached_keff_ != nullptr && std::abs(cached_keff_dt_ - dt_s) <= 1e-15 * dt_s) {
-        k_eff_ptr = cached_keff_.get();
-    } else {
-        std::unique_ptr<mfem::SparseMatrix> md(
-            mfem::Add(c_m, ops_->mass_matrix(), c_f * gamma_ * dt_s, ops_->damping_matrix()));
-        std::unique_ptr<mfem::SparseMatrix> keff(
-            mfem::Add(1.0, *md, c_f * beta_ * dt_s * dt_s, ops_->stiffness_matrix()));
-        if (ops_->k_rot_matrix() != nullptr) {
-            std::unique_ptr<mfem::SparseMatrix> keff2(
-                mfem::Add(1.0, *keff, c_f * beta_ * dt_s * dt_s, *ops_->k_rot_matrix()));
-            keff = std::move(keff2);
-        }
-        keff->Finalize();
-        if (!roller_plan_.node_rotations.empty()) {
-            auto keff_rot = std::make_unique<mfem::SparseMatrix>();
-            apply_nodal_rotations_to_sparse_matrix(*keff, roller_plan_.node_rotations, *keff_rot);
-            keff = std::move(keff_rot);
-        }
-        dt_refactor_count_ += 1u;
-        if (can_cache) {
-            cached_keff_ = std::move(keff);
-            cached_keff_dt_ = dt_s;
+    if (!use_mkl_frozen_pcg) {
+        const bool can_cache = !ops_->has_any_rotation();
+        if (can_cache && cached_keff_ != nullptr && std::abs(cached_keff_dt_ - dt_s) <= 1e-15 * dt_s) {
             k_eff_ptr = cached_keff_.get();
         } else {
-            k_eff_tmp = std::move(keff);
-            k_eff_ptr = k_eff_tmp.get();
+            std::unique_ptr<mfem::SparseMatrix> md(
+                mfem::Add(c_m, ops_->mass_matrix(), c_d_step, ops_->damping_matrix()));
+            std::unique_ptr<mfem::SparseMatrix> keff(
+                mfem::Add(1.0, *md, c_k_step, ops_->stiffness_matrix()));
+            if (ops_->k_rot_matrix() != nullptr) {
+                std::unique_ptr<mfem::SparseMatrix> keff2(
+                    mfem::Add(1.0, *keff, c_k_step, *ops_->k_rot_matrix()));
+                keff = std::move(keff2);
+            }
+            keff->Finalize();
+            if (!roller_plan_.node_rotations.empty()) {
+                auto keff_rot = std::make_unique<mfem::SparseMatrix>();
+                apply_nodal_rotations_to_sparse_matrix(*keff, roller_plan_.node_rotations, *keff_rot);
+                keff = std::move(keff_rot);
+            }
+            dt_refactor_count_ += 1u;
+            if (can_cache) {
+                cached_keff_ = std::move(keff);
+                cached_keff_dt_ = dt_s;
+                k_eff_ptr = cached_keff_.get();
+            } else {
+                k_eff_tmp = std::move(keff);
+                k_eff_ptr = k_eff_tmp.get();
+            }
+
+            if (use_mumps_cached) {
+#if defined(MFEM_USE_MPI) && defined(FULLMAG_FEM_HAS_MUMPS) && FULLMAG_FEM_HAS_MUMPS
+                cached_keff_elim_ = std::make_unique<mfem::SparseMatrix>();
+                build_symmetrically_eliminated_sparse(*k_eff_ptr, mkl_ess_mask_, *cached_keff_elim_);
+                if (!mumps_dyn_solver_) {
+                    mumps_dyn_solver_ = std::make_unique<MpiMumpsElasticSolver>();
+                }
+                MPI_Comm comm = select_dynamic_mumps_comm(n);
+                MumpsElasticConfig mcfg{};
+                mcfg.symmetry = MumpsSymmetryKind::Spd;
+                mcfg.use_blr = policy_.mumps_use_blr;
+                mcfg.blr_tol = policy_.mumps_blr_tol;
+                mcfg.rel_tol = std::max(policy_.rtol * 10.0, 1e-10);
+                if (!mumps_dyn_solver_->factorize_sparse_matrix(comm, *cached_keff_elim_, mcfg, error)) {
+                    mumps_dyn_valid_ = false;
+                    return false;
+                }
+                mumps_dyn_valid_ = true;
+                resolved_solver_label_ = mumps_dyn_solver_->resolved_linear_solver_label();
+#else
+                error = "MpiMumpsDirect requested without MUMPS/MPI support";
+                return false;
+#endif
+            }
         }
     }
 
@@ -588,7 +801,96 @@ bool GeneralizedAlphaStepper::advance_step(
         r_eff.Add(c_f, f_next);
 
         int pass_iters = 0;
-        if (roller_plan_.node_rotations.empty()) {
+        if (use_mkl_frozen_pcg) {
+            mfem::Vector r_solve;
+            if (roller_plan_.node_rotations.empty()) {
+                r_solve = r_eff;
+            } else {
+                rotate_vector_lab_to_local(roller_plan_.node_rotations, r_eff, r_solve);
+            }
+            for (int d : roller_plan_.rotated_ess_dofs) {
+                if (d >= 0 && d < n) {
+                    r_solve(d) = 0.0;
+                }
+            }
+            mfem::Vector a_solve(n);
+            a_solve = 0.0;
+            CpuMklFrozenPcgResult pcg_res{};
+            if (!mkl_dyn_solver_->solve_dynamic_frozen_pcg(
+                    r_solve.GetData(),
+                    a_solve.GetData(),
+                    false,
+                    dt_s,
+                    c_m,
+                    c_d_step,
+                    c_k_step,
+                    use_krot_step,
+                    false,
+                    false,
+                    pcg_res,
+                    error)) {
+                if (pml_active) {
+                    pml_state_->restore_state(pml_before);
+                }
+                return false;
+            }
+            last_rel_res = pcg_res.true_rel_residual;
+            pass_iters = pcg_res.used_frozen_pcg ? static_cast<int>(pcg_res.pcg_iters) : 1;
+            max_pcg_iters_ = std::max(max_pcg_iters_, mkl_dyn_solver_->max_pcg_iters_observed());
+            dt_refactor_count_ = mkl_dyn_solver_->dt_refactor_count();
+            resolved_solver_label_ = mkl_dyn_solver_->resolved_linear_solver_label();
+            for (int d : roller_plan_.rotated_ess_dofs) {
+                if (d >= 0 && d < n) {
+                    a_solve(d) = 0.0;
+                }
+            }
+            if (roller_plan_.node_rotations.empty()) {
+                a_next = a_solve;
+            } else {
+                rotate_vector_local_to_lab(roller_plan_.node_rotations, a_solve, a_next);
+            }
+        } else if (use_mumps_cached) {
+#if defined(MFEM_USE_MPI) && defined(FULLMAG_FEM_HAS_MUMPS) && FULLMAG_FEM_HAS_MUMPS
+            mfem::Vector r_solve;
+            if (roller_plan_.node_rotations.empty()) {
+                r_solve = r_eff;
+            } else {
+                rotate_vector_lab_to_local(roller_plan_.node_rotations, r_eff, r_solve);
+            }
+            for (int d : roller_plan_.rotated_ess_dofs) {
+                if (d >= 0 && d < n) {
+                    r_solve(d) = 0.0;
+                }
+            }
+            mfem::Vector a_solve(n);
+            a_solve = 0.0;
+            MumpsSolveDiagnostics mdiag{};
+            if (!mumps_dyn_solver_ || !mumps_dyn_valid_ || !cached_keff_elim_ ||
+                !mumps_dyn_solver_->solve_replicated_vector(
+                    *cached_keff_elim_, r_solve, a_solve, mdiag, error)) {
+                if (pml_active) {
+                    pml_state_->restore_state(pml_before);
+                }
+                return false;
+            }
+            last_rel_res = mdiag.rel_residual;
+            pass_iters = std::max(1, mdiag.refinement_steps + 1);
+            resolved_solver_label_ = mumps_dyn_solver_->resolved_linear_solver_label();
+            for (int d : roller_plan_.rotated_ess_dofs) {
+                if (d >= 0 && d < n) {
+                    a_solve(d) = 0.0;
+                }
+            }
+            if (roller_plan_.node_rotations.empty()) {
+                a_next = a_solve;
+            } else {
+                rotate_vector_local_to_lab(roller_plan_.node_rotations, a_solve, a_next);
+            }
+#else
+            error = "MpiMumpsDirect requested without MUMPS/MPI support";
+            return false;
+#endif
+        } else if (roller_plan_.node_rotations.empty()) {
             if (!solve_cpu_spd_linear_system(
                     *k_eff_ptr,
                     r_eff,
@@ -605,6 +907,7 @@ bool GeneralizedAlphaStepper::advance_step(
                 }
                 return false;
             }
+            resolved_solver_label_ = policy_.label;
         } else {
             mfem::Vector r_rot, a_rot;
             rotate_vector_lab_to_local(roller_plan_.node_rotations, r_eff, r_rot);
@@ -624,6 +927,7 @@ bool GeneralizedAlphaStepper::advance_step(
                 }
                 return false;
             }
+            resolved_solver_label_ = policy_.label;
             rotate_vector_local_to_lab(roller_plan_.node_rotations, a_rot, a_next);
         }
         max_pass_iters = std::max(max_pass_iters, pass_iters);
@@ -664,6 +968,7 @@ bool GeneralizedAlphaStepper::advance_step(
     out_diag.linear_iterations = max_pass_iters;
     out_diag.e_el_j = ops_->compute_elastic_energy(u_);
     out_diag.e_kin_el_j = ops_->compute_kinetic_energy(v_, false);
+    out_diag.resolved_linear_solver = resolved_solver_label_;
     return true;
 }
 

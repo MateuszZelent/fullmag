@@ -243,6 +243,12 @@ pub(crate) enum Command {
         #[arg(long)]
         case: String,
     },
+    /// Execute a kernel-level verification probe on the native FEM CPU HPC solvers (Task 12).
+    #[command(name = "fem-cpu-hpc-probe", hide = true)]
+    FemCpuHpcProbe {
+        #[arg(long)]
+        case: String,
+    },
     /// Resume an exact FDM CPU checkpoint, including Frozen Spins state.
     ResumeJson {
         /// Canonical ProblemIR JSON used to recreate and validate the plan.

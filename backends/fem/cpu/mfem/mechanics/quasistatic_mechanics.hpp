@@ -17,7 +17,10 @@
 #include "core/fem_mechanical_mesh.hpp"
 #include "core/fem_mechanical_solver_policy.hpp"
 #include "cpu/mfem/mechanics/elastic_operators.hpp"
+#include "cpu/mfem/mechanics/mkl_pardiso_solver.hpp"
+#include "cpu/mfem/mechanics/mumps_elastic_solver.hpp"
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -83,6 +86,7 @@ struct QuasistaticSolveDiagnostics {
     double e_el_j = 0.0;
     double e_mel_j = 0.0;
     bool converged = false;
+    std::string resolved_linear_solver;
 };
 
 /// Reusable baseline CPU SPD linear solver (HyprePCG + HypreBoomerAMG SetElasticityOptions
@@ -162,6 +166,7 @@ public:
     double project_rbm_m_orthogonal(mfem::Vector &in_out_u_mech) const;
 
     const MechanicalSubMeshSpace *mesh_space() const noexcept { return mesh_space_; }
+    const std::string &resolved_linear_solver() const noexcept { return resolved_solver_label_; }
 
 private:
     MechanicalSubMeshSpace *mesh_space_ = nullptr;
@@ -169,6 +174,17 @@ private:
     MechanicalConstraintSet constraints_{};
     FemMechanicalSolverPolicy policy_{};
     bool rbms_initialized_ = false;
+
+    // Persistent direct solver caches (reused across PGBB/NCG steps when K_rot is inactive).
+    std::unique_ptr<CpuMklPardisoSolver> mkl_solver_;
+    bool mkl_factor_valid_ = false;
+    std::unique_ptr<MpiMumpsElasticSolver> mumps_solver_;
+    bool mumps_factor_valid_ = false;
+    std::unique_ptr<mfem::SparseMatrix> cached_a_elim_;
+    NodalRotationConstraintPlan cached_solve_plan_{};
+    mfem::Vector cached_au_ess_;
+    double cached_diag_scale_ = 1.0;
+    std::string resolved_solver_label_;
 };
 
 #endif // FULLMAG_HAS_MFEM_STACK

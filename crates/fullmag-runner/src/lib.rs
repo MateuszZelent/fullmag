@@ -2994,6 +2994,47 @@ pub fn run_fem_gpu_mechanics_probe(case: &str) -> Result<String, RunError> {
     }
 }
 
+/// Run a kernel-level native FEM CPU HPC verification probe directly against
+/// `CpuMklPardisoSolver`, `partition_multidomain_mesh_parmetis_ncon3`,
+/// `MpiMumpsElasticSolver`, and `MpiHypreElasticAmgSolver` (Task 12).
+pub fn run_fem_cpu_hpc_probe(case: &str) -> Result<String, RunError> {
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    {
+        let c_case = std::ffi::CString::new(case).map_err(|_| RunError {
+            message: "FEM CPU HPC probe case name contains interior NUL byte".to_string(),
+        })?;
+        let mut buf = vec![0u8; 131072];
+        let rc = unsafe {
+            fullmag_fem_sys::fullmag_fem_cpu_hpc_probe_v1(
+                c_case.as_ptr(),
+                buf.as_mut_ptr() as *mut std::ffi::c_char,
+                buf.len() as u64,
+            )
+        };
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if rc != fullmag_fem_sys::FULLMAG_FEM_OK {
+            return Err(RunError {
+                message: if text.is_empty() {
+                    format!("fullmag_fem_cpu_hpc_probe_v1 failed (rc={rc})")
+                } else {
+                    text
+                },
+            });
+        }
+        Ok(text)
+    }
+    #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
+    {
+        let _ = case;
+        Err(RunError {
+            message:
+                "fullmag-runner built without fem-native/fem-gpu feature; FEM CPU HPC probe unavailable"
+                    .to_string(),
+        })
+    }
+}
+
 /// Run a kernel-level native CPU HPC verification probe directly against `fdm_cpu_native_hpc`
 /// (AVX-512 / OpenMP / Intel oneMKL PARDISO / OpenMPI).
 pub fn run_fdm_cpu_hpc_probe(case: &str) -> Result<String, RunError> {

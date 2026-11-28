@@ -548,6 +548,11 @@ bool query_gpu_mechanics_amg_coarse_relax_type(
     int32_t &out_relax_type,
     std::string &error);
 
+bool query_gpu_mechanics_resolved_solver(
+    const Context &ctx,
+    std::string &out_solver,
+    std::string &error);
+
 bool copy_gpu_mechanics_vertex_to_parent(
     const Context &ctx,
     uint32_t *out_indices,
@@ -587,6 +592,9 @@ inline bool query_gpu_mechanics_solver_stats(const Context &, uint32_t &a, uint3
 }
 inline bool query_gpu_mechanics_amg_coarse_relax_type(const Context &, int32_t &r, std::string &) {
     r = 0; return true;
+}
+inline bool query_gpu_mechanics_resolved_solver(const Context &, std::string &s, std::string &) {
+    s.clear(); return true;
 }
 inline bool copy_gpu_mechanics_vertex_to_parent(const Context &, uint32_t *, uint64_t, uint64_t &c, std::string &) {
     c = 0u; return false;

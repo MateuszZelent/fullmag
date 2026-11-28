@@ -133,7 +133,10 @@ set(FEM_SOURCES
     cpu/mfem/mechanics/absorbers_drives_fdt.cpp
     cpu/mfem/mechanics/elastic_operators.cpp
     cpu/mfem/mechanics/generalized_alpha_stepper.cpp
+    cpu/mfem/mechanics/hypre_elastic_amg_solver.cpp
     cpu/mfem/mechanics/mechanics_runtime.cpp
+    cpu/mfem/mechanics/mkl_pardiso_solver.cpp
+    cpu/mfem/mechanics/mumps_elastic_solver.cpp
     cpu/mfem/mechanics/quasistatic_mechanics.cpp
     cpu/mfem/interactions/oersted.cpp
     cpu/mfem/interactions/transport_stage.cpp
@@ -587,8 +590,64 @@ if(FULLMAG_USE_MFEM_STACK)
         endif()
         target_link_libraries(fullmag_fem PRIVATE MPI::MPI_CXX)
         target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MPI=1)
+
+        # Task 12: ParMETIS (ncon = 3) + METIS 5 for multi-domain partitioning
+        find_path(FULLMAG_PARMETIS_INCLUDE_DIR parmetis.h
+            HINTS "/opt/fullmag-metis" "${CMAKE_PREFIX_PATH}" "/opt/fullmag-deps"
+            PATH_SUFFIXES include)
+        find_library(FULLMAG_PARMETIS_LIBRARY parmetis
+            HINTS "/opt/fullmag-metis" "${CMAKE_PREFIX_PATH}" "/opt/fullmag-deps"
+            PATH_SUFFIXES lib lib64)
+        find_library(FULLMAG_METIS_LIBRARY metis
+            HINTS "/opt/fullmag-metis" "${CMAKE_PREFIX_PATH}" "/opt/fullmag-deps"
+            PATH_SUFFIXES lib lib64)
+        if(FULLMAG_PARMETIS_INCLUDE_DIR AND FULLMAG_PARMETIS_LIBRARY AND FULLMAG_METIS_LIBRARY)
+            target_include_directories(fullmag_fem PRIVATE "${FULLMAG_PARMETIS_INCLUDE_DIR}")
+            target_link_libraries(fullmag_fem PRIVATE "${FULLMAG_PARMETIS_LIBRARY}" "${FULLMAG_METIS_LIBRARY}")
+            target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_PARMETIS=1)
+            message(STATUS "FEM ParMETIS (ncon=3) enabled: ${FULLMAG_PARMETIS_LIBRARY}")
+        else()
+            target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_PARMETIS=0)
+            message(STATUS "FEM ParMETIS not found; distributed ncon=3 partitioning disabled")
+        endif()
+
+        # Task 12: Distributed MUMPS (dmumps_c) BLR & Exact Sylvester Inertia solver
+        find_path(FULLMAG_MUMPS_INCLUDE_DIR dmumps_c.h
+            HINTS "/opt/fullmag-deps" "${CMAKE_PREFIX_PATH}"
+            PATH_SUFFIXES include)
+        if(FULLMAG_MUMPS_INCLUDE_DIR AND FULLMAG_FEM_WITH_SLEPC)
+            target_include_directories(fullmag_fem PRIVATE "${FULLMAG_MUMPS_INCLUDE_DIR}")
+            target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MUMPS=1)
+            message(STATUS "FEM MUMPS (via PETSc/dmumps_c) enabled: ${FULLMAG_MUMPS_INCLUDE_DIR}")
+        elseif(FULLMAG_MUMPS_INCLUDE_DIR)
+            find_library(FULLMAG_DMUMPS_LIBRARY dmumps
+                HINTS "/opt/fullmag-deps" "${CMAKE_PREFIX_PATH}"
+                PATH_SUFFIXES lib lib64)
+            find_library(FULLMAG_MUMPS_COMMON_LIBRARY mumps_common
+                HINTS "/opt/fullmag-deps" "${CMAKE_PREFIX_PATH}"
+                PATH_SUFFIXES lib lib64)
+            find_library(FULLMAG_PORD_LIBRARY pord
+                HINTS "/opt/fullmag-deps" "${CMAKE_PREFIX_PATH}"
+                PATH_SUFFIXES lib lib64)
+            if(FULLMAG_DMUMPS_LIBRARY AND FULLMAG_MUMPS_COMMON_LIBRARY)
+                target_include_directories(fullmag_fem PRIVATE "${FULLMAG_MUMPS_INCLUDE_DIR}")
+                target_link_libraries(fullmag_fem PRIVATE "${FULLMAG_DMUMPS_LIBRARY}" "${FULLMAG_MUMPS_COMMON_LIBRARY}")
+                if(FULLMAG_PORD_LIBRARY)
+                    target_link_libraries(fullmag_fem PRIVATE "${FULLMAG_PORD_LIBRARY}")
+                endif()
+                target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MUMPS=1)
+            else()
+                target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MUMPS=0)
+            endif()
+        else()
+            target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MUMPS=0)
+        endif()
     else()
-        target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_HAS_MPI=0)
+        target_compile_definitions(fullmag_fem PRIVATE
+            FULLMAG_FEM_HAS_MPI=0
+            FULLMAG_FEM_HAS_PARMETIS=0
+            FULLMAG_FEM_HAS_MUMPS=0
+        )
     endif()
     if(FULLMAG_FEM_WITH_MKL)
         include("${CMAKE_SOURCE_DIR}/cmake/FindFullmagMkl.cmake")

@@ -6,11 +6,21 @@
 #include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 
 #include "context.hpp"
+#include "cpu/mfem/mechanics/hypre_elastic_amg_solver.hpp"
+#include "cpu/mfem/mechanics/mkl_pardiso_solver.hpp"
+#include "cpu/mfem/mechanics/mumps_elastic_solver.hpp"
+#include "cpu/mfem/runtime/hypre_host_policy.hpp"
 #include "cpu/mfem/runtime/mfem_device.hpp"
+#include "cpu/mfem/runtime/mpi_init.hpp"
+#if FULLMAG_HAS_CUDA_RUNTIME && defined(FULLMAG_FEM_CUDSS_ENABLED) && FULLMAG_FEM_CUDSS_ENABLED
+#include "gpu/cuda/mechanics/cudss_elastic_solver.hpp"
+#include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <filesystem>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -2380,7 +2390,8 @@ bool probe_fix_round1_verification(std::string &out_json, std::string &error) {
     bool bad_rot_rejected = false;
     bool det_neg_rot_rejected = false;
     bool unknown_bc_rejected = false;
-    bool mkl_pardiso_rejected = false;
+    bool mkl_pardiso_resolved_ok = false;
+    bool cudss_on_cpu_rejected = false;
     bool tangent_imex_rejected = false;
     {
         fullmag_fem_elastic_region_desc_v1 rd{};
@@ -2421,8 +2432,11 @@ bool probe_fix_round1_verification(std::string &out_json, std::string &error) {
         unknown_bc_rejected = !sp1.resolve_boundary_conditions(op1.u_fespace(), {bad_bc}, cs1, v_err);
 
         FemMechanicalSolverPolicy pol{};
-        mkl_pardiso_rejected = !resolve_fem_mechanical_cpu_solver_policy(
-            kFemMechModeQuasistatic, kFemMechSchemeQuasistatic, kFemMechSolverMklPardiso, false, 300, pol, v_err);
+        mkl_pardiso_resolved_ok = resolve_fem_mechanical_cpu_solver_policy(
+            kFemMechModeQuasistatic, kFemMechSchemeQuasistatic, kFemMechSolverMklPardiso, false, 300, pol, v_err) &&
+            (pol.resolved_kind == FemMechanicalCpuSolverKind::MklPardisoDirect);
+        cudss_on_cpu_rejected = !resolve_fem_mechanical_cpu_solver_policy(
+            kFemMechModeQuasistatic, kFemMechSchemeQuasistatic, kFemMechSolverCudssDirect, false, 300, pol, v_err);
         tangent_imex_rejected = !resolve_fem_mechanical_cpu_solver_policy(
             kFemMechModeElastodynamic, kFemMechSchemeTangentPlaneImex, kFemMechSolverAuto, false, 300, pol, v_err);
     }
@@ -2449,7 +2463,8 @@ bool probe_fix_round1_verification(std::string &out_json, std::string &error) {
         << "\"bad_rot_rejected\":" << (bad_rot_rejected ? "true" : "false") << ","
         << "\"det_neg_rot_rejected\":" << (det_neg_rot_rejected ? "true" : "false") << ","
         << "\"unknown_bc_rejected\":" << (unknown_bc_rejected ? "true" : "false") << ","
-        << "\"mkl_pardiso_rejected\":" << (mkl_pardiso_rejected ? "true" : "false") << ","
+        << "\"mkl_pardiso_resolved_ok\":" << (mkl_pardiso_resolved_ok ? "true" : "false") << ","
+        << "\"cudss_on_cpu_rejected\":" << (cudss_on_cpu_rejected ? "true" : "false") << ","
         << "\"tangent_imex_rejected\":" << (tangent_imex_rejected ? "true" : "false")
         << "}";
     out_json = oss.str();
@@ -2614,6 +2629,23 @@ bool configure_cpu_mechanics_from_abi(
     if (std::isfinite(desc.mech_rel_tol) && desc.mech_rel_tol > 0.0) {
         rt->solver_policy.rtol = desc.mech_rel_tol;
     }
+    if (std::isfinite(desc.dt_refactor_min_ratio) && desc.dt_refactor_min_ratio > 0.0 &&
+        desc.dt_refactor_min_ratio <= 1.0) {
+        rt->solver_policy.dt_refactor_min_ratio = desc.dt_refactor_min_ratio;
+    }
+    if (std::isfinite(desc.dt_refactor_max_ratio) && desc.dt_refactor_max_ratio >= 1.0) {
+        rt->solver_policy.dt_refactor_max_ratio = desc.dt_refactor_max_ratio;
+    }
+    if (desc.max_frozen_pcg_iters > 0u) {
+        rt->solver_policy.max_frozen_pcg_iters = desc.max_frozen_pcg_iters;
+    }
+    if (ext_opt != nullptr &&
+        ext_opt->struct_size >=
+            static_cast<uint32_t>(offsetof(fullmag_fem_mechanics_ext_v1, mech_abs_tol) + sizeof(double)) &&
+        std::isfinite(ext_opt->mech_abs_tol) && ext_opt->mech_abs_tol > 0.0) {
+        rt->solver_policy.atol = ext_opt->mech_abs_tol;
+    }
+    rt->resolved_linear_solver = rt->solver_policy.label;
 
     std::vector<fullmag_fem_mech_bc_desc_v1> bc_vec;
     if (desc.boundary_condition_count > 0u && desc.boundary_conditions != nullptr) {
@@ -2817,6 +2849,9 @@ bool configure_cpu_mechanics_from_abi(
         rt->elastic_residual_norm = diag.relative_residual;
         rt->max_pcg_iters = std::max(
             rt->max_pcg_iters, static_cast<uint32_t>(std::max(0, diag.linear_iterations)));
+        if (!diag.resolved_linear_solver.empty()) {
+            rt->resolved_linear_solver = diag.resolved_linear_solver;
+        }
     } else if (rt->mode == kFemMechModeElastodynamic) {
         double rho_inf = 0.8;
         if (ext_opt != nullptr && ext_opt->has_explicit_rho_inf != 0u) {
@@ -2855,6 +2890,9 @@ bool configure_cpu_mechanics_from_abi(
         rt->e_el_j = rt->operators.compute_elastic_energy(rt->u_curr);
         rt->e_kin_el_j = rt->operators.compute_kinetic_energy(rt->v_curr, rt->dynamic_stepper.is_explicit());
         rt->dt_refactor_count = rt->dynamic_stepper.dt_refactor_count();
+        if (!rt->dynamic_stepper.resolved_linear_solver().empty()) {
+            rt->resolved_linear_solver = rt->dynamic_stepper.resolved_linear_solver();
+        }
     }
 
     rt->active = true;
@@ -2926,6 +2964,9 @@ bool evaluate_cpu_mechanics_h_mel(
         rt.elastic_residual_norm = diag.relative_residual;
         rt.max_pcg_iters = std::max(
             rt.max_pcg_iters, static_cast<uint32_t>(std::max(0, diag.linear_iterations)));
+        if (!diag.resolved_linear_solver.empty()) {
+            rt.resolved_linear_solver = diag.resolved_linear_solver;
+        }
         u_eval = &rt.u_curr;
     } else if (rt.mode == kFemMechModeElastodynamic) {
         if (rt.has_stage_u_override) {
@@ -3150,6 +3191,1701 @@ bool copy_cpu_mechanics_vertex_to_parent(
         std::copy(map.begin(), map.end(), out_indices);
     }
     return true;
+#endif
+}
+
+bool query_cpu_mechanics_resolved_solver(
+    const Context &ctx,
+    std::string &out_solver,
+    std::string &error)
+{
+    error.clear();
+    out_solver.clear();
+    if (ctx.cpu_mechanics == nullptr || !ctx.cpu_mechanics->active) {
+        return true;
+    }
+    const auto &rt = *ctx.cpu_mechanics;
+    if (!rt.resolved_linear_solver.empty()) {
+        out_solver = rt.resolved_linear_solver;
+    } else {
+#if FULLMAG_HAS_MFEM_STACK
+        out_solver = rt.solver_policy.label;
+#endif
+    }
+    return true;
+}
+
+#if FULLMAG_HAS_MFEM_STACK
+namespace {
+
+ElasticRegionMaterial make_hpc_probe_material(
+    uint32_t marker,
+    bool is_fm,
+    bool include_rotation = false,
+    double b1 = -7.0e6,
+    double b2 = -7.0e6,
+    double ku1 = 0.0,
+    Vec3 easy_axis = {0.0, 0.0, 1.0})
+{
+    fullmag_fem_elastic_region_desc_v1 rd{};
+    rd.cell_marker = marker;
+    rd.symmetry_class = 0u; // isotropic
+    rd.density_kg_per_m3 = 7800.0;
+    const double E = 200.0e9;
+    const double nu = 0.30;
+    const double lam = E * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    const double mu = E / (2.0 * (1.0 + nu));
+    const double c11 = lam + 2.0 * mu;
+    rd.c_voigt_upper_pa[0] = c11;
+    rd.c_voigt_upper_pa[1] = lam;
+    rd.c_voigt_upper_pa[2] = lam;
+    rd.c_voigt_upper_pa[6] = c11;
+    rd.c_voigt_upper_pa[7] = lam;
+    rd.c_voigt_upper_pa[11] = c11;
+    rd.c_voigt_upper_pa[15] = mu;
+    rd.c_voigt_upper_pa[18] = mu;
+    rd.c_voigt_upper_pa[20] = mu;
+    rd.crystal_rotation_row_major[0] = 1.0;
+    rd.crystal_rotation_row_major[4] = 1.0;
+    rd.crystal_rotation_row_major[8] = 1.0;
+    rd.eta_mass_per_s = 1.0e8;
+    rd.eta_kv_voigt_upper_pa_s[0] = 1.0e-14 * c11;
+    rd.eta_kv_voigt_upper_pa_s[1] = 1.0e-14 * lam;
+    rd.eta_kv_voigt_upper_pa_s[2] = 1.0e-14 * lam;
+    rd.eta_kv_voigt_upper_pa_s[6] = 1.0e-14 * c11;
+    rd.eta_kv_voigt_upper_pa_s[7] = 1.0e-14 * lam;
+    rd.eta_kv_voigt_upper_pa_s[11] = 1.0e-14 * c11;
+    rd.eta_kv_voigt_upper_pa_s[15] = 1.0e-14 * mu;
+    rd.eta_kv_voigt_upper_pa_s[18] = 1.0e-14 * mu;
+    rd.eta_kv_voigt_upper_pa_s[20] = 1.0e-14 * mu;
+    if (is_fm) {
+        rd.b_mel_constants_pa[0] = b1;
+        rd.b_mel_constants_pa[1] = b2;
+    }
+    rd.include_lattice_rotation = include_rotation ? 1u : 0u;
+    ElasticRegionMaterial mat{};
+    std::string err;
+    import_elastic_region_material(rd, is_fm, 8.0e5, ku1, 0.0, easy_axis, 0.0, mat, err);
+    return mat;
+}
+
+double vec_rel_diff(const mfem::Vector &a, const mfem::Vector &b) {
+    double d2 = 0.0;
+    double b2 = 0.0;
+    const int n = a.Size();
+    for (int i = 0; i < n; ++i) {
+        const double d = a(i) - b(i);
+        d2 += d * d;
+        b2 += b(i) * b(i);
+    }
+    return std::sqrt(d2) / std::max(std::sqrt(b2), 1.0e-30);
+}
+
+#if FULLMAG_HAS_CUDA_RUNTIME && defined(FULLMAG_FEM_CUDSS_ENABLED) && FULLMAG_FEM_CUDSS_ENABLED
+bool solve_spd_system_with_gpu_cudss(
+    const mfem::SparseMatrix &a_elim,
+    const mfem::Vector &b_elim,
+    mfem::Vector &out_x,
+    std::string &error)
+{
+    const int n = a_elim.Height();
+    HostUnionCsrData lower, full;
+    lower.n_dofs = n;
+    full.n_dofs = n;
+    lower.offsets.assign(static_cast<size_t>(n + 1), 0);
+    full.offsets.assign(static_cast<size_t>(n + 1), 0);
+
+    const int *I = a_elim.GetI();
+    const int *J = a_elim.GetJ();
+    const double *D = a_elim.GetData();
+
+    std::vector<std::pair<int, double>> row_entries;
+    for (int i = 0; i < n; ++i) {
+        row_entries.clear();
+        bool has_diag = false;
+        for (int k = I[i]; k < I[i + 1]; ++k) {
+            const int j = J[k];
+            const double v = D[k];
+            if (j == i) has_diag = true;
+            if (v != 0.0 || j == i) {
+                row_entries.emplace_back(j, v);
+            }
+        }
+        if (!has_diag) {
+            row_entries.emplace_back(i, 0.0);
+        }
+        std::sort(row_entries.begin(), row_entries.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+        // Merge duplicate column indices if any
+        size_t out_idx = 0;
+        for (size_t k = 0; k < row_entries.size(); ++k) {
+            if (out_idx > 0 && row_entries[out_idx - 1].first == row_entries[k].first) {
+                row_entries[out_idx - 1].second += row_entries[k].second;
+            } else {
+                row_entries[out_idx++] = row_entries[k];
+            }
+        }
+        row_entries.resize(out_idx);
+
+        for (const auto &kv : row_entries) {
+            full.columns.push_back(kv.first);
+            full.M_val.push_back(0.0);
+            full.D_val.push_back(0.0);
+            full.K_val.push_back(kv.second);
+            if (kv.first <= i) {
+                lower.columns.push_back(kv.first);
+                lower.M_val.push_back(0.0);
+                lower.D_val.push_back(0.0);
+                lower.K_val.push_back(kv.second);
+            }
+        }
+        full.offsets[static_cast<size_t>(i + 1)] = static_cast<int>(full.columns.size());
+        lower.offsets[static_cast<size_t>(i + 1)] = static_cast<int>(lower.columns.size());
+    }
+
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        error = "solve_spd_system_with_gpu_cudss: cudaStreamCreateWithFlags failed";
+        return false;
+    }
+
+    GpuElasticCudssConfig cfg{};
+    cfg.rel_tol = 1.0e-12;
+    cfg.abs_tol = 1.0e-22;
+    cfg.force_direct_policy = true;
+
+    std::vector<uint8_t> ess(static_cast<size_t>(n), 0u);
+    GpuElasticCudssSolver solver;
+    bool vram_fb = false;
+    if (!solver.initialize(lower, full, ess, {}, {}, {}, 0, cfg, 0.0, 0.0, 1.0, 1.0, stream, vram_fb, error)) {
+        cudaStreamDestroy(stream);
+        return false;
+    }
+
+    double *d_rhs = nullptr;
+    double *d_x = nullptr;
+    if (cudaMalloc(&d_rhs, static_cast<size_t>(n) * sizeof(double)) != cudaSuccess ||
+        cudaMalloc(&d_x, static_cast<size_t>(n) * sizeof(double)) != cudaSuccess) {
+        if (d_rhs) cudaFree(d_rhs);
+        if (d_x) cudaFree(d_x);
+        cudaStreamDestroy(stream);
+        error = "solve_spd_system_with_gpu_cudss: cudaMalloc failed";
+        return false;
+    }
+    cudaMemcpyAsync(d_rhs, b_elim.GetData(), static_cast<size_t>(n) * sizeof(double), cudaMemcpyHostToDevice, stream);
+    cudaMemsetAsync(d_x, 0, static_cast<size_t>(n) * sizeof(double), stream);
+
+    GpuElasticCudssSolveResult sres{};
+    bool ok = solver.solve(d_rhs, d_x, false, 1.0, 0.0, 0.0, 1.0, false, false, false, stream, nullptr, sres, error);
+    if (ok && cudaStreamSynchronize(stream) != cudaSuccess) {
+        ok = false;
+        error = "solve_spd_system_with_gpu_cudss: cudaStreamSynchronize failed";
+    }
+    if (ok) {
+        out_x.SetSize(n);
+        if (cudaMemcpy(out_x.GetData(), d_x, static_cast<size_t>(n) * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            ok = false;
+            error = "solve_spd_system_with_gpu_cudss: D2H copy failed";
+        }
+    }
+    cudaFree(d_rhs);
+    cudaFree(d_x);
+    solver.release();
+    cudaStreamDestroy(stream);
+    return ok;
+}
+#endif
+
+// Build a 100% topologically conforming YIG(50 nm) / GGG(4 um) Prism6 bilayer inside a
+// Pyramid5 + Tet4 airbox with exact MATERIAL_INTERFACE facets for Task 12 ParMETIS ncon=3 test.
+FemMeshRuntimeState build_conforming_yig_ggg_airbox_state(
+    int nx_solid,
+    int ny_solid,
+    int nz_nm,
+    int nz_fm)
+{
+    FemMeshRuntimeState st{};
+    const int nz_solid = nz_nm + nz_fm;
+    const int nx_tot = nx_solid + 2; // 1 air cell on x-, 1 on x+
+    const int ny_tot = ny_solid + 2; // 1 air cell on y-, 1 on y+
+    const int nz_bot = 2;            // 2 air layers below GGG
+    const int nz_top = 2;            // 2 air layers above YIG
+    const int nz_tot = nz_bot + nz_solid + nz_top;
+
+    // Physical coordinates [m]: YIG = 50 nm, GGG = 4 um, lateral = 6 um x 6 um, air padding = 2 um.
+    std::vector<double> xs(static_cast<size_t>(nx_tot + 1));
+    std::vector<double> ys(static_cast<size_t>(ny_tot + 1));
+    std::vector<double> zs(static_cast<size_t>(nz_tot + 1));
+    const double lx = 6.0e-6;
+    const double ly = 6.0e-6;
+    const double pad_xy = 2.0e-6;
+    xs[0] = -pad_xy;
+    for (int i = 0; i <= nx_solid; ++i) {
+        xs[static_cast<size_t>(i + 1)] = lx * static_cast<double>(i) / static_cast<double>(nx_solid);
+    }
+    xs[static_cast<size_t>(nx_tot)] = lx + pad_xy;
+
+    ys[0] = -pad_xy;
+    for (int j = 0; j <= ny_solid; ++j) {
+        ys[static_cast<size_t>(j + 1)] = ly * static_cast<double>(j) / static_cast<double>(ny_solid);
+    }
+    ys[static_cast<size_t>(ny_tot)] = ly + pad_xy;
+
+    const double h_ggg = 4.0e-6;
+    const double h_yig = 50.0e-9;
+    zs[0] = -2.0e-6;
+    zs[1] = -1.0e-6;
+    for (int k = 0; k <= nz_nm; ++k) {
+        zs[static_cast<size_t>(nz_bot + k)] = h_ggg * static_cast<double>(k) / static_cast<double>(nz_nm);
+    }
+    for (int k = 1; k <= nz_fm; ++k) {
+        zs[static_cast<size_t>(nz_bot + nz_nm + k)] =
+            h_ggg + h_yig * static_cast<double>(k) / static_cast<double>(nz_fm);
+    }
+    zs[static_cast<size_t>(nz_bot + nz_solid + 1)] = h_ggg + h_yig + 1.0e-6;
+    zs[static_cast<size_t>(nz_bot + nz_solid + 2)] = h_ggg + h_yig + 2.0e-6;
+
+    const int px = nx_tot + 1;
+    const int py = ny_tot + 1;
+    const int pz = nz_tot + 1;
+    st.nodes_xyz.reserve(static_cast<size_t>(px * py * pz + 512) * 3u);
+    for (int iz = 0; iz < pz; ++iz) {
+        for (int iy = 0; iy < py; ++iy) {
+            for (int ix = 0; ix < px; ++ix) {
+                st.nodes_xyz.push_back(xs[static_cast<size_t>(ix)]);
+                st.nodes_xyz.push_back(ys[static_cast<size_t>(iy)]);
+                st.nodes_xyz.push_back(zs[static_cast<size_t>(iz)]);
+            }
+        }
+    }
+    auto nid = [&](int ix, int iy, int iz) -> uint32_t {
+        return static_cast<uint32_t>(ix + px * (iy + py * iz));
+    };
+    auto pt = [&](uint32_t v) -> Vec3 {
+        return {st.nodes_xyz[3u * v], st.nodes_xyz[3u * v + 1u], st.nodes_xyz[3u * v + 2u]};
+    };
+    auto add_node = [&](double x, double y, double z) -> uint32_t {
+        const uint32_t id = static_cast<uint32_t>(st.nodes_xyz.size() / 3u);
+        st.nodes_xyz.push_back(x);
+        st.nodes_xyz.push_back(y);
+        st.nodes_xyz.push_back(z);
+        return id;
+    };
+
+    st.cell_offsets.push_back(0u);
+    uint64_t ord = 0u;
+    auto add_tet = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t marker) {
+        const Vec3 pa = pt(a), pb = pt(b), pc = pt(c), pd = pt(d);
+        const double ax = pb[0] - pa[0], ay = pb[1] - pa[1], az = pb[2] - pa[2];
+        const double bx = pc[0] - pa[0], by = pc[1] - pa[1], bz = pc[2] - pa[2];
+        const double cx = pd[0] - pa[0], cy = pd[1] - pa[1], cz = pd[2] - pa[2];
+        const double det = ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
+        const uint32_t t0 = a;
+        const uint32_t t1 = (det > 0.0) ? b : c;
+        const uint32_t t2 = (det > 0.0) ? c : b;
+        const uint32_t t3 = d;
+        st.cell_types.push_back(FULLMAG_FEM_CELL_TET4);
+        st.cell_nodes.push_back(t0);
+        st.cell_nodes.push_back(t1);
+        st.cell_nodes.push_back(t2);
+        st.cell_nodes.push_back(t3);
+        st.cell_offsets.push_back(static_cast<uint32_t>(st.cell_nodes.size()));
+        st.cell_global_ordinals.push_back(ord++);
+        st.cell_markers.push_back(marker);
+    };
+    auto add_pyramid = [&](uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3, uint32_t apex, uint32_t marker) {
+        // Ensure positive Jacobian: dot((p1 - p0) x (p3 - p0), apex - p0) > 0.
+        const Vec3 p0 = pt(q0), p1 = pt(q1), p3 = pt(q3), p4 = pt(apex);
+        const double ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+        const double vx = p3[0] - p0[0], vy = p3[1] - p0[1], vz = p3[2] - p0[2];
+        const double wx = p4[0] - p0[0], wy = p4[1] - p0[1], wz = p4[2] - p0[2];
+        const double dot = (uy * vz - uz * vy) * wx + (uz * vx - ux * vz) * wy + (ux * vy - uy * vx) * wz;
+        st.cell_types.push_back(FULLMAG_FEM_CELL_PYRAMID5);
+        if (dot >= 0.0) {
+            st.cell_nodes.push_back(q0);
+            st.cell_nodes.push_back(q1);
+            st.cell_nodes.push_back(q2);
+            st.cell_nodes.push_back(q3);
+        } else {
+            st.cell_nodes.push_back(q0);
+            st.cell_nodes.push_back(q3);
+            st.cell_nodes.push_back(q2);
+            st.cell_nodes.push_back(q1);
+        }
+        st.cell_nodes.push_back(apex);
+        st.cell_offsets.push_back(static_cast<uint32_t>(st.cell_nodes.size()));
+        st.cell_global_ordinals.push_back(ord++);
+        st.cell_markers.push_back(marker);
+    };
+
+    st.facet_offsets.push_back(0u);
+    uint64_t ford = 0u;
+    auto add_iface_quad = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t marker) {
+        st.facet_types.push_back(FULLMAG_FEM_FACET_QUAD4);
+        st.facet_roles.push_back(FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE);
+        st.facet_nodes.push_back(a);
+        st.facet_nodes.push_back(b);
+        st.facet_nodes.push_back(c);
+        st.facet_nodes.push_back(d);
+        st.facet_offsets.push_back(static_cast<uint32_t>(st.facet_nodes.size()));
+        st.facet_global_ordinals.push_back(ford++);
+        st.facet_markers.push_back(marker);
+    };
+    auto add_iface_tri = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t marker) {
+        st.facet_types.push_back(FULLMAG_FEM_FACET_TRI3);
+        st.facet_roles.push_back(FULLMAG_FEM_FACET_ROLE_MATERIAL_INTERFACE);
+        st.facet_nodes.push_back(a);
+        st.facet_nodes.push_back(b);
+        st.facet_nodes.push_back(c);
+        st.facet_offsets.push_back(static_cast<uint32_t>(st.facet_nodes.size()));
+        st.facet_global_ordinals.push_back(ford++);
+        st.facet_markers.push_back(marker);
+    };
+
+    constexpr int kuhn[6][4] = {
+        {0, 1, 3, 7}, {0, 1, 7, 5}, {0, 5, 7, 4},
+        {0, 2, 7, 3}, {0, 2, 6, 7}, {0, 4, 7, 6},
+    };
+    // 6 brick faces with exact Kuhn cube vertex indices:
+    //   0:000, 1:100, 2:010, 3:110, 4:001, 5:101, 6:011, 7:111
+    // Face quads in cyclic order (q0,q1,q2,q3) and their exact Kuhn diagonal triangles!
+    struct FaceSpec {
+        int q[4];
+        int tri1[3];
+        int tri2[3];
+    };
+    constexpr FaceSpec faces[6] = {
+        {{0, 2, 6, 4}, {0, 2, 6}, {0, 6, 4}}, // 0: x- (diag 0-6)
+        {{1, 3, 7, 5}, {1, 3, 7}, {1, 7, 5}}, // 1: x+ (diag 1-7)
+        {{0, 1, 5, 4}, {0, 1, 5}, {0, 5, 4}}, // 2: y- (diag 0-5)
+        {{2, 3, 7, 6}, {2, 3, 7}, {2, 7, 6}}, // 3: y+ (diag 2-7)
+        {{0, 1, 3, 2}, {0, 1, 3}, {0, 3, 2}}, // 4: z- (diag 0-3)
+        {{4, 5, 7, 6}, {4, 5, 7}, {4, 7, 6}}, // 5: z+ (diag 4-7)
+    };
+
+    for (int iz = 0; iz < nz_tot; ++iz) {
+        const bool in_z = (iz >= nz_bot && iz < nz_bot + nz_solid);
+        for (int iy = 0; iy < ny_tot; ++iy) {
+            const bool in_y = (iy >= 1 && iy <= ny_solid);
+            for (int ix = 0; ix < nx_tot; ++ix) {
+                const bool in_x = (ix >= 1 && ix <= nx_solid);
+                const uint32_t v[8] = {
+                    nid(ix, iy, iz),         nid(ix + 1, iy, iz),
+                    nid(ix, iy + 1, iz),     nid(ix + 1, iy + 1, iz),
+                    nid(ix, iy, iz + 1),     nid(ix + 1, iy, iz + 1),
+                    nid(ix, iy + 1, iz + 1), nid(ix + 1, iy + 1, iz + 1),
+                };
+
+                if (in_x && in_y && in_z) {
+                    // Solid Prism6 bilayer: marker=2 (GGG NM), marker=1 (YIG FM).
+                    const uint32_t marker = (iz >= nz_bot + nz_nm) ? 1u : 2u;
+                    const uint32_t p1[6] = {v[0], v[1], v[3], v[4], v[5], v[7]};
+                    const uint32_t p2[6] = {v[0], v[3], v[2], v[4], v[7], v[6]};
+                    for (const uint32_t *pr : {p1, p2}) {
+                        st.cell_types.push_back(FULLMAG_FEM_CELL_PRISM6);
+                        for (int k = 0; k < 6; ++k) st.cell_nodes.push_back(pr[k]);
+                        st.cell_offsets.push_back(static_cast<uint32_t>(st.cell_nodes.size()));
+                        st.cell_global_ordinals.push_back(ord++);
+                        st.cell_markers.push_back(marker);
+                    }
+                    // Record MATERIAL_INTERFACE facets on dOmega_mech cap dOmega_air.
+                    if (ix == 1) add_iface_quad(v[0], v[2], v[6], v[4], 101u);
+                    if (ix == nx_solid) add_iface_quad(v[1], v[3], v[7], v[5], 102u);
+                    if (iy == 1) add_iface_quad(v[0], v[1], v[5], v[4], 103u);
+                    if (iy == ny_solid) add_iface_quad(v[2], v[3], v[7], v[6], 104u);
+                    if (iz == nz_bot) {
+                        add_iface_tri(v[0], v[1], v[3], 105u);
+                        add_iface_tri(v[0], v[3], v[2], 105u);
+                    }
+                    if (iz == nz_bot + nz_solid - 1) {
+                        add_iface_tri(v[4], v[5], v[7], 106u);
+                        add_iface_tri(v[4], v[7], v[6], 106u);
+                    }
+                    continue;
+                }
+
+                // Determine if this air cell shares a quad wall with the solid Prism6 core.
+                int quad_face = -1;
+                if (in_z && in_y && ix == 0) quad_face = 1;                // air cell's x+ touches solid x-
+                else if (in_z && in_y && ix == nx_tot - 1) quad_face = 0;  // air cell's x- touches solid x+
+                else if (in_z && in_x && iy == 0) quad_face = 3;           // air cell's y+ touches solid y-
+                else if (in_z && in_x && iy == ny_tot - 1) quad_face = 2;  // air cell's y- touches solid y+
+
+                if (quad_face >= 0) {
+                    // Conforming Pyramid5 transition on quad_face + 10 conforming Kuhn-diagonal Tet4s!
+                    const double cx = 0.5 * (xs[static_cast<size_t>(ix)] + xs[static_cast<size_t>(ix + 1)]);
+                    const double cy = 0.5 * (ys[static_cast<size_t>(iy)] + ys[static_cast<size_t>(iy + 1)]);
+                    const double cz = 0.5 * (zs[static_cast<size_t>(iz)] + zs[static_cast<size_t>(iz + 1)]);
+                    const uint32_t c_id = add_node(cx, cy, cz);
+                    const FaceSpec &qf = faces[quad_face];
+                    add_pyramid(v[qf.q[0]], v[qf.q[1]], v[qf.q[2]], v[qf.q[3]], c_id, 0u);
+                    for (int f = 0; f < 6; ++f) {
+                        if (f == quad_face) continue;
+                        const FaceSpec &fs = faces[f];
+                        add_tet(v[fs.tri1[0]], v[fs.tri1[1]], v[fs.tri1[2]], c_id, 0u);
+                        add_tet(v[fs.tri2[0]], v[fs.tri2[1]], v[fs.tri2[2]], c_id, 0u);
+                    }
+                } else {
+                    // Pure air Kuhn Tet4 decomposition (conforming with Prism6 top/bottom & lateral faces).
+                    for (int t = 0; t < 6; ++t) {
+                        add_tet(v[kuhn[t][0]], v[kuhn[t][1]], v[kuhn[t][2]], v[kuhn[t][3]], 0u);
+                    }
+                }
+            }
+        }
+    }
+
+    st.n_nodes = static_cast<uint32_t>(st.nodes_xyz.size() / 3u);
+    st.n_elements = static_cast<uint32_t>(st.cell_types.size());
+    st.n_boundary_faces = static_cast<uint32_t>(st.facet_types.size());
+    return st;
+}
+
+// ---------------------------------------------------------------------------
+// Task 12 HPC Probe 1: CpuMklPardisoSolver contracts, OOC, 12/6/3/4 RBMs,
+//                      /proc/self/maps hygiene & GPU cuDSS parity <= 1e-11
+// ---------------------------------------------------------------------------
+bool probe_hpc_mkl_pardiso_contracts_and_parity(std::string &out_json, std::string &error) {
+    // 1. Clamped 3x2x2 Tet4 system for mtype=2 In-Core, mtype=-2, Forced OOC, Auto OOC
+    FemMeshRuntimeState box_st = build_tet4_box_state(3, 2, 2, 0.0, 0.0, 0.0, 30e-9, 20e-9, 20e-9);
+    ElasticRegionMaterial mat_fm = make_hpc_probe_material(1u, true, false);
+    MechanicalSubMeshSpace sp;
+    if (!sp.build_from_parent(box_st, {1u}, {1u}, 1, error)) return false;
+    FemElasticOperators ops;
+    if (!ops.initialize(sp, {mat_fm}, {}, false, false, error)) return false;
+    fullmag_fem_mech_bc_desc_v1 bc_clamp{};
+    bc_clamp.facet_marker = (1u << 0u); // x-
+    bc_clamp.bc_kind = kFemMechBcDirichletClamped;
+    MechanicalConstraintSet cs{};
+    if (!sp.resolve_boundary_conditions(ops.u_fespace(), {bc_clamp}, cs, error)) return false;
+    if (!ops.initialize(sp, {mat_fm}, cs, false, false, error)) return false;
+    if (!ops.assemble_base_matrices(error)) return false;
+
+    const int n = ops.n_vdofs();
+    std::vector<uint8_t> ess_mask(static_cast<size_t>(n), 0u);
+    for (int d : cs.essential_dofs) {
+        if (d >= 0 && d < n) ess_mask[static_cast<size_t>(d)] = 1u;
+    }
+    double diag_scale = 0.0;
+    for (int i = 0; i < n; ++i) {
+        diag_scale = std::max(diag_scale, std::abs(ops.stiffness_matrix()(i, i)));
+    }
+    if (!(diag_scale > 0.0)) diag_scale = 1.0;
+
+    // 1a. SPD mtype=2 In-Core
+    CpuMklPardisoSolver s_m2;
+    if (!s_m2.factorize_sparse_matrix(ops.stiffness_matrix(), 2, 0, &ess_mask, diag_scale, error)) {
+        return false;
+    }
+    const int64_t m2_mtype = s_m2.mtype();
+    const int64_t m2_ip1 = s_m2.iparm(1);
+    const int64_t m2_ip10 = s_m2.iparm(10);
+    const int64_t m2_ip12 = s_m2.iparm(12);
+    const int64_t m2_ip23 = s_m2.iparm(23);
+    const int64_t m2_ip24 = s_m2.iparm(24);
+    const int64_t m2_ip34 = s_m2.iparm(34);
+    const int64_t m2_ip59 = s_m2.iparm(59);
+    const std::string m2_storage = s_m2.storage_kind_label();
+    const std::string m2_resolved = s_m2.resolved_linear_solver_label();
+    s_m2.release();
+
+    // 1b. Complex general mtype=13 In-Core (full_csr_with_diagonal, iparm[23]=10)
+    constexpr int nc = 48;
+    std::vector<int64_t> c_ia(static_cast<size_t>(nc + 1), 0);
+    std::vector<int64_t> c_ja;
+    std::vector<double> c_vals;
+    std::vector<double> c_xref(2u * nc, 0.0);
+    std::vector<double> c_rhs(2u * nc, 0.0);
+    for (int i = 0; i < nc; ++i) {
+        c_xref[2u * i + 0u] = std::cos(0.31 * i + 0.17);
+        c_xref[2u * i + 1u] = std::sin(0.53 * i - 0.29);
+    }
+    for (int i = 0; i < nc; ++i) {
+        std::vector<std::tuple<int64_t, double, double>> row;
+        if (i > 0) row.emplace_back(i - 1, -0.70, -0.55);
+        row.emplace_back(i, 4.50 + 0.05 * i, 1.20 + 0.03 * i);
+        if (i + 1 < nc) row.emplace_back(i + 1, -1.10, 0.35);
+        if (i == 0) row.emplace_back(nc - 1, 0.25, 0.15);
+        if (i == nc - 1) row.emplace_back(0, -0.30, 0.40);
+        std::sort(row.begin(), row.end(),
+            [](const auto &a, const auto &b) { return std::get<0>(a) < std::get<0>(b); });
+        double bre = 0.0, bim = 0.0;
+        for (const auto &ent : row) {
+            const int64_t j = std::get<0>(ent);
+            const double ar = std::get<1>(ent);
+            const double ai = std::get<2>(ent);
+            c_ja.push_back(j);
+            c_vals.push_back(ar);
+            c_vals.push_back(ai);
+            const double xr = c_xref[2u * static_cast<size_t>(j) + 0u];
+            const double xi = c_xref[2u * static_cast<size_t>(j) + 1u];
+            bre += ar * xr - ai * xi;
+            bim += ar * xi + ai * xr;
+        }
+        c_rhs[2u * static_cast<size_t>(i) + 0u] = bre;
+        c_rhs[2u * static_cast<size_t>(i) + 1u] = bim;
+        c_ia[static_cast<size_t>(i + 1)] = static_cast<int64_t>(c_ja.size());
+    }
+    CpuMklPardisoSolver s_m13;
+    if (!s_m13.factorize_csr(nc, 13, 0, c_ia, c_ja, c_vals, error)) return false;
+    std::vector<double> c_sol(2u * nc, 0.0);
+    if (!s_m13.solve_csr(c_rhs.data(), c_sol.data(), error)) return false;
+    double c_err2 = 0.0, c_ref2 = 0.0;
+    for (size_t k = 0; k < c_xref.size(); ++k) {
+        const double d = c_sol[k] - c_xref[k];
+        c_err2 += d * d;
+        c_ref2 += c_xref[k] * c_xref[k];
+    }
+    const double m13_rel_err = std::sqrt(c_err2) / std::sqrt(c_ref2);
+    const int64_t m13_mtype = s_m13.mtype();
+    const int64_t m13_ip23 = s_m13.iparm(23);
+    const std::string m13_storage = s_m13.storage_kind_label();
+    s_m13.release();
+
+    // 1c. Symmetric indefinite mtype=-2 (K - sigma * M)
+    double tr_k = 0.0, tr_m = 0.0;
+    for (int i = 0; i < n; ++i) {
+        if (ess_mask[static_cast<size_t>(i)] == 0u) {
+            tr_k += ops.stiffness_matrix()(i, i);
+            tr_m += ops.mass_matrix()(i, i);
+        }
+    }
+    const double sigma_indef = 0.27 * (tr_k / std::max(tr_m, 1e-30));
+    std::unique_ptr<mfem::SparseMatrix> a_indef(
+        mfem::Add(1.0, ops.stiffness_matrix(), -sigma_indef, ops.mass_matrix()));
+    a_indef->Finalize();
+    // Apply symmetric essential elimination on a_indef
+    {
+        const int *I = a_indef->GetI();
+        const int *J = a_indef->GetJ();
+        double *D = a_indef->GetData();
+        for (int i = 0; i < n; ++i) {
+            for (int k = I[i]; k < I[i + 1]; ++k) {
+                const int j = J[k];
+                if (ess_mask[static_cast<size_t>(i)] != 0u || ess_mask[static_cast<size_t>(j)] != 0u) {
+                    D[k] = (i == j) ? diag_scale : 0.0;
+                }
+            }
+        }
+    }
+    mfem::Vector x_indef_ref(n), b_indef(n);
+    for (int i = 0; i < n; ++i) {
+        x_indef_ref(i) = (ess_mask[static_cast<size_t>(i)] == 0u) ? std::sin(0.41 * i + 0.3) : 0.0;
+    }
+    a_indef->Mult(x_indef_ref, b_indef);
+    CpuMklPardisoSolver s_mneg2;
+    if (!s_mneg2.factorize_sparse_matrix(*a_indef, -2, 0, nullptr, 1.0, error)) return false;
+    mfem::Vector x_indef_sol(n);
+    if (!s_mneg2.solve_csr(b_indef.GetData(), x_indef_sol.GetData(), error)) return false;
+    const double mneg2_rel_err = vec_rel_diff(x_indef_sol, x_indef_ref);
+    const int64_t mneg2_mtype = s_mneg2.mtype();
+    const int64_t mneg2_ip23 = s_mneg2.iparm(23);
+    const int64_t mneg2_ip10 = s_mneg2.iparm(10);
+    const int64_t mneg2_ip12 = s_mneg2.iparm(12);
+    const std::string mneg2_storage = s_mneg2.storage_kind_label();
+    s_mneg2.release();
+
+    // 1d. Forced NVMe OOC (iparm[59]=2) + scratch cleanup + Auto OOC (iparm[59]=1)
+    CpuMklPardisoSolver s_ooc;
+    if (!s_ooc.factorize_sparse_matrix(ops.stiffness_matrix(), 2, 2, &ess_mask, diag_scale, error)) {
+        return false;
+    }
+    const int64_t ooc_ip59 = s_ooc.iparm(59);
+    const int64_t ooc_ip23 = s_ooc.iparm(23);
+    const int64_t ooc_ip24 = s_ooc.iparm(24);
+    const std::string ooc_resolved = s_ooc.resolved_linear_solver_label();
+    const std::string ooc_dir = s_ooc.ooc_temp_dir();
+    s_ooc.release();
+    const bool ooc_scratch_cleaned = (!ooc_dir.empty() && !std::filesystem::exists(ooc_dir));
+
+    CpuMklPardisoSolver s_auto_ooc;
+    if (!s_auto_ooc.factorize_sparse_matrix(ops.stiffness_matrix(), 2, 1, &ess_mask, diag_scale, error)) {
+        return false;
+    }
+    const int64_t auto_ip59 = s_auto_ooc.iparm(59);
+    const int64_t auto_ip23 = s_auto_ooc.iparm(23);
+    const int64_t auto_ip24 = s_auto_ooc.iparm(24);
+    const bool auto_no_16mb = !s_auto_ooc.ooc_cfg_had_16mb_cap();
+    s_auto_ooc.release();
+
+    // 1e. 7 Quasistatic Physics Cases: In-Core vs Forced OOC AND vs GPU cuDSS!
+    bool cudss_executed = false;
+    auto run_qs_parity = [&](
+        const FemMeshRuntimeState &st_in,
+        const std::vector<uint32_t> &mech_markers,
+        const std::set<uint32_t> &fm_markers,
+        const std::vector<ElasticRegionMaterial> &mats,
+        const std::vector<fullmag_fem_mech_bc_desc_v1> &bcs,
+        const std::vector<MechanicalConstraintSet::NodalNormalConstraint> *oblique_rollers_opt,
+        const std::vector<double> &m_soa,
+        double &out_ooc_vs_incore,
+        double &out_incore_vs_cudss,
+        double &out_ooc_vs_cudss) -> bool
+    {
+        MechanicalSubMeshSpace ms;
+        if (!ms.build_from_parent(st_in, mech_markers, fm_markers, 1, error)) return false;
+        FemElasticOperators op;
+        if (!op.initialize(ms, mats, {}, false, false, error)) return false;
+        MechanicalConstraintSet cset{};
+        if (!ms.resolve_boundary_conditions(op.u_fespace(), bcs, cset, error)) return false;
+        if (oblique_rollers_opt != nullptr) {
+            for (const auto &rc : *oblique_rollers_opt) {
+                cset.general_roller_constraints.push_back(rc);
+            }
+        }
+        if (!op.initialize(ms, mats, cset, false, false, error)) return false;
+        if (!op.assemble_base_matrices(error)) return false;
+
+        FemMechanicalSolverPolicy pol_in{};
+        pol_in.resolved_kind = FemMechanicalCpuSolverKind::MklPardisoDirect;
+        pol_in.mkl_ooc_mode = 0;
+        pol_in.rtol = 1e-12;
+        pol_in.label = "mkl_pardiso_incore";
+
+        FemMechanicalSolverPolicy pol_ooc = pol_in;
+        pol_ooc.mkl_ooc_mode = 2;
+        pol_ooc.label = "mkl_pardiso_ooc";
+
+        QuasistaticMechanicsSolver qs_in, qs_ooc;
+        if (!qs_in.initialize(ms, op, cset, pol_in, error)) return false;
+        if (!qs_ooc.initialize(ms, op, cset, pol_ooc, error)) return false;
+
+        mfem::Vector u_in, f_in, u_ooc, f_ooc;
+        QuasistaticSolveDiagnostics d_in{}, d_ooc{};
+        if (!qs_in.solve_equilibrium(m_soa.data(), st_in.n_nodes, nullptr, u_in, f_in, d_in, error)) {
+            return false;
+        }
+        if (!qs_ooc.solve_equilibrium(m_soa.data(), st_in.n_nodes, nullptr, u_ooc, f_ooc, d_ooc, error)) {
+            return false;
+        }
+        out_ooc_vs_incore = vec_rel_diff(u_ooc, u_in);
+        out_incore_vs_cudss = 0.0;
+        out_ooc_vs_cudss = 0.0;
+
+#if FULLMAG_HAS_CUDA_RUNTIME && defined(FULLMAG_FEM_CUDSS_ENABLED) && FULLMAG_FEM_CUDSS_ENABLED
+        // Solve the exact same rotated + pinned SPD system on CUDA GPU via GpuElasticCudssSolver!
+        const int nv = op.n_vdofs();
+        std::unique_ptr<mfem::SparseMatrix> k_tot_owned;
+        const mfem::SparseMatrix *k_tot = &op.stiffness_matrix();
+        if (op.k_rot_matrix() != nullptr) {
+            k_tot_owned.reset(mfem::Add(1.0, op.stiffness_matrix(), 1.0, *op.k_rot_matrix()));
+            k_tot_owned->Finalize();
+            k_tot = k_tot_owned.get();
+        }
+        NodalRotationConstraintPlan plan;
+        if (!build_oblique_roller_rotation_plan(nv, cset, plan, error)) return false;
+        std::unordered_map<int, double> emap;
+        for (size_t k = 0; k < plan.rotated_ess_dofs.size(); ++k) {
+            emap[plan.rotated_ess_dofs[k]] = plan.rotated_ess_vals[k];
+        }
+        for (const auto &comp : ms.components) {
+            const int d_null = static_cast<int>(comp.rbm_basis_m_orthonormal.size());
+            if (d_null == 6 && comp.isostatic_pin.valid) {
+                const auto &pin = comp.isostatic_pin;
+                for (int p = 0; p < 3; ++p) {
+                    plan.node_rotations[pin.node_ids[static_cast<size_t>(p)]] = pin.q_s;
+                }
+                const int p0 = 3 * pin.node_ids[0];
+                const int p1 = 3 * pin.node_ids[1];
+                const int p2 = 3 * pin.node_ids[2];
+                emap[p0 + 0] = 0.0; emap[p0 + 1] = 0.0; emap[p0 + 2] = 0.0;
+                emap[p1 + 1] = 0.0; emap[p1 + 2] = 0.0; emap[p2 + 2] = 0.0;
+            }
+        }
+        std::vector<uint8_t> emask(static_cast<size_t>(nv), 0u);
+        for (const auto &kv : emap) emask[static_cast<size_t>(kv.first)] = 1u;
+        for (const auto &comp : ms.components) {
+            const int d_null = static_cast<int>(comp.rbm_basis_m_orthonormal.size());
+            if (d_null > 0 && !(d_null == 6 && comp.isostatic_pin.valid)) {
+                std::vector<std::vector<double>> rbm_rot(static_cast<size_t>(d_null));
+                for (int m = 0; m < d_null; ++m) {
+                    if (!plan.node_rotations.empty()) {
+                        mfem::Vector rv(
+                            const_cast<double *>(comp.rbm_basis_m_orthonormal[static_cast<size_t>(m)].data()),
+                            nv);
+                        mfem::Vector rr(nv);
+                        rotate_vector_lab_to_local(plan.node_rotations, rv, rr);
+                        rbm_rot[static_cast<size_t>(m)].assign(rr.GetData(), rr.GetData() + nv);
+                    } else {
+                        rbm_rot[static_cast<size_t>(m)] = comp.rbm_basis_m_orthonormal[static_cast<size_t>(m)];
+                    }
+                }
+                std::vector<int> pins;
+                if (!select_pivoted_rbm_pin_dofs(nv, comp.vector_dof_indices, rbm_rot, emask, pins, error)) {
+                    return false;
+                }
+                for (int pd : pins) {
+                    emap[pd] = 0.0;
+                    emask[static_cast<size_t>(pd)] = 1u;
+                }
+            }
+        }
+        mfem::SparseMatrix k_rot;
+        const mfem::SparseMatrix *k_use = k_tot;
+        mfem::Vector f_rot;
+        const mfem::Vector *f_use = &f_in;
+        if (!plan.node_rotations.empty()) {
+            apply_nodal_rotations_to_sparse_matrix(*k_tot, plan.node_rotations, k_rot);
+            rotate_vector_lab_to_local(plan.node_rotations, f_in, f_rot);
+            k_use = &k_rot;
+            f_use = &f_rot;
+        }
+        mfem::SparseMatrix a_el(*k_use);
+        a_el.Finalize();
+        mfem::Vector b_el(*f_use);
+        mfem::Vector u_ess(nv);
+        u_ess = 0.0;
+        for (const auto &kv : emap) u_ess(kv.first) = kv.second;
+        mfem::Vector au_ess(nv);
+        k_use->Mult(u_ess, au_ess);
+        b_el -= au_ess;
+        double ds = 0.0;
+        for (int i = 0; i < nv; ++i) ds = std::max(ds, std::abs(a_el(i, i)));
+        if (!(ds > 0.0)) ds = 1.0;
+        {
+            const int *I = a_el.GetI();
+            const int *J = a_el.GetJ();
+            double *D = a_el.GetData();
+            for (int i = 0; i < nv; ++i) {
+                for (int k = I[i]; k < I[i + 1]; ++k) {
+                    const int j = J[k];
+                    if (emask[static_cast<size_t>(i)] != 0u || emask[static_cast<size_t>(j)] != 0u) {
+                        D[k] = (i == j) ? ds : 0.0;
+                    }
+                }
+            }
+        }
+        for (const auto &kv : emap) b_el(kv.first) = ds * kv.second;
+
+        mfem::Vector u_gpu_rot(nv), u_gpu(nv);
+        if (!solve_spd_system_with_gpu_cudss(a_el, b_el, u_gpu_rot, error)) return false;
+        if (!plan.node_rotations.empty()) {
+            rotate_vector_local_to_lab(plan.node_rotations, u_gpu_rot, u_gpu);
+        } else {
+            u_gpu = u_gpu_rot;
+        }
+        qs_in.project_rbm_m_orthogonal(u_gpu);
+        for (size_t k = 0; k < cset.essential_dofs.size(); ++k) {
+            const int d = cset.essential_dofs[k];
+            if (d >= 0 && d < nv) {
+                u_gpu(d) = (k < cset.essential_values.size()) ? cset.essential_values[k] : 0.0;
+            }
+        }
+        if (!plan.node_roller_normals.empty()) {
+            project_vector_oblique_rollers(plan, u_gpu);
+        }
+        cudss_executed = true;
+        out_incore_vs_cudss = vec_rel_diff(u_in, u_gpu);
+        out_ooc_vs_cudss = vec_rel_diff(u_ooc, u_gpu);
+#endif
+        return true;
+    };
+
+    auto make_uniform_m_soa = [](uint32_t n_nodes, double mx, double my, double mz) {
+        std::vector<double> m(3u * n_nodes, 0.0);
+        for (uint32_t i = 0; i < n_nodes; ++i) {
+            m[0u * n_nodes + i] = mx;
+            m[1u * n_nodes + i] = my;
+            m[2u * n_nodes + i] = mz;
+        }
+        return m;
+    };
+
+    const double inv_s2 = 1.0 / std::sqrt(2.0);
+    double d_1b_ooc = 0, d_1b_gpu = 0, d_1b_og = 0;
+    if (!run_qs_parity(box_st, {1u}, {1u}, {mat_fm}, {}, nullptr,
+            make_uniform_m_soa(box_st.n_nodes, inv_s2, inv_s2, 0.0), d_1b_ooc, d_1b_gpu, d_1b_og)) {
+        return false;
+    }
+
+    // Two disjoint free bodies (12 RBMs)
+    FemMeshRuntimeState box_b = build_tet4_box_state(2, 2, 2, 60e-9, 0.0, 0.0, 25e-9, 20e-9, 20e-9,
+        [](double, double, double) -> uint32_t { return 2u; });
+    FemMeshRuntimeState two_st = merge_disjoint_states(box_st, box_b);
+    ElasticRegionMaterial mat_fm2 = make_hpc_probe_material(2u, true, false, -5.0e6, -6.0e6);
+    double d_2b_ooc = 0, d_2b_gpu = 0, d_2b_og = 0;
+    if (!run_qs_parity(two_st, {1u, 2u}, {1u, 2u}, {mat_fm, mat_fm2}, {}, nullptr,
+            make_uniform_m_soa(two_st.n_nodes, inv_s2, 0.5, 0.5), d_2b_ooc, d_2b_gpu, d_2b_og)) {
+        return false;
+    }
+
+    // Clamped body 1 + free body 2 (6 RBMs)
+    fullmag_fem_mech_bc_desc_v1 bc_clamp_r1{};
+    bc_clamp_r1.facet_marker = (1u << 0u) | (1u << 16u); // x- of region 1
+    bc_clamp_r1.bc_kind = kFemMechBcDirichletClamped;
+    double d_cf_ooc = 0, d_cf_gpu = 0, d_cf_og = 0;
+    if (!run_qs_parity(two_st, {1u, 2u}, {1u, 2u}, {mat_fm, mat_fm2}, {bc_clamp_r1}, nullptr,
+            make_uniform_m_soa(two_st.n_nodes, inv_s2, inv_s2, 0.0), d_cf_ooc, d_cf_gpu, d_cf_og)) {
+        return false;
+    }
+
+    // Cardinal RollerSymmetry on z- (3 RBMs)
+    fullmag_fem_mech_bc_desc_v1 bc_roller_z{};
+    bc_roller_z.facet_marker = (1u << 4u); // z-
+    bc_roller_z.bc_kind = kFemMechBcSlipNormal;
+    double d_rol_ooc = 0, d_rol_gpu = 0, d_rol_og = 0;
+    if (!run_qs_parity(box_st, {1u}, {1u}, {mat_fm}, {bc_roller_z}, nullptr,
+            make_uniform_m_soa(box_st.n_nodes, inv_s2, inv_s2, 0.0), d_rol_ooc, d_rol_gpu, d_rol_og)) {
+        return false;
+    }
+
+    // Oblique RollerSymmetry (n = (1,1,0)/sqrt(2) on x+ face, clamped on x- face)
+    std::vector<MechanicalConstraintSet::NodalNormalConstraint> ob_rollers;
+    for (uint32_t v = 0; v < box_st.n_nodes; ++v) {
+        if (std::abs(box_st.nodes_xyz[3u * v] - 30e-9) < 1e-12) {
+            MechanicalConstraintSet::NodalNormalConstraint rc{};
+            rc.node_id = static_cast<int>(v);
+            rc.unit_normal = {inv_s2, inv_s2, 0.0};
+            ob_rollers.push_back(rc);
+        }
+    }
+    double d_ob_ooc = 0, d_ob_gpu = 0, d_ob_og = 0;
+    if (!run_qs_parity(box_st, {1u}, {1u}, {mat_fm}, {bc_clamp}, &ob_rollers,
+            make_uniform_m_soa(box_st.n_nodes, inv_s2, inv_s2, 0.0), d_ob_ooc, d_ob_gpu, d_ob_og)) {
+        return false;
+    }
+
+    // Free uniaxial body with K_rot(m) on easy axis z (exact 4 RBMs!)
+    ElasticRegionMaterial mat_krot = make_hpc_probe_material(
+        1u, true, true, -7.0e6, -7.0e6, 5.0e6, {0.0, 0.0, 1.0});
+    double d_kr_ooc = 0, d_kr_gpu = 0, d_kr_og = 0;
+    if (!run_qs_parity(box_st, {1u}, {1u}, {mat_krot}, {}, nullptr,
+            make_uniform_m_soa(box_st.n_nodes, 0.0, 0.0, 1.0), d_kr_ooc, d_kr_gpu, d_kr_og)) {
+        return false;
+    }
+
+    // Non-zero Dirichlet on x+ (u_x = 1e-11) + clamped on x-
+    fullmag_fem_mech_bc_desc_v1 bc_nz{};
+    bc_nz.facet_marker = (1u << 1u); // x+
+    bc_nz.bc_kind = kFemMechBcDirichletClamped;
+    bc_nz.value_xyz[0] = 1.0e-11;
+    bc_nz.value_xyz[1] = 0.0;
+    bc_nz.value_xyz[2] = 0.0;
+    double d_nz_ooc = 0, d_nz_gpu = 0, d_nz_og = 0;
+    if (!run_qs_parity(box_st, {1u}, {1u}, {mat_fm}, {bc_clamp, bc_nz}, nullptr,
+            make_uniform_m_soa(box_st.n_nodes, inv_s2, inv_s2, 0.0), d_nz_ooc, d_nz_gpu, d_nz_og)) {
+        return false;
+    }
+
+    // Live /proc/self/maps check inside running MKL PARDISO process!
+    const FemOmpRuntimeMapsReport maps = inspect_fem_proc_self_maps_omp_hygiene();
+
+    std::ostringstream oss;
+    oss << std::setprecision(16)
+        << "{"
+        << "\"ok\":true,"
+        << "\"mtype2_incore_mtype\":" << m2_mtype << ","
+        << "\"mtype2_incore_iparm1\":" << m2_ip1 << ","
+        << "\"mtype2_incore_iparm10\":" << m2_ip10 << ","
+        << "\"mtype2_incore_iparm12\":" << m2_ip12 << ","
+        << "\"mtype2_incore_iparm23\":" << m2_ip23 << ","
+        << "\"mtype2_incore_iparm24\":" << m2_ip24 << ","
+        << "\"mtype2_incore_iparm34\":" << m2_ip34 << ","
+        << "\"mtype2_incore_iparm59\":" << m2_ip59 << ","
+        << "\"mtype2_incore_storage\":\"" << m2_storage << "\","
+        << "\"mtype2_incore_resolved_solver\":\"" << m2_resolved << "\","
+        << "\"mtype13_complex_mtype\":" << m13_mtype << ","
+        << "\"mtype13_complex_iparm23\":" << m13_ip23 << ","
+        << "\"mtype13_complex_storage\":\"" << m13_storage << "\","
+        << "\"mtype13_complex_rel_err\":" << m13_rel_err << ","
+        << "\"mtype_neg2_mtype\":" << mneg2_mtype << ","
+        << "\"mtype_neg2_iparm23\":" << mneg2_ip23 << ","
+        << "\"mtype_neg2_iparm10\":" << mneg2_ip10 << ","
+        << "\"mtype_neg2_iparm12\":" << mneg2_ip12 << ","
+        << "\"mtype_neg2_storage\":\"" << mneg2_storage << "\","
+        << "\"mtype_neg2_rel_err\":" << mneg2_rel_err << ","
+        << "\"ooc_forced_iparm59\":" << ooc_ip59 << ","
+        << "\"ooc_forced_iparm23\":" << ooc_ip23 << ","
+        << "\"ooc_forced_iparm24\":" << ooc_ip24 << ","
+        << "\"ooc_forced_resolved_solver\":\"" << ooc_resolved << "\","
+        << "\"ooc_scratch_cleaned\":" << (ooc_scratch_cleaned ? "true" : "false") << ","
+        << "\"auto_ooc_iparm59\":" << auto_ip59 << ","
+        << "\"auto_ooc_iparm23\":" << auto_ip23 << ","
+        << "\"auto_ooc_iparm24\":" << auto_ip24 << ","
+        << "\"auto_ooc_no_16mb_cap\":" << (auto_no_16mb ? "true" : "false") << ","
+        << "\"free_1body_6rbm_ooc_vs_incore\":" << d_1b_ooc << ","
+        << "\"two_free_bodies_12rbm_ooc_vs_incore\":" << d_2b_ooc << ","
+        << "\"clamped_plus_free_6rbm_ooc_vs_incore\":" << d_cf_ooc << ","
+        << "\"roller_3rbm_ooc_vs_incore\":" << d_rol_ooc << ","
+        << "\"oblique_roller_ooc_vs_incore\":" << d_ob_ooc << ","
+        << "\"krot_easy_axis_4rbm_ooc_vs_incore\":" << d_kr_ooc << ","
+        << "\"nonzero_dirichlet_ooc_vs_incore\":" << d_nz_ooc << ","
+        << "\"cudss_parity_executed\":" << (cudss_executed ? "true" : "false") << ","
+        << "\"free_1body_6rbm_vs_cudss\":" << d_1b_gpu << ","
+        << "\"two_free_bodies_12rbm_vs_cudss\":" << d_2b_gpu << ","
+        << "\"clamped_plus_free_6rbm_vs_cudss\":" << d_cf_gpu << ","
+        << "\"oblique_roller_vs_cudss\":" << d_ob_gpu << ","
+        << "\"krot_easy_axis_4rbm_vs_cudss\":" << d_kr_gpu << ","
+        << "\"nonzero_dirichlet_vs_cudss\":" << d_nz_gpu << ","
+        << "\"ooc_two_free_bodies_12rbm_vs_cudss\":" << d_2b_og << ","
+        << "\"proc_maps_has_libgomp\":" << (maps.has_libgomp ? "true" : "false") << ","
+        << "\"proc_maps_has_libiomp5\":" << (maps.has_libiomp5 ? "true" : "false") << ","
+        << "\"proc_maps_has_mkl_gnu_thread\":" << (maps.has_mkl_gnu_thread ? "true" : "false") << ","
+        << "\"proc_maps_has_mkl_intel_thread\":" << (maps.has_mkl_intel_thread ? "true" : "false") << ","
+        << "\"proc_maps_libgomp_path\":\"" << json_escape(maps.libgomp_path) << "\""
+        << "}";
+    out_json = oss.str();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Task 12 HPC Probe 2: Frozen-Factor PCG + mkl_sparse_d_mv Inspector-Executor
+//                      + Audit 06 Appendix B + free-body elastodynamics cM > 0
+// ---------------------------------------------------------------------------
+bool probe_hpc_mkl_frozen_pcg_and_spmv(std::string &out_json, std::string &error) {
+    // 1. MklInspectorExecutorSpMV accuracy check vs mfem::SparseMatrix::Mult
+    FemMeshRuntimeState box_st = build_tet4_box_state(4, 3, 2, 0.0, 0.0, 0.0, 40e-9, 30e-9, 20e-9);
+    ElasticRegionMaterial mat_fm = make_hpc_probe_material(1u, true, false);
+    MechanicalSubMeshSpace sp;
+    if (!sp.build_from_parent(box_st, {1u}, {1u}, 1, error)) return false;
+    FemElasticOperators ops;
+    if (!ops.initialize(sp, {mat_fm}, {}, false, false, error)) return false;
+    fullmag_fem_mech_bc_desc_v1 bc_clamp{};
+    bc_clamp.facet_marker = (1u << 0u);
+    bc_clamp.bc_kind = kFemMechBcDirichletClamped;
+    MechanicalConstraintSet cs{};
+    if (!sp.resolve_boundary_conditions(ops.u_fespace(), {bc_clamp}, cs, error)) return false;
+    if (!ops.initialize(sp, {mat_fm}, cs, false, false, error)) return false;
+    if (!ops.assemble_base_matrices(error)) return false;
+
+    const int n = ops.n_vdofs();
+    MklCsrMatrixData k_upper;
+    if (!upper_triangle_csr_with_diagonal(ops.stiffness_matrix(), nullptr, 1.0, k_upper, error)) {
+        return false;
+    }
+    MklInspectorExecutorSpMV spmv;
+    if (!spmv.initialize(k_upper.n, k_upper.storage, k_upper.ia, k_upper.ja, k_upper.values, 1000, error)) {
+        return false;
+    }
+    mfem::Vector x_test(n), y_mfem(n), y_mkl(n);
+    for (int i = 0; i < n; ++i) x_test(i) = std::sin(0.29 * i + 0.11);
+    ops.stiffness_matrix().Mult(x_test, y_mfem);
+    if (!spmv.apply(x_test.GetData(), y_mkl.GetData(), 1.0, 0.0, error)) return false;
+    const double spmv_rel_err = vec_rel_diff(y_mkl, y_mfem);
+    spmv.release();
+
+    // 2. Exact 06 Appendix B frozen_pcg() counterexample on CpuMklPardisoSolver
+    double appb_res6 = 0.0;
+    double appb_res_final = 0.0;
+    {
+        constexpr int na = 9;
+        constexpr double tau = 1.25;
+        const double centre = 0.5 * (1.0 + tau * tau);
+        const double side = 0.25 * (tau * tau - 1.0);
+        const double scale[na] = {1, 1, 1, 1, 1, 1, 100, 1, 1};
+        double ref_m[na][na]{}, act_m[na][na]{}, M_m[na][na]{}, K_m[na][na]{};
+        for (int i = 0; i < na; ++i) {
+            ref_m[i][i] = scale[i] * scale[i];
+            act_m[i][i] = scale[i] * centre * scale[i];
+            if (i + 1 < na) {
+                act_m[i][i + 1] = scale[i] * side * scale[i + 1];
+                act_m[i + 1][i] = act_m[i][i + 1];
+            }
+        }
+        const double denom = tau * tau - 1.0;
+        for (int i = 0; i < na; ++i) {
+            for (int j = 0; j < na; ++j) {
+                K_m[i][j] = (act_m[i][j] - ref_m[i][j]) / denom;
+                M_m[i][j] = ref_m[i][j] - K_m[i][j];
+            }
+        }
+        MklUnionUpperCsrTriple tr{};
+        tr.n = na;
+        tr.ia.assign(static_cast<size_t>(na + 1), 0);
+        for (int i = 0; i < na; ++i) {
+            for (int j = i; j < na; ++j) {
+                if (j - i <= 1) {
+                    tr.ja.push_back(j);
+                    tr.m_val.push_back(M_m[i][j]);
+                    tr.d_val.push_back(0.0);
+                    tr.k_val.push_back(K_m[i][j]);
+                }
+            }
+            tr.ia[static_cast<size_t>(i + 1)] = static_cast<int64_t>(tr.ja.size());
+        }
+        double col_last_norm = 0.0;
+        for (int i = 0; i < na; ++i) col_last_norm += act_m[i][na - 1] * act_m[i][na - 1];
+        col_last_norm = std::sqrt(col_last_norm);
+        std::vector<double> x0(na, 0.0), rhs(na, 0.0);
+        x0[na - 1] = 1.0e6 / col_last_norm;
+        for (int i = 0; i < na; ++i) {
+            double s = 0.0;
+            for (int j = 0; j < na; ++j) s += act_m[i][j] * x0[j];
+            rhs[i] = s;
+        }
+        rhs[0] += 1.0;
+
+        CpuMklPardisoConfig cfg{};
+        cfg.rel_tol = 1.0e-11;
+        cfg.abs_tol = 1.0e-22;
+        cfg.dt_refactor_min_ratio = 0.80;
+        cfg.dt_refactor_max_ratio = 1.25;
+        cfg.max_frozen_pcg_iters = 12u;
+
+        CpuMklPardisoSolver appb_solver;
+        if (!appb_solver.initialize_dynamic_operators(tr, cfg, 1.0, 0.0, 1.0, 1.0, false, error)) {
+            return false;
+        }
+        CpuMklFrozenPcgResult fres{};
+        if (!appb_solver.solve_dynamic_frozen_pcg(
+                rhs.data(), x0.data(), true, tau, 1.0, 0.0, tau * tau, false, true, true, fres, error)) {
+            return false;
+        }
+        if (fres.iter_rel_residual_history.size() > 6u) {
+            appb_res6 = fres.iter_rel_residual_history[6];
+        }
+        appb_res_final = fres.true_rel_residual;
+    }
+
+    // 3. Real 3D FEM (M, D, K) dt jumps: [0.80, 1.25] (budget 12), [0.50, 2.00] (budget 24),
+    //    and budget exhaustion automatic refactorization!
+    std::vector<uint8_t> ess_mask(static_cast<size_t>(n), 0u);
+    for (int d : cs.essential_dofs) {
+        if (d >= 0 && d < n) ess_mask[static_cast<size_t>(d)] = 1u;
+    }
+    MklUnionUpperCsrTriple fem_triple;
+    double ess_diag_m = 1.0;
+    if (!build_union_upper_csr_triple(
+            ops.mass_matrix(), ops.damping_matrix(), ops.stiffness_matrix(),
+            nullptr, ess_mask, fem_triple, ess_diag_m, error)) {
+        return false;
+    }
+    std::vector<double> dyn_rhs(static_cast<size_t>(n), 0.0);
+    for (int i = 0; i < n; ++i) {
+        if (ess_mask[static_cast<size_t>(i)] == 0u) {
+            dyn_rhs[static_cast<size_t>(i)] = std::sin(0.37 * (i + 1)) * 1.0e-7;
+        }
+    }
+    const double dt_ref = 2.0e-13;
+    const double rho_inf = 0.8;
+    const double am = (2.0 * rho_inf - 1.0) / (rho_inf + 1.0);
+    const double af = rho_inf / (rho_inf + 1.0);
+    const double gamma = 0.5 - am + af;
+    const double beta = 0.25 * (1.0 - am + af) * (1.0 - am + af);
+    auto ga_coeffs = [&](double dt, double &cM, double &cD, double &cK) {
+        cM = 1.0 - am;
+        cD = (1.0 - af) * gamma * dt;
+        cK = (1.0 - af) * beta * dt * dt;
+    };
+    double cM0, cD0, cK0;
+    ga_coeffs(dt_ref, cM0, cD0, cK0);
+
+    // 3a. Window [0.80, 1.25], budget 12
+    CpuMklPardisoConfig cfg12{};
+    cfg12.rel_tol = 1.0e-11;
+    cfg12.abs_tol = 1.0e-22;
+    cfg12.dt_refactor_min_ratio = 0.80;
+    cfg12.dt_refactor_max_ratio = 1.25;
+    cfg12.max_frozen_pcg_iters = 12u;
+    CpuMklPardisoSolver dyn12;
+    if (!dyn12.initialize_dynamic_operators(fem_triple, cfg12, cM0, cD0, cK0, dt_ref, false, error)) {
+        return false;
+    }
+    std::vector<double> sol_tmp(static_cast<size_t>(n), 0.0);
+    auto run_jump = [&](CpuMklPardisoSolver &slv, double ratio, CpuMklFrozenPcgResult &out_r, uint32_t &out_dref) -> bool {
+        const uint32_t before = slv.dt_refactor_count();
+        const double dt = dt_ref * ratio;
+        double cM, cD, cK;
+        ga_coeffs(dt, cM, cD, cK);
+        std::fill(sol_tmp.begin(), sol_tmp.end(), 0.0);
+        if (!slv.solve_dynamic_frozen_pcg(
+                dyn_rhs.data(), sol_tmp.data(), false, dt, cM, cD, cK, false, true, false, out_r, error)) {
+            return false;
+        }
+        out_dref = slv.dt_refactor_count() - before;
+        return true;
+    };
+    CpuMklFrozenPcgResult r080{}, r125{}, r050{}, r200{}, rexh{};
+    uint32_t ref080 = 0, ref125 = 0, ref050 = 0, ref200 = 0, refexh = 0;
+    if (!run_jump(dyn12, 0.80, r080, ref080) || !run_jump(dyn12, 1.25, r125, ref125)) return false;
+
+    // 3b. Window [0.50, 2.00], budget 24
+    CpuMklPardisoConfig cfg24 = cfg12;
+    cfg24.dt_refactor_min_ratio = 0.50;
+    cfg24.dt_refactor_max_ratio = 2.00;
+    cfg24.max_frozen_pcg_iters = 24u;
+    CpuMklPardisoSolver dyn24;
+    if (!dyn24.initialize_dynamic_operators(fem_triple, cfg24, cM0, cD0, cK0, dt_ref, false, error)) {
+        return false;
+    }
+    if (!run_jump(dyn24, 0.50, r050, ref050) || !run_jump(dyn24, 2.00, r200, ref200)) return false;
+
+    // 3c. Budget exhaustion auto-refactor (budget=1 inside wide window [0.2, 5.0])
+    CpuMklPardisoConfig cfg_exh = cfg12;
+    cfg_exh.dt_refactor_min_ratio = 0.20;
+    cfg_exh.dt_refactor_max_ratio = 5.00;
+    cfg_exh.max_frozen_pcg_iters = 1u;
+    CpuMklPardisoSolver dyn_exh;
+    if (!dyn_exh.initialize_dynamic_operators(fem_triple, cfg_exh, cM0, cD0, cK0, dt_ref, false, error)) {
+        return false;
+    }
+    if (!run_jump(dyn_exh, 2.00, rexh, refexh)) return false;
+    const bool exh_triggered = (rexh.triggered_refactor && refexh >= 1u);
+
+    // 4. Free-body elastodynamics (cM > 0): ZERO essential BCs, ZERO RBM pinning!
+    // Apply uniform unbalanced net force F_x -> verify exact center-of-mass momentum M * v_cm == F_net * t!
+    bool free_dyn_ok = false;
+    {
+        FemMeshRuntimeState free_st = build_tet4_box_state(2, 2, 2, 0.0, 0.0, 0.0, 20e-9, 20e-9, 20e-9);
+        ElasticRegionMaterial mat_nodamp = make_hpc_probe_material(1u, false, false);
+        mat_nodamp.eta_m_per_s = 0.0;
+        mat_nodamp.eta_lab = {};
+        mat_nodamp.has_kelvin_voigt = false;
+        MechanicalSubMeshSpace sp_free;
+        if (!sp_free.build_from_parent(free_st, {1u}, {}, 1, error)) return false;
+        FemElasticOperators op_free;
+        if (!op_free.initialize(sp_free, {mat_nodamp}, {}, false, false, error)) return false;
+        if (!op_free.assemble_base_matrices(error)) return false;
+
+        FemMechanicalSolverPolicy pol_mkl{};
+        pol_mkl.resolved_kind = FemMechanicalCpuSolverKind::MklPardisoDirect;
+        pol_mkl.mkl_ooc_mode = 0;
+        pol_mkl.rtol = 1e-12;
+        pol_mkl.label = "mkl_pardiso_incore";
+
+        GeneralizedAlphaStepper stepper;
+        if (!stepper.initialize(
+                sp_free, op_free, MechanicalConstraintSet{}, pol_mkl,
+                kFemMechSchemeGeneralizedAlpha, 1.0, nullptr, nullptr, nullptr, error)) {
+            return false;
+        }
+        const int nf = op_free.n_vdofs();
+        // Consistent body force along +x: f_ext = M * a_const (so exact analytic solution is pure rigid-body acceleration!)
+        mfem::Vector a_const(nf), f_unbal(nf);
+        a_const = 0.0;
+        const double a0 = 1.0e14; // m/s^2
+        for (int i = 0; i < nf; i += 3) a_const(i) = a0;
+        op_free.mass_matrix().Mult(a_const, f_unbal);
+
+        if (!stepper.initialize_acceleration(0.0, nullptr, 0u, &f_unbal, error)) return false;
+        const double dt_f = 1.0e-13;
+        ElastodynamicsStepDiagnostics sdiag{};
+        for (int step = 1; step <= 4; ++step) {
+            if (!stepper.advance_step(step * dt_f, dt_f, nullptr, 0u, &f_unbal, sdiag, error)) {
+                return false;
+            }
+        }
+        const double t_end = 4.0 * dt_f;
+        const double u_exact = 0.5 * a0 * t_end * t_end;
+        const double v_exact = a0 * t_end;
+        double max_u_err = 0.0, max_v_err = 0.0;
+        for (int i = 0; i < nf; i += 3) {
+            max_u_err = std::max(max_u_err, std::abs(stepper.u()(i) - u_exact) / u_exact);
+            max_v_err = std::max(max_v_err, std::abs(stepper.v()(i) - v_exact) / v_exact);
+        }
+        free_dyn_ok = (max_u_err <= 1e-11 && max_v_err <= 1e-11);
+    }
+
+    std::ostringstream oss;
+    oss << std::setprecision(16)
+        << "{"
+        << "\"ok\":true,"
+        << "\"spmv_inspector_executor_ok\":" << (spmv_rel_err <= 1e-14 ? "true" : "false") << ","
+        << "\"spmv_rel_err\":" << spmv_rel_err << ","
+        << "\"audit_b_counterexample_6iter_res\":" << appb_res6 << ","
+        << "\"audit_b_counterexample_converged_res\":" << appb_res_final << ","
+        << "\"jump_080_refactors\":" << ref080 << ","
+        << "\"jump_080_iters\":" << r080.pcg_iters << ","
+        << "\"jump_080_true_rel_res\":" << r080.true_rel_residual << ","
+        << "\"jump_125_refactors\":" << ref125 << ","
+        << "\"jump_125_iters\":" << r125.pcg_iters << ","
+        << "\"jump_125_true_rel_res\":" << r125.true_rel_residual << ","
+        << "\"jump_050_refactors\":" << ref050 << ","
+        << "\"jump_050_iters\":" << r050.pcg_iters << ","
+        << "\"jump_050_true_rel_res\":" << r050.true_rel_residual << ","
+        << "\"jump_200_refactors\":" << ref200 << ","
+        << "\"jump_200_iters\":" << r200.pcg_iters << ","
+        << "\"jump_200_true_rel_res\":" << r200.true_rel_residual << ","
+        << "\"budget_exhaustion_triggered_refactor\":" << (exh_triggered ? "true" : "false") << ","
+        << "\"budget_exhaustion_true_rel_res\":" << rexh.true_rel_residual << ","
+        << "\"elastodynamics_free_body_no_rbm_pin_ok\":" << (free_dyn_ok ? "true" : "false")
+        << "}";
+    out_json = oss.str();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Task 12 HPC Probe 3: 4-Rank MPI 3-Constraint ParMETIS (ncon = 3) +
+//                      mfem::ParSubMesh::CreateFromDomain on YIG(50nm)/GGG(4um) + Airbox
+// ---------------------------------------------------------------------------
+bool probe_hpc_parmetis_ncon3_yig_ggg_airbox(std::string &out_json, std::string &error) {
+#ifndef MFEM_USE_MPI
+    error = "parmetis_ncon3_yig_ggg_airbox requires MFEM built with MPI";
+    return false;
+#else
+    ensure_mpi_initialized();
+    if (!configure_hypre_host_policy(error)) return false;
+    mfem::Hypre::Init();
+
+    FemMeshRuntimeState st = build_conforming_yig_ggg_airbox_state(12, 12, 6, 2);
+    DistributedMultidomainPartitionResult pres{};
+    if (!partition_multidomain_mesh_parmetis_ncon3(
+            MPI_COMM_WORLD, st, {1u}, {1u, 2u}, 1, 1, pres, error)) {
+        return false;
+    }
+
+    if (pres.mpi_rank != 0) {
+        out_json.clear();
+        return true;
+    }
+    const double iface_cut_ratio = (pres.interface_faces_total > 0)
+        ? (static_cast<double>(pres.interface_faces_cut) / static_cast<double>(pres.interface_faces_total))
+        : 0.0;
+    auto write_int_array = [](std::ostringstream &os, const std::vector<int> &v) {
+        os << "[";
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i > 0) os << ",";
+            os << v[i];
+        }
+        os << "]";
+    };
+    std::ostringstream oss;
+    oss << std::setprecision(16)
+        << "{"
+        << "\"ok\":true,"
+        << "\"mpi_size\":" << pres.mpi_size << ","
+        << "\"ncon\":" << pres.ncon << ","
+        << "\"interface_adjwgt\":" << pres.interface_adjwgt << ","
+        << "\"ubvec\":[" << pres.ubvec[0] << "," << pres.ubvec[1] << "," << pres.ubvec[2] << "],"
+        << "\"rank_fm_elems\":";
+    write_int_array(oss, pres.rank_fm_elems);
+    oss << ",\"rank_mech_elems\":";
+    write_int_array(oss, pres.rank_mech_elems);
+    oss << ",\"rank_total_elems\":";
+    write_int_array(oss, pres.rank_total_elems);
+    oss << ",\"fm_max_rel_dev\":" << pres.fm_max_rel_dev << ","
+        << "\"mech_max_rel_dev\":" << pres.mech_max_rel_dev << ","
+        << "\"par_submesh_pyramid5_count\":" << pres.par_submesh_pyramid5_count << ","
+        << "\"par_submesh_air_only_vertex_count\":" << pres.par_submesh_air_only_vertex_count << ","
+        << "\"reconstructed_interface_face_count\":" << pres.reconstructed_interface_face_count << ","
+        << "\"facekey_mismatch_count\":" << pres.facekey_mismatch_count << ","
+        << "\"interface_faces_total\":" << pres.interface_faces_total << ","
+        << "\"interface_faces_cut\":" << pres.interface_faces_cut << ","
+        << "\"interface_cut_ratio\":" << iface_cut_ratio
+        << "}";
+    out_json = oss.str();
+    return true;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Task 12 HPC Probe 4: Distributed MpiMumpsElasticSolver (BLR + Exact Sylvester Inertia)
+//                      & MpiHypreElasticAmgSolver (SetElasticityOptions) across N=1,2,4
+// ---------------------------------------------------------------------------
+bool probe_hpc_mpi_mumps_blr_and_inertia_and_hypre_amg(std::string &out_json, std::string &error) {
+#ifndef MFEM_USE_MPI
+    error = "mpi_mumps_blr_and_inertia_and_hypre_amg requires MFEM built with MPI";
+    return false;
+#else
+    ensure_mpi_initialized();
+    if (!configure_hypre_host_policy(error)) return false;
+    mfem::Hypre::Init();
+
+    int rank = 0, mpi_size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
+
+    // 1. Build conforming 6x4x3 bilayer + airbox and partition across MPI_COMM_WORLD via ParMETIS ncon=3
+    FemMeshRuntimeState parent_st = build_conforming_yig_ggg_airbox_state(6, 4, 2, 1);
+    DistributedMultidomainPartitionResult pres{};
+    if (!partition_multidomain_mesh_parmetis_ncon3(
+            MPI_COMM_WORLD, parent_st, {1u}, {1u, 2u}, 1, 1, pres, error)) {
+        return false;
+    }
+
+    mfem::ParSubMesh &pmesh = *pres.par_mech_submesh;
+    mfem::H1_FECollection fec(1, 3);
+    mfem::ParFiniteElementSpace par_fespace(&pmesh, &fec, 3, mfem::Ordering::byVDIM);
+    const int64_t global_ndofs = static_cast<int64_t>(par_fespace.GlobalTrueVSize());
+
+    // Homogeneous isotropic elasticity parameters (scaled to SI [Pa, kg/m^3])
+    const double E = 200.0e9;
+    const double nu = 0.30;
+    const double lam_val = E * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    const double mu_val = E / (2.0 * (1.0 + nu));
+    const double rho_val = 5170.0;
+    mfem::ConstantCoefficient lam_coeff(lam_val);
+    mfem::ConstantCoefficient mu_coeff(mu_val);
+    mfem::ConstantCoefficient rho_coeff(rho_val);
+
+    mfem::ParBilinearForm k_form(&par_fespace);
+    k_form.AddDomainIntegrator(new mfem::ElasticityIntegrator(lam_coeff, mu_coeff));
+    k_form.Assemble();
+    k_form.Finalize();
+    std::unique_ptr<mfem::HypreParMatrix> K_free(k_form.ParallelAssemble());
+
+    mfem::ParBilinearForm m_form(&par_fespace);
+    m_form.AddDomainIntegrator(new mfem::VectorMassIntegrator(rho_coeff));
+    m_form.Assemble();
+    m_form.Finalize();
+    std::unique_ptr<mfem::HypreParMatrix> M_free(m_form.ParallelAssemble());
+
+    // Deterministic spatially-varying body force (strictly rank-count invariant!)
+    mfem::VectorFunctionCoefficient f_coeff(3, [](const mfem::Vector &x, mfem::Vector &f) {
+        const double sx = x(0) / 6.0e-6;
+        const double sy = x(1) / 6.0e-6;
+        const double sz = x(2) / 4.05e-6;
+        f.SetSize(3);
+        f(0) = 1.0e13 * (0.6 + std::sin(2.0 * kPi * sx) * std::cos(kPi * sy));
+        f(1) = 1.0e13 * (0.4 * std::cos(kPi * sx) + 0.5 * std::sin(2.0 * kPi * sz));
+        f(2) = 1.0e13 * (-0.5 + 0.7 * std::sin(kPi * sx) * std::sin(kPi * sy));
+    });
+    mfem::ParLinearForm b_form(&par_fespace);
+    b_form.AddDomainIntegrator(new mfem::VectorDomainLFIntegrator(f_coeff));
+    b_form.Assemble();
+    std::unique_ptr<mfem::HypreParVector> b_free(b_form.ParallelAssemble());
+
+    // Collect essential true DOFs on x == 0 plane (clamped face, independent of MPI rank decomposition!)
+    mfem::Array<int> ess_tdof_list;
+    {
+        mfem::ParGridFunction x_gf(&par_fespace);
+        mfem::VectorFunctionCoefficient id_coeff(3, [](const mfem::Vector &p, mfem::Vector &v) { v = p; });
+        x_gf.ProjectCoefficient(id_coeff);
+        std::unique_ptr<mfem::HypreParVector> coords_tv(x_gf.GetTrueDofs());
+        const int n_loc_tdofs = par_fespace.GetTrueVSize();
+        for (int td = 0; td < n_loc_tdofs; td += 3) {
+            if (std::abs((*coords_tv)(td)) <= 1.0e-11) {
+                ess_tdof_list.Append(td + 0);
+                ess_tdof_list.Append(td + 1);
+                ess_tdof_list.Append(td + 2);
+            }
+        }
+    }
+
+    auto par_vec_norm = [](const mfem::HypreParVector &v) -> double {
+        return std::sqrt(std::max(0.0, mfem::InnerProduct(MPI_COMM_WORLD, v, v)));
+    };
+    auto par_rel_diff = [&](const mfem::HypreParVector &a, const mfem::HypreParVector &b) -> double {
+        mfem::HypreParVector diff(a);
+        diff -= b;
+        return par_vec_norm(diff) / std::max(par_vec_norm(b), 1.0e-30);
+    };
+
+    // Helper: eliminate essential true DOFs and scale eliminated diagonals to global_max_diag
+    // so both MUMPS and HypreBoomerAMG see O(1) diagonal conditioning across all SI unit scales!
+    auto eliminate_scaled = [](mfem::HypreParMatrix &mat, const mfem::Array<int> &tdofs) {
+        mfem::Vector diag_loc;
+        mat.GetDiag(diag_loc);
+        double loc_max = 0.0;
+        for (int i = 0; i < diag_loc.Size(); ++i) {
+            loc_max = std::max(loc_max, std::abs(diag_loc(i)));
+        }
+        double glob_max = 0.0;
+        MPI_Allreduce(&loc_max, &glob_max, 1, MPI_DOUBLE, MPI_MAX, mat.GetComm());
+        std::unique_ptr<mfem::HypreParMatrix> elim_unused(mat.EliminateRowsCols(tdofs));
+        if (glob_max > 0.0 && tdofs.Size() > 0) {
+            mfem::SparseMatrix diag_blk;
+            mat.GetDiag(diag_blk);
+            const int *I = diag_blk.GetI();
+            const int *J = diag_blk.GetJ();
+            double *D = diag_blk.GetData();
+            for (int k = 0; k < tdofs.Size(); ++k) {
+                const int row = tdofs[k];
+                for (int p = I[row]; p < I[row + 1]; ++p) {
+                    if (J[p] == row) {
+                        D[p] = glob_max;
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    // (A) Clamped Quasistatic Solve with MpiMumpsElasticSolver BLR
+    std::unique_ptr<mfem::HypreParMatrix> K_clamped(new mfem::HypreParMatrix(*K_free));
+    mfem::HypreParVector b_clamped(*b_free);
+    eliminate_scaled(*K_clamped, ess_tdof_list);
+    for (int k = 0; k < ess_tdof_list.Size(); ++k) {
+        b_clamped(ess_tdof_list[k]) = 0.0;
+    }
+
+    MumpsElasticConfig mcfg_blr{};
+    mcfg_blr.symmetry = MumpsSymmetryKind::Spd;
+    mcfg_blr.use_blr = true;
+    mcfg_blr.blr_tol = 1.0e-9;
+    mcfg_blr.rel_tol = 1.0e-10;
+
+    MpiMumpsElasticSolver mumps_qs;
+    if (!mumps_qs.factorize_hypre_par_matrix(*K_clamped, mcfg_blr, error)) return false;
+    mfem::HypreParVector u_qs_mumps(*b_free);
+    u_qs_mumps = 0.0;
+    MumpsSolveDiagnostics diag_qs{};
+    if (!mumps_qs.solve_hypre_par_vector(*K_clamped, b_clamped, u_qs_mumps, diag_qs, error)) return false;
+
+    const double u_qs_l2 = par_vec_norm(u_qs_mumps);
+    mfem::HypreParVector ku_qs(*b_free);
+    K_clamped->Mult(u_qs_mumps, ku_qs);
+    const double e_el_qs = 0.5 * mfem::InnerProduct(MPI_COMM_WORLD, u_qs_mumps, ku_qs);
+
+    // Deterministic physical probe displacements at 3 fixed coordinates (rank-invariant via MPI_Allreduce!)
+    const double probe_pts[3][3] = {
+        {6.0e-6, 3.0e-6, 4.05e-6},
+        {3.0e-6, 6.0e-6, 2.00e-6},
+        {6.0e-6, 6.0e-6, 0.00e-6},
+    };
+    double probe_u[9]{};
+    {
+        mfem::ParGridFunction u_gf(&par_fespace);
+        u_gf.SetFromTrueDofs(u_qs_mumps);
+        mfem::ParGridFunction x_gf(&par_fespace);
+        mfem::VectorFunctionCoefficient id_coeff(3, [](const mfem::Vector &p, mfem::Vector &v) { v = p; });
+        x_gf.ProjectCoefficient(id_coeff);
+        const int nv_loc = pmesh.GetNV();
+        for (int p = 0; p < 3; ++p) {
+            double best_d2 = std::numeric_limits<double>::infinity();
+            double best_u[3] = {0.0, 0.0, 0.0};
+            for (int v = 0; v < nv_loc; ++v) {
+                const double dx = x_gf(3 * v + 0) - probe_pts[p][0];
+                const double dy = x_gf(3 * v + 1) - probe_pts[p][1];
+                const double dz = x_gf(3 * v + 2) - probe_pts[p][2];
+                const double d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best_u[0] = u_gf(3 * v + 0);
+                    best_u[1] = u_gf(3 * v + 1);
+                    best_u[2] = u_gf(3 * v + 2);
+                }
+            }
+            struct { double val; int rank; } loc_in{best_d2, rank}, glob_out{0.0, 0};
+            MPI_Allreduce(&loc_in, &glob_out, 1, MPI_DOUBLE_INT, MPI_MINLOC, MPI_COMM_WORLD);
+            MPI_Bcast(best_u, 3, MPI_DOUBLE, glob_out.rank, MPI_COMM_WORLD);
+            probe_u[3 * p + 0] = best_u[0];
+            probe_u[3 * p + 1] = best_u[1];
+            probe_u[3 * p + 2] = best_u[2];
+        }
+    }
+
+    // (B) Clamped Elastodynamics K_eff = (cM / cK) * M + K (cM > 0, stiffness-scaled [N/m]
+    //     so eliminated diagonals = 1.0 are well-conditioned relative to free diagonals!):
+    //     MpiMumpsElasticSolver BLR vs MpiHypreElasticAmgSolver (SetElasticityOptions)!
+    const double dt_dyn = 5.0e-11; // ~0.5 acoustic transit across 4 um GGG
+    const double cM_scaled = 1.0 / (0.25 * dt_dyn * dt_dyn);
+    std::unique_ptr<mfem::HypreParMatrix> Keff_par(mfem::Add(cM_scaled, *M_free, 1.0, *K_free));
+    eliminate_scaled(*Keff_par, ess_tdof_list);
+
+    MpiMumpsElasticSolver mumps_dyn;
+    if (!mumps_dyn.factorize_hypre_par_matrix(*Keff_par, mcfg_blr, error)) return false;
+    mfem::HypreParVector u_dyn_mumps(*b_free);
+    u_dyn_mumps = 0.0;
+    MumpsSolveDiagnostics diag_dyn{};
+    if (!mumps_dyn.solve_hypre_par_vector(*Keff_par, b_clamped, u_dyn_mumps, diag_dyn, error)) return false;
+
+    MpiHypreElasticAmgConfig hcfg{};
+    hcfg.rtol = 1.0e-12;
+    hcfg.max_iterations = 2000;
+    hcfg.use_elasticity_options = true;
+    MpiHypreElasticAmgSolver hypre_solver;
+    mfem::HypreParVector u_dyn_hypre(*b_free);
+    u_dyn_hypre = 0.0;
+    MpiHypreElasticAmgDiagnostics hdiag_dyn{};
+    if (!hypre_solver.solve_spd(*Keff_par, b_clamped, par_fespace, hcfg, u_dyn_hypre, hdiag_dyn, error)) {
+        return false;
+    }
+    const double hypre_dyn_vs_mumps = par_rel_diff(u_dyn_hypre, u_dyn_mumps);
+    const double dyn_mumps_l2 = par_vec_norm(u_dyn_mumps);
+    const double dyn_hypre_l2 = par_vec_norm(u_dyn_hypre);
+
+    // (C) Free-Body Distributed Quasistatic Solve: MpiHypreElasticAmgSolver vs MpiMumpsElasticSolver!
+    std::vector<std::unique_ptr<mfem::HypreParVector>> rbms;
+    if (!MpiHypreElasticAmgSolver::build_distributed_rbm_basis(par_fespace, *M_free, rbms, error)) {
+        return false;
+    }
+    // Project b_free into Range(K) (self-equilibrated load: R_m^T b_bal == 0!)
+    mfem::HypreParVector b_bal(*b_free);
+    mfem::HypreParVector mr_tmp(*b_free);
+    for (int pass = 0; pass < 2; ++pass) {
+        for (const auto &r : rbms) {
+            const double alpha = mfem::InnerProduct(MPI_COMM_WORLD, *r, b_bal);
+            M_free->Mult(*r, mr_tmp);
+            b_bal.Add(-alpha, mr_tmp);
+        }
+    }
+
+    mfem::HypreParVector u_free_hypre(*b_free);
+    u_free_hypre = 0.0;
+    MpiHypreElasticAmgDiagnostics hdiag_free{};
+    if (!hypre_solver.solve_free_body_quasistatic(
+            *K_free, *M_free, b_bal, par_fespace, hcfg, u_free_hypre, hdiag_free, error)) {
+        return false;
+    }
+
+    // Same free-body problem solved with distributed MUMPS BLR (using the exact same 6 distributed pins!)
+    mfem::Array<int> pin_tdofs;
+    if (!MpiHypreElasticAmgSolver::select_distributed_rbm_pin_tdofs(MPI_COMM_WORLD, rbms, pin_tdofs, error)) {
+        return false;
+    }
+    std::unique_ptr<mfem::HypreParMatrix> K_pinned(new mfem::HypreParMatrix(*K_free));
+    eliminate_scaled(*K_pinned, pin_tdofs);
+    mfem::HypreParVector b_pinned(b_bal);
+    for (int k = 0; k < pin_tdofs.Size(); ++k) b_pinned(pin_tdofs[k]) = 0.0;
+    MpiMumpsElasticSolver mumps_free;
+    if (!mumps_free.factorize_hypre_par_matrix(*K_pinned, mcfg_blr, error)) return false;
+    mfem::HypreParVector u_free_mumps(*b_free);
+    u_free_mumps = 0.0;
+    MumpsSolveDiagnostics diag_free_mumps{};
+    if (!mumps_free.solve_hypre_par_vector(*K_pinned, b_pinned, u_free_mumps, diag_free_mumps, error)) {
+        return false;
+    }
+    MpiHypreElasticAmgSolver::project_distributed_rbms_m_orthogonal(
+        MPI_COMM_WORLD, *M_free, rbms, u_free_mumps);
+    const double hypre_free_vs_mumps = par_rel_diff(u_free_hypre, u_free_mumps);
+
+    // (D) Exact Sylvester Inertia Check (ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0)
+    //     on a real 3D FEM stiffness-mass pencil K_small - sigma * M_small vs dense eigenvalues!
+    FemMeshRuntimeState small_st = build_tet4_box_state(2, 2, 1, 0.0, 0.0, 0.0, 20e-9, 20e-9, 10e-9);
+    ElasticRegionMaterial mat_s = make_hpc_probe_material(1u, false, false);
+    MechanicalSubMeshSpace sp_s;
+    if (!sp_s.build_from_parent(small_st, {1u}, {}, 1, error)) return false;
+    FemElasticOperators op_s;
+    if (!op_s.initialize(sp_s, {mat_s}, {}, false, false, error)) return false;
+    fullmag_fem_mech_bc_desc_v1 bc_s{};
+    bc_s.facet_marker = (1u << 0u);
+    bc_s.bc_kind = kFemMechBcDirichletClamped;
+    MechanicalConstraintSet cs_s{};
+    if (!sp_s.resolve_boundary_conditions(op_s.u_fespace(), {bc_s}, cs_s, error)) return false;
+    if (!op_s.initialize(sp_s, {mat_s}, cs_s, false, false, error)) return false;
+    if (!op_s.assemble_base_matrices(error)) return false;
+
+    const int ns = op_s.n_vdofs();
+    std::vector<uint8_t> em_s(static_cast<size_t>(ns), 0u);
+    for (int d : cs_s.essential_dofs) if (d >= 0 && d < ns) em_s[static_cast<size_t>(d)] = 1u;
+    double trk_s = 0.0, trm_s = 0.0, dscale_s = 0.0;
+    for (int i = 0; i < ns; ++i) {
+        dscale_s = std::max(dscale_s, std::abs(op_s.stiffness_matrix()(i, i)));
+        if (em_s[static_cast<size_t>(i)] == 0u) {
+            trk_s += op_s.stiffness_matrix()(i, i);
+            trm_s += op_s.mass_matrix()(i, i);
+        }
+    }
+    const double sigma_s = 0.22 * (trk_s / std::max(trm_s, 1e-30));
+    std::unique_ptr<mfem::SparseMatrix> A_inert(
+        mfem::Add(1.0, op_s.stiffness_matrix(), -sigma_s, op_s.mass_matrix()));
+    A_inert->Finalize();
+    {
+        const int *I = A_inert->GetI();
+        const int *J = A_inert->GetJ();
+        double *D = A_inert->GetData();
+        for (int i = 0; i < ns; ++i) {
+            for (int k = I[i]; k < I[i + 1]; ++k) {
+                const int j = J[k];
+                if (em_s[static_cast<size_t>(i)] != 0u || em_s[static_cast<size_t>(j)] != 0u) {
+                    D[k] = (i == j) ? dscale_s : 0.0;
+                }
+            }
+        }
+    }
+    // Exact dense reference eigenvalues of A_inert
+    std::vector<double> dense_a(static_cast<size_t>(ns) * static_cast<size_t>(ns), 0.0);
+    {
+        const int *I = A_inert->GetI();
+        const int *J = A_inert->GetJ();
+        const double *D = A_inert->GetData();
+        for (int i = 0; i < ns; ++i) {
+            for (int k = I[i]; k < I[i + 1]; ++k) {
+                dense_a[static_cast<size_t>(i) * static_cast<size_t>(ns) + static_cast<size_t>(J[k])] += D[k];
+            }
+        }
+    }
+    const std::vector<double> evals = symmetric_eigenvalues_dense(ns, dense_a);
+    int64_t exp_neg = 0, exp_zero = 0, exp_pos = 0;
+    const double zero_tol = 1e-10 * dscale_s;
+    for (double ev : evals) {
+        if (ev < -zero_tol) exp_neg++;
+        else if (ev > zero_tol) exp_pos++;
+        else exp_zero++;
+    }
+
+    MumpsElasticConfig mcfg_inert{};
+    mcfg_inert.symmetry = MumpsSymmetryKind::SymmetricIndefinite;
+    mcfg_inert.exact_sylvester_inertia = true;
+    mcfg_inert.use_blr = false;
+    MpiMumpsElasticSolver mumps_inert;
+    if (!mumps_inert.factorize_sparse_matrix(MPI_COMM_WORLD, *A_inert, mcfg_inert, error)) {
+        return false;
+    }
+
+    if (rank != 0) {
+        out_json.clear();
+        return true;
+    }
+
+    std::ostringstream oss;
+    oss << std::setprecision(16)
+        << "{"
+        << "\"ok\":true,"
+        << "\"mpi_size\":" << mpi_size << ","
+        << "\"global_ndofs\":" << global_ndofs << ","
+        << "\"mumps_blr_icntl28\":" << mumps_qs.applied_icntl28() << ","
+        << "\"mumps_blr_icntl29\":" << mumps_qs.applied_icntl29() << ","
+        << "\"mumps_blr_icntl35\":" << mumps_qs.applied_icntl35() << ","
+        << "\"mumps_blr_cntl7\":" << mumps_qs.applied_cntl7() << ","
+        << "\"mumps_blr_rel_residual\":" << diag_qs.rel_residual << ","
+        << "\"mumps_blr_force_balance_rel\":" << diag_qs.force_balance_rel << ","
+        << "\"mumps_blr_u_l2_norm\":" << u_qs_l2 << ","
+        << "\"mumps_blr_elastic_energy_j\":" << e_el_qs << ","
+        << "\"mumps_blr_probe_u\":[";
+    for (int k = 0; k < 9; ++k) {
+        if (k > 0) oss << ",";
+        oss << probe_u[k];
+    }
+    oss << "],"
+        << "\"mumps_blr_dyn_u_l2_norm\":" << dyn_mumps_l2 << ","
+        << "\"hypre_dyn_u_l2_norm\":" << dyn_hypre_l2 << ","
+        << "\"hypre_used_elasticity_options\":" << (hdiag_dyn.used_elasticity_options ? "true" : "false") << ","
+        << "\"hypre_dyn_iterations\":" << hdiag_dyn.iterations << ","
+        << "\"hypre_dyn_vs_mumps_rel_diff\":" << hypre_dyn_vs_mumps << ","
+        << "\"hypre_qs_free_iterations\":" << hdiag_free.iterations << ","
+        << "\"hypre_qs_free_rbm_orth\":" << hdiag_free.rbm_orthogonality << ","
+        << "\"hypre_qs_free_vs_mumps_rel_diff\":" << hypre_free_vs_mumps << ","
+        << "\"inertia_icntl13\":" << mumps_inert.applied_icntl13() << ","
+        << "\"inertia_icntl24\":" << mumps_inert.applied_icntl24() << ","
+        << "\"inertia_icntl35\":" << mumps_inert.applied_icntl35() << ","
+        << "\"inertia_n_neg\":" << mumps_inert.inertia().n_neg << ","
+        << "\"inertia_n_zero\":" << mumps_inert.inertia().n_zero << ","
+        << "\"inertia_n_pos\":" << mumps_inert.inertia().n_pos << ","
+        << "\"inertia_expected_n_neg\":" << exp_neg << ","
+        << "\"inertia_expected_n_zero\":" << exp_zero << ","
+        << "\"inertia_expected_n_pos\":" << exp_pos
+        << "}";
+    out_json = oss.str();
+    return true;
+#endif
+}
+
+} // namespace
+#endif // FULLMAG_HAS_MFEM_STACK
+
+bool run_fem_cpu_hpc_probe_json(
+    const char *case_name,
+    std::string &out_json,
+    std::string &error)
+{
+    error.clear();
+    out_json.clear();
+#if !FULLMAG_HAS_MFEM_STACK
+    (void)case_name;
+    error = "fem-cpu-hpc-probe requires MFEM stack";
+    return false;
+#else
+    if (case_name == nullptr) {
+        error = "fem-cpu-hpc-probe case_name is null";
+        return false;
+    }
+    const std::string name(case_name);
+    if (name == "mkl_pardiso_contracts_and_parity") {
+        return probe_hpc_mkl_pardiso_contracts_and_parity(out_json, error);
+    }
+    if (name == "mkl_frozen_pcg_and_spmv") {
+        return probe_hpc_mkl_frozen_pcg_and_spmv(out_json, error);
+    }
+    if (name == "parmetis_ncon3_yig_ggg_airbox") {
+        return probe_hpc_parmetis_ncon3_yig_ggg_airbox(out_json, error);
+    }
+    if (name == "mpi_mumps_blr_and_inertia_and_hypre_amg") {
+        return probe_hpc_mpi_mumps_blr_and_inertia_and_hypre_amg(out_json, error);
+    }
+    error = "unknown fem-cpu-hpc-probe case: " + name;
+    return false;
 #endif
 }
 

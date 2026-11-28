@@ -11613,7 +11613,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         if !antenna_external_lead_inspection::is_carrier(&execution_plan) {
             emit_initial_state_warnings(Some(&live_workspace), &stage.ir, &execution_plan)?;
         }
-        let has_bidirectional_fdm_mechanics = match &execution_plan.backend_plan {
+        let has_bidirectional_mechanics = match &execution_plan.backend_plan {
             BackendPlanIR::Fdm(fdm) => fdm
                 .elastodynamics
                 .as_ref()
@@ -11622,9 +11622,13 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 .elastodynamics
                 .as_ref()
                 .is_some_and(|ed| ed.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain),
+            BackendPlanIR::Fem(fem) => fem
+                .mechanics
+                .as_ref()
+                .is_some_and(|m| m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain),
             _ => false,
         };
-        let use_live_callback = !(args.headless && has_bidirectional_fdm_mechanics)
+        let use_live_callback = !(args.headless && has_bidirectional_mechanics)
             && matches!(
                 &execution_plan.backend_plan,
                 BackendPlanIR::Fdm(_)

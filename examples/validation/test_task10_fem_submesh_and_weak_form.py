@@ -593,11 +593,12 @@ def test_8_fix_round1_kernel_probes() -> None:
     assert res["tet10_pml_min_lumped_damp"] >= 0.0, res
     # Finding 9: Prism6 MITC6/ANS + EAS-1 Kelvin-Voigt FDT covariance parity!
     assert res["prism6_kv_fdt_rel_err"] < 0.08, res
-    # Finding 10: Strict C ABI validation guards!
+    # Finding 10: Strict C ABI validation guards (MKL PARDISO resolved since Task 12; cuDSS-on-CPU & IMEX stay fail-closed)!
     assert res["bad_rot_rejected"] is True, res
     assert res["det_neg_rot_rejected"] is True, res
     assert res["unknown_bc_rejected"] is True, res
-    assert res["mkl_pardiso_rejected"] is True, res
+    assert res["mkl_pardiso_resolved_ok"] is True, res
+    assert res["cudss_on_cpu_rejected"] is True, res
     assert res["tangent_imex_rejected"] is True, res
     print(
         f"  PASS: PD_err=({res['primal_dual_exact_rel_err']:.2e}, inex:{res['primal_dual_inexact_rel_err']:.2e}), "
@@ -1011,17 +1012,27 @@ def test_10_e2e_ir_abi_plumbing_and_fail_closed() -> None:
     comb_tab = (out_tab + "\n" + err_tab).lower()
     assert rc_tab != 0 and ("extrapolation" in comb_tab or "outside" in comb_tab), comb_tab
 
-    # 10e. Fail-closed DirectCudssMkl & TangentPlaneImex E2E!
+    # 10e. Task 12 DirectCudssMkl (oneMKL PARDISO) succeeds & matches Hypre; TangentPlaneImex stays fail-closed!
     ir_mkl = _build_fem_sdk_ir(
-        name="t10_e2e_mkl_fail", clamped_faces=("x-",), until_s=1.0e-12, fixed_dt=dt,
+        name="t10_e2e_mkl_ok", clamped_faces=("x-",), until_s=1.0e-12, fixed_dt=dt,
     )
     ir_mkl["problem_meta"].setdefault("runtime_metadata", {})["mechanical_policy"] = {
         "mechanical_scheme": "generalized_alpha",
         "mechanical_solver": "direct_cudss_mkl",
     }
-    rc_mkl, _, out_mkl, err_mkl, _ = run_problem_json_direct(ir_mkl, 1.0e-12, expect_ok=False)
-    comb_mkl = (out_mkl + "\n" + err_mkl).lower()
-    assert rc_mkl != 0 and ("task 12" in comb_mkl or "pending_task12" in comb_mkl or "pardiso" in comb_mkl), comb_mkl
+    _, pay_mkl, _, _, _ = run_problem_json_direct(ir_mkl, 1.0e-12, expect_ok=True)
+    ir_hypre = _build_fem_sdk_ir(
+        name="t10_e2e_hypre_ref", clamped_faces=("x-",), until_s=1.0e-12, fixed_dt=dt,
+    )
+    ir_hypre["problem_meta"].setdefault("runtime_metadata", {})["mechanical_policy"] = {
+        "mechanical_scheme": "generalized_alpha",
+        "mechanical_solver": "pcg_boomeramg_rbm",
+    }
+    _, pay_hypre, _, _, _ = run_problem_json_direct(ir_hypre, 1.0e-12, expect_ok=True)
+    assert pay_mkl is not None and pay_hypre is not None
+    assert abs(float(pay_mkl["final_e_el"]) - float(pay_hypre["final_e_el"])) <= 1e-8 * max(
+        1e-30, abs(float(pay_hypre["final_e_el"]))
+    ), (pay_mkl["final_e_el"], pay_hypre["final_e_el"])
 
     ir_imex = _build_fem_sdk_ir(
         name="t10_e2e_imex_fail", clamped_faces=("x-",), until_s=1.0e-12, fixed_dt=dt,
@@ -1036,7 +1047,7 @@ def test_10_e2e_ir_abi_plumbing_and_fail_closed() -> None:
     print(
         f"  PASS: rho_inf=0.0 OK, laser tau_cool=(long:{e_long:.2e} vs short:{e_short:.2e}), "
         f"SpongeAbl={e_abl:.2e} < {e_long:.2e}, PML OK, PrescribedStress E_el={pay_load['final_e_el']:.2e}, "
-        f"Tabulated/DirectCudssMkl/TangentPlaneImex all fail-closed!"
+        f"MKL PARDISO matches Hypre & Tabulated/TangentPlaneImex fail-closed!"
     )
 
 

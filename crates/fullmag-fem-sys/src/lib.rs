@@ -4097,6 +4097,16 @@ extern "C" {
         out_json: *mut c_char,
         out_json_capacity: u64,
     ) -> i32;
+    pub fn fullmag_fem_backend_get_mechanics_resolved_solver_v1(
+        handle: *mut fullmag_fem_backend,
+        out_buf: *mut c_char,
+        out_capacity: u64,
+    ) -> i32;
+    pub fn fullmag_fem_cpu_hpc_probe_v1(
+        case_name: *const c_char,
+        out_json: *mut c_char,
+        out_json_capacity: u64,
+    ) -> i32;
 }
 
 // ── FND-010: compile-time FFI enum parity checks ──

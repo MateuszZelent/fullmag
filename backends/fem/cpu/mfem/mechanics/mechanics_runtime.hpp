@@ -64,6 +64,7 @@ struct FemCpuMechanicsRuntime {
     double elastic_residual_norm = 0.0;
     uint32_t max_pcg_iters = 0u;
     uint32_t dt_refactor_count = 0u;
+    std::string resolved_linear_solver;
 };
 
 /// Configure bidirectional FEM CPU mechanics on an initialized Context from frozen ABI v1
@@ -124,8 +125,22 @@ bool copy_cpu_mechanics_vertex_to_parent(
     uint64_t &out_count,
     std::string &error);
 
+/// Query the truthfully resolved mechanical linear solver label on CPU Context.
+bool query_cpu_mechanics_resolved_solver(
+    const Context &ctx,
+    std::string &out_solver,
+    std::string &error);
+
 /// Run a kernel-level verification probe directly against production Task 10 C++ operators.
 bool run_fem_cpu_mechanics_probe_json(
+    const char *case_name,
+    std::string &out_json,
+    std::string &error);
+
+/// Run a kernel-level verification probe directly against production Task 12 FEM CPU HPC
+/// solvers (CpuMklPardisoSolver, ParMETIS ncon=3 + ParSubMesh, MpiMumpsElasticSolver,
+/// MpiHypreElasticAmgSolver).
+bool run_fem_cpu_hpc_probe_json(
     const char *case_name,
     std::string &out_json,
     std::string &error);

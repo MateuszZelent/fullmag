@@ -2145,13 +2145,34 @@ fn writer_loop(
 ) -> Result<ArtifactPipelineSummary, String> {
     if crate::artifacts::is_non_zero_mpi_rank() {
         // Under multi-rank MPI, only rank 0 owns the shared output directory.
-        // Non-zero ranks drain the channel without creating or clobbering disk files.
+        // Non-zero ranks drain the channel without creating or clobbering disk files,
+        // acknowledging synchronous provenance/barrier jobs so callers never observe
+        // a spurious disconnected-channel error.
         while let Ok(job) = rx.recv() {
             let _ = queue_depth.try_update(Ordering::Relaxed, Ordering::Relaxed, |depth| {
                 Some(depth.saturating_sub(1))
             });
-            if matches!(job, ArtifactJob::Shutdown) {
-                break;
+            match job {
+                ArtifactJob::UpdateProvenance {
+                    acknowledgement, ..
+                }
+                | ArtifactJob::TerminalCpuAdaptiveAttempts {
+                    acknowledgement, ..
+                } => {
+                    let _ = acknowledgement.send(Ok(()));
+                }
+                #[cfg(feature = "cuda")]
+                ArtifactJob::NativeFieldSnapshotBarrier { acknowledgement } => {
+                    let _ = acknowledgement.send(Ok(()));
+                }
+                #[cfg(any(feature = "cuda", test))]
+                ArtifactJob::FailedRunProvenance {
+                    acknowledgement, ..
+                } => {
+                    let _ = acknowledgement.send(Ok(()));
+                }
+                ArtifactJob::Shutdown => break,
+                _ => {}
             }
         }
         return Ok(ArtifactPipelineSummary {

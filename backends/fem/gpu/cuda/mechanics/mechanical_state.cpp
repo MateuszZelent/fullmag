@@ -3852,6 +3852,28 @@ bool query_gpu_mechanics_amg_coarse_relax_type(
     return true;
 }
 
+bool query_gpu_mechanics_resolved_solver(
+    const Context &ctx,
+    std::string &out_solver,
+    std::string &error)
+{
+    error.clear();
+    out_solver.clear();
+    if (!gpu_mechanics_is_active(ctx)) {
+        return true;
+    }
+    const auto &rt = *ctx.gpu_mechanics;
+    if (rt.mode == kFemMechModeElastodynamics &&
+        rt.time_scheme == kFemMechTimeSchemeCentralDifference) {
+        out_solver = "explicit_lumped_mass";
+    } else if (rt.using_hypre_krylov_amg) {
+        out_solver = "ceed_hypre_pcg_amg";
+    } else {
+        out_solver = "cudss_direct";
+    }
+    return true;
+}
+
 bool copy_gpu_mechanics_vertex_to_parent(
     const Context &ctx,
     uint32_t *out_indices,

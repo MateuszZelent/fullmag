@@ -1,6 +1,6 @@
 # FEM magnetoelastic small-strain (MFEM CPU & GPU)
 
-- Status: reference contract (`FEM CPU` and `FEM GPU` v2 executable cores implemented; `oneMKL PARDISO` / `ParMETIS` planned)
+- Status: reference contract (`FEM CPU` HPC and `FEM GPU` v2 executable cores implemented)
 - Owners: fullmag-core
 - Last updated: 2026-11-28
 - Parent note: `docs/physics/0700-shared-magnetoelastic-semantics.md`
@@ -29,7 +29,7 @@ both direct GPU Cholesky (`GpuElasticCudssSolver` with Frozen-Factor PCG) and ma
 
 | Solver | Device | Status | Scope and evidence summary |
 |---|---|---|---|
-| FEM | CPU | `implemented` | Executable single-process `SubMesh` + `FaceKey`, `MITC6/ANS+EAS-1`, `Tet10` $\bar{\mathbf{B}}$, `HyprePCG+BoomerAMG`, `Central Difference`, `Generalized-α`, `ADE-CFS-PML`, acoustic drives, and quadrature FDT implemented in `backends/fem/cpu/mfem/mechanics/*`; `oneMKL PARDISO` and 3-weight `ParMETIS` planned in Task 12. |
+| FEM | CPU | `implemented` | Executable single-node & MPI `SubMesh` + `FaceKey`, 3-constraint `ParMETIS` (`ncon = 3`) + `ParSubMesh::CreateFromDomain`, `MITC6/ANS+EAS-1`, `Tet10` $\bar{\mathbf{B}}$, Intel `oneMKL PARDISO` (In-Core, NVMe OOC, Frozen-Factor PCG + `mkl_sparse_d_mv` Inspector-Executor), distributed `MUMPS` BLR & exact Sylvester inertia, distributed `HyprePCG+BoomerAMG(SetElasticityOptions)`, `Central Difference`, `Generalized-α`, `ADE-CFS-PML`, acoustic drives, and quadrature FDT implemented in `backends/fem/cpu/mfem/mechanics/*`. |
 | FEM | GPU | `implemented` | Executable GPU-resident `GpuElasticCudssSolver` (cuDSS Cholesky + `CudssDeviceGraph` + sync-free Frozen-Factor PCG with explicit Euclidean residual), `CeedElasticOperator` (`libCEED` PA + `Hex27` LOR + `Tet10`/`Prism15` $p$-MG), dual-path `Hypre 3.1.0` GPU `BoomerAMG` (`coarse_relax_type = 18`, 6-RBM `GM-2` migration), `DeviceCsrTriple` (without $w_a$), GPU `ADE-CFS-PML`/drives/Philox FDT/Defect-Correction `RK45`, and primal-dual `PGBB`/`NCG` implemented in `backends/fem/gpu/cuda/mechanics/*` with zero hot-loop compute H2D/D2H/host sync. |
 | FDM | CPU | `not-applicable` | FDM small-strain magnetoelasticity is owned by `docs/physics/0710-fdm-magnetoelastic-small-strain.md`. |
 | FDM | GPU | `not-applicable` | FDM small-strain magnetoelasticity is owned by `docs/physics/0710-fdm-magnetoelastic-small-strain.md`. |
@@ -268,9 +268,9 @@ flags (`ncon = 3`).
   `Tet4` with $\nu_{\text{eff}} \ge 0.48$, and `Tet10` with $\nu_{\text{eff}} \ge 0.499$ in `v2.0`.
 - **Unsupported combinations:** Requesting FDM-only `mechanical_scheme` values (`verlet`, `imex_z`,
   `implicit_hht`) on FEM, requesting single-precision `FEM GPU` bidirectional mechanics, requesting
-  `ABM3` / `TangentPlaneImex` on `FEM GPU`, requesting distributed MPI `oneMKL PARDISO` / `MUMPS`
-  before Task 12, or requesting `v2.1` Taylor–Hood on `v2.0`, returns explicit capability errors
-  without silent CPU fallback.
+  `ABM3` / `TangentPlaneImex` on `FEM`, requesting coupled spectral `FEM` (`Eigenmodes` /
+  `FrequencyResponse`) before Task 13, or requesting `v2.1` Taylor–Hood on `v2.0`, returns explicit
+  capability errors without silent CPU fallback.
 
 ---
 
@@ -306,9 +306,11 @@ flags (`ncon = 3`).
 (fem-mel-implementation-mapping)=
 ## 9. Implementation mapping
 
-Executable `FEM CPU` bidirectional mechanics resides in `backends/fem/core/fem_mechanical_mesh.{hpp,cpp}`,
-`backends/fem/core/fem_elastic_material_bond.{hpp,cpp}`, `backends/fem/core/fem_mechanical_solver_policy.{hpp,cpp}`,
-and `backends/fem/cpu/mfem/mechanics/{elastic_operators,absorbers_drives_fdt,quasistatic_mechanics,generalized_alpha_stepper,mechanics_runtime}.{hpp,cpp}`.
+Executable `FEM CPU` bidirectional mechanics and HPC scaling reside in
+`backends/fem/core/fem_mechanical_mesh.{hpp,cpp}` (including 3-constraint `ParMETIS` `ncon = 3` and
+`mfem::ParSubMesh::CreateFromDomain`), `backends/fem/core/fem_elastic_material_bond.{hpp,cpp}`,
+`backends/fem/core/fem_mechanical_solver_policy.{hpp,cpp}`, and
+`backends/fem/cpu/mfem/mechanics/{elastic_operators,absorbers_drives_fdt,quasistatic_mechanics,generalized_alpha_stepper,mkl_pardiso_solver,mumps_elastic_solver,hypre_elastic_amg_solver,mechanics_runtime}.{hpp,cpp}`.
 Executable `FEM GPU` bidirectional mechanics resides in `backends/fem/gpu/cuda/mechanics/{mechanical_state,cudss_elastic_solver,hypre_elastic_device_solver}.{hpp,cpp}`,
 `backends/fem/gpu/cuda/mechanics/ceed_elastic_operator.{hpp,cu}`, and `backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu`,
 wired through `backends/fem/src/api.cpp`, GPU RK integrators (`rk_magnetoelastic_field.cu`, `rk_attempt_loop.cu`),
@@ -316,8 +318,7 @@ GPU direct minimizers (`pgbb.cpp`, `nonlinear_cg.cpp`, `direct_energy_increment.
 `crates/fullmag-runner/src/{native_fem.rs,dispatch.rs,fem/relax/*}`.
 Existing Mode 1 prescribed-strain code remains in `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp`
 and `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu`.
-Distributed CPU MPI/HPC (`oneMKL PARDISO`, 3-weight `ParMETIS`) remains
-mapped via `DOC-ANCHOR` contracts in `docs/specs/*.md` (`planned_contract`) for Task 12.
+Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `DOC-ANCHOR` entries.
 
 ---
 
@@ -343,8 +344,7 @@ mapped via `DOC-ANCHOR` contracts in `docs/specs/*.md` (`planned_contract`) for 
   mixed Taylor–Hood $P_2 / P_1^{\text{cont}}$ lands in `v2.1`.
 - Non-conformal `mechanical_mesh_asset` mortar transfers are restricted to `extended` mode; touching
   non-conforming mechanical solid interfaces fail closed during `SubMesh` validation.
-- Distributed CPU HPC MPI (`oneMKL PARDISO`/3-weight `ParMETIS`, Task 12),
-  coupled spectral (`Eigenmodes`/`FrequencyResponse`, Task 13), and single-precision / live-preview `FEM GPU` mechanics
+- Coupled spectral (`Eigenmodes`/`FrequencyResponse`, Task 13), `TangentPlaneImex`, and single-precision / live-preview `FEM` bidirectional mechanics
   remain strictly fail-closed until their respective tasks land.
 
 ---
@@ -370,12 +370,16 @@ mapped via `DOC-ANCHOR` contracts in `docs/specs/*.md` (`planned_contract`) for 
 | `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu` | `fullmag_cuda_magnetoelastic_field_energy_blocks` | Mode 1 FEM GPU prescribed-strain CUDA kernel launcher. | `implemented` |
 | `backends/fem/core/fem_mechanical_mesh.cpp` | `build_from_parent` | Vacuum-free `mfem::SubMesh` extraction (zero `Pyramid5`), `FaceKey` boundary reconstruction, non-conforming touching-interface rejection, and multi-component RBM / 3-2-1 isostatic pin builder. | `implemented` |
 | `backends/fem/core/fem_elastic_material_bond.cpp` | `compute_bond_m_sigma` | Lab-frame Bond $M_\sigma(\mathbf{R})$ congruence rotation, traceless v2 magnetoelastic stress/energy, and Melcher $\mathcal{O}(\omega^2)$ rotational stress & stiffness $\mathbf{K}_{\text{rot}}(\mathbf{m})$. | `implemented` |
-| `backends/fem/core/fem_mechanical_solver_policy.cpp` | `resolve_fem_mechanical_cpu_solver_policy` | Single-process FEM CPU linear solver selection policy (`HyprePCG + HypreBoomerAMG`, explicit lumped mass, dense direct fallback) with fail-closed gates for Tasks 11–12. | `implemented` |
+| `backends/fem/core/fem_mechanical_solver_policy.cpp` | `resolve_fem_mechanical_cpu_solver_policy` | FEM CPU linear solver selection policy (`oneMKL PARDISO` In-Core/OOC, distributed `MUMPS` BLR, `HyprePCG + HypreBoomerAMG`, explicit lumped mass, dense direct fallback) with fail-closed `TangentPlaneImex` & GPU-on-CPU guards. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `compute_prism6_mitc6_eas1_element_stiffness` | `MITC6/ANS + EAS-1` anti-locking `Prism6` stiffness (rank 12, torsion 1/36), `Tet10`/`Hex8` $\bar{\mathbf{B}}$ ($P_2/P_0$), split `12`-pt magnetoelastic RHS quadrature, and exact discrete variational adjoint $\mathbf{H}_{\text{mel}}$. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp` | `sample_thermal_force` | Displacement-form `ADE-CFS-PML`, `SpongeAbl`, `LysmerKuhlemeyer`, IDT/Thomsen/Harmonic/Tabulated acoustic drives, and quadrature-sampled FDT Langevin noise matching $2k_B T \mathbf{D}_h \Delta t$. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/quasistatic_mechanics.cpp` | `solve_equilibrium` | Baseline CPU `HyprePCG + HypreBoomerAMG` (`SetElasticityOptions`) quasistatic elasticity solver with Fredholm check, RBM orthogonal projection, and primal-dual energy increment $\Delta\mathcal{E}_{\text{mech}}^*$ for `PGBB`/`NCG`. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/generalized_alpha_stepper.cpp` | `advance_step` | Explicit `Central Difference` ($-\mathbf{D}_L \mathbf{V}^{n+1/2}$) and mass-scaled Chung–Hulbert `Generalized-α` with stiffness filter $\phi_{\text{stiff}}$ and cubic Hermite Defect Correction. | `implemented` |
 | `backends/fem/cpu/mfem/mechanics/mechanics_runtime.cpp` | `configure_cpu_mechanics_from_abi` | `FEM CPU` mechanics runtime lifecycle controller wired into `Context`, `api.cpp`, effective field, RK explicit stepping, and nodal observable export. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/mkl_pardiso_solver.cpp` | `solve_dynamic_frozen_pcg` | Intel `oneMKL PARDISO` (`pardiso_64`, GNU `libgomp` only) direct solver with upper/full CSR, NVMe OOC `iparm[59] in {1,2}`, Inspector-Executor `mkl_sparse_d_mv`, and Frozen-Factor PCG with explicit Euclidean residual acceptance. | `implemented` |
+| `backends/fem/core/fem_mechanical_mesh.cpp` | `partition_multidomain_mesh_parmetis_ncon3` | 3-constraint `ParMETIS` (`ncon = 3`, `adjwgt = 50` on $\Gamma_{\text{FM/NM}}$, `ubvec = {1.03, 1.03, 1.05}`) multi-domain mesh partitioning and `mfem::ParSubMesh::CreateFromDomain` extraction with distributed `FaceKey` reconstruction. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/mumps_elastic_solver.cpp` | `factorize_hypre_par_matrix` | Distributed MPI `MUMPS` (`dmumps_c`) direct solver with `ParMETIS` ordering (`ICNTL(28)=2, ICNTL(29)=2`), BLR compression (`ICNTL(35)=1, CNTL(7)=1e-9`), and exact lossless Sylvester inertia (`ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0`). | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/hypre_elastic_amg_solver.cpp` | `solve_free_body_quasistatic` | Distributed MPI `HyprePCG + HypreBoomerAMG` (`SetElasticityOptions` on `ParFiniteElementSpace`) elastic solver for elastodynamics and free-body distributed quasistatics. | `implemented` |
 | `backends/fem/gpu/cuda/mechanics/mechanical_state.cpp` | `configure_gpu_mechanics_from_abi` | `FEM GPU` device-resident mechanics state, transactional GPU D2D snapshot/rollback, stiffness filter $\phi_{\text{stiff}}$, primal-dual $\Delta\mathcal{E}_{\text{mech}}^*$, and submesh export. | `implemented` |
 | `backends/fem/gpu/cuda/mechanics/cudss_elastic_solver.cpp` | `run_frozen_pcg_device` | GPU `cuDSS` SPD Cholesky solver (`GpuElasticCudssSolver`) with VRAM preflight, `CudssElasticDeviceGraph` capture, and sync-free `CUBLAS_POINTER_MODE_DEVICE` Frozen-Factor PCG with explicit Euclidean residual check. | `implemented` |
 | `backends/fem/gpu/cuda/mechanics/ceed_elastic_operator.cu` | `build_coarse_sparse_matrix` | `libCEED` partial-assembly elastic operator (`CeedElasticOperator`) with `Hex27` `LORDiscretization` and `Tet10`/`Prism15` $P_2 \to P_1$ $p$-MG coarse operator. | `implemented` |

@@ -16,6 +16,8 @@
 #include "core/fem_mechanical_solver_policy.hpp"
 #include "cpu/mfem/mechanics/absorbers_drives_fdt.hpp"
 #include "cpu/mfem/mechanics/elastic_operators.hpp"
+#include "cpu/mfem/mechanics/mkl_pardiso_solver.hpp"
+#include "cpu/mfem/mechanics/mumps_elastic_solver.hpp"
 #include "cpu/mfem/mechanics/quasistatic_mechanics.hpp"
 #include "fullmag_fem.h"
 
@@ -39,6 +41,7 @@ struct ElastodynamicsStepDiagnostics {
     int linear_iterations = 0;
     double e_el_j = 0.0;
     double e_kin_el_j = 0.0;
+    std::string resolved_linear_solver;
 };
 
 struct ElastodynamicsStateBackup {
@@ -124,6 +127,8 @@ public:
     double dt_cfl_s() const noexcept { return dt_cfl_s_; }
     double rho_inf() const noexcept { return rho_inf_; }
     uint32_t dt_refactor_count() const noexcept { return dt_refactor_count_; }
+    uint32_t max_pcg_iters() const noexcept { return max_pcg_iters_; }
+    const std::string &resolved_linear_solver() const noexcept { return resolved_solver_label_; }
     bool is_explicit() const noexcept {
         return time_scheme_ == kFemMechSchemeCentralDifference;
     }
@@ -177,7 +182,19 @@ private:
     // Cached K_eff (already rotated into roller_plan_ frame when oblique rollers exist).
     double cached_keff_dt_ = -1.0;
     uint32_t dt_refactor_count_ = 0u;
+    uint32_t max_pcg_iters_ = 0u;
     std::unique_ptr<mfem::SparseMatrix> cached_keff_;
+    std::unique_ptr<mfem::SparseMatrix> cached_keff_elim_;
+
+    // Persistent HPC direct/Frozen-Factor PCG solvers for Generalized-alpha.
+    std::unique_ptr<CpuMklPardisoSolver> mkl_dyn_solver_;
+    bool mkl_dyn_initialized_ = false;
+    std::vector<uint8_t> mkl_ess_mask_;
+    std::vector<int64_t> mkl_union_ia_;
+    std::vector<int64_t> mkl_union_ja_;
+    std::unique_ptr<MpiMumpsElasticSolver> mumps_dyn_solver_;
+    bool mumps_dyn_valid_ = false;
+    std::string resolved_solver_label_;
 };
 
 #endif // FULLMAG_HAS_MFEM_STACK

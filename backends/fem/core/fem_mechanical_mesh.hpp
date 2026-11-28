@@ -21,6 +21,9 @@
 
 #if FULLMAG_HAS_MFEM_STACK
 #include <mfem.hpp>
+#if defined(MFEM_USE_MPI)
+#include <mpi.h>
+#endif
 #endif
 
 namespace fullmag::fem {
@@ -196,5 +199,61 @@ struct MechanicalSubMeshSpace {
         uint32_t face_selector_mask,
         uint32_t region_marker = 0u) const;
 };
+
+#if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+
+/// Result of 3-constraint ParMETIS (ncon = 3) multi-domain partitioning +
+/// mfem::ParMesh construction + mfem::ParSubMesh::CreateFromDomain extraction.
+struct DistributedMultidomainPartitionResult {
+    int mpi_rank = 0;
+    int mpi_size = 1;
+    int ncon = 3;
+    int interface_adjwgt = 50;
+    std::array<float, 3> ubvec{{1.03f, 1.03f, 1.05f}};
+    int64_t edgecut = 0;
+    int parent_air_attribute = 0;
+
+    // Global element partition [n_parent_elements] -> rank in [0, mpi_size)
+    std::vector<int> global_element_part;
+
+    // Per-rank element counts across all ranks [mpi_size]
+    std::vector<int> rank_fm_elems;
+    std::vector<int> rank_mech_elems;
+    std::vector<int> rank_total_elems;
+    double fm_max_rel_dev = 0.0;
+    double mech_max_rel_dev = 0.0;
+
+    // FM/NM interface cut statistics
+    int64_t interface_faces_total = 0;
+    int64_t interface_faces_cut = 0;
+
+    // Distributed ParSubMesh hygiene & FaceKey reconstruction metrics (global sums across ranks)
+    int64_t par_submesh_pyramid5_count = 0;
+    int64_t par_submesh_air_only_vertex_count = 0;
+    int64_t reconstructed_interface_face_count = 0;
+    int64_t facekey_mismatch_count = 0;
+
+    std::unique_ptr<mfem::Mesh> serial_parent_mesh;
+    std::unique_ptr<mfem::ParMesh> par_parent_mesh;
+    std::unique_ptr<mfem::ParSubMesh> par_mech_submesh;
+    std::unique_ptr<mfem::ParSubMesh> par_fm_submesh;
+};
+
+/// Partition a multi-domain 3D parent mesh (Omega_FM + Omega_NM + Omega_air) across MPI_Comm
+/// using 3-constraint ParMETIS_V3_PartKway (ncon = 3: w_FM, w_mech, w_demag; adjwgt = 50 on
+/// Gamma_{FM/NM}; ubvec = {1.03f, 1.03f, 1.05f}), build mfem::ParMesh with that exact element
+/// partitioning, extract mechanical (and optional FM) distributed submeshes via
+/// mfem::ParSubMesh::CreateFromDomain, and reconstruct distributed FaceKey boundary attributes.
+bool partition_multidomain_mesh_parmetis_ncon3(
+    MPI_Comm comm,
+    const FemMeshRuntimeState &parent_state,
+    const std::set<uint32_t> &fm_region_markers,
+    const std::vector<uint32_t> &mech_region_markers,
+    int displacement_fe_order,
+    int demag_fe_order,
+    DistributedMultidomainPartitionResult &out_result,
+    std::string &error);
+
+#endif // FULLMAG_HAS_MFEM_STACK && MFEM_USE_MPI
 
 } // namespace fullmag::fem

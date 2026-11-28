@@ -21,6 +21,25 @@ namespace {
 constexpr double kFredholmTolerance = 1e-11;
 constexpr double kRbmOrthoEpsMin = 1e-30;
 
+#ifdef MFEM_USE_MPI
+MPI_Comm select_mumps_comm_for_size(int local_n) {
+    ensure_mpi_initialized();
+    int world_size = 1;
+    MPI_Comm_size(MPI_COMM_WORLD, &world_size);
+    if (world_size <= 1) {
+        return fullmag_serial_comm();
+    }
+    int min_n = local_n;
+    int max_n = local_n;
+    MPI_Allreduce(&local_n, &min_n, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&local_n, &max_n, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (min_n == max_n && min_n == local_n && local_n > 0) {
+        return MPI_COMM_WORLD;
+    }
+    return fullmag_serial_comm();
+}
+#endif
+
 // Extract a dense submatrix for a component's vector DOFs.
 void extract_component_dense_matrix(
     const mfem::SparseMatrix &global_mat,
@@ -896,7 +915,50 @@ bool solve_cpu_spd_linear_system(
     }
 
     bool solved = false;
-    if (policy.resolved_kind == FemMechanicalCpuSolverKind::SparseDirectCpuFallback && n <= 2400) {
+    if (policy.resolved_kind == FemMechanicalCpuSolverKind::MklPardisoDirect) {
+        CpuMklPardisoSolver pardiso;
+        if (!pardiso.factorize_sparse_matrix(
+                a_elim,
+                2,
+                policy.mkl_ooc_mode,
+                nullptr,
+                1.0,
+                error,
+                policy.mkl_ram_budget_mb)) {
+            return false;
+        }
+        std::vector<double> x_vec(static_cast<size_t>(n), 0.0);
+        if (!pardiso.solve_csr(b_elim.GetData(), x_vec.data(), error)) {
+            return false;
+        }
+        for (int i = 0; i < n; ++i) {
+            out_x(i) = x_vec[static_cast<size_t>(i)];
+        }
+        out_iterations = 1;
+        solved = true;
+    } else if (policy.resolved_kind == FemMechanicalCpuSolverKind::MpiMumpsDirect) {
+#if defined(MFEM_USE_MPI) && defined(FULLMAG_FEM_HAS_MUMPS) && FULLMAG_FEM_HAS_MUMPS
+        MPI_Comm comm = select_mumps_comm_for_size(n);
+        MumpsElasticConfig mcfg{};
+        mcfg.symmetry = MumpsSymmetryKind::Spd;
+        mcfg.use_blr = policy.mumps_use_blr;
+        mcfg.blr_tol = policy.mumps_blr_tol;
+        mcfg.rel_tol = std::max(policy.rtol * 10.0, 1e-10);
+        MpiMumpsElasticSolver mumps;
+        if (!mumps.factorize_sparse_matrix(comm, a_elim, mcfg, error)) {
+            return false;
+        }
+        MumpsSolveDiagnostics mdiag{};
+        if (!mumps.solve_replicated_vector(a_elim, b_elim, out_x, mdiag, error)) {
+            return false;
+        }
+        out_iterations = std::max(1, mdiag.refinement_steps + 1);
+        solved = true;
+#else
+        error = "MpiMumpsDirect requested but FEM backend was built without MUMPS/MPI";
+        return false;
+#endif
+    } else if (policy.resolved_kind == FemMechanicalCpuSolverKind::SparseDirectCpuFallback && n <= 2400) {
         std::vector<int> all_dofs(static_cast<size_t>(n));
         for (int i = 0; i < n; ++i) {
             all_dofs[static_cast<size_t>(i)] = i;
@@ -978,6 +1040,15 @@ bool QuasistaticMechanicsSolver::initialize(
     constraints_ = constraints;
     policy_ = policy;
     rbms_initialized_ = false;
+    mkl_solver_.reset();
+    mkl_factor_valid_ = false;
+    mumps_solver_.reset();
+    mumps_factor_valid_ = false;
+    cached_a_elim_.reset();
+    cached_solve_plan_ = {};
+    cached_au_ess_.SetSize(0);
+    cached_diag_scale_ = 1.0;
+    resolved_solver_label_ = policy_.label;
 
     if (!mesh_space_->compute_component_rbms_and_pins(
             ops_->u_fespace(),
@@ -1189,165 +1260,531 @@ bool QuasistaticMechanicsSolver::solve_for_load(
         return false;
     }
 
-    // Determine whether every free component can be pinned via 3-2-1 Q_s rotation (d_null == 6)
-    // or whether any component requires M-orthogonal RBM augmentation (1 <= d_null < 6).
-    bool has_partial_rbm_comp = false;
-    int max_comp_dofs = 0;
-    for (const auto &comp : mesh_space_->components) {
-        const int nc = static_cast<int>(comp.vector_dof_indices.size());
-        max_comp_dofs = std::max(max_comp_dofs, nc);
-        const int d_null = static_cast<int>(comp.rbm_basis_m_orthonormal.size());
-        if (d_null > 0 && !(d_null == 6 && comp.isostatic_pin.valid)) {
-            has_partial_rbm_comp = true;
-        }
-    }
+    const bool is_direct_hpc =
+        (policy_.resolved_kind == FemMechanicalCpuSolverKind::MklPardisoDirect ||
+         policy_.resolved_kind == FemMechanicalCpuSolverKind::MpiMumpsDirect);
 
-    // Build sparse rotated system incorporating ALL oblique rollers AND ALL d_null==6 3-2-1 Q_s pins!
-    NodalRotationConstraintPlan solve_plan = roller_plan;
-    std::unordered_map<int, double> solve_ess_map;
-    for (size_t k = 0; k < solve_plan.rotated_ess_dofs.size(); ++k) {
-        solve_ess_map[solve_plan.rotated_ess_dofs[k]] = solve_plan.rotated_ess_vals[k];
-    }
-    for (const auto &comp : mesh_space_->components) {
-        const int d_null = static_cast<int>(comp.rbm_basis_m_orthonormal.size());
-        if (d_null == 6 && comp.isostatic_pin.valid) {
-            const auto &pin = comp.isostatic_pin;
-            for (int p = 0; p < 3; ++p) {
-                solve_plan.node_rotations[pin.node_ids[static_cast<size_t>(p)]] = pin.q_s;
-            }
-            const int p0 = 3 * pin.node_ids[0];
-            const int p1 = 3 * pin.node_ids[1];
-            const int p2 = 3 * pin.node_ids[2];
-            solve_ess_map[p0 + 0] = 0.0;
-            solve_ess_map[p0 + 1] = 0.0;
-            solve_ess_map[p0 + 2] = 0.0;
-            solve_ess_map[p1 + 1] = 0.0;
-            solve_ess_map[p1 + 2] = 0.0;
-            solve_ess_map[p2 + 2] = 0.0;
+    // Fast cached direct back-substitution path (pure phase=33 MKL PARDISO / cached MUMPS
+    // across PGBB / NCG / LlgOverdamped iterations when K_rot is inactive).
+    if (is_direct_hpc && k_rot_opt == nullptr && (mkl_factor_valid_ || mumps_factor_valid_)) {
+        mfem::Vector f_rot_frame;
+        const mfem::Vector *f_solve_ptr = &f_total;
+        if (!cached_solve_plan_.node_rotations.empty()) {
+            rotate_vector_lab_to_local(cached_solve_plan_.node_rotations, f_total, f_rot_frame);
+            f_solve_ptr = &f_rot_frame;
         }
-    }
-    solve_plan.rotated_ess_dofs.clear();
-    solve_plan.rotated_ess_vals.clear();
-    {
-        std::vector<std::pair<int, double>> sorted_ess(solve_ess_map.begin(), solve_ess_map.end());
-        std::sort(sorted_ess.begin(), sorted_ess.end(),
-            [](const auto &a, const auto &b) { return a.first < b.first; });
-        for (const auto &kv : sorted_ess) {
-            solve_plan.rotated_ess_dofs.push_back(kv.first);
-            solve_plan.rotated_ess_vals.push_back(kv.second);
+        mfem::Vector b_elim(*f_solve_ptr);
+        if (cached_au_ess_.Size() == n_vdofs) {
+            b_elim -= cached_au_ess_;
         }
-    }
-
-    // Transform K_stat and f_total into rotated coordinates in O(nnz) (identity copy if no rotations).
-    mfem::SparseMatrix k_rot_frame;
-    const mfem::SparseMatrix *k_solve_ptr = k_stat;
-    mfem::Vector f_rot_frame;
-    const mfem::Vector *f_solve_ptr = &f_total;
-    if (!solve_plan.node_rotations.empty()) {
-        apply_nodal_rotations_to_sparse_matrix(*k_stat, solve_plan.node_rotations, k_rot_frame);
-        rotate_vector_lab_to_local(solve_plan.node_rotations, f_total, f_rot_frame);
-        k_solve_ptr = &k_rot_frame;
-        f_solve_ptr = &f_rot_frame;
-    }
-
-    // Fast & scalable global sparse SPD path: handles ALL clamped bodies, oblique rollers,
-    // AND arbitrary floating d_null == 6 bodies (via 3-2-1 Q_s pin) with HyprePCG + BoomerAMG!
-    if (!has_partial_rbm_comp) {
-        mfem::Vector u_rot_frame(n_vdofs);
-        double solve_res = 0.0;
-        if (!solve_cpu_spd_linear_system(
-                *k_solve_ptr,
-                *f_solve_ptr,
-                solve_plan.rotated_ess_dofs,
-                solve_plan.rotated_ess_vals,
-                policy_,
-                &ops_->u_fespace(),
-                u_rot_frame,
-                solve_res,
-                out_diag.linear_iterations,
-                error)) {
-            return false;
-        }
-        if (!solve_plan.node_rotations.empty()) {
-            rotate_vector_local_to_lab(solve_plan.node_rotations, u_rot_frame, out_u_mech);
-        } else {
-            out_u_mech = u_rot_frame;
-        }
-    } else if (policy_.resolved_kind == FemMechanicalCpuSolverKind::SparseDirectCpuFallback &&
-               max_comp_dofs <= 2400) {
-        // Bounded small-problem dense direct per-component path (strictly nc <= 2400).
-        const mfem::SparseMatrix &m_mat = ops_->mass_matrix();
-        int total_iters = 0;
         std::vector<uint8_t> solve_ess_mask(static_cast<size_t>(n_vdofs), 0u);
-        for (int d : solve_plan.rotated_ess_dofs) {
+        for (size_t k = 0; k < cached_solve_plan_.rotated_ess_dofs.size(); ++k) {
+            const int d = cached_solve_plan_.rotated_ess_dofs[k];
             if (d >= 0 && d < n_vdofs) {
                 solve_ess_mask[static_cast<size_t>(d)] = 1u;
+                b_elim(d) = cached_diag_scale_ * cached_solve_plan_.rotated_ess_vals[k];
+            }
+        }
+        double free_b_norm2 = 0.0;
+        for (int i = 0; i < n_vdofs; ++i) {
+            if (solve_ess_mask[static_cast<size_t>(i)] == 0u) {
+                free_b_norm2 += b_elim(i) * b_elim(i);
             }
         }
         mfem::Vector u_rot_frame(n_vdofs);
         u_rot_frame = 0.0;
-
+        for (size_t k = 0; k < cached_solve_plan_.rotated_ess_dofs.size(); ++k) {
+            const int d = cached_solve_plan_.rotated_ess_dofs[k];
+            if (d >= 0 && d < n_vdofs) {
+                u_rot_frame(d) = cached_solve_plan_.rotated_ess_vals[k];
+            }
+        }
+        if (free_b_norm2 > 0.0) {
+            if (policy_.resolved_kind == FemMechanicalCpuSolverKind::MklPardisoDirect &&
+                mkl_solver_ && mkl_solver_->is_factorized()) {
+                if (!mkl_solver_->solve_csr(b_elim.GetData(), u_rot_frame.GetData(), error)) {
+                    return false;
+                }
+                out_diag.linear_iterations = 1;
+                resolved_solver_label_ = mkl_solver_->resolved_linear_solver_label();
+            } else if (policy_.resolved_kind == FemMechanicalCpuSolverKind::MpiMumpsDirect &&
+                       mumps_solver_ && mumps_solver_->is_factorized() && cached_a_elim_) {
+#if defined(MFEM_USE_MPI) && defined(FULLMAG_FEM_HAS_MUMPS) && FULLMAG_FEM_HAS_MUMPS
+                MumpsSolveDiagnostics mdiag{};
+                if (!mumps_solver_->solve_replicated_vector(
+                        *cached_a_elim_, b_elim, u_rot_frame, mdiag, error)) {
+                    return false;
+                }
+                out_diag.linear_iterations = std::max(1, mdiag.refinement_steps + 1);
+                resolved_solver_label_ = mumps_solver_->resolved_linear_solver_label();
+#else
+                error = "MpiMumpsDirect requested without MUMPS/MPI support";
+                return false;
+#endif
+            }
+        }
+        if (!cached_solve_plan_.node_rotations.empty()) {
+            rotate_vector_local_to_lab(cached_solve_plan_.node_rotations, u_rot_frame, out_u_mech);
+        } else {
+            out_u_mech = u_rot_frame;
+        }
+    } else {
+        // Determine whether every free component can be pinned via 3-2-1 Q_s rotation (d_null == 6)
+        // or whether any component requires M-orthogonal RBM augmentation / pivoted pinning (1 <= d_null < 6).
+        bool has_partial_rbm_comp = false;
+        int max_comp_dofs = 0;
         for (const auto &comp : mesh_space_->components) {
             const int nc = static_cast<int>(comp.vector_dof_indices.size());
-            if (nc == 0) {
-                continue;
-            }
+            max_comp_dofs = std::max(max_comp_dofs, nc);
             const int d_null = static_cast<int>(comp.rbm_basis_m_orthonormal.size());
-            const bool uses_321_pin = (d_null == 6 && comp.isostatic_pin.valid);
+            if (d_null > 0 && !(d_null == 6 && comp.isostatic_pin.valid)) {
+                has_partial_rbm_comp = true;
+            }
+        }
 
-            std::vector<double> f_loc(static_cast<size_t>(nc), 0.0);
-            std::vector<int> ess_loc_dofs;
-            std::vector<double> ess_loc_vals;
-            std::vector<uint8_t> ess_loc_mask(static_cast<size_t>(nc), 0u);
-            for (int li = 0; li < nc; ++li) {
-                const int gd = comp.vector_dof_indices[static_cast<size_t>(li)];
-                f_loc[static_cast<size_t>(li)] = (*f_solve_ptr)(gd);
-                if (solve_ess_mask[static_cast<size_t>(gd)] != 0u) {
-                    ess_loc_mask[static_cast<size_t>(li)] = 1u;
-                    ess_loc_dofs.push_back(li);
-                    ess_loc_vals.push_back(solve_ess_map[gd]);
+        // Build sparse rotated system incorporating ALL oblique rollers AND ALL d_null==6 3-2-1 Q_s pins!
+        NodalRotationConstraintPlan solve_plan = roller_plan;
+        std::unordered_map<int, double> solve_ess_map;
+        for (size_t k = 0; k < solve_plan.rotated_ess_dofs.size(); ++k) {
+            solve_ess_map[solve_plan.rotated_ess_dofs[k]] = solve_plan.rotated_ess_vals[k];
+        }
+        for (const auto &comp : mesh_space_->components) {
+            const int d_null = static_cast<int>(comp.rbm_basis_m_orthonormal.size());
+            if (d_null == 6 && comp.isostatic_pin.valid) {
+                const auto &pin = comp.isostatic_pin;
+                for (int p = 0; p < 3; ++p) {
+                    solve_plan.node_rotations[pin.node_ids[static_cast<size_t>(p)]] = pin.q_s;
+                }
+                const int p0 = 3 * pin.node_ids[0];
+                const int p1 = 3 * pin.node_ids[1];
+                const int p2 = 3 * pin.node_ids[2];
+                solve_ess_map[p0 + 0] = 0.0;
+                solve_ess_map[p0 + 1] = 0.0;
+                solve_ess_map[p0 + 2] = 0.0;
+                solve_ess_map[p1 + 1] = 0.0;
+                solve_ess_map[p1 + 2] = 0.0;
+                solve_ess_map[p2 + 2] = 0.0;
+            }
+        }
+
+        // For sparse direct HPC solvers (MKL PARDISO / MUMPS), handle 1 <= d_null < 6 partial RBM
+        // components (RollerSymmetry d=3, easy-axis K_rot d=4) via exact zero-fill-in pivoted
+        // d_null-DOF pinning in the rotated frame so the system remains strictly SPD (mtype = 2 / SYM = 1)!
+        if (is_direct_hpc && has_partial_rbm_comp) {
+            std::vector<uint8_t> cur_ess_mask(static_cast<size_t>(n_vdofs), 0u);
+            for (const auto &kv : solve_ess_map) {
+                if (kv.first >= 0 && kv.first < n_vdofs) {
+                    cur_ess_mask[static_cast<size_t>(kv.first)] = 1u;
                 }
             }
+            for (const auto &comp : mesh_space_->components) {
+                const int d_null = static_cast<int>(comp.rbm_basis_m_orthonormal.size());
+                if (d_null == 0 || (d_null == 6 && comp.isostatic_pin.valid)) {
+                    continue;
+                }
+                std::vector<std::vector<double>> rbm_rot(static_cast<size_t>(d_null));
+                for (int m = 0; m < d_null; ++m) {
+                    if (!solve_plan.node_rotations.empty()) {
+                        mfem::Vector rv(
+                            const_cast<double *>(comp.rbm_basis_m_orthonormal[static_cast<size_t>(m)].data()),
+                            n_vdofs);
+                        mfem::Vector rv_rot(n_vdofs);
+                        rotate_vector_lab_to_local(solve_plan.node_rotations, rv, rv_rot);
+                        rbm_rot[static_cast<size_t>(m)].assign(
+                            rv_rot.GetData(), rv_rot.GetData() + n_vdofs);
+                    } else {
+                        rbm_rot[static_cast<size_t>(m)] = comp.rbm_basis_m_orthonormal[static_cast<size_t>(m)];
+                    }
+                }
+                std::vector<int> pin_dofs;
+                if (!select_pivoted_rbm_pin_dofs(
+                        n_vdofs, comp.vector_dof_indices, rbm_rot, cur_ess_mask, pin_dofs, error)) {
+                    return false;
+                }
+                for (int pd : pin_dofs) {
+                    solve_ess_map[pd] = 0.0;
+                    cur_ess_mask[static_cast<size_t>(pd)] = 1u;
+                }
+            }
+            has_partial_rbm_comp = false;
+        }
 
-            std::vector<double> k_loc;
-            extract_component_dense_matrix(*k_solve_ptr, comp.vector_dof_indices, k_loc);
+        solve_plan.rotated_ess_dofs.clear();
+        solve_plan.rotated_ess_vals.clear();
+        {
+            std::vector<std::pair<int, double>> sorted_ess(solve_ess_map.begin(), solve_ess_map.end());
+            std::sort(sorted_ess.begin(), sorted_ess.end(),
+                [](const auto &a, const auto &b) { return a.first < b.first; });
+            for (const auto &kv : sorted_ess) {
+                solve_plan.rotated_ess_dofs.push_back(kv.first);
+                solve_plan.rotated_ess_vals.push_back(kv.second);
+            }
+        }
+
+        // Transform K_stat and f_total into rotated coordinates in O(nnz) (identity copy if no rotations).
+        mfem::SparseMatrix k_rot_frame;
+        const mfem::SparseMatrix *k_solve_ptr = k_stat;
+        mfem::Vector f_rot_frame;
+        const mfem::Vector *f_solve_ptr = &f_total;
+        if (!solve_plan.node_rotations.empty()) {
+            apply_nodal_rotations_to_sparse_matrix(*k_stat, solve_plan.node_rotations, k_rot_frame);
+            rotate_vector_lab_to_local(solve_plan.node_rotations, f_total, f_rot_frame);
+            k_solve_ptr = &k_rot_frame;
+            f_solve_ptr = &f_rot_frame;
+        }
+
+        // Fast & scalable global sparse SPD path: handles ALL clamped bodies, oblique rollers,
+        // floating d_null == 6 bodies (3-2-1 Q_s pin), AND partial-RBM direct HPC solves!
+        if (!has_partial_rbm_comp && is_direct_hpc) {
+            std::vector<uint8_t> solve_ess_mask(static_cast<size_t>(n_vdofs), 0u);
+            mfem::Vector b_elim(*f_solve_ptr);
+            mfem::Vector au_ess(n_vdofs);
+            au_ess = 0.0;
+            mfem::SparseMatrix a_elim(*k_solve_ptr);
+            a_elim.Finalize();
 
             double diag_scale = 0.0;
-            for (int i = 0; i < nc; ++i) {
-                diag_scale = std::max(diag_scale, std::abs(k_loc[static_cast<size_t>(i) * nc + i]));
+            for (int i = 0; i < n_vdofs; ++i) {
+                diag_scale = std::max(
+                    diag_scale,
+                    std::abs(static_cast<const mfem::SparseMatrix &>(a_elim)(i, i)));
             }
             if (!(diag_scale > 0.0)) {
                 diag_scale = 1.0;
             }
-            for (size_t e = 0; e < ess_loc_dofs.size(); ++e) {
-                const int d = ess_loc_dofs[e];
-                const double val = ess_loc_vals[e];
-                if (val != 0.0) {
-                    for (int r = 0; r < nc; ++r) {
-                        if (ess_loc_mask[static_cast<size_t>(r)] == 0u) {
-                            f_loc[static_cast<size_t>(r)] -= k_loc[static_cast<size_t>(r) * nc + d] * val;
+            mfem::Vector u_rot_frame(n_vdofs);
+            u_rot_frame = 0.0;
+            if (!solve_plan.rotated_ess_dofs.empty()) {
+                mfem::Vector u_ess(n_vdofs);
+                u_ess = 0.0;
+                for (size_t k = 0; k < solve_plan.rotated_ess_dofs.size(); ++k) {
+                    const int d = solve_plan.rotated_ess_dofs[k];
+                    if (d >= 0 && d < n_vdofs) {
+                        solve_ess_mask[static_cast<size_t>(d)] = 1u;
+                        u_ess(d) = solve_plan.rotated_ess_vals[k];
+                        u_rot_frame(d) = solve_plan.rotated_ess_vals[k];
+                    }
+                }
+                k_solve_ptr->Mult(u_ess, au_ess);
+                b_elim -= au_ess;
+
+                const int *I = a_elim.GetI();
+                const int *J = a_elim.GetJ();
+                double *D = a_elim.GetData();
+                for (int i = 0; i < n_vdofs; ++i) {
+                    for (int k = I[i]; k < I[i + 1]; ++k) {
+                        const int j = J[k];
+                        if (solve_ess_mask[static_cast<size_t>(i)] != 0u ||
+                            solve_ess_mask[static_cast<size_t>(j)] != 0u) {
+                            D[k] = (i == j) ? diag_scale : 0.0;
                         }
                     }
                 }
-            }
-            for (int i = 0; i < nc; ++i) {
-                for (int j = 0; j < nc; ++j) {
-                    if (ess_loc_mask[static_cast<size_t>(i)] != 0u ||
-                        ess_loc_mask[static_cast<size_t>(j)] != 0u) {
-                        k_loc[static_cast<size_t>(i) * nc + j] = (i == j) ? diag_scale : 0.0;
+                for (size_t k = 0; k < solve_plan.rotated_ess_dofs.size(); ++k) {
+                    const int d = solve_plan.rotated_ess_dofs[k];
+                    if (d >= 0 && d < n_vdofs) {
+                        b_elim(d) = diag_scale * solve_plan.rotated_ess_vals[k];
                     }
                 }
             }
-            for (size_t e = 0; e < ess_loc_dofs.size(); ++e) {
-                f_loc[static_cast<size_t>(ess_loc_dofs[e])] = diag_scale * ess_loc_vals[e];
+
+            double free_b_norm2 = 0.0;
+            for (int i = 0; i < n_vdofs; ++i) {
+                if (solve_ess_mask[static_cast<size_t>(i)] == 0u) {
+                    free_b_norm2 += b_elim(i) * b_elim(i);
+                }
             }
 
-            if (d_null > 0 && !uses_321_pin) {
-                mfem::Vector mr(n_vdofs);
-                mfem::Vector mr_rot(n_vdofs);
-                std::vector<std::vector<double>> mr_loc(
-                    static_cast<size_t>(d_null), std::vector<double>(static_cast<size_t>(nc), 0.0));
-                double max_mr2 = 0.0;
+            if (free_b_norm2 > 0.0) {
+                if (policy_.resolved_kind == FemMechanicalCpuSolverKind::MklPardisoDirect) {
+                    if (!mkl_solver_) {
+                        mkl_solver_ = std::make_unique<CpuMklPardisoSolver>();
+                    }
+                    if (!mkl_solver_->factorize_sparse_matrix(
+                            a_elim,
+                            2,
+                            policy_.mkl_ooc_mode,
+                            nullptr,
+                            1.0,
+                            error,
+                            policy_.mkl_ram_budget_mb)) {
+                        mkl_factor_valid_ = false;
+                        return false;
+                    }
+                    if (!mkl_solver_->solve_csr(b_elim.GetData(), u_rot_frame.GetData(), error)) {
+                        return false;
+                    }
+                    out_diag.linear_iterations = 1;
+                    resolved_solver_label_ = mkl_solver_->resolved_linear_solver_label();
+                    if (k_rot_opt == nullptr) {
+                        mkl_factor_valid_ = true;
+                        cached_solve_plan_ = solve_plan;
+                        cached_au_ess_ = au_ess;
+                        cached_diag_scale_ = diag_scale;
+                    } else {
+                        mkl_factor_valid_ = false;
+                    }
+                } else {
+#if defined(MFEM_USE_MPI) && defined(FULLMAG_FEM_HAS_MUMPS) && FULLMAG_FEM_HAS_MUMPS
+                    if (!mumps_solver_) {
+                        mumps_solver_ = std::make_unique<MpiMumpsElasticSolver>();
+                    }
+                    MPI_Comm comm = select_mumps_comm_for_size(n_vdofs);
+                    MumpsElasticConfig mcfg{};
+                    mcfg.symmetry = MumpsSymmetryKind::Spd;
+                    mcfg.use_blr = policy_.mumps_use_blr;
+                    mcfg.blr_tol = policy_.mumps_blr_tol;
+                    mcfg.rel_tol = std::max(policy_.rtol * 10.0, 1e-10);
+                    if (!mumps_solver_->factorize_sparse_matrix(comm, a_elim, mcfg, error)) {
+                        mumps_factor_valid_ = false;
+                        return false;
+                    }
+                    MumpsSolveDiagnostics mdiag{};
+                    if (!mumps_solver_->solve_replicated_vector(
+                            a_elim, b_elim, u_rot_frame, mdiag, error)) {
+                        return false;
+                    }
+                    out_diag.linear_iterations = std::max(1, mdiag.refinement_steps + 1);
+                    resolved_solver_label_ = mumps_solver_->resolved_linear_solver_label();
+                    if (k_rot_opt == nullptr) {
+                        mumps_factor_valid_ = true;
+                        cached_a_elim_ = std::make_unique<mfem::SparseMatrix>(a_elim);
+                        cached_solve_plan_ = solve_plan;
+                        cached_au_ess_ = au_ess;
+                        cached_diag_scale_ = diag_scale;
+                    } else {
+                        mumps_factor_valid_ = false;
+                    }
+#else
+                    error = "MpiMumpsDirect requested without MUMPS/MPI support";
+                    return false;
+#endif
+                }
+            }
+            if (!solve_plan.node_rotations.empty()) {
+                rotate_vector_local_to_lab(solve_plan.node_rotations, u_rot_frame, out_u_mech);
+            } else {
+                out_u_mech = u_rot_frame;
+            }
+        } else if (!has_partial_rbm_comp) {
+            mfem::Vector u_rot_frame(n_vdofs);
+            double solve_res = 0.0;
+            if (!solve_cpu_spd_linear_system(
+                    *k_solve_ptr,
+                    *f_solve_ptr,
+                    solve_plan.rotated_ess_dofs,
+                    solve_plan.rotated_ess_vals,
+                    policy_,
+                    &ops_->u_fespace(),
+                    u_rot_frame,
+                    solve_res,
+                    out_diag.linear_iterations,
+                    error)) {
+                return false;
+            }
+            resolved_solver_label_ = policy_.label;
+            if (!solve_plan.node_rotations.empty()) {
+                rotate_vector_local_to_lab(solve_plan.node_rotations, u_rot_frame, out_u_mech);
+            } else {
+                out_u_mech = u_rot_frame;
+            }
+        } else if (policy_.resolved_kind == FemMechanicalCpuSolverKind::SparseDirectCpuFallback &&
+                   max_comp_dofs <= 2400) {
+            // Bounded small-problem dense direct per-component path (strictly nc <= 2400).
+            const mfem::SparseMatrix &m_mat = ops_->mass_matrix();
+            int total_iters = 0;
+            std::vector<uint8_t> solve_ess_mask(static_cast<size_t>(n_vdofs), 0u);
+            for (int d : solve_plan.rotated_ess_dofs) {
+                if (d >= 0 && d < n_vdofs) {
+                    solve_ess_mask[static_cast<size_t>(d)] = 1u;
+                }
+            }
+            mfem::Vector u_rot_frame(n_vdofs);
+            u_rot_frame = 0.0;
+
+            for (const auto &comp : mesh_space_->components) {
+                const int nc = static_cast<int>(comp.vector_dof_indices.size());
+                if (nc == 0) {
+                    continue;
+                }
+                const int d_null = static_cast<int>(comp.rbm_basis_m_orthonormal.size());
+                const bool uses_321_pin = (d_null == 6 && comp.isostatic_pin.valid);
+
+                std::vector<double> f_loc(static_cast<size_t>(nc), 0.0);
+                std::vector<int> ess_loc_dofs;
+                std::vector<double> ess_loc_vals;
+                std::vector<uint8_t> ess_loc_mask(static_cast<size_t>(nc), 0u);
+                for (int li = 0; li < nc; ++li) {
+                    const int gd = comp.vector_dof_indices[static_cast<size_t>(li)];
+                    f_loc[static_cast<size_t>(li)] = (*f_solve_ptr)(gd);
+                    if (solve_ess_mask[static_cast<size_t>(gd)] != 0u) {
+                        ess_loc_mask[static_cast<size_t>(li)] = 1u;
+                        ess_loc_dofs.push_back(li);
+                        ess_loc_vals.push_back(solve_ess_map[gd]);
+                    }
+                }
+
+                std::vector<double> k_loc;
+                extract_component_dense_matrix(*k_solve_ptr, comp.vector_dof_indices, k_loc);
+
+                double diag_scale = 0.0;
+                for (int i = 0; i < nc; ++i) {
+                    diag_scale = std::max(diag_scale, std::abs(k_loc[static_cast<size_t>(i) * nc + i]));
+                }
+                if (!(diag_scale > 0.0)) {
+                    diag_scale = 1.0;
+                }
+                for (size_t e = 0; e < ess_loc_dofs.size(); ++e) {
+                    const int d = ess_loc_dofs[e];
+                    const double val = ess_loc_vals[e];
+                    if (val != 0.0) {
+                        for (int r = 0; r < nc; ++r) {
+                            if (ess_loc_mask[static_cast<size_t>(r)] == 0u) {
+                                f_loc[static_cast<size_t>(r)] -= k_loc[static_cast<size_t>(r) * nc + d] * val;
+                            }
+                        }
+                    }
+                }
+                for (int i = 0; i < nc; ++i) {
+                    for (int j = 0; j < nc; ++j) {
+                        if (ess_loc_mask[static_cast<size_t>(i)] != 0u ||
+                            ess_loc_mask[static_cast<size_t>(j)] != 0u) {
+                            k_loc[static_cast<size_t>(i) * nc + j] = (i == j) ? diag_scale : 0.0;
+                        }
+                    }
+                }
+                for (size_t e = 0; e < ess_loc_dofs.size(); ++e) {
+                    f_loc[static_cast<size_t>(ess_loc_dofs[e])] = diag_scale * ess_loc_vals[e];
+                }
+
+                if (d_null > 0 && !uses_321_pin) {
+                    mfem::Vector mr(n_vdofs);
+                    mfem::Vector mr_rot(n_vdofs);
+                    std::vector<std::vector<double>> mr_loc(
+                        static_cast<size_t>(d_null), std::vector<double>(static_cast<size_t>(nc), 0.0));
+                    double max_mr2 = 0.0;
+                    for (int m = 0; m < d_null; ++m) {
+                        mfem::Vector rv(
+                            const_cast<double *>(comp.rbm_basis_m_orthonormal[static_cast<size_t>(m)].data()),
+                            n_vdofs);
+                        m_mat.Mult(rv, mr);
+                        if (!solve_plan.node_rotations.empty()) {
+                            rotate_vector_lab_to_local(solve_plan.node_rotations, mr, mr_rot);
+                        } else {
+                            mr_rot = mr;
+                        }
+                        double n2 = 0.0;
+                        for (int li = 0; li < nc; ++li) {
+                            const int gd = comp.vector_dof_indices[static_cast<size_t>(li)];
+                            const double val = (ess_loc_mask[static_cast<size_t>(li)] == 0u) ? mr_rot(gd) : 0.0;
+                            mr_loc[static_cast<size_t>(m)][static_cast<size_t>(li)] = val;
+                            n2 += val * val;
+                        }
+                        max_mr2 = std::max(max_mr2, n2);
+                    }
+                    const double sigma = (max_mr2 > 0.0) ? (diag_scale / max_mr2) : diag_scale;
+                    for (int m = 0; m < d_null; ++m) {
+                        const auto &v = mr_loc[static_cast<size_t>(m)];
+                        for (int i = 0; i < nc; ++i) {
+                            if (v[static_cast<size_t>(i)] == 0.0) {
+                                continue;
+                            }
+                            const double si = sigma * v[static_cast<size_t>(i)];
+                            for (int j = 0; j < nc; ++j) {
+                                k_loc[static_cast<size_t>(i) * nc + j] += si * v[static_cast<size_t>(j)];
+                            }
+                        }
+                    }
+                }
+
+                std::vector<double> u_loc;
+                if (!solve_dense_symmetric_system(nc, std::move(k_loc), f_loc, true, u_loc, error)) {
+                    return false;
+                }
+                for (int li = 0; li < nc; ++li) {
+                    u_rot_frame(comp.vector_dof_indices[static_cast<size_t>(li)]) = u_loc[static_cast<size_t>(li)];
+                }
+                total_iters += 1;
+            }
+            out_diag.linear_iterations = total_iters;
+            resolved_solver_label_ = policy_.label;
+            if (!solve_plan.node_rotations.empty()) {
+                rotate_vector_local_to_lab(solve_plan.node_rotations, u_rot_frame, out_u_mech);
+            } else {
+                out_u_mech = u_rot_frame;
+            }
+        } else {
+            // Scalable sparse matrix-free RBM-augmented HypreBoomerAMG PCG path (handles arbitrary
+            // large 1 <= d_null < 6 RollerSymmetry / easy-axis K_rot / multi-body systems in O(nnz)!).
+#ifndef MFEM_USE_MPI
+            error = "Sparse RBM-augmented mechanical solver requires MFEM built with MPI/Hypre";
+            return false;
+#else
+            std::vector<uint8_t> solve_ess_mask(static_cast<size_t>(n_vdofs), 0u);
+            mfem::Vector b_elim(*f_solve_ptr);
+            mfem::SparseMatrix a_elim(*k_solve_ptr);
+            a_elim.Finalize();
+
+            double diag_scale = 0.0;
+            for (int i = 0; i < n_vdofs; ++i) {
+                diag_scale = std::max(
+                    diag_scale,
+                    std::abs(static_cast<const mfem::SparseMatrix &>(a_elim)(i, i)));
+            }
+            if (!(diag_scale > 0.0)) {
+                diag_scale = 1.0;
+            }
+
+            if (!solve_plan.rotated_ess_dofs.empty()) {
+                mfem::Vector u_ess(n_vdofs);
+                u_ess = 0.0;
+                for (size_t k = 0; k < solve_plan.rotated_ess_dofs.size(); ++k) {
+                    const int d = solve_plan.rotated_ess_dofs[k];
+                    if (d >= 0 && d < n_vdofs) {
+                        solve_ess_mask[static_cast<size_t>(d)] = 1u;
+                        u_ess(d) = solve_plan.rotated_ess_vals[k];
+                    }
+                }
+                mfem::Vector au_ess(n_vdofs);
+                k_solve_ptr->Mult(u_ess, au_ess);
+                b_elim -= au_ess;
+
+                const int *I = a_elim.GetI();
+                const int *J = a_elim.GetJ();
+                double *D = a_elim.GetData();
+                for (int i = 0; i < n_vdofs; ++i) {
+                    for (int k = I[i]; k < I[i + 1]; ++k) {
+                        const int j = J[k];
+                        if (solve_ess_mask[static_cast<size_t>(i)] != 0u ||
+                            solve_ess_mask[static_cast<size_t>(j)] != 0u) {
+                            D[k] = (i == j) ? diag_scale : 0.0;
+                        }
+                    }
+                }
+                for (size_t k = 0; k < solve_plan.rotated_ess_dofs.size(); ++k) {
+                    const int d = solve_plan.rotated_ess_dofs[k];
+                    if (d >= 0 && d < n_vdofs) {
+                        b_elim(d) = diag_scale * solve_plan.rotated_ess_vals[k];
+                    }
+                }
+            }
+
+            // Build rank-d_null sparse augmentation vectors v_m = P_free(Q^T * M * r_m).
+            const mfem::SparseMatrix &m_mat = ops_->mass_matrix();
+            std::vector<mfem::Vector> aug_vecs;
+            std::vector<double> aug_sigmas;
+            std::vector<uint8_t> reg_dof_mask(static_cast<size_t>(n_vdofs), 0u);
+            mfem::Vector mr(n_vdofs), mr_rot(n_vdofs);
+            for (const auto &comp : mesh_space_->components) {
+                const int d_null = static_cast<int>(comp.rbm_basis_m_orthonormal.size());
+                if (d_null == 0 || (d_null == 6 && comp.isostatic_pin.valid)) {
+                    continue;
+                }
+                for (int gd : comp.vector_dof_indices) {
+                    if (solve_ess_mask[static_cast<size_t>(gd)] == 0u) {
+                        reg_dof_mask[static_cast<size_t>(gd)] = 1u;
+                    }
+                }
                 for (int m = 0; m < d_null; ++m) {
                     mfem::Vector rv(
                         const_cast<double *>(comp.rbm_basis_m_orthonormal[static_cast<size_t>(m)].data()),
@@ -1358,165 +1795,46 @@ bool QuasistaticMechanicsSolver::solve_for_load(
                     } else {
                         mr_rot = mr;
                     }
+                    mfem::Vector v(n_vdofs);
+                    v = 0.0;
                     double n2 = 0.0;
-                    for (int li = 0; li < nc; ++li) {
-                        const int gd = comp.vector_dof_indices[static_cast<size_t>(li)];
-                        const double val = (ess_loc_mask[static_cast<size_t>(li)] == 0u) ? mr_rot(gd) : 0.0;
-                        mr_loc[static_cast<size_t>(m)][static_cast<size_t>(li)] = val;
-                        n2 += val * val;
+                    for (int gd : comp.vector_dof_indices) {
+                        if (solve_ess_mask[static_cast<size_t>(gd)] == 0u) {
+                            v(gd) = mr_rot(gd);
+                            n2 += mr_rot(gd) * mr_rot(gd);
+                        }
                     }
-                    max_mr2 = std::max(max_mr2, n2);
-                }
-                const double sigma = (max_mr2 > 0.0) ? (diag_scale / max_mr2) : diag_scale;
-                for (int m = 0; m < d_null; ++m) {
-                    const auto &v = mr_loc[static_cast<size_t>(m)];
-                    for (int i = 0; i < nc; ++i) {
-                        if (v[static_cast<size_t>(i)] == 0.0) {
-                            continue;
-                        }
-                        const double si = sigma * v[static_cast<size_t>(i)];
-                        for (int j = 0; j < nc; ++j) {
-                            k_loc[static_cast<size_t>(i) * nc + j] += si * v[static_cast<size_t>(j)];
-                        }
+                    if (n2 > 0.0) {
+                        aug_vecs.push_back(std::move(v));
+                        aug_sigmas.push_back(diag_scale / n2);
                     }
                 }
             }
 
-            std::vector<double> u_loc;
-            if (!solve_dense_symmetric_system(nc, std::move(k_loc), f_loc, true, u_loc, error)) {
+            mfem::Vector u_rot_frame(n_vdofs);
+            if (!solve_sparse_rbm_augmented_pcg_amg(
+                    a_elim,
+                    b_elim,
+                    m_lump,
+                    reg_dof_mask,
+                    diag_scale,
+                    aug_vecs,
+                    aug_sigmas,
+                    policy_,
+                    &ops_->u_fespace(),
+                    u_rot_frame,
+                    out_diag.linear_iterations,
+                    error)) {
                 return false;
             }
-            for (int li = 0; li < nc; ++li) {
-                u_rot_frame(comp.vector_dof_indices[static_cast<size_t>(li)]) = u_loc[static_cast<size_t>(li)];
+            resolved_solver_label_ = policy_.label;
+            if (!solve_plan.node_rotations.empty()) {
+                rotate_vector_local_to_lab(solve_plan.node_rotations, u_rot_frame, out_u_mech);
+            } else {
+                out_u_mech = u_rot_frame;
             }
-            total_iters += 1;
-        }
-        out_diag.linear_iterations = total_iters;
-        if (!solve_plan.node_rotations.empty()) {
-            rotate_vector_local_to_lab(solve_plan.node_rotations, u_rot_frame, out_u_mech);
-        } else {
-            out_u_mech = u_rot_frame;
-        }
-    } else {
-        // Scalable sparse matrix-free RBM-augmented HypreBoomerAMG PCG path (handles arbitrary
-        // large 1 <= d_null < 6 RollerSymmetry / easy-axis K_rot / multi-body systems in O(nnz)!).
-#ifndef MFEM_USE_MPI
-        error = "Sparse RBM-augmented mechanical solver requires MFEM built with MPI/Hypre";
-        return false;
-#else
-        std::vector<uint8_t> solve_ess_mask(static_cast<size_t>(n_vdofs), 0u);
-        mfem::Vector b_elim(*f_solve_ptr);
-        mfem::SparseMatrix a_elim(*k_solve_ptr);
-        a_elim.Finalize();
-
-        double diag_scale = 0.0;
-        for (int i = 0; i < n_vdofs; ++i) {
-            diag_scale = std::max(
-                diag_scale,
-                std::abs(static_cast<const mfem::SparseMatrix &>(a_elim)(i, i)));
-        }
-        if (!(diag_scale > 0.0)) {
-            diag_scale = 1.0;
-        }
-
-        if (!solve_plan.rotated_ess_dofs.empty()) {
-            mfem::Vector u_ess(n_vdofs);
-            u_ess = 0.0;
-            for (size_t k = 0; k < solve_plan.rotated_ess_dofs.size(); ++k) {
-                const int d = solve_plan.rotated_ess_dofs[k];
-                if (d >= 0 && d < n_vdofs) {
-                    solve_ess_mask[static_cast<size_t>(d)] = 1u;
-                    u_ess(d) = solve_plan.rotated_ess_vals[k];
-                }
-            }
-            mfem::Vector au_ess(n_vdofs);
-            k_solve_ptr->Mult(u_ess, au_ess);
-            b_elim -= au_ess;
-
-            const int *I = a_elim.GetI();
-            const int *J = a_elim.GetJ();
-            double *D = a_elim.GetData();
-            for (int i = 0; i < n_vdofs; ++i) {
-                for (int k = I[i]; k < I[i + 1]; ++k) {
-                    const int j = J[k];
-                    if (solve_ess_mask[static_cast<size_t>(i)] != 0u ||
-                        solve_ess_mask[static_cast<size_t>(j)] != 0u) {
-                        D[k] = (i == j) ? diag_scale : 0.0;
-                    }
-                }
-            }
-            for (size_t k = 0; k < solve_plan.rotated_ess_dofs.size(); ++k) {
-                const int d = solve_plan.rotated_ess_dofs[k];
-                if (d >= 0 && d < n_vdofs) {
-                    b_elim(d) = diag_scale * solve_plan.rotated_ess_vals[k];
-                }
-            }
-        }
-
-        // Build rank-d_null sparse augmentation vectors v_m = P_free(Q^T * M * r_m).
-        const mfem::SparseMatrix &m_mat = ops_->mass_matrix();
-        std::vector<mfem::Vector> aug_vecs;
-        std::vector<double> aug_sigmas;
-        std::vector<uint8_t> reg_dof_mask(static_cast<size_t>(n_vdofs), 0u);
-        mfem::Vector mr(n_vdofs), mr_rot(n_vdofs);
-        for (const auto &comp : mesh_space_->components) {
-            const int d_null = static_cast<int>(comp.rbm_basis_m_orthonormal.size());
-            if (d_null == 0 || (d_null == 6 && comp.isostatic_pin.valid)) {
-                continue;
-            }
-            for (int gd : comp.vector_dof_indices) {
-                if (solve_ess_mask[static_cast<size_t>(gd)] == 0u) {
-                    reg_dof_mask[static_cast<size_t>(gd)] = 1u;
-                }
-            }
-            for (int m = 0; m < d_null; ++m) {
-                mfem::Vector rv(
-                    const_cast<double *>(comp.rbm_basis_m_orthonormal[static_cast<size_t>(m)].data()),
-                    n_vdofs);
-                m_mat.Mult(rv, mr);
-                if (!solve_plan.node_rotations.empty()) {
-                    rotate_vector_lab_to_local(solve_plan.node_rotations, mr, mr_rot);
-                } else {
-                    mr_rot = mr;
-                }
-                mfem::Vector v(n_vdofs);
-                v = 0.0;
-                double n2 = 0.0;
-                for (int gd : comp.vector_dof_indices) {
-                    if (solve_ess_mask[static_cast<size_t>(gd)] == 0u) {
-                        v(gd) = mr_rot(gd);
-                        n2 += mr_rot(gd) * mr_rot(gd);
-                    }
-                }
-                if (n2 > 0.0) {
-                    aug_vecs.push_back(std::move(v));
-                    aug_sigmas.push_back(diag_scale / n2);
-                }
-            }
-        }
-
-        mfem::Vector u_rot_frame(n_vdofs);
-        if (!solve_sparse_rbm_augmented_pcg_amg(
-                a_elim,
-                b_elim,
-                m_lump,
-                reg_dof_mask,
-                diag_scale,
-                aug_vecs,
-                aug_sigmas,
-                policy_,
-                &ops_->u_fespace(),
-                u_rot_frame,
-                out_diag.linear_iterations,
-                error)) {
-            return false;
-        }
-        if (!solve_plan.node_rotations.empty()) {
-            rotate_vector_local_to_lab(solve_plan.node_rotations, u_rot_frame, out_u_mech);
-        } else {
-            out_u_mech = u_rot_frame;
-        }
 #endif
+        }
     }
 
     // 3. Exact 2-pass M_s-orthogonal post-projection on every free component.
@@ -1599,6 +1917,7 @@ bool QuasistaticMechanicsSolver::solve_for_load(
             std::to_string(max_rel_res);
         return false;
     }
+    out_diag.resolved_linear_solver = resolved_solver_label_;
     out_diag.converged = true;
     return true;
 }

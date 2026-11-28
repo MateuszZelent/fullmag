@@ -4828,6 +4828,19 @@ FULLMAG_FEM_API int fullmag_fem_gpu_mechanics_probe_v1(
     uint64_t out_json_capacity
 );
 
+/* ── Append-only Task 12 FEM CPU HPC Probe & Resolved Linear Solver Query ABI ── */
+FULLMAG_FEM_API int fullmag_fem_backend_get_mechanics_resolved_solver_v1(
+    fullmag_fem_backend *handle,
+    char *out_buf,
+    uint64_t out_capacity
+);
+
+FULLMAG_FEM_API int fullmag_fem_cpu_hpc_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_json_capacity
+);
+
 #ifdef __cplusplus
 }
 #endif

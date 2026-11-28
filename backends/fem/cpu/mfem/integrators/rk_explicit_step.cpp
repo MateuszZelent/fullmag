@@ -891,9 +891,15 @@ bool context_step_explicit_rk_mfem(
             rt.e_el_j = mech_diag.e_el_j;
             rt.e_kin_el_j = mech_diag.e_kin_el_j;
             rt.elastic_residual_norm = mech_diag.linear_rel_residual;
-            rt.max_pcg_iters = std::max(
-                rt.max_pcg_iters, static_cast<uint32_t>(std::max(0, mech_diag.linear_iterations)));
+            rt.max_pcg_iters = std::max({
+                rt.max_pcg_iters,
+                static_cast<uint32_t>(std::max(0, mech_diag.linear_iterations)),
+                rt.dynamic_stepper.max_pcg_iters(),
+            });
             rt.dt_refactor_count = rt.dynamic_stepper.dt_refactor_count();
+            if (!mech_diag.resolved_linear_solver.empty()) {
+                rt.resolved_linear_solver = mech_diag.resolved_linear_solver;
+            }
             final_stage_cache_valid = false;
         }
         if (final_stage_cache_valid) {
