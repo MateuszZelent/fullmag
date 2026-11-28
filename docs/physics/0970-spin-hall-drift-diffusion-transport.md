@@ -1877,16 +1877,18 @@ than a measured peak; provenance must identify estimate kind and the later
 measured high-water value separately. Warm-cache requirements are computed
 from the resolved resident hierarchy and must not be labelled as cold bounds.
 An insufficient budget fails closed before the
-first allocation and never enables CPU fallback. A compatible Krylov workspace can remain resident between bound transport
-stages and accepted steps. The owning context, grid, cell sizes and operator
-revision fix its geometry and capacity. A change in the assembled `m_stage`
+first allocation and never enables CPU fallback. A compatible Krylov workspace
+can remain resident between bound transport stages and accepted steps. The
+owning context, grid, cell sizes and operator revision fix its geometry and
+capacity. A change in the assembled `m_stage`
 digest refreshes the AMG diagonals for that geometry. An already-converged
 seed can leave the compatible workspace resident without allocating or using
 it. The budget counts resident storage, hierarchy and workspace once and
 reserves free memory for a compact endpoint when needed. Any overlap between
-a newly allocated workspace and the compact endpoint is also checked before
-it is kept. Full-field materialization evicts the workspace and refreshes the
-free-memory reading. Budget pressure, incompatible geometry, rollback and
+a newly allocated workspace and the compact endpoint is checked with a fresh
+free-memory reading while the workspace is resident. Full-field materialization
+evicts the workspace and refreshes the free-memory reading. Budget pressure,
+incompatible geometry, rollback and
 transport context destruction also release the scratch. The workspace is
 absent from checkpoints.
 

@@ -2114,10 +2114,7 @@ uint32_t materialize_full_fields_impl(
     return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
 }
 
-bool evict_workspace(sparse::Workspace &workspace, memory::Input &budget) noexcept {
-    if (workspace.basis == nullptr)
-        return true;
-    sparse::release(&workspace);
+bool refresh_device_memory(memory::Input &budget) noexcept {
     size_t free_bytes = 0;
     size_t total_bytes = 0;
     if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes > total_bytes)
@@ -2126,6 +2123,13 @@ bool evict_workspace(sparse::Workspace &workspace, memory::Input &budget) noexce
     budget.total_device_bytes = total_bytes;
     budget.static_baseline_bytes = total_bytes - free_bytes;
     return true;
+}
+
+bool evict_workspace(sparse::Workspace &workspace, memory::Input &budget) noexcept {
+    if (workspace.basis == nullptr)
+        return true;
+    sparse::release(&workspace);
+    return refresh_device_memory(budget);
 }
 
 } // namespace
@@ -2492,7 +2496,6 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
             const memory::Plan exact_warm_plan = memory::plan(warm_input);
             if (exact_warm_plan.preflight != memory::Preflight::ready)
                 return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
-            memory_input = warm_input;
             output->memory_plan = exact_warm_plan;
         }
         if(was_cached) ++state.hierarchy_cache_hit_count; else ++state.hierarchy_build_count;
@@ -2574,15 +2577,20 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
     bool keep_workspace = input.output_mode != SolveOutputMode::FullFields &&
         state.workspace.owned_bytes != 0 &&
         checked_add(materialization_peak_bytes, state.workspace.owned_bytes,
-                    &overlapping_peak) &&
-        overlapping_peak <= resolved_device_budget_bytes;
+                    &overlapping_peak);
     if (keep_workspace && !reuse_workspace && candidate.owned_bytes != 0) {
-        // A workspace allocated in this call was admitted for the solve phase.
-        // Check its overlap with the compact endpoint before keeping it live.
+        // The first overlap check occurs with the new workspace already live.
+        // Account for all residents under the context limit, and charge only
+        // the upcoming endpoint against the card's current free memory.
         memory::Input overlap = memory_input;
-        const uint64_t overlap_bytes = overlapping_peak - input.resident_external_bytes;
-        overlap.phase_peak_bytes = std::max(overlap.phase_peak_bytes, overlap_bytes);
-        overlap.required_new_bytes = std::max(overlap.required_new_bytes, overlap_bytes);
+        overlap.tracked_resident_bytes =
+            overlapping_peak - candidate.owned_bytes - input.old_accepted_bytes;
+        overlap.required_new_bytes = candidate.owned_bytes;
+        overlap.phase_peak_bytes = candidate.owned_bytes;
+        overlap.workspace_bytes = state.workspace.owned_bytes;
+        overlap.first_required_is_conservative_upper_bound = false;
+        if (!refresh_device_memory(overlap))
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
         const memory::Plan plan = memory::plan(overlap);
         keep_workspace = plan.preflight == memory::Preflight::ready;
         if (keep_workspace)
