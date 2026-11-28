@@ -974,6 +974,7 @@ fn output_kind(file_name: &str) -> Option<&'static str> {
         "sequence_manifest.json" => Some("sequence_manifest"),
         "output-storage.json" => Some("storage_receipt"),
         _ if lower.ends_with(".autosave.json") => Some("autosave_manifest"),
+        _ if lower.ends_with(".zarr.zip") => Some("zarr_store"),
         _ if lower.ends_with(".h5") || lower.ends_with(".hdf5") => Some("hdf5"),
         _ => None,
     }
@@ -1629,6 +1630,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("artifacts/main.zarr")).unwrap();
+        std::fs::create_dir_all(root.join("artifacts/states")).unwrap();
+        std::fs::write(root.join("artifacts/states/pre-pulse.zarr.zip"), []).unwrap();
         std::fs::create_dir_all(root.join("stages/stage_00_relax")).unwrap();
         std::fs::write(root.join("artifacts/metadata.json"), "{}").unwrap();
         std::fs::write(root.join(RUN_ARTIFACT_ATTESTATION_FILE), "{}").unwrap();
@@ -1649,6 +1652,7 @@ mod tests {
                 ("artifacts/main.zarr", "zarr_store"),
                 ("artifacts/metadata.json", "metadata"),
                 ("artifacts/scalars.csv", "table"),
+                ("artifacts/states/pre-pulse.zarr.zip", "zarr_store"),
                 ("stages/stage_00_relax/m_final.json", "field"),
             ]
         );

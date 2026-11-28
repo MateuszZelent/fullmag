@@ -1,7 +1,7 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ChildStdin, Stdio};
 
 use anyhow::{anyhow, bail, Context, Result};
 use fullmag_application::script_source_capture::{
@@ -18,6 +18,7 @@ use crate::types::{
 };
 
 const MAX_PREPARATION_PROGRESS_LABEL_CHARS: usize = 120;
+const MAGNETIZATION_STATE_PIPE_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PythonMeshPreparationUpdate {
@@ -1082,6 +1083,24 @@ pub(crate) fn run_python_helper(args: &[String]) -> Result<std::process::Output>
     run_python_helper_with_progress(args, None)
 }
 
+fn run_python_helper_with_stdin_writer(
+    args: &[String],
+    writer: &mut dyn FnMut(&mut ChildStdin) -> Result<()>,
+) -> Result<std::process::Output> {
+    let root = repo_root();
+    let interpreter = fullmag_runtime_control::python_runtime::resolve_interpreter(&root)
+        .map_err(|error| anyhow!("{error}"))?;
+    run_python_helper_with_interpreter_and_bound(
+        &root,
+        &interpreter,
+        args,
+        None,
+        None,
+        None,
+        Some(writer),
+    )
+}
+
 pub(crate) fn run_python_helper_with_progress(
     args: &[String],
     progress_callback: Option<PythonProgressCallback>,
@@ -1112,7 +1131,15 @@ pub(crate) fn run_python_helper_with_interpreter(
     } else {
         (args, None)
     };
-    run_python_helper_with_interpreter_and_bound(root, interpreter, args, progress_callback, None, input)
+    run_python_helper_with_interpreter_and_bound(
+        root,
+        interpreter,
+        args,
+        progress_callback,
+        None,
+        input,
+        None,
+    )
 }
 
 pub(crate) fn material_catalog_snapshot() -> Option<Vec<u8>> {
@@ -1133,7 +1160,15 @@ pub(crate) fn run_python_capture_helper(
     let root = repo_root();
     let interpreter = fullmag_runtime_control::python_runtime::resolve_interpreter(&root)
         .map_err(|error| anyhow!("{error}"))?;
-    run_python_helper_with_interpreter_and_bound(&root, &interpreter, args, None, Some(max_bytes), input)
+    run_python_helper_with_interpreter_and_bound(
+        &root,
+        &interpreter,
+        args,
+        None,
+        Some(max_bytes),
+        input,
+        None,
+    )
 }
 
 fn run_python_helper_with_interpreter_and_bound(
@@ -1143,6 +1178,7 @@ fn run_python_helper_with_interpreter_and_bound(
     progress_callback: Option<PythonProgressCallback>,
     capture_bound: Option<usize>,
     input: Option<File>,
+    mut stdin_writer: Option<&mut dyn FnMut(&mut ChildStdin) -> Result<()>>,
 ) -> Result<std::process::Output> {
     let uses_bundle = interpreter.isolated;
 
@@ -1166,8 +1202,13 @@ fn run_python_helper_with_interpreter_and_bound(
             command.env("PYTHONDONTWRITEBYTECODE", "1");
         }
         command.args(args);
+        if input.is_some() && stdin_writer.is_some() {
+            bail!("python helper stdin cannot have both a file and writer");
+        }
         if let Some(input) = input {
             command.stdin(Stdio::from(input));
+        } else if stdin_writer.is_some() {
+            command.stdin(Stdio::piped());
         } else if capture_bound.is_some() {
             command.stdin(Stdio::null());
         }
@@ -1265,6 +1306,17 @@ fn run_python_helper_with_interpreter_and_bound(
             }
             Ok(collected)
         });
+        let stdin_write_result = if let Some(writer) = stdin_writer.as_mut() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let result = writer(&mut stdin);
+                drop(stdin);
+                Some(result)
+            } else {
+                Some(Err(anyhow!("python helper stdin pipe was not available")))
+            }
+        } else {
+            None
+        };
         let status = child.wait()?;
         let stdout = stdout_thread
             .join()
@@ -1272,11 +1324,17 @@ fn run_python_helper_with_interpreter_and_bound(
         let stderr = stderr_thread
             .join()
             .map_err(|_| anyhow!("python helper stderr reader panicked"))??;
-        Ok(std::process::Output {
+        let output = std::process::Output {
             status,
             stdout,
             stderr,
-        })
+        };
+        if let Some(Err(error)) = stdin_write_result {
+            if output.status.success() {
+                return Err(error).context("failed to stream input to python helper");
+            }
+        }
+        Ok(output)
     }
 }
 
@@ -1838,50 +1896,62 @@ fn json_vector_from_slice(values: &[Value]) -> Result<[f64; 3]> {
     ])
 }
 
-pub(crate) fn convert_magnetization_state(
-    input_path: &Path,
+pub(crate) fn write_magnetization_state_from_f64le(
     output_path: &Path,
-    input_format: Option<&str>,
-    output_format: Option<&str>,
-    input_dataset: Option<&str>,
+    vectors: &[[f64; 3]],
+    output_format: &str,
     output_dataset: Option<&str>,
-    sample_index: Option<i64>,
 ) -> Result<()> {
+    if !matches!(output_format, "zarr" | "h5") {
+        bail!("binary magnetization output supports only zarr or h5");
+    }
+    if vectors.is_empty() {
+        bail!("magnetization state must contain at least one vector");
+    }
+    if vectors.iter().flatten().any(|value| !value.is_finite()) {
+        bail!("magnetization state values must be finite");
+    }
+
     let mut helper_args = vec![
         "-m".to_string(),
         "fullmag.runtime.helper".to_string(),
-        "convert-magnetization-state".to_string(),
-        "--input-path".to_string(),
-        input_path.display().to_string(),
+        "write-magnetization-state-f64le".to_string(),
         "--output-path".to_string(),
         output_path.display().to_string(),
+        "--output-format".to_string(),
+        output_format.to_string(),
+        "--vector-count".to_string(),
+        vectors.len().to_string(),
     ];
-    if let Some(input_format) = input_format {
-        helper_args.push("--input-format".to_string());
-        helper_args.push(input_format.to_string());
-    }
-    if let Some(output_format) = output_format {
-        helper_args.push("--output-format".to_string());
-        helper_args.push(output_format.to_string());
-    }
-    if let Some(input_dataset) = input_dataset {
-        helper_args.push("--input-dataset".to_string());
-        helper_args.push(input_dataset.to_string());
-    }
-    if let Some(output_dataset) = output_dataset {
+    if let Some(dataset) = output_dataset {
         helper_args.push("--output-dataset".to_string());
-        helper_args.push(output_dataset.to_string());
-    }
-    if let Some(sample_index) = sample_index {
-        helper_args.push("--sample".to_string());
-        helper_args.push(sample_index.to_string());
+        helper_args.push(dataset.to_string());
     }
 
-    let output = run_python_helper(&helper_args)?;
+    let mut write_vectors = |stdin: &mut ChildStdin| write_magnetization_f64le(stdin, vectors);
+    let output = run_python_helper_with_stdin_writer(&helper_args, &mut write_vectors)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("failed to convert magnetization state: {}", stderr.trim());
+        bail!("failed to write magnetization state: {}", stderr.trim());
     }
+    Ok(())
+}
+
+fn write_magnetization_f64le(writer: &mut impl Write, vectors: &[[f64; 3]]) -> Result<()> {
+    let mut buffer = Vec::with_capacity(MAGNETIZATION_STATE_PIPE_BUFFER_BYTES);
+    for vector in vectors {
+        for component in vector {
+            buffer.extend_from_slice(&component.to_le_bytes());
+            if buffer.len() >= MAGNETIZATION_STATE_PIPE_BUFFER_BYTES {
+                writer.write_all(&buffer)?;
+                buffer.clear();
+            }
+        }
+    }
+    if !buffer.is_empty() {
+        writer.write_all(&buffer)?;
+    }
+    writer.flush()?;
     Ok(())
 }
 
@@ -2923,5 +2993,20 @@ mod tests {
                 marker: 2,
             }]
         );
+    }
+
+    #[test]
+    fn magnetization_f64le_writer_preserves_exact_component_bits() {
+        let vectors = [[0.125, -0.0, 1.0 / 7.0], [-1.25, 2.5, 3.75]];
+        let mut actual = Vec::new();
+        write_magnetization_f64le(&mut actual, &vectors).unwrap();
+
+        let mut expected = Vec::new();
+        for vector in vectors {
+            for component in vector {
+                expected.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+        assert_eq!(actual, expected);
     }
 }
