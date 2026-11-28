@@ -2419,9 +2419,6 @@ static uint32_t materialize_accepted_spin(Slot &parent, Slot &snapshot) {
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
 
     release_spin_buffers(snapshot.spin_endpoint_spare);
-    if (parent.allocator_limit != 0)
-        fullmag::fdm::gpu::transport::spin::sparse::release(
-            &parent.spin_sparse_state.workspace);
     parent.cached_device_memory_valid = false;
     auto input = spin_snapshot_input(parent, snapshot);
     input.sparse_state = &parent.spin_sparse_state;
@@ -2598,6 +2595,7 @@ static uint32_t solve_steady_spin_impl(
         parent.spin_sparse_state.storage.interface_count ==
             parent.static_views_host[2].element_count &&
         parent.spin_sparse_state.workspace.basis != nullptr &&
+        parent.spin_sparse_state.workspace_reusable &&
         (output_mode == spin::SolveOutputMode::TorqueOnly || can_reuse_spare);
     if (!attach_spin_device_memory(parent, input, allow_cached_device_memory))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
@@ -4403,6 +4401,21 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_test_charge_warm_start_readback_v1
                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_CADENCE_AUTHORIZED,
             count * sizeof(double), 1, 0, 0, 0, nullptr))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
+}
+
+extern "C" uint32_t fullmag_fdm_gpu_transport_test_spin_workspace_bytes_v1(
+    fullmag_fdm_gpu_transport_context_handle_v1 context, uint64_t *bytes) {
+    if (bytes == nullptr) return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
+    std::lock_guard<std::mutex> lock(registry_mutex);
+    if (context.registry_cookie != kCookie || context.type_tag != kContextTag ||
+        context.slot >= slots.size())
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+    const Slot &slot = slots[context.slot];
+    if (!same(context, context.slot, slot.generation) || !slot.active ||
+        slot.spin_solve_active)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+    *bytes = slot.spin_sparse_state.workspace.owned_bytes;
     return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
 }
 

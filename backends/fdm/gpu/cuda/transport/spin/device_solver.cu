@@ -2033,6 +2033,12 @@ struct MaterializationScratch {
     unsigned long long digest[5]{};
 };
 
+struct AssemblyResult {
+    unsigned long long digest[5]{};
+    double initial_relative_residual = 0.0;
+};
+static_assert(sizeof(AssemblyResult) == 6 * sizeof(unsigned long long));
+
 uint32_t materialize_full_fields_impl(
     const SolveInput &input, const double *rhs, const double *solution,
     const uint8_t *hierarchy_digest, bool copy_torque_destination,
@@ -2231,6 +2237,24 @@ uint32_t materialize_full_fields_impl(
     return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
 }
 
+bool refresh_device_memory(memory::Input &budget) noexcept {
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes > total_bytes)
+        return false;
+    budget.free_device_bytes = free_bytes;
+    budget.total_device_bytes = total_bytes;
+    budget.static_baseline_bytes = total_bytes - free_bytes;
+    return true;
+}
+
+bool evict_workspace(sparse::Workspace &workspace, memory::Input &budget) noexcept {
+    if (workspace.basis == nullptr)
+        return true;
+    sparse::release(&workspace);
+    return refresh_device_memory(budget);
+}
+
 } // namespace
 
 uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
@@ -2296,6 +2320,8 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
                      &observation_storage_bytes))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
     auto &state=*input.sparse_state;
+    const bool previously_reusable = state.workspace_reusable;
+    state.workspace_reusable = false;
     const uint64_t interface_count=input.views[2].element_count;
     const uint64_t interface_entries=4*interface_count;
     const bool rebuild_storage =
@@ -2340,25 +2366,6 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
     memory_input.static_baseline_bytes = input.static_baseline_bytes;
     memory_input.tracked_resident_bytes = input.tracked_resident_bytes;
     memory_input.required_new_bytes = cold_memory.phase_peak_bytes;
-    if (input.output_mode != SolveOutputMode::FullFields && !rebuild_storage) {
-        const uint64_t resident_hierarchy_bytes =
-            state.hierarchy.valid ? state.hierarchy.owned_bytes : 0;
-        const uint64_t resident_solve_bytes =
-            state.storage.owned_bytes + resident_hierarchy_bytes +
-            state.workspace.owned_bytes;
-        const uint64_t resident_mat_bytes =
-            state.storage.owned_bytes + resident_hierarchy_bytes +
-            (reusable_endpoint_ready ? retained_endpoint_bytes : 0);
-        const uint64_t new_solve_bytes =
-            cold_memory.solve_phase_peak_bytes > resident_solve_bytes
-                ? cold_memory.solve_phase_peak_bytes - resident_solve_bytes
-                : 0;
-        const uint64_t new_mat_bytes =
-            cold_memory.materialization_phase_peak_bytes > resident_mat_bytes
-                ? cold_memory.materialization_phase_peak_bytes - resident_mat_bytes
-                : 0;
-        memory_input.required_new_bytes = std::max(new_solve_bytes, new_mat_bytes);
-    }
     memory_input.phase_peak_bytes = cold_memory.phase_peak_bytes;
     memory_input.workspace_bytes = cold_memory.workspace_bytes;
     memory_input.old_accepted_bytes = input.old_accepted_bytes;
@@ -2366,6 +2373,45 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
     memory_input.workspace_limit_bytes = input.workspace_limit;
     memory_input.first_solve = input.old_accepted_bytes == 0;
     memory_input.first_required_is_conservative_upper_bound = true;
+    sparse::Operator op{};
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+        op.grid[axis] = input.grid[axis];
+        op.cell_size[axis] = input.cell_size[axis];
+    }
+    op.operator_revision = input.operator_revision;
+    // The owning context freezes the spin mask and material coefficients.
+    op.geometry_token = input.payloads[0];
+    op.measure_setup_time = false;
+
+    bool reuse_workspace = false;
+    if (previously_reusable && !rebuild_storage &&
+        input.output_mode != SolveOutputMode::FullFields &&
+        sparse::can_reuse_workspace(op, state.hierarchy, state.workspace)) {
+        memory::Input resident = memory_input;
+        resident.required_new_bytes =
+            reusable_endpoint_ready ? 0 : mode_candidate_bytes;
+        resident.phase_peak_bytes = mode_candidate_bytes;
+        resident.workspace_bytes = state.workspace.owned_bytes;
+        resident.first_solve = false;
+        resident.first_required_is_conservative_upper_bound = false;
+        // Free memory already excludes these allocations. Charge them to the
+        // whole-context limit once, and ask for free space only for a newly
+        // allocated compact endpoint.
+        uint64_t resident_bytes = resident.tracked_resident_bytes;
+        if (checked_add(resident_bytes, state.storage.owned_bytes, &resident_bytes) &&
+            checked_add(resident_bytes, state.hierarchy.owned_bytes, &resident_bytes) &&
+            checked_add(resident_bytes, state.workspace.owned_bytes, &resident_bytes)) {
+            resident.tracked_resident_bytes = resident_bytes;
+            const memory::Plan plan = memory::plan(resident);
+            if (plan.preflight == memory::Preflight::ready &&
+                plan.applicable_required_bytes <= plan.effective_limit_bytes) {
+                memory_input = resident;
+                reuse_workspace = true;
+            }
+        }
+    }
+    if (!reuse_workspace && !evict_workspace(state.workspace, memory_input))
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     output->memory_plan = memory::plan(memory_input);
     if (output->memory_plan.preflight != memory::Preflight::ready)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
@@ -2380,6 +2426,9 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         state.cached_cold_memory = cached_base_cold_memory;
         auto &s=state.storage; s.cells=cells; s.interface_count=interface_count;
         s.interface_nonzeros=interface_entries;
+        s.initial_residual_blocks = sparse::initial_residual_blocks();
+        const uint64_t extra_digest_words = s.initial_residual_blocks == 0 ? 0 :
+            s.initial_residual_blocks + memory::kInitialResidualExtraWords;
         uint64_t owned=0;
         auto alloc=[&](void **pointer,uint64_t count,uint64_t element)->bool {
             uint64_t bytes=0; if(!checked_mul(count,element,&bytes) ||
@@ -2396,7 +2445,8 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
            !alloc(reinterpret_cast<void**>(&s.interface_record_indices),interface_entries,sizeof(uint32_t)) ||
            !alloc(reinterpret_cast<void**>(&s.interface_roles),interface_entries,sizeof(uint8_t)) ||
            !alloc(reinterpret_cast<void**>(&s.interface_blocks_soa),9*interface_entries,sizeof(double)) ||
-           !alloc(reinterpret_cast<void**>(&s.digest_accumulator),5,sizeof(unsigned long long))) {
+           !alloc(reinterpret_cast<void**>(&s.digest_accumulator),
+                  5 + extra_digest_words, sizeof(unsigned long long))) {
             release(state); return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
         }
         s.owned_bytes=owned;
@@ -2520,19 +2570,38 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
     }
     if(interface_entries) assemble_sparse_interfaces_kernel<<<uint32_t((interface_entries+255)/256),256,0,input.stream>>>(
         input,s.interface_record_indices,s.interface_roles,interface_entries,s.interface_blocks_soa);
-    unsigned long long digest_words[5]{};
-    if(cudaPeekAtLastError()!=cudaSuccess || cudaMemcpyAsync(digest_words,s.digest_accumulator,
-        sizeof(digest_words),cudaMemcpyDeviceToHost,input.stream)!=cudaSuccess ||
-       cudaStreamSynchronize(input.stream)!=cudaSuccess) {
+    if (cudaPeekAtLastError() != cudaSuccess)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    }
-    if((digest_words[4] & kDigestFlagNonFinite) != 0)
+    op.active=s.active; op.spin_conductivity=s.spin_conductivity;
+    op.local_block_soa=s.local_block_soa; op.rhs_soa=s.rhs_soa;
+    op.solution_soa=s.solution_soa;
+    op.interface_row_offsets=interface_entries?s.interface_row_offsets:nullptr;
+    op.interface_columns=interface_entries?s.interface_columns:nullptr;
+    op.interface_blocks_soa=interface_entries?s.interface_blocks_soa:nullptr;
+    op.interface_nonzeros=interface_entries;
+    op.resident_external_bytes=input.resident_external_bytes+s.owned_bytes;
+    op.resolved_device_budget_bytes = resolved_device_budget_bytes;
+    const bool probe_seed = (reuse_trial_solution || use_accepted_seed) &&
+        s.initial_residual_blocks != 0 && input.relative_tolerance < 1.0;
+    if (probe_seed && sparse::enqueue_initial_residual(
+            op, input.stream, s.initial_residual_blocks,
+            reinterpret_cast<double *>(s.digest_accumulator + 5)) != cudaSuccess)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+
+    // Return the optional probe and the assembly digest in one control read.
+    AssemblyResult assembly{};
+    const size_t assembly_bytes = probe_seed ? sizeof(assembly) : sizeof(assembly.digest);
+    if (cudaMemcpyAsync(&assembly, s.digest_accumulator, assembly_bytes,
+                        cudaMemcpyDeviceToHost, input.stream) != cudaSuccess ||
+        cudaStreamSynchronize(input.stream) != cudaSuccess)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+    if ((assembly.digest[4] & kDigestFlagNonFinite) != 0)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
     if (!reuse_static_assembly) {
         state.static_assembly_valid = true;
-        state.static_rhs_valid = (digest_words[4] & kDigestFlagRhsDependsOnM) == 0;
+        state.static_rhs_valid = (assembly.digest[4] & kDigestFlagRhsDependsOnM) == 0;
         state.has_dirichlet_boundary =
-            (digest_words[4] & kDigestFlagHasDirichletBoundary) != 0;
+            (assembly.digest[4] & kDigestFlagHasDirichletBoundary) != 0;
         state.static_operator_revision = input.operator_revision;
         state.static_geometry_token = input.payloads[0];
         state.static_accepted_jx = input.accepted_jx;
@@ -2542,99 +2611,73 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         std::memcpy(state.static_snapshot_digest, input.accepted_snapshot_digest, 32);
     }
     trace_phase("assembly_and_digest");
-    sparse::Operator op{};
-    for(uint32_t a=0;a<3;++a){op.grid[a]=input.grid[a];op.cell_size[a]=input.cell_size[a];}
-    op.active=s.active; op.spin_conductivity=s.spin_conductivity;
-    op.local_block_soa=s.local_block_soa; op.rhs_soa=s.rhs_soa;
-    op.solution_soa=s.solution_soa;
-    op.interface_row_offsets=interface_entries?s.interface_row_offsets:nullptr;
-    op.interface_columns=interface_entries?s.interface_columns:nullptr;
-    op.interface_blocks_soa=interface_entries?s.interface_blocks_soa:nullptr;
-    op.interface_nonzeros=interface_entries; op.operator_revision=input.operator_revision;
-    // Static spin cell/material views are immutable for this owning context.
-    op.geometry_token = input.payloads[0];
-    op.resident_external_bytes=input.resident_external_bytes+s.owned_bytes;
-    op.resolved_device_budget_bytes = resolved_device_budget_bytes;
-    op.measure_setup_time = false;
-    for(uint32_t i=0;i<32;++i) op.operator_digest[i]=uint8_t(
-        (digest_words[i / 8] >> ((i % 8) * 8)) ^
-        (input.operator_revision >> (i % 8)) ^ (0x5d+i*17));
+
+    for (uint32_t i = 0; i < 32; ++i)
+        op.operator_digest[i] = uint8_t(
+            (assembly.digest[i / 8] >> ((i % 8) * 8)) ^
+            (input.operator_revision >> (i % 8)) ^ (0x5d + i * 17));
+    const bool seed_converged = probe_seed &&
+        std::isfinite(assembly.initial_relative_residual) &&
+        assembly.initial_relative_residual <= input.relative_tolerance;
     sparse::BuildMetrics build{};
-    const bool same_hierarchy_geometry =
-        state.hierarchy.valid &&
-        state.hierarchy.operator_revision == op.operator_revision &&
-        state.hierarchy.geometry_token == op.geometry_token &&
-        state.hierarchy.fine_grid[0] == op.grid[0] &&
-        state.hierarchy.fine_grid[1] == op.grid[1] &&
-        state.hierarchy.fine_grid[2] == op.grid[2] &&
-        state.hierarchy.cell_size[0] == op.cell_size[0] &&
-        state.hierarchy.cell_size[1] == op.cell_size[1] &&
-        state.hierarchy.cell_size[2] == op.cell_size[2];
-    const bool exact_digest_hit =
-        same_hierarchy_geometry &&
-        std::memcmp(state.hierarchy.operator_digest, op.operator_digest, 32) == 0;
-    const bool has_resident_workspace =
-        state.workspace.basis != nullptr &&
-        state.workspace.vector_unknowns == unknowns;
-    const bool transactional_mode =
-        input.output_mode != SolveOutputMode::FullFields;
-
-    // Auto-refresh threshold: coarse AMG diagonals stay reused across
-    // transactional stages while apply_fine and fine block-Jacobi evaluate the
-    // exact current A(m). Exceeding 8 GMRES iterations arms a coarse refresh.
-    constexpr uint64_t kStaleAmgRefreshIterationThreshold = 8;
-
-    uint32_t status = 0;
     sparse::SolveMetrics metrics{};
-    bool used_residual_gate_hit = false;
-    bool used_stale_hierarchy = false;
-    bool was_cached = exact_digest_hit;
-
-    const auto populate_cached_build_metrics = [&]() {
+    bool was_cached = false;
+    bool retry_cold = false;
+    bool cold_reset_failed = false;
+    uint32_t status = 0;
+    if (seed_converged) {
         build.fine_unknowns = unknowns;
-        build.coarse_unknowns =
-            state.hierarchy.levels[state.hierarchy.level_count - 1].cells * 3;
-        build.level_count = state.hierarchy.level_count;
-    };
+        metrics.reason = sparse::ConvergenceReason::converged;
+        metrics.relative_residual = assembly.initial_relative_residual;
+        if (!checked_add(op.resident_external_bytes, state.hierarchy.owned_bytes,
+                         &metrics.peak_device_bytes) ||
+            !checked_add(metrics.peak_device_bytes, state.workspace.owned_bytes,
+                         &metrics.peak_device_bytes))
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
 
-    const bool can_precheck_residual =
-        transactional_mode &&
-        (reuse_trial_solution || use_accepted_seed) &&
-        same_hierarchy_geometry &&
-        has_resident_workspace &&
-        !exact_digest_hit &&
-        state.force_hierarchy_refresh;
-
-    uint64_t gate_control_transfers = 0;
-    uint64_t gate_control_bytes = 0;
-    uint64_t gate_control_syncs = 0;
-    double gate_device_ms = 0.0;
-    uint64_t gate_peak_bytes = 0;
-
-    if (can_precheck_residual) {
-        status = sparse::check_initial_residual(
-            op, input.stream, state.hierarchy, state.workspace,
-            input.relative_tolerance, &metrics);
-        if (status == 0) {
-            used_residual_gate_hit = true;
-            was_cached = true;
-            populate_cached_build_metrics();
-            trace_phase("sparse_prepare_residual_gate_hit");
-        } else if (metrics.reason == sparse::ConvergenceReason::maximum_iterations ||
-                   metrics.reason == sparse::ConvergenceReason::non_finite) {
-            gate_control_transfers = metrics.control_transfer_count;
-            gate_control_bytes = metrics.control_transfer_bytes;
-            gate_control_syncs = metrics.control_host_sync_count;
-            gate_device_ms = metrics.solve_milliseconds;
-            gate_peak_bytes = metrics.peak_device_bytes;
-            metrics = {};
-        } else {
-            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        if (!reuse_workspace) {
+            const uint64_t new_endpoint_bytes =
+                reusable_endpoint_ready ? 0 : mode_candidate_bytes;
+            memory_input.workspace_bytes = 0;
+            memory_input.first_required_is_conservative_upper_bound = false;
+            if (!checked_add(new_endpoint_bytes, rebuild_storage ? s.owned_bytes : 0,
+                             &memory_input.required_new_bytes) ||
+                !checked_add(s.owned_bytes, state.hierarchy.owned_bytes,
+                             &memory_input.phase_peak_bytes) ||
+                !checked_add(memory_input.phase_peak_bytes, mode_candidate_bytes,
+                             &memory_input.phase_peak_bytes))
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+            output->memory_plan = memory::plan(memory_input);
+            if (output->memory_plan.preflight != memory::Preflight::ready)
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
         }
-    }
+        trace_phase("sparse_seed_accepted");
+    } else {
+        const bool same_hierarchy_geometry =
+            state.hierarchy.valid &&
+            state.hierarchy.operator_revision == op.operator_revision &&
+            state.hierarchy.geometry_token == op.geometry_token &&
+            state.hierarchy.fine_grid[0] == op.grid[0] &&
+            state.hierarchy.fine_grid[1] == op.grid[1] &&
+            state.hierarchy.fine_grid[2] == op.grid[2] &&
+            state.hierarchy.cell_size[0] == op.cell_size[0] &&
+            state.hierarchy.cell_size[1] == op.cell_size[1] &&
+            state.hierarchy.cell_size[2] == op.cell_size[2];
+        const bool exact_digest_hit =
+            same_hierarchy_geometry &&
+            std::memcmp(state.hierarchy.operator_digest, op.operator_digest, 32) == 0;
+        const bool transactional_mode =
+            input.output_mode != SolveOutputMode::FullFields;
+        const bool has_resident_workspace =
+            sparse::can_reuse_workspace(op, state.hierarchy, state.workspace);
 
-    if (!used_residual_gate_hit) {
-        used_stale_hierarchy =
+        // Auto-refresh threshold: coarse AMG diagonals stay reused across
+        // transactional stages while apply_fine and fine Z-line / block-Jacobi
+        // smoothing evaluate the exact current A(m). Exceeding 8 GMRES
+        // iterations arms a coarse refresh on the next non-converged stage.
+        constexpr uint64_t kStaleAmgRefreshIterationThreshold = 8;
+
+        bool used_stale_hierarchy =
             transactional_mode &&
             same_hierarchy_geometry &&
             !exact_digest_hit &&
@@ -2643,13 +2686,17 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         if (used_stale_hierarchy) {
             op.allow_stale_hierarchy = true;
             was_cached = true;
-            populate_cached_build_metrics();
+            build.fine_unknowns = unknowns;
+            build.coarse_unknowns =
+                state.hierarchy.levels[state.hierarchy.level_count - 1].cells * 3;
+            build.level_count = state.hierarchy.level_count;
             trace_phase("sparse_prepare_stale_reuse");
         } else {
             op.allow_stale_hierarchy = false;
+            was_cached = exact_digest_hit;
             status = sparse::prepare(
                 op, input.stream, &state.hierarchy, &state.workspace, &build);
-            trace_phase(exact_digest_hit ? "sparse_prepare_cache_hit" :
+            trace_phase(was_cached ? "sparse_prepare_cache_hit" :
                         build.refreshed_fixed_geometry ? "sparse_prepare_refresh" :
                                                          "sparse_prepare_build");
             if (status != 0)
@@ -2657,54 +2704,36 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
                                    : FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
             state.force_hierarchy_refresh = false;
         }
-    }
-    if (was_cached) {
-        uint64_t retained_coarse_cells = 0;
-        for (uint32_t level = 1; level < state.hierarchy.level_count; ++level)
-            retained_coarse_cells += state.hierarchy.levels[level].cells;
-        memory::UpperBound warm_memory = memory::estimate_upper_bound(
-            grid_for_memory, interface_count, state.storage.owned_bytes,
-            state.hierarchy.owned_bytes, retained_coarse_cells, true);
-        if (!warm_memory.valid ||
-            !set_candidate_upper_bound(&warm_memory, mode_candidate_bytes))
-            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
-        memory::Input warm_input = memory_input;
-        if (input.output_mode != SolveOutputMode::FullFields) {
-            const uint64_t new_workspace_bytes =
-                state.workspace.owned_bytes != 0 ? 0 : warm_memory.workspace_bytes;
+        if (was_cached && !reuse_workspace) {
+            uint64_t retained_coarse_cells = 0;
+            for (uint32_t level = 1; level < state.hierarchy.level_count; ++level)
+                retained_coarse_cells += state.hierarchy.levels[level].cells;
+            memory::UpperBound warm_memory = memory::estimate_upper_bound(
+                grid_for_memory, interface_count, state.storage.owned_bytes,
+                state.hierarchy.owned_bytes, retained_coarse_cells, true);
+            if (!warm_memory.valid ||
+                !set_candidate_upper_bound(&warm_memory, mode_candidate_bytes))
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+            memory::Input warm_input = memory_input;
             const uint64_t new_candidate_bytes =
                 reusable_endpoint_ready ? 0 : warm_memory.candidate_bytes;
-            warm_input.required_new_bytes =
-                std::max(new_workspace_bytes, new_candidate_bytes);
-        } else {
             warm_input.required_new_bytes = std::max(
-                warm_memory.workspace_bytes, warm_memory.candidate_bytes);
+                warm_memory.workspace_bytes, new_candidate_bytes);
+            warm_input.phase_peak_bytes = warm_memory.phase_peak_bytes;
+            warm_input.workspace_bytes = warm_memory.workspace_bytes;
+            warm_input.first_solve = false;
+            warm_input.first_required_is_conservative_upper_bound = false;
+            const memory::Plan exact_warm_plan = memory::plan(warm_input);
+            if (exact_warm_plan.preflight != memory::Preflight::ready)
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+            output->memory_plan = exact_warm_plan;
         }
-        warm_input.phase_peak_bytes = warm_memory.phase_peak_bytes;
-        warm_input.workspace_bytes = warm_memory.workspace_bytes;
-        warm_input.first_solve = false;
-        warm_input.first_required_is_conservative_upper_bound = false;
-        const memory::Plan exact_warm_plan = memory::plan(warm_input);
-        if (exact_warm_plan.preflight != memory::Preflight::ready)
-            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
-        output->memory_plan = exact_warm_plan;
-    }
-    const auto solve = [&](sparse::SolveMetrics &solve_metrics) {
-        return sparse::solve(op, input.stream, state.hierarchy, state.workspace,
-                             input.relative_tolerance, input.max_iterations,
-                             &solve_metrics);
-    };
-    bool retry_cold = false;
-    bool cold_reset_failed = false;
-    if (!used_residual_gate_hit) {
+        const auto solve = [&](sparse::SolveMetrics &solve_metrics) {
+            return sparse::solve(op, input.stream, state.hierarchy, state.workspace,
+                                 input.relative_tolerance, input.max_iterations,
+                                 &solve_metrics);
+        };
         status = solve(metrics);
-        metrics.control_transfer_count += gate_control_transfers;
-        metrics.control_transfer_bytes += gate_control_bytes;
-        metrics.control_host_sync_count += gate_control_syncs;
-        metrics.solve_milliseconds += gate_device_ms;
-        metrics.peak_device_bytes =
-            std::max(metrics.peak_device_bytes, gate_peak_bytes);
-
         if (used_stale_hierarchy && status != 0 &&
             metrics.forbidden_transfer_bytes == 0 &&
             (metrics.reason == sparse::ConvergenceReason::maximum_iterations ||
@@ -2753,29 +2782,31 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
             metrics.solve_milliseconds += warm.solve_milliseconds;
             metrics.peak_device_bytes = std::max(metrics.peak_device_bytes, warm.peak_device_bytes);
         }
-    }
-    if (was_cached) {
-        ++state.hierarchy_cache_hit_count;
-        if (used_residual_gate_hit || used_stale_hierarchy)
-            ++state.hierarchy.cache_hits;
-    } else {
-        ++state.hierarchy_build_count;
+        if (was_cached) {
+            ++state.hierarchy_cache_hit_count;
+            if (used_stale_hierarchy) ++state.hierarchy.cache_hits;
+        } else {
+            ++state.hierarchy_build_count;
+        }
     }
     trace_phase("sparse_solve");
     if (trace_enabled) {
         std::fprintf(stderr,
                      "spin_gmres seed=%s cold_retry=%u iterations=%llu "
-                     "failed_warm_iterations=%llu residual=%.17g device_ms=%.6f\n",
+                     "failed_warm_iterations=%llu residual=%.17g device_ms=%.6f "
+                     "workspace_bytes=%llu reused_workspace=%u\n",
                      reuse_trial_solution ? "trial" : use_accepted_seed ? "accepted" : "zero",
                      retry_cold && !cold_reset_failed ? 1u : 0u,
                      static_cast<unsigned long long>(metrics.iterations),
                      static_cast<unsigned long long>(output->failed_warm_iterations),
-                     metrics.relative_residual, metrics.solve_milliseconds);
+                     metrics.relative_residual, metrics.solve_milliseconds,
+                     static_cast<unsigned long long>(state.workspace.owned_bytes),
+                     reuse_workspace && !seed_converged ? 1u : 0u);
     }
     const uint64_t solve_control_transfers =
         build.control_transfer_count + metrics.control_transfer_count + 1;
     const uint64_t solve_control_bytes =
-        build.control_transfer_bytes + metrics.control_transfer_bytes + sizeof(digest_words);
+        build.control_transfer_bytes + metrics.control_transfer_bytes + assembly_bytes;
     const uint64_t solve_control_syncs =
         build.control_host_sync_count + metrics.control_host_sync_count + 1;
     output->control_d2h_count = solve_control_transfers;
@@ -2795,50 +2826,62 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
                                  : FULLMAG_FDM_GPU_TRANSPORT_ERROR_NONCONVERGED;
     }
     const uint64_t solve_peak_bytes = metrics.peak_device_bytes;
+    uint64_t materialization_bytes = 0;
     uint64_t materialization_peak_bytes = 0;
-    if (!checked_add(input.resident_external_bytes, s.owned_bytes,
-                     &materialization_peak_bytes) ||
-        !checked_add(materialization_peak_bytes, state.hierarchy.owned_bytes,
-                     &materialization_peak_bytes) ||
-        !checked_add(materialization_peak_bytes, candidate.owned_bytes,
-                     &materialization_peak_bytes) ||
+    if (!checked_add(s.owned_bytes, state.hierarchy.owned_bytes, &materialization_bytes) ||
+        !checked_add(materialization_bytes, candidate.owned_bytes, &materialization_bytes) ||
         (input.output_mode == SolveOutputMode::FullFields &&
-         !checked_add(materialization_peak_bytes, sizeof(MaterializationScratch),
-                      &materialization_peak_bytes))) {
+         !checked_add(materialization_bytes, sizeof(MaterializationScratch),
+                      &materialization_bytes)) ||
+        !checked_add(input.resident_external_bytes, materialization_bytes,
+                     &materialization_peak_bytes) ||
+        materialization_peak_bytes > resolved_device_budget_bytes) {
         sparse::release(&state.workspace);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
     }
-    if (input.output_mode == SolveOutputMode::FullFields) {
-        sparse::release(&state.workspace);
-    } else {
-        uint64_t materialization_with_workspace = 0;
-        const uint64_t extra_candidate_bytes =
+
+    uint64_t overlapping_peak = 0;
+    bool keep_workspace = input.output_mode != SolveOutputMode::FullFields &&
+        state.workspace.owned_bytes != 0 &&
+        checked_add(materialization_peak_bytes, state.workspace.owned_bytes,
+                    &overlapping_peak);
+    if (keep_workspace && !reuse_workspace && candidate.owned_bytes != 0) {
+        // The first overlap check occurs with the new workspace already live.
+        // Account for all residents under the context limit, and charge only
+        // a newly allocated endpoint against the card's current free memory.
+        memory::Input overlap = memory_input;
+        overlap.tracked_resident_bytes =
+            overlapping_peak - candidate.owned_bytes - input.old_accepted_bytes;
+        overlap.required_new_bytes =
             reusable_endpoint_ready ? 0 : candidate.owned_bytes;
-        const bool keep_workspace =
-            checked_add(materialization_peak_bytes, state.workspace.owned_bytes,
-                        &materialization_with_workspace) &&
-            materialization_with_workspace <= resolved_device_budget_bytes &&
-            extra_candidate_bytes <= output->memory_plan.usable_bytes;
-        if (keep_workspace) {
-            materialization_peak_bytes = materialization_with_workspace;
-        } else {
-            sparse::release(&state.workspace);
-        }
+        overlap.phase_peak_bytes = candidate.owned_bytes;
+        overlap.workspace_bytes = state.workspace.owned_bytes;
+        overlap.first_required_is_conservative_upper_bound = false;
+        if (!refresh_device_memory(overlap))
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        const memory::Plan plan = memory::plan(overlap);
+        keep_workspace = plan.preflight == memory::Preflight::ready;
+        if (keep_workspace)
+            output->memory_plan = plan;
     }
-    if (materialization_peak_bytes > resolved_device_budget_bytes)
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    if (keep_workspace)
+        materialization_peak_bytes = overlapping_peak;
+    else
+        sparse::release(&state.workspace);
 
     auto record_state_metrics = [&]() {
         output->amg_apply_count = metrics.amg_applications;
         output->fine_unknowns = build.fine_unknowns;
         output->coarse_unknowns = build.coarse_unknowns;
         output->hierarchy_levels = build.level_count;
-        output->hierarchy_build_count = was_cached ? 0 : 1;
+        output->hierarchy_build_count = !seed_converged && !was_cached ? 1 : 0;
         output->cache_hit_count = was_cached ? 1 : 0;
         state.amg_apply_count += metrics.amg_applications;
         state.fine_unknown_count = build.fine_unknowns;
         state.coarse_unknown_count = build.coarse_unknowns;
         state.hierarchy_levels = build.level_count;
+        // The endpoint identity describes the current operator, even when its
+        // initial iterate converged without preparing a matching hierarchy.
         std::memcpy(state.hierarchy_digest, op.operator_digest, 32);
         std::memcpy(output->hierarchy_digest, op.operator_digest, 32);
         output->forbidden_transfer_bytes = metrics.forbidden_transfer_bytes;
@@ -2919,10 +2962,24 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
             if (reusable_endpoint_ready) {
                 candidate.retained_endpoint = input.reusable_retained_endpoint;
                 adopted_reusable = true;
-            } else if (!allocate_bytes(
-                           reinterpret_cast<void **>(&candidate.retained_endpoint),
-                           retained_endpoint_bytes)) {
-                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
+            } else {
+                auto **endpoint_address =
+                    reinterpret_cast<void **>(&candidate.retained_endpoint);
+                cudaError_t allocation =
+                    cudaMalloc(endpoint_address, retained_endpoint_bytes);
+                if (allocation == cudaErrorMemoryAllocation && keep_workspace) {
+                    // Another CUDA context can consume free memory after preflight.
+                    // Retry only allocation failure with the scratch released.
+                    (void)cudaGetLastError();
+                    materialization_peak_bytes -= state.workspace.owned_bytes;
+                    sparse::release(&state.workspace);
+                    allocation =
+                        cudaMalloc(endpoint_address, retained_endpoint_bytes);
+                }
+                if (allocation != cudaSuccess)
+                    return allocation == cudaErrorMemoryAllocation
+                        ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY
+                        : FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
             }
             const cudaError_t copy_m = cudaMemcpyAsync(
                 candidate.retained_endpoint, input.m_stage, vector_bytes,
@@ -2981,13 +3038,13 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
                 output->deterministic_compute_digest[byte] != 0;
         }
         if (!digest_nonzero) output->deterministic_compute_digest[31] = 1;
+        state.workspace_reusable = state.workspace.owned_bytes != 0;
         trace_phase(retain_endpoint ? "retained_endpoint" : "torque_only");
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
     }
 
     status = materialize_full_fields_impl(
-        input, s.rhs_soa, s.solution_soa, state.hierarchy.operator_digest,
-        true, output);
+        input, s.rhs_soa, s.solution_soa, op.operator_digest, true, output);
     if (status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) return status;
     output->iterations = metrics.iterations;
     output->reason = FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED;
@@ -3094,6 +3151,11 @@ uint32_t materialize_endpoint(
         budget.tracked_resident_bytes = tracked;
         budget.old_accepted_bytes = endpoint_bytes;
         budget.first_solve = false;
+    }
+    if (input.sparse_state != nullptr) {
+        input.sparse_state->workspace_reusable = false;
+        if (!evict_workspace(input.sparse_state->workspace, budget))
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
     output->memory_plan = memory::plan(budget);
     if (output->memory_plan.preflight != memory::Preflight::ready)

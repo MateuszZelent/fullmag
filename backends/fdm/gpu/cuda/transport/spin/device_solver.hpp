@@ -59,6 +59,7 @@ struct SparseOperatorStorage {
     uint8_t *interface_roles = nullptr;
     double *interface_blocks_soa = nullptr;
     unsigned long long *digest_accumulator = nullptr;
+    uint32_t initial_residual_blocks = 0;
     uint64_t cells = 0;
     uint64_t interface_count = 0;
     uint64_t interface_nonzeros = 0;
@@ -69,6 +70,7 @@ struct SparseState {
     SparseOperatorStorage storage{};
     sparse::HierarchyCache hierarchy{};
     sparse::Workspace workspace{};
+    bool workspace_reusable = false;
     uint64_t hierarchy_build_count = 0;
     uint64_t hierarchy_cache_hit_count = 0;
     uint64_t amg_apply_count = 0;

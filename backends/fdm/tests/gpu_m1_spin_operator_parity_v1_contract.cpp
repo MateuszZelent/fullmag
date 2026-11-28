@@ -26,6 +26,8 @@
 namespace charge = fullmag::fdm::cpu::transport::v1;
 namespace spin = fullmag::fdm::cpu::transport::spin::v1;
 
+extern "C" uint32_t fullmag_fdm_gpu_transport_test_spin_workspace_bytes_v1(
+    fullmag_fdm_gpu_transport_context_handle_v1, uint64_t *);
 extern "C" uint32_t fullmag_fdm_gpu_transport_test_spin_audit_v1(
     fullmag_fdm_gpu_transport_context_handle_v1,
     uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *,
@@ -576,6 +578,14 @@ SpinAudit spin_audit(fullmag_fdm_gpu_transport_context_handle_v1 context) {
     return audit;
 }
 
+uint64_t spin_workspace_bytes(fullmag_fdm_gpu_transport_context_handle_v1 context) {
+    uint64_t bytes = 0;
+    require(fullmag_fdm_gpu_transport_test_spin_workspace_bytes_v1(context, &bytes) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+            "spin Krylov workspace audit failed");
+    return bytes;
+}
+
 std::vector<double> read_llg_m(fullmag_fdm_backend *llg, uint64_t count) {
     std::vector<double> result(3 * count);
     require(fullmag_fdm_backend_copy_field_f64(
@@ -938,7 +948,8 @@ void verify_bound_rk4_checkpoint_continuation(
     const fullmag_fdm_gpu_transport_context_create_request_v1 &create,
     const fullmag_fdm_gpu_transport_static_descriptor_v1 &descriptor,
     const fullmag_fdm_gpu_transport_llg_binding_v1 &binding,
-    const fullmag_fdm_gpu_charge_snapshot_info_v1 &snapshot, uint64_t cell_count)
+    const fullmag_fdm_gpu_charge_snapshot_info_v1 &snapshot, uint64_t cell_count,
+    bool nonzero_seed)
 {
     constexpr double dt = 1.0e-18;
     set_checkpoint_identity(continuous, plan.integrator);
@@ -950,8 +961,14 @@ void verify_bound_rk4_checkpoint_continuation(
     require(fullmag_fdm_backend_llg_checkpoint_export_v4(
                 continuous, llg_checkpoint.data(), size, &llg_metadata) ==
                 FULLMAG_FDM_OK, "bound LLG checkpoint export failed");
+    if (nonzero_seed) {
+        require(spin_workspace_bytes(binding.transport_context) > 0,
+                "accepted RK4 step discarded its Krylov workspace");
+    }
     const auto spin_checkpoint = require_bound_spin_checkpoint(
         binding.transport_context, snapshot, descriptor.descriptor_digest);
+    require(spin_workspace_bytes(binding.transport_context) == 0,
+            "full spin observation retained the Krylov workspace");
     const auto source = host_view(spin_checkpoint.payload.data(),
                                   spin_checkpoint.payload.size(), 1);
 
@@ -1011,6 +1028,7 @@ void verify_bound_rk4_checkpoint_continuation(
         restored_cursor = advance_telemetry_cursor(restored_binding.transport_context, restored_cursor);
         const uint64_t continuous_hits_before = query_torque_fsal_hits(binding.transport_context);
         const uint64_t restored_hits_before = query_torque_fsal_hits(restored_binding.transport_context);
+        const SpinAudit before_step = spin_audit(binding.transport_context);
         fullmag_fdm_step_stats expected{}, actual{};
         require(fullmag_fdm_backend_step(continuous, dt, &expected) == FULLMAG_FDM_OK &&
                 fullmag_fdm_backend_step(restored, dt, &actual) == FULLMAG_FDM_OK &&
@@ -1024,6 +1042,14 @@ void verify_bound_rk4_checkpoint_continuation(
                 "restored bound RK4 step had unexpected FSAL torque hit behavior");
         require_warm_first_rk_stage(binding.transport_context, continuous_cursor, cell_count, true);
         require_warm_first_rk_stage(restored_binding.transport_context, restored_cursor, cell_count, step > 0);
+        if (nonzero_seed) {
+            // The unchanged accepted endpoint already meets the tolerance at k1.
+            const SpinAudit after_step = spin_audit(binding.transport_context);
+            const uint64_t preparations =
+                (after_step.hierarchy_builds - before_step.hierarchy_builds) +
+                (after_step.hierarchy_hits - before_step.hierarchy_hits);
+            require(preparations < 5, "converged RK4 seed prepared AMG");
+        }
         const auto left = read_llg_m(continuous, cell_count);
         const auto right = read_llg_m(restored, cell_count);
         require(left.size() == right.size() &&
@@ -1867,8 +1893,12 @@ GpuResult solve_gpu(const Scenario &scenario) {
                     fullmag_fdm_backend_step(rk4_llg, 1.0e-18, &llg_stats) ==
                         FULLMAG_FDM_OK,
                 scenario.name + ": checkpoint prefix step failed");
+        const bool nonzero_seed = std::any_of(
+            rk4_fresh_mu.begin(), rk4_fresh_mu.end(),
+            [](double component) { return component != 0.0; });
         verify_bound_rk4_checkpoint_continuation(
-            rk4_llg, llg_plan, create, descriptor, binding, snapshot, cells(scenario));
+            rk4_llg, llg_plan, create, descriptor, binding, snapshot, cells(scenario),
+            nonzero_seed);
         fullmag_fdm_backend_destroy(rk4_llg);
 
         // Verify Opt 2 FSAL stage-5 -> stage-1 torque reuse: exact bit parity,
