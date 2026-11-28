@@ -62,13 +62,25 @@ struct FemCpuMechanicsRuntime {
     double e_kin_el_j = 0.0;
     double e_mel_j = 0.0;
     double elastic_residual_norm = 0.0;
+    uint32_t max_pcg_iters = 0u;
+    uint32_t dt_refactor_count = 0u;
 };
 
-/// Configure bidirectional FEM CPU mechanics on an initialized Context from frozen ABI v1.
+/// Configure bidirectional FEM CPU mechanics on an initialized Context from frozen ABI v1
+/// plus optional append-only extension fullmag_fem_mechanics_ext_v1.
 bool configure_cpu_mechanics_from_abi(
     Context &ctx,
     const fullmag_fem_mechanics_desc_v1 &desc,
+    const fullmag_fem_mechanics_ext_v1 *ext_opt,
     std::string &error);
+
+inline bool configure_cpu_mechanics_from_abi(
+    Context &ctx,
+    const fullmag_fem_mechanics_desc_v1 &desc,
+    std::string &error)
+{
+    return configure_cpu_mechanics_from_abi(ctx, desc, nullptr, error);
+}
 
 /// Destroy and free any allocated FemCpuMechanicsRuntime on Context.
 void destroy_cpu_mechanics_runtime(Context &ctx);
@@ -79,6 +91,7 @@ void destroy_cpu_mechanics_runtime(Context &ctx);
 bool evaluate_cpu_mechanics_h_mel(
     Context &ctx,
     const std::vector<double> &m_aos,
+    double evaluation_time_s,
     std::vector<double> &h_eff_aos,
     std::string &error);
 

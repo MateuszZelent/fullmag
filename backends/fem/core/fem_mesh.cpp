@@ -784,6 +784,40 @@ bool validate_supported_physics_topology(
         return true;
     }
 
+    // CPU v2 magnetoelastic FEM plans explicitly support Prism6/Hex8 (MITC6/ANS + EAS-1)
+    // and mixed mechanical/airbox topologies (Tet4/Prism6/Hex8 mechanical + Pyramid5/Tet4 air,
+    // strictly forbidding Pyramid5 inside non-air regions) in double precision on CPU.
+    const std::string mfem_device_early =
+        plan.mfem_device_string != nullptr ? plan.mfem_device_string : "";
+    if (plan.has_magnetoelastic != 0 && mfem_device_early == "cpu") {
+        const bool all_valid_cells = !ctx.mesh.cell_types.empty() &&
+            std::all_of(ctx.mesh.cell_types.begin(), ctx.mesh.cell_types.end(), [](uint32_t t) {
+                return t == FULLMAG_FEM_CELL_TET4 || t == FULLMAG_FEM_CELL_PRISM6 ||
+                       t == FULLMAG_FEM_CELL_HEX8 || t == FULLMAG_FEM_CELL_PYRAMID5;
+            });
+        const bool all_valid_facets = std::all_of(
+            ctx.mesh.facet_types.begin(), ctx.mesh.facet_types.end(), [](uint32_t t) {
+                return t == FULLMAG_FEM_FACET_TRI3 || t == FULLMAG_FEM_FACET_QUAD4;
+            });
+        bool no_mech_pyramid = true;
+        for (size_t i = 0; i < ctx.mesh.cell_types.size(); ++i) {
+            if (ctx.mesh.cell_types[i] == FULLMAG_FEM_CELL_PYRAMID5) {
+                const uint32_t mk =
+                    (i < ctx.mesh.cell_markers.size()) ? ctx.mesh.cell_markers[i] : 1u;
+                if (mk != 0u) {
+                    no_mech_pyramid = false;
+                    break;
+                }
+            }
+        }
+        const bool exact_cells = plan.mesh.cell_types_len == ctx.mesh.cell_types.size() &&
+            std::equal(ctx.mesh.cell_types.begin(), ctx.mesh.cell_types.end(), plan.mesh.cell_types);
+        if (plan.precision == FULLMAG_FEM_PRECISION_DOUBLE && all_valid_cells &&
+            all_valid_facets && no_mech_pyramid && exact_cells) {
+            return true;
+        }
+    }
+
     const auto has_cell_family = [&](uint32_t type) {
         return std::find(ctx.mesh.cell_types.begin(), ctx.mesh.cell_types.end(), type) !=
             ctx.mesh.cell_types.end();

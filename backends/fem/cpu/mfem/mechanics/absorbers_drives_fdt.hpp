@@ -26,17 +26,50 @@
 namespace fullmag::fem {
 
 enum class EnvelopeExtrapolationPolicy : uint32_t {
-    Clamp = 0u,
-    Zero = 1u,
+    Zero = 0u,
+    Hold = 1u,
     Error = 2u,
+    Clamp = 1u, // alias for Hold (backwards compatibility)
+};
+
+enum class EnvelopeInterpolationPolicy : uint32_t {
+    Linear = 0u,
+    Previous = 1u,
 };
 
 struct TabulatedTimeEnvelope {
     std::vector<double> times_s;
     std::vector<double> values;
+    EnvelopeInterpolationPolicy interpolation = EnvelopeInterpolationPolicy::Linear;
     EnvelopeExtrapolationPolicy extrapolation = EnvelopeExtrapolationPolicy::Error;
 
     bool evaluate(double t_s, double &out_val, std::string &error) const;
+};
+
+struct DriveEnvelopeRuntimeSpec {
+    // 0=None, 1=Constant, 2=Sinusoidal, 3=Pulse, 4=PiecewiseLinear, 5=Sinc, 6=Tabulated
+    uint32_t kind = 0u;
+    std::array<double, 4> params{{0.0, 0.0, 0.0, 0.0}};
+    TabulatedTimeEnvelope tabulated{};
+
+    bool is_active() const noexcept { return kind != 0u; }
+    bool evaluate(double t_s, double &out_val, std::string &error) const;
+    static bool from_abi(
+        const fullmag_fem_drive_envelope_desc_v1 &desc,
+        DriveEnvelopeRuntimeSpec &out,
+        std::string &error);
+};
+
+struct MechanicalLoadRuntimeSpec {
+    // 1=BodyForce [fx,fy,fz] (N/m^3), 2=PrescribedStress [sxx,syy,szz,syz,sxz,sxy] (Pa)
+    uint32_t load_kind = 0u;
+    uint32_t region_marker = 0u; // 0 = all mechanical regions
+    std::array<double, 6> values{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}};
+
+    static bool from_abi(
+        const fullmag_fem_mech_load_desc_v1 &desc,
+        MechanicalLoadRuntimeSpec &out,
+        std::string &error);
 };
 
 struct AcousticDriveRuntimeSpec {
@@ -49,12 +82,19 @@ struct AcousticDriveRuntimeSpec {
     Vec3 k_vec_rad_m{0.0, 0.0, 0.0};
     double optical_absorption_depth_m = 0.0;
     double fluence_j_m2 = 0.0;
-    double pulse_duration_s = 0.0;
+    double pulse_duration_s = 0.0; // tau_rise_s for laser, Gaussian sigma for legacy IDT
+    double tau_cool_s = 0.0;       // exponential cooling decay time for Thomsen picosecond laser
     double t0_s = 0.0;
     double spot_sigma_m = 0.0; // 0 => laterally uniform
     Vec3 spot_center_m{0.0, 0.0, 0.0};
+    // Optional IDT spatial finger-array mask (when idt_finger_pairs > 0 && idt_aperture_m > 0).
+    double idt_aperture_m = 0.0;
+    double idt_metallization_ratio = 0.5;
+    uint32_t idt_finger_pairs = 0u;
+    // Temporal envelope (generalized TimeEnvelopeIR or legacy tabulated_envelope).
     bool has_tabulated_envelope = false;
     TabulatedTimeEnvelope tabulated_envelope{};
+    DriveEnvelopeRuntimeSpec envelope{};
 
     static bool from_abi(
         const fullmag_fem_acoustic_drive_desc_v1 &desc,
@@ -83,6 +123,16 @@ public:
         const MechanicalSubMeshSpace &mesh_space,
         const FemElasticOperators &ops,
         const std::vector<AcousticDriveRuntimeSpec> &drives,
+        std::string &error)
+    {
+        return configure(mesh_space, ops, drives, {}, error);
+    }
+
+    bool configure(
+        const MechanicalSubMeshSpace &mesh_space,
+        const FemElasticOperators &ops,
+        const std::vector<AcousticDriveRuntimeSpec> &drives,
+        const std::vector<MechanicalLoadRuntimeSpec> &loads,
         std::string &error);
 
     bool add_drive_forces(
@@ -90,12 +140,13 @@ public:
         mfem::Vector &in_out_f_ext,
         std::string &error) const;
 
-    bool has_drives() const noexcept { return !drives_.empty(); }
+    bool has_drives() const noexcept { return !drives_.empty() || !loads_.empty(); }
 
 private:
     const MechanicalSubMeshSpace *mesh_space_ = nullptr;
     const FemElasticOperators *ops_ = nullptr;
     std::vector<AcousticDriveRuntimeSpec> drives_;
+    std::vector<MechanicalLoadRuntimeSpec> loads_;
     std::vector<std::vector<int>> matched_bdr_elems_;
 };
 

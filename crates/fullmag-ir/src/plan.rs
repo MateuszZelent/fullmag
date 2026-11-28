@@ -2091,6 +2091,8 @@ pub struct FemMechanicalPlanIR {
     pub picard_tolerance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mechanical_dt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rho_inf: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub materials_voigt_lab: Vec<ResolvedElasticMaterialPlanIR>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

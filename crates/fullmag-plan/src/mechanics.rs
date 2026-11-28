@@ -81,6 +81,7 @@ pub(crate) struct MechanicalRuntimePolicy {
     pub mechanical_scheme: Option<String>,
     pub mechanical_solver: Option<String>,
     pub mechanical_layout: Option<String>,
+    pub rho_inf: Option<f64>,
 }
 
 pub(crate) fn extract_mechanical_policy(problem: &ProblemIR) -> MechanicalRuntimePolicy {
@@ -103,6 +104,7 @@ pub(crate) fn extract_mechanical_policy(problem: &ProblemIR) -> MechanicalRuntim
             .get("mechanical_layout")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_ascii_lowercase());
+        policy.rho_inf = obj.get("rho_inf").and_then(|v| v.as_f64());
     }
     policy
 }
@@ -5347,6 +5349,15 @@ pub(crate) fn lower_fem_v2_mechanics(
 
     // Determine FEM mechanical mode, time scheme, and linear solver.
     let policy = extract_mechanical_policy(problem);
+    if let Some(rho) = policy.rho_inf {
+        if !rho.is_finite() || !(0.0..=1.0).contains(&rho) {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "fem_mechanical_rho_inf_invalid: mechanical_policy.rho_inf={rho} must be finite and lie in [0.0, 1.0]"
+                )],
+            });
+        }
+    }
     let (mode, time_scheme, max_picard_iterations, picard_tolerance, mechanical_dt) =
         if force_spectral_quasistatic {
             (
@@ -5577,6 +5588,7 @@ pub(crate) fn lower_fem_v2_mechanics(
             max_picard_iterations,
             picard_tolerance,
             mechanical_dt,
+            rho_inf: policy.rho_inf,
             materials_voigt_lab: materials,
             acoustic_drives,
             time_scheme,

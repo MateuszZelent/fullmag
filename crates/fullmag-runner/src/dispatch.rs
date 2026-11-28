@@ -3850,6 +3850,9 @@ fn execute_native_fem(
         provenance.mfem_version = Some(build_info.mfem_version);
         provenance.hypre_version = Some(build_info.hypre_version);
     }
+    if backend.has_cpu_mechanics() {
+        provenance.fem_mech_submesh_node_indices = Some(backend.copy_mech_vertex_to_parent()?);
+    }
     let mut artifacts = if let Some(writer) = artifact_writer {
         ArtifactRecorder::streaming(provenance.clone(), writer)
     } else {

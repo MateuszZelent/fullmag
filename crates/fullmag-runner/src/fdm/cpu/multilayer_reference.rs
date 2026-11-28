@@ -341,6 +341,7 @@ pub(crate) fn execute_reference_fdm_multilayer_with_checkpoint(
         fdm_fft_execution,
         fem_gpu_execution_receipt: None,
         fem_gpu_minimizer_execution_receipt: None,
+        fem_mech_submesh_node_indices: None,
         executed_physics_kinds: Vec::new(),
         executed_physics_module_ids: Vec::new(),
         execution_engine: "cpu_reference_multilayer".to_string(),

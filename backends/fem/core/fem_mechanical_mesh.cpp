@@ -931,6 +931,10 @@ bool MechanicalSubMeshSpace::resolve_boundary_conditions(
             }
         } else if (bc.bc_kind == 0u || bc.bc_kind == 3u) {
             // Free boundary or traction drive (handled via AcousticDriveAssembler).
+        } else {
+            error = "unrecognized FEM mechanical boundary condition bc_kind=" +
+                    std::to_string(bc.bc_kind);
+            return false;
         }
     }
 

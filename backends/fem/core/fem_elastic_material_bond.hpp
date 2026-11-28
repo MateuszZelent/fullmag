@@ -14,6 +14,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace fullmag::fem {
 
@@ -67,12 +68,20 @@ struct ElasticRegionMaterial {
     Vec3 easy_axis_lab{0.0, 0.0, 1.0};
     double kc1_j_m3 = 0.0;
 
-    // Optional per-object sponge ABL damping profile (added to eta_m in ABL layer).
+    // Optional per-object sponge ABL damping profile(s) (added to eta_m in ABL layer).
+    struct SpongeAblProfile {
+        double eta_max_per_s = 0.0;
+        double thickness_m = 0.0;
+        double exponent = 2.0;
+        uint32_t face_mask = 0u; // bit 0..5 = x-, x+, y-, y+, z-, z+
+        bool use_global_bbox = false;
+    };
     bool has_sponge_abl = false;
     double abl_eta_max_per_s = 0.0;
     double abl_thickness_m = 0.0;
     double abl_exponent = 2.0;
     uint32_t abl_face_mask = 0u; // bit 0..5 = x-, x+, y-, y+, z-, z+
+    std::vector<SpongeAblProfile> sponge_abls;
 };
 
 struct MelcherRotationalPointEval {

@@ -4731,8 +4731,55 @@ FULLMAG_FEM_API int fullmag_fem_solve_coupled_magnon_polaron_v1(
     fullmag_fem_magnon_polaron_result_v1 *out
 );
 
-/* ── Append-only Task 10 FEM CPU Mechanics Energies, Field Export & Probe ABI ── */
+/* ── Append-only Task 10 FEM CPU Mechanics Ext, Energies, Field Export & Probe ABI ── */
+#define FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION 1u
 #define FULLMAG_FEM_MECHANICS_ENERGIES_V1_ABI_VERSION 1u
+
+typedef struct fullmag_fem_sponge_abl_desc_v1 {
+    uint32_t region_marker;            /* 0 = all mechanical regions, else specific cell_marker */
+    uint32_t face_mask;                /* low 6 bits: x-,x+,y-,y+,z-,z+ */
+    double thickness_m;
+    double max_damping_per_s;
+    double exponent;
+} fullmag_fem_sponge_abl_desc_v1;
+
+typedef struct fullmag_fem_drive_envelope_desc_v1 {
+    uint32_t drive_index;              /* index into desc->acoustic_drives */
+    uint32_t env_kind;                 /* 0=None, 1=Constant, 2=Sinusoidal, 3=Pulse, 4=PiecewiseLinear, 5=Sinc, 6=Tabulated */
+    uint32_t interp_mode;              /* 0=Linear, 1=Previous */
+    uint32_t extrap_mode;              /* 0=Zero, 1=Hold, 2=Error */
+    double params[4];                  /* kind-specific parameters */
+    const double *times_s;             /* for PiecewiseLinear / Tabulated */
+    const double *values;              /* for PiecewiseLinear / Tabulated */
+    uint64_t point_count;
+} fullmag_fem_drive_envelope_desc_v1;
+
+typedef struct fullmag_fem_mech_load_desc_v1 {
+    uint32_t load_kind;                /* 1=BodyForce [fx,fy,fz], 2=PrescribedStress [sxx,syy,szz,syz,sxz,sxy] */
+    uint32_t region_marker;            /* 0 = all mechanical regions */
+    double values[6];
+} fullmag_fem_mech_load_desc_v1;
+
+typedef struct fullmag_fem_mechanics_ext_v1 {
+    uint32_t abi_version;              /* FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION */
+    uint32_t struct_size;              /* sizeof(fullmag_fem_mechanics_ext_v1) */
+    uint32_t use_mitc6_ans_eas;        /* 0 or 1 */
+    uint32_t use_b_bar_sri;            /* 0 or 1 */
+    uint32_t has_explicit_rho_inf;     /* 1 if desc->rho_inf is explicitly authored (allows 0.0!) */
+    uint32_t reserved_pad;
+    const fullmag_fem_sponge_abl_desc_v1 *sponge_abls;
+    uint64_t sponge_abl_count;
+    const fullmag_fem_drive_envelope_desc_v1 *drive_envelopes;
+    uint64_t drive_envelope_count;
+    const fullmag_fem_mech_load_desc_v1 *loads;
+    uint64_t load_count;
+} fullmag_fem_mechanics_ext_v1;
+
+FULLMAG_FEM_API int fullmag_fem_backend_configure_mechanics_ext_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc,
+    const fullmag_fem_mechanics_ext_v1 *ext
+);
 
 typedef struct fullmag_fem_mechanics_energies_v1 {
     uint32_t abi_version;

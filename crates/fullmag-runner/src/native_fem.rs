@@ -4514,17 +4514,55 @@ impl NativeFemBackend {
             fullmag_ir::FemMechanicalModeIR::Elastodynamics => 3,
         };
         let time_scheme_code: u32 = match mech.time_scheme {
-            fullmag_ir::FemMechanicalTimeSchemeIR::Quasistatic
-            | fullmag_ir::FemMechanicalTimeSchemeIR::GeneralizedAlpha
-            | fullmag_ir::FemMechanicalTimeSchemeIR::PrescribedStrain => 1,
+            fullmag_ir::FemMechanicalTimeSchemeIR::Quasistatic => 0,
+            fullmag_ir::FemMechanicalTimeSchemeIR::GeneralizedAlpha => 1,
             fullmag_ir::FemMechanicalTimeSchemeIR::CentralDifference => 2,
+            fullmag_ir::FemMechanicalTimeSchemeIR::PrescribedStrain => {
+                return Err(RunError {
+                    message: "PrescribedStrain time_scheme cannot be used for bidirectional FEM CPU mechanics".to_string(),
+                });
+            }
         };
+        if let Some(mdt) = mech.mechanical_dt {
+            if !mdt.is_finite() || mdt <= 0.0 {
+                return Err(RunError {
+                    message: format!("invalid mechanical_dt={mdt} for FEM CPU mechanics"),
+                });
+            }
+            match plan.fixed_timestep {
+                Some(dt_mag) => {
+                    if (mdt - dt_mag).abs() > 1e-12 * dt_mag.abs().max(mdt.abs()).max(1e-30) {
+                        return Err(RunError {
+                            message: format!(
+                                "fem_mechanical_subcycling_unsupported: mechanical_dt={mdt:.6e} differs from magnetic fixed_timestep={dt_mag:.6e}; explicit FEM mechanical subcycling is not implemented in Task 10"
+                            ),
+                        });
+                    }
+                }
+                None => {
+                    return Err(RunError {
+                        message: format!(
+                            "fem_mechanical_subcycling_unsupported: explicit mechanical_dt={mdt:.6e} with adaptive magnetic RK is not implemented in Task 10"
+                        ),
+                    });
+                }
+            }
+        }
         let solver_policy_code: u32 = match mech.requested_linear_solver {
-            fullmag_ir::FemMechanicalSolverKindIR::Auto
-            | fullmag_ir::FemMechanicalSolverKindIR::DirectCudssMkl
-            | fullmag_ir::FemMechanicalSolverKindIR::ExplicitLumpedMass => 0,
-            fullmag_ir::FemMechanicalSolverKindIR::PcgBoomeramgRbm => 4,
+            fullmag_ir::FemMechanicalSolverKindIR::Auto => 0,
+            fullmag_ir::FemMechanicalSolverKindIR::ExplicitLumpedMass => {
+                if mech.time_scheme != fullmag_ir::FemMechanicalTimeSchemeIR::CentralDifference {
+                    return Err(RunError {
+                        message: "ExplicitLumpedMass mechanical solver requires time_scheme=CentralDifference".to_string(),
+                    });
+                }
+                0
+            }
+            // Map DirectCudssMkl -> kFemMechSolverMklPardiso (2) so C++ fails closed until Task 12
+            // instead of silently falling back to Auto!
+            fullmag_ir::FemMechanicalSolverKindIR::DirectCudssMkl => 2,
             fullmag_ir::FemMechanicalSolverKindIR::MpiSuperluDistMumps => 3,
+            fullmag_ir::FemMechanicalSolverKindIR::PcgBoomeramgRbm => 4,
         };
 
         // Helper: resolve cell marker for an elastic object by object_id / geometry_name.
@@ -4811,8 +4849,108 @@ impl NativeFemBackend {
             }
         }
 
+        // Pack SpongeAbl absorbing boundaries (ext).
+        let mut sponge_abl_descs: Vec<ffi::fullmag_fem_sponge_abl_desc_v1> = Vec::new();
+        for abl in &mech.absorbing_boundaries {
+            if !abl.layer.enabled || abl.resolved_max_damping_per_s <= 0.0 {
+                continue;
+            }
+            let mut face_mask: u32 = 0;
+            match &abl.layer.geometry {
+                fullmag_ir::SpatialAbsorbingGeometryIR::Faces { faces } => {
+                    for face in faces {
+                        let bit = match face {
+                            fullmag_ir::AbsorbingBoundaryFaceIR::XMinus => 0u32,
+                            fullmag_ir::AbsorbingBoundaryFaceIR::XPlus => 1u32,
+                            fullmag_ir::AbsorbingBoundaryFaceIR::YMinus => 2u32,
+                            fullmag_ir::AbsorbingBoundaryFaceIR::YPlus => 3u32,
+                            fullmag_ir::AbsorbingBoundaryFaceIR::ZMinus => 4u32,
+                            fullmag_ir::AbsorbingBoundaryFaceIR::ZPlus => 5u32,
+                        };
+                        face_mask |= 1u32 << bit;
+                    }
+                }
+                other => {
+                    return Err(RunError {
+                        message: format!(
+                            "FEM CPU SpongeAbl geometry '{other:?}' is not supported; use cardinal Faces"
+                        ),
+                    });
+                }
+            }
+            if face_mask == 0 {
+                return Err(RunError {
+                    message: "FEM CPU SpongeAbl absorbing boundary has empty face list".to_string(),
+                });
+            }
+            let region_marker = match (abl.layer.frame, abl.object_id.as_deref()) {
+                (fullmag_ir::AbsorbingBoundaryFrameIR::Universe, _) => 0u32,
+                (fullmag_ir::AbsorbingBoundaryFrameIR::Object, Some(oid)) => {
+                    *object_to_marker.get(oid).ok_or_else(|| RunError {
+                        message: format!(
+                            "FEM CPU SpongeAbl targets unknown mechanical object '{oid}'"
+                        ),
+                    })?
+                }
+                (fullmag_ir::AbsorbingBoundaryFrameIR::Object, None) => 0u32,
+            };
+            let exponent = match abl.layer.profile {
+                fullmag_ir::AbsorbingBoundaryProfileIR::Linear => 1.0,
+                fullmag_ir::AbsorbingBoundaryProfileIR::Quadratic
+                | fullmag_ir::AbsorbingBoundaryProfileIR::Custom => 2.0,
+                fullmag_ir::AbsorbingBoundaryProfileIR::Smootherstep => 3.0,
+                fullmag_ir::AbsorbingBoundaryProfileIR::Logarithmic
+                | fullmag_ir::AbsorbingBoundaryProfileIR::Tanh => 2.0,
+            };
+            sponge_abl_descs.push(ffi::fullmag_fem_sponge_abl_desc_v1 {
+                region_marker,
+                face_mask,
+                thickness_m: abl.layer.total_width_m,
+                max_damping_per_s: abl.resolved_max_damping_per_s,
+                exponent,
+            });
+        }
+
+        // Pack static mechanical loads (BodyForce & PrescribedStress; fail closed on PrescribedStrain).
+        let mut load_descs: Vec<ffi::fullmag_fem_mech_load_desc_v1> = Vec::new();
+        for load in &mech.loads {
+            match load {
+                fullmag_ir::MechanicalLoadIR::BodyForce { f } => {
+                    load_descs.push(ffi::fullmag_fem_mech_load_desc_v1 {
+                        load_kind: 1,
+                        region_marker: 0,
+                        values: [f[0], f[1], f[2], 0.0, 0.0, 0.0],
+                    });
+                }
+                fullmag_ir::MechanicalLoadIR::PrescribedStress { stress } => {
+                    load_descs.push(ffi::fullmag_fem_mech_load_desc_v1 {
+                        load_kind: 2,
+                        region_marker: 0,
+                        values: *stress,
+                    });
+                }
+                fullmag_ir::MechanicalLoadIR::PrescribedStrain { .. } => {
+                    return Err(RunError {
+                        message: "MechanicalLoadIR::PrescribedStrain is incompatible with bidirectional FEM CPU mechanics (quasistatic/elastodynamics)".to_string(),
+                    });
+                }
+            }
+        }
+
+        // Pack acoustic drives + compiled temporal envelopes (including Tabulated + Extrapolation::Error!).
         let mut drive_descs: Vec<ffi::fullmag_fem_acoustic_drive_desc_v1> = Vec::new();
+        let mut drive_env_descs: Vec<ffi::fullmag_fem_drive_envelope_desc_v1> = Vec::new();
+        // Owned backing buffers for tabulated/piecewise-linear envelope arrays kept alive across FFI call.
+        let mut env_times_storage: Vec<Vec<f64>> = Vec::new();
+        let mut env_values_storage: Vec<Vec<f64>> = Vec::new();
+        struct PendingEnvPatch {
+            env_idx: usize,
+            storage_idx: usize,
+        }
+        let mut env_patches: Vec<PendingEnvPatch> = Vec::new();
+
         for resolved_drive in &mech.acoustic_drives {
+            let drive_idx = drive_descs.len() as u32;
             match &resolved_drive.drive {
                 fullmag_ir::AcousticDriveIR::IdtSurfaceTraction {
                     object_id,
@@ -4820,9 +4958,13 @@ impl NativeFemBackend {
                     center_m,
                     direction,
                     pitch_m,
+                    finger_pairs,
+                    metallization_ratio,
+                    aperture_m,
                     traction_amplitude_pa,
                     frequency_hz,
                     phase_rad,
+                    envelope,
                     ..
                 } => {
                     let dir_norm = (direction[0] * direction[0]
@@ -4845,13 +4987,13 @@ impl NativeFemBackend {
                             k_mag * direction[0] * inv_d,
                             k_mag * direction[1] * inv_d,
                             k_mag * direction[2] * inv_d,
-                            0.0,
-                            0.0,
+                            *aperture_m,
+                            *metallization_ratio,
                         ],
                         waveform_params: [
                             *frequency_hz,
                             *phase_rad,
-                            0.0,
+                            f64::from(*finger_pairs),
                             0.0,
                             0.0,
                             center_m[0],
@@ -4859,6 +5001,152 @@ impl NativeFemBackend {
                             center_m[2],
                         ],
                     });
+                    if let Some(env_ir) = envelope.as_ref() {
+                        use fullmag_engine::fdm::cpu::elastodynamics::absorbers_and_drives::{
+                            compile_time_envelope, CompiledTimeEnvelope,
+                        };
+                        let compiled = compile_time_envelope(env_ir).map_err(|err| RunError {
+                            message: format!(
+                                "FEM CPU acoustic drive envelope compilation failed: {err}"
+                            ),
+                        })?;
+                        match compiled {
+                            CompiledTimeEnvelope::Inline(fullmag_ir::TimeEnvelopeIR::Constant {
+                                value,
+                            }) => {
+                                drive_env_descs.push(ffi::fullmag_fem_drive_envelope_desc_v1 {
+                                    drive_index: drive_idx,
+                                    env_kind: 1,
+                                    interp_mode: 0,
+                                    extrap_mode: 0,
+                                    params: [value, 0.0, 0.0, 0.0],
+                                    times_s: std::ptr::null(),
+                                    values: std::ptr::null(),
+                                    point_count: 0,
+                                });
+                            }
+                            CompiledTimeEnvelope::Inline(
+                                fullmag_ir::TimeEnvelopeIR::Sinusoidal {
+                                    amplitude,
+                                    frequency_hz,
+                                    phase_rad,
+                                    offset,
+                                },
+                            ) => {
+                                drive_env_descs.push(ffi::fullmag_fem_drive_envelope_desc_v1 {
+                                    drive_index: drive_idx,
+                                    env_kind: 2,
+                                    interp_mode: 0,
+                                    extrap_mode: 0,
+                                    params: [amplitude, frequency_hz, phase_rad, offset],
+                                    times_s: std::ptr::null(),
+                                    values: std::ptr::null(),
+                                    point_count: 0,
+                                });
+                            }
+                            CompiledTimeEnvelope::Inline(fullmag_ir::TimeEnvelopeIR::Pulse {
+                                amplitude,
+                                t_on_s,
+                                t_off_s,
+                            }) => {
+                                drive_env_descs.push(ffi::fullmag_fem_drive_envelope_desc_v1 {
+                                    drive_index: drive_idx,
+                                    env_kind: 3,
+                                    interp_mode: 0,
+                                    extrap_mode: 0,
+                                    params: [amplitude, t_on_s, t_off_s, 0.0],
+                                    times_s: std::ptr::null(),
+                                    values: std::ptr::null(),
+                                    point_count: 0,
+                                });
+                            }
+                            CompiledTimeEnvelope::Inline(
+                                fullmag_ir::TimeEnvelopeIR::PiecewiseLinear { points },
+                            ) => {
+                                let ts: Vec<f64> = points.iter().map(|p| p.time_s).collect();
+                                let vs: Vec<f64> = points.iter().map(|p| p.value).collect();
+                                let storage_idx = env_times_storage.len();
+                                let count = ts.len() as u64;
+                                env_times_storage.push(ts);
+                                env_values_storage.push(vs);
+                                let env_idx = drive_env_descs.len();
+                                drive_env_descs.push(ffi::fullmag_fem_drive_envelope_desc_v1 {
+                                    drive_index: drive_idx,
+                                    env_kind: 4,
+                                    interp_mode: 0,
+                                    extrap_mode: 1,
+                                    params: [0.0; 4],
+                                    times_s: std::ptr::null(),
+                                    values: std::ptr::null(),
+                                    point_count: count,
+                                });
+                                env_patches.push(PendingEnvPatch {
+                                    env_idx,
+                                    storage_idx,
+                                });
+                            }
+                            CompiledTimeEnvelope::Inline(fullmag_ir::TimeEnvelopeIR::Sinc {
+                                amplitude,
+                                center_s,
+                                bandwidth_hz,
+                                offset,
+                            }) => {
+                                drive_env_descs.push(ffi::fullmag_fem_drive_envelope_desc_v1 {
+                                    drive_index: drive_idx,
+                                    env_kind: 5,
+                                    interp_mode: 0,
+                                    extrap_mode: 0,
+                                    params: [amplitude, center_s, bandwidth_hz, offset],
+                                    times_s: std::ptr::null(),
+                                    values: std::ptr::null(),
+                                    point_count: 0,
+                                });
+                            }
+                            CompiledTimeEnvelope::Inline(
+                                fullmag_ir::TimeEnvelopeIR::Tabulated { .. },
+                            ) => {
+                                return Err(RunError {
+                                    message: "tabulated time envelope was not materialized by compile_time_envelope".to_string(),
+                                });
+                            }
+                            CompiledTimeEnvelope::Tabulated {
+                                points,
+                                interpolation,
+                                extrapolation,
+                            } => {
+                                let ts: Vec<f64> = points.iter().map(|(t, _)| *t).collect();
+                                let vs: Vec<f64> = points.iter().map(|(_, v)| *v).collect();
+                                let storage_idx = env_times_storage.len();
+                                let count = ts.len() as u64;
+                                env_times_storage.push(ts);
+                                env_values_storage.push(vs);
+                                let interp_mode = match interpolation {
+                                    fullmag_ir::TimeEnvelopeInterpolationIR::Linear => 0u32,
+                                    fullmag_ir::TimeEnvelopeInterpolationIR::Previous => 1u32,
+                                };
+                                let extrap_mode = match extrapolation {
+                                    fullmag_ir::TimeEnvelopeExtrapolationIR::Zero => 0u32,
+                                    fullmag_ir::TimeEnvelopeExtrapolationIR::Hold => 1u32,
+                                    fullmag_ir::TimeEnvelopeExtrapolationIR::Error => 2u32,
+                                };
+                                let env_idx = drive_env_descs.len();
+                                drive_env_descs.push(ffi::fullmag_fem_drive_envelope_desc_v1 {
+                                    drive_index: drive_idx,
+                                    env_kind: 6,
+                                    interp_mode,
+                                    extrap_mode,
+                                    params: [0.0; 4],
+                                    times_s: std::ptr::null(),
+                                    values: std::ptr::null(),
+                                    point_count: count,
+                                });
+                                env_patches.push(PendingEnvPatch {
+                                    env_idx,
+                                    storage_idx,
+                                });
+                            }
+                        }
+                    }
                 }
                 fullmag_ir::AcousticDriveIR::PicosecondLaserStrain {
                     object_id,
@@ -4868,6 +5156,7 @@ impl NativeFemBackend {
                     spot_radius_m,
                     t0_s,
                     tau_rise_s,
+                    tau_cool_s,
                     ..
                 } => {
                     drive_descs.push(ffi::fullmag_fem_acoustic_drive_desc_v1 {
@@ -4883,7 +5172,16 @@ impl NativeFemBackend {
                             *absorption_depth_m,
                             spot_radius_m.unwrap_or(0.0),
                         ],
-                        waveform_params: [0.0, 0.0, 0.0, *tau_rise_s, *t0_s, 0.0, 0.0, 0.0],
+                        waveform_params: [
+                            *tau_cool_s,
+                            0.0,
+                            0.0,
+                            *tau_rise_s,
+                            *t0_s,
+                            0.0,
+                            0.0,
+                            0.0,
+                        ],
                     });
                 }
                 fullmag_ir::AcousticDriveIR::HarmonicSurfaceTraction {
@@ -4892,6 +5190,11 @@ impl NativeFemBackend {
                     traction_phasor_pa,
                     ..
                 } => {
+                    if traction_phasor_pa.iter().any(|c| c[1].abs() > 0.0) {
+                        return Err(RunError {
+                            message: "fem_harmonic_traction_complex_phasor_unsupported_in_time_domain: HarmonicSurfaceTraction with non-zero imaginary phasor requires frequency-domain solver".to_string(),
+                        });
+                    }
                     drive_descs.push(ffi::fullmag_fem_acoustic_drive_desc_v1 {
                         drive_kind: 3,
                         target_marker: encode_surface_marker(surface, Some(object_id.as_str()))?,
@@ -4910,6 +5213,11 @@ impl NativeFemBackend {
                 }
             }
         }
+        // Patch pointers AFTER all storage Vecs have finished growing!
+        for patch in &env_patches {
+            drive_env_descs[patch.env_idx].times_s = env_times_storage[patch.storage_idx].as_ptr();
+            drive_env_descs[patch.env_idx].values = env_values_storage[patch.storage_idx].as_ptr();
+        }
 
         let desc = ffi::fullmag_fem_mechanics_desc_v1 {
             abi_version: ffi::FULLMAG_FEM_MECHANICS_DESC_V1_ABI_VERSION,
@@ -4918,7 +5226,7 @@ impl NativeFemBackend {
             displacement_order: plan.fe_order.clamp(1, 2) as u32,
             time_scheme: time_scheme_code,
             linear_solver_policy: solver_policy_code,
-            rho_inf: 0.8,
+            rho_inf: mech.rho_inf.unwrap_or(0.8),
             mech_rel_tol: mech.picard_tolerance.unwrap_or(1e-10),
             dt_refactor_min_ratio: 0.80,
             dt_refactor_max_ratio: 1.25,
@@ -4941,13 +5249,76 @@ impl NativeFemBackend {
             },
             acoustic_drive_count: drive_descs.len() as u64,
         };
+        let ext = ffi::fullmag_fem_mechanics_ext_v1 {
+            abi_version: ffi::FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_mechanics_ext_v1>() as u32,
+            use_mitc6_ans_eas: u32::from(mech.use_mitc6_ans_eas),
+            use_b_bar_sri: u32::from(mech.use_b_bar_sri),
+            has_explicit_rho_inf: u32::from(mech.rho_inf.is_some()),
+            reserved_pad: 0,
+            sponge_abls: if sponge_abl_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                sponge_abl_descs.as_ptr()
+            },
+            sponge_abl_count: sponge_abl_descs.len() as u64,
+            drive_envelopes: if drive_env_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                drive_env_descs.as_ptr()
+            },
+            drive_envelope_count: drive_env_descs.len() as u64,
+            loads: if load_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                load_descs.as_ptr()
+            },
+            load_count: load_descs.len() as u64,
+        };
 
-        let rc = unsafe { ffi::fullmag_fem_backend_configure_mechanics_v1(self.handle, &desc) };
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_configure_mechanics_ext_v1(self.handle, &desc, &ext)
+        };
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("FEM CPU mechanics configuration failed"));
         }
         self.has_cpu_mechanics = true;
         Ok(())
+    }
+
+    pub(crate) fn copy_mech_vertex_to_parent(&self) -> Result<Vec<u32>, RunError> {
+        if !self.has_cpu_mechanics {
+            return Err(RunError {
+                message: "FEM CPU mech_vertex_to_parent requested without active mechanics runtime"
+                    .to_string(),
+            });
+        }
+        let mut count: u64 = 0;
+        let rc_query = unsafe {
+            ffi::fullmag_fem_backend_copy_mech_vertex_to_parent_v1(
+                self.handle,
+                std::ptr::null_mut(),
+                0,
+                &mut count,
+            )
+        };
+        if rc_query != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM CPU mech_vertex_to_parent count query failed"));
+        }
+        let mut indices = vec![0u32; count as usize];
+        let mut copied: u64 = 0;
+        let rc_copy = unsafe {
+            ffi::fullmag_fem_backend_copy_mech_vertex_to_parent_v1(
+                self.handle,
+                indices.as_mut_ptr(),
+                indices.len() as u64,
+                &mut copied,
+            )
+        };
+        if rc_copy != ffi::FULLMAG_FEM_OK || copied != count {
+            return Err(self.last_error_or("FEM CPU mech_vertex_to_parent copy failed"));
+        }
+        Ok(indices)
     }
 
     fn apply_mechanics_energies_to_step_stats(
@@ -4997,6 +5368,15 @@ impl NativeFemBackend {
             return Err(self.last_error_or("FEM CPU mechanics energy/count query failed"));
         }
         let n_mech = energies.mech_vertex_count as usize;
+        let v2p = self.copy_mech_vertex_to_parent()?;
+        if v2p.len() != n_mech {
+            return Err(RunError {
+                message: format!(
+                    "FEM CPU mechanics submesh vertex count mismatch: energies reports {n_mech}, mech_vertex_to_parent reports {}",
+                    v2p.len()
+                ),
+            });
+        }
         let (field_kind, comps, order) = match name {
             "u" => (0u32, 3usize, "xyz"),
             "u_dot" => (1u32, 3usize, "xyz"),

@@ -123,11 +123,21 @@ public:
     uint32_t time_scheme() const noexcept { return time_scheme_; }
     double dt_cfl_s() const noexcept { return dt_cfl_s_; }
     double rho_inf() const noexcept { return rho_inf_; }
+    uint32_t dt_refactor_count() const noexcept { return dt_refactor_count_; }
     bool is_explicit() const noexcept {
         return time_scheme_ == kFemMechSchemeCentralDifference;
     }
 
 private:
+    bool assemble_base_rhs(
+        double t_s,
+        double dt_for_fdt_s,
+        const double *m_parent_soa,
+        uint32_t n_parent_nodes,
+        const mfem::Vector *f_ext_opt,
+        mfem::Vector &out_f,
+        std::string &error) const;
+
     bool assemble_total_rhs(
         double t_s,
         double dt_for_fdt_s,
@@ -143,6 +153,7 @@ private:
     const MechanicalSubMeshSpace *mesh_space_ = nullptr;
     FemElasticOperators *ops_ = nullptr;
     MechanicalConstraintSet constraints_{};
+    NodalRotationConstraintPlan roller_plan_{};
     FemMechanicalSolverPolicy policy_{};
     const AcousticDriveAssembler *drives_ = nullptr;
     AdeCfsPmlState *pml_state_ = nullptr;
@@ -163,8 +174,9 @@ private:
     bool initialized_accel_ = false;
     double current_time_s_ = 0.0;
 
-    // Cached K_eff for constant-dt Generalized-alpha steps (when K_rot is inactive).
+    // Cached K_eff (already rotated into roller_plan_ frame when oblique rollers exist).
     double cached_keff_dt_ = -1.0;
+    uint32_t dt_refactor_count_ = 0u;
     std::unique_ptr<mfem::SparseMatrix> cached_keff_;
 };
 

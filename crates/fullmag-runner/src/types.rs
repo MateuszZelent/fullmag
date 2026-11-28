@@ -4676,6 +4676,10 @@ pub struct ExecutionProvenance {
     /// Native accounting for accepted PG-BB/NCG steps, without RK operators.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_gpu_minimizer_execution_receipt: Option<FemGpuMinimizerExecutionReceipt>,
+    /// Parent-mesh vertex indices corresponding 1:1 with FEM mechanical SubMesh vertices
+    /// (used for `scope: "mech_submesh"` snapshot metadata and FMVP v5 ExplicitNodeIndices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_mech_submesh_node_indices: Option<Vec<u32>>,
     /// Legacy compatibility observations retained for historical artifacts.
     /// Physics-graph realization must never infer an executed module from a
     /// kind-only observation.

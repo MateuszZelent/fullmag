@@ -3997,9 +3997,58 @@ extern "C" {
     ) -> i32;
 }
 
-// ── Append-only Task 10 FEM CPU Mechanics Energies, Field Export & Probe ABI ──
+// ── Append-only Task 10 FEM CPU Mechanics Ext, Energies, Field Export & Probe ABI ──
 
+pub const FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION: u32 = 1;
 pub const FULLMAG_FEM_MECHANICS_ENERGIES_V1_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct fullmag_fem_sponge_abl_desc_v1 {
+    pub region_marker: u32,
+    pub face_mask: u32,
+    pub thickness_m: f64,
+    pub max_damping_per_s: f64,
+    pub exponent: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_drive_envelope_desc_v1 {
+    pub drive_index: u32,
+    pub env_kind: u32,
+    pub interp_mode: u32,
+    pub extrap_mode: u32,
+    pub params: [f64; 4],
+    pub times_s: *const f64,
+    pub values: *const f64,
+    pub point_count: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct fullmag_fem_mech_load_desc_v1 {
+    pub load_kind: u32,
+    pub region_marker: u32,
+    pub values: [f64; 6],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_mechanics_ext_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub use_mitc6_ans_eas: u32,
+    pub use_b_bar_sri: u32,
+    pub has_explicit_rho_inf: u32,
+    pub reserved_pad: u32,
+    pub sponge_abls: *const fullmag_fem_sponge_abl_desc_v1,
+    pub sponge_abl_count: u64,
+    pub drive_envelopes: *const fullmag_fem_drive_envelope_desc_v1,
+    pub drive_envelope_count: u64,
+    pub loads: *const fullmag_fem_mech_load_desc_v1,
+    pub load_count: u64,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -4016,6 +4065,11 @@ pub struct fullmag_fem_mechanics_energies_v1 {
 }
 
 extern "C" {
+    pub fn fullmag_fem_backend_configure_mechanics_ext_v1(
+        handle: *mut fullmag_fem_backend,
+        desc: *const fullmag_fem_mechanics_desc_v1,
+        ext: *const fullmag_fem_mechanics_ext_v1,
+    ) -> i32;
     pub fn fullmag_fem_backend_get_mechanics_energies_v1(
         handle: *mut fullmag_fem_backend,
         out_energies: *mut fullmag_fem_mechanics_energies_v1,

@@ -7803,17 +7803,42 @@ int fullmag_fem_backend_configure_mechanics_v1(
     fullmag_fem_backend *handle,
     const fullmag_fem_mechanics_desc_v1 *desc
 ) {
+    return fullmag_fem_backend_configure_mechanics_ext_v1(handle, desc, nullptr);
+}
+
+int fullmag_fem_backend_configure_mechanics_ext_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_mechanics_desc_v1 *desc,
+    const fullmag_fem_mechanics_ext_v1 *ext
+) {
     if (handle == nullptr) {
         fullmag_fem_set_global_error(
-            "fullmag_fem_backend_configure_mechanics_v1 received null handle");
+            "fullmag_fem_backend_configure_mechanics_ext_v1 received null handle");
         return FULLMAG_FEM_ERR_INVALID;
     }
     if (!validate_fem_mechanics_desc_v1(
-            handle, desc, "fullmag_fem_backend_configure_mechanics_v1")) {
+            handle, desc, "fullmag_fem_backend_configure_mechanics_ext_v1")) {
         return FULLMAG_FEM_ERR_INVALID;
     }
+    if (ext != nullptr) {
+        if (ext->abi_version != FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION ||
+            ext->struct_size != sizeof(fullmag_fem_mechanics_ext_v1)) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_configure_mechanics_ext_v1 received unsupported ext abi_version or struct_size");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        if ((ext->sponge_abl_count > 0 && ext->sponge_abls == nullptr) ||
+            (ext->drive_envelope_count > 0 && ext->drive_envelopes == nullptr) ||
+            (ext->load_count > 0 && ext->loads == nullptr)) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_configure_mechanics_ext_v1 received null ext array pointer with non-zero count");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
     std::string error;
-    if (!fullmag::fem::configure_cpu_mechanics_from_abi(handle->context, *desc, error)) {
+    if (!fullmag::fem::configure_cpu_mechanics_from_abi(handle->context, *desc, ext, error)) {
         fullmag_fem_set_handle_error(handle, error);
         if (error.find("pending_task11") != std::string::npos ||
             error.find("pending_task12") != std::string::npos ||
@@ -7871,7 +7896,10 @@ int fullmag_fem_backend_get_mechanics_solver_stats_v1(
     *out_dt_refactor_count = 0;
     *out_max_rel_residual = 0.0;
     if (handle->context.cpu_mechanics != nullptr && handle->context.cpu_mechanics->active) {
-        *out_max_rel_residual = handle->context.cpu_mechanics->elastic_residual_norm;
+        const auto &rt = *handle->context.cpu_mechanics;
+        *out_max_pcg_iters = rt.max_pcg_iters;
+        *out_dt_refactor_count = rt.dt_refactor_count;
+        *out_max_rel_residual = rt.elastic_residual_norm;
         handle->last_error.clear();
         return FULLMAG_FEM_OK;
     }

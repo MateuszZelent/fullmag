@@ -217,7 +217,7 @@ bool compute_effective_fields_for_magnetization(
         }
 
         if (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active) {
-            if (!evaluate_cpu_mechanics_h_mel(ctx, m_xyz, h_eff_xyz, error)) {
+            if (!evaluate_cpu_mechanics_h_mel(ctx, m_xyz, evaluation_time_s, h_eff_xyz, error)) {
                 return false;
             }
         } else if (ctx.magnetoelastic.enabled) {

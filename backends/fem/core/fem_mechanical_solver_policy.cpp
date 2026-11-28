@@ -32,9 +32,38 @@ bool resolve_fem_mechanical_cpu_solver_policy(
         return false;
     }
 
+    if (time_scheme == kFemMechSchemeTangentPlaneImex) {
+        error =
+            "fem_tangent_plane_imex_unsupported: TangentPlaneImex time scheme is not implemented "
+            "in Task 10 CPU mechanics and fails closed";
+        return false;
+    }
+    if (mechanical_mode == kFemMechModeQuasistatic) {
+        if (time_scheme != kFemMechSchemeQuasistatic) {
+            error =
+                "FEM quasistatic mechanics requires time_scheme=Quasistatic (0); "
+                "got incompatible time_scheme";
+            return false;
+        }
+    } else if (mechanical_mode == kFemMechModeElastodynamic) {
+        if (time_scheme != kFemMechSchemeGeneralizedAlpha &&
+            time_scheme != kFemMechSchemeCentralDifference) {
+            error =
+                "FEM elastodynamics requires time_scheme=GeneralizedAlpha (1) or "
+                "CentralDifference (2)";
+            return false;
+        }
+    }
+
     if (requested_linear_solver == kFemMechSolverCudssDirect) {
         error =
             "fem_gpu_mechanics_pending_task11: cuDSS direct mechanical solver is reserved for Task 11";
+        return false;
+    }
+    if (requested_linear_solver == kFemMechSolverMklPardiso) {
+        error =
+            "fem_mkl_pardiso_mechanics_pending_task12: oneMKL PARDISO direct mechanical solver "
+            "is reserved for Task 12 and fails closed in Task 10";
         return false;
     }
     if (requested_linear_solver == kFemMechSolverMumps) {
@@ -55,20 +84,6 @@ bool resolve_fem_mechanical_cpu_solver_policy(
         out_policy.resolved_kind = FemMechanicalCpuSolverKind::HyprePcgBoomerAmgElasticity;
         out_policy.use_amg_elasticity_options = true;
         out_policy.label = "cpu_hypre_pcg_boomeramg_elasticity";
-        return true;
-    }
-
-    if (requested_linear_solver == kFemMechSolverMklPardiso) {
-        // Single-process CPU direct baseline in Task 10 (oneMKL PARDISO wired in Task 12).
-        if (mechanical_dof_count <= 4500u) {
-            out_policy.resolved_kind = FemMechanicalCpuSolverKind::SparseDirectCpuFallback;
-            out_policy.use_amg_elasticity_options = false;
-            out_policy.label = "cpu_sparse_direct_ldlt_baseline";
-        } else {
-            out_policy.resolved_kind = FemMechanicalCpuSolverKind::HyprePcgBoomerAmgElasticity;
-            out_policy.use_amg_elasticity_options = true;
-            out_policy.label = "cpu_hypre_pcg_boomeramg_elasticity";
-        }
         return true;
     }
 

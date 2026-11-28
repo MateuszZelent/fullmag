@@ -20,6 +20,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -31,17 +32,34 @@
 
 namespace fullmag::fem {
 
+struct SpatialMagneticFieldViews {
+    const double *ms_node = nullptr;
+    uint32_t ms_node_len = 0u;
+    const double *ms_elem = nullptr;
+    uint32_t ms_elem_len = 0u;
+    const double *ku1_node = nullptr;
+    uint32_t ku1_node_len = 0u;
+    const double *ku2_node = nullptr;
+    uint32_t ku2_node_len = 0u;
+    const double *kc1_node = nullptr;
+    uint32_t kc1_node_len = 0u;
+    const double *ea_x_node = nullptr;
+    const double *ea_y_node = nullptr;
+    const double *ea_z_node = nullptr;
+    uint32_t ea_node_len = 0u;
+};
+
 struct MechanicalFieldSnapshotBuffers {
-    uint32_t n_parent_nodes = 0u;
-    std::vector<double> u_xyz;         // 3 * n_parent_nodes (AoS [ux, uy, uz])
-    std::vector<double> u_dot_xyz;     // 3 * n_parent_nodes
-    std::vector<double> eps_ten_6;     // 6 * n_parent_nodes (tensor shear: xx,yy,zz,yz,xz,xy)
-    std::vector<double> sigma_6;       // 6 * n_parent_nodes (total symmetric stress Pa)
-    std::vector<double> eden_el;       // n_parent_nodes [J/m^3]
-    std::vector<double> eden_mel;      // n_parent_nodes [J/m^3]
-    std::vector<double> eden_kin_el;   // n_parent_nodes [J/m^3]
-    std::vector<double> omega_rot_3;   // 3 * n_parent_nodes ([omega_yz, omega_xz, omega_xy])
-    std::vector<double> sigma_rot_3;   // 3 * n_parent_nodes ([sigma_rot_yz, sigma_rot_xz, sigma_rot_xy])
+    uint32_t n_mech_vertices = 0u;
+    std::vector<double> u_xyz;         // 3 * n_mech_vertices (AoS [ux, uy, uz], submesh vertex order)
+    std::vector<double> u_dot_xyz;     // 3 * n_mech_vertices
+    std::vector<double> eps_ten_6;     // 6 * n_mech_vertices (tensor shear: xx,yy,zz,yz,xz,xy)
+    std::vector<double> sigma_6;       // 6 * n_mech_vertices (total symmetric stress Pa)
+    std::vector<double> eden_el;       // n_mech_vertices [J/m^3]
+    std::vector<double> eden_mel;      // n_mech_vertices [J/m^3]
+    std::vector<double> eden_kin_el;   // n_mech_vertices [J/m^3]
+    std::vector<double> omega_rot_3;   // 3 * n_mech_vertices ([omega_yz, omega_xz, omega_xy])
+    std::vector<double> sigma_rot_3;   // 3 * n_mech_vertices ([sigma_rot_yz, sigma_rot_xz, sigma_rot_xy])
 
     double e_el_j = 0.0;
     double e_kin_el_j = 0.0;
@@ -106,6 +124,21 @@ public:
         bool use_b_bar_sri,
         std::string &error);
 
+    /// Attach optional views of spatially varying magnetic material fields on parent mesh
+    /// (Ms_field, Ms_element_field, Ku_field, Ku2_field, Kc1_field, uniaxial_axis_*_field).
+    void set_spatial_magnetic_fields(const SpatialMagneticFieldViews &views);
+
+    /// Sample exact discrete Kelvin-Voigt FDT thermal force on element elem_idx using the
+    /// IDENTICAL element strain operator as assemble_base_matrices (MITC6/ANS+EAS-1 with exact
+    /// Schur projection on Prism6, B-bar on Tet10/Hex8, or standard B).
+    bool sample_element_kv_fdt_force(
+        int elem_idx,
+        const Mat6 &l_eta,
+        double sqrt_2kbt_over_dt,
+        const std::function<double()> &sample_standard_normal,
+        mfem::Array<int> &out_vdofs,
+        std::vector<double> &out_fe_loc) const;
+
     /// Assemble consistent M, positive lumped M_L, stiffness K, and damping D.
     bool assemble_base_matrices(std::string &error);
 
@@ -141,7 +174,8 @@ public:
     double compute_elastic_energy(const mfem::Vector &u_mech) const;
     double compute_kinetic_energy(const mfem::Vector &v_mech, bool use_lumped_mass = false) const;
 
-    /// Reconstruct all nodal mechanical fields mapped onto parent nodes (air nodes = 0).
+    /// Reconstruct all nodal mechanical fields strictly in submesh vertex ordering
+    /// (length = n_mech_vertices * comps, matching mech_vertex_to_parent for airbox export).
     bool reconstruct_mechanical_fields(
         const double *m_parent_soa,
         uint32_t n_parent_nodes,
@@ -188,10 +222,17 @@ private:
     bool element_uses_mitc6_eas1(mfem::Geometry::Type geom) const noexcept;
     bool element_uses_b_bar(mfem::Geometry::Type geom, const ElasticRegionMaterial &mat) const noexcept;
     double evaluate_sponge_abl_eta(int elem_idx, const Vec3 &x_phys, const ElasticRegionMaterial &mat) const noexcept;
+    bool has_spatial_anisotropy_fields() const noexcept;
+    ElasticRegionMaterial resolve_local_material_at_qp(
+        int elem_idx,
+        const mfem::Array<int> &elem_verts,
+        const mfem::Vector &m_shape,
+        const ElasticRegionMaterial &base_mat) const noexcept;
 
     const MechanicalSubMeshSpace *mesh_space_ = nullptr;
     std::unordered_map<uint32_t, ElasticRegionMaterial> materials_by_marker_;
     MechanicalConstraintSet constraints_;
+    SpatialMagneticFieldViews spatial_mag_{};
     bool use_mitc6_ans_eas_ = false;
     bool use_b_bar_sri_ = false;
     bool has_any_rotation_ = false;

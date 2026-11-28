@@ -64,6 +64,9 @@ bool GeneralizedAlphaStepper::initialize(
     beta_ = 0.25 * d_ag * d_ag;
 
     const int n = ops_->n_vdofs();
+    if (!build_oblique_roller_rotation_plan(n, constraints_, roller_plan_, error)) {
+        return false;
+    }
     u_.SetSize(n);
     v_.SetSize(n);
     a_.SetSize(n);
@@ -75,6 +78,7 @@ bool GeneralizedAlphaStepper::initialize(
     initialized_accel_ = false;
     current_time_s_ = 0.0;
     cached_keff_dt_ = -1.0;
+    dt_refactor_count_ = 0u;
     cached_keff_.reset();
 
     dt_cfl_s_ = estimate_spectral_cfl_dt();
@@ -170,6 +174,11 @@ void GeneralizedAlphaStepper::enforce_essential_bcs_on_state() {
             a_(d) = 0.0;
         }
     }
+    if (!roller_plan_.node_roller_normals.empty()) {
+        project_vector_oblique_rollers(roller_plan_, u_);
+        project_vector_oblique_rollers(roller_plan_, v_);
+        project_vector_oblique_rollers(roller_plan_, a_);
+    }
 }
 
 void GeneralizedAlphaStepper::set_initial_state(const mfem::Vector &u0, const mfem::Vector &v0) {
@@ -184,13 +193,12 @@ void GeneralizedAlphaStepper::set_initial_state(const mfem::Vector &u0, const mf
     enforce_essential_bcs_on_state();
 }
 
-bool GeneralizedAlphaStepper::assemble_total_rhs(
+bool GeneralizedAlphaStepper::assemble_base_rhs(
     double t_s,
     double dt_for_fdt_s,
     const double *m_parent_soa,
     uint32_t n_parent_nodes,
     const mfem::Vector *f_ext_opt,
-    const mfem::Vector &u_for_pml,
     mfem::Vector &out_f,
     std::string &error) const
 {
@@ -220,6 +228,22 @@ bool GeneralizedAlphaStepper::assemble_total_rhs(
         mfem::Vector f_th(n);
         fdt_noise_->sample_thermal_force(dt_for_fdt_s, f_th);
         out_f += f_th;
+    }
+    return true;
+}
+
+bool GeneralizedAlphaStepper::assemble_total_rhs(
+    double t_s,
+    double dt_for_fdt_s,
+    const double *m_parent_soa,
+    uint32_t n_parent_nodes,
+    const mfem::Vector *f_ext_opt,
+    const mfem::Vector &u_for_pml,
+    mfem::Vector &out_f,
+    std::string &error) const
+{
+    if (!assemble_base_rhs(t_s, dt_for_fdt_s, m_parent_soa, n_parent_nodes, f_ext_opt, out_f, error)) {
+        return false;
     }
     if (pml_state_ != nullptr && pml_state_->is_enabled()) {
         pml_state_->add_pml_rhs_correction(u_for_pml, out_f);
@@ -271,21 +295,43 @@ bool GeneralizedAlphaStepper::initialize_acceleration(
     } else {
         ops_->damping_matrix().Mult(v_, tmp);
         r0 -= tmp;
-        std::vector<double> zero_ess(constraints_.essential_dofs.size(), 0.0);
         double rel_res = 0.0;
         int iters = 0;
-        if (!solve_cpu_spd_linear_system(
-                ops_->mass_matrix(),
-                r0,
-                constraints_.essential_dofs,
-                zero_ess,
-                policy_,
-                &ops_->u_fespace(),
-                a_,
-                rel_res,
-                iters,
-                error)) {
-            return false;
+        if (roller_plan_.node_rotations.empty()) {
+            std::vector<double> zero_ess(roller_plan_.rotated_ess_dofs.size(), 0.0);
+            if (!solve_cpu_spd_linear_system(
+                    ops_->mass_matrix(),
+                    r0,
+                    roller_plan_.rotated_ess_dofs,
+                    zero_ess,
+                    policy_,
+                    &ops_->u_fespace(),
+                    a_,
+                    rel_res,
+                    iters,
+                    error)) {
+                return false;
+            }
+        } else {
+            mfem::SparseMatrix m_rot;
+            apply_nodal_rotations_to_sparse_matrix(ops_->mass_matrix(), roller_plan_.node_rotations, m_rot);
+            mfem::Vector r0_rot, a_rot;
+            rotate_vector_lab_to_local(roller_plan_.node_rotations, r0, r0_rot);
+            std::vector<double> zero_ess(roller_plan_.rotated_ess_dofs.size(), 0.0);
+            if (!solve_cpu_spd_linear_system(
+                    m_rot,
+                    r0_rot,
+                    roller_plan_.rotated_ess_dofs,
+                    zero_ess,
+                    policy_,
+                    &ops_->u_fespace(),
+                    a_rot,
+                    rel_res,
+                    iters,
+                    error)) {
+                return false;
+            }
+            rotate_vector_local_to_lab(roller_plan_.node_rotations, a_rot, a_);
         }
     }
 
@@ -359,6 +405,9 @@ bool GeneralizedAlphaStepper::advance_step(
                 u_(i) += dt_s * v_half(i);
             }
         }
+        if (!roller_plan_.node_roller_normals.empty()) {
+            project_vector_oblique_rollers(roller_plan_, v_half);
+        }
         enforce_essential_bcs_on_state();
 
         // Advance displacement-form ADE-CFS-PML memory variables synchronously to t^{n+1}
@@ -401,6 +450,7 @@ bool GeneralizedAlphaStepper::advance_step(
                 v_(i) = v_half(i) + 0.5 * dt_s * a_(i);
             }
         }
+        enforce_essential_bcs_on_state();
         f_prev_ = f_next;
 
         current_time_s_ = t_next_s;
@@ -433,7 +483,7 @@ bool GeneralizedAlphaStepper::advance_step(
         u_pred(i) = u_(i) + dt_s * v_(i) + dt_s * dt_s * half_m_beta * a_(i);
         v_pred(i) = v_(i) + dt_s * one_m_gamma * a_(i);
     }
-    // Enforce zero predictor acceleration/velocity on essential DOFs.
+    // Enforce zero predictor acceleration/velocity on essential DOFs and oblique rollers.
     for (size_t k = 0; k < constraints_.essential_dofs.size(); ++k) {
         const int d = constraints_.essential_dofs[k];
         if (d >= 0 && d < n) {
@@ -443,14 +493,19 @@ bool GeneralizedAlphaStepper::advance_step(
             v_pred(d) = 0.0;
         }
     }
+    if (!roller_plan_.node_roller_normals.empty()) {
+        project_vector_oblique_rollers(roller_plan_, u_pred);
+        project_vector_oblique_rollers(roller_plan_, v_pred);
+    }
 
-    mfem::Vector f_next(n);
-    if (!assemble_total_rhs(
-            t_next_s, dt_s, m_next_soa, n_parent_nodes, f_ext_next_opt, u_pred, f_next, error)) {
+    // Assemble base RHS once (magnetoelastic + external + drives + FDT noise), without PML correction.
+    mfem::Vector f_base_next(n);
+    if (!assemble_base_rhs(
+            t_next_s, dt_s, m_next_soa, n_parent_nodes, f_ext_next_opt, f_base_next, error)) {
         return false;
     }
 
-    // Build or reuse K_eff [kg].
+    // Build or reuse K_eff [kg] (pre-rotated into roller_plan_ frame when oblique rollers are present).
     std::unique_ptr<mfem::SparseMatrix> k_eff_tmp;
     const mfem::SparseMatrix *k_eff_ptr = nullptr;
     const bool can_cache = !ops_->has_any_rotation();
@@ -467,6 +522,12 @@ bool GeneralizedAlphaStepper::advance_step(
             keff = std::move(keff2);
         }
         keff->Finalize();
+        if (!roller_plan_.node_rotations.empty()) {
+            auto keff_rot = std::make_unique<mfem::SparseMatrix>();
+            apply_nodal_rotations_to_sparse_matrix(*keff, roller_plan_.node_rotations, *keff_rot);
+            keff = std::move(keff_rot);
+        }
+        dt_refactor_count_ += 1u;
         if (can_cache) {
             cached_keff_ = std::move(keff);
             cached_keff_dt_ = dt_s;
@@ -477,12 +538,11 @@ bool GeneralizedAlphaStepper::advance_step(
         }
     }
 
-    // RHS: r_eff = c_f * f^{n+1} + alpha_f * f^n - alpha_m * M A^n
-    //              - D (c_f * u_dot_pred + alpha_f * V^n)
-    //              - K_tot (c_f * u_pred + alpha_f * U^n)
-    mfem::Vector r_eff(n);
+    // Precompute the PML-independent portion of r_eff:
+    //   r_static = alpha_f * f^n - alpha_m * M A^n - D v_alpha - K_tot u_alpha
+    mfem::Vector r_static(n);
     for (int i = 0; i < n; ++i) {
-        r_eff(i) = c_f * f_next(i) + alpha_f_ * f_prev_(i);
+        r_static(i) = alpha_f_ * f_prev_(i);
     }
     mfem::Vector tmp(n);
     mfem::Vector u_alpha(n);
@@ -492,46 +552,116 @@ bool GeneralizedAlphaStepper::advance_step(
         v_alpha(i) = c_f * v_pred(i) + alpha_f_ * v_(i);
     }
     ops_->mass_matrix().Mult(a_, tmp);
-    r_eff.Add(-alpha_m_, tmp);
+    r_static.Add(-alpha_m_, tmp);
     ops_->damping_matrix().Mult(v_alpha, tmp);
-    r_eff -= tmp;
+    r_static -= tmp;
     ops_->stiffness_matrix().Mult(u_alpha, tmp);
-    r_eff -= tmp;
+    r_static -= tmp;
     if (ops_->k_rot_matrix() != nullptr) {
         ops_->k_rot_matrix()->Mult(u_alpha, tmp);
-        r_eff -= tmp;
+        r_static -= tmp;
     }
 
+    const bool pml_active = (pml_state_ != nullptr && pml_state_->is_enabled());
+    const AdeCfsPmlState::Backup pml_before = pml_active ? pml_state_->save_state() : AdeCfsPmlState::Backup{};
+    // When ADE-CFS-PML is active, perform 2 predictor-corrector fixed-point passes reusing k_eff_ptr
+    // so psi^{n+1} and p_v^{n+1} are strictly synchronized with (U^{n+1}, V^{n+1}) (zero 1-step splitting lag!).
+    const int n_passes = pml_active ? 3 : 1;
+
+    mfem::Vector u_trial(u_pred);
+    mfem::Vector v_trial(v_pred);
     mfem::Vector a_next(n);
-    std::vector<double> zero_ess(constraints_.essential_dofs.size(), 0.0);
-    if (!solve_cpu_spd_linear_system(
-            *k_eff_ptr,
-            r_eff,
-            constraints_.essential_dofs,
-            zero_ess,
-            policy_,
-            &ops_->u_fespace(),
-            a_next,
-            out_diag.linear_rel_residual,
-            out_diag.linear_iterations,
-            error)) {
-        return false;
+    mfem::Vector f_next(n);
+    std::vector<double> zero_ess(roller_plan_.rotated_ess_dofs.size(), 0.0);
+
+    int max_pass_iters = 0;
+    double last_rel_res = 0.0;
+    for (int pass = 0; pass < n_passes; ++pass) {
+        f_next = f_base_next;
+        if (pml_active) {
+            pml_state_->restore_state(pml_before);
+            pml_state_->advance_memory(u_prev, u_trial, v_prev, v_trial, dt_s);
+            pml_state_->add_pml_rhs_correction(u_trial, f_next);
+        }
+
+        mfem::Vector r_eff(r_static);
+        r_eff.Add(c_f, f_next);
+
+        int pass_iters = 0;
+        if (roller_plan_.node_rotations.empty()) {
+            if (!solve_cpu_spd_linear_system(
+                    *k_eff_ptr,
+                    r_eff,
+                    roller_plan_.rotated_ess_dofs,
+                    zero_ess,
+                    policy_,
+                    &ops_->u_fespace(),
+                    a_next,
+                    last_rel_res,
+                    pass_iters,
+                    error)) {
+                if (pml_active) {
+                    pml_state_->restore_state(pml_before);
+                }
+                return false;
+            }
+        } else {
+            mfem::Vector r_rot, a_rot;
+            rotate_vector_lab_to_local(roller_plan_.node_rotations, r_eff, r_rot);
+            if (!solve_cpu_spd_linear_system(
+                    *k_eff_ptr,
+                    r_rot,
+                    roller_plan_.rotated_ess_dofs,
+                    zero_ess,
+                    policy_,
+                    &ops_->u_fespace(),
+                    a_rot,
+                    last_rel_res,
+                    pass_iters,
+                    error)) {
+                if (pml_active) {
+                    pml_state_->restore_state(pml_before);
+                }
+                return false;
+            }
+            rotate_vector_local_to_lab(roller_plan_.node_rotations, a_rot, a_next);
+        }
+        max_pass_iters = std::max(max_pass_iters, pass_iters);
+
+        for (int i = 0; i < n; ++i) {
+            u_trial(i) = u_pred(i) + beta_ * dt_s * dt_s * a_next(i);
+            v_trial(i) = v_pred(i) + gamma_ * dt_s * a_next(i);
+        }
+        for (size_t k = 0; k < constraints_.essential_dofs.size(); ++k) {
+            const int d = constraints_.essential_dofs[k];
+            if (d >= 0 && d < n) {
+                u_trial(d) = (k < constraints_.essential_values.size())
+                    ? constraints_.essential_values[k]
+                    : 0.0;
+                v_trial(d) = 0.0;
+            }
+        }
+        if (!roller_plan_.node_roller_normals.empty()) {
+            project_vector_oblique_rollers(roller_plan_, u_trial);
+            project_vector_oblique_rollers(roller_plan_, v_trial);
+        }
     }
 
-    // Corrector update: U^{n+1}, V^{n+1}, A^{n+1}.
-    for (int i = 0; i < n; ++i) {
-        a_(i) = a_next(i);
-        u_(i) = u_pred(i) + beta_ * dt_s * dt_s * a_next(i);
-        v_(i) = v_pred(i) + gamma_ * dt_s * a_next(i);
-    }
+    // Commit final state and synchronized PML memory.
+    a_ = a_next;
+    u_ = u_trial;
+    v_ = v_trial;
     enforce_essential_bcs_on_state();
     f_prev_ = f_next;
 
-    if (pml_state_ != nullptr && pml_state_->is_enabled()) {
+    if (pml_active) {
+        pml_state_->restore_state(pml_before);
         pml_state_->advance_memory(u_prev, u_, v_prev, v_, dt_s);
     }
 
     current_time_s_ = t_next_s;
+    out_diag.linear_rel_residual = last_rel_res;
+    out_diag.linear_iterations = max_pass_iters;
     out_diag.e_el_j = ops_->compute_elastic_energy(u_);
     out_diag.e_kin_el_j = ops_->compute_kinetic_energy(v_, false);
     return true;

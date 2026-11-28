@@ -5963,6 +5963,43 @@ fn write_canonical_field_snapshot_file(
         } else {
             context.layout.clone()
         }
+    } else if snapshot.scope == "mech_submesh" {
+        let indices = provenance
+            .fem_mech_submesh_node_indices
+            .as_ref()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "mechanical submesh field snapshot '{}' missing fem_mech_submesh_node_indices mapping",
+                        snapshot.name
+                    ),
+                )
+            })?;
+        if indices.len() != snapshot.sample_count() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "mechanical submesh field snapshot '{}' has {} samples, expected {} from mech_vertex_to_parent",
+                    snapshot.name,
+                    snapshot.sample_count(),
+                    indices.len()
+                ),
+            ));
+        }
+        let mut submesh_layout = context.layout.clone();
+        if let Some(obj) = submesh_layout.as_object_mut() {
+            obj.remove("mech_grid_layout");
+            obj.insert(
+                "mech_submesh_node_count".to_string(),
+                serde_json::json!(indices.len()),
+            );
+            obj.insert(
+                "explicit_node_indices".to_string(),
+                serde_json::json!(indices),
+            );
+        }
+        submesh_layout
     } else {
         let mut mag_layout = context.layout.clone();
         if let Some(obj) = mag_layout.as_object_mut() {

@@ -458,6 +458,30 @@ bool import_elastic_region_material(
     }
     if (r_norm_sq < 1e-12) {
         mat.crystal_rotation = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+    } else {
+        // Validate strict SO(3) orthogonality (R^T R = I) and det(R) = +1.
+        double max_orth_err = 0.0;
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                double s = 0.0;
+                for (int k = 0; k < 3; ++k) {
+                    s += mat.crystal_rotation[k][i] * mat.crystal_rotation[k][j];
+                }
+                const double target = (i == j) ? 1.0 : 0.0;
+                max_orth_err = std::max(max_orth_err, std::abs(s - target));
+            }
+        }
+        const auto &r = mat.crystal_rotation;
+        const double det_r =
+            r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) -
+            r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) +
+            r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+        if (max_orth_err > 1e-10 || std::abs(det_r - 1.0) > 1e-10) {
+            error =
+                "FEM elastic region crystal_rotation_row_major must be a proper SO(3) rotation "
+                "(R^T R = I, det(R) = +1 within 1e-10)";
+            return false;
+        }
     }
     mat.bond_m_sigma = compute_bond_m_sigma(mat.crystal_rotation);
 

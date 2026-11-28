@@ -2947,6 +2947,7 @@ fn resolve_fem_magnetoelastic_plan(
             max_picard_iterations: None,
             picard_tolerance: None,
             mechanical_dt: None,
+            rho_inf: None,
             materials_voigt_lab: Vec::new(),
             acoustic_drives: Vec::new(),
             time_scheme: fullmag_ir::FemMechanicalTimeSchemeIR::PrescribedStrain,

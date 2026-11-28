@@ -67,12 +67,143 @@ bool TabulatedTimeEnvelope::evaluate(double t_s, double &out_val, std::string &e
         return true;
     }
     const size_t idx1 = static_cast<size_t>(it - times_s.begin());
+    if (times_s[idx1] == t_s) {
+        out_val = values[idx1];
+        return true;
+    }
     const size_t idx0 = idx1 - 1u;
+    if (interpolation == EnvelopeInterpolationPolicy::Previous) {
+        out_val = values[idx0];
+        return true;
+    }
     const double t0 = times_s[idx0];
     const double t1 = times_s[idx1];
     const double denom = t1 - t0;
     const double alpha = (denom > 0.0) ? ((t_s - t0) / denom) : 0.0;
     out_val = (1.0 - alpha) * values[idx0] + alpha * values[idx1];
+    return true;
+}
+
+bool DriveEnvelopeRuntimeSpec::evaluate(double t_s, double &out_val, std::string &error) const {
+    error.clear();
+    if (!std::isfinite(t_s)) {
+        error = "drive envelope evaluation time must be finite";
+        return false;
+    }
+    switch (kind) {
+        case 0u:
+            out_val = 1.0;
+            return true;
+        case 1u: // Constant: params[0] = value
+            out_val = params[0];
+            return true;
+        case 2u: // Sinusoidal: [amplitude, frequency_hz, phase_rad, offset]
+            out_val = params[3] + params[0] * std::sin(2.0 * kPi * params[1] * t_s + params[2]);
+            return true;
+        case 3u: // Pulse: [amplitude, t_on_s, t_off_s]
+            out_val = (t_s >= params[1] && t_s <= params[2]) ? params[0] : 0.0;
+            return true;
+        case 4u: // PiecewiseLinear (clamped at endpoints, linear inside)
+            return tabulated.evaluate(t_s, out_val, error);
+        case 5u: { // Sinc: [amplitude, center_s, bandwidth_hz, offset]
+            const double x = 2.0 * kPi * params[2] * (t_s - params[1]);
+            const double s = (std::abs(x) < 1e-12) ? 1.0 : (std::sin(x) / x);
+            out_val = params[3] + params[0] * s;
+            return true;
+        }
+        case 6u: // Tabulated
+            return tabulated.evaluate(t_s, out_val, error);
+        default:
+            error = "unrecognized FEM acoustic drive envelope kind=" + std::to_string(kind);
+            return false;
+    }
+}
+
+bool DriveEnvelopeRuntimeSpec::from_abi(
+    const fullmag_fem_drive_envelope_desc_v1 &desc,
+    DriveEnvelopeRuntimeSpec &out,
+    std::string &error)
+{
+    error.clear();
+    DriveEnvelopeRuntimeSpec spec{};
+    spec.kind = desc.env_kind;
+    for (int i = 0; i < 4; ++i) {
+        if (!std::isfinite(desc.params[i])) {
+            error = "FEM drive envelope parameter contains non-finite value";
+            return false;
+        }
+        spec.params[static_cast<size_t>(i)] = desc.params[i];
+    }
+    if (spec.kind == 4u || spec.kind == 6u) {
+        if (desc.point_count == 0u || desc.times_s == nullptr || desc.values == nullptr) {
+            error = "FEM tabulated/piecewise-linear drive envelope requires non-empty times_s and values";
+            return false;
+        }
+        spec.tabulated.times_s.assign(desc.times_s, desc.times_s + desc.point_count);
+        spec.tabulated.values.assign(desc.values, desc.values + desc.point_count);
+        for (uint64_t i = 0; i < desc.point_count; ++i) {
+            if (!std::isfinite(spec.tabulated.times_s[i]) ||
+                !std::isfinite(spec.tabulated.values[i])) {
+                error = "FEM drive envelope table contains non-finite sample";
+                return false;
+            }
+            if (i > 0u && spec.tabulated.times_s[i] <= spec.tabulated.times_s[i - 1u]) {
+                error = "FEM drive envelope times_s must be strictly increasing";
+                return false;
+            }
+        }
+        if (spec.kind == 4u) {
+            spec.tabulated.interpolation = EnvelopeInterpolationPolicy::Linear;
+            spec.tabulated.extrapolation = EnvelopeExtrapolationPolicy::Hold;
+        } else {
+            if (desc.interp_mode == 0u) {
+                spec.tabulated.interpolation = EnvelopeInterpolationPolicy::Linear;
+            } else if (desc.interp_mode == 1u) {
+                spec.tabulated.interpolation = EnvelopeInterpolationPolicy::Previous;
+            } else {
+                error = "unrecognized FEM tabulated drive envelope interp_mode";
+                return false;
+            }
+            if (desc.extrap_mode == 0u) {
+                spec.tabulated.extrapolation = EnvelopeExtrapolationPolicy::Zero;
+            } else if (desc.extrap_mode == 1u) {
+                spec.tabulated.extrapolation = EnvelopeExtrapolationPolicy::Hold;
+            } else if (desc.extrap_mode == 2u) {
+                spec.tabulated.extrapolation = EnvelopeExtrapolationPolicy::Error;
+            } else {
+                error = "unrecognized FEM tabulated drive envelope extrap_mode";
+                return false;
+            }
+        }
+    } else if (spec.kind > 6u) {
+        error = "unrecognized FEM drive envelope env_kind=" + std::to_string(spec.kind);
+        return false;
+    }
+    out = std::move(spec);
+    return true;
+}
+
+bool MechanicalLoadRuntimeSpec::from_abi(
+    const fullmag_fem_mech_load_desc_v1 &desc,
+    MechanicalLoadRuntimeSpec &out,
+    std::string &error)
+{
+    error.clear();
+    if (desc.load_kind != 1u && desc.load_kind != 2u) {
+        error = "unrecognized FEM mechanical load_kind=" + std::to_string(desc.load_kind);
+        return false;
+    }
+    MechanicalLoadRuntimeSpec spec{};
+    spec.load_kind = desc.load_kind;
+    spec.region_marker = desc.region_marker;
+    for (int i = 0; i < 6; ++i) {
+        if (!std::isfinite(desc.values[i])) {
+            error = "FEM mechanical load contains non-finite value";
+            return false;
+        }
+        spec.values[static_cast<size_t>(i)] = desc.values[i];
+    }
+    out = spec;
     return true;
 }
 
@@ -82,17 +213,36 @@ bool AcousticDriveRuntimeSpec::from_abi(
     std::string &error)
 {
     error.clear();
+    if (desc.drive_kind != kFemAcousticDriveIdtSurface &&
+        desc.drive_kind != kFemAcousticDrivePicosecondLaser &&
+        desc.drive_kind != kFemAcousticDriveHarmonicTraction) {
+        error = "unrecognized FEM acoustic drive_kind=" + std::to_string(desc.drive_kind);
+        return false;
+    }
     AcousticDriveRuntimeSpec spec{};
     spec.kind = desc.drive_kind;
     spec.face_selector_mask = desc.target_marker & 0x7fu;
     spec.region_marker = (desc.target_marker >> 16u) & 0xffffu;
     spec.amplitude_pa = {desc.geometry_params[0], desc.geometry_params[1], desc.geometry_params[2]};
     spec.k_vec_rad_m = {desc.geometry_params[3], desc.geometry_params[4], desc.geometry_params[5]};
-    spec.optical_absorption_depth_m = desc.geometry_params[6];
-    spec.spot_sigma_m = desc.geometry_params[7];
-    spec.frequency_hz = desc.waveform_params[0];
-    spec.phase_rad = desc.waveform_params[1];
-    spec.fluence_j_m2 = desc.waveform_params[2];
+    if (desc.drive_kind == kFemAcousticDriveIdtSurface) {
+        spec.idt_aperture_m = desc.geometry_params[6];
+        spec.idt_metallization_ratio =
+            (desc.geometry_params[7] > 0.0) ? desc.geometry_params[7] : 0.5;
+        spec.frequency_hz = desc.waveform_params[0];
+        spec.phase_rad = desc.waveform_params[1];
+        spec.idt_finger_pairs = (desc.waveform_params[2] > 0.0)
+            ? static_cast<uint32_t>(std::llround(desc.waveform_params[2]))
+            : 0u;
+    } else if (desc.drive_kind == kFemAcousticDrivePicosecondLaser) {
+        spec.optical_absorption_depth_m = desc.geometry_params[6];
+        spec.spot_sigma_m = desc.geometry_params[7];
+        spec.tau_cool_s = desc.waveform_params[0];
+        spec.fluence_j_m2 = desc.waveform_params[2];
+    } else {
+        spec.frequency_hz = desc.waveform_params[0];
+        spec.phase_rad = desc.waveform_params[1];
+    }
     spec.pulse_duration_s = desc.waveform_params[3];
     spec.t0_s = desc.waveform_params[4];
     spec.spot_center_m = {desc.waveform_params[5], desc.waveform_params[6], desc.waveform_params[7]};
@@ -108,6 +258,9 @@ bool AcousticDriveRuntimeSpec::from_abi(
         !std::isfinite(spec.spot_sigma_m) ||
         !std::isfinite(spec.fluence_j_m2) ||
         !std::isfinite(spec.pulse_duration_s) ||
+        !std::isfinite(spec.tau_cool_s) ||
+        !std::isfinite(spec.idt_aperture_m) ||
+        !std::isfinite(spec.idt_metallization_ratio) ||
         !std::isfinite(spec.t0_s)) {
         error = "FEM acoustic drive scalar parameters must be finite";
         return false;
@@ -122,12 +275,14 @@ bool AcousticDriveAssembler::configure(
     const MechanicalSubMeshSpace &mesh_space,
     const FemElasticOperators &ops,
     const std::vector<AcousticDriveRuntimeSpec> &drives,
+    const std::vector<MechanicalLoadRuntimeSpec> &loads,
     std::string &error)
 {
     error.clear();
     mesh_space_ = &mesh_space;
     ops_ = &ops;
     drives_ = drives;
+    loads_ = loads;
     matched_bdr_elems_.clear();
     matched_bdr_elems_.resize(drives_.size());
 
@@ -148,7 +303,7 @@ bool AcousticDriveAssembler::add_drive_forces(
     std::string &error) const
 {
     error.clear();
-    if (drives_.empty()) {
+    if (drives_.empty() && loads_.empty()) {
         return true;
     }
     if (!mesh_space_ || !mesh_space_->submesh || !ops_) {
@@ -160,12 +315,83 @@ bool AcousticDriveAssembler::add_drive_forces(
     const mfem::FiniteElementSpace &fespace = ops_->u_fespace();
     mfem::Vector x_phys(3);
 
+    // 1. Static mechanical loads (BodyForce and PrescribedStress).
+    if (!loads_.empty()) {
+        mfem::Array<int> vdofs;
+        mfem::Vector shape;
+        mfem::DenseMatrix dshape_ref;
+        mfem::DenseMatrix dshape_phys;
+        for (const auto &load : loads_) {
+            for (int e = 0; e < sub.GetNE(); ++e) {
+                if (load.region_marker != 0u &&
+                    static_cast<uint32_t>(sub.GetAttribute(e)) != load.region_marker) {
+                    continue;
+                }
+                const mfem::FiniteElement &fe = *fespace.GetFE(e);
+                mfem::ElementTransformation &tr = *sub.GetElementTransformation(e);
+                get_element_interleaved_vdofs(fespace, e, vdofs);
+                const int nd = fe.GetDof();
+                shape.SetSize(nd);
+                dshape_ref.SetSize(nd, 3);
+                dshape_phys.SetSize(nd, 3);
+                const mfem::IntegrationRule &ir =
+                    mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder());
+
+                for (int q = 0; q < ir.GetNPoints(); ++q) {
+                    const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+                    tr.SetIntPoint(&ip);
+                    const double w = ip.weight * tr.Weight();
+                    if (load.load_kind == 1u) { // BodyForce [fx, fy, fz] (N/m^3)
+                        fe.CalcShape(ip, shape);
+                        for (int a = 0; a < nd; ++a) {
+                            const double wa = w * shape(a);
+                            for (int c = 0; c < 3; ++c) {
+                                const int gi = (vdofs[3 * a + c] >= 0)
+                                    ? vdofs[3 * a + c]
+                                    : (-1 - vdofs[3 * a + c]);
+                                const double si = (vdofs[3 * a + c] >= 0) ? 1.0 : -1.0;
+                                in_out_f_ext(gi) += si * wa * load.values[static_cast<size_t>(c)];
+                            }
+                        }
+                    } else if (load.load_kind == 2u) { // PrescribedStress [sxx, syy, szz, syz, sxz, sxy] (Pa)
+                        // Total stress sigma = C eps - sigma_prescribed => K u = +int B^T sigma_prescribed dV
+                        fe.CalcDShape(ip, dshape_ref);
+                        mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
+                        const auto &sv = load.values;
+                        for (int a = 0; a < nd; ++a) {
+                            const double gx = dshape_phys(a, 0);
+                            const double gy = dshape_phys(a, 1);
+                            const double gz = dshape_phys(a, 2);
+                            const double f3[3] = {
+                                gx * sv[0] + gy * sv[5] + gz * sv[4],
+                                gy * sv[1] + gx * sv[5] + gz * sv[3],
+                                gz * sv[2] + gy * sv[3] + gx * sv[4],
+                            };
+                            for (int c = 0; c < 3; ++c) {
+                                const int gi = (vdofs[3 * a + c] >= 0)
+                                    ? vdofs[3 * a + c]
+                                    : (-1 - vdofs[3 * a + c]);
+                                const double si = (vdofs[3 * a + c] >= 0) ? 1.0 : -1.0;
+                                in_out_f_ext(gi) += si * w * f3[c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Time-dependent acoustic drives (IDT, Thomsen laser, Harmonic traction).
     for (size_t di = 0; di < drives_.size(); ++di) {
         const auto &d = drives_[di];
 
         // Evaluate temporal envelope (including strict Extrapolation::Error for Tabulated).
         double env = 1.0;
-        if (d.has_tabulated_envelope) {
+        if (d.envelope.is_active()) {
+            if (!d.envelope.evaluate(t_s, env, error)) {
+                return false;
+            }
+        } else if (d.has_tabulated_envelope) {
             if (!d.tabulated_envelope.evaluate(t_s, env, error)) {
                 return false;
             }
@@ -179,14 +405,40 @@ bool AcousticDriveAssembler::add_drive_forces(
             const auto &bdr_list = matched_bdr_elems_[di];
             mfem::Array<int> bvdofs;
             mfem::Vector bshape;
+            const bool use_idt_finger_mask =
+                (d.kind == kFemAcousticDriveIdtSurface && d.idt_finger_pairs > 0u && d.idt_aperture_m > 0.0);
+            const double k_mag = std::sqrt(
+                d.k_vec_rad_m[0] * d.k_vec_rad_m[0] +
+                d.k_vec_rad_m[1] * d.k_vec_rad_m[1] +
+                d.k_vec_rad_m[2] * d.k_vec_rad_m[2]);
+            const double pitch_m = (k_mag > 1e-30) ? (2.0 * kPi / k_mag) : 0.0;
+            const Vec3 idt_dir = (k_mag > 1e-30)
+                ? Vec3{d.k_vec_rad_m[0] / k_mag, d.k_vec_rad_m[1] / k_mag, d.k_vec_rad_m[2] / k_mag}
+                : Vec3{1.0, 0.0, 0.0};
+            const int n_fingers = static_cast<int>(2u * d.idt_finger_pairs);
+            const double half_pitch = 0.5 * pitch_m;
+            const double half_finger_w =
+                0.5 * std::clamp(d.idt_metallization_ratio, 0.05, 0.95) * half_pitch;
+            const double half_ap = 0.5 * d.idt_aperture_m;
+
             for (int be : bdr_list) {
                 const mfem::FiniteElement &bfe = *fespace.GetBE(be);
                 mfem::ElementTransformation &btr = *sub.GetBdrElementTransformation(be);
                 get_bdr_element_interleaved_vdofs(fespace, be, bvdofs);
                 const int bnd = bfe.GetDof();
                 bshape.SetSize(bnd);
-                const mfem::IntegrationRule &bir =
-                    mfem::IntRules.Get(bfe.GetGeomType(), 2 * bfe.GetOrder() + 2);
+                // Elevate quadrature order when evaluating discontinuous finger masks.
+                const int bq_order = use_idt_finger_mask
+                    ? std::max(6, 2 * bfe.GetOrder() + 4)
+                    : (2 * bfe.GetOrder() + 2);
+                const mfem::IntegrationRule &bir = mfem::IntRules.Get(bfe.GetGeomType(), bq_order);
+                const Vec3 &bdr_n = mesh_space_->boundary_facets[static_cast<size_t>(be)].outward_normal;
+                // In-plane transverse vector t = n x dir.
+                const Vec3 idt_trans{
+                    bdr_n[1] * idt_dir[2] - bdr_n[2] * idt_dir[1],
+                    bdr_n[2] * idt_dir[0] - bdr_n[0] * idt_dir[2],
+                    bdr_n[0] * idt_dir[1] - bdr_n[1] * idt_dir[0],
+                };
 
                 for (int q = 0; q < bir.GetNPoints(); ++q) {
                     const mfem::IntegrationPoint &ip = bir.IntPoint(q);
@@ -195,17 +447,41 @@ bool AcousticDriveAssembler::add_drive_forces(
                     btr.Transform(ip, x_phys);
                     const double w = ip.weight * btr.Weight();
 
-                    double carrier = 1.0;
+                    double scale = 0.0;
                     if (d.kind == kFemAcousticDriveIdtSurface) {
-                        const double kx =
-                            d.k_vec_rad_m[0] * x_phys(0) +
-                            d.k_vec_rad_m[1] * x_phys(1) +
-                            d.k_vec_rad_m[2] * x_phys(2);
-                        carrier = std::cos(kx - 2.0 * kPi * d.frequency_hz * t_s + d.phase_rad);
+                        if (use_idt_finger_mask) {
+                            const double rx = x_phys(0) - d.spot_center_m[0];
+                            const double ry = x_phys(1) - d.spot_center_m[1];
+                            const double rz = x_phys(2) - d.spot_center_m[2];
+                            const double s_long = rx * idt_dir[0] + ry * idt_dir[1] + rz * idt_dir[2];
+                            const double s_trans = rx * idt_trans[0] + ry * idt_trans[1] + rz * idt_trans[2];
+                            if (std::abs(s_trans) <= half_ap && half_pitch > 0.0) {
+                                const double shifted =
+                                    s_long / half_pitch + 0.5 * static_cast<double>(n_fingers - 1);
+                                const int k = static_cast<int>(std::llround(shifted));
+                                if (k >= 0 && k < n_fingers) {
+                                    const double dist_c =
+                                        std::abs(shifted - static_cast<double>(k)) * half_pitch;
+                                    if (dist_c <= half_finger_w) {
+                                        const double polarity = ((k & 1) == 0) ? 1.0 : -1.0;
+                                        scale = polarity * env *
+                                            std::cos(2.0 * kPi * d.frequency_hz * t_s + d.phase_rad);
+                                    }
+                                }
+                            }
+                        } else {
+                            const double kx =
+                                d.k_vec_rad_m[0] * x_phys(0) +
+                                d.k_vec_rad_m[1] * x_phys(1) +
+                                d.k_vec_rad_m[2] * x_phys(2);
+                            scale = env * std::cos(kx - 2.0 * kPi * d.frequency_hz * t_s + d.phase_rad);
+                        }
                     } else {
-                        carrier = std::cos(2.0 * kPi * d.frequency_hz * t_s + d.phase_rad);
+                        scale = env * std::cos(2.0 * kPi * d.frequency_hz * t_s + d.phase_rad);
                     }
-                    const double scale = env * carrier;
+                    if (scale == 0.0) {
+                        continue;
+                    }
                     for (int a = 0; a < bnd; ++a) {
                         const double wa = w * bshape(a) * scale;
                         for (int c = 0; c < 3; ++c) {
@@ -220,13 +496,23 @@ bool AcousticDriveAssembler::add_drive_forces(
             }
         } else if (d.kind == kFemAcousticDrivePicosecondLaser) {
             // Thomsen picosecond laser thermoelastic stress:
-            //   sigma_laser(x, t) = -sigma_peak * H_smooth(t - t0) * exp(-depth / zeta_opt) * spot(x) * I_3
+            //   sigma_laser(x, t) = -sigma_peak * g(t) * exp(-depth / zeta_opt) * spot(x) * I_3
             // Weak-form force: f_drive = -int B^T sigma_laser dV = +int (div w) * p_th(x, t) dV!
             double temporal = 1.0;
-            if (d.has_tabulated_envelope) {
+            if (d.envelope.is_active() || d.has_tabulated_envelope) {
                 temporal = env;
+            } else if (d.tau_cool_s > 0.0) {
+                // Canonical two-exponential Thomsen thermal profile matching FDM:
+                // g(t) = (1 - exp(-(t-t0)/tau_rise)) * exp(-(t-t0)/tau_cool) for t >= t0, else 0.
+                if (t_s < d.t0_s) {
+                    temporal = 0.0;
+                } else {
+                    const double dt = t_s - d.t0_s;
+                    const double tau_rise = std::max(d.pulse_duration_s, 1e-30);
+                    temporal = (1.0 - std::exp(-dt / tau_rise)) * std::exp(-dt / d.tau_cool_s);
+                }
             } else if (d.pulse_duration_s > 0.0) {
-                // Smooth causal step 0.5 * (1 + erf((t - t0) / (sqrt(2) * tau)))
+                // Smooth causal step 0.5 * (1 + erf((t - t0) / (sqrt(2) * tau))) when tau_cool_s == 0
                 temporal = 0.5 * (1.0 + std::erf((t_s - d.t0_s) / (std::sqrt(2.0) * d.pulse_duration_s)));
             } else {
                 temporal = (t_s >= d.t0_s) ? 1.0 : 0.0;
@@ -463,6 +749,14 @@ bool AdeCfsPmlState::assemble_pml_mass_and_damping_corrections(
         shape.SetSize(nd);
         const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder());
 
+        // Accumulate scalar per-element mass/damping corrections so p_u = 2 uses positive HRZ lumping!
+        mfem::DenseMatrix dme_s(nd, nd);
+        mfem::DenseMatrix dde_s(nd, nd);
+        dme_s = 0.0;
+        dde_s = 0.0;
+        double elem_dm_total = 0.0;
+        double elem_dd_total = 0.0;
+
         for (int q = 0; q < rec.n_q; ++q) {
             const auto &prof = rec.q_profiles[static_cast<size_t>(q)];
             if (!prof.active) {
@@ -479,23 +773,61 @@ bool AdeCfsPmlState::assemble_pml_mass_and_damping_corrections(
                 prof.d[1] * prof.kappa[0] * prof.kappa[2] +
                 prof.d[2] * prof.kappa[0] * prof.kappa[1];
 
+            elem_dm_total += w_rho * delta_kappa;
+            elem_dd_total += w_rho * d_eff;
+
             for (int a = 0; a < nd; ++a) {
                 for (int b = 0; b < nd; ++b) {
                     const double sab = shape(a) * shape(b);
                     const double dm = w_rho * delta_kappa * sab;
                     const double dd = w_rho * d_eff * sab;
+                    dme_s(a, b) += dm;
+                    dde_s(a, b) += dd;
                     for (int c = 0; c < 3; ++c) {
                         const int gi = (vdofs[3 * a + c] >= 0) ? vdofs[3 * a + c] : (-1 - vdofs[3 * a + c]);
                         const int gj = (vdofs[3 * b + c] >= 0) ? vdofs[3 * b + c] : (-1 - vdofs[3 * b + c]);
                         if (dm != 0.0) {
                             dm_mat.Add(gi, gj, dm);
-                            lumped_mass(gi) += dm;
                         }
                         if (dd != 0.0) {
                             dd_mat.Add(gi, gj, dd);
-                            lumped_damping(gi) += dd;
                         }
                     }
+                }
+            }
+        }
+
+        if (mesh_space_->fe_order == 1) {
+            for (int a = 0; a < nd; ++a) {
+                double row_m = 0.0;
+                double row_d = 0.0;
+                for (int b = 0; b < nd; ++b) {
+                    row_m += dme_s(a, b);
+                    row_d += dde_s(a, b);
+                }
+                for (int c = 0; c < 3; ++c) {
+                    const int gi = (vdofs[3 * a + c] >= 0) ? vdofs[3 * a + c] : (-1 - vdofs[3 * a + c]);
+                    lumped_mass(gi) += row_m;
+                    lumped_damping(gi) += row_d;
+                }
+            }
+        } else {
+            // Positive HRZ lumping for p_u >= 2 (guarantees non-negative lumped mass & damping on Tet10/Hex27!).
+            double dm_diag_sum = 0.0;
+            double dd_diag_sum = 0.0;
+            for (int a = 0; a < nd; ++a) {
+                dm_diag_sum += dme_s(a, a);
+                dd_diag_sum += dde_s(a, a);
+            }
+            const double scale_m = (dm_diag_sum > 0.0) ? (elem_dm_total / dm_diag_sum) : 0.0;
+            const double scale_d = (dd_diag_sum > 0.0) ? (elem_dd_total / dd_diag_sum) : 0.0;
+            for (int a = 0; a < nd; ++a) {
+                const double lm = dme_s(a, a) * scale_m;
+                const double ld = dde_s(a, a) * scale_d;
+                for (int c = 0; c < 3; ++c) {
+                    const int gi = (vdofs[3 * a + c] >= 0) ? vdofs[3 * a + c] : (-1 - vdofs[3 * a + c]);
+                    lumped_mass(gi) += lm;
+                    lumped_damping(gi) += ld;
                 }
             }
         }
@@ -819,10 +1151,11 @@ void QuadratureFdtLangevin::sample_thermal_force(
     const mfem::FiniteElementSpace &fespace = ops_->u_fespace();
     const double two_kbt_over_dt = (2.0 * kBoltzmann * temperature_k_) / dt_s;
 
+    const double sqrt_two_kbt_over_dt = std::sqrt(two_kbt_over_dt);
     mfem::Array<int> vdofs;
     mfem::Vector shape;
-    mfem::DenseMatrix dshape_ref;
-    mfem::DenseMatrix dshape_phys;
+    std::vector<double> kv_fe_loc;
+    auto sample_normal = [this]() -> double { return this->next_normal(); };
 
     for (int e = 0; e < sub.GetNE(); ++e) {
         const ElasticRegionMaterial *mat = ops_->material_for_element(e);
@@ -835,29 +1168,18 @@ void QuadratureFdtLangevin::sample_thermal_force(
             continue;
         }
 
-        const mfem::FiniteElement &fe = *fespace.GetFE(e);
-        mfem::ElementTransformation &tr = *sub.GetElementTransformation(e);
-        get_element_interleaved_vdofs(fespace, e, vdofs);
-        const int nd = fe.GetDof();
-        shape.SetSize(nd);
-        dshape_ref.SetSize(nd, 3);
-        dshape_phys.SetSize(nd, 3);
+        if (do_mass) {
+            const mfem::FiniteElement &fe = *fespace.GetFE(e);
+            mfem::ElementTransformation &tr = *sub.GetElementTransformation(e);
+            get_element_interleaved_vdofs(fespace, e, vdofs);
+            const int nd = fe.GetDof();
+            shape.SetSize(nd);
+            const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder());
 
-        const mfem::IntegrationRule &ir = mfem::IntRules.Get(fe.GetGeomType(), 2 * fe.GetOrder());
-        const Mat6 *l_eta_ptr = nullptr;
-        if (do_kv) {
-            auto it = kv_sqrt_by_marker_.find(mat->element_marker);
-            if (it != kv_sqrt_by_marker_.end()) {
-                l_eta_ptr = &it->second;
-            }
-        }
-
-        for (int q = 0; q < ir.GetNPoints(); ++q) {
-            const mfem::IntegrationPoint &ip = ir.IntPoint(q);
-            tr.SetIntPoint(&ip);
-            const double w = ip.weight * tr.Weight();
-
-            if (do_mass) {
+            for (int q = 0; q < ir.GetNPoints(); ++q) {
+                const mfem::IntegrationPoint &ip = ir.IntPoint(q);
+                tr.SetIntPoint(&ip);
+                const double w = ip.weight * tr.Weight();
                 fe.CalcShape(ip, shape);
                 // f_a += N_a(x_q) * sqrt(2 k_B T w_q eta_m rho / dt) * xi_q
                 // => Cov(dt * f) = sum_q (2 k_B T dt w_q eta_m rho) N_q N_q^T = 2 k_B T dt (eta_m M_consistent)!
@@ -874,39 +1196,20 @@ void QuadratureFdtLangevin::sample_thermal_force(
                     }
                 }
             }
+        }
 
-            if (do_kv && l_eta_ptr != nullptr) {
-                fe.CalcDShape(ip, dshape_ref);
-                mfem::Mult(dshape_ref, tr.InverseJacobian(), dshape_phys);
-                const double amp = std::sqrt(two_kbt_over_dt * w);
-                double z[6];
-                for (int k = 0; k < 6; ++k) {
-                    z[k] = next_normal() * amp;
-                }
-                double sig_th[6] = {};
-                for (int r = 0; r < 6; ++r) {
-                    double s = 0.0;
-                    for (int k = 0; k < 6; ++k) {
-                        s += (*l_eta_ptr)[r][k] * z[k];
-                    }
-                    sig_th[r] = s;
-                }
-                // f_a -= B_a^T * sig_th => Cov(dt * f) = 2 k_B T dt * K_eta!
-                for (int a = 0; a < nd; ++a) {
-                    const double gx = dshape_phys(a, 0);
-                    const double gy = dshape_phys(a, 1);
-                    const double gz = dshape_phys(a, 2);
-                    const double f3[3] = {
-                        -(gx * sig_th[0] + gy * sig_th[5] + gz * sig_th[4]),
-                        -(gy * sig_th[1] + gx * sig_th[5] + gz * sig_th[3]),
-                        -(gz * sig_th[2] + gy * sig_th[3] + gx * sig_th[4]),
-                    };
-                    for (int c = 0; c < 3; ++c) {
-                        const int gi = (vdofs[3 * a + c] >= 0)
-                            ? vdofs[3 * a + c]
-                            : (-1 - vdofs[3 * a + c]);
-                        const double si = (vdofs[3 * a + c] >= 0) ? 1.0 : -1.0;
-                        out_f_th(gi) += si * f3[c];
+        if (do_kv) {
+            auto it = kv_sqrt_by_marker_.find(mat->element_marker);
+            if (it != kv_sqrt_by_marker_.end()) {
+                // Exact strain-operator parity with assemble_base_matrices:
+                // MITC6/ANS+EAS-1 with exact Schur projection on Prism6, B-bar on Tet10/Hex8, or standard B!
+                if (ops_->sample_element_kv_fdt_force(
+                        e, it->second, sqrt_two_kbt_over_dt, sample_normal, vdofs, kv_fe_loc)) {
+                    const int n_el = vdofs.Size();
+                    for (int i = 0; i < n_el; ++i) {
+                        const int gi = (vdofs[i] >= 0) ? vdofs[i] : (-1 - vdofs[i]);
+                        const double si = (vdofs[i] >= 0) ? 1.0 : -1.0;
+                        out_f_th(gi) += si * kv_fe_loc[static_cast<size_t>(i)];
                     }
                 }
             }

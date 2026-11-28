@@ -2220,6 +2220,31 @@ fn require_supported_fem_topology(
         };
     }
 
+    // Mirror crates/fullmag-plan/src/mesh.rs::reject_unsupported_mixed_topology:
+    // v2 magnetoelastic FEM plans explicitly support Prism6/Hex8 (MITC6/ANS + EAS-1)
+    // and mixed mechanical/air topologies (Prism6/Hex8 + Pyramid5 + Tet4) governed by
+    // the mechanics planner contract without requiring a legacy mixed-P1 demag certificate
+    // unless one was explicitly attached.
+    let v2_mechanics_mixed_allowed = !has_mixed_metadata
+        && fem_plan.is_some_and(|fem| {
+            fem.mechanics.as_ref().is_some_and(|m| {
+                m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain
+            })
+        })
+        && !cell_families.is_empty()
+        && cell_families.iter().all(|family| {
+            matches!(
+                family,
+                fullmag_ir::FemCellTypeIR::Tet4
+                    | fullmag_ir::FemCellTypeIR::Prism6
+                    | fullmag_ir::FemCellTypeIR::Hex8
+                    | fullmag_ir::FemCellTypeIR::Pyramid5
+            )
+        });
+    if v2_mechanics_mixed_allowed {
+        return Ok(());
+    }
+
     let qualified_family = cell_families.len() == 3
         && cell_families.contains(&fullmag_ir::FemCellTypeIR::Tet4)
         && cell_families.contains(&fullmag_ir::FemCellTypeIR::Prism6)

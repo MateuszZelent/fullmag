@@ -264,7 +264,7 @@ def build_tet4_box_mesh_asset(
 
 
 def test_1_submesh_airbox_and_nonconforming() -> None:
-    print("[1/7] Airbox SubMesh extraction, FaceKey reconstruction & Audit #2 §2 non-conforming check...")
+    print("[1/10] Airbox SubMesh extraction, FaceKey reconstruction & Audit #2 §2 non-conforming check...")
     res = run_probe("submesh_airbox_and_nonconforming")
     assert res["ok"] is True, res
     assert res["mech_pyramid5_count"] == 0, res
@@ -284,7 +284,7 @@ def test_1_submesh_airbox_and_nonconforming() -> None:
 
 
 def test_2_patch_test_rbms_collinear_and_tet10_bbar() -> None:
-    print("[2/7] 3D rotated-crystal patch test, multi-component RBMs, easy-axis 6->4 & Tet10 B-bar...")
+    print("[2/10] 3D rotated-crystal patch test, multi-component RBMs, easy-axis 6->4 & Tet10 B-bar...")
     res = run_probe("patch_test_rbms_and_tet10_bbar")
     assert res["ok"] is True, res
     assert res["patch_eigenstrain_max_err"] <= 1e-12, res
@@ -310,7 +310,7 @@ def test_2_patch_test_rbms_collinear_and_tet10_bbar() -> None:
 
 
 def test_3_prism6_mitc6_eas1_quadrature_adjoint_and_cantilever() -> None:
-    print("[3/7] Prism6 MITC6/ANS+EAS-1 rank=12, torsion=1/36, 12-pt L1^3=0.05, adjoint & cantilever L/t=33...")
+    print("[3/10] Prism6 MITC6/ANS+EAS-1 rank=12, torsion=1/36, 12-pt L1^3=0.05, adjoint & cantilever L/t=33...")
     res = run_probe("prism6_mitc6_eas1_quadrature_and_cantilever")
     assert res["ok"] is True, res
     assert res["unit_prism6_rank"] == 12, res
@@ -329,7 +329,7 @@ def test_3_prism6_mitc6_eas1_quadrature_adjoint_and_cantilever() -> None:
 
 
 def test_4_elastodynamics_schemes_fdt_pml_and_drives() -> None:
-    print("[4/7] Central Difference O(dt^2), lossless Gen-alpha <=1e-13, coupled RK4+Newmark O(dt^2), FDT & ADE-CFS-PML...")
+    print("[4/10] Central Difference O(dt^2), lossless Gen-alpha <=1e-13, coupled RK4+Newmark O(dt^2), FDT & ADE-CFS-PML...")
     res = run_probe("elastodynamics_fdt_pml_drives")
     assert res["ok"] is True, res
     assert 3.7 <= res["central_diff_order_ratio"] <= 4.3, res
@@ -434,7 +434,7 @@ def _build_fem_sdk_ir(
 
 
 def test_5_e2e_p01_traction_impulse_and_save_invariance() -> None:
-    print("[5/7] E2E FEM CPU Audit P0.1 traction impulse & save-list invariance...")
+    print("[5/10] E2E FEM CPU Audit P0.1 traction impulse & save-list invariance...")
     until_s = 2.0e-12
     dt = 5.0e-13
     prob_none = _build_fem_sdk_ir(
@@ -478,7 +478,7 @@ def test_5_e2e_p01_traction_impulse_and_save_invariance() -> None:
 
 
 def test_6_e2e_audit2_active_passive_jump_and_sign_flip_and_pgbb_relax() -> None:
-    print("[6/7] E2E FEM CPU Audit #2 §4.1 active/passive bar, §8 B=0/+B/-B sign-flip & quasistatic PGBB/NCG...")
+    print("[6/10] E2E FEM CPU Audit #2 §4.1 active/passive bar, §8 B=0/+B/-B sign-flip & quasistatic PGBB/NCG...")
     jump_res = run_probe("audit2_active_passive_bar_jump")
     assert jump_res["ok"] is True, jump_res
     assert jump_res["max_total_stress_rel"] < 1e-10, jump_res
@@ -543,7 +543,7 @@ def test_6_e2e_audit2_active_passive_jump_and_sign_flip_and_pgbb_relax() -> None
 
 
 def test_7_fail_closed_guards() -> None:
-    print("[7/7] Verifying FEM GPU bidirectional mechanics stays strictly fail-closed...")
+    print("[7/10] Verifying FEM GPU bidirectional mechanics stays strictly fail-closed...")
     prob_gpu = _build_fem_sdk_ir(
         name="t10_gpu_fail_closed",
         device="gpu",
@@ -565,6 +565,477 @@ def test_7_fail_closed_guards() -> None:
     print("  PASS: FEM GPU bidirectional mechanics strictly fail-closed")
 
 
+def test_8_fix_round1_kernel_probes() -> None:
+    print("[8/10] Fix Round 1 C++ kernels: primal-dual w/ Dirichlet+K_rot, sparse Hypre RBM, oblique roller, Gen-alpha PML, Tet10 HRZ, Prism6 KV FDT & ABI validation...")
+    res = run_probe("fix_round1_verification")
+    assert res["ok"] is True, res
+    # Finding 3: Primal-dual identity exact (even with non-zero Dirichlet, varying K_rot(m), and inexact residual!).
+    assert res["primal_dual_exact_rel_err"] < 1e-12, res
+    assert res["primal_dual_inexact_rel_err"] < 1e-12, res
+    # Finding 4: Sparse HyprePCG + BoomerAMG on floating d=6 AND RollerSymmetry d=3 bodies!
+    assert res["hypre_floating_iters"] > 0, res
+    assert res["hypre_floating_rel_res"] < 1e-10, res
+    assert res["hypre_floating_rbm_orth"] < 1e-13, res
+    assert res["hypre_floating_strain_err"] < 1e-10, res
+    assert res["hypre_roller_iters"] > 0, res
+    assert res["hypre_roller_rel_res"] < 1e-9, res
+    # Finding 4: Oblique RollerSymmetry (n = [1/sqrt(2), 1/sqrt(2), 0]) in quasistatics & Generalized-alpha!
+    assert res["oblique_qs_normal_leak"] < 1e-13, res
+    assert res["oblique_qs_tangent_norm"] > 0.0, res
+    assert res["oblique_dyn_normal_leak"] < 1e-13, res
+    # Finding 6: Implicit Generalized-alpha ADE-CFS-PML R < 1e-3 AND Tet10 HRZ positive lumping!
+    assert res["ga_pml_reflection"] < 1e-3, res
+    assert res["tet10_pml_min_lumped_mass"] > 0.0, res
+    assert res["tet10_pml_min_lumped_damp"] >= 0.0, res
+    # Finding 9: Prism6 MITC6/ANS + EAS-1 Kelvin-Voigt FDT covariance parity!
+    assert res["prism6_kv_fdt_rel_err"] < 0.08, res
+    # Finding 10: Strict C ABI validation guards!
+    assert res["bad_rot_rejected"] is True, res
+    assert res["det_neg_rot_rejected"] is True, res
+    assert res["unknown_bc_rejected"] is True, res
+    assert res["mkl_pardiso_rejected"] is True, res
+    assert res["tangent_imex_rejected"] is True, res
+    print(
+        f"  PASS: PD_err=({res['primal_dual_exact_rel_err']:.2e}, inex:{res['primal_dual_inexact_rel_err']:.2e}), "
+        f"Hypre_float=(iters={res['hypre_floating_iters']}, res={res['hypre_floating_rel_res']:.2e}), "
+        f"Hypre_roller=(iters={res['hypre_roller_iters']}, res={res['hypre_roller_rel_res']:.2e}), "
+        f"oblique_leak=({res['oblique_qs_normal_leak']:.2e}, dyn:{res['oblique_dyn_normal_leak']:.2e}), "
+        f"GenAlpha_PML_R={res['ga_pml_reflection']:.3e}, Prism6_KV_FDT_err={res['prism6_kv_fdt_rel_err']:.3f}"
+    )
+
+
+def build_mixed_airbox_prism_pyr_tet_domain_asset(
+    fm_geom_name: str,
+) -> tuple[dict[str, Any], int, int]:
+    """Build a conforming mixed-cell airbox domain mesh:
+    - Mechanical Prism6 stack (marker=1): 4 Prism6 elements in [0, 20nm] x [0, 20nm] x [-10nm, +10nm]
+    - Airbox transition (marker=0): 8 Pyramid5 elements attached to the 8 exterior quad side faces
+      of the Prism6 stack + 4 Tet4 air caps on top (z=+10nm) and bottom (z=-10nm), giving strictly
+      more parent nodes than mechanical vertices (n_mech_vertices = 12 < n_parent_nodes = 18)!
+    """
+    lx, ly, lz = 20e-9, 20e-9, 10e-9
+    # 12 mechanical vertices (3 z-layers: z=-10nm [0..3], z=0 [4..7], z=+10nm [8..11])
+    nodes: list[list[float]] = [
+        # z = -10nm (bottom)
+        [0.0, 0.0, -lz],   # 0
+        [lx, 0.0, -lz],    # 1
+        [lx, ly, -lz],     # 2
+        [0.0, ly, -lz],    # 3
+        # z = 0 (midplane)
+        [0.0, 0.0, 0.0],   # 4
+        [lx, 0.0, 0.0],    # 5
+        [lx, ly, 0.0],     # 6
+        [0.0, ly, 0.0],    # 7
+        # z = +10nm (top)
+        [0.0, 0.0, lz],    # 8
+        [lx, 0.0, lz],     # 9
+        [lx, ly, lz],      # 10
+        [0.0, ly, lz],     # 11
+        # 6 air-only apex vertices (outside mechanical stack -> n_parent=18, n_mech=12!)
+        [0.5 * lx, -10e-9, 0.0],       # 12: y- apex
+        [lx + 10e-9, 0.5 * ly, 0.0],   # 13: x+ apex
+        [0.5 * lx, ly + 10e-9, 0.0],   # 14: y+ apex
+        [-10e-9, 0.5 * ly, 0.0],       # 15: x- apex
+        [0.5 * lx, 0.5 * ly, 2.0 * lz],   # 16: z+ apex
+        [0.5 * lx, 0.5 * ly, -2.0 * lz],  # 17: z- apex
+    ]
+    cell_types: list[str] = []
+    cell_offsets: list[int] = [0]
+    cell_nodes: list[int] = []
+    cell_markers: list[int] = []
+
+    def add_cell(ctype: str, verts: list[int], marker: int) -> None:
+        cell_types.append(ctype)
+        cell_nodes.extend(verts)
+        cell_offsets.append(len(cell_nodes))
+        cell_markers.append(marker)
+
+    # Bottom + top Prism6 layers (marker=1)
+    add_cell("prism6", [0, 1, 2, 4, 5, 6], 1)
+    add_cell("prism6", [0, 2, 3, 4, 6, 7], 1)
+    add_cell("prism6", [4, 5, 6, 8, 9, 10], 1)
+    add_cell("prism6", [4, 6, 7, 8, 10, 11], 1)
+
+    # Air Pyramid5 transition elements on the 8 exterior quad side faces (base CCW viewed from apex => positive det!)
+    # Base ordering for MFEM Pyramid5: [v0, v1, v2, v3, apex] with (v1-v0)x(v3-v0) pointing toward apex.
+    def add_oriented_pyramid(q: list[int], apex: int) -> None:
+        p0, p1, p3, pa = nodes[q[0]], nodes[q[1]], nodes[q[3]], nodes[apex]
+        e1 = [p1[k] - p0[k] for k in range(3)]
+        e2 = [p3[k] - p0[k] for k in range(3)]
+        n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]]
+        to_a = [pa[k] - p0[k] for k in range(3)]
+        base = q if (n[0] * to_a[0] + n[1] * to_a[1] + n[2] * to_a[2]) > 0.0 else [q[0], q[3], q[2], q[1]]
+        add_cell("pyramid5", base + [apex], 0)
+
+    # Side quads for NM (z in [-lz, 0]) and FM (z in [0, lz])
+    add_oriented_pyramid([0, 1, 5, 4], 12)  # y-
+    add_oriented_pyramid([4, 5, 9, 8], 12)  # y-
+    add_oriented_pyramid([1, 2, 6, 5], 13)  # x+
+    add_oriented_pyramid([5, 6, 10, 9], 13)  # x+
+    add_oriented_pyramid([2, 3, 7, 6], 14)  # y+
+    add_oriented_pyramid([6, 7, 11, 10], 14)  # y+
+    add_oriented_pyramid([3, 0, 4, 7], 15)  # x-
+    add_oriented_pyramid([7, 4, 8, 11], 15)  # x-
+
+    # Air Tet4 caps on top (z=+lz) and bottom (z=-lz)
+    def add_oriented_tet(a: int, b: int, c: int, d: int) -> None:
+        pa, pb, pc, pd = nodes[a], nodes[b], nodes[c], nodes[d]
+        e1 = [pb[k] - pa[k] for k in range(3)]
+        e2 = [pc[k] - pa[k] for k in range(3)]
+        e3 = [pd[k] - pa[k] for k in range(3)]
+        det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1]) - e1[1] * (e2[0] * e3[2] - e2[2] * e3[0]) + e1[2] * (e2[0] * e3[1] - e2[1] * e3[0])
+        add_cell("tet4", [a, b, c, d] if det > 0.0 else [a, c, b, d], 0)
+
+    add_oriented_tet(8, 9, 10, 16)
+    add_oriented_tet(8, 10, 11, 16)
+    add_oriented_tet(0, 2, 1, 17)
+    add_oriented_tet(0, 3, 2, 17)
+
+    # Extract exterior boundary facets (all air outer faces -> marker=99) plus material-interface facets
+    face_owners: dict[tuple[int, ...], list[tuple[str, list[int], int]]] = {}
+    for c_idx, ctype in enumerate(cell_types):
+        v = cell_nodes[cell_offsets[c_idx]:cell_offsets[c_idx + 1]]
+        mk = cell_markers[c_idx]
+        if ctype == "prism6":
+            local_faces = [
+                ("tri3", [v[0], v[2], v[1]]),
+                ("tri3", [v[3], v[4], v[5]]),
+                ("quad4", [v[0], v[1], v[4], v[3]]),
+                ("quad4", [v[1], v[2], v[5], v[4]]),
+                ("quad4", [v[2], v[0], v[3], v[5]]),
+            ]
+        elif ctype == "pyramid5":
+            local_faces = [
+                ("quad4", [v[0], v[3], v[2], v[1]]),
+                ("tri3", [v[0], v[1], v[4]]),
+                ("tri3", [v[1], v[2], v[4]]),
+                ("tri3", [v[2], v[3], v[4]]),
+                ("tri3", [v[3], v[0], v[4]]),
+            ]
+        else:
+            local_faces = [
+                ("tri3", [v[0], v[2], v[1]]),
+                ("tri3", [v[0], v[1], v[3]]),
+                ("tri3", [v[1], v[2], v[3]]),
+                ("tri3", [v[2], v[0], v[3]]),
+            ]
+        for ftype, fverts in local_faces:
+            key = tuple(sorted(fverts))
+            face_owners.setdefault(key, []).append((ftype, fverts, mk))
+
+    facet_types: list[str] = []
+    facet_offsets: list[int] = [0]
+    facet_nodes: list[int] = []
+    facet_roles: list[str] = []
+    facet_markers: list[int] = []
+    for _, owners in sorted(face_owners.items()):
+        if len(owners) == 1:
+            ftype, fverts, _ = owners[0]
+            facet_types.append(ftype)
+            facet_nodes.extend(fverts)
+            facet_offsets.append(len(facet_nodes))
+            facet_roles.append("exterior")
+            facet_markers.append(99)
+        elif len(owners) == 2 and owners[0][2] != owners[1][2]:
+            # Interface between distinct markers (FM/air, NM/air, FM/NM)
+            ftype, fverts, mk0 = owners[0]
+            mk1 = owners[1][2]
+            facet_types.append(ftype)
+            facet_nodes.extend(fverts)
+            facet_offsets.append(len(facet_nodes))
+            facet_roles.append("material_interface")
+            facet_markers.append(max(mk0, mk1))
+
+    asset = {
+        "fem_mesh_assets": [],
+        "fem_domain_mesh_asset": {
+            "mesh_name": "mixed_airbox_prism_pyr_tet",
+            "mesh": {
+                "mesh_name": "mixed_airbox_prism_pyr_tet",
+                "nodes": nodes,
+                "cells": {
+                    "types": cell_types,
+                    "offsets": cell_offsets,
+                    "nodes": cell_nodes,
+                    "global_ordinals": list(range(len(cell_types))),
+                },
+                "element_markers": cell_markers,
+                "facets": {
+                    "types": facet_types,
+                    "offsets": facet_offsets,
+                    "nodes": facet_nodes,
+                    "global_ordinals": list(range(len(facet_types))),
+                    "roles": facet_roles,
+                },
+                "boundary_markers": facet_markers,
+            },
+            "fe_order": 1,
+            "hmax": 20e-9,
+            "mesher": "synthetic_task10_airbox",
+            "region_markers": [
+                {"geometry_name": fm_geom_name, "marker": 1},
+            ],
+            "air_marker": 0,
+            "outer_boundary_marker": 99,
+        },
+        "fdm_grid_assets": [],
+    }
+    return asset, 12, len(nodes)
+
+
+def test_9_e2e_airbox_mixed_mesh_field_export() -> None:
+    print("[9/10] E2E mixed airbox mesh (Prism6 + Pyramid5 air transition + Tet4 air, n_mech < n_parent) saving ALL 9 mechanical + magnetic fields...")
+    fm.reset()
+    s = fm.study("t10_airbox_export")
+    s.engine("fem")
+    s.device("cpu", precision="double")
+    s.mode("strict")
+    s.objects.mesh.defaults(hmax=20e-9, order=1)
+
+    fm_body = s.geometry(fm.Box(20e-9, 20e-9, 20e-9).translate((10e-9, 10e-9, 0.0)), name="fm_stack", object_id="fm-id")
+    fm_body.Ms = 8.0e5
+    fm_body.Aex = 1.3e-11
+    fm_body.alpha = 0.05
+    fm_body.m = fm.texture.uniform(math.cos(0.5), math.sin(0.5), 0.0)
+    fm_body.Ku1 = 2.0e5
+    fm_body.anisU = (0.0, 0.0, 1.0)
+    fm_body.elasticity = fm.Elasticity(symmetry="cubic", C11=2.8e11, C12=1.4e11, C44=0.7e11, rho=7800.0)
+    fm_body.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=-7.0e6, B2=-7.0e6, include_rotation=True)
+    fm_body.mechanical_bc.clamped(faces=("z-",))
+
+    s.exchange()
+    s.disable_demag()
+    s.b_ext(0.0, 0.2, 0.0)
+    dt = 5.0e-13
+    until_s = 1.5e-12
+    s.solver(integrator="rk4", fix_dt=dt)
+    s.stages.add_run(until_s, mechanics="elastodynamics", mechanical_scheme="generalized_alpha")
+
+    ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+    fm_geom_name = ir["geometry"]["entries"][0]["name"]
+    asset, n_mech_expected, n_parent_expected = build_mixed_airbox_prism_pyr_tet_domain_asset(fm_geom_name)
+    assert n_mech_expected < n_parent_expected
+    ir["geometry_assets"] = asset
+    mech_fields = {
+        "u": 3, "u_dot": 3, "eps": 6, "sigma": 6,
+        "eden_el": 1, "eden_mel": 1, "eden_kin_el": 1,
+        "omega_rot": 3, "sigma_rot": 3,
+    }
+    mag_fields = {"m": 3, "H_mel": 3}
+    ir["study"]["sampling"]["outputs"] = [
+        {"kind": "field", "name": q, "every_seconds": until_s}
+        for q in (*mech_fields.keys(), *mag_fields.keys())
+    ]
+
+    _, payload, _, _, out_dir = run_problem_json_direct(ir, until_s)
+    assert payload is not None
+    assert float(payload["final_e_el"]) > 0.0, payload
+    assert float(payload["final_e_kin_el"]) > 0.0, payload
+
+    # Locate and verify EVERY mechanical JSON snapshot (on mech_submesh, n_mech=12)
+    # and EVERY magnetic Zarr snapshot (on parent mesh, n_parent=18) on disk!
+    import struct
+
+    found_mech: set[str] = set()
+    nonzero_mech_final: set[str] = set()
+    for jf in sorted((out_dir / "fields").rglob("*.json")):
+        data = json.loads(jf.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or "observable" not in data or "values" not in data:
+            continue
+        obs = data["observable"]
+        vals = data["values"]
+        step_num = int(data.get("step", 0))
+        if obs in mech_fields:
+            comps = mech_fields[obs]
+            assert data["scope"] == "mech_submesh", (obs, data.get("scope"))
+            assert len(vals) == n_mech_expected * comps, (obs, len(vals), n_mech_expected * comps)
+            layout = data["layout"]
+            assert layout["mech_submesh_node_count"] == n_mech_expected, (obs, layout)
+            idx_map = layout["explicit_node_indices"]
+            assert len(idx_map) == n_mech_expected, (obs, len(idx_map))
+            assert max(idx_map) < n_parent_expected and len(set(idx_map)) == n_mech_expected, (obs, idx_map)
+            found_mech.add(obs)
+            if step_num > 0:
+                assert any(abs(float(v)) > 0.0 for v in vals), (
+                    f"Expected non-zero mechanical snapshot for '{obs}' at step {step_num}"
+                )
+                nonzero_mech_final.add(obs)
+
+    found_mag: set[str] = set()
+    nonzero_mag_final: set[str] = set()
+    for obs, comps in mag_fields.items():
+        zdir = out_dir / "fields" / f"{obs}.zarr"
+        assert zdir.is_dir(), f"Missing Zarr store for magnetic observable '{obs}': {zdir}"
+        zarr_meta = json.loads((zdir / ".zarray").read_text(encoding="utf-8"))
+        assert zarr_meta["chunks"] == [1, comps, n_parent_expected], (obs, zarr_meta["chunks"])
+        chunk_bytes = (zdir / "1.0.0").read_bytes()
+        expected_count = comps * n_parent_expected
+        assert len(chunk_bytes) == expected_count * 8, (obs, len(chunk_bytes), expected_count * 8)
+        mag_vals = struct.unpack(f"<{expected_count}d", chunk_bytes)
+        found_mag.add(obs)
+        assert any(abs(v) > 0.0 for v in mag_vals), f"Expected non-zero final Zarr snapshot for '{obs}'"
+        nonzero_mag_final.add(obs)
+
+    assert found_mech == set(mech_fields.keys()), f"Missing mech fields: {set(mech_fields.keys()) - found_mech}"
+    assert nonzero_mech_final == set(mech_fields.keys()), (
+        f"Missing non-zero final mech fields: {set(mech_fields.keys()) - nonzero_mech_final}"
+    )
+    assert found_mag == set(mag_fields.keys()), f"Missing mag fields: {set(mag_fields.keys()) - found_mag}"
+    assert nonzero_mag_final == set(mag_fields.keys()), (
+        f"Missing non-zero final mag fields: {set(mag_fields.keys()) - nonzero_mag_final}"
+    )
+    print(
+        f"  PASS: airbox n_mech={n_mech_expected} < n_parent={n_parent_expected}, all 9 mechanical fields "
+        f"exported on mech_submesh (explicit_node_indices verified) + m & H_mel Zarr on parent (18 nodes), all non-zero!"
+    )
+
+
+def test_10_e2e_ir_abi_plumbing_and_fail_closed() -> None:
+    print("[10/10] E2E IR/ABI plumbing: SpongeAbl, ADE-CFS-PML, PicosecondLaser tau_cool_s, rho_inf=0.0, PrescribedStress, Tabulated Error & fail-closed guards...")
+    dt = 5.0e-13
+    until_s = 3.0e-12
+
+    # 10a. PicosecondLaserStrain with tau_cool_s + explicit rho_inf = 0.0!
+    def run_laser_case(tau_cool_s: float, with_abl: bool = False) -> dict[str, Any]:
+        ir = _build_fem_sdk_ir(
+            name=f"t10_laser_{tau_cool_s:.0e}_{with_abl}",
+            b1=0.0, b2=0.0,
+            clamped_faces=("x-",),
+            until_s=until_s, fixed_dt=dt,
+        )
+        ir["problem_meta"].setdefault("runtime_metadata", {})["mechanical_policy"] = {
+            "mechanical_scheme": "generalized_alpha",
+            "rho_inf": 0.0,  # Valid maximum high-frequency numerical damping!
+        }
+        ir["acoustic_drives"] = [
+            {
+                "kind": "picosecond_laser_strain",
+                "drive_id": "laser1",
+                "object_id": "bar-id",
+                "surface": "z+",
+                "sigma_peak_pa": 1.0e8,
+                "absorption_depth_m": 5.0e-9,
+                "spot_radius_m": None,
+                "t0_s": 0.0,
+                "tau_rise_s": 1.0e-13,
+                "tau_cool_s": tau_cool_s,
+            }
+        ]
+        if with_abl:
+            ir["elasticity_modules"][0]["absorbing_boundary"] = {
+                "layer_id": "abl_x_plus",
+                "name": "abl_x_plus",
+                "enabled": True,
+                "frame": "object",
+                "total_width_m": 20e-9,
+                "ramp_width_m": 20e-9,
+                "max_damping": 5.0e12,
+                "profile": "quadratic",
+                "geometry": {"kind": "faces", "faces": ["x+"]},
+            }
+        _, pay, _, _, _ = run_problem_json_direct(ir, until_s)
+        assert pay is not None
+        return pay
+
+    pay_long_cool = run_laser_case(tau_cool_s=1.0e-9, with_abl=False)
+    pay_short_cool = run_laser_case(tau_cool_s=4.0e-13, with_abl=False)
+    pay_with_abl = run_laser_case(tau_cool_s=1.0e-9, with_abl=True)
+    e_long = float(pay_long_cool["final_e_el"]) + float(pay_long_cool["final_e_kin_el"])
+    e_short = float(pay_short_cool["final_e_el"]) + float(pay_short_cool["final_e_kin_el"])
+    e_abl = float(pay_with_abl["final_e_el"]) + float(pay_with_abl["final_e_kin_el"])
+    assert e_long > 0.0 and e_short > 0.0, (e_long, e_short)
+    assert abs(e_long - e_short) / e_long > 0.15, f"Expected tau_cool_s to strongly change laser energy: long={e_long:.3e}, short={e_short:.3e}"
+    assert e_abl < e_long, f"Expected SpongeAbl to damp mechanical energy: abl={e_abl:.3e} vs undamped={e_long:.3e}"
+
+    # 10b. ADE-CFS-PML E2E via run-problem-json-direct!
+    ir_pml = _build_fem_sdk_ir(
+        name="t10_e2e_pml", b1=0.0, b2=0.0, traction_x_pa=1.0e7,
+        clamped_faces=(), until_s=2.0e-12, fixed_dt=dt,
+    )
+    ir_pml["mechanical_bcs"].append({
+        "kind": "ade_cfs_pml",
+        "faces": ["x+"],
+        "width_m": 20e-9,
+        "target_reflection": 1.0e-6,
+        "f0_hz": 5.0e9,
+    })
+    _, pay_pml, _, _, _ = run_problem_json_direct(ir_pml, 2.0e-12)
+    assert pay_pml is not None and float(pay_pml["final_e_el"]) > 0.0, pay_pml
+
+    # 10c. PrescribedStress mechanical load wired E2E (B1=B2=0 -> non-zero E_el)!
+    ir_load = _build_fem_sdk_ir(
+        name="t10_e2e_prescribed_stress", b1=0.0, b2=0.0,
+        clamped_faces=("x-",), until_s=1.0e-12, fixed_dt=dt,
+        mechanics="quasistatic",
+    )
+    ir_load["mechanical_loads"] = [{"kind": "prescribed_stress", "stress": [5.0e7, 0.0, 0.0, 0.0, 0.0, 0.0]}]
+    _, pay_load, _, _, _ = run_problem_json_direct(ir_load, 1.0e-9)
+    assert pay_load is not None and float(pay_load["final_e_el"]) > 0.0, pay_load
+
+    # 10d. Tabulated envelope with Extrapolation::Error fails closed E2E!
+    env_dir = Path(tempfile.mkdtemp(prefix="fullmag_tab_env_"))
+    env_path = env_dir / "short_env.json"
+    env_path.write_text(json.dumps({"times_s": [0.0, 2.0e-13], "values": [1.0, 1.0]}), encoding="utf-8")
+    ir_tab = _build_fem_sdk_ir(
+        name="t10_e2e_tab_err", b1=0.0, b2=0.0,
+        clamped_faces=("x-",), until_s=1.5e-12, fixed_dt=dt,
+    )
+    ir_tab["acoustic_drives"] = [
+        {
+            "kind": "idt_surface_traction",
+            "drive_id": "idt_tab_err",
+            "object_id": "bar-id",
+            "surface": "z+",
+            "center_m": [0.0, 0.0, 5e-9],
+            "direction": [1.0, 0.0, 0.0],
+            "pitch_m": 20e-9,
+            "finger_pairs": 1,
+            "metallization_ratio": 0.5,
+            "aperture_m": 20e-9,
+            "traction_amplitude_pa": [0.0, 0.0, 1.0e7],
+            "frequency_hz": 5.0e9,
+            "phase_rad": 0.0,
+            "envelope": {
+                "kind": "tabulated",
+                "artifact_ref": str(env_path),
+                "interpolation": "linear",
+                "extrapolation": "error",
+            },
+        }
+    ]
+    rc_tab, _, out_tab, err_tab, _ = run_problem_json_direct(ir_tab, 1.5e-12, expect_ok=False)
+    comb_tab = (out_tab + "\n" + err_tab).lower()
+    assert rc_tab != 0 and ("extrapolation" in comb_tab or "outside" in comb_tab), comb_tab
+
+    # 10e. Fail-closed DirectCudssMkl & TangentPlaneImex E2E!
+    ir_mkl = _build_fem_sdk_ir(
+        name="t10_e2e_mkl_fail", clamped_faces=("x-",), until_s=1.0e-12, fixed_dt=dt,
+    )
+    ir_mkl["problem_meta"].setdefault("runtime_metadata", {})["mechanical_policy"] = {
+        "mechanical_scheme": "generalized_alpha",
+        "mechanical_solver": "direct_cudss_mkl",
+    }
+    rc_mkl, _, out_mkl, err_mkl, _ = run_problem_json_direct(ir_mkl, 1.0e-12, expect_ok=False)
+    comb_mkl = (out_mkl + "\n" + err_mkl).lower()
+    assert rc_mkl != 0 and ("task 12" in comb_mkl or "pending_task12" in comb_mkl or "pardiso" in comb_mkl), comb_mkl
+
+    ir_imex = _build_fem_sdk_ir(
+        name="t10_e2e_imex_fail", clamped_faces=("x-",), until_s=1.0e-12, fixed_dt=dt,
+    )
+    ir_imex["problem_meta"].setdefault("runtime_metadata", {})["mechanical_policy"] = {
+        "mechanical_scheme": "tangent_plane_imex",
+    }
+    rc_imex, _, out_imex, err_imex, _ = run_problem_json_direct(ir_imex, 1.0e-12, expect_ok=False)
+    comb_imex = (out_imex + "\n" + err_imex).lower()
+    assert rc_imex != 0 and ("tangent_plane_imex" in comb_imex or "unsupported" in comb_imex), comb_imex
+
+    print(
+        f"  PASS: rho_inf=0.0 OK, laser tau_cool=(long:{e_long:.2e} vs short:{e_short:.2e}), "
+        f"SpongeAbl={e_abl:.2e} < {e_long:.2e}, PML OK, PrescribedStress E_el={pay_load['final_e_el']:.2e}, "
+        f"Tabulated/DirectCudssMkl/TangentPlaneImex all fail-closed!"
+    )
+
+
 def main() -> int:
     test_1_submesh_airbox_and_nonconforming()
     test_2_patch_test_rbms_collinear_and_tet10_bbar()
@@ -573,7 +1044,10 @@ def main() -> int:
     test_5_e2e_p01_traction_impulse_and_save_invariance()
     test_6_e2e_audit2_active_passive_jump_and_sign_flip_and_pgbb_relax()
     test_7_fail_closed_guards()
-    print("\nALL TASK 10 FEM CPU CORE VALIDATION TESTS PASSED.")
+    test_8_fix_round1_kernel_probes()
+    test_9_e2e_airbox_mixed_mesh_field_export()
+    test_10_e2e_ir_abi_plumbing_and_fail_closed()
+    print("\nALL TASK 10 FEM CPU CORE VALIDATION TESTS (10/10) PASSED.")
     return 0
 
 

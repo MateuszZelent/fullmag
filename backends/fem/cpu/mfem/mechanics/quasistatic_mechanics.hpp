@@ -19,6 +19,7 @@
 #include "cpu/mfem/mechanics/elastic_operators.hpp"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #if FULLMAG_HAS_MFEM_STACK
@@ -28,6 +29,50 @@
 namespace fullmag::fem {
 
 #if FULLMAG_HAS_MFEM_STACK
+
+/// Local nodal orthogonal rotation plan for enforcing arbitrary-normal oblique
+/// RollerSymmetry constraints (n . u = 0) and/or 3-2-1 Q_s isostatic pins in
+/// sparse O(nnz) matrix form compatible with HyprePCG + HypreBoomerAMG.
+struct NodalRotationConstraintPlan {
+    // Map scalar node index -> 3x3 proper orthogonal matrix Q (columns = local frame in lab coords,
+    // u_lab = Q * u_local, A_local = Q^T * A_lab * Q, b_local = Q^T * b_lab).
+    std::unordered_map<int, Mat3> node_rotations;
+    std::vector<int> rotated_ess_dofs;
+    std::vector<double> rotated_ess_vals;
+    // All constrained unit normals per scalar node (for velocity/displacement tangent projection).
+    std::unordered_map<int, std::vector<Vec3>> node_roller_normals;
+};
+
+/// Build a NodalRotationConstraintPlan from essential BCs and general oblique roller constraints.
+/// Fails closed if a non-zero Dirichlet constraint conflicts with an oblique roller on the same node.
+bool build_oblique_roller_rotation_plan(
+    int n_vdofs,
+    const MechanicalConstraintSet &constraints,
+    NodalRotationConstraintPlan &out_plan,
+    std::string &error);
+
+/// Apply nodal orthogonal congruence A_local = Q^T * A_lab * Q to a byVDIM SparseMatrix in O(nnz).
+void apply_nodal_rotations_to_sparse_matrix(
+    const mfem::SparseMatrix &a_lab,
+    const std::unordered_map<int, Mat3> &node_rotations,
+    mfem::SparseMatrix &out_a_local);
+
+/// Rotate a byVDIM vector from lab frame to local rotated frame: v_local = Q^T * v_lab.
+void rotate_vector_lab_to_local(
+    const std::unordered_map<int, Mat3> &node_rotations,
+    const mfem::Vector &v_lab,
+    mfem::Vector &out_v_local);
+
+/// Rotate a byVDIM vector from local rotated frame back to lab frame: v_lab = Q * v_local.
+void rotate_vector_local_to_lab(
+    const std::unordered_map<int, Mat3> &node_rotations,
+    const mfem::Vector &v_local,
+    mfem::Vector &out_v_lab);
+
+/// Project a lab-frame byVDIM vector onto the tangent plane of all oblique roller constraints.
+void project_vector_oblique_rollers(
+    const NodalRotationConstraintPlan &plan,
+    mfem::Vector &in_out_v_lab);
 
 struct QuasistaticSolveDiagnostics {
     double relative_residual = 0.0;
@@ -94,17 +139,23 @@ public:
         QuasistaticSolveDiagnostics &out_diag,
         std::string &error);
 
-    /// Projected primal-dual energy increment Delta E_mech*(m1, m0) for PGBB / NCG line search
+    /// Exact cancellation-free primal-dual energy increment Delta E_mech*(m1, m0) for PGBB / NCG
     /// (04-implementacja-numeryczna-fem-cudss-mkl-mpi.md §1.5):
-    ///   Delta E_mech* = -0.5*(f1 - f0)^T (U1 + U0) - 0.5*(r1 + r0)^T (U1 - U0) + delta_e_mel0
-    /// where r_k = K_stat U_k - f_k on unconstrained DOFs.
+    ///   Delta E_mech* = -0.5*(f1 - f0)^T (U1 + U0) + 0.5*(r1 + r0)^T (U1 - U0)
+    ///                   + 0.5*(U0^T (k_rot1_u1 - k_rot0_u0) - (U1 - U0)^T k_rot0_u0)
+    ///                   + delta_e_mel0_j
+    /// where r_k = (K + K_rot(m_k)) U_k - f_k over ALL DOFs (preserving exact non-zero Dirichlet work!).
+    /// If k_rot0_u0_opt / k_rot1_u1_opt are provided, exact state-varying K_rot(m0) != K_rot(m1)
+    /// is handled identically; otherwise k_rot_opt is used for both states.
     double compute_primal_dual_energy_increment(
         const mfem::Vector &u0,
         const mfem::Vector &f0,
         const mfem::Vector &u1,
         const mfem::Vector &f1,
         const mfem::SparseMatrix *k_rot_opt = nullptr,
-        double delta_e_mel0_j = 0.0) const;
+        double delta_e_mel0_j = 0.0,
+        const mfem::Vector *k_rot0_u0_opt = nullptr,
+        const mfem::Vector *k_rot1_u1_opt = nullptr) const;
 
     /// Project U_mech orthogonal to every component's M_s-orthonormal RBM basis (2-pass MGS)
     /// and return max_s ||R_{M,s}^T M_s U_s||_2 / (||U_s||_{M_s} + eps_min).
