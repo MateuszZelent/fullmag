@@ -517,15 +517,18 @@ bool CudssElasticDeviceGraph::launch(cudaStream_t stream, std::string &error) co
 
 void *GpuElasticCudssSolver::allocate_workspace_bytes(size_t bytes, cudaStream_t stream)
 {
-    if (workspace_phase_ == WorkspacePhase::ReusedSolve) {
+    if (workspace_phase_ == WorkspacePhase::ReusedSolve ||
+        workspace_phase_ == WorkspacePhase::WarmSolve) {
         for (auto &block : workspace_pool_) {
             if (!block.in_use && block.bytes >= bytes) {
                 block.in_use = true;
                 return block.ptr;
             }
         }
-        // Should not happen when warm_solve has warmed all solve slots; fail closed!
-        return nullptr;
+        if (workspace_phase_ == WorkspacePhase::ReusedSolve) {
+            // Should not happen when warm_solve has warmed all solve slots; fail closed!
+            return nullptr;
+        }
     }
     void *ptr = nullptr;
     if (cudaMallocAsync(&ptr, bytes, stream) != cudaSuccess || ptr == nullptr) {
@@ -730,21 +733,27 @@ bool GpuElasticCudssSolver::initialize(
         }
     }
 
-    // 3. Build combined essential + 3-2-1 pinned DOF mask on GPU & RBM basis
+    // 3. Build combined essential + 3-2-1 pinned DOF mask on GPU & RBM basis.
+    //    CRITICAL: 3-2-1 pinning and RBM projection apply STRICTLY to quasistatics (cM == 0)!
+    //    In elastodynamics (cM > 0), K_tilde = cM*M + cD*D + cK*K is already strictly SPD and
+    //    dynamic rigid-body translation/rotation MUST NOT be clamped or projected out!
+    const bool allow_rbm_pinning = !(cM_ref > 0.0);
     std::vector<uint8_t> pinned_mask(static_cast<size_t>(n), 0u);
     if (essential_mask.size() == static_cast<size_t>(n)) {
         pinned_mask = essential_mask;
     }
-    for (int d : pin_dofs) {
-        if (d >= 0 && d < n) {
-            pinned_mask[static_cast<size_t>(d)] = 1u;
+    if (allow_rbm_pinning) {
+        for (int d : pin_dofs) {
+            if (d >= 0 && d < n) {
+                pinned_mask[static_cast<size_t>(d)] = 1u;
+            }
         }
     }
     if (!upload_vec(pinned_mask, &d_pinned_mask_, "pinned DOF mask")) {
         release();
         return false;
     }
-    num_rbm_ = num_rbm;
+    num_rbm_ = allow_rbm_pinning ? num_rbm : 0;
     if (num_rbm_ > 0) {
         const size_t expected = static_cast<size_t>(n) * static_cast<size_t>(num_rbm_);
         if (rbm_basis_col_major.size() != expected || m_rbm_basis_col_major.size() != expected) {
@@ -993,7 +1002,8 @@ bool GpuElasticCudssSolver::refactorize(
     double cD,
     double cK,
     cudaStream_t stream,
-    std::string &error)
+    std::string &error,
+    TransferAudit *transfer_audit)
 {
     if (!initialized_) {
         error = "GpuElasticCudssSolver::refactorize called before initialize";
@@ -1004,7 +1014,28 @@ bool GpuElasticCudssSolver::refactorize(
         return false;
     }
 
-    // Reset workspace phase to Factorization before CUDSS_PHASE_REFACTORIZATION
+    const bool in_hot_loop = (transfer_audit != nullptr && transfer_audit->hot_loop_depth > 0);
+    if (in_hot_loop) {
+        // Hot-loop device-only numerical refactorization:
+        //   - ZERO full-vector H2D/D2H, ZERO host-staged graph probe copies, ZERO host sync!
+        //   - Subsequent preconditioner solves fall back to direct device-stream cudssExecute(SOLVE)
+        //     reusing workspace_pool_ slots (WarmSolve reuses free blocks cleanly!).
+        workspace_phase_ = WorkspacePhase::Factorization;
+        if (!check_cudss(cudssExecute(
+                cudss_handle_, CUDSS_PHASE_REFACTORIZATION, cudss_config_, cudss_data_,
+                cudss_A_, cudss_x_, cudss_b_), "hot-loop refactorization", error)) {
+            return false;
+        }
+        workspace_phase_ = WorkspacePhase::WarmSolve;
+        dt_ref_ = new_dt_ref;
+        cM_ref_ = cM;
+        cD_ref_ = cD;
+        cK_ref_ = cK;
+        dt_refactor_count_ += 1u;
+        return true;
+    }
+
+    // Outside hot loop: full synchronized refactorization + CUDSS_DATA_INFO check + CUDA Graph recompile!
     workspace_phase_ = WorkspacePhase::Factorization;
     if (!check_cudss(cudssExecute(
             cudss_handle_, CUDSS_PHASE_REFACTORIZATION, cudss_config_, cudss_data_,
@@ -1108,8 +1139,17 @@ bool GpuElasticCudssSolver::apply_preconditioner_on_stream(
                     "copy to graph b", error)) {
         return false;
     }
-    if (!device_graph_.launch(stream, error)) {
-        return false;
+    if (device_graph_.ready()) {
+        if (!device_graph_.launch(stream, error)) {
+            return false;
+        }
+    } else {
+        if (!check_cudss(cudssSetStream(cudss_handle_, stream), "direct solve stream", error) ||
+            !check_cudss(cudssExecute(
+                cudss_handle_, CUDSS_PHASE_SOLVE, cudss_config_, cudss_data_,
+                cudss_A_, cudss_x_, cudss_b_), "direct device solve", error)) {
+            return false;
+        }
     }
     return check_cuda(cudaMemcpyAsync(d_out, d_graph_x_, vec_bytes, cudaMemcpyDeviceToDevice, stream),
                       "copy from graph x", error);
@@ -1238,31 +1278,33 @@ bool GpuElasticCudssSolver::run_frozen_pcg_device(
         return false;
     }
 
-    // 6. Single tiny control-scalar readback (24 bytes!) AFTER the sync-free GPU loop completes.
+    // 6. Single tiny pinned control-scalar readback (24 bytes!) AFTER the sync-free GPU loop completes.
     //    Recorded strictly as control-scalar readback (zero compute D2H / zero compute host sync!).
-    int h_status[2] = {0, 0};
-    double h_norms[2] = {0.0, 0.0}; // [0]=final_rnorm2, [1]=bnorm2
-    if (!check_cuda(cudaMemcpyAsync(h_status, d_pcg_status_, sizeof(h_status),
+    h_pcg_control_pinned_->converged = 0;
+    h_pcg_control_pinned_->iters = 0;
+    h_pcg_control_pinned_->final_rnorm2 = 0.0;
+    h_pcg_control_pinned_->bnorm2 = 0.0;
+    if (!check_cuda(cudaMemcpyAsync(&h_pcg_control_pinned_->converged, d_pcg_status_, 2 * sizeof(int),
                                     cudaMemcpyDeviceToHost, stream), "read PCG status", error) ||
-        !check_cuda(cudaMemcpyAsync(&h_norms[0], d_final_rnorm2, sizeof(double),
+        !check_cuda(cudaMemcpyAsync(&h_pcg_control_pinned_->final_rnorm2, d_final_rnorm2, sizeof(double),
                                     cudaMemcpyDeviceToHost, stream), "read final_rnorm2", error) ||
-        !check_cuda(cudaMemcpyAsync(&h_norms[1], d_bnorm2, sizeof(double),
+        !check_cuda(cudaMemcpyAsync(&h_pcg_control_pinned_->bnorm2, d_bnorm2, sizeof(double),
                                     cudaMemcpyDeviceToHost, stream), "read bnorm2", error) ||
         !check_cuda(cudaStreamSynchronize(stream), "sync PCG control", error)) {
         return false;
     }
     if (transfer_audit != nullptr) {
-        record_device_control_scalar_to_host(*transfer_audit, sizeof(h_status) + sizeof(h_norms));
+        record_device_control_scalar_to_host(*transfer_audit, sizeof(HostPcgControlReadback));
     }
 
-    const double abs_res = std::sqrt(std::max(h_norms[0], 0.0));
-    const double b_norm = std::sqrt(std::max(h_norms[1], 0.0));
+    const double abs_res = std::sqrt(std::max(h_pcg_control_pinned_->final_rnorm2, 0.0));
+    const double b_norm = std::sqrt(std::max(h_pcg_control_pinned_->bnorm2, 0.0));
     const double rel_res = (b_norm > 0.0) ? (abs_res / b_norm) : abs_res;
 
-    out_result.converged = (h_status[0] != 0);
+    out_result.converged = (h_pcg_control_pinned_->converged != 0);
     out_result.used_frozen_pcg = true;
     out_result.triggered_refactor = false;
-    out_result.pcg_iters = static_cast<uint32_t>(std::max(h_status[1], 0));
+    out_result.pcg_iters = static_cast<uint32_t>(std::max(h_pcg_control_pinned_->iters, 0));
     out_result.true_abs_residual = abs_res;
     out_result.true_rel_residual = rel_res;
 
@@ -1349,7 +1391,7 @@ bool GpuElasticCudssSolver::solve(
 
     if (!out_result.converged) {
         // Automatic refactorization upon budget exhaustion (04 §2.3)!
-        if (!refactorize(dt_s > 0.0 ? dt_s : dt_ref_, cM, cD, cK, stream, error)) {
+        if (!refactorize(dt_s > 0.0 ? dt_s : dt_ref_, cM, cD, cK, stream, error, transfer_audit)) {
             return false;
         }
         // Solve pinned system first, measure exact Euclidean residual in pinned space, THEN project RBMs!
@@ -1373,19 +1415,20 @@ bool GpuElasticCudssSolver::solve(
         if (!project_out_rbms(d_x, stream, error)) {
             return false;
         }
-        double h_post[2] = {0.0, 0.0};
-        if (!check_cuda(cudaMemcpyAsync(&h_post[0], d_true_rnorm2, sizeof(double),
+        h_pcg_control_pinned_->final_rnorm2 = 0.0;
+        h_pcg_control_pinned_->bnorm2 = 0.0;
+        if (!check_cuda(cudaMemcpyAsync(&h_pcg_control_pinned_->final_rnorm2, d_true_rnorm2, sizeof(double),
                                         cudaMemcpyDeviceToHost, stream), "post-refactor r", error) ||
-            !check_cuda(cudaMemcpyAsync(&h_post[1], d_bnorm2, sizeof(double),
+            !check_cuda(cudaMemcpyAsync(&h_pcg_control_pinned_->bnorm2, d_bnorm2, sizeof(double),
                                         cudaMemcpyDeviceToHost, stream), "post-refactor b", error) ||
             !check_cuda(cudaStreamSynchronize(stream), "post-refactor sync", error)) {
             return false;
         }
         if (transfer_audit != nullptr) {
-            record_device_control_scalar_to_host(*transfer_audit, sizeof(h_post));
+            record_device_control_scalar_to_host(*transfer_audit, 2u * sizeof(double));
         }
-        const double abs_r = std::sqrt(std::max(h_post[0], 0.0));
-        const double bn = std::sqrt(std::max(h_post[1], 0.0));
+        const double abs_r = std::sqrt(std::max(h_pcg_control_pinned_->final_rnorm2, 0.0));
+        const double bn = std::sqrt(std::max(h_pcg_control_pinned_->bnorm2, 0.0));
         const double rel_r = (bn > 0.0) ? (abs_r / bn) : abs_r;
         out_result.converged = std::isfinite(rel_r) &&
                                (abs_r <= config_.rel_tol * bn + config_.abs_tol || rel_r <= 1.0e-10);
@@ -1397,6 +1440,12 @@ bool GpuElasticCudssSolver::solve(
         }
     }
 
+    if (!out_result.converged && error.empty()) {
+        std::ostringstream oss;
+        oss << "GpuElasticCudssSolver failed to converge after refactorization (rel_res="
+            << out_result.true_rel_residual << ", abs_res=" << out_result.true_abs_residual << ")";
+        error = oss.str();
+    }
     return out_result.converged;
 }
 

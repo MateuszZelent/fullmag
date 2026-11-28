@@ -141,6 +141,9 @@ private:
     uint8_t *d_ess_mask_ = nullptr;
     double *d_work_in_ = nullptr;
     double *d_work_out_ = nullptr;
+    double *d_diag_M_ = nullptr;
+    double *d_diag_D_ = nullptr;
+    double *d_diag_K_ = nullptr;
     double *d_inv_diag_ = nullptr;
     double *d_smooth_tmp_ = nullptr;
 

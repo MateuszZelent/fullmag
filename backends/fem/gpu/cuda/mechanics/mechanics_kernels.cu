@@ -603,6 +603,7 @@ __global__ void csr_triple_eval_sigma_kernel(
     const double *__restrict__ d_mx,
     const double *__restrict__ d_my,
     const double *__restrict__ d_mz,
+    bool skip_rotation,
     double *__restrict__ d_row_sigma9)
 {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -623,7 +624,7 @@ __global__ void csr_triple_eval_sigma_kernel(
 
     // First-order Melcher antisymmetric rotational stress (theta = 0 part -> RHS load!):
     // tau_1 = g(m) x m, sigma_rot^(1)_ij = -0.5 * eps_ijk * tau_1_k
-    if (mat.include_rotation != 0u && (mat.ku1 != 0.0 || mat.ku2 != 0.0 || mat.kc1 != 0.0)) {
+    if (!skip_rotation && mat.include_rotation != 0u && (mat.ku1 != 0.0 || mat.ku2 != 0.0 || mat.kc1 != 0.0)) {
         const double zero_theta[3] = {0.0, 0.0, 0.0};
         double e_dummy = 0.0;
         double srot[9], dm_dummy[3], krot_dummy[3][3];
@@ -685,6 +686,7 @@ __global__ void csr_triple_adjoint_h_mel_kernel(
     const double *__restrict__ d_my,
     const double *__restrict__ d_mz,
     const double *__restrict__ d_u_mech,
+    bool skip_rotation,
     double *__restrict__ d_h_mel_x,
     double *__restrict__ d_h_mel_y,
     double *__restrict__ d_h_mel_z,
@@ -741,8 +743,11 @@ __global__ void csr_triple_adjoint_h_mel_kernel(
     dev_eval_sym_mel_energy_and_neg_dm(mat, m, eps_v, e_sym, neg_dm_sym);
 
     double e_rot = 0.0;
-    double srot_dummy[9], neg_dm_rot[3], krot_dummy[3][3];
-    dev_eval_melcher_rot(mat, m, theta, e_rot, srot_dummy, neg_dm_rot, krot_dummy);
+    double neg_dm_rot[3] = {0.0, 0.0, 0.0};
+    if (!skip_rotation) {
+        double srot_dummy[9], krot_dummy[3][3];
+        dev_eval_melcher_rot(mat, m, theta, e_rot, srot_dummy, neg_dm_rot, krot_dummy);
+    }
 
     d_row_energy[r] = w * (e_sym + e_rot);
 
@@ -778,15 +783,19 @@ __global__ void sum_scalar_array_kernel(int n, const double *__restrict__ arr, d
 
 __global__ void assemble_krot_csr_kernel(
     int n_fm_elems,
+    int max_elem_verts,
     int max_elem_dofs,
+    const int *__restrict__ elem_nverts,
     const int *__restrict__ elem_ndofs,
     const int *__restrict__ elem_mat_idx,
-    const int *__restrict__ elem_parent_nodes,
+    const int *__restrict__ elem_parent_verts,
+    const int *__restrict__ elem_sdofs,
     const int *__restrict__ elem_q_offset,
     const int *__restrict__ elem_nq,
-    const double *__restrict__ q_shape,
+    const double *__restrict__ q_mshape,
     const double *__restrict__ q_dshape,
     const double *__restrict__ q_w_detJ,
+    const double *__restrict__ roller_Q9_opt,
     const int *__restrict__ elem_lower_csr_idx,
     const int *__restrict__ elem_full_csr_idx,
     const DeviceMelMaterial *__restrict__ materials,
@@ -801,24 +810,26 @@ __global__ void assemble_krot_csr_kernel(
     const DeviceMelMaterial &mat = materials[elem_mat_idx[e]];
     if (mat.include_rotation == 0u) return;
 
+    const int nv = elem_nverts[e];
     const int nd = elem_ndofs[e];
     const int q0 = elem_q_offset[e];
     const int nq = elem_nq[e];
-    const int *pnodes = elem_parent_nodes + e * max_elem_dofs;
+    const int *pverts = elem_parent_verts + e * max_elem_verts;
+    const int *sdofs = elem_sdofs + e * max_elem_dofs;
     const int stride3 = 3 * max_elem_dofs;
-    const int *lower_map = elem_lower_csr_idx + e * stride3 * stride3;
-    const int *full_map = elem_full_csr_idx + e * stride3 * stride3;
+    const int *lower_map = (elem_lower_csr_idx != nullptr) ? (elem_lower_csr_idx + e * stride3 * stride3) : nullptr;
+    const int *full_map = (elem_full_csr_idx != nullptr) ? (elem_full_csr_idx + e * stride3 * stride3) : nullptr;
 
     for (int q = 0; q < nq; ++q) {
         const int qi = q0 + q;
-        const double *sh = q_shape + qi * max_elem_dofs;
+        const double *msh = q_mshape + qi * max_elem_verts;
         const double *dsh = q_dshape + qi * max_elem_dofs * 3;
         const double wJ = q_w_detJ[qi];
 
         double m_q[3] = {0.0, 0.0, 0.0};
-        for (int a = 0; a < nd; ++a) {
-            const int pn = pnodes[a];
-            const double sa = sh[a];
+        for (int a = 0; a < nv; ++a) {
+            const int pn = pverts[a];
+            const double sa = msh[a];
             m_q[0] += sa * d_mx[pn];
             m_q[1] += sa * d_my[pn];
             m_q[2] += sa * d_mz[pn];
@@ -827,18 +838,31 @@ __global__ void assemble_krot_csr_kernel(
         double e_dummy = 0.0, s_dummy[9], dm_dummy[3], krot_th[3][3];
         dev_eval_melcher_rot(mat, m_q, zero_theta, e_dummy, s_dummy, dm_dummy, krot_th);
 
-        // Curl matrix C_a (3x3): theta = sum_a C_a u_a where
-        //   theta_0 = 0.5*(du_z/dy - du_y/dz), theta_1 = 0.5*(du_x/dz - du_z/dx), theta_2 = 0.5*(du_y/dx - du_x/dy)
+        // Curl matrix C_a (3x3): theta = sum_a C_a u_a (or C_a Q_a^T u_rot_a when roller_Q9_opt != nullptr!)
         for (int a = 0; a < nd; ++a) {
             const double gx = 0.5 * dsh[a * 3 + 0];
             const double gy = 0.5 * dsh[a * 3 + 1];
             const double gz = 0.5 * dsh[a * 3 + 2];
-            // Columns of C_a for ux, uy, uz:
-            const double Ca[3][3] = {
+            const double Ca_lab[3][3] = {
                 {0.0, gz, -gy},
                 {-gz, 0.0, gx},
                 {gy, -gx, 0.0},
             };
+            double Ca[3][3];
+            if (roller_Q9_opt != nullptr) {
+                const double *Qa = roller_Q9_opt + sdofs[a] * 9;
+                for (int r = 0; r < 3; ++r) {
+                    for (int i = 0; i < 3; ++i) {
+                        Ca[r][i] = Qa[r * 3 + 0] * Ca_lab[0][i] +
+                                   Qa[r * 3 + 1] * Ca_lab[1][i] +
+                                   Qa[r * 3 + 2] * Ca_lab[2][i];
+                    }
+                }
+            } else {
+                for (int r = 0; r < 3; ++r) {
+                    for (int i = 0; i < 3; ++i) Ca[r][i] = Ca_lab[r][i];
+                }
+            }
             double KCa[3][3];
             for (int ca = 0; ca < 3; ++ca) {
                 for (int i = 0; i < 3; ++i) {
@@ -849,20 +873,35 @@ __global__ void assemble_krot_csr_kernel(
                 const double bx = 0.5 * dsh[b * 3 + 0];
                 const double by = 0.5 * dsh[b * 3 + 1];
                 const double bz = 0.5 * dsh[b * 3 + 2];
-                const double Cb[3][3] = {
+                const double Cb_lab[3][3] = {
                     {0.0, bz, -by},
                     {-bz, 0.0, bx},
                     {by, -bx, 0.0},
                 };
+                double Cb[3][3];
+                if (roller_Q9_opt != nullptr) {
+                    const double *Qb = roller_Q9_opt + sdofs[b] * 9;
+                    for (int r = 0; r < 3; ++r) {
+                        for (int i = 0; i < 3; ++i) {
+                            Cb[r][i] = Qb[r * 3 + 0] * Cb_lab[0][i] +
+                                       Qb[r * 3 + 1] * Cb_lab[1][i] +
+                                       Qb[r * 3 + 2] * Cb_lab[2][i];
+                        }
+                    }
+                } else {
+                    for (int r = 0; r < 3; ++r) {
+                        for (int i = 0; i < 3; ++i) Cb[r][i] = Cb_lab[r][i];
+                    }
+                }
                 for (int ca = 0; ca < 3; ++ca) {
                     for (int cb = 0; cb < 3; ++cb) {
                         const double val = Cb[cb][0] * KCa[ca][0] + Cb[cb][1] * KCa[ca][1] + Cb[cb][2] * KCa[ca][2];
-                        const int li = (3 * a + ca) * stride3 + (3 * b + cb);
-                        if (d_lower_krot != nullptr) {
+                        const int li = (3 * b + cb) * stride3 + (3 * a + ca);
+                        if (d_lower_krot != nullptr && lower_map != nullptr) {
                             const int lidx = lower_map[li];
                             if (lidx >= 0) atomicAdd(&d_lower_krot[lidx], val);
                         }
-                        if (d_full_krot != nullptr) {
+                        if (d_full_krot != nullptr && full_map != nullptr) {
                             const int fidx = full_map[li];
                             if (fidx >= 0) atomicAdd(&d_full_krot[fidx], val);
                         }
@@ -870,6 +909,219 @@ __global__ void assemble_krot_csr_kernel(
                 }
             }
         }
+    }
+}
+
+__global__ void krot_quadrature_f_mel_kernel(
+    int n_fm_elems,
+    int max_elem_verts,
+    int max_elem_dofs,
+    const int *__restrict__ elem_nverts,
+    const int *__restrict__ elem_ndofs,
+    const int *__restrict__ elem_mat_idx,
+    const int *__restrict__ elem_parent_verts,
+    const int *__restrict__ elem_vdofs,
+    const int *__restrict__ elem_q_offset,
+    const int *__restrict__ elem_nq,
+    const double *__restrict__ q_mshape,
+    const double *__restrict__ q_dshape,
+    const double *__restrict__ q_w_detJ,
+    const DeviceMelMaterial *__restrict__ materials,
+    const double *__restrict__ d_mx,
+    const double *__restrict__ d_my,
+    const double *__restrict__ d_mz,
+    double *__restrict__ d_f_mel_io)
+{
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n_fm_elems) return;
+    const DeviceMelMaterial &mat = materials[elem_mat_idx[e]];
+    if (mat.include_rotation == 0u || (mat.ku1 == 0.0 && mat.ku2 == 0.0 && mat.kc1 == 0.0)) return;
+
+    const int nv = elem_nverts[e];
+    const int nd = elem_ndofs[e];
+    const int q0 = elem_q_offset[e];
+    const int nq = elem_nq[e];
+    const int *pverts = elem_parent_verts + e * max_elem_verts;
+    const int *vd = elem_vdofs + e * max_elem_dofs * 3;
+
+    for (int q = 0; q < nq; ++q) {
+        const int qi = q0 + q;
+        const double *msh = q_mshape + qi * max_elem_verts;
+        const double *dsh = q_dshape + qi * max_elem_dofs * 3;
+        const double wJ = q_w_detJ[qi];
+
+        double m_q[3] = {0.0, 0.0, 0.0};
+        for (int a = 0; a < nv; ++a) {
+            const int pn = pverts[a];
+            const double sa = msh[a];
+            m_q[0] += sa * d_mx[pn];
+            m_q[1] += sa * d_my[pn];
+            m_q[2] += sa * d_mz[pn];
+        }
+        const double zero_theta[3] = {0.0, 0.0, 0.0};
+        double e_dummy = 0.0, srot[9], dm_dummy[3], krot_dummy[3][3];
+        dev_eval_melcher_rot(mat, m_q, zero_theta, e_dummy, srot, dm_dummy, krot_dummy);
+        const double tau1[3] = {-2.0 * srot[5], +2.0 * srot[2], -2.0 * srot[1]};
+
+        for (int a = 0; a < nd; ++a) {
+            const double gx = 0.5 * dsh[a * 3 + 0];
+            const double gy = 0.5 * dsh[a * 3 + 1];
+            const double gz = 0.5 * dsh[a * 3 + 2];
+            const double fx = -wJ * (gz * tau1[1] - gy * tau1[2]);
+            const double fy = -wJ * (-gz * tau1[0] + gx * tau1[2]);
+            const double fz = -wJ * (gy * tau1[0] - gx * tau1[1]);
+            atomicAdd(&d_f_mel_io[vd[3 * a + 0]], fx);
+            atomicAdd(&d_f_mel_io[vd[3 * a + 1]], fy);
+            atomicAdd(&d_f_mel_io[vd[3 * a + 2]], fz);
+        }
+    }
+}
+
+__global__ void krot_quadrature_h_mel_kernel(
+    int n_fm_elems,
+    int max_elem_verts,
+    int max_elem_dofs,
+    const int *__restrict__ elem_nverts,
+    const int *__restrict__ elem_ndofs,
+    const int *__restrict__ elem_mat_idx,
+    const int *__restrict__ elem_parent_verts,
+    const int *__restrict__ elem_vdofs,
+    const int *__restrict__ elem_q_offset,
+    const int *__restrict__ elem_nq,
+    const double *__restrict__ q_mshape,
+    const double *__restrict__ q_dshape,
+    const double *__restrict__ q_w_detJ,
+    const DeviceMelMaterial *__restrict__ materials,
+    const double *__restrict__ parent_inv_mu0_ms_w,
+    const double *__restrict__ d_mx,
+    const double *__restrict__ d_my,
+    const double *__restrict__ d_mz,
+    const double *__restrict__ d_u_mech,
+    double *__restrict__ d_h_mel_x,
+    double *__restrict__ d_h_mel_y,
+    double *__restrict__ d_h_mel_z,
+    double *__restrict__ d_e_mel_scalar_out)
+{
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n_fm_elems) return;
+    const DeviceMelMaterial &mat = materials[elem_mat_idx[e]];
+    if (mat.include_rotation == 0u || (mat.ku1 == 0.0 && mat.ku2 == 0.0 && mat.kc1 == 0.0)) return;
+
+    const int nv = elem_nverts[e];
+    const int nd = elem_ndofs[e];
+    const int q0 = elem_q_offset[e];
+    const int nq = elem_nq[e];
+    const int *pverts = elem_parent_verts + e * max_elem_verts;
+    const int *vd = elem_vdofs + e * max_elem_dofs * 3;
+
+    double e_elem = 0.0;
+    for (int q = 0; q < nq; ++q) {
+        const int qi = q0 + q;
+        const double *msh = q_mshape + qi * max_elem_verts;
+        const double *dsh = q_dshape + qi * max_elem_dofs * 3;
+        const double wJ = q_w_detJ[qi];
+
+        double m_q[3] = {0.0, 0.0, 0.0};
+        for (int a = 0; a < nv; ++a) {
+            const int pn = pverts[a];
+            const double sa = msh[a];
+            m_q[0] += sa * d_mx[pn];
+            m_q[1] += sa * d_my[pn];
+            m_q[2] += sa * d_mz[pn];
+        }
+        double theta_q[3] = {0.0, 0.0, 0.0};
+        for (int a = 0; a < nd; ++a) {
+            const double ux = d_u_mech[vd[3 * a + 0]];
+            const double uy = d_u_mech[vd[3 * a + 1]];
+            const double uz = d_u_mech[vd[3 * a + 2]];
+            const double gx = 0.5 * dsh[a * 3 + 0];
+            const double gy = 0.5 * dsh[a * 3 + 1];
+            const double gz = 0.5 * dsh[a * 3 + 2];
+            theta_q[0] += gy * uz - gz * uy;
+            theta_q[1] += gz * ux - gx * uz;
+            theta_q[2] += gx * uy - gy * ux;
+        }
+        double e_rot = 0.0, srot_dummy[9], neg_dm_rot[3], krot_dummy[3][3];
+        dev_eval_melcher_rot(mat, m_q, theta_q, e_rot, srot_dummy, neg_dm_rot, krot_dummy);
+        e_elem += wJ * e_rot;
+
+        for (int a = 0; a < nv; ++a) {
+            const int pn = pverts[a];
+            const double scale = wJ * msh[a] * parent_inv_mu0_ms_w[pn];
+            if (scale != 0.0) {
+                atomicAdd(&d_h_mel_x[pn], scale * neg_dm_rot[0]);
+                atomicAdd(&d_h_mel_y[pn], scale * neg_dm_rot[1]);
+                atomicAdd(&d_h_mel_z[pn], scale * neg_dm_rot[2]);
+            }
+        }
+    }
+    if (d_e_mel_scalar_out != nullptr && e_elem != 0.0) {
+        atomicAdd(d_e_mel_scalar_out, e_elem);
+    }
+}
+
+__global__ void project_oblique_roller_vector_kernel(
+    int n_sdofs,
+    const double *__restrict__ Q9,
+    const uint8_t *__restrict__ lock_count,
+    double *__restrict__ vec_io)
+{
+    const int sd = blockIdx.x * blockDim.x + threadIdx.x;
+    if (sd >= n_sdofs) return;
+    const uint8_t nlock = lock_count[sd];
+    if (nlock == 0u) return;
+    const double *Q = Q9 + sd * 9;
+    const double v[3] = {vec_io[3 * sd + 0], vec_io[3 * sd + 1], vec_io[3 * sd + 2]};
+    double loc[3];
+    dev_mat3_vec(Q, v, loc);
+    if (nlock >= 1u) loc[0] = 0.0;
+    if (nlock >= 2u) loc[1] = 0.0;
+    if (nlock >= 3u) loc[2] = 0.0;
+    double out[3];
+    dev_mat3_t_vec(Q, loc, out);
+    vec_io[3 * sd + 0] = out[0];
+    vec_io[3 * sd + 1] = out[1];
+    vec_io[3 * sd + 2] = out[2];
+}
+
+__global__ void apply_dirichlet_values_kernel(
+    int n_vdofs,
+    const uint8_t *__restrict__ dir_mask,
+    const double *__restrict__ u_dir,
+    double *__restrict__ u_io)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_vdofs && dir_mask[i] != 0u) {
+        u_io[i] = (u_dir != nullptr) ? u_dir[i] : 0.0;
+    }
+}
+
+__global__ void lumped_mass_accel_kernel(
+    int n_vdofs,
+    const uint8_t *__restrict__ dir_mask,
+    const double *__restrict__ m_l,
+    const double *__restrict__ rhs,
+    double *__restrict__ a_out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_vdofs) {
+        if (dir_mask[i] != 0u || !(m_l[i] > 0.0)) {
+            a_out[i] = 0.0;
+        } else {
+            a_out[i] = rhs[i] / m_l[i];
+        }
+    }
+}
+
+__global__ void elementwise_mul_kernel(
+    int n,
+    const double *__restrict__ a,
+    const double *__restrict__ b,
+    double *__restrict__ out)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = a[i] * b[i];
     }
 }
 
@@ -1123,9 +1375,13 @@ __global__ void philox_fdt_noise_kernel(
     const bool has_kv = (elem_has_kv[e] != 0u);
     const double *L = elem_L_kv + e * 36;
 
+    // Unique disjoint 2^64-length Philox subsequence per (step_counter, element):
+    // mathematically ZERO stream overlap for ANY quadrature point count (Hex8, Tet10, Prism15, Hex27)!
+    const unsigned long long seq =
+        static_cast<unsigned long long>(step_counter) * static_cast<unsigned long long>(n_elems) +
+        static_cast<unsigned long long>(e);
     curandStatePhilox4_32_10_t rng;
-    curand_init(rng_seed, static_cast<unsigned long long>(e),
-                static_cast<unsigned long long>(step_counter * 64ull), &rng);
+    curand_init(rng_seed, seq, 0ull, &rng);
 
     for (int q = 0; q < nq; ++q) {
         const int qi = q0 + q;
@@ -1662,7 +1918,8 @@ void launch_device_csr_triple_f_mel_kernel(
     const double *d_my,
     const double *d_mz,
     double *d_f_mel_out,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool skip_rotation)
 {
     if (triple.n_rows <= 0 || triple.n_mech_scalar_dofs <= 0) {
         if (triple.n_mech_scalar_dofs > 0 && d_f_mel_out != nullptr) {
@@ -1672,7 +1929,7 @@ void launch_device_csr_triple_f_mel_kernel(
     }
     csr_triple_eval_sigma_kernel<<<(triple.n_rows + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
         triple.n_rows, triple.d_row_parent_node, triple.d_row_mat_idx, triple.d_materials,
-        d_mx, d_my, d_mz, triple.d_row_sigma9);
+        d_mx, d_my, d_mz, skip_rotation, triple.d_row_sigma9);
     csr_triple_gt_spmv_f_mel_kernel<<<(triple.n_mech_scalar_dofs + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
         triple.n_mech_scalar_dofs,
         triple.d_GT_offsets, triple.d_GT_cols,
@@ -1690,7 +1947,8 @@ void launch_device_csr_triple_h_mel_kernel(
     double *d_h_mel_y,
     double *d_h_mel_z,
     double *d_e_mel_scalar_out,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool skip_rotation)
 {
     const size_t parent_bytes = static_cast<size_t>(triple.n_parent_nodes) * sizeof(double);
     if (parent_bytes > 0) {
@@ -1710,7 +1968,7 @@ void launch_device_csr_triple_h_mel_kernel(
         triple.d_row_parent_node, triple.d_row_mat_idx,
         triple.d_row_w, triple.d_row_inv_w,
         triple.d_parent_inv_mu0_ms_w, triple.d_materials,
-        d_mx, d_my, d_mz, d_u_mech,
+        d_mx, d_my, d_mz, d_u_mech, skip_rotation,
         d_h_mel_x, d_h_mel_y, d_h_mel_z,
         triple.d_row_energy);
 
@@ -1727,24 +1985,75 @@ void launch_assemble_krot_csr_kernel(
     const double *d_mx,
     const double *d_my,
     const double *d_mz,
+    const double *d_roller_Q9_opt,
+    const int *d_elem_lower_idx,
+    int lower_nnz,
     double *d_lower_krot,
+    const int *d_elem_full_idx,
+    int full_nnz,
     double *d_full_krot,
     cudaStream_t stream)
 {
     if (!table.enabled || table.n_fm_elems <= 0) return;
-    if (d_lower_krot != nullptr && table.lower_nnz > 0) {
-        cudaMemsetAsync(d_lower_krot, 0, static_cast<size_t>(table.lower_nnz) * sizeof(double), stream);
+    if (d_lower_krot != nullptr && lower_nnz > 0) {
+        cudaMemsetAsync(d_lower_krot, 0, static_cast<size_t>(lower_nnz) * sizeof(double), stream);
     }
-    if (d_full_krot != nullptr && table.full_nnz > 0) {
-        cudaMemsetAsync(d_full_krot, 0, static_cast<size_t>(table.full_nnz) * sizeof(double), stream);
+    if (d_full_krot != nullptr && full_nnz > 0) {
+        cudaMemsetAsync(d_full_krot, 0, static_cast<size_t>(full_nnz) * sizeof(double), stream);
     }
     assemble_krot_csr_kernel<<<(table.n_fm_elems + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
-        table.n_fm_elems, table.max_elem_dofs,
-        table.d_elem_ndofs, table.d_elem_mat_idx, table.d_elem_parent_nodes,
+        table.n_fm_elems, table.max_elem_verts, table.max_elem_dofs,
+        table.d_elem_nverts, table.d_elem_ndofs, table.d_elem_mat_idx,
+        table.d_elem_parent_verts, table.d_elem_sdofs,
         table.d_elem_q_offset, table.d_elem_nq,
-        table.d_q_shape, table.d_q_dshape, table.d_q_w_detJ,
-        table.d_elem_lower_csr_idx, table.d_elem_full_csr_idx,
+        table.d_q_mshape, table.d_q_dshape, table.d_q_w_detJ,
+        d_roller_Q9_opt, d_elem_lower_idx, d_elem_full_idx,
         d_materials, d_mx, d_my, d_mz, d_lower_krot, d_full_krot);
+}
+
+void launch_krot_quadrature_f_mel_kernel(
+    const DeviceKrotTable &table,
+    const DeviceMelMaterial *d_materials,
+    const double *d_mx,
+    const double *d_my,
+    const double *d_mz,
+    double *d_f_mel_io,
+    cudaStream_t stream)
+{
+    if (!table.enabled || table.n_fm_elems <= 0) return;
+    krot_quadrature_f_mel_kernel<<<(table.n_fm_elems + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        table.n_fm_elems, table.max_elem_verts, table.max_elem_dofs,
+        table.d_elem_nverts, table.d_elem_ndofs, table.d_elem_mat_idx,
+        table.d_elem_parent_verts, table.d_elem_vdofs,
+        table.d_elem_q_offset, table.d_elem_nq,
+        table.d_q_mshape, table.d_q_dshape, table.d_q_w_detJ,
+        d_materials, d_mx, d_my, d_mz, d_f_mel_io);
+}
+
+void launch_krot_quadrature_h_mel_kernel(
+    const DeviceKrotTable &table,
+    const DeviceMelMaterial *d_materials,
+    const double *d_parent_inv_mu0_ms_w,
+    const double *d_mx,
+    const double *d_my,
+    const double *d_mz,
+    const double *d_u_mech,
+    double *d_h_mel_x,
+    double *d_h_mel_y,
+    double *d_h_mel_z,
+    double *d_e_mel_scalar_out,
+    cudaStream_t stream)
+{
+    if (!table.enabled || table.n_fm_elems <= 0) return;
+    krot_quadrature_h_mel_kernel<<<(table.n_fm_elems + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        table.n_fm_elems, table.max_elem_verts, table.max_elem_dofs,
+        table.d_elem_nverts, table.d_elem_ndofs, table.d_elem_mat_idx,
+        table.d_elem_parent_verts, table.d_elem_vdofs,
+        table.d_elem_q_offset, table.d_elem_nq,
+        table.d_q_mshape, table.d_q_dshape, table.d_q_w_detJ,
+        d_materials, d_parent_inv_mu0_ms_w,
+        d_mx, d_my, d_mz, d_u_mech,
+        d_h_mel_x, d_h_mel_y, d_h_mel_z, d_e_mel_scalar_out);
 }
 
 void launch_apply_roller_transform_kernel(
@@ -1758,6 +2067,55 @@ void launch_apply_roller_transform_kernel(
     if (n_nodes <= 0 || d_roller_Q9 == nullptr) return;
     apply_roller_transform_kernel<<<(n_nodes + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
         n_nodes, d_roller_Q9, transpose, d_in, d_out);
+}
+
+void launch_project_oblique_roller_vector_kernel(
+    int n_sdofs,
+    const double *d_roller_Q9,
+    const uint8_t *d_lock_count,
+    double *d_vec_io,
+    cudaStream_t stream)
+{
+    if (n_sdofs <= 0 || d_roller_Q9 == nullptr || d_lock_count == nullptr) return;
+    project_oblique_roller_vector_kernel<<<(n_sdofs + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        n_sdofs, d_roller_Q9, d_lock_count, d_vec_io);
+}
+
+void launch_apply_dirichlet_values_kernel(
+    int n_vdofs,
+    const uint8_t *d_dir_mask,
+    const double *d_u_dir,
+    double *d_u_io,
+    cudaStream_t stream)
+{
+    if (n_vdofs <= 0 || d_dir_mask == nullptr) return;
+    apply_dirichlet_values_kernel<<<(n_vdofs + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        n_vdofs, d_dir_mask, d_u_dir, d_u_io);
+}
+
+void launch_lumped_mass_accel_kernel(
+    int n_vdofs,
+    const uint8_t *d_dir_mask,
+    const double *d_lumped_mass,
+    const double *d_rhs,
+    double *d_a_out,
+    cudaStream_t stream)
+{
+    if (n_vdofs <= 0) return;
+    lumped_mass_accel_kernel<<<(n_vdofs + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        n_vdofs, d_dir_mask, d_lumped_mass, d_rhs, d_a_out);
+}
+
+void launch_elementwise_mul_kernel(
+    int n,
+    const double *d_a,
+    const double *d_b,
+    double *d_out,
+    cudaStream_t stream)
+{
+    if (n <= 0) return;
+    elementwise_mul_kernel<<<(n + kBlockSize - 1) / kBlockSize, kBlockSize, 0, stream>>>(
+        n, d_a, d_b, d_out);
 }
 
 void launch_evaluate_acoustic_drives_kernel(

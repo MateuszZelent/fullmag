@@ -131,7 +131,16 @@ public:
         cudaStream_t stream,
         std::string &error) const;
 
+    /// Apply transpose RBM projection P_M^T: d_out = d_in - (M * R) * (R^T * d_in)
+    /// so the preconditioner P_M * B_AMG * P_M^T is strictly symmetric in PCG!
+    bool project_out_rbms_transpose(
+        const double *d_in,
+        double *d_out,
+        cudaStream_t stream,
+        std::string &error) const;
+
     double *fine_krot_values() noexcept { return fine_.d_Krot_val; }
+    int fine_nnz() const noexcept { return fine_.nnz; }
 #endif
 
     void release() noexcept;
@@ -219,6 +228,7 @@ private:
     // Pre-allocated GPU PCG & p-MG scratch buffers (ZERO hot-loop malloc!)
     double *d_b_masked_ = nullptr;
     double *d_r_ = nullptr;
+    double *d_r_proj_ = nullptr;
     double *d_r_true_ = nullptr;
     double *d_z_ = nullptr;
     double *d_p_ = nullptr;
@@ -232,6 +242,11 @@ private:
     double *d_zero_ = nullptr;
     int *d_pcg_status_ = nullptr;
     double *d_res_history_ = nullptr;
+    struct HostPcgControlReadback {
+        int status[2]{0, 0};
+        double norms[2]{0.0, 0.0};
+    };
+    HostPcgControlReadback *h_pcg_control_pinned_ = nullptr;
 #endif
 };
 

@@ -297,6 +297,24 @@ __global__ void ceed_jacobi_smooth_kernel(
     }
 }
 
+__global__ void update_ceed_inv_diag_kernel(
+    int n,
+    const uint8_t *__restrict__ ess_mask,
+    const double *__restrict__ diag_M,
+    const double *__restrict__ diag_D,
+    const double *__restrict__ diag_K,
+    double cM,
+    double cD,
+    double cK,
+    double *__restrict__ inv_diag)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const double d = cM * diag_M[i] + cD * diag_D[i] + cK * diag_K[i];
+        inv_diag[i] = (ess_mask[i] != 0u || d <= 1.0e-30) ? 1.0 : (1.0 / d);
+    }
+}
+
 void mat6_to_upper21(const Mat6 &m, double out[21])
 {
     int idx = 0;
@@ -483,6 +501,9 @@ void CeedElasticOperator::release() noexcept
     free_ptr(d_ess_mask_);
     free_ptr(d_work_in_);
     free_ptr(d_work_out_);
+    free_ptr(d_diag_M_);
+    free_ptr(d_diag_D_);
+    free_ptr(d_diag_K_);
     free_ptr(d_inv_diag_);
     free_ptr(d_smooth_tmp_);
     free_ptr(d_P_offsets_);
@@ -561,6 +582,9 @@ bool CeedElasticOperator::initialize(
                                cudaMemcpyHostToDevice), "upload ess mask", error) ||
         !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_work_in_), vec_bytes), "alloc work_in", error) ||
         !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_work_out_), vec_bytes), "alloc work_out", error) ||
+        !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_diag_M_), vec_bytes), "alloc diag_M", error) ||
+        !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_diag_D_), vec_bytes), "alloc diag_D", error) ||
+        !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_diag_K_), vec_bytes), "alloc diag_K", error) ||
         !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_inv_diag_), vec_bytes), "alloc inv_diag", error) ||
         !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_smooth_tmp_), vec_bytes), "alloc smooth_tmp", error) ||
         !check_cuda(cudaEventCreateWithFlags(&ev_in_, cudaEventDisableTiming), "create ev_in", error) ||
@@ -621,8 +645,10 @@ bool CeedElasticOperator::initialize(
         return false;
     }
 
-    // Diagonal accumulator on host for Jacobi P2 smoother (and exact diagonal scaling)
-    std::vector<double> diag_host(static_cast<size_t>(n_dofs_), 0.0);
+    // Per-component diagonal accumulators on host for dynamic GPU Jacobi P2 smoother updates across dt changes
+    std::vector<double> diag_M_host(static_cast<size_t>(n_dofs_), 0.0);
+    std::vector<double> diag_D_host(static_cast<size_t>(n_dofs_), 0.0);
+    std::vector<double> diag_K_host(static_cast<size_t>(n_dofs_), 0.0);
 
     // 4. Build one libCEED sub-operator per element geometry group
     groups_.reserve(geom_elems.size());
@@ -726,11 +752,10 @@ bool CeedElasticOperator::initialize(
                 }
                 h_base_geom[base + 9u] = w_detJ;
 
-                // Accumulate exact diagonal for GPU Jacobi smoother
+                // Accumulate exact M, D, K diagonal components for GPU Jacobi smoother
                 fe0->CalcShape(ip, shape);
                 fe0->CalcDShape(ip, dshape);
                 mfem::Mult(dshape, jinv, dshape_phys);
-                const double rho_eff = (cM + cD * m.eta_m_per_s) * m.density_kg_m3;
                 for (int a = 0; a < nd; ++a) {
                     const double gx = dshape_phys(a, 0);
                     const double gy = dshape_phys(a, 1);
@@ -741,15 +766,22 @@ bool CeedElasticOperator::initialize(
                         {0.0, 0.0, gz, gy, gx, 0.0},
                     };
                     const int v0 = u_fespace.DofToVDof(sdofs[a], 0);
+                    const double sh2 = w_detJ * shape(a) * shape(a);
                     for (int comp = 0; comp < 3; ++comp) {
-                        double dval = w_detJ * rho_eff * shape(a) * shape(a);
+                        double dm_val = sh2 * m.density_kg_m3;
+                        double dd_val = sh2 * m.eta_m_per_s * m.density_kg_m3;
+                        double dk_val = 0.0;
                         for (int r = 0; r < 6; ++r) {
                             for (int c = 0; c < 6; ++c) {
-                                const double ceff = cK * m.c_lab[r][c] + cD * eta_tot[r][c];
-                                dval += w_detJ * Ba[comp][r] * ceff * Ba[comp][c];
+                                const double bbc = w_detJ * Ba[comp][r] * Ba[comp][c];
+                                dk_val += bbc * m.c_lab[r][c];
+                                dd_val += bbc * eta_tot[r][c];
                             }
                         }
-                        diag_host[static_cast<size_t>(v0 + comp)] += dval;
+                        const size_t idx = static_cast<size_t>(v0 + comp);
+                        diag_M_host[idx] += dm_val;
+                        diag_D_host[idx] += dd_val;
+                        diag_K_host[idx] += dk_val;
                     }
                 }
             }
@@ -807,19 +839,18 @@ bool CeedElasticOperator::initialize(
         groups_.push_back(grp);
     }
 
-    // Upload inverse diagonal for P2 smoother
-    std::vector<double> inv_diag_host(static_cast<size_t>(n_dofs_), 0.0);
-    for (int i = 0; i < n_dofs_; ++i) {
-        const double d = diag_host[static_cast<size_t>(i)];
-        inv_diag_host[static_cast<size_t>(i)] = (ess_host[static_cast<size_t>(i)] != 0u || d <= 1.0e-30) ? 1.0 : (1.0 / d);
-    }
-    if (!check_cuda(cudaMemcpy(d_inv_diag_, inv_diag_host.data(), vec_bytes, cudaMemcpyHostToDevice),
-                    "upload inv_diag", error)) {
+    // Upload per-component M, D, K diagonals once (d_inv_diag_ is updated on GPU by update_coefficients!)
+    if (!check_cuda(cudaMemcpy(d_diag_M_, diag_M_host.data(), vec_bytes, cudaMemcpyHostToDevice),
+                    "upload diag_M", error) ||
+        !check_cuda(cudaMemcpy(d_diag_D_, diag_D_host.data(), vec_bytes, cudaMemcpyHostToDevice),
+                    "upload diag_D", error) ||
+        !check_cuda(cudaMemcpy(d_diag_K_, diag_K_host.data(), vec_bytes, cudaMemcpyHostToDevice),
+                    "upload diag_K", error)) {
         release();
         return false;
     }
 
-    // Populate initial qdata on GPU
+    // Populate initial qdata and d_inv_diag_ on GPU
     if (!update_coefficients(cM, cD, cK, stream, error) ||
         !check_cuda(cudaStreamSynchronize(stream), "sync initial qdata", error)) {
         release();
@@ -959,6 +990,15 @@ bool CeedElasticOperator::update_coefficients(
     if (stream != nullptr && ev_out_ != nullptr) {
         if (!check_cuda(cudaEventRecord(ev_out_, nullptr), "record ev_out update", error) ||
             !check_cuda(cudaStreamWaitEvent(stream, ev_out_, 0), "wait ev_out update", error)) {
+            return false;
+        }
+    }
+    if (n_dofs_ > 0 && d_inv_diag_ != nullptr && d_diag_M_ != nullptr &&
+        d_diag_D_ != nullptr && d_diag_K_ != nullptr) {
+        const int blocks = (n_dofs_ + kCeedBlockSize - 1) / kCeedBlockSize;
+        update_ceed_inv_diag_kernel<<<blocks, kCeedBlockSize, 0, stream>>>(
+            n_dofs_, d_ess_mask_, d_diag_M_, d_diag_D_, d_diag_K_, cM, cD, cK, d_inv_diag_);
+        if (!check_cuda(cudaPeekAtLastError(), "update_ceed_inv_diag_kernel", error)) {
             return false;
         }
     }

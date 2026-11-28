@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -2479,8 +2480,10 @@ bool configure_cpu_mechanics_from_abi(
         return false;
     }
     if (ext_opt != nullptr) {
+        const uint32_t min_ext_size = static_cast<uint32_t>(
+            offsetof(fullmag_fem_mechanics_ext_v1, load_count) + sizeof(uint64_t));
         if (ext_opt->abi_version != FULLMAG_FEM_MECHANICS_EXT_V1_ABI_VERSION ||
-            ext_opt->struct_size != sizeof(fullmag_fem_mechanics_ext_v1)) {
+            ext_opt->struct_size < min_ext_size) {
             error = "FEM mechanics extension descriptor ABI version/size mismatch";
             return false;
         }

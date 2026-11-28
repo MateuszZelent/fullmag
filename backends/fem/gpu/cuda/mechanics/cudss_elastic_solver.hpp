@@ -189,14 +189,16 @@ public:
     const UnionFullCsrDevice &full_csr() const noexcept { return full_; }
     const UnionLowerCsrDevice &lower_csr() const noexcept { return lower_; }
 
-    /// Perform full numerical refactorization of current d_Ktilde_val + recompile CUDA graph.
+    /// Perform full numerical refactorization of current d_Ktilde_val + recompile CUDA graph
+    /// (or skip host-staged graph verification during hot-loop auto-refactorization for zero H2D/D2H!).
     bool refactorize(
         double new_dt_ref,
         double cM,
         double cD,
         double cK,
         cudaStream_t stream,
-        std::string &error);
+        std::string &error,
+        TransferAudit *transfer_audit = nullptr);
 
     /// Solve K_tilde * d_x = d_b on GPU:
     ///   - If dt_s matches dt_ref_ (within 1e-12 relative) and !force_pcg: direct CudssElasticDeviceGraph solve

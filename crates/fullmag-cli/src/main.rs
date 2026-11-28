@@ -509,8 +509,20 @@ fn main() -> Result<()> {
             let execution_plan =
                 fullmag_plan::plan(&ir).map_err(|error| anyhow!(error.to_string()))?;
             emit_initial_state_warnings(None, &ir, &execution_plan)?;
-            let result = fullmag_runner::run_problem(&ir, until, &output_dir)
-                .map_err(|e| anyhow!("{}", e))?;
+            let result = if std::env::var_os("FULLMAG_DIRECT_LIVE_PREVIEW").is_some() {
+                let selection = fullmag_runner::DisplaySelectionState::default();
+                fullmag_runner::run_problem_with_live_preview(
+                    &ir,
+                    until,
+                    &output_dir,
+                    1,
+                    &move || selection.clone(),
+                    |_| fullmag_runner::StepAction::Continue,
+                )
+            } else {
+                fullmag_runner::run_problem(&ir, until, &output_dir)
+            }
+            .map_err(|e| anyhow!("{}", e))?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&direct_run_summary(&result, &output_dir))?

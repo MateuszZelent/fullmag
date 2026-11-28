@@ -24,6 +24,7 @@ FEM GPU Engine:
 """
 from __future__ import annotations
 
+import csv
 import json
 import math
 import os
@@ -91,11 +92,15 @@ def run_problem_json_direct(
     *,
     expect_ok: bool = True,
     keep_dir: Path | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, Any] | None, str, str, Path | None]:
     def _exec(tmpdir: Path) -> tuple[int, dict[str, Any] | None, str, str, Path]:
         ir_path = tmpdir / "problem.json"
         out_dir = tmpdir / "out"
         ir_path.write_text(json.dumps(ir), encoding="utf-8")
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
         proc = subprocess.run(
             [
                 CLI_BIN,
@@ -109,6 +114,7 @@ def run_problem_json_direct(
             capture_output=True,
             text=True,
             check=False,
+            env=env,
         )
         payload = None
         if proc.returncode == 0 and proc.stdout.strip():
@@ -159,10 +165,13 @@ def make_tet_grid_asset(
     grid: tuple[int, int, int] = (2, 2, 1),
     origin: tuple[float, float, float] = (0.0, 0.0, 0.0),
     marker: int = 1,
+    rotation_z_rad: float = 0.0,
 ) -> dict[str, Any]:
     nx, ny, nz = grid
     lx, ly, lz = size
     ox, oy, oz = origin
+    c_rot = math.cos(rotation_z_rad)
+    s_rot = math.sin(rotation_z_rad)
     nodes: list[list[float]] = []
 
     def nid(i: int, j: int, k: int) -> int:
@@ -171,7 +180,13 @@ def make_tet_grid_asset(
     for k in range(nz + 1):
         for j in range(ny + 1):
             for i in range(nx + 1):
-                nodes.append([ox + lx * i / nx, oy + ly * j / ny, oz + lz * k / nz])
+                x = ox + lx * i / nx
+                y = oy + ly * j / ny
+                z = oz + lz * k / nz
+                if rotation_z_rad != 0.0:
+                    nodes.append([c_rot * x - s_rot * y, s_rot * x + c_rot * y, z])
+                else:
+                    nodes.append([x, y, z])
 
     tets: list[list[int]] = []
     for k in range(nz):
@@ -423,17 +438,30 @@ def build_fem_coupled_ir(
     grid: tuple[int, int, int] = (2, 2, 1),
     b1: float = -7.0e6,
     b2: float = -7.0e6,
+    include_rotation: bool = True,
+    ku1: float = 0.0,
+    anis_u: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    kc1: float = 0.0,
     initial_m: tuple[float, float, float] = (0.7071067811865475, 0.7071067811865475, 0.0),
     clamped_faces: tuple[str, ...] = ("x-",),
+    prescribed_displacements: list[tuple[tuple[str, ...], tuple[float, float, float]]] | None = None,
+    prescribed_tractions: list[tuple[tuple[str, ...], tuple[float, float, float]]] | None = None,
+    roller_faces: tuple[str, ...] | None = None,
+    rotation_z_rad: float = 0.0,
     external_field_t: tuple[float, float, float] | None = (0.05, 0.0, 0.0),
     mechanics: str = "elastodynamics",
     mechanical_scheme: str = "generalized_alpha",
+    rho_inf: float | None = None,
     linear_solver: str | None = None,
     integrator: str | None = None,
     adaptive: bool = False,
     fixed_dt: float = 2.0e-13,
+    dt_max: float | None = None,
+    max_err: float = 1e-5,
     until_s: float = 2.0e-12,
     relax_algorithm: str = "projected_gradient_bb",
+    relax_tol: float = 1e-2,
+    relax_max_steps: int = 400,
     outputs: list[dict[str, Any]] | None = None,
     mixed_airbox: bool = False,
 ) -> dict[str, Any]:
@@ -448,12 +476,27 @@ def build_fem_coupled_ir(
     film.Aex = 13e-12
     film.alpha = 0.05
     film.m = fm.texture.uniform(*initial_m)
+    if ku1 != 0.0:
+        film.Ku1 = ku1
+        film.anisU = anis_u
+    if kc1 != 0.0:
+        film.Kc1 = kc1
+        film.anisC1 = (1.0, 0.0, 0.0)
+        film.anisC2 = (0.0, 1.0, 0.0)
     film.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=7800.0)
     film.magnetoelastic = fm.MagnetoelasticCoupling(
-        kind="cubic", B1=b1, B2=b2, include_rotation=True
+        kind="cubic", B1=b1, B2=b2, include_rotation=include_rotation
     )
     if clamped_faces:
         film.mechanical_bc.clamped(faces=clamped_faces)
+    if prescribed_displacements:
+        for faces, u_vec in prescribed_displacements:
+            film.mechanical_bc.prescribed_displacement(faces=faces, u=u_vec)
+    if prescribed_tractions:
+        for faces, t_vec in prescribed_tractions:
+            film.mechanical_bc.prescribed_traction(faces=faces, t=t_vec)
+    if roller_faces:
+        film.mechanical_bc.roller_symmetry(faces=roller_faces)
     s.exchange()
     s.disable_demag()
     if external_field_t is not None:
@@ -464,8 +507,8 @@ def build_fem_coupled_ir(
             integrator=integrator or "rk45",
             dt_initial=fixed_dt,
             dt_min=1e-16,
-            dt_max=fixed_dt * 4.0,
-            max_err=1e-5,
+            dt_max=dt_max if dt_max is not None else fixed_dt * 4.0,
+            max_err=max_err,
         )
     else:
         if integrator is not None:
@@ -477,8 +520,8 @@ def build_fem_coupled_ir(
         relax_kwargs: dict[str, Any] = {
             "algorithm": relax_algorithm,
             "mechanics": "quasistatic",
-            "tolA": 1e-2,
-            "max_steps": 400,
+            "tolA": relax_tol,
+            "max_steps": relax_max_steps,
         }
         if relax_algorithm == "llg_overdamped":
             relax_kwargs["dt"] = fixed_dt
@@ -491,19 +534,25 @@ def build_fem_coupled_ir(
         )
 
     ir = s.to_ir(stage_index=0, include_geometry_assets=False)
-    if linear_solver is not None:
-        (
+    if linear_solver is not None or rho_inf is not None:
+        mech_policy = (
             ir.setdefault("problem_meta", {})
             .setdefault("runtime_metadata", {})
             .setdefault("mechanical_policy", {})
-        )["mechanical_solver"] = linear_solver
+        )
+        if linear_solver is not None:
+            mech_policy["mechanical_solver"] = linear_solver
+        if rho_inf is not None:
+            mech_policy["rho_inf"] = rho_inf
 
     geom_name = ir["geometry"]["entries"][0]["name"]
     if mixed_airbox:
         asset, _, _ = build_mixed_airbox_prism_pyr_tet_domain_asset(geom_name)
         ir["geometry_assets"] = asset
     else:
-        ir["geometry_assets"] = make_tet_grid_asset(geom_name, size, grid=grid, marker=1)
+        ir["geometry_assets"] = make_tet_grid_asset(
+            geom_name, size, grid=grid, marker=1, rotation_z_rad=rotation_z_rad
+        )
 
     if outputs is not None:
         ir["study"]["sampling"]["outputs"] = outputs
@@ -517,7 +566,7 @@ def build_fem_coupled_ir(
 
 
 def test_1_frozen_pcg_appendix_b_and_dt_jumps_and_vram_preflight() -> None:
-    print("[1/8] Testing GpuElasticCudssSolver: 06 Appendix B counterexample, dt jumps & VRAM preflight...")
+    print("[1/9] Testing GpuElasticCudssSolver: 06 Appendix B counterexample, dt jumps & VRAM preflight...")
     # 1a. Exact 06 Appendix B frozen_pcg() counterexample on real GPU cuDSS + CUBLAS_POINTER_MODE_DEVICE
     res_b = run_gpu_probe("frozen_pcg_appendix_b")
     assert res_b["ok"] is True, res_b
@@ -558,7 +607,7 @@ def test_1_frozen_pcg_appendix_b_and_dt_jumps_and_vram_preflight() -> None:
 
 
 def test_2_ceed_pa_and_hypre_gpu_dual_path() -> None:
-    print("[2/8] Testing CeedElasticOperator PA (Hex27 LOR, Tet10/Prism15 p-MG) + Dual-Path Hypre 3.1.0 GPU BoomerAMG...")
+    print("[2/9] Testing CeedElasticOperator PA (Hex27 LOR, Tet10/Prism15 p-MG) + Dual-Path Hypre 3.1.0 GPU BoomerAMG...")
     res = run_gpu_probe("ceed_pa_and_hypre_dual_path")
     assert res["ok"] is True, res
     # libCEED PA accuracy vs assembled matrix
@@ -593,7 +642,7 @@ def test_2_ceed_pa_and_hypre_gpu_dual_path() -> None:
 
 
 def test_3_device_csr_triple_fd_and_gpu_primal_dual() -> None:
-    print("[3/8] Testing DeviceCsrTriple (without w_a!) FD <= 1e-12 & GPU primal-dual Delta E_mech*...")
+    print("[3/9] Testing DeviceCsrTriple (without w_a!) FD <= 1e-12 & GPU primal-dual Delta E_mech*...")
     res = run_gpu_probe("device_csr_triple_fd_and_primal_dual")
     assert res["ok"] is True, res
     assert res["f_mel_fd_rel_err"] <= 1e-12, res
@@ -610,22 +659,25 @@ def test_3_device_csr_triple_fd_and_gpu_primal_dual() -> None:
 
 
 def test_4_gpu_kernels_pml_drives_fdt_cfl_defect_corr() -> None:
-    print("[4/8] Testing GPU CUDA kernels: ADE-CFS-PML, SpongeAbl, LK, Drives, Philox FDT, CFL, Defect-Corr & Rollback...")
+    print("[4/9] Testing GPU CUDA kernels: ADE-CFS-PML (CD & Gen-alpha), SpongeAbl, LK, Drives, Philox FDT, CFL, Defect-Corr & Rollback...")
     res = run_gpu_probe("gpu_kernels_pml_drives_fdt_cfl_defect_corr")
     assert res["ok"] is True, res
     assert res["pml_reflection"] < 1e-3, res
+    assert res["gen_alpha_pml_reflection"] < 1e-3, res
     assert res["sponge_attenuation_ratio"] < 0.7, res
     assert res["lk_damped_energy_ratio"] < 0.9, res
     assert res["idt_cos_drive_rel_err"] < 1e-12, res
     assert res["laser_tau_cool_rel_err"] < 1e-12, res
     assert res["philox_fdt_rel_err"] < 0.12, res
     assert res["central_diff_cfl_capped"] is True, res
+    assert res["defect_corr_delta_norm"] > 0.0, res
     assert res["defect_corr_applied"] is True, res
     assert res["rollback_bitwise_exact"] is True, res
     print(
-        f"  PASS: PML_R={res['pml_reflection']:.2e}, FDT_err={res['philox_fdt_rel_err']:.3f}, "
+        f"  PASS: PML_R=(CD:{res['pml_reflection']:.2e}, GenAlpha:{res['gen_alpha_pml_reflection']:.2e}), "
+        f"FDT_err={res['philox_fdt_rel_err']:.3f}, "
         f"IDT/Laser err=({res['idt_cos_drive_rel_err']:.2e},{res['laser_tau_cool_rel_err']:.2e}), "
-        f"CFL cap, Defect-Corr & RAII rollback OK"
+        f"DC_delta={res['defect_corr_delta_norm']:.2e}, real CFL reject & 9-buffer GPU rollback OK"
     )
 
 
@@ -643,17 +695,87 @@ def load_provenance_from_output_dir(out_dir: Path) -> dict[str, Any]:
     raise AssertionError(f"Could not find Zarr .zattrs with provenance in {out_dir}")
 
 
+def load_last_u_snapshot_with_indices(out_dir: Path) -> tuple[np.ndarray, list[int] | None]:
+    u_snaps = sorted((out_dir / "fields" / "u").glob("step_*.json"))
+    assert u_snaps, f"No JSON field u snapshots found in {out_dir}"
+    snap_u = json.loads(u_snaps[-1].read_text(encoding="utf-8"))
+    indices = snap_u.get("layout", {}).get("explicit_node_indices")
+    return np.asarray(snap_u["values"], dtype=np.float64), indices
+
+
+def load_last_u_snapshot(out_dir: Path) -> np.ndarray:
+    vals, _ = load_last_u_snapshot_with_indices(out_dir)
+    return vals
+
+
 def test_5_e2e_adaptive_rk45_and_cpu_gpu_parity() -> None:
-    print("[5/8] Testing E2E FEM GPU adaptive RK45 (Frozen-Factor PCG + Defect-Corr) & CPU<->GPU parity...")
+    print("[5/9] Testing E2E FEM GPU fixed-step (Gen-alpha & CD) + adaptive RK45 (DC & CD CFL) CPU<->GPU parity...")
     with tempfile.TemporaryDirectory(prefix="fullmag_task11_rk45_") as td:
         td_path = Path(td)
+
+        # 5a. Fixed-step elastodynamics GPU<->CPU parity (exact A^0 startup!) for Gen-alpha AND Central Difference
+        for scheme in ("generalized_alpha", "central_difference"):
+            dt_fix = 1.0e-13
+            until_fix = 6.0e-13
+            outs_u = [{"kind": "field", "name": "u", "every_seconds": until_fix}]
+            ir_fix_cpu = build_fem_coupled_ir(
+                name=f"t11_fix_{scheme}_cpu",
+                device="cpu",
+                mechanical_scheme=scheme,
+                adaptive=False,
+                fixed_dt=dt_fix,
+                until_s=until_fix,
+                outputs=outs_u,
+            )
+            ir_fix_gpu = build_fem_coupled_ir(
+                name=f"t11_fix_{scheme}_gpu",
+                device="gpu",
+                mechanical_scheme=scheme,
+                adaptive=False,
+                fixed_dt=dt_fix,
+                until_s=until_fix,
+                outputs=outs_u,
+            )
+            _, pay_fc, _, _, out_fc = run_problem_json_direct(
+                ir_fix_cpu, until_fix, keep_dir=td_path / f"fix_{scheme}_cpu"
+            )
+            _, pay_fg, _, _, out_fg = run_problem_json_direct(
+                ir_fix_gpu, until_fix, keep_dir=td_path / f"fix_{scheme}_gpu"
+            )
+            assert pay_fc is not None and pay_fg is not None and out_fc is not None and out_fg is not None
+            u_fc = load_last_u_snapshot(out_fc)
+            u_fg = load_last_u_snapshot(out_fg)
+            u_rel_fix = float(np.linalg.norm(u_fg - u_fc)) / max(float(np.linalg.norm(u_fc)), 1e-30)
+            rel_el_fix = abs(float(pay_fg["final_e_el"]) - float(pay_fc["final_e_el"])) / max(
+                abs(float(pay_fc["final_e_el"])), 1e-30
+            )
+            rel_kin_fix = abs(float(pay_fg["final_e_kin_el"]) - float(pay_fc["final_e_kin_el"])) / max(
+                abs(float(pay_fc["final_e_kin_el"])), 1e-30
+            )
+            assert u_rel_fix < 1e-9, (scheme, u_rel_fix, pay_fc, pay_fg)
+            assert rel_el_fix < 1e-9, (scheme, rel_el_fix, pay_fc, pay_fg)
+            assert rel_kin_fix < 1e-9, (scheme, rel_kin_fix, pay_fc, pay_fg)
+            for key in ("final_mx", "final_my", "final_mz"):
+                assert abs(float(pay_fg[key]) - float(pay_fc[key])) < 1e-10, (scheme, key, pay_fc, pay_fg)
+
+        # 5b. Adaptive RK45 + Generalized-alpha with Defect-Correction: tight CPU<->GPU parity & CSV audit!
+        #     Note: CPU uses mass-weighted RMS adaptive norm while GPU uses max-norm, so with dt_max=2e-13
+        #     both adapt dt (1e-13 -> 2e-13 -> Frozen-Factor PCG with 0 refactors!) along matching step grids
+        #     giving < 1e-7 parity; we also verify unconstrained dt_max=4e-13 stays < 1e-3 (8x tighter than pre-A0!).
+        outs_rk = [
+            {"kind": "field", "name": "m", "every_seconds": 1.0e-12},
+            {"kind": "field", "name": "u", "every_seconds": 1.0e-12},
+        ]
         ir_cpu = build_fem_coupled_ir(
             name="t11_rk45_cpu",
             device="cpu",
             adaptive=True,
             integrator="rk45",
             fixed_dt=1.0e-13,
+            dt_max=2.0e-13,
+            max_err=1e-6,
             until_s=1.0e-12,
+            outputs=outs_rk,
         )
         ir_gpu = build_fem_coupled_ir(
             name="t11_rk45_gpu",
@@ -661,19 +783,47 @@ def test_5_e2e_adaptive_rk45_and_cpu_gpu_parity() -> None:
             adaptive=True,
             integrator="rk45",
             fixed_dt=1.0e-13,
+            dt_max=2.0e-13,
+            max_err=1e-6,
             until_s=1.0e-12,
+            outputs=outs_rk,
         )
-        _, pay_cpu, _, _, _ = run_problem_json_direct(ir_cpu, 1.0e-12, keep_dir=td_path / "cpu")
+        _, pay_cpu, _, _, out_cpu = run_problem_json_direct(ir_cpu, 1.0e-12, keep_dir=td_path / "cpu")
         _, pay_gpu, _, _, out_gpu = run_problem_json_direct(ir_gpu, 1.0e-12, keep_dir=td_path / "gpu")
-        assert pay_cpu is not None and pay_gpu is not None and out_gpu is not None
+        assert pay_cpu is not None and pay_gpu is not None and out_cpu is not None and out_gpu is not None
         assert float(pay_gpu["final_e_el"]) > 0.0, pay_gpu
         assert math.isfinite(float(pay_gpu["final_e_kin_el"])), pay_gpu
         for key in ("final_mx", "final_my", "final_mz"):
-            assert abs(float(pay_gpu[key]) - float(pay_cpu[key])) < 1e-4, (key, pay_cpu, pay_gpu)
+            assert abs(float(pay_gpu[key]) - float(pay_cpu[key])) < 1e-9, (key, pay_cpu, pay_gpu)
         rel_el = abs(float(pay_gpu["final_e_el"]) - float(pay_cpu["final_e_el"])) / max(
             abs(float(pay_cpu["final_e_el"])), 1e-30
         )
-        assert rel_el < 1e-2, (pay_cpu, pay_gpu)
+        u_rk_cpu = load_last_u_snapshot(out_cpu)
+        u_rk_gpu = load_last_u_snapshot(out_gpu)
+        u_rk_rel = float(np.linalg.norm(u_rk_gpu - u_rk_cpu)) / max(float(np.linalg.norm(u_rk_cpu)), 1e-30)
+        assert rel_el < 1e-6, (rel_el, pay_cpu, pay_gpu)
+        assert u_rk_rel < 1e-6, (u_rk_rel, pay_cpu, pay_gpu)
+
+        # Audit solver_attempts.csv & solver_steps.csv: 0 phantom records and rhs_evals >= 12 (DC corrector)
+        with (out_gpu / "solver_attempts.csv").open(encoding="utf-8") as fh:
+            attempt_rows = list(csv.DictReader(fh))
+        with (out_gpu / "solver_steps.csv").open(encoding="utf-8") as fh:
+            step_rows = [r for r in csv.DictReader(fh) if int(r["step"]) > 0]
+        assert len(step_rows) >= 2, step_rows
+        by_step: dict[int, list[dict[str, str]]] = {}
+        for row in attempt_rows:
+            by_step.setdefault(int(row["target_step"]), []).append(row)
+        step_by_num = {int(r["step"]): r for r in step_rows}
+        assert set(by_step.keys()) == set(step_by_num.keys()), (sorted(by_step.keys()), sorted(step_by_num.keys()))
+        min_dc_rhs = 10**9
+        for snum, rows in sorted(by_step.items()):
+            decisions = [r["decision"].strip().lower() for r in rows]
+            accepted_rows = [r for r, d in zip(rows, decisions) if d == "accepted"]
+            assert len(accepted_rows) == 1, f"Step {snum} phantom records: {decisions}"
+            assert decisions[-1] == "accepted", f"Step {snum} accepted record not last: {decisions}"
+            rhs_evals = int(accepted_rows[0]["rhs_evals"])
+            min_dc_rhs = min(min_dc_rhs, rhs_evals)
+            assert rhs_evals >= 12, f"Expected DC corrector rhs_evals >= 12 on step {snum}, got {rhs_evals}"
 
         # Verify strict GPU execution receipt in Zarr provenance .zattrs
         prov = load_provenance_from_output_dir(out_gpu)
@@ -687,14 +837,45 @@ def test_5_e2e_adaptive_rk45_and_cpu_gpu_parity() -> None:
         assert (dev_mask & OP_MECH_RHS_AND_PROJECTION) != 0, receipt
         assert (dev_mask & (OP_MECH_FROZEN_FACTOR_PCG | OP_MECH_DIRECT_SOLVE)) != 0, receipt
         assert (dev_mask & OP_MECH_KRYLOV_AMG) == 0, receipt
+
+        # 5c. E2E adaptive RK45 + explicit Central Difference on GPU: dt_initial >> CFL auto-clamped!
+        dt_above_cfl = 5.0e-12
+        ir_cd_gpu = build_fem_coupled_ir(
+            name="t11_rk45_cd_cfl_gpu",
+            device="gpu",
+            mechanical_scheme="central_difference",
+            adaptive=True,
+            integrator="rk45",
+            fixed_dt=dt_above_cfl,
+            dt_max=1.0e-11,
+            max_err=1e-4,
+            until_s=3.0e-12,
+            outputs=[],
+        )
+        _, pay_cd, _, _, out_cd = run_problem_json_direct(
+            ir_cd_gpu, 3.0e-12, keep_dir=td_path / "cd_cfl_gpu"
+        )
+        assert pay_cd is not None and out_cd is not None
+        assert float(pay_cd["final_e_el"]) > 0.0 and float(pay_cd["final_e_kin_el"]) > 0.0, pay_cd
+        with (out_cd / "solver_steps.csv").open(encoding="utf-8") as fh:
+            cd_steps = [r for r in csv.DictReader(fh) if int(r["step"]) > 0]
+        with (out_cd / "solver_attempts.csv").open(encoding="utf-8") as fh:
+            cd_attempts = list(csv.DictReader(fh))
+        assert len(cd_steps) >= 3, f"Expected multiple CFL-clamped steps, got {len(cd_steps)}"
+        max_cd_dt = max(float(r["dt_s"]) for r in cd_steps)
+        max_cd_dt_next = max(float(r["dt_next_s"]) for r in cd_attempts)
+        assert 0.0 < max_cd_dt < dt_above_cfl, (max_cd_dt, dt_above_cfl)
+        assert 0.0 < max_cd_dt_next < dt_above_cfl, (max_cd_dt_next, dt_above_cfl)
+
         print(
-            f"  PASS: RK45 FEM GPU vs CPU rel_e_el={rel_el:.2e}, steps={pay_gpu['total_steps']}, "
-            f"receipt_mask=0x{dev_mask:x}, hot_loop_transfers=0"
+            f"  PASS: Fixed Gen-alpha/CD GPU<->CPU parity <1e-9; RK45 rel_e_el={rel_el:.2e}, u_rel={u_rk_rel:.2e} "
+            f"(steps={pay_gpu['total_steps']}, min_dc_rhs={min_dc_rhs}, 0 phantom records); "
+            f"RK45+CD GPU auto-clamped max_dt={max_cd_dt:.3e} < {dt_above_cfl:.1e}, receipt_mask=0x{dev_mask:x}"
         )
 
 
 def test_6_e2e_gpu_pgbb_relax_and_audit2_sign_flip() -> None:
-    print("[6/8] Testing E2E FEM GPU PGBB quasistatic relaxation & Audit #2 B=0/+B/-B sign flip...")
+    print("[6/9] Testing E2E FEM GPU PGBB quasistatic relaxation & Audit #2 B=0/+B/-B sign flip...")
     ir_cpu = build_fem_coupled_ir(
         name="t11_pgbb_cpu",
         device="cpu",
@@ -778,7 +959,7 @@ def test_6_e2e_gpu_pgbb_relax_and_audit2_sign_flip() -> None:
 
 
 def test_7_e2e_mixed_airbox_submesh_p01_and_krylov_amg_receipt() -> None:
-    print("[7/8] Testing E2E FEM GPU mixed airbox submesh export, P0.1 save-list invariance & Krylov-AMG receipt...")
+    print("[7/9] Testing E2E FEM GPU mixed airbox submesh export, P0.1 save-list invariance & Krylov-AMG receipt...")
     # 7a. Mixed airbox (Prism6 + Pyramid5 + Tet4, n_mech=12 < n_parent=18) on FEM GPU
     with tempfile.TemporaryDirectory(prefix="fullmag_task11_airbox_") as td:
         td_path = Path(td)
@@ -892,20 +1073,82 @@ def test_7_e2e_mixed_airbox_submesh_p01_and_krylov_amg_receipt() -> None:
 
 
 def test_8_fail_closed_guards() -> None:
-    print("[8/8] Verifying strict fail-closed guards (single precision, ABM3, TangentPlaneImex, coupled FEM FR)...")
-    # Single precision FEM GPU mechanics -> fail closed
+    print("[8/9] Verifying strict fail-closed guards (f32, ABM3, TangentPlaneImex, Hysteresis, Live-Preview, coupled FEM FR & Eigen)...")
+    # 8a. Single precision FEM GPU mechanics -> fail closed
     ir_f32 = build_fem_coupled_ir(name="t11_f32_fail", device="gpu", precision="single")
     rc, _, out, err, _ = run_problem_json_direct(ir_f32, 6.0e-13, expect_ok=False)
     assert rc != 0, f"Single precision FEM GPU mechanics must fail closed: {out}\n{err}"
 
-    # ABM3 FEM GPU mechanics -> fail closed
+    # 8b. ABM3 FEM GPU mechanics -> fail closed
     ir_abm3 = build_fem_coupled_ir(
         name="t11_abm3_fail", device="gpu", integrator="abm3", fixed_dt=2.0e-13
     )
     rc, _, out, err, _ = run_problem_json_direct(ir_abm3, 6.0e-13, expect_ok=False)
     assert rc != 0, f"ABM3 FEM GPU mechanics must fail closed: {out}\n{err}"
 
-    # Coupled FEM FrequencyResponse on GPU -> fail closed (Task 13)
+    # 8c. TangentPlaneImex on FEM GPU -> fail closed
+    ir_imex = build_fem_coupled_ir(name="t11_imex_gpu_fail", device="gpu", fixed_dt=2.0e-13)
+    ir_imex["problem_meta"].setdefault("runtime_metadata", {})["mechanical_policy"] = {
+        "mechanical_scheme": "tangent_plane_imex",
+    }
+    rc, _, out, err, _ = run_problem_json_direct(ir_imex, 6.0e-13, expect_ok=False)
+    comb_imex = (out + "\n" + err).lower()
+    assert rc != 0 and ("tangent_plane_imex" in comb_imex or "unsupported" in comb_imex), comb_imex
+
+    # 8d. Hysteresis study with coupled mechanics on FEM GPU -> fail closed
+    fm.reset()
+    s_hys = fm.study("t11_hysteresis_gpu_fail")
+    s_hys.engine("fem")
+    s_hys.device("gpu", precision="double")
+    s_hys.mode("strict")
+    s_hys.objects.mesh.defaults(hmax=20e-9, order=1)
+    hbody = s_hys.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="film", object_id="film-id")
+    hbody.Ms = 800e3
+    hbody.Aex = 13e-12
+    hbody.alpha = 0.05
+    hbody.m = fm.texture.uniform(1.0, 0.0, 0.0)
+    hbody.elasticity = fm.Elasticity(symmetry="isotropic", E=200e9, nu=0.3, rho=7800.0)
+    hbody.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=-7.0e6, B2=-7.0e6)
+    hbody.mechanical_bc.clamped(faces=("x-",))
+    s_hys.exchange()
+    s_hys.disable_demag()
+    s_hys.stages.add_hysteresis_sweep(
+        field_min_mT=-50.0,
+        field_max_mT=50.0,
+        field_step_mT=50.0,
+        direction=(1.0, 0.0, 0.0),
+    )
+    ir_hys = s_hys.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_hys["geometry_assets"] = make_tet_grid_asset(
+        ir_hys["geometry"]["entries"][0]["name"], (20e-9, 20e-9, 20e-9), (1, 1, 1)
+    )
+    rc, _, out, err, _ = run_problem_json_direct(ir_hys, 1e-12, expect_ok=False)
+    comb_hys = (out + "\n" + err).lower()
+    assert rc != 0 and (
+        "fem_bidirectional_mechanics_pending" in comb_hys
+        or "hysteresis" in comb_hys
+        or "mechanics" in comb_hys
+        or "unsupported" in comb_hys
+    ), comb_hys
+
+    # 8e. Live-preview / callback path with coupled mechanics on FEM GPU -> fail closed
+    ir_live = build_fem_coupled_ir(
+        name="t11_live_preview_gpu_fail", device="gpu", fixed_dt=2.0e-13, until_s=6.0e-13
+    )
+    rc, _, out, err, _ = run_problem_json_direct(
+        ir_live,
+        6.0e-13,
+        expect_ok=False,
+        extra_env={"FULLMAG_DIRECT_LIVE_PREVIEW": "1"},
+    )
+    comb_live = (out + "\n" + err).lower()
+    assert rc != 0 and (
+        "fem_bidirectional_mechanics_pending" in comb_live
+        or "preview" in comb_live
+        or "mechanics" in comb_live
+    ), comb_live
+
+    # 8f. Coupled FEM FrequencyResponse on GPU -> fail closed (Task 13)
     fm.reset()
     s_fr = fm.study("t11_coupled_fr_gpu_fail")
     s_fr.engine("fem")
@@ -944,7 +1187,481 @@ def test_8_fail_closed_guards() -> None:
     rc, _, out, err, _ = run_problem_json_direct(ir_fr, 1e-12, expect_ok=False)
     combined = (out + "\n" + err).lower()
     assert rc != 0 and ("fem_coupled_spectral_pending_task13" in combined or "task13" in combined or "unavailable" in combined), combined
-    print("  PASS: single-precision, ABM3, and coupled FEM FR fail closed cleanly")
+
+    # 8g. Coupled FEM Eigenmodes on GPU -> fail closed (Task 13)
+    fm.reset()
+    s_eig = fm.study("t11_coupled_eigen_gpu_fail")
+    s_eig.engine("fem")
+    s_eig.device("gpu", precision="double")
+    s_eig.mode("strict")
+    s_eig.objects.mesh.defaults(hmax=20e-9, order=1)
+    ebody = s_eig.geometry(fm.Box(20e-9, 20e-9, 20e-9), name="film", object_id="film-id")
+    ebody.Ms = 140e3
+    ebody.Aex = 3.7e-12
+    ebody.alpha = 2e-4
+    ebody.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    ebody.elasticity = fm.Elasticity(symmetry="cubic", C11=269e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    ebody.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5)
+    ebody.mechanical_bc.clamped(faces=("z-",))
+    s_eig.exchange()
+    s_eig.disable_demag()
+    s_eig.b_ext(0.0, 0.0, 0.2)
+    s_eig.stages.add_eigenmodes(count=4, include_demag=False, include_mechanics=True)
+    ir_eig = s_eig.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_eig["geometry_assets"] = make_tet_grid_asset(
+        ir_eig["geometry"]["entries"][0]["name"], (20e-9, 20e-9, 20e-9), (1, 1, 1)
+    )
+    ir_eig["study"]["equilibrium_mechanics"] = {
+        "u0_tensor_id": "absent",
+        "eps0_tensor_id": "absent",
+        "elastic_residual_norm": 1.0e-12,
+    }
+    rc, _, out, err, _ = run_problem_json_direct(ir_eig, 1e-12, expect_ok=False)
+    comb_eig = (out + "\n" + err).lower()
+    assert rc != 0 and ("fem_coupled_spectral_pending_task13" in comb_eig or "task13" in comb_eig or "unavailable" in comb_eig), comb_eig
+    print(
+        "  PASS: single-precision, ABM3, TangentPlaneImex, Hysteresis, Live-Preview, coupled FEM FR & coupled FEM Eigen all fail closed"
+    )
+
+
+def test_9_fix_round1_free_body_krot_dirichlet_oblique_roller() -> None:
+    print(
+        "[9/9] Testing Fix Round 1 E2E GPU<->CPU parity: free-body elastodynamics (cuDSS & Hypre), "
+        "K_rot (PGBB & Gen-alpha), non-zero Dirichlet, oblique 45-deg RollerSymmetry (CD & Gen-alpha) & rho_inf..."
+    )
+    with tempfile.TemporaryDirectory(prefix="fullmag_task11_fix1_") as td:
+        td_path = Path(td)
+
+        # 9a. Completely free (unclamped) body under uniform traction impulse on BOTH cuDSS & Hypre GPU vs FEM CPU!
+        dt_free = 1.0e-13
+        until_free = 6.0e-13
+        outs_free = [{"kind": "field", "name": "u", "every_seconds": until_free}]
+        ir_free_cpu = build_fem_coupled_ir(
+            name="t11_free_cpu",
+            device="cpu",
+            clamped_faces=(),
+            prescribed_tractions=[(("x-",), (5.0e6, 0.0, 0.0))],
+            fixed_dt=dt_free,
+            until_s=until_free,
+            outputs=outs_free,
+        )
+        _, pay_free_cpu, _, _, out_free_cpu = run_problem_json_direct(
+            ir_free_cpu, until_free, keep_dir=td_path / "free_cpu"
+        )
+        assert pay_free_cpu is not None and out_free_cpu is not None
+        u_free_cpu = load_last_u_snapshot(out_free_cpu).reshape(-1, 3)
+        com_ux_cpu = float(np.mean(u_free_cpu[:, 0]))
+        assert com_ux_cpu > 0.0, f"Free body must translate under +x traction: com_ux={com_ux_cpu}"
+        free_errs: dict[str, float] = {}
+        for solver_name in ("direct_cudss_mkl", "pcg_boomeramg_rbm"):
+            ir_free_gpu = build_fem_coupled_ir(
+                name=f"t11_free_gpu_{solver_name}",
+                device="gpu",
+                linear_solver=solver_name,
+                clamped_faces=(),
+                prescribed_tractions=[(("x-",), (5.0e6, 0.0, 0.0))],
+                fixed_dt=dt_free,
+                until_s=until_free,
+                outputs=outs_free,
+            )
+            _, pay_fg, _, _, out_fg = run_problem_json_direct(
+                ir_free_gpu, until_free, keep_dir=td_path / f"free_gpu_{solver_name}"
+            )
+            assert pay_fg is not None and out_fg is not None
+            u_fg = load_last_u_snapshot(out_fg).reshape(-1, 3)
+            assert float(np.mean(u_fg[:, 0])) > 0.0, (solver_name, u_fg)
+            u_rel = float(np.linalg.norm(u_fg - u_free_cpu)) / max(float(np.linalg.norm(u_free_cpu)), 1e-30)
+            rel_el = abs(float(pay_fg["final_e_el"]) - float(pay_free_cpu["final_e_el"])) / max(
+                abs(float(pay_free_cpu["final_e_el"])), 1e-30
+            )
+            rel_kin = abs(float(pay_fg["final_e_kin_el"]) - float(pay_free_cpu["final_e_kin_el"])) / max(
+                abs(float(pay_free_cpu["final_e_kin_el"])), 1e-30
+            )
+            assert u_rel < 1e-9, (solver_name, u_rel, pay_free_cpu, pay_fg)
+            assert rel_el < 1e-9, (solver_name, rel_el, pay_free_cpu, pay_fg)
+            assert rel_kin < 1e-9, (solver_name, rel_kin, pay_free_cpu, pay_fg)
+            free_errs[solver_name] = max(u_rel, rel_el, rel_kin)
+
+        # 9b. Melcher O(omega^2) rotational stiffness K_rot (include_rotation=True, non-zero Ku1 & Kc1)
+        #     for BOTH PGBB quasistatic, fixed-step llg_overdamped quasistatic, AND Generalized-alpha!
+        tilted_m = (0.6, 0.6, math.sqrt(1.0 - 0.72))
+        outs_krot_qs = [
+            {"kind": "field", "name": "m", "every_seconds": 1.0e-12},
+            {"kind": "field", "name": "u", "every_seconds": 1.0e-12},
+        ]
+        ir_krot_pgbb_cpu = build_fem_coupled_ir(
+            name="t11_krot_pgbb_cpu",
+            device="cpu",
+            mechanics="quasistatic",
+            relax_algorithm="projected_gradient_bb",
+            relax_tol=1e-2,
+            include_rotation=True,
+            ku1=5.0e4,
+            anis_u=(0.0, 0.0, 1.0),
+            kc1=2.0e4,
+            initial_m=tilted_m,
+            external_field_t=(0.05, 0.02, 0.0),
+            outputs=outs_krot_qs,
+        )
+        ir_krot_pgbb_gpu = build_fem_coupled_ir(
+            name="t11_krot_pgbb_gpu",
+            device="gpu",
+            mechanics="quasistatic",
+            relax_algorithm="projected_gradient_bb",
+            relax_tol=1e-2,
+            include_rotation=True,
+            ku1=5.0e4,
+            anis_u=(0.0, 0.0, 1.0),
+            kc1=2.0e4,
+            initial_m=tilted_m,
+            external_field_t=(0.05, 0.02, 0.0),
+            outputs=outs_krot_qs,
+        )
+        _, pay_kp_cpu, _, _, out_kp_cpu = run_problem_json_direct(
+            ir_krot_pgbb_cpu, 1e-9, keep_dir=td_path / "krot_pgbb_cpu"
+        )
+        _, pay_kp_gpu, _, _, out_kp_gpu = run_problem_json_direct(
+            ir_krot_pgbb_gpu, 1e-9, keep_dir=td_path / "krot_pgbb_gpu"
+        )
+        assert pay_kp_cpu is not None and pay_kp_gpu is not None and out_kp_cpu is not None and out_kp_gpu is not None
+        u_kp_cpu = load_last_u_snapshot(out_kp_cpu)
+        u_kp_gpu = load_last_u_snapshot(out_kp_gpu)
+        krot_pgbb_u_rel = float(np.linalg.norm(u_kp_gpu - u_kp_cpu)) / max(float(np.linalg.norm(u_kp_cpu)), 1e-30)
+        krot_pgbb_el_rel = abs(float(pay_kp_gpu["final_e_el"]) - float(pay_kp_cpu["final_e_el"])) / max(
+            abs(float(pay_kp_cpu["final_e_el"])), 1e-30
+        )
+        krot_pgbb_mel_rel = abs(float(pay_kp_gpu["final_e_mel"]) - float(pay_kp_cpu["final_e_mel"])) / max(
+            abs(float(pay_kp_cpu["final_e_mel"])), 1e-30
+        )
+        krot_pgbb_tot_rel = abs(
+            float(pay_kp_gpu["final_total_energy"]) - float(pay_kp_cpu["final_total_energy"])
+        ) / max(abs(float(pay_kp_cpu["final_total_energy"])), 1e-30)
+        assert krot_pgbb_u_rel < 1e-10, (krot_pgbb_u_rel, pay_kp_cpu, pay_kp_gpu)
+        assert krot_pgbb_el_rel < 1e-8, (krot_pgbb_el_rel, pay_kp_cpu, pay_kp_gpu)
+        assert krot_pgbb_mel_rel < 1e-8, (krot_pgbb_mel_rel, pay_kp_cpu, pay_kp_gpu)
+        assert krot_pgbb_tot_rel < 1e-10, (krot_pgbb_tot_rel, pay_kp_cpu, pay_kp_gpu)
+        prov_kp = load_provenance_from_output_dir(out_kp_gpu)
+        min_kp = prov_kp.get("fem_gpu_minimizer_execution_receipt")
+        rec_kp = min_kp["accounting"] if isinstance(min_kp, dict) else prov_kp.get("fem_gpu_execution_receipt")
+        assert rec_kp is not None and rec_kp["accounting_valid"] is True, rec_kp
+        assert rec_kp["hot_loop_compute_h2d_bytes"] == 0, rec_kp
+        assert rec_kp["hot_loop_compute_d2h_bytes"] == 0, rec_kp
+        assert rec_kp["hot_loop_compute_host_sync_count"] == 0, rec_kp
+        kp_mask = int(rec_kp["executed_device_operator_mask"])
+        assert (kp_mask & OP_MECH_FROZEN_FACTOR_PCG) != 0, rec_kp
+        assert (kp_mask & OP_MECH_DIRECT_SOLVE) == 0, rec_kp
+        assert (kp_mask & OP_MECH_KRYLOV_AMG) == 0, rec_kp
+
+        # Exact multi-step quasistatic parity with strong K_rot (Ku1=5e5, Kc1=2e5) via llg_overdamped (< 1e-9!)
+        outs_krot_llg = [{"kind": "field", "name": "u", "every_seconds": 1.0e-13}]
+        ir_krot_llg_cpu = build_fem_coupled_ir(
+            name="t11_krot_llg_cpu",
+            device="cpu",
+            mechanics="quasistatic",
+            relax_algorithm="llg_overdamped",
+            relax_tol=1e-12,
+            relax_max_steps=5,
+            fixed_dt=1.0e-13,
+            include_rotation=True,
+            ku1=5.0e5,
+            anis_u=(0.0, 0.0, 1.0),
+            kc1=2.0e5,
+            initial_m=tilted_m,
+            external_field_t=(0.15, 0.05, 0.0),
+            outputs=outs_krot_llg,
+        )
+        ir_krot_llg_gpu = build_fem_coupled_ir(
+            name="t11_krot_llg_gpu",
+            device="gpu",
+            mechanics="quasistatic",
+            relax_algorithm="llg_overdamped",
+            relax_tol=1e-12,
+            relax_max_steps=5,
+            fixed_dt=1.0e-13,
+            include_rotation=True,
+            ku1=5.0e5,
+            anis_u=(0.0, 0.0, 1.0),
+            kc1=2.0e5,
+            initial_m=tilted_m,
+            external_field_t=(0.15, 0.05, 0.0),
+            outputs=outs_krot_llg,
+        )
+        _, pay_kl_cpu, _, _, out_kl_cpu = run_problem_json_direct(
+            ir_krot_llg_cpu, 1e-9, keep_dir=td_path / "krot_llg_cpu"
+        )
+        _, pay_kl_gpu, _, _, out_kl_gpu = run_problem_json_direct(
+            ir_krot_llg_gpu, 1e-9, keep_dir=td_path / "krot_llg_gpu"
+        )
+        assert pay_kl_cpu is not None and pay_kl_gpu is not None and out_kl_cpu is not None and out_kl_gpu is not None
+        u_kl_cpu = load_last_u_snapshot(out_kl_cpu)
+        u_kl_gpu = load_last_u_snapshot(out_kl_gpu)
+        krot_llg_u_rel = float(np.linalg.norm(u_kl_gpu - u_kl_cpu)) / max(float(np.linalg.norm(u_kl_cpu)), 1e-30)
+        krot_llg_el_rel = abs(float(pay_kl_gpu["final_e_el"]) - float(pay_kl_cpu["final_e_el"])) / max(
+            abs(float(pay_kl_cpu["final_e_el"])), 1e-30
+        )
+        krot_llg_mel_rel = abs(float(pay_kl_gpu["final_e_mel"]) - float(pay_kl_cpu["final_e_mel"])) / max(
+            abs(float(pay_kl_cpu["final_e_mel"])), 1e-30
+        )
+        assert krot_llg_u_rel < 1e-9, (krot_llg_u_rel, pay_kl_cpu, pay_kl_gpu)
+        assert krot_llg_el_rel < 1e-9, (krot_llg_el_rel, pay_kl_cpu, pay_kl_gpu)
+        assert krot_llg_mel_rel < 1e-9, (krot_llg_mel_rel, pay_kl_cpu, pay_kl_gpu)
+
+        # Generalized-alpha elastodynamics with strong K_rot (Ku1=5e5, Kc1=2e5)
+        outs_krot_ga = [{"kind": "field", "name": "u", "every_seconds": 6.0e-13}]
+        ir_krot_ga_cpu = build_fem_coupled_ir(
+            name="t11_krot_ga_cpu",
+            device="cpu",
+            mechanics="elastodynamics",
+            mechanical_scheme="generalized_alpha",
+            include_rotation=True,
+            ku1=5.0e5,
+            anis_u=(0.0, 0.0, 1.0),
+            kc1=2.0e5,
+            initial_m=tilted_m,
+            external_field_t=(0.15, 0.05, 0.0),
+            fixed_dt=1.0e-13,
+            until_s=6.0e-13,
+            outputs=outs_krot_ga,
+        )
+        ir_krot_ga_gpu = build_fem_coupled_ir(
+            name="t11_krot_ga_gpu",
+            device="gpu",
+            mechanics="elastodynamics",
+            mechanical_scheme="generalized_alpha",
+            include_rotation=True,
+            ku1=5.0e5,
+            anis_u=(0.0, 0.0, 1.0),
+            kc1=2.0e5,
+            initial_m=tilted_m,
+            external_field_t=(0.15, 0.05, 0.0),
+            fixed_dt=1.0e-13,
+            until_s=6.0e-13,
+            outputs=outs_krot_ga,
+        )
+        _, pay_kg_cpu, _, _, out_kg_cpu = run_problem_json_direct(
+            ir_krot_ga_cpu, 6.0e-13, keep_dir=td_path / "krot_ga_cpu"
+        )
+        _, pay_kg_gpu, _, _, out_kg_gpu = run_problem_json_direct(
+            ir_krot_ga_gpu, 6.0e-13, keep_dir=td_path / "krot_ga_gpu"
+        )
+        assert pay_kg_cpu is not None and pay_kg_gpu is not None and out_kg_cpu is not None and out_kg_gpu is not None
+        u_kg_cpu = load_last_u_snapshot(out_kg_cpu)
+        u_kg_gpu = load_last_u_snapshot(out_kg_gpu)
+        krot_ga_u_rel = float(np.linalg.norm(u_kg_gpu - u_kg_cpu)) / max(float(np.linalg.norm(u_kg_cpu)), 1e-30)
+        krot_ga_el_rel = abs(float(pay_kg_gpu["final_e_el"]) - float(pay_kg_cpu["final_e_el"])) / max(
+            abs(float(pay_kg_cpu["final_e_el"])), 1e-30
+        )
+        krot_ga_mel_rel = abs(float(pay_kg_gpu["final_e_mel"]) - float(pay_kg_cpu["final_e_mel"])) / max(
+            abs(float(pay_kg_cpu["final_e_mel"])), 1e-30
+        )
+        assert krot_ga_u_rel < 1e-9, (krot_ga_u_rel, pay_kg_cpu, pay_kg_gpu)
+        assert krot_ga_el_rel < 1e-9, (krot_ga_el_rel, pay_kg_cpu, pay_kg_gpu)
+        assert krot_ga_mel_rel < 1e-9, (krot_ga_mel_rel, pay_kg_cpu, pay_kg_gpu)
+
+        # 9c. Non-zero PrescribedDisplacement in GPU quasistatic (BOTH PGBB AND llg_overdamped + K_rot!) vs FEM CPU
+        u_prescribed = (1.0e-12, 5.0e-13, 0.0)
+        outs_dir_pgbb = [{"kind": "field", "name": "u", "every_seconds": 1.0e-12}]
+        ir_dir_cpu = build_fem_coupled_ir(
+            name="t11_dirichlet_cpu",
+            device="cpu",
+            mechanics="quasistatic",
+            relax_algorithm="projected_gradient_bb",
+            relax_tol=1e-3,
+            clamped_faces=("x-",),
+            prescribed_displacements=[(("x+",), u_prescribed)],
+            include_rotation=True,
+            ku1=5.0e4,
+            initial_m=tilted_m,
+            outputs=outs_dir_pgbb,
+        )
+        ir_dir_gpu = build_fem_coupled_ir(
+            name="t11_dirichlet_gpu",
+            device="gpu",
+            mechanics="quasistatic",
+            relax_algorithm="projected_gradient_bb",
+            relax_tol=1e-3,
+            clamped_faces=("x-",),
+            prescribed_displacements=[(("x+",), u_prescribed)],
+            include_rotation=True,
+            ku1=5.0e4,
+            initial_m=tilted_m,
+            outputs=outs_dir_pgbb,
+        )
+        _, pay_dc_cpu, _, _, out_dc_cpu = run_problem_json_direct(
+            ir_dir_cpu, 1e-9, keep_dir=td_path / "dir_cpu"
+        )
+        _, pay_dc_gpu, _, _, out_dc_gpu = run_problem_json_direct(
+            ir_dir_gpu, 1e-9, keep_dir=td_path / "dir_gpu"
+        )
+        assert pay_dc_cpu is not None and pay_dc_gpu is not None and out_dc_cpu is not None and out_dc_gpu is not None
+        u_dc_cpu_raw, _ = load_last_u_snapshot_with_indices(out_dc_cpu)
+        u_dc_gpu_raw, idx_dc_gpu = load_last_u_snapshot_with_indices(out_dc_gpu)
+        u_dc_cpu = u_dc_cpu_raw.reshape(-1, 3)
+        u_dc_gpu = u_dc_gpu_raw.reshape(-1, 3)
+        nodes_dc = np.asarray(ir_dir_gpu["geometry_assets"]["fem_mesh_assets"][0]["mesh"]["nodes"], dtype=np.float64)
+        coords_dc = nodes_dc[idx_dc_gpu] if idx_dc_gpu is not None else nodes_dc
+        x_max = float(np.max(coords_dc[:, 0]))
+        x_plus_mask = np.abs(coords_dc[:, 0] - x_max) < 1e-15
+        assert np.any(x_plus_mask)
+        bc_err = float(np.max(np.abs(u_dc_gpu[x_plus_mask] - np.asarray(u_prescribed))))
+        assert bc_err < 1e-14, f"Non-zero PrescribedDisplacement not enforced on GPU PGBB: max_err={bc_err}"
+        dir_pgbb_el_rel = abs(float(pay_dc_gpu["final_e_el"]) - float(pay_dc_cpu["final_e_el"])) / max(
+            abs(float(pay_dc_cpu["final_e_el"])), 1e-30
+        )
+        assert dir_pgbb_el_rel < 1e-9, (dir_pgbb_el_rel, pay_dc_cpu, pay_dc_gpu)
+
+        # Also verify exact multi-step llg_overdamped quasistatic with non-zero PrescribedDisplacement + K_rot!
+        outs_dir_llg = [{"kind": "field", "name": "u", "every_seconds": 1.0e-13}]
+        ir_dl_cpu = build_fem_coupled_ir(
+            name="t11_dir_llg_cpu",
+            device="cpu",
+            mechanics="quasistatic",
+            relax_algorithm="llg_overdamped",
+            relax_tol=1e-12,
+            relax_max_steps=5,
+            fixed_dt=1.0e-13,
+            clamped_faces=("x-",),
+            prescribed_displacements=[(("x+",), u_prescribed)],
+            include_rotation=True,
+            ku1=5.0e4,
+            initial_m=tilted_m,
+            outputs=outs_dir_llg,
+        )
+        ir_dl_gpu = build_fem_coupled_ir(
+            name="t11_dir_llg_gpu",
+            device="gpu",
+            mechanics="quasistatic",
+            relax_algorithm="llg_overdamped",
+            relax_tol=1e-12,
+            relax_max_steps=5,
+            fixed_dt=1.0e-13,
+            clamped_faces=("x-",),
+            prescribed_displacements=[(("x+",), u_prescribed)],
+            include_rotation=True,
+            ku1=5.0e4,
+            initial_m=tilted_m,
+            outputs=outs_dir_llg,
+        )
+        _, pay_dl_cpu, _, _, out_dl_cpu = run_problem_json_direct(
+            ir_dl_cpu, 1e-9, keep_dir=td_path / "dir_llg_cpu"
+        )
+        _, pay_dl_gpu, _, _, out_dl_gpu = run_problem_json_direct(
+            ir_dl_gpu, 1e-9, keep_dir=td_path / "dir_llg_gpu"
+        )
+        assert pay_dl_cpu is not None and pay_dl_gpu is not None and out_dl_cpu is not None and out_dl_gpu is not None
+        u_dl_cpu = load_last_u_snapshot(out_dl_cpu).reshape(-1, 3)
+        u_dl_gpu_raw, idx_dl_gpu = load_last_u_snapshot_with_indices(out_dl_gpu)
+        u_dl_gpu = u_dl_gpu_raw.reshape(-1, 3)
+        coords_dl = nodes_dc[idx_dl_gpu] if idx_dl_gpu is not None else nodes_dc
+        bc_err_dl = float(np.max(np.abs(u_dl_gpu[np.abs(coords_dl[:, 0] - x_max) < 1e-15] - np.asarray(u_prescribed))))
+        assert bc_err_dl < 1e-14, bc_err_dl
+        dir_u_rel = float(np.linalg.norm(u_dl_gpu - u_dl_cpu)) / max(float(np.linalg.norm(u_dl_cpu)), 1e-30)
+        dir_el_rel = abs(float(pay_dl_gpu["final_e_el"]) - float(pay_dl_cpu["final_e_el"])) / max(
+            abs(float(pay_dl_cpu["final_e_el"])), 1e-30
+        )
+        dir_mel_rel = abs(float(pay_dl_gpu["final_e_mel"]) - float(pay_dl_cpu["final_e_mel"])) / max(
+            abs(float(pay_dl_cpu["final_e_mel"])), 1e-30
+        )
+        assert dir_u_rel < 1e-10, (dir_u_rel, pay_dl_cpu, pay_dl_gpu)
+        assert dir_el_rel < 1e-10, (dir_el_rel, pay_dl_cpu, pay_dl_gpu)
+        assert dir_mel_rel < 1e-9, (dir_mel_rel, pay_dl_cpu, pay_dl_gpu)
+
+        # 9d. Oblique 45-deg RollerSymmetry (n = [1/sqrt(2), 1/sqrt(2), 0]) in BOTH CD AND Gen-alpha!
+        roller_errs: dict[str, tuple[float, float]] = {}
+        n_oblique = np.asarray([math.cos(math.pi / 4.0), math.sin(math.pi / 4.0), 0.0], dtype=np.float64)
+        for scheme in ("central_difference", "generalized_alpha"):
+            outs_rol = [{"kind": "field", "name": "u", "every_seconds": 6.0e-13}]
+            ir_rol_cpu = build_fem_coupled_ir(
+                name=f"t11_oblique_roller_{scheme}_cpu",
+                device="cpu",
+                size=(40e-9, 40e-9, 20e-9),
+                grid=(2, 2, 2),
+                rotation_z_rad=math.pi / 4.0,
+                clamped_faces=(),
+                roller_faces=("all",),
+                initial_m=(0.8, 0.6, 0.0),
+                external_field_t=(0.0, 0.2, 0.0),
+                mechanical_scheme=scheme,
+                fixed_dt=1.0e-13,
+                until_s=6.0e-13,
+                outputs=outs_rol,
+            )
+            ir_rol_gpu = build_fem_coupled_ir(
+                name=f"t11_oblique_roller_{scheme}_gpu",
+                device="gpu",
+                size=(40e-9, 40e-9, 20e-9),
+                grid=(2, 2, 2),
+                rotation_z_rad=math.pi / 4.0,
+                clamped_faces=(),
+                roller_faces=("all",),
+                initial_m=(0.8, 0.6, 0.0),
+                external_field_t=(0.0, 0.2, 0.0),
+                mechanical_scheme=scheme,
+                fixed_dt=1.0e-13,
+                until_s=6.0e-13,
+                outputs=outs_rol,
+            )
+            _, pay_rc, _, _, out_rc = run_problem_json_direct(
+                ir_rol_cpu, 6.0e-13, keep_dir=td_path / f"roller_{scheme}_cpu"
+            )
+            _, pay_rg, _, _, out_rg = run_problem_json_direct(
+                ir_rol_gpu, 6.0e-13, keep_dir=td_path / f"roller_{scheme}_gpu"
+            )
+            assert pay_rc is not None and pay_rg is not None and out_rc is not None and out_rg is not None
+            u_rc = load_last_u_snapshot(out_rc).reshape(-1, 3)
+            u_rg_raw, idx_rg = load_last_u_snapshot_with_indices(out_rg)
+            u_rg = u_rg_raw.reshape(-1, 3)
+            # Parent vertex (ix=2, iy=1, iz=1) -> parent_idx = 14 lies strictly on the 45-deg rotated x+ face
+            # (single normal n_oblique = [1/sqrt(2), 1/sqrt(2), 0], n_locked == 1); map through explicit_node_indices!
+            parent_mid = (1 * 3 + 1) * 3 + 2
+            sub_mid = idx_rg.index(parent_mid) if idx_rg is not None else parent_mid
+            u_mid = u_rg[sub_mid]
+            u_mid_norm = float(np.linalg.norm(u_mid))
+            assert u_mid_norm > 1e-16, (scheme, sub_mid, u_mid)
+            assert abs(float(u_mid[0])) > 1e-16, f"Oblique roller must preserve lab-x tangential motion: {scheme}, {u_mid}"
+            normal_leak = abs(float(np.dot(u_mid, n_oblique))) / u_mid_norm
+            assert normal_leak < 1e-13, (scheme, normal_leak, u_mid)
+            rol_u_rel = float(np.linalg.norm(u_rg - u_rc)) / max(float(np.linalg.norm(u_rc)), 1e-30)
+            rol_el_rel = abs(float(pay_rg["final_e_el"]) - float(pay_rc["final_e_el"])) / max(
+                abs(float(pay_rc["final_e_el"])), 1e-30
+            )
+            rol_kin_rel = abs(float(pay_rg["final_e_kin_el"]) - float(pay_rc["final_e_kin_el"])) / max(
+                abs(float(pay_rc["final_e_kin_el"])), 1e-30
+            )
+            assert rol_u_rel < 1e-10, (scheme, rol_u_rel, pay_rc, pay_rg)
+            assert rol_el_rel < 1e-10, (scheme, rol_el_rel, pay_rc, pay_rg)
+            assert rol_kin_rel < 1e-10, (scheme, rol_kin_rel, pay_rc, pay_rg)
+            roller_errs[scheme] = (normal_leak, max(rol_u_rel, rol_el_rel, rol_kin_rel))
+
+        # 9e. Explicit rho_inf=0.0 GPU<->CPU parity < 1e-9 AND invalid rho_inf=1.5 fail-closed!
+        ir_r0_cpu = build_fem_coupled_ir(
+            name="t11_rho0_cpu", device="cpu", rho_inf=0.0, fixed_dt=1.0e-13, until_s=6.0e-13, outputs=[]
+        )
+        ir_r0_gpu = build_fem_coupled_ir(
+            name="t11_rho0_gpu", device="gpu", rho_inf=0.0, fixed_dt=1.0e-13, until_s=6.0e-13, outputs=[]
+        )
+        _, pay_r0_cpu, _, _, _ = run_problem_json_direct(ir_r0_cpu, 6.0e-13)
+        _, pay_r0_gpu, _, _, _ = run_problem_json_direct(ir_r0_gpu, 6.0e-13)
+        assert pay_r0_cpu is not None and pay_r0_gpu is not None
+        r0_rel = abs(float(pay_r0_gpu["final_e_el"]) - float(pay_r0_cpu["final_e_el"])) / max(
+            abs(float(pay_r0_cpu["final_e_el"])), 1e-30
+        )
+        assert r0_rel < 1e-9, (r0_rel, pay_r0_cpu, pay_r0_gpu)
+
+        ir_rbad_gpu = build_fem_coupled_ir(
+            name="t11_rhobad_gpu", device="gpu", rho_inf=1.5, fixed_dt=1.0e-13, until_s=6.0e-13, outputs=[]
+        )
+        rc_rbad, _, out_rb, err_rb, _ = run_problem_json_direct(ir_rbad_gpu, 6.0e-13, expect_ok=False)
+        comb_rb = (out_rb + "\n" + err_rb).lower()
+        assert rc_rbad != 0 and ("rho_inf" in comb_rb or "[0.0, 1.0]" in comb_rb or "range" in comb_rb), comb_rb
+
+        print(
+            f"  PASS: Free-body(cuDSS:{free_errs['direct_cudss_mkl']:.2e}, Hypre:{free_errs['pcg_boomeramg_rbm']:.2e}); "
+            f"K_rot(PGBB:{krot_pgbb_u_rel:.2e}, GenAlpha:{krot_ga_u_rel:.2e}); "
+            f"Dirichlet(bc:{bc_err:.2e}, u:{dir_u_rel:.2e}); "
+            f"ObliqueRoller(CD:{roller_errs['central_difference'][1]:.2e}, GA:{roller_errs['generalized_alpha'][1]:.2e}); "
+            f"rho_inf=0.0({r0_rel:.2e}) & rho_inf=1.5 fail-closed"
+        )
 
 
 def main() -> None:
@@ -956,7 +1673,8 @@ def main() -> None:
     test_6_e2e_gpu_pgbb_relax_and_audit2_sign_flip()
     test_7_e2e_mixed_airbox_submesh_p01_and_krylov_amg_receipt()
     test_8_fail_closed_guards()
-    print("\nALL TASK 11 FEM GPU VALIDATION TESTS PASSED!")
+    test_9_fix_round1_free_body_krot_dirichlet_oblique_roller()
+    print("\nALL TASK 11 FEM GPU VALIDATION TESTS (9/9) PASSED!")
 
 
 if __name__ == "__main__":

@@ -414,6 +414,7 @@ void HypreElasticDeviceSolver::release() noexcept
     free_ptr(d_rbm_coeffs_);
     free_ptr(d_b_masked_);
     free_ptr(d_r_);
+    free_ptr(d_r_proj_);
     free_ptr(d_r_true_);
     free_ptr(d_z_);
     free_ptr(d_p_);
@@ -427,6 +428,10 @@ void HypreElasticDeviceSolver::release() noexcept
     free_ptr(d_zero_);
     free_ptr(d_pcg_status_);
     free_ptr(d_res_history_);
+    if (h_pcg_control_pinned_ != nullptr) {
+        cudaFreeHost(h_pcg_control_pinned_);
+        h_pcg_control_pinned_ = nullptr;
+    }
 
     fine_.release();
     ceed_op_ = nullptr;
@@ -839,7 +844,9 @@ bool HypreElasticDeviceSolver::initialize(
         release();
         return false;
     }
-    num_rbm_ = num_rbm;
+    // RBM projection applies strictly in quasistatics (cM == 0); in elastodynamics (cM > 0),
+    // K_tilde = cM*M + cD*D + cK*K is already strictly SPD and dynamic rigid-body motion must be preserved!
+    num_rbm_ = (cM_ref > 0.0) ? 0 : num_rbm;
     if (num_rbm_ > 0) {
         const size_t expected = static_cast<size_t>(n_fine_) * static_cast<size_t>(num_rbm_);
         if (rbm_basis_col_major.size() != expected || m_rbm_basis_col_major.size() != expected) {
@@ -865,6 +872,7 @@ bool HypreElasticDeviceSolver::initialize(
     };
     if (!alloc_z(d_b_masked_, fine_bytes, "d_b_masked") ||
         !alloc_z(d_r_, fine_bytes, "d_r") ||
+        !alloc_z(d_r_proj_, fine_bytes, "d_r_proj") ||
         !alloc_z(d_r_true_, fine_bytes, "d_r_true") ||
         !alloc_z(d_z_, fine_bytes, "d_z") ||
         !alloc_z(d_p_, fine_bytes, "d_p") ||
@@ -877,7 +885,9 @@ bool HypreElasticDeviceSolver::initialize(
         !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_one_), sizeof(double)), "d_one", error) ||
         !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_zero_), sizeof(double)), "d_zero", error) ||
         !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_pcg_status_), 2 * sizeof(int)), "d_pcg_status", error) ||
-        !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_res_history_), 512 * sizeof(double)), "d_res_hist", error)) {
+        !check_cuda(cudaMalloc(reinterpret_cast<void **>(&d_res_history_), 512 * sizeof(double)), "d_res_hist", error) ||
+        !check_cuda(cudaMallocHost(reinterpret_cast<void **>(&h_pcg_control_pinned_),
+                                   sizeof(HostPcgControlReadback)), "h_pcg_control_pinned", error)) {
         release();
         return false;
     }
@@ -1012,6 +1022,34 @@ bool HypreElasticDeviceSolver::project_out_rbms(
     return check_cuda(cudaPeekAtLastError(), "RBM project kernel", error);
 }
 
+bool HypreElasticDeviceSolver::project_out_rbms_transpose(
+    const double *d_in,
+    double *d_out,
+    cudaStream_t stream,
+    std::string &error) const
+{
+    const size_t bytes = static_cast<size_t>(n_fine_) * sizeof(double);
+    if (d_out != d_in) {
+        if (!check_cuda(cudaMemcpyAsync(d_out, d_in, bytes, cudaMemcpyDeviceToDevice, stream),
+                        "RBM^T copy input", error)) {
+            return false;
+        }
+    }
+    if (num_rbm_ <= 0) {
+        return true;
+    }
+    // P_M^T r = r - (M * R) * (R^T * r)
+    if (!check_cublas(cublasSetStream(cublas_handle_, stream), "RBM^T cublas stream", error) ||
+        !check_cublas(cublasDgemv(
+            cublas_handle_, CUBLAS_OP_T, n_fine_, num_rbm_,
+            d_one_, d_rbm_basis_, n_fine_, d_out, 1, d_zero_, d_rbm_coeffs_, 1), "RBM^T dot", error)) {
+        return false;
+    }
+    launch_rbm_project_kernel(n_fine_, num_rbm_, d_m_rbm_basis_, d_rbm_coeffs_, d_out, stream);
+    launch_mask_pinned_rhs_kernel(n_fine_, d_ess_mask_, d_out, d_out, stream);
+    return check_cuda(cudaPeekAtLastError(), "RBM^T project kernel", error);
+}
+
 bool HypreElasticDeviceSolver::apply_amg_preconditioner_coarse(
     const double *d_r_coarse,
     double *d_z_coarse,
@@ -1060,31 +1098,40 @@ bool HypreElasticDeviceSolver::apply_preconditioner(
     cudaStream_t stream,
     std::string &error)
 {
+    // Symmetric projected preconditioner: P_M * B_AMG * P_M^T (strictly symmetric in PCG!)
+    const double *r_src = d_r_fine;
+    if (num_rbm_ > 0) {
+        if (!project_out_rbms_transpose(d_r_fine, d_r_proj_, stream, error)) {
+            return false;
+        }
+        r_src = d_r_proj_;
+    }
+
     if (ceed_op_ != nullptr &&
         ceed_op_->is_initialized() &&
         ceed_op_->hierarchy_kind() == CeedPreconditionerHierarchyKind::PMgP2ToP1) {
         // Symmetric 2-level p-MG V-cycle on GPU (Tet10 / Prism15):
         //   1. Pre-smooth on P2 (zero initial guess -> 1 weighted Jacobi step)
-        //   2. Residual r_f = d_r_fine - A_fine * z_fine
+        //   2. Residual r_f = r_src - A_fine * z_fine
         //   3. Restrict r_c = P^T * r_f -> BoomerAMG V-cycle on P1 -> z_c
         //   4. Prolongate z_fine += P * z_c
         //   5. Post-smooth on P2 (symmetric V-cycle -> SPD preconditioner for PCG!)
         const size_t fine_bytes = static_cast<size_t>(n_fine_) * sizeof(double);
         if (!check_cuda(cudaMemsetAsync(d_z_fine, 0, fine_bytes, stream), "zero pmg z", error) ||
-            !ceed_op_->apply_p2_smoother(d_r_fine, d_z_fine, 0.5, stream, error) ||
+            !ceed_op_->apply_p2_smoother(r_src, d_z_fine, 0.5, stream, error) ||
             !apply_fine_operator(d_z_fine, d_pmg_res_f_, stream, error)) {
             return false;
         }
-        launch_pcg_subtract_residual_kernel(n_fine_, d_r_fine, d_pmg_res_f_, d_pmg_res_f_, stream);
+        launch_pcg_subtract_residual_kernel(n_fine_, r_src, d_pmg_res_f_, d_pmg_res_f_, stream);
         if (!ceed_op_->restrict_p2_to_p1(d_pmg_res_f_, d_pmg_r_c_, stream, error) ||
             !apply_amg_preconditioner_coarse(d_pmg_r_c_, d_pmg_z_c_, stream, error) ||
             !ceed_op_->prolongate_p1_to_p2_add(d_pmg_z_c_, d_z_fine, stream, error) ||
-            !ceed_op_->apply_p2_smoother(d_r_fine, d_z_fine, 0.5, stream, error)) {
+            !ceed_op_->apply_p2_smoother(r_src, d_z_fine, 0.5, stream, error)) {
             return false;
         }
     } else {
         // DirectP1 or LorHex27: coarse AMG space has identical DOF count to fine space!
-        if (!apply_amg_preconditioner_coarse(d_r_fine, d_z_fine, stream, error)) {
+        if (!apply_amg_preconditioner_coarse(r_src, d_z_fine, stream, error)) {
             return false;
         }
     }
@@ -1162,11 +1209,13 @@ bool HypreElasticDeviceSolver::solve(
     }
 
     // 4. Batched sync-free GPU Projected PCG (check convergence once every kBatchSize iters via tiny
-    //    control-scalar readback -> ZERO hot_loop_compute_h2d_bytes, ZERO hot_loop_compute_d2h_bytes,
+    //    pinned control-scalar readback -> ZERO hot_loop_compute_h2d_bytes, ZERO hot_loop_compute_d2h_bytes,
     //    ZERO hot_loop_compute_host_sync_count!)
     constexpr uint32_t kBatchSize = 10u;
-    int h_status[2] = {0, 0};
-    double h_norms[2] = {0.0, 0.0};
+    h_pcg_control_pinned_->status[0] = 0;
+    h_pcg_control_pinned_->status[1] = 0;
+    h_pcg_control_pinned_->norms[0] = 0.0;
+    h_pcg_control_pinned_->norms[1] = 0.0;
 
     for (uint32_t k = 1u; k <= max_iters; ++k) {
         if (!apply_fine_operator(d_p_, d_q_, stream, error) ||
@@ -1190,19 +1239,20 @@ bool HypreElasticDeviceSolver::solve(
 
         const bool check_now = (k % kBatchSize == 0u) || (k == max_iters);
         if (check_now) {
-            if (!check_cuda(cudaMemcpyAsync(h_status, d_pcg_status_, sizeof(h_status),
+            if (!check_cuda(cudaMemcpyAsync(h_pcg_control_pinned_->status, d_pcg_status_,
+                                            sizeof(h_pcg_control_pinned_->status),
                                             cudaMemcpyDeviceToHost, stream), "read status", error) ||
-                !check_cuda(cudaMemcpyAsync(&h_norms[0], d_final_rnorm2, sizeof(double),
+                !check_cuda(cudaMemcpyAsync(&h_pcg_control_pinned_->norms[0], d_final_rnorm2, sizeof(double),
                                             cudaMemcpyDeviceToHost, stream), "read rnorm2", error) ||
-                !check_cuda(cudaMemcpyAsync(&h_norms[1], d_bnorm2, sizeof(double),
+                !check_cuda(cudaMemcpyAsync(&h_pcg_control_pinned_->norms[1], d_bnorm2, sizeof(double),
                                             cudaMemcpyDeviceToHost, stream), "read bnorm2", error) ||
                 !check_cuda(cudaStreamSynchronize(stream), "sync batch check", error)) {
                 return false;
             }
             if (transfer_audit != nullptr) {
-                record_device_control_scalar_to_host(*transfer_audit, sizeof(h_status) + sizeof(h_norms));
+                record_device_control_scalar_to_host(*transfer_audit, sizeof(HostPcgControlReadback));
             }
-            if (h_status[0] != 0 || k == max_iters) {
+            if (h_pcg_control_pinned_->status[0] != 0 || k == max_iters) {
                 break;
             }
         }
@@ -1218,12 +1268,12 @@ bool HypreElasticDeviceSolver::solve(
         return false;
     }
 
-    const double abs_r = std::sqrt(std::max(h_norms[0], 0.0));
-    const double bn = std::sqrt(std::max(h_norms[1], 0.0));
+    const double abs_r = std::sqrt(std::max(h_pcg_control_pinned_->norms[0], 0.0));
+    const double bn = std::sqrt(std::max(h_pcg_control_pinned_->norms[1], 0.0));
     const double rel_r = (bn > 0.0) ? (abs_r / bn) : abs_r;
 
-    out_result.converged = (h_status[0] != 0);
-    out_result.pcg_iters = static_cast<uint32_t>(std::max(h_status[1], 0));
+    out_result.converged = (h_pcg_control_pinned_->status[0] != 0);
+    out_result.pcg_iters = static_cast<uint32_t>(std::max(h_pcg_control_pinned_->status[1], 0));
     out_result.true_abs_residual = abs_r;
     out_result.true_rel_residual = rel_r;
     out_result.observed_coarse_relax_type = observed_coarse_relax_type_;

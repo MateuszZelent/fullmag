@@ -176,6 +176,9 @@ struct DeviceAdeCfsPmlData {
     double *d_p_v = nullptr;         // [n_vdofs]
     double *d_snap_psi_q = nullptr;
     double *d_snap_p_v = nullptr;
+    // Dedicated Generalized-alpha 3-pass PML save buffers (independent of RK snapshot!)
+    double *d_ga_psi_save = nullptr;
+    double *d_ga_pv_save = nullptr;
 
     void release() noexcept;
     ~DeviceAdeCfsPmlData() { release(); }
@@ -246,25 +249,32 @@ struct DeviceFieldReconData {
     DeviceFieldReconData &operator=(const DeviceFieldReconData &) = delete;
 };
 
-/// GPU-resident Melcher O(omega^2) rotational stiffness K_rot(m) assembly table.
+/// GPU-resident Melcher O(omega^2) rotational stiffness K_rot(m) and exact-quadrature
+/// rotational RHS/adjoint table (supports both p_u = 1 and p_u = 2 + oblique roller Q-frame!).
 struct DeviceKrotTable {
     bool enabled = false;
     int n_fm_elems = 0;
     int n_total_qpts = 0;
+    int max_elem_verts = 0;
     int max_elem_dofs = 0;
+    int *d_elem_nverts = nullptr;
     int *d_elem_ndofs = nullptr;
     int *d_elem_mat_idx = nullptr;
-    int *d_elem_parent_nodes = nullptr; // [n_fm_elems * max_elem_dofs]
+    int *d_elem_parent_verts = nullptr; // [n_fm_elems * max_elem_verts]
+    int *d_elem_sdofs = nullptr;        // [n_fm_elems * max_elem_dofs] (for roller Q9 lookup)
+    int *d_elem_vdofs = nullptr;        // [n_fm_elems * max_elem_dofs * 3]
     int *d_elem_q_offset = nullptr;
     int *d_elem_nq = nullptr;
-    double *d_q_shape = nullptr;        // [n_total_qpts * max_elem_dofs]
-    double *d_q_dshape = nullptr;       // [n_total_qpts * max_elem_dofs * 3]
+    double *d_q_mshape = nullptr;       // [n_total_qpts * max_elem_verts] linear vertex shape funcs for m
+    double *d_q_dshape = nullptr;       // [n_total_qpts * max_elem_dofs * 3] physical dN/dx for u
     double *d_q_w_detJ = nullptr;       // [n_total_qpts]
-    // Exact CSR scatter indices for (e, local_i, local_j) -> lower/full CSR index (-1 if absent)
-    int *d_elem_lower_csr_idx = nullptr; // [n_fm_elems * (3*max_elem_dofs) * (3*max_elem_dofs)]
-    int *d_elem_full_csr_idx = nullptr;  // [n_fm_elems * (3*max_elem_dofs) * (3*max_elem_dofs)]
-    int lower_nnz = 0;
-    int full_nnz = 0;
+    // Exact CSR scatter indices for (e, local_i, local_j) -> CSR index (-1 if absent)
+    int *d_elem_lab_full_csr_idx = nullptr;     // [n_fm_elems * (3*max_elem_dofs)^2] -> lab base_csr
+    int *d_elem_solver_lower_csr_idx = nullptr; // [n_fm_elems * (3*max_elem_dofs)^2] -> solver lower CSR
+    int *d_elem_solver_full_csr_idx = nullptr;  // [n_fm_elems * (3*max_elem_dofs)^2] -> solver full CSR
+    int lab_full_nnz = 0;
+    int solver_lower_nnz = 0;
+    int solver_full_nnz = 0;
 
     void release() noexcept;
     ~DeviceKrotTable() { release(); }
@@ -297,7 +307,9 @@ struct FemGpuMechanicsRuntime {
     // Host-side bijections & metadata (for airbox export & setup)
     std::vector<uint32_t> mech_vertex_to_parent;
     std::vector<int32_t> fm_vertex_to_mech;
-    std::vector<uint8_t> essential_mask_host;
+    std::vector<uint8_t> essential_mask_host;            // rotated-frame essential mask (solvers)
+    std::vector<uint8_t> dirichlet_lab_mask_host;        // lab-frame Dirichlet/cardinal mask (time steppers!)
+    std::vector<uint8_t> oblique_roller_lock_count_host; // per scalar DOF: 0 (none), 1 or 2 (locked Q rows)
     std::vector<int> pin_dofs_host;
     int num_rbm = 0;
     bool has_oblique_roller = false;
@@ -317,11 +329,13 @@ struct FemGpuMechanicsRuntime {
     double *d_f_ext = nullptr;
     double *d_f_th = nullptr;
     double *d_f_prev = nullptr;
-    double *d_u_dirichlet = nullptr; // prescribed Dirichlet values (0 when homogeneous)
+    double *d_u_dirichlet = nullptr;          // prescribed Dirichlet values (0 when homogeneous)
     double *d_lumped_mass = nullptr;
     double *d_lumped_damp = nullptr;
-    uint8_t *d_ess_mask = nullptr;
-    double *d_roller_Q9 = nullptr;   // [n_mech_scalar_dofs * 9] (identity if non-roller)
+    uint8_t *d_ess_mask = nullptr;            // rotated-frame essential mask
+    uint8_t *d_dirichlet_lab_mask = nullptr;  // lab-frame essential mask (NEVER oblique roller local DOF 0!)
+    uint8_t *d_oblique_roller_lock_count = nullptr; // [n_mech_scalar_dofs]
+    double *d_roller_Q9 = nullptr;            // [n_mech_scalar_dofs * 9] (identity if non-roller)
 
     // Work vectors (length n_vdofs, ZERO hot-loop malloc!)
     double *d_u_pred = nullptr;
@@ -334,6 +348,10 @@ struct FemGpuMechanicsRuntime {
     double *d_tmp2 = nullptr;
     double *d_tmp3 = nullptr;
     double *d_v_half = nullptr;
+    double *d_ga_r_static = nullptr;
+    double *d_ga_u_trial = nullptr;
+    double *d_ga_v_trial = nullptr;
+    double *d_ga_f_tot = nullptr;
 
     // Transactional pre-step snapshot buffers on GPU (D2D copy ONLY!)
     double *d_snap_u = nullptr;
@@ -355,6 +373,11 @@ struct FemGpuMechanicsRuntime {
     double *d_pd_u_trial = nullptr;
     double *d_pd_f_trial = nullptr;
     double *d_pd_r_trial = nullptr;
+    double *d_pd_Krot_trial_val = nullptr;     // [base_csr.nnz] isolated trial K_rot(m_trial)
+    double *d_pd_solver_lower_Krot0 = nullptr; // saved solver lower K_rot(m_0)
+    double *d_pd_solver_full_Krot0 = nullptr;  // saved solver full K_rot(m_0)
+    int pd_solver_lower_nnz = 0;
+    int pd_solver_full_nnz = 0;
     bool pd_ref_valid = false;
 
     // Pre-assembled GPU acoustic drives & static loads
@@ -378,6 +401,7 @@ struct FemGpuMechanicsRuntime {
     cusparseSpMatDescr_t spmv_D = nullptr;
     cusparseSpMatDescr_t spmv_K = nullptr;
     cusparseSpMatDescr_t spmv_Krot = nullptr;
+    cusparseSpMatDescr_t spmv_Krot_trial = nullptr;
     cusparseDnVecDescr_t spmv_vec_x = nullptr;
     cusparseDnVecDescr_t spmv_vec_y = nullptr;
     void *d_spmv_buf = nullptr;
@@ -386,6 +410,7 @@ struct FemGpuMechanicsRuntime {
     double *d_one = nullptr;
     double *d_zero = nullptr;
     double *d_scalar_tmp = nullptr; // 8 doubles on device
+    double *h_scalar_pinned = nullptr; // 8 pinned host doubles for control-scalar readbacks
 #endif
 
     // Core GPU subsystems
@@ -588,7 +613,8 @@ void launch_device_csr_triple_f_mel_kernel(
     const double *d_my,
     const double *d_mz,
     double *d_f_mel_out,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool skip_rotation = false);
 
 void launch_device_csr_triple_h_mel_kernel(
     const MechDeviceCsrTriple &triple,
@@ -600,7 +626,8 @@ void launch_device_csr_triple_h_mel_kernel(
     double *d_h_mel_y,
     double *d_h_mel_z,
     double *d_e_mel_scalar_out,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool skip_rotation = false);
 
 void launch_assemble_krot_csr_kernel(
     const DeviceKrotTable &table,
@@ -608,8 +635,36 @@ void launch_assemble_krot_csr_kernel(
     const double *d_mx,
     const double *d_my,
     const double *d_mz,
+    const double *d_roller_Q9_opt,
+    const int *d_elem_lower_idx,
+    int lower_nnz,
     double *d_lower_krot,
+    const int *d_elem_full_idx,
+    int full_nnz,
     double *d_full_krot,
+    cudaStream_t stream);
+
+void launch_krot_quadrature_f_mel_kernel(
+    const DeviceKrotTable &table,
+    const DeviceMelMaterial *d_materials,
+    const double *d_mx,
+    const double *d_my,
+    const double *d_mz,
+    double *d_f_mel_io,
+    cudaStream_t stream);
+
+void launch_krot_quadrature_h_mel_kernel(
+    const DeviceKrotTable &table,
+    const DeviceMelMaterial *d_materials,
+    const double *d_parent_inv_mu0_ms_w,
+    const double *d_mx,
+    const double *d_my,
+    const double *d_mz,
+    const double *d_u_mech,
+    double *d_h_mel_x,
+    double *d_h_mel_y,
+    double *d_h_mel_z,
+    double *d_e_mel_scalar_out,
     cudaStream_t stream);
 
 void launch_apply_roller_transform_kernel(
@@ -617,6 +672,35 @@ void launch_apply_roller_transform_kernel(
     const double *d_roller_Q9,
     bool transpose,
     const double *d_in,
+    double *d_out,
+    cudaStream_t stream);
+
+void launch_project_oblique_roller_vector_kernel(
+    int n_sdofs,
+    const double *d_roller_Q9,
+    const uint8_t *d_lock_count,
+    double *d_vec_io,
+    cudaStream_t stream);
+
+void launch_apply_dirichlet_values_kernel(
+    int n_vdofs,
+    const uint8_t *d_dir_mask,
+    const double *d_u_dir,
+    double *d_u_io,
+    cudaStream_t stream);
+
+void launch_lumped_mass_accel_kernel(
+    int n_vdofs,
+    const uint8_t *d_dir_mask,
+    const double *d_lumped_mass,
+    const double *d_rhs,
+    double *d_a_out,
+    cudaStream_t stream);
+
+void launch_elementwise_mul_kernel(
+    int n,
+    const double *d_a,
+    const double *d_b,
     double *d_out,
     cudaStream_t stream);
 
