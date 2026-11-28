@@ -9,10 +9,12 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 
 namespace fullmag::fdm::gpu::transport::spin::sparse {
 namespace {
@@ -1132,6 +1134,12 @@ __global__ void persistent_gmres_kernel(Operator op, HierarchyCache hierarchy,
     double *partials = workspace.reduction_partials;
     double *scalar = small + kScalarOffset;
 
+    if (grid_group.thread_rank() == 0) {
+        result->reserved = 0;
+        result->reserved2 = 0;
+        for (uint32_t i = 0; i < 32; ++i) result->restart_residuals[i] = 0.0;
+    }
+
     const double rhs_norm = deterministic_norm(op.rhs_soa, unknowns, partials,
                                               scalar, grid_group);
     if (rhs_norm == 0.0) {
@@ -1349,27 +1357,114 @@ ByteLedger ledger_for(const Operator &input, const HierarchyCache &hierarchy,
     return ledger;
 }
 
+struct CachedDeviceLaunchInfo {
+    bool valid = false;
+    int multi_processor_count = 0;
+    bool cooperative_launch = false;
+    int gmres_active_blocks_per_sm = 0;
+    int audit_active_blocks_per_sm = 0;
+};
+
+bool get_cached_device_launch_info(CachedDeviceLaunchInfo *out_info) noexcept {
+    if (out_info == nullptr) return false;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0) return false;
+    constexpr int kMaxCachedDevices = 64;
+    static std::mutex cache_mutex;
+    static std::array<CachedDeviceLaunchInfo, kMaxCachedDevices> cache{};
+    if (device < kMaxCachedDevices) {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        if (cache[device].valid) {
+            *out_info = cache[device];
+            return true;
+        }
+    }
+    cudaDeviceProp properties{};
+    int gmres_blocks_per_sm = 0;
+    int audit_blocks_per_sm = 0;
+    if (cudaGetDeviceProperties(&properties, device) != cudaSuccess) return false;
+    if (properties.cooperativeLaunch) {
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &gmres_blocks_per_sm, persistent_gmres_kernel, kThreads,
+                kThreads * sizeof(double)) != cudaSuccess)
+            gmres_blocks_per_sm = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &audit_blocks_per_sm, preconditioner_audit_kernel, kThreads,
+                kThreads * sizeof(double)) != cudaSuccess)
+            audit_blocks_per_sm = 0;
+    }
+    CachedDeviceLaunchInfo info{};
+    info.valid = true;
+    info.multi_processor_count = properties.multiProcessorCount;
+    info.cooperative_launch = properties.cooperativeLaunch != 0;
+    info.gmres_active_blocks_per_sm = gmres_blocks_per_sm;
+    info.audit_active_blocks_per_sm = audit_blocks_per_sm;
+    if (device < kMaxCachedDevices) {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        cache[device] = info;
+    }
+    *out_info = info;
+    return true;
+}
+
+void release_workspace_buffers(Workspace *workspace) noexcept {
+    if (workspace == nullptr) return;
+    if (workspace->basis != nullptr) (void)cudaFree(workspace->basis);
+    workspace->basis = nullptr;
+    workspace->vector_a = nullptr;
+    workspace->vector_b = nullptr;
+    workspace->vector_c = nullptr;
+    workspace->coarse_vectors = nullptr;
+    workspace->reduction_partials = nullptr;
+    workspace->small = nullptr;
+    workspace->device_status = nullptr;
+    workspace->vector_unknowns = 0;
+    workspace->coarse_vector_values = 0;
+    workspace->reduction_blocks = 0;
+    workspace->owned_bytes = 0;
+}
+
+bool ensure_timing_events(Workspace *workspace) noexcept {
+    if (workspace == nullptr) return false;
+    if (workspace->timing_begin == nullptr &&
+        cudaEventCreate(&workspace->timing_begin) != cudaSuccess) {
+        workspace->timing_begin = nullptr;
+        return false;
+    }
+    if (workspace->timing_end == nullptr &&
+        cudaEventCreate(&workspace->timing_end) != cudaSuccess) {
+        workspace->timing_end = nullptr;
+        return false;
+    }
+    return true;
+}
+
 uint32_t allocate_workspace(const Operator &input,
                             const HierarchyCache &hierarchy,
                             Workspace *workspace) {
     const uint64_t unknowns = 3 * cells_of(input.grid);
-    if (workspace->vector_unknowns == unknowns && workspace->basis != nullptr)
-        return ok;
-    release(workspace);
-    workspace->vector_unknowns = unknowns;
     uint64_t coarse_cells_sum = 0;
     for (uint32_t level = 1; level < hierarchy.level_count; ++level)
         coarse_cells_sum += hierarchy.levels[level].cells;
-    workspace->coarse_vector_values = 15 * coarse_cells_sum;
-    int device = 0;
-    cudaDeviceProp properties{};
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaGetDeviceProperties(&properties, device) != cudaSuccess) {
-        release(workspace);
+    uint64_t coarse_vector_values = 0;
+    if (!checked_mul(15, coarse_cells_sum, &coarse_vector_values))
+        return resource_limit;
+    CachedDeviceLaunchInfo device_info{};
+    if (!get_cached_device_launch_info(&device_info)) {
+        release_workspace_buffers(workspace);
         return cuda_failure;
     }
-    workspace->reduction_blocks = std::min<uint64_t>(
-        uint64_t(properties.multiProcessorCount) * 2, 1024);
+    const uint64_t reduction_blocks = std::min<uint64_t>(
+        uint64_t(device_info.multi_processor_count) * 2, 1024);
+    if (workspace->basis != nullptr &&
+        workspace->vector_unknowns == unknowns &&
+        workspace->coarse_vector_values == coarse_vector_values &&
+        workspace->reduction_blocks == reduction_blocks)
+        return ok;
+    release_workspace_buffers(workspace);
+    workspace->vector_unknowns = unknowns;
+    workspace->coarse_vector_values = coarse_vector_values;
+    workspace->reduction_blocks = reduction_blocks;
     uint64_t basis_values = 0;
     uint64_t vector_values = 0;
     uint64_t scratch_values = 0;
@@ -1384,7 +1479,7 @@ uint32_t allocate_workspace(const Operator &input,
         !checked_add(double_values, scratch_values, &double_values) ||
         !checked_mul(double_values, sizeof(double), &workspace_bytes) ||
         !checked_add(workspace_bytes, kDeviceStatusBytes, &workspace_bytes)) {
-        *workspace = {};
+        release_workspace_buffers(workspace);
         return resource_limit;
     }
 
@@ -1393,7 +1488,7 @@ uint32_t allocate_workspace(const Operator &input,
     static_assert(alignof(DeviceResult) <= alignof(double));
     static_assert(alignof(DevicePreconditionerAudit) <= alignof(double));
     if (!allocate(reinterpret_cast<void **>(&workspace->basis), workspace_bytes)) {
-        *workspace = {};
+        release_workspace_buffers(workspace);
         return out_of_memory;
     }
     workspace->vector_a = workspace->basis + basis_values;
@@ -1412,7 +1507,11 @@ uint32_t allocate_workspace(const Operator &input,
 
 void release(Workspace *workspace) noexcept {
     if (workspace == nullptr) return;
-    if (workspace->basis != nullptr) (void)cudaFree(workspace->basis);
+    release_workspace_buffers(workspace);
+    if (workspace->timing_begin != nullptr)
+        (void)cudaEventDestroy(workspace->timing_begin);
+    if (workspace->timing_end != nullptr)
+        (void)cudaEventDestroy(workspace->timing_end);
     *workspace = {};
 }
 
@@ -1452,19 +1551,22 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
         return metrics->peak_device_bytes <= input.resolved_device_budget_bytes
             ? ok : resource_limit;
     }
-    release(workspace);
     const bool refresh_geometry = same_owner_and_shape && input.geometry_token != nullptr;
-    if (!refresh_geometry) release(hierarchy);
+    if (!refresh_geometry) {
+        release_workspace_buffers(workspace);
+        release(hierarchy);
+    }
     hierarchy->valid = false;
 
-    cudaEvent_t begin = nullptr;
-    cudaEvent_t end = nullptr;
-    if (cudaEventCreate(&begin) != cudaSuccess || cudaEventCreate(&end) != cudaSuccess) {
-        if (begin != nullptr) (void)cudaEventDestroy(begin);
-        release(hierarchy);
-        return cuda_failure;
+    const bool measure_setup_time = input.measure_setup_time;
+    if (measure_setup_time) {
+        if (!ensure_timing_events(workspace)) {
+            release(workspace);
+            release(hierarchy);
+            return cuda_failure;
+        }
+        (void)cudaEventRecord(workspace->timing_begin, stream);
     }
-    (void)cudaEventRecord(begin, stream);
 
     if (refresh_geometry) {
         // Face weights and coarsening depend on the immutable spin mask,
@@ -1480,8 +1582,7 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
             finalize_level_kernel<<<blocks, kThreads, 0, stream>>>(current);
         }
         if (cudaPeekAtLastError() != cudaSuccess) {
-            (void)cudaEventDestroy(begin);
-            (void)cudaEventDestroy(end);
+            release(workspace);
             release(hierarchy);
             return cuda_failure;
         }
@@ -1491,8 +1592,8 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
         hierarchy->level_count = 1;
         unsigned long long *device_strength = nullptr;
         if (cudaMalloc(&device_strength, 3 * sizeof(unsigned long long)) != cudaSuccess) {
-            (void)cudaEventDestroy(begin);
-            (void)cudaEventDestroy(end);
+            release(workspace);
+            release(hierarchy);
             return out_of_memory;
         }
         while (hierarchy->level_count < kMaximumLevels &&
@@ -1504,8 +1605,7 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
             if (cudaMemsetAsync(device_strength, 0,
                                 3 * sizeof(unsigned long long), stream) != cudaSuccess) {
                 (void)cudaFree(device_strength);
-                (void)cudaEventDestroy(begin);
-                (void)cudaEventDestroy(end);
+                release(workspace);
                 release(hierarchy);
                 return cuda_failure;
             }
@@ -1518,8 +1618,7 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
                                 stream) != cudaSuccess ||
                 cudaStreamSynchronize(stream) != cudaSuccess) {
                 (void)cudaFree(device_strength);
-                (void)cudaEventDestroy(begin);
-                (void)cudaEventDestroy(end);
+                release(workspace);
                 release(hierarchy);
                 return cuda_failure;
             }
@@ -1572,9 +1671,8 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
                 !allocate_values(&coarse.gz, fz, &level_bytes) ||
                 !allocate_values(&coarse.diagonal, 3 * coarse.cells, &level_bytes) ||
                 !allocate_values(&coarse.strong_edges, coarse.cells, &level_bytes)) {
-                (void)cudaEventDestroy(begin);
-                (void)cudaEventDestroy(end);
                 (void)cudaFree(device_strength);
+                release(workspace);
                 release(hierarchy);
                 return out_of_memory;
             }
@@ -1598,9 +1696,8 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
                                                              coarse, 2, fz);
             finalize_level_kernel<<<blocks, kThreads, 0, stream>>>(coarse);
             if (cudaPeekAtLastError() != cudaSuccess) {
-                (void)cudaEventDestroy(begin);
-                (void)cudaEventDestroy(end);
                 (void)cudaFree(device_strength);
+                release(workspace);
                 release(hierarchy);
                 return cuda_failure;
             }
@@ -1612,8 +1709,7 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
     const uint32_t workspace_status =
         allocate_workspace(input, *hierarchy, workspace);
     if (workspace_status != ok) {
-        (void)cudaEventDestroy(begin);
-        (void)cudaEventDestroy(end);
+        release(workspace);
         release(hierarchy);
         return workspace_status;
     }
@@ -1624,18 +1720,17 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
     hierarchy->geometry_token = input.geometry_token;
     hierarchy->valid = true;
 
-    (void)cudaEventRecord(end, stream);
-    if (cudaEventSynchronize(end) != cudaSuccess) {
-        (void)cudaEventDestroy(begin);
-        (void)cudaEventDestroy(end);
-        release(workspace);
-        release(hierarchy);
-        return cuda_failure;
-    }
     float milliseconds = 0.0f;
-    (void)cudaEventElapsedTime(&milliseconds, begin, end);
-    (void)cudaEventDestroy(begin);
-    (void)cudaEventDestroy(end);
+    if (measure_setup_time) {
+        (void)cudaEventRecord(workspace->timing_end, stream);
+        if (cudaEventSynchronize(workspace->timing_end) != cudaSuccess) {
+            release(workspace);
+            release(hierarchy);
+            return cuda_failure;
+        }
+        (void)cudaEventElapsedTime(&milliseconds, workspace->timing_begin,
+                                   workspace->timing_end);
+    }
     metrics->fine_unknowns = unknowns;
     metrics->coarse_unknowns =
         hierarchy->levels[hierarchy->level_count - 1].cells * 3;
@@ -1673,50 +1768,37 @@ uint32_t solve(const Operator &input, cudaStream_t stream,
     if (metrics->peak_device_bytes > input.resolved_device_budget_bytes)
         return resource_limit;
 
-    int device = 0;
-    cudaDeviceProp properties{};
-    int active_blocks_per_sm = 0;
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaGetDeviceProperties(&properties, device) != cudaSuccess ||
-        !properties.cooperativeLaunch ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &active_blocks_per_sm, persistent_gmres_kernel, kThreads,
-            kThreads * sizeof(double)) != cudaSuccess ||
-        active_blocks_per_sm <= 0)
+    CachedDeviceLaunchInfo device_info{};
+    if (!get_cached_device_launch_info(&device_info) ||
+        !device_info.cooperative_launch ||
+        device_info.gmres_active_blocks_per_sm <= 0)
         return cuda_failure;
     uint32_t blocks = uint32_t(std::min<uint64_t>(
         workspace.reduction_blocks,
-        uint64_t(active_blocks_per_sm) * properties.multiProcessorCount));
+        uint64_t(device_info.gmres_active_blocks_per_sm) *
+            device_info.multi_processor_count));
     DeviceResult *device_result =
         reinterpret_cast<DeviceResult *>(workspace.device_status);
     void *arguments[] = {const_cast<Operator *>(&input),
                          const_cast<HierarchyCache *>(&hierarchy), &workspace,
                          &relative_tolerance, &max_iterations, &device_result};
-    cudaEvent_t begin = nullptr;
-    cudaEvent_t end = nullptr;
-    if (cudaEventCreate(&begin) != cudaSuccess || cudaEventCreate(&end) != cudaSuccess)
-        return cuda_failure;
-    (void)cudaEventRecord(begin, stream);
+    if (!ensure_timing_events(&workspace)) return cuda_failure;
+    (void)cudaEventRecord(workspace.timing_begin, stream);
     if (cudaLaunchCooperativeKernel(
             reinterpret_cast<void *>(persistent_gmres_kernel), blocks, kThreads,
             arguments, kThreads * sizeof(double), stream) != cudaSuccess) {
-        (void)cudaEventDestroy(begin);
-        (void)cudaEventDestroy(end);
         return cuda_failure;
     }
-    (void)cudaEventRecord(end, stream);
+    (void)cudaEventRecord(workspace.timing_end, stream);
     DeviceResult host_result{};
     if (cudaMemcpyAsync(&host_result, device_result, sizeof(host_result),
                         cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
         cudaStreamSynchronize(stream) != cudaSuccess) {
-        (void)cudaEventDestroy(begin);
-        (void)cudaEventDestroy(end);
         return cuda_failure;
     }
     float milliseconds = 0.0f;
-    (void)cudaEventElapsedTime(&milliseconds, begin, end);
-    (void)cudaEventDestroy(begin);
-    (void)cudaEventDestroy(end);
+    (void)cudaEventElapsedTime(&milliseconds, workspace.timing_begin,
+                               workspace.timing_end);
     metrics->iterations = host_result.iterations;
     metrics->amg_applications = host_result.amg_applications;
     metrics->reason = static_cast<ConvergenceReason>(host_result.reason);
@@ -1753,20 +1835,15 @@ uint32_t audit_preconditioner(const Operator &input, cudaStream_t stream,
         workspace.vector_unknowns != 3 * cells_of(input.grid))
         return invalid_argument;
 
-    int device = 0;
-    cudaDeviceProp properties{};
-    int active_blocks_per_sm = 0;
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaGetDeviceProperties(&properties, device) != cudaSuccess ||
-        !properties.cooperativeLaunch ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &active_blocks_per_sm, preconditioner_audit_kernel, kThreads,
-            kThreads * sizeof(double)) != cudaSuccess ||
-        active_blocks_per_sm <= 0)
+    CachedDeviceLaunchInfo device_info{};
+    if (!get_cached_device_launch_info(&device_info) ||
+        !device_info.cooperative_launch ||
+        device_info.audit_active_blocks_per_sm <= 0)
         return cuda_failure;
     const uint32_t blocks = uint32_t(std::min<uint64_t>(
         workspace.reduction_blocks,
-        uint64_t(active_blocks_per_sm) * properties.multiProcessorCount));
+        uint64_t(device_info.audit_active_blocks_per_sm) *
+            device_info.multi_processor_count));
     auto *device_result = reinterpret_cast<DevicePreconditionerAudit *>(
         workspace.device_status);
     void *arguments[] = {const_cast<Operator *>(&input),

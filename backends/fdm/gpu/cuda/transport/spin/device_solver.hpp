@@ -76,6 +76,9 @@ struct SparseState {
     uint64_t coarse_unknown_count = 0;
     uint32_t hierarchy_levels = 0;
     uint8_t hierarchy_digest[32]{};
+    uint64_t cached_cold_grid[3]{};
+    uint64_t cached_cold_interface_count = 0;
+    memory::UpperBound cached_cold_memory{};
 };
 
 struct SolveInput {
@@ -119,10 +122,15 @@ struct SolveInput {
     uint32_t test_failure_boundary = 0;
     const uint64_t *interface_negative_cells_host = nullptr;
     const uint64_t *interface_positive_cells_host = nullptr;
+    // Optional preallocated compact endpoint (3 * unknowns doubles) transferred
+    // from the caller's double-buffer spare pool for RetainEndpoint solves.
+    double *reusable_retained_endpoint = nullptr;
+    uint64_t reusable_retained_endpoint_bytes = 0;
 };
 
 struct SolveOutput {
     Buffers buffers{};
+    bool reused_retained_endpoint = false;
     uint64_t iterations = 0;
     uint64_t failed_warm_iterations = 0;
     uint32_t reason = FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_UNSET;

@@ -115,7 +115,11 @@ struct Slot {
     ChargeBuffers accepted{};
     SpinBuffers spin_accepted{};
     SpinBuffers spin_trial{};
+    SpinBuffers spin_endpoint_spare{};
     SpinSparseState spin_sparse_state{};
+    size_t cached_device_free_bytes = 0;
+    size_t cached_device_total_bytes = 0;
+    bool cached_device_memory_valid = false;
     double *llg_m_stage = nullptr;
     double *llg_torque = nullptr;
     uint64_t llg_cells = 0;
@@ -911,6 +915,10 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_context_create_v1(
         slot.spin_solve_active = false;
         slot.spin_solve_token = 0;
         release_spin_buffers(slot.spin_trial);
+        release_spin_buffers(slot.spin_endpoint_spare);
+        slot.cached_device_free_bytes = 0;
+        slot.cached_device_total_bytes = 0;
+        slot.cached_device_memory_valid = false;
         reset_spin_trial_metadata(slot);
         slot.spin_accepted_commit_count = 0;
         slot.spin_failed_rollback_count = 0;
@@ -981,7 +989,9 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_context_destroy_v1(
     release_charge_buffers(slot.accepted);
     release_spin_buffers(slot.spin_accepted);
     release_spin_buffers(slot.spin_trial);
+    release_spin_buffers(slot.spin_endpoint_spare);
     release_spin_sparse_state(slot.spin_sparse_state);
+    slot.cached_device_memory_valid = false;
     release_charge_hierarchy(slot.hierarchy_cache);
     release_llg_binding_storage(slot);
     if (cudaStreamDestroy(slot.stream) != cudaSuccess) {
@@ -2263,6 +2273,7 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
     snapshot.parent_generation = context.generation;
     snapshot.accepted = parent.provisional;
     parent.provisional = {};
+    release_spin_buffers(snapshot.spin_endpoint_spare);
     snapshot.source_revision = parent.source_revision;
     snapshot.descriptor_revision = parent.descriptor_revision;
     snapshot.candidate_digest = content_digest;
@@ -2326,17 +2337,28 @@ static spin::SolveInput spin_snapshot_input(const Slot &parent, const Slot &snap
         charge.cells * sizeof(uint8_t) +
         (8 * charge.cells + charge.jx_count + charge.jy_count + charge.jz_count +
          4 * charge.interface_count) * sizeof(double) +
-        snapshot.spin_accepted.owned_bytes + snapshot.spin_trial.owned_bytes;
+        snapshot.spin_accepted.owned_bytes + snapshot.spin_trial.owned_bytes +
+        snapshot.spin_endpoint_spare.owned_bytes;
     for (uint64_t bytes : parent.static_payload_bytes)
         input.resident_external_bytes += bytes;
     return input;
 }
 
-static bool attach_spin_device_memory(spin::SolveInput &input) {
+static bool attach_spin_device_memory(
+    Slot &parent, spin::SolveInput &input, bool allow_cached = false) {
     size_t free_bytes = 0;
     size_t total_bytes = 0;
-    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes > total_bytes)
-        return false;
+    if (allow_cached && parent.cached_device_memory_valid) {
+        free_bytes = parent.cached_device_free_bytes;
+        total_bytes = parent.cached_device_total_bytes;
+    } else {
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess ||
+            free_bytes > total_bytes)
+            return false;
+        parent.cached_device_free_bytes = free_bytes;
+        parent.cached_device_total_bytes = total_bytes;
+        parent.cached_device_memory_valid = true;
+    }
     input.free_device_bytes = free_bytes;
     input.total_device_bytes = total_bytes;
     input.static_baseline_bytes = total_bytes - free_bytes;
@@ -2353,13 +2375,19 @@ static uint32_t materialize_accepted_spin(Slot &parent, Slot &snapshot) {
     if (cudaSetDevice(parent.device) != cudaSuccess)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
 
+    release_spin_buffers(snapshot.spin_endpoint_spare);
+    if (parent.allocator_limit != 0)
+        fullmag::fdm::gpu::transport::spin::sparse::release(
+            &parent.spin_sparse_state.workspace);
+    parent.cached_device_memory_valid = false;
     auto input = spin_snapshot_input(parent, snapshot);
     input.sparse_state = &parent.spin_sparse_state;
-    if (!attach_spin_device_memory(input))
+    if (!attach_spin_device_memory(parent, input, false))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     spin::SolveOutput output{};
     const uint32_t status = spin::materialize_endpoint(
         input, snapshot.spin_accepted, snapshot.spin_hierarchy_digest.data(), &output);
+    parent.cached_device_memory_valid = false;
     if (status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK)
         return status;
 
@@ -2474,7 +2502,20 @@ static uint32_t solve_steady_spin_impl(
     if (cudaSetDevice(parent.device) != cudaSuccess)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
 
+    const uint64_t retained_endpoint_bytes =
+        vector_values <= UINT64_MAX / (3 * sizeof(double))
+            ? 3 * vector_values * sizeof(double)
+            : 0;
+    const bool can_reuse_spare =
+        transactional && output_mode == spin::SolveOutputMode::RetainEndpoint &&
+        retained_endpoint_bytes != 0 &&
+        snapshot.spin_endpoint_spare.retained_endpoint != nullptr &&
+        snapshot.spin_endpoint_spare.owned_bytes == retained_endpoint_bytes;
     auto input = spin_snapshot_input(parent, snapshot);
+    if (can_reuse_spare &&
+        input.resident_external_bytes >= snapshot.spin_endpoint_spare.owned_bytes) {
+        input.resident_external_bytes -= snapshot.spin_endpoint_spare.owned_bytes;
+    }
     input.m_stage = reinterpret_cast<const double *>(static_cast<uintptr_t>(m_view->address));
     input.torque_destination = reinterpret_cast<double *>(
         static_cast<uintptr_t>(torque_view->address));
@@ -2508,12 +2549,26 @@ static uint32_t solve_steady_spin_impl(
         : snapshot.spin_accepted.owned_bytes;
     input.tracked_resident_bytes =
         input.resident_external_bytes - input.old_accepted_bytes;
-    if (!attach_spin_device_memory(input))
+    const bool allow_cached_device_memory =
+        transactional && parent.allocator_limit == 0 &&
+        parent.spin_sparse_state.storage.cells == cells &&
+        parent.spin_sparse_state.storage.interface_count ==
+            parent.static_views_host[2].element_count &&
+        parent.spin_sparse_state.workspace.basis != nullptr &&
+        (output_mode == spin::SolveOutputMode::TorqueOnly || can_reuse_spare);
+    if (!attach_spin_device_memory(parent, input, allow_cached_device_memory))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     if (parent.spin_solve_active || parent.spin_solve_token == UINT64_MAX)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     if (!reserve_telemetry_sequences(parent, 5))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    SpinBuffers spare_endpoint{};
+    if (can_reuse_spare) {
+        spare_endpoint = snapshot.spin_endpoint_spare;
+        snapshot.spin_endpoint_spare = {};
+        input.reusable_retained_endpoint = spare_endpoint.retained_endpoint;
+        input.reusable_retained_endpoint_bytes = spare_endpoint.owned_bytes;
+    }
     const uint64_t solve_token = ++parent.spin_solve_token;
     const uint64_t context_generation = parent.generation;
     const uint64_t snapshot_generation = snapshot.generation;
@@ -2544,7 +2599,24 @@ static uint32_t solve_steady_spin_impl(
         !snapshot.active || snapshot.generation != snapshot_generation ||
         !parent.spin_solve_active || parent.spin_solve_token != solve_token) {
         release_spin_buffers(output.buffers);
+        if (!output.reused_retained_endpoint)
+            release_spin_buffers(spare_endpoint);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+    }
+    if (output.reused_retained_endpoint) {
+        spare_endpoint = {};
+    } else if (spare_endpoint.retained_endpoint != nullptr) {
+        if (status == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+            snapshot.spin_endpoint_spare.retained_endpoint == nullptr) {
+            snapshot.spin_endpoint_spare = spare_endpoint;
+            spare_endpoint = {};
+        } else {
+            release_spin_buffers(spare_endpoint);
+        }
+    }
+    if (!allow_cached_device_memory ||
+        status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
+        parent.cached_device_memory_valid = false;
     }
     parent.spin_solve_active = false;
     parent.spin_memory_plan = output.memory_plan;
@@ -3781,6 +3853,7 @@ uint32_t checkpoint_import_impl(
         snapshot.accepted_sequence = data.accepted_sequence; snapshot.iterations = data.iterations;
         snapshot.component_balance = data.component_balance; snapshot.physical_residual = data.physical_residual;
         snapshot.candidate_digest = data.snapshot_digest; snapshot.snapshot_lineage = data.lineage;
+        release_spin_buffers(snapshot.spin_endpoint_spare);
         if (restore_spin) {
             snapshot.spin_accepted = restored_spin;
             snapshot.spin_iterations = spin_data.iterations;
@@ -4018,6 +4091,7 @@ extern "C" uint32_t fullmag_fdm_gpu_charge_snapshot_destroy_v1(
     release_charge_buffers(slot.accepted);
     release_spin_buffers(slot.spin_accepted);
     release_spin_buffers(slot.spin_trial);
+    release_spin_buffers(slot.spin_endpoint_spare);
     slot.active = false;
     slot.tombstone = true;
     slot.parent_slot = UINT64_MAX;
@@ -4389,7 +4463,9 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_test_retry_llg_drain_v1(
         if (snapshot.active &&
             snapshot.generation == slot.llg_binding_snapshot_generation) {
             release_spin_buffers(snapshot.spin_trial);
+            release_spin_buffers(snapshot.spin_endpoint_spare);
             release_spin_sparse_state(slot.spin_sparse_state);
+            slot.cached_device_memory_valid = false;
             ++slot.spin_failed_rollback_count;
             slot.llg_step_transaction_active = false;
             slot.llg_step_attempt_id = 0;
@@ -4880,6 +4956,15 @@ bool context_unbind_gpu_transport_rhs(Context &ctx) {
     }
     const bool telemetry_imported =
         import_transport_receipt_telemetry(ctx, parent);
+    if (parent.llg_binding_snapshot_slot < slots.size()) {
+        Slot &bound_snapshot = slots[parent.llg_binding_snapshot_slot];
+        if (bound_snapshot.active &&
+            bound_snapshot.generation == parent.llg_binding_snapshot_generation) {
+            if (parent.device >= 0) (void)cudaSetDevice(parent.device);
+            release_spin_buffers(bound_snapshot.spin_endpoint_spare);
+        }
+    }
+    parent.cached_device_memory_valid = false;
     parent.llg_binding_owner_id = 0;
     parent.llg_binding_snapshot_slot = UINT64_MAX;
     parent.llg_binding_snapshot_generation = 0;
@@ -4941,7 +5026,9 @@ bool context_retry_gpu_transport_step(Context &ctx) {
         return false;
     }
     release_spin_buffers(snapshot.spin_trial);
+    release_spin_buffers(snapshot.spin_endpoint_spare);
     release_spin_sparse_state(parent.spin_sparse_state);
+    parent.cached_device_memory_valid = false;
     ++parent.spin_failed_rollback_count;
     reset_spin_trial_metadata(parent);
     parent.test_last_retry_sparse_state_empty =
@@ -4996,7 +5083,16 @@ bool context_commit_gpu_transport_step(Context &ctx) {
         parent.llg_step_last_stage_time != ctx.pending_time ||
         !snapshot.active || snapshot.generation != binding.charge_snapshot.generation ||
         snapshot.spin_trial.retained_endpoint == nullptr) return false;
-    release_spin_buffers(snapshot.spin_accepted);
+    const bool reuse_old_endpoint =
+        snapshot.spin_accepted.retained_endpoint != nullptr &&
+        snapshot.spin_accepted.mu_x == nullptr;
+    if (reuse_old_endpoint) {
+        release_spin_buffers(snapshot.spin_endpoint_spare);
+        snapshot.spin_endpoint_spare = snapshot.spin_accepted;
+        snapshot.spin_accepted = {};
+    } else {
+        release_spin_buffers(snapshot.spin_accepted);
+    }
     snapshot.spin_accepted = snapshot.spin_trial;
     snapshot.spin_trial = {};
     ++parent.spin_accepted_commit_count;
@@ -5044,10 +5140,12 @@ bool context_rollback_gpu_transport_step(Context &ctx) {
         !parent.llg_step_transaction_active || parent.llg_torque_in_flight ||
         !snapshot.active) return false;
     release_spin_buffers(snapshot.spin_trial);
+    release_spin_buffers(snapshot.spin_endpoint_spare);
     // Sparse operator/hierarchy/workspace state is mutated while solving trial
     // stages.  It is not accepted scientific state, so a rejected outer step
     // discards it explicitly; retry rebuilds from the accepted snapshot.
     release_spin_sparse_state(parent.spin_sparse_state);
+    parent.cached_device_memory_valid = false;
     ++parent.spin_failed_rollback_count;
     parent.llg_step_transaction_active = false;
     parent.llg_step_attempt_id = 0;
