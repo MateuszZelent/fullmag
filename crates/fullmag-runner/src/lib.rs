@@ -8172,8 +8172,8 @@ mod tests {
                 .expect("lib.rs should contain production code")
                 .matches("require_resolved_runtime_sampling(problem, plan)?;")
                 .count(),
-            8,
-            "all eight public planned runner entry points must fail closed before dispatch"
+            9,
+            "all nine public planned runner entry points must fail closed before dispatch"
         );
         let interactive_source = fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
