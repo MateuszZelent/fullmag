@@ -163,23 +163,35 @@ bool resolve_fem_mechanical_cpu_solver_policy(
     }
 
     if (requested_linear_solver == kFemMechSolverAuto) {
+        if (mpi_world_size > 1) {
+            if (!explicit_ooc_env) {
 #if defined(FULLMAG_FEM_HAS_MUMPS) && FULLMAG_FEM_HAS_MUMPS
-        if (mpi_world_size > 1 && !explicit_ooc_env) {
-            out_policy.resolved_kind = FemMechanicalCpuSolverKind::MpiMumpsDirect;
-            out_policy.use_amg_elasticity_options = false;
-            out_policy.mumps_use_blr = true;
-            out_policy.label = "mumps_blr";
-            return true;
-        }
+                out_policy.resolved_kind = FemMechanicalCpuSolverKind::MpiMumpsDirect;
+                out_policy.use_amg_elasticity_options = false;
+                out_policy.mumps_use_blr = true;
+                out_policy.label = "mumps_blr";
+                return true;
+#else
+                error =
+                    "fem_mpi_mumps_unavailable: multi-rank FEM CPU auto solver requires distributed "
+                    "MUMPS support rather than redundant single-rank solves";
+                return false;
 #endif
-        if (mpi_world_size > 1 && !explicit_ooc_env) {
+            }
+#if defined(FULLMAG_WITH_MKL) && FULLMAG_WITH_MKL
+            out_policy.resolved_kind = FemMechanicalCpuSolverKind::MklPardisoDirect;
+            out_policy.use_amg_elasticity_options = false;
+            out_policy.label = mkl_label();
+            return true;
+#else
             error =
-                "fem_mpi_mumps_unavailable: multi-rank FEM CPU auto solver requires distributed "
-                "MUMPS support rather than redundant single-rank solves";
+                "fem_mpi_hypre_e2e_requires_distributed_parmesh: multi-rank FEM CPU auto solver "
+                "cannot fall back to serial MPI_COMM_SELF HypreBoomerAMG when MKL OOC is unavailable";
             return false;
+#endif
         }
 #if defined(FULLMAG_WITH_MKL) && FULLMAG_WITH_MKL
-        if (mechanical_dof_count <= 150000u) {
+        if (mechanical_dof_count <= 150000u || explicit_ooc_env) {
             out_policy.resolved_kind = FemMechanicalCpuSolverKind::MklPardisoDirect;
             out_policy.use_amg_elasticity_options = false;
             out_policy.label = mkl_label();

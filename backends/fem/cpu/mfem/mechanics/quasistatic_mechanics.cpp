@@ -934,6 +934,7 @@ bool solve_cpu_spd_linear_system(
         for (int i = 0; i < n; ++i) {
             out_x(i) = x_vec[static_cast<size_t>(i)];
         }
+        out_iterations = 1;
         // Conditional 1-step external iterative refinement with iparm[7]=0 (04 §5.1)
         // when the raw backsolve residual exceeds 1e-12 * ||b_elim||_2.
         mfem::Vector r_vec(n);
@@ -949,8 +950,8 @@ bool solve_cpu_spd_linear_system(
             for (int i = 0; i < n; ++i) {
                 out_x(i) += dx_vec[static_cast<size_t>(i)];
             }
+            out_iterations += 1;
         }
-        out_iterations = 1;
         solved = true;
     } else if (policy.resolved_kind == FemMechanicalCpuSolverKind::MpiMumpsDirect) {
 #if defined(MFEM_USE_MPI) && defined(FULLMAG_FEM_HAS_MUMPS) && FULLMAG_FEM_HAS_MUMPS
@@ -1321,6 +1322,7 @@ bool QuasistaticMechanicsSolver::solve_for_load(
                 if (!mkl_solver_->solve_csr(b_elim.GetData(), u_rot_frame.GetData(), error)) {
                     return false;
                 }
+                out_diag.linear_iterations = 1;
                 if (cached_a_elim_) {
                     mfem::Vector r_vec(n_vdofs);
                     cached_a_elim_->Mult(u_rot_frame, r_vec);
@@ -1333,9 +1335,9 @@ bool QuasistaticMechanicsSolver::solve_for_load(
                             return false;
                         }
                         u_rot_frame += du_vec;
+                        out_diag.linear_iterations += 1;
                     }
                 }
-                out_diag.linear_iterations = 1;
                 resolved_solver_label_ = mkl_solver_->resolved_linear_solver_label();
             } else if (policy_.resolved_kind == FemMechanicalCpuSolverKind::MpiMumpsDirect &&
                        mumps_solver_ && mumps_solver_->is_factorized() && cached_a_elim_) {
@@ -1544,6 +1546,7 @@ bool QuasistaticMechanicsSolver::solve_for_load(
                     if (!mkl_solver_->solve_csr(b_elim.GetData(), u_rot_frame.GetData(), error)) {
                         return false;
                     }
+                    out_diag.linear_iterations = 1;
                     // Conditional 1-step external iterative refinement with iparm[7]=0 (04 §5.1)
                     // when the raw backsolve residual exceeds 1e-12 * ||b_elim||_2.
                     {
@@ -1558,9 +1561,9 @@ bool QuasistaticMechanicsSolver::solve_for_load(
                                 return false;
                             }
                             u_rot_frame += du_vec;
+                            out_diag.linear_iterations += 1;
                         }
                     }
-                    out_diag.linear_iterations = 1;
                     resolved_solver_label_ = mkl_solver_->resolved_linear_solver_label();
                     if (k_rot_opt == nullptr) {
                         mkl_factor_valid_ = true;

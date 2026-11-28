@@ -639,6 +639,9 @@ def test_3_e2e_fem_cpu_direct_incore_and_ooc_vs_gpu_cudss() -> None:
     _, pay_rk45, _, _ = run_problem_direct(ir_rk45, until_s=2.0e-12)
     assert pay_rk45 is not None
     assert float(pay_rk45["final_e_el"]) > 0.0
+    rk45_res = float(pay_rk45["final_elastic_residual_norm"])
+    assert rk45_res <= 1e-11, f"Adaptive RK45 Frozen-Factor PCG residual {rk45_res:.3e} > 1e-11"
+    assert int(pay_rk45["mech_max_pcg_iters"]) >= 2, pay_rk45
     assert int(pay_rk45["mech_dt_refactor_count"]) >= 1, pay_rk45
 
     # E2E nanometer HyprePCG (mechanical_solver="iterative") with mech_abs_tol=1e-30:
@@ -678,7 +681,7 @@ def test_3_e2e_fem_cpu_direct_incore_and_ooc_vs_gpu_cudss() -> None:
         f"rel_u(OOC vs cuDSS)={rel_u_ooc_gpu:.2e}, "
         f"Hypre(res={hypre_res:.2e}, vs_MKL={rel_u_hypre_mkl:.2e}, vs_cuDSS={rel_u_hypre_gpu:.2e}), "
         f"MPI(OOC_MODE=0)->mumps_blr OK, P0.1 exact, PGBB OOC OK, "
-        f"RK45(max_pcg={pay_rk45['mech_max_pcg_iters']}, refactors={pay_rk45['mech_dt_refactor_count']})"
+        f"RK45(res={rk45_res:.2e}, max_pcg={pay_rk45['mech_max_pcg_iters']}, refactors={pay_rk45['mech_dt_refactor_count']})"
     )
 
 
