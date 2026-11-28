@@ -130,13 +130,17 @@ public:
         std::string &error);
 
     bool launch(cudaStream_t stream, std::string &error) const;
-    bool ready() const noexcept { return graph_exec_ != nullptr; }
+    bool ready() const noexcept { return active_ && graph_exec_ != nullptr; }
+    /// Hot-loop-safe invalidation: marks graph inactive without calling synchronous
+    /// cudaGraphExecDestroy / cudaFree (destruction deferred to reset() / release()).
+    void deactivate() noexcept { active_ = false; }
     void reset() noexcept;
 
 private:
     cudaGraphExec_t graph_exec_ = nullptr;
     void *d_control_bytes_ = nullptr;
     size_t control_bytes_size_ = 0;
+    bool active_ = false;
 };
 
 class GpuElasticCudssSolver {
@@ -145,6 +149,7 @@ public:
         Factorization = 0,
         WarmSolve = 1,
         ReusedSolve = 2,
+        Releasing = 3,
     };
 
     GpuElasticCudssSolver() = default;

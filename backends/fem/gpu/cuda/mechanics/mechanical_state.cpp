@@ -4308,21 +4308,102 @@ bool probe_frozen_pcg_dt_jumps_and_vram(std::string &out_json, std::string &erro
         return false;
     }
 
-    // Extreme dt jump (100x with tiny budget=2) to guarantee budget exhaustion triggers automatic refactorization!
+    // Extreme dt jump (100x) inside a LIVE TransferAuditScope(HotLoop) to verify:
+    //   (a) budget exhaustion triggers hot-loop device-only refactorization (ZERO cudaFree / ZERO host sync!),
+    //   (b) subsequent post-refactor direct solve at dt_exh (WarmSolve -> ReusedSolve pool reuse),
+    //   (c) subsequent post-refactor 1.1x Frozen-Factor PCG solve (ReusedSolve pool reuse across PCG iters),
+    //   with ZERO hot_loop_compute_h2d_bytes, ZERO hot_loop_compute_d2h_bytes, ZERO hot_loop_compute_host_sync_count!
     GpuElasticCudssConfig tight_cfg = cfg;
-    tight_cfg.max_frozen_pcg_iters = 2u;
+    tight_cfg.max_frozen_pcg_iters = 12u; // budget=24 on 100x jump -> triggers refactor; budget=12 on 1.1x jump -> PCG converges!
     GpuElasticCudssSolver exh_solver;
     if (!exh_solver.initialize(lower, full, ess, {}, {}, {}, 0, tight_cfg, cM0, cD0, cK0, dt_ref, stream, vram_fb, error)) {
         cudaFree(d_rhs); cudaFree(d_x); cudaFree(d_xref); cudaStreamDestroy(stream);
         return false;
     }
-    double cMe, cDe, cKe;
-    coeffs_for_dt(dt_ref * 100.0, cMe, cDe, cKe);
-    GpuElasticCudssSolveResult exh_res{};
-    if (!exh_solver.solve(d_rhs, d_x, false, dt_ref * 100.0, cMe, cDe, cKe, false, true, false, stream, nullptr, exh_res, error)) {
+    const double dt_exh = dt_ref * 100.0;
+    const double dt_post_jump = dt_exh * 1.10;
+    double cMe, cDe, cKe, cMp, cDp, cKp;
+    coeffs_for_dt(dt_exh, cMe, cDe, cKe);
+    coeffs_for_dt(dt_post_jump, cMp, cDp, cKp);
+
+    // Precompute exact direct reference solutions OUTSIDE the hot loop for parity checks!
+    auto compute_direct_ref = [&](double dt_target, double cMt, double cDt, double cKt, std::vector<double> &out_ref) -> bool {
+        GpuElasticCudssConfig rcfg = cfg;
+        rcfg.force_direct_policy = true;
+        GpuElasticCudssSolver rsol;
+        bool rfb = false;
+        GpuElasticCudssSolveResult rres{};
+        if (!rsol.initialize(lower, full, ess, {}, {}, {}, 0, rcfg, cMt, cDt, cKt, dt_target, stream, rfb, error) ||
+            !rsol.solve(d_rhs, d_xref, false, dt_target, cMt, cDt, cKt, false, false, false, stream, nullptr, rres, error) ||
+            !check_cuda(cudaStreamSynchronize(stream), "exh ref sync", error)) {
+            return false;
+        }
+        out_ref.resize(static_cast<size_t>(n));
+        return check_cuda(cudaMemcpy(out_ref.data(), d_xref, static_cast<size_t>(n) * sizeof(double), cudaMemcpyDeviceToHost),
+                          "download exh ref", error);
+    };
+    std::vector<double> href_exh, href_post_jump;
+    if (!compute_direct_ref(dt_exh, cMe, cDe, cKe, href_exh) ||
+        !compute_direct_ref(dt_post_jump, cMp, cDp, cKp, href_post_jump)) {
         cudaFree(d_rhs); cudaFree(d_x); cudaFree(d_xref); cudaStreamDestroy(stream);
         return false;
     }
+
+    double *d_x_ref_solve = nullptr, *d_x_post_direct = nullptr, *d_x_post_pcg = nullptr;
+    if (!gpu_alloc_zero(static_cast<size_t>(n), &d_x_ref_solve, "exh x_ref_solve", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(n), &d_x_post_direct, "exh x_post_direct", error) ||
+        !gpu_alloc_zero(static_cast<size_t>(n), &d_x_post_pcg, "exh x_post_pcg", error)) {
+        cudaFree(d_x_ref_solve); cudaFree(d_x_post_direct); cudaFree(d_x_post_pcg);
+        cudaFree(d_rhs); cudaFree(d_x); cudaFree(d_xref); cudaStreamDestroy(stream);
+        return false;
+    }
+
+    TransferAudit hot_refactor_audit{};
+    hot_refactor_audit.assert_no_hot_loop_compute_sync = true;
+    GpuElasticCudssSolveResult exh_res{}, post_direct_res{}, post_pcg_res{};
+    {
+        TransferAuditScope hot(hot_refactor_audit, TransferAuditScopeKind::HotLoop);
+        // (a) Hot-loop auto-refactorization solve (100x jump exhausts 24-iter PCG budget -> device-only refactorize!)
+        if (!exh_solver.solve(
+                d_rhs, d_x_ref_solve, false, dt_exh, cMe, cDe, cKe,
+                false, true, false, stream, &hot_refactor_audit, exh_res, error) ||
+            // (b) Subsequent post-refactor direct solve at new dt_ref (exercises ReusedSolve pool reuse!)
+            !exh_solver.solve(
+                d_rhs, d_x_post_direct, false, dt_exh, cMe, cDe, cKe,
+                false, false, false, stream, &hot_refactor_audit, post_direct_res, error) ||
+            // (c) Subsequent post-refactor 1.1x Frozen-Factor PCG solve (exercises ReusedSolve across PCG iters!)
+            !exh_solver.solve(
+                d_rhs, d_x_post_pcg, false, dt_post_jump, cMp, cDp, cKp,
+                false, true, false, stream, &hot_refactor_audit, post_pcg_res, error)) {
+            cudaFree(d_x_ref_solve); cudaFree(d_x_post_direct); cudaFree(d_x_post_pcg);
+            cudaFree(d_rhs); cudaFree(d_x); cudaFree(d_xref); cudaStreamDestroy(stream);
+            return false;
+        }
+    }
+    if (!check_cuda(cudaStreamSynchronize(stream), "post hot-loop refactor sync", error)) {
+        cudaFree(d_x_ref_solve); cudaFree(d_x_post_direct); cudaFree(d_x_post_pcg);
+        cudaFree(d_rhs); cudaFree(d_x); cudaFree(d_xref); cudaStreamDestroy(stream);
+        return false;
+    }
+    std::vector<double> hx_ref_solve(static_cast<size_t>(n)), hx_post_direct(static_cast<size_t>(n)), hx_post_pcg(static_cast<size_t>(n));
+    cudaMemcpy(hx_ref_solve.data(), d_x_ref_solve, static_cast<size_t>(n) * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hx_post_direct.data(), d_x_post_direct, static_cast<size_t>(n) * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hx_post_pcg.data(), d_x_post_pcg, static_cast<size_t>(n) * sizeof(double), cudaMemcpyDeviceToHost);
+    cudaFree(d_x_ref_solve); cudaFree(d_x_post_direct); cudaFree(d_x_post_pcg);
+
+    auto rel_l2 = [](const std::vector<double> &a, const std::vector<double> &b) {
+        double d2 = 0.0, r2 = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = a[i] - b[i];
+            d2 += d * d;
+            r2 += b[i] * b[i];
+        }
+        return std::sqrt(d2) / std::max(std::sqrt(r2), 1.0e-30);
+    };
+    const double err_ref_solve = rel_l2(hx_ref_solve, href_exh);
+    const double err_post_direct = rel_l2(hx_post_direct, href_exh);
+    const double post_refactor_err = std::max(err_ref_solve, err_post_direct);
+    const double post_refactor_pcg_err = rel_l2(hx_post_pcg, href_post_jump);
 
     // VRAM preflight checks: (1) forced direct fails closed, (2) auto returns vram_fallback = true!
     GpuElasticCudssConfig tiny_direct_cfg = cfg;
@@ -4359,7 +4440,15 @@ bool probe_frozen_pcg_dt_jumps_and_vram(std::string &out_json, std::string &erro
        << ",\"parity_ratio_050\":" << par_050
        << ",\"parity_ratio_200\":" << par_200
        << ",\"dt_refactor_count_after_budget_exhaustion\":" << exh_solver.dt_refactor_count()
+       << ",\"auto_refactor_count\":" << exh_solver.dt_refactor_count()
        << ",\"rel_res_after_refactor\":" << exh_res.true_rel_residual
+       << ",\"post_refactor_err\":" << post_refactor_err
+       << ",\"post_refactor_pcg_err\":" << post_refactor_pcg_err
+       << ",\"post_refactor_pcg_iters\":" << post_pcg_res.pcg_iters
+       << ",\"hot_loop_compute_h2d_bytes\":" << hot_refactor_audit.counters.hot_loop_compute_h2d_bytes
+       << ",\"hot_loop_compute_d2h_bytes\":" << hot_refactor_audit.counters.hot_loop_compute_d2h_bytes
+       << ",\"hot_loop_compute_host_sync_count\":" << hot_refactor_audit.counters.hot_loop_compute_host_sync_count
+       << ",\"hot_loop_violation\":" << (hot_refactor_audit.hot_loop_violation ? "true" : "false")
        << ",\"forced_direct_vram_fail_closed\":" << (forced_direct_fail_closed ? "true" : "false")
        << ",\"auto_vram_fallback_to_krylov_amg\":" << (auto_vram_fallback ? "true" : "false")
        << "}";

@@ -594,15 +594,25 @@ def test_1_frozen_pcg_appendix_b_and_dt_jumps_and_vram_preflight() -> None:
     assert res_j["iters_ratio_200"] <= 24, res_j
     assert res_j["parity_ratio_050"] <= 1e-10, res_j
     assert res_j["parity_ratio_200"] <= 1e-10, res_j
-    assert res_j["dt_refactor_count_after_budget_exhaustion"] >= 1, res_j
+    assert res_j["dt_refactor_count_after_budget_exhaustion"] == 1, res_j
+    assert res_j["auto_refactor_count"] == 1, res_j
     assert res_j["rel_res_after_refactor"] <= 1e-11, res_j
+    assert res_j["post_refactor_err"] < 1e-11, res_j
+    assert res_j["post_refactor_pcg_err"] < 1e-11, res_j
+    assert 1 <= int(res_j["post_refactor_pcg_iters"]) <= 12, res_j
+    assert res_j["hot_loop_compute_h2d_bytes"] == 0, res_j
+    assert res_j["hot_loop_compute_d2h_bytes"] == 0, res_j
+    assert res_j["hot_loop_compute_host_sync_count"] == 0, res_j
+    assert res_j["hot_loop_violation"] is False, res_j
     assert res_j["forced_direct_vram_fail_closed"] is True, res_j
     assert res_j["auto_vram_fallback_to_krylov_amg"] is True, res_j
     print(
         f"  PASS: Appendix B iter6={res_b['rel_res_at_iter6']:.3e} -> iter7={res_b['rel_res_final']:.3e}; "
         f"jumps(0.8/1.25)=({res_j['iters_ratio_080']},{res_j['iters_ratio_125']}) iters, "
         f"jumps(0.5/2.0)=({res_j['iters_ratio_050']},{res_j['iters_ratio_200']}) iters, "
-        f"auto_refactor={res_j['dt_refactor_count_after_budget_exhaustion']}, VRAM preflight OK"
+        f"hot-loop auto_refactor={res_j['auto_refactor_count']} (post_err={res_j['post_refactor_err']:.2e}, "
+        f"post_pcg_err={res_j['post_refactor_pcg_err']:.2e} in {res_j['post_refactor_pcg_iters']} iters, "
+        f"hot_loop_H2D/D2H/sync=0/0/0), VRAM preflight OK"
     )
 
 

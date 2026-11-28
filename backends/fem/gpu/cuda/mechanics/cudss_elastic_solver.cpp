@@ -286,6 +286,7 @@ int cudss_elastic_mem_free(void *ctx, void *ptr, size_t bytes, cudaStream_t stre
 
 void CudssElasticDeviceGraph::reset() noexcept
 {
+    active_ = false;
     if (graph_exec_ != nullptr) {
         cudaGraphExecDestroy(graph_exec_);
         graph_exec_ = nullptr;
@@ -499,13 +500,14 @@ bool CudssElasticDeviceGraph::capture(
             return false;
         }
     }
+    active_ = true;
     return true;
 }
 
 bool CudssElasticDeviceGraph::launch(cudaStream_t stream, std::string &error) const
 {
-    if (graph_exec_ == nullptr) {
-        error = "CudssElasticDeviceGraph::launch called before capture";
+    if (!active_ || graph_exec_ == nullptr) {
+        error = "CudssElasticDeviceGraph::launch called when graph is inactive or uncaptured";
         return false;
     }
     return check_cuda(cudaGraphLaunch(graph_exec_, stream), "launch cuDSS graph", error);
@@ -556,7 +558,9 @@ void GpuElasticCudssSolver::free_workspace_bytes(void *ptr, size_t /*bytes*/, cu
             return;
         }
     }
-    if (workspace_phase_ == WorkspacePhase::Factorization) {
+    if (workspace_phase_ == WorkspacePhase::Releasing) {
+        cudaFree(ptr);
+    } else if (workspace_phase_ == WorkspacePhase::Factorization) {
         cudaFreeAsync(ptr, stream);
     }
 }
@@ -564,6 +568,10 @@ void GpuElasticCudssSolver::free_workspace_bytes(void *ptr, size_t /*bytes*/, cu
 void GpuElasticCudssSolver::release() noexcept
 {
     device_graph_.reset();
+    workspace_phase_ = WorkspacePhase::Releasing;
+    if (cudss_handle_ != nullptr) {
+        cudssSetStream(cudss_handle_, nullptr);
+    }
     if (cudss_data_ != nullptr && cudss_handle_ != nullptr) {
         cudssDataDestroy(cudss_handle_, cudss_data_);
         cudss_data_ = nullptr;
@@ -1009,17 +1017,19 @@ bool GpuElasticCudssSolver::refactorize(
         error = "GpuElasticCudssSolver::refactorize called before initialize";
         return false;
     }
-    device_graph_.reset();
-    if (!check_cudss(cudssSetStream(cudss_handle_, stream), "set stream", error)) {
-        return false;
-    }
 
     const bool in_hot_loop = (transfer_audit != nullptr && transfer_audit->hot_loop_depth > 0);
     if (in_hot_loop) {
         // Hot-loop device-only numerical refactorization:
+        //   - Deactivate stale CUDA graph without synchronous cudaGraphExecDestroy / cudaFree
+        //     (destruction is deferred to release() or the next non-hot-loop refactorize()).
         //   - ZERO full-vector H2D/D2H, ZERO host-staged graph probe copies, ZERO host sync!
         //   - Subsequent preconditioner solves fall back to direct device-stream cudssExecute(SOLVE)
-        //     reusing workspace_pool_ slots (WarmSolve reuses free blocks cleanly!).
+        //     reusing workspace_pool_ slots (WarmSolve -> ReusedSolve).
+        device_graph_.deactivate();
+        if (!check_cudss(cudssSetStream(cudss_handle_, stream), "set stream", error)) {
+            return false;
+        }
         workspace_phase_ = WorkspacePhase::Factorization;
         if (!check_cudss(cudssExecute(
                 cudss_handle_, CUDSS_PHASE_REFACTORIZATION, cudss_config_, cudss_data_,
@@ -1033,6 +1043,11 @@ bool GpuElasticCudssSolver::refactorize(
         cK_ref_ = cK;
         dt_refactor_count_ += 1u;
         return true;
+    }
+
+    device_graph_.reset();
+    if (!check_cudss(cudssSetStream(cudss_handle_, stream), "set stream", error)) {
+        return false;
     }
 
     // Outside hot loop: full synchronized refactorization + CUDSS_DATA_INFO check + CUDA Graph recompile!
@@ -1399,6 +1414,11 @@ bool GpuElasticCudssSolver::solve(
         if (!check_cuda(cudaPeekAtLastError(), "post-refactor mask RHS", error) ||
             !apply_preconditioner_on_stream(d_b_masked_, d_x, stream, error)) {
             return false;
+        }
+        // After the first post-refactor solve warms/verifies all workspace_pool_ slots,
+        // lock strictly into ReusedSolve so subsequent hot-loop solves perform zero allocations!
+        if (workspace_phase_ == WorkspacePhase::WarmSolve) {
+            workspace_phase_ = WorkspacePhase::ReusedSolve;
         }
         double *d_bnorm2 = d_scalars_ + 0;
         double *d_true_rnorm2 = d_scalars_ + 5;
