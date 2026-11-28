@@ -12,7 +12,8 @@ use crate::types::{
 };
 use fullmag_ir::{
     EigenDampingPolicyIR, EigenTargetIR, EquilibriumMechanicalStateIR, ExecutionPrecision,
-    FemEigenPlanIR, FemFrequencyResponsePlanIR, FemPlanIR, KSamplingIR,
+    FemEigenPlanIR, FemFrequencyResponsePlanIR, FemMechanicalPlanIR, FemPlanIR, KSamplingIR,
+    MagnetostaticBoundaryConditionIR, MechanicalBoundaryConditionIR, MeshIR, ResolvedFemDemagIR,
     SpinWaveBoundaryKindIR,
 };
 use std::path::Path;
@@ -180,12 +181,349 @@ fn magnetization_aos_to_soa(m_aos: &[[f64; 3]]) -> Vec<f64> {
     soa
 }
 
-fn periodic_axis_mask_from_spin_wave_bc(bc: &fullmag_ir::SpinWaveBoundaryConditionIR) -> u32 {
-    if bc.kind() == SpinWaveBoundaryKindIR::Periodic {
-        0x7
-    } else {
-        0
+fn axis_bit_from_translation(t: [f64; 3]) -> Result<u32, RunError> {
+    let ax = t[0].abs();
+    let ay = t[1].abs();
+    let az = t[2].abs();
+    let max_c = ax.max(ay).max(az);
+    if !max_c.is_finite() || max_c <= 0.0 {
+        return Err(RunError {
+            message: "Periodic boundary pair has zero or non-finite translation vector".to_string(),
+        });
     }
+    let tol = 1.0e-6 * max_c;
+    let mut bit = 0u32;
+    let mut non_zero_axes = 0u32;
+    if ax > tol {
+        bit |= 1u32 << 0;
+        non_zero_axes += 1;
+    }
+    if ay > tol {
+        bit |= 1u32 << 1;
+        non_zero_axes += 1;
+    }
+    if az > tol {
+        bit |= 1u32 << 2;
+        non_zero_axes += 1;
+    }
+    if non_zero_axes != 1 {
+        return Err(RunError {
+            message: format!(
+                "Coupled FEM magnon-polaron spectral solver requires axis-aligned periodic lattice \
+                 translations; got oblique translation [{:.6e}, {:.6e}, {:.6e}]",
+                t[0], t[1], t[2]
+            ),
+        });
+    }
+    Ok(bit)
+}
+
+fn resolve_periodic_axis_mask(
+    bc: &fullmag_ir::SpinWaveBoundaryConditionIR,
+    mesh: &MeshIR,
+    magnetostatic_bc: MagnetostaticBoundaryConditionIR,
+) -> Result<u32, RunError> {
+    match bc.kind() {
+        SpinWaveBoundaryKindIR::Free => {
+            if matches!(
+                magnetostatic_bc,
+                MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
+                    | MagnetostaticBoundaryConditionIR::FloquetAirbox
+            ) && !mesh.periodic_boundary_pairs.is_empty()
+            {
+                let mut mask = 0u32;
+                for pair in &mesh.periodic_boundary_pairs {
+                    if let Some(tr) = pair.translation {
+                        mask |= axis_bit_from_translation(tr)?;
+                    }
+                }
+                if mask != 0 {
+                    return Ok(mask);
+                }
+                return Err(RunError {
+                    message: "Coupled FEM magnon-polaron periodic/floquet airbox could not infer \
+                              periodic axis mask from mesh.periodic_boundary_pairs"
+                        .to_string(),
+                });
+            }
+            Ok(0)
+        }
+        SpinWaveBoundaryKindIR::Pinned | SpinWaveBoundaryKindIR::SurfaceAnisotropy => Err(RunError {
+            message: format!(
+                "Coupled FEM magnon-polaron spectral solver does not yet support spin_wave_bc={:?}",
+                bc.kind()
+            ),
+        }),
+        SpinWaveBoundaryKindIR::Periodic | SpinWaveBoundaryKindIR::Floquet => {
+            let selected_ids = bc.boundary_pair_ids();
+            let mut mask = 0u32;
+            let mut matched_any = false;
+            for pair in &mesh.periodic_boundary_pairs {
+                if !selected_ids.is_empty()
+                    && !selected_ids.iter().any(|id| *id == pair.pair_id.as_str())
+                {
+                    continue;
+                }
+                matched_any = true;
+                if let Some(tr) = pair.translation {
+                    mask |= axis_bit_from_translation(tr)?;
+                } else {
+                    // Fall back to explicit periodic_node_pairs coordinate difference for this pair_id
+                    if let Some(np) = mesh
+                        .periodic_node_pairs
+                        .iter()
+                        .find(|p| p.pair_id == pair.pair_id)
+                    {
+                        let a = mesh.nodes.get(np.node_a as usize).ok_or_else(|| RunError {
+                            message: "Out-of-range node_a in periodic_node_pairs".to_string(),
+                        })?;
+                        let b = mesh.nodes.get(np.node_b as usize).ok_or_else(|| RunError {
+                            message: "Out-of-range node_b in periodic_node_pairs".to_string(),
+                        })?;
+                        mask |= axis_bit_from_translation([
+                            b[0] - a[0],
+                            b[1] - a[1],
+                            b[2] - a[2],
+                        ])?;
+                    } else {
+                        return Err(RunError {
+                            message: format!(
+                                "Periodic boundary pair '{}' lacks both translation vector and \
+                                 periodic_node_pairs; refusing ambiguous axis-mask guess",
+                                pair.pair_id
+                            ),
+                        });
+                    }
+                }
+            }
+            if !matched_any || mask == 0 {
+                return Err(RunError {
+                    message: format!(
+                        "Coupled FEM magnon-polaron spectral solver requested spin_wave_bc={:?} \
+                         but no matching periodic_boundary_pairs were found on mesh '{}'; \
+                         refusing hardcoded 0x7 axis mask",
+                        bc.kind(),
+                        mesh.mesh_name
+                    ),
+                });
+            }
+            Ok(mask)
+        }
+    }
+}
+
+fn validate_coupled_spectral_feature_support(
+    context: &str,
+    fe_order: u32,
+    enable_demag: bool,
+    demag_realization: Option<ResolvedFemDemagIR>,
+    interfacial_dmi: Option<f64>,
+    bulk_dmi: Option<f64>,
+    mech: &FemMechanicalPlanIR,
+) -> Result<(), RunError> {
+    if fe_order != 1 {
+        return Err(RunError {
+            message: format!(
+                "Coupled FEM magnon-polaron {context} currently supports first-order (P1) elements \
+                 only; requested fe_order={fe_order}"
+            ),
+        });
+    }
+    if interfacial_dmi.is_some_and(|d| d != 0.0) || bulk_dmi.is_some_and(|d| d != 0.0) {
+        return Err(RunError {
+            message: format!(
+                "Coupled FEM magnon-polaron {context} does not yet assemble interfacial/bulk DMI \
+                 in A_qq(k)"
+            ),
+        });
+    }
+    if enable_demag {
+        if let Some(realization) = demag_realization {
+            match realization {
+                ResolvedFemDemagIR::PoissonDirichlet | ResolvedFemDemagIR::PoissonRobin => {}
+                other => {
+                    return Err(RunError {
+                        message: format!(
+                            "Coupled FEM magnon-polaron {context} requires airbox Poisson \
+                             demagnetization (PoissonDirichlet or PoissonRobin); realization={other:?} \
+                             is not supported by the airbox spectral pencil"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    if !mech.absorbing_boundaries.is_empty() {
+        return Err(RunError {
+            message: format!(
+                "Coupled FEM magnon-polaron {context} does not yet support SpongeAbl / \
+                 absorbing_boundaries in the frequency-domain pencil"
+            ),
+        });
+    }
+    for bc in &mech.boundary_conditions {
+        match bc {
+            MechanicalBoundaryConditionIR::LysmerKuhlemeyer { .. } => {
+                return Err(RunError {
+                    message: format!(
+                        "Coupled FEM magnon-polaron {context} does not yet assemble \
+                         LysmerKuhlemeyer absorbing boundary impedance in D_uu"
+                    ),
+                });
+            }
+            MechanicalBoundaryConditionIR::AdeCfsPml { .. } => {
+                return Err(RunError {
+                    message: format!(
+                        "Coupled FEM magnon-polaron {context} does not yet assemble \
+                         AdeCfsPml absorbing layers in the frequency-domain pencil"
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Dimensionally homogeneous M_track(omega_ref) [J] branch tracking across multi-k E2E eigenmodes.
+/// Returns `branch_ids[ki][mi]` for each mode slot at sample `ki`.
+fn track_e2e_branches_m_track(
+    n_k: usize,
+    n_req: usize,
+    n_parent: usize,
+    ms_ref: f64,
+    rho_ref: f64,
+    gamma0: f64,
+    omega_re_rad_s: &[f64],
+    modes_q_u_re_im: &[f64],
+    stride_doubles: usize,
+) -> Vec<Vec<usize>> {
+    let mut branch_ids = vec![vec![0usize; n_req]; n_k];
+    if n_k == 0 || n_req == 0 {
+        return branch_ids;
+    }
+    for mi in 0..n_req {
+        branch_ids[0][mi] = mi;
+    }
+    if n_k == 1 || stride_doubles < 10 * n_parent {
+        return branch_ids;
+    }
+
+    let mu0 = 4.0e-7 * std::f64::consts::PI;
+    let ms_use = if ms_ref > 0.0 { ms_ref } else { 140.0e3 };
+    let rho_use = if rho_ref > 0.0 { rho_ref } else { 5170.0 };
+    let gamma_use = if gamma0 > 0.0 { gamma0 } else { 2.211e5 };
+
+    // Characteristic angular frequency omega_ref across the spectrum [rad/s]
+    let mut sum_w = 0.0;
+    let mut cnt_w = 0usize;
+    for &w in omega_re_rad_s {
+        if w > 0.0 && w.is_finite() {
+            sum_w += w;
+            cnt_w += 1;
+        }
+    }
+    let omega_ref = if cnt_w > 0 {
+        sum_w / (cnt_w as f64)
+    } else {
+        2.0 * std::f64::consts::PI * 5.0e9
+    };
+
+    // Dimensionally homogeneous sector weights [J/m^3] (02 §6.4):
+    //   w_mag = (mu0 * Ms / gamma0) * omega_ref   [J/m^3 per unit |q|^2]
+    //   w_ph  = rho * omega_ref^2                  [J/m^3 per unit |u|^2]
+    let w_mag = (mu0 * ms_use / gamma_use) * omega_ref;
+    let w_ph = rho_use * omega_ref * omega_ref;
+
+    let m_track_overlap = |flat_a: usize, flat_b: usize| -> f64 {
+        let base_a = flat_a * stride_doubles;
+        let base_b = flat_b * stride_doubles;
+        if base_a + 10 * n_parent > modes_q_u_re_im.len()
+            || base_b + 10 * n_parent > modes_q_u_re_im.len()
+        {
+            return 0.0;
+        }
+        let mut inner_re = 0.0_f64;
+        let mut inner_im = 0.0_f64;
+        let mut norm_a = 0.0_f64;
+        let mut norm_b = 0.0_f64;
+
+        // Magnetic q block: 2 * n_parent complex pairs
+        for j in 0..(2 * n_parent) {
+            let ar = modes_q_u_re_im[base_a + 2 * j];
+            let ai = modes_q_u_re_im[base_a + 2 * j + 1];
+            let br = modes_q_u_re_im[base_b + 2 * j];
+            let bi = modes_q_u_re_im[base_b + 2 * j + 1];
+            inner_re += w_mag * (ar * br + ai * bi);
+            inner_im += w_mag * (ar * bi - ai * br);
+            norm_a += w_mag * (ar * ar + ai * ai);
+            norm_b += w_mag * (br * br + bi * bi);
+        }
+        // Mechanical u block: 3 * n_parent complex pairs
+        let u_off_a = base_a + 4 * n_parent;
+        let u_off_b = base_b + 4 * n_parent;
+        for j in 0..(3 * n_parent) {
+            let ar = modes_q_u_re_im[u_off_a + 2 * j];
+            let ai = modes_q_u_re_im[u_off_a + 2 * j + 1];
+            let br = modes_q_u_re_im[u_off_b + 2 * j];
+            let bi = modes_q_u_re_im[u_off_b + 2 * j + 1];
+            inner_re += w_ph * (ar * br + ai * bi);
+            inner_im += w_ph * (ar * bi - ai * br);
+            norm_a += w_ph * (ar * ar + ai * ai);
+            norm_b += w_ph * (br * br + bi * bi);
+        }
+        let denom = (norm_a * norm_b).sqrt();
+        if denom > 1.0e-30 {
+            ((inner_re * inner_re + inner_im * inner_im).sqrt() / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+
+    for ki in 1..n_k {
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(n_req * n_req);
+        for prev_mi in 0..n_req {
+            let flat_prev = (ki - 1) * n_req + prev_mi;
+            if !(omega_re_rad_s[flat_prev] > 0.0) {
+                continue;
+            }
+            for cur_mi in 0..n_req {
+                let flat_cur = ki * n_req + cur_mi;
+                if !(omega_re_rad_s[flat_cur] > 0.0) {
+                    continue;
+                }
+                let ov = m_track_overlap(flat_prev, flat_cur);
+                pairs.push((ov, prev_mi, cur_mi));
+            }
+        }
+        pairs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut used_prev = vec![false; n_req];
+        let mut used_cur = vec![false; n_req];
+        for (_ov, prev_mi, cur_mi) in pairs {
+            if !used_prev[prev_mi] && !used_cur[cur_mi] {
+                branch_ids[ki][cur_mi] = branch_ids[ki - 1][prev_mi];
+                used_prev[prev_mi] = true;
+                used_cur[cur_mi] = true;
+            }
+        }
+        // Assign any unmatched slots cleanly to remaining unused branch IDs
+        let mut next_unused = 0usize;
+        for cur_mi in 0..n_req {
+            if !used_cur[cur_mi] {
+                while next_unused < n_req && used_prev[next_unused] {
+                    next_unused += 1;
+                }
+                branch_ids[ki][cur_mi] = if next_unused < n_req {
+                    let b = branch_ids[ki - 1][next_unused];
+                    used_prev[next_unused] = true;
+                    b
+                } else {
+                    cur_mi
+                };
+            }
+        }
+    }
+    branch_ids
 }
 
 fn expand_k_sampling(k_sampling: Option<&KSamplingIR>) -> Vec<[f64; 3]> {
@@ -429,9 +767,21 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         });
     }
 
+    validate_coupled_spectral_feature_support(
+        "frequency_response",
+        plan.fe_order,
+        plan.enable_demag,
+        plan.demag_realization,
+        plan.interfacial_dmi,
+        plan.bulk_dmi,
+        mech,
+    )?;
+    let periodic_axis_mask =
+        resolve_periodic_axis_mask(&plan.spin_wave_bc, &plan.mesh, plan.magnetostatic_bc)?;
+
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     {
-        let _ = (mech, u0_nodal, output_dir);
+        let _ = (mech, u0_nodal, output_dir, periodic_axis_mask);
         return Err(RunError {
             message: "Coupled FEM frequency_response requires native FEM build".to_string(),
         });
@@ -439,6 +789,16 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     {
+        let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
+        if k_vecs.len() > 1 {
+            return Err(RunError {
+                message: format!(
+                    "Coupled FEM frequency_response currently supports a single k-vector per sweep \
+                     (got {} k-points in k_sampling)",
+                    k_vecs.len()
+                ),
+            });
+        }
         let use_gpu = matches!(
             plan.requested_device,
             fullmag_ir::ExecutionDevice::Gpu
@@ -447,7 +807,6 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         let backend = crate::native_fem::NativeFemBackend::create(&fem_plan)?;
 
         let m0_soa = magnetization_aos_to_soa(&plan.equilibrium_magnetization);
-        let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
         let phase_c = plan.excitation.phase_rad.cos();
         let phase_s = plan.excitation.phase_rad.sin();
         let h_rf_re = [
@@ -460,7 +819,8 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             plan.excitation.field_au_per_m[1] * phase_s,
             plan.excitation.field_au_per_m[2] * phase_s,
         ];
-        let include_damping = !matches!(plan.damping_policy, EigenDampingPolicyIR::Ignore);
+        let include_damping = !matches!(plan.damping_policy, EigenDampingPolicyIR::Ignore)
+            || matches!(plan.mechanical_damping_policy, Some(EigenDampingPolicyIR::Include));
 
         let req = crate::native_fem::NativeCoupledMagnonPolaronRequest {
             mesh: &plan.mesh,
@@ -480,7 +840,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             include_damping,
             use_gpu,
             use_sylvester_inertia: false,
-            periodic_axis_mask: periodic_axis_mask_from_spin_wave_bc(&plan.spin_wave_bc),
+            periodic_axis_mask,
             h_rf_re_a_m: h_rf_re,
             h_rf_im_a_m: h_rf_im,
         };
@@ -704,9 +1064,27 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         "eigenmodes",
     )?;
 
+    validate_coupled_spectral_feature_support(
+        "eigenmodes",
+        plan.fe_order,
+        plan.enable_demag,
+        plan.demag_realization,
+        plan.interfacial_dmi,
+        plan.bulk_dmi,
+        mech,
+    )?;
+    if !plan.bias_field_samples.is_empty() {
+        return Err(RunError {
+            message: "Coupled FEM magnon-polaron eigenmodes does not yet support bias_field_sweep"
+                .to_string(),
+        });
+    }
+    let periodic_axis_mask =
+        resolve_periodic_axis_mask(&plan.spin_wave_bc, &plan.mesh, plan.magnetostatic_bc)?;
+
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     {
-        let _ = (mech, u0_nodal, use_gpu);
+        let _ = (mech, u0_nodal, use_gpu, periodic_axis_mask);
         return Err(RunError {
             message: "Coupled FEM eigenmodes requires native FEM build".to_string(),
         });
@@ -757,7 +1135,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
             include_damping,
             use_gpu,
             use_sylvester_inertia: use_sylvester,
-            periodic_axis_mask: periodic_axis_mask_from_spin_wave_bc(&plan.spin_wave_bc),
+            periodic_axis_mask,
             h_rf_re_a_m: [0.0; 3],
             h_rf_im_a_m: [0.0; 3],
         };
@@ -769,10 +1147,27 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
             "fem_eigen_cpu_baseline"
         };
 
+        let rho_ref = mech
+            .materials_voigt_lab
+            .first()
+            .map(|m| m.density_kg_m3)
+            .unwrap_or(mech.elastic_material.density);
+        let branch_ids = track_e2e_branches_m_track(
+            k_vecs.len(),
+            n_req as usize,
+            n_parent,
+            plan.material.saturation_magnetisation,
+            rho_ref,
+            plan.gyromagnetic_ratio,
+            &resp.omega_re_rad_s,
+            &resp.modes_q_u_re_im,
+            resp.stride_doubles,
+        );
+
         let mut all_modes = Vec::new();
         let mut samples_json = Vec::with_capacity(k_vecs.len());
         let mut dispersion_csv = String::from(
-            "sample_index,kx_rad_per_m,ky_rad_per_m,kz_rad_per_m,mode_index,frequency_hz,omega_re_rad_s,omega_im_rad_s,mode_hybridization_index,max_block_residual\n",
+            "sample_index,kx_rad_per_m,ky_rad_per_m,kz_rad_per_m,mode_index,branch_id,frequency_hz,omega_re_rad_s,omega_im_rad_s,mode_hybridization_index,max_block_residual\n",
         );
         let mut aux_artifacts = Vec::new();
         let mut mode_metadata_paths = Vec::new();
@@ -789,10 +1184,12 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                 let freq_hz = w_re / two_pi;
                 let chi_ph = resp.hybridization_chi_ph[flat].clamp(0.0, 1.0);
                 let max_res = resp.max_block_residual[flat];
+                let b_id = branch_ids[ki][mi];
 
                 let mode_obj = serde_json::json!({
                     "sample_index": ki,
                     "mode_index": mi,
+                    "branch_id": b_id,
                     "k_rad_per_m": kvec,
                     "frequency_hz": freq_hz,
                     "omega_re_rad_s": w_re,
@@ -804,7 +1201,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                     "coupled_mechanics": true,
                 });
                 dispersion_csv.push_str(&format!(
-                    "{ki},{:.15e},{:.15e},{:.15e},{mi},{:.15e},{:.15e},{:.15e},{:.12e},{:.12e}\n",
+                    "{ki},{:.15e},{:.15e},{:.15e},{mi},{b_id},{:.15e},{:.15e},{:.15e},{:.12e},{:.12e}\n",
                     kvec[0], kvec[1], kvec[2], freq_hz, w_re, w_im, chi_ph, max_res
                 ));
                 let mode_rel_path = format!("eigen/modes/sample_{ki:04}/mode_{mi:04}.json");

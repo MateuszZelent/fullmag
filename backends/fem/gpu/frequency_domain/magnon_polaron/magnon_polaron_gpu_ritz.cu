@@ -417,51 +417,88 @@ bool orthonormalize_block_gpu(
     return true;
 }
 
-/// Deduplicate physical complex modes by frequency proximity + eigenvector collinearity
-/// (preserving genuinely degenerate orthogonal modes such as circular TA+/TA- or degenerate TA doublets!).
+/// Deduplicate physical complex modes by frequency proximity + Modified Gram-Schmidt
+/// subspace projection onto the frequency-matched cluster (exact for arbitrary degeneracy
+/// multiplicity m = 1, 2, 3, ...: rotated linear combinations of an already-spanned 2D TA_x/TA_y
+/// eigenspace have zero orthogonal complement and are rejected, while genuine orthogonal
+/// degenerate partners are preserved!).
 void deduplicate_physical_modes(
     std::vector<UnscaledModeCertification> &modes,
+    double u_ref_m,
     double freq_rel_tol = 1.0e-5,
-    double collinear_tol = 0.98)
+    double indep_sin_tol = 0.20)
 {
+    const double inv_u_ref = (u_ref_m > 0.0 && std::isfinite(u_ref_m)) ? (1.0 / u_ref_m) : 1.0;
+
+    auto pack_scaled_unit = [&](const UnscaledModeCertification &m) -> std::vector<Complex> {
+        std::vector<Complex> v;
+        v.reserve(m.q.size() + m.u.size());
+        double nrm2 = 0.0;
+        for (const auto &c : m.q) {
+            v.push_back(c);
+            nrm2 += std::norm(c);
+        }
+        for (const auto &c : m.u) {
+            const Complex cs = c * inv_u_ref;
+            v.push_back(cs);
+            nrm2 += std::norm(cs);
+        }
+        const double nrm = std::sqrt(nrm2);
+        if (nrm > 0.0) {
+            const double inv = 1.0 / nrm;
+            for (auto &c : v) c *= inv;
+        }
+        return v;
+    };
+
     std::vector<UnscaledModeCertification> unique;
+    std::vector<std::vector<Complex>> unique_vecs;
     unique.reserve(modes.size());
+    unique_vecs.reserve(modes.size());
+
     for (auto &cand : modes) {
-        bool dup = false;
-        for (const auto &kept : unique) {
-            const double w_scale = std::max({std::abs(cand.omega_rad_s), std::abs(kept.omega_rad_s), 1.0});
-            if (std::abs(cand.omega_rad_s - kept.omega_rad_s) / w_scale > freq_rel_tol) {
+        std::vector<Complex> w = pack_scaled_unit(cand);
+        const size_t dim = w.size();
+        // Collect already-kept vectors in the same frequency cluster and orthonormalize via MGS
+        std::vector<std::vector<Complex>> basis;
+        for (size_t k = 0; k < unique.size(); ++k) {
+            const double w_scale = std::max({std::abs(cand.omega_rad_s), std::abs(unique[k].omega_rad_s), 1.0});
+            if (std::abs(cand.omega_rad_s - unique[k].omega_rad_s) / w_scale > freq_rel_tol) {
                 continue;
             }
-            // Check complex collinearity of (q, u) in scaled sense (using u_ref)
-            Complex ip{0.0, 0.0};
-            double n1 = 0.0, n2 = 0.0;
-            for (size_t i = 0; i < cand.q.size() && i < kept.q.size(); ++i) {
-                ip += std::conj(cand.q[i]) * kept.q[i];
-                n1 += std::norm(cand.q[i]);
-                n2 += std::norm(kept.q[i]);
+            if (unique_vecs[k].size() != dim) continue;
+            std::vector<Complex> b = unique_vecs[k];
+            for (const auto &q : basis) {
+                Complex ip{0.0, 0.0};
+                for (size_t i = 0; i < dim; ++i) ip += std::conj(q[i]) * b[i];
+                for (size_t i = 0; i < dim; ++i) b[i] -= ip * q[i];
             }
-            double u1_n = 0.0, u2_n = 0.0;
-            for (size_t i = 0; i < cand.u.size(); ++i) u1_n += std::norm(cand.u[i]);
-            for (size_t i = 0; i < kept.u.size(); ++i) u2_n += std::norm(kept.u[i]);
-            const double u_scale = (u1_n > 0.0 && n1 > 0.0) ? std::sqrt(n1 / u1_n)
-                                  : ((u1_n > 0.0) ? (1.0 / std::sqrt(u1_n)) : 1.0);
-            for (size_t i = 0; i < cand.u.size() && i < kept.u.size(); ++i) {
-                const Complex a = cand.u[i] * u_scale;
-                const Complex b = kept.u[i] * u_scale;
-                ip += std::conj(a) * b;
-                n1 += std::norm(a);
-                n2 += std::norm(b);
-            }
-            const double cos_ang = (n1 > 0.0 && n2 > 0.0) ? (std::abs(ip) / std::sqrt(n1 * n2)) : 1.0;
-            if (cos_ang >= collinear_tol) {
-                dup = true;
-                break;
+            double bn2 = 0.0;
+            for (const auto &c : b) bn2 += std::norm(c);
+            const double bn = std::sqrt(bn2);
+            if (bn > 1.0e-10) {
+                const double inv = 1.0 / bn;
+                for (auto &c : b) c *= inv;
+                basis.push_back(std::move(b));
             }
         }
-        if (!dup) {
-            unique.push_back(std::move(cand));
+        // Project candidate onto span(basis) and measure residual sine ||w_perp|| / ||w||
+        if (!basis.empty()) {
+            for (int pass = 0; pass < 2; ++pass) {
+                for (const auto &q : basis) {
+                    Complex ip{0.0, 0.0};
+                    for (size_t i = 0; i < dim; ++i) ip += std::conj(q[i]) * w[i];
+                    for (size_t i = 0; i < dim; ++i) w[i] -= ip * q[i];
+                }
+            }
+            double rem2 = 0.0;
+            for (const auto &c : w) rem2 += std::norm(c);
+            if (std::sqrt(rem2) < indep_sin_tol) {
+                continue; // Duplicate lying in already-spanned degenerate eigenspace!
+            }
         }
+        unique_vecs.push_back(pack_scaled_unit(cand));
+        unique.push_back(std::move(cand));
     }
     modes = std::move(unique);
 }
@@ -720,6 +757,13 @@ bool solve_magnon_polaron_driven_gpu_cudss(
         const double w0_s = (kTwoPi * frequencies_hz[0]) / pencil.scales.omega_ref_rad_s;
         update_complex_impedance_csr_kernel<<<blocks, threads, 0, stream>>>(
             nnz, d_L.ptr, d_B1.ptr, d_M2.ptr, w0_s, d_Z.ptr);
+        const cudaError_t kerr0 = cudaGetLastError();
+        if (kerr0 != cudaSuccess) {
+            cleanup();
+            error = std::string("solve_magnon_polaron_driven_gpu_cudss: initial CSR kernel launch failed: ") +
+                    cudaGetErrorString(kerr0);
+            return false;
+        }
         if (cudssExecute(handle, CUDSS_PHASE_ANALYSIS, config, data, matA, matX, matB) != CUDSS_STATUS_SUCCESS) {
             cleanup();
             error = "solve_magnon_polaron_driven_gpu_cudss: CUDSS_PHASE_ANALYSIS failed";
@@ -744,6 +788,13 @@ bool solve_magnon_polaron_driven_gpu_cudss(
         // 1. Update CSR entries in-place on GPU (reusing symbolic analysis!)
         update_complex_impedance_csr_kernel<<<blocks, threads, 0, stream>>>(
             nnz, d_L.ptr, d_B1.ptr, d_M2.ptr, w_s, d_Z.ptr);
+        const cudaError_t kerr = cudaGetLastError();
+        if (kerr != cudaSuccess) {
+            cleanup();
+            error = std::string("solve_magnon_polaron_driven_gpu_cudss: CSR update kernel launch failed: ") +
+                    cudaGetErrorString(kerr);
+            return false;
+        }
 
         // 2. FULL CUDSS_PHASE_FACTORIZATION + CUDSS_PHASE_SOLVE (04 §4.1.5)
         if (cudssExecute(handle, CUDSS_PHASE_FACTORIZATION, config, data, matA, matX, matB) != CUDSS_STATUS_SUCCESS ||
@@ -771,8 +822,18 @@ bool solve_magnon_polaron_driven_gpu_cudss(
         }
         if (use_hermitian) {
             int32_t npiv = 0;
-            if (cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &npiv, sizeof(npiv), &written) == CUDSS_STATUS_SUCCESS) {
-                max_npivots = std::max(max_npivots, static_cast<int>(npiv));
+            if (cudssDataGet(handle, data, CUDSS_DATA_NPIVOTS, &npiv, sizeof(npiv), &written) != CUDSS_STATUS_SUCCESS) {
+                cleanup();
+                error = "solve_magnon_polaron_driven_gpu_cudss: failed to query CUDSS_DATA_NPIVOTS";
+                return false;
+            }
+            max_npivots = std::max(max_npivots, static_cast<int>(npiv));
+            if (npiv != 0) {
+                cleanup();
+                error = "solve_magnon_polaron_driven_gpu_cudss: cuDSS reported perturbed pivots NPIVOTS=" +
+                        std::to_string(npiv) + " at f=" + std::to_string(f_hz) +
+                        " (04 §4.1.5 requires NPIVOTS == 0)";
+                return false;
             }
         }
 
@@ -803,15 +864,23 @@ bool solve_magnon_polaron_driven_gpu_cudss(
 // 3. GPU Complex cuDSS Shift-and-Invert Block-Ritz Eigensolver
 // ============================================================================
 
-bool solve_magnon_polaron_gpu_block_ritz(
+namespace {
+
+bool solve_magnon_polaron_gpu_block_ritz_single_shift(
     const CoupledMagnonPolaronPencil &pencil,
-    const MagnonPolaronEigenOptions &opts,
-    MagnonPolaronEigenResult &out_result,
+    double w_target,
+    int req_modes,
+    bool filter_window,
+    double omega_min_rad_s,
+    double omega_max_rad_s,
+    double modal_residual_tol,
+    std::vector<UnscaledModeCertification> &out_modes,
+    int &out_npivots,
     std::string &error)
 {
     error.clear();
-    out_result = MagnonPolaronEigenResult{};
-    out_result.solver_family = "cudss_complex_block_ritz";
+    out_modes.clear();
+    out_npivots = 0;
 
     const int n_aug = pencil.n_aug();
     const int n_full = pencil.n_full();
@@ -821,10 +890,6 @@ bool solve_magnon_polaron_gpu_block_ritz(
     }
 
     const double w_ref = pencil.scales.omega_ref_rad_s;
-    double w_target = opts.target_omega_rad_s;
-    if (opts.use_frequency_window && opts.omega_max_rad_s > opts.omega_min_rad_s) {
-        w_target = 0.5 * (opts.omega_min_rad_s + opts.omega_max_rad_s);
-    }
     if (!std::isfinite(w_target) || w_target <= 0.0) {
         w_target = w_ref;
     }
@@ -833,8 +898,8 @@ bool solve_magnon_polaron_gpu_block_ritz(
     const double shift_jitters[4] = {1.37e-5, -2.11e-5, 5.73e-5, -9.17e-5};
     double mu_shift = (w_target * (1.0 + shift_jitters[0])) / w_ref;
 
-    const int req_modes = std::max(1, opts.requested_mode_count);
-    const int block_size = std::min(std::max(req_modes + 4, 8), std::min(n_full, 24));
+    const int req_use = std::max(1, req_modes);
+    const int block_size = std::min(std::max(req_use + 4, 8), std::min(n_full, 24));
     const int krylov_steps = std::max(3, std::min(8, (std::min(n_full, 128) + block_size - 1) / block_size));
     const int max_subspace = std::min(n_full, block_size * krylov_steps);
 
@@ -959,10 +1024,12 @@ bool solve_magnon_polaron_gpu_block_ritz(
                 cudssDataGet(cudss, cudss_data, CUDSS_DATA_INFO, &info, sizeof(info), &written) == CUDSS_STATUS_SUCCESS &&
                 info == 0;
             observed_npivots = 0;
+            bool npiv_ok = true;
             if (use_hermitian) {
-                cudssDataGet(cudss, cudss_data, CUDSS_DATA_NPIVOTS, &observed_npivots, sizeof(observed_npivots), &written);
+                npiv_ok =
+                    (cudssDataGet(cudss, cudss_data, CUDSS_DATA_NPIVOTS, &observed_npivots, sizeof(observed_npivots), &written) == CUDSS_STATUS_SUCCESS);
             }
-            if (info_ok && (!use_hermitian || observed_npivots == 0)) {
+            if (info_ok && (!use_hermitian || (npiv_ok && observed_npivots == 0))) {
                 factor_ok = true;
                 break;
             }
@@ -1055,6 +1122,11 @@ bool solve_magnon_polaron_gpu_block_ritz(
         form_schur_3block_rhs_kernel<<<blocks_aug, threads, 0, stream>>>(
             pencil.n_q, pencil.n_phi, pencil.n_u, n_full, n_aug, block_size,
             mu_shift, d_R_full.ptr, d_R_hat.ptr);
+        if (cudaGetLastError() != cudaSuccess) {
+            cleanup();
+            error = "solve_magnon_polaron_gpu_block_ritz: initial form_schur_3block_rhs_kernel launch failed";
+            return false;
+        }
         if (cudssExecute(cudss, CUDSS_PHASE_SOLVE, cudss_cfg, cudss_data, matA, matX, matB) != CUDSS_STATUS_SUCCESS) {
             cleanup();
             error = "solve_magnon_polaron_gpu_block_ritz: cuDSS block solve failed";
@@ -1063,6 +1135,11 @@ bool solve_magnon_polaron_gpu_block_ritz(
         recover_schur_4block_sol_kernel<<<blocks_full, threads, 0, stream>>>(
             pencil.n_q, pencil.n_phi, pencil.n_u, n_full, n_aug, block_size,
             mu_shift, d_W3.ptr, d_V.ptr, d_W_full.ptr);
+        if (cudaGetLastError() != cudaSuccess) {
+            cleanup();
+            error = "solve_magnon_polaron_gpu_block_ritz: initial recover_schur_4block_sol_kernel launch failed";
+            return false;
+        }
         if (cudaMemcpyAsync(d_V.ptr, d_W_full.ptr,
                             static_cast<size_t>(n_full) * static_cast<size_t>(block_size) * sizeof(cuDoubleComplex),
                             cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
@@ -1105,6 +1182,11 @@ bool solve_magnon_polaron_gpu_block_ritz(
             form_schur_3block_rhs_kernel<<<blocks_aug, threads, 0, stream>>>(
                 pencil.n_q, pencil.n_phi, pencil.n_u, n_full, n_aug, block_size,
                 mu_shift, d_R_full.ptr, d_R_hat.ptr);
+            if (cudaGetLastError() != cudaSuccess) {
+                cleanup();
+                error = "solve_magnon_polaron_gpu_block_ritz: Krylov form_schur_3block_rhs_kernel launch failed";
+                return false;
+            }
             if (cudssExecute(cudss, CUDSS_PHASE_SOLVE, cudss_cfg, cudss_data, matA, matX, matB) != CUDSS_STATUS_SUCCESS) {
                 cleanup();
                 error = "solve_magnon_polaron_gpu_block_ritz: Krylov cuDSS solve failed";
@@ -1113,6 +1195,11 @@ bool solve_magnon_polaron_gpu_block_ritz(
             recover_schur_4block_sol_kernel<<<blocks_full, threads, 0, stream>>>(
                 pencil.n_q, pencil.n_phi, pencil.n_u, n_full, n_aug, block_size,
                 mu_shift, d_W3.ptr, d_V.ptr, d_W_full.ptr);
+            if (cudaGetLastError() != cudaSuccess) {
+                cleanup();
+                error = "solve_magnon_polaron_gpu_block_ritz: Krylov recover_schur_4block_sol_kernel launch failed";
+                return false;
+            }
             if (cudaMemcpyAsync(d_V.ptr, d_W_full.ptr,
                                 static_cast<size_t>(n_full) * static_cast<size_t>(cur_b) * sizeof(cuDoubleComplex),
                                 cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
@@ -1199,8 +1286,9 @@ bool solve_magnon_polaron_gpu_block_ritz(
             const Complex omega = w_ref * omega_s;
             if (!std::isfinite(omega.real()) || !std::isfinite(omega.imag())) continue;
             if (omega.real() <= 0.0) continue;
-            // Filter huge spurious / negative-damping unphysical eigenvalues
-            if (omega.real() > 100.0 * w_target) continue;
+            // Filter only overflowed numerical-infinity spurious eigenvalues; never discard valid GHz/THz modes
+            // when w_target is small (e.g. EigenTargetIR::Lowest).
+            if (omega.real() > 1.0e6 * std::max(w_ref, w_target)) continue;
             cands.push_back({j, omega, std::abs(omega.real() - w_target)});
         }
         std::sort(cands.begin(), cands.end(), [](const Candidate &a, const Candidate &b) {
@@ -1208,7 +1296,7 @@ bool solve_magnon_polaron_gpu_block_ritz(
         });
 
         // Lift top k_lift Ritz vectors on GPU: X_ritz = Q * C_top
-        const int k_lift = std::min<int>(static_cast<int>(cands.size()), std::max(block_size, req_modes + 4));
+        const int k_lift = std::min<int>(static_cast<int>(cands.size()), std::max(block_size, req_use + 4));
         if (k_lift <= 0) break;
 
         std::vector<cuDoubleComplex> h_C_top(static_cast<size_t>(s) * static_cast<size_t>(k_lift));
@@ -1253,22 +1341,20 @@ bool solve_magnon_polaron_gpu_block_ritz(
             certified.push_back(std::move(mode));
         }
 
-        // Keep converged modes (or best available)
-        std::vector<UnscaledModeCertification> converged;
+        // Accumulate and deduplicate converged modes across thick restarts (never overwrite!)
         for (const auto &m : certified) {
-            if (opts.use_frequency_window && opts.omega_max_rad_s > opts.omega_min_rad_s) {
-                if (m.omega_rad_s.real() < opts.omega_min_rad_s || m.omega_rad_s.real() > opts.omega_max_rad_s) {
+            if (filter_window && omega_max_rad_s > omega_min_rad_s) {
+                if (m.omega_rad_s.real() < omega_min_rad_s || m.omega_rad_s.real() > omega_max_rad_s) {
                     continue;
                 }
             }
-            if (m.max_block_residual <= opts.modal_residual_tol) {
-                converged.push_back(m);
+            if (std::isfinite(m.max_block_residual) && m.max_block_residual <= modal_residual_tol) {
+                best_modes.push_back(m);
             }
         }
-        deduplicate_physical_modes(converged);
-        best_modes = converged;
+        deduplicate_physical_modes(best_modes, pencil.scales.u_ref_m);
 
-        if (static_cast<int>(best_modes.size()) >= req_modes) {
+        if (static_cast<int>(best_modes.size()) >= req_use) {
             break;
         }
 
@@ -1296,8 +1382,181 @@ bool solve_magnon_polaron_gpu_block_ritz(
 
     cleanup();
 
-    // Sort by proximity to target_omega_rad_s if non-window, or ascending frequency if window
-    if (opts.use_frequency_window && opts.omega_max_rad_s > opts.omega_min_rad_s) {
+    out_modes = std::move(best_modes);
+    out_npivots = static_cast<int>(observed_npivots);
+    return true;
+}
+
+} // namespace
+
+bool solve_magnon_polaron_gpu_block_ritz(
+    const CoupledMagnonPolaronPencil &pencil,
+    const MagnonPolaronEigenOptions &opts,
+    MagnonPolaronEigenResult &out_result,
+    std::string &error)
+{
+    error.clear();
+    out_result = MagnonPolaronEigenResult{};
+    out_result.solver_family = "cudss_complex_block_ritz";
+
+    const int n_aug = pencil.n_aug();
+    const int n_full = pencil.n_full();
+    if (n_aug <= 0 || n_full <= 0) {
+        error = "solve_magnon_polaron_gpu_block_ritz: empty pencil";
+        return false;
+    }
+
+    const double resid_tol = (opts.modal_residual_tol > 0.0) ? opts.modal_residual_tol : 1.0e-8;
+    const int req_modes = std::max(1, opts.requested_mode_count);
+
+    // Multi-window GPU lossless Sylvester inertia slicing (04 §5.2.3 + cuDSS CUDSS_DATA_INERTIA)
+    if (opts.use_frequency_window && opts.use_sylvester_inertia) {
+        if (!pencil.lossless) {
+            error = "solve_magnon_polaron_gpu_block_ritz: Sylvester inertia window slicing requires a "
+                    "lossless Hermitian pencil (alpha == 0 and D_uu == 0)";
+            return false;
+        }
+        if (!(opts.omega_max_rad_s > opts.omega_min_rad_s) || !(opts.omega_min_rad_s > 0.0)) {
+            error = "solve_magnon_polaron_gpu_block_ritz: frequency window requires 0 < omega_min < omega_max";
+            return false;
+        }
+
+        int nu_min = 0, npiv_min = 0;
+        int nu_max = 0, npiv_max = 0;
+        if (!compute_lossless_sylvester_inertia_cudss(pencil, opts.omega_min_rad_s, nu_min, npiv_min, error) ||
+            !compute_lossless_sylvester_inertia_cudss(pencil, opts.omega_max_rad_s, nu_max, npiv_max, error)) {
+            return false;
+        }
+        int max_npiv = std::max(npiv_min, npiv_max);
+        if (nu_max < nu_min) {
+            error = "solve_magnon_polaron_gpu_block_ritz: non-monotone GPU Sylvester inertia (" +
+                    std::to_string(nu_min) + " -> " + std::to_string(nu_max) + ")";
+            return false;
+        }
+
+        const int total_modes = nu_max - nu_min;
+        out_result.sylvester_total_modes = total_modes;
+        out_result.min_inertia.valid = true;
+        out_result.min_inertia.nu_neg_herm = nu_min;
+        out_result.min_inertia.evaluated_omega_rad_s = opts.omega_min_rad_s;
+        out_result.max_inertia.valid = true;
+        out_result.max_inertia.nu_neg_herm = nu_max;
+        out_result.max_inertia.evaluated_omega_rad_s = opts.omega_max_rad_s;
+
+        struct SliceWindow {
+            double w_lo;
+            double w_hi;
+            int nu_lo;
+            int nu_hi;
+        };
+        std::vector<SliceWindow> pending;
+        std::vector<SliceWindow> leaves;
+        pending.push_back({opts.omega_min_rad_s, opts.omega_max_rad_s, nu_min, nu_max});
+
+        const int max_per_win = std::max(2, opts.max_modes_per_window);
+        const int max_bisections = std::max(64, 4 * total_modes + 32);
+        int bisections = 0;
+        while (!pending.empty()) {
+            if (bisections++ >= max_bisections) {
+                error = "solve_magnon_polaron_gpu_block_ritz: GPU Sylvester inertia bisection exceeded "
+                        "subdivision limit (" + std::to_string(max_bisections) + ") with pending windows remaining";
+                return false;
+            }
+            const SliceWindow w = pending.back();
+            pending.pop_back();
+            const int count = w.nu_hi - w.nu_lo;
+            if (count <= 0) continue;
+            if (count <= max_per_win || (w.w_hi - w.w_lo) <= 1.0e-5 * w.w_hi) {
+                leaves.push_back(w);
+                continue;
+            }
+            const double w_mid = 0.5 * (w.w_lo + w.w_hi);
+            int nu_mid = 0, npiv_mid = 0;
+            if (!compute_lossless_sylvester_inertia_cudss(pencil, w_mid, nu_mid, npiv_mid, error)) {
+                return false;
+            }
+            max_npiv = std::max(max_npiv, npiv_mid);
+            pending.push_back({w_mid, w.w_hi, nu_mid, w.nu_hi});
+            pending.push_back({w.w_lo, w_mid, w.nu_lo, nu_mid});
+        }
+
+        std::sort(leaves.begin(), leaves.end(), [](const SliceWindow &a, const SliceWindow &b) {
+            return a.w_lo < b.w_lo;
+        });
+        out_result.window_count = static_cast<int>(leaves.size());
+
+        std::vector<UnscaledModeCertification> collected;
+        for (const auto &leaf : leaves) {
+            const int expected = leaf.nu_hi - leaf.nu_lo;
+            std::vector<UnscaledModeCertification> win_modes;
+            const std::array<double, 3> shifts{{
+                0.5 * (leaf.w_lo + leaf.w_hi),
+                leaf.w_lo + 0.25 * (leaf.w_hi - leaf.w_lo),
+                leaf.w_lo + 0.75 * (leaf.w_hi - leaf.w_lo),
+            }};
+            for (int si = 0; si < 3 && static_cast<int>(win_modes.size()) < expected; ++si) {
+                std::vector<UnscaledModeCertification> cand;
+                int npiv_s = 0;
+                if (!solve_magnon_polaron_gpu_block_ritz_single_shift(
+                        pencil, shifts[static_cast<size_t>(si)], expected + 4,
+                        true, leaf.w_lo, leaf.w_hi, resid_tol, cand, npiv_s, error)) {
+                    return false;
+                }
+                max_npiv = std::max(max_npiv, npiv_s);
+                for (auto &m : cand) {
+                    win_modes.push_back(std::move(m));
+                }
+                deduplicate_physical_modes(win_modes, pencil.scales.u_ref_m);
+            }
+            if (static_cast<int>(win_modes.size()) < expected) {
+                error = "solve_magnon_polaron_gpu_block_ritz: GPU Block-Ritz found " +
+                        std::to_string(win_modes.size()) + " modes in leaf window [" +
+                        std::to_string(leaf.w_lo / kTwoPi) + ", " +
+                        std::to_string(leaf.w_hi / kTwoPi) + "] Hz, below Sylvester inertia count " +
+                        std::to_string(expected);
+                return false;
+            }
+            for (auto &m : win_modes) {
+                collected.push_back(std::move(m));
+            }
+        }
+        deduplicate_physical_modes(collected, pencil.scales.u_ref_m);
+        std::sort(collected.begin(), collected.end(),
+                  [](const UnscaledModeCertification &a, const UnscaledModeCertification &b) {
+                      return a.frequency_hz < b.frequency_hz;
+                  });
+        if (static_cast<int>(collected.size()) != total_modes) {
+            error = "solve_magnon_polaron_gpu_block_ritz: collected GPU mode count " +
+                    std::to_string(collected.size()) + " != certified Sylvester total " +
+                    std::to_string(total_modes);
+            return false;
+        }
+        out_result.modes = std::move(collected);
+        out_result.cudss_npivots = max_npiv;
+        out_result.ok = true;
+        return true;
+    }
+
+    // Standard single-target or non-Sylvester frequency-window GPU Block-Ritz solve
+    double w_target = opts.target_omega_rad_s;
+    const bool filter_window = opts.use_frequency_window && opts.omega_max_rad_s > opts.omega_min_rad_s;
+    if (filter_window) {
+        w_target = 0.5 * (opts.omega_min_rad_s + opts.omega_max_rad_s);
+    }
+    if (!std::isfinite(w_target) || w_target <= 0.0) {
+        w_target = pencil.scales.omega_ref_rad_s;
+    }
+
+    std::vector<UnscaledModeCertification> best_modes;
+    int observed_npivots = 0;
+    if (!solve_magnon_polaron_gpu_block_ritz_single_shift(
+            pencil, w_target, req_modes, filter_window,
+            opts.omega_min_rad_s, opts.omega_max_rad_s, resid_tol,
+            best_modes, observed_npivots, error)) {
+        return false;
+    }
+
+    if (filter_window) {
         std::sort(best_modes.begin(), best_modes.end(),
                   [](const UnscaledModeCertification &a, const UnscaledModeCertification &b) {
                       return a.frequency_hz < b.frequency_hz;
@@ -1323,7 +1582,8 @@ bool solve_magnon_polaron_gpu_block_ritz(
     }
 
     out_result.modes = std::move(best_modes);
-    out_result.cudss_npivots = static_cast<int>(observed_npivots);
+    out_result.window_count = 1;
+    out_result.cudss_npivots = observed_npivots;
     out_result.ok = true;
     return true;
 }

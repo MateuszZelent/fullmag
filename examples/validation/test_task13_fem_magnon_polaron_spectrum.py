@@ -528,7 +528,7 @@ def test_2_hbar_sylvester_inertia_mpi_1_and_4_vs_dense() -> None:
         assert float(res["max_freq_rel_diff_vs_dense"]) < 1.0e-7, res
         assert float(res["max_unscaled_block_residual"]) <= 1.0e-8, res
 
-    # Cross-check np=1 == np=4 == GPU cuDSS lossless Hermitian inertia!
+    # Cross-check np=1 == np=4 == GPU cuDSS lossless Hermitian inertia + GPU Sylvester window slicing (I3)!
     assert int(res_np4["sylvester_inertia_mode_count"]) == int(
         res_np1["sylvester_inertia_mode_count"]
     )
@@ -537,13 +537,19 @@ def test_2_hbar_sylvester_inertia_mpi_1_and_4_vs_dense() -> None:
     assert int(res_gpu["cudss_inertia_mode_count"]) == int(
         res_np1["dense_reference_mode_count"]
     ), f"GPU cuDSS inertia {res_gpu['cudss_inertia_mode_count']} != dense {res_np1['dense_reference_mode_count']}"
+    assert int(res_gpu["gpu_windowed_mode_count"]) == int(
+        res_np1["dense_reference_mode_count"]
+    ), f"GPU Sylvester-windowed Block-Ritz found {res_gpu['gpu_windowed_mode_count']} != dense {res_np1['dense_reference_mode_count']}"
+    assert int(res_gpu["gpu_window_count"]) >= 1, res_gpu
+    assert float(res_gpu["gpu_max_freq_rel_diff_vs_dense"]) < 1.0e-7, res_gpu
 
     print(
         f"  PASS: YIG/GGG HBAR modes dense={res_np1['dense_reference_mode_count']}, "
         f"MUMPS(np=1)={res_np1['sylvester_inertia_mode_count']}, "
         f"MUMPS(np=4)={res_np4['sylvester_inertia_mode_count']}, "
         f"SLEPc={res_np4['slepc_windowed_mode_count']} (0 dup, 0 miss), "
-        f"GPU cuDSS={res_gpu['cudss_inertia_mode_count']} (NPIVOTS=0), "
+        f"GPU cuDSS={res_gpu['cudss_inertia_mode_count']}/windowed={res_gpu['gpu_windowed_mode_count']} "
+        f"(wins={res_gpu['gpu_window_count']}, NPIVOTS=0, diff={res_gpu['gpu_max_freq_rel_diff_vs_dense']:.2e}), "
         f"K_rot kernel 6->4 verified, max_diff={res_np4['max_freq_rel_diff_vs_dense']:.2e}"
     )
 
@@ -1013,10 +1019,325 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     rc_fdm, _, _, comb_fdm = run_problem_direct(ir_fdm, expect_ok=False)
     assert rc_fdm != 0 and "fdm_coupled_spectral_pending_task14" in comb_fdm.lower(), comb_fdm
 
+    # 5f. Fix Round 1 Targeted Audit Checks (C1 demag=True E2E, C2 weak-block residual unmasking,
+    #     C3 non-uniform helical curvature & fail-closed guards, I6 multi-k branch_id)!
+    fr1 = run_magnon_polaron_probe("fix_round1_audit_checks", mpi_np=1)
+    assert fr1["ok"] is True, fr1
+    # C2: corrupting a weak mechanical block by 50% MUST report O(1) eps_u (> 0.1) and FAIL <= 1e-8!
+    assert float(fr1["c2_clean_eps_u"]) <= 1.0e-8, fr1
+    assert float(fr1["c2_corrupted_weak_block_eps_u"]) > 0.1, (
+        f"C2 FAILURE: weak-block 50% error masked by denominator floor: {fr1}"
+    )
+    # C3: non-uniform helical equilibrium Goldstone mode must cancel gradient energy via -2*A_ex*|grad m0|^2!
+    assert float(fr1["c3_helical_goldstone_cancellation_ratio"]) < 0.02, (
+        f"C3 FAILURE: missing -2*A_ex*|grad m0|^2 unit-sphere exchange curvature: {fr1}"
+    )
+
+    # C1 E2E include_demag=True (YIG thin slab inside 3x3x3 Tet4 airbox, airbox_robin vs no-demag!)
+    def _make_airbox_tet4_asset(fm_geom_name: str) -> tuple[dict[str, Any], int]:
+        # Thin FM slab [20..40, 20..40, 10..15] nm inside [0..60, 0..60, 0..25] nm airbox
+        xs = [0.0, 20.0e-9, 40.0e-9, 60.0e-9]
+        ys = [0.0, 20.0e-9, 40.0e-9, 60.0e-9]
+        zs = [0.0, 10.0e-9, 15.0e-9, 25.0e-9]
+        nx, ny, nz = 3, 3, 3
+        nodes_ab = []
+        for k in range(nz + 1):
+            for j in range(ny + 1):
+                for i in range(nx + 1):
+                    nodes_ab.append([xs[i], ys[j], zs[k]])
+        def nid(i: int, j: int, k: int) -> int:
+            return k * (ny + 1) * (nx + 1) + j * (nx + 1) + i
+        tets_ab = []
+        markers_ab = []
+        for k in range(nz):
+            for j in range(ny):
+                for i in range(nx):
+                    mk = 1 if (i == 1 and j == 1 and k == 1) else 0
+                    v000 = nid(i, j, k); v100 = nid(i + 1, j, k)
+                    v010 = nid(i, j + 1, k); v110 = nid(i + 1, j + 1, k)
+                    v001 = nid(i, j, k + 1); v101 = nid(i + 1, j, k + 1)
+                    v011 = nid(i, j + 1, k + 1); v111 = nid(i + 1, j + 1, k + 1)
+                    for t in (
+                        [v000, v100, v110, v111],
+                        [v000, v110, v010, v111],
+                        [v000, v010, v011, v111],
+                        [v000, v011, v001, v111],
+                        [v000, v001, v101, v111],
+                        [v000, v101, v100, v111],
+                    ):
+                        tets_ab.append(t)
+                        markers_ab.append(mk)
+        face_map: dict[tuple[int, int, int], list[tuple[list[int], int, int]]] = {}
+        for ti, t in enumerate(tets_ab):
+            mk = markers_ab[ti]
+            for f, opp in (
+                ([t[0], t[1], t[2]], t[3]),
+                ([t[0], t[1], t[3]], t[2]),
+                ([t[1], t[2], t[3]], t[0]),
+                ([t[2], t[0], t[3]], t[1]),
+            ):
+                face_map.setdefault(tuple(sorted(f)), []).append((f, opp, mk))
+        ftypes, fnodes, foffs, froles, fmarks = [], [], [0], [], []
+        for lst in face_map.values():
+            if len(lst) == 1:
+                tri, opp, _ = lst[0]
+                p0, p1, p2, po = (np.array(nodes_ab[idx], dtype=float) for idx in (*tri, opp))
+                if float(np.dot(np.cross(p1 - p0, p2 - p0), po - p0)) > 0.0:
+                    tri = [tri[0], tri[2], tri[1]]
+                ftypes.append("tri3")
+                fnodes.extend(tri)
+                foffs.append(len(fnodes))
+                froles.append("exterior")
+                fmarks.append(99)
+            elif len(lst) == 2 and lst[0][2] != lst[1][2]:
+                tri = lst[0][0]
+                ftypes.append("tri3")
+                fnodes.extend(tri)
+                foffs.append(len(fnodes))
+                froles.append("material_interface")
+                fmarks.append(1)
+        asset = {
+            "fem_mesh_assets": [],
+            "fem_domain_mesh_asset": {
+                "mesh_name": "t13_yig_airbox_tet4",
+                "mesh": {
+                    "mesh_name": "t13_yig_airbox_tet4",
+                    "nodes": nodes_ab,
+                    "cells": {
+                        "types": ["tet4"] * len(tets_ab),
+                        "offsets": [4 * i for i in range(len(tets_ab) + 1)],
+                        "nodes": [idx for t in tets_ab for idx in t],
+                        "global_ordinals": list(range(len(tets_ab))),
+                    },
+                    "element_markers": markers_ab,
+                    "facets": {
+                        "types": ftypes,
+                        "offsets": foffs,
+                        "nodes": fnodes,
+                        "global_ordinals": list(range(len(ftypes))),
+                        "roles": froles,
+                    },
+                    "boundary_markers": fmarks,
+                },
+                "fe_order": 1,
+                "hmax": 20.0e-9,
+                "mesher": "synthetic_task13_airbox",
+                "region_markers": [{"geometry_name": fm_geom_name, "marker": 1}],
+                "air_marker": 0,
+                "outer_boundary_marker": 99,
+            },
+            "fdm_grid_assets": [],
+        }
+        return asset, len(nodes_ab)
+
+    def _build_demag_airbox_eigen_ir(include_demag: bool, device: str, u0_path_ab: Path) -> dict[str, Any]:
+        fm.reset()
+        s = fm.study(f"t13_c1_demag_{int(include_demag)}_{device}")
+        s.engine("fem")
+        s.device(device, precision="double")
+        s.mode("strict")
+        s.objects.mesh.defaults(hmax=20.0e-9, order=1)
+        slab = s.geometry(
+            fm.Box(20.0e-9, 20.0e-9, 5.0e-9).translate((30.0e-9, 30.0e-9, 12.5e-9)),
+            name="slab_fm",
+            object_id="slab-fm-id",
+        )
+        slab.Ms = 140.0e3
+        slab.Aex = 3.7e-12
+        slab.alpha = 0.0
+        slab.m = fm.texture.uniform(0.0, 0.0, 1.0)
+        slab.elasticity = fm.Elasticity(
+            symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0
+        )
+        slab.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=0.348e6, B2=0.696e6, include_rotation=True, anisotropy_reference="stress_free"
+        )
+        slab.mechanical_bc.clamped(faces=("z-",))
+        s.exchange()
+        if include_demag:
+            s.demag(model="airbox", variant="robin")
+        else:
+            s.disable_demag()
+        # Strong perpendicular B_ext = 0.35 T so H_ext - N_zz * Ms > 0 (positive Kittel mode!)
+        s.b_ext(0.0, 0.0, 0.35)
+        s.stages.add_eigenmodes(
+            count=2,
+            equilibrium_source="provided",
+            include_demag=include_demag,
+            include_mechanics=True,
+        )
+        ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        ab_asset, n_ab = _make_airbox_tet4_asset(ir["geometry"]["entries"][0]["name"])
+        u0_path_ab.write_text(json.dumps({"node_count": n_ab, "u0_m": [[0.0, 0.0, 0.0]] * n_ab}))
+        ir["geometry_assets"] = ab_asset
+        ir["study"]["equilibrium_mechanics"] = {
+            "u0_tensor_id": str(u0_path_ab),
+            "elastic_residual_norm": 0.0,
+        }
+        return ir
+
+    ab_u0_path = relax_out_dir / "mechanics" / "airbox_u0.json"
+    ab_u0_path.parent.mkdir(parents=True, exist_ok=True)
+    f0_nodemag_cpu = None
+    f0_demag_cpu = None
+    for dev in ("cpu", "gpu"):
+        ir_nd = _build_demag_airbox_eigen_ir(False, dev, ab_u0_path)
+        ir_dm = _build_demag_airbox_eigen_ir(True, dev, ab_u0_path)
+        _, _, out_nd, _ = run_problem_direct(ir_nd, until_s=1.0e-12)
+        _, _, out_dm, _ = run_problem_direct(ir_dm, until_s=1.0e-12)
+        spec_nd = json.loads(sorted(out_nd.rglob("eigen/spectrum.v2.json"))[-1].read_text())
+        spec_dm = json.loads(sorted(out_dm.rglob("eigen/spectrum.v2.json"))[-1].read_text())
+        f_nd = float(spec_nd["modes"][0]["frequency_hz"])
+        f_dm = float(spec_dm["modes"][0]["frequency_hz"])
+        res_dm = float(spec_dm["modes"][0]["max_block_residual"])
+        assert res_dm <= 1.0e-8, f"C1 {dev} demag residual {res_dm:.3e} > 1e-8"
+        # Static out-of-plane demag reduces H_eff = H_ext - N_zz * Ms, lowering FMR frequency noticeably (> 0.5 GHz)!
+        shift_ghz = (f_nd - f_dm) * 1.0e-9
+        assert shift_ghz > 0.5, (
+            f"C1 FAILURE on FEM {dev.upper()}: static H_demag0 did not shift perpendicular slab FMR "
+            f"(no_demag={f_nd/1e9:.4f} GHz, demag={f_dm/1e9:.4f} GHz, shift={shift_ghz:.4f} GHz)"
+        )
+        if dev == "cpu":
+            f0_nodemag_cpu, f0_demag_cpu = f_nd, f_dm
+        else:
+            assert abs(f_dm - f0_demag_cpu) / f0_demag_cpu < 1.0e-6, (
+                f"C1 CPU vs GPU demag mismatch: CPU={f0_demag_cpu:.6e}, GPU={f_dm:.6e}"
+            )
+
+    # I6 E2E multi-k Eigenmodes with branch_id emission in spectrum.v2.json and dispersion.csv!
+    ir_mk = _build_coupled_eigen_ir(
+        name="t13_i6_multik_branch_id",
+        device="cpu",
+        equilibrium_mechanics=certified_eq,
+    )
+    ir_mk["study"]["k_sampling"] = {
+        "kind": "path",
+        "points": [
+            {"label": "G", "k_vector": [0.0, 0.0, 0.0]},
+            {"label": "Z", "k_vector": [0.0, 0.0, 2.0e6]},
+        ],
+        "samples_per_segment": [2],
+        "closed": False,
+    }
+    _, _, out_mk, _ = run_problem_direct(ir_mk, until_s=1.0e-12)
+    spec_mk = json.loads(sorted(out_mk.rglob("eigen/spectrum.v2.json"))[-1].read_text())
+    csv_mk = sorted(out_mk.rglob("eigen/dispersion.csv"))[-1].read_text()
+    assert "branch_id" in csv_mk.splitlines()[0], f"Missing branch_id CSV column: {csv_mk.splitlines()[0]}"
+    assert len(spec_mk["samples"]) == 3, f"Expected 3 k-samples, got {len(spec_mk['samples'])}"
+    for smp in spec_mk["samples"]:
+        assert len(smp["modes"]) >= 4, smp
+        for m in smp["modes"]:
+            assert "branch_id" in m and isinstance(m["branch_id"], int), m
+
+    # C3 fail-closed checks: P2 (fe_order=2), non-zero DMI, multi-k FrequencyResponse, ambiguous periodic BC
+    ir_p2 = copy.deepcopy(ir_mk)
+    ir_p2["backend_policy"]["discretization_hints"]["fem"]["order"] = 2
+    rc_p2, _, _, comb_p2 = run_problem_direct(ir_p2, expect_ok=False)
+    assert rc_p2 != 0 and ("order" in comb_p2.lower() or "p1" in comb_p2.lower()), (
+        f"C3 FAILURE: P2 fe_order=2 did not fail closed!\n{comb_p2}"
+    )
+
+    ir_dmi = _build_coupled_eigen_ir(name="t13_c3_dmi_fail", device="cpu", equilibrium_mechanics=certified_eq)
+    ir_dmi["energy_terms"].append({"kind": "bulk_dmi", "D": 1.0e-3})
+    rc_dmi, _, _, comb_dmi = run_problem_direct(ir_dmi, expect_ok=False)
+    assert rc_dmi != 0 and "dmi" in comb_dmi.lower(), f"C3 FAILURE: bulk DMI not rejected fail-closed:\n{comb_dmi}"
+
+    ir_pbc_ambig = _build_coupled_eigen_ir(name="t13_c3_pbc_ambig", device="cpu", equilibrium_mechanics=certified_eq)
+    ir_pbc_ambig["study"]["spin_wave_bc"] = "periodic"
+    rc_pbc, _, _, comb_pbc = run_problem_direct(ir_pbc_ambig, expect_ok=False)
+    assert rc_pbc != 0 and "periodic" in comb_pbc.lower(), (
+        f"C3 FAILURE: periodic BC without periodic_boundary_pairs not rejected:\n{comb_pbc}"
+    )
+
+    ir_fr_mk = _build_audit_p02_fr_ir(
+        name="t13_c3_fr_multik_fail",
+        device="cpu",
+        include_mechanics=True,
+        frequencies_hz=[4.0e9],
+        equilibrium_mechanics=certified_eq,
+    )
+    ir_fr_mk["study"]["k_sampling"] = {
+        "kind": "path",
+        "points": [
+            {"label": "G", "k_vector": [0.0, 0.0, 0.0]},
+            {"label": "Z", "k_vector": [0.0, 0.0, 1.0e6]},
+        ],
+        "samples_per_segment": [2],
+        "closed": False,
+    }
+    rc_frmk, _, _, comb_frmk = run_problem_direct(ir_fr_mk, expect_ok=False)
+    assert rc_frmk != 0 and (
+        "single k-vector" in comb_frmk.lower() or "floquet" in comb_frmk.lower()
+    ), (
+        f"C3 FAILURE: multi-k FrequencyResponse not rejected fail-closed:\n{comb_frmk}"
+    )
+
+    # C1 fail-closed check: Fredkin-Koehler FEM-BEM without airbox rejected cleanly!
+    ir_fk = _build_coupled_eigen_ir(name="t13_c1_fk_fail", device="cpu", equilibrium_mechanics=certified_eq)
+    ir_fk["energy_terms"].append({"kind": "demag", "realization": "fredkin_koehler"})
+    ir_fk["study"]["operator"]["include_demag"] = True
+    rc_fk, _, _, comb_fk = run_problem_direct(ir_fk, expect_ok=False)
+    assert rc_fk != 0 and ("airbox" in comb_fk.lower() or "fredkin" in comb_fk.lower() or "demag" in comb_fk.lower()), (
+        f"C1 FAILURE: Fredkin-Koehler without airbox not rejected fail-closed:\n{comb_fk}"
+    )
+
+    # C3: IdtSurfaceTraction (drive_kind=1) drives non-zero mechanical response E2E, while
+    # PicosecondLaserStrain fails closed cleanly!
+    ir_idt = _build_audit_p02_fr_ir(
+        name="t13_c3_idt_drive",
+        device="cpu",
+        include_mechanics=True,
+        frequencies_hz=[4.0e9],
+        equilibrium_mechanics=certified_eq,
+    )
+    ir_idt["acoustic_drives"] = [
+        {
+            "kind": "idt_surface_traction",
+            "drive_id": "idt_top",
+            "object_id": "film-id",
+            "surface": "z+",
+            "center_m": [0.0, 0.0, 10.0e-9],
+            "direction": [1.0, 0.0, 0.0],
+            "pitch_m": 40.0e-9,
+            "finger_pairs": 4,
+            "metallization_ratio": 0.5,
+            "aperture_m": 40.0e-9,
+            "traction_amplitude_pa": [0.1e6, 0.0, 0.0],
+            "frequency_hz": 4.0e9,
+            "phase_rad": 0.0,
+        }
+    ]
+    _, _, out_idt, _ = run_problem_direct(ir_idt, until_s=1.0e-12)
+    sweep_idt = json.loads((out_idt / "response" / "magnetic_response_sweep.v1.json").read_text())
+    assert float(sweep_idt["points"][0]["displacement_amplitude_m"]) > 1.0e-18, sweep_idt["points"][0]
+    assert float(sweep_idt["points"][0]["max_block_residual"]) <= 1.0e-8, sweep_idt["points"][0]
+
+    ir_laser = copy.deepcopy(ir_idt)
+    ir_laser["acoustic_drives"] = [
+        {
+            "kind": "picosecond_laser_strain",
+            "drive_id": "laser_top",
+            "object_id": "film-id",
+            "surface": "z+",
+            "sigma_peak_pa": 1.0e6,
+            "absorption_depth_m": 10.0e-9,
+            "t0_s": 0.0,
+            "tau_rise_s": 1.0e-12,
+            "tau_cool_s": 50.0e-12,
+        }
+    ]
+    rc_las, _, _, comb_las = run_problem_direct(ir_laser, expect_ok=False)
+    assert rc_las != 0 and "laser" in comb_las.lower(), (
+        f"C3 FAILURE: PicosecondLaserStrain not rejected fail-closed:\n{comb_las}"
+    )
+
     print(
         f"  PASS: Audit #1 P0.2 driven_response genuinely shifted on FEM CPU & FEM GPU "
         f"(CPU<->GPU parity OK), coupled Eigenmodes E2E CPU<->GPU OK, "
-        f"invalid EquilibriumMechanicalStateIR & fdm_coupled_spectral_pending_task14 fail closed"
+        f"C1 airbox demag shift={(f0_nodemag_cpu - f0_demag_cpu)/1e9:.3f} GHz (CPU=GPU), "
+        f"C2 weak-block corrupt eps_u={fr1['c2_corrupted_weak_block_eps_u']:.3f}, "
+        f"C3 helical Goldstone ratio={fr1['c3_helical_goldstone_cancellation_ratio']:.4f}, "
+        f"I6 multi-k branch_id OK, all unsupported features & FDM Task-14 fail closed"
     )
 
 

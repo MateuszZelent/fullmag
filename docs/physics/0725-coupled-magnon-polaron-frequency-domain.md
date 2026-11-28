@@ -29,8 +29,8 @@ hybridized branches via the unscaled phonon participation index $\chi_{\text{ph}
 
 | Solver | Device | Status | Scope and evidence summary |
 |---|---|---|---|
-| FEM | CPU | `implemented` | Executable congruently-scaled 3D `floquet_airbox` and 2.5D canonical-$\hat{\mathbf{z}}$ waveguide coupled magnon–polaron pencil (`magnon_polaron_pencil.cpp`), multi-window `SLEPc EPS_GNHEP` with exact Schur $\delta\mathbf{v}$ elimination, lossless parallel `MUMPS` Sylvester inertia (`ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0`, static Hessian kernel check across `np=1` & `np=4`), and `oneMKL PARDISO mtype=13` driven response implemented in `backends/fem/cpu/frequency_domain/magnon_polaron/*` and `crates/fullmag-runner/src/fem/magnon_polaron.rs`. |
-| FEM | GPU | `implemented` | Executable congruently-scaled complex `cuDSS` (`CUDSS_C_64F`, full `CUDSS_PHASE_FACTORIZATION`, `NPIVOTS == 0`) Shift-and-Invert Block-Ritz eigensolver, lossless Hermitian `cuDSS` Sylvester inertia, and frequency-sweep driven response implemented in `backends/fem/gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu` and `crates/fullmag-runner/src/fem/magnon_polaron.rs`. |
+| FEM | CPU | `implemented` | Executable congruently-scaled 3D P1 coupled magnon–polaron `Eigenmodes` & `FrequencyResponse` E2E (airbox Poisson static+dynamic demag, harmonic & IDT drives, multi-$k$ $\mathcal{M}_{\text{track}}$ `branch_id`, multi-window `SLEPc EPS_GNHEP` with Schur $\delta\mathbf{v}$, lossless parallel `MUMPS` Sylvester inertia across `np=1,4`, `oneMKL PARDISO mtype=13`) plus kernel-level 2.5D canonical-$\hat{\mathbf{z}}$ waveguide template (`assemble_waveguide_2p5d_template`). Unsupported options (`fe_order=2`, DMI, Fredkin–Koehler FEM-BEM, oblique roller/LK/PML/SpongeAbl, `PicosecondLaserStrain`, 2.5D E2E dispatch, multi-$k$ `FrequencyResponse`) fail closed. |
+| FEM | GPU | `implemented` | Executable congruently-scaled 3D P1 complex `cuDSS` (`CUDSS_C_64F`, full `CUDSS_PHASE_FACTORIZATION`, `NPIVOTS == 0`) Shift-and-Invert Block-Ritz eigensolver (including lossless Hermitian `cuDSS` Sylvester inertia window slicing) and frequency-sweep driven response E2E (`magnon_polaron_gpu_ritz.cu` & `crates/fullmag-runner/src/fem/magnon_polaron.rs`); identical fail-closed scope as FEM CPU. |
 | FDM | CPU | `planned` | Congruently scaled 1D-in-$z$ Virieux Floquet–Bloch $(k_x, k_y, \omega)$ operator (`MKL zgeev`) planned in PR-6 part 2 (Task 14). |
 | FDM | GPU | `planned` | Congruently scaled 1D-in-$z$ Virieux Floquet–Bloch operator (`cuSOLVER`) planned in PR-6 part 2 (Task 14); GPU runtime parity not yet qualified. |
 
@@ -290,9 +290,12 @@ acoustic directional power ratios $b_{\text{ac},2}/a_{\text{ac},1}$ ($Z_{\text{a
   unconverged `equilibrium_source`, non-positive frequency windows, inconsistent Floquet phase
   metadata, and original-descriptor residuals exceeding $\max(\epsilon_q, \epsilon_\phi, \epsilon_u) > 10^{-8}$.
 - **Unsupported combinations:** Requesting Sylvester inertia slicing with nonzero damping
-  ($\alpha > 0$ or $D_{uu} \neq 0$), requesting nonzero-$k$ `floquet_airbox` dynamic demag before
-  qualification, or invoking coupled frequency-domain execution prior to PR-6 fails closed with
-  explicit capability diagnostics.
+  ($\alpha > 0$ or $D_{uu} \neq 0$), requesting `fe_order = 2` (P2), interfacial/bulk DMI,
+  hybrid Fredkin–Koehler FEM-BEM demagnetization, oblique `RollerSymmetry` / `LysmerKuhlemeyer` /
+  `AdeCfsPml` / `SpongeAbl`, time-domain `PicosecondLaserStrain`, 2.5D waveguide C ABI E2E
+  dispatch on 3D `MeshIR`, multi-$k$ `FrequencyResponse`, `bias_field_sweep`, or invoking FDM
+  coupled frequency-domain execution prior to PR-6 part 2 (Task 14) fails closed with explicit
+  capability diagnostics.
 
 ---
 

@@ -12838,35 +12838,56 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 BackendPlanIR::Fem(fem) if fem.mechanics.is_some()
             )
         {
+            let sampling = stage.ir.study.sampling();
+            let u_output_scheduled = sampling.outputs.iter().any(|out| {
+                matches!(
+                    out,
+                    fullmag_ir::OutputIR::Field { name, .. }
+                        | fullmag_ir::OutputIR::FieldAuto { name, .. }
+                        | fullmag_ir::OutputIR::FieldResolvedAuto { name, .. }
+                        if name == "u"
+                )
+            }) || sampling.stage_autosave.as_ref().is_some_and(|sa| {
+                sa.fields.iter().any(|f| f.quantity == "u")
+            });
             let u_dir = current_stage_artifact_dir.join("fields").join("u");
             let mut latest_u: Option<PathBuf> = None;
-            for _attempt in 0..400 {
-                if let Ok(entries) = fs::read_dir(&u_dir) {
-                    let mut paths: Vec<PathBuf> = entries
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.is_file()
-                                && p.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .is_some_and(|n| n.starts_with("step_") && n.ends_with(".json"))
-                        })
-                        .collect();
-                    paths.sort();
-                    if let Some(last) = paths.pop() {
-                        latest_u = Some(last);
-                        break;
+            if u_output_scheduled || u_dir.is_dir() {
+                let max_attempts = if u_output_scheduled { 200 } else { 1 };
+                for _attempt in 0..max_attempts {
+                    if let Ok(entries) = fs::read_dir(&u_dir) {
+                        let mut paths: Vec<PathBuf> = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.is_file()
+                                    && p.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|n| {
+                                            n.starts_with("step_") && n.ends_with(".json")
+                                        })
+                            })
+                            .collect();
+                        paths.sort();
+                        if let Some(last) = paths.pop() {
+                            latest_u = Some(last);
+                            break;
+                        }
+                    }
+                    if max_attempts > 1 {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             if let Some(u_path) = latest_u {
+                // I5: Never spoof 0.0 when elastic_residual_norm is missing, NaN, or negative!
+                // Missing/invalid residual propagates as NaN so downstream certification fails closed.
                 let res_norm = stage_result
                     .steps
                     .last()
                     .map(|s| s.elastic_residual_norm)
                     .filter(|v| v.is_finite() && *v >= 0.0)
-                    .unwrap_or(0.0);
+                    .unwrap_or(f64::NAN);
                 continuation_equilibrium_mechanics =
                     Some(fullmag_ir::EquilibriumMechanicalStateIR {
                         u0_tensor_id: u_path.to_string_lossy().into_owned(),

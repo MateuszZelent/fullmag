@@ -91,10 +91,13 @@ bool compute_lossless_sylvester_inertia_mumps(
     std::string &error);
 
 /// Verify exact kernel dimension d_null of the full static Hessian H_stat
-/// (including K_uu^rot) using real-split MUMPS null-pivot detection (ICNTL(24)=1)
-/// or small-model symmetric SVD/eigendecomposition.
+/// (including K_uu^rot) using parallel MUMPS null-pivot detection (ICNTL(24)=1)
+/// or small-model symmetric eigendecomposition.
 bool compute_static_hessian_kernel_dim(
     const CoupledMagnonPolaronPencil &pencil,
+#if defined(MFEM_USE_MPI)
+    MPI_Comm comm,
+#endif
     int &out_null_dim_herm,
     std::string &error);
 

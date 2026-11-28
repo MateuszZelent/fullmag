@@ -5644,7 +5644,18 @@ impl NativeFemBackend {
             }
         }
 
-        // Pack frequency-domain acoustic drives (full complex phasor supported for HarmonicSurfaceTraction!).
+        if !mech.absorbing_boundaries.is_empty() {
+            return Err(RunError {
+                message: "Coupled FEM magnon-polaron spectral solver does not yet support SpongeAbl / \
+                          absorbing_boundaries layers in the frequency-domain pencil"
+                    .to_string(),
+            });
+        }
+
+        // Pack frequency-domain acoustic drives:
+        //   - HarmonicSurfaceTraction (drive_kind = 3): complex phasor Re/Im
+        //   - IdtSurfaceTraction      (drive_kind = 1): spatial k_idt, phase_rad, aperture_m, center_m, finger_pairs, pitch_m
+        //   - PicosecondLaserStrain: time-domain pulsed drive -> fail closed in frequency-domain spectral solver!
         let mut drive_descs: Vec<ffi::fullmag_fem_acoustic_drive_desc_v1> = Vec::new();
         for resolved_drive in &mech.acoustic_drives {
             match &resolved_drive.drive {
@@ -5673,29 +5684,65 @@ impl NativeFemBackend {
                 fullmag_ir::AcousticDriveIR::IdtSurfaceTraction {
                     object_id,
                     surface,
+                    center_m,
+                    direction,
+                    pitch_m,
+                    finger_pairs,
+                    aperture_m,
                     traction_amplitude_pa,
                     phase_rad,
                     ..
                 } => {
-                    let c = phase_rad.cos();
-                    let s = phase_rad.sin();
+                    let d_norm = (direction[0] * direction[0]
+                        + direction[1] * direction[1]
+                        + direction[2] * direction[2])
+                    .sqrt();
+                    if !(*pitch_m > 0.0) || !(d_norm > 0.0) {
+                        return Err(RunError {
+                            message: "IdtSurfaceTraction requires finite positive pitch_m and non-zero direction"
+                                .to_string(),
+                        });
+                    }
+                    let k_mag = 2.0 * std::f64::consts::PI / *pitch_m;
+                    let k_idt = [
+                        k_mag * direction[0] / d_norm,
+                        k_mag * direction[1] / d_norm,
+                        k_mag * direction[2] / d_norm,
+                    ];
                     drive_descs.push(ffi::fullmag_fem_acoustic_drive_desc_v1 {
-                        drive_kind: 3,
+                        drive_kind: 1,
                         target_marker: encode_surface_marker(surface, Some(object_id.as_str()))?,
                         geometry_params: [
-                            traction_amplitude_pa[0] * c,
-                            traction_amplitude_pa[1] * c,
-                            traction_amplitude_pa[2] * c,
-                            traction_amplitude_pa[0] * s,
-                            traction_amplitude_pa[1] * s,
-                            traction_amplitude_pa[2] * s,
+                            traction_amplitude_pa[0],
+                            traction_amplitude_pa[1],
+                            traction_amplitude_pa[2],
+                            k_idt[0],
+                            k_idt[1],
+                            k_idt[2],
+                            *phase_rad,
+                            *aperture_m,
+                        ],
+                        waveform_params: [
+                            center_m[0],
+                            center_m[1],
+                            center_m[2],
+                            *finger_pairs as f64,
+                            *pitch_m,
+                            0.0,
                             0.0,
                             0.0,
                         ],
-                        waveform_params: [0.0; 8],
                     });
                 }
-                fullmag_ir::AcousticDriveIR::PicosecondLaserStrain { .. } => {}
+                fullmag_ir::AcousticDriveIR::PicosecondLaserStrain { drive_id, .. } => {
+                    return Err(RunError {
+                        message: format!(
+                            "Coupled FEM frequency-domain spectral solver does not support time-domain \
+                             PicosecondLaserStrain acoustic drive '{drive_id}'; use HarmonicSurfaceTraction \
+                             or IdtSurfaceTraction"
+                        ),
+                    });
+                }
             }
         }
 
