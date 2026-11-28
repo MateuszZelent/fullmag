@@ -245,6 +245,7 @@ bool context_step_explicit_rk_mfem(
         mfem::Vector prev_v_curr;
         double prev_e_el = 0.0;
         double prev_e_kin = 0.0;
+        double prev_e_mel = 0.0;
         double prev_res = 0.0;
 
         void init(FemCpuMechanicsRuntime *runtime_ptr, bool is_active) {
@@ -256,6 +257,7 @@ bool context_step_explicit_rk_mfem(
                 prev_v_curr = rt->v_curr;
                 prev_e_el = rt->e_el_j;
                 prev_e_kin = rt->e_kin_el_j;
+                prev_e_mel = rt->e_mel_j;
                 prev_res = rt->elastic_residual_norm;
             }
         }
@@ -267,6 +269,7 @@ bool context_step_explicit_rk_mfem(
                 rt->v_curr = prev_v_curr;
                 rt->e_el_j = prev_e_el;
                 rt->e_kin_el_j = prev_e_kin;
+                rt->e_mel_j = prev_e_mel;
                 rt->elastic_residual_norm = prev_res;
             }
         }
@@ -313,6 +316,9 @@ bool context_step_explicit_rk_mfem(
             return false;
         }
         const uint32_t demag_solves_before_attempt = ctx.poisson_demag.solves_current_step;
+        const double pre_attempt_prev_error_norm = ctx.adaptive_dt.prev_error_norm;
+        const bool pre_attempt_has_prev_error_norm = ctx.adaptive_dt.has_prev_error_norm;
+        const size_t attempt_trace_pre_size = ctx.stepper.attempt_trace.records.size();
         const uint32_t rhs_before_attempt = total_rhs;
         if (adaptive && !attempt_cache->capture(error)) {
             return false;
@@ -492,7 +498,7 @@ bool context_step_explicit_rk_mfem(
                         ? RkAttemptDecision::Retry
                         : RkAttemptDecision::Failed,
                 static_cast<uint32_t>(result.reason) + 1u,
-                result.dt_next,
+                std::min(result.dt_next, mech_explicit_dt_cap),
                 ctx.poisson_demag.solves_current_step - demag_solves_before_attempt,
                 static_cast<uint32_t>(std::max(0, ctx.poisson_demag.last_iterations)),
                 ctx.poisson_demag.last_residual,
@@ -682,6 +688,42 @@ bool context_step_explicit_rk_mfem(
                 }
 
                 // Re-evaluate adaptive error norm and candidate guard metrics AFTER Defect Correction!
+                // Replace the premature predictor attempt_trace record in-place so attempt_trace
+                // never retains phantom/duplicate Accepted entries when DC retries or updates metrics.
+                const auto update_dc_attempt_record = [&](
+                    double final_eta,
+                    const AdaptiveAttemptGuardMetrics &final_guard,
+                    RkAttemptDecision final_decision,
+                    uint32_t final_reason,
+                    double final_dt_next,
+                    const AdaptiveErrorNormMetrics *final_norm_metrics) {
+                    if (attempt_trace_pre_size >= ctx.stepper.attempt_trace.records.size()) {
+                        return;
+                    }
+                    ctx.stepper.attempt_trace.records.resize(attempt_trace_pre_size + 1u);
+                    auto &rec = ctx.stepper.attempt_trace.records[attempt_trace_pre_size];
+                    rec.eta = final_eta;
+                    rec.max_norm_defect = final_guard.max_norm_defect;
+                    rec.max_spin_rotation = final_guard.max_spin_rotation;
+                    rec.decision = final_decision;
+                    rec.reason = final_reason;
+                    rec.dt_next_seconds = final_dt_next;
+                    rec.demag_solve_count =
+                        ctx.poisson_demag.solves_current_step - demag_solves_before_attempt;
+                    rec.demag_linear_iterations =
+                        static_cast<uint32_t>(std::max(0, ctx.poisson_demag.last_iterations));
+                    rec.demag_linear_residual = ctx.poisson_demag.last_residual;
+                    rec.rhs_evaluations = total_rhs - rhs_before_attempt;
+                    if (final_norm_metrics != nullptr) {
+                        rec.error_norm_type = 2u; // mass_weighted_rms
+                        rec.active_node_count = final_norm_metrics->active_node_count;
+                        rec.active_measure = final_norm_metrics->active_measure;
+                        rec.normalization_denominator =
+                            final_norm_metrics->normalization_denominator;
+                        rec.max_scaled_error = final_norm_metrics->max_scaled_error;
+                        rec.weighted_rms_error = final_norm_metrics->weighted_rms_error;
+                    }
+                };
                 if (adaptive) {
                     for (size_t i = 0; i < dof_len; ++i) {
                         double err_accum = 0.0;
@@ -718,18 +760,50 @@ bool context_step_explicit_rk_mfem(
                             dc_acceptance,
                             dc_guard,
                             error)) {
+                        ctx.adaptive_dt.prev_error_norm = pre_attempt_prev_error_norm;
+                        ctx.adaptive_dt.has_prev_error_norm = pre_attempt_has_prev_error_norm;
+                        update_dc_attempt_record(
+                            dc_acceptance,
+                            dc_guard,
+                            RkAttemptDecision::Failed,
+                            0u,
+                            dt,
+                            &dc_norm_metrics);
                         ws.fsal_valid = false;
                         error = "adaptive RK defect-correction guard failed: " + error;
                         return false;
                     }
+                    // Restore pre-attempt PI controller history BEFORE evaluating post-DC adaptive_pi_step
+                    // so PI sees the real previous accepted step's error (never the predictor error).
+                    ctx.adaptive_dt.prev_error_norm = pre_attempt_prev_error_norm;
+                    ctx.adaptive_dt.has_prev_error_norm = pre_attempt_has_prev_error_norm;
                     auto dc_result = adaptive_pi_step(ctx, dt, dc_acceptance, tab.order_est);
+                    const double dc_dt_next = std::min(dc_result.dt_next, mech_explicit_dt_cap);
                     if (dc_result.kind == adaptive::AdaptiveDecisionKind::failed) {
+                        ctx.adaptive_dt.prev_error_norm = pre_attempt_prev_error_norm;
+                        ctx.adaptive_dt.has_prev_error_norm = pre_attempt_has_prev_error_norm;
+                        update_dc_attempt_record(
+                            dc_acceptance,
+                            dc_guard,
+                            RkAttemptDecision::Failed,
+                            static_cast<uint32_t>(dc_result.reason) + 1u,
+                            dc_dt_next,
+                            &dc_norm_metrics);
                         ws.fsal_valid = false;
                         error = std::string("adaptive RK defect-correction decision failed: ") +
                             adaptive::adaptive_decision_reason_id(dc_result.reason);
                         return false;
                     }
                     if (dc_result.kind == adaptive::AdaptiveDecisionKind::retry) {
+                        ctx.adaptive_dt.prev_error_norm = pre_attempt_prev_error_norm;
+                        ctx.adaptive_dt.has_prev_error_norm = pre_attempt_has_prev_error_norm;
+                        update_dc_attempt_record(
+                            dc_acceptance,
+                            dc_guard,
+                            RkAttemptDecision::Retry,
+                            static_cast<uint32_t>(dc_result.reason) + 1u,
+                            dc_dt_next,
+                            &dc_norm_metrics);
                         attempt_cache->restore_preserving_attempt_counters();
                         if (!rollback_transport_stage_attempt(ctx, error) ||
                             !rollback_oersted_stage_attempt(ctx, error)) {
@@ -737,7 +811,7 @@ bool context_step_explicit_rk_mfem(
                             return false;
                         }
                         attempt_identity += 1u;
-                        dt = std::min(dc_result.dt_next, mech_explicit_dt_cap);
+                        dt = dc_dt_next;
                         ctx.base_plan.dt_seconds = dt;
                         ctx.adaptive_dt.current_dt = dt;
                         ws.fsal_valid = false;
@@ -748,7 +822,13 @@ bool context_step_explicit_rk_mfem(
                         }
                         retry_after_dc = true;
                     } else {
-                        const double dc_dt_next = std::min(dc_result.dt_next, mech_explicit_dt_cap);
+                        update_dc_attempt_record(
+                            dc_acceptance,
+                            dc_guard,
+                            RkAttemptDecision::Accepted,
+                            static_cast<uint32_t>(dc_result.reason) + 1u,
+                            dc_dt_next,
+                            &dc_norm_metrics);
                         stats.error_estimate = dc_acceptance;
                         stats.dt_suggested = dc_dt_next;
                         ctx.base_plan.dt_seconds = dc_dt_next;
@@ -766,10 +846,14 @@ bool context_step_explicit_rk_mfem(
                             dc_acceptance,
                             dc_guard,
                             error)) {
+                        update_dc_attempt_record(
+                            dc_acceptance, dc_guard, RkAttemptDecision::Failed, 0u, dt, nullptr);
                         ws.fsal_valid = false;
                         error = "fixed RK defect-correction guard failed: " + error;
                         return false;
                     }
+                    update_dc_attempt_record(
+                        dc_acceptance, dc_guard, RkAttemptDecision::Accepted, 1u, dt, nullptr);
                 }
 
                 if (!retry_after_dc) {

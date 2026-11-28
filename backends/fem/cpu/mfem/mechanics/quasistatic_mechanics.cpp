@@ -1572,7 +1572,28 @@ bool QuasistaticMechanicsSolver::solve_for_load(
     out_diag.relative_residual = max_rel_res;
 
     const double cert_tol = std::max(policy_.rtol * 100.0, 1e-9);
-    if (!std::isfinite(max_rel_res) || max_rel_res > cert_tol) {
+    bool backward_ok = false;
+    if (total_rbms == 0 && constraints_.general_roller_constraints.empty() &&
+        std::isfinite(max_rel_res) && max_rel_res > cert_tol && max_rel_res <= 1e-5) {
+        // Match solve_cpu_spd_linear_system Higham backward-error certification for
+        // ill-conditioned clamped structures (e.g. slender cantilevers with kappa ~ 10^8).
+        mfem::Vector ku(n_vdofs);
+        k_stat->Mult(out_u_mech, ku);
+        double r_nrm2 = 0.0, b_nrm2 = 0.0, x_nrm2 = 0.0;
+        for (int i = 0; i < n_vdofs; ++i) {
+            x_nrm2 += out_u_mech(i) * out_u_mech(i);
+            if (ess_mask[static_cast<size_t>(i)] == 0u) {
+                const double ri = f_total(i) - ku(i);
+                r_nrm2 += ri * ri;
+                b_nrm2 += f_total(i) * f_total(i);
+            }
+        }
+        const double k_inf = k_stat->MaxNorm();
+        const double denom = k_inf * std::sqrt(x_nrm2) + std::sqrt(b_nrm2);
+        const double backward_err = (denom > 0.0) ? (std::sqrt(r_nrm2) / denom) : 0.0;
+        backward_ok = (backward_err <= 1e-13);
+    }
+    if (!std::isfinite(max_rel_res) || (max_rel_res > cert_tol && !backward_ok)) {
         error =
             "quasistatic mechanical solve failed residual certification: rel_residual=" +
             std::to_string(max_rel_res);

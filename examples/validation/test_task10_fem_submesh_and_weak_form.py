@@ -1036,6 +1036,154 @@ def test_10_e2e_ir_abi_plumbing_and_fail_closed() -> None:
     )
 
 
+def test_11_e2e_adaptive_rk45_defect_correction_and_cd_cfl() -> None:
+    print("[11/11] E2E adaptive RK45 + Gen-alpha Defect Correction (PI/attempt_trace truth) & adaptive RK45 + Central Difference CFL clamping...")
+    import csv
+
+    def build_adaptive_ir(
+        *,
+        name: str,
+        mechanical_scheme: str,
+        until_s: float,
+        dt_initial: float,
+        dt_max: float,
+        max_err: float,
+    ) -> dict[str, Any]:
+        fm.reset()
+        s = fm.study(name)
+        s.engine("fem")
+        s.device("cpu", precision="double")
+        s.mode("strict")
+        size = (40e-9, 20e-9, 10e-9)
+        s.objects.mesh.defaults(hmax=20e-9, order=1)
+        body = s.geometry(fm.Box(*size), name="bar", object_id="bar-id")
+        body.Ms = 8.0e5
+        body.Aex = 1.3e-11
+        body.alpha = 0.05
+        body.m = fm.texture.uniform(math.cos(0.45), math.sin(0.45), 0.1)
+        body.Ku1 = 2.0e5
+        body.anisU = (0.0, 0.0, 1.0)
+        body.elasticity = fm.Elasticity(
+            symmetry="cubic", C11=2.8e11, C12=1.4e11, C44=0.7e11, rho=7800.0
+        )
+        body.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=-7.0e6, B2=-7.0e6, include_rotation=True
+        )
+        body.mechanical_bc.clamped(faces=("x-",))
+        s.exchange()
+        s.disable_demag()
+        s.b_ext(0.0, 0.3, 0.0)
+        s.solver(
+            integrator="rk45",
+            dt_initial=dt_initial,
+            dt_min=1.0e-16,
+            dt_max=dt_max,
+            max_err=max_err,
+        )
+        s.stages.add_run(
+            until_s,
+            mechanics="elastodynamics",
+            mechanical_scheme=mechanical_scheme,
+        )
+        ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        geom_name = ir["geometry"]["entries"][0]["name"]
+        ir["geometry_assets"] = build_tet4_box_mesh_asset(
+            geom_name, 2, 1, 1, size, origin=(-size[0] * 0.5, -size[1] * 0.5, -size[2] * 0.5)
+        )
+        ir["study"]["sampling"]["outputs"] = []
+        return ir
+
+    # 11a. Adaptive RK45 + Generalized-alpha with Defect Correction:
+    # Start with a deliberately aggressive dt_initial + tight tolerance to exercise PI adaptation,
+    # retries, AND post-DC attempt_trace replacement!
+    max_err_dc = 1.0e-7
+    ir_dc = build_adaptive_ir(
+        name="t10_adaptive_rk45_dc",
+        mechanical_scheme="generalized_alpha",
+        until_s=6.0e-12,
+        dt_initial=5.0e-12,
+        dt_max=1.0e-11,
+        max_err=max_err_dc,
+    )
+    _, pay_dc, _, _, out_dc = run_problem_json_direct(ir_dc, 6.0e-12)
+    assert pay_dc is not None
+    assert float(pay_dc["final_e_el"]) > 0.0 and float(pay_dc["final_e_kin_el"]) > 0.0, pay_dc
+
+    with (out_dc / "solver_attempts.csv").open(encoding="utf-8") as fh:
+        attempt_rows = list(csv.DictReader(fh))
+    with (out_dc / "solver_steps.csv").open(encoding="utf-8") as fh:
+        step_rows = [r for r in csv.DictReader(fh) if int(r["step"]) > 0]
+
+    assert len(step_rows) >= 2, f"Expected >=2 accepted adaptive steps, got {len(step_rows)}"
+    assert len(attempt_rows) >= len(step_rows), (len(attempt_rows), len(step_rows))
+
+    # Group attempt_rows by target_step: each accepted step must have EXACTLY 1 accepted record
+    # (never a phantom predictor Accepted followed by a DC Retry/Accepted!), it must be the last
+    # record for that target_step, its rhs_evals must reflect the DC corrector pass (>= 12 for RK45),
+    # and its post-DC eta*max_err & dt_next_s must match solver_steps.csv!
+    by_step: dict[int, list[dict[str, str]]] = {}
+    for row in attempt_rows:
+        by_step.setdefault(int(row["target_step"]), []).append(row)
+
+    step_by_num = {int(r["step"]): r for r in step_rows}
+    assert set(by_step.keys()) == set(step_by_num.keys()), (sorted(by_step.keys()), sorted(step_by_num.keys()))
+    min_dc_rhs = 10**9
+    total_retries_dc = 0
+    for snum, rows in sorted(by_step.items()):
+        decisions = [r["decision"].strip().lower() for r in rows]
+        accepted_rows = [r for r, d in zip(rows, decisions) if d == "accepted"]
+        assert len(accepted_rows) == 1, f"Step {snum} must have exactly 1 accepted record, got {decisions}"
+        assert decisions[-1] == "accepted", f"Step {snum} accepted record must be last, got {decisions}"
+        total_retries_dc += sum(1 for d in decisions if d == "retry")
+        acc = accepted_rows[0]
+        rhs_evals = int(acc["rhs_evals"])
+        min_dc_rhs = min(min_dc_rhs, rhs_evals)
+        # Dormand-Prince RK45 has 6/7 stages -> predictor + 1-iter Hermite DC executes >= 12 RHS evals!
+        assert rhs_evals >= 12, f"Expected post-DC rhs_evals >= 12 on step {snum}, got {rhs_evals}"
+        sr = step_by_num[snum]
+        eta_att_scaled = float(acc["eta"]) * max_err_dc
+        eta_step = float(sr["error_estimate"])
+        assert abs(eta_att_scaled - eta_step) <= 1e-12 * max(1e-30, abs(eta_step)), (
+            snum, eta_att_scaled, eta_step
+        )
+        dt_next_att = float(acc["dt_next_s"])
+        dt_sug_step = float(sr["dt_suggested_s"])
+        assert abs(dt_next_att - dt_sug_step) <= 1e-12 * max(1e-30, abs(dt_sug_step)), (
+            snum, dt_next_att, dt_sug_step
+        )
+
+    # 11b. Adaptive RK45 + explicit Central Difference:
+    # Start with dt_initial=5e-12 (well above Tet4 acoustic CFL ~1e-12 s) and verify automatic
+    # 0.90*dt_cfl_s clamping avoids any central_difference_cfl_violation!
+    dt_initial_above_cfl = 5.0e-12
+    ir_cd = build_adaptive_ir(
+        name="t10_adaptive_rk45_cd_cfl",
+        mechanical_scheme="central_difference",
+        until_s=3.0e-12,
+        dt_initial=dt_initial_above_cfl,
+        dt_max=1.0e-11,
+        max_err=1.0e-4,
+    )
+    _, pay_cd, _, _, out_cd = run_problem_json_direct(ir_cd, 3.0e-12)
+    assert pay_cd is not None
+    assert float(pay_cd["final_e_el"]) > 0.0 and float(pay_cd["final_e_kin_el"]) > 0.0, pay_cd
+
+    with (out_cd / "solver_steps.csv").open(encoding="utf-8") as fh:
+        cd_steps = [r for r in csv.DictReader(fh) if int(r["step"]) > 0]
+    with (out_cd / "solver_attempts.csv").open(encoding="utf-8") as fh:
+        cd_attempts = list(csv.DictReader(fh))
+    assert len(cd_steps) >= 3, f"Expected multiple CFL-clamped steps, got {len(cd_steps)}"
+    max_cd_dt = max(float(r["dt_s"]) for r in cd_steps)
+    max_cd_dt_next = max(float(r["dt_next_s"]) for r in cd_attempts)
+    assert 0.0 < max_cd_dt < dt_initial_above_cfl, (max_cd_dt, dt_initial_above_cfl)
+    assert 0.0 < max_cd_dt_next < dt_initial_above_cfl, (max_cd_dt_next, dt_initial_above_cfl)
+
+    print(
+        f"  PASS: RK45+GenAlpha DC ({len(step_rows)} steps, {total_retries_dc} retries, min_rhs={min_dc_rhs}, "
+        f"0 phantom records); RK45+CD auto-clamped ({len(cd_steps)} steps, max_dt={max_cd_dt:.3e} < dt_init={dt_initial_above_cfl:.1e})!"
+    )
+
+
 def main() -> int:
     test_1_submesh_airbox_and_nonconforming()
     test_2_patch_test_rbms_collinear_and_tet10_bbar()
@@ -1047,7 +1195,8 @@ def main() -> int:
     test_8_fix_round1_kernel_probes()
     test_9_e2e_airbox_mixed_mesh_field_export()
     test_10_e2e_ir_abi_plumbing_and_fail_closed()
-    print("\nALL TASK 10 FEM CPU CORE VALIDATION TESTS (10/10) PASSED.")
+    test_11_e2e_adaptive_rk45_defect_correction_and_cd_cfl()
+    print("\nALL TASK 10 FEM CPU CORE VALIDATION TESTS (11/11) PASSED.")
     return 0
 
 
