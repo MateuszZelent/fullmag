@@ -2,14 +2,26 @@
 
 import { useSyncExternalStore } from "react";
 
+import type { RequestDiagnosticEntry } from "@/kernel/api/RequestDiagnosticsController";
+import type { CommandDiagnosticEntry } from "@/kernel/commands/CommandDiagnosticsController";
+
 import type {
   FooterChannelFilter,
   FooterDirectionFilter,
 } from "./footerModel";
 
+export interface FooterPausedLogsSnapshot {
+  commands: CommandDiagnosticEntry[];
+  transport: RequestDiagnosticEntry[];
+}
+
 export interface FooterUiState {
   channel: FooterChannelFilter;
   direction: FooterDirectionFilter;
+  errorsOnly: boolean;
+  paused: boolean;
+  pausedSnapshot: FooterPausedLogsSnapshot | null;
+  searchQuery: string;
 }
 
 type Listener = () => void;
@@ -17,6 +29,10 @@ type Listener = () => void;
 const INITIAL_STATE: FooterUiState = {
   channel: "transport",
   direction: "all",
+  errorsOnly: false,
+  paused: false,
+  pausedSnapshot: null,
+  searchQuery: "",
 };
 
 class FooterUiStore {
@@ -42,6 +58,58 @@ class FooterUiStore {
     this.notify();
   }
 
+  setErrorsOnly(errorsOnly: boolean): void {
+    if (this.state.errorsOnly === errorsOnly) return;
+    this.state = { ...this.state, errorsOnly };
+    this.notify();
+  }
+
+  setPaused(
+    paused: boolean,
+    snapshot: FooterPausedLogsSnapshot | null = null,
+  ): void {
+    const nextSnapshot = paused ? snapshot : null;
+    if (
+      this.state.paused === paused &&
+      this.state.pausedSnapshot === nextSnapshot
+    ) {
+      return;
+    }
+    this.state = { ...this.state, paused, pausedSnapshot: nextSnapshot };
+    this.notify();
+  }
+
+  setPausedSnapshot(snapshot: FooterPausedLogsSnapshot | null): void {
+    if (this.state.pausedSnapshot === snapshot) return;
+    this.state = { ...this.state, pausedSnapshot: snapshot };
+    this.notify();
+  }
+
+  setSearchQuery(searchQuery: string): void {
+    if (this.state.searchQuery === searchQuery) return;
+    this.state = { ...this.state, searchQuery };
+    this.notify();
+  }
+
+  resetLogFilters(): void {
+    if (
+      this.state.channel === INITIAL_STATE.channel &&
+      this.state.direction === INITIAL_STATE.direction &&
+      this.state.errorsOnly === INITIAL_STATE.errorsOnly &&
+      this.state.searchQuery === INITIAL_STATE.searchQuery
+    ) {
+      return;
+    }
+    this.state = {
+      ...this.state,
+      channel: INITIAL_STATE.channel,
+      direction: INITIAL_STATE.direction,
+      errorsOnly: INITIAL_STATE.errorsOnly,
+      searchQuery: INITIAL_STATE.searchQuery,
+    };
+    this.notify();
+  }
+
   private notify(): void {
     for (const listener of this.listeners) listener();
   }
@@ -63,4 +131,29 @@ export function setFooterChannelFilter(channel: FooterChannelFilter): void {
 
 export function setFooterDirectionFilter(direction: FooterDirectionFilter): void {
   footerUiStore.setDirection(direction);
+}
+
+export function setFooterErrorsOnly(errorsOnly: boolean): void {
+  footerUiStore.setErrorsOnly(errorsOnly);
+}
+
+export function setFooterLogsPaused(
+  paused: boolean,
+  snapshot: FooterPausedLogsSnapshot | null = null,
+): void {
+  footerUiStore.setPaused(paused, snapshot);
+}
+
+export function setFooterPausedSnapshot(
+  snapshot: FooterPausedLogsSnapshot | null,
+): void {
+  footerUiStore.setPausedSnapshot(snapshot);
+}
+
+export function setFooterSearchQuery(searchQuery: string): void {
+  footerUiStore.setSearchQuery(searchQuery);
+}
+
+export function resetFooterLogFilters(): void {
+  footerUiStore.resetLogFilters();
 }

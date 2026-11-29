@@ -53,6 +53,15 @@ export const AUTOMATIC_PERFORMANCE_METRICS: readonly AutomaticPerformanceMetric[
   },
 ];
 
+export type AutomaticPerformanceStatusTone =
+  | "neutral"
+  | "accent"
+  | "success"
+  | "warning"
+  | "danger"
+  | "info"
+  | "live";
+
 export interface AutomaticPerformancePanelModel {
   collectionOverhead: string;
   cpu: string;
@@ -64,6 +73,7 @@ export interface AutomaticPerformancePanelModel {
   gpuPower: string;
   gpuScope: string;
   gpuUnavailableReason: string | null;
+  hasVerifiedSnapshot: boolean;
   identity: string;
   latestEvaluateWall: string;
   latestRejectedAttempts: string;
@@ -74,6 +84,47 @@ export interface AutomaticPerformancePanelModel {
   sampleCount: number;
   sampleSequence: string;
   stepCallbacks: string;
+}
+
+export function resolveAutomaticPerformanceStatusTone(
+  resourceStatus: string,
+  runState: string | undefined,
+  observationBusy: boolean,
+): AutomaticPerformanceStatusTone {
+  if (observationBusy || resourceStatus === "stale" || resourceStatus === "loading") {
+    return "info";
+  }
+  if (resourceStatus === "error") return "danger";
+  if (resourceStatus === "idle" || !runState) return "neutral";
+  const normalized = runState.toLowerCase();
+  if (normalized === "running" || normalized === "active") return "live";
+  if (normalized === "completed" || normalized === "succeeded" || normalized === "ready") {
+    return "success";
+  }
+  if (normalized === "paused" || normalized === "degraded") return "warning";
+  if (normalized === "failed" || normalized === "error") return "danger";
+  return "neutral";
+}
+
+export function serializeAutomaticPerformanceSnapshot(
+  resource: RunPerformanceResource | null | undefined,
+  model: AutomaticPerformancePanelModel,
+  statusLabel?: string,
+): string {
+  const lines = [
+    `Automatic Performance (${statusLabel ?? resource?.state ?? "Pending"})`,
+    `Identity: ${model.identity}`,
+    `Elapsed: ${model.elapsed} | Stage rate: ${model.stageRate} | CPU/core: ${model.cpu} | GPU/device: ${model.gpu}`,
+    `Wall/step: ${model.latestStepWall} | Line search wall: ${model.latestEvaluateWall} | Process RSS: ${model.residentMemory}`,
+    `GPU memory: ${model.gpuMemory} | GPU power: ${model.gpuPower} | GPU scope: ${model.gpuScope}`,
+    `Rejected: ${model.latestRejectedAttempts} | Step records: ${model.stepCallbacks} | Resource samples: ${model.observedRows} | Dropped rows: ${model.droppedRows}`,
+    `Overhead: ${model.collectionOverhead} | Sequence: ${model.sampleSequence}`,
+  ];
+  if (model.reason) lines.push(`Notice: ${model.reason}`);
+  if (model.gpuUnavailableReason) {
+    lines.push(`GPU telemetry notice: ${model.gpuUnavailableReason}`);
+  }
+  return lines.join("\n");
 }
 
 export function buildAutomaticPerformancePanelModel(
@@ -91,6 +142,7 @@ export function buildAutomaticPerformancePanelModel(
       gpuPower: "N/A",
       gpuScope: "whole_device",
       gpuUnavailableReason: null,
+      hasVerifiedSnapshot: false,
       identity: "Run N/A · Task N/A · Step N/A · Attempt N/A · Epoch N/A",
       latestEvaluateWall: "N/A",
       latestRejectedAttempts: "N/A",
@@ -122,6 +174,7 @@ export function buildAutomaticPerformancePanelModel(
     gpuPower: formatWatts(readPointValue(latestPoint, "gpu_power_watts")),
     gpuScope: resource.gpu_scope,
     gpuUnavailableReason: nonEmptyText(resource.gpu_unavailable_reason),
+    hasVerifiedSnapshot,
     identity: formatRunIdentity(resource),
     latestEvaluateWall: formatNanoseconds(resource.latest_evaluate_host_wall_ns),
     latestRejectedAttempts: formatCount(resource.latest_rejected_attempts),

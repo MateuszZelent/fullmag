@@ -20,11 +20,19 @@ import { FooterTelemetry } from "./FooterTelemetry";
 import { type FooterTelemetryStatus } from "./FooterTelemetry.model";
 
 const hooks = vi.hoisted(() => ({
+  copied: [] as string[],
   scene: null as { data: unknown; status: string } | null,
   scalarColumns: [] as string[][],
+  scalarLatest: null as ScalarWindowResource | null,
   history: null as ScalarWindowResource | null,
   performance: null as RunPerformanceResource | null,
   solverStatus: null as SolverStatusResource | null,
+}));
+
+vi.mock("@/shared/browser/copyTextToClipboard", () => ({
+  copyTextToClipboard: vi.fn(async (text: string) => {
+    hooks.copied.push(text);
+  }),
 }));
 
 vi.mock("@/kernel/resources/geometryLifecycleResources", () => ({
@@ -58,6 +66,9 @@ vi.mock("@/kernel/resources/studyRuntimeResources", () => {
       hooks.scalarColumns.push([...options.columns]);
       if (options.limit > 1 && hooks.history) {
         return { ...emptyResource(), data: hooks.history, status: "ready" };
+      }
+      if (options.limit === 1 && hooks.scalarLatest) {
+        return { ...emptyResource(), data: hooks.scalarLatest, status: "ready" };
       }
       return emptyResource();
     },
@@ -628,6 +639,252 @@ describe("FooterTelemetry authored antenna stage", () => {
       await render();
       expect(container.querySelector('[aria-label="Antenna telemetry"]')).toBe(panel);
       expect(container.textContent).toContain("not started");
+    } finally {
+      await act(async () => root.unmount());
+      dom.restore();
+    }
+  });
+});
+
+describe("FooterTelemetry board polish and sub-views", () => {
+  it("deduplicates single-stage step counters, collapses unpublished rates, formats energies cleanly, and supports click-to-copy", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const bus = new EventBus<KernelEventMap>();
+    hooks.copied = [];
+    hooks.scene = {
+      data: { objects: [{ id: "film", name: "Film", magnetization_ref: "initial_m" }], revision: 1 } as SceneResource,
+      status: "ready",
+    };
+    hooks.performance = {
+      state: "running",
+      run_id: "run-1",
+      task_id: "task-1",
+      step_id: "stage-1",
+      attempt_id: "attempt-1",
+      ownership_epoch: 1,
+      stage_index: 0,
+      step_index: 81_115,
+      first_step_index: 0,
+      elapsed_monotonic_ns: 0,
+      sample_sequence: 81_116,
+      unique_step_callback_records: 81_116,
+      gpu_scope: "whole_device",
+      points: [],
+      rows_dropped: 0,
+      revision: "perf-1",
+    } as RunPerformanceResource;
+    hooks.solverStatus = {
+      integrator: "rk45",
+      run_id: "run-1",
+      runtime_state: "running",
+      step_index: 81_115,
+    } as SolverStatusResource;
+    hooks.scalarLatest = {
+      columns: ["step", "time", "mx", "my", "mz", "e_total"],
+      current_observation: {
+        request_scope_epoch: "scope-1",
+        run_id: "run-1",
+        scalar_revision: 5,
+        session_id: "session-1",
+        source_step: 81_115,
+      },
+      observation_frames: [],
+      returned_rows: 1,
+      revision: 5,
+      rows: [[81_115, 5.27784e-9, 0.0411, 0.999, -1e-12, -2.653658e-17]],
+      series: { run_id: "run-1", task_id: "task-1", step_id: "stage-1", case_id: "c1", attempt_id: "attempt-1", ownership_epoch: 1 },
+      total_rows: 1,
+    };
+    hooks.history = {
+      columns: ["step", "time", "e_total", "max_torque_T"],
+      observation_frames: [
+        { observation_frame_id: "f1", session_epoch: "session-1@1", domain_generation_id: "m1", topology_revision: "1", source_step: 81_100, source_time_seconds: 5.1e-9 },
+        { observation_frame_id: "f2", session_epoch: "session-1@1", domain_generation_id: "m1", topology_revision: "1", source_step: 81_115, source_time_seconds: 5.27784e-9 },
+      ],
+      returned_rows: 2,
+      revision: 5,
+      rows: [
+        [81_100, 5.1e-9, -2.9e-17, 9.2e-4],
+        [81_115, 5.27784e-9, -2.653658e-17, 4.123456e-4],
+      ],
+      series: { run_id: "run-1", task_id: "task-1", step_id: "stage-1", case_id: "c1", attempt_id: "attempt-1", ownership_epoch: 1 },
+      total_rows: 2,
+    };
+    const status: FooterTelemetryStatus = {
+      ...telemetryStatus(),
+      energies: {
+        exchange: 2.289782e-17,
+        demag: 1.798591e-17,
+        zeeman: -2.833741e-17,
+        anisotropy: -1.413425e-17,
+        dmi: 0,
+        total: -2.653658e-17,
+      },
+      metrics: { steps_per_second: null, total_steps: 81_115 },
+      run: {
+        ...telemetryStatus().run!,
+        solver_steps: 81_115,
+        solver_time: 5.27784e-9,
+        stage_count: 1,
+        stage_index: 0,
+        stage_label: "Solver update",
+      },
+      solver: { ...telemetryStatus().solver, max_torque_T: null, state: "running" },
+    };
+
+    try {
+      await act(async () =>
+        root.render(
+          <FooterTelemetry
+            bus={bus}
+            status={status}
+            stageExecution={{ data: null, status: "ready" }}
+            view="overview"
+          />,
+        ),
+      );
+
+      const runCard = container.querySelector('[data-card="run"]')!;
+      const runLabels = runCard.querySelectorAll(".fm-footer-telemetry__metric-label").map((node) => node.textContent.trim());
+      expect(runLabels).toEqual(["Steps", "dt", "Rate", "Solver"]);
+      expect(runLabels).not.toContain("Stage steps");
+      expect(runLabels).not.toContain("Run steps");
+      expect(runLabels).not.toContain("End-to-end rate");
+      expect(runLabels).not.toContain("Attempt rate");
+      expect(
+        runCard.querySelector('[data-unpublished="true"]')?.querySelector(".fm-footer-telemetry__metric-label")?.textContent,
+      ).toBe("Rate");
+
+      const energyCard = container.querySelector('[data-card="energy"]')!;
+      const energyLabels = energyCard.querySelectorAll(".fm-footer-telemetry__metric-label").map((node) => node.textContent.trim());
+      expect(energyLabels).toEqual(["Exchange", "Demag", "Zeeman", "Anisotropy", "DMI"]);
+      const energyNumbers = energyCard.querySelectorAll(".fm-footer-telemetry__metric-number").map((node) => node.textContent.trim());
+      expect(energyNumbers).toEqual(["2.2898e-17", "1.7986e-17", "-2.8337e-17", "-1.4134e-17", "0"]);
+
+      const magCard = container.querySelector('[data-card="magnetization"]')!;
+      const magNumbers = magCard.querySelectorAll(".fm-footer-telemetry__metric-number").map((node) => node.textContent.trim());
+      expect(magNumbers[2]).toBe("0.000000");
+      expect(magCard.querySelector(".fm-footer-telemetry__magnitude")).not.toBeNull();
+
+      const copyVectorBtn = magCard.querySelector('[aria-label="Copy full-precision magnetization vector"]') as unknown as HTMLElement;
+      expect(copyVectorBtn).not.toBeNull();
+      expect(copyVectorBtn.getAttribute("aria-pressed")).toBeNull();
+      await act(async () => {
+        copyVectorBtn.click();
+      });
+      expect(hooks.copied.at(-1)).toContain("mx=0.0411");
+      expect(hooks.copied.at(-1)).toContain("my=0.999");
+      expect(container.querySelector(".fm-footer-telemetry__live-region")?.textContent).toContain("Copied Magnetization vector");
+
+      const convCard = container.querySelector('[data-card="convergence"]')!;
+      const convPill = convCard.querySelector(".fm-footer-telemetry__copy-pill");
+      expect(convPill?.textContent).toBe("4.123e-4 T");
+      const bounds = convCard.querySelectorAll(".fm-footer-telemetry__spark-bound").map((node) => node.textContent.trim());
+      expect(bounds).toEqual(["9.20e-4 T", "4.12e-4 T"]);
+      const sparkFrame = convCard.querySelector(".fm-footer-telemetry__spark-frame") as unknown as HTMLElement;
+      expect(sparkFrame).not.toBeNull();
+      await act(async () => {
+        const keyEvent = Object.assign(new Event("keydown", { bubbles: true, cancelable: true }), { key: "ArrowLeft" });
+        sparkFrame.dispatchEvent(keyEvent);
+      });
+      expect(convCard.querySelector(".fm-footer-telemetry__spark-readout")?.textContent).toContain("#81,100");
+      expect(convCard.querySelector(".fm-footer-telemetry__copy-pill")?.textContent).toBe("9.200e-4 T");
+    } finally {
+      await act(async () => root.unmount());
+      hooks.performance = null;
+      hooks.solverStatus = null;
+      hooks.scalarLatest = null;
+      hooks.history = null;
+      dom.restore();
+    }
+  });
+
+  it("renders dedicated responsive boards for active antenna and eigensolve sub-views without LLG step counters", async () => {
+    const dom = installSimulationPreparationTestDom();
+    const container = dom.document.createElement("div");
+    dom.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    const bus = new EventBus<KernelEventMap>();
+    hooks.scene = { data: null, status: "idle" };
+
+    const antennaExec = {
+      session_id: "session-1",
+      session_epoch: "session-1@1",
+      request_scope_epoch: "scope-1",
+      run_id: "run-1",
+      runtime_state: "running",
+      active_stage_index: 0,
+      stages: [{
+        index: 0,
+        stage_id: "ant-1",
+        antenna_solve_stage_id: "solve-1",
+        status: "running",
+        antenna_progress: {
+          phase: "evaluating_field",
+          completed_targets: 1_000,
+          total_targets: 2_000,
+          source_cells: 1_856,
+          elapsed_seconds: 61,
+        },
+      }],
+    } as unknown as StageExecutionResource;
+
+    const eigenExec = {
+      session_id: "session-1",
+      session_epoch: "session-1@1",
+      request_scope_epoch: "scope-1",
+      run_id: "run-1",
+      runtime_state: "running",
+      active_stage_index: 0,
+      active_stage_kind: "flat_eigenmodes",
+      stages: [{
+        index: 0,
+        stage_id: "eig-1",
+        kind: "flat_eigenmodes",
+        label: "Eigenmodes",
+        status: "running",
+        progress_percent: 48,
+        progress_label: "solving sparse LOBPCG",
+      }],
+    } as unknown as StageExecutionResource;
+
+    try {
+      await act(async () =>
+        root.render(
+          <FooterTelemetry
+            bus={bus}
+            status={telemetryStatus()}
+            stageExecution={{ data: antennaExec, status: "ready" }}
+            view="antenna"
+          />,
+        ),
+      );
+      expect(container.querySelector('[data-card="antenna-solve"]')).not.toBeNull();
+      expect(container.querySelector('[data-card="antenna-workload"]')).not.toBeNull();
+      expect(container.textContent).toContain("Evaluating Oersted field");
+      expect(container.textContent).toContain("1,000 / 2,000");
+      expect(container.textContent).toContain("1,856");
+      expect(cardLabels(container)).not.toContain("Stage steps");
+
+      await act(async () =>
+        root.render(
+          <FooterTelemetry
+            bus={bus}
+            status={telemetryStatus()}
+            stageExecution={{ data: eigenExec, status: "ready" }}
+            view="eigensolve"
+          />,
+        ),
+      );
+      expect(container.querySelector('[data-card="eigensolve-progress"]')).not.toBeNull();
+      expect(container.querySelector('[data-card="eigensolve-solver"]')).not.toBeNull();
+      expect(container.textContent).toContain("48%");
+      expect(container.textContent).toContain("solving sparse LOBPCG");
+      expect(container.textContent).toContain("Solving modes");
+      expect(cardLabels(container)).not.toContain("Stage steps");
     } finally {
       await act(async () => root.unmount());
       dom.restore();

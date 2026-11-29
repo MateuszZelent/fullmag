@@ -11,6 +11,9 @@ import type { RequestDiagnosticEntry } from "@/kernel/api/RequestDiagnosticsCont
 import {
   buildTransportTrafficSummary,
   buildTransportMessagePreview,
+  countCommandErrorEntries,
+  countTransportErrorEntries,
+  filterCommandEntries,
   filterTransportEntries,
   formatTransportDuration,
   formatTransportByteSize,
@@ -18,6 +21,8 @@ import {
   formatTransportTimestamp,
   formatTransportTimestampSignature,
   formatTransportWindow,
+  isCommandErrorEntry,
+  isTransportErrorEntry,
   resolveTransportCorrelation,
   serializeTransportEntry,
   sortTransportEntries,
@@ -347,5 +352,113 @@ describe("footerModel", () => {
       count: 2,
       txCount: 2,
     });
+  });
+
+  it("identifies, counts, and filters transport and command errors and search queries", () => {
+    const entries = [
+      entry({ id: "ok-status", path: SESSION_STATUS_PATH, status: 200, outcome: "ok" }),
+      entry({
+        id: "tx-sent",
+        direction: "tx",
+        path: SIMULATION_COMMANDS_PATH,
+        method: "POST",
+        status: null,
+        outcome: "sent",
+      }),
+      entry({
+        id: "http-500",
+        path: SIMULATION_COMMANDS_PATH,
+        method: "POST",
+        status: 500,
+        outcome: "error",
+        detail: "mesh solver timeout",
+      }),
+      entry({
+        id: "http-net-err",
+        path: SESSION_STATUS_PATH,
+        status: 0,
+        outcome: "network-error",
+      }),
+      entry({
+        id: "http-aborted",
+        path: SESSION_STATUS_PATH,
+        status: null,
+        outcome: "aborted",
+      }),
+      entry({
+        id: "ws-err",
+        channel: "websocket",
+        messageType: "mesh.build.failed",
+        outcome: "error",
+        status: null,
+      }),
+      entry({
+        id: "react-render-err",
+        channel: "performance",
+        path: "fullmag.react.render.FooterModule",
+        outcome: "error",
+        status: null,
+      }),
+    ];
+
+    expect(isTransportErrorEntry(entries[0]!)).toBe(false);
+    expect(isTransportErrorEntry(entries[1]!)).toBe(false);
+    expect(isTransportErrorEntry(entries[2]!)).toBe(true);
+    expect(isTransportErrorEntry(entries[3]!)).toBe(true);
+    expect(isTransportErrorEntry(entries[4]!)).toBe(true);
+    expect(isTransportErrorEntry(entries[5]!)).toBe(true);
+    expect(countTransportErrorEntries(entries)).toBe(4);
+
+    expect(
+      filterTransportEntries(entries, {
+        channel: "transport",
+        direction: "all",
+        errorsOnly: true,
+      }).map((item) => item.id),
+    ).toEqual(["http-500", "http-net-err", "http-aborted", "ws-err"]);
+
+    expect(
+      filterTransportEntries(entries, {
+        channel: "transport",
+        direction: "all",
+        searchQuery: "TIMEOUT",
+      }).map((item) => item.id),
+    ).toEqual(["http-500"]);
+
+    const commands = [
+      {
+        commandId: "study.compute.start",
+        id: "c1",
+        source: "ribbon",
+        status: "completed",
+        timestampMs: 100,
+      },
+      {
+        commandId: "mesh.build",
+        id: "c2",
+        message: "degenerate triangle",
+        source: "inspector",
+        status: "failed",
+        timestampMs: 200,
+      },
+      {
+        commandId: "study.pause",
+        disabledReason: "not running",
+        id: "c3",
+        source: "toolbar",
+        status: "disabled",
+        timestampMs: 300,
+      },
+    ] as const;
+
+    expect(isCommandErrorEntry(commands[0]!)).toBe(false);
+    expect(isCommandErrorEntry(commands[1]!)).toBe(true);
+    expect(countCommandErrorEntries(commands)).toBe(2);
+    expect(
+      filterCommandEntries(commands, { errorsOnly: true }).map((item) => item.id),
+    ).toEqual(["c2", "c3"]);
+    expect(
+      filterCommandEntries(commands, { searchQuery: "degenerate" }).map((item) => item.id),
+    ).toEqual(["c2"]);
   });
 });

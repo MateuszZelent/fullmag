@@ -28,8 +28,45 @@ export function filterMeshBuildLogRows(
       return false;
     }
     if (!rowSourceMatches(row, filters.source)) return false;
-    return query.length === 0 || row.message.toLowerCase().includes(query);
+    if (query.length === 0) return true;
+    const haystack = [
+      row.message,
+      row.source ?? "",
+      row.phaseId ?? "",
+      row.commandId ?? "",
+      row.level,
+      row.time,
+    ].join(" ").toLowerCase();
+    return haystack.includes(query);
   });
+}
+
+export interface MeshBuildLogLevelCounts {
+  all: number;
+  debug: number;
+  error: number;
+  info: number;
+  warn: number;
+}
+
+export function countMeshBuildLogLevels(
+  rows: readonly MeshJobsLogRow[],
+): MeshBuildLogLevelCounts {
+  const counts: MeshBuildLogLevelCounts = {
+    all: rows.length,
+    debug: 0,
+    error: 0,
+    info: 0,
+    warn: 0,
+  };
+  for (const row of rows) {
+    const level = row.level.trim().toLowerCase();
+    if (level === "error") counts.error += 1;
+    else if (level === "warn" || level === "warning") counts.warn += 1;
+    else if (level === "info") counts.info += 1;
+    else if (level === "debug") counts.debug += 1;
+  }
+  return counts;
 }
 
 export function serializeMeshBuildLogRows(rows: readonly MeshJobsLogRow[]): string {
