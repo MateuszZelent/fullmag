@@ -1052,6 +1052,13 @@ bool validate_periodic_plan_compatibility(Context &ctx, std::string &error)
     if (ctx.mesh.periodic_node_pairs.empty()) {
         return true;
     }
+    const bool has_magnetic_element = std::any_of(
+        ctx.mesh.magnetic_element_mask.begin(),
+        ctx.mesh.magnetic_element_mask.end(),
+        [](uint8_t value) { return value != 0u; });
+    if (!has_magnetic_element) {
+        return true;
+    }
     if (!ctx.exchange.enabled) {
         error = "native FEM periodic_node_pairs require enable_exchange=true";
         return false;

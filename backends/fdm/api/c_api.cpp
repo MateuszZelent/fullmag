@@ -96,6 +96,18 @@ extern bool elasto_solve_quasistatic(
     double time_s,
     bool is_multilayer,
     cudaStream_t stream);
+extern bool elasto_advance_stage_subcycled(
+    Context &ctx,
+    double t_start,
+    double dt_stage,
+    const double *d_m_start,
+    const double *d_m_end,
+    cudaStream_t stream);
+extern bool elasto_compute_h_mel_and_energies(
+    Context &ctx,
+    double time_s,
+    bool write_mag_h_mel,
+    cudaStream_t stream);
 extern bool elasto_run_gpu_mechanics_probe(
     const char *case_name,
     std::string &out_json,
@@ -4691,6 +4703,82 @@ int fullmag_fdm_backend_solve_mech_quasistatic_v1(
         return FULLMAG_FDM_OK;
     }
     if (!elastodynamics::elasto_solve_quasistatic(*ctx, time_s, false, nullptr)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    receipt_solver_phase.commit();
+    return FULLMAG_FDM_OK;
+#else
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
+int fullmag_fdm_context_create_elastic_only_v1(
+    uint32_t precision,
+    fullmag_fdm_backend **out_handle)
+{
+    if (out_handle == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    *out_handle = nullptr;
+    if (precision != FULLMAG_FDM_PRECISION_SINGLE &&
+        precision != FULLMAG_FDM_PRECISION_DOUBLE) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = new (std::nothrow) Context();
+    if (!ctx) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    if (!select_cuda_device_if_requested(*ctx)) {
+        delete ctx;
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    int device_ordinal = -1;
+    if (cudaGetDevice(&device_ordinal) != cudaSuccess) {
+        delete ctx;
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    fullmag_fdm_set_device_ordinal(*ctx->execution_receipt, device_ordinal);
+    ctx->precision = static_cast<fullmag_fdm_precision>(precision);
+    ctx->nx = 0;
+    ctx->ny = 0;
+    ctx->nz = 0;
+    ctx->cell_count = 0;
+    ctx->has_multilayer_plan_v2 = false;
+    ctx->enable_exchange = false;
+    ctx->enable_demag = false;
+    ctx->has_external_field = false;
+    ctx->current_time = 0.0;
+    *out_handle = reinterpret_cast<fullmag_fdm_backend *>(ctx);
+    return FULLMAG_FDM_OK;
+#else
+    return FULLMAG_FDM_ERR_UNSUPPORTED;
+#endif
+}
+
+int fullmag_fdm_backend_step_mech_only_v1(
+    fullmag_fdm_backend *handle,
+    double start_time_s,
+    double dt_s)
+{
+    if (handle == nullptr || !std::isfinite(start_time_s) || !std::isfinite(dt_s) || dt_s <= 0.0) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_CUDA
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->elasto_ws == nullptr) {
+        ctx->last_error = "fullmag_fdm_backend_step_mech_only_v1 requires bound elastodynamics workspace";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    ReceiptSolverPhaseGuard receipt_solver_phase(*ctx);
+    if (!elastodynamics::elasto_advance_stage_subcycled(*ctx, start_time_s, dt_s, nullptr, nullptr, nullptr)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    ctx->current_time = start_time_s + dt_s;
+    if (!elastodynamics::elasto_compute_h_mel_and_energies(*ctx, ctx->current_time, false, nullptr)) {
         return FULLMAG_FDM_ERR_CUDA;
     }
     if (cudaStreamSynchronize(nullptr) != cudaSuccess) {

@@ -1602,11 +1602,19 @@ bool assemble_floquet_1d_pencil(
         w_ref = (w_est > 0.0) ? std::clamp(w_est, kTwoPi * 1.0e7, kTwoPi * 1.0e12) : (kTwoPi * 5.0e9);
     }
     p.omega_ref = w_ref;
-    p.c_ref = (kMu0 * p.ms_ref * vc) / gamma0;
-    p.e_scale = p.c_ref * w_ref;
-    p.u_ref = std::sqrt((kMu0 * p.ms_ref) / (gamma0 * p.rho_ref * w_ref));
-    p.v_ref = w_ref * p.u_ref;
-    p.g_ref = p.u_ref / dz;
+    if (n_q == 0) {
+        p.c_ref = p.rho_ref * vc * w_ref;
+        p.e_scale = p.rho_ref * vc * w_ref * w_ref;
+        p.u_ref = 1.0;
+        p.v_ref = w_ref;
+        p.g_ref = 1.0 / dz;
+    } else {
+        p.c_ref = (kMu0 * p.ms_ref * vc) / gamma0;
+        p.e_scale = p.c_ref * w_ref;
+        p.u_ref = std::sqrt((kMu0 * p.ms_ref) / (gamma0 * p.rho_ref * w_ref));
+        p.v_ref = w_ref * p.u_ref;
+        p.g_ref = p.u_ref / dz;
+    }
 
     /* Record raw SI vs congruently-scaled block norm ratios for diagnostics */
     double raw_norms[4]{};
@@ -3292,9 +3300,13 @@ bool solve_harmonic_balance_3d(
         f_sum += desc.frequencies_hz[fi];
     }
     const double w_ref = kTwoPi * (f_sum / static_cast<double>(desc.freq_count));
-    const double c_ref = (kMu0 * ms_ref * vc) / gamma0;
+    const double c_ref = (n_q == 0)
+        ? (rho_ref * vc * w_ref)
+        : ((kMu0 * ms_ref * vc) / gamma0);
     const double e_scale = c_ref * w_ref;
-    const double u_ref = std::sqrt((kMu0 * ms_ref) / (gamma0 * rho_ref * w_ref));
+    const double u_ref = (n_q == 0)
+        ? 1.0
+        : std::sqrt((kMu0 * ms_ref) / (gamma0 * rho_ref * w_ref));
     const double h_ref = std::min({ws.dx, ws.dy, ws.dz});
     const double g_ref = u_ref / h_ref;
 

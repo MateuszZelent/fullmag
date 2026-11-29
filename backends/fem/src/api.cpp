@@ -8336,4 +8336,114 @@ int fullmag_fem_magnon_polaron_probe_v1(
 #endif
 }
 
+int fullmag_fem_backend_solve_mech_quasistatic_v1(
+    fullmag_fem_backend *handle,
+    double time_s
+) {
+    if (handle == nullptr || !std::isfinite(time_s)) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_solve_mech_quasistatic_v1 received invalid arguments");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (fullmag::fem::gpu_mechanics_is_active(handle->context)) {
+        if (!fullmag::fem::evaluate_gpu_mechanics_h_mel(
+                handle->context,
+                handle->context.gpu_state.device.magnetization.m,
+                time_s,
+                nullptr,
+                false,
+                false,
+                error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        cudaStream_t stream = reinterpret_cast<cudaStream_t>(
+            handle->context.gpu_state.cuda.compute_stream);
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_solve_mech_quasistatic_v1 CUDA synchronize failed");
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        handle->context.state.current_time = time_s;
+        handle->last_error.clear();
+        return FULLMAG_FEM_OK;
+    }
+#endif
+    if (handle->context.cpu_mechanics != nullptr && handle->context.cpu_mechanics->active) {
+        std::vector<double> dummy_h_eff(handle->context.state.m_xyz.size(), 0.0);
+        if (!fullmag::fem::evaluate_cpu_mechanics_h_mel(
+                handle->context,
+                handle->context.state.m_xyz,
+                time_s,
+                dummy_h_eff,
+                error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        handle->context.state.current_time = time_s;
+        handle->last_error.clear();
+        return FULLMAG_FEM_OK;
+    }
+    fullmag_fem_set_handle_error(
+        handle,
+        "fullmag_fem_backend_solve_mech_quasistatic_v1 requires active FEM mechanics runtime");
+    return FULLMAG_FEM_ERR_INVALID;
+}
+
+int fullmag_fem_backend_step_mech_only_v1(
+    fullmag_fem_backend *handle,
+    double start_time_s,
+    double dt_s
+) {
+    if (handle == nullptr || !std::isfinite(start_time_s) || !std::isfinite(dt_s) || !(dt_s > 0.0)) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_step_mech_only_v1 received invalid arguments");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+#if FULLMAG_HAS_CUDA_RUNTIME
+    if (fullmag::fem::gpu_mechanics_is_active(handle->context)) {
+        bool used_fpcg = false;
+        handle->context.state.current_time = start_time_s;
+        if (!fullmag::fem::advance_gpu_mechanics_elastodynamics(
+                handle->context,
+                handle->context.gpu_state.device.magnetization.m,
+                start_time_s,
+                dt_s,
+                used_fpcg,
+                error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        cudaStream_t stream = reinterpret_cast<cudaStream_t>(
+            handle->context.gpu_state.cuda.compute_stream);
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            fullmag_fem_set_handle_error(
+                handle,
+                "fullmag_fem_backend_step_mech_only_v1 CUDA synchronize failed");
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        handle->context.state.current_time = start_time_s + dt_s;
+        handle->last_error.clear();
+        return FULLMAG_FEM_OK;
+    }
+#endif
+    if (handle->context.cpu_mechanics != nullptr && handle->context.cpu_mechanics->active) {
+        if (!fullmag::fem::step_cpu_mechanics_elastodynamics_only(
+                handle->context, start_time_s, dt_s, error)) {
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+        handle->last_error.clear();
+        return FULLMAG_FEM_OK;
+    }
+    fullmag_fem_set_handle_error(
+        handle,
+        "fullmag_fem_backend_step_mech_only_v1 requires active FEM mechanics runtime");
+    return FULLMAG_FEM_ERR_INVALID;
+}
+
 } // extern "C"

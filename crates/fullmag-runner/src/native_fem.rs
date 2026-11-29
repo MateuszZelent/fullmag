@@ -783,6 +783,12 @@ fn pack_native_mixed_body_certificate(
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn resolve_native_fem_plan_dt_seconds(plan: &fullmag_ir::FemPlanIR) -> Result<f64, RunError> {
+    if plan.is_elastic_only() {
+        return Ok(plan
+            .fixed_timestep
+            .or_else(|| plan.mechanics.as_ref().and_then(|m| m.mechanical_dt))
+            .unwrap_or(1.0e-13));
+    }
     if crate::fem::relax::algorithm::native_step_control(plan.relaxation.as_ref()).is_some() {
         return Ok(crate::NON_LLG_RELAXATION_ABI_DT_PLACEHOLDER);
     }
@@ -3972,7 +3978,11 @@ impl NativeFemBackend {
                 .as_ref()
                 .and_then(|c| c.robin_beta_factor)
                 .unwrap_or(FALLBACK_ROBIN_BETA_FACTOR),
-            initial_magnetization_xyz: m_flat.as_ptr(),
+            initial_magnetization_xyz: if m_flat.is_empty() {
+                std::ptr::null()
+            } else {
+                m_flat.as_ptr()
+            },
             initial_magnetization_len: m_flat.len() as u64,
             dt_seconds: resolve_native_fem_plan_dt_seconds(plan)?,
             adaptive_config: std::ptr::null(),
@@ -5916,6 +5926,35 @@ impl NativeFemBackend {
                 step_stats.mech_max_pcg_iters = max_pcg;
                 step_stats.mech_dt_refactor_count = dt_refactors;
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn populate_mechanics_step_stats(
+        &self,
+        step_stats: &mut StepStats,
+    ) -> Result<(), RunError> {
+        self.apply_mechanics_energies_to_step_stats(0.0, step_stats)
+    }
+
+    pub(crate) fn solve_mech_quasistatic(&mut self, time_s: f64) -> Result<(), RunError> {
+        let rc = unsafe { ffi::fullmag_fem_backend_solve_mech_quasistatic_v1(self.handle, time_s) };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM pure-elastic quasistatic solve failed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn step_mech_only(
+        &mut self,
+        start_time_s: f64,
+        dt_s: f64,
+    ) -> Result<(), RunError> {
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_step_mech_only_v1(self.handle, start_time_s, dt_s)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM pure-elastic elastodynamics step failed"));
         }
         Ok(())
     }

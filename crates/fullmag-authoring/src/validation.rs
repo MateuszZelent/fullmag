@@ -533,6 +533,35 @@ fn validate_scene_mechanics(
         &object_region_ids,
         &mut errors,
     );
+    if ferromagnet_object_ids.is_empty() && !scene.elasticity_modules.is_empty() {
+        // Pure-phonon (elastic_only) fail-closed checks: forbid magnetic interactions/drives/couplings.
+        if scene.study.exchange_enabled {
+            errors.push("elastic_only scene forbids exchange_enabled=true".to_string());
+        }
+        if scene.study.demag_enabled {
+            errors.push("elastic_only scene forbids demag_enabled=true".to_string());
+        }
+        if scene
+            .study
+            .external_field
+            .is_some_and(|h| h.iter().any(|&v| v != 0.0))
+        {
+            errors.push("elastic_only scene forbids nonzero external_field".to_string());
+        }
+        if scene
+            .study
+            .rotated_interfacial_dmi
+            .is_some_and(|d| d != 0.0)
+        {
+            errors.push("elastic_only scene forbids rotated_interfacial_dmi".to_string());
+        }
+        if !scene.field_drives.drives.is_empty() || !scene.field_drives.mask_drives.is_empty() {
+            errors.push("elastic_only scene forbids magnetic field_drives".to_string());
+        }
+        if !scene.spin_torques.is_empty() || !scene.oersted_fields.is_empty() {
+            errors.push("elastic_only scene forbids spin_torques and oersted_fields".to_string());
+        }
+    }
     if !errors.is_empty() {
         return Err(SceneDocumentValidationError::new(errors.join("\n")));
     }

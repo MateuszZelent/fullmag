@@ -545,6 +545,9 @@ pub(crate) fn normalized_runtime_element_markers(plan: &FemPlanIR) -> Result<Vec
 }
 
 fn normalized_fem_plan_for_runtime(plan: &FemPlanIR) -> Result<FemPlanIR, RunError> {
+    if plan.is_elastic_only() {
+        return Ok(plan.clone());
+    }
     let normalized_markers = normalized_runtime_element_markers(plan)?;
     let mut normalized = plan.clone();
     normalized.mesh.element_markers = normalized_markers;
@@ -562,6 +565,9 @@ fn validate_runtime_initial_magnetization(plan: &FemPlanIR) -> Result<(), RunErr
                 plan.mesh.cell_count()
             ),
         });
+    }
+    if plan.is_elastic_only() {
+        return Ok(());
     }
     if plan.initial_magnetization.len() != node_count {
         return Err(RunError {
@@ -816,6 +822,9 @@ const FEM_GPU_RELAXATION_CPU_ONLY_FALLBACK_REASON: &str = "fem_gpu_relaxation_al
 const FEM_GPU_RK_PLAN_INELIGIBLE_FALLBACK_REASON: &str = "fem_gpu_rk_plan_ineligible";
 
 fn fem_gpu_cpu_only_relaxation_algorithm(plan: &FemPlanIR) -> Option<RelaxationAlgorithmIR> {
+    if plan.is_elastic_only() {
+        return None;
+    }
     let algorithm = plan.relaxation.as_ref()?.algorithm;
     crate::fem::relax::algorithm::requires_cpu_mfem_relaxation_lane(algorithm).then_some(algorithm)
 }
@@ -845,6 +854,9 @@ fn fem_gpu_relaxation_cpu_only_error(algorithm: RelaxationAlgorithmIR) -> RunErr
 }
 
 fn fem_gpu_rk_plan_ineligible_message(plan: &FemPlanIR) -> Option<String> {
+    if plan.is_elastic_only() {
+        return None;
+    }
     crate::fem::engine::gpu_rk_plan_preflight_block_reason(plan).map(|reason| {
         format!(
             "native FEM GPU explicit RK plan is ineligible: {reason} \
@@ -2549,6 +2561,205 @@ pub(crate) fn execute_fem_in_mode<'a>(
     )
 }
 
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn execute_pure_elastic_native_fem(
+    engine: FemEngine,
+    plan: &FemPlanIR,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    artifact_writer: Option<ArtifactPipelineSender>,
+) -> Result<ExecutedRun, RunError> {
+    let Some(mech) = plan.mechanics.as_ref() else {
+        return Err(RunError {
+            message: "FEM elastic_only plan missing resolved FemMechanicalPlanIR".to_string(),
+        });
+    };
+    let use_gpu = engine == FemEngine::NativeGpu;
+    let mut exec_plan = plan.clone();
+    exec_plan.mfem_device_string = Some(if use_gpu { "cuda" } else { "cpu" }.to_string());
+    let mut backend = crate::native_fem::NativeFemBackend::create(&exec_plan)?;
+    let (mfem_version, hypre_version) = if use_gpu {
+        let build_info = crate::native_fem::strict_gpu_runtime_build_info()?;
+        (Some(build_info.mfem_version), Some(build_info.hypre_version))
+    } else {
+        (None, None)
+    };
+    let mut provenance = ExecutionProvenance {
+        execution_engine: if use_gpu {
+            "fem_native_gpu".to_string()
+        } else {
+            "fem_cpu_native".to_string()
+        },
+        precision: "double".to_string(),
+        uses_cuda_kernels: Some(use_gpu),
+        mfem_version,
+        hypre_version,
+        fem_mech_submesh_node_indices: Some(backend.copy_mech_vertex_to_parent()?),
+        ..ExecutionProvenance::default()
+    };
+    let mut artifacts = match artifact_writer {
+        Some(writer) => crate::artifact_pipeline::ArtifactRecorder::streaming(
+            provenance.clone(),
+            writer,
+        ),
+        None => crate::artifact_pipeline::ArtifactRecorder::in_memory(provenance.clone()),
+    };
+    let start_time_s = exec_plan.time_stage.start_time_s;
+    let mut field_schedules = crate::schedules::collect_field_schedules(outputs)?;
+    for sched in &mut field_schedules {
+        sched.next_time = start_time_s;
+    }
+    let mut last_sampled_steps: Vec<Option<u64>> = vec![None; field_schedules.len()];
+    let mut steps = Vec::new();
+    let wall_start = std::time::Instant::now();
+
+    let build_stats = |backend: &crate::native_fem::NativeFemBackend,
+                       step: u64,
+                       time: f64,
+                       dt: f64|
+     -> Result<StepStats, RunError> {
+        let mut s = StepStats {
+            step,
+            time,
+            dt,
+            wall_time_ns: wall_start.elapsed().as_nanos() as u64,
+            ..StepStats::default()
+        };
+        backend.populate_mechanics_step_stats(&mut s)?;
+        s.e_total = s.e_el + s.e_kin_el;
+        Ok(s)
+    };
+
+    let record_fields = |backend: &crate::native_fem::NativeFemBackend,
+                         names: &[String],
+                         step: u64,
+                         time: f64,
+                         solver_dt: f64,
+                         artifacts: &mut crate::artifact_pipeline::ArtifactRecorder|
+     -> Result<(), RunError> {
+        for name in names {
+            let snap = backend.copy_mechanics_field_snapshot(name, step, time, solver_dt)?;
+            artifacts.record_field_snapshot(snap)?;
+        }
+        Ok(())
+    };
+
+    if exec_plan.relaxation.is_some()
+        || mech.mode == fullmag_ir::FemMechanicalModeIR::QuasistaticElasticity
+    {
+        backend.solve_mech_quasistatic(start_time_s)?;
+        let stats = build_stats(&backend, 1, start_time_s, 0.0)?;
+        artifacts.record_scalar(&stats)?;
+        steps.push(stats);
+        let all_names: Vec<String> = field_schedules.iter().map(|s| s.name.clone()).collect();
+        record_fields(&backend, &all_names, 1, start_time_s, 0.0, &mut artifacts)?;
+    } else {
+        let end_time_s = start_time_s + until_seconds.max(0.0);
+        let dt_nominal = exec_plan
+            .fixed_timestep
+            .or(mech.mechanical_dt)
+            .unwrap_or(1.0e-13)
+            .max(1.0e-21);
+
+        let stats0 = build_stats(&backend, 0, start_time_s, dt_nominal)?;
+        artifacts.record_scalar(&stats0)?;
+        steps.push(stats0);
+        let mut due_init = Vec::new();
+        for (idx, sched) in field_schedules.iter_mut().enumerate() {
+            if crate::schedules::is_due(start_time_s, sched.next_time) {
+                due_init.push(sched.name.clone());
+                last_sampled_steps[idx] = Some(0);
+                sched.last_sampled_time = Some(start_time_s);
+                if sched.every_seconds > 0.0 {
+                    sched.next_time = start_time_s + sched.every_seconds;
+                } else {
+                    sched.next_time = f64::INFINITY;
+                }
+            }
+        }
+        record_fields(
+            &backend,
+            &due_init,
+            0,
+            start_time_s,
+            dt_nominal,
+            &mut artifacts,
+        )?;
+
+        let mut t = start_time_s;
+        let mut step_count = 0u64;
+        let mut last_dt = dt_nominal;
+        while t + 1.0e-15 * end_time_s.abs().max(1.0) < end_time_s {
+            let dt_step = dt_nominal.min(end_time_s - t);
+            if dt_step <= 0.0 {
+                break;
+            }
+            backend.step_mech_only(t, dt_step)?;
+            t += dt_step;
+            step_count += 1;
+            last_dt = dt_step;
+
+            let stats = build_stats(&backend, step_count, t, dt_step)?;
+            artifacts.record_scalar(&stats)?;
+            steps.push(stats);
+
+            let mut due_names = Vec::new();
+            for (idx, sched) in field_schedules.iter_mut().enumerate() {
+                if crate::schedules::is_due(t, sched.next_time) {
+                    due_names.push(sched.name.clone());
+                    last_sampled_steps[idx] = Some(step_count);
+                    sched.last_sampled_time = Some(t);
+                    if sched.every_seconds > 0.0 {
+                        while sched.next_time <= t + 1.0e-15 * t.abs().max(1.0) {
+                            sched.next_time += sched.every_seconds;
+                        }
+                    } else {
+                        sched.next_time = f64::INFINITY;
+                    }
+                }
+            }
+            record_fields(&backend, &due_names, step_count, t, dt_step, &mut artifacts)?;
+        }
+
+        let missing_final: Vec<String> = field_schedules
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| last_sampled_steps[*idx] != Some(step_count))
+            .map(|(_, s)| s.name.clone())
+            .collect();
+        record_fields(
+            &backend,
+            &missing_final,
+            step_count,
+            t,
+            last_dt,
+            &mut artifacts,
+        )?;
+    }
+
+    let resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
+    provenance.resolved_linear_solver = resolved_solver;
+    let completion = crate::relaxation::resolve_stage_completion(
+        crate::types::RunStatus::Completed,
+        exec_plan.relaxation.as_ref(),
+        crate::relaxation::RelaxationCompletionMetrics::default(),
+    );
+    let (field_snapshots, field_snapshot_count, _rec_prov) = artifacts.finish();
+    Ok(ExecutedRun {
+        result: crate::types::RunResult {
+            status: crate::types::RunStatus::Completed,
+            steps,
+            final_magnetization: Vec::new(),
+            completion: Some(completion),
+        },
+        initial_magnetization: Vec::new(),
+        field_snapshots,
+        field_snapshot_count,
+        auxiliary_artifacts: Vec::new(),
+        provenance,
+    })
+}
+
 pub(crate) fn execute_fem_with_context_in_mode<'a>(
     engine: FemEngine,
     plan: &FemPlanIR,
@@ -2565,6 +2776,17 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     let _ = physics_execution_context;
     let normalized_plan = normalized_fem_plan_for_runtime(plan)?;
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    if normalized_plan.is_elastic_only() {
+        let _ = (stage_context, live, physics_execution_context, execution_mode);
+        return execute_pure_elastic_native_fem(
+            engine,
+            &normalized_plan,
+            until_seconds,
+            outputs,
+            artifact_writer,
+        );
+    }
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     let mut normalized_plan = normalized_plan;
     reject_frozen_spins_fem_plan_execution(&normalized_plan)?;

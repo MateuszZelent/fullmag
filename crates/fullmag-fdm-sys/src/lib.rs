@@ -2769,6 +2769,15 @@ extern "C" {
         handle: *mut fullmag_fdm_backend,
         time_s: f64,
     ) -> i32;
+    pub fn fullmag_fdm_context_create_elastic_only_v1(
+        precision: u32,
+        out_handle: *mut *mut fullmag_fdm_backend,
+    ) -> i32;
+    pub fn fullmag_fdm_backend_step_mech_only_v1(
+        handle: *mut fullmag_fdm_backend,
+        start_time_s: f64,
+        dt_s: f64,
+    ) -> i32;
     pub fn fullmag_fdm_gpu_mechanics_probe_v1(
         case_name: *const c_char,
         out_json: *mut c_char,

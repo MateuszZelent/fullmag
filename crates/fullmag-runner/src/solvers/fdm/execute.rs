@@ -139,6 +139,42 @@ pub(crate) fn execute_fdm_in_mode_with_terminal_context<'a>(
         }
     }
     let mut executed = match engine {
+        FdmEngine::CpuReference if plan.is_elastic_only() => {
+            let prov = crate::types::ExecutionProvenance {
+                execution_engine: "fdm_cpu_reference".to_string(),
+                precision: "double".to_string(),
+                ..crate::types::ExecutionProvenance::default()
+            };
+            let recorder = match artifact_writer {
+                Some(writer) => crate::artifact_pipeline::ArtifactRecorder::streaming(prov, writer),
+                None => crate::artifact_pipeline::ArtifactRecorder::in_memory(prov),
+            };
+            crate::fdm::cpu::elastodynamics_driver::execute_pure_elastic_fdm_cpu(
+                plan,
+                until_seconds,
+                outputs,
+                recorder,
+                "fdm_cpu_reference",
+            )
+        }
+        FdmEngine::CpuNativeHpc if plan.is_elastic_only() => {
+            let prov = crate::types::ExecutionProvenance {
+                execution_engine: "fdm_cpu_native_hpc".to_string(),
+                precision: "double".to_string(),
+                ..crate::types::ExecutionProvenance::default()
+            };
+            let recorder = match artifact_writer {
+                Some(writer) => crate::artifact_pipeline::ArtifactRecorder::streaming(prov, writer),
+                None => crate::artifact_pipeline::ArtifactRecorder::in_memory(prov),
+            };
+            crate::fdm::cpu::elastodynamics_driver::execute_pure_elastic_fdm_cpu(
+                plan,
+                until_seconds,
+                outputs,
+                recorder,
+                "fdm_cpu_native_hpc",
+            )
+        }
         FdmEngine::CpuReference => cpu_reference::execute_reference_fdm_with_terminal_context(
             plan, until_seconds, outputs, live, artifact_writer, None, terminal,
         ),

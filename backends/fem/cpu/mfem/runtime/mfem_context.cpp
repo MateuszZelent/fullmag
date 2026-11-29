@@ -403,6 +403,10 @@ bool context_upload_mfem_exchange_to_gpu_state(Context &ctx, std::string &error)
     }
     auto *exchange_form = static_cast<mfem::BilinearForm *>(ctx.exchange.mfem.exchange_form);
     if (exchange_form == nullptr) {
+        if (!ctx.exchange.enabled) {
+            // Pure-phonon (elastic_only) or zero-exchange context has no MFEM exchange form to upload.
+            return true;
+        }
         error = "legacy sparse exchange GPU upload requested without MFEM exchange form";
         return false;
     }

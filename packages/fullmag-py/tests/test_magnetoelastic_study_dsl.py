@@ -1227,3 +1227,102 @@ study.stages.add_run(1e-12, stage_id="dyn", mechanics="elastodynamics")
     loaded_2 = load_problem_from_script(p2, lightweight_assets=True)
     ir_2 = _norm_ir_for_roundtrip(loaded_2.stages[0].problem.to_ir(include_geometry_assets=False))
     assert ir_2 == ir_1
+
+
+def test_elastic_only_zero_magnet_study_roundtrip_and_defaults(tmp_path: Path) -> None:
+    src = """import fullmag as fm
+study = fm.study("elastic_only_unit_rt")
+study.engine("fdm")
+study.device("cpu", precision="double")
+study.mode("strict")
+plate = study.solid(fm.Box(80e-9, 80e-9, 40e-9), name="SiO2_plate", object_id="sio2")
+plate.elasticity = fm.Elasticity(symmetry="isotropic", rho=2200.0, E=73e9, nu=0.17)
+plate.mechanical_bc.traction_free(faces=("z-", "z+"))
+study.pbc(x=1, y=1, z=0)
+study.cell(20e-9, 20e-9, 10e-9)
+study.save("u", every=1e-12)
+study.save("E_el", every=1e-12)
+study.stages.add_run(5e-12, stage_id="dyn", mechanics="elastodynamics", mechanical_dt=5e-13)
+"""
+    p1 = tmp_path / "elastic_only_1.py"
+    p1.write_text(src, encoding="utf-8")
+    loaded_1 = load_problem_from_script(p1, lightweight_assets=True)
+    ir_1 = _norm_ir_for_roundtrip(loaded_1.stages[0].problem.to_ir(include_geometry_assets=False))
+    assert ir_1["magnets"] == []
+    assert len(ir_1["elasticity_modules"]) == 1
+
+    scene = json.loads(json.dumps(build_scene_document_from_builder(export_builder_draft(loaded_1))))
+    rendered = render_scene_document_as_script(scene)
+    p2 = tmp_path / "elastic_only_2.py"
+    p2.write_text(rendered, encoding="utf-8")
+    loaded_2 = load_problem_from_script(p2, lightweight_assets=True)
+    ir_2 = _norm_ir_for_roundtrip(loaded_2.stages[0].problem.to_ir(include_geometry_assets=False))
+    assert ir_2 == ir_1
+
+
+def test_elastic_only_fail_closed_rejects_magnetic_terms_couplings_and_outputs() -> None:
+    from fullmag.model.energy import BulkDMI, Demag, Exchange, InterfacialDMI, Zeeman
+    from fullmag.model.mechanics import (
+        Elasticity,
+        MagnetoelasticCoupling,
+        ObjectElasticityModule,
+        ObjectMagnetoelasticModule,
+    )
+    from fullmag.model.problem import Problem
+    from fullmag.model.study import LLG, SaveField, SaveScalar, TimeEvolution
+
+    solid_box = fm.Box(40e-9, 40e-9, 40e-9, name="sio2_geom")
+    el_mod = ObjectElasticityModule(
+        id="sio2:elasticity",
+        object_id="sio2",
+        elasticity=Elasticity(symmetry="isotropic", rho=2200.0, E=73e9, nu=0.17),
+    )
+
+    def make_prob(**overrides: object) -> Problem:
+        kw = dict(
+            name="elastic_only_fc",
+            magnets=(),
+            energy=(),
+            study=TimeEvolution(
+                dynamics=LLG(fixed_timestep=1e-13),
+                outputs=[SaveField(field="u", every=1e-12)],
+                mechanics="elastodynamics",
+            ),
+            auxiliary_geometries=(solid_box,),
+            auxiliary_geometry_roles={"sio2_geom": "solid"},
+            auxiliary_geometry_object_ids={"sio2_geom": "sio2"},
+            elasticity_modules=(el_mod,),
+        )
+        kw.update(overrides)
+        return Problem(**kw)  # type: ignore[arg-type]
+
+    assert make_prob().to_ir(include_geometry_assets=False)["magnets"] == []
+
+    for term in (Exchange(), Demag(), Zeeman(B=(0.0, 0.0, 0.1)), InterfacialDMI(D=1e-3), BulkDMI(D=1e-3)):
+        with pytest.raises(ValueError, match="elastic_only"):
+            make_prob(energy=(term,))
+
+    with pytest.raises(ValueError, match="elastic_only"):
+        make_prob(
+            magnetoelastic_modules=(
+                ObjectMagnetoelasticModule(
+                    id="sio2:mel",
+                    object_id="sio2",
+                    coupling=MagnetoelasticCoupling(kind="cubic", name="mel", B1=1e5, B2=1e5),
+                ),
+            )
+        )
+
+    for bad_out in (
+        SaveField(field="m", every=1e-12),
+        SaveField(field="H_demag", every=1e-12),
+        SaveScalar(scalar="E_ex", every=1e-12),
+    ):
+        with pytest.raises(ValueError, match="elastic_only"):
+            make_prob(
+                study=TimeEvolution(
+                    dynamics=LLG(fixed_timestep=1e-13),
+                    outputs=[bad_out],
+                    mechanics="elastodynamics",
+                )
+            )

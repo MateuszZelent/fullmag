@@ -1467,6 +1467,13 @@ fn shared_domain_region_entries_for_problem(
                     .find(|magnet| magnet.region == region.name)
             })
             .map(&canonical_magnet_owner_id)
+            .or_else(|| {
+                problem
+                    .physics_objects
+                    .iter()
+                    .find(|obj| obj.geometry_id == geometry_name || obj.object_id == geometry_name)
+                    .map(|obj| obj.object_id.clone())
+            })
             .unwrap_or_else(|| geometry_name.to_string())
     };
     let canonical_owner_for_region = |owner_object: &str| {

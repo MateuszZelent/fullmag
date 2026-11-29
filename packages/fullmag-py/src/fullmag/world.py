@@ -3508,7 +3508,7 @@ class EigenmodesStageSpec:
     frequency_min: float | None = None
     frequency_max: float | None = None
     operator: str = "linearized_llg"
-    include_demag: bool = True
+    include_demag: bool | None = None
     equilibrium_source: str = "relax"
     equilibrium_artifact: str | None = None
     normalization: str = "unit_l2"
@@ -3520,7 +3520,7 @@ class EigenmodesStageSpec:
     magnetostatic_bc: str = "open"
     solver_policy: FemEigenSolverPolicy | None = None
     equilibrium_acceptance: str = "certified"
-    include_mechanics: bool = False
+    include_mechanics: bool | None = None
     equilibrium_mechanics: EquilibriumMechanicalState | None = None
     mechanical_damping_policy: str | None = None
 
@@ -3528,10 +3528,10 @@ class EigenmodesStageSpec:
 @dataclass(frozen=True, slots=True)
 class FrequencyResponseStageSpec:
     frequencies_hz: Sequence[float]
-    excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    excitation_field_au_per_m: tuple[float, float, float] | None = None
     excitation_phase_rad: float = 0.0
-    observable: str = "susceptibility_tensor"
-    include_demag: bool = True
+    observable: str | None = None
+    include_demag: bool | None = None
     equilibrium_source: str = "provided"
     equilibrium_artifact: str | None = None
     normalization: str = "unit_l2"
@@ -3541,7 +3541,7 @@ class FrequencyResponseStageSpec:
     bc: str | dict[str, object] = "free"
     magnetostatic_bc: str = "open"
     solver_policy: FrequencyResponseSolverPolicy | None = None
-    include_mechanics: bool = False
+    include_mechanics: bool | None = None
     equilibrium_mechanics: EquilibriumMechanicalState | None = None
     mechanical_damping_policy: str | None = None
 
@@ -3980,7 +3980,7 @@ def eigenmodes_stage(
     frequency_min: float | None = None,
     frequency_max: float | None = None,
     operator: str = "linearized_llg",
-    include_demag: bool = True,
+    include_demag: bool | None = None,
     equilibrium_source: str = "relax",
     equilibrium_artifact: str | None = None,
     normalization: str = "unit_l2",
@@ -3994,7 +3994,7 @@ def eigenmodes_stage(
     solver_max_outer_iterations: int | None = None,
     solver_max_linear_iterations: int | None = None,
     equilibrium_acceptance: str = "certified",
-    include_mechanics: bool = False,
+    include_mechanics: bool | None = None,
     equilibrium_mechanics: EquilibriumMechanicalState | None = None,
     mechanical_damping_policy: str | None = None,
 ) -> EigenmodesStageSpec:
@@ -4032,10 +4032,10 @@ def eigenmodes_stage(
 def frequency_response_stage(
     *,
     frequencies_hz: Sequence[float],
-    excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    excitation_field_au_per_m: tuple[float, float, float] | None = None,
     excitation_phase_rad: float = 0.0,
-    observable: str = "susceptibility_tensor",
-    include_demag: bool = True,
+    observable: str | None = None,
+    include_demag: bool | None = None,
     equilibrium_source: str = "provided",
     equilibrium_artifact: str | None = None,
     normalization: str = "unit_l2",
@@ -4050,7 +4050,7 @@ def frequency_response_stage(
     solver_max_iterations: int | None = None,
     solver_restart_iterations: int | None = None,
     MAX_ITERATIONS: int | None = None,
-    include_mechanics: bool = False,
+    include_mechanics: bool | None = None,
     equilibrium_mechanics: EquilibriumMechanicalState | None = None,
     mechanical_damping_policy: str | None = None,
 ) -> FrequencyResponseStageSpec:
@@ -4968,13 +4968,31 @@ class StudyStagesBuilder:
         mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
     ) -> RelaxStageBuilder:
         resolved_id = self._allocate_stage_id("relax", stage_id)
+        is_elastic_only = (
+            not _state._magnets
+            and any(solid._elasticity is not None for solid in _state._solids)
+        )
+        resolved_algorithm = algorithm
+        resolved_mechanics = mechanics
+        if is_elastic_only:
+            if resolved_mechanics == "none":
+                resolved_mechanics = "quasistatic"
+            if (
+                resolved_algorithm == "llg_overdamped"
+                and solver is None
+                and dt is None
+                and max_error is None
+                and max_err is None
+                and adaptive_timestep is None
+            ):
+                resolved_algorithm = "projected_gradient_bb"
         captured_stage = _capture_stage(
             relax_stage(
                 tol=tol,
                 tolA=tolA,
                 tolT=tolT,
                 max_steps=max_steps,
-                algorithm=algorithm,
+                algorithm=resolved_algorithm,
                 energy_tolerance=energy_tolerance,
                 max_relaxation_time_s=max_relaxation_time_s,
                 max_pseudotime_s=max_pseudotime_s,
@@ -4990,7 +5008,7 @@ class StudyStagesBuilder:
                 adaptive_timestep=adaptive_timestep,
                 field_refresh=field_refresh,
                 stop=stop,
-                mechanics=mechanics,
+                mechanics=resolved_mechanics,
                 elastic_rtol=elastic_rtol,
                 mechanical_solver=mechanical_solver,
             )
@@ -5578,7 +5596,7 @@ class StudyStagesBuilder:
         frequency_min: float | None = None,
         frequency_max: float | None = None,
         operator: str = "linearized_llg",
-        include_demag: bool = True,
+        include_demag: bool | None = None,
         equilibrium_source: str = "relax",
         equilibrium_artifact: str | None = None,
         normalization: str = "unit_l2",
@@ -5592,7 +5610,7 @@ class StudyStagesBuilder:
         solver_max_outer_iterations: int | None = None,
         solver_max_linear_iterations: int | None = None,
         equilibrium_acceptance: str = "certified",
-        include_mechanics: bool = False,
+        include_mechanics: bool | None = None,
         equilibrium_mechanics: EquilibriumMechanicalState | None = None,
         mechanical_damping_policy: str | None = None,
     ) -> "StudyStagesBuilder":
@@ -5630,10 +5648,10 @@ class StudyStagesBuilder:
         self,
         *,
         frequencies_hz: Sequence[float],
-        excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0),
+        excitation_field_au_per_m: tuple[float, float, float] | None = None,
         excitation_phase_rad: float = 0.0,
-        observable: str = "susceptibility_tensor",
-        include_demag: bool = True,
+        observable: str | None = None,
+        include_demag: bool | None = None,
         equilibrium_source: str = "provided",
         equilibrium_artifact: str | None = None,
         normalization: str = "unit_l2",
@@ -5648,7 +5666,7 @@ class StudyStagesBuilder:
         solver_max_iterations: int | None = None,
         solver_restart_iterations: int | None = None,
         MAX_ITERATIONS: int | None = None,
-        include_mechanics: bool = False,
+        include_mechanics: bool | None = None,
         equilibrium_mechanics: EquilibriumMechanicalState | None = None,
         mechanical_damping_policy: str | None = None,
     ) -> "StudyStagesBuilder":
@@ -8007,7 +8025,7 @@ class StudyBuilder:
         frequency_min: float | None = None,
         frequency_max: float | None = None,
         operator: str = "linearized_llg",
-        include_demag: bool = True,
+        include_demag: bool | None = None,
         equilibrium_source: str = "relax",
         equilibrium_artifact: str | None = None,
         normalization: str = "unit_l2",
@@ -8017,6 +8035,7 @@ class StudyBuilder:
         bias_field_sweep: BiasFieldSweep | None = None,
         bc: str = "free",
         magnetostatic_bc: str = "open",
+        include_mechanics: bool | None = None,
     ) -> Any:
         return eigenmodes(
             count=count,
@@ -8035,16 +8054,17 @@ class StudyBuilder:
             bias_field_sweep=bias_field_sweep,
             bc=bc,
             magnetostatic_bc=magnetostatic_bc,
+            include_mechanics=include_mechanics,
         )
 
     def frequency_response(
         self,
         *,
         frequencies_hz: Sequence[float],
-        excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0),
+        excitation_field_au_per_m: tuple[float, float, float] | None = None,
         excitation_phase_rad: float = 0.0,
-        observable: str = "susceptibility_tensor",
-        include_demag: bool = True,
+        observable: str | None = None,
+        include_demag: bool | None = None,
         equilibrium_source: str = "provided",
         equilibrium_artifact: str | None = None,
         normalization: str = "unit_l2",
@@ -8059,6 +8079,7 @@ class StudyBuilder:
         solver_max_iterations: int | None = None,
         solver_restart_iterations: int | None = None,
         MAX_ITERATIONS: int | None = None,
+        include_mechanics: bool | None = None,
     ) -> Any:
         return frequency_response(
             frequencies_hz=frequencies_hz,
@@ -8080,6 +8101,7 @@ class StudyBuilder:
             solver_max_iterations=solver_max_iterations,
             solver_restart_iterations=solver_restart_iterations,
             MAX_ITERATIONS=MAX_ITERATIONS,
+            include_mechanics=include_mechanics,
         )
 
 
@@ -8087,10 +8109,10 @@ class StudyBuilder:
 def frequency_response(
     *,
     frequencies_hz: Sequence[float],
-    excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    excitation_field_au_per_m: tuple[float, float, float] | None = None,
     excitation_phase_rad: float = 0.0,
-    observable: str = "susceptibility_tensor",
-    include_demag: bool = True,
+    observable: str | None = None,
+    include_demag: bool | None = None,
     equilibrium_source: str = "provided",
     equilibrium_artifact: str | None = None,
     normalization: str = "unit_l2",
@@ -8105,6 +8127,7 @@ def frequency_response(
     solver_max_iterations: int | None = None,
     solver_restart_iterations: int | None = None,
     MAX_ITERATIONS: int | None = None,
+    include_mechanics: bool | None = None,
 ) -> Any:
     """Build the problem and queue/run a driven frequency-response analysis."""
     from fullmag.runtime import Simulation
@@ -8133,6 +8156,7 @@ def frequency_response(
         frequency_spin_wave_bc=bc,
         frequency_magnetostatic_bc=magnetostatic_bc,
         frequency_solver_policy=solver_policy,
+        frequency_include_mechanics=include_mechanics,
     )
 
     if _capture_binding.current().enabled:
@@ -8505,7 +8529,7 @@ def _configure_object_mesh_defaults(
         if any(
             value is not None
             for value in (hmax, hmin, maximum_element_size, minimum_element_size)
-        ) or _state._default_mesh_spec.is_configured():
+        ) or replace(_state._default_mesh_spec, periodic_pair_ids=[]).is_configured():
             raise ValueError(
                 "cell_size cannot be combined with maximum_element_size, "
                 "minimum_element_size, hmax, hmin, or other FEM mesh controls"
@@ -9109,6 +9133,25 @@ def _resolve_flat_fem_hint() -> FEM | None:
 
     fem_backend_requested = s._backend in {"fem", "hybrid"}
     explicit_mesh_api = _mesh_api_explicitly_declared()
+    if s._backend == "fdm" and (
+        s._domain_mesh_source is None
+        and s._frozen_magnetic_submesh_source is None
+        and s._hmax is None
+        and s._fem_order is None
+        and s._mesh_source is None
+        and s._default_mesh_spec.hmax is None
+        and s._default_mesh_spec.order is None
+        and s._default_mesh_spec.source is None
+        and not s._default_mesh_spec.build_requested
+        and not any(
+            h._mesh_spec.hmax is not None
+            or h._mesh_spec.order is not None
+            or h._mesh_spec.source is not None
+            or h._mesh_spec.build_requested
+            for h in [*s._magnets, *s._auxiliary_mesh_owners.values()]
+        )
+    ):
+        return None
     if not fem_backend_requested and not explicit_mesh_api:
         # Pure FDM/auto paths with no FEM mesh declarations should not be
         # forced through FEM maximum-element-size validation.
@@ -9269,11 +9312,17 @@ def _resolve_flat_fem_hint() -> FEM | None:
             "No explicit FEM mesh maximum_element_size configured; falling back to implicit auto mesh-size heuristic"
         )
 
-    # Resolve "auto" sentinel → exchange-length-based float
+    # Resolve "auto" sentinel → exchange-length-based float (or elastic-solid default when elastic_only)
     if resolved_hmax == "auto":
-        resolved_hmax = _estimate_auto_hmax()
+        if not s._magnets and any(h._elasticity is not None for h in s._solids):
+            resolved_hmax = 5e-9
+        else:
+            resolved_hmax = _estimate_auto_hmax()
     if resolved_fem_hint_hmax == "auto":
-        resolved_fem_hint_hmax = _estimate_auto_hmax()
+        if not s._magnets and any(h._elasticity is not None for h in s._solids):
+            resolved_fem_hint_hmax = 5e-9
+        else:
+            resolved_fem_hint_hmax = _estimate_auto_hmax()
 
     return FEM(
         order=shared_order or 1,
@@ -10922,7 +10971,7 @@ def _build_problem(
     eigen_frequency_min: float | None = None,
     eigen_frequency_max: float | None = None,
     eigen_operator: str = "linearized_llg",
-    eigen_include_demag: bool = True,
+    eigen_include_demag: bool | None = None,
     eigen_equilibrium_source: str = "relax",
     eigen_equilibrium_artifact: str | None = None,
     eigen_normalization: str = "unit_l2",
@@ -10934,14 +10983,14 @@ def _build_problem(
     eigen_magnetostatic_bc: str = "open",
     eigen_solver_policy: FemEigenSolverPolicy | None = None,
     eigen_equilibrium_acceptance: str = "certified",
-    eigen_include_mechanics: bool = False,
+    eigen_include_mechanics: bool | None = None,
     eigen_equilibrium_mechanics: EquilibriumMechanicalState | None = None,
     eigen_mechanical_damping_policy: str | None = None,
     frequency_frequencies_hz: Sequence[float] = (1.0e9,),
-    frequency_excitation_field_au_per_m: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    frequency_excitation_field_au_per_m: tuple[float, float, float] | None = None,
     frequency_excitation_phase_rad: float = 0.0,
-    frequency_observable: str = "susceptibility_tensor",
-    frequency_include_demag: bool = True,
+    frequency_observable: str | None = None,
+    frequency_include_demag: bool | None = None,
     frequency_equilibrium_source: str = "provided",
     frequency_equilibrium_artifact: str | None = None,
     frequency_normalization: str = "unit_l2",
@@ -10951,7 +11000,7 @@ def _build_problem(
     frequency_spin_wave_bc: str | dict[str, object] = "free",
     frequency_magnetostatic_bc: str = "open",
     frequency_solver_policy: FrequencyResponseSolverPolicy | None = None,
-    frequency_include_mechanics: bool = False,
+    frequency_include_mechanics: bool | None = None,
     frequency_equilibrium_mechanics: EquilibriumMechanicalState | None = None,
     frequency_mechanical_damping_policy: str | None = None,
     hysteresis_spec: Any = None,
@@ -10971,8 +11020,22 @@ def _build_problem(
     _validate_current_compute_resources_runtime_intent()
 
     # ── Validate ──
-    field_only = study_kind == "field_only" or (not s._magnets and study_kind == "time_evolution")
-    if not s._magnets and study_kind != "antenna_field_solve" and not (field_only and s._auxiliary_geometries):
+    has_solid_elasticity = any(solid_handle._elasticity is not None for solid_handle in s._solids)
+    elastic_only = (
+        not s._magnets
+        and study_kind not in ("field_only", "antenna_field_solve")
+        and has_solid_elasticity
+    )
+    field_only = (
+        study_kind == "field_only"
+        or (not s._magnets and not elastic_only and study_kind == "time_evolution")
+    )
+    if (
+        not s._magnets
+        and not elastic_only
+        and study_kind != "antenna_field_solve"
+        and not (field_only and s._auxiliary_geometries)
+    ):
         raise ValueError("No magnets defined — call fm.geometry(...) first")
 
     dind = _uniform_material_dmi_coefficient(s._magnets, "Dind")
@@ -11003,10 +11066,17 @@ def _build_problem(
 
     # Study pipelines start with autosave disabled. Flat scripts retain the
     # historical default unless they explicitly configure or clear outputs.
-    default_outputs = [
-        SaveField(field="m", every=1e-12),
-        SaveScalar(scalar="E_total", every=1e-12),
-    ]
+    default_outputs = (
+        [
+            SaveField(field="u", every=1e-12),
+            SaveScalar(scalar="E_el", every=1e-12),
+        ]
+        if elastic_only
+        else [
+            SaveField(field="m", every=1e-12),
+            SaveScalar(scalar="E_total", every=1e-12),
+        ]
+    )
     outputs = (
         list(s._outputs)
         if s._outputs_explicit
@@ -11194,6 +11264,16 @@ def _build_problem(
     elif study_kind == "eigenmodes":
         if not eigen_outputs:
             eigen_outputs = [SaveSpectrum()]
+        resolved_eigen_include_demag = (
+            (False if elastic_only else True)
+            if eigen_include_demag is None
+            else eigen_include_demag
+        )
+        resolved_eigen_include_mechanics = (
+            (True if elastic_only else False)
+            if eigen_include_mechanics is None
+            else eigen_include_mechanics
+        )
         study = Eigenmodes(
             outputs=eigen_outputs,
             count=eigen_count,
@@ -11202,7 +11282,7 @@ def _build_problem(
             frequency_min=eigen_frequency_min,
             frequency_max=eigen_frequency_max,
             operator=eigen_operator,
-            include_demag=eigen_include_demag,
+            include_demag=resolved_eigen_include_demag,
             equilibrium_source=eigen_equilibrium_source,
             equilibrium_artifact=eigen_equilibrium_artifact,
             normalization=eigen_normalization,
@@ -11214,21 +11294,41 @@ def _build_problem(
             bias_field_sweep=eigen_bias_field_sweep,
             solver_policy=eigen_solver_policy,
             equilibrium_acceptance=eigen_equilibrium_acceptance,
-            include_mechanics=eigen_include_mechanics,
+            include_mechanics=resolved_eigen_include_mechanics,
             equilibrium_mechanics=eigen_equilibrium_mechanics,
             mechanical_damping_policy=eigen_mechanical_damping_policy,
             dynamics=dynamics,
         )
     elif study_kind == "frequency_response":
+        resolved_fr_observable = (
+            ("u_complex" if elastic_only else "susceptibility_tensor")
+            if frequency_observable is None
+            else frequency_observable
+        )
+        resolved_fr_excitation = (
+            ((0.0, 0.0, 0.0) if elastic_only else (0.0, 0.0, 1.0))
+            if frequency_excitation_field_au_per_m is None
+            else frequency_excitation_field_au_per_m
+        )
+        resolved_fr_include_demag = (
+            (False if elastic_only else True)
+            if frequency_include_demag is None
+            else frequency_include_demag
+        )
+        resolved_fr_include_mechanics = (
+            (True if elastic_only else False)
+            if frequency_include_mechanics is None
+            else frequency_include_mechanics
+        )
         frequency_outputs = [*response_outputs, *eigen_outputs]
         if not frequency_outputs:
-            frequency_outputs = [SaveResponse(frequency_observable)]
+            frequency_outputs = [SaveResponse(resolved_fr_observable)]
         study = FrequencyResponse(
             outputs=frequency_outputs,
             frequencies_hz=frequency_frequencies_hz,
-            excitation_field_au_per_m=frequency_excitation_field_au_per_m,
+            excitation_field_au_per_m=resolved_fr_excitation,
             excitation_phase_rad=frequency_excitation_phase_rad,
-            include_demag=frequency_include_demag,
+            include_demag=resolved_fr_include_demag,
             equilibrium_source=frequency_equilibrium_source,
             equilibrium_artifact=frequency_equilibrium_artifact,
             normalization=frequency_normalization,
@@ -11238,7 +11338,7 @@ def _build_problem(
             solver_policy=frequency_solver_policy,
             k_sampling=frequency_k_sampling,
             k_vector=frequency_k_vector,
-            include_mechanics=frequency_include_mechanics,
+            include_mechanics=resolved_fr_include_mechanics,
             equilibrium_mechanics=frequency_equilibrium_mechanics,
             mechanical_damping_policy=frequency_mechanical_damping_policy,
             dynamics=dynamics,
@@ -11465,7 +11565,7 @@ def _guard_profile_direct_execution() -> None:
 
 
 def _require_magnets_for_run() -> None:
-    if not _state._magnets:
+    if not _state._magnets and not any(h._elasticity is not None for h in _state._solids):
         raise ValueError("No magnets defined. Run requires explicitly authored magnetic state.")
 
 
@@ -11961,7 +12061,7 @@ def eigenmodes(
     frequency_min: float | None = None,
     frequency_max: float | None = None,
     operator: str = "linearized_llg",
-    include_demag: bool = True,
+    include_demag: bool | None = None,
     equilibrium_source: str = "relax",
     equilibrium_artifact: str | None = None,
     normalization: str = "unit_l2",
@@ -11971,6 +12071,7 @@ def eigenmodes(
     bias_field_sweep: BiasFieldSweep | None = None,
     bc: str | dict[str, object] = "free",
     magnetostatic_bc: str = "open",
+    include_mechanics: bool | None = None,
 ) -> Any:
     """Build the problem and queue/run an eigenmodes analysis.
 
@@ -12018,6 +12119,7 @@ def eigenmodes(
         eigen_k_vector=k_vector,
         eigen_spin_wave_bc=bc,
         eigen_magnetostatic_bc=magnetostatic_bc,
+        eigen_include_mechanics=include_mechanics,
     )
 
     if _capture_binding.current().enabled:

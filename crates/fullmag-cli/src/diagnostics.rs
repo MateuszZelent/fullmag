@@ -418,9 +418,17 @@ pub(crate) fn diagnose_initial_backend_plan(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             anyhow::bail!("standalone antenna inspection has no magnetic initial-state diagnostic")
         }
-        BackendPlanIR::Fdm(plan) => diagnose_initial_fdm_plan(plan),
+        BackendPlanIR::Fdm(plan) => {
+            if plan.is_elastic_only() {
+                return Ok(InitialStateDiagnostic::default());
+            }
+            diagnose_initial_fdm_plan(plan)
+        }
         BackendPlanIR::FdmMultilayer(plan) => Ok(diagnose_initial_multilayer_plan(plan)),
         BackendPlanIR::Fem(plan) => {
+            if plan.is_elastic_only() {
+                return Ok(InitialStateDiagnostic::default());
+            }
             if !fem_plan_uses_legacy_diagnostic_topology(plan)
                 && (resolved_runtime.backend_family != "fem"
                     || !matches!(
@@ -436,69 +444,89 @@ pub(crate) fn diagnose_initial_backend_plan(
             }
             diagnose_initial_fem_plan(plan)
         }
-        BackendPlanIR::FemEigen(plan) => diagnose_initial_state(
-            plan.mesh.nodes.len(),
-            Some(plan.mesh.facet_count()),
-            None,
-            None,
-            plan.enable_exchange,
-            plan.enable_demag,
-            plan.external_field,
-            if plan.material.damping.is_finite() {
-                plan.material.damping
-            } else {
-                0.0
-            },
-            None,
-            magnetization_is_uniform(&plan.equilibrium_magnetization),
-        ),
-        BackendPlanIR::FemFrequencyResponse(plan) => diagnose_initial_state(
-            plan.mesh.nodes.len(),
-            Some(plan.mesh.facet_count()),
-            None,
-            None,
-            plan.enable_exchange,
-            plan.enable_demag,
-            plan.external_field,
-            if plan.material.damping.is_finite() {
-                plan.material.damping
-            } else {
-                0.0
-            },
-            None,
-            magnetization_is_uniform(&plan.equilibrium_magnetization),
-        ),
-        BackendPlanIR::FdmEigen(plan) => diagnose_initial_state(
-            plan.fdm_base.initial_magnetization.len(),
-            None,
-            None,
-            None,
-            plan.fdm_base.enable_exchange,
-            plan.fdm_base.enable_demag,
-            plan.fdm_base.external_field,
-            if plan.fdm_base.material.damping.is_finite() {
-                plan.fdm_base.material.damping
-            } else {
-                0.0
-            },
-            None,
-            magnetization_is_uniform(&plan.fdm_base.initial_magnetization),
-        ),
-        BackendPlanIR::FdmFrequencyResponse(plan) => diagnose_initial_state(
-            plan.fdm_base.initial_magnetization.len(),
-            None,
-            None,
-            None,
-            plan.fdm_base.enable_exchange,
-            plan.fdm_base.enable_demag,
-            plan.fdm_base.external_field,
-            if plan.fdm_base.material.damping.is_finite() {
-                plan.fdm_base.material.damping
-            } else {
-                0.0
-            },
-            None,
-            magnetization_is_uniform(&plan.fdm_base.initial_magnetization),
-        ),
+        BackendPlanIR::FemEigen(plan) => {
+            if plan.is_elastic_only() {
+                return Ok(InitialStateDiagnostic::default());
+            }
+            diagnose_initial_state(
+                plan.mesh.nodes.len(),
+                Some(plan.mesh.facet_count()),
+                None,
+                None,
+                plan.enable_exchange,
+                plan.enable_demag,
+                plan.external_field,
+                if plan.material.damping.is_finite() {
+                    plan.material.damping
+                } else {
+                    0.0
+                },
+                None,
+                magnetization_is_uniform(&plan.equilibrium_magnetization),
+            )
+        }
+        BackendPlanIR::FemFrequencyResponse(plan) => {
+            if plan.is_elastic_only() {
+                return Ok(InitialStateDiagnostic::default());
+            }
+            diagnose_initial_state(
+                plan.mesh.nodes.len(),
+                Some(plan.mesh.facet_count()),
+                None,
+                None,
+                plan.enable_exchange,
+                plan.enable_demag,
+                plan.external_field,
+                if plan.material.damping.is_finite() {
+                    plan.material.damping
+                } else {
+                    0.0
+                },
+                None,
+                magnetization_is_uniform(&plan.equilibrium_magnetization),
+            )
+        }
+        BackendPlanIR::FdmEigen(plan) => {
+            if plan.is_elastic_only() {
+                return Ok(InitialStateDiagnostic::default());
+            }
+            diagnose_initial_state(
+                plan.fdm_base.initial_magnetization.len(),
+                None,
+                None,
+                None,
+                plan.fdm_base.enable_exchange,
+                plan.fdm_base.enable_demag,
+                plan.fdm_base.external_field,
+                if plan.fdm_base.material.damping.is_finite() {
+                    plan.fdm_base.material.damping
+                } else {
+                    0.0
+                },
+                None,
+                magnetization_is_uniform(&plan.fdm_base.initial_magnetization),
+            )
+        }
+        BackendPlanIR::FdmFrequencyResponse(plan) => {
+            if plan.is_elastic_only() {
+                return Ok(InitialStateDiagnostic::default());
+            }
+            diagnose_initial_state(
+                plan.fdm_base.initial_magnetization.len(),
+                None,
+                None,
+                None,
+                plan.fdm_base.enable_exchange,
+                plan.fdm_base.enable_demag,
+                plan.fdm_base.external_field,
+                if plan.fdm_base.material.damping.is_finite() {
+                    plan.fdm_base.material.damping
+                } else {
+                    0.0
+                },
+                None,
+                magnetization_is_uniform(&plan.fdm_base.initial_magnetization),
+            )
+        }
     }
 }

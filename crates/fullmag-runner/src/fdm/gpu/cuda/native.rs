@@ -2643,6 +2643,74 @@ impl NativeFdmBackend {
         Ok(())
     }
 
+    pub(crate) fn create_elastic_only(plan: &fullmag_ir::FdmPlanIR) -> Result<Self, RunError> {
+        let Some(elasto) = plan.elastodynamics.as_ref() else {
+            return Err(RunError {
+                message: "CUDA elastic_only plan missing FdmElastodynamicsPlanIR".to_string(),
+            });
+        };
+        let precision_u32 = match plan.precision {
+            fullmag_ir::ExecutionPrecision::Single => {
+                ffi::fullmag_fdm_precision::FULLMAG_FDM_PRECISION_SINGLE as u32
+            }
+            fullmag_ir::ExecutionPrecision::Double => {
+                ffi::fullmag_fdm_precision::FULLMAG_FDM_PRECISION_DOUBLE as u32
+            }
+        };
+        let mut handle: *mut ffi::fullmag_fdm_backend = std::ptr::null_mut();
+        let rc = unsafe {
+            ffi::fullmag_fdm_context_create_elastic_only_v1(precision_u32, &mut handle)
+        };
+        if rc != ffi::FULLMAG_FDM_OK || handle.is_null() {
+            return Err(RunError {
+                message: format!("fullmag_fdm_context_create_elastic_only_v1 failed (rc={rc})"),
+            });
+        }
+        if let Err(err) = super::elastodynamics_binding::bind_elastodynamics_to_handle(
+            handle,
+            elasto,
+            Some(plan),
+            None,
+        ) {
+            unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+            return Err(err);
+        }
+        Ok(Self {
+            handle,
+            cell_count: 0,
+            active_mask: None,
+            ms_field: None,
+            frozen_mask: None,
+            precision: plan.precision,
+            precision_policy: plan.precision_policy.clone(),
+            damping: 0.0,
+            precession_enabled: false,
+            gpu_transport_bound: false,
+            adaptive_timestep_enabled: false,
+            stats_policy: NativeStatsPolicy::none(1),
+            rotated_dmi_only: false,
+            centered_aligned_multilayer: false,
+            has_elastodynamics: true,
+        })
+    }
+
+    pub(crate) fn step_mech_only(
+        &mut self,
+        start_time_s: f64,
+        dt_s: f64,
+    ) -> Result<(), RunError> {
+        if !self.has_elastodynamics {
+            return Ok(());
+        }
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_step_mech_only_v1(self.handle, start_time_s, dt_s)
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("fullmag_fdm_backend_step_mech_only_v1 failed"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn fsal_rhs_evaluations_saved(&self) -> u64 {
         let mut telemetry = ffi::fullmag_fdm_fsal_telemetry_v2 {
             abi_version: ffi::FULLMAG_FDM_FSAL_TELEMETRY_ABI_V2,

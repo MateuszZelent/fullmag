@@ -892,6 +892,16 @@ impl ProblemIR {
         }
     }
 
+    /// Returns `true` for first-class pure-phonon / elastic-only studies with zero magnets
+    /// and at least one `ObjectElasticityModuleIR` attached to non-magnetic solid geometry.
+    pub fn is_elastic_only(&self) -> bool {
+        !matches!(
+            self.study,
+            StudyIR::FieldOnly { .. } | StudyIR::AntennaFieldSolve { .. }
+        ) && self.magnets.is_empty()
+            && !self.elasticity_modules.is_empty()
+    }
+
     pub fn validate(&self) -> Result<(), Vec<String>> {
         self.validate_with_execution_selection(true)
     }
@@ -994,13 +1004,15 @@ impl ProblemIR {
         let field_only = matches!(self.study, StudyIR::FieldOnly { .. });
         let antenna_study = matches!(self.study, StudyIR::AntennaFieldSolve { .. });
         let source_only = field_only || antenna_study;
-        if self.regions.is_empty() && !source_only {
+        let elastic_only = self.is_elastic_only();
+        let no_magnet_mode = source_only || elastic_only;
+        if self.regions.is_empty() && !no_magnet_mode {
             errors.push("at least one region is required".to_string());
         }
-        if self.materials.is_empty() && !source_only {
+        if self.materials.is_empty() && !no_magnet_mode {
             errors.push("at least one material is required".to_string());
         }
-        if self.magnets.is_empty() && !source_only {
+        if self.magnets.is_empty() && !no_magnet_mode {
             errors.push("at least one magnet is required".to_string());
         }
         let has_material_anisotropy = self.materials.iter().any(|material| {
@@ -1015,7 +1027,7 @@ impl ProblemIR {
                 || material.kc2_field.is_some()
                 || material.kc3_field.is_some()
         });
-        if !source_only && self.energy_terms.is_empty() && !has_material_anisotropy {
+        if !no_magnet_mode && self.energy_terms.is_empty() && !has_material_anisotropy {
             errors.push("at least one interaction or material anisotropy is required".to_string());
         }
         if field_only {
@@ -1030,6 +1042,155 @@ impl ProblemIR {
                 || self.current_density.is_some() || !self.couplings.is_empty()
             {
                 errors.push("field_only cannot contain magnetic state, interactions, dynamics or torque".into());
+            }
+        }
+        if elastic_only {
+            if self.geometry.entries.is_empty() {
+                errors.push("elastic_only requires explicitly authored solid geometry".into());
+            }
+            if !self.materials.is_empty()
+                || !self.energy_terms.is_empty()
+                || !self.magnetoelastic_modules.is_empty()
+                || !self.magnetostriction_laws.is_empty()
+                || !self.field_drives.is_empty()
+                || !self.mask_field_drives.is_empty()
+                || !self.solved_antenna_drives.is_empty()
+                || !self.current_modules.is_empty()
+                || !self.spin_torque_modules.is_empty()
+                || !self.spin_transport_modules.is_empty()
+                || !self.magnetization_constraints.is_empty()
+                || !self.couplings.is_empty()
+                || self.temperature.is_some()
+                || self.current_density.is_some()
+            {
+                errors.push(
+                    "elastic_only cannot contain magnetic materials, energy terms, magnetoelastic couplings, field drives, or torques"
+                        .into(),
+                );
+            }
+            match &self.study {
+                StudyIR::Hysteresis { .. } => {
+                    errors.push("elastic_only does not support hysteresis studies".into());
+                }
+                StudyIR::Eigenmodes {
+                    operator,
+                    include_mechanics,
+                    bias_field_sweep,
+                    ..
+                } => {
+                    if operator.include_demag {
+                        errors.push("elastic_only eigenmodes cannot enable include_demag=true".into());
+                    }
+                    if !include_mechanics {
+                        errors.push("elastic_only eigenmodes requires include_mechanics=true".into());
+                    }
+                    if bias_field_sweep.is_some() {
+                        errors.push("elastic_only eigenmodes cannot use bias_field_sweep".into());
+                    }
+                }
+                StudyIR::FrequencyResponse {
+                    operator,
+                    include_mechanics,
+                    excitation,
+                    ..
+                } => {
+                    if operator.include_demag {
+                        errors.push(
+                            "elastic_only frequency_response cannot enable include_demag=true"
+                                .into(),
+                        );
+                    }
+                    if !include_mechanics {
+                        errors.push(
+                            "elastic_only frequency_response requires include_mechanics=true".into(),
+                        );
+                    }
+                    if excitation
+                        .field_au_per_m
+                        .iter()
+                        .any(|v| v.abs() > 0.0)
+                    {
+                        errors.push(
+                            "elastic_only frequency_response cannot specify non-zero magnetic excitation.field_au_per_m"
+                                .into(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            for output in &self.study.sampling().outputs {
+                match output {
+                    OutputIR::Field { name, .. }
+                    | OutputIR::FieldAuto { name, .. }
+                    | OutputIR::FieldResolvedAuto { name, .. } => {
+                        if !matches!(
+                            name.as_str(),
+                            "u" | "u_dot" | "eps" | "sigma" | "eden_el" | "eden_kin_el" | "omega_rot"
+                        ) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic field output '{name}'"
+                            ));
+                        }
+                    }
+                    OutputIR::Scalar { name, .. }
+                    | OutputIR::ScalarAuto { name, .. }
+                    | OutputIR::ScalarResolvedAuto { name, .. } => {
+                        if !matches!(
+                            name.as_str(),
+                            "E_el"
+                                | "E_kin_el"
+                                | "E_total"
+                                | "e_el"
+                                | "e_kin_el"
+                                | "e_total"
+                                | "elastic_residual_norm"
+                                | "time"
+                                | "t"
+                                | "step"
+                                | "dt"
+                                | "solver_dt"
+                        ) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic scalar output '{name}'"
+                            ));
+                        }
+                    }
+                    OutputIR::FrequencyResponseOutput { observable } => {
+                        if matches!(
+                            observable,
+                            FrequencyResponseOutputIR::MComplex
+                                | FrequencyResponseOutputIR::SusceptibilityTensor
+                        ) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic frequency_response observable '{observable:?}'"
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(table) = &self.study.sampling().table_autosave {
+                for q in &table.quantities {
+                    if !matches!(
+                        q.as_str(),
+                        "E_el"
+                            | "E_kin_el"
+                            | "E_total"
+                            | "e_el"
+                            | "e_kin_el"
+                            | "e_total"
+                            | "elastic_residual_norm"
+                            | "time"
+                            | "t"
+                            | "step"
+                            | "dt"
+                            | "solver_dt"
+                    ) {
+                        errors.push(format!(
+                            "elastic_only forbids magnetic table_autosave quantity '{q}'"
+                        ));
+                    }
+                }
             }
         }
         errors.extend(validate_study_contracts(

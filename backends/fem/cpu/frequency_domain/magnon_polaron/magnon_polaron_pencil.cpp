@@ -695,7 +695,9 @@ void CoupledMagnonPolaronPencil::build_congruent_scaling(double omega_ref_rad_s)
     const double rho_use = (rho_ref_kg_m3 > 0.0) ? rho_ref_kg_m3 : 5170.0;
     const double gamma_use = (gamma0_m_a_s > 0.0) ? gamma0_m_a_s : 2.211e5;
 
-    double u_ref = std::sqrt((kMu0 * ms_use) / (gamma_use * rho_use * w_ref));
+    double u_ref = (n_q == 0 && n_phi == 0)
+        ? 1.0
+        : std::sqrt((kMu0 * ms_use) / (gamma_use * rho_use * w_ref));
     // If purely mechanical or extreme aspect ratio, safeguard u_ref with Frobenius balance
     if (norm_aqq > 0.0 && (norm_kuu + w_ref * w_ref * norm_muu) > 0.0) {
         const double u_frob = std::sqrt(norm_aqq / (norm_kuu + w_ref * w_ref * norm_muu));

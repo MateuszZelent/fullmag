@@ -1536,3 +1536,258 @@ pub(crate) fn execute_coupled_single_grid_fdm_cpu(
         provenance,
     })
 }
+
+/// Execute a pure-phonon `elastic_only` FDM CPU run (`magnets.is_empty()`, zero LLG/demag):
+/// supports both `Quasistatic` (`Relaxation` or quasistatic `TimeEvolution`) and dynamic
+/// `Elastodynamics` (`VerletSubcycled`, `ImexZHevi`, `ImplicitHht`).
+pub(crate) fn execute_pure_elastic_fdm_cpu(
+    plan: &FdmPlanIR,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    mut artifacts: ArtifactRecorder,
+    engine_label: &str,
+) -> Result<ExecutedRun, RunError> {
+    if plan.precision != ExecutionPrecision::Double {
+        return Err(RunError {
+            message: "FDM CPU elastic_only execution requires double precision".to_string(),
+        });
+    }
+    let Some(elasto_plan) = plan.elastodynamics.as_ref() else {
+        return Err(RunError {
+            message: "FDM elastic_only plan is missing resolved FdmElastodynamicsPlanIR".to_string(),
+        });
+    };
+    let periodic = periodic_axes_from_plan(plan);
+    let mut mech_engine = FdmCpuElastodynamicsEngine::new(elasto_plan, periodic).map_err(|e| {
+        RunError {
+            message: format!("initializing FDM CPU elastodynamics engine: {e}"),
+        }
+    })?;
+    let mut mech_state = mech_engine.initial_state();
+    let start_time_s = plan.time_stage.start_time_s;
+    let mut field_schedules = collect_simple_field_schedules(outputs, start_time_s);
+    let mut steps = Vec::new();
+    let wall_start = Instant::now();
+
+    let record_mech_only = |names: &[String],
+                            mech_engine: &mut FdmCpuElastodynamicsEngine,
+                            mech_state: &StaggeredMechanicalState,
+                            step: u64,
+                            time: f64,
+                            solver_dt: f64,
+                            artifacts: &mut ArtifactRecorder|
+     -> Result<(), RunError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut clone_state = mech_state.clone();
+        let rec = mech_engine
+            .reconstruct_cell_observables(&mut clone_state, None, None, time)
+            .map_err(|e| RunError {
+                message: format!("reconstructing elastic_only mechanical observables failed: {e}"),
+            })?;
+        for name in names {
+            let snap = build_mechanical_field_snapshot(name, &rec, None, step, time, solver_dt)?;
+            artifacts.record_field_snapshot(snap)?;
+        }
+        Ok(())
+    };
+
+    let build_elastic_stats = |step: u64,
+                               time: f64,
+                               dt: f64,
+                               wall_ns: u64,
+                               mech_engine: &mut FdmCpuElastodynamicsEngine,
+                               mech_state: &StaggeredMechanicalState|
+     -> Result<StepStats, RunError> {
+        let mut clone_state = mech_state.clone();
+        let rec = mech_engine
+            .reconstruct_cell_observables(&mut clone_state, None, None, time)
+            .map_err(|e| RunError {
+                message: format!("evaluating elastic_only mechanical energies failed: {e}"),
+            })?;
+        let e_el = rec.energies.e_el;
+        let e_kin_el = rec.energies.e_kin_el;
+        let res_norm = mech_state.last_elastic_residual_norm;
+        Ok(StepStats {
+            step,
+            time,
+            dt,
+            e_el,
+            e_kin_el,
+            e_total: e_el + e_kin_el,
+            elastic_residual_norm: res_norm,
+            wall_time_ns: wall_ns,
+            ..StepStats::default()
+        })
+    };
+
+    if plan.relaxation.is_some() || elasto_plan.mode == FdmMechanicalModeIR::Quasistatic {
+        let report = mech_engine
+            .solve_quasistatic(&mut mech_state, None, None, start_time_s)
+            .map_err(|e| RunError {
+                message: format!("FDM CPU elastic_only quasistatic solve failed: {e}"),
+            })?;
+        mech_state.last_elastic_residual_norm = report.rel_residual;
+        let stats = build_elastic_stats(
+            1,
+            start_time_s,
+            0.0,
+            wall_start.elapsed().as_nanos() as u64,
+            &mut mech_engine,
+            &mech_state,
+        )?;
+        artifacts.record_scalar(&stats)?;
+        steps.push(stats);
+        let all_names: Vec<String> = field_schedules.iter().map(|s| s.name.clone()).collect();
+        record_mech_only(
+            &all_names,
+            &mut mech_engine,
+            &mech_state,
+            1,
+            start_time_s,
+            0.0,
+            &mut artifacts,
+        )?;
+    } else {
+        let end_time_s = start_time_s + until_seconds.max(0.0);
+        let default_dt = match elasto_plan.mode {
+            FdmMechanicalModeIR::ImexZHevi => elasto_plan.dt_imex_z_cfl_s,
+            _ => elasto_plan.dt_explicit_cfl_s,
+        };
+        let dt_nominal = plan
+            .fixed_timestep
+            .or(elasto_plan.mechanical_dt)
+            .unwrap_or(default_dt)
+            .max(1e-21);
+
+        let stats0 = build_elastic_stats(
+            0,
+            start_time_s,
+            dt_nominal,
+            wall_start.elapsed().as_nanos() as u64,
+            &mut mech_engine,
+            &mech_state,
+        )?;
+        artifacts.record_scalar(&stats0)?;
+        steps.push(stats0);
+        let mut last_sampled_steps: Vec<Option<u64>> = vec![None; field_schedules.len()];
+        let mut due_init = Vec::new();
+        for (idx, sched) in field_schedules.iter_mut().enumerate() {
+            if is_due(start_time_s, sched.next_time) {
+                due_init.push(sched.name.clone());
+                last_sampled_steps[idx] = Some(0);
+                sched.last_sampled_step = Some(0);
+                if sched.every_seconds > 0.0 {
+                    sched.next_time = start_time_s + sched.every_seconds;
+                } else {
+                    sched.next_time = f64::INFINITY;
+                }
+            }
+        }
+        record_mech_only(
+            &due_init,
+            &mut mech_engine,
+            &mech_state,
+            0,
+            start_time_s,
+            dt_nominal,
+            &mut artifacts,
+        )?;
+
+        let mut t = start_time_s;
+        let mut step_count = 0u64;
+        let mut last_dt = dt_nominal;
+        while t + 1.0e-15 * end_time_s.abs().max(1.0) < end_time_s {
+            let dt_step = dt_nominal.min(end_time_s - t);
+            if dt_step <= 0.0 {
+                break;
+            }
+            mech_engine
+                .advance_stage_subcycled(&mut mech_state, t, dt_step, None, None, None)
+                .map_err(|e| RunError {
+                    message: format!("FDM CPU elastic_only step failed at t={t:.3e}: {e}"),
+                })?;
+            t += dt_step;
+            step_count += 1;
+            last_dt = dt_step;
+
+            let stats = build_elastic_stats(
+                step_count,
+                t,
+                dt_step,
+                wall_start.elapsed().as_nanos() as u64,
+                &mut mech_engine,
+                &mech_state,
+            )?;
+            artifacts.record_scalar(&stats)?;
+            steps.push(stats);
+
+            let mut due_names = Vec::new();
+            for (idx, sched) in field_schedules.iter_mut().enumerate() {
+                if is_due(t, sched.next_time) {
+                    due_names.push(sched.name.clone());
+                    last_sampled_steps[idx] = Some(step_count);
+                    sched.last_sampled_step = Some(step_count);
+                    if sched.every_seconds > 0.0 {
+                        while sched.next_time <= t + 1.0e-15 * t.abs().max(1.0) {
+                            sched.next_time += sched.every_seconds;
+                        }
+                    } else {
+                        sched.next_time = f64::INFINITY;
+                    }
+                }
+            }
+            record_mech_only(
+                &due_names,
+                &mut mech_engine,
+                &mech_state,
+                step_count,
+                t,
+                dt_step,
+                &mut artifacts,
+            )?;
+        }
+
+        let missing_final: Vec<String> = field_schedules
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| last_sampled_steps[*idx] != Some(step_count))
+            .map(|(_, s)| s.name.clone())
+            .collect();
+        record_mech_only(
+            &missing_final,
+            &mut mech_engine,
+            &mech_state,
+            step_count,
+            t,
+            last_dt,
+            &mut artifacts,
+        )?;
+    }
+
+    let completion = resolve_stage_completion(
+        RunStatus::Completed,
+        plan.relaxation.as_ref(),
+        RelaxationCompletionMetrics::default(),
+    );
+    let (field_snapshots, field_snapshot_count, _rec_prov) = artifacts.finish();
+    Ok(ExecutedRun {
+        result: RunResult {
+            status: RunStatus::Completed,
+            steps,
+            final_magnetization: Vec::new(),
+            completion: Some(completion),
+        },
+        initial_magnetization: Vec::new(),
+        field_snapshots,
+        field_snapshot_count,
+        auxiliary_artifacts: Vec::new(),
+        provenance: ExecutionProvenance {
+            execution_engine: engine_label.to_string(),
+            precision: "double".to_string(),
+            uses_cuda_kernels: Some(false),
+            ..ExecutionProvenance::default()
+        },
+    })
+}

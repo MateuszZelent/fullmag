@@ -4142,6 +4142,15 @@ extern "C" {
         out_json: *mut c_char,
         out_json_capacity: u64,
     ) -> i32;
+    pub fn fullmag_fem_backend_solve_mech_quasistatic_v1(
+        handle: *mut fullmag_fem_backend,
+        time_s: f64,
+    ) -> i32;
+    pub fn fullmag_fem_backend_step_mech_only_v1(
+        handle: *mut fullmag_fem_backend,
+        start_time_s: f64,
+        dt_s: f64,
+    ) -> i32;
 }
 
 // ── FND-010: compile-time FFI enum parity checks ──

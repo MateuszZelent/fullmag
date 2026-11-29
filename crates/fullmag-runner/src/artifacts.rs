@@ -350,6 +350,7 @@ fn fem_relaxation_producer_provenance_artifact(
         return Ok(None);
     };
     if source_plan.relaxation.is_none()
+        || source_plan.is_elastic_only()
         || !matches!(executed.result.status, crate::types::RunStatus::Completed)
     {
         return Ok(None);
@@ -648,9 +649,9 @@ fn validate_direct_minimizer_realization(
     resolved_device: &str,
 ) -> std::io::Result<()> {
     let relaxation = match &plan.backend_plan {
-        BackendPlanIR::Fdm(fdm) => fdm.relaxation.as_ref(),
+        BackendPlanIR::Fdm(fdm) if !fdm.is_elastic_only() => fdm.relaxation.as_ref(),
         BackendPlanIR::FdmMultilayer(fdm) => fdm.relaxation.as_ref(),
-        BackendPlanIR::Fem(fem) => fem.relaxation.as_ref(),
+        BackendPlanIR::Fem(fem) if !fem.is_elastic_only() => fem.relaxation.as_ref(),
         _ => None,
     };
     let Some(control) = relaxation else {
@@ -1962,7 +1963,7 @@ pub fn fem_p1_magnetization_field_semantics(
     let BackendPlanIR::Fem(fem) = &plan.backend_plan else {
         return Ok(None);
     };
-    if fem.fe_order != 1 {
+    if fem.fe_order != 1 || fem.is_elastic_only() {
         return Ok(None);
     }
 
@@ -2910,16 +2911,18 @@ pub(crate) fn write_artifacts(
     } else {
         0.0
     };
-    write_field_file(
-        &output_dir.join("m_initial.json"),
-        &field_context,
-        &execution_provenance,
-        "m",
-        0,
-        initial_time,
-        0.0,
-        &executed.initial_magnetization,
-    )?;
+    if !problem.is_elastic_only() {
+        write_field_file(
+            &output_dir.join("m_initial.json"),
+            &field_context,
+            &execution_provenance,
+            "m",
+            0,
+            initial_time,
+            0.0,
+            &executed.initial_magnetization,
+        )?;
+    }
 
     let mut final_stats = accepted_steps.last().cloned().unwrap_or(StepStats {
         step: 0,
@@ -2936,24 +2939,26 @@ pub(crate) fn write_artifacts(
         wall_time_ns: 0,
         ..StepStats::default()
     });
-    let final_snapshot_receipt = final_native_snapshot_receipt(
-        &field_context,
-        executed,
-        &mut final_stats,
-    )?;
-    let final_node_map = final_native_node_map(executed, final_snapshot_receipt.as_ref())?;
-    write_field_file_with_native_snapshot(
-        &output_dir.join("m_final.json"),
-        &field_context,
-        &execution_provenance,
-        "m",
-        final_stats.step,
-        final_stats.time,
-        final_stats.dt,
-        &executed.result.final_magnetization,
-        final_snapshot_receipt.as_ref(),
-        final_node_map.as_ref(),
-    )?;
+    if !problem.is_elastic_only() {
+        let final_snapshot_receipt = final_native_snapshot_receipt(
+            &field_context,
+            executed,
+            &mut final_stats,
+        )?;
+        let final_node_map = final_native_node_map(executed, final_snapshot_receipt.as_ref())?;
+        write_field_file_with_native_snapshot(
+            &output_dir.join("m_final.json"),
+            &field_context,
+            &execution_provenance,
+            "m",
+            final_stats.step,
+            final_stats.time,
+            final_stats.dt,
+            &executed.result.final_magnetization,
+            final_snapshot_receipt.as_ref(),
+            final_node_map.as_ref(),
+        )?;
+    }
 
     if streamed.is_none() {
         let fields_dir = output_dir.join("fields");

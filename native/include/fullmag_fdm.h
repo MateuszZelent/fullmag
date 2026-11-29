@@ -3000,6 +3000,13 @@ int fullmag_fdm_backend_copy_mech_field_f64_v1(
 int fullmag_fdm_backend_solve_mech_quasistatic_v1(
     fullmag_fdm_backend *handle,
     double time_s);
+int fullmag_fdm_context_create_elastic_only_v1(
+    uint32_t precision,
+    fullmag_fdm_backend **out_handle);
+int fullmag_fdm_backend_step_mech_only_v1(
+    fullmag_fdm_backend *handle,
+    double start_time_s,
+    double dt_s);
 int fullmag_fdm_gpu_mechanics_probe_v1(
     const char *case_name,
     char *out_json,

@@ -3006,6 +3006,59 @@ bool evaluate_cpu_mechanics_h_mel(
 #endif
 }
 
+bool step_cpu_mechanics_elastodynamics_only(
+    Context &ctx,
+    double start_time_s,
+    double dt_s,
+    std::string &error)
+{
+    error.clear();
+#if !FULLMAG_HAS_MFEM_STACK
+    (void)ctx;
+    (void)start_time_s;
+    (void)dt_s;
+    error = "FEM CPU elastodynamics requires MFEM stack";
+    return false;
+#else
+    if (ctx.cpu_mechanics == nullptr || !ctx.cpu_mechanics->active) {
+        error = "step_cpu_mechanics_elastodynamics_only requires active CPU mechanics runtime";
+        return false;
+    }
+    auto &rt = *ctx.cpu_mechanics;
+    if (rt.mode != kFemMechModeElastodynamic) {
+        error = "step_cpu_mechanics_elastodynamics_only requires Elastodynamics mode";
+        return false;
+    }
+    if (!(dt_s > 0.0) || !std::isfinite(start_time_s) || !std::isfinite(dt_s)) {
+        error = "step_cpu_mechanics_elastodynamics_only requires finite start_time_s and dt_s > 0";
+        return false;
+    }
+    const uint32_t n_nodes = ctx.mesh.n_nodes;
+    std::vector<double> m_soa(3u * static_cast<size_t>(n_nodes), 0.0);
+    ElastodynamicsStepDiagnostics mech_diag{};
+    if (!rt.dynamic_stepper.advance_step(
+            start_time_s + dt_s,
+            dt_s,
+            m_soa.data(),
+            n_nodes,
+            nullptr,
+            mech_diag,
+            error)) {
+        return false;
+    }
+    rt.u_curr = rt.dynamic_stepper.u();
+    rt.v_curr = rt.dynamic_stepper.v();
+    rt.e_el_j = rt.operators.compute_elastic_energy(rt.u_curr);
+    rt.e_kin_el_j = rt.operators.compute_kinetic_energy(rt.v_curr, rt.dynamic_stepper.is_explicit());
+    rt.e_mel_j = 0.0;
+    rt.max_pcg_iters = std::max(rt.max_pcg_iters, rt.dynamic_stepper.max_pcg_iters());
+    rt.dt_refactor_count = rt.dynamic_stepper.dt_refactor_count();
+    rt.elastic_residual_norm = mech_diag.linear_rel_residual;
+    ctx.state.current_time = start_time_s + dt_s;
+    return true;
+#endif
+}
+
 bool compute_cpu_mechanics_primal_dual_increment(
     Context &ctx,
     const std::vector<double> &previous_m_aos,

@@ -1911,7 +1911,7 @@ bool elasto_bind_workspace(
         } else if (ws->scheme == FULLMAG_FDM_MECH_SCHEME_IMPLICIT_HHT) {
             ok = elasto_hht_init(ctx);
         }
-        if (ok) {
+        if (ok && (ctx.has_multilayer_plan_v2 || ctx.cell_count > 0u)) {
             ok = context_ensure_coupled_elasto_rollback_graph(ctx);
         }
     }
@@ -1921,11 +1921,9 @@ bool elasto_bind_workspace(
     if (ok && ws->mode != FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
         const bool has_m = ctx.has_multilayer_plan_v2
             ? !ctx.multilayer_layers.empty()
-            : (ctx.m.x != nullptr);
-        if (has_m) {
-            ok = elasto_compute_h_mel_and_energies(ctx, ctx.current_time, true, nullptr);
-            if (ok) cudaDeviceSynchronize();
-        }
+            : (ctx.cell_count > 0u && ctx.m.x != nullptr);
+        ok = elasto_compute_h_mel_and_energies(ctx, ctx.current_time, has_m, nullptr);
+        if (ok) cudaDeviceSynchronize();
     }
 
     if (!ok) {
@@ -2074,6 +2072,11 @@ bool elasto_push_magnetization_to_mech(
 {
     auto *ws = ctx.elasto_ws;
     if (ws == nullptr) return true;
+    if (ctx.cell_count == 0u || m_single.x == nullptr || m_single.y == nullptr || m_single.z == nullptr) {
+        const cudaError_t err = cudaMemsetAsync(d_m_mech_out, 0, 3u * ws->n_cells * sizeof(double), stream);
+        if (err != cudaSuccess) { set_cuda_error(ctx, "push_single_grid_m_to_mech_zero", err); return false; }
+        return true;
+    }
     const uint32_t threads = 256u;
     const uint32_t blocks = static_cast<uint32_t>((ws->n_cells + threads - 1u) / threads);
     if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
@@ -2238,7 +2241,7 @@ bool elasto_compute_h_mel_and_energies(
         ws->d_cell_eden_el, ws->d_cell_eden_kin, ws->d_cell_eden_mel,
         ws->n_cells, dims.vc, ws->d_energy_reduce);
 
-    if (write_mag_h_mel) {
+    if (write_mag_h_mel && (ctx.has_multilayer_plan_v2 || (ctx.cell_count > 0u && ws->d_mag_h_mel_x != nullptr))) {
         if (!ctx.has_multilayer_plan_v2) {
             const uint32_t mblocks = static_cast<uint32_t>((ctx.cell_count + threads - 1u) / threads);
             if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {

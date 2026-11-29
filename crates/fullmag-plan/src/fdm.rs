@@ -2512,10 +2512,287 @@ fn resolve_multilayer_material_dmi_scalar(
     first_authored
 }
 
+fn plan_fdm_elastic_only(
+    problem: &ProblemIR,
+    resolved_backend: BackendTarget,
+) -> Result<ExecutionPlanIR, PlanError> {
+    let mut errors = Vec::new();
+    let cell_size = match &problem.backend_policy.discretization_hints {
+        Some(DiscretizationHintsIR { fdm: Some(fdm), .. }) => match fdm_default_cell(fdm) {
+            Ok(cell) => cell,
+            Err(reason) => {
+                errors.push(reason);
+                [1e-9, 1e-9, 1e-9]
+            }
+        },
+        _ => {
+            errors.push(
+                "FDM discretization hints (cell size) are required for elastic_only execution"
+                    .to_string(),
+            );
+            [1e-9, 1e-9, 1e-9]
+        }
+    };
+    if cell_size.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+        errors.push("FDM cell_size components must be finite and positive".to_string());
+    }
+    if problem.backend_policy.execution_precision != ExecutionPrecision::Double
+        && !runtime_requests_cuda(problem)
+    {
+        errors.push(
+            "execution_precision='single' requires a CUDA device; the CPU reference runner supports only 'double'"
+                .to_string(),
+        );
+    }
+    validate_executable_outputs(
+        &problem.study.sampling().outputs,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        &mut errors,
+    );
+    let controls = planned_study_controls(problem, resolved_backend, &mut errors);
+    if !errors.is_empty() {
+        return Err(PlanError { reasons: errors });
+    }
+
+    let mechanics_lowering = crate::mechanics::lower_fdm_mechanics(
+        problem,
+        [0.0, 0.0, 0.0],
+        [0, 0, 0],
+        cell_size,
+        controls.fixed_timestep,
+        false,
+    )?;
+    let Some(elasto) = mechanics_lowering.elastodynamics else {
+        return Err(PlanError {
+            reasons: vec![
+                "fdm_elastic_only_missing_elastodynamics: failed to lower FdmElastodynamicsPlanIR"
+                    .to_string(),
+            ],
+        });
+    };
+
+    let grid_cells = elasto.mech_grid.cells;
+    let native_origin = elasto.mech_origin_m;
+    let grid_cost = checked_fdm_grid_cost(grid_cells, FDM_GRID_ESTIMATED_BYTES_PER_CELL)?;
+    let active_mask = elasto
+        .has_air_voids
+        .then(|| elasto.material_id_mask.iter().map(|&id| id > 0).collect::<Vec<bool>>());
+    let active_count = elasto.material_id_mask.iter().filter(|&&id| id > 0).count() as u64;
+    let region_mask: Vec<u32> = elasto.material_id_mask.iter().map(|&id| id as u32).collect();
+    let grid_object_ids: Vec<String> = elasto
+        .materials_voigt_lab
+        .iter()
+        .map(|m| m.object_id.clone())
+        .collect();
+    let grid_legend: Vec<fullmag_ir::FdmRegionLegendEntryIR> = elasto
+        .materials_voigt_lab
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| fullmag_ir::FdmRegionLegendEntryIR {
+            numeric_id: (idx + 1) as u32,
+            object_id: m.object_id.clone(),
+            region_id: m.geometry_name.clone(),
+            priority: idx as i32,
+        })
+        .collect();
+    let grid_certificate = FdmGridCertificateIR::new_with_masks(
+        native_origin,
+        grid_cells,
+        cell_size,
+        active_count,
+        grid_cost.estimated_bytes,
+        active_mask.as_deref(),
+        &region_mask,
+    )
+    .map_err(|message| PlanError {
+        reasons: vec![format!("invalid resolved FDM grid certificate: {message}")],
+    })?
+    .with_object_ids(grid_object_ids)
+    .with_region_legend(grid_legend);
+
+    let time_stage = crate::util::time_stage_context(problem);
+    let realized_size = [
+        grid_cells[0] as f64 * cell_size[0],
+        grid_cells[1] as f64 * cell_size[1],
+        grid_cells[2] as f64 * cell_size[2],
+    ];
+    let projection_policy = problem
+        .backend_policy
+        .discretization_hints
+        .as_ref()
+        .and_then(|hints| hints.fdm.as_ref())
+        .and_then(|hints| hints.projection_policy)
+        .unwrap_or_default();
+    let fdm_plan = FdmPlanIR {
+        origin_m: native_origin,
+        grid: GridDimensions { cells: grid_cells },
+        cell_size,
+        grid_certificate: Some(grid_certificate),
+        region_mask,
+        active_mask,
+        frozen_spins: None,
+        spin_transport_plans: Vec::new(),
+        fdm_gpu_charge_transports: Vec::new(),
+        initial_magnetization: Vec::new(),
+        material: FdmMaterialIR {
+            name: "elastic_only".to_string(),
+            saturation_magnetisation: 0.0,
+            exchange_stiffness: 0.0,
+            damping: 0.0,
+            ms_field: None,
+            a_field: None,
+            alpha_field: None,
+            uniaxial_anisotropy_ku1: None,
+            uniaxial_anisotropy_ku2: None,
+            anisotropy_axis: None,
+            cubic_anisotropy_kc1: None,
+            cubic_anisotropy_kc2: None,
+            cubic_anisotropy_kc3: None,
+            cubic_anisotropy_axis1: None,
+            cubic_anisotropy_axis2: None,
+        },
+        enable_exchange: false,
+        enable_demag: false,
+        fft: None,
+        external_field: None,
+        static_external_field_xyz: None,
+        antenna_zeeman_masks: Vec::new(),
+        field_drives: Vec::new(),
+        regional_field_drive_bases: Vec::new(),
+        mask_field_term_bases: Vec::new(),
+        solved_antenna_drive_bases: Vec::new(),
+        time_stage,
+        inter_region_exchange: Vec::new(),
+        region_owner: Vec::new(),
+        gyromagnetic_ratio: 0.0,
+        precision: problem.backend_policy.execution_precision,
+        precision_policy: resolve_precision_policy(problem)?,
+        exchange_bc: ExchangeBoundaryCondition::Neumann,
+        periodicity: problem.pbc.clone(),
+        resolved_periodic_images: None,
+        integrator: controls.integrator,
+        projection_policy: Some(projection_policy),
+        fixed_timestep: controls.fixed_timestep,
+        adaptive_timestep: controls.adaptive_timestep,
+        field_refresh: controls.field_refresh,
+        relaxation: controls.relaxation,
+        boundary_correction: None,
+        boundary_phi_floor: None,
+        boundary_delta_min: None,
+        boundary_geometry: None,
+        current_density: None,
+        stt_degree: None,
+        stt_beta: None,
+        zhang_li_formula_version: None,
+        zhang_li_operator_version: None,
+        zhang_li_target: None,
+        zhang_li_lande_g: None,
+        stt_spin_polarization: None,
+        stt_lambda: None,
+        stt_epsilon_prime: None,
+        stt_thickness: None,
+        stt_fixed_layer_position: None,
+        slonczewski_formula_version: None,
+        slonczewski_stack_normal: None,
+        slonczewski_target: None,
+        slonczewski_active_mask: None,
+        slonczewski_time_expression: None,
+        has_oersted_cylinder: false,
+        oersted_current: None,
+        oersted_radius: None,
+        oersted_center: None,
+        oersted_axis: None,
+        oersted_field_xyz: None,
+        oersted_time_dep_kind: 0,
+        oersted_time_dep_freq: 0.0,
+        oersted_time_dep_phase: 0.0,
+        oersted_time_dep_offset: 0.0,
+        oersted_time_dep_t_on: 0.0,
+        oersted_time_dep_t_off: 0.0,
+        oersted_realization: None,
+        temperature: None,
+        thermal_seed_config: None,
+        interfacial_dmi: None,
+        rotated_interfacial_dmi: None,
+        bulk_dmi: None,
+        dind_field: None,
+        dbulk_field: None,
+        mel_b1: None,
+        mel_b2: None,
+        mel_uniform_strain: None,
+        elastodynamics: Some(elasto),
+        sot_current_density: None,
+        sot_xi_dl: None,
+        sot_xi_fl: None,
+        sot_sigma: None,
+        sot_thickness: None,
+        sot_formula_version: None,
+        sot_target: None,
+        sot_active_mask: None,
+        sot_envelope: None,
+        sot_drive: None,
+    };
+
+    let study_note = if fdm_plan.relaxation.is_some() {
+        "study: elastic_only quasistatic relaxation".to_string()
+    } else {
+        "study: elastic_only elastodynamics time_evolution".to_string()
+    };
+
+    Ok(ExecutionPlanIR {
+        common: CommonPlanMeta {
+            ir_version: IR_VERSION.to_string(),
+            requested_backend: problem.backend_policy.requested_backend,
+            resolved_backend,
+            execution_mode: problem.validation_profile.execution_mode,
+            material_field_plans: Vec::new(),
+        },
+        backend_plan: BackendPlanIR::Fdm(fdm_plan),
+        output_plan: OutputPlanIR {
+            outputs: crate::sampling::runtime_outputs(problem),
+        },
+        provenance: ProvenancePlanIR {
+            notes: vec![
+                "Pure-phonon elastic_only FDM planner (0 magnets)".to_string(),
+                format!(
+                    "realized mechanical grid: {}x{}x{} cells ([{:.6e}, {:.6e}, {:.6e}] m)",
+                    grid_cells[0],
+                    grid_cells[1],
+                    grid_cells[2],
+                    realized_size[0],
+                    realized_size[1],
+                    realized_size[2]
+                ),
+                study_note,
+            ],
+            integrator_resolution: None,
+            fem_eigen_execution_resolution: None,
+            physics_graph: None,
+        },
+    })
+}
+
 pub(crate) fn plan_fdm(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
 ) -> Result<ExecutionPlanIR, PlanError> {
+    if problem.is_elastic_only() {
+        return plan_fdm_elastic_only(problem, resolved_backend);
+    }
     let mut errors = Vec::new();
     let active_transport_graph =
         crate::spin_transport::resolve_active_transport_graph(problem)?;
@@ -5903,6 +6180,7 @@ fn build_base_fdm_for_coupled_spectral(
             ],
         });
     }
+    let is_elastic_only = problem.is_elastic_only();
     let mut proxy = problem.clone();
     let mut proxy_dynamics = dynamics.clone();
     let fullmag_ir::DynamicsIR::Llg {
@@ -5922,15 +6200,24 @@ fn build_base_fdm_for_coupled_spectral(
             table_autosave: None,
             stage_autosave: None,
             outputs: vec![fullmag_ir::OutputIR::Field {
-                name: "m".to_string(),
+                name: if is_elastic_only {
+                    "u".to_string()
+                } else {
+                    "m".to_string()
+                },
                 every_seconds: 1e-12,
             }],
         },
-        mechanics: None,
+        mechanics: is_elastic_only.then_some(fullmag_ir::MechanicsIR::QuasistaticElasticity {
+            max_picard_iterations: 50,
+            picard_tolerance: 1e-10,
+        }),
     };
-    proxy.elasticity_modules.clear();
-    proxy.magnetoelastic_modules.clear();
-    proxy.acoustic_drives.clear();
+    if !is_elastic_only {
+        proxy.elasticity_modules.clear();
+        proxy.magnetoelastic_modules.clear();
+        proxy.acoustic_drives.clear();
+    }
     proxy.physics_graph = None;
 
     let base_exec = plan_fdm(&proxy, resolved_backend)?;
@@ -5942,10 +6229,15 @@ fn build_base_fdm_for_coupled_spectral(
             ],
         });
     };
+    let (mag_origin_m, mag_cells) = if is_elastic_only {
+        ([0.0, 0.0, 0.0], [0, 0, 0])
+    } else {
+        (base_fdm.origin_m, base_fdm.grid.cells)
+    };
     let mechanics_lowering = crate::mechanics::lower_fdm_mechanics(
         problem,
-        base_fdm.origin_m,
-        base_fdm.grid.cells,
+        mag_origin_m,
+        mag_cells,
         base_fdm.cell_size,
         base_fdm.fixed_timestep,
         true,
@@ -5993,6 +6285,9 @@ fn build_base_fdm_for_coupled_spectral(
             ],
         });
     };
+    if is_elastic_only {
+        base_fdm.elastodynamics = Some(elastodynamics.clone());
+    }
     Ok((base_fdm, base_exec.common.material_field_plans, elastodynamics))
 }
 
@@ -6020,12 +6315,12 @@ pub(crate) fn plan_fdm_eigen(
     };
 
     crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
+    let eq_required = !problem.is_elastic_only() || !problem.mechanical_loads.is_empty();
     let certified_eq = crate::mechanics::validate_certified_equilibrium_mechanical_state(
         equilibrium_mechanics.as_ref(),
         problem.equilibrium_mechanical_state.as_ref(),
-        true,
-    )?
-    .expect("required certified equilibrium mechanical state");
+        eq_required,
+    )?;
 
     let mut errors = Vec::new();
     validate_eigen_outputs(&sampling.outputs, k_sampling.as_ref(), false, &mut errors);
@@ -6051,7 +6346,7 @@ pub(crate) fn plan_fdm_eigen(
             count: *count,
             target: target.clone(),
             equilibrium: equilibrium.clone(),
-            equilibrium_mechanics: Some(certified_eq),
+            equilibrium_mechanics: certified_eq,
             k_sampling: k_sampling.clone(),
             normalization: *normalization,
             damping_policy: *damping_policy,

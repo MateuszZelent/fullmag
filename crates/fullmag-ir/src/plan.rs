@@ -1362,6 +1362,17 @@ pub struct FdmFrequencyResponsePlanIR {
 }
 
 impl FdmPlanIR {
+    /// Returns `true` when this FDM plan represents a first-class pure-phonon / elastic-only
+    /// study (zero magnets, non-empty non-magnetic elastic domain).
+    pub fn is_elastic_only(&self) -> bool {
+        self.elastodynamics.as_ref().is_some_and(|elasto| {
+            !elasto.materials_voigt_lab.is_empty()
+                && elasto.materials_voigt_lab.iter().all(|m| !m.is_ferromagnet)
+        }) && self.initial_magnetization.is_empty()
+            && !self.enable_exchange
+            && !self.enable_demag
+    }
+
     /// Reason the native CUDA lane cannot yet realize this plan's
     /// heterogeneous material (note 0104, `material-regions-fdm-lane-realization`).
     ///
@@ -2399,6 +2410,51 @@ pub struct FemFrequencyResponsePlanIR {
     pub equilibrium_mechanics: Option<crate::EquilibriumMechanicalStateIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mechanical_damping_policy: Option<EigenDampingPolicyIR>,
+}
+
+impl FdmEigenPlanIR {
+    pub fn is_elastic_only(&self) -> bool {
+        self.fdm_base.is_elastic_only()
+    }
+}
+
+impl FdmFrequencyResponsePlanIR {
+    pub fn is_elastic_only(&self) -> bool {
+        self.fdm_base.is_elastic_only()
+    }
+}
+
+impl FemPlanIR {
+    pub fn is_elastic_only(&self) -> bool {
+        self.mechanics.as_ref().is_some_and(|mech| {
+            !mech.materials_voigt_lab.is_empty()
+                && mech.materials_voigt_lab.iter().all(|m| !m.is_ferromagnet)
+        }) && self.initial_magnetization.is_empty()
+            && !self.enable_exchange
+            && !self.enable_demag
+    }
+}
+
+impl FemEigenPlanIR {
+    pub fn is_elastic_only(&self) -> bool {
+        self.mechanical_plan.as_ref().is_some_and(|mech| {
+            !mech.materials_voigt_lab.is_empty()
+                && mech.materials_voigt_lab.iter().all(|m| !m.is_ferromagnet)
+        }) && self.equilibrium_magnetization.is_empty()
+            && !self.enable_exchange
+            && !self.enable_demag
+    }
+}
+
+impl FemFrequencyResponsePlanIR {
+    pub fn is_elastic_only(&self) -> bool {
+        self.mechanical_plan.as_ref().is_some_and(|mech| {
+            !mech.materials_voigt_lab.is_empty()
+                && mech.materials_voigt_lab.iter().all(|m| !m.is_ferromagnet)
+        }) && self.equilibrium_magnetization.is_empty()
+            && !self.enable_exchange
+            && !self.enable_demag
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

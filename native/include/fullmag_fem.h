@@ -4874,6 +4874,17 @@ FULLMAG_FEM_API int fullmag_fem_magnon_polaron_probe_v1(
     uint64_t out_json_capacity
 );
 
+FULLMAG_FEM_API int fullmag_fem_backend_solve_mech_quasistatic_v1(
+    fullmag_fem_backend *handle,
+    double time_s
+);
+
+FULLMAG_FEM_API int fullmag_fem_backend_step_mech_only_v1(
+    fullmag_fem_backend *handle,
+    double start_time_s,
+    double dt_s
+);
+
 #ifdef __cplusplus
 }
 #endif

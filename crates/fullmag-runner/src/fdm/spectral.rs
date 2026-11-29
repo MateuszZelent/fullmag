@@ -191,7 +191,9 @@ pub(crate) fn validate_fdm_eigen_execution_support(
         });
     };
     validate_common_fdm_spectral_features("eigenmodes", &plan.fdm_base, elasto)?;
-    validate_fdm_equilibrium_mechanics_metadata(plan.equilibrium_mechanics.as_ref(), "eigenmodes")?;
+    if !plan.is_elastic_only() || plan.equilibrium_mechanics.is_some() {
+        validate_fdm_equilibrium_mechanics_metadata(plan.equilibrium_mechanics.as_ref(), "eigenmodes")?;
+    }
     if !elasto.absorbing_layers.is_empty() {
         return Err(RunError {
             message: "UnsupportedCapability(\"fdm_eigen_absorbing_layers_unsupported\"): \
@@ -248,10 +250,12 @@ pub(crate) fn validate_fdm_frequency_response_execution_support(
         });
     };
     validate_common_fdm_spectral_features("frequency_response", &plan.fdm_base, elasto)?;
-    validate_fdm_equilibrium_mechanics_metadata(
-        plan.equilibrium_mechanics.as_ref(),
-        "frequency_response",
-    )?;
+    if !plan.is_elastic_only() || plan.equilibrium_mechanics.is_some() {
+        validate_fdm_equilibrium_mechanics_metadata(
+            plan.equilibrium_mechanics.as_ref(),
+            "frequency_response",
+        )?;
+    }
     if elasto
         .boundary_conditions
         .iter()
@@ -578,11 +582,15 @@ pub(crate) fn execute_fdm_coupled_eigen(
 
     let [nx_m, ny_m, nz_m] = elasto.mech_grid.cells;
     let mech_cells = (nx_m as usize) * (ny_m as usize) * (nz_m as usize);
-    let u0 = load_and_validate_fdm_equilibrium_u0(
-        plan.equilibrium_mechanics.as_ref(),
-        mech_cells,
-        "eigenmodes",
-    )?;
+    let u0 = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
+        vec![0.0_f64; 3 * mech_cells]
+    } else {
+        load_and_validate_fdm_equilibrium_u0(
+            plan.equilibrium_mechanics.as_ref(),
+            mech_cells,
+            "eigenmodes",
+        )?
+    };
 
     if nz_m == 0 || nx_m == 0 || ny_m == 0 {
         return Err(RunError {
@@ -675,6 +683,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
     }
 
     /* Check lateral uniformity across ALL magnetic fields on fdm_base.grid */
+    if !plan.is_elastic_only() {
     for iz_f in 0..nz_f {
         let ref_cf = (iz_f * ny_f) as usize * (nx_f as usize);
         let ref_active = plan
@@ -800,6 +809,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
                 }
             }
         }
+    }
     }
 
     /* Resolve mechanical z-boundary conditions & reject ANY lateral non-periodic BCs */
@@ -1227,6 +1237,9 @@ pub(crate) fn execute_fdm_coupled_eigen(
         };
 
         let total_slots = k_vecs.len() * (req_count as usize);
+        let max_nq_est = 2usize * (nz_m as usize);
+        let max_nu_est = 3usize * (nz_m as usize) + 1usize;
+        let mode_stride = 2usize * (max_nq_est + max_nu_est);
         let mut out_w_re = vec![0.0_f64; total_slots];
         let mut out_w_im = vec![0.0_f64; total_slots];
         let mut out_chi = vec![0.0_f64; total_slots];
@@ -1236,12 +1249,13 @@ pub(crate) fn execute_fdm_coupled_eigen(
         let mut out_res = vec![0.0_f64; total_slots];
         let mut out_bid = vec![0u32; total_slots];
         let mut out_nf = vec![0u32; k_vecs.len()];
+        let mut out_modes_qu = vec![0.0_f64; total_slots * mode_stride];
 
         let mut res = ffi::fullmag_fdm_floquet_1d_ext_result_v1 {
             abi_version: ffi::FULLMAG_FDM_FLOQUET_1D_EXT_ABI_V1,
             struct_size: std::mem::size_of::<ffi::fullmag_fdm_floquet_1d_ext_result_v1>() as u32,
             capacity_modes_per_k: req_count,
-            mode_stride_doubles: 0,
+            mode_stride_doubles: mode_stride as u32,
             out_omega_re_rad_s: out_w_re.as_mut_ptr(),
             out_omega_im_rad_s: out_w_im.as_mut_ptr(),
             out_chi_ph: out_chi.as_mut_ptr(),
@@ -1251,7 +1265,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
             out_max_block_residual: out_res.as_mut_ptr(),
             out_branch_id: out_bid.as_mut_ptr(),
             out_modes_found_per_k: out_nf.as_mut_ptr(),
-            out_modes_q_u_re_im: std::ptr::null_mut(),
+            out_modes_q_u_re_im: out_modes_qu.as_mut_ptr(),
             out_used_gpu: 0,
             out_n_q_dof: 0,
             out_n_u_dof: 0,
@@ -1302,6 +1316,9 @@ pub(crate) fn execute_fdm_coupled_eigen(
         let mut aux_artifacts = Vec::new();
         let mut mode_metadata_paths = Vec::new();
 
+        let actual_nq = res.out_n_q_dof as usize;
+        let actual_nu = res.out_n_u_dof as usize;
+        let nz_u = nz_m as usize;
         for (ki, kvec) in k_vecs.iter().enumerate() {
             let nf = out_nf[ki] as usize;
             let mut sample_modes = Vec::with_capacity(nf);
@@ -1313,6 +1330,37 @@ pub(crate) fn execute_fdm_coupled_eigen(
                 let chi_ph = out_chi[slot].clamp(0.0, 1.0);
                 let max_res = out_res[slot];
                 let b_id = out_bid[slot];
+                let (pol_x, pol_y, pol_z) = if actual_nu > 0 && mode_stride >= 2 * (actual_nq + actual_nu) {
+                    let base = slot * mode_stride + 2 * actual_nq;
+                    let mut ex = 0.0_f64;
+                    let mut ey = 0.0_f64;
+                    let mut ez = 0.0_f64;
+                    let nx_end = nz_u.min(actual_nu);
+                    let ny_end = (2 * nz_u).min(actual_nu);
+                    for i in 0..nx_end {
+                        let re = out_modes_qu[base + 2 * i];
+                        let im = out_modes_qu[base + 2 * i + 1];
+                        ex += re * re + im * im;
+                    }
+                    for i in nx_end..ny_end {
+                        let re = out_modes_qu[base + 2 * i];
+                        let im = out_modes_qu[base + 2 * i + 1];
+                        ey += re * re + im * im;
+                    }
+                    for i in ny_end..actual_nu {
+                        let re = out_modes_qu[base + 2 * i];
+                        let im = out_modes_qu[base + 2 * i + 1];
+                        ez += re * re + im * im;
+                    }
+                    let etot = ex + ey + ez;
+                    if etot > 0.0 {
+                        (ex / etot, ey / etot, ez / etot)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
                 let mode_obj = serde_json::json!({
                     "sample_index": ki,
                     "mode_index": mi,
@@ -1329,6 +1377,11 @@ pub(crate) fn execute_fdm_coupled_eigen(
                     "eps_v": out_ev[slot],
                     "max_block_residual": max_res,
                     "coupled_mechanics": true,
+                    "polarization_fractions": {
+                        "ux": pol_x,
+                        "uy": pol_y,
+                        "uz": pol_z,
+                    },
                 });
                 dispersion_csv.push_str(&format!(
                     "{ki},{:.15e},{:.15e},{:.15e},{mi},{b_id},{:.15e},{:.15e},{:.15e},{:.12e},{:.12e}\n",
@@ -1461,11 +1514,15 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
 
     let [nx_m, ny_m, nz_m] = elasto_orig.mech_grid.cells;
     let mech_cells = (nx_m as usize) * (ny_m as usize) * (nz_m as usize);
-    let u0 = load_and_validate_fdm_equilibrium_u0(
-        plan.equilibrium_mechanics.as_ref(),
-        mech_cells,
-        "frequency_response",
-    )?;
+    let u0 = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
+        vec![0.0_f64; 3 * mech_cells]
+    } else {
+        load_and_validate_fdm_equilibrium_u0(
+            plan.equilibrium_mechanics.as_ref(),
+            mech_cells,
+            "frequency_response",
+        )?
+    };
 
     let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
     if k_vecs.len() > 1 {
@@ -1612,6 +1669,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             v
         });
 
+        if !plan.is_elastic_only() {
         for iz_f in 0..nz_f {
             for iy_f in 0..ny_f {
                 for ix_f in 0..nx_f {
@@ -1684,6 +1742,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                     kc3_mech[c_m] = plan.fdm_base.material.cubic_anisotropy_kc3.unwrap_or(0.0);
                 }
             }
+        }
         }
 
         let phase_c = plan.excitation.phase_rad.cos();
@@ -1861,25 +1920,28 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             let omega = two_pi * freq_hz;
             let base_m = fi * 6 * mech_cells;
             /* Extract m_complex strictly on plan.fdm_base.grid (3 * mag_cells) via subgrid offset (ox, oy, oz) */
-            let mut m_complex: Vec<[f64; 2]> = Vec::with_capacity(3 * mag_cells);
+            let mut m_complex: Vec<[f64; 2]> = Vec::new();
             let mut max_m_amp = 0.0_f64;
-            for iz_f in 0..nz_f {
-                for iy_f in 0..ny_f {
-                    for ix_f in 0..nx_f {
-                        let ix_m = ox + ix_f;
-                        let iy_m = oy + iy_f;
-                        let iz_m = oz + iz_f;
-                        if ix_m < nx_m && iy_m < ny_m && iz_m < nz_m {
-                            let c_m = ((iz_m * ny_m + iy_m) * nx_m + ix_m) as usize;
-                            for comp in 0..3usize {
-                                let re = out_m_re_im[base_m + 6 * c_m + 2 * comp];
-                                let im = out_m_re_im[base_m + 6 * c_m + 2 * comp + 1];
-                                m_complex.push([re, im]);
-                                max_m_amp = max_m_amp.max((re * re + im * im).sqrt());
-                            }
-                        } else {
-                            for _ in 0..3 {
-                                m_complex.push([0.0, 0.0]);
+            if !plan.is_elastic_only() {
+                m_complex.reserve(3 * mag_cells);
+                for iz_f in 0..nz_f {
+                    for iy_f in 0..ny_f {
+                        for ix_f in 0..nx_f {
+                            let ix_m = ox + ix_f;
+                            let iy_m = oy + iy_f;
+                            let iz_m = oz + iz_f;
+                            if ix_m < nx_m && iy_m < ny_m && iz_m < nz_m {
+                                let c_m = ((iz_m * ny_m + iy_m) * nx_m + ix_m) as usize;
+                                for comp in 0..3usize {
+                                    let re = out_m_re_im[base_m + 6 * c_m + 2 * comp];
+                                    let im = out_m_re_im[base_m + 6 * c_m + 2 * comp + 1];
+                                    m_complex.push([re, im]);
+                                    max_m_amp = max_m_amp.max((re * re + im * im).sqrt());
+                                }
+                            } else {
+                                for _ in 0..3 {
+                                    m_complex.push([0.0, 0.0]);
+                                }
                             }
                         }
                     }

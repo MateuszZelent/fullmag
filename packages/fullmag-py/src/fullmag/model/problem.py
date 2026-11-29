@@ -78,6 +78,7 @@ from fullmag.model.outputs import (
     SaveEigenDiagnostics,
     SaveField,
     SaveMode,
+    SaveResponse,
     SaveScalar,
     SaveSpectrum,
     Snapshot,
@@ -2885,7 +2886,14 @@ class Problem:
         from fullmag.runtime.domain_mesh_source import accept_domain_mesh_source
         accept_domain_mesh_source(self)
         field_only = isinstance(self.study, FieldOnly)
-        if not self.magnets and not (field_only or isinstance(self.study, AntennaFieldSolve)):
+        antenna_study = isinstance(self.study, AntennaFieldSolve)
+        elastic_only = (
+            not self.magnets
+            and not field_only
+            and not antenna_study
+            and bool(self.elasticity_modules)
+        )
+        if not self.magnets and not (field_only or antenna_study or elastic_only):
             raise ValueError("Problem requires at least one magnet")
         if field_only:
             if not self.auxiliary_geometries:
@@ -2900,7 +2908,127 @@ class Problem:
                 raise ValueError("FieldOnly cannot contain magnetic state, energy or LLG drives")
             if self.spin_torque is not None or self.spin_torques or self.spin_transports or self.magnetization_constraints:
                 raise ValueError("FieldOnly cannot contain magnetic torque, spin transport or constraints")
-        if not (field_only or isinstance(self.study, AntennaFieldSolve)) and not self.energy and not any(
+        if elastic_only:
+            if not self.auxiliary_geometries:
+                raise ValueError("elastic_only requires explicitly authored NonMagneticSolid geometry")
+            solid_object_ids = {
+                self.auxiliary_geometry_object_ids.get(name, name)
+                for name, role in self.auxiliary_geometry_roles.items()
+                if role == "solid"
+            }
+            for module in self.elasticity_modules:
+                if module.object_id not in solid_object_ids:
+                    raise ValueError(
+                        f"elastic_only elasticity module {module.id!r} must target a NonMagneticSolid object "
+                        f"(got {module.object_id!r})"
+                    )
+            if self.energy:
+                raise ValueError(
+                    "elastic_only cannot contain magnetic energy terms (Exchange, Demag, Zeeman, DMI, Anisotropy, Oersted, ThermalNoise)"
+                )
+            if (
+                self.field_drives
+                or self.mask_field_drives
+                or self.solved_antenna_drives
+                or self.current_modules
+                or self.antenna_port_modes
+                or self.antenna_field_solve_stages
+                or self.antenna_target_projections
+                or self.antenna_spectrum_requests
+            ):
+                raise ValueError("elastic_only cannot contain magnetic field drives or antenna sources")
+            if (
+                self.spin_torque is not None
+                or self.spin_torques
+                or self.spin_transports
+                or self.magnetization_constraints
+                or self.couplings
+                or self.magnetoelastic_modules
+                or self.magnetostriction_laws
+                or self.temperature is not None
+            ):
+                raise ValueError(
+                    "elastic_only cannot contain MagnetoelasticCoupling, magnetic torques, spin transport, couplings, or magnetic temperature"
+                )
+            if not isinstance(self.study, (TimeEvolution, Relaxation, Eigenmodes, FrequencyResponse)):
+                raise ValueError(
+                    f"elastic_only does not support study kind {type(self.study).__name__!r}"
+                )
+            if isinstance(self.study, Eigenmodes):
+                if self.study.include_demag:
+                    raise ValueError("elastic_only Eigenmodes cannot enable include_demag=True")
+                if not self.study.include_mechanics:
+                    raise ValueError("elastic_only Eigenmodes requires include_mechanics=True")
+                if self.study.bias_field_sweep is not None:
+                    raise ValueError("elastic_only Eigenmodes cannot use bias_field_sweep")
+            if isinstance(self.study, FrequencyResponse):
+                if self.study.include_demag:
+                    raise ValueError("elastic_only FrequencyResponse cannot enable include_demag=True")
+                if not self.study.include_mechanics:
+                    raise ValueError("elastic_only FrequencyResponse requires include_mechanics=True")
+                if any(abs(v) > 0.0 for v in self.study.excitation_field_au_per_m):
+                    raise ValueError(
+                        "elastic_only FrequencyResponse cannot specify non-zero magnetic excitation_field_au_per_m"
+                    )
+            _ELASTIC_ONLY_FIELDS = {
+                "u",
+                "u_dot",
+                "eps",
+                "sigma",
+                "eden_el",
+                "eden_kin_el",
+                "omega_rot",
+            }
+            _ELASTIC_ONLY_SCALARS = {
+                "E_el",
+                "E_kin_el",
+                "E_total",
+                "e_el",
+                "e_kin_el",
+                "e_total",
+                "elastic_residual_norm",
+                "time",
+                "t",
+                "step",
+                "dt",
+                "solver_dt",
+            }
+            _ELASTIC_ONLY_RESPONSE_OBS = {
+                "u_complex",
+                "strain_complex",
+                "stress_complex",
+                "absorbed_power_density",
+                "response_amplitude",
+                "response_phase",
+                "mode_hybridization_index",
+            }
+            for out in getattr(self.study, "outputs", ()):
+                if isinstance(out, SaveField):
+                    if out.field not in _ELASTIC_ONLY_FIELDS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic field output {out.field!r}; "
+                            f"allowed pure-mechanical fields: {sorted(_ELASTIC_ONLY_FIELDS)}"
+                        )
+                elif isinstance(out, SaveScalar):
+                    if out.scalar not in _ELASTIC_ONLY_SCALARS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic scalar output {out.scalar!r}; "
+                            f"allowed pure-mechanical scalars: {sorted(_ELASTIC_ONLY_SCALARS)}"
+                        )
+                elif isinstance(out, SaveResponse):
+                    if out.observable not in _ELASTIC_ONLY_RESPONSE_OBS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic response observable {out.observable!r}; "
+                            f"allowed pure-mechanical observables: {sorted(_ELASTIC_ONLY_RESPONSE_OBS)}"
+                        )
+            table_autosave = getattr(self.study, "_table_autosave", None)
+            if table_autosave is not None:
+                for q in (*(table_autosave.quantities or ()), *table_autosave.extra_quantities):
+                    if q not in _ELASTIC_ONLY_SCALARS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic table_autosave quantity {q!r}"
+                        )
+        if not (field_only or antenna_study or elastic_only) and not self.energy and not any(
             _material_has_anisotropy(magnet.material) for magnet in self.magnets
         ):
             raise IncompletePhysicsError(

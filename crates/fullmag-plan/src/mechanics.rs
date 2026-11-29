@@ -4056,13 +4056,22 @@ pub(crate) fn lower_fdm_mechanics(
         .map(|entry| (entry.name(), entry))
         .collect();
 
-    // Compute union world AABB of magnetic domain + all elastic bodies.
-    let mut union_min = mag_origin_m;
-    let mut union_max = [
-        mag_origin_m[0] + (mag_cells[0] as f64) * cell_size[0],
-        mag_origin_m[1] + (mag_cells[1] as f64) * cell_size[1],
-        mag_origin_m[2] + (mag_cells[2] as f64) * cell_size[2],
-    ];
+    // Compute union world AABB of magnetic domain (if present) + all elastic bodies.
+    let has_mag_domain = mag_cells[0] > 0 && mag_cells[1] > 0 && mag_cells[2] > 0;
+    let mut union_min = if has_mag_domain {
+        mag_origin_m
+    } else {
+        [f64::INFINITY; 3]
+    };
+    let mut union_max = if has_mag_domain {
+        [
+            mag_origin_m[0] + (mag_cells[0] as f64) * cell_size[0],
+            mag_origin_m[1] + (mag_cells[1] as f64) * cell_size[1],
+            mag_origin_m[2] + (mag_cells[2] as f64) * cell_size[2],
+        ]
+    } else {
+        [f64::NEG_INFINITY; 3]
+    };
 
     let mut compiled_shapes = Vec::with_capacity(rows.len());
     let mut errors = Vec::new();
@@ -4102,15 +4111,23 @@ pub(crate) fn lower_fdm_mechanics(
     let mut mech_cells = [0u32; 3];
     let mut mag_subgrid_offset = [0u32; 3];
     for axis in 0..3 {
-        let neg_pad = ((mag_origin_m[axis] - union_min[axis]) / cell_size[axis])
-            .round()
-            .max(0.0) as u32;
-        mech_origin_m[axis] = mag_origin_m[axis] - (neg_pad as f64) * cell_size[axis];
-        let total = ((union_max[axis] - mech_origin_m[axis]) / cell_size[axis])
-            .round()
-            .max(1.0) as u32;
-        mech_cells[axis] = total.max(neg_pad + mag_cells[axis]);
-        mag_subgrid_offset[axis] = neg_pad;
+        if has_mag_domain {
+            let neg_pad = ((mag_origin_m[axis] - union_min[axis]) / cell_size[axis])
+                .round()
+                .max(0.0) as u32;
+            mech_origin_m[axis] = mag_origin_m[axis] - (neg_pad as f64) * cell_size[axis];
+            let total = ((union_max[axis] - mech_origin_m[axis]) / cell_size[axis])
+                .round()
+                .max(1.0) as u32;
+            mech_cells[axis] = total.max(neg_pad + mag_cells[axis]);
+            mag_subgrid_offset[axis] = neg_pad;
+        } else {
+            mech_origin_m[axis] = union_min[axis];
+            mech_cells[axis] = ((union_max[axis] - union_min[axis]) / cell_size[axis])
+                .round()
+                .max(1.0) as u32;
+            mag_subgrid_offset[axis] = 0;
+        }
     }
 
     let nx = mech_cells[0] as usize;

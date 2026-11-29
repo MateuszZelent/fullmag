@@ -96,6 +96,13 @@ bool evaluate_cpu_mechanics_h_mel(
     std::vector<double> &h_eff_aos,
     std::string &error);
 
+/// Advance pure-elastic CPU FEM elastodynamics across [start_time_s, start_time_s + dt_s].
+bool step_cpu_mechanics_elastodynamics_only(
+    Context &ctx,
+    double start_time_s,
+    double dt_s,
+    std::string &error);
+
 /// Compute cancellation-free primal-dual energy increment Delta E_mech*(trial_m, prev_m)
 /// for PGBB / NCG direct minimizers in QUASISTATIC mode.
 bool compute_cpu_mechanics_primal_dual_increment(

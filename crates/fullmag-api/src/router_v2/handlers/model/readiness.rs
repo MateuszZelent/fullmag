@@ -243,6 +243,22 @@ fn build_model_readiness(
             );
             check.reason = Some(reason.into());
         }
+    } else if validation_error.is_none()
+        && solve_objects.is_empty()
+        && elastic_only_scene(scene)
+    {
+        for check in &mut checks {
+            let reason = match check.id.as_str() {
+                "geometry" => "Elastic solid geometry is authored for pure-phonon (elastic_only) mode.",
+                "material" => "Object elasticity modules supply the mechanical material parameters.",
+                "texture" => "Pure-phonon (elastic_only) mode has no magnetic state.",
+                "interactions" => "Pure-phonon (elastic_only) mode uses object elasticity without magnetic interactions.",
+                _ => continue,
+            };
+            check.state = ModelReadinessCheckState::Complete;
+            check.target_resource = Some("model/scene".into());
+            check.reason = Some(reason.into());
+        }
     }
     let mut blockers = checks
         .iter()
@@ -283,6 +299,26 @@ fn build_model_readiness(
             scale: unavailable_transform_capability(),
         },
     }
+}
+
+fn elastic_only_scene(scene: &fullmag_authoring::SceneDocument) -> bool {
+    if scene.elasticity_modules.is_empty() {
+        return false;
+    }
+    let has_elastic_object = scene.elasticity_modules.iter().any(|module| {
+        scene
+            .objects
+            .iter()
+            .any(|object| object.id == module.object_id)
+    });
+    has_elastic_object
+        && !scene.study.exchange_enabled
+        && !scene.study.demag_enabled
+        && scene.magnetoelastic_modules.is_empty()
+        && scene.field_drives.drives.is_empty()
+        && scene.field_drives.mask_drives.is_empty()
+        && scene.spin_torques.is_empty()
+        && scene.oersted_fields.is_empty()
 }
 
 fn authored_closed_loop_field_only_scene(scene: &fullmag_authoring::SceneDocument) -> bool {

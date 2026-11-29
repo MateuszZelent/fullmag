@@ -4243,6 +4243,73 @@ fn gather_fem_material_field_plans(
     material_field_plans
 }
 
+fn elastic_only_placeholder_material() -> fullmag_ir::MaterialIR {
+    fullmag_ir::MaterialIR {
+        name: "elastic_only".to_string(),
+        ..Default::default()
+    }
+}
+
+fn collect_elastic_only_fem_mesh_parts(
+    problem: &ProblemIR,
+    errors: &mut Vec<String>,
+) -> (Vec<(String, fullmag_ir::MeshIR)>, Vec<Option<String>>) {
+    let mut seen_geoms = BTreeSet::new();
+    let mut mesh_parts = Vec::new();
+    let mut mesh_sources = Vec::new();
+    for module in &problem.elasticity_modules {
+        let Some(geometry_name) =
+            crate::mechanics::resolve_object_geometry_name(problem, &module.object_id)
+        else {
+            errors.push(format!(
+                "elastic object '{}' has no resolvable geometry entry",
+                module.object_id
+            ));
+            continue;
+        };
+        if !seen_geoms.insert(geometry_name.clone()) {
+            continue;
+        }
+        let mesh_asset = problem
+            .geometry_assets
+            .as_ref()
+            .and_then(|assets| {
+                assets
+                    .fem_mesh_assets
+                    .iter()
+                    .find(|asset| asset.geometry_name == geometry_name)
+            })
+            .cloned();
+        let Some(mesh_asset) = mesh_asset else {
+            errors.push(format!(
+                "elastic_only geometry '{}' requires a precomputed FEM mesh asset or shared fem_domain_mesh_asset; no MeshIR was provided",
+                geometry_name
+            ));
+            continue;
+        };
+        let mesh = match (&mesh_asset.mesh, &mesh_asset.mesh_source) {
+            (Some(mesh), _) => mesh.clone(),
+            (None, Some(source)) => match load_mesh_from_source(source) {
+                Ok(mesh) => mesh,
+                Err(message) => {
+                    errors.push(message);
+                    continue;
+                }
+            },
+            (None, None) => {
+                errors.push(format!(
+                    "geometry '{}' requires a FEM mesh asset with inline mesh or mesh_source",
+                    geometry_name
+                ));
+                continue;
+            }
+        };
+        mesh_parts.push((geometry_name, mesh));
+        mesh_sources.push(mesh_asset.mesh_source);
+    }
+    (mesh_parts, mesh_sources)
+}
+
 pub(crate) fn plan_fem(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
@@ -4454,6 +4521,15 @@ pub(crate) fn plan_fem(
         }
         mesh_parts.push((geometry_name.to_string(), mesh));
         mesh_sources.push(mesh_asset.mesh_source);
+    }
+    if problem.is_elastic_only() {
+        selected_material = Some(elastic_only_placeholder_material());
+        if resolved_domain_mesh_asset.is_none() {
+            let (elastic_parts, elastic_sources) =
+                collect_elastic_only_fem_mesh_parts(problem, &mut errors);
+            mesh_parts.extend(elastic_parts);
+            mesh_sources.extend(elastic_sources);
+        }
     }
 
     let mut enable_exchange = false;
@@ -4752,12 +4828,15 @@ pub(crate) fn plan_fem(
         resolve_legacy_spin_torque(problem, SpinTorqueExecutableLane::Fem, &current_transports)?;
     let sot = resolve_sot_fields(problem, &current_transports, true)?;
 
-    let base_material =
-        selected_material.expect("validation should have caught missing FEM material");
+    let base_material = selected_material.unwrap_or_else(elastic_only_placeholder_material);
     let geometry_to_object_id = geometry_to_object_id_map_with_solids(problem, &magnet_entries);
     let (mesh, raw_object_segments, mesh_source, mut initial_magnetization) =
         if let Some(domain_asset) = resolved_domain_mesh_asset.as_ref() {
-            let mut initial = vec![[0.0, 0.0, 0.0]; domain_asset.mesh.nodes.len()];
+            let mut initial = if problem.is_elastic_only() {
+                Vec::new()
+            } else {
+                vec![[0.0, 0.0, 0.0]; domain_asset.mesh.nodes.len()]
+            };
             for entry in &magnet_entries {
                 let matching_segments = domain_asset
                     .object_segments
@@ -6144,10 +6223,11 @@ fn plan_fem_eigen_with_mechanics_proxy(
     }
     let certified_equilibrium_mechanics = if *include_mechanics {
         crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
+        let eq_required = !problem.is_elastic_only() || !problem.mechanical_loads.is_empty();
         crate::mechanics::validate_certified_equilibrium_mechanical_state(
             equilibrium_mechanics.as_ref(),
             problem.equilibrium_mechanical_state.as_ref(),
-            true,
+            eq_required,
         )?
     } else {
         None
@@ -6399,6 +6479,15 @@ fn plan_fem_eigen_with_mechanics_proxy(
         mesh_parts.push((geometry_name.to_string(), mesh));
         mesh_sources.push(mesh_asset.mesh_source);
     }
+    if problem.is_elastic_only() {
+        selected_material = Some(elastic_only_placeholder_material());
+        if resolved_domain_mesh_asset.is_none() {
+            let (elastic_parts, elastic_sources) =
+                collect_elastic_only_fem_mesh_parts(problem, &mut errors);
+            mesh_parts.extend(elastic_parts);
+            mesh_sources.extend(elastic_sources);
+        }
+    }
 
     let mut enable_exchange = false;
     let mut enable_demag = false;
@@ -6471,7 +6560,8 @@ fn plan_fem_eigen_with_mechanics_proxy(
         || enable_demag
         || external_field.is_some()
         || interfacial_dmi.is_some()
-        || bulk_dmi.is_some())
+        || bulk_dmi.is_some()
+        || (problem.is_elastic_only() && (*include_mechanics || allow_coupled_mechanics_proxy)))
     {
         errors.push(
             "the current FEM eigen baseline requires at least one of Exchange, Demag, Zeeman, InterfacialDmi, or BulkDmi"
@@ -6694,8 +6784,7 @@ fn plan_fem_eigen_with_mechanics_proxy(
         return Err(PlanError { reasons: errors });
     }
 
-    let material =
-        selected_material.expect("validation should have caught missing FEM eigen material");
+    let material = selected_material.unwrap_or_else(elastic_only_placeholder_material);
     if floquet_airbox_dynamic_demag_cpu_path {
         if let Some(interaction) = first_unsupported_floquet_airbox_local_interaction(
             &material,
@@ -6720,7 +6809,11 @@ fn plan_fem_eigen_with_mechanics_proxy(
     let geometry_to_object_id = geometry_to_object_id_map_with_solids(problem, &magnet_entries);
     let (mesh, raw_object_segments, mesh_source, mut equilibrium_magnetization) =
         if let Some(domain_asset) = resolved_domain_mesh_asset.as_ref() {
-            let mut equilibrium = vec![[0.0, 0.0, 0.0]; domain_asset.mesh.nodes.len()];
+            let mut equilibrium = if problem.is_elastic_only() {
+                Vec::new()
+            } else {
+                vec![[0.0, 0.0, 0.0]; domain_asset.mesh.nodes.len()]
+            };
             for entry in &magnet_entries {
                 let matching_segments = domain_asset
                     .object_segments

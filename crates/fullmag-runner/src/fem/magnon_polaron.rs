@@ -255,6 +255,7 @@ fn resolve_periodic_axis_mask(
     mesh: &MeshIR,
     magnetostatic_bc: MagnetostaticBoundaryConditionIR,
     mech: &FemMechanicalPlanIR,
+    elastic_only: bool,
 ) -> Result<u32, RunError> {
     let sw_mask = match bc.kind() {
         SpinWaveBoundaryKindIR::Free => {
@@ -353,6 +354,9 @@ fn resolve_periodic_axis_mask(
         let mut mech_mask = 0u32;
         for pair_id in &mech_periodic_ids {
             mech_mask |= infer_pair_axis_bit_by_id(pair_id, mesh)?;
+        }
+        if elastic_only && sw_mask == 0 {
+            return Ok(mech_mask);
         }
         if sw_mask == 0 || mech_mask != sw_mask {
             return Err(RunError {
@@ -851,11 +855,15 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         });
     };
     let n_parent = plan.mesh.nodes.len();
-    let u0_nodal = load_and_validate_equilibrium_u0(
-        plan.equilibrium_mechanics.as_ref(),
-        n_parent,
-        "frequency_response",
-    )?;
+    let u0_nodal = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
+        vec![0.0_f64; 3 * n_parent]
+    } else {
+        load_and_validate_equilibrium_u0(
+            plan.equilibrium_mechanics.as_ref(),
+            n_parent,
+            "frequency_response",
+        )?
+    };
     if plan.frequencies_hz.values_hz.is_empty() {
         return Err(RunError {
             message: "Coupled FEM frequency_response requires at least one frequency point"
@@ -877,6 +885,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         &plan.mesh,
         plan.magnetostatic_bc,
         mech,
+        plan.is_elastic_only(),
     )?;
 
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
@@ -912,7 +921,11 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
         );
         let backend = crate::native_fem::NativeFemBackend::create(&fem_plan)?;
 
-        let m0_soa = magnetization_aos_to_soa(&plan.equilibrium_magnetization);
+        let m0_soa = if plan.equilibrium_magnetization.is_empty() {
+            vec![0.0_f64; 3 * n_parent]
+        } else {
+            magnetization_aos_to_soa(&plan.equilibrium_magnetization)
+        };
         let phase_c = plan.excitation.phase_rad.cos();
         let phase_s = plan.excitation.phase_rad.sin();
         let h_rf_re = [
@@ -994,13 +1007,16 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
             ];
 
             let base = fi * resp.stride_doubles;
-            let mut m_complex: Vec<[f64; 2]> = Vec::with_capacity(2 * n_parent);
+            let mut m_complex: Vec<[f64; 2]> = Vec::new();
             let mut max_m_amp = 0.0_f64;
-            for k in 0..(2 * n_parent) {
-                let re = resp.modes_q_u_re_im[base + 2 * k];
-                let im = resp.modes_q_u_re_im[base + 2 * k + 1];
-                m_complex.push([re, im]);
-                max_m_amp = max_m_amp.max((re * re + im * im).sqrt());
+            if !plan.is_elastic_only() {
+                m_complex.reserve(2 * n_parent);
+                for k in 0..(2 * n_parent) {
+                    let re = resp.modes_q_u_re_im[base + 2 * k];
+                    let im = resp.modes_q_u_re_im[base + 2 * k + 1];
+                    m_complex.push([re, im]);
+                    max_m_amp = max_m_amp.max((re * re + im * im).sqrt());
+                }
             }
 
             let rel_point_path = format!("response/frequency_points/frequency_{fi:04}.json");
@@ -1162,11 +1178,15 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         });
     };
     let n_parent = plan.mesh.nodes.len();
-    let u0_nodal = load_and_validate_equilibrium_u0(
-        plan.equilibrium_mechanics.as_ref(),
-        n_parent,
-        "eigenmodes",
-    )?;
+    let u0_nodal = if plan.is_elastic_only() && plan.equilibrium_mechanics.is_none() {
+        vec![0.0_f64; 3 * n_parent]
+    } else {
+        load_and_validate_equilibrium_u0(
+            plan.equilibrium_mechanics.as_ref(),
+            n_parent,
+            "eigenmodes",
+        )?
+    };
 
     validate_coupled_spectral_feature_support(
         "eigenmodes",
@@ -1188,6 +1208,7 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         &plan.mesh,
         plan.magnetostatic_bc,
         mech,
+        plan.is_elastic_only(),
     )?;
 
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
@@ -1209,7 +1230,11 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
         );
         let backend = crate::native_fem::NativeFemBackend::create(&fem_plan)?;
 
-        let m0_soa = magnetization_aos_to_soa(&plan.equilibrium_magnetization);
+        let m0_soa = if plan.equilibrium_magnetization.is_empty() {
+            vec![0.0_f64; 3 * n_parent]
+        } else {
+            magnetization_aos_to_soa(&plan.equilibrium_magnetization)
+        };
         let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
         let two_pi = 2.0 * std::f64::consts::PI;
         let (target_omega, omega_min, omega_max, use_sylvester) = match &plan.target {
@@ -1294,6 +1319,33 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                 let chi_ph = resp.hybridization_chi_ph[flat].clamp(0.0, 1.0);
                 let max_res = resp.max_block_residual[flat];
                 let b_id = branch_ids[ki][mi];
+                let (pol_x, pol_y, pol_z) = if resp.stride_doubles >= 10 * n_parent {
+                    let u_base = flat * resp.stride_doubles + 4 * n_parent;
+                    let mut ex = 0.0_f64;
+                    let mut ey = 0.0_f64;
+                    let mut ez = 0.0_f64;
+                    if u_base + 6 * n_parent <= resp.modes_q_u_re_im.len() {
+                        for pv in 0..n_parent {
+                            let xr = resp.modes_q_u_re_im[u_base + 6 * pv];
+                            let xi = resp.modes_q_u_re_im[u_base + 6 * pv + 1];
+                            let yr = resp.modes_q_u_re_im[u_base + 6 * pv + 2];
+                            let yi = resp.modes_q_u_re_im[u_base + 6 * pv + 3];
+                            let zr = resp.modes_q_u_re_im[u_base + 6 * pv + 4];
+                            let zi = resp.modes_q_u_re_im[u_base + 6 * pv + 5];
+                            ex += xr * xr + xi * xi;
+                            ey += yr * yr + yi * yi;
+                            ez += zr * zr + zi * zi;
+                        }
+                    }
+                    let etot = ex + ey + ez;
+                    if etot > 0.0 {
+                        (ex / etot, ey / etot, ez / etot)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    }
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
 
                 let mode_obj = serde_json::json!({
                     "sample_index": ki,
@@ -1308,6 +1360,11 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_eigen(
                     "chi_ph": chi_ph,
                     "max_block_residual": max_res,
                     "coupled_mechanics": true,
+                    "polarization_fractions": {
+                        "ux": pol_x,
+                        "uy": pol_y,
+                        "uz": pol_z,
+                    },
                 });
                 dispersion_csv.push_str(&format!(
                     "{ki},{:.15e},{:.15e},{:.15e},{mi},{b_id},{:.15e},{:.15e},{:.15e},{:.12e},{:.12e}\n",

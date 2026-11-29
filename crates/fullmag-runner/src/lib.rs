@@ -2796,10 +2796,12 @@ pub fn validate_fem_eigen_mechanics_execution_support(
         if plan.precision != fullmag_ir::ExecutionPrecision::Double {
             return Err(fem_coupled_spectral_pending_error());
         }
-        crate::fem::magnon_polaron::validate_equilibrium_mechanics_metadata(
-            plan.equilibrium_mechanics.as_ref(),
-            "eigenmodes",
-        )?;
+        if !plan.is_elastic_only() || plan.equilibrium_mechanics.is_some() {
+            crate::fem::magnon_polaron::validate_equilibrium_mechanics_metadata(
+                plan.equilibrium_mechanics.as_ref(),
+                "eigenmodes",
+            )?;
+        }
     }
     Ok(())
 }
@@ -2811,10 +2813,12 @@ pub fn validate_fem_frequency_response_mechanics_execution_support(
         if plan.precision != fullmag_ir::ExecutionPrecision::Double {
             return Err(fem_coupled_spectral_pending_error());
         }
-        crate::fem::magnon_polaron::validate_equilibrium_mechanics_metadata(
-            plan.equilibrium_mechanics.as_ref(),
-            "frequency_response",
-        )?;
+        if !plan.is_elastic_only() || plan.equilibrium_mechanics.is_some() {
+            crate::fem::magnon_polaron::validate_equilibrium_mechanics_metadata(
+                plan.equilibrium_mechanics.as_ref(),
+                "frequency_response",
+            )?;
+        }
     }
     Ok(())
 }
