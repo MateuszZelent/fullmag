@@ -9,12 +9,14 @@
 #define FULLMAG_FDM_CONTEXT_HPP
 
 #include "fullmag_fdm.h"
+#include "fullmag_time_expression.h"
 #include "execution_receipt.hpp"
 #include "multilayer_batch_contract.hpp"
 #include "spin_torque.hpp"
 
 #include <cstdint>
 #include <cstddef>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -2529,11 +2531,78 @@ inline bool context_local_pipeline_graph_is_resolved(const Context &ctx) {
 
 inline bool context_local_pipeline_fusion_is_resolved(const Context &ctx) {
     const bool local_spin_fusion =
-        ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45 &&
-        ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE;
+        ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE &&
+        (ctx.integrator == FULLMAG_FDM_INTEGRATOR_HEUN ||
+         ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK4 ||
+         ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
+         ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45 ||
+         ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3);
     return !ctx.local_pipeline_force_unfused_for_testing &&
         !ctx.has_zhang_li_stt &&
         (local_spin_fusion || (!ctx.has_slonczewski_stt && !ctx.has_sot));
+}
+
+enum class SlonczewskiEventLimit {
+    None,
+    RightLimit,
+    LeftLimit,
+};
+
+inline double context_slonczewski_time_factor(
+    const Context &ctx,
+    double evaluation_time,
+    SlonczewskiEventLimit event_limit = SlonczewskiEventLimit::None)
+{
+    if (ctx.slonczewski_time_program.empty()) return 1.0;
+    double physical_time = ctx.slonczewski_time_origin_s + evaluation_time;
+    if (event_limit != SlonczewskiEventLimit::None &&
+        !ctx.slonczewski_time_events_s.empty()) {
+        const double tolerance =
+            8.0 * std::numeric_limits<double>::epsilon() * std::abs(physical_time);
+        const auto upper = std::lower_bound(
+            ctx.slonczewski_time_events_s.begin(),
+            ctx.slonczewski_time_events_s.end(),
+            physical_time);
+        auto event = upper;
+        if (upper != ctx.slonczewski_time_events_s.begin()) {
+            const auto previous = upper - 1;
+            if (upper == ctx.slonczewski_time_events_s.end() ||
+                std::abs(*previous - physical_time) <= std::abs(*upper - physical_time)) {
+                event = previous;
+            }
+        }
+        if (event != ctx.slonczewski_time_events_s.end() &&
+            std::abs(*event - physical_time) <= tolerance) {
+            if (event_limit == SlonczewskiEventLimit::RightLimit) {
+                physical_time = std::nextafter(*event, INFINITY);
+            } else if (event_limit == SlonczewskiEventLimit::LeftLimit) {
+                physical_time = std::nextafter(*event, -INFINITY);
+            }
+        }
+    }
+    return fullmag_time_expression_eval(
+        ctx.slonczewski_time_program.data(),
+        ctx.slonczewski_time_program.size(),
+        physical_time);
+}
+
+inline bool context_stt_params_at_stage_time(
+    Context &ctx,
+    double evaluation_time,
+    SlonczewskiEventLimit event_limit,
+    SttParams &out_stt)
+{
+    out_stt = stt_params_from_ctx(ctx);
+    if (!ctx.slonczewski_time_program.empty()) {
+        out_stt.stt_cpp_pf *=
+            context_slonczewski_time_factor(ctx, evaluation_time, event_limit);
+        if (!std::isfinite(out_stt.stt_cpp_pf)) {
+            ctx.last_error =
+                "Slonczewski time expression produced a non-finite current at an RK stage";
+            return false;
+        }
+    }
+    return true;
 }
 
 inline fullmag_fdm_local_pipeline_realization_v1

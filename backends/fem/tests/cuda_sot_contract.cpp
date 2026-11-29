@@ -4,6 +4,7 @@
 #include "cpu/mfem/interactions/sot.hpp"
 #include "gpu/cuda/integrators/rk/rk_thermal_field.hpp"
 #include "gpu/cuda/interactions/sot/sot_kernels.hpp"
+#include "gpu/cuda/interactions/stt/stt_kernels.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 
 #include <algorithm>
@@ -433,6 +434,136 @@ void gpu_rk_thermal_field_caches_across_stages_and_recomputes_on_dt_or_step()
 
     fullmag::fem::gpu_state_destroy(ctx.gpu_state.device);
 }
+
+void prescribed_sot_and_slonczewski_null_block_max_match_nonnull_and_skip_airbox()
+{
+    int device_count = 0;
+    const cudaError_t device_status = cudaGetDeviceCount(&device_count);
+    if (device_status != cudaSuccess || device_count == 0) {
+        return;
+    }
+
+    const std::vector<double> mx = {1.0, 0.8, 0.0, 0.6};
+    const std::vector<double> my = {0.0, 0.6, 0.0, 0.0};
+    const std::vector<double> mz = {0.0, 0.0, 1.0, 0.8};
+    const std::vector<double> ms = {800.0e3, 800.0e3, 0.0, 650.0e3};
+    const std::vector<double> alpha = {0.15, 0.10, 0.05, 0.25};
+    // Node 0: magnetic+active, Node 1: magnetic+inactive, Node 2: airbox, Node 3: magnetic+active.
+    const std::vector<uint8_t> mag_mask = {1u, 1u, 0u, 1u};
+    const std::vector<uint8_t> act_mask = {1u, 0u, 1u, 1u};
+    const std::vector<double> seed_x = {10.0, -5.0, 3.5, 1.25};
+    const std::vector<double> seed_y = {-2.0, 4.0, -7.25, 0.5};
+    const std::vector<double> seed_z = {1.5, 2.5, 9.0, -3.0};
+
+    double *d_mx = copy_to_device(mx);
+    double *d_my = copy_to_device(my);
+    double *d_mz = copy_to_device(mz);
+    double *d_ms = copy_to_device(ms);
+    double *d_alpha = copy_to_device(alpha);
+    uint8_t *d_mag = copy_to_device(mag_mask);
+    uint8_t *d_act = copy_to_device(act_mask);
+    double *d_rx_ref = copy_to_device(seed_x);
+    double *d_ry_ref = copy_to_device(seed_y);
+    double *d_rz_ref = copy_to_device(seed_z);
+    double *d_rx_null = copy_to_device(seed_x);
+    double *d_ry_null = copy_to_device(seed_y);
+    double *d_rz_null = copy_to_device(seed_z);
+    double *d_bmax = copy_to_device(std::vector<double>{0.0});
+
+    auto reset_seeds = [&]() {
+        check_cuda(cudaMemcpy(d_rx_ref, seed_x.data(), 4 * sizeof(double), cudaMemcpyHostToDevice), "seed rx_ref");
+        check_cuda(cudaMemcpy(d_ry_ref, seed_y.data(), 4 * sizeof(double), cudaMemcpyHostToDevice), "seed ry_ref");
+        check_cuda(cudaMemcpy(d_rz_ref, seed_z.data(), 4 * sizeof(double), cudaMemcpyHostToDevice), "seed rz_ref");
+        check_cuda(cudaMemcpy(d_rx_null, seed_x.data(), 4 * sizeof(double), cudaMemcpyHostToDevice), "seed rx_null");
+        check_cuda(cudaMemcpy(d_ry_null, seed_y.data(), 4 * sizeof(double), cudaMemcpyHostToDevice), "seed ry_null");
+        check_cuda(cudaMemcpy(d_rz_null, seed_z.data(), 4 * sizeof(double), cudaMemcpyHostToDevice), "seed rz_null");
+        check_cuda(cudaMemset(d_bmax, 0, sizeof(double)), "clear d_bmax");
+    };
+
+    // 1. Prescribed SOT: non-null vs nullptr block_max_rhs bitwise parity + airbox untouched.
+    reset_seeds();
+    fullmag::fem::fullmag_cuda_add_prescribed_sot_rhs(
+        d_mx, d_my, d_mz, d_ms, d_alpha, d_mag, d_act,
+        d_rx_ref, d_ry_ref, d_rz_ref, d_bmax,
+        1.2e11, 0.14, -0.03, 0.75, kGammaMu0, 1.5e-9, 0.0, 2.0, 0.0, 4);
+    fullmag::fem::fullmag_cuda_add_prescribed_sot_rhs(
+        d_mx, d_my, d_mz, d_ms, d_alpha, d_mag, d_act,
+        d_rx_null, d_ry_null, d_rz_null, nullptr,
+        1.2e11, 0.14, -0.03, 0.75, kGammaMu0, 1.5e-9, 0.0, 2.0, 0.0, 4);
+    check_cuda(cudaDeviceSynchronize(), "sync SOT null vs nonnull");
+    const auto sot_x_ref = copy_from_device(d_rx_ref, 4);
+    const auto sot_y_ref = copy_from_device(d_ry_ref, 4);
+    const auto sot_z_ref = copy_from_device(d_rz_ref, 4);
+    check(sot_x_ref == copy_from_device(d_rx_null, 4) &&
+              sot_y_ref == copy_from_device(d_ry_null, 4) &&
+              sot_z_ref == copy_from_device(d_rz_null, 4),
+          "SOT nullptr block_max_rhs must match non-null path bitwise");
+    check(sot_x_ref[1] == seed_x[1] && sot_y_ref[1] == seed_y[1] && sot_z_ref[1] == seed_z[1] &&
+              sot_x_ref[2] == seed_x[2] && sot_y_ref[2] == seed_y[2] && sot_z_ref[2] == seed_z[2],
+          "SOT must leave inactive and airbox nodes untouched");
+    double expected_sot_max = 0.0;
+    for (size_t i = 0; i < 4; ++i) {
+        expected_sot_max = std::max(
+            expected_sot_max,
+            std::sqrt(sot_x_ref[i] * sot_x_ref[i] + sot_y_ref[i] * sot_y_ref[i] + sot_z_ref[i] * sot_z_ref[i]));
+    }
+    check_near(copy_from_device(d_bmax, 1)[0], expected_sot_max, "SOT block_max_rhs matches exact max norm");
+
+    // Zero envelope with nullptr skips cleanly without altering RHS.
+    reset_seeds();
+    fullmag::fem::fullmag_cuda_add_prescribed_sot_rhs(
+        d_mx, d_my, d_mz, d_ms, d_alpha, d_mag, d_act,
+        d_rx_null, d_ry_null, d_rz_null, nullptr,
+        1.2e11, 0.14, -0.03, 0.0, kGammaMu0, 1.5e-9, 0.0, 1.0, 0.0, 4);
+    check_cuda(cudaDeviceSynchronize(), "sync SOT zero-envelope skip");
+    check(copy_from_device(d_rx_null, 4) == seed_x &&
+              copy_from_device(d_ry_null, 4) == seed_y &&
+              copy_from_device(d_rz_null, 4) == seed_z,
+          "SOT zero-envelope launch skip must preserve existing RHS");
+
+    // 2. Slonczewski STT (canonical v2 and legacy v0): non-null vs nullptr parity + airbox skip.
+    for (uint32_t version : {0u, static_cast<uint32_t>(FULLMAG_FEM_STT_FORMULA_SLONCZEWSKI_V2)}) {
+        reset_seeds();
+        fullmag::fem::fullmag_cuda_add_slonczewski_stt_rhs(
+            d_mx, d_my, d_mz, d_ms, d_alpha, d_mag, d_act,
+            d_rx_ref, d_ry_ref, d_rz_ref, d_bmax,
+            2.0e11, -3.0e11, 1.0e11, 1.0, kGammaMu0, 0.1, 1.2e-9,
+            0.5, 1.3, 0.2, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, version, 4);
+        fullmag::fem::fullmag_cuda_add_slonczewski_stt_rhs(
+            d_mx, d_my, d_mz, d_ms, d_alpha, d_mag, d_act,
+            d_rx_null, d_ry_null, d_rz_null, nullptr,
+            2.0e11, -3.0e11, 1.0e11, 1.0, kGammaMu0, 0.1, 1.2e-9,
+            0.5, 1.3, 0.2, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, version, 4);
+        check_cuda(cudaDeviceSynchronize(), "sync Slonczewski null vs nonnull");
+        const auto sl_x_ref = copy_from_device(d_rx_ref, 4);
+        const auto sl_y_ref = copy_from_device(d_ry_ref, 4);
+        const auto sl_z_ref = copy_from_device(d_rz_ref, 4);
+        check(sl_x_ref == copy_from_device(d_rx_null, 4) &&
+                  sl_y_ref == copy_from_device(d_ry_null, 4) &&
+                  sl_z_ref == copy_from_device(d_rz_null, 4),
+              "Slonczewski nullptr block_max_rhs must match non-null path bitwise");
+        check(sl_x_ref[1] == seed_x[1] && sl_y_ref[1] == seed_y[1] && sl_z_ref[1] == seed_z[1] &&
+                  sl_x_ref[2] == seed_x[2] && sl_y_ref[2] == seed_y[2] && sl_z_ref[2] == seed_z[2],
+              "Slonczewski must leave inactive and airbox nodes untouched");
+        double expected_sl_max = 0.0;
+        for (size_t i : {0u, 3u}) {
+            expected_sl_max = std::max(
+                expected_sl_max,
+                std::sqrt(sl_x_ref[i] * sl_x_ref[i] + sl_y_ref[i] * sl_y_ref[i] + sl_z_ref[i] * sl_z_ref[i]));
+        }
+        check_near(copy_from_device(d_bmax, 1)[0], expected_sl_max,
+                   "Slonczewski block_max_rhs matches active magnetic node max norm");
+    }
+
+    for (void *p : {
+             static_cast<void *>(d_mx), static_cast<void *>(d_my), static_cast<void *>(d_mz),
+             static_cast<void *>(d_ms), static_cast<void *>(d_alpha), static_cast<void *>(d_mag),
+             static_cast<void *>(d_act), static_cast<void *>(d_rx_ref), static_cast<void *>(d_ry_ref),
+             static_cast<void *>(d_rz_ref), static_cast<void *>(d_rx_null), static_cast<void *>(d_ry_null),
+             static_cast<void *>(d_rz_null), static_cast<void *>(d_bmax)}) {
+        cudaFree(p);
+    }
+}
 #endif
 
 } // namespace
@@ -443,6 +574,7 @@ int main()
     gpu_stt_and_sot_target_masks_do_not_alias_on_device();
 #if FULLMAG_HAS_CUDA_RUNTIME
     gpu_rk_thermal_field_caches_across_stages_and_recomputes_on_dt_or_step();
+    prescribed_sot_and_slonczewski_null_block_max_match_nonnull_and_skip_airbox();
 #endif
     std::printf("FEM CUDA prescribed-SOT numeric contract PASS\n");
     return 0;

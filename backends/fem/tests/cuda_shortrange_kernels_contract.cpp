@@ -21,12 +21,17 @@
  */
 
 #include "context.hpp"
+#include "cpu/mfem/interactions/stt.hpp"
+#include "cpu/mfem/interactions/zeeman.hpp"
+#include "cpu/mfem/runtime/state_io.hpp"
 #include "gpu/cuda/exchange/exchange_kernels.hpp"
 #include "gpu/cuda/fields/vector_field_kernels.hpp"
+#include "gpu/cuda/integrators/rk/rk_component_copy.hpp"
 #include "gpu/cuda/interactions/anisotropy/anisotropy_kernels.hpp"
 #include "gpu/cuda/interactions/dmi/dmi_kernels.hpp"
 #include "gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.hpp"
 #include "gpu/cuda/interactions/oersted/oersted_kernels.hpp"
+#include "gpu/cuda/interactions/stt/stt_kernels.hpp"
 #include "gpu/cuda/interactions/thermal/thermal_kernels.hpp"
 #include "gpu/cuda/interactions/zeeman/regional_field_kernels.cuh"
 #include "gpu/cuda/state/device_memory.hpp"
@@ -1243,17 +1248,21 @@ void test_source_contracts()
     const std::string rk_ani = read_text_file(root / "gpu/cuda/integrators/rk/rk_anisotropy_field.cu");
     const std::string rk_mel = read_text_file(root / "gpu/cuda/integrators/rk/rk_magnetoelastic_field.cu");
     const std::string rk_therm = read_text_file(root / "gpu/cuda/integrators/rk/rk_thermal_field.cu");
+    const std::string rk_slonc = read_text_file(root / "gpu/cuda/integrators/rk/rk_slonczewski_torque.cu");
+    const std::string rk_sot = read_text_file(root / "gpu/cuda/integrators/rk/rk_sot_torque.cu");
     const std::string rk_rhs = read_text_file(root / "gpu/cuda/integrators/rk/rk_rhs_runtime.cu");
     const std::string state_io = read_text_file(root / "cpu/mfem/runtime/state_io.cpp");
     const std::string stage_compute = read_text_file(root / "gpu/cuda/demag_poisson/stage_compute.cpp");
 
-    // Intermediate RK field launches must pass nullptr instead of scalar_workspace.
+    // Intermediate RK field & direct-torque launches must pass nullptr instead of scalar_workspace.
     check(
         rk_dmi.find("gpu.reductions.scalar_workspace") == std::string::npos &&
             rk_ani.find("gpu.reductions.scalar_workspace") == std::string::npos &&
             rk_mel.find("gpu.reductions.scalar_workspace") == std::string::npos &&
-            rk_therm.find("gpu.reductions.scalar_workspace") == std::string::npos,
-        "intermediate RK DMI/anisotropy/magnetoelastic/thermal field launches must pass nullptr instead of scalar_workspace");
+            rk_therm.find("gpu.reductions.scalar_workspace") == std::string::npos &&
+            rk_slonc.find("gpu.reductions.scalar_workspace") == std::string::npos &&
+            rk_sot.find("gpu.reductions.scalar_workspace") == std::string::npos,
+        "intermediate RK DMI/anisotropy/magnetoelastic/thermal/Slonczewski/SOT launches must pass nullptr instead of scalar_workspace");
 
     // DMI kernel must include <cub/cub.cuh> and have zero early return; inside dmi_element_residual_kernel.
     check(
@@ -1297,6 +1306,383 @@ void test_source_contracts()
         "stage_compute.cpp recover_device_demag_visual_field must use packed download without pre-copy sync");
 }
 
+void test_gpu_zhang_li_csr_stencil_parity_and_lifecycle(cudaStream_t stream)
+{
+    // 6 nodes (node 5 is an airbox node), 3 tetrahedra (tet 2 is nonmagnetic).
+    const uint64_t node_count = 6;
+    const uint64_t elem_count = 3;
+    const std::vector<double> nodes_xyz = {
+        0.0, 0.0, 0.0,
+        2.0e-9, 0.0, 0.0,
+        0.5e-9, 1.6e-9, 0.0,
+        0.3e-9, 0.2e-9, 1.4e-9,
+        0.4e-9, 0.3e-9, -1.3e-9,
+        4.0e-9, 4.0e-9, 4.0e-9,
+    };
+    const std::vector<uint32_t> elements = {
+        0u, 1u, 2u, 3u,
+        0u, 2u, 1u, 4u,
+        1u, 2u, 3u, 5u,
+    };
+    const std::vector<uint8_t> mag_elem_mask = {1u, 1u, 0u};
+    const std::vector<uint8_t> active_elem_mask = {1u, 1u, 0u};
+    const std::vector<uint8_t> mag_node_mask = {1u, 1u, 1u, 1u, 1u, 0u};
+    const std::vector<double> ms = {760e3, 810e3, 790e3, 870e3, 720e3, 0.0};
+    const std::vector<double> alpha = {0.02, 0.05, 0.04, 0.07, 0.03, 0.05};
+    const std::vector<double> vols(node_count, 1.0e-27);
+
+    std::vector<double> m_aos(static_cast<size_t>(node_count) * 3u, 0.0);
+    for (uint64_t i = 0; i < node_count; ++i) {
+        if (mag_node_mask[i] == 0u) continue;
+        const double vx = std::cos(0.35 * static_cast<double>(i));
+        const double vy = std::sin(0.55 * static_cast<double>(i) + 0.2);
+        const double vz = 0.25 + 0.1 * static_cast<double>(i);
+        const double inv = 1.0 / std::sqrt(vx * vx + vy * vy + vz * vz);
+        m_aos[3u * i + 0u] = vx * inv;
+        m_aos[3u * i + 1u] = vy * inv;
+        m_aos[3u * i + 2u] = vz * inv;
+    }
+
+    Context ctx{};
+    ctx.mesh.n_nodes = node_count;
+    ctx.mesh.n_elements = elem_count;
+    ctx.mesh.nodes_xyz = nodes_xyz;
+    ctx.mesh.cell_nodes = elements;
+    ctx.mesh.magnetic_element_mask = mag_elem_mask;
+    ctx.mesh.magnetic_node_mask = mag_node_mask;
+    ctx.material_fields.Ms_field = ms;
+    ctx.material_fields.alpha_field = alpha;
+    ctx.material_fields.material.saturation_magnetisation = 800e3;
+    ctx.material_fields.material.damping = 0.05;
+    ctx.stt.zhang_li_enabled = true;
+    ctx.stt.current_density_am2 = {1.2e11, -0.5e11, 0.3e11};
+    ctx.stt.degree = 0.65;
+    ctx.stt.beta = 0.12;
+    ctx.stt.lande_g = 2.0;
+    ctx.stt.active_element_mask = active_elem_mask;
+
+    std::string error;
+    auto &state = ctx.gpu_state.device;
+    check(
+        gpu_state_initialize(
+            state, node_count, FULLMAG_FEM_INTEGRATOR_RK4, true, false,
+            m_aos.data(), m_aos.size(), ctx.transfer_audit.audit, error),
+        error.c_str());
+    check(
+        gpu_state_upload_runtime_coefficients(
+            state, vols.data(), vols.size(), ms.data(), ms.size(), 800e3,
+            nullptr, 0u, 1.3e-11, alpha.data(), alpha.size(), 0.05,
+            nullptr, 0u, nullptr, 0u, nullptr, 0u, 0.0, nullptr, 0u, 0.0,
+            nullptr, 0u, 1.0, nullptr, 0u, nullptr, 0u, nullptr, 0u,
+            nullptr, 0u, nullptr, 0u, mag_node_mask.data(), mag_node_mask.size(),
+            nullptr, 0u, nullptr, 0u, ctx.transfer_audit.audit, error),
+        error.c_str());
+    check(
+        gpu_state_upload_stt_element_mask(
+            state, active_elem_mask.data(), active_elem_mask.size(), elem_count,
+            ctx.transfer_audit.audit, error),
+        error.c_str());
+    check(
+        gpu_state_upload_mesh_geometry(
+            state, nodes_xyz.data(), nodes_xyz.size(), elements.data(), elements.size(),
+            mag_elem_mask.data(), mag_elem_mask.size(), ctx.transfer_audit.audit, error),
+        error.c_str());
+
+    check(state.zhang_li_stencil.ready && state.zhang_li_stencil.nnz > 0u &&
+              state.zhang_li_stencil.device_bytes > 0u,
+          "FemGpuState mesh+coeff upload must build precomputed Zhang-Li CSR stencil");
+
+    uint64_t custom_bytes = 0;
+    double *d_custom_bmax = nullptr;
+    check(gpu_device_allocate_double(d_custom_bmax, 1u, custom_bytes, error), error.c_str());
+
+    for (uint32_t version : {0u, static_cast<uint32_t>(FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V1)}) {
+        ctx.stt.formula_version = version;
+        std::vector<double> cpu_rhs(static_cast<size_t>(node_count) * 3u, 0.0);
+        add_zhang_li_stt_rhs_aos(ctx, m_aos, cpu_rhs);
+
+        auto run_gpu_rhs = [&](double *bmax_ptr) {
+            cuda_check(cudaMemsetAsync(state.rk.k[0].x, 0, node_count * sizeof(double), stream), "zero rhs x");
+            cuda_check(cudaMemsetAsync(state.rk.k[0].y, 0, node_count * sizeof(double), stream), "zero rhs y");
+            cuda_check(cudaMemsetAsync(state.rk.k[0].z, 0, node_count * sizeof(double), stream), "zero rhs z");
+            fullmag_cuda_add_zhang_li_stt_rhs(
+                state.mesh_geometry.nodes_xyz,
+                state.mesh_geometry.elements,
+                state.mesh_geometry.magnetic_element_mask,
+                state.mesh_regions.stt_active_element_mask,
+                state.magnetization.m.x,
+                state.magnetization.m.y,
+                state.magnetization.m.z,
+                state.materials.ms,
+                state.materials.alpha,
+                state.mesh_regions.magnetic_node_mask,
+                state.local_interactions.vector.x,
+                state.local_interactions.vector.y,
+                state.local_interactions.vector.z,
+                state.local_interactions.node_weight,
+                state.rk.k[0].x,
+                state.rk.k[0].y,
+                state.rk.k[0].z,
+                bmax_ptr,
+                ctx.stt.current_density_am2[0],
+                ctx.stt.current_density_am2[1],
+                ctx.stt.current_density_am2[2],
+                ctx.stt.degree,
+                ctx.stt.beta,
+                ctx.stt.lande_g,
+                version,
+                ctx.material_fields.material.damping,
+                static_cast<int>(elem_count),
+                static_cast<int>(node_count),
+                stream);
+            cuda_check(cudaStreamSynchronize(stream), "sync GPU Zhang-Li CSR");
+            std::vector<double> out(static_cast<size_t>(node_count) * 3u, 0.0);
+            const auto rx = download_vec(state.rk.k[0].x, node_count, "dl rx");
+            const auto ry = download_vec(state.rk.k[0].y, node_count, "dl ry");
+            const auto rz = download_vec(state.rk.k[0].z, node_count, "dl rz");
+            for (size_t i = 0; i < static_cast<size_t>(node_count); ++i) {
+                out[3u * i + 0u] = rx[i];
+                out[3u * i + 1u] = ry[i];
+                out[3u * i + 2u] = rz[i];
+            }
+            return out;
+        };
+
+        fullmag_cuda_zhang_li_reset_csr_launch_count();
+        const auto gpu_null = run_gpu_rhs(nullptr);
+        const auto gpu_rk_ws = run_gpu_rhs(state.reductions.scalar_workspace);
+        const auto gpu_custom = run_gpu_rhs(d_custom_bmax);
+        check(fullmag_cuda_zhang_li_csr_launch_count() == 3u,
+              "FemGpuState Zhang-Li launches must hit single-launch zero-atomic CSR stencil");
+        check(vectors_bitwise_equal(gpu_null, gpu_rk_ws) &&
+                  vectors_bitwise_equal(gpu_null, gpu_custom),
+              "Zhang-Li CSR RHS must be bitwise identical regardless of block_max_rhs mode");
+        check(gpu_null[15] == 0.0 && gpu_null[16] == 0.0 && gpu_null[17] == 0.0,
+              "Zhang-Li CSR must keep airbox node exact 0.0");
+
+        double expected_max = 0.0;
+        for (size_t i = 0; i < static_cast<size_t>(node_count); ++i) {
+            const double norm = std::sqrt(
+                gpu_null[3u * i + 0u] * gpu_null[3u * i + 0u] +
+                gpu_null[3u * i + 1u] * gpu_null[3u * i + 1u] +
+                gpu_null[3u * i + 2u] * gpu_null[3u * i + 2u]);
+            expected_max = std::max(expected_max, norm);
+            for (size_t c = 0; c < 3u; ++c) {
+                const double ref = cpu_rhs[3u * i + c];
+                const double scale = std::max(std::abs(ref), 1.0);
+                check(std::abs(gpu_null[3u * i + c] - ref) <= 1.0e-13 * scale,
+                      "GPU Zhang-Li CSR stencil must match CPU Zhang-Li within 1e-13");
+            }
+        }
+        const double bmax = download_vec(d_custom_bmax, 1u, "dl custom bmax")[0];
+        check(std::abs(bmax - expected_max) <= 1.0e-13 * std::max(expected_max, 1.0),
+              "Zhang-Li CSR custom block_max_rhs must match exact max RHS norm");
+    }
+
+    gpu_device_free_double(d_custom_bmax);
+    gpu_state_destroy(state);
+    check(!state.zhang_li_stencil.ready && state.lifecycle.device_bytes == 0u,
+          "gpu_state_destroy must free Zhang-Li CSR stencil and zero device_bytes");
+}
+
+void test_regional_drive_host_precomputed_and_constant_skip(cudaStream_t stream)
+{
+    const uint64_t node_count = 32;
+    std::vector<double> initial_m(static_cast<size_t>(node_count) * 3u, 0.0);
+    for (uint64_t i = 0; i < node_count; ++i) {
+        initial_m[static_cast<size_t>(3u * i + 2u)] = 1.0;
+    }
+
+    Context ctx{};
+    ctx.mesh.n_nodes = node_count;
+    std::string error;
+    check(
+        gpu_state_initialize(
+            ctx.gpu_state.device, node_count, FULLMAG_FEM_INTEGRATOR_RK4, true, false,
+            initial_m.data(), initial_m.size(), ctx.transfer_audit.audit, error),
+        error.c_str());
+    ctx.gpu_state.cuda.compute_stream = reinterpret_cast<void *>(stream);
+
+    // 1. CONSTANT drive: materialized once at upload, skipped on all subsequent calls.
+    RegionalFieldDriveRuntime const_drive{};
+    const_drive.waveform.kind = FULLMAG_FEM_TIME_CONSTANT;
+    const_drive.time_origin = FULLMAG_FEM_TIME_STAGE_LOCAL;
+    const_drive.basis_h_xyz.resize(static_cast<size_t>(node_count) * 3u);
+    for (uint64_t i = 0; i < node_count; ++i) {
+        const_drive.basis_h_xyz[3u * i + 0u] = 10.0 + static_cast<double>(i);
+        const_drive.basis_h_xyz[3u * i + 1u] = -4.0;
+        const_drive.basis_h_xyz[3u * i + 2u] = 2.5;
+    }
+    ctx.zeeman.regional_drives = {const_drive};
+    check(gpu_regional_field_drive_upload(ctx, error), error.c_str());
+    const uint64_t launches_after_upload =
+        ctx.gpu_state.device.regional_drive_cache.kernel_launches;
+    check(launches_after_upload == 1u, "CONSTANT drive upload must launch kernel once");
+
+    for (double t : {0.0, 1.0e-12, 2.5e-12, 5.0e-12}) {
+        check(
+            gpu_regional_field_drive_materialize_and_accumulate(
+                ctx, stream, static_cast<int>(node_count), t, false, error),
+            error.c_str());
+    }
+    cuda_check(cudaStreamSynchronize(stream), "sync CONSTANT drive cache hits");
+    check(ctx.gpu_state.device.regional_drive_cache.kernel_launches == launches_after_upload,
+          "CONSTANT drive must skip re-materialization across RK stages and energy reductions");
+
+    // 2. Multi-drive time-varying (SINUSOIDAL + SINC_PULSE + PWL): host-precomputed parity & same-time skip.
+    RegionalFieldDriveRuntime sin_drive = const_drive;
+    sin_drive.waveform.kind = FULLMAG_FEM_TIME_SINUSOIDAL;
+    sin_drive.waveform.parameters.sinusoidal.frequency_hz = 2.0e9;
+    sin_drive.waveform.parameters.sinusoidal.phase_rad = 0.4;
+    sin_drive.waveform.parameters.sinusoidal.offset = 0.25;
+
+    RegionalFieldDriveRuntime sinc_drive = const_drive;
+    sinc_drive.waveform.kind = FULLMAG_FEM_TIME_SINC_PULSE;
+    sinc_drive.waveform.parameters.sinc_pulse.cutoff_hz = 5.0e9;
+    sinc_drive.waveform.parameters.sinc_pulse.t0_s = 1.0e-10;
+    sinc_drive.waveform.parameters.sinc_pulse.amplitude = 1.8;
+
+    RegionalFieldDriveRuntime pwl_drive = const_drive;
+    pwl_drive.waveform.kind = FULLMAG_FEM_TIME_PIECEWISE_LINEAR;
+    pwl_drive.waveform.points = {{0.0, 0.0}, {1.0e-10, 2.0}, {3.0e-10, -1.0}};
+
+    ctx.zeeman.regional_drives = {sin_drive, sinc_drive, pwl_drive};
+    ctx.zeeman.regional_drive_revision += 1u;
+    ctx.zeeman.h_drive_materialized = false;
+    check(gpu_regional_field_drive_upload(ctx, error), error.c_str());
+
+    const double eval_t = 1.5e-10;
+    const uint64_t launches_before_eval =
+        ctx.gpu_state.device.regional_drive_cache.kernel_launches;
+    check(
+        gpu_regional_field_drive_materialize_and_accumulate(
+            ctx, stream, static_cast<int>(node_count), eval_t, false, error),
+        error.c_str());
+    check(ctx.gpu_state.device.regional_drive_cache.kernel_launches == launches_before_eval + 1u,
+          "new evaluation_time_s must materialize time-varying drives");
+    // Repeated call at same time (e.g., rk_external_energy_reductions) must skip relaunch.
+    check(
+        gpu_regional_field_drive_materialize_and_accumulate(
+            ctx, stream, static_cast<int>(node_count), eval_t, false, error),
+        error.c_str());
+    cuda_check(cudaStreamSynchronize(stream), "sync time-varying drive");
+    check(ctx.gpu_state.device.regional_drive_cache.kernel_launches == launches_before_eval + 1u,
+          "repeated materialization at identical evaluation_time_s must skip redundant kernel launch");
+
+    materialize_regional_field_drive(ctx, eval_t);
+    const auto gx = download_vec(ctx.gpu_state.device.fields.h_drive.x, node_count, "dl h_drive x");
+    const auto gy = download_vec(ctx.gpu_state.device.fields.h_drive.y, node_count, "dl h_drive y");
+    const auto gz = download_vec(ctx.gpu_state.device.fields.h_drive.z, node_count, "dl h_drive z");
+    for (size_t i = 0; i < static_cast<size_t>(node_count); ++i) {
+        const double ex = ctx.zeeman.h_drive_xyz[3u * i + 0u];
+        const double ey = ctx.zeeman.h_drive_xyz[3u * i + 1u];
+        const double ez = ctx.zeeman.h_drive_xyz[3u * i + 2u];
+        check(std::abs(gx[i] - ex) <= 1.0e-13 * std::max(std::abs(ex), 1.0) &&
+                  std::abs(gy[i] - ey) <= 1.0e-13 * std::max(std::abs(ey), 1.0) &&
+                  std::abs(gz[i] - ez) <= 1.0e-13 * std::max(std::abs(ez), 1.0),
+              "host-precomputed GPU regional drive must match CPU materialize_regional_field_drive");
+    }
+
+    ctx.gpu_state.cuda.compute_stream = nullptr;
+    gpu_state_destroy(ctx.gpu_state.device);
+}
+
+void test_rk_component_copy_and_state_io_scratch_and_static_skip(cudaStream_t stream)
+{
+    const uint64_t node_count = 137;
+    const uint64_t dof_len = node_count * 3ull;
+    std::vector<double> m_aos(static_cast<size_t>(dof_len), 0.0);
+    std::vector<double> h_ex_aos(static_cast<size_t>(dof_len), 0.0);
+    std::vector<double> h_ext_aos(static_cast<size_t>(dof_len), 0.0);
+    std::vector<double> h_oe_aos(static_cast<size_t>(dof_len), 0.0);
+    for (uint64_t i = 0; i < node_count; ++i) {
+        m_aos[3u * i + 2u] = 1.0;
+        h_ex_aos[3u * i + 0u] = deterministic_value(i, 1.0e4, 0.1);
+        h_ex_aos[3u * i + 1u] = deterministic_value(i, 1.0e4, 0.8);
+        h_ex_aos[3u * i + 2u] = deterministic_value(i, 1.0e4, 1.7);
+        h_ext_aos[3u * i + 0u] = 2500.0;
+        h_ext_aos[3u * i + 1u] = -1250.0;
+        h_ext_aos[3u * i + 2u] = 750.0;
+        h_oe_aos[3u * i + 0u] = deterministic_value(i, 500.0, 0.3);
+        h_oe_aos[3u * i + 1u] = deterministic_value(i, 500.0, 1.4);
+        h_oe_aos[3u * i + 2u] = deterministic_value(i, 500.0, 2.1);
+    }
+
+    Context ctx{};
+    ctx.mesh.n_nodes = node_count;
+    ctx.zeeman.has_external_field = true;
+    ctx.zeeman.h_ext_xyz = h_ext_aos;
+    ctx.oersted.has_explicit_field = true;
+    ctx.oersted.h_xyz = h_oe_aos;
+
+    std::string error;
+    auto &state = ctx.gpu_state.device;
+    check(
+        gpu_state_initialize(
+            state, node_count, FULLMAG_FEM_INTEGRATOR_RK4, true, false,
+            m_aos.data(), m_aos.size(), ctx.transfer_audit.audit, error),
+        error.c_str());
+    ctx.gpu_state.cuda.compute_stream = reinterpret_cast<void *>(stream);
+    check(
+        gpu_component_upload_aos_packed(
+            state.lifecycle, state.fields.h_ex, state.packed_field_download.aos_device,
+            state.packed_field_download.dof_len, reinterpret_cast<void *>(stream),
+            h_ex_aos.data(), h_ex_aos.size(), "h_ex_test", ctx.transfer_audit.audit, error),
+        error.c_str());
+    state.fields.accepted_observables_valid = true;
+
+    // 1. gpu_rk_download_component_device_to_aos packed path: bit-exact & exact audit.
+    const uint64_t d2h_before_rk = ctx.transfer_audit.audit.counters.d2h_bytes;
+    std::vector<double> rk_downloaded;
+    check(
+        gpu_rk_download_component_device_to_aos(
+            ctx, state.fields.h_ex, rk_downloaded, stream, "rk_component_copy_test", error),
+        error.c_str());
+    check(vectors_bitwise_equal(rk_downloaded, h_ex_aos),
+          "packed gpu_rk_download_component_device_to_aos must be bit-for-bit identical");
+    check(ctx.transfer_audit.audit.counters.d2h_bytes - d2h_before_rk == dof_len * sizeof(double),
+          "gpu_rk_download_component_device_to_aos must audit exact 3*N*sizeof(double) D2H bytes");
+
+    // 2. state_io static-field zero-D2H skip for fresh H_EXT, explicit H_OE, and empty H_DRIVE.
+    std::vector<double> out(static_cast<size_t>(dof_len), 99.0);
+    const uint64_t d2h_before_static = ctx.transfer_audit.audit.counters.d2h_bytes;
+    check(context_copy_field_f64(ctx, FULLMAG_FEM_OBSERVABLE_H_EXT, out.data(), dof_len, error) ==
+              FULLMAG_FEM_OK,
+          error.c_str());
+    check(vectors_bitwise_equal(out, h_ext_aos), "static GPU H_EXT copy must match host cache");
+    check(context_copy_field_f64(ctx, FULLMAG_FEM_OBSERVABLE_H_OE, out.data(), dof_len, error) ==
+              FULLMAG_FEM_OK,
+          error.c_str());
+    check(vectors_bitwise_equal(out, h_oe_aos), "static GPU explicit H_OE copy must match host cache");
+    check(context_copy_field_f64(ctx, FULLMAG_FEM_OBSERVABLE_H_DRIVE, out.data(), dof_len, error) ==
+              FULLMAG_FEM_OK,
+          error.c_str());
+    for (double v : out) {
+        check(v == 0.0, "empty regional drive GPU H_DRIVE copy must return exact zeros");
+    }
+    check(ctx.transfer_audit.audit.counters.d2h_bytes == d2h_before_static,
+          "fresh static GPU H_EXT, explicit H_OE, and empty H_DRIVE must incur zero D2H bytes");
+
+    // 3. state_io dynamic GPU field readback reuses persistent host_download_scratch buffer.
+    check(context_copy_field_f64(ctx, FULLMAG_FEM_OBSERVABLE_H_EX, out.data(), dof_len, error) ==
+              FULLMAG_FEM_OK,
+          error.c_str());
+    check(vectors_bitwise_equal(out, h_ex_aos), "dynamic GPU H_EX copy must match device data");
+    const double *scratch_ptr = state.host_download_scratch.data();
+    const size_t scratch_cap = state.host_download_scratch.capacity();
+    check(scratch_ptr != nullptr && scratch_cap >= static_cast<size_t>(dof_len),
+          "state_io GPU readback must populate persistent host_download_scratch");
+    check(context_copy_field_f64(ctx, FULLMAG_FEM_OBSERVABLE_H_EX, out.data(), dof_len, error) ==
+              FULLMAG_FEM_OK,
+          error.c_str());
+    check(state.host_download_scratch.data() == scratch_ptr &&
+              state.host_download_scratch.capacity() == scratch_cap,
+          "repeated state_io GPU readbacks must reuse host_download_scratch without reallocating");
+
+    ctx.gpu_state.cuda.compute_stream = nullptr;
+    gpu_state_destroy(state);
+}
+
 } // namespace
 
 int main()
@@ -1311,6 +1697,9 @@ int main()
     test_exchange_fast_vs_compensated_parity(stream);
     test_fused_heff_bitwise_parity_all_terms(stream);
     test_packed_upload_download_roundtrip(stream);
+    test_gpu_zhang_li_csr_stencil_parity_and_lifecycle(stream);
+    test_regional_drive_host_precomputed_and_constant_skip(stream);
+    test_rk_component_copy_and_state_io_scratch_and_static_skip(stream);
 
     cuda_check(cudaStreamDestroy(stream), "destroy contract test stream");
     std::puts("PASS: CUDA short-range kernel optimizations contract (Track 2)");

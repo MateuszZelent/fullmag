@@ -723,16 +723,33 @@ bool gpu_relax_compute_effective_field_and_energy_terms(
     std::string &reason)
 {
     auto &gpu = ctx.gpu_state.device;
-    if (!gpu_rk_compute_effective_field_for_magnetization_fresh_demag(
-            ctx,
-            gpu.magnetization.m,
-            stream,
-            node_count,
-            ctx.state.current_time,
-            "launch GPU direct minimizer h_eff accumulation",
-            reason)) {
+    // Warm-start HYPRE PCG from the previous converged potential across Armijo
+    // trials; only cold-start from x_0 = 0 when a fresh initial guess is
+    // explicitly required (e.g. after solver failure or state rollback).
+    const bool require_fresh_demag =
+        ctx.poisson_demag.fresh_initial_guess_required;
+    const bool field_ok = require_fresh_demag
+        ? gpu_rk_compute_effective_field_for_magnetization_fresh_demag(
+              ctx,
+              gpu.magnetization.m,
+              stream,
+              node_count,
+              ctx.state.current_time,
+              "launch GPU direct minimizer h_eff accumulation",
+              reason)
+        : gpu_rk_compute_effective_field_for_magnetization(
+              ctx,
+              gpu.magnetization.m,
+              stream,
+              node_count,
+              ctx.state.current_time,
+              "launch GPU direct minimizer h_eff accumulation",
+              reason);
+    if (!field_ok) {
+        ctx.poisson_demag.fresh_initial_guess_required = true;
         return false;
     }
+    ctx.poisson_demag.fresh_initial_guess_required = false;
     // The final energy-term reduction leaves its slots in
     // gpu.reductions.scalar_result for the caller's batched Armijo readback.
     return gpu_rk_reduce_final_energy_terms(

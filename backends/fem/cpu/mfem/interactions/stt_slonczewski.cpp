@@ -34,13 +34,41 @@ Vec3 cross3(const Vec3 &a, const Vec3 &b)
     };
 }
 
-Vec3 scale3(const Vec3 &a, double s)
-{
-    return {a[0] * s, a[1] * s, a[2] * s};
-}
-
 double effective_magnetic_thickness_along_axis(const Context &ctx, const Vec3 &axis)
 {
+    const size_t coord_len = ctx.mesh.nodes_xyz.size();
+    const double hmax_floor =
+        ctx.base_plan.hmax > 0.0 && std::isfinite(ctx.base_plan.hmax) ? ctx.base_plan.hmax : 1.0e-30;
+    const double *coords_ptr = ctx.mesh.nodes_xyz.empty() ? nullptr : ctx.mesh.nodes_xyz.data();
+    const uint8_t *mask_ptr =
+        ctx.mesh.magnetic_node_mask.empty() ? nullptr : ctx.mesh.magnetic_node_mask.data();
+    const double first_x = coord_len >= 3u ? ctx.mesh.nodes_xyz[0u] : 0.0;
+    const double first_y = coord_len >= 3u ? ctx.mesh.nodes_xyz[1u] : 0.0;
+    const double first_z = coord_len >= 3u ? ctx.mesh.nodes_xyz[2u] : 0.0;
+    const double last_x = coord_len >= 3u ? ctx.mesh.nodes_xyz[coord_len - 3u] : 0.0;
+    const double last_y = coord_len >= 3u ? ctx.mesh.nodes_xyz[coord_len - 2u] : 0.0;
+    const double last_z = coord_len >= 3u ? ctx.mesh.nodes_xyz[coord_len - 1u] : 0.0;
+
+    auto &cache = ctx.gpu_state.device.slonczewski_thickness_cache;
+    if (cache.valid &&
+        cache.mesh_nodes == ctx.mesh.n_nodes &&
+        cache.coords_ptr == coords_ptr &&
+        cache.coords_len == coord_len &&
+        cache.mask_ptr == mask_ptr &&
+        cache.mask_len == ctx.mesh.magnetic_node_mask.size() &&
+        cache.first_coord_x == first_x &&
+        cache.first_coord_y == first_y &&
+        cache.first_coord_z == first_z &&
+        cache.last_coord_x == last_x &&
+        cache.last_coord_y == last_y &&
+        cache.last_coord_z == last_z &&
+        cache.hmax == hmax_floor &&
+        cache.axis_x == axis[0] &&
+        cache.axis_y == axis[1] &&
+        cache.axis_z == axis[2]) {
+        return cache.thickness;
+    }
+
     double min_proj = std::numeric_limits<double>::infinity();
     double max_proj = -std::numeric_limits<double>::infinity();
     bool any = false;
@@ -56,10 +84,28 @@ double effective_magnetic_thickness_along_axis(const Context &ctx, const Vec3 &a
         max_proj = std::max(max_proj, proj);
         any = true;
     }
-    if (!any) {
-        return std::max(ctx.base_plan.hmax, 1e-30);
-    }
-    return std::max(max_proj - min_proj, std::max(ctx.base_plan.hmax, 1e-30));
+    const double resolved = !any
+        ? std::max(hmax_floor, 1e-30)
+        : std::max(max_proj - min_proj, std::max(hmax_floor, 1e-30));
+    cache.valid = true;
+    cache.mesh_nodes = ctx.mesh.n_nodes;
+    cache.coords_ptr = coords_ptr;
+    cache.coords_len = coord_len;
+    cache.mask_ptr = mask_ptr;
+    cache.mask_len = ctx.mesh.magnetic_node_mask.size();
+    cache.first_coord_x = first_x;
+    cache.first_coord_y = first_y;
+    cache.first_coord_z = first_z;
+    cache.last_coord_x = last_x;
+    cache.last_coord_y = last_y;
+    cache.last_coord_z = last_z;
+    cache.hmax = hmax_floor;
+    cache.axis_x = axis[0];
+    cache.axis_y = axis[1];
+    cache.axis_z = axis[2];
+    cache.thickness = resolved;
+    cache.compute_count += 1;
+    return resolved;
 }
 
 } // namespace
@@ -95,7 +141,9 @@ void add_slonczewski_stt_rhs_aos(
         return;
     }
     const Vec3 axis = j_mag > 0.0
-        ? scale3(current_density, 1.0 / j_mag)
+        ? Vec3{current_density[0] / j_mag,
+               current_density[1] / j_mag,
+               current_density[2] / j_mag}
         : ctx.stt.stack_normal;
     const double thickness = canonical_v2
         ? ctx.stt.free_layer_thickness

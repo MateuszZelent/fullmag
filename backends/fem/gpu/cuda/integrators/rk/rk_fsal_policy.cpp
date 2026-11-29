@@ -8,9 +8,10 @@
  *
  * Stochastic Brown thermal fields, callback-driven stage sources, discontinuous
  * pulse drives, and host-expression waveforms fail closed and disable reuse.
- * Frozen-spin projection and periodic-reduced meshes remain eligible for FSAL
- * k[0] reuse after accepted-step projection/normalization, while still disabling
- * the RK23/RK45 endpoint RHS shortcut.
+ * Frozen-spin projection and periodic-reduced meshes are eligible for both
+ * FSAL k[0] reuse and the RK23/RK45 endpoint RHS shortcut because both stage-3
+ * (BS23) and stage-6 (DP54) evaluate on the exact normalized, frozen-projected,
+ * and periodic-projected endpoint state m_{n+1}.
  */
 
 #include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
@@ -108,9 +109,7 @@ bool gpu_rk_rhs_allows_fsal_k0_reuse(const Context &ctx)
 
 bool gpu_rk_allows_endpoint_rhs_shortcut(const Context &ctx)
 {
-    return gpu_rk_rhs_allows_fsal_k0_reuse(ctx) &&
-        !ctx.frozen_spins.enabled() &&
-        !ctx.gpu_state.device.mesh_regions.has_periodic_reduced_nodes;
+    return gpu_rk_rhs_allows_fsal_k0_reuse(ctx);
 }
 
 bool gpu_rk_rhs_allows_fsal_reuse(const Context &ctx)

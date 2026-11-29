@@ -23,6 +23,9 @@ extern void launch_effective_field_fp64(Context &ctx, double evaluation_time);
 extern bool launch_effective_field_and_base_llg_rhs_fp64(
     Context &ctx, double evaluation_time, DeviceVectorField &rhs_out,
     cudaStream_t stream);
+extern bool launch_effective_field_and_local_spin_rhs_fp64(
+    Context &ctx, double evaluation_time, DeviceVectorField &rhs_out,
+    const SttParams &stt, const SotParams &sot, cudaStream_t stream);
 extern void reduce_step_stats_fp64(
     Context &ctx, double dt, const DeviceVectorField &rhs_field, fullmag_fdm_step_stats *stats);
 extern void launch_project_frozen_fp64(Context &ctx, cudaStream_t stream);
@@ -137,35 +140,49 @@ static bool compute_abm3_rhs_fp64(
     double alpha,
     double evaluation_time,
     uint64_t stage_id,
+    SlonczewskiEventLimit event_limit = SlonczewskiEventLimit::None,
     GpuTransportStageRole role = GpuTransportStageRole::Rhs)
 {
     if (ctx.enable_exchange) launch_exchange_field_fp64(ctx);
     if (ctx.enable_demag) launch_demag_field_fp64(ctx);
-    const bool fuse_local_pipeline =
-        !ctx.local_pipeline_force_unfused_for_testing &&
-        !ctx.has_zhang_li_stt && !ctx.has_slonczewski_stt && !ctx.has_sot;
-    if (fuse_local_pipeline) {
+    const bool fuse_local_pipeline = context_local_pipeline_fusion_is_resolved(ctx);
+    const bool has_local_spin_torques = ctx.has_slonczewski_stt || ctx.has_sot;
+    if (fuse_local_pipeline && !has_local_spin_torques) {
         if (!launch_effective_field_and_base_llg_rhs_fp64(
                 ctx, evaluation_time, rhs_out, nullptr)) return false;
     } else {
-        launch_effective_field_fp64(ctx, evaluation_time);
-        if (abort_step_from_tmp(ctx, false)) return false;
-        llg_rhs_fp64_kernel<<<grid, 256>>>(
-            static_cast<const double*>(ctx.m.x),
-            static_cast<const double*>(ctx.m.y),
-            static_cast<const double*>(ctx.m.z),
-            static_cast<const double*>(ctx.work.x),
-            static_cast<const double*>(ctx.work.y),
-            static_cast<const double*>(ctx.work.z),
-            static_cast<double*>(rhs_out.x),
-            static_cast<double*>(rhs_out.y),
-            static_cast<double*>(rhs_out.z),
-            n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
-            stt_params_from_ctx(ctx), sot_params_from_ctx(ctx),
-            ctx.alpha_field, ctx.gamma);
-        context_note_local_pipeline_unfused_rhs(ctx);
-        fullmag_fdm_note_llg_rhs_torque_device_launch(
-            ctx, "ABM3 fp64 LLG RHS launch");
+        if (!fuse_local_pipeline) {
+            launch_effective_field_fp64(ctx, evaluation_time);
+            if (abort_step_from_tmp(ctx, false)) return false;
+        }
+        SttParams stt{};
+        if (!context_stt_params_at_stage_time(ctx, evaluation_time, event_limit, stt)) {
+            ctx.fsal_valid = false;
+            restore_m_from_tmp(ctx);
+            return false;
+        }
+        const auto sot = sot_params_from_ctx(ctx);
+        if (fuse_local_pipeline) {
+            if (!launch_effective_field_and_local_spin_rhs_fp64(
+                    ctx, evaluation_time, rhs_out, stt, sot, nullptr)) return false;
+        } else {
+            llg_rhs_fp64_kernel<<<grid, 256>>>(
+                static_cast<const double*>(ctx.m.x),
+                static_cast<const double*>(ctx.m.y),
+                static_cast<const double*>(ctx.m.z),
+                static_cast<const double*>(ctx.work.x),
+                static_cast<const double*>(ctx.work.y),
+                static_cast<const double*>(ctx.work.z),
+                static_cast<double*>(rhs_out.x),
+                static_cast<double*>(rhs_out.y),
+                static_cast<double*>(rhs_out.z),
+                n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
+                stt, sot,
+                ctx.alpha_field, ctx.gamma);
+            context_note_local_pipeline_unfused_rhs(ctx);
+            fullmag_fdm_note_llg_rhs_torque_device_launch(
+                ctx, "ABM3 fp64 LLG RHS launch");
+        }
     }
     if (!context_evaluate_gpu_transport_rhs(
             ctx, ctx.m, evaluation_time,
@@ -197,6 +214,26 @@ static void abm3_fill_diagnostics(Context &ctx, double dt, fullmag_fdm_step_stat
     reduce_step_stats_fp64(ctx, dt, ctx.abm_f_n, stats);
 }
 
+static bool abm3_step_hits_slonczewski_event(
+    const Context &ctx,
+    double step_start_time,
+    double dt)
+{
+    if (ctx.slonczewski_time_program.empty() ||
+        ctx.slonczewski_time_events_s.empty()) {
+        return false;
+    }
+    const double t0 = ctx.slonczewski_time_origin_s + step_start_time;
+    const double t1 = ctx.slonczewski_time_origin_s + step_start_time + dt;
+    const double tol0 = 8.0 * std::numeric_limits<double>::epsilon() * std::abs(t0);
+    const double tol1 = 8.0 * std::numeric_limits<double>::epsilon() * std::abs(t1);
+    const auto it = std::lower_bound(
+        ctx.slonczewski_time_events_s.begin(),
+        ctx.slonczewski_time_events_s.end(),
+        t0 - tol0);
+    return it != ctx.slonczewski_time_events_s.end() && *it < t1 - tol1;
+}
+
 /* ── Full ABM3 step ── */
 
 void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats) {
@@ -208,8 +245,10 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     const double step_start_time = ctx.current_time;
     launch_project_frozen_fp64(ctx, nullptr);
 
-    // Check for dt change — restart if > 10% different
-    if (ctx.abm_last_dt > 0.0 && fabs(dt - ctx.abm_last_dt) / ctx.abm_last_dt > 0.1) {
+    // Check for dt change (> 10%) or Slonczewski event discontinuity — restart
+    // multistep history so AB3/AM3 never extrapolates across a jump.
+    if ((ctx.abm_last_dt > 0.0 && fabs(dt - ctx.abm_last_dt) / ctx.abm_last_dt > 0.1) ||
+        abm3_step_hits_slonczewski_event(ctx, step_start_time, dt)) {
         ctx.abm_startup = 0;
     }
 
@@ -222,7 +261,7 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         // k1 = RHS(m)
         if (!compute_abm3_rhs_fp64(
                 ctx, ctx.k1, n, grid, gamma_bar, alpha,
-                step_start_time, 1)) return;
+                step_start_time, 1, SlonczewskiEventLimit::RightLimit)) return;
 
         // Predictor: m_pred = normalize(m + dt·k1)
         heun_predictor_fp64_kernel<<<grid, 256>>>(
@@ -242,7 +281,7 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         // k2 = RHS(m_pred)
         if (!compute_abm3_rhs_fp64(
                 ctx, ctx.h_ex, n, grid, gamma_bar, alpha,
-                step_start_time + dt, 2)) return;
+                step_start_time + dt, 2, SlonczewskiEventLimit::LeftLimit)) return;
 
         // Corrector: m_new = normalize(m_orig + 0.5·dt·(k1 + k2))
         heun_corrector_fp64_kernel<<<grid, 256>>>(
@@ -266,7 +305,8 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         // and ctx.work stay valid for endpoint_field_cache & diagnostics.
         if (!compute_abm3_rhs_fp64(
                 ctx, ctx.k1, n, grid, gamma_bar, alpha,
-                step_start_time + dt, 3, GpuTransportStageRole::EndpointCandidate)) return;
+                step_start_time + dt, 3, SlonczewskiEventLimit::RightLimit,
+                GpuTransportStageRole::EndpointCandidate)) return;
 
         context_stage_accepted_step(ctx, dt);
         context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);
@@ -310,7 +350,7 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     // Evaluate RHS at predicted point (the ONLY new RHS eval)
     if (!compute_abm3_rhs_fp64(
             ctx, ctx.k1, n, grid, gamma_bar, alpha,
-            step_start_time + dt, 1)) return;
+            step_start_time + dt, 1, SlonczewskiEventLimit::LeftLimit)) return;
 
     // AM3 corrector: m = normalize(m_orig + dt·(5/12·f* + 8/12·f_n - 1/12·f_{n-1}))
     abm3_corrector_kernel<<<grid, 256>>>(
@@ -337,7 +377,8 @@ void launch_abm3_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     // ctx.h_ex, ctx.h_demag, and ctx.work for endpoint_field_cache).
     if (!compute_abm3_rhs_fp64(
             ctx, ctx.k1, n, grid, gamma_bar, alpha,
-            step_start_time + dt, 2, GpuTransportStageRole::EndpointCandidate)) return;
+            step_start_time + dt, 2, SlonczewskiEventLimit::RightLimit,
+            GpuTransportStageRole::EndpointCandidate)) return;
 
     context_stage_accepted_step(ctx, dt);
     context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);

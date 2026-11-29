@@ -1,8 +1,8 @@
 /*
  * Executed CUDA/MFEM contract for Track C (P0 #3):
  *  1. Heun & RK4 FSAL k[0] reuse (3->2 and 5->4 RHS/demag solves) + parity.
- *  2. Separation of fsal_k0_reuse vs endpoint_rhs_shortcut (including
- *     RK23/RK45 + frozen_spins never setting endpoint_valid=true).
+ *  2. FSAL k[0] reuse and RK23/RK45 endpoint_rhs_shortcut eligibility
+ *     (including RK23/RK45 under frozen spins and PBC with exact parity).
  *  3. Complete FSAL invalidation matrix (pulse/host-expression drives,
  *     continuous SINUSOIDAL, time/field/stage_start/state_generation drift,
  *     frozen spins, PBC, thermal noise, callbacks, invalidate_fsal).
@@ -19,10 +19,12 @@
 #include "cpu/mfem/integrators/rk_step_failure_injection.hpp"
 #include "fullmag_fem.h"
 #include "gpu/cuda/demag_poisson/demag_predictor.hpp"
+#include "gpu/cuda/demag_poisson/hypre_validation_policy.hpp"
 #include "gpu/cuda/demag_poisson/poisson.hpp"
 #include "gpu/cuda/demag_poisson/stage_compute.hpp"
 #include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
 #include "gpu/cuda/runtime/performance_counters.hpp"
+#include "gpu/cuda/transfer/transfer_audit.hpp"
 
 #if FULLMAG_HAS_CUDA_RUNTIME
 #include <cuda_runtime.h>
@@ -487,7 +489,9 @@ void test_fsal_policy_and_signature_matrix()
     ctx.sot.envelope_kind = FULLMAG_FEM_TIME_CONSTANT;
     ctx.sot.enabled = false;
 
-    // Separation: frozen spins and PBC allow fsal_k0_reuse but disable endpoint shortcut.
+    // Frozen spins and PBC are enforced during rk_combine_and_project before
+    // the RK23/RK45 endpoint stage, so both fsal_k0_reuse and endpoint shortcut
+    // are safe and enabled.
     const uint8_t frozen_mask[2] = {1u, 0u};
     const double frozen_ref[6] = {0.0, 0.0, 1.0, 0.0, 0.0, 0.0};
     std::string error;
@@ -496,15 +500,15 @@ void test_fsal_policy_and_signature_matrix()
         "frozen spins descriptor import");
     check(gpu_rk_rhs_allows_fsal_k0_reuse(ctx),
           "frozen spins must allow FSAL k0 reuse");
-    check(!gpu_rk_allows_endpoint_rhs_shortcut(ctx),
-          "frozen spins must disable RK23/RK45 endpoint RHS shortcut");
+    check(gpu_rk_allows_endpoint_rhs_shortcut(ctx),
+          "frozen spins must allow RK23/RK45 endpoint RHS shortcut");
     ctx.frozen_spins = {};
 
     ctx.gpu_state.device.mesh_regions.has_periodic_reduced_nodes = true;
     check(gpu_rk_rhs_allows_fsal_k0_reuse(ctx),
           "periodic reduced mesh must allow FSAL k0 reuse");
-    check(!gpu_rk_allows_endpoint_rhs_shortcut(ctx),
-          "periodic reduced mesh must disable RK23/RK45 endpoint RHS shortcut");
+    check(gpu_rk_allows_endpoint_rhs_shortcut(ctx),
+          "periodic reduced mesh must allow RK23/RK45 endpoint RHS shortcut");
     ctx.gpu_state.device.mesh_regions.has_periodic_reduced_nodes = false;
 
     // Expanded operator signature sensitivity.
@@ -1032,8 +1036,8 @@ void test_frozen_spins_and_pbc_fsal_and_endpoint_separation()
 
         check(gpu_rk_rhs_allows_fsal_k0_reuse(on_backend->context),
               "frozen spins must allow Heun/RK4 FSAL k0 reuse");
-        check(!gpu_rk_allows_endpoint_rhs_shortcut(on_backend->context),
-              "frozen spins must disable endpoint RHS shortcut");
+        check(gpu_rk_allows_endpoint_rhs_shortcut(on_backend->context),
+              "frozen spins must allow RK23/RK45 endpoint RHS shortcut");
 
         for (int step = 0; step < 3; ++step) {
             fullmag_fem_step_stats on_stats{};
@@ -1062,9 +1066,9 @@ void test_frozen_spins_and_pbc_fsal_and_endpoint_separation()
         fullmag_fem_backend_destroy(off_backend);
     }
 
-    // 2. Frozen spins + adaptive RK23 & RK45: endpoint_valid MUST NEVER be set,
-    //    endpoint_cache_invalidations == 0, endpoint_cache_hits == 0, while
-    //    fsal_reused == 1 on steps 2..3!
+    // 2. Frozen spins + adaptive RK23 & RK45: endpoint shortcut MUST hit on
+    //    every accepted step, fsal_reused == 1 on steps 2..3, frozen node stays
+    //    bitwise pinned, and FSAL-ON matches FSAL-OFF within 1e-14!
     fullmag_fem_adaptive_config_v2 adaptive{};
     adaptive.abi_version = FULLMAG_FEM_ADAPTIVE_CONFIG_V2_ABI_VERSION;
     adaptive.struct_size = sizeof(adaptive);
@@ -1087,33 +1091,42 @@ void test_frozen_spins_and_pbc_fsal_and_endpoint_separation()
         plan.frozen_mask_len = static_cast<uint64_t>(frozen_mask.size());
         plan.frozen_reference_xyz = frozen_ref.data();
         plan.frozen_reference_len = static_cast<uint64_t>(frozen_ref.size());
-        auto *backend = create_strict_gpu_backend(
+        auto *on_backend = create_strict_gpu_backend(
             plan, 99u, FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG, &adaptive);
-        check(!gpu_rk_allows_endpoint_rhs_shortcut(backend->context),
-              "RK23/RK45 + frozen_spins must disable endpoint RHS shortcut");
+        auto *off_backend = create_strict_gpu_backend(
+            plan, 99u, FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG, &adaptive);
+        check(gpu_rk_allows_endpoint_rhs_shortcut(on_backend->context),
+              "RK23/RK45 + frozen_spins must allow endpoint RHS shortcut");
         for (int step = 0; step < 3; ++step) {
-            fullmag_fem_step_stats stats{};
-            check(fullmag_fem_backend_step(backend, kDt, &stats) == FULLMAG_FEM_OK,
+            fullmag_fem_step_stats on_stats{};
+            fullmag_fem_step_stats off_stats{};
+            check(fullmag_fem_backend_invalidate_fsal(off_backend) == FULLMAG_FEM_OK,
+                  "RK23/RK45 + frozen FSAL-OFF invalidate");
+            check(fullmag_fem_backend_step(on_backend, kDt, &on_stats) == FULLMAG_FEM_OK,
                   "RK23/RK45 + frozen_spins step must succeed");
-            check(!backend->context.gpu_state.device.rk.endpoint_valid,
-                  "RK23/RK45 + frozen_spins must never leave endpoint_valid=true");
+            check(fullmag_fem_backend_step(off_backend, kDt, &off_stats) == FULLMAG_FEM_OK,
+                  "RK23/RK45 + frozen_spins FSAL-OFF step must succeed");
             if (step == 0) {
-                check(stats.fsal_reused == 0, "RK23/RK45 + frozen step 1 fsal_reused==0");
+                check(on_stats.fsal_reused == 0, "RK23/RK45 + frozen step 1 fsal_reused==0");
             } else {
-                check(stats.fsal_reused == 1,
-                      "RK23/RK45 + frozen steps 2..3 must reuse post-projection k0");
+                check(on_stats.fsal_reused == 1,
+                      "RK23/RK45 + frozen steps 2..3 must reuse endpoint-shortcut k0");
             }
         }
         const auto perf = gpu_performance_snapshot(
-            backend->context.gpu_state.performance_counters);
+            on_backend->context.gpu_state.performance_counters);
         check(perf.accepted_endpoint_cache_invalidations == 0u,
               "RK23/RK45 + frozen_spins must have zero endpoint_cache_invalidations");
-        check(perf.accepted_endpoint_cache_hits == 0u,
-              "RK23/RK45 + frozen_spins must have zero endpoint_cache_hits");
-        const auto m_out = copy_m(backend, cube.node_count());
-        check(std::memcmp(m_out.data(), frozen_ref.data(), 3u * sizeof(double)) == 0,
+        check(perf.accepted_endpoint_cache_hits == 3u,
+              "RK23/RK45 + frozen_spins must hit endpoint RHS shortcut on all 3 accepted steps");
+        const auto m_on = copy_m(on_backend, cube.node_count());
+        const auto m_off = copy_m(off_backend, cube.node_count());
+        check(std::memcmp(m_on.data(), frozen_ref.data(), 3u * sizeof(double)) == 0,
               "RK23/RK45 + frozen node 0 must remain bitwise pinned");
-        fullmag_fem_backend_destroy(backend);
+        check(max_abs_diff(m_on, m_off) <= 1.0e-14,
+              "RK23/RK45 + frozen_spins endpoint shortcut parity must be <= 1e-14");
+        fullmag_fem_backend_destroy(on_backend);
+        fullmag_fem_backend_destroy(off_backend);
     }
 
     // 3. Periodic (PBC) mesh + Heun & RK4: FSAL k0 reuse ON from step 2, parity <= 1e-14.
@@ -1133,8 +1146,8 @@ void test_frozen_spins_and_pbc_fsal_and_endpoint_separation()
               "PBC fixture must activate periodic reduced nodes on GPU");
         check(gpu_rk_rhs_allows_fsal_k0_reuse(on_backend->context),
               "PBC must allow Heun/RK4 FSAL k0 reuse");
-        check(!gpu_rk_allows_endpoint_rhs_shortcut(on_backend->context),
-              "PBC must disable RK23/RK45 endpoint RHS shortcut");
+        check(gpu_rk_allows_endpoint_rhs_shortcut(on_backend->context),
+              "PBC must allow RK23/RK45 endpoint RHS shortcut");
         for (int step = 0; step < 3; ++step) {
             fullmag_fem_step_stats on_stats{};
             fullmag_fem_step_stats off_stats{};
@@ -1156,6 +1169,61 @@ void test_frozen_spins_and_pbc_fsal_and_endpoint_separation()
         const auto m_off = copy_m(off_backend, pbc_mesh.node_count());
         check(max_abs_diff(m_on, m_off) <= 1.0e-14,
               "PBC Heun/RK4 FSAL-ON vs FSAL-OFF parity must be <= 1e-14");
+        fullmag_fem_backend_destroy(on_backend);
+        fullmag_fem_backend_destroy(off_backend);
+    }
+
+    // 4. Periodic (PBC) mesh + adaptive RK23 & RK45: endpoint shortcut MUST hit
+    //    on every accepted step while preserving exact periodic parity <= 1e-14.
+    for (const fullmag_fem_integrator integrator : {
+             FULLMAG_FEM_INTEGRATOR_RK23_BS,
+             FULLMAG_FEM_INTEGRATOR_RK45_DP54,
+         }) {
+        const auto plan = make_base_gpu_plan(pbc_mesh, pbc_m0, integrator, kDt, false, 99u);
+        auto *on_backend = create_strict_gpu_backend(
+            plan, 99u, FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG, &adaptive);
+        auto *off_backend = create_strict_gpu_backend(
+            plan, 99u, FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG, &adaptive);
+        check(on_backend->context.gpu_state.device.mesh_regions.has_periodic_reduced_nodes,
+              "PBC RK23/RK45 fixture must activate periodic reduced nodes on GPU");
+        check(gpu_rk_allows_endpoint_rhs_shortcut(on_backend->context),
+              "PBC RK23/RK45 must allow endpoint RHS shortcut");
+        for (int step = 0; step < 3; ++step) {
+            fullmag_fem_step_stats on_stats{};
+            fullmag_fem_step_stats off_stats{};
+            check(fullmag_fem_backend_invalidate_fsal(off_backend) == FULLMAG_FEM_OK,
+                  "PBC RK23/RK45 FSAL-OFF invalidate");
+            check(fullmag_fem_backend_step(on_backend, kDt, &on_stats) == FULLMAG_FEM_OK,
+                  "PBC RK23/RK45 endpoint-shortcut step must succeed");
+            check(fullmag_fem_backend_step(off_backend, kDt, &off_stats) == FULLMAG_FEM_OK,
+                  "PBC RK23/RK45 FSAL-OFF step must succeed");
+            if (step == 0) {
+                check(on_stats.fsal_reused == 0, "PBC RK23/RK45 step 1 fsal_reused==0");
+            } else {
+                check(on_stats.fsal_reused == 1,
+                      "PBC RK23/RK45 steps 2..3 must reuse endpoint-shortcut k0");
+            }
+        }
+        const auto perf = gpu_performance_snapshot(
+            on_backend->context.gpu_state.performance_counters);
+        check(perf.accepted_endpoint_cache_invalidations == 0u,
+              "PBC RK23/RK45 must have zero endpoint_cache_invalidations");
+        check(perf.accepted_endpoint_cache_hits == 3u,
+              "PBC RK23/RK45 must hit endpoint RHS shortcut on all 3 accepted steps");
+        const auto m_on = copy_m(on_backend, pbc_mesh.node_count());
+        const auto m_off = copy_m(off_backend, pbc_mesh.node_count());
+        check(max_abs_diff(m_on, m_off) <= 1.0e-14,
+              "PBC RK23/RK45 endpoint shortcut parity must be <= 1e-14");
+        const auto &reduced_node = on_backend->context.mesh.periodic_reduced_node;
+        const auto &reps = on_backend->context.mesh.periodic_representative_nodes;
+        for (size_t node = 0; node < reduced_node.size(); ++node) {
+            const size_t rep = reps[reduced_node[node]];
+            check(std::memcmp(
+                      m_on.data() + 3u * node,
+                      m_on.data() + 3u * rep,
+                      3u * sizeof(double)) == 0,
+                  "PBC RK23/RK45 endpoint shortcut must keep periodic node pairs bitwise equal");
+        }
         fullmag_fem_backend_destroy(on_backend);
         fullmag_fem_backend_destroy(off_backend);
     }
@@ -1397,6 +1465,313 @@ void test_predictor_reduces_krylov_iterations_heun_and_rk4()
     }
 }
 
+void test_gpu_ncg_recovery_restart_with_demag_and_post_restart_step()
+{
+    const OwnedTetMesh cube = make_kuhn_cube_mesh(2u, 2u, 2u, 20.0e-9, 20.0e-9, 20.0e-9, 99u);
+    const std::vector<double> m0 = make_smooth_magnetization(cube, 20.0e-9);
+    constexpr double kDt = 1.0e-13;
+    const auto plan = make_base_gpu_plan(cube, m0, FULLMAG_FEM_INTEGRATOR_RK4, kDt, true, 99u);
+    auto *backend = create_strict_gpu_backend(
+        plan, 99u, FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG);
+
+    // Step 1: prime GPU NCG with demag enabled (prepares bb_exchange_mass and
+    // sets nonlinear_cg_direction_valid = true).
+    fullmag_fem_step_stats step1_stats{};
+    check(fullmag_fem_backend_relax_step(
+              backend, FULLMAG_FEM_RELAX_NONLINEAR_CG, &step1_stats) == FULLMAG_FEM_OK,
+          "GPU NCG recovery regression step 1 must succeed");
+    auto &gpu = backend->context.gpu_state.device;
+    check(gpu.relaxation.nonlinear_cg_direction_valid,
+          "GPU NCG step 1 must leave nonlinear_cg_direction_valid=true");
+
+    // Poison nonlinear_cg_direction with a barely-descent, large orthogonal
+    // uphill-curving tangent vector: p . g < 0 so primary Armijo runs, but
+    // quadratic curvature along m x g forces all 30 primary backtracks to fail
+    // and enter gpu_relax_retry_ncg_line_search_with_restart with demag active.
+    const size_t n = static_cast<size_t>(cube.node_count());
+    std::vector<double> mx(n, 0.0), my(n, 0.0), mz(n, 0.0);
+    std::vector<double> hx(n, 0.0), hy(n, 0.0), hz(n, 0.0);
+    check_cuda(cudaDeviceSynchronize(), "sync before NCG recovery poison snapshot");
+    check_cuda(cudaMemcpy(mx.data(), gpu.magnetization.m.x, n * sizeof(double), cudaMemcpyDeviceToHost), "download mx");
+    check_cuda(cudaMemcpy(my.data(), gpu.magnetization.m.y, n * sizeof(double), cudaMemcpyDeviceToHost), "download my");
+    check_cuda(cudaMemcpy(mz.data(), gpu.magnetization.m.z, n * sizeof(double), cudaMemcpyDeviceToHost), "download mz");
+    check_cuda(cudaMemcpy(hx.data(), gpu.fields.h_eff.x, n * sizeof(double), cudaMemcpyDeviceToHost), "download hx");
+    check_cuda(cudaMemcpy(hy.data(), gpu.fields.h_eff.y, n * sizeof(double), cudaMemcpyDeviceToHost), "download hy");
+    check_cuda(cudaMemcpy(hz.data(), gpu.fields.h_eff.z, n * sizeof(double), cudaMemcpyDeviceToHost), "download hz");
+
+    std::vector<double> px(n, 0.0), py(n, 0.0), pz(n, 0.0);
+    for (size_t i = 0; i < n; ++i) {
+        const double mdh = mx[i] * hx[i] + my[i] * hy[i] + mz[i] * hz[i];
+        const double gx = -(hx[i] - mdh * mx[i]);
+        const double gy = -(hy[i] - mdh * my[i]);
+        const double gz = -(hz[i] - mdh * mz[i]);
+        const double qx = my[i] * gz - mz[i] * gy;
+        const double qy = mz[i] * gx - mx[i] * gz;
+        const double qz = mx[i] * gy - my[i] * gx;
+        // Ratio 1e9 preserves ~7 decimal digits of strict descent p . g < 0 in
+        // FP64 while ensuring quadratic uphill curvature along m x g overwhelms
+        // linear descent across all 30 primary Armijo backtracks.
+        px[i] = -1.0e-6 * gx + 1.0e3 * qx;
+        py[i] = -1.0e-6 * gy + 1.0e3 * qy;
+        pz[i] = -1.0e-6 * gz + 1.0e3 * qz;
+    }
+    backend->context.relaxation.step_size = 1.0e-3;
+    check_cuda(cudaMemcpy(gpu.relaxation.nonlinear_cg_direction.x, px.data(), n * sizeof(double), cudaMemcpyHostToDevice), "upload poisoned px");
+    check_cuda(cudaMemcpy(gpu.relaxation.nonlinear_cg_direction.y, py.data(), n * sizeof(double), cudaMemcpyHostToDevice), "upload poisoned py");
+    check_cuda(cudaMemcpy(gpu.relaxation.nonlinear_cg_direction.z, pz.data(), n * sizeof(double), cudaMemcpyHostToDevice), "upload poisoned pz");
+    check_cuda(cudaDeviceSynchronize(), "sync after NCG recovery poison upload");
+
+    // Step 2: must exhaust primary Armijo (>= 30 backtracks), enter recovery
+    // restart WITHOUT clobbering base_h_demag (gpu.rk.error), and publish an
+    // accurate direct-increment energy proof matching endpoint delta_E.
+    fullmag_fem_step_stats step2_stats{};
+    check(fullmag_fem_backend_relax_step(
+              backend, FULLMAG_FEM_RELAX_NONLINEAR_CG, &step2_stats) == FULLMAG_FEM_OK,
+          "GPU NCG recovery restart with demag must succeed");
+    check(step2_stats.rejected_attempts >= 30u,
+          "GPU NCG recovery regression must actually trigger Armijo recovery restart");
+    check(step2_stats.total_energy_joules < step1_stats.total_energy_joules,
+          "GPU NCG recovery restart must strictly decrease total energy");
+
+    fullmag_fem_accepted_energy_proof_v1 proof{};
+    proof.abi_version = FULLMAG_FEM_ACCEPTED_ENERGY_PROOF_V1_ABI_VERSION;
+    proof.struct_size = sizeof(proof);
+    check(fullmag_fem_backend_take_accepted_energy_proof_v1(backend, &proof) == FULLMAG_FEM_OK,
+          "GPU NCG recovery restart accepted energy proof query");
+    const double endpoint_delta =
+        step2_stats.total_energy_joules - step1_stats.total_energy_joules;
+    check(proof.accepted_energy_proof_available == 1 &&
+              proof.accepted_energy_delta_j < 0.0 &&
+              proof.accepted_energy_delta_upper_j <= proof.armijo_increment_rhs_j,
+          "GPU NCG recovery restart must publish a valid strictly-decreasing Armijo proof");
+    check(std::abs(proof.accepted_energy_delta_j - endpoint_delta) <=
+              1.0e-5 * std::max(1.0e-24, std::abs(endpoint_delta)),
+          "GPU NCG recovery restart direct delta_E (including demag) must match endpoint energy difference");
+
+    // Step 3: post-restart NCG step must NOT conjugate against the stale
+    // poisoned direction in nonlinear_cg_direction_backup.
+    fullmag_fem_step_stats step3_stats{};
+    check(fullmag_fem_backend_relax_step(
+              backend, FULLMAG_FEM_RELAX_NONLINEAR_CG, &step3_stats) == FULLMAG_FEM_OK,
+          "GPU NCG post-restart step must succeed");
+    check(step3_stats.total_energy_joules < step2_stats.total_energy_joules,
+          "GPU NCG post-restart step must strictly decrease energy");
+    check(step3_stats.rejected_attempts < 30u,
+          "GPU NCG post-restart step must use clean direction without conjugating stale failed backup");
+
+    fullmag_fem_backend_destroy(backend);
+}
+
+void test_gpu_poisson_demag_certification_gating_and_warm_start()
+{
+    struct ScopedStrictEnv {
+        bool had_value = false;
+        std::string old_value;
+        ScopedStrictEnv()
+        {
+            if (const char *v = std::getenv(kDemagGpuStrictResidualCertEnv)) {
+                had_value = true;
+                old_value = v;
+            }
+            unset();
+        }
+        ~ScopedStrictEnv()
+        {
+#if defined(_WIN32)
+            _putenv_s(kDemagGpuStrictResidualCertEnv, had_value ? old_value.c_str() : "");
+#else
+            if (had_value) {
+                setenv(kDemagGpuStrictResidualCertEnv, old_value.c_str(), 1);
+            } else {
+                unsetenv(kDemagGpuStrictResidualCertEnv);
+            }
+#endif
+        }
+        void set(const char *val) const
+        {
+#if defined(_WIN32)
+            _putenv_s(kDemagGpuStrictResidualCertEnv, val);
+#else
+            setenv(kDemagGpuStrictResidualCertEnv, val, 1);
+#endif
+        }
+        void unset() const
+        {
+#if defined(_WIN32)
+            _putenv_s(kDemagGpuStrictResidualCertEnv, "");
+#else
+            unsetenv(kDemagGpuStrictResidualCertEnv);
+#endif
+        }
+    };
+    ScopedStrictEnv strict_env;
+
+    const OwnedTetMesh cube = make_kuhn_cube_mesh(2u, 2u, 2u, 20.0e-9, 20.0e-9, 20.0e-9, 99u);
+    const std::vector<double> m0 = make_smooth_magnetization(cube, 20.0e-9);
+    constexpr double kDt = 1.0e-13;
+    const auto plan = make_base_gpu_plan(cube, m0, FULLMAG_FEM_INTEGRATOR_RK4, kDt, true, 99u);
+
+    // 1. Krylov (CgAmg): ObservableRefresh certifies (1 fence / 16 B),
+    //    IntermediateRkStage warm-start hits 0 fences & 0 iterations, and
+    //    FULLMAG_FEM_DEMAG_STRICT_RESIDUAL_CERT=1 restores 1 fence / 16 B.
+    auto *cg_backend = create_strict_gpu_backend(
+        plan, 99u, FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG);
+    auto &cg_ctx = cg_backend->context;
+    std::string reason;
+    {
+        const auto before = transfer_audit_snapshot(cg_ctx.transfer_audit.audit);
+        {
+            TransferAuditScope hot_loop(
+                cg_ctx.transfer_audit.audit, TransferAuditScopeKind::HotLoop);
+            check_msg(
+                compute_device_demag_for_device_stage_fresh(
+                    cg_ctx, cg_ctx.gpu_state.device.magnetization.m, nullptr, reason),
+                "Krylov ObservableRefresh fresh solve failed: " + reason);
+        }
+        check_cuda(cudaDeviceSynchronize(), "sync after Krylov ObservableRefresh");
+        const auto after = transfer_audit_snapshot(cg_ctx.transfer_audit.audit);
+        check(after.hot_loop_control_scalar_host_sync_count -
+                      before.hot_loop_control_scalar_host_sync_count ==
+                  1u &&
+                  after.hot_loop_control_scalar_d2h_bytes -
+                      before.hot_loop_control_scalar_d2h_bytes ==
+                      2u * sizeof(double),
+              "GPU Poisson Krylov ObservableRefresh must certify with 1 fence / 16 B");
+    }
+    const int cold_iterations = cg_ctx.poisson_demag.last_iterations;
+    check(cold_iterations > 1,
+          "GPU Poisson Krylov fresh solve must execute >1 iterations");
+    GpuDemagApplyRequest rk_req{};
+    rk_req.reset_initial_solution = false;
+    rk_req.evaluation_mode = GpuDemagEvaluationMode::FieldOnly;
+    rk_req.purpose = GpuDemagSolvePurpose::IntermediateRkStage;
+    rk_req.has_stage_time = true;
+    rk_req.stage_time_s = 1.0e-13;
+    rk_req.step_dt_s = 1.0e-13;
+    {
+        const auto before = transfer_audit_snapshot(cg_ctx.transfer_audit.audit);
+        {
+            TransferAuditScope hot_loop(
+                cg_ctx.transfer_audit.audit, TransferAuditScopeKind::HotLoop);
+            check_msg(
+                compute_device_demag_for_device_stage(
+                    cg_ctx, cg_ctx.gpu_state.device.magnetization.m, nullptr, rk_req, reason),
+                "Krylov IntermediateRkStage warm-start solve failed: " + reason);
+        }
+        check_cuda(cudaDeviceSynchronize(), "sync after Krylov IntermediateRkStage");
+        const auto after = transfer_audit_snapshot(cg_ctx.transfer_audit.audit);
+        check(after.hot_loop_control_scalar_host_sync_count -
+                      before.hot_loop_control_scalar_host_sync_count ==
+                  0u &&
+                  after.hot_loop_control_scalar_d2h_bytes -
+                      before.hot_loop_control_scalar_d2h_bytes ==
+                      0u,
+              "GPU Poisson Krylov IntermediateRkStage must execute zero control fences");
+        const int warm_iterations = cg_ctx.poisson_demag.last_iterations;
+        std::fprintf(
+            stderr,
+            "gpu_poisson_warm_start_iters: cold=%d warm=%d residual=%.17g\n",
+            cold_iterations, warm_iterations, cg_ctx.poisson_demag.last_residual);
+        check(warm_iterations <= 1 && warm_iterations < cold_iterations,
+              "GPU Poisson Krylov warm-start on identical state must converge in <= 1 iteration");
+    }
+    {
+        strict_env.set("1");
+        const auto before = transfer_audit_snapshot(cg_ctx.transfer_audit.audit);
+        {
+            TransferAuditScope hot_loop(
+                cg_ctx.transfer_audit.audit, TransferAuditScopeKind::HotLoop);
+            check_msg(
+                compute_device_demag_for_device_stage(
+                    cg_ctx, cg_ctx.gpu_state.device.magnetization.m, nullptr, rk_req, reason),
+                "Krylov strict-audit IntermediateRkStage solve failed: " + reason);
+        }
+        check_cuda(cudaDeviceSynchronize(), "sync after Krylov strict-audit stage");
+        const auto after = transfer_audit_snapshot(cg_ctx.transfer_audit.audit);
+        strict_env.unset();
+        check(after.hot_loop_control_scalar_host_sync_count -
+                      before.hot_loop_control_scalar_host_sync_count ==
+                  1u &&
+                  after.hot_loop_control_scalar_d2h_bytes -
+                      before.hot_loop_control_scalar_d2h_bytes ==
+                      2u * sizeof(double),
+              "GPU Poisson strict-audit env must restore 1-fence certification on IntermediateRkStage");
+    }
+    const size_t n = static_cast<size_t>(cube.node_count());
+    std::vector<double> cg_hx(n, 0.0), cg_hy(n, 0.0), cg_hz(n, 0.0);
+    check_cuda(cudaMemcpy(cg_hx.data(), cg_ctx.gpu_state.device.fields.h_demag.x, n * sizeof(double), cudaMemcpyDeviceToHost), "download cg h_demag.x");
+    check_cuda(cudaMemcpy(cg_hy.data(), cg_ctx.gpu_state.device.fields.h_demag.y, n * sizeof(double), cudaMemcpyDeviceToHost), "download cg h_demag.y");
+    check_cuda(cudaMemcpy(cg_hz.data(), cg_ctx.gpu_state.device.fields.h_demag.z, n * sizeof(double), cudaMemcpyDeviceToHost), "download cg h_demag.z");
+    fullmag_fem_backend_destroy(cg_backend);
+
+    // 2. Auto (cuDSS direct when available): ObservableRefresh executes 0 fences,
+    //    matches CgAmg H_demag parity <= 1e-8, and strict-audit env restores 1 fence.
+    auto *auto_backend = create_strict_gpu_backend(
+        plan, 99u, FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO);
+    auto &auto_ctx = auto_backend->context;
+    if (gpu_demag_poisson_linear_solver(auto_ctx) ==
+        GpuDemagPoissonLinearSolver::CudssDirect) {
+        {
+            const auto before = transfer_audit_snapshot(auto_ctx.transfer_audit.audit);
+            {
+                TransferAuditScope hot_loop(
+                    auto_ctx.transfer_audit.audit, TransferAuditScopeKind::HotLoop);
+                check_msg(
+                    compute_device_demag_for_device_stage(
+                        auto_ctx, auto_ctx.gpu_state.device.magnetization.m, nullptr, reason),
+                    "cuDSS ObservableRefresh solve failed: " + reason);
+            }
+            check_cuda(cudaDeviceSynchronize(), "sync after cuDSS ObservableRefresh");
+            const auto after = transfer_audit_snapshot(auto_ctx.transfer_audit.audit);
+            check(after.hot_loop_control_scalar_host_sync_count -
+                          before.hot_loop_control_scalar_host_sync_count ==
+                      0u &&
+                      after.hot_loop_control_scalar_d2h_bytes -
+                          before.hot_loop_control_scalar_d2h_bytes ==
+                          0u,
+                  "GPU Poisson cuDSS direct ObservableRefresh must execute zero control fences");
+        }
+        std::vector<double> cudss_hx(n, 0.0), cudss_hy(n, 0.0), cudss_hz(n, 0.0);
+        check_cuda(cudaMemcpy(cudss_hx.data(), auto_ctx.gpu_state.device.fields.h_demag.x, n * sizeof(double), cudaMemcpyDeviceToHost), "download cudss h_demag.x");
+        check_cuda(cudaMemcpy(cudss_hy.data(), auto_ctx.gpu_state.device.fields.h_demag.y, n * sizeof(double), cudaMemcpyDeviceToHost), "download cudss h_demag.y");
+        check_cuda(cudaMemcpy(cudss_hz.data(), auto_ctx.gpu_state.device.fields.h_demag.z, n * sizeof(double), cudaMemcpyDeviceToHost), "download cudss h_demag.z");
+        double max_err = 0.0;
+        double max_ref = 1.0;
+        for (size_t i = 0; i < n; ++i) {
+            max_err = std::max(max_err, std::abs(cudss_hx[i] - cg_hx[i]));
+            max_err = std::max(max_err, std::abs(cudss_hy[i] - cg_hy[i]));
+            max_err = std::max(max_err, std::abs(cudss_hz[i] - cg_hz[i]));
+            max_ref = std::max(max_ref, std::abs(cg_hx[i]));
+            max_ref = std::max(max_ref, std::abs(cg_hy[i]));
+            max_ref = std::max(max_ref, std::abs(cg_hz[i]));
+        }
+        check(max_err <= 1.0e-8 * max_ref,
+              "GPU Poisson cuDSS direct H_demag must match CgAmg within 1e-8");
+
+        strict_env.set("1");
+        const auto before = transfer_audit_snapshot(auto_ctx.transfer_audit.audit);
+        {
+            TransferAuditScope hot_loop(
+                auto_ctx.transfer_audit.audit, TransferAuditScopeKind::HotLoop);
+            check_msg(
+                compute_device_demag_for_device_stage(
+                    auto_ctx, auto_ctx.gpu_state.device.magnetization.m, nullptr, reason),
+                "cuDSS strict-audit solve failed: " + reason);
+        }
+        check_cuda(cudaDeviceSynchronize(), "sync after cuDSS strict-audit solve");
+        const auto after = transfer_audit_snapshot(auto_ctx.transfer_audit.audit);
+        strict_env.unset();
+        check(after.hot_loop_control_scalar_host_sync_count -
+                      before.hot_loop_control_scalar_host_sync_count ==
+                  1u &&
+                  after.hot_loop_control_scalar_d2h_bytes -
+                      before.hot_loop_control_scalar_d2h_bytes ==
+                      2u * sizeof(double),
+              "GPU Poisson cuDSS strict-audit env must restore 1-fence certification");
+    }
+    fullmag_fem_backend_destroy(auto_backend);
+}
+
 #endif
 
 void clear_ambient_cudss_env()
@@ -1437,6 +1812,8 @@ int main()
     test_non_rk_purpose_and_invalidate_fsal_clear_predictor();
     test_cudss_zero_overhead_predictor();
     test_predictor_reduces_krylov_iterations_heun_and_rk4();
+    test_gpu_ncg_recovery_restart_with_demag_and_post_restart_step();
+    test_gpu_poisson_demag_certification_gating_and_warm_start();
 #endif
     std::printf("FEM CUDA RK Heun/RK4 FSAL + potential predictor contract PASS\n");
     return 0;

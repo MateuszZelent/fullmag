@@ -101,14 +101,116 @@ void physical_policy_and_source_identity()
     ctx.state.current_time = 1.0;
     check(!gpu_relax_pgbb_field_reuse_key(ctx, actual), "nonzero source time stays fresh");
     ctx.state.current_time = 0.0;
+
+    // Stationary GPU-supported interactions are eligible and participate in exact key identity.
     ctx.zeeman.regional_drives.emplace_back();
-    check(!gpu_relax_pgbb_field_reuse_key(ctx, actual), "regional sources stay fresh");
+    ctx.zeeman.regional_drives.back().waveform.kind = FULLMAG_FEM_TIME_CONSTANT;
+    ctx.zeeman.regional_drives.back().amplitude_b_t = 0.05;
+    FemGpuPgbbFieldKey dc_drive_key{};
+    check(gpu_relax_pgbb_field_reuse_key(ctx, dc_drive_key) && !(baseline == dc_drive_key),
+          "static DC regional drive is eligible and changes provenance key");
+    ctx.zeeman.regional_drives.back().waveform.kind = FULLMAG_FEM_TIME_SINUSOIDAL;
+    check(!gpu_relax_pgbb_field_reuse_key(ctx, actual),
+          "time-varying sinusoidal regional drive stays fresh");
     ctx.zeeman.regional_drives.clear();
+
     ctx.gpu_state.device.mesh_regions.has_periodic_reduced_nodes = true;
-    check(!gpu_relax_pgbb_field_reuse_key(ctx, actual), "periodic projection stays fresh");
+    check(gpu_relax_pgbb_field_reuse_key(ctx, actual) && !(baseline == actual),
+          "periodic reduced mesh is eligible and changes provenance key");
     ctx.gpu_state.device.mesh_regions.has_periodic_reduced_nodes = false;
+
     ctx.anisotropy.uniaxial_enabled = true;
-    check(!gpu_relax_pgbb_field_reuse_key(ctx, actual), "unqualified local operator stays fresh");
+    ctx.anisotropy.uniaxial_Ku = 5.0e5;
+    FemGpuPgbbFieldKey uniaxial_key{};
+    check(gpu_relax_pgbb_field_reuse_key(ctx, uniaxial_key) && !(baseline == uniaxial_key),
+          "uniaxial anisotropy is eligible and changes provenance key");
+    ctx.anisotropy.uniaxial_Ku = 6.0e5;
+    check(gpu_relax_pgbb_field_reuse_key(ctx, actual) && !(uniaxial_key == actual),
+          "uniaxial Ku changes provenance key");
+    ctx.anisotropy.uniaxial_enabled = false;
+    ctx.anisotropy.uniaxial_Ku = 0.0;
+
+    ctx.anisotropy.cubic_enabled = true;
+    ctx.anisotropy.cubic_Kc1 = 4.8e4;
+    check(gpu_relax_pgbb_field_reuse_key(ctx, actual) && !(baseline == actual),
+          "cubic anisotropy is eligible and changes provenance key");
+    ctx.anisotropy.cubic_enabled = false;
+    ctx.anisotropy.cubic_Kc1 = 0.0;
+
+    ctx.dmi.interfacial_enabled = true;
+    ctx.dmi.interfacial_D = 1.5e-3;
+    check(gpu_relax_pgbb_field_reuse_key(ctx, actual) && !(baseline == actual),
+          "interfacial DMI is eligible and changes provenance key");
+    ctx.dmi.interfacial_enabled = false;
+    ctx.dmi.interfacial_D = 0.0;
+
+    ctx.dmi.rotated_interfacial_enabled = true;
+    ctx.dmi.rotated_interfacial_D = 1.0e-3;
+    check(gpu_relax_pgbb_field_reuse_key(ctx, actual) && !(baseline == actual),
+          "rotated interfacial DMI is eligible and changes provenance key");
+    ctx.dmi.rotated_interfacial_enabled = false;
+    ctx.dmi.rotated_interfacial_D = 0.0;
+
+    ctx.dmi.bulk_enabled = true;
+    ctx.dmi.bulk_D = 2.0e-3;
+    check(gpu_relax_pgbb_field_reuse_key(ctx, actual) && !(baseline == actual),
+          "bulk DMI is eligible and changes provenance key");
+    ctx.dmi.bulk_enabled = false;
+    ctx.dmi.bulk_D = 0.0;
+
+    ctx.magnetoelastic.enabled = true;
+    ctx.magnetoelastic.b1 = -7.0e6;
+    ctx.magnetoelastic.strain_revision = 1u;
+    FemGpuPgbbFieldKey mel_key{};
+    check(gpu_relax_pgbb_field_reuse_key(ctx, mel_key) && !(baseline == mel_key),
+          "magnetoelasticity is eligible and changes provenance key");
+    ctx.magnetoelastic.strain_revision = 2u;
+    check(gpu_relax_pgbb_field_reuse_key(ctx, actual) && !(mel_key == actual),
+          "magnetoelastic strain_revision changes provenance key");
+    ctx.magnetoelastic.enabled = false;
+    ctx.magnetoelastic.b1 = 0.0;
+    ctx.magnetoelastic.strain_revision = 0u;
+
+    const uint8_t frozen_mask[2] = {1u, 0u};
+    const double frozen_ref[6] = {0.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+    std::string frozen_error;
+    check(ctx.frozen_spins.import_descriptor(frozen_mask, 2u, frozen_ref, 6u, 2u, 2u, "fp", frozen_error),
+          "frozen spins descriptor import");
+    check(gpu_relax_pgbb_field_reuse_key(ctx, actual) && !(baseline == actual),
+          "frozen spins is eligible and changes provenance key");
+    ctx.frozen_spins = {};
+
+    ctx.oersted.has_cylinder = true;
+    ctx.oersted.time_dep_kind = 0u;
+    ctx.oersted.current = 0.25;
+    check(gpu_relax_pgbb_field_reuse_key(ctx, actual) && !(baseline == actual),
+          "static DC Oersted cylinder is eligible and changes provenance key");
+    ctx.oersted.time_dep_kind = 1u;
+    check(!gpu_relax_pgbb_field_reuse_key(ctx, actual),
+          "time-varying Oersted cylinder stays fresh");
+    ctx.oersted.has_cylinder = false;
+    ctx.oersted.time_dep_kind = 0u;
+    ctx.oersted.current = 0.0;
+
+    ctx.poisson_demag.gpu_demag_mode = FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM;
+    check(gpu_relax_pgbb_field_reuse_key(ctx, actual) && !(baseline == actual),
+          "GPU FEM/BEM demag is eligible and changes provenance key");
+    ctx.poisson_demag.gpu_demag_mode = FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON;
+
+    ctx.demag.enabled = false;
+    check(gpu_relax_pgbb_field_reuse_key(ctx, actual) && !(baseline == actual),
+          "demag-disabled static operator is eligible and changes provenance key");
+    ctx.demag.enabled = true;
+
+    ctx.thermal_brown.temperature = 300.0;
+    check(!gpu_relax_pgbb_field_reuse_key(ctx, actual),
+          "stochastic thermal Brown field stays fresh");
+    ctx.thermal_brown.temperature = 0.0;
+
+    ctx.oersted.has_stage_callback = true;
+    check(!gpu_relax_pgbb_field_reuse_key(ctx, actual),
+          "mutable Oersted stage callback stays fresh");
+    ctx.oersted.has_stage_callback = false;
 }
 #endif
 } // namespace
