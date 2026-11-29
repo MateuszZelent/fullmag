@@ -9,8 +9,8 @@ managed Docker DEV backend container (RTX 4080 SUPER, sm_89, without CUDA_LAUNCH
             Exchange Curvature (-2 A_ex |grad m0|^2), & Thin-Film Dynamic Demag N_zz(qd)
             on BOTH FDM CPU (MKL LAPACK zgeev) and FDM GPU (cusolverDnXgeev).
   - Test 2: Rayleigh-Damon-Eshbach Non-Reciprocity (omega(+kx) != omega(-kx)) on an
-            in-plane magnetized bilayer/film AND quantitative agreement against a 2D FFT
-            of a real FullMag FDM time-domain Verlet / IMEX-z elastodynamics simulation.
+            in-plane magnetized film AND quantitative agreement against a 2D FFT
+            of a real FullMag FDM time-domain elastodynamics simulation.
   - Test 3: Cross-Lane Parity vs Task 13 FEM (< 0.2%) on YIG 5 GHz magnon-polaron
             anticrossing (3D cubic TA doublet 112.6155 MHz + dark TA- 5.000 GHz vs
             isolated 1-TA 79.6312 MHz, |chi_ph^(+/-)(k*) - 0.5| <= 5e-3, unscaled
@@ -19,8 +19,16 @@ managed Docker DEV backend container (RTX 4080 SUPER, sm_89, without CUDA_LAUNCH
   - Test 4: 3D Harmonic Balance (FdmFrequencyResponse) Audit #1 P0.2 E2E on BOTH FDM CPU
             (oneMKL PARDISO mtype=13) and FDM GPU (complex cuDSS CUDSS_C_64F, NPIVOTS==0),
             independent mixed damping policies, strict EquilibriumMechanicalStateIR &
-            Float32/DMI/lateral-BC fail-closed guards, OpenMP hygiene (libgomp.so.1 ONLY,
-            ZERO libiomp5.so), and 0725 scientific documentation parity.
+            Float32 fail-closed guards, OpenMP hygiene (libgomp.so.1 ONLY, ZERO libiomp5.so),
+            and 0725 scientific documentation parity.
+  - Test 5: Review Fix Round 1 contracts (C1-C5, I1-I5): canonical Ku2/Kc3 anisotropy,
+            anisotropic-elastic isotropic b_iso = -3*lambda_s*mu_voigt parity, Rayleigh beta_R
+            exact equivalence to Kelvin-Voigt eta = beta_R * C_lab (no 2x double-counting),
+            dynamic free-surface viscous ghost shear DOFs (CPU & GPU parity <= 1e-11, eps_g <= 1e-10),
+            PARDISO Phase 11 symbolic analysis reuse (phase11==1, phase22==3), solid-air u0
+            interior gradient reconstruction & SO(3) rot0 covariance, m_complex mag-subgrid size &
+            absorbed_power_density [W/m^3] unit on GGG/YIG multilayer, and E2E fail-closed guards
+            (DMI, non-periodic lateral BCs, laterally patterned m0, AdeCfsPml, k != 0, periodic demag).
 """
 
 from __future__ import annotations
@@ -234,7 +242,7 @@ def _load_field_series_json(out_dir: Path, field_name: str) -> tuple[np.ndarray,
 
 def test_1_pma_goldstone_krot_ablation_and_thin_film_demag() -> None:
     print(
-        "[1/4] Testing PMA Goldstone zero mode (with vs without K_uu^rot), "
+        "[1/5] Testing PMA Goldstone zero mode (with vs without K_uu^rot), "
         "non-uniform helical curvature, and thin-film N_zz(qd) on FDM CPU & FDM GPU..."
     )
     tmpdir = Path(tempfile.mkdtemp(prefix="fullmag_task14_t1_"))
@@ -381,7 +389,7 @@ def test_1_pma_goldstone_krot_ablation_and_thin_film_demag() -> None:
 
 def test_2_rayleigh_de_nonreciprocity_and_time_domain_2d_fft() -> None:
     print(
-        "[2/4] Testing Rayleigh-Damon-Eshbach non-reciprocity omega(+kx) != omega(-kx) "
+        "[2/5] Testing Rayleigh-Damon-Eshbach non-reciprocity omega(+kx) != omega(-kx) "
         "and quantitative parity vs 2D FFT of real FDM time-domain IMEX-z / Verlet..."
     )
     tmpdir = Path(tempfile.mkdtemp(prefix="fullmag_task14_t2_"))
@@ -663,7 +671,7 @@ def test_2_rayleigh_de_nonreciprocity_and_time_domain_2d_fft() -> None:
 
 def test_3_cross_lane_parity_vs_fem_and_yig_ggg_hbar_e2e() -> None:
     print(
-        "[3/4] Testing cross-lane parity vs Task 13 FEM (< 0.2%) on YIG 5 GHz anticrossing, "
+        "[3/5] Testing cross-lane parity vs Task 13 FEM (< 0.2%) on YIG 5 GHz anticrossing, "
         "Turov-Shavrov gap, YIG/GGG HBAR multilayer E2E, & M_track branch_id tracking..."
     )
     fdm_cpu = run_fdm_spectral_probe("yig_anticrossing_cpu")
@@ -937,7 +945,7 @@ def _build_fdm_p02_fr_ir(
 
 def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
     print(
-        "[4/4] Testing 3D Harmonic Balance (FdmFrequencyResponse) Audit #1 P0.2 E2E on "
+        "[4/5] Testing 3D Harmonic Balance (FdmFrequencyResponse) Audit #1 P0.2 E2E on "
         "FDM CPU (MKL PARDISO mtype=13) & FDM GPU (cuDSS CUDSS_C_64F, NPIVOTS==0), "
         "mixed damping policies, fail-closed guards, OpenMP hygiene & 0725 docs..."
     )
@@ -1114,11 +1122,363 @@ def test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene() -> None:
     print("  [PASS] 0725 source-map declares FDM CPU=implemented and FDM GPU=implemented")
 
 
+# =============================================================================
+# Test 5: Review Fix Round 1 Contracts (C1-C5, I1-I5)
+# =============================================================================
+
+
+def test_5_review_fix_round_contracts() -> None:
+    print(
+        "[5/5] Testing Review Fix Round 1 contracts (C1 Ku2/Kc3/b_iso, C2 Rayleigh beta_R, "
+        "C3/C5 fail-closed guards, I1 m_complex/power_density, I2 KV ghost damping, I4 PARDISO Phase 11)..."
+    )
+    tmpdir = Path(tempfile.mkdtemp(prefix="fullmag_task14_t5_"))
+
+    # 5a. Native probe: C1 Ku2 & Kc3 formulas, C5 solid-air u0 & rot0 covariance, I4 PARDISO Phase 11 reuse
+    chk = run_fdm_spectral_probe("anisotropy_and_rayleigh_checks")
+    assert float(chk["ku2_easy_rel_err"]) <= 1.0e-12, chk
+    assert float(chk["ku2_tilt_rel_err"]) <= 1.0e-12, chk
+    assert float(chk["kc3_field_rel_err"]) <= 1.0e-12, chk
+    assert float(chk["kc3_hess_rel_err"]) <= 1.0e-8, chk
+    assert float(chk["solid_air_eps_err"]) <= 1.0e-6, chk  # FP64 cancellation of (1e-3 + 1.25e-13) - 1e-3; air bleed would be 8e+9!
+    assert float(chk["rot0_cov_err"]) <= 1.0e-12, chk
+    assert int(chk["pardiso_phase11_count"]) == 1, chk
+    assert int(chk["pardiso_phase22_count"]) == 3, chk
+    assert float(chk["pardiso_max_res"]) <= 1.0e-13, chk
+    print(
+        f"  [PASS] C1/C5/I4 native probe: Ku2 err={chk['ku2_easy_rel_err']:.2e}, "
+        f"Kc3 err={chk['kc3_field_rel_err']:.2e}, solid-air u0 err={chk['solid_air_eps_err']:.2e}, "
+        f"PARDISO phase11={chk['pardiso_phase11_count']} phase22={chk['pardiso_phase22_count']}"
+    )
+
+    # 5b. I2 Dynamic free-surface viscous ghost shear DOFs on CPU & GPU (KV + Rayleigh beta_R)
+    kv_cpu = run_fdm_spectral_probe("kv_free_surface_ghost_damping_cpu")
+    kv_gpu = run_fdm_spectral_probe("kv_free_surface_ghost_damping_gpu")
+    assert kv_cpu["used_gpu"] is False and kv_gpu["used_gpu"] is True
+    for label, kv in (("CPU", kv_cpu), ("GPU", kv_gpu)):
+        assert int(kv["n_g_visc"]) == 4, (label, kv)
+        assert int(kv["modes_count"]) == 6, (label, kv)
+        assert float(kv["max_eps_g"]) <= 1.0e-10, (label, kv)
+        assert float(kv["max_block_residual"]) <= 1.0e-10, (label, kv)
+        assert float(kv["min_omega_im_rad_s"]) > 0.0, (label, kv)
+    for wrc, wrg, wic, wig in zip(
+        kv_cpu["omega_re_rad_s"],
+        kv_gpu["omega_re_rad_s"],
+        kv_cpu["omega_im_rad_s"],
+        kv_gpu["omega_im_rad_s"],
+    ):
+        rel = abs(complex(wrc, wic) - complex(wrg, wig)) / max(1.0, abs(complex(wrc, wic)))
+        assert rel <= 1.0e-11, f"I2 KV free-surface CPU<->GPU mismatch: rel={rel:.3e}"
+    print(
+        f"  [PASS] I2 dynamic free-surface KV/Rayleigh ghost damping: n_g_visc=4, "
+        f"eps_g={kv_cpu['max_eps_g']:.2e}, CPU<->GPU parity <= 1e-11"
+    )
+
+    # 5c. C1 Anisotropic-elastic isotropic b_iso = -3 * lambda_s * mu_voigt parity E2E
+    #     Use C11=300 GPa, C12=100 GPa, C44=40 GPa (anisotropy ratio 2*C44/(C11-C12) = 0.4)
+    #     mu_voigt = (C11 - C12)/5 + 3*C44/5 = 40 + 24 = 64 GPa -> b_iso = -3 * 1e-5 * 64e9 = -1.92 MPa
+    c11_a, c12_a, c44_a = 300.0e9, 100.0e9, 40.0e9
+    lam_s = 1.0e-5
+    mu_voigt = (c11_a - c12_a) / 5.0 + 3.0 * c44_a / 5.0
+    b_iso_exact = -3.0 * lam_s * mu_voigt
+    u0_zero4 = _write_certified_u0_json(tmpdir / "u0_zero4.json", [[0.0, 0.0, 0.0]] * 4)
+    b_iso_specs = {}
+    for tag, mel in (
+        ("iso", fm.MagnetoelasticCoupling(kind="isotropic", lambda_s=lam_s, include_rotation=False, anisotropy_reference="clamped")),
+        ("cub_exact", fm.MagnetoelasticCoupling(kind="cubic", B1=b_iso_exact, B2=b_iso_exact, include_rotation=False, anisotropy_reference="clamped")),
+    ):
+        fm.reset()
+        s = fm.study(f"t14_biso_{tag}")
+        s.engine("fdm")
+        s.device("cpu", precision="double")
+        s.cell(10.0e-9, 10.0e-9, 10.0e-9)
+        s.pbc(x=1, y=1, z=0)
+        box = s.geometry(fm.Box(10.0e-9, 10.0e-9, 40.0e-9), name="aniso_film", object_id="aniso-id")
+        box.Ms = 140.0e3
+        box.Aex = 3.7e-12
+        box.alpha = 0.0
+        box.m = fm.texture.uniform(0.0, 0.0, 1.0)
+        box.elasticity = fm.Elasticity(symmetry="cubic", C11=c11_a, C12=c12_a, C44=c44_a, rho=5170.0)
+        box.magnetoelastic = mel
+        box.mechanical_bc.clamped(faces=("z-",))
+        s.exchange()
+        s.disable_demag()
+        s.b_ext(0.0, 0.0, 0.1785)
+        s.stages.add_eigenmodes(
+            count=6,
+            include_mechanics=True,
+            include_demag=False,
+            damping_policy="ignore",
+            k_sampling=fm.KPoint("KX", (2.5e7, 0.0, 0.0)),
+            bc=fm.FloquetBC(["x_faces", "y_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
+        )
+        ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        ir["study"]["equilibrium_mechanics"] = u0_zero4
+        _, _, out_d, _ = run_problem_direct(ir, expect_ok=True)
+        b_iso_specs[tag] = json.loads((out_d / "eigen" / "spectrum.v2.json").read_text(encoding="utf-8"))
+    for ma, mb in zip(b_iso_specs["iso"]["modes"], b_iso_specs["cub_exact"]["modes"]):
+        rel = abs(float(ma["omega_re_rad_s"]) - float(mb["omega_re_rad_s"])) / float(mb["omega_re_rad_s"])
+        assert rel <= 1.0e-11, f"C1 isotropic b_iso mismatch on anisotropic crystal: rel={rel:.3e}"
+    print("  [PASS] C1 anisotropic-elastic isotropic b_iso = -3*lambda_s*mu_voigt matches exact Voigt value (<= 1e-11)")
+
+    # 5d. C2 Rayleigh stiffness-proportional damping (beta_r_s) exact equivalence to KelvinVoigt eta = beta_r_s * C_lab
+    beta_r = 1.0e-12
+    fq_equiv = 1.0 / (2.0 * math.pi * beta_r)
+    u0_zero8 = _write_certified_u0_json(tmpdir / "u0_zero8.json", [[0.0, 0.0, 0.0]] * 8)
+    damp_sweeps = {}
+    for tag, damp_obj in (
+        ("rayleigh", fm.RayleighDamping(alpha_r_per_s=0.0, beta_r_s=beta_r)),
+        ("kv_exact", fm.KelvinVoigtDamping.from_fQ(fQ_longitudinal=fq_equiv, fQ_transverse=fq_equiv)),
+    ):
+        fm.reset()
+        s = fm.study(f"t14_c2_{tag}")
+        s.engine("fdm")
+        s.device("cpu", precision="double")
+        s.cell(10.0e-9, 10.0e-9, 10.0e-9)
+        box = s.geometry(fm.Box(20.0e-9, 20.0e-9, 20.0e-9), name="yig_box", object_id="yig-c2-id")
+        box.Ms = 140.0e3
+        box.Aex = 3.7e-12
+        box.alpha = 0.01
+        box.m = fm.texture.uniform(0.0, 0.0, 1.0)
+        box.elasticity = fm.Elasticity(
+            symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0, damping=damp_obj
+        )
+        box.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=0.348e6, B2=0.696e6, include_rotation=True, anisotropy_reference="stress_free"
+        )
+        box.mechanical_bc.clamped(faces=("z-",))
+        # Normal + tangential harmonic traction exercises BOTH normal and shear damping blocks!
+        s.acoustic_drives.add_harmonic_traction(
+            drive_id="harm_top",
+            target=box,
+            surface="z+",
+            traction_phasor_pa=[[1.0e5, 0.0], [0.0, 0.0], [2.0e5, 0.0]],
+        )
+        s.exchange()
+        s.disable_demag()
+        s.b_ext(0.0, 0.0, 0.16)
+        s.stages.add_frequency_response(
+            frequencies_hz=[4.5e9],
+            excitation_field_au_per_m=(100.0, 0.0, 0.0),
+            include_demag=False,
+            include_mechanics=True,
+            damping_policy="include",
+            mechanical_damping_policy="include",
+        )
+        ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        ir["study"]["equilibrium_mechanics"] = u0_zero8
+        _, _, out_d, _ = run_problem_direct(ir, expect_ok=True)
+        damp_sweeps[tag] = json.loads((out_d / "response" / "magnetic_response_sweep.v1.json").read_text(encoding="utf-8"))
+    pt_r = damp_sweeps["rayleigh"]["points"][0]
+    pt_k = damp_sweeps["kv_exact"]["points"][0]
+    p_rel = abs(float(pt_r["absorbed_power_w"]) - float(pt_k["absorbed_power_w"])) / max(1.0e-30, abs(float(pt_k["absorbed_power_w"])))
+    u_rel = abs(float(pt_r["displacement_amplitude_m"]) - float(pt_k["displacement_amplitude_m"])) / max(1.0e-30, abs(float(pt_k["displacement_amplitude_m"])))
+    assert p_rel <= 1.0e-11 and u_rel <= 1.0e-11, (p_rel, u_rel, pt_r["absorbed_power_w"], pt_k["absorbed_power_w"])
+    print(f"  [PASS] C2 Rayleigh beta_R matches KelvinVoigt eta=beta_R*C_lab (no 2x double-count): p_rel={p_rel:.2e}, u_rel={u_rel:.2e}")
+
+    # 5e. I1 Multilayer (mech_grid 2x2x4=16 > mag_grid 2x2x2=8): m_complex length == 3*8 == 24 & absorbed_power_density == P_abs / V
+    u0_zero16 = _write_certified_u0_json(tmpdir / "u0_zero16.json", [[0.0, 0.0, 0.0]] * 16)
+    fm.reset()
+    s_ml = fm.study("t14_i1_multilayer_fr")
+    s_ml.engine("fdm")
+    s_ml.device("cpu", precision="double")
+    s_ml.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    sub = s_ml.solid(
+        fm.Box(20.0e-9, 20.0e-9, 20.0e-9).translate((0.0, 0.0, 10.0e-9)),
+        name="ggg_sub",
+        object_id="ggg-i1-id",
+    )
+    sub.elasticity = fm.Elasticity(symmetry="cubic", C11=285.0e9, C12=114.0e9, C44=90.2e9, rho=7080.0)
+    sub.mechanical_bc.clamped(faces=("z-",))
+    yig = s_ml.geometry(
+        fm.Box(20.0e-9, 20.0e-9, 20.0e-9).translate((0.0, 0.0, 30.0e-9)),
+        name="yig_top",
+        object_id="yig-i1-id",
+    )
+    yig.Ms = 140.0e3
+    yig.Aex = 3.7e-12
+    yig.alpha = 0.01
+    yig.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    yig.elasticity = fm.Elasticity(symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    yig.magnetoelastic = fm.MagnetoelasticCoupling(
+        kind="cubic", B1=0.348e6, B2=0.696e6, include_rotation=True, anisotropy_reference="stress_free"
+    )
+    s_ml.exchange()
+    s_ml.disable_demag()
+    s_ml.b_ext(0.0, 0.0, 0.16)
+    s_ml.stages.add_frequency_response(
+        frequencies_hz=[4.5e9],
+        excitation_field_au_per_m=(100.0, 0.0, 0.0),
+        include_demag=False,
+        include_mechanics=True,
+        damping_policy="include",
+    )
+    ir_ml = s_ml.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_ml["study"]["equilibrium_mechanics"] = u0_zero16
+    _, _, out_ml, _ = run_problem_direct(ir_ml, expect_ok=True)
+    sw_ml = json.loads((out_ml / "response" / "magnetic_response_sweep.v1.json").read_text(encoding="utf-8"))
+    pt_ml = sw_ml["points"][0]
+    assert len(pt_ml["m_complex"]) == 3 * 8, f"Expected 3*mag_cells=24, got {len(pt_ml['m_complex'])}"
+    expected_vol = 16.0 * (10.0e-9 ** 3)
+    assert abs(float(pt_ml["active_volume_m3"]) - expected_vol) <= 1.0e-12 * expected_vol, pt_ml
+    expected_pdens = float(pt_ml["absorbed_power_w"]) / expected_vol
+    assert abs(float(pt_ml["absorbed_power_density"]) - expected_pdens) <= 1.0e-12 * max(1.0, abs(expected_pdens)), pt_ml
+    print(f"  [PASS] I1 multilayer subgrid: len(m_complex)=24 (3*mag_cells), absorbed_power_density={pt_ml['absorbed_power_density']:.3e} W/m^3")
+
+    # 5f. C3 & C5 E2E fail-closed guards: DMI, non-periodic lateral BCs, laterally patterned m0, AdeCfsPml, k!=0, periodic demag
+    # 5f-1: Scalar DMI on 3D Harmonic Balance
+    fm.reset()
+    s_dmi = fm.study("t14_fc_dmi")
+    s_dmi.engine("fdm")
+    s_dmi.device("cpu", precision="double")
+    s_dmi.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    b = s_dmi.geometry(fm.Box(20.0e-9, 20.0e-9, 20.0e-9), name="yig_dmi", object_id="yig-dmi-id")
+    b.Ms = 140.0e3; b.Aex = 3.7e-12; b.alpha = 0.01; b.Dind = 1.0e-3
+    b.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    b.elasticity = fm.Elasticity(symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    b.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.348e6, B2=0.696e6)
+    b.mechanical_bc.clamped(faces=("z-",))
+    s_dmi.exchange(); s_dmi.disable_demag(); s_dmi.b_ext(0.0, 0.0, 0.16)
+    s_dmi.stages.add_frequency_response(frequencies_hz=[4.5e9], excitation_field_au_per_m=(100.0, 0.0, 0.0), include_demag=False, include_mechanics=True)
+    ir_dmi = s_dmi.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_dmi["energy_terms"].append({"kind": "bulk_dmi", "D": 1.0e-3})
+    ir_dmi["study"]["equilibrium_mechanics"] = u0_zero8
+    rc, _, _, comb = run_problem_direct(ir_dmi, expect_ok=False)
+    assert rc != 0 and "dmi" in comb.lower(), f"Expected fail-closed for DMI, got rc={rc}: {comb}"
+
+    # 5f-2: Non-periodic lateral BCs on 1D-z FdmEigen
+    fm.reset()
+    s_np = fm.study("t14_fc_nonperiodic_eigen")
+    s_np.engine("fdm")
+    s_np.device("cpu", precision="double")
+    s_np.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    b = s_np.geometry(fm.Box(20.0e-9, 20.0e-9, 20.0e-9), name="yig_np", object_id="yig-np-id")
+    b.Ms = 140.0e3; b.Aex = 3.7e-12; b.alpha = 0.0
+    b.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    b.elasticity = fm.Elasticity(symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    b.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.348e6, B2=0.696e6)
+    b.mechanical_bc.clamped(faces=("z-",))
+    s_np.exchange(); s_np.disable_demag(); s_np.b_ext(0.0, 0.0, 0.16)
+    s_np.stages.add_eigenmodes(count=4, include_mechanics=True, include_demag=False)
+    ir_np = s_np.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_np["study"]["equilibrium_mechanics"] = u0_zero8
+    rc, _, _, comb = run_problem_direct(ir_np, expect_ok=False)
+    assert rc != 0 and "periodic" in comb.lower(), f"Expected fail-closed for non-periodic xy eigen, got rc={rc}: {comb}"
+
+    # 5f-3: Laterally patterned m0 on periodic-xy 1D-z FdmEigen
+    u0_zero4_pat = _write_certified_u0_json(tmpdir / "u0_zero4_pat.json", [[0.0, 0.0, 0.0]] * 4)
+    fm.reset()
+    s_pat = fm.study("t14_fc_patterned_m0")
+    s_pat.engine("fdm")
+    s_pat.device("cpu", precision="double")
+    s_pat.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    s_pat.pbc(x=1, y=1, z=0)
+    b = s_pat.geometry(fm.Box(20.0e-9, 10.0e-9, 20.0e-9), name="yig_pat", object_id="yig-pat-id")
+    b.Ms = 140.0e3; b.Aex = 3.7e-12; b.alpha = 0.0
+    b.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    b.elasticity = fm.Elasticity(symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    b.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.348e6, B2=0.696e6)
+    b.mechanical_bc.clamped(faces=("z-",))
+    s_pat.exchange(); s_pat.disable_demag(); s_pat.b_ext(0.0, 0.0, 0.16)
+    s_pat.stages.add_eigenmodes(
+        count=4, include_mechanics=True, include_demag=False,
+        bc=fm.FloquetBC(["x_faces", "y_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
+    )
+    ir_pat = s_pat.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_pat["study"]["equilibrium_mechanics"] = u0_zero4_pat
+    # Inject laterally varying m0 across ix=0 vs ix=1 in ProblemIR
+    ir_pat["magnets"][0]["initial_magnetization"] = {
+        "kind": "field",
+        "values": [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+    }
+    rc, _, _, comb = run_problem_direct(ir_pat, expect_ok=False)
+    assert rc != 0 and ("uniform" in comb.lower() or "patterned" in comb.lower()), f"Expected fail-closed for patterned m0, got rc={rc}: {comb}"
+
+    # 5f-4: AdeCfsPml on 3D Harmonic Balance
+    u0_zero16_pml = _write_certified_u0_json(tmpdir / "u0_zero16_pml.json", [[0.0, 0.0, 0.0]] * 16)
+    fm.reset()
+    s_pml = fm.study("t14_fc_pml_hb")
+    s_pml.engine("fdm")
+    s_pml.device("cpu", precision="double")
+    s_pml.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    b = s_pml.geometry(fm.Box(40.0e-9, 20.0e-9, 20.0e-9), name="yig_pml", object_id="yig-pml-id")
+    b.Ms = 140.0e3; b.Aex = 3.7e-12; b.alpha = 0.01
+    b.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    b.elasticity = fm.Elasticity(symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    b.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.348e6, B2=0.696e6)
+    b.mechanical_bc.clamped(faces=("z-",))
+    b.mechanical_bc.ade_cfs_pml(faces=("x+",), width_m=20.0e-9, target_reflection=1.0e-4, f0_hz=4.5e9)
+    s_pml.exchange(); s_pml.disable_demag(); s_pml.b_ext(0.0, 0.0, 0.16)
+    s_pml.stages.add_frequency_response(frequencies_hz=[4.5e9], excitation_field_au_per_m=(100.0, 0.0, 0.0), include_demag=False, include_mechanics=True)
+    ir_pml = s_pml.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_pml["study"]["equilibrium_mechanics"] = u0_zero16_pml
+    rc, _, _, comb = run_problem_direct(ir_pml, expect_ok=False)
+    assert rc != 0 and "pml" in comb.lower(), f"Expected fail-closed for AdeCfsPml in 3D HB, got rc={rc}: {comb}"
+
+    # 5f-5: Nonzero k != 0 on 3D Harmonic Balance
+    fm.reset()
+    s_k = fm.study("t14_fc_nonzero_k_hb")
+    s_k.engine("fdm")
+    s_k.device("cpu", precision="double")
+    s_k.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    s_k.pbc(x=1, y=1, z=0)
+    b = s_k.geometry(fm.Box(20.0e-9, 20.0e-9, 20.0e-9), name="yig_k", object_id="yig-k-id")
+    b.Ms = 140.0e3; b.Aex = 3.7e-12; b.alpha = 0.01
+    b.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    b.elasticity = fm.Elasticity(symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    b.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.348e6, B2=0.696e6)
+    b.mechanical_bc.clamped(faces=("z-",))
+    s_k.exchange(); s_k.disable_demag(); s_k.b_ext(0.0, 0.0, 0.16)
+    s_k.stages.add_frequency_response(
+        frequencies_hz=[4.5e9],
+        excitation_field_au_per_m=(100.0, 0.0, 0.0),
+        include_demag=False,
+        include_mechanics=True,
+        k_sampling=fm.KPoint("KX", (1.0e7, 0.0, 0.0)),
+        bc=fm.FloquetBC(["x_faces", "y_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
+    )
+    ir_k = s_k.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_k["study"]["equilibrium_mechanics"] = u0_zero8
+    rc, _, _, comb = run_problem_direct(ir_k, expect_ok=False)
+    assert rc != 0 and ("k = [0" in comb.lower() or "wavevector" in comb.lower() or "nonzero_k" in comb.lower()), (
+        f"Expected fail-closed for k != 0 in 3D HB, got rc={rc}: {comb}"
+    )
+
+    # 5f-6: Periodic demag on 3D Harmonic Balance
+    fm.reset()
+    s_pd = fm.study("t14_fc_periodic_demag_hb")
+    s_pd.engine("fdm")
+    s_pd.device("cpu", precision="double")
+    s_pd.cell(10.0e-9, 10.0e-9, 10.0e-9)
+    s_pd.pbc(x=1, y=1, z=0)
+    b = s_pd.geometry(fm.Box(20.0e-9, 20.0e-9, 20.0e-9), name="yig_pd", object_id="yig-pd-id")
+    b.Ms = 140.0e3; b.Aex = 3.7e-12; b.alpha = 0.01
+    b.m = fm.texture.uniform(0.0, 0.0, 1.0)
+    b.elasticity = fm.Elasticity(symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+    b.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=0.348e6, B2=0.696e6)
+    b.mechanical_bc.clamped(faces=("z-",))
+    s_pd.exchange(); s_pd.demag(); s_pd.b_ext(0.0, 0.0, 0.16)
+    s_pd.stages.add_frequency_response(
+        frequencies_hz=[4.5e9],
+        excitation_field_au_per_m=(100.0, 0.0, 0.0),
+        include_demag=True,
+        include_mechanics=True,
+    )
+    ir_pd = s_pd.to_ir(stage_index=0, include_geometry_assets=False)
+    ir_pd["study"]["equilibrium_mechanics"] = u0_zero8
+    rc, _, _, comb = run_problem_direct(ir_pd, expect_ok=False)
+    assert rc != 0 and "periodic" in comb.lower() and "demag" in comb.lower(), (
+        f"Expected fail-closed for periodic demag in 3D HB, got rc={rc}: {comb}"
+    )
+    print("  [PASS] C3/C5 E2E fail-closed guards (DMI, non-periodic xy, patterned m0, AdeCfsPml, k!=0, periodic demag)!")
+
+
 def main() -> int:
     test_1_pma_goldstone_krot_ablation_and_thin_film_demag()
     test_2_rayleigh_de_nonreciprocity_and_time_domain_2d_fft()
     test_3_cross_lane_parity_vs_fem_and_yig_ggg_hbar_e2e()
     test_4_3d_harmonic_balance_e2e_damping_fail_closed_and_hygiene()
+    test_5_review_fix_round_contracts()
     print("\nALL TASK 14 VALIDATION TESTS PASSED!")
     return 0
 

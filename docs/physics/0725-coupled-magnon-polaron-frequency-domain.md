@@ -31,7 +31,7 @@ hybridized branches via the unscaled phonon participation index $\chi_{\text{ph}
 |---|---|---|---|
 | FEM | CPU | `implemented` | Executable congruently-scaled 3D P1 coupled magnon–polaron `Eigenmodes` & `FrequencyResponse` E2E (airbox Poisson static+dynamic demag, harmonic & IDT drives, multi-$k$ $\mathcal{M}_{\text{track}}$ `branch_id`, multi-window `SLEPc EPS_GNHEP` with Schur $\delta\mathbf{v}$, lossless parallel `MUMPS` Sylvester inertia across `np=1,4`, `oneMKL PARDISO mtype=13`) plus kernel-level 2.5D canonical-$\hat{\mathbf{z}}$ waveguide template (`assemble_waveguide_2p5d_template`). Unsupported options (`fe_order=2`, DMI, Fredkin–Koehler FEM-BEM, oblique roller/LK/PML/SpongeAbl, `PicosecondLaserStrain`, 2.5D E2E dispatch, multi-$k$ `FrequencyResponse`) fail closed. |
 | FEM | GPU | `implemented` | Executable congruently-scaled 3D P1 complex `cuDSS` (`CUDSS_C_64F`, full `CUDSS_PHASE_FACTORIZATION`, `NPIVOTS == 0`) Shift-and-Invert Block-Ritz eigensolver (including lossless Hermitian `cuDSS` Sylvester inertia window slicing) and frequency-sweep driven response E2E (`magnon_polaron_gpu_ritz.cu` & `crates/fullmag-runner/src/fem/magnon_polaron.rs`); identical fail-closed scope as FEM CPU. |
-| FDM | CPU | `implemented` | Executable congruently-scaled 1D-in-$z$ Virieux staggered Floquet–Bloch multilayer $(k_x, k_y, \omega)$ eigensolver (`oneMKL LAPACK zgeev` via `Fullmag::MklGnuThread`, `libgomp.so.1` ONLY, exact thin-film/multilayer dynamic demag $\widehat{\mathsf{N}}_{k,k'}$, Melcher $\widehat{\mathbf{K}}_{uu}^{\text{rot}}$ Goldstone preservation, Schur boundary ghost elimination, $\mathcal{M}_{\text{track}}$ `branch_id`) AND 3D Virieux Harmonic Balance driven response (`oneMKL PARDISO mtype=13`). Double precision only; `Float32`, DMI, `Lebedev4Grid`, `PlaneStress2D`, non-uniform lateral 1D-$z$ eigen, multi-$k$ `FrequencyResponse`, and uncertified `EquilibriumMechanicalStateIR` fail closed. |
+| FDM | CPU | `implemented` | Executable congruently-scaled 1D-in-$z$ Virieux staggered Floquet–Bloch multilayer $(k_x, k_y, \omega)$ eigensolver (`oneMKL LAPACK zgeev` via `Fullmag::MklGnuThread`, `libgomp.so.1` ONLY, exact thin-film/multilayer dynamic demag $\widehat{\mathsf{N}}_{k,k'}$, Melcher $\widehat{\mathbf{K}}_{uu}^{\text{rot}}$ Goldstone preservation, exact static-Schur / dynamic-viscous boundary ghost shear closure, $\mathcal{M}_{\text{track}}$ `branch_id`) AND 3D Virieux Harmonic Balance driven response (`oneMKL PARDISO mtype=13` reusing Phase 11 symbolic analysis across frequencies, `04 §3.4.5` per-block residual certification $\le 10^{-8}$, `m_complex` on `fdm_base.grid`, `absorbed_power_density` in $[\mathrm{W/m^3}]$). Double precision only; `Float32`, scalar/spatial DMI, `Lebedev4Grid`, `PlaneStress2D`, non-periodic/non-uniform lateral 1D-$z$ eigen, `AdeCfsPml` / $k \neq 0$ / periodic-demag / multi-$k$ 3D `FrequencyResponse`, STT/SOT/Oersted/frozen-spins/thermal, and uncertified `EquilibriumMechanicalStateIR` fail closed. |
 | FDM | GPU | `implemented` | Executable congruently-scaled 1D-in-$z$ Virieux staggered Floquet–Bloch eigensolver via CUDA 12.6 `cusolverDnXgeev` (`CUDA_C_64F`, ZERO silent CPU fallback) AND 3D Virieux Harmonic Balance driven response via NVIDIA `cuDSS` (`CUDSS_C_64F`, `CUDSS_DATA_INFO == 0`, `CUDSS_DATA_NPIVOTS == 0`) with receipt-accounted CUDA transfers (`floquet_dispersion_1d.cu` & `crates/fullmag-runner/src/fdm/spectral.rs`); identical fail-closed scope as FDM CPU. |
 
 ---
@@ -290,12 +290,23 @@ acoustic directional power ratios $b_{\text{ac},2}/a_{\text{ac},1}$ ($Z_{\text{a
   unconverged `equilibrium_source`, non-positive frequency windows, inconsistent Floquet phase
   metadata, and original-descriptor residuals exceeding $\max(\epsilon_q, \epsilon_\phi, \epsilon_u) > 10^{-8}$.
 - **Unsupported combinations:** Requesting Sylvester inertia slicing with nonzero damping
-  ($\alpha > 0$ or $D_{uu} \neq 0$), requesting `fe_order = 2` (P2), interfacial/bulk DMI,
-  hybrid Fredkin–Koehler FEM-BEM demagnetization, oblique `RollerSymmetry` / `LysmerKuhlemeyer` /
-  `AdeCfsPml` / `SpongeAbl`, time-domain `PicosecondLaserStrain`, 2.5D waveguide C ABI E2E
-  dispatch on 3D `MeshIR`, multi-$k$ `FrequencyResponse`, `bias_field_sweep`, single-precision
-  (`Float32`), or laterally non-uniform 1D-in-$z$ FDM eigenmodes fail closed with explicit
-  capability diagnostics.
+  ($\alpha > 0$ or $D_{uu} \neq 0$), requesting `fe_order = 2` (P2), scalar or spatial
+  interfacial/bulk/rotated DMI, hybrid Fredkin–Koehler FEM-BEM demagnetization, oblique
+  `RollerSymmetry` / `LysmerKuhlemeyer` / `AdeCfsPml` / `SpongeAbl`, time-domain
+  `PicosecondLaserStrain`, 2.5D waveguide C ABI E2E dispatch on 3D `MeshIR`, multi-$k$ or
+  nonzero-$k$ or periodic-demag or `AdeCfsPml` FDM 3D `FrequencyResponse`, `bias_field_sweep`,
+  single-precision (`Float32`), STT/Slonczewski/SOT/Oersted/frozen-spins/thermal/sub-cell
+  boundary-correction/inter-region-exchange/legacy-prescribed-strain, or non-periodic /
+  laterally non-uniform 1D-in-$z$ FDM eigenmodes fail closed with explicit capability
+  diagnostics.
+- **Frozen legacy C ABI `v1` vs. extended production C ABI:** The frozen v1 stub
+  `fullmag_fdm_solve_floquet_1d_v1` in `backends/fdm/api/c_api.cpp` intentionally returns
+  `FULLMAG_FDM_ERR_UNSUPPORTED` (preserving binary ABI layout freeze for the v1 descriptor
+  header) and directs callers to the append-only production entrypoints
+  `fullmag_fdm_solve_floquet_1d_ext_v1` (1D-in-$z$ multilayer Virieux Floquet–Bloch with full
+  anisotropy, Melcher $\widehat{\mathbf{K}}_{uu}^{\text{rot}}$, dynamic viscous boundary ghost
+  closure, and CPU/GPU selection) and `fullmag_fdm_solve_harmonic_balance_3d_v1` (3D Virieux
+  Harmonic Balance on CPU `oneMKL PARDISO mtype=13` and GPU `cuDSS CUDSS_C_64F`).
 
 ---
 
@@ -342,9 +353,10 @@ The coupled FEM $(k, \omega)$ magnon–polaron solver is implemented in:
 
 The coupled FDM $(k_x, k_y, \omega)$ 1D-in-$z$ multilayer Virieux Floquet–Bloch eigensolver and
 3D Virieux Harmonic Balance driven-response solver are implemented in:
-- `backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp` (`solve_floquet_1d_ext`, `solve_harmonic_balance_3d`, exact Virieux $\hat{d}_\alpha, \hat{\mu}_\alpha$ symbols, Schur ghost elimination, Melcher $\widehat{\mathbf{K}}_{uu}^{\text{rot}}$, exact layer-averaged 1D-$z$ dynamic demag $\widehat{\mathsf{N}}_{k,k'}$, `oneMKL LAPACK zgeev`, `oneMKL PARDISO mtype=13`),
+- `backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp` (`solve_floquet_1d_ext`, `solve_harmonic_balance_3d`, exact Virieux $\hat{d}_\alpha, \hat{\mu}_\alpha$ symbols, canonical FullMag $K_{u2}$ / $K_{c3}$ anisotropy with $SO(3)$ static $\boldsymbol{\omega}_0$ pullback, static-Schur / dynamic-viscous boundary ghost shear closure, Melcher $\widehat{\mathbf{K}}_{uu}^{\text{rot}}$, exact layer-averaged 1D-$z$ dynamic demag $\widehat{\mathsf{N}}_{k,k'}$, solid–air-safe interior $\mathbf{u}_0$ gradient reconstruction, `oneMKL LAPACK zgeev`, `oneMKL PARDISO mtype=13` with Phase 11 symbolic analysis reuse, and strict `04 §3.4.5` per-block operator-norm residual certification $\le 10^{-8}$),
 - `backends/fdm/gpu/cuda/elastodynamics/floquet_dispersion_1d.cu` (`gpu_cusolver_zgeev_colmajor` via CUDA 12.6 `cusolverDnXgeev` `CUDA_C_64F`, `gpu_cudss_harmonic_balance_sweep` via `cuDSS` `CUDSS_C_64F` with `NPIVOTS == 0` and receipt-accounted CUDA transfers),
-- `crates/fullmag-runner/src/fdm/spectral.rs` (`execute_fdm_coupled_eigen`, `execute_fdm_coupled_frequency_response`, strict `EquilibriumMechanicalStateIR` certification, independent sector damping policies).
+- `crates/fullmag-runner/src/fdm/spectral.rs` (`execute_fdm_coupled_eigen`, `execute_fdm_coupled_frequency_response`, canonical Voigt isotropic $b_{\text{iso}} = -3\lambda_s\mu_{\text{Voigt}}$, strict `EquilibriumMechanicalStateIR` certification, independent sector damping policies, `m_complex` extraction on `fdm_base.grid`, and `absorbed_power_density` in $[\mathrm{W/m^3}]$).
+- Frozen C ABI compatibility note: `backends/fdm/api/c_api.cpp` retains the frozen v1 signature `fullmag_fdm_solve_floquet_1d_v1` as an explicit fail-closed stub (`FULLMAG_FDM_ERR_UNSUPPORTED`), while all production calls route through the append-only entrypoints `fullmag_fdm_solve_floquet_1d_ext_v1` and `fullmag_fdm_solve_harmonic_balance_3d_v1`.
 
 Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/world.py` (`frequency_response_stage`) and `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` (`apply_Aomega`).
 
@@ -372,12 +384,19 @@ Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/wo
 
 - Lossless Sylvester inertia cannot be applied directly to damped non-Hermitian pencils ($\alpha > 0$
   or $D_{uu} \neq 0$) or frequency-dependent `CFS-PML` eigenproblems.
-- Coupled FDM 1D-in-$z$ Floquet–Bloch eigenmodes require laterally uniform $(x, y)$ material stacks
-  with periodic/Floquet lateral boundaries; arbitrary 3D finite-lateral-geometry eigenmodes remain on
-  the FEM lane. Exact 3D Newell demagnetization inside direct sparse FDM 3D Harmonic Balance is
-  bounded to $\le 512$ ferromagnetic cells and fails closed beyond that threshold.
-- Single precision (`Float32`), interfacial/bulk/rotated DMI, `Lebedev4Grid`, `PlaneStress2D`, and
-  multi-$k$ `FrequencyResponse` sweeps fail closed across coupled spectral lanes.
+- Coupled FDM 1D-in-$z$ Floquet–Bloch eigenmodes require periodic lateral $(x, y)$ boundary
+  conditions, zero lateral magnetic-to-mechanical subgrid offset, and laterally uniform $(x, y)$
+  material, $\mathbf{m}_0$, $\mathbf{u}_0$, $M_s$, $A_{\text{ex}}$, $\alpha$, and static field
+  profiles (and $n_z \ge 2$ whenever $\mathbf{u}_0 \neq \mathbf{0}$); arbitrary 3D finite-lateral-geometry
+  eigenmodes remain on the FEM lane.
+- Coupled FDM 3D Harmonic Balance currently requires $\mathbf{k} = \mathbf{0}$, rejects
+  `AdeCfsPml` boundaries (requiring `LysmerKuhlemeyer`, `SpongeAbl`, `TractionFree`, or `Clamped`
+  BCs), rejects periodic boundary conditions when 3D Newell demagnetization is enabled, and bounds
+  exact 3D Newell demagnetization to $\le 512$ ferromagnetic cells.
+- Single precision (`Float32`), scalar/spatial interfacial/bulk/rotated DMI, `Lebedev4Grid`,
+  `PlaneStress2D`, STT/Slonczewski/SOT/Oersted/frozen-spins/thermal/sub-cell boundary-correction/
+  inter-region-exchange/legacy-prescribed-strain, multi-FM distinct $\Delta K_{c1}^{\text{ms}}$,
+  and multi-$k$ `FrequencyResponse` sweeps fail closed across coupled spectral lanes.
 
 ---
 

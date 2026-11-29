@@ -19,7 +19,7 @@
       "solver": "FDM",
       "device": "CPU",
       "status": "implemented",
-      "reason": "Executable congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch multilayer (kx, ky, omega) eigensolver (oneMKL LAPACK zgeev via Fullmag::MklGnuThread, libgomp.so.1 ONLY, exact thin-film/multilayer dynamic demag N_hat_{k,k'}, Melcher K_uu^rot Goldstone preservation, Schur boundary ghost elimination, M_track branch_id) AND 3D Virieux Harmonic Balance driven response (oneMKL PARDISO mtype=13). Double precision only; Float32, DMI, Lebedev4Grid, PlaneStress2D, non-uniform lateral 1D-z eigen, multi-k FrequencyResponse, and uncertified EquilibriumMechanicalStateIR fail closed."
+      "reason": "Executable congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch multilayer (kx, ky, omega) eigensolver (oneMKL LAPACK zgeev via Fullmag::MklGnuThread, libgomp.so.1 ONLY, exact thin-film/multilayer dynamic demag N_hat_{k,k'}, Melcher K_uu^rot Goldstone preservation, exact static-Schur/dynamic-viscous boundary ghost shear closure, M_track branch_id) AND 3D Virieux Harmonic Balance driven response (oneMKL PARDISO mtype=13 reusing Phase 11 symbolic analysis across frequencies, 04 §3.4.5 per-block residual certification <= 1e-8, m_complex on fdm_base.grid, absorbed_power_density in W/m^3). Double precision only; Float32, scalar/spatial DMI, Lebedev4Grid, PlaneStress2D, non-periodic/non-uniform lateral 1D-z eigen, AdeCfsPml/k!=0/periodic-demag/multi-k 3D FrequencyResponse, STT/SOT/Oersted/frozen-spins/thermal, and uncertified EquilibriumMechanicalStateIR fail closed."
     },
     {
       "solver": "FDM",
@@ -147,13 +147,13 @@
       "id": "source-fdm-floquet-1d-cpu",
       "path": "backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp",
       "symbol": "solve_floquet_1d_ext",
-      "responsibility": "Congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch multilayer eigensolver (oneMKL LAPACK zgeev), Melcher K_uu^rot, exact 1D-z dynamic demag N_hat_{k,k'}, Schur ghost elimination, unscaled certification, and M_track branch_id."
+      "responsibility": "Congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch multilayer eigensolver (oneMKL LAPACK zgeev), canonical FullMag Ku2/Kc3 anisotropy with SO(3) rot0 pullback, Melcher K_uu^rot, exact 1D-z dynamic demag N_hat_{k,k'}, static-Schur/dynamic-viscous boundary ghost closure, unscaled block residual certification <= 1e-8, and M_track branch_id."
     },
     {
       "id": "source-fdm-harmonic-balance-3d",
       "path": "backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp",
       "symbol": "solve_harmonic_balance_3d",
-      "responsibility": "Congruently-scaled 3D Virieux Harmonic Balance driven-response solver (oneMKL PARDISO mtype=13 CPU / cuDSS GPU dispatch) with unscaled block residual and absorbed power certification."
+      "responsibility": "Congruently-scaled 3D Virieux Harmonic Balance driven-response solver (oneMKL PARDISO mtype=13 with Phase 11 reuse on CPU / cuDSS CUDSS_C_64F on GPU) with solid-air-safe u0 gradient reconstruction, coupled LK ghost traction, exact 04 §3.4.5 per-block residual certification <= 1e-8, and absorbed power."
     },
     {
       "id": "source-fdm-spectral-gpu",
@@ -165,7 +165,7 @@
       "id": "source-fdm-spectral-runner",
       "path": "crates/fullmag-runner/src/fdm/spectral.rs",
       "symbol": "execute_fdm_coupled_eigen",
-      "responsibility": "Production FDM CPU/GPU runner wiring for FdmEigenPlanIR and FdmFrequencyResponsePlanIR, strict EquilibriumMechanicalStateIR validation, independent sector damping policies, and canonical artifact emission."
+      "responsibility": "Production FDM CPU/GPU runner wiring for FdmEigenPlanIR and FdmFrequencyResponsePlanIR (routing via fullmag_fdm_solve_floquet_1d_ext_v1 and fullmag_fdm_solve_harmonic_balance_3d_v1; frozen v1 stub fullmag_fdm_solve_floquet_1d_v1 returns UNSUPPORTED), canonical Voigt b_iso, strict EquilibriumMechanicalStateIR & fail-closed validation, m_complex extraction on fdm_base.grid, and absorbed_power_density in W/m^3."
     }
   ],
   "public_api": {

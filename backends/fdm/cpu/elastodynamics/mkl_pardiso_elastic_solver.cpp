@@ -407,7 +407,7 @@ void MklPardisoElasticSolver::cleanup_ooc_scratch() {
 
 void MklPardisoElasticSolver::release() {
 #if defined(FULLMAG_WITH_MKL) && FULLMAG_WITH_MKL
-    if (factorized_ && n_ > 0) {
+    if ((analyzed_ || factorized_) && n_ > 0) {
         ScopedOocEnvGuard env_guard(ooc_mode_ == 1 || ooc_mode_ == 2, ooc_cfg_path_, ooc_data_prefix_);
         long long int maxfct = 1, mnum = 1, mtype = static_cast<long long int>(mtype_);
         long long int phase = -1, n = static_cast<long long int>(n_), nrhs = 1, msglvl = 0, error = 0;
@@ -423,7 +423,10 @@ void MklPardisoElasticSolver::release() {
 #endif
     std::memset(pt_, 0, sizeof(pt_));
     std::memset(iparm_, 0, sizeof(iparm_));
+    analyzed_ = false;
     factorized_ = false;
+    phase11_count_ = 0u;
+    phase22_count_ = 0u;
     ooc_mode_ = 0;
     n_ = 0;
     ia_.clear();
@@ -438,7 +441,7 @@ void MklPardisoElasticSolver::release() {
     cleanup_ooc_scratch();
 }
 
-bool MklPardisoElasticSolver::factorize_csr(
+bool MklPardisoElasticSolver::analyze_csr(
     int64_t n,
     int64_t mtype,
     int64_t ooc_mode,
@@ -449,11 +452,11 @@ bool MklPardisoElasticSolver::factorize_csr(
 {
     release();
     if (n <= 0) {
-        err_out = "MklPardisoElasticSolver::factorize_csr: n <= 0";
+        err_out = "MklPardisoElasticSolver::analyze_csr: n <= 0";
         return false;
     }
     if (ia.size() != static_cast<size_t>(n) + 1u) {
-        err_out = "MklPardisoElasticSolver::factorize_csr: ia.size() != n + 1";
+        err_out = "MklPardisoElasticSolver::analyze_csr: ia.size() != n + 1";
         return false;
     }
     const bool is_complex = (mtype == 6 || mtype == -4 || mtype == 13);
@@ -461,17 +464,17 @@ bool MklPardisoElasticSolver::factorize_csr(
     const bool is_spd = (mtype == 2);
     const bool is_sym_indef = (mtype == -2 || mtype == 6 || mtype == -4);
     if (!is_spd && !is_sym_indef && !is_nonsym) {
-        err_out = "MklPardisoElasticSolver::factorize_csr: unsupported mtype=" + std::to_string(mtype);
+        err_out = "MklPardisoElasticSolver::analyze_csr: unsupported mtype=" + std::to_string(mtype);
         return false;
     }
     if (ooc_mode != 0 && ooc_mode != 1 && ooc_mode != 2) {
-        err_out = "MklPardisoElasticSolver::factorize_csr: invalid ooc_mode=" + std::to_string(ooc_mode);
+        err_out = "MklPardisoElasticSolver::analyze_csr: invalid ooc_mode=" + std::to_string(ooc_mode);
         return false;
     }
 
     const size_t expected_vals = ja.size() * (is_complex ? 2u : 1u);
     if (values.size() != expected_vals) {
-        err_out = "MklPardisoElasticSolver::factorize_csr: values size mismatch";
+        err_out = "MklPardisoElasticSolver::analyze_csr: values size mismatch";
         return false;
     }
 
@@ -557,7 +560,7 @@ bool MklPardisoElasticSolver::factorize_csr(
     {
         ScopedOocEnvGuard env_guard(ooc_mode == 1 || ooc_mode == 2, ooc_cfg_path_, ooc_data_prefix_);
 
-        /* Phase 11: Symbolic analysis & METIS reordering */
+        /* Phase 11: Symbolic analysis & METIS reordering (run ONCE per fixed sparsity pattern) */
         long long int phase = 11;
         pardiso_64(pt_, &maxfct, &mnum, &mtype_mkl, &phase, &n_mkl,
                    values_.data(), ia_mkl_.data(), ja_mkl_.data(), &idum, &nrhs,
@@ -566,13 +569,62 @@ bool MklPardisoElasticSolver::factorize_csr(
             err_out = "MklPardisoElasticSolver: pardiso_64 phase 11 (analysis) failed with error=" +
                       std::to_string(error) + " (mtype=" + std::to_string(mtype_) +
                       ", ooc=" + std::to_string(ooc_mode_) + ")";
-            factorized_ = true;
-            /* Unlock before release() acquires mutex */
+            analyzed_ = true;
             goto fail_cleanup;
         }
+    }
 
-        /* Phase 22: Numerical factorization */
-        phase = 22;
+    for (int i = 0; i < 64; ++i) iparm_[i] = static_cast<int64_t>(iparm_mkl[i]);
+    analyzed_ = true;
+    factorized_ = false;
+    phase11_count_ = 1u;
+    phase22_count_ = 0u;
+    return true;
+
+fail_cleanup:
+    release();
+    return false;
+#endif
+}
+
+bool MklPardisoElasticSolver::refactorize_values_csr(
+    const std::vector<double> &values,
+    std::string &err_out)
+{
+    if (!analyzed_ || n_ <= 0) {
+        err_out = "MklPardisoElasticSolver::refactorize_values_csr: symbolic analysis not initialized";
+        return false;
+    }
+    const size_t expected_vals = ja_.size() * (is_complex_ ? 2u : 1u);
+    if (values.size() != expected_vals) {
+        err_out = "MklPardisoElasticSolver::refactorize_values_csr: values size mismatch";
+        return false;
+    }
+#if !defined(FULLMAG_WITH_MKL) || !FULLMAG_WITH_MKL
+    err_out = "MklPardisoElasticSolver: libfullmag_fdm was built without Intel oneMKL support";
+    return false;
+#else
+    values_ = values;
+
+#if defined(FULLMAG_FDM_HAS_OPENMP) && FULLMAG_FDM_HAS_OPENMP
+    mkl_set_num_threads_local(omp_get_max_threads());
+#endif
+
+    long long int iparm_mkl[64];
+    for (int i = 0; i < 64; ++i) iparm_mkl[i] = static_cast<long long int>(iparm_[i]);
+    iparm_mkl[26] = 0; /* Pattern already verified in Phase 11 */
+
+    long long int maxfct = 1, mnum = 1;
+    long long int mtype_mkl = static_cast<long long int>(mtype_);
+    long long int n_mkl = static_cast<long long int>(n_);
+    long long int nrhs = 1, msglvl = 0, error = 0, idum = 0;
+    double ddum = 0.0;
+
+    {
+        ScopedOocEnvGuard env_guard(ooc_mode_ == 1 || ooc_mode_ == 2, ooc_cfg_path_, ooc_data_prefix_);
+
+        /* Phase 22 ONLY: Numerical factorization reusing Phase 11 symbolic ordering */
+        long long int phase = 22;
         pardiso_64(pt_, &maxfct, &mnum, &mtype_mkl, &phase, &n_mkl,
                    values_.data(), ia_mkl_.data(), ja_mkl_.data(), &idum, &nrhs,
                    iparm_mkl, &msglvl, &ddum, &ddum, &error);
@@ -580,19 +632,35 @@ bool MklPardisoElasticSolver::factorize_csr(
             err_out = "MklPardisoElasticSolver: pardiso_64 phase 22 (factorize) failed with error=" +
                       std::to_string(error) + " (mtype=" + std::to_string(mtype_) +
                       ", ooc=" + std::to_string(ooc_mode_) + ")";
-            factorized_ = true;
-            goto fail_cleanup;
+            factorized_ = false;
+            return false;
         }
     }
 
     for (int i = 0; i < 64; ++i) iparm_[i] = static_cast<int64_t>(iparm_mkl[i]);
     factorized_ = true;
+    ++phase22_count_;
     return true;
-
-fail_cleanup:
-    release();
-    return false;
 #endif
+}
+
+bool MklPardisoElasticSolver::factorize_csr(
+    int64_t n,
+    int64_t mtype,
+    int64_t ooc_mode,
+    const std::vector<int64_t> &ia,
+    const std::vector<int64_t> &ja,
+    const std::vector<double> &values,
+    std::string &err_out)
+{
+    if (!analyze_csr(n, mtype, ooc_mode, ia, ja, values, err_out)) {
+        return false;
+    }
+    if (!refactorize_values_csr(values, err_out)) {
+        release();
+        return false;
+    }
+    return true;
 }
 
 bool MklPardisoElasticSolver::solve_csr(

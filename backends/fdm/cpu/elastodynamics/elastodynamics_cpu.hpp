@@ -512,6 +512,22 @@ public:
      * For real mtype: values/rhs/sol hold `double`.
      * For complex mtype (6, -4, 13): values/rhs/sol hold interleaved `(re, im)` `double` pairs.
      */
+    /* Run symbolic analysis (Phase 11) ONCE on fixed CSR sparsity pattern; reuse across
+     * subsequent numerical factorizations via `refactorize_values_csr` (Phase 22 only)! */
+    bool analyze_csr(
+        int64_t n,
+        int64_t mtype,
+        int64_t ooc_mode,
+        const std::vector<int64_t> &ia,
+        const std::vector<int64_t> &ja,
+        const std::vector<double> &values,
+        std::string &err_out);
+
+    /* Update CSR values on the already-analyzed pattern and run Phase 22 ONLY (reusing Phase 11). */
+    bool refactorize_values_csr(
+        const std::vector<double> &values,
+        std::string &err_out);
+
     bool factorize_csr(
         int64_t n,
         int64_t mtype,
@@ -559,6 +575,8 @@ public:
     int64_t iparm(size_t idx) const { return (idx < 64u) ? iparm_[idx] : 0; }
     uint64_t nnz() const { return static_cast<uint64_t>(ja_.size()); }
     uint32_t n_dof() const { return static_cast<uint32_t>(n_); }
+    uint64_t phase11_count() const { return phase11_count_; }
+    uint64_t phase22_count() const { return phase22_count_; }
 
 private:
     bool configure_ooc_scratch(int64_t ooc_mode, std::string &err_out);
@@ -570,7 +588,10 @@ private:
     int64_t ooc_mode_ = 0;
     int64_t n_ = 0;
     bool is_complex_ = false;
+    bool analyzed_ = false;
     bool factorized_ = false;
+    uint64_t phase11_count_ = 0;
+    uint64_t phase22_count_ = 0;
     CsrStorageKind storage_kind_ = CsrStorageKind::UpperTriangleWithDiagonal;
 
     std::vector<int64_t> ia_;

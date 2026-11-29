@@ -19,9 +19,10 @@ use std::path::Path;
 
 use fullmag_ir::{
     AcousticDriveIR, EigenDampingPolicyIR, EigenTargetIR, EquilibriumMechanicalStateIR,
-    ExecutionPrecision, FdmEigenPlanIR, FdmElastodynamicsPlanIR, FdmFrequencyResponsePlanIR,
-    FdmMechanicalLayoutIR, FdmPlanIR, KSamplingIR, MagnetostrictionLawIR,
-    MechanicalBoundaryConditionIR, MechanicalDampingIR, PhaseConventionIR, SpinWaveBoundaryKindIR,
+    ExchangeBoundaryCondition, ExecutionPrecision, FdmEigenPlanIR, FdmElastodynamicsPlanIR,
+    FdmFrequencyResponsePlanIR, FdmMechanicalLayoutIR, FdmPlanIR, KSamplingIR,
+    MagnetostrictionLawIR, MechanicalBoundaryConditionIR, MechanicalDampingIR, PhaseConventionIR,
+    SpinWaveBoundaryKindIR,
 };
 
 use crate::types::{
@@ -191,6 +192,42 @@ pub(crate) fn validate_fdm_eigen_execution_support(
     };
     validate_common_fdm_spectral_features("eigenmodes", &plan.fdm_base, elasto)?;
     validate_fdm_equilibrium_mechanics_metadata(plan.equilibrium_mechanics.as_ref(), "eigenmodes")?;
+    if !elasto.absorbing_layers.is_empty() {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_eigen_absorbing_layers_unsupported\"): \
+                      coupled FDM 1D-in-z Floquet eigenmodes does not support Sponge ABL absorbing_layers; \
+                      use free, clamped, roller, or Lysmer-Kuhlemeyer z-boundary conditions"
+                .to_string(),
+        });
+    }
+    if !elasto.loads.is_empty() {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_eigen_static_loads_unsupported\"): \
+                      coupled FDM 1D-in-z Floquet eigenmodes is a homogeneous linear eigenproblem \
+                      (apply static loads during equilibrium relaxation so their effect enters via u0)"
+                .to_string(),
+        });
+    }
+    if !elasto.acoustic_drives.is_empty() {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_eigen_acoustic_drives_unsupported\"): \
+                      coupled FDM 1D-in-z Floquet eigenmodes is a homogeneous linear eigenproblem \
+                      (use frequency_response for harmonically driven acoustic excitation)"
+                .to_string(),
+        });
+    }
+    if elasto
+        .interface_cell_thetas
+        .iter()
+        .any(|entry| (entry.theta - 1.0).abs() > 1.0e-12)
+    {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_eigen_interface_theta_unsupported\"): \
+                      coupled FDM 1D-in-z Floquet eigenmodes does not support localized interface \
+                      stabilizer weights theta != 1.0"
+                .to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -215,6 +252,18 @@ pub(crate) fn validate_fdm_frequency_response_execution_support(
         plan.equilibrium_mechanics.as_ref(),
         "frequency_response",
     )?;
+    if elasto
+        .boundary_conditions
+        .iter()
+        .any(|bc_plan| matches!(bc_plan.bc, MechanicalBoundaryConditionIR::AdeCfsPml { .. }))
+    {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_harmonic_balance_pml_unsupported\"): \
+                      coupled FDM 3D frequency_response does not support ADE-CFS-PML boundaries \
+                      (use Lysmer-Kuhlemeyer dashpots, Sponge ABL, Free, or Clamped BCs)"
+                .to_string(),
+        });
+    }
     if plan.frequencies_hz.values_hz.is_empty() {
         return Err(RunError {
             message: "Coupled FDM frequency_response requires at least one frequency point"
@@ -243,21 +292,138 @@ fn validate_common_fdm_spectral_features(
     if fdm.interfacial_dmi.is_some()
         || fdm.bulk_dmi.is_some()
         || fdm.rotated_interfacial_dmi.is_some()
+        || fdm
+            .dind_field
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|x| x.abs() > 0.0))
+        || fdm
+            .dbulk_field
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|x| x.abs() > 0.0))
     {
         return Err(RunError {
             message: format!(
                 "UnsupportedCapability(\"fdm_spectral_dmi_unsupported\"): coupled FDM {context} \
-                 does not yet support interfacial/bulk/rotated DMI"
+                 does not yet support scalar or spatially varying interfacial/bulk/rotated DMI"
             ),
         });
     }
-    if fdm.temperature.unwrap_or(0.0) > 0.0 || elasto.thermal_temperature_k > 0.0 {
+    if fdm.temperature.unwrap_or(0.0) > 0.0
+        || elasto.thermal_temperature_k > 0.0
+        || elasto
+            .materials_voigt_lab
+            .iter()
+            .any(|m| m.thermal_bath_enabled)
+    {
         return Err(RunError {
             message: format!(
                 "UnsupportedCapability(\"fdm_spectral_thermal_unsupported\"): coupled FDM {context} \
                  is deterministic linear frequency-domain (thermal bath must be disabled)"
             ),
         });
+    }
+    if fdm.frozen_spins.is_some() {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_spectral_frozen_spins_unsupported\"): coupled FDM {context} \
+                 does not yet support frozen_spins constraints"
+            ),
+        });
+    }
+    if !fdm.inter_region_exchange.is_empty() {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_spectral_inter_region_exchange_unsupported\"): coupled FDM \
+                 {context} does not yet support explicit inter_region_exchange pair rules"
+            ),
+        });
+    }
+    if fdm
+        .boundary_correction
+        .as_deref()
+        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        || fdm.boundary_geometry.is_some()
+    {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_spectral_boundary_correction_unsupported\"): coupled FDM \
+                 {context} does not yet support T0/T1 sub-cell boundary_correction geometry"
+            ),
+        });
+    }
+    if fdm.mel_uniform_strain.is_some() {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_spectral_prescribed_strain_unsupported\"): coupled FDM \
+                 {context} does not support legacy mel_uniform_strain (use equilibrium_mechanics u0)"
+            ),
+        });
+    }
+    if fdm.exchange_bc != ExchangeBoundaryCondition::Neumann {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_spectral_exchange_bc_unsupported\"): coupled FDM {context} \
+                 requires Neumann exchange boundary conditions (got {:?})",
+                fdm.exchange_bc
+            ),
+        });
+    }
+    if fdm
+        .current_density
+        .is_some_and(|j| j.iter().any(|v| v.abs() > 0.0))
+        || fdm.sot_current_density.is_some_and(|j| j.abs() > 0.0)
+        || fdm.sot_drive.is_some()
+        || fdm.stt_spin_polarization.is_some()
+        || fdm.slonczewski_formula_version.is_some()
+        || fdm.has_oersted_cylinder
+        || fdm.oersted_current.is_some_and(|v| v.abs() > 0.0)
+        || fdm.oersted_field_xyz.is_some()
+        || !fdm.spin_transport_plans.is_empty()
+        || !fdm.fdm_gpu_charge_transports.is_empty()
+    {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_spectral_spintronics_oersted_unsupported\"): coupled FDM \
+                 {context} does not yet support STT/Slonczewski/SOT/spin-transport/Oersted terms"
+            ),
+        });
+    }
+    if !fdm.field_drives.is_empty()
+        || !fdm.antenna_zeeman_masks.is_empty()
+        || !fdm.regional_field_drive_bases.is_empty()
+        || !fdm.mask_field_term_bases.is_empty()
+        || !fdm.solved_antenna_drive_bases.is_empty()
+    {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_spectral_time_domain_field_drives_unsupported\"): coupled FDM \
+                 {context} does not support time-domain magnetic field_drives or antenna Zeeman masks"
+            ),
+        });
+    }
+    /* Guard against multi-FM distinct delta_kc1_ms / anisotropy_reference mismatch:
+     * planner incorporates a single delta_kc1_ms offset into fdm.material.cubic_anisotropy_kc1. */
+    let mut fm_ref: Option<(f64, fullmag_ir::AnisotropyReferenceIR)> = None;
+    for m in &elasto.materials_voigt_lab {
+        if !m.is_ferromagnet {
+            continue;
+        }
+        if let Some((ref_dkc1, ref_aniso)) = fm_ref {
+            if (m.delta_kc1_ms_j_m3 - ref_dkc1).abs() > 1.0e-6 || m.anisotropy_reference != ref_aniso
+            {
+                return Err(RunError {
+                    message: format!(
+                        "UnsupportedCapability(\"fdm_spectral_multi_fm_distinct_delta_kc1_unsupported\"): \
+                         coupled FDM {context} found multiple ferromagnet materials with distinct \
+                         delta_kc1_ms_j_m3 ({ref_dkc1:.3e} vs {:.3e}) or anisotropy_reference \
+                         ({ref_aniso:?} vs {:?})",
+                        m.delta_kc1_ms_j_m3, m.anisotropy_reference
+                    ),
+                });
+            }
+        } else {
+            fm_ref = Some((m.delta_kc1_ms_j_m3, m.anisotropy_reference));
+        }
     }
     Ok(())
 }
@@ -424,15 +590,53 @@ pub(crate) fn execute_fdm_coupled_eigen(
         });
     }
 
-    /* Check lateral uniformity for 1D-in-z Floquet-Bloch multilayer operator */
+    /* Check periodic lateral BCs & strict lateral uniformity for 1D-in-z Floquet-Bloch multilayer operator */
     let [nx_f, ny_f, nz_f] = plan.fdm_base.grid.cells;
     let [ox, oy, oz] = elasto.mag_subgrid_offset;
+    let pbc_x = plan
+        .fdm_base
+        .periodicity
+        .as_ref()
+        .is_some_and(|p| p.is_periodic(0));
+    let pbc_y = plan
+        .fdm_base
+        .periodicity
+        .as_ref()
+        .is_some_and(|p| p.is_periodic(1));
     let periodic_z = plan
         .fdm_base
         .periodicity
         .as_ref()
         .is_some_and(|p| p.is_periodic(2));
 
+    if !pbc_x || !pbc_y {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_eigen_requires_periodic_xy\"): coupled FDM 1D-in-z \
+                      Floquet-Bloch eigenmodes requires periodic lateral (x, y) boundary conditions \
+                      (finite non-periodic lateral boxes are rejected fail-closed)"
+                .to_string(),
+        });
+    }
+    if ox != 0 || oy != 0 || nx_f != nx_m || ny_f != ny_m {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_eigen_lateral_subgrid_mismatch\"): coupled FDM 1D-in-z \
+                 Floquet-Bloch eigenmodes requires identical lateral magnetic and mechanical extents \
+                 with zero lateral offset (got mag=({nx_f},{ny_f}) at offset ({ox},{oy}) vs mech=({nx_m},{ny_m}))"
+            ),
+        });
+    }
+    if nz_m == 1 && u0.iter().any(|v| v.abs() > 1.0e-18) {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_eigen_nz1_nonzero_u0_unsupported\"): coupled FDM \
+                      1D-in-z Floquet eigenmodes cannot reconstruct vertical static strain du0/dz on a \
+                      1-cell-thick (nz=1) stack with nonzero u0; use nz >= 2 cells along z"
+                .to_string(),
+        });
+    }
+
+    let u0_max_abs = u0.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    let u0_tol = 1.0e-12 * u0_max_abs + 1.0e-24;
     for iz in 0..nz_m {
         let ref_c = (iz * ny_m) as usize * (nx_m as usize);
         let ref_mid = elasto.material_id_mask[ref_c];
@@ -444,6 +648,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
                 ),
             });
         }
+        let ref_u0 = [u0[3 * ref_c], u0[3 * ref_c + 1], u0[3 * ref_c + 2]];
         for iy in 0..ny_m {
             for ix in 0..nx_m {
                 let c = ((iz * ny_m + iy) * nx_m + ix) as usize;
@@ -455,11 +660,149 @@ pub(crate) fn execute_fdm_coupled_eigen(
                         ),
                     });
                 }
+                for comp in 0..3 {
+                    if (u0[3 * c + comp] - ref_u0[comp]).abs() > u0_tol {
+                        return Err(RunError {
+                            message: format!(
+                                "Coupled FDM 1D-z Floquet eigenmodes requires laterally uniform equilibrium \
+                                 displacement u0(z) along x,y (non-uniform u0 detected inside layer iz={iz})"
+                            ),
+                        });
+                    }
+                }
             }
         }
     }
 
-    /* Resolve mechanical z-boundary conditions & reject lateral non-periodic BCs */
+    /* Check lateral uniformity across ALL magnetic fields on fdm_base.grid */
+    for iz_f in 0..nz_f {
+        let ref_cf = (iz_f * ny_f) as usize * (nx_f as usize);
+        let ref_active = plan
+            .fdm_base
+            .active_mask
+            .as_ref()
+            .map(|mask| mask.get(ref_cf).copied().unwrap_or(false))
+            .unwrap_or(true);
+        let ref_m0 = plan
+            .fdm_base
+            .initial_magnetization
+            .get(ref_cf)
+            .copied()
+            .unwrap_or([0.0, 0.0, 1.0]);
+        let ref_ms = plan
+            .fdm_base
+            .material
+            .ms_field
+            .as_ref()
+            .and_then(|f| f.get(ref_cf).copied());
+        let ref_aex = plan
+            .fdm_base
+            .material
+            .a_field
+            .as_ref()
+            .and_then(|f| f.get(ref_cf).copied());
+        let ref_alpha = plan
+            .fdm_base
+            .material
+            .alpha_field
+            .as_ref()
+            .and_then(|f| f.get(ref_cf).copied());
+        let ref_hext = plan
+            .fdm_base
+            .static_external_field_xyz
+            .as_ref()
+            .and_then(|f| f.get(ref_cf).copied());
+
+        for iy_f in 0..ny_f {
+            for ix_f in 0..nx_f {
+                let cf = ((iz_f * ny_f + iy_f) * nx_f + ix_f) as usize;
+                let act = plan
+                    .fdm_base
+                    .active_mask
+                    .as_ref()
+                    .map(|mask| mask.get(cf).copied().unwrap_or(false))
+                    .unwrap_or(true);
+                if act != ref_active {
+                    return Err(RunError {
+                        message: format!(
+                            "Coupled FDM 1D-z Floquet eigenmodes requires laterally uniform active_mask \
+                             along x,y (pattern detected inside magnetic layer iz={iz_f})"
+                        ),
+                    });
+                }
+                if !act {
+                    continue;
+                }
+                let m0 = plan
+                    .fdm_base
+                    .initial_magnetization
+                    .get(cf)
+                    .copied()
+                    .unwrap_or([0.0, 0.0, 1.0]);
+                for comp in 0..3 {
+                    if (m0[comp] - ref_m0[comp]).abs() > 1.0e-12 {
+                        return Err(RunError {
+                            message: format!(
+                                "Coupled FDM 1D-z Floquet eigenmodes requires laterally uniform equilibrium \
+                                 magnetization m0(z) along x,y (patterned m0 detected inside magnetic layer iz={iz_f})"
+                            ),
+                        });
+                    }
+                }
+                if let (Some(rm), Some(f)) = (ref_ms, plan.fdm_base.material.ms_field.as_ref()) {
+                    let v = f.get(cf).copied().unwrap_or(rm);
+                    if (v - rm).abs() > 1.0e-12 * rm.abs().max(1.0) {
+                        return Err(RunError {
+                            message: format!(
+                                "Coupled FDM 1D-z Floquet eigenmodes requires laterally uniform ms_field \
+                                 along x,y (variation detected inside magnetic layer iz={iz_f})"
+                            ),
+                        });
+                    }
+                }
+                if let (Some(ra), Some(f)) = (ref_aex, plan.fdm_base.material.a_field.as_ref()) {
+                    let v = f.get(cf).copied().unwrap_or(ra);
+                    if (v - ra).abs() > 1.0e-12 * ra.abs().max(1.0e-15) {
+                        return Err(RunError {
+                            message: format!(
+                                "Coupled FDM 1D-z Floquet eigenmodes requires laterally uniform a_field \
+                                 along x,y (variation detected inside magnetic layer iz={iz_f})"
+                            ),
+                        });
+                    }
+                }
+                if let (Some(ral), Some(f)) = (ref_alpha, plan.fdm_base.material.alpha_field.as_ref())
+                {
+                    let v = f.get(cf).copied().unwrap_or(ral);
+                    if (v - ral).abs() > 1.0e-12 * ral.abs().max(1.0) {
+                        return Err(RunError {
+                            message: format!(
+                                "Coupled FDM 1D-z Floquet eigenmodes requires laterally uniform alpha_field \
+                                 along x,y (variation detected inside magnetic layer iz={iz_f})"
+                            ),
+                        });
+                    }
+                }
+                if let (Some(rh), Some(f)) =
+                    (ref_hext, plan.fdm_base.static_external_field_xyz.as_ref())
+                {
+                    let v = f.get(cf).copied().unwrap_or(rh);
+                    for comp in 0..3 {
+                        if (v[comp] - rh[comp]).abs() > 1.0e-12 * rh[comp].abs().max(1.0) {
+                            return Err(RunError {
+                                message: format!(
+                                    "Coupled FDM 1D-z Floquet eigenmodes requires laterally uniform \
+                                     static_external_field_xyz along x,y (variation inside layer iz={iz_f})"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Resolve mechanical z-boundary conditions & reject ANY lateral non-periodic BCs */
     let mut bc_z_minus: u32 = 0; // free
     let mut bc_z_plus: u32 = 0;  // free
     for bc_plan in &elasto.boundary_conditions {
@@ -492,11 +835,11 @@ pub(crate) fn execute_fdm_coupled_eigen(
                     MechanicalBoundaryConditionIR::LysmerKuhlemeyer { .. } => 7u32,
                     _ => unreachable!(),
                 };
-                if code != 0 && (flags[0] || flags[1] || flags[2] || flags[3]) {
+                if flags[0] || flags[1] || flags[2] || flags[3] {
                     return Err(RunError {
                         message: format!(
                             "Coupled FDM 1D-z Floquet eigenmodes requires periodic/Floquet lateral (x, y) \
-                             boundaries; non-free lateral BC on '{surface}' is unsupported"
+                             boundaries; non-periodic lateral mechanical BC on '{surface}' is unsupported"
                         ),
                     });
                 }
@@ -640,10 +983,13 @@ pub(crate) fn execute_fdm_coupled_eigen(
                 None => (0u32, 0.0, 0.0, 0.0, 0.0, 0.0),
                 Some(MagnetostrictionLawIR::Cubic { b1, b2, .. }) => (1u32, *b1, *b2, 0.0, 0.0, 0.0),
                 Some(MagnetostrictionLawIR::Isotropic { lambda_s, .. }) => {
-                    let c11 = c_lab[0];
-                    let c12 = c_lab[1];
-                    let c44 = c_lab[3 * 6 + 3];
-                    let b_iso = -1.5 * (*lambda_s) * (c11 - c12).max(2.0 * c44);
+                    /* Canonical FullMag Voigt average shear modulus (staggered_grid.rs:474-483):
+                     *   mu_voigt = (C11 + C22 + C33 - C12 - C13 - C23)/15 + (C44 + C55 + C66)/5
+                     *   b_iso    = -3 * lambda_s * mu_voigt */
+                    let mu_voigt = (c_lab[0] + c_lab[7] + c_lab[14] - c_lab[1] - c_lab[2] - c_lab[8])
+                        / 15.0
+                        + (c_lab[21] + c_lab[28] + c_lab[35]) / 5.0;
+                    let b_iso = -3.0 * (*lambda_s) * mu_voigt;
                     (2u32, b_iso, b_iso, 0.0, 0.0, b_iso)
                 }
                 Some(MagnetostrictionLawIR::Hexagonal {
@@ -674,6 +1020,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
             let mut ms_val = 0.0;
             let mut aex_val = 0.0;
             let mut alpha_val = 0.0;
+            let mut h_ext_layer = h_ext;
 
             if in_mag_z && mat.is_ferromagnet {
                 let iz_f = iz - oz;
@@ -717,6 +1064,13 @@ pub(crate) fn execute_fdm_coupled_eigen(
                         } else {
                             0.0
                         };
+                        if let Some(sf) = plan.fdm_base.static_external_field_xyz.as_ref() {
+                            if let Some(dh) = sf.get(c_mag) {
+                                h_ext_layer[0] += dh[0];
+                                h_ext_layer[1] += dh[1];
+                                h_ext_layer[2] += dh[2];
+                            }
+                        }
                     }
                 }
             }
@@ -762,7 +1116,7 @@ pub(crate) fn execute_fdm_coupled_eigen(
                 aex_j_m: aex_val,
                 aex_z_plus: 0.0,
                 alpha_llg: alpha_val,
-                h_ext,
+                h_ext: h_ext_layer,
                 ku1_j_m3: ku1,
                 ku2_j_m3: ku2,
                 anis_u,
@@ -1123,6 +1477,32 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             ),
         });
     }
+    if k_vecs[0]
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > 1.0e-12)
+    {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_harmonic_balance_nonzero_k_unsupported\"): \
+                 coupled FDM 3D harmonic balance currently requires k = [0, 0, 0] \
+                 (got k = {:?}; use 1D-in-z Floquet eigenmodes for nonzero Bloch wavevectors)",
+                k_vecs[0]
+            ),
+        });
+    }
+    let include_demag = plan.operator.include_demag && plan.fdm_base.enable_demag;
+    let has_any_pbc = plan
+        .fdm_base
+        .periodicity
+        .as_ref()
+        .is_some_and(|p| p.is_periodic(0) || p.is_periodic(1) || p.is_periodic(2));
+    if include_demag && has_any_pbc {
+        return Err(RunError {
+            message: "UnsupportedCapability(\"fdm_harmonic_balance_periodic_demag_unsupported\"): \
+                      coupled FDM 3D Newell demagnetization does not support periodic boundary conditions"
+                .to_string(),
+        });
+    }
 
     /* Validate acoustic drives: only HarmonicSurfaceTraction is allowed in harmonic balance */
     let active_drives = if !plan.acoustic_drives.is_empty() {
@@ -1151,7 +1531,15 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
 
     #[cfg(not(any(feature = "cuda", feature = "fdm-native-cpu")))]
     {
-        let _ = (u0, k_vecs, mag_damp_include, mech_damp_include, use_gpu, output_dir);
+        let _ = (
+            u0,
+            k_vecs,
+            include_demag,
+            mag_damp_include,
+            mech_damp_include,
+            use_gpu,
+            output_dir,
+        );
         return Err(RunError {
             message: "Coupled FDM frequency_response requires native libfullmag_fdm build"
                 .to_string(),
@@ -1215,6 +1603,15 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             c3_mech[3 * c..3 * c + 3].copy_from_slice(&cub_c3);
         }
 
+        let h_ext = plan.fdm_base.external_field.unwrap_or([0.0, 0.0, 0.0]);
+        let mut h_ext_mech: Option<Vec<f64>> = plan.fdm_base.static_external_field_xyz.as_ref().map(|_| {
+            let mut v = vec![0.0_f64; 3 * mech_cells];
+            for c in 0..mech_cells {
+                v[3 * c..3 * c + 3].copy_from_slice(&h_ext);
+            }
+            v
+        });
+
         for iz_f in 0..nz_f {
             for iy_f in 0..ny_f {
                 for ix_f in 0..nx_f {
@@ -1270,6 +1667,16 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                     } else {
                         0.0
                     };
+                    if let (Some(dst), Some(sf)) = (
+                        h_ext_mech.as_mut(),
+                        plan.fdm_base.static_external_field_xyz.as_ref(),
+                    ) {
+                        if let Some(dh) = sf.get(c_f) {
+                            dst[3 * c_m] += dh[0];
+                            dst[3 * c_m + 1] += dh[1];
+                            dst[3 * c_m + 2] += dh[2];
+                        }
+                    }
                     ku1_mech[c_m] = plan.fdm_base.material.uniaxial_anisotropy_ku1.unwrap_or(0.0);
                     ku2_mech[c_m] = plan.fdm_base.material.uniaxial_anisotropy_ku2.unwrap_or(0.0);
                     kc1_mech[c_m] = plan.fdm_base.material.cubic_anisotropy_kc1.unwrap_or(0.0);
@@ -1291,7 +1698,6 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
             plan.excitation.field_au_per_m[1] * phase_s,
             plan.excitation.field_au_per_m[2] * phase_s,
         ];
-        let h_ext = plan.fdm_base.external_field.unwrap_or([0.0, 0.0, 0.0]);
         let freqs = &plan.frequencies_hz.values_hz;
         let nf = freqs.len();
 
@@ -1317,12 +1723,7 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                         mech_desc,
                         mech_ext,
                         use_gpu: if use_gpu { 1u32 } else { 0u32 },
-                        include_demag: if plan.operator.include_demag && plan.fdm_base.enable_demag
-                        {
-                            1u32
-                        } else {
-                            0u32
-                        },
+                        include_demag: if include_demag { 1u32 } else { 0u32 },
                         include_exchange: if plan.fdm_base.enable_exchange {
                             1u32
                         } else {
@@ -1343,7 +1744,9 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                         ms_cell: ms_mech.as_ptr(),
                         aex_cell: aex_mech.as_ptr(),
                         alpha_cell: alpha_mech.as_ptr(),
-                        h_ext_cell_aos: std::ptr::null(),
+                        h_ext_cell_aos: h_ext_mech
+                            .as_ref()
+                            .map_or(std::ptr::null(), |v| v.as_ptr()),
                         h_rf_cell_re_im: std::ptr::null(),
                         ku1_cell: ku1_mech.as_ptr(),
                         ku2_cell: ku2_mech.as_ptr(),
@@ -1406,6 +1809,19 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 },
             )?;
 
+        /* Strict fail-closed residual certification gate (04 §3.4.5: finite & <= 1e-8) */
+        for (fi, &r) in out_max_res.iter().enumerate() {
+            if !r.is_finite() || r > 1.0e-8 {
+                return Err(RunError {
+                    message: format!(
+                        "Coupled FDM 3D harmonic balance unscaled per-block residual {r:.3e} \
+                         (eps_q={:.3e}, eps_u={:.3e}) at freq_idx={fi} exceeded certification gate 1.0e-8",
+                        out_eq[fi], out_eu[fi]
+                    ),
+                });
+            }
+        }
+
         let engine_id = if use_gpu {
             "fdm_cuda"
         } else {
@@ -1431,19 +1847,43 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
         }
 
         let two_pi = 2.0 * std::f64::consts::PI;
+        let mag_cells = (nx_f as usize) * (ny_f as usize) * (nz_f as usize);
+        let cell_vol_m3 =
+            elasto_eff.mech_cell_m[0] * elasto_eff.mech_cell_m[1] * elasto_eff.mech_cell_m[2];
+        let active_cell_count = (0..mech_cells)
+            .filter(|&c| elasto_eff.material_id_mask[c] > 0 || ms_mech[c] > 0.0)
+            .count();
+        let active_volume_m3 = (active_cell_count.max(1) as f64) * cell_vol_m3;
         let mut sweep_points = Vec::with_capacity(nf);
         let mut point_paths = Vec::with_capacity(nf);
 
         for (fi, &freq_hz) in freqs.iter().enumerate() {
             let omega = two_pi * freq_hz;
             let base_m = fi * 6 * mech_cells;
-            let mut m_complex: Vec<[f64; 2]> = Vec::with_capacity(3 * mech_cells);
+            /* Extract m_complex strictly on plan.fdm_base.grid (3 * mag_cells) via subgrid offset (ox, oy, oz) */
+            let mut m_complex: Vec<[f64; 2]> = Vec::with_capacity(3 * mag_cells);
             let mut max_m_amp = 0.0_f64;
-            for k in 0..(3 * mech_cells) {
-                let re = out_m_re_im[base_m + 2 * k];
-                let im = out_m_re_im[base_m + 2 * k + 1];
-                m_complex.push([re, im]);
-                max_m_amp = max_m_amp.max((re * re + im * im).sqrt());
+            for iz_f in 0..nz_f {
+                for iy_f in 0..ny_f {
+                    for ix_f in 0..nx_f {
+                        let ix_m = ox + ix_f;
+                        let iy_m = oy + iy_f;
+                        let iz_m = oz + iz_f;
+                        if ix_m < nx_m && iy_m < ny_m && iz_m < nz_m {
+                            let c_m = ((iz_m * ny_m + iy_m) * nx_m + ix_m) as usize;
+                            for comp in 0..3usize {
+                                let re = out_m_re_im[base_m + 6 * c_m + 2 * comp];
+                                let im = out_m_re_im[base_m + 6 * c_m + 2 * comp + 1];
+                                m_complex.push([re, im]);
+                                max_m_amp = max_m_amp.max((re * re + im * im).sqrt());
+                            }
+                        } else {
+                            for _ in 0..3 {
+                                m_complex.push([0.0, 0.0]);
+                            }
+                        }
+                    }
+                }
             }
 
             let mean_u_re = [
@@ -1456,6 +1896,8 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 out_mean_u[6 * fi + 3],
                 out_mean_u[6 * fi + 5],
             ];
+            let p_abs_w = out_p_abs[fi];
+            let p_abs_density = p_abs_w / active_volume_m3;
 
             let rel_point_path = format!("response/frequency_points/frequency_{fi:04}.json");
             point_paths.push(rel_point_path.clone());
@@ -1468,8 +1910,9 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 "frequency_point_artifact_path": rel_point_path,
                 "m_complex": m_complex,
                 "response_amplitude": max_m_amp,
-                "absorbed_power_w": out_p_abs[fi],
-                "absorbed_power_density": out_p_abs[fi],
+                "absorbed_power_w": p_abs_w,
+                "absorbed_power_density": p_abs_density,
+                "active_volume_m3": active_volume_m3,
                 "displacement_amplitude_m": out_disp_amp[fi],
                 "mean_delta_u_real_m": mean_u_re,
                 "mean_delta_u_imag_m": mean_u_im,
@@ -1509,10 +1952,12 @@ pub(crate) fn execute_fdm_coupled_frequency_response(
                 "frequency": "Hz",
                 "angular_frequency": "rad/s",
                 "displacement": "m",
-                "absorbed_power": "W"
+                "absorbed_power": "W",
+                "absorbed_power_density": "W/m^3"
             },
             "coupled_mechanics": true,
             "congruently_scaled": true,
+            "active_volume_m3": active_volume_m3,
             "point_count": sweep_points.len(),
             "points": sweep_points,
         });
