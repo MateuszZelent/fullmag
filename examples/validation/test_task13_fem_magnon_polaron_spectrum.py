@@ -1350,13 +1350,16 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         f"C3 FAILURE: PicosecondLaserStrain not rejected fail-closed:\n{comb_las}"
     )
 
-    # NB#2 E2E: Independent magnetic vs mechanical damping policies!
-    # Build a coupled body with BOTH large alpha=0.05 AND large eta_m=5e8 s^-1:
+    # NB#2 E2E: Independent magnetic vs mechanical damping policies (uniform AND spatial alpha_field)!
+    # Build a coupled body with BOTH large alpha=0.05 (or spatial linear alpha_field) AND eta_m=5e8 s^-1:
     #   - (Include, Ignore) -> magnon mode strongly damped, phonon modes near-lossless!
-    #   - (Ignore, Include) -> magnon mode near-lossless, phonon modes strongly damped!
-    def _build_mixed_damp_eigen_ir(mag_pol: str, mech_pol: str) -> dict[str, Any]:
+    #   - (Ignore, Include) -> magnon mode near-lossless (even with non-zero spatial alpha_field!), phonon modes strongly damped!
+    def _build_mixed_damp_eigen_ir(
+        mag_pol: str, mech_pol: str, *, spatial_alpha: bool = False
+    ) -> dict[str, Any]:
         fm.reset()
-        s = fm.study(f"t13_nb2_damp_{mag_pol}_{mech_pol}")
+        tag = "spatial" if spatial_alpha else "uniform"
+        s = fm.study(f"t13_nb2_damp_{tag}_{mag_pol}_{mech_pol}")
         s.engine("fem")
         s.device("cpu", precision="double")
         s.mode("strict")
@@ -1392,6 +1395,8 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
             include_mechanics=True,
         )
         ir = s.to_ir(stage_index=0, include_geometry_assets=False)
+        if spatial_alpha:
+            ir["materials"][0]["alpha_field"] = [0.05 + 0.03 * (i % 2) for i in range(27)]
         ir["geometry_assets"] = _make_tet4_box_asset(
             ir["geometry"]["entries"][0]["name"], (20.0e-9, 20.0e-9, 20.0e-9), (2, 2, 2)
         )
@@ -1402,23 +1407,38 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
 
     _, _, out_mag_only, _ = run_problem_direct(_build_mixed_damp_eigen_ir("include", "ignore"), until_s=1.0e-12)
     _, _, out_mech_only, _ = run_problem_direct(_build_mixed_damp_eigen_ir("ignore", "include"), until_s=1.0e-12)
+    _, _, out_spatial_mech_only, _ = run_problem_direct(
+        _build_mixed_damp_eigen_ir("ignore", "include", spatial_alpha=True), until_s=1.0e-12
+    )
     spec_mag_only = json.loads(sorted(out_mag_only.rglob("eigen/spectrum.v2.json"))[-1].read_text())
     spec_mech_only = json.loads(sorted(out_mech_only.rglob("eigen/spectrum.v2.json"))[-1].read_text())
+    spec_spatial_mech_only = json.loads(
+        sorted(out_spatial_mech_only.rglob("eigen/spectrum.v2.json"))[-1].read_text()
+    )
     modes_mag_only = spec_mag_only["modes"]
     modes_mech_only = spec_mech_only["modes"]
-    assert len(modes_mag_only) >= 3 and len(modes_mech_only) >= 3
+    modes_spatial_mech_only = spec_spatial_mech_only["modes"]
+    assert len(modes_mag_only) >= 3 and len(modes_mech_only) >= 3 and len(modes_spatial_mech_only) >= 3
     mag_mode_A = min(modes_mag_only, key=lambda m: float(m["chi_ph"]))
     ph_mode_A = max(modes_mag_only, key=lambda m: float(m["chi_ph"]))
     mag_mode_B = min(modes_mech_only, key=lambda m: float(m["chi_ph"]))
     ph_mode_B = max(modes_mech_only, key=lambda m: float(m["chi_ph"]))
+    mag_mode_C = min(modes_spatial_mech_only, key=lambda m: float(m["chi_ph"]))
+    ph_mode_C = max(modes_spatial_mech_only, key=lambda m: float(m["chi_ph"]))
     assert float(mag_mode_A["chi_ph"]) < 0.05 and float(ph_mode_A["chi_ph"]) > 0.95, (mag_mode_A, ph_mode_A)
     assert float(mag_mode_B["chi_ph"]) < 0.05 and float(ph_mode_B["chi_ph"]) > 0.95, (mag_mode_B, ph_mode_B)
+    assert float(mag_mode_C["chi_ph"]) < 0.05 and float(ph_mode_C["chi_ph"]) > 0.95, (mag_mode_C, ph_mode_C)
     # Case A (mag=include, mech=ignore): magnon linewidth >> phonon linewidth!
     assert abs(float(mag_mode_A["omega_im_rad_s"])) > 5.0e8, mag_mode_A
     assert abs(float(ph_mode_A["omega_im_rad_s"])) < 1.0e7, ph_mode_A
-    # Case B (mag=ignore, mech=include): phonon linewidth >> magnon linewidth!
+    # Case B (mag=ignore, mech=include, uniform alpha): phonon linewidth >> magnon linewidth!
     assert abs(float(ph_mode_B["omega_im_rad_s"])) > 1.0e8, ph_mode_B
     assert abs(float(mag_mode_B["omega_im_rad_s"])) < 1.0e7, mag_mode_B
+    # Case C (mag=ignore, mech=include, spatial alpha_field): spatial alpha_field MUST be strictly cleared!
+    assert abs(float(ph_mode_C["omega_im_rad_s"])) > 1.0e8, ph_mode_C
+    assert abs(float(mag_mode_C["omega_im_rad_s"])) < 1.0e7, (
+        f"NB#2 FAILURE: spatial alpha_field leaked into ignored magnetic sector: {mag_mode_C}"
+    )
 
     # NB#4 fail-closed checks:
     #   (a) MechanicalBoundaryConditionIR::Periodic disagrees with spin_wave_bc=free / missing pairs
@@ -1444,7 +1464,8 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
         f"C2 weak-block corrupt eps_u={fr1['c2_corrupted_weak_block_eps_u']:.3f}, "
         f"C3 helical Goldstone ratio={fr1['c3_helical_goldstone_cancellation_ratio']:.4f}, "
         f"NB#2 mixed damp (mag={abs(float(mag_mode_A['omega_im_rad_s'])):.2e}/{abs(float(ph_mode_A['omega_im_rad_s'])):.2e}, "
-        f"mech={abs(float(mag_mode_B['omega_im_rad_s'])):.2e}/{abs(float(ph_mode_B['omega_im_rad_s'])):.2e}), "
+        f"mech={abs(float(mag_mode_B['omega_im_rad_s'])):.2e}/{abs(float(ph_mode_B['omega_im_rad_s'])):.2e}, "
+        f"spatial_ign={abs(float(mag_mode_C['omega_im_rad_s'])):.2e}/{abs(float(ph_mode_C['omega_im_rad_s'])):.2e}), "
         f"NB#3 sphere facets={fr1['nb3_sphere_outer_facets']} & 3D-pbc gauge pin OK, "
         f"NB#4 mech-periodic & empty-airbox fail closed, I6 multi-k branch_id OK"
     )

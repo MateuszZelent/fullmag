@@ -384,8 +384,10 @@ fn apply_independent_sector_damping_policies(
     );
     if !include_mag_damping {
         fem_plan.material.damping = 0.0;
+        fem_plan.material.alpha_field = None;
         for rm in &mut fem_plan.region_materials {
             rm.material.damping = 0.0;
+            rm.material.alpha_field = None;
         }
     }
     let mut mech_effective = mech.clone();

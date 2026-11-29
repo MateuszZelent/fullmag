@@ -1471,7 +1471,8 @@ bool assemble_coupled_magnon_polaron_3d(
                              opts.periodic_bdr_attrs.end(),
                              attr) != opts.periodic_bdr_attrs.end();
         };
-        if (opts.airbox_dirichlet_outer || opts.airbox_robin_beta > 0.0) {
+        if ((opts.airbox_dirichlet_outer || opts.airbox_robin_beta > 0.0) &&
+            opts.periodic_axis_mask != 0x7u) {
             if (opts.airbox_outer_bdr_attr > 0) {
                 // Canonical boundary-attribute match (works for BOTH box AND spherical airboxes!)
                 for (int be = 0; be < parent_mesh.GetNBE(); ++be) {
