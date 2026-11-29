@@ -7171,6 +7171,701 @@ fn analysis_eigen_mode_vector_response(
     Ok(Some(resp))
 }
 
+// ============================================================================
+// Sessionless Run/Folder-Scoped FMVP v5 & FMMT v2 Helpers
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub(crate) struct RunScopedFemMesh {
+    pub payload: FemMeshPayload,
+    pub mesh_revision: u64,
+    pub topology_fingerprint: String,
+}
+
+fn try_parse_fem_mesh_json(path: &std::path::Path) -> Result<Option<FemMeshPayload>, ApiError> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path).map_err(|error| {
+        ApiError::internal(format!("failed to read run mesh '{}': {error}", path.display()))
+    })?;
+    if let Ok(mesh) = serde_json::from_slice::<FemMeshPayload>(&bytes) {
+        return Ok(Some(mesh));
+    }
+    if let Ok(mesh_ir) = serde_json::from_slice::<fullmag_ir::MeshIR>(&bytes) {
+        let payload = FemMeshPayload::from_geometry_only_domain_mesh(&mesh_ir, &[], &[], None);
+        return Ok(Some(payload));
+    }
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        if let Some(mesh) = crate::quantities::extract_fem_mesh_from_metadata(
+            &crate::shared_json::SharedJson::from(value),
+        ) {
+            return Ok(Some(mesh));
+        }
+    }
+    Ok(None)
+}
+
+/// Load a FEM mesh directly from a run/folder directory without touching any active live session.
+pub(crate) fn load_run_scoped_fem_mesh(
+    artifact_dir: &std::path::Path,
+) -> Result<Option<RunScopedFemMesh>, ApiError> {
+    let mut search_dirs = vec![artifact_dir.to_path_buf()];
+    if artifact_dir
+        .file_name()
+        .and_then(|v| v.to_str())
+        .is_some_and(|name| name == "artifacts")
+    {
+        if let Some(parent) = artifact_dir.parent() {
+            search_dirs.push(parent.to_path_buf());
+        }
+    }
+
+    const MESH_CANDIDATES: [&str; 8] = [
+        "fem_mesh.json",
+        "mesh.json",
+        "mesh/fem_mesh.json",
+        "mesh/shared_domain.json",
+        "eigen/source_mesh.json",
+        "response/source_mesh.json",
+        "execution_plan.json",
+        "metadata.json",
+    ];
+
+    for dir in &search_dirs {
+        for rel in MESH_CANDIDATES {
+            let candidate = dir.join(rel);
+            if let Some(payload) = try_parse_fem_mesh_json(&candidate)? {
+                let topology_fingerprint = fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+                return Ok(Some(RunScopedFemMesh {
+                    payload,
+                    mesh_revision: 1,
+                    topology_fingerprint,
+                }));
+            }
+        }
+        // Fallback to saved playback sidecar geometry (playback.json + geometry artifact).
+        if dir.join("playback.json").is_file() {
+            if let Ok(inspection) = fullmag_workspace_inspect::read_playback_with_geometry(dir) {
+                if let Some(geometry) = inspection.fem_geometry {
+                    let topology_fingerprint = geometry.mesh.topology_fingerprint_v6();
+                    let payload =
+                        crate::router_v2::handlers::persistence::solutions::saved_geometry::fem_mesh_payload(
+                            geometry,
+                            topology_fingerprint.clone(),
+                        )?;
+                    let resolved_fp = fullmag_runner::fem_mesh_topology_fingerprint(&payload);
+                    return Ok(Some(RunScopedFemMesh {
+                        payload,
+                        mesh_revision: 1,
+                        topology_fingerprint: resolved_fp,
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn validate_eigen_mode_source_mesh_identity_against_run_mesh(
+    run_mesh: &RunScopedFemMesh,
+    relative_path: &str,
+    source: &EigenModeSourceMeshIdentity,
+) -> Result<(), ApiError> {
+    if source.indexing != "full_domain_node_order" {
+        return Err(ApiError::conflict(format!(
+            "mode_field_indexing_mismatch: eigen mode metadata '{}' uses unsupported source indexing '{}'",
+            relative_path, source.indexing
+        )));
+    }
+    if source.topology_fingerprint.is_empty()
+        || source.topology_fingerprint != run_mesh.topology_fingerprint
+    {
+        return Err(ApiError::conflict(format!(
+            "mode_field_mesh_topology_mismatch: eigen mode metadata '{}' topology fingerprint '{}' does not match run mesh '{}'",
+            relative_path, source.topology_fingerprint, run_mesh.topology_fingerprint
+        )));
+    }
+    if let (Some(source_gen), Some(mesh_gen)) = (
+        source.mesh_generation_id.as_deref(),
+        run_mesh.payload.generation_id.as_deref(),
+    ) {
+        if source_gen != mesh_gen {
+            return Err(ApiError::conflict(format!(
+                "mode_field_mesh_generation_mismatch: eigen mode metadata '{}' mesh generation '{}' does not match run mesh generation '{}'",
+                relative_path, source_gen, mesh_gen
+            )));
+        }
+    }
+    if usize::try_from(source.node_count).ok() != Some(run_mesh.payload.nodes.len()) {
+        return Err(ApiError::conflict(format!(
+            "mode_field_mesh_topology_mismatch: eigen mode metadata '{}' source node count {} does not match run mesh node count {}",
+            relative_path,
+            source.node_count,
+            run_mesh.payload.nodes.len()
+        )));
+    }
+    Ok(())
+}
+
+fn serialize_analysis_field_vector_binary_for_run_mesh(
+    domain_generation_id: &str,
+    run_mesh: Option<&RunScopedFemMesh>,
+    field_id: &str,
+    out_n_comp: usize,
+    out_grid: [u32; 3],
+    projected: &[f64],
+    explicit_node_indices: Option<&[u32]>,
+) -> Result<AnalysisFieldVectorBinary, ApiError> {
+    if out_n_comp == 0 {
+        return Err(ApiError::internal(
+            "analysis field vector cannot serialize zero components",
+        ));
+    }
+    let point_count = projected.len() / out_n_comp;
+    let Some(run_mesh) = run_mesh else {
+        let metadata = FieldVectorBinaryMetadata {
+            domain_generation_id,
+            mesh_topology_revision: 0,
+            mesh_topology_hash: [0; 32],
+            scope_kind: "full",
+            scope_id: "",
+            indexing: FieldVectorIndexing::LegacyCountOnly,
+            node_indices: &[],
+        };
+        let bytes = serialize_field_vector_binary_v5(
+            field_id, out_n_comp, out_grid, projected, &metadata, None,
+        )
+        .map_err(ApiError::internal)?;
+        return Ok(AnalysisFieldVectorBinary {
+            bytes,
+            topology_hash: None,
+            indexing: FieldVectorIndexing::LegacyCountOnly,
+            node_index_count: Some(0),
+        });
+    };
+
+    let full_node_count = run_mesh.payload.nodes.len();
+    let (node_indices, indexing, scope_kind) = if let Some(explicit) = explicit_node_indices {
+        if explicit.len() != point_count {
+            return Err(ApiError::conflict(format!(
+                "mode_field_object_coverage_incomplete: explicit scope has {} nodes but payload has {point_count} points",
+                explicit.len()
+            )));
+        }
+        (explicit.to_vec(), FieldVectorIndexing::ExplicitNodeIndices, "magnetic_only")
+    } else if point_count == full_node_count {
+        (Vec::new(), FieldVectorIndexing::FullDomain, "full")
+    } else {
+        let indices = magnetic_node_index_set(&run_mesh.payload);
+        if indices.len() != point_count {
+            return Err(ApiError::conflict(format!(
+                "analysis_field_node_mapping_unavailable: field has {point_count} points but run mesh has {full_node_count} nodes ({} magnetic)",
+                indices.len()
+            )));
+        }
+        let converted = indices
+            .into_iter()
+            .map(|idx| {
+                u32::try_from(idx).map_err(|_| {
+                    ApiError::internal(format!(
+                        "analysis field node index {idx} exceeds u32 payload capacity"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        (converted, FieldVectorIndexing::ExplicitNodeIndices, "magnetic_only")
+    };
+
+    let topology_hash = run_mesh.topology_fingerprint.clone();
+    let topology_hash_bytes = mesh_topology_hash_bytes(&topology_hash)?;
+    let metadata = FieldVectorBinaryMetadata {
+        domain_generation_id,
+        mesh_topology_revision: run_mesh.mesh_revision,
+        mesh_topology_hash: topology_hash_bytes,
+        scope_kind,
+        scope_id: "",
+        indexing,
+        node_indices: &node_indices,
+    };
+    let bytes = serialize_field_vector_binary_v5(
+        field_id, out_n_comp, out_grid, projected, &metadata, None,
+    )
+    .map_err(ApiError::internal)?;
+    Ok(AnalysisFieldVectorBinary {
+        bytes,
+        topology_hash: Some(topology_hash),
+        indexing,
+        node_index_count: (indexing == FieldVectorIndexing::ExplicitNodeIndices)
+            .then_some(node_indices.len()),
+    })
+}
+
+fn load_run_scoped_plain_field_values(
+    artifact_dir: &std::path::Path,
+    quantity_id: &str,
+    snapshot_id: Option<&str>,
+) -> Result<(Vec<f64>, [u32; 3]), ApiError> {
+    if let Some(snapshot_id) = snapshot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if snapshot_id.contains('/')
+            || snapshot_id.contains('\\')
+            || snapshot_id == "."
+            || snapshot_id == ".."
+        {
+            return Err(ApiError::bad_request(
+                "snapshot_id must be a single path segment",
+            ));
+        }
+        if let Some((values, grid)) =
+            persisted_hysteresis_zarr_magnetization_values(artifact_dir, snapshot_id)?
+        {
+            return Ok((values, grid));
+        }
+        let snap_path = artifact_dir
+            .join("hysteresis_snapshots")
+            .join(snapshot_id)
+            .join("m.json");
+        let content = std::fs::read_to_string(&snap_path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ApiError::not_found(format!(
+                    "hysteresis snapshot '{snapshot_id}' was not found in run directory"
+                ))
+            } else {
+                ApiError::internal(format!(
+                    "failed to read hysteresis snapshot '{snapshot_id}': {error}"
+                ))
+            }
+        })?;
+        let raw: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
+            ApiError::unprocessable(format!(
+                "failed to parse hysteresis snapshot '{snapshot_id}': {error}"
+            ))
+        })?;
+        let values = flatten_json_field_values(&raw);
+        let point_count = values.len() / 3;
+        let grid = json_field_grid(&raw).unwrap_or([point_count as u32, 1, 1]);
+        return Ok((values, grid));
+    }
+
+    let canonical = canonical_quantity_id(quantity_id);
+    let mut candidates = vec![
+        artifact_dir.join("fields").join(canonical.as_ref()).join("latest.json"),
+        artifact_dir.join("fields").join(format!("{canonical}.json")),
+        artifact_dir.join(format!("{canonical}.json")),
+    ];
+    let step_dir = artifact_dir.join("fields").join(canonical.as_ref());
+    if let Ok(entries) = std::fs::read_dir(&step_dir) {
+        let mut step_files: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()) == Some("json")
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("step_"))
+            })
+            .collect();
+        step_files.sort();
+        if let Some(latest) = step_files.pop() {
+            candidates.insert(1, latest);
+        }
+    }
+
+    for path in candidates {
+        if path.is_file() {
+            let content = std::fs::read_to_string(&path).map_err(|error| {
+                ApiError::internal(format!("failed to read field '{}': {error}", path.display()))
+            })?;
+            let raw: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
+                ApiError::unprocessable(format!(
+                    "failed to parse field '{}': {error}",
+                    path.display()
+                ))
+            })?;
+            let values = flatten_json_field_values(&raw);
+            if values.is_empty() {
+                continue;
+            }
+            let point_count = values.len() / 3;
+            let grid = json_field_grid(&raw).unwrap_or([point_count as u32, 1, 1]);
+            return Ok((values, grid));
+        }
+    }
+
+    Err(ApiError::not_found(format!(
+        "run-scoped field '{quantity_id}' was not found in '{}'",
+        artifact_dir.display()
+    )))
+}
+
+/// Sessionless run/folder-scoped FMVP v5 binary vector encoder.
+/// Validates mesh identity strictly against the *run's* FEM mesh (never the active live session).
+pub(crate) fn build_run_scoped_field_vector_response(
+    artifact_dir: &std::path::Path,
+    run_id: &str,
+    field_id: &str,
+    query: &crate::schemas::analysis_sessionless::RunScopedFieldQuery,
+    headers: &HeaderMap,
+) -> Result<axum::response::Response, ApiError> {
+    let run_mesh = load_run_scoped_fem_mesh(artifact_dir)?;
+    let generation = fullmag_runner::artifact_generation::capture(artifact_dir).map_err(|error| {
+        ApiError::internal(format!("invalid frequency-domain artifact generation: {error}"))
+    })?;
+    let domain_gen = run_mesh
+        .as_ref()
+        .and_then(|m| m.payload.generation_id.clone())
+        .unwrap_or_else(|| format!("run:{run_id}"));
+
+    if let Some((sample_index, mode_index)) = parse_analysis_eigen_mode_field_id(field_id) {
+        let metadata = eigen_mode_data_plane_metadata_from_mode_artifact(
+            artifact_dir,
+            sample_index,
+            mode_index,
+            generation.as_ref(),
+        )?;
+        let relative_path = metadata.payload_path.clone();
+        let source_mesh_identity = metadata.source_mesh_identity.as_ref().ok_or_else(|| {
+            ApiError::conflict(format!(
+                "mode_field_mesh_generation_mismatch: eigen mode payload '{relative_path}' has no immutable source mesh identity"
+            ))
+        })?;
+        let Some(mesh) = run_mesh.as_ref() else {
+            return Err(ApiError::conflict(format!(
+                "mode_field_mesh_generation_mismatch: eigen mode metadata '{relative_path}' requires the run's FEM mesh for identity validation"
+            )));
+        };
+        validate_eigen_mode_source_mesh_identity_against_run_mesh(
+            mesh,
+            &relative_path,
+            source_mesh_identity,
+        )?;
+        if metadata.component_count != Some(3)
+            || !matches!(
+                metadata.component_basis.as_deref(),
+                Some("global_xyz" | "global_cartesian_xyz")
+            )
+        {
+            return Err(ApiError::unprocessable(format!(
+                "mode_field_basis_unsupported: eigen mode field '{relative_path}' must publish a three-component global Cartesian basis"
+            )));
+        }
+        let Some((bytes, _member)) =
+            crate::router_v2::handlers::analysis::results::read_frequency_domain_field_payload_in_generation(
+                artifact_dir,
+                &relative_path,
+                generation.as_ref(),
+            )?
+        else {
+            return Err(ApiError::not_found(format!(
+                "analysis eigen mode field payload is missing: {relative_path}"
+            )));
+        };
+        if let Some(payload_value_count) = metadata.payload_value_count {
+            let expected_size = payload_value_count.checked_mul(8).ok_or_else(|| {
+                ApiError::internal("eigen mode field payload_value_count overflows byte size")
+            })?;
+            if bytes.len() as u64 != expected_size {
+                return Err(ApiError::internal(format!(
+                    "analysis eigen mode field payload '{relative_path}' has {} bytes, expected {expected_size}",
+                    bytes.len()
+                )));
+            }
+        }
+        let values = decode_complex_f64_pairs_little_endian(&bytes)?;
+        let effective_view = query.view.as_deref().unwrap_or(&metadata.default_view);
+        let effective_phase_rad = query.phase_rad.unwrap_or(metadata.default_phase_rad);
+        validate_response_field_requested_view(
+            &relative_path,
+            &metadata.available_views,
+            Some(effective_view),
+        )?;
+        let (raw_values, n_comp, default_component) = analysis_complex_component_view_values(
+            &values,
+            metadata.component_count.unwrap_or(3),
+            Some(effective_view),
+            Some(effective_phase_rad),
+        )?;
+        let component = parse_field_component(
+            field_id,
+            query.component.as_deref().or(default_component),
+            n_comp,
+        )?;
+        let (out_n_comp, projected) = project_values(&raw_values, n_comp, &component)?;
+        let point_count = raw_values.len() / n_comp;
+        if u64::try_from(point_count).ok() != Some(source_mesh_identity.node_count) {
+            return Err(ApiError::conflict(format!(
+                "mode_field_mesh_topology_mismatch: eigen mode payload '{relative_path}' point count {point_count} does not match run mesh node count {}",
+                source_mesh_identity.node_count
+            )));
+        }
+        let out_grid = [point_count as u32, 1, 1];
+        let encoded = serialize_analysis_field_vector_binary_for_run_mesh(
+            &domain_gen,
+            Some(mesh),
+            field_id,
+            out_n_comp,
+            out_grid,
+            &projected,
+            None,
+        )?;
+        let digest_hex = format!("{:x}", Sha256::digest(&encoded.bytes));
+        let revision = sha256_hex_revision(&digest_hex).unwrap_or(1);
+        let etag = crate::router_v2::handlers::shared::stable_strong_etag(&format!(
+            "run-fmvp5:{run_id}:{field_id}:{effective_view}:{effective_phase_rad}:{digest_hex}"
+        ));
+        let mut resp = crate::router_v2::handlers::shared::conditional_binary_response(
+            headers,
+            &etag,
+            encoded.bytes,
+        );
+        insert_field_headers(
+            &mut resp,
+            field_id,
+            &component,
+            revision,
+            &domain_gen,
+            point_count,
+            projected.len(),
+        );
+        insert_field_vector_binary_headers(
+            &mut resp,
+            5,
+            encoded.topology_hash.as_deref(),
+            Some(encoded.indexing),
+            encoded.node_index_count,
+        );
+        return Ok(resp);
+    }
+
+    if let Some(frequency_index) = parse_analysis_frequency_response_field_id(field_id) {
+        let frequency_point_path =
+            response_frequency_point_path(artifact_dir, frequency_index, generation.as_ref())?;
+        let relative_path = if let Some(path) =
+            response_field_payload_path_from_manifest(artifact_dir, frequency_index, generation.as_ref())?
+        {
+            path
+        } else if let Some(path) =
+            response_field_payload_path_from_sweep(artifact_dir, frequency_index, generation.as_ref())?
+        {
+            path
+        } else if let Some(path) = response_field_payload_path_from_point_artifact(
+            artifact_dir,
+            &frequency_point_path,
+            generation.as_ref(),
+        )? {
+            path
+        } else {
+            format!(
+                "response/field_payloads.zarr/frequency_{frequency_index:04}/vector_xyz_complex/0.0.0"
+            )
+        };
+        let metadata = response_field_data_plane_metadata_from_point_artifact(
+            artifact_dir,
+            &frequency_point_path,
+            generation.as_ref(),
+        )?;
+        if let (Some(source), Some(mesh)) =
+            (metadata.source_mesh_identity.as_ref(), run_mesh.as_ref())
+        {
+            validate_eigen_mode_source_mesh_identity_against_run_mesh(
+                mesh,
+                &frequency_point_path,
+                source,
+            )?;
+        }
+        let Some((bytes, _member)) =
+            crate::router_v2::handlers::analysis::results::read_frequency_domain_field_payload_in_generation(
+                artifact_dir,
+                &relative_path,
+                generation.as_ref(),
+            )?
+        else {
+            return Err(ApiError::not_found(format!(
+                "analysis frequency-response field payload is missing: {relative_path}"
+            )));
+        };
+        let effective_view = query.view.as_deref().unwrap_or(&metadata.default_view);
+        let effective_phase_rad = query.phase_rad.unwrap_or(metadata.default_phase_rad);
+        validate_response_field_requested_view(
+            &frequency_point_path,
+            &metadata.available_views,
+            Some(effective_view),
+        )?;
+        let values = decode_complex_f64_pairs_little_endian(&bytes)?;
+        let (raw_values, n_comp, default_component) =
+            if let Some(component_count) = metadata.component_count {
+                analysis_complex_component_view_values(
+                    &values,
+                    component_count,
+                    Some(effective_view),
+                    Some(effective_phase_rad),
+                )?
+            } else {
+                analysis_frequency_response_view_values(
+                    &values,
+                    Some(effective_view),
+                    Some(effective_phase_rad),
+                )?
+            };
+        let component = parse_field_component(
+            field_id,
+            query.component.as_deref().or(default_component),
+            n_comp,
+        )?;
+        let (out_n_comp, projected) = project_values(&raw_values, n_comp, &component)?;
+        let point_count = raw_values.len() / n_comp;
+        let out_grid = [point_count as u32, 1, 1];
+        let encoded = serialize_analysis_field_vector_binary_for_run_mesh(
+            &domain_gen,
+            run_mesh.as_ref(),
+            field_id,
+            out_n_comp,
+            out_grid,
+            &projected,
+            None,
+        )?;
+        let digest_hex = format!("{:x}", Sha256::digest(&encoded.bytes));
+        let revision = sha256_hex_revision(&digest_hex).unwrap_or(1);
+        let etag = crate::router_v2::handlers::shared::stable_strong_etag(&format!(
+            "run-resp-fmvp5:{run_id}:{field_id}:{effective_view}:{effective_phase_rad}:{digest_hex}"
+        ));
+        let mut resp = crate::router_v2::handlers::shared::conditional_binary_response(
+            headers,
+            &etag,
+            encoded.bytes,
+        );
+        insert_field_headers(
+            &mut resp,
+            field_id,
+            &component,
+            revision,
+            &domain_gen,
+            point_count,
+            projected.len(),
+        );
+        insert_field_vector_binary_headers(
+            &mut resp,
+            5,
+            encoded.topology_hash.as_deref(),
+            Some(encoded.indexing),
+            encoded.node_index_count,
+        );
+        return Ok(resp);
+    }
+
+    // Standard real vector fields & hysteresis snapshots (e.g. `m`, `H_eff`).
+    let (raw_values, grid) = load_run_scoped_plain_field_values(
+        artifact_dir,
+        field_id,
+        query.snapshot_id.as_deref(),
+    )?;
+    let component = parse_field_component(field_id, query.component.as_deref(), 3)?;
+    let (out_n_comp, projected) = project_values(&raw_values, 3, &component)?;
+    let point_count = raw_values.len() / 3;
+    let encoded = serialize_analysis_field_vector_binary_for_run_mesh(
+        &domain_gen,
+        run_mesh.as_ref(),
+        field_id,
+        out_n_comp,
+        grid,
+        &projected,
+        None,
+    )?;
+    let digest_hex = format!("{:x}", Sha256::digest(&encoded.bytes));
+    let revision = sha256_hex_revision(&digest_hex).unwrap_or(1);
+    let etag = crate::router_v2::handlers::shared::stable_strong_etag(&format!(
+        "run-field-fmvp5:{run_id}:{field_id}:{}:{digest_hex}",
+        query.snapshot_id.as_deref().unwrap_or("")
+    ));
+    let mut resp = crate::router_v2::handlers::shared::conditional_binary_response(
+        headers,
+        &etag,
+        encoded.bytes,
+    );
+    insert_field_headers(
+        &mut resp,
+        field_id,
+        &component,
+        revision,
+        &domain_gen,
+        point_count,
+        projected.len(),
+    );
+    insert_field_vector_binary_headers(
+        &mut resp,
+        5,
+        encoded.topology_hash.as_deref(),
+        Some(encoded.indexing),
+        encoded.node_index_count,
+    );
+    insert_snapshot_header(&mut resp, query.snapshot_id.as_deref());
+    Ok(resp)
+}
+
+/// Sessionless run/folder-scoped FMMT v2 binary mesh encoder.
+/// Validates mesh identity against the *run's* field metadata when applicable.
+pub(crate) fn build_run_scoped_field_mesh_response(
+    artifact_dir: &std::path::Path,
+    run_id: &str,
+    field_id: &str,
+    headers: &HeaderMap,
+) -> Result<axum::response::Response, ApiError> {
+    let Some(run_mesh) = load_run_scoped_fem_mesh(artifact_dir)? else {
+        return Err(ApiError::not_found(format!(
+            "run_fem_mesh_not_found: no FEM mesh artifact found for run '{run_id}'"
+        )));
+    };
+
+    if let Some((sample_index, mode_index)) = parse_analysis_eigen_mode_field_id(field_id) {
+        let generation = fullmag_runner::artifact_generation::capture(artifact_dir).map_err(|error| {
+            ApiError::internal(format!("invalid frequency-domain artifact generation: {error}"))
+        })?;
+        if let Ok(metadata) = eigen_mode_data_plane_metadata_from_mode_artifact(
+            artifact_dir,
+            sample_index,
+            mode_index,
+            generation.as_ref(),
+        ) {
+            if let Some(source) = metadata.source_mesh_identity.as_ref() {
+                validate_eigen_mode_source_mesh_identity_against_run_mesh(
+                    &run_mesh,
+                    &metadata.payload_path,
+                    source,
+                )?;
+            }
+        }
+    }
+
+    let binary = crate::field_store::serialize_fem_mesh_topology_binary_v2(&run_mesh.payload)
+        .map_err(|error| ApiError::unprocessable(format!("run FEM topology is unsupported: {error}")))?;
+    let digest_hex = format!("{:x}", Sha256::digest(&binary));
+    let etag = crate::router_v2::handlers::shared::stable_strong_etag(&format!(
+        "run-fmmt2:{run_id}:{}:{digest_hex}",
+        run_mesh.topology_fingerprint
+    ));
+    let mut resp =
+        crate::router_v2::handlers::shared::conditional_binary_response(headers, &etag, binary);
+    let h = resp.headers_mut();
+    h.insert(
+        HeaderName::from_static(HDR_ENCODING),
+        HeaderValue::from_static("FMMT;version=2"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&run_mesh.topology_fingerprint) {
+        h.insert(HeaderName::from_static("x-fullmag-mesh-topology-hash"), val);
+    }
+    let domain_gen = run_mesh
+        .payload
+        .generation_id
+        .clone()
+        .unwrap_or_else(|| format!("run:{run_id}"));
+    if let Ok(val) = HeaderValue::from_str(&domain_gen) {
+        h.insert(HeaderName::from_static(HDR_DOMAIN_GEN_ID), val);
+    }
+    Ok(resp)
+}
+
 fn analysis_frequency_response_view_values(
     values: &[f64],
     view: Option<&str>,
