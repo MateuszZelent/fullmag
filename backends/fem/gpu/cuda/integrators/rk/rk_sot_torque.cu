@@ -65,7 +65,7 @@ bool gpu_rk_add_prescribed_sot_torque(
         rhs.x,
         rhs.y,
         rhs.z,
-        gpu.reductions.scalar_workspace,
+        nullptr,
         ctx.sot.current_density_am2,
         ctx.sot.xi_dl,
         ctx.sot.xi_fl,

@@ -1225,7 +1225,179 @@ fn adaptive_batch_target(
 }
 
 #[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PersistentCudaFdmSessionStats {
+    pub(crate) create_count: usize,
+    pub(crate) reuse_count: usize,
+    pub(crate) magnetization_upload_count: usize,
+    pub(crate) magnetization_upload_skipped_count: usize,
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CudaFdmSessionKey {
+    requested_backend: fullmag_ir::BackendTarget,
+    requested_device: String,
+    execution_mode: fullmag_ir::ExecutionMode,
+    cuda_device_index: Option<u32>,
+    grid: [u32; 3],
+    cell_size_bits: [u64; 3],
+    precision: fullmag_ir::ExecutionPrecision,
+    integrator: fullmag_ir::IntegratorChoice,
+    enable_exchange: bool,
+    enable_demag: bool,
+    use_adaptive_batch: bool,
+    ms_bits: u64,
+    a_bits: u64,
+    alpha_bits: u64,
+    gamma_bits: u64,
+    ku1_bits: Option<u64>,
+    kc1_bits: Option<u64>,
+    d_interfacial_bits: Option<u64>,
+    d_rotated_bits: Option<u64>,
+    d_bulk_bits: Option<u64>,
+    active_mask_len: Option<usize>,
+    region_mask_len: usize,
+    has_static_external_field_profile: bool,
+    has_oersted: bool,
+    regional_drive_count: usize,
+    has_boundary_geometry: bool,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaFdmSessionKey {
+    fn from_plan(
+        requested_backend: fullmag_ir::BackendTarget,
+        requested_device: &str,
+        execution_mode: fullmag_ir::ExecutionMode,
+        cuda_device_index: Option<u32>,
+        plan: &FdmPlanIR,
+        use_adaptive_batch: bool,
+    ) -> Self {
+        Self {
+            requested_backend,
+            requested_device: requested_device.to_string(),
+            execution_mode,
+            cuda_device_index,
+            grid: plan.grid.cells,
+            cell_size_bits: [
+                plan.cell_size[0].to_bits(),
+                plan.cell_size[1].to_bits(),
+                plan.cell_size[2].to_bits(),
+            ],
+            precision: plan.precision,
+            integrator: plan
+                .integrator
+                .unwrap_or(fullmag_ir::IntegratorChoice::Heun),
+            enable_exchange: plan.enable_exchange,
+            enable_demag: plan.enable_demag,
+            use_adaptive_batch,
+            ms_bits: plan.material.saturation_magnetisation.to_bits(),
+            a_bits: plan.material.exchange_stiffness.to_bits(),
+            alpha_bits: plan.material.damping.to_bits(),
+            gamma_bits: plan.gyromagnetic_ratio.to_bits(),
+            ku1_bits: plan.material.uniaxial_anisotropy_ku1.map(f64::to_bits),
+            kc1_bits: plan.material.cubic_anisotropy_kc1.map(f64::to_bits),
+            d_interfacial_bits: plan.interfacial_dmi.map(f64::to_bits),
+            d_rotated_bits: plan.rotated_interfacial_dmi.map(f64::to_bits),
+            d_bulk_bits: plan.bulk_dmi.map(f64::to_bits),
+            active_mask_len: plan.active_mask.as_ref().map(Vec::len),
+            region_mask_len: plan.region_mask.len(),
+            has_static_external_field_profile: plan.static_external_field_xyz.is_some(),
+            has_oersted: plan.has_oersted_cylinder || plan.oersted_field_xyz.is_some(),
+            regional_drive_count: plan.regional_field_drive_bases.len()
+                + plan.solved_antenna_drive_bases.len()
+                + plan.mask_field_term_bases.len(),
+            has_boundary_geometry: plan.boundary_geometry.is_some(),
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) struct PersistentCudaFdmSession {
+    backend: Option<NativeFdmBackend>,
+    key: Option<CudaFdmSessionKey>,
+    resident_magnetization: Option<Vec<[f64; 3]>>,
+    stats: PersistentCudaFdmSessionStats,
+}
+
+#[cfg(feature = "cuda")]
+impl PersistentCudaFdmSession {
+    pub(crate) fn new() -> Self {
+        Self {
+            backend: None,
+            key: None,
+            resident_magnetization: None,
+            stats: PersistentCudaFdmSessionStats::default(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.backend = None;
+        self.key = None;
+        self.resident_magnetization = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> PersistentCudaFdmSessionStats {
+        self.stats
+    }
+
+    pub(crate) fn execute_cuda_fdm(
+        &mut self,
+        requested_backend: fullmag_ir::BackendTarget,
+        requested_device: &str,
+        execution_mode: fullmag_ir::ExecutionMode,
+        plan: &FdmPlanIR,
+        until_seconds: f64,
+        outputs: &[OutputIR],
+        live: Option<LiveStepConsumer<'_>>,
+        artifact_writer: Option<ArtifactPipelineSender>,
+        terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
+    ) -> Result<ExecutedRun, RunError> {
+        execute_cuda_fdm_impl(
+            requested_backend,
+            requested_device,
+            execution_mode,
+            plan,
+            until_seconds,
+            outputs,
+            live,
+            artifact_writer,
+            terminal,
+            Some(self),
+        )
+    }
+}
+
+#[cfg(feature = "cuda")]
 pub(crate) fn execute_cuda_fdm(
+    requested_backend: fullmag_ir::BackendTarget,
+    requested_device: &str,
+    execution_mode: fullmag_ir::ExecutionMode,
+    plan: &FdmPlanIR,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    live: Option<LiveStepConsumer<'_>>,
+    artifact_writer: Option<ArtifactPipelineSender>,
+    terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
+) -> Result<ExecutedRun, RunError> {
+    execute_cuda_fdm_impl(
+        requested_backend,
+        requested_device,
+        execution_mode,
+        plan,
+        until_seconds,
+        outputs,
+        live,
+        artifact_writer,
+        terminal,
+        None,
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn execute_cuda_fdm_impl(
     requested_backend: fullmag_ir::BackendTarget,
     requested_device: &str,
     execution_mode: fullmag_ir::ExecutionMode,
@@ -1235,6 +1407,7 @@ pub(crate) fn execute_cuda_fdm(
     mut live: Option<LiveStepConsumer<'_>>,
     artifact_writer: Option<ArtifactPipelineSender>,
     mut terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
+    mut persistent_session: Option<&mut PersistentCudaFdmSession>,
 ) -> Result<ExecutedRun, RunError> {
     if plan.slonczewski_time_expression.is_some() && execution_mode != fullmag_ir::ExecutionMode::Extended {
         return Err(RunError { message: "Slonczewski CUDA time_expression requires extended mode for scalar substep evaluation".into() });
@@ -1324,13 +1497,80 @@ pub(crate) fn execute_cuda_fdm(
         live.is_some(),
         has_accepted_step_autosave_schedules,
     );
-    crate::solver_runtime::selection::sync_native_fdm_thread_cuda_device(
-        crate::solver_runtime::selection::fallback_runtime_gpu_index("fdm"),
-    );
-    let mut backend = if use_adaptive_batch {
-        NativeFdmBackend::create_for_adaptive_batch_with_policy(plan, observation_policy.native)?
+    let cuda_device_index = crate::solver_runtime::selection::fallback_runtime_gpu_index("fdm");
+    crate::solver_runtime::selection::sync_native_fdm_thread_cuda_device(cuda_device_index);
+    let persistent_eligible = persistent_session.is_some()
+        && !has_dynamic_drive
+        && plan.spin_transport_plans.is_empty()
+        && plan.fdm_gpu_charge_transports.is_empty()
+        && plan.frozen_spins.is_none()
+        && plan.temperature.unwrap_or(0.0) <= 0.0
+        && plan.thermal_seed_config.is_none()
+        && plan.slonczewski_time_expression.is_none()
+        && plan.oersted_time_dep_kind == 0
+        && terminal.is_none()
+        && outputs.is_empty()
+        && artifact_writer.is_none();
+    let persistent_key = persistent_eligible.then(|| {
+        CudaFdmSessionKey::from_plan(
+            requested_backend,
+            requested_device,
+            execution_mode,
+            cuda_device_index,
+            plan,
+            use_adaptive_batch,
+        )
+    });
+    let mut reused_without_upload = false;
+    let mut backend = if let (Some(session), Some(key)) =
+        (persistent_session.as_deref_mut(), persistent_key.as_ref())
+    {
+        let existing_backend = if session.key.as_ref() == Some(key) {
+            session.backend.take()
+        } else {
+            session.clear();
+            None
+        };
+        if let Some(mut backend) = existing_backend {
+            let resident = session.resident_magnetization.take();
+            session.key = None;
+            backend.reconfigure_hysteresis_stage(plan, observation_policy.native)?;
+            let needs_upload = resident.as_deref() != Some(plan.initial_magnetization.as_slice());
+            if needs_upload {
+                backend.upload_magnetization(&plan.initial_magnetization)?;
+                session.stats.magnetization_upload_count += 1;
+            } else {
+                session.stats.magnetization_upload_skipped_count += 1;
+                reused_without_upload = true;
+            }
+            session.stats.reuse_count += 1;
+            backend
+        } else {
+            session.clear();
+            let backend = if use_adaptive_batch {
+                NativeFdmBackend::create_for_adaptive_batch_with_policy(
+                    plan,
+                    observation_policy.native,
+                )?
+            } else {
+                NativeFdmBackend::create_with_stats_policy(plan, observation_policy.native)?
+            };
+            session.stats.create_count += 1;
+            session.stats.magnetization_upload_count += 1;
+            backend
+        }
     } else {
-        NativeFdmBackend::create_with_stats_policy(plan, observation_policy.native)?
+        if let Some(session) = persistent_session.as_deref_mut() {
+            session.clear();
+        }
+        if use_adaptive_batch {
+            NativeFdmBackend::create_for_adaptive_batch_with_policy(
+                plan,
+                observation_policy.native,
+            )?
+        } else {
+            NativeFdmBackend::create_with_stats_policy(plan, observation_policy.native)?
+        }
     };
     if let Some(session) = gpu_transport.as_ref() {
         let binding = session.llg_binding().map_err(|error| RunError {
@@ -1355,7 +1595,11 @@ pub(crate) fn execute_cuda_fdm(
     let cell_count = (plan.grid.cells[0] as usize)
         * (plan.grid.cells[1] as usize)
         * (plan.grid.cells[2] as usize);
-    let initial_magnetization = backend.copy_m(cell_count)?;
+    let initial_magnetization = if reused_without_upload {
+        plan.initial_magnetization.clone()
+    } else {
+        backend.copy_m(cell_count)?
+    };
     let frozen_spins_state = if let Some(state) = accepted_frozen_state {
         crate::constraints::require_cuda_frozen_reference(&state, &initial_magnetization)?;
         Some(state)
@@ -2481,6 +2725,12 @@ pub(crate) fn execute_cuda_fdm(
                 message: format!("serializing FDM GPU accepted state snapshot: {error}"),
             })?,
         });
+    }
+
+    if let (Some(session), Some(key)) = (persistent_session, persistent_key) {
+        session.backend = Some(backend);
+        session.key = Some(key);
+        session.resident_magnetization = Some(final_magnetization.clone());
     }
 
     Ok(ExecutedRun {

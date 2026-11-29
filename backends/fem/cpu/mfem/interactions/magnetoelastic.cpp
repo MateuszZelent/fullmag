@@ -8,6 +8,7 @@
 #include "cpu/mfem/interactions/magnetoelastic.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/demag_fem_bem/fem_bem.hpp"
 #include "gpu/cuda/demag_poisson/demag_predictor.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 
@@ -81,6 +82,7 @@ bool upload_magnetoelastic_strain(
     ctx.gpu_state.device.rk.endpoint_operator_signature = 0;
     gpu_relax_note_external_state_change(ctx.gpu_state.device.relaxation);
     gpu_demag_predictor_invalidate(ctx.gpu_state.device.demag_poisson.predictor);
+    gpu_demag_fem_bem_predictor_invalidate(ctx);
 
     ctx.gpu_state.device.fields.accepted_observables_valid = false;
     const bool gpu_authoritative_host_stale =

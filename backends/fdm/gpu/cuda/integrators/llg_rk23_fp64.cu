@@ -40,6 +40,9 @@ extern void launch_effective_field_fp64(
 extern bool launch_effective_field_and_base_llg_rhs_fp64(
     Context &ctx, double evaluation_time, DeviceVectorField &rhs_out,
     cudaStream_t stream);
+extern bool launch_effective_field_and_local_spin_rhs_fp64(
+    Context &ctx, double evaluation_time, DeviceVectorField &rhs_out,
+    const SttParams &stt, const SotParams &sot, cudaStream_t stream);
 extern double launch_exchange_energy_fp64(Context &ctx);
 extern double launch_demag_energy_fp64(Context &ctx);
 extern double launch_external_energy_fp64(Context &ctx);
@@ -247,34 +250,51 @@ static bool compute_rhs_into(Context &ctx, DeviceVectorField &rhs_out,
             return false;
         }
     }
-    const bool fuse_local_pipeline =
-        !ctx.local_pipeline_force_unfused_for_testing &&
-        !ctx.has_zhang_li_stt && !ctx.has_slonczewski_stt && !ctx.has_sot;
-    if (fuse_local_pipeline) {
+    const bool fuse_local_pipeline = context_local_pipeline_fusion_is_resolved(ctx);
+    const bool has_local_spin_torques = ctx.has_slonczewski_stt || ctx.has_sot;
+    const SlonczewskiEventLimit event_limit =
+        stage_id == 1 ? SlonczewskiEventLimit::RightLimit
+                      : (stage_id == 4 ? SlonczewskiEventLimit::LeftLimit
+                                       : SlonczewskiEventLimit::None);
+    if (fuse_local_pipeline && !has_local_spin_torques) {
         if (!launch_effective_field_and_base_llg_rhs_fp64(
                 ctx, evaluation_time, rhs_out, stream)) return false;
     } else {
-        launch_effective_field_fp64(ctx, evaluation_time, stream);
-        if (allow_host_boundaries && poll_interrupt(ctx)) {
-            abort_step_after_interrupt(ctx);
+        if (!fuse_local_pipeline) {
+            launch_effective_field_fp64(ctx, evaluation_time, stream);
+            if (allow_host_boundaries && poll_interrupt(ctx)) {
+                abort_step_after_interrupt(ctx);
+                return false;
+            }
+        }
+        SttParams stt{};
+        if (!context_stt_params_at_stage_time(ctx, evaluation_time, event_limit, stt)) {
+            ctx.fsal_valid = false;
+            restore_m_from_tmp(ctx);
             return false;
         }
-        llg_rhs_fp64_kernel<<<grid, 256, 0, stream>>>(
-            static_cast<const double*>(ctx.m.x),
-            static_cast<const double*>(ctx.m.y),
-            static_cast<const double*>(ctx.m.z),
-            static_cast<const double*>(ctx.work.x),
-            static_cast<const double*>(ctx.work.y),
-            static_cast<const double*>(ctx.work.z),
-            static_cast<double*>(rhs_out.x),
-            static_cast<double*>(rhs_out.y),
-            static_cast<double*>(rhs_out.z),
-            n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
-            stt_params_from_ctx(ctx), sot_params_from_ctx(ctx),
-            ctx.alpha_field, ctx.gamma);
-        context_note_local_pipeline_unfused_rhs(ctx);
-        fullmag_fdm_note_llg_rhs_torque_device_launch(
-            ctx, "RK23 fp64 LLG RHS launch");
+        const auto sot = sot_params_from_ctx(ctx);
+        if (fuse_local_pipeline) {
+            if (!launch_effective_field_and_local_spin_rhs_fp64(
+                    ctx, evaluation_time, rhs_out, stt, sot, stream)) return false;
+        } else {
+            llg_rhs_fp64_kernel<<<grid, 256, 0, stream>>>(
+                static_cast<const double*>(ctx.m.x),
+                static_cast<const double*>(ctx.m.y),
+                static_cast<const double*>(ctx.m.z),
+                static_cast<const double*>(ctx.work.x),
+                static_cast<const double*>(ctx.work.y),
+                static_cast<const double*>(ctx.work.z),
+                static_cast<double*>(rhs_out.x),
+                static_cast<double*>(rhs_out.y),
+                static_cast<double*>(rhs_out.z),
+                n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
+                stt, sot,
+                ctx.alpha_field, ctx.gamma);
+            context_note_local_pipeline_unfused_rhs(ctx);
+            fullmag_fdm_note_llg_rhs_torque_device_launch(
+                ctx, "RK23 fp64 LLG RHS launch");
+        }
     }
     if (ctx.gpu_transport_rhs.active) {
         if (!allow_host_boundaries) {

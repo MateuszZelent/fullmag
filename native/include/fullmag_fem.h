@@ -4192,6 +4192,35 @@ FULLMAG_FEM_API int fullmag_fem_backend_begin_stage_v2(
     double waveform_origin_time_s
 );
 
+#define FULLMAG_FEM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION 1u
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    int32_t has_external_field;
+    int32_t precession_enabled;
+    int32_t adaptive_enabled;
+    int32_t reserved0;
+    double external_field_am[3];
+    double stage_start_time_s;
+    double waveform_origin_time_s;
+    double dt_seconds;
+    fullmag_fem_relax_stop relax_stop;
+    const fullmag_fem_adaptive_config *adaptive_config;
+    const fullmag_fem_adaptive_config_v2 *adaptive_config_v2;
+} fullmag_fem_hysteresis_stage_config_v1;
+
+/* Reconfigure a persistent native FEM backend handle for the next hysteresis
+ * field point or settle step without rebuilding the MFEM mesh, CSR operators,
+ * demag solvers (BoomerAMG/cuDSS/FEM-BEM), or preconditioner workspaces.
+ * Preserves resident magnetization; updates uniform H_ext, resets stage clock,
+ * step counter, completion state, and relaxation/FSAL caches. Rejects calls
+ * during an active GPU step attempt. */
+FULLMAG_FEM_API int fullmag_fem_backend_reconfigure_hysteresis_stage_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_hysteresis_stage_config_v1 *config
+);
+
 FULLMAG_FEM_API int fullmag_fem_backend_set_gpu_execution_request_v1(
     fullmag_fem_backend *handle,
     fullmag_fem_gpu_execution_request_v1 request

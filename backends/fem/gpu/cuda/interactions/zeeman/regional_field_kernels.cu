@@ -16,6 +16,11 @@ namespace fullmag::fem {
 namespace {
 
 constexpr int kBlockSize = 256;
+constexpr uint64_t kMaxHostPrecomputedRegionalDrives = 64u;
+
+struct RegionalFieldDrivePrecomputedMultipliers {
+    double value[kMaxHostPrecomputedRegionalDrives];
+};
 
 bool cuda_ok(cudaError_t rc, const char *operation, std::string &error)
 {
@@ -24,6 +29,7 @@ bool cuda_ok(cudaError_t rc, const char *operation, std::string &error)
     return false;
 }
 
+template <bool UsePrecomputed>
 __global__ void materialize_regional_field_kernel(
     const RegionalFieldDriveDeviceDesc *descs,
     uint64_t drive_count,
@@ -33,6 +39,7 @@ __global__ void materialize_regional_field_kernel(
     const double *point_times,
     const double *point_values,
     RegionalFieldDriveHostMultipliers host_multipliers,
+    RegionalFieldDrivePrecomputedMultipliers precomputed_multipliers,
     uint64_t node_count,
     double evaluation_time_s,
     double stage_start_time_s,
@@ -50,9 +57,11 @@ __global__ void materialize_regional_field_kernel(
     double hy = 0.0;
     double hz = 0.0;
     for (uint64_t drive = 0; drive < drive_count; ++drive) {
-        const double multiplier = evaluate_device_time_dependence(
-            descs[drive], point_times, point_values, host_multipliers,
-            evaluation_time_s, stage_start_time_s);
+        const double multiplier = UsePrecomputed
+            ? precomputed_multipliers.value[drive]
+            : evaluate_device_time_dependence(
+                  descs[drive], point_times, point_values, host_multipliers,
+                  evaluation_time_s, stage_start_time_s);
         const uint64_t index = drive * node_count + node;
         hx += multiplier * basis_x[index];
         hy += multiplier * basis_y[index];
@@ -135,6 +144,12 @@ bool gpu_regional_field_drive_upload(Context &ctx, std::string &error)
         gpu_regional_field_drive_destroy(fields);
         if (old_bytes <= gpu.lifecycle.device_bytes) gpu.lifecycle.device_bytes -= old_bytes;
         fields.h_drive_zeroed = true;
+        gpu.regional_drive_cache.valid = false;
+        gpu.regional_drive_cache.all_constant = false;
+        gpu.regional_drive_cache.descs_ptr = nullptr;
+        gpu.regional_drive_cache.drive_count = 0;
+        gpu.regional_drive_cache.cached_nodes = 0;
+        gpu.regional_drive_cache.upload_generation += 1u;
         return true;
     }
 
@@ -149,8 +164,12 @@ bool gpu_regional_field_drive_upload(Context &ctx, std::string &error)
     std::vector<double> point_values;
     descs.reserve(drive_count);
     uint64_t host_slots = 0;
+    bool all_constant = true;
     for (uint64_t drive_index = 0; drive_index < drive_count; ++drive_index) {
         const auto &drive = ctx.zeeman.regional_drives[drive_index];
+        if (drive.waveform.kind != FULLMAG_FEM_TIME_CONSTANT) {
+            all_constant = false;
+        }
         if (drive.basis_h_xyz.size() != node_count * 3u) {
             error = "regional field drive GPU upload received an invalid projected basis length";
             return false;
@@ -225,6 +244,7 @@ bool gpu_regional_field_drive_upload(Context &ctx, std::string &error)
     const uint64_t old_point_count = fields.regional_drive_point_count;
     const uint64_t old_bytes = fields.regional_drive_device_bytes;
     const bool old_zeroed = fields.h_drive_zeroed;
+    const auto old_cache = gpu.regional_drive_cache;
 
     fields.regional_drive_basis = new_basis;
     fields.regional_drive_descs = new_descs;
@@ -234,6 +254,12 @@ bool gpu_regional_field_drive_upload(Context &ctx, std::string &error)
     fields.regional_drive_point_count = point_times.size();
     fields.regional_drive_device_bytes = new_bytes;
     fields.h_drive_zeroed = false;
+    gpu.regional_drive_cache.valid = false;
+    gpu.regional_drive_cache.all_constant = all_constant;
+    gpu.regional_drive_cache.descs_ptr = new_descs;
+    gpu.regional_drive_cache.drive_count = drive_count;
+    gpu.regional_drive_cache.cached_nodes = node_count;
+    gpu.regional_drive_cache.upload_generation += 1u;
 
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream);
     if (!gpu_regional_field_drive_materialize_and_accumulate(
@@ -247,6 +273,7 @@ bool gpu_regional_field_drive_upload(Context &ctx, std::string &error)
         fields.regional_drive_point_count = old_point_count;
         fields.regional_drive_device_bytes = old_bytes;
         fields.h_drive_zeroed = old_zeroed;
+        gpu.regional_drive_cache = old_cache;
         free_drive_buffers(new_basis, new_descs, new_point_times, new_point_values);
         return false;
     }
@@ -269,8 +296,11 @@ bool gpu_regional_field_drive_materialize_and_accumulate(
     bool accumulate_into_h_eff,
     std::string &error)
 {
-    auto &fields = ctx.gpu_state.device.fields;
+    auto &gpu = ctx.gpu_state.device;
+    auto &fields = gpu.fields;
+    auto &cache = gpu.regional_drive_cache;
     if (fields.regional_drive_count == 0) {
+        cache.valid = false;
         if (fields.h_drive_zeroed) {
             return true;
         }
@@ -288,52 +318,149 @@ bool gpu_regional_field_drive_materialize_and_accumulate(
         }
         return ok;
     }
-    fields.h_drive_zeroed = false;
-    // Host-expression drives (mask terms): one number per drive, evaluated here
-    // at the drive's clock, in the slot order assigned at upload.
-    RegionalFieldDriveHostMultipliers host_multipliers{};
-    uint64_t host_slot = 0;
-    for (const auto &drive : ctx.zeeman.regional_drives) {
-        if (drive.waveform.kind != FULLMAG_FEM_TIME_HOST_EXPRESSION) continue;
-        if (host_slot >= FULLMAG_FEM_MAX_HOST_EXPRESSION_DRIVES) {
-            error = "regional field drive host-expression slots exceed the uploaded count";
-            return false;
-        }
-        const double time = drive.time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
-            ? evaluation_time_s - ctx.zeeman.stage_start_time_s : evaluation_time_s;
-        const double value = evaluate_time_dependence(drive.waveform, time);
-        if (!std::isfinite(value)) {
-            char text[160];
-            std::snprintf(text, sizeof(text),
-                "mask_expression_non_finite: host-expression drive %llu gives a non-finite "
-                "time factor at time function argument %.9e s",
-                static_cast<unsigned long long>(host_slot), time);
-            error = text;
-            return false;
-        }
-        host_multipliers.value[host_slot++] = value;
+    if (node_count <= 0) {
+        return true;
     }
+
+    const uint64_t u_node_count = static_cast<uint64_t>(node_count);
+    const bool cache_matches_upload =
+        cache.valid &&
+        !fields.h_drive_zeroed &&
+        cache.descs_ptr == fields.regional_drive_descs &&
+        cache.drive_count == fields.regional_drive_count &&
+        cache.cached_nodes == u_node_count;
+    if (!accumulate_into_h_eff &&
+        cache_matches_upload &&
+        (cache.all_constant ||
+         (cache.stage_start_time_s == ctx.zeeman.stage_start_time_s &&
+          cache.evaluation_time_s == evaluation_time_s))) {
+        return true;
+    }
+
+    fields.h_drive_zeroed = false;
+    RegionalFieldDriveHostMultipliers host_multipliers{};
+    RegionalFieldDrivePrecomputedMultipliers precomputed_multipliers{};
+    const bool use_host_precomputed =
+        ctx.zeeman.regional_drives.size() == fields.regional_drive_count &&
+        fields.regional_drive_count <= kMaxHostPrecomputedRegionalDrives;
+    bool all_constant = (ctx.zeeman.regional_drives.size() == fields.regional_drive_count);
+    uint64_t host_slot = 0;
+
+    if (use_host_precomputed) {
+        // Evaluate every drive's time dependence once on the host instead of
+        // repeating sin/sinc/PWL scans on every mesh node.
+        for (uint64_t drive_index = 0; drive_index < fields.regional_drive_count; ++drive_index) {
+            const auto &drive = ctx.zeeman.regional_drives[static_cast<size_t>(drive_index)];
+            if (drive.waveform.kind != FULLMAG_FEM_TIME_CONSTANT) {
+                all_constant = false;
+            }
+            const double time = drive.time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
+                ? evaluation_time_s - ctx.zeeman.stage_start_time_s : evaluation_time_s;
+            const double value =
+                (drive.waveform.kind == FULLMAG_FEM_TIME_PIECEWISE_LINEAR &&
+                 drive.waveform.points.empty())
+                    ? 0.0
+                    : evaluate_time_dependence(drive.waveform, time);
+            if (drive.waveform.kind == FULLMAG_FEM_TIME_HOST_EXPRESSION) {
+                if (host_slot >= FULLMAG_FEM_MAX_HOST_EXPRESSION_DRIVES) {
+                    error = "regional field drive host-expression slots exceed the uploaded count";
+                    return false;
+                }
+                if (!std::isfinite(value)) {
+                    char text[160];
+                    std::snprintf(text, sizeof(text),
+                        "mask_expression_non_finite: host-expression drive %llu gives a non-finite "
+                        "time factor at time function argument %.9e s",
+                        static_cast<unsigned long long>(host_slot), time);
+                    error = text;
+                    return false;
+                }
+                host_multipliers.value[host_slot++] = value;
+            }
+            precomputed_multipliers.value[drive_index] = value;
+        }
+    } else {
+        for (const auto &drive : ctx.zeeman.regional_drives) {
+            if (drive.waveform.kind != FULLMAG_FEM_TIME_CONSTANT) {
+                all_constant = false;
+            }
+            if (drive.waveform.kind != FULLMAG_FEM_TIME_HOST_EXPRESSION) continue;
+            if (host_slot >= FULLMAG_FEM_MAX_HOST_EXPRESSION_DRIVES) {
+                error = "regional field drive host-expression slots exceed the uploaded count";
+                return false;
+            }
+            const double time = drive.time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
+                ? evaluation_time_s - ctx.zeeman.stage_start_time_s : evaluation_time_s;
+            const double value = evaluate_time_dependence(drive.waveform, time);
+            if (!std::isfinite(value)) {
+                char text[160];
+                std::snprintf(text, sizeof(text),
+                    "mask_expression_non_finite: host-expression drive %llu gives a non-finite "
+                    "time factor at time function argument %.9e s",
+                    static_cast<unsigned long long>(host_slot), time);
+                error = text;
+                return false;
+            }
+            host_multipliers.value[host_slot++] = value;
+        }
+    }
+
     const int blocks = (node_count + kBlockSize - 1) / kBlockSize;
-    materialize_regional_field_kernel<<<blocks, kBlockSize, 0, stream>>>(
-        fields.regional_drive_descs,
-        fields.regional_drive_count,
-        fields.regional_drive_basis.x,
-        fields.regional_drive_basis.y,
-        fields.regional_drive_basis.z,
-        fields.regional_drive_point_times,
-        fields.regional_drive_point_values,
-        host_multipliers,
-        node_count,
-        evaluation_time_s,
-        ctx.zeeman.stage_start_time_s,
-        accumulate_into_h_eff,
-        fields.h_drive.x,
-        fields.h_drive.y,
-        fields.h_drive.z,
-        fields.h_eff.x,
-        fields.h_eff.y,
-        fields.h_eff.z);
-    return cuda_ok(cudaPeekAtLastError(), "launch regional field drive kernel", error);
+    if (use_host_precomputed) {
+        materialize_regional_field_kernel<true><<<blocks, kBlockSize, 0, stream>>>(
+            fields.regional_drive_descs,
+            fields.regional_drive_count,
+            fields.regional_drive_basis.x,
+            fields.regional_drive_basis.y,
+            fields.regional_drive_basis.z,
+            fields.regional_drive_point_times,
+            fields.regional_drive_point_values,
+            host_multipliers,
+            precomputed_multipliers,
+            u_node_count,
+            evaluation_time_s,
+            ctx.zeeman.stage_start_time_s,
+            accumulate_into_h_eff,
+            fields.h_drive.x,
+            fields.h_drive.y,
+            fields.h_drive.z,
+            fields.h_eff.x,
+            fields.h_eff.y,
+            fields.h_eff.z);
+    } else {
+        materialize_regional_field_kernel<false><<<blocks, kBlockSize, 0, stream>>>(
+            fields.regional_drive_descs,
+            fields.regional_drive_count,
+            fields.regional_drive_basis.x,
+            fields.regional_drive_basis.y,
+            fields.regional_drive_basis.z,
+            fields.regional_drive_point_times,
+            fields.regional_drive_point_values,
+            host_multipliers,
+            precomputed_multipliers,
+            u_node_count,
+            evaluation_time_s,
+            ctx.zeeman.stage_start_time_s,
+            accumulate_into_h_eff,
+            fields.h_drive.x,
+            fields.h_drive.y,
+            fields.h_drive.z,
+            fields.h_eff.x,
+            fields.h_eff.y,
+            fields.h_eff.z);
+    }
+    if (!cuda_ok(cudaPeekAtLastError(), "launch regional field drive kernel", error)) {
+        return false;
+    }
+    cache.valid = true;
+    cache.all_constant = all_constant;
+    cache.descs_ptr = fields.regional_drive_descs;
+    cache.drive_count = fields.regional_drive_count;
+    cache.cached_nodes = u_node_count;
+    cache.stage_start_time_s = ctx.zeeman.stage_start_time_s;
+    cache.evaluation_time_s = evaluation_time_s;
+    cache.kernel_launches += 1u;
+    return true;
 }
 
 } // namespace fullmag::fem

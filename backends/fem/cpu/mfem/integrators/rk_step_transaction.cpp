@@ -1,6 +1,7 @@
 #include "cpu/mfem/integrators/rk_step_transaction.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/demag_fem_bem/fem_bem.hpp"
 #include "gpu/cuda/demag_poisson/demag_predictor.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_transaction_device.hpp"
 
@@ -686,6 +687,7 @@ struct RkStepTransaction::Impl {
                 gpu_demag_predictor_invalidate(predictor);
             }
         }
+        gpu_demag_fem_bem_predictor_invalidate(ctx);
         // Endpoint tokens are attempt-local and are never valid across a
         // transaction rollback, even when the pre-step FSAL k0 is restored.
         ctx.gpu_state.device.rk.endpoint_valid = false;
@@ -998,6 +1000,7 @@ struct RkAttemptCacheSnapshot::Impl {
         ctx.exchange.mfem.ready = false;
         ctx.demag.cache_valid = false;
         gpu_demag_predictor_invalidate(ctx.gpu_state.device.demag_poisson.predictor);
+        gpu_demag_fem_bem_predictor_invalidate(ctx);
 #if FULLMAG_HAS_MFEM_STACK
         ctx.poisson_demag.fresh_initial_guess_required = true;
         if (auto *workspace = demag_fem_bem_workspace(ctx)) {

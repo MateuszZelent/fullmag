@@ -179,6 +179,13 @@ bool configure_demag_poisson_hypre_solver(
         pcg->SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
         pcg->SetOperator(*workspace.A_par);
         pcg->SetPreconditioner(*workspace.preconditioner);
+        // Set true Euclidean 2-norm residual after operator/preconditioner
+        // binding so HYPRE reports ||b - A x||_2 / ||b||_2 directly and
+        // converged hot stages do not require a redundant post-solve SpMV.
+        if (HYPRE_PCGSetTwoNorm(static_cast<HYPRE_Solver>(*pcg), 1) != 0) {
+            error = "HYPRE_PCGSetTwoNorm failed for GPU Poisson demag PCG solver";
+            return false;
+        }
         workspace.solver = std::move(pcg);
         return true;
     }
@@ -523,16 +530,28 @@ bool validate_demag_poisson_hypre_device_solve(
     GpuDemagPoissonWorkspace &workspace,
     int &iterations,
     double &residual,
-    std::string &error)
+    std::string &error,
+    bool force_independent_certification)
 {
 #if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
     bool solver_reported_converged = false;
     read_demag_poisson_hypre_solver_stats(
         ctx, workspace, iterations, residual, solver_reported_converged);
 
-    // HYPRE CG can report a preconditioned residual. Certify the actual
-    // candidate independently, including solver-reported successes.
-    constexpr bool force_independent_validation = true;
+    // Direct cuDSS solves and cleanly converged Euclidean-2-norm Krylov solves
+    // skip the redundant post-solve SpMV + blocking stream sync on hot stages
+    // unless strict audit/oracle certification or an absolute tolerance is
+    // requested. Non-converged or suspicious solver reports always fail closed
+    // into independent certification.
+    const bool direct = workspace.direct_solver != nullptr;
+    const bool strict_audit = demag_gpu_strict_residual_certification_requested();
+    const bool solver_residual_suspicious =
+        !direct &&
+        (!std::isfinite(residual) ||
+         residual < 0.0 ||
+         residual > ctx.demag.solver.relative_tolerance);
+    const bool force_independent_validation =
+        strict_audit || force_independent_certification || solver_residual_suspicious;
     const auto validation_needs = resolve_hypre_residual_validation_needs(
         solver_reported_converged,
         ctx.demag.solver.has_absolute_tolerance != 0,
@@ -603,7 +622,6 @@ bool validate_demag_poisson_hypre_device_solve(
 #endif
     }
 
-    const bool direct = workspace.direct_solver != nullptr;
     DemagLinearSolveResult result;
     result.solver_kind = direct
         ? "gpu_poisson_cudss/direct"

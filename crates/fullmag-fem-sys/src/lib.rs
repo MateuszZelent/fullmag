@@ -694,6 +694,47 @@ pub struct fullmag_fem_relax_stop {
     pub max_physical_time_s: f64,
 }
 
+pub const FULLMAG_FEM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_hysteresis_stage_config_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub has_external_field: i32,
+    pub precession_enabled: i32,
+    pub adaptive_enabled: i32,
+    pub reserved0: i32,
+    pub external_field_am: [f64; 3],
+    pub stage_start_time_s: f64,
+    pub waveform_origin_time_s: f64,
+    pub dt_seconds: f64,
+    pub relax_stop: fullmag_fem_relax_stop,
+    pub adaptive_config: *const fullmag_fem_adaptive_config,
+    pub adaptive_config_v2: *const fullmag_fem_adaptive_config_v2,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::align_of::<fullmag_fem_hysteresis_stage_config_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, abi_version) == 0);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, struct_size) == 4);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, has_external_field) == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, precession_enabled) == 12);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, adaptive_enabled) == 16);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, reserved0) == 20);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, external_field_am) == 24);
+    assert!(
+        std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, stage_start_time_s) == 48
+    );
+    assert!(
+        std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, waveform_origin_time_s)
+            == 56
+    );
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, dt_seconds) == 64);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, relax_stop) == 72);
+};
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct fullmag_fem_stage_completion {
@@ -3768,6 +3809,10 @@ extern "C" {
         handle: *mut fullmag_fem_backend,
         segment_start_time_s: f64,
         waveform_origin_time_s: f64,
+    ) -> i32;
+    pub fn fullmag_fem_backend_reconfigure_hysteresis_stage_v1(
+        handle: *mut fullmag_fem_backend,
+        config: *const fullmag_fem_hysteresis_stage_config_v1,
     ) -> i32;
     pub fn fullmag_fem_backend_set_gpu_bb_preconditioner(
         handle: *mut fullmag_fem_backend,
