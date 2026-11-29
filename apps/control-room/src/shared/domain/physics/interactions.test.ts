@@ -29,11 +29,14 @@ describe("physics interaction catalog", () => {
       "uniaxial_anisotropy",
       "cubic_anisotropy",
       "oersted_field",
+      "elasticity",
       "magnetoelastic",
     ]);
     expect(writableObjectInteractionIds()).toEqual([
       "interfacial_dmi",
       "uniaxial_anisotropy",
+      "elasticity",
+      "magnetoelastic",
     ]);
     expect(findInteractionSpec("bulk_dmi")?.availability).toBe("study");
     expect(findInteractionSpec("current_transport")?.availability).toBe("study");
@@ -115,10 +118,18 @@ describe("physics interaction catalog", () => {
       interactionSpecsForDiscretization("fdm").some(
         (spec) => spec.id === "magnetoelastic",
       ),
-    ).toBe(false);
+    ).toBe(true);
+    expect(
+      interactionSpecsForDiscretization("fdm").some(
+        (spec) => spec.id === "elasticity",
+      ),
+    ).toBe(true);
     expect(
       interactionAvailabilityForDiscretization("magnetoelastic", "fdm"),
-    ).toMatchObject({ status: "unsupported" });
+    ).toMatchObject({ status: "supported" });
+    expect(
+      interactionAvailabilityForDiscretization("elasticity", "fem"),
+    ).toMatchObject({ status: "supported" });
     expect(interactionSpecsForDiscretization("unknown")).toEqual([]);
   });
 
@@ -183,6 +194,65 @@ describe("physics interaction catalog", () => {
       patch: {
         enabled: true,
         params: { axis: [0, 0, 1], ku1: 4e4, ku2: 2e3 },
+        present: true,
+      },
+    });
+
+    expect(
+      buildObjectInteractionPatchFromDraft({
+        enabled: true,
+        id: "elasticity",
+        present: true,
+        values: {
+          symmetry: "cubic",
+          density_kg_m3: "5170",
+          c11_pa: "269e9",
+          c12_pa: "107.7e9",
+          c44_pa: "76.4e9",
+        },
+      }),
+    ).toEqual({
+      patch: {
+        enabled: true,
+        params: {
+          density_kg_m3: 5170,
+          stiffness: {
+            symmetry: "cubic",
+            c11_pa: 269e9,
+            c12_pa: 107.7e9,
+            c44_pa: 76.4e9,
+          },
+          damping: { kind: "none" },
+          thermal_bath_enabled: false,
+        },
+        present: true,
+      },
+    });
+
+    expect(
+      buildObjectInteractionPatchFromDraft({
+        enabled: true,
+        id: "magnetoelastic",
+        present: true,
+        values: {
+          law_kind: "cubic",
+          b1: "3.48e5",
+          b2: "6.96e5",
+        },
+      }),
+    ).toEqual({
+      patch: {
+        enabled: true,
+        params: {
+          law: {
+            kind: "cubic",
+            name: "magnetoelastic",
+            b1: 3.48e5,
+            b2: 6.96e5,
+          },
+          include_lattice_rotation: true,
+          anisotropy_reference: "stress_free",
+        },
         present: true,
       },
     });

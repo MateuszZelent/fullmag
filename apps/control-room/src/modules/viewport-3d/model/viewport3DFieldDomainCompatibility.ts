@@ -123,7 +123,11 @@ export function resolveTrustedViewport3DResponseDomainGenerationId(
   field: Pick<DecodedFieldVector, "domainGenerationId" | "formatVersion">,
   responseMetadata: FieldResponseDomainIdentity | null | undefined,
 ): string | null {
-  if (field.formatVersion === 3) {
+  if (
+    field.formatVersion === 3 ||
+    field.formatVersion === 4 ||
+    field.formatVersion === 5
+  ) {
     return field.domainGenerationId ?? null;
   }
   const responseGeneration = responseMetadata?.domainGenerationId?.trim() ?? "";
@@ -187,7 +191,11 @@ export function resolveViewport3DFieldDomainCompatibility({
   if (domain.discretization === "fem" && liveFemDampingLocationMismatch(field.quantityId, domain.liveDampingLocation)) {
     return { reason: "damping-location-mismatch", status: "mismatch" };
   }
-  if (field.formatVersion === 3) {
+  if (
+    field.formatVersion === 3 ||
+    field.formatVersion === 4 ||
+    field.formatVersion === 5
+  ) {
     if (!field.domainGenerationId || !domain.domainGenerationId) {
       return { reason: "domain-generation-unknown", status: "mismatch" };
     }

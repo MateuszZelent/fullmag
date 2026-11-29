@@ -427,27 +427,8 @@ pub(crate) fn resolved_quantity_capability_for_snapshot(
         .unwrap_or(snapshot.session.precision.as_str());
     let domain_allowed_in_field_only = match spec.domain {
         fullmag_quantities::QuantityDomain::MagneticOnly => false,
-        fullmag_quantities::QuantityDomain::MechanicalDomain => {
-            return fullmag_runner::ResolvedQuantityCapability {
-                quantity_id: spec.id.as_str().to_string(),
-                provider: fullmag_runner::QuantityProviderCapability::Unavailable,
-                request: fullmag_runner::QuantityRequestCapability::Unavailable,
-                materialization: fullmag_runner::QuantityMaterializationCapability::Unavailable,
-                render: fullmag_runner::QuantityRenderCapability::Unavailable,
-                publication: if spec.supports_export {
-                    fullmag_runner::QuantityPublicationCapability::ExportOnly
-                } else {
-                    fullmag_runner::QuantityPublicationCapability::Hidden
-                },
-                scope: scope.to_string(),
-                reason_code: Some("mechanical_domain_not_yet_materialized".into()),
-                lane: "mechanical_domain_pending".into(),
-                precision: precision.to_string(),
-                projections: Vec::new(),
-                carriers: Vec::new(),
-            };
-        }
-        fullmag_quantities::QuantityDomain::FullDomain => true,
+        fullmag_quantities::QuantityDomain::MechanicalDomain
+        | fullmag_quantities::QuantityDomain::FullDomain => true,
     };
     let field_only = snapshot.metadata.as_ref()
         .and_then(|metadata| metadata.get("magnetic_state_present"))

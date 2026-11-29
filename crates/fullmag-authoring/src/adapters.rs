@@ -1703,7 +1703,7 @@ fn builder_fdm_from_scene(
     })
 }
 
-const INTERACTION_ORDER: [ScriptBuilderMagneticInteractionKind; 7] = [
+const INTERACTION_ORDER: [ScriptBuilderMagneticInteractionKind; 9] = [
     ScriptBuilderMagneticInteractionKind::Exchange,
     ScriptBuilderMagneticInteractionKind::Demag,
     ScriptBuilderMagneticInteractionKind::InterfacialDmi,
@@ -1711,6 +1711,8 @@ const INTERACTION_ORDER: [ScriptBuilderMagneticInteractionKind; 7] = [
     ScriptBuilderMagneticInteractionKind::BulkDmi,
     ScriptBuilderMagneticInteractionKind::UniaxialAnisotropy,
     ScriptBuilderMagneticInteractionKind::CubicAnisotropy,
+    ScriptBuilderMagneticInteractionKind::Elasticity,
+    ScriptBuilderMagneticInteractionKind::Magnetoelastic,
 ];
 
 fn ensure_object_physics_stack(
@@ -1892,6 +1894,18 @@ fn normalize_interaction_entry(
                 kind: ScriptBuilderMagneticInteractionKind::CubicAnisotropy,
                 enabled: entry.enabled,
                 params: Some(Value::Object(params)),
+            }
+        }
+        ScriptBuilderMagneticInteractionKind::Elasticity => ScriptBuilderMagneticInteractionEntry {
+            kind: ScriptBuilderMagneticInteractionKind::Elasticity,
+            enabled: entry.enabled,
+            params: Some(Value::Object(params_map(entry.params.as_ref()))),
+        },
+        ScriptBuilderMagneticInteractionKind::Magnetoelastic => {
+            ScriptBuilderMagneticInteractionEntry {
+                kind: ScriptBuilderMagneticInteractionKind::Magnetoelastic,
+                enabled: entry.enabled,
+                params: Some(Value::Object(params_map(entry.params.as_ref()))),
             }
         }
     }

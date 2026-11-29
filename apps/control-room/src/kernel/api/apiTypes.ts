@@ -33,7 +33,9 @@ export type ObjectInteractionKind =
   | "interfacial_dmi"
   | "bulk_dmi"
   | "uniaxial_anisotropy"
-  | "cubic_anisotropy";
+  | "cubic_anisotropy"
+  | "elasticity"
+  | "magnetoelastic";
 
 interface BaseAuthoringTransaction {
   base_revision?: number | null;
@@ -1448,7 +1450,9 @@ export function isOptionalObjectInteractionKind(
     kind === "interfacial_dmi" ||
     kind === "bulk_dmi" ||
     kind === "uniaxial_anisotropy" ||
-    kind === "cubic_anisotropy"
+    kind === "cubic_anisotropy" ||
+    kind === "elasticity" ||
+    kind === "magnetoelastic"
   );
 }
 

@@ -65,6 +65,7 @@ export type Viewport3DFieldScopeKind =
   | "airbox"
   | "full"
   | "layer"
+  | "mechanical_domain"
   | "object"
   | "part"
   | "region"

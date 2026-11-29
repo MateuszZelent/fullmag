@@ -585,6 +585,8 @@ pub enum ScriptBuilderMagneticInteractionKind {
     BulkDmi,
     UniaxialAnisotropy,
     CubicAnisotropy,
+    Elasticity,
+    Magnetoelastic,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]

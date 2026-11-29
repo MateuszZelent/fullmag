@@ -946,14 +946,24 @@ pub(crate) fn capabilities_for_fdm_engine(
                 QuantityId::Torque,
                 QuantityId::HAni,
                 QuantityId::HDmiRotated,
+                QuantityId::HMel,
                 QuantityId::HEff,
                 QuantityId::HOe,
+                QuantityId::U,
+                QuantityId::UDot,
+                QuantityId::Eps,
+                QuantityId::Sigma,
                 QuantityId::EdenEx,
                 QuantityId::EdenDemag,
                 QuantityId::EdenExt,
                 QuantityId::EdenAni,
                 QuantityId::EdenDmi,
                 QuantityId::EdenRotatedDmi,
+                QuantityId::EdenEl,
+                QuantityId::EdenMel,
+                QuantityId::EdenKinEl,
+                QuantityId::OmegaRot,
+                QuantityId::SigmaRot,
                 QuantityId::EdenTotal,
             ]),
             snapshot_quantities: quantity_names(&[
@@ -1125,11 +1135,20 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 QuantityId::HAni,
                 QuantityId::HDmi,
                 QuantityId::HMel,
+                QuantityId::U,
+                QuantityId::UDot,
+                QuantityId::Eps,
+                QuantityId::Sigma,
                 QuantityId::EdenEx,
                 QuantityId::EdenDemag,
                 QuantityId::EdenExt,
                 QuantityId::EdenAni,
                 QuantityId::EdenDmi,
+                QuantityId::EdenEl,
+                QuantityId::EdenMel,
+                QuantityId::EdenKinEl,
+                QuantityId::OmegaRot,
+                QuantityId::SigmaRot,
                 QuantityId::EdenTotal,
             ]),
             snapshot_quantities: quantity_names(&[
@@ -1211,11 +1230,20 @@ fn base_capabilities_for_fem_engine(engine: FemEngine) -> BackendCapabilities {
                 QuantityId::HAni,
                 QuantityId::HDmi,
                 QuantityId::HMel,
+                QuantityId::U,
+                QuantityId::UDot,
+                QuantityId::Eps,
+                QuantityId::Sigma,
                 QuantityId::EdenEx,
                 QuantityId::EdenDemag,
                 QuantityId::EdenExt,
                 QuantityId::EdenAni,
                 QuantityId::EdenDmi,
+                QuantityId::EdenEl,
+                QuantityId::EdenMel,
+                QuantityId::EdenKinEl,
+                QuantityId::OmegaRot,
+                QuantityId::SigmaRot,
                 QuantityId::EdenTotal,
             ]),
             snapshot_quantities: quantity_names(&[
@@ -2312,16 +2340,15 @@ mod tensor_projection_capability_tests {
         assert!(resolve(available, request, QuantityMaterializationCapability::Materialized, &[carrier]).is_empty());
         assert!(!spec.interactive_preview && !spec.supports_preview_2d && !spec.supports_preview_3d);
 
-        // SymmetricVoigt6 tensors (`eps`, `sigma`) expose 8 algebraic projections while keeping
-        // interactive preview disabled until PR-7 mechanical carrier materialization.
+        // SymmetricVoigt6 tensors (`eps`, `sigma`) are UI-exposed and expose 8 algebraic projections
+        // (xx, yy, zz, yz, xz, xy, trace, von_mises) through resolved projection capabilities.
         for voigt_id in ["eps", "sigma"] {
             let voigt_spec = fullmag_quantities::quantity_spec(voigt_id).unwrap();
             assert_eq!(voigt_spec.shape, fullmag_quantities::QuantityShape::TensorField);
             assert_eq!(voigt_spec.n_comp, 6);
             assert_eq!(voigt_spec.tensor_projections().len(), 8);
+            assert!(voigt_spec.ui_exposed);
             assert!(!voigt_spec.interactive_preview && !voigt_spec.supports_preview_2d && !voigt_spec.supports_preview_3d);
-            let mut exposed_spec = voigt_spec.clone();
-            exposed_spec.ui_exposed = true;
             let voigt_carrier = FieldCarrierDescriptor {
                 carrier_id: "mech_mesh".into(), carrier_fingerprint: "mech_fp".into(),
                 scope: "mechanical_domain".into(), scope_kind: "mechanical_domain".into(), scope_id: None,
@@ -2330,7 +2357,7 @@ mod tensor_projection_capability_tests {
             };
             assert_eq!(
                 resolve_quantity_projection_capabilities(
-                    &exposed_spec,
+                    voigt_spec,
                     available,
                     request,
                     QuantityMaterializationCapability::Materialized,

@@ -260,31 +260,102 @@ export function estimateFdmCuboidCarrierPeakBytes(count: number): number {
   );
 }
 
+export function applyMechanicalWarpToFdmMatrices({
+  matrices,
+  cellIndices,
+  displacementField,
+  warpScale,
+}: {
+  matrices: Float32Array;
+  cellIndices: Uint32Array;
+  displacementField: DecodedFieldVector | null | undefined;
+  warpScale: number;
+}): Float32Array {
+  if (
+    !Number.isFinite(warpScale) ||
+    warpScale <= 0 ||
+    !displacementField ||
+    displacementField.nComp !== 3 ||
+    displacementField.pointCount <= 0
+  ) {
+    return matrices;
+  }
+  const warped = new Float32Array(matrices);
+  const count = cellIndices.length;
+  const { nodeIndices, pointCount, values } = displacementField;
+  let cellToLocal: Map<number, number> | null = null;
+  if (nodeIndices && nodeIndices.length === pointCount) {
+    cellToLocal = new Map<number, number>();
+    for (let local = 0; local < pointCount; local += 1) {
+      const globalCell = nodeIndices[local];
+      if (globalCell !== undefined) cellToLocal.set(globalCell, local);
+    }
+  }
+  for (let index = 0; index < count; index += 1) {
+    const cellIndex = cellIndices[index] ?? 0;
+    const localIdx = cellToLocal ? cellToLocal.get(cellIndex) : cellIndex;
+    if (localIdx === undefined || localIdx < 0 || localIdx >= pointCount) {
+      continue;
+    }
+    const uOff = localIdx * 3;
+    const mOff = index * 16;
+    const ux = values[uOff] ?? 0;
+    const uy = values[uOff + 1] ?? 0;
+    const uz = values[uOff + 2] ?? 0;
+    if (Number.isFinite(ux) && Number.isFinite(uy) && Number.isFinite(uz)) {
+      warped[mOff + 12] = (warped[mOff + 12] ?? 0) + warpScale * ux;
+      warped[mOff + 13] = (warped[mOff + 13] ?? 0) + warpScale * uy;
+      warped[mOff + 14] = (warped[mOff + 14] ?? 0) + warpScale * uz;
+    }
+  }
+  return warped;
+}
+
 export function prepareFdmCuboidInstanceMatrices(
   model: FdmCuboidInstanceModel,
   instanceOrdinals: Uint32Array | null | undefined,
   revisionSeed = "fdm-cuboids",
+  mechanicalWarp?: {
+    displacementField: DecodedFieldVector | null | undefined;
+    warpScale: number;
+  },
 ): FdmCuboidPreparedInstances {
   const count = instanceOrdinals?.length ?? model.count;
   const ordinals = instanceOrdinals
     ? new Uint32Array(instanceOrdinals)
     : Uint32Array.from({ length: count }, (_, index) => index);
   const cellIndices = new Uint32Array(count);
-  const matrices = new Float32Array(count * 16);
+  const baseMatrices = new Float32Array(count * 16);
   for (let index = 0; index < count; index += 1) {
     const sourceInstance = ordinals[index] ?? 0;
     const cellIndex = model.cellIndices[sourceInstance] ?? 0;
     cellIndices[index] = cellIndex;
-    matrices.set(
+    baseMatrices.set(
       model.matrices.subarray(sourceInstance * 16, sourceInstance * 16 + 16),
       index * 16,
     );
   }
+  const hasWarp = Boolean(
+    mechanicalWarp &&
+      mechanicalWarp.warpScale > 0 &&
+      mechanicalWarp.displacementField?.nComp === 3,
+  );
+  const matrices = hasWarp
+    ? applyMechanicalWarpToFdmMatrices({
+        matrices: baseMatrices,
+        cellIndices,
+        displacementField: mechanicalWarp!.displacementField,
+        warpScale: mechanicalWarp!.warpScale,
+      })
+    : baseMatrices;
+  const warpSuffix = hasWarp
+    ? `:warp=${mechanicalWarp!.warpScale}:${mechanicalWarp!.displacementField!.pointCount}`
+    : "";
   const membershipContentRevision = resolveFdmCuboidMembershipRevision(cellIndices);
   const membershipRevision = `${revisionSeed}:${membershipContentRevision}`;
   return {
     cellIndices,
-    contentRevision: `${revisionSeed}:${model.matrixContentRevision}:${membershipContentRevision.slice("membership:".length)}`,
+    contentRevision: `${revisionSeed}:${model.matrixContentRevision}:${membershipContentRevision.slice("membership:".length)}${warpSuffix}`,
     count,
     matrices,
     membershipRevision,

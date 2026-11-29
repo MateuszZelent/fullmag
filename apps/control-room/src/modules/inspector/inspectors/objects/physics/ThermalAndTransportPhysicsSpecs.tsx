@@ -13,7 +13,62 @@ import {
   TEMPERATURE_UNITS,
 } from "../../../panels/model-roots/SpecInspectorHost";
 import type { InspectorRowSpec } from "../../../template";
+import { ElasticityModuleCard } from "./ElasticityModuleCard";
+import { MagnetoelasticModuleCard } from "./MagnetoelasticModuleCard";
 import { asJsonRecord, type PhysicsModuleDraft } from "./physicsShared";
+
+export function buildElasticityAndMagnetoelasticObjectParams(
+  draft: PhysicsModuleDraft,
+): JsonObject | null {
+  if (draft.moduleKind === "elasticity") {
+    const stiffness: JsonObject =
+      draft.elasticSymmetry === "isotropic"
+        ? { symmetry: "isotropic", lambda_pa: draft.c12, mu_pa: draft.c44 }
+        : {
+            symmetry: "cubic",
+            c11_pa: draft.c11,
+            c12_pa: draft.c12,
+            c44_pa: draft.c44,
+          };
+    const damping: JsonObject =
+      draft.elasticDampingKind === "rayleigh"
+        ? {
+            kind: "rayleigh",
+            alpha_r_per_s: draft.elasticRayleighAlphaPerS,
+            beta_r_s: draft.elasticRayleighBetaS,
+          }
+        : { kind: "none" };
+    return {
+      density_kg_m3: draft.elasticDensityKgM3,
+      stiffness,
+      damping,
+      thermal_bath_enabled: draft.elasticThermalBathEnabled,
+    };
+  }
+  if (draft.moduleKind === "magnetoelastic") {
+    const law: JsonObject =
+      draft.melLawKind === "isotropic"
+        ? {
+            kind: "isotropic",
+            name: `${draft.objectId ?? "object"}_mel`,
+            lambda_s: draft.melLambdaS,
+          }
+        : {
+            kind: "cubic",
+            name: `${draft.objectId ?? "object"}_mel`,
+            b1: draft.b1,
+            b2: draft.b2,
+          };
+    return {
+      law,
+      include_lattice_rotation: draft.melIncludeLatticeRotation,
+      include_shape_rotation: false,
+      include_barnett_gyromagnetic: false,
+      anisotropy_reference: draft.melAnisotropyReference,
+    };
+  }
+  return null;
+}
 
 export interface ScopedModuleLink {
   id: string;
@@ -112,6 +167,74 @@ export function buildThermalElasticAndPbcRows(
   sceneStudy: unknown,
 ): InspectorRowSpec<PhysicsModuleDraft>[] {
   return [
+    /* Continuum Elasticity interactive module card */
+    {
+      type: "custom",
+      wide: true,
+      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "elasticity",
+      render: ({ draft: d, setField }) => (
+        <ElasticityModuleCard
+          value={{
+            symmetry: d.elasticSymmetry,
+            densityKgM3: d.elasticDensityKgM3,
+            c11: d.c11,
+            c12: d.c12,
+            c44: d.c44,
+            dampingKind: d.elasticDampingKind,
+            rayleighAlphaPerS: d.elasticRayleighAlphaPerS,
+            rayleighBetaS: d.elasticRayleighBetaS,
+            thermalBathEnabled: d.elasticThermalBathEnabled,
+          }}
+          onChange={(patch) => {
+            if (patch.symmetry !== undefined) setField("elasticSymmetry", patch.symmetry);
+            if (patch.densityKgM3 !== undefined) setField("elasticDensityKgM3", patch.densityKgM3);
+            if (patch.c11 !== undefined) setField("c11", patch.c11);
+            if (patch.c12 !== undefined) setField("c12", patch.c12);
+            if (patch.c44 !== undefined) setField("c44", patch.c44);
+            if (patch.dampingKind !== undefined) setField("elasticDampingKind", patch.dampingKind);
+            if (patch.rayleighAlphaPerS !== undefined) {
+              setField("elasticRayleighAlphaPerS", patch.rayleighAlphaPerS);
+            }
+            if (patch.rayleighBetaS !== undefined) {
+              setField("elasticRayleighBetaS", patch.rayleighBetaS);
+            }
+            if (patch.thermalBathEnabled !== undefined) {
+              setField("elasticThermalBathEnabled", patch.thermalBathEnabled);
+            }
+          }}
+        />
+      ),
+    },
+    /* Magnetoelastic interactive module card */
+    {
+      type: "custom",
+      wide: true,
+      showWhen: (d: PhysicsModuleDraft) => d.moduleKind === "magnetoelastic",
+      render: ({ draft: d, setField }) => (
+        <MagnetoelasticModuleCard
+          value={{
+            lawKind: d.melLawKind,
+            b1: d.b1,
+            b2: d.b2,
+            lambdaS: d.melLambdaS,
+            includeLatticeRotation: d.melIncludeLatticeRotation,
+            anisotropyReference: d.melAnisotropyReference,
+          }}
+          onChange={(patch) => {
+            if (patch.lawKind !== undefined) setField("melLawKind", patch.lawKind);
+            if (patch.b1 !== undefined) setField("b1", patch.b1);
+            if (patch.b2 !== undefined) setField("b2", patch.b2);
+            if (patch.lambdaS !== undefined) setField("melLambdaS", patch.lambdaS);
+            if (patch.includeLatticeRotation !== undefined) {
+              setField("melIncludeLatticeRotation", patch.includeLatticeRotation);
+            }
+            if (patch.anisotropyReference !== undefined) {
+              setField("melAnisotropyReference", patch.anisotropyReference);
+            }
+          }}
+        />
+      ),
+    },
     /* Magnetoelastic (with all 6 Voigt strain components!) */
     {
       key: "b1",

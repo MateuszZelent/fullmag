@@ -93,6 +93,7 @@ import {
 } from "./physicsShared";
 import {
   applyThermalOrPbcStudyPatch,
+  buildElasticityAndMagnetoelasticObjectParams,
   buildThermalElasticAndPbcRows,
 } from "./ThermalAndTransportPhysicsSpecs";
 
@@ -669,6 +670,7 @@ export function PhysicsModuleInspectorPanel({
                   const params: JsonObject =
                     buildAnisotropyObjectParams(draft) ??
                     buildExchangeOrDmiObjectParams(draft) ??
+                    buildElasticityAndMagnetoelasticObjectParams(draft) ??
                     {};
 
                   await runAuthoringMutationWithHistory(

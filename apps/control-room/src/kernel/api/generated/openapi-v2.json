@@ -14259,6 +14259,14 @@
                   "null"
                 ]
               },
+              "mode_hybridization_index": {
+                "description": "Dimensionless phonon participation / hybridization index chi_ph in [0, 1].",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
               "raw_mode_index": {
                 "format": "int64",
                 "minimum": 0,
@@ -16116,6 +16124,14 @@
           },
           {
             "properties": {
+              "branch_id": {
+                "format": "int64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "candidate_identity": {
                 "oneOf": [
                   {
@@ -16145,6 +16161,14 @@
                 ]
               },
               "frequency_hz": {
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "mode_hybridization_index": {
+                "description": "Dimensionless phonon participation / hybridization index chi_ph in [0, 1].",
                 "format": "double",
                 "type": [
                   "number",
@@ -16382,6 +16406,14 @@
                   "null"
                 ]
               },
+              "mode_hybridization_index": {
+                "description": "Dimensionless phonon participation / hybridization index chi_ph in [0, 1].",
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
               "point_id": {
                 "description": "Stable response-point identity; `frequency_index` is presentation order only.",
                 "type": [
@@ -16527,6 +16559,14 @@
                 ]
               },
               "frequency_real_hz": {
+                "format": "double",
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "mode_hybridization_index": {
+                "description": "Dimensionless phonon participation / hybridization index chi_ph in [0, 1].",
                 "format": "double",
                 "type": [
                   "number",
@@ -16693,6 +16733,14 @@
               "mode_field_resource_key": {
                 "type": [
                   "string",
+                  "null"
+                ]
+              },
+              "mode_hybridization_index": {
+                "description": "Dimensionless phonon participation / hybridization index chi_ph in [0, 1].",
+                "format": "double",
+                "type": [
+                  "number",
                   "null"
                 ]
               },
@@ -29630,6 +29678,14 @@
           "spin_flow_x",
           "spin_flow_y",
           "spin_flow_z",
+          "xx",
+          "yy",
+          "zz",
+          "yz",
+          "xz",
+          "xy",
+          "trace",
+          "von_mises",
           "x",
           "y",
           "z",
@@ -73674,7 +73730,7 @@
             }
           },
           {
-            "description": "Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy",
+            "description": "Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy | elasticity | magnetoelastic",
             "in": "path",
             "name": "interaction_kind",
             "required": true,
@@ -73718,7 +73774,7 @@
             }
           },
           {
-            "description": "Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy",
+            "description": "Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy | elasticity | magnetoelastic",
             "in": "path",
             "name": "interaction_kind",
             "required": true,
@@ -73756,6 +73812,9 @@
           },
           "404": {
             "description": "No active workspace or object not found"
+          },
+          "422": {
+            "description": "Physical mechanics validation failed"
           }
         },
         "tags": [

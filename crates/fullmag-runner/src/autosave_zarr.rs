@@ -98,6 +98,12 @@ impl ZarrAutosaveWriter {
             let path = current.path.join("fields").join(quantity).join(".zattrs");
             if path.is_file() {
                 update_json_property(&path, "provenance", provenance.clone())?;
+                if let Ok(bytes) = fs::read(&path) {
+                    if let Ok(mut attrs) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        enrich_mechanical_zarr_attrs(&mut attrs, quantity, Some(provenance));
+                        write_json(&path, &attrs)?;
+                    }
+                }
             }
         }
         if !current.manifest.table_quantities.is_empty() {
@@ -295,6 +301,11 @@ impl AutosaveTargetWriter for ZarrAutosaveWriter {
             if let Some(provenance) = current.manifest.provenance.clone() {
                 attrs["provenance"] = provenance;
             }
+            enrich_mechanical_zarr_attrs(
+                &mut attrs,
+                quantity,
+                current.manifest.provenance.as_ref(),
+            );
             if let Err(error) = write_json(&field.join(".zattrs"), &attrs) {
                 return Err(record_append_failure(current, error));
             }
@@ -425,6 +436,55 @@ pub(crate) fn write_json_atomic(path: &Path, value: &impl serde::Serialize) -> R
 }
 
 /// Atomically replace metadata while preserving exact bytes for rollback.
+/// Canonical `.zattrs` enrichment for mechanical & magnetoelastic Zarr field arrays.
+///
+/// Follows `docs/specs/output-naming-policy-magnetoelastic-v1.md`:
+/// - `carrier_domain = "mechanical_domain"`
+/// - `voigt_order = ["xx", "yy", "zz", "yz", "xz", "xy"]` for 6-component symmetric Voigt tensors
+/// - `strain_storage = "tensor"` for strain `eps` (tensor shear $\varepsilon_{yz}$, never $2\varepsilon_{yz}$)
+/// - `mech_node_indices` copied from `provenance.fem_mech_submesh_node_indices` when available
+pub(crate) fn enrich_mechanical_zarr_attrs(
+    attrs: &mut serde_json::Value,
+    quantity: &str,
+    provenance: Option<&serde_json::Value>,
+) {
+    let spec = fullmag_quantities::quantity_spec(quantity);
+    let is_mech_carrier = matches!(
+        quantity,
+        "u" | "u_dot" | "eps" | "sigma" | "eden_el" | "eden_mel" | "eden_kin_el" | "omega_rot" | "sigma_rot"
+    ) || spec.is_some_and(|s| s.domain == fullmag_quantities::QuantityDomain::MechanicalDomain)
+        || attrs
+            .get("scope")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s == "mech_submesh");
+    if !is_mech_carrier {
+        return;
+    }
+    let Some(obj) = attrs.as_object_mut() else {
+        return;
+    };
+    obj.insert("carrier_domain".into(), json!("mechanical_domain"));
+    if matches!(quantity, "eps" | "sigma")
+        || spec
+            .and_then(|s| s.tensor_descriptor())
+            .is_some_and(|t| t.supports_symmetric_voigt_6_projections())
+    {
+        obj.insert(
+            "voigt_order".into(),
+            json!(["xx", "yy", "zz", "yz", "xz", "xy"]),
+        );
+    }
+    if quantity == "eps" {
+        obj.insert("strain_storage".into(), json!("tensor"));
+    }
+    if let Some(indices) = provenance
+        .and_then(|p| p.get("fem_mech_submesh_node_indices"))
+        .filter(|v| v.as_array().is_some_and(|arr| !arr.is_empty()))
+    {
+        obj.insert("mech_node_indices".into(), indices.clone());
+    }
+}
+
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     // Each concurrent publication must own its temporary file.
     let temporary = path.with_extension(format!(

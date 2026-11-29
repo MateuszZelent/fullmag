@@ -2236,6 +2236,19 @@ pub(crate) fn resolve_fem_node_mapping(
     }
     let spec = quantity_spec(quantity_id)
         .ok_or_else(|| ApiError::not_found(format!("unknown spatial quantity '{quantity_id}'")))?;
+    if spec.domain == fullmag_quantities::QuantityDomain::MechanicalDomain {
+        let mapping = super::field_resolution::fem_mechanical_node_indices(mesh).ok_or_else(|| {
+            ApiError::conflict(format!(
+                "compact field '{quantity_id}' has no resolvable mechanical-node mapping"
+            ))
+        })?;
+        if mapping.len() != point_count {
+            return Err(ApiError::conflict(format!(
+                "compact field '{quantity_id}' length does not match the FEM mechanical-node mapping"
+            )));
+        }
+        return Ok(EntityMapping::ExplicitLocalToGlobal(mapping));
+    }
     if spec.domain.as_str() != "magnetic_only" {
         return Err(ApiError::conflict(format!(
             "field '{quantity_id}' length does not match the FEM node layout"
@@ -2520,15 +2533,39 @@ fn resolve_spatial_field_metadata<'a>(
             ApiError::conflict(format!("field '{quantity_id}' has no FEM topology carrier"))
         })?;
         let topology_fingerprint = mesh.topology_fingerprint().to_owned();
+        let is_mech_submesh = spec.domain == fullmag_quantities::QuantityDomain::MechanicalDomain
+            || snapshot
+                .latest_fields
+                .get(quantity_id)
+                .and_then(|raw| raw.get("scope"))
+                .and_then(serde_json::Value::as_str)
+                == Some("mech_submesh");
+        let mech_explicit_mapping = if is_mech_submesh {
+            super::field_resolution::fem_mechanical_node_indices_for_snapshot(
+                snapshot,
+                mesh,
+                quantity_id,
+            )
+            .filter(|indices| indices.len() == point_count)
+        } else {
+            None
+        };
         let location = if matches!(source_kind, SpatialFieldSourceKind::Materialized)
             && super::field_resolution::current_fem_damping_uses_nodes(snapshot, quantity_id) {
             QuantityLocation::Node
         } else { spec.location };
+        if let Some(mech_indices) = mech_explicit_mapping {
+            SpatialFieldCarrier::FemNodes {
+                topology: mesh,
+                topology_fingerprint,
+                mapping: EntityMapping::ExplicitLocalToGlobal(mech_indices),
+            }
+        } else {
         match location {
             QuantityLocation::Cell
                 if matches!(source_kind, SpatialFieldSourceKind::Materialized | SpatialFieldSourceKind::Preview)
                     && point_count == mesh.nodes.len()
-                    && current_fem_nodal_projection_kind(snapshot, quantity_id).is_some() =>
+                    && (is_mech_submesh || current_fem_nodal_projection_kind(snapshot, quantity_id).is_some()) =>
             {
                 SpatialFieldCarrier::FemNodes {
                     topology: mesh, topology_fingerprint,
@@ -2574,6 +2611,7 @@ fn resolve_spatial_field_metadata<'a>(
                     "global quantity '{quantity_id}' has no spatial FEM carrier"
                 )));
             }
+        }
         }
     };
     let field = ResolvedSpatialField {

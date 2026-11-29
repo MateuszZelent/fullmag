@@ -9107,6 +9107,11 @@ export interface components {
         FrequencyDomainBranchPointPayload: components["schemas"]["FrequencyDomainArtifactExtras"] & {
             /** Format: double */
             frequency_hz?: number | null;
+            /**
+             * Format: double
+             * @description Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+             */
+            mode_hybridization_index?: number | null;
             /** Format: int64 */
             raw_mode_index?: number | null;
             /** Format: int64 */
@@ -9485,12 +9490,19 @@ export interface components {
             reason_code: string;
         };
         FrequencyDomainModeArtifactPayload: components["schemas"]["FrequencyDomainArtifactExtras"] & {
+            /** Format: int64 */
+            branch_id?: number | null;
             candidate_identity?: null | components["schemas"]["FrequencyDomainCandidateIdentityPayload"];
             component_basis?: string | null;
             engine_id?: string | null;
             fields_available?: boolean | null;
             /** Format: double */
             frequency_hz?: number | null;
+            /**
+             * Format: double
+             * @description Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+             */
+            mode_hybridization_index?: number | null;
             /** Format: int64 */
             raw_mode_index?: number | null;
             /** Format: int64 */
@@ -9538,6 +9550,11 @@ export interface components {
             frequency_hz?: number | null;
             /** Format: int64 */
             frequency_index?: number | null;
+            /**
+             * Format: double
+             * @description Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+             */
+            mode_hybridization_index?: number | null;
             /** @description Stable response-point identity; `frequency_index` is presentation order only. */
             point_id?: string | null;
         };
@@ -9565,6 +9582,11 @@ export interface components {
             frequency_hz?: number | null;
             /** Format: double */
             frequency_real_hz?: number | null;
+            /**
+             * Format: double
+             * @description Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+             */
+            mode_hybridization_index?: number | null;
             /** @description Stable mode identity within a spectrum sample. */
             mode_id?: string | null;
             /** Format: int64 */
@@ -9601,6 +9623,11 @@ export interface components {
             mode_field_available?: boolean | null;
             mode_field_id?: string | null;
             mode_field_resource_key?: string | null;
+            /**
+             * Format: double
+             * @description Dimensionless phonon participation / hybridization index chi_ph in [0, 1].
+             */
+            mode_hybridization_index?: number | null;
             mode_id: string;
             /** Format: int64 */
             raw_mode_index: number;
@@ -12829,7 +12856,7 @@ export interface components {
             padding_m: number;
         };
         /** @enum {string} */
-        PlanarFieldComponent: "c0" | "c1" | "c2" | "c3" | "c4" | "c5" | "c6" | "c7" | "c8" | "frobenius" | "spin_flow_x" | "spin_flow_y" | "spin_flow_z" | "x" | "y" | "z" | "u" | "v" | "normal" | "magnitude" | "in_plane_magnitude" | "orientation";
+        PlanarFieldComponent: "c0" | "c1" | "c2" | "c3" | "c4" | "c5" | "c6" | "c7" | "c8" | "frobenius" | "spin_flow_x" | "spin_flow_y" | "spin_flow_z" | "xx" | "yy" | "zz" | "yz" | "xz" | "xy" | "trace" | "von_mises" | "x" | "y" | "z" | "u" | "v" | "normal" | "magnitude" | "in_plane_magnitude" | "orientation";
         PlanarFieldFrameResource: {
             /** @description Sampled u/v window; equals `full_bounds_uv_m` without a window. */
             bounds_uv_m: number[];
@@ -31951,7 +31978,7 @@ export interface operations {
             path: {
                 /** @description Canonical scene object id */
                 object_id: string;
-                /** @description Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy */
+                /** @description Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy | elasticity | magnetoelastic */
                 interaction_kind: string;
             };
             cookie?: never;
@@ -31986,7 +32013,7 @@ export interface operations {
             path: {
                 /** @description Canonical scene object id */
                 object_id: string;
-                /** @description Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy */
+                /** @description Object interaction kind: exchange | demag | interfacial_dmi | bulk_dmi | uniaxial_anisotropy | cubic_anisotropy | elasticity | magnetoelastic */
                 interaction_kind: string;
             };
             cookie?: never;
@@ -32015,6 +32042,13 @@ export interface operations {
             };
             /** @description No active workspace or object not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Physical mechanics validation failed */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

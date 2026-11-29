@@ -21,6 +21,7 @@ import {
 } from "react";
 import { BoxGeometry, BufferAttribute, BufferGeometry, type Camera, InstancedBufferAttribute, InstancedMesh, MeshBasicMaterial, MeshLambertMaterial, MeshStandardMaterial, Raycaster, Vector2, Vector3 } from "three";
 import { useBatchedInvalidate } from "../viewport3dBatchedInvalidate";
+import { useViewport3DCommandState } from "../viewport3dStore";
 
 import {
   RENDER_POLICIES,
@@ -923,6 +924,15 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
     [regionOverlays, selectedObjectId, selectedRegionId],
   );
   const model = instanceModel ?? null;
+  const mechanicalWarpScale = useViewport3DCommandState().widgets.mechanicalWarpScale;
+  const isAirboxCarrier = carrierId === "airbox" || fieldVector?.scopeKind === "airbox";
+  const mechanicalDisplacementField =
+    !isAirboxCarrier &&
+    mechanicalWarpScale > 0 &&
+    fieldVector?.quantityId === "u" &&
+    fieldVector.nComp === 3
+      ? fieldVector
+      : null;
   const preparedInstances = useMemo(
     () =>
       model
@@ -930,9 +940,15 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
             model,
             geometryScopeOrdinals,
             carrierId,
+            mechanicalDisplacementField
+              ? {
+                  displacementField: mechanicalDisplacementField,
+                  warpScale: mechanicalWarpScale,
+                }
+              : undefined,
           )
         : null,
-    [carrierId, geometryScopeOrdinals, model],
+    [carrierId, geometryScopeOrdinals, mechanicalDisplacementField, mechanicalWarpScale, model],
   );
   const rawInspectListenerEnabled = shouldAttachFdmCuboidInspectListener({
     inspectEnabled,

@@ -160,26 +160,22 @@ function ObjectPhysicsMatrixInspectorPanel({
     (
       kind: ObjectInteractionToggleRow["kind"],
     ): { writable: boolean; reason: string | null } => {
-      if (kind === "magnetoelastic") {
-        if (interactionDiscretization === "fdm") {
-          return {
-            writable: false,
-            reason:
-              "Magnetoelastic coupling is not applicable to the executable FDM lane; use a qualified FEM lane.",
-          };
-        }
-        return {
-          writable: false,
-          reason:
-            "Magnetoelastic coupling is backend-supported in FEM prescribed-strain plans, but browser strain-resource authoring is deferred.",
-        };
-      }
       if (interactionDiscretization === "unknown") {
         return {
           writable: false,
           reason:
             "Physics interaction lane is unresolved; resolve FDM or FEM before editing.",
         };
+      }
+      if (kind === "magnetoelastic") {
+        const role = (sceneObj as Record<string, unknown> | undefined)?.role;
+        if (typeof role === "string" && role !== "magnet") {
+          return {
+            writable: false,
+            reason:
+              "Magnetoelastic coupling requires a ferromagnetic (magnet) body; non-magnetic solids support Elasticity only.",
+          };
+        }
       }
       const opId = activeLaneOperationIdForModule(kind);
       if (opId && activeLane) {
@@ -199,7 +195,7 @@ function ObjectPhysicsMatrixInspectorPanel({
       }
       return { writable: true, reason: null };
     },
-    [activeLane, interactionDiscretization, studyRec],
+    [activeLane, interactionDiscretization, sceneObj, studyRec],
   );
 
   const interactions = useMemo<readonly ObjectInteractionToggleRow[]>(() => {
@@ -239,17 +235,18 @@ function ObjectPhysicsMatrixInspectorPanel({
         subtitle: "Bloch-type B20 chiral exchange Dbulk (m · ∇ × m)",
         required: false,
       },
-      ...(interactionDiscretization === "fdm"
-        ? []
-        : [
-            {
-              kind: "magnetoelastic" as const,
-              label: "Magnetoelastic coupling",
-              subtitle:
-                "Villari / magnetostrictive coupling B1, B2 & Voigt strain",
-              required: false,
-            },
-          ]),
+      {
+        kind: "elasticity",
+        label: "Continuum elasticity",
+        subtitle: "Elastic stiffness tensor C_ijkl, density ρ, and mechanical damping",
+        required: false,
+      },
+      {
+        kind: "magnetoelastic",
+        label: "Magnetoelastic coupling",
+        subtitle: "Bidirectional magnetostrictive coupling B1, B2 & Melcher lattice rotation",
+        required: false,
+      },
     ];
 
     return defs.map((def) => {
@@ -269,7 +266,6 @@ function ObjectPhysicsMatrixInspectorPanel({
       };
     });
   }, [
-    interactionDiscretization,
     matProps,
     resolveRowDisabledReason,
     sceneObj,

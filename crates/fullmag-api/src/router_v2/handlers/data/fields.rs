@@ -1470,6 +1470,8 @@ fn insert_field_headers(
         ComponentSelection::Magnitude => "magnitude".to_string(),
         ComponentSelection::Frobenius => "frobenius".to_string(),
         ComponentSelection::SpinFlow(spin) => format!("spin_flow_{}", ["x", "y", "z"][*spin]),
+        ComponentSelection::Trace => "trace".to_string(),
+        ComponentSelection::VonMises => "von_mises".to_string(),
         ComponentSelection::MagnitudeSquared => "magnitude_squared".to_string(),
         ComponentSelection::AbsIndex(i) => format!("abs_c{}", i),
         ComponentSelection::Index(i) => format!("c{}", i),
@@ -3051,10 +3053,8 @@ fn target_quantity_support(
         return (false, Some("quantity_not_supported"));
     }
     match spec.domain {
-        fullmag_quantities::QuantityDomain::MechanicalDomain => {
-            return (false, Some("mechanical_domain_not_yet_materialized"));
-        }
-        fullmag_quantities::QuantityDomain::MagneticOnly => {
+        fullmag_quantities::QuantityDomain::MechanicalDomain
+        | fullmag_quantities::QuantityDomain::MagneticOnly => {
             if scope_kind == "airbox" {
                 return (false, Some("quantity_domain_mismatch"));
             }
@@ -3236,12 +3236,8 @@ pub async fn get_field_meta(
     let unit = quantity_unit(quantity_id).to_string();
     if let Some(spec) = spec {
         match spec.domain {
-            fullmag_quantities::QuantityDomain::MechanicalDomain => {
-                return Err(ApiError::unprocessable(format!(
-                    "mechanical_domain_not_yet_materialized: field '{quantity_id}' mechanical domain is not yet materialized"
-                )));
-            }
-            fullmag_quantities::QuantityDomain::MagneticOnly => {
+            fullmag_quantities::QuantityDomain::MechanicalDomain
+            | fullmag_quantities::QuantityDomain::MagneticOnly => {
                 if query.scope_kind.as_deref() == Some("airbox") {
                     return Err(ApiError::unprocessable(format!(
                         "unsupported_scope: field '{quantity_id}' is not available on airbox scope"
@@ -3989,17 +3985,6 @@ fn resolve_field_scope(
     resolved_field: Option<&ResolvedSpatialField<'_>>,
 ) -> Result<Option<ResolvedFieldScope>, ApiError> {
     let quantity_domain = quantity_spec(quantity_id).map(|spec| spec.domain);
-    if let Some(domain) = quantity_domain {
-        match domain {
-            fullmag_quantities::QuantityDomain::MechanicalDomain => {
-                return Err(ApiError::unprocessable(format!(
-                    "mechanical_domain_not_yet_materialized: field '{quantity_id}' mechanical domain is not yet materialized"
-                )));
-            }
-            fullmag_quantities::QuantityDomain::MagneticOnly
-            | fullmag_quantities::QuantityDomain::FullDomain => {}
-        }
-    }
     let geometry_scope = resolve_field_geometry_scope(query)?;
     let Some(scope_kind) = query
         .scope_kind
@@ -4009,8 +3994,24 @@ fn resolve_field_scope(
     else {
         return Ok(None);
     };
-    if scope_kind == "full" {
+    if scope_kind == "full"
+        || (scope_kind == "mechanical_domain"
+            && quantity_domain == Some(fullmag_quantities::QuantityDomain::MechanicalDomain))
+    {
         return Ok(None);
+    }
+    if scope_kind == "airbox"
+        && matches!(
+            quantity_domain,
+            Some(
+                fullmag_quantities::QuantityDomain::MechanicalDomain
+                    | fullmag_quantities::QuantityDomain::MagneticOnly
+            )
+        )
+    {
+        return Err(ApiError::unprocessable(format!(
+            "unsupported_scope: field '{quantity_id}' is not available on airbox scope"
+        )));
     }
     if let Some(ResolvedSpatialField {
         carrier:
@@ -4357,19 +4358,16 @@ fn resolve_fdm_field_scope_from_carrier(
     };
     if let Some(spec) = quantity_spec(quantity_id) {
         match spec.domain {
-            fullmag_quantities::QuantityDomain::MechanicalDomain => {
-                return Err(ApiError::unprocessable(format!(
-                    "mechanical_domain_not_yet_materialized: field '{quantity_id}' mechanical domain is not yet materialized"
-                )));
-            }
-            fullmag_quantities::QuantityDomain::MagneticOnly
+            fullmag_quantities::QuantityDomain::MechanicalDomain
+            | fullmag_quantities::QuantityDomain::MagneticOnly
                 if domain == ResolvedFieldScopeDomain::Air =>
             {
                 return Err(ApiError::unprocessable(format!(
                     "unsupported_scope: field '{quantity_id}' is not available on airbox grid scope"
                 )));
             }
-            fullmag_quantities::QuantityDomain::MagneticOnly
+            fullmag_quantities::QuantityDomain::MechanicalDomain
+            | fullmag_quantities::QuantityDomain::MagneticOnly
             | fullmag_quantities::QuantityDomain::FullDomain => {}
         }
     }
@@ -5794,10 +5792,16 @@ async fn get_field_vector_unfenced(
             Some(_) => FieldVectorIndexing::ExplicitNodeIndices,
             None => FieldVectorIndexing::FullDomain,
         });
+    let is_mechanical_domain = quantity_spec(quantity_id)
+        .is_some_and(|spec| spec.domain == fullmag_quantities::QuantityDomain::MechanicalDomain);
     let scope_kind_for_metadata = resolved_scope
         .as_ref()
         .map(|scope| scope.kind.as_str())
-        .unwrap_or("full");
+        .unwrap_or(if is_mechanical_domain {
+            "mechanical_domain"
+        } else {
+            "full"
+        });
     let scope_id_for_metadata = resolved_scope
         .as_ref()
         .and_then(|scope| scope.id.as_deref())
@@ -5805,6 +5809,8 @@ async fn get_field_vector_unfenced(
     let node_indices_token = field_node_indices_cache_token(field_node_indices_u32.as_deref());
     let membership_token = if airbox_field.is_some() {
         format!(":airbox_membership=active_cells.v1:{node_indices_token}")
+    } else if is_mechanical_domain {
+        format!(":mechanical_domain_v5:{scope_kind_for_metadata}:{node_indices_token}")
     } else if resolved_scope.as_ref().is_some_and(|scope| scope.domain == ResolvedFieldScopeDomain::Conductive) {
         format!(":conductor_membership={node_indices_token}")
     } else {
@@ -5835,6 +5841,8 @@ async fn get_field_vector_unfenced(
         ComponentSelection::Magnitude => "magnitude".to_string(),
         ComponentSelection::Frobenius => "frobenius".to_string(),
         ComponentSelection::SpinFlow(spin) => format!("spin_flow_{}", ["x", "y", "z"][*spin]),
+        ComponentSelection::Trace => "trace".to_string(),
+        ComponentSelection::VonMises => "von_mises".to_string(),
         ComponentSelection::MagnitudeSquared => "magnitude_squared".to_string(),
         ComponentSelection::AbsIndex(i) => format!("abs_c{}", i),
         ComponentSelection::Index(i) => format!("c{}", i),
@@ -5844,7 +5852,7 @@ async fn get_field_vector_unfenced(
         session_id.as_str(),
         field_revision,
         gen_revision,
-        &format!("{comp_key}:{scope_token}{sample_token}{snapshot_token}{topology_cache_token}{observation_token}"),
+        &format!("{comp_key}:{scope_token}{sample_token}{snapshot_token}{topology_cache_token}{membership_token}{observation_token}"),
     );
     {
         let mut proj_cache = state.quantity_data_plane.projection_cache.lock().await;
@@ -5896,33 +5904,97 @@ async fn get_field_vector_unfenced(
         scoped_grid
     };
 
-    let binary = if let (Some(topology_hash_bytes), Some(topology_hash)) =
-        (topology_hash_bytes, topology_hash.as_deref())
-    {
-        let indexing = field_indexing.unwrap_or(FieldVectorIndexing::FullDomain);
-        let metadata = FieldVectorBinaryMetadata {
-            domain_generation_id: &gen_id,
-            mesh_topology_revision: topology_revision,
-            mesh_topology_hash: topology_hash_bytes,
-            scope_kind: scope_kind_for_metadata,
-            scope_id: scope_id_for_metadata,
-            indexing,
-            node_indices: field_node_indices_u32.as_deref().unwrap_or(&[]),
+    let (binary, encoding_version, response_indexing, response_node_index_count) =
+        if is_mechanical_domain {
+            if let (Some(topology_hash_bytes), Some(topology_hash)) =
+                (topology_hash_bytes, topology_hash.as_deref())
+            {
+                let indexing = field_indexing.unwrap_or(FieldVectorIndexing::FullDomain);
+                let metadata = FieldVectorBinaryMetadata {
+                    domain_generation_id: if gen_id.is_empty() { "mechanical" } else { &gen_id },
+                    mesh_topology_revision: topology_revision,
+                    mesh_topology_hash: topology_hash_bytes,
+                    scope_kind: scope_kind_for_metadata,
+                    scope_id: scope_id_for_metadata,
+                    indexing,
+                    node_indices: field_node_indices_u32.as_deref().unwrap_or(&[]),
+                };
+                let binary = serialize_field_vector_binary_v5(
+                    quantity_id,
+                    out_n_comp,
+                    out_grid,
+                    &projected,
+                    &metadata,
+                    None,
+                )
+                .map_err(ApiError::internal)?;
+                debug_assert!(!topology_hash.is_empty());
+                (
+                    binary,
+                    5u8,
+                    Some(indexing),
+                    field_node_indices_u32.as_ref().map(Vec::len),
+                )
+            } else {
+                let metadata = FieldVectorBinaryMetadata {
+                    domain_generation_id: if gen_id.is_empty() { "mechanical" } else { &gen_id },
+                    mesh_topology_revision: 0,
+                    mesh_topology_hash: [0; 32],
+                    scope_kind: scope_kind_for_metadata,
+                    scope_id: scope_id_for_metadata,
+                    indexing: FieldVectorIndexing::LegacyCountOnly,
+                    node_indices: &[],
+                };
+                let binary = serialize_field_vector_binary_v5(
+                    quantity_id,
+                    out_n_comp,
+                    out_grid,
+                    &projected,
+                    &metadata,
+                    None,
+                )
+                .map_err(ApiError::internal)?;
+                (
+                    binary,
+                    5u8,
+                    Some(FieldVectorIndexing::LegacyCountOnly),
+                    Some(0),
+                )
+            }
+        } else if let (Some(topology_hash_bytes), Some(topology_hash)) =
+            (topology_hash_bytes, topology_hash.as_deref())
+        {
+            let indexing = field_indexing.unwrap_or(FieldVectorIndexing::FullDomain);
+            let metadata = FieldVectorBinaryMetadata {
+                domain_generation_id: &gen_id,
+                mesh_topology_revision: topology_revision,
+                mesh_topology_hash: topology_hash_bytes,
+                scope_kind: scope_kind_for_metadata,
+                scope_id: scope_id_for_metadata,
+                indexing,
+                node_indices: field_node_indices_u32.as_deref().unwrap_or(&[]),
+            };
+            let binary = serialize_field_vector_binary_v3(
+                quantity_id,
+                out_n_comp,
+                out_grid,
+                &projected,
+                &metadata,
+            )
+            .map_err(ApiError::internal)?;
+            debug_assert!(!topology_hash.is_empty());
+            (
+                binary,
+                3u8,
+                field_indexing,
+                field_node_indices_u32.as_ref().map(Vec::len),
+            )
+        } else {
+            let binary =
+                serialize_field_vector_binary_v2(quantity_id, out_n_comp, out_grid, &projected)
+                    .map_err(ApiError::internal)?;
+            (binary, 2u8, field_indexing, field_node_indices_u32.as_ref().map(Vec::len))
         };
-        let binary = serialize_field_vector_binary_v3(
-            quantity_id,
-            out_n_comp,
-            out_grid,
-            &projected,
-            &metadata,
-        )
-        .map_err(ApiError::internal)?;
-        debug_assert!(!topology_hash.is_empty());
-        binary
-    } else {
-        serialize_field_vector_binary_v2(quantity_id, out_n_comp, out_grid, &projected)
-            .map_err(ApiError::internal)?
-    };
 
     // P4: populate projection cache
     {
@@ -5945,10 +6017,10 @@ async fn get_field_vector_unfenced(
     );
     insert_field_vector_binary_headers(
         &mut resp,
-        if topology_hash.is_some() { 3 } else { 2 },
+        encoding_version,
         topology_hash.as_deref(),
-        field_indexing,
-        field_node_indices_u32.as_ref().map(Vec::len),
+        response_indexing,
+        response_node_index_count,
     );
     insert_field_vector_carrier_revision_header(&mut resp, carrier_revision);
     insert_scope_headers(&mut resp, resolved_scope.as_ref());
@@ -7515,6 +7587,8 @@ fn component_label(c: &ComponentSelection) -> String {
         ComponentSelection::Magnitude => "magnitude".into(),
         ComponentSelection::Frobenius => "frobenius".into(),
         ComponentSelection::SpinFlow(spin) => format!("spin_flow_{}", ["x", "y", "z"][*spin]),
+        ComponentSelection::Trace => "trace".into(),
+        ComponentSelection::VonMises => "von_mises".into(),
         ComponentSelection::MagnitudeSquared => "magnitude_squared".into(),
         ComponentSelection::AbsIndex(i) => format!("abs_c{}", i),
         ComponentSelection::Index(i) => format!("c{}", i),

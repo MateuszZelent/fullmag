@@ -259,6 +259,37 @@ export function hydratePhysicsModuleBaseline(input: {
       !selectedGraphModule,
   );
 
+  const stiffnessRec = asJsonRecord(params.stiffness);
+  const dampingRec = asJsonRecord(params.damping);
+  const lawRec = asJsonRecord(params.law);
+  const elasticSymmetryRaw =
+    typeof stiffnessRec?.symmetry === "string" ? stiffnessRec.symmetry : "cubic";
+  const elasticSymmetry = (
+    elasticSymmetryRaw === "isotropic" ||
+    elasticSymmetryRaw === "cubic" ||
+    elasticSymmetryRaw === "hexagonal" ||
+    elasticSymmetryRaw === "trigonal_3m" ||
+    elasticSymmetryRaw === "tetragonal_4mmm" ||
+    elasticSymmetryRaw === "orthorhombic" ||
+    elasticSymmetryRaw === "anisotropic_voigt_21"
+      ? elasticSymmetryRaw
+      : "cubic"
+  );
+  const dampingKindRaw =
+    typeof dampingRec?.kind === "string" ? dampingRec.kind : "none";
+  const elasticDampingKind = (
+    dampingKindRaw === "none" ||
+    dampingKindRaw === "mass_proportional" ||
+    dampingKindRaw === "kelvin_voigt" ||
+    dampingKindRaw === "rayleigh" ||
+    dampingKindRaw === "combined"
+      ? dampingKindRaw
+      : "none"
+  );
+  const lawKindRaw = typeof lawRec?.kind === "string" ? lawRec.kind : "cubic";
+  const melLawKind =
+    lawKindRaw === "isotropic" || lawKindRaw === "hexagonal" ? lawKindRaw : "cubic";
+
   return {
     moduleId: physicsModuleId ?? rawKind,
     rawKind,
@@ -295,11 +326,54 @@ export function hydratePhysicsModuleBaseline(input: {
         : typeof props.Dbulk === "number"
           ? props.Dbulk
           : 1.0e-3,
-    b1: typeof params.b1 === "number" ? params.b1 : -12.5e6,
-    b2: typeof params.b2 === "number" ? params.b2 : -4.3e6,
-    c11: typeof params.c11 === "number" ? params.c11 : 210e9,
-    c12: typeof params.c12 === "number" ? params.c12 : 130e9,
-    c44: typeof params.c44 === "number" ? params.c44 : 80e9,
+    b1:
+      typeof lawRec?.b1 === "number"
+        ? lawRec.b1
+        : typeof params.b1 === "number"
+          ? params.b1
+          : 3.48e5,
+    b2:
+      typeof lawRec?.b2 === "number"
+        ? lawRec.b2
+        : typeof params.b2 === "number"
+          ? params.b2
+          : 6.96e5,
+    melLawKind,
+    melLambdaS: typeof lawRec?.lambda_s === "number" ? lawRec.lambda_s : 20e-6,
+    melIncludeLatticeRotation: params.include_lattice_rotation !== false,
+    melAnisotropyReference:
+      params.anisotropy_reference === "clamped" ? "clamped" : "stress_free",
+    elasticSymmetry,
+    elasticDensityKgM3:
+      typeof params.density_kg_m3 === "number" ? params.density_kg_m3 : 5170,
+    elasticDampingKind,
+    elasticRayleighAlphaPerS:
+      typeof dampingRec?.alpha_r_per_s === "number" ? dampingRec.alpha_r_per_s : 0,
+    elasticRayleighBetaS:
+      typeof dampingRec?.beta_r_s === "number" ? dampingRec.beta_r_s : 0,
+    elasticThermalBathEnabled: params.thermal_bath_enabled === true,
+    c11:
+      typeof stiffnessRec?.c11_pa === "number"
+        ? stiffnessRec.c11_pa
+        : typeof params.c11 === "number"
+          ? params.c11
+          : 269e9,
+    c12:
+      typeof stiffnessRec?.c12_pa === "number"
+        ? stiffnessRec.c12_pa
+        : typeof stiffnessRec?.lambda_pa === "number"
+          ? stiffnessRec.lambda_pa
+          : typeof params.c12 === "number"
+            ? params.c12
+            : 107.7e9,
+    c44:
+      typeof stiffnessRec?.c44_pa === "number"
+        ? stiffnessRec.c44_pa
+        : typeof stiffnessRec?.mu_pa === "number"
+          ? stiffnessRec.mu_pa
+          : typeof params.c44 === "number"
+            ? params.c44
+            : 76.4e9,
     voigtExx: strain6
       ? strain6[0]
       : typeof params.exx === "number"
@@ -364,15 +438,17 @@ export function evaluatePhysicsModuleConflictOrLaneError(
   if (interactionDiscretization === "unknown") {
     return "Physics interaction lane is unresolved; resolve FDM or FEM before editing.";
   }
-  if (d.moduleKind === "magnetoelastic") {
+  if (d.moduleKind === "magnetoelastic" || d.moduleKind === "elasticity") {
     const avail = interactionAvailabilityForDiscretization(
-      "magnetoelastic",
+      d.moduleKind,
       interactionDiscretization,
     );
-    return (
-      avail.reason ??
-      "Magnetoelastic coupling is backend-supported in FEM prescribed-strain plans, but browser strain-resource authoring is deferred."
-    );
+    if (avail.status !== "supported") {
+      return (
+        avail.reason ??
+        `${d.moduleKind} is unavailable in the current discretization lane.`
+      );
+    }
   }
   const opId = activeLaneOperationIdForModule(d.moduleKind);
   if (opId && activeLane) {

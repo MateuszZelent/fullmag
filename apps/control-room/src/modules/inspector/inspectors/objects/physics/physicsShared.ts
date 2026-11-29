@@ -49,7 +49,9 @@ export type BackendWritableObjectInteractionKind =
   | "uniaxial_anisotropy"
   | "cubic_anisotropy"
   | "interfacial_dmi"
-  | "bulk_dmi";
+  | "bulk_dmi"
+  | "elasticity"
+  | "magnetoelastic";
 
 export interface ObjectInteractionToggleRow {
   kind:
@@ -58,6 +60,7 @@ export interface ObjectInteractionToggleRow {
     | "cubic_anisotropy"
     | "interfacial_dmi"
     | "bulk_dmi"
+    | "elasticity"
     | "magnetoelastic";
   label: string;
   subtitle: string;
@@ -496,6 +499,7 @@ export type CanonicalPhysicsModuleKind =
   | "interfacial_dmi"
   | "bulk_dmi"
   | "rotated_interfacial_dmi"
+  | "elasticity"
   | "magnetoelastic"
   | "thermal_noise"
   | "periodic_bc";
@@ -538,6 +542,28 @@ export interface PhysicsModuleDraft {
   dbulk: number;
   b1: number;
   b2: number;
+  melLawKind: "cubic" | "isotropic" | "hexagonal";
+  melLambdaS: number;
+  melIncludeLatticeRotation: boolean;
+  melAnisotropyReference: "stress_free" | "clamped";
+  elasticSymmetry:
+    | "isotropic"
+    | "cubic"
+    | "hexagonal"
+    | "trigonal_3m"
+    | "tetragonal_4mmm"
+    | "orthorhombic"
+    | "anisotropic_voigt_21";
+  elasticDensityKgM3: number;
+  elasticDampingKind:
+    | "none"
+    | "mass_proportional"
+    | "kelvin_voigt"
+    | "rayleigh"
+    | "combined";
+  elasticRayleighAlphaPerS: number;
+  elasticRayleighBetaS: number;
+  elasticThermalBathEnabled: boolean;
   c11: number;
   c12: number;
   c44: number;
@@ -572,6 +598,7 @@ export function resolveCanonicalPhysicsModuleKind(
     k === "interfacial_dmi" ||
     k === "bulk_dmi" ||
     k === "rotated_interfacial_dmi" ||
+    k === "elasticity" ||
     k === "magnetoelastic" ||
     k === "thermal_noise" ||
     k === "periodic_bc"
@@ -606,6 +633,8 @@ export function moduleTitleForKind(
       return "Bulk Chiral DMI";
     case "rotated_interfacial_dmi":
       return "Rotated Interfacial DMI";
+    case "elasticity":
+      return "Continuum Elasticity";
     case "magnetoelastic":
       return "Magnetoelastic Coupling";
     case "thermal_noise":
@@ -661,7 +690,11 @@ export function isRestFetchableInteractionKind(
     kind === "exchange" ||
     kind === "demag" ||
     kind === "interfacial_dmi" ||
-    kind === "uniaxial_anisotropy"
+    kind === "bulk_dmi" ||
+    kind === "uniaxial_anisotropy" ||
+    kind === "cubic_anisotropy" ||
+    kind === "elasticity" ||
+    kind === "magnetoelastic"
   );
 }
 

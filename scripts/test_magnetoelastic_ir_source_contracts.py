@@ -221,11 +221,14 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
             text = read_text(path)
             for domain in ("QuantityDomain::MagneticOnly", "QuantityDomain::MechanicalDomain", "QuantityDomain::FullDomain"):
                 self.assertIn(domain, text, f"{path} missing explicit 3-way branch for {domain}")
-            self.assertIn(
+            self.assertNotIn(
                 "mechanical_domain_not_yet_materialized",
                 text,
-                f"{path} must fail closed for MechanicalDomain with mechanical_domain_not_yet_materialized",
+                f"{path} must lift the Task 3 mechanical_domain_not_yet_materialized placeholder in Task 15",
             )
+        fields_rs = read_text("crates/fullmag-api/src/router_v2/handlers/data/fields.rs")
+        self.assertIn('"mechanical_domain"', fields_rs)
+        self.assertIn("serialize_field_vector_binary_v5", fields_rs)
 
     def test_e_ir_spec_documents_hydrostatic_offset_and_aligned_fdm_plan_heading(self) -> None:
         spec = read_text("docs/specs/problem-ir-magnetoelastic-v1.md")
@@ -271,18 +274,13 @@ class MagnetoelasticIrSourceContractTests(unittest.TestCase):
         self.assertIn("required_string(", section)
         self.assertIn("unresolved legacy object", section)
 
-    def test_h_resolve_field_scope_hoists_mechanical_domain_guard_before_early_returns(self) -> None:
+    def test_h_resolve_field_scope_handles_mechanical_domain_and_rejects_airbox(self) -> None:
         fields_rs = read_text("crates/fullmag-api/src/router_v2/handlers/data/fields.rs")
         fn_body = fields_rs.split("fn resolve_field_scope(")[1].split("fn resolve_fdm_field_scope_from_carrier(")[0]
-        guard_pos = fn_body.find("QuantityDomain::MechanicalDomain")
-        first_return_pos = fn_body.find("return Ok(")
-        self.assertGreater(guard_pos, 0, "resolve_field_scope must check QuantityDomain::MechanicalDomain")
-        self.assertGreater(first_return_pos, guard_pos, "MechanicalDomain guard must precede all early returns in resolve_field_scope")
-        self.assertEqual(
-            fn_body.count("mechanical_domain_not_yet_materialized"),
-            1,
-            "resolve_field_scope must hoist one MechanicalDomain guard instead of duplicating match blocks",
-        )
+        self.assertIn("QuantityDomain::MechanicalDomain", fn_body)
+        self.assertIn('scope_kind == "mechanical_domain"', fn_body)
+        self.assertIn('scope_kind == "airbox"', fn_body)
+        self.assertNotIn("mechanical_domain_not_yet_materialized", fn_body)
 
     def test_i_v2_mechanics_validation_shared_across_ir_v03_v04_and_authoring(self) -> None:
         ir_val = read_text("crates/fullmag-ir/src/validation.rs")

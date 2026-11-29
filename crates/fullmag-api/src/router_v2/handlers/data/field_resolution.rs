@@ -94,7 +94,26 @@ pub(super) fn field_point_count_matches_current_domain(
     if current_fem_damping_uses_nodes(snapshot, quantity_id) {
         return point_count == mesh.nodes.len();
     }
-    match quantity_spec(quantity_id).map(|spec| spec.location) {
+    let spec = quantity_spec(quantity_id);
+    if spec.is_some_and(|s| s.domain == fullmag_quantities::QuantityDomain::MechanicalDomain)
+        || snapshot
+            .latest_fields
+            .get(quantity_id)
+            .and_then(|raw| raw.get("scope"))
+            .and_then(serde_json::Value::as_str)
+            == Some("mech_submesh")
+    {
+        if point_count == mesh.nodes.len() || point_count == mesh.cell_count() {
+            return true;
+        }
+        if let Some(mech_indices) =
+            fem_mechanical_node_indices_for_snapshot(snapshot, mesh, quantity_id)
+        {
+            return point_count == mech_indices.len();
+        }
+        return false;
+    }
+    match spec.map(|spec| spec.location) {
         Some(QuantityLocation::Node) => {
             resolve_fem_node_mapping(mesh, quantity_id, point_count).is_ok()
         }
@@ -413,6 +432,79 @@ pub(crate) fn live_magnetization_values_ref(
         };
         Some((mag, grid))
     })
+}
+
+pub(crate) fn fem_mechanical_node_indices(mesh: &FemMeshPayload) -> Option<Vec<u32>> {
+    let mut active = vec![false; mesh.nodes.len()];
+    let mut saw_mech_part = false;
+    for part in &mesh.mesh_parts {
+        if part.role == "airbox" || part.object_id.as_deref() == Some("__air__") || part.id == "__air__" {
+            continue;
+        }
+        saw_mech_part = true;
+        if !part.node_indices.is_empty() {
+            for node_index in &part.node_indices {
+                if let Some(slot) = active.get_mut(*node_index as usize) {
+                    *slot = true;
+                }
+            }
+            continue;
+        }
+        mark_node_range(&mut active, part.node_start as usize, part.node_count as usize);
+    }
+    if saw_mech_part {
+        if let Some(indices) = active_node_indices(&active) {
+            return Some(indices);
+        }
+    }
+    if mark_magnetic_object_segments(mesh, &mut active) {
+        return active_node_indices(&active);
+    }
+    if mark_nonzero_marker_elements(mesh, &mut active) {
+        return active_node_indices(&active);
+    }
+    None
+}
+
+fn parse_u32_node_indices(val: &serde_json::Value, node_count: usize) -> Option<Vec<u32>> {
+    let arr = val.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let idx = u32::try_from(item.as_u64()?).ok()?;
+        if (idx as usize) >= node_count {
+            return None;
+        }
+        out.push(idx);
+    }
+    Some(out)
+}
+
+pub(crate) fn fem_mechanical_node_indices_for_snapshot(
+    snapshot: &SessionStateResponse,
+    mesh: &FemMeshPayload,
+    quantity_id: &str,
+) -> Option<Vec<u32>> {
+    if let Some(raw) = snapshot.latest_fields.get(quantity_id) {
+        if let Some(indices) = raw
+            .get("layout")
+            .and_then(|layout| layout.get("explicit_node_indices"))
+            .and_then(|val| parse_u32_node_indices(val, mesh.nodes.len()))
+        {
+            return Some(indices);
+        }
+    }
+    if let Some(indices) = snapshot
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get("fem_mech_submesh_node_indices"))
+        .and_then(|val| parse_u32_node_indices(val, mesh.nodes.len()))
+    {
+        return Some(indices);
+    }
+    fem_mechanical_node_indices(mesh)
 }
 
 pub(crate) fn fem_magnetic_node_indices(mesh: &FemMeshPayload) -> Option<Vec<u32>> {

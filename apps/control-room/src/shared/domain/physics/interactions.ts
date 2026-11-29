@@ -17,6 +17,7 @@ export const BACKEND_INTERACTION_IDS = [
   "uniaxial_anisotropy",
   "cubic_anisotropy",
   "oersted_field",
+  "elasticity",
   "magnetoelastic",
 ] as const;
 
@@ -116,9 +117,7 @@ const DEMAG_METHOD_VALUES_BY_LANE: Record<
   fem: FEM_DEMAG_METHOD_OPTIONS.map((option) => option.value),
 };
 
-const FDM_UNSUPPORTED_INTERACTIONS = new Set<PhysicsInteractionId>([
-  "magnetoelastic",
-]);
+const FDM_UNSUPPORTED_INTERACTIONS = new Set<PhysicsInteractionId>([]);
 
 const INTERACTION_SPECS: readonly InteractionSpec[] = [
   {
@@ -535,42 +534,110 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
     storage: "study",
   },
   {
-    availability: "deferred",
+    availability: "object",
     description:
-      "Prescribed-strain magnetoelastic coupling is represented in ProblemIR/backend paths. The browser authoring surface still needs canonical strain-source resources.",
+      "Linear continuum elasticity attached to ferromagnetic or non-magnetic mechanical bodies (stiffness tensor, mass density, crystal orientation SO(3), and damping).",
     docsPage: "physics/interactions/magnetoelastic/index.html",
     fields: [
       {
-        defaultValue: "0",
-        description: "First magnetoelastic coupling constant.",
+        defaultValue: "cubic",
+        description: "Crystal symmetry class of the elastic stiffness tensor.",
+        id: "symmetry",
+        kind: "select",
+        label: "Symmetry",
+        options: [
+          { label: "Isotropic", value: "isotropic" },
+          { label: "Cubic", value: "cubic" },
+          { label: "Hexagonal", value: "hexagonal" },
+          { label: "Trigonal (3m)", value: "trigonal_3m" },
+          { label: "Tetragonal (4/mmm)", value: "tetragonal_4mmm" },
+          { label: "Orthorhombic", value: "orthorhombic" },
+          { label: "Anisotropic Voigt (21)", value: "anisotropic_voigt_21" },
+        ],
+        unit: null,
+      },
+      {
+        defaultValue: "5170",
+        description: "Mass density rho > 0.",
+        id: "density_kg_m3",
+        kind: "number",
+        label: "Density",
+        required: true,
+        unit: "kg/m^3",
+      },
+      {
+        defaultValue: "269e9",
+        description: "Longitudinal elastic stiffness C11.",
+        id: "c11_pa",
+        kind: "number",
+        label: "C11",
+        required: true,
+        unit: "Pa",
+      },
+      {
+        defaultValue: "107.7e9",
+        description: "Off-diagonal elastic stiffness C12.",
+        id: "c12_pa",
+        kind: "number",
+        label: "C12",
+        required: true,
+        unit: "Pa",
+      },
+      {
+        defaultValue: "76.4e9",
+        description: "Shear elastic stiffness C44.",
+        id: "c44_pa",
+        kind: "number",
+        label: "C44",
+        required: true,
+        unit: "Pa",
+      },
+    ],
+    id: "elasticity",
+    label: "Elasticity",
+    scope: "object_or_region",
+    storage: "object_interaction",
+  },
+  {
+    availability: "object",
+    description:
+      "Bidirectional magnetoelastic and Melcher magnetorotational coupling attached to ferromagnetic bodies across FDM and FEM lanes.",
+    docsPage: "physics/interactions/magnetoelastic/index.html",
+    fields: [
+      {
+        defaultValue: "cubic",
+        description: "Magnetostriction coupling law symmetry.",
+        id: "law_kind",
+        kind: "select",
+        label: "Coupling law",
+        options: [
+          { label: "Cubic (B1, B2)", value: "cubic" },
+          { label: "Isotropic (lambda_s)", value: "isotropic" },
+          { label: "Hexagonal (B1..B4)", value: "hexagonal" },
+        ],
+        unit: null,
+      },
+      {
+        defaultValue: "3.48e5",
+        description: "First magnetoelastic coupling constant B1.",
         id: "b1",
         kind: "number",
         label: "B1",
         unit: "Pa",
       },
       {
-        defaultValue: "0",
-        description: "Second magnetoelastic coupling constant.",
+        defaultValue: "6.96e5",
+        description: "Second magnetoelastic coupling constant B2.",
         id: "b2",
         kind: "number",
         label: "B2",
         unit: "Pa",
       },
-      {
-        defaultValue: ["0", "0", "0", "0", "0", "0"],
-        description: "Uniform strain tensor in Voigt order.",
-        id: "strain",
-        kind: "vector6",
-        label: "epsilon",
-        unit: "1",
-      },
     ],
     id: "magnetoelastic",
     label: "Magnetoelastic",
     scope: "object_or_region",
-    storage: "planner_deferred",
-    writableReason:
-      "Magnetoelastic coupling is backend-supported but not yet writable from the control room.",
+    storage: "object_interaction",
   },
 ];
 
@@ -938,6 +1005,30 @@ function valuesFromParams(
       ku2: stringValue(params.ku2, "0"),
     };
   }
+  if (id === "elasticity") {
+    const stiffness =
+      params.stiffness && typeof params.stiffness === "object" && !Array.isArray(params.stiffness)
+        ? (params.stiffness as JsonObject)
+        : {};
+    return {
+      symmetry: stringValue(stiffness.symmetry, "cubic"),
+      density_kg_m3: stringValue(params.density_kg_m3, "5170"),
+      c11_pa: stringValue(stiffness.c11_pa, "269e9"),
+      c12_pa: stringValue(stiffness.c12_pa, "107.7e9"),
+      c44_pa: stringValue(stiffness.c44_pa, "76.4e9"),
+    };
+  }
+  if (id === "magnetoelastic") {
+    const law =
+      params.law && typeof params.law === "object" && !Array.isArray(params.law)
+        ? (params.law as JsonObject)
+        : {};
+    return {
+      law_kind: stringValue(law.kind, "cubic"),
+      b1: stringValue(law.b1 ?? params.b1, "3.48e5"),
+      b2: stringValue(law.b2 ?? params.b2, "6.96e5"),
+    };
+  }
   return {};
 }
 
@@ -964,6 +1055,48 @@ function objectParamsFromDraft(
       },
     };
   }
+  if (draft.id === "elasticity") {
+    const density = parseNumber(draft.values.density_kg_m3, "Density");
+    if ("error" in density) return density;
+    if (density.value <= 0) return { error: "Density must be strictly positive." };
+    const c11 = parseNumber(draft.values.c11_pa, "C11");
+    if ("error" in c11) return c11;
+    const c12 = parseNumber(draft.values.c12_pa, "C12");
+    if ("error" in c12) return c12;
+    const c44 = parseNumber(draft.values.c44_pa, "C44");
+    if ("error" in c44) return c44;
+    const symmetry = stringValue(draft.values.symmetry, "cubic");
+    const stiffness: JsonObject =
+      symmetry === "isotropic"
+        ? { symmetry: "isotropic", lambda_pa: c12.value, mu_pa: c44.value }
+        : { symmetry: "cubic", c11_pa: c11.value, c12_pa: c12.value, c44_pa: c44.value };
+    return {
+      params: {
+        density_kg_m3: density.value,
+        stiffness,
+        damping: { kind: "none" },
+        thermal_bath_enabled: false,
+      },
+    };
+  }
+  if (draft.id === "magnetoelastic") {
+    const b1 = parseNumber(draft.values.b1, "B1");
+    if ("error" in b1) return b1;
+    const b2 = parseNumber(draft.values.b2, "B2");
+    if ("error" in b2) return b2;
+    const lawKind = stringValue(draft.values.law_kind, "cubic");
+    const law: JsonObject =
+      lawKind === "isotropic"
+        ? { kind: "isotropic", name: "magnetoelastic", lambda_s: b1.value }
+        : { kind: "cubic", name: "magnetoelastic", b1: b1.value, b2: b2.value };
+    return {
+      params: {
+        law,
+        include_lattice_rotation: true,
+        anisotropy_reference: "stress_free",
+      },
+    };
+  }
   return { params: {} };
 }
 
@@ -984,7 +1117,10 @@ function isObjectInteractionKind(id: string): id is ObjectInteractionKind {
   return (
     id === "exchange" ||
     id === "demag" ||
-    id === "interfacial_dmi" || id === "uniaxial_anisotropy"
+    id === "interfacial_dmi" ||
+    id === "uniaxial_anisotropy" ||
+    id === "elasticity" ||
+    id === "magnetoelastic"
   );
 }
 

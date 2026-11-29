@@ -27,6 +27,11 @@ pub enum ComponentSelection {
     Frobenius,
     /// Spatial flow vector for one explicitly selected spin polarization.
     SpinFlow(usize),
+    /// Trace of a symmetric 6-component Voigt tensor (`xx + yy + zz`).
+    Trace,
+    /// Equivalent von Mises scalar invariant of a symmetric 6-component Voigt tensor:
+    /// `sqrt(0.5 * ((xx-yy)^2 + (yy-zz)^2 + (zz-xx)^2 + 6*(yz^2 + xz^2 + xy^2)))`.
+    VonMises,
     /// Return per-point squared L2 magnitude (scalar, `nComp=1`).
     MagnitudeSquared,
     /// Return the absolute value of a component by zero-based index.
@@ -80,15 +85,34 @@ pub fn parse_quantity_component(
     tensor: Option<&fullmag_quantities::QuantityTensorDescriptor>,
 ) -> Result<ComponentSelection, ApiError> {
     let raw = input.unwrap_or("full");
-    let tensor_projection = raw == "frobenius" || raw.starts_with("spin_flow_");
-    if tensor_projection || tensor.is_some() {
+    let voigt_projection = matches!(
+        raw,
+        "xx" | "yy" | "zz" | "yz" | "xz" | "xy" | "trace" | "von_mises"
+    );
+    let flow_major_projection = raw == "frobenius" || raw.starts_with("spin_flow_");
+    if flow_major_projection || voigt_projection || tensor.is_some() {
         let descriptor = tensor.ok_or_else(|| {
             ApiError::bad_request(
                 "invalid_tensor_projection: canonical tensor metadata is required",
             )
         })?;
-        if !descriptor.supports_flow_major_projections() || n_comp != 9
-        {
+        if descriptor.supports_symmetric_voigt_6_projections() && n_comp == 6 {
+            return match raw {
+                "full" => Ok(ComponentSelection::Full),
+                "xx" | "c0" => Ok(ComponentSelection::Index(0)),
+                "yy" | "c1" => Ok(ComponentSelection::Index(1)),
+                "zz" | "c2" => Ok(ComponentSelection::Index(2)),
+                "yz" | "c3" => Ok(ComponentSelection::Index(3)),
+                "xz" | "c4" => Ok(ComponentSelection::Index(4)),
+                "xy" | "c5" => Ok(ComponentSelection::Index(5)),
+                "trace" => Ok(ComponentSelection::Trace),
+                "von_mises" | "magnitude" => Ok(ComponentSelection::VonMises),
+                other => Err(ApiError::bad_request(format!(
+                    "invalid_tensor_projection: unsupported SymmetricVoigt6 projection '{other}'; expected xx|yy|zz|yz|xz|xy|trace|von_mises|full"
+                ))),
+            };
+        }
+        if !descriptor.supports_flow_major_projections() || n_comp != 9 {
             return Err(ApiError::bad_request(
                 "invalid_tensor_projection: unsupported tensor rank, shape, layout, or axes",
             ));
@@ -185,6 +209,34 @@ pub fn project_values(
                     .collect(),
             ))
         }
+        ComponentSelection::Trace => {
+            if n_comp != 6 {
+                return Err(ApiError::bad_request(
+                    "invalid_tensor_projection: trace requires six SymmetricVoigt6 components",
+                ));
+            }
+            Ok((
+                1,
+                values
+                    .chunks_exact(6)
+                    .map(|p| p[0] + p[1] + p[2])
+                    .collect(),
+            ))
+        }
+        ComponentSelection::VonMises => {
+            if n_comp != 6 {
+                return Err(ApiError::bad_request(
+                    "invalid_tensor_projection: von_mises requires six SymmetricVoigt6 components",
+                ));
+            }
+            Ok((
+                1,
+                values
+                    .chunks_exact(6)
+                    .map(symmetric_voigt6_von_mises)
+                    .collect(),
+            ))
+        }
         ComponentSelection::MagnitudeSquared => Ok((
             1,
             values
@@ -193,6 +245,19 @@ pub fn project_values(
                 .collect(),
         )),
     }
+}
+
+/// Canonical von Mises equivalent scalar for a 6-component symmetric Voigt tensor
+/// ordered `[xx, yy, zz, yz, xz, xy]`.
+#[inline]
+pub fn symmetric_voigt6_von_mises(p: &[f64]) -> f64 {
+    let d01 = p[0] - p[1];
+    let d12 = p[1] - p[2];
+    let d20 = p[2] - p[0];
+    let shear_sq = p[3] * p[3] + p[4] * p[4] + p[5] * p[5];
+    (0.5 * (d01 * d01 + d12 * d12 + d20 * d20 + 6.0 * shear_sq))
+        .max(0.0)
+        .sqrt()
 }
 
 /// Compute per-point L2 magnitude from interleaved values.
@@ -223,6 +288,8 @@ pub fn component_etag_token(
         ComponentSelection::Magnitude => "magnitude".to_string(),
         ComponentSelection::Frobenius => "frobenius".to_string(),
         ComponentSelection::SpinFlow(spin) => format!("spin_flow_{}", ["x", "y", "z"][*spin]),
+        ComponentSelection::Trace => "trace".to_string(),
+        ComponentSelection::VonMises => "von_mises".to_string(),
         ComponentSelection::MagnitudeSquared => "magnitude_squared".to_string(),
         ComponentSelection::AbsIndex(i) => format!("abs_c{}", i),
         ComponentSelection::Index(i) => format!("c{}", i),

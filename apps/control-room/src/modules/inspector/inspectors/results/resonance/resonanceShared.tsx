@@ -12,6 +12,12 @@ import { KernelContext } from "@/kernel/KernelContext";
 import type { Selection } from "@/kernel/selection/selectionTypes";
 import { ScientificEChart, type ResolvedChartThemePalette } from "@/shared/charts/ScientificEChart";
 import type { EigenDispersionPoint } from "@/shared/domain/analysis/frequencyDomainChartModels";
+import {
+  HYBRIDIZATION_GRADIENT_CSS,
+  interpolateHybridizationColor,
+  meanHybridizationIndex,
+  type HybridizationColorStops,
+} from "@/modules/analysis-dispersion/hybridizationColorScale";
 import { EmptyState } from "@/shared/ui/EmptyState";
 import { Slider } from "@/shared/ui/Slider";
 import { Switch } from "@/shared/ui/Switch";
@@ -234,36 +240,80 @@ export function BranchDispersionAndGroupVelocityChart({
     }));
   }, [points]);
 
+  const hasHybridizationData = useMemo(
+    () =>
+      points.some(
+        (pt) =>
+          typeof pt.modeHybridizationIndex === "number" &&
+          Number.isFinite(pt.modeHybridizationIndex),
+      ),
+    [points],
+  );
+
   const buildOption = useMemo(
     () => (palette: ResolvedChartThemePalette): EChartsOption => {
-      const dispSeries = grouped.map((group, idx) => ({
-        type: "line" as const,
-        name: group.key,
-        xAxisIndex: 0,
-        yAxisIndex: 0,
-        data: group.points.map((pt) => ({
-          point: pt,
-          value: [pt.pathS * 1e-6, pt.frequencyHz * 1e-9],
-        })),
-        showSymbol: true,
-        symbolSize: 5,
-        lineStyle: { color: palette.series[idx % palette.series.length] },
-      }));
-      const vgSeries = grouped.map((group, idx) => ({
-        type: "line" as const,
-        name: `${group.key} vg`,
-        xAxisIndex: 1,
-        yAxisIndex: 1,
-        data: group.points.flatMap((pt) => {
-          const vg = estimateGroupVelocityMPerS(group.points, pt);
-          return vg === null ? [] : [[pt.pathS * 1e-6, vg * 1e-3]];
-        }),
-        showSymbol: false,
-        lineStyle: {
-          color: palette.series[(idx + 1) % palette.series.length],
-          type: "dashed" as const,
-        },
-      }));
+      const hybridizationStops: HybridizationColorStops = {
+        magnon: palette.series[0] ?? palette.accent,
+        polaron: palette.series[4] ?? palette.info,
+        phonon: palette.series[3] ?? palette.warning,
+      };
+      const dispSeries = grouped.map((group, idx) => {
+        const meanChi = meanHybridizationIndex(
+          group.points.map((pt) => pt.modeHybridizationIndex),
+        );
+        const lineColor =
+          meanChi !== null
+            ? interpolateHybridizationColor(meanChi, hybridizationStops)
+            : palette.series[idx % palette.series.length];
+        return {
+          type: "line" as const,
+          name: group.key,
+          xAxisIndex: 0,
+          yAxisIndex: 0,
+          data: group.points.map((pt) => {
+            const pointColor =
+              typeof pt.modeHybridizationIndex === "number" &&
+              Number.isFinite(pt.modeHybridizationIndex)
+                ? interpolateHybridizationColor(
+                    pt.modeHybridizationIndex,
+                    hybridizationStops,
+                  )
+                : lineColor;
+            return {
+              point: pt,
+              value: [pt.pathS * 1e-6, pt.frequencyHz * 1e-9],
+              itemStyle: { color: pointColor },
+            };
+          }),
+          showSymbol: true,
+          symbolSize: meanChi !== null ? 6 : 5,
+          lineStyle: { color: lineColor },
+        };
+      });
+      const vgSeries = grouped.map((group, idx) => {
+        const meanChi = meanHybridizationIndex(
+          group.points.map((pt) => pt.modeHybridizationIndex),
+        );
+        const vgColor =
+          meanChi !== null
+            ? interpolateHybridizationColor(meanChi, hybridizationStops)
+            : palette.series[(idx + 1) % palette.series.length];
+        return {
+          type: "line" as const,
+          name: `${group.key} vg`,
+          xAxisIndex: 1,
+          yAxisIndex: 1,
+          data: group.points.flatMap((pt) => {
+            const vg = estimateGroupVelocityMPerS(group.points, pt);
+            return vg === null ? [] : [[pt.pathS * 1e-6, vg * 1e-3]];
+          }),
+          showSymbol: false,
+          lineStyle: {
+            color: vgColor,
+            type: "dashed" as const,
+          },
+        };
+      });
       return {
         grid: [
           { left: 48, right: 14, top: 18, height: "38%" },
@@ -314,17 +364,34 @@ export function BranchDispersionAndGroupVelocityChart({
     );
   }
   return (
-    <ScientificEChart
-      ariaLabel="Spin-wave dispersion f(k) and group velocity vg(k)"
-      height={220}
-      optionBuilder={buildOption}
-      onPointSelect={(params) => {
-        if (!onSelectPoint) return;
-        const group = grouped[params.seriesIndex];
-        const pt = group?.points[params.dataIndex];
-        if (pt) onSelectPoint(pt);
-      }}
-    />
+    <div className="grid gap-1.5">
+      <ScientificEChart
+        ariaLabel="Spin-wave dispersion f(k) and group velocity vg(k)"
+        height={220}
+        optionBuilder={buildOption}
+        onPointSelect={(params) => {
+          if (!onSelectPoint) return;
+          const group = grouped[params.seriesIndex];
+          const pt = group?.points[params.dataIndex];
+          if (pt) onSelectPoint(pt);
+        }}
+      />
+      {hasHybridizationData ? (
+        <div
+          aria-label="Mode hybridization index legend"
+          className="flex items-center gap-2 text-[11px] text-[var(--fm-text-muted)]"
+        >
+          <span>Magnon (χ_ph = 0)</span>
+          <span
+            aria-hidden="true"
+            className="h-2 flex-1 rounded-full"
+            style={{ background: HYBRIDIZATION_GRADIENT_CSS }}
+          />
+          <span>Polaron (0.5)</span>
+          <span>Phonon (1)</span>
+        </div>
+      ) : null}
+    </div>
   );
 }
 

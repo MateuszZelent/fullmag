@@ -162,6 +162,25 @@ export function Viewport3DSettingsContent({
               />
             </SettingsGroup>
 
+            <SettingsGroup
+              onReset={() => viewport3dStore.setMechanicalWarpScale(0)}
+              resetLabel="Reset displacement warp"
+              title="Mechanical deformation warp"
+            >
+              <RangePreference
+                id="fm-view-mechanical-warp-scale"
+                label="Warp scale s_warp (x + s·u)"
+                max={1000}
+                min={0}
+                onChange={(scale) => viewport3dStore.setMechanicalWarpScale(scale)}
+                step={1}
+                value={state.widgets.mechanicalWarpScale}
+              />
+              <p className="fm-viewport-3d-settings__help">
+                Deforms mechanical solid vertices (Ω_mech) by x + s_warp·u without distorting airbox vertices.
+              </p>
+            </SettingsGroup>
+
             <SettingsGroup title="Orientation aids">
               <TogglePreference
                 description="Show the orientation cube in the viewport."

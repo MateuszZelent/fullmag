@@ -442,7 +442,7 @@ pub(crate) fn capability(field: &ResolvedSpatialField<'_>) -> Result<fullmag_run
             return Err(invalid("inspection provider cannot supply magnetic-only quantities"));
         }
         fullmag_quantities::QuantityDomain::MechanicalDomain => {
-            return Err(invalid("mechanical_domain_not_yet_materialized: inspection provider cannot supply mechanical-domain quantities"));
+            return Err(invalid("inspection provider cannot supply mechanical-domain quantities"));
         }
         fullmag_quantities::QuantityDomain::FullDomain => {}
     }

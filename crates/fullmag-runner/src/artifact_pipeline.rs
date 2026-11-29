@@ -1763,25 +1763,31 @@ impl ZarrFieldSeriesWriter {
             serde_json::json!(["scalar"])
         } else if component_order == "xyz" {
             serde_json::json!(["x", "y", "z"])
+        } else if component_order == "xx,yy,zz,yz,xz,xy" {
+            serde_json::json!(["xx", "yy", "zz", "yz", "xz", "xy"])
         } else {
             serde_json::Value::String(component_order.clone())
         };
+        let provenance_json = crate::artifacts::artifact_provenance_json(context, provenance);
+        let mut attrs = serde_json::json!({
+            "observable": observable,
+            "unit": field_unit(observable),
+            "axes": ["sample", "component", "cell"],
+            "component_count": info.component_count,
+            "component_order": component_order_json,
+            "storage_layout": "soa_component_major",
+            "location": location,
+            "scope": scope,
+            "sample_index_file": "samples.csv",
+            "layout": context.layout.clone(),
+            "provenance": provenance_json,
+        });
+        let prov_ref = attrs.get("provenance").cloned();
+        crate::autosave_zarr::enrich_mechanical_zarr_attrs(&mut attrs, observable, prov_ref.as_ref());
         fs::write(
             &zattrs_path,
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "observable": observable,
-                "unit": field_unit(observable),
-                "axes": ["sample", "component", "cell"],
-                "component_count": info.component_count,
-                "component_order": component_order_json,
-                "storage_layout": "soa_component_major",
-                "location": location,
-                "scope": scope,
-                "sample_index_file": "samples.csv",
-                "layout": context.layout.clone(),
-                "provenance": crate::artifacts::artifact_provenance_json(context, provenance),
-            }))
-            .map_err(|error| format!("failed to serialize Zarr attrs: {}", error))?,
+            serde_json::to_vec_pretty(&attrs)
+                .map_err(|error| format!("failed to serialize Zarr attrs: {}", error))?,
         )
         .map_err(|error| {
             format!(
@@ -1839,7 +1845,15 @@ impl ZarrFieldSeriesWriter {
             .map_err(|error| {
                 format!("failed to decode Zarr attrs '{}': {error}", path.display())
             })?;
-        attrs["provenance"] = crate::artifacts::artifact_provenance_json(context, provenance);
+        let prov_json = crate::artifacts::artifact_provenance_json(context, provenance);
+        attrs["provenance"] = prov_json.clone();
+        if let Some(obs) = attrs
+            .get("observable")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        {
+            crate::autosave_zarr::enrich_mechanical_zarr_attrs(&mut attrs, &obs, Some(&prov_json));
+        }
         crate::autosave_zarr::write_json_atomic(&path, &attrs)
             .map_err(|error| format!("failed to update Zarr attrs '{}': {error}", path.display()))
     }
