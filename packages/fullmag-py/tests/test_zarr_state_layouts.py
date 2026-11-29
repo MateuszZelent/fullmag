@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import json
 import textwrap
 from pathlib import Path
+from typing import Any
 
 import numcodecs
 import numpy as np
@@ -14,6 +16,7 @@ import pytest
 import zarr
 
 from fullmag.init import field_state_cli
+from fullmag.init.zarr_layouts import find_zarr_state_dataset
 from fullmag.init.state_io import (
     load_field_state,
     load_magnetization,
@@ -68,6 +71,13 @@ def _mumax3_root_attrs(nx: int = NX, ny: int = NY, nz: int = NZ) -> dict[str, ob
     }
 
 
+def _open_mumax3_group(path: Path, *, mode: str) -> Any:
+    """Open the MuMax3 Zarr v2 format across the Zarr 2 and 3 Python APIs."""
+    parameters = inspect.signature(zarr.open_group).parameters
+    format_argument = "zarr_format" if "zarr_format" in parameters else "zarr_version"
+    return zarr.open_group(str(path), mode=mode, **{format_argument: 2})
+
+
 def _write_mumax3_store(
     path: Path,
     arrays: dict[str, np.ndarray],
@@ -76,7 +86,7 @@ def _write_mumax3_store(
     table: bool = True,
 ) -> Path:
     """Write a store shaped like the MuMax3 Zarr fork's output (zarr v2, f4, zstd 1)."""
-    root = zarr.open_group(str(path), mode="w")
+    root = _open_mumax3_group(path, mode="w")
     root.attrs.update(root_attrs if root_attrs is not None else _mumax3_root_attrs())
     for name, data in arrays.items():
         chunks = (1, *data.shape[1:]) if data.ndim == 5 else data.shape
@@ -130,6 +140,33 @@ def test_mumax3_store_matches_ovf_of_the_same_field(tmp_path: Path) -> None:
     # The MuMax3 store records no origin; OVF headers always carry xmin/ymin/zmin.
     assert zarr_field.origin_explicit is False
     assert ovf_field.origin_explicit is True
+
+
+class _MembersOnlyGroup:
+    """Expose the recursive Zarr 3 group traversal API without visititems."""
+
+    def __init__(self, group: Any) -> None:
+        self._group = group
+
+    def __getitem__(self, name: str) -> Any:
+        return self._group[name]
+
+    def members(self, *, max_depth: int | None = None) -> list[tuple[str, Any]]:
+        assert max_depth is None
+        if hasattr(self._group, "members"):
+            return list(self._group.members(max_depth=None))
+
+        found: list[tuple[str, Any]] = []
+        self._group.visititems(lambda name, value: found.append((name, value)))
+        return found
+
+
+def test_zarr3_group_api_discovers_noncanonical_mumax3_dataset(tmp_path: Path) -> None:
+    frames = np.stack([_frame(0.0), _frame(0.5)])
+    store = _write_mumax3_store(tmp_path / "relax.zarr", {"m_relaxed": frames})
+    root = _MembersOnlyGroup(zarr.open_group(str(store), mode="r"))
+
+    assert find_zarr_state_dataset(root, store, vector_only=True) == "m_relaxed"
 
 
 def test_mumax3_dataset_and_sample_selection(tmp_path: Path) -> None:

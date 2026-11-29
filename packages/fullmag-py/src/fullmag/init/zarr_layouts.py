@@ -301,6 +301,9 @@ def find_zarr_state_dataset(root: Any, path: Path, *, vector_only: bool) -> str 
 
     if hasattr(root, "visititems"):
         root.visititems(visitor)
+    elif hasattr(root, "members"):
+        for name, obj in root.members(max_depth=None):
+            visitor(name, obj)
     if structured_seen:
         found["flat"].clear()
     if len(found["grid"]) > 1:
