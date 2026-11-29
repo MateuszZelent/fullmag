@@ -108,7 +108,7 @@ mod fdm;
 pub use fdm::live_layout::{live_fdm_grid_layout, live_fdm_multilayer_grid_layout};
 mod accepted_materialization;
 pub use accepted_materialization::{
-    accepted_observation_quantity_ids, capture_solver_observables,
+    accepted_observation_quantity_ids, capture_live_solver_observables, capture_solver_observables,
     materialize_captured_observables, CapturedSolverObservables,
     materialize_accepted_observables, AcceptedMagnetizationInput,
     AcceptedMaterializationBatch, AcceptedMaterializationLane,

@@ -34,13 +34,7 @@ const CHECKPOINT_HOST_FIXED_BYTES_LIMIT: u64 = 1 << 20;
 const BOUNDED_CONTROL_TRANSFER_BYTES: u64 = 4096;
 const TELEMETRY_RECORD_PAGE_SIZE: usize = 128;
 
-pub(crate) const GPU_M1_TRANSPORT_OUTPUT_FIELDS: [&str; 5] = [
-    "V_electric",
-    "J_charge",
-    "spin_potential",
-    "spin_current_tensor",
-    "torque_stt",
-];
+pub(crate) use crate::capabilities::GPU_M1_LIVE_PREVIEW_FIELDS as GPU_M1_TRANSPORT_OUTPUT_FIELDS;
 
 #[derive(Default)]
 struct GpuM1TransportTelemetryAccumulator {

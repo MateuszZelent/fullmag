@@ -15,7 +15,9 @@ use crate::fdm::gpu::cuda::artifacts::{
     record_cuda_initial_scalar, CudaFieldCaptureLedger,
 };
 #[cfg(feature = "cuda")]
-use crate::fdm::gpu::cuda::live_observations::FdmLiveObservationScheduler;
+use crate::fdm::gpu::cuda::live_observations::{
+    capture_demanded_gpu_m1_previews, FdmLiveObservationScheduler,
+};
 #[cfg(feature = "cuda")]
 use crate::capabilities::GPU_M1_LIVE_PREVIEW_FIELDS;
 #[cfg(feature = "cuda")]
@@ -1928,51 +1930,60 @@ pub(crate) fn execute_cuda_fdm(
                     heavy_payload_due && live.field_cadence.publishes_full_catalog();
                 let cached_preview_fields = if full_fields_due {
                     let capture_started = Instant::now();
-                    match capture_full_active_cuda_fields(
+                    let config_revision = display_selection
+                        .as_ref()
+                        .map(|selection| selection.revision)
+                        .unwrap_or(0);
+                    let mut fields = match capture_full_active_cuda_fields(
                         &backend,
                         plan,
                         live.grid,
                         sampled_stats.step,
                         sampled_stats.time,
-                        display_selection
-                            .as_ref()
-                            .map(|selection| selection.revision)
-                            .unwrap_or(0),
+                        config_revision,
                         magnetization_cache.get_for_step(stats.step),
                     ) {
-                        Ok(mut fields) => {
-                            mark_full_fields_materialized(&mut sampled_stats, &fields);
-                            if let Some(mut scheduler_fields) = scheduler_cached_preview_fields {
-                                scheduler_fields.retain(|scheduled| {
-                                    !fields
-                                        .iter()
-                                        .any(|full| full.quantity == scheduled.quantity)
-                                });
-                                fields.extend(scheduler_fields);
-                            }
-                            sampled_stats.cached_preview_wall_time_ns = sampled_stats
-                                .cached_preview_wall_time_ns
-                                .saturating_add(capture_started.elapsed().as_nanos() as u64);
-                            Some(fields)
-                        }
+                        Ok(fields) => fields,
                         Err(error) => {
                             let source_step = sampled_stats.step;
                             mark_full_fields_materialization_error(
                                 &mut sampled_stats,
                                 plan,
                                 source_step,
-                                display_selection
-                                    .as_ref()
-                                    .map(|selection| selection.revision)
-                                    .unwrap_or(0),
+                                config_revision,
                                 &error.message,
                             );
-                            sampled_stats.cached_preview_wall_time_ns = sampled_stats
-                                .cached_preview_wall_time_ns
-                                .saturating_add(capture_started.elapsed().as_nanos() as u64);
-                            None
+                            Vec::new()
+                        }
+                    };
+                    if let Some(transport) = gpu_transport.as_ref() {
+                        match capture_demanded_gpu_m1_previews(
+                            plan, transport, &sampled_stats, config_revision,
+                        ) {
+                            Ok(mut transport_fields) if !transport_fields.is_empty() => {
+                                // Keep the displayed transport fields first if the worker
+                                // needs to trim the overall live frame to its write budget.
+                                transport_fields.append(&mut fields);
+                                fields = transport_fields;
+                            }
+                            Ok(_) => {}
+                            Err(error) => eprintln!(
+                                "[fullmag-runner] CUDA M1 live observation: {}",
+                                error.message
+                            ),
                         }
                     }
+                    mark_full_fields_materialized(&mut sampled_stats, &fields);
+                    if let Some(mut scheduler_fields) = scheduler_cached_preview_fields {
+                        scheduler_fields.retain(|scheduled| {
+                            !fields.iter().any(|full| full.quantity == scheduled.quantity)
+                        });
+                        fields.extend(scheduler_fields);
+                    }
+                    sampled_stats.cached_preview_wall_time_ns = sampled_stats
+                        .cached_preview_wall_time_ns
+                        .saturating_add(capture_started.elapsed().as_nanos() as u64);
+                    (!fields.is_empty()).then_some(fields)
                 } else {
                     scheduler_cached_preview_fields
                 };
