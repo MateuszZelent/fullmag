@@ -7,8 +7,6 @@ import { Input } from "@/shared/ui/Input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui/Select";
 import { Switch } from "@/shared/ui/Switch";
 
-import { validateBornCubicStability } from "../material";
-
 export type ElasticitySymmetryOption =
   | "isotropic"
   | "cubic"
@@ -28,13 +26,27 @@ export type MechanicalDampingKindOption =
 export interface ElasticityModuleCardValue {
   symmetry: ElasticitySymmetryOption;
   densityKgM3: number;
+  lambdaPa: number;
+  muPa: number;
   c11: number;
   c12: number;
+  c13: number;
+  c14: number;
+  c22: number;
+  c23: number;
+  c33: number;
   c44: number;
+  c55: number;
+  c66: number;
+  upperTrianglePa: readonly number[];
   dampingKind: MechanicalDampingKindOption;
   rayleighAlphaPerS: number;
   rayleighBetaS: number;
+  massProportionalEtaPerS: number;
+  kelvinVoigtViscosityPaS: readonly number[];
   thermalBathEnabled: boolean;
+  hasCrystalRotation?: boolean;
+  hasAbsorbingBoundary?: boolean;
 }
 
 export interface ElasticityModuleCardProps {
@@ -43,13 +55,31 @@ export interface ElasticityModuleCardProps {
   readOnly?: boolean;
 }
 
+export const DEFAULT_VOIGT_21_UPPER_TRIANGLE_PA: readonly number[] = [
+  269e9, 107.7e9, 107.7e9, 0, 0, 0,
+  269e9, 107.7e9, 0, 0, 0,
+  269e9, 0, 0, 0,
+  76.4e9, 0, 0,
+  76.4e9, 0,
+  76.4e9,
+];
+
+export const DEFAULT_VISCOSITY_VOIGT_21_PA_S: readonly number[] = [
+  0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0,
+  0, 0, 0, 0,
+  0, 0, 0,
+  0, 0,
+  0,
+];
+
 const SYMMETRY_LABELS: Record<ElasticitySymmetryOption, string> = {
   isotropic: "Isotropic (λ, μ)",
   cubic: "Cubic (C11, C12, C44)",
-  hexagonal: "Hexagonal",
-  trigonal_3m: "Trigonal (3m)",
-  tetragonal_4mmm: "Tetragonal (4/mmm)",
-  orthorhombic: "Orthorhombic",
+  hexagonal: "Hexagonal (5)",
+  trigonal_3m: "Trigonal 3m (6)",
+  tetragonal_4mmm: "Tetragonal 4/mmm (6)",
+  orthorhombic: "Orthorhombic (9)",
   anisotropic_voigt_21: "General Voigt (21)",
 };
 
@@ -57,30 +87,251 @@ const DAMPING_LABELS: Record<MechanicalDampingKindOption, string> = {
   none: "Undamped (none)",
   rayleigh: "Rayleigh (α_R M + β_R K)",
   mass_proportional: "Mass-proportional (η_m)",
-  kelvin_voigt: "Kelvin-Voigt viscosity",
+  kelvin_voigt: "Kelvin-Voigt viscosity (21)",
   combined: "Combined mass + viscosity",
 };
+
+/**
+ * Assemble the symmetric 6×6 Voigt stiffness matrix in `[11, 22, 33, 23, 13, 12]`
+ * order matching `crates/fullmag-plan/src/mechanics.rs`.
+ */
+export function buildVoigt6x6StiffnessMatrix(
+  value: Pick<
+    ElasticityModuleCardValue,
+    | "symmetry"
+    | "lambdaPa"
+    | "muPa"
+    | "c11"
+    | "c12"
+    | "c13"
+    | "c14"
+    | "c22"
+    | "c23"
+    | "c33"
+    | "c44"
+    | "c55"
+    | "c66"
+    | "upperTrianglePa"
+  >,
+): number[][] | null {
+  const m = Array.from({ length: 6 }, () => [0, 0, 0, 0, 0, 0]);
+  const setSym = (i: number, j: number, v: number) => {
+    m[i]![j] = v;
+    m[j]![i] = v;
+  };
+  switch (value.symmetry) {
+    case "isotropic": {
+      const c11 = value.lambdaPa + 2 * value.muPa;
+      const c12 = value.lambdaPa;
+      const c44 = value.muPa;
+      for (let i = 0; i < 3; i += 1) m[i]![i] = c11;
+      setSym(0, 1, c12);
+      setSym(0, 2, c12);
+      setSym(1, 2, c12);
+      m[3]![3] = c44;
+      m[4]![4] = c44;
+      m[5]![5] = c44;
+      return m;
+    }
+    case "cubic": {
+      for (let i = 0; i < 3; i += 1) m[i]![i] = value.c11;
+      setSym(0, 1, value.c12);
+      setSym(0, 2, value.c12);
+      setSym(1, 2, value.c12);
+      m[3]![3] = value.c44;
+      m[4]![4] = value.c44;
+      m[5]![5] = value.c44;
+      return m;
+    }
+    case "hexagonal": {
+      m[0]![0] = value.c11;
+      m[1]![1] = value.c11;
+      m[2]![2] = value.c33;
+      setSym(0, 1, value.c12);
+      setSym(0, 2, value.c13);
+      setSym(1, 2, value.c13);
+      m[3]![3] = value.c44;
+      m[4]![4] = value.c44;
+      m[5]![5] = 0.5 * (value.c11 - value.c12);
+      return m;
+    }
+    case "trigonal_3m": {
+      m[0]![0] = value.c11;
+      m[1]![1] = value.c11;
+      m[2]![2] = value.c33;
+      setSym(0, 1, value.c12);
+      setSym(0, 2, value.c13);
+      setSym(1, 2, value.c13);
+      setSym(0, 3, value.c14);
+      setSym(1, 3, -value.c14);
+      setSym(4, 5, value.c14);
+      m[3]![3] = value.c44;
+      m[4]![4] = value.c44;
+      m[5]![5] = 0.5 * (value.c11 - value.c12);
+      return m;
+    }
+    case "tetragonal_4mmm": {
+      m[0]![0] = value.c11;
+      m[1]![1] = value.c11;
+      m[2]![2] = value.c33;
+      setSym(0, 1, value.c12);
+      setSym(0, 2, value.c13);
+      setSym(1, 2, value.c13);
+      m[3]![3] = value.c44;
+      m[4]![4] = value.c44;
+      m[5]![5] = value.c66;
+      return m;
+    }
+    case "orthorhombic": {
+      m[0]![0] = value.c11;
+      m[1]![1] = value.c22;
+      m[2]![2] = value.c33;
+      setSym(0, 1, value.c12);
+      setSym(0, 2, value.c13);
+      setSym(1, 2, value.c23);
+      m[3]![3] = value.c44;
+      m[4]![4] = value.c55;
+      m[5]![5] = value.c66;
+      return m;
+    }
+    case "anisotropic_voigt_21": {
+      if (value.upperTrianglePa.length !== 21) return null;
+      let k = 0;
+      for (let i = 0; i < 6; i += 1) {
+        for (let j = i; j < 6; j += 1) {
+          const entry = value.upperTrianglePa[k] ?? NaN;
+          if (!Number.isFinite(entry)) return null;
+          setSym(i, j, entry);
+          k += 1;
+        }
+      }
+      return m;
+    }
+  }
+}
+
+/**
+ * Exact 6×6 Cholesky SPD check for every supported crystal symmetry class.
+ * Returns `null` when strictly symmetric positive definite, otherwise an error message.
+ */
+export function validateStiffnessTensorSpd(
+  value: Pick<
+    ElasticityModuleCardValue,
+    | "symmetry"
+    | "lambdaPa"
+    | "muPa"
+    | "c11"
+    | "c12"
+    | "c13"
+    | "c14"
+    | "c22"
+    | "c23"
+    | "c33"
+    | "c44"
+    | "c55"
+    | "c66"
+    | "upperTrianglePa"
+  >,
+): string | null {
+  const mat = buildVoigt6x6StiffnessMatrix(value);
+  if (!mat) {
+    return "General Voigt stiffness requires 21 finite upper-triangle entries [Pa].";
+  }
+  for (let i = 0; i < 6; i += 1) {
+    for (let j = 0; j < 6; j += 1) {
+      if (!Number.isFinite(mat[i]![j])) {
+        return "Elastic stiffness moduli must all be finite numbers.";
+      }
+    }
+  }
+  const l = Array.from({ length: 6 }, () => [0, 0, 0, 0, 0, 0]);
+  for (let i = 0; i < 6; i += 1) {
+    for (let j = 0; j <= i; j += 1) {
+      let sum = mat[i]![j]!;
+      for (let k = 0; k < j; k += 1) {
+        sum -= l[i]![k]! * l[j]![k]!;
+      }
+      if (i === j) {
+        if (!(sum > 0)) {
+          return value.symmetry === "isotropic"
+            ? "Isotropic elasticity requires μ > 0 and 3λ + 2μ > 0 (Cholesky SPD failed)."
+            : `${SYMMETRY_LABELS[value.symmetry]} stiffness tensor is not symmetric positive definite (Cholesky pivot ${i + 1} <= 0).`;
+        }
+        l[i]![i] = Math.sqrt(sum);
+      } else {
+        l[i]![j] = sum / l[j]![j]!;
+      }
+    }
+  }
+  return null;
+}
+
+function parseCsvVector21(raw: string, scale: number, fallback: readonly number[]): number[] {
+  const tokens = raw
+    .split(/[,\s]+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (tokens.length !== 21) return [...fallback];
+  const parsed = tokens.map((tok) => Number(tok) * scale);
+  return parsed.every((n) => Number.isFinite(n)) ? parsed : [...fallback];
+}
 
 export function ElasticityModuleCard({
   value,
   onChange,
   readOnly = false,
 }: ElasticityModuleCardProps) {
-  const bornError =
-    value.symmetry === "isotropic"
-      ? value.c44 <= 0 || 3 * value.c12 + 2 * value.c44 <= 0
-        ? "Isotropic elasticity requires μ > 0 and 3λ + 2μ > 0."
-        : null
-      : validateBornCubicStability(value.c11, value.c12, value.c44);
+  const bornError = validateStiffnessTensorSpd(value);
   const densityError = !(value.densityKgM3 > 0)
     ? "Mass density ρ must be strictly positive."
     : null;
-  const stabilityError = densityError ?? bornError;
+  const dampingError =
+    value.dampingKind === "rayleigh" &&
+    (value.rayleighAlphaPerS < 0 || value.rayleighBetaS < 0)
+      ? "Rayleigh damping coefficients α_R and β_R must be non-negative."
+      : (value.dampingKind === "mass_proportional" || value.dampingKind === "combined") &&
+          value.massProportionalEtaPerS < 0
+        ? "Mass-proportional damping η_m must be non-negative."
+        : null;
+  const stabilityError = densityError ?? bornError ?? dampingError;
 
   const parseFinite = (raw: string, fallback: number): number => {
     const parsed = Number(raw);
     return Number.isFinite(parsed) ? parsed : fallback;
   };
+
+  const renderModulusGpa = (
+    label: string,
+    ariaLabel: string,
+    valuePa: number,
+    key:
+      | "lambdaPa"
+      | "muPa"
+      | "c11"
+      | "c12"
+      | "c13"
+      | "c14"
+      | "c22"
+      | "c23"
+      | "c33"
+      | "c44"
+      | "c55"
+      | "c66",
+  ) => (
+    <label key={key} className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
+      <span>{label}</span>
+      <Input
+        aria-label={ariaLabel}
+        disabled={readOnly || !onChange}
+        type="number"
+        value={String(Number(valuePa / 1e9))}
+        onChange={(e) => {
+          const nextPa = parseFinite(e.target.value, valuePa / 1e9) * 1e9;
+          onChange?.({ [key]: nextPa });
+        }}
+      />
+    </label>
+  );
 
   return (
     <div
@@ -96,7 +347,7 @@ export function ElasticityModuleCard({
           {stabilityError ? (
             <span className="inline-flex items-center gap-1">
               <ShieldAlert aria-hidden="true" className="h-3 w-3" />
-              Born check failed
+              SPD check failed
             </span>
           ) : (
             <span className="inline-flex items-center gap-1">
@@ -143,50 +394,90 @@ export function ElasticityModuleCard({
           />
         </label>
 
-        <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
-          <span>{value.symmetry === "isotropic" ? "Lamé λ [GPa]" : "C11 [GPa]"}</span>
-          <Input
-            aria-label={value.symmetry === "isotropic" ? "Lame lambda GPa" : "Stiffness C11 GPa"}
-            disabled={readOnly || !onChange}
-            type="number"
-            value={String(Number((value.symmetry === "isotropic" ? value.c12 : value.c11) / 1e9))}
-            onChange={(e) => {
-              const pa = parseFinite(e.target.value, 0) * 1e9;
-              onChange?.(value.symmetry === "isotropic" ? { c12: pa } : { c11: pa });
-            }}
-          />
-        </label>
+        {value.symmetry === "isotropic" ? (
+          <>
+            {renderModulusGpa("Lamé λ [GPa]", "Lame lambda GPa", value.lambdaPa, "lambdaPa")}
+            {renderModulusGpa("Shear μ [GPa]", "Shear mu GPa", value.muPa, "muPa")}
+          </>
+        ) : null}
 
-        <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
-          <span>{value.symmetry === "isotropic" ? "Shear μ [GPa]" : "C12 [GPa]"}</span>
-          <Input
-            aria-label={value.symmetry === "isotropic" ? "Shear mu GPa" : "Stiffness C12 GPa"}
-            disabled={readOnly || !onChange}
-            type="number"
-            value={String(Number((value.symmetry === "isotropic" ? value.c44 : value.c12) / 1e9))}
-            onChange={(e) => {
-              const pa = parseFinite(e.target.value, 0) * 1e9;
-              onChange?.(value.symmetry === "isotropic" ? { c44: pa } : { c12: pa });
-            }}
-          />
-        </label>
+        {value.symmetry === "cubic" ? (
+          <>
+            {renderModulusGpa("C11 [GPa]", "Stiffness C11 GPa", value.c11, "c11")}
+            {renderModulusGpa("C12 [GPa]", "Stiffness C12 GPa", value.c12, "c12")}
+            {renderModulusGpa("C44 [GPa]", "Shear stiffness C44 GPa", value.c44, "c44")}
+          </>
+        ) : null}
 
-        {value.symmetry !== "isotropic" ? (
-          <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
-            <span>C44 [GPa]</span>
+        {value.symmetry === "hexagonal" ? (
+          <>
+            {renderModulusGpa("C11 [GPa]", "Stiffness C11 GPa", value.c11, "c11")}
+            {renderModulusGpa("C12 [GPa]", "Stiffness C12 GPa", value.c12, "c12")}
+            {renderModulusGpa("C13 [GPa]", "Stiffness C13 GPa", value.c13, "c13")}
+            {renderModulusGpa("C33 [GPa]", "Stiffness C33 GPa", value.c33, "c33")}
+            {renderModulusGpa("C44 [GPa]", "Shear stiffness C44 GPa", value.c44, "c44")}
+          </>
+        ) : null}
+
+        {value.symmetry === "trigonal_3m" ? (
+          <>
+            {renderModulusGpa("C11 [GPa]", "Stiffness C11 GPa", value.c11, "c11")}
+            {renderModulusGpa("C12 [GPa]", "Stiffness C12 GPa", value.c12, "c12")}
+            {renderModulusGpa("C13 [GPa]", "Stiffness C13 GPa", value.c13, "c13")}
+            {renderModulusGpa("C14 [GPa]", "Stiffness C14 GPa", value.c14, "c14")}
+            {renderModulusGpa("C33 [GPa]", "Stiffness C33 GPa", value.c33, "c33")}
+            {renderModulusGpa("C44 [GPa]", "Shear stiffness C44 GPa", value.c44, "c44")}
+          </>
+        ) : null}
+
+        {value.symmetry === "tetragonal_4mmm" ? (
+          <>
+            {renderModulusGpa("C11 [GPa]", "Stiffness C11 GPa", value.c11, "c11")}
+            {renderModulusGpa("C12 [GPa]", "Stiffness C12 GPa", value.c12, "c12")}
+            {renderModulusGpa("C13 [GPa]", "Stiffness C13 GPa", value.c13, "c13")}
+            {renderModulusGpa("C33 [GPa]", "Stiffness C33 GPa", value.c33, "c33")}
+            {renderModulusGpa("C44 [GPa]", "Shear stiffness C44 GPa", value.c44, "c44")}
+            {renderModulusGpa("C66 [GPa]", "Shear stiffness C66 GPa", value.c66, "c66")}
+          </>
+        ) : null}
+
+        {value.symmetry === "orthorhombic" ? (
+          <>
+            {renderModulusGpa("C11 [GPa]", "Stiffness C11 GPa", value.c11, "c11")}
+            {renderModulusGpa("C12 [GPa]", "Stiffness C12 GPa", value.c12, "c12")}
+            {renderModulusGpa("C13 [GPa]", "Stiffness C13 GPa", value.c13, "c13")}
+            {renderModulusGpa("C22 [GPa]", "Stiffness C22 GPa", value.c22, "c22")}
+            {renderModulusGpa("C23 [GPa]", "Stiffness C23 GPa", value.c23, "c23")}
+            {renderModulusGpa("C33 [GPa]", "Stiffness C33 GPa", value.c33, "c33")}
+            {renderModulusGpa("C44 [GPa]", "Shear stiffness C44 GPa", value.c44, "c44")}
+            {renderModulusGpa("C55 [GPa]", "Shear stiffness C55 GPa", value.c55, "c55")}
+            {renderModulusGpa("C66 [GPa]", "Shear stiffness C66 GPa", value.c66, "c66")}
+          </>
+        ) : null}
+
+        {value.symmetry === "anisotropic_voigt_21" ? (
+          <label className="col-span-2 flex flex-col gap-1 text-[var(--fm-text-muted)]">
+            <span>Voigt 6×6 upper triangle [GPa] (21 entries, row-major)</span>
             <Input
-              aria-label="Shear stiffness C44 GPa"
+              aria-label="Voigt 21 upper triangle GPa"
+              className="font-mono text-xs"
               disabled={readOnly || !onChange}
-              type="number"
-              value={String(Number(value.c44 / 1e9))}
+              type="text"
+              value={value.upperTrianglePa.map((v) => Number(v / 1e9)).join(", ")}
               onChange={(e) =>
-                onChange?.({ c44: parseFinite(e.target.value, value.c44 / 1e9) * 1e9 })
+                onChange?.({
+                  upperTrianglePa: parseCsvVector21(
+                    e.target.value,
+                    1e9,
+                    value.upperTrianglePa,
+                  ),
+                })
               }
             />
           </label>
         ) : null}
 
-        <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
+        <label className="col-span-2 flex flex-col gap-1 text-[var(--fm-text-muted)]">
           <span>Mechanical damping</span>
           <Select
             disabled={readOnly || !onChange}
@@ -242,6 +533,48 @@ export function ElasticityModuleCard({
         </div>
       ) : null}
 
+      {value.dampingKind === "mass_proportional" || value.dampingKind === "combined" ? (
+        <label className="flex flex-col gap-1 text-xs text-[var(--fm-text-muted)]">
+          <span>Mass-proportional η_m [1/s]</span>
+          <Input
+            aria-label="Mass proportional damping eta_m"
+            disabled={readOnly || !onChange}
+            type="number"
+            value={String(value.massProportionalEtaPerS)}
+            onChange={(e) =>
+              onChange?.({
+                massProportionalEtaPerS: parseFinite(
+                  e.target.value,
+                  value.massProportionalEtaPerS,
+                ),
+              })
+            }
+          />
+        </label>
+      ) : null}
+
+      {value.dampingKind === "kelvin_voigt" || value.dampingKind === "combined" ? (
+        <label className="flex flex-col gap-1 text-xs text-[var(--fm-text-muted)]">
+          <span>Kelvin-Voigt viscosity upper triangle [Pa·s] (21 entries)</span>
+          <Input
+            aria-label="Kelvin-Voigt viscosity upper triangle Pa*s"
+            className="font-mono text-xs"
+            disabled={readOnly || !onChange}
+            type="text"
+            value={value.kelvinVoigtViscosityPaS.join(", ")}
+            onChange={(e) =>
+              onChange?.({
+                kelvinVoigtViscosityPaS: parseCsvVector21(
+                  e.target.value,
+                  1,
+                  value.kelvinVoigtViscosityPaS,
+                ),
+              })
+            }
+          />
+        </label>
+      ) : null}
+
       <div className="flex items-center justify-between gap-2 text-xs text-[var(--fm-text-muted)]">
         <span>Phonon Langevin FDT thermal bath</span>
         <Switch
@@ -251,6 +584,17 @@ export function ElasticityModuleCard({
           onCheckedChange={(checked) => onChange?.({ thermalBathEnabled: checked })}
         />
       </div>
+
+      {value.hasCrystalRotation || value.hasAbsorbingBoundary ? (
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          {value.hasCrystalRotation ? (
+            <Badge variant="secondary">SO(3) crystal rotation preserved</Badge>
+          ) : null}
+          {value.hasAbsorbingBoundary ? (
+            <Badge variant="secondary">Absorbing boundary preserved</Badge>
+          ) : null}
+        </div>
+      ) : null}
 
       {stabilityError ? (
         <p className="text-xs text-[var(--fm-status-err)]" role="alert">

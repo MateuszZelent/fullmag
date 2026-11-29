@@ -12,6 +12,10 @@ import { DynamicDrawUsage, InstancedBufferAttribute, InstancedMesh } from "three
 import type { VisualizationTargetSettings } from "@/kernel/visualization/ObjectVisualizationController";
 import { recordVisualizationDebugPerformanceMetric } from "@/kernel/performance/visualizationDebugPerformanceProbe";
 import { resolveFdmCuboidPassPlan } from "./fdmCuboidPasses";
+import {
+  resolveMechanicalDisplacementRevisionToken,
+  type MechanicalDisplacementCarrier,
+} from "./MeshPartLayer.model";
 
 export function hasAnyEffectiveFdmPass(
   settings: Parameters<typeof resolveFdmCuboidPassPlan>[0],
@@ -268,7 +272,7 @@ export function applyMechanicalWarpToFdmMatrices({
 }: {
   matrices: Float32Array;
   cellIndices: Uint32Array;
-  displacementField: DecodedFieldVector | null | undefined;
+  displacementField: MechanicalDisplacementCarrier | DecodedFieldVector | null | undefined;
   warpScale: number;
 }): Float32Array {
   if (
@@ -316,7 +320,7 @@ export function prepareFdmCuboidInstanceMatrices(
   instanceOrdinals: Uint32Array | null | undefined,
   revisionSeed = "fdm-cuboids",
   mechanicalWarp?: {
-    displacementField: DecodedFieldVector | null | undefined;
+    displacementField: MechanicalDisplacementCarrier | DecodedFieldVector | null | undefined;
     warpScale: number;
   },
 ): FdmCuboidPreparedInstances {
@@ -349,7 +353,7 @@ export function prepareFdmCuboidInstanceMatrices(
       })
     : baseMatrices;
   const warpSuffix = hasWarp
-    ? `:warp=${mechanicalWarp!.warpScale}:${mechanicalWarp!.displacementField!.pointCount}`
+    ? `:warp=${mechanicalWarp!.warpScale}:${resolveMechanicalDisplacementRevisionToken(mechanicalWarp!.displacementField!)}`
     : "";
   const membershipContentRevision = resolveFdmCuboidMembershipRevision(cellIndices);
   const membershipRevision = `${revisionSeed}:${membershipContentRevision}`;

@@ -28,6 +28,7 @@ import type {
 import type { ScalarColorBuffer } from "../viewport3dFieldMapping";
 import type { Viewport3DColors } from "../viewport3dTypes";
 import { MeshPartLayer } from "./MeshPartLayer";
+import type { MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
 import { resolveMeshPartPresentationColor } from "./viewport3DLayerSettings";
 import type { Viewport3DMaterialProfile } from "./viewport3DMaterialProfile";
 import type { VectorFieldLayerVectorStyle } from "./VectorFieldLayer.model";
@@ -46,6 +47,7 @@ export function TopologyMeshLayer({
   getPartSettings,
   materialProfile,
   magnetizationTexturePreviews,
+  mechanicalDisplacementField,
   meshQualityColors,
   meshQualityOverlayVisible,
   modeCompositionFieldLayers,
@@ -72,6 +74,7 @@ export function TopologyMeshLayer({
   getPartSettings: (part: Viewport3DMeshPart) => VisualizationTargetSettings;
   materialProfile: Viewport3DMaterialProfile;
   magnetizationTexturePreviews: Map<string, Viewport3DMagnetizationTexturePreview>;
+  mechanicalDisplacementField?: MechanicalDisplacementCarrier | null;
   meshQualityColors: ScalarColorBuffer | null;
   meshQualityOverlayVisible: boolean;
   modeCompositionFieldLayers?: ModeCompositionFieldLayerSnapshotMap;
@@ -168,6 +171,7 @@ export function TopologyMeshLayer({
                 return null;
               })()}
               materialProfile={materialProfile}
+              mechanicalDisplacementField={mechanicalDisplacementField}
               meshQualityColors={meshQualityOverlayVisible ? meshQualityColors : null}
               modeCompositionId={modeCompositionId ?? null}
               modeCompositionPhase={modeCompositionPhase}

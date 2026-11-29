@@ -438,7 +438,10 @@ pub(crate) fn fem_mechanical_node_indices(mesh: &FemMeshPayload) -> Option<Vec<u
     let mut active = vec![false; mesh.nodes.len()];
     let mut saw_mech_part = false;
     for part in &mesh.mesh_parts {
-        if part.role == "airbox" || part.object_id.as_deref() == Some("__air__") || part.id == "__air__" {
+        if matches!(part.role.as_str(), "air" | "airbox")
+            || matches!(part.object_id.as_deref(), Some("__air__" | "airbox"))
+            || matches!(part.id.as_str(), "__air__" | "airbox")
+        {
             continue;
         }
         saw_mech_part = true;

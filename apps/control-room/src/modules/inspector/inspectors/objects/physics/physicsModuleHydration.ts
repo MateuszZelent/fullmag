@@ -1,6 +1,7 @@
 import { createElement } from "react";
 
 import type {
+  JsonObject,
   ObjectInteractionResource,
   PhysicsGraphModuleResource,
   SceneResource,
@@ -21,6 +22,7 @@ import {
   activeObjectScopedDmiKind,
   asJsonRecord,
   findObjectPhysicsStackEntry,
+  findSceneMechanicsModule,
   formatGraphAppliesTo,
   formatGraphCapability,
   isRestFetchableInteractionKind,
@@ -31,6 +33,10 @@ import {
   type GraphModuleProvenanceSummary,
   type PhysicsModuleDraft,
 } from "./physicsShared";
+import {
+  DEFAULT_VISCOSITY_VOIGT_21_PA_S,
+  DEFAULT_VOIGT_21_UPPER_TRIANGLE_PA,
+} from "./ElasticityModuleCard";
 
 export const effectiveFieldMath = createElement(
   "math",
@@ -92,6 +98,7 @@ export function hydratePhysicsModuleBaseline(input: {
   physicsGraphStatus: string;
   physicsModuleId: string | undefined;
   rawKind: string;
+  scene?: SceneResource | null;
   sceneObj: SceneObject | undefined;
   sceneStudy: unknown;
   scopeKind: "global" | "object";
@@ -109,6 +116,7 @@ export function hydratePhysicsModuleBaseline(input: {
     physicsGraphStatus,
     physicsModuleId,
     rawKind,
+    scene,
     sceneObj,
     sceneStudy,
     scopeKind,
@@ -120,6 +128,11 @@ export function hydratePhysicsModuleBaseline(input: {
   const matched = moduleKind
     ? findObjectPhysicsStackEntry(sceneObj, moduleKind)
     : null;
+  const sceneMechanicsFallback =
+    scopeKind === "object" &&
+    (moduleKind === "elasticity" || moduleKind === "magnetoelastic")
+      ? findSceneMechanicsModule(scene, objectId ?? sceneObj?.id, moduleKind)
+      : null;
   const fetchedResource =
     scopeKind === "object" &&
     isRestFetchableInteractionKind(moduleKind) &&
@@ -127,8 +140,14 @@ export function hydratePhysicsModuleBaseline(input: {
     objectInteractionData
       ? objectInteractionData
       : null;
-  const params =
-    asJsonRecord(fetchedResource?.params ?? matched?.params ?? matched) ?? {};
+  const rawParamsSource =
+    asJsonRecord(
+      fetchedResource?.params ??
+        matched?.params ??
+        matched ??
+        sceneMechanicsFallback,
+    ) ?? null;
+  const params = rawParamsSource ?? {};
 
   const readV3 = (
     v: unknown,
@@ -221,6 +240,9 @@ export function hydratePhysicsModuleBaseline(input: {
   } else if (matched) {
     present = true;
     enabled = matched.enabled !== false;
+  } else if (sceneMechanicsFallback) {
+    present = true;
+    enabled = true;
   } else if (moduleKind === "exchange" || moduleKind === "demag") {
     present = true;
     enabled = physicsActivation !== "inactive";
@@ -290,6 +312,21 @@ export function hydratePhysicsModuleBaseline(input: {
   const melLawKind =
     lawKindRaw === "isotropic" || lawKindRaw === "hexagonal" ? lawKindRaw : "cubic";
 
+  const readNumber21 = (
+    v: unknown,
+    fallback: readonly number[],
+  ): readonly number[] => {
+    if (!Array.isArray(v) || v.length !== 21) return [...fallback];
+    const parsed = v.map((entry) => Number(entry));
+    return parsed.every((n) => Number.isFinite(n)) ? parsed : [...fallback];
+  };
+  const readFinite = (v: unknown, fallback: number): number =>
+    typeof v === "number" && Number.isFinite(v) ? v : fallback;
+
+  const clonedRawParams: JsonObject | null = rawParamsSource
+    ? (JSON.parse(JSON.stringify(rawParamsSource)) as JsonObject)
+    : null;
+
   return {
     moduleId: physicsModuleId ?? rawKind,
     rawKind,
@@ -326,54 +363,45 @@ export function hydratePhysicsModuleBaseline(input: {
         : typeof props.Dbulk === "number"
           ? props.Dbulk
           : 1.0e-3,
-    b1:
-      typeof lawRec?.b1 === "number"
-        ? lawRec.b1
-        : typeof params.b1 === "number"
-          ? params.b1
-          : 3.48e5,
-    b2:
-      typeof lawRec?.b2 === "number"
-        ? lawRec.b2
-        : typeof params.b2 === "number"
-          ? params.b2
-          : 6.96e5,
+    b1: readFinite(lawRec?.b1 ?? lawRec?.b1_pa ?? params.b1, 3.48e5),
+    b2: readFinite(lawRec?.b2 ?? lawRec?.b2_pa ?? params.b2, 6.96e5),
+    melB3Pa: readFinite(lawRec?.b3_pa ?? params.b3_pa, 0),
+    melB4Pa: readFinite(lawRec?.b4_pa ?? params.b4_pa, 0),
     melLawKind,
-    melLambdaS: typeof lawRec?.lambda_s === "number" ? lawRec.lambda_s : 20e-6,
+    melLambdaS: readFinite(lawRec?.lambda_s ?? params.lambda_s, 20e-6),
     melIncludeLatticeRotation: params.include_lattice_rotation !== false,
     melAnisotropyReference:
       params.anisotropy_reference === "clamped" ? "clamped" : "stress_free",
+    rawMagnetoelasticParams:
+      moduleKind === "magnetoelastic" ? clonedRawParams : null,
     elasticSymmetry,
-    elasticDensityKgM3:
-      typeof params.density_kg_m3 === "number" ? params.density_kg_m3 : 5170,
+    elasticDensityKgM3: readFinite(params.density_kg_m3, 5170),
+    elasticLambdaPa: readFinite(stiffnessRec?.lambda_pa, 107.7e9),
+    elasticMuPa: readFinite(stiffnessRec?.mu_pa, 76.4e9),
     elasticDampingKind,
-    elasticRayleighAlphaPerS:
-      typeof dampingRec?.alpha_r_per_s === "number" ? dampingRec.alpha_r_per_s : 0,
-    elasticRayleighBetaS:
-      typeof dampingRec?.beta_r_s === "number" ? dampingRec.beta_r_s : 0,
+    elasticRayleighAlphaPerS: readFinite(dampingRec?.alpha_r_per_s, 0),
+    elasticRayleighBetaS: readFinite(dampingRec?.beta_r_s, 0),
+    elasticMassProportionalEtaPerS: readFinite(dampingRec?.eta_m_per_s, 0),
+    elasticKelvinVoigtViscosityPaS: readNumber21(
+      dampingRec?.viscosity_voigt_pa_s,
+      DEFAULT_VISCOSITY_VOIGT_21_PA_S,
+    ),
     elasticThermalBathEnabled: params.thermal_bath_enabled === true,
-    c11:
-      typeof stiffnessRec?.c11_pa === "number"
-        ? stiffnessRec.c11_pa
-        : typeof params.c11 === "number"
-          ? params.c11
-          : 269e9,
-    c12:
-      typeof stiffnessRec?.c12_pa === "number"
-        ? stiffnessRec.c12_pa
-        : typeof stiffnessRec?.lambda_pa === "number"
-          ? stiffnessRec.lambda_pa
-          : typeof params.c12 === "number"
-            ? params.c12
-            : 107.7e9,
-    c44:
-      typeof stiffnessRec?.c44_pa === "number"
-        ? stiffnessRec.c44_pa
-        : typeof stiffnessRec?.mu_pa === "number"
-          ? stiffnessRec.mu_pa
-          : typeof params.c44 === "number"
-            ? params.c44
-            : 76.4e9,
+    rawElasticityParams: moduleKind === "elasticity" ? clonedRawParams : null,
+    c11: readFinite(stiffnessRec?.c11_pa ?? params.c11, 269e9),
+    c12: readFinite(stiffnessRec?.c12_pa ?? params.c12, 107.7e9),
+    c13: readFinite(stiffnessRec?.c13_pa, 107.7e9),
+    c14: readFinite(stiffnessRec?.c14_pa, 0),
+    c22: readFinite(stiffnessRec?.c22_pa, 269e9),
+    c23: readFinite(stiffnessRec?.c23_pa, 107.7e9),
+    c33: readFinite(stiffnessRec?.c33_pa, 269e9),
+    c44: readFinite(stiffnessRec?.c44_pa ?? params.c44, 76.4e9),
+    c55: readFinite(stiffnessRec?.c55_pa, 76.4e9),
+    c66: readFinite(stiffnessRec?.c66_pa, 76.4e9),
+    elasticUpperTrianglePa: readNumber21(
+      stiffnessRec?.upper_triangle_pa,
+      DEFAULT_VOIGT_21_UPPER_TRIANGLE_PA,
+    ),
     voigtExx: strain6
       ? strain6[0]
       : typeof params.exx === "number"

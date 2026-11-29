@@ -8274,22 +8274,23 @@ fn apply_mechanics_interaction_patch(
     let object_id = scene.objects[object_idx].id.clone();
 
     if req.present == Some(false) {
-        scene.objects[object_idx]
-            .physics_stack
-            .retain(|entry| entry.kind != kind);
+        let mut candidate_el = scene.elasticity_modules.clone();
+        let mut candidate_mel = scene.magnetoelastic_modules.clone();
         match kind {
             ScriptBuilderMagneticInteractionKind::Elasticity => {
-                scene
-                    .elasticity_modules
-                    .retain(|module| module.object_id != object_id);
+                candidate_el.retain(|module| module.object_id != object_id);
             }
             ScriptBuilderMagneticInteractionKind::Magnetoelastic => {
-                scene
-                    .magnetoelastic_modules
-                    .retain(|module| module.object_id != object_id);
+                candidate_mel.retain(|module| module.object_id != object_id);
             }
             _ => {}
         }
+        validate_mechanics_candidate(scene, &candidate_el, &candidate_mel)?;
+        scene.objects[object_idx]
+            .physics_stack
+            .retain(|entry| entry.kind != kind);
+        scene.elasticity_modules = candidate_el;
+        scene.magnetoelastic_modules = candidate_mel;
         return Ok(());
     }
 
@@ -8297,7 +8298,8 @@ fn apply_mechanics_interaction_patch(
         .physics_stack
         .iter()
         .find(|entry| entry.kind == kind)
-        .cloned();
+        .cloned()
+        .or_else(|| synthesize_mechanics_interaction_from_scene(scene, &object_id, kind));
     let enabled = req
         .enabled
         .unwrap_or_else(|| existing_entry.as_ref().map(|entry| entry.enabled).unwrap_or(true));
@@ -8333,19 +8335,33 @@ fn apply_mechanics_interaction_patch(
                 serde_json::from_value(raw_params).map_err(|error| {
                     ApiError::bad_request(format!("invalid elasticity params: {error}"))
                 })?;
-            let mut candidate_el = scene.elasticity_modules.clone();
-            candidate_el.retain(|entry| entry.object_id != object_id);
-            candidate_el.push(module.clone());
-            validate_mechanics_candidate(scene, &candidate_el, &scene.magnetoelastic_modules)?;
+            let mut candidate_el_with_module = scene.elasticity_modules.clone();
+            candidate_el_with_module.retain(|entry| entry.object_id != object_id);
+            candidate_el_with_module.push(module.clone());
+            // Always validate the module payload itself (SPD / SO(3) / density).
+            validate_mechanics_candidate(
+                scene,
+                &candidate_el_with_module,
+                &scene.magnetoelastic_modules,
+            )?;
+            // If disabling, also validate the committed post-mutation slice without this module
+            // so dangling mechanical_bcs or magnetoelastic modules fail closed.
+            let committed_el = if enabled {
+                candidate_el_with_module
+            } else {
+                let mut without_module = scene.elasticity_modules.clone();
+                without_module.retain(|entry| entry.object_id != object_id);
+                validate_mechanics_candidate(
+                    scene,
+                    &without_module,
+                    &scene.magnetoelastic_modules,
+                )?;
+                without_module
+            };
             let canonical_params = serde_json::to_value(&module).map_err(|error| {
                 ApiError::internal(format!("failed to serialize elasticity module: {error}"))
             })?;
-            scene
-                .elasticity_modules
-                .retain(|entry| entry.object_id != object_id);
-            if enabled {
-                scene.elasticity_modules.push(module);
-            }
+            scene.elasticity_modules = committed_el;
             upsert_object_physics_stack_entry(
                 &mut scene.objects[object_idx],
                 kind,
@@ -8366,19 +8382,31 @@ fn apply_mechanics_interaction_patch(
                 serde_json::from_value(raw_params).map_err(|error| {
                     ApiError::bad_request(format!("invalid magnetoelastic params: {error}"))
                 })?;
-            let mut candidate_mel = scene.magnetoelastic_modules.clone();
-            candidate_mel.retain(|entry| entry.object_id != object_id);
-            candidate_mel.push(module.clone());
-            validate_mechanics_candidate(scene, &scene.elasticity_modules, &candidate_mel)?;
+            let mut candidate_mel_with_module = scene.magnetoelastic_modules.clone();
+            candidate_mel_with_module.retain(|entry| entry.object_id != object_id);
+            candidate_mel_with_module.push(module.clone());
+            // Always validate the module payload itself (law params / ferromagnet check).
+            validate_mechanics_candidate(
+                scene,
+                &scene.elasticity_modules,
+                &candidate_mel_with_module,
+            )?;
+            let committed_mel = if enabled {
+                candidate_mel_with_module
+            } else {
+                let mut without_module = scene.magnetoelastic_modules.clone();
+                without_module.retain(|entry| entry.object_id != object_id);
+                validate_mechanics_candidate(
+                    scene,
+                    &scene.elasticity_modules,
+                    &without_module,
+                )?;
+                without_module
+            };
             let canonical_params = serde_json::to_value(&module).map_err(|error| {
                 ApiError::internal(format!("failed to serialize magnetoelastic module: {error}"))
             })?;
-            scene
-                .magnetoelastic_modules
-                .retain(|entry| entry.object_id != object_id);
-            if enabled {
-                scene.magnetoelastic_modules.push(module);
-            }
+            scene.magnetoelastic_modules = committed_mel;
             upsert_object_physics_stack_entry(
                 &mut scene.objects[object_idx],
                 kind,

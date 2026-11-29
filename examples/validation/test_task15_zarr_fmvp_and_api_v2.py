@@ -690,7 +690,88 @@ def test_1_rest_object_interaction_elasticity_and_magnetoelastic(api: ManagedApi
     )
     assert status in (400, 422), f"Expected 400/422 for zero density, got {status}: {err_body.decode('utf-8', 'replace')}"
 
-    print("  PASS: REST elasticity (FM+NM) & magnetoelastic (FM) PATCH/GET + fail-closed validation OK")
+    # 1e. C6: Add a mechanical BC anchored to `yig_film:z-` (while `ggg_sub` also has elasticity).
+    # Removing (`present: False`) or disabling (`enabled: False`) elasticity on `yig_film`
+    # leaves `yig_film:z-` dangling and MUST fail closed with 422!
+    status, _, bc_scene_body = http_request(api.base_url, "GET", "/v2/sessions/current/model/scene")
+    assert status == 200, bc_scene_body.decode("utf-8", "replace")
+    bc_scene_doc = json.loads(bc_scene_body.decode("utf-8"))
+    bc_scene = bc_scene_doc.get("document", bc_scene_doc.get("scene_document", bc_scene_doc))
+    bc_scene["mechanical_bcs"] = [{"kind": "clamped", "surface": "yig_film:z-"}]
+    status, _, put_bc_body = http_request(api.base_url, "PUT", "/v2/sessions/current/model/scene", bc_scene)
+    assert status == 200, put_bc_body.decode("utf-8", "replace")
+    bc_put_doc = json.loads(put_bc_body.decode("utf-8"))
+    rev = int(
+        bc_put_doc.get("scene_revision")
+        or bc_put_doc.get("revision")
+        or bc_put_doc.get("document", {}).get("revision", rev + 1)
+    )
+
+    status, _, err_body = http_request(
+        api.base_url,
+        "PATCH",
+        "/v2/sessions/current/model/objects/yig_film/interactions/elasticity",
+        {"base_revision": rev, "present": False},
+    )
+    assert status in (400, 422), (
+        f"Expected 400/422 when removing elasticity while mechanical_bcs references yig_film:z-, "
+        f"got {status}: {err_body.decode('utf-8', 'replace')}"
+    )
+
+    status, _, err_body = http_request(
+        api.base_url,
+        "PATCH",
+        "/v2/sessions/current/model/objects/yig_film/interactions/elasticity",
+        {"base_revision": rev, "present": True, "enabled": False},
+    )
+    assert status in (400, 422), (
+        f"Expected 400/422 when disabling elasticity while mechanical_bcs references yig_film:z-, "
+        f"got {status}: {err_body.decode('utf-8', 'replace')}"
+    )
+
+    # 1f. C6: DSL-authored scene with `elasticity_modules` and NO `physics_stack` mirror entry:
+    # toggling `enabled: False` without `params` MUST preserve custom constants (NOT reset to YIG defaults)!
+    status, _, cur_scene_body = http_request(api.base_url, "GET", "/v2/sessions/current/model/scene")
+    assert status == 200, cur_scene_body.decode("utf-8", "replace")
+    cur_scene_doc = json.loads(cur_scene_body.decode("utf-8"))
+    dsl_scene = cur_scene_doc.get("document", cur_scene_doc.get("scene_document", cur_scene_doc))
+    for obj in dsl_scene["objects"]:
+        if obj["id"] == "ggg_sub":
+            obj["physics_stack"] = []
+    dsl_scene["elasticity_modules"] = [
+        m for m in dsl_scene.get("elasticity_modules", []) if m.get("object_id") != "ggg_sub"
+    ] + [
+        {
+            "id": "ggg_dsl_el",
+            "object_id": "ggg_sub",
+            "density_kg_m3": 7123.0,
+            "stiffness": {"symmetry": "isotropic", "lambda_pa": 142.0e9, "mu_pa": 88.0e9},
+            "damping": {"kind": "none"},
+            "thermal_bath_enabled": False,
+        }
+    ]
+    status, _, put_dsl_body = http_request(api.base_url, "PUT", "/v2/sessions/current/model/scene", dsl_scene)
+    assert status == 200, put_dsl_body.decode("utf-8", "replace")
+    dsl_rev = int(
+        json.loads(put_dsl_body.decode("utf-8")).get("scene_revision")
+        or json.loads(put_dsl_body.decode("utf-8")).get("revision")
+        or rev + 1
+    )
+    status, _, toggle_body = http_request(
+        api.base_url,
+        "PATCH",
+        "/v2/sessions/current/model/objects/ggg_sub/interactions/elasticity",
+        {"base_revision": dsl_rev, "present": True, "enabled": False},
+    )
+    assert status == 200, f"Toggle DSL elasticity failed ({status}): {toggle_body.decode('utf-8', 'replace')}"
+    toggled = json.loads(toggle_body.decode("utf-8"))
+    assert toggled["present"] is True and toggled["enabled"] is False, toggled
+    assert abs(float(toggled["params"]["density_kg_m3"]) - 7123.0) < 1e-6, toggled
+    assert toggled["params"]["stiffness"]["symmetry"] == "isotropic", toggled
+    assert abs(float(toggled["params"]["stiffness"]["lambda_pa"]) - 142.0e9) < 1.0, toggled
+    assert abs(float(toggled["params"]["stiffness"]["mu_pa"]) - 88.0e9) < 1.0, toggled
+
+    print("  PASS: REST elasticity (FM+NM) & magnetoelastic (FM) PATCH/GET + fail-closed validation + C6 DSL toggle OK")
 
 
 def test_2_zarr_zattrs_and_tensor_shear() -> dict[str, Any]:
@@ -793,7 +874,7 @@ def test_2_zarr_zattrs_and_tensor_shear() -> dict[str, Any]:
 
     expected_voigt = ["xx", "yy", "zz", "yz", "xz", "xy"]
     actual_mech_indices: list[int] | None = None
-    for qty in ("u", "u_dot", "eps", "sigma", "eden_el", "eden_mel"):
+    for qty in ("u", "u_dot", "eps", "sigma", "eden_el"):
         zattrs_path = stage_fields_dir / qty / ".zattrs"
         assert zattrs_path.is_file(), f"Missing .zattrs for {qty}: {zattrs_path}"
         attrs = json.loads(zattrs_path.read_text(encoding="utf-8"))
@@ -810,6 +891,11 @@ def test_2_zarr_zattrs_and_tensor_shear() -> dict[str, Any]:
             assert attrs.get("voigt_order") == expected_voigt, (qty, attrs)
         if qty == "eps":
             assert attrs.get("strain_storage") == "tensor", attrs
+    # C5: `eden_mel` is a MagneticOnly (Omega_FM) observable, NOT MechanicalDomain!
+    eden_mel_zattrs = stage_fields_dir / "eden_mel" / ".zattrs"
+    assert eden_mel_zattrs.is_file(), f"Missing .zattrs for eden_mel: {eden_mel_zattrs}"
+    eden_mel_attrs = json.loads(eden_mel_zattrs.read_text(encoding="utf-8"))
+    assert eden_mel_attrs.get("carrier_domain") != "mechanical_domain", eden_mel_attrs
     assert actual_mech_indices is not None
 
     eps_shape, eps_rows = read_zarr_2d_array(stage_fields_dir / "eps")
@@ -993,10 +1079,11 @@ def test_3_live_api_v2_fmvp_v5_and_voigt6_projections(
     n_parent = sim_data["n_parent"]
     mech_indices = sim_data["mech_indices"]
 
-    # Build FemMeshPayload matching session snapshot contract
+    # Build 2-layer YIG (FM) + GGG (NM solid) + canonical airbox (`role="air"`, `id="airbox"`, NOT `"__air__"`)
+    # FemMeshPayload matching session snapshot contract (tests C1, C2, I5 simultaneously!)
     fem_mesh_payload = {
-        "mesh_name": "yig_airbox_mesh",
-        "mesh_id": "yig_airbox_mesh_001",
+        "mesh_name": "yig_ggg_airbox_mesh",
+        "mesh_id": "yig_ggg_airbox_mesh_001",
         "nodes": mesh_obj["nodes"],
         "cells": mesh_obj["cells"],
         "element_markers": mesh_obj["element_markers"],
@@ -1008,18 +1095,31 @@ def test_3_live_api_v2_fmvp_v5_and_voigt6_projections(
                 "label": "YIG Film",
                 "object_id": "yig_film",
                 "role": "magnetic_object",
-                "node_indices": list(range(0, 12)),
+                "node_indices": list(range(0, 8)),
                 "node_start": 0,
-                "node_count": 12,
+                "node_count": 8,
                 "element_start": 0,
-                "element_count": 4,
+                "element_count": 2,
                 "boundary_face_start": 0,
                 "boundary_face_count": 0,
             },
             {
-                "id": "__air__",
+                "id": "ggg_sub",
+                "label": "GGG Substrate",
+                "object_id": "ggg_sub",
+                "role": "solid_object",
+                "node_indices": list(range(4, 12)),
+                "node_start": 4,
+                "node_count": 8,
+                "element_start": 2,
+                "element_count": 2,
+                "boundary_face_start": 0,
+                "boundary_face_count": 0,
+            },
+            {
+                "id": "airbox",
                 "label": "Airbox",
-                "object_id": "__air__",
+                "object_id": "airbox",
                 "role": "air",
                 "node_indices": list(range(0, 18)),
                 "node_start": 0,
@@ -1172,27 +1272,35 @@ def test_3_live_api_v2_fmvp_v5_and_voigt6_projections(
     )
     assert status == 200, f"POST internal/live/snapshot failed ({status}): {snap_body.decode('utf-8', 'replace')}"
 
-    # 3a. Fetch binary FMVP v5 for vector `u`
-    status, headers, raw_u = http_request(
+    # 3a. Fetch binary FMVP v5 for vector `u` (both cold and cache-hit MUST carry x-fullmag-scope-kind: mechanical_domain)
+    status, headers_u, raw_u = http_request(
         api.base_url, "GET", "/v2/sessions/current/data/fields/u/samples/vector"
     )
     assert status == 200, f"GET u vector failed ({status}): {raw_u.decode('utf-8', 'replace')}"
+    assert headers_u.get("x-fullmag-scope-kind") == "mechanical_domain", headers_u
+    status_hit, headers_u_hit, _ = http_request(
+        api.base_url, "GET", "/v2/sessions/current/data/fields/u/samples/vector"
+    )
+    assert status_hit == 200
+    assert headers_u_hit.get("x-fullmag-scope-kind") == "mechanical_domain", headers_u_hit
     dec_u = decode_fmvp_binary(raw_u)
     assert dec_u["version"] == 5, dec_u
     assert dec_u["scope_kind"] == "mechanical_domain", dec_u
     assert dec_u["indexing"] == "explicit_node_indices", dec_u
     assert dec_u["node_indices"] == mech_indices, dec_u
+    assert all(idx < n_mech for idx in dec_u["node_indices"]), dec_u["node_indices"]
     assert dec_u["n_comp"] == 3 and dec_u["value_count"] == 3 * n_mech, dec_u
     max_u_err = max(abs(a - b) for a, b in zip(dec_u["values"], sim_data["u"]))
     assert max_u_err <= 1e-12, f"u mismatch vs Zarr: {max_u_err}"
 
     # 3b. Fetch binary FMVP v5 for `sigma` with `component=von_mises`
-    status, _, raw_vm = http_request(
+    status, headers_vm, raw_vm = http_request(
         api.base_url,
         "GET",
         "/v2/sessions/current/data/fields/sigma/samples/vector?component=von_mises",
     )
     assert status == 200, f"GET sigma von_mises failed ({status}): {raw_vm.decode('utf-8', 'replace')}"
+    assert headers_vm.get("x-fullmag-scope-kind") == "mechanical_domain", headers_vm
     dec_vm = decode_fmvp_binary(raw_vm)
     assert dec_vm["version"] == 5, dec_vm
     assert dec_vm["scope_kind"] == "mechanical_domain", dec_vm
@@ -1219,6 +1327,41 @@ def test_3_live_api_v2_fmvp_v5_and_voigt6_projections(
     )
     assert max_vm_rel <= 1e-12, f"von_mises mismatch: rel={max_vm_rel}"
 
+    # 3b-scoped (C2 + I5): Scoped FEM reads on Cell-location mechanical field (`sigma:von_mises`)
+    # MUST map through ExplicitLocalToGlobal without corruption for FM `part=yig_film` and NM `object=ggg_sub`,
+    # AND MUST reject `part=airbox` (`role="air"`, `id="airbox"`) with HTTP 422!
+    mech_pos_by_global = {g: idx for idx, g in enumerate(mech_indices)}
+    status, _, raw_vm_part = http_request(
+        api.base_url,
+        "GET",
+        "/v2/sessions/current/data/fields/sigma/samples/vector?component=von_mises&scope_kind=part&scope_id=yig_film",
+    )
+    assert status == 200, f"Scoped part yig_film sigma failed ({status}): {raw_vm_part.decode('utf-8', 'replace')}"
+    dec_vm_part = decode_fmvp_binary(raw_vm_part)
+    assert dec_vm_part["scope_kind"] == "part" and dec_vm_part["scope_id"] == "yig_film", dec_vm_part
+    assert dec_vm_part["node_indices"] == list(range(0, 8)), dec_vm_part
+    expected_part_vm = [ref_vm[mech_pos_by_global[g]] for g in dec_vm_part["node_indices"]]
+    assert max(abs(a - b) / max(abs(b), 1.0) for a, b in zip(dec_vm_part["values"], expected_part_vm)) <= 1e-12
+
+    status, _, raw_vm_nm = http_request(
+        api.base_url,
+        "GET",
+        "/v2/sessions/current/data/fields/sigma/samples/vector?component=von_mises&scope_kind=object&scope_id=ggg_sub",
+    )
+    assert status == 200, f"Scoped NM object ggg_sub sigma failed ({status}): {raw_vm_nm.decode('utf-8', 'replace')}"
+    dec_vm_nm = decode_fmvp_binary(raw_vm_nm)
+    assert dec_vm_nm["scope_kind"] == "object" and dec_vm_nm["scope_id"] == "ggg_sub", dec_vm_nm
+    assert dec_vm_nm["node_indices"] == list(range(4, 12)), dec_vm_nm
+    expected_nm_vm = [ref_vm[mech_pos_by_global[g]] for g in dec_vm_nm["node_indices"]]
+    assert max(abs(a - b) / max(abs(b), 1.0) for a, b in zip(dec_vm_nm["values"], expected_nm_vm)) <= 1e-12
+
+    status, _, air_part_body = http_request(
+        api.base_url,
+        "GET",
+        "/v2/sessions/current/data/fields/sigma/samples/vector?component=von_mises&scope_kind=part&scope_id=airbox",
+    )
+    assert status == 422, f"Expected 422 for part=airbox on sigma, got {status}: {air_part_body.decode('utf-8', 'replace')}"
+
     # 3c. Verify `sigma:trace` and `eps:yz` (tensor shear) and `eps:xz`
     status, _, raw_tr = http_request(
         api.base_url,
@@ -1240,19 +1383,44 @@ def test_3_live_api_v2_fmvp_v5_and_voigt6_projections(
     ref_yz = [sim_data["eps"][i * 6 + 3] for i in range(n_mech)]
     assert max(abs(a - b) for a, b in zip(dec_yz["values"], ref_yz)) <= 1e-15
 
-    # 3d. Fetch planar slice `eps` (`component=xz` and `component=yz`) and verify FMVP v5 + mechanical_domain!
+    # 3d. Fetch planar slice `eps` (`component=xz` and `component=yz`) with explicit `scope_kind=mechanical_domain`
+    # AND scoped `scope_kind=mesh_part&scope_id=yig_film` (preserving requested scope_kind!) + airbox rejection!
     status, _, raw_planar = http_request(
         api.base_url,
         "GET",
-        "/v2/sessions/current/data/fields/eps/planar-default/scalar?component=xz&plane=xy&position_fraction=0.5&resolution_u=16&resolution_v=16",
+        "/v2/sessions/current/data/fields/eps/planar-default/scalar?component=xz&scope_kind=mechanical_domain&plane=xy&position_fraction=0.5&resolution_u=16&resolution_v=16",
     )
-    assert status == 200, f"GET planar eps:xz failed ({status}): {raw_planar.decode('utf-8', 'replace')}"
+    assert status == 200, f"GET planar eps:xz mechanical_domain failed ({status}): {raw_planar.decode('utf-8', 'replace')}"
     dec_planar = decode_fmvp_binary(raw_planar)
     assert dec_planar["version"] == 5, dec_planar
     assert dec_planar["scope_kind"] == "mechanical_domain", dec_planar
     gx, gy, gz = dec_planar["grid"]
     assert dec_planar["n_comp"] == 1 and gx >= 16 and gy >= 16 and gz == 1 and dec_planar["value_count"] == gx * gy
     assert all(math.isfinite(v) for v in dec_planar["values"])
+
+    status, _, raw_planar_part = http_request(
+        api.base_url,
+        "GET",
+        "/v2/sessions/current/data/fields/eps/planar-default/scalar?component=xz&scope_kind=mesh_part&scope_id=yig_film&plane=xy&position_fraction=0.5&resolution_u=16&resolution_v=16",
+    )
+    assert status == 200, f"GET planar eps:xz mesh_part=yig_film failed ({status}): {raw_planar_part.decode('utf-8', 'replace')}"
+    dec_planar_part = decode_fmvp_binary(raw_planar_part)
+    assert dec_planar_part["version"] == 5, dec_planar_part
+    assert dec_planar_part["scope_kind"] == "part" and dec_planar_part["scope_id"] == "yig_film", dec_planar_part
+
+    status, _, raw_planar_air_part = http_request(
+        api.base_url,
+        "GET",
+        "/v2/sessions/current/data/fields/eps/planar-default/scalar?component=xz&scope_kind=mesh_part&scope_id=airbox&plane=xy&position_fraction=0.5&resolution_u=16&resolution_v=16",
+    )
+    assert status == 422, f"Expected 422 for planar mesh_part=airbox on eps, got {status}: {raw_planar_air_part.decode('utf-8', 'replace')}"
+
+    status, _, raw_planar_m_mech = http_request(
+        api.base_url,
+        "GET",
+        "/v2/sessions/current/data/fields/m/planar-default/scalar?component=z&scope_kind=mechanical_domain&plane=xy&position_fraction=0.5&resolution_u=16&resolution_v=16",
+    )
+    assert status == 422, f"Expected 422 for planar mechanical_domain on magnetic m, got {status}: {raw_planar_m_mech.decode('utf-8', 'replace')}"
 
     status, _, raw_planar_yz = http_request(
         api.base_url,
@@ -1275,8 +1443,8 @@ def test_3_live_api_v2_fmvp_v5_and_voigt6_projections(
     assert status in (400, 422), f"Expected 400/422 for airbox on sigma, got {status}: {air_body.decode('utf-8', 'replace')}"
 
     print(
-        f"  PASS: FMVP v5 u/sigma:von_mises (rel_err={max_vm_rel:.2e})/sigma:trace/eps:yz/planar eps:xz "
-        f"all verified on mechanical_domain with 0 air vertices!"
+        f"  PASS: FMVP v5 u/sigma:von_mises (rel_err={max_vm_rel:.2e})/scoped FM+NM/planar mechanical_domain+part "
+        f"all verified with 0 air vertices and airbox rejection!"
     )
 
 

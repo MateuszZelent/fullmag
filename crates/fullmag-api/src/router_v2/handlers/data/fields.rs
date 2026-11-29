@@ -4123,7 +4123,10 @@ fn resolve_field_scope(
             resolve_fdm_field_scope(query, snapshot, raw_point_count, scope_kind, geometry_scope)?;
         if matches!(
             quantity_domain,
-            Some(fullmag_quantities::QuantityDomain::MagneticOnly)
+            Some(
+                fullmag_quantities::QuantityDomain::MagneticOnly
+                    | fullmag_quantities::QuantityDomain::MechanicalDomain
+            )
         ) && scope.domain == ResolvedFieldScopeDomain::Air
         {
             return Err(ApiError::not_found(format!(
@@ -4174,7 +4177,10 @@ fn resolve_field_scope(
     };
     if matches!(
         quantity_domain,
-        Some(fullmag_quantities::QuantityDomain::MagneticOnly)
+        Some(
+            fullmag_quantities::QuantityDomain::MagneticOnly
+                | fullmag_quantities::QuantityDomain::MechanicalDomain
+        )
     ) && scope.domain == ResolvedFieldScopeDomain::Air
     {
         return Err(ApiError::unprocessable(format!(
@@ -4186,9 +4192,15 @@ fn resolve_field_scope(
         .into_iter()
         .filter(|index| *index < mesh.nodes.len())
         .collect::<Vec<_>>();
+    let carrier_is_fem_nodes = matches!(
+        resolved_field.map(|field| &field.carrier),
+        Some(SpatialFieldCarrier::FemNodes { .. })
+    );
     let value_indices =
-        if !current_fem_damping_uses_nodes(snapshot, quantity_id)
-            && quantity_spec(quantity_id).is_some_and(|spec| spec.location.as_str() == "cell") {
+        if !carrier_is_fem_nodes
+            && !current_fem_damping_uses_nodes(snapshot, quantity_id)
+            && quantity_spec(quantity_id).is_some_and(|spec| spec.location.as_str() == "cell")
+        {
             node_indices
                 .iter()
                 .copied()
@@ -4816,24 +4828,39 @@ fn object_segment_ids_match(
             .unwrap_or(false)
 }
 
+fn is_air_fem_part(part: &fullmag_runner::FemMeshPartPayload) -> bool {
+    matches!(part.role.as_str(), "air" | "airbox")
+        || matches!(part.object_id.as_deref(), Some("__air__" | "airbox"))
+        || matches!(part.id.as_str(), "__air__" | "airbox")
+}
+
+fn part_matches_object_id(part: &fullmag_runner::FemMeshPartPayload, object_id: &str) -> bool {
+    part.object_id
+        .as_deref()
+        .map(|id| object_ids_match(id, object_id))
+        .unwrap_or(false)
+        || part
+            .geometry_id
+            .as_deref()
+            .map(|id| object_ids_match(id, object_id))
+            .unwrap_or(false)
+        || object_ids_match(&part.id, object_id)
+}
+
 fn resolve_object_scope(
     mesh: &FemMeshPayload,
     object_id: &str,
 ) -> Result<ResolvedFieldScope, ApiError> {
-    if let Some(part) = mesh.mesh_parts.iter().find(|part| {
-        part.role == "magnetic_object"
-            && (part
-                .object_id
-                .as_deref()
-                .map(|id| object_ids_match(id, object_id))
-                .unwrap_or(false)
-                || part
-                    .geometry_id
-                    .as_deref()
-                    .map(|id| object_ids_match(id, object_id))
-                    .unwrap_or(false)
-                || object_ids_match(&part.id, object_id))
-    }) {
+    let matched_part = mesh
+        .mesh_parts
+        .iter()
+        .find(|part| part.role == "magnetic_object" && part_matches_object_id(part, object_id))
+        .or_else(|| {
+            mesh.mesh_parts
+                .iter()
+                .find(|part| !is_air_fem_part(part) && part_matches_object_id(part, object_id))
+        });
+    if let Some(part) = matched_part {
         return Ok(ResolvedFieldScope {
             domain: ResolvedFieldScopeDomain::Magnetic,
             kind: "object".to_string(),
@@ -5019,7 +5046,7 @@ fn resolve_part_scope(
         .find(|part| part.id == part_id)
         .ok_or_else(|| ApiError::not_found(format!("mesh part not found: {part_id}")))?;
     Ok(ResolvedFieldScope {
-        domain: if part.role == "air" {
+        domain: if is_air_fem_part(part) {
             ResolvedFieldScopeDomain::Air
         } else {
             ResolvedFieldScopeDomain::Magnetic
@@ -5882,6 +5909,12 @@ async fn get_field_vector_unfenced(
             );
             insert_field_vector_carrier_revision_header(&mut resp, carrier_revision);
             insert_scope_headers(&mut resp, resolved_scope.as_ref());
+            if resolved_scope.is_none() && scope_kind_for_metadata == "mechanical_domain" {
+                if let Ok(value) = HeaderValue::from_str("mechanical_domain") {
+                    resp.headers_mut()
+                        .insert(axum::http::HeaderName::from_static(HDR_SCOPE_KIND), value);
+                }
+            }
             insert_snapshot_header(&mut resp, requested_snapshot_id);
             insert_authored_vector_frame_header(&mut resp, authored_frame_id.as_deref());
             return Ok(resp);
@@ -6024,6 +6057,12 @@ async fn get_field_vector_unfenced(
     );
     insert_field_vector_carrier_revision_header(&mut resp, carrier_revision);
     insert_scope_headers(&mut resp, resolved_scope.as_ref());
+    if resolved_scope.is_none() && scope_kind_for_metadata == "mechanical_domain" {
+        if let Ok(value) = HeaderValue::from_str("mechanical_domain") {
+            resp.headers_mut()
+                .insert(axum::http::HeaderName::from_static(HDR_SCOPE_KIND), value);
+        }
+    }
     insert_snapshot_header(&mut resp, requested_snapshot_id);
     insert_authored_vector_frame_header(&mut resp, authored_frame_id.as_deref());
 

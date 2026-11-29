@@ -1,7 +1,9 @@
 "use client";
 
 import type { DecodedFieldVector } from "@/kernel/api/codecs";
+import { isVisualizationAirboxId } from "@/kernel/selection/selectionTypes";
 import { viewport3DVectorLayersEnabledFromBrowserConfig } from "@/kernel/browserFullmagConfig";
+import type { MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
 import { memoryBudgetRegistry } from "@/kernel/performance/MemoryBudgetRegistry";
 
 import type { VisualizationTargetSettings } from "@/kernel/visualization/ObjectVisualizationController";
@@ -846,6 +848,7 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
   vectorColorMode,
   vectorStyle,
   fieldVector,
+  mechanicalDisplacementField,
   geometryScopeInstanceOrdinals,
   vectorGlyphColors,
   vectorBuildReference,
@@ -861,6 +864,7 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
   carrierId?: string;
   colors: Viewport3DColors;
   fieldVector: DecodedFieldVector | null | undefined;
+  mechanicalDisplacementField?: MechanicalDisplacementCarrier | DecodedFieldVector | null;
   geometryScopeInstanceOrdinals?: Uint32Array | null;
   vectorGlyphColors?: Float32Array | null;
   vectorBuildReference?: Viewport3DVectorBuildReference | null;
@@ -925,13 +929,17 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
   );
   const model = instanceModel ?? null;
   const mechanicalWarpScale = useViewport3DCommandState().widgets.mechanicalWarpScale;
-  const isAirboxCarrier = carrierId === "airbox" || fieldVector?.scopeKind === "airbox";
-  const mechanicalDisplacementField =
-    !isAirboxCarrier &&
-    mechanicalWarpScale > 0 &&
-    fieldVector?.quantityId === "u" &&
-    fieldVector.nComp === 3
-      ? fieldVector
+  const isAirboxCarrier =
+    isVisualizationAirboxId(carrierId) ||
+    carrierId === "fdm-universe-outside-support" ||
+    fieldVector?.scopeKind === "airbox";
+  const resolvedMechanicalDisplacementField =
+    !isAirboxCarrier && mechanicalWarpScale > 0
+      ? mechanicalDisplacementField && mechanicalDisplacementField.nComp === 3
+        ? mechanicalDisplacementField
+        : fieldVector?.quantityId === "u" && fieldVector.nComp === 3
+          ? fieldVector
+          : null
       : null;
   const preparedInstances = useMemo(
     () =>
@@ -940,15 +948,21 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
             model,
             geometryScopeOrdinals,
             carrierId,
-            mechanicalDisplacementField
+            resolvedMechanicalDisplacementField
               ? {
-                  displacementField: mechanicalDisplacementField,
+                  displacementField: resolvedMechanicalDisplacementField,
                   warpScale: mechanicalWarpScale,
                 }
               : undefined,
           )
         : null,
-    [carrierId, geometryScopeOrdinals, mechanicalDisplacementField, mechanicalWarpScale, model],
+    [
+      carrierId,
+      geometryScopeOrdinals,
+      mechanicalWarpScale,
+      model,
+      resolvedMechanicalDisplacementField,
+    ],
   );
   const rawInspectListenerEnabled = shouldAttachFdmCuboidInspectListener({
     inspectEnabled,

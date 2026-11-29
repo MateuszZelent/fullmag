@@ -65,8 +65,9 @@ import {
   modeCompositionTargetIdForMeshPart,
   resolveModeCompositionMeshPartRenderPlan,
 } from "../model/modeCompositionViewportProjection";
+import { isVisualizationAirboxIdentity } from "@/kernel/selection/selectionTypes";
 import { useViewport3DCommandState } from "../viewport3dStore";
-import { applyMechanicalDisplacementWarp, createMeshPartSurfaceGeometry, resolveMeshPartWireframeEdgeIndices, resolveMeshPartPointNodeSelection, resolveMeshPartScalarColors, resolveRetainedMeshPartScalarColors, scalarColorBufferMatchesRetainedSettings, recordMeshPartSurfaceAdoption, resolveMeshPartVisibleScalarColorState, resolveMeshPartSurfacePassPolicies, createMeshPartScalarShaderMaterials, resolveMeshPartVectorLayerInput, hasMeshPartRenderableLayer, resolveMeshPartSurfacePickIdentity, MESH_PART_SURFACE_USER_DATA, type MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
+import { applyMechanicalDisplacementWarp, createMeshPartSurfaceGeometry, resolveMechanicalDisplacementRevisionToken, resolveMeshPartWireframeEdgeIndices, resolveMeshPartPointNodeSelection, resolveMeshPartScalarColors, resolveRetainedMeshPartScalarColors, scalarColorBufferMatchesRetainedSettings, recordMeshPartSurfaceAdoption, resolveMeshPartVisibleScalarColorState, resolveMeshPartSurfacePassPolicies, createMeshPartScalarShaderMaterials, resolveMeshPartVectorLayerInput, hasMeshPartRenderableLayer, resolveMeshPartSurfacePickIdentity, MESH_PART_SURFACE_USER_DATA, type MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
 
 const MESH_PART_GEOMETRY_UPLOAD_FRAME_BUDGET_MS = 3;
 
@@ -140,7 +141,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
 
   const part = partModel.part;
   const mechanicalWarpScale = useViewport3DCommandState().widgets.mechanicalWarpScale;
-  const isAirboxPart = part.role === "airbox" || part.id === "__air__";
+  const isAirboxPart = isVisualizationAirboxIdentity(part);
   const resolvedDisplacementField = useMemo<MechanicalDisplacementCarrier | null>(() => {
     if (isAirboxPart || mechanicalWarpScale <= 0) return null;
     if (mechanicalDisplacementField && mechanicalDisplacementField.nComp === 3) {
@@ -176,7 +177,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   );
   const effectiveWarpKey =
     !isAirboxPart && resolvedDisplacementField && mechanicalWarpScale > 0
-      ? `:warp=${mechanicalWarpScale}:${resolvedDisplacementField.pointCount}`
+      ? `:warp=${mechanicalWarpScale}:${resolveMechanicalDisplacementRevisionToken(resolvedDisplacementField)}`
       : "";
   const topologyRevision = topologyModel?.meshRevision ?? null;
   const surfaceIndices = partModel.surfaceIndices;
@@ -258,15 +259,18 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   const nodeSelectionIndices = meshPartPointSelectionIndices(nodeSelection);
   const createPointGeometry = useCallback(() => {
     if (!renderSettings.pointsVisible) return null;
-    if (!topologyModel) return null;
-    return createViewport3DIndexedPointGeometry(topologyModel, nodeSelection);
-  }, [nodeSelection, renderSettings.pointsVisible, topologyModel]);
+    if (!topologyModel || !effectivePositions) return null;
+    return createViewport3DIndexedPointGeometry(
+      { nodeCount: topologyModel.nodeCount, positions: effectivePositions },
+      nodeSelection,
+    );
+  }, [effectivePositions, nodeSelection, renderSettings.pointsVisible, topologyModel]);
   const pointGeometry = useViewport3DGeometryUpload({
     createGeometry: createPointGeometry,
     dirtyReason: "mesh-part-points",
-    enabled: Boolean(renderSettings.pointsVisible && topologyModel),
+    enabled: Boolean(renderSettings.pointsVisible && topologyModel && effectivePositions),
     estimatedBytes:
-      (topologyModel?.positions.byteLength ?? 0) +
+      (effectivePositions?.byteLength ?? 0) +
       (nodeSelectionIndices?.length ?? 0) * Uint32Array.BYTES_PER_ELEMENT,
     invalidate,
     itemCount:
@@ -274,7 +278,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
       meshPartPointSelectionCount(nodeSelection) ??
       topologyModel?.nodeCount ??
       0,
-    key: `mesh-part-points:${part.id}:scope=${renderSettings.geometryScope}:topology=${topologyRevision ?? "none"}:positions=${topologyModel?.positions.byteLength ?? 0}:selection=${meshPartPointSelectionRevision(nodeSelection)}`,
+    key: `mesh-part-points:${part.id}:scope=${renderSettings.geometryScope}:topology=${topologyRevision ?? "none"}:positions=${effectivePositions?.byteLength ?? 0}:selection=${meshPartPointSelectionRevision(nodeSelection)}${effectiveWarpKey}`,
     lane: "topology-index",
     targetRevision: topologyRevision === null ? null : String(topologyRevision),
     tracker,

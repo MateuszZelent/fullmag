@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { applyMechanicalDisplacementWarp } from "./MeshPartLayer.model";
+import { isVisualizationAirboxIdentity } from "@/kernel/selection/selectionTypes";
+import {
+  applyMechanicalDisplacementWarp,
+  resolveMechanicalDisplacementRevisionToken,
+} from "./MeshPartLayer.model";
+import { prepareFdmCuboidInstanceMatrices } from "./FdmCuboidLayer.model";
+import type { FdmCuboidInstanceModel } from "./fdmCuboidBuildModel";
+import { createViewport3DIndexedPointGeometry } from "../viewport3dPointGeometry";
 import {
   projectTensorField,
   type TensorFieldDescriptor,
@@ -46,15 +53,28 @@ describe("applyMechanicalDisplacementWarp & SymmetricVoigt6 projections", () => 
     expect(warped[7]).toBeCloseTo(5, 5);
     expect(warped[8]).toBeCloseTo(5, 5);
 
-    // Airbox parts are NEVER warped even if warpScale > 0
-    expect(
-      applyMechanicalDisplacementWarp({
-        basePositions,
-        displacementField,
-        warpScale: 10,
-        isAirboxPart: true,
-      }),
-    ).toBe(basePositions);
+    // C1: Canonical airbox role="air" with non-"__air__" id (e.g. "airbox" or "air_domain")
+    // MUST be identified as airbox and NEVER warped!
+    const canonicalAirParts = [
+      { id: "airbox", object_id: "airbox", role: "air" },
+      { id: "air_domain", object_id: "air_domain", role: "air" },
+      { id: "__air__", object_id: "__air__", role: "air" },
+    ];
+    for (const airPart of canonicalAirParts) {
+      expect(isVisualizationAirboxIdentity(airPart)).toBe(true);
+      expect(
+        applyMechanicalDisplacementWarp({
+          basePositions,
+          displacementField,
+          warpScale: 10,
+          isAirboxPart: isVisualizationAirboxIdentity(airPart),
+        }),
+      ).toBe(basePositions);
+    }
+
+    // Solid & magnetic parts are NOT airbox
+    expect(isVisualizationAirboxIdentity({ id: "yig_film", object_id: "yig_film", role: "magnetic_object" })).toBe(false);
+    expect(isVisualizationAirboxIdentity({ id: "ggg_sub", object_id: "ggg_sub", role: "solid_object" })).toBe(false);
 
     // Zero warp scale returns base array unchanged
     expect(
@@ -65,6 +85,98 @@ describe("applyMechanicalDisplacementWarp & SymmetricVoigt6 projections", () => 
         isAirboxPart: false,
       }),
     ).toBe(basePositions);
+  });
+
+  it("advances FDM & FEM warp revision tokens across live time-step updates with identical pointCount (C4)", () => {
+    const model: FdmCuboidInstanceModel = {
+      cellIndices: new Uint32Array([0, 1]),
+      centers: new Float32Array([0, 0, 0, 1, 0, 0]),
+      count: 2,
+      grid: [2, 1, 1],
+      matrices: new Float32Array([
+        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1,
+      ]),
+      matrixContentRevision: "base-mat-v1",
+      membershipRevision: "base-mem-v1",
+      objectIds: new Uint32Array([0, 0]),
+      origin: [0, 0, 0],
+      spacing: [1, 1, 1],
+    };
+
+    const uStep1: DecodedFieldVector = {
+      dtype: "float64",
+      quantityId: "u",
+      nComp: 3,
+      pointCount: 2,
+      valueCount: 6,
+      grid: [2, 1, 1],
+      values: new Float64Array([0.01, 0.0, 0.0, 0.02, 0.0, 0.0]),
+    };
+    const uStep2: DecodedFieldVector = {
+      dtype: "float64",
+      quantityId: "u",
+      nComp: 3,
+      pointCount: 2,
+      valueCount: 6,
+      grid: [2, 1, 1],
+      values: new Float64Array([0.05, -0.01, 0.0, 0.08, 0.02, 0.0]),
+    };
+
+    const prep1a = prepareFdmCuboidInstanceMatrices(model, null, "fdm-test", {
+      displacementField: uStep1,
+      warpScale: 100,
+    });
+    const prep1b = prepareFdmCuboidInstanceMatrices(model, null, "fdm-test", {
+      displacementField: uStep1,
+      warpScale: 100,
+    });
+    const prep2 = prepareFdmCuboidInstanceMatrices(model, null, "fdm-test", {
+      displacementField: uStep2,
+      warpScale: 100,
+    });
+
+    // Same immutable buffer -> stable revision (no redundant GPU upload)
+    expect(prep1a.contentRevision).toBe(prep1b.contentRevision);
+    // Updated live frame with identical pointCount & warpScale -> MUST advance contentRevision & matrices!
+    expect(prep2.contentRevision).not.toBe(prep1a.contentRevision);
+    expect(prep1a.matrices[12]).toBeCloseTo(1.0, 5);
+    expect(prep2.matrices[12]).toBeCloseTo(5.0, 5);
+
+    // FEM displacement revision token also advances on new buffer or value change
+    const tok1 = resolveMechanicalDisplacementRevisionToken(uStep1);
+    const tok2 = resolveMechanicalDisplacementRevisionToken(uStep2);
+    expect(tok1).not.toBe(tok2);
+  });
+
+  it("warps both surface vertices and point overlays when coloring by sigma:von_mises with active u carrier (I2)", () => {
+    const basePositions = new Float32Array([0, 0, 0, 1, 0, 0]);
+    const uCarrier = {
+      quantityId: "u",
+      nComp: 3,
+      pointCount: 2,
+      values: new Float64Array([0.2, 0.3, 0.4, -0.1, 0.5, 0.2]),
+      nodeIndices: new Uint32Array([0, 1]),
+    };
+    const warpedPositions = applyMechanicalDisplacementWarp({
+      basePositions,
+      displacementField: uCarrier,
+      warpScale: 5,
+      isAirboxPart: false,
+    });
+    const pointGeom = createViewport3DIndexedPointGeometry(
+      { nodeCount: 2, positions: warpedPositions },
+      { nodeIndices: new Uint32Array([0, 1]) },
+    );
+    expect(pointGeom).not.toBeNull();
+    const posAttr = pointGeom!.getAttribute("position");
+    expect(posAttr.getX(0)).toBeCloseTo(1.0, 5);
+    expect(posAttr.getY(0)).toBeCloseTo(1.5, 5);
+    expect(posAttr.getZ(0)).toBeCloseTo(2.0, 5);
+    expect(posAttr.getX(1)).toBeCloseTo(0.5, 5);
+    expect(posAttr.getY(1)).toBeCloseTo(2.5, 5);
+    expect(posAttr.getZ(1)).toBeCloseTo(1.0, 5);
+    pointGeom!.dispose();
   });
 
   it("computes exact von_mises, trace, and tensor shear yz/xz on SymmetricVoigt6 fields", () => {

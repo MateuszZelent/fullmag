@@ -255,6 +255,7 @@ function ObjectPhysicsMatrixInspectorPanel({
         matProps,
         studyRec,
         def.kind,
+        scene.data,
       );
       const gate = resolveRowDisabledReason(def.kind);
       return {
@@ -268,6 +269,7 @@ function ObjectPhysicsMatrixInspectorPanel({
   }, [
     matProps,
     resolveRowDisabledReason,
+    scene.data,
     sceneObj,
     studyRec,
   ]);

@@ -71,6 +71,57 @@ export interface MechanicalDisplacementCarrier {
   values: ArrayLike<number>;
   indexing?: string;
   nodeIndices?: readonly number[] | Uint32Array | null;
+  revision?: string | number | null;
+}
+
+const displacementBufferIdentityIds = new WeakMap<object, number>();
+let nextDisplacementBufferIdentityId = 1;
+
+function objectIdentityToken(value: object | null | undefined): number {
+  if (!value) return 0;
+  let id = displacementBufferIdentityIds.get(value);
+  if (id === undefined) {
+    id = nextDisplacementBufferIdentityId;
+    nextDisplacementBufferIdentityId += 1;
+    displacementBufferIdentityIds.set(value, id);
+  }
+  return id;
+}
+
+/**
+ * Stable, value-sensitive revision token for a mechanical displacement field.
+ * Advances whenever a new typed array is received from live time evolution or
+ * when sampled values mutate in place, even when `pointCount` and `warpScale`
+ * remain unchanged.
+ */
+export function resolveMechanicalDisplacementRevisionToken(
+  displacementField: MechanicalDisplacementCarrier | null | undefined,
+): string {
+  if (!displacementField) return "none";
+  const values = displacementField.values;
+  const bufId = objectIdentityToken(
+    typeof values === "object" && values !== null ? (values as object) : null,
+  );
+  const idxId = objectIdentityToken(
+    displacementField.nodeIndices && typeof displacementField.nodeIndices === "object"
+      ? (displacementField.nodeIndices as object)
+      : null,
+  );
+  const len = values.length;
+  let sig = `${len}`;
+  if (len > 0) {
+    const probes = Math.min(8, len);
+    const parts: string[] = [];
+    for (let i = 0; i < probes; i += 1) {
+      const sampleIndex =
+        probes === 1 ? 0 : Math.floor((i * (len - 1)) / (probes - 1));
+      const v = values[sampleIndex] ?? 0;
+      parts.push(Number.isFinite(v) ? v.toExponential(4) : "nan");
+    }
+    sig = `${len}:${parts.join(",")}`;
+  }
+  const rev = displacementField.revision != null ? `:r=${displacementField.revision}` : "";
+  return `b${bufId}:i${idxId}:n${displacementField.pointCount}${rev}:s=${sig}`;
 }
 
 /**

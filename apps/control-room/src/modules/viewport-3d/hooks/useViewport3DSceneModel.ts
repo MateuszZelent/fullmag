@@ -543,6 +543,12 @@ const EMPTY_FDM_MULTILAYER_AIRBOX_FIELD_REQUEST: Viewport3DFieldResourceRequest 
   query: { component: "full", scope_id: "airbox", scope_kind: "airbox" },
   requestId: "fdm-multilayer-airbox:idle",
 };
+const MECHANICAL_DISPLACEMENT_WARP_FIELD_REQUEST: Viewport3DFieldResourceRequest = {
+  consumers: ["viewport-3d:mechanical-warp"],
+  quantityId: "u",
+  query: { component: "full", scope_kind: "mechanical_domain" },
+  requestId: "mechanical-warp:u",
+};
 const FDM_AIRBOX_VOXEL_TOPOGRAPHY = {
   amplitudeCells: 0,
   component: "z" as const,
@@ -5220,6 +5226,13 @@ export function useViewport3DSceneModel({
         ),
       ),
   );
+  const mechanicalWarpDisplacementField = useViewport3DFieldVectorRequest(
+    MECHANICAL_DISPLACEMENT_WARP_FIELD_REQUEST,
+    liveViewportResourcesEnabled &&
+      !savedSelectionActive &&
+      commandState.widgets.mechanicalWarpScale > 0 &&
+      Boolean(availableFieldQuantityIds?.has("u")),
+  );
   const magneticPartFieldVectors = useViewport3DPartFieldVectors(
     magneticPartFieldQueries,
     liveViewportResourcesEnabled &&
@@ -8412,6 +8425,10 @@ export function useViewport3DSceneModel({
     magnetizationTexturePreviews: savedSelectionActive
       ? new Map()
       : magnetizationTexturePreviews,
+    mechanicalDisplacementField:
+      savedSelectionActive || commandState.widgets.mechanicalWarpScale <= 0
+        ? null
+        : (mechanicalWarpDisplacementField.data ?? null),
     maxVectorGlyphs: clampViewport3DInteractiveVectorBudget(
       fdmSettings.vectorBudget,
       maxInteractiveVectorGlyphs,

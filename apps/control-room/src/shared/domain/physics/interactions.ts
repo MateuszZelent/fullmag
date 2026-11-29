@@ -75,6 +75,7 @@ export interface PhysicsInteractionDraft {
   enabled: boolean;
   id: PhysicsInteractionId;
   present: boolean;
+  rawParams?: JsonObject;
   values: Record<string, string | string[]>;
 }
 
@@ -566,6 +567,22 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
         unit: "kg/m^3",
       },
       {
+        defaultValue: "107.7e9",
+        description: "Isotropic Lamé first parameter lambda.",
+        id: "lambda_pa",
+        kind: "number",
+        label: "Lambda",
+        unit: "Pa",
+      },
+      {
+        defaultValue: "76.4e9",
+        description: "Isotropic shear modulus mu.",
+        id: "mu_pa",
+        kind: "number",
+        label: "Mu",
+        unit: "Pa",
+      },
+      {
         defaultValue: "269e9",
         description: "Longitudinal elastic stiffness C11.",
         id: "c11_pa",
@@ -618,6 +635,14 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
         unit: null,
       },
       {
+        defaultValue: "20e-6",
+        description: "Isotropic saturation magnetostriction lambda_s.",
+        id: "lambda_s",
+        kind: "number",
+        label: "lambda_s",
+        unit: "1",
+      },
+      {
         defaultValue: "3.48e5",
         description: "First magnetoelastic coupling constant B1.",
         id: "b1",
@@ -631,6 +656,22 @@ const INTERACTION_SPECS: readonly InteractionSpec[] = [
         id: "b2",
         kind: "number",
         label: "B2",
+        unit: "Pa",
+      },
+      {
+        defaultValue: "0",
+        description: "Third hexagonal magnetoelastic coupling constant B3.",
+        id: "b3_pa",
+        kind: "number",
+        label: "B3",
+        unit: "Pa",
+      },
+      {
+        defaultValue: "0",
+        description: "Fourth hexagonal magnetoelastic coupling constant B4.",
+        id: "b4_pa",
+        kind: "number",
+        label: "B4",
         unit: "Pa",
       },
     ],
@@ -795,10 +836,16 @@ export function draftFromObjectInteractionResource(
   enabled: boolean,
 ): PhysicsInteractionDraft {
   const base = defaultDraftForInteraction(id);
+  const preserveRaw =
+    (id === "elasticity" || id === "magnetoelastic") &&
+    Object.keys(params).length > 0;
   return {
     ...base,
     enabled: present ? enabled : base.enabled,
     present,
+    ...(preserveRaw
+      ? { rawParams: JSON.parse(JSON.stringify(params)) as JsonObject }
+      : {}),
     values: {
       ...base.values,
       ...valuesFromParams(id, params),
@@ -1010,13 +1057,44 @@ function valuesFromParams(
       params.stiffness && typeof params.stiffness === "object" && !Array.isArray(params.stiffness)
         ? (params.stiffness as JsonObject)
         : {};
-    return {
+    const damping =
+      params.damping && typeof params.damping === "object" && !Array.isArray(params.damping)
+        ? (params.damping as JsonObject)
+        : {};
+    const values: Record<string, string | string[]> = {
       symmetry: stringValue(stiffness.symmetry, "cubic"),
       density_kg_m3: stringValue(params.density_kg_m3, "5170"),
+      lambda_pa: stringValue(stiffness.lambda_pa, "107.7e9"),
+      mu_pa: stringValue(stiffness.mu_pa, "76.4e9"),
       c11_pa: stringValue(stiffness.c11_pa, "269e9"),
       c12_pa: stringValue(stiffness.c12_pa, "107.7e9"),
       c44_pa: stringValue(stiffness.c44_pa, "76.4e9"),
+      damping_kind: stringValue(damping.kind, "none"),
+      thermal_bath_enabled: params.thermal_bath_enabled === true ? "true" : "false",
     };
+    if (stiffness.c13_pa != null) values.c13_pa = stringValue(stiffness.c13_pa, "107.7e9");
+    if (stiffness.c14_pa != null) values.c14_pa = stringValue(stiffness.c14_pa, "0");
+    if (stiffness.c22_pa != null) values.c22_pa = stringValue(stiffness.c22_pa, "269e9");
+    if (stiffness.c23_pa != null) values.c23_pa = stringValue(stiffness.c23_pa, "107.7e9");
+    if (stiffness.c33_pa != null) values.c33_pa = stringValue(stiffness.c33_pa, "269e9");
+    if (stiffness.c55_pa != null) values.c55_pa = stringValue(stiffness.c55_pa, "76.4e9");
+    if (stiffness.c66_pa != null) values.c66_pa = stringValue(stiffness.c66_pa, "76.4e9");
+    if (Array.isArray(stiffness.upper_triangle_pa)) {
+      values.upper_triangle_pa = stiffness.upper_triangle_pa.map((entry) => String(entry));
+    }
+    if (damping.alpha_r_per_s != null) {
+      values.alpha_r_per_s = stringValue(damping.alpha_r_per_s, "0");
+    }
+    if (damping.beta_r_s != null) {
+      values.beta_r_s = stringValue(damping.beta_r_s, "0");
+    }
+    if (damping.eta_m_per_s != null) {
+      values.eta_m_per_s = stringValue(damping.eta_m_per_s, "0");
+    }
+    if (Array.isArray(damping.viscosity_voigt_pa_s)) {
+      values.viscosity_voigt_pa_s = damping.viscosity_voigt_pa_s.map((entry) => String(entry));
+    }
+    return values;
   }
   if (id === "magnetoelastic") {
     const law =
@@ -1025,11 +1103,59 @@ function valuesFromParams(
         : {};
     return {
       law_kind: stringValue(law.kind, "cubic"),
-      b1: stringValue(law.b1 ?? params.b1, "3.48e5"),
-      b2: stringValue(law.b2 ?? params.b2, "6.96e5"),
+      lambda_s: stringValue(law.lambda_s ?? params.lambda_s, "20e-6"),
+      b1: stringValue(law.b1 ?? law.b1_pa ?? params.b1, "3.48e5"),
+      b2: stringValue(law.b2 ?? law.b2_pa ?? params.b2, "6.96e5"),
+      b3_pa: stringValue(law.b3_pa ?? params.b3_pa, "0"),
+      b4_pa: stringValue(law.b4_pa ?? params.b4_pa, "0"),
+      include_lattice_rotation:
+        params.include_lattice_rotation === false ? "false" : "true",
+      anisotropy_reference:
+        params.anisotropy_reference === "clamped" ? "clamped" : "stress_free",
     };
   }
   return {};
+}
+
+function parseOptionalNumberWithDefault(
+  value: string | string[] | undefined,
+  label: string,
+  fallback: number,
+): { error: string } | { value: number } {
+  if (value === undefined) return { value: fallback };
+  const raw = Array.isArray(value) ? value[0] : value;
+  if (raw === undefined || raw.trim() === "") return { value: fallback };
+  return parseNumber(value, label);
+}
+
+function parseVector21WithFallback(
+  value: string | string[] | undefined,
+  label: string,
+  fallback?: unknown,
+): { error: string } | { value: number[] } {
+  if (value !== undefined) {
+    const tokens = Array.isArray(value)
+      ? value
+      : value
+          .split(/[,\s]+/)
+          .map((part) => part.trim())
+          .filter((part) => part.length > 0);
+    if (tokens.length !== 21) {
+      return { error: `${label} must contain exactly 21 finite numbers.` };
+    }
+    const nums = tokens.map((entry) => Number(entry));
+    if (!nums.every((entry) => Number.isFinite(entry))) {
+      return { error: `${label} must contain exactly 21 finite numbers.` };
+    }
+    return { value: nums };
+  }
+  if (Array.isArray(fallback) && fallback.length === 21) {
+    const nums = fallback.map((entry) => Number(entry));
+    if (nums.every((entry) => Number.isFinite(entry))) {
+      return { value: nums };
+    }
+  }
+  return { error: `${label} must contain exactly 21 finite numbers.` };
 }
 
 function objectParamsFromDraft(
@@ -1056,44 +1182,378 @@ function objectParamsFromDraft(
     };
   }
   if (draft.id === "elasticity") {
+    const preserved = draft.rawParams
+      ? (JSON.parse(JSON.stringify(draft.rawParams)) as JsonObject)
+      : {};
+    const existingStiffness =
+      preserved.stiffness &&
+      typeof preserved.stiffness === "object" &&
+      !Array.isArray(preserved.stiffness)
+        ? (preserved.stiffness as JsonObject)
+        : {};
+    const existingDamping =
+      preserved.damping &&
+      typeof preserved.damping === "object" &&
+      !Array.isArray(preserved.damping)
+        ? (preserved.damping as JsonObject)
+        : {};
     const density = parseNumber(draft.values.density_kg_m3, "Density");
     if ("error" in density) return density;
     if (density.value <= 0) return { error: "Density must be strictly positive." };
-    const c11 = parseNumber(draft.values.c11_pa, "C11");
-    if ("error" in c11) return c11;
-    const c12 = parseNumber(draft.values.c12_pa, "C12");
-    if ("error" in c12) return c12;
-    const c44 = parseNumber(draft.values.c44_pa, "C44");
-    if ("error" in c44) return c44;
-    const symmetry = stringValue(draft.values.symmetry, "cubic");
-    const stiffness: JsonObject =
-      symmetry === "isotropic"
-        ? { symmetry: "isotropic", lambda_pa: c12.value, mu_pa: c44.value }
-        : { symmetry: "cubic", c11_pa: c11.value, c12_pa: c12.value, c44_pa: c44.value };
+    const symmetry = stringValue(
+      draft.values.symmetry,
+      stringValue(existingStiffness.symmetry, "cubic"),
+    );
+
+    let stiffness: JsonObject;
+    if (symmetry === "isotropic") {
+      const lambdaPa = parseNumber(draft.values.lambda_pa, "Lambda");
+      if ("error" in lambdaPa) return lambdaPa;
+      const muPa = parseNumber(draft.values.mu_pa, "Mu");
+      if ("error" in muPa) return muPa;
+      stiffness = {
+        symmetry: "isotropic",
+        lambda_pa: lambdaPa.value,
+        mu_pa: muPa.value,
+      };
+    } else if (symmetry === "cubic") {
+      const c11 = parseNumber(draft.values.c11_pa, "C11");
+      if ("error" in c11) return c11;
+      const c12 = parseNumber(draft.values.c12_pa, "C12");
+      if ("error" in c12) return c12;
+      const c44 = parseNumber(draft.values.c44_pa, "C44");
+      if ("error" in c44) return c44;
+      stiffness = {
+        symmetry: "cubic",
+        c11_pa: c11.value,
+        c12_pa: c12.value,
+        c44_pa: c44.value,
+      };
+    } else if (symmetry === "hexagonal") {
+      const c11 = parseNumber(draft.values.c11_pa, "C11");
+      if ("error" in c11) return c11;
+      const c12 = parseNumber(draft.values.c12_pa, "C12");
+      if ("error" in c12) return c12;
+      const c13 = parseOptionalNumberWithDefault(
+        draft.values.c13_pa,
+        "C13",
+        typeof existingStiffness.c13_pa === "number" ? existingStiffness.c13_pa : c12.value,
+      );
+      if ("error" in c13) return c13;
+      const c33 = parseOptionalNumberWithDefault(
+        draft.values.c33_pa,
+        "C33",
+        typeof existingStiffness.c33_pa === "number" ? existingStiffness.c33_pa : c11.value,
+      );
+      if ("error" in c33) return c33;
+      const c44 = parseNumber(draft.values.c44_pa, "C44");
+      if ("error" in c44) return c44;
+      stiffness = {
+        symmetry: "hexagonal",
+        c11_pa: c11.value,
+        c12_pa: c12.value,
+        c13_pa: c13.value,
+        c33_pa: c33.value,
+        c44_pa: c44.value,
+      };
+    } else if (symmetry === "trigonal_3m") {
+      const c11 = parseNumber(draft.values.c11_pa, "C11");
+      if ("error" in c11) return c11;
+      const c12 = parseNumber(draft.values.c12_pa, "C12");
+      if ("error" in c12) return c12;
+      const c13 = parseOptionalNumberWithDefault(
+        draft.values.c13_pa,
+        "C13",
+        typeof existingStiffness.c13_pa === "number" ? existingStiffness.c13_pa : c12.value,
+      );
+      if ("error" in c13) return c13;
+      const c14 = parseOptionalNumberWithDefault(
+        draft.values.c14_pa,
+        "C14",
+        typeof existingStiffness.c14_pa === "number" ? existingStiffness.c14_pa : 0,
+      );
+      if ("error" in c14) return c14;
+      const c33 = parseOptionalNumberWithDefault(
+        draft.values.c33_pa,
+        "C33",
+        typeof existingStiffness.c33_pa === "number" ? existingStiffness.c33_pa : c11.value,
+      );
+      if ("error" in c33) return c33;
+      const c44 = parseNumber(draft.values.c44_pa, "C44");
+      if ("error" in c44) return c44;
+      stiffness = {
+        symmetry: "trigonal_3m",
+        c11_pa: c11.value,
+        c12_pa: c12.value,
+        c13_pa: c13.value,
+        c14_pa: c14.value,
+        c33_pa: c33.value,
+        c44_pa: c44.value,
+      };
+    } else if (symmetry === "tetragonal_4mmm") {
+      const c11 = parseNumber(draft.values.c11_pa, "C11");
+      if ("error" in c11) return c11;
+      const c12 = parseNumber(draft.values.c12_pa, "C12");
+      if ("error" in c12) return c12;
+      const c13 = parseOptionalNumberWithDefault(
+        draft.values.c13_pa,
+        "C13",
+        typeof existingStiffness.c13_pa === "number" ? existingStiffness.c13_pa : c12.value,
+      );
+      if ("error" in c13) return c13;
+      const c33 = parseOptionalNumberWithDefault(
+        draft.values.c33_pa,
+        "C33",
+        typeof existingStiffness.c33_pa === "number" ? existingStiffness.c33_pa : c11.value,
+      );
+      if ("error" in c33) return c33;
+      const c44 = parseNumber(draft.values.c44_pa, "C44");
+      if ("error" in c44) return c44;
+      const c66 = parseOptionalNumberWithDefault(
+        draft.values.c66_pa,
+        "C66",
+        typeof existingStiffness.c66_pa === "number" ? existingStiffness.c66_pa : c44.value,
+      );
+      if ("error" in c66) return c66;
+      stiffness = {
+        symmetry: "tetragonal_4mmm",
+        c11_pa: c11.value,
+        c12_pa: c12.value,
+        c13_pa: c13.value,
+        c33_pa: c33.value,
+        c44_pa: c44.value,
+        c66_pa: c66.value,
+      };
+    } else if (symmetry === "orthorhombic") {
+      const c11 = parseNumber(draft.values.c11_pa, "C11");
+      if ("error" in c11) return c11;
+      const c12 = parseNumber(draft.values.c12_pa, "C12");
+      if ("error" in c12) return c12;
+      const c13 = parseOptionalNumberWithDefault(
+        draft.values.c13_pa,
+        "C13",
+        typeof existingStiffness.c13_pa === "number" ? existingStiffness.c13_pa : c12.value,
+      );
+      if ("error" in c13) return c13;
+      const c22 = parseOptionalNumberWithDefault(
+        draft.values.c22_pa,
+        "C22",
+        typeof existingStiffness.c22_pa === "number" ? existingStiffness.c22_pa : c11.value,
+      );
+      if ("error" in c22) return c22;
+      const c23 = parseOptionalNumberWithDefault(
+        draft.values.c23_pa,
+        "C23",
+        typeof existingStiffness.c23_pa === "number" ? existingStiffness.c23_pa : c12.value,
+      );
+      if ("error" in c23) return c23;
+      const c33 = parseOptionalNumberWithDefault(
+        draft.values.c33_pa,
+        "C33",
+        typeof existingStiffness.c33_pa === "number" ? existingStiffness.c33_pa : c11.value,
+      );
+      if ("error" in c33) return c33;
+      const c44 = parseNumber(draft.values.c44_pa, "C44");
+      if ("error" in c44) return c44;
+      const c55 = parseOptionalNumberWithDefault(
+        draft.values.c55_pa,
+        "C55",
+        typeof existingStiffness.c55_pa === "number" ? existingStiffness.c55_pa : c44.value,
+      );
+      if ("error" in c55) return c55;
+      const c66 = parseOptionalNumberWithDefault(
+        draft.values.c66_pa,
+        "C66",
+        typeof existingStiffness.c66_pa === "number" ? existingStiffness.c66_pa : c44.value,
+      );
+      if ("error" in c66) return c66;
+      stiffness = {
+        symmetry: "orthorhombic",
+        c11_pa: c11.value,
+        c12_pa: c12.value,
+        c13_pa: c13.value,
+        c22_pa: c22.value,
+        c23_pa: c23.value,
+        c33_pa: c33.value,
+        c44_pa: c44.value,
+        c55_pa: c55.value,
+        c66_pa: c66.value,
+      };
+    } else if (symmetry === "anisotropic_voigt_21") {
+      const upper = parseVector21WithFallback(
+        draft.values.upper_triangle_pa,
+        "Voigt upper triangle",
+        existingStiffness.upper_triangle_pa,
+      );
+      if ("error" in upper) return upper;
+      stiffness = {
+        symmetry: "anisotropic_voigt_21",
+        upper_triangle_pa: upper.value,
+      };
+    } else {
+      return { error: `Unsupported elastic stiffness symmetry '${symmetry}'.` };
+    }
+
+    const dampingKind = stringValue(
+      draft.values.damping_kind,
+      stringValue(existingDamping.kind, "none"),
+    );
+    let damping: JsonObject;
+    if (dampingKind === "none") {
+      damping = { kind: "none" };
+    } else if (dampingKind === "rayleigh") {
+      const alpha = parseOptionalNumberWithDefault(
+        draft.values.alpha_r_per_s,
+        "Rayleigh alpha_r",
+        typeof existingDamping.alpha_r_per_s === "number"
+          ? existingDamping.alpha_r_per_s
+          : 0,
+      );
+      if ("error" in alpha) return alpha;
+      const beta = parseOptionalNumberWithDefault(
+        draft.values.beta_r_s,
+        "Rayleigh beta_r",
+        typeof existingDamping.beta_r_s === "number" ? existingDamping.beta_r_s : 0,
+      );
+      if ("error" in beta) return beta;
+      damping = {
+        kind: "rayleigh",
+        alpha_r_per_s: alpha.value,
+        beta_r_s: beta.value,
+      };
+    } else if (dampingKind === "mass_proportional") {
+      const eta = parseOptionalNumberWithDefault(
+        draft.values.eta_m_per_s,
+        "Mass damping eta_m",
+        typeof existingDamping.eta_m_per_s === "number"
+          ? existingDamping.eta_m_per_s
+          : 0,
+      );
+      if ("error" in eta) return eta;
+      damping = { kind: "mass_proportional", eta_m_per_s: eta.value };
+    } else if (dampingKind === "kelvin_voigt") {
+      const visc = parseVector21WithFallback(
+        draft.values.viscosity_voigt_pa_s,
+        "Kelvin-Voigt viscosity",
+        existingDamping.viscosity_voigt_pa_s,
+      );
+      if ("error" in visc) return visc;
+      damping = { kind: "kelvin_voigt", viscosity_voigt_pa_s: visc.value };
+    } else if (dampingKind === "combined") {
+      const eta = parseOptionalNumberWithDefault(
+        draft.values.eta_m_per_s,
+        "Mass damping eta_m",
+        typeof existingDamping.eta_m_per_s === "number"
+          ? existingDamping.eta_m_per_s
+          : 0,
+      );
+      if ("error" in eta) return eta;
+      const visc = parseVector21WithFallback(
+        draft.values.viscosity_voigt_pa_s,
+        "Kelvin-Voigt viscosity",
+        existingDamping.viscosity_voigt_pa_s,
+      );
+      if ("error" in visc) return visc;
+      damping = {
+        kind: "combined",
+        eta_m_per_s: eta.value,
+        viscosity_voigt_pa_s: visc.value,
+      };
+    } else {
+      return { error: `Unsupported mechanical damping kind '${dampingKind}'.` };
+    }
+
+    const thermalBathEnabled =
+      draft.values.thermal_bath_enabled !== undefined
+        ? stringValue(draft.values.thermal_bath_enabled, "false") === "true"
+        : preserved.thermal_bath_enabled === true;
+
     return {
       params: {
+        ...preserved,
         density_kg_m3: density.value,
         stiffness,
-        damping: { kind: "none" },
-        thermal_bath_enabled: false,
+        damping,
+        thermal_bath_enabled: thermalBathEnabled,
       },
     };
   }
   if (draft.id === "magnetoelastic") {
-    const b1 = parseNumber(draft.values.b1, "B1");
-    if ("error" in b1) return b1;
-    const b2 = parseNumber(draft.values.b2, "B2");
-    if ("error" in b2) return b2;
-    const lawKind = stringValue(draft.values.law_kind, "cubic");
-    const law: JsonObject =
-      lawKind === "isotropic"
-        ? { kind: "isotropic", name: "magnetoelastic", lambda_s: b1.value }
-        : { kind: "cubic", name: "magnetoelastic", b1: b1.value, b2: b2.value };
+    const preserved = draft.rawParams
+      ? (JSON.parse(JSON.stringify(draft.rawParams)) as JsonObject)
+      : {};
+    const existingLaw =
+      preserved.law && typeof preserved.law === "object" && !Array.isArray(preserved.law)
+        ? (preserved.law as JsonObject)
+        : {};
+    const lawName =
+      typeof existingLaw.name === "string" && existingLaw.name.trim()
+        ? existingLaw.name
+        : "magnetoelastic";
+    const lawKind = stringValue(
+      draft.values.law_kind,
+      stringValue(existingLaw.kind, "cubic"),
+    );
+
+    let law: JsonObject;
+    if (lawKind === "isotropic") {
+      const lambdaS = parseNumber(draft.values.lambda_s, "lambda_s");
+      if ("error" in lambdaS) return lambdaS;
+      law = { kind: "isotropic", name: lawName, lambda_s: lambdaS.value };
+    } else if (lawKind === "hexagonal") {
+      const b1 = parseNumber(draft.values.b1, "B1");
+      if ("error" in b1) return b1;
+      const b2 = parseNumber(draft.values.b2, "B2");
+      if ("error" in b2) return b2;
+      const b3 = parseOptionalNumberWithDefault(
+        draft.values.b3_pa,
+        "B3",
+        typeof existingLaw.b3_pa === "number" ? existingLaw.b3_pa : 0,
+      );
+      if ("error" in b3) return b3;
+      const b4 = parseOptionalNumberWithDefault(
+        draft.values.b4_pa,
+        "B4",
+        typeof existingLaw.b4_pa === "number" ? existingLaw.b4_pa : 0,
+      );
+      if ("error" in b4) return b4;
+      law = {
+        kind: "hexagonal",
+        name: lawName,
+        b1_pa: b1.value,
+        b2_pa: b2.value,
+        b3_pa: b3.value,
+        b4_pa: b4.value,
+      };
+    } else if (lawKind === "cubic") {
+      const b1 = parseNumber(draft.values.b1, "B1");
+      if ("error" in b1) return b1;
+      const b2 = parseNumber(draft.values.b2, "B2");
+      if ("error" in b2) return b2;
+      law = { kind: "cubic", name: lawName, b1: b1.value, b2: b2.value };
+    } else {
+      return { error: `Unsupported magnetoelastic coupling law '${lawKind}'.` };
+    }
+
+    const includeLatticeRotation =
+      draft.values.include_lattice_rotation !== undefined
+        ? stringValue(draft.values.include_lattice_rotation, "true") !== "false"
+        : preserved.include_lattice_rotation !== false;
+    const anisotropyReference =
+      draft.values.anisotropy_reference !== undefined
+        ? stringValue(draft.values.anisotropy_reference, "stress_free") === "clamped"
+          ? "clamped"
+          : "stress_free"
+        : preserved.anisotropy_reference === "clamped"
+          ? "clamped"
+          : "stress_free";
+
     return {
       params: {
+        ...preserved,
         law,
-        include_lattice_rotation: true,
-        anisotropy_reference: "stress_free",
+        include_lattice_rotation: includeLatticeRotation,
+        anisotropy_reference: anisotropyReference,
       },
     };
   }

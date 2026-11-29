@@ -40299,6 +40299,16 @@
       },
       "SceneResource": {
         "properties": {
+          "acoustic_drives": {
+            "items": {
+              "additionalProperties": {},
+              "propertyNames": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
           "antenna_field_solve_stages": {
             "items": {
               "$ref": "#/components/schemas/AntennaFieldSolveStageResource"
@@ -40349,6 +40359,16 @@
               "null"
             ]
           },
+          "elasticity_modules": {
+            "items": {
+              "additionalProperties": {},
+              "propertyNames": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
           "field_drives": {
             "$ref": "#/components/schemas/FieldDriveListStateResource"
           },
@@ -40368,9 +40388,29 @@
             },
             "type": "array"
           },
+          "magnetoelastic_modules": {
+            "items": {
+              "additionalProperties": {},
+              "propertyNames": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
           "materials": {
             "items": {
               "$ref": "#/components/schemas/SceneMaterialResource"
+            },
+            "type": "array"
+          },
+          "mechanical_bcs": {
+            "items": {
+              "additionalProperties": {},
+              "propertyNames": {
+                "type": "string"
+              },
+              "type": "object"
             },
             "type": "array"
           },

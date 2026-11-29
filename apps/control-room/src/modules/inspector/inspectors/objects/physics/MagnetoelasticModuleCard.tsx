@@ -14,9 +14,12 @@ export interface MagnetoelasticModuleCardValue {
   lawKind: MagnetoelasticLawKindOption;
   b1: number;
   b2: number;
+  b3Pa: number;
+  b4Pa: number;
   lambdaS: number;
   includeLatticeRotation: boolean;
   anisotropyReference: AnisotropyReferenceOption;
+  hasPreservedV21Flags?: boolean;
 }
 
 export interface MagnetoelasticModuleCardProps {
@@ -127,6 +130,38 @@ export function MagnetoelasticModuleCard({
                 }
               />
             </label>
+            {value.lawKind === "hexagonal" ? (
+              <>
+                <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
+                  <span>B3 [MJ/m³]</span>
+                  <Input
+                    aria-label="Magnetoelastic constant B3 MJ/m^3"
+                    disabled={readOnly || !onChange}
+                    type="number"
+                    value={String(Number(value.b3Pa / 1e6))}
+                    onChange={(e) =>
+                      onChange?.({
+                        b3Pa: parseFinite(e.target.value, value.b3Pa / 1e6) * 1e6,
+                      })
+                    }
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[var(--fm-text-muted)]">
+                  <span>B4 [MJ/m³]</span>
+                  <Input
+                    aria-label="Magnetoelastic constant B4 MJ/m^3"
+                    disabled={readOnly || !onChange}
+                    type="number"
+                    value={String(Number(value.b4Pa / 1e6))}
+                    onChange={(e) =>
+                      onChange?.({
+                        b4Pa: parseFinite(e.target.value, value.b4Pa / 1e6) * 1e6,
+                      })
+                    }
+                  />
+                </label>
+              </>
+            ) : null}
           </>
         )}
       </div>
@@ -140,6 +175,12 @@ export function MagnetoelasticModuleCard({
           onCheckedChange={(checked) => onChange?.({ includeLatticeRotation: checked })}
         />
       </div>
+
+      {value.hasPreservedV21Flags ? (
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          <Badge variant="secondary">Deferred v2.1 flags preserved verbatim</Badge>
+        </div>
+      ) : null}
     </div>
   );
 }

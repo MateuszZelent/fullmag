@@ -15712,6 +15712,9 @@ export interface components {
             precision: components["schemas"]["SceneTransportPrecision"];
         };
         SceneResource: {
+            acoustic_drives?: {
+                [key: string]: unknown;
+            }[];
             antenna_field_solve_stages?: components["schemas"]["AntennaFieldSolveStageResource"][];
             antenna_port_modes?: components["schemas"]["AntennaPortModeResource"][];
             antenna_spectrum_requests?: components["schemas"]["AntennaSpectrumRequestResource"][];
@@ -15724,12 +15727,21 @@ export interface components {
             editor?: {
                 [key: string]: unknown;
             } | null;
+            elasticity_modules?: {
+                [key: string]: unknown;
+            }[];
             field_drives?: components["schemas"]["FieldDriveListStateResource"];
             magnetization_assets?: {
                 [key: string]: unknown;
             }[];
             magnetization_constraints?: components["schemas"]["MagnetizationConstraintSchema"][];
+            magnetoelastic_modules?: {
+                [key: string]: unknown;
+            }[];
             materials?: components["schemas"]["SceneMaterialResource"][];
+            mechanical_bcs?: {
+                [key: string]: unknown;
+            }[];
             monitors?: {
                 [key: string]: unknown;
             } | null;

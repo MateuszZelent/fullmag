@@ -449,14 +449,13 @@ pub(crate) fn enrich_mechanical_zarr_attrs(
     provenance: Option<&serde_json::Value>,
 ) {
     let spec = fullmag_quantities::quantity_spec(quantity);
-    let is_mech_carrier = matches!(
-        quantity,
-        "u" | "u_dot" | "eps" | "sigma" | "eden_el" | "eden_mel" | "eden_kin_el" | "omega_rot" | "sigma_rot"
-    ) || spec.is_some_and(|s| s.domain == fullmag_quantities::QuantityDomain::MechanicalDomain)
-        || attrs
-            .get("scope")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|s| s == "mech_submesh");
+    let is_mech_carrier = spec
+        .is_some_and(|s| s.domain == fullmag_quantities::QuantityDomain::MechanicalDomain)
+        || (spec.is_none()
+            && attrs
+                .get("scope")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s == "mech_submesh"));
     if !is_mech_carrier {
         return;
     }
