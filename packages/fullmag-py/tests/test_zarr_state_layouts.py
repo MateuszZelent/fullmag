@@ -78,6 +78,16 @@ def _open_mumax3_group(path: Path, *, mode: str) -> Any:
     return zarr.open_group(str(path), mode=mode, **{format_argument: 2})
 
 
+def _create_array(group: Any, name: str, **kwargs: Any) -> Any:
+    """Create an array through the Zarr 2 or Zarr 3 group API."""
+    create_array = getattr(group, "create_array", None)
+    if create_array is not None:
+        if "data" in kwargs and "dtype" in kwargs:
+            kwargs["data"] = np.asarray(kwargs.pop("data"), dtype=kwargs.pop("dtype"))
+        return create_array(name, **kwargs)
+    return group.create_dataset(name, **kwargs)
+
+
 def _write_mumax3_store(
     path: Path,
     arrays: dict[str, np.ndarray],
@@ -90,7 +100,8 @@ def _write_mumax3_store(
     root.attrs.update(root_attrs if root_attrs is not None else _mumax3_root_attrs())
     for name, data in arrays.items():
         chunks = (1, *data.shape[1:]) if data.ndim == 5 else data.shape
-        array = root.create_dataset(
+        array = _create_array(
+            root,
             name,
             data=data,
             chunks=chunks,
@@ -102,7 +113,7 @@ def _write_mumax3_store(
     if table:
         group = root.create_group("table")
         for column in ("t", "mx", "my", "mz", "E_total", "maxTorque"):
-            group.create_dataset(column, data=np.zeros(6), dtype="<f8")
+            _create_array(group, column, data=np.zeros(6), dtype="<f8")
     return path
 
 
@@ -288,8 +299,8 @@ def test_row_layouts_keep_loading(tmp_path: Path) -> None:
 
     series = np.asarray([[[1.0, 0.0, 0.0]] * 2, [[0.0, 0.0, 1.0]] * 2])
     root = zarr.open_group(str(tmp_path / "rows.zarr"), mode="w")
-    root.create_dataset("m", data=series)
-    root.create_dataset("flat", data=np.asarray([0.0, 1.0, 0.0, 0.0, 0.0, 1.0]))
+    _create_array(root, "m", data=series)
+    _create_array(root, "flat", data=np.asarray([0.0, 1.0, 0.0, 0.0, 0.0, 1.0]))
     assert load_magnetization(tmp_path / "rows.zarr").values == [(0.0, 0.0, 1.0)] * 2
     assert load_magnetization(tmp_path / "rows.zarr", sample=0).values == [(1.0, 0.0, 0.0)] * 2
     assert load_magnetization(tmp_path / "rows.zarr", dataset="flat").values == [
@@ -343,10 +354,10 @@ def test_fullmag_stage_autosave_array_is_rejected_not_guessed(tmp_path: Path) ->
     root = zarr.open_group(str(tmp_path / "main.zarr"), mode="w")
     root.attrs.update({"schema_version": "fullmag.stage_autosave.v1", "target": "main"})
     stage = root.require_group("stages").require_group("stage_0000_run")
-    field = stage.require_group("fields").create_dataset("m", data=np.zeros((2, 3 * 4)))
+    field = _create_array(stage.require_group("fields"), "m", data=np.zeros((2, 3 * 4)))
     field.attrs.update({"quantity": "m", "dimension_order": ["sample", "value"]})
     # A three-column table must never be mistaken for magnetization rows.
-    table = stage.create_dataset("table", data=np.ones((5, 3)))
+    table = _create_array(stage, "table", data=np.ones((5, 3)))
     table.attrs.update({"quantities": ["t", "E", "torque"], "dimension_order": ["sample", "quantity"]})
     with pytest.raises(ValueError, match="stage-autosave array"):
         load_magnetization(tmp_path / "main.zarr")
