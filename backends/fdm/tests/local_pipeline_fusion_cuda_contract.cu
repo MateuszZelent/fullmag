@@ -700,9 +700,21 @@ void qualify_local_spin_torque_case(
     const auto forced_unfused = run_once(
         integrator, precision, true, false, step_count,
         physics_case);
-    const uint64_t stages = expected_rhs_stage_count(integrator) * (pulsed ? 2U : 1U);
-    const bool fused = integrator == FULLMAG_FDM_INTEGRATOR_DP45 &&
-        precision == FULLMAG_FDM_PRECISION_DOUBLE;
+    // Pulsed Slonczewski disables FSAL staging in fixed-dt RK23/DP45 (3 and 6
+    // stages/step). Heun uses 2/step, RK4 uses 4/step, and ABM3 uses 3/step
+    // during its first two Heun startup steps.
+    uint64_t stages = expected_rhs_stage_count(integrator);
+    if (pulsed) {
+        switch (integrator) {
+        case FULLMAG_FDM_INTEGRATOR_HEUN: stages = 4U; break;
+        case FULLMAG_FDM_INTEGRATOR_RK4:  stages = 8U; break;
+        case FULLMAG_FDM_INTEGRATOR_RK23: stages = 6U; break;
+        case FULLMAG_FDM_INTEGRATOR_DP45: stages = 12U; break;
+        case FULLMAG_FDM_INTEGRATOR_ABM3: stages = 6U; break;
+        default: stages = 0U; break;
+        }
+    }
+    const bool fused = precision == FULLMAG_FDM_PRECISION_DOUBLE;
     const auto expected_realization = fused
         ? FULLMAG_FDM_LOCAL_PIPELINE_REALIZATION_DIRECT_FUSED
         : FULLMAG_FDM_LOCAL_PIPELINE_REALIZATION_DIRECT_UNFUSED;
@@ -1060,9 +1072,11 @@ int main() {
         qualify_graph_recapture_case(
             integrator, FULLMAG_FDM_PRECISION_SINGLE);
     }
-    qualify_local_spin_torque_case(
-        FULLMAG_FDM_INTEGRATOR_DP45, FULLMAG_FDM_PRECISION_DOUBLE,
-        PhysicsCase::PulsedSlonczewski);
+    for (const auto integrator : integrators) {
+        qualify_local_spin_torque_case(
+            integrator, FULLMAG_FDM_PRECISION_DOUBLE,
+            PhysicsCase::PulsedSlonczewski);
+    }
     qualify_late_static_profile_rejection();
     std::puts("FDM_GPU_PERF003_LOCAL_PIPELINE_FUSION_PASS");
     return 0;

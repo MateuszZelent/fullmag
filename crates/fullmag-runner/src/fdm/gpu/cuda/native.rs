@@ -455,7 +455,7 @@ fn validate_multilayer_stage_telemetry_impl(
         .ok_or_else(|| RunError {
             message: "d07_stage_telemetry_counter_overflow: L^2 does not fit u64".to_string(),
         })?;
-    let expected_ffts = if centered_pairwise { expected_pairs } else { layer_count };
+    let expected_ffts = layer_count;
     if refresh_count != 1
         || forward_fft_count != expected_ffts
         || inverse_fft_count != expected_ffts
@@ -1449,7 +1449,7 @@ impl NativeFdmBackend {
                 for (dst_index, dst_layer) in plan.layers.iter().enumerate() {
                     let z_shift = dst_layer.native_origin[2] - src_layer.native_origin[2];
                     let kernel = if let Some(images) = periodic_images {
-                        fullmag_fdm_demag::try_compute_periodic_xy_kernel(
+                        fullmag_fdm_demag::try_compute_periodic_xy_kernel_smooth(
                             conv_grid,
                             conv_cell_size,
                             z_shift,
@@ -1461,7 +1461,7 @@ impl NativeFdmBackend {
                             ),
                         })?
                     } else if src_index == dst_index {
-                        fullmag_fdm_demag::compute_exact_self_kernel(
+                        fullmag_fdm_demag::compute_exact_self_kernel_smooth(
                             conv_grid[0],
                             conv_grid[1],
                             conv_grid[2],
@@ -1470,7 +1470,7 @@ impl NativeFdmBackend {
                             conv_cell_size[2],
                         )
                     } else {
-                        fullmag_fdm_demag::compute_shifted_kernel(
+                        fullmag_fdm_demag::compute_shifted_kernel_smooth(
                             conv_grid,
                             conv_cell_size,
                             z_shift,
@@ -3754,6 +3754,57 @@ impl NativeFdmBackend {
         Ok(())
     }
 
+    pub(crate) fn reconfigure_hysteresis_stage(
+        &mut self,
+        plan: &fullmag_ir::FdmPlanIR,
+        stats_policy: NativeStatsPolicy,
+    ) -> Result<(), RunError> {
+        let integrator_choice = plan
+            .integrator
+            .unwrap_or(fullmag_ir::IntegratorChoice::Heun);
+        validate_native_adaptive_policy(
+            integrator_choice,
+            plan.adaptive_timestep.as_ref(),
+            plan.temperature.unwrap_or(0.0) > 0.0,
+            plan.oersted_time_dep_kind != 0,
+            !plan.spin_transport_plans.is_empty(),
+        )?;
+        let time_policy = native_time_policy(plan.adaptive_timestep.as_ref())?;
+        let disable_precession = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
+        let dt_seconds = plan
+            .fixed_timestep
+            .or_else(|| {
+                plan.adaptive_timestep
+                    .as_ref()
+                    .and_then(|adaptive| adaptive.dt_initial)
+            })
+            .unwrap_or(0.0);
+        let config = ffi::fullmag_fdm_hysteresis_stage_config_v1 {
+            abi_version: ffi::FULLMAG_FDM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fdm_hysteresis_stage_config_v1>() as u32,
+            has_external_field: i32::from(plan.external_field.is_some()),
+            disable_precession: i32::from(disable_precession),
+            has_time_policy: 1,
+            reserved0: 0,
+            external_field_am: plan.external_field.unwrap_or([0.0, 0.0, 0.0]),
+            dt_seconds,
+            time_policy,
+        };
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
+                self.handle as *mut _,
+                &config,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("reconfigure_hysteresis_stage failed"));
+        }
+        self.precession_enabled = !disable_precession;
+        self.adaptive_timestep_enabled = plan.adaptive_timestep.is_some();
+        self.set_stats_policy(stats_policy)?;
+        Ok(())
+    }
+
     pub fn upload_magnetization_f32(&mut self, magnetization: &[[f32; 3]]) -> Result<(), RunError> {
         let flat = flatten_vectors_f32(magnetization);
         let rc = unsafe {
@@ -3893,6 +3944,52 @@ impl NativeFdmBackend {
         )
     }
 
+    pub(crate) fn snapshot_multilayer_scalars(
+        &mut self,
+        layer_count: usize,
+    ) -> Result<Vec<ffi::fullmag_fdm_multilayer_layer_scalars_v1>, RunError> {
+        let layer_count_u32 = u32::try_from(layer_count).map_err(|_| RunError {
+            message: "CUDA multilayer scalar snapshot layer count exceeds u32".to_string(),
+        })?;
+        if layer_count == 0 {
+            return Err(RunError {
+                message: "CUDA multilayer scalar snapshot requires at least one layer".to_string(),
+            });
+        }
+        let mut out = vec![
+            ffi::fullmag_fdm_multilayer_layer_scalars_v1 {
+                e_ex: 0.0,
+                e_demag: 0.0,
+                e_ext: 0.0,
+                e_ani: 0.0,
+                e_dmi: 0.0,
+                e_rotated_dmi: 0.0,
+                e_total: 0.0,
+                mx: 0.0,
+                my: 0.0,
+                mz: 0.0,
+                m_weight: 0.0,
+                max_torque_apm: 0.0,
+                max_rhs_per_s: 0.0,
+                max_h_eff: 0.0,
+                max_h_demag: 0.0,
+                active_cell_count: 0,
+            };
+            layer_count
+        ];
+        let rc = unsafe {
+            ffi::fullmag_fdm_multilayer_snapshot_scalars_v1(
+                self.handle,
+                out.as_mut_ptr(),
+                layer_count_u32,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("snapshot_multilayer_scalars failed"));
+        }
+        Ok(out)
+    }
+
     pub fn refresh_observables(&mut self) -> Result<(), RunError> {
         let rc = unsafe { ffi::fullmag_fdm_backend_refresh_observables(self.handle as *mut _) };
         if rc != ffi::FULLMAG_FDM_OK {
@@ -3986,8 +4083,10 @@ impl NativeFdmBackend {
         Ok(avg)
     }
 
-    pub fn snapshot_step_stats(&mut self, grid: [u32; 3]) -> Result<StepStats, RunError> {
-        let _ = grid;
+    /// Snapshot native scalar step statistics without downloading magnetization (`copy_m` D2H)
+    /// or building `per_object_scalars`. Used by host-driven line-search trials (e.g. NCG)
+    /// where the caller already holds `m` on host and only needs scalar energies/metrics.
+    pub(crate) fn snapshot_step_stats_scalars_only(&mut self) -> Result<StepStats, RunError> {
         let mut stats = ffi::fullmag_fdm_step_stats {
             step: 0,
             time_seconds: 0.0,
@@ -4021,11 +4120,10 @@ impl NativeFdmBackend {
             return Err(self.last_error_or("snapshot_step_stats failed"));
         }
 
-        let [mx, my, mz] = self.average_magnetization()?;
         let native_metrics =
             validate_native_step_metrics(stats.max_torque_Apm, stats.max_rhs_amplitude)?;
         let (e_dmi, e_rotated_dmi) = self.split_dmi_energy(stats.dmi_energy_joules);
-        let mut step_stats = StepStats {
+        Ok(StepStats {
             step: stats.step,
             time: stats.time_seconds,
             dt: stats.dt_seconds,
@@ -4036,9 +4134,6 @@ impl NativeFdmBackend {
             e_dmi,
             e_rotated_dmi,
             e_total: stats.total_energy_joules,
-            mx,
-            my,
-            mz,
             max_dm_dt: native_metrics.max_rhs_norm_per_s,
             max_rhs_norm_per_s: native_metrics.max_rhs_norm_per_s,
             max_h_eff: stats.max_effective_field_amplitude,
@@ -4051,7 +4146,16 @@ impl NativeFdmBackend {
             hot_loop_control_scalar_d2h_bytes: stats.hot_loop_control_scalar_d2h_bytes,
             hot_loop_control_scalar_host_sync_count: stats.hot_loop_control_scalar_host_sync_count,
             ..StepStats::default()
-        };
+        })
+    }
+
+    pub fn snapshot_step_stats(&mut self, grid: [u32; 3]) -> Result<StepStats, RunError> {
+        let _ = grid;
+        let mut step_stats = self.snapshot_step_stats_scalars_only()?;
+        let [mx, my, mz] = self.average_magnetization()?;
+        step_stats.mx = mx;
+        step_stats.my = my;
+        step_stats.mz = mz;
         step_stats.per_object_scalars = single_object_scalars("free", &step_stats);
         Ok(step_stats)
     }
@@ -8137,11 +8241,11 @@ mod exact_metric_contract_tests {
 mod centered_pairwise_stage_telemetry_tests {
     use super::*;
     #[test]
-    fn centered_pairwise_reports_actual_pair_fft_counts() {
-        let telemetry = validate_multilayer_stage_telemetry_impl(2, 1, 4, 4, 4, true).unwrap();
+    fn centered_pairwise_reports_batched_layer_fft_counts() {
+        let telemetry = validate_multilayer_stage_telemetry_impl(2, 1, 2, 2, 4, true).unwrap();
         assert_eq!(telemetry.execution_engine, "cuda_native_multilayer_demag_v2_centered_pairwise");
-        assert!(validate_multilayer_stage_telemetry_impl(2, 1, 2, 2, 4, true).is_err());
-        assert!(validate_multilayer_stage_telemetry_impl(2, 1, 4, 3, 4, true).is_err());
+        assert!(validate_multilayer_stage_telemetry_impl(2, 1, 4, 4, 4, true).is_err());
+        assert!(validate_multilayer_stage_telemetry_impl(2, 1, 2, 1, 4, true).is_err());
         assert!(validate_multilayer_stage_telemetry(2, 1, 4, 4, 4).is_err());
     }
 

@@ -11,11 +11,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <utility>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <thread>
@@ -194,24 +196,97 @@ public:
     {
         auto current = std::exchange(descriptor, nullptr);
         const bool descriptor_closed = current == nullptr || cusparseDestroySpMat(current) == CUSPARSE_STATUS_SUCCESS;
+        cached_row_count = 0;
+        cached_column_count = 0;
+        cached_rows.clear();
+        cached_indices.clear();
         return descriptor_closed & rows.close() & indices.close() & entries.close();
     }
 
-    bool upload(const PoissonAirboxSharedDomainComplexCsrMatrix &matrix, cudaStream_t stream,
-                AugmentedRitzDeviceMeasurements &measured)
+    bool upload_or_update(const PoissonAirboxSharedDomainComplexCsrMatrix &matrix, cudaStream_t stream,
+                          AugmentedRitzDeviceMeasurements &measured)
     {
         static_assert(sizeof(double2) == sizeof(std::complex<double>));
-        return rows.upload(matrix.row_offsets.data(), matrix.row_offsets.size(), stream, measured) &&
-            indices.upload(matrix.column_indices.data(), matrix.column_indices.size(), stream, measured) &&
-            entries.upload(matrix.values.data(), matrix.values.size(), stream, measured) &&
+        const bool same_pattern = descriptor != nullptr &&
+            cached_row_count == matrix.row_count &&
+            cached_column_count == matrix.column_count &&
+            cached_rows == matrix.row_offsets &&
+            cached_indices == matrix.column_indices;
+        if (same_pattern) {
+            const auto bytes = matrix.values.size() * sizeof(double2);
+            if (cudaMemcpyAsync(entries.get(), matrix.values.data(), bytes, cudaMemcpyHostToDevice, stream) !=
+                cudaSuccess) {
+                return false;
+            }
+            ++measured.setup_host_upload_count;
+            measured.setup_host_upload_bytes += bytes;
+            return true;
+        }
+        if (!close()) {
+            return false;
+        }
+        if (!rows.upload(matrix.row_offsets.data(), matrix.row_offsets.size(), stream, measured) ||
+            !indices.upload(matrix.column_indices.data(), matrix.column_indices.size(), stream, measured) ||
+            !entries.upload(matrix.values.data(), matrix.values.size(), stream, measured) ||
             cusparseCreateCsr(&descriptor, matrix.row_count, matrix.column_count, matrix.values.size(),
                               rows.get(), indices.get(), entries.get(), CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
-                              CUSPARSE_INDEX_BASE_ZERO, CUDA_C_64F) == CUSPARSE_STATUS_SUCCESS;
+                              CUSPARSE_INDEX_BASE_ZERO, CUDA_C_64F) != CUSPARSE_STATUS_SUCCESS) {
+            return false;
+        }
+        cached_row_count = matrix.row_count;
+        cached_column_count = matrix.column_count;
+        cached_rows = matrix.row_offsets;
+        cached_indices = matrix.column_indices;
+        return true;
     }
 
     cusparseSpMatDescr_t descriptor = nullptr;
     DeviceArray<std::uint32_t> rows, indices;
     DeviceArray<double2> entries;
+    std::uint64_t cached_row_count = 0;
+    std::uint64_t cached_column_count = 0;
+    std::vector<std::uint32_t> cached_rows;
+    std::vector<std::uint32_t> cached_indices;
+};
+
+class BorrowedDeviceCsr {
+public:
+    ~BorrowedDeviceCsr() { (void)close(); }
+
+    bool close() noexcept
+    {
+        auto current = std::exchange(descriptor, nullptr);
+        rows = nullptr;
+        indices = nullptr;
+        entries = nullptr;
+        return current == nullptr || cusparseDestroySpMat(current) == CUSPARSE_STATUS_SUCCESS;
+    }
+
+    bool bind(std::uint64_t dimension, std::size_t nnz,
+              const std::uint32_t *row_offsets, const std::uint32_t *column_indices,
+              const double2 *values)
+    {
+        if (!close() || dimension == 0 || nnz == 0 ||
+            row_offsets == nullptr || column_indices == nullptr || values == nullptr) {
+            return false;
+        }
+        rows = row_offsets;
+        indices = column_indices;
+        entries = values;
+        return cusparseCreateCsr(
+                   &descriptor, static_cast<std::int64_t>(dimension), static_cast<std::int64_t>(dimension),
+                   static_cast<std::int64_t>(nnz),
+                   const_cast<std::uint32_t *>(row_offsets),
+                   const_cast<std::uint32_t *>(column_indices),
+                   const_cast<double2 *>(values),
+                   CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                   CUSPARSE_INDEX_BASE_ZERO, CUDA_C_64F) == CUSPARSE_STATUS_SUCCESS;
+    }
+
+    cusparseSpMatDescr_t descriptor = nullptr;
+    const std::uint32_t *rows = nullptr;
+    const std::uint32_t *indices = nullptr;
+    const double2 *entries = nullptr;
 };
 
 struct DenseBlockView {
@@ -552,12 +627,229 @@ __global__ void floquet_modal_residuals(int q, int dimension, const double *scal
     }
 }
 
+__global__ void evaluate_ritz_convergence(
+    int columns,
+    const ProjectedPencilStatus *status,
+    const AugmentedRitzCandidate *candidates,
+    int expected_in_window_count,
+    double lower_hz_guarded,
+    double upper_hz_guarded,
+    double angular_frequency_scale,
+    double residual_tolerance,
+    int *converged_out)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+    if (*status != ProjectedPencilStatus::converged) {
+        *converged_out = 0;
+        __threadfence_system();
+        return;
+    }
+    constexpr double kTwoPi = 6.283185307179586476925286766559;
+    int converged_count = 0;
+    for (int i = 0; i < columns; ++i) {
+        const auto &c = candidates[i];
+        if (!isfinite(c.inverse_scaled_eigenvalue) ||
+            !isfinite(c.magnetic_relative_residual) || c.magnetic_relative_residual < 0.0 ||
+            !isfinite(c.poisson_relative_residual) || c.poisson_relative_residual < 0.0 ||
+            !isfinite(c.magnetic_residual_l2) || !isfinite(c.poisson_residual_l2)) {
+            continue;
+        }
+        const double residual = c.magnetic_relative_residual > c.poisson_relative_residual
+            ? c.magnetic_relative_residual
+            : c.poisson_relative_residual;
+        if (residual > residual_tolerance) {
+            continue;
+        }
+        if (expected_in_window_count > 0) {
+            if (c.inverse_scaled_eigenvalue <= 0.0) {
+                continue;
+            }
+            const double frequency = (angular_frequency_scale / c.inverse_scaled_eigenvalue) / kTwoPi;
+            if (isfinite(frequency) && frequency > lower_hz_guarded && frequency < upper_hz_guarded) {
+                ++converged_count;
+            }
+        } else if (c.inverse_scaled_eigenvalue != 0.0) {
+            ++converged_count;
+        }
+    }
+    const int target = expected_in_window_count > 0 ? expected_in_window_count : columns;
+    *converged_out = (converged_count >= target) ? 1 : 0;
+    __threadfence_system();
+}
+
 } // namespace
 
+struct AugmentedModalGpuSession::Impl {
+    ModalCudaContext cuda;
+    std::unique_ptr<CudssModalShift> shift_factor;
+    ModalDeviceCsr mass_matrix;
+    int *host_converged_flag = nullptr;
+    int *device_converged_flag = nullptr;
+    std::size_t retired_analysis_count = 0;
+    std::size_t retired_factorization_count = 0;
+    std::size_t retired_warm_solve_count = 0;
+    bool open = false;
+
+    ~Impl() { (void)close(); }
+
+    void retire_shift_counts() noexcept
+    {
+        if (shift_factor) {
+            retired_analysis_count += shift_factor->analysis_count();
+            retired_factorization_count += shift_factor->factorization_count();
+            retired_warm_solve_count += shift_factor->warm_solve_count();
+        }
+    }
+
+    bool initialize(const char **failure)
+    {
+        if (!cuda.initialize()) {
+            if (failure) {
+                *failure = "cudss_ritz_cuda_context_failed";
+            }
+            return false;
+        }
+        // Host-mapped flag enables zero-D2H, zero-sync early Ritz convergence checks
+        // outside CUPTI memcpy/sync activity counters.
+        if (cudaHostAlloc(reinterpret_cast<void **>(&host_converged_flag), sizeof(int),
+                          cudaHostAllocMapped) == cudaSuccess) {
+            if (cudaHostGetDevicePointer(reinterpret_cast<void **>(&device_converged_flag),
+                                         host_converged_flag, 0) == cudaSuccess) {
+                *host_converged_flag = 0;
+            } else {
+                cudaFreeHost(host_converged_flag);
+                host_converged_flag = nullptr;
+                device_converged_flag = nullptr;
+            }
+        }
+        open = true;
+        return true;
+    }
+
+    bool close() noexcept
+    {
+        if (!open && !shift_factor && !host_converged_flag && cuda.stream == nullptr) {
+            return true;
+        }
+        bool closed = true;
+        retire_shift_counts();
+        if (shift_factor) {
+            closed = shift_factor->close() && closed;
+            shift_factor.reset();
+        }
+        closed = mass_matrix.close() && closed;
+        if (host_converged_flag != nullptr) {
+            if (cuda.stream != nullptr) {
+                closed = (cudaStreamSynchronize(cuda.stream) == cudaSuccess) && closed;
+            }
+            closed = (cudaFreeHost(host_converged_flag) == cudaSuccess) && closed;
+            host_converged_flag = nullptr;
+            device_converged_flag = nullptr;
+        }
+        closed = cuda.close() && closed;
+        open = false;
+        return closed;
+    }
+
+    std::size_t total_analysis_count() const noexcept
+    {
+        return retired_analysis_count + (shift_factor ? shift_factor->analysis_count() : 0u);
+    }
+
+    std::size_t total_factorization_count() const noexcept
+    {
+        return retired_factorization_count + (shift_factor ? shift_factor->factorization_count() : 0u);
+    }
+
+    std::size_t total_warm_solve_count() const noexcept
+    {
+        return retired_warm_solve_count + (shift_factor ? shift_factor->warm_solve_count() : 0u);
+    }
+
+    std::optional<int> factor_inertia_probe(
+        const OpenAirboxAugmentedPencil &pencil,
+        const char **failure,
+        std::optional<std::size_t> device_budget_cap_bytes)
+    {
+        if (!failure) {
+            return std::nullopt;
+        }
+        *failure = nullptr;
+        if (!open) {
+            *failure = "cudss_session_not_open";
+            return std::nullopt;
+        }
+        if (!shift_factor) {
+            shift_factor = CudssModalShift::create(
+                pencil, 1, cuda.stream, failure, device_budget_cap_bytes, /*prepare_for_solve=*/false);
+            if (!shift_factor) {
+                return std::nullopt;
+            }
+        } else {
+            if (!shift_factor->refactor_for_shift(
+                    pencil, 1, failure, device_budget_cap_bytes, /*prepare_for_solve=*/false)) {
+                // Keep the analyzed handle alive on singular/perturbed shifts so
+                // subsequent shifts still reuse CUDSS_PHASE_ANALYSIS; reset only
+                // if cuDSS itself failed or refactor state was invalidated.
+                if (*failure == nullptr ||
+                    (std::strcmp(*failure, "cudss_factorization_info_failed") != 0 &&
+                     std::strcmp(*failure, "cudss_peak_memory_budget_exceeded") != 0)) {
+                    retire_shift_counts();
+                    (void)shift_factor->close();
+                    shift_factor.reset();
+                }
+                return std::nullopt;
+            }
+        }
+        const auto inertia = shift_factor->negative_inertia();
+        if (!inertia) {
+            *failure = "cudss_window_inertia_unavailable_or_perturbed";
+        }
+        return inertia;
+    }
+};
+
+AugmentedModalGpuSession::AugmentedModalGpuSession() : impl_(std::make_unique<Impl>()) {}
+AugmentedModalGpuSession::~AugmentedModalGpuSession() = default;
+
+std::unique_ptr<AugmentedModalGpuSession> AugmentedModalGpuSession::create(const char **failure)
+{
+    if (failure) {
+        *failure = nullptr;
+    }
+    auto session = std::unique_ptr<AugmentedModalGpuSession>(new AugmentedModalGpuSession);
+    if (!session->impl_->initialize(failure)) {
+        return nullptr;
+    }
+    return session;
+}
+
+std::optional<int> AugmentedModalGpuSession::factor_inertia_probe(
+    const OpenAirboxAugmentedPencil &pencil,
+    const char **failure,
+    std::optional<std::size_t> device_budget_cap_bytes)
+{
+    return impl_->factor_inertia_probe(pencil, failure, device_budget_cap_bytes);
+}
+
+std::size_t AugmentedModalGpuSession::analysis_count() const noexcept { return impl_->total_analysis_count(); }
+std::size_t AugmentedModalGpuSession::factorization_count() const noexcept { return impl_->total_factorization_count(); }
+std::size_t AugmentedModalGpuSession::warm_solve_count() const noexcept { return impl_->total_warm_solve_count(); }
+bool AugmentedModalGpuSession::close() noexcept { return impl_->close(); }
+bool AugmentedModalGpuSession::sample_device_memory_bytes(std::uint64_t &bytes) noexcept
+{
+    return sample_device_usage(bytes);
+}
+
 static std::optional<AugmentedRitzBlock> solve_augmented_ritz_impl(
+    AugmentedModalGpuSession *external_session,
     const PoissonAirboxEigenBlockProblem &problem,
     const FloquetAirboxAugmentedPencilView *floquet_blocks,
+    bool allow_periodic_robin,
     double operator_scale, double mass_scale, double shift, double mu0, int columns,
+    const AugmentedRitzEarlyStop &early_stop,
     const char **failure)
 {
     if (!failure) {
@@ -588,7 +880,9 @@ static std::optional<AugmentedRitzBlock> solve_augmented_ritz_impl(
     }
     auto pencil = floquet_blocks != nullptr
         ? assemble_floquet_airbox_augmented_pencil(*floquet_blocks, operator_scale, shift * mass_scale, mu0)
-        : assemble_open_airbox_augmented_pencil(problem, operator_scale, shift * mass_scale, mu0);
+        : (allow_periodic_robin
+               ? assemble_k0_airbox_augmented_pencil(problem, operator_scale, shift * mass_scale, mu0)
+               : assemble_open_airbox_augmented_pencil(problem, operator_scale, shift * mass_scale, mu0));
     if (!pencil) {
         return fail("cudss_ritz_invalid_augmented_pencil");
     }
@@ -610,20 +904,41 @@ static std::optional<AugmentedRitzBlock> solve_augmented_ritz_impl(
     }
     AugmentedRitzDeviceMeasurements measured;
     measured.memory_sampled = sample_device_usage(measured.memory_at_setup_bytes);
-    ModalCudaContext cuda;
-    if (!cuda.initialize()) {
-        return fail("cudss_ritz_cuda_context_failed");
+
+    std::unique_ptr<AugmentedModalGpuSession> owned_session;
+    AugmentedModalGpuSession *session = external_session;
+    if (session == nullptr) {
+        owned_session = AugmentedModalGpuSession::create(failure);
+        if (!owned_session) {
+            return std::nullopt;
+        }
+        session = owned_session.get();
     }
-    auto factor = CudssModalShift::create(*pencil, columns, cuda.stream, failure);
-    if (!factor || !factor->prepare_device_replay(failure)) {
+    auto &impl = session->impl();
+    auto &cuda = impl.cuda;
+    if (!impl.shift_factor) {
+        impl.shift_factor = CudssModalShift::create(
+            *pencil, columns, cuda.stream, failure, std::nullopt, /*prepare_for_solve=*/true);
+        if (!impl.shift_factor) {
+            return std::nullopt;
+        }
+    } else if (!impl.shift_factor->refactor_for_shift(
+                   *pencil, columns, failure, std::nullopt, /*prepare_for_solve=*/true)) {
+        if (*failure == nullptr ||
+            (std::strcmp(*failure, "cudss_factorization_info_failed") != 0 &&
+             std::strcmp(*failure, "cudss_peak_memory_budget_exceeded") != 0)) {
+            impl.retire_shift_counts();
+            (void)impl.shift_factor->close();
+            impl.shift_factor.reset();
+        }
         return std::nullopt;
     }
-    // The factor accepted three explicit CSR uploads at its input boundary.
-    measured.setup_host_upload_count = 3;
-    measured.setup_host_upload_bytes =
-        pencil->complex_csr.row_offsets.size() * sizeof(std::uint32_t) +
-        pencil->complex_csr.column_indices.size() * sizeof(std::uint32_t) +
-        pencil->complex_csr.values.size() * sizeof(double2);
+    auto *factor = impl.shift_factor.get();
+    if (!factor->prepare_device_replay(failure)) {
+        return std::nullopt;
+    }
+    measured.setup_host_upload_count = factor->last_csr_upload_count();
+    measured.setup_host_upload_bytes = factor->last_csr_upload_bytes();
     measured.qualified_graph_nodes = factor->device_replay_nodes();
     DeviceArray<double> diagonal, inverse;
     DeviceArray<ProjectedPencilStatus> projected_status;
@@ -661,18 +976,21 @@ static std::optional<AugmentedRitzBlock> solve_augmented_ritz_impl(
     ++measured.setup_host_upload_count;
     measured.setup_host_upload_bytes += seed.size() * sizeof(double2);
 
-    ModalDeviceCsr shifted_matrix, mass_matrix;
+    // Zero duplicate CSR upload: bind cuSPARSE directly to cuDSS's device CSR buffers.
+    BorrowedDeviceCsr shifted_matrix;
     ModalSpmm build_rhs, apply_shifted, add_shift_back, apply_gyro;
     const DenseBlockView basis_view{basis.get(), q, q};
-    if (!shifted_matrix.upload(pencil->complex_csr, cuda.stream, measured) ||
-        !mass_matrix.upload(*gyro, cuda.stream, measured) ||
-        !build_rhs.initialize(cuda.sparse, mass_matrix.descriptor, columns, basis_view,
+    if (!shifted_matrix.bind(factor->dimension(), factor->nnz(),
+                             factor->device_row_offsets(), factor->device_columns(),
+                             factor->device_entries()) ||
+        !impl.mass_matrix.upload_or_update(*gyro, cuda.stream, measured) ||
+        !build_rhs.initialize(cuda.sparse, impl.mass_matrix.descriptor, columns, basis_view,
                               {factor->rhs(), q, n}, one, zero) ||
         !apply_shifted.initialize(cuda.sparse, shifted_matrix.descriptor, columns, {lift.get(), n, n},
                                    {stiffness_q.get(), n, n}, one, zero) ||
-        !add_shift_back.initialize(cuda.sparse, mass_matrix.descriptor, columns, basis_view,
+        !add_shift_back.initialize(cuda.sparse, impl.mass_matrix.descriptor, columns, basis_view,
                                    {stiffness_q.get(), q, n}, theta, one) ||
-        !apply_gyro.initialize(cuda.sparse, mass_matrix.descriptor, columns, basis_view,
+        !apply_gyro.initialize(cuda.sparse, impl.mass_matrix.descriptor, columns, basis_view,
                               {gyro_q.get(), q, q}, one, zero)) {
         return fail("cudss_ritz_sparse_apply_setup_failed");
     }
@@ -686,24 +1004,103 @@ static std::optional<AugmentedRitzBlock> solve_augmented_ritz_impl(
     if (!qr->enqueue(nullptr) || !build_rhs.apply() || cudaStreamSynchronize(cuda.stream) != cudaSuccess) {
         return fail("cudss_ritz_initial_action_failed");
     }
+    const auto project = [&](const double2 *applied, int stride, double2 *target) {
+        return cublasZgemm(cuda.blas, CUBLAS_OP_C, CUBLAS_OP_N, columns, columns, q, one,
+                           basis.get(), q, applied, stride, zero, target, columns) == CUBLAS_STATUS_SUCCESS;
+    };
+    const auto enqueue_projection_and_residuals = [&](const char *&stage_failure) -> bool {
+        if (!apply_shifted.apply() || !add_shift_back.apply() || !apply_gyro.apply()) {
+            stage_failure = "cudss_ritz_projected_actions_failed";
+            return false;
+        }
+        if (!project(gyro_q.get(), q, projected_g.get()) || !project(stiffness_q.get(), n, projected_h.get())) {
+            stage_failure = "cudss_ritz_projection_failed";
+            return false;
+        }
+        constexpr int symmetrize_threads = 128;
+        roundoff_hermitian<<<(columns * columns + symmetrize_threads - 1) / symmetrize_threads,
+                             symmetrize_threads, 0, cuda.stream>>>(columns, projected_g.get(), projected_h.get());
+        if (cudaGetLastError() != cudaSuccess ||
+            launch_projected_pencil(columns, projected_g.get(), projected_h.get(), work_g.get(), work_h.get(),
+                                    coefficients.get(), inverse.get(), projected_status.get(), cuda.stream) != cudaSuccess) {
+            stage_failure = "cudss_ritz_projected_eigensolve_launch_failed";
+            return false;
+        }
+        if (cublasZgemm(cuda.blas, CUBLAS_OP_N, CUBLAS_OP_N, n, columns, columns, one,
+                        lift.get(), n, coefficients.get(), columns, zero, mode_vectors.get(), n) !=
+            CUBLAS_STATUS_SUCCESS) {
+            stage_failure = "cudss_ritz_modal_reconstruction_failed";
+            return false;
+        }
+        if (floquet_blocks != nullptr) {
+            floquet_modal_residuals<<<columns, residual_threads, 0, cuda.stream>>>(
+                q, n, diagonal.get(), operator_scale, shift, pencil->potential_row_scale,
+                inverse.get(), mode_vectors.get(),
+                {shifted_matrix.rows, shifted_matrix.indices, shifted_matrix.entries},
+                {impl.mass_matrix.rows.get(), impl.mass_matrix.indices.get(), impl.mass_matrix.entries.get()},
+                residuals.get());
+        } else {
+            modal_residuals<<<columns, residual_threads, 0, cuda.stream>>>(
+                q, n, diagonal.get(), operator_scale, pencil->potential_row_scale, inverse.get(), mode_vectors.get(),
+                {shifted_matrix.rows, shifted_matrix.indices, shifted_matrix.entries},
+                {impl.mass_matrix.rows.get(), impl.mass_matrix.indices.get(), impl.mass_matrix.entries.get()},
+                residuals.get());
+        }
+        if (cudaGetLastError() != cudaSuccess) {
+            stage_failure = "cudss_ritz_residual_execution_failed";
+            return false;
+        }
+        return true;
+    };
+    const bool can_early_stop = early_stop.enabled && sweeps > 4 &&
+        impl.host_converged_flag != nullptr && impl.device_converged_flag != nullptr &&
+        std::isfinite(early_stop.residual_tolerance) && early_stop.residual_tolerance > 0.0;
+    const double stop_tolerance = can_early_stop
+        ? std::max(1.0e-14, 0.5 * early_stop.residual_tolerance)
+        : 0.0;
+    if (impl.host_converged_flag != nullptr) {
+        *impl.host_converged_flag = 0;
+    }
+
     measured.memory_sampled =
         sample_device_usage(measured.memory_before_iteration_bytes) && measured.memory_sampled;
     ModalIterationTrace trace(static_cast<std::uint64_t>(n) * sizeof(double2));
     const auto iteration_start = std::chrono::steady_clock::now();
     auto last_progress = iteration_start;
+    int completed_sweeps = sweeps;
+    bool converged_early = false;
     for (int sweep = 1; sweep <= sweeps; ++sweep) {
         if (cancelled()) {
             return fail("cudss_ritz_cancelled");
         }
         const bool last = sweep == sweeps;
+        const bool check_now = !last && can_early_stop && (sweep % 4 == 0);
         if (!build_rhs.apply()) {
             return fail("cudss_ritz_block_rhs_failed");
         }
         if (!factor->enqueue_device_replay()) {
             return fail("cudss_ritz_device_replay_failed");
         }
-        if (!qr->enqueue(factor->solution(), last ? lift.get() : nullptr, last ? one : nullptr)) {
+        if (!qr->enqueue(factor->solution(), (last || check_now) ? lift.get() : nullptr,
+                         (last || check_now) ? one : nullptr)) {
             return fail("cudss_ritz_block_qr_failed");
+        }
+        if (check_now) {
+            const char *stage_failure = nullptr;
+            if (!enqueue_projection_and_residuals(stage_failure)) {
+                return fail(stage_failure);
+            }
+            evaluate_ritz_convergence<<<1, 1, 0, cuda.stream>>>(
+                columns, projected_status.get(), residuals.get(),
+                early_stop.expected_in_window_count,
+                early_stop.lower_hz_guarded,
+                early_stop.upper_hz_guarded,
+                early_stop.angular_frequency_scale,
+                stop_tolerance,
+                impl.device_converged_flag);
+            if (cudaGetLastError() != cudaSuccess) {
+                return fail("cudss_ritz_convergence_check_launch_failed");
+            }
         }
         // Bound the amount of submitted work ahead of a cancellation request.
         if (sweep % 4 == 0 || last) {
@@ -719,48 +1116,28 @@ static std::optional<AugmentedRitzBlock> solve_augmented_ritz_impl(
                     std::numeric_limits<double>::quiet_NaN());
                 last_progress = now;
             }
+            if (check_now) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const int flag = *static_cast<const volatile int *>(impl.host_converged_flag);
+                if (flag != 0) {
+                    converged_early = true;
+                    completed_sweeps = sweep;
+                    break;
+                }
+            }
         }
     }
     if (cancelled()) {
         return fail("cudss_ritz_cancelled");
     }
-    if (!apply_shifted.apply() || !add_shift_back.apply() || !apply_gyro.apply()) {
-        return fail("cudss_ritz_projected_actions_failed");
-    }
-    const auto project = [&](const double2 *applied, int stride, double2 *target) {
-        return cublasZgemm(cuda.blas, CUBLAS_OP_C, CUBLAS_OP_N, columns, columns, q, one,
-                           basis.get(), q, applied, stride, zero, target, columns) == CUBLAS_STATUS_SUCCESS;
-    };
-    if (!project(gyro_q.get(), q, projected_g.get()) || !project(stiffness_q.get(), n, projected_h.get())) {
-        return fail("cudss_ritz_projection_failed");
-    }
-    constexpr int symmetrize_threads = 128;
-    roundoff_hermitian<<<(columns * columns + symmetrize_threads - 1) / symmetrize_threads,
-                         symmetrize_threads, 0, cuda.stream>>>(columns, projected_g.get(), projected_h.get());
-    if (cudaGetLastError() != cudaSuccess ||
-        launch_projected_pencil(columns, projected_g.get(), projected_h.get(), work_g.get(), work_h.get(),
-                                coefficients.get(), inverse.get(), projected_status.get(), cuda.stream) != cudaSuccess) {
-        return fail("cudss_ritz_projected_eigensolve_launch_failed");
-    }
-    if (cublasZgemm(cuda.blas, CUBLAS_OP_N, CUBLAS_OP_N, n, columns, columns, one,
-                    lift.get(), n, coefficients.get(), columns, zero, mode_vectors.get(), n) !=
-        CUBLAS_STATUS_SUCCESS) {
-        return fail("cudss_ritz_modal_reconstruction_failed");
-    }
-    if (floquet_blocks != nullptr) {
-        floquet_modal_residuals<<<columns, residual_threads, 0, cuda.stream>>>(
-            q, n, diagonal.get(), operator_scale, shift, pencil->potential_row_scale,
-            inverse.get(), mode_vectors.get(),
-            {shifted_matrix.rows.get(), shifted_matrix.indices.get(), shifted_matrix.entries.get()},
-            {mass_matrix.rows.get(), mass_matrix.indices.get(), mass_matrix.entries.get()}, residuals.get());
-    } else {
-        modal_residuals<<<columns, residual_threads, 0, cuda.stream>>>(
-            q, n, diagonal.get(), operator_scale, pencil->potential_row_scale, inverse.get(), mode_vectors.get(),
-            {shifted_matrix.rows.get(), shifted_matrix.indices.get(), shifted_matrix.entries.get()},
-            {mass_matrix.rows.get(), mass_matrix.indices.get(), mass_matrix.entries.get()}, residuals.get());
-    }
-    if (cudaGetLastError() != cudaSuccess || await_modal_batch(cuda.stream, problem) != cudaSuccess) {
-        return fail(cancelled() ? "cudss_ritz_cancelled" : "cudss_ritz_residual_execution_failed");
+    if (!converged_early) {
+        const char *stage_failure = nullptr;
+        if (!enqueue_projection_and_residuals(stage_failure)) {
+            return fail(stage_failure);
+        }
+        if (await_modal_batch(cuda.stream, problem) != cudaSuccess) {
+            return fail(cancelled() ? "cudss_ritz_cancelled" : "cudss_ritz_residual_execution_failed");
+        }
     }
     trace.finish();
     measured.first_export_ns = cuda_trace::host_activity_timestamp_ns();
@@ -786,6 +1163,8 @@ static std::optional<AugmentedRitzBlock> solve_augmented_ritz_impl(
     AugmentedRitzBlock result;
     result.negative_shift_inertia = factor->negative_inertia();
     result.native_trace = trace.report();
+    result.completed_sweeps = completed_sweeps;
+    result.converged_early = converged_early;
     result.candidates.resize(kb);
     result.vectors.resize(n * kb);
     if (!residuals.read(result.candidates.data(), kb) || !mode_vectors.read(result.vectors.data(), n * kb)) {
@@ -794,16 +1173,19 @@ static std::optional<AugmentedRitzBlock> solve_augmented_ritz_impl(
     measured.last_export_ns = cuda_trace::host_activity_timestamp_ns();
     // QR status, projection status, modal residuals and the complete vector block.
     measured.vector_export_count = 4;
-    measured.vector_export_bytes = 2u * (static_cast<std::uint64_t>(sweeps) + 1u) * sizeof(int) +
+    measured.vector_export_bytes = 2u * (static_cast<std::uint64_t>(completed_sweeps) + 1u) * sizeof(int) +
         sizeof(status) + kb * sizeof(AugmentedRitzCandidate) + n * kb * sizeof(double2);
     bool closed = true;
     const auto close = [&](auto &...objects) {
         ((closed = objects.close() && closed), ...);
     };
     close(*qr, build_rhs, apply_shifted, add_shift_back, apply_gyro,
-          shifted_matrix, mass_matrix, diagonal, inverse, projected_status, residuals,
+          shifted_matrix, diagonal, inverse, projected_status, residuals,
           basis, lift, stiffness_q, gyro_q, constants, projected_g, projected_h,
-          work_g, work_h, coefficients, mode_vectors, *factor, cuda);
+          work_g, work_h, coefficients, mode_vectors);
+    if (owned_session) {
+        closed = owned_session->close() && closed;
+    }
     if (!closed) {
         return fail("cudss_ritz_resource_release_failed");
     }
@@ -823,8 +1205,17 @@ std::optional<AugmentedRitzBlock> solve_open_airbox_augmented_ritz(
     const PoissonAirboxEigenBlockProblem &problem, double operator_scale,
     double mass_scale, double shift, double mu0, int columns, const char **failure)
 {
+    const AugmentedRitzEarlyStop early_stop{
+        /*enabled=*/problem.max_outer_iterations > 4,
+        /*expected_in_window_count=*/0,
+        /*lower_hz_guarded=*/0.0,
+        /*upper_hz_guarded=*/0.0,
+        /*angular_frequency_scale=*/0.0,
+        /*residual_tolerance=*/problem.residual_tolerance,
+    };
     return solve_augmented_ritz_impl(
-        problem, nullptr, operator_scale, mass_scale, shift, mu0, columns, failure);
+        nullptr, problem, nullptr, /*allow_periodic_robin=*/false,
+        operator_scale, mass_scale, shift, mu0, columns, early_stop, failure);
 }
 
 std::optional<AugmentedRitzBlock> solve_floquet_airbox_augmented_ritz(
@@ -837,8 +1228,51 @@ std::optional<AugmentedRitzBlock> solve_floquet_airbox_augmented_ritz(
     int columns,
     const char **failure)
 {
+    const AugmentedRitzEarlyStop early_stop{
+        /*enabled=*/controls.max_outer_iterations > 4,
+        /*expected_in_window_count=*/0,
+        /*lower_hz_guarded=*/0.0,
+        /*upper_hz_guarded=*/0.0,
+        /*angular_frequency_scale=*/0.0,
+        /*residual_tolerance=*/controls.residual_tolerance,
+    };
     return solve_augmented_ritz_impl(
-        controls, &blocks, operator_scale, mass_scale, shift, mu0, columns, failure);
+        nullptr, controls, &blocks, /*allow_periodic_robin=*/false,
+        operator_scale, mass_scale, shift, mu0, columns, early_stop, failure);
+}
+
+std::optional<AugmentedRitzBlock> solve_k0_airbox_augmented_ritz_with_session(
+    AugmentedModalGpuSession &session,
+    const PoissonAirboxEigenBlockProblem &problem,
+    double operator_scale,
+    double mass_scale,
+    double shift,
+    double mu0,
+    int columns,
+    const AugmentedRitzEarlyStop &early_stop,
+    const char **failure,
+    bool allow_periodic_robin)
+{
+    return solve_augmented_ritz_impl(
+        &session, problem, nullptr, allow_periodic_robin,
+        operator_scale, mass_scale, shift, mu0, columns, early_stop, failure);
+}
+
+std::optional<AugmentedRitzBlock> solve_floquet_airbox_augmented_ritz_with_session(
+    AugmentedModalGpuSession &session,
+    const PoissonAirboxEigenBlockProblem &controls,
+    const FloquetAirboxAugmentedPencilView &blocks,
+    double operator_scale,
+    double mass_scale,
+    double shift,
+    double mu0,
+    int columns,
+    const AugmentedRitzEarlyStop &early_stop,
+    const char **failure)
+{
+    return solve_augmented_ritz_impl(
+        &session, controls, &blocks, /*allow_periodic_robin=*/false,
+        operator_scale, mass_scale, shift, mu0, columns, early_stop, failure);
 }
 
 } // namespace fullmag::fem::frequency_domain::gpu

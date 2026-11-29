@@ -241,7 +241,12 @@ fn annotate_runtime_quantity_state(
             entry.interactive_preview = spec.interactive_preview;
             entry.supports_preview_2d = spec.supports_preview_2d;
             entry.supports_preview_3d = spec.supports_preview_3d;
-            entry.publication_state = "interactive".to_owned();
+            entry.publication_state = match resolved.publication {
+                fullmag_runner::QuantityPublicationCapability::Interactive => "interactive",
+                fullmag_runner::QuantityPublicationCapability::ExportOnly => "export_only",
+                fullmag_runner::QuantityPublicationCapability::Hidden => "hidden",
+            }
+            .to_owned();
         }
         entry.resolved_capability = Some(resolved.into());
     }

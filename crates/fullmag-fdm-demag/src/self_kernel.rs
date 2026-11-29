@@ -46,7 +46,38 @@ pub fn compute_exact_self_kernel_f32(
     TensorDemagKernelF32::from(&compute_exact_self_kernel(nx, ny, nz, dx, dy, dz))
 }
 
-/// Compute a 2D thin-film self kernel (nz=1 slice).
+/// Compute the exact self-interaction demag kernel on a 2/3/5-smooth FFT grid
+/// with `pz = 1` when `nz == 1`.
+pub fn compute_exact_self_kernel_smooth(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> TensorDemagKernel {
+    let nk: NewellKernels = newell::compute_newell_kernels_smooth(nx, ny, nz, dx, dy, dz);
+    let px = nk.px;
+    let py = nk.py;
+    let pz = nk.pz;
+
+    fft_newell_to_kernel(nk, px, py, pz)
+}
+
+/// `f32` variant of [`compute_exact_self_kernel_smooth`].
+pub fn compute_exact_self_kernel_smooth_f32(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> TensorDemagKernelF32 {
+    TensorDemagKernelF32::from(&compute_exact_self_kernel_smooth(nx, ny, nz, dx, dy, dz))
+}
+
+/// Compute a 2D thin-film self kernel (`nz = 1` slice) using `pz = 1` and
+/// 2/3/5-smooth lateral FFT dimensions `(px, py)`.
 pub fn compute_exact_self_kernel_2d(
     nx: usize,
     ny: usize,
@@ -54,14 +85,7 @@ pub fn compute_exact_self_kernel_2d(
     dy: f64,
     dz: f64,
 ) -> TensorDemagKernel {
-    let nk: NewellKernels = newell::compute_newell_kernels(nx, ny, 1, dx, dy, dz);
-    let px = nk.px;
-    let py = nk.py;
-    // For 2D we keep pz=2 from the Newell computation but only use the z=0 plane
-    // Actually, the Newell function computes pz = 2*nz = 2 for nz=1
-    let pz = nk.pz;
-
-    fft_newell_to_kernel(nk, px, py, pz)
+    compute_exact_self_kernel_smooth(nx, ny, 1, dx, dy, dz)
 }
 
 /// `f32` variant of [`compute_exact_self_kernel_2d`].
@@ -194,7 +218,146 @@ mod tests {
     #[test]
     fn self_kernel_2d_has_correct_shape() {
         let kernel = compute_exact_self_kernel_2d(8, 8, 2e-9, 2e-9, 1e-9);
-        assert_eq!(kernel.fft_shape[0], 16);
-        assert_eq!(kernel.fft_shape[1], 16);
+        assert_eq!(kernel.fft_shape, [16, 16, 1]);
+        assert_eq!(kernel.k_xx.len(), 16 * 16);
+    }
+
+    #[test]
+    fn smooth_2d_and_3d_kernels_match_legacy_convolution() {
+        use crate::multiply::accumulate_tensor_convolution;
+        use crate::shifted_kernel::{compute_shifted_kernel, compute_shifted_kernel_smooth};
+
+        let convolve = |kernel: &TensorDemagKernel, grid: [usize; 3], m: &[[f64; 3]]| -> Vec<[f64; 3]> {
+            let [nx, ny, nz] = grid;
+            let [px, py, pz] = kernel.fft_shape;
+            let mut planner = FftPlanner::<f64>::new();
+            let fx = planner.plan_fft_forward(px);
+            let fy = planner.plan_fft_forward(py);
+            let fz = planner.plan_fft_forward(pz);
+            let ix = planner.plan_fft_inverse(px);
+            let iy = planner.plan_fft_inverse(py);
+            let iz = planner.plan_fft_inverse(pz);
+            let mut line_y = vec![Complex::new(0.0, 0.0); py];
+            let mut line_z = vec![Complex::new(0.0, 0.0); pz];
+            let pad = px * py * pz;
+            let mut m_hat = [
+                vec![Complex::new(0.0, 0.0); pad],
+                vec![Complex::new(0.0, 0.0); pad],
+                vec![Complex::new(0.0, 0.0); pad],
+            ];
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        let s = (z * ny + y) * nx + x;
+                        let d = (z * py + y) * px + x;
+                        for c in 0..3 {
+                            m_hat[c][d] = Complex::new(m[s][c], 0.0);
+                        }
+                    }
+                }
+            }
+            for comp in &mut m_hat {
+                fft3_core(comp, px, py, pz, &*fx, &*fy, &*fz, &mut line_y, &mut line_z);
+            }
+            let src = crate::types::VectorFieldFft {
+                x: m_hat[0].clone(),
+                y: m_hat[1].clone(),
+                z: m_hat[2].clone(),
+            };
+            let mut dst = crate::types::VectorFieldFft::zeros(pad);
+            accumulate_tensor_convolution(&mut dst, &src, kernel);
+            let mut out_fft = [dst.x, dst.y, dst.z];
+            for comp in &mut out_fft {
+                fft3_core(comp, px, py, pz, &*ix, &*iy, &*iz, &mut line_y, &mut line_z);
+            }
+            let inv_n = 1.0 / (pad as f64);
+            let mut h = vec![[0.0; 3]; nx * ny * nz];
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        let d = (z * ny + y) * nx + x;
+                        let s = (z * py + y) * px + x;
+                        h[d] = [
+                            out_fft[0][s].re * inv_n,
+                            out_fft[1][s].re * inv_n,
+                            out_fft[2][s].re * inv_n,
+                        ];
+                    }
+                }
+            }
+            h
+        };
+
+        // Prime-sized 2D thin film (7x11x1 -> smooth 16x24x1 vs legacy 14x22x2).
+        let grid_2d = [7usize, 11, 1];
+        let cell = [2e-9, 2.5e-9, 1e-9];
+        let m_2d: Vec<[f64; 3]> = (0..grid_2d[0] * grid_2d[1] * grid_2d[2])
+            .map(|i| {
+                let a = i as f64 * 0.37;
+                [a.cos(), (a * 1.3).sin(), 0.25 * (a * 0.7).cos()]
+            })
+            .collect();
+        let legacy_self_2d = compute_exact_self_kernel(7, 11, 1, cell[0], cell[1], cell[2]);
+        let smooth_self_2d = compute_exact_self_kernel_smooth(7, 11, 1, cell[0], cell[1], cell[2]);
+        assert_eq!(smooth_self_2d.fft_shape, [16, 24, 1]);
+        let h_leg = convolve(&legacy_self_2d, grid_2d, &m_2d);
+        let h_sm = convolve(&smooth_self_2d, grid_2d, &m_2d);
+        let max_err_2d = h_leg
+            .iter()
+            .zip(h_sm.iter())
+            .flat_map(|(a, b)| (0..3).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0_f64, f64::max);
+        assert!(max_err_2d < 1e-13, "2D smooth self kernel mismatch: {max_err_2d:e}");
+
+        // Shifted 2D cross-layer (z_shift = 4e-9) with pz = 1.
+        let legacy_shift_2d = compute_shifted_kernel(grid_2d, cell, 4e-9);
+        let smooth_shift_2d = compute_shifted_kernel_smooth(grid_2d, cell, 4e-9);
+        assert_eq!(smooth_shift_2d.fft_shape, [16, 24, 1]);
+        let hs_leg = convolve(&legacy_shift_2d, grid_2d, &m_2d);
+        let hs_sm = convolve(&smooth_shift_2d, grid_2d, &m_2d);
+        let max_err_shift_2d = hs_leg
+            .iter()
+            .zip(hs_sm.iter())
+            .flat_map(|(a, b)| (0..3).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_err_shift_2d < 1e-13,
+            "2D smooth shifted kernel mismatch: {max_err_shift_2d:e}"
+        );
+
+        // Prime-sized 3D (7x5x7 -> smooth 16x10x16 vs legacy 14x10x14).
+        let grid_3d = [7usize, 5, 7];
+        let m_3d: Vec<[f64; 3]> = (0..grid_3d[0] * grid_3d[1] * grid_3d[2])
+            .map(|i| {
+                let a = i as f64 * 0.29;
+                [a.sin(), (a * 0.9).cos(), (a * 1.7).sin()]
+            })
+            .collect();
+        let legacy_self_3d = compute_exact_self_kernel(7, 5, 7, cell[0], cell[1], cell[2]);
+        let smooth_self_3d = compute_exact_self_kernel_smooth(7, 5, 7, cell[0], cell[1], cell[2]);
+        assert_eq!(smooth_self_3d.fft_shape, [16, 10, 16]);
+        let h3_leg = convolve(&legacy_self_3d, grid_3d, &m_3d);
+        let h3_sm = convolve(&smooth_self_3d, grid_3d, &m_3d);
+        let max_err_3d = h3_leg
+            .iter()
+            .zip(h3_sm.iter())
+            .flat_map(|(a, b)| (0..3).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0_f64, f64::max);
+        assert!(max_err_3d < 1e-13, "3D smooth self kernel mismatch: {max_err_3d:e}");
+
+        let legacy_shift_3d = compute_shifted_kernel(grid_3d, cell, 12e-9);
+        let smooth_shift_3d = compute_shifted_kernel_smooth(grid_3d, cell, 12e-9);
+        assert_eq!(smooth_shift_3d.fft_shape, [16, 10, 16]);
+        let hs3_leg = convolve(&legacy_shift_3d, grid_3d, &m_3d);
+        let hs3_sm = convolve(&smooth_shift_3d, grid_3d, &m_3d);
+        let max_err_shift_3d = hs3_leg
+            .iter()
+            .zip(hs3_sm.iter())
+            .flat_map(|(a, b)| (0..3).map(move |c| (a[c] - b[c]).abs()))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_err_shift_3d < 1e-13,
+            "3D smooth shifted kernel mismatch: {max_err_shift_3d:e}"
+        );
     }
 }

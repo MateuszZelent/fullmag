@@ -41,6 +41,7 @@ constexpr uint64_t kSupportedFeatures =
 
 using ChargeBuffers = fullmag::fdm::gpu::transport::charge::Buffers;
 using ChargeHierarchyCache = fullmag::fdm::gpu::transport::charge::HierarchyCache;
+using ChargePersistentStaging = fullmag::fdm::gpu::transport::charge::PersistentStaging;
 using CudaFailurePolicy = fullmag::fdm::gpu::transport::charge::CudaFailurePolicy;
 namespace spin = fullmag::fdm::gpu::transport::spin;
 using SpinBuffers = spin::Buffers;
@@ -94,6 +95,8 @@ struct Slot {
     std::array<uint8_t, 32> build_identity{};
     uint32_t compute_major = 0;
     uint32_t compute_minor = 0;
+    int multi_processor_count = 0;
+    bool cooperative_launch = false;
     uint32_t cuda_runtime = 0;
     uint32_t cuda_driver = 0;
     cudaStream_t stream = nullptr;
@@ -105,6 +108,7 @@ struct Slot {
     uint64_t enabled_features = 0;
     uint64_t requested_features = 0;
     std::array<uint8_t, 32> descriptor_digest{};
+    std::array<uint8_t, 32> static_operator_fingerprint{};
     uint32_t live_snapshots = 0;
     uint64_t type_tag = 0;
     uint64_t parent_slot = UINT64_MAX;
@@ -133,7 +137,19 @@ struct Slot {
     uint64_t provisional_generation = 0;
     uint64_t accepted_sequence = 0;
     ChargeBuffers provisional{};
+    ChargeBuffers charge_spare{};
     ChargeBuffers accepted{};
+    ChargePersistentStaging charge_staging{};
+    bool charge_solve_active = false;
+    uint64_t charge_solve_token = 0;
+    uint64_t last_charge_alloc_count = 0;
+    uint64_t last_charge_sync_count = 0;
+    uint64_t last_charge_meminfo_count = 0;
+    uint64_t last_charge_prop_query_count = 0;
+    uint64_t charge_source_update_count = 0;
+    uint64_t last_cudss_rows = 0;
+    uint64_t last_cudss_nnz = 0;
+    bool last_charge_thin_film_amg = false;
     SpinBuffers spin_accepted{};
     SpinBuffers spin_trial{};
     SpinBuffers spin_endpoint_spare{};
@@ -228,6 +244,7 @@ struct Slot {
 
 std::array<Slot, 4> slots{};
 std::mutex registry_mutex;
+std::array<std::mutex, 4> slot_charge_mutexes{};
 uint64_t next_llg_binding_owner_id = 1;
 std::atomic<uint32_t> test_spin_solve_barrier_arrivals{0};
 std::atomic<uint32_t> test_spin_solve_barrier_expected{0};
@@ -344,6 +361,34 @@ void publish_boundary_failure(
     }
 }
 
+void publish_tagged_boundary_failure(
+    Slot &slot, const uint32_t *boundary_ids, const AuditBoundary *boundaries,
+    size_t boundary_count, uint32_t failed_boundary,
+    uint64_t attempt_id, uint64_t stage_id,
+    uint64_t iteration, const uint8_t scientific_digest[32]) {
+    size_t failed_index = boundary_count;
+    for (size_t index = 0; index < boundary_count; ++index) {
+        if (boundary_ids[index] == failed_boundary) {
+            failed_index = index;
+            break;
+        }
+    }
+    if (failed_index == boundary_count) return;
+    for (size_t index = 0; index <= failed_index; ++index) {
+        const auto &boundary = boundaries[index];
+        const bool failed = index == failed_index;
+        append_charge_telemetry(
+            slot, boundary.direction, boundary.reason,
+            failed ? FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_FAILED
+                   : FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_SUCCESS,
+            boundary.flags |
+                (failed ? FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_FAILED : 0),
+            failed ? 0 : boundary.bytes, failed ? 0 : boundary.count,
+            attempt_id, stage_id, iteration,
+            scientific_digest);
+    }
+}
+
 uint32_t append_rejected_import_telemetry(
     const fullmag_fdm_gpu_transport_checkpoint_import_request_v1 &request) {
     std::lock_guard<std::mutex> lock(registry_mutex);
@@ -371,8 +416,86 @@ void release_charge_buffers(ChargeBuffers &buffers) {
     fullmag::fdm::gpu::transport::charge::release(buffers);
 }
 
+void release_charge_staging(ChargePersistentStaging &staging) {
+    fullmag::fdm::gpu::transport::charge::release(staging);
+}
+
 void release_charge_hierarchy(ChargeHierarchyCache &cache) {
     fullmag::fdm::gpu::transport::charge::release(cache);
+}
+
+std::array<uint8_t, 32> compute_charge_operator_fingerprint(
+    const fullmag_fdm_gpu_transport_static_descriptor_v1 &descriptor,
+    const std::array<fullmag_fdm_gpu_transport_buffer_view_v1, 6> &views,
+    bool legacy_faces,
+    const std::vector<uint8_t> &canonical_interface_payload,
+    const std::vector<uint8_t> &canonical_charge_face_payload,
+    const std::vector<fullmag_fdm_gpu_transport_spin_boundary_face_v1> &canonical_spin_faces) {
+    std::vector<uint8_t> bytes;
+    auto append_raw = [&](const void *ptr, size_t len) {
+        if (len == 0) return;
+        const auto *src = static_cast<const uint8_t *>(ptr);
+        bytes.insert(bytes.end(), src, src + len);
+    };
+    auto append_pod = [&](const auto &value) {
+        append_raw(&value, sizeof(value));
+    };
+    append_pod(descriptor.required_features);
+    append_raw(descriptor.grid, sizeof(descriptor.grid));
+    append_raw(descriptor.cell_size, sizeof(descriptor.cell_size));
+    for (const auto &v : views) {
+        append_pod(v.element_type);
+        append_pod(v.component_order);
+        append_pod(v.element_count);
+        append_pod(v.byte_stride);
+        append_pod(v.byte_length);
+    }
+    // View 0 (masks/cells), View 1 (materials), View 2 (canonical interfaces),
+    // View 4 (canonical spin faces), View 5 (formula IDs) must match byte-for-byte.
+    append_raw(reinterpret_cast<const void *>(static_cast<uintptr_t>(views[0].address)),
+               static_cast<size_t>(views[0].byte_length));
+    append_raw(reinterpret_cast<const void *>(static_cast<uintptr_t>(views[1].address)),
+               static_cast<size_t>(views[1].byte_length));
+    append_raw(canonical_interface_payload.data(), canonical_interface_payload.size());
+    if (!canonical_spin_faces.empty()) {
+        append_raw(canonical_spin_faces.data(),
+                   canonical_spin_faces.size() * sizeof(canonical_spin_faces[0]));
+    } else {
+        append_raw(reinterpret_cast<const void *>(static_cast<uintptr_t>(views[4].address)),
+                   static_cast<size_t>(views[4].byte_length));
+    }
+    append_raw(reinterpret_cast<const void *>(static_cast<uintptr_t>(views[5].address)),
+               static_cast<size_t>(views[5].byte_length));
+    // View 3 (canonical charge boundary faces): hash topology and boundary kind
+    // ONLY (excluding boundary value and source_id so dynamic RHS updates preserve
+    // the cached FV operator, AMG hierarchy, connected components, and cuDSS factor).
+    const uint8_t face_fmt = legacy_faces ? 0u : 1u;
+    append_pod(face_fmt);
+    for (uint64_t i = 0; i < views[3].element_count; ++i) {
+        const uint8_t *src = canonical_charge_face_payload.data() + i * views[3].byte_stride;
+        if (legacy_faces) {
+            const auto *face = reinterpret_cast<const LegacyChargeFaceV1 *>(src);
+            append_pod(face->kind);
+            append_pod(face->axis);
+            append_pod(face->side);
+            append_pod(face->adjacent_cell);
+            append_pod(face->area);
+        } else {
+            const auto *face =
+                reinterpret_cast<const fullmag_fdm_gpu_transport_charge_face_v1 *>(src);
+            append_pod(face->kind);
+            append_pod(face->axis);
+            append_pod(face->side);
+            append_pod(face->outward_sign);
+            append_pod(face->adjacent_cell);
+            append_pod(face->canonical_face_index);
+            append_pod(face->area);
+        }
+    }
+    std::array<uint8_t, 32> digest{};
+    fullmag_fdm_gpu_transport_checkpoint_sha256_internal_v1(
+        bytes.data(), bytes.size(), digest.data());
+    return digest;
 }
 
 void release_spin_buffers(SpinBuffers &buffers) {
@@ -492,7 +615,7 @@ uint32_t accepted_charge_content_digest(
         parent.static_views_host[3].byte_stride,
         parent.static_payload_device[2], parent.static_views_host[2].byte_stride,
         identity, parent.stream, digest->data(), failure_policy,
-        copy_boundary, sync_boundary);
+        copy_boundary, sync_boundary, &parent.charge_staging);
 }
 
 void populate_checkpoint_interface_identity(
@@ -892,9 +1015,12 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_context_create_v1(
         std::memcpy(slot.device_uuid.data(), prop.uuid.bytes, slot.device_uuid.size());
         slot.compute_major = static_cast<uint32_t>(prop.major);
         slot.compute_minor = static_cast<uint32_t>(prop.minor);
+        slot.multi_processor_count = prop.multiProcessorCount;
+        slot.cooperative_launch = prop.cooperativeLaunch != 0;
         slot.stream = stream;
         slot.type_tag = kContextTag;
         slot.static_uploaded = false;
+        slot.static_operator_fingerprint.fill(0);
         slot.enabled_features = 0;
         slot.requested_features =
             request->required_features | request->requested_device_features;
@@ -917,7 +1043,19 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_context_create_v1(
         slot.provisional_generation = 0;
         slot.accepted_sequence = 0;
         slot.provisional = {};
+        slot.charge_spare = {};
         slot.accepted = {};
+        slot.charge_staging = {};
+        slot.charge_solve_active = false;
+        slot.charge_solve_token = 0;
+        slot.last_charge_alloc_count = 0;
+        slot.last_charge_sync_count = 0;
+        slot.last_charge_meminfo_count = 0;
+        slot.last_charge_prop_query_count = 0;
+        slot.charge_source_update_count = 0;
+        slot.last_cudss_rows = 0;
+        slot.last_cudss_nnz = 0;
+        slot.last_charge_thin_film_amg = false;
         slot.hierarchy_cache = {};
         slot.telemetry.fill({});
         slot.telemetry_count = 0;
@@ -1021,15 +1159,18 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_context_destroy_v1(
     if (!slot.active) {
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     }
-    if (slot.llg_binding_owner_id != 0 || slot.spin_solve_active) {
+    if (slot.llg_binding_owner_id != 0 || slot.spin_solve_active || slot.charge_solve_active) {
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     }
     if (slot.live_snapshots != 0) {
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_LIVE_SNAPSHOT;
     }
     (void)cudaSetDevice(slot.device);
+    if (slot.stream != nullptr) (void)cudaStreamSynchronize(slot.stream);
     release_charge_buffers(slot.provisional);
+    release_charge_buffers(slot.charge_spare);
     release_charge_buffers(slot.accepted);
+    release_charge_staging(slot.charge_staging);
     release_spin_buffers(slot.spin_accepted);
     release_spin_buffers(slot.spin_trial);
     release_spin_buffers(slot.spin_endpoint_spare);
@@ -1122,7 +1263,7 @@ uint32_t static_descriptor_upload_impl(
     }
     Slot &slot = slots[context.slot];
     if (!same(context, context.slot, slot.generation) || slot.type_tag != kContextTag ||
-        !slot.active) {
+        !slot.active || slot.charge_solve_active || slot.spin_solve_active) {
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     }
     if ((descriptor->required_features & ~slot.requested_features) != 0)
@@ -1137,9 +1278,25 @@ uint32_t static_descriptor_upload_impl(
             charge_enabled &&
         std::memcmp(slot.descriptor_digest.data(), descriptor->descriptor_digest,
                     slot.descriptor_digest.size()) == 0;
+    const bool source_revision_update =
+        slot.static_uploaded && !same_identity && charge_enabled &&
+        ((slot.enabled_features & FULLMAG_FDM_GPU_TRANSPORT_FEATURE_M1_CHARGE) != 0) &&
+        slot.descriptor_revision == descriptor->descriptor_revision &&
+        slot.source_revision != descriptor->source_revision &&
+        slot.grid[0] == descriptor->grid[0] &&
+        slot.grid[1] == descriptor->grid[1] &&
+        slot.grid[2] == descriptor->grid[2] &&
+        double_bits_u64(slot.cell_size[0]) == double_bits_u64(descriptor->cell_size[0]) &&
+        double_bits_u64(slot.cell_size[1]) == double_bits_u64(descriptor->cell_size[1]) &&
+        double_bits_u64(slot.cell_size[2]) == double_bits_u64(descriptor->cell_size[2]);
     if (slot.static_uploaded) {
-        return same_identity ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK
-                             : FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+        if (same_identity) return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
+        if (!source_revision_update)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+        if (slot.llg_binding_owner_id != 0)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+        if (slot.live_snapshots != 0)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_LIVE_SNAPSHOT;
     }
     const std::array<uint64_t, 6> view_addresses = {
         descriptor->masks_view_ptr, descriptor->materials_view_ptr,
@@ -1685,6 +1842,148 @@ uint32_t static_descriptor_upload_impl(
         if (a1 < a0 || b1 < b0 || (views[i].byte_length && views[j].byte_length && a0 < b1 && b0 < a1))
             return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
     }
+    const std::array<uint8_t, 32> operator_fingerprint = compute_charge_operator_fingerprint(
+        *descriptor, views, legacy_faces, canonical_interface_payload,
+        canonical_charge_face_payload, canonical_spin_faces);
+    if (source_revision_update) {
+        // Reject any mutation to geometry, masks, materials, conductivity, interfaces,
+        // spin boundaries, formula IDs, or charge boundary face kinds.
+        if (operator_fingerprint != slot.static_operator_fingerprint ||
+            slot.static_descriptor_device == nullptr ||
+            slot.static_views_device == nullptr ||
+            slot.static_payload_device[3] == nullptr ||
+            slot.static_payload_bytes[3] != views[3].byte_length) {
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+        }
+        if (cudaSetDevice(slot.device) != cudaSuccess)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        auto device_descriptor_record = *descriptor;
+        uint64_t *descriptor_view_fields[] = {
+            &device_descriptor_record.masks_view_ptr, &device_descriptor_record.materials_view_ptr,
+            &device_descriptor_record.interfaces_view_ptr, &device_descriptor_record.charge_faces_view_ptr,
+            &device_descriptor_record.spin_faces_view_ptr, &device_descriptor_record.formula_ids_view_ptr};
+        for (size_t i = 0; i < views.size(); ++i)
+            *descriptor_view_fields[i] =
+                reinterpret_cast<uint64_t>(slot.static_views_device) + i * sizeof(views[i]);
+        const uint64_t update_h2d_bytes = sizeof(device_descriptor_record) + views[3].byte_length;
+        // Transactional staging: upload and GPU-validate new charge faces into a
+        // scratch device buffer BEFORE touching live slot.static_payload_device[3]
+        // or slot.static_descriptor_device so any H2D or validation failure leaves
+        // live GPU state 100% untouched.
+        void *staged_faces = nullptr;
+        if (views[3].byte_length != 0 &&
+            cudaMalloc(&staged_faces, views[3].byte_length) != cudaSuccess) {
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
+        }
+        if ((views[3].byte_length != 0 &&
+             cudaMemcpyAsync(staged_faces, canonical_charge_face_payload.data(),
+                             views[3].byte_length, cudaMemcpyHostToDevice,
+                             slot.stream) != cudaSuccess) ||
+            cudaStreamSynchronize(slot.stream) != cudaSuccess) {
+            if (staged_faces != nullptr) (void)cudaFree(staged_faces);
+            append_charge_telemetry(
+                slot, FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_H2D,
+                FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STATIC_UPLOAD_H2D,
+                FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_FAILED,
+                FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER |
+                    FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_FAILED,
+                views[3].byte_length, 1, 0, 0, 0, descriptor->descriptor_digest);
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        }
+        auto staged_payloads = slot.static_payload_device;
+        staged_payloads[3] = staged_faces;
+        auto device_view_records = views;
+        for (size_t i = 0; i < device_view_records.size(); ++i) {
+            device_view_records[i].address =
+                reinterpret_cast<uint64_t>(staged_payloads[i]);
+            device_view_records[i].pointer_space =
+                FULLMAG_FDM_GPU_TRANSPORT_POINTER_SPACE_DEVICE_READ_ONLY;
+        }
+        CudaFailurePolicy failure_policy{slot.test_failure_boundary, 0};
+        fullmag::fdm::gpu::transport::charge::SolveInput validation_input{};
+        validation_input.grid = slot.grid;
+        validation_input.cell_size = slot.cell_size;
+        validation_input.payloads = staged_payloads;
+        validation_input.views = device_view_records;
+        validation_input.stream = slot.stream;
+        validation_input.staging = &slot.charge_staging;
+        validation_input.failure_policy = &failure_policy;
+        status = fullmag::fdm::gpu::transport::charge::validate_static_payload_device(
+            validation_input, 3, 4);
+        if (status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
+            if (failure_policy.failed_boundary != 0) slot.test_failure_boundary = 0;
+            if (staged_faces != nullptr) (void)cudaFree(staged_faces);
+            return status;
+        }
+        // Validation passed: commit staged faces + descriptor into live device buffers.
+        if (cudaMemcpyAsync(slot.static_descriptor_device, &device_descriptor_record,
+                            sizeof(device_descriptor_record), cudaMemcpyHostToDevice,
+                            slot.stream) != cudaSuccess ||
+            (views[3].byte_length != 0 &&
+             cudaMemcpyAsync(slot.static_payload_device[3], staged_faces,
+                             views[3].byte_length, cudaMemcpyDeviceToDevice,
+                             slot.stream) != cudaSuccess) ||
+            cudaStreamSynchronize(slot.stream) != cudaSuccess) {
+            (void)cudaStreamSynchronize(slot.stream);
+            if (staged_faces != nullptr) (void)cudaFree(staged_faces);
+            append_charge_telemetry(
+                slot, FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_H2D,
+                FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STATIC_UPLOAD_H2D,
+                FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_FAILED,
+                FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER |
+                    FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_FAILED,
+                update_h2d_bytes, 2, 0, 0, 0, descriptor->descriptor_digest);
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        }
+        if (staged_faces != nullptr) (void)cudaFree(staged_faces);
+        slot.source_revision = descriptor->source_revision;
+        std::memcpy(slot.descriptor_digest.data(), descriptor->descriptor_digest,
+                    slot.descriptor_digest.size());
+        slot.charge_adjacent_cells = std::move(charge_adjacent_cells);
+        slot.charge_axes = std::move(charge_axes);
+        slot.charge_sides = std::move(charge_sides);
+        slot.charge_areas = std::move(charge_areas);
+        slot.charge_values = std::move(charge_values);
+        slot.charge_source_ids = std::move(charge_source_ids);
+        if (slot.provisional.potential != nullptr) {
+            if (slot.charge_spare.potential == nullptr) {
+                slot.charge_spare = slot.provisional;
+            } else {
+                release_charge_buffers(slot.provisional);
+            }
+            slot.provisional = {};
+        }
+        if (slot.hierarchy_cache.valid) {
+            slot.hierarchy_cache.rhs_dirty = true;
+            slot.hierarchy_cache.cached_gauge_valid = false;
+        }
+        ++slot.charge_source_update_count;
+        append_charge_telemetry(
+            slot, FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_H2D,
+            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STATIC_UPLOAD_H2D,
+            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_SUCCESS,
+            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER,
+            update_h2d_bytes, 2, 0, 0, 0, slot.descriptor_digest.data());
+        append_charge_telemetry(
+            slot, FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
+            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
+            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_SUCCESS,
+            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SYNCHRONIZATION,
+            0, 1, 0, 0, 0, slot.descriptor_digest.data());
+        append_charge_telemetry(
+            slot, FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
+            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
+            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_SUCCESS,
+            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER,
+            sizeof(uint32_t), 1, 0, 0, 0, slot.descriptor_digest.data());
+        append_charge_telemetry(
+            slot, FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
+            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
+            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_SUCCESS,
+            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SYNCHRONIZATION,
+            0, 1, 0, 0, 0, slot.descriptor_digest.data());
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
+    }
     void *device_descriptor = nullptr;
     void *device_views = nullptr;
     std::array<void *, 6> device_payloads{};
@@ -1872,6 +2171,7 @@ uint32_t static_descriptor_upload_impl(
     validation_input.payloads = device_payloads;
     validation_input.views = device_view_records;
     validation_input.stream = slot.stream;
+    validation_input.staging = &slot.charge_staging;
     validation_input.failure_policy = &failure_policy;
     if ((descriptor->required_features &
          FULLMAG_FDM_GPU_TRANSPORT_FEATURE_M1_CHARGE) != 0) {
@@ -1896,6 +2196,7 @@ uint32_t static_descriptor_upload_impl(
     slot.spin_preconditioner_revision = spin_preconditioner_revision;
     std::memcpy(slot.descriptor_digest.data(), descriptor->descriptor_digest,
                 slot.descriptor_digest.size());
+    slot.static_operator_fingerprint = operator_fingerprint;
     slot.static_uploaded = true;
     slot.enabled_features = slot.requested_features;
     slot.static_descriptor_device = device_descriptor;
@@ -1977,13 +2278,15 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_solve_charge_v1(
         !std::isfinite(request->relative_tolerance) || request->relative_tolerance <= 0.0 ||
         request->relative_tolerance >= 1.0 || request->max_iterations == 0)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
-    std::lock_guard<std::mutex> lock(registry_mutex);
+    std::unique_lock<std::mutex> lock(registry_mutex);
     const auto &context = request->context_handle;
     if (context.registry_cookie != kCookie || context.type_tag != kContextTag ||
         context.slot >= slots.size())
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
-    Slot &slot = slots[context.slot];
-    if (!same(context, context.slot, slot.generation) || !slot.active || !slot.static_uploaded)
+    const size_t slot_index = static_cast<size_t>(context.slot);
+    Slot &slot = slots[slot_index];
+    if (!same(context, context.slot, slot.generation) || !slot.active || !slot.static_uploaded ||
+        slot.charge_solve_active || slot.spin_solve_active)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     if ((slot.enabled_features & FULLMAG_FDM_GPU_TRANSPORT_FEATURE_M1_CHARGE) == 0)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_UNSUPPORTED_REQUIRED_FEATURE;
@@ -1992,18 +2295,45 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_solve_charge_v1(
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     if (slot.accepted_sequence == UINT64_MAX ||
         slot.provisional_generation >= UINT64_MAX - 1 ||
-        !reserve_telemetry_sequences(slot, 7))
+        !reserve_telemetry_sequences(slot, 6))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
     if (slot.grid[0] * slot.grid[1] * slot.grid[2] > UINT32_MAX)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
-    if (cudaSetDevice(slot.device) != cudaSuccess)
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+
+    const int slot_device = slot.device;
+    const cudaStream_t slot_stream = slot.stream;
+    const uint64_t expected_generation = slot.generation;
+    const uint64_t candidate_sequence = slot.accepted_sequence + 1;
+    std::array<uint8_t, 16> candidate_lineage{};
+    for (size_t byte = 0; byte < candidate_lineage.size(); ++byte)
+        candidate_lineage[byte] = static_cast<uint8_t>(
+            slot.descriptor_digest[byte] ^ ((candidate_sequence + byte) & 0xff));
+    fullmag::fdm::gpu::transport::charge::ContentDigestIdentity digest_identity{};
+    digest_identity.device_uuid = slot.device_uuid;
+    digest_identity.build_digest = slot.build_identity;
+    digest_identity.static_digest = slot.descriptor_digest;
+    digest_identity.lineage = candidate_lineage;
+    digest_identity.grid = slot.grid;
+    digest_identity.cell_size = slot.cell_size;
+    digest_identity.compute_major = slot.compute_major;
+    digest_identity.compute_minor = slot.compute_minor;
+    digest_identity.cuda_driver = slot.cuda_driver;
+    digest_identity.cuda_runtime = slot.cuda_runtime;
+    digest_identity.descriptor_revision = slot.descriptor_revision;
+    digest_identity.source_revision = slot.source_revision;
+    digest_identity.accepted_sequence = candidate_sequence;
+
+    ChargeBuffers reusable_candidate = slot.charge_spare;
+    slot.charge_spare = {};
     fullmag::fdm::gpu::transport::charge::SolveInput device_input{};
     device_input.grid = slot.grid;
     device_input.cell_size = slot.cell_size;
     device_input.payloads = slot.static_payload_device;
     device_input.views = slot.static_views_host;
     device_input.stream = slot.stream;
+    device_input.device_ordinal = slot.device;
+    device_input.multi_processor_count = slot.multi_processor_count;
+    device_input.cooperative_launch = slot.cooperative_launch;
     device_input.allocator_limit = slot.allocator_limit;
     device_input.static_owned_bytes = sizeof(fullmag_fdm_gpu_transport_static_descriptor_v1) +
         6 * sizeof(fullmag_fdm_gpu_transport_buffer_view_v1);
@@ -2016,11 +2346,74 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_solve_charge_v1(
     device_input.source_revision = slot.source_revision;
     device_input.gauge_policy = request->gauge_policy;
     device_input.hierarchy_cache = &slot.hierarchy_cache;
+    device_input.staging = &slot.charge_staging;
+    device_input.reusable_candidate =
+        reusable_candidate.potential != nullptr ? &reusable_candidate : nullptr;
+    device_input.digest_identity = &digest_identity;
+    device_input.digest_copy_boundary = 15;
+    device_input.digest_sync_boundary = 16;
     CudaFailurePolicy failure_policy{slot.test_failure_boundary, 0};
     device_input.failure_policy = &failure_policy;
+
+    slot.charge_solve_active = true;
+    const uint64_t solve_token = ++slot.charge_solve_token;
+    lock.unlock();
+
     fullmag::fdm::gpu::transport::charge::SolveOutput device_output{};
-    status = fullmag::fdm::gpu::transport::charge::solve_device(device_input, &device_output);
+    {
+        std::lock_guard<std::mutex> charge_lock(slot_charge_mutexes[slot_index]);
+        if (cudaSetDevice(slot_device) != cudaSuccess) {
+            status = FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        } else {
+            status = fullmag::fdm::gpu::transport::charge::solve_device(
+                device_input, &device_output);
+        }
+    }
+
+    auto release_candidate_synced = [&](ChargeBuffers &buffers) {
+        if (buffers.potential == nullptr && buffers.active == nullptr) return;
+        (void)cudaSetDevice(slot_device);
+        if (slot_stream != nullptr) (void)cudaStreamSynchronize(slot_stream);
+        release_charge_buffers(buffers);
+    };
+
+    lock.lock();
+    if (!slot.active || slot.generation != expected_generation ||
+        slot.charge_solve_token != solve_token) {
+        if (status == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
+            release_candidate_synced(device_output.buffers);
+            if (!device_output.reused_candidate)
+                release_candidate_synced(reusable_candidate);
+        } else {
+            release_candidate_synced(reusable_candidate);
+        }
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+    }
+    slot.charge_solve_active = false;
+    slot.last_charge_alloc_count = device_output.alloc_count;
+    slot.last_charge_sync_count = device_output.sync_count;
+    slot.last_charge_meminfo_count = device_output.meminfo_count;
+    slot.last_charge_prop_query_count = device_output.prop_query_count;
+    slot.last_cudss_rows = device_output.cudss_rows;
+    slot.last_cudss_nnz = device_output.cudss_nnz;
+    slot.last_charge_thin_film_amg = device_output.thin_film_amg_used;
+
+    const uint32_t provisional_transfer_flags =
+        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER |
+        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_PROVISIONAL;
+    const uint32_t provisional_sync_flags =
+        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SYNCHRONIZATION |
+        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_PROVISIONAL;
     if (status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
+        if (reusable_candidate.potential != nullptr) {
+            if (status == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY ||
+                status == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES ||
+                slot.charge_spare.potential != nullptr) {
+                release_candidate_synced(reusable_candidate);
+            } else {
+                slot.charge_spare = reusable_candidate;
+            }
+        }
         if (failure_policy.failed_boundary != 0) {
             slot.test_failure_boundary = 0;
             const uint64_t metrics_bytes =
@@ -2028,35 +2421,58 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_solve_charge_v1(
             const uint64_t failed_state_bytes =
                 slot.grid[0] * slot.grid[1] * slot.grid[2] *
                 (sizeof(uint8_t) + sizeof(double));
-            const std::array<AuditBoundary, 5> boundaries{{
-                {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
-                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
-                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER |
-                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_PROVISIONAL,
-                 sizeof(uint32_t), 1},
-                {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SYNCHRONIZATION |
-                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_PROVISIONAL, 0, 1},
-                {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2D,
-                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D,
-                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER |
-                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_PROVISIONAL,
-                 failed_state_bytes, 2},
-                {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
-                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
-                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER |
-                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_PROVISIONAL,
-                 metrics_bytes, 1},
-                {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SYNCHRONIZATION |
-                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_PROVISIONAL, 0, 1},
-            }};
-            publish_boundary_failure(slot, 10, failure_policy.failed_boundary,
-                boundaries.data(), boundaries.size(), request->attempt_id,
-                request->stage_id, device_output.iterations,
-                slot.descriptor_digest.data());
+            if (failure_policy.failed_boundary == 11) {
+                const std::array<uint32_t, 6> boundary_ids{{10, 11, 12, 13, 15, 16}};
+                const std::array<AuditBoundary, 6> boundaries{{
+                    {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
+                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
+                     provisional_transfer_flags, sizeof(uint32_t), 1},
+                    {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
+                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
+                     provisional_sync_flags, 0, 1},
+                    {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2D,
+                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D,
+                     provisional_transfer_flags, failed_state_bytes, 2},
+                    {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
+                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
+                     provisional_transfer_flags, metrics_bytes, 1},
+                    {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
+                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
+                     provisional_transfer_flags, 32, 1},
+                    {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
+                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
+                     provisional_sync_flags, 0, 1},
+                }};
+                publish_tagged_boundary_failure(
+                    slot, boundary_ids.data(), boundaries.data(), boundaries.size(),
+                    failure_policy.failed_boundary, request->attempt_id,
+                    request->stage_id, device_output.iterations,
+                    slot.descriptor_digest.data());
+            } else {
+                const std::array<uint32_t, 5> boundary_ids{{10, 12, 13, 15, 16}};
+                const std::array<AuditBoundary, 5> boundaries{{
+                    {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
+                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
+                     provisional_transfer_flags, sizeof(uint32_t), 1},
+                    {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2D,
+                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D,
+                     provisional_transfer_flags, failed_state_bytes, 2},
+                    {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
+                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
+                     provisional_transfer_flags, metrics_bytes, 1},
+                    {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
+                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
+                     provisional_transfer_flags, 32, 1},
+                    {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
+                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
+                     provisional_sync_flags, 0, 1},
+                }};
+                publish_tagged_boundary_failure(
+                    slot, boundary_ids.data(), boundaries.data(), boundaries.size(),
+                    failure_policy.failed_boundary, request->attempt_id,
+                    request->stage_id, device_output.iterations,
+                    slot.descriptor_digest.data());
+            }
         }
         if (status == FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR &&
             failure_policy.failed_boundary == 0) {
@@ -2076,63 +2492,37 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_solve_charge_v1(
         result->algebraic_residual = device_output.algebraic_residual;
         return status;
     }
+
+    if (!device_output.reused_candidate && reusable_candidate.potential != nullptr) {
+        release_candidate_synced(reusable_candidate);
+    }
     const uint64_t pending_state_copy_bytes =
         device_output.buffers.cells * (sizeof(uint8_t) + sizeof(double));
     const uint64_t pending_metrics_bytes =
         device_output.transfer_bytes >= sizeof(uint32_t)
             ? device_output.transfer_bytes - sizeof(uint32_t)
             : 0;
-    const uint32_t provisional_transfer_flags =
-        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER |
-        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_PROVISIONAL;
-    const uint32_t provisional_sync_flags =
-        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SYNCHRONIZATION |
-        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_PROVISIONAL;
-    const std::array<AuditBoundary, 7> solve_boundaries{{
-        {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
-         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
-         provisional_transfer_flags, sizeof(uint32_t), 1},
-        {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-         provisional_sync_flags, 0, 1},
-        {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2D,
-         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D,
-         provisional_transfer_flags, pending_state_copy_bytes, 2},
-        {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
-         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
-         provisional_transfer_flags, pending_metrics_bytes, 1},
-        {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-         provisional_sync_flags, 0, 1},
-        {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
-         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
-         provisional_transfer_flags, 32, 1},
-        {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-         provisional_sync_flags, 0, 1},
-    }};
-    const uint64_t candidate_sequence = slot.accepted_sequence + 1;
-    std::array<uint8_t, 16> candidate_lineage{};
-    for (size_t byte = 0; byte < candidate_lineage.size(); ++byte)
-        candidate_lineage[byte] = static_cast<uint8_t>(
-            slot.descriptor_digest[byte] ^ ((candidate_sequence + byte) & 0xff));
     std::array<uint8_t, 32> candidate_digest{};
-    status = accepted_charge_content_digest(
-        slot, device_output.buffers, candidate_sequence, candidate_lineage,
-        device_output.iterations, device_output.component_balance,
-        device_output.physical_residual, &candidate_digest, &failure_policy, 15, 16);
-    if (status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
-        if (failure_policy.failed_boundary != 0) {
-            slot.test_failure_boundary = 0;
-            publish_boundary_failure(slot, 10, failure_policy.failed_boundary,
-                solve_boundaries.data(), solve_boundaries.size(), request->attempt_id,
-                request->stage_id, device_output.iterations,
-                slot.descriptor_digest.data());
+    if (device_output.digest_computed) {
+        std::memcpy(candidate_digest.data(), device_output.candidate_digest, 32);
+    } else {
+        status = accepted_charge_content_digest(
+            slot, device_output.buffers, candidate_sequence, candidate_lineage,
+            device_output.iterations, device_output.component_balance,
+            device_output.physical_residual, &candidate_digest, &failure_policy, 15, 16);
+        if (status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
+            release_charge_buffers(device_output.buffers);
+            return status;
         }
-        release_charge_buffers(device_output.buffers);
-        return status;
     }
-    release_charge_buffers(slot.provisional);
+    if (slot.provisional.potential != nullptr) {
+        if (slot.charge_spare.potential == nullptr) {
+            slot.charge_spare = slot.provisional;
+        } else {
+            release_charge_buffers(slot.provisional);
+        }
+        slot.provisional = {};
+    }
     slot.provisional = device_output.buffers;
     ++slot.provisional_generation;
     slot.iterations = device_output.iterations;
@@ -2163,12 +2553,6 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_solve_charge_v1(
     slot.coarse_unknown_count = device_output.coarse_unknown_count;
     slot.hierarchy_levels = device_output.hierarchy_levels;
     std::memcpy(slot.hierarchy_digest.data(), device_output.hierarchy_digest, 32);
-    const uint32_t provisional_transfer =
-        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER |
-        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_PROVISIONAL;
-    const uint32_t provisional_sync =
-        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SYNCHRONIZATION |
-        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_PROVISIONAL;
     auto append_solve = [&](uint32_t direction, uint32_t reason, uint32_t flags,
                             uint64_t bytes, uint64_t count) {
         append_charge_telemetry(
@@ -2179,25 +2563,19 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_solve_charge_v1(
     const uint64_t metrics_bytes = pending_metrics_bytes;
     append_solve(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
                  FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
-                 provisional_transfer, sizeof(uint32_t), 1);
-    append_solve(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-                 provisional_sync, 0, 1);
+                 provisional_transfer_flags, sizeof(uint32_t), 1);
     append_solve(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2D,
                  FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D,
-                 provisional_transfer, state_copy_bytes, 2);
+                 provisional_transfer_flags, state_copy_bytes, 2);
     append_solve(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
                  FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
-                 provisional_transfer, metrics_bytes, 1);
-    append_solve(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-                 provisional_sync, 0, 1);
+                 provisional_transfer_flags, metrics_bytes, 1);
     append_solve(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
                  FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
-                 provisional_transfer, 32, 1);
+                 provisional_transfer_flags, 32, 1);
     append_solve(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
                  FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-                 provisional_sync, 0, 1);
+                 provisional_sync_flags, 0, 1);
     return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
 }
 
@@ -2218,6 +2596,7 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     Slot &parent = slots[context.slot];
     if (!same(context, context.slot, parent.generation) || !parent.active ||
+        parent.charge_solve_active ||
         parent.provisional.potential == nullptr ||
         provisional_generation != parent.provisional_generation)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
@@ -2242,13 +2621,14 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
     }
     if (cudaSetDevice(parent.device) != cudaSuccess)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    if (!reserve_telemetry_sequences(parent, 2))
+    if (!reserve_telemetry_sequences(parent, 1))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
     const uint64_t warm_copy_bytes = parent.provisional.cells * sizeof(double);
     const bool inject_copy_failure = parent.test_failure_boundary == 70;
-    const bool inject_sync_failure = parent.test_failure_boundary == 71;
-    if (inject_copy_failure || inject_sync_failure)
+    if (inject_copy_failure)
         parent.test_failure_boundary = 0;
+    // Stream-ordered warm potential promotion on parent.stream (no blocking host sync:
+    // subsequent solves, readbacks, and destroys synchronize or execute on parent.stream).
     if (inject_copy_failure ||
         cudaMemcpyAsync(parent.hierarchy_cache.warm_potential_staging,
                         parent.provisional.potential, warm_copy_bytes,
@@ -2262,26 +2642,6 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
             0, 0, 0, 0, parent.iterations, parent.candidate_digest.data());
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
-    const cudaError_t warm_sync = inject_sync_failure
-        ? cudaErrorUnknown
-        : cudaStreamSynchronize(parent.stream);
-    if (inject_sync_failure || warm_sync != cudaSuccess) {
-        append_charge_telemetry(
-            parent, FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2D,
-            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D,
-            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_SUCCESS,
-            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER,
-            warm_copy_bytes, 1, 0, 0, parent.iterations,
-            parent.candidate_digest.data());
-        append_charge_telemetry(
-            parent, FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_FAILED,
-            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SYNCHRONIZATION |
-                FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_FAILED,
-            0, 0, 0, 0, parent.iterations, parent.candidate_digest.data());
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    }
     std::swap(parent.hierarchy_cache.warm_potential,
               parent.hierarchy_cache.warm_potential_staging);
     append_charge_telemetry(
@@ -2291,13 +2651,6 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER |
             FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SCIENTIFIC_COMMIT,
         warm_copy_bytes, 1, 0, 0, parent.iterations, parent.candidate_digest.data());
-    append_charge_telemetry(
-        parent, FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_SUCCESS,
-        FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SYNCHRONIZATION |
-            FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SCIENTIFIC_COMMIT,
-        0, 1, 0, 0, parent.iterations, parent.candidate_digest.data());
     parent.hierarchy_cache.warm_descriptor_revision = parent.descriptor_revision;
     parent.hierarchy_cache.warm_source_revision = parent.source_revision;
     parent.hierarchy_cache.warm_valid = true;
@@ -2599,7 +2952,8 @@ static uint32_t solve_steady_spin_impl(
         (output_mode == spin::SolveOutputMode::TorqueOnly || can_reuse_spare);
     if (!attach_spin_device_memory(parent, input, allow_cached_device_memory))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    if (parent.spin_solve_active || parent.spin_solve_token == UINT64_MAX)
+    if (parent.spin_solve_active || parent.charge_solve_active ||
+        parent.spin_solve_token == UINT64_MAX)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     if (!reserve_telemetry_sequences(parent, 5))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
@@ -2902,7 +3256,8 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_readback_artifact_v1(
     Slot &parent = slots[request->context_handle.slot];
     Slot &snapshot = slots[request->snapshot_handle.slot];
     if (!same(request->context_handle, request->context_handle.slot, parent.generation) ||
-        !parent.active || !snapshot.active || snapshot.generation != request->snapshot_handle.generation ||
+        !parent.active || parent.charge_solve_active || !snapshot.active ||
+        snapshot.generation != request->snapshot_handle.generation ||
         snapshot.parent_slot != request->context_handle.slot ||
         snapshot.parent_generation != request->context_handle.generation ||
         snapshot.accepted_sequence != request->accepted_sequence)
@@ -3162,7 +3517,7 @@ uint32_t checkpoint_query_size_impl(
     Slot &parent = slots[request->context_handle.slot];
     Slot &snapshot = slots[request->snapshot_handle.slot];
     if (!same(request->context_handle, request->context_handle.slot, parent.generation) ||
-        !parent.active || !same_snapshot(request->snapshot_handle,
+        !parent.active || parent.charge_solve_active || !same_snapshot(request->snapshot_handle,
             request->snapshot_handle.slot, snapshot.generation) ||
         !snapshot.active || snapshot.type_tag != kSnapshotTag ||
         snapshot.parent_slot != request->context_handle.slot ||
@@ -3268,7 +3623,7 @@ uint32_t checkpoint_export_impl(
     Slot &parent = slots[request->context_handle.slot];
     Slot &snapshot = slots[request->snapshot_handle.slot];
     if (!same(request->context_handle, request->context_handle.slot, parent.generation) ||
-        !parent.active || !same_snapshot(request->snapshot_handle,
+        !parent.active || parent.charge_solve_active || !same_snapshot(request->snapshot_handle,
             request->snapshot_handle.slot, snapshot.generation) ||
         !snapshot.active || snapshot.type_tag != kSnapshotTag ||
         snapshot.parent_slot != request->context_handle.slot ||
@@ -3607,7 +3962,8 @@ uint32_t checkpoint_import_impl(
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     Slot &parent = slots[request->context_handle.slot];
     if (!same(request->context_handle, request->context_handle.slot, parent.generation) ||
-        !parent.active || !parent.static_uploaded || parent.live_snapshots != 0 ||
+        !parent.active || parent.charge_solve_active || !parent.static_uploaded ||
+        parent.live_snapshots != 0 ||
         parent.provisional.potential != nullptr || parent.provisional_generation != 0 ||
         parent.accepted_sequence != 0 || parent.hierarchy_cache.valid)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
@@ -4116,20 +4472,30 @@ extern "C" uint32_t fullmag_fdm_gpu_charge_snapshot_destroy_v1(
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_ALREADY_DESTROYED;
     }
     if (!slot.active) return FULLMAG_FDM_GPU_TRANSPORT_ERROR_STALE_SNAPSHOT;
+    bool recycled_charge = false;
     if (slot.parent_slot < slots.size()) {
         Slot &parent = slots[slot.parent_slot];
         if (parent.generation == slot.parent_generation &&
-            (parent.spin_solve_active ||
+            (parent.spin_solve_active || parent.charge_solve_active ||
              (parent.llg_binding_owner_id != 0 &&
               parent.llg_binding_snapshot_slot == snapshot.slot &&
               parent.llg_binding_snapshot_generation == snapshot.generation))) {
             return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
         }
         if (parent.device >= 0) (void)cudaSetDevice(parent.device);
+        if (parent.active && parent.generation == slot.parent_generation) {
+            if (slot.accepted.potential != nullptr && parent.charge_spare.potential == nullptr) {
+                parent.charge_spare = slot.accepted;
+                slot.accepted = {};
+                recycled_charge = true;
+            } else if (slot.accepted.potential != nullptr && parent.stream != nullptr) {
+                (void)cudaStreamSynchronize(parent.stream);
+            }
+        }
         if (parent.generation == slot.parent_generation && parent.live_snapshots != 0)
             --parent.live_snapshots;
     }
-    release_charge_buffers(slot.accepted);
+    if (!recycled_charge) release_charge_buffers(slot.accepted);
     release_spin_buffers(slot.spin_accepted);
     release_spin_buffers(slot.spin_trial);
     release_spin_buffers(slot.spin_endpoint_spare);
@@ -4317,12 +4683,17 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_test_charge_hierarchy_readback_v1(
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     Slot &slot = slots[context.slot];
     if (!same(context, context.slot, slot.generation) || !slot.active ||
+        slot.charge_solve_active ||
         !slot.hierarchy_cache.valid || aggregate_count != slot.hierarchy_cache.cells ||
         coarse_count != slot.hierarchy_cache.coarse_cells)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
-    const uint64_t coarse_nx = (slot.grid[0] + 1) / 2;
-    const uint64_t coarse_ny = (slot.grid[1] + 1) / 2;
-    const uint64_t coarse_nz = (slot.grid[2] + 1) / 2;
+    const uint64_t coarse_nx = slot.hierarchy_cache.level_count >= 2
+        ? slot.hierarchy_cache.levels[1].nx : (slot.grid[0] + 1) / 2;
+    const uint64_t coarse_ny = slot.hierarchy_cache.level_count >= 2
+        ? slot.hierarchy_cache.levels[1].ny : (slot.grid[1] + 1) / 2;
+    const uint64_t coarse_nz = slot.hierarchy_cache.level_count >= 2
+        ? slot.hierarchy_cache.levels[1].nz
+        : (slot.hierarchy_cache.thin_film_amg ? slot.grid[2] : (slot.grid[2] + 1) / 2);
     const uint64_t expected_edges =
         (coarse_nx > 1 ? (coarse_nx - 1) * coarse_ny * coarse_nz : 0) +
         (coarse_ny > 1 ? coarse_nx * (coarse_ny - 1) * coarse_nz : 0) +
@@ -4385,13 +4756,15 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_test_charge_warm_start_readback_v1
     Slot &slot = slots[context.slot];
     const ChargeHierarchyCache &cache = slot.hierarchy_cache;
     if (!same(context, context.slot, slot.generation) || !slot.active ||
+        slot.charge_solve_active ||
         !cache.warm_valid || cache.warm_potential == nullptr || count != cache.cells ||
         count > UINT64_MAX / sizeof(double))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     if (cudaSetDevice(slot.device) != cudaSuccess)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    if (cudaMemcpy(potential, cache.warm_potential, count * sizeof(double),
-                   cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (cudaMemcpyAsync(potential, cache.warm_potential, count * sizeof(double),
+                        cudaMemcpyDeviceToHost, slot.stream) != cudaSuccess ||
+        cudaStreamSynchronize(slot.stream) != cudaSuccess)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     if (!append_charge_telemetry(
             slot, FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
@@ -4401,6 +4774,30 @@ extern "C" uint32_t fullmag_fdm_gpu_transport_test_charge_warm_start_readback_v1
                 FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_CADENCE_AUTHORIZED,
             count * sizeof(double), 1, 0, 0, 0, nullptr))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
+}
+
+extern "C" uint32_t fullmag_fdm_gpu_transport_test_charge_perf_audit_v1(
+    fullmag_fdm_gpu_transport_context_handle_v1 context,
+    uint64_t *last_alloc_count, uint64_t *last_sync_count,
+    uint64_t *last_meminfo_count, uint64_t *last_prop_query_count,
+    uint64_t *source_update_count, uint64_t *last_cudss_rows,
+    uint64_t *last_cudss_nnz, uint32_t *last_thin_film_amg) {
+    std::lock_guard<std::mutex> lock(registry_mutex);
+    if (context.registry_cookie != kCookie || context.type_tag != kContextTag ||
+        context.slot >= slots.size())
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+    const Slot &slot = slots[context.slot];
+    if (!same(context, context.slot, slot.generation) || !slot.active)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+    if (last_alloc_count != nullptr) *last_alloc_count = slot.last_charge_alloc_count;
+    if (last_sync_count != nullptr) *last_sync_count = slot.last_charge_sync_count;
+    if (last_meminfo_count != nullptr) *last_meminfo_count = slot.last_charge_meminfo_count;
+    if (last_prop_query_count != nullptr) *last_prop_query_count = slot.last_charge_prop_query_count;
+    if (source_update_count != nullptr) *source_update_count = slot.charge_source_update_count;
+    if (last_cudss_rows != nullptr) *last_cudss_rows = slot.last_cudss_rows;
+    if (last_cudss_nnz != nullptr) *last_cudss_nnz = slot.last_cudss_nnz;
+    if (last_thin_film_amg != nullptr) *last_thin_film_amg = slot.last_charge_thin_film_amg ? 1u : 0u;
     return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
 }
 
@@ -5030,7 +5427,8 @@ bool context_bind_gpu_transport_rhs(
     const Slot &snapshot = slots[snapshot_handle.slot];
     const uint64_t enabled_required = required | binding.required_features;
     if (!same(context, context.slot, parent.generation) || !parent.active ||
-        !parent.static_uploaded || !snapshot.active ||
+        !parent.static_uploaded || parent.charge_solve_active || parent.spin_solve_active ||
+        !snapshot.active ||
         snapshot.generation != snapshot_handle.generation ||
         snapshot.parent_slot != context.slot ||
         snapshot.parent_generation != context.generation ||
@@ -5083,7 +5481,7 @@ bool context_unbind_gpu_transport_rhs(Context &ctx) {
     if (!same(context, context.slot, parent.generation) || !parent.active ||
         parent.llg_binding_owner_id != ctx.gpu_transport_owner_id ||
         parent.llg_torque_in_flight || parent.llg_step_transaction_active ||
-        parent.spin_solve_active) {
+        parent.spin_solve_active || parent.charge_solve_active) {
         return false;
     }
     if (parent.device >= 0) {
@@ -5123,6 +5521,7 @@ bool context_begin_gpu_transport_step(Context &ctx, uint64_t attempt_id) {
               parent.generation) || !parent.active ||
         parent.llg_binding_owner_id != ctx.gpu_transport_owner_id ||
         parent.llg_step_transaction_active || parent.llg_torque_in_flight ||
+        parent.spin_solve_active || parent.charge_solve_active ||
         !snapshot.active ||
         snapshot.generation != binding.charge_snapshot.generation) {
         return false;
@@ -5159,7 +5558,7 @@ bool context_retry_gpu_transport_step(Context &ctx) {
               parent.generation) || !parent.active ||
         parent.llg_binding_owner_id != ctx.gpu_transport_owner_id ||
         !parent.llg_step_transaction_active || parent.llg_torque_in_flight ||
-        parent.spin_solve_active || !snapshot.active ||
+        parent.spin_solve_active || parent.charge_solve_active || !snapshot.active ||
         snapshot.generation != binding.charge_snapshot.generation) {
         return false;
     }
@@ -5238,6 +5637,7 @@ bool context_commit_gpu_transport_step(Context &ctx) {
     Slot &snapshot = slots[binding.charge_snapshot.slot];
     if (parent.llg_binding_owner_id != ctx.gpu_transport_owner_id ||
         !parent.llg_step_transaction_active || parent.llg_torque_in_flight ||
+        parent.charge_solve_active ||
         parent.llg_step_attempt_id != ctx.gpu_transport_active_attempt_id ||
         !ctx.accepted_step_pending || !parent.llg_step_has_stage_time ||
         parent.llg_step_last_stage_time != ctx.pending_time ||
@@ -5329,6 +5729,7 @@ bool context_rollback_gpu_transport_step(Context &ctx) {
     Slot &snapshot = slots[binding.charge_snapshot.slot];
     if (parent.llg_binding_owner_id != ctx.gpu_transport_owner_id ||
         !parent.llg_step_transaction_active || parent.llg_torque_in_flight ||
+        parent.charge_solve_active ||
         !snapshot.active) return false;
     if (parent.device >= 0) {
         (void)cudaSetDevice(parent.device);
@@ -5403,6 +5804,7 @@ bool context_complete_gpu_transport_rhs(Context &ctx) {
         if (context.slot >= slots.size()) return false;
         Slot &parent = slots[context.slot];
         if (!same(context, context.slot, parent.generation) || !parent.active ||
+            parent.charge_solve_active ||
             parent.llg_binding_owner_id != ctx.gpu_transport_owner_id ||
             !parent.llg_torque_in_flight) {
             return false;
@@ -5462,6 +5864,7 @@ bool context_complete_gpu_transport_rhs(Context &ctx) {
         if (context.slot >= slots.size()) return false;
         Slot &parent = slots[context.slot];
         if (!same(context, context.slot, parent.generation) || !parent.active ||
+            parent.charge_solve_active ||
             parent.llg_binding_owner_id != ctx.gpu_transport_owner_id ||
             !parent.llg_torque_in_flight) {
             return false;

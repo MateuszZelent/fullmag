@@ -2,7 +2,11 @@
 
 #include "src/relaxation_numerics.hpp"
 #include "src/relaxation_operator_units.hpp"
+#include "context.hpp"
 #include "cpu/mfem/relaxation/relaxation_math.hpp"
+#include "cpu/mfem/relaxation/tangent_plane_implicit.hpp"
+#include "cpu/mfem/runtime/mfem_context.hpp"
+#include "cpu/mfem/runtime/snapshot.hpp"
 
 #include <mfem.hpp>
 
@@ -12,6 +16,8 @@
 #include <array>
 #include <algorithm>
 #include <limits>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -21,6 +27,14 @@ void check(bool condition, const char *message)
 {
     if (!condition) {
         std::fprintf(stderr, "FAIL: %s\n", message);
+        std::exit(1);
+    }
+}
+
+void check_result(bool condition, const std::string &error, const char *label)
+{
+    if (!condition) {
+        std::fprintf(stderr, "FAIL: %s: %s\n", label, error.c_str());
         std::exit(1);
     }
 }
@@ -112,11 +126,369 @@ void local_field_curvature_uses_heterogeneous_ms_weight()
           "local FEM relaxation curvature must preserve heterogeneous Ms");
 }
 
+struct ScopedEnvOverride {
+    std::string name;
+    bool had_value = false;
+    std::string old_value;
+
+    explicit ScopedEnvOverride(const char *env_name) : name(env_name)
+    {
+        if (const char *current = std::getenv(name.c_str())) {
+            had_value = true;
+            old_value = current;
+        }
+    }
+
+    ~ScopedEnvOverride()
+    {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), had_value ? old_value.c_str() : "");
+#else
+        if (had_value) {
+            setenv(name.c_str(), old_value.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+#endif
+    }
+
+    void set(const char *value) const
+    {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), value);
+#else
+        setenv(name.c_str(), value, 1);
+#endif
+    }
+
+    void unset() const
+    {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), "");
+#else
+        unsetenv(name.c_str());
+#endif
+    }
+};
+
+void populate_tet4_cube_context(
+    fullmag::fem::Context &ctx,
+    std::vector<double> &m_xyz)
+{
+    constexpr int nx = 2;
+    constexpr int ny = 2;
+    constexpr int nz = 2;
+    constexpr double L = 20.0e-9;
+    const auto vid = [](int ix, int iy, int iz) -> uint32_t {
+        return static_cast<uint32_t>((iz * (ny + 1) + iy) * (nx + 1) + ix);
+    };
+    const uint32_t n_nodes = static_cast<uint32_t>((nx + 1) * (ny + 1) * (nz + 1));
+    ctx.mesh.n_nodes = n_nodes;
+    ctx.mesh.nodes_xyz.resize(static_cast<size_t>(n_nodes) * 3u);
+    m_xyz.resize(static_cast<size_t>(n_nodes) * 3u);
+    for (int iz = 0; iz <= nz; ++iz) {
+        for (int iy = 0; iy <= ny; ++iy) {
+            for (int ix = 0; ix <= nx; ++ix) {
+                const uint32_t id = vid(ix, iy, iz);
+                const size_t base = static_cast<size_t>(id) * 3u;
+                const double x = L * static_cast<double>(ix) / static_cast<double>(nx);
+                const double y = L * static_cast<double>(iy) / static_cast<double>(ny);
+                const double z = L * static_cast<double>(iz) / static_cast<double>(nz);
+                ctx.mesh.nodes_xyz[base + 0u] = x;
+                ctx.mesh.nodes_xyz[base + 1u] = y;
+                ctx.mesh.nodes_xyz[base + 2u] = z;
+                const double theta = 0.45 + 0.35 * (x / L) - 0.25 * (y / L);
+                const double phi = 0.2 + 0.4 * (z / L);
+                m_xyz[base + 0u] = std::sin(theta) * std::cos(phi);
+                m_xyz[base + 1u] = std::sin(theta) * std::sin(phi);
+                m_xyz[base + 2u] = std::cos(theta);
+            }
+        }
+    }
+    ctx.mesh.cell_offsets.push_back(0u);
+    for (int iz = 0; iz < nz; ++iz) {
+        for (int iy = 0; iy < ny; ++iy) {
+            for (int ix = 0; ix < nx; ++ix) {
+                const uint32_t v000 = vid(ix, iy, iz);
+                const uint32_t v100 = vid(ix + 1, iy, iz);
+                const uint32_t v010 = vid(ix, iy + 1, iz);
+                const uint32_t v110 = vid(ix + 1, iy + 1, iz);
+                const uint32_t v001 = vid(ix, iy, iz + 1);
+                const uint32_t v101 = vid(ix + 1, iy, iz + 1);
+                const uint32_t v011 = vid(ix, iy + 1, iz + 1);
+                const uint32_t v111 = vid(ix + 1, iy + 1, iz + 1);
+                const std::array<std::array<uint32_t, 4>, 6> tets = {{
+                    {v000, v100, v110, v111},
+                    {v000, v110, v010, v111},
+                    {v000, v010, v011, v111},
+                    {v000, v011, v001, v111},
+                    {v000, v001, v101, v111},
+                    {v000, v101, v100, v111},
+                }};
+                for (const auto &tet : tets) {
+                    ctx.mesh.cell_types.push_back(FULLMAG_FEM_CELL_TET4);
+                    ctx.mesh.cell_markers.push_back(1u);
+                    for (uint32_t node : tet) {
+                        ctx.mesh.cell_nodes.push_back(node);
+                    }
+                    ctx.mesh.cell_offsets.push_back(
+                        static_cast<uint32_t>(ctx.mesh.cell_nodes.size()));
+                }
+            }
+        }
+    }
+    ctx.mesh.n_elements = static_cast<uint32_t>(ctx.mesh.cell_types.size());
+    ctx.mesh.magnetic_element_mask.assign(ctx.mesh.n_elements, 1u);
+    ctx.mesh.magnetic_node_mask.assign(n_nodes, 1u);
+    ctx.base_plan.fe_order = 1u;
+    ctx.material_fields.material.saturation_magnetisation = 8.0e5;
+    ctx.material_fields.material.exchange_stiffness = 1.3e-11;
+    ctx.material_fields.material.damping = 0.5;
+    ctx.material_fields.material.gyromagnetic_ratio = 2.211e5;
+    ctx.exchange.enabled = true;
+    ctx.anisotropy.uniaxial_enabled = true;
+    ctx.anisotropy.uniaxial_Ku = 2.0e4;
+    ctx.anisotropy.uniaxial_axis = {0.0, 0.0, 1.0};
+    ctx.demag.enabled = false;
+    ctx.demag.solver.preconditioner = FULLMAG_FEM_PRECONDITIONER_AMG;
+    ctx.zeeman.has_external_field = true;
+    ctx.zeeman.external_field_am[0] = 1.5e4;
+    ctx.zeeman.external_field_am[1] = 0.0;
+    ctx.zeeman.external_field_am[2] = 2.0e4;
+    ctx.zeeman.h_ext_xyz.resize(static_cast<size_t>(n_nodes) * 3u);
+    for (uint32_t i = 0; i < n_nodes; ++i) {
+        const size_t base = static_cast<size_t>(i) * 3u;
+        ctx.zeeman.h_ext_xyz[base + 0u] = ctx.zeeman.external_field_am[0];
+        ctx.zeeman.h_ext_xyz[base + 1u] = ctx.zeeman.external_field_am[1];
+        ctx.zeeman.h_ext_xyz[base + 2u] = ctx.zeeman.external_field_am[2];
+    }
+    ctx.state.m_xyz = m_xyz;
+}
+
+void cached_exchange_mass_updates_in_place_and_hypre_identity_safe()
+{
+    ScopedEnvOverride env_solver("FULLMAG_FEM_DIRECT_MINIMIZER_PRECONDITIONER_SOLVER");
+    ScopedEnvOverride env_precond("FULLMAG_FEM_DIRECT_MINIMIZER_PRECONDITIONER");
+    ScopedEnvOverride env_dir("FULLMAG_FEM_DIRECT_MINIMIZER_DIRECTION_POLICY");
+    env_solver.unset();
+    env_precond.unset();
+    env_dir.unset();
+
+    fullmag::fem::Context ctx;
+    std::vector<double> m_xyz;
+    populate_tet4_cube_context(ctx, m_xyz);
+    std::string error;
+    check_result(
+        fullmag::fem::context_initialize_mfem(ctx, error),
+        error,
+        "cached exchange-mass context_initialize_mfem");
+    ctx.mesh.node_volumes = ctx.integration_weights.mfem_lumped_mass;
+
+    std::vector<double> grad(m_xyz.size(), 0.0);
+    for (size_t i = 0; i < ctx.mesh.n_nodes; ++i) {
+        const size_t base = 3u * i;
+        grad[base + 0u] = -m_xyz[base + 1u] * 1.0e4;
+        grad[base + 1u] = m_xyz[base + 0u] * 1.0e4;
+        grad[base + 2u] = 0.0;
+    }
+
+    uint32_t hits = 0u;
+    uint32_t misses = 0u;
+    std::vector<double> pg1;
+    check_result(
+        fullmag::fem::relaxation::exchange_mass_preconditioned_gradient(
+            ctx, m_xyz, grad, 1.0e-9, pg1, error, nullptr, &hits, &misses),
+        error,
+        "cached exchange-mass first solve");
+    const mfem::SparseMatrix *cached_ptr = ctx.relaxation.exchange_mass_preconditioner;
+    check(cached_ptr != nullptr && misses == 1u && hits == 0u,
+          "first preconditioner solve must populate cached SparseMatrix once");
+
+    std::vector<double> pg2;
+    std::vector<double> pg3;
+    std::vector<double> pg4;
+    check_result(
+        fullmag::fem::relaxation::exchange_mass_preconditioned_gradient(
+            ctx, m_xyz, grad, 2.5e-8, pg2, error, nullptr, &hits, &misses),
+        error,
+        "cached exchange-mass second solve");
+    check_result(
+        fullmag::fem::relaxation::exchange_mass_preconditioned_gradient(
+            ctx, m_xyz, grad, 4.0e-7, pg3, error, nullptr, &hits, &misses),
+        error,
+        "cached exchange-mass third solve");
+    check_result(
+        fullmag::fem::relaxation::exchange_mass_preconditioned_gradient(
+            ctx, m_xyz, grad, 4.0e-7, pg4, error, nullptr, &hits, &misses),
+        error,
+        "cached exchange-mass fourth solve");
+    check(ctx.relaxation.exchange_mass_preconditioner == cached_ptr &&
+              misses == 1u && hits == 3u,
+          "changing step_m_per_a must update cached preconditioner in-place without SparseMatrix rebuild");
+
+    auto *mass_form = static_cast<mfem::BilinearForm *>(ctx.exchange.mfem.mass_form);
+    auto *exchange_form = static_cast<mfem::BilinearForm *>(ctx.exchange.mfem.exchange_form);
+    const auto fresh_op =
+        fullmag::fem::relaxation::assemble_exchange_mass_preconditioner_for_step(
+            mass_form->SpMat(), exchange_form->SpMat(), 4.0e-7);
+    mfem::Vector probe(static_cast<int>(ctx.mesh.n_nodes));
+    for (int i = 0; i < probe.Size(); ++i) {
+        probe[i] = 0.3 + 0.1 * static_cast<double>(i % 7);
+    }
+    mfem::Vector cached_action(probe.Size());
+    mfem::Vector fresh_action(probe.Size());
+    ctx.relaxation.exchange_mass_preconditioner->Mult(probe, cached_action);
+    fresh_op->Mult(probe, fresh_action);
+    for (int i = 0; i < probe.Size(); ++i) {
+        check(close(cached_action[i], fresh_action[i]),
+              "in-place updated cached preconditioner action must match fresh assembly");
+    }
+
+#ifdef MFEM_USE_MPI
+    env_solver.set("hypre");
+    env_precond.set("none");
+    std::vector<double> pg_hypre_none;
+    error.clear();
+    const bool hypre_none_ok =
+        fullmag::fem::relaxation::exchange_mass_preconditioned_gradient(
+            ctx, m_xyz, grad, 4.0e-7, pg_hypre_none, error, nullptr, nullptr, nullptr);
+    if (!hypre_none_ok) {
+        check(error.find("requires OpenMPI singleton socket support") != std::string::npos,
+              "Hypre none preconditioner may only fail when OpenMPI singleton sockets are unavailable");
+    } else {
+        double max_diff = 0.0;
+        double max_ref = 0.0;
+        for (size_t i = 0; i < pg3.size(); ++i) {
+            max_diff = std::max(max_diff, std::abs(pg_hypre_none[i] - pg3[i]));
+            max_ref = std::max(max_ref, std::abs(pg3[i]));
+        }
+        check(max_diff <= 1.0e-6 * std::max(1.0, max_ref),
+              "Hypre none preconditioner solve must match serial MFEM CG without MPI_Abort");
+    }
+#endif
+
+    fullmag::fem::context_destroy_mfem(ctx);
+}
+
+void tangent_plane_implicit_warm_starts_from_previous_direction()
+{
+    ScopedEnvOverride env_tpi_solver("FULLMAG_FEM_TPI_LINEAR_SOLVER");
+    for (const char *solver_mode : {static_cast<const char *>(nullptr), "mfem_serial"}) {
+        if (solver_mode != nullptr) {
+            env_tpi_solver.set(solver_mode);
+        } else {
+            env_tpi_solver.unset();
+        }
+
+        fullmag::fem::Context warm_ctx;
+        std::vector<double> m0;
+        populate_tet4_cube_context(warm_ctx, m0);
+        std::string error;
+        check_result(
+            fullmag::fem::context_initialize_mfem(warm_ctx, error),
+            error,
+            "TPI warm_ctx context_initialize_mfem");
+        warm_ctx.mesh.node_volumes = warm_ctx.integration_weights.mfem_lumped_mass;
+
+        fullmag_fem_step_stats init_stats{};
+        check_result(
+            fullmag::fem::context_snapshot_stats_mfem(warm_ctx, init_stats, error),
+            error,
+            "TPI warm_ctx initial snapshot");
+        double prev_energy = init_stats.total_energy_joules;
+
+        fullmag_fem_step_stats step1_stats{};
+        check_result(
+            fullmag::fem::run_tangent_plane_implicit_step(
+                warm_ctx, step1_stats, error) == FULLMAG_FEM_OK,
+            error,
+            "TPI warm_ctx step 1");
+        check(step1_stats.total_energy_joules < prev_energy,
+              "TPI step 1 must strictly decrease energy");
+        check(warm_ctx.relaxation.tangent_plane_prev_direction_xyz.size() == m0.size(),
+              "TPI step 1 must record tangent_plane_prev_direction_xyz for warm-start");
+        const std::vector<double> step1_direction =
+            warm_ctx.relaxation.tangent_plane_prev_direction_xyz;
+        double prev_dir_norm = 0.0;
+        for (double v : step1_direction) {
+            prev_dir_norm += v * v;
+        }
+        check(prev_dir_norm > 0.0,
+              "TPI recorded previous tangent direction must be nonzero");
+        prev_energy = step1_stats.total_energy_joules;
+
+        // Build an identical cold-start context at step 1's accepted state to verify
+        // step 2 warm-start actually solves the nanoscale linear system (||b|| ~ 1e-18)
+        // and matches cold-start direction & magnetization tightly.
+        fullmag::fem::Context cold_ctx;
+        std::vector<double> dummy_m;
+        populate_tet4_cube_context(cold_ctx, dummy_m);
+        cold_ctx.state.m_xyz = warm_ctx.state.m_xyz;
+        check_result(
+            fullmag::fem::context_initialize_mfem(cold_ctx, error),
+            error,
+            "TPI cold_ctx context_initialize_mfem");
+        cold_ctx.mesh.node_volumes = cold_ctx.integration_weights.mfem_lumped_mass;
+        cold_ctx.relaxation.step_size = warm_ctx.relaxation.step_size;
+        fullmag_fem_step_stats cold_init{};
+        check_result(
+            fullmag::fem::context_snapshot_stats_mfem(cold_ctx, cold_init, error),
+            error,
+            "TPI cold_ctx initial snapshot");
+
+        fullmag_fem_step_stats warm_step2{};
+        fullmag_fem_step_stats cold_step2{};
+        check_result(
+            fullmag::fem::run_tangent_plane_implicit_step(
+                warm_ctx, warm_step2, error) == FULLMAG_FEM_OK,
+            error,
+            "TPI warm_ctx step 2");
+        check_result(
+            fullmag::fem::run_tangent_plane_implicit_step(
+                cold_ctx, cold_step2, error) == FULLMAG_FEM_OK,
+            error,
+            "TPI cold_ctx step 2");
+        check(warm_step2.total_energy_joules < prev_energy,
+              "TPI warm-started step 2 must decrease energy monotonically");
+
+        // Verify the linear solve ran (direction updated relative to step 1) and
+        // matches the cold-start linear solve solution within tolerance.
+        double dir_diff_vs_step1 = 0.0;
+        double dir_diff_vs_cold = 0.0;
+        double cold_dir_max = 0.0;
+        for (size_t i = 0; i < cold_ctx.relaxation.tangent_plane_prev_direction_xyz.size(); ++i) {
+            const double d_warm = warm_ctx.relaxation.tangent_plane_prev_direction_xyz[i];
+            const double d_cold = cold_ctx.relaxation.tangent_plane_prev_direction_xyz[i];
+            dir_diff_vs_step1 = std::max(dir_diff_vs_step1, std::abs(d_warm - step1_direction[i]));
+            dir_diff_vs_cold = std::max(dir_diff_vs_cold, std::abs(d_warm - d_cold));
+            cold_dir_max = std::max(cold_dir_max, std::abs(d_cold));
+        }
+        check(dir_diff_vs_step1 > 1.0e-6 * std::max(1.0, cold_dir_max),
+              "TPI warm-started step 2 must solve the updated linear system rather than reusing step 1 direction");
+        check(dir_diff_vs_cold <= 1.0e-6 * std::max(1.0, cold_dir_max),
+              "TPI warm-started linear solution must match cold-start solution within 1e-6 relative error");
+
+        double max_m_diff = 0.0;
+        for (size_t i = 0; i < warm_ctx.state.m_xyz.size(); ++i) {
+            max_m_diff = std::max(
+                max_m_diff,
+                std::abs(warm_ctx.state.m_xyz[i] - cold_ctx.state.m_xyz[i]));
+        }
+        check(max_m_diff <= 1.0e-8,
+              "TPI warm-started step 2 must match cold-start magnetization within 1e-8");
+
+        fullmag::fem::context_destroy_mfem(cold_ctx);
+        fullmag::fem::context_destroy_mfem(warm_ctx);
+    }
+}
+
 } // namespace
 
 int main()
 {
     exchange_hessian_uses_si_field_scale();
     local_field_curvature_uses_heterogeneous_ms_weight();
+    cached_exchange_mass_updates_in_place_and_hypre_identity_safe();
+    tangent_plane_implicit_warm_starts_from_previous_direction();
     return 0;
 }

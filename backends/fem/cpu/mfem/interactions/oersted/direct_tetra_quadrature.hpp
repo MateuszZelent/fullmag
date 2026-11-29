@@ -117,4 +117,15 @@ public:
         const DirectTetraQuadratureOptions &options = {});
 };
 
+/**
+ * Production execution-policy resolver for the OE-F1 direct tetrahedral
+ * Biot-Savart path.
+ *
+ * Returns GpuHybridFarField when CUDA runtime is compiled in and >=1 GPU
+ * device is visible at runtime; otherwise CpuDeterministic.  Pass
+ * force_cpu_deterministic=true to force strict CPU deterministic execution.
+ */
+DirectTetraExecutionPolicy
+resolve_oersted_direct_execution_policy(bool force_cpu_deterministic = false);
+
 } // namespace fullmag::fem::oersted

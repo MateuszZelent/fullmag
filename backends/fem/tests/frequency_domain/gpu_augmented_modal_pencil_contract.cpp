@@ -4,6 +4,7 @@
 #include "gpu/frequency_domain/modal_augmented_qr.hpp"
 #include "gpu/frequency_domain/modal_augmented_ritz.hpp"
 #include "gpu/frequency_domain/modal_augmented_window.hpp"
+#include "gpu/frequency_domain/modal_augmented_window_count.hpp"
 #include "gpu/frequency_domain/modal_cudss_shift.hpp"
 #include <cuda_runtime_api.h>
 #endif
@@ -247,8 +248,73 @@ void verify_gpu_augmented_modal_pencil()
         }
     }
     require(result->potential_row_scale == -0.5, "wrong original potential row multiplier");
+    auto origin_pencil = fd::gpu::assemble_open_airbox_augmented_pencil(problem, 2., 0., 0.25);
+    auto mid_pencil = fd::gpu::assemble_open_airbox_augmented_pencil(problem, 2., 0.5, 0.25);
+    require(origin_pencil.has_value() && mid_pencil.has_value(),
+            "origin and intermediate shifts must assemble cleanly");
+    require(origin_pencil->complex_csr.row_offsets == result->complex_csr.row_offsets &&
+                origin_pencil->complex_csr.column_indices == result->complex_csr.column_indices &&
+                mid_pencil->complex_csr.row_offsets == result->complex_csr.row_offsets &&
+                mid_pencil->complex_csr.column_indices == result->complex_csr.column_indices,
+            "augmented CSR sparsity pattern must remain invariant across zero and nonzero shifts");
 #if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
     verify_cudss_factor(*result, expected);
+    {
+        // Verify persistent cudssHandle + single CUDSS_PHASE_ANALYSIS reuse across
+        // shifts and skipped warm_solve on inertia-only probes.
+        cudaStream_t reuse_stream = nullptr;
+        check_cuda(cudaStreamCreateWithFlags(&reuse_stream, cudaStreamNonBlocking));
+        const char *reuse_failure = nullptr;
+        auto persistent = fd::gpu::CudssModalShift::create(
+            *origin_pencil, 1, reuse_stream, &reuse_failure, std::nullopt, false);
+        require(persistent != nullptr, reuse_failure ? reuse_failure : "persistent cuDSS inertia probe failed");
+        require(persistent->analysis_count() == 1 && persistent->factorization_count() == 1 &&
+                    persistent->warm_solve_count() == 0 && persistent->negative_inertia().has_value(),
+                "initial inertia-only cuDSS probe must run analysis once and skip warm_solve");
+        require(persistent->refactor_for_shift(*mid_pencil, 1, &reuse_failure, std::nullopt, false),
+                reuse_failure ? reuse_failure : "second inertia-only shift refactor failed");
+        require(persistent->analysis_count() == 1 && persistent->factorization_count() == 2 &&
+                    persistent->warm_solve_count() == 0 && persistent->last_csr_upload_count() == 1,
+                "same-pattern inertia probe must reuse CUDSS_PHASE_ANALYSIS, upload only CSR values, and skip warm_solve");
+        require(persistent->refactor_for_shift(*result, 1, &reuse_failure, std::nullopt, false),
+                reuse_failure ? reuse_failure : "third inertia-only shift refactor failed");
+        require(persistent->analysis_count() == 1 && persistent->factorization_count() == 3 &&
+                    persistent->warm_solve_count() == 0 && persistent->negative_inertia() == 1,
+                "third inertia-only probe must keep analysis_count == 1 and warm_solve_count == 0");
+        require(persistent->refactor_for_shift(*result, 2, &reuse_failure, std::nullopt, true),
+                reuse_failure ? reuse_failure : "solve-ready refactor after inertia probes failed");
+        require(persistent->analysis_count() == 1 && persistent->factorization_count() == 4 &&
+                    persistent->warm_solve_count() == 1 && persistent->negative_inertia() == 1,
+                "solve-ready refactor must reuse CUDSS_PHASE_ANALYSIS and run exactly one warm_solve");
+        std::array<double2, 6> two_rhs{}, two_expected{}, two_output{};
+        for (int col = 0; col < 2; ++col) {
+            for (int i = 0; i < 3; ++i) {
+                two_expected[3 * col + i] = {1.0 + 0.5 * i - col, 0.25 * (i + col + 1)};
+            }
+            for (int i = 0; i < 3; ++i) {
+                Complex val{};
+                for (int j = 0; j < 3; ++j) {
+                    const auto item = two_expected[3 * col + j];
+                    val += expected[3 * i + j] * Complex(item.x, item.y) *
+                        result->equilibration[i] * result->equilibration[j];
+                }
+                two_rhs[3 * col + i] = {val.real(), val.imag()};
+            }
+        }
+        check_cuda(cudaMemcpyAsync(persistent->rhs(), two_rhs.data(), sizeof(two_rhs),
+                                   cudaMemcpyHostToDevice, reuse_stream));
+        require(persistent->enqueue(), "reused cuDSS factor solve failed");
+        check_cuda(cudaMemcpyAsync(two_output.data(), persistent->solution(), sizeof(two_output),
+                                   cudaMemcpyDeviceToHost, reuse_stream));
+        check_cuda(cudaStreamSynchronize(reuse_stream));
+        require(persistent->close(), "persistent cuDSS factor close failed");
+        check_cuda(cudaStreamDestroy(reuse_stream));
+        for (std::size_t idx = 0; idx < two_output.size(); ++idx) {
+            const double err = std::hypot(two_output[idx].x - two_expected[idx].x,
+                                          two_output[idx].y - two_expected[idx].y);
+            require(err < 1e-11, "reused cuDSS shift solve accuracy degraded");
+        }
+    }
     verify_augmented_qr();
     problem.max_outer_iterations = 2;
     const char *failure = nullptr;
@@ -286,7 +352,57 @@ void verify_gpu_augmented_modal_pencil()
         require(candidate.magnetic_relative_residual <= 1e-11 && candidate.poisson_relative_residual <= 1e-11,
                 "augmented Ritz eigenvector failed the original block equations");
     }
+    {
+        // Verify early Ritz convergence break terminates well before max_outer_iterations
+        // with < 1e-10 parity and zero D2H/sync traffic in CUPTI trace.
+        auto session = fd::gpu::AugmentedModalGpuSession::create(&failure);
+        require(session != nullptr, failure ? failure : "failed to create persistent GPU modal session");
+        auto early_problem = problem;
+        early_problem.max_outer_iterations = 32;
+        early_problem.residual_tolerance = 1e-10;
+        fd::gpu::AugmentedRitzEarlyStop early_stop{};
+        early_stop.enabled = true;
+        early_stop.expected_in_window_count = 0;
+        early_stop.angular_frequency_scale = 1.0;
+        early_stop.residual_tolerance = 1e-10;
+        const auto early_ritz = fd::gpu::solve_k0_airbox_augmented_ritz_with_session(
+            *session, early_problem, 1., 1., 0.5, 0.25, 2, early_stop, &failure);
+        require(early_ritz.has_value(), failure ? failure : "early-stop augmented Ritz solve failed");
+        require(early_ritz->converged_early && early_ritz->completed_sweeps >= 4 &&
+                    early_ritz->completed_sweeps < 32,
+                "augmented Ritz early convergence break did not trigger before max_outer_iterations");
+        require(session->analysis_count() == 1 && session->warm_solve_count() == 1,
+                "session-backed Ritz solve must run exactly one symbolic analysis and one warm_solve");
+        for (const auto &candidate : early_ritz->candidates) {
+            require(std::abs(std::abs(candidate.inverse_scaled_eigenvalue) - inverse_expected) /
+                            inverse_expected < 1e-10,
+                    "early-stopped Ritz eigenfrequency lost < 1e-10 parity");
+            require(candidate.magnetic_relative_residual <= 1e-10 &&
+                        candidate.poisson_relative_residual <= 1e-10,
+                    "early-stopped Ritz residual exceeded tolerance");
+        }
+#if FULLMAG_FEM_CUDSS_TRACE_CONTRACT
+        const auto &early_activity = early_ritz->native_trace;
+        require(early_activity.flags == trace::modal_eps_trace_complete && early_activity.kernel_records > 0 &&
+                    early_activity.h2d_count == 0 && early_activity.d2h_count == 0 &&
+                    early_activity.scalar_telemetry_d2h_count == 0 &&
+                    early_activity.allocation_count == 0 && early_activity.release_count == 0 &&
+                    early_activity.host_sync_count == 0,
+                "early-stop Ritz convergence check introduced host sync, alloc, or D2H traffic");
+#endif
+        require(session->close(), "persistent GPU modal session close failed");
+    }
     std::fprintf(stderr, "GPU augmented Ritz block passed the original modal equations\n");
+    {
+        fd::gpu::AugmentedWindowInertiaCache inertia_cache{};
+        const auto counted = fd::gpu::count_open_airbox_augmented_window(
+            problem, 1., 1., 1., 0.25, 0.1, 0.8, inertia_cache, &failure);
+        require(counted.has_value(), failure ? failure : "GPU augmented window inertia count failed");
+        require(counted->negative_at_upper - counted->negative_at_lower == 1,
+                "GPU augmented window inertia count missed the single positive mode");
+        require(inertia_cache.analysis_count == 1 && inertia_cache.warm_solve_count == 0,
+                "GPU augmented window inertia probes must run CUDSS_PHASE_ANALYSIS once and skip warm_solve");
+    }
     problem.target_kind = "frequency_window";
     problem.frequency_min_hz = 0.1;
     problem.frequency_max_hz = 0.8;
@@ -295,6 +411,9 @@ void verify_gpu_augmented_modal_pencil()
     require(window.has_value(), failure ? failure : "GPU augmented window is missing");
     require(window->certified_mode_count == 1 && window->modes.size() == 1 &&
                 !window->truncated_by_requested_count, "GPU augmented window did not certify one positive branch");
+    require(window->cudss_analysis_count == 1 &&
+                window->cudss_warm_solve_count == window->subsolves.size(),
+            "GPU augmented window must run CUDSS_PHASE_ANALYSIS once and skip warm_solve on inertia probes");
     const double expected_hz = 1. / (6.2831853071795864769 * inverse_expected);
     require(std::abs(window->modes.front().frequency_hz - expected_hz) <= 1e-12,
             "GPU augmented window published a different frequency");
@@ -312,6 +431,9 @@ void verify_gpu_augmented_modal_pencil()
             "GPU nearest-mode search differs from the exact positive branch");
     require(nearest->certified_inertia_factorizations == 5 && nearest->reused_inertia_probes == 5,
             "GPU nearest-mode search repeated the opening bracket's five certified cuDSS factor probes");
+    require(nearest->cudss_analysis_count == 1 &&
+                nearest->cudss_warm_solve_count == nearest->subsolves.size(),
+            "GPU nearest-mode search must run CUDSS_PHASE_ANALYSIS once across all probes and subsolves");
     problem.target_frequency_hz = 0.0;
 
     // Exercise the native diagnostics consumed by the modal publication gate.
@@ -336,16 +458,62 @@ void verify_gpu_augmented_modal_pencil()
         require(std::strstr(diagnostics, "\"engine_id\":\"native_fem.frequency_domain.k0_poisson_airbox_gpu_augmented_cudss.v1\"") &&
                     std::strstr(diagnostics, "\"solve_succeeded\":true") &&
                     std::strstr(diagnostics, "\"fields_available\":true") &&
+                    std::strstr(diagnostics, "\"cudss_symbolic_analysis_count\":1") &&
                     std::strstr(diagnostics, completeness) &&
                     std::strstr(diagnostics, complete_window ? "\"window_complete\":true" : "\"window_complete\":false") &&
                     published->window_complete == complete_window,
                 "GPU augmented modal diagnostics lost required publication fields");
+        require(std::abs(published->frequency_hz - expected_hz) / expected_hz < 1e-10,
+                "GPU augmented modal publication lost < 1e-10 eigenfrequency parity");
     };
     validate_publication("\"spectrum_completeness\":\"selected_only\"", false);
     submitted.target_kind = "frequency_window";
     submitted.frequency_min_hz = .1;
     submitted.frequency_max_hz = .8;
     validate_publication("\"spectrum_completeness\":\"certified_window\"", true);
+
+    // Verify periodic k=0 coercive-Robin routing to augmented cuDSS and clean
+    // rejection of unsupported pure-Neumann periodic problems.
+    auto periodic = submitted;
+    periodic.demag_kind = "periodic_airbox_k0";
+    periodic.magnetic_pair_count = 1;
+    periodic.airbox_pair_count = 1;
+    periodic.target_kind = "nearest_frequency";
+    periodic.target_frequency_hz = expected_hz * 1.02;
+    periodic.frequency_min_hz = periodic.frequency_max_hz = 0.0;
+    require(fd::gpu::k0_airbox_augmented_pencil_eligible(periodic, .25),
+            "coercive-Robin periodic k=0 problem must be eligible for augmented cuDSS");
+    {
+        auto periodic_neumann = periodic;
+        periodic_neumann.outer_boundary_kind = "pure_neumann";
+        periodic_neumann.robin_beta = 0.0;
+        require(!fd::gpu::k0_airbox_augmented_pencil_eligible(periodic_neumann, .25),
+                "pure-Neumann periodic k=0 problem must not be admitted to augmented cuDSS");
+        auto rejected = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        require(fd::solve_poisson_airbox_modal_eigen_gpu_augmented_robin(periodic_neumann, .25, rejected.get()) ==
+                    fd::FrequencyDomainStatus::validation_error,
+                "pure-Neumann periodic k=0 must fail closed on augmented cuDSS");
+    }
+    const auto validate_periodic = [&](const char *completeness, bool complete_window) {
+        auto published = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        require(fd::solve_poisson_airbox_modal_eigen_gpu_augmented_robin(periodic, .25, published.get()) ==
+                    fd::FrequencyDomainStatus::ok,
+                published->error_message);
+        const char *diagnostics = published->diagnostics_json;
+        require(std::strstr(diagnostics, "\"demag_kind\":\"periodic_airbox_k0\"") &&
+                    std::strstr(diagnostics, "\"cudss_symbolic_analysis_count\":1") &&
+                    std::strstr(diagnostics, completeness) &&
+                    published->window_complete == complete_window,
+                "periodic k=0 augmented cuDSS diagnostics missing required fields");
+        require(std::abs(published->frequency_hz - expected_hz) / expected_hz < 1e-10,
+                "periodic k=0 augmented cuDSS eigenfrequency lost < 1e-10 parity");
+    };
+    validate_periodic("\"spectrum_completeness\":\"selected_only\"", false);
+    periodic.target_kind = "frequency_window";
+    periodic.frequency_min_hz = .1;
+    periodic.frequency_max_hz = .8;
+    validate_periodic("\"spectrum_completeness\":\"certified_window\"", true);
+    std::fprintf(stderr, "GPU periodic k=0 augmented cuDSS passed eligibility, reuse, and parity checks\n");
 
 #endif
 

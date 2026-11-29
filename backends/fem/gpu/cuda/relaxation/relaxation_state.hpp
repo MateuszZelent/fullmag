@@ -21,10 +21,11 @@ struct GpuBbExchangeMassWorkspace;
 
 static constexpr std::size_t kFemGpuAcceptedEnergyTermSlots = 18;
 
-// Exact, allocation-free provenance for a single PGBB field reuse. Values
-// are stored separately (not hashed), so different policies cannot collide.
+// Exact, allocation-free provenance for a single PGBB field reuse. Scalar
+// policies occupy dedicated slots while variable-length descriptors contribute
+// exact size + deterministic content digests.
 struct FemGpuPgbbFieldKey {
-    std::array<uint64_t, 64> values{};
+    std::array<uint64_t, 96> values{};
     bool operator==(const FemGpuPgbbFieldKey &other) const noexcept
     {
         return values == other.values;

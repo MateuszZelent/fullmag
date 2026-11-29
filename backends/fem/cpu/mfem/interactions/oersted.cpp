@@ -51,6 +51,10 @@ bool initialize_oersted_plan_fields(
     ctx.oersted.time_dep_t_on = plan.oersted_time_dep_t_on;
     ctx.oersted.time_dep_t_off = plan.oersted_time_dep_t_off;
 
+    ctx.oersted.materialized_valid = false;
+    ctx.oersted.materialized_time_s = 0.0;
+    ctx.oersted.materialized_scale = 0.0;
+
     if (ctx.oersted.has_explicit_field) {
         ctx.oersted.h_xyz.assign(
             plan.oersted_field_xyz,
@@ -73,10 +77,20 @@ const std::vector<double> &materialize_oersted_field(
         return ctx.oersted.h_xyz;
     }
     const double scale = oersted_current_scale(ctx, evaluation_time_s);
-    ctx.oersted.h_xyz.resize(ctx.oersted.h_basis_per_ampere_xyz.size());
-    for (size_t i = 0; i < ctx.oersted.h_xyz.size(); ++i) {
+    const size_t expected_size = ctx.oersted.h_basis_per_ampere_xyz.size();
+    if (ctx.oersted.materialized_valid &&
+        ctx.oersted.h_xyz.size() == expected_size &&
+        ctx.oersted.materialized_scale == scale) {
+        ctx.oersted.materialized_time_s = evaluation_time_s;
+        return ctx.oersted.h_xyz;
+    }
+    ctx.oersted.h_xyz.resize(expected_size);
+    for (size_t i = 0; i < expected_size; ++i) {
         ctx.oersted.h_xyz[i] = scale * ctx.oersted.h_basis_per_ampere_xyz[i];
     }
+    ctx.oersted.materialized_valid = true;
+    ctx.oersted.materialized_time_s = evaluation_time_s;
+    ctx.oersted.materialized_scale = scale;
     return ctx.oersted.h_xyz;
 }
 
@@ -298,6 +312,10 @@ bool configure_oersted_stage_callback(
         ctx.oersted.stage_attempt_dt_seconds = 0.0;
         ctx.oersted.stage_identity = 0;
         ctx.oersted.stage_source_state_revision = 0;
+        ctx.oersted.h_xyz.clear();
+        ctx.oersted.materialized_valid = false;
+        ctx.oersted.materialized_time_s = 0.0;
+        ctx.oersted.materialized_scale = 0.0;
         ctx.stepper.workspace.fsal_valid = false;
         return true;
     }
@@ -312,8 +330,25 @@ bool configure_oersted_stage_callback(
     ctx.oersted.has_stage_callback = true;
     ctx.oersted.stage_identity = 0;
     ctx.oersted.stage_source_state_revision = 0;
+    ctx.oersted.materialized_valid = false;
+    ctx.oersted.materialized_time_s = 0.0;
+    ctx.oersted.materialized_scale = 0.0;
     ctx.stepper.workspace.fsal_valid = false;
     return true;
+}
+
+void add_materialized_oersted_field(
+    const Context &ctx,
+    std::vector<double> &h_eff_xyz)
+{
+    const auto &h_oe_xyz = ctx.oersted.h_xyz;
+    if (h_oe_xyz.empty()) {
+        return;
+    }
+    const size_t count = std::min(h_eff_xyz.size(), h_oe_xyz.size());
+    for (size_t i = 0; i < count; ++i) {
+        h_eff_xyz[i] += h_oe_xyz[i];
+    }
 }
 
 void add_oersted_field(
@@ -321,13 +356,10 @@ void add_oersted_field(
     double evaluation_time_s,
     std::vector<double> &h_eff_xyz)
 {
-    const auto &h_oe_xyz = ctx.oersted.has_stage_callback
-        ? ctx.oersted.h_xyz
-        : materialize_oersted_field(const_cast<Context &>(ctx), evaluation_time_s);
-    const size_t count = std::min(h_eff_xyz.size(), h_oe_xyz.size());
-    for (size_t i = 0; i < count; ++i) {
-        h_eff_xyz[i] += h_oe_xyz[i];
+    if (!ctx.oersted.has_stage_callback) {
+        materialize_oersted_field(const_cast<Context &>(ctx), evaluation_time_s);
     }
+    add_materialized_oersted_field(ctx, h_eff_xyz);
 }
 
 } // namespace fullmag::fem

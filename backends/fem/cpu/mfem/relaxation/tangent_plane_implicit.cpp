@@ -740,23 +740,120 @@ private:
     mutable std::vector<double> demag_delta_xyz_;
 };
 
+double compute_euclidean_residual_norm(
+    const mfem::Operator &op,
+    const mfem::Vector &rhs,
+    const mfem::Vector &solution)
+{
+    mfem::Vector residual(rhs.Size());
+    op.Mult(solution, residual);
+    residual -= rhs;
+    return static_cast<double>(residual.Norml2());
+}
+
+bool prepare_sparse_warm_start(
+    const mfem::SparseMatrix &op,
+    const mfem::Vector &rhs,
+    mfem::Vector &solution,
+    double rhs_norm,
+    double residual_limit,
+    bool &has_warm_start,
+    bool &already_converged)
+{
+    already_converged = false;
+    if (rhs_norm == 0.0) {
+        solution.SetSize(rhs.Size());
+        solution = 0.0;
+        has_warm_start = false;
+        already_converged = true;
+        return true;
+    }
+    if (!has_warm_start || solution.Size() != rhs.Size()) {
+        solution.SetSize(rhs.Size());
+        solution = 0.0;
+        has_warm_start = false;
+        return true;
+    }
+    const double r0_norm = compute_euclidean_residual_norm(op, rhs, solution);
+    if (!std::isfinite(r0_norm)) {
+        solution = 0.0;
+        has_warm_start = false;
+        return true;
+    }
+    if (r0_norm <= residual_limit) {
+        already_converged = true;
+        return true;
+    }
+    if (r0_norm >= rhs_norm) {
+        solution = 0.0;
+        has_warm_start = false;
+    }
+    return true;
+}
+
 bool solve_tangent_plane_mfem_cg_system(
     const Context &ctx,
     mfem::SparseMatrix &op,
     const mfem::Vector &rhs,
     mfem::Vector &solution,
+    bool has_warm_start,
     std::string &error)
 {
+    const double rhs_norm = static_cast<double>(rhs.Norml2());
+    if (!std::isfinite(rhs_norm)) {
+        error = "tangent-plane implicit MFEM CG solve received non-finite RHS";
+        return false;
+    }
+    const double target_residual = std::max(
+        kLinearSolveAbsoluteTolerance,
+        kLinearSolveRelativeTolerance * rhs_norm);
+    bool already_converged = false;
+    prepare_sparse_warm_start(
+        op, rhs, solution, rhs_norm, target_residual, has_warm_start, already_converged);
+    if (already_converged) {
+        return true;
+    }
+
     mfem::GSSmoother preconditioner(op);
+    if (has_warm_start) {
+        mfem::Vector b_prec(rhs.Size());
+        preconditioner.Mult(rhs, b_prec);
+        const double b_prec_dot = static_cast<double>(mfem::InnerProduct(rhs, b_prec));
+        const double b_prec_norm =
+            (std::isfinite(b_prec_dot) && b_prec_dot > 0.0) ? std::sqrt(b_prec_dot) : 0.0;
+        if (b_prec_norm > 0.0) {
+            mfem::CGSolver warm_solver;
+            warm_solver.iterative_mode = true;
+            warm_solver.SetRelTol(0.0);
+            warm_solver.SetAbsTol(0.1 * kLinearSolveRelativeTolerance * b_prec_norm);
+            warm_solver.SetMaxIter(kLinearSolveMaximumIterations);
+            warm_solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
+            warm_solver.SetPreconditioner(preconditioner);
+            warm_solver.SetOperator(op);
+            warm_solver.Mult(rhs, solution);
+            if (std::isfinite(solution.Norml2()) &&
+                warm_solver.GetConverged() &&
+                std::isfinite(static_cast<double>(warm_solver.GetFinalNorm()))) {
+                const double true_residual =
+                    compute_euclidean_residual_norm(op, rhs, solution);
+                if (std::isfinite(true_residual) && true_residual <= target_residual) {
+                    return true;
+                }
+            }
+        }
+        // Fallback cleanly to cold-start zero iterate if the warm solve did not
+        // satisfy the certified Euclidean residual target.
+        solution = 0.0;
+    }
+
     mfem::CGSolver solver;
+    solver.iterative_mode = false;
     solver.SetRelTol(kLinearSolveRelativeTolerance);
     solver.SetAbsTol(kLinearSolveAbsoluteTolerance);
     solver.SetMaxIter(kLinearSolveMaximumIterations);
     solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
     solver.SetPreconditioner(preconditioner);
     solver.SetOperator(op);
-    solution.SetSize(rhs.Size());
-    solution = 0.0;
     solver.Mult(rhs, solution);
     if (!std::isfinite(solution.Norml2())) {
         error = "tangent-plane implicit MFEM CG solve produced non-finite values";
@@ -770,7 +867,7 @@ bool solve_tangent_plane_mfem_cg_system(
     }
     const double residual_limit = std::max(
         kLinearSolveAbsoluteTolerance,
-        kLinearSolveRelativeTolerance * std::max(1.0, initial_residual));
+        kLinearSolveRelativeTolerance * initial_residual);
     if (!solver.GetConverged() || final_residual > residual_limit) {
         error =
             "tangent-plane implicit MFEM CG solve did not converge: iterations=" +
@@ -787,18 +884,62 @@ bool solve_tangent_plane_mfem_minres_system(
     mfem::SparseMatrix &op,
     const mfem::Vector &rhs,
     mfem::Vector &solution,
+    bool has_warm_start,
     std::string &error)
 {
+    const double rhs_norm = static_cast<double>(rhs.Norml2());
+    if (!std::isfinite(rhs_norm)) {
+        error = "tangent-plane implicit MFEM MINRES solve received non-finite RHS";
+        return false;
+    }
+    const double target_residual = std::max(
+        kLinearSolveAbsoluteTolerance,
+        kLinearSolveRelativeTolerance * rhs_norm);
+    bool already_converged = false;
+    prepare_sparse_warm_start(
+        op, rhs, solution, rhs_norm, target_residual, has_warm_start, already_converged);
+    if (already_converged) {
+        return true;
+    }
+
     mfem::DSmoother preconditioner(op);
+    if (has_warm_start) {
+        mfem::Vector b_prec(rhs.Size());
+        preconditioner.Mult(rhs, b_prec);
+        const double b_prec_dot = static_cast<double>(mfem::InnerProduct(rhs, b_prec));
+        const double b_prec_norm =
+            (std::isfinite(b_prec_dot) && b_prec_dot > 0.0) ? std::sqrt(b_prec_dot) : 0.0;
+        if (b_prec_norm > 0.0) {
+            mfem::MINRESSolver warm_solver;
+            warm_solver.iterative_mode = true;
+            warm_solver.SetRelTol(0.0);
+            warm_solver.SetAbsTol(0.1 * kLinearSolveRelativeTolerance * b_prec_norm);
+            warm_solver.SetMaxIter(kLinearSolveMaximumIterations);
+            warm_solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
+            warm_solver.SetPreconditioner(preconditioner);
+            warm_solver.SetOperator(op);
+            warm_solver.Mult(rhs, solution);
+            if (std::isfinite(solution.Norml2()) &&
+                warm_solver.GetConverged() &&
+                std::isfinite(static_cast<double>(warm_solver.GetFinalNorm()))) {
+                const double true_residual =
+                    compute_euclidean_residual_norm(op, rhs, solution);
+                if (std::isfinite(true_residual) && true_residual <= target_residual) {
+                    return true;
+                }
+            }
+        }
+        solution = 0.0;
+    }
+
     mfem::MINRESSolver solver;
+    solver.iterative_mode = false;
     solver.SetRelTol(kLinearSolveRelativeTolerance);
     solver.SetAbsTol(kLinearSolveAbsoluteTolerance);
     solver.SetMaxIter(kLinearSolveMaximumIterations);
     solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
     solver.SetPreconditioner(preconditioner);
     solver.SetOperator(op);
-    solution.SetSize(rhs.Size());
-    solution = 0.0;
     solver.Mult(rhs, solution);
     if (!std::isfinite(solution.Norml2())) {
         error = "tangent-plane implicit MFEM MINRES solve produced non-finite values";
@@ -812,7 +953,7 @@ bool solve_tangent_plane_mfem_minres_system(
     }
     const double residual_limit = std::max(
         kLinearSolveAbsoluteTolerance,
-        kLinearSolveRelativeTolerance * std::max(1.0, initial_residual));
+        kLinearSolveRelativeTolerance * initial_residual);
     if (!solver.GetConverged() || final_residual > residual_limit) {
         error =
             "tangent-plane implicit MFEM MINRES solve did not converge: iterations=" +
@@ -851,10 +992,61 @@ bool solve_tangent_plane_mfem_gmres_system(
     mfem::SparseMatrix &preconditioner_operator,
     const mfem::Vector &rhs,
     mfem::Vector &solution,
+    bool has_warm_start,
     std::string &error)
 {
+    const double rhs_norm = static_cast<double>(rhs.Norml2());
+    if (!std::isfinite(rhs_norm)) {
+        error = "tangent-plane implicit MFEM GMRES solve received non-finite RHS";
+        return false;
+    }
+    if (rhs_norm == 0.0) {
+        solution.SetSize(rhs.Size());
+        solution = 0.0;
+        return true;
+    }
+    const double target_residual = std::max(
+        kLinearSolveAbsoluteTolerance,
+        kLinearSolveRelativeTolerance * rhs_norm);
+    if (!has_warm_start || solution.Size() != rhs.Size()) {
+        solution.SetSize(rhs.Size());
+        solution = 0.0;
+        has_warm_start = false;
+    }
+
     FrozenSparsePreconditioner preconditioner(preconditioner_operator);
+    if (has_warm_start) {
+        mfem::Vector b_prec(rhs.Size());
+        preconditioner.Mult(rhs, b_prec);
+        const double b_prec_norm = static_cast<double>(b_prec.Norml2());
+        if (std::isfinite(b_prec_norm) && b_prec_norm > 0.0) {
+            mfem::GMRESSolver warm_solver;
+            warm_solver.iterative_mode = true;
+            warm_solver.SetRelTol(0.0);
+            warm_solver.SetAbsTol(0.1 * kLinearSolveRelativeTolerance * b_prec_norm);
+            warm_solver.SetMaxIter(kLinearSolveMaximumIterations);
+            warm_solver.SetKDim(50);
+            warm_solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
+            warm_solver.SetPreconditioner(preconditioner);
+            warm_solver.SetOperator(op);
+            warm_solver.Mult(rhs, solution);
+            if (std::isfinite(solution.Norml2()) &&
+                warm_solver.GetConverged() &&
+                std::isfinite(static_cast<double>(warm_solver.GetFinalNorm()))) {
+                const double true_residual =
+                    compute_euclidean_residual_norm(op, rhs, solution);
+                if (std::isfinite(true_residual) && true_residual <= target_residual) {
+                    return true;
+                }
+            }
+        }
+        // Fallback cleanly to cold-start zero iterate if the warm guess failed
+        // or did not meet the certified Euclidean residual target.
+        solution = 0.0;
+    }
+
     mfem::GMRESSolver solver;
+    solver.iterative_mode = false;
     solver.SetRelTol(kLinearSolveRelativeTolerance);
     solver.SetAbsTol(kLinearSolveAbsoluteTolerance);
     solver.SetMaxIter(kLinearSolveMaximumIterations);
@@ -862,8 +1054,6 @@ bool solve_tangent_plane_mfem_gmres_system(
     solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
     solver.SetPreconditioner(preconditioner);
     solver.SetOperator(op);
-    solution.SetSize(rhs.Size());
-    solution = 0.0;
     solver.Mult(rhs, solution);
     if (!std::isfinite(solution.Norml2())) {
         error = "tangent-plane implicit MFEM GMRES solve produced non-finite values";
@@ -877,7 +1067,7 @@ bool solve_tangent_plane_mfem_gmres_system(
     }
     const double residual_limit = std::max(
         kLinearSolveAbsoluteTolerance,
-        kLinearSolveRelativeTolerance * std::max(1.0, initial_residual));
+        kLinearSolveRelativeTolerance * initial_residual);
     if (!solver.GetConverged() || final_residual > residual_limit) {
         error =
             "tangent-plane implicit MFEM GMRES solve did not converge: iterations=" +
@@ -978,6 +1168,7 @@ bool solve_tangent_plane_hypre_system(
     const mfem::Vector &rhs,
     mfem::Vector &solution,
     bool has_local_indefinite_terms,
+    bool has_warm_start,
     std::string &error)
 {
     if (!openmpi_singleton_can_create_socket()) {
@@ -985,6 +1176,21 @@ bool solve_tangent_plane_hypre_system(
             "tangent-plane implicit Hypre linear solve requires OpenMPI singleton socket support";
         return false;
     }
+    const double rhs_norm = static_cast<double>(rhs.Norml2());
+    if (!std::isfinite(rhs_norm)) {
+        error = "tangent-plane implicit Hypre linear solve received non-finite RHS";
+        return false;
+    }
+    const double target_residual = std::max(
+        kLinearSolveAbsoluteTolerance,
+        kLinearSolveRelativeTolerance * rhs_norm);
+    bool already_converged = false;
+    prepare_sparse_warm_start(
+        op, rhs, solution, rhs_norm, target_residual, has_warm_start, already_converged);
+    if (already_converged) {
+        return true;
+    }
+
     ensure_mpi_initialized();
     const HYPRE_BigInt glob_size = static_cast<HYPRE_BigInt>(op.NumRows());
     HYPRE_BigInt row_starts[2] = {0, glob_size};
@@ -993,10 +1199,8 @@ bool solve_tangent_plane_hypre_system(
     mfem::HypreParVector x_par(fullmag_serial_comm(), glob_size, row_starts);
     const double *rhs_host = audited_host_read(rhs);
     double *b_host = audited_host_write(b_par);
-    double *x_host = audited_host_write(x_par);
     for (int i = 0; i < rhs.Size(); ++i) {
         b_host[i] = rhs_host[i];
-        x_host[i] = 0.0;
     }
 
     std::unique_ptr<mfem::HypreSolver> preconditioner;
@@ -1023,48 +1227,77 @@ bool solve_tangent_plane_hypre_system(
         return false;
     }
 
+    auto run_hypre = [&](bool use_warm_start, mfem::real_t &out_final, int &out_iters) {
+        const double *warm_host = use_warm_start ? audited_host_read(solution) : nullptr;
+        double *x_host = audited_host_write(x_par);
+        for (int i = 0; i < rhs.Size(); ++i) {
+            x_host[i] = warm_host != nullptr ? warm_host[i] : 0.0;
+        }
+        if (has_local_indefinite_terms) {
+            mfem::HypreGMRES solver(fullmag_serial_comm());
+            solver.iterative_mode = use_warm_start;
+            solver.SetTol(kLinearSolveRelativeTolerance);
+            solver.SetAbsTol(kLinearSolveAbsoluteTolerance);
+            solver.SetMaxIter(kLinearSolveMaximumIterations);
+            solver.SetKDim(50);
+            solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
+            solver.SetOperator(A_par);
+            solver.SetPreconditioner(*preconditioner);
+            solver.Mult(b_par, x_par);
+            solver.GetNumIterations(out_iters);
+            solver.GetFinalResidualNorm(out_final);
+        } else {
+            mfem::HyprePCG solver(fullmag_serial_comm());
+            solver.iterative_mode = use_warm_start;
+            HYPRE_PCGSetTwoNorm(static_cast<HYPRE_Solver>(solver), 1);
+            solver.SetTol(kLinearSolveRelativeTolerance);
+            solver.SetAbsTol(kLinearSolveAbsoluteTolerance);
+            solver.SetMaxIter(kLinearSolveMaximumIterations);
+            solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
+            solver.SetOperator(A_par);
+            solver.SetPreconditioner(*preconditioner);
+            solver.Mult(b_par, x_par);
+            solver.GetNumIterations(out_iters);
+            solver.GetFinalResidualNorm(out_final);
+        }
+        solution.SetSize(rhs.Size());
+        const double *solved_host = audited_host_read(x_par);
+        double *solution_host = audited_host_write(solution);
+        for (int i = 0; i < rhs.Size(); ++i) {
+            solution_host[i] = solved_host[i];
+        }
+    };
+
     mfem::real_t final_residual = 0.0;
     int iterations = 0;
-    if (has_local_indefinite_terms) {
-        mfem::HypreGMRES solver(fullmag_serial_comm());
-        solver.iterative_mode = false;
-        solver.SetTol(kLinearSolveRelativeTolerance);
-        solver.SetAbsTol(kLinearSolveAbsoluteTolerance);
-        solver.SetMaxIter(kLinearSolveMaximumIterations);
-        solver.SetKDim(50);
-        solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
-        solver.SetOperator(A_par);
-        solver.SetPreconditioner(*preconditioner);
-        solver.Mult(b_par, x_par);
-        solver.GetNumIterations(iterations);
-        solver.GetFinalResidualNorm(final_residual);
-    } else {
-        mfem::HyprePCG solver(fullmag_serial_comm());
-        solver.iterative_mode = false;
-        solver.SetTol(kLinearSolveRelativeTolerance);
-        solver.SetAbsTol(kLinearSolveAbsoluteTolerance);
-        solver.SetMaxIter(kLinearSolveMaximumIterations);
-        solver.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
-        solver.SetOperator(A_par);
-        solver.SetPreconditioner(*preconditioner);
-        solver.Mult(b_par, x_par);
-        solver.GetNumIterations(iterations);
-        solver.GetFinalResidualNorm(final_residual);
+    if (has_warm_start) {
+        run_hypre(true, final_residual, iterations);
+        std::string warm_error;
+        const double true_residual =
+            compute_euclidean_residual_norm(op, rhs, solution);
+        if (validate_hypre_relative_residual(
+                static_cast<double>(final_residual),
+                rhs_norm,
+                iterations,
+                "tangent-plane implicit Hypre linear solve",
+                warm_error) &&
+            std::isfinite(true_residual) &&
+            true_residual <= target_residual) {
+            return true;
+        }
+        // Fallback cleanly to cold-start zero iterate if the warm solve did not
+        // meet the certified Euclidean residual target.
+        solution = 0.0;
     }
+
+    run_hypre(false, final_residual, iterations);
     if (!validate_hypre_relative_residual(
             static_cast<double>(final_residual),
-            rhs.Norml2(),
+            rhs_norm,
             iterations,
             "tangent-plane implicit Hypre linear solve",
             error)) {
         return false;
-    }
-
-    solution.SetSize(rhs.Size());
-    const double *solved_host = audited_host_read(x_par);
-    double *solution_host = audited_host_write(solution);
-    for (int i = 0; i < rhs.Size(); ++i) {
-        solution_host[i] = solved_host[i];
     }
     return true;
 }
@@ -1076,18 +1309,21 @@ bool solve_tangent_plane_sparse_system(
     const mfem::Vector &rhs,
     mfem::Vector &solution,
     bool has_local_indefinite_terms,
+    bool has_warm_start,
     std::string &error)
 {
 #ifdef MFEM_USE_MPI
     if (should_use_hypre_tangent_plane_solver()) {
         return solve_tangent_plane_hypre_system(
-            ctx, op, rhs, solution, has_local_indefinite_terms, error);
+            ctx, op, rhs, solution, has_local_indefinite_terms, has_warm_start, error);
     }
 #endif
     if (has_local_indefinite_terms) {
-        return solve_tangent_plane_mfem_minres_system(ctx, op, rhs, solution, error);
+        return solve_tangent_plane_mfem_minres_system(
+            ctx, op, rhs, solution, has_warm_start, error);
     }
-    return solve_tangent_plane_mfem_cg_system(ctx, op, rhs, solution, error);
+    return solve_tangent_plane_mfem_cg_system(
+        ctx, op, rhs, solution, has_warm_start, error);
 }
 
 bool solve_tangent_plane_matrix_free_system(
@@ -1098,11 +1334,12 @@ bool solve_tangent_plane_matrix_free_system(
     double implicit_weight,
     const mfem::Vector &rhs,
     mfem::Vector &solution,
+    bool has_warm_start,
     std::string &error)
 {
     MatrixFreeTangentPlaneOperator op(ctx, base_operator, frames, m_xyz, implicit_weight);
     if (!solve_tangent_plane_mfem_gmres_system(
-            ctx, op, base_operator, rhs, solution, error)) {
+            ctx, op, base_operator, rhs, solution, has_warm_start, error)) {
         return false;
     }
     if (op.failed()) {
@@ -1176,7 +1413,38 @@ bool solve_tangent_plane_linear_system(
     for (int i = 0; i < rhs_vector.Size(); ++i) {
         rhs_vector_data[i] = rhs[static_cast<size_t>(i)];
     }
-    mfem::Vector solution;
+    mfem::Vector solution(rhs_vector.Size());
+    bool has_warm_start = false;
+    if (ctx.relaxation.tangent_plane_prev_direction_xyz.size() == m_xyz.size()) {
+        double *solution_data = audited_host_write(solution);
+        bool finite_guess = true;
+        double guess_norm_sq = 0.0;
+        for (size_t node = 0; node < nodes; ++node) {
+            const TangentFrame &frame = frames[node];
+            const size_t q_base = node * 2u;
+            if (!frame.active) {
+                solution_data[q_base + 0u] = 0.0;
+                solution_data[q_base + 1u] = 0.0;
+                continue;
+            }
+            const double c1 = dot_node(
+                frame.e1, ctx.relaxation.tangent_plane_prev_direction_xyz, node);
+            const double c2 = dot_node(
+                frame.e2, ctx.relaxation.tangent_plane_prev_direction_xyz, node);
+            if (!std::isfinite(c1) || !std::isfinite(c2)) {
+                finite_guess = false;
+                break;
+            }
+            solution_data[q_base + 0u] = c1;
+            solution_data[q_base + 1u] = c2;
+            guess_norm_sq += c1 * c1 + c2 * c2;
+        }
+        has_warm_start =
+            finite_guess && std::isfinite(guess_norm_sq) && guess_norm_sq > 0.0;
+    }
+    if (!has_warm_start) {
+        solution = 0.0;
+    }
     if (has_matrix_free_terms) {
         if (!solve_tangent_plane_matrix_free_system(
                 ctx,
@@ -1186,6 +1454,7 @@ bool solve_tangent_plane_linear_system(
                 implicit_weight,
                 rhs_vector,
                 solution,
+                has_warm_start,
                 error)) {
             return false;
         }
@@ -1195,6 +1464,7 @@ bool solve_tangent_plane_linear_system(
             rhs_vector,
             solution,
             has_local_indefinite_terms,
+            has_warm_start,
             error)) {
         return false;
     }
@@ -1204,6 +1474,7 @@ bool solve_tangent_plane_linear_system(
         error = "tangent-plane implicit projected direction contains non-finite values";
         return false;
     }
+    ctx.relaxation.tangent_plane_prev_direction_xyz = direction;
     return true;
 }
 

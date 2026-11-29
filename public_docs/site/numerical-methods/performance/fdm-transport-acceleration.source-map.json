@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/numerical-methods/performance/fdm-transport-acceleration.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
+    "reviewed_revision": "8450cc4dbe7acd3fe1bfae6b8dbbb003d34dd53a",
     "source_of_truth": "Current repository CUDA FDM transport backend declarations and verified A/B audit evidence."
   },
   "backend_matrix": [
@@ -74,7 +74,7 @@
     {"id": "charge-rap", "path": "backends/fdm/gpu/cuda/transport/charge/device_solver.cu", "symbol": "build_geometric_rap_kernel", "responsibility": "Assemble exact device Galerkin coarse-level operators."},
     {"id": "charge-amg-pcg", "path": "backends/fdm/gpu/cuda/transport/charge/device_solver.cu", "symbol": "charge_pcg_device_amg_kernel", "responsibility": "Multi-block cooperative W-cycle AMG-PCG charge solver."},
     {"id": "charge-comp", "path": "backends/fdm/gpu/cuda/transport/charge/device_solver.cu", "symbol": "label_reference_components_coop_kernel", "responsibility": "Cooperative connected-component labeling for zero-mean gauge."},
-    {"id": "charge-cudss-csr", "path": "backends/fdm/gpu/cuda/transport/charge/device_solver.cu", "symbol": "assemble_cudss_lower_csr_kernel", "responsibility": "Assemble center-pinned SPD CSR matrix for cuDSS."},
+    {"id": "charge-cudss-csr", "path": "backends/fdm/gpu/cuda/transport/charge/device_solver.cu", "symbol": "fill_cudss_active_csr_kernel", "responsibility": "Assemble active-cell compacted center-pinned SPD CSR matrix for cuDSS."},
     {"id": "charge-cudss-req", "path": "backends/fdm/gpu/cuda/transport/charge/cudss_solver.cpp", "symbol": "charge_cudss_direct_requested", "responsibility": "Parse opt-in FULLMAG_FDM_CHARGE_GPU_DIRECT_SOLVER policy."},
     {"id": "charge-cudss-fit", "path": "backends/fdm/gpu/cuda/transport/charge/cudss_solver.cpp", "symbol": "check_charge_cudss_factor_fits", "responsibility": "Check cuDSS post-analysis factor VRAM against device budget."},
     {"id": "charge-prov", "path": "crates/fullmag-runner/src/fdm/gpu/cuda/charge_transport.rs", "symbol": "resolve_charge_linear_solver_realization", "responsibility": "Resolve and attest charge linear solver provenance."},

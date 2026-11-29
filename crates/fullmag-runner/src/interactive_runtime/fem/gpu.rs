@@ -28,7 +28,7 @@ impl GpuInteractiveFemPreviewRuntime {
             });
         }
         if normalized_quantity_name(&request.quantity).ok() == Some("H_ant") {
-            let time = self.backend.snapshot_step_stats(self.node_count)?.time;
+            let time = self.backend.current_time()?;
             let antenna_field =
                 crate::antenna_fields::compute_antenna_field_at_time(&self.plan_signature, time)?;
             return Ok(build_mesh_preview_field_with_active_mask(
@@ -51,7 +51,7 @@ impl GpuInteractiveFemPreviewRuntime {
         let mut cached = Vec::new();
         let mut seen = HashSet::new();
         let antenna_time = if quantities.iter().any(|quantity| *quantity == "H_ant") {
-            Some(self.backend.snapshot_step_stats(self.node_count)?.time)
+            Some(self.backend.current_time()?)
         } else {
             None
         };

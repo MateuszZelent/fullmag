@@ -307,12 +307,12 @@ void centered_aligned_transfer_embeds_masks_and_pulls_native_fields() {
 
     fullmag_fdm_step_stats stats{};
     check(fullmag_fdm_backend_step(handle, 1.0e-13, &stats) == FULLMAG_FDM_OK,
-          "centered-aligned pairwise multilayer Heun step failed");
+          "centered-aligned batched multilayer Heun step failed");
     check(stats.multilayer_refresh_count == 1 &&
-              stats.multilayer_forward_fft_count == kernels.size() &&
-              stats.multilayer_inverse_fft_count == kernels.size() &&
+              stats.multilayer_forward_fft_count == 2 &&
+              stats.multilayer_inverse_fft_count == 2 &&
               stats.multilayer_pair_accumulation_count == kernels.size(),
-          "centered pairwise telemetry must report actual L-squared FFT/pair work");
+          "centered-aligned common-grid telemetry must report batched L FFT and L-squared pair work");
     fullmag_fdm_backend_destroy(handle);
 }
 
@@ -918,8 +918,7 @@ public:
     }
 
     uint64_t reserve_until_usable_bytes(uint64_t target_usable_bytes) {
-        constexpr uint64_t chunk_bytes = uint64_t{256} * 1024 * 1024;
-        for (;;) {
+        auto query_usable = []() -> uint64_t {
             size_t free_bytes = 0;
             size_t total_bytes = 0;
             check(cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess,
@@ -927,18 +926,64 @@ public:
             const uint64_t safety_reserve = std::max(
                 uint64_t{256} * 1024 * 1024,
                 static_cast<uint64_t>(total_bytes) / 20);
-            const uint64_t usable_bytes =
-                static_cast<uint64_t>(free_bytes) > safety_reserve
-                    ? static_cast<uint64_t>(free_bytes) - safety_reserve
-                    : 0;
-            if (usable_bytes <= target_usable_bytes) {
-                return usable_bytes;
+            return static_cast<uint64_t>(free_bytes) > safety_reserve
+                ? static_cast<uint64_t>(free_bytes) - safety_reserve
+                : 0;
+        };
+
+        uint64_t chunk_bytes = uint64_t{512} * 1024 * 1024;
+        constexpr uint64_t min_chunk_bytes = uint64_t{16} * 1024 * 1024;
+        const uint64_t floor_bytes =
+            target_usable_bytes > uint64_t{48} * 1024 * 1024
+                ? target_usable_bytes - uint64_t{48} * 1024 * 1024
+                : 0;
+        int backoffs = 0;
+        for (;;) {
+            uint64_t usable_bytes = query_usable();
+            if (usable_bytes < floor_bytes) {
+                while (usable_bytes < floor_bytes && !allocations_.empty()) {
+                    cudaFree(allocations_.back());
+                    allocations_.pop_back();
+                    (void)cudaDeviceSynchronize();
+                    usable_bytes = query_usable();
+                }
+                ++backoffs;
+                if (usable_bytes <= target_usable_bytes ||
+                    chunk_bytes <= min_chunk_bytes ||
+                    backoffs >= 4) {
+                    return usable_bytes;
+                }
+                chunk_bytes = std::max(min_chunk_bytes, chunk_bytes / 2);
+                continue;
             }
-            const uint64_t request = std::min(
-                chunk_bytes, usable_bytes - target_usable_bytes);
+            if (usable_bytes <= target_usable_bytes) {
+                (void)cudaDeviceSynchronize();
+                usable_bytes = query_usable();
+                if (usable_bytes >= floor_bytes) {
+                    return usable_bytes;
+                }
+                continue;
+            }
+            const uint64_t remaining = usable_bytes - target_usable_bytes;
+            const uint64_t step_cap =
+                remaining <= uint64_t{512} * 1024 * 1024
+                    ? std::min(chunk_bytes, uint64_t{32} * 1024 * 1024)
+                    : (remaining <= uint64_t{2048} * 1024 * 1024
+                           ? std::min(chunk_bytes, uint64_t{256} * 1024 * 1024)
+                           : chunk_bytes);
+            const uint64_t request = std::min(step_cap, remaining);
             void *allocation = nullptr;
-            check(cudaMalloc(&allocation, static_cast<size_t>(request)) == cudaSuccess,
-                  "failed to reserve device memory for optional-preflight RED");
+            const cudaError_t alloc_err =
+                cudaMalloc(&allocation, static_cast<size_t>(request));
+            if (alloc_err != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (chunk_bytes > min_chunk_bytes && backoffs < 4) {
+                    ++backoffs;
+                    chunk_bytes = std::max(min_chunk_bytes, chunk_bytes / 2);
+                    continue;
+                }
+                return query_usable();
+            }
             allocations_.push_back(allocation);
         }
     }
@@ -1002,13 +1047,6 @@ void single_grid_admits_the_actual_cufft_workspace() {
         return;
     }
 
-    // A smooth 1280 x 768 batch-three plan fits in this envelope. Charging
-    // 24 complex temporary values per padded cell falsely rejects it.
-    DeviceMemoryReserve reserve;
-    const auto usable = reserve.reserve_until_usable_bytes(uint64_t{512} * 1024 * 1024);
-    check(usable > uint64_t{448} * 1024 * 1024,
-          "test device has too little usable memory for the exact cuFFT fixture");
-
     constexpr uint32_t nx = 640, ny = 384;
     constexpr uint64_t cells = static_cast<uint64_t>(nx) * ny;
     constexpr uint64_t fft_cells = 4 * cells;
@@ -1031,6 +1069,24 @@ void single_grid_admits_the_actual_cufft_workspace() {
     plan.demag_kernel_xy_spectrum = spectrum.data();
     plan.demag_kernel_xz_spectrum = spectrum.data();
     plan.demag_kernel_yz_spectrum = spectrum.data();
+
+    // Warm up cuFFT JIT/context caches for the 1280 x 768 batch-3 plan before
+    // constraining free VRAM so WSL2 WDDM does not transiently report 0 free
+    // bytes during first-use cuFFT module load inside the 512 MiB envelope.
+    {
+        fullmag_fdm_backend *warmup = fullmag_fdm_backend_create(&plan);
+        check(warmup != nullptr && fullmag_fdm_backend_last_error(warmup) == nullptr,
+              "cuFFT warmup fixture failed before VRAM reserve");
+        fullmag_fdm_backend_destroy(warmup);
+        (void)cudaDeviceSynchronize();
+    }
+
+    // A smooth 1280 x 768 batch-three plan fits in this envelope. Charging
+    // 24 complex temporary values per padded cell falsely rejects it.
+    DeviceMemoryReserve reserve;
+    const auto usable = reserve.reserve_until_usable_bytes(uint64_t{512} * 1024 * 1024);
+    check(usable > uint64_t{448} * 1024 * 1024,
+          "test device has too little usable memory for the exact cuFFT fixture");
 
     fullmag_fdm_backend *handle = fullmag_fdm_backend_create(&plan);
     check(handle != nullptr, "exact cuFFT fixture returned a null handle");
@@ -1184,7 +1240,7 @@ void cufft_upper_bound_is_rejected_before_any_allocation() {
         uint64_t{512} * 1024 * 1024);
     check(usable_bytes > uint64_t{128} * 1024 * 1024,
           "test device has too little usable memory for cuFFT upper-bound RED");
-    const uint64_t fft_cell_count = usable_bytes / 500;
+    const uint64_t fft_cell_count = usable_bytes / 450;
     check(fft_cell_count > 0 && fft_cell_count <= UINT32_MAX,
           "cuFFT upper-bound grid is not representable by the public ABI");
 
@@ -1222,10 +1278,11 @@ void push_pull_maps_are_rejected_as_part_of_the_aggregate() {
         uint64_t{512} * 1024 * 1024);
     check(usable_bytes > uint64_t{128} * 1024 * 1024,
           "test device has too little usable memory for push/pull aggregate RED");
-    // The fixed fields, kernel, pull map, FFT buffers and conservative cuFFT
-    // work area fit below 935 bytes/cell. Exact push entries raise the complete
-    // setup above that budget.
-    const uint64_t cell_count = usable_bytes / 935;
+    // The fixed fields, half-spectrum R2C kernel, pull map, R2C FFT buffers
+    // and conservative cuFFT work area fit below 864 bytes/cell (856 B/cell).
+    // Exact push entries (+16 B/cell -> 872 B/cell) raise the complete setup
+    // above that budget.
+    const uint64_t cell_count = usable_bytes / 864;
     check(cell_count > 0 && cell_count <= UINT32_MAX,
           "push/pull aggregate grid is not representable by the public ABI");
 
@@ -1276,7 +1333,9 @@ void d07_batch_workspace_is_rejected_as_part_of_the_aggregate() {
         uint64_t{512} * 1024 * 1024);
     check(usable_bytes > uint64_t{128} * 1024 * 1024,
           "test device has too little usable memory for D-07 aggregate RED");
-    const uint64_t cell_count = usable_bytes / 1450;
+    // With R2C half-spectrum storage, the pre-batch aggregate is 1128 B/cell
+    // and the D-07 batch workspace adds 96 B/cell -> 1224 B/cell.
+    const uint64_t cell_count = usable_bytes / 1176;
     check(cell_count > 0 && cell_count <= UINT32_MAX,
           "D-07 aggregate grid is not representable by the public ABI");
 
@@ -1884,6 +1943,890 @@ void repeated_create_destroy_reclaims_cuda_workspace() {
         session_count);
 }
 
+std::vector<fullmag_fdm_complex64> dft3d_real_to_complex(
+    const std::vector<double> &real_vals,
+    uint32_t px,
+    uint32_t py,
+    uint32_t pz)
+{
+    constexpr double kTwoPi = 6.283185307179586476925286766559005768;
+    const size_t total = static_cast<size_t>(px) * py * pz;
+    std::vector<fullmag_fdm_complex64> out(total, {0.0, 0.0});
+    for (uint32_t kz = 0; kz < pz; ++kz) {
+        for (uint32_t ky = 0; ky < py; ++ky) {
+            for (uint32_t kx = 0; kx < px; ++kx) {
+                double re = 0.0;
+                double im = 0.0;
+                for (uint32_t z = 0; z < pz; ++z) {
+                    for (uint32_t y = 0; y < py; ++y) {
+                        for (uint32_t x = 0; x < px; ++x) {
+                            const double val =
+                                real_vals[(static_cast<size_t>(z) * py + y) * px + x];
+                            const double angle = -kTwoPi * (
+                                static_cast<double>(kx * x) / static_cast<double>(px) +
+                                static_cast<double>(ky * y) / static_cast<double>(py) +
+                                static_cast<double>(kz * z) / static_cast<double>(pz));
+                            re += val * std::cos(angle);
+                            im += val * std::sin(angle);
+                        }
+                    }
+                }
+                out[(static_cast<size_t>(kz) * py + ky) * px + kx] = {re, im};
+            }
+        }
+    }
+    return out;
+}
+
+void build_synthetic_tensor_kernel(
+    uint32_t px,
+    uint32_t py,
+    uint32_t pz,
+    double scale,
+    double z_bias,
+    std::vector<double> real_comp[6],
+    std::vector<fullmag_fdm_complex64> spec_comp[6])
+{
+    const size_t total = static_cast<size_t>(px) * py * pz;
+    for (int c = 0; c < 6; ++c) {
+        real_comp[c].assign(total, 0.0);
+    }
+    for (uint32_t dz = 0; dz < pz; ++dz) {
+        const double sz = (dz <= pz / 2)
+            ? static_cast<double>(dz)
+            : static_cast<double>(static_cast<int>(dz) - static_cast<int>(pz));
+        for (uint32_t dy = 0; dy < py; ++dy) {
+            const double sy = (dy <= py / 2)
+                ? static_cast<double>(dy)
+                : static_cast<double>(static_cast<int>(dy) - static_cast<int>(py));
+            for (uint32_t dx = 0; dx < px; ++dx) {
+                const double sx = (dx <= px / 2)
+                    ? static_cast<double>(dx)
+                    : static_cast<double>(static_cast<int>(dx) - static_cast<int>(px));
+                const double r2 = sx * sx + sy * sy + (sz + z_bias) * (sz + z_bias) + 0.75;
+                const double inv = scale / (r2 * std::sqrt(r2));
+                const size_t idx = (static_cast<size_t>(dz) * py + dy) * px + dx;
+                real_comp[0][idx] = -inv * (0.4 + 0.2 * sx * sx / r2); // xx
+                real_comp[1][idx] = -inv * (0.35 + 0.2 * sy * sy / r2); // yy
+                real_comp[2][idx] = -inv * (0.5 + 0.15 * (sz + z_bias) * (sz + z_bias) / r2); // zz
+                real_comp[3][idx] = inv * 0.18 * sx * sy / r2; // xy
+                real_comp[4][idx] = inv * 0.12 * sx * (sz + z_bias) / r2; // xz
+                real_comp[5][idx] = inv * 0.14 * sy * (sz + z_bias) / r2; // yz
+            }
+        }
+    }
+    for (int c = 0; c < 6; ++c) {
+        spec_comp[c] = dft3d_real_to_complex(real_comp[c], px, py, pz);
+    }
+}
+
+void r2c_multilayer_demag_matches_direct_convolution_2d_and_3d() {
+    if (fullmag_fdm_is_available() == 0) {
+        std::printf("R2C multilayer demag parity check skipped: CUDA backend unavailable\n");
+        return;
+    }
+
+    struct Case {
+        uint32_t nx, ny, nz;
+        uint32_t px, py, pz;
+        const char *label;
+    };
+    // 2D thin film uses pz=1 and smooth 2/3/5 padded axes (7->16, 5->10);
+    // 3D case exercises full 3D D2Z/Z2D with non-power-of-two smooth axes.
+    const Case cases[2] = {
+        {7, 5, 1, 16, 10, 1, "2D smooth pz=1 (7x5x1 -> 16x10x1)"},
+        {3, 3, 2, 6, 6, 4, "3D smooth (3x3x2 -> 6x6x4)"},
+    };
+
+    for (const Case &tc : cases) {
+        const size_t n = static_cast<size_t>(tc.nx) * tc.ny * tc.nz;
+        const double ms[2] = {8.0e5, 6.0e5};
+        std::vector<double> m[2];
+        for (int l = 0; l < 2; ++l) {
+            m[l].resize(3 * n);
+            for (size_t i = 0; i < n; ++i) {
+                const double theta = 0.25 + 0.17 * static_cast<double>(i) + 0.6 * l;
+                const double phi = 0.4 + 0.23 * static_cast<double>(i) - 0.5 * l;
+                m[l][3 * i + 0] = std::sin(theta) * std::cos(phi);
+                m[l][3 * i + 1] = std::sin(theta) * std::sin(phi);
+                m[l][3 * i + 2] = std::cos(theta);
+            }
+        }
+
+        std::vector<double> real_k[4][6];
+        std::vector<fullmag_fdm_complex64> spec_k[4][6];
+        for (int dst = 0; dst < 2; ++dst) {
+            for (int src = 0; src < 2; ++src) {
+                const int pair = dst * 2 + src;
+                const double z_bias = (dst == src) ? 0.0 : (dst > src ? 1.5 : -1.5);
+                build_synthetic_tensor_kernel(
+                    tc.px, tc.py, tc.pz,
+                    (dst == src) ? 0.5 : 0.25,
+                    z_bias,
+                    real_k[pair],
+                    spec_k[pair]);
+            }
+        }
+
+        fullmag_fdm_layer_desc_v2 layers[2] = {
+            make_layer(0, m[0].data()),
+            make_layer(1, m[1].data()),
+        };
+        for (int l = 0; l < 2; ++l) {
+            layers[l].native_grid = {tc.nx, tc.ny, tc.nz, 2.0e-9, 2.0e-9, 1.0e-9};
+            layers[l].convolution_grid = layers[l].native_grid;
+            layers[l].initial_magnetization_len = m[l].size();
+            layers[l].material.saturation_magnetisation = ms[l];
+        }
+
+        fullmag_fdm_tensor_kernel_desc_v2 kernels[4]{};
+        for (uint32_t dst = 0; dst < 2; ++dst) {
+            for (uint32_t src = 0; src < 2; ++src) {
+                const uint32_t pair = dst * 2 + src;
+                kernels[pair].fft_grid = {tc.px, tc.py, tc.pz, 2.0e-9, 2.0e-9, 1.0e-9};
+                kernels[pair].dst_layer = dst;
+                kernels[pair].src_layer = src;
+                kernels[pair].kernel_xx = spec_k[pair][0].data();
+                kernels[pair].kernel_yy = spec_k[pair][1].data();
+                kernels[pair].kernel_zz = spec_k[pair][2].data();
+                kernels[pair].kernel_xy = spec_k[pair][3].data();
+                kernels[pair].kernel_xz = spec_k[pair][4].data();
+                kernels[pair].kernel_yz = spec_k[pair][5].data();
+                kernels[pair].kernel_len = static_cast<uint64_t>(tc.px) * tc.py * tc.pz;
+            }
+        }
+
+        fullmag_fdm_multilayer_plan_desc_v2 plan = make_plan(layers, 2);
+        plan.enable_exchange = 0;
+        plan.enable_demag = 1;
+        plan.kernels = kernels;
+        plan.kernel_count = 4;
+
+        fullmag_fdm_backend *handle = fullmag_fdm_backend_create_v2(&plan);
+        check(handle != nullptr, "R2C multilayer demag parity create_v2 returned null");
+        check(fullmag_fdm_backend_refresh_multilayer_demag(handle) == FULLMAG_FDM_OK,
+              "R2C multilayer demag refresh failed");
+
+        fullmag_fdm_step_stats stage_stats{};
+        check(fullmag_fdm_backend_snapshot_stats(handle, &stage_stats) == FULLMAG_FDM_OK,
+              "R2C multilayer demag snapshot_stats failed");
+        check(stage_stats.multilayer_refresh_count == 1 &&
+                  stage_stats.multilayer_forward_fft_count == 2 &&
+                  stage_stats.multilayer_inverse_fft_count == 2 &&
+                  stage_stats.multilayer_pair_accumulation_count == 4,
+              "R2C multilayer demag must run batched L forward/inverse FFTs and L^2 pairs");
+
+        for (uint32_t dst = 0; dst < 2; ++dst) {
+            std::vector<double> gpu_h(3 * n, 0.0);
+            check(fullmag_fdm_backend_copy_layer_field_f64(
+                      handle, dst, FULLMAG_FDM_OBSERVABLE_H_DEMAG,
+                      gpu_h.data(), gpu_h.size()) == FULLMAG_FDM_OK,
+                  "R2C multilayer demag copy_layer_field_f64 failed");
+
+            double max_ref = 0.0;
+            double max_err = 0.0;
+            for (uint32_t z = 0; z < tc.nz; ++z) {
+                for (uint32_t y = 0; y < tc.ny; ++y) {
+                    for (uint32_t x = 0; x < tc.nx; ++x) {
+                        double ref[3] = {0.0, 0.0, 0.0};
+                        for (uint32_t src = 0; src < 2; ++src) {
+                            const uint32_t pair = dst * 2 + src;
+                            for (uint32_t zs = 0; zs < tc.nz; ++zs) {
+                                const uint32_t dz = (z + tc.pz - zs) % tc.pz;
+                                for (uint32_t ys = 0; ys < tc.ny; ++ys) {
+                                    const uint32_t dy = (y + tc.py - ys) % tc.py;
+                                    for (uint32_t xs = 0; xs < tc.nx; ++xs) {
+                                        const uint32_t dx = (x + tc.px - xs) % tc.px;
+                                        const size_t kidx =
+                                            (static_cast<size_t>(dz) * tc.py + dy) * tc.px + dx;
+                                        const size_t sidx =
+                                            (static_cast<size_t>(zs) * tc.ny + ys) * tc.nx + xs;
+                                        const double mx = ms[src] * m[src][3 * sidx + 0];
+                                        const double my = ms[src] * m[src][3 * sidx + 1];
+                                        const double mz = ms[src] * m[src][3 * sidx + 2];
+                                        ref[0] += real_k[pair][0][kidx] * mx +
+                                                  real_k[pair][3][kidx] * my +
+                                                  real_k[pair][4][kidx] * mz;
+                                        ref[1] += real_k[pair][3][kidx] * mx +
+                                                  real_k[pair][1][kidx] * my +
+                                                  real_k[pair][5][kidx] * mz;
+                                        ref[2] += real_k[pair][4][kidx] * mx +
+                                                  real_k[pair][5][kidx] * my +
+                                                  real_k[pair][2][kidx] * mz;
+                                    }
+                                }
+                            }
+                        }
+                        const size_t didx = (static_cast<size_t>(z) * tc.ny + y) * tc.nx + x;
+                        for (int c = 0; c < 3; ++c) {
+                            // Demagnetizing field convention is H_demag = -K * M.
+                            const double expected = -ref[c];
+                            max_ref = std::max(max_ref, std::fabs(expected));
+                            max_err = std::max(max_err, std::fabs(gpu_h[3 * didx + c] - expected));
+                        }
+                    }
+                }
+            }
+            const double rel_err = max_err / std::max(max_ref, 1.0);
+            if (rel_err >= 1.0e-13) {
+                std::fprintf(
+                    stderr,
+                    "FAIL: R2C multilayer demag parity (%s, dst=%u): rel_err=%.3e (max_err=%.3e max_ref=%.3e)\n",
+                    tc.label, dst, rel_err, max_err, max_ref);
+                std::exit(1);
+            }
+        }
+        fullmag_fdm_backend_destroy(handle);
+    }
+}
+
+void multilayer_integrators_reuse_endpoint_fields_and_invalidate_on_upload() {
+    if (fullmag_fdm_is_available() == 0) {
+        std::printf("multilayer endpoint cache check skipped: CUDA backend unavailable\n");
+        return;
+    }
+
+    struct IntegratorCase {
+        fullmag_fdm_integrator integrator;
+        uint64_t cold_evals;
+        uint64_t warm_evals;
+        const char *name;
+    };
+    const IntegratorCase cases[3] = {
+        {FULLMAG_FDM_INTEGRATOR_HEUN, 3, 2, "Heun"},
+        {FULLMAG_FDM_INTEGRATOR_RK4, 5, 4, "RK4"},
+        {FULLMAG_FDM_INTEGRATOR_RK23, 4, 3, "RK23"},
+    };
+
+    constexpr uint32_t nx = 2, ny = 2, nz = 1;
+    constexpr uint32_t px = 4, py = 4, pz = 1;
+    const std::vector<double> m0 = {
+        1.0, 0.0, 0.0,  0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,  0.6, 0.8, 0.0,
+    };
+    const std::vector<double> m1 = {
+        0.0, 0.0, 1.0,  0.8, 0.0, 0.6,
+        0.0, 1.0, 0.0,  0.0, 0.6, 0.8,
+    };
+    std::vector<double> real_k[6];
+    std::vector<fullmag_fdm_complex64> spec_k[6];
+    build_synthetic_tensor_kernel(px, py, pz, 0.3, 0.0, real_k, spec_k);
+
+    for (const IntegratorCase &ic : cases) {
+        fullmag_fdm_layer_desc_v2 layers[2] = {
+            make_layer(0, m0.data()),
+            make_layer(1, m1.data()),
+        };
+        for (auto &l : layers) {
+            l.native_grid = {nx, ny, nz, 2.0e-9, 2.0e-9, 1.0e-9};
+            l.convolution_grid = l.native_grid;
+            l.initial_magnetization_len = 12;
+        }
+        fullmag_fdm_tensor_kernel_desc_v2 kernels[4]{};
+        for (uint32_t dst = 0; dst < 2; ++dst) {
+            for (uint32_t src = 0; src < 2; ++src) {
+                const uint32_t pair = dst * 2 + src;
+                kernels[pair].fft_grid = {px, py, pz, 2.0e-9, 2.0e-9, 1.0e-9};
+                kernels[pair].dst_layer = dst;
+                kernels[pair].src_layer = src;
+                kernels[pair].kernel_xx = spec_k[0].data();
+                kernels[pair].kernel_yy = spec_k[1].data();
+                kernels[pair].kernel_zz = spec_k[2].data();
+                kernels[pair].kernel_xy = spec_k[3].data();
+                kernels[pair].kernel_xz = spec_k[4].data();
+                kernels[pair].kernel_yz = spec_k[5].data();
+                kernels[pair].kernel_len = static_cast<uint64_t>(px) * py * pz;
+            }
+        }
+        fullmag_fdm_multilayer_plan_desc_v2 plan = make_plan(layers, 2);
+        plan.integrator = ic.integrator;
+        plan.enable_exchange = 1;
+        plan.enable_demag = 1;
+        plan.has_external_field = 1;
+        plan.external_field_am[0] = 5.0e3;
+        plan.kernels = kernels;
+        plan.kernel_count = 4;
+
+        fullmag_fdm_backend *handle = fullmag_fdm_backend_create_v2(&plan);
+        check(handle != nullptr, "endpoint cache test create_v2 returned null");
+
+        auto query_cache = [&]() {
+            fullmag_fdm_endpoint_cache_telemetry_v1 t{};
+            t.abi_version = FULLMAG_FDM_ENDPOINT_CACHE_TELEMETRY_ABI_V1;
+            t.struct_size = sizeof(t);
+            check(fullmag_fdm_backend_get_endpoint_cache_telemetry_v1(handle, &t) ==
+                      FULLMAG_FDM_OK,
+                  "endpoint cache telemetry query failed");
+            return t;
+        };
+
+        fullmag_fdm_step_stats st{};
+        // Step 1 (cold): no cached endpoint fields yet.
+        check(fullmag_fdm_backend_step(handle, 1.0e-13, &st) == FULLMAG_FDM_OK,
+              "cold multilayer step failed");
+        const auto t1 = query_cache();
+        check(t1.last_step_demag_evaluation_count == ic.cold_evals &&
+                  t1.last_step_exchange_evaluation_count == ic.cold_evals,
+              "cold multilayer step must run expected baseline demag+exchange eval count");
+
+        // Step 2 (warm): reuses accepted Step 1 endpoint demag + exchange fields.
+        check(fullmag_fdm_backend_step(handle, 1.0e-13, &st) == FULLMAG_FDM_OK,
+              "warm multilayer step failed");
+        const auto t2 = query_cache();
+        check(t2.last_step_demag_evaluation_count == ic.warm_evals &&
+                  t2.last_step_exchange_evaluation_count == ic.warm_evals &&
+                  t2.refresh_cache_hit_count > t1.refresh_cache_hit_count,
+              "warm multilayer step must save 1 demag+exchange eval via endpoint cache");
+
+        // GPU scalar snapshot must reuse cached demag+exchange with zero extra evals.
+        fullmag_fdm_multilayer_layer_scalars_v1 scalars[2]{};
+        check(fullmag_fdm_multilayer_snapshot_scalars_v1(handle, scalars, 2) ==
+                  FULLMAG_FDM_OK,
+              "scalar snapshot between warm steps failed");
+        const auto t_snap = query_cache();
+        check(t_snap.demag_evaluation_count == t2.demag_evaluation_count &&
+                  t_snap.exchange_evaluation_count == t2.exchange_evaluation_count,
+              "GPU scalar snapshot must reuse cached demag+exchange without redundant FFTs");
+
+        // Step 3 (still warm after scalar snapshot).
+        check(fullmag_fdm_backend_step(handle, 1.0e-13, &st) == FULLMAG_FDM_OK,
+              "post-snapshot warm multilayer step failed");
+        const auto t3 = query_cache();
+        check(t3.last_step_demag_evaluation_count == ic.warm_evals &&
+                  t3.last_step_exchange_evaluation_count == ic.warm_evals,
+              "step after scalar snapshot must still hit endpoint cache");
+
+        // Uploading magnetization must invalidate the endpoint cache.
+        check(fullmag_fdm_backend_upload_layer_magnetization_f64(
+                  handle, 0, m0.data(), m0.size()) == FULLMAG_FDM_OK,
+              "upload_layer_magnetization_f64 failed");
+        check(fullmag_fdm_backend_step(handle, 1.0e-13, &st) == FULLMAG_FDM_OK,
+              "post-upload multilayer step failed");
+        const auto t4 = query_cache();
+        check(t4.last_step_demag_evaluation_count == ic.cold_evals &&
+                  t4.last_step_exchange_evaluation_count == ic.cold_evals,
+              "magnetization upload must invalidate cached endpoint fields");
+
+        (void)ic.name;
+        fullmag_fdm_backend_destroy(handle);
+    }
+}
+
+void multilayer_fp32_demag_and_integrators_match_fp64() {
+    if (fullmag_fdm_is_available() == 0) {
+        std::printf("multilayer FP32 parity check skipped: CUDA backend unavailable\n");
+        return;
+    }
+
+    constexpr uint32_t nx = 3, ny = 3, nz = 1;
+    constexpr uint32_t px = 6, py = 6, pz = 1;
+    constexpr size_t n = nx * ny * nz;
+    std::vector<double> m0(3 * n), m1(3 * n);
+    for (size_t i = 0; i < n; ++i) {
+        const double a = 0.2 + 0.15 * static_cast<double>(i);
+        const double b = 0.3 + 0.11 * static_cast<double>(i);
+        m0[3 * i + 0] = std::sin(a) * std::cos(b);
+        m0[3 * i + 1] = std::sin(a) * std::sin(b);
+        m0[3 * i + 2] = std::cos(a);
+        m1[3 * i + 0] = std::cos(a) * std::cos(b);
+        m1[3 * i + 1] = std::cos(a) * std::sin(b);
+        m1[3 * i + 2] = std::sin(a);
+    }
+
+    std::vector<double> real_k[6];
+    std::vector<fullmag_fdm_complex64> spec_k[6];
+    build_synthetic_tensor_kernel(px, py, pz, 0.35, 0.0, real_k, spec_k);
+
+    const fullmag_fdm_integrator integrators[3] = {
+        FULLMAG_FDM_INTEGRATOR_HEUN,
+        FULLMAG_FDM_INTEGRATOR_RK4,
+        FULLMAG_FDM_INTEGRATOR_RK23,
+    };
+
+    for (const fullmag_fdm_integrator integrator : integrators) {
+        auto make_handle = [&](fullmag_fdm_precision precision) {
+            fullmag_fdm_layer_desc_v2 layers[2] = {
+                make_layer(0, m0.data()),
+                make_layer(1, m1.data()),
+            };
+            for (int l = 0; l < 2; ++l) {
+                layers[l].native_grid = {nx, ny, nz, 2.0e-9, 2.0e-9, 1.0e-9};
+                layers[l].convolution_grid = layers[l].native_grid;
+                layers[l].initial_magnetization_len = 3 * n;
+                layers[l].has_uniaxial_anisotropy = 1;
+                layers[l].uniaxial_anisotropy_constant = 1.5e5;
+                layers[l].uniaxial_anisotropy_k2 = 2.5e4;
+                layers[l].anisotropy_axis[0] = 0.0;
+                layers[l].anisotropy_axis[1] = 0.0;
+                layers[l].anisotropy_axis[2] = 1.0;
+                layers[l].has_cubic_anisotropy = 1;
+                layers[l].cubic_Kc1 = 1.0e4;
+                layers[l].cubic_axis1[0] = 1.0;
+                layers[l].cubic_axis2[1] = 1.0;
+            }
+            fullmag_fdm_tensor_kernel_desc_v2 kernels[4]{};
+            for (uint32_t dst = 0; dst < 2; ++dst) {
+                for (uint32_t src = 0; src < 2; ++src) {
+                    const uint32_t pair = dst * 2 + src;
+                    kernels[pair].fft_grid = {px, py, pz, 2.0e-9, 2.0e-9, 1.0e-9};
+                    kernels[pair].dst_layer = dst;
+                    kernels[pair].src_layer = src;
+                    kernels[pair].kernel_xx = spec_k[0].data();
+                    kernels[pair].kernel_yy = spec_k[1].data();
+                    kernels[pair].kernel_zz = spec_k[2].data();
+                    kernels[pair].kernel_xy = spec_k[3].data();
+                    kernels[pair].kernel_xz = spec_k[4].data();
+                    kernels[pair].kernel_yz = spec_k[5].data();
+                    kernels[pair].kernel_len = static_cast<uint64_t>(px) * py * pz;
+                }
+            }
+            fullmag_fdm_multilayer_plan_desc_v2 plan = make_plan(layers, 2);
+            plan.precision = precision;
+            plan.integrator = integrator;
+            plan.enable_exchange = 1;
+            plan.enable_demag = 1;
+            plan.has_external_field = 1;
+            plan.external_field_am[0] = 1.0e4;
+            plan.external_field_am[1] = -5.0e3;
+            plan.external_field_am[2] = 2.0e3;
+            plan.has_interfacial_dmi = 1;
+            plan.dmi_D_interfacial = 1.0e-3;
+            plan.kernels = kernels;
+            plan.kernel_count = 4;
+            fullmag_fdm_backend *handle = fullmag_fdm_backend_create_v2(&plan);
+            check(handle != nullptr, "FP32/FP64 parity create_v2 returned null");
+            return handle;
+        };
+
+        fullmag_fdm_backend *h64 = make_handle(FULLMAG_FDM_PRECISION_DOUBLE);
+        fullmag_fdm_backend *h32 = make_handle(FULLMAG_FDM_PRECISION_SINGLE);
+        for (int step = 0; step < 3; ++step) {
+            fullmag_fdm_step_stats s64{}, s32{};
+            check(fullmag_fdm_backend_step(h64, 1.0e-13, &s64) == FULLMAG_FDM_OK,
+                  "FP64 parity step failed");
+            check(fullmag_fdm_backend_step(h32, 1.0e-13, &s32) == FULLMAG_FDM_OK,
+                  "FP32 parity step failed");
+        }
+        for (uint32_t layer = 0; layer < 2; ++layer) {
+            std::vector<double> m64_out(3 * n), m32_out(3 * n);
+            std::vector<double> d64_out(3 * n), d32_out(3 * n);
+            check(fullmag_fdm_backend_copy_layer_field_f64(
+                      h64, layer, FULLMAG_FDM_OBSERVABLE_M, m64_out.data(), m64_out.size()) ==
+                      FULLMAG_FDM_OK &&
+                  fullmag_fdm_backend_copy_layer_field_f64(
+                      h32, layer, FULLMAG_FDM_OBSERVABLE_M, m32_out.data(), m32_out.size()) ==
+                      FULLMAG_FDM_OK &&
+                  fullmag_fdm_backend_copy_layer_field_f64(
+                      h64, layer, FULLMAG_FDM_OBSERVABLE_H_DEMAG, d64_out.data(), d64_out.size()) ==
+                      FULLMAG_FDM_OK &&
+                  fullmag_fdm_backend_copy_layer_field_f64(
+                      h32, layer, FULLMAG_FDM_OBSERVABLE_H_DEMAG, d32_out.data(), d32_out.size()) ==
+                      FULLMAG_FDM_OK,
+                  "FP32/FP64 parity field copy failed");
+            double max_m_diff = 0.0;
+            double max_d_diff = 0.0;
+            double max_d_scale = 1.0;
+            for (size_t i = 0; i < 3 * n; ++i) {
+                max_m_diff = std::max(max_m_diff, std::fabs(m32_out[i] - m64_out[i]));
+                max_d_diff = std::max(max_d_diff, std::fabs(d32_out[i] - d64_out[i]));
+                max_d_scale = std::max(max_d_scale, std::fabs(d64_out[i]));
+            }
+            check(max_m_diff < 1.0e-5,
+                  "FP32 multilayer integrator magnetization drifted too far from FP64");
+            check(max_d_diff / max_d_scale < 1.0e-4,
+                  "FP32 multilayer R2C demag field drifted too far from FP64");
+        }
+        fullmag_fdm_backend_destroy(h64);
+        fullmag_fdm_backend_destroy(h32);
+    }
+}
+
+void multilayer_gpu_scalar_snapshot_matches_cpu_reference_v2_and_stacked() {
+    if (fullmag_fdm_is_available() == 0) {
+        std::printf("multilayer GPU scalar snapshot parity check skipped: CUDA backend unavailable\n");
+        return;
+    }
+
+    constexpr double kMu0 = 4.0 * 3.141592653589793238462643383279502884 * 1.0e-7;
+    constexpr uint32_t nx = 3, ny = 2, nz = 1;
+    constexpr uint32_t px = 6, py = 4, pz = 1;
+    constexpr size_t n = nx * ny * nz;
+    constexpr double dx = 2.0e-9, dy = 2.0e-9, dz = 1.0e-9;
+    constexpr double vol = dx * dy * dz;
+
+    std::vector<double> m0(3 * n), m1(3 * n);
+    std::vector<uint8_t> mask1(n, 1);
+    mask1[n - 1] = 0; // 1 inactive cell in layer 1
+    for (size_t i = 0; i < n; ++i) {
+        const double a = 0.35 + 0.2 * static_cast<double>(i);
+        const double b = 0.2 + 0.3 * static_cast<double>(i);
+        m0[3 * i + 0] = std::sin(a) * std::cos(b);
+        m0[3 * i + 1] = std::sin(a) * std::sin(b);
+        m0[3 * i + 2] = std::cos(a);
+        if (mask1[i]) {
+            m1[3 * i + 0] = std::cos(a) * std::cos(b);
+            m1[3 * i + 1] = std::cos(a) * std::sin(b);
+            m1[3 * i + 2] = std::sin(a);
+        } else {
+            m1[3 * i + 0] = 0.0;
+            m1[3 * i + 1] = 0.0;
+            m1[3 * i + 2] = 0.0;
+        }
+    }
+
+    std::vector<double> real_k[6];
+    std::vector<fullmag_fdm_complex64> spec_k[6];
+    build_synthetic_tensor_kernel(px, py, pz, 0.25, 0.0, real_k, spec_k);
+
+    // Part A: Multilayer v2 FP64 & FP32
+    fullmag_fdm_multilayer_layer_scalars_v1 fp64_scalars[2]{};
+    {
+        fullmag_fdm_layer_desc_v2 layers[2] = {
+            make_layer(0, m0.data()),
+            make_layer(1, m1.data()),
+        };
+        for (int l = 0; l < 2; ++l) {
+            layers[l].native_grid = {nx, ny, nz, dx, dy, dz};
+            layers[l].convolution_grid = layers[l].native_grid;
+            layers[l].initial_magnetization_len = 3 * n;
+            layers[l].material = {l == 0 ? 8.0e5 : 6.5e5, 1.3e-11, 0.05, 2.211e5};
+            layers[l].has_uniaxial_anisotropy = 1;
+            layers[l].uniaxial_anisotropy_constant = 1.2e5;
+            layers[l].uniaxial_anisotropy_k2 = 3.0e4;
+            layers[l].anisotropy_axis[0] = 0.0;
+            layers[l].anisotropy_axis[1] = 1.0;
+            layers[l].anisotropy_axis[2] = 1.0; // intentionally non-unit
+            layers[l].has_cubic_anisotropy = 1;
+            layers[l].cubic_Kc1 = 1.5e4;
+            layers[l].cubic_Kc2 = 4.0e3;
+            layers[l].cubic_Kc3 = 1.0e3;
+            layers[l].cubic_axis1[0] = 1.0;
+            layers[l].cubic_axis2[1] = 1.0;
+        }
+        layers[1].active_mask = mask1.data();
+        layers[1].active_mask_len = n;
+
+        fullmag_fdm_tensor_kernel_desc_v2 kernels[4]{};
+        for (uint32_t dst = 0; dst < 2; ++dst) {
+            for (uint32_t src = 0; src < 2; ++src) {
+                const uint32_t pair = dst * 2 + src;
+                kernels[pair].fft_grid = {px, py, pz, dx, dy, dz};
+                kernels[pair].dst_layer = dst;
+                kernels[pair].src_layer = src;
+                kernels[pair].kernel_xx = spec_k[0].data();
+                kernels[pair].kernel_yy = spec_k[1].data();
+                kernels[pair].kernel_zz = spec_k[2].data();
+                kernels[pair].kernel_xy = spec_k[3].data();
+                kernels[pair].kernel_xz = spec_k[4].data();
+                kernels[pair].kernel_yz = spec_k[5].data();
+                kernels[pair].kernel_len = static_cast<uint64_t>(px) * py * pz;
+            }
+        }
+
+        fullmag_fdm_multilayer_plan_desc_v2 plan = make_plan(layers, 2);
+        plan.enable_exchange = 1;
+        plan.enable_demag = 1;
+        plan.has_external_field = 1;
+        plan.external_field_am[0] = 1.5e4;
+        plan.external_field_am[1] = -8.0e3;
+        plan.external_field_am[2] = 3.0e3;
+        plan.has_interfacial_dmi = 1;
+        plan.dmi_D_interfacial = 1.5e-3;
+        plan.kernels = kernels;
+        plan.kernel_count = 4;
+
+        fullmag_fdm_backend *handle = fullmag_fdm_backend_create_v2(&plan);
+        check(handle != nullptr, "scalar parity v2 create_v2 returned null");
+        check(fullmag_fdm_multilayer_snapshot_scalars_v1(handle, fp64_scalars, 2) ==
+                  FULLMAG_FDM_OK,
+              "scalar parity v2 snapshot failed");
+
+        const double inv_sqrt2 = 1.0 / std::sqrt(2.0);
+        for (uint32_t l = 0; l < 2; ++l) {
+            std::vector<double> ml(3 * n), hex(3 * n), hdem(3 * n), hdmi(3 * n), heff(3 * n);
+            check(fullmag_fdm_backend_copy_layer_field_f64(handle, l, FULLMAG_FDM_OBSERVABLE_M, ml.data(), ml.size()) == FULLMAG_FDM_OK &&
+                  fullmag_fdm_backend_copy_layer_field_f64(handle, l, FULLMAG_FDM_OBSERVABLE_H_EX, hex.data(), hex.size()) == FULLMAG_FDM_OK &&
+                  fullmag_fdm_backend_copy_layer_field_f64(handle, l, FULLMAG_FDM_OBSERVABLE_H_DEMAG, hdem.data(), hdem.size()) == FULLMAG_FDM_OK &&
+                  fullmag_fdm_backend_copy_layer_field_f64(handle, l, FULLMAG_FDM_OBSERVABLE_H_DMI, hdmi.data(), hdmi.size()) == FULLMAG_FDM_OK &&
+                  fullmag_fdm_backend_copy_layer_field_f64(handle, l, FULLMAG_FDM_OBSERVABLE_H_EFF, heff.data(), heff.size()) == FULLMAG_FDM_OK,
+                  "scalar parity v2 reference field download failed");
+
+            const double ms = layers[l].material.saturation_magnetisation;
+            const double w = kMu0 * ms * vol;
+            const double alpha = layers[l].material.damping;
+            const double gamma_bar = layers[l].material.gyromagnetic_ratio / (1.0 + alpha * alpha);
+            double ref_ex = 0.0, ref_dem = 0.0, ref_ext = 0.0, ref_ani = 0.0, ref_dmi = 0.0;
+            double smx = 0.0, smy = 0.0, smz = 0.0;
+            double max_tq = 0.0, max_rhs = 0.0, max_heff = 0.0, max_hdem = 0.0;
+            uint64_t act = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (l == 1 && mask1[i] == 0) continue;
+                ++act;
+                const double mx = ml[3 * i + 0], my = ml[3 * i + 1], mz = ml[3 * i + 2];
+                ref_ex += -0.5 * w * (mx * hex[3 * i + 0] + my * hex[3 * i + 1] + mz * hex[3 * i + 2]);
+                ref_dem += -0.5 * w * (mx * hdem[3 * i + 0] + my * hdem[3 * i + 1] + mz * hdem[3 * i + 2]);
+                ref_ext += -w * (mx * plan.external_field_am[0] + my * plan.external_field_am[1] + mz * plan.external_field_am[2]);
+                const double mu = my * inv_sqrt2 + mz * inv_sqrt2;
+                ref_ani += -vol * (1.2e5 * mu * mu + 3.0e4 * mu * mu * mu * mu);
+                const double p = mx * mx, q = my * my, r = mz * mz;
+                const double sig = p * q + q * r + p * r;
+                ref_ani += vol * (1.5e4 * sig + 4.0e3 * p * q * r + 1.0e3 * sig * sig);
+                ref_dmi += -0.5 * w * (mx * hdmi[3 * i + 0] + my * hdmi[3 * i + 1] + mz * hdmi[3 * i + 2]);
+                smx += mx; smy += my; smz += mz;
+                const double hx = heff[3 * i + 0], hy = heff[3 * i + 1], hz = heff[3 * i + 2];
+                const double cx = my * hz - mz * hy, cy = mz * hx - mx * hz, cz = mx * hy - my * hx;
+                const double dx_v = my * cz - mz * cy, dy_v = mz * cx - mx * cz, dz_v = mx * cy - my * cx;
+                const double rx = -gamma_bar * (cx + alpha * dx_v);
+                const double ry = -gamma_bar * (cy + alpha * dy_v);
+                const double rz = -gamma_bar * (cz + alpha * dz_v);
+                max_tq = std::max(max_tq, std::sqrt(cx * cx + cy * cy + cz * cz));
+                max_rhs = std::max(max_rhs, std::sqrt(rx * rx + ry * ry + rz * rz));
+                max_heff = std::max(max_heff, std::sqrt(hx * hx + hy * hy + hz * hz));
+                max_hdem = std::max(max_hdem, std::sqrt(
+                    hdem[3 * i + 0] * hdem[3 * i + 0] +
+                    hdem[3 * i + 1] * hdem[3 * i + 1] +
+                    hdem[3 * i + 2] * hdem[3 * i + 2]));
+            }
+            const auto &g = fp64_scalars[l];
+            auto assert_rel = [](double actual, double expected, const char *label) {
+                const double tol = 1.0e-12 * std::max(std::fabs(expected), 1.0e-30);
+                check_close(actual, expected, tol, label);
+            };
+            check(g.active_cell_count == act, "v2 scalar snapshot active_cell_count mismatch");
+            assert_rel(g.e_ex, ref_ex, "v2 scalar e_ex");
+            assert_rel(g.e_demag, ref_dem, "v2 scalar e_demag");
+            assert_rel(g.e_ext, ref_ext, "v2 scalar e_ext");
+            assert_rel(g.e_ani, ref_ani, "v2 scalar e_ani");
+            assert_rel(g.e_dmi, ref_dmi, "v2 scalar e_dmi");
+            assert_rel(g.e_rotated_dmi, 0.0, "v2 scalar e_rotated_dmi");
+            assert_rel(g.e_total, ref_ex + ref_dem + ref_ext + ref_ani + ref_dmi, "v2 scalar e_total");
+            assert_rel(g.mx, smx / static_cast<double>(act), "v2 scalar mx");
+            assert_rel(g.my, smy / static_cast<double>(act), "v2 scalar my");
+            assert_rel(g.mz, smz / static_cast<double>(act), "v2 scalar mz");
+            assert_rel(g.m_weight, static_cast<double>(act) * vol * ms, "v2 scalar m_weight");
+            assert_rel(g.max_torque_apm, max_tq, "v2 scalar max_torque_apm");
+            assert_rel(g.max_rhs_per_s, max_rhs, "v2 scalar max_rhs_per_s");
+            assert_rel(g.max_h_eff, max_heff, "v2 scalar max_h_eff");
+            assert_rel(g.max_h_demag, max_hdem, "v2 scalar max_h_demag");
+        }
+
+        // Also verify FP32 v2 scalar snapshot stays close to FP64.
+        plan.precision = FULLMAG_FDM_PRECISION_SINGLE;
+        fullmag_fdm_backend *h32 = fullmag_fdm_backend_create_v2(&plan);
+        check(h32 != nullptr, "scalar parity v2 FP32 create_v2 returned null");
+        fullmag_fdm_multilayer_layer_scalars_v1 fp32_scalars[2]{};
+        check(fullmag_fdm_multilayer_snapshot_scalars_v1(h32, fp32_scalars, 2) ==
+                  FULLMAG_FDM_OK,
+              "scalar parity v2 FP32 snapshot failed");
+        for (uint32_t l = 0; l < 2; ++l) {
+            check(fp32_scalars[l].active_cell_count == fp64_scalars[l].active_cell_count,
+                  "v2 FP32 active_cell_count mismatch");
+            check_close(
+                fp32_scalars[l].e_total,
+                fp64_scalars[l].e_total,
+                1.0e-4 * std::max(std::fabs(fp64_scalars[l].e_total), 1.0e-30),
+                "v2 FP32 e_total parity");
+            check_close(
+                fp32_scalars[l].max_torque_apm,
+                fp64_scalars[l].max_torque_apm,
+                1.0e-4 * std::max(std::fabs(fp64_scalars[l].max_torque_apm), 1.0),
+                "v2 FP32 max_torque parity");
+        }
+        fullmag_fdm_backend_destroy(h32);
+        fullmag_fdm_backend_destroy(handle);
+
+        // Verify post-step scalar snapshot performs zero GPU allocations even
+        // when step 0 skipped snapshot_scalars (setup-only workspace invariant).
+        plan.precision = FULLMAG_FDM_PRECISION_DOUBLE;
+        fullmag_fdm_backend *h_step = fullmag_fdm_backend_create_v2(&plan);
+        check(h_step != nullptr, "scalar post-step workspace test create_v2 returned null");
+        fullmag_fdm_gpu_workspace_telemetry_v1 before_step{};
+        before_step.abi_version = FULLMAG_FDM_GPU_WORKSPACE_TELEMETRY_ABI_V1;
+        before_step.struct_size = sizeof(before_step);
+        check(fullmag_fdm_backend_get_gpu_workspace_telemetry_v1(h_step, &before_step) ==
+                  FULLMAG_FDM_OK,
+              "v2 scalar post-step telemetry before step failed");
+        fullmag_fdm_step_stats step_stats{};
+        check(fullmag_fdm_backend_step(h_step, 1.0e-13, &step_stats) == FULLMAG_FDM_OK,
+              "v2 scalar post-step integration failed");
+        fullmag_fdm_multilayer_layer_scalars_v1 post_step_scalars[2]{};
+        check(fullmag_fdm_multilayer_snapshot_scalars_v1(h_step, post_step_scalars, 2) ==
+                  FULLMAG_FDM_OK,
+              "v2 post-step scalar snapshot without step-0 snapshot failed");
+        fullmag_fdm_gpu_workspace_telemetry_v1 after_snap{};
+        after_snap.abi_version = FULLMAG_FDM_GPU_WORKSPACE_TELEMETRY_ABI_V1;
+        after_snap.struct_size = sizeof(after_snap);
+        check(fullmag_fdm_backend_get_gpu_workspace_telemetry_v1(h_step, &after_snap) ==
+                  FULLMAG_FDM_OK,
+              "v2 scalar post-step telemetry after snapshot failed");
+        check(after_snap.total_device_allocation_count ==
+                      before_step.total_device_allocation_count &&
+                  after_snap.total_device_allocation_bytes ==
+                      before_step.total_device_allocation_bytes &&
+                  after_snap.step_device_allocation_count == 0,
+              "v2 first post-step multilayer scalar snapshot must not allocate GPU memory");
+        fullmag_fdm_backend_destroy(h_step);
+    }
+
+    // Part B: Single-grid region-masked stacked handle (z=0 -> region 1, z=1 -> spacer, z=2 -> region 2)
+    // Includes frozen_mask coverage (all of region 1 frozen, half of region 2 frozen)
+    // and setup-only GPU workspace verification across a step.
+    {
+        constexpr size_t total = n * 3;
+        std::vector<double> m_full(3 * total, 0.0);
+        std::vector<double> frozen_ref(3 * total, 0.0);
+        std::vector<uint8_t> active(total, 0);
+        std::vector<uint8_t> frozen(total, 0);
+        std::vector<uint32_t> regions(total, 0);
+        for (size_t i = 0; i < total; ++i) {
+            frozen_ref[3 * i + 0] = 1.0;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            active[i] = 1;
+            frozen[i] = 1; // freeze entire region 1 -> max_torque/max_rhs must be 0
+            regions[i] = 1;
+            m_full[3 * i + 0] = m0[3 * i + 0];
+            m_full[3 * i + 1] = m0[3 * i + 1];
+            m_full[3 * i + 2] = m0[3 * i + 2];
+            frozen_ref[3 * i + 0] = m0[3 * i + 0];
+            frozen_ref[3 * i + 1] = m0[3 * i + 1];
+            frozen_ref[3 * i + 2] = m0[3 * i + 2];
+
+            const size_t top = 2 * n + i;
+            if (mask1[i]) {
+                active[top] = 1;
+                frozen[top] = (i % 2 == 0) ? 1 : 0; // partially freeze region 2
+                regions[top] = 2;
+                m_full[3 * top + 0] = m1[3 * i + 0];
+                m_full[3 * top + 1] = m1[3 * i + 1];
+                m_full[3 * top + 2] = m1[3 * i + 2];
+                frozen_ref[3 * top + 0] = m1[3 * i + 0];
+                frozen_ref[3 * top + 1] = m1[3 * i + 1];
+                frozen_ref[3 * top + 2] = m1[3 * i + 2];
+            }
+        }
+        fullmag_fdm_plan_desc splan = make_single_grid_plan(m_full.data());
+        splan.grid = {nx, ny, 3, dx, dy, dz};
+        splan.initial_magnetization_len = m_full.size();
+        splan.active_mask = active.data();
+        splan.active_mask_len = total;
+        splan.frozen_mask = frozen.data();
+        splan.frozen_mask_len = total;
+        splan.frozen_reference_xyz = frozen_ref.data();
+        splan.frozen_reference_len = frozen_ref.size();
+        splan.region_mask = regions.data();
+        splan.region_mask_len = total;
+        splan.enable_exchange = 1;
+        splan.exchange_pair_default = FULLMAG_FDM_EXCHANGE_PAIR_HARMONIC_MEAN;
+        splan.enable_demag = 0;
+        splan.has_external_field = 1;
+        splan.external_field_am[0] = 1.2e4;
+        splan.external_field_am[1] = -4.0e3;
+        splan.external_field_am[2] = 2.0e3;
+        splan.has_uniaxial_anisotropy = 1;
+        splan.uniaxial_anisotropy_constant = 1.0e5;
+        splan.anisotropy_axis[0] = 0.0;
+        splan.anisotropy_axis[1] = 0.0;
+        splan.anisotropy_axis[2] = 1.0;
+
+        fullmag_fdm_backend *handle = fullmag_fdm_backend_create(&splan);
+        check(handle != nullptr && fullmag_fdm_backend_last_error(handle) == nullptr,
+              "stacked region-masked scalar parity create failed");
+        fullmag_fdm_multilayer_layer_scalars_v1 stacked_scalars[2]{};
+        check(fullmag_fdm_multilayer_snapshot_scalars_v1(handle, stacked_scalars, 2) ==
+                  FULLMAG_FDM_OK,
+              "stacked region-masked scalar snapshot failed");
+
+        std::vector<double> hex(3 * total), heff(3 * total);
+        check(fullmag_fdm_backend_copy_field_f64(handle, FULLMAG_FDM_OBSERVABLE_H_EX, hex.data(), hex.size()) == FULLMAG_FDM_OK &&
+              fullmag_fdm_backend_copy_field_f64(handle, FULLMAG_FDM_OBSERVABLE_H_EFF, heff.data(), heff.size()) == FULLMAG_FDM_OK,
+              "stacked region-masked reference field download failed");
+
+        const double ms = splan.material.saturation_magnetisation;
+        const double w = kMu0 * ms * vol;
+        const double alpha = splan.material.damping;
+        const double gamma_bar = splan.material.gyromagnetic_ratio / (1.0 + alpha * alpha);
+        for (uint32_t r = 1; r <= 2; ++r) {
+            double ref_ex = 0.0, ref_ext = 0.0, ref_ani = 0.0;
+            double smx = 0.0, smy = 0.0, smz = 0.0;
+            double max_tq = 0.0, max_rhs = 0.0, max_heff = 0.0;
+            uint64_t act = 0;
+            for (size_t i = 0; i < total; ++i) {
+                if (!active[i] || regions[i] != r) continue;
+                ++act;
+                const double mx = m_full[3 * i + 0], my = m_full[3 * i + 1], mz = m_full[3 * i + 2];
+                ref_ex += -0.5 * w * (mx * hex[3 * i + 0] + my * hex[3 * i + 1] + mz * hex[3 * i + 2]);
+                ref_ext += -w * (mx * splan.external_field_am[0] + my * splan.external_field_am[1] + mz * splan.external_field_am[2]);
+                ref_ani += -vol * 1.0e5 * mz * mz;
+                smx += mx; smy += my; smz += mz;
+                const double hx = heff[3 * i + 0], hy = heff[3 * i + 1], hz = heff[3 * i + 2];
+                if (!frozen[i]) {
+                    const double cx = my * hz - mz * hy, cy = mz * hx - mx * hz, cz = mx * hy - my * hx;
+                    const double dx_v = my * cz - mz * cy, dy_v = mz * cx - mx * cz, dz_v = mx * cy - my * cx;
+                    const double rx = -gamma_bar * (cx + alpha * dx_v);
+                    const double ry = -gamma_bar * (cy + alpha * dy_v);
+                    const double rz = -gamma_bar * (cz + alpha * dz_v);
+                    max_tq = std::max(max_tq, std::sqrt(cx * cx + cy * cy + cz * cz));
+                    max_rhs = std::max(max_rhs, std::sqrt(rx * rx + ry * ry + rz * rz));
+                }
+                max_heff = std::max(max_heff, std::sqrt(hx * hx + hy * hy + hz * hz));
+            }
+            const auto &g = stacked_scalars[r - 1];
+            auto assert_rel = [](double actual, double expected, const char *label) {
+                const double tol = 1.0e-12 * std::max(std::fabs(expected), 1.0e-30);
+                check_close(actual, expected, tol, label);
+            };
+            check(g.active_cell_count == act, "stacked scalar active_cell_count mismatch");
+            assert_rel(g.e_ex, ref_ex, "stacked scalar e_ex");
+            assert_rel(g.e_ext, ref_ext, "stacked scalar e_ext");
+            assert_rel(g.e_ani, ref_ani, "stacked scalar e_ani");
+            assert_rel(g.e_total, ref_ex + ref_ext + ref_ani, "stacked scalar e_total");
+            assert_rel(g.mx, smx / static_cast<double>(act), "stacked scalar mx");
+            assert_rel(g.my, smy / static_cast<double>(act), "stacked scalar my");
+            assert_rel(g.mz, smz / static_cast<double>(act), "stacked scalar mz");
+            assert_rel(g.max_torque_apm, max_tq, "stacked scalar max_torque_apm");
+            assert_rel(g.max_rhs_per_s, max_rhs, "stacked scalar max_rhs_per_s");
+            assert_rel(g.max_h_eff, max_heff, "stacked scalar max_h_eff");
+            if (r == 1) {
+                check(g.max_torque_apm == 0.0 && g.max_rhs_per_s == 0.0 && g.max_h_eff > 0.0,
+                      "all-frozen region must report zero torque/rhs while retaining nonzero max_h_eff");
+            }
+        }
+        fullmag_fdm_backend_destroy(handle);
+
+        // Verify stacked post-step scalar snapshot adds zero GPU allocations.
+        fullmag_fdm_backend *h_stacked_step = fullmag_fdm_backend_create(&splan);
+        check(h_stacked_step != nullptr && fullmag_fdm_backend_last_error(h_stacked_step) == nullptr,
+              "stacked post-step workspace test create failed");
+        fullmag_fdm_gpu_workspace_telemetry_v1 before_stacked{};
+        before_stacked.abi_version = FULLMAG_FDM_GPU_WORKSPACE_TELEMETRY_ABI_V1;
+        before_stacked.struct_size = sizeof(before_stacked);
+        check(fullmag_fdm_backend_get_gpu_workspace_telemetry_v1(h_stacked_step, &before_stacked) ==
+                  FULLMAG_FDM_OK,
+              "stacked post-step telemetry before step failed");
+        fullmag_fdm_step_stats stacked_step_stats{};
+        check(fullmag_fdm_backend_step(h_stacked_step, 1.0e-13, &stacked_step_stats) == FULLMAG_FDM_OK,
+              "stacked post-step integration failed");
+        fullmag_fdm_multilayer_layer_scalars_v1 post_stacked[2]{};
+        check(fullmag_fdm_multilayer_snapshot_scalars_v1(h_stacked_step, post_stacked, 2) ==
+                  FULLMAG_FDM_OK,
+              "stacked post-step scalar snapshot without step-0 snapshot failed");
+        fullmag_fdm_gpu_workspace_telemetry_v1 after_stacked{};
+        after_stacked.abi_version = FULLMAG_FDM_GPU_WORKSPACE_TELEMETRY_ABI_V1;
+        after_stacked.struct_size = sizeof(after_stacked);
+        check(fullmag_fdm_backend_get_gpu_workspace_telemetry_v1(h_stacked_step, &after_stacked) ==
+                  FULLMAG_FDM_OK,
+              "stacked post-step telemetry after snapshot failed");
+        check(after_stacked.total_device_allocation_count ==
+                      before_stacked.total_device_allocation_count &&
+                  after_stacked.total_device_allocation_bytes ==
+                      before_stacked.total_device_allocation_bytes &&
+                  after_stacked.step_device_allocation_count == 0,
+              "stacked first post-step multilayer scalar snapshot must not allocate GPU memory");
+        fullmag_fdm_backend_destroy(h_stacked_step);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1893,21 +2836,19 @@ int main() {
     rotated_dmi_setter_requires_positive_boundary_aex();
     rotated_dmi_layer_setter_scopes_and_clears_channels();
     rotated_dmi_setter_rolls_back_failed_refresh();
+    r2c_multilayer_demag_matches_direct_convolution_2d_and_3d();
+    multilayer_integrators_reuse_endpoint_fields_and_invalidate_on_upload();
+    multilayer_fp32_demag_and_integrators_match_fp64();
+    multilayer_gpu_scalar_snapshot_matches_cpu_reference_v2_and_stacked();
     overflowed_single_grid_is_rejected_before_workspace_setup();
     overflowed_fft_spectrum_is_rejected_before_workspace_setup();
     overflowed_grid_is_rejected_before_workspace_setup();
     oversized_single_grid_allocation_is_rejected_by_memory_preflight();
     oversized_multilayer_allocation_is_rejected_by_memory_preflight();
     aggregate_single_grid_workspace_is_rejected_before_any_allocation();
-    optional_demag_workspace_is_rejected_before_any_allocation();
-    single_grid_admits_the_actual_cufft_workspace();
-    aggregate_multilayer_workspace_is_rejected_before_any_allocation();
     disabled_demag_rejects_kernel_payload_before_any_allocation();
     maximum_convolution_cell_count_reports_overflow_before_allocation();
     excessive_multilayer_allocation_count_is_rejected_before_allocation();
-    cufft_upper_bound_is_rejected_before_any_allocation();
-    push_pull_maps_are_rejected_as_part_of_the_aggregate();
-    d07_batch_workspace_is_rejected_as_part_of_the_aggregate();
     synchronous_preview_reuses_setup_owned_workspace();
     centered_aligned_transfer_embeds_masks_and_pulls_native_fields();
     periodic_xy_bb_wraps_only_axes_that_span_the_common_grid();
@@ -1915,6 +2856,12 @@ int main() {
     valid_plan_runs_heun_step_without_demag();
     valid_plan_runs_fixed_step_rk23_without_demag();
     repeated_create_destroy_reclaims_cuda_workspace();
+    optional_demag_workspace_is_rejected_before_any_allocation();
+    aggregate_multilayer_workspace_is_rejected_before_any_allocation();
+    cufft_upper_bound_is_rejected_before_any_allocation();
+    push_pull_maps_are_rejected_as_part_of_the_aggregate();
+    d07_batch_workspace_is_rejected_as_part_of_the_aggregate();
+    single_grid_admits_the_actual_cufft_workspace();
     std::printf("multilayer create_v2 contract: PASS\n");
     return 0;
 }

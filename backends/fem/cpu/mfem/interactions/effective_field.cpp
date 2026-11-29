@@ -188,9 +188,11 @@ bool compute_effective_fields_for_magnetization(
                            ctx.anisotropy.h_cubic_xyz[i];
         }
         add_zeeman_field(ctx, h_eff_xyz);
-        materialize_regional_field_drive(ctx, evaluation_time_s);
-        for (size_t i = 0; i < h_eff_xyz.size(); ++i) {
-            h_eff_xyz[i] += ctx.zeeman.h_drive_xyz[i];
+        if (!ctx.zeeman.regional_drives.empty()) {
+            materialize_regional_field_drive(ctx, evaluation_time_s);
+            for (size_t i = 0; i < h_eff_xyz.size(); ++i) {
+                h_eff_xyz[i] += ctx.zeeman.h_drive_xyz[i];
+            }
         }
 
         if (ctx.dmi.bulk_enabled && !ctx.dmi.h_bulk_xyz.empty()) {
@@ -207,7 +209,7 @@ bool compute_effective_fields_for_magnetization(
                 error)) {
             return false;
         }
-        add_oersted_field(ctx, evaluation_time_s, h_eff_xyz);
+        add_materialized_oersted_field(ctx, h_eff_xyz);
 
         if (ctx.thermal_brown.temperature > 0.0) {
             refresh_thermal_brown_field(ctx);

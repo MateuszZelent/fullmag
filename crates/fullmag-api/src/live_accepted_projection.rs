@@ -1342,13 +1342,18 @@ fn running_runtime_capabilities(
     ) {
         return None;
     }
-    let capabilities =
+    let mut capabilities =
         fullmag_runner::resolve_planned_runtime_capabilities(problem, plan).ok()?;
     let registry = capabilities.resolved_quantity_registry.as_ref()?;
-    if registry.source != fullmag_runner::QuantityProviderRegistrySource::ResolvedPlan {
+    if registry.source != fullmag_runner::QuantityProviderRegistrySource::ResolvedPlan
+        || planned_realization_lane(capabilities.engine_id)? != realization
+    {
         return None;
     }
-    (planned_realization_lane(capabilities.engine_id)? == realization).then_some(capabilities)
+    if let fullmag_ir::BackendPlanIR::Fdm(fdm) = &plan.backend_plan {
+        capabilities.register_gpu_m1_accepted_live_preview(fdm);
+    }
+    Some(capabilities)
 }
 
 fn planned_realization_lane(engine: fullmag_runner::RuntimeEngineId) -> Option<&'static str> {

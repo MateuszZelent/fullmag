@@ -13,6 +13,7 @@
 #include "cpu/mfem/runtime/aos_field.hpp"
 #include "cpu/mfem/runtime/mfem_host_access.hpp"
 #include "fem_common.hpp"
+#include "gpu/cuda/demag_fem_bem/fem_bem_dispatch.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 #include "gpu/cuda/transfer/transfer_audit.hpp"
 
@@ -78,6 +79,86 @@ bool can_use_packed_gpu_transfer(const Context &ctx)
              gpu.packed_field_download.dof_len == gpu.lifecycle.dof_len));
 }
 
+bool all_regional_drives_constant(const Context &ctx)
+{
+    return !ctx.zeeman.regional_drives.empty() &&
+        std::all_of(
+            ctx.zeeman.regional_drives.begin(),
+            ctx.zeeman.regional_drives.end(),
+            [](const RegionalFieldDriveRuntime &drive) {
+                return drive.waveform.kind == FULLMAG_FEM_TIME_CONSTANT;
+            });
+}
+
+const std::vector<double> *fresh_static_gpu_observable_host_source(
+    const Context &ctx,
+    fullmag_fem_observable observable,
+    uint64_t expected_len)
+{
+    const size_t expected_size = static_cast<size_t>(expected_len);
+    switch (observable) {
+        case FULLMAG_FEM_OBSERVABLE_H_EXT:
+            if (ctx.zeeman.has_external_field &&
+                ctx.zeeman.h_ext_xyz.size() == expected_size) {
+                return &ctx.zeeman.h_ext_xyz;
+            }
+            return nullptr;
+        case FULLMAG_FEM_OBSERVABLE_H_OE:
+            if (ctx.oersted.has_stage_callback) {
+                return nullptr;
+            }
+            if (ctx.oersted.has_explicit_field &&
+                ctx.oersted.h_xyz.size() == expected_size) {
+                return &ctx.oersted.h_xyz;
+            }
+            if (ctx.oersted.has_cylinder &&
+                ctx.oersted.time_dep_kind == 0u &&
+                ctx.oersted.materialized_valid &&
+                ctx.oersted.h_xyz.size() == expected_size) {
+                return &ctx.oersted.h_xyz;
+            }
+            return nullptr;
+        case FULLMAG_FEM_OBSERVABLE_H_DRIVE:
+            if (all_regional_drives_constant(ctx) &&
+                ctx.zeeman.regional_drives.size() ==
+                    ctx.gpu_state.device.fields.regional_drive_count) {
+                if (!ctx.zeeman.h_drive_materialized ||
+                    ctx.zeeman.last_materialized_revision != ctx.zeeman.regional_drive_revision ||
+                    ctx.zeeman.h_drive_xyz.size() != expected_size) {
+                    materialize_regional_field_drive(
+                        const_cast<Context &>(ctx),
+                        ctx.state.current_time);
+                }
+                if (ctx.zeeman.h_drive_materialized &&
+                    ctx.zeeman.h_drive_xyz.size() == expected_size) {
+                    return &ctx.zeeman.h_drive_xyz;
+                }
+            }
+            return nullptr;
+        default:
+            return nullptr;
+    }
+}
+
+bool static_gpu_observable_is_disabled_zero(
+    const Context &ctx,
+    fullmag_fem_observable observable)
+{
+    switch (observable) {
+        case FULLMAG_FEM_OBSERVABLE_H_EXT:
+            return !ctx.zeeman.has_external_field;
+        case FULLMAG_FEM_OBSERVABLE_H_DRIVE:
+            return ctx.zeeman.regional_drives.empty() &&
+                ctx.gpu_state.device.fields.regional_drive_count == 0u;
+        case FULLMAG_FEM_OBSERVABLE_H_OE:
+            return !ctx.oersted.has_cylinder &&
+                !ctx.oersted.has_explicit_field &&
+                !ctx.oersted.has_stage_callback;
+        default:
+            return false;
+    }
+}
+
 int copy_torque_observable_f64(
     const Context &ctx,
     double *out_xyz,
@@ -90,13 +171,13 @@ int copy_torque_observable_f64(
         return FULLMAG_FEM_ERR_INVALID;
     }
 
-    std::vector<double> gpu_h_eff;
     const std::vector<double> *h_source = nullptr;
     if (ctx.gpu_state.device.lifecycle.allocated) {
         if (!ctx.gpu_state.device.fields.accepted_observables_valid) {
             error = "GPU accepted-endpoint observable cache is invalid; refresh a snapshot before reading torque";
             return FULLMAG_FEM_ERR_INVALID;
         }
+        auto &gpu_h_eff = ctx.gpu_state.device.host_download_scratch;
         const bool downloaded = can_use_packed_gpu_transfer(ctx)
             ? gpu_state_download_component_aos_packed(
                   const_cast<FemGpuState &>(ctx.gpu_state.device),
@@ -444,7 +525,19 @@ int context_copy_field_f64(
                 error = "GPU accepted-endpoint observable cache is invalid; refresh a snapshot before reading fields";
                 return FULLMAG_FEM_ERR_INVALID;
             }
-            std::vector<double> tmp;
+            if (const auto *static_host =
+                    fresh_static_gpu_observable_host_source(ctx, observable, out_len)) {
+                std::memcpy(
+                    out_xyz,
+                    static_host->data(),
+                    static_cast<size_t>(sizeof(double) * out_len));
+                return FULLMAG_FEM_OK;
+            }
+            if (static_gpu_observable_is_disabled_zero(ctx, observable)) {
+                std::memset(out_xyz, 0, static_cast<size_t>(sizeof(double) * out_len));
+                return FULLMAG_FEM_OK;
+            }
+            auto &tmp = ctx.gpu_state.device.host_download_scratch;
             const bool downloaded = can_use_packed_gpu_transfer(ctx)
                 ? gpu_state_download_component_aos_packed(
                       const_cast<FemGpuState &>(ctx.gpu_state.device),
@@ -606,7 +699,7 @@ int context_copy_linearization_field_f64(
             error = "GPU accepted-endpoint observable cache is invalid; refresh a snapshot before reading linearization fields";
             return FULLMAG_FEM_ERR_INVALID;
         }
-        std::vector<double> tmp;
+        auto &tmp = ctx.gpu_state.device.host_download_scratch;
         const bool downloaded = can_use_packed_gpu_transfer(ctx)
             ? gpu_state_download_component_aos_packed(
                   const_cast<FemGpuState &>(ctx.gpu_state.device),
@@ -693,13 +786,18 @@ int context_upload_magnetization_f64(
     }
     ctx.state.m_xyz = std::move(uploaded_m);
     ctx.relaxation.cached_current_stats_valid = false;
+    ctx.relaxation.tangent_plane_prev_direction_xyz.clear();
     ctx.stepper.workspace.fsal_valid = false;
     ctx.adaptive_dt.prev_error_norm = 1.0;
     ctx.adaptive_dt.has_prev_error_norm = false;
     ctx.demag.cache_valid = false;
     ctx.demag.last_refresh_time = -1.0;
+    gpu_demag_fem_bem_predictor_invalidate(ctx);
 
 #if FULLMAG_HAS_MFEM_STACK
+    if (ctx.demag_fem_bem.workspace != nullptr) {
+        ctx.demag_fem_bem.workspace->fresh_initial_guess_required = true;
+    }
     if (strict_gpu_demag_upload_path(ctx)) {
         ctx.thermal_brown.sigma = 0.0;
         std::fill(ctx.thermal_brown.h_xyz.begin(), ctx.thermal_brown.h_xyz.end(), 0.0);

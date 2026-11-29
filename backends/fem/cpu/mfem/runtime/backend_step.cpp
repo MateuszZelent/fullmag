@@ -503,7 +503,8 @@ int run_backend_relaxation_step(
                 0.0);
             return FULLMAG_FEM_ERR_INTERNAL;
         }
-        if (algorithm == FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB) {
+        if (algorithm == FULLMAG_FEM_RELAX_PROJECTED_GRADIENT_BB ||
+            algorithm == FULLMAG_FEM_RELAX_NONLINEAR_CG) {
             GpuBbExchangeMassStatus bb_status{};
             gpu_bb_exchange_mass_resolve(ctx, bb_status);
             if (bb_status.requested_policy == 2u && !bb_status.resolved_enabled) {

@@ -129,6 +129,21 @@ pub struct CapturedSolverObservables {
 pub fn capture_solver_observables(
     update: &crate::types::StepUpdate,
 ) -> Result<Option<CapturedSolverObservables>, String> {
+    capture_solver_observables_for(update, false)
+}
+
+/// Capture demand-driven solver fields for the accepted worker's live frame.
+/// Transport fields are already cell-centred on the single-grid FDM carrier.
+pub fn capture_live_solver_observables(
+    update: &crate::types::StepUpdate,
+) -> Result<Option<CapturedSolverObservables>, String> {
+    capture_solver_observables_for(update, true)
+}
+
+fn capture_solver_observables_for(
+    update: &crate::types::StepUpdate,
+    include_live_m1: bool,
+) -> Result<Option<CapturedSolverObservables>, String> {
     let (Some(carrier), Some(m)) =
         (update.magnetization_carrier.as_ref(), update.magnetization.as_ref())
     else { return Ok(None); };
@@ -147,6 +162,7 @@ pub fn capture_solver_observables(
     };
     let mut seen = BTreeSet::new();
     let mut fields = Vec::new();
+    let materializable = crate::quantities::field_materialization_quantity_ids();
     for snapshot in update.cached_preview_fields.iter().flatten().chain(update.preview_field.iter()) {
         let Ok(id) = crate::quantities::normalized_quantity_name(&snapshot.quantity) else { continue; };
         if seen.contains(id) || snapshot.source_step != carrier.source_clock.accepted_step
@@ -156,9 +172,15 @@ pub fn capture_solver_observables(
         if id == "m" && (snapshot.vector_field_values.len() != m.len()
             || snapshot.vector_field_values.iter().zip(m).any(|(left, right)| left.to_bits() != right.to_bits()))
         { return Err("captured field generation has a different magnetization payload".into()); }
-        if !crate::quantities::field_materialization_quantity_ids().contains(&id)
-            || !matches!(spec.shape, QuantityShape::VectorField | QuantityShape::SpatialScalar)
-        { continue; }
+        let terminal_field = materializable.contains(&id)
+            && matches!(spec.shape, QuantityShape::VectorField | QuantityShape::SpatialScalar);
+        let live_transport_field = include_live_m1
+            && backend == "fdm"
+            && snapshot.spatial_kind == "grid"
+            && crate::capabilities::GPU_M1_LIVE_PREVIEW_FIELDS.contains(&id);
+        if !terminal_field && !live_transport_field {
+            continue;
+        }
         let Ok(mut complete) = fields_from_preview(vec![snapshot.clone()], &[id],
             carrier.layout.clone(), carrier_id, role, m.len() / 3, carrier.source_clock)
         else { continue; };

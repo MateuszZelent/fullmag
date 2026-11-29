@@ -25,6 +25,7 @@
 #include "cpu/mfem/interactions/demag_poisson_transfer.hpp"
 #include "gpu/cuda/demag_poisson/operators.hpp"
 #include "gpu/cuda/demag_poisson/hypre_device_solver.hpp"
+#include "gpu/cuda/demag_poisson/hypre_validation_policy.hpp"
 #include "gpu/cuda/demag_poisson/poisson.hpp"
 #include "gpu/cuda/demag_poisson/stage_compute.hpp"
 #include "gpu/cuda/runtime/hypre_device_policy.hpp"
@@ -1776,6 +1777,9 @@ void element_evaluation_thread_requests_preserve_p2_recovery_and_dmi() {
                          error, "bulk DMI thread-request regression");
             check(workspace->element_parallel_active == expected_parallel,
                   "bulk DMI respects actual provider safety, not requested threads alone");
+            check(workspace->interfacial_csr_cache.valid &&
+                      workspace->bulk_csr_cache.valid,
+                  "P1 CPU DMI must cache and reuse preassembled CSR operators");
             if (requested == 1 && repeat == 0) {
                 reference_recovery = recovery;
                 reference_visual = ctx.demag.h_visual_xyz;
@@ -2875,6 +2879,45 @@ void mixed_p1_gpu_rhs_and_magnetic_recovery_match_cpu_mfem() {
 std::vector<double> smooth_magnetization(mfem::Mesh &mesh, double direction_scale);
 
 void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
+    struct ScopedStrictCertEnv {
+        bool had_value = false;
+        std::string old_value;
+        ScopedStrictCertEnv() {
+            if (const char *v = std::getenv(fullmag::fem::kDemagGpuStrictResidualCertEnv)) {
+                had_value = true;
+                old_value = v;
+            }
+            unset();
+        }
+        ~ScopedStrictCertEnv() {
+#if defined(_WIN32)
+            _putenv_s(fullmag::fem::kDemagGpuStrictResidualCertEnv,
+                      had_value ? old_value.c_str() : "");
+#else
+            if (had_value) {
+                setenv(fullmag::fem::kDemagGpuStrictResidualCertEnv, old_value.c_str(), 1);
+            } else {
+                unsetenv(fullmag::fem::kDemagGpuStrictResidualCertEnv);
+            }
+#endif
+        }
+        void set(const char *value) const {
+#if defined(_WIN32)
+            _putenv_s(fullmag::fem::kDemagGpuStrictResidualCertEnv, value);
+#else
+            setenv(fullmag::fem::kDemagGpuStrictResidualCertEnv, value, 1);
+#endif
+        }
+        void unset() const {
+#if defined(_WIN32)
+            _putenv_s(fullmag::fem::kDemagGpuStrictResidualCertEnv, "");
+#else
+            unsetenv(fullmag::fem::kDemagGpuStrictResidualCertEnv);
+#endif
+        }
+    };
+    ScopedStrictCertEnv strict_cert_env;
+
     int device_count = 0;
     check(cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0,
           "managed mixed-P1 GPU Poisson contract requires a CUDA device");
@@ -3097,6 +3140,71 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
               gpu_workspace->fresh_zero_guess_count == 1u &&
               gpu_workspace->warm_start_count == 1u,
           "mixed-P1 GPU Poisson build/upload/setup/fresh/warm counters must each be one");
+    // Hot-stage RK Krylov solve on already-converged potential: zero host
+    // control fences and 0-iteration Euclidean two-norm warm-start short-circuit.
+    {
+        fullmag::fem::GpuDemagApplyRequest rk_req{};
+        rk_req.reset_initial_solution = false;
+        rk_req.evaluation_mode = fullmag::fem::GpuDemagEvaluationMode::FieldOnly;
+        rk_req.purpose = fullmag::fem::GpuDemagSolvePurpose::IntermediateRkStage;
+        rk_req.has_stage_time = true;
+        rk_req.stage_time_s = 1.0e-13;
+        rk_req.step_dt_s = 1.0e-13;
+        const auto rk_before = fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        {
+            fullmag::fem::TransferAuditScope hot_loop(
+                ctx.transfer_audit.audit,
+                fullmag::fem::TransferAuditScopeKind::HotLoop);
+            error.clear();
+            check_result(fullmag::fem::compute_device_demag_for_device_stage(
+                             ctx, ctx.gpu_state.device.magnetization.m, nullptr, rk_req, error),
+                         error, "mixed CUDA/Hypre IntermediateRkStage warm-start solve");
+        }
+        check(cudaDeviceSynchronize() == cudaSuccess,
+              "mixed-P1 IntermediateRkStage sync");
+        const auto rk_after = fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        check(rk_after.hot_loop_control_scalar_host_sync_count -
+                      rk_before.hot_loop_control_scalar_host_sync_count ==
+                  0u &&
+                  rk_after.hot_loop_control_scalar_d2h_bytes -
+                      rk_before.hot_loop_control_scalar_d2h_bytes ==
+                      0u,
+              "mixed-P1 converged IntermediateRkStage Krylov solve must execute zero control fences");
+        std::fprintf(
+            stderr,
+            "mixed_p1_gpu_warm_start_iters: bc=%d warm=%d residual=%.17g\n",
+            ctx.demag.realization,
+            ctx.poisson_demag.last_iterations,
+            ctx.poisson_demag.last_residual);
+        check(ctx.poisson_demag.last_iterations <= 1,
+              "mixed-P1 warm-start Krylov solve on identical state must converge in <= 1 iteration");
+
+        // Strict audit env restores 1 fence / 16 B certification on IntermediateRkStage.
+        strict_cert_env.set("1");
+        const auto strict_before =
+            fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        {
+            fullmag::fem::TransferAuditScope hot_loop(
+                ctx.transfer_audit.audit,
+                fullmag::fem::TransferAuditScopeKind::HotLoop);
+            error.clear();
+            check_result(fullmag::fem::compute_device_demag_for_device_stage(
+                             ctx, ctx.gpu_state.device.magnetization.m, nullptr, rk_req, error),
+                         error, "mixed CUDA/Hypre strict-audit IntermediateRkStage solve");
+        }
+        check(cudaDeviceSynchronize() == cudaSuccess,
+              "mixed-P1 strict-audit IntermediateRkStage sync");
+        const auto strict_after =
+            fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        strict_cert_env.unset();
+        check(strict_after.hot_loop_control_scalar_host_sync_count -
+                      strict_before.hot_loop_control_scalar_host_sync_count ==
+                  1u &&
+                  strict_after.hot_loop_control_scalar_d2h_bytes -
+                      strict_before.hot_loop_control_scalar_d2h_bytes ==
+                      2u * sizeof(double),
+              "mixed-P1 strict audit env must restore 1-fence certification on IntermediateRkStage");
+    }
     if (index == 0u) {
         fullmag::fem::gpu_demag_poisson_destroy(ctx);
         ctx.demag.solver.preconditioner = FULLMAG_FEM_PRECONDITIONER_AMG;
@@ -3226,6 +3334,79 @@ void mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step() {
         std::printf(
             "gpu_independent_residual_corruption_rejected rows=%d residual=%.17g\n",
             validation_rows, independently_checked_residual);
+
+        // When cuDSS direct solver is available via Auto strategy, normal
+        // ObservableRefresh solves skip redundant SpMV/host-fence certification,
+        // while FULLMAG_FEM_DEMAG_STRICT_RESIDUAL_CERT=1 restores it.
+        fullmag::fem::gpu_demag_poisson_destroy(ctx);
+        ctx.poisson_demag.gpu_solver_strategy = fullmag::fem::GpuDemagSolverStrategy::Auto;
+        error.clear();
+        check_result(fullmag::fem::gpu_demag_poisson_initialize(ctx, error), error,
+                     "mixed CUDA Auto Poisson workspace initialization");
+        if (fullmag::fem::gpu_demag_poisson_linear_solver(ctx) ==
+            fullmag::fem::GpuDemagPoissonLinearSolver::CudssDirect) {
+            const auto cudss_before =
+                fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+            {
+                fullmag::fem::TransferAuditScope hot_loop(
+                    ctx.transfer_audit.audit,
+                    fullmag::fem::TransferAuditScopeKind::HotLoop);
+                error.clear();
+                check_result(fullmag::fem::compute_device_demag_for_device_stage(
+                                 ctx, ctx.gpu_state.device.magnetization.m, nullptr, error),
+                             error, "mixed cuDSS direct ObservableRefresh solve");
+            }
+            check(cudaDeviceSynchronize() == cudaSuccess,
+                  "mixed cuDSS direct solve sync");
+            const auto cudss_after =
+                fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+            check(cudss_after.hot_loop_control_scalar_host_sync_count -
+                          cudss_before.hot_loop_control_scalar_host_sync_count ==
+                      0u &&
+                      cudss_after.hot_loop_control_scalar_d2h_bytes -
+                          cudss_before.hot_loop_control_scalar_d2h_bytes ==
+                          0u,
+                  "mixed cuDSS direct ObservableRefresh solve must execute zero control fences");
+            std::vector<double> cudss_field;
+            check_result(fullmag::fem::gpu_state_download_component_aos(
+                             ctx.gpu_state.device,
+                             ctx.gpu_state.device.fields.h_demag,
+                             cudss_field,
+                             ctx.transfer_audit.audit,
+                             "mixed-P1 cuDSS demag parity field",
+                             error),
+                         error, "mixed cuDSS H_demag readback");
+            for (size_t i = 0; i < cpu_field.size(); ++i) {
+                const double scale = std::max(1.0, std::fabs(cpu_field[i]));
+                check_near(cudss_field[i], cpu_field[i], 2.0e-9 * scale,
+                           "mixed-P1 cuDSS direct H_demag must match CPU/MFEM");
+            }
+
+            strict_cert_env.set("1");
+            const auto cudss_strict_before =
+                fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+            {
+                fullmag::fem::TransferAuditScope hot_loop(
+                    ctx.transfer_audit.audit,
+                    fullmag::fem::TransferAuditScopeKind::HotLoop);
+                error.clear();
+                check_result(fullmag::fem::compute_device_demag_for_device_stage(
+                                 ctx, ctx.gpu_state.device.magnetization.m, nullptr, error),
+                             error, "mixed cuDSS strict-audit solve");
+            }
+            check(cudaDeviceSynchronize() == cudaSuccess,
+                  "mixed cuDSS strict-audit solve sync");
+            const auto cudss_strict_after =
+                fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+            strict_cert_env.unset();
+            check(cudss_strict_after.hot_loop_control_scalar_host_sync_count -
+                          cudss_strict_before.hot_loop_control_scalar_host_sync_count ==
+                      1u &&
+                      cudss_strict_after.hot_loop_control_scalar_d2h_bytes -
+                          cudss_strict_before.hot_loop_control_scalar_d2h_bytes ==
+                          2u * sizeof(double),
+                  "mixed cuDSS strict audit env must restore 1-fence certification");
+        }
     }
     fullmag::fem::gpu_demag_poisson_destroy(ctx);
     fullmag::fem::gpu_state_destroy(ctx.gpu_state.device);
@@ -4906,6 +5087,15 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--regional-gpu") {
         run_regional_marker_gpu_contract();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--wave2-gpu-poisson-only") {
+#if FULLMAG_HAS_MFEM_STACK
+        run_contract_case("element_evaluation_thread_requests_preserve_p2_recovery_and_dmi", element_evaluation_thread_requests_preserve_p2_recovery_and_dmi);
+#endif
+#if FULLMAG_HAS_MFEM_STACK && FULLMAG_HAS_CUDA_RUNTIME && defined(MFEM_USE_MPI)
+        run_contract_case("mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step", mixed_p1_gpu_robin_and_dirichlet_device_hypre_match_cpu_one_step);
+#endif
         return 0;
     }
     if (argc != 1) return 1;

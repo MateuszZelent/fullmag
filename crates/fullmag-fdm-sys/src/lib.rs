@@ -554,6 +554,22 @@ pub struct fullmag_fdm_plan_desc_v2 {
     pub exchange_face_len: u64,
 }
 
+pub const FULLMAG_FDM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_hysteresis_stage_config_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub has_external_field: i32,
+    pub disable_precession: i32,
+    pub has_time_policy: i32,
+    pub reserved0: u32,
+    pub external_field_am: [f64; 3],
+    pub dt_seconds: f64,
+    pub time_policy: fullmag_fdm_time_policy_desc_v2,
+}
+
 pub const FULLMAG_FDM_EXCHANGE_OPERATOR_UNIFORM: u32 = 0;
 pub const FULLMAG_FDM_EXCHANGE_OPERATOR_FACES: u32 = 1;
 
@@ -844,6 +860,27 @@ pub struct fullmag_fdm_step_stats {
     pub multilayer_forward_fft_count: u64,
     pub multilayer_inverse_fft_count: u64,
     pub multilayer_pair_accumulation_count: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct fullmag_fdm_multilayer_layer_scalars_v1 {
+    pub e_ex: f64,
+    pub e_demag: f64,
+    pub e_ext: f64,
+    pub e_ani: f64,
+    pub e_dmi: f64,
+    pub e_rotated_dmi: f64,
+    pub e_total: f64,
+    pub mx: f64,
+    pub my: f64,
+    pub mz: f64,
+    pub m_weight: f64,
+    pub max_torque_apm: f64,
+    pub max_rhs_per_s: f64,
+    pub max_h_eff: f64,
+    pub max_h_demag: f64,
+    pub active_cell_count: u64,
 }
 
 pub const FULLMAG_FDM_ADAPTIVE_ATTEMPT_ABI_V1: u32 = 1;
@@ -1962,6 +1999,8 @@ pub struct fullmag_fdm_cpu_oersted_abi_layout_v1 {
 extern "C" {
     pub fn fullmag_fdm_is_available() -> i32;
 
+    pub fn fullmag_fdm_set_thread_cuda_device(ordinal: i32);
+
     pub fn fullmag_fdm_capability_bits_v1() -> u64;
 
     pub fn fullmag_fdm_backend_create(
@@ -2021,6 +2060,11 @@ extern "C" {
         handle: *mut fullmag_fdm_backend,
         field_xyz: *const f64,
         field_len: u64,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
+        handle: *mut fullmag_fdm_backend,
+        config: *const fullmag_fdm_hysteresis_stage_config_v1,
     ) -> i32;
 
     pub fn fullmag_fdm_backend_set_regional_field_drives_v1(
@@ -2239,6 +2283,12 @@ extern "C" {
         handle: *mut fullmag_fdm_backend, op: u32, lambda: f64,
         layer_scalars: *mut f64, scalar_count: u64,
     ) -> ::std::os::raw::c_int;
+
+    pub fn fullmag_fdm_multilayer_snapshot_scalars_v1(
+        handle: *mut fullmag_fdm_backend,
+        out_layers: *mut fullmag_fdm_multilayer_layer_scalars_v1,
+        layer_count: u32,
+    ) -> i32;
 
     pub fn fullmag_fdm_backend_single_layer_bb_v1(
         handle: *mut fullmag_fdm_backend, op: u32, lambda: f64,
@@ -3558,5 +3608,76 @@ mod tests {
             offset_of!(fullmag_fdm_plan_desc, frozen_reference_len)
                 > offset_of!(fullmag_fdm_plan_desc, frozen_reference_xyz)
         );
+    }
+
+    #[test]
+    fn multilayer_layer_scalars_v1_has_frozen_layout_and_ffi_symbol() {
+        assert_eq!(size_of::<fullmag_fdm_multilayer_layer_scalars_v1>(), 128);
+        assert_eq!(align_of::<fullmag_fdm_multilayer_layer_scalars_v1>(), 8);
+        assert_eq!(offset_of!(fullmag_fdm_multilayer_layer_scalars_v1, e_ex), 0);
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_layer_scalars_v1, e_total),
+            48
+        );
+        assert_eq!(offset_of!(fullmag_fdm_multilayer_layer_scalars_v1, mx), 56);
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_layer_scalars_v1, max_torque_apm),
+            88
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_layer_scalars_v1, active_cell_count),
+            120
+        );
+        let _snapshot: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *mut fullmag_fdm_multilayer_layer_scalars_v1,
+            u32,
+        ) -> i32 = fullmag_fdm_multilayer_snapshot_scalars_v1;
+    }
+
+    #[test]
+    fn hysteresis_stage_config_v1_layout_is_explicitly_packed() {
+        assert_eq!(FULLMAG_FDM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION, 1);
+        assert_eq!(align_of::<fullmag_fdm_hysteresis_stage_config_v1>(), 8);
+        assert_eq!(
+            offset_of!(fullmag_fdm_hysteresis_stage_config_v1, abi_version),
+            0
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_hysteresis_stage_config_v1, struct_size),
+            4
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_hysteresis_stage_config_v1, has_external_field),
+            8
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_hysteresis_stage_config_v1, disable_precession),
+            12
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_hysteresis_stage_config_v1, has_time_policy),
+            16
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_hysteresis_stage_config_v1, reserved0),
+            20
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_hysteresis_stage_config_v1, external_field_am),
+            24
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_hysteresis_stage_config_v1, dt_seconds),
+            48
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_hysteresis_stage_config_v1, time_policy),
+            56
+        );
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_fdm_hysteresis_stage_config_v1,
+        ) -> i32 = fullmag_fdm_backend_reconfigure_hysteresis_stage_v1;
     }
 }

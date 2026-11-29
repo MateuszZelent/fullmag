@@ -55,11 +55,13 @@ bool fem_bem_forced_serial_solver()
 bool should_use_hypre_fem_bem_solver()
 {
     if (fem_bem_forced_hypre_solver()) {
+        ensure_mpi_initialized();
         return true;
     }
     if (fem_bem_forced_serial_solver()) {
         return false;
     }
+    ensure_mpi_initialized();
     int initialized = 0;
     MPI_Initialized(&initialized);
     return initialized != 0;
@@ -195,11 +197,13 @@ bool solve_demag_fem_bem_sparse_system(
     iterations = 0;
     residual = 0.0;
 #ifdef MFEM_USE_MPI
+    if (!fem_bem_forced_serial_solver()) {
+        ensure_mpi_initialized();
+    }
     if (!should_use_hypre_fem_bem_solver()) {
         return solve_demag_fem_bem_serial_system(
             ctx, op, rhs, solution, iterations, residual, error);
     }
-    ensure_mpi_initialized();
     const HYPRE_BigInt glob_size = static_cast<HYPRE_BigInt>(op.NumRows());
     HYPRE_BigInt row_starts[2] = {0, glob_size};
 
