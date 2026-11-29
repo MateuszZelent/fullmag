@@ -1,7 +1,7 @@
 {
   "document": {
     "path": "public_docs/site/numerical-methods/performance/fdm-transport-acceleration.md",
-    "reviewed_revision": "752450f8d259ab97c76c36fe666d5474b02abe9a",
+    "reviewed_revision": "8450cc4dbe7acd3fe1bfae6b8dbbb003d34dd53a",
     "source_of_truth": "Current repository CUDA FDM transport backend declarations and verified A/B audit evidence."
   },
   "backend_matrix": [
