@@ -376,6 +376,68 @@ FrequencyDomainStatus apply_right_preconditioner(
     return FrequencyDomainStatus::ok;
 }
 
+struct GmresKrylovWorkspace {
+    std::vector<double> basis;
+    std::vector<double> preconditioned_basis;
+    std::vector<double> h;
+    std::vector<double> cs;
+    std::vector<double> sn;
+    std::vector<double> g;
+    std::vector<double> y;
+    std::vector<double> w;
+    std::vector<double> preconditioner_workspace;
+    std::vector<double> complex_stiffness_imag;
+    std::vector<double> complex_mass_imag;
+
+    void ensure_complex_operator_buffers(std::size_t n_size)
+    {
+        if (complex_stiffness_imag.size() < n_size) {
+            complex_stiffness_imag.resize(n_size, 0.0);
+        }
+        if (complex_mass_imag.size() < n_size) {
+            complex_mass_imag.resize(n_size, 0.0);
+        }
+    }
+
+    void ensure_gmres_buffers(
+        std::size_t basis_size,
+        std::size_t preconditioned_basis_size,
+        bool need_preconditioned_basis,
+        std::size_t hessenberg_size,
+        std::size_t restart_size,
+        std::size_t restart_plus_one_size,
+        std::size_t block_size)
+    {
+        if (basis.size() < basis_size) {
+            basis.resize(basis_size, 0.0);
+        }
+        if (need_preconditioned_basis && preconditioned_basis.size() < preconditioned_basis_size) {
+            preconditioned_basis.resize(preconditioned_basis_size, 0.0);
+        }
+        if (h.size() < hessenberg_size) {
+            h.resize(hessenberg_size, 0.0);
+        }
+        if (cs.size() < restart_size) {
+            cs.resize(restart_size, 0.0);
+        }
+        if (sn.size() < restart_size) {
+            sn.resize(restart_size, 0.0);
+        }
+        if (g.size() < restart_plus_one_size) {
+            g.resize(restart_plus_one_size, 0.0);
+        }
+        if (y.size() < restart_size) {
+            y.resize(restart_size, 0.0);
+        }
+        if (w.size() < block_size) {
+            w.resize(block_size, 0.0);
+        }
+        if (preconditioner_workspace.size() < block_size) {
+            preconditioner_workspace.resize(block_size, 0.0);
+        }
+    }
+};
+
 FrequencyDomainStatus apply_block_operator(
     const ProductionCpuDrivenResponseProblem &problem,
     ProductionCpuDrivenResponseResult *result,
@@ -385,6 +447,7 @@ FrequencyDomainStatus apply_block_operator(
     std::vector<double> &stiffness_workspace,
     std::vector<double> &mass_workspace,
     std::vector<double> &projection_workspace,
+    GmresKrylovWorkspace &krylov_workspace,
     char error_message[128]) noexcept
 {
     const std::uint64_t n = problem.tangent_dof_count;
@@ -460,8 +523,9 @@ FrequencyDomainStatus apply_block_operator(
             copy_error(error_message, "production CPU frequency response complex operator requires both stiffness and mass callbacks");
             return FrequencyDomainStatus::validation_error;
         }
-        std::vector<double> stiffness_imag(n_size);
-        std::vector<double> mass_imag(n_size);
+        krylov_workspace.ensure_complex_operator_buffers(n_size);
+        std::vector<double> &stiffness_imag = krylov_workspace.complex_stiffness_imag;
+        std::vector<double> &mass_imag = krylov_workspace.complex_mass_imag;
         if (result != nullptr) {
             ++result->complex_stiffness_apply_count;
         }
@@ -608,6 +672,7 @@ FrequencyDomainStatus compute_residual(
     std::vector<double> &stiffness_workspace,
     std::vector<double> &mass_workspace,
     std::vector<double> &projection_workspace,
+    GmresKrylovWorkspace &krylov_workspace,
     double &residual_l2,
     char error_message[128]) noexcept
 {
@@ -632,6 +697,7 @@ FrequencyDomainStatus compute_residual(
         stiffness_workspace,
         mass_workspace,
         projection_workspace,
+        krylov_workspace,
         error_message);
     if (status != FrequencyDomainStatus::ok) {
         return status;
@@ -654,6 +720,7 @@ FrequencyDomainStatus compute_right_preconditioner_probe(
     std::vector<double> &stiffness_workspace,
     std::vector<double> &mass_workspace,
     std::vector<double> &projection_workspace,
+    GmresKrylovWorkspace &krylov_workspace,
     double &probe_residual_l2,
     double &probe_relative_residual_l2,
     char error_message[128]) noexcept
@@ -688,6 +755,7 @@ FrequencyDomainStatus compute_right_preconditioner_probe(
         stiffness_workspace,
         mass_workspace,
         projection_workspace,
+        krylov_workspace,
         error_message);
     if (operator_status != FrequencyDomainStatus::ok) {
         return operator_status;
@@ -712,6 +780,7 @@ FrequencyDomainStatus solve_frequency_gmres(
     std::vector<double> &stiffness_workspace,
     std::vector<double> &mass_workspace,
     std::vector<double> &projection_workspace,
+    GmresKrylovWorkspace &krylov_workspace,
     double &rhs_l2_norm,
     double &initial_residual_l2_norm,
     double &initial_relative_residual_l2_norm,
@@ -805,6 +874,7 @@ FrequencyDomainStatus solve_frequency_gmres(
         stiffness_workspace,
         mass_workspace,
         projection_workspace,
+        krylov_workspace,
         residual_l2,
         error_message);
     if (status != FrequencyDomainStatus::ok) {
@@ -831,15 +901,24 @@ FrequencyDomainStatus solve_frequency_gmres(
         return FrequencyDomainStatus::ok;
     }
 
-    std::vector<double> basis(basis_size, 0.0);
-    std::vector<double> preconditioned_basis(preconditioned_basis_size, 0.0);
-    std::vector<double> h(hessenberg_size, 0.0);
-    std::vector<double> cs(restart_size, 0.0);
-    std::vector<double> sn(restart_size, 0.0);
-    std::vector<double> g(restart_plus_one_size, 0.0);
-    std::vector<double> y(restart_size, 0.0);
-    std::vector<double> w(block_size, 0.0);
-    std::vector<double> preconditioner_workspace(block_size, 0.0);
+    const bool need_preconditioned_basis = problem.apply_right_preconditioner != nullptr;
+    krylov_workspace.ensure_gmres_buffers(
+        basis_size,
+        preconditioned_basis_size,
+        need_preconditioned_basis,
+        hessenberg_size,
+        restart_size,
+        restart_plus_one_size,
+        block_size);
+    std::vector<double> &basis = krylov_workspace.basis;
+    std::vector<double> &preconditioned_basis = krylov_workspace.preconditioned_basis;
+    std::vector<double> &h = krylov_workspace.h;
+    std::vector<double> &cs = krylov_workspace.cs;
+    std::vector<double> &sn = krylov_workspace.sn;
+    std::vector<double> &g = krylov_workspace.g;
+    std::vector<double> &y = krylov_workspace.y;
+    std::vector<double> &w = krylov_workspace.w;
+    std::vector<double> &preconditioner_workspace = krylov_workspace.preconditioner_workspace;
 
     while (iteration_count < problem.max_iterations) {
         if (problem.cancel_requested != nullptr &&
@@ -855,10 +934,10 @@ FrequencyDomainStatus solve_frequency_gmres(
         for (std::uint64_t row = 0; row < block_count; ++row) {
             basis[row] = residual[row] / beta;
         }
-        std::fill(h.begin(), h.end(), 0.0);
-        std::fill(cs.begin(), cs.end(), 0.0);
-        std::fill(sn.begin(), sn.end(), 0.0);
-        std::fill(g.begin(), g.end(), 0.0);
+        std::fill_n(h.begin(), hessenberg_size, 0.0);
+        std::fill_n(cs.begin(), restart_size, 0.0);
+        std::fill_n(sn.begin(), restart_size, 0.0);
+        std::fill_n(g.begin(), restart_plus_one_size, 0.0);
         g[0] = beta;
 
         std::uint64_t used_columns = 0;
@@ -890,6 +969,7 @@ FrequencyDomainStatus solve_frequency_gmres(
                 stiffness_workspace,
                 mass_workspace,
                 projection_workspace,
+                krylov_workspace,
                 error_message);
             if (status != FrequencyDomainStatus::ok) {
                 return status;
@@ -973,7 +1053,7 @@ FrequencyDomainStatus solve_frequency_gmres(
             }
         }
 
-        std::fill(y.begin(), y.end(), 0.0);
+        std::fill_n(y.begin(), restart_size, 0.0);
         for (std::uint64_t i = used_columns; i > 0; --i) {
             const std::uint64_t row = i - 1;
             double sum = g[row];
@@ -1020,6 +1100,7 @@ FrequencyDomainStatus solve_frequency_gmres(
             stiffness_workspace,
             mass_workspace,
             projection_workspace,
+            krylov_workspace,
             residual_l2,
             error_message);
         if (status != FrequencyDomainStatus::ok) {
@@ -1129,6 +1210,7 @@ FrequencyDomainStatus run_right_preconditioner_pilot(
     double frequency_hz,
     const std::vector<double> &rhs,
     std::uint64_t pilot_iterations,
+    GmresKrylovWorkspace &krylov_workspace,
     RightPreconditionerPilotMeasurement &measurement,
     char error_message[128]) noexcept
 {
@@ -1196,6 +1278,7 @@ FrequencyDomainStatus run_right_preconditioner_pilot(
         stiffness_workspace,
         mass_workspace,
         projection_workspace,
+        krylov_workspace,
         rhs_l2_norm,
         initial_residual_l2_norm,
         initial_relative_residual_l2_norm,
@@ -1382,6 +1465,9 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
     std::vector<double> projection_workspace(block_size, 0.0);
     std::vector<double> preconditioner_probe_workspace(block_size, 0.0);
     std::vector<double> preconditioned_rhs_probe(block_size, 0.0);
+    GmresKrylovWorkspace krylov_workspace{};
+    std::vector<double> relative_residual_history;
+    relative_residual_history.reserve(kProductionCpuGmresResidualHistoryCapacity);
     for (std::uint64_t row = 0; row < n; ++row) {
         const double drive_real = problem.drive_real[row];
         const double drive_imag = problem.drive_imag != nullptr ? problem.drive_imag[row] : 0.0;
@@ -1449,6 +1535,7 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
                     stiffness_workspace,
                     mass_workspace,
                     projection_workspace,
+                    krylov_workspace,
                     probe_residual_l2,
                     probe_relative_residual_l2,
                     out_result->error_message);
@@ -1479,6 +1566,7 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
                             frequency_hz,
                             rhs,
                             pilot_iterations,
+                            krylov_workspace,
                             primary_pilot,
                             out_result->error_message);
                     if (pilot_status != FrequencyDomainStatus::ok) {
@@ -1499,6 +1587,7 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
                             frequency_hz,
                             rhs,
                             pilot_iterations,
+                            krylov_workspace,
                             fallback_pilot,
                             out_result->error_message);
                         if (pilot_status != FrequencyDomainStatus::ok) {
@@ -1519,6 +1608,7 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
                         frequency_hz,
                         rhs,
                         pilot_iterations,
+                        krylov_workspace,
                         unpreconditioned_pilot,
                         out_result->error_message);
                     if (pilot_status != FrequencyDomainStatus::ok) {
@@ -1632,6 +1722,7 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
                                 stiffness_workspace,
                                 mass_workspace,
                                 projection_workspace,
+                                krylov_workspace,
                                 fallback_probe_residual_l2,
                                 fallback_probe_relative_residual_l2,
                                 out_result->error_message);
@@ -1680,7 +1771,7 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
         double last_tracked_relative_residual_l2 = 0.0;
         double last_recomputed_relative_residual_l2 = 0.0;
         std::uint64_t iteration_count = 0;
-        std::vector<double> relative_residual_history;
+        relative_residual_history.clear();
         const FrequencyDomainStatus status = solve_frequency_gmres(
             effective_problem,
             out_result,
@@ -1693,6 +1784,7 @@ FrequencyDomainStatus solve_production_cpu_driven_response(
             stiffness_workspace,
             mass_workspace,
             projection_workspace,
+            krylov_workspace,
             rhs_l2,
             initial_residual_l2,
             initial_relative_residual_l2,

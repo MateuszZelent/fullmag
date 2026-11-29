@@ -2586,6 +2586,34 @@ pub struct fullmag_fem_frequency_domain_driven_response_request {
     pub periodic_airbox_coupled_block_drive_imag_value_count: u64,
 }
 
+/// Backward-compatible bitfield encodings inside
+/// `fullmag_fem_frequency_domain_driven_response_request.reserved_contract_flags`
+/// (`0` = unspecified / use runtime default or environment fallback).
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK: u32 = 0x0000_000F;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT: u32 = 0;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_UNSPECIFIED: u32 = 0;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_AUTO: u32 = 1;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_GRAPH_DEMAG_COARSE: u32 = 2;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_DEMAG_COARSE: u32 = 3;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI: u32 = 4;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE: u32 = 5;
+
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK: u32 = 0x0000_00F0;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT: u32 = 4;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_UNSPECIFIED: u32 = 0;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_DEVICE: u32 = 1;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_HYBRID_CPU_POISSON: u32 = 2;
+
+pub const fn pack_driven_response_contract_flags(
+    preconditioner_variant: u32,
+    gpu_demag_mode: u32,
+) -> u32 {
+    ((preconditioner_variant << FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT)
+        & FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK)
+        | ((gpu_demag_mode << FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT)
+            & FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK)
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct fullmag_fem_frequency_domain_solve_result {
@@ -7074,6 +7102,50 @@ mod tests {
         assert!(
             std::mem::size_of::<fullmag_fem_frequency_domain_floquet_periodic_pair>()
                 <= std::mem::size_of::<Request>()
+        );
+    }
+
+    #[test]
+    fn frequency_domain_driven_response_solver_option_abi_fields_and_flags_layout() {
+        type Request = fullmag_fem_frequency_domain_driven_response_request;
+
+        let abi_version_off = std::mem::offset_of!(Request, abi_version);
+        let reserved_flags_off = std::mem::offset_of!(Request, reserved_contract_flags);
+        let struct_size_off = std::mem::offset_of!(Request, struct_size);
+        let rtol_off = std::mem::offset_of!(Request, solver_relative_tolerance);
+        let atol_off = std::mem::offset_of!(Request, solver_absolute_tolerance);
+        let max_iter_off = std::mem::offset_of!(Request, solver_max_iterations);
+        let restart_off = std::mem::offset_of!(Request, solver_restart_iterations);
+        let progress_off = std::mem::offset_of!(Request, solver_progress_interval_iterations);
+
+        assert_eq!(reserved_flags_off, abi_version_off + 4);
+        assert_eq!(struct_size_off, reserved_flags_off + 4);
+        assert_eq!(rtol_off, struct_size_off + 8);
+        assert_eq!(atol_off, rtol_off + 8);
+        assert_eq!(max_iter_off, atol_off + 8);
+        assert_eq!(restart_off, max_iter_off + 8);
+        assert_eq!(progress_off, restart_off + 8);
+
+        assert_eq!(
+            pack_driven_response_contract_flags(
+                FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_UNSPECIFIED,
+                FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_UNSPECIFIED,
+            ),
+            0
+        );
+        let packed = pack_driven_response_contract_flags(
+            FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI,
+            FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_HYBRID_CPU_POISSON,
+        );
+        assert_eq!(
+            (packed & FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK)
+                >> FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT,
+            FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI
+        );
+        assert_eq!(
+            (packed & FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK)
+                >> FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT,
+            FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_HYBRID_CPU_POISSON
         );
     }
 

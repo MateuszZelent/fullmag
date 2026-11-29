@@ -2509,6 +2509,24 @@ typedef struct {
     uint64_t periodic_airbox_coupled_block_drive_imag_value_count;
 } fullmag_fem_frequency_domain_driven_response_request;
 
+/* Backward-compatible bitfield encodings inside
+ * fullmag_fem_frequency_domain_driven_response_request.reserved_contract_flags
+ * (0 = unspecified / use runtime default or environment fallback). */
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK 0x0000000Fu
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT 0u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_UNSPECIFIED 0u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_AUTO 1u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_GRAPH_DEMAG_COARSE 2u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_DEMAG_COARSE 3u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI 4u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE 5u
+
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK 0x000000F0u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT 4u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_UNSPECIFIED 0u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_DEVICE 1u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_HYBRID_CPU_POISSON 2u
+
 typedef struct {
     fullmag_fem_frequency_domain_status status;
     uint64_t total_frequency_count;

@@ -63,9 +63,105 @@ fn frequency_response_trace_enabled() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(any(feature = "fem-gpu", test))]
+const ABI_PRECONDITIONER_AUTO: u32 = 1;
+#[cfg(any(feature = "fem-gpu", test))]
+const ABI_PRECONDITIONER_GRAPH_DEMAG_COARSE: u32 = 2;
+#[cfg(any(feature = "fem-gpu", test))]
+const ABI_PRECONDITIONER_DEMAG_COARSE: u32 = 3;
+#[cfg(any(feature = "fem-gpu", test))]
+const ABI_PRECONDITIONER_BLOCK_JACOBI: u32 = 4;
+#[cfg(any(feature = "fem-gpu", test))]
+const ABI_PRECONDITIONER_NONE: u32 = 5;
+
+#[cfg(any(feature = "fem-gpu", test))]
+const ABI_GPU_DEMAG_MODE_DEVICE: u32 = 1;
+#[cfg(any(feature = "fem-gpu", test))]
+const ABI_GPU_DEMAG_MODE_HYBRID_CPU_POISSON: u32 = 2;
+
 #[cfg(feature = "fem-gpu")]
-static FREQUENCY_RESPONSE_SOLVER_ENV_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+const _: () = {
+    assert!(ABI_PRECONDITIONER_AUTO == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_AUTO);
+    assert!(
+        ABI_PRECONDITIONER_GRAPH_DEMAG_COARSE
+            == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_GRAPH_DEMAG_COARSE
+    );
+    assert!(
+        ABI_PRECONDITIONER_DEMAG_COARSE
+            == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_DEMAG_COARSE
+    );
+    assert!(
+        ABI_PRECONDITIONER_BLOCK_JACOBI
+            == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI
+    );
+    assert!(ABI_PRECONDITIONER_NONE == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE);
+    assert!(ABI_GPU_DEMAG_MODE_DEVICE == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_DEVICE);
+    assert!(
+        ABI_GPU_DEMAG_MODE_HYBRID_CPU_POISSON
+            == ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_HYBRID_CPU_POISSON
+    );
+};
+
+#[cfg(any(feature = "fem-gpu", test))]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct NativeDrivenResponseSolverAbiOptions {
+    solver_relative_tolerance: Option<f64>,
+    solver_max_iterations: Option<u64>,
+    solver_restart_iterations: Option<u64>,
+    preconditioner_variant: Option<u32>,
+    gpu_demag_mode: Option<u32>,
+}
+
+#[cfg(any(feature = "fem-gpu", test))]
+fn frequency_response_preconditioner_abi_code(
+    preconditioner: fullmag_ir::FrequencyResponsePreconditionerIR,
+) -> u32 {
+    match preconditioner {
+        fullmag_ir::FrequencyResponsePreconditionerIR::Auto => ABI_PRECONDITIONER_AUTO,
+        fullmag_ir::FrequencyResponsePreconditionerIR::GraphDemagCoarse => {
+            ABI_PRECONDITIONER_GRAPH_DEMAG_COARSE
+        }
+        fullmag_ir::FrequencyResponsePreconditionerIR::DemagCoarse => {
+            ABI_PRECONDITIONER_DEMAG_COARSE
+        }
+        fullmag_ir::FrequencyResponsePreconditionerIR::BlockJacobi => {
+            ABI_PRECONDITIONER_BLOCK_JACOBI
+        }
+        fullmag_ir::FrequencyResponsePreconditionerIR::None => ABI_PRECONDITIONER_NONE,
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", test))]
+fn frequency_response_gpu_demag_mode_abi_code(effective_mode: Option<&str>) -> Option<u32> {
+    let mode = effective_mode?.trim();
+    if mode.is_empty() {
+        return None;
+    }
+    if matches!(
+        mode.to_ascii_lowercase().as_str(),
+        "hybrid_cpu_poisson" | "hybrid" | "compat"
+    ) {
+        Some(ABI_GPU_DEMAG_MODE_HYBRID_CPU_POISSON)
+    } else {
+        Some(ABI_GPU_DEMAG_MODE_DEVICE)
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", test))]
+fn native_driven_response_solver_abi_options(
+    policy: Option<&fullmag_ir::FrequencyResponseSolverPolicyIR>,
+    effective_gpu_demag_mode: Option<&str>,
+) -> NativeDrivenResponseSolverAbiOptions {
+    NativeDrivenResponseSolverAbiOptions {
+        solver_relative_tolerance: policy.and_then(|p| p.rtol),
+        solver_max_iterations: policy.and_then(|p| p.max_iterations),
+        solver_restart_iterations: policy.and_then(|p| p.restart_iterations),
+        preconditioner_variant: policy
+            .and_then(|p| p.preconditioner)
+            .map(frequency_response_preconditioner_abi_code),
+        gpu_demag_mode: frequency_response_gpu_demag_mode_abi_code(effective_gpu_demag_mode),
+    }
+}
 
 #[cfg(any(feature = "fem-gpu", test))]
 thread_local! {
@@ -92,132 +188,6 @@ impl Drop for ThreadMaxIterationsGuard {
     fn drop(&mut self) {
         let previous = self.previous;
         THREAD_FREQUENCY_RESPONSE_MAX_ITERATIONS.with(|slot| slot.set(previous));
-    }
-}
-
-#[cfg(feature = "fem-gpu")]
-struct EnvVarGuard {
-    key: &'static str,
-    previous: Option<std::ffi::OsString>,
-}
-
-#[cfg(feature = "fem-gpu")]
-impl EnvVarGuard {
-    #[cfg(test)]
-    fn set(key: &'static str, value: String) -> Self {
-        let previous = std::env::var_os(key);
-        std::env::set_var(key, value);
-        Self { key, previous }
-    }
-
-    fn set_if_changed(key: &'static str, value: String) -> Option<Self> {
-        let previous = std::env::var_os(key);
-        if previous.as_deref() == Some(std::ffi::OsStr::new(&value)) {
-            return None;
-        }
-        std::env::set_var(key, value);
-        Some(Self { key, previous })
-    }
-}
-
-#[cfg(feature = "fem-gpu")]
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            std::env::set_var(self.key, previous);
-        } else {
-            std::env::remove_var(self.key);
-        }
-    }
-}
-
-/// Synchronized temporary bridge for the four frequency-response solver knobs
-/// still read from process env inside `native_fem/frequency_domain.rs` and
-/// `driven_response_solver.cpp` (`preconditioner_variant` has no C ABI field
-/// yet, and `NativeDrivenFrequencyResponseRequest` does not yet expose
-/// `solver_{relative_tolerance,max_iterations,restart_iterations}`).
-///
-/// When `policy` supplies no overrides (the default path), this acquires no
-/// lock and performs zero environment mutations. Otherwise it serializes
-/// mutations behind `FREQUENCY_RESPONSE_SOLVER_ENV_LOCK` strictly around the
-/// native FFI solve call and restores every modified variable before releasing
-/// the lock (Rust drops fields in declaration order: `_guards` then `_lock`).
-#[cfg(feature = "fem-gpu")]
-struct FrequencyResponseSolverEnvGuard {
-    _guards: Vec<EnvVarGuard>,
-    _lock: Option<std::sync::MutexGuard<'static, ()>>,
-}
-
-#[cfg(feature = "fem-gpu")]
-impl FrequencyResponseSolverEnvGuard {
-    fn desired_overrides(
-        policy: Option<&fullmag_ir::FrequencyResponseSolverPolicyIR>,
-    ) -> Vec<(&'static str, String)> {
-        let mut desired = Vec::new();
-        if let Some(policy) = policy {
-            if let Some(rtol) = policy.rtol {
-                desired.push(("FULLMAG_FEM_FREQUENCY_RESPONSE_RTOL", rtol.to_string()));
-            }
-            if let Some(max_iterations) = policy.max_iterations {
-                desired.push((
-                    "FULLMAG_FEM_FREQUENCY_RESPONSE_MAX_ITERATIONS",
-                    max_iterations.to_string(),
-                ));
-            }
-            if let Some(restart_iterations) = policy.restart_iterations {
-                desired.push((
-                    "FULLMAG_FEM_FREQUENCY_RESPONSE_RESTART_ITERATIONS",
-                    restart_iterations.to_string(),
-                ));
-            }
-            if let Some(preconditioner) = policy.preconditioner {
-                desired.push((
-                    "FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_VARIANT",
-                    frequency_response_preconditioner_name(preconditioner).to_string(),
-                ));
-            }
-        }
-        desired
-    }
-
-    fn apply_overrides(desired: Vec<(&'static str, String)>) -> Vec<EnvVarGuard> {
-        let mut guards = Vec::with_capacity(desired.len());
-        for (key, value) in desired {
-            if let Some(guard) = EnvVarGuard::set_if_changed(key, value) {
-                guards.push(guard);
-            }
-        }
-        guards
-    }
-
-    fn apply(policy: Option<&fullmag_ir::FrequencyResponseSolverPolicyIR>) -> Self {
-        let desired = Self::desired_overrides(policy);
-        if desired.is_empty() {
-            return Self {
-                _guards: Vec::new(),
-                _lock: None,
-            };
-        }
-        let lock = FREQUENCY_RESPONSE_SOLVER_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let guards = Self::apply_overrides(desired);
-        Self {
-            _guards: guards,
-            _lock: Some(lock),
-        }
-    }
-
-    #[cfg(test)]
-    fn apply_with_held_lock(
-        policy: Option<&fullmag_ir::FrequencyResponseSolverPolicyIR>,
-        _lock: &std::sync::MutexGuard<'static, ()>,
-    ) -> Self {
-        let desired = Self::desired_overrides(policy);
-        Self {
-            _guards: Self::apply_overrides(desired),
-            _lock: None,
-        }
     }
 }
 
@@ -309,30 +279,13 @@ fn frequency_response_solver_method_rejection_reason(
     let uses_periodic_airbox_schur = plan.magnetostatic_bc
         == fullmag_ir::MagnetostaticBoundaryConditionIR::PeriodicAirboxK0
         || plan.magnetostatic_bc == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox;
-    let has_nonzero_k = plan
-        .k_sampling
-        .as_ref()
-        .is_some_and(|k_sampling| !k_sampling.is_single_gamma());
-    let uses_nonzero_k_floquet = plan.magnetostatic_bc
-        == fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox
-        || (has_nonzero_k
-            && frequency_response_effective_spin_wave_bc_kind(plan)
-                == fullmag_ir::SpinWaveBoundaryKindIR::Floquet);
 
     match method {
         fullmag_ir::FrequencyResponseSolverMethodIR::Auto => None,
         fullmag_ir::FrequencyResponseSolverMethodIR::GpuOperatorHostKrylov if requested_gpu => None,
-        fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect
-            if requested_gpu && !uses_nonzero_k_floquet =>
-        {
-            None
-        }
-        fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect if !requested_gpu => Some(
-            "solver_method=gpu_sparse_direct requires requested device gpu".to_string(),
-        ),
+        fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect if requested_gpu => None,
         fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect => Some(
-            "solver_method=gpu_sparse_direct does not support nonzero-k Floquet boundaries"
-                .to_string(),
+            "solver_method=gpu_sparse_direct requires requested device gpu".to_string(),
         ),
         fullmag_ir::FrequencyResponseSolverMethodIR::SchurReduced if uses_periodic_airbox_schur => {
             None
@@ -923,23 +876,42 @@ fn env_positive_f64_alias(primary: &str, alias: &str, fallback: f64) -> f64 {
 }
 
 #[cfg(any(feature = "fem-gpu", test))]
+fn frequency_response_demag_solver_policy_with_overrides(
+    policy: Option<fullmag_ir::FemLinearSolverPolicy>,
+    rtol_override: Option<f64>,
+    max_iterations_override: Option<u64>,
+) -> Option<fullmag_ir::FemLinearSolverPolicy> {
+    let mut policy = policy.unwrap_or_default();
+    if let Some(rtol) = rtol_override.filter(|value| value.is_finite() && *value > 0.0) {
+        policy.rtol = rtol;
+    }
+    if let Some(max_iterations) = max_iterations_override.filter(|value| *value > 0) {
+        policy.max_iterations = max_iterations.min(u64::from(u32::MAX)) as u32;
+    }
+    Some(policy)
+}
+
+#[cfg(any(feature = "fem-gpu", test))]
 #[allow(dead_code)]
 fn frequency_response_demag_solver_policy(
     policy: Option<fullmag_ir::FemLinearSolverPolicy>,
 ) -> Option<fullmag_ir::FemLinearSolverPolicy> {
-    let mut policy = policy.unwrap_or_default();
-    policy.rtol = env_positive_f64_alias(
+    let base = policy.unwrap_or_default();
+    let rtol = env_positive_f64_alias(
         "FULLMAG_FEM_FREQUENCY_RESPONSE_DEMAG_RTOL",
         "FULLMAG_FMR_DEMAG_RTOL",
-        policy.rtol,
+        base.rtol,
     );
-    policy.max_iterations = env_positive_u64_alias(
+    let max_iterations = env_positive_u64_alias(
         "FULLMAG_FEM_FREQUENCY_RESPONSE_DEMAG_MAX_ITERATIONS",
         "FULLMAG_FMR_DEMAG_MAX_ITERATIONS",
-        u64::from(policy.max_iterations),
+        u64::from(base.max_iterations),
+    );
+    frequency_response_demag_solver_policy_with_overrides(
+        Some(base),
+        Some(rtol),
+        Some(max_iterations),
     )
-    .min(u64::from(u32::MAX)) as u32;
-    Some(policy)
 }
 
 #[cfg(any(feature = "fem-gpu", test))]
@@ -2189,7 +2161,6 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     let exported_demag_sparse_blocks = if requested_gpu
         && plan.enable_demag
         && gpu_direct_policy != ffi::FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_DISABLED
-        && !payload.requires_floquet_airbox_dynamic_demag
     {
         if !poisson_demag_realization {
             if gpu_direct_policy == ffi::FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_REQUIRED {
@@ -2293,9 +2264,17 @@ fn try_execute_fem_frequency_response_native_production_cpu(
     .map_err(|err| RunError {
         message: format!("failed to write initial FEM frequency-response progress artifact: {err}"),
     })?;
-    let native_result = {
-        let _solver_env_guard =
-            FrequencyResponseSolverEnvGuard::apply(plan.solver_policy.as_ref());
+    let effective_gpu_demag_mode = frequency_response_effective_gpu_demag_mode_from_sources(
+        std::env::var("FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE")
+            .ok()
+            .as_deref(),
+        std::env::var("FULLMAG_FEM_GPU_DEMAG_MODE").ok().as_deref(),
+    );
+    let solver_abi_options = native_driven_response_solver_abi_options(
+        plan.solver_policy.as_ref(),
+        effective_gpu_demag_mode.as_deref(),
+    );
+    let native_result =
         solve_native_driven_frequency_response(NativeDrivenFrequencyResponseRequest {
             artifact_identity,
             node_count,
@@ -2325,6 +2304,13 @@ fn try_execute_fem_frequency_response_native_production_cpu(
             tiny_validation_problem: None,
             gpu_direct_policy,
             demag_sparse_blocks: exported_demag_sparse_blocks.as_ref().map(|guard| &guard.0),
+            solver_relative_tolerance: solver_abi_options.solver_relative_tolerance,
+            solver_absolute_tolerance: None,
+            solver_max_iterations: solver_abi_options.solver_max_iterations,
+            solver_restart_iterations: solver_abi_options.solver_restart_iterations,
+            solver_progress_interval_iterations: None,
+            preconditioner_variant: solver_abi_options.preconditioner_variant,
+            gpu_demag_mode: solver_abi_options.gpu_demag_mode,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
                 equilibrium_m: &payload.equilibrium_magnetization,
                 h_ext_a_per_m: &payload.h_ext_a_per_m,
@@ -2351,8 +2337,7 @@ fn try_execute_fem_frequency_response_native_production_cpu(
                 demag_tangent_user_data: demag_tangent_provider_user_data,
                 demag_tangent_matrix_row_major: None,
             }),
-        })
-    };
+        });
     let native_result = native_result.map_err(|message| RunError {
         message: format!(
             "native FEM production {} frequency response is required for this plan but could not be invoked: {message}",
@@ -2935,7 +2920,7 @@ fn periodic_boundary_pair_unit_normal(
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(any(feature = "fem-gpu", test))]
 fn frequency_response_demag_backend_plan(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> fullmag_ir::FemPlanIR {
@@ -3023,6 +3008,26 @@ fn frequency_response_demag_backend_plan(
     }
 }
 
+#[cfg(test)]
+fn frequency_response_demag_backend_plan_with_overrides(
+    plan: &fullmag_ir::FemFrequencyResponsePlanIR,
+    gpu_demag_mode_override: Option<&str>,
+    demag_rtol_override: Option<f64>,
+    demag_max_iterations_override: Option<u64>,
+) -> fullmag_ir::FemPlanIR {
+    let mut backend_plan = frequency_response_demag_backend_plan(plan);
+    backend_plan.mfem_device_string = Some(
+        frequency_response_demag_provider_mfem_device_with_mode(plan, gpu_demag_mode_override)
+            .to_string(),
+    );
+    backend_plan.demag_solver_policy = frequency_response_demag_solver_policy_with_overrides(
+        plan.demag_solver_policy.clone(),
+        demag_rtol_override,
+        demag_max_iterations_override,
+    );
+    backend_plan
+}
+
 #[cfg(any(feature = "fem-gpu", test))]
 fn frequency_response_effective_gpu_demag_mode_from_sources(
     response_mode: Option<&str>,
@@ -3056,7 +3061,7 @@ fn frequency_response_demag_provider_mfem_device_with_mode(
     }
 }
 
-#[cfg(feature = "fem-gpu")]
+#[cfg(any(feature = "fem-gpu", test))]
 fn frequency_response_demag_provider_mfem_device(
     plan: &fullmag_ir::FemFrequencyResponsePlanIR,
 ) -> &'static str {
@@ -5106,57 +5111,37 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "fem-gpu")]
     #[test]
-    fn frequency_response_solver_policy_sets_preconditioner_env() {
+    fn frequency_response_solver_policy_maps_to_explicit_abi_options_without_env_mutation() {
+        let prev_env = std::env::var_os("FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_VARIANT");
         let policy = fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: None,
             preconditioner: Some(fullmag_ir::FrequencyResponsePreconditionerIR::BlockJacobi),
-            rtol: None,
-            max_iterations: None,
-            restart_iterations: None,
+            rtol: Some(2.5e-6),
+            max_iterations: Some(4096),
+            restart_iterations: Some(256),
         };
-        {
-            let lock = FREQUENCY_RESPONSE_SOLVER_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let prev = std::env::var_os("FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_VARIANT");
-            std::env::remove_var("FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_VARIANT");
-            {
-                let _guard = FrequencyResponseSolverEnvGuard::apply_with_held_lock(
-                    Some(&policy),
-                    &lock,
-                );
-                assert_eq!(
-                    std::env::var("FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_VARIANT")
-                        .as_deref(),
-                    Ok("block_jacobi")
-                );
-            }
-            assert!(
-                std::env::var("FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_VARIANT").is_err()
-            );
-            if let Some(value) = prev {
-                std::env::set_var(
-                    "FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_VARIANT",
-                    value,
-                );
-            }
-        }
-        let guard = FrequencyResponseSolverEnvGuard::apply(Some(&policy));
-        assert!(guard._lock.is_some());
+        let opts =
+            super::native_driven_response_solver_abi_options(Some(&policy), Some("hybrid_cpu_poisson"));
+        assert_eq!(opts.solver_relative_tolerance, Some(2.5e-6));
+        assert_eq!(opts.solver_max_iterations, Some(4096));
+        assert_eq!(opts.solver_restart_iterations, Some(256));
+        assert_eq!(opts.preconditioner_variant, Some(super::ABI_PRECONDITIONER_BLOCK_JACOBI));
         assert_eq!(
-            std::env::var("FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_VARIANT").as_deref(),
-            Ok("block_jacobi")
+            opts.gpu_demag_mode,
+            Some(super::ABI_GPU_DEMAG_MODE_HYBRID_CPU_POISSON)
+        );
+        assert_eq!(
+            std::env::var_os("FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_VARIANT"),
+            prev_env,
+            "explicit ABI option mapping must never mutate process environment variables"
         );
     }
 
-    #[cfg(feature = "fem-gpu")]
     #[test]
-    fn frequency_response_solver_env_guard_is_noop_when_policy_has_no_overrides() {
-        let none_guard = FrequencyResponseSolverEnvGuard::apply(None);
-        assert!(none_guard._guards.is_empty());
-        assert!(none_guard._lock.is_none());
+    fn frequency_response_solver_abi_options_default_to_unspecified_when_policy_has_no_overrides() {
+        let none_opts = super::native_driven_response_solver_abi_options(None, None);
+        assert_eq!(none_opts, super::NativeDrivenResponseSolverAbiOptions::default());
 
         let method_only = fullmag_ir::FrequencyResponseSolverPolicyIR {
             method: Some(fullmag_ir::FrequencyResponseSolverMethodIR::GpuSparseDirect),
@@ -5165,9 +5150,8 @@ mod tests {
             max_iterations: None,
             restart_iterations: None,
         };
-        let method_guard = FrequencyResponseSolverEnvGuard::apply(Some(&method_only));
-        assert!(method_guard._guards.is_empty());
-        assert!(method_guard._lock.is_none());
+        let method_opts = super::native_driven_response_solver_abi_options(Some(&method_only), None);
+        assert_eq!(method_opts, super::NativeDrivenResponseSolverAbiOptions::default());
     }
 
     #[test]
@@ -6065,23 +6049,11 @@ mod tests {
         assert!(!backend_plan.mesh.periodic_node_pairs.is_empty());
     }
 
-    #[cfg(feature = "fem-gpu")]
-    static TEST_DEMAG_ENV_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
-
-    #[cfg(feature = "fem-gpu")]
     #[test]
     fn periodic_airbox_demag_provider_backend_plan_uses_requested_mfem_device() {
-        let _lock = TEST_DEMAG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _response_mode = EnvVarGuard::set(
-            "FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE",
-            "".to_string(),
-        );
-        let _mode = EnvVarGuard::set("FULLMAG_FEM_GPU_DEMAG_MODE", "".to_string());
         let plan = qualified_periodic_airbox_frequency_response_plan();
-        let backend_plan = super::frequency_response_demag_backend_plan(&plan);
+        let backend_plan =
+            super::frequency_response_demag_backend_plan_with_overrides(&plan, None, None, None);
 
         assert_eq!(backend_plan.mfem_device_string.as_deref(), Some("cpu"));
         assert_eq!(backend_plan.air_box_config, plan.air_box_config);
@@ -6099,44 +6071,39 @@ mod tests {
             factor_source: Some("study_universe".to_string()),
             boundary_marker_source: Some("mesh_marker_99".to_string()),
         });
-        let gpu_backend_plan = super::frequency_response_demag_backend_plan(&gpu_plan);
+        let gpu_backend_plan =
+            super::frequency_response_demag_backend_plan_with_overrides(&gpu_plan, None, None, None);
 
         assert_eq!(gpu_backend_plan.mfem_device_string.as_deref(), Some("cuda"));
         assert_eq!(gpu_backend_plan.air_box_config, gpu_plan.air_box_config);
     }
 
-    #[cfg(feature = "fem-gpu")]
     #[test]
     fn periodic_airbox_demag_provider_backend_plan_uses_cpu_for_hybrid_gpu_demag_mode() {
-        let _lock = TEST_DEMAG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _response_mode = EnvVarGuard::set(
-            "FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE",
-            "".to_string(),
-        );
-        let _mode = EnvVarGuard::set(
-            "FULLMAG_FEM_GPU_DEMAG_MODE",
-            "hybrid_cpu_poisson".to_string(),
-        );
         let mut plan = qualified_periodic_airbox_frequency_response_plan();
         plan.requested_device = fullmag_ir::ExecutionDevice::Gpu;
+        let effective_mode = super::frequency_response_effective_gpu_demag_mode_from_sources(
+            Some(""),
+            Some("hybrid_cpu_poisson"),
+        );
 
-        let backend_plan = super::frequency_response_demag_backend_plan(&plan);
+        let backend_plan = super::frequency_response_demag_backend_plan_with_overrides(
+            &plan,
+            effective_mode.as_deref(),
+            None,
+            None,
+        );
 
         assert_eq!(backend_plan.mfem_device_string.as_deref(), Some("cpu"));
     }
 
-    #[cfg(feature = "fem-gpu")]
     #[test]
     fn periodic_airbox_demag_provider_backend_plan_uses_default_response_demag_policy() {
-        let _lock = TEST_DEMAG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut plan = qualified_periodic_airbox_frequency_response_plan();
         plan.demag_solver_policy = None;
 
-        let backend_plan = super::frequency_response_demag_backend_plan(&plan);
+        let backend_plan =
+            super::frequency_response_demag_backend_plan_with_overrides(&plan, None, None, None);
         let policy = backend_plan
             .demag_solver_policy
             .expect("frequency response demag provider should carry default solver policy");
@@ -6147,23 +6114,8 @@ mod tests {
         assert_eq!(policy.max_iterations, 500);
     }
 
-    #[cfg(feature = "fem-gpu")]
     #[test]
-    fn periodic_airbox_demag_provider_backend_plan_applies_response_demag_env_overrides() {
-        let _lock = TEST_DEMAG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _rtol = EnvVarGuard::set(
-            "FULLMAG_FEM_FREQUENCY_RESPONSE_DEMAG_RTOL",
-            "2.5e-7".to_string(),
-        );
-        let _rtol_alias = EnvVarGuard::set("FULLMAG_FMR_DEMAG_RTOL", "2.5e-7".to_string());
-        let _max_iterations = EnvVarGuard::set(
-            "FULLMAG_FEM_FREQUENCY_RESPONSE_DEMAG_MAX_ITERATIONS",
-            "1700".to_string(),
-        );
-        let _max_iterations_alias =
-            EnvVarGuard::set("FULLMAG_FMR_DEMAG_MAX_ITERATIONS", "1700".to_string());
+    fn periodic_airbox_demag_provider_backend_plan_applies_response_demag_overrides() {
         let mut plan = qualified_periodic_airbox_frequency_response_plan();
         plan.demag_solver_policy = Some(fullmag_ir::FemLinearSolverPolicy {
             solver: "CG".to_string(),
@@ -6175,7 +6127,12 @@ mod tests {
             gpu_strategy: "auto".to_string(),
         });
 
-        let backend_plan = super::frequency_response_demag_backend_plan(&plan);
+        let backend_plan = super::frequency_response_demag_backend_plan_with_overrides(
+            &plan,
+            None,
+            Some(2.5e-7),
+            Some(1700),
+        );
         let policy = backend_plan
             .demag_solver_policy
             .expect("frequency response demag provider should carry solver policy");
@@ -7879,12 +7836,10 @@ mod tests {
         let mut gpu_floquet_airbox = gpu_plan.clone();
         gpu_floquet_airbox.magnetostatic_bc =
             fullmag_ir::MagnetostaticBoundaryConditionIR::FloquetAirbox;
-        let floquet_airbox_reason =
-            super::frequency_response_solver_method_rejection_reason(&gpu_floquet_airbox)
-                .expect("gpu_sparse_direct must reject floquet_airbox");
         assert!(
-            floquet_airbox_reason.contains("nonzero-k Floquet"),
-            "unexpected floquet_airbox rejection reason: {floquet_airbox_reason}"
+            super::frequency_response_solver_method_rejection_reason(&gpu_floquet_airbox)
+                .is_none(),
+            "gpu_sparse_direct must be accepted on GPU floquet_airbox"
         );
 
         let mut gpu_nonzero_k_floquet = gpu_plan.clone();
@@ -7901,12 +7856,10 @@ mod tests {
         gpu_nonzero_k_floquet.k_sampling = Some(fullmag_ir::KSamplingIR::Single {
             k_vector: [1.0e6, 0.0, 0.0],
         });
-        let floquet_k_reason =
-            super::frequency_response_solver_method_rejection_reason(&gpu_nonzero_k_floquet)
-                .expect("gpu_sparse_direct must reject nonzero-k Floquet spin_wave_bc");
         assert!(
-            floquet_k_reason.contains("nonzero-k Floquet"),
-            "unexpected nonzero-k Floquet rejection reason: {floquet_k_reason}"
+            super::frequency_response_solver_method_rejection_reason(&gpu_nonzero_k_floquet)
+                .is_none(),
+            "gpu_sparse_direct must be accepted on GPU nonzero-k Floquet spin_wave_bc"
         );
     }
 
