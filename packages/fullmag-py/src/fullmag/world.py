@@ -4727,6 +4727,12 @@ def capture_workspace_problem() -> Problem | None:
         _state._magnets or _state._auxiliary_geometries or has_antenna_stage
     ):
         return None
+    is_elastic_only_workspace = (
+        not _state._magnets
+        and any(solid._elasticity is not None for solid in _state._solids)
+    )
+    if is_elastic_only_workspace:
+        return _build_problem(run_mechanics="elastodynamics")
     return _build_problem()
 
 
@@ -4801,6 +4807,33 @@ def _attach_stage_autosave(
     if not isinstance(policy, StageAutosave):
         raise TypeError("autosave policy must be StageAutosave")
     _validate_stage_autosave_clock(stage_kind, policy)
+    if not _state._magnets and any(solid._elasticity is not None for solid in _state._solids):
+        _allowed_fields = {"u", "u_dot", "eps", "sigma", "eden_el", "eden_kin_el", "omega_rot"}
+        _allowed_scalars = {
+            "E_el",
+            "E_kin_el",
+            "E_total",
+            "e_el",
+            "e_kin_el",
+            "e_total",
+            "elastic_residual_norm",
+            "time",
+            "t",
+            "step",
+            "dt",
+            "solver_dt",
+        }
+        if policy.table is not None:
+            for q in (*(policy.table.quantities or ()), *policy.table.extra_quantities):
+                if q not in _allowed_scalars:
+                    raise ValueError(
+                        f"elastic_only forbids magnetic stage_autosave.table quantity {q!r}"
+                    )
+        for fld in policy.fields:
+            if fld.quantity not in _allowed_fields:
+                raise ValueError(
+                    f"elastic_only forbids magnetic stage_autosave field {fld.quantity!r}"
+                )
     expected_entrypoint = f"flat_{stage_kind}"
     for index, stage in enumerate(_state._declared_stages):
         if stage.stage_id != stage_id:

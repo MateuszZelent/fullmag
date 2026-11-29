@@ -891,6 +891,8 @@ fn adaptive_batch_target(
 
 #[cfg(feature = "cuda")]
 fn execute_pure_elastic_fdm_gpu(
+    requested_device: &str,
+    execution_mode: fullmag_ir::ExecutionMode,
     plan: &FdmPlanIR,
     until_seconds: f64,
     outputs: &[OutputIR],
@@ -901,15 +903,43 @@ fn execute_pure_elastic_fdm_gpu(
             message: "CUDA FDM elastic_only plan missing FdmElastodynamicsPlanIR".to_string(),
         });
     };
+    if elasto.mode == fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
+        return Err(RunError {
+            message: "CUDA FDM elastic_only execution forbids PrescribedStrain mode".to_string(),
+        });
+    }
+    super::elastodynamics_binding::ensure_cuda_elastodynamics_supported(Some(elasto))?;
+    if plan.precision == fullmag_ir::ExecutionPrecision::Single
+        && elasto.mode != fullmag_ir::FdmMechanicalModeIR::VerletSubcycled
+    {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_gpu_elastic_only_precision_unsupported\"): CUDA FDM elastic_only single precision supports VerletSubcycled only; mode={:?} requires double precision",
+                elasto.mode
+            ),
+        });
+    }
     let mut backend = NativeFdmBackend::create_elastic_only(plan)?;
+    let device_info = backend.device_info()?;
+    let (receipt_lifecycle, initial_execution_receipt) =
+        crate::fdm::gpu::cuda::native::residency::FdmGpuReceiptLifecycle::begin(
+            &backend,
+            requested_device,
+            execution_mode,
+        )?;
     let precision_str = match plan.precision {
         fullmag_ir::ExecutionPrecision::Single => "single",
         fullmag_ir::ExecutionPrecision::Double => "double",
     };
-    let provenance = ExecutionProvenance {
-        execution_engine: "fdm_cuda".to_string(),
+    let mut provenance = ExecutionProvenance {
+        execution_engine: "cuda_fdm".to_string(),
         precision: precision_str.to_string(),
         uses_cuda_kernels: Some(true),
+        device_name: Some(device_info.name.clone()),
+        compute_capability: Some(device_info.compute_capability.clone()),
+        cuda_driver_version: Some(device_info.driver_version),
+        cuda_runtime_version: Some(device_info.runtime_version),
+        fdm_gpu_execution_receipt: Some(initial_execution_receipt),
         ..ExecutionProvenance::default()
     };
     let mut artifacts = match artifact_writer {
@@ -1083,12 +1113,18 @@ fn execute_pure_elastic_fdm_gpu(
         )?;
     }
 
+    receipt_lifecycle.finalize_after_outcome(
+        &backend,
+        &mut provenance,
+        Some(&mut artifacts),
+        Ok(()),
+    )?;
     let completion = crate::relaxation::resolve_stage_completion(
         RunStatus::Completed,
         plan.relaxation.as_ref(),
         crate::relaxation::RelaxationCompletionMetrics::default(),
     );
-    let (field_snapshots, field_snapshot_count, _rec_prov) = artifacts.finish();
+    let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
     Ok(ExecutedRun {
         result: RunResult {
             status: RunStatus::Completed,
@@ -1100,15 +1136,7 @@ fn execute_pure_elastic_fdm_gpu(
         field_snapshots,
         field_snapshot_count,
         auxiliary_artifacts: Vec::new(),
-        provenance: ExecutionProvenance {
-            execution_engine: "fdm_cuda".to_string(),
-            precision: match plan.precision {
-                fullmag_ir::ExecutionPrecision::Single => "single".to_string(),
-                fullmag_ir::ExecutionPrecision::Double => "double".to_string(),
-            },
-            uses_cuda_kernels: Some(true),
-            ..ExecutionProvenance::default()
-        },
+        provenance,
     })
 }
 
@@ -1125,8 +1153,23 @@ pub(crate) fn execute_cuda_fdm(
     mut terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
 ) -> Result<ExecutedRun, RunError> {
     if plan.is_elastic_only() {
-        let _ = (requested_backend, requested_device, execution_mode, &mut live, &mut terminal);
-        return execute_pure_elastic_fdm_gpu(plan, until_seconds, outputs, artifact_writer);
+        let _ = requested_backend;
+        if live.is_some() {
+            return Err(crate::fdm_bidirectional_mechanics_pending_error());
+        }
+        if terminal.is_some() {
+            return Err(RunError {
+                message: "elastic_only CUDA FDM elastodynamics does not support frozen-spins terminal replay context".to_string(),
+            });
+        }
+        return execute_pure_elastic_fdm_gpu(
+            requested_device,
+            execution_mode,
+            plan,
+            until_seconds,
+            outputs,
+            artifact_writer,
+        );
     }
     if plan.slonczewski_time_expression.is_some() && execution_mode != fullmag_ir::ExecutionMode::Extended {
         return Err(RunError { message: "Slonczewski CUDA time_expression requires extended mode for scalar substep evaluation".into() });

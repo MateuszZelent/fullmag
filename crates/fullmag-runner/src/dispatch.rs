@@ -2574,6 +2574,11 @@ fn execute_pure_elastic_native_fem(
             message: "FEM elastic_only plan missing resolved FemMechanicalPlanIR".to_string(),
         });
     };
+    if mech.mode == fullmag_ir::FemMechanicalModeIR::PrescribedStrain {
+        return Err(RunError {
+            message: "FEM elastic_only execution forbids PrescribedStrain mode".to_string(),
+        });
+    }
     let use_gpu = engine == FemEngine::NativeGpu;
     let mut exec_plan = plan.clone();
     exec_plan.mfem_device_string = Some(if use_gpu { "cuda" } else { "cpu" }.to_string());
@@ -2584,6 +2589,7 @@ fn execute_pure_elastic_native_fem(
     } else {
         (None, None)
     };
+    let initial_resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
     let mut provenance = ExecutionProvenance {
         execution_engine: if use_gpu {
             "fem_native_gpu".to_string()
@@ -2594,6 +2600,7 @@ fn execute_pure_elastic_native_fem(
         uses_cuda_kernels: Some(use_gpu),
         mfem_version,
         hypre_version,
+        resolved_linear_solver: initial_resolved_solver,
         fem_mech_submesh_node_indices: Some(backend.copy_mech_vertex_to_parent()?),
         ..ExecutionProvenance::default()
     };
@@ -2738,13 +2745,16 @@ fn execute_pure_elastic_native_fem(
     }
 
     let resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
-    provenance.resolved_linear_solver = resolved_solver;
+    if resolved_solver.is_some() && resolved_solver != provenance.resolved_linear_solver {
+        provenance.resolved_linear_solver = resolved_solver;
+        artifacts.update_provenance(provenance.clone());
+    }
     let completion = crate::relaxation::resolve_stage_completion(
         crate::types::RunStatus::Completed,
         exec_plan.relaxation.as_ref(),
         crate::relaxation::RelaxationCompletionMetrics::default(),
     );
-    let (field_snapshots, field_snapshot_count, _rec_prov) = artifacts.finish();
+    let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
     Ok(ExecutedRun {
         result: crate::types::RunResult {
             status: crate::types::RunStatus::Completed,
@@ -2778,7 +2788,13 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
     let normalized_plan = normalized_fem_plan_for_runtime(plan)?;
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     if normalized_plan.is_elastic_only() {
-        let _ = (stage_context, live, physics_execution_context, execution_mode);
+        let _ = (stage_context, physics_execution_context, execution_mode);
+        if !matches!(engine, FemEngine::CpuNative | FemEngine::NativeGpu)
+            || normalized_plan.precision != fullmag_ir::ExecutionPrecision::Double
+            || live.is_some()
+        {
+            return Err(crate::fem_bidirectional_mechanics_pending_error());
+        }
         return execute_pure_elastic_native_fem(
             engine,
             &normalized_plan,

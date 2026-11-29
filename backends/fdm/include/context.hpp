@@ -2196,7 +2196,10 @@ inline bool fullmag_fdm_multilayer_has_active_mask(const Context &ctx) {
 }
 
 inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
-    uint64_t required_operator_mask = FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR;
+    const bool elastic_only_ctx =
+        ctx.cell_count == 0u && !ctx.has_multilayer_plan_v2 && ctx.has_elastodynamics_v1;
+    uint64_t required_operator_mask =
+        elastic_only_ctx ? 0ULL : FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR;
     if (ctx.adaptive_enabled ||
         ctx.stats_mode == FULLMAG_FDM_STATS_FULL ||
         ctx.stats_mode == FULLMAG_FDM_STATS_CONTROL) {
@@ -2239,7 +2242,9 @@ inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
     }
     if (ctx.gpu_transport_rhs.active) required_operator_mask |= FULLMAG_FDM_OPERATOR_GPU_TRANSPORT;
     if (ctx.has_elastodynamics_v1) {
-        required_operator_mask |= FULLMAG_FDM_OPERATOR_MAGNETOELASTIC;
+        if (!elastic_only_ctx) {
+            required_operator_mask |= FULLMAG_FDM_OPERATOR_MAGNETOELASTIC;
+        }
         if (ctx.elasto_mode == FULLMAG_FDM_MECH_MODE_VERLET_SUBCYC) {
             required_operator_mask |= FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_VERLET;
         } else if (ctx.elasto_mode == FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI) {

@@ -1045,6 +1045,33 @@ impl ProblemIR {
             }
         }
         if elastic_only {
+            fn is_elastic_only_field_name(name: &str) -> bool {
+                matches!(
+                    name,
+                    "u" | "u_dot" | "eps" | "sigma" | "eden_el" | "eden_kin_el" | "omega_rot"
+                )
+            }
+            fn is_elastic_only_scalar_name(name: &str) -> bool {
+                matches!(
+                    name,
+                    "E_el"
+                        | "E_kin_el"
+                        | "E_total"
+                        | "e_el"
+                        | "e_kin_el"
+                        | "e_total"
+                        | "elastic_residual_norm"
+                        | "time"
+                        | "t"
+                        | "step"
+                        | "dt"
+                        | "solver_dt"
+                )
+            }
+            fn is_elastic_only_quantity_id(qid: &str) -> bool {
+                is_elastic_only_field_name(qid) || is_elastic_only_scalar_name(qid)
+            }
+
             if self.geometry.entries.is_empty() {
                 errors.push("elastic_only requires explicitly authored solid geometry".into());
             }
@@ -1056,6 +1083,11 @@ impl ProblemIR {
                 || !self.mask_field_drives.is_empty()
                 || !self.solved_antenna_drives.is_empty()
                 || !self.current_modules.is_empty()
+                || !self.antenna_port_modes.is_empty()
+                || !self.antenna_field_solve_stages.is_empty()
+                || !self.antenna_target_projections.is_empty()
+                || !self.antenna_spectrum_requests.is_empty()
+                || self.excitation_analysis.is_some()
                 || !self.spin_torque_modules.is_empty()
                 || !self.spin_transport_modules.is_empty()
                 || !self.magnetization_constraints.is_empty()
@@ -1064,13 +1096,82 @@ impl ProblemIR {
                 || self.current_density.is_some()
             {
                 errors.push(
-                    "elastic_only cannot contain magnetic materials, energy terms, magnetoelastic couplings, field drives, or torques"
+                    "elastic_only cannot contain magnetic materials, energy terms, magnetoelastic couplings, field drives, antennas, excitation analysis, or torques"
                         .into(),
                 );
+            }
+            let mut solid_targets: BTreeSet<&str> = BTreeSet::new();
+            for obj in &self.physics_objects {
+                if obj.object_type == PhysicsObjectTypeIR::Solid {
+                    solid_targets.insert(obj.object_id.as_str());
+                    solid_targets.insert(obj.name.as_str());
+                    solid_targets.insert(obj.geometry_id.as_str());
+                    for region in &self.regions {
+                        if region.geometry == obj.geometry_id {
+                            solid_targets.insert(region.name.as_str());
+                        }
+                    }
+                }
+            }
+            if let Some(objects) = self
+                .physics_graph
+                .as_ref()
+                .and_then(|graph| graph.get("objects"))
+                .and_then(|value| value.as_array())
+            {
+                for entry in objects {
+                    if entry.get("type").and_then(|v| v.as_str()) == Some("solid") {
+                        if let Some(oid) = entry.get("object_id").and_then(|v| v.as_str()) {
+                            solid_targets.insert(oid);
+                        }
+                        if let Some(name) = entry.get("name").and_then(|v| v.as_str()) {
+                            solid_targets.insert(name);
+                        }
+                        if let Some(gid) = entry.get("geometry_id").and_then(|v| v.as_str()) {
+                            solid_targets.insert(gid);
+                        }
+                    }
+                }
+            }
+            for module in &self.elasticity_modules {
+                if !solid_targets.contains(module.object_id.as_str()) {
+                    errors.push(format!(
+                        "elastic_only elasticity module '{}' must target a NonMagneticSolid (type='solid') object; got '{}'",
+                        module.id, module.object_id
+                    ));
+                }
             }
             match &self.study {
                 StudyIR::Hysteresis { .. } => {
                     errors.push("elastic_only does not support hysteresis studies".into());
+                }
+                StudyIR::FieldOnly { .. } | StudyIR::AntennaFieldSolve { .. } => {
+                    errors.push("elastic_only does not support field_only or antenna_field_solve studies".into());
+                }
+                StudyIR::TimeEvolution { mechanics, .. } => match mechanics {
+                    None => {
+                        errors.push(
+                            "elastic_only time_evolution requires mechanics (elastodynamics or quasistatic_elasticity)"
+                                .into(),
+                        );
+                    }
+                    Some(MechanicsIR::PrescribedStrain { .. }) => {
+                        errors.push(
+                            "elastic_only time_evolution forbids prescribed_strain mechanics"
+                                .into(),
+                        );
+                    }
+                    Some(
+                        MechanicsIR::QuasistaticElasticity { .. }
+                        | MechanicsIR::Elastodynamics { .. },
+                    ) => {}
+                },
+                StudyIR::Relaxation { mechanics, .. } => {
+                    if matches!(mechanics, Some(MechanicsIR::PrescribedStrain { .. })) {
+                        errors.push(
+                            "elastic_only relaxation forbids prescribed_strain mechanics".into(),
+                        );
+                    }
                 }
                 StudyIR::Eigenmodes {
                     operator,
@@ -1116,40 +1217,36 @@ impl ProblemIR {
                         );
                     }
                 }
-                _ => {}
             }
             for output in &self.study.sampling().outputs {
                 match output {
                     OutputIR::Field { name, .. }
                     | OutputIR::FieldAuto { name, .. }
                     | OutputIR::FieldResolvedAuto { name, .. } => {
-                        if !matches!(
-                            name.as_str(),
-                            "u" | "u_dot" | "eps" | "sigma" | "eden_el" | "eden_kin_el" | "omega_rot"
-                        ) {
+                        if !is_elastic_only_field_name(name) {
                             errors.push(format!(
                                 "elastic_only forbids magnetic field output '{name}'"
+                            ));
+                        }
+                    }
+                    OutputIR::Snapshot { field, .. } => {
+                        if !is_elastic_only_field_name(field) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic snapshot output '{field}'"
+                            ));
+                        }
+                    }
+                    OutputIR::SaveQuantity { quantity_id, .. } => {
+                        if !is_elastic_only_quantity_id(quantity_id) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic save_quantity output '{quantity_id}'"
                             ));
                         }
                     }
                     OutputIR::Scalar { name, .. }
                     | OutputIR::ScalarAuto { name, .. }
                     | OutputIR::ScalarResolvedAuto { name, .. } => {
-                        if !matches!(
-                            name.as_str(),
-                            "E_el"
-                                | "E_kin_el"
-                                | "E_total"
-                                | "e_el"
-                                | "e_kin_el"
-                                | "e_total"
-                                | "elastic_residual_norm"
-                                | "time"
-                                | "t"
-                                | "step"
-                                | "dt"
-                                | "solver_dt"
-                        ) {
+                        if !is_elastic_only_scalar_name(name) {
                             errors.push(format!(
                                 "elastic_only forbids magnetic scalar output '{name}'"
                             ));
@@ -1166,28 +1263,45 @@ impl ProblemIR {
                             ));
                         }
                     }
-                    _ => {}
+                    OutputIR::EigenMode { field, .. } => {
+                        if !matches!(
+                            field.as_str(),
+                            "mode" | "eigenmode" | "u" | "u_dot" | "eps" | "sigma"
+                        ) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic eigen_mode field '{field}'"
+                            ));
+                        }
+                    }
+                    OutputIR::EigenSpectrum { .. }
+                    | OutputIR::DispersionCurve { .. }
+                    | OutputIR::EigenDiagnostics { .. } => {}
                 }
             }
             if let Some(table) = &self.study.sampling().table_autosave {
                 for q in &table.quantities {
-                    if !matches!(
-                        q.as_str(),
-                        "E_el"
-                            | "E_kin_el"
-                            | "E_total"
-                            | "e_el"
-                            | "e_kin_el"
-                            | "e_total"
-                            | "elastic_residual_norm"
-                            | "time"
-                            | "t"
-                            | "step"
-                            | "dt"
-                            | "solver_dt"
-                    ) {
+                    if !is_elastic_only_scalar_name(q) {
                         errors.push(format!(
                             "elastic_only forbids magnetic table_autosave quantity '{q}'"
+                        ));
+                    }
+                }
+            }
+            if let Some(stage_autosave) = &self.study.sampling().stage_autosave {
+                if let Some(table) = &stage_autosave.table {
+                    for q in &table.quantities {
+                        if !is_elastic_only_scalar_name(q) {
+                            errors.push(format!(
+                                "elastic_only forbids magnetic stage_autosave.table quantity '{q}'"
+                            ));
+                        }
+                    }
+                }
+                for field in &stage_autosave.fields {
+                    if !is_elastic_only_field_name(&field.quantity) {
+                        errors.push(format!(
+                            "elastic_only forbids magnetic stage_autosave field '{}'",
+                            field.quantity
                         ));
                     }
                 }

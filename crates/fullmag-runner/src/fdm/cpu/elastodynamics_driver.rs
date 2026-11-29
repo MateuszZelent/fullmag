@@ -1545,7 +1545,6 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
     until_seconds: f64,
     outputs: &[OutputIR],
     mut artifacts: ArtifactRecorder,
-    engine_label: &str,
 ) -> Result<ExecutedRun, RunError> {
     if plan.precision != ExecutionPrecision::Double {
         return Err(RunError {
@@ -1557,6 +1556,11 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
             message: "FDM elastic_only plan is missing resolved FdmElastodynamicsPlanIR".to_string(),
         });
     };
+    if elasto_plan.mode == FdmMechanicalModeIR::PrescribedStrain {
+        return Err(RunError {
+            message: "FDM CPU elastic_only execution forbids PrescribedStrain mode".to_string(),
+        });
+    }
     let periodic = periodic_axes_from_plan(plan);
     let mut mech_engine = FdmCpuElastodynamicsEngine::new(elasto_plan, periodic).map_err(|e| {
         RunError {
@@ -1771,7 +1775,7 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
         plan.relaxation.as_ref(),
         RelaxationCompletionMetrics::default(),
     );
-    let (field_snapshots, field_snapshot_count, _rec_prov) = artifacts.finish();
+    let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
     Ok(ExecutedRun {
         result: RunResult {
             status: RunStatus::Completed,
@@ -1783,11 +1787,6 @@ pub(crate) fn execute_pure_elastic_fdm_cpu(
         field_snapshots,
         field_snapshot_count,
         auxiliary_artifacts: Vec::new(),
-        provenance: ExecutionProvenance {
-            execution_engine: engine_label.to_string(),
-            precision: "double".to_string(),
-            uses_cuda_kernels: Some(false),
-            ..ExecutionProvenance::default()
-        },
+        provenance,
     })
 }

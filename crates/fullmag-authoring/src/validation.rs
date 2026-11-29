@@ -534,7 +534,14 @@ fn validate_scene_mechanics(
         &mut errors,
     );
     if ferromagnet_object_ids.is_empty() && !scene.elasticity_modules.is_empty() {
-        // Pure-phonon (elastic_only) fail-closed checks: forbid magnetic interactions/drives/couplings.
+        // Pure-phonon (elastic_only) fail-closed checks: forbid magnetic state, interactions,
+        // antennas, transports, and non-solid elasticity targets.
+        if !scene.materials.is_empty() {
+            errors.push("elastic_only scene forbids magnetic materials".to_string());
+        }
+        if !scene.magnetization_assets.is_empty() {
+            errors.push("elastic_only scene forbids magnetization_assets".to_string());
+        }
         if scene.study.exchange_enabled {
             errors.push("elastic_only scene forbids exchange_enabled=true".to_string());
         }
@@ -560,6 +567,30 @@ fn validate_scene_mechanics(
         }
         if !scene.spin_torques.is_empty() || !scene.oersted_fields.is_empty() {
             errors.push("elastic_only scene forbids spin_torques and oersted_fields".to_string());
+        }
+        if !scene.antenna_port_modes.is_empty()
+            || !scene.antenna_field_solve_stages.is_empty()
+            || !scene.antenna_target_projections.is_empty()
+            || !scene.solved_antenna_drives.is_empty()
+            || !scene.antenna_spectrum_requests.is_empty()
+        {
+            errors.push("elastic_only scene forbids antenna definitions or stages".to_string());
+        }
+        if !scene.current_transports.is_empty() || !scene.spin_transports.is_empty() {
+            errors.push("elastic_only scene forbids current_transports and spin_transports".to_string());
+        }
+        for module in &scene.elasticity_modules {
+            let target_is_solid = scene
+                .objects
+                .iter()
+                .find(|object| object.id == module.object_id)
+                .is_some_and(|object| object.role == "solid");
+            if !target_is_solid {
+                errors.push(format!(
+                    "elastic_only scene requires elasticity module '{}' to target an object with role='solid' (object_id='{}')",
+                    module.id, module.object_id
+                ));
+            }
         }
     }
     if !errors.is_empty() {

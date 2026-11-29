@@ -67,6 +67,7 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 import fullmag as fm  # noqa: E402
+from fullmag.model.dynamics import PrescribedStrain  # noqa: E402
 from fullmag.model.energy import BulkDMI, Demag, Exchange, InterfacialDMI, Zeeman  # noqa: E402
 from fullmag.model.geometry import Box  # noqa: E402
 from fullmag.model.mechanics import (  # noqa: E402
@@ -78,9 +79,11 @@ from fullmag.model.mechanics import (  # noqa: E402
     ObjectMagnetoelasticModule,
     RayleighDamping,
 )
+from fullmag.model.outputs import SaveQuantity, Snapshot  # noqa: E402
 from fullmag.model.problem import Problem  # noqa: E402
 from fullmag.model.study import (  # noqa: E402
     Eigenmodes,
+    FieldAutosave,
     FrequencyResponse,
     LLG,
     Relaxation,
@@ -89,6 +92,8 @@ from fullmag.model.study import (  # noqa: E402
     SaveResponse,
     SaveScalar,
     SaveSpectrum,
+    StageAutosave,
+    TableAutosave,
     TimeEvolution,
 )
 from fullmag.runtime.loader import load_problem_from_script  # noqa: E402
@@ -385,6 +390,7 @@ def run_ir_direct(
     *,
     until_s: float = 1.0e-12,
     expect_ok: bool = True,
+    env_overrides: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, Any] | None, Path, str]:
     tmpdir = Path(tempfile.mkdtemp(prefix="fullmag_task15b_"))
     ir_path = tmpdir / "problem.json"
@@ -392,6 +398,8 @@ def run_ir_direct(
     ir_path.write_text(json.dumps(ir), encoding="utf-8")
     env = os.environ.copy()
     env.pop("CUDA_LAUNCH_BLOCKING", None)
+    if env_overrides:
+        env.update(env_overrides)
     cmd = [
         FULLMAG_BIN,
         "run-problem-json-direct",
@@ -409,6 +417,22 @@ def run_ir_direct(
     elif expect_ok:
         raise AssertionError(f"fullmag-bin failed (rc={proc.returncode}):\n{combined}")
     return proc.returncode, summary, out_dir, combined
+
+
+def _read_provenance(out_dir: Path) -> dict[str, Any]:
+    meta_path = out_dir / "metadata.json"
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(meta.get("execution_provenance"), dict):
+            return meta["execution_provenance"]
+    for cand in (
+        out_dir / "provenance.json",
+        out_dir / "run_provenance.json",
+        *sorted(out_dir.rglob("provenance.json")),
+    ):
+        if cand.is_file():
+            return json.loads(cand.read_text(encoding="utf-8"))
+    raise AssertionError(f"Missing execution_provenance in {out_dir}; files={list(out_dir.rglob('*'))}")
 
 
 def _build_structured_tet4_box_mesh(
@@ -1125,82 +1149,114 @@ def test_group_1_bulk_la_ta_all_4_lanes(results: dict[str, Any]) -> None:
     assert abs(qs_uz["fdm_cpu"] - qs_uz["fdm_gpu"]) / uz_top_exact < 1e-9
     assert abs(qs_uz["fem_cpu"] - qs_uz["fem_gpu"]) / uz_top_exact < 1e-9
 
-    # --- 1D. Time-domain elastodynamics across ALL 4 lanes (0 magnets, 1D LA step-traction wave propagation) ---
+    # --- 1D. Time-domain elastodynamics across ALL 4 lanes & ALL 4 integrators (0 magnets) ---
+    # Verlet & IMEX-z on FDM CPU/GPU; Generalized-alpha & Central Difference on FEM CPU/GPU!
     # Clamped at z=-L/2, uniform step axial traction T_z = T0 H(t) on z=+L/2 =>
-    # 1D longitudinal wave propagates at exact speed c_L = sqrt((lambda + 2 mu)/rho) = 5972.37 m/s!
-    # At t = 20 ps on L = 100 nm (t_transit = L/c_L = 16.74 ps), the wave has traversed the bar
-    # and reflected, giving exact analytical displacement u_z(L, t) = (T0/(lambda+2 mu)) * (c_L * t)
-    # for t <= L/c_L and u_z(L, t) = (T0/(lambda+2 mu)) * (2 L - c_L * (t - L/c_L)) for L/c_L <= t <= 2 L/c_L!
+    # 1D longitudinal wave propagates at exact speed c_L = sqrt((lambda + 2 mu)/rho) = 5972.06 m/s!
+    # For t <= L/c_L = 16.74 ps, exact analytical free-end displacement is u_z(L, t) = (T0/(lambda+2 mu)) * (c_L * t).
     td_final_u: dict[str, float] = {}
     t_end_td = 1.4e-11  # 14 ps < L/c_L = 16.74 ps (clean propagating LA wavefront before reflection!)
     t0_td = 5.0e6
     uz_top_td_exact = (t0_td / (SIO2_LAM + 2.0 * SIO2_MU)) * (SIO2_CL * t_end_td)
-    for backend in ("fdm", "fem"):
-        for device in ("cpu", "gpu"):
-            fm.reset()
-            study = fm.study(f"td_sio2_{backend}_{device}")
-            study.engine(backend)
-            study.device(device, precision="double")
-            study.mode("strict")
-            bar = study.solid(fm.Box(20e-9, 20e-9, 100e-9), name="SiO2_td", object_id="sio2")
-            bar.elasticity = fm.Elasticity(symmetry="isotropic", rho=SIO2_RHO, E=SIO2_E_PA, nu=SIO2_NU)
-            bar.mechanical_bc.clamped(faces=("z-",))
-            bar.mechanical_bc.prescribed_traction(faces=("z+",), t=(0.0, 0.0, t0_td))
-            if backend == "fem":
-                bar.mechanical_bc.roller_symmetry(faces=("x-", "x+", "y-", "y+"))
-            else:
-                study.pbc(x=1, y=1, z=0)
-                study.cell(10e-9, 10e-9, 5e-9)
-            study.solver(fix_dt=2.0e-13)
-            study.save("u", every=2.0e-12)
-            study.save("E_el", every=2.0e-12)
-            study.save("E_kin_el", every=2.0e-12)
-            study.stages.add_run(
-                t_end_td,
-                mechanics="elastodynamics",
-                mechanical_scheme="verlet" if backend == "fdm" else "generalized_alpha",
-                mechanical_dt=2.0e-13,
+    td_configs = [
+        ("fdm", "cpu", "verlet", 2.0e-13),
+        ("fdm", "gpu", "verlet", 2.0e-13),
+        ("fdm", "cpu", "imex_z", 2.0e-13),
+        ("fdm", "gpu", "imex_z", 2.0e-13),
+        ("fem", "cpu", "generalized_alpha", 2.0e-13),
+        ("fem", "gpu", "generalized_alpha", 2.0e-13),
+        ("fem", "cpu", "central_difference", 5.0e-14),
+        ("fem", "gpu", "central_difference", 5.0e-14),
+    ]
+    for backend, device, scheme, dt_s in td_configs:
+        lane_key = f"{backend}_{device}_{scheme}"
+        fm.reset()
+        study = fm.study(f"td_sio2_{lane_key}")
+        study.engine(backend)
+        study.device(device, precision="double")
+        study.mode("strict")
+        bar = study.solid(fm.Box(20e-9, 20e-9, 100e-9), name="SiO2_td", object_id="sio2")
+        bar.elasticity = fm.Elasticity(symmetry="isotropic", rho=SIO2_RHO, E=SIO2_E_PA, nu=SIO2_NU)
+        bar.mechanical_bc.clamped(faces=("z-",))
+        bar.mechanical_bc.prescribed_traction(faces=("z+",), t=(0.0, 0.0, t0_td))
+        if backend == "fem":
+            bar.mechanical_bc.roller_symmetry(faces=("x-", "x+", "y-", "y+"))
+        else:
+            study.pbc(x=1, y=1, z=0)
+            study.cell(10e-9, 10e-9, 5e-9)
+        study.solver(fix_dt=dt_s)
+        study.save("u", every=2.0e-12)
+        study.save("E_el", every=2.0e-12)
+        study.save("E_kin_el", every=2.0e-12)
+        study.stages.add_run(
+            t_end_td,
+            mechanics="elastodynamics",
+            mechanical_scheme=scheme,
+            mechanical_dt=dt_s,
+        )
+        ir = study.to_ir(stage_index=0, include_geometry_assets=False)
+        assert ir["magnets"] == []
+        ir = _attach_zarr_stage_autosave(
+            ir,
+            stage_id=f"td_{lane_key}",
+            fields=("u",),
+            scalars=("E_el", "E_kin_el"),
+            every_s=2.0e-12,
+        )
+        if backend == "fem":
+            geom_name = ir["geometry"]["entries"][0]["name"]
+            fem_mesh_td = _build_structured_tet4_box_mesh(
+                1, 1, 20, 20e-9, 20e-9, 100e-9, mesh_name="sio2_td_tet4", periodic_axes=(False, False, False)
             )
-            ir = study.to_ir(stage_index=0, include_geometry_assets=False)
-            assert ir["magnets"] == []
-            ir = _attach_zarr_stage_autosave(
-                ir,
-                stage_id=f"td_{backend}_{device}",
-                fields=("u",),
-                scalars=("E_el", "E_kin_el"),
-                every_s=2.0e-12,
-            )
-            if backend == "fem":
-                geom_name = ir["geometry"]["entries"][0]["name"]
-                fem_mesh_td = _build_structured_tet4_box_mesh(
-                    1, 1, 20, 20e-9, 20e-9, 100e-9, mesh_name="sio2_td_tet4", periodic_axes=(False, False, False)
-                )
-                ir = _attach_fem_domain_mesh(ir, fem_mesh_td, geom_name, marker=1)
-            _, _, out_dir, _ = run_ir_direct(ir, until_s=t_end_td)
-            u_zarr = out_dir / "state.zarr" / "stages" / f"stage_0000_td_{backend}_{device}" / "fields" / "u"
-            _, u_arr = _read_zarr_2d_array(u_zarr)
-            u_last = u_arr[-1].reshape(-1, 3)
-            uz_top = float(np.max(u_last[:, 2]))
-            u_rms = float(np.sqrt(np.mean(u_last ** 2)))
-            rel_err_td = abs(uz_top - uz_top_td_exact) / uz_top_td_exact
-            assert u_rms > 1e-16 and math.isfinite(u_rms), f"TD {backend}_{device} zero/non-finite u_rms={u_rms}"
-            assert rel_err_td < 0.08, (
-                f"TD {backend}_{device} top uz={uz_top:.4e} vs analytical c_L*t wave={uz_top_td_exact:.4e} "
-                f"(err={rel_err_td:.2%})"
-            )
-            td_final_u[f"{backend}_{device}"] = uz_top
-            bulk_summary["time_domain_lanes"][f"{backend}_{device}"] = {
-                "frames": int(u_arr.shape[0]),
-                "final_uz_top_m": uz_top,
-                "analytical_uz_top_m": uz_top_td_exact,
-                "rel_err": rel_err_td,
-                "final_u_rms_m": u_rms,
-            }
-    assert abs(td_final_u["fdm_cpu"] - td_final_u["fdm_gpu"]) / max(td_final_u["fdm_cpu"], 1e-30) < 1e-8
-    assert abs(td_final_u["fem_cpu"] - td_final_u["fem_gpu"]) / max(td_final_u["fem_cpu"], 1e-30) < 1e-7
+            ir = _attach_fem_domain_mesh(ir, fem_mesh_td, geom_name, marker=1)
+        _, _, out_dir, _ = run_ir_direct(ir, until_s=t_end_td)
+        prov = _read_provenance(out_dir)
+        if backend == "fdm" and device == "cpu":
+            assert prov.get("execution_engine") == "fdm_cpu_reference", prov
+        elif backend == "fdm" and device == "gpu":
+            assert prov.get("execution_engine") == "cuda_fdm", prov
+            assert prov.get("device_name"), prov
+            assert prov.get("compute_capability"), prov
+            assert prov.get("cuda_driver_version") is not None, prov
+            assert prov.get("cuda_runtime_version") is not None, prov
+            rcpt = prov.get("fdm_gpu_execution_receipt")
+            assert isinstance(rcpt, dict) and rcpt.get("validation_state") == "validated", rcpt
+        elif backend == "fem":
+            expected_eng = "fem_native_gpu" if device == "gpu" else "fem_cpu_native"
+            assert prov.get("execution_engine") == expected_eng, prov
+            assert prov.get("resolved_linear_solver"), prov
+
+        u_zarr = out_dir / "state.zarr" / "stages" / f"stage_0000_td_{lane_key}" / "fields" / "u"
+        _, u_arr = _read_zarr_2d_array(u_zarr)
+        u_last = u_arr[-1].reshape(-1, 3)
+        uz_top = float(np.max(u_last[:, 2]))
+        u_rms = float(np.sqrt(np.mean(u_last ** 2)))
+        rel_err_td = abs(uz_top - uz_top_td_exact) / uz_top_td_exact
+        assert u_rms > 1e-16 and math.isfinite(u_rms), f"TD {lane_key} zero/non-finite u_rms={u_rms}"
+        assert rel_err_td < 0.08, (
+            f"TD {lane_key} top uz={uz_top:.4e} vs analytical c_L*t wave={uz_top_td_exact:.4e} "
+            f"(err={rel_err_td:.2%})"
+        )
+        td_final_u[lane_key] = uz_top
+        bulk_summary["time_domain_lanes"][lane_key] = {
+            "frames": int(u_arr.shape[0]),
+            "final_uz_top_m": uz_top,
+            "analytical_uz_top_m": uz_top_td_exact,
+            "rel_err": rel_err_td,
+            "final_u_rms_m": u_rms,
+            "execution_engine": prov.get("execution_engine"),
+        }
+    for scheme in ("verlet", "imex_z"):
+        c_val = td_final_u[f"fdm_cpu_{scheme}"]
+        g_val = td_final_u[f"fdm_gpu_{scheme}"]
+        assert abs(c_val - g_val) / max(c_val, 1e-30) < 1e-8, f"FDM CPU<->GPU mismatch for {scheme}: {c_val} vs {g_val}"
+    for scheme in ("generalized_alpha", "central_difference"):
+        c_val = td_final_u[f"fem_cpu_{scheme}"]
+        g_val = td_final_u[f"fem_gpu_{scheme}"]
+        assert abs(c_val - g_val) / max(c_val, 1e-30) < 1e-7, f"FEM CPU<->GPU mismatch for {scheme}: {c_val} vs {g_val}"
 
     results["group_1_bulk_la_ta"] = bulk_summary
-    print("  PASS: Bulk LA/TA Eigenmodes, FrequencyResponse, Quasistatics & Time-Domain OK across all 4 lanes!")
+    print("  PASS: Bulk LA/TA Eigenmodes, FrequencyResponse, Quasistatics & Time-Domain (4 integrators) OK across all 4 lanes!")
 
 
 # ---------------------------------------------------------------------------
@@ -1596,8 +1652,15 @@ def test_group_6_fail_closed_roundtrip_and_api_v2(results: dict[str, Any]) -> No
     else:
         raise AssertionError("Expected elastic_only Problem to reject MagnetoelasticCoupling")
 
-    # Reject magnetic outputs (`m`, `H_demag`, `E_ex`) in elastic_only
-    for bad_out in (SaveField(field="m", every=1e-12), SaveField(field="H_demag", every=1e-12), SaveScalar(scalar="E_ex", every=1e-12)):
+    # Reject magnetic outputs (`m`, `H_demag`, `E_ex`, `Snapshot(m)`, `SaveQuantity(m)`) in elastic_only
+    for bad_out in (
+        SaveField(field="m", every=1e-12),
+        SaveField(field="H_demag", every=1e-12),
+        SaveScalar(scalar="E_ex", every=1e-12),
+        Snapshot(field="m", component="z", every=1e-12),
+        SaveQuantity(quantity_id="m", every=1e-12),
+        SaveQuantity(quantity_id="E_ex", every=1e-12),
+    ):
         try:
             _make_base_problem(
                 study=TimeEvolution(
@@ -1611,16 +1674,131 @@ def test_group_6_fail_closed_roundtrip_and_api_v2(results: dict[str, Any]) -> No
         else:
             raise AssertionError(f"Expected elastic_only Problem to reject magnetic output {bad_out!r}")
 
-    # 6B: Fail-closed in Rust IR validation via fullmag-bin
-    bad_ir_energy = copy.deepcopy(valid_ir)
-    bad_ir_energy["energy_terms"] = [{"kind": "exchange"}]
-    rc, _, _, out = run_ir_direct(bad_ir_energy, expect_ok=False)
-    assert rc != 0, f"Expected fullmag-bin to reject exchange in elastic_only IR:\n{out}"
+    # Reject TimeEvolution(mechanics="none"), TimeEvolution("prescribed_strain"), Relaxation("prescribed_strain")
+    for bad_study in (
+        TimeEvolution(dynamics=LLG(fixed_timestep=1e-13), outputs=[SaveField(field="u", every=1e-12)], mechanics="none"),
+        TimeEvolution(
+            dynamics=LLG(fixed_timestep=1e-13),
+            outputs=[SaveField(field="u", every=1e-12)],
+            mechanics="prescribed_strain",
+        ),
+        Relaxation(outputs=[SaveField(field="u", every=1e-12)], mechanics="prescribed_strain"),
+    ):
+        try:
+            _make_base_problem(study=bad_study)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected elastic_only Problem to reject study {bad_study!r}")
 
-    bad_ir_out = copy.deepcopy(valid_ir)
-    bad_ir_out["study"]["sampling"]["outputs"] = [{"kind": "field", "name": "m", "every_seconds": 1e-12}]
-    rc, _, _, out = run_ir_direct(bad_ir_out, expect_ok=False)
-    assert rc != 0, f"Expected fullmag-bin to reject field 'm' in elastic_only IR:\n{out}"
+    # Reject magnetic StageAutosave fields & tables in StudyBuilder elastic_only
+    fm.reset()
+    s_bad_auto = fm.study("elastic_only_stage_autosave_fail")
+    s_bad_auto.engine("fdm")
+    s_bad_auto.cell(10e-9, 10e-9, 10e-9)
+    sol_as = s_bad_auto.solid(fm.Box(40e-9, 40e-9, 40e-9), name="SiO2_as", object_id="sio2_as")
+    sol_as.elasticity = fm.Elasticity(symmetry="isotropic", rho=SIO2_RHO, E=SIO2_E_PA, nu=SIO2_NU)
+    for bad_policy in (
+        StageAutosave(fields=(FieldAutosave(quantity="m", every=1e-13),)),
+        StageAutosave(table=TableAutosave(t_sampl=1e-13, quantities=("mx",))),
+    ):
+        try:
+            s_bad_auto.stages.add_run(1e-12, mechanics="elastodynamics").autosave(bad_policy)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected elastic_only StageAutosave to reject {bad_policy!r}")
+
+    # 6B: Fail-closed in Rust IR validation & engine dispatch via fullmag-bin (C1 + C2 + I1)
+    bad_ir_cases: list[tuple[str, dict[str, Any], dict[str, str] | None]] = []
+
+    b = copy.deepcopy(valid_ir)
+    b["energy_terms"] = [{"kind": "exchange"}]
+    bad_ir_cases.append(("exchange", b, None))
+
+    b = copy.deepcopy(valid_ir)
+    b["study"]["sampling"]["outputs"] = [{"kind": "field", "name": "m", "every_seconds": 1e-12}]
+    bad_ir_cases.append(("field_m", b, None))
+
+    b = copy.deepcopy(valid_ir)
+    b["study"]["sampling"]["outputs"] = [{"kind": "snapshot", "field": "m", "component": "z", "every_seconds": 1e-12}]
+    bad_ir_cases.append(("snapshot_m", b, None))
+
+    b = copy.deepcopy(valid_ir)
+    b["study"]["sampling"]["outputs"] = [{"kind": "save_quantity", "quantity_id": "m", "every_seconds": 1e-12}]
+    bad_ir_cases.append(("save_quantity_m", b, None))
+
+    b = copy.deepcopy(valid_ir)
+    b["study"]["sampling"]["stage_autosave"] = {
+        "kind": "stage_autosave",
+        "target": "bad_auto",
+        "layout": "continuous",
+        "format": "zarr",
+        "fields": [{"kind": "field_autosave", "quantity": "m", "every_seconds": 1e-12}],
+    }
+    bad_ir_cases.append(("stage_autosave_field_m", b, None))
+
+    b = copy.deepcopy(valid_ir)
+    b["study"]["sampling"]["stage_autosave"] = {
+        "kind": "stage_autosave",
+        "target": "bad_auto_tbl",
+        "layout": "continuous",
+        "format": "zarr",
+        "table": {"kind": "table_autosave", "every_seconds": 1e-12, "quantities": ["E_ex"]},
+    }
+    bad_ir_cases.append(("stage_autosave_table_E_ex", b, None))
+
+    b = copy.deepcopy(valid_ir)
+    b["study"]["mechanics"] = None
+    bad_ir_cases.append(("time_evolution_mechanics_none", b, None))
+
+    b = copy.deepcopy(valid_ir)
+    b["study"]["mechanics"] = {"kind": "prescribed_strain", "strain": [1e-4, 0.0, 0.0, 0.0, 0.0, 0.0]}
+    bad_ir_cases.append(("prescribed_strain", b, None))
+
+    b = copy.deepcopy(valid_ir)
+    b["antenna_port_modes"] = [{"id": "port1", "name": "port1", "source_object_id": "sio2"}]
+    bad_ir_cases.append(("antenna_port_modes", b, None))
+
+    b = copy.deepcopy(valid_ir)
+    b["excitation_analysis"] = {"source": "ant1", "method": "fft", "samples": 16}
+    bad_ir_cases.append(("excitation_analysis", b, None))
+
+    b = copy.deepcopy(valid_ir)
+    b["physics_objects"][0]["type"] = "conductor"
+    bad_ir_cases.append(("non_solid_physics_object", b, None))
+
+    # C1: Explicit CpuNativeHpc request on elastic_only MUST fail closed (never spoof fdm_cpu_native_hpc)
+    fm.reset()
+    s_hpc = fm.study("elastic_only_hpc_fail")
+    s_hpc.engine("fdm")
+    s_hpc.device("cpu", precision="double")
+    s_hpc.mode("strict")
+    sol_hpc = s_hpc.solid(fm.Box(20e-9, 20e-9, 20e-9), name="SiO2_hpc", object_id="sio2_hpc")
+    sol_hpc.elasticity = fm.Elasticity(symmetry="isotropic", rho=SIO2_RHO, E=SIO2_E_PA, nu=SIO2_NU)
+    sol_hpc.mechanical_bc.clamped(faces=("z-",))
+    s_hpc.cell(10e-9, 10e-9, 10e-9)
+    s_hpc.stages.add_run(1e-12, mechanics="elastodynamics", mechanical_dt=2e-13)
+    ir_hpc = s_hpc.to_ir(stage_index=0, include_geometry_assets=False)
+    bad_ir_cases.append(("fdm_cpu_native_hpc_elastic_only", ir_hpc, {"FULLMAG_FDM_EXECUTION": "fdm_cpu_native_hpc"}))
+
+    # I1: FDM GPU single-precision IMEX-z elastic_only MUST fail closed
+    fm.reset()
+    s_gpu_f32 = fm.study("elastic_only_gpu_f32_imex_fail")
+    s_gpu_f32.engine("fdm")
+    s_gpu_f32.device("gpu", precision="single")
+    s_gpu_f32.mode("strict")
+    sol_gf = s_gpu_f32.solid(fm.Box(20e-9, 20e-9, 20e-9), name="SiO2_gf", object_id="sio2_gf")
+    sol_gf.elasticity = fm.Elasticity(symmetry="isotropic", rho=SIO2_RHO, E=SIO2_E_PA, nu=SIO2_NU)
+    sol_gf.mechanical_bc.clamped(faces=("z-",))
+    s_gpu_f32.cell(10e-9, 10e-9, 10e-9)
+    s_gpu_f32.stages.add_run(1e-12, mechanics="elastodynamics", mechanical_scheme="imex_z", mechanical_dt=2e-13)
+    ir_gpu_f32 = s_gpu_f32.to_ir(stage_index=0, include_geometry_assets=False)
+    bad_ir_cases.append(("fdm_gpu_single_imex_z", ir_gpu_f32, None))
+
+    for label, bad_ir, env_ov in bad_ir_cases:
+        rc, _, _, out = run_ir_direct(bad_ir, expect_ok=False, env_overrides=env_ov)
+        assert rc != 0, f"Expected fullmag-bin to reject {label} in elastic_only IR:\n{out}"
 
     # 6C: Bit-exact Python DSL scene_document / script_builder round-trip for elastic_only study
     rt_script = f"""import fullmag as fm
@@ -1776,15 +1954,40 @@ study.stages.add_run(5e-12, mechanics="elastodynamics", mechanical_dt=5e-13)
             readiness = json.loads(rd_raw.decode("utf-8"))
             assert readiness["ready_to_run"] is True, f"Expected elastic_only ready_to_run=True, got: {readiness}"
 
-            # Fail-closed API check: enabling exchange_enabled=True with 0 magnets MUST be rejected!
-            bad_scene = copy.deepcopy(scene)
-            bad_scene["revision"] = int(readiness["scene_revision"])
-            bad_scene["study"]["exchange_enabled"] = True
-            st_bad, _, bad_raw = _http_request(srv.base_url, "PUT", "/v2/sessions/current/model/scene", bad_scene)
-            assert st_bad in (400, 422), (
-                f"Expected PUT elastic_only scene with exchange_enabled=True to fail closed (400/422), "
-                f"got {st_bad}: {bad_raw.decode('utf-8', 'replace')}"
-            )
+            # Fail-closed API checks on PUT /v2/sessions/current/model/scene in elastic_only mode:
+            # reject exchange_enabled, nonzero external_field, role != "solid", magnetic materials, and transports!
+            api_bad_mutations: list[tuple[str, Any]] = [
+                ("exchange_enabled", lambda sc: sc["study"].__setitem__("exchange_enabled", True)),
+                ("external_field", lambda sc: sc["study"].__setitem__("external_field", [0.0, 0.0, 1.0e4])),
+                ("non_solid_role", lambda sc: sc["objects"][0].__setitem__("role", "conductor")),
+                (
+                    "magnetic_materials",
+                    lambda sc: sc.__setitem__(
+                        "materials",
+                        [
+                            {
+                                "id": "mat_yig",
+                                "name": "YIG",
+                                "ms": 1.4e5,
+                                "aex": 3.5e-12,
+                                "alpha": 1e-3,
+                                "gamma": 1.76e11,
+                            }
+                        ],
+                    ),
+                ),
+            ]
+            for mut_label, mut_fn in api_bad_mutations:
+                bad_scene = copy.deepcopy(scene)
+                bad_scene["revision"] = int(readiness["scene_revision"])
+                mut_fn(bad_scene)
+                st_bad, _, bad_raw = _http_request(
+                    srv.base_url, "PUT", "/v2/sessions/current/model/scene", bad_scene
+                )
+                assert st_bad in (400, 422), (
+                    f"Expected PUT elastic_only scene with {mut_label} to fail closed (400/422), "
+                    f"got {st_bad}: {bad_raw.decode('utf-8', 'replace')}"
+                )
 
             # 6D-2: Publish real MechanicalDomain-only live snapshot (ZERO magnetization vectors!)
             session_id, scope_headers = _fetch_session_scope_headers(srv.base_url)

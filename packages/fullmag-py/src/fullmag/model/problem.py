@@ -47,7 +47,7 @@ from fullmag.model.couplings import Coupling
 from fullmag.model.constraints import FrozenSpins
 from fullmag.model.current_transport import CurrentTransport
 from fullmag.model.discretization import DiscretizationHints, FEM, PerObjectMeshRecipe
-from fullmag.model.dynamics import LLG
+from fullmag.model.dynamics import LLG, PrescribedStrain
 from fullmag.model.domain_frame import build_domain_frame, geometry_bounds
 from fullmag.model.energy import BulkDMI, CubicAnisotropy, Demag, Exchange, InterfacialDMI, Magnetoelastic, OerstedField, OerstedCylinder, PiecewiseLinear, RotatedInterfacialDMI, StaticFieldMap, ThermalNoise, UniaxialAnisotropy, Zeeman
 from fullmag.model.spin_torque import (
@@ -78,6 +78,7 @@ from fullmag.model.outputs import (
     SaveEigenDiagnostics,
     SaveField,
     SaveMode,
+    SaveQuantity,
     SaveResponse,
     SaveScalar,
     SaveSpectrum,
@@ -2935,8 +2936,9 @@ class Problem:
                 or self.antenna_field_solve_stages
                 or self.antenna_target_projections
                 or self.antenna_spectrum_requests
+                or self.excitation_analysis is not None
             ):
-                raise ValueError("elastic_only cannot contain magnetic field drives or antenna sources")
+                raise ValueError("elastic_only cannot contain magnetic field drives, antenna sources, or excitation analysis")
             if (
                 self.spin_torque is not None
                 or self.spin_torques
@@ -2954,6 +2956,24 @@ class Problem:
                 raise ValueError(
                     f"elastic_only does not support study kind {type(self.study).__name__!r}"
                 )
+            if isinstance(self.study, TimeEvolution):
+                if self.study.mechanics in (None, "none"):
+                    raise ValueError(
+                        "elastic_only TimeEvolution requires mechanics ('elastodynamics' or 'quasistatic')"
+                    )
+                if self.study.mechanics == "prescribed_strain" or isinstance(
+                    self.study.mechanics, PrescribedStrain
+                ):
+                    raise ValueError(
+                        "elastic_only TimeEvolution forbids prescribed_strain mechanics"
+                    )
+            if isinstance(self.study, Relaxation):
+                if self.study.mechanics == "prescribed_strain" or isinstance(
+                    self.study.mechanics, PrescribedStrain
+                ):
+                    raise ValueError(
+                        "elastic_only Relaxation forbids prescribed_strain mechanics"
+                    )
             if isinstance(self.study, Eigenmodes):
                 if self.study.include_demag:
                     raise ValueError("elastic_only Eigenmodes cannot enable include_demag=True")
@@ -3002,12 +3022,24 @@ class Problem:
                 "response_phase",
                 "mode_hybridization_index",
             }
+            _ELASTIC_ONLY_MODE_FIELDS = {"mode", "eigenmode", "u", "u_dot", "eps", "sigma"}
             for out in getattr(self.study, "outputs", ()):
                 if isinstance(out, SaveField):
                     if out.field not in _ELASTIC_ONLY_FIELDS:
                         raise ValueError(
                             f"elastic_only forbids magnetic field output {out.field!r}; "
                             f"allowed pure-mechanical fields: {sorted(_ELASTIC_ONLY_FIELDS)}"
+                        )
+                elif isinstance(out, Snapshot):
+                    if out.field not in _ELASTIC_ONLY_FIELDS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic snapshot output {out.field!r}; "
+                            f"allowed pure-mechanical fields: {sorted(_ELASTIC_ONLY_FIELDS)}"
+                        )
+                elif isinstance(out, SaveQuantity):
+                    if out.quantity_id not in (_ELASTIC_ONLY_FIELDS | _ELASTIC_ONLY_SCALARS):
+                        raise ValueError(
+                            f"elastic_only forbids magnetic SaveQuantity output {out.quantity_id!r}"
                         )
                 elif isinstance(out, SaveScalar):
                     if out.scalar not in _ELASTIC_ONLY_SCALARS:
@@ -3021,12 +3053,33 @@ class Problem:
                             f"elastic_only forbids magnetic response observable {out.observable!r}; "
                             f"allowed pure-mechanical observables: {sorted(_ELASTIC_ONLY_RESPONSE_OBS)}"
                         )
+                elif isinstance(out, SaveMode):
+                    if out.field not in _ELASTIC_ONLY_MODE_FIELDS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic eigenmode field {out.field!r}"
+                        )
             table_autosave = getattr(self.study, "_table_autosave", None)
             if table_autosave is not None:
                 for q in (*(table_autosave.quantities or ()), *table_autosave.extra_quantities):
                     if q not in _ELASTIC_ONLY_SCALARS:
                         raise ValueError(
                             f"elastic_only forbids magnetic table_autosave quantity {q!r}"
+                        )
+            stage_autosave = getattr(self.study, "_stage_autosave", None) or getattr(
+                self.study, "stage_autosave", None
+            )
+            if stage_autosave is not None:
+                if getattr(stage_autosave, "table", None) is not None:
+                    tbl = stage_autosave.table
+                    for q in (*(tbl.quantities or ()), *getattr(tbl, "extra_quantities", ())):
+                        if q not in _ELASTIC_ONLY_SCALARS:
+                            raise ValueError(
+                                f"elastic_only forbids magnetic stage_autosave.table quantity {q!r}"
+                            )
+                for fld in getattr(stage_autosave, "fields", ()):
+                    if fld.quantity not in _ELASTIC_ONLY_FIELDS:
+                        raise ValueError(
+                            f"elastic_only forbids magnetic stage_autosave field {fld.quantity!r}"
                         )
         if not (field_only or antenna_study or elastic_only) and not self.energy and not any(
             _material_has_anisotropy(magnet.material) for magnet in self.magnets

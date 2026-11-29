@@ -4743,6 +4743,8 @@ int fullmag_fdm_context_create_elastic_only_v1(
     }
     fullmag_fdm_set_device_ordinal(*ctx->execution_receipt, device_ordinal);
     ctx->precision = static_cast<fullmag_fdm_precision>(precision);
+    ctx->integrator = FULLMAG_FDM_INTEGRATOR_HEUN;
+    ctx->stats_mode = FULLMAG_FDM_STATS_NONE;
     ctx->nx = 0;
     ctx->ny = 0;
     ctx->nz = 0;

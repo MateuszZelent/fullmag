@@ -1313,10 +1313,17 @@ def test_elastic_only_fail_closed_rejects_magnetic_terms_couplings_and_outputs()
             )
         )
 
+    from fullmag.model.dynamics import PrescribedStrain
+    from fullmag.model.outputs import SaveQuantity, Snapshot
+    from fullmag.model.study import FieldAutosave, Relaxation, StageAutosave, TableAutosave
+
     for bad_out in (
         SaveField(field="m", every=1e-12),
         SaveField(field="H_demag", every=1e-12),
         SaveScalar(scalar="E_ex", every=1e-12),
+        Snapshot(field="m", component="z", every=1e-12),
+        SaveQuantity(quantity_id="m", every=1e-12),
+        SaveQuantity(quantity_id="E_ex", every=1e-12),
     ):
         with pytest.raises(ValueError, match="elastic_only"):
             make_prob(
@@ -1326,3 +1333,44 @@ def test_elastic_only_fail_closed_rejects_magnetic_terms_couplings_and_outputs()
                     mechanics="elastodynamics",
                 )
             )
+
+    # Reject TimeEvolution(mechanics="none"/None), TimeEvolution("prescribed_strain"), Relaxation("prescribed_strain")
+    with pytest.raises(ValueError, match="elastic_only"):
+        make_prob(
+            study=TimeEvolution(
+                dynamics=LLG(fixed_timestep=1e-13),
+                outputs=[SaveField(field="u", every=1e-12)],
+                mechanics="none",
+            )
+        )
+    with pytest.raises(ValueError, match="elastic_only"):
+        make_prob(
+            study=TimeEvolution(
+                dynamics=LLG(fixed_timestep=1e-13),
+                outputs=[SaveField(field="u", every=1e-12)],
+                mechanics="prescribed_strain",
+            )
+        )
+    with pytest.raises(ValueError, match="elastic_only"):
+        make_prob(
+            study=Relaxation(
+                outputs=[SaveField(field="u", every=1e-12)],
+                mechanics="prescribed_strain",
+            )
+        )
+
+    # Reject magnetic stage_autosave field / table in StudyBuilder elastic_only
+    fm.reset()
+    s_bad_auto = fm.study("elastic_only_bad_stage_autosave")
+    s_bad_auto.engine("fdm")
+    s_bad_auto.cell(10e-9, 10e-9, 10e-9)
+    sol = s_bad_auto.solid(fm.Box(40e-9, 40e-9, 40e-9), name="SiO2_as", object_id="sio2_as")
+    sol.elasticity = Elasticity(symmetry="isotropic", rho=2200.0, E=73e9, nu=0.17)
+    with pytest.raises(ValueError, match="elastic_only"):
+        s_bad_auto.stages.add_run(1e-12, mechanics="elastodynamics").autosave(
+            StageAutosave(fields=(FieldAutosave(quantity="m", every=1e-13),))
+        )
+    with pytest.raises(ValueError, match="elastic_only"):
+        s_bad_auto.stages.add_run(1e-12, mechanics="elastodynamics").autosave(
+            StageAutosave(table=TableAutosave(t_sampl=1e-13, quantities=("mx",)))
+        )
