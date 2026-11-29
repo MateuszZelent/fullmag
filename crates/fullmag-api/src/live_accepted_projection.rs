@@ -5719,7 +5719,7 @@ mod tests {
         assert!(skewed.retained_live_fields.is_none());
         assert!(skewed.live_field_sequence.is_none());
 
-        std::fs::write(retained_header_path, serde_json::to_vec(&retained).unwrap()).unwrap();
+        std::fs::write(&retained_header_path, serde_json::to_vec(&retained).unwrap()).unwrap();
         let projection = load_durable_projection(store.root(), &context, None, &mut None)
             .unwrap().unwrap();
         // A later completed task wins even while an earlier observation is fresh.
@@ -5792,6 +5792,11 @@ mod tests {
                 assert_eq!(field["provenance"]["sequence"], 1);
             }
         }
+
+        std::fs::write(
+            dir.join(crate::accepted_study_worker::ACCEPTED_LIVE_OBSERVATION_FILE),
+            serde_json::to_vec(&header).unwrap(),
+        ).unwrap();
 
         let writer_store = SessionStore::open_existing(store.root()).unwrap();
         let writer = writer_store.write_transaction().unwrap();
