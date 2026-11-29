@@ -1230,6 +1230,8 @@ category.
 | engine | `fdm_charge_cg_matrix_free_v1`; `fdm_charge_cg_cuda_v1`; `fdm_spin_block_gmres_matrix_free_reference_v1`; `fdm_spin_block_gmres_csr_v1`; `fdm_spin_block_gmres_cuda_v1`; `fdm_charge_spin_block_gmres_v1`; `fdm_charge_spin_block_gmres_cuda_v1`; `fem_charge_h1_hypre_v1`; `fem_charge_h1_hypre_device_v1`; `fem_spin_broken_h1_mortar_v1`; `fem_spin_broken_h1_mortar_device_v1`; `fem_charge_spin_block_gmres_v1`; `fem_charge_spin_block_gmres_device_v1`; `fdm_oersted_fft_open_v1`; `fdm_oersted_cufft_open_v1`; `fem_oersted_direct_tetra_cpu_v1`; `fem_oersted_hcurl_h1_gauge_v1`; `fem_oersted_hcurl_h1_gauge_device_v1` |
 | residual | `charge_balance_integrated_l2.v1`; `transport_balance_integrated_l2.v1`; `transport_balance_local_fv.v1` |
 
+Multilayer MTJ extensions (interlayer exchange, exchange bias, interfacial PMA/VCMA, FM/MgO/FM tunnel-barrier Robin jump and bias-dependent torkances, native stage-coupled external circuits, refresh policies, and electrical/vortex observables) are registered in the companion namespace table of [`docs/specs/mtj-dynamics-runtime-contract-v1.md`](mtj-dynamics-runtime-contract-v1.md) §4 without colliding with any identifier above.
+
 Every resolved plan names all applicable IDs by their category. For example,
 FDM Oersted uses operator `fdm_oersted_cell_integrated_open.v1`, realization
 `oersted_fdm_fft_open.v1`, and engine `fdm_oersted_fft_open_v1` or
