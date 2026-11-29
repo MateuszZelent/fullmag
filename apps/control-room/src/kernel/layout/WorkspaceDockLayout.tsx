@@ -1,7 +1,7 @@
 "use client";
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { PanelImperativeHandle } from "react-resizable-panels";
+import type { GroupImperativeHandle, Layout, PanelImperativeHandle } from "react-resizable-panels";
 import { Button } from "@/shared/ui/Button";
 import { PanelChrome, PanelFrame } from "@/shared/ui/PanelFrame";
 import { readPanelFramePreference, type PanelMode } from "@/shared/ui/panelFramePreferences";
@@ -140,12 +140,14 @@ export function WorkspaceDockLayout() {
   const [dockState, setDockState] = useState<WorkspaceDockState>({ layout: DEFAULT_WORKSPACE_LAYOUT, restored: false });
   const [panelModes, setPanelModes] = useState<Record<string, PanelMode>>({});
   const panels = useRef<Record<string, PanelImperativeHandle | null>>({});
+  const columnGroup = useRef<GroupImperativeHandle | null>(null);
   // Docked and visible, but folded to its header like the collapsed ribbon.
   const bottomDockFolded = panelVisible.bottom && !bottomDockExpanded && (panelModes["panel-bottom"] ?? "docked") === "docked";
   // Narrow windows give the content the width: side panels collapse to their
   // rails below 760 px and come back as they were when the window widens.
   // A rail icon still opens a panel docked in a narrow window.
-  const narrowRestore = useRef<{ left: boolean; right: boolean } | null>(null);
+  const narrowRestore = useRef<{ left: boolean; right: boolean; layout?: Layout } | null>(null);
+  const pendingWideLayout = useRef<Layout | undefined>(undefined);
   useEffect(() => {
     // Environments without media queries (jsdom, embedded hosts) keep the layout as is.
     if (typeof window.matchMedia !== "function") return;
@@ -153,12 +155,17 @@ export function WorkspaceDockLayout() {
     const apply = () => {
       const visibleNow = kernel.layout.get().panelVisible;
       if (query.matches && narrowRestore.current === null) {
-        narrowRestore.current = { left: visibleNow.left, right: visibleNow.right };
+        narrowRestore.current = {
+          left: visibleNow.left,
+          right: visibleNow.right,
+          layout: columnGroup.current?.getLayout(),
+        };
         kernel.layout.setPanelVisible("left", false);
         kernel.layout.setPanelVisible("right", false);
       } else if (!query.matches && narrowRestore.current !== null) {
         const previous = narrowRestore.current;
         narrowRestore.current = null;
+        pendingWideLayout.current = previous.layout;
         kernel.layout.setPanelVisible("left", previous.left);
         kernel.layout.setPanelVisible("right", previous.right);
       }
@@ -203,8 +210,36 @@ export function WorkspaceDockLayout() {
   }, []);
 
   useEffect(() => {
+    const group = columnGroup.current;
+    const currentLayout = group?.getLayout();
+    const savedLayout = pendingWideLayout.current;
+    if (group && currentLayout && savedLayout && narrowRestore.current === null) {
+      pendingWideLayout.current = undefined;
+      const panelIds = Object.keys(currentLayout);
+      if (panelIds.length === Object.keys(savedLayout).length && panelIds.every(id => id in savedLayout)) {
+        group.setLayout(savedLayout);
+      }
+    }
+
+    const hideNarrowSides = group && currentLayout &&
+      "panel-left" in currentLayout && "panel-right" in currentLayout && "viewport-main" in currentLayout &&
+      narrowRestore.current !== null && !dockedPanels["panel-left"] && !dockedPanels["panel-right"];
+    if (hideNarrowSides) {
+      const sideSize = currentLayout["panel-left"] + currentLayout["panel-right"];
+      if (sideSize > 0) {
+        // Apply both collapses together so the remaining panel minimums can fit.
+        group.setLayout({
+          ...currentLayout,
+          "panel-left": 0,
+          "panel-right": 0,
+          "viewport-main": currentLayout["viewport-main"] + sideSize,
+        });
+      }
+    }
+
     for (const [id, panel] of Object.entries(panels.current)) {
       if (!panel || dockedPanels[id] === undefined) continue;
+      if (hideNarrowSides && (id === "panel-left" || id === "panel-right")) continue;
       if (dockedPanels[id]) { if (panel.isCollapsed()) panel.expand(); }
       else {
         if (!panel.isCollapsed()) panel.collapse();
@@ -232,7 +267,7 @@ export function WorkspaceDockLayout() {
         <div className="fm-workspace-main-row">
         {!projectOnly && !playbackOnly ? <WorkspaceSideRail side="left" /> : null}
         <SortableList id="workspace-dock-columns" items={columns.map(column => column.slotId)} onMove={(activeId, overId) => setDockState(current => ({ ...current, layout: moveWorkspaceColumn(current.layout, activeId, overId) }))}>
-          <ResizablePanelGroup autoSaveId={`fullmag-workspace-columns:retained-v1:${columns.map(column => column.slotId).join("|")}`} direction="horizontal" panelCount={columns.length}>
+          <ResizablePanelGroup autoSaveId={`fullmag-workspace-columns:retained-v1:${columns.map(column => column.slotId).join("|")}`} direction="horizontal" panelCount={columns.length} groupRef={columnGroup}>
             {columns.map((column, index) => <Fragment key={column.slotId}>
               <ResizablePanel id={column.slotId} defaultSize={column.defaultSize} minSize={column.slotId === "panel-right" ? "240px" : "160px"} maxSize={column.slotId === "panel-right" ? "560px" : column.maxSize} groupResizeBehavior={column.resizeBehavior} collapsible collapsedSize={0} panelRef={handle => { panels.current[column.slotId] = handle; }}>
                 <SortableWorkspaceColumn column={column} playbackSelection={playbackSelection} visible={visible(column.slotId)} mode={panelModes[column.slotId] ?? "docked"} changeMode={changeMode} onHide={column.slotId === "panel-left" ? () => kernel.layout.setPanelVisible("left", false) : column.slotId === "panel-right" && !playbackOnly ? () => kernel.layout.setPanelVisible("right", false) : undefined} onMove={direction => move(column.slotId, direction)} />

@@ -125,7 +125,7 @@ f_{\mathrm{GM}} = \frac{1}{2\pi}\frac{\kappa_{\mathrm{ms}}}{|G|}.
 (mtj-1050-b6-iv-breakdown-rectenna)=
 ### 2.6 Benchmark B6: Nonlinear BDR Chord Conductance, Breakdown Guard, and Rectenna Sensitivity
 
-Finite-bias $I(V)$ and series-rectenna spin-diode qualification (`1020`, `1030`, `1040`, `mtj-dynamics-runtime-contract-v1.md`) couple the authored BDR chord-conductance polynomial $g_{\mathrm{chord,BDR}}(V) = g(0)(1 + c_1 V + c_2 V^2)$ (where signed $c_1 \equiv -\frac{A_0 \Delta\phi_B e}{32\bar{\phi}_B^{3/2}}$ and $c_2 \equiv \frac{3 A_0^2 e^2}{128\bar{\phi}_B}$ map directly to `bdr_c1_*` and `bdr_c2_*`, carrying the exact $1/32$ and $3/128$ chord coefficients rather than differential $1/16$ and $9/128$), the dielectric breakdown stress ratio $\eta_{\mathrm{bd}}(t)$, the $50\;\Omega$ Thévenin peak RF source amplitude $V_{\mathrm{Th,peak}}$, zero-bias spin-diode sensitivity $\mathcal{S}$, and RF-to-DC power conversion efficiency $\eta_{\mathrm{RF\to DC}}$:
+Finite-bias $I(V)$ qualification and passive zero-DC-bias series-rectenna spin-diode qualification (`1020`, `1030`, `1040`, `mtj-dynamics-runtime-contract-v1.md`) are distinct operating cases. The RF-to-DC efficiency applies only to the latter without an applied DC bias or source, as defined in `1040`; biased rectification must be compared with a matched RF-off state and account separately for DC-source work and RF input at the declared system boundary. Together, these qualifications couple the authored BDR chord-conductance polynomial $g_{\mathrm{chord,BDR}}(V) = g(0)(1 + c_1 V + c_2 V^2)$ (where signed $c_1 \equiv -\frac{A_0 \Delta\phi_B e}{32\bar{\phi}_B^{3/2}}$ and $c_2 \equiv \frac{3 A_0^2 e^2}{128\bar{\phi}_B}$ map directly to `bdr_c1_*` and `bdr_c2_*`, carrying the exact $1/32$ and $3/128$ chord coefficients rather than differential $1/16$ and $9/128$), the dielectric breakdown stress ratio $\eta_{\mathrm{bd}}(t)$, the $50\;\Omega$ Thévenin peak RF source amplitude $V_{\mathrm{Th,peak}}$, zero-bias spin-diode sensitivity $\mathcal{S}$, and passive zero-DC-bias RF-to-DC power conversion efficiency $\eta_{\mathrm{RF\to DC}}$:
 
 ```{math}
 :label: eq-1050-bias-rectenna-sensitivity
@@ -225,7 +225,7 @@ For any scalar qualification observable $Q$ (spin-flop field, resistance plateau
 | $Z_0$ | Characteristic RF transmission-line and generator impedance ($50\;\Omega$) | $\Omega$ |
 | $P_{\mathrm{inc}}$ | Incident available microwave generator power | $\mathrm{W}$ |
 | $\mathcal{S}$ | Zero-bias spin-diode voltage sensitivity $|V_{\mathrm{rec}}| / P_{\mathrm{inc}}$ | $\mathrm{V\,W^{-1}}$ |
-| $\eta_{\mathrm{RF\to DC}}$ | RF-to-DC energy-harvesting power conversion efficiency | $1$ |
+| $\eta_{\mathrm{RF\to DC}}$ | Passive zero-DC-bias RF-to-DC energy-harvesting power conversion efficiency | $1$ |
 | $P_{\mathrm{DC,load}}$ | Harvested DC power delivered into load resistor $R_{\mathrm{load}}$ | $\mathrm{W}$ |
 | $\delta_{\mathrm{CG}}$ | Relative CPU-versus-GPU parity discrepancy metric | $1$ |
 | $\delta_{\mathrm{CF}}$ | Relative FDM-versus-FEM continuum convergence discrepancy metric | $1$ |

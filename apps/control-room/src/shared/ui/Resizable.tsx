@@ -1,7 +1,14 @@
 "use client";
 
-import { useEffect, useRef, type ComponentPropsWithoutRef } from "react";
-import { Group, type GroupImperativeHandle, Panel, Separator, type Layout } from "react-resizable-panels";
+import { useCallback, useEffect, useRef, type ComponentPropsWithoutRef } from "react";
+import {
+  Group,
+  type GroupImperativeHandle,
+  type Layout,
+  type LayoutChangedMeta,
+  Panel,
+  Separator,
+} from "react-resizable-panels";
 
 import { cn } from "@/shared/utils/className";
 import { normalizeStoredPanelLayout } from "./Resizable.model";
@@ -46,12 +53,22 @@ export function ResizablePanelGroup({
   autoSaveId,
   className,
   direction = "horizontal",
+  groupRef: externalGroupRef,
   onLayoutChanged,
   panelCount,
   ...props
 }: ResizablePanelGroupProps) {
   const groupRef = useRef<GroupImperativeHandle | null>(null);
   const canPersistLayoutRef = useRef(!autoSaveId);
+  const bindGroupRef = useCallback((group: GroupImperativeHandle | null) => {
+    groupRef.current = group;
+    if (typeof externalGroupRef === "function") {
+      return externalGroupRef(group);
+    }
+    if (externalGroupRef) {
+      externalGroupRef.current = group;
+    }
+  }, [externalGroupRef]);
 
   useEffect(() => {
     if (!autoSaveId) {
@@ -75,7 +92,7 @@ export function ResizablePanelGroup({
     }
   }, [autoSaveId, panelCount]);
 
-  function handleLayoutChanged(layout: Layout): void {
+  function handleLayoutChanged(layout: Layout, meta: LayoutChangedMeta): void {
     if (autoSaveId && canPersistLayoutRef.current) {
       try {
         window.localStorage.setItem(autoSaveId, JSON.stringify(layout));
@@ -84,13 +101,13 @@ export function ResizablePanelGroup({
       }
     }
 
-    onLayoutChanged?.(layout);
+    onLayoutChanged?.(layout, meta);
   }
 
   return (
     <Group
       className={cn("fm-resizable-group", className)}
-      groupRef={groupRef}
+      groupRef={bindGroupRef}
       onLayoutChanged={handleLayoutChanged}
       orientation={direction}
       {...props}
