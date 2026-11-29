@@ -5,6 +5,7 @@
 #include <vector>
 
 #if FULLMAG_HAS_MFEM_STACK
+#include "gpu/cuda/interactions/dmi/dmi_csr_operator.hpp"
 #include <mfem.hpp>
 #endif
 
@@ -56,6 +57,18 @@ struct DmiElementWorkspace {
     std::vector<mfem::DenseMatrix> dshape_by_thread;
     std::vector<mfem::Vector> shape_by_thread;
     std::vector<std::vector<double>> residual_xyz_by_thread;
+
+    struct CpuDmiCsrCacheEntry {
+        bool valid = false;
+        const void *mesh_ptr = nullptr;
+        const void *fes_ptr = nullptr;
+        uint64_t n_nodes = 0;
+        int n_elements = 0;
+        uint64_t fingerprint = 0;
+        GpuDmiCsrHostData csr;
+    };
+    CpuDmiCsrCacheEntry interfacial_csr_cache;
+    CpuDmiCsrCacheEntry bulk_csr_cache;
 };
 
 DmiElementWorkspace *dmi_element_workspace(Context &ctx);

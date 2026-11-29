@@ -28,7 +28,28 @@ bool compute_device_demag_fem_bem_for_device_stage(
     void *raw_stream,
     bool reset_initial_solution,
     bool field_and_recovered_energy,
+    uint32_t purpose,
+    bool has_stage_time,
+    double stage_time_s,
+    double step_dt_s,
     std::string &reason);
+
+bool compute_device_demag_fem_bem_for_device_stage(
+    Context &ctx,
+    const FemGpuComponentField &m,
+    void *raw_stream,
+    bool reset_initial_solution,
+    bool field_and_recovered_energy,
+    std::string &reason);
+
+bool gpu_demag_fem_bem_predictor_commit_accepted(
+    Context &ctx,
+    double endpoint_time_s,
+    uint64_t operator_signature,
+    void *raw_stream,
+    std::string &reason);
+
+void gpu_demag_fem_bem_predictor_invalidate(Context &ctx) noexcept;
 
 bool recover_device_demag_fem_bem_field_device(
     Context &ctx,

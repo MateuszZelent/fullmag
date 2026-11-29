@@ -21,6 +21,7 @@
 #include "gpu/cuda/integrators/rk/rk.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -64,9 +65,19 @@ private:
     bool saved_;
 };
 
+void zero_disabled_host_field(std::vector<double> &host_xyz, size_t dof_len)
+{
+    if (host_xyz.size() != dof_len) {
+        host_xyz.assign(dof_len, 0.0);
+    } else {
+        std::fill(host_xyz.begin(), host_xyz.end(), 0.0);
+    }
+}
+
 bool download_gpu_snapshot_fields(fullmag::fem::Context &ctx, std::string &error)
 {
     auto &gpu = ctx.gpu_state.device;
+    const size_t dof_len = static_cast<size_t>(gpu.lifecycle.dof_len);
     if (ctx.demag.enabled &&
         (ctx.poisson_demag.gpu_demag_mode == FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON ||
          ctx.poisson_demag.gpu_demag_mode == FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM) &&
@@ -77,39 +88,43 @@ bool download_gpu_snapshot_fields(fullmag::fem::Context &ctx, std::string &error
         error = "GPU snapshot full-domain demag recovery failed: " + error;
         return false;
     }
-    if (!fullmag::fem::gpu_state_download_component_aos_packed(
-            gpu, gpu.fields.h_ex, ctx.exchange.h_xyz, ctx.transfer_audit.audit,
-            ctx.gpu_state.cuda.compute_stream, "h_ex", error) ||
-        !fullmag::fem::gpu_state_download_component_aos_packed(
-            gpu, gpu.fields.h_demag, ctx.demag.h_xyz, ctx.transfer_audit.audit,
-            ctx.gpu_state.cuda.compute_stream, "h_demag", error) ||
-        !fullmag::fem::gpu_state_download_component_aos_packed(
-            gpu, gpu.fields.h_ext, ctx.zeeman.h_ext_xyz, ctx.transfer_audit.audit,
-            ctx.gpu_state.cuda.compute_stream, "h_ext", error) ||
-        !fullmag::fem::gpu_state_download_component_aos_packed(
-            gpu, gpu.fields.h_eff, ctx.effective_field.h_xyz, ctx.transfer_audit.audit,
-            ctx.gpu_state.cuda.compute_stream, "h_eff", error) ||
-        !fullmag::fem::gpu_state_download_component_aos_packed(
-            gpu, gpu.fields.h_ani, ctx.anisotropy.h_uniaxial_xyz, ctx.transfer_audit.audit,
-            ctx.gpu_state.cuda.compute_stream, "h_ani", error) ||
-        !fullmag::fem::gpu_state_download_component_aos_packed(
-            gpu, gpu.fields.h_cubic_ani, ctx.anisotropy.h_cubic_xyz, ctx.transfer_audit.audit,
-            ctx.gpu_state.cuda.compute_stream, "h_cubic_ani", error) ||
-        !fullmag::fem::gpu_state_download_component_aos_packed(
-            gpu, gpu.fields.h_dmi, ctx.dmi.h_interfacial_xyz, ctx.transfer_audit.audit,
-            ctx.gpu_state.cuda.compute_stream, "h_dmi", error) ||
-        !fullmag::fem::gpu_state_download_component_aos_packed(
-            gpu, gpu.fields.h_bulk_dmi, ctx.dmi.h_bulk_xyz, ctx.transfer_audit.audit,
-            ctx.gpu_state.cuda.compute_stream, "h_bulk_dmi", error) ||
-        !fullmag::fem::gpu_state_download_component_aos_packed(
-            gpu, gpu.fields.h_oe, ctx.oersted.h_xyz, ctx.transfer_audit.audit,
-            ctx.gpu_state.cuda.compute_stream, "h_oe", error) ||
-        !fullmag::fem::gpu_state_download_component_aos_packed(
-            gpu, gpu.fields.h_therm, ctx.thermal_brown.h_xyz, ctx.transfer_audit.audit,
-            ctx.gpu_state.cuda.compute_stream, "h_therm", error) ||
-        !fullmag::fem::gpu_state_download_component_aos_packed(
-            gpu, gpu.fields.h_mel, ctx.magnetoelastic.h_xyz, ctx.transfer_audit.audit,
-            ctx.gpu_state.cuda.compute_stream, "h_mel", error)) {
+
+    const auto sync_or_zero = [&](bool active,
+                                  const fullmag::fem::FemGpuComponentField &field,
+                                  std::vector<double> &host_xyz,
+                                  const char *label) -> bool {
+        if (!active) {
+            zero_disabled_host_field(host_xyz, dof_len);
+            return true;
+        }
+        return fullmag::fem::gpu_state_download_component_aos_packed(
+            gpu,
+            field,
+            host_xyz,
+            ctx.transfer_audit.audit,
+            ctx.gpu_state.cuda.compute_stream,
+            label,
+            error);
+    };
+
+    const bool has_interfacial_dmi =
+        ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled;
+    const bool has_oersted =
+        ctx.oersted.has_cylinder || ctx.oersted.has_explicit_field ||
+        ctx.oersted.has_stage_callback;
+    const bool has_thermal = ctx.thermal_brown.temperature > 0.0;
+
+    if (!sync_or_zero(ctx.exchange.enabled, gpu.fields.h_ex, ctx.exchange.h_xyz, "h_ex") ||
+        !sync_or_zero(ctx.demag.enabled, gpu.fields.h_demag, ctx.demag.h_xyz, "h_demag") ||
+        !sync_or_zero(ctx.zeeman.has_external_field, gpu.fields.h_ext, ctx.zeeman.h_ext_xyz, "h_ext") ||
+        !sync_or_zero(true, gpu.fields.h_eff, ctx.effective_field.h_xyz, "h_eff") ||
+        !sync_or_zero(ctx.anisotropy.uniaxial_enabled, gpu.fields.h_ani, ctx.anisotropy.h_uniaxial_xyz, "h_ani") ||
+        !sync_or_zero(ctx.anisotropy.cubic_enabled, gpu.fields.h_cubic_ani, ctx.anisotropy.h_cubic_xyz, "h_cubic_ani") ||
+        !sync_or_zero(has_interfacial_dmi, gpu.fields.h_dmi, ctx.dmi.h_interfacial_xyz, "h_dmi") ||
+        !sync_or_zero(ctx.dmi.bulk_enabled, gpu.fields.h_bulk_dmi, ctx.dmi.h_bulk_xyz, "h_bulk_dmi") ||
+        !sync_or_zero(has_oersted, gpu.fields.h_oe, ctx.oersted.h_xyz, "h_oe") ||
+        !sync_or_zero(has_thermal, gpu.fields.h_therm, ctx.thermal_brown.h_xyz, "h_therm") ||
+        !sync_or_zero(ctx.magnetoelastic.enabled, gpu.fields.h_mel, ctx.magnetoelastic.h_xyz, "h_mel")) {
         error = "GPU snapshot field readback failed: " + error;
         return false;
     }

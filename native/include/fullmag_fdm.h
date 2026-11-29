@@ -822,6 +822,20 @@ typedef struct {
     uint64_t exchange_face_len;        /* cell_count for FACES, 0 for UNIFORM */
 } fullmag_fdm_plan_desc_v2;
 
+#define FULLMAG_FDM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION 1u
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    int32_t has_external_field;
+    int32_t disable_precession;
+    int32_t has_time_policy;
+    uint32_t reserved0;
+    double external_field_am[3];
+    double dt_seconds;
+    fullmag_fdm_time_policy_desc_v2 time_policy;
+} fullmag_fdm_hysteresis_stage_config_v1;
+
 typedef enum {
     FULLMAG_FDM_EXCHANGE_OPERATOR_UNIFORM = 0,
     FULLMAG_FDM_EXCHANGE_OPERATOR_FACES = 1,
@@ -1510,6 +1524,16 @@ int fullmag_fdm_backend_set_static_external_field_f64(
     fullmag_fdm_backend *handle,
     const double *field_xyz,
     uint64_t field_len);
+
+/* Reconfigure uniform H_ext, precession, and stage/adaptive timestep controls
+ * on a persistent single-grid handle between hysteresis field points / settle
+ * steps without tearing down CUDA allocations, cuFFT plans, or demag kernels.
+ * Invalidates FSAL, BB, integrator, and observable caches while keeping the
+ * resident device magnetization `m` intact.
+ */
+int fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_hysteresis_stage_config_v1 *config);
 
 /* Upload resolved cell-wise regional H-field bases and their time envelopes.
  * The operation is valid before the first solver step and owns device copies

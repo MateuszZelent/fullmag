@@ -3565,10 +3565,32 @@ int fullmag_fdm_backend_single_layer_bb_v1(
             "resident single-layer BB does not support T1 delta boundary exchange";
         return FULLMAG_FDM_ERR_INVALID;
     }
+    const bool first_evaluate =
+        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_EVALUATE && !ctx.single_layer_bb_history_valid;
     const bool first_capture =
         op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_CAPTURE && !ctx.single_layer_bb_history_valid;
     fullmag_fdm_reset_hot_loop_audit(ctx);
     ReceiptSolverPhaseGuard receipt_solver_phase(ctx);
+    if (first_evaluate) {
+        // Backend creation pre-populates endpoint_field_cache before any solver
+        // receipt attempt. If a resident PG-BB stage starts at exact equilibrium
+        // (zero line-search trials), force the initial evaluation to launch and
+        // prove any required device field operators that have not yet executed
+        // under a receipt guard; reused hysteresis stages already proved them
+        // during their initial stats snapshot and skip invalidation.
+        bool unproven_field_operators = false;
+        {
+            std::lock_guard<std::mutex> lock(ctx.execution_receipt->accounting_mutex);
+            const uint64_t unproven =
+                ctx.execution_receipt->required_operator_mask &
+                ~ctx.execution_receipt->executed_device_operator_mask &
+                ~(FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR | FULLMAG_FDM_OPERATOR_REDUCTION);
+            unproven_field_operators = (unproven != 0);
+        }
+        if (unproven_field_operators) {
+            context_invalidate_observables(ctx);
+        }
+    }
     if (!context_single_layer_bb(ctx, op, lambda, out_scalars, scalar_count)) {
         return FULLMAG_FDM_ERR_CUDA;
     }
@@ -4225,6 +4247,192 @@ int fullmag_fdm_backend_set_static_external_field_f64(
 #endif
 }
 
+int fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_hysteresis_stage_config_v1 *config)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle || !config) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (config->abi_version != FULLMAG_FDM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION ||
+        config->struct_size != sizeof(fullmag_fdm_hysteresis_stage_config_v1)) {
+        ctx->last_error = "hysteresis_stage_config_v1_abi_mismatch";
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    if (config->reserved0 != 0 ||
+        (config->has_external_field != 0 && config->has_external_field != 1) ||
+        (config->disable_precession != 0 && config->disable_precession != 1) ||
+        (config->has_time_policy != 0 && config->has_time_policy != 1)) {
+        ctx->last_error = "invalid hysteresis stage reconfigure flags";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (ctx->has_multilayer_plan_v2) {
+        ctx->last_error =
+            "hysteresis stage reconfigure is unsupported for multilayer v2 handles";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->gpu_transport_rhs.active) {
+        ctx->last_error =
+            "hysteresis stage reconfigure is unsupported while GPU transport is bound";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending ||
+        reject_step_transaction_mutation(*ctx, "hysteresis_stage_reconfigure")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (config->has_external_field != 0) {
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(config->external_field_am[i])) {
+                ctx->last_error =
+                    "hysteresis stage reconfigure requires finite external_field_am";
+                return FULLMAG_FDM_ERR_INVALID;
+            }
+        }
+    }
+    if (!std::isfinite(config->dt_seconds) || config->dt_seconds < 0.0) {
+        ctx->last_error =
+            "hysteresis stage reconfigure requires finite non-negative dt_seconds";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (config->has_time_policy != 0) {
+        const auto &policy = config->time_policy;
+        if (policy.adaptive_enabled != 0) {
+            const bool compatible_integrator =
+                ctx->integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
+                ctx->integrator == FULLMAG_FDM_INTEGRATOR_DP45;
+            const bool valid_mode =
+                policy.adaptive_tolerance_mode == FULLMAG_FDM_ADAPTIVE_MAX_ERROR ||
+                policy.adaptive_tolerance_mode == FULLMAG_FDM_ADAPTIVE_ADVANCED;
+            const bool valid_tolerances =
+                std::isfinite(policy.adaptive_atol) && policy.adaptive_atol >= 0.0 &&
+                std::isfinite(policy.adaptive_rtol) && policy.adaptive_rtol >= 0.0 &&
+                (policy.adaptive_atol > 0.0 || policy.adaptive_rtol > 0.0);
+            const bool compatible_tolerance_mode =
+                (policy.adaptive_tolerance_mode == FULLMAG_FDM_ADAPTIVE_MAX_ERROR &&
+                 policy.adaptive_atol > 0.0 && policy.adaptive_rtol == 0.0) ||
+                (policy.adaptive_tolerance_mode == FULLMAG_FDM_ADAPTIVE_ADVANCED &&
+                 (policy.adaptive_atol > 0.0 || policy.adaptive_rtol > 0.0));
+            const bool valid_bounds =
+                std::isfinite(policy.adaptive_dt_min) && policy.adaptive_dt_min > 0.0 &&
+                std::isfinite(policy.adaptive_dt_max) &&
+                policy.adaptive_dt_max >= policy.adaptive_dt_min;
+            const bool valid_controller =
+                std::isfinite(policy.adaptive_safety) && policy.adaptive_safety > 0.0 &&
+                policy.adaptive_safety <= 1.0 &&
+                std::isfinite(policy.adaptive_growth_limit) &&
+                policy.adaptive_growth_limit > 1.0 &&
+                std::isfinite(policy.adaptive_shrink_limit) &&
+                policy.adaptive_shrink_limit > 0.0 &&
+                policy.adaptive_shrink_limit < 1.0;
+            const bool valid_guards =
+                (policy.has_adaptive_max_spin_rotation == 0 ||
+                 (policy.has_adaptive_max_spin_rotation == 1 &&
+                  std::isfinite(policy.adaptive_max_spin_rotation) &&
+                  policy.adaptive_max_spin_rotation > 0.0)) &&
+                (policy.has_adaptive_norm_tolerance == 0 ||
+                 (policy.has_adaptive_norm_tolerance == 1 &&
+                  std::isfinite(policy.adaptive_norm_tolerance) &&
+                  policy.adaptive_norm_tolerance > 0.0));
+            if (!compatible_integrator || !valid_mode || !valid_tolerances ||
+                !compatible_tolerance_mode || !valid_bounds || !valid_controller ||
+                !valid_guards) {
+                ctx->last_error =
+                    "invalid complete adaptive timestep policy in hysteresis stage reconfigure";
+                return FULLMAG_FDM_ERR_INVALID;
+            }
+        }
+    }
+
+    ctx->has_external_field = config->has_external_field != 0;
+    for (int i = 0; i < 3; ++i) {
+        ctx->external_field[i] =
+            ctx->has_external_field ? config->external_field_am[i] : 0.0;
+    }
+    ctx->disable_precession = config->disable_precession != 0;
+    if (config->dt_seconds > 0.0) {
+        ctx->current_dt = config->dt_seconds;
+    }
+    if (config->has_time_policy != 0) {
+        const auto &policy = config->time_policy;
+        ctx->adaptive_enabled = policy.adaptive_enabled != 0;
+        if (ctx->adaptive_enabled) {
+            ctx->adaptive_tolerance_mode = policy.adaptive_tolerance_mode;
+            ctx->adaptive_atol = policy.adaptive_atol;
+            ctx->adaptive_rtol = policy.adaptive_rtol;
+            ctx->adaptive_dt_min = policy.adaptive_dt_min;
+            ctx->adaptive_dt_max = policy.adaptive_dt_max;
+            ctx->adaptive_safety = policy.adaptive_safety;
+            ctx->adaptive_growth_limit = policy.adaptive_growth_limit;
+            ctx->adaptive_shrink_limit = policy.adaptive_shrink_limit;
+            ctx->adaptive_canonical_controller = true;
+            ctx->has_adaptive_max_spin_rotation =
+                policy.has_adaptive_max_spin_rotation != 0;
+            ctx->adaptive_max_spin_rotation = policy.adaptive_max_spin_rotation;
+            ctx->has_adaptive_norm_tolerance =
+                policy.has_adaptive_norm_tolerance != 0;
+            ctx->adaptive_norm_tolerance = policy.adaptive_norm_tolerance;
+        } else {
+            ctx->adaptive_canonical_controller = false;
+            ctx->has_adaptive_max_spin_rotation = false;
+            ctx->adaptive_max_spin_rotation = 0.0;
+            ctx->has_adaptive_norm_tolerance = false;
+            ctx->adaptive_norm_tolerance = 0.0;
+        }
+    }
+
+    ctx->step_count = 0;
+    ctx->current_time = 0.0;
+    ctx->accepted_step_index = 0;
+    ctx->accepted_step_pending = false;
+    ctx->pending_step_count = 0;
+    ctx->pending_time = 0.0;
+    ctx->pending_dt = 0.0;
+    ctx->step_interrupted = false;
+    ctx->adaptive_rejected_attempts = 0;
+    ctx->adaptive_attempt_trace_count = 0;
+
+    context_reset_integrator_history(*ctx);
+    context_note_field_source_revision_change(*ctx);
+    context_invalidate_observables(*ctx);
+    fullmag_fdm_reset_hot_loop_audit(*ctx);
+
+    {
+        auto &state = *ctx->execution_receipt;
+        std::lock_guard<std::mutex> lock(state.accounting_mutex);
+        const uint64_t required = fullmag_fdm_required_operator_mask(*ctx);
+        state.required_operator_mask = required;
+        state.device_operator_mask = required;
+        state.host_operator_mask = 0;
+        state.executed_device_operator_mask = 0;
+        state.executed_host_operator_mask = 0;
+        state.pending_device_operator_mask = 0;
+        state.reduction_location = FULLMAG_FDM_LOCATION_DEVICE;
+        state.fallback_count = 0;
+        state.hot_loop_full_vector_h2d_count = 0;
+        state.hot_loop_full_vector_h2d_bytes = 0;
+        state.hot_loop_full_vector_d2h_count = 0;
+        state.hot_loop_full_vector_d2h_bytes = 0;
+        state.hot_loop_host_compute_count = 0;
+        state.hot_loop_host_sync_count = 0;
+        state.hot_loop_control_scalar_d2h_bytes = 0;
+        state.hot_loop_control_scalar_host_sync_count = 0;
+        state.observation_full_vector_h2d_count = 0;
+        state.observation_full_vector_h2d_bytes = 0;
+        state.observation_full_vector_d2h_count = 0;
+        state.observation_full_vector_d2h_bytes = 0;
+    }
+
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)config;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
 template <typename Descriptor>
 static int set_regional_field_drives_impl(
     fullmag_fdm_backend *handle,
@@ -4371,11 +4579,17 @@ int fullmag_fdm_backend_set_slonczewski_time_expression_v1(
     if (reject_step_transaction_mutation(ctx, "slonczewski_time_expression_change")) {
         return FULLMAG_FDM_ERR_INVALID;
     }
+    const bool supported_integrator =
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_HEUN ||
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK4 ||
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45 ||
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3;
     if (ctx.has_multilayer_plan_v2 ||
         ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE ||
-        ctx.integrator != FULLMAG_FDM_INTEGRATOR_DP45) {
+        !supported_integrator) {
         ctx.last_error =
-            "slonczewski_time_expression_unsupported: requires single-grid FP64 DP45";
+            "slonczewski_time_expression_unsupported: requires single-grid FP64 (Heun, RK4, RK23, DP45, or ABM3)";
         return FULLMAG_FDM_ERR_INVALID;
     }
     if (!ctx.has_slonczewski_stt || ctx.current_time != 0.0 ||

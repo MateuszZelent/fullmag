@@ -51,29 +51,158 @@ bool gpu_relax_pgbb_field_reuse_key(
     key = {};
 #if FULLMAG_HAS_MFEM_STACK
     const auto &gpu = ctx.gpu_state.device;
-    // Start with the static SP4 operator family. Other interactions and
-    // projections remain fresh until their exact endpoint identity is covered.
-    if (!ctx.demag.enabled ||
-        ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON ||
-        ctx.state.current_time != 0.0 ||
+    // Allow accepted H_eff reuse across all stationary GPU-supported
+    // interactions (Poisson or FEM/BEM demag, demag-disabled, uniaxial/cubic
+    // anisotropy, interfacial/rotated/bulk DMI, magnetoelasticity, frozen
+    // spins, PBC, static DC Oersted, and static DC regional Zeeman drives).
+    // Fail closed for non-stationary, stochastic, callback-driven, or
+    // torque-confirmation evaluations.
+    if (ctx.state.current_time != 0.0 ||
         ctx.stage_completion.relax_torque_confirmation_count != 0 ||
         ctx.thermal_brown.temperature > 0.0 ||
-        ctx.oersted.has_stage_callback || ctx.oersted.has_cylinder ||
-        ctx.oersted.has_explicit_field || ctx.stage_transport.has_stage_callback ||
-        !ctx.zeeman.regional_drives.empty() || ctx.frozen_spins.enabled() ||
-        gpu.mesh_regions.has_periodic_reduced_nodes ||
-        ctx.anisotropy.uniaxial_enabled || ctx.anisotropy.cubic_enabled ||
-        ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled ||
-        ctx.dmi.bulk_enabled || ctx.magnetoelastic.enabled) {
+        ctx.oersted.has_stage_callback ||
+        ctx.stage_transport.has_stage_callback ||
+        (ctx.oersted.has_cylinder && ctx.oersted.time_dep_kind != 0u) ||
+        (ctx.sot.enabled && ctx.sot.envelope_kind != FULLMAG_FEM_TIME_CONSTANT)) {
         return false;
     }
+    if (ctx.demag.enabled &&
+        ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON &&
+        ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM) {
+        return false;
+    }
+    for (const auto &drive : ctx.zeeman.regional_drives) {
+        if (drive.waveform.kind != FULLMAG_FEM_TIME_CONSTANT) {
+            return false;
+        }
+    }
+
     auto number = [](auto value) { return static_cast<uint64_t>(value); };
     auto bits = [](double value) {
+        if (value == 0.0) {
+            value = 0.0;
+        }
         uint64_t result = 0;
         static_assert(sizeof(result) == sizeof(value));
         std::memcpy(&result, &value, sizeof(result));
         return result;
     };
+    auto mix = [](uint64_t seed, uint64_t value) noexcept {
+        return seed ^ (value + 0x9e3779b97f4a7c15ULL + (seed << 6u) + (seed >> 2u));
+    };
+    auto digest_doubles = [&](uint64_t seed, const std::vector<double> &values) noexcept {
+        seed = mix(seed, static_cast<uint64_t>(values.size()));
+        for (double v : values) {
+            seed = mix(seed, bits(v));
+        }
+        return seed;
+    };
+    auto digest_u32s = [&](uint64_t seed, const std::vector<uint32_t> &values) noexcept {
+        seed = mix(seed, static_cast<uint64_t>(values.size()));
+        for (uint32_t v : values) {
+            seed = mix(seed, static_cast<uint64_t>(v));
+        }
+        return seed;
+    };
+    auto digest_bytes = [&](uint64_t seed, const std::vector<uint8_t> &values) noexcept {
+        seed = mix(seed, static_cast<uint64_t>(values.size()));
+        size_t offset = 0;
+        while (offset + sizeof(uint64_t) <= values.size()) {
+            uint64_t word = 0;
+            std::memcpy(&word, values.data() + offset, sizeof(word));
+            seed = mix(seed, word);
+            offset += sizeof(uint64_t);
+        }
+        if (offset < values.size()) {
+            uint64_t tail = 0;
+            std::memcpy(&tail, values.data() + offset, values.size() - offset);
+            seed = mix(seed, tail);
+        }
+        return seed;
+    };
+
+    uint64_t fem_bem_digest = 0x517cc1b727220a95ULL;
+    fem_bem_digest = mix(fem_bem_digest, number(ctx.demag_fem_bem.ready));
+    if (ctx.demag_fem_bem.workspace != nullptr) {
+        const auto &opt = ctx.demag_fem_bem.workspace->boundary_operator_options;
+        fem_bem_digest = mix(fem_bem_digest, number(opt.leaf_size));
+        fem_bem_digest = mix(fem_bem_digest, bits(opt.admissibility_eta));
+        fem_bem_digest = mix(fem_bem_digest, bits(opt.relative_tolerance));
+        fem_bem_digest = mix(fem_bem_digest, number(opt.max_rank));
+        fem_bem_digest = mix(fem_bem_digest, number(ctx.demag_fem_bem.workspace->gpu_workspace_ready));
+    }
+
+    uint64_t regional_drives_digest = 0x9e3779b97f4a7c15ULL;
+    regional_drives_digest = mix(regional_drives_digest, number(ctx.zeeman.regional_drives.size()));
+    for (const auto &drive : ctx.zeeman.regional_drives) {
+        regional_drives_digest = mix(regional_drives_digest, drive.stable_id_hash);
+        regional_drives_digest = mix(regional_drives_digest, number(drive.time_origin));
+        regional_drives_digest = mix(regional_drives_digest, number(drive.waveform.kind));
+        regional_drives_digest = mix(regional_drives_digest, number(drive.target_kind));
+        regional_drives_digest = mix(regional_drives_digest, number(drive.spatial_profile_kind));
+        regional_drives_digest = mix(regional_drives_digest, bits(drive.direction[0]));
+        regional_drives_digest = mix(regional_drives_digest, bits(drive.direction[1]));
+        regional_drives_digest = mix(regional_drives_digest, bits(drive.direction[2]));
+        regional_drives_digest = mix(regional_drives_digest, bits(drive.amplitude_b_t));
+        regional_drives_digest = digest_u32s(regional_drives_digest, drive.target_element_markers);
+        regional_drives_digest = digest_u32s(regional_drives_digest, drive.active_nodes);
+        regional_drives_digest = digest_doubles(regional_drives_digest, drive.basis_h_xyz);
+        regional_drives_digest = digest_doubles(regional_drives_digest, drive.preprojected_h_xyz);
+    }
+
+    uint64_t periodic_digest = 0xbf58476d1ce4e5b9ULL;
+    periodic_digest = mix(periodic_digest, number(gpu.mesh_regions.has_periodic_reduced_nodes));
+    periodic_digest = mix(periodic_digest, number(ctx.mesh.periodic_node_pairs.size()));
+    periodic_digest = mix(periodic_digest, number(ctx.mesh.periodic_reduced_node_count));
+    periodic_digest = digest_u32s(periodic_digest, ctx.mesh.periodic_reduced_node);
+    periodic_digest = digest_u32s(periodic_digest, ctx.mesh.periodic_representative_nodes);
+
+    uint64_t frozen_digest = 0x94d049bb133111ebULL;
+    frozen_digest = mix(frozen_digest, number(ctx.frozen_spins.enabled()));
+    frozen_digest = mix(frozen_digest, number(ctx.frozen_spins.frozen_count()));
+    frozen_digest = mix(frozen_digest, ctx.frozen_spins.activation_epoch());
+    frozen_digest = digest_bytes(frozen_digest, ctx.frozen_spins.mask());
+    frozen_digest = digest_doubles(frozen_digest, ctx.frozen_spins.reference());
+
+    uint64_t anisotropy_fields_digest = 0x243f6a8885a308d3ULL;
+    anisotropy_fields_digest = digest_doubles(anisotropy_fields_digest, ctx.anisotropy.uniaxial_axis_x_field);
+    anisotropy_fields_digest = digest_doubles(anisotropy_fields_digest, ctx.anisotropy.uniaxial_axis_y_field);
+    anisotropy_fields_digest = digest_doubles(anisotropy_fields_digest, ctx.anisotropy.uniaxial_axis_z_field);
+    anisotropy_fields_digest = mix(anisotropy_fields_digest, bits(ctx.anisotropy.cubic_axis1[0]));
+    anisotropy_fields_digest = mix(anisotropy_fields_digest, bits(ctx.anisotropy.cubic_axis1[1]));
+    anisotropy_fields_digest = mix(anisotropy_fields_digest, bits(ctx.anisotropy.cubic_axis1[2]));
+    anisotropy_fields_digest = mix(anisotropy_fields_digest, bits(ctx.anisotropy.cubic_axis2[0]));
+    anisotropy_fields_digest = mix(anisotropy_fields_digest, bits(ctx.anisotropy.cubic_axis2[1]));
+    anisotropy_fields_digest = mix(anisotropy_fields_digest, bits(ctx.anisotropy.cubic_axis2[2]));
+
+    uint64_t magnetoelastic_digest = 0x13198a2e03707344ULL;
+    magnetoelastic_digest = digest_doubles(magnetoelastic_digest, ctx.magnetoelastic.strain_voigt);
+
+    uint64_t oersted_digest = 0xa4093822299f31d0ULL;
+    oersted_digest = mix(oersted_digest, bits(ctx.oersted.radius));
+    oersted_digest = mix(oersted_digest, bits(ctx.oersted.center[0]));
+    oersted_digest = mix(oersted_digest, bits(ctx.oersted.center[1]));
+    oersted_digest = mix(oersted_digest, bits(ctx.oersted.center[2]));
+    oersted_digest = mix(oersted_digest, bits(ctx.oersted.axis[0]));
+    oersted_digest = mix(oersted_digest, bits(ctx.oersted.axis[1]));
+    oersted_digest = mix(oersted_digest, bits(ctx.oersted.axis[2]));
+    oersted_digest = mix(oersted_digest, bits(ctx.oersted.time_dep_offset));
+    oersted_digest = digest_doubles(oersted_digest, ctx.oersted.h_xyz);
+    oersted_digest = digest_doubles(oersted_digest, ctx.oersted.h_basis_per_ampere_xyz);
+
+    uint64_t material_fields_digest = 0x082efa98ec4e6c89ULL;
+    material_fields_digest = mix(material_fields_digest, bits(ctx.material_fields.material.saturation_magnetisation));
+    material_fields_digest = mix(material_fields_digest, bits(ctx.material_fields.material.exchange_stiffness));
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Ms_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.A_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Ku_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Ku2_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Kc1_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Kc2_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Kc3_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Dind_field);
+    material_fields_digest = digest_doubles(material_fields_digest, ctx.material_fields.Dbulk_field);
+
     // Aggregate initialization provides a compile-time bound on the key size.
     key.values = {
         number(gpu.relaxation.state_generation),
@@ -84,6 +213,7 @@ bool gpu_relax_pgbb_field_reuse_key(
         number(ctx.stage_completion.relax_torque_confirmation_count),
         bits(ctx.state.current_time),
         number(ctx.base_plan.precision),
+        number(ctx.demag.enabled),
         number(ctx.demag.realization),
         number(ctx.poisson_demag.gpu_demag_mode),
         number(ctx.poisson_demag.boundary_marker),
@@ -108,18 +238,55 @@ bool gpu_relax_pgbb_field_reuse_key(
         number(ctx.demag.field_refresh.has_demag_interval_s),
         bits(ctx.demag.field_refresh.demag_interval_s),
         bits(ctx.demag.cached_robin_boundary_energy),
+        fem_bem_digest,
         number(ctx.zeeman.has_external_field),
         bits(ctx.zeeman.external_field_am[0]),
         bits(ctx.zeeman.external_field_am[1]),
         bits(ctx.zeeman.external_field_am[2]),
         number(ctx.zeeman.regional_drive_revision),
         bits(ctx.zeeman.stage_start_time_s),
+        regional_drives_digest,
         number(ctx.exchange.enabled),
         number(ctx.exchange.mfem.use_consistent_mass),
         number(ctx.exchange.mfem.ready),
         number(gpu.legacy_exchange.nnz),
+        number(gpu.legacy_exchange.periodic_reduced_nnz),
         number(gpu.lifecycle.node_count),
         number(gpu.lifecycle.dof_len),
+        periodic_digest,
+        frozen_digest,
+        number(ctx.anisotropy.uniaxial_enabled),
+        bits(ctx.anisotropy.uniaxial_Ku),
+        bits(ctx.anisotropy.uniaxial_Ku2),
+        bits(ctx.anisotropy.uniaxial_axis[0]),
+        bits(ctx.anisotropy.uniaxial_axis[1]),
+        bits(ctx.anisotropy.uniaxial_axis[2]),
+        number(ctx.anisotropy.cubic_enabled),
+        bits(ctx.anisotropy.cubic_Kc1),
+        bits(ctx.anisotropy.cubic_Kc2),
+        bits(ctx.anisotropy.cubic_Kc3),
+        anisotropy_fields_digest,
+        number(ctx.dmi.interfacial_enabled),
+        bits(ctx.dmi.interfacial_D),
+        bits(ctx.dmi.interface_normal[0]),
+        bits(ctx.dmi.interface_normal[1]),
+        bits(ctx.dmi.interface_normal[2]),
+        number(ctx.dmi.rotated_interfacial_enabled),
+        bits(ctx.dmi.rotated_interfacial_D),
+        number(ctx.dmi.bulk_enabled),
+        bits(ctx.dmi.bulk_D),
+        number(ctx.magnetoelastic.enabled),
+        number(ctx.magnetoelastic.uniform_strain),
+        number(ctx.magnetoelastic.strain_revision),
+        bits(ctx.magnetoelastic.b1),
+        bits(ctx.magnetoelastic.b2),
+        magnetoelastic_digest,
+        number(ctx.oersted.has_cylinder),
+        number(ctx.oersted.has_explicit_field),
+        number(ctx.oersted.time_dep_kind),
+        bits(ctx.oersted.current),
+        oersted_digest,
+        material_fields_digest,
     };
     return true;
 #else
@@ -405,15 +572,33 @@ bool gpu_relax_compute_current_metrics(
         metrics.projected_gradient_norm_finite = true;
         return true;
     }
-    if ((!reused_field && !gpu_rk_compute_effective_field_for_magnetization_fresh_demag(
-            ctx,
-            gpu.magnetization.m,
-            stream,
-            n,
-            ctx.state.current_time,
-            "launch GPU projected-gradient BB h_eff accumulation",
-            reason)) ||
-        !gpu_rk_reduce_final_energy_terms(ctx, stream, n, blocks, reason)) {
+    if (!reused_field) {
+        const bool require_fresh_demag =
+            ctx.poisson_demag.fresh_initial_guess_required;
+        const bool field_ok = require_fresh_demag
+            ? gpu_rk_compute_effective_field_for_magnetization_fresh_demag(
+                  ctx,
+                  gpu.magnetization.m,
+                  stream,
+                  n,
+                  ctx.state.current_time,
+                  "launch GPU projected-gradient BB h_eff accumulation",
+                  reason)
+            : gpu_rk_compute_effective_field_for_magnetization(
+                  ctx,
+                  gpu.magnetization.m,
+                  stream,
+                  n,
+                  ctx.state.current_time,
+                  "launch GPU projected-gradient BB h_eff accumulation",
+                  reason);
+        if (!field_ok) {
+            ctx.poisson_demag.fresh_initial_guess_required = true;
+            return false;
+        }
+        ctx.poisson_demag.fresh_initial_guess_required = false;
+    }
+    if (!gpu_rk_reduce_final_energy_terms(ctx, stream, n, blocks, reason)) {
         return false;
     }
     fullmag_cuda_relax_tangent_gradient_and_norm_blocks(

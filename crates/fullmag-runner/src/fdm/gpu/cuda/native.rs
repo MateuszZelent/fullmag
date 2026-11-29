@@ -3736,6 +3736,57 @@ impl NativeFdmBackend {
         Ok(())
     }
 
+    pub(crate) fn reconfigure_hysteresis_stage(
+        &mut self,
+        plan: &fullmag_ir::FdmPlanIR,
+        stats_policy: NativeStatsPolicy,
+    ) -> Result<(), RunError> {
+        let integrator_choice = plan
+            .integrator
+            .unwrap_or(fullmag_ir::IntegratorChoice::Heun);
+        validate_native_adaptive_policy(
+            integrator_choice,
+            plan.adaptive_timestep.as_ref(),
+            plan.temperature.unwrap_or(0.0) > 0.0,
+            plan.oersted_time_dep_kind != 0,
+            !plan.spin_transport_plans.is_empty(),
+        )?;
+        let time_policy = native_time_policy(plan.adaptive_timestep.as_ref())?;
+        let disable_precession = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
+        let dt_seconds = plan
+            .fixed_timestep
+            .or_else(|| {
+                plan.adaptive_timestep
+                    .as_ref()
+                    .and_then(|adaptive| adaptive.dt_initial)
+            })
+            .unwrap_or(0.0);
+        let config = ffi::fullmag_fdm_hysteresis_stage_config_v1 {
+            abi_version: ffi::FULLMAG_FDM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fdm_hysteresis_stage_config_v1>() as u32,
+            has_external_field: i32::from(plan.external_field.is_some()),
+            disable_precession: i32::from(disable_precession),
+            has_time_policy: 1,
+            reserved0: 0,
+            external_field_am: plan.external_field.unwrap_or([0.0, 0.0, 0.0]),
+            dt_seconds,
+            time_policy,
+        };
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
+                self.handle as *mut _,
+                &config,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("reconfigure_hysteresis_stage failed"));
+        }
+        self.precession_enabled = !disable_precession;
+        self.adaptive_timestep_enabled = plan.adaptive_timestep.is_some();
+        self.set_stats_policy(stats_policy)?;
+        Ok(())
+    }
+
     pub fn upload_magnetization_f32(&mut self, magnetization: &[[f32; 3]]) -> Result<(), RunError> {
         let flat = flatten_vectors_f32(magnetization);
         let rc = unsafe {
@@ -3954,7 +4005,10 @@ impl NativeFdmBackend {
         })
     }
 
-    pub fn snapshot_step_stats(&mut self, grid: [u32; 3]) -> Result<StepStats, RunError> {
+    /// Snapshot native scalar step statistics without downloading magnetization (`copy_m` D2H)
+    /// or building `per_object_scalars`. Used by host-driven line-search trials (e.g. NCG)
+    /// where the caller already holds `m` on host and only needs scalar energies/metrics.
+    pub(crate) fn snapshot_step_stats_scalars_only(&mut self) -> Result<StepStats, RunError> {
         let mut stats = ffi::fullmag_fdm_step_stats {
             step: 0,
             time_seconds: 0.0,
@@ -3988,12 +4042,10 @@ impl NativeFdmBackend {
             return Err(self.last_error_or("snapshot_step_stats failed"));
         }
 
-        let cell_count = (grid[0] as usize) * (grid[1] as usize) * (grid[2] as usize);
-        let magnetization = self.copy_m(cell_count)?;
         let native_metrics =
             validate_native_step_metrics(stats.max_torque_Apm, stats.max_rhs_amplitude)?;
         let (e_dmi, e_rotated_dmi) = self.split_dmi_energy(stats.dmi_energy_joules);
-        let mut step_stats = StepStats {
+        Ok(StepStats {
             step: stats.step,
             time: stats.time_seconds,
             dt: stats.dt_seconds,
@@ -4016,7 +4068,13 @@ impl NativeFdmBackend {
             hot_loop_control_scalar_d2h_bytes: stats.hot_loop_control_scalar_d2h_bytes,
             hot_loop_control_scalar_host_sync_count: stats.hot_loop_control_scalar_host_sync_count,
             ..StepStats::default()
-        };
+        })
+    }
+
+    pub fn snapshot_step_stats(&mut self, grid: [u32; 3]) -> Result<StepStats, RunError> {
+        let mut step_stats = self.snapshot_step_stats_scalars_only()?;
+        let cell_count = (grid[0] as usize) * (grid[1] as usize) * (grid[2] as usize);
+        let magnetization = self.copy_m(cell_count)?;
         crate::scalar_metrics::apply_average_m_to_step_stats_with_active_mask(
             &mut step_stats,
             &magnetization,

@@ -598,9 +598,14 @@ void c_abi_exposes_native_relaxation_step() {
                 std::string::npos &&
             relaxation_math.find("exchange_mass_preconditioner_weight == exchange_weight") !=
                 std::string::npos &&
+            relaxation_math.find("exchange_mass_preconditioner_mass_values") !=
+                std::string::npos &&
+            relaxation_math.find("exchange_mass_preconditioner_exchange_values") !=
+                std::string::npos &&
+            relaxation_math.find("identity->SetOperator(") == std::string::npos &&
             relaxation_math.find("HypreBoomerAMG") != std::string::npos &&
             relaxation_math.find("HyprePCG") != std::string::npos,
-        "native FEM direct minimizers must share a cached exchange-plus-mass Hypre-capable preconditioner");
+        "native FEM direct minimizers must share an in-place cached exchange-plus-mass Hypre-capable preconditioner without calling HypreIdentity::SetOperator");
     check(
         relaxation_math.find("out_stats.dt_seconds = accepted_step_size") ==
                 std::string::npos &&
@@ -1340,8 +1345,9 @@ void c_abi_exposes_native_relaxation_step() {
         "native FEM tangent-plane implicit relaxation must publish accepted-step gradient completion from the validated accepted tangent-gradient norm");
     check(
         tangent_plane.find("implicit_tangent_direction(") == std::string::npos &&
-            tangent_plane.find("node_norm(") == std::string::npos,
-        "native FEM tangent-plane implicit relaxation must not regress to a local diagonal step");
+            tangent_plane.find("node_norm(") == std::string::npos &&
+            tangent_plane.find("tangent_plane_prev_direction_xyz") != std::string::npos,
+        "native FEM tangent-plane implicit relaxation must warm-start from the previous tangent direction and not regress to a local diagonal step");
 }
 
 void runner_does_not_claim_production_fem_minimizer_ownership() {
@@ -2658,6 +2664,20 @@ void gpu_relaxation_ncg_direction_state_is_device_persistent() {
             gpu_state_header.find("FemGpuRelaxationDeviceState relaxation{}") !=
                 std::string::npos,
         "FemGpuState must own persistent native GPU relaxation state");
+    check(
+        ncg_source.find("gpu_bb_exchange_mass_solve_and_project(") !=
+                std::string::npos &&
+            ncg_source.find(
+                "fullmag_cuda_relax_ncg_preconditioned_pr_plus_blocks(") !=
+                std::string::npos &&
+            ncg_source.find(
+                "fullmag_cuda_relax_ncg_update_preconditioned_direction_from_reduced_pr_plus(") !=
+                std::string::npos &&
+            compute_terms.find("fresh_initial_guess_required") !=
+                std::string::npos &&
+            compute_terms.find("gpu_rk_compute_effective_field_for_magnetization(") !=
+                std::string::npos,
+        "native FEM GPU nonlinear-CG must wire bb_exchange_mass preconditioning and Armijo trial demag must warm-start unless fresh_initial_guess_required is set");
     check(
         gpu_state_source.find("#include \"gpu/cuda/relaxation/relaxation_memory.hpp\"") !=
                 std::string::npos &&

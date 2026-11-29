@@ -1259,6 +1259,213 @@ void gpu_stt_and_sot_masks_use_independent_device_slots() {
         "rk_plan.cpp must validate sot_active_node_mask for prescribed SOT");
 }
 
+void zhang_li_cpu_stencil_cache_reuses_and_rebuilds_with_exact_parity() {
+    // Two skew tetrahedra sharing face (0, 1, 2) with heterogeneous Ms and alpha.
+    fullmag::fem::Context ctx;
+    ctx.mesh.n_nodes = 5;
+    ctx.mesh.n_elements = 2;
+    ctx.mesh.nodes_xyz = {
+        0.0, 0.0, 0.0,
+        2.0e-9, 0.0, 0.0,
+        0.5e-9, 1.5e-9, 0.0,
+        0.2e-9, 0.3e-9, 1.2e-9,
+        0.4e-9, 0.1e-9, -1.5e-9,
+    };
+    ctx.mesh.cell_nodes = {
+        0u, 1u, 2u, 3u,
+        0u, 2u, 1u, 4u,
+    };
+    ctx.mesh.magnetic_element_mask = {1u, 1u};
+    ctx.mesh.magnetic_node_mask = {1u, 1u, 1u, 1u, 1u};
+    ctx.stt.zhang_li_enabled = true;
+    ctx.stt.formula_version = FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V1;
+    ctx.stt.current_density_am2 = {1.5e11, -0.7e11, 0.4e11};
+    ctx.stt.degree = 0.6;
+    ctx.stt.beta = 0.15;
+    ctx.stt.lande_g = 2.0;
+    ctx.stt.active_element_mask = {1u, 1u};
+    ctx.material_fields.material.saturation_magnetisation = 800e3;
+    ctx.material_fields.material.damping = 0.05;
+    ctx.material_fields.Ms_field = {750e3, 820e3, 790e3, 910e3, 680e3};
+    ctx.material_fields.alpha_field = {0.02, 0.04, 0.06, 0.03, 0.08};
+
+    auto make_unit_m = [](double phase) {
+        std::vector<double> m(15u, 0.0);
+        for (size_t i = 0; i < 5u; ++i) {
+            const double vx = std::cos(phase + 0.4 * static_cast<double>(i));
+            const double vy = std::sin(phase + 0.7 * static_cast<double>(i));
+            const double vz = 0.3 + 0.15 * static_cast<double>(i);
+            const double inv = 1.0 / std::sqrt(vx * vx + vy * vy + vz * vz);
+            m[3u * i + 0u] = vx * inv;
+            m[3u * i + 1u] = vy * inv;
+            m[3u * i + 2u] = vz * inv;
+        }
+        return m;
+    };
+
+    // Independent element-by-element reference using tetra_geometry_oracle.
+    auto compute_oracle = [&](const std::vector<double> &m) {
+        std::vector<double> work(15u, 0.0);
+        std::vector<double> weight(5u, 0.0);
+        for (size_t e = 0; e < 2u; ++e) {
+            if (ctx.stt.active_element_mask[e] == 0u) continue;
+            const uint32_t ns[4] = {
+                ctx.mesh.cell_nodes[4u * e + 0u],
+                ctx.mesh.cell_nodes[4u * e + 1u],
+                ctx.mesh.cell_nodes[4u * e + 2u],
+                ctx.mesh.cell_nodes[4u * e + 3u],
+            };
+            std::array<fullmag::fem::test::Vec3, 4> pts{};
+            for (int k = 0; k < 4; ++k) {
+                pts[k] = {
+                    ctx.mesh.nodes_xyz[3u * ns[k] + 0u],
+                    ctx.mesh.nodes_xyz[3u * ns[k] + 1u],
+                    ctx.mesh.nodes_xyz[3u * ns[k] + 2u],
+                };
+            }
+            std::array<fullmag::fem::test::Vec3, 4> grads{};
+            check(fullmag::fem::test::p1_tetra_gradients(pts, grads), "oracle tetra valid");
+            const double d1x = pts[1][0] - pts[0][0], d1y = pts[1][1] - pts[0][1], d1z = pts[1][2] - pts[0][2];
+            const double d2x = pts[2][0] - pts[0][0], d2y = pts[2][1] - pts[0][1], d2z = pts[2][2] - pts[0][2];
+            const double d3x = pts[3][0] - pts[0][0], d3y = pts[3][1] - pts[0][1], d3z = pts[3][2] - pts[0][2];
+            const double vol = std::abs(
+                d1x * (d2y * d3z - d2z * d3y) +
+                d1y * (d2z * d3x - d2x * d3z) +
+                d1z * (d2x * d3y - d2y * d3x)) / 6.0;
+            const double elem_ms = 0.25 * (
+                ctx.material_fields.Ms_field[ns[0]] + ctx.material_fields.Ms_field[ns[1]] +
+                ctx.material_fields.Ms_field[ns[2]] + ctx.material_fields.Ms_field[ns[3]]);
+            const double pf = (ctx.stt.lande_g * kBohrMagnetonTest * ctx.stt.degree) /
+                (2.0 * kExactElectronChargeTest * elem_ms);
+            const double ux = ctx.stt.current_density_am2[0] * pf;
+            const double uy = ctx.stt.current_density_am2[1] * pf;
+            const double uz = ctx.stt.current_density_am2[2] * pf;
+            double gm[3][3] = {};
+            for (int k = 0; k < 4; ++k) {
+                for (int c = 0; c < 3; ++c) {
+                    const double mc = m[3u * ns[k] + static_cast<size_t>(c)];
+                    gm[c][0] += mc * grads[k][0];
+                    gm[c][1] += mc * grads[k][1];
+                    gm[c][2] += mc * grads[k][2];
+                }
+            }
+            const double dm[3] = {
+                ux * gm[0][0] + uy * gm[0][1] + uz * gm[0][2],
+                ux * gm[1][0] + uy * gm[1][1] + uz * gm[1][2],
+                ux * gm[2][0] + uy * gm[2][1] + uz * gm[2][2],
+            };
+            const double nw = vol * 0.25;
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t node = ns[k];
+                const double mx = m[3u * node], my = m[3u * node + 1u], mz = m[3u * node + 2u];
+                const double a = ctx.material_fields.alpha_field[node];
+                const double inv_g = 1.0 / (1.0 + a * a);
+                const double cx = my * dm[2] - mz * dm[1];
+                const double cy = mz * dm[0] - mx * dm[2];
+                const double cz = mx * dm[1] - my * dm[0];
+                const double dcx = my * cz - mz * cy;
+                const double dcy = mz * cx - mx * cz;
+                const double dcz = mx * cy - my * cx;
+                const double ad = -(1.0 + a * ctx.stt.beta) * inv_g;
+                const double cr = -(a - ctx.stt.beta) * inv_g;
+                work[3u * node + 0u] += nw * (ad * (-dcx) + cr * cx);
+                work[3u * node + 1u] += nw * (ad * (-dcy) + cr * cy);
+                work[3u * node + 2u] += nw * (ad * (-dcz) + cr * cz);
+                weight[node] += nw;
+            }
+        }
+        std::vector<double> out(15u, 0.0);
+        for (size_t i = 0; i < 5u; ++i) {
+            if (weight[i] > 1e-30) {
+                out[3u * i + 0u] = work[3u * i + 0u] / weight[i];
+                out[3u * i + 1u] = work[3u * i + 1u] / weight[i];
+                out[3u * i + 2u] = work[3u * i + 2u] / weight[i];
+            }
+        }
+        return out;
+    };
+
+    fullmag::fem::ZhangLiSttWorkspace workspace;
+    const auto m1 = make_unit_m(0.2);
+    std::vector<double> rhs1(15u, 0.0);
+    fullmag::fem::add_zhang_li_stt_rhs_aos(ctx, m1, rhs1, workspace);
+    check(workspace.stencil.cache_builds == 1u,
+          "first Zhang-Li CPU call must build CSR stencil once");
+    const auto ref1 = compute_oracle(m1);
+    for (size_t i = 0; i < rhs1.size(); ++i) {
+        const double scale = std::max(std::abs(ref1[i]), 1.0);
+        check(std::abs(rhs1[i] - ref1[i]) <= 1e-13 * scale,
+              "Zhang-Li CPU CSR stencil must match element oracle");
+    }
+
+    // Second call with new m and reversed current must hit the cached stencil.
+    const auto m2 = make_unit_m(1.1);
+    ctx.stt.current_density_am2 = {-1.5e11, 0.7e11, -0.4e11};
+    std::vector<double> rhs2(15u, 0.0);
+    fullmag::fem::add_zhang_li_stt_rhs_aos(ctx, m2, rhs2, workspace);
+    check(workspace.stencil.cache_builds == 1u,
+          "repeated Zhang-Li CPU calls with unchanged geometry/Ms/masks must reuse CSR stencil");
+    const auto ref2 = compute_oracle(m2);
+    for (size_t i = 0; i < rhs2.size(); ++i) {
+        const double scale = std::max(std::abs(ref2[i]), 1.0);
+        check(std::abs(rhs2[i] - ref2[i]) <= 1e-13 * scale,
+              "reused Zhang-Li CPU CSR stencil must match element oracle");
+    }
+
+    // Mutating active_element_mask must rebuild stencil and zero excluded node 4.
+    ctx.stt.active_element_mask[1] = 0u;
+    std::vector<double> rhs3(15u, 0.0);
+    fullmag::fem::add_zhang_li_stt_rhs_aos(ctx, m2, rhs3, workspace);
+    check(workspace.stencil.cache_builds == 2u,
+          "mutating active_element_mask must trigger Zhang-Li CSR stencil rebuild");
+    check(rhs3[12] == 0.0 && rhs3[13] == 0.0 && rhs3[14] == 0.0,
+          "inactive element node must receive exact zero Zhang-Li RHS");
+}
+
+void slonczewski_thickness_cache_reuses_across_stages_on_cpu_and_gpu_plan() {
+    fullmag::fem::Context ctx;
+    ctx.mesh.n_nodes = 4;
+    ctx.mesh.nodes_xyz = {
+        0.0, 0.0, 0.0,
+        2.0e-9, 0.0, 0.0,
+        0.0, 3.0e-9, 0.0,
+        0.0, 0.0, 5.0e-9,
+    };
+    ctx.mesh.magnetic_node_mask = {1u, 1u, 1u, 1u};
+    ctx.base_plan.hmax = 1.0e-10;
+    ctx.stt.slonczewski_enabled = true;
+    ctx.stt.free_layer_thickness = 0.0;
+    ctx.stt.current_density_am2 = {0.0, 0.0, 1.0e11};
+    ctx.stt.current_sign = 1.0;
+    ctx.stt.degree = 0.5;
+    ctx.stt.lambda = 1.0;
+    ctx.stt.spin_polarization = {0.0, 0.0, 1.0};
+    ctx.material_fields.material.saturation_magnetisation = 800e3;
+    ctx.material_fields.material.damping = 0.05;
+    ctx.material_fields.material.gyromagnetic_ratio = kGammaMu0Test;
+
+    const double t1 = fullmag::fem::gpu_rk_resolve_slonczewski_thickness(ctx);
+    const double t2 = fullmag::fem::gpu_rk_resolve_slonczewski_thickness(ctx);
+    check(std::abs(t1 - 5.0e-9) < 1e-20 && t1 == t2,
+          "resolved Slonczewski thickness along +z must match geometry extent");
+    check(ctx.gpu_state.device.slonczewski_thickness_cache.compute_count == 1u,
+          "repeated gpu_rk_resolve_slonczewski_thickness calls must hit thickness cache");
+
+    std::vector<double> m(12u, 0.0);
+    for (size_t i = 0; i < 4u; ++i) m[3u * i + 0u] = 1.0;
+    std::vector<double> rhs(12u, 0.0);
+    fullmag::fem::add_slonczewski_stt_rhs_aos(ctx, m, rhs);
+    check(ctx.gpu_state.device.slonczewski_thickness_cache.compute_count == 1u,
+          "CPU Slonczewski thickness lookup must share the cached geometry projection");
+
+    ctx.stt.current_density_am2 = {1.0e11, 0.0, 0.0};
+    const double t3 = fullmag::fem::gpu_rk_resolve_slonczewski_thickness(ctx);
+    check(std::abs(t3 - 2.0e-9) < 1e-20,
+          "changing current axis must resolve new geometry extent");
+    check(ctx.gpu_state.device.slonczewski_thickness_cache.compute_count == 2u,
+          "changing current axis must recompute cached Slonczewski thickness once");
+}
+
 } // namespace
 
 int main() {
@@ -1295,5 +1502,7 @@ int main() {
     prescribed_sot_envelope_is_evaluated_at_rk_stage_time();
     prescribed_sot_event_alignment_handles_pulse_pwl_and_stage_local_time();
     gpu_stt_and_sot_masks_use_independent_device_slots();
+    zhang_li_cpu_stencil_cache_reuses_and_rebuilds_with_exact_parity();
+    slonczewski_thickness_cache_reuses_across_stages_on_cpu_and_gpu_plan();
     return 0;
 }

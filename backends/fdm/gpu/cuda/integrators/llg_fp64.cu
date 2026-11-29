@@ -44,6 +44,9 @@ extern void launch_effective_field_fp64(Context &ctx, double evaluation_time);
 extern bool launch_effective_field_and_base_llg_rhs_fp64(
     Context &ctx, double evaluation_time, DeviceVectorField &rhs_out,
     cudaStream_t stream);
+extern bool launch_effective_field_and_local_spin_rhs_fp64(
+    Context &ctx, double evaluation_time, DeviceVectorField &rhs_out,
+    const SttParams &stt, const SotParams &sot, cudaStream_t stream);
 extern double launch_demag_energy_fp64(Context &ctx);
 extern double launch_external_energy_fp64(Context &ctx);
 extern double reduce_uniaxial_anisotropy_energy_fp64(Context &ctx);
@@ -114,7 +117,8 @@ __global__ void llg_rhs_fp64_kernel(
     double jx = stt.current_density_x;
     double jy = stt.current_density_y;
     double jz = stt.current_density_z;
-    if (stt.has_zhang_li_stt) {
+    if (stt.has_zhang_li_stt &&
+        (stt.active_mask == nullptr || stt.active_mask[idx] != 0)) {
         double ux = stt.stt_u_pf * jx;
         double uy = stt.stt_u_pf * jy;
         double uz = stt.stt_u_pf * jz;
@@ -359,31 +363,23 @@ void launch_project_frozen_fp64(Context &ctx, cudaStream_t stream)
         n);
 }
 
-__global__ void zero_frozen_rhs_fp64_kernel(
-    double * __restrict__ rx,
-    double * __restrict__ ry,
-    double * __restrict__ rz,
-    const uint8_t * __restrict__ mask,
-    int n)
-{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    if (mask[idx] != 0) {
-        rx[idx] = 0.0;
-        ry[idx] = 0.0;
-        rz[idx] = 0.0;
-    }
-}
-
 /* ── Full Heun step ── */
 
 static const int BLOCK_SIZE = 256;
 
-double reduce_current_rhs_norm_from_evaluated_transport_fp64(Context &ctx) {
+static double reduce_rhs_norm_from_evaluated_transport_at_time_fp64(
+    Context &ctx,
+    double evaluation_time,
+    SlonczewskiEventLimit event_limit)
+{
     const int n = static_cast<int>(ctx.cell_count);
     const int grid = (n + BLOCK_SIZE - 1) / BLOCK_SIZE;
     const double alpha = ctx.alpha;
     const double gamma_bar = ctx.gamma / (1.0 + alpha * alpha);
+    SttParams stt{};
+    if (!context_stt_params_at_stage_time(ctx, evaluation_time, event_limit, stt)) {
+        return 0.0;
+    }
 
     llg_rhs_fp64_kernel<<<grid, BLOCK_SIZE>>>(
         static_cast<const double*>(ctx.m.x),
@@ -396,19 +392,17 @@ double reduce_current_rhs_norm_from_evaluated_transport_fp64(Context &ctx) {
         static_cast<double*>(ctx.k1.y),
         static_cast<double*>(ctx.k1.z),
         n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
-        stt_params_from_ctx(ctx), sot_params_from_ctx(ctx),
-            ctx.alpha_field, ctx.gamma);
+        stt, sot_params_from_ctx(ctx),
+        ctx.alpha_field, ctx.gamma);
     fullmag_fdm_note_llg_rhs_torque_device_launch(ctx, "Euler fp64 LLG RHS launch");
     if (!launch_add_gpu_transport_torque_fp64(ctx, ctx.m, ctx.k1)) return 0.0;
-    if (ctx.has_frozen_mask) {
-        zero_frozen_rhs_fp64_kernel<<<grid, BLOCK_SIZE>>>(
-            static_cast<double*>(ctx.k1.x),
-            static_cast<double*>(ctx.k1.y),
-            static_cast<double*>(ctx.k1.z),
-            ctx.frozen_mask, n);
-    }
 
     return reduce_max_norm_fp64(ctx, ctx.k1.x, ctx.k1.y, ctx.k1.z, ctx.cell_count);
+}
+
+double reduce_current_rhs_norm_from_evaluated_transport_fp64(Context &ctx) {
+    return reduce_rhs_norm_from_evaluated_transport_at_time_fp64(
+        ctx, ctx.current_time, SlonczewskiEventLimit::None);
 }
 
 double reduce_current_rhs_norm_fp64(Context &ctx) {
@@ -416,6 +410,69 @@ double reduce_current_rhs_norm_fp64(Context &ctx) {
             ctx, ctx.m, ctx.current_time,
             ctx.gpu_transport_active_attempt_id, UINT64_MAX)) return 0.0;
     return reduce_current_rhs_norm_from_evaluated_transport_fp64(ctx);
+}
+
+static bool compute_heun_stage_rhs_fp64(
+    Context &ctx,
+    DeviceVectorField &rhs_out,
+    int n,
+    int grid,
+    double gamma_bar,
+    double alpha,
+    double evaluation_time,
+    uint64_t stage_id,
+    SlonczewskiEventLimit event_limit,
+    const char *unfused_launch_label)
+{
+    if (!context_evaluate_gpu_transport_rhs(
+            ctx, ctx.m, evaluation_time,
+            ctx.gpu_transport_active_attempt_id, stage_id)) {
+        return false;
+    }
+    const bool fuse_local_pipeline = context_local_pipeline_fusion_is_resolved(ctx);
+    const bool has_local_spin_torques = ctx.has_slonczewski_stt || ctx.has_sot;
+    if (fuse_local_pipeline && !has_local_spin_torques) {
+        if (!launch_effective_field_and_base_llg_rhs_fp64(
+                ctx, evaluation_time, rhs_out, nullptr)) {
+            return false;
+        }
+    } else {
+        if (!fuse_local_pipeline) {
+            launch_effective_field_fp64(ctx, evaluation_time);
+            if (abort_step_from_tmp(ctx, false)) return false;
+        }
+        SttParams stt{};
+        if (!context_stt_params_at_stage_time(ctx, evaluation_time, event_limit, stt)) {
+            ctx.fsal_valid = false;
+            restore_m_from_tmp(ctx);
+            return false;
+        }
+        const auto sot = sot_params_from_ctx(ctx);
+        if (fuse_local_pipeline) {
+            if (!launch_effective_field_and_local_spin_rhs_fp64(
+                    ctx, evaluation_time, rhs_out, stt, sot, nullptr)) {
+                return false;
+            }
+        } else {
+            llg_rhs_fp64_kernel<<<grid, BLOCK_SIZE>>>(
+                static_cast<const double*>(ctx.m.x),
+                static_cast<const double*>(ctx.m.y),
+                static_cast<const double*>(ctx.m.z),
+                static_cast<const double*>(ctx.work.x),
+                static_cast<const double*>(ctx.work.y),
+                static_cast<const double*>(ctx.work.z),
+                static_cast<double*>(rhs_out.x),
+                static_cast<double*>(rhs_out.y),
+                static_cast<double*>(rhs_out.z),
+                n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
+                stt, sot,
+                ctx.alpha_field, ctx.gamma);
+            context_note_local_pipeline_unfused_rhs(ctx);
+            fullmag_fdm_note_llg_rhs_torque_device_launch(ctx, unfused_launch_label);
+        }
+    }
+    if (!launch_add_gpu_transport_torque_fp64(ctx, ctx.m, rhs_out)) return false;
+    return !abort_step_from_tmp(ctx, false);
 }
 
 void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats) {
@@ -440,44 +497,11 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         launch_demag_field_fp64(ctx);
     }
     // --- Step 2: Compute k1 = RHS(m, H_eff) ---
-    if (!context_evaluate_gpu_transport_rhs(
-            ctx, ctx.m, step_start_time,
-            ctx.gpu_transport_active_attempt_id, 1)) return;
-    const bool fuse_local_pipeline =
-        !ctx.local_pipeline_force_unfused_for_testing &&
-        !ctx.has_zhang_li_stt && !ctx.has_slonczewski_stt && !ctx.has_sot;
-    if (fuse_local_pipeline) {
-        if (!launch_effective_field_and_base_llg_rhs_fp64(
-                ctx, step_start_time, ctx.k1, nullptr)) return;
-    } else {
-        launch_effective_field_fp64(ctx, step_start_time);
-        if (abort_step_from_tmp(ctx, false)) return;
-        llg_rhs_fp64_kernel<<<grid, BLOCK_SIZE>>>(
-            static_cast<const double*>(ctx.m.x),
-            static_cast<const double*>(ctx.m.y),
-            static_cast<const double*>(ctx.m.z),
-            static_cast<const double*>(ctx.work.x),
-            static_cast<const double*>(ctx.work.y),
-            static_cast<const double*>(ctx.work.z),
-            static_cast<double*>(ctx.k1.x),
-            static_cast<double*>(ctx.k1.y),
-            static_cast<double*>(ctx.k1.z),
-            n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
-            stt_params_from_ctx(ctx), sot_params_from_ctx(ctx),
-            ctx.alpha_field, ctx.gamma);
-        context_note_local_pipeline_unfused_rhs(ctx);
-        fullmag_fdm_note_llg_rhs_torque_device_launch(
-            ctx, "Heun fp64 LLG RHS launch");
+    if (!compute_heun_stage_rhs_fp64(
+            ctx, ctx.k1, n, grid, gamma_bar, alpha, step_start_time, 1,
+            SlonczewskiEventLimit::RightLimit, "Heun fp64 LLG RHS launch")) {
+        return;
     }
-    if (!launch_add_gpu_transport_torque_fp64(ctx, ctx.m, ctx.k1)) return;
-    if (ctx.has_frozen_mask) {
-        zero_frozen_rhs_fp64_kernel<<<grid, BLOCK_SIZE>>>(
-            static_cast<double*>(ctx.k1.x),
-            static_cast<double*>(ctx.k1.y),
-            static_cast<double*>(ctx.k1.z),
-            ctx.frozen_mask, n);
-    }
-    if (abort_step_from_tmp(ctx, false)) return;
 
     // --- Step 3: Predictor: m_pred = normalize(m + dt·k1) ---
     // Write predicted state into m (we saved original in tmp)
@@ -514,41 +538,11 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     }
     // --- Step 5: Compute k2 = RHS(m_pred, H_eff_pred) ---
     // Store k2 in h_ex (reuse buffer after H_eff has been formed in work)
-    if (!context_evaluate_gpu_transport_rhs(
-            ctx, ctx.m, step_start_time + dt,
-            ctx.gpu_transport_active_attempt_id, 2)) return;
-    if (fuse_local_pipeline) {
-        if (!launch_effective_field_and_base_llg_rhs_fp64(
-                ctx, step_start_time + dt, ctx.h_ex, nullptr)) return;
-    } else {
-        launch_effective_field_fp64(ctx, step_start_time + dt);
-        if (abort_step_from_tmp(ctx, false)) return;
-        llg_rhs_fp64_kernel<<<grid, BLOCK_SIZE>>>(
-            static_cast<const double*>(ctx.m.x),
-            static_cast<const double*>(ctx.m.y),
-            static_cast<const double*>(ctx.m.z),
-            static_cast<const double*>(ctx.work.x),
-            static_cast<const double*>(ctx.work.y),
-            static_cast<const double*>(ctx.work.z),
-            static_cast<double*>(ctx.h_ex.x),  // reuse as k2 storage
-            static_cast<double*>(ctx.h_ex.y),
-            static_cast<double*>(ctx.h_ex.z),
-            n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
-            stt_params_from_ctx(ctx), sot_params_from_ctx(ctx),
-            ctx.alpha_field, ctx.gamma);
-        context_note_local_pipeline_unfused_rhs(ctx);
-        fullmag_fdm_note_llg_rhs_torque_device_launch(
-            ctx, "minimize fp64 LLG RHS launch");
+    if (!compute_heun_stage_rhs_fp64(
+            ctx, ctx.h_ex, n, grid, gamma_bar, alpha, step_start_time + dt, 2,
+            SlonczewskiEventLimit::LeftLimit, "minimize fp64 LLG RHS launch")) {
+        return;
     }
-    if (!launch_add_gpu_transport_torque_fp64(ctx, ctx.m, ctx.h_ex)) return;
-    if (ctx.has_frozen_mask) {
-        zero_frozen_rhs_fp64_kernel<<<grid, BLOCK_SIZE>>>(
-            static_cast<double*>(ctx.h_ex.x),
-            static_cast<double*>(ctx.h_ex.y),
-            static_cast<double*>(ctx.h_ex.z),
-            ctx.frozen_mask, n);
-    }
-    if (abort_step_from_tmp(ctx, false)) return;
 
     // --- Step 6: Corrector: m_new = normalize(m_orig + 0.5·dt·(k1 + k2)) ---
     heun_corrector_fp64_kernel<<<grid, BLOCK_SIZE>>>(
@@ -642,7 +636,8 @@ void launch_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count);
 
     // Max |dm/dt| — full accepted-state RHS, including direct torques.
-    double max_dm_dt = reduce_current_rhs_norm_from_evaluated_transport_fp64(ctx);
+    double max_dm_dt = reduce_rhs_norm_from_evaluated_transport_at_time_fp64(
+        ctx, step_start_time + dt, SlonczewskiEventLimit::LeftLimit);
 
     // Update context time
     context_stage_accepted_step(ctx, dt);

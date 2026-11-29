@@ -11,6 +11,7 @@
 #include "gpu/cuda/integrators/rk/rk_final_refresh.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/demag_fem_bem/fem_bem_dispatch.hpp"
 #include "gpu/cuda/demag_poisson/demag_predictor.hpp"
 #include "gpu/cuda/demag_poisson/poisson.hpp"
 #include "gpu/cuda/integrators/llg/llg_rhs_kernels.hpp"
@@ -236,6 +237,24 @@ bool gpu_rk_finalize_accepted_step(
             }
         } else {
             gpu_demag_predictor_invalidate(gpu.demag_poisson.predictor);
+        }
+    } else if (ctx.demag.enabled &&
+               ctx.poisson_demag.gpu_demag_mode == FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM &&
+               gpu_demag_poisson_linear_solver(ctx) == GpuDemagPoissonLinearSolver::HypreKrylov) {
+        if (gpu_rk_rhs_allows_fsal_k0_reuse(ctx)) {
+            if (!gpu_demag_fem_bem_predictor_commit_accepted(
+                    ctx,
+                    endpoint_time,
+                    endpoint_signature,
+                    stream,
+                    reason)) {
+                gpu.rk.fsal_valid = false;
+                gpu.rk.fsal_time_seconds = 0.0;
+                gpu.rk.fsal_operator_signature = 0;
+                return false;
+            }
+        } else {
+            gpu_demag_fem_bem_predictor_invalidate(ctx);
         }
     }
 

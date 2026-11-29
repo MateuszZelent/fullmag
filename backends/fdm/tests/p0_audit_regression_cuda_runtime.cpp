@@ -505,7 +505,8 @@ void test_h_oe_null_safe_and_zero_scale() {
     std::puts("PASS: (d) H_OE copy and async snapshot safe when absent or scale==0");
 }
 
-// (e) Slonczewski time expression fail-closed on non-DP45 / FP32 + FSAL invalidation.
+// (e) Slonczewski time expression fail-closed on FP32 + supported across all
+// single-grid FP64 integrators with revision bumps & FSAL invalidation.
 void test_slonczewski_time_expression_validation_and_fsal() {
     const std::vector<double> m0 = {1.0, 0.0, 0.0};
     const std::vector<uint8_t> active = {1};
@@ -528,25 +529,23 @@ void test_slonczewski_time_expression_validation_and_fsal() {
         return plan;
     };
 
-    // Unsupported precision / integrators must fail closed.
-    struct UnsupportedCase {
-        fullmag_fdm_precision precision;
-        fullmag_fdm_integrator integrator;
+    const fullmag_fdm_integrator all_integrators[] = {
+        FULLMAG_FDM_INTEGRATOR_HEUN,
+        FULLMAG_FDM_INTEGRATOR_RK4,
+        FULLMAG_FDM_INTEGRATOR_RK23,
+        FULLMAG_FDM_INTEGRATOR_DP45,
+        FULLMAG_FDM_INTEGRATOR_ABM3,
     };
-    const UnsupportedCase unsupported[] = {
-        {FULLMAG_FDM_PRECISION_DOUBLE, FULLMAG_FDM_INTEGRATOR_HEUN},
-        {FULLMAG_FDM_PRECISION_DOUBLE, FULLMAG_FDM_INTEGRATOR_RK4},
-        {FULLMAG_FDM_PRECISION_DOUBLE, FULLMAG_FDM_INTEGRATOR_RK23},
-        {FULLMAG_FDM_PRECISION_SINGLE, FULLMAG_FDM_INTEGRATOR_DP45},
-    };
-    for (const auto &u : unsupported) {
+
+    // FP32 must still fail closed across all single-grid integrators.
+    for (const auto integrator : all_integrators) {
         auto *handle = create_checked(
-            make_slonczewski_plan(u.precision, u.integrator),
-            "unsupported slonczewski time expr create");
+            make_slonczewski_plan(FULLMAG_FDM_PRECISION_SINGLE, integrator),
+            "unsupported FP32 slonczewski time expr create");
         const int rc = fullmag_fdm_backend_set_slonczewski_time_expression_v1(
             handle, program, program_words, 0.0, &onset, 1);
         check(rc == FULLMAG_FDM_ERR_INVALID,
-              "Slonczewski time expression must fail closed on non-DP45 or FP32");
+              "Slonczewski time expression must fail closed on FP32");
         const char *err = fullmag_fdm_backend_last_error(handle);
         check(err != nullptr &&
                   std::string(err).find("slonczewski_time_expression_unsupported") !=
@@ -555,18 +554,18 @@ void test_slonczewski_time_expression_validation_and_fsal() {
         fullmag_fdm_backend_destroy(handle);
     }
 
-    // Supported FP64 DP45 succeeds, bumps revisions, and invalidates FSAL.
-    {
+    // All single-grid FP64 integrators succeed, bump revisions, and invalidate FSAL.
+    for (const auto integrator : all_integrators) {
         auto *handle = create_checked(
-            make_slonczewski_plan(FULLMAG_FDM_PRECISION_DOUBLE, FULLMAG_FDM_INTEGRATOR_DP45),
-            "supported slonczewski time expr create");
+            make_slonczewski_plan(FULLMAG_FDM_PRECISION_DOUBLE, integrator),
+            "supported FP64 slonczewski time expr create");
         auto *ctx = reinterpret_cast<Context *>(handle);
         ctx->fsal_valid = true;
         const uint64_t src_rev_before = ctx->rhs_source_revision;
         const uint64_t fld_rev_before = ctx->rhs_field_revision;
         check(fullmag_fdm_backend_set_slonczewski_time_expression_v1(
                   handle, program, program_words, 0.0, &onset, 1) == FULLMAG_FDM_OK,
-              "Slonczewski time expression failed on FP64 DP45");
+              "Slonczewski time expression failed on FP64 single-grid integrator");
         check(!ctx->fsal_valid &&
                   ctx->rhs_source_revision == src_rev_before + 1 &&
                   ctx->rhs_field_revision == fld_rev_before + 1,
@@ -574,7 +573,7 @@ void test_slonczewski_time_expression_validation_and_fsal() {
         fullmag_fdm_backend_destroy(handle);
     }
 
-    std::puts("PASS: (e) Slonczewski time expression fail-closed + FSAL invalidation");
+    std::puts("PASS: (e) Slonczewski time expression FP32 fail-closed + FP64 all-integrator support & FSAL invalidation");
 }
 
 // (f) Heterogeneous thermal alpha_field/ms_field FDT scaling + per-step RNG cache.
@@ -710,6 +709,137 @@ void test_thread_cuda_device_override() {
     std::puts("PASS: (h) thread-local CUDA device override");
 }
 
+// (i) Zhang-Li inactive-cell early-out + Heun frozen-spin invariance without
+// redundant zero_frozen_rhs launches on both fused and unfused FP64 lanes.
+void test_zhang_li_inactive_mask_and_heun_frozen_invariance() {
+    // Part 1: Zhang-Li skips inactive cell 3 cleanly.
+    {
+        const std::vector<double> m0 = {
+            1.0, 0.0, 0.0,
+            0.8, 0.6, 0.0,
+            0.6, 0.8, 0.0,
+            0.0, 0.0, 0.0,
+        };
+        const std::vector<uint8_t> active = {1, 1, 1, 0};
+        auto plan = make_simple_plan(
+            4, FULLMAG_FDM_PRECISION_DOUBLE, FULLMAG_FDM_INTEGRATOR_HEUN, m0, active);
+        plan.enable_exchange = 1;
+        plan.current_density_x = 1.0e11;
+        plan.stt_degree = 0.5;
+        plan.stt_beta = 0.1;
+        plan.stats_mode = FULLMAG_FDM_STATS_NONE;
+        auto *handle = create_checked(plan, "zhang-li inactive mask create");
+        fullmag_fdm_step_stats stats{};
+        check(fullmag_fdm_backend_step(handle, 2.0e-14, &stats) == FULLMAG_FDM_OK,
+              "zhang-li step with inactive cell failed");
+        std::vector<double> m_out(12, 99.0);
+        check(fullmag_fdm_backend_copy_field_f64(
+                  handle, FULLMAG_FDM_OBSERVABLE_M, m_out.data(), m_out.size()) ==
+                  FULLMAG_FDM_OK,
+              "zhang-li M readback failed");
+        check(m_out[9] == 0.0 && m_out[10] == 0.0 && m_out[11] == 0.0,
+              "Zhang-Li mutated inactive cell magnetization");
+        check(std::fabs(m_out[3] - m0[3]) > 0.0 || std::fabs(m_out[4] - m0[4]) > 0.0,
+              "Zhang-Li active cells did not evolve");
+        fullmag_fdm_backend_destroy(handle);
+    }
+
+    // Part 2: Heun frozen spin remains exact on both fused and unfused paths.
+    for (bool force_unfused : {false, true}) {
+        const std::vector<double> m0 = {
+            0.0, 0.0, 1.0,
+            1.0, 0.0, 0.0,
+            0.6, 0.8, 0.0,
+            0.0, 1.0, 0.0,
+        };
+        const std::vector<uint8_t> active = {1, 1, 1, 1};
+        const std::vector<uint8_t> frozen = {1, 0, 0, 0};
+        auto plan = make_simple_plan(
+            4, FULLMAG_FDM_PRECISION_DOUBLE, FULLMAG_FDM_INTEGRATOR_HEUN, m0, active);
+        plan.enable_exchange = 1;
+        plan.has_external_field = 1;
+        plan.external_field_am[0] = 5.0e4;
+        plan.external_field_am[1] = 2.0e4;
+        plan.current_density_z = 1.0e11;
+        plan.stt_degree = 0.5;
+        plan.stt_p_x = 1.0;
+        plan.stt_lambda = 1.2;
+        plan.stt_free_layer_thickness = 2.0e-9;
+        plan.stt_current_sign = 1.0;
+        plan.frozen_mask = frozen.data();
+        plan.frozen_mask_len = frozen.size();
+        plan.frozen_reference_xyz = m0.data();
+        plan.frozen_reference_len = m0.size();
+        plan.stats_mode = FULLMAG_FDM_STATS_NONE;
+        auto *handle = create_checked(plan, "heun frozen invariance create");
+        auto *ctx = reinterpret_cast<Context *>(handle);
+        ctx->local_pipeline_force_unfused_for_testing = force_unfused;
+        fullmag_fdm_step_stats stats{};
+        check(fullmag_fdm_backend_step(handle, 2.0e-14, &stats) == FULLMAG_FDM_OK,
+              "heun frozen step failed");
+        std::vector<double> m_out(12, 99.0);
+        check(fullmag_fdm_backend_copy_field_f64(
+                  handle, FULLMAG_FDM_OBSERVABLE_M, m_out.data(), m_out.size()) ==
+                  FULLMAG_FDM_OK,
+              "heun frozen M readback failed");
+        check(m_out[0] == m0[0] && m_out[1] == m0[1] && m_out[2] == m0[2],
+              "Heun mutated frozen cell magnetization");
+        double k1_frozen[3] = {1.0, 1.0, 1.0};
+        check(cudaMemcpy(&k1_frozen[0], ctx->k1.x, sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  cudaMemcpy(&k1_frozen[1], ctx->k1.y, sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  cudaMemcpy(&k1_frozen[2], ctx->k1.z, sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess,
+              "heun frozen k1 readback failed");
+        check(k1_frozen[0] == 0.0 && k1_frozen[1] == 0.0 && k1_frozen[2] == 0.0,
+              "Heun left non-zero RHS on frozen cell");
+        fullmag_fdm_backend_destroy(handle);
+    }
+
+    // Part 3: ABM3 resets multistep startup history at Slonczewski event discontinuities.
+    {
+        const std::vector<double> m0 = {1.0, 0.0, 0.0};
+        const std::vector<uint8_t> active = {1};
+        constexpr double dt = 2.0e-14;
+        constexpr double onset = 4.0 * dt;
+        const double program[] = {
+            FULLMAG_TIME_OP_LOAD_T, FULLMAG_TIME_OP_PUSH, onset,
+            FULLMAG_TIME_OP_SUB, FULLMAG_TIME_OP_HEAVISIDE, FULLMAG_TIME_OP_RETURN,
+        };
+        auto plan = make_simple_plan(
+            1, FULLMAG_FDM_PRECISION_DOUBLE, FULLMAG_FDM_INTEGRATOR_ABM3, m0, active);
+        plan.has_external_field = 1;
+        plan.external_field_am[2] = 5.0e4;
+        plan.current_density_z = 1.0e11;
+        plan.stt_degree = 0.5;
+        plan.stt_p_y = 1.0;
+        plan.stt_lambda = 1.2;
+        plan.stt_free_layer_thickness = 2.0e-9;
+        plan.stt_current_sign = 1.0;
+        plan.stats_mode = FULLMAG_FDM_STATS_NONE;
+        auto *handle = create_checked(plan, "abm3 slonczewski event restart create");
+        check(fullmag_fdm_backend_set_slonczewski_time_expression_v1(
+                  handle, program, sizeof(program) / sizeof(program[0]), 0.0, &onset, 1) ==
+                  FULLMAG_FDM_OK,
+              "abm3 slonczewski time expression bind failed");
+        auto *ctx = reinterpret_cast<Context *>(handle);
+        fullmag_fdm_step_stats stats{};
+        // Steps 0..3 advance t = 0 -> 4*dt (3 startup Heun steps + 1 steady ABM3 step).
+        for (int s = 0; s < 4; ++s) {
+            check(fullmag_fdm_backend_step(handle, dt, &stats) == FULLMAG_FDM_OK,
+                  "abm3 pre-event step failed");
+        }
+        check(ctx->abm_startup == 3,
+              "ABM3 should be in steady multistep mode before discontinuity");
+        // Step 4 starts at t = onset -> must reset abm_startup=0 (Heun restart -> abm_startup==1).
+        check(fullmag_fdm_backend_step(handle, dt, &stats) == FULLMAG_FDM_OK,
+              "abm3 post-event step failed");
+        check(ctx->abm_startup == 1,
+              "ABM3 did not reset multistep history at Slonczewski event discontinuity");
+        fullmag_fdm_backend_destroy(handle);
+    }
+
+    std::puts("PASS: (i) Zhang-Li inactive-mask early-out + Heun frozen invariance + ABM3 event restart");
+}
+
 } // namespace
 
 int main() {
@@ -725,6 +855,7 @@ int main() {
     test_heterogeneous_thermal_scaling_and_rng_cache();
     test_energy_density_reuses_endpoint_cache();
     test_thread_cuda_device_override();
+    test_zhang_li_inactive_mask_and_heun_frozen_invariance();
     std::puts("PASS: all P0 FDM CUDA audit regressions verified");
     return 0;
 }
