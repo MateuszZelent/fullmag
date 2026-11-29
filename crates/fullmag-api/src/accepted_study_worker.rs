@@ -568,7 +568,7 @@ impl AcceptedLiveObservationWriter {
         {
             return Ok(None);
         }
-        let capture = fullmag_runner::capture_solver_observables(update)
+        let capture = fullmag_runner::capture_live_solver_observables(update)
             .map_err(anyhow::Error::msg)?;
         let mut bytes = Vec::with_capacity(values.len() * 8);
         for value in values {
@@ -962,7 +962,12 @@ fn read_live_magnetization(
         let spec = fullmag_quantities::quantity_spec(&field.quantity_id)
             .context("accepted live field quantity is unknown")?;
         if field.quantity_id == "m" || !seen.insert(field.quantity_id.as_str())
-            || !matches!(spec.shape, fullmag_quantities::QuantityShape::VectorField | fullmag_quantities::QuantityShape::SpatialScalar)
+            || !matches!(
+                spec.shape,
+                fullmag_quantities::QuantityShape::VectorField
+                    | fullmag_quantities::QuantityShape::SpatialScalar
+                    | fullmag_quantities::QuantityShape::TensorField
+            )
             || field.n_comp != spec.n_comp as usize || field.n_comp == 0
             || usize::try_from(field.value_offset).ok() != Some(value_count)
             || usize::try_from(field.value_count).ok() != sample_count.checked_mul(field.n_comp)
@@ -1025,6 +1030,79 @@ fn read_live_magnetization(
         });
     }
     Ok(Some((values, fields)))
+}
+
+#[cfg(test)]
+mod accepted_live_observation_shape_tests {
+    use super::{
+        read_live_magnetization, AcceptedLiveFieldRef, AcceptedLiveMagnetizationRef,
+        ACCEPTED_LIVE_MAGNETIZATION_PREFIX, ACCEPTED_LIVE_MAGNETIZATION_SUFFIX,
+    };
+
+    #[test]
+    fn reader_accepts_native_transport_scalar_vector_and_tensor_layouts() {
+        let directory = tempfile::tempdir().expect("temporary accepted attempt");
+        let values = (0..19).map(f64::from).collect::<Vec<_>>();
+        let bytes = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let file_name =
+            format!("{ACCEPTED_LIVE_MAGNETIZATION_PREFIX}1{ACCEPTED_LIVE_MAGNETIZATION_SUFFIX}");
+        std::fs::write(directory.path().join(&file_name), &bytes)
+            .expect("write accepted live field payload");
+
+        let fields = [
+            ("V_electric", 1usize, 3u64),
+            ("J_charge", 3, 4),
+            ("spin_potential", 3, 7),
+            ("spin_current_tensor", 9, 10),
+        ]
+        .into_iter()
+        .map(|(quantity_id, n_comp, value_offset)| AcceptedLiveFieldRef {
+            quantity_id: quantity_id.to_string(),
+            n_comp,
+            value_offset,
+            value_count: n_comp as u64,
+            spatial_kind: Some("fdm_cells".to_string()),
+        })
+        .collect();
+        let reference = AcceptedLiveMagnetizationRef {
+            sequence: 1,
+            source_step: 1,
+            source_time_s: 1.0e-12,
+            solver_dt_s: 1.0e-13,
+            sample_count: 1,
+            file_name,
+            content_sha256: fullmag_application::study_artifact_content_sha256(&bytes),
+            layout: serde_json::json!({
+                "backend": "fdm",
+                "grid_cells": [1, 1, 1]
+            }),
+            space_fingerprint: "accepted-grid".to_string(),
+            active_support_mask: None,
+            fem_local_node_map: None,
+            fields,
+        };
+
+        let (magnetization, fields) = read_live_magnetization(directory.path(), &reference)
+            .expect("accepted payload shape should validate")
+            .expect("accepted payload should be present");
+
+        assert_eq!(magnetization, vec![[0.0, 1.0, 2.0]]);
+        assert_eq!(
+            fields.iter().map(|field| field.n_comp).collect::<Vec<_>>(),
+            vec![1, 3, 3, 9]
+        );
+        assert_eq!(
+            fields.iter().map(|field| field.values.len()).collect::<Vec<_>>(),
+            vec![1, 3, 3, 9]
+        );
+        assert_eq!(
+            fields[3].values,
+            (10..19).map(f64::from).collect::<Vec<_>>()
+        );
+    }
 }
 
 // Claim validation is read-only and idempotent, but it contends with the
