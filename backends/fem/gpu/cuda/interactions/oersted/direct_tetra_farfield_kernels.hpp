@@ -55,8 +55,19 @@ struct GpuDirectTetraTargetResult {
     std::vector<std::uint8_t> target_requires_full_cpu_fallback;
 };
 
+// Diagnostic counters for the persistent CUDA direct-tetra far-field workspace.
+struct GpuDirectTetraWorkspaceStats {
+    std::uint64_t evaluation_calls = 0;
+    std::uint64_t device_allocations = 0;
+    std::uint64_t source_geometry_uploads = 0;
+    std::uint64_t source_coeff_uploads = 0;
+    std::uint64_t rule_uploads = 0;
+    bool stream_initialized = false;
+};
+
 // Evaluate non-singular root-level far-field Biot--Savart pairs on CUDA GPU using
-// 106-bit double-double TwoSum accumulation in deterministic ascending source order.
+// deterministic 106-bit double-double warp/block tree reduction and a persistent
+// stream-ordered device workspace.
 // Pairs with ||x_t - c_s||_2 <= near_radius_factor * R_s or insufficient root
 // accuracy are flagged in `out.cpu_pair_sources` for authoritative CPU long-double
 // Duffy / adaptive subdivision. Returns false with diagnostic `error` on any
@@ -74,5 +85,13 @@ bool fullmag_cuda_direct_tetra_evaluate_root_farfield(
     double absolute_tolerance_apm,
     GpuDirectTetraTargetResult &out,
     std::string &error);
+
+// Release all persistent CUDA device buffers and the dedicated stream held by
+// the direct-tetra far-field workspace. Safe to call repeatedly or when idle.
+void fullmag_cuda_direct_tetra_release_workspace();
+
+// Query cumulative allocation, upload, and call counters for the persistent
+// CUDA direct-tetra far-field workspace.
+GpuDirectTetraWorkspaceStats fullmag_cuda_direct_tetra_workspace_stats();
 
 } // namespace fullmag::fem::oersted

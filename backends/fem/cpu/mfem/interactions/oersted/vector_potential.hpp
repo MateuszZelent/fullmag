@@ -3,6 +3,7 @@
 #include "cpu/mfem/common/sparse_linear_solver.hpp"
 #include "cpu/mfem/transport/conservative_current_view.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -71,5 +72,38 @@ public:
         const fullmag::fem::transport::ConservativeCurrentView &source,
         const VectorPotentialOptions &options = {});
 };
+
+/**
+ * Process-wide bounded LRU cache for OE-F2 exact-sequence operators,
+ * preconditioners (HypreAMS / HypreBoomerAMG / serial block-GS), direct
+ * factorizations (cuDSS / PETSc MUMPS), and the H1 nodal-projection mass
+ * solver.
+ *
+ * Keyed on mesh topology + vertex/element geometry fingerprint + mu0 +
+ * tolerance + execution/backend policy so distinct or mutated meshes never
+ * alias.  Explicit invalidation is useful for deterministic parity testing or
+ * reclaiming memory between unrelated workloads.
+ */
+struct VectorPotentialCacheStats {
+    std::uint64_t hits = 0;
+    std::uint64_t misses = 0;
+    std::size_t entries = 0;
+};
+
+class VectorPotentialCache {
+public:
+    static void Invalidate() noexcept;
+    static VectorPotentialCacheStats Stats() noexcept;
+};
+
+/**
+ * Production execution-target resolver for the OE-F2 vector-potential path.
+ *
+ * Returns GpuCudss when cuDSS + CUDA runtime are compiled in and >=1 GPU
+ * device is visible at runtime; otherwise Cpu.  Pass
+ * force_cpu_deterministic=true to override GPU probing and always return Cpu.
+ */
+fullmag::fem::multiphysics::SparseExecutionTarget
+resolve_oersted_execution_target(bool force_cpu_deterministic = false);
 
 } // namespace fullmag::fem::oersted

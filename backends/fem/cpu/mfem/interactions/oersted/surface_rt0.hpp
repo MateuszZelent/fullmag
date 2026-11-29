@@ -80,6 +80,13 @@ struct SurfaceRt0Tolerances {
     double binary_roundoff_epsilon_factor;
     double binary_cancellation_limit;
     double highprecision_cancellation_limit;
+    // Far-field fast path: when R / h_cell exceeds this positive ratio and the
+    // binary64 face/cell cancellation and residual checks prove < 1e-13 relative
+    // error, skip the mandatory MPFR 128/160-digit passes (falling back to full
+    // MPFR automatically whenever binary64 cancellation or refusal triggers).
+    // Set to 0.0 (default) to disable and always require full MPFR evaluation
+    // for all pairs (strict audit / evidence contracts).
+    double far_field_distance_ratio = 0.0;
 };
 
 struct SurfaceRt0WorkReport {
