@@ -374,7 +374,7 @@ pub(crate) fn execution_plan_log_lines(
             ));
         }
         BackendPlanIR::FdmEigen(fdm) => {
-            lines.push("Backend plan: fdm_eigen (fdm_coupled_spectral_pending_task14)".to_string());
+            lines.push("Backend plan: fdm_eigen (virieux_floquet_1d_coupled)".to_string());
             lines.push(format!(
                 "Magnetic grid: {}x{}x{}",
                 fdm.fdm_base.grid.cells[0],
@@ -393,7 +393,7 @@ pub(crate) fn execution_plan_log_lines(
         }
         BackendPlanIR::FdmFrequencyResponse(fdm) => {
             lines.push(
-                "Backend plan: fdm_frequency_response (fdm_coupled_spectral_pending_task14)"
+                "Backend plan: fdm_frequency_response (virieux_3d_harmonic_balance_coupled)"
                     .to_string(),
             );
             lines.push(format!(
@@ -652,14 +652,14 @@ pub(crate) fn current_artifact_layout(
             "grid": fdm.fdm_base.grid.cells,
             "mech_grid": fdm.elastodynamics.as_ref().map(|e| e.mech_grid.cells),
             "mode_count": fdm.count,
-            "status": "fdm_coupled_spectral_pending_task14",
+            "status": "ready",
         }),
         BackendPlanIR::FdmFrequencyResponse(fdm) => serde_json::json!({
             "backend": "fdm_frequency_response",
             "grid": fdm.fdm_base.grid.cells,
             "mech_grid": fdm.elastodynamics.as_ref().map(|e| e.mech_grid.cells),
             "frequency_count": fdm.frequencies_hz.values_hz.len(),
-            "status": "fdm_coupled_spectral_pending_task14",
+            "status": "ready",
         }),
     }
 }

@@ -130,12 +130,19 @@ mod native_impl {
         }
     }
 
-    impl NativeCpuHpcHandle {
-        fn create(
-            elasto: &FdmElastodynamicsPlanIR,
-            single_plan: Option<&FdmPlanIR>,
-            ml_plan: Option<&FdmMultilayerPlanIR>,
-        ) -> Result<(Self, FdmCpuElastodynamicsEngine, NativeRuntimeInfoJson), RunError> {
+    pub(super) fn with_elastodynamics_ffi_descs_impl<R, F>(
+        elasto: &FdmElastodynamicsPlanIR,
+        single_plan: Option<&FdmPlanIR>,
+        ml_plan: Option<&FdmMultilayerPlanIR>,
+        cb: F,
+    ) -> Result<R, RunError>
+    where
+        F: FnOnce(
+            &ffi::fullmag_fdm_elastodynamics_desc_v1,
+            &ffi::fullmag_fdm_elastodynamics_ext_desc_v1,
+            FdmCpuElastodynamicsEngine,
+        ) -> Result<R, RunError>,
+    {
             if elasto.layout == FdmMechanicalLayoutIR::Lebedev4Grid {
                 return Err(RunError {
                     message: "UnsupportedCapability(\"fdm_cpu_native_hpc_lebedev4_unsupported\"): Lebedev4Grid mechanical layout is not supported on fdm_cpu_native_hpc".to_string(),
@@ -1002,29 +1009,41 @@ mod native_impl {
                 },
             };
 
-            let mut raw: *mut ffi::fullmag_fdm_cpu_hpc_backend = std::ptr::null_mut();
-            let rc = unsafe {
-                ffi::fullmag_fdm_cpu_hpc_backend_create_ext_v1(&desc, &ext, &mut raw)
-            };
-            if rc != ffi::FULLMAG_FDM_OK || raw.is_null() {
-                return Err(RunError {
-                    message: format!(
-                        "fullmag_fdm_cpu_hpc_backend_create_ext_v1 failed with rc={rc}"
-                    ),
-                });
-            }
-            let handle = Self {
-                raw,
-                n_cells,
-                dt_mech_s: engine.effective_substep_dt(),
-            };
-            let info = handle.runtime_info()?;
-            if info.proc_maps_has_libiomp5 {
-                return Err(RunError {
-                    message: "fdm_cpu_native_hpc_omp_hygiene_violation: Intel libiomp5.so detected in /proc/self/maps (strictly forbidden; must link GNU libgomp.so via Fullmag::MklGnuThread)".to_string(),
-                });
-            }
-            Ok((handle, engine, info))
+            cb(&desc, &ext, engine)
+    }
+
+    impl NativeCpuHpcHandle {
+        fn create(
+            elasto: &FdmElastodynamicsPlanIR,
+            single_plan: Option<&FdmPlanIR>,
+            ml_plan: Option<&FdmMultilayerPlanIR>,
+        ) -> Result<(Self, FdmCpuElastodynamicsEngine, NativeRuntimeInfoJson), RunError> {
+            with_elastodynamics_ffi_descs_impl(elasto, single_plan, ml_plan, |desc, ext, engine| {
+                let n_cells = engine.grid.cell_count();
+                let mut raw: *mut ffi::fullmag_fdm_cpu_hpc_backend = std::ptr::null_mut();
+                let rc = unsafe {
+                    ffi::fullmag_fdm_cpu_hpc_backend_create_ext_v1(desc, ext, &mut raw)
+                };
+                if rc != ffi::FULLMAG_FDM_OK || raw.is_null() {
+                    return Err(RunError {
+                        message: format!(
+                            "fullmag_fdm_cpu_hpc_backend_create_ext_v1 failed with rc={rc}"
+                        ),
+                    });
+                }
+                let handle = Self {
+                    raw,
+                    n_cells,
+                    dt_mech_s: engine.effective_substep_dt(),
+                };
+                let info = handle.runtime_info()?;
+                if info.proc_maps_has_libiomp5 {
+                    return Err(RunError {
+                        message: "fdm_cpu_native_hpc_omp_hygiene_violation: Intel libiomp5.so detected in /proc/self/maps (strictly forbidden; must link GNU libgomp.so via Fullmag::MklGnuThread)".to_string(),
+                    });
+                }
+                Ok((handle, engine, info))
+            })
         }
 
         fn runtime_info(&self) -> Result<NativeRuntimeInfoJson, RunError> {
@@ -4189,4 +4208,20 @@ pub(crate) fn execute_native_hpc_fdm_multilayer<'a>(
             message: "UnsupportedCapability(\"fdm_cpu_native_hpc_unavailable\"): fullmag-runner was built without native FDM library".to_string(),
         })
     }
+}
+
+#[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+pub(crate) fn with_elastodynamics_ffi_descs<R, F>(
+    elasto: &FdmElastodynamicsPlanIR,
+    single_plan: Option<&FdmPlanIR>,
+    cb: F,
+) -> Result<R, RunError>
+where
+    F: FnOnce(
+        &fullmag_fdm_sys::fullmag_fdm_elastodynamics_desc_v1,
+        &fullmag_fdm_sys::fullmag_fdm_elastodynamics_ext_desc_v1,
+        fullmag_engine::FdmCpuElastodynamicsEngine,
+    ) -> Result<R, RunError>,
+{
+    native_impl::with_elastodynamics_ffi_descs_impl(elasto, single_plan, None, cb)
 }

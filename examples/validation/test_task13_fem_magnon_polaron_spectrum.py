@@ -1007,9 +1007,11 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     rc, _, _, comb = run_problem_direct(ir_bad_len, expect_ok=False)
     assert rc != 0 and ("mismatch" in comb.lower() or "length" in comb.lower() or "node" in comb.lower()), comb
 
-    # 5e. FDM coupled spectral MUST remain strictly fail-closed (fdm_coupled_spectral_pending_task14)!
+    # 5e. FDM coupled spectral MUST enforce strict EquilibriumMechanicalStateIR validation
+    #     (FEM 27-node u0 passed to 8-cell FDM grid MUST fail closed on length mismatch,
+    #     and single precision MUST fail closed — Task 14 implemented FDM spectral in FP64)!
     fm.reset()
-    s_fdm = fm.study("t13_fdm_spectral_still_fail_closed")
+    s_fdm = fm.study("t13_fdm_spectral_strict_equilibrium_guard")
     s_fdm.engine("fdm")
     s_fdm.device("cpu", precision="double")
     s_fdm.cell(10.0e-9, 10.0e-9, 10.0e-9)
@@ -1027,7 +1029,9 @@ def test_5_audit_p02_e2e_driven_response_eigenmodes_and_fail_closed() -> None:
     ir_fdm = s_fdm.to_ir(stage_index=0, include_geometry_assets=False)
     ir_fdm["study"]["equilibrium_mechanics"] = certified_eq
     rc_fdm, _, _, comb_fdm = run_problem_direct(ir_fdm, expect_ok=False)
-    assert rc_fdm != 0 and "fdm_coupled_spectral_pending_task14" in comb_fdm.lower(), comb_fdm
+    assert rc_fdm != 0 and (
+        "length mismatch" in comb_fdm.lower() or "invalidequilibriummechanicalstate" in comb_fdm.lower()
+    ), comb_fdm
 
     # 5f. Fix Round 1 Targeted Audit Checks (C1 demag=True E2E, C2 weak-block residual unmasking,
     #     C3 non-uniform helical curvature & fail-closed guards, I6 multi-k branch_id)!

@@ -18,14 +18,14 @@
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "planned",
-      "reason": "Congruently scaled 1D-in-z Virieux Floquet-Bloch operator planned in PR-6 part 2 (Task 14)."
+      "status": "implemented",
+      "reason": "Executable congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch multilayer (kx, ky, omega) eigensolver (oneMKL LAPACK zgeev via Fullmag::MklGnuThread, libgomp.so.1 ONLY, exact thin-film/multilayer dynamic demag N_hat_{k,k'}, Melcher K_uu^rot Goldstone preservation, Schur boundary ghost elimination, M_track branch_id) AND 3D Virieux Harmonic Balance driven response (oneMKL PARDISO mtype=13). Double precision only; Float32, DMI, Lebedev4Grid, PlaneStress2D, non-uniform lateral 1D-z eigen, multi-k FrequencyResponse, and uncertified EquilibriumMechanicalStateIR fail closed."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "planned",
-      "reason": "Congruently scaled 1D-in-z Virieux Floquet-Bloch cuSOLVER lane planned in PR-6 part 2 (Task 14); GPU runtime parity not yet qualified."
+      "status": "implemented",
+      "reason": "Executable congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch eigensolver via CUDA 12.6 cusolverDnXgeev (CUDA_C_64F, ZERO silent CPU fallback) AND 3D Virieux Harmonic Balance driven response via NVIDIA cuDSS (CUDSS_C_64F, CUDSS_DATA_INFO==0, CUDSS_DATA_NPIVOTS==0) with receipt-accounted CUDA transfers (floquet_dispersion_1d.cu & crates/fullmag-runner/src/fdm/spectral.rs); identical fail-closed scope as FDM CPU."
     }
   ],
   "equations": [
@@ -38,7 +38,9 @@
         "source-fem-mp-waveguide-2p5d",
         "source-fem-mp-slepc-hbar",
         "source-fem-mp-gpu-cudss",
-        "source-ir-mp-fd"
+        "source-fdm-floquet-1d-cpu",
+        "source-fdm-harmonic-balance-3d",
+        "source-fdm-spectral-gpu"
       ]
     },
     {
@@ -48,7 +50,9 @@
         "source-fem-mp-congruent-scaling",
         "source-fem-mp-slepc-hbar",
         "source-fem-mp-gpu-cudss",
-        "source-ir-mp-fd"
+        "source-fdm-floquet-1d-cpu",
+        "source-fdm-harmonic-balance-3d",
+        "source-fdm-spectral-gpu"
       ]
     },
     {
@@ -58,8 +62,8 @@
         "source-fem-mp-unscale-chi",
         "source-fem-mp-m-track",
         "source-fem-mp-runner-runtime",
-        "source-ir-mp-fd",
-        "source-output-mp-fd",
+        "source-fdm-floquet-1d-cpu",
+        "source-fdm-spectral-runner",
         "source-py-fd-stage"
       ]
     }
@@ -140,18 +144,28 @@
       "responsibility": "Strict EquilibriumMechanicalStateIR validation, coupled FEM CPU/GPU FrequencyResponse and Eigenmodes runtime wiring, and canonical spectral artifact emission."
     },
     {
-      "id": "source-ir-mp-fd",
-      "path": "docs/specs/problem-ir-magnetoelastic-v1.md",
-      "symbol": "DOC-ANCHOR:mel-ir-coupled-frequency-domain",
-      "responsibility": "Planned v2 coupled frequency-domain contract covering FDM 1D-in-z Virieux Floquet-Bloch lane (Task 14).",
-      "evidence_status": "planned_contract"
+      "id": "source-fdm-floquet-1d-cpu",
+      "path": "backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp",
+      "symbol": "solve_floquet_1d_ext",
+      "responsibility": "Congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch multilayer eigensolver (oneMKL LAPACK zgeev), Melcher K_uu^rot, exact 1D-z dynamic demag N_hat_{k,k'}, Schur ghost elimination, unscaled certification, and M_track branch_id."
     },
     {
-      "id": "source-output-mp-fd",
-      "path": "docs/specs/output-naming-policy-magnetoelastic-v1.md",
-      "symbol": "DOC-ANCHOR:mel-output-canonical-fields-and-scalars",
-      "responsibility": "Planned v2 unscaled mode_hybridization_index observable contract for FDM spectral lane (Task 14).",
-      "evidence_status": "planned_contract"
+      "id": "source-fdm-harmonic-balance-3d",
+      "path": "backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp",
+      "symbol": "solve_harmonic_balance_3d",
+      "responsibility": "Congruently-scaled 3D Virieux Harmonic Balance driven-response solver (oneMKL PARDISO mtype=13 CPU / cuDSS GPU dispatch) with unscaled block residual and absorbed power certification."
+    },
+    {
+      "id": "source-fdm-spectral-gpu",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/floquet_dispersion_1d.cu",
+      "symbol": "gpu_cusolver_zgeev_colmajor",
+      "responsibility": "Genuine GPU 1D-in-z Floquet eigensolver via CUDA 12.6 cusolverDnXgeev (CUDA_C_64F) and GPU 3D Harmonic Balance via complex cuDSS (CUDSS_C_64F, NPIVOTS == 0) with receipt-accounted transfers."
+    },
+    {
+      "id": "source-fdm-spectral-runner",
+      "path": "crates/fullmag-runner/src/fdm/spectral.rs",
+      "symbol": "execute_fdm_coupled_eigen",
+      "responsibility": "Production FDM CPU/GPU runner wiring for FdmEigenPlanIR and FdmFrequencyResponsePlanIR, strict EquilibriumMechanicalStateIR validation, independent sector damping policies, and canonical artifact emission."
     }
   ],
   "public_api": {
@@ -163,7 +177,7 @@
         "si_unit": "$1$",
         "validation": "boolean requiring active elasticity",
         "meaning": "enable coupled magnon–polaron eigenproblem",
-        "backend_support": "FEM CPU/GPU (implemented), FDM CPU/GPU (planned Task 14)",
+        "backend_support": "FEM CPU/GPU & FDM CPU/GPU (implemented)",
         "problem_ir": "studies[].eigenmodes.include_mechanics"
       },
       {
@@ -173,7 +187,7 @@
         "si_unit": "$1$",
         "validation": "valid prior coupled relax stage id",
         "meaning": "certified $(\\mathbf{m}_0, \\mathbf{u}_0)$ handoff source",
-        "backend_support": "FEM CPU/GPU (implemented), FDM CPU/GPU (planned Task 14)",
+        "backend_support": "FEM CPU/GPU & FDM CPU/GPU (implemented)",
         "problem_ir": "studies[].eigenmodes.equilibrium_source"
       },
       {
@@ -183,7 +197,7 @@
         "si_unit": "$1$",
         "validation": "boolean requiring active elasticity",
         "meaning": "enable coupled harmonic response and $S_{21}(\\omega)$",
-        "backend_support": "FEM CPU/GPU (implemented), FDM CPU/GPU (planned Task 14)",
+        "backend_support": "FEM CPU/GPU & FDM CPU/GPU (implemented)",
         "problem_ir": "studies[].frequency_response.include_mechanics"
       }
     ]

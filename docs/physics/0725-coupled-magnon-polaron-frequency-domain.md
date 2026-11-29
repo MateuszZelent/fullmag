@@ -31,8 +31,8 @@ hybridized branches via the unscaled phonon participation index $\chi_{\text{ph}
 |---|---|---|---|
 | FEM | CPU | `implemented` | Executable congruently-scaled 3D P1 coupled magnon–polaron `Eigenmodes` & `FrequencyResponse` E2E (airbox Poisson static+dynamic demag, harmonic & IDT drives, multi-$k$ $\mathcal{M}_{\text{track}}$ `branch_id`, multi-window `SLEPc EPS_GNHEP` with Schur $\delta\mathbf{v}$, lossless parallel `MUMPS` Sylvester inertia across `np=1,4`, `oneMKL PARDISO mtype=13`) plus kernel-level 2.5D canonical-$\hat{\mathbf{z}}$ waveguide template (`assemble_waveguide_2p5d_template`). Unsupported options (`fe_order=2`, DMI, Fredkin–Koehler FEM-BEM, oblique roller/LK/PML/SpongeAbl, `PicosecondLaserStrain`, 2.5D E2E dispatch, multi-$k$ `FrequencyResponse`) fail closed. |
 | FEM | GPU | `implemented` | Executable congruently-scaled 3D P1 complex `cuDSS` (`CUDSS_C_64F`, full `CUDSS_PHASE_FACTORIZATION`, `NPIVOTS == 0`) Shift-and-Invert Block-Ritz eigensolver (including lossless Hermitian `cuDSS` Sylvester inertia window slicing) and frequency-sweep driven response E2E (`magnon_polaron_gpu_ritz.cu` & `crates/fullmag-runner/src/fem/magnon_polaron.rs`); identical fail-closed scope as FEM CPU. |
-| FDM | CPU | `planned` | Congruently scaled 1D-in-$z$ Virieux Floquet–Bloch $(k_x, k_y, \omega)$ operator (`MKL zgeev`) planned in PR-6 part 2 (Task 14). |
-| FDM | GPU | `planned` | Congruently scaled 1D-in-$z$ Virieux Floquet–Bloch operator (`cuSOLVER`) planned in PR-6 part 2 (Task 14); GPU runtime parity not yet qualified. |
+| FDM | CPU | `implemented` | Executable congruently-scaled 1D-in-$z$ Virieux staggered Floquet–Bloch multilayer $(k_x, k_y, \omega)$ eigensolver (`oneMKL LAPACK zgeev` via `Fullmag::MklGnuThread`, `libgomp.so.1` ONLY, exact thin-film/multilayer dynamic demag $\widehat{\mathsf{N}}_{k,k'}$, Melcher $\widehat{\mathbf{K}}_{uu}^{\text{rot}}$ Goldstone preservation, Schur boundary ghost elimination, $\mathcal{M}_{\text{track}}$ `branch_id`) AND 3D Virieux Harmonic Balance driven response (`oneMKL PARDISO mtype=13`). Double precision only; `Float32`, DMI, `Lebedev4Grid`, `PlaneStress2D`, non-uniform lateral 1D-$z$ eigen, multi-$k$ `FrequencyResponse`, and uncertified `EquilibriumMechanicalStateIR` fail closed. |
+| FDM | GPU | `implemented` | Executable congruently-scaled 1D-in-$z$ Virieux staggered Floquet–Bloch eigensolver via CUDA 12.6 `cusolverDnXgeev` (`CUDA_C_64F`, ZERO silent CPU fallback) AND 3D Virieux Harmonic Balance driven response via NVIDIA `cuDSS` (`CUDSS_C_64F`, `CUDSS_DATA_INFO == 0`, `CUDSS_DATA_NPIVOTS == 0`) with receipt-accounted CUDA transfers (`floquet_dispersion_1d.cu` & `crates/fullmag-runner/src/fdm/spectral.rs`); identical fail-closed scope as FDM CPU. |
 
 ---
 
@@ -218,9 +218,9 @@ metric $\mathcal{M}_{\text{track}}(\omega_{\text{ref}}) = \operatorname{diag}(\o
 
 | Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
 |---|---|---|---|---|---|---|---|
-| `study.stages.add_eigenmodes.include_mechanics` | `bool` | `False` | $1$ | boolean requiring active elasticity | enable coupled magnon–polaron eigenproblem | FEM CPU/GPU (implemented), FDM CPU/GPU (planned Task 14) | `studies[].eigenmodes.include_mechanics` |
-| `study.stages.add_eigenmodes.equilibrium_source` | `str` | `required` | $1$ | valid prior coupled relax stage id | certified $(\mathbf{m}_0, \mathbf{u}_0)$ handoff source | FEM CPU/GPU (implemented), FDM CPU/GPU (planned Task 14) | `studies[].eigenmodes.equilibrium_source` |
-| `study.stages.add_frequency_response.include_mechanics` | `bool` | `False` | $1$ | boolean requiring active elasticity | enable coupled harmonic response and $S_{21}(\omega)$ | FEM CPU/GPU (implemented), FDM CPU/GPU (planned Task 14) | `studies[].frequency_response.include_mechanics` |
+| `study.stages.add_eigenmodes.include_mechanics` | `bool` | `False` | $1$ | boolean requiring active elasticity | enable coupled magnon–polaron eigenproblem | FEM CPU/GPU & FDM CPU/GPU (implemented) | `studies[].eigenmodes.include_mechanics` |
+| `study.stages.add_eigenmodes.equilibrium_source` | `str` | `required` | $1$ | valid prior coupled relax stage id | certified $(\mathbf{m}_0, \mathbf{u}_0)$ handoff source | FEM CPU/GPU & FDM CPU/GPU (implemented) | `studies[].eigenmodes.equilibrium_source` |
+| `study.stages.add_frequency_response.include_mechanics` | `bool` | `False` | $1$ | boolean requiring active elasticity | enable coupled harmonic response and $S_{21}(\omega)$ | FEM CPU/GPU & FDM CPU/GPU (implemented) | `studies[].frequency_response.include_mechanics` |
 
 ```python
 # %% Coupled magnon-polaron dispersion and driven response around certified equilibrium
@@ -293,8 +293,8 @@ acoustic directional power ratios $b_{\text{ac},2}/a_{\text{ac},1}$ ($Z_{\text{a
   ($\alpha > 0$ or $D_{uu} \neq 0$), requesting `fe_order = 2` (P2), interfacial/bulk DMI,
   hybrid Fredkin–Koehler FEM-BEM demagnetization, oblique `RollerSymmetry` / `LysmerKuhlemeyer` /
   `AdeCfsPml` / `SpongeAbl`, time-domain `PicosecondLaserStrain`, 2.5D waveguide C ABI E2E
-  dispatch on 3D `MeshIR`, multi-$k$ `FrequencyResponse`, `bias_field_sweep`, or invoking FDM
-  coupled frequency-domain execution prior to PR-6 part 2 (Task 14) fails closed with explicit
+  dispatch on 3D `MeshIR`, multi-$k$ `FrequencyResponse`, `bias_field_sweep`, single-precision
+  (`Float32`), or laterally non-uniform 1D-in-$z$ FDM eigenmodes fail closed with explicit
   capability diagnostics.
 
 ---
@@ -340,7 +340,13 @@ The coupled FEM $(k, \omega)$ magnon–polaron solver is implemented in:
 - `backends/fem/gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu` (`solve_magnon_polaron_gpu_block_ritz`, `solve_magnon_polaron_driven_gpu_cudss`, `compute_lossless_sylvester_inertia_cudss`),
 - `crates/fullmag-runner/src/fem/magnon_polaron.rs` (`execute_fem_coupled_magnon_polaron_frequency_response`, `execute_fem_coupled_magnon_polaron_eigen`, strict `EquilibriumMechanicalStateIR` certification).
 
-Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/world.py` (`frequency_response_stage`) and `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` (`apply_Aomega`). The 1D-in-$z$ FDM Virieux Floquet–Bloch lane remains mapped to `DOC-ANCHOR` contracts in `docs/specs/*.md` (`planned_contract`) for Task 14.
+The coupled FDM $(k_x, k_y, \omega)$ 1D-in-$z$ multilayer Virieux Floquet–Bloch eigensolver and
+3D Virieux Harmonic Balance driven-response solver are implemented in:
+- `backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp` (`solve_floquet_1d_ext`, `solve_harmonic_balance_3d`, exact Virieux $\hat{d}_\alpha, \hat{\mu}_\alpha$ symbols, Schur ghost elimination, Melcher $\widehat{\mathbf{K}}_{uu}^{\text{rot}}$, exact layer-averaged 1D-$z$ dynamic demag $\widehat{\mathsf{N}}_{k,k'}$, `oneMKL LAPACK zgeev`, `oneMKL PARDISO mtype=13`),
+- `backends/fdm/gpu/cuda/elastodynamics/floquet_dispersion_1d.cu` (`gpu_cusolver_zgeev_colmajor` via CUDA 12.6 `cusolverDnXgeev` `CUDA_C_64F`, `gpu_cudss_harmonic_balance_sweep` via `cuDSS` `CUDSS_C_64F` with `NPIVOTS == 0` and receipt-accounted CUDA transfers),
+- `crates/fullmag-runner/src/fdm/spectral.rs` (`execute_fdm_coupled_eigen`, `execute_fdm_coupled_frequency_response`, strict `EquilibriumMechanicalStateIR` certification, independent sector damping policies).
+
+Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/world.py` (`frequency_response_stage`) and `backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp` (`apply_Aomega`).
 
 ---
 
@@ -366,8 +372,12 @@ Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/wo
 
 - Lossless Sylvester inertia cannot be applied directly to damped non-Hermitian pencils ($\alpha > 0$
   or $D_{uu} \neq 0$) or frequency-dependent `CFS-PML` eigenproblems.
-- Coupled magnon–polaron $(k, \omega)$ solvers are planned for PR-6 and have no runtime qualification
-  evidence in the PR-1 baseline.
+- Coupled FDM 1D-in-$z$ Floquet–Bloch eigenmodes require laterally uniform $(x, y)$ material stacks
+  with periodic/Floquet lateral boundaries; arbitrary 3D finite-lateral-geometry eigenmodes remain on
+  the FEM lane. Exact 3D Newell demagnetization inside direct sparse FDM 3D Harmonic Balance is
+  bounded to $\le 512$ ferromagnetic cells and fails closed beyond that threshold.
+- Single precision (`Float32`), interfacial/bulk/rotated DMI, `Lebedev4Grid`, `PlaneStress2D`, and
+  multi-$k$ `FrequencyResponse` sweeps fail closed across coupled spectral lanes.
 
 ---
 
@@ -398,5 +408,7 @@ Existing magnetic-only foundations remain in `packages/fullmag-py/src/fullmag/wo
 | `backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.cpp` | `compute_lossless_sylvester_inertia_mumps` | Multi-window `SLEPc EPS_GNHEP`, lossless parallel `MUMPS` Sylvester inertia (`ICNTL(13)=1, 24=1, 35=0`) with static Hessian kernel verification, and CPU `oneMKL PARDISO mtype=13` driven response. | `implemented` |
 | `backends/fem/gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu` | `solve_magnon_polaron_gpu_block_ritz` | GPU complex `cuDSS` (`CUDSS_C_64F`) Shift-and-Invert Block-Ritz eigensolver, lossless Hermitian `cuDSS` Sylvester inertia, and driven frequency sweep (`NPIVOTS == 0`). | `implemented` |
 | `crates/fullmag-runner/src/fem/magnon_polaron.rs` | `execute_fem_coupled_magnon_polaron_frequency_response` | Strict `EquilibriumMechanicalStateIR` certification, coupled FEM CPU/GPU `FrequencyResponse` & `Eigenmodes` execution, and canonical spectral artifact emission. | `implemented` |
-| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-coupled-frequency-domain` | Planned v2 coupled $(k, \omega)$ contract for 1D-in-$z$ FDM Virieux Floquet–Bloch lane (Task 14). | `planned_contract` |
-| `docs/specs/output-naming-policy-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-output-canonical-fields-and-scalars` | Planned v2 unscaled `mode_hybridization_index` ($\chi_{\text{ph}}^{(n)}$) observable contract for FDM spectral lane (Task 14). | `planned_contract` |
+| `backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp` | `solve_floquet_1d_ext` | Congruently-scaled 1D-in-$z$ Virieux staggered Floquet–Bloch multilayer eigensolver (`oneMKL LAPACK zgeev`), Melcher $\widehat{\mathbf{K}}_{uu}^{\text{rot}}$, exact 1D-$z$ dynamic demag $\widehat{\mathsf{N}}_{k,k'}$, Schur ghost elimination, unscaled certification, and $\mathcal{M}_{\text{track}}$ `branch_id`. | `implemented` |
+| `backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp` | `solve_harmonic_balance_3d` | Congruently-scaled 3D Virieux Harmonic Balance driven-response solver (`oneMKL PARDISO mtype=13` CPU / `cuDSS` GPU dispatch) with unscaled block residual and absorbed power certification. | `implemented` |
+| `backends/fdm/gpu/cuda/elastodynamics/floquet_dispersion_1d.cu` | `gpu_cusolver_zgeev_colmajor` | Genuine GPU 1D-in-$z$ Floquet eigensolver via CUDA 12.6 `cusolverDnXgeev` (`CUDA_C_64F`) and GPU 3D Harmonic Balance via complex `cuDSS` (`CUDSS_C_64F`, `NPIVOTS == 0`) with receipt-accounted transfers. | `implemented` |
+| `crates/fullmag-runner/src/fdm/spectral.rs` | `execute_fdm_coupled_eigen` | Production FDM CPU/GPU runner wiring for `FdmEigenPlanIR` and `FdmFrequencyResponsePlanIR`, strict `EquilibriumMechanicalStateIR` validation, independent sector damping policies, and canonical artifact emission. | `implemented` |

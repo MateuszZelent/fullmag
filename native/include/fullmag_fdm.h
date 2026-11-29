@@ -3085,6 +3085,179 @@ int fullmag_fdm_cpu_hpc_advance_hermite_stages_v1(
     double rtol_u,
     double *out_eta_u);
 
+/* ============================================================================
+ * Append-only Task 14 FDM Spectral Solvers ABI (v1)
+ *   - 1D-in-z Virieux Floquet-Bloch multilayer eigensolver (MKL zgeev / cusolverDnXgeev)
+ *   - 3D Virieux Harmonic Balance driven response (MKL PARDISO mtype=13 / cuDSS CUDSS_C_64F)
+ * ============================================================================ */
+
+#define FULLMAG_FDM_FLOQUET_1D_EXT_ABI_V1 1u
+#define FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1 1u
+
+typedef struct fullmag_fdm_floquet_1d_layer_v1 {
+    double m0[3];
+    double eps0_voigt[6];
+    double rot0_xyz[3];
+    double ms_a_m;
+    double aex_j_m;
+    double aex_z_plus;
+    double alpha_llg;
+    double h_ext[3];
+    double ku1_j_m3;
+    double ku2_j_m3;
+    double anis_u[3];
+    double kc1_j_m3;
+    double kc2_j_m3;
+    double kc3_j_m3;
+    double cubic_c1[3];
+    double cubic_c2[3];
+    double cubic_c3[3];
+    double c_voigt_lab[36];
+    double eta_kv_voigt_lab[36];
+    double rho_kg_m3;
+    double eta_mass_1_s;
+    double beta_k_s;
+    double b1_pa;
+    double b2_pa;
+    double b3_pa;
+    double b4_pa;
+    double iso_b_pa;
+    double delta_kc1_ms_j_m3;
+    double crystal_rot_row_major[9];
+    uint32_t mel_law_kind;
+    uint32_t is_ferromagnet;
+    uint32_t include_rotation;
+    uint32_t aniso_ref_stress_free;
+    uint32_t has_uniaxial;
+    uint32_t has_cubic;
+} fullmag_fdm_floquet_1d_layer_v1;
+
+typedef struct fullmag_fdm_floquet_1d_ext_desc_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t nz;
+    uint32_t use_gpu;
+    uint32_t include_demag;
+    uint32_t include_exchange;
+    uint32_t include_mechanics;
+    uint32_t periodic_z;
+    uint32_t bc_z_minus;
+    uint32_t bc_z_plus;
+    uint32_t target_kind;
+    uint32_t requested_mode_count;
+    uint32_t k_point_count;
+    uint32_t include_k_rot_uu;
+    double dx_m;
+    double dy_m;
+    double dz_m;
+    double gamma0_m_a_s;
+    double lk_impedance_z_minus[3];
+    double lk_impedance_z_plus[3];
+    double target_omega_rad_s;
+    double omega_min_rad_s;
+    double omega_max_rad_s;
+    double modal_residual_tol;
+    const fullmag_fdm_floquet_1d_layer_v1 *layers;
+    const double *k_vectors_rad_per_m;
+} fullmag_fdm_floquet_1d_ext_desc_v1;
+
+typedef struct fullmag_fdm_floquet_1d_ext_result_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t capacity_modes_per_k;
+    uint32_t mode_stride_doubles;
+    double *out_omega_re_rad_s;
+    double *out_omega_im_rad_s;
+    double *out_chi_ph;
+    double *out_eps_q;
+    double *out_eps_u;
+    double *out_eps_v;
+    double *out_max_block_residual;
+    uint32_t *out_branch_id;
+    uint32_t *out_modes_found_per_k;
+    double *out_modes_q_u_re_im;
+    uint32_t out_used_gpu;
+    uint32_t out_n_q_dof;
+    uint32_t out_n_u_dof;
+    uint32_t out_total_modes_found;
+    double out_raw_si_scale_ratio;
+    double out_scaled_scale_ratio;
+} fullmag_fdm_floquet_1d_ext_result_v1;
+
+typedef struct fullmag_fdm_harmonic_balance_3d_desc_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    const fullmag_fdm_elastodynamics_desc_v1 *mech_desc;
+    const fullmag_fdm_elastodynamics_ext_desc_v1 *mech_ext;
+    uint32_t use_gpu;
+    uint32_t include_demag;
+    uint32_t include_exchange;
+    uint32_t include_mechanics;
+    uint32_t include_mag_damping;
+    uint32_t include_mech_damping;
+    uint32_t freq_count;
+    uint32_t pad0;
+    double gamma0_m_a_s;
+    double k_vector_rad_per_m[3];
+    double h_ext_a_m[3];
+    double h_rf_re_a_m[3];
+    double h_rf_im_a_m[3];
+    const double *m0_aos;
+    const double *u0_cell_aos;
+    const double *ms_cell;
+    const double *aex_cell;
+    const double *alpha_cell;
+    const double *h_ext_cell_aos;
+    const double *h_rf_cell_re_im;
+    const double *ku1_cell;
+    const double *ku2_cell;
+    const double *anis_u_cell_aos;
+    const double *kc1_cell;
+    const double *kc2_cell;
+    const double *kc3_cell;
+    const double *cubic_c1_cell_aos;
+    const double *cubic_c2_cell_aos;
+    const double *cubic_c3_cell_aos;
+    const double *frequencies_hz;
+} fullmag_fdm_harmonic_balance_3d_desc_v1;
+
+typedef struct fullmag_fdm_harmonic_balance_3d_result_v1 {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t freq_count;
+    uint32_t n_cells;
+    double *out_m_complex_re_im;
+    double *out_q_complex_re_im;
+    double *out_mean_delta_u_re_im;
+    double *out_disp_amplitude_m;
+    double *out_absorbed_power_w;
+    double *out_eps_q;
+    double *out_eps_u;
+    double *out_max_block_residual;
+    uint64_t out_cudss_npivots_total;
+    uint32_t out_used_gpu;
+    uint32_t out_n_q_dof;
+    uint32_t out_n_u_dof;
+    uint32_t out_n_ghost_dof;
+} fullmag_fdm_harmonic_balance_3d_result_v1;
+
+int fullmag_fdm_solve_floquet_1d_ext_v1(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 *desc,
+    fullmag_fdm_floquet_1d_ext_result_v1 *out,
+    char *err_buf,
+    uint64_t err_cap);
+
+int fullmag_fdm_solve_harmonic_balance_3d_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    char *err_buf,
+    uint64_t err_cap);
+
+int fullmag_fdm_spectral_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

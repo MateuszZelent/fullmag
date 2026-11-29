@@ -5,6 +5,7 @@ pub(crate) mod gpu;
 pub(crate) mod live_layout;
 pub(crate) mod multilayer;
 pub(crate) mod schedules;
+pub(crate) mod spectral;
 
 #[cfg(feature = "cuda")]
 use crate::types::FdmFftExecutionProvenance;

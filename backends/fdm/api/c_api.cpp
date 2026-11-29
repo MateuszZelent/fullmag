@@ -13,6 +13,7 @@
 #include "../gpu/cuda/integrators/fsal_policy.hpp"
 #include "../gpu/cuda/runtime/step_transaction_controller.hpp"
 #include "../cpu/elastodynamics/elastodynamics_cpu.hpp"
+#include "../cpu/elastodynamics/floquet_dispersion_1d.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -5137,6 +5138,70 @@ int fullmag_fdm_cpu_hpc_probe_v1(
     }
     std::string json_str, err_str;
     if (!fullmag::fdm::cpu::cpu_hpc_run_probe(case_name, json_str, err_str)) {
+        const size_t n = std::min<size_t>(err_str.size(), static_cast<size_t>(out_cap - 1u));
+        std::memcpy(out_json, err_str.data(), n);
+        out_json[n] = '\0';
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (json_str.size() + 1u > out_cap) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    std::memcpy(out_json, json_str.data(), json_str.size() + 1u);
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_solve_floquet_1d_ext_v1(
+    const fullmag_fdm_floquet_1d_ext_desc_v1 *desc,
+    fullmag_fdm_floquet_1d_ext_result_v1 *out,
+    char *err_buf,
+    uint64_t err_cap)
+{
+    if (desc == nullptr || out == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    std::string err_str;
+    if (!fullmag::fdm::spectral::solve_floquet_1d_ext(*desc, *out, err_str)) {
+        if (err_buf != nullptr && err_cap > 0u) {
+            const size_t n = std::min<size_t>(err_str.size(), static_cast<size_t>(err_cap - 1u));
+            std::memcpy(err_buf, err_str.data(), n);
+            err_buf[n] = '\0';
+        }
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_solve_harmonic_balance_3d_v1(
+    const fullmag_fdm_harmonic_balance_3d_desc_v1 *desc,
+    fullmag_fdm_harmonic_balance_3d_result_v1 *out,
+    char *err_buf,
+    uint64_t err_cap)
+{
+    if (desc == nullptr || out == nullptr) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    std::string err_str;
+    if (!fullmag::fdm::spectral::solve_harmonic_balance_3d(*desc, *out, err_str)) {
+        if (err_buf != nullptr && err_cap > 0u) {
+            const size_t n = std::min<size_t>(err_str.size(), static_cast<size_t>(err_cap - 1u));
+            std::memcpy(err_buf, err_str.data(), n);
+            err_buf[n] = '\0';
+        }
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+}
+
+int fullmag_fdm_spectral_probe_v1(
+    const char *case_name,
+    char *out_json,
+    uint64_t out_cap)
+{
+    if (case_name == nullptr || out_json == nullptr || out_cap == 0u) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    std::string json_str, err_str;
+    if (!fullmag::fdm::spectral::run_fdm_spectral_probe(case_name, json_str, err_str)) {
         const size_t n = std::min<size_t>(err_str.size(), static_cast<size_t>(out_cap - 1u));
         std::memcpy(out_json, err_str.data(), n);
         out_json[n] = '\0';

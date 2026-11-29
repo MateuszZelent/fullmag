@@ -1344,11 +1344,15 @@ pub(crate) fn continuation_source_from_backend_plan(
         BackendPlanIR::Fem(plan) => ContinuationSource::Fem(plan.mesh.clone()),
         BackendPlanIR::FemEigen(plan) => ContinuationSource::Fem(plan.mesh.clone()),
         BackendPlanIR::FemFrequencyResponse(plan) => ContinuationSource::Fem(plan.mesh.clone()),
-        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
-            ContinuationSource::Unsupported(
-                "UnsupportedCapability(\"fdm_coupled_spectral_pending_task14\"): coupled FDM spectral continuation is pending Task 14"
-                    .to_string(),
-            )
+        BackendPlanIR::FdmEigen(plan) => match fdm_continuation_identity(&plan.fdm_base) {
+            Ok(identity) => ContinuationSource::Fdm(identity),
+            Err(error) => ContinuationSource::Unsupported(error.to_string()),
+        },
+        BackendPlanIR::FdmFrequencyResponse(plan) => {
+            match fdm_continuation_identity(&plan.fdm_base) {
+                Ok(identity) => ContinuationSource::Fdm(identity),
+                Err(error) => ContinuationSource::Unsupported(error.to_string()),
+            }
         }
     }
 }
@@ -1416,8 +1420,22 @@ pub(crate) fn resample_continuation_if_cross_backend(
     match (source, &next_plan.backend_plan) {
         (_, BackendPlanIR::AntennaRetainedCurrentFieldInspection(_) | BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | BackendPlanIR::AntennaRetainedPreparationFieldInspection(_)) => bail!("retained-current H-only inspection cannot receive magnetic continuation state"),
         (_, BackendPlanIR::AntennaFieldOnly(_)) => bail!("field_only cannot receive magnetic continuation state"),
+        (ContinuationSource::Fdm(source_identity), BackendPlanIR::FdmEigen(target)) => {
+            let target_identity = fdm_continuation_identity(&target.fdm_base)?;
+            if *source_identity != target_identity {
+                bail!("FDM → FDM eigenmode continuation requires identical magnetic grid identity");
+            }
+            Ok(None)
+        }
+        (ContinuationSource::Fdm(source_identity), BackendPlanIR::FdmFrequencyResponse(target)) => {
+            let target_identity = fdm_continuation_identity(&target.fdm_base)?;
+            if *source_identity != target_identity {
+                bail!("FDM → FDM frequency-response continuation requires identical magnetic grid identity");
+            }
+            Ok(None)
+        }
         (_, BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_)) => {
-            bail!("UnsupportedCapability(\"fdm_coupled_spectral_pending_task14\"): coupled FDM spectral execution is pending Task 14")
+            bail!("Cross-backend continuation into FDM coupled spectral stages is not supported")
         }
         (ContinuationSource::Fdm(_), BackendPlanIR::Fem(_))
         | (ContinuationSource::Fdm(_), BackendPlanIR::FemEigen(_))

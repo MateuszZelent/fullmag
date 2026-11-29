@@ -16,6 +16,7 @@ set(FDM_SOURCES
     cpu/elastodynamics/cpu_hpc_workspace.cpp
     cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp
     cpu/elastodynamics/mpi_halo_exchange.cpp
+    cpu/elastodynamics/floquet_dispersion_1d.cpp
     gpu/cuda/transport/layout_abi_v1.cpp
     gpu/cuda/transport/checkpoint_abi_v1.cpp
     gpu/cuda/transport/charge/checkpoint_codec.cpp
@@ -76,6 +77,7 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/elastodynamics/absorbers_drives_fdt.cu
         gpu/cuda/elastodynamics/elastic_cudss_solver.cu
         gpu/cuda/elastodynamics/geometric_mg_and_spectral_pcg.cu
+        gpu/cuda/elastodynamics/floquet_dispersion_1d.cu
     )
 else()
     list(APPEND FDM_SOURCES
@@ -259,6 +261,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         cpu/elastodynamics/cpu_hpc_workspace.cpp
         cpu/elastodynamics/mkl_pardiso_elastic_solver.cpp
         cpu/elastodynamics/mpi_halo_exchange.cpp
+        cpu/elastodynamics/floquet_dispersion_1d.cpp
         APPEND PROPERTY COMPILE_OPTIONS -Wall -Wextra -Wpedantic -Werror
     )
 endif()
@@ -285,6 +288,7 @@ if(FULLMAG_ENABLE_CUDA)
         CUDA::cufft
         CUDA::cublas
         CUDA::cusparse
+        CUDA::cusolver
     )
     if(FULLMAG_FDM_CUDSS_SUPPORTED)
         target_include_directories(fullmag_fdm PRIVATE "${FULLMAG_FDM_CUDSS_INCLUDE_DIR}")

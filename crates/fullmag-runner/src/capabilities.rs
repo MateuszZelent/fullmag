@@ -1289,6 +1289,34 @@ pub(crate) fn capabilities_for_fem_eigen_engine(engine: FemEngine) -> BackendCap
     align_compatibility_registry_to_final_engine(capabilities)
 }
 
+pub(crate) fn capabilities_for_fdm_eigen_engine(
+    engine: FdmEngine,
+    precision: fullmag_ir::ExecutionPrecision,
+) -> BackendCapabilities {
+    let mut capabilities = capabilities_for_fdm_engine_with_precision(
+        engine,
+        FdmCapabilityProfile::SingleGrid,
+        precision,
+    );
+    capabilities.supports_coupled_eigenmodes = precision == fullmag_ir::ExecutionPrecision::Double;
+    align_compatibility_registry_to_final_engine(capabilities)
+}
+
+pub(crate) fn capabilities_for_fdm_frequency_response_engine(
+    engine: FdmEngine,
+    precision: fullmag_ir::ExecutionPrecision,
+) -> BackendCapabilities {
+    let mut capabilities = capabilities_for_fdm_engine_with_precision(
+        engine,
+        FdmCapabilityProfile::SingleGrid,
+        precision,
+    );
+    let is_double = precision == fullmag_ir::ExecutionPrecision::Double;
+    capabilities.supports_frequency_response = is_double;
+    capabilities.supports_frequency_domain_elastodynamics = is_double;
+    align_compatibility_registry_to_final_engine(capabilities)
+}
+
 pub(crate) fn capabilities_for_fem_frequency_response_validation_engine(
     engine: FemEngine,
 ) -> BackendCapabilities {

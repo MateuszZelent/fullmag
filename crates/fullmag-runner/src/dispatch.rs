@@ -1567,8 +1567,25 @@ pub(crate) fn resolve_with_registry_for_plan(
             BackendPlanIR::FemFrequencyResponse(_) => {
                 resolve_fem_engine_with_registry(problem, registry, explicit_selection, None, false)
             }
-            BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
-                Err(crate::fdm_coupled_spectral_pending_task14())
+            BackendPlanIR::FdmEigen(fdm_eigen) => {
+                crate::fdm::spectral::validate_fdm_eigen_execution_support(fdm_eigen)?;
+                resolve_fdm_engine_with_registry(
+                    problem,
+                    registry,
+                    explicit_selection,
+                    Some(&fdm_eigen.fdm_base),
+                    None,
+                )
+            }
+            BackendPlanIR::FdmFrequencyResponse(fdm_fr) => {
+                crate::fdm::spectral::validate_fdm_frequency_response_execution_support(fdm_fr)?;
+                resolve_fdm_engine_with_registry(
+                    problem,
+                    registry,
+                    explicit_selection,
+                    Some(&fdm_fr.fdm_base),
+                    None,
+                )
             }
             BackendPlanIR::AntennaExternalLeadInspection(inspection) => {
                 resolve_antenna_inspection_runtime(inspection, Some(registry))
@@ -1667,8 +1684,39 @@ pub(crate) fn resolve_with_registry_for_plan(
                     fem_crossover_decision: None,
                 })
             }
-            BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
-                Err(crate::fdm_coupled_spectral_pending_task14())
+            BackendPlanIR::FdmEigen(fdm_eigen) => {
+                crate::fdm::spectral::validate_fdm_eigen_execution_support(fdm_eigen)?;
+                let resolution = resolve_fdm_engine_with_trail(problem)?;
+                Ok(DispatchEngineResolution {
+                    engine: DispatchEngine::Fdm(resolution.engine),
+                    fallback: resolution.fallback,
+                    runtime_family: None,
+                    worker: None,
+                    resolved_backend: "fdm".to_string(),
+                    resolved_device: match resolution.engine {
+                        FdmEngine::CudaFdm => "gpu".to_string(),
+                        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => "cpu".to_string(),
+                    },
+                    resolved_precision: runtime_precision(problem).to_string(),
+                    fem_crossover_decision: None,
+                })
+            }
+            BackendPlanIR::FdmFrequencyResponse(fdm_fr) => {
+                crate::fdm::spectral::validate_fdm_frequency_response_execution_support(fdm_fr)?;
+                let resolution = resolve_fdm_engine_with_trail(problem)?;
+                Ok(DispatchEngineResolution {
+                    engine: DispatchEngine::Fdm(resolution.engine),
+                    fallback: resolution.fallback,
+                    runtime_family: None,
+                    worker: None,
+                    resolved_backend: "fdm".to_string(),
+                    resolved_device: match resolution.engine {
+                        FdmEngine::CudaFdm => "gpu".to_string(),
+                        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => "cpu".to_string(),
+                    },
+                    resolved_precision: runtime_precision(problem).to_string(),
+                    fem_crossover_decision: None,
+                })
             }
             BackendPlanIR::AntennaExternalLeadInspection(inspection) => {
                 resolve_antenna_inspection_runtime(inspection, None)
@@ -1685,6 +1733,21 @@ pub(crate) fn resolve_with_registry_for_plan(
         crate::validate_execution_plan_mechanics_support(plan)?;
     }
     Ok(resolved)
+}
+
+pub(crate) fn resolve_fdm_spectral_use_gpu(
+    problem: &ProblemIR,
+    precision: fullmag_ir::ExecutionPrecision,
+) -> Result<bool, RunError> {
+    if precision != fullmag_ir::ExecutionPrecision::Double {
+        return Err(RunError {
+            message: "UnsupportedPrecision(\"fdm_coupled_spectral_requires_double\"): coupled FDM \
+                      spectral solvers require double precision"
+                .to_string(),
+        });
+    }
+    let resolution = resolve_fdm_engine_with_trail(problem)?;
+    Ok(matches!(resolution.engine, FdmEngine::CudaFdm))
 }
 
 pub(crate) fn resolve_fem_engine_for_plan_with_trail(

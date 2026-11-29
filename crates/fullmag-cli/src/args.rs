@@ -255,6 +255,12 @@ pub(crate) enum Command {
         #[arg(long)]
         case: String,
     },
+    /// Execute a kernel-level verification probe on the coupled FDM spectral solvers (Task 14).
+    #[command(name = "fdm-spectral-probe", hide = true)]
+    FdmSpectralProbe {
+        #[arg(long)]
+        case: String,
+    },
     /// Resume an exact FDM CPU checkpoint, including Frozen Spins state.
     ResumeJson {
         /// Canonical ProblemIR JSON used to recreate and validate the plan.

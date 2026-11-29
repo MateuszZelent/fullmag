@@ -106,6 +106,7 @@ pub use dispatch::{stage_step_time_frame, StageStepTimeFrame};
 pub mod eigen;
 mod fdm;
 pub use fdm::live_layout::{live_fdm_grid_layout, live_fdm_multilayer_grid_layout};
+pub use fdm::spectral::run_fdm_spectral_probe;
 mod accepted_materialization;
 pub use accepted_materialization::{
     accepted_observation_quantity_ids, capture_solver_observables,
@@ -2730,6 +2731,7 @@ pub(crate) fn field_only_plan_not_executable_as_llg() -> RunError {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn fdm_coupled_spectral_pending_task14() -> RunError {
     RunError {
         message: "UnsupportedCapability(\"fdm_coupled_spectral_pending_task14\"): coupled FDM eigenmodes / frequency_response runtime execution is pending Task 14".to_string(),
@@ -2830,8 +2832,11 @@ pub fn validate_execution_plan_mechanics_support(
         BackendPlanIR::FemFrequencyResponse(fr) => {
             validate_fem_frequency_response_mechanics_execution_support(fr)
         }
-        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
-            Err(fdm_coupled_spectral_pending_task14())
+        BackendPlanIR::FdmEigen(eigen) => {
+            fdm::spectral::validate_fdm_eigen_execution_support(eigen)
+        }
+        BackendPlanIR::FdmFrequencyResponse(fr) => {
+            fdm::spectral::validate_fdm_frequency_response_execution_support(fr)
         }
         BackendPlanIR::AntennaFieldOnly(_)
         | BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
@@ -4264,8 +4269,15 @@ fn run_planned_problem_with_artifact_context(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
-        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
-            Err(fdm_coupled_spectral_pending_task14())
+        BackendPlanIR::FdmEigen(eigen) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
+            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu)
+        }
+        BackendPlanIR::FdmFrequencyResponse(response) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, response.fdm_base.precision)?;
+            fdm::spectral::execute_fdm_coupled_frequency_response(response, use_gpu, output_dir)
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
             let stage_context =
@@ -4929,8 +4941,15 @@ fn run_planned_problem_with_callback_artifact_context(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
-        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
-            Err(fdm_coupled_spectral_pending_task14())
+        BackendPlanIR::FdmEigen(eigen) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
+            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu)
+        }
+        BackendPlanIR::FdmFrequencyResponse(response) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, response.fdm_base.precision)?;
+            fdm::spectral::execute_fdm_coupled_frequency_response(response, use_gpu, output_dir)
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
@@ -5625,8 +5644,15 @@ fn run_planned_problem_with_live_preview_artifact_context(
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
-        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
-            Err(fdm_coupled_spectral_pending_task14())
+        BackendPlanIR::FdmEigen(eigen) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, eigen.fdm_base.precision)?;
+            fdm::spectral::execute_fdm_coupled_eigen(eigen, use_gpu)
+        }
+        BackendPlanIR::FdmFrequencyResponse(response) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, response.fdm_base.precision)?;
+            fdm::spectral::execute_fdm_coupled_frequency_response(response, use_gpu, output_dir)
         }
         BackendPlanIR::FemFrequencyResponse(response) => {
             frequency_response::execute_fem_frequency_response_validation_with_artifact_context(
@@ -6433,9 +6459,15 @@ pub fn snapshot_planned_problem_preview(
                 "interactive preview snapshot is not supported for FEM frequency-response plans"
                     .to_string(),
         }),
-        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
-            Err(fdm_coupled_spectral_pending_task14())
-        }
+        BackendPlanIR::FdmEigen(_) => Err(RunError {
+            message: "interactive preview snapshot is not supported for FDM eigenmode plans"
+                .to_string(),
+        }),
+        BackendPlanIR::FdmFrequencyResponse(_) => Err(RunError {
+            message:
+                "interactive preview snapshot is not supported for FDM frequency-response plans"
+                    .to_string(),
+        }),
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
@@ -6492,9 +6524,15 @@ pub fn snapshot_planned_problem_vector_fields(
                 "interactive vector-field snapshots are not supported for FEM frequency-response plans"
                     .to_string(),
         }),
-        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
-            Err(fdm_coupled_spectral_pending_task14())
-        }
+        BackendPlanIR::FdmEigen(_) => Err(RunError {
+            message: "interactive vector-field snapshots are not supported for FDM eigenmode plans"
+                .to_string(),
+        }),
+        BackendPlanIR::FdmFrequencyResponse(_) => Err(RunError {
+            message:
+                "interactive vector-field snapshots are not supported for FDM frequency-response plans"
+                    .to_string(),
+        }),
         BackendPlanIR::AntennaExternalLeadInspection(_) => {
             Err(antenna_plan_requires_dedicated_inspection())
         }
@@ -6875,8 +6913,45 @@ pub fn resolve_planned_runtime_engine(
                 accelerator: accelerator.to_string(),
             })
         }
-        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
-            Err(fdm_coupled_spectral_pending_task14())
+        BackendPlanIR::FdmEigen(fdm_eigen) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, fdm_eigen.fdm_base.precision)?;
+            Ok(RuntimeEngineInfo {
+                backend_family: "fdm_eigen".to_string(),
+                engine_id: if use_gpu {
+                    "fdm_cuda"
+                } else {
+                    "fdm_cpu_native_hpc"
+                }
+                .to_string(),
+                engine_label: if use_gpu {
+                    "GPU FDM Virieux Floquet-Bloch (cuSOLVER)"
+                } else {
+                    "CPU FDM Virieux Floquet-Bloch (oneMKL LAPACK)"
+                }
+                .to_string(),
+                accelerator: if use_gpu { "gpu" } else { "cpu" }.to_string(),
+            })
+        }
+        BackendPlanIR::FdmFrequencyResponse(fdm_fr) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, fdm_fr.fdm_base.precision)?;
+            Ok(RuntimeEngineInfo {
+                backend_family: "fdm_frequency_response".to_string(),
+                engine_id: if use_gpu {
+                    "fdm_cuda"
+                } else {
+                    "fdm_cpu_native_hpc"
+                }
+                .to_string(),
+                engine_label: if use_gpu {
+                    "GPU FDM 3D Harmonic Balance (cuDSS C64F)"
+                } else {
+                    "CPU FDM 3D Harmonic Balance (oneMKL PARDISO)"
+                }
+                .to_string(),
+                accelerator: if use_gpu { "gpu" } else { "cpu" }.to_string(),
+            })
         }
     }
 }
@@ -7089,8 +7164,32 @@ pub fn resolve_planned_runtime_capabilities(
                 ),
             ))
         }
-        BackendPlanIR::FdmEigen(_) | BackendPlanIR::FdmFrequencyResponse(_) => {
-            Err(fdm_coupled_spectral_pending_task14())
+        BackendPlanIR::FdmEigen(fdm_eigen) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, fdm_eigen.fdm_base.precision)?;
+            let engine = if use_gpu {
+                dispatch::FdmEngine::CudaFdm
+            } else {
+                dispatch::FdmEngine::CpuNativeHpc
+            };
+            Ok(mark_study_quantity_registry_as_resolved_plan(
+                capabilities::capabilities_for_fdm_eigen_engine(engine, fdm_eigen.fdm_base.precision),
+            ))
+        }
+        BackendPlanIR::FdmFrequencyResponse(fdm_fr) => {
+            let use_gpu =
+                dispatch::resolve_fdm_spectral_use_gpu(problem, fdm_fr.fdm_base.precision)?;
+            let engine = if use_gpu {
+                dispatch::FdmEngine::CudaFdm
+            } else {
+                dispatch::FdmEngine::CpuNativeHpc
+            };
+            Ok(mark_study_quantity_registry_as_resolved_plan(
+                capabilities::capabilities_for_fdm_frequency_response_engine(
+                    engine,
+                    fdm_fr.fdm_base.precision,
+                ),
+            ))
         }
     }
 }

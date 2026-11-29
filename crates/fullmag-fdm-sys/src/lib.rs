@@ -2860,6 +2860,183 @@ extern "C" {
         rtol_u: f64,
         out_eta_u: *mut f64,
     ) -> i32;
+    pub fn fullmag_fdm_solve_floquet_1d_ext_v1(
+        desc: *const fullmag_fdm_floquet_1d_ext_desc_v1,
+        out: *mut fullmag_fdm_floquet_1d_ext_result_v1,
+        err_buf: *mut c_char,
+        err_cap: u64,
+    ) -> i32;
+    pub fn fullmag_fdm_solve_harmonic_balance_3d_v1(
+        desc: *const fullmag_fdm_harmonic_balance_3d_desc_v1,
+        out: *mut fullmag_fdm_harmonic_balance_3d_result_v1,
+        err_buf: *mut c_char,
+        err_cap: u64,
+    ) -> i32;
+    pub fn fullmag_fdm_spectral_probe_v1(
+        case_name: *const c_char,
+        out_json: *mut c_char,
+        out_cap: u64,
+    ) -> i32;
+}
+
+pub const FULLMAG_FDM_FLOQUET_1D_EXT_ABI_V1: u32 = 1;
+pub const FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_floquet_1d_layer_v1 {
+    pub m0: [f64; 3],
+    pub eps0_voigt: [f64; 6],
+    pub rot0_xyz: [f64; 3],
+    pub ms_a_m: f64,
+    pub aex_j_m: f64,
+    pub aex_z_plus: f64,
+    pub alpha_llg: f64,
+    pub h_ext: [f64; 3],
+    pub ku1_j_m3: f64,
+    pub ku2_j_m3: f64,
+    pub anis_u: [f64; 3],
+    pub kc1_j_m3: f64,
+    pub kc2_j_m3: f64,
+    pub kc3_j_m3: f64,
+    pub cubic_c1: [f64; 3],
+    pub cubic_c2: [f64; 3],
+    pub cubic_c3: [f64; 3],
+    pub c_voigt_lab: [f64; 36],
+    pub eta_kv_voigt_lab: [f64; 36],
+    pub rho_kg_m3: f64,
+    pub eta_mass_1_s: f64,
+    pub beta_k_s: f64,
+    pub b1_pa: f64,
+    pub b2_pa: f64,
+    pub b3_pa: f64,
+    pub b4_pa: f64,
+    pub iso_b_pa: f64,
+    pub delta_kc1_ms_j_m3: f64,
+    pub crystal_rot_row_major: [f64; 9],
+    pub mel_law_kind: u32,
+    pub is_ferromagnet: u32,
+    pub include_rotation: u32,
+    pub aniso_ref_stress_free: u32,
+    pub has_uniaxial: u32,
+    pub has_cubic: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_floquet_1d_ext_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub nz: u32,
+    pub use_gpu: u32,
+    pub include_demag: u32,
+    pub include_exchange: u32,
+    pub include_mechanics: u32,
+    pub periodic_z: u32,
+    pub bc_z_minus: u32,
+    pub bc_z_plus: u32,
+    pub target_kind: u32,
+    pub requested_mode_count: u32,
+    pub k_point_count: u32,
+    pub include_k_rot_uu: u32,
+    pub dx_m: f64,
+    pub dy_m: f64,
+    pub dz_m: f64,
+    pub gamma0_m_a_s: f64,
+    pub lk_impedance_z_minus: [f64; 3],
+    pub lk_impedance_z_plus: [f64; 3],
+    pub target_omega_rad_s: f64,
+    pub omega_min_rad_s: f64,
+    pub omega_max_rad_s: f64,
+    pub modal_residual_tol: f64,
+    pub layers: *const fullmag_fdm_floquet_1d_layer_v1,
+    pub k_vectors_rad_per_m: *const f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_floquet_1d_ext_result_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub capacity_modes_per_k: u32,
+    pub mode_stride_doubles: u32,
+    pub out_omega_re_rad_s: *mut f64,
+    pub out_omega_im_rad_s: *mut f64,
+    pub out_chi_ph: *mut f64,
+    pub out_eps_q: *mut f64,
+    pub out_eps_u: *mut f64,
+    pub out_eps_v: *mut f64,
+    pub out_max_block_residual: *mut f64,
+    pub out_branch_id: *mut u32,
+    pub out_modes_found_per_k: *mut u32,
+    pub out_modes_q_u_re_im: *mut f64,
+    pub out_used_gpu: u32,
+    pub out_n_q_dof: u32,
+    pub out_n_u_dof: u32,
+    pub out_total_modes_found: u32,
+    pub out_raw_si_scale_ratio: f64,
+    pub out_scaled_scale_ratio: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_harmonic_balance_3d_desc_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub mech_desc: *const fullmag_fdm_elastodynamics_desc_v1,
+    pub mech_ext: *const fullmag_fdm_elastodynamics_ext_desc_v1,
+    pub use_gpu: u32,
+    pub include_demag: u32,
+    pub include_exchange: u32,
+    pub include_mechanics: u32,
+    pub include_mag_damping: u32,
+    pub include_mech_damping: u32,
+    pub freq_count: u32,
+    pub pad0: u32,
+    pub gamma0_m_a_s: f64,
+    pub k_vector_rad_per_m: [f64; 3],
+    pub h_ext_a_m: [f64; 3],
+    pub h_rf_re_a_m: [f64; 3],
+    pub h_rf_im_a_m: [f64; 3],
+    pub m0_aos: *const f64,
+    pub u0_cell_aos: *const f64,
+    pub ms_cell: *const f64,
+    pub aex_cell: *const f64,
+    pub alpha_cell: *const f64,
+    pub h_ext_cell_aos: *const f64,
+    pub h_rf_cell_re_im: *const f64,
+    pub ku1_cell: *const f64,
+    pub ku2_cell: *const f64,
+    pub anis_u_cell_aos: *const f64,
+    pub kc1_cell: *const f64,
+    pub kc2_cell: *const f64,
+    pub kc3_cell: *const f64,
+    pub cubic_c1_cell_aos: *const f64,
+    pub cubic_c2_cell_aos: *const f64,
+    pub cubic_c3_cell_aos: *const f64,
+    pub frequencies_hz: *const f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fdm_harmonic_balance_3d_result_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub freq_count: u32,
+    pub n_cells: u32,
+    pub out_m_complex_re_im: *mut f64,
+    pub out_q_complex_re_im: *mut f64,
+    pub out_mean_delta_u_re_im: *mut f64,
+    pub out_disp_amplitude_m: *mut f64,
+    pub out_absorbed_power_w: *mut f64,
+    pub out_eps_q: *mut f64,
+    pub out_eps_u: *mut f64,
+    pub out_max_block_residual: *mut f64,
+    pub out_cudss_npivots_total: u64,
+    pub out_used_gpu: u32,
+    pub out_n_q_dof: u32,
+    pub out_n_u_dof: u32,
+    pub out_n_ghost_dof: u32,
 }
 
 #[cfg(test)]

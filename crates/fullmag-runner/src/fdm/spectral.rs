@@ -1,0 +1,1640 @@
+//! Coupled FDM (kx, ky, omega) 1D-in-z Multilayer Virieux Floquet-Bloch Eigensolver
+//! and 3D Virieux Harmonic Balance Driven Frequency-Response Solver (Task 14).
+//!
+//! Connects `FdmEigenPlanIR` and `FdmFrequencyResponsePlanIR` to the native congruently-scaled
+//! FDM spectral C ABI (`fullmag_fdm_solve_floquet_1d_ext_v1`, `fullmag_fdm_solve_harmonic_balance_3d_v1`)
+//! on BOTH:
+//!   - FDM CPU (`oneMKL LAPACK zgeev` + `oneMKL PARDISO mtype=13`, GNU `libgomp.so.1` ONLY)
+//!   - FDM GPU (`cusolverDnXgeev` `CUDA_C_64F` + `cuDSS` `CUDSS_C_64F` with `NPIVOTS == 0`)
+//!
+//! Enforces strict fail-closed contracts:
+//!   - Double precision ONLY (`ExecutionPrecision::Single` rejected fail-closed).
+//!   - Certified `EquilibriumMechanicalStateIR` (`u0_tensor_id` real file, exact mechanical cell
+//!     count, finite displacements, `elastic_residual_norm <= 1e-10`) loaded and used in K_qq^{mel,0}.
+//!   - Independent magnetic (`damping_policy`) vs mechanical (`mechanical_damping_policy`) damping
+//!     policies (zeroing both scalar `alpha` and `alpha_field` when ignored).
+//!   - Zero silent CPU fallback when `use_gpu == true`.
+
+use std::path::Path;
+
+use fullmag_ir::{
+    AcousticDriveIR, EigenDampingPolicyIR, EigenTargetIR, EquilibriumMechanicalStateIR,
+    ExecutionPrecision, FdmEigenPlanIR, FdmElastodynamicsPlanIR, FdmFrequencyResponsePlanIR,
+    FdmMechanicalLayoutIR, FdmPlanIR, KSamplingIR, MagnetostrictionLawIR,
+    MechanicalBoundaryConditionIR, MechanicalDampingIR, PhaseConventionIR, SpinWaveBoundaryKindIR,
+};
+
+use crate::types::{
+    AuxiliaryArtifact, ExecutedRun, ExecutionProvenance, RunError, RunResult, RunStatus, StepStats,
+};
+
+/// Maximum permitted static elastic equilibrium residual norm for FDM coupled spectral handoff.
+pub const MAX_FDM_EQUILIBRIUM_ELASTIC_RESIDUAL_NORM: f64 = 1.0e-10;
+
+/// Strictly validate `EquilibriumMechanicalStateIR` metadata before any coupled FDM spectral run.
+pub fn validate_fdm_equilibrium_mechanics_metadata(
+    eq: Option<&EquilibriumMechanicalStateIR>,
+    context: &str,
+) -> Result<String, RunError> {
+    let Some(eq) = eq else {
+        return Err(RunError {
+            message: format!(
+                "InvalidEquilibriumMechanicalState: coupled FDM magnetoelastic {context} requires \
+                 certified equilibrium_mechanics (EquilibriumMechanicalStateIR with valid u0_tensor_id); \
+                 refusing silent zero-strain fallback"
+            ),
+        });
+    };
+    let raw_id = eq.u0_tensor_id.trim();
+    let lower = raw_id.to_ascii_lowercase();
+    if raw_id.is_empty()
+        || matches!(
+            lower.as_str(),
+            "absent" | "none" | "null" | "zero" | "uninitialized" | "missing"
+        )
+        || lower.starts_with("stage_handoff:")
+    {
+        return Err(RunError {
+            message: format!(
+                "InvalidEquilibriumMechanicalState: coupled FDM magnetoelastic {context} rejected \
+                 uncertified u0_tensor_id='{raw_id}'; a real converged equilibrium displacement file \
+                 from a coupled quasistatic relax stage is required"
+            ),
+        });
+    }
+    if !eq.elastic_residual_norm.is_finite()
+        || eq.elastic_residual_norm < 0.0
+        || eq.elastic_residual_norm > MAX_FDM_EQUILIBRIUM_ELASTIC_RESIDUAL_NORM
+    {
+        return Err(RunError {
+            message: format!(
+                "InvalidEquilibriumMechanicalState: coupled FDM magnetoelastic {context} rejected \
+                 equilibrium elastic_residual_norm={:.3e} (must be finite and <= {:.1e})",
+                eq.elastic_residual_norm, MAX_FDM_EQUILIBRIUM_ELASTIC_RESIDUAL_NORM
+            ),
+        });
+    }
+    if !Path::new(raw_id).is_file() {
+        return Err(RunError {
+            message: format!(
+                "InvalidEquilibriumMechanicalState: coupled FDM magnetoelastic {context} could not \
+                 find equilibrium u0_tensor_id file at '{raw_id}'"
+            ),
+        });
+    }
+    Ok(raw_id.to_string())
+}
+
+fn parse_u0_json_values(val: &serde_json::Value) -> Result<Vec<f64>, RunError> {
+    let arr = if let Some(a) = val.as_array() {
+        a
+    } else if let Some(obj) = val.as_object() {
+        if let Some(a) = obj.get("values").and_then(serde_json::Value::as_array) {
+            a
+        } else if let Some(a) = obj.get("u0_m").and_then(serde_json::Value::as_array) {
+            a
+        } else if let Some(a) = obj.get("u0").and_then(serde_json::Value::as_array) {
+            a
+        } else {
+            return Err(RunError {
+                message: "InvalidEquilibriumMechanicalState: equilibrium u0 JSON object must contain \
+                          'values', 'u0_m', or 'u0' array"
+                    .to_string(),
+            });
+        }
+    } else {
+        return Err(RunError {
+            message: "InvalidEquilibriumMechanicalState: equilibrium u0 JSON must be an array or object"
+                .to_string(),
+        });
+    };
+
+    let mut flat = Vec::new();
+    for item in arr {
+        if let Some(x) = item.as_f64() {
+            flat.push(x);
+        } else if let Some(inner) = item.as_array() {
+            for elem in inner {
+                let Some(x) = elem.as_f64() else {
+                    return Err(RunError {
+                        message: "InvalidEquilibriumMechanicalState: non-numeric entry in nested u0 array"
+                            .to_string(),
+                    });
+                };
+                flat.push(x);
+            }
+        } else {
+            return Err(RunError {
+                message: "InvalidEquilibriumMechanicalState: unsupported element type in u0 array"
+                    .to_string(),
+            });
+        }
+    }
+    Ok(flat)
+}
+
+/// Load and strictly validate equilibrium cell displacement `u0` (`3 * expected_mech_cells` finite f64).
+pub fn load_and_validate_fdm_equilibrium_u0(
+    eq: Option<&EquilibriumMechanicalStateIR>,
+    expected_mech_cells: usize,
+    context: &str,
+) -> Result<Vec<f64>, RunError> {
+    let path_str = validate_fdm_equilibrium_mechanics_metadata(eq, context)?;
+    let raw_bytes = std::fs::read(&path_str).map_err(|err| RunError {
+        message: format!(
+            "InvalidEquilibriumMechanicalState: failed to read equilibrium u0_tensor_id '{path_str}': {err}"
+        ),
+    })?;
+    let json_val: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|err| RunError {
+        message: format!(
+            "InvalidEquilibriumMechanicalState: failed to parse equilibrium u0_tensor_id '{path_str}' as JSON: {err}"
+        ),
+    })?;
+    let u0 = parse_u0_json_values(&json_val)?;
+    let expected_len = expected_mech_cells * 3;
+    if u0.len() != expected_len {
+        return Err(RunError {
+            message: format!(
+                "InvalidEquilibriumMechanicalState: equilibrium u0_tensor_id '{path_str}' length mismatch: \
+                 got {} values ({} cells), expected {} values ({} mechanical grid cells)",
+                u0.len(),
+                u0.len() / 3,
+                expected_len,
+                expected_mech_cells
+            ),
+        });
+    }
+    if let Some((idx, v)) = u0.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(RunError {
+            message: format!(
+                "InvalidEquilibriumMechanicalState: non-finite displacement value {v} at index {idx} in '{path_str}'"
+            ),
+        });
+    }
+    Ok(u0)
+}
+
+pub(crate) fn validate_fdm_eigen_execution_support(
+    plan: &FdmEigenPlanIR,
+) -> Result<(), RunError> {
+    if plan.fdm_base.precision != ExecutionPrecision::Double {
+        return Err(RunError {
+            message: "UnsupportedPrecision(\"fdm_coupled_spectral_requires_double\"): coupled FDM \
+                      eigenmodes requires double precision (single precision is rejected fail-closed)"
+                .to_string(),
+        });
+    }
+    let Some(elasto) = plan.elastodynamics.as_ref() else {
+        return Err(RunError {
+            message: "Coupled FDM eigenmodes requires resolved elastodynamics plan".to_string(),
+        });
+    };
+    validate_common_fdm_spectral_features("eigenmodes", &plan.fdm_base, elasto)?;
+    validate_fdm_equilibrium_mechanics_metadata(plan.equilibrium_mechanics.as_ref(), "eigenmodes")?;
+    Ok(())
+}
+
+pub(crate) fn validate_fdm_frequency_response_execution_support(
+    plan: &FdmFrequencyResponsePlanIR,
+) -> Result<(), RunError> {
+    if plan.fdm_base.precision != ExecutionPrecision::Double {
+        return Err(RunError {
+            message: "UnsupportedPrecision(\"fdm_coupled_spectral_requires_double\"): coupled FDM \
+                      frequency_response requires double precision (single precision is rejected fail-closed)"
+                .to_string(),
+        });
+    }
+    let Some(elasto) = plan.elastodynamics.as_ref() else {
+        return Err(RunError {
+            message: "Coupled FDM frequency_response requires resolved elastodynamics plan"
+                .to_string(),
+        });
+    };
+    validate_common_fdm_spectral_features("frequency_response", &plan.fdm_base, elasto)?;
+    validate_fdm_equilibrium_mechanics_metadata(
+        plan.equilibrium_mechanics.as_ref(),
+        "frequency_response",
+    )?;
+    if plan.frequencies_hz.values_hz.is_empty() {
+        return Err(RunError {
+            message: "Coupled FDM frequency_response requires at least one frequency point"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_common_fdm_spectral_features(
+    context: &str,
+    fdm: &FdmPlanIR,
+    elasto: &FdmElastodynamicsPlanIR,
+) -> Result<(), RunError> {
+    if elasto.layout == FdmMechanicalLayoutIR::Lebedev4Grid
+        || elasto.layout == FdmMechanicalLayoutIR::PlaneStress2D
+    {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_spectral_layout_unsupported\"): coupled FDM {context} \
+                 requires 3D Virieux staggered layout (got {:?})",
+                elasto.layout
+            ),
+        });
+    }
+    if fdm.interfacial_dmi.is_some()
+        || fdm.bulk_dmi.is_some()
+        || fdm.rotated_interfacial_dmi.is_some()
+    {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_spectral_dmi_unsupported\"): coupled FDM {context} \
+                 does not yet support interfacial/bulk/rotated DMI"
+            ),
+        });
+    }
+    if fdm.temperature.unwrap_or(0.0) > 0.0 || elasto.thermal_temperature_k > 0.0 {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_spectral_thermal_unsupported\"): coupled FDM {context} \
+                 is deterministic linear frequency-domain (thermal bath must be disabled)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn expand_k_sampling(k_sampling: Option<&KSamplingIR>) -> Vec<[f64; 3]> {
+    match k_sampling {
+        None => vec![[0.0, 0.0, 0.0]],
+        Some(KSamplingIR::Single { k_vector }) => vec![*k_vector],
+        Some(KSamplingIR::Path {
+            points,
+            samples_per_segment,
+            closed,
+        }) => {
+            if points.is_empty() {
+                return vec![[0.0, 0.0, 0.0]];
+            }
+            if points.len() == 1 {
+                return vec![points[0].k_vector];
+            }
+            let mut out = Vec::new();
+            let seg_count = if *closed {
+                points.len()
+            } else {
+                points.len() - 1
+            };
+            for seg in 0..seg_count {
+                let p0 = points[seg].k_vector;
+                let p1 = points[(seg + 1) % points.len()].k_vector;
+                let n_steps = samples_per_segment
+                    .get(seg)
+                    .copied()
+                    .unwrap_or(4)
+                    .max(1) as usize;
+                let start_i = if seg == 0 { 0 } else { 1 };
+                for i in start_i..=n_steps {
+                    let t = (i as f64) / (n_steps as f64);
+                    out.push([
+                        p0[0] + t * (p1[0] - p0[0]),
+                        p0[1] + t * (p1[1] - p0[1]),
+                        p0[2] + t * (p1[2] - p0[2]),
+                    ]);
+                }
+            }
+            if out.is_empty() {
+                out.push([0.0, 0.0, 0.0]);
+            }
+            out
+        }
+    }
+}
+
+fn unpack_voigt_upper_to_6x6(u: &[f64; 21]) -> [f64; 36] {
+    let mut m = [0.0_f64; 36];
+    let mut k = 0usize;
+    for i in 0..6 {
+        for j in i..6 {
+            m[i * 6 + j] = u[k];
+            m[j * 6 + i] = u[k];
+            k += 1;
+        }
+    }
+    m
+}
+
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if n > 1.0e-30 {
+        [v[0] / n, v[1] / n, v[2] / n]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn resolve_cubic_axes(a1: Option<[f64; 3]>, a2: Option<[f64; 3]>) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let c1 = normalize3(a1.unwrap_or([1.0, 0.0, 0.0]));
+    let raw2 = a2.unwrap_or([0.0, 1.0, 0.0]);
+    let dot12 = c1[0] * raw2[0] + c1[1] * raw2[1] + c1[2] * raw2[2];
+    let c2 = normalize3([
+        raw2[0] - dot12 * c1[0],
+        raw2[1] - dot12 * c1[1],
+        raw2[2] - dot12 * c1[2],
+    ]);
+    let c3 = normalize3(cross3(c1, c2));
+    (c1, c2, c3)
+}
+
+fn extract_lk_impedance(rho: f64, c_lab: &[f64; 36]) -> [f64; 3] {
+    let zx = (rho * c_lab[4 * 6 + 4].max(0.0)).sqrt();
+    let zy = (rho * c_lab[3 * 6 + 3].max(0.0)).sqrt();
+    let zz = (rho * c_lab[2 * 6 + 2].max(0.0)).sqrt();
+    [zx, zy, zz]
+}
+
+fn surface_face_flags(surface: &str) -> Result<[bool; 6], RunError> {
+    let mut flags = [false; 6];
+    let spec = surface.rsplit(':').next().unwrap_or(surface).trim().to_ascii_lowercase();
+    match spec.as_str() {
+        "x-" | "xmin" | "left" => flags[0] = true,
+        "x+" | "xmax" | "right" => flags[1] = true,
+        "y-" | "ymin" | "front" => flags[2] = true,
+        "y+" | "ymax" | "back" => flags[3] = true,
+        "z-" | "zmin" | "bottom" => flags[4] = true,
+        "z+" | "zmax" | "top" => flags[5] = true,
+        "x" | "x_faces" => {
+            flags[0] = true;
+            flags[1] = true;
+        }
+        "y" | "y_faces" => {
+            flags[2] = true;
+            flags[3] = true;
+        }
+        "z" | "z_faces" => {
+            flags[4] = true;
+            flags[5] = true;
+        }
+        "all" | "all_exterior" => flags = [true; 6],
+        other => {
+            return Err(RunError {
+                message: format!(
+                    "Coupled FDM 1D-z Floquet eigenmodes: unrecognized mechanical BC surface '{other}'"
+                ),
+            });
+        }
+    }
+    Ok(flags)
+}
+
+fn c_error_buf_to_string(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).trim().to_string()
+}
+
+/// Execute coupled FDM 1D-in-z Virieux Floquet-Bloch `Eigenmodes` on FDM CPU (`oneMKL LAPACK zgeev`)
+/// or FDM GPU (`cusolverDnXgeev`, NO silent CPU fallback!).
+pub(crate) fn execute_fdm_coupled_eigen(
+    plan: &FdmEigenPlanIR,
+    use_gpu: bool,
+) -> Result<ExecutedRun, RunError> {
+    validate_fdm_eigen_execution_support(plan)?;
+    let elasto = plan
+        .elastodynamics
+        .as_ref()
+        .expect("validated elastodynamics");
+
+    let [nx_m, ny_m, nz_m] = elasto.mech_grid.cells;
+    let mech_cells = (nx_m as usize) * (ny_m as usize) * (nz_m as usize);
+    let u0 = load_and_validate_fdm_equilibrium_u0(
+        plan.equilibrium_mechanics.as_ref(),
+        mech_cells,
+        "eigenmodes",
+    )?;
+
+    if nz_m == 0 || nx_m == 0 || ny_m == 0 {
+        return Err(RunError {
+            message: "Coupled FDM eigenmodes: empty mechanical grid".to_string(),
+        });
+    }
+
+    /* Check lateral uniformity for 1D-in-z Floquet-Bloch multilayer operator */
+    let [nx_f, ny_f, nz_f] = plan.fdm_base.grid.cells;
+    let [ox, oy, oz] = elasto.mag_subgrid_offset;
+    let periodic_z = plan
+        .fdm_base
+        .periodicity
+        .as_ref()
+        .is_some_and(|p| p.is_periodic(2));
+
+    for iz in 0..nz_m {
+        let ref_c = (iz * ny_m) as usize * (nx_m as usize);
+        let ref_mid = elasto.material_id_mask[ref_c];
+        if ref_mid == 0 {
+            return Err(RunError {
+                message: format!(
+                    "Coupled FDM 1D-z Floquet eigenmodes requires a continuous z-stack without air voids \
+                     (air void found at layer iz={iz})"
+                ),
+            });
+        }
+        for iy in 0..ny_m {
+            for ix in 0..nx_m {
+                let c = ((iz * ny_m + iy) * nx_m + ix) as usize;
+                if elasto.material_id_mask[c] != ref_mid {
+                    return Err(RunError {
+                        message: format!(
+                            "Coupled FDM 1D-z Floquet eigenmodes requires laterally uniform material layers \
+                             along x,y (material jump inside layer iz={iz})"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    /* Resolve mechanical z-boundary conditions & reject lateral non-periodic BCs */
+    let mut bc_z_minus: u32 = 0; // free
+    let mut bc_z_plus: u32 = 0;  // free
+    for bc_plan in &elasto.boundary_conditions {
+        match &bc_plan.bc {
+            MechanicalBoundaryConditionIR::Periodic { .. } => {}
+            MechanicalBoundaryConditionIR::AdeCfsPml { .. } => {
+                return Err(RunError {
+                    message: "UnsupportedCapability(\"fdm_eigen_pml_unsupported\"): ADE-CFS-PML is not \
+                              supported in 1D-z Floquet eigenmodes; use free, clamped, roller, or Lysmer-Kuhlemeyer"
+                        .to_string(),
+                });
+            }
+            MechanicalBoundaryConditionIR::PrescribedDisplacement { .. }
+            | MechanicalBoundaryConditionIR::PrescribedTraction { .. } => {
+                return Err(RunError {
+                    message: "UnsupportedCapability(\"fdm_eigen_inhomogeneous_bc_unsupported\"): \
+                              prescribed displacement/traction BCs are not homogeneous eigenmode BCs"
+                        .to_string(),
+                });
+            }
+            MechanicalBoundaryConditionIR::TractionFree { surface }
+            | MechanicalBoundaryConditionIR::Clamped { surface }
+            | MechanicalBoundaryConditionIR::RollerSymmetry { surface }
+            | MechanicalBoundaryConditionIR::LysmerKuhlemeyer { surface } => {
+                let flags = surface_face_flags(surface)?;
+                let code = match &bc_plan.bc {
+                    MechanicalBoundaryConditionIR::TractionFree { .. } => 0u32,
+                    MechanicalBoundaryConditionIR::Clamped { .. } => 1u32,
+                    MechanicalBoundaryConditionIR::RollerSymmetry { .. } => 2u32,
+                    MechanicalBoundaryConditionIR::LysmerKuhlemeyer { .. } => 7u32,
+                    _ => unreachable!(),
+                };
+                if code != 0 && (flags[0] || flags[1] || flags[2] || flags[3]) {
+                    return Err(RunError {
+                        message: format!(
+                            "Coupled FDM 1D-z Floquet eigenmodes requires periodic/Floquet lateral (x, y) \
+                             boundaries; non-free lateral BC on '{surface}' is unsupported"
+                        ),
+                    });
+                }
+                if flags[4] {
+                    bc_z_minus = code;
+                }
+                if flags[5] {
+                    bc_z_plus = code;
+                }
+            }
+        }
+    }
+
+    /* Validate SpinWaveBoundaryConditionIR phase convention */
+    if plan.spin_wave_bc.kind() == SpinWaveBoundaryKindIR::Floquet
+        && plan.spin_wave_bc.phase_convention() != PhaseConventionIR::ExpMinusIKDotDeltaR
+    {
+        return Err(RunError {
+            message: format!(
+                "Coupled FDM Floquet eigenmodes only supports phase_convention='exp_minus_i_k_dot_delta_r' \
+                 (got '{:?}')",
+                plan.spin_wave_bc.phase_convention()
+            ),
+        });
+    }
+
+    let mag_damp_include = matches!(plan.damping_policy, EigenDampingPolicyIR::Include);
+    let mech_damp_include = matches!(
+        plan.mechanical_damping_policy.unwrap_or(plan.damping_policy),
+        EigenDampingPolicyIR::Include
+    );
+
+    #[cfg(not(any(feature = "cuda", feature = "fdm-native-cpu")))]
+    {
+        let _ = (
+            u0,
+            nx_f,
+            ny_f,
+            nz_f,
+            ox,
+            oy,
+            oz,
+            periodic_z,
+            bc_z_minus,
+            bc_z_plus,
+            mag_damp_include,
+            mech_damp_include,
+            use_gpu,
+        );
+        return Err(RunError {
+            message: "Coupled FDM eigenmodes requires native libfullmag_fdm build".to_string(),
+        });
+    }
+
+    #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+    {
+        use fullmag_fdm_sys as ffi;
+
+        let dz = elasto.mech_cell_m[2];
+        let inv_dz = 1.0 / dz;
+
+        /* Average u0 over (x, y) per layer iz to obtain 1D-z column u0[iz] and static strain eps0[iz] */
+        let mut u0_layer = vec![[0.0_f64; 3]; nz_m as usize];
+        let inv_xy = 1.0 / ((nx_m as f64) * (ny_m as f64));
+        for iz in 0..nz_m {
+            let mut sum = [0.0_f64; 3];
+            for iy in 0..ny_m {
+                for ix in 0..nx_m {
+                    let c = ((iz * ny_m + iy) * nx_m + ix) as usize;
+                    sum[0] += u0[3 * c];
+                    sum[1] += u0[3 * c + 1];
+                    sum[2] += u0[3 * c + 2];
+                }
+            }
+            u0_layer[iz as usize] = [sum[0] * inv_xy, sum[1] * inv_xy, sum[2] * inv_xy];
+        }
+
+        let mut layers: Vec<ffi::fullmag_fdm_floquet_1d_layer_v1> =
+            Vec::with_capacity(nz_m as usize);
+        let h_ext = plan.fdm_base.external_field.unwrap_or([0.0, 0.0, 0.0]);
+        let (cub_c1, cub_c2, cub_c3) = resolve_cubic_axes(
+            plan.fdm_base.material.cubic_anisotropy_axis1,
+            plan.fdm_base.material.cubic_anisotropy_axis2,
+        );
+
+        for iz in 0..nz_m {
+            let c_mech = ((iz * ny_m) * nx_m) as usize;
+            let mid = elasto.material_id_mask[c_mech] as usize;
+            let mat = &elasto.materials_voigt_lab[mid - 1];
+
+            /* Reconstruct static 1D-z equilibrium strain [0, 0, duz/dz, duy/dz, dux/dz, 0] */
+            let du_dz = |comp: usize| -> f64 {
+                if nz_m <= 1 {
+                    return 0.0;
+                }
+                let k = iz as usize;
+                let nz_u = nz_m as usize;
+                if periodic_z {
+                    let km = (k + nz_u - 1) % nz_u;
+                    let kp = (k + 1) % nz_u;
+                    0.5 * (u0_layer[kp][comp] - u0_layer[km][comp]) * inv_dz
+                } else if k == 0 {
+                    (u0_layer[1][comp] - u0_layer[0][comp]) * inv_dz
+                } else if k + 1 == nz_u {
+                    (u0_layer[k][comp] - u0_layer[k - 1][comp]) * inv_dz
+                } else {
+                    0.5 * (u0_layer[k + 1][comp] - u0_layer[k - 1][comp]) * inv_dz
+                }
+            };
+            let eps0_voigt = [0.0, 0.0, du_dz(2), du_dz(1), du_dz(0), 0.0];
+            let rot0_xyz = [0.5 * du_dz(1), 0.5 * du_dz(0), 0.0];
+
+            let c_lab = unpack_voigt_upper_to_6x6(&mat.stiffness_voigt_lab_upper_pa);
+            let (eta_mass, beta_k, eta_kv_lab) = if mech_damp_include {
+                match &mat.damping {
+                    MechanicalDampingIR::None => (0.0, 0.0, [0.0; 36]),
+                    MechanicalDampingIR::MassProportional { eta_m_per_s } => {
+                        (*eta_m_per_s, 0.0, [0.0; 36])
+                    }
+                    MechanicalDampingIR::KelvinVoigt { viscosity_voigt_pa_s } => {
+                        (0.0, 0.0, unpack_voigt_upper_to_6x6(viscosity_voigt_pa_s))
+                    }
+                    MechanicalDampingIR::Rayleigh {
+                        alpha_r_per_s,
+                        beta_r_s,
+                    } => (*alpha_r_per_s, *beta_r_s, [0.0; 36]),
+                    MechanicalDampingIR::Combined {
+                        eta_m_per_s,
+                        viscosity_voigt_pa_s,
+                    } => (
+                        *eta_m_per_s,
+                        0.0,
+                        unpack_voigt_upper_to_6x6(viscosity_voigt_pa_s),
+                    ),
+                }
+            } else {
+                (0.0, 0.0, [0.0; 36])
+            };
+
+            let (mel_kind, b1, b2, b3, b4, iso_b) = match &mat.magnetostriction_law {
+                None => (0u32, 0.0, 0.0, 0.0, 0.0, 0.0),
+                Some(MagnetostrictionLawIR::Cubic { b1, b2, .. }) => (1u32, *b1, *b2, 0.0, 0.0, 0.0),
+                Some(MagnetostrictionLawIR::Isotropic { lambda_s, .. }) => {
+                    let c11 = c_lab[0];
+                    let c12 = c_lab[1];
+                    let c44 = c_lab[3 * 6 + 3];
+                    let b_iso = -1.5 * (*lambda_s) * (c11 - c12).max(2.0 * c44);
+                    (2u32, b_iso, b_iso, 0.0, 0.0, b_iso)
+                }
+                Some(MagnetostrictionLawIR::Hexagonal {
+                    b1_pa,
+                    b2_pa,
+                    b3_pa,
+                    b4_pa,
+                    ..
+                }) => (3u32, *b1_pa, *b2_pa, *b3_pa, *b4_pa, 0.0),
+            };
+
+            let rot_flat = [
+                mat.crystal_rotation_so3[0][0],
+                mat.crystal_rotation_so3[0][1],
+                mat.crystal_rotation_so3[0][2],
+                mat.crystal_rotation_so3[1][0],
+                mat.crystal_rotation_so3[1][1],
+                mat.crystal_rotation_so3[1][2],
+                mat.crystal_rotation_so3[2][0],
+                mat.crystal_rotation_so3[2][1],
+                mat.crystal_rotation_so3[2][2],
+            ];
+
+            /* Check whether layer iz lies inside the ferromagnetic magnetic subgrid */
+            let in_mag_z = iz >= oz && iz < oz + nz_f && ox < nx_m && oy < ny_m && nx_f > 0 && ny_f > 0;
+            let mut is_fm = false;
+            let mut m0 = [0.0, 0.0, 1.0];
+            let mut ms_val = 0.0;
+            let mut aex_val = 0.0;
+            let mut alpha_val = 0.0;
+
+            if in_mag_z && mat.is_ferromagnet {
+                let iz_f = iz - oz;
+                let c_mag = ((iz_f * ny_f) * nx_f) as usize;
+                let active_mag = plan
+                    .fdm_base
+                    .active_mask
+                    .as_ref()
+                    .map(|mask| mask.get(c_mag).copied().unwrap_or(false))
+                    .unwrap_or(true);
+                if active_mag {
+                    ms_val = plan
+                        .fdm_base
+                        .material
+                        .ms_field
+                        .as_ref()
+                        .and_then(|f| f.get(c_mag).copied())
+                        .unwrap_or(plan.fdm_base.material.saturation_magnetisation);
+                    if ms_val > 0.0 {
+                        is_fm = true;
+                        m0 = plan
+                            .fdm_base
+                            .initial_magnetization
+                            .get(c_mag)
+                            .copied()
+                            .unwrap_or([0.0, 0.0, 1.0]);
+                        aex_val = plan
+                            .fdm_base
+                            .material
+                            .a_field
+                            .as_ref()
+                            .and_then(|f| f.get(c_mag).copied())
+                            .unwrap_or(plan.fdm_base.material.exchange_stiffness);
+                        alpha_val = if mag_damp_include {
+                            plan.fdm_base
+                                .material
+                                .alpha_field
+                                .as_ref()
+                                .and_then(|f| f.get(c_mag).copied())
+                                .unwrap_or(plan.fdm_base.material.damping)
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+            }
+
+            let ku1 = if is_fm {
+                plan.fdm_base.material.uniaxial_anisotropy_ku1.unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let ku2 = if is_fm {
+                plan.fdm_base.material.uniaxial_anisotropy_ku2.unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let anis_u = plan
+                .fdm_base
+                .material
+                .anisotropy_axis
+                .unwrap_or([0.0, 0.0, 1.0]);
+            /* Note: planner (fdm.rs:5966) already added delta_kc1_ms into cubic_anisotropy_kc1
+             * for stress_free ferromagnets; pass delta_kc1_ms_j_m3 = 0.0 to avoid double-counting! */
+            let kc1 = if is_fm {
+                plan.fdm_base.material.cubic_anisotropy_kc1.unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let kc2 = if is_fm {
+                plan.fdm_base.material.cubic_anisotropy_kc2.unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let kc3 = if is_fm {
+                plan.fdm_base.material.cubic_anisotropy_kc3.unwrap_or(0.0)
+            } else {
+                0.0
+            };
+
+            layers.push(ffi::fullmag_fdm_floquet_1d_layer_v1 {
+                m0,
+                eps0_voigt,
+                rot0_xyz,
+                ms_a_m: ms_val,
+                aex_j_m: aex_val,
+                aex_z_plus: 0.0,
+                alpha_llg: alpha_val,
+                h_ext,
+                ku1_j_m3: ku1,
+                ku2_j_m3: ku2,
+                anis_u,
+                kc1_j_m3: kc1,
+                kc2_j_m3: kc2,
+                kc3_j_m3: kc3,
+                cubic_c1: cub_c1,
+                cubic_c2: cub_c2,
+                cubic_c3: cub_c3,
+                c_voigt_lab: c_lab,
+                eta_kv_voigt_lab: eta_kv_lab,
+                rho_kg_m3: mat.density_kg_m3,
+                eta_mass_1_s: eta_mass,
+                beta_k_s: beta_k,
+                b1_pa: b1,
+                b2_pa: b2,
+                b3_pa: b3,
+                b4_pa: b4,
+                iso_b_pa: iso_b,
+                delta_kc1_ms_j_m3: 0.0,
+                crystal_rot_row_major: rot_flat,
+                mel_law_kind: if is_fm { mel_kind } else { 0u32 },
+                is_ferromagnet: if is_fm { 1u32 } else { 0u32 },
+                include_rotation: if mat.include_lattice_rotation || elasto.include_lattice_rotation {
+                    1u32
+                } else {
+                    0u32
+                },
+                aniso_ref_stress_free: 0u32,
+                has_uniaxial: if ku1 != 0.0 || ku2 != 0.0 { 1u32 } else { 0u32 },
+                has_cubic: if kc1 != 0.0 || kc2 != 0.0 || kc3 != 0.0 {
+                    1u32
+                } else {
+                    0u32
+                },
+            });
+        }
+
+        let lk_z_minus = if bc_z_minus == 7 {
+            extract_lk_impedance(layers[0].rho_kg_m3, &layers[0].c_voigt_lab)
+        } else {
+            [0.0; 3]
+        };
+        let lk_z_plus = if bc_z_plus == 7 {
+            let last = layers.last().unwrap();
+            extract_lk_impedance(last.rho_kg_m3, &last.c_voigt_lab)
+        } else {
+            [0.0; 3]
+        };
+
+        let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
+        let mut k_flat = Vec::with_capacity(3 * k_vecs.len());
+        for k in &k_vecs {
+            k_flat.extend_from_slice(k);
+        }
+
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let (target_kind, target_omega, omega_min, omega_max) = match &plan.target {
+            EigenTargetIR::Lowest => (0u32, 0.0, 0.0, 0.0),
+            EigenTargetIR::Nearest { frequency_hz } => (1u32, two_pi * *frequency_hz, 0.0, 0.0),
+            EigenTargetIR::FrequencyWindow {
+                frequency_min_hz,
+                frequency_max_hz,
+            } => (
+                2u32,
+                two_pi * 0.5 * (*frequency_min_hz + *frequency_max_hz),
+                two_pi * *frequency_min_hz,
+                two_pi * *frequency_max_hz,
+            ),
+        };
+
+        let req_count = plan.count.max(1);
+        let desc = ffi::fullmag_fdm_floquet_1d_ext_desc_v1 {
+            abi_version: ffi::FULLMAG_FDM_FLOQUET_1D_EXT_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_fdm_floquet_1d_ext_desc_v1>() as u32,
+            nz: nz_m,
+            use_gpu: if use_gpu { 1u32 } else { 0u32 },
+            include_demag: if plan.operator.include_demag && plan.fdm_base.enable_demag {
+                1u32
+            } else {
+                0u32
+            },
+            include_exchange: if plan.fdm_base.enable_exchange {
+                1u32
+            } else {
+                0u32
+            },
+            include_mechanics: 1u32,
+            periodic_z: if periodic_z { 1u32 } else { 0u32 },
+            bc_z_minus,
+            bc_z_plus,
+            target_kind,
+            requested_mode_count: req_count,
+            k_point_count: k_vecs.len() as u32,
+            include_k_rot_uu: 1u32,
+            dx_m: elasto.mech_cell_m[0],
+            dy_m: elasto.mech_cell_m[1],
+            dz_m: elasto.mech_cell_m[2],
+            gamma0_m_a_s: plan.fdm_base.gyromagnetic_ratio,
+            lk_impedance_z_minus: lk_z_minus,
+            lk_impedance_z_plus: lk_z_plus,
+            target_omega_rad_s: target_omega,
+            omega_min_rad_s: omega_min,
+            omega_max_rad_s: omega_max,
+            modal_residual_tol: 1.0e-8,
+            layers: layers.as_ptr(),
+            k_vectors_rad_per_m: k_flat.as_ptr(),
+        };
+
+        let total_slots = k_vecs.len() * (req_count as usize);
+        let mut out_w_re = vec![0.0_f64; total_slots];
+        let mut out_w_im = vec![0.0_f64; total_slots];
+        let mut out_chi = vec![0.0_f64; total_slots];
+        let mut out_eq = vec![0.0_f64; total_slots];
+        let mut out_eu = vec![0.0_f64; total_slots];
+        let mut out_ev = vec![0.0_f64; total_slots];
+        let mut out_res = vec![0.0_f64; total_slots];
+        let mut out_bid = vec![0u32; total_slots];
+        let mut out_nf = vec![0u32; k_vecs.len()];
+
+        let mut res = ffi::fullmag_fdm_floquet_1d_ext_result_v1 {
+            abi_version: ffi::FULLMAG_FDM_FLOQUET_1D_EXT_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_fdm_floquet_1d_ext_result_v1>() as u32,
+            capacity_modes_per_k: req_count,
+            mode_stride_doubles: 0,
+            out_omega_re_rad_s: out_w_re.as_mut_ptr(),
+            out_omega_im_rad_s: out_w_im.as_mut_ptr(),
+            out_chi_ph: out_chi.as_mut_ptr(),
+            out_eps_q: out_eq.as_mut_ptr(),
+            out_eps_u: out_eu.as_mut_ptr(),
+            out_eps_v: out_ev.as_mut_ptr(),
+            out_max_block_residual: out_res.as_mut_ptr(),
+            out_branch_id: out_bid.as_mut_ptr(),
+            out_modes_found_per_k: out_nf.as_mut_ptr(),
+            out_modes_q_u_re_im: std::ptr::null_mut(),
+            out_used_gpu: 0,
+            out_n_q_dof: 0,
+            out_n_u_dof: 0,
+            out_total_modes_found: 0,
+            out_raw_si_scale_ratio: 0.0,
+            out_scaled_scale_ratio: 0.0,
+        };
+
+        let mut err_buf = vec![0u8; 4096];
+        let rc = unsafe {
+            ffi::fullmag_fdm_solve_floquet_1d_ext_v1(
+                &desc,
+                &mut res,
+                err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                err_buf.len() as u64,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            let msg = c_error_buf_to_string(&err_buf);
+            return Err(RunError {
+                message: format!(
+                    "fullmag_fdm_solve_floquet_1d_ext_v1 failed (rc={rc}): {msg}"
+                ),
+            });
+        }
+        if use_gpu && res.out_used_gpu == 0 {
+            return Err(RunError {
+                message: "FDM GPU Floquet solver unexpectedly did not execute on GPU".to_string(),
+            });
+        }
+
+        let engine_id = if use_gpu {
+            "fdm_cuda"
+        } else {
+            "fdm_cpu_native_hpc"
+        };
+        let solver_model = if use_gpu {
+            "fdm_virieux_floquet_1d_gpu_cusolver_xgeev"
+        } else {
+            "fdm_virieux_floquet_1d_cpu_mkl_zgeev"
+        };
+
+        let mut all_modes = Vec::new();
+        let mut samples_json = Vec::with_capacity(k_vecs.len());
+        let mut dispersion_csv = String::from(
+            "sample_index,kx_rad_per_m,ky_rad_per_m,kz_rad_per_m,mode_index,branch_id,frequency_hz,omega_re_rad_s,omega_im_rad_s,mode_hybridization_index,max_block_residual\n",
+        );
+        let mut aux_artifacts = Vec::new();
+        let mut mode_metadata_paths = Vec::new();
+
+        for (ki, kvec) in k_vecs.iter().enumerate() {
+            let nf = out_nf[ki] as usize;
+            let mut sample_modes = Vec::with_capacity(nf);
+            for mi in 0..nf {
+                let slot = ki * (req_count as usize) + mi;
+                let w_re = out_w_re[slot];
+                let w_im = out_w_im[slot];
+                let freq_hz = w_re / two_pi;
+                let chi_ph = out_chi[slot].clamp(0.0, 1.0);
+                let max_res = out_res[slot];
+                let b_id = out_bid[slot];
+                let mode_obj = serde_json::json!({
+                    "sample_index": ki,
+                    "mode_index": mi,
+                    "branch_id": b_id,
+                    "k_rad_per_m": kvec,
+                    "frequency_hz": freq_hz,
+                    "omega_re_rad_s": w_re,
+                    "omega_im_rad_s": w_im,
+                    "damping_rate_rad_s": w_im,
+                    "mode_hybridization_index": chi_ph,
+                    "chi_ph": chi_ph,
+                    "eps_q": out_eq[slot],
+                    "eps_u": out_eu[slot],
+                    "eps_v": out_ev[slot],
+                    "max_block_residual": max_res,
+                    "coupled_mechanics": true,
+                });
+                dispersion_csv.push_str(&format!(
+                    "{ki},{:.15e},{:.15e},{:.15e},{mi},{b_id},{:.15e},{:.15e},{:.15e},{:.12e},{:.12e}\n",
+                    kvec[0], kvec[1], kvec[2], freq_hz, w_re, w_im, chi_ph, max_res
+                ));
+                let mode_rel_path = format!("eigen/modes/sample_{ki:04}/mode_{mi:04}.json");
+                mode_metadata_paths.push(mode_rel_path.clone());
+                aux_artifacts.push(AuxiliaryArtifact {
+                    relative_path: mode_rel_path,
+                    bytes: serde_json::to_vec_pretty(&mode_obj).unwrap_or_default(),
+                });
+                if ki == 0 {
+                    all_modes.push(mode_obj.clone());
+                }
+                sample_modes.push(mode_obj);
+            }
+            samples_json.push(serde_json::json!({
+                "sample_index": ki,
+                "k_rad_per_m": kvec,
+                "modes": sample_modes,
+            }));
+        }
+
+        let spectrum_v2 = serde_json::json!({
+            "schema_version": "eigen_spectrum.v2",
+            "backend_engine_id": engine_id,
+            "solver_model": solver_model,
+            "used_gpu": res.out_used_gpu != 0,
+            "coupled_mechanics": true,
+            "congruently_scaled": true,
+            "raw_si_scale_ratio": res.out_raw_si_scale_ratio,
+            "scaled_scale_ratio": res.out_scaled_scale_ratio,
+            "mode_count": all_modes.len(),
+            "modes": all_modes,
+            "samples": samples_json,
+        });
+        let solver_diag = serde_json::json!({
+            "schema_version": "eigen_solver_diagnostics.v1",
+            "status": "ready",
+            "backend_engine_id": engine_id,
+            "solver_model": solver_model,
+            "used_gpu": res.out_used_gpu != 0,
+            "coupled_mechanics": true,
+            "n_q_dof": res.out_n_q_dof,
+            "n_u_dof": res.out_n_u_dof,
+            "mode_count_found": res.out_total_modes_found,
+        });
+        let manifest = serde_json::json!({
+            "schema_version": "frequency_domain_manifest.v1",
+            "solve_kind": "fdm_coupled_floquet_1d_modal_eigen",
+            "backend_engine_id": engine_id,
+            "solver_model": solver_model,
+            "artifacts": {
+                "spectrum_v2_path": "eigen/spectrum.v2.json",
+                "dispersion_csv_path": "eigen/dispersion.csv",
+                "solver_diagnostics_path": "eigen/diagnostics/solver.v1.json",
+                "mode_metadata_paths": mode_metadata_paths,
+            }
+        });
+
+        let spectrum_bytes = serde_json::to_vec_pretty(&spectrum_v2).map_err(|err| RunError {
+            message: format!("Failed to serialize FDM coupled eigen spectrum: {err}"),
+        })?;
+        aux_artifacts.push(AuxiliaryArtifact {
+            relative_path: "eigen/spectrum.v2.json".to_string(),
+            bytes: spectrum_bytes.clone(),
+        });
+        aux_artifacts.push(AuxiliaryArtifact {
+            relative_path: "eigen/spectrum.json".to_string(),
+            bytes: spectrum_bytes,
+        });
+        aux_artifacts.push(AuxiliaryArtifact {
+            relative_path: "eigen/dispersion.csv".to_string(),
+            bytes: dispersion_csv.into_bytes(),
+        });
+        aux_artifacts.push(AuxiliaryArtifact {
+            relative_path: "eigen/diagnostics/solver.v1.json".to_string(),
+            bytes: serde_json::to_vec_pretty(&solver_diag).unwrap_or_default(),
+        });
+        aux_artifacts.push(AuxiliaryArtifact {
+            relative_path: "frequency_domain/manifest.v1.json".to_string(),
+            bytes: serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
+        });
+
+        Ok(ExecutedRun {
+            result: RunResult {
+                status: RunStatus::Completed,
+                steps: vec![StepStats {
+                    step: res.out_total_modes_found as u64,
+                    time: 0.0,
+                    dt: 0.0,
+                    ..StepStats::default()
+                }],
+                final_magnetization: plan.fdm_base.initial_magnetization.clone(),
+                completion: Some(crate::relaxation::resolve_stage_completion(
+                    RunStatus::Completed,
+                    None,
+                    crate::relaxation::RelaxationCompletionMetrics::default(),
+                )),
+            },
+            initial_magnetization: plan.fdm_base.initial_magnetization.clone(),
+            field_snapshots: Vec::new(),
+            field_snapshot_count: 0,
+            auxiliary_artifacts: aux_artifacts,
+            provenance: ExecutionProvenance {
+                execution_engine: engine_id.to_string(),
+                precision: "double".to_string(),
+                uses_cuda_kernels: use_gpu.then_some(true),
+                resolved_linear_solver: Some(solver_model.to_string()),
+                demag_operator_kind: (plan.operator.include_demag && plan.fdm_base.enable_demag)
+                    .then(|| "fdm_floquet_1d_exact_layer_demag".to_string()),
+                ..ExecutionProvenance::default()
+            },
+        })
+    }
+}
+
+/// Execute coupled FDM 3D Virieux Harmonic Balance `FrequencyResponse` on FDM CPU
+/// (`oneMKL PARDISO mtype=13`) or FDM GPU (complex `cuDSS` `CUDSS_C_64F`, `NPIVOTS == 0`).
+pub(crate) fn execute_fdm_coupled_frequency_response(
+    plan: &FdmFrequencyResponsePlanIR,
+    use_gpu: bool,
+    output_dir: &Path,
+) -> Result<ExecutedRun, RunError> {
+    validate_fdm_frequency_response_execution_support(plan)?;
+    let elasto_orig = plan
+        .elastodynamics
+        .as_ref()
+        .expect("validated elastodynamics");
+
+    let [nx_m, ny_m, nz_m] = elasto_orig.mech_grid.cells;
+    let mech_cells = (nx_m as usize) * (ny_m as usize) * (nz_m as usize);
+    let u0 = load_and_validate_fdm_equilibrium_u0(
+        plan.equilibrium_mechanics.as_ref(),
+        mech_cells,
+        "frequency_response",
+    )?;
+
+    let k_vecs = expand_k_sampling(plan.k_sampling.as_ref());
+    if k_vecs.len() > 1 {
+        return Err(RunError {
+            message: format!(
+                "Coupled FDM 3D frequency_response supports a single k-vector per sweep \
+                 (got {} k-points in k_sampling)",
+                k_vecs.len()
+            ),
+        });
+    }
+
+    /* Validate acoustic drives: only HarmonicSurfaceTraction is allowed in harmonic balance */
+    let active_drives = if !plan.acoustic_drives.is_empty() {
+        &plan.acoustic_drives
+    } else {
+        &elasto_orig.acoustic_drives
+    };
+    for d in active_drives {
+        if !matches!(d.drive, AcousticDriveIR::HarmonicSurfaceTraction { .. }) {
+            return Err(RunError {
+                message: format!(
+                    "UnsupportedCapability(\"fdm_harmonic_balance_transient_drive_unsupported\"): \
+                     coupled FDM frequency_response only supports HarmonicSurfaceTraction drives \
+                     (got drive '{}')",
+                    d.drive_id
+                ),
+            });
+        }
+    }
+
+    let mag_damp_include = matches!(plan.damping_policy, EigenDampingPolicyIR::Include);
+    let mech_damp_include = matches!(
+        plan.mechanical_damping_policy.unwrap_or(plan.damping_policy),
+        EigenDampingPolicyIR::Include
+    );
+
+    #[cfg(not(any(feature = "cuda", feature = "fdm-native-cpu")))]
+    {
+        let _ = (u0, k_vecs, mag_damp_include, mech_damp_include, use_gpu, output_dir);
+        return Err(RunError {
+            message: "Coupled FDM frequency_response requires native libfullmag_fdm build"
+                .to_string(),
+        });
+    }
+
+    #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+    {
+        use fullmag_fdm_sys as ffi;
+
+        /* Clone elastodynamics plan with synchronized drives & independent mechanical damping policy.
+         * Also zero delta_kc1_ms_j_m3 on the cloned elastodynamics plan because fdm_base.material
+         * already has delta_kc1_ms incorporated by the planner (fdm.rs:5966). */
+        let mut elasto_eff = elasto_orig.clone();
+        if !plan.acoustic_drives.is_empty() {
+            elasto_eff.acoustic_drives = plan.acoustic_drives.clone();
+        }
+        elasto_eff.mode = fullmag_ir::FdmMechanicalModeIR::Quasistatic;
+        for m in &mut elasto_eff.materials_voigt_lab {
+            if !mech_damp_include {
+                m.damping = MechanicalDampingIR::None;
+            }
+            m.delta_kc1_ms_j_m3 = 0.0;
+        }
+        if !mech_damp_include {
+            elasto_eff.absorbing_layers.clear();
+        }
+
+        let [nx_f, ny_f, nz_f] = plan.fdm_base.grid.cells;
+        let [ox, oy, oz] = elasto_eff.mag_subgrid_offset;
+
+        /* Build per-mech-cell magnetic equilibrium arrays (zero outside magnetic subgrid!) */
+        let mut m0_mech = vec![0.0_f64; 3 * mech_cells];
+        let mut ms_mech = vec![0.0_f64; mech_cells];
+        let mut aex_mech = vec![0.0_f64; mech_cells];
+        let mut alpha_mech = vec![0.0_f64; mech_cells];
+        let mut ku1_mech = vec![0.0_f64; mech_cells];
+        let mut ku2_mech = vec![0.0_f64; mech_cells];
+        let mut anis_u_mech = vec![0.0_f64; 3 * mech_cells];
+        let mut kc1_mech = vec![0.0_f64; mech_cells];
+        let mut kc2_mech = vec![0.0_f64; mech_cells];
+        let mut kc3_mech = vec![0.0_f64; mech_cells];
+        let mut c1_mech = vec![0.0_f64; 3 * mech_cells];
+        let mut c2_mech = vec![0.0_f64; 3 * mech_cells];
+        let mut c3_mech = vec![0.0_f64; 3 * mech_cells];
+
+        let anis_u_def = plan
+            .fdm_base
+            .material
+            .anisotropy_axis
+            .unwrap_or([0.0, 0.0, 1.0]);
+        let (cub_c1, cub_c2, cub_c3) = resolve_cubic_axes(
+            plan.fdm_base.material.cubic_anisotropy_axis1,
+            plan.fdm_base.material.cubic_anisotropy_axis2,
+        );
+        for c in 0..mech_cells {
+            m0_mech[3 * c + 2] = 1.0;
+            anis_u_mech[3 * c..3 * c + 3].copy_from_slice(&anis_u_def);
+            c1_mech[3 * c..3 * c + 3].copy_from_slice(&cub_c1);
+            c2_mech[3 * c..3 * c + 3].copy_from_slice(&cub_c2);
+            c3_mech[3 * c..3 * c + 3].copy_from_slice(&cub_c3);
+        }
+
+        for iz_f in 0..nz_f {
+            for iy_f in 0..ny_f {
+                for ix_f in 0..nx_f {
+                    let ix_m = ox + ix_f;
+                    let iy_m = oy + iy_f;
+                    let iz_m = oz + iz_f;
+                    if ix_m >= nx_m || iy_m >= ny_m || iz_m >= nz_m {
+                        continue;
+                    }
+                    let c_f = ((iz_f * ny_f + iy_f) * nx_f + ix_f) as usize;
+                    let c_m = ((iz_m * ny_m + iy_m) * nx_m + ix_m) as usize;
+                    let active = plan
+                        .fdm_base
+                        .active_mask
+                        .as_ref()
+                        .map(|mask| mask.get(c_f).copied().unwrap_or(false))
+                        .unwrap_or(true);
+                    if !active {
+                        continue;
+                    }
+                    let ms = plan
+                        .fdm_base
+                        .material
+                        .ms_field
+                        .as_ref()
+                        .and_then(|f| f.get(c_f).copied())
+                        .unwrap_or(plan.fdm_base.material.saturation_magnetisation);
+                    if ms <= 0.0 {
+                        continue;
+                    }
+                    let m0 = plan
+                        .fdm_base
+                        .initial_magnetization
+                        .get(c_f)
+                        .copied()
+                        .unwrap_or([0.0, 0.0, 1.0]);
+                    m0_mech[3 * c_m..3 * c_m + 3].copy_from_slice(&m0);
+                    ms_mech[c_m] = ms;
+                    aex_mech[c_m] = plan
+                        .fdm_base
+                        .material
+                        .a_field
+                        .as_ref()
+                        .and_then(|f| f.get(c_f).copied())
+                        .unwrap_or(plan.fdm_base.material.exchange_stiffness);
+                    alpha_mech[c_m] = if mag_damp_include {
+                        plan.fdm_base
+                            .material
+                            .alpha_field
+                            .as_ref()
+                            .and_then(|f| f.get(c_f).copied())
+                            .unwrap_or(plan.fdm_base.material.damping)
+                    } else {
+                        0.0
+                    };
+                    ku1_mech[c_m] = plan.fdm_base.material.uniaxial_anisotropy_ku1.unwrap_or(0.0);
+                    ku2_mech[c_m] = plan.fdm_base.material.uniaxial_anisotropy_ku2.unwrap_or(0.0);
+                    kc1_mech[c_m] = plan.fdm_base.material.cubic_anisotropy_kc1.unwrap_or(0.0);
+                    kc2_mech[c_m] = plan.fdm_base.material.cubic_anisotropy_kc2.unwrap_or(0.0);
+                    kc3_mech[c_m] = plan.fdm_base.material.cubic_anisotropy_kc3.unwrap_or(0.0);
+                }
+            }
+        }
+
+        let phase_c = plan.excitation.phase_rad.cos();
+        let phase_s = plan.excitation.phase_rad.sin();
+        let h_rf_re = [
+            plan.excitation.field_au_per_m[0] * phase_c,
+            plan.excitation.field_au_per_m[1] * phase_c,
+            plan.excitation.field_au_per_m[2] * phase_c,
+        ];
+        let h_rf_im = [
+            plan.excitation.field_au_per_m[0] * phase_s,
+            plan.excitation.field_au_per_m[1] * phase_s,
+            plan.excitation.field_au_per_m[2] * phase_s,
+        ];
+        let h_ext = plan.fdm_base.external_field.unwrap_or([0.0, 0.0, 0.0]);
+        let freqs = &plan.frequencies_hz.values_hz;
+        let nf = freqs.len();
+
+        let mut out_m_re_im = vec![0.0_f64; nf * 6 * mech_cells];
+        let mut out_q_re_im = vec![0.0_f64; nf * 4 * mech_cells];
+        let mut out_mean_u = vec![0.0_f64; nf * 6];
+        let mut out_disp_amp = vec![0.0_f64; nf];
+        let mut out_p_abs = vec![0.0_f64; nf];
+        let mut out_eq = vec![0.0_f64; nf];
+        let mut out_eu = vec![0.0_f64; nf];
+        let mut out_max_res = vec![0.0_f64; nf];
+
+        let (used_gpu_flag, cudss_npivots_total) =
+            crate::fdm::cpu::native_hpc::with_elastodynamics_ffi_descs(
+                &elasto_eff,
+                Some(&plan.fdm_base),
+                |mech_desc, mech_ext, _engine| {
+                    let hb_desc = ffi::fullmag_fdm_harmonic_balance_3d_desc_v1 {
+                        abi_version: ffi::FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1,
+                        struct_size:
+                            std::mem::size_of::<ffi::fullmag_fdm_harmonic_balance_3d_desc_v1>()
+                                as u32,
+                        mech_desc,
+                        mech_ext,
+                        use_gpu: if use_gpu { 1u32 } else { 0u32 },
+                        include_demag: if plan.operator.include_demag && plan.fdm_base.enable_demag
+                        {
+                            1u32
+                        } else {
+                            0u32
+                        },
+                        include_exchange: if plan.fdm_base.enable_exchange {
+                            1u32
+                        } else {
+                            0u32
+                        },
+                        include_mechanics: 1u32,
+                        include_mag_damping: if mag_damp_include { 1u32 } else { 0u32 },
+                        include_mech_damping: if mech_damp_include { 1u32 } else { 0u32 },
+                        freq_count: nf as u32,
+                        pad0: 0,
+                        gamma0_m_a_s: plan.fdm_base.gyromagnetic_ratio,
+                        k_vector_rad_per_m: k_vecs[0],
+                        h_ext_a_m: h_ext,
+                        h_rf_re_a_m: h_rf_re,
+                        h_rf_im_a_m: h_rf_im,
+                        m0_aos: m0_mech.as_ptr(),
+                        u0_cell_aos: u0.as_ptr(),
+                        ms_cell: ms_mech.as_ptr(),
+                        aex_cell: aex_mech.as_ptr(),
+                        alpha_cell: alpha_mech.as_ptr(),
+                        h_ext_cell_aos: std::ptr::null(),
+                        h_rf_cell_re_im: std::ptr::null(),
+                        ku1_cell: ku1_mech.as_ptr(),
+                        ku2_cell: ku2_mech.as_ptr(),
+                        anis_u_cell_aos: anis_u_mech.as_ptr(),
+                        kc1_cell: kc1_mech.as_ptr(),
+                        kc2_cell: kc2_mech.as_ptr(),
+                        kc3_cell: kc3_mech.as_ptr(),
+                        cubic_c1_cell_aos: c1_mech.as_ptr(),
+                        cubic_c2_cell_aos: c2_mech.as_ptr(),
+                        cubic_c3_cell_aos: c3_mech.as_ptr(),
+                        frequencies_hz: freqs.as_ptr(),
+                    };
+
+                    let mut hb_res = ffi::fullmag_fdm_harmonic_balance_3d_result_v1 {
+                        abi_version: ffi::FULLMAG_FDM_HARMONIC_BALANCE_3D_ABI_V1,
+                        struct_size:
+                            std::mem::size_of::<ffi::fullmag_fdm_harmonic_balance_3d_result_v1>()
+                                as u32,
+                        freq_count: nf as u32,
+                        n_cells: mech_cells as u32,
+                        out_m_complex_re_im: out_m_re_im.as_mut_ptr(),
+                        out_q_complex_re_im: out_q_re_im.as_mut_ptr(),
+                        out_mean_delta_u_re_im: out_mean_u.as_mut_ptr(),
+                        out_disp_amplitude_m: out_disp_amp.as_mut_ptr(),
+                        out_absorbed_power_w: out_p_abs.as_mut_ptr(),
+                        out_eps_q: out_eq.as_mut_ptr(),
+                        out_eps_u: out_eu.as_mut_ptr(),
+                        out_max_block_residual: out_max_res.as_mut_ptr(),
+                        out_cudss_npivots_total: 0,
+                        out_used_gpu: 0,
+                        out_n_q_dof: 0,
+                        out_n_u_dof: 0,
+                        out_n_ghost_dof: 0,
+                    };
+
+                    let mut err_buf = vec![0u8; 4096];
+                    let rc = unsafe {
+                        ffi::fullmag_fdm_solve_harmonic_balance_3d_v1(
+                            &hb_desc,
+                            &mut hb_res,
+                            err_buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                            err_buf.len() as u64,
+                        )
+                    };
+                    if rc != ffi::FULLMAG_FDM_OK {
+                        let msg = c_error_buf_to_string(&err_buf);
+                        return Err(RunError {
+                            message: format!(
+                                "fullmag_fdm_solve_harmonic_balance_3d_v1 failed (rc={rc}): {msg}"
+                            ),
+                        });
+                    }
+                    if use_gpu && hb_res.out_used_gpu == 0 {
+                        return Err(RunError {
+                            message: "FDM GPU 3D Harmonic Balance solver unexpectedly did not execute on GPU"
+                                .to_string(),
+                        });
+                    }
+                    Ok((hb_res.out_used_gpu != 0, hb_res.out_cudss_npivots_total))
+                },
+            )?;
+
+        let engine_id = if use_gpu {
+            "fdm_cuda"
+        } else {
+            "fdm_cpu_native_hpc"
+        };
+        let solver_model = if use_gpu {
+            "fdm_virieux_harmonic_balance_3d_gpu_cudss_c64f"
+        } else {
+            "fdm_virieux_harmonic_balance_3d_cpu_mkl_pardiso_mtype13"
+        };
+
+        let rank0_write = !crate::artifacts::is_non_zero_mpi_rank();
+        let response_dir = output_dir.join("response");
+        let points_dir = response_dir.join("frequency_points");
+        let fd_dir = output_dir.join("frequency_domain");
+        if rank0_write {
+            std::fs::create_dir_all(&points_dir).map_err(|err| RunError {
+                message: format!("Failed to create response directory: {err}"),
+            })?;
+            std::fs::create_dir_all(&fd_dir).map_err(|err| RunError {
+                message: format!("Failed to create frequency_domain directory: {err}"),
+            })?;
+        }
+
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let mut sweep_points = Vec::with_capacity(nf);
+        let mut point_paths = Vec::with_capacity(nf);
+
+        for (fi, &freq_hz) in freqs.iter().enumerate() {
+            let omega = two_pi * freq_hz;
+            let base_m = fi * 6 * mech_cells;
+            let mut m_complex: Vec<[f64; 2]> = Vec::with_capacity(3 * mech_cells);
+            let mut max_m_amp = 0.0_f64;
+            for k in 0..(3 * mech_cells) {
+                let re = out_m_re_im[base_m + 2 * k];
+                let im = out_m_re_im[base_m + 2 * k + 1];
+                m_complex.push([re, im]);
+                max_m_amp = max_m_amp.max((re * re + im * im).sqrt());
+            }
+
+            let mean_u_re = [
+                out_mean_u[6 * fi],
+                out_mean_u[6 * fi + 2],
+                out_mean_u[6 * fi + 4],
+            ];
+            let mean_u_im = [
+                out_mean_u[6 * fi + 1],
+                out_mean_u[6 * fi + 3],
+                out_mean_u[6 * fi + 5],
+            ];
+
+            let rel_point_path = format!("response/frequency_points/frequency_{fi:04}.json");
+            point_paths.push(rel_point_path.clone());
+
+            let pt_json = serde_json::json!({
+                "schema_version": "frequency_response_point.v1",
+                "frequency_index": fi,
+                "frequency_hz": freq_hz,
+                "angular_frequency_rad_per_s": omega,
+                "frequency_point_artifact_path": rel_point_path,
+                "m_complex": m_complex,
+                "response_amplitude": max_m_amp,
+                "absorbed_power_w": out_p_abs[fi],
+                "absorbed_power_density": out_p_abs[fi],
+                "displacement_amplitude_m": out_disp_amp[fi],
+                "mean_delta_u_real_m": mean_u_re,
+                "mean_delta_u_imag_m": mean_u_im,
+                "eps_q": out_eq[fi],
+                "eps_u": out_eu[fi],
+                "max_block_residual": out_max_res[fi],
+                "relative_residual_l2_norm": out_max_res[fi],
+                "residual_l2_norm": out_max_res[fi],
+                "coupled_mechanics": true,
+            });
+            if rank0_write {
+                std::fs::write(
+                    output_dir.join(&rel_point_path),
+                    serde_json::to_vec_pretty(&pt_json).map_err(|err| RunError {
+                        message: format!("Failed to serialize FDM frequency point: {err}"),
+                    })?,
+                )
+                .map_err(|err| RunError {
+                    message: format!("Failed to write FDM frequency point: {err}"),
+                })?;
+            }
+            sweep_points.push(pt_json);
+        }
+
+        let sweep_v1 = serde_json::json!({
+            "schema_version": "magnetic_response_sweep.v1",
+            "backend_engine_id": engine_id,
+            "solver_model": solver_model,
+            "used_gpu": used_gpu_flag,
+            "cudss_npivots_total": cudss_npivots_total,
+            "damping_policy": if mag_damp_include { "include" } else { "ignore" },
+            "mechanical_damping_policy": if mech_damp_include { "include" } else { "ignore" },
+            "lane_classification": if use_gpu { "fdm_gpu_cudss_harmonic_balance_3d" } else { "fdm_cpu_pardiso_harmonic_balance_3d" },
+            "matrix_layout": "congruently_scaled_virieux_3d_harmonic_balance",
+            "excitation_kind": "coupled_magnetic_and_mechanical",
+            "si_units": {
+                "frequency": "Hz",
+                "angular_frequency": "rad/s",
+                "displacement": "m",
+                "absorbed_power": "W"
+            },
+            "coupled_mechanics": true,
+            "congruently_scaled": true,
+            "point_count": sweep_points.len(),
+            "points": sweep_points,
+        });
+        let sweep_v2 = serde_json::json!({
+            "schema_version": "magnetic_response_sweep.v2",
+            "source_sweep_artifact": "response/magnetic_response_sweep.v1.json",
+            "status": "completed",
+            "complete": true,
+            "interrupted": false,
+            "backend_engine_id": engine_id,
+            "solver_model": solver_model,
+            "used_gpu": used_gpu_flag,
+            "cudss_npivots_total": cudss_npivots_total,
+            "coupled_mechanics": true,
+            "frequency_point_artifact_paths": point_paths,
+            "points": sweep_points,
+        });
+        let manifest = serde_json::json!({
+            "schema_version": "frequency_domain_manifest.v1",
+            "solve_kind": "fdm_coupled_3d_harmonic_balance_response",
+            "backend_engine_id": engine_id,
+            "solver_model": solver_model,
+            "status": "ready",
+            "artifacts": {
+                "response_sweep_v1_path": "response/magnetic_response_sweep.v1.json",
+                "response_sweep_v2_path": "response/magnetic_response_sweep.v2.json",
+                "frequency_point_artifact_paths": point_paths,
+            }
+        });
+
+        if rank0_write {
+            std::fs::write(
+                response_dir.join("magnetic_response_sweep.v1.json"),
+                serde_json::to_vec_pretty(&sweep_v1).map_err(|err| RunError {
+                    message: format!("Failed to serialize FDM sweep v1: {err}"),
+                })?,
+            )
+            .map_err(|err| RunError {
+                message: format!("Failed to write FDM magnetic_response_sweep.v1.json: {err}"),
+            })?;
+            std::fs::write(
+                response_dir.join("magnetic_response_sweep.v2.json"),
+                serde_json::to_vec_pretty(&sweep_v2).map_err(|err| RunError {
+                    message: format!("Failed to serialize FDM sweep v2: {err}"),
+                })?,
+            )
+            .map_err(|err| RunError {
+                message: format!("Failed to write FDM magnetic_response_sweep.v2.json: {err}"),
+            })?;
+            std::fs::write(
+                fd_dir.join("manifest.v1.json"),
+                serde_json::to_vec_pretty(&manifest).map_err(|err| RunError {
+                    message: format!("Failed to serialize FDM frequency_domain manifest: {err}"),
+                })?,
+            )
+            .map_err(|err| RunError {
+                message: format!("Failed to write FDM frequency_domain/manifest.v1.json: {err}"),
+            })?;
+        }
+
+        Ok(ExecutedRun {
+            result: RunResult {
+                status: RunStatus::Completed,
+                steps: vec![StepStats {
+                    step: nf as u64,
+                    time: 0.0,
+                    dt: 0.0,
+                    ..StepStats::default()
+                }],
+                final_magnetization: plan.fdm_base.initial_magnetization.clone(),
+                completion: Some(crate::relaxation::resolve_stage_completion(
+                    RunStatus::Completed,
+                    None,
+                    crate::relaxation::RelaxationCompletionMetrics::default(),
+                )),
+            },
+            initial_magnetization: plan.fdm_base.initial_magnetization.clone(),
+            field_snapshots: Vec::new(),
+            field_snapshot_count: 0,
+            auxiliary_artifacts: Vec::new(),
+            provenance: ExecutionProvenance {
+                execution_engine: engine_id.to_string(),
+                precision: "double".to_string(),
+                uses_cuda_kernels: use_gpu.then_some(true),
+                resolved_linear_solver: Some(solver_model.to_string()),
+                demag_operator_kind: (plan.operator.include_demag && plan.fdm_base.enable_demag)
+                    .then(|| "fdm_harmonic_balance_3d_newell_demag".to_string()),
+                ..ExecutionProvenance::default()
+            },
+        })
+    }
+}
+
+/// Execute a kernel-level verification probe on the Task 14 FDM spectral solvers (`fdm-spectral-probe`).
+pub fn run_fdm_spectral_probe(case: &str) -> Result<String, RunError> {
+    #[cfg(any(feature = "cuda", feature = "fdm-native-cpu"))]
+    {
+        use fullmag_fdm_sys as ffi;
+        let c_case = std::ffi::CString::new(case).map_err(|_| RunError {
+            message: "fdm-spectral-probe case contains interior NUL byte".to_string(),
+        })?;
+        let mut buf = vec![0u8; 65536];
+        let rc = unsafe {
+            ffi::fullmag_fdm_spectral_probe_v1(
+                c_case.as_ptr(),
+                buf.as_mut_ptr() as *mut std::os::raw::c_char,
+                buf.len() as u64,
+            )
+        };
+        let text = c_error_buf_to_string(&buf);
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(RunError {
+                message: format!("fdm-spectral-probe failed (rc={rc}): {text}"),
+            });
+        }
+        Ok(text)
+    }
+    #[cfg(not(any(feature = "cuda", feature = "fdm-native-cpu")))]
+    {
+        let _ = case;
+        Err(RunError {
+            message: "fdm-spectral-probe requires native libfullmag_fdm build".to_string(),
+        })
+    }
+}

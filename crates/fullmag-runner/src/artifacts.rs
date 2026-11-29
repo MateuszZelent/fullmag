@@ -1049,13 +1049,13 @@ fn mesh_runtime_metadata(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Valu
             "scope": "fdm_eigen",
             "grid": plan.fdm_base.grid,
             "mech_grid": plan.elastodynamics.as_ref().map(|e| &e.mech_grid),
-            "status": "fdm_coupled_spectral_pending_task14",
+            "status": "ready",
         }),
         BackendPlanIR::FdmFrequencyResponse(plan) => serde_json::json!({
             "scope": "fdm_frequency_response",
             "grid": plan.fdm_base.grid,
             "mech_grid": plan.elastodynamics.as_ref().map(|e| &e.mech_grid),
-            "status": "fdm_coupled_spectral_pending_task14",
+            "status": "ready",
         }),
     }
 }
@@ -4214,7 +4214,12 @@ fn should_write_plan_periodic_pairs_artifact(
     plan: &fullmag_ir::ExecutionPlanIR,
     executed: &ExecutedRun,
 ) -> bool {
-    if matches!(plan.backend_plan, BackendPlanIR::FemEigen(_)) {
+    if matches!(
+        plan.backend_plan,
+        BackendPlanIR::FemEigen(_)
+            | BackendPlanIR::FdmEigen(_)
+            | BackendPlanIR::FdmFrequencyResponse(_)
+    ) {
         return false;
     }
     if matches!(plan.backend_plan, BackendPlanIR::FemFrequencyResponse(_))
@@ -6490,7 +6495,7 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             "mech_grid": plan.elastodynamics.as_ref().map(|e| &e.mech_grid),
             "mode_count": plan.count,
             "operator": plan.operator,
-            "status": "fdm_coupled_spectral_pending_task14",
+            "status": "ready",
         }),
         BackendPlanIR::FdmFrequencyResponse(plan) => serde_json::json!({
             "backend": "fdm_frequency_response",
@@ -6498,7 +6503,7 @@ pub(crate) fn field_layout(plan: &fullmag_ir::ExecutionPlanIR) -> serde_json::Va
             "mech_grid": plan.elastodynamics.as_ref().map(|e| &e.mech_grid),
             "frequency_count": plan.frequencies_hz.values_hz.len(),
             "operator": plan.operator,
-            "status": "fdm_coupled_spectral_pending_task14",
+            "status": "ready",
         }),
     }
 }
