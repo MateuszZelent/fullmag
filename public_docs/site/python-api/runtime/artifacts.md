@@ -39,6 +39,16 @@ When `format="auto"` is passed, `infer_magnetization_state_format(path)` derives
 the path suffix (`.json`, `.zarr`, `.h5`/`.hdf5`, `.ovf`/`.omf`, `.npz`, `.npy`) and raises on
 unrecognized extensions. `sample` defaults to `-1` (the final frame in multi-sample archives).
 
+Loading accepts more than saving writes. `load_magnetization`, `load_field_state` and a magnet's
+`m.loadfile(...)` also read `ovf`, `npz` and `npy`. A Zarr store may hold fullmag's row arrays
+($[N, 3]$, $[T, N, 3]$ or flat), a MuMax3 grid $[t, z, y, x, c]$ or one frame $[z, y, x, c]$ with
+the mesh in the store attributes `Nx Ny Nz`, `dx dy dz` and `Tx Ty Tz`, or a fullmag field series
+`fields/<quantity>.zarr` stored as $[\text{sample}, \text{component}, \text{cell}]$. The path may be
+the store or the array itself; `dataset=` names the array when the store holds several. Grids are
+flattened with x fastest, then y, then z, which is the OVF order and the FDM cell order, and
+`sample=` selects the frame (the last one by default). The stage-autosave arrays under `stages/` in
+a run's Zarr output are rejected, because they record neither their component order nor their grid.
+
 (python-api-runtime-artifacts-python-api)=
 ## Python API
 
@@ -147,10 +157,12 @@ Zarr, HDF5 (`h5`), OVF (`ovf`), NumPy archives (`npz`), and raw NumPy arrays (`n
 
 (python-api-runtime-artifacts-implementation-mapping)=
 ## Implementation mapping
-Anchors: `packages/fullmag-py/src/fullmag/runtime/simulation.py` (`class Result`),
+Anchors: `packages/fullmag-py/src/fullmag/runtime/simulation.py` (`class Result`, `Result.save_state`),
 `packages/fullmag-py/src/fullmag/init/state_io.py` (`class FieldState`, `load_magnetization`,
-`save_magnetization`, `load_field_state`, `save_field_state`, `infer_magnetization_state_format`),
-and `packages/fullmag-py/src/fullmag/model/output_storage.py` (`class OutputStorage`).
+`save_magnetization`, `save_magnetization_from_f64le_stream`, `load_field_state`, `save_field_state`,
+`infer_magnetization_state_format`), `packages/fullmag-py/src/fullmag/init/zarr_layouts.py`
+(`read_structured_zarr_state`), and `packages/fullmag-py/src/fullmag/model/output_storage.py`
+(`class OutputStorage`).
 
 (python-api-runtime-artifacts-validation)=
 ## Validation
