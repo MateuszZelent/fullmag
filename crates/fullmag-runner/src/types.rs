@@ -3599,6 +3599,135 @@ pub struct FdmGpuPrecisionPolicyReceipt {
     pub accounting_valid: bool,
 }
 
+/// CUDA's wait scheduling policy captured when a native GPU backend is created.
+/// `effective_mode = auto` reports CUDA's runtime policy, not which heuristic
+/// branch it chooses for any particular synchronization wait.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CudaWaitModeProvenance {
+    pub schema_version: String,
+    pub requested_mode: CudaWaitModeRequest,
+    pub resolution: CudaWaitModeResolution,
+    pub effective_mode: CudaWaitModeEffective,
+    /// Raw `cudaDeviceScheduleMask` bits returned by `cudaGetDeviceFlags`.
+    pub schedule_flags: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CudaWaitModeRequest {
+    Default,
+    Spin,
+    Yield,
+    Blocking,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CudaWaitModeResolution {
+    CudaDefault,
+    Requested,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CudaWaitModeEffective {
+    Auto,
+    Spin,
+    Yield,
+    Blocking,
+    Unknown,
+}
+
+impl CudaWaitModeProvenance {
+    pub(crate) fn from_native_codes(
+        requested_mode: u32,
+        resolution: u32,
+        effective_mode: u32,
+        schedule_flags: u32,
+    ) -> Result<Self, &'static str> {
+        let requested_mode = match requested_mode {
+            0 => CudaWaitModeRequest::Default,
+            1 => CudaWaitModeRequest::Spin,
+            2 => CudaWaitModeRequest::Yield,
+            3 => CudaWaitModeRequest::Blocking,
+            _ => return Err("unknown_requested_mode"),
+        };
+        let resolution = match resolution {
+            0 if requested_mode == CudaWaitModeRequest::Default => {
+                CudaWaitModeResolution::CudaDefault
+            }
+            1 if requested_mode != CudaWaitModeRequest::Default => {
+                CudaWaitModeResolution::Requested
+            }
+            _ => return Err("requested_mode_resolution_mismatch"),
+        };
+        let effective_mode = match (effective_mode, schedule_flags) {
+            (0, 0) => CudaWaitModeEffective::Auto,
+            (1, 1) => CudaWaitModeEffective::Spin,
+            (2, 2) => CudaWaitModeEffective::Yield,
+            (4, 4) => CudaWaitModeEffective::Blocking,
+            (u32::MAX, flags) if !matches!(flags, 0 | 1 | 2 | 4) => {
+                CudaWaitModeEffective::Unknown
+            }
+            _ => return Err("effective_mode_flags_mismatch"),
+        };
+        Ok(Self {
+            schema_version: "fullmag.cuda_wait_mode_provenance.v1".to_string(),
+            requested_mode,
+            resolution,
+            effective_mode,
+            schedule_flags,
+        })
+    }
+}
+
+#[cfg(test)]
+mod cuda_wait_mode_provenance_tests {
+    use super::{
+        CudaWaitModeEffective, CudaWaitModeProvenance, CudaWaitModeRequest,
+        CudaWaitModeResolution,
+    };
+
+    #[test]
+    fn captures_default_resolution_and_cuda_effective_auto() {
+        let provenance = CudaWaitModeProvenance::from_native_codes(0, 0, 0, 0).unwrap();
+
+        assert_eq!(provenance.requested_mode, CudaWaitModeRequest::Default);
+        assert_eq!(provenance.resolution, CudaWaitModeResolution::CudaDefault);
+        assert_eq!(provenance.effective_mode, CudaWaitModeEffective::Auto);
+        assert_eq!(provenance.schedule_flags, 0);
+    }
+
+    #[test]
+    fn captures_explicit_mode_and_retains_unknown_future_schedule_flags() {
+        let explicit = CudaWaitModeProvenance::from_native_codes(3, 1, 4, 4).unwrap();
+        assert_eq!(explicit.requested_mode, CudaWaitModeRequest::Blocking);
+        assert_eq!(explicit.resolution, CudaWaitModeResolution::Requested);
+        assert_eq!(explicit.effective_mode, CudaWaitModeEffective::Blocking);
+
+        let future = CudaWaitModeProvenance::from_native_codes(0, 0, u32::MAX, 3).unwrap();
+        assert_eq!(future.effective_mode, CudaWaitModeEffective::Unknown);
+        assert_eq!(future.schedule_flags, 3);
+    }
+
+    #[test]
+    fn rejects_requested_mode_resolution_mismatch() {
+        assert_eq!(
+            CudaWaitModeProvenance::from_native_codes(0, 1, 0, 0),
+            Err("requested_mode_resolution_mismatch")
+        );
+        assert_eq!(
+            CudaWaitModeProvenance::from_native_codes(1, 0, 1, 1),
+            Err("requested_mode_resolution_mismatch")
+        );
+        assert_eq!(
+            CudaWaitModeProvenance::from_native_codes(0, 0, u32::MAX, 1),
+            Err("effective_mode_flags_mismatch")
+        );
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FdmGpuExecutionReceipt {
     pub requested: String,
@@ -3626,6 +3755,8 @@ pub struct FdmGpuExecutionReceipt {
     pub gpu_workspace: Option<FdmGpuWorkspaceTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision_policy: Option<FdmGpuPrecisionPolicyReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_wait_mode: Option<CudaWaitModeProvenance>,
     pub validation_state: String,
     pub accounting_valid: bool,
 }
@@ -3810,6 +3941,7 @@ impl FdmGpuExecutionReceipt {
             local_pipeline: None,
             gpu_workspace: None,
             precision_policy: None,
+            cuda_wait_mode: None,
             validation_state: "unvalidated".to_string(),
             accounting_valid: false,
         }
@@ -4051,6 +4183,10 @@ mod fdm_gpu_execution_receipt_contract_tests {
                 },
                 accounting_valid: true,
             }),
+            cuda_wait_mode: Some(
+                CudaWaitModeProvenance::from_native_codes(0, 0, 0, 0)
+                    .expect("valid CUDA default policy"),
+            ),
             validation_state: "unvalidated".into(),
             accounting_valid: true,
         });
@@ -4060,6 +4196,10 @@ mod fdm_gpu_execution_receipt_contract_tests {
         assert_eq!(receipt["requested"], "gpu");
         assert_eq!(receipt["resolved"], "device_resident");
         assert_eq!(receipt["executed"], "cuda_fdm");
+        assert_eq!(receipt["cuda_wait_mode"]["requested_mode"], "default");
+        assert_eq!(receipt["cuda_wait_mode"]["resolution"], "cuda_default");
+        assert_eq!(receipt["cuda_wait_mode"]["effective_mode"], "auto");
+        assert_eq!(receipt["cuda_wait_mode"]["schedule_flags"], 0);
         assert_eq!(receipt["fallback_count"], 0);
         assert_eq!(
             receipt["transfer_counts"]["observation_full_vector_d2h_count"],
@@ -4140,6 +4280,8 @@ pub struct FemGpuExecutionReceipt {
     pub hot_loop_compute_h2d_bytes: u64,
     pub hot_loop_compute_d2h_bytes: u64,
     pub hot_loop_compute_host_sync_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_wait_mode: Option<CudaWaitModeProvenance>,
     pub accounting_valid: bool,
 }
 
@@ -4240,6 +4382,10 @@ mod fem_gpu_execution_receipt_contract_tests {
             hot_loop_compute_h2d_bytes: 24,
             hot_loop_compute_d2h_bytes: 24,
             hot_loop_compute_host_sync_count: 2,
+            cuda_wait_mode: Some(
+                CudaWaitModeProvenance::from_native_codes(3, 1, 4, 4)
+                    .expect("valid explicitly applied CUDA blocking policy"),
+            ),
             accounting_valid: true,
         });
 
@@ -4249,6 +4395,10 @@ mod fem_gpu_execution_receipt_contract_tests {
         assert_eq!(receipt["resolved"], "hybrid_cpu_poisson");
         assert_eq!(receipt["executed"], "cuda_fem_hybrid_cpu_poisson");
         assert_eq!(receipt["execution_class"], "hybrid_cpu_poisson");
+        assert_eq!(receipt["cuda_wait_mode"]["requested_mode"], "blocking");
+        assert_eq!(receipt["cuda_wait_mode"]["resolution"], "requested");
+        assert_eq!(receipt["cuda_wait_mode"]["effective_mode"], "blocking");
+        assert_eq!(receipt["cuda_wait_mode"]["schedule_flags"], 4);
         assert_eq!(receipt["executed_host_operator_mask"], 0x204);
         assert_eq!(receipt["hot_loop_compute_d2h_bytes"], 24);
     }
@@ -4322,6 +4472,7 @@ mod fem_gpu_execution_receipt_contract_tests {
             hot_loop_compute_h2d_bytes: 0,
             hot_loop_compute_d2h_bytes: 0,
             hot_loop_compute_host_sync_count: 0,
+            cuda_wait_mode: None,
             accounting_valid: true,
         }
     }

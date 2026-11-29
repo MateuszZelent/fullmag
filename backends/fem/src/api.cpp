@@ -8245,6 +8245,38 @@ int fullmag_fem_backend_validate_strict_gpu_rk_plan(fullmag_fem_backend *handle)
     return FULLMAG_FEM_OK;
 }
 
+int fullmag_fem_backend_get_cuda_wait_mode_provenance_v1(
+    fullmag_fem_backend *handle,
+    fullmag_cuda_wait_mode_provenance_v1 *out_provenance
+) {
+    if (out_provenance == nullptr) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_get_cuda_wait_mode_provenance_v1 received null out_provenance");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_cuda_wait_mode_provenance_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (out_provenance->abi_version != FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1
+        || out_provenance->struct_size != sizeof(fullmag_cuda_wait_mode_provenance_v1)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_get_cuda_wait_mode_provenance_v1 received unsupported ABI layout");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!handle->context.mfem_context.cuda_wait_mode_provenance_valid) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "native FEM CUDA wait-mode provenance is unavailable for this backend");
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
+    *out_provenance = handle->context.mfem_context.cuda_wait_mode_provenance;
+    return FULLMAG_FEM_OK;
+}
+
 int fullmag_fem_backend_gpu_execution_receipt_v1(
     fullmag_fem_backend *handle,
     fullmag_fem_gpu_execution_receipt_v1 *out_receipt

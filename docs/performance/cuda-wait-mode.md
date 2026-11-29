@@ -5,10 +5,13 @@ the policy.
 
 ## Why
 
-When the host thread waits for GPU work (a stream or device synchronization inside fullmag, cuDSS or
-hypre), CUDA's default policy (`cudaDeviceScheduleAuto`) spins on the CPU as long as the process has fewer
-active CUDA contexts than logical CPUs. A fullmag job therefore keeps one CPU core fully busy for the whole
-run, even while the GPU does all the work.
+When a host thread waits for GPU work (a stream or device synchronization inside fullmag, cuDSS or
+hypre), CUDA's default policy (`cudaDeviceScheduleAuto`) selects a scheduling behavior by heuristic. The
+CUDA Runtime API documents that, on typical systems, CUDA yields when the process has more active contexts
+than logical processors and otherwise spins; Tegra may use a power-profile heuristic that chooses blocking
+synchronization on low-power devices. The `auto` flag therefore does not identify one fixed CPU behavior.
+Fullmag records the policy returned by `cudaGetDeviceFlags` during backend initialization, after device
+selection, without claiming which heuristic branch is used for each wait.
 
 This matters on machines where several GPU jobs share few CPU cores, for example production rigs with 5–10
 GPUs and one CPU. The 2026-11-26 rig emulation found that a FEM GPU job sharing its core with one busy
@@ -20,16 +23,41 @@ process took 2× longer to set up, and its steps were 29 % (cuDSS) and 74 % (CG/
 `backends/fem/cpu/mfem/runtime/mfem_context.cpp`) and by both FDM GPU create paths
 (`backends/fdm/api/c_api.cpp`):
 
-| Value | CUDA flag | Host thread while waiting |
+| Value | CUDA flag | Meaning |
 |---|---|---|
-| unset or `default` | none set (`cudaDeviceScheduleAuto`) | spins in practice |
-| `spin` | `cudaDeviceScheduleSpin` | spins |
-| `yield` | `cudaDeviceScheduleYield` | spins, but yields the core to other threads |
-| `blocking` | `cudaDeviceScheduleBlockingSync` | sleeps until the GPU signals completion |
+| unset, empty, or `default` | no flag changed by this setting | Keep CUDA's current policy |
+| `spin` | `cudaDeviceScheduleSpin` | Busy-wait while waiting |
+| `yield` | `cudaDeviceScheduleYield` | Yield the CPU thread while waiting |
+| `blocking` | `cudaDeviceScheduleBlockingSync` | Block the CPU thread while waiting |
 
-Any other value, and any refusal by CUDA to apply the flag, fails backend creation; the old policy is never
-kept silently. When a mode is applied, the backend logs one line, for example
-`[fullmag] FEM CUDA wait mode: blocking (schedule flags 0x4)`.
+Any other value, a failure to read CUDA's current policy, or CUDA refusing an explicit mode fails backend
+creation; the old policy is never kept silently. After selecting the device, both FDM and FEM read the
+current flags. For an explicit request they update only the scheduling bits, read the flags again, and
+fail if CUDA reports a different scheduling policy. The default path does not call `cudaSetDeviceFlags`.
+The backend logs the request, resolution, and policy reported by CUDA, for example
+`[fullmag] FEM CUDA wait mode: requested=blocking resolution=requested effective=blocking schedule_flags=0x4`.
+
+## Run provenance
+
+The successful native GPU run records the setting under
+`fdm_gpu_execution_receipt.cuda_wait_mode` or `fem_gpu_execution_receipt.cuda_wait_mode`. A direct FEM
+minimizer records the same object under
+`fem_gpu_minimizer_execution_receipt.accounting.cuda_wait_mode`:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `requested_mode` | `default`, `spin`, `yield`, `blocking` | Canonicalized environment request. `default` covers an unset, empty, or literal `default` value. |
+| `resolution` | `cuda_default`, `requested` | `cuda_default` means this setting did not change CUDA flags. `requested` means an explicit mode was applied and confirmed. |
+| `effective_mode` | `auto`, `spin`, `yield`, `blocking`, `unknown` | Scheduling policy returned by `cudaGetDeviceFlags` during initialization. `auto` leaves the actual per-wait heuristic to CUDA. |
+| `schedule_flags` | integer | Raw scheduling bits from `cudaGetDeviceFlags & cudaDeviceScheduleMask`, retained to audit unknown future values. |
+
+The nested record has schema `fullmag.cuda_wait_mode_provenance.v1`. This distinguishes an explicit
+request from CUDA's default and records the effective policy without claiming that `auto` selected a
+particular CPU behavior. The mode is read once during backend initialization and is not inferred from
+stderr or queried later from whichever device happens to be current.
+
+The meanings of `cudaDeviceScheduleAuto`, `cudaDeviceScheduleSpin`, `cudaDeviceScheduleYield`, and
+`cudaDeviceScheduleBlockingSync` follow the official [CUDA Runtime API device-management documentation](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__DEVICE.html).
 
 ## Measured on WSL2 (2026-11-26)
 
@@ -60,7 +88,8 @@ are open for discussion:
 2. **`blocking` by default.** Without sharing, `blocking` did not slow the step on WSL2 (24.6 vs 24.5 ms).
    If native Linux confirms that the wake-up cost stays small, one default is simpler than a load rule.
 
-Either way, the requested and the applied mode belong in the run provenance.
+Either way, the requested mode, the resolution path, and the policy reported by CUDA belong in the run
+provenance.
 
 The setting changes only how the host waits, not what is computed: results are expected to be identical.
 In the measurements, CG/AMG results were bitwise identical across modes. cuDSS results differ at the

@@ -95,6 +95,7 @@ mod tests {
             hot_loop_compute_h2d_bytes: 0,
             hot_loop_compute_d2h_bytes: 0,
             hot_loop_compute_host_sync_count: 0,
+            cuda_wait_mode: None,
             accounting_valid: true,
         };
         let mut terminal_side_effects = 0;
@@ -435,10 +436,12 @@ pub(crate) fn finalize_native_fem_relaxation(
     if engine == FemEngine::NativeGpu {
         if let Some(receipt_request) = finalization.fem_gpu_receipt_request.as_deref() {
             let native_receipt = backend.gpu_execution_receipt()?;
+            let cuda_wait_mode = backend.cuda_wait_mode_provenance()?;
             if plan.relaxation.as_ref().is_some_and(|control| {
                 super::algorithm::is_direct_minimizer(control.algorithm)
             }) {
-                let receipt = native_receipt.into_minimizer_provenance(receipt_request)?;
+                let mut receipt = native_receipt.into_minimizer_provenance(receipt_request)?;
+                receipt.accounting.cuda_wait_mode = Some(cuda_wait_mode);
                 if receipt_request == "strict_device" {
                     let initial_torque_convergence = final_stats.step == 0
                         && finalization.terminal_stats.as_ref().is_some_and(|stats| stats.step == 0)
@@ -464,7 +467,8 @@ pub(crate) fn finalize_native_fem_relaxation(
                 }
                 final_provenance.fem_gpu_minimizer_execution_receipt = Some(receipt);
             } else {
-                let receipt = native_receipt.into_provenance(receipt_request);
+                let mut receipt = native_receipt.into_provenance(receipt_request);
+                receipt.cuda_wait_mode = Some(cuda_wait_mode);
                 run_after_strict_receipt_gate(&receipt, receipt_request, || {
                     final_provenance.fem_gpu_execution_receipt = Some(receipt.clone())
                 })?;

@@ -27,6 +27,7 @@ include(FullmagCudaDriverLibrary)
 
 set(FEM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem.h
+    ${CMAKE_SOURCE_DIR}/include/fullmag_cuda_wait_mode.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_cuda_trace.h
 )
 

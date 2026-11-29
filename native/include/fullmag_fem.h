@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "fullmag_cuda_wait_mode.h"
 
 /* Export only the public C ABI when building the Windows shared library. */
 #if defined(_WIN32)
@@ -4680,6 +4681,12 @@ FULLMAG_FEM_API int fullmag_fem_backend_validate_strict_gpu_rk_plan(
 FULLMAG_FEM_API int fullmag_fem_backend_gpu_execution_receipt_v1(
     fullmag_fem_backend *handle,
     fullmag_fem_gpu_execution_receipt_v1 *out_receipt
+);
+
+/* Effective CUDA wait scheduling mode captured during GPU context setup. */
+FULLMAG_FEM_API int fullmag_fem_backend_get_cuda_wait_mode_provenance_v1(
+    fullmag_fem_backend *handle,
+    fullmag_cuda_wait_mode_provenance_v1 *out_provenance
 );
 
 FULLMAG_FEM_API int fullmag_fem_backend_demag_fem_bem_provenance_v1(

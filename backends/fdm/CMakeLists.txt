@@ -5,6 +5,7 @@
 
 set(FDM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fdm.h
+    ${CMAKE_SOURCE_DIR}/include/fullmag_cuda_wait_mode.h
 )
 
 set(FDM_SOURCES

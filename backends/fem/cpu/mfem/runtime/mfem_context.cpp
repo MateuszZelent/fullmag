@@ -66,24 +66,30 @@ std::optional<int> selected_cuda_device_from_env()
 }
 
 #if FULLMAG_HAS_CUDA_RUNTIME
-// How host threads wait for this process's CUDA work (docs/performance/cuda-wait-mode.md).
-// FULLMAG_CUDA_WAIT_MODE: unset or "default" keeps CUDA's default (cudaDeviceScheduleAuto, which
-// spins while the process has fewer active contexts than logical CPUs); "spin", "yield" or
-// "blocking" (cudaDeviceScheduleBlockingSync: the waiting thread sleeps until the GPU signals).
-// An unknown value or a CUDA refusal fails backend creation instead of keeping the default.
-bool apply_cuda_wait_mode_if_requested(std::string &error)
+// Capture the requested policy and the schedule flags CUDA reports after
+// applying it. CUDA's auto policy is a runtime heuristic, not a fixed wait mode.
+bool apply_cuda_wait_mode_if_requested(
+    std::string &error,
+    fullmag_cuda_wait_mode_provenance_v1 &provenance)
 {
     const char *raw = std::getenv("FULLMAG_CUDA_WAIT_MODE");
     const std::string mode = raw != nullptr ? raw : "";
-    if (mode.empty() || mode == "default") {
-        return true;
-    }
+    uint32_t requested = FULLMAG_CUDA_WAIT_MODE_REQUEST_DEFAULT;
+    uint32_t resolution = FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT;
     unsigned int schedule = 0;
-    if (mode == "spin") {
+    if (mode.empty() || mode == "default") {
+        // Preserve CUDA's current device policy and record it below.
+    } else if (mode == "spin") {
+        requested = FULLMAG_CUDA_WAIT_MODE_REQUEST_SPIN;
+        resolution = FULLMAG_CUDA_WAIT_MODE_RESOLUTION_REQUESTED;
         schedule = cudaDeviceScheduleSpin;
     } else if (mode == "yield") {
+        requested = FULLMAG_CUDA_WAIT_MODE_REQUEST_YIELD;
+        resolution = FULLMAG_CUDA_WAIT_MODE_RESOLUTION_REQUESTED;
         schedule = cudaDeviceScheduleYield;
     } else if (mode == "blocking") {
+        requested = FULLMAG_CUDA_WAIT_MODE_REQUEST_BLOCKING;
+        resolution = FULLMAG_CUDA_WAIT_MODE_RESOLUTION_REQUESTED;
         schedule = cudaDeviceScheduleBlockingSync;
     } else {
         error = "FULLMAG_CUDA_WAIT_MODE must be default, spin, yield or blocking; got '" + mode + "'";
@@ -91,8 +97,10 @@ bool apply_cuda_wait_mode_if_requested(std::string &error)
     }
     unsigned int flags = 0;
     cudaError_t cuda_err = cudaGetDeviceFlags(&flags);
-    if (cuda_err == cudaSuccess) {
-        cuda_err = cudaSetDeviceFlags((flags & (cudaDeviceMapHost | cudaDeviceLmemResizeToMax)) | schedule);
+    if (cuda_err == cudaSuccess
+        && resolution == FULLMAG_CUDA_WAIT_MODE_RESOLUTION_REQUESTED) {
+        cuda_err = cudaSetDeviceFlags(
+            (flags & ~static_cast<unsigned int>(cudaDeviceScheduleMask)) | schedule);
     }
     unsigned int applied = 0;
     if (cuda_err == cudaSuccess) {
@@ -102,12 +110,46 @@ bool apply_cuda_wait_mode_if_requested(std::string &error)
         error = "FULLMAG_CUDA_WAIT_MODE=" + mode + " could not be applied: " + cudaGetErrorString(cuda_err);
         return false;
     }
-    if ((applied & cudaDeviceScheduleMask) != schedule) {
+    const unsigned int schedule_flags = applied & cudaDeviceScheduleMask;
+    if (resolution == FULLMAG_CUDA_WAIT_MODE_RESOLUTION_REQUESTED
+        && schedule_flags != schedule) {
         error = "FULLMAG_CUDA_WAIT_MODE=" + mode + " was not applied by CUDA";
         return false;
     }
-    std::fprintf(stderr, "[fullmag] FEM CUDA wait mode: %s (schedule flags 0x%x)\n", mode.c_str(),
-                 applied & cudaDeviceScheduleMask);
+    uint32_t effective = FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_UNKNOWN;
+    switch (schedule_flags) {
+        case cudaDeviceScheduleAuto:
+            effective = FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_AUTO;
+            break;
+        case cudaDeviceScheduleSpin:
+            effective = FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_SPIN;
+            break;
+        case cudaDeviceScheduleYield:
+            effective = FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_YIELD;
+            break;
+        case cudaDeviceScheduleBlockingSync:
+            effective = FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_BLOCKING;
+            break;
+        default:
+            break;
+    }
+    provenance = {
+        FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1,
+        static_cast<uint32_t>(sizeof(fullmag_cuda_wait_mode_provenance_v1)),
+        requested,
+        resolution,
+        effective,
+        schedule_flags};
+    const char *requested_name = mode.empty() ? "default" : mode.c_str();
+    const char *resolution_name = resolution == FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT
+        ? "cuda_default" : "requested";
+    const char *effective_name = effective == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_AUTO ? "auto"
+        : effective == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_SPIN ? "spin"
+        : effective == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_YIELD ? "yield"
+        : effective == FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_BLOCKING ? "blocking" : "unknown";
+    std::fprintf(stderr,
+                 "[fullmag] FEM CUDA wait mode: requested=%s resolution=%s effective=%s schedule_flags=0x%x\n",
+                 requested_name, resolution_name, effective_name, schedule_flags);
     return true;
 }
 #endif
@@ -260,9 +302,11 @@ bool context_initialize_mfem(Context &ctx, std::string &error)
                         cudaGetErrorString(cuda_err);
                 return false;
             }
-            if (!apply_cuda_wait_mode_if_requested(error)) {
+            if (!apply_cuda_wait_mode_if_requested(
+                    error, ctx.mfem_context.cuda_wait_mode_provenance)) {
                 return false;
             }
+            ctx.mfem_context.cuda_wait_mode_provenance_valid = true;
 
             if (mfem::Device::IsConfigured()) {
                 ctx.mfem_context.device = nullptr;
