@@ -63,6 +63,7 @@ Issues = "https://github.com/MateuszZelent/fullmag/issues"
 
 [project.scripts]
 fullmag-python = "fullmag.runtime.cli:main"
+fullmag-mx3 = "fullmag.importers.mx3.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
