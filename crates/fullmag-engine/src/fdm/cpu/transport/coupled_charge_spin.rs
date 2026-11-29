@@ -1,8 +1,8 @@
 use super::coupled_block_linear::{
     add_scaled_matrix, cross_right_matrix, identity3, inverse3, norm, relative_spin_state_update,
-    relative_vector_update, restarted_gmres, scale_matrix, transverse_projector, Block4,
-    BlockDiagonalPreconditioner, BlockLinePreconditioner, BlockLineSystem, LocalInverseBlock,
-    Matrix3,
+    relative_vector_update, restarted_gmres_into, scale_matrix, transverse_projector, Block4,
+    BlockDiagonalPreconditioner, BlockLinePreconditioner, BlockLineScratch, BlockLineSystem,
+    GmresWorkspace, LocalInverseBlock, Matrix3,
 };
 use super::{
     ChargeBoundaryCondition, ChargeBoundaryConditions, OrientedSpinInterface, ReactionChannels,
@@ -11,7 +11,6 @@ use super::{
     StructuredSpinFace,
 };
 use crate::fdm::shared::types::{CellSize, EngineError, GridShape, Result};
-use std::cell::Cell;
 
 type Vector3 = [f64; 3];
 
@@ -145,9 +144,59 @@ pub struct CoupledChargeSpinProblem {
     boundary: CoupledChargeSpinBoundaryConditions,
     region_ids: Vec<u32>,
     interfaces: Vec<OrientedSpinInterface>,
+    interface_by_face: [Vec<Option<usize>>; 3],
     torque_targets: Option<SpinTorqueTargets>,
     state_revision: u64,
     operator_revision: u64,
+}
+
+struct ResidualScratch {
+    potential: Vec<f64>,
+    spin: Vec<Vector3>,
+    gradients: Vec<(Vector3, [[f64; 3]; 3])>,
+}
+
+impl ResidualScratch {
+    fn new(count: usize) -> Self {
+        Self {
+            potential: vec![0.0; count],
+            spin: vec![[0.0; 3]; count],
+            gradients: vec![([0.0; 3], [[0.0; 3]; 3]); count],
+        }
+    }
+}
+
+struct PreconditionerScratch {
+    remaining: Vec<f64>,
+    delta: Vec<f64>,
+    applied: Vec<f64>,
+    line: BlockLineScratch,
+}
+
+impl PreconditionerScratch {
+    fn new(dof_count: usize, preconditioner: &CoupledChargeSpinPreconditioner) -> Self {
+        match preconditioner {
+            CoupledChargeSpinPreconditioner::BlockJacobi(_) => Self {
+                remaining: Vec::new(),
+                delta: Vec::new(),
+                applied: Vec::new(),
+                line: BlockLineScratch::default(),
+            },
+            CoupledChargeSpinPreconditioner::LongitudinalLines(lines) => {
+                let max_line = lines
+                    .iter()
+                    .map(BlockLinePreconditioner::max_line_len)
+                    .max()
+                    .unwrap_or(0);
+                Self {
+                    remaining: vec![0.0; dof_count],
+                    delta: vec![0.0; dof_count],
+                    applied: vec![0.0; dof_count],
+                    line: BlockLineScratch::with_capacity(max_line),
+                }
+            }
+        }
+    }
 }
 
 enum CoupledChargeSpinPreconditioner {
@@ -156,24 +205,50 @@ enum CoupledChargeSpinPreconditioner {
 }
 
 impl CoupledChargeSpinPreconditioner {
-    fn apply_multiplicative<F>(&self, values: &[f64], operator: F) -> Result<Vec<f64>>
+    fn apply_multiplicative_into<F>(
+        &self,
+        values: &[f64],
+        out: &mut [f64],
+        scratch: &mut PreconditionerScratch,
+        mut operator: F,
+    ) -> Result<()>
     where
-        F: Fn(&[f64]) -> Result<Vec<f64>>,
+        F: FnMut(&[f64], &mut [f64]) -> Result<()>,
     {
         match self {
-            Self::BlockJacobi(preconditioner) => Ok(preconditioner.apply(values)),
+            Self::BlockJacobi(preconditioner) => {
+                preconditioner.apply_into(values, out);
+                Ok(())
+            }
             Self::LongitudinalLines(preconditioners) => {
-                let mut correction = vec![0.0; values.len()];
-                let mut remaining = values.to_vec();
-                for preconditioner in preconditioners {
-                    let delta = preconditioner.apply(&remaining);
-                    let applied = operator(&delta)?;
-                    for index in 0..values.len() {
-                        correction[index] += delta[index];
-                        remaining[index] -= applied[index];
+                let n = values.len();
+                out.fill(0.0);
+                scratch.remaining.copy_from_slice(values);
+                let last = preconditioners.len().saturating_sub(1);
+                for (sweep, preconditioner) in preconditioners.iter().enumerate() {
+                    preconditioner.apply_into(
+                        &scratch.remaining,
+                        &mut scratch.delta,
+                        &mut scratch.line,
+                    );
+                    if sweep < last {
+                        operator(&scratch.delta, &mut scratch.applied)?;
+                        for index in 0..n {
+                            out[index] += scratch.delta[index];
+                            scratch.remaining[index] -= scratch.applied[index];
+                        }
+                    } else {
+                        if scratch.delta.iter().any(|value| !value.is_finite()) {
+                            return Err(EngineError::new(
+                                "M2 state must contain four finite values per cell",
+                            ));
+                        }
+                        for index in 0..n {
+                            out[index] += scratch.delta[index];
+                        }
                     }
                 }
-                Ok(correction)
+                Ok(())
             }
         }
     }
@@ -274,6 +349,7 @@ impl CoupledChargeSpinProblem {
             boundary,
             region_ids: vec![0; count],
             interfaces: Vec::new(),
+            interface_by_face: [Vec::new(), Vec::new(), Vec::new()],
             torque_targets: None,
             state_revision: 0,
             operator_revision: 0,
@@ -351,9 +427,28 @@ impl CoupledChargeSpinProblem {
             }
             validate_interface(interface.law)?;
         }
+        let mut interface_by_face = [Vec::new(), Vec::new(), Vec::new()];
+        if !interfaces.is_empty() {
+            let count = self.grid.cell_count();
+            for axis_map in &mut interface_by_face {
+                axis_map.resize(count, None);
+            }
+            for (idx, interface) in interfaces.iter().enumerate() {
+                interface_by_face[interface.face.axis][interface.face.negative_cell] = Some(idx);
+            }
+        }
         self.region_ids = region_ids;
         self.interfaces = interfaces;
+        self.interface_by_face = interface_by_face;
         Ok(self)
+    }
+
+    fn find_interface(&self, axis: usize, negative_cell: usize) -> Option<&OrientedSpinInterface> {
+        self.interface_by_face[axis]
+            .get(negative_cell)
+            .copied()
+            .flatten()
+            .map(|index| &self.interfaces[index])
     }
 
     pub fn solve(
@@ -404,7 +499,11 @@ impl CoupledChargeSpinProblem {
             self.initial_state_guess()
         };
         zero_inactive(&mut state, &self.active_cells);
-        let affine = self.residual_flat(&vec![0.0; 4 * count])?;
+        let dof_count = 4 * count;
+        let mut residual_scratch = ResidualScratch::new(count);
+        let zeros = vec![0.0; dof_count];
+        let mut affine = vec![0.0; dof_count];
+        self.residual_flat_into(&zeros, &mut affine, &mut residual_scratch)?;
         let rhs: Vec<f64> = affine.iter().map(|value| -value).collect();
         let scales = self.block_scales();
         let block_jacobi = self.block_preconditioner()?;
@@ -412,24 +511,46 @@ impl CoupledChargeSpinProblem {
             Ok(lines) => CoupledChargeSpinPreconditioner::LongitudinalLines(lines),
             Err(_) => CoupledChargeSpinPreconditioner::BlockJacobi(block_jacobi),
         };
-        let preconditioner_applications = Cell::new(0usize);
-        let apply_preconditioner = |values: &[f64]| {
-            preconditioner
-                .apply_multiplicative(values, |direction| self.apply_linear(direction, &affine))
-        };
-        let preconditioned_rhs = apply_preconditioner(&rhs)?;
-        preconditioner_applications.set(preconditioner_applications.get() + 1);
+        let mut precond_scratch = PreconditionerScratch::new(dof_count, &preconditioner);
+        let mut gmres_workspace = GmresWorkspace::new();
+        let mut preconditioner_applications = 0usize;
+        let mut preconditioned_rhs = vec![0.0; dof_count];
+        preconditioner.apply_multiplicative_into(
+            &rhs,
+            &mut preconditioned_rhs,
+            &mut precond_scratch,
+            |delta, op_out| self.apply_linear_into(delta, &affine, op_out, &mut residual_scratch),
+        )?;
+        preconditioner_applications += 1;
         // The preconditioner makes this norm dimensionless.  Do not impose a
         // unit floor: for nanometre-scale cells the physical RHS can be much
         // smaller than one after block scaling, and a floor would turn the
         // requested relative tolerance into an unrelated absolute residual.
         let rhs_norm = norm(&preconditioned_rhs);
-        let linear_tolerance = if rhs_norm == 0.0 {
+        let nominal_linear_tolerance = if rhs_norm == 0.0 {
             config.absolute_tolerance
         } else {
             config
                 .absolute_tolerance
                 .max(config.relative_tolerance * rhs_norm)
+        };
+        // Because GMRES monitors the left-preconditioned norm ||M^{-1} r|| while
+        // the outer gate validates the separate unpreconditioned charge/spin
+        // scaled residuals against `acceptance`, solve 10x tighter (clamped to
+        // machine-safe bounds) and tighten further if an outer sweep misses the
+        // unpreconditioned gate so subsequent sweeps never stall with dJ=dmu=0.
+        let mut linear_tolerance = if rhs_norm == 0.0 {
+            config.absolute_tolerance
+        } else {
+            config
+                .absolute_tolerance
+                .max((0.1 * config.relative_tolerance).max(1.0e-14) * rhs_norm)
+                .min(nominal_linear_tolerance)
+        };
+        let min_linear_tolerance = if rhs_norm == 0.0 {
+            config.absolute_tolerance
+        } else {
+            (1.0e-15 * rhs_norm).min(linear_tolerance)
         };
 
         let mut total_linear_iterations = 0;
@@ -438,24 +559,60 @@ impl CoupledChargeSpinProblem {
         let mut relative_spin_update = f64::INFINITY;
         let mut picard_iterations = 0;
         let mut nonlinear_history = Vec::with_capacity(config.max_picard_iterations);
+        let mut lin_applied = vec![0.0; dof_count];
+        let mut residual_buf = vec![0.0; dof_count];
+        let mut preconditioned_residual = vec![0.0; dof_count];
+        let mut correction = vec![0.0; dof_count];
+        let mut previous = vec![0.0; dof_count];
+        let mut true_residual = vec![0.0; dof_count];
+        let acceptance = config.relative_tolerance.max(config.absolute_tolerance);
 
         for picard in 0..config.max_picard_iterations {
             let linear_iterations_before = total_linear_iterations;
-            let applied = self.apply_linear(&state, &affine)?;
-            let residual: Vec<f64> = rhs.iter().zip(applied).map(|(b, ax)| b - ax).collect();
-            let preconditioned_residual = apply_preconditioner(&residual)?;
-            preconditioner_applications.set(preconditioner_applications.get() + 1);
-            let previous = state.clone();
+            self.apply_linear_into(&state, &affine, &mut lin_applied, &mut residual_scratch)?;
+            for index in 0..dof_count {
+                residual_buf[index] = rhs[index] - lin_applied[index];
+            }
+            preconditioner.apply_multiplicative_into(
+                &residual_buf,
+                &mut preconditioned_residual,
+                &mut precond_scratch,
+                |delta, op_out| {
+                    self.apply_linear_into(delta, &affine, op_out, &mut residual_scratch)
+                },
+            )?;
+            preconditioner_applications += 1;
+            previous.copy_from_slice(&state);
             if norm(&preconditioned_residual) > linear_tolerance {
-                let (correction, iterations) = restarted_gmres(
+                correction.fill(0.0);
+                let iterations = restarted_gmres_into(
                     &preconditioned_residual,
                     config.gmres_restart,
                     config.max_linear_iterations,
                     linear_tolerance,
-                    |direction| {
-                        let applied = self.apply_linear(&direction, &affine)?;
-                        preconditioner_applications.set(preconditioner_applications.get() + 1);
-                        apply_preconditioner(&applied)
+                    &mut correction,
+                    &mut gmres_workspace,
+                    |direction, out| {
+                        self.apply_linear_into(
+                            direction,
+                            &affine,
+                            &mut lin_applied,
+                            &mut residual_scratch,
+                        )?;
+                        preconditioner_applications += 1;
+                        preconditioner.apply_multiplicative_into(
+                            &lin_applied,
+                            out,
+                            &mut precond_scratch,
+                            |delta, op_out| {
+                                self.apply_linear_into(
+                                    delta,
+                                    &affine,
+                                    op_out,
+                                    &mut residual_scratch,
+                                )
+                            },
+                        )
                     },
                 )
                 .map_err(|error| {
@@ -465,8 +622,8 @@ impl CoupledChargeSpinProblem {
                         preconditioner.name()
                     ))
                 })?;
-                for (value, delta) in state.iter_mut().zip(correction) {
-                    *value += delta;
+                for index in 0..dof_count {
+                    state[index] += correction[index];
                 }
                 total_linear_iterations += iterations;
             }
@@ -477,7 +634,7 @@ impl CoupledChargeSpinProblem {
             previous_current = current;
             picard_iterations = picard + 1;
 
-            let true_residual = self.residual_flat(&state)?;
+            self.residual_flat_into(&state, &mut true_residual, &mut residual_scratch)?;
             let (charge_scaled, spin_scaled) =
                 self.separate_scaled_residuals(&true_residual, &scales);
             nonlinear_history.push(CoupledPicardIterationTelemetry {
@@ -488,29 +645,34 @@ impl CoupledChargeSpinProblem {
                 relative_charge_current_update: relative_current_update,
                 relative_spin_potential_update: relative_spin_update,
             });
-            if charge_scaled <= config.relative_tolerance.max(config.absolute_tolerance)
-                && spin_scaled <= config.relative_tolerance.max(config.absolute_tolerance)
-                && relative_current_update <= config.relative_update_tolerance
-                && relative_spin_update <= config.relative_update_tolerance
-            {
+            let residual_converged = charge_scaled <= acceptance && spin_scaled <= acceptance;
+            let update_converged = relative_current_update <= config.relative_update_tolerance
+                && relative_spin_update <= config.relative_update_tolerance;
+            if residual_converged && (update_converged || picard == 0) {
                 break;
+            }
+            if !residual_converged {
+                linear_tolerance = (linear_tolerance * 0.1).max(min_linear_tolerance);
             }
         }
 
-        let residual = self.residual_flat(&state)?;
         let (scaled_charge_residual, scaled_spin_residual) =
-            self.separate_scaled_residuals(&residual, &scales);
-        let acceptance = config.relative_tolerance.max(config.absolute_tolerance);
+            self.separate_scaled_residuals(&true_residual, &scales);
+        let update_converged = relative_current_update <= config.relative_update_tolerance
+            && relative_spin_update <= config.relative_update_tolerance;
         if scaled_charge_residual > acceptance
             || scaled_spin_residual > acceptance
-            || (picard_iterations > 1
-                && (relative_current_update > config.relative_update_tolerance
-                    || relative_spin_update > config.relative_update_tolerance))
+            || (picard_iterations > 1 && !update_converged)
         {
             return Err(EngineError::new(format!(
                 "M2 Picard solve rejected without committing state: charge={scaled_charge_residual:.6e}, spin={scaled_spin_residual:.6e}, dJ={relative_current_update:.6e}, dmu={relative_spin_update:.6e}"
             )));
         }
+        let convergence_reason = if update_converged {
+            "converged_true_block_residual_picard_update_and_physical_balance"
+        } else {
+            "converged_true_block_residual_single_iteration_and_physical_balance"
+        };
         let (potential, spin_potential) = unpack(&state);
         let (charge_current, spin_current) = self.cell_currents(&state)?;
         let interface_observations = self.interface_observations(&potential, &spin_potential)?;
@@ -520,7 +682,7 @@ impl CoupledChargeSpinProblem {
             .iter()
             .enumerate()
             .filter(|(_, active)| **active)
-            .map(|(cell, _)| residual[4 * cell].abs())
+            .map(|(cell, _)| true_residual[4 * cell].abs())
             .fold(0.0, f64::max);
         let (charge_balance_relative, spin_balance_relative, charge_net_boundary_current_a) = self
             .balance_metrics(
@@ -582,12 +744,11 @@ impl CoupledChargeSpinProblem {
             reaction_channels,
             transport_gilbert_torque_per_s,
             telemetry: CoupledChargeSpinTelemetry {
-                convergence_reason:
-                    "converged_true_block_residual_picard_update_and_physical_balance",
+                convergence_reason,
                 operator_version: "fdm_charge_spin_block_gmres_v1",
                 linear_solver: "restarted_gmres",
                 preconditioner: preconditioner.name(),
-                preconditioner_applications: preconditioner_applications.get(),
+                preconditioner_applications,
                 nonlinear_solver: "picard_v1",
                 linear_iterations: total_linear_iterations,
                 picard_iterations,
@@ -609,25 +770,37 @@ impl CoupledChargeSpinProblem {
         })
     }
 
-    fn residual_flat(&self, state: &[f64]) -> Result<Vec<f64>> {
+    fn residual_flat_into(
+        &self,
+        state: &[f64],
+        residual: &mut [f64],
+        scratch: &mut ResidualScratch,
+    ) -> Result<()> {
         let count = self.grid.cell_count();
         if state.len() != 4 * count || state.iter().any(|value| !value.is_finite()) {
             return Err(EngineError::new(
                 "M2 state must contain four finite values per cell",
             ));
         }
-        let (potential, spin) = unpack(state);
-        let mut residual = vec![0.0; 4 * count];
-        let gradients = self.cell_gradients(&potential, &spin);
+        debug_assert_eq!(residual.len(), 4 * count);
+        unpack_into(state, &mut scratch.potential, &mut scratch.spin);
+        residual.fill(0.0);
+        self.cell_gradients_into(&scratch.potential, &scratch.spin, &mut scratch.gradients);
         for axis in 0..3 {
-            self.accumulate_axis_faces(axis, &potential, &spin, &gradients, &mut residual)?;
+            self.accumulate_axis_faces(
+                axis,
+                &scratch.potential,
+                &scratch.spin,
+                &scratch.gradients,
+                residual,
+            )?;
         }
         for cell in 0..count {
             if !self.active_cells[cell] {
                 continue;
             }
             let reactions = reaction(
-                spin[cell],
+                scratch.spin[cell],
                 self.materials.magnetization[cell],
                 self.materials.reciprocal[cell].sigma_spin_s_per_m,
                 self.materials.reactions[cell],
@@ -636,16 +809,21 @@ impl CoupledChargeSpinProblem {
                 residual[4 * cell + 1 + component] += reactions[component];
             }
         }
-        Ok(residual)
+        Ok(())
     }
 
-    fn apply_linear(&self, state: &[f64], affine: &[f64]) -> Result<Vec<f64>> {
-        Ok(self
-            .residual_flat(state)?
-            .into_iter()
-            .zip(affine)
-            .map(|(value, offset)| value - offset)
-            .collect())
+    fn apply_linear_into(
+        &self,
+        state: &[f64],
+        affine: &[f64],
+        out: &mut [f64],
+        scratch: &mut ResidualScratch,
+    ) -> Result<()> {
+        self.residual_flat_into(state, out, scratch)?;
+        for (value, offset) in out.iter_mut().zip(affine) {
+            *value -= *offset;
+        }
+        Ok(())
     }
 
     fn accumulate_axis_faces(
@@ -710,20 +888,11 @@ impl CoupledChargeSpinProblem {
         match (negative, positive) {
             (Some(left), Some(right)) if self.active_cells[left] && self.active_cells[right] => {
                 if self.region_ids[left] != self.region_ids[right] {
-                    let face = StructuredSpinFace {
-                        axis,
-                        negative_cell: left,
-                        positive_cell: right,
-                    };
-                    let interface = self
-                        .interfaces
-                        .iter()
-                        .find(|item| item.face == face)
-                        .ok_or_else(|| {
-                            EngineError::new(
-                                "cross-region M2 face requires one explicit oriented interface law",
-                            )
-                        })?;
+                    let interface = self.find_interface(axis, left).ok_or_else(|| {
+                        EngineError::new(
+                            "cross-region M2 face requires one explicit oriented interface law",
+                        )
+                    })?;
                     self.accumulate_interface(*interface, potential, spin, residual);
                 } else {
                     let mut e = scale(add(gradients[left].0, gradients[right].0), 0.5);
@@ -917,8 +1086,19 @@ impl CoupledChargeSpinProblem {
 
     fn cell_gradients(&self, potential: &[f64], spin: &[Vector3]) -> Vec<(Vector3, [[f64; 3]; 3])> {
         let mut result = vec![([0.0; 3], [[0.0; 3]; 3]); self.grid.cell_count()];
+        self.cell_gradients_into(potential, spin, &mut result);
+        result
+    }
+
+    fn cell_gradients_into(
+        &self,
+        potential: &[f64],
+        spin: &[Vector3],
+        result: &mut [(Vector3, [[f64; 3]; 3])],
+    ) {
         for cell in 0..self.grid.cell_count() {
             if !self.active_cells[cell] {
+                result[cell] = ([0.0; 3], [[0.0; 3]; 3]);
                 continue;
             }
             let coordinates = coordinates(self.grid, cell);
@@ -930,7 +1110,6 @@ impl CoupledChargeSpinProblem {
                 }
             }
         }
-        result
     }
 
     fn scalar_derivative(&self, field: &[f64], c: [usize; 3], axis: usize) -> f64 {
@@ -1090,9 +1269,7 @@ impl CoupledChargeSpinProblem {
                 continue;
             }
             let descriptor = self
-                .interfaces
-                .iter()
-                .find(|interface| interface.face == observation.face)
+                .find_interface(observation.face.axis, observation.face.negative_cell)
                 .ok_or_else(|| EngineError::new("missing M2 interface torque descriptor"))?;
             let target = descriptor.to_cell;
             if !targets.target_cells[target] {
@@ -1389,20 +1566,11 @@ impl CoupledChargeSpinProblem {
                         lower[position] = coupling;
                         upper[position] = coupling;
                     } else {
-                        let face = StructuredSpinFace {
-                            axis: line_axis,
-                            negative_cell: left,
-                            positive_cell: right,
-                        };
-                        let interface = self
-                            .interfaces
-                            .iter()
-                            .find(|item| item.face == face)
-                            .ok_or_else(|| {
-                                EngineError::new(
-                                    "M2 line preconditioner found an unregistered cross-region face",
-                                )
-                            })?;
+                        let interface = self.find_interface(line_axis, left).ok_or_else(|| {
+                            EngineError::new(
+                                "M2 line preconditioner found an unregistered cross-region face",
+                            )
+                        })?;
                         add_interface_diagonal(
                             &mut diagonal[position],
                             interface.law,
@@ -1487,28 +1655,12 @@ impl CoupledChargeSpinProblem {
                     diagonal[1 + component][1 + component] += spin;
                 }
             } else {
-                let face = if positive {
-                    StructuredSpinFace {
-                        axis,
-                        negative_cell: cell,
-                        positive_cell: neighbor,
-                    }
-                } else {
-                    StructuredSpinFace {
-                        axis,
-                        negative_cell: neighbor,
-                        positive_cell: cell,
-                    }
-                };
-                let interface = self
-                    .interfaces
-                    .iter()
-                    .find(|item| item.face == face)
-                    .ok_or_else(|| {
-                        EngineError::new(
-                            "M2 line preconditioner found an unregistered transverse interface",
-                        )
-                    })?;
+                let negative_cell = if positive { cell } else { neighbor };
+                let interface = self.find_interface(axis, negative_cell).ok_or_else(|| {
+                    EngineError::new(
+                        "M2 line preconditioner found an unregistered transverse interface",
+                    )
+                })?;
                 add_interface_diagonal(diagonal, interface.law, self.spacing(axis));
             }
         }
@@ -1672,12 +1824,7 @@ impl CoupledChargeSpinProblem {
                         if self.region_ids[cell] == self.region_ids[neighbor] {
                             continue;
                         }
-                        let face = StructuredSpinFace {
-                            axis,
-                            negative_cell: cell,
-                            positive_cell: neighbor,
-                        };
-                        if !self.interfaces.iter().any(|item| item.face == face) {
+                        if self.find_interface(axis, cell).is_none() {
                             return Err(EngineError::new(
                                 "cross-region M2 face requires one explicit oriented interface law",
                             ));
@@ -2260,14 +2407,18 @@ fn pack(v: &[f64], mu: &[Vector3]) -> Vec<f64> {
     }
     state
 }
-fn unpack(state: &[f64]) -> (Vec<f64>, Vec<Vector3>) {
+fn unpack_into(state: &[f64], v: &mut [f64], mu: &mut [Vector3]) {
     let n = state.len() / 4;
-    let mut v = vec![0.0; n];
-    let mut mu = vec![[0.0; 3]; n];
     for i in 0..n {
         v[i] = state[4 * i];
         mu[i].copy_from_slice(&state[4 * i + 1..4 * i + 4]);
     }
+}
+fn unpack(state: &[f64]) -> (Vec<f64>, Vec<Vector3>) {
+    let n = state.len() / 4;
+    let mut v = vec![0.0; n];
+    let mut mu = vec![[0.0; 3]; n];
+    unpack_into(state, &mut v, &mut mu);
     (v, mu)
 }
 fn zero_inactive(state: &mut [f64], active: &[bool]) {

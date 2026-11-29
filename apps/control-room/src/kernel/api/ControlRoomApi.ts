@@ -6,6 +6,10 @@ import {
 } from "./apiPaths";
 import { MODEL_OBJECT_SOURCE_SURFACE_PATH, MODEL_OBJECT_SOURCE_SURFACE_TOPOLOGY_PATH } from "./apiPaths";
 import type { ImportedSourceSurfaceResource, ImportedSourceSurfaceQuery } from "./apiTypes";
+
+import { savedPlanarFrameMatches } from "./savedPlanarIdentity";
+import type { SavedPlanarQuery, SavedPlanarResource } from "./apiTypes";
+import { PROJECT_SAVED_PLANAR_META_PATH, PROJECT_SAVED_PLANAR_SCALAR_PATH, PROJECT_SAVED_PLANAR_VECTORS_PATH, PROJECT_SAVED_PLANAR_OCCUPANCY_PATH } from "./apiPaths";
 import { WORKSPACE_ITEM_PLAYBACK_PATH, WORKSPACE_ITEM_PLAYBACK_FRAME_PATH, WORKSPACE_ITEM_PLAYBACK_GEOMETRY_PATH } from "./apiPaths";
 import type { SavedPlaybackResource } from "./savedResultsPlayback";
 import { artifactFieldResponseIdentityError } from "./artifactFieldResponseIdentity";
@@ -116,6 +120,7 @@ import {
   DIAGNOSTICS_CPU_PATH,
   DIAGNOSTICS_ENGINE_LOG_PATH,
   DIAGNOSTICS_GPU_PATH,
+  DIAGNOSTICS_SESSION_ERRORS_PATH,
   DIAGNOSTICS_RUN_PERFORMANCE_PATH,
   DIAGNOSTICS_SOLVER_PROFILE_PATH,
   MESHING_CAPABILITIES_PATH,
@@ -407,6 +412,8 @@ import type {
   GeometryRealizationResource,
   GeometryValidationResource,
   GpuTelemetryResource,
+  SessionErrorAppendRequest,
+  SessionErrorHistoryResource,
   RunPerformanceResource,
   HealthResource,
   RuntimeServiceStatusResource,
@@ -593,6 +600,7 @@ import type {
   SolutionSetDiscoveryPageResource,
   MaterializedDatasetResource,
   SavedFieldGeometryResource,
+  SavedFieldGeometryQuery,
   SolutionSetRevision,
   ObservationFrameListQuery,
   ObservationFrameListResource,
@@ -1208,6 +1216,7 @@ interface ControlRoomApiOptions {
   binaryDecodeScheduler?: BinaryDecodeScheduler;
   diagnostics?: RequestDiagnosticsController;
   fetchImpl?: FetchLike;
+  getDiagnosticSessionScope?: () => string | null;
   maxGetRetries?: number;
   retryDelayMs?: number;
   requestIdFactory?: () => string;
@@ -1240,6 +1249,7 @@ export class ControlRoomApi {
   private readonly binaryDecodeScheduler: BinaryDecodeScheduler;
   private readonly requestDiagnostics: RequestDiagnosticsController | null;
   private readonly fetchImpl: FetchLike;
+  private readonly getDiagnosticSessionScope: () => string | null;
   private readonly maxGetRetries: number;
   private readonly retryDelayMs: number;
   private readonly requestIdFactory: () => string;
@@ -2459,6 +2469,22 @@ export class ControlRoomApi {
     solverProfile: (options?: RequestOptions) =>
       this.requestJson<SolverProfileResource>(
         DIAGNOSTICS_SOLVER_PROFILE_PATH,
+        options,
+      ),
+    sessionErrors: (options?: RequestOptions) =>
+      this.requestJson<SessionErrorHistoryResource>(
+        DIAGNOSTICS_SESSION_ERRORS_PATH,
+        options,
+      ),
+    appendSessionErrors: (body: SessionErrorAppendRequest, options?: RequestOptions) =>
+      this.postJson<SessionErrorHistoryResource, SessionErrorAppendRequest>(
+        DIAGNOSTICS_SESSION_ERRORS_PATH,
+        body,
+        options,
+      ),
+    clearSessionErrors: (options?: RequestOptions) =>
+      this.deleteJson<SessionErrorHistoryResource>(
+        DIAGNOSTICS_SESSION_ERRORS_PATH,
         options,
       ),
     runPerformance: (options?: RequestOptions) =>
@@ -3813,9 +3839,70 @@ export class ControlRoomApi {
         }
         return decodeMaterializedDatasetSlice(result.data, dataset, range, options?.signal);
       },
-      savedFieldGeometry: async (dataset: MaterializedDatasetResource, options?: RequestOptions) => {
+      savedPlanar: async (
+        dataset: MaterializedDatasetResource,
+        geometry: SavedFieldGeometryResource,
+        query: SavedPlanarQuery,
+        options?: RequestOptions,
+      ) => {
+        validateSavedGeometry(geometry, dataset);
+        const path = savedGeometryPath(dataset);
+        const meta = await this.requestJson<SavedPlanarResource>(
+          PROJECT_SAVED_PLANAR_META_PATH, options, { path, query },
+        );
+        validateSavedGeometry(meta.source, dataset);
+        if (meta.source.geometry_payload.object_ref !== geometry.geometry_payload.object_ref ||
+            meta.source.geometry_manifest.object_ref !== geometry.geometry_manifest.object_ref ||
+            meta.reconstruction !== "tet4_linear_inspection_v1" || meta.qualification !== "not_verified" ||
+            meta.resolution[0] !== query.width || meta.resolution[1] !== query.height ||
+            meta.component !== query.component || !meta.request_identity ||
+            !savedPlanarFrameMatches(meta, query) ||
+            JSON.stringify(meta.bounds_uv_m) !== JSON.stringify([query.u_min_m, query.u_max_m, query.v_min_m, query.v_max_m]) ||
+            meta.occupancy_encoding !== "uint8.planar_occupancy.v1") {
+          throw new ControlRoomApiError("Saved planar source or request identity mismatch", 0);
+        }
+        const read = async (route: OpenApiV2Path) => {
+          const result = await this.requestBinaryResource(route, "raw-bytes", buffer => buffer,
+            { signal: options?.signal, maxResponseBytes: Number(query.max_response_bytes) }, path, query,
+            response => {
+              if (response.headers.get("x-fullmag-planar-identity") !== meta.request_identity) {
+                throw new ControlRoomApiError("Saved planar binary identity mismatch", 0);
+              }
+            });
+          if (result.status !== "ready") throw new ControlRoomApiError("Saved planar body is incomplete", 0);
+          return result.data;
+        };
+        const [scalarBody, vectorBody, maskBody] = await Promise.all([
+          read(PROJECT_SAVED_PLANAR_SCALAR_PATH), read(PROJECT_SAVED_PLANAR_VECTORS_PATH),
+          read(PROJECT_SAVED_PLANAR_OCCUPANCY_PATH),
+        ]);
+        const scalar = decodeFieldVector(scalarBody);
+        const vectors = decodeFieldVector(vectorBody);
+        const mask = new Uint8Array(maskBody);
+        const count = query.width * query.height;
+        if (scalar.nComp !== 1 || vectors.nComp !== 3 || scalar.pointCount !== count ||
+            vectors.pointCount !== count || mask.length !== count ||
+            scalar.grid[0] !== query.width || scalar.grid[1] !== query.height ||
+            vectors.grid[0] !== query.width || vectors.grid[1] !== query.height ||
+            mask.some(value => value > 4)) {
+          throw new ControlRoomApiError("Saved planar raster layout mismatch", 0);
+        }
+        for (let index = 0; index < count; index += 1) {
+          if (mask[index] === 0 && (!Number.isFinite(scalar.values[index]) ||
+              ![0, 1, 2].every(axis => Number.isFinite(vectors.values[index * 3 + axis])))) {
+            throw new ControlRoomApiError("Saved planar occupied sample is nonfinite", 0);
+          }
+        }
+        this.requireApiInstanceCurrent();
+        return { meta, scalar: scalar.values, vectors: vectors.values, mask };
+      },
+      savedFieldGeometry: async (
+        dataset: MaterializedDatasetResource,
+        options?: RequestOptions,
+        query: SavedFieldGeometryQuery = {},
+      ) => {
         const geometry = await this.requestJson<SavedFieldGeometryResource>(
-          PROJECT_SAVED_FIELD_GEOMETRY_PATH, options, { path: savedGeometryPath(dataset) },
+          PROJECT_SAVED_FIELD_GEOMETRY_PATH, options, { path: savedGeometryPath(dataset), query },
         );
         return validateSavedGeometry(geometry, dataset);
       },
@@ -4175,6 +4262,7 @@ export class ControlRoomApi {
     binaryDecodeScheduler = createBinaryDecodeScheduler(),
     diagnostics,
     fetchImpl,
+    getDiagnosticSessionScope = () => null,
     maxGetRetries = 2,
     retryDelayMs = 100,
     requestIdFactory = createRequestId,
@@ -4187,6 +4275,7 @@ export class ControlRoomApi {
     this.binaryDecodeScheduler = binaryDecodeScheduler;
     this.requestDiagnostics = diagnostics ?? null;
     this.fetchImpl = fetchImpl ?? resolveDefaultFetch();
+    this.getDiagnosticSessionScope = getDiagnosticSessionScope;
     this.maxGetRetries = maxGetRetries;
     this.retryDelayMs = retryDelayMs;
     this.requestIdFactory = requestIdFactory;
@@ -4828,19 +4917,20 @@ export class ControlRoomApi {
           query,
         },
       );
-      return ["complete", "pending", "stale_complete", "error"].includes(
-        meta.state,
-      );
-    } catch (error) {
-      if (shouldMaterializeFieldAfterJsonError(error)) {
-        const solver = await this.requestOptionalJson<SolverStatusResource>(
-          SIMULATION_SOLVER_STATUS_PATH,
-          options,
-        );
-        return solver?.is_busy === true || solver?.runtime_state === "running";
+      if (["complete", "pending", "stale_complete", "error"].includes(meta.state)) {
+        return true;
       }
-      throw error;
+    } catch (error) {
+      if (!shouldMaterializeFieldAfterJsonError(error)) {
+        throw error;
+      }
     }
+    // An unmaterialized field can still be waiting for the active solver's first observation.
+    const solver = await this.requestOptionalJson<SolverStatusResource>(
+      SIMULATION_SOLVER_STATUS_PATH,
+      options,
+    );
+    return solver?.is_busy === true || solver?.runtime_state === "running";
   }
 
   private async materializeFieldsForQuantity(
@@ -4985,6 +5075,7 @@ export class ControlRoomApi {
       measureBase,
       async () => {
         const headers = { ...sessionScopeHeaders(options), ...additionalHeaders };
+        const sessionScopeKey = options.sessionScopeKey ?? this.getDiagnosticSessionScope();
         if (options.etag) {
           headers["if-none-match"] = options.etag;
         }
@@ -5109,6 +5200,7 @@ export class ControlRoomApi {
             requestId:
               response.headers.get("x-request-id") ?? "binary-payload",
             resourceKey: requestState.lastRequestPath,
+            sessionScopeKey,
             status: response.status,
           });
           throw error;
@@ -5131,6 +5223,7 @@ export class ControlRoomApi {
           path: requestState.lastRequestPath,
           requestId: response.headers.get("x-request-id") ?? "binary-payload",
           resourceKey: requestState.lastRequestPath,
+          sessionScopeKey,
           status: response.status,
         });
 
@@ -5191,6 +5284,7 @@ export class ControlRoomApi {
       headers.set(API_INSTANCE_HEADER, this.expectedApiInstance);
     }
     const requestId = this.requestIdFactory();
+    const sessionScopeKey = headers.get("x-fullmag-session-scope") ?? this.getDiagnosticSessionScope();
     headers.set("x-request-id", requestId);
 
     const started = Date.now();
@@ -5216,6 +5310,7 @@ export class ControlRoomApi {
           path,
           requestId,
           resourceKey: path,
+          sessionScopeKey,
           status: null,
         });
 
@@ -5251,20 +5346,28 @@ export class ControlRoomApi {
           path,
           response,
         });
+        const deferred = this.requestDiagnostics &&
+          !contractVersionError && !transportUnavailable &&
+          method === "GET" && path === DIAGNOSTICS_RUN_PERFORMANCE_PATH &&
+          response.status === 409 &&
+          await hasApiErrorCode(response, PERFORMANCE_OBSERVATION_BUSY_CODE);
         this.requireApiInstanceCurrent();
         this.requestDiagnostics?.record({
           byteLength: byteLengthFromHeaders(response.headers),
           channel: "http",
           contentType: response.headers.get("content-type"),
-          detail: responseDetail,
+          detail: deferred
+            ? `${responseDetail}; ${PERFORMANCE_OBSERVATION_BUSY_CODE}`
+            : responseDetail,
           direction: "rx",
           durationMs: Date.now() - started,
           etag: response.headers.get("etag"),
           method,
-          outcome: accepted ? "ok" : "error",
+          outcome: deferred ? "deferred" : accepted ? "ok" : "error",
           path,
           requestId,
           resourceKey: path,
+          sessionScopeKey,
           status: response.status,
         });
 
@@ -5314,6 +5417,7 @@ export class ControlRoomApi {
       path,
       requestId,
       resourceKey: path,
+      sessionScopeKey,
       status: null,
     });
 
@@ -5330,6 +5434,7 @@ export class ControlRoomApi {
 }
 
 const API_UNAVAILABLE_CODE = "API_UNAVAILABLE";
+export const PERFORMANCE_OBSERVATION_BUSY_CODE = "performance_observation_busy";
 const API_UNAVAILABLE_MESSAGE = "Fullmag API unavailable";
 
 function isTransportUnavailableResponse(
@@ -5719,6 +5824,15 @@ function byteLengthFromBody(body: BodyInit | null | undefined): number | null {
   }
 
   return null;
+}
+
+async function hasApiErrorCode(response: Response, code: string): Promise<boolean> {
+  try {
+    const payload: unknown = await response.clone().json();
+    return parseOpenApiError(payload, response.status).code === code;
+  } catch {
+    return false;
+  }
 }
 
 async function resolveResponseDiagnosticDetail({

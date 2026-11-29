@@ -598,9 +598,14 @@ void c_abi_exposes_native_relaxation_step() {
                 std::string::npos &&
             relaxation_math.find("exchange_mass_preconditioner_weight == exchange_weight") !=
                 std::string::npos &&
+            relaxation_math.find("exchange_mass_preconditioner_mass_values") !=
+                std::string::npos &&
+            relaxation_math.find("exchange_mass_preconditioner_exchange_values") !=
+                std::string::npos &&
+            relaxation_math.find("identity->SetOperator(") == std::string::npos &&
             relaxation_math.find("HypreBoomerAMG") != std::string::npos &&
             relaxation_math.find("HyprePCG") != std::string::npos,
-        "native FEM direct minimizers must share a cached exchange-plus-mass Hypre-capable preconditioner");
+        "native FEM direct minimizers must share an in-place cached exchange-plus-mass Hypre-capable preconditioner without calling HypreIdentity::SetOperator");
     check(
         relaxation_math.find("out_stats.dt_seconds = accepted_step_size") ==
                 std::string::npos &&
@@ -1340,8 +1345,9 @@ void c_abi_exposes_native_relaxation_step() {
         "native FEM tangent-plane implicit relaxation must publish accepted-step gradient completion from the validated accepted tangent-gradient norm");
     check(
         tangent_plane.find("implicit_tangent_direction(") == std::string::npos &&
-            tangent_plane.find("node_norm(") == std::string::npos,
-        "native FEM tangent-plane implicit relaxation must not regress to a local diagonal step");
+            tangent_plane.find("node_norm(") == std::string::npos &&
+            tangent_plane.find("tangent_plane_prev_direction_xyz") != std::string::npos,
+        "native FEM tangent-plane implicit relaxation must warm-start from the previous tangent direction and not regress to a local diagonal step");
 }
 
 void runner_does_not_claim_production_fem_minimizer_ownership() {
@@ -1414,6 +1420,12 @@ void gpu_relaxation_pgbb_building_blocks_live_under_native_cuda() {
     const std::string step_stats_header =
         read_text_file(root / "gpu" / "cuda" / "integrators" / "rk" /
                        "rk_step_stats.hpp");
+    const std::string step_stats_cuda_source =
+        read_text_file(root / "gpu" / "cuda" / "integrators" / "rk" /
+                       "rk_step_stats.cu");
+    const std::string step_stats_fallback_source =
+        read_text_file(root / "gpu" / "cuda" / "integrators" / "rk" /
+                       "rk_step_stats.cpp");
     const std::string kernels_header =
         read_text_file(relaxation_root / "pgbb_kernels.hpp");
     const std::string kernels_source =
@@ -1471,7 +1483,7 @@ void gpu_relaxation_pgbb_building_blocks_live_under_native_cuda() {
     const auto pgbb_step_end =
         pgbb_step_start == std::string::npos
             ? std::string::npos
-            : pgbb_source.find("#else", pgbb_step_start);
+            : pgbb_source.find("#else\n    (void)ctx;", pgbb_step_start);
     const std::string pgbb_step =
         pgbb_step_start == std::string::npos
             ? std::string()
@@ -1832,18 +1844,43 @@ void gpu_relaxation_pgbb_building_blocks_live_under_native_cuda() {
             pgbb_source.find("std::clamp(ctx.relaxation.step_size, kMinStepSize, kMaxStepSize)") !=
                 std::string::npos,
         "native FEM GPU projected-gradient BB must sanitize invalid runtime step sizes before retraction");
+    const auto pgbb_enqueue_curvature_start =
+        pgbb_source.find("bool gpu_relax_enqueue_accepted_bb_curvature_and_next_norms(");
+    const auto pgbb_enqueue_curvature_end =
+        pgbb_enqueue_curvature_start == std::string::npos
+            ? std::string::npos
+            : pgbb_source.find("\n} // namespace", pgbb_enqueue_curvature_start);
+    const std::string pgbb_enqueue_curvature =
+        pgbb_enqueue_curvature_start == std::string::npos
+            ? std::string()
+            : pgbb_source.substr(
+                  pgbb_enqueue_curvature_start,
+                  pgbb_enqueue_curvature_end == std::string::npos
+                      ? std::string::npos
+                      : pgbb_enqueue_curvature_end - pgbb_enqueue_curvature_start);
     check(
-        pgbb_source.find("gpu_relax_compute_accepted_bb_curvature(") !=
+        pgbb_source.find("gpu_relax_enqueue_accepted_bb_curvature_and_next_norms(") !=
                 std::string::npos &&
-            pgbb_source.find("fullmag_cuda_relax_bb_curvature_blocks(") !=
+            pgbb_enqueue_curvature.find("fullmag_cuda_relax_bb_curvature_blocks(") !=
                 std::string::npos &&
-            pgbb_source.find("accepted curvature scalars device->host") !=
+            pgbb_enqueue_curvature.find("gpu.reductions.scalar_result + kGpuFinalScalarSlots") !=
+                std::string::npos &&
+            pgbb_enqueue_curvature.find("tail + 0") != std::string::npos &&
+            pgbb_enqueue_curvature.find("tail + 1") != std::string::npos &&
+            pgbb_enqueue_curvature.find("tail + 2") != std::string::npos &&
+            pgbb_enqueue_curvature.find("tail + 3") != std::string::npos &&
+            pgbb_enqueue_curvature.find("tail + 4") != std::string::npos &&
+            pgbb_enqueue_curvature.find("gpu.reductions.scalar_result + 1") ==
+                std::string::npos &&
+            pgbb_enqueue_curvature.find("gpu.reductions.scalar_result + 2") ==
+                std::string::npos &&
+            pgbb_enqueue_curvature.find("gpu_rk_read_control_scalar_results(") ==
                 std::string::npos &&
             pgbb_source.find("gpu_relax_apply_bb_step_size_from_curvature(") !=
                 std::string::npos &&
             pgbb_source.find("ctx.relaxation.use_bb1") !=
                 std::string::npos,
-        "native FEM GPU projected-gradient BB must update BB1/BB2 step size from device-reduced curvature");
+        "native FEM GPU projected-gradient BB must enqueue BB curvature and next-step gradient norms into scalar tail slots without overwriting slots 0..17 or adding a sync");
     check(
         direct_energy_source.find("GPU projected-gradient BB produced non-finite total energy") !=
                 std::string::npos &&
@@ -1972,36 +2009,82 @@ void gpu_relaxation_pgbb_building_blocks_live_under_native_cuda() {
             pgbb_source.find("update_stage_completion_from_stats(ctx, out_stats)") ==
                 std::string::npos,
         "native FEM GPU projected-gradient BB must leave stage-completion updates to the finalized native stats publisher");
+    const std::size_t pgbb_rollback_capture =
+        pgbb_source.find("capture_gpu_relax_pgbb_rollback_state(ctx)");
     const std::size_t pgbb_accepted_finalize =
-        pgbb_source.find("if (!gpu_rk_finalize_step_stats_control_readback(ctx, out_stats, reason))");
+        pgbb_rollback_capture == std::string::npos
+        ? std::string::npos
+        : pgbb_source.find(
+              "gpu_rk_finalize_step_stats_control_readback_with_scalar_tail_reuse_energy(",
+              pgbb_rollback_capture);
     const std::size_t pgbb_accepted_finalize_restore =
         pgbb_accepted_finalize == std::string::npos
         ? std::string::npos
         : pgbb_source.find(
               "return gpu_relax_restore_accepted_step_after_finalize_failure(",
               pgbb_accepted_finalize);
+    const std::size_t pgbb_curvature_apply =
+        pgbb_accepted_finalize == std::string::npos
+        ? std::string::npos
+        : pgbb_source.find(
+              "gpu_relax_apply_bb_step_size_from_curvature(ctx, accepted_tail, reason)",
+              pgbb_accepted_finalize);
+    const std::size_t pgbb_curvature_restore =
+        pgbb_curvature_apply == std::string::npos
+        ? std::string::npos
+        : pgbb_source.find(
+              "return gpu_relax_restore_accepted_step_after_finalize_failure(",
+              pgbb_curvature_apply);
     const std::size_t pgbb_stage_completion_update =
         pgbb_source.find("update_stage_completion_from_stats(ctx, out_stats)");
+    const std::string pgbb_pre_rollback =
+        pgbb_rollback_capture == std::string::npos
+        ? std::string()
+        : pgbb_source.substr(0, pgbb_rollback_capture);
     check(
         pgbb_source.find("struct GpuRelaxPgbbRollbackState") !=
                 std::string::npos &&
-            pgbb_source.find("capture_gpu_relax_pgbb_rollback_state(ctx)") !=
-                std::string::npos &&
+            pgbb_rollback_capture != std::string::npos &&
             pgbb_source.find("restore_gpu_relax_pgbb_metadata(ctx, rollback)") !=
                 std::string::npos &&
             pgbb_source.find("gpu_relax_restore_accepted_step_after_finalize_failure(") !=
                 std::string::npos &&
             pgbb_source.find("accepted-step stats finalization failure") !=
                 std::string::npos &&
-            pgbb_source.find("capture_gpu_relax_pgbb_rollback_state(ctx)") <
+            pgbb_rollback_capture <
                 pgbb_source.find("ctx.relaxation.accepted_steps += 1") &&
             pgbb_accepted_finalize != std::string::npos &&
             pgbb_accepted_finalize_restore != std::string::npos &&
+            pgbb_curvature_apply != std::string::npos &&
+            pgbb_curvature_restore != std::string::npos &&
             pgbb_stage_completion_update == std::string::npos &&
             pgbb_accepted_finalize < pgbb_accepted_finalize_restore &&
+            pgbb_accepted_finalize_restore < pgbb_curvature_apply &&
+            pgbb_curvature_apply < pgbb_curvature_restore &&
+            count_occurrences(
+                pgbb_pre_rollback,
+                "gpu_rk_finalize_step_stats_control_readback(ctx, out_stats, reason)") == 3u &&
+            pgbb_pre_rollback.find(
+                "gpu_rk_finalize_step_stats_control_readback_with_scalar_tail_reuse_energy(") ==
+                std::string::npos &&
+            relaxation_state.find("state.pgbb_accepted_field.has_cached_metrics = false;") !=
+                std::string::npos &&
+            step_stats_header.find(
+                "gpu_rk_finalize_step_stats_control_readback_with_scalar_tail_reuse_energy(") !=
+                std::string::npos &&
+            step_stats_cuda_source.find("bool skip_energy_reduction") !=
+                std::string::npos &&
+            step_stats_cuda_source.find(
+                "if (!skip_energy_reduction &&\n        !gpu_rk_reduce_final_energy_terms(") !=
+                std::string::npos &&
+            step_stats_fallback_source.find(
+                "gpu_rk_finalize_step_stats_control_readback_with_scalar_tail_reuse_energy(") !=
+                std::string::npos &&
+            step_stats_fallback_source.find("std::fill_n(tail_scalars, tail_count, 0.0);") !=
+                std::string::npos &&
             pgbb_source.find("context_update_stage_completion_from_stats(ctx, stats)") ==
                 std::string::npos,
-        "native FEM GPU projected-gradient BB must roll back device state and step metadata if accepted-step stats finalization fails");
+        "native FEM GPU projected-gradient BB must reuse accepted energy reductions only after Armijo acceptance, keep full readbacks on all three early exits, and roll back device state and metadata on finalize or curvature failure");
     check(
         kernels_source.find("GPU CUDA projected-gradient BB relaxation kernels source contract") !=
                 std::string::npos,
@@ -2582,6 +2665,20 @@ void gpu_relaxation_ncg_direction_state_is_device_persistent() {
                 std::string::npos,
         "FemGpuState must own persistent native GPU relaxation state");
     check(
+        ncg_source.find("gpu_bb_exchange_mass_solve_and_project(") !=
+                std::string::npos &&
+            ncg_source.find(
+                "fullmag_cuda_relax_ncg_preconditioned_pr_plus_blocks(") !=
+                std::string::npos &&
+            ncg_source.find(
+                "fullmag_cuda_relax_ncg_update_preconditioned_direction_from_reduced_pr_plus(") !=
+                std::string::npos &&
+            compute_terms.find("fresh_initial_guess_required") !=
+                std::string::npos &&
+            compute_terms.find("gpu_rk_compute_effective_field_for_magnetization(") !=
+                std::string::npos,
+        "native FEM GPU nonlinear-CG must wire bb_exchange_mass preconditioning and Armijo trial demag must warm-start unless fresh_initial_guess_required is set");
+    check(
         gpu_state_source.find("#include \"gpu/cuda/relaxation/relaxation_memory.hpp\"") !=
                 std::string::npos &&
             gpu_state_source.find("gpu_relaxation_state_allocate(") !=
@@ -2769,25 +2866,31 @@ void mixed_p1_gpu_relaxators_depend_on_operators_not_tetrahedral_connectivity() 
 
     const auto dmi_gate = direct_energy.find(
         "if (!(bulk_mode ? ctx.dmi.bulk_enabled :\n              (ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled))) {");
-    const auto dmi_geometry = direct_energy.find("gpu.mesh_geometry.nodes_xyz");
+    const auto dmi_csr = direct_energy.find("gpu.dmi_csr.");
     check(
-        dmi_gate != std::string::npos && dmi_geometry != std::string::npos &&
-            dmi_gate < dmi_geometry,
-        "direct energy increments may consume tetrahedral geometry only behind the explicit DMI enablement gate");
+        dmi_gate != std::string::npos && dmi_csr != std::string::npos &&
+            dmi_gate < dmi_csr &&
+            direct_energy.find("fullmag_cuda_dmi_csr_energy_difference(") !=
+                std::string::npos &&
+            direct_energy.find("mesh_geometry") == std::string::npos,
+        "direct energy increments must consume CSR DMI only behind the explicit DMI enablement gate without tetrahedral geometry");
     check(
         gpu_state_runtime.find(
             "bool gpu_state_requires_tetrahedral_mesh_geometry(const Context &ctx)") !=
                 std::string::npos &&
-            gpu_state_runtime.find(
-                "return ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled ||") !=
+            gpu_state_runtime.find("return ctx.stt.zhang_li_enabled;") !=
                 std::string::npos &&
-            gpu_state_runtime.find("ctx.stt.zhang_li_enabled;") !=
+            gpu_state_runtime.find("context_upload_mfem_dmi_to_gpu_state(") !=
                 std::string::npos,
-        "flat tetrahedral GPU geometry must remain fail-closed to DMI and Zhang-Li owners");
+        "flat tetrahedral GPU geometry must remain fail-closed to Zhang-Li STT while DMI uses CSR upload");
     check(
-        rk_plan.find("device-resident mesh geometry for DMI") !=
+        rk_plan.find("device-resident CSR operator for interfacial DMI") !=
+                std::string::npos &&
+            rk_plan.find("device-resident CSR operator for bulk DMI") !=
                 std::string::npos &&
             rk_plan.find("device-resident mesh geometry for Zhang-Li STT") !=
+                std::string::npos &&
+            rk_plan.find("device-resident mesh geometry for DMI") ==
                 std::string::npos &&
             rk_plan.find(
                 "GPU RK device-resident path requires device-resident mesh geometry for exchange") ==
@@ -2795,7 +2898,7 @@ void mixed_p1_gpu_relaxators_depend_on_operators_not_tetrahedral_connectivity() 
             rk_plan.find(
                 "GPU RK device-resident path requires device-resident mesh geometry for demag") ==
                 std::string::npos,
-        "GPU RK planning must gate only geometry-owning interactions, not CSR exchange or device Poisson demag");
+        "GPU RK planning must gate tetrahedral geometry only for Zhang-Li STT, while CSR exchange, CSR DMI, and device Poisson demag stay topology-general");
 }
 
 } // namespace

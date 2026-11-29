@@ -97,16 +97,17 @@ h_{\mathrm{target}}(\mathbf x)=
 
 For separate material objects, direct exchange is absent unless explicitly
 authored. Demagnetization still couples their total physical magnetization.
-RKKY/interlayer exchange is the surface energy
+RKKY/interlayer exchange (bilinear $J_1$ and optional biquadratic $J_2$, exposed in Python via `CouplingRegistry.rkky` and `CouplingRegistry.interlayer_exchange`) is the oriented surface energy
 
 ```{math}
 :label: material-rkky-energy
 
-E_\mathrm{RKKY}=-J_1\int_\Gamma
-\mathbf m_1\!\cdot\!\mathbf m_2\,\mathrm dS.
+E_\mathrm{RKKY}=-\int_\Gamma
+\left[J_1\,(\mathbf m_1\!\cdot\!\mathbf m_2)
++ J_2\,(\mathbf m_1\!\cdot\!\mathbf m_2)^2\right]\mathrm dS,
 ```
 
-It cannot be represented by assigning volumetric $A$ on the two sides. A
+with $J_1, J_2$ in $\mathrm{J\,m^{-2}}$: $J_1 < 0$ favors antiferromagnetic (SAF) coupling, $J_1 > 0$ favors ferromagnetic coupling, $J_2 < 0$ favors $90^\circ$ orthogonal alignment, and $J_2 > 0$ favors collinear alignment. It cannot be represented by assigning volumetric $A$ on the two sides. For multilayer MTJ stack interface selectors beyond box faces (`SurfaceSelectorIR`), executable 4-lane runtime realizations of $J_1/J_2$, interfacial exchange bias, interfacial PMA/VCMA, and Voronoi/`Sampled` spatial `Ku1`/`AnisotropyAxis` fields, see [`docs/physics/1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md`](1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md) and [`docs/adr/0088-mtj-tunnel-barrier-and-multilayer-interface-architecture.md`](../adr/0088-mtj-tunnel-barrier-and-multilayer-interface-architecture.md). A
 region-local parameter transition is
 
 ```{math}

@@ -95,6 +95,12 @@ void demag_fft_resources_are_batched() {
         context.find("cufftPlanMany(") == std::string::npos,
         "demag FFT plan must not use auto-allocating cufftPlanMany");
     check(
+        context.find("CUFFT_D2Z") != std::string::npos &&
+            context.find("CUFFT_Z2D") != std::string::npos &&
+            context.find("CUFFT_R2C") != std::string::npos &&
+            context.find("CUFFT_C2R") != std::string::npos,
+        "single-layer demag FFT plans must use real-to-complex D2Z/Z2D and R2C/C2R transforms");
+    check(
         context.find("cudaMalloc(&ctx.fft_y") == std::string::npos,
         "demag FFT y component must not use a separate allocation");
     check(
@@ -115,14 +121,20 @@ void demag_fft_work_area_is_owned_by_context() {
         context_header.find("fft_work_area_bytes") != std::string::npos,
         "Context must record demag cuFFT work area size");
     check(
-        context.find("cufftSetAutoAllocation(ctx.fft_plan, 0)") != std::string::npos,
-        "demag cuFFT plan must disable automatic work-area allocation");
+        context_header.find("fft_plan_inv") != std::string::npos,
+        "Context must own the inverse real-to-complex demag cuFFT plan");
+    check(
+        context.find("cufftSetAutoAllocation(ctx.fft_plan, 0)") != std::string::npos &&
+            context.find("cufftSetAutoAllocation(ctx.fft_plan_inv, 0)") != std::string::npos,
+        "demag cuFFT forward and inverse plans must disable automatic work-area allocation");
     check(
         context.find("cufftMakePlanMany") != std::string::npos,
         "demag cuFFT plan must use cufftMakePlanMany to query work size");
     check(
-        context.find("cufftSetWorkArea(ctx.fft_plan, ctx.fft_work_area)") != std::string::npos,
-        "demag cuFFT plan must use the Context-owned work area");
+        context.find("cufftSetWorkArea(ctx.fft_plan, ctx.fft_work_area)") != std::string::npos &&
+            context.find("cufftSetWorkArea(ctx.fft_plan_inv, ctx.fft_work_area)") !=
+                std::string::npos,
+        "demag cuFFT forward and inverse plans must share the Context-owned work area");
 }
 
 void demag_fft_runs_on_context_compute_stream() {
@@ -155,8 +167,10 @@ void demag_fft_runs_on_context_compute_stream() {
         "Context allocation must request stream lifecycle through the runtime stream owner");
     check(
         context.find("cufftSetStream(ctx.fft_plan, context_compute_stream(ctx))") !=
-            std::string::npos,
-        "demag cuFFT plan must be bound to the Context compute stream");
+                std::string::npos &&
+            context.find("cufftSetStream(ctx.fft_plan_inv, context_compute_stream(ctx))") !=
+                std::string::npos,
+        "demag cuFFT forward and inverse plans must be bound to the Context compute stream");
     check(
         fp64.find("context_begin_compute_stream_work(ctx, \"launch_demag_field_fp64\")") !=
                 std::string::npos &&
@@ -171,11 +185,15 @@ void demag_fft_runs_on_context_compute_stream() {
         "fp32 demag must hand off default-stream dependencies to the compute stream");
     check(
         fp64.find("<<<grid_padded, BLOCK_SIZE>>>") == std::string::npos &&
+            fp64.find("<<<grid_real, BLOCK_SIZE>>>") == std::string::npos &&
+            fp64.find("<<<grid_half, BLOCK_SIZE>>>") == std::string::npos &&
             fp64.find("<<<grid_physical, BLOCK_SIZE>>>") == std::string::npos &&
             fp64.find("<<<corr_grid, BLOCK_SIZE>>>") == std::string::npos,
         "fp64 demag kernels must launch on the Context compute stream");
     check(
         fp32.find("<<<grid_padded, BLOCK_SIZE>>>") == std::string::npos &&
+            fp32.find("<<<grid_real, BLOCK_SIZE>>>") == std::string::npos &&
+            fp32.find("<<<grid_half, BLOCK_SIZE>>>") == std::string::npos &&
             fp32.find("<<<grid_physical, BLOCK_SIZE>>>") == std::string::npos,
         "fp32 demag kernels must launch on the Context compute stream");
 }
@@ -190,19 +208,19 @@ void demag_launches_use_one_forward_and_inverse_batch() {
         "void launch_demag_field_fp32(Context &ctx)");
 
     check(
-        fp64.find("cufftExecZ2Z(") != std::string::npos,
-        "fp64 demag field launch must call cufftExecZ2Z");
+        count_occurrences(fp64, "= cufftExecD2Z(") == 1 &&
+            count_occurrences(fp64, "= cufftExecZ2D(") == 1,
+        "fp64 demag field launch must use one batched D2Z forward and one batched Z2D inverse FFT");
     check(
-        count_occurrences(fp64, "CUFFT_FORWARD") == 1 &&
-            count_occurrences(fp64, "CUFFT_INVERSE") == 1,
-        "fp64 demag field launch must use one forward and one inverse batch");
+        fp64.find("cufftExecZ2Z(") == std::string::npos,
+        "fp64 single-layer demag field launch must not use complex-to-complex Z2Z");
     check(
-        fp32.find("cufftExecC2C(") != std::string::npos,
-        "fp32 demag field launch must call cufftExecC2C");
+        count_occurrences(fp32, "= cufftExecR2C(") == 1 &&
+            count_occurrences(fp32, "= cufftExecC2R(") == 1,
+        "fp32 demag field launch must use one batched R2C forward and one batched C2R inverse FFT");
     check(
-        count_occurrences(fp32, "CUFFT_FORWARD") == 1 &&
-            count_occurrences(fp32, "CUFFT_INVERSE") == 1,
-        "fp32 demag field launch must use one forward and one inverse batch");
+        fp32.find("cufftExecC2C(") == std::string::npos,
+        "fp32 single-layer demag field launch must not use complex-to-complex C2C");
 }
 
 void multilayer_demag_launches_use_one_forward_and_inverse_batch_per_refresh() {
@@ -215,19 +233,19 @@ void multilayer_demag_launches_use_one_forward_and_inverse_batch_per_refresh() {
         "void launch_multilayer_demag_field_fp32_batched(Context &ctx)");
 
     check(
-        fp64.find("cufftExecZ2Z(") != std::string::npos,
-        "fp64 multilayer demag field launch must call cufftExecZ2Z");
+        count_occurrences(fp64, "= cufftExecD2Z(") == 1 &&
+            count_occurrences(fp64, "= cufftExecZ2D(") == 1,
+        "fp64 multilayer demag field launch must use one D2Z forward and one Z2D inverse batch per refresh");
     check(
-        count_occurrences(fp64, "CUFFT_FORWARD") == 1 &&
-            count_occurrences(fp64, "CUFFT_INVERSE") == 1,
-        "fp64 multilayer demag field launch must use one forward and one inverse batch per refresh");
+        fp64.find("cufftExecZ2Z(") == std::string::npos,
+        "fp64 multilayer demag field launch must not use complex-to-complex Z2Z");
     check(
-        fp32.find("cufftExecC2C(") != std::string::npos,
-        "fp32 multilayer demag field launch must call cufftExecC2C");
+        count_occurrences(fp32, "= cufftExecR2C(") == 1 &&
+            count_occurrences(fp32, "= cufftExecC2R(") == 1,
+        "fp32 multilayer demag field launch must use one R2C forward and one C2R inverse batch per refresh");
     check(
-        count_occurrences(fp32, "CUFFT_FORWARD") == 1 &&
-            count_occurrences(fp32, "CUFFT_INVERSE") == 1,
-        "fp32 multilayer demag field launch must use one forward and one inverse batch per refresh");
+        fp32.find("cufftExecC2C(") == std::string::npos,
+        "fp32 multilayer demag field launch must not use complex-to-complex C2C");
     check(
         fp64.find("for (const DeviceMultilayerTensorKernel &kernel") == std::string::npos &&
             fp32.find("for (const DeviceMultilayerTensorKernel &kernel") == std::string::npos,
@@ -280,7 +298,8 @@ void d07_batched_refresh_has_l_fft_stages_l_squared_pairs_and_zeroed_destination
         read_text_file(root / "gpu" / "cuda" / "demag" / "multilayer_convolution.cu");
 
     const auto check_precision = [&](const std::string &launch_signature,
-                                     const std::string &fft_call,
+                                     const std::string &fwd_call,
+                                     const std::string &inv_call,
                                      const char *precision) {
         const std::string launch = function_body(source, launch_signature);
         const std::string source_loop = function_body(
@@ -291,17 +310,18 @@ void d07_batched_refresh_has_l_fft_stages_l_squared_pairs_and_zeroed_destination
             destination_loop, "for (uint32_t src_index = 0; src_index < layer_count; ++src_index)");
 
         check(
-            count_occurrences(launch, fft_call) == 2,
-            "D-07 batched refresh must issue exactly one forward and one inverse cuFFT call site");
+            count_occurrences(launch, fwd_call) == 1 &&
+                count_occurrences(launch, inv_call) == 1,
+            "D-07 batched refresh must issue exactly one R2C forward and one C2R inverse cuFFT call site");
         check(
-            count_occurrences(source_loop, "CUFFT_FORWARD") == 1 &&
-                source_loop.find("CUFFT_INVERSE") == std::string::npos &&
+            count_occurrences(source_loop, fwd_call) == 1 &&
+                source_loop.find(inv_call) == std::string::npos &&
                 count_occurrences(source_loop, "note_forward_fft();") == 1 &&
                 count_occurrences(launch, "note_forward_fft();") == 1,
             "D-07 source-layer loop must account for exactly one forward FFT per layer");
         check(
-            count_occurrences(destination_loop, "CUFFT_INVERSE") == 1 &&
-                destination_loop.find("CUFFT_FORWARD") == std::string::npos &&
+            count_occurrences(destination_loop, inv_call) == 1 &&
+                destination_loop.find(fwd_call) == std::string::npos &&
                 count_occurrences(destination_loop, "note_inverse_fft();") == 1 &&
                 count_occurrences(launch, "note_inverse_fft();") == 1,
             "D-07 destination-layer loop must account for exactly one inverse FFT per layer");
@@ -310,19 +330,17 @@ void d07_batched_refresh_has_l_fft_stages_l_squared_pairs_and_zeroed_destination
                 count_occurrences(pair_loop, "note_pair_accumulation();") == 1 &&
                 count_occurrences(destination_loop, "note_pair_accumulation();") == 1 &&
                 count_occurrences(launch, "note_pair_accumulation();") == 1 &&
-                pair_loop.find("CUFFT_FORWARD") == std::string::npos &&
-                pair_loop.find("CUFFT_INVERSE") == std::string::npos,
+                pair_loop.find(fwd_call) == std::string::npos &&
+                pair_loop.find(inv_call) == std::string::npos,
             "D-07 pair loop must perform one accumulation and no FFT per ordered pair");
 
-        const std::size_t zero_x = destination_loop.find("cudaMemsetAsync(destination_x, 0, bytes, stream)");
-        const std::size_t zero_y = destination_loop.find("cudaMemsetAsync(destination_y, 0, bytes, stream)");
-        const std::size_t zero_z = destination_loop.find("cudaMemsetAsync(destination_z, 0, bytes, stream)");
+        const std::size_t zero_xyz = destination_loop.find(
+            "cudaMemsetAsync(destination_x, 0, component_bytes * 3, stream)");
         const std::size_t first_pair = destination_loop.find(
             "for (uint32_t src_index = 0; src_index < layer_count; ++src_index)");
         check(
-            zero_x != std::string::npos && zero_y != std::string::npos &&
-                zero_z != std::string::npos && first_pair != std::string::npos &&
-                zero_x < first_pair && zero_y < first_pair && zero_z < first_pair,
+            zero_xyz != std::string::npos && first_pair != std::string::npos &&
+                zero_xyz < first_pair,
             "D-07 must zero every destination spectrum before its L pair accumulations");
         check(
             launch.find("cudaMemcpy") == std::string::npos &&
@@ -333,11 +351,13 @@ void d07_batched_refresh_has_l_fft_stages_l_squared_pairs_and_zeroed_destination
 
     check_precision(
         "void launch_multilayer_demag_field_fp64_batched(Context &ctx)",
-        "cufftResult fft_err = cufftExecZ2Z(",
+        "cufftResult fft_err = cufftExecD2Z(",
+        "cufftResult fft_err = cufftExecZ2D(",
         "fp64");
     check_precision(
         "void launch_multilayer_demag_field_fp32_batched(Context &ctx)",
-        "cufftResult fft_err = cufftExecC2C(",
+        "cufftResult fft_err = cufftExecR2C(",
+        "cufftResult fft_err = cufftExecC2R(",
         "fp32");
 }
 

@@ -76,7 +76,7 @@ import {
 } from "@/kernel/resources/studyRuntimeResources";
 import { resourceDataRevision } from "@/kernel/resources/resourceState";
 import { useResource } from "@/kernel/resources/useResource";
-import type { SessionResourceIdentity } from "@/kernel/resources/sessionResourceIdentity";
+import { sessionRequestScopeKey, type SessionResourceIdentity } from "@/kernel/resources/sessionResourceIdentity";
 import {
   useSessionResourceIdentity,
   useSessionStatusSelector,
@@ -158,6 +158,7 @@ import { resolveCrossSectionQueryFromVisualizationState } from "@/shared/domain/
 import {
   FDM_DISPLAY_CELL_BUDGET,
   FDM_NATIVE_LAYER_DISPLAY_CELL_BUDGET,
+  FDM_SURFACE_CELL_BUDGET,
   formatFdmDisplaySamplingSummary,
 } from "@/shared/domain/mesh/fdmDisplaySampling";
 import { buildPeriodicOverlayModel } from "@/shared/domain/mesh/periodicOverlayModel";
@@ -201,6 +202,7 @@ import {
   resolveViewport3DVectorCarrierSampleLimit,
   resolveViewport3DScopedPartVectorFieldDemandPlan,
   resolveViewport3DTargetQuantityFieldDemandPlan,
+  resolveViewport3DTargetScalarRange,
   resolveViewport3DTargetFieldQuery as resolveViewport3DTargetFieldQueryFromPlan,
   summarizeViewport3DFieldDemandDiagnostics,
   validateViewport3DFieldResourceRequestEquivalence,
@@ -241,7 +243,6 @@ import {
   buildViewport3DFdmTargetDefinitions,
   buildViewport3DFdmTargetViews,
   memoizeViewport3DFdmTargetRenderView,
-  memoizeViewport3DFdmTargetSurfaceColors,
   memoizeViewport3DFdmSurfaceColors,
   memoizeViewport3DFdmVectorGlyphColors,
   resolveFdmConductorRegionIds,
@@ -300,6 +301,10 @@ import {
   type ScalarRange,
   type Viewport3DFieldVector,
 } from "../viewport3dFieldMapping";
+import {
+  useViewport3DFdmSampledScalarColors,
+  type Viewport3DFdmSampledScalarColorRequest,
+} from "./useViewport3DFdmSampledScalarColors";
 import { buildViewport3DResourceFrameKey } from "../viewport3dInvalidation";
 import type { Viewport3DResourceFrameState } from "../viewport3dInvalidation";
 import {
@@ -336,7 +341,7 @@ import {
 import { resolveViewport3DCameraFovDegrees } from "../viewport3dCameraFov";
 import { useMaterializedDatasetResource } from "@/kernel/resources/solutionSetResources";
 import { useSavedFieldViewportResources } from "@/kernel/resources/savedFieldViewportResources";
-import { buildSavedFieldViewportSceneModel } from "../savedFieldViewportAdapter";
+import { buildSavedFieldViewportSceneModel, finalizeSavedFieldColors } from "../savedFieldViewportAdapter";
 import { useSavedAntennaSourceContextResources } from "@/kernel/resources/savedAntennaSourceContextResources";
 import { buildSavedAntennaSourceModel } from "../model/savedAntennaSourceModel";
 
@@ -2486,6 +2491,7 @@ export function resolveViewport3DPrimaryFieldRenderOptions({
     tensorProjection?: VisualizationTargetSettings["tensorProjection"];
     geometryScope?: "surface" | "full";
     scalarColorPalette?: string;
+    scalarRangePolicy?: VisualizationTargetSettings["scalarRangePolicy"];
     shaderMonoColor?: string;
     shaderVisible: boolean;
     surfaceColorSource: SurfaceColorSource;
@@ -2541,6 +2547,9 @@ export function resolveViewport3DPrimaryFieldRenderOptions({
             fieldRenderOptions.partScalarColorPalettes?.get(partId) ??
             fieldRenderOptions.scalarColorPalette ??
             "viridis",
+          scalarRangePolicy: analysisOverlayActive
+            ? undefined
+            : settings.scalarRangePolicy,
           shaderMonoColor:
             settings.shaderMonoColor ?? DEFAULT_VIEWPORT3D_SHADER_MONO_COLOR,
           shaderVisible:
@@ -3356,9 +3365,10 @@ export function useViewport3DSceneModel({
   selection: Selection;
   tracker?: Viewport3DResourceTracker;
 }) {
-  const { presentation: savedPresentation, projectId: savedProjectId } = useSavedFieldPresentation();
+  const { presentation: savedPresentation, projectId: savedProjectId, runId: savedRunId } = useSavedFieldPresentation();
   const savedDatasetSelection = savedPresentation?.selection ?? resolvePinnedMaterializedDatasetSelection(selection);
-  const savedProjectMatches = savedDatasetSelection !== null && savedDatasetSelection.projectId === savedProjectId;
+  const savedProjectMatches = savedDatasetSelection !== null && savedDatasetSelection.projectId === savedProjectId
+    && (!savedRunId || savedDatasetSelection.runId === savedRunId);
   const savedSelectionActive = savedDatasetSelection !== null;
   const liveViewportResourcesEnabled = !savedSelectionActive;
   const savedDatasetResource = useMaterializedDatasetResource(
@@ -3664,22 +3674,25 @@ export function useViewport3DSceneModel({
         liveViewportResourcesEnabled &&
         Boolean(fdmLaneActive && fdmMultilayerLayout.data?.available),
     });
+  const explicitFdmCellBudget = commandState.widgets.fdmCellBudget;
+  const fdmDisplayCellBudget = explicitFdmCellBudget ?? FDM_DISPLAY_CELL_BUDGET;
+  const fdmSurfaceCellBudget = explicitFdmCellBudget ?? FDM_SURFACE_CELL_BUDGET;
   const fdmNativeLayerDomains = useMemo(
     () =>
       adaptFdmMultilayerNativeLayerDomains(
         fdmMultilayerLayout.data,
-        FDM_NATIVE_LAYER_DISPLAY_CELL_BUDGET,
+        explicitFdmCellBudget ?? FDM_NATIVE_LAYER_DISPLAY_CELL_BUDGET,
       ),
-    [fdmMultilayerLayout.data],
+    [explicitFdmCellBudget, fdmMultilayerLayout.data],
   );
   const fdmMultilayerAirboxDomain = useMemo(
     () =>
       adaptFdmMultilayerAirboxDomain(
         fdmMultilayerLayout.data,
-        FDM_DISPLAY_CELL_BUDGET,
+        fdmDisplayCellBudget,
         authoredUniverseBounds,
       ),
-    [authoredUniverseBounds, fdmMultilayerLayout.data],
+    [authoredUniverseBounds, fdmDisplayCellBudget, fdmMultilayerLayout.data],
   );
   const fieldCatalog = useFieldCatalogResource({
     enabled: Boolean(
@@ -3832,10 +3845,10 @@ export function useViewport3DSceneModel({
       scene.data,
     ],
   );
-  const fdmDomain = useMemo(
-    () => adaptFdmDomainPresentation(fdmDomainPresentation, FDM_DISPLAY_CELL_BUDGET),
-    [fdmDomainPresentation],
-  );
+  const fdmDomain = useMemo(() => {
+    const domain = adaptFdmDomainPresentation(fdmDomainPresentation, fdmDisplayCellBudget);
+    return domain ? { ...domain, surfaceCellBudget: fdmSurfaceCellBudget } : null;
+  }, [fdmDisplayCellBudget, fdmDomainPresentation, fdmSurfaceCellBudget]);
   const fdmSelectionGrid = useMemo<FdmSelectionGrid | null>(() => {
     if (!fdmDomain) return null;
     return {
@@ -4404,6 +4417,12 @@ export function useViewport3DSceneModel({
     ) ??
     resourceBounds ??
     primitiveBounds;
+  const savedSamplingBounds = useMemo(
+    () => savedViewportResourcesFresh && savedViewportResources.topology.data
+      ? resolveTopologyBounds(savedViewportResources.topology.data)
+      : null,
+    [savedViewportResources.topology.data, savedViewportResourcesFresh],
+  );
   const savedViewportBounds = useMemo(
     () =>
       savedViewportResourcesFresh && savedViewportResources.topology.data
@@ -4454,10 +4473,12 @@ export function useViewport3DSceneModel({
   );
   const savedShaderColorMode = savedPresentation?.settings.shaderColorMode;
   const savedVectorBudget = savedPresentation?.settings.vectorBudget;
+  const savedVectorLengthScale = savedPresentation?.settings.vectorLengthScale;
   const savedFieldBuildSettings = useMemo(() => savedShaderColorMode !== undefined && savedVectorBudget !== undefined ? {
     shaderColorMode: savedShaderColorMode,
     vectorBudget: savedVectorBudget,
-  } : undefined, [savedShaderColorMode, savedVectorBudget]);
+    vectorLengthScale: savedVectorLengthScale,
+  } : undefined, [savedShaderColorMode, savedVectorBudget, savedVectorLengthScale]);
   const savedViewportSceneModel = useMemo(
     () => {
       if (
@@ -4500,6 +4521,38 @@ export function useViewport3DSceneModel({
       vectorScale,
     ],
   );
+  const savedColorModes = useMemo(() => new Set(
+    [savedShaderColorMode ?? "magnitude", vectorColorMode]
+      .filter(mode => ["magnitude", "x", "y", "z", "orientation"].includes(mode)),
+  ), [savedShaderColorMode, vectorColorMode]);
+  const savedColorRanges = useMemo(() => new Map(
+    Object.entries(savedPresentation?.colorRanges ?? {}).map(([mode, range]) =>
+      [mode, { min: range.minimum, max: range.maximum }]),
+  ), [savedPresentation?.colorRanges]);
+  const savedChunkedColors = useViewport3DChunkedScalarColors({
+    buildDomainId: savedViewportResources.field.data?.savedScopeKey,
+    buildSessionId: savedViewportResources.field.data?.savedScopeKey,
+    colorModes: savedColorModes,
+    colorPalette: scalarColorPalette,
+    enabled: Boolean(savedSelectionActive && savedViewportSceneModel && savedPresentation?.settings.visible),
+    fieldRevision: savedViewportResources.field.data?.savedScopeKey,
+    fieldScalarRangesByMode: savedColorRanges,
+    fieldVector: savedViewportSceneModel?.fieldVector,
+    topology: savedViewportSceneModel?.topologyModel,
+    topologyRevision: savedViewportSceneModel?.topologyModel?.meshRevision,
+  });
+  const savedFieldRenderModel = useMemo(() => {
+    if (!savedViewportSceneModel) return null;
+    const model = savedViewportSceneModel.fieldModel;
+    const partColors = new Map(
+      [...(model?.targetPasses.keys() ?? [])].map(id => [id, savedChunkedColors.colors]),
+    );
+    return finalizeSavedFieldColors(
+      mergeViewport3DFieldScalarColors(model, savedChunkedColors.colors, vectorColorMode, partColors),
+      savedViewportSceneModel.activeNodeMask,
+      vectorColorMode,
+    );
+  }, [savedChunkedColors.colors, savedViewportSceneModel, vectorColorMode]);
   const selectionBounds = useMemo(
     () =>
       resolveViewport3DRegionSelectionBounds(selection, allRegionOverlays) ??
@@ -4813,25 +4866,37 @@ export function useViewport3DSceneModel({
     () => [...fdmTargetSettingsById.values()],
     [fdmTargetSettingsById],
   );
+  // Live shared-grid objects already have a certified membership carrier.
+  // Wait for that membership rather than warming a redundant full-grid field.
+  const fdmLiveObjectFields = Boolean(fdmDomain && !preparedSource &&
+    !analysisOverlay && !analysisFieldIntent && !pinnedObservationActive &&
+    !selectedSnapshotQuery && !selectedSnapshotId);
+  const fdmObjectFieldsActive = fdmLiveObjectFields &&
+    !commandState.widgets.fdmTopographyEnabled && visualProfile.voxelMagnitudeThreshold === 0;
   const fdmTargetSettingsForPlanning = useMemo(() => {
+    const conductorIds = new Set<string>(fdmConductorTargets.map(({ target }) => target.id));
     const magneticTargets = fdmTargetDefinitionsResult.status === "ready"
-      ? fdmTargetDefinitionsResult.definitions.map(({ target }) => target)
+      ? fdmTargetDefinitionsResult.definitions
+          .filter(({ target }) => !conductorIds.has(target.id))
+          .map(({ ownerTarget, target }) => ({
+            objectScopeId: fdmLiveObjectFields ? ownerTarget.id.slice("object:".length) : undefined,
+            target,
+          }))
       : [];
-    const conductorIds = new Map<string, string>(fdmConductorTargets.map(({ objectId, target }) => [target.id, objectId]));
     const targets = [
-      ...magneticTargets.filter((target) => !conductorIds.has(target.id)),
-      ...fdmConductorTargets.map(({ target }) => target),
+      ...magneticTargets,
+      ...fdmConductorTargets.map(({ objectId, target }) => ({ objectScopeId: objectId, target })),
     ];
-    return targets.flatMap((target) => {
+    return targets.flatMap(({ objectScopeId, target }) => {
       const settings = fdmTargetSettingsById.get(target.id);
       return settings ? [{
         label: target.label ?? target.id,
-        objectScopeId: conductorIds.get(target.id),
+        objectScopeId,
         settings,
         targetId: target.id,
       }] : [];
     });
-  }, [fdmConductorTargets, fdmTargetDefinitionsResult, fdmTargetSettingsById]);
+  }, [fdmConductorTargets, fdmLiveObjectFields, fdmTargetDefinitionsResult, fdmTargetSettingsById]);
   const airboxSettings = useMemo(
     () =>
       resolveTargetVisualization({
@@ -5087,6 +5152,7 @@ export function useViewport3DSceneModel({
   const targetQuantityFieldDemandPlan = useMemo(() => {
     return resolveViewport3DTargetQuantityFieldDemandPlan({
       fdmAirboxSettings: fdmSingleGridAirboxSettings,
+      fdmObjectFieldsActive,
       fdmSettings: fdmDomain ? fdmSettings : null,
       fdmTargetSettings: fdmTargetSettingsForPlanning,
       getPartSettings: (part) => getPartSettings(part as Viewport3DMeshPart),
@@ -5101,6 +5167,7 @@ export function useViewport3DSceneModel({
     });
   }, [
     fdmDomain,
+    fdmObjectFieldsActive,
     fdmSettings,
     fdmTargetSettingsForPlanning,
     fdmSingleGridAirboxSettings,
@@ -5428,6 +5495,7 @@ export function useViewport3DSceneModel({
     fdmVoxelMagnitudeThreshold > 0 || fdmTopographyEnabled;
   const primaryFieldVectorEnabled =
     Boolean(primaryFieldQuantityId) &&
+    !fdmObjectFieldsActive &&
     !analysisFieldIntent &&
     Boolean(fdmDomain || fieldCompatibleTopologyRenderModel) &&
     (Boolean(analysisOverlay || preparedSource) ||
@@ -5462,16 +5530,17 @@ export function useViewport3DSceneModel({
     () =>
       resolveViewport3DPrimaryFieldDemandPlan({
         fdmInstanceModelNeedsFieldVector,
-        fdmSurfaceColorMode,
+        fdmSurfaceColorMode: fdmObjectFieldsActive ? null : fdmSurfaceColorMode,
         fdmTopographyEnabled,
-        fdmVectorsVisible: fdmVectorsVisible || fdmAirboxVectorsVisible,
-        fieldRenderOptions: primaryFieldDataOptions,
+        fdmVectorsVisible: !fdmObjectFieldsActive && (fdmVectorsVisible || fdmAirboxVectorsVisible),
+        fieldRenderOptions: fdmObjectFieldsActive ? { scalarColorsVisible: false } : primaryFieldDataOptions,
         primaryFieldQuantityId,
         snapshotId: selectedSnapshotId,
         snapshotQuery: selectedSnapshotQuery,
       }),
     [
       fdmInstanceModelNeedsFieldVector,
+      fdmObjectFieldsActive,
       // The React Compiler cannot prove these derived lane values are immutable;
       // the explicit dependency list is intentional for the viewport model.
       fdmSurfaceColorMode,
@@ -6074,7 +6143,7 @@ export function useViewport3DSceneModel({
         : String(fdmFieldRevision)
       : null;
   const fdmBuildSamplingRevision = fdmDomain
-    ? `shape=${fdmDomain.shape.join("x")}|display=${fdmDomain.displayCellCount}|total=${fdmDomain.totalCells}|stride=${fdmDomain.stride}|membership=${fdmRegionMembershipDataRevision ?? "none"}`
+    ? `shape=${fdmDomain.shape.join("x")}|display=${fdmDomain.displayCellCount}|surface=${fdmDomain.surfaceCellBudget}|total=${fdmDomain.totalCells}|stride=${fdmDomain.stride}|membership=${fdmRegionMembershipDataRevision ?? "none"}`
     : "none";
   const fdmBuildStyleRevision = [
     `fill=${visualProfile.voxelFillRatio}`,
@@ -6083,7 +6152,7 @@ export function useViewport3DSceneModel({
   ].join("|");
   const fdmBuildKey = fdmInstanceModelEnabled
     ? buildViewport3DFdmCuboidJobKey({
-        algorithmVersion: 1,
+        algorithmVersion: 2,
         component: fdmInstanceModelNeedsFieldVector
           ? fdmVoxelTopography.component
           : null,
@@ -6154,7 +6223,7 @@ export function useViewport3DSceneModel({
       const membershipRevision = resolveFdmCuboidMembershipRevision(realizedRegionIds);
       const topologyKey = `fdm-conductor:${target.id}:${fdmDomainGenerationId}:${membershipRevision}`;
       const entry: FdmCuboidAsyncBuildEntry = {
-        buildKey: `${topologyKey}:fill=${visualProfile.voxelFillRatio}`,
+        buildKey: `${topologyKey}:fill=${visualProfile.voxelFillRatio}:samples=${fdmDomain.displayCellCount}:surface=${fdmDomain.surfaceCellBudget}`,
         cellSelection: "active",
         domain: fdmDomain,
         enabled: true,
@@ -6188,34 +6257,33 @@ export function useViewport3DSceneModel({
     [fdmConductorBuilds],
   );
   const fdmConductorBuildResults = useFdmCuboidBuildResults(fdmConductorBuildEntries);
-  const fdmTargetViewsResult = useMemo(() => {
-    const magnetic = buildViewport3DFdmTargetViews({
+  const fdmMagneticTargetViews = useMemo(
+    () => buildViewport3DFdmTargetViews({
       membership: fdmMagneticRegionMembership,
       model: fdmInstanceModel,
       realizedRegionIds: fdmRealizedRegionIds,
       sceneObjectIds,
-    });
+    }),
+    [fdmInstanceModel, fdmMagneticRegionMembership, fdmRealizedRegionIds, sceneObjectIds],
+  );
+  const fdmTargetViewsResult = useMemo(() => {
     const conductorViews = fdmConductorBuilds.flatMap(({ entry, realizedRegionIds, target }) => {
       const built = fdmConductorBuildResults.get(target.id);
       return built?.buildKey === entry.buildKey && built.result?.model
         ? [buildFdmConductorTargetView(target, built.result.model, realizedRegionIds)]
         : [];
     });
-    if (!conductorViews.length) return magnetic;
+    if (!conductorViews.length) return fdmMagneticTargetViews;
     const conductorTargetIds = new Set(conductorViews.map(({ target }) => target.id));
     return {
       status: "ready" as const,
       reason: null,
-      views: [...magnetic.views.filter(({ target }) => !conductorTargetIds.has(target.id)), ...conductorViews],
+      views: [
+        ...fdmMagneticTargetViews.views.filter(({ target }) => !conductorTargetIds.has(target.id)),
+        ...conductorViews,
+      ],
     };
-  }, [
-    fdmConductorBuildResults,
-    fdmConductorBuilds,
-    fdmInstanceModel,
-    fdmRealizedRegionIds,
-    fdmMagneticRegionMembership,
-    sceneObjectIds,
-  ]);
+  }, [fdmConductorBuildResults, fdmConductorBuilds, fdmMagneticTargetViews]);
   const fdmTargetVectorAllocations = useMemo(() => {
     const targets: Viewport3DVectorBudgetTarget[] = [];
     if (fdmTargetViewsResult.status === "ready") {
@@ -6479,15 +6547,21 @@ export function useViewport3DSceneModel({
     fdmAirboxBuildState?.result?.vectorSegments ?? null;
   const fdmAirboxVectorCellIndices =
     fdmAirboxBuildState?.result?.vectorCellIndices ?? null;
-  const fdmTargetViews: readonly Viewport3DFdmTargetRenderView[] = useMemo(
-    () =>
+  const fdmTargetRenderState = useMemo(() => {
+    const colorSessionScope = sessionRequestScopeKey(sessionIdentity);
+    const colorRequests: Viewport3DFdmSampledScalarColorRequest[] = [];
+    const colorBuildKeysByTarget = new Map<
+      string,
+      { surface: string | null; vector: string | null; vectorGlyph: string | null }
+    >();
+    const views: readonly Viewport3DFdmTargetRenderView[] =
       fdmTargetViewsResult.status === "ready"
         ? fdmTargetViewsResult.views.flatMap((view) => {
           const settings = fdmTargetSettingsById.get(view.target.id);
           if (!settings) return [];
           const targetField = resolveViewport3DFdmTargetFieldVectorForTarget({
             primaryFieldQuantityId,
-            primaryFieldVector: fdmPrimaryFieldVector,
+            primaryFieldVector: fdmObjectFieldsActive ? null : fdmPrimaryFieldVector,
             quantityId: settings.activeQuantityId,
             targetFieldRequests: targetQuantityFieldRequests,
             targetFieldVectors: targetQuantityFieldVectors.data,
@@ -6518,7 +6592,7 @@ export function useViewport3DSceneModel({
             targetField?.requestId === "primary-field-vector"
               ? fieldVector.payloadRevision ?? fieldVector.revision
               : targetField
-                ? targetQuantityFieldVectors.payloadRevision ??
+                ? targetQuantityFieldVectors.payloadRevisionByRequestId.get(targetField.requestId) ??
                   targetQuantityFieldVectors.revision
                 : null;
           const targetFieldResourceKey =
@@ -6564,6 +6638,15 @@ export function useViewport3DSceneModel({
               : null;
           const targetSourceFieldBufferId =
             targetFieldBufferSource?.bufferId ?? "none";
+          const diagnosticsCacheKey = JSON.stringify([
+            colorSessionScope,
+            fdmDomainGenerationId,
+            targetFieldResourceKey ?? targetSourceFieldBufferId,
+            targetFieldRevision,
+            targetFieldVector?.quantityId,
+            targetFieldVector?.pointCount,
+            targetFieldVector?.values.byteLength,
+          ]);
           const fieldCompatible = Boolean(
             targetFieldBuffer?.requestIdentityCompatible &&
               targetFieldVector &&
@@ -6575,44 +6658,85 @@ export function useViewport3DSceneModel({
           const surfaceMode = fieldCompatible
             ? surfaceColorSourceToColorMode(settings.surfaceColorSource)
             : null;
+          const targetRenderPlan = buildViewport3DTargetRenderPlan({
+            label: view.target.label ?? view.target.id,
+            quantityId: settings.activeQuantityId,
+            settings,
+            targetId: view.target.id,
+            targetKind: view.target.kind,
+          });
+          const surfaceRange = resolveViewport3DTargetScalarRange({
+            colorMode: surfaceMode ?? "",
+            fallbackRange: null,
+            fieldQuantityId: targetFieldVector?.quantityId,
+            targetPlan: targetRenderPlan,
+          });
           const surfaceColorKey = [
             targetSourceFieldBufferId,
             targetFieldRevision ?? "none",
             targetFieldResourceKey ?? "none",
+            fdmDomainGenerationId ?? "none",
+            fdmBuildTopologyRevision ?? "none",
+            view.sourceModel.membershipRevision,
             settings.geometryScope,
             settings.surfaceColorSource,
             surfaceMode ?? "none",
             settings.scalarColorPalette,
+            JSON.stringify(settings.scalarRangePolicy ?? null),
             view.target.id,
             view.instanceOrdinals.length,
             view.surfaceInstanceOrdinals.length,
           ].join("|");
-          const surfaceColors = memoizeViewport3DFdmTargetSurfaceColors({
-            build: () => {
-              if (!targetFieldVector || !fdmDomain || !surfaceMode) return null;
-              const colors = buildFdmSampledScalarColors(
-                targetFieldVector,
-                settings.geometryScope === "surface"
-                  ? buildViewport3DFdmTargetSurfaceCellIndices(view)
-                  : view.cellIndices,
-                fdmDomain.totalCells,
-                surfaceMode,
-                settings.scalarColorPalette,
-                undefined,
-                fdmDomain.shape,
-              );
-              return colors
-                ? {
-                    ...colors,
-                    buildKey: surfaceColorKey,
-                    sourceFieldBufferId: targetSourceFieldBufferId,
-                    sourceResourceKey: targetFieldResourceKey,
-                  }
-                : null;
-            },
-            colorKey: surfaceColorKey,
-            view,
-          });
+          const surfaceColorBuildKey = `fdm-target-surface:${surfaceColorKey}`;
+          const canBuildSurfaceColors = Boolean(
+            settings.visible &&
+              settings.shaderVisible &&
+              targetFieldVector &&
+              fdmDomain &&
+              surfaceMode &&
+              fieldCompatible,
+          );
+          const surfaceCellOrdinals = canBuildSurfaceColors
+            ? settings.geometryScope === "surface"
+              ? buildViewport3DFdmTargetSurfaceCellIndices(view)
+              : view.cellIndices
+            : view.cellIndices;
+          const surfaceCompatibilityKey = JSON.stringify([
+            "fdm-target-surface",
+            colorSessionScope,
+            fdmDomainGenerationId ?? "none",
+            fdmBuildTopologyRevision ?? "none",
+            view.target.id,
+            view.sourceModel.membershipRevision,
+            settings.geometryScope,
+            settings.activeQuantityId,
+            settings.surfaceColorSource,
+            surfaceMode ?? "none",
+            settings.scalarColorPalette,
+            surfaceRange?.min ?? "auto",
+            surfaceRange?.max ?? "auto",
+          ]);
+          if (canBuildSurfaceColors && targetFieldVector && fdmDomain && surfaceMode) {
+            colorRequests.push({
+              buildKey: surfaceColorBuildKey,
+              cellOrdinals: surfaceCellOrdinals,
+              colorMode: surfaceMode,
+              colorPalette: settings.scalarColorPalette,
+              compatibilityKey: surfaceCompatibilityKey,
+              diagnosticsCacheKey,
+              domainCellCount: fdmDomain.totalCells,
+              domainGridShape: fdmDomain.shape,
+              fieldVector: targetFieldVector,
+              groupKey: `fdm-target-color:${colorSessionScope ?? "none"}:${view.target.id}:surface`,
+              rangeSource: surfaceRange ? "manual" : "raw_nodal",
+              revisionSummary: surfaceColorBuildKey,
+              scalarRange: surfaceRange,
+              sourceFieldBufferId: targetSourceFieldBufferId,
+              sourceResourceKey: targetFieldResourceKey,
+              targetRevision: `${view.target.id}:${view.sourceModel.membershipRevision}`,
+              topologyRevision: fdmBuildTopologyRevision ?? "none",
+            });
+          }
           const requestedMaxVectors = clampViewport3DInteractiveVectorBudget(
             settings.vectorBudget,
             maxInteractiveVectorGlyphs,
@@ -6624,6 +6748,136 @@ export function useViewport3DSceneModel({
             settings.geometryScope === "surface"
               ? view.surfaceInstanceOrdinals
               : view.instanceOrdinals;
+          const vectorsVisible = Boolean(
+            targetFieldVector &&
+              fdmDomain &&
+              settings.visible &&
+              settings.vectorsVisible &&
+              fieldCompatible,
+          );
+          const vectorRange = targetFieldVector
+            ? resolveViewport3DTargetScalarRange({
+                colorMode: settings.vectorColorMode,
+                fallbackRange: null,
+                fieldQuantityId: targetFieldVector.quantityId,
+                targetPlan: targetRenderPlan,
+              })
+            : null;
+          const vectorCellIndices =
+            vectorsVisible && targetFieldVector
+              ? buildFdmVectorSampledCellIndices(
+                  view.sourceModel,
+                  targetFieldVector,
+                  maxVectors,
+                  vectorInstanceOrdinals,
+                  settings.geometryScope,
+                )
+              : null;
+          const vectorColorBuildKey =
+            vectorsVisible && fdmDomain && targetFieldVector
+              ? `fdm-target-vector:${JSON.stringify([
+                  targetSourceFieldBufferId,
+                  targetFieldRevision ?? "none",
+                  targetFieldResourceKey ?? "none",
+                  fdmDomainGenerationId ?? "none",
+                  fdmBuildTopologyRevision ?? "none",
+                  view.target.id,
+                  view.sourceModel.membershipRevision,
+                  settings.vectorColorMode,
+                  settings.scalarColorPalette,
+                  settings.geometryScope,
+                  maxVectors,
+                  vectorRange?.min ?? "auto",
+                  vectorRange?.max ?? "auto",
+                  view.cellIndices.length,
+                ])}`
+              : null;
+          if (vectorColorBuildKey && fdmDomain && targetFieldVector) {
+            colorRequests.push({
+              buildKey: vectorColorBuildKey,
+              cellOrdinals: view.cellIndices,
+              colorMode: settings.vectorColorMode,
+              colorPalette: settings.scalarColorPalette,
+              compatibilityKey: JSON.stringify([
+                "fdm-target-vector",
+                colorSessionScope,
+                fdmDomainGenerationId ?? "none",
+                fdmBuildTopologyRevision ?? "none",
+                view.target.id,
+                view.sourceModel.membershipRevision,
+                settings.geometryScope,
+                maxVectors,
+                settings.activeQuantityId,
+                settings.vectorColorMode,
+                settings.scalarColorPalette,
+                vectorRange?.min ?? "auto",
+                vectorRange?.max ?? "auto",
+                view.cellIndices.length,
+              ]),
+              diagnosticsCacheKey,
+              domainCellCount: fdmDomain.totalCells,
+              domainGridShape: fdmDomain.shape,
+              fieldVector: targetFieldVector,
+              groupKey: `fdm-target-color:${colorSessionScope ?? "none"}:${view.target.id}:vector`,
+              rangeSource: vectorRange ? "manual" : "raw_nodal",
+              revisionSummary: vectorColorBuildKey,
+              scalarRange: vectorRange,
+              sourceFieldBufferId: targetSourceFieldBufferId,
+              sourceResourceKey: targetFieldResourceKey,
+              targetRevision: `${view.target.id}:${view.sourceModel.membershipRevision}`,
+              topologyRevision: fdmBuildTopologyRevision ?? "none",
+            });
+          }
+          const vectorGlyphColorBuildKey =
+            vectorColorBuildKey && vectorCellIndices
+              ? `${vectorColorBuildKey}:glyphs:${vectorCellIndices.length}`
+              : null;
+          if (
+            vectorGlyphColorBuildKey &&
+            fdmDomain &&
+            targetFieldVector &&
+            vectorCellIndices
+          ) {
+            colorRequests.push({
+              buildKey: vectorGlyphColorBuildKey,
+              cellOrdinals: vectorCellIndices,
+              colorMode: settings.vectorColorMode,
+              colorPalette: settings.scalarColorPalette,
+              compatibilityKey: JSON.stringify([
+                "fdm-target-vector-glyph",
+                colorSessionScope,
+                fdmDomainGenerationId ?? "none",
+                fdmBuildTopologyRevision ?? "none",
+                view.target.id,
+                view.sourceModel.membershipRevision,
+                settings.geometryScope,
+                maxVectors,
+                settings.activeQuantityId,
+                settings.vectorColorMode,
+                settings.scalarColorPalette,
+                vectorRange?.min ?? "auto",
+                vectorRange?.max ?? "auto",
+                vectorCellIndices.length,
+              ]),
+              diagnosticsCacheKey,
+              domainCellCount: fdmDomain.totalCells,
+              domainGridShape: fdmDomain.shape,
+              fieldVector: targetFieldVector,
+              groupKey: `fdm-target-color:${colorSessionScope ?? "none"}:${view.target.id}:vector-glyph`,
+              rangeSource: vectorRange ? "manual" : "raw_nodal",
+              revisionSummary: vectorGlyphColorBuildKey,
+              scalarRange: vectorRange,
+              sourceFieldBufferId: targetSourceFieldBufferId,
+              sourceResourceKey: targetFieldResourceKey,
+              targetRevision: `${view.target.id}:${view.sourceModel.membershipRevision}`,
+              topologyRevision: fdmBuildTopologyRevision ?? "none",
+            });
+          }
+          colorBuildKeysByTarget.set(view.target.id, {
+            surface: canBuildSurfaceColors ? surfaceColorBuildKey : null,
+            vector: vectorColorBuildKey,
+            vectorGlyph: vectorGlyphColorBuildKey,
+          });
           const renderKey = [
             targetSourceFieldBufferId,
             targetFieldRevision ?? "none",
@@ -6649,48 +6903,6 @@ export function useViewport3DSceneModel({
                     vectorSegments: null,
                   };
                 }
-                const vectorsVisible =
-                  settings.visible && settings.vectorsVisible && fieldCompatible;
-                const vectorColors = vectorsVisible
-                  ? buildFdmSampledScalarColors(
-                      targetFieldVector,
-                      view.cellIndices,
-                      fdmDomain.totalCells,
-                      settings.vectorColorMode,
-                      settings.scalarColorPalette,
-                      undefined,
-                      fdmDomain.shape,
-                    )
-                  : null;
-                const vectorCellIndices = vectorsVisible
-                  ? buildFdmVectorSampledCellIndices(
-                      view.sourceModel,
-                      targetFieldVector,
-                      maxVectors,
-                      vectorInstanceOrdinals,
-                      settings.geometryScope,
-                    )
-                  : null;
-                const vectorGlyphColors =
-                  vectorColors && vectorCellIndices
-                    ? buildFdmSampledScalarColors(
-                        targetFieldVector,
-                        vectorCellIndices,
-                        fdmDomain.totalCells,
-                        vectorColors.colorMode,
-                        vectorColors.colorPalette,
-                        vectorColors.range,
-                        fdmDomain.shape,
-                      )
-                    : null;
-                const withSource = (colors: typeof surfaceColors) =>
-                  colors
-                    ? {
-                        ...colors,
-                        sourceFieldBufferId: targetSourceFieldBufferId,
-                        sourceResourceKey: targetFieldResourceKey,
-                      }
-                    : null;
                 const vectorSegments = vectorsVisible
                   ? buildFdmVectorSegments(
                       view.sourceModel,
@@ -6732,9 +6944,9 @@ export function useViewport3DSceneModel({
                   fieldBuffer: targetFieldBufferSource,
                   fieldVector: targetFieldVector,
                   settings,
-                  surfaceColors,
-                  vectorColors: withSource(vectorColors),
-                  vectorGlyphColors: withSource(vectorGlyphColors),
+                  surfaceColors: null,
+                  vectorColors: null,
+                  vectorGlyphColors: null,
                   vectorBuildReference,
                   vectorSegments,
                 };
@@ -6745,25 +6957,54 @@ export function useViewport3DSceneModel({
             }),
           ];
         })
-        : [],
-    [
-      fdmBuildTopologyRevision,
-      fdmDomain,
-      fdmFieldDomainIdentity,
-      fdmPrimaryFieldVector,
-      fdmTargetSettingsById,
-      fdmTargetViewsResult,
-      fdmTargetVectorAllocations,
-      fieldVector,
-      fieldVectorResourceKey,
-      maxInteractiveVectorGlyphs,
-      primaryFieldQuantityId,
-      primaryFieldRequest,
-      sessionIdentity,
-      targetQuantityFieldRequests,
-      targetQuantityFieldVectors,
-      vectorScale,
-    ],
+        : [];
+    return { colorBuildKeysByTarget, colorRequests, views };
+  }, [
+    fdmBuildTopologyRevision,
+    fdmDomain,
+    fdmDomainGenerationId,
+    fdmFieldDomainIdentity,
+    fdmObjectFieldsActive,
+    fdmPrimaryFieldVector,
+    fdmTargetSettingsById,
+    fdmTargetViewsResult,
+    fdmTargetVectorAllocations,
+    fieldVector,
+    fieldVectorResourceKey,
+    maxInteractiveVectorGlyphs,
+    primaryFieldQuantityId,
+    primaryFieldRequest,
+    sessionIdentity,
+    targetQuantityFieldRequests,
+    targetQuantityFieldVectors.data,
+    targetQuantityFieldVectors.payloadRevisionByRequestId,
+    targetQuantityFieldVectors.responseMetadataByRequestId,
+    targetQuantityFieldVectors.revision,
+    vectorScale,
+  ]);
+  const fdmTargetColorBuffers = useViewport3DFdmSampledScalarColors(
+    fdmTargetRenderState.colorRequests,
+  );
+  const fdmTargetViews: readonly Viewport3DFdmTargetRenderView[] = useMemo(
+    () =>
+      fdmTargetRenderState.views.map((view) => {
+        const keys = fdmTargetRenderState.colorBuildKeysByTarget.get(
+          view.target.id,
+        );
+        return {
+          ...view,
+          surfaceColors: keys?.surface
+            ? fdmTargetColorBuffers.get(keys.surface) ?? null
+            : null,
+          vectorColors: keys?.vector
+            ? fdmTargetColorBuffers.get(keys.vector) ?? null
+            : null,
+          vectorGlyphColors: keys?.vectorGlyph
+            ? fdmTargetColorBuffers.get(keys.vectorGlyph) ?? null
+            : null,
+        };
+      }),
+    [fdmTargetColorBuffers, fdmTargetRenderState],
   );
   const fdmMultilayerVoxelFillRatio = useMemo(
     () => getViewport3DVisualProfile(resolveViewport3DQualityProfileId(commandState.visualProfileId, commandState.captureReturnProfileId)).voxelFillRatio,
@@ -7772,7 +8013,7 @@ export function useViewport3DSceneModel({
     ? savedViewportSceneModel?.femDomain ?? EMPTY_FEM_RENDER_DOMAIN
     : femDomain;
   const effectiveViewportFieldModel = savedSelectionActive
-    ? savedViewportSceneModel?.fieldModel ?? null
+    ? savedFieldRenderModel
     : fieldRenderModel;
   const effectiveViewportTopologyModel = savedSelectionActive
     ? savedViewportSceneModel?.topologyModel ?? null
@@ -7827,12 +8068,18 @@ export function useViewport3DSceneModel({
     [effectiveViewportFallbackSettings, getPartSettings, savedSelectionActive],
   );
   const domainSummary = fdmDomain
-    ? formatFdmDisplaySamplingSummary({
-        budget: fdmDomain.displayCellBudget,
-        displaySamples: fdmDomain.displayCellCount,
-        stride: fdmDomain.stride,
-        total: fdmDomain.totalCells,
-      })
+    ? fdmInstanceModel
+      ? [
+          `cells ${fdmDomain.totalCells.toLocaleString("en-US")}`,
+          `material samples ${fdmInstanceModel.count.toLocaleString("en-US")}`,
+          fdmInstanceModel.boundaryCoverage === "sampled" ? "sampled surface" : null,
+        ].filter(Boolean).join(" · ")
+      : formatFdmDisplaySamplingSummary({
+          budget: fdmDomain.displayCellBudget,
+          displaySamples: fdmDomain.displayCellCount,
+          stride: fdmDomain.stride,
+          total: fdmDomain.totalCells,
+        })
     : `${femDomain.magneticParts.length}+${femDomain.airboxParts.length}`;
   const buildDiagnosticsSnapshotVersion = useSyncExternalStore(
     (onStoreChange) =>
@@ -7856,18 +8103,53 @@ export function useViewport3DSceneModel({
     },
     [buildDiagnosticsSnapshotVersion],
   );
-  const diagnostics = buildViewport3DDiagnostics({
+  const adoptedFdmFieldBuffer =
+    fdmTargetViews.find(
+      (view) =>
+        view.settings.visible &&
+        view.fieldBuffer !== null &&
+        (view.surfaceColors !== null || view.vectorSegments !== null),
+    )?.fieldBuffer ?? fdmAirboxFieldBuffer;
+  const scopedFdmFieldResource = fdmObjectFieldsActive && targetQuantityFieldRequests.size > 0
+    ? targetQuantityFieldVectors
+    : null;
+  const reportedFieldResource = scopedFdmFieldResource ?? fieldVector;
+  const reportedFieldDisplayedRevision = scopedFdmFieldResource
+    ? adoptedFdmFieldBuffer?.fieldRevision ?? null
+    : fieldVectorDisplayedRevision;
+  const reportedFieldReceivedRevision = scopedFdmFieldResource
+    ? scopedFdmFieldResource.payloadRevision
+    : fieldVectorPayloadRevisionString;
+  const reportedFieldRequestedRevision = scopedFdmFieldResource
+    ? scopedFdmFieldResource.revision?.toString() ?? null
+    : fieldVectorRevisionString;
+  const reportedFieldPreparedRevision = scopedFdmFieldResource
+    ? reportedFieldDisplayedRevision
+    : fieldVectorPreparedRevision;
+  const diagnostics = buildViewport3DDiagnostics(savedSelectionActive ? {
+    airboxPartCount: 0,
+    buildFallbacks: buildFallbackDiagnostics,
+    cache: getCacheStats(),
+    fieldRevision: savedDatasetResource.data?.manifest_object_ref ?? null,
+    fieldStatus: savedViewportResourcesFresh ? "ready" : "loading",
+    objectCount: 0,
+    pipelineDiagnostics: buildPipelineDiagnostics,
+    quantityId: effectiveViewportQuantityId,
+    targetDiagnostics: effectiveViewportFieldModel?.targetDiagnostics,
+    topologyRevision: effectiveViewportTopologyRevision,
+    tracker: resourceCounts,
+  } : {
     airboxPartCount: femDomain.airboxParts.length,
     airboxFieldVectorPartStates: airboxFieldVectors.partStates,
     buildFallbacks: buildFallbackDiagnostics,
     cache: getCacheStats(),
     dataPlaneIssues,
-    displayedRevision: fieldVectorDisplayedRevision,
+    displayedRevision: reportedFieldDisplayedRevision,
     fieldDemandDiagnostics,
-    fieldPayloadRevision: fieldVector.payloadRevision ?? null,
-    fieldRevision: fieldVector.payloadRevision ?? fieldVector.revision,
-    fieldRequestedRevision: fieldVector.revision,
-    fieldStatus: fieldVector.status,
+    fieldPayloadRevision: reportedFieldResource.payloadRevision ?? null,
+    fieldRevision: reportedFieldResource.payloadRevision ?? reportedFieldResource.revision,
+    fieldRequestedRevision: reportedFieldResource.revision,
+    fieldStatus: reportedFieldResource.status,
     manifestCarrierDegradedCount:
       femDomain.renderCarrierDiagnostics?.degradedCarrierCount,
     manifestCarrierKind: femDomain.renderCarrierDiagnostics?.kind,
@@ -7877,10 +8159,10 @@ export function useViewport3DSceneModel({
       ? fdmTargetViews.length
       : femDomain.objectPartIds.size,
     pipelineDiagnostics: buildPipelineDiagnostics,
-    preparedRevision: fieldVectorPreparedRevision,
+    preparedRevision: reportedFieldPreparedRevision,
     quantityId: primaryFieldQuantityId,
-    receivedRevision: fieldVectorPayloadRevisionString,
-    requestedRevision: fieldVectorRevisionString,
+    receivedRevision: reportedFieldReceivedRevision,
+    requestedRevision: reportedFieldRequestedRevision,
     surfaceColorStatus: chunkedScalarColors.status,
     targetDiagnostics: fieldRenderModel?.targetDiagnostics,
     topologyRevision: topology.revision,
@@ -7894,16 +8176,16 @@ export function useViewport3DSceneModel({
   });
   useEffect(() => {
     publishViewport3DLiveRefreshRevisions({
-      displayed: fieldVectorDisplayedRevision,
-      prepared: fieldVectorPreparedRevision,
-      received: fieldVectorPayloadRevisionString,
-      requested: fieldVectorRevisionString,
+      displayed: reportedFieldDisplayedRevision,
+      prepared: reportedFieldPreparedRevision,
+      received: reportedFieldReceivedRevision,
+      requested: reportedFieldRequestedRevision,
     });
   }, [
-    fieldVectorDisplayedRevision,
-    fieldVectorPayloadRevisionString,
-    fieldVectorPreparedRevision,
-    fieldVectorRevisionString,
+    reportedFieldDisplayedRevision,
+    reportedFieldReceivedRevision,
+    reportedFieldPreparedRevision,
+    reportedFieldRequestedRevision,
   ]);
   const hslReferenceVisible = resolveHslReferenceVisible(
     commandState.widgets.hslReferenceMode,
@@ -8088,13 +8370,6 @@ export function useViewport3DSceneModel({
       status: "ready",
     },
   ]);
-  const adoptedFdmFieldBuffer =
-    fdmTargetViews.find(
-      (view) =>
-        view.settings.visible &&
-        view.fieldBuffer !== null &&
-        (view.surfaceColors !== null || view.vectorSegments !== null),
-    )?.fieldBuffer ?? fdmAirboxFieldBuffer;
   const visualizationDebugSource = {
     airboxFieldVectorPartStates: savedSelectionActive
       ? EMPTY_VIEWPORT_FDM_PART_STATES
@@ -8138,10 +8413,10 @@ export function useViewport3DSceneModel({
   const femPartTargetFieldBuffers =
     globalFieldRenderOptionsWithPrimaryTargetBuffers.partTargetFieldBuffers;
   const fieldPresentationFreshness = resolveViewport3DFieldPresentationFreshness({
-    dataAvailable: Boolean(fieldVector.data),
-    error: fieldVector.error?.message,
-    materializationState: primaryMagnitudeFieldMeta.data?.state ?? null,
-    status: fieldVector.status,
+    dataAvailable: Boolean(reportedFieldResource.data),
+    error: reportedFieldResource.error?.message,
+    materializationState: scopedFdmFieldResource ? null : primaryMagnitudeFieldMeta.data?.state ?? null,
+    status: reportedFieldResource.status,
   });
   const { refetch: refreshDomainMeta } = domainMeta;
   const { refetch: refreshDomainManifest } = sharedDomainManifest;
@@ -8249,7 +8524,9 @@ export function useViewport3DSceneModel({
     domainSummary: savedSelectionActive
       ? savedViewportSceneModel
         ? savedAntennaSourceModel
-          ? "saved sampling domain · archived antenna source"
+          ? savedPresentation?.sourceGeometryVisible === false
+            ? "saved sampling domain · antenna geometry hidden"
+            : "saved sampling domain · archived antenna source"
           : savedDatasetForViewport?.field.descriptor.quantity_id === "H_ant"
             ? "saved sampling domain · antenna context: " + (savedAntennaSourceContext.status === "ready" ? "surface unavailable" : savedAntennaSourceContext.reason)
             : "saved sampling domain"
@@ -8330,7 +8607,9 @@ export function useViewport3DSceneModel({
         }[previewAvailability]
     ) : null,
     fieldPresentationFreshness:
-      savedSelectionActive || !fieldVectorEnabled ? null : fieldPresentationFreshness,
+      savedSelectionActive || (!fieldVectorEnabled && !scopedFdmFieldResource)
+        ? null
+        : fieldPresentationFreshness,
     fieldRefresh: savedSelectionActive
       ? {
           enabled: false,
@@ -8393,8 +8672,11 @@ export function useViewport3DSceneModel({
       : !savedSelectionActive && !effectiveViewportQuantityId ? "No quantity selected" : effectiveViewportQuantityId,
     regionOverlays: savedSelectionActive ? [] : regionOverlays,
     resourceFrameKey,
+    retrySavedAntennaSourceContext: savedSelectionActive &&
+      (savedAntennaSourceContext.status === "unavailable" || savedAntennaSourceContext.status === "error")
+      ? savedAntennaSourceContext.refetch : null,
     savedViewportActive: savedSelectionActive,
-    savedAntennaSourceModel: savedSelectionActive && savedViewportResourcesFresh ? savedAntennaSourceModel : null,
+    savedAntennaSourceModel: savedSelectionActive && savedViewportResourcesFresh && savedPresentation?.sourceGeometryVisible !== false ? savedAntennaSourceModel : null,
     savedFieldIdentity: savedSelectionActive ? savedPresentation?.selection.nodeId ?? savedDatasetSelection?.nodeId ?? null : null,
     savedFieldUnit: savedSelectionActive ? savedDatasetResource.data?.field.descriptor.unit ?? null : null,
     selectedLabel,
@@ -8404,6 +8686,7 @@ export function useViewport3DSceneModel({
     selectionBounds: savedSelectionActive ? null : selectionBounds,
     scalarColorPalette,
     savedViewportCamera,
+    savedSamplingBounds,
     semanticTargetCatalog: savedSelectionActive
       ? EMPTY_SEMANTIC_RENDER_TARGET_CATALOG
       : semanticTargetCatalog,

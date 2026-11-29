@@ -29,6 +29,9 @@ extern void launch_effective_field_fp64(Context &ctx, double evaluation_time);
 extern bool launch_effective_field_and_base_llg_rhs_fp64(
     Context &ctx, double evaluation_time, DeviceVectorField &rhs_out,
     cudaStream_t stream);
+extern bool launch_effective_field_and_local_spin_rhs_fp64(
+    Context &ctx, double evaluation_time, DeviceVectorField &rhs_out,
+    const SttParams &stt, const SotParams &sot, cudaStream_t stream);
 extern double launch_exchange_energy_fp64(Context &ctx);
 extern double launch_demag_energy_fp64(Context &ctx);
 extern double launch_external_energy_fp64(Context &ctx);
@@ -127,41 +130,55 @@ static bool compute_rhs_into(Context &ctx, DeviceVectorField &rhs_out,
             return false;
         }
     }
-    const bool fuse_local_pipeline =
-        !ctx.local_pipeline_force_unfused_for_testing &&
-        !ctx.has_zhang_li_stt && !ctx.has_slonczewski_stt && !ctx.has_sot;
-    if (fuse_local_pipeline) {
+    const bool fuse_local_pipeline = context_local_pipeline_fusion_is_resolved(ctx);
+    const bool has_local_spin_torques = ctx.has_slonczewski_stt || ctx.has_sot;
+    const SlonczewskiEventLimit event_limit =
+        stage_id == 1 ? SlonczewskiEventLimit::RightLimit
+                      : (stage_id == 4 ? SlonczewskiEventLimit::LeftLimit
+                                       : SlonczewskiEventLimit::None);
+    if (fuse_local_pipeline && !has_local_spin_torques) {
         if (!launch_effective_field_and_base_llg_rhs_fp64(
                 ctx, evaluation_time, rhs_out, nullptr)) return false;
     } else {
-        launch_effective_field_fp64(ctx, evaluation_time);
-        if (poll_interrupt(ctx)) {
-            abort_step_after_interrupt(ctx, false);
+        if (!fuse_local_pipeline) {
+            launch_effective_field_fp64(ctx, evaluation_time);
+            if (poll_interrupt(ctx)) {
+                abort_step_after_interrupt(ctx, false);
+                return false;
+            }
+        }
+        SttParams stt{};
+        if (!context_stt_params_at_stage_time(ctx, evaluation_time, event_limit, stt)) {
+            ctx.fsal_valid = false;
+            restore_m_from_tmp(ctx);
             return false;
+        }
+        const auto sot = sot_params_from_ctx(ctx);
+        if (fuse_local_pipeline) {
+            if (!launch_effective_field_and_local_spin_rhs_fp64(
+                    ctx, evaluation_time, rhs_out, stt, sot, nullptr)) return false;
+        } else {
+            llg_rhs_fp64_kernel<<<grid, 256>>>(
+                static_cast<const double*>(ctx.m.x),
+                static_cast<const double*>(ctx.m.y),
+                static_cast<const double*>(ctx.m.z),
+                static_cast<const double*>(ctx.work.x),
+                static_cast<const double*>(ctx.work.y),
+                static_cast<const double*>(ctx.work.z),
+                static_cast<double*>(rhs_out.x),
+                static_cast<double*>(rhs_out.y),
+                static_cast<double*>(rhs_out.z),
+                n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
+                stt, sot,
+                ctx.alpha_field, ctx.gamma);
+            context_note_local_pipeline_unfused_rhs(ctx);
+            fullmag_fdm_note_llg_rhs_torque_device_launch(
+                ctx, "RK4 fp64 LLG RHS launch");
         }
     }
     if (!context_evaluate_gpu_transport_rhs(
             ctx, ctx.m, evaluation_time,
             ctx.gpu_transport_active_attempt_id, stage_id)) return false;
-
-    if (!fuse_local_pipeline) {
-        llg_rhs_fp64_kernel<<<grid, 256>>>(
-            static_cast<const double*>(ctx.m.x),
-            static_cast<const double*>(ctx.m.y),
-            static_cast<const double*>(ctx.m.z),
-            static_cast<const double*>(ctx.work.x),
-            static_cast<const double*>(ctx.work.y),
-            static_cast<const double*>(ctx.work.z),
-            static_cast<double*>(rhs_out.x),
-            static_cast<double*>(rhs_out.y),
-            static_cast<double*>(rhs_out.z),
-            n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
-            stt_params_from_ctx(ctx), sot_params_from_ctx(ctx),
-            ctx.alpha_field, ctx.gamma);
-        context_note_local_pipeline_unfused_rhs(ctx);
-        fullmag_fdm_note_llg_rhs_torque_device_launch(
-            ctx, "RK4 fp64 LLG RHS launch");
-    }
     if (!launch_add_gpu_transport_torque_fp64(ctx, ctx.m, rhs_out)) return false;
     if (poll_interrupt(ctx)) {
         abort_step_after_interrupt(ctx, false);
@@ -234,7 +251,8 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
     // every stats mode.  The diagnostic branch below only consumes this view.
     if (!context_evaluate_gpu_transport_rhs(
             ctx, ctx.m, step_start_time + dt,
-            ctx.gpu_transport_active_attempt_id, 5)) return;
+            ctx.gpu_transport_active_attempt_id, 5,
+            GpuTransportStageRole::EndpointCandidate)) return;
 
     context_stage_accepted_step(ctx, dt);
 
@@ -276,6 +294,11 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
         ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count);
 
     // Max |dm/dt| — compute RHS from the already evaluated accepted state.
+    SttParams diag_stt{};
+    if (!context_stt_params_at_stage_time(
+            ctx, ctx.pending_time, SlonczewskiEventLimit::LeftLimit, diag_stt)) {
+        return;
+    }
     llg_rhs_fp64_kernel<<<grid, 256>>>(
         static_cast<const double*>(ctx.m.x),
         static_cast<const double*>(ctx.m.y),
@@ -287,8 +310,8 @@ void launch_rk4_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats
         static_cast<double*>(ctx.k1.y),
         static_cast<double*>(ctx.k1.z),
         n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
-        stt_params_from_ctx(ctx), sot_params_from_ctx(ctx),
-            ctx.alpha_field, ctx.gamma);
+        diag_stt, sot_params_from_ctx(ctx),
+        ctx.alpha_field, ctx.gamma);
     fullmag_fdm_note_llg_rhs_torque_device_launch(ctx, "RK4 fp64 LLG RHS launch");
     if (!launch_add_gpu_transport_torque_fp64(ctx, ctx.m, ctx.k1)) return;
     double max_dm_dt = reduce_max_norm_fp64(ctx, ctx.k1.x, ctx.k1.y, ctx.k1.z, ctx.cell_count);

@@ -49,6 +49,7 @@ bool validate_demag_poisson_hypre_device_solve(
     GpuDemagPoissonWorkspace &workspace,
     int &iterations,
     double &residual,
-    std::string &error);
+    std::string &error,
+    bool force_independent_certification = true);
 
 } // namespace fullmag::fem

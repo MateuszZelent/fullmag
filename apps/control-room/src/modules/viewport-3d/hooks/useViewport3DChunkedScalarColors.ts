@@ -23,7 +23,10 @@ import {
   viewport3DTargetFieldBufferCanServeSurface,
   type Viewport3DTargetFieldBuffer,
 } from "../model/viewport3DTargetFieldBuffer";
-import type { Viewport3DTargetRenderPlan } from "../model/viewport3DFieldDataPlan";
+import {
+  resolveViewport3DTargetScalarRange,
+  type Viewport3DTargetRenderPlan,
+} from "../model/viewport3DFieldDataPlan";
 import { resolveViewport3DFieldDomainCompatibility } from "../model/viewport3DFieldDomainCompatibility";
 import { summarizeViewport3DTargetDiagnostics } from "../model/viewport3DTargetDiagnostics";
 import type {
@@ -34,6 +37,7 @@ import type {
 } from "../viewport3dRenderModel";
 
 interface ChunkedScalarColorState {
+  ownerKey?: string;
   buildKey: string;
   colorPalette: string;
   fieldVector: object;
@@ -115,6 +119,7 @@ export interface Viewport3DFieldColorBuildReferenceInput {
 }
 
 export interface ChunkedScalarColorCompatibilityRequest {
+  ownerKey?: string;
   colorPalette: string;
   enabled: boolean;
   fieldPointCount: number | null;
@@ -326,6 +331,7 @@ export function chunkedScalarColorStateIsCompatible(
   current: ChunkedScalarColorState | null,
   request: ChunkedScalarColorCompatibilityRequest,
 ): boolean {
+  if (current?.ownerKey !== request.ownerKey) return false;
   if (
     current &&
     request.enabled &&
@@ -528,6 +534,7 @@ export function shouldBuildViewport3DPartChunkedScalarColor({
   mode,
   palette,
   partFieldVector,
+  rangeSource,
   scalarRange,
 }: {
   explicitPartFieldVector: boolean;
@@ -538,9 +545,11 @@ export function shouldBuildViewport3DPartChunkedScalarColor({
   mode: string;
   palette: string;
   partFieldVector: Viewport3DFieldVector;
+  rangeSource?: NonNullable<ScalarColorBuffer["rangeSource"]>;
   scalarRange: ScalarRange | null | undefined;
 }): boolean {
   const globalChunkedColorAvailable =
+    rangeSource !== "manual" &&
     !explicitPartFieldVector &&
     partFieldVector === globalFieldVector &&
     globalColorModes.includes(mode) &&
@@ -653,6 +662,7 @@ export function useViewport3DChunkedScalarColors({
       mode: string;
       partId: string;
       palette: string;
+      rangeSource: NonNullable<ScalarColorBuffer["rangeSource"]>;
       scalarRange: ScalarRange | null | undefined;
       resourceKey: string | null;
       target: Viewport3DFieldColorBuildTarget;
@@ -684,11 +694,33 @@ export function useViewport3DChunkedScalarColors({
         continue;
       }
       const palette = partScalarColorPalettes?.get(partId) ?? colorPalette;
-      const scalarRange =
-        partScalarRangesByMode?.get(partId)?.get(mode) ??
-        (partFieldVector === fieldVector
-          ? fieldScalarRangesByMode?.get(mode)
-          : undefined);
+      const targetRenderPlan = targetRenderPlans?.get(partId);
+      const targetProjectionMode =
+        targetRenderPlan?.shader.projectionMode ?? "raw_nodal";
+      const manualScalarRange = resolveViewport3DTargetScalarRange({
+        colorMode: mode,
+        fallbackRange: null,
+        fieldQuantityId: partFieldVector.quantityId,
+        targetPlan: targetRenderPlan,
+      });
+      const scalarRange = manualScalarRange ?? resolveViewport3DTargetScalarRange({
+        colorMode: mode,
+        fallbackRange:
+          partScalarRangesByMode?.get(partId)?.get(mode) ??
+          (partFieldVector === fieldVector
+            ? fieldScalarRangesByMode?.get(mode)
+            : undefined),
+        fieldQuantityId: partFieldVector.quantityId,
+        targetPlan: targetRenderPlan,
+      });
+      const rangeSource: NonNullable<ScalarColorBuffer["rangeSource"]> =
+        manualScalarRange
+          ? "manual"
+          : targetProjectionMode === "surface_faces"
+            ? "face_values"
+            : targetProjectionMode === "thickness_average_z"
+              ? "projected_values"
+              : "raw_nodal";
       const globalRange = fieldScalarRangesByMode?.get(mode);
       if (
         !shouldBuildViewport3DPartChunkedScalarColor({
@@ -700,6 +732,7 @@ export function useViewport3DChunkedScalarColors({
           mode,
           palette,
           partFieldVector,
+          rangeSource,
           scalarRange,
         })
       ) {
@@ -712,8 +745,6 @@ export function useViewport3DChunkedScalarColors({
       ) {
         continue;
       }
-      const targetProjectionMode =
-        targetRenderPlans?.get(partId)?.shader.projectionMode ?? "raw_nodal";
       const target =
         targetProjectionMode === "raw_nodal"
           ? explicitPartFieldVector
@@ -738,6 +769,7 @@ export function useViewport3DChunkedScalarColors({
         mode,
         partId,
         palette,
+        rangeSource,
         scalarRange,
         resourceKey: explicitPartFieldBuffer?.resourceKey ?? null,
         target,
@@ -767,11 +799,12 @@ export function useViewport3DChunkedScalarColors({
             mode,
             palette,
             partId,
+            rangeSource,
             scalarRange,
             target,
             targetProjectionMode,
           }) =>
-            `${partId}:${fieldVector.quantityId ?? "unknown"}:${chunkedFieldVectorObjectId(fieldVector)}:${fieldVector.pointCount}:${mode}:${palette}:${scalarRangeRevisionKey(scalarRange)}:${target.kind}:${targetProjectionMode}`,
+            `${partId}:${fieldVector.quantityId ?? "unknown"}:${chunkedFieldVectorObjectId(fieldVector)}:${fieldVector.pointCount}:${mode}:${palette}:${rangeSource}:${scalarRangeRevisionKey(scalarRange)}:${target.kind}:${targetProjectionMode}`,
         )
         .join("|"),
     [partBuildSpecs],
@@ -796,6 +829,10 @@ export function useViewport3DChunkedScalarColors({
   const combinedDisplayModesKey = requestedPartDisplayModesKey
     ? `${displayModesKey}||${requestedPartDisplayModesKey}`
     : displayModesKey;
+  const ownerKey = JSON.stringify([
+    buildSessionId ?? "current",
+    buildDomainId ?? topology?.meshGenerationId ?? "viewport-3d",
+  ]);
   const chunkedColorStateStore = useMemo(
     () => createChunkedScalarColorStateStore(),
     [],
@@ -809,6 +846,7 @@ export function useViewport3DChunkedScalarColors({
   const activeBuildIdRef = useRef(0);
   const activeControllerRef = useRef<AbortController | null>(null);
   const activeTokenRef = useRef<object | null>(null);
+  const activeOwnerKeyRef = useRef(ownerKey);
   const fieldColorTarget = useMemo(
     () => resolveViewport3DChunkedFieldColorTarget(topology, fieldVector),
     [fieldVector, topology],
@@ -841,6 +879,7 @@ export function useViewport3DChunkedScalarColors({
       partBuildSpecs.length > 0);
   const compatibilityRequest = useMemo<ChunkedScalarColorCompatibilityRequest>(
     () => ({
+      ownerKey,
       colorPalette,
       enabled,
       fieldPointCount: buildIdentityFieldVector?.pointCount ?? null,
@@ -852,6 +891,7 @@ export function useViewport3DChunkedScalarColors({
     [
       buildTargetKind,
       buildIdentityFieldVector?.pointCount,
+      ownerKey,
       colorPalette,
       combinedDisplayModesKey,
       enabled,
@@ -869,6 +909,17 @@ export function useViewport3DChunkedScalarColors({
       activeTokenRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (activeOwnerKeyRef.current === ownerKey) return;
+    activeOwnerKeyRef.current = ownerKey;
+    activeBuildIdRef.current += 1;
+    activeControllerRef.current?.abort();
+    activeControllerRef.current = null;
+    releaseChunkedScalarColorToken(activeTokenRef.current);
+    activeTokenRef.current = null;
+    transitionChunkedColorState({ type: "reset" });
+  }, [ownerKey, transitionChunkedColorState]);
 
   useEffect(() => {
     // Only displayed colors can be stale. Resetting a pending build that has
@@ -898,6 +949,8 @@ export function useViewport3DChunkedScalarColors({
       topology: topology ?? null,
     };
     if (
+      (chunkedColorState.chunkedState !== null &&
+        chunkedColorState.chunkedState.ownerKey !== ownerKey) ||
       !shouldStartChunkedScalarColorBuild({
         builtBuildKey: chunkedColorState.chunkedState?.buildKey ?? null,
         builtFieldVector: chunkedColorState.chunkedState?.fieldVector ?? null,
@@ -974,6 +1027,7 @@ export function useViewport3DChunkedScalarColors({
         activeTokenRef.current = token;
         transitionChunkedColorState({
           chunkedState: {
+            ownerKey,
             buildKey: combinedModesKey,
             colorPalette,
             fieldVector: buildIdentityFieldVector,
@@ -1058,6 +1112,7 @@ export function useViewport3DChunkedScalarColors({
           mode,
           palette,
           partId,
+          rangeSource,
           scalarRange,
           resourceKey,
           target,
@@ -1100,7 +1155,7 @@ export function useViewport3DChunkedScalarColors({
             "positions" in target ? chunkedFieldVectorObjectId(target.positions) : 0]);
           const previousTensor = partEntries.get(partId)?.get(mode);
           const reusedTensor = previousTensor?.tensorRows && previousTensor.tensorCarrierKey === tensorCarrierKey
-            ? { ...previousTensor, colorPalette: palette, range: scalarRange ?? previousTensor.range } : null;
+            ? { ...previousTensor, colorPalette: palette, range: scalarRange ?? previousTensor.range, rangeSource } : null;
           const colors = reusedTensor ?? await buildVertexScalarColorsOffMainThread(
             fieldVector,
             {
@@ -1118,8 +1173,9 @@ export function useViewport3DChunkedScalarColors({
             },
           );
           if (colors.tensorRows) colors.tensorCarrierKey = tensorCarrierKey;
+          const colorsWithRangeSource = { ...colors, rangeSource };
           const entry = attachViewport3DFieldColorBuildReference(
-            colors,
+            colorsWithRangeSource,
             fieldColorBuildReference,
             { fieldBufferId, resourceKey },
           );
@@ -1186,6 +1242,7 @@ export function useViewport3DChunkedScalarColors({
     buildTargetKind,
     modes,
     needsChunking,
+    ownerKey,
     partBuildSpecs,
     partScalarColorModes,
     targetVisualizationRevision,

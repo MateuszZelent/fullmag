@@ -247,7 +247,7 @@ void magnetoelastic_runtime_state_is_owned_by_prescribed_strain_module() {
 
 void engineering_shear_voigt_convention_is_backend_neutral() {
     const std::filesystem::path root = fem_source_root();
-    const std::filesystem::path repo_root = root.parent_path().parent_path().parent_path();
+    const std::filesystem::path repo_root = root.parent_path().parent_path();
     const std::string prescribed =
         read_text_file(root / "cpu" / "mfem" / "interactions" / "magnetoelastic_prescribed_strain.cpp");
     const std::string prescribed_header =
@@ -454,6 +454,61 @@ void magnetoelastic_runtime_upload_updates_strain_and_recomputes_field() {
         "runtime strain upload reports invalid strain input");
 }
 
+void magnetoelastic_strain_upload_invalidates_caches_and_avoids_stale_host_compute() {
+    fullmag::fem::Context ctx;
+    make_context(ctx);
+    ctx.state.m_xyz = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+    ctx.stepper.workspace.fsal_valid = true;
+    ctx.gpu_state.device.rk.fsal_valid = true;
+    ctx.gpu_state.device.relaxation.accepted_evaluation.valid = true;
+    ctx.gpu_state.device.demag_poisson.predictor.history_count = 2u;
+    const uint64_t old_gen = ctx.gpu_state.device.relaxation.state_generation;
+    const uint64_t old_rev = ctx.magnetoelastic.strain_revision;
+
+    const double strain_a[] = {0.2, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::string error;
+    check(
+        fullmag::fem::upload_magnetoelastic_strain(ctx, strain_a, 6u, true, error),
+        error.c_str());
+    check(ctx.magnetoelastic.strain_revision == old_rev + 1u,
+          "strain upload must bump strain_revision");
+    check(!ctx.stepper.workspace.fsal_valid && !ctx.gpu_state.device.rk.fsal_valid,
+          "strain upload must invalidate CPU and GPU RK FSAL state");
+    check(!ctx.gpu_state.device.relaxation.accepted_evaluation.valid &&
+              ctx.gpu_state.device.relaxation.state_generation > old_gen,
+          "strain upload must notify GPU relaxation of external state change");
+    check(ctx.gpu_state.device.demag_poisson.predictor.history_count == 0u,
+          "strain upload must invalidate GPU demag predictor history");
+
+    // When GPU is authoritative and host m_xyz is stale, upload must not compute CPU H_mel
+    // against stale host magnetization.
+    ctx.gpu_state.device.residency.source_of_truth = FULLMAG_FEM_RESIDENCY_DEVICE_SOURCE_OF_TRUTH;
+    ctx.gpu_state.device.residency.host_state = fullmag::fem::FemGpuSyncState::HostStale;
+    ctx.gpu_state.device.fields.accepted_observables_valid = true;
+    ctx.magnetoelastic.h_xyz = {42.0, 42.0, 42.0, 42.0, 42.0, 42.0};
+    ctx.magnetoelastic.energy_joules = 99.0;
+    const double strain_b[] = {0.3, 0.0, 0.0, 0.0, 0.0, 0.0};
+    check(
+        fullmag::fem::upload_magnetoelastic_strain(ctx, strain_b, 6u, true, error),
+        error.c_str());
+    check(ctx.magnetoelastic.strain_revision == old_rev + 2u,
+          "second strain upload must bump strain_revision again");
+    check(ctx.magnetoelastic.h_xyz.empty() && ctx.magnetoelastic.energy_joules == 0.0,
+          "GPU-authoritative stale-host strain upload must clear stale CPU H_mel/energy instead of computing on stale host m");
+    check(!ctx.gpu_state.device.fields.accepted_observables_valid,
+          "strain upload must invalidate GPU accepted observables cache");
+
+    // Verify nonlinear_cg.cpp hashes strain_revision, b1, and b2 in its configuration signature.
+    const std::filesystem::path root = fem_source_root();
+    const std::string ncg =
+        read_text_file(root / "gpu" / "cuda" / "relaxation" / "nonlinear_cg.cpp");
+    check(
+        ncg.find("ctx.magnetoelastic.strain_revision") != std::string::npos &&
+            ncg.find("ctx.magnetoelastic.b1") != std::string::npos &&
+            ncg.find("ctx.magnetoelastic.b2") != std::string::npos,
+        "GPU nonlinear CG configuration signature must hash magnetoelastic strain_revision, b1, and b2");
+}
+
 } // namespace
 
 int main() {
@@ -466,5 +521,6 @@ int main() {
     add_magnetoelastic_field_is_additive();
     magnetoelastic_plan_import_copies_coupling_and_strain();
     magnetoelastic_runtime_upload_updates_strain_and_recomputes_field();
+    magnetoelastic_strain_upload_invalidates_caches_and_avoids_stale_host_compute();
     return 0;
 }

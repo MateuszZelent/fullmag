@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <utility>
 
 namespace fullmag::fem {
 namespace {
@@ -20,6 +21,13 @@ namespace {
 using Vec3 = std::array<double, 3>;
 
 constexpr double kGeomEps = 1e-30;
+
+struct NodalStencilTerm {
+    uint32_t col;
+    double gx;
+    double gy;
+    double gz;
+};
 
 double dot3(const Vec3 &a, const Vec3 &b)
 {
@@ -97,6 +105,172 @@ bool tetrahedron_gradients(
     return true;
 }
 
+void ensure_zhang_li_stencil_cache(
+    const Context &ctx,
+    ZhangLiSttWorkspace &workspace)
+{
+    const size_t n_nodes = static_cast<size_t>(ctx.mesh.n_nodes);
+    const size_t n_elements = static_cast<size_t>(ctx.mesh.n_elements);
+    const double *nodes_ptr = ctx.mesh.nodes_xyz.empty() ? nullptr : ctx.mesh.nodes_xyz.data();
+    const uint32_t *cells_ptr = ctx.mesh.cell_nodes.empty() ? nullptr : ctx.mesh.cell_nodes.data();
+    const uint8_t *mag_mask_ptr =
+        ctx.mesh.magnetic_element_mask.empty() ? nullptr : ctx.mesh.magnetic_element_mask.data();
+    const uint8_t *active_mask_ptr =
+        ctx.stt.active_element_mask.empty() ? nullptr : ctx.stt.active_element_mask.data();
+    const double *ms_ptr =
+        ctx.material_fields.Ms_field.empty() ? nullptr : ctx.material_fields.Ms_field.data();
+    const double uniform_ms = ctx.material_fields.material.saturation_magnetisation;
+    const double first_coord_x = ctx.mesh.nodes_xyz.empty() ? 0.0 : ctx.mesh.nodes_xyz.front();
+    const double last_coord_z = ctx.mesh.nodes_xyz.empty() ? 0.0 : ctx.mesh.nodes_xyz.back();
+    const uint8_t first_active = ctx.stt.active_element_mask.empty() ? 0u : ctx.stt.active_element_mask.front();
+    const uint8_t last_active = ctx.stt.active_element_mask.empty() ? 0u : ctx.stt.active_element_mask.back();
+    const double first_ms = ctx.material_fields.Ms_field.empty() ? uniform_ms : ctx.material_fields.Ms_field.front();
+    const double last_ms = ctx.material_fields.Ms_field.empty() ? uniform_ms : ctx.material_fields.Ms_field.back();
+
+    auto &cache = workspace.stencil;
+    if (cache.valid &&
+        cache.n_nodes == n_nodes &&
+        cache.n_elements == n_elements &&
+        cache.nodes_xyz_ptr == nodes_ptr &&
+        cache.nodes_xyz_len == ctx.mesh.nodes_xyz.size() &&
+        cache.cell_nodes_ptr == cells_ptr &&
+        cache.cell_nodes_len == ctx.mesh.cell_nodes.size() &&
+        cache.mag_elem_mask_ptr == mag_mask_ptr &&
+        cache.mag_elem_mask_len == ctx.mesh.magnetic_element_mask.size() &&
+        cache.active_elem_mask_ptr == active_mask_ptr &&
+        cache.active_elem_mask_len == ctx.stt.active_element_mask.size() &&
+        cache.ms_field_ptr == ms_ptr &&
+        cache.ms_field_len == ctx.material_fields.Ms_field.size() &&
+        cache.uniform_ms == uniform_ms &&
+        cache.first_coord_x == first_coord_x &&
+        cache.last_coord_z == last_coord_z &&
+        cache.first_active_mask == first_active &&
+        cache.last_active_mask == last_active &&
+        cache.first_ms == first_ms &&
+        cache.last_ms == last_ms) {
+        return;
+    }
+
+    workspace.node_weight.assign(n_nodes, 0.0);
+    std::vector<std::vector<NodalStencilTerm>> rows(n_nodes);
+
+    for (size_t element_index = 0; element_index < n_elements; ++element_index) {
+        if (!ctx.mesh.magnetic_element_mask.empty() && ctx.mesh.magnetic_element_mask[element_index] == 0u) {
+            continue;
+        }
+        if (!ctx.stt.active_element_mask.empty() && ctx.stt.active_element_mask[element_index] == 0u) {
+            continue;
+        }
+        const size_t ebase = element_index * 4u;
+        const uint32_t n0 = ctx.mesh.cell_nodes[ebase + 0];
+        const uint32_t n1 = ctx.mesh.cell_nodes[ebase + 1];
+        const uint32_t n2 = ctx.mesh.cell_nodes[ebase + 2];
+        const uint32_t n3 = ctx.mesh.cell_nodes[ebase + 3];
+        Vec3 grads[4];
+        double volume = 0.0;
+        if (!tetrahedron_gradients(
+                node_coords(ctx, n0),
+                node_coords(ctx, n1),
+                node_coords(ctx, n2),
+                node_coords(ctx, n3),
+                grads,
+                volume)) {
+            continue;
+        }
+
+        const uint32_t nodes[4] = {n0, n1, n2, n3};
+        double elem_ms = 0.0;
+        for (int local = 0; local < 4; ++local) {
+            elem_ms += scalar_field_value(
+                ctx.material_fields.Ms_field,
+                nodes[local],
+                uniform_ms);
+        }
+        elem_ms /= 4.0;
+        if (!(elem_ms > 0.0)) {
+            continue;
+        }
+
+        const double nodal_weight = volume * 0.25;
+        const double weight_over_ms = nodal_weight / elem_ms;
+        for (int a = 0; a < 4; ++a) {
+            const uint32_t row = nodes[a];
+            workspace.node_weight[row] += nodal_weight;
+            auto &entries = rows[row];
+            for (int b = 0; b < 4; ++b) {
+                entries.push_back({
+                    nodes[b],
+                    weight_over_ms * grads[b][0],
+                    weight_over_ms * grads[b][1],
+                    weight_over_ms * grads[b][2],
+                });
+            }
+        }
+    }
+
+    cache.row_offsets.assign(n_nodes + 1u, 0u);
+    cache.col_indices.clear();
+    cache.grad_x.clear();
+    cache.grad_y.clear();
+    cache.grad_z.clear();
+
+    for (size_t i = 0; i < n_nodes; ++i) {
+        cache.row_offsets[i] = static_cast<uint32_t>(cache.col_indices.size());
+        const double total_weight = workspace.node_weight[i];
+        auto &entries = rows[i];
+        if (!(total_weight > kGeomEps) || entries.empty()) {
+            continue;
+        }
+        const double inv_w = 1.0 / total_weight;
+        std::sort(
+            entries.begin(),
+            entries.end(),
+            [](const NodalStencilTerm &lhs, const NodalStencilTerm &rhs) {
+                return lhs.col < rhs.col;
+            });
+        size_t idx = 0;
+        while (idx < entries.size()) {
+            const uint32_t col = entries[idx].col;
+            double gx = 0.0;
+            double gy = 0.0;
+            double gz = 0.0;
+            while (idx < entries.size() && entries[idx].col == col) {
+                gx += entries[idx].gx;
+                gy += entries[idx].gy;
+                gz += entries[idx].gz;
+                ++idx;
+            }
+            cache.col_indices.push_back(col);
+            cache.grad_x.push_back(gx * inv_w);
+            cache.grad_y.push_back(gy * inv_w);
+            cache.grad_z.push_back(gz * inv_w);
+        }
+    }
+    cache.row_offsets[n_nodes] = static_cast<uint32_t>(cache.col_indices.size());
+
+    cache.valid = true;
+    cache.n_nodes = n_nodes;
+    cache.n_elements = n_elements;
+    cache.nodes_xyz_ptr = nodes_ptr;
+    cache.nodes_xyz_len = ctx.mesh.nodes_xyz.size();
+    cache.cell_nodes_ptr = cells_ptr;
+    cache.cell_nodes_len = ctx.mesh.cell_nodes.size();
+    cache.mag_elem_mask_ptr = mag_mask_ptr;
+    cache.mag_elem_mask_len = ctx.mesh.magnetic_element_mask.size();
+    cache.active_elem_mask_ptr = active_mask_ptr;
+    cache.active_elem_mask_len = ctx.stt.active_element_mask.size();
+    cache.ms_field_ptr = ms_ptr;
+    cache.ms_field_len = ctx.material_fields.Ms_field.size();
+    cache.uniform_ms = uniform_ms;
+    cache.first_coord_x = first_coord_x;
+    cache.last_coord_z = last_coord_z;
+    cache.first_active_mask = first_active;
+    cache.last_active_mask = last_active;
+    cache.first_ms = first_ms;
+    cache.last_ms = last_ms;
+    cache.cache_builds += 1u;
+}
+
 } // namespace
 
 void prepare_zhang_li_stt_workspace(
@@ -132,117 +306,68 @@ void add_zhang_li_stt_rhs_aos(
     constexpr double E_CHARGE_LEGACY = 1.60217662e-19;
     constexpr double E_CHARGE_EXACT = 1.602176634e-19;
 
+    const size_t n_nodes = static_cast<size_t>(ctx.mesh.n_nodes);
     if (workspace.rhs_xyz.size() != rhs_xyz.size() ||
-        workspace.node_weight.size() != static_cast<size_t>(ctx.mesh.n_nodes)) {
+        workspace.node_weight.size() != n_nodes) {
         prepare_zhang_li_stt_workspace(
             workspace,
             rhs_xyz.size(),
-            static_cast<size_t>(ctx.mesh.n_nodes));
+            n_nodes);
     }
-    std::fill(workspace.rhs_xyz.begin(), workspace.rhs_xyz.end(), 0.0);
-    std::fill(workspace.node_weight.begin(), workspace.node_weight.end(), 0.0);
 
     const double beta = ctx.stt.beta;
     const bool canonical_v1 =
         ctx.stt.formula_version == FULLMAG_FEM_STT_FORMULA_ZHANG_LI_V1;
-
-    for (size_t element_index = 0; element_index < static_cast<size_t>(ctx.mesh.n_elements); ++element_index) {
-        if (!ctx.mesh.magnetic_element_mask.empty() && ctx.mesh.magnetic_element_mask[element_index] == 0u) {
-            continue;
-        }
-        if (!ctx.stt.active_element_mask.empty() && ctx.stt.active_element_mask[element_index] == 0u) {
-            continue;
-        }
-        const size_t ebase = element_index * 4u;
-        const uint32_t n0 = ctx.mesh.cell_nodes[ebase + 0];
-        const uint32_t n1 = ctx.mesh.cell_nodes[ebase + 1];
-        const uint32_t n2 = ctx.mesh.cell_nodes[ebase + 2];
-        const uint32_t n3 = ctx.mesh.cell_nodes[ebase + 3];
-        Vec3 grads[4];
-        double volume = 0.0;
-        if (!tetrahedron_gradients(
-                node_coords(ctx, n0),
-                node_coords(ctx, n1),
-                node_coords(ctx, n2),
-                node_coords(ctx, n3),
-                grads,
-                volume)) {
-            continue;
-        }
-
-        const uint32_t nodes[4] = {n0, n1, n2, n3};
-        double elem_ms = 0.0;
-        for (int local = 0; local < 4; ++local) {
-            elem_ms += scalar_field_value(
-                ctx.material_fields.Ms_field,
-                nodes[local],
-                ctx.material_fields.material.saturation_magnetisation);
-        }
-        elem_ms /= 4.0;
-        if (!(elem_ms > 0.0)) {
-            continue;
-        }
-
-        const double drift_prefactor = canonical_v1
-            ? (ctx.stt.lande_g * MU_B * ctx.stt.degree) /
-                (2.0 * E_CHARGE_EXACT * elem_ms)
-            : (ctx.stt.degree * MU_B) /
-                (E_CHARGE_LEGACY * elem_ms * (1.0 + beta * beta));
-        const Vec3 u = scale3(ctx.stt.current_density_am2, drift_prefactor);
-
-        Vec3 grad_m[3] = {};
-        for (int local = 0; local < 4; ++local) {
-            const size_t base = static_cast<size_t>(nodes[local]) * 3u;
-            const Vec3 m = {m_xyz[base + 0], m_xyz[base + 1], m_xyz[base + 2]};
-            for (int component = 0; component < 3; ++component) {
-                grad_m[component][0] += m[component] * grads[local][0];
-                grad_m[component][1] += m[component] * grads[local][1];
-                grad_m[component][2] += m[component] * grads[local][2];
-            }
-        }
-
-        const Vec3 dm = {
-            dot3(u, grad_m[0]),
-            dot3(u, grad_m[1]),
-            dot3(u, grad_m[2]),
-        };
-
-        const double nodal_weight = volume * 0.25;
-        for (int local = 0; local < 4; ++local) {
-            const uint32_t node = nodes[local];
-            const size_t base = static_cast<size_t>(node) * 3u;
-            const Vec3 m = {m_xyz[base + 0], m_xyz[base + 1], m_xyz[base + 2]};
-            const double alpha = scalar_field_value(
-                ctx.material_fields.alpha_field,
-                node,
-                ctx.material_fields.material.damping);
-            const double inv_gilbert = 1.0 / (1.0 + alpha * alpha);
-            const Vec3 c = cross3(m, dm);
-            const Vec3 dc = cross3(m, c);
-            const double direction = canonical_v1 ? -1.0 : 1.0;
-            const double adiabatic_scale =
-                direction * (1.0 + alpha * beta) * inv_gilbert;
-            const double cross_scale =
-                direction * (alpha - beta) * inv_gilbert;
-            workspace.rhs_xyz[base + 0] +=
-                nodal_weight * (adiabatic_scale * (-dc[0]) + cross_scale * c[0]);
-            workspace.rhs_xyz[base + 1] +=
-                nodal_weight * (adiabatic_scale * (-dc[1]) + cross_scale * c[1]);
-            workspace.rhs_xyz[base + 2] +=
-                nodal_weight * (adiabatic_scale * (-dc[2]) + cross_scale * c[2]);
-            workspace.node_weight[node] += nodal_weight;
-        }
+    const double drift_scalar = canonical_v1
+        ? (ctx.stt.lande_g * MU_B * ctx.stt.degree) / (2.0 * E_CHARGE_EXACT)
+        : (ctx.stt.degree * MU_B) / (E_CHARGE_LEGACY * (1.0 + beta * beta));
+    const double jx_scaled = ctx.stt.current_density_am2[0] * drift_scalar;
+    const double jy_scaled = ctx.stt.current_density_am2[1] * drift_scalar;
+    const double jz_scaled = ctx.stt.current_density_am2[2] * drift_scalar;
+    if (jx_scaled == 0.0 && jy_scaled == 0.0 && jz_scaled == 0.0) {
+        return;
     }
 
-    for (size_t i = 0; i < static_cast<size_t>(ctx.mesh.n_nodes); ++i) {
-        if (!(workspace.node_weight[i] > kGeomEps)) {
+    ensure_zhang_li_stencil_cache(ctx, workspace);
+
+    const auto &cache = workspace.stencil;
+    const double direction = canonical_v1 ? -1.0 : 1.0;
+    const double uniform_alpha = ctx.material_fields.material.damping;
+    const auto &alpha_field = ctx.material_fields.alpha_field;
+
+    for (size_t i = 0; i < n_nodes; ++i) {
+        const uint32_t begin = cache.row_offsets[i];
+        const uint32_t end = cache.row_offsets[i + 1u];
+        if (begin >= end) {
             continue;
         }
-        const double inv_w = 1.0 / workspace.node_weight[i];
+        double dm_x = 0.0;
+        double dm_y = 0.0;
+        double dm_z = 0.0;
+        for (uint32_t p = begin; p < end; ++p) {
+            const double w =
+                jx_scaled * cache.grad_x[p] +
+                jy_scaled * cache.grad_y[p] +
+                jz_scaled * cache.grad_z[p];
+            const size_t col_base = static_cast<size_t>(cache.col_indices[p]) * 3u;
+            dm_x += w * m_xyz[col_base + 0u];
+            dm_y += w * m_xyz[col_base + 1u];
+            dm_z += w * m_xyz[col_base + 2u];
+        }
         const size_t base = i * 3u;
-        rhs_xyz[base + 0] += workspace.rhs_xyz[base + 0] * inv_w;
-        rhs_xyz[base + 1] += workspace.rhs_xyz[base + 1] * inv_w;
-        rhs_xyz[base + 2] += workspace.rhs_xyz[base + 2] * inv_w;
+        const Vec3 m = {m_xyz[base + 0u], m_xyz[base + 1u], m_xyz[base + 2u]};
+        const Vec3 dm = {dm_x, dm_y, dm_z};
+        const double alpha = scalar_field_value(alpha_field, i, uniform_alpha);
+        const double inv_gilbert = 1.0 / (1.0 + alpha * alpha);
+        const Vec3 c = cross3(m, dm);
+        const Vec3 dc = cross3(m, c);
+        const double adiabatic_scale =
+            direction * (1.0 + alpha * beta) * inv_gilbert;
+        const double cross_scale =
+            direction * (alpha - beta) * inv_gilbert;
+        rhs_xyz[base + 0u] += adiabatic_scale * (-dc[0]) + cross_scale * c[0];
+        rhs_xyz[base + 1u] += adiabatic_scale * (-dc[1]) + cross_scale * c[1];
+        rhs_xyz[base + 2u] += adiabatic_scale * (-dc[2]) + cross_scale * c[2];
     }
 }
 

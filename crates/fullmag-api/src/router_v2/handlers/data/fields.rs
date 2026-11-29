@@ -2569,6 +2569,13 @@ pub async fn get_field_catalog(
         let Some(spec) = quantity_spec(&descriptor.quantity_id) else {
             continue;
         };
+        let live_spec = super::quantities::gpu_m1_live_preview_spec(snapshot, spec);
+        let spec = live_spec.as_ref().unwrap_or(spec);
+        if live_spec.is_some() && !saved_transport_quantities.contains(descriptor.quantity_id.as_str()) {
+            descriptor.ui_exposed = spec.ui_exposed;
+            descriptor.spatial = spec.supports_preview_3d;
+            descriptor.location = spec.location.as_str().to_owned();
+        }
         let materialization = match descriptor.state {
             FieldMaterializationState::Complete | FieldMaterializationState::StaleComplete => {
                 QuantityMaterializationCapability::Materialized
@@ -2719,6 +2726,8 @@ pub(crate) fn resolve_target_field_availability(
     let quantity_id = canonical_quantity_id(requested_quantity_id).into_owned();
     let spec = quantity_spec(&quantity_id)
         .ok_or_else(|| ApiError::not_found(format!("unknown spatial quantity '{quantity_id}'")))?;
+    let live_spec = super::quantities::gpu_m1_live_preview_spec(snapshot, spec);
+    let spec = live_spec.as_ref().unwrap_or(spec);
     let scope_kind = normalized_availability_scope_kind(query.scope_kind.as_deref());
     validate_availability_scope_kind(&scope_kind)?;
     let scope_id = normalized_optional_query_value(query.scope_id.as_deref());
@@ -3233,7 +3242,10 @@ pub async fn get_field_meta(
             "unsupported_scope: field '{quantity_id}' is not available on airbox scope"
         )));
     }
-    let location = current_fem_damping_uses_nodes(snapshot, quantity_id).then_some("node")
+    let live_location = spec
+        .and_then(|spec| super::quantities::gpu_m1_live_preview_spec(snapshot, spec))
+        .map(|spec| spec.location.as_str());
+    let location = live_location.or_else(|| current_fem_damping_uses_nodes(snapshot, quantity_id).then_some("node"))
         .or_else(|| current_fem_nodal_projection_kind(snapshot, quantity_id)).map(str::to_string).or_else(|| snapshot
         .preview_cache
         .get(quantity_id)
@@ -3864,6 +3876,8 @@ fn field_meta_resolved_capability(
     carrier_fingerprint: Option<&str>,
 ) -> Option<crate::schemas::quantities::ResolvedQuantityCapability> {
     let spec = quantity_spec(quantity_id)?;
+    let live_spec = super::quantities::gpu_m1_live_preview_spec(snapshot, spec);
+    let spec = live_spec.as_ref().unwrap_or(spec);
     let materialization = match state {
         FieldMaterializationState::Complete | FieldMaterializationState::StaleComplete => {
             QuantityMaterializationCapability::Materialized
@@ -9804,6 +9818,40 @@ mod tests {
         snapshot
     }
 
+    fn snapshot_with_gpu_m1_live_field_provider() -> crate::types::SessionStateResponse {
+        const LIVE_FIELDS: [&str; 5] = [
+            "V_electric",
+            "J_charge",
+            "spin_potential",
+            "spin_current_tensor",
+            "torque_stt",
+        ];
+        let mut snapshot = snapshot_with_field_provider("V_electric");
+        let capabilities = snapshot
+            .capabilities
+            .as_mut()
+            .expect("field provider capabilities");
+        capabilities.engine_id = RuntimeEngineId::FdmCuda;
+        capabilities.preview_quantities = LIVE_FIELDS.iter().map(|id| (*id).to_string()).collect();
+        capabilities.resolved_quantity_registry =
+            Some(ResolvedQuantityProviderRegistry::from_resolved_plan(
+                RuntimeEngineId::FdmCuda.as_str(),
+                "double",
+                LIVE_FIELDS,
+                std::iter::empty::<&str>(),
+            ));
+        snapshot.metadata = Some(
+            serde_json::json!({
+                "artifact_layout": {
+                    "backend": "fdm",
+                    "grid_cells": [1, 1, 1]
+                }
+            })
+            .into(),
+        );
+        snapshot
+    }
+
     fn mark_field_provider_running(snapshot: &mut crate::types::SessionStateResponse) {
         snapshot.run = Some(crate::types::RunManifest {
             run_id: snapshot.session.run_id.clone(),
@@ -10142,6 +10190,39 @@ mod tests {
             resolved.carriers[0].carrier_fingerprint,
             "verified-layer-fingerprint"
         );
+    }
+
+    #[test]
+    fn gpu_m1_live_availability_accepts_native_scalar_vector_and_tensor_shapes() {
+        let mut snapshot = snapshot_with_gpu_m1_live_field_provider();
+        mark_field_provider_running(&mut snapshot);
+
+        for quantity in [
+            "V_electric",
+            "J_charge",
+            "spin_potential",
+            "spin_current_tensor",
+        ] {
+            let availability = resolve_target_field_availability(
+                &snapshot,
+                quantity,
+                &TargetFieldAvailabilityQuery {
+                    target_id: Some("fdm-domain".to_string()),
+                    scope_kind: Some("full".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("live M1 availability should resolve");
+
+            assert!(availability.supported, "{quantity}");
+            assert!(!availability.materialized, "{quantity}");
+            assert!(!availability.pending, "{quantity}");
+            assert_eq!(
+                availability.reason_code.as_deref(),
+                Some("target_carrier_missing"),
+                "{quantity}"
+            );
+        }
     }
 
     #[test]

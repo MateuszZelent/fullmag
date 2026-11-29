@@ -430,6 +430,11 @@ export type RealtimeCommunicationPolicyPatch =
   components["schemas"]["RealtimeCommunicationPolicyPatch"];
 export type RealtimeCommunicationPolicyResource =
   components["schemas"]["RealtimeCommunicationPolicyResource"];
+export type SessionErrorHistoryResource = components["schemas"]["SessionErrorHistoryResource"];
+export type SessionErrorAppendRequest = components["schemas"]["SessionErrorAppendRequest"];
+export type SessionErrorOccurrence = components["schemas"]["SessionErrorOccurrence"];
+export type SessionErrorEntry = components["schemas"]["SessionErrorEntry"];
+
 export type RunPerformanceResource =
   components["schemas"]["RunPerformanceResource"];
 export type SolverProfileResource =
@@ -1089,6 +1094,10 @@ export type MaterializedDatasetSliceEnvelopeResource =
   components["schemas"]["MaterializedDatasetSliceEnvelopeResource"];
 export type SavedFieldGeometryResource =
   components["schemas"]["SavedFieldGeometryResource"];
+export type SavedFieldGeometryQuery =
+  components["schemas"]["SavedFieldGeometryQuery"];
+export type SavedAntennaGeometrySourceContextResource =
+  components["schemas"]["SavedAntennaGeometrySourceContextResource"];
 export type ObservationFrameListQuery =
   components["schemas"]["ObservationFrameListQuery"];
 export type ObservationFrameListResource =
@@ -1501,3 +1510,6 @@ export type MaterialVersionPublishRequest = components["schemas"]["MaterialVersi
 export type MaterialVersionUpdateRequest = components["schemas"]["MaterialVersionUpdateRequest"];
 export type MaterialVersionMutationResource = components["schemas"]["MaterialVersionMutationResource"];
 export type SceneMaterialResource = components["schemas"]["SceneMaterialResource"];
+
+export type SavedPlanarQuery = components["schemas"]["SavedPlanarQuery"];
+export type SavedPlanarResource = components["schemas"]["SavedPlanarResource"];

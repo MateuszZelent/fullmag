@@ -518,6 +518,123 @@ void test_source_identity_is_never_truncated() {
           "rejected source identity must not publish a field");
 }
 
+void test_public_abi_preserves_solver_across_stage_time_and_envelope_changes() {
+    Fixture fixture;
+    check(fullmag_fdm_cpu_oersted_solve_v1(&fixture.request, &fixture.result) ==
+              FULLMAG_FDM_CPU_OERSTED_OK,
+          fixture.result.error_message);
+    const std::uint64_t initial_plan_builds = fixture.result.plan_build_count;
+    const std::uint64_t initial_kernel_builds = fixture.result.kernel_build_count;
+    const std::uint64_t initial_allocs =
+        fixture.result.numerical_buffer_allocation_count;
+
+    // Advance stage, time, and envelope multiplier and scale face currents by -1.5.
+    constexpr double scale = -1.5;
+    for (double &v : fixture.problem.face_current_density_a_per_m2.x) v *= scale;
+    for (double &v : fixture.problem.face_current_density_a_per_m2.y) v *= scale;
+    for (double &v : fixture.problem.face_current_density_a_per_m2.z) v *= scale;
+    ++fixture.problem.face_current_revision;
+    ++fixture.problem.envelope_revision;
+    ++fixture.problem.stage_identity;
+    fixture.problem.evaluation_time_s += 5.0e-12;
+    fixture.problem.evaluated_envelope_multiplier *= scale;
+    fixture.problem.face_current_digest =
+        oe::canonical_face_current_digest(fixture.problem.face_current_density_a_per_m2);
+    auto &closure = fixture.problem.closure_certificate;
+    closure.revision = fixture.problem.face_current_revision;
+    closure.face_current_revision = fixture.problem.face_current_revision;
+    closure.face_current_digest = fixture.problem.face_current_digest;
+    double scaled_divergence = 0.0;
+    for (std::size_t z = 0; z < fixture.problem.grid.nz; ++z) {
+        for (std::size_t y = 0; y < fixture.problem.grid.ny; ++y) {
+            for (std::size_t x = 0; x < fixture.problem.grid.nx; ++x) {
+                const std::size_t x_low =
+                    (z * fixture.problem.grid.ny + y) *
+                        (fixture.problem.grid.nx + 1U) +
+                    x;
+                const std::size_t y_low =
+                    (z * (fixture.problem.grid.ny + 1U) + y) *
+                        fixture.problem.grid.nx +
+                    x;
+                const std::size_t z_low =
+                    (z * fixture.problem.grid.ny + y) * fixture.problem.grid.nx +
+                    x;
+                const double div =
+                    (fixture.problem.face_current_density_a_per_m2.x[x_low + 1U] -
+                     fixture.problem.face_current_density_a_per_m2.x[x_low]) /
+                        fixture.problem.grid.dx_m +
+                    (fixture.problem.face_current_density_a_per_m2
+                         .y[y_low + fixture.problem.grid.nx] -
+                     fixture.problem.face_current_density_a_per_m2.y[y_low]) /
+                        fixture.problem.grid.dy_m +
+                    (fixture.problem.face_current_density_a_per_m2
+                         .z[z_low +
+                            fixture.problem.grid.nx * fixture.problem.grid.ny] -
+                     fixture.problem.face_current_density_a_per_m2.z[z_low]) /
+                        fixture.problem.grid.dz_m;
+                scaled_divergence = std::max(scaled_divergence, std::abs(div));
+            }
+        }
+    }
+    closure.measured_max_abs_divergence_a_per_m3 = scaled_divergence;
+    closure.divergence_tolerance_a_per_m3 =
+        std::max(closure.divergence_tolerance_a_per_m3, scaled_divergence * 2.0);
+    closure.source_cuts[0].revision = fixture.problem.face_current_revision;
+    closure.source_cuts[0].drive_value *= scale;
+    closure.source_cuts[0].digest =
+        oe::canonical_source_cut_digest(closure.source_cuts[0]);
+    closure.digest = oe::canonical_certificate_digest(closure);
+    fixture.problem.trusted_snapshot_revision = fixture.problem.face_current_revision;
+    fixture.problem.trusted_snapshot_digest =
+        oe::canonical_trusted_snapshot_digest(fixture.problem);
+
+    fixture.source_cut.drive_value = closure.source_cuts[0].drive_value;
+    fixture.source_cut.revision = closure.source_cuts[0].revision;
+    fixture.source_cut.digest = closure.source_cuts[0].digest.c_str();
+    fixture.certificate.revision = closure.revision;
+    fixture.certificate.digest = closure.digest.c_str();
+    fixture.certificate.face_current_revision = closure.face_current_revision;
+    fixture.certificate.face_current_digest = closure.face_current_digest.c_str();
+    fixture.certificate.divergence_tolerance_a_per_m3 =
+        closure.divergence_tolerance_a_per_m3;
+    fixture.certificate.measured_max_abs_divergence_a_per_m3 =
+        closure.measured_max_abs_divergence_a_per_m3;
+    fixture.request.face_current_revision = fixture.problem.face_current_revision;
+    fixture.request.face_current_digest = fixture.problem.face_current_digest.c_str();
+    fixture.request.envelope_revision = fixture.problem.envelope_revision;
+    fixture.request.stage_identity = fixture.problem.stage_identity;
+    fixture.request.evaluation_time_s = fixture.problem.evaluation_time_s;
+    fixture.request.evaluated_envelope_multiplier =
+        fixture.problem.evaluated_envelope_multiplier;
+    fixture.request.trusted_snapshot_revision =
+        fixture.problem.trusted_snapshot_revision;
+    fixture.request.trusted_snapshot_digest =
+        fixture.problem.trusted_snapshot_digest.c_str();
+    fixture.result.field_xyz_a_per_m.length = 0U;
+
+    check(fullmag_fdm_cpu_oersted_solve_v1(&fixture.request, &fixture.result) ==
+              FULLMAG_FDM_CPU_OERSTED_OK,
+          fixture.result.error_message);
+    check(fixture.result.plan_build_count == initial_plan_builds &&
+              fixture.result.kernel_build_count == initial_kernel_builds &&
+              fixture.result.numerical_buffer_allocation_count == initial_allocs,
+          "C ABI must preserve oe::Solver plans and kernel spectra across stage/time/envelope updates");
+
+    oe::Solver cold_owner;
+    const oe::SolveResult &cold = cold_owner.solve(fixture.problem);
+    check(cold.ok(), cold.message.c_str());
+    for (std::size_t cell = 0U; cell < cold.solution.field_a_per_m.size(); ++cell) {
+        for (std::size_t c = 0U; c < 3U; ++c) {
+            const double expected = cold.solution.field_a_per_m[cell][c];
+            const double actual = fixture.field[3U * cell + c];
+            const double tol =
+                1.0e-12 + 1.0e-12 * std::max(std::abs(actual), std::abs(expected));
+            check(std::abs(actual - expected) <= tol,
+                  "scaled C ABI field must match cold full-FFT solve to < 1e-12");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -527,6 +644,7 @@ int main() {
         test_fail_closed_boundaries();
         test_stateless_boundary_preserves_only_a_truly_identical_snapshot();
         test_source_identity_is_never_truncated();
+        test_public_abi_preserves_solver_across_stage_time_and_envelope_changes();
         std::cout << "FDM CPU Oersted public ABI contract: PASS\n";
         return 0;
     } catch (const std::exception &error) {

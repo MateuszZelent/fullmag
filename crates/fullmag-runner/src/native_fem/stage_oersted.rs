@@ -41,6 +41,33 @@ pub(crate) struct StageOerstedObservation {
     pub field_sha256: String,
 }
 
+#[derive(Debug, Clone)]
+struct StageOerstedObservationRecord {
+    stage_identity: u64,
+    evaluation_time_s: f64,
+    envelope_multiplier: f64,
+    source_state_revision: u64,
+    source_view_identity_digest: String,
+    /// Precomputed for coupled/zero/unit solves; lazily hashed in `telemetry()`
+    /// from `SeparableH0Cache::unit_field * envelope_multiplier` on scaled hits.
+    field_sha256: Option<String>,
+}
+
+/// Cached unit-current static H0 field for separable I(t)*H0 optimization.
+/// When only the scalar envelope I(t) changes between RK stages (linear
+/// separable current excitation), we compute H(t) = I(t)*H0 in O(N_mag)
+/// instead of cloning MeshIR, re-importing mfem::Mesh, re-solving charge FEM,
+/// and re-running Biot-Savart + SHA-256 on every RK stage.
+#[derive(Debug, Clone)]
+struct SeparableH0Cache {
+    /// Unit-current (envelope_multiplier = 1.0) static H0 field, xyz-interleaved.
+    unit_field: Vec<f64>,
+    /// Precomputed SHA-256 of `unit_field` for O(1) provenance at unit envelope.
+    unit_field_sha256: String,
+    /// Source view identity digest produced by the unit-current solve.
+    source_view_identity_digest: String,
+}
+
 pub(crate) struct StageOerstedProvider {
     request_template: NativeFemSteadyTransportRequest,
     view_template: Option<ResolvedFemConservativeCurrentViewIR>,
@@ -48,14 +75,22 @@ pub(crate) struct StageOerstedProvider {
     time_envelope: Option<TimeEnvelopeIR>,
     method: NativeFemSteadyTransportOerstedMethod,
     target_points: Option<Vec<[f64; 3]>>,
+    /// When the mesh contains non-magnetic airbox nodes and `DirectTetraQuadrature`
+    /// is selected, only magnetic node indices are passed to Biot-Savart and
+    /// scattered into the full-mesh H0 cache (leaving airbox entries at 0.0).
+    magnetic_node_indices: Option<Vec<usize>>,
     attempt_active: bool,
-    pending_observation: Option<StageOerstedObservation>,
-    accepted_observation: Option<StageOerstedObservation>,
-    last_observation: Option<StageOerstedObservation>,
+    pending_observation: Option<StageOerstedObservationRecord>,
+    accepted_observation: Option<StageOerstedObservationRecord>,
+    last_observation: Option<StageOerstedObservationRecord>,
     begin_count: u64,
     commit_count: u64,
     rollback_count: u64,
     evaluate_count: u64,
+    /// Separable H0 cache: caches the static unit-current field and scales by I(t).
+    separable_cache: Option<SeparableH0Cache>,
+    separable_solve_count: u64,
+    separable_hit_count: u64,
 }
 
 impl StageOerstedProvider {
@@ -107,14 +142,34 @@ impl StageOerstedProvider {
             }
             _ => NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature,
         };
-        let target_points = match method {
+        let (target_points, magnetic_node_indices) = match method {
             NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature => {
-                Some(plan.mesh.nodes.clone())
+                if let Some(mask) = crate::preview::mesh_quantity_active_mask("m", &plan.mesh) {
+                    if mask.len() == plan.mesh.nodes.len()
+                        && mask.iter().any(|&active| !active)
+                        && mask.iter().any(|&active| active)
+                    {
+                        let indices = mask
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, &active)| active.then_some(idx))
+                            .collect::<Vec<_>>();
+                        let points = indices
+                            .iter()
+                            .map(|&idx| plan.mesh.nodes[idx])
+                            .collect::<Vec<_>>();
+                        (Some(points), Some(indices))
+                    } else {
+                        (Some(plan.mesh.nodes.clone()), None)
+                    }
+                } else {
+                    (Some(plan.mesh.nodes.clone()), None)
+                }
             }
             // OE-F2 publishes the nodal H1 projection even when no explicit
             // point list is requested; `Some(empty)` selects that ABI branch.
             NativeFemSteadyTransportOerstedMethod::AnalyticRt0Surface => return Err(RunError { message: "RT0 surface is unavailable outside prepared closed-loop inspection".into() }),
-            NativeFemSteadyTransportOerstedMethod::FemVectorPotential => Some(Vec::new()),
+            NativeFemSteadyTransportOerstedMethod::FemVectorPotential => (Some(Vec::new()), None),
         };
         Ok(Some(Self {
             request_template: prepared.request,
@@ -123,6 +178,7 @@ impl StageOerstedProvider {
             time_envelope,
             method,
             target_points,
+            magnetic_node_indices,
             attempt_active: false,
             pending_observation: None,
             accepted_observation: None,
@@ -131,6 +187,9 @@ impl StageOerstedProvider {
             commit_count: 0,
             rollback_count: 0,
             evaluate_count: 0,
+            separable_cache: None,
+            separable_solve_count: 0,
+            separable_hit_count: 0,
         }))
     }
 
@@ -156,6 +215,31 @@ impl StageOerstedProvider {
         )
     }
 
+    fn materialize_observation(
+        &self,
+        record: &StageOerstedObservationRecord,
+    ) -> StageOerstedObservation {
+        let field_sha256 = record.field_sha256.clone().unwrap_or_else(|| {
+            if let Some(cache) = self.separable_cache.as_ref() {
+                if record.envelope_multiplier == 1.0 {
+                    cache.unit_field_sha256.clone()
+                } else {
+                    sha256_scaled_f64_slice(&cache.unit_field, record.envelope_multiplier)
+                }
+            } else {
+                String::new()
+            }
+        });
+        StageOerstedObservation {
+            stage_identity: record.stage_identity,
+            evaluation_time_s: record.evaluation_time_s,
+            envelope_multiplier: record.envelope_multiplier,
+            source_state_revision: record.source_state_revision,
+            source_view_identity_digest: record.source_view_identity_digest.clone(),
+            field_sha256,
+        }
+    }
+
     pub(crate) fn telemetry(&self) -> serde_json::Value {
         let (begin_count, commit_count, rollback_count, evaluate_count) = self.counters();
         let policy = if self.coupled_evaluator.is_some() {
@@ -163,6 +247,14 @@ impl StageOerstedProvider {
         } else {
             FEM_STAGE_OERSTED_CALLBACK_POLICY
         };
+        let accepted_observation = self
+            .accepted_observation
+            .as_ref()
+            .map(|record| self.materialize_observation(record));
+        let last_observation = self
+            .last_observation
+            .as_ref()
+            .map(|record| self.materialize_observation(record));
         serde_json::json!({
             "schema": "fem_stage_oersted_callback.v1",
             "policy": policy,
@@ -171,9 +263,12 @@ impl StageOerstedProvider {
             "commit_count": commit_count,
             "rollback_count": rollback_count,
             "evaluate_count": evaluate_count,
-            "accepted_observation": self.accepted_observation,
-            "last_observation": self.last_observation,
+            "accepted_observation": accepted_observation,
+            "last_observation": last_observation,
             "shared_evaluator": self.coupled_evaluator.as_ref().map(StageM2CoupledProvider::telemetry),
+            "separable_h0_cached": self.separable_cache.is_some(),
+            "separable_solve_count": self.separable_solve_count,
+            "separable_hit_count": self.separable_hit_count,
         })
     }
 
@@ -208,29 +303,42 @@ impl StageOerstedProvider {
         if m_flat.iter().any(|value| !value.is_finite()) {
             return Err("stage Oersted magnetization contains a non-finite value".into());
         }
-        let magnetization = m_flat
-            .chunks_exact(3)
-            .map(|chunk| [chunk[0], chunk[1], chunk[2]])
-            .collect::<Vec<_>>();
-        let (
-            field,
-            source_view_identity_digest,
-            source_revision,
-            envelope_multiplier,
-            field_sha256,
-        ) = if let Some(coupled) = self.coupled_evaluator.as_ref() {
+        let out_len = out_h_xyz_len as usize;
+        let observation = if let Some(coupled) = self.coupled_evaluator.as_ref() {
+            let magnetization = m_flat
+                .chunks_exact(3)
+                .map(|chunk| [chunk[0], chunk[1], chunk[2]])
+                .collect::<Vec<_>>();
             let evaluation = coupled.evaluate(&magnetization, evaluation_time_s, stage_identity)?;
-            (
-                evaluation.oersted_h_xyz_apm,
-                evaluation.source_state_digest,
-                evaluation.source_state_revision,
-                evaluation.envelope_multiplier,
-                evaluation.field_sha256,
-            )
+            if evaluation.oersted_h_xyz_apm.len() != out_len
+                || evaluation
+                    .oersted_h_xyz_apm
+                    .iter()
+                    .any(|value| !value.is_finite())
+            {
+                return Err("stage Oersted solve returned an invalid H_oe field".into());
+            }
+            if evaluation.source_state_digest.is_empty() {
+                return Err("stage Oersted solve published no source-view identity digest".into());
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    evaluation.oersted_h_xyz_apm.as_ptr(),
+                    out_h_xyz_apm,
+                    out_len,
+                );
+                *out_source_state_revision = evaluation.source_state_revision;
+            }
+            StageOerstedObservationRecord {
+                stage_identity,
+                evaluation_time_s,
+                envelope_multiplier: evaluation.envelope_multiplier,
+                source_state_revision: evaluation.source_state_revision,
+                source_view_identity_digest: evaluation.source_state_digest,
+                field_sha256: Some(evaluation.field_sha256),
+            }
         } else {
-            let mut request = self.request_template.clone();
-            request.magnetization = magnetization;
-            let mut view = self.view_template.clone().ok_or_else(|| {
+            let view_ref = self.view_template.as_ref().ok_or_else(|| {
                 "stage Oersted callback has no conservative current view".to_string()
             })?;
             let envelope_multiplier = self
@@ -239,66 +347,163 @@ impl StageOerstedProvider {
                 .map(|envelope| evaluate_time_envelope(envelope, evaluation_time_s))
                 .transpose()?
                 .unwrap_or(1.0);
-            apply_stage_envelope_to_closure(&mut view.closure, envelope_multiplier)?;
-            view.identity.evaluated_envelope_multiplier = envelope_multiplier;
-            view.identity.evaluation_time_s = evaluation_time_s;
-            view.identity.stage_identity = stage_identity;
-            let (field, source_view_identity_digest) = if envelope_multiplier == 0.0 {
-                let field = vec![0.0; out_h_xyz_len as usize];
+            if !envelope_multiplier.is_finite() {
+                return Err(
+                    "stage Oersted time envelope evaluated to a non-finite multiplier".into(),
+                );
+            }
+            let source_revision = if envelope_has_discontinuity_at(
+                self.time_envelope.as_ref(),
+                evaluation_time_s,
+            ) {
+                // Zero revision sentinel tells RK FSAL (rk_explicit_step.cpp)
+                // not to reuse this stage across a waveform discontinuity.
+                0
+            } else {
+                let raw = source_state_revision(
+                    &view_ref.identity.source_state_revision,
+                    evaluation_time_s,
+                    stage_identity,
+                    envelope_multiplier,
+                );
+                if raw == 0 { 1 } else { raw }
+            };
+
+            if envelope_multiplier == 0.0 {
+                // Zero-current fast path: avoid cloning MeshIR / lead_mesh or solving.
                 let digest = stage_zero_source_view_identity_digest(
-                    &view,
+                    view_ref,
+                    0.0,
                     evaluation_time_s,
                     stage_identity,
                 );
-                (field, digest)
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(out_h_xyz_apm, out_len) };
+                out_slice.fill(0.0);
+                unsafe {
+                    *out_source_state_revision = source_revision;
+                }
+                StageOerstedObservationRecord {
+                    stage_identity,
+                    evaluation_time_s,
+                    envelope_multiplier,
+                    source_state_revision: source_revision,
+                    source_view_identity_digest: digest,
+                    field_sha256: Some(sha256_zero_f64_slice(out_len)),
+                }
             } else {
-                let result = solve_native_fem_steady_transport_rt0(
-                    &request,
-                    &view,
-                    self.method,
-                    self.target_points.as_deref(),
-                )
-                .map_err(|error| error.message)?;
-                let field = result
-                    .oersted_h_xyz_apm
-                    .ok_or_else(|| "stage Oersted solve published no H_oe field".to_string())?;
-                let digest = result
-                    .oersted_source_view_identity_digest
-                    .unwrap_or(result.view_identity_digest);
-                (field, digest)
-            };
-            let source_revision = source_state_revision(
-                &view.identity.source_state_revision,
-                evaluation_time_s,
-                stage_identity,
-                envelope_multiplier,
-            );
-            let field_sha256 = sha256_f64_slice(&field);
-            (
-                field,
-                source_view_identity_digest,
-                source_revision,
-                envelope_multiplier,
-                field_sha256,
-            )
-        };
-        if field.len() != out_h_xyz_len as usize || field.iter().any(|value| !value.is_finite()) {
-            return Err("stage Oersted solve returned an invalid H_oe field".into());
-        }
-        if source_view_identity_digest.is_empty() {
-            return Err("stage Oersted solve published no source-view identity digest".into());
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(field.as_ptr(), out_h_xyz_apm, field.len());
-            *out_source_state_revision = source_revision;
-        }
-        let observation = StageOerstedObservation {
-            stage_identity,
-            evaluation_time_s,
-            envelope_multiplier,
-            source_state_revision: source_revision,
-            source_view_identity_digest,
-            field_sha256,
+                // ---- Separable I(t)*H0 caching ----
+                // One-way conservative RT0 charge FEM + Biot-Savart / vector-potential
+                // is strictly linear in the scalar envelope multiplier I(t) and
+                // independent of magnetization m. Solve the unit-current field H0
+                // once (at magnetic nodes only when airbox nodes are present) and
+                // scale H(t) = I(t)*H0 directly into out_h_xyz_apm in O(N_nodes)
+                // without cloning MeshIR, re-importing mfem::Mesh, re-solving FEM,
+                // or hashing SHA-256 on every RK stage.
+                if self.separable_cache.is_none() {
+                    let mut unit_view = view_ref.clone();
+                    apply_stage_envelope_to_closure(&mut unit_view.closure, 1.0)?;
+                    unit_view.identity.evaluated_envelope_multiplier = 1.0;
+                    unit_view.identity.evaluation_time_s = 0.0;
+                    unit_view.identity.stage_identity = 0;
+
+                    let result = solve_native_fem_steady_transport_rt0(
+                        &self.request_template,
+                        &unit_view,
+                        self.method,
+                        self.target_points.as_deref(),
+                    )
+                    .map_err(|error| error.message)?;
+                    let raw_unit_field = result
+                        .oersted_h_xyz_apm
+                        .ok_or_else(|| "stage Oersted solve published no H_oe field".to_string())?;
+                    let unit_field = if let Some(indices) = self.magnetic_node_indices.as_ref() {
+                        let expected_compact = indices.len() * 3;
+                        if raw_unit_field.len() != expected_compact
+                            || raw_unit_field.iter().any(|value| !value.is_finite())
+                        {
+                            return Err(
+                                "stage Oersted compact magnetic-node solve returned an invalid H_oe field"
+                                    .into(),
+                            );
+                        }
+                        let mut scattered = vec![0.0; out_len];
+                        for (pos, &node_idx) in indices.iter().enumerate() {
+                            let dst = node_idx * 3;
+                            let src = pos * 3;
+                            if dst + 3 > out_len {
+                                return Err(
+                                    "stage Oersted magnetic-node index exceeds output field length"
+                                        .into(),
+                                );
+                            }
+                            scattered[dst] = raw_unit_field[src];
+                            scattered[dst + 1] = raw_unit_field[src + 1];
+                            scattered[dst + 2] = raw_unit_field[src + 2];
+                        }
+                        scattered
+                    } else {
+                        if raw_unit_field.len() != out_len
+                            || raw_unit_field.iter().any(|value| !value.is_finite())
+                        {
+                            return Err("stage Oersted solve returned an invalid H_oe field".into());
+                        }
+                        raw_unit_field
+                    };
+                    let digest = result
+                        .oersted_source_view_identity_digest
+                        .unwrap_or(result.view_identity_digest);
+                    if digest.is_empty() {
+                        return Err(
+                            "stage Oersted solve published no source-view identity digest".into(),
+                        );
+                    }
+                    let unit_field_sha256 = sha256_f64_slice(&unit_field);
+                    self.separable_cache = Some(SeparableH0Cache {
+                        unit_field,
+                        unit_field_sha256,
+                        source_view_identity_digest: digest,
+                    });
+                    self.separable_solve_count = self.separable_solve_count.saturating_add(1);
+                } else {
+                    self.separable_hit_count = self.separable_hit_count.saturating_add(1);
+                }
+
+                let cache = self
+                    .separable_cache
+                    .as_ref()
+                    .expect("separable H0 cache initialized above");
+                if cache.unit_field.len() != out_len {
+                    return Err("stage Oersted cached H0 length differs from output length".into());
+                }
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(out_h_xyz_apm, out_len) };
+                let field_sha256 = if envelope_multiplier == 1.0 {
+                    out_slice.copy_from_slice(&cache.unit_field);
+                    Some(cache.unit_field_sha256.clone())
+                } else {
+                    for (dst, &h0) in out_slice.iter_mut().zip(cache.unit_field.iter()) {
+                        let scaled = h0 * envelope_multiplier;
+                        if !scaled.is_finite() {
+                            return Err(
+                                "stage Oersted separable scaling produced a non-finite H_oe value"
+                                    .into(),
+                            );
+                        }
+                        *dst = scaled;
+                    }
+                    None
+                };
+                unsafe {
+                    *out_source_state_revision = source_revision;
+                }
+                StageOerstedObservationRecord {
+                    stage_identity,
+                    evaluation_time_s,
+                    envelope_multiplier,
+                    source_state_revision: source_revision,
+                    source_view_identity_digest: cache.source_view_identity_digest.clone(),
+                    field_sha256,
+                }
+            }
         };
         self.last_observation = Some(observation.clone());
         self.pending_observation = Some(observation);
@@ -482,6 +687,7 @@ fn apply_stage_envelope_to_closure(
 
 fn stage_zero_source_view_identity_digest(
     view: &ResolvedFemConservativeCurrentViewIR,
+    evaluated_envelope_multiplier: f64,
     evaluation_time_s: f64,
     stage_identity: u64,
 ) -> String {
@@ -501,7 +707,7 @@ fn stage_zero_source_view_identity_digest(
         hasher.update((value.len() as u64).to_le_bytes());
         hasher.update(value.as_bytes());
     }
-    hasher.update(view.identity.evaluated_envelope_multiplier.to_le_bytes());
+    hasher.update(evaluated_envelope_multiplier.to_le_bytes());
     match &view.closure {
         fullmag_ir::ConservativeCurrentClosureIR::ClosedGeometry {
             operator_version,
@@ -640,6 +846,7 @@ mod tests {
             time_envelope: None,
             method: NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature,
             target_points: Some(target_points),
+            magnetic_node_indices: None,
             attempt_active: false,
             pending_observation: None,
             accepted_observation: None,
@@ -648,6 +855,9 @@ mod tests {
             commit_count: 0,
             rollback_count: 0,
             evaluate_count: 0,
+            separable_cache: None,
+            separable_solve_count: 0,
+            separable_hit_count: 0,
         };
         let mut field = vec![f64::NAN; magnetization.len()];
         let mut source_state_revision = 0_u64;
@@ -738,6 +948,184 @@ mod tests {
             provider.telemetry()["accepted_observation"]["stage_identity"],
             202
         );
+        assert_eq!(provider.telemetry()["separable_h0_cached"], true);
+        assert_eq!(provider.telemetry()["separable_solve_count"], 1);
+        assert_eq!(provider.telemetry()["separable_hit_count"], 2);
+    }
+
+    #[test]
+    fn separable_h0_cache_scales_linearly_and_matches_direct_envelope_solve() {
+        let (request_template, view) =
+            super::super::steady_transport::test_external_lead_request_and_view();
+        let target_points = request_template.mesh.nodes.clone();
+        let magnetization = request_template
+            .magnetization
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        // Piecewise linear envelope: t=0 -> 0.5, t=1e-9 -> 1.0, t=2e-9 -> -0.25, t=3e-9 -> 0.0
+        let envelope = TimeEnvelopeIR::PiecewiseLinear {
+            points: vec![
+                fullmag_ir::TimeEnvelopePointIR { time_s: 0.0, value: 0.5 },
+                fullmag_ir::TimeEnvelopePointIR { time_s: 1.0e-9, value: 1.0 },
+                fullmag_ir::TimeEnvelopePointIR { time_s: 2.0e-9, value: -0.25 },
+                fullmag_ir::TimeEnvelopePointIR { time_s: 3.0e-9, value: 0.0 },
+            ],
+        };
+        let mut provider = StageOerstedProvider {
+            request_template: request_template.clone(),
+            view_template: Some(view.clone()),
+            coupled_evaluator: None,
+            time_envelope: Some(envelope),
+            method: NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature,
+            target_points: Some(target_points.clone()),
+            magnetic_node_indices: None,
+            attempt_active: false,
+            pending_observation: None,
+            accepted_observation: None,
+            last_observation: None,
+            begin_count: 0,
+            commit_count: 0,
+            rollback_count: 0,
+            evaluate_count: 0,
+            separable_cache: None,
+            separable_solve_count: 0,
+            separable_hit_count: 0,
+        };
+
+        let mut h_half = vec![f64::NAN; magnetization.len()];
+        let mut h_unit = vec![f64::NAN; magnetization.len()];
+        let mut h_neg = vec![f64::NAN; magnetization.len()];
+        let mut h_zero = vec![f64::NAN; magnetization.len()];
+        let mut rev = 0_u64;
+
+        provider.begin_attempt(1, 1, 0.0, 1.0e-9).unwrap();
+        provider
+            .evaluate(
+                magnetization.as_ptr(),
+                magnetization.len() as u64,
+                0.0,
+                1,
+                h_half.as_mut_ptr(),
+                h_half.len() as u64,
+                &mut rev,
+            )
+            .unwrap();
+        provider.commit_attempt().unwrap();
+
+        let telemetry_half = provider.telemetry();
+        assert_eq!(telemetry_half["separable_solve_count"], 1);
+        assert_eq!(telemetry_half["separable_hit_count"], 0);
+        assert_eq!(
+            telemetry_half["accepted_observation"]["field_sha256"],
+            sha256_f64_slice(&h_half)
+        );
+
+        provider.begin_attempt(2, 2, 1.0e-9, 1.0e-9).unwrap();
+        provider
+            .evaluate(
+                magnetization.as_ptr(),
+                magnetization.len() as u64,
+                1.0e-9,
+                2,
+                h_unit.as_mut_ptr(),
+                h_unit.len() as u64,
+                &mut rev,
+            )
+            .unwrap();
+        provider.commit_attempt().unwrap();
+
+        provider.begin_attempt(3, 3, 2.0e-9, 1.0e-9).unwrap();
+        provider
+            .evaluate(
+                magnetization.as_ptr(),
+                magnetization.len() as u64,
+                2.0e-9,
+                3,
+                h_neg.as_mut_ptr(),
+                h_neg.len() as u64,
+                &mut rev,
+            )
+            .unwrap();
+        provider.commit_attempt().unwrap();
+
+        provider.begin_attempt(4, 4, 3.0e-9, 1.0e-9).unwrap();
+        provider
+            .evaluate(
+                magnetization.as_ptr(),
+                magnetization.len() as u64,
+                3.0e-9,
+                4,
+                h_zero.as_mut_ptr(),
+                h_zero.len() as u64,
+                &mut rev,
+            )
+            .unwrap();
+        provider.commit_attempt().unwrap();
+
+        // Only 1 native RT0+Biot-Savart solve for all 4 evaluations!
+        let telemetry = provider.telemetry();
+        assert_eq!(telemetry["separable_solve_count"], 1);
+        assert_eq!(telemetry["separable_hit_count"], 2);
+        assert!(h_zero.iter().all(|&v| v == 0.0));
+
+        // Direct reference solve at envelope = 0.5 (without separable cache).
+        let mut ref_view = view;
+        apply_stage_envelope_to_closure(&mut ref_view.closure, 0.5).unwrap();
+        ref_view.identity.evaluated_envelope_multiplier = 0.5;
+        let ref_half = solve_native_fem_steady_transport_rt0(
+            &request_template,
+            &ref_view,
+            NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature,
+            Some(&target_points),
+        )
+        .unwrap()
+        .oersted_h_xyz_apm
+        .unwrap();
+
+        let max_unit = h_unit
+            .iter()
+            .copied()
+            .map(f64::abs)
+            .fold(0.0_f64, f64::max)
+            .max(1.0);
+        for i in 0..h_unit.len() {
+            assert!(
+                (h_half[i] - 0.5 * h_unit[i]).abs() <= 1.0e-14 * max_unit,
+                "half-scale mismatch at {i}"
+            );
+            assert!(
+                (h_neg[i] + 0.25 * h_unit[i]).abs() <= 1.0e-14 * max_unit,
+                "negative-scale mismatch at {i}"
+            );
+            assert!(
+                (h_half[i] - ref_half[i]).abs() <= 1.0e-11 * max_unit,
+                "direct solve parity mismatch at {i}: cached={} ref={}",
+                h_half[i],
+                ref_half[i]
+            );
+        }
+    }
+}
+
+fn envelope_has_discontinuity_at(envelope: Option<&TimeEnvelopeIR>, time_s: f64) -> bool {
+    match envelope {
+        Some(TimeEnvelopeIR::Pulse {
+            t_on_s, t_off_s, ..
+        }) => {
+            let tol = 1.0e-15 * (1.0 + time_s.abs());
+            (time_s - *t_on_s).abs() <= tol || (time_s - *t_off_s).abs() <= tol
+        }
+        Some(TimeEnvelopeIR::PiecewiseLinear { points }) => {
+            let tol = 1.0e-15 * (1.0 + time_s.abs());
+            points.windows(2).any(|pair| {
+                (pair[0].time_s - pair[1].time_s).abs() <= tol
+                    && (pair[0].value - pair[1].value).abs() > 0.0
+                    && (time_s - pair[0].time_s).abs() <= tol
+            })
+        }
+        _ => false,
     }
 }
 
@@ -760,6 +1148,23 @@ fn sha256_f64_slice(values: &[f64]) -> String {
     let mut hasher = Sha256::new();
     for value in values {
         hasher.update(value.to_le_bytes());
+    }
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+fn sha256_scaled_f64_slice(values: &[f64], scale: f64) -> String {
+    let mut hasher = Sha256::new();
+    for &value in values {
+        hasher.update((value * scale).to_le_bytes());
+    }
+    format!("sha256:{:x}", hasher.finalize())
+}
+
+fn sha256_zero_f64_slice(len: usize) -> String {
+    let mut hasher = Sha256::new();
+    let zero_bytes = 0.0_f64.to_le_bytes();
+    for _ in 0..len {
+        hasher.update(zero_bytes);
     }
     format!("sha256:{:x}", hasher.finalize())
 }

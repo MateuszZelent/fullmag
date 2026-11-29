@@ -97,6 +97,38 @@ double gpu_rk_resolve_slonczewski_thickness(const Context &ctx)
     const double ax = jx / j_norm;
     const double ay = jy / j_norm;
     const double az = jz / j_norm;
+    const double hmax_floor =
+        ctx.base_plan.hmax > 0.0 && std::isfinite(ctx.base_plan.hmax) ? ctx.base_plan.hmax : 1.0e-30;
+    const double *coords_ptr = ctx.mesh.nodes_xyz.empty() ? nullptr : ctx.mesh.nodes_xyz.data();
+    const uint8_t *mask_ptr =
+        ctx.mesh.magnetic_node_mask.empty() ? nullptr : ctx.mesh.magnetic_node_mask.data();
+    const double first_x = expected_coord_len >= 3u ? ctx.mesh.nodes_xyz[0u] : 0.0;
+    const double first_y = expected_coord_len >= 3u ? ctx.mesh.nodes_xyz[1u] : 0.0;
+    const double first_z = expected_coord_len >= 3u ? ctx.mesh.nodes_xyz[2u] : 0.0;
+    const double last_x = expected_coord_len >= 3u ? ctx.mesh.nodes_xyz[expected_coord_len - 3u] : 0.0;
+    const double last_y = expected_coord_len >= 3u ? ctx.mesh.nodes_xyz[expected_coord_len - 2u] : 0.0;
+    const double last_z = expected_coord_len >= 3u ? ctx.mesh.nodes_xyz[expected_coord_len - 1u] : 0.0;
+
+    auto &cache = ctx.gpu_state.device.slonczewski_thickness_cache;
+    if (cache.valid &&
+        cache.mesh_nodes == ctx.mesh.n_nodes &&
+        cache.coords_ptr == coords_ptr &&
+        cache.coords_len == expected_coord_len &&
+        cache.mask_ptr == mask_ptr &&
+        cache.mask_len == ctx.mesh.magnetic_node_mask.size() &&
+        cache.first_coord_x == first_x &&
+        cache.first_coord_y == first_y &&
+        cache.first_coord_z == first_z &&
+        cache.last_coord_x == last_x &&
+        cache.last_coord_y == last_y &&
+        cache.last_coord_z == last_z &&
+        cache.hmax == hmax_floor &&
+        cache.axis_x == ax &&
+        cache.axis_y == ay &&
+        cache.axis_z == az) {
+        return cache.thickness;
+    }
+
     double min_proj = std::numeric_limits<double>::infinity();
     double max_proj = -std::numeric_limits<double>::infinity();
     bool any = false;
@@ -117,12 +149,28 @@ double gpu_rk_resolve_slonczewski_thickness(const Context &ctx)
         any = true;
     }
 
-    const double hmax_floor =
-        ctx.base_plan.hmax > 0.0 && std::isfinite(ctx.base_plan.hmax) ? ctx.base_plan.hmax : 1.0e-30;
-    if (!any) {
-        return std::max(hmax_floor, 1.0e-30);
-    }
-    return std::max(max_proj - min_proj, std::max(hmax_floor, 1.0e-30));
+    const double resolved = !any
+        ? std::max(hmax_floor, 1.0e-30)
+        : std::max(max_proj - min_proj, std::max(hmax_floor, 1.0e-30));
+    cache.valid = true;
+    cache.mesh_nodes = ctx.mesh.n_nodes;
+    cache.coords_ptr = coords_ptr;
+    cache.coords_len = expected_coord_len;
+    cache.mask_ptr = mask_ptr;
+    cache.mask_len = ctx.mesh.magnetic_node_mask.size();
+    cache.first_coord_x = first_x;
+    cache.first_coord_y = first_y;
+    cache.first_coord_z = first_z;
+    cache.last_coord_x = last_x;
+    cache.last_coord_y = last_y;
+    cache.last_coord_z = last_z;
+    cache.hmax = hmax_floor;
+    cache.axis_x = ax;
+    cache.axis_y = ay;
+    cache.axis_z = az;
+    cache.thickness = resolved;
+    cache.compute_count += 1;
+    return resolved;
 }
 
 GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
@@ -157,11 +205,18 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
         reason = "GPU RK device-resident path requires enable_exchange=true";
         return plan;
     }
-    if ((ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled ||
-         ctx.dmi.bulk_enabled) &&
-        (!ctx.gpu_state.device.mesh_geometry.uploaded ||
-            ctx.gpu_state.device.mesh_geometry.element_count != ctx.mesh.n_elements)) {
-        reason = "GPU RK device-resident path requires device-resident mesh geometry for DMI";
+    if ((ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled) &&
+        (!ctx.gpu_state.device.dmi_csr.interfacial.uploaded ||
+            ctx.gpu_state.device.dmi_csr.interfacial.rows !=
+                static_cast<uint64_t>(ctx.mesh.n_nodes))) {
+        reason = "GPU RK device-resident path requires device-resident CSR operator for interfacial DMI";
+        return plan;
+    }
+    if (ctx.dmi.bulk_enabled &&
+        (!ctx.gpu_state.device.dmi_csr.bulk.uploaded ||
+            ctx.gpu_state.device.dmi_csr.bulk.rows !=
+                static_cast<uint64_t>(ctx.mesh.n_nodes))) {
+        reason = "GPU RK device-resident path requires device-resident CSR operator for bulk DMI";
         return plan;
     }
     if (ctx.magnetoelastic.enabled) {
@@ -213,8 +268,8 @@ GpuRkPlan gpu_rk_plan_device_resident(const Context &ctx, std::string &reason)
             return plan;
         }
         if (!ctx.sot.active_node_mask.empty() &&
-            (ctx.gpu_state.device.mesh_regions.stt_active_node_mask == nullptr ||
-                ctx.gpu_state.device.mesh_regions.stt_active_node_count !=
+            (ctx.gpu_state.device.mesh_regions.sot_active_node_mask == nullptr ||
+                ctx.gpu_state.device.mesh_regions.sot_active_node_count !=
                     static_cast<uint64_t>(ctx.mesh.n_nodes))) {
             reason = "GPU RK prescribed SOT requires the canonical target-node mask on device";
             return plan;

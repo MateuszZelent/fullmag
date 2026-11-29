@@ -15,6 +15,11 @@ struct HypreResidualValidationNeeds {
     bool independent_residual = false;
 };
 
+inline constexpr const char *kDemagGpuStrictResidualCertEnv =
+    "FULLMAG_FEM_DEMAG_STRICT_RESIDUAL_CERT";
+
+bool demag_gpu_strict_residual_certification_requested() noexcept;
+
 HypreResidualValidationNeeds resolve_hypre_residual_validation_needs(
     bool solver_reported_converged,
     bool has_absolute_tolerance,

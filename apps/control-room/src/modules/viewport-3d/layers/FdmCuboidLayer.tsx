@@ -65,10 +65,11 @@ import {
 } from "./regionOverlayModel";
 import type { RegionOverlaySelection } from "./RegionOverlayLayer";
 import { buildFdmPointPositions, type FdmCuboidBuildRequest, type FdmCuboidInstanceModel } from "./fdmCuboidBuildModel";
+import { createFdmCuboidGridPicker } from "./fdmCuboidGridPicking";
 import { buildViewport3DFdmCuboidOffMainThread } from "./fdmCuboidBuildScheduler";
 import { createFdmCuboidBuildStateController, EMPTY_FDM_CUBOID_BUILD_SNAPSHOT, resolveFdmCuboidBuildState, type FdmCuboidBuildState } from "./fdmCuboidBuildState";
 import { resolveFdmCuboidPassPlan } from "./fdmCuboidPasses";
-import { fdmVectorSegmentCacheCounter, FDM_VECTOR_SEGMENT_CACHE_MAX_BYTES_PER_FIELD, resolveFdmCuboidSourceInstanceOrdinal, type FdmCuboidAsyncBuildEntry, createFdmCuboidBatchBuildController, EMPTY_FDM_CUBOID_BUILD_RESULTS, type FdmCuboidAsyncBuildInput, type FdmCuboidPreparedInstances, fdmCuboidUsesInstanceColors, recordFdmCuboidSurfaceAdoption, fdmCuboidSurfaceAdoptionIdentity, uploadFdmCuboidAttribute, disposeFdmCuboidInstanceColorBeforeReplace, resolveFdmCuboidColorUploadRevision, handleFdmCuboidContextLost, resolveFdmCuboidGeometryScopeInstanceOrdinals, prepareFdmCuboidInstanceMatrices, shouldAttachFdmCuboidInspectListener, visibleFdmCuboidInspectTargets, resolveFdmCuboidPreparedSourceOrdinal, fdmCuboidVectorPassCanRenderWithoutCellModel } from "./FdmCuboidLayer.model";
+import { fdmVectorSegmentCacheCounter, FDM_VECTOR_SEGMENT_CACHE_MAX_BYTES_PER_FIELD, resolveFdmCuboidSourceInstanceOrdinal, type FdmCuboidAsyncBuildEntry, createFdmCuboidBatchBuildController, EMPTY_FDM_CUBOID_BUILD_RESULTS, type FdmCuboidAsyncBuildInput, type FdmCuboidPreparedInstances, fdmCuboidUsesInstanceColors, recordFdmCuboidSurfaceAdoption, fdmCuboidSurfaceAdoptionIdentity, uploadFdmCuboidAttribute, disposeFdmCuboidInstanceColorBeforeReplace, resolveFdmCuboidColorUploadRevision, handleFdmCuboidContextLost, resolveFdmCuboidGeometryScopeInstanceOrdinals, prepareFdmCuboidInstanceMatrices, shouldAttachFdmCuboidInspectListener, visibleFdmCuboidInspectTargets, resolveFdmCuboidPreparedSourceOrdinal, fdmCuboidVectorPassCanRenderWithoutCellModel, createFdmCuboidInspectHoverDebouncer, shouldAttachFdmCuboidNativeInspectHover, shouldUseStationaryFdmCuboidInspectHover } from "./FdmCuboidLayer.model";
 
 export {
   buildFdmCuboidInstanceModel,
@@ -343,6 +344,7 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
   fieldBufferId,
   onPointerMove,
   onPointerOut,
+  nativeInspectHoverEnabled,
   renderSettings,
   renderPlan,
   sessionIdentity,
@@ -359,6 +361,7 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
   fieldBufferId: string | null;
   onPointerMove: (event: ThreeEvent<PointerEvent>) => void;
   onPointerOut: () => void;
+  nativeInspectHoverEnabled: boolean;
   renderSettings: VisualizationTargetSettings;
   renderPlan: Viewport3DTargetRenderPlan;
   sessionIdentity?: SessionResourceIdentity | null;
@@ -743,8 +746,8 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
         args={[geometry, undefined, renderCount]}
         castShadow={surfaceMaterialPlan.castShadow}
         frustumCulled={false}
-        onPointerMove={renderPlan.surface.visible ? onPointerMove : undefined}
-        onPointerOut={renderPlan.surface.visible ? onPointerOut : undefined}
+        onPointerMove={nativeInspectHoverEnabled && renderPlan.surface.visible ? onPointerMove : undefined}
+        onPointerOut={nativeInspectHoverEnabled && renderPlan.surface.visible ? onPointerOut : undefined}
         receiveShadow={surfaceMaterialPlan.receiveShadow}
         ref={surfaceRef}
         renderOrder={surfacePolicy.renderOrder}
@@ -759,8 +762,8 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
       <instancedMesh
         args={[geometry, undefined, renderCount]}
         frustumCulled={false}
-        onPointerMove={renderPlan.wireframe.visible ? onPointerMove : undefined}
-        onPointerOut={renderPlan.wireframe.visible ? onPointerOut : undefined}
+        onPointerMove={nativeInspectHoverEnabled && renderPlan.wireframe.visible ? onPointerMove : undefined}
+        onPointerOut={nativeInspectHoverEnabled && renderPlan.wireframe.visible ? onPointerOut : undefined}
         ref={wireframeRef}
         renderOrder={wireframePolicy.renderOrder}
         visible={renderPlan.wireframe.visible}
@@ -892,6 +895,9 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
 }) {
   const surfaceRef = useRef<InstancedMesh>(null);
   const wireframeRef = useRef<InstancedMesh>(null);
+  const inspectTargetId = carrierId?.startsWith("object:") || carrierId?.startsWith("region:")
+    ? carrierId
+    : undefined;
   const { camera, gl } = useThree();
   const inspectRaycastState = useMemo(
     () => ({
@@ -934,6 +940,19 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
         : null,
     [carrierId, geometryScopeOrdinals, model],
   );
+  const stationaryInspectHoverEnabled =
+    inspectEnabled &&
+    shouldUseStationaryFdmCuboidInspectHover(preparedInstances?.count ?? 0);
+  const pickInspectGrid = useMemo(
+    () => stationaryInspectHoverEnabled && model?.pickingGrid && preparedInstances
+      ? createFdmCuboidGridPicker(model.pickingGrid, model.gridShape, preparedInstances.cellIndices)
+      : null,
+    [model, preparedInstances, stationaryInspectHoverEnabled],
+  );
+  const nativeInspectHoverEnabled = shouldAttachFdmCuboidNativeInspectHover({
+    inspectEnabled,
+    instanceCount: preparedInstances?.count ?? 0,
+  });
   const rawInspectListenerEnabled = shouldAttachFdmCuboidInspectListener({
     inspectEnabled,
     prepared: Boolean(preparedInstances),
@@ -941,23 +960,14 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
     targetVisible: renderSettings.visible,
     wireframeVisible: targetRenderPlan.wireframe.visible,
   });
-  useEffect(() => {
-    if (!rawInspectListenerEnabled || !model || !preparedInstances) {
-      return undefined;
-    }
-
-    const canvas = gl.domElement;
-    let cachedRect = canvas.getBoundingClientRect();
-    let pendingEvent: PointerEvent | null = null;
-    let pendingFrame = 0;
-    let rafId: number | null = null;
-    const resizeObserver = new ResizeObserver(() => {
-      cachedRect = canvas.getBoundingClientRect();
-    });
-
-    const processInspectPointerMove = (event: PointerEvent) => {
-      const rect = cachedRect;
-      if (rect.width <= 0 || rect.height <= 0) return;
+  const clearInspectPointerSample = useEffectEvent(() => {
+    onInspectClear?.();
+  });
+  const processInspectPointerMove = useEffectEvent(
+    (event: PointerEvent, rect: DOMRect) => {
+      if (!model || !preparedInstances || rect.width <= 0 || rect.height <= 0) {
+        return;
+      }
 
       inspectRaycastState.pointer.set(
         ((event.clientX - rect.left) / rect.width) * 2 - 1,
@@ -974,9 +984,11 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
       ]);
       const pointerX = event.clientX - rect.left;
       const pointerY = event.clientY - rect.top;
-      const hit = inspectRaycastState.raycaster
-        .intersectObjects(targets, false)
-        .find((intersection) => typeof intersection.instanceId === "number");
+      const hit = pickInspectGrid
+        ? pickInspectGrid(inspectRaycastState.raycaster, targets)
+        : inspectRaycastState.raycaster
+            .intersectObjects(targets, false)
+            .find((intersection) => typeof intersection.instanceId === "number");
 
       const fallbackHit = hit
         ? null
@@ -1014,6 +1026,7 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
           instanceId: sourceInstance,
           model,
           quantityId: inspectQuantityId,
+          targetId: inspectTargetId,
           worldPosition,
         }),
         {
@@ -1021,9 +1034,56 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
           y: pointerY,
         },
       );
+    },
+  );
+  useEffect(() => {
+    if (!rawInspectListenerEnabled || !model || !preparedInstances) {
+      return undefined;
+    }
+
+    const canvas = gl.domElement;
+    let cachedRect = canvas.getBoundingClientRect();
+    let pendingEvent: PointerEvent | null = null;
+    let pendingFrame = 0;
+    let rafId: number | null = null;
+    const resizeObserver = new ResizeObserver(() => {
+      cachedRect = canvas.getBoundingClientRect();
+    });
+
+    let stationaryHoverNeedsClear = false;
+    const stationaryHover = stationaryInspectHoverEnabled
+      ? createFdmCuboidInspectHoverDebouncer<PointerEvent>((event) => {
+          processInspectPointerMove(event, cachedRect);
+          stationaryHoverNeedsClear = false;
+        })
+      : null;
+    const clearForStationaryMotion = () => {
+      if (stationaryHoverNeedsClear) return;
+      stationaryHoverNeedsClear = true;
+      clearInspectPointerSample();
+    };
+    const cancelPendingInspectWork = () => {
+      pendingEvent = null;
+      stationaryHover?.cancel();
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+    const handleInspectPointerDown = () => {
+      cancelPendingInspectWork();
     };
     const handleInspectPointerMove = (event: PointerEvent) => {
-      if (event.buttons !== 0) return;
+      if (event.buttons !== 0) {
+        cancelPendingInspectWork();
+        if (stationaryHover) clearForStationaryMotion();
+        return;
+      }
+      if (stationaryHover) {
+        clearForStationaryMotion();
+        stationaryHover.schedule(event);
+        return;
+      }
 
       pendingEvent = event;
       inspectFrameRef.current += 1;
@@ -1037,16 +1097,20 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
         pendingEvent = null;
         if (!eventToProcess) return;
         if (r3fInspectHitFrameRef.current === eventFrame) return;
-        processInspectPointerMove(eventToProcess);
+        processInspectPointerMove(eventToProcess, cachedRect);
       });
     };
     const handleInspectPointerLeave = () => {
-      pendingEvent = null;
-      onInspectClear?.();
+      cancelPendingInspectWork();
+      stationaryHoverNeedsClear = false;
+      clearInspectPointerSample();
     };
 
     resizeObserver.observe(canvas);
     canvas.addEventListener("pointermove", handleInspectPointerMove, {
+      passive: true,
+    });
+    canvas.addEventListener("pointerdown", handleInspectPointerDown, {
       passive: true,
     });
     canvas.addEventListener("pointerleave", handleInspectPointerLeave, {
@@ -1054,23 +1118,20 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
     });
     return () => {
       canvas.removeEventListener("pointermove", handleInspectPointerMove);
+      canvas.removeEventListener("pointerdown", handleInspectPointerDown);
       canvas.removeEventListener("pointerleave", handleInspectPointerLeave);
       resizeObserver.disconnect();
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-      }
+      cancelPendingInspectWork();
     };
   }, [
     camera,
-    fieldVector,
     gl,
     inspectQuantityId,
     inspectRaycastState,
     model,
-    onInspectClear,
-    onInspectSample,
     preparedInstances,
     rawInspectListenerEnabled,
+    stationaryInspectHoverEnabled,
   ]);
 
   const handlePointerMove = useCallback((event: ThreeEvent<PointerEvent>) => {
@@ -1089,6 +1150,7 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
             : null,
         model,
         quantityId: inspectQuantityId,
+        targetId: inspectTargetId,
         worldPosition: [event.point.x, event.point.y, event.point.z],
       }),
       {
@@ -1096,7 +1158,7 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
         y: event.nativeEvent.offsetY,
       },
     );
-  }, [fieldVector, inspectEnabled, inspectQuantityId, model, onInspectSample, preparedInstances]);
+  }, [fieldVector, inspectEnabled, inspectQuantityId, inspectTargetId, model, onInspectSample, preparedInstances]);
   const handlePointerOut = useCallback(() => {
     if (!inspectEnabled) return;
     onInspectClear?.();
@@ -1183,6 +1245,7 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
           preparedInstances={preparedInstances}
           onPointerMove={handlePointerMove}
           onPointerOut={handlePointerOut}
+          nativeInspectHoverEnabled={nativeInspectHoverEnabled}
           renderSettings={renderSettings}
           renderPlan={targetRenderPlan}
           sessionIdentity={sessionIdentity}

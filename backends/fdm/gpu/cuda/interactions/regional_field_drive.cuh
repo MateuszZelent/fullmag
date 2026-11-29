@@ -68,11 +68,15 @@ __device__ inline double regional_field_drive_component(
     uint64_t cell_index,
     double evaluation_time_s)
 {
-    if (basis == nullptr || params == nullptr || drive_count == 0) return 0.0;
+    if (basis == nullptr || drive_count == 0) return 0.0;
     double value = 0.0;
     for (uint32_t drive = 0; drive < drive_count; ++drive) {
-        const double multiplier = regional_field_drive_multiplier(
-            params[drive], piecewise_points, host, evaluation_time_s);
+        const double multiplier = drive < host.precomputed_count
+            ? host.precomputed[drive]
+            : (params != nullptr
+                   ? regional_field_drive_multiplier(
+                         params[drive], piecewise_points, host, evaluation_time_s)
+                   : 0.0);
         value += multiplier * static_cast<double>(
             basis[static_cast<uint64_t>(drive) * cell_count + cell_index]);
     }

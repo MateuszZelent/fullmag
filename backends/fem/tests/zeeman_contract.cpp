@@ -6,8 +6,10 @@
  * or damping factors, and integrated as E = -mu0 integral Ms m.H dV.
  */
 
+#include "backend_handle.hpp"
 #include "context.hpp"
 #include "cpu/mfem/interactions/zeeman.hpp"
+#include "fullmag_fem.h"
 
 #include <cmath>
 #include <cstdio>
@@ -771,6 +773,257 @@ void uniform_field_is_broadcast_added_and_integrated() {
         "Zeeman energy sign and units");
 }
 
+void cylinder_geometry_mask_rejects_outside_tets_and_preserves_enclosing_and_edge_tets() {
+    auto run_cylinder_projection = [](const std::vector<double> &nodes_xyz,
+                                      const fullmag_fem_geometry_mask_node &cylinder,
+                                      double tet_vol) {
+        fullmag::fem::Context ctx;
+        ctx.mesh.n_nodes = 4;
+        ctx.mesh.n_elements = 1;
+        ctx.mesh.nodes_xyz = nodes_xyz;
+        ctx.mesh.cell_nodes = {0, 1, 2, 3};
+        ctx.mesh.magnetic_element_mask = {1};
+        ctx.mesh.node_volumes = {tet_vol / 4.0, tet_vol / 4.0, tet_vol / 4.0, tet_vol / 4.0};
+        fullmag_fem_geometry_mask_desc geometry{
+            FULLMAG_FEM_REGIONAL_FIELD_DRIVE_ABI_VERSION,
+            sizeof(fullmag_fem_geometry_mask_desc),
+            &cylinder,
+            1,
+            0};
+        auto drive_desc = global_uniform_drive_desc();
+        drive_desc.spatial_profile.kind = FULLMAG_FEM_SPATIAL_PROFILE_GEOMETRY_MASK;
+        drive_desc.spatial_profile.geometry_mask = &geometry;
+        fullmag_fem_plan_desc plan{};
+        plan.regional_field_drives = &drive_desc;
+        plan.regional_field_drive_count = 1;
+        std::string error;
+        const bool copied = fullmag::fem::copy_regional_field_drive_plan(ctx, plan, error);
+        check(copied, error.c_str());
+        const bool projected = fullmag::fem::project_regional_field_drive_bases(ctx, error);
+        check(projected, error.c_str());
+        double projected_volume = 0.0;
+        const auto &basis = ctx.zeeman.regional_drives[0].basis_h_xyz;
+        for (size_t node = 0; node < 4; ++node) {
+            projected_volume += (basis[3 * node + 1] / 7.0) * ctx.mesh.node_volumes[node];
+        }
+        return projected_volume;
+    };
+
+    fullmag_fem_geometry_mask_node cylinder{};
+    cylinder.kind = FULLMAG_FEM_GEOMETRY_CYLINDER;
+    cylinder.center_m[0] = 0.0;
+    cylinder.center_m[1] = 0.0;
+    cylinder.center_m[2] = 0.0;
+    cylinder.axis[0] = 0.0;
+    cylinder.axis[1] = 0.0;
+    cylinder.axis[2] = 1.0;
+    cylinder.radius_m = 0.25;
+    cylinder.height_m = 0.4;
+
+    // 1. Disjoint outside tets (radial, axial, and diagonal corner) must project to exact zero.
+    check_near(
+        run_cylinder_projection({2.0, 0.0, 0.0, 3.0, 0.0, 0.0, 2.0, 1.0, 0.0, 2.0, 0.0, 1.0},
+                                cylinder, 1.0 / 6.0),
+        0.0,
+        0.0,
+        "radially outside tet projects to exact zero");
+    check_near(
+        run_cylinder_projection({0.0, 0.0, 2.0, 1.0, 0.0, 2.0, 0.0, 1.0, 2.0, 0.0, 0.0, 3.0},
+                                cylinder, 1.0 / 6.0),
+        0.0,
+        0.0,
+        "axially outside tet projects to exact zero");
+    check_near(
+        run_cylinder_projection({0.24, 0.24, 0.0, 0.40, 0.24, 0.0, 0.24, 0.40, 0.0, 0.24, 0.24, 0.1},
+                                cylinder, 0.16 * 0.16 * 0.1 / 6.0),
+        0.0,
+        0.0,
+        "diagonal-corner outside tet projects to exact zero");
+
+    // 2. Enclosing regular tet whose 4 vertices are ALL strictly outside the cylinder
+    //    (r = 0.6*sqrt(2) > 0.25, |z| = 0.6 > 0.2) while the entire cylinder lies strictly
+    //    inside the tet (|x|+|y|+|z| <= 0.25*sqrt(2)+0.2 < 0.6) MUST NOT be falsely
+    //    discarded as Outside.
+    const double enclosing_vol = run_cylinder_projection(
+        {-0.6, -0.6, -0.6,
+          0.6,  0.6, -0.6,
+         -0.6,  0.6,  0.6,
+          0.6, -0.6,  0.6},
+        cylinder,
+        8.0 * 0.6 * 0.6 * 0.6 / 3.0);
+    const double expected_cyl_vol = kPiTest * 0.25 * 0.25 * 0.4;
+    check(
+        enclosing_vol > 0.9 * expected_cyl_vol && enclosing_vol < 1.1 * expected_cyl_vol,
+        "enclosing tet with all vertices outside cylinder must retain accurate cylinder volume");
+
+    // 3. Edge-piercing tet with all 4 vertices outside the cylinder must also retain overlap.
+    const double piercing_vol = run_cylinder_projection(
+        {-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0},
+        cylinder,
+        2.0 / 6.0);
+    check(
+        piercing_vol > 0.0,
+        "edge-piercing tet with all vertices outside cylinder must not be classified as Outside");
+}
+
+void materialize_regional_field_drive_caches_hits_skips_empty_and_tracks_active_nodes() {
+    fullmag::fem::Context empty_ctx;
+    empty_ctx.mesh.n_nodes = 4;
+    empty_ctx.zeeman.h_drive_xyz = {1.0, 2.0, 3.0};
+    fullmag::fem::materialize_regional_field_drive(empty_ctx, 1.0);
+    check(empty_ctx.zeeman.h_drive_xyz.size() == 12u && empty_ctx.zeeman.h_drive_materialized,
+          "empty regional drives should materialize a cached zero buffer");
+    for (double v : empty_ctx.zeeman.h_drive_xyz) {
+        check_near(v, 0.0, 0.0, "empty regional drive entry is zero");
+    }
+    // Second call with empty regional_drives must be an O(1) cache hit (no refilling).
+    empty_ctx.zeeman.h_drive_xyz[0] = 42.0;
+    fullmag::fem::materialize_regional_field_drive(empty_ctx, 2.0);
+    check_near(empty_ctx.zeeman.h_drive_xyz[0], 42.0, 0.0,
+               "repeated empty regional drive materialization hits O(1) cache");
+    check_near(
+        fullmag::fem::regional_field_drive_energy(empty_ctx, std::vector<double>(12, 1.0)),
+        0.0,
+        0.0,
+        "empty regional drives energy must fast-path to zero");
+
+    fullmag::fem::Context ctx;
+    ctx.mesh.n_nodes = 4;
+    ctx.mesh.n_elements = 1;
+    ctx.mesh.nodes_xyz = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+    ctx.mesh.cell_nodes = {0, 1, 2, 3};
+    ctx.mesh.magnetic_element_mask = {1};
+    ctx.mesh.node_volumes = {1.0 / 24.0, 1.0 / 24.0, 1.0 / 24.0, 1.0 / 24.0};
+    auto drive_desc = global_uniform_drive_desc();
+    drive_desc.waveform.kind = FULLMAG_FEM_TIME_SINUSOIDAL;
+    drive_desc.waveform.parameters.sinusoidal = {0.25, 0.0, 0.0};
+    fullmag_fem_plan_desc plan{};
+    plan.regional_field_drives = &drive_desc;
+    plan.regional_field_drive_count = 1;
+    std::string error;
+    const bool copied = fullmag::fem::copy_regional_field_drive_plan(ctx, plan, error);
+    check(copied, error.c_str());
+    const bool projected = fullmag::fem::project_regional_field_drive_bases(ctx, error);
+    check(projected, error.c_str());
+    check(ctx.zeeman.regional_drives[0].active_nodes_built &&
+              ctx.zeeman.regional_drives[0].active_nodes.size() == 4u,
+          "projected regional drive must populate active_nodes");
+
+    fullmag::fem::materialize_regional_field_drive(ctx, 1.0);
+    check_near(ctx.zeeman.h_drive_xyz[1], 7.0, 1e-14, "sinusoidal drive at peak t=1");
+
+    // Plant sentinel and re-materialize at identical time/revision -> cache hit skips overwrite.
+    ctx.zeeman.h_drive_xyz[1] = 12345.0;
+    fullmag::fem::materialize_regional_field_drive(ctx, 1.0);
+    check_near(ctx.zeeman.h_drive_xyz[1], 12345.0, 0.0,
+               "identical evaluation time and revision must hit regional drive cache");
+
+    // Advancing evaluation time or bumping revision must refresh h_drive_xyz.
+    fullmag::fem::materialize_regional_field_drive(ctx, 3.0);
+    check_near(ctx.zeeman.h_drive_xyz[1], -7.0, 1e-14,
+               "new evaluation time must refresh regional drive buffer");
+
+    ctx.zeeman.h_drive_xyz[1] = 99999.0;
+    ctx.zeeman.regional_drive_revision += 1u;
+    fullmag::fem::materialize_regional_field_drive(ctx, 3.0);
+    check_near(ctx.zeeman.h_drive_xyz[1], -7.0, 1e-14,
+               "bumping regional_drive_revision must invalidate cache");
+}
+
+void reconfigure_regional_field_drives_is_atomic_and_invalidates_gpu_caches() {
+    fullmag_fem_backend handle{};
+    auto &ctx = handle.context;
+    ctx.mesh.n_nodes = 4;
+    ctx.mesh.n_elements = 1;
+    ctx.mesh.nodes_xyz = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+    ctx.mesh.cell_nodes = {0, 1, 2, 3};
+    ctx.mesh.magnetic_element_mask = {1};
+    ctx.mesh.node_volumes = {1.0 / 24.0, 1.0 / 24.0, 1.0 / 24.0, 1.0 / 24.0};
+    ctx.state.current_time = 2.5e-9;
+
+    // Verify cheap scalar current_time C ABI and null checks.
+    double reported_time = -1.0;
+    check(fullmag_fem_backend_current_time(nullptr, &reported_time) == FULLMAG_FEM_ERR_INVALID,
+          "current_time rejects null handle");
+    check(fullmag_fem_backend_current_time(&handle, nullptr) == FULLMAG_FEM_ERR_INVALID,
+          "current_time rejects null output pointer");
+    check(fullmag_fem_backend_current_time(&handle, &reported_time) == FULLMAG_FEM_OK,
+          "current_time succeeds on valid backend handle");
+    check_near(reported_time, 2.5e-9, 0.0, "current_time returns exact host current_time");
+
+    // Verify managed OpenMPI C ABI validation.
+    check(fullmag_fem_configure_managed_openmpi_v1(nullptr) == FULLMAG_FEM_ERR_INVALID,
+          "configure_managed_openmpi_v1 rejects null config");
+    fullmag_fem_managed_openmpi_config_v1 bad_cfg{};
+    bad_cfg.abi_version = 999u;
+    bad_cfg.struct_size = sizeof(bad_cfg);
+    check(fullmag_fem_configure_managed_openmpi_v1(&bad_cfg) == FULLMAG_FEM_ERR_INVALID,
+          "configure_managed_openmpi_v1 rejects bad ABI version");
+    fullmag_fem_managed_openmpi_config_v1 empty_cfg{};
+    empty_cfg.abi_version = FULLMAG_FEM_MANAGED_OPENMPI_CONFIG_ABI_VERSION;
+    empty_cfg.struct_size = sizeof(empty_cfg);
+    empty_cfg.defaults = nullptr;
+    empty_cfg.default_count = 0u;
+    check(fullmag_fem_configure_managed_openmpi_v1(&empty_cfg) == FULLMAG_FEM_OK,
+          "configure_managed_openmpi_v1 accepts empty defaults");
+
+    auto initial_drive = global_uniform_drive_desc();
+    check(
+        fullmag_fem_backend_reconfigure_regional_field_drives(&handle, &initial_drive, 1u, 0.0) ==
+            FULLMAG_FEM_OK,
+        "initial regional drive reconfigure must succeed");
+    const uint64_t rev_after_initial = ctx.zeeman.regional_drive_revision;
+
+    // 1. Active GPU step attempt must reject reconfiguration without modifying existing drives.
+    ctx.gpu_state.execution_receipt.attempt_active = true;
+    auto replacement_drive = global_uniform_drive_desc();
+    replacement_drive.direction[1] = -1.0;
+    check(
+        fullmag_fem_backend_reconfigure_regional_field_drives(
+            &handle, &replacement_drive, 1u, 0.0) == FULLMAG_FEM_ERR_INVALID,
+        "reconfigure must fail closed during active GPU step attempt");
+    check(ctx.zeeman.regional_drive_revision == rev_after_initial &&
+              ctx.zeeman.regional_drives.size() == 1u &&
+              ctx.zeeman.regional_drives[0].direction[1] == 1.0,
+          "rejected active-attempt reconfigure must preserve existing regional drives");
+    ctx.gpu_state.execution_receipt.attempt_active = false;
+
+    // 2. Invalid drive descriptor must roll back atomically and preserve prior drives & revision.
+    auto bad_drive = global_uniform_drive_desc();
+    bad_drive.amplitude_b_t = std::numeric_limits<double>::quiet_NaN();
+    check(
+        fullmag_fem_backend_reconfigure_regional_field_drives(&handle, &bad_drive, 1u, 0.0) ==
+            FULLMAG_FEM_ERR_INVALID,
+        "reconfigure must reject invalid regional drive descriptor");
+    check(ctx.zeeman.regional_drive_revision == rev_after_initial &&
+              ctx.zeeman.regional_drives.size() == 1u &&
+              ctx.zeeman.regional_drives[0].direction[1] == 1.0,
+          "failed reconfigure must atomically preserve previous regional drives");
+
+    // 3. Valid reconfigure must invalidate RK FSAL, relaxation cache, predictor, and h_drive cache.
+    ctx.zeeman.h_drive_materialized = true;
+    ctx.stepper.workspace.fsal_valid = true;
+    ctx.gpu_state.device.rk.fsal_valid = true;
+    ctx.gpu_state.device.relaxation.accepted_evaluation.valid = true;
+    ctx.gpu_state.device.demag_poisson.predictor.history_count = 2u;
+    const uint64_t old_gen = ctx.gpu_state.device.relaxation.state_generation;
+    check(
+        fullmag_fem_backend_reconfigure_regional_field_drives(
+            &handle, &replacement_drive, 1u, 0.0) == FULLMAG_FEM_OK,
+        "valid replacement regional drive reconfigure must succeed");
+    check(ctx.zeeman.regional_drive_revision == rev_after_initial + 1u,
+          "valid reconfigure must increment regional_drive_revision");
+    check(!ctx.zeeman.h_drive_materialized,
+          "valid reconfigure must invalidate materialized h_drive cache");
+    check(!ctx.stepper.workspace.fsal_valid && !ctx.gpu_state.device.rk.fsal_valid,
+          "valid reconfigure must invalidate CPU and GPU RK FSAL state");
+    check(!ctx.gpu_state.device.relaxation.accepted_evaluation.valid &&
+              ctx.gpu_state.device.relaxation.state_generation > old_gen,
+          "valid reconfigure must notify GPU relaxation of external state change");
+    check(ctx.gpu_state.device.demag_poisson.predictor.history_count == 0u,
+          "valid reconfigure must invalidate GPU demag predictor history");
+}
+
 } // namespace
 
 int main() {
@@ -792,5 +1045,8 @@ int main() {
     plan_fields_are_imported_by_zeeman_module();
     disabled_zeeman_is_zero();
     uniform_field_is_broadcast_added_and_integrated();
+    cylinder_geometry_mask_rejects_outside_tets_and_preserves_enclosing_and_edge_tets();
+    materialize_regional_field_drive_caches_hits_skips_empty_and_tracks_active_nodes();
+    reconfigure_regional_field_drives_is_atomic_and_invalidates_gpu_caches();
     return 0;
 }

@@ -640,6 +640,35 @@ fn load_durable_projection(
         &mut load_stage_journal_details)
 }
 
+fn retained_live_fields_are_admitted(
+    latest: &crate::accepted_study_worker::AcceptedLiveObservation,
+    retained: &crate::accepted_study_worker::AcceptedLiveObservation,
+    latest_magnetization_sequence: Option<u64>,
+) -> bool {
+    let latest_header = &latest.header;
+    let retained_header = &retained.header;
+    if latest_header.run_id != retained_header.run_id
+        || latest_header.task_id != retained_header.task_id
+        || latest_header.step_id != retained_header.step_id
+        || latest_header.attempt_id != retained_header.attempt_id
+        || latest_header.ownership_epoch != retained_header.ownership_epoch
+        || latest_header.realization != retained_header.realization
+        || retained_header.sequence > latest_header.sequence
+    {
+        return false;
+    }
+    let Some(reference) = retained_header.magnetization.as_ref() else {
+        return false;
+    };
+    if reference.sequence > retained_header.sequence {
+        return false;
+    }
+
+    latest_header.magnetization.is_none()
+        || latest_magnetization_sequence
+            .is_some_and(|latest_sequence| reference.sequence <= latest_sequence)
+}
+
 type StageJournalLoader<'a> = dyn FnMut(&fullmag_session::SessionStore, &fullmag_session::FmsRunCatalog,
     Option<&StageJournalDetailsCache>) -> Result<StageJournalCapture, ApiError> + 'a;
 
@@ -963,6 +992,10 @@ fn load_durable_projection_with_journal(
                 known_cursor.and_then(|cursor| cursor.live_magnetization_sequence);
             live_field_sequence = known_cursor.and_then(|cursor| cursor.live_field_sequence);
             let observation_result = (|| {
+            if matches!(accepted.lowered.steps[order].kind,
+                fullmag_authoring::StudyStepKind::RetainedCurrentFieldInspection { .. }) {
+                return Err(ApiError::conflict("retained-current H-only requires its own operation progress binding; magnetic or closed-loop observations cannot be reused"));
+            }
             let observation = crate::accepted_study_worker::read_accepted_live_observation(
                 store_root,
                 &context.run_id,
@@ -1040,12 +1073,14 @@ fn load_durable_projection_with_journal(
                         attempt_id, ownership_epoch, live_field_sequence,
                     ) {
                         Ok(retained) => {
-                            // The companion can advance after the ordinary header was
-                            // read. Adopt it only once its M sequence has been seen.
+                            // The companion is a separate atomic read. Fence it to
+                            // this attempt and the ordinary header sequence; when
+                            // the ordinary header carries M, also keep the exact M
+                            // sequence fence. Scalar-only headers have no M sequence.
                             retained_live_fields = retained.filter(|observation| {
-                                observation.header.magnetization.as_ref()
-                                    .zip(live_magnetization_sequence)
-                                    .is_some_and(|(reference, latest)| reference.sequence <= latest)
+                                retained_live_fields_are_admitted(
+                                    latest, observation, live_magnetization_sequence,
+                                )
                             });
                             if let Some(reference) = retained_live_fields.as_ref()
                                 .and_then(|observation| observation.header.magnetization.as_ref())
@@ -1380,13 +1415,18 @@ fn running_runtime_capabilities(
     ) {
         return None;
     }
-    let capabilities =
+    let mut capabilities =
         fullmag_runner::resolve_planned_runtime_capabilities(problem, plan).ok()?;
     let registry = capabilities.resolved_quantity_registry.as_ref()?;
-    if registry.source != fullmag_runner::QuantityProviderRegistrySource::ResolvedPlan {
+    if registry.source != fullmag_runner::QuantityProviderRegistrySource::ResolvedPlan
+        || planned_realization_lane(capabilities.engine_id)? != realization
+    {
         return None;
     }
-    (planned_realization_lane(capabilities.engine_id)? == realization).then_some(capabilities)
+    if let fullmag_ir::BackendPlanIR::Fdm(fdm) = &plan.backend_plan {
+        capabilities.register_gpu_m1_accepted_live_preview(fdm);
+    }
+    Some(capabilities)
 }
 
 fn planned_realization_lane(engine: fullmag_runner::RuntimeEngineId) -> Option<&'static str> {
@@ -1539,9 +1579,15 @@ fn build_stage_execution(
             fullmag_authoring::StudyStepKind::ClosedLoopInspection { stage_id, .. } => {
                 Some(stage_id.clone())
             }
+            fullmag_authoring::StudyStepKind::RetainedCurrentFieldInspection { stage_id, .. } => {
+                Some(stage_id.clone())
+            }
             fullmag_authoring::StudyStepKind::Primitive {
                 stage_kind: fullmag_authoring::StudyPrimitiveStageKind::AntennaFieldSolve,
             } => step.execution_plan.as_ref().and_then(|plan| match &plan.backend_plan {
+                fullmag_ir::BackendPlanIR::AntennaRetainedCurrentFieldInspection(antenna) => Some(antenna.stage.id.clone()),
+                fullmag_ir::BackendPlanIR::AntennaRetainedDirectFieldInspection(antenna) => Some(antenna.stage.id.clone()),
+        fullmag_ir::BackendPlanIR::AntennaRetainedPreparationFieldInspection(antenna) => Some(antenna.stage.id.clone()),
                 fullmag_ir::BackendPlanIR::AntennaFieldOnly(antenna) => Some(antenna.stage_id.clone()),
                 fullmag_ir::BackendPlanIR::AntennaExternalLeadInspection(antenna) => {
                     Some(antenna.input.stage.id.clone())
@@ -5694,6 +5740,59 @@ mod tests {
             assert_eq!(snapshot.latest_scalar_source.as_ref().unwrap().series.as_ref().unwrap().identity, previous);
         }
         assert!(projection.preferred_live_observation().is_some());
+
+        // A scalar-only ordinary header can be the first observation the API
+        // reads after the worker has retained a field-bearing frame. Keep the
+        // retained quantities when they belong to this attempt and precede
+        // the ordinary header's sequence.
+        let mut scalar_only_header = header.clone();
+        scalar_only_header.sequence += 1;
+        scalar_only_header.written_at_unix_ms += 1;
+        scalar_only_header.stats.as_mut().unwrap().step = 2;
+        scalar_only_header.stats.as_mut().unwrap().time = 10e-12;
+        scalar_only_header.magnetization = None;
+        std::fs::write(
+            dir.join(crate::accepted_study_worker::ACCEPTED_LIVE_OBSERVATION_FILE),
+            serde_json::to_vec(&scalar_only_header).unwrap(),
+        ).unwrap();
+        let mut future_after_scalar_only = retained.clone();
+        future_after_scalar_only.sequence = scalar_only_header.sequence + 1;
+        future_after_scalar_only.magnetization.as_mut().unwrap().sequence += 1;
+        std::fs::write(
+            &retained_header_path,
+            serde_json::to_vec(&future_after_scalar_only).unwrap(),
+        ).unwrap();
+        let future_after_scalar_only_projection = load_durable_projection(
+            store.root(), &context, None, &mut None,
+        ).unwrap().unwrap();
+        assert!(future_after_scalar_only_projection.retained_live_fields.is_none());
+        assert!(future_after_scalar_only_projection.live_field_sequence.is_none());
+
+        std::fs::write(&retained_header_path, serde_json::to_vec(&retained).unwrap()).unwrap();
+        let scalar_only_projection = load_durable_projection(
+            store.root(), &context, None, &mut None,
+        ).unwrap().unwrap();
+        assert_eq!(scalar_only_projection.live_observation_sequence, Some(scalar_only_header.sequence));
+        assert!(scalar_only_projection.live_magnetization_sequence.is_none());
+        let retained = scalar_only_projection.retained_live_fields.as_ref()
+            .expect("the first scalar-only projection keeps the latest retained fields");
+        assert_eq!(retained.header.magnetization.as_ref().unwrap().sequence, 1);
+        assert_eq!(scalar_only_projection.live_field_sequence, Some(1));
+
+        let mut scalar_only_state = projection_workspace(&context).await;
+        Arc::get_mut(&mut scalar_only_state).unwrap().submit_store_root = Some(store.root().to_owned());
+        apply_projection(&scalar_only_state, &context, scalar_only_projection).await.unwrap();
+        {
+            let current = scalar_only_state.current_live_state.read().await;
+            let snapshot = current.as_ref().unwrap();
+            for quantity_id in ["H_demag", "H_ex"] {
+                let field = snapshot.latest_fields.get(quantity_id)
+                    .expect("retained field is published on the first scalar-only projection");
+                assert_eq!(field["source_step"], 0);
+                assert_eq!(field["provenance"]["sequence"], 1);
+            }
+        }
+
         let writer_store = SessionStore::open_existing(store.root()).unwrap();
         let writer = writer_store.write_transaction().unwrap();
         assert!(store.read_transaction().is_err());
@@ -6114,6 +6213,15 @@ mod tests {
         assert_eq!(projected.stages[0].status, crate::types::StageLifecycleState::Completed);
         assert!(projected.stages[0].artifact_refs.is_empty());
         assert!(projected.stages[1].antenna_solve_stage_id.is_none());
+        accepted.lowered.steps[0].kind = fullmag_authoring::StudyStepKind::RetainedCurrentFieldInspection {
+            stage_id: "retained_h".into(), port_mode_id: "retained_port".into(), output_id: "retained_output".into(),
+        };
+        let retained = build_stage_execution(&accepted, &catalog.tasks, None, &[],
+            &std::collections::BTreeMap::new(), "completed").unwrap();
+        assert_eq!(retained.stages[0].stage_id.as_deref(), Some(runtime_id.as_str()));
+        assert_eq!(retained.stages[0].antenna_solve_stage_id.as_deref(), Some("retained_h"));
+        assert!(retained.stages[0].artifact_refs.is_empty());
+        assert!(retained.stages[0].antenna_progress.is_none());
     }
 
     #[test]

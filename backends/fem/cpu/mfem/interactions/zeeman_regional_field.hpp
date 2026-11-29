@@ -43,6 +43,8 @@ struct RegionalFieldDriveRuntime {
     std::array<double, 3> direction{0.0, 0.0, 0.0};
     double amplitude_b_t = 0.0;
     std::vector<double> basis_h_xyz;
+    std::vector<uint32_t> active_nodes;
+    bool active_nodes_built = false;
 };
 
 bool copy_regional_field_drive_plan(

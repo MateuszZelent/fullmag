@@ -230,6 +230,10 @@ void compare_oracle(const Fixture &fixture, const OracleOutput &oracle) {
     const auto spin_result = spin::solve(make_spin_problem(fixture, charge_result.solution));
     require(spin_result.ok(), "native spin fixture solve failed: " + spin_result.message);
     const auto &solution = spin_result.solution;
+    require(solution.diagnostics.relative_global_balance <= 1.0e-8,
+            "native spin preconditioned solve exceeded global balance gate");
+    require(solution.diagnostics.max_relative_local_residual <= 1.0,
+            "native spin preconditioned solve exceeded local FV residual gate");
     const auto vectors = [](const auto &value) { return value; };
     compare(flatten(solution.spin_potential_v, vectors), oracle.mu, 2.0e-8, 2.0e-11, "mu");
     compare(flatten(solution.face_spin_current_density_a_per_m2.x, vectors),

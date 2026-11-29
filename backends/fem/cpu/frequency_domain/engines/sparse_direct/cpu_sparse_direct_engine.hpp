@@ -32,8 +32,18 @@ struct CpuSparseDirectSolveResult {
     char error_message[128] = "";
 };
 
+struct CpuSparseDirectSymbolicCacheStats {
+    std::uint64_t symbolic_factorizations = 0;
+    std::uint64_t symbolic_reuses = 0;
+    std::uint64_t numeric_factorizations = 0;
+};
+
 FrequencyDomainStatus solve_cpu_sparse_direct_real_split(
     const CpuSparseDirectRealSplitProblem &problem,
     CpuSparseDirectSolveResult *out_result) noexcept;
+
+CpuSparseDirectSymbolicCacheStats cpu_sparse_direct_symbolic_cache_stats() noexcept;
+
+void clear_cpu_sparse_direct_symbolic_cache() noexcept;
 
 } // namespace fullmag::fem::frequency_domain

@@ -20,17 +20,8 @@ extern void launch_effective_field_fp32(Context &ctx, double evaluation_time);
 extern bool launch_effective_field_and_base_llg_rhs_fp32(
     Context &ctx, double evaluation_time, DeviceVectorField &rhs_out,
     cudaStream_t stream);
-extern double launch_exchange_energy_fp32(Context &ctx);
-extern double launch_demag_energy_fp32(Context &ctx);
-extern double launch_external_energy_fp32(Context &ctx);
-extern double reduce_uniaxial_anisotropy_energy_fp32(Context &ctx);
-extern double reduce_cubic_anisotropy_energy_fp32(Context &ctx);
-extern double reduce_dmi_energy_fp32(Context &ctx);
-extern double reduce_magnetoelastic_energy_fp32(Context &ctx);
-extern double reduce_max_norm_fp32(Context &ctx, const void *vx, const void *vy, const void *vz, uint64_t n);
-extern double reduce_max_cross_norm_fp32(Context &ctx,
-    const void *ax, const void *ay, const void *az,
-    const void *bx, const void *by, const void *bz, uint64_t n);
+extern void reduce_step_stats_fp32(
+    Context &ctx, double dt, const DeviceVectorField &rhs_field, fullmag_fdm_step_stats *stats);
 extern void launch_project_frozen_fp32(Context &ctx, cudaStream_t stream);
 
 extern __global__ void llg_rhs_fp32_kernel(
@@ -91,14 +82,22 @@ __global__ void abm3_corrector_fp32_kernel(
     out_x[idx] = px * inv; out_y[idx] = py * inv; out_z[idx] = pz * inv;
 }
 
-static void abm3_rotate_history_fp32(Context &ctx, uint64_t n) {
-    size_t bytes = n * sizeof(float);
-    cudaMemcpy(ctx.abm_f_n2.x, ctx.abm_f_n1.x, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.abm_f_n2.y, ctx.abm_f_n1.y, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.abm_f_n2.z, ctx.abm_f_n1.z, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.abm_f_n1.x, ctx.abm_f_n.x,  bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.abm_f_n1.y, ctx.abm_f_n.y,  bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.abm_f_n1.z, ctx.abm_f_n.z,  bytes, cudaMemcpyDeviceToDevice);
+static void abm3_copy_m_to_tmp_async_fp32(Context &ctx, size_t bytes) {
+    const cudaStream_t stream = context_orchestration_stream(ctx);
+    cudaMemcpyAsync(ctx.tmp.x, ctx.m.x, bytes, cudaMemcpyDeviceToDevice, stream);
+    cudaMemcpyAsync(ctx.tmp.y, ctx.m.y, bytes, cudaMemcpyDeviceToDevice, stream);
+    cudaMemcpyAsync(ctx.tmp.z, ctx.m.z, bytes, cudaMemcpyDeviceToDevice, stream);
+}
+
+static void abm3_rotate_history_swap_fp32(Context &ctx) {
+    // Zero-copy pointer rotation across identically allocated device fields:
+    //   abm_f_n2 <- abm_f_n1 <- abm_f_n <- k1 (accepted endpoint RHS)
+    //   k1       <- recycled old abm_f_n2
+    const DeviceVectorField recycled = ctx.abm_f_n2;
+    ctx.abm_f_n2 = ctx.abm_f_n1;
+    ctx.abm_f_n1 = ctx.abm_f_n;
+    ctx.abm_f_n  = ctx.k1;
+    ctx.k1       = recycled;
 }
 
 static bool compute_abm3_rhs_fp32(
@@ -154,43 +153,10 @@ static void abm3_fill_diagnostics_fp32(Context &ctx, double dt, fullmag_fdm_step
         return;
     }
 
-    if (ctx.enable_exchange) launch_exchange_field_fp32(ctx);
-    if (ctx.enable_demag)    launch_demag_field_fp32(ctx);
-    launch_effective_field_fp32(ctx, ctx.pending_time);
-
-    double e_ex = ctx.enable_exchange ? launch_exchange_energy_fp32(ctx) : 0.0;
-    double e_demag = launch_demag_energy_fp32(ctx);
-    double e_ext = launch_external_energy_fp32(ctx);
-    double e_aniso = reduce_uniaxial_anisotropy_energy_fp32(ctx);
-    double e_cubic = reduce_cubic_anisotropy_energy_fp32(ctx);
-    double e_dmi = reduce_dmi_energy_fp32(ctx);
-    double e_mel = reduce_magnetoelastic_energy_fp32(ctx);
-    double max_h_eff = reduce_max_norm_fp32(ctx, ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count);
-    double max_h_demag = ctx.enable_demag
-        ? reduce_max_norm_fp32(ctx, ctx.h_demag.x, ctx.h_demag.y, ctx.h_demag.z, ctx.cell_count)
-        : 0.0;
-
-    // Max |m × H_eff| — native torque metric (A/m)
-    double max_torque = reduce_max_cross_norm_fp32(ctx,
-        ctx.m.x, ctx.m.y, ctx.m.z,
-        ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count);
-
-    double max_dm_dt = reduce_max_norm_fp32(
-        ctx, ctx.abm_f_n.x, ctx.abm_f_n.y, ctx.abm_f_n.z, ctx.cell_count);
-    stats->step = ctx.pending_step_count;
-    stats->time_seconds = ctx.pending_time;
-    stats->dt_seconds = dt;
-    stats->exchange_energy_joules = e_ex;
-    stats->demag_energy_joules = e_demag;
-    stats->external_energy_joules = e_ext;
-    stats->anisotropy_energy_joules = e_aniso;
-    stats->cubic_energy_joules = e_cubic;
-    stats->dmi_energy_joules = e_dmi;
-    stats->total_energy_joules = e_ex + e_demag + e_ext + e_aniso + e_cubic + e_dmi + e_mel;
-    stats->max_effective_field_amplitude = max_h_eff;
-    stats->max_demag_field_amplitude = max_h_demag;
-    stats->max_rhs_amplitude = max_dm_dt;
-    stats->max_torque_Apm = max_torque;
+    // Endpoint fields (h_ex, h_demag, work/H_eff) were computed on the exact
+    // accepted state during the final endpoint RHS evaluation into ctx.k1 and
+    // published into endpoint_field_cache; reduce all stats in one batched D2H.
+    reduce_step_stats_fp32(ctx, dt, ctx.abm_f_n, stats);
 }
 
 void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stats) {
@@ -208,9 +174,7 @@ void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
 
     if (ctx.abm_startup < 3) {
         size_t bytes = ctx.cell_count * sizeof(float);
-        cudaMemcpy(ctx.tmp.x, ctx.m.x, bytes, cudaMemcpyDeviceToDevice);
-        cudaMemcpy(ctx.tmp.y, ctx.m.y, bytes, cudaMemcpyDeviceToDevice);
-        cudaMemcpy(ctx.tmp.z, ctx.m.z, bytes, cudaMemcpyDeviceToDevice);
+        abm3_copy_m_to_tmp_async_fp32(ctx, bytes);
 
         if (!compute_abm3_rhs_fp32(
                 ctx, ctx.k1, n, grid, gamma_bar_f, alpha_f,
@@ -238,14 +202,12 @@ void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         if (abort_step_from_tmp(ctx, false)) return;
 
         if (!compute_abm3_rhs_fp32(
-                ctx, ctx.h_ex, n, grid, gamma_bar_f, alpha_f,
+                ctx, ctx.k1, n, grid, gamma_bar_f, alpha_f,
                 step_start_time + dt)) return;
 
         context_stage_accepted_step(ctx, dt);
-        abm3_rotate_history_fp32(ctx, ctx.cell_count);
-        cudaMemcpy(ctx.abm_f_n.x, ctx.h_ex.x, bytes, cudaMemcpyDeviceToDevice);
-        cudaMemcpy(ctx.abm_f_n.y, ctx.h_ex.y, bytes, cudaMemcpyDeviceToDevice);
-        cudaMemcpy(ctx.abm_f_n.z, ctx.h_ex.z, bytes, cudaMemcpyDeviceToDevice);
+        context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);
+        abm3_rotate_history_swap_fp32(ctx);
 
         ctx.abm_startup++;
         ctx.abm_last_dt = dt;
@@ -254,9 +216,7 @@ void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     }
 
     size_t bytes = ctx.cell_count * sizeof(float);
-    cudaMemcpy(ctx.tmp.x, ctx.m.x, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.tmp.y, ctx.m.y, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.tmp.z, ctx.m.z, bytes, cudaMemcpyDeviceToDevice);
+    abm3_copy_m_to_tmp_async_fp32(ctx, bytes);
 
     abm3_predictor_fp32_kernel<<<grid, 256>>>(
         static_cast<const float*>(ctx.m.x), static_cast<const float*>(ctx.m.y), static_cast<const float*>(ctx.m.z),
@@ -283,13 +243,11 @@ void launch_abm3_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
     if (abort_step_from_tmp(ctx, false)) return;
 
     if (!compute_abm3_rhs_fp32(
-            ctx, ctx.h_ex, n, grid, gamma_bar_f, alpha_f,
+            ctx, ctx.k1, n, grid, gamma_bar_f, alpha_f,
             step_start_time + dt)) return;
     context_stage_accepted_step(ctx, dt);
-    abm3_rotate_history_fp32(ctx, ctx.cell_count);
-    cudaMemcpy(ctx.abm_f_n.x, ctx.h_ex.x, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.abm_f_n.y, ctx.h_ex.y, bytes, cudaMemcpyDeviceToDevice);
-    cudaMemcpy(ctx.abm_f_n.z, ctx.h_ex.z, bytes, cudaMemcpyDeviceToDevice);
+    context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);
+    abm3_rotate_history_swap_fp32(ctx);
     ctx.abm_last_dt = dt;
 
     abm3_fill_diagnostics_fp32(ctx, dt, stats);

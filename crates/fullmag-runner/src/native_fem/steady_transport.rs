@@ -100,6 +100,14 @@ mod direct_oersted_snapshot;
 #[path = "surface_rt0.rs"]
 mod surface_rt0;
 use surface_rt0::SurfaceSnapshotBuffer;
+#[path = "retained_surface_rt0.rs"]
+mod retained_surface_rt0;
+#[path = "retained_rt0_source.rs"]
+mod retained_rt0_source;
+#[path = "retained_direct_rt0.rs"]
+mod retained_direct_rt0;
+pub(crate) use retained_direct_rt0::{evaluate_retained_rt0_direct, verify_retained_dtq_binding};
+pub(crate) use retained_surface_rt0::evaluate_retained_rt0_surface;
 use crate::antenna_field_solution::surface_rt0_evidence_v1::SurfaceRt0Snapshot;
 mod closed_loop_source_snapshot;
 mod prepared_closed_loop;
@@ -705,15 +713,43 @@ fn add_flat_field(target: &mut [f64], source: &[f64]) -> Result<(), RunError> {
 /// averages that field over each active tet4 and evaluates a regularized
 /// midpoint Biot--Savart quadrature at every mesh node.  It is intentionally
 /// separate from the future conservative RT0/H(curl) OE-F1/OE-F2 lanes.
+///
+/// The inner target loop is parallelized with rayon when the problem is large
+/// enough to amortize thread-pool overhead.
 pub(crate) fn solved_current_midpoint_biot_savart_field(
     mesh: &MeshIR,
     source_element_mask: &[bool],
     nodal_current_density: &[[f64; 3]],
 ) -> Result<Vec<f64>, RunError> {
+    solved_current_midpoint_biot_savart_field_masked(
+        mesh,
+        source_element_mask,
+        nodal_current_density,
+        None,
+    )
+}
+
+/// Variant of `solved_current_midpoint_biot_savart_field` that skips
+/// non-magnetic (airbox) nodes when `target_node_mask` is `Some(mask)`,
+/// leaving unrequested nodes at `[0.0, 0.0, 0.0]`.
+pub(crate) fn solved_current_midpoint_biot_savart_field_masked(
+    mesh: &MeshIR,
+    source_element_mask: &[bool],
+    nodal_current_density: &[[f64; 3]],
+    target_node_mask: Option<&[bool]>,
+) -> Result<Vec<f64>, RunError> {
     if source_element_mask.len() != mesh.cell_count() {
         return Err(RunError {
             message: "FEM solved-current Oersted source mask does not match mesh elements".into(),
         });
+    }
+    if let Some(mask) = target_node_mask {
+        if mask.len() != mesh.nodes.len() {
+            return Err(RunError {
+                message: "FEM solved-current Oersted target node mask does not match mesh nodes"
+                    .into(),
+            });
+        }
     }
     if nodal_current_density.len() != mesh.nodes.len()
         || nodal_current_density
@@ -726,8 +762,17 @@ pub(crate) fn solved_current_midpoint_biot_savart_field(
         });
     }
 
-    let mut field = vec![0.0; mesh.nodes.len() * 3];
+    // Pre-compute per-element source data: centroid, average current, volume,
+    // and regularization radius. This avoids recomputing element geometry in
+    // the inner target loop and enables rayon parallelization of the target loop.
+    struct SourceElement {
+        centroid: [f64; 3],
+        current: [f64; 3],
+        volume: f64,
+        regularization_sq: f64,
+    }
     let prefactor = 1.0 / (4.0 * PI);
+    let mut sources = Vec::new();
     for (element_index, active) in source_element_mask.iter().copied().enumerate() {
         if !active {
             continue;
@@ -787,28 +832,60 @@ pub(crate) fn solved_current_midpoint_biot_savart_field(
             continue;
         }
         let regularization_radius = ((3.0 * volume) / (4.0 * PI)).cbrt();
-        let regularization_sq = regularization_radius * regularization_radius;
-        for (node_index, point) in mesh.nodes.iter().enumerate() {
-            let displacement = [
-                point[0] - centroid[0],
-                point[1] - centroid[1],
-                point[2] - centroid[2],
-            ];
-            let radius_sq = displacement.iter().map(|value| value * value).sum::<f64>();
-            let denominator = (radius_sq + regularization_sq).powf(1.5).max(1.0e-30);
-            let coefficient = prefactor * volume / denominator;
-            let contribution = [
-                coefficient * (current[1] * displacement[2] - current[2] * displacement[1]),
-                coefficient * (current[2] * displacement[0] - current[0] * displacement[2]),
-                coefficient * (current[0] * displacement[1] - current[1] * displacement[0]),
-            ];
-            let base = node_index * 3;
-            for axis in 0..3 {
-                field[base + axis] += contribution[axis];
+        sources.push(SourceElement {
+            centroid,
+            current,
+            volume,
+            regularization_sq: regularization_radius * regularization_radius,
+        });
+    }
+
+    // Parallel target evaluation: each target node accumulates contributions
+    // from all active source elements. When `target_node_mask` is provided,
+    // non-magnetic airbox nodes are skipped in O(1) and written as [0.0; 3].
+    use rayon::prelude::*;
+    let nodes = &mesh.nodes;
+    let eval_node = |node_index: usize, point: &[f64; 3]| -> [f64; 3] {
+        if let Some(mask) = target_node_mask {
+            if !mask[node_index] {
+                return [0.0_f64; 3];
             }
         }
-    }
-    Ok(field)
+        let mut h = [0.0_f64; 3];
+        for src in &sources {
+            let displacement = [
+                point[0] - src.centroid[0],
+                point[1] - src.centroid[1],
+                point[2] - src.centroid[2],
+            ];
+            let radius_sq: f64 = displacement.iter().map(|v| v * v).sum();
+            let denominator = (radius_sq + src.regularization_sq).powf(1.5).max(1.0e-30);
+            let coefficient = prefactor * src.volume / denominator;
+            h[0] += coefficient
+                * (src.current[1] * displacement[2] - src.current[2] * displacement[1]);
+            h[1] += coefficient
+                * (src.current[2] * displacement[0] - src.current[0] * displacement[2]);
+            h[2] += coefficient
+                * (src.current[0] * displacement[1] - src.current[1] * displacement[0]);
+        }
+        h
+    };
+    let field: Vec<[f64; 3]> = if nodes.len() > 64 && sources.len() > 4 {
+        nodes
+            .par_iter()
+            .enumerate()
+            .map(|(idx, point)| eval_node(idx, point))
+            .collect()
+    } else {
+        nodes
+            .iter()
+            .enumerate()
+            .map(|(idx, point)| eval_node(idx, point))
+            .collect()
+    };
+    // Flatten [f64; 3] per node into interleaved xyz.
+    let flat: Vec<f64> = field.into_iter().flat_map(|h| h).collect();
+    Ok(flat)
 }
 
 struct FlatBuffers {
@@ -1190,12 +1267,104 @@ pub(crate) fn solve_native_fem_steady_transport_rt0(
     if oersted_method == NativeFemSteadyTransportOerstedMethod::AnalyticRt0Surface {
         return Err(RunError { message: "RT0 surface is unavailable outside prepared closed-loop inspection".into() });
     }
-    solve_rt0_common(Rt0NumericInput::legacy(request), Rt0InputView {
+    // Single-entry cache keyed by the complete canonical solve inputs so that
+    // setup (`execute_native_fem_steady_transport_plans`) followed immediately
+    // by `StageOerstedProvider`'s initial unit-envelope solve avoids duplicating
+    // the exact same RT0 charge + Oersted evaluation.
+    let cache_key = rt0_solve_cache_key(request, view, oersted_method, target_points);
+    if let Some(cache_key) = cache_key {
+        if let Some(cached) = rt0_setup_cache().lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(key, _)| *key == cache_key)
+                .map(|(_, result)| result.clone())
+        }) {
+            return Ok(cached);
+        }
+    }
+    let result = solve_rt0_common(Rt0NumericInput::legacy(request), Rt0InputView {
         stable_vertex_ids: &view.stable_vertex_ids, boundary_faces: &view.boundary_faces,
         identity: Some(&view.identity), pins: Some(&view.pins), closure: &view.closure,
         algebraic_relative_tolerance:view.algebraic_relative_tolerance,physical_relative_gate:view.physical_relative_gate,
         physical_absolute_gate_a:view.physical_absolute_gate_a,reference_mpi_gather_broadcast:view.reference_mpi_gather_broadcast,
-    }, oersted_method,target_points,None,None,None,None,None,None)
+    }, oersted_method,target_points,None,None,None,None,None,None)?;
+    if let Some(cache_key) = cache_key {
+        if let Ok(mut guard) = rt0_setup_cache().lock() {
+            *guard = Some((cache_key, result.clone()));
+        }
+    }
+    Ok(result)
+}
+
+fn rt0_setup_cache(
+) -> &'static std::sync::Mutex<Option<([u8; 32], NativeFemSteadyTransportRt0Result)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<([u8; 32], NativeFemSteadyTransportRt0Result)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn rt0_solve_cache_key(
+    request: &NativeFemSteadyTransportRequest,
+    view: &ResolvedFemConservativeCurrentViewIR,
+    oersted_method: NativeFemSteadyTransportOerstedMethod,
+    target_points: Option<&[[f64; 3]]>,
+) -> Option<[u8; 32]> {
+    let view_bytes = serde_json::to_vec(view).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"fem_rt0_setup_cache.v2");
+    hasher.update(match oersted_method {
+        NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature => &[1u8][..],
+        NativeFemSteadyTransportOerstedMethod::FemVectorPotential => &[2u8][..],
+        NativeFemSteadyTransportOerstedMethod::AnalyticRt0Surface => &[3u8][..],
+    });
+    hasher.update(match request.gauge {
+        NativeFemSteadyTransportGauge::BoundaryReference => &[1u8][..],
+        NativeFemSteadyTransportGauge::ZeroMeanPotential => &[2u8][..],
+    });
+    hasher.update(request.relative_tolerance.to_le_bytes());
+    hasher.update(request.absolute_tolerance.to_le_bytes());
+    hasher.update(request.maximum_iterations.to_le_bytes());
+    hasher.update((request.mesh.nodes.len() as u64).to_le_bytes());
+    for node in &request.mesh.nodes {
+        for c in node {
+            hasher.update(c.to_le_bytes());
+        }
+    }
+    hasher.update((request.mesh.cells.nodes.len() as u64).to_le_bytes());
+    for &idx in &request.mesh.cells.nodes {
+        hasher.update(idx.to_le_bytes());
+    }
+    hasher.update((request.mesh.element_markers.len() as u64).to_le_bytes());
+    for &marker in &request.mesh.element_markers {
+        hasher.update(marker.to_le_bytes());
+    }
+    hasher.update((request.mesh.boundary_markers.len() as u64).to_le_bytes());
+    for &marker in &request.mesh.boundary_markers {
+        hasher.update(marker.to_le_bytes());
+    }
+    for &sigma in &request.charge_conductivity_spm_per_element {
+        hasher.update(sigma.to_le_bytes());
+    }
+    for &(attr, val) in &request.charge_dirichlet {
+        hasher.update(attr.to_le_bytes());
+        hasher.update(val.to_le_bytes());
+    }
+    hasher.update((view_bytes.len() as u64).to_le_bytes());
+    hasher.update(&view_bytes);
+    match target_points {
+        None => hasher.update([0u8]),
+        Some(points) => {
+            hasher.update([1u8]);
+            hasher.update((points.len() as u64).to_le_bytes());
+            for pt in points {
+                for c in pt {
+                    hasher.update(c.to_le_bytes());
+                }
+            }
+        }
+    }
+    Some(hasher.finalize().into())
 }
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NativeFemSurfaceRt0Profile {
@@ -1708,6 +1877,12 @@ fn solve_rt0_common(request:Rt0NumericInput<'_>,view:Rt0InputView<'_>,oersted_me
     let mut direct_oersted_result_ffi = None;
     let mut vector_potential_result_ffi = None;
     let mut surface_result_ffi = None;
+    let native_observer = observer.map(|_| ffi::fullmag_fem_antenna_operation_observer_v1 {
+        abi_version: 1, reserved_flags: 0,
+        struct_size: std::mem::size_of::<ffi::fullmag_fem_antenna_operation_observer_v1>() as u64,
+        callback: Some(antenna_operation_progress_callback),
+        user_data: (&observer as *const Option<&crate::AntennaOperationProgressObserver<'_>>).cast_mut().cast(),
+    });
     let status = match oersted_method {
         NativeFemSteadyTransportOerstedMethod::DirectTetraQuadrature => {
             if let Some(target_points) = target_points {
@@ -1762,7 +1937,7 @@ fn solve_rt0_common(request:Rt0NumericInput<'_>,view:Rt0InputView<'_>,oersted_me
                             target_points_xyz:oersted_request.target_points_xyz,target_points_xyz_len:oersted_request.target_points_xyz_len,
                             base_quadrature_order:oersted_request.base_quadrature_order,maximum_subdivision_depth:oersted_request.maximum_subdivision_depth,
                             absolute_tolerance_apm:oersted_request.absolute_tolerance_apm,relative_tolerance:oersted_request.relative_tolerance,maximum_source_target_pairs:oersted_request.maximum_source_target_pairs};
-                        ffi::fullmag_fem_solve_prepared_closed_loop_rt0_oersted_v2(&request,&mut outer_result,&mut charge_snapshot_ffi,&mut snapshot_buffer.header,&mut prepared.outer)
+                        ffi::fullmag_fem_solve_prepared_closed_loop_rt0_oersted_observed_v1(&request,&mut outer_result,&mut charge_snapshot_ffi,&mut snapshot_buffer.header,&mut prepared.outer, native_observer.as_ref().map_or(std::ptr::null(), |value| value))
                     } else if let Some(source) = source_snapshot_buffer.as_mut() {
                         ffi::fullmag_fem_solve_steady_transport_rt0_oersted_with_source_snapshot_v2(
                             &oersted_request, &mut outer_result, &mut charge_snapshot_ffi,
@@ -1812,12 +1987,6 @@ fn solve_rt0_common(request:Rt0NumericInput<'_>,view:Rt0InputView<'_>,oersted_me
                 rt0:prepared.descriptor(&request_ffi), target_points_xyz:flat_points.as_ptr(),
                 target_points_xyz_len:flat_points.len() as u64, options:buffer.options(),
             };
-            let native_observer = observer.map(|_| ffi::fullmag_fem_antenna_operation_observer_v1 {
-                abi_version: 1, reserved_flags: 0,
-                struct_size: std::mem::size_of::<ffi::fullmag_fem_antenna_operation_observer_v1>() as u64,
-                callback: Some(antenna_operation_progress_callback),
-                user_data: (&observer as *const Option<&crate::AntennaOperationProgressObserver<'_>>).cast_mut().cast(),
-            });
             let status = if let Some(profile) = surface_profile.as_deref_mut() {
                 let mut native_profile = ffi::fullmag_fem_surface_rt0_profile_result_v1 {
                     abi_version: ffi::FULLMAG_FEM_SURFACE_RT0_PROFILE_ABI_VERSION,
@@ -3882,6 +4051,65 @@ mod tests {
         .expect("reversed tet4 midpoint field");
         for (left, right) in field.iter().zip(reversed) {
             assert!((left + right).abs() < 1.0e-14);
+        }
+    }
+
+    #[test]
+    fn solved_current_midpoint_biot_savart_parallel_and_magnetic_mask_match_unmasked() {
+        // Construct > 64 nodes and > 4 tet4 elements so the rayon parallel branch executes.
+        let mut nodes = Vec::new();
+        let mut cells = Vec::new();
+        let mut markers = Vec::new();
+        let mut current = Vec::new();
+        for k in 0..20 {
+            let base = (k * 4) as u32;
+            let x0 = k as f64 * 0.25;
+            nodes.push([x0, 0.0, 0.0]);
+            nodes.push([x0 + 0.2, 0.0, 0.0]);
+            nodes.push([x0, 0.2, 0.0]);
+            nodes.push([x0, 0.0, 0.2]);
+            cells.push([base, base + 1, base + 2, base + 3]);
+            markers.push(if k < 10 { 1 } else { 0 });
+            for _ in 0..4 {
+                current.push([1.0 + 0.1 * k as f64, -0.5, 0.25]);
+            }
+        }
+        let mesh = MeshIR::from_legacy_tet4(
+            "parallel_mask_tets".into(),
+            nodes,
+            cells,
+            markers,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            HashMap::new(),
+        );
+        let source_mask = vec![true; 20];
+        let full = solved_current_midpoint_biot_savart_field(&mesh, &source_mask, &current)
+            .expect("parallel unmasked midpoint Biot-Savart");
+        assert_eq!(full.len(), 80 * 3);
+        assert!(full.iter().all(|v| v.is_finite()));
+        assert!(full.iter().any(|v| v.abs() > 0.0));
+
+        let node_mask: Vec<bool> = (0..80).map(|i| i < 40).collect();
+        let masked = solved_current_midpoint_biot_savart_field_masked(
+            &mesh,
+            &source_mask,
+            &current,
+            Some(&node_mask),
+        )
+        .expect("parallel masked midpoint Biot-Savart");
+        assert_eq!(masked.len(), full.len());
+        for node_idx in 0..80 {
+            for axis in 0..3 {
+                let idx = node_idx * 3 + axis;
+                if node_mask[node_idx] {
+                    assert_eq!(masked[idx].to_bits(), full[idx].to_bits());
+                } else {
+                    assert_eq!(masked[idx], 0.0);
+                }
+            }
         }
     }
 

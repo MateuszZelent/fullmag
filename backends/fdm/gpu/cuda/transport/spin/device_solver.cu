@@ -1,11 +1,13 @@
 #include "device_solver.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <cub/block/block_reduce.cuh>
 #include <thrust/execution_policy.h>
 #include <thrust/sort.h>
 #include <vector>
@@ -32,8 +34,10 @@ struct DeviceDiagnostics {
 };
 
 struct MaterializationDiagnostics {
-    double interface_balance;
-    double torque_balance;
+    unsigned long long interface_error_bits;
+    unsigned long long interface_scale_bits;
+    unsigned long long torque_error_bits;
+    unsigned long long torque_scale_bits;
 };
 
 struct Workspace {
@@ -144,6 +148,23 @@ bool checked_add(uint64_t left, uint64_t right, uint64_t *value) {
     return true;
 }
 
+bool set_candidate_upper_bound(memory::UpperBound *bound,
+                               uint64_t candidate_bytes) {
+    if (bound == nullptr || !bound->valid) return false;
+    uint64_t persistent_and_hierarchy = 0;
+    if (!checked_add(bound->persistent_storage_bytes, bound->hierarchy_bytes,
+                     &persistent_and_hierarchy) ||
+        !checked_add(persistent_and_hierarchy, candidate_bytes,
+                     &bound->materialization_phase_peak_bytes))
+        return false;
+    bound->candidate_bytes = candidate_bytes;
+    bound->phase_peak_bytes = std::max(
+        bound->hierarchy_build_phase_peak_bytes,
+        std::max(bound->solve_phase_peak_bytes,
+                 bound->materialization_phase_peak_bytes));
+    return true;
+}
+
 bool allocate_bytes(void **pointer, uint64_t bytes) {
     if (bytes == 0) return true;
     return cudaMalloc(pointer, bytes) == cudaSuccess;
@@ -242,27 +263,48 @@ __device__ const fullmag_fdm_gpu_transport_formula_ids_v1 *formula_ids(
 
 __device__ const fullmag_fdm_gpu_transport_spin_boundary_face_v1 *boundary(
     const SolveInput &in, uint32_t axis, int32_t side, uint64_t cell) {
-    for (uint64_t i = 0; i < in.views[4].element_count; ++i) {
-        const auto *face =
-            record_at<fullmag_fdm_gpu_transport_spin_boundary_face_v1>(in, 4, i);
-        if (face->axis == axis && face->side == side &&
-            face->adjacent_cell == cell)
-            return face;
+    using BoundaryFace = fullmag_fdm_gpu_transport_spin_boundary_face_v1;
+    uint64_t begin = 0;
+    uint64_t end = in.views[4].element_count;
+    while (begin < end) {
+        const uint64_t middle = begin + (end - begin) / 2;
+        const auto *face = record_at<BoundaryFace>(in, 4, middle);
+        const bool precedes = face->axis < axis ||
+            (face->axis == axis && (face->side < side ||
+                (face->side == side && face->adjacent_cell < cell)));
+        if (precedes) {
+            begin = middle + 1;
+        } else {
+            end = middle;
+        }
     }
-    return nullptr;
+    if (begin == in.views[4].element_count) return nullptr;
+    const auto *face = record_at<BoundaryFace>(in, 4, begin);
+    return face->axis == axis && face->side == side && face->adjacent_cell == cell
+        ? face : nullptr;
 }
 
 __device__ const fullmag_fdm_gpu_transport_spin_interface_v1 *interface_at(
-    const SolveInput &in, uint32_t axis, uint64_t negative, uint64_t positive) {
-    for (uint64_t i = 0; i < in.views[2].element_count; ++i) {
-        const auto *interface_record =
-            record_at<fullmag_fdm_gpu_transport_spin_interface_v1>(in, 2, i);
-        if (interface_record->axis == axis &&
-            interface_record->negative_cell == negative &&
-            interface_record->positive_cell == positive)
-            return interface_record;
+    const SolveInput &in, uint32_t axis, uint64_t face_index,
+    uint64_t *record_index = nullptr) {
+    using Interface = fullmag_fdm_gpu_transport_spin_interface_v1;
+    uint64_t begin = 0;
+    uint64_t end = in.views[2].element_count;
+    while (begin < end) {
+        const uint64_t middle = begin + (end - begin) / 2;
+        const auto *face = record_at<Interface>(in, 2, middle);
+        if (face->axis < axis ||
+            (face->axis == axis && face->canonical_face_index < face_index)) {
+            begin = middle + 1;
+        } else {
+            end = middle;
+        }
     }
-    return nullptr;
+    if (begin == in.views[2].element_count) return nullptr;
+    const auto *face = record_at<Interface>(in, 2, begin);
+    if (face->axis != axis || face->canonical_face_index != face_index) return nullptr;
+    if (record_index != nullptr) *record_index = begin;
+    return face;
 }
 
 __device__ double harmonic(double left, double right) {
@@ -450,6 +492,120 @@ __device__ void mixing_flux(
     }
 }
 
+__device__ double spin_torque_prefactor(
+    const SolveInput &in,
+    const fullmag_fdm_gpu_transport_spin_cell_v1 *cell_record) {
+    const auto *formula = formula_ids(in);
+    return formula != nullptr && cell_record != nullptr &&
+            cell_record->torque_target != 0 &&
+            cell_record->saturation_magnetization > 0.0
+        ? -(formula->gamma_e * kHbar /
+            (2.0 * kElementaryCharge * cell_record->saturation_magnetization))
+        : 0.0;
+}
+
+struct LocalSpinTerms {
+    double reaction_sf[3]{};
+    double reaction_j[3]{};
+    double reaction_phi[3]{};
+    double torque_volume[3]{};
+};
+
+__device__ LocalSpinTerms local_spin_terms(
+    const SolveInput &in, const double *solution, uint64_t cell) {
+    LocalSpinTerms terms{};
+    const auto *cell_record = spin_cell(in, cell);
+    const auto *material = cell_record != nullptr
+        ? spin_material(in, cell_record->material_index) : nullptr;
+    if (material == nullptr) return terms;
+
+    const uint64_t cells = in.grid[0] * in.grid[1] * in.grid[2];
+    const double mu[3] = {solution[cell], solution[cells + cell],
+                          solution[2 * cells + cell]};
+    const double m[3] = {in.m_stage[cell], in.m_stage[cells + cell],
+                         in.m_stage[2 * cells + cell]};
+    const double sf = material->spin_flip_length > 0.0
+        ? material->spin_conductivity /
+              (2.0 * material->spin_flip_length * material->spin_flip_length)
+        : 0.0;
+    const double exchange = material->exchange_length > 0.0
+        ? material->spin_conductivity /
+              (2.0 * material->exchange_length * material->exchange_length)
+        : 0.0;
+    const double dephasing = material->dephasing_length > 0.0
+        ? material->spin_conductivity /
+              (2.0 * material->dephasing_length * material->dephasing_length)
+        : 0.0;
+    const double cross[3] = {mu[1] * m[2] - mu[2] * m[1],
+                             mu[2] * m[0] - mu[0] * m[2],
+                             mu[0] * m[1] - mu[1] * m[0]};
+    const double projection = mu[0] * m[0] + mu[1] * m[1] + mu[2] * m[2];
+    const double prefactor = spin_torque_prefactor(in, cell_record);
+    for (uint32_t component = 0; component < 3; ++component) {
+        terms.reaction_sf[component] = sf * mu[component];
+        terms.reaction_j[component] = exchange * cross[component];
+        terms.reaction_phi[component] =
+            dephasing * (mu[component] - m[component] * projection);
+        terms.torque_volume[component] = prefactor *
+            (terms.reaction_j[component] + terms.reaction_phi[component]);
+    }
+    return terms;
+}
+
+__device__ double mixing_surface_torque(
+    const SolveInput &in,
+    const fullmag_fdm_gpu_transport_spin_interface_v1 &interface_record,
+    const double absorbed[3], uint32_t component) {
+    const auto *cell_record = spin_cell(in, interface_record.to_cell);
+    const double prefactor = spin_torque_prefactor(in, cell_record);
+    if (prefactor == 0.0) return 0.0;
+    const uint32_t axis = interface_record.axis;
+    const double face_area = in.cell_size[(axis + 1) % 3] *
+                             in.cell_size[(axis + 2) % 3];
+    const double volume = in.cell_size[0] * in.cell_size[1] * in.cell_size[2];
+    const double factor = prefactor * face_area / volume;
+    return factor * absorbed[component];
+}
+
+__global__ void materialize_torque_volume_kernel(
+    SolveInput in, const double *solution, double *torque_total) {
+    const uint64_t cells = in.grid[0] * in.grid[1] * in.grid[2];
+    for (uint64_t cell = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         cell < cells; cell += uint64_t(blockDim.x) * gridDim.x) {
+        const LocalSpinTerms terms = local_spin_terms(in, solution, cell);
+        for (uint32_t component = 0; component < 3; ++component)
+            torque_total[uint64_t(component) * cells + cell] =
+                terms.torque_volume[component];
+    }
+}
+
+__global__ void add_mixing_torque_axis_kernel(
+    SolveInput in, const double *solution, double *torque_total,
+    uint32_t axis) {
+    const uint64_t cells = in.grid[0] * in.grid[1] * in.grid[2];
+    const uint64_t interface_count = in.views[2].element_count;
+    for (uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < interface_count; index += uint64_t(blockDim.x) * gridDim.x) {
+        const auto *interface_record =
+            record_at<fullmag_fdm_gpu_transport_spin_interface_v1>(in, 2, index);
+        if (interface_record->axis != axis || interface_record->kind !=
+            FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2 ||
+            interface_at(in, axis, interface_record->canonical_face_index) !=
+                interface_record ||
+            spin_torque_prefactor(in, spin_cell(in, interface_record->to_cell)) == 0.0)
+            continue;
+        double negative_flux[3]{}, positive_flux[3]{}, incoming[3]{},
+            backflow[3]{}, absorbed[3]{};
+        mixing_flux(in, *interface_record, solution, true, negative_flux,
+                    positive_flux, incoming, backflow, absorbed, nullptr);
+        const uint64_t torque_cell = interface_record->to_cell;
+        for (uint32_t component = 0; component < 3; ++component)
+            atomicAdd(torque_total + uint64_t(component) * cells + torque_cell,
+                      mixing_surface_torque(in, *interface_record, absorbed,
+                                            component));
+    }
+}
+
 __device__ double dot(const double *left, const double *right, uint64_t n) {
     double value = 0.0;
     for (uint64_t i = 0; i < n; ++i) value += left[i] * right[i];
@@ -518,10 +674,10 @@ __device__ double apply_row(const SolveInput &in, const double *vector,
                 const auto *neighbor_material =
                     spin_material(in, neighbor_cell->material_index);
                 if (neighbor_material == nullptr) continue;
-                const uint64_t negative = side < 0 ? neighbor : cell;
-                const uint64_t positive = side < 0 ? cell : neighbor;
-                const auto *interface_record =
-                    interface_at(in, axis, negative, positive);
+                const uint64_t face = face_index(
+                    in, axis, x, y, z,
+                    side < 0 ? coordinate[axis] : coordinate[axis] + 1);
+                const auto *interface_record = interface_at(in, axis, face);
                 if (interface_record != nullptr && interface_record->kind ==
                     FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2) {
                     double negative_flux[3]{}, positive_flux[3]{}, incoming[3]{},
@@ -631,7 +787,7 @@ __device__ void build_rhs(const SolveInput &in, double *rhs, uint64_t unknowns) 
                         in, axis, x, y, z,
                         side < 0 ? coordinate[axis] : coordinate[axis] + 1);
                     const auto *interface_record =
-                        interface_at(in, axis, negative, positive);
+                        interface_at(in, axis, face);
                     if (interface_record != nullptr && interface_record->kind ==
                         FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2) {
                         double negative_flux[3]{}, positive_flux[3]{}, incoming[3]{},
@@ -655,12 +811,55 @@ __device__ void build_rhs(const SolveInput &in, double *rhs, uint64_t unknowns) 
     }
 }
 
+// Both digest kernels are launched with complete 32-thread warps.
+inline constexpr uint32_t kDigestThreads = 256;
+inline constexpr unsigned long long kDigestFlagNonFinite = 1ULL << 0;
+inline constexpr unsigned long long kDigestFlagRhsDependsOnM = 1ULL << 1;
+inline constexpr unsigned long long kDigestFlagHasDirichletBoundary = 1ULL << 2;
+
+__device__ void add_warp_digest_words(const unsigned long long (&sums)[4],
+                                      unsigned long long *digest) {
+    // The digest adds unsigned words modulo 2^64. Grouping the additions
+    // changes neither the digest bytes nor the independent nonfinite flag.
+    constexpr uint32_t full_warp = 0xffffffffu;
+    const bool leader = threadIdx.x % 32 == 0;
+    for (uint32_t lane = 0; lane < 4; ++lane) {
+        unsigned long long sum = sums[lane];
+        for (uint32_t offset = 16; offset != 0; offset >>= 1)
+            sum += __shfl_down_sync(full_warp, sum, offset);
+        if (leader) atomicAdd(digest + lane, sum);
+    }
+}
+
+__device__ void accumulate_cell_m_digest(uint64_t cell, const double m[3],
+                                         unsigned long long (&sums)[4]) {
+    for (uint32_t component = 0; component < 3; ++component) {
+        const double value = m[component];
+        unsigned long long mixed = __double_as_longlong(value) ^
+            (UINT64_C(0x9e3779b97f4a7c15) * (component + 1)) ^
+            (UINT64_C(0xd6e8feb86659fd93) * (cell + 1));
+        mixed ^= mixed >> 30;
+        mixed *= UINT64_C(0xbf58476d1ce4e5b9);
+        mixed ^= mixed >> 27;
+        mixed *= UINT64_C(0x94d049bb133111eb);
+        mixed ^= mixed >> 31;
+        for (uint32_t lane = 0; lane < 4; ++lane) {
+            unsigned long long lane_value = mixed ^
+                (UINT64_C(0x517cc1b727220a95) * (lane + 1));
+            lane_value ^= lane_value >> (13 + lane);
+            sums[lane] += lane_value;
+        }
+    }
+}
+
 __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
                                              double *conductivity,
                                              double *local, double *rhs,
                                              unsigned long long *digest) {
     const uint64_t cells = in.grid[0] * in.grid[1] * in.grid[2];
     const double volume = in.cell_size[0] * in.cell_size[1] * in.cell_size[2];
+    unsigned long long sums[4]{};
+    unsigned long long local_flags = 0ULL;
     for (uint64_t cell = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          cell < cells; cell += uint64_t(blockDim.x) * gridDim.x) {
         const auto *cell_record = spin_cell(in, cell);
@@ -677,24 +876,11 @@ __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
 
         const double m[3]{in.m_stage[cell], in.m_stage[cells + cell],
                           in.m_stage[2 * cells + cell]};
-        for (uint32_t component = 0; component < 3; ++component) {
-            const double value = m[component];
-            if (!isfinite(value)) { atomicExch(digest + 4, 1ULL); return; }
-            unsigned long long mixed = __double_as_longlong(value) ^
-                (UINT64_C(0x9e3779b97f4a7c15) * (component + 1)) ^
-                (UINT64_C(0xd6e8feb86659fd93) * (cell + 1));
-            mixed ^= mixed >> 30;
-            mixed *= UINT64_C(0xbf58476d1ce4e5b9);
-            mixed ^= mixed >> 27;
-            mixed *= UINT64_C(0x94d049bb133111eb);
-            mixed ^= mixed >> 31;
-            for (uint32_t lane = 0; lane < 4; ++lane) {
-                unsigned long long lane_value = mixed ^
-                    (UINT64_C(0x517cc1b727220a95) * (lane + 1));
-                lane_value ^= lane_value >> (13 + lane);
-                atomicAdd(digest + lane, lane_value);
-            }
+        if (!isfinite(m[0]) || !isfinite(m[1]) || !isfinite(m[2])) {
+            local_flags |= kDigestFlagNonFinite;
+            continue;
         }
+        accumulate_cell_m_digest(cell, m, sums);
         const double sf = material->spin_flip_length > 0.0
             ? material->spin_conductivity /
                   (2.0 * material->spin_flip_length * material->spin_flip_length) : 0.0;
@@ -717,6 +903,9 @@ __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
         const double area[3]{in.cell_size[1]*in.cell_size[2],
                              in.cell_size[0]*in.cell_size[2],
                              in.cell_size[0]*in.cell_size[1]};
+        if (material->polarization != 0.0) {
+            local_flags |= kDigestFlagRhsDependsOnM;
+        }
         for (uint32_t axis=0; axis<3; ++axis) for (int32_t side : {-1,1}) {
             const bool exterior = (side < 0 && coordinate[axis] == 0) ||
                                   (side > 0 && coordinate[axis] + 1 == extent[axis]);
@@ -725,6 +914,7 @@ __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
                 const auto *face_record = boundary(in, axis, side, cell);
                 if (face_record == nullptr || face_record->kind ==
                     FULLMAG_FDM_GPU_TRANSPORT_SPIN_BOUNDARY_INSULATING) continue;
+                local_flags |= kDigestFlagHasDirichletBoundary;
                 const uint64_t face = face_index(in, axis, x,y,z,
                     side < 0 ? 0 : extent[axis]);
                 constitutive_source(in, axis, cell, accepted_current(in,axis)[face], source);
@@ -746,9 +936,12 @@ __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
                 const uint64_t positive=side<0?cell:neighbor;
                 const uint64_t face=face_index(in,axis,x,y,z,
                     side<0?coordinate[axis]:coordinate[axis]+1);
-                const auto *iface=interface_at(in,axis,negative,positive);
+                const auto *iface=interface_at(in,axis,face);
                 if (iface != nullptr && iface->kind ==
                     FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2) {
+                    if (iface->G_up != iface->G_down) {
+                        local_flags |= kDigestFlagRhsDependsOnM;
+                    }
                     double nf[3]{},pf[3]{},incoming[3]{},backflow[3]{},absorbed[3]{};
                     mixing_flux(in,*iface,nullptr,true,nf,pf,incoming,backflow,absorbed,nullptr);
                     for(uint32_t c=0;c<3;++c) source[c]=side<0?pf[c]:nf[c];
@@ -759,11 +952,120 @@ __global__ void assemble_sparse_cells_kernel(SolveInput in, uint8_t *active,
                 rhs[uint64_t(c)*cells+cell] -= sign*area[axis]*source[c]/volume;
         }
     }
+    if (local_flags != 0ULL) atomicOr(digest + 4, local_flags);
+    add_warp_digest_words(sums, digest);
+}
+
+__global__ void update_dynamic_sparse_cells_kernel(
+    SolveInput in, const uint8_t *active, double *local, double *rhs,
+    bool static_rhs_valid, bool has_dirichlet_boundary,
+    unsigned long long *digest) {
+    const uint64_t cells = in.grid[0] * in.grid[1] * in.grid[2];
+    const double volume = in.cell_size[0] * in.cell_size[1] * in.cell_size[2];
+    unsigned long long sums[4]{};
+    unsigned long long local_flags = 0ULL;
+    for (uint64_t cell = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         cell < cells; cell += uint64_t(blockDim.x) * gridDim.x) {
+        if (active[cell] == 0) continue;
+
+        const double m[3]{in.m_stage[cell], in.m_stage[cells + cell],
+                          in.m_stage[2 * cells + cell]};
+        if (!isfinite(m[0]) || !isfinite(m[1]) || !isfinite(m[2])) {
+            local_flags |= kDigestFlagNonFinite;
+            continue;
+        }
+        accumulate_cell_m_digest(cell, m, sums);
+
+        const auto *cell_record = spin_cell(in, cell);
+        const auto *material = spin_material(in, cell_record->material_index);
+        const bool local_depends_on_m =
+            material->exchange_length > 0.0 || material->dephasing_length > 0.0;
+        if (!local_depends_on_m && static_rhs_valid) continue;
+
+        if (local_depends_on_m) {
+            const double sf = material->spin_flip_length > 0.0
+                ? material->spin_conductivity /
+                      (2.0 * material->spin_flip_length * material->spin_flip_length) : 0.0;
+            const double ex = material->exchange_length > 0.0
+                ? material->spin_conductivity /
+                      (2.0 * material->exchange_length * material->exchange_length) : 0.0;
+            const double dp = material->dephasing_length > 0.0
+                ? material->spin_conductivity /
+                      (2.0 * material->dephasing_length * material->dephasing_length) : 0.0;
+            const double cross[9]{0.0,m[2],-m[1], -m[2],0.0,m[0], m[1],-m[0],0.0};
+            for (uint32_t row = 0; row < 3; ++row)
+                for (uint32_t column = 0; column < 3; ++column)
+                    local[(row * 3 + column) * cells + cell] =
+                        (row == column ? sf + dp : 0.0) - dp * m[row] * m[column] +
+                        ex * cross[row * 3 + column];
+        }
+
+        if (!static_rhs_valid || (local_depends_on_m && has_dirichlet_boundary)) {
+            uint64_t x=0,y=0,z=0; coordinates(in, cell, &x, &y, &z);
+            const uint64_t coordinate[3]{x,y,z};
+            const uint64_t extent[3]{in.grid[0],in.grid[1],in.grid[2]};
+            const double area[3]{in.cell_size[1]*in.cell_size[2],
+                                 in.cell_size[0]*in.cell_size[2],
+                                 in.cell_size[0]*in.cell_size[1]};
+            if (!static_rhs_valid) {
+                for (uint32_t c = 0; c < 3; ++c)
+                    rhs[uint64_t(c) * cells + cell] = 0.0;
+            }
+            for (uint32_t axis=0; axis<3; ++axis) for (int32_t side : {-1,1}) {
+                const bool exterior = (side < 0 && coordinate[axis] == 0) ||
+                                      (side > 0 && coordinate[axis] + 1 == extent[axis]);
+                if (static_rhs_valid && !exterior) continue;
+                double source[3]{};
+                if (exterior) {
+                    const auto *face_record = boundary(in, axis, side, cell);
+                    if (face_record == nullptr || face_record->kind ==
+                        FULLMAG_FDM_GPU_TRANSPORT_SPIN_BOUNDARY_INSULATING) continue;
+                    const double coefficient = material->spin_conductivity /
+                                               (in.cell_size[axis]*in.cell_size[axis]);
+                    if (local_depends_on_m) {
+                        for (uint32_t c=0;c<3;++c)
+                            local[(c*3+c)*cells+cell] += coefficient;
+                    }
+                    if (static_rhs_valid) continue;
+                    const uint64_t face = face_index(in, axis, x,y,z,
+                        side < 0 ? 0 : extent[axis]);
+                    constitutive_source(in, axis, cell, accepted_current(in,axis)[face], source);
+                    if (face_record->kind ==
+                        FULLMAG_FDM_GPU_TRANSPORT_SPIN_BOUNDARY_SPECIFIED_POTENTIAL) {
+                        for (uint32_t c=0;c<3;++c) {
+                            rhs[uint64_t(c)*cells+cell] += coefficient *
+                                                           face_record->potential_xyz[c];
+                        }
+                    }
+                } else {
+                    uint64_t nc[3]{x,y,z}; nc[axis] = uint64_t(int64_t(nc[axis])+side);
+                    const uint64_t neighbor=cell_index(in,nc[0],nc[1],nc[2]);
+                    const uint64_t negative=side<0?neighbor:cell;
+                    const uint64_t positive=side<0?cell:neighbor;
+                    const uint64_t face=face_index(in,axis,x,y,z,
+                        side<0?coordinate[axis]:coordinate[axis]+1);
+                    const auto *iface=interface_at(in,axis,face);
+                    if (iface != nullptr && iface->kind ==
+                        FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2) {
+                        double nf[3]{},pf[3]{},incoming[3]{},backflow[3]{},absorbed[3]{};
+                        mixing_flux(in,*iface,nullptr,true,nf,pf,incoming,backflow,absorbed,nullptr);
+                        for(uint32_t c=0;c<3;++c) source[c]=side<0?pf[c]:nf[c];
+                    } else source_flux(in,axis,negative,positive,face,source);
+                }
+                const double sign=side<0?-1.0:1.0;
+                for(uint32_t c=0;c<3;++c)
+                    rhs[uint64_t(c)*cells+cell] -= sign*area[axis]*source[c]/volume;
+            }
+        }
+    }
+    if (local_flags != 0ULL) atomicOr(digest + 4, local_flags);
+    add_warp_digest_words(sums, digest);
 }
 
 __global__ void hash_fp64_result_kernel(const double *values, uint64_t count,
                                         uint64_t domain,
                                         unsigned long long *digest) {
+    unsigned long long sums[4]{};
     for (uint64_t index = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          index < count; index += uint64_t(blockDim.x) * gridDim.x) {
         const double value = values[index];
@@ -780,9 +1082,10 @@ __global__ void hash_fp64_result_kernel(const double *values, uint64_t count,
         mixed *= UINT64_C(0x94d049bb133111eb);
         mixed ^= mixed >> 31;
         for (uint32_t lane = 0; lane < 4; ++lane)
-            atomicAdd(digest + lane, mixed ^
-                (UINT64_C(0x517cc1b727220a95) * (lane + 1)));
+            sums[lane] += mixed ^ (UINT64_C(0x517cc1b727220a95) * (lane + 1));
     }
+
+    add_warp_digest_words(sums, digest);
 }
 
 __global__ void assemble_sparse_interfaces_kernel(
@@ -1302,7 +1605,7 @@ __global__ void materialize_faces_kernel(SolveInput in, const double *solution,
         const auto *negative_material = spin_material(in, negative_cell->material_index);
         const auto *positive_material = spin_material(in, positive_cell->material_index);
         if (negative_material == nullptr || positive_material == nullptr) continue;
-        const auto *interface_record = interface_at(in, axis, negative, positive);
+        const auto *interface_record = interface_at(in, axis, face);
         if (interface_record != nullptr && interface_record->kind ==
             FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2) {
             double negative_flux[3]{}, positive_flux[3]{}, incoming[3]{},
@@ -1315,19 +1618,10 @@ __global__ void materialize_faces_kernel(SolveInput in, const double *solution,
             const auto *torque_record = spin_cell(in, torque_cell);
             if (torque_record != nullptr && torque_record->torque_target != 0 &&
                 torque_record->saturation_magnetization > 0.0) {
-                const double face_area = in.cell_size[(axis + 1) % 3] *
-                    in.cell_size[(axis + 2) % 3];
-                const double volume = in.cell_size[0] * in.cell_size[1] *
-                    in.cell_size[2];
-                const auto *formula = formula_ids(in);
-                const double factor = formula == nullptr ? 0.0 :
-                    -(formula->gamma_e * kHbar /
-                      (2.0 * kElementaryCharge *
-                       torque_record->saturation_magnetization)) *
-                    face_area / volume;
                 for (uint32_t component = 0; component < 3; ++component) {
                     const uint64_t index = component * cells + torque_cell;
-                    const double surface = factor * absorbed[component];
+                    const double surface = mixing_surface_torque(
+                        in, *interface_record, absorbed, component);
                     atomicAdd(buffers.torque_surface + index, surface);
                     atomicAdd(buffers.torque_total + index, surface);
                 }
@@ -1398,13 +1692,11 @@ __global__ void materialize_interfaces_kernel(SolveInput in,
     }
 }
 
-__global__ void materialize_kernel(SolveInput in, const double *solution,
-                                   const double *rhs, Buffers buffers,
-                                   MaterializationDiagnostics *diagnostics,
-                                   uint32_t mode) {
-    if (mode == 2 && (blockIdx.x != 0 || threadIdx.x != 0)) return;
+__global__ void materialize_cells_kernel(
+    SolveInput in, const double *solution, Buffers buffers)
+{
     const uint64_t cells = buffers.cells;
-    if (mode == 0) for (uint64_t cell = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    for (uint64_t cell = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
          cell < cells; cell += uint64_t(blockDim.x) * gridDim.x) {
         buffers.mu_x[cell] = solution[cell];
         buffers.mu_y[cell] = solution[cells + cell];
@@ -1415,292 +1707,220 @@ __global__ void materialize_kernel(SolveInput in, const double *solution,
         buffers.cell_region_ids[cell] =
             cell_record != nullptr ? cell_record->region_id : 0;
         if (material == nullptr) continue;
-        const double mu[3] = {solution[cell], solution[cells + cell],
-                              solution[2 * cells + cell]};
-        const double m[3] = {in.m_stage[cell], in.m_stage[cells + cell],
-                             in.m_stage[2 * cells + cell]};
-        const double sf = material->spin_flip_length > 0.0
-            ? material->spin_conductivity /
-                  (2.0 * material->spin_flip_length * material->spin_flip_length)
-            : 0.0;
-        const double exchange = material->exchange_length > 0.0
-            ? material->spin_conductivity /
-                  (2.0 * material->exchange_length * material->exchange_length)
-            : 0.0;
-        const double dephasing = material->dephasing_length > 0.0
-            ? material->spin_conductivity /
-                  (2.0 * material->dephasing_length * material->dephasing_length)
-            : 0.0;
-        const double cross[3] = {mu[1] * m[2] - mu[2] * m[1],
-                                 mu[2] * m[0] - mu[0] * m[2],
-                                 mu[0] * m[1] - mu[1] * m[0]};
-        const double projection = mu[0] * m[0] + mu[1] * m[1] + mu[2] * m[2];
+        const LocalSpinTerms terms = local_spin_terms(in, solution, cell);
         for (uint32_t component = 0; component < 3; ++component) {
             const uint64_t index = component * cells + cell;
-            buffers.reaction_sf[index] = sf * mu[component];
-            buffers.reaction_j[index] = exchange * cross[component];
-            buffers.reaction_phi[index] =
-                dephasing * (mu[component] - m[component] * projection);
-            const double magnetic_sink = buffers.reaction_j[index] +
-                                         buffers.reaction_phi[index];
-            const auto *formula = formula_ids(in);
-            const double torque = formula != nullptr && cell_record->torque_target != 0 &&
-                                  cell_record->saturation_magnetization > 0.0
-                ? -(formula->gamma_e * kHbar /
-                    (2.0 * kElementaryCharge * cell_record->saturation_magnetization)) *
-                    magnetic_sink
-                : 0.0;
-            buffers.torque_volume[index] = torque;
-            buffers.torque_total[index] = torque;
+            buffers.reaction_sf[index] = terms.reaction_sf[component];
+            buffers.reaction_j[index] = terms.reaction_j[component];
+            buffers.reaction_phi[index] = terms.reaction_phi[component];
+            buffers.torque_volume[index] = terms.torque_volume[component];
+            buffers.torque_total[index] = terms.torque_volume[component];
         }
     }
-    if (mode == 0) return;
-    if (mode == 3) for (uint32_t axis = 0; axis < 3; ++axis) {
-        const uint64_t faces = face_count(in, axis);
-        double *target = axis == 0 ? buffers.qx : axis == 1 ? buffers.qy : buffers.qz;
-        const uint64_t nx = in.grid[0], ny = in.grid[1], nz = in.grid[2];
-        for (uint64_t z = 0; z < nz + (axis == 2); ++z) {
-            for (uint64_t y = 0; y < ny + (axis == 1); ++y) {
-                for (uint64_t x = 0; x < nx + (axis == 0); ++x) {
-                    const uint64_t plane = axis == 0 ? x : axis == 1 ? y : z;
-                    const uint64_t face = face_index(in, axis,
-                        x < nx ? x : nx - 1, y < ny ? y : ny - 1,
-                        z < nz ? z : nz - 1, plane);
-                    const uint64_t rank=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
-                    const uint64_t stride=uint64_t(blockDim.x)*gridDim.x;
-                    if (face % stride != rank) continue;
-                    const bool has_negative = plane > 0;
-                    const bool has_positive = plane < in.grid[axis];
-                    if (!has_negative || !has_positive) {
-                        uint64_t adjacent_coordinate[3] = {
-                            x < nx ? x : nx - 1,
-                            y < ny ? y : ny - 1,
-                            z < nz ? z : nz - 1};
-                        adjacent_coordinate[axis] = has_positive ? 0 : in.grid[axis] - 1;
-                        const uint64_t adjacent = cell_index(
-                            in, adjacent_coordinate[0], adjacent_coordinate[1],
-                            adjacent_coordinate[2]);
-                        const int32_t side = has_positive ? -1 : 1;
-                        const auto *boundary_face = boundary(in, axis, side, adjacent);
-                        if (boundary_face == nullptr || boundary_face->kind ==
-                            FULLMAG_FDM_GPU_TRANSPORT_SPIN_BOUNDARY_INSULATING)
-                            continue;
-                        double value[3]{};
-                        constitutive_source(in, axis, adjacent,
-                                            accepted_current(in, axis)[face], value);
-                        const auto *adjacent_cell = spin_cell(in, adjacent);
-                        const auto *adjacent_material = adjacent_cell != nullptr
-                            ? spin_material(in, adjacent_cell->material_index) : nullptr;
-                        if (adjacent_material == nullptr) continue;
-                        const double boundary_mu[3] = {
-                            boundary_face->kind ==
-                                    FULLMAG_FDM_GPU_TRANSPORT_SPIN_BOUNDARY_SPECIFIED_POTENTIAL
-                                ? boundary_face->potential_xyz[0] : 0.0,
-                            boundary_face->kind ==
-                                    FULLMAG_FDM_GPU_TRANSPORT_SPIN_BOUNDARY_SPECIFIED_POTENTIAL
-                                ? boundary_face->potential_xyz[1] : 0.0,
-                            boundary_face->kind ==
-                                    FULLMAG_FDM_GPU_TRANSPORT_SPIN_BOUNDARY_SPECIFIED_POTENTIAL
-                                ? boundary_face->potential_xyz[2] : 0.0};
-                        for (uint32_t component = 0; component < 3; ++component) {
-                            const double difference = has_positive
-                                ? solution[component * cells + adjacent] -
-                                      boundary_mu[component]
-                                : boundary_mu[component] -
-                                      solution[component * cells + adjacent];
-                            value[component] -= adjacent_material->spin_conductivity *
-                                difference / in.cell_size[axis];
-                            target[component * faces + face] = value[component];
-                        }
-                        continue;
-                    }
-                    uint64_t negative_coord[3] = {x, y, z};
-                    uint64_t positive_coord[3] = {x, y, z};
-                    negative_coord[axis] = plane - 1;
-                    positive_coord[axis] = plane;
-                    const uint64_t negative = cell_index(in, negative_coord[0],
-                        negative_coord[1], negative_coord[2]);
-                    const uint64_t positive = cell_index(in, positive_coord[0],
-                        positive_coord[1], positive_coord[2]);
-                    const auto *negative_cell = spin_cell(in, negative);
-                    const auto *positive_cell = spin_cell(in, positive);
-                    if (negative_cell == nullptr || positive_cell == nullptr) continue;
-                    const auto *negative_material =
-                        spin_material(in, negative_cell->material_index);
-                    const auto *positive_material =
-                        spin_material(in, positive_cell->material_index);
-                    if (negative_material == nullptr || positive_material == nullptr) continue;
+}
+
+struct ClosureMaxima {
+    double interface_error;
+    double interface_scale;
+    double torque_error;
+    double torque_scale;
+};
+
+struct MaxClosure {
+    __device__ ClosureMaxima operator()(ClosureMaxima a, ClosureMaxima b) const {
+        return {fmax(a.interface_error, b.interface_error),
+                fmax(a.interface_scale, b.interface_scale),
+                fmax(a.torque_error, b.torque_error),
+                fmax(a.torque_scale, b.torque_scale)};
+    }
+};
+
+constexpr int kClosureThreads = 256;
+
+__device__ void expected_torque_components(
+    const SolveInput &in, const double *solution, uint64_t cell,
+    double expected[3]) {
+    const LocalSpinTerms local = local_spin_terms(in, solution, cell);
+    for (uint32_t component = 0; component < 3; ++component)
+        expected[component] = local.torque_volume[component];
+    uint64_t x = 0, y = 0, z = 0;
+    coordinates(in, cell, &x, &y, &z);
+    const uint64_t coordinate[3] = {x, y, z};
+    const uint64_t extent[3] = {in.grid[0], in.grid[1], in.grid[2]};
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+        for (int32_t side : {-1, 1}) {
+            if ((side < 0 && coordinate[axis] == 0) ||
+                (side > 0 && coordinate[axis] + 1 == extent[axis]))
+                continue;
+            const uint64_t plane = side < 0
+                ? coordinate[axis] : coordinate[axis] + 1;
+            const uint64_t face = face_index(in, axis, x, y, z, plane);
+            const auto *interface_record = interface_at(in, axis, face);
+            if (interface_record == nullptr || interface_record->to_cell != cell ||
+                interface_record->kind !=
+                    FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2)
+                continue;
+            double negative_flux[3]{}, positive_flux[3]{}, incoming[3]{},
+                backflow[3]{}, absorbed[3]{};
+            mixing_flux(in, *interface_record, solution, true, negative_flux,
+                        positive_flux, incoming, backflow, absorbed, nullptr);
+            for (uint32_t component = 0; component < 3; ++component)
+                expected[component] += mixing_surface_torque(
+                    in, *interface_record, absorbed, component);
+        }
+    }
+}
+
+__global__ void measure_materialized_closure_kernel(
+    SolveInput in, Buffers buffers, MaterializationDiagnostics *diagnostics)
+{
+    const uint64_t cells = buffers.cells;
+    const uint64_t interface_count = buffers.interface_observation_count;
+    const uint64_t first = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(blockDim.x) * gridDim.x;
+    const auto *observations = buffers.interface_observations;
+    ClosureMaxima local{};
+
+    for (uint64_t i = first; i < interface_count; i += stride) {
+        const auto &observation = observations[i];
+        for (uint32_t component = 0; component < 3; ++component) {
+            const double from = observation.lane3_xyz[component];
+            const double to = observation.lane4_xyz[component];
+            const double absorbed = observation.lane2_xyz[component];
+            local.interface_error = fmax(local.interface_error, fabs(from - to - absorbed));
+            local.interface_scale = fmax(
+                local.interface_scale, fabs(from) + fabs(to) + fabs(absorbed));
+        }
+    }
+
+    const double volume = in.cell_size[0] * in.cell_size[1] * in.cell_size[2];
+    for (uint64_t cell = first; cell < cells; cell += stride) {
+        double sink[3]{};
+        for (uint32_t component = 0; component < 3; ++component) {
+            const uint64_t row = component * cells + cell;
+            sink[component] = buffers.reaction_j[row] + buffers.reaction_phi[row];
+        }
+        const double prefactor = spin_torque_prefactor(in, spin_cell(in, cell));
+        if (prefactor != 0.0 && interface_count != 0) {
+            uint64_t x = 0, y = 0, z = 0;
+            coordinates(in, cell, &x, &y, &z);
+            const uint64_t coordinate[3] = {x, y, z};
+            for (uint32_t axis = 0; axis < 3; ++axis) {
+                const double area = in.cell_size[(axis + 1) % 3] *
+                                    in.cell_size[(axis + 2) % 3];
+                for (uint64_t side = 0; side < 2; ++side) {
+                    const uint64_t plane = coordinate[axis] + side;
+                    if (plane == 0 || plane == in.grid[axis]) continue;
+                    const uint64_t face = face_index(in, axis, x, y, z, plane);
+                    uint64_t interface_index = 0;
                     const auto *interface_record =
-                        interface_at(in, axis, negative, positive);
-                    if (interface_record != nullptr && interface_record->kind ==
-                        FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2) {
-                        double negative_flux[3]{}, positive_flux[3]{}, incoming[3]{},
-                            backflow[3]{}, absorbed[3]{};
-                        mixing_flux(in, *interface_record, solution, true,
-                                    negative_flux, positive_flux, incoming, backflow, absorbed,
-                                    nullptr);
-                        for (uint32_t component = 0; component < 3; ++component)
-                            target[component * faces + face] = negative_flux[component];
-                        const uint64_t torque_cell = interface_record->to_cell;
-                        const auto *torque_record = spin_cell(in, torque_cell);
-                        if (torque_record != nullptr && torque_record->torque_target != 0 &&
-                            torque_record->saturation_magnetization > 0.0) {
-                            const double face_area = in.cell_size[(axis + 1) % 3] *
-                                in.cell_size[(axis + 2) % 3];
-                            const double volume = in.cell_size[0] * in.cell_size[1] *
-                                in.cell_size[2];
-                            const auto *formula = formula_ids(in);
-                            const double factor = formula == nullptr ? 0.0 :
-                                -(formula->gamma_e * kHbar /
-                                (2.0 * kElementaryCharge *
-                                 torque_record->saturation_magnetization)) *
-                                face_area / volume;
-                            for (uint32_t component = 0; component < 3; ++component) {
-                                const uint64_t index = component * cells + torque_cell;
-                                const double surface = factor * absorbed[component];
-                                atomicAdd(buffers.torque_surface + index, surface);
-                                atomicAdd(buffers.torque_total + index, surface);
-                            }
-                        }
+                        interface_at(in, axis, face, &interface_index);
+                    if (interface_record == nullptr || interface_record->to_cell != cell ||
+                        interface_record->kind !=
+                            FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2)
                         continue;
-                    }
-                    const double sigma = harmonic(negative_material->spin_conductivity,
-                                                  positive_material->spin_conductivity);
-                    double source[3]{};
-                    source_flux(in, axis, negative, positive, face, source);
+                    // Before publication sorting, each observation has its
+                    // static interface record's index. Audit the stored flux.
+                    const auto &observation = observations[interface_index];
                     for (uint32_t component = 0; component < 3; ++component)
-                        target[component * faces + face] = source[component] - 0.5 * sigma *
-                            (solution[component * cells + positive] -
-                             solution[component * cells + negative]) /
-                            in.cell_size[axis];
+                        sink[component] += observation.lane2_xyz[component] * area / volume;
                 }
             }
         }
+        for (uint32_t component = 0; component < 3; ++component) {
+            const double expected = prefactor == 0.0 ? 0.0 : prefactor * sink[component];
+            const double actual = buffers.torque_total[component * cells + cell];
+            local.torque_error = fmax(local.torque_error, fabs(actual - expected));
+            local.torque_scale = fmax(local.torque_scale, fabs(actual) + fabs(expected));
+        }
     }
-    if (mode == 3) return;
+
+    using BlockReduce = cub::BlockReduce<ClosureMaxima, kClosureThreads>;
+    __shared__ typename BlockReduce::TempStorage storage;
+    const ClosureMaxima block = BlockReduce(storage).Reduce(local, MaxClosure{});
+    if (threadIdx.x == 0) {
+        // The representation of nonnegative FP64 values preserves order as
+        // unsigned integers, including infinity.
+        atomicMax(&diagnostics->interface_error_bits,
+                  static_cast<unsigned long long>(__double_as_longlong(block.interface_error)));
+        atomicMax(&diagnostics->interface_scale_bits,
+                  static_cast<unsigned long long>(__double_as_longlong(block.interface_scale)));
+        atomicMax(&diagnostics->torque_error_bits,
+                  static_cast<unsigned long long>(__double_as_longlong(block.torque_error)));
+        atomicMax(&diagnostics->torque_scale_bits,
+                  static_cast<unsigned long long>(__double_as_longlong(block.torque_scale)));
+    }
+}
+
+double closure_ratio(unsigned long long error_bits, unsigned long long scale_bits) {
+    double error = 0.0;
+    double scale = 0.0;
+    static_assert(sizeof(error) == sizeof(error_bits));
+    std::memcpy(&error, &error_bits, sizeof(error));
+    std::memcpy(&scale, &scale_bits, sizeof(scale));
+    return error / std::fmax(scale, 1.0e-300);
+}
+
+__global__ void measure_compact_closure_kernel(
+    SolveInput in, const double *solution, const double *torque_total,
+    MaterializationDiagnostics *diagnostics) {
+    const uint64_t cells = in.grid[0] * in.grid[1] * in.grid[2];
     const uint64_t interface_count = in.views[2].element_count;
-    auto *interface_records = buffers.interface_observations;
-    if (mode == 3) for (uint64_t interface_index = 0; interface_index < interface_count;
-         ++interface_index) {
+    const uint64_t first = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(blockDim.x) * gridDim.x;
+    ClosureMaxima local{};
+
+    for (uint64_t interface_index = first; interface_index < interface_count;
+         interface_index += stride) {
         const auto *interface_record =
-            record_at<fullmag_fdm_gpu_transport_spin_interface_v1>(in, 2, interface_index);
-        auto *observation = interface_records + interface_index;
-        *observation = {};
-        observation->abi_version = FULLMAG_FDM_GPU_TRANSPORT_ABI_V1;
-        observation->struct_version = 1;
-        observation->struct_size = sizeof(*observation);
-        observation->required_features =
-            FULLMAG_FDM_GPU_TRANSPORT_FEATURE_STEADY_SPIN |
-            FULLMAG_FDM_GPU_TRANSPORT_FEATURE_ARTIFACT_READBACK;
-        observation->kind = FULLMAG_FDM_GPU_TRANSPORT_SPIN_OBSERVATION_INTERFACE;
-        observation->axis = interface_record->axis;
-        observation->orientation = interface_record->orientation;
-        observation->source_id = interface_record->source_id;
-        observation->topology_id = interface_record->topology_id;
-        observation->canonical_face_index = interface_record->canonical_face_index;
-        observation->negative_cell = interface_record->negative_cell;
-        observation->positive_cell = interface_record->positive_cell;
-        observation->from_cell = interface_record->from_cell;
-        observation->to_cell = interface_record->to_cell;
-        if (interface_record->kind ==
-            FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2) {
-            double charge_traces[3]{};
-            mixing_flux(in, *interface_record, solution, true,
-                        observation->lane3_xyz, observation->lane4_xyz,
-                        observation->lane0_xyz, observation->lane1_xyz,
-                        observation->lane2_xyz, charge_traces);
-            observation->charge_from_trace_v = charge_traces[0];
-            observation->charge_to_trace_v = charge_traces[1];
-            observation->charge_delta_trace_v = charge_traces[2];
-        } else {
-            const uint64_t faces = face_count(in, interface_record->axis);
-            const double *flux = interface_record->axis == 0 ? buffers.qx
-                : interface_record->axis == 1 ? buffers.qy : buffers.qz;
-            for (uint32_t component = 0; component < 3; ++component) {
-                const double value = flux[component * faces +
-                                          interface_record->canonical_face_index];
-                observation->lane3_xyz[component] = value;
-                observation->lane4_xyz[component] = value;
-            }
-        }
-    }
-    if (mode == 3) for (uint64_t i = 1; i < interface_count; ++i) {
-        const auto value = interface_records[i];
-        uint64_t position = i;
-        while (position != 0 &&
-               observation_identity_less(value, interface_records[position - 1])) {
-            interface_records[position] = interface_records[position - 1];
-            --position;
-        }
-        interface_records[position] = value;
-    }
-    double closure[3]{};
-    double global_scale = 0.0;
-    double local_max = 0.0;
-    const double volume = in.cell_size[0] * in.cell_size[1] * in.cell_size[2];
-    if (cells <= 4096) for (uint32_t component = 0; component < 3; ++component) {
-        for (uint64_t cell = 0; cell < cells; ++cell) {
-            const uint64_t row = component * cells + cell;
-            double operator_scale = 0.0;
-            const double applied =
-                apply_row(in, solution, cell, component, &operator_scale) / volume;
-            operator_scale /= volume;
-            const double defect = applied - rhs[row];
-            closure[component] += defect;
-            global_scale += operator_scale + fabs(rhs[row]);
-            const double local_scale =
-                fmax(operator_scale + fabs(rhs[row]), 1.0e-30);
-            local_max = fmax(local_max, fabs(defect) / local_scale);
-        }
-    }
-    double interface_error = 0.0;
-    double interface_scale = 0.0;
-    for (uint64_t i = 0; i < interface_count; ++i) {
-        const auto &observation = interface_records[i];
+            record_at<fullmag_fdm_gpu_transport_spin_interface_v1>(
+                in, 2, interface_index);
+        if (interface_record->kind !=
+            FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2)
+            continue;
+        double negative_flux[3]{}, positive_flux[3]{}, incoming[3]{},
+            backflow[3]{}, absorbed[3]{};
+        mixing_flux(in, *interface_record, solution, true, negative_flux,
+                    positive_flux, incoming, backflow, absorbed, nullptr);
         for (uint32_t component = 0; component < 3; ++component) {
-            const double defect = observation.lane3_xyz[component] -
-                observation.lane4_xyz[component] - observation.lane2_xyz[component];
-            interface_error = fmax(interface_error, fabs(defect));
-            interface_scale = fmax(interface_scale,
-                fabs(observation.lane3_xyz[component]) +
-                fabs(observation.lane4_xyz[component]) +
-                fabs(observation.lane2_xyz[component]));
+            local.interface_error = fmax(local.interface_error,
+                fabs(negative_flux[component] - positive_flux[component] -
+                     absorbed[component]));
+            local.interface_scale = fmax(local.interface_scale,
+                fabs(negative_flux[component]) + fabs(positive_flux[component]) +
+                fabs(absorbed[component]));
         }
     }
-    diagnostics->interface_balance = interface_count == 0 ? 0.0
-        : interface_error / fmax(interface_scale, 1.0e-300);
-    if (cells > 4096) {
-        diagnostics->torque_balance = 0.0;
-        return;
-    }
-    double torque_error = 0.0;
-    double torque_scale = 0.0;
-    const auto *formula = formula_ids(in);
-    for (uint64_t cell = 0; cell < cells; ++cell) {
-        const auto *cell_record = spin_cell(in, cell);
+
+    for (uint64_t cell = first; cell < cells; cell += stride) {
+        double expected[3]{};
+        expected_torque_components(in, solution, cell, expected);
         for (uint32_t component = 0; component < 3; ++component) {
-            const uint64_t row = component * cells + cell;
-            double magnetic_sink = buffers.reaction_j[row] + buffers.reaction_phi[row];
-            for (uint64_t i = 0; i < interface_count; ++i) {
-                const auto &observation = interface_records[i];
-                if (observation.to_cell != cell) continue;
-                const double area = in.cell_size[(observation.axis + 1) % 3] *
-                                    in.cell_size[(observation.axis + 2) % 3];
-                magnetic_sink += observation.lane2_xyz[component] * area / volume;
-            }
-            const double expected = formula != nullptr && cell_record != nullptr &&
-                    cell_record->torque_target != 0 &&
-                    cell_record->saturation_magnetization > 0.0
-                ? -(formula->gamma_e * kHbar /
-                    (2.0 * kElementaryCharge * cell_record->saturation_magnetization)) *
-                    magnetic_sink
-                : 0.0;
-            torque_error = fmax(torque_error, fabs(buffers.torque_total[row] - expected));
-            torque_scale = fmax(torque_scale,
-                                fabs(buffers.torque_total[row]) + fabs(expected));
+            const double actual = torque_total[uint64_t(component) * cells + cell];
+            local.torque_error = fmax(local.torque_error,
+                                      fabs(actual - expected[component]));
+            local.torque_scale = fmax(local.torque_scale,
+                                      fabs(actual) + fabs(expected[component]));
         }
     }
-    diagnostics->torque_balance = torque_error / fmax(torque_scale, 1.0e-300);
+
+    using BlockReduce = cub::BlockReduce<ClosureMaxima, kClosureThreads>;
+    __shared__ typename BlockReduce::TempStorage storage;
+    const ClosureMaxima block = BlockReduce(storage).Reduce(local, MaxClosure{});
+    if (threadIdx.x == 0) {
+        atomicMax(&diagnostics->interface_error_bits,
+                  static_cast<unsigned long long>(
+                      __double_as_longlong(block.interface_error)));
+        atomicMax(&diagnostics->interface_scale_bits,
+                  static_cast<unsigned long long>(
+                      __double_as_longlong(block.interface_scale)));
+        atomicMax(&diagnostics->torque_error_bits,
+                  static_cast<unsigned long long>(
+                      __double_as_longlong(block.torque_error)));
+        atomicMax(&diagnostics->torque_scale_bits,
+                  static_cast<unsigned long long>(
+                      __double_as_longlong(block.torque_scale)));
+    }
 }
 
 __global__ void materialize_observation_range_kernel(
@@ -1753,7 +1973,8 @@ void release(Buffers &buffers) noexcept {
                             buffers.qx, buffers.qy, buffers.qz,
                             buffers.reaction_sf, buffers.reaction_j,
                             buffers.reaction_phi, buffers.torque_volume,
-                            buffers.torque_surface, buffers.torque_total}) {
+                            buffers.torque_surface, buffers.torque_total,
+                            buffers.retained_endpoint}) {
         if (pointer != nullptr) (void)cudaFree(pointer);
     }
     if (buffers.cell_region_ids != nullptr) (void)cudaFree(buffers.cell_region_ids);
@@ -1805,10 +2026,242 @@ void release(SparseState &state) noexcept {
     state = {};
 }
 
+namespace {
+
+struct MaterializationScratch {
+    MaterializationDiagnostics diagnostics{};
+    unsigned long long digest[5]{};
+};
+
+struct AssemblyResult {
+    unsigned long long digest[5]{};
+    double initial_relative_residual = 0.0;
+};
+static_assert(sizeof(AssemblyResult) == 6 * sizeof(unsigned long long));
+
+uint32_t materialize_full_fields_impl(
+    const SolveInput &input, const double *rhs, const double *solution,
+    const uint8_t *hierarchy_digest, bool copy_torque_destination,
+    SolveOutput *output) noexcept {
+    if (output == nullptr || input.stream == nullptr || input.m_stage == nullptr ||
+        rhs == nullptr || solution == nullptr || hierarchy_digest == nullptr)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
+
+    uint64_t xy = 0, cells = 0, qx_faces = 0, qy_faces = 0, qz_faces = 0;
+    if (!checked_mul(input.grid[0], input.grid[1], &xy) ||
+        !checked_mul(xy, input.grid[2], &cells) ||
+        input.grid[0] == UINT64_MAX || input.grid[1] == UINT64_MAX ||
+        input.grid[2] == UINT64_MAX ||
+        !checked_mul(input.grid[0] + 1, input.grid[1], &qx_faces) ||
+        !checked_mul(qx_faces, input.grid[2], &qx_faces) ||
+        !checked_mul(input.grid[0], input.grid[1] + 1, &qy_faces) ||
+        !checked_mul(qy_faces, input.grid[2], &qy_faces) ||
+        !checked_mul(xy, input.grid[2] + 1, &qz_faces) ||
+        cells > UINT64_MAX / 3)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+
+    const uint64_t unknowns = 3 * cells;
+    const uint64_t interface_count = input.views[2].element_count;
+    Buffers candidate{};
+    candidate.cells = cells;
+    candidate.qx_values = 3 * qx_faces;
+    candidate.qy_values = 3 * qy_faces;
+    candidate.qz_values = 3 * qz_faces;
+    candidate.interface_observation_count = interface_count;
+    if (!checked_mul(2, cells, &candidate.observation_count) ||
+        !checked_add(candidate.observation_count, interface_count,
+                     &candidate.observation_count))
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+
+    uint64_t cell_values = 0, face_values = 0, double_values = 0;
+    uint64_t region_bytes = 0, interface_bytes = 0, observation_bytes = 0;
+    if (!checked_mul(cells, 21, &cell_values) ||
+        !checked_add(candidate.qx_values, candidate.qy_values, &face_values) ||
+        !checked_add(face_values, candidate.qz_values, &face_values) ||
+        !checked_add(cell_values, face_values, &double_values) ||
+        !checked_mul(double_values, sizeof(double), &candidate.owned_bytes) ||
+        !checked_mul(cells, sizeof(uint32_t), &region_bytes) ||
+        !checked_mul(interface_count,
+                     sizeof(fullmag_fdm_gpu_transport_spin_observation_record_v1),
+                     &interface_bytes) ||
+        !checked_add(region_bytes, interface_bytes, &observation_bytes) ||
+        !checked_add(candidate.owned_bytes, observation_bytes,
+                     &candidate.owned_bytes))
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+
+    const uint32_t blocks = static_cast<uint32_t>(
+        (cells + 255) / 256 > 65535 ? 65535 : (cells + 255) / 256);
+    const bool buffers_ok =
+        allocate_zero(&candidate.mu_x, cells, input.stream) &&
+        allocate_zero(&candidate.mu_y, cells, input.stream) &&
+        allocate_zero(&candidate.mu_z, cells, input.stream) &&
+        allocate_zero(&candidate.qx, candidate.qx_values, input.stream) &&
+        allocate_zero(&candidate.qy, candidate.qy_values, input.stream) &&
+        allocate_zero(&candidate.qz, candidate.qz_values, input.stream) &&
+        allocate_zero(&candidate.reaction_sf, unknowns, input.stream) &&
+        allocate_zero(&candidate.reaction_j, unknowns, input.stream) &&
+        allocate_zero(&candidate.reaction_phi, unknowns, input.stream) &&
+        allocate_zero(&candidate.torque_volume, unknowns, input.stream) &&
+        allocate_zero(&candidate.torque_surface, unknowns, input.stream) &&
+        allocate_zero(&candidate.torque_total, unknowns, input.stream) &&
+        allocate_bytes(reinterpret_cast<void **>(&candidate.cell_region_ids),
+                       region_bytes) &&
+        (region_bytes == 0 ||
+         cudaMemsetAsync(candidate.cell_region_ids, 0, region_bytes,
+                         input.stream) == cudaSuccess) &&
+        allocate_bytes(reinterpret_cast<void **>(&candidate.interface_observations),
+                       interface_bytes) &&
+        (interface_bytes == 0 ||
+         cudaMemsetAsync(candidate.interface_observations, 0, interface_bytes,
+                         input.stream) == cudaSuccess);
+    if (!buffers_ok) {
+        release(candidate);
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
+    }
+
+    MaterializationScratch *scratch = nullptr;
+    if (cudaMalloc(reinterpret_cast<void **>(&scratch), sizeof(*scratch)) != cudaSuccess) {
+        release(candidate);
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
+    }
+    auto fail = [&](uint32_t status) {
+        if (scratch != nullptr) (void)cudaFree(scratch);
+        release(candidate);
+        return status;
+    };
+    if (cudaMemsetAsync(scratch, 0, sizeof(*scratch), input.stream) != cudaSuccess)
+        return fail(FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR);
+
+    materialize_cells_kernel<<<blocks, 256, 0, input.stream>>>(
+        input, solution, candidate);
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+        const uint64_t faces = axis == 0 ? qx_faces : axis == 1 ? qy_faces : qz_faces;
+        const uint32_t face_blocks = static_cast<uint32_t>(
+            (faces + 255) / 256 > 65535 ? 65535 : (faces + 255) / 256);
+        materialize_faces_kernel<<<face_blocks, 256, 0, input.stream>>>(
+            input, solution, candidate, axis);
+    }
+    if (interface_count != 0) {
+        const uint32_t interface_blocks = static_cast<uint32_t>(
+            (interface_count + 255) / 256 > 65535
+                ? 65535 : (interface_count + 255) / 256);
+        materialize_interfaces_kernel<<<interface_blocks, 256, 0, input.stream>>>(
+            input, solution, candidate);
+    }
+    const uint64_t closure_elements = cells > interface_count ? cells : interface_count;
+    const uint64_t closure_grid =
+        (closure_elements + kClosureThreads - 1) / kClosureThreads;
+    const uint32_t closure_blocks = static_cast<uint32_t>(
+        closure_grid > 65535 ? 65535 : closure_grid);
+    measure_materialized_closure_kernel<<<closure_blocks, kClosureThreads, 0,
+                                          input.stream>>>(
+        input, candidate, &scratch->diagnostics);
+    if (interface_count != 0) {
+        try {
+            thrust::sort(thrust::cuda::par.on(input.stream),
+                         candidate.interface_observations,
+                         candidate.interface_observations + interface_count,
+                         ObservationIdentityLess{});
+        } catch (...) {
+            return fail(FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR);
+        }
+    }
+    if (cudaPeekAtLastError() != cudaSuccess ||
+        cudaStreamSynchronize(input.stream) != cudaSuccess)
+        return fail(FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR);
+
+    MaterializationDiagnostics diagnostics{};
+    if (cudaMemcpyAsync(&diagnostics, &scratch->diagnostics, sizeof(diagnostics),
+                        cudaMemcpyDeviceToHost, input.stream) != cudaSuccess ||
+        cudaStreamSynchronize(input.stream) != cudaSuccess)
+        return fail(FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR);
+    if (cudaMemsetAsync(scratch->digest, 0, sizeof(scratch->digest), input.stream) !=
+        cudaSuccess)
+        return fail(FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR);
+
+    const double *digest_fields[] = {
+        rhs, solution, candidate.qx, candidate.qy, candidate.qz,
+        candidate.reaction_sf, candidate.reaction_j, candidate.reaction_phi,
+        candidate.torque_volume, candidate.torque_surface, candidate.torque_total};
+    const uint64_t digest_counts[] = {
+        unknowns, unknowns, candidate.qx_values, candidate.qy_values,
+        candidate.qz_values, unknowns, unknowns, unknowns, unknowns, unknowns,
+        unknowns};
+    for (uint64_t domain = 0; domain < 11; ++domain) {
+        const uint64_t count = digest_counts[domain];
+        const uint32_t field_blocks = static_cast<uint32_t>(
+            (count + 255) / 256 > 65535 ? 65535 : (count + 255) / 256);
+        hash_fp64_result_kernel<<<field_blocks == 0 ? 1 : field_blocks, kDigestThreads, 0,
+                                  input.stream>>>(
+            digest_fields[domain], count, domain, scratch->digest);
+    }
+    unsigned long long result_words[5]{};
+    if (cudaPeekAtLastError() != cudaSuccess ||
+        cudaMemcpyAsync(result_words, scratch->digest, sizeof(result_words),
+                        cudaMemcpyDeviceToHost, input.stream) != cudaSuccess ||
+        cudaStreamSynchronize(input.stream) != cudaSuccess || result_words[4] != 0)
+        return fail(FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR);
+    if (input.test_failure_boundary == 60)
+        return fail(FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR);
+
+    if (copy_torque_destination && input.torque_destination != nullptr) {
+        if (cudaMemcpyAsync(input.torque_destination, candidate.torque_total,
+                            unknowns * sizeof(double), cudaMemcpyDeviceToDevice,
+                            input.stream) != cudaSuccess ||
+            cudaStreamSynchronize(input.stream) != cudaSuccess)
+            return fail(FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR);
+        output->state_d2d_count = 1;
+        output->state_d2d_bytes = unknowns * sizeof(double);
+    }
+    (void)cudaFree(scratch);
+    scratch = nullptr;
+
+    output->buffers = candidate;
+    output->reason = FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED;
+    output->interface_balance = closure_ratio(
+        diagnostics.interface_error_bits, diagnostics.interface_scale_bits);
+    output->torque_balance = closure_ratio(
+        diagnostics.torque_error_bits, diagnostics.torque_scale_bits);
+    output->control_d2h_count = 2;
+    output->control_d2h_bytes = sizeof(diagnostics) + sizeof(result_words);
+    output->transfer_count = output->control_d2h_count;
+    output->transfer_bytes = output->control_d2h_bytes;
+    output->control_host_sync_count = 3 +
+        (copy_torque_destination && input.torque_destination != nullptr);
+    output->peak_bytes = candidate.owned_bytes + sizeof(MaterializationScratch);
+    std::memcpy(output->hierarchy_digest, hierarchy_digest, 32);
+    for (uint32_t byte = 0; byte < 32; ++byte)
+        output->deterministic_compute_digest[byte] = uint8_t(
+            (result_words[byte / 8] >> ((byte % 8) * 8)) ^
+            hierarchy_digest[byte] ^ input.accepted_snapshot_digest[byte]);
+    return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
+}
+
+bool refresh_device_memory(memory::Input &budget) noexcept {
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes > total_bytes)
+        return false;
+    budget.free_device_bytes = free_bytes;
+    budget.total_device_bytes = total_bytes;
+    budget.static_baseline_bytes = total_bytes - free_bytes;
+    return true;
+}
+
+bool evict_workspace(sparse::Workspace &workspace, memory::Input &budget) noexcept {
+    if (workspace.basis == nullptr)
+        return true;
+    sparse::release(&workspace);
+    return refresh_device_memory(budget);
+}
+
+} // namespace
+
 uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
+    const bool trace_enabled = std::getenv("FULLMAG_FDM_GPU_TRACE_SPIN_SOLVE") != nullptr;
     const auto trace_begin = std::chrono::steady_clock::now();
     auto trace_phase = [&](const char *phase) {
-        if (std::getenv("FULLMAG_FDM_GPU_TRACE_SPIN_SOLVE") == nullptr) return;
+        if (!trace_enabled) return;
         std::fprintf(stderr, "spin_solve_phase phase=%s elapsed=%.6f\n", phase,
                      std::chrono::duration<double>(
                          std::chrono::steady_clock::now() - trace_begin).count());
@@ -1818,7 +2271,12 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         input.grid[1] == 0 || input.grid[2] == 0 || input.m_stage == nullptr ||
         !std::isfinite(input.relative_tolerance) ||
         input.relative_tolerance <= 0.0 || input.max_iterations == 0 ||
-        input.sparse_state == nullptr || input.operator_revision == 0)
+        input.sparse_state == nullptr || input.operator_revision == 0 ||
+        (input.output_mode != SolveOutputMode::FullFields &&
+         input.output_mode != SolveOutputMode::TorqueOnly &&
+         input.output_mode != SolveOutputMode::RetainEndpoint) ||
+        (input.output_mode != SolveOutputMode::FullFields &&
+         input.torque_destination == nullptr))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
     uint64_t xy = 0, cells = 0, qx_faces = 0, qy_faces = 0, qz_faces = 0;
     if (!checked_mul(input.grid[0], input.grid[1], &xy) ||
@@ -1845,6 +2303,9 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
 
     if (cells > UINT64_MAX / 3) return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
     const uint64_t unknowns = 3 * cells;
+    uint64_t retained_endpoint_bytes = 0;
+    if (!checked_mul(unknowns, 3 * sizeof(double), &retained_endpoint_bytes))
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
     uint64_t observation_count = 0, region_bytes = 0, interface_observation_bytes = 0;
     if (!checked_mul(2, cells, &observation_count) ||
         !checked_add(observation_count, input.views[2].element_count,
@@ -1859,12 +2320,45 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
                      &observation_storage_bytes))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
     auto &state=*input.sparse_state;
+    const bool previously_reusable = state.workspace_reusable;
+    state.workspace_reusable = false;
     const uint64_t interface_count=input.views[2].element_count;
     const uint64_t interface_entries=4*interface_count;
+    const bool rebuild_storage =
+        state.storage.cells != cells || state.storage.interface_count != interface_count;
+    const bool reusable_endpoint_ready =
+        input.output_mode == SolveOutputMode::RetainEndpoint &&
+        input.reusable_retained_endpoint != nullptr &&
+        input.reusable_retained_endpoint_bytes == retained_endpoint_bytes;
     const uint64_t grid_for_memory[3]{input.grid[0], input.grid[1], input.grid[2]};
-    const memory::UpperBound cold_memory = memory::estimate_upper_bound(
-        grid_for_memory, interface_count, 0, 0, 0, false);
-    if (!cold_memory.valid)
+    memory::UpperBound cached_base_cold_memory{};
+    if (state.cached_cold_memory.valid &&
+        state.cached_cold_interface_count == interface_count &&
+        state.cached_cold_grid[0] == input.grid[0] &&
+        state.cached_cold_grid[1] == input.grid[1] &&
+        state.cached_cold_grid[2] == input.grid[2]) {
+        cached_base_cold_memory = state.cached_cold_memory;
+    } else {
+        cached_base_cold_memory = memory::estimate_upper_bound(
+            grid_for_memory, interface_count, 0, 0, 0, false);
+        if (!cached_base_cold_memory.valid)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+        state.cached_cold_grid[0] = input.grid[0];
+        state.cached_cold_grid[1] = input.grid[1];
+        state.cached_cold_grid[2] = input.grid[2];
+        state.cached_cold_interface_count = interface_count;
+        state.cached_cold_memory = cached_base_cold_memory;
+    }
+    memory::UpperBound cold_memory = cached_base_cold_memory;
+    uint64_t mode_candidate_bytes = 0;
+    if (input.output_mode == SolveOutputMode::FullFields) {
+        if (!checked_add(cold_memory.candidate_bytes,
+                         sizeof(MaterializationScratch), &mode_candidate_bytes))
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    } else if (input.output_mode == SolveOutputMode::RetainEndpoint) {
+        mode_candidate_bytes = retained_endpoint_bytes;
+    }
+    if (!set_candidate_upper_bound(&cold_memory, mode_candidate_bytes))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
     memory::Input memory_input{};
     memory_input.total_device_bytes = input.total_device_bytes;
@@ -1879,15 +2373,62 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
     memory_input.workspace_limit_bytes = input.workspace_limit;
     memory_input.first_solve = input.old_accepted_bytes == 0;
     memory_input.first_required_is_conservative_upper_bound = true;
+    sparse::Operator op{};
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+        op.grid[axis] = input.grid[axis];
+        op.cell_size[axis] = input.cell_size[axis];
+    }
+    op.operator_revision = input.operator_revision;
+    // The owning context freezes the spin mask and material coefficients.
+    op.geometry_token = input.payloads[0];
+    op.measure_setup_time = false;
+
+    bool reuse_workspace = false;
+    if (previously_reusable && !rebuild_storage &&
+        input.output_mode != SolveOutputMode::FullFields &&
+        sparse::can_reuse_workspace(op, state.hierarchy, state.workspace)) {
+        memory::Input resident = memory_input;
+        resident.required_new_bytes =
+            reusable_endpoint_ready ? 0 : mode_candidate_bytes;
+        resident.phase_peak_bytes = mode_candidate_bytes;
+        resident.workspace_bytes = state.workspace.owned_bytes;
+        resident.first_solve = false;
+        resident.first_required_is_conservative_upper_bound = false;
+        // Free memory already excludes these allocations. Charge them to the
+        // whole-context limit once, and ask for free space only for a newly
+        // allocated compact endpoint.
+        uint64_t resident_bytes = resident.tracked_resident_bytes;
+        if (checked_add(resident_bytes, state.storage.owned_bytes, &resident_bytes) &&
+            checked_add(resident_bytes, state.hierarchy.owned_bytes, &resident_bytes) &&
+            checked_add(resident_bytes, state.workspace.owned_bytes, &resident_bytes)) {
+            resident.tracked_resident_bytes = resident_bytes;
+            const memory::Plan plan = memory::plan(resident);
+            if (plan.preflight == memory::Preflight::ready &&
+                plan.applicable_required_bytes <= plan.effective_limit_bytes) {
+                memory_input = resident;
+                reuse_workspace = true;
+            }
+        }
+    }
+    if (!reuse_workspace && !evict_workspace(state.workspace, memory_input))
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     output->memory_plan = memory::plan(memory_input);
     if (output->memory_plan.preflight != memory::Preflight::ready)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
     const uint64_t resolved_device_budget_bytes =
         output->memory_plan.effective_limit_bytes;
-    if(state.storage.cells!=cells || state.storage.interface_count!=interface_count) {
+    if (rebuild_storage) {
         release(state);
+        state.cached_cold_grid[0] = input.grid[0];
+        state.cached_cold_grid[1] = input.grid[1];
+        state.cached_cold_grid[2] = input.grid[2];
+        state.cached_cold_interface_count = interface_count;
+        state.cached_cold_memory = cached_base_cold_memory;
         auto &s=state.storage; s.cells=cells; s.interface_count=interface_count;
         s.interface_nonzeros=interface_entries;
+        s.initial_residual_blocks = sparse::initial_residual_blocks();
+        const uint64_t extra_digest_words = s.initial_residual_blocks == 0 ? 0 :
+            s.initial_residual_blocks + memory::kInitialResidualExtraWords;
         uint64_t owned=0;
         auto alloc=[&](void **pointer,uint64_t count,uint64_t element)->bool {
             uint64_t bytes=0; if(!checked_mul(count,element,&bytes) ||
@@ -1904,7 +2445,8 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
            !alloc(reinterpret_cast<void**>(&s.interface_record_indices),interface_entries,sizeof(uint32_t)) ||
            !alloc(reinterpret_cast<void**>(&s.interface_roles),interface_entries,sizeof(uint8_t)) ||
            !alloc(reinterpret_cast<void**>(&s.interface_blocks_soa),9*interface_entries,sizeof(double)) ||
-           !alloc(reinterpret_cast<void**>(&s.digest_accumulator),5,sizeof(unsigned long long))) {
+           !alloc(reinterpret_cast<void**>(&s.digest_accumulator),
+                  5 + extra_digest_words, sizeof(unsigned long long))) {
             release(state); return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
         }
         s.owned_bytes=owned;
@@ -1964,78 +2506,315 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
     candidate.qz_values = 3 * qz_faces;
     candidate.observation_count = observation_count;
     candidate.interface_observation_count = input.views[2].element_count;
-    uint64_t candidate_double_values = 0;
-    if (!checked_add(21 * cells,
-                     candidate.qx_values + candidate.qy_values + candidate.qz_values,
+    uint64_t candidate_cell_values = 0, candidate_face_values = 0;
+    uint64_t candidate_double_values = 0, full_candidate_bytes = 0;
+    if (!checked_mul(21, cells, &candidate_cell_values) ||
+        !checked_add(candidate.qx_values, candidate.qy_values,
+                     &candidate_face_values) ||
+        !checked_add(candidate_face_values, candidate.qz_values,
+                     &candidate_face_values) ||
+        !checked_add(candidate_cell_values, candidate_face_values,
                      &candidate_double_values) ||
-        !checked_mul(candidate_double_values, sizeof(double), &candidate.owned_bytes) ||
-        !checked_add(candidate.owned_bytes, observation_storage_bytes,
-                     &candidate.owned_bytes)) {
+        !checked_mul(candidate_double_values, sizeof(double), &full_candidate_bytes) ||
+        !checked_add(full_candidate_bytes, observation_storage_bytes,
+                     &full_candidate_bytes))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
-    }
+    candidate.owned_bytes = input.output_mode == SolveOutputMode::FullFields
+        ? full_candidate_bytes
+        : input.output_mode == SolveOutputMode::RetainEndpoint
+            ? retained_endpoint_bytes : 0;
     auto &s=state.storage;
-    if(cudaMemsetAsync(s.digest_accumulator,0,5*sizeof(unsigned long long),input.stream)!=cudaSuccess ||
-       cudaMemsetAsync(s.solution_soa,0,unknowns*sizeof(double),input.stream)!=cudaSuccess) {
+    const bool reuse_trial_solution = input.reuse_trial_solution && !rebuild_storage;
+    const bool use_accepted_seed = !reuse_trial_solution &&
+        input.accepted_seed[0] != nullptr && input.accepted_seed[1] != nullptr &&
+        input.accepted_seed[2] != nullptr;
+    const auto clear_solution = [&]() {
+        return cudaMemsetAsync(s.solution_soa, 0, unknowns * sizeof(double), input.stream);
+    };
+    if (cudaMemsetAsync(s.digest_accumulator, 0,
+                        5 * sizeof(unsigned long long), input.stream) != cudaSuccess ||
+        (!reuse_trial_solution && !use_accepted_seed && clear_solution() != cudaSuccess)) {
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
-    const uint32_t blocks=uint32_t((cells+255)/256>65535?65535:(cells+255)/256);
-    assemble_sparse_cells_kernel<<<blocks,256,0,input.stream>>>(input,s.active,
-        s.spin_conductivity,s.local_block_soa,s.rhs_soa,s.digest_accumulator);
+    if (use_accepted_seed) {
+        const uint64_t component_bytes = cells * sizeof(double);
+        for (uint32_t component = 0; component < 3; ++component) {
+            if (cudaMemcpyAsync(s.solution_soa + component * cells, input.accepted_seed[component],
+                                component_bytes, cudaMemcpyDeviceToDevice, input.stream) != cudaSuccess)
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+            ++output->state_d2d_count;
+            output->state_d2d_bytes += component_bytes;
+        }
+    }
+    const uint32_t blocks = static_cast<uint32_t>(
+        std::min<uint64_t>(65535, (cells + kDigestThreads - 1) / kDigestThreads));
+    const bool reuse_static_assembly =
+        !rebuild_storage &&
+        state.static_assembly_valid &&
+        state.static_operator_revision == input.operator_revision &&
+        state.static_geometry_token == input.payloads[0] &&
+        state.static_accepted_jx == input.accepted_jx &&
+        state.static_accepted_jy == input.accepted_jy &&
+        state.static_accepted_jz == input.accepted_jz &&
+        state.static_accepted_delta_v == input.accepted_interface_delta_trace_v &&
+        std::memcmp(state.static_snapshot_digest, input.accepted_snapshot_digest, 32) == 0;
+    if (reuse_static_assembly) {
+        update_dynamic_sparse_cells_kernel<<<blocks, kDigestThreads, 0, input.stream>>>(
+            input, s.active, s.local_block_soa, s.rhs_soa,
+            state.static_rhs_valid, state.has_dirichlet_boundary,
+            s.digest_accumulator);
+    } else {
+        assemble_sparse_cells_kernel<<<blocks, kDigestThreads, 0, input.stream>>>(
+            input, s.active, s.spin_conductivity, s.local_block_soa, s.rhs_soa,
+            s.digest_accumulator);
+    }
     if(interface_entries) assemble_sparse_interfaces_kernel<<<uint32_t((interface_entries+255)/256),256,0,input.stream>>>(
         input,s.interface_record_indices,s.interface_roles,interface_entries,s.interface_blocks_soa);
-    unsigned long long digest_words[5]{};
-    if(cudaPeekAtLastError()!=cudaSuccess || cudaMemcpyAsync(digest_words,s.digest_accumulator,
-        sizeof(digest_words),cudaMemcpyDeviceToHost,input.stream)!=cudaSuccess ||
-       cudaStreamSynchronize(input.stream)!=cudaSuccess) {
+    if (cudaPeekAtLastError() != cudaSuccess)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    }
-    if(digest_words[4]!=0) return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
-    trace_phase("assembly_and_digest");
-    sparse::Operator op{};
-    for(uint32_t a=0;a<3;++a){op.grid[a]=input.grid[a];op.cell_size[a]=input.cell_size[a];}
     op.active=s.active; op.spin_conductivity=s.spin_conductivity;
     op.local_block_soa=s.local_block_soa; op.rhs_soa=s.rhs_soa;
     op.solution_soa=s.solution_soa;
     op.interface_row_offsets=interface_entries?s.interface_row_offsets:nullptr;
     op.interface_columns=interface_entries?s.interface_columns:nullptr;
     op.interface_blocks_soa=interface_entries?s.interface_blocks_soa:nullptr;
-    op.interface_nonzeros=interface_entries; op.operator_revision=input.operator_revision;
+    op.interface_nonzeros=interface_entries;
     op.resident_external_bytes=input.resident_external_bytes+s.owned_bytes;
     op.resolved_device_budget_bytes = resolved_device_budget_bytes;
-    for(uint32_t i=0;i<32;++i) op.operator_digest[i]=uint8_t(
-        (digest_words[i / 8] >> ((i % 8) * 8)) ^
-        (input.operator_revision >> (i % 8)) ^ (0x5d+i*17));
-    sparse::BuildMetrics build{};
-    const bool was_cached=state.hierarchy.valid && state.hierarchy.operator_revision==op.operator_revision &&
-        std::memcmp(state.hierarchy.operator_digest,op.operator_digest,32)==0;
-    uint32_t status=sparse::prepare(op,input.stream,&state.hierarchy,&state.workspace,&build);
-    trace_phase(was_cached ? "sparse_prepare_cache_hit" : "sparse_prepare_build");
-    if(status!=0)return status==2?FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY:FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
-    if (was_cached) {
-        uint64_t retained_coarse_cells = 0;
-        for (uint32_t level = 1; level < state.hierarchy.level_count; ++level)
-            retained_coarse_cells += state.hierarchy.levels[level].cells;
-        const memory::UpperBound warm_memory = memory::estimate_upper_bound(
-            grid_for_memory, interface_count, state.storage.owned_bytes,
-            state.hierarchy.owned_bytes, retained_coarse_cells, true);
-        if (!warm_memory.valid)
-            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
-        memory::Input warm_input = memory_input;
-        warm_input.required_new_bytes = std::max(
-            warm_memory.workspace_bytes, warm_memory.candidate_bytes);
-        warm_input.phase_peak_bytes = warm_memory.phase_peak_bytes;
-        warm_input.workspace_bytes = warm_memory.workspace_bytes;
-        warm_input.first_solve = false;
-        warm_input.first_required_is_conservative_upper_bound = false;
-        const memory::Plan exact_warm_plan = memory::plan(warm_input);
-        if (exact_warm_plan.preflight != memory::Preflight::ready)
-            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
-        output->memory_plan = exact_warm_plan;
+    const bool probe_seed = (reuse_trial_solution || use_accepted_seed) &&
+        s.initial_residual_blocks != 0 && input.relative_tolerance < 1.0;
+    if (probe_seed && sparse::enqueue_initial_residual(
+            op, input.stream, s.initial_residual_blocks,
+            reinterpret_cast<double *>(s.digest_accumulator + 5)) != cudaSuccess)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+
+    // Return the optional probe and the assembly digest in one control read.
+    AssemblyResult assembly{};
+    const size_t assembly_bytes = probe_seed ? sizeof(assembly) : sizeof(assembly.digest);
+    if (cudaMemcpyAsync(&assembly, s.digest_accumulator, assembly_bytes,
+                        cudaMemcpyDeviceToHost, input.stream) != cudaSuccess ||
+        cudaStreamSynchronize(input.stream) != cudaSuccess)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+    if ((assembly.digest[4] & kDigestFlagNonFinite) != 0)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
+    if (!reuse_static_assembly) {
+        state.static_assembly_valid = true;
+        state.static_rhs_valid = (assembly.digest[4] & kDigestFlagRhsDependsOnM) == 0;
+        state.has_dirichlet_boundary =
+            (assembly.digest[4] & kDigestFlagHasDirichletBoundary) != 0;
+        state.static_operator_revision = input.operator_revision;
+        state.static_geometry_token = input.payloads[0];
+        state.static_accepted_jx = input.accepted_jx;
+        state.static_accepted_jy = input.accepted_jy;
+        state.static_accepted_jz = input.accepted_jz;
+        state.static_accepted_delta_v = input.accepted_interface_delta_trace_v;
+        std::memcpy(state.static_snapshot_digest, input.accepted_snapshot_digest, 32);
     }
-    if(was_cached) ++state.hierarchy_cache_hit_count; else ++state.hierarchy_build_count;
+    trace_phase("assembly_and_digest");
+
+    for (uint32_t i = 0; i < 32; ++i)
+        op.operator_digest[i] = uint8_t(
+            (assembly.digest[i / 8] >> ((i % 8) * 8)) ^
+            (input.operator_revision >> (i % 8)) ^ (0x5d + i * 17));
+    const bool seed_converged = probe_seed &&
+        std::isfinite(assembly.initial_relative_residual) &&
+        assembly.initial_relative_residual <= input.relative_tolerance;
+    sparse::BuildMetrics build{};
     sparse::SolveMetrics metrics{};
-    status=sparse::solve(op,input.stream,state.hierarchy,state.workspace,input.relative_tolerance,input.max_iterations,&metrics);
+    bool was_cached = false;
+    bool retry_cold = false;
+    bool cold_reset_failed = false;
+    uint32_t status = 0;
+    if (seed_converged) {
+        build.fine_unknowns = unknowns;
+        metrics.reason = sparse::ConvergenceReason::converged;
+        metrics.relative_residual = assembly.initial_relative_residual;
+        if (!checked_add(op.resident_external_bytes, state.hierarchy.owned_bytes,
+                         &metrics.peak_device_bytes) ||
+            !checked_add(metrics.peak_device_bytes, state.workspace.owned_bytes,
+                         &metrics.peak_device_bytes))
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+
+        if (!reuse_workspace) {
+            const uint64_t new_endpoint_bytes =
+                reusable_endpoint_ready ? 0 : mode_candidate_bytes;
+            memory_input.workspace_bytes = 0;
+            memory_input.first_required_is_conservative_upper_bound = false;
+            if (!checked_add(new_endpoint_bytes, rebuild_storage ? s.owned_bytes : 0,
+                             &memory_input.required_new_bytes) ||
+                !checked_add(s.owned_bytes, state.hierarchy.owned_bytes,
+                             &memory_input.phase_peak_bytes) ||
+                !checked_add(memory_input.phase_peak_bytes, mode_candidate_bytes,
+                             &memory_input.phase_peak_bytes))
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+            output->memory_plan = memory::plan(memory_input);
+            if (output->memory_plan.preflight != memory::Preflight::ready)
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+        }
+        trace_phase("sparse_seed_accepted");
+    } else {
+        const bool same_hierarchy_geometry =
+            state.hierarchy.valid &&
+            state.hierarchy.operator_revision == op.operator_revision &&
+            state.hierarchy.geometry_token == op.geometry_token &&
+            state.hierarchy.fine_grid[0] == op.grid[0] &&
+            state.hierarchy.fine_grid[1] == op.grid[1] &&
+            state.hierarchy.fine_grid[2] == op.grid[2] &&
+            state.hierarchy.cell_size[0] == op.cell_size[0] &&
+            state.hierarchy.cell_size[1] == op.cell_size[1] &&
+            state.hierarchy.cell_size[2] == op.cell_size[2];
+        const bool exact_digest_hit =
+            same_hierarchy_geometry &&
+            std::memcmp(state.hierarchy.operator_digest, op.operator_digest, 32) == 0;
+        const bool transactional_mode =
+            input.output_mode != SolveOutputMode::FullFields;
+        const bool has_resident_workspace =
+            sparse::can_reuse_workspace(op, state.hierarchy, state.workspace);
+
+        // Auto-refresh threshold: coarse AMG diagonals stay reused across
+        // transactional stages while apply_fine and fine Z-line / block-Jacobi
+        // smoothing evaluate the exact current A(m). Exceeding 8 GMRES
+        // iterations arms a coarse refresh on the next non-converged stage.
+        constexpr uint64_t kStaleAmgRefreshIterationThreshold = 8;
+
+        bool used_stale_hierarchy =
+            transactional_mode &&
+            same_hierarchy_geometry &&
+            !exact_digest_hit &&
+            !state.force_hierarchy_refresh &&
+            has_resident_workspace;
+        if (used_stale_hierarchy) {
+            op.allow_stale_hierarchy = true;
+            was_cached = true;
+            build.fine_unknowns = unknowns;
+            build.coarse_unknowns =
+                state.hierarchy.levels[state.hierarchy.level_count - 1].cells * 3;
+            build.level_count = state.hierarchy.level_count;
+            trace_phase("sparse_prepare_stale_reuse");
+        } else {
+            op.allow_stale_hierarchy = false;
+            was_cached = exact_digest_hit;
+            status = sparse::prepare(
+                op, input.stream, &state.hierarchy, &state.workspace, &build);
+            trace_phase(was_cached ? "sparse_prepare_cache_hit" :
+                        build.refreshed_fixed_geometry ? "sparse_prepare_refresh" :
+                                                         "sparse_prepare_build");
+            if (status != 0)
+                return status == 2 ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY
+                                   : FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+            state.force_hierarchy_refresh = false;
+        }
+        if (was_cached && !reuse_workspace) {
+            uint64_t retained_coarse_cells = 0;
+            for (uint32_t level = 1; level < state.hierarchy.level_count; ++level)
+                retained_coarse_cells += state.hierarchy.levels[level].cells;
+            memory::UpperBound warm_memory = memory::estimate_upper_bound(
+                grid_for_memory, interface_count, state.storage.owned_bytes,
+                state.hierarchy.owned_bytes, retained_coarse_cells, true);
+            if (!warm_memory.valid ||
+                !set_candidate_upper_bound(&warm_memory, mode_candidate_bytes))
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+            memory::Input warm_input = memory_input;
+            const uint64_t new_candidate_bytes =
+                reusable_endpoint_ready ? 0 : warm_memory.candidate_bytes;
+            warm_input.required_new_bytes = std::max(
+                warm_memory.workspace_bytes, new_candidate_bytes);
+            warm_input.phase_peak_bytes = warm_memory.phase_peak_bytes;
+            warm_input.workspace_bytes = warm_memory.workspace_bytes;
+            warm_input.first_solve = false;
+            warm_input.first_required_is_conservative_upper_bound = false;
+            const memory::Plan exact_warm_plan = memory::plan(warm_input);
+            if (exact_warm_plan.preflight != memory::Preflight::ready)
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+            output->memory_plan = exact_warm_plan;
+        }
+        const auto solve = [&](sparse::SolveMetrics &solve_metrics) {
+            return sparse::solve(op, input.stream, state.hierarchy, state.workspace,
+                                 input.relative_tolerance, input.max_iterations,
+                                 &solve_metrics);
+        };
+        status = solve(metrics);
+        if (used_stale_hierarchy && status != 0 &&
+            metrics.forbidden_transfer_bytes == 0 &&
+            (metrics.reason == sparse::ConvergenceReason::maximum_iterations ||
+             metrics.reason == sparse::ConvergenceReason::non_finite)) {
+            // Refresh stale coarse diagonals immediately before retrying.
+            const auto stale_attempt = metrics;
+            op.allow_stale_hierarchy = false;
+            sparse::BuildMetrics refresh_build{};
+            const uint32_t refresh_status = sparse::prepare(
+                op, input.stream, &state.hierarchy, &state.workspace, &refresh_build);
+            if (refresh_status == 0) {
+                build = refresh_build;
+                used_stale_hierarchy = false;
+                was_cached = false;
+                state.force_hierarchy_refresh = false;
+                metrics = {};
+                status = solve(metrics);
+                output->failed_warm_iterations += stale_attempt.iterations;
+                metrics.amg_applications += stale_attempt.amg_applications;
+                metrics.control_transfer_count += stale_attempt.control_transfer_count;
+                metrics.control_transfer_bytes += stale_attempt.control_transfer_bytes;
+                metrics.control_host_sync_count += stale_attempt.control_host_sync_count;
+                metrics.solve_milliseconds += stale_attempt.solve_milliseconds;
+                metrics.peak_device_bytes =
+                    std::max(metrics.peak_device_bytes, stale_attempt.peak_device_bytes);
+            }
+        }
+        if (used_stale_hierarchy && status == 0 &&
+            metrics.iterations > kStaleAmgRefreshIterationThreshold) {
+            state.force_hierarchy_refresh = true;
+        }
+        retry_cold = (reuse_trial_solution || use_accepted_seed) && status != 0 &&
+            metrics.forbidden_transfer_bytes == 0 &&
+            (metrics.reason == sparse::ConvergenceReason::maximum_iterations ||
+             metrics.reason == sparse::ConvergenceReason::non_finite);
+        cold_reset_failed = retry_cold && clear_solution() != cudaSuccess;
+        if (retry_cold && !cold_reset_failed) {
+            const auto warm = metrics;
+            metrics = {};
+            status = solve(metrics);
+            output->failed_warm_iterations += warm.iterations;
+            metrics.amg_applications += warm.amg_applications;
+            metrics.control_transfer_count += warm.control_transfer_count;
+            metrics.control_transfer_bytes += warm.control_transfer_bytes;
+            metrics.control_host_sync_count += warm.control_host_sync_count;
+            metrics.solve_milliseconds += warm.solve_milliseconds;
+            metrics.peak_device_bytes = std::max(metrics.peak_device_bytes, warm.peak_device_bytes);
+        }
+        if (was_cached) {
+            ++state.hierarchy_cache_hit_count;
+            if (used_stale_hierarchy) ++state.hierarchy.cache_hits;
+        } else {
+            ++state.hierarchy_build_count;
+        }
+    }
     trace_phase("sparse_solve");
+    if (trace_enabled) {
+        std::fprintf(stderr,
+                     "spin_gmres seed=%s cold_retry=%u iterations=%llu "
+                     "failed_warm_iterations=%llu residual=%.17g device_ms=%.6f "
+                     "workspace_bytes=%llu reused_workspace=%u\n",
+                     reuse_trial_solution ? "trial" : use_accepted_seed ? "accepted" : "zero",
+                     retry_cold && !cold_reset_failed ? 1u : 0u,
+                     static_cast<unsigned long long>(metrics.iterations),
+                     static_cast<unsigned long long>(output->failed_warm_iterations),
+                     metrics.relative_residual, metrics.solve_milliseconds,
+                     static_cast<unsigned long long>(state.workspace.owned_bytes),
+                     reuse_workspace && !seed_converged ? 1u : 0u);
+    }
+    const uint64_t solve_control_transfers =
+        build.control_transfer_count + metrics.control_transfer_count + 1;
+    const uint64_t solve_control_bytes =
+        build.control_transfer_bytes + metrics.control_transfer_bytes + assembly_bytes;
+    const uint64_t solve_control_syncs =
+        build.control_host_sync_count + metrics.control_host_sync_count + 1;
+    output->control_d2h_count = solve_control_transfers;
+    output->control_d2h_bytes = solve_control_bytes;
+    output->control_host_sync_count = solve_control_syncs;
+    output->transfer_count = solve_control_transfers;
+    output->transfer_bytes = solve_control_bytes;
+    output->peak_bytes = metrics.peak_device_bytes;
     if (metrics.forbidden_transfer_bytes != 0) {
         output->forbidden_transfer_bytes = metrics.forbidden_transfer_bytes;
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_STRICT_GPU_RESIDENCY_VIOLATION;
@@ -2043,176 +2822,373 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
     if(status!=0 || metrics.reason!=sparse::ConvergenceReason::converged) {
         output->iterations=metrics.iterations; output->reason=FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_MAX_ITERATIONS;
         output->algebraic_residual=metrics.relative_residual;
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_NONCONVERGED;
+        return cold_reset_failed ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR
+                                 : FULLMAG_FDM_GPU_TRANSPORT_ERROR_NONCONVERGED;
     }
     const uint64_t solve_peak_bytes = metrics.peak_device_bytes;
-    sparse::release(&state.workspace);
+    uint64_t materialization_bytes = 0;
     uint64_t materialization_peak_bytes = 0;
-    if (!checked_add(input.resident_external_bytes, s.owned_bytes,
+    if (!checked_add(s.owned_bytes, state.hierarchy.owned_bytes, &materialization_bytes) ||
+        !checked_add(materialization_bytes, candidate.owned_bytes, &materialization_bytes) ||
+        (input.output_mode == SolveOutputMode::FullFields &&
+         !checked_add(materialization_bytes, sizeof(MaterializationScratch),
+                      &materialization_bytes)) ||
+        !checked_add(input.resident_external_bytes, materialization_bytes,
                      &materialization_peak_bytes) ||
-        !checked_add(materialization_peak_bytes, state.hierarchy.owned_bytes,
-                     &materialization_peak_bytes) ||
-        !checked_add(materialization_peak_bytes, candidate.owned_bytes,
-                     &materialization_peak_bytes) ||
-        materialization_peak_bytes > resolved_device_budget_bytes)
+        materialization_peak_bytes > resolved_device_budget_bytes) {
+        sparse::release(&state.workspace);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
-    const bool buffers_ok =
-        allocate_zero(&candidate.mu_x, cells, input.stream) &&
-        allocate_zero(&candidate.mu_y, cells, input.stream) &&
-        allocate_zero(&candidate.mu_z, cells, input.stream) &&
-        allocate_zero(&candidate.qx, candidate.qx_values, input.stream) &&
-        allocate_zero(&candidate.qy, candidate.qy_values, input.stream) &&
-        allocate_zero(&candidate.qz, candidate.qz_values, input.stream) &&
-        allocate_zero(&candidate.reaction_sf, unknowns, input.stream) &&
-        allocate_zero(&candidate.reaction_j, unknowns, input.stream) &&
-        allocate_zero(&candidate.reaction_phi, unknowns, input.stream) &&
-        allocate_zero(&candidate.torque_volume, unknowns, input.stream) &&
-        allocate_zero(&candidate.torque_surface, unknowns, input.stream) &&
-        allocate_zero(&candidate.torque_total, unknowns, input.stream) &&
-        allocate_bytes(reinterpret_cast<void **>(&candidate.cell_region_ids),
-                       region_bytes) &&
-        (region_bytes == 0 ||
-         cudaMemsetAsync(candidate.cell_region_ids, 0, region_bytes,
-                         input.stream) == cudaSuccess) &&
-        allocate_bytes(
-            reinterpret_cast<void **>(&candidate.interface_observations),
-            interface_observation_bytes) &&
-        (interface_observation_bytes == 0 ||
-         cudaMemsetAsync(candidate.interface_observations, 0,
-                         interface_observation_bytes, input.stream) == cudaSuccess);
-    if (!buffers_ok) {
-        release(candidate);
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
     }
-    MaterializationDiagnostics diagnostics{};
-    MaterializationDiagnostics *device_diagnostics = nullptr;
-    if (cudaMalloc(reinterpret_cast<void **>(&device_diagnostics),
-                   sizeof(MaterializationDiagnostics)) != cudaSuccess) {
-        release(candidate);
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
-    }
-    materialize_kernel<<<blocks,256,0,input.stream>>>(
-        input, s.solution_soa, s.rhs_soa, candidate, device_diagnostics,0);
-    for (uint32_t axis = 0; axis < 3; ++axis) {
-        const uint64_t faces = axis == 0 ? qx_faces : axis == 1 ? qy_faces : qz_faces;
-        const uint32_t face_blocks = uint32_t(
-            (faces + 255) / 256 > 65535 ? 65535 : (faces + 255) / 256);
-        materialize_faces_kernel<<<face_blocks,256,0,input.stream>>>(
-            input, s.solution_soa, candidate, axis);
-    }
-    if (interface_count != 0) {
-        const uint32_t interface_blocks = uint32_t(
-            (interface_count + 255) / 256 > 65535
-                ? 65535 : (interface_count + 255) / 256);
-        materialize_interfaces_kernel<<<interface_blocks,256,0,input.stream>>>(
-            input, s.solution_soa, candidate);
-        try {
-            thrust::sort(thrust::cuda::par.on(input.stream),
-                         candidate.interface_observations,
-                         candidate.interface_observations + interface_count,
-                         ObservationIdentityLess{});
-        } catch (...) {
-            cudaFree(device_diagnostics);
-            release(candidate);
+
+    uint64_t overlapping_peak = 0;
+    bool keep_workspace = input.output_mode != SolveOutputMode::FullFields &&
+        state.workspace.owned_bytes != 0 &&
+        checked_add(materialization_peak_bytes, state.workspace.owned_bytes,
+                    &overlapping_peak);
+    if (keep_workspace && !reuse_workspace && candidate.owned_bytes != 0) {
+        // The first overlap check occurs with the new workspace already live.
+        // Account for all residents under the context limit, and charge only
+        // a newly allocated endpoint against the card's current free memory.
+        memory::Input overlap = memory_input;
+        overlap.tracked_resident_bytes =
+            overlapping_peak - candidate.owned_bytes - input.old_accepted_bytes;
+        overlap.required_new_bytes =
+            reusable_endpoint_ready ? 0 : candidate.owned_bytes;
+        overlap.phase_peak_bytes = candidate.owned_bytes;
+        overlap.workspace_bytes = state.workspace.owned_bytes;
+        overlap.first_required_is_conservative_upper_bound = false;
+        if (!refresh_device_memory(overlap))
             return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        const memory::Plan plan = memory::plan(overlap);
+        keep_workspace = plan.preflight == memory::Preflight::ready;
+        if (keep_workspace)
+            output->memory_plan = plan;
+    }
+    if (keep_workspace)
+        materialization_peak_bytes = overlapping_peak;
+    else
+        sparse::release(&state.workspace);
+
+    auto record_state_metrics = [&]() {
+        output->amg_apply_count = metrics.amg_applications;
+        output->fine_unknowns = build.fine_unknowns;
+        output->coarse_unknowns = build.coarse_unknowns;
+        output->hierarchy_levels = build.level_count;
+        output->hierarchy_build_count = !seed_converged && !was_cached ? 1 : 0;
+        output->cache_hit_count = was_cached ? 1 : 0;
+        state.amg_apply_count += metrics.amg_applications;
+        state.fine_unknown_count = build.fine_unknowns;
+        state.coarse_unknown_count = build.coarse_unknowns;
+        state.hierarchy_levels = build.level_count;
+        // The endpoint identity describes the current operator, even when its
+        // initial iterate converged without preparing a matching hierarchy.
+        std::memcpy(state.hierarchy_digest, op.operator_digest, 32);
+        std::memcpy(output->hierarchy_digest, op.operator_digest, 32);
+        output->forbidden_transfer_bytes = metrics.forbidden_transfer_bytes;
+    };
+
+    if (input.output_mode != SolveOutputMode::FullFields) {
+        const uint64_t vector_bytes = unknowns * sizeof(double);
+        const bool retain_endpoint =
+            input.output_mode == SolveOutputMode::RetainEndpoint;
+        if (retain_endpoint &&
+            cudaMemsetAsync(s.digest_accumulator, 0,
+                            5 * sizeof(unsigned long long), input.stream) !=
+                cudaSuccess)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+
+        materialize_torque_volume_kernel<<<blocks, 256, 0, input.stream>>>(
+            input, s.solution_soa, input.torque_destination);
+        if (interface_count != 0) {
+            const uint32_t interface_blocks = static_cast<uint32_t>(
+                (interface_count + 255) / 256 > 65535
+                    ? 65535 : (interface_count + 255) / 256);
+            for (uint32_t axis = 0; axis < 3; ++axis)
+                add_mixing_torque_axis_kernel<<<interface_blocks, 256, 0,
+                                                input.stream>>>(
+                    input, s.solution_soa, input.torque_destination, axis);
         }
+
+        MaterializationDiagnostics diagnostics{};
+        if (retain_endpoint) {
+            const uint64_t closure_elements = cells > interface_count
+                ? cells : interface_count;
+            const uint64_t closure_grid =
+                (closure_elements + kClosureThreads - 1) / kClosureThreads;
+            const uint32_t closure_blocks = static_cast<uint32_t>(
+                closure_grid > 65535 ? 65535 : closure_grid);
+            auto *device_diagnostics = reinterpret_cast<
+                MaterializationDiagnostics *>(s.digest_accumulator);
+            measure_compact_closure_kernel<<<closure_blocks, kClosureThreads, 0,
+                                             input.stream>>>(
+                input, s.solution_soa, input.torque_destination,
+                device_diagnostics);
+            if (cudaPeekAtLastError() != cudaSuccess ||
+                cudaMemcpyAsync(&diagnostics, device_diagnostics,
+                                sizeof(diagnostics), cudaMemcpyDeviceToHost,
+                                input.stream) != cudaSuccess ||
+                cudaStreamSynchronize(input.stream) != cudaSuccess)
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        }
+
+        if (cudaMemsetAsync(s.digest_accumulator, 0,
+                            5 * sizeof(unsigned long long), input.stream) !=
+            cudaSuccess)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        const double *digest_fields[] = {
+            s.rhs_soa, s.solution_soa, input.torque_destination};
+        const uint64_t digest_counts[] = {unknowns, unknowns, unknowns};
+        for (uint64_t domain = 0; domain < 3; ++domain) {
+            const uint32_t field_blocks = static_cast<uint32_t>(
+                (digest_counts[domain] + 255) / 256 > 65535
+                    ? 65535 : (digest_counts[domain] + 255) / 256);
+            hash_fp64_result_kernel<<<field_blocks, kDigestThreads, 0, input.stream>>>(
+                digest_fields[domain], digest_counts[domain], domain,
+                s.digest_accumulator);
+        }
+        unsigned long long result_words[5]{};
+        if (cudaPeekAtLastError() != cudaSuccess ||
+            cudaMemcpyAsync(result_words, s.digest_accumulator,
+                            sizeof(result_words), cudaMemcpyDeviceToHost,
+                            input.stream) != cudaSuccess ||
+            cudaStreamSynchronize(input.stream) != cudaSuccess ||
+            result_words[4] != 0)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        if (input.test_failure_boundary == 60)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+
+        if (retain_endpoint) {
+            bool adopted_reusable = false;
+            if (reusable_endpoint_ready) {
+                candidate.retained_endpoint = input.reusable_retained_endpoint;
+                adopted_reusable = true;
+            } else {
+                auto **endpoint_address =
+                    reinterpret_cast<void **>(&candidate.retained_endpoint);
+                cudaError_t allocation =
+                    cudaMalloc(endpoint_address, retained_endpoint_bytes);
+                if (allocation == cudaErrorMemoryAllocation && keep_workspace) {
+                    // Another CUDA context can consume free memory after preflight.
+                    // Retry only allocation failure with the scratch released.
+                    (void)cudaGetLastError();
+                    materialization_peak_bytes -= state.workspace.owned_bytes;
+                    sparse::release(&state.workspace);
+                    allocation =
+                        cudaMalloc(endpoint_address, retained_endpoint_bytes);
+                }
+                if (allocation != cudaSuccess)
+                    return allocation == cudaErrorMemoryAllocation
+                        ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY
+                        : FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+            }
+            const cudaError_t copy_m = cudaMemcpyAsync(
+                candidate.retained_endpoint, input.m_stage, vector_bytes,
+                cudaMemcpyDeviceToDevice, input.stream);
+            const cudaError_t copy_rhs = copy_m == cudaSuccess
+                ? cudaMemcpyAsync(candidate.retained_endpoint + unknowns,
+                                  s.rhs_soa, vector_bytes,
+                                  cudaMemcpyDeviceToDevice, input.stream)
+                : copy_m;
+            const cudaError_t copy_solution = copy_rhs == cudaSuccess
+                ? cudaMemcpyAsync(candidate.retained_endpoint + 2 * unknowns,
+                                  s.solution_soa, vector_bytes,
+                                  cudaMemcpyDeviceToDevice, input.stream)
+                : copy_rhs;
+            if (copy_solution != cudaSuccess ||
+                cudaStreamSynchronize(input.stream) != cudaSuccess) {
+                if (adopted_reusable) candidate.retained_endpoint = nullptr;
+                release(candidate);
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+            }
+            output->reused_retained_endpoint = adopted_reusable;
+            output->state_d2d_count += 3;
+            output->state_d2d_bytes += retained_endpoint_bytes;
+        }
+
+        output->buffers = candidate;
+        output->iterations = metrics.iterations;
+        output->reason = FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED;
+        output->algebraic_residual = metrics.relative_residual;
+        output->local_balance = metrics.relative_residual;
+        output->global_balance = metrics.relative_residual;
+        if (retain_endpoint) {
+            output->interface_balance = closure_ratio(
+                diagnostics.interface_error_bits,
+                diagnostics.interface_scale_bits);
+            output->torque_balance = closure_ratio(
+                diagnostics.torque_error_bits, diagnostics.torque_scale_bits);
+        }
+        output->control_d2h_count = solve_control_transfers + 1 + retain_endpoint;
+        output->control_d2h_bytes = solve_control_bytes +
+            sizeof(result_words) + (retain_endpoint ? sizeof(diagnostics) : 0);
+        output->transfer_count = output->control_d2h_count;
+        output->transfer_bytes = output->control_d2h_bytes;
+        output->control_host_sync_count =
+            solve_control_syncs + 1 + retain_endpoint + retain_endpoint;
+        output->peak_bytes = solve_peak_bytes > materialization_peak_bytes
+            ? solve_peak_bytes : materialization_peak_bytes;
+        record_state_metrics();
+        bool digest_nonzero = false;
+        for (uint32_t byte = 0; byte < 32; ++byte) {
+            output->deterministic_compute_digest[byte] = uint8_t(
+                (result_words[byte / 8] >> ((byte % 8) * 8)) ^
+                op.operator_digest[byte] ^
+                input.accepted_snapshot_digest[byte]);
+            digest_nonzero = digest_nonzero ||
+                output->deterministic_compute_digest[byte] != 0;
+        }
+        if (!digest_nonzero) output->deterministic_compute_digest[31] = 1;
+        state.workspace_reusable = state.workspace.owned_bytes != 0;
+        trace_phase(retain_endpoint ? "retained_endpoint" : "torque_only");
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
     }
-    materialize_kernel<<<1,1,0,input.stream>>>(
-        input, s.solution_soa, s.rhs_soa, candidate, device_diagnostics,2);
-    if (cudaPeekAtLastError() != cudaSuccess ||
-        cudaStreamSynchronize(input.stream) != cudaSuccess) {
-        cudaFree(device_diagnostics); release(candidate);
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    }
-    if (cudaMemcpyAsync(&diagnostics, device_diagnostics, sizeof(diagnostics),
-                        cudaMemcpyDeviceToHost, input.stream) != cudaSuccess ||
-        cudaStreamSynchronize(input.stream) != cudaSuccess) {
-        cudaFree(device_diagnostics); release(candidate);
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    }
-    cudaFree(device_diagnostics);
-    if (cudaMemsetAsync(s.digest_accumulator, 0,
-                        5 * sizeof(unsigned long long), input.stream) != cudaSuccess) {
-        release(candidate);
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    }
-    const uint32_t digest_blocks = uint32_t(
-        (unknowns + 255) / 256 > 65535 ? 65535 : (unknowns + 255) / 256);
-    const double *digest_fields[] = {
-        s.rhs_soa, s.solution_soa, candidate.qx, candidate.qy, candidate.qz,
-        candidate.reaction_sf, candidate.reaction_j, candidate.reaction_phi,
-        candidate.torque_volume, candidate.torque_surface, candidate.torque_total};
-    const uint64_t digest_counts[] = {
-        unknowns, unknowns, candidate.qx_values, candidate.qy_values,
-        candidate.qz_values, unknowns, unknowns, unknowns, unknowns, unknowns,
-        unknowns};
-    for (uint64_t domain = 0; domain < 11; ++domain) {
-        const uint32_t field_blocks = uint32_t(
-            (digest_counts[domain] + 255) / 256 > 65535
-                ? 65535 : (digest_counts[domain] + 255) / 256);
-        hash_fp64_result_kernel<<<field_blocks == 0 ? digest_blocks : field_blocks,
-                                  256, 0, input.stream>>>(
-            digest_fields[domain], digest_counts[domain], domain,
-            s.digest_accumulator);
-    }
-    unsigned long long result_words[5]{};
-    if (cudaPeekAtLastError() != cudaSuccess ||
-        cudaMemcpyAsync(result_words, s.digest_accumulator, sizeof(result_words),
-                        cudaMemcpyDeviceToHost, input.stream) != cudaSuccess ||
-        cudaStreamSynchronize(input.stream) != cudaSuccess || result_words[4] != 0) {
-        release(candidate);
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    }
-    if (input.test_failure_boundary == 60) {
-        release(candidate);
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    }
-    if (input.torque_destination != nullptr &&
-        (cudaMemcpyAsync(input.torque_destination, candidate.torque_total,
-                         unknowns * sizeof(double), cudaMemcpyDeviceToDevice,
-                         input.stream) != cudaSuccess ||
-         cudaStreamSynchronize(input.stream) != cudaSuccess)) {
-        release(candidate);
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    }
-    trace_phase("materialize_and_diagnostics");
-    output->buffers = candidate;
+
+    status = materialize_full_fields_impl(
+        input, s.rhs_soa, s.solution_soa, op.operator_digest, true, output);
+    if (status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) return status;
     output->iterations = metrics.iterations;
     output->reason = FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED;
-    // The normalized sparse FV residual is the authoritative local/global closure.
     output->algebraic_residual = metrics.relative_residual;
     output->local_balance = metrics.relative_residual;
     output->global_balance = metrics.relative_residual;
-    output->interface_balance = diagnostics.interface_balance;
-    output->torque_balance = diagnostics.torque_balance;
-    output->control_d2h_count = build.control_transfer_count +
-        metrics.control_transfer_count + 3;
-    output->control_d2h_bytes = build.control_transfer_bytes +
-        metrics.control_transfer_bytes + sizeof(digest_words) + sizeof(diagnostics) +
-        sizeof(result_words);
+    output->control_d2h_count += solve_control_transfers;
+    output->control_d2h_bytes += solve_control_bytes;
     output->transfer_count = output->control_d2h_count;
     output->transfer_bytes = output->control_d2h_bytes;
-    output->control_host_sync_count = build.control_host_sync_count +
-        metrics.control_host_sync_count + 4 + (input.torque_destination != nullptr);
-    output->forbidden_transfer_bytes = metrics.forbidden_transfer_bytes;
-    output->peak_bytes = solve_peak_bytes > materialization_peak_bytes
-        ? solve_peak_bytes : materialization_peak_bytes;
-    output->amg_apply_count = metrics.amg_applications;
-    output->fine_unknowns = build.fine_unknowns;
-    output->coarse_unknowns = build.coarse_unknowns;
-    output->hierarchy_levels = build.level_count;
-    for (uint32_t byte = 0; byte < 32; ++byte)
-        output->hierarchy_digest[byte] = state.hierarchy.operator_digest[byte];
-    for (uint32_t byte = 0; byte < 32; ++byte)
-        output->deterministic_compute_digest[byte] = uint8_t(
-            (result_words[byte / 8] >> ((byte % 8) * 8)) ^
-            state.hierarchy.operator_digest[byte] ^
-            input.accepted_snapshot_digest[byte]);
-    output->hierarchy_build_count=was_cached ? 0 : 1;
-    output->cache_hit_count=was_cached ? 1 : 0;
-    state.amg_apply_count+=metrics.amg_applications; state.fine_unknown_count=build.fine_unknowns;
-    state.coarse_unknown_count=build.coarse_unknowns; state.hierarchy_levels=build.level_count;
-    std::memcpy(state.hierarchy_digest,state.hierarchy.operator_digest,32);
+    output->control_host_sync_count += solve_control_syncs;
+    const uint64_t full_peak = materialization_peak_bytes;
+    output->peak_bytes = solve_peak_bytes > full_peak ? solve_peak_bytes : full_peak;
+    record_state_metrics();
+    trace_phase("materialize_and_diagnostics");
+    return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
+}
+
+uint32_t materialize_endpoint(
+    const SolveInput &input, const Buffers &endpoint,
+    const uint8_t *hierarchy_digest, SolveOutput *output) noexcept {
+    const auto trace_begin = std::chrono::steady_clock::now();
+    auto trace_phase = [&](const char *phase) {
+        if (std::getenv("FULLMAG_FDM_GPU_TRACE_SPIN_SOLVE") == nullptr) return;
+        std::fprintf(stderr, "spin_materialize_phase phase=%s elapsed=%.6f\n",
+                     phase, std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - trace_begin).count());
+        std::fflush(stderr);
+    };
+    if (output == nullptr || input.stream == nullptr || hierarchy_digest == nullptr ||
+        input.grid[0] == 0 || input.grid[1] == 0 || input.grid[2] == 0 ||
+        endpoint.retained_endpoint == nullptr ||
+        !std::isfinite(input.cell_size[0]) || !std::isfinite(input.cell_size[1]) ||
+        !std::isfinite(input.cell_size[2]) || input.cell_size[0] <= 0.0 ||
+        input.cell_size[1] <= 0.0 || input.cell_size[2] <= 0.0)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
+
+    uint64_t xy = 0, cells = 0, qx_faces = 0, qy_faces = 0, qz_faces = 0;
+    if (!checked_mul(input.grid[0], input.grid[1], &xy) ||
+        !checked_mul(xy, input.grid[2], &cells) || cells > UINT64_MAX / 3 ||
+        input.grid[0] == UINT64_MAX || input.grid[1] == UINT64_MAX ||
+        input.grid[2] == UINT64_MAX ||
+        !checked_mul(input.grid[0] + 1, input.grid[1], &qx_faces) ||
+        !checked_mul(qx_faces, input.grid[2], &qx_faces) ||
+        !checked_mul(input.grid[0], input.grid[1] + 1, &qy_faces) ||
+        !checked_mul(qy_faces, input.grid[2], &qy_faces) ||
+        !checked_mul(xy, input.grid[2] + 1, &qz_faces))
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    const uint64_t unknowns = 3 * cells;
+    uint64_t endpoint_bytes = 0;
+    if (!checked_mul(unknowns, 3 * sizeof(double), &endpoint_bytes) ||
+        endpoint.cells != cells || endpoint.owned_bytes < endpoint_bytes)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
+    if (input.accepted_potential == nullptr || input.accepted_jx == nullptr ||
+        input.accepted_jy == nullptr || input.accepted_jz == nullptr ||
+        input.accepted_jx_count != qx_faces || input.accepted_jy_count != qy_faces ||
+        input.accepted_jz_count != qz_faces ||
+        input.accepted_interface_count != input.views[2].element_count ||
+        (input.accepted_interface_count != 0 &&
+         (input.accepted_interface_from_trace_v == nullptr ||
+          input.accepted_interface_to_trace_v == nullptr ||
+          input.accepted_interface_delta_trace_v == nullptr ||
+          input.accepted_interface_charge_current_density == nullptr)))
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_STALE_SNAPSHOT;
+
+    const uint64_t grid_for_memory[3] = {
+        input.grid[0], input.grid[1], input.grid[2]};
+    const memory::UpperBound full_shape = memory::estimate_upper_bound(
+        grid_for_memory, input.views[2].element_count, 0, 0, 0, false);
+    uint64_t required_materialization_bytes = 0;
+    if (!full_shape.valid ||
+        !checked_add(full_shape.candidate_bytes, sizeof(MaterializationScratch),
+                     &required_materialization_bytes))
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+
+    memory::Input budget{};
+    budget.total_device_bytes = input.total_device_bytes;
+    budget.free_device_bytes = input.free_device_bytes;
+    budget.static_baseline_bytes = input.static_baseline_bytes;
+    budget.tracked_resident_bytes = input.tracked_resident_bytes;
+    budget.old_accepted_bytes = input.old_accepted_bytes;
+    budget.allocator_limit_bytes = input.allocator_limit;
+    budget.workspace_limit_bytes = input.workspace_limit;
+    budget.required_new_bytes = required_materialization_bytes;
+    budget.phase_peak_bytes = required_materialization_bytes;
+    budget.workspace_bytes = 0;
+    budget.first_solve = input.old_accepted_bytes == 0;
+    budget.first_required_is_conservative_upper_bound = false;
+
+    // Observation callers supply fresh free-memory fields after the compact
+    // endpoint is resident. When they do not provide solver accounting, derive
+    // its fixed-budget resident split without counting that endpoint twice.
+    if (budget.old_accepted_bytes == 0 && budget.tracked_resident_bytes == 0) {
+        if (input.resident_external_bytes < endpoint_bytes)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+        uint64_t tracked = input.resident_external_bytes - endpoint_bytes;
+        if (input.sparse_state != nullptr) {
+            if (!checked_add(tracked, input.sparse_state->storage.owned_bytes,
+                             &tracked) ||
+                !checked_add(tracked, input.sparse_state->hierarchy.owned_bytes,
+                             &tracked))
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+        }
+        budget.tracked_resident_bytes = tracked;
+        budget.old_accepted_bytes = endpoint_bytes;
+        budget.first_solve = false;
+    }
+    if (input.sparse_state != nullptr) {
+        input.sparse_state->workspace_reusable = false;
+        if (!evict_workspace(input.sparse_state->workspace, budget))
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+    }
+    output->memory_plan = memory::plan(budget);
+    if (output->memory_plan.preflight != memory::Preflight::ready)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    trace_phase("preflight");
+
+    uint64_t materialization_peak = input.resident_external_bytes;
+    if (input.sparse_state != nullptr &&
+        (!checked_add(materialization_peak,
+                      input.sparse_state->storage.owned_bytes,
+                      &materialization_peak) ||
+         !checked_add(materialization_peak,
+                      input.sparse_state->hierarchy.owned_bytes,
+                      &materialization_peak)))
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    SolveInput material_input = input;
+    material_input.m_stage = endpoint.retained_endpoint;
+    const uint32_t status = materialize_full_fields_impl(
+        material_input, endpoint.retained_endpoint + unknowns,
+        endpoint.retained_endpoint + 2 * unknowns, hierarchy_digest, false,
+        output);
+    if (status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) return status;
+    if (!checked_add(materialization_peak, output->buffers.owned_bytes,
+                     &materialization_peak) ||
+        !checked_add(materialization_peak, sizeof(MaterializationScratch),
+                     &materialization_peak)) {
+        release(output->buffers);
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    }
+    output->peak_bytes = materialization_peak;
+    output->memory_plan = memory::plan(budget);
+    output->reason = FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED;
+    trace_phase("full_fields");
     return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
 }
 

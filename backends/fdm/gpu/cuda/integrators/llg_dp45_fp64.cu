@@ -35,6 +35,9 @@ extern void launch_effective_field_fp64(
 extern bool launch_effective_field_and_base_llg_rhs_fp64(
     Context &ctx, double evaluation_time, DeviceVectorField &rhs_out,
     cudaStream_t stream);
+extern bool launch_effective_field_and_local_spin_rhs_fp64(
+    Context &ctx, double evaluation_time, DeviceVectorField &rhs_out,
+    const SttParams &stt, const SotParams &sot, cudaStream_t stream);
 extern double launch_exchange_energy_fp64(Context &ctx);
 extern double launch_demag_energy_fp64(Context &ctx);
 extern double launch_external_energy_fp64(Context &ctx);
@@ -318,17 +321,18 @@ static bool compute_rhs_into(Context &ctx, DeviceVectorField &rhs_out,
             return false;
         }
     }
-    const bool fuse_local_pipeline =
-        !ctx.local_pipeline_force_unfused_for_testing &&
-        !ctx.has_zhang_li_stt && !ctx.has_slonczewski_stt && !ctx.has_sot;
-    if (fuse_local_pipeline) {
+    const bool fuse_local_pipeline = context_local_pipeline_fusion_is_resolved(ctx);
+    const bool has_local_spin_torques = ctx.has_slonczewski_stt || ctx.has_sot;
+    if (fuse_local_pipeline && !has_local_spin_torques) {
         if (!launch_effective_field_and_base_llg_rhs_fp64(
                 ctx, evaluation_time, rhs_out, stream)) return false;
     } else {
-        launch_effective_field_fp64(ctx, evaluation_time, stream);
-        if (allow_host_boundaries && poll_interrupt(ctx)) {
-            abort_step_after_interrupt(ctx);
-            return false;
+        if (!fuse_local_pipeline) {
+            launch_effective_field_fp64(ctx, evaluation_time, stream);
+            if (allow_host_boundaries && poll_interrupt(ctx)) {
+                abort_step_after_interrupt(ctx);
+                return false;
+            }
         }
         auto stt = stt_params_from_ctx(ctx);
         if (!ctx.slonczewski_time_program.empty()) {
@@ -340,31 +344,39 @@ static bool compute_rhs_into(Context &ctx, DeviceVectorField &rhs_out,
                 return false;
             }
         }
-        llg_rhs_fp64_kernel<<<grid, 256, 0, stream>>>(
-            static_cast<const double*>(ctx.m.x),
-            static_cast<const double*>(ctx.m.y),
-            static_cast<const double*>(ctx.m.z),
-            static_cast<const double*>(ctx.work.x),
-            static_cast<const double*>(ctx.work.y),
-            static_cast<const double*>(ctx.work.z),
-            static_cast<double*>(rhs_out.x),
-            static_cast<double*>(rhs_out.y),
-            static_cast<double*>(rhs_out.z),
-            n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
-            stt, sot_params_from_ctx(ctx),
-            ctx.alpha_field, ctx.gamma);
-        context_note_local_pipeline_unfused_rhs(ctx);
-        fullmag_fdm_note_llg_rhs_torque_device_launch(
-            ctx, "DP45 fp64 LLG RHS launch");
+        const auto sot = sot_params_from_ctx(ctx);
+        if (fuse_local_pipeline) {
+            if (!launch_effective_field_and_local_spin_rhs_fp64(
+                    ctx, evaluation_time, rhs_out, stt, sot, stream)) return false;
+        } else {
+            llg_rhs_fp64_kernel<<<grid, 256, 0, stream>>>(
+                static_cast<const double*>(ctx.m.x),
+                static_cast<const double*>(ctx.m.y),
+                static_cast<const double*>(ctx.m.z),
+                static_cast<const double*>(ctx.work.x),
+                static_cast<const double*>(ctx.work.y),
+                static_cast<const double*>(ctx.work.z),
+                static_cast<double*>(rhs_out.x),
+                static_cast<double*>(rhs_out.y),
+                static_cast<double*>(rhs_out.z),
+                n, gamma_bar, alpha, ctx.disable_precession ? 1 : 0,
+                stt, sot,
+                ctx.alpha_field, ctx.gamma);
+            context_note_local_pipeline_unfused_rhs(ctx);
+            fullmag_fdm_note_llg_rhs_torque_device_launch(
+                ctx, "DP45 fp64 LLG RHS launch");
+        }
     }
     if (ctx.gpu_transport_rhs.active) {
         if (!allow_host_boundaries) {
             ctx.last_error = "adaptive_device_loop_gpu_transport_unsupported";
             return false;
         }
+        const auto role = stage_id == 7
+            ? GpuTransportStageRole::EndpointCandidate : GpuTransportStageRole::Rhs;
         if (!context_evaluate_gpu_transport_rhs(
                 ctx, ctx.m, evaluation_time,
-                ctx.gpu_transport_active_attempt_id, stage_id) ||
+                ctx.gpu_transport_active_attempt_id, stage_id, role) ||
             !launch_add_gpu_transport_torque_fp64(ctx, ctx.m, rhs_out)) {
             return false;
         }
@@ -449,14 +461,8 @@ static bool enqueue_dp45_adaptive_attempt_fp64(
     cudaStream_t stream)
 {
     const auto *control = ctx.adaptive_policy_scratch;
-    const size_t bytes = ctx.cell_count * sizeof(double);
-    cudaMemcpyAsync(ctx.m.x, ctx.tmp.x, bytes, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(ctx.m.y, ctx.tmp.y, bytes, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(ctx.m.z, ctx.tmp.z, bytes, cudaMemcpyDeviceToDevice, stream);
-
-    if (!compute_rhs_into(
-            ctx, ctx.k1, n, grid, gamma_bar, alpha, step_start_time,
-            1, false, stream)) return false;
+    // Stage 1 (k1) is already populated in ctx.k1 before the retry WHILE loop
+    // (either reused from ctx.k_fsal or evaluated once on m0 == ctx.tmp).
     dp45_rk_stage_1_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const double *>(ctx.tmp.x),
         static_cast<const double *>(ctx.tmp.y),
@@ -646,8 +652,13 @@ static bool build_dp45_adaptive_graph_fp64(
     double step_start_time)
 {
     cudaStream_t capture_stream = nullptr;
-    if (!context_begin_adaptive_step_graph_body_capture(
+    if (!context_begin_adaptive_step_graph_fsal_capture(
             ctx, capture_stream)) return false;
+    const bool k1_enqueued = compute_rhs_into(
+        ctx, ctx.k1, n, grid, gamma_bar, alpha, step_start_time,
+        1, false, capture_stream);
+    if (!context_switch_adaptive_step_graph_to_attempt_capture(
+            ctx, capture_stream, k1_enqueued)) return false;
     const bool enqueued = enqueue_dp45_adaptive_attempt_fp64(
         ctx, n, grid, gamma_bar, alpha, step_start_time, capture_stream);
     return context_finish_adaptive_step_graph_body_capture(
@@ -871,12 +882,21 @@ void launch_dp45_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         if (abort_step_from_tmp(ctx)) return;
 
         if (!ctx.adaptive_enabled) {
-            if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
-                                  step_start_time + dt, 7)) return;
-            if (abort_step_from_tmp(ctx)) return;
-            launch_project_frozen_fp64(ctx, nullptr);
-            context_stage_fsal_accepted_step(ctx, dt);
-            context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);
+            if (context_can_stage_fsal(ctx) || ctx.gpu_transport_rhs.active) {
+                if (!compute_rhs_into(ctx, ctx.k_fsal, n, grid, gamma_bar, alpha,
+                                      step_start_time + dt, 7)) return;
+                if (abort_step_from_tmp(ctx)) return;
+                launch_project_frozen_fp64(ctx, nullptr);
+                context_stage_fsal_accepted_step(ctx, dt);
+                context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);
+            } else {
+                // Skip wasted Stage 7 when FSAL cannot be staged in fixed-dt mode.
+                launch_project_frozen_fp64(ctx, nullptr);
+                context_stage_accepted_step(ctx, dt);
+                ctx.fsal_valid = false;
+                ctx.fsal_pending = false;
+                context_clear_endpoint_cache(ctx);
+            }
             const bool fill_control_stats =
                 fullmag_fdm_should_fill_control_stats(ctx);
             if (!fullmag_fdm_should_fill_step_stats(ctx) && !fill_control_stats) {
