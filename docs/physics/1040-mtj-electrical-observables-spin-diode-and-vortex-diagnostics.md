@@ -14,7 +14,7 @@ Experimental characterization of vortex-based Magnetic Tunnel Junctions—exempl
 
 1. **DC transfer curves and hysteresis $R(H_y)$ / $\mathrm{TMR}(H_y)$ (INL Figs. 1, 18c, 30, 39, 41):** Require per-layer magnetization projections ($\langle\mathbf{m}_{\mathrm{PL}}\rangle, \langle\mathbf{m}_{\mathrm{RL}}\rangle, \langle\mathbf{m}_{\mathrm{FL}}\rangle$ to resolve SAF spin-flop vs free-layer vortex expulsion) alongside self-consistent terminal resistance $R_{\mathrm{MTJ}}(H_y)$, conductance $G_{\mathrm{MTJ}}(H_y)$, and optional concurrent DC bias current $I_{\mathrm{dc}}$.
 2. **Bias-dependent $I(V)$ / $R(I)$ curves and dielectric breakdown monitoring (INL Fig. 20):** Require structured bias sweeps (`add_iv_sweep`, `add_bias_current_sweep`) tracking instantaneous $V_{\mathrm{junc}}$, $I_{\mathrm{MTJ}}$, Joule dissipation $P_J$, and peak barrier electric stress $\eta_{\mathrm{bd}} = \max|\Delta\Phi|/V_{\mathrm{bd}}$.
-3. **RF spin-diode rectification and energy harvesting (INL Figs. 21–22, 25b, 28–29, 40–41):** Require exact integer-cycle time-domain averaging and lock-in demodulation (`add_rf_frequency_sweep`) producing rectified DC voltage $V_{\mathrm{rec}}$, in-phase/quadrature harmonics $(V_{\mathrm{in\text{-}phase}}, V_{\mathrm{quad}})$, zero-bias sensitivity $\mathcal{S} = |V_{\mathrm{rec}}|/P_{\mathrm{inc}}$, RF-to-DC harvesting efficiency $\eta_{\mathrm{RF\to DC}}$, and chirality parity separation $\Delta V_{\mathrm{chir}}(H_y) = V_{\mathrm{rec}}(+1) - V_{\mathrm{rec}}(-1)$.
+3. **RF spin-diode rectification and energy harvesting (INL Figs. 21–22, 25b, 28–29, 40–41):** Require exact integer-cycle time-domain averaging and lock-in demodulation (`add_rf_frequency_sweep`) producing rectified DC voltage $V_{\mathrm{rec}}$, in-phase/quadrature harmonics $(V_{\mathrm{in\text{-}phase}}, V_{\mathrm{quad}})$, zero-bias sensitivity $\mathcal{S} = |V_{\mathrm{rec}}|/P_{\mathrm{inc}}$, passive zero-DC-bias RF-to-DC harvesting efficiency $\eta_{\mathrm{RF\to DC}}$, and chirality parity separation $\Delta V_{\mathrm{chir}}(H_y) = V_{\mathrm{rec}}(+1) - V_{\mathrm{rec}}(-1)$.
 4. **Vortex core topology, granular pinning landscape, and broadband GHz mode maps (INL Figs. 23–25, 26–29, 32–33):** Require an **online polarity-agnostic** 5-field vortex core tracker $(x_m, y_m, P, C, r_{\mathrm{core}})$ fixing the $+m_z$ preference bias in existing `analysis/vortex.py:track_vortex_core`, a moving-aperture core-local energy integral $E_{\mathrm{core}}(\mathbf{X}_c)$ ($r_{\mathrm{ap}} = 16\;\mathrm{nm}$, exposing granular pinning pockets buried beneath the smooth global energy), and pixelwise 2D spatial FFT amplitude and phase maps $|\tilde{m}_\alpha(x, y, f)|, \arg\tilde{m}_\alpha(x, y, f)$ separating gyrotropic, CCW/CW azimuthal, hybrid standing, and edge spin-wave eigenmodes.
 
 This note defines the canonical equations, `QuantityId` wire names, stage builders, analysis helpers, `ProblemIR` serialization, and four-lane realization boundaries for all MTJ electrical, spin-diode, and vortex diagnostics.
@@ -53,7 +53,7 @@ After discarding a transient interval $t_0 = N_{\mathrm{tr}} T$ ($T = 1/f_{\math
 V_{\mathrm{rec}} = \frac{1}{N_c T}\int_{t_0}^{t_0 + N_c T} V_{\mathrm{node}}(t)\,\mathrm{d}t,
 ```
 
-which under passive open-circuit DC detection ($I_{\mathrm{dc}} = 0$, $R_{\mathrm{load}} \to \infty$, $R_p \to \infty$) equals $\langle I_{\mathrm{MTJ}}(t)\,R_{\mathrm{MTJ}}(t)\rangle_T$. For RF energy harvesting into a finite DC load $R_{\mathrm{load}}$ across the bias-tee DC port (assuming $R_p \gg R_0$, where $R_0 = \langle R_{\mathrm{MTJ}}\rangle_T$ and $\delta R_{\mathrm{MTJ}} = R_{\mathrm{MTJ}} - R_0$; for finite shunt leakage replace $R_0 \to R_0 \parallel R_p$), the harvested load voltage, DC output power, RF-to-DC efficiency, and zero-bias spin-diode sensitivity are:
+which under passive open-circuit DC detection ($I_{\mathrm{dc}} = 0$, $R_{\mathrm{load}} \to \infty$, $R_p \to \infty$) with no applied DC bias or source equals $\langle I_{\mathrm{MTJ}}(t)\,R_{\mathrm{MTJ}}(t)\rangle_T$. For passive zero-DC-bias RF energy harvesting into a finite DC load $R_{\mathrm{load}}$ across the bias-tee DC port (assuming $R_p \gg R_0$, where $R_0 = \langle R_{\mathrm{MTJ}}\rangle_T$ and $\delta R_{\mathrm{MTJ}} = R_{\mathrm{MTJ}} - R_0$; for finite shunt leakage replace $R_0 \to R_0 \parallel R_p$), the harvested load voltage, DC output power, RF-to-DC efficiency, and zero-bias spin-diode sensitivity are:
 
 ```{math}
 :label: eq-1040-harvesting-sensitivity
@@ -62,6 +62,8 @@ P_{\mathrm{DC,load}} = \frac{V_{\mathrm{DC,load}}^2}{R_{\mathrm{load}}}, \qquad
 \eta_{\mathrm{RF\to DC}} = \frac{P_{\mathrm{DC,load}}}{P_{\mathrm{inc}}}, \qquad
 \mathcal{S} = \frac{|V_{\mathrm{rec}}|}{P_{\mathrm{inc}}}.
 ```
+
+The RF-to-DC ratio is an efficiency only for passive zero-DC-bias operation with no DC source connected. For a non-zero DC bias, compare time-averaged load power from the RF-on run with a matched RF-off run at the same bias, load, temperature, and magnetic operating point. Report that incremental power separately from signed DC-source work and RF input at the same declared system boundary; without that energy accounting, do not label biased output as RF-to-DC efficiency.
 
 To decompose the fundamental-harmonic RF response directly in the time domain without storing full high-rate voltage waveforms, the solver accumulates integer-cycle lock-in quadrature projections at carrier frequency $\omega = 2\pi f_{\mathrm{rf}}$:
 
@@ -180,7 +182,7 @@ Evaluating $(A_\alpha, \phi_\alpha)$ at resonant frequencies directly distinguis
 | $V_{\mathrm{DC,load}}$ | Harvested DC voltage across finite load resistor $R_{\mathrm{load}}$ | $\mathrm{V}$ |
 | $P_{\mathrm{DC,load}}$ | Harvested DC power delivered to $R_{\mathrm{load}}$ | $\mathrm{W}$ |
 | $P_{\mathrm{inc}}$ | Incident available RF power from generator | $\mathrm{W}$ |
-| $\eta_{\mathrm{RF\to DC}}$ | RF-to-DC power conversion efficiency | $1$ |
+| $\eta_{\mathrm{RF\to DC}}$ | Passive zero-DC-bias RF-to-DC power conversion efficiency | $1$ |
 | $\mathcal{S}$ | Zero-bias spin-diode voltage sensitivity $\lvert V_{\mathrm{rec}}\rvert / P_{\mathrm{inc}}$ | $\mathrm{V\,W^{-1}}$ |
 | $V_{\mathrm{in\text{-}phase}}$ | Fundamental-harmonic cosine lock-in demodulated voltage | $\mathrm{V}$ |
 | $V_{\mathrm{quad}}$ | Fundamental-harmonic sine lock-in demodulated voltage | $\mathrm{V}$ |
@@ -464,6 +466,6 @@ Bulk outputs follow Fullmag's resource-first binary data plane (`mtj_sweeps.zarr
 | `src-fit-lorentzian` | `packages/fullmag-py/src/fullmag/analysis/fitting.py` | `fit_lorentzian_linewidth` | Existing Lorentzian linewidth fitting utility | Offline Python | `source_implemented` |
 | `src-stno-report` | `packages/fullmag-py/src/fullmag/analysis/stno_report.py` | `analyze_stno_artifacts` | Existing STNO artifact summary helper | Offline Python | `source_implemented` |
 | `plan-electrical-quantities` | `docs/physics/1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md` | `DOC-ANCHOR:contract-1040-electrical-quantities` | Normative terminal resistance, conductance, TMR, Joule power, and breakdown ratio definitions | All 4 lanes | `planned_contract` |
-| `plan-spin-diode-lockin` | `docs/physics/1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md` | `DOC-ANCHOR:contract-1040-spin-diode-lockin` | Normative time-domain rectified voltage, lock-in quadrature, harvesting efficiency, and chirality symmetry breaking | All 4 lanes | `planned_contract` |
+| `plan-spin-diode-lockin` | `docs/physics/1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md` | `DOC-ANCHOR:contract-1040-spin-diode-lockin` | Normative time-domain rectified voltage, lock-in quadrature, passive zero-DC-bias harvesting efficiency, biased incremental power comparison and energy-accounting requirements, and chirality symmetry breaking | All 4 lanes | `planned_contract` |
 | `plan-vortex-diagnostics` | `docs/physics/1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md` | `DOC-ANCHOR:contract-1040-vortex-diagnostics` | Normative polarity-agnostic 5-field online core tracker $(x_m, y_m, P, C, r_{\mathrm{core}})$ and moving-aperture $E_{\mathrm{core}}$ | All 4 lanes | `planned_contract` |
 | `plan-spatial-fft-sweeps` | `docs/physics/1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md` | `DOC-ANCHOR:contract-1040-spatial-fft-sweeps` | Normative 2D pixelwise spatial FFT mode maps and MTJ sweep stage contracts | All 4 lanes | `planned_contract` |
