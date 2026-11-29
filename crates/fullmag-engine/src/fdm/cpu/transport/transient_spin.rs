@@ -1,4 +1,4 @@
-use super::spin_drift_diffusion::restarted_gmres;
+use super::spin_drift_diffusion::{restarted_gmres_preconditioned, SpinGmresWorkspace};
 use super::SpinDriftDiffusionProblem;
 use crate::fdm::shared::types::{CoupledImexArk2Tableau, EngineError, Result};
 use serde::{Deserialize, Serialize};
@@ -325,8 +325,12 @@ impl<'a> TransientSpinIntegrator<'a> {
             &self.material.spin_capacitance_as_per_v_m3,
             inverse_diagonal_time,
         );
-        let (stage, iterations) =
-            self.solve_mass_residual_stage(&rhs, 1.0, inverse_diagonal_time)?;
+        let (stage, iterations) = self.solve_mass_residual_stage(
+            &rhs,
+            1.0,
+            inverse_diagonal_time,
+            Some(committed),
+        )?;
         let residual = self.problem.steady_residual(&stage)?;
         Ok((stage, residual, iterations))
     }
@@ -350,7 +354,7 @@ impl<'a> TransientSpinIntegrator<'a> {
             inverse_diagonal_time,
         );
         add_scaled(&mut rhs, stage_one_residual, -(1.0 - ARS_GAMMA) / ARS_GAMMA);
-        self.solve_mass_residual_stage(&rhs, 1.0, inverse_diagonal_time)
+        self.solve_mass_residual_stage(&rhs, 1.0, inverse_diagonal_time, Some(committed))
     }
 
     /// Attach accepted-step history and metadata to the second implicit row.
@@ -502,6 +506,7 @@ impl<'a> TransientSpinIntegrator<'a> {
                 ),
                 1.0,
                 1.0 / dt_s,
+                Some(&state.spin_potential_v),
             )?,
             (Some(previous), Some(previous_dt)) => {
                 let relative_dt_change = (previous_dt - dt_s).abs() / previous_dt.max(dt_s);
@@ -517,7 +522,12 @@ impl<'a> TransientSpinIntegrator<'a> {
                     2.0 / dt_s,
                     -0.5 / dt_s,
                 );
-                self.solve_mass_residual_stage(&rhs_mass, 1.0, 1.5 / dt_s)?
+                self.solve_mass_residual_stage(
+                    &rhs_mass,
+                    1.0,
+                    1.5 / dt_s,
+                    Some(&state.spin_potential_v),
+                )?
             }
             _ => unreachable!("state history consistency validated above"),
         };
@@ -542,45 +552,65 @@ impl<'a> TransientSpinIntegrator<'a> {
     }
 
     /// Solves `mass_factor*C*x + residual_factor*R(x) = rhs_mass` for the
-    /// affine steady residual `R` using a matrix-free linear GMRES action.
+    /// affine steady residual `R` using a prebuilt linear operator, 3x3
+    /// block-Jacobi right preconditioning, warm-start, and reusable Krylov
+    /// workspace.
     fn solve_mass_residual_stage(
         &self,
         rhs_mass: &[Vector3],
         residual_factor: f64,
         mass_factor: f64,
+        initial_guess: Option<&[Vector3]>,
     ) -> Result<(Vec<Vector3>, usize)> {
         let count = self.problem.grid().cell_count();
+        let active_mask = self.problem.active_cells();
         let zero = vec![[0.0; 3]; count];
         let affine = self.problem.steady_residual(&zero)?;
         let mut rhs = flatten(rhs_mass);
         for cell in 0..count {
+            if !active_mask[cell] {
+                rhs[3 * cell..3 * cell + 3].fill(0.0);
+                continue;
+            }
             for component in 0..3 {
                 rhs[3 * cell + component] -= residual_factor * affine[cell][component];
             }
         }
-        let rhs_norm = active_norm(&rhs, self.problem.active_cells());
+        let rhs_norm = active_norm(&rhs, active_mask);
         let tolerance = self.solver.absolute_linear_residual_a_per_m3
             + self.solver.relative_tolerance * rhs_norm.max(1.0);
-        let capacitance = &self.material.spin_capacitance_as_per_v_m3;
-        let (solution, iterations) = restarted_gmres(
+        let operator = self.problem.build_linear_operator(
+            residual_factor,
+            Some((mass_factor, &self.material.spin_capacitance_as_per_v_m3)),
+        )?;
+        let mut solution = match initial_guess {
+            Some(guess) => {
+                let mut flat = flatten(guess);
+                for (cell, active) in active_mask.iter().enumerate() {
+                    if !*active {
+                        flat[3 * cell..3 * cell + 3].fill(0.0);
+                    }
+                }
+                flat
+            }
+            None => vec![0.0; 3 * count],
+        };
+        let mut workspace = SpinGmresWorkspace::new();
+        let iterations = restarted_gmres_preconditioned(
             &rhs,
-            self.problem.active_cells(),
+            operator.active_cells(),
             self.solver.restart,
             self.solver.max_iterations,
             tolerance,
-            |flat| {
-                let values = unflatten(flat, count);
-                let residual = self.problem.steady_residual(&values)?;
-                let mut output = vec![0.0; 3 * count];
-                for cell in 0..count {
-                    for component in 0..3 {
-                        output[3 * cell + component] =
-                            mass_factor * capacitance[cell] * values[cell][component]
-                                + residual_factor
-                                    * (residual[cell][component] - affine[cell][component]);
-                    }
-                }
-                Ok(output)
+            &mut solution,
+            &mut workspace,
+            |flat, output| {
+                operator.apply(flat, output);
+                Ok(())
+            },
+            |flat, output| {
+                operator.apply_block_jacobi(flat, output);
+                Ok(())
             },
         )?;
         Ok((unflatten(&solution, count), iterations))
@@ -1290,6 +1320,127 @@ mod tests {
                 .restore_checkpoint(&checkpoint, &incompatible)
                 .expect_err("every identity mismatch must fail closed");
             assert!(error.to_string().contains(name), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn transient_preconditioned_warm_start_preserves_ars232_and_bdf2_parity() {
+        let nx = 6;
+        let grid = GridShape::new(nx, 1, 1).unwrap();
+        let charge = StructuredChargeProblem::new(
+            grid,
+            CellSize::new(1.0, 1.0, 1.0).unwrap(),
+            vec![4.0; nx],
+            None,
+            ChargeBoundaryConditions::default(),
+        )
+        .unwrap();
+        let problem = SpinDriftDiffusionProblem::new(
+            charge,
+            vec![0.0; nx],
+            SpinMaterialFields {
+                spin_conductivity_s_per_m: vec![3.0; nx],
+                polarization: vec![0.0; nx],
+                spin_hall_angle: vec![0.0; nx],
+                magnetization: vec![[0.0, 0.0, 1.0]; nx],
+                reactions: vec![
+                    SpinReactionLengths {
+                        spin_flip_m: Some(1.5),
+                        exchange_m: Some(0.5),
+                        dephasing_m: Some(0.7),
+                    };
+                    nx
+                ],
+            },
+            None,
+            SpinBoundaryConditions {
+                x_min: crate::fdm::cpu::transport::SpinBoundaryCondition::SpecifiedPotential([
+                    1.0, -0.5, 0.25,
+                ]),
+                x_max: crate::fdm::cpu::transport::SpinBoundaryCondition::SpinSink,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_torque_targets(crate::fdm::cpu::transport::SpinTorqueTargets {
+            target_cells: vec![true; nx],
+            saturation_magnetization_a_per_m: vec![8.0e5; nx],
+            gamma_e_rad_per_s_t: 1.760_859_630_23e11,
+        })
+        .unwrap();
+
+        let steady = problem.solve(SpinSolverConfig::default()).unwrap();
+        let capacitance = 2.0;
+        let integrator = TransientSpinIntegrator::new(
+            &problem,
+            TransientSpinMaterial {
+                spin_capacitance_as_per_v_m3: vec![capacitance; nx],
+                capacitance_formula_version: "dos_isotropic_nonmagnetic.fullmag.v1".to_string(),
+            },
+            TransientSpinSolverConfig {
+                relative_tolerance: 1.0e-12,
+                absolute_linear_residual_a_per_m3: 1.0e-14,
+                absolute_error_tolerance_v: 1.0e-14,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Warm-starting at the steady fixed point must converge in 0 GMRES iterations
+        // with exact fixed-point preservation.
+        let (steady_stage, _, steady_iters) = integrator
+            .ars232_implicit_stage_one(&steady.spin_potential_volts, 0.1)
+            .unwrap();
+        assert_eq!(steady_iters, 0);
+        for (a, b) in steady_stage
+            .iter()
+            .flatten()
+            .zip(steady.spin_potential_volts.iter().flatten())
+        {
+            assert!((a - b).abs() <= 1.0e-12);
+        }
+
+        // Off-equilibrium stage must satisfy the exact implicit discrete balance to <= 1e-10.
+        let dt = 0.05;
+        let half_state: Vec<Vector3> = steady
+            .spin_potential_volts
+            .iter()
+            .map(|v| [0.5 * v[0], 0.5 * v[1], 0.5 * v[2]])
+            .collect();
+        let (stage_one, stage_one_res, stage_one_iters) = integrator
+            .ars232_implicit_stage_one(&half_state, dt)
+            .unwrap();
+        assert!(stage_one_iters > 0 && stage_one_iters <= 25);
+        let mass_factor = 1.0 / (ARS_GAMMA * dt);
+        for cell in 0..nx {
+            for c in 0..3 {
+                let defect = mass_factor * capacitance * (stage_one[cell][c] - half_state[cell][c])
+                    + stage_one_res[cell][c];
+                assert!(defect.abs() <= 1.0e-10, "ARS stage-1 defect {defect:.3e}");
+            }
+        }
+
+        let initial_state = TransientSpinState {
+            spin_potential_v: half_state,
+            previous_spin_potential_v: None,
+            time_s: 0.0,
+            previous_dt_s: None,
+            state_revision: 1,
+        };
+        let (step1, iters1) = integrator.bdf2_reference_step(&initial_state, dt).unwrap();
+        let (step2, iters2) = integrator.bdf2_reference_step(&step1, dt).unwrap();
+        assert!(iters1 > 0 && iters2 > 0);
+        let res2 = problem.steady_residual(&step2.spin_potential_v).unwrap();
+        for cell in 0..nx {
+            for c in 0..3 {
+                let defect = capacitance
+                    * (1.5 * step2.spin_potential_v[cell][c]
+                        - 2.0 * step1.spin_potential_v[cell][c]
+                        + 0.5 * initial_state.spin_potential_v[cell][c])
+                    / dt
+                    + res2[cell][c];
+                assert!(defect.abs() <= 1.0e-10, "BDF2 defect {defect:.3e}");
+            }
         }
     }
 }

@@ -814,11 +814,22 @@ struct NativeCharge {
     interface_observations: Vec<ffi::fullmag_fdm_cpu_charge_interface_observation_v1>,
 }
 
+// SAFETY: Once returned by `solve_charge`, `NativeCharge` is immutable and its C++
+// snapshot handle references an immutable accepted charge snapshot safe for shared reads.
+unsafe impl Send for NativeCharge {}
+unsafe impl Sync for NativeCharge {}
+
 impl Drop for NativeCharge {
     fn drop(&mut self) {
         // SAFETY: `raw` is the unique result owning the C++ snapshot handle.
         unsafe { ffi::fullmag_fdm_cpu_charge_result_destroy_v1(&mut self.raw) };
     }
+}
+
+#[derive(Clone)]
+pub(super) struct CachedNativeCharge {
+    key: super::spin_transport::StaticChargeCacheKey,
+    charge: std::sync::Arc<NativeCharge>,
 }
 
 fn solve_charge(
@@ -1766,6 +1777,7 @@ fn missing_public_fdm_closure_error(
     ))
 }
 
+#[allow(dead_code)]
 pub(super) fn solve_native_m1_snapshot(
     grid: GridShape,
     cell_size: CellSize,
@@ -1776,6 +1788,34 @@ pub(super) fn solve_native_m1_snapshot(
     state_revision: u64,
     stage_time_s: f64,
 ) -> Result<FdmSpinTransportModuleSnapshot, RunError> {
+    solve_native_m1_snapshot_with_cache(
+        grid,
+        cell_size,
+        resolved,
+        descriptor,
+        magnetization,
+        multiplier,
+        state_revision,
+        stage_time_s,
+        None,
+    )
+    .map(|(snapshot, _)| snapshot)
+}
+
+pub(super) fn solve_native_m1_snapshot_with_cache(
+    grid: GridShape,
+    cell_size: CellSize,
+    resolved: &fullmag_ir::ResolvedSpinTransportPlanIR,
+    descriptor: &ResolvedFdmSpinTransportIR,
+    magnetization: &[[f64; 3]],
+    multiplier: f64,
+    state_revision: u64,
+    stage_time_s: f64,
+    charge_cache: Option<(
+        super::spin_transport::StaticChargeCacheKey,
+        &mut Option<CachedNativeCharge>,
+    )>,
+) -> Result<(FdmSpinTransportModuleSnapshot, bool), RunError> {
     // SAFETY: this availability call has no inputs and is always exported by the CPU library.
     if unsafe { ffi::fullmag_fdm_cpu_transport_is_available_v1() } != 1 {
         return Err(run_error(
@@ -1789,7 +1829,36 @@ pub(super) fn solve_native_m1_snapshot(
     }
     let lengths = native_buffer_lengths(grid.nx, grid.ny, grid.nz)?;
     let interfaces = interface_records(descriptor, magnetization)?;
-    let charge = solve_charge(grid, cell_size, descriptor, multiplier, &interfaces)?;
+    let (charge, charge_cache_hit) = match charge_cache {
+        Some((key, slot)) => {
+            if let Some(cached) = slot.as_ref().filter(|cached| cached.key == key) {
+                (std::sync::Arc::clone(&cached.charge), true)
+            } else {
+                let solved = std::sync::Arc::new(solve_charge(
+                    grid,
+                    cell_size,
+                    descriptor,
+                    multiplier,
+                    &interfaces,
+                )?);
+                *slot = Some(CachedNativeCharge {
+                    key,
+                    charge: std::sync::Arc::clone(&solved),
+                });
+                (solved, false)
+            }
+        }
+        None => (
+            std::sync::Arc::new(solve_charge(
+                grid,
+                cell_size,
+                descriptor,
+                multiplier,
+                &interfaces,
+            )?),
+            false,
+        ),
+    };
     let spin_active = descriptor
         .spin_active_cells
         .iter()
@@ -2092,7 +2161,7 @@ pub(super) fn solve_native_m1_snapshot(
                     grid,
                     cell_size,
                     descriptor,
-                    &charge,
+                    &*charge,
                     multiplier,
                     state_revision,
                     stage_time_s,
@@ -2104,7 +2173,7 @@ pub(super) fn solve_native_m1_snapshot(
             descriptor,
             closure,
             &resolved.current_source_id,
-            &charge,
+            &*charge,
             multiplier,
             state_revision,
             stage_time_s,
@@ -2120,77 +2189,80 @@ pub(super) fn solve_native_m1_snapshot(
     } else {
         final_residual
     };
-    Ok(FdmSpinTransportModuleSnapshot {
-        module_id: resolved.module_id.clone(),
-        current_source_id: resolved.current_source_id.clone(),
-        runtime_owner: RUNTIME_OWNER.into(),
-        transport_realization: "native_m1_v1".into(),
-        fallback_used: false,
-        potential_volts: charge.potential.clone(),
-        current_density_apm2,
-        charge_face_current: Some(FdmChargeFaceCurrentSnapshot {
-            unit: "A/m^2".into(),
-            orientation: "positive_coordinate_axis".into(),
-            x_apm2: charge.current_x.clone(),
-            y_apm2: charge.current_y.clone(),
-            z_apm2: charge.current_z.clone(),
-        }),
-        charge_interface_observations,
-        spin_potential_volts,
-        spin_current_tensor_apm2,
-        spin_face_current: Some(FdmSpinFaceCurrentSnapshot {
-            unit: "A/m^2".into(),
-            component_order: "spin_xyz".into(),
-            orientation: "positive_coordinate_axis".into(),
-            x_apm2: qx
-                .chunks_exact(3)
-                .map(|value| [value[0], value[1], value[2]])
-                .collect(),
-            y_apm2: qy
-                .chunks_exact(3)
-                .map(|value| [value[0], value[1], value[2]])
-                .collect(),
-            z_apm2: qz
-                .chunks_exact(3)
-                .map(|value| [value[0], value[1], value[2]])
-                .collect(),
-        }),
-        spin_reaction_channels: Some(spin_reaction_channels),
-        interface_fluxes,
-        transport_torque_per_s,
-        oersted_field_apm,
-        oersted_closure_provenance,
-        telemetry: FdmSpinTransportTelemetry {
-            charge_iterations: charge.raw.iterations as usize,
-            charge_residual_l2: charge.raw.recomputed_algebraic_residual_l2_a_per_m3,
-            charge_net_boundary_current_a: charge.raw.net_boundary_current_a,
-            charge_max_abs_divergence_a_per_m3: charge.raw.max_abs_divergence_a_per_m3,
-            spin_iterations: raw.iterations as usize,
-            spin_initial_residual_l2: initial,
-            spin_final_residual_l2: final_residual,
-            spin_scaled_residual: scaled,
-            spin_relative_balance_closure: raw.relative_global_balance,
-            convergence_reason: read_text(&raw.convergence_reason)?,
-            preconditioner: "native_block_jacobi_local_reaction_inverse_v1".into(),
-            nonlinear_iterations: None,
-            coupled_linear_iterations: None,
-            preconditioner_applications: None,
-            scaled_charge_residual: None,
-            relative_charge_current_update: None,
-            relative_spin_potential_update: None,
-            transport_outer_error_ratio: None,
-            charge_balance_relative: None,
-            spin_balance_relative: None,
-            warm_start_used: None,
+    Ok((
+        FdmSpinTransportModuleSnapshot {
+            module_id: resolved.module_id.clone(),
+            current_source_id: resolved.current_source_id.clone(),
+            runtime_owner: RUNTIME_OWNER.into(),
+            transport_realization: "native_m1_v1".into(),
+            fallback_used: false,
+            potential_volts: charge.potential.clone(),
+            current_density_apm2,
+            charge_face_current: Some(FdmChargeFaceCurrentSnapshot {
+                unit: "A/m^2".into(),
+                orientation: "positive_coordinate_axis".into(),
+                x_apm2: charge.current_x.clone(),
+                y_apm2: charge.current_y.clone(),
+                z_apm2: charge.current_z.clone(),
+            }),
+            charge_interface_observations,
+            spin_potential_volts,
+            spin_current_tensor_apm2,
+            spin_face_current: Some(FdmSpinFaceCurrentSnapshot {
+                unit: "A/m^2".into(),
+                component_order: "spin_xyz".into(),
+                orientation: "positive_coordinate_axis".into(),
+                x_apm2: qx
+                    .chunks_exact(3)
+                    .map(|value| [value[0], value[1], value[2]])
+                    .collect(),
+                y_apm2: qy
+                    .chunks_exact(3)
+                    .map(|value| [value[0], value[1], value[2]])
+                    .collect(),
+                z_apm2: qz
+                    .chunks_exact(3)
+                    .map(|value| [value[0], value[1], value[2]])
+                    .collect(),
+            }),
+            spin_reaction_channels: Some(spin_reaction_channels),
+            interface_fluxes,
+            transport_torque_per_s,
+            oersted_field_apm,
+            oersted_closure_provenance,
+            telemetry: FdmSpinTransportTelemetry {
+                charge_iterations: charge.raw.iterations as usize,
+                charge_residual_l2: charge.raw.recomputed_algebraic_residual_l2_a_per_m3,
+                charge_net_boundary_current_a: charge.raw.net_boundary_current_a,
+                charge_max_abs_divergence_a_per_m3: charge.raw.max_abs_divergence_a_per_m3,
+                spin_iterations: raw.iterations as usize,
+                spin_initial_residual_l2: initial,
+                spin_final_residual_l2: final_residual,
+                spin_scaled_residual: scaled,
+                spin_relative_balance_closure: raw.relative_global_balance,
+                convergence_reason: read_text(&raw.convergence_reason)?,
+                preconditioner: "native_block_jacobi_local_reaction_inverse_v1".into(),
+                nonlinear_iterations: None,
+                coupled_linear_iterations: None,
+                preconditioner_applications: None,
+                scaled_charge_residual: None,
+                relative_charge_current_update: None,
+                relative_spin_potential_update: None,
+                transport_outer_error_ratio: None,
+                charge_balance_relative: None,
+                spin_balance_relative: None,
+                warm_start_used: None,
+            },
+            constitutive_version: resolved.constitutive_version.clone(),
+            charge_operator_version: read_text(&charge.raw.operator_version)?,
+            spin_operator_version: read_text(&raw.operator_version)?,
+            torque_formula_version: descriptor.torque_formula_version.clone(),
+            evaluated_envelope_multiplier: multiplier,
+            state_revision,
+            operator_revision: charge.raw.accepted_snapshot_identity,
         },
-        constitutive_version: resolved.constitutive_version.clone(),
-        charge_operator_version: read_text(&charge.raw.operator_version)?,
-        spin_operator_version: read_text(&raw.operator_version)?,
-        torque_formula_version: descriptor.torque_formula_version.clone(),
-        evaluated_envelope_multiplier: multiplier,
-        state_revision,
-        operator_revision: charge.raw.accepted_snapshot_identity,
-    })
+        charge_cache_hit,
+    ))
 }
 
 #[cfg(test)]

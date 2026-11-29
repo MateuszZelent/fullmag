@@ -12,6 +12,7 @@
 #include <cfloat>
 #include <climits>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -107,6 +108,30 @@ __device__ void load_charge_face(
     uint64_t *, double *, double *);
 __device__ uint64_t load_charge_source_id(const void *, uint64_t, uint64_t);
 
+struct PinnedHostBlock {
+    uint32_t validate_invalid;
+    uint32_t gauge_invalid;
+    uint32_t cudss_warm_converged;
+    uint32_t reserved0;
+    uint64_t cudss_counts[2];
+    uint8_t digest[32];
+    DeviceSolveMetrics metrics;
+};
+
+constexpr uint32_t kShaThreads = 128;
+constexpr uint32_t kShaBatchBlocks = 32;
+
+__device__ __constant__ uint32_t kSha256K[64] = {
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+};
+
 struct DeviceSha256 {
     uint32_t state[8];
     alignas(4) uint8_t block[64];
@@ -114,20 +139,11 @@ struct DeviceSha256 {
     uint32_t used;
 };
 
-__device__ uint32_t sha_rotr(uint32_t value, uint32_t shift) {
+__device__ __forceinline__ uint32_t sha_rotr(uint32_t value, uint32_t shift) {
     return (value >> shift) | (value << (32 - shift));
 }
 
 __device__ void sha_transform(DeviceSha256 *sha) {
-    constexpr uint32_t k[64] = {
-        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
     uint32_t w[64];
     #pragma unroll
     for (uint32_t i = 0; i < 16; ++i)
@@ -145,7 +161,7 @@ __device__ void sha_transform(DeviceSha256 *sha) {
     for (uint32_t i=0;i<64;++i) {
         const uint32_t s1=sha_rotr(e,6)^sha_rotr(e,11)^sha_rotr(e,25);
         const uint32_t ch=(e&f)^((~e)&g);
-        const uint32_t t1=h+s1+ch+k[i]+w[i];
+        const uint32_t t1=h+s1+ch+kSha256K[i]+w[i];
         const uint32_t s0=sha_rotr(a,2)^sha_rotr(a,13)^sha_rotr(a,22);
         const uint32_t maj=(a&b)^(a&c)^(b&c);
         const uint32_t t2=s0+maj;
@@ -211,55 +227,200 @@ __device__ void sha_finish(DeviceSha256 *sha, uint8_t digest[32]) {
         digest[4*i+j]=uint8_t(sha->state[i]>>(24-8*j));
 }
 
+// Block-cooperative SHA-256 content digest (bit-for-bit identical to
+// checkpoint_content_digest_v2): coalesced 128-thread global staging + 32-way
+// parallel message-schedule expansion in bank-conflict-free shared memory +
+// parallel exact-face counting with zero-face fast skip.
 __global__ void content_digest_kernel(
     Buffers buffers, const void *charge_faces, uint64_t charge_face_count,
     uint64_t charge_face_stride, const void *interfaces, uint64_t interface_stride,
-    ContentDigestIdentity identity, uint8_t *digest) {
-    if(blockIdx.x!=0||threadIdx.x!=0)return;
-    DeviceSha256 sha{};sha_init(&sha);
-    const auto *identity_bytes = reinterpret_cast<const uint8_t *>(&identity);
-    sha_segment(&sha,1,identity_bytes + offsetof(ContentDigestIdentity, static_digest),
-                sizeof(identity.static_digest));
-    sha_segment(&sha,2,identity_bytes + offsetof(ContentDigestIdentity, lineage),
-                sizeof(identity.lineage));
-    sha_segment(&sha,3,&identity.accepted_sequence,sizeof(identity.accepted_sequence));
-    sha_segment(&sha,4,identity_bytes + offsetof(ContentDigestIdentity, grid),sizeof(identity.grid));
-    sha_segment(&sha,5,identity_bytes + offsetof(ContentDigestIdentity, cell_size),sizeof(identity.cell_size));
-    sha_segment(&sha,6,&identity.descriptor_revision,sizeof(identity.descriptor_revision));
-    sha_segment(&sha,7,&identity.source_revision,sizeof(identity.source_revision));
-    sha_segment(&sha,8,buffers.active,buffers.cells);
-    sha_segment(&sha,9,buffers.potential,buffers.cells*sizeof(double));
-    sha_segment(&sha,10,buffers.jx,buffers.jx_count*sizeof(double));
-    sha_segment(&sha,11,buffers.jy,buffers.jy_count*sizeof(double));
-    sha_segment(&sha,12,buffers.jz,buffers.jz_count*sizeof(double));
-    uint64_t exact_count=0;
-    for(uint64_t i=0;i<charge_face_count;++i){
-        uint32_t kind=0,axis=0;int32_t side=0;uint64_t adjacent=0;double area=0,value=0;
-        load_charge_face(charge_faces,charge_face_stride,i,&kind,&axis,&side,&adjacent,&area,&value);
-        if(kind==FULLMAG_FDM_GPU_TRANSPORT_CHARGE_BOUNDARY_EXACT_DENSITY)++exact_count;
+    ContentDigestIdentity identity, uint8_t *digest,
+    const uint32_t *guard_gauge_invalid, const DeviceSolveMetrics *guard_metrics) {
+    if (blockIdx.x != 0) return;
+    if (guard_gauge_invalid != nullptr && *guard_gauge_invalid != 0u) return;
+    if (guard_metrics != nullptr &&
+        guard_metrics->reason != FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED)
+        return;
+
+    __shared__ DeviceSha256 sha_shared;
+    __shared__ alignas(16) uint8_t smem_bytes[kShaBatchBlocks * 64];
+    __shared__ uint32_t smem_wk[64][kShaBatchBlocks];
+    __shared__ uint64_t exact_count_shared;
+    __shared__ uint64_t smem_reduce[kShaThreads];
+
+    if (threadIdx.x == 0) {
+        sha_init(&sha_shared);
+        const auto *identity_bytes = reinterpret_cast<const uint8_t *>(&identity);
+        sha_segment(&sha_shared, 1, identity_bytes + offsetof(ContentDigestIdentity, static_digest),
+                    sizeof(identity.static_digest));
+        sha_segment(&sha_shared, 2, identity_bytes + offsetof(ContentDigestIdentity, lineage),
+                    sizeof(identity.lineage));
+        sha_segment(&sha_shared, 3, &identity.accepted_sequence, sizeof(identity.accepted_sequence));
+        sha_segment(&sha_shared, 4, identity_bytes + offsetof(ContentDigestIdentity, grid), sizeof(identity.grid));
+        sha_segment(&sha_shared, 5, identity_bytes + offsetof(ContentDigestIdentity, cell_size), sizeof(identity.cell_size));
+        sha_segment(&sha_shared, 6, &identity.descriptor_revision, sizeof(identity.descriptor_revision));
+        sha_segment(&sha_shared, 7, &identity.source_revision, sizeof(identity.source_revision));
     }
-    sha_segment(&sha,13,&exact_count,sizeof(exact_count));
-    for(uint64_t i=0;i<charge_face_count;++i){
-        uint32_t kind=0,axis=0;int32_t side=0;uint64_t adjacent=0;double area=0,value=0;
-        load_charge_face(charge_faces,charge_face_stride,i,&kind,&axis,&side,&adjacent,&area,&value);
-        if(kind!=FULLMAG_FDM_GPU_TRANSPORT_CHARGE_BOUNDARY_EXACT_DENSITY)continue;
-        sha_update(&sha,&adjacent,sizeof(adjacent));sha_update(&sha,&axis,sizeof(axis));
-        sha_update(&sha,&side,sizeof(side));sha_update(&sha,&area,sizeof(area));
-        const uint64_t source_id=load_charge_source_id(charge_faces,charge_face_stride,i);
-        sha_update(&sha,&value,sizeof(value));sha_update(&sha,&source_id,sizeof(source_id));
+
+    auto sha_update_block = [&](const void *source, uint64_t length) {
+        __syncthreads();
+        if (length < 256u) {
+            if (threadIdx.x == 0) sha_update(&sha_shared, source, length);
+            return;
+        }
+        const uint32_t used = sha_shared.used;
+        const uint32_t need = (64u - used) & 63u;
+        __syncthreads();
+        const auto *bytes = static_cast<const uint8_t *>(source);
+        if (threadIdx.x == 0) {
+            sha_shared.bytes += length;
+            if (need != 0u) {
+                for (uint32_t k = 0; k < need; ++k)
+                    sha_shared.block[used + k] = bytes[k];
+                sha_transform(&sha_shared);
+                sha_shared.used = 0u;
+            }
+        }
+        __syncthreads();
+        const uint8_t *ptr = bytes + need;
+        uint64_t rem = length - need;
+        while (rem >= 64u) {
+            const uint32_t nblocks = (rem >> 6) < kShaBatchBlocks
+                ? static_cast<uint32_t>(rem >> 6)
+                : kShaBatchBlocks;
+            const uint32_t chunk_bytes = nblocks << 6;
+            if ((reinterpret_cast<uintptr_t>(ptr) & 3u) == 0u) {
+                const uint32_t nwords = chunk_bytes >> 2;
+                const auto *src_u32 = reinterpret_cast<const uint32_t *>(ptr);
+                auto *dst_u32 = reinterpret_cast<uint32_t *>(smem_bytes);
+                for (uint32_t w = threadIdx.x; w < nwords; w += blockDim.x)
+                    dst_u32[w] = src_u32[w];
+            } else {
+                for (uint32_t b = threadIdx.x; b < chunk_bytes; b += blockDim.x)
+                    smem_bytes[b] = ptr[b];
+            }
+            __syncthreads();
+            if (threadIdx.x < nblocks) {
+                const uint32_t b = threadIdx.x;
+                const auto *blk = reinterpret_cast<const uint32_t *>(smem_bytes + (b << 6));
+                uint32_t w[64];
+                #pragma unroll
+                for (uint32_t i = 0; i < 16; ++i) {
+                    w[i] = __byte_perm(blk[i], 0u, 0x0123u);
+                    smem_wk[i][b] = w[i] + kSha256K[i];
+                }
+                #pragma unroll
+                for (uint32_t i = 16; i < 64; ++i) {
+                    const uint32_t s0 = sha_rotr(w[i - 15], 7) ^ sha_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+                    const uint32_t s1 = sha_rotr(w[i - 2], 17) ^ sha_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+                    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+                    smem_wk[i][b] = w[i] + kSha256K[i];
+                }
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                uint32_t s0 = sha_shared.state[0], s1 = sha_shared.state[1];
+                uint32_t s2 = sha_shared.state[2], s3 = sha_shared.state[3];
+                uint32_t s4 = sha_shared.state[4], s5 = sha_shared.state[5];
+                uint32_t s6 = sha_shared.state[6], s7 = sha_shared.state[7];
+                for (uint32_t b = 0; b < nblocks; ++b) {
+                    uint32_t a = s0, bb = s1, c = s2, d = s3;
+                    uint32_t e = s4, f = s5, g = s6, h = s7;
+                    #pragma unroll
+                    for (uint32_t i = 0; i < 64; ++i) {
+                        const uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+                        const uint32_t ch = (e & f) ^ ((~e) & g);
+                        const uint32_t t1 = h + S1 + ch + smem_wk[i][b];
+                        const uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+                        const uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+                        const uint32_t t2 = S0 + maj;
+                        h = g; g = f; f = e; e = d + t1;
+                        d = c; c = bb; bb = a; a = t1 + t2;
+                    }
+                    s0 += a; s1 += bb; s2 += c; s3 += d;
+                    s4 += e; s5 += f; s6 += g; s7 += h;
+                }
+                sha_shared.state[0] = s0; sha_shared.state[1] = s1;
+                sha_shared.state[2] = s2; sha_shared.state[3] = s3;
+                sha_shared.state[4] = s4; sha_shared.state[5] = s5;
+                sha_shared.state[6] = s6; sha_shared.state[7] = s7;
+            }
+            ptr += chunk_bytes;
+            rem -= chunk_bytes;
+            __syncthreads();
+        }
+        if (threadIdx.x == 0 && rem != 0u) {
+            for (uint32_t k = 0; k < rem; ++k) sha_shared.block[k] = ptr[k];
+            sha_shared.used = static_cast<uint32_t>(rem);
+        }
+    };
+
+    auto sha_segment_block = [&](uint32_t tag, const void *source, uint64_t length) {
+        if (threadIdx.x == 0) {
+            sha_update(&sha_shared, &tag, sizeof(tag));
+            sha_update(&sha_shared, &length, sizeof(length));
+        }
+        sha_update_block(source, length);
+    };
+
+    sha_segment_block(8, buffers.active, buffers.cells);
+    sha_segment_block(9, buffers.potential, buffers.cells * sizeof(double));
+    sha_segment_block(10, buffers.jx, buffers.jx_count * sizeof(double));
+    sha_segment_block(11, buffers.jy, buffers.jy_count * sizeof(double));
+    sha_segment_block(12, buffers.jz, buffers.jz_count * sizeof(double));
+
+    uint64_t local_exact = 0;
+    for (uint64_t i = threadIdx.x; i < charge_face_count; i += blockDim.x) {
+        uint32_t kind = 0, axis = 0;
+        int32_t side = 0;
+        uint64_t adjacent = 0;
+        double area = 0.0, value = 0.0;
+        load_charge_face(charge_faces, charge_face_stride, i, &kind, &axis, &side,
+                         &adjacent, &area, &value);
+        if (kind == FULLMAG_FDM_GPU_TRANSPORT_CHARGE_BOUNDARY_EXACT_DENSITY)
+            ++local_exact;
     }
-    sha_segment(&sha,14,&buffers.interface_count,sizeof(buffers.interface_count));
-    const double *trace_arrays[4]={buffers.interface_from_trace_v,buffers.interface_to_trace_v,
-        buffers.interface_delta_trace_v,buffers.interface_charge_current_density};
+    smem_reduce[threadIdx.x] = local_exact;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x / 2; stride != 0; stride >>= 1) {
+        if (threadIdx.x < stride) smem_reduce[threadIdx.x] += smem_reduce[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        exact_count_shared = smem_reduce[0];
+        sha_segment(&sha_shared, 13, &exact_count_shared, sizeof(exact_count_shared));
+        if (exact_count_shared != 0) {
+            for (uint64_t i = 0; i < charge_face_count; ++i) {
+                uint32_t kind = 0, axis = 0;
+                int32_t side = 0;
+                uint64_t adjacent = 0;
+                double area = 0.0, value = 0.0;
+                load_charge_face(charge_faces, charge_face_stride, i, &kind, &axis, &side,
+                                 &adjacent, &area, &value);
+                if (kind != FULLMAG_FDM_GPU_TRANSPORT_CHARGE_BOUNDARY_EXACT_DENSITY) continue;
+                sha_update(&sha_shared, &adjacent, sizeof(adjacent));
+                sha_update(&sha_shared, &axis, sizeof(axis));
+                sha_update(&sha_shared, &side, sizeof(side));
+                sha_update(&sha_shared, &area, sizeof(area));
+                const uint64_t source_id = load_charge_source_id(charge_faces, charge_face_stride, i);
+                sha_update(&sha_shared, &value, sizeof(value));
+                sha_update(&sha_shared, &source_id, sizeof(source_id));
+            }
+        }
+        sha_segment(&sha_shared, 14, &buffers.interface_count, sizeof(buffers.interface_count));
+    }
+    const double *trace_arrays[4] = {
+        buffers.interface_from_trace_v, buffers.interface_to_trace_v,
+        buffers.interface_delta_trace_v, buffers.interface_charge_current_density};
     (void)interfaces;
     (void)interface_stride;
-    for(uint32_t lane=0;lane<4;++lane){
-        const uint32_t tag=15+lane;
-        const uint64_t bytes=buffers.interface_count*sizeof(double);
-        sha_update(&sha,&tag,sizeof(tag));sha_update(&sha,&bytes,sizeof(bytes));
-        sha_update(&sha,trace_arrays[lane],bytes);
+    for (uint32_t lane = 0; lane < 4; ++lane) {
+        const uint32_t tag = 15 + lane;
+        const uint64_t bytes = buffers.interface_count * sizeof(double);
+        sha_segment_block(tag, trace_arrays[lane], bytes);
     }
-    sha_finish(&sha,digest);
+    __syncthreads();
+    if (threadIdx.x == 0) sha_finish(&sha_shared, digest);
 }
 
 __device__ uint64_t cell_index(uint64_t x, uint64_t y, uint64_t z,
@@ -537,6 +698,54 @@ __global__ void assemble_charge_fv_kernel(
     }
 }
 
+// Recomputes ONLY the FV right-hand side vector `rhs` from updated boundary
+// face values while preserving the already-assembled operator (diag, gx/gy/gz),
+// AMG hierarchy, connected components, and cuDSS Cholesky factorization.
+__global__ void update_charge_rhs_kernel(
+    uint64_t nx, uint64_t ny, uint64_t nz, double hx, double hy, double hz,
+    const uint8_t *active, const double *sigma, const void *face_payload,
+    uint64_t face_count, uint64_t face_stride, double *rhs) {
+    const uint64_t cells = nx * ny * nz;
+    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < cells;
+         i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+        if (!active[i]) {
+            rhs[i] = 0.0;
+            continue;
+        }
+        const uint64_t x = i % nx;
+        const uint64_t yz = i / nx;
+        const uint64_t y = yz % ny;
+        const uint64_t z = yz / ny;
+        double source = 0.0;
+        const uint64_t coordinates[3] = {x, y, z};
+        const uint64_t extents[3] = {nx, ny, nz};
+        for (uint32_t boundary_axis = 0; boundary_axis < 3; ++boundary_axis) {
+            for (int32_t boundary_side = -1; boundary_side <= 1; boundary_side += 2) {
+                if ((boundary_side < 0 && coordinates[boundary_axis] != 0) ||
+                    (boundary_side > 0 && coordinates[boundary_axis] + 1 != extents[boundary_axis]))
+                    continue;
+                const uint64_t f = boundary_ordinal(
+                    boundary_axis, boundary_side, x, y, z, nx, ny, nz);
+                if (f >= face_count) continue;
+                uint32_t kind = 0, axis = 0;
+                int32_t side = 0;
+                uint64_t adjacent = 0;
+                double area = 0.0, value = 0.0;
+                load_charge_face(face_payload, face_stride, f, &kind, &axis, &side,
+                                 &adjacent, &area, &value);
+                if (kind == FULLMAG_FDM_GPU_TRANSPORT_CHARGE_BOUNDARY_VOLTAGE) {
+                    const double normal_h = axis == 0 ? hx : axis == 1 ? hy : hz;
+                    const double conductance = 2.0 * sigma[i] * area / normal_h;
+                    source += conductance * value;
+                } else if (kind == FULLMAG_FDM_GPU_TRANSPORT_CHARGE_BOUNDARY_EXACT_DENSITY) {
+                    source -= value * area;
+                }
+            }
+        }
+        rhs[i] = source;
+    }
+}
+
 __device__ double apply_level_row(
     uint64_t i, const double *v, const CoarseLevel &lvl) {
     const uint64_t nx = lvl.nx;
@@ -681,7 +890,8 @@ __device__ double deterministic_dot_coop(
 
 __global__ void assign_geometric_aggregates_kernel(
     uint64_t nx, uint64_t ny, uint64_t nz, uint64_t coarse_nx,
-    uint64_t coarse_ny, uint64_t *aggregate) {
+    uint64_t coarse_ny, uint8_t step_x, uint8_t step_y, uint8_t step_z,
+    uint64_t *aggregate) {
     const uint64_t cells = nx * ny * nz;
     for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < cells;
          i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
@@ -689,22 +899,24 @@ __global__ void assign_geometric_aggregates_kernel(
         const uint64_t yz = i / nx;
         const uint64_t y = yz % ny;
         const uint64_t z = yz / ny;
-        aggregate[i] = x / 2 + coarse_nx * (y / 2 + coarse_ny * (z / 2));
+        aggregate[i] = (x / step_x) + coarse_nx * ((y / step_y) + coarse_ny * (z / step_z));
     }
 }
 
-// Builds exact Level-1 2x2x2 geometric RAP for both readback oracle compatibility
-// (coarse_diag, coarse_edge_a/b/weight) and uniform multi-level stencil storage
-// (l1_gx, l1_gy, l1_gz).
+// Builds exact Level-1 geometric RAP (2x2x2 on isotropic grids, 2x2x1 XY
+// semi-coarsening on thin-film anisotropic grids) for both readback oracle
+// compatibility (coarse_diag, coarse_edge_a/b/weight) and uniform multi-level
+// stencil storage (l1_gx, l1_gy, l1_gz).
 __global__ void build_geometric_rap_kernel(
     const uint8_t *active, const double *diag, const double *gx, const double *gy,
     const double *gz, uint64_t nx, uint64_t ny, uint64_t nz,
+    uint8_t step_x, uint8_t step_y, uint8_t step_z,
     const uint64_t *aggregate, double *coarse_diag, uint64_t *coarse_edge_a,
     uint64_t *coarse_edge_b, double *coarse_edge_weight,
     double *l1_gx, double *l1_gy, double *l1_gz) {
-    const uint64_t coarse_nx = (nx + 1) / 2;
-    const uint64_t coarse_ny = (ny + 1) / 2;
-    const uint64_t coarse_nz = (nz + 1) / 2;
+    const uint64_t coarse_nx = (nx + step_x - 1) / step_x;
+    const uint64_t coarse_ny = (ny + step_y - 1) / step_y;
+    const uint64_t coarse_nz = (nz + step_z - 1) / step_z;
     const uint64_t coarse_cells = coarse_nx * coarse_ny * coarse_nz;
     const uint64_t plane = nx * ny;
     const uint64_t x_edges = coarse_nx > 1 ? (coarse_nx - 1) * coarse_ny * coarse_nz : 0;
@@ -718,14 +930,14 @@ __global__ void build_geometric_rap_kernel(
         const uint64_t cz = cyz / coarse_ny;
         double diagonal = 0.0;
         double wx = 0.0, wy = 0.0, wz = 0.0;
-        for (uint64_t dz = 0; dz < 2; ++dz) {
-            const uint64_t z = 2 * cz + dz;
+        for (uint64_t dz = 0; dz < step_z; ++dz) {
+            const uint64_t z = step_z * cz + dz;
             if (z >= nz) continue;
-            for (uint64_t dy = 0; dy < 2; ++dy) {
-                const uint64_t y = 2 * cy + dy;
+            for (uint64_t dy = 0; dy < step_y; ++dy) {
+                const uint64_t y = step_y * cy + dy;
                 if (y >= ny) continue;
-                for (uint64_t dx = 0; dx < 2; ++dx) {
-                    const uint64_t x = 2 * cx + dx;
+                for (uint64_t dx = 0; dx < step_x; ++dx) {
+                    const uint64_t x = step_x * cx + dx;
                     if (x >= nx) continue;
                     const uint64_t i = x + nx * (y + ny * z);
                     if (!active[i]) continue;
@@ -770,9 +982,13 @@ __global__ void build_geometric_rap_kernel(
     }
 }
 
-// Exact 2x2x2 Galerkin RAP coarsening for levels l >= 2.
+// Exact Galerkin RAP coarsening for levels l >= 2 (supports both 2x2x2
+// isotropic coarsening and 2x2x1 XY thin-film semi-coarsening).
 __global__ void build_coarse_rap_level_kernel(CoarseLevel fine, CoarseLevel coarse) {
     const uint64_t fplane = fine.nx * fine.ny;
+    const uint64_t sx = fine.step_x;
+    const uint64_t sy = fine.step_y;
+    const uint64_t sz = fine.step_z;
     for (uint64_t c = blockIdx.x * blockDim.x + threadIdx.x; c < coarse.cells;
          c += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
         const uint64_t cx = c % coarse.nx;
@@ -783,14 +999,14 @@ __global__ void build_coarse_rap_level_kernel(CoarseLevel fine, CoarseLevel coar
         double d = 0.0;
         double wx = 0.0, wy = 0.0, wz = 0.0;
         double w_neg = 0.0;
-        for (uint64_t dz = 0; dz < 2; ++dz) {
-            const uint64_t z = 2 * cz + dz;
+        for (uint64_t dz = 0; dz < sz; ++dz) {
+            const uint64_t z = sz * cz + dz;
             if (z >= fine.nz) continue;
-            for (uint64_t dy = 0; dy < 2; ++dy) {
-                const uint64_t y = 2 * cy + dy;
+            for (uint64_t dy = 0; dy < sy; ++dy) {
+                const uint64_t y = sy * cy + dy;
                 if (y >= fine.ny) continue;
-                for (uint64_t dx = 0; dx < 2; ++dx) {
-                    const uint64_t x = 2 * cx + dx;
+                for (uint64_t dx = 0; dx < sx; ++dx) {
+                    const uint64_t x = sx * cx + dx;
                     if (x >= fine.nx) continue;
                     const uint64_t i = x + fine.nx * (y + fine.ny * z);
                     const double fi = fine.diag[i];
@@ -800,15 +1016,15 @@ __global__ void build_coarse_rap_level_kernel(CoarseLevel fine, CoarseLevel coar
                     if (dy == 0 && y > 0) w_neg += fine.gy[i - fine.nx];
                     if (dz == 0 && z > 0) w_neg += fine.gz[i - fplane];
                     if (x + 1 < fine.nx && fine.gx[i] > 0.0) {
-                        if (dx == 0) d -= 2.0 * fine.gx[i];
+                        if (dx + 1 < sx) d -= 2.0 * fine.gx[i];
                         else if (cx + 1 < coarse.nx) wx += fine.gx[i];
                     }
                     if (y + 1 < fine.ny && fine.gy[i] > 0.0) {
-                        if (dy == 0) d -= 2.0 * fine.gy[i];
+                        if (dy + 1 < sy) d -= 2.0 * fine.gy[i];
                         else if (cy + 1 < coarse.ny) wy += fine.gy[i];
                     }
                     if (z + 1 < fine.nz && fine.gz[i] > 0.0) {
-                        if (dz == 0) d -= 2.0 * fine.gz[i];
+                        if (dz + 1 < sz) d -= 2.0 * fine.gz[i];
                         else if (cz + 1 < coarse.nz) wz += fine.gz[i];
                     }
                 }
@@ -1179,6 +1395,74 @@ __global__ void label_reference_components_coop_kernel(
     }
 }
 
+// Re-evaluates free-component RHS balance after an in-place source_revision RHS
+// update without recomputing connected components or AMG/cuDSS structures.
+__global__ void recheck_free_component_balance_coop_kernel(
+    uint64_t cells, const uint64_t *labels, const uint8_t *component_anchored,
+    const uint32_t *free_component_ids, const uint32_t *device_component_count,
+    const uint32_t *device_free_component_count, const double *rhs,
+    uint32_t *device_has_unbalanced_free, double *comp_rhs_sum_scratch,
+    double *comp_rhs_l1_scratch, double *partials) {
+    extern __shared__ double shared_buf[];
+    cg::grid_group grid = cg::this_grid();
+    const uint32_t fc = *device_free_component_count;
+    if (grid.thread_rank() == 0) *device_has_unbalanced_free = 0u;
+    if (fc == 0u) return;
+    grid.sync();
+    const uint32_t comp_count = *device_component_count;
+    if (comp_count <= 32u) {
+        double *partials_sum = partials;
+        double *partials_l1 = partials + kMaxCoopBlocks;
+        for (uint32_t k = 0; k < fc; ++k) {
+            const uint32_t c = free_component_ids[k];
+            double local_sum = 0.0, local_l1 = 0.0;
+            for (uint64_t i = grid.thread_rank(); i < cells; i += grid.size()) {
+                if (labels[i] == c) {
+                    local_sum += rhs[i];
+                    local_l1 += fabs(rhs[i]);
+                }
+            }
+            const double b_sum = deterministic_block_reduce_sum(local_sum, shared_buf);
+            if (threadIdx.x == 0) partials_sum[blockIdx.x] = b_sum;
+            const double b_l1 = deterministic_block_reduce_sum(local_l1, shared_buf);
+            if (threadIdx.x == 0) partials_l1[blockIdx.x] = b_l1;
+            grid.sync();
+            if (grid.thread_rank() == 0) {
+                double rhs_sum = 0.0, rhs_l1 = 0.0;
+                for (uint32_t b = 0; b < gridDim.x; ++b) {
+                    rhs_sum += partials_sum[b];
+                    rhs_l1 += partials_l1[b];
+                }
+                const double tol = 64.0 * DBL_EPSILON * rhs_l1;
+                if (fabs(rhs_sum) > tol) *device_has_unbalanced_free = 1u;
+            }
+            grid.sync();
+        }
+    } else {
+        for (uint64_t c = grid.thread_rank(); c < comp_count; c += grid.size()) {
+            comp_rhs_sum_scratch[c] = 0.0;
+            comp_rhs_l1_scratch[c] = 0.0;
+        }
+        grid.sync();
+        for (uint64_t i = grid.thread_rank(); i < cells; i += grid.size()) {
+            const uint64_t c = labels[i];
+            if (c == UINT64_MAX || component_anchored[c] != 0) continue;
+            atomicAdd(comp_rhs_sum_scratch + c, rhs[i]);
+            atomicAdd(comp_rhs_l1_scratch + c, fabs(rhs[i]));
+        }
+        grid.sync();
+        if (grid.thread_rank() == 0) {
+            for (uint32_t k = 0; k < fc; ++k) {
+                const uint32_t c = free_component_ids[k];
+                const double tol = 64.0 * DBL_EPSILON * comp_rhs_l1_scratch[c];
+                if (fabs(comp_rhs_sum_scratch[c]) > tol)
+                    *device_has_unbalanced_free = 1u;
+            }
+        }
+        grid.sync();
+    }
+}
+
 __global__ void evaluate_gauge_policy_kernel(
     uint32_t gauge_policy, const uint32_t *has_unanchored,
     const uint32_t *has_unbalanced_free, uint32_t *invalid) {
@@ -1293,25 +1577,112 @@ __device__ void rb_gs_sweep_block0(
     __syncthreads();
 }
 
-// Fused residual + 2x2x2 restriction: coarse_rhs = R (fine_rhs - A_fine * fine_u).
+// On-the-fly Z-line Thomas tridiagonal solver for one (x, y) column (nz <= 16,
+// zero extra VRAM). Solves vertical coupling exactly across thin-film layers
+// and conductivity jumps; paired in 2D XY red-black order (R->B pre, B->R post)
+// to remain strictly symmetric positive definite for PCG.
+__device__ __forceinline__ void solve_z_column_thomas(
+    const CoarseLevel &lvl, const uint8_t *active_or_null,
+    const double *rhs, double *u, uint64_t x, uint64_t y) {
+    const uint64_t nx = lvl.nx;
+    const uint64_t ny = lvl.ny;
+    const uint64_t nz = lvl.nz;
+    const uint64_t plane = nx * ny;
+    const uint64_t col_base = x + nx * y;
+    double c_prime[16];
+    double d_prime[16];
+    double max_diag = 0.0;
+    for (uint64_t z = 0; z < nz; ++z) {
+        const uint64_t i = col_base + z * plane;
+        const bool cell_active = (active_or_null == nullptr || active_or_null[i] != 0);
+        const double d = cell_active ? lvl.diag[i] : 0.0;
+        if (d > max_diag && isfinite(d)) max_diag = d;
+    }
+    const double pivot_floor = 128.0 * DBL_EPSILON * max_diag;
+    for (uint64_t z = 0; z < nz; ++z) {
+        const uint64_t i = col_base + z * plane;
+        const bool cell_active = (active_or_null == nullptr || active_or_null[i] != 0);
+        const double d = cell_active ? lvl.diag[i] : 0.0;
+        if (!(d > 0.0 && isfinite(d))) {
+            c_prime[z] = 0.0;
+            d_prime[z] = 0.0;
+            continue;
+        }
+        double b = rhs[i];
+        if (x > 0) b += lvl.gx[i - 1] * u[i - 1];
+        if (x + 1 < nx) b += lvl.gx[i] * u[i + 1];
+        if (y > 0) b += lvl.gy[i - nx] * u[i - nx];
+        if (y + 1 < ny) b += lvl.gy[i] * u[i + nx];
+        const double sub = (z > 0) ? -lvl.gz[i - plane] : 0.0;
+        const double sup = (z + 1 < nz) ? -lvl.gz[i] : 0.0;
+        const double denom = (z > 0) ? (d - sub * c_prime[z - 1]) : d;
+        if (denom > pivot_floor && isfinite(denom)) {
+            c_prime[z] = sup / denom;
+            d_prime[z] = ((z > 0) ? (b - sub * d_prime[z - 1]) : b) / denom;
+        } else {
+            c_prime[z] = 0.0;
+            d_prime[z] = 0.0;
+        }
+    }
+    double u_next = 0.0;
+    for (int z = static_cast<int>(nz) - 1; z >= 0; --z) {
+        const uint64_t i = col_base + static_cast<uint64_t>(z) * plane;
+        const double val = d_prime[z] - c_prime[z] * u_next;
+        u[i] = val;
+        u_next = val;
+    }
+}
+
+__device__ void z_line_rb_sweep_grid(
+    const CoarseLevel &lvl, const uint8_t *active_or_null,
+    const double *rhs, double *u, uint32_t color, cg::grid_group grid) {
+    const uint64_t nx = lvl.nx;
+    const uint64_t plane = nx * lvl.ny;
+    for (uint64_t col = grid.thread_rank(); col < plane; col += grid.size()) {
+        const uint64_t x = col % nx;
+        const uint64_t y = col / nx;
+        if (((x + y) & 1u) != color) continue;
+        solve_z_column_thomas(lvl, active_or_null, rhs, u, x, y);
+    }
+    grid.sync();
+}
+
+__device__ void z_line_rb_sweep_block0(
+    const CoarseLevel &lvl, const uint8_t *active_or_null,
+    const double *rhs, double *u, uint32_t color) {
+    const uint64_t nx = lvl.nx;
+    const uint64_t plane = nx * lvl.ny;
+    for (uint64_t col = threadIdx.x; col < plane; col += blockDim.x) {
+        const uint64_t x = col % nx;
+        const uint64_t y = col / nx;
+        if (((x + y) & 1u) != color) continue;
+        solve_z_column_thomas(lvl, active_or_null, rhs, u, x, y);
+    }
+    __syncthreads();
+}
+
+// Fused residual + geometric restriction: coarse_rhs = R (fine_rhs - A_fine * fine_u).
 __device__ void fused_residual_restrict_grid(
     const CoarseLevel &fine, const uint8_t *fine_active_or_null,
     const double *fine_rhs, const double *fine_u,
     const CoarseLevel &coarse, double *coarse_rhs, cg::grid_group grid) {
+    const uint64_t sx = fine.step_x;
+    const uint64_t sy = fine.step_y;
+    const uint64_t sz = fine.step_z;
     for (uint64_t c = grid.thread_rank(); c < coarse.cells; c += grid.size()) {
         const uint64_t cx = c % coarse.nx;
         const uint64_t cyz = c / coarse.nx;
         const uint64_t cy = cyz % coarse.ny;
         const uint64_t cz = cyz / coarse.ny;
         double sum = 0.0;
-        for (uint64_t dz = 0; dz < 2; ++dz) {
-            const uint64_t z = 2 * cz + dz;
+        for (uint64_t dz = 0; dz < sz; ++dz) {
+            const uint64_t z = sz * cz + dz;
             if (z >= fine.nz) continue;
-            for (uint64_t dy = 0; dy < 2; ++dy) {
-                const uint64_t y = 2 * cy + dy;
+            for (uint64_t dy = 0; dy < sy; ++dy) {
+                const uint64_t y = sy * cy + dy;
                 if (y >= fine.ny) continue;
-                for (uint64_t dx = 0; dx < 2; ++dx) {
-                    const uint64_t x = 2 * cx + dx;
+                for (uint64_t dx = 0; dx < sx; ++dx) {
+                    const uint64_t x = sx * cx + dx;
                     if (x >= fine.nx) continue;
                     const uint64_t i = x + fine.nx * (y + fine.ny * z);
                     if (fine_active_or_null != nullptr && fine_active_or_null[i] == 0) continue;
@@ -1328,20 +1699,23 @@ __device__ void fused_residual_restrict_block0(
     const CoarseLevel &fine, const uint8_t *fine_active_or_null,
     const double *fine_rhs, const double *fine_u,
     const CoarseLevel &coarse, double *coarse_rhs) {
+    const uint64_t sx = fine.step_x;
+    const uint64_t sy = fine.step_y;
+    const uint64_t sz = fine.step_z;
     for (uint64_t c = threadIdx.x; c < coarse.cells; c += blockDim.x) {
         const uint64_t cx = c % coarse.nx;
         const uint64_t cyz = c / coarse.nx;
         const uint64_t cy = cyz % coarse.ny;
         const uint64_t cz = cyz / coarse.ny;
         double sum = 0.0;
-        for (uint64_t dz = 0; dz < 2; ++dz) {
-            const uint64_t z = 2 * cz + dz;
+        for (uint64_t dz = 0; dz < sz; ++dz) {
+            const uint64_t z = sz * cz + dz;
             if (z >= fine.nz) continue;
-            for (uint64_t dy = 0; dy < 2; ++dy) {
-                const uint64_t y = 2 * cy + dy;
+            for (uint64_t dy = 0; dy < sy; ++dy) {
+                const uint64_t y = sy * cy + dy;
                 if (y >= fine.ny) continue;
-                for (uint64_t dx = 0; dx < 2; ++dx) {
-                    const uint64_t x = 2 * cx + dx;
+                for (uint64_t dx = 0; dx < sx; ++dx) {
+                    const uint64_t x = sx * cx + dx;
                     if (x >= fine.nx) continue;
                     const uint64_t i = x + fine.nx * (y + fine.ny * z);
                     if (fine_active_or_null != nullptr && fine_active_or_null[i] == 0) continue;
@@ -1358,13 +1732,16 @@ __device__ void prolong_add_grid(
     const CoarseLevel &fine, const uint8_t *fine_active_or_null,
     const CoarseLevel &coarse, const double *coarse_u, double *fine_u,
     cg::grid_group grid) {
+    const uint64_t sx = fine.step_x;
+    const uint64_t sy = fine.step_y;
+    const uint64_t sz = fine.step_z;
     for (uint64_t i = grid.thread_rank(); i < fine.cells; i += grid.size()) {
         if (fine_active_or_null != nullptr && fine_active_or_null[i] == 0) continue;
         const uint64_t x = i % fine.nx;
         const uint64_t yz = i / fine.nx;
         const uint64_t y = yz % fine.ny;
         const uint64_t z = yz / fine.ny;
-        const uint64_t c = (x / 2) + coarse.nx * ((y / 2) + coarse.ny * (z / 2));
+        const uint64_t c = (x / sx) + coarse.nx * ((y / sy) + coarse.ny * (z / sz));
         fine_u[i] += coarse_u[c];
     }
     grid.sync();
@@ -1373,13 +1750,16 @@ __device__ void prolong_add_grid(
 __device__ void prolong_add_block0(
     const CoarseLevel &fine, const uint8_t *fine_active_or_null,
     const CoarseLevel &coarse, const double *coarse_u, double *fine_u) {
+    const uint64_t sx = fine.step_x;
+    const uint64_t sy = fine.step_y;
+    const uint64_t sz = fine.step_z;
     for (uint64_t i = threadIdx.x; i < fine.cells; i += blockDim.x) {
         if (fine_active_or_null != nullptr && fine_active_or_null[i] == 0) continue;
         const uint64_t x = i % fine.nx;
         const uint64_t yz = i / fine.nx;
         const uint64_t y = yz % fine.ny;
         const uint64_t z = yz / fine.ny;
-        const uint64_t c = (x / 2) + coarse.nx * ((y / 2) + coarse.ny * (z / 2));
+        const uint64_t c = (x / sx) + coarse.nx * ((y / sy) + coarse.ny * (z / sz));
         fine_u[i] += coarse_u[c];
     }
     __syncthreads();
@@ -1393,8 +1773,35 @@ __device__ uint8_t cycle_gamma(
     return (l & 1u) == 0u ? 2u : 1u;
 }
 
+template <bool kThinFilmZ>
+__device__ __forceinline__ void smooth_sweep_grid(
+    const CoarseLevel &lvl, const uint8_t *act, const double *rhs, double *u,
+    uint32_t color, cg::grid_group grid) {
+    if constexpr (kThinFilmZ) {
+        if (lvl.use_z_line_smoother != 0u) {
+            z_line_rb_sweep_grid(lvl, act, rhs, u, color, grid);
+            return;
+        }
+    }
+    rb_gs_sweep_grid(lvl, act, rhs, u, color, grid);
+}
+
+template <bool kThinFilmZ>
+__device__ __forceinline__ void smooth_sweep_block0(
+    const CoarseLevel &lvl, const uint8_t *act, const double *rhs, double *u,
+    uint32_t color) {
+    if constexpr (kThinFilmZ) {
+        if (lvl.use_z_line_smoother != 0u) {
+            z_line_rb_sweep_block0(lvl, act, rhs, u, color);
+            return;
+        }
+    }
+    rb_gs_sweep_block0(lvl, act, rhs, u, color);
+}
+
 // Runs one symmetric W-cycle iteration in-place on levels [root_level .. level_count-1]
 // exclusively inside Block 0 using __syncthreads() (zero grid.sync overhead!).
+template <bool kThinFilmZ>
 __device__ void run_subcycle_block0(
     const DeviceAmgHierarchy &h, const uint8_t *fine_active,
     const DeviceAmgVectors &vecs, uint32_t root_level) {
@@ -1416,21 +1823,25 @@ __device__ void run_subcycle_block0(
                             : (d > 0.0 && isfinite(d) ? vecs.rhs[l][0] / d : 0.0);
                     }
                     __syncthreads();
+                } else if (kThinFilmZ && lvl.use_z_line_smoother != 0u &&
+                           lvl.nx == 1u && lvl.ny == 1u) {
+                    // Single Z column: Thomas tridiagonal solve is exact in one sweep.
+                    z_line_rb_sweep_block0(lvl, act, vecs.rhs[l], vecs.u[l], 0u);
                 } else {
                     for (uint32_t s = 0; s < kCoarsestHalfSweeps; ++s) {
-                        rb_gs_sweep_block0(lvl, act, vecs.rhs[l], vecs.u[l], 0u);
-                        rb_gs_sweep_block0(lvl, act, vecs.rhs[l], vecs.u[l], 1u);
+                        smooth_sweep_block0<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 0u);
+                        smooth_sweep_block0<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 1u);
                     }
                     for (uint32_t s = 0; s < kCoarsestHalfSweeps; ++s) {
-                        rb_gs_sweep_block0(lvl, act, vecs.rhs[l], vecs.u[l], 1u);
-                        rb_gs_sweep_block0(lvl, act, vecs.rhs[l], vecs.u[l], 0u);
+                        smooth_sweep_block0<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 1u);
+                        smooth_sweep_block0<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 0u);
                     }
                 }
                 if (l == root_level) break;
                 --l;
             } else {
-                rb_gs_sweep_block0(lvl, act, vecs.rhs[l], vecs.u[l], 0u);
-                rb_gs_sweep_block0(lvl, act, vecs.rhs[l], vecs.u[l], 1u);
+                smooth_sweep_block0<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 0u);
+                smooth_sweep_block0<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 1u);
                 const CoarseLevel &child = h.levels[l + 1u];
                 fused_residual_restrict_block0(
                     lvl, act, vecs.rhs[l], vecs.u[l], child, vecs.rhs[l + 1u]);
@@ -1450,8 +1861,8 @@ __device__ void run_subcycle_block0(
             } else {
                 prolong_add_block0(
                     lvl, act, h.levels[l + 1u], vecs.u[l + 1u], vecs.u[l]);
-                rb_gs_sweep_block0(lvl, act, vecs.rhs[l], vecs.u[l], 1u);
-                rb_gs_sweep_block0(lvl, act, vecs.rhs[l], vecs.u[l], 0u);
+                smooth_sweep_block0<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 1u);
+                smooth_sweep_block0<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 0u);
                 if (l == root_level) break;
                 --l;
             }
@@ -1461,6 +1872,7 @@ __device__ void run_subcycle_block0(
 
 // Multi-block symmetric multi-level geometric AMG W-cycle preconditioner with
 // Block-0 sub-hierarchy handoff for levels <= kBlock0CellThreshold cells.
+template <bool kThinFilmZ>
 __device__ void device_multilevel_amg_wcycle(
     const DeviceAmgHierarchy &h, const uint8_t *fine_active,
     const DeviceAmgVectors &vecs, cg::grid_group grid) {
@@ -1470,12 +1882,12 @@ __device__ void device_multilevel_amg_wcycle(
     grid.sync();
 
     if (h.level_count <= 1u) {
-        if (blockIdx.x == 0) run_subcycle_block0(h, fine_active, vecs, 0u);
+        if (blockIdx.x == 0) run_subcycle_block0<kThinFilmZ>(h, fine_active, vecs, 0u);
         grid.sync();
         return;
     }
     if (h.split_level == 0u) {
-        if (blockIdx.x == 0) run_subcycle_block0(h, fine_active, vecs, 0u);
+        if (blockIdx.x == 0) run_subcycle_block0<kThinFilmZ>(h, fine_active, vecs, 0u);
         grid.sync();
         return;
     }
@@ -1490,20 +1902,19 @@ __device__ void device_multilevel_amg_wcycle(
         const uint8_t *act = l == 0u ? fine_active : nullptr;
         if (stage[l] == 0u) {
             if (l + 1u == h.level_count) {
-                // Coarsest level reached in multi-block mode (only if coarsest > kBlock0CellThreshold).
                 for (uint32_t s = 0; s < kCoarsestHalfSweeps; ++s) {
-                    rb_gs_sweep_grid(lvl, act, vecs.rhs[l], vecs.u[l], 0u, grid);
-                    rb_gs_sweep_grid(lvl, act, vecs.rhs[l], vecs.u[l], 1u, grid);
+                    smooth_sweep_grid<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 0u, grid);
+                    smooth_sweep_grid<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 1u, grid);
                 }
                 for (uint32_t s = 0; s < kCoarsestHalfSweeps; ++s) {
-                    rb_gs_sweep_grid(lvl, act, vecs.rhs[l], vecs.u[l], 1u, grid);
-                    rb_gs_sweep_grid(lvl, act, vecs.rhs[l], vecs.u[l], 0u, grid);
+                    smooth_sweep_grid<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 1u, grid);
+                    smooth_sweep_grid<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 0u, grid);
                 }
                 if (l == 0u) break;
                 --l;
             } else {
-                rb_gs_sweep_grid(lvl, act, vecs.rhs[l], vecs.u[l], 0u, grid);
-                rb_gs_sweep_grid(lvl, act, vecs.rhs[l], vecs.u[l], 1u, grid);
+                smooth_sweep_grid<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 0u, grid);
+                smooth_sweep_grid<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 1u, grid);
                 const CoarseLevel &child = h.levels[l + 1u];
                 fused_residual_restrict_grid(
                     lvl, act, vecs.rhs[l], vecs.u[l], child, vecs.rhs[l + 1u], grid);
@@ -1515,12 +1926,12 @@ __device__ void device_multilevel_amg_wcycle(
                             vecs.u[l + 1u][i] = 0.0;
                         __syncthreads();
                         for (uint8_t v = 0; v < gamma; ++v)
-                            run_subcycle_block0(h, fine_active, vecs, l + 1u);
+                            run_subcycle_block0<kThinFilmZ>(h, fine_active, vecs, l + 1u);
                     }
                     grid.sync();
                     prolong_add_grid(lvl, act, child, vecs.u[l + 1u], vecs.u[l], grid);
-                    rb_gs_sweep_grid(lvl, act, vecs.rhs[l], vecs.u[l], 1u, grid);
-                    rb_gs_sweep_grid(lvl, act, vecs.rhs[l], vecs.u[l], 0u, grid);
+                    smooth_sweep_grid<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 1u, grid);
+                    smooth_sweep_grid<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 0u, grid);
                     if (l == 0u) break;
                     --l;
                 } else {
@@ -1541,8 +1952,8 @@ __device__ void device_multilevel_amg_wcycle(
             } else {
                 prolong_add_grid(
                     lvl, act, h.levels[l + 1u], vecs.u[l + 1u], vecs.u[l], grid);
-                rb_gs_sweep_grid(lvl, act, vecs.rhs[l], vecs.u[l], 1u, grid);
-                rb_gs_sweep_grid(lvl, act, vecs.rhs[l], vecs.u[l], 0u, grid);
+                smooth_sweep_grid<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 1u, grid);
+                smooth_sweep_grid<kThinFilmZ>(lvl, act, vecs.rhs[l], vecs.u[l], 0u, grid);
                 if (l == 0u) break;
                 --l;
             }
@@ -1550,16 +1961,18 @@ __device__ void device_multilevel_amg_wcycle(
     }
 }
 
+template <bool kThinFilmZ>
 __global__ void charge_pcg_device_amg_kernel(
     const uint8_t *active, DeviceAmgHierarchy amg, DeviceAmgVectors amg_vecs,
     const double *rhs, double tolerance, uint64_t max_iterations,
     const double *warm_potential, uint32_t warm_start_used,
     uint32_t gauge_policy, const uint64_t *component_labels,
     const uint32_t *free_component_ids, const uint64_t *free_component_sizes,
-    const uint32_t *free_component_count_device,
+    const uint32_t *free_component_count_device, const uint32_t *guard_gauge_invalid,
     double *potential, double *r, double *z, double *p,
     double *ap, double *fine_tmp, double *partials, DevicePcgState *state,
     const DeviceHierarchyInfo *hierarchy, DeviceSolveMetrics *metrics) {
+    if (guard_gauge_invalid != nullptr && *guard_gauge_invalid != 0u) return;
     extern __shared__ double shared[];
     cg::grid_group grid = cg::this_grid();
     const CoarseLevel &fine = amg.levels[0];
@@ -1612,26 +2025,42 @@ __global__ void charge_pcg_device_amg_kernel(
 
     const double rhs_norm_squared = deterministic_dot_coop(
         effective_rhs, effective_rhs, cells, partials, &state->scalar0, shared, grid);
-    const double initial_residual_squared = deterministic_dot_coop(
-        r, r, cells, partials, &state->scalar1, shared, grid);
-    if (grid.thread_rank() == 0) {
-        state->norm_b = sqrt(rhs_norm_squared);
-        state->residual_norm = state->norm_b == 0.0
-            ? sqrt(initial_residual_squared)
-            : sqrt(initial_residual_squared) / state->norm_b;
-        state->completed = 0;
-        state->reason = state->residual_norm <= tolerance
-            ? FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED
-            : state->norm_b == 0.0
-                ? FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_ALGEBRAIC_FAILURE
-                : FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_MAX_ITERATIONS;
-        metrics->debug_rho = 0.0;
-        metrics->debug_denominator = 1.0;
+    if (rhs_norm_squared == 0.0) {
+        // Exact unique zero solution for SPD/projected zero-RHS systems; never
+        // retain a stale non-zero warm-start potential from a prior source revision.
+        for (uint64_t i = grid.thread_rank(); i < cells; i += grid.size()) {
+            potential[i] = 0.0;
+            r[i] = 0.0;
+        }
+        grid.sync();
+        if (grid.thread_rank() == 0) {
+            state->norm_b = 0.0;
+            state->residual_norm = 0.0;
+            state->completed = 0;
+            state->reason = FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED;
+            metrics->debug_rho = 0.0;
+            metrics->debug_denominator = 1.0;
+        }
+    } else {
+        const double initial_residual_squared = deterministic_dot_coop(
+            r, r, cells, partials, &state->scalar1, shared, grid);
+        if (grid.thread_rank() == 0) {
+            state->norm_b = sqrt(rhs_norm_squared);
+            state->residual_norm = sqrt(initial_residual_squared) / state->norm_b;
+            state->completed = 0;
+            state->reason = !isfinite(state->residual_norm)
+                ? FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_NON_FINITE
+                : state->residual_norm <= tolerance
+                    ? FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED
+                    : FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_MAX_ITERATIONS;
+            metrics->debug_rho = 0.0;
+            metrics->debug_denominator = 1.0;
+        }
     }
     grid.sync();
 
     if (state->reason == FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_MAX_ITERATIONS) {
-        device_multilevel_amg_wcycle(amg, active, amg_vecs, grid);
+        device_multilevel_amg_wcycle<kThinFilmZ>(amg, active, amg_vecs, grid);
         if (zero_mean && free_count > 0u) {
             project_free_component_means_coop(
                 z, component_labels, free_component_ids, free_component_sizes,
@@ -1691,7 +2120,7 @@ __global__ void charge_pcg_device_amg_kernel(
             grid.sync();
             if (state->reason != FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_MAX_ITERATIONS)
                 break;
-            device_multilevel_amg_wcycle(amg, active, amg_vecs, grid);
+            device_multilevel_amg_wcycle<kThinFilmZ>(amg, active, amg_vecs, grid);
             if (zero_mean && free_count > 0u) {
                 project_free_component_means_coop(
                     z, component_labels, free_component_ids, free_component_sizes,
@@ -1743,57 +2172,177 @@ __global__ void build_pinned_mask_kernel(
     }
 }
 
-// Assembles the symmetric lower-triangle CSR of the 7-point FV operator directly
-// on GPU in closed form (zero prefix-sum, zero host transfers).
-// For each unanchored free component, adds a rank-1 diagonal pin (+diag[p] e_p e_p^T)
-// at the centered pin cell p so A_hat is strictly SPD with unmodified off-diagonals
-// and solves A_hat x = b with x[p] = 0 automatically whenever 1^T b = 0.
-__global__ void assemble_cudss_lower_csr_kernel(
-    uint64_t nx, uint64_t ny, uint64_t nz, uint64_t total_nnz,
-    const uint8_t *active, const uint8_t *pinned_mask,
-    const double *diag, const double *gx, const double *gy, const double *gz,
-    int32_t *d_offsets, int32_t *d_columns, double *d_values) {
+// Plans active-cell compacted lower-triangle CSR structure on GPU: omits all
+// inactive cells and all zero off-diagonals (e.g., insulating interfaces) to
+// minimize Cholesky fill-in and VRAM while preserving strictly ascending
+// lower-triangle column indices.
+__global__ void plan_cudss_active_csr_coop_kernel(
+    uint64_t nx, uint64_t ny, uint64_t nz, const uint8_t *active,
+    const double *gx, const double *gy, const double *gz,
+    int32_t *cell_to_active, uint32_t *active_to_cell, int32_t *row_offsets_tmp,
+    double *partials, uint64_t *out_counts) {
+    extern __shared__ double shared_buf[];
+    auto *shared_u64 = reinterpret_cast<uint64_t *>(shared_buf);
+    cg::grid_group grid = cg::this_grid();
     const uint64_t cells = nx * ny * nz;
     const uint64_t plane = nx * ny;
-    for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < cells;
-         i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+    const uint64_t chunk_size = (cells + gridDim.x - 1) / gridDim.x;
+    const uint64_t begin = uint64_t(blockIdx.x) * chunk_size < cells
+        ? uint64_t(blockIdx.x) * chunk_size : cells;
+    const uint64_t end = begin + chunk_size < cells ? begin + chunk_size : cells;
+
+    auto cell_lower_nnz = [&](uint64_t i) -> uint64_t {
+        if (active[i] == 0) return 0ULL;
         const uint64_t x = i % nx;
         const uint64_t yz = i / nx;
         const uint64_t y = yz % ny;
         const uint64_t z = yz / ny;
-        const uint64_t before_z = i >= plane ? i - plane : 0;
-        const uint64_t before_y =
-            z * nx * (ny > 0 ? ny - 1 : 0) + (y > 0 ? (y - 1) * nx + x : 0);
-        const uint64_t before_x =
-            (y + ny * z) * (nx > 0 ? nx - 1 : 0) + (x > 0 ? x - 1 : 0);
-        const int32_t row_start = static_cast<int32_t>(i + before_z + before_y + before_x);
-        d_offsets[i] = row_start;
-        if (i + 1 == cells) d_offsets[cells] = static_cast<int32_t>(total_nnz);
-        int32_t pos = row_start;
-        const bool self_active = active[i] != 0;
-        const bool self_pinned = pinned_mask[i] != 0;
+        uint64_t count = 1ULL;
+        if (z > 0 && gz[i - plane] > 0.0) ++count;
+        if (y > 0 && gy[i - nx] > 0.0) ++count;
+        if (x > 0 && gx[i - 1] > 0.0) ++count;
+        return count;
+    };
+
+    uint64_t local_act = 0ULL;
+    uint64_t local_nnz = 0ULL;
+    for (uint64_t i = begin + threadIdx.x; i < end; i += blockDim.x) {
+        if (active[i] != 0) {
+            ++local_act;
+            local_nnz += cell_lower_nnz(i);
+        }
+    }
+    auto *block_act = reinterpret_cast<uint64_t *>(partials);
+    auto *block_nnz = block_act + kMaxCoopBlocks;
+    auto *block_act_off = block_nnz + kMaxCoopBlocks;
+    auto *block_nnz_off = block_act_off + kMaxCoopBlocks;
+
+    shared_u64[threadIdx.x] = local_act;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x / 2; stride != 0; stride >>= 1) {
+        if (threadIdx.x < stride) shared_u64[threadIdx.x] += shared_u64[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) block_act[blockIdx.x] = shared_u64[0];
+    __syncthreads();
+
+    shared_u64[threadIdx.x] = local_nnz;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x / 2; stride != 0; stride >>= 1) {
+        if (threadIdx.x < stride) shared_u64[threadIdx.x] += shared_u64[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) block_nnz[blockIdx.x] = shared_u64[0];
+    grid.sync();
+
+    if (grid.thread_rank() == 0) {
+        uint64_t total_act = 0ULL;
+        uint64_t total_nnz = 0ULL;
+        for (uint32_t b = 0; b < gridDim.x; ++b) {
+            block_act_off[b] = total_act;
+            block_nnz_off[b] = total_nnz;
+            total_act += block_act[b];
+            total_nnz += block_nnz[b];
+        }
+        out_counts[0] = total_act;
+        out_counts[1] = total_nnz;
+        row_offsets_tmp[total_act] = static_cast<int32_t>(total_nnz);
+    }
+    grid.sync();
+
+    uint64_t act_running = block_act_off[blockIdx.x];
+    uint64_t nnz_running = block_nnz_off[blockIdx.x];
+    for (uint64_t tile = begin; tile < end; tile += blockDim.x) {
+        const uint64_t i = tile + threadIdx.x;
+        const uint64_t is_act = (i < end && active[i] != 0) ? 1ULL : 0ULL;
+        const uint64_t nnz_i = (i < end) ? cell_lower_nnz(i) : 0ULL;
+        shared_u64[threadIdx.x] = is_act;
+        __syncthreads();
+        for (uint32_t offset = 1; offset < blockDim.x; offset <<= 1) {
+            const uint64_t val = threadIdx.x >= offset
+                ? shared_u64[threadIdx.x] + shared_u64[threadIdx.x - offset]
+                : shared_u64[threadIdx.x];
+            __syncthreads();
+            shared_u64[threadIdx.x] = val;
+            __syncthreads();
+        }
+        const uint64_t row = act_running + shared_u64[threadIdx.x] - 1ULL;
+        act_running += shared_u64[blockDim.x - 1];
+        __syncthreads();
+
+        shared_u64[threadIdx.x] = nnz_i;
+        __syncthreads();
+        for (uint32_t offset = 1; offset < blockDim.x; offset <<= 1) {
+            const uint64_t val = threadIdx.x >= offset
+                ? shared_u64[threadIdx.x] + shared_u64[threadIdx.x - offset]
+                : shared_u64[threadIdx.x];
+            __syncthreads();
+            shared_u64[threadIdx.x] = val;
+            __syncthreads();
+        }
+        const uint64_t row_off = nnz_running + shared_u64[threadIdx.x] - nnz_i;
+        nnz_running += shared_u64[blockDim.x - 1];
+        __syncthreads();
+
+        if (i < end) {
+            if (is_act != 0ULL) {
+                cell_to_active[i] = static_cast<int32_t>(row);
+                active_to_cell[row] = static_cast<uint32_t>(i);
+                row_offsets_tmp[row] = static_cast<int32_t>(row_off);
+            } else {
+                cell_to_active[i] = -1;
+            }
+        }
+    }
+}
+
+__global__ void fill_cudss_active_csr_kernel(
+    uint64_t nx, uint64_t ny, uint64_t nz, uint64_t active_rows, uint64_t total_nnz,
+    const uint8_t *pinned_mask, const double *diag,
+    const double *gx, const double *gy, const double *gz,
+    const int32_t *cell_to_active, const uint32_t *active_to_cell,
+    const int32_t *row_offsets_tmp, int32_t *d_offsets, int32_t *d_columns,
+    double *d_values) {
+    const uint64_t plane = nx * ny;
+    for (uint64_t row = blockIdx.x * blockDim.x + threadIdx.x; row < active_rows;
+         row += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+        const uint64_t i = active_to_cell[row];
+        const uint64_t x = i % nx;
+        const uint64_t yz = i / nx;
+        const uint64_t y = yz % ny;
+        const uint64_t z = yz / ny;
+        int32_t pos = row_offsets_tmp[row];
+        d_offsets[row] = pos;
+        if (row + 1 == active_rows) d_offsets[active_rows] = static_cast<int32_t>(total_nnz);
         if (z > 0) {
             const uint64_t nb = i - plane;
-            d_columns[pos] = static_cast<int32_t>(nb);
-            d_values[pos] = (self_active && gz[nb] > 0.0) ? -gz[nb] : 0.0;
-            ++pos;
+            const double g = gz[nb];
+            if (g > 0.0) {
+                d_columns[pos] = cell_to_active[nb];
+                d_values[pos] = -g;
+                ++pos;
+            }
         }
         if (y > 0) {
             const uint64_t nb = i - nx;
-            d_columns[pos] = static_cast<int32_t>(nb);
-            d_values[pos] = (self_active && gy[nb] > 0.0) ? -gy[nb] : 0.0;
-            ++pos;
+            const double g = gy[nb];
+            if (g > 0.0) {
+                d_columns[pos] = cell_to_active[nb];
+                d_values[pos] = -g;
+                ++pos;
+            }
         }
         if (x > 0) {
             const uint64_t nb = i - 1;
-            d_columns[pos] = static_cast<int32_t>(nb);
-            d_values[pos] = (self_active && gx[nb] > 0.0) ? -gx[nb] : 0.0;
-            ++pos;
+            const double g = gx[nb];
+            if (g > 0.0) {
+                d_columns[pos] = cell_to_active[nb];
+                d_values[pos] = -g;
+                ++pos;
+            }
         }
-        d_columns[pos] = static_cast<int32_t>(i);
-        if (!self_active) {
-            d_values[pos] = 1.0;
-        } else if (self_pinned) {
+        d_columns[pos] = static_cast<int32_t>(row);
+        if (pinned_mask[i] != 0) {
             d_values[pos] = diag[i] > 0.0 ? 2.0 * diag[i] : 1.0;
         } else {
             d_values[pos] = diag[i];
@@ -1801,16 +2350,41 @@ __global__ void assemble_cudss_lower_csr_kernel(
     }
 }
 
-// Prepares RHS for cuDSS direct solve (zeroes inactive cells and projects
-// free-component means when ZERO_MEAN_PER_FREE_COMPONENT is active).
+__global__ void gather_active_vector_kernel(
+    uint64_t active_rows, const uint32_t *active_to_cell,
+    const double *src, double *dst) {
+    for (uint64_t row = blockIdx.x * blockDim.x + threadIdx.x; row < active_rows;
+         row += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+        dst[row] = src[active_to_cell[row]];
+    }
+}
+
+__global__ void scatter_active_vector_kernel(
+    uint64_t active_rows, const uint32_t *active_to_cell,
+    const double *src, double *dst) {
+    for (uint64_t row = blockIdx.x * blockDim.x + threadIdx.x; row < active_rows;
+         row += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+        dst[active_to_cell[row]] = src[row];
+    }
+}
+
+// Prepares RHS for cuDSS direct solve and, when a warm-start potential is
+// available, evaluates the conservative FP64 warm residual ||A x_0 - b|| / ||b||
+// BEFORE any triangular solve / iterative refinement (setting state->changed=1
+// and populating metrics with iterations=0 on a warm-residual gate hit).
 __global__ void prepare_cudss_rhs_coop_kernel(
-    uint64_t cells, const uint8_t *active, const double *rhs,
+    CoarseLevel fine, const uint8_t *active, const double *rhs,
+    const double *warm_potential, uint32_t warm_start_used, double tolerance,
     uint32_t gauge_policy, const uint64_t *component_labels,
     const uint32_t *free_component_ids, const uint64_t *free_component_sizes,
-    const uint32_t *free_component_count_device, double *rhs_eff,
-    double *partials, DevicePcgState *state) {
+    const uint32_t *free_component_count_device, const uint32_t *guard_gauge_invalid,
+    double *rhs_eff, double *potential, double *r, double *partials,
+    DevicePcgState *state, const DeviceHierarchyInfo *hierarchy,
+    DeviceSolveMetrics *metrics) {
+    if (guard_gauge_invalid != nullptr && *guard_gauge_invalid != 0u) return;
     extern __shared__ double shared[];
     cg::grid_group grid = cg::this_grid();
+    const uint64_t cells = fine.cells;
     const bool zero_mean = gauge_policy ==
         FULLMAG_FDM_GPU_TRANSPORT_GAUGE_POLICY_ZERO_MEAN_PER_FREE_COMPONENT;
     const uint32_t free_count = *free_component_count_device;
@@ -1821,6 +2395,80 @@ __global__ void prepare_cudss_rhs_coop_kernel(
         project_free_component_means_coop(
             rhs_eff, component_labels, free_component_ids, free_component_sizes,
             free_count, cells, partials, &state->scalar0, shared, grid);
+    }
+    if (warm_start_used == 0u || warm_potential == nullptr) {
+        if (grid.thread_rank() == 0) state->changed = 0u;
+        return;
+    }
+    for (uint64_t i = grid.thread_rank(); i < cells; i += grid.size())
+        potential[i] = active[i] != 0 ? warm_potential[i] : 0.0;
+    grid.sync();
+    if (zero_mean && free_count > 0u) {
+        project_free_component_means_coop(
+            potential, component_labels, free_component_ids, free_component_sizes,
+            free_count, cells, partials, &state->scalar0, shared, grid);
+    }
+    for (uint64_t i = grid.thread_rank(); i < cells; i += grid.size()) {
+        r[i] = active[i] != 0
+            ? (rhs_eff[i] - apply_level_row_conservative(i, potential, fine, active))
+            : 0.0;
+    }
+    grid.sync();
+    if (zero_mean && free_count > 0u) {
+        project_free_component_means_coop(
+            r, component_labels, free_component_ids, free_component_sizes,
+            free_count, cells, partials, &state->scalar0, shared, grid);
+    }
+    uint64_t active_local = 0;
+    for (uint64_t i = grid.thread_rank(); i < cells; i += grid.size())
+        active_local += active[i] != 0 ? 1ULL : 0ULL;
+    const uint64_t active_total = deterministic_grid_sum_u64(
+        active_local, reinterpret_cast<uint64_t *>(partials), &state->active_count,
+        reinterpret_cast<uint64_t *>(shared), grid);
+    const double rhs_norm_sq = deterministic_dot_coop(
+        rhs_eff, rhs_eff, cells, partials, &state->scalar0, shared, grid);
+    if (rhs_norm_sq == 0.0) {
+        // Exact unique zero solution when effective RHS is identically zero:
+        // clear any stale warm-start potential and short-circuit cleanly.
+        for (uint64_t i = grid.thread_rank(); i < cells; i += grid.size())
+            potential[i] = 0.0;
+        grid.sync();
+        if (grid.thread_rank() == 0) {
+            state->changed = 1u;
+            metrics->fine_unknown_count = active_total;
+            metrics->coarse_unknown_count = hierarchy->coarse_cells;
+            metrics->hierarchy_levels = hierarchy->level_count;
+            for (uint32_t byte = 0; byte < 32; ++byte)
+                metrics->hierarchy_digest[byte] = hierarchy->digest[byte];
+            metrics->iterations = 0;
+            metrics->amg_apply_count = 0;
+            metrics->algebraic_residual = 0.0;
+            metrics->debug_rho = 0.0;
+            metrics->debug_denominator = 1.0;
+            metrics->reason = FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED;
+        }
+        return;
+    }
+    const double res_norm_sq = deterministic_dot_coop(
+        r, r, cells, partials, &state->scalar1, shared, grid);
+    if (grid.thread_rank() == 0) {
+        const double norm_b = sqrt(rhs_norm_sq);
+        const double res_norm = sqrt(res_norm_sq) / norm_b;
+        const bool converged = isfinite(res_norm) && res_norm <= tolerance;
+        state->changed = converged ? 1u : 0u;
+        if (converged) {
+            metrics->fine_unknown_count = active_total;
+            metrics->coarse_unknown_count = hierarchy->coarse_cells;
+            metrics->hierarchy_levels = hierarchy->level_count;
+            for (uint32_t byte = 0; byte < 32; ++byte)
+                metrics->hierarchy_digest[byte] = hierarchy->digest[byte];
+            metrics->iterations = 0;
+            metrics->amg_apply_count = 0;
+            metrics->algebraic_residual = res_norm;
+            metrics->debug_rho = 0.0;
+            metrics->debug_denominator = 1.0;
+            metrics->reason = FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED;
+        }
     }
 }
 
@@ -1963,12 +2611,15 @@ __global__ void finalize_cudss_solution_coop_kernel(
     }
 }
 
+// Reconstructs face charge currents reading cached internal face conductances
+// (gx, gy, gz) directly without per-face interface binary searches.
 __global__ void reconstruct_charge_flux_kernel(
     uint64_t nx, uint64_t ny, uint64_t nz, double hx, double hy, double hz,
     const uint8_t *active, const double *sigma, const double *potential,
+    const double *gx, const double *gy, const double *gz,
     const void *face_payload, uint64_t face_count, uint64_t face_stride,
-    const void *interface_payload, uint64_t interface_count,
-    uint64_t interface_stride, double *jx, double *jy, double *jz) {
+    const uint32_t *guard_gauge_invalid, double *jx, double *jy, double *jz) {
+    if (guard_gauge_invalid != nullptr && *guard_gauge_invalid != 0u) return;
     const uint64_t jx_count = (nx + 1) * ny * nz;
     const uint64_t jy_count = nx * (ny + 1) * nz;
     const uint64_t jz_count = nx * ny * (nz + 1);
@@ -1983,9 +2634,7 @@ __global__ void reconstruct_charge_flux_kernel(
             const uint64_t left = cell_index(x - 1, y, z, nx, ny);
             const uint64_t right = left + 1;
             if (active[left] && active[right])
-                value = -internal_face_conductance(0, face, left, right, hx, hy * hz,
-                    sigma, interface_payload, interface_count, interface_stride) *
-                    (potential[right] - potential[left]) / (hy * hz);
+                value = -gx[left] * (potential[right] - potential[left]) / (hy * hz);
         } else {
             const uint64_t adjacent = cell_index(x == 0 ? 0 : nx - 1, y, z, nx, ny);
             const int32_t side = x == 0 ? -1 : 1;
@@ -2013,9 +2662,7 @@ __global__ void reconstruct_charge_flux_kernel(
             const uint64_t lower = cell_index(x, y - 1, z, nx, ny);
             const uint64_t upper = lower + nx;
             if (active[lower] && active[upper])
-                value = -internal_face_conductance(1, face, lower, upper, hy, hx * hz,
-                    sigma, interface_payload, interface_count, interface_stride) *
-                    (potential[upper] - potential[lower]) / (hx * hz);
+                value = -gy[lower] * (potential[upper] - potential[lower]) / (hx * hz);
         } else {
             const uint64_t adjacent = cell_index(x, y == 0 ? 0 : ny - 1, z, nx, ny);
             const int32_t side = y == 0 ? -1 : 1;
@@ -2043,9 +2690,7 @@ __global__ void reconstruct_charge_flux_kernel(
             const uint64_t back = cell_index(x, y, z - 1, nx, ny);
             const uint64_t front = back + nx * ny;
             if (active[back] && active[front])
-                value = -internal_face_conductance(2, face, back, front, hz, hx * hy,
-                    sigma, interface_payload, interface_count, interface_stride) *
-                    (potential[front] - potential[back]) / (hx * hy);
+                value = -gz[back] * (potential[front] - potential[back]) / (hx * hy);
         } else {
             const uint64_t adjacent = cell_index(x, y, z == 0 ? 0 : nz - 1, nx, ny);
             const int32_t side = z == 0 ? -1 : 1;
@@ -2070,8 +2715,10 @@ __global__ void materialize_interface_traces_kernel(
     uint64_t interface_count, uint64_t interface_stride,
     double hx, double hy, double hz, const double *sigma, const double *potential,
     const double *jx, const double *jy, const double *jz,
+    const uint32_t *guard_gauge_invalid,
     double *from_trace, double *to_trace, double *delta_trace,
     double *oriented_current_density) {
+    if (guard_gauge_invalid != nullptr && *guard_gauge_invalid != 0u) return;
     for (uint64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < interface_count;
          i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
         const auto *record = reinterpret_cast<const fullmag_fdm_gpu_transport_spin_interface_v1 *>(
@@ -2098,7 +2745,8 @@ __global__ void materialize_interface_traces_kernel(
 }
 
 __global__ void validate_candidate_finite_kernel(
-    Buffers buffers, DeviceSolveMetrics *metrics) {
+    Buffers buffers, const uint32_t *guard_gauge_invalid, DeviceSolveMetrics *metrics) {
+    if (guard_gauge_invalid != nullptr && *guard_gauge_invalid != 0u) return;
     const double *arrays[7] = {
         buffers.potential, buffers.jx, buffers.jy, buffers.jz,
         buffers.interface_from_trace_v, buffers.interface_to_trace_v,
@@ -2142,8 +2790,10 @@ __global__ void charge_balance_coop_kernel(
     uint64_t nx, uint64_t ny, uint64_t nz, double hx, double hy, double hz,
     const uint8_t *active, const uint64_t *labels, const uint32_t *component_count_device,
     const double *jx, const double *jy, const double *jz,
+    const uint32_t *guard_gauge_invalid,
     double *comp_net_scratch, double *comp_scale_scratch,
     double *partials, DevicePcgState *state, DeviceSolveMetrics *metrics) {
+    if (guard_gauge_invalid != nullptr && *guard_gauge_invalid != 0u) return;
     extern __shared__ double shared[];
     cg::grid_group grid = cg::this_grid();
     const double ax = hy * hz, ay = hx * hz, az = hx * hy;
@@ -2302,6 +2952,42 @@ uint32_t resolve_coop_blocks(
     return static_cast<uint32_t>(std::min<uint64_t>({needed, max_resident, kMaxCoopBlocks}));
 }
 
+bool ensure_staging(
+    PersistentStaging *staging, uint64_t seen_faces_needed,
+    uint64_t *alloc_count) noexcept {
+    if (staging == nullptr) return false;
+    if (staging->device_digest == nullptr) {
+        if (cudaMalloc(reinterpret_cast<void **>(&staging->device_digest), 32) != cudaSuccess)
+            return false;
+        if (alloc_count != nullptr) ++*alloc_count;
+    }
+    if (staging->device_validate_invalid == nullptr) {
+        if (cudaMalloc(reinterpret_cast<void **>(&staging->device_validate_invalid),
+                       sizeof(uint32_t)) != cudaSuccess)
+            return false;
+        if (alloc_count != nullptr) ++*alloc_count;
+    }
+    if (staging->host_pinned == nullptr) {
+        if (cudaHostAlloc(&staging->host_pinned, sizeof(PinnedHostBlock),
+                          cudaHostAllocDefault) != cudaSuccess)
+            return false;
+        std::memset(staging->host_pinned, 0, sizeof(PinnedHostBlock));
+        if (alloc_count != nullptr) ++*alloc_count;
+    }
+    if (seen_faces_needed > staging->seen_faces_capacity) {
+        uint32_t *next_seen = nullptr;
+        if (cudaMalloc(reinterpret_cast<void **>(&next_seen),
+                       seen_faces_needed * sizeof(uint32_t)) != cudaSuccess)
+            return false;
+        if (staging->device_seen_faces != nullptr)
+            (void)cudaFree(staging->device_seen_faces);
+        staging->device_seen_faces = next_seen;
+        staging->seen_faces_capacity = seen_faces_needed;
+        if (alloc_count != nullptr) ++*alloc_count;
+    }
+    return true;
+}
+
 } // namespace
 
 uint64_t solve_metrics_bytes() noexcept {
@@ -2323,11 +3009,38 @@ void release(Buffers &buffers) noexcept {
     buffers = {};
 }
 
+void release(PersistentStaging &staging) noexcept {
+    if (staging.device_digest) (void)cudaFree(staging.device_digest);
+    if (staging.device_validate_invalid) (void)cudaFree(staging.device_validate_invalid);
+    if (staging.device_seen_faces) (void)cudaFree(staging.device_seen_faces);
+    if (staging.host_pinned) (void)cudaFreeHost(staging.host_pinned);
+    staging = {};
+}
+
+void release(SolveWorkspace &ws) noexcept {
+    if (ws.r) (void)cudaFree(ws.r);
+    if (ws.z) (void)cudaFree(ws.z);
+    if (ws.p) (void)cudaFree(ws.p);
+    if (ws.ap) (void)cudaFree(ws.ap);
+    if (ws.fine_tmp) (void)cudaFree(ws.fine_tmp);
+    if (ws.coarse_pool) (void)cudaFree(ws.coarse_pool);
+    if (ws.partials) (void)cudaFree(ws.partials);
+    if (ws.pcg_state) (void)cudaFree(ws.pcg_state);
+    if (ws.device_gauge_invalid) (void)cudaFree(ws.device_gauge_invalid);
+    if (ws.device_metrics) (void)cudaFree(ws.device_metrics);
+    ws = {};
+}
+
 void release(HierarchyCache &cache) noexcept {
     if (cache.cudss_solver) {
         destroy_charge_cudss_direct_solver(
             static_cast<CudssDirectSolver *>(cache.cudss_solver));
     }
+    if (cache.cudss_active_to_cell) (void)cudaFree(cache.cudss_active_to_cell);
+    if (cache.cudss_cell_to_active) (void)cudaFree(cache.cudss_cell_to_active);
+    if (cache.cudss_rhs_compact) (void)cudaFree(cache.cudss_rhs_compact);
+    if (cache.cudss_sol_compact) (void)cudaFree(cache.cudss_sol_compact);
+    release(cache.workspace);
     if (cache.pinned_mask) (void)cudaFree(cache.pinned_mask);
     for (uint32_t l = 1; l < kMaxAmgLevels; ++l) {
         if (l >= 2 && cache.levels[l].diag) (void)cudaFree(cache.levels[l].diag);
@@ -2395,29 +3108,48 @@ uint32_t materialize_static_state(
 uint32_t validate_static_payload_device(
     const SolveInput &input, uint32_t copy_boundary,
     uint32_t sync_boundary) noexcept {
+    const uint64_t face_count = input.views[3].element_count;
     uint32_t *device_invalid = nullptr;
     uint32_t *device_seen_faces = nullptr;
-    const uint64_t face_count = input.views[3].element_count;
-    if (cudaMalloc(reinterpret_cast<void **>(&device_invalid), sizeof(uint32_t)) != cudaSuccess)
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
-    if (cudaMalloc(reinterpret_cast<void **>(&device_seen_faces),
-                   face_count * sizeof(uint32_t)) != cudaSuccess) {
-        (void)cudaFree(device_invalid);
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
+    uint32_t local_invalid = 0;
+    uint32_t *host_invalid = &local_invalid;
+    bool owned_local = false;
+    if (input.staging != nullptr) {
+        if (!ensure_staging(input.staging, face_count, nullptr))
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
+        device_invalid = input.staging->device_validate_invalid;
+        device_seen_faces = input.staging->device_seen_faces;
+        host_invalid = &static_cast<PinnedHostBlock *>(input.staging->host_pinned)->validate_invalid;
+    } else {
+        owned_local = true;
+        if (cudaMalloc(reinterpret_cast<void **>(&device_invalid), sizeof(uint32_t)) != cudaSuccess)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
+        if (face_count != 0 &&
+            cudaMalloc(reinterpret_cast<void **>(&device_seen_faces),
+                       face_count * sizeof(uint32_t)) != cudaSuccess) {
+            (void)cudaFree(device_invalid);
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
+        }
     }
-    uint32_t invalid = 0;
+    auto cleanup_local = [&]() {
+        if (owned_local) {
+            if (device_seen_faces) (void)cudaFree(device_seen_faces);
+            if (device_invalid) (void)cudaFree(device_invalid);
+        }
+    };
+    *host_invalid = 0;
     if (cudaMemsetAsync(device_invalid, 0, sizeof(uint32_t), input.stream) != cudaSuccess ||
-        cudaMemsetAsync(device_seen_faces, 0, face_count * sizeof(uint32_t),
-                        input.stream) != cudaSuccess) {
-        (void)cudaFree(device_seen_faces);
-        (void)cudaFree(device_invalid);
+        (face_count != 0 &&
+         cudaMemsetAsync(device_seen_faces, 0, face_count * sizeof(uint32_t),
+                         input.stream) != cudaSuccess)) {
+        cleanup_local();
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
     const auto &mask = input.views[0];
     const auto &faces = input.views[3];
     constexpr uint32_t threads = kThreads;
     const uint32_t blocks = static_cast<uint32_t>(std::min<uint64_t>(
-        (face_count + threads - 1) / threads, 65535));
+        std::max<uint64_t>(1, (face_count + threads - 1) / threads), 65535));
     validate_static_payload_kernel<<<blocks, threads, 0, input.stream>>>(
         input.grid[0], input.grid[1], input.grid[2], input.cell_size[0], input.cell_size[1],
         input.cell_size[2], input.payloads[0], mask.byte_stride, mask.element_type,
@@ -2426,20 +3158,23 @@ uint32_t validate_static_payload_device(
     const cudaError_t launch = cudaGetLastError();
     if (launch == cudaSuccess && inject_cuda_failure(
             input.failure_policy, copy_boundary)) {
-        (void)cudaFree(device_seen_faces); (void)cudaFree(device_invalid);
+        (void)cudaStreamSynchronize(input.stream);
+        cleanup_local();
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
     const cudaError_t copy = launch == cudaSuccess
-        ? cudaMemcpyAsync(&invalid, device_invalid, sizeof(invalid), cudaMemcpyDeviceToHost, input.stream)
+        ? cudaMemcpyAsync(host_invalid, device_invalid, sizeof(uint32_t),
+                          cudaMemcpyDeviceToHost, input.stream)
         : launch;
     if (copy == cudaSuccess && inject_cuda_failure(
             input.failure_policy, sync_boundary)) {
-        (void)cudaFree(device_seen_faces); (void)cudaFree(device_invalid);
+        (void)cudaStreamSynchronize(input.stream);
+        cleanup_local();
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
     const cudaError_t sync = copy == cudaSuccess ? cudaStreamSynchronize(input.stream) : copy;
-    (void)cudaFree(device_seen_faces);
-    (void)cudaFree(device_invalid);
+    const uint32_t invalid = *host_invalid;
+    cleanup_local();
     if (launch != cudaSuccess || copy != cudaSuccess || sync != cudaSuccess)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     if (invalid != 0)
@@ -2451,6 +3186,7 @@ uint32_t validate_static_payload_device(
 uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
     if (output == nullptr || input.hierarchy_cache == nullptr)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
+    *output = {};
     const bool use_cudss = charge_cudss_direct_requested();
     if (use_cudss && !charge_cudss_compiled()) {
         std::fprintf(stderr,
@@ -2463,32 +3199,59 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
     const uint64_t jx_count = (nx + 1) * ny * nz;
     const uint64_t jy_count = nx * (ny + 1) * nz;
     const uint64_t jz_count = nx * ny * (nz + 1);
-    Buffers candidate{};
-    candidate.cells = cells;
-    candidate.jx_count = jx_count;
-    candidate.jy_count = jy_count;
-    candidate.jz_count = jz_count;
-    candidate.interface_count = input.views[2].element_count;
+    const uint64_t interface_count = input.views[2].element_count;
     HierarchyCache &cache = *input.hierarchy_cache;
     const bool cache_hit = cache.valid;
     if (cache_hit && cache.cells != cells)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
 
-    int device = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaGetDeviceProperties(&prop, device) != cudaSuccess)
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    if (!prop.cooperativeLaunch)
+    // Resolve cached device properties once per context/cache (0 driver queries on warm solves).
+    int device = input.device_ordinal;
+    int sm_count = input.multi_processor_count;
+    bool coop_launch = input.cooperative_launch;
+    if (sm_count <= 0) {
+        if (cache.cached_sm_count > 0) {
+            device = cache.cached_device;
+            sm_count = cache.cached_sm_count;
+            coop_launch = cache.cached_coop_launch;
+        } else {
+            cudaDeviceProp prop{};
+            if (cudaGetDevice(&device) != cudaSuccess ||
+                cudaGetDeviceProperties(&prop, device) != cudaSuccess)
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+            ++output->prop_query_count;
+            sm_count = prop.multiProcessorCount;
+            coop_launch = prop.cooperativeLaunch != 0;
+            cache.cached_device = device;
+            cache.cached_sm_count = sm_count;
+            cache.cached_coop_launch = coop_launch;
+        }
+    } else if (cache.cached_sm_count <= 0) {
+        cache.cached_device = device;
+        cache.cached_sm_count = sm_count;
+        cache.cached_coop_launch = coop_launch;
+    }
+    if (!coop_launch)
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_UNSUPPORTED;
 
-    // Plan multi-level 2x2x2 geometric hierarchy dimensions up front.
+    // Plan multi-level geometric hierarchy dimensions up front:
+    // - Isotropic grids: exact 2x2x2 coarsening + RB-GS smoother (bit-for-bit oracle parity).
+    // - Thin-film anisotropic grids (nz in [2..16], min(hx,hy) >= 2*hz): 2x2x1 XY
+    //   semi-coarsening + symmetric Red-Black Z-line Thomas smoother (0 extra VRAM).
+    const double hx = input.cell_size[0], hy = input.cell_size[1], hz = input.cell_size[2];
+    const bool thin_film_z = cache_hit
+        ? cache.thin_film_amg
+        : (nz > 1 && nz <= 16 && std::min(hx, hy) >= 2.0 * hz);
+    const uint8_t step_x = 2u;
+    const uint8_t step_y = 2u;
+    const uint8_t step_z = thin_film_z ? 1u : 2u;
+
     std::array<uint64_t, kMaxAmgLevels> lvl_nx{}, lvl_ny{}, lvl_nz{}, lvl_cells{};
     lvl_nx[0] = nx; lvl_ny[0] = ny; lvl_nz[0] = nz; lvl_cells[0] = cells;
     uint32_t planned_levels = 1;
-    const uint64_t l1_nx = (nx + 1) / 2;
-    const uint64_t l1_ny = (ny + 1) / 2;
-    const uint64_t l1_nz = (nz + 1) / 2;
+    const uint64_t l1_nx = (nx + step_x - 1) / step_x;
+    const uint64_t l1_ny = (ny + step_y - 1) / step_y;
+    const uint64_t l1_nz = (nz + step_z - 1) / step_z;
     const uint64_t l1_cells = l1_nx * l1_ny * l1_nz;
     const uint64_t l1_edges =
         (l1_nx > 1 ? (l1_nx - 1) * l1_ny * l1_nz : 0) +
@@ -2499,10 +3262,14 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         planned_levels = 2;
         while (planned_levels < kMaxAmgLevels) {
             const uint32_t prev = planned_levels - 1;
-            if (lvl_nx[prev] <= 2 && lvl_ny[prev] <= 2 && lvl_nz[prev] <= 2) break;
-            const uint64_t nnx = (lvl_nx[prev] + 1) / 2;
-            const uint64_t nny = (lvl_ny[prev] + 1) / 2;
-            const uint64_t nnz = (lvl_nz[prev] + 1) / 2;
+            if (thin_film_z) {
+                if (lvl_nx[prev] <= 1 && lvl_ny[prev] <= 1) break;
+            } else {
+                if (lvl_nx[prev] <= 2 && lvl_ny[prev] <= 2 && lvl_nz[prev] <= 2) break;
+            }
+            const uint64_t nnx = (lvl_nx[prev] + step_x - 1) / step_x;
+            const uint64_t nny = (lvl_ny[prev] + step_y - 1) / step_y;
+            const uint64_t nnz = (lvl_nz[prev] + step_z - 1) / step_z;
             const uint64_t ncells = nnx * nny * nnz;
             if (ncells >= lvl_cells[prev]) break;
             lvl_nx[planned_levels] = nnx;
@@ -2517,6 +3284,7 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
     const uint64_t agg_chunks = (cells + kHashChunkSize - 1) / kHashChunkSize;
     const uint64_t edge_chunks = l1_edges > 0 ? (l1_edges + kHashChunkSize - 1) / kHashChunkSize : 0;
     const uint64_t total_hash_chunks = std::max<uint64_t>(1, agg_chunks + edge_chunks);
+    const bool hash_alias_partials = total_hash_chunks <= kMaxCoopBlocks;
 
     auto checked_add = [](uint64_t a, uint64_t b, uint64_t *sum) {
         if (a > UINT64_MAX - b) return false;
@@ -2549,7 +3317,9 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         checked_add(workspace_bytes, sizeof(DevicePcgState) + sizeof(DeviceSolveMetrics) + sizeof(uint32_t),
                     &workspace_bytes) &&
         checked_scaled(total_hash_chunks, 4 * sizeof(uint64_t), &hash_chunk_bytes) &&
-        checked_add(workspace_bytes, cache_hit ? 0 : hash_chunk_bytes, &workspace_bytes) &&
+        checked_add(workspace_bytes,
+                    (cache_hit || hash_alias_partials) ? 0 : hash_chunk_bytes,
+                    &workspace_bytes) &&
         checked_scaled(fine_bytes, 8, &cache_bytes) &&
         checked_add(cache_bytes, cells, &cache_bytes) &&
         checked_add(cache_bytes, l1_cells * sizeof(double), &cache_bytes) &&
@@ -2566,7 +3336,7 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         checked_add(jx_count, jy_count, &face_values) &&
         checked_add(face_values, jz_count, &face_values) &&
         checked_scaled(face_values, sizeof(double), &face_bytes) &&
-        checked_scaled(candidate.interface_count, 4 * sizeof(double), &interface_bytes) &&
+        checked_scaled(interface_count, 4 * sizeof(double), &interface_bytes) &&
         checked_scaled(fine_bytes, 2, &candidate_bytes) &&
         checked_add(candidate_bytes, cells, &candidate_bytes) &&
         checked_add(candidate_bytes, face_bytes, &candidate_bytes) &&
@@ -2581,48 +3351,117 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         (input.allocator_limit != 0 && total_peak_bytes > input.allocator_limit))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
 
-    uint64_t required_new_bytes = candidate_bytes;
-    if (!checked_add(required_new_bytes, workspace_bytes, &required_new_bytes) ||
-        (!cache_hit && !checked_add(required_new_bytes, cache_bytes, &required_new_bytes)))
+    // Check reusable persistent workspace and double-buffered candidate slots.
+    SolveWorkspace &ws = cache.workspace;
+    const uint64_t required_coarse_doubles = total_coarse_cells * 2;
+    const bool ws_reusable =
+        ws.r != nullptr && ws.z != nullptr && ws.p != nullptr && ws.ap != nullptr &&
+        ws.fine_tmp != nullptr && ws.partials != nullptr && ws.pcg_state != nullptr &&
+        ws.device_gauge_invalid != nullptr && ws.device_metrics != nullptr &&
+        ws.fine_capacity >= cells &&
+        (required_coarse_doubles == 0 ||
+         (ws.coarse_pool != nullptr && ws.coarse_pool_capacity >= required_coarse_doubles));
+    const bool candidate_reusable =
+        input.reusable_candidate != nullptr &&
+        input.reusable_candidate->potential != nullptr &&
+        input.reusable_candidate->active != nullptr &&
+        input.reusable_candidate->conductivity != nullptr &&
+        input.reusable_candidate->jx != nullptr &&
+        input.reusable_candidate->jy != nullptr &&
+        input.reusable_candidate->jz != nullptr &&
+        input.reusable_candidate->cells == cells &&
+        input.reusable_candidate->jx_count == jx_count &&
+        input.reusable_candidate->jy_count == jy_count &&
+        input.reusable_candidate->jz_count == jz_count &&
+        input.reusable_candidate->interface_count == interface_count &&
+        (interface_count == 0 ||
+         (input.reusable_candidate->interface_from_trace_v != nullptr &&
+          input.reusable_candidate->interface_to_trace_v != nullptr &&
+          input.reusable_candidate->interface_delta_trace_v != nullptr &&
+          input.reusable_candidate->interface_charge_current_density != nullptr));
+
+    uint64_t required_new_bytes = 0;
+    if ((!candidate_reusable &&
+         !checked_add(required_new_bytes, candidate_bytes, &required_new_bytes)) ||
+        (!ws_reusable &&
+         !checked_add(required_new_bytes, workspace_bytes, &required_new_bytes)) ||
+        (!cache_hit && !checked_add(required_new_bytes, cache_bytes, &required_new_bytes)) ||
+        (!cache_hit && !hash_alias_partials && ws_reusable &&
+         !checked_add(required_new_bytes, hash_chunk_bytes, &required_new_bytes)))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
 
-    size_t free_device_bytes = 0, total_device_bytes = 0;
-    if (cudaMemGetInfo(&free_device_bytes, &total_device_bytes) != cudaSuccess)
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
-    constexpr uint64_t minimum_safety_reserve = UINT64_C(256) * 1024 * 1024;
-    const uint64_t proportional_reserve = static_cast<uint64_t>(total_device_bytes) / 20;
-    const uint64_t safety_reserve = std::max(minimum_safety_reserve, proportional_reserve);
-    const uint64_t usable_device_bytes = static_cast<uint64_t>(free_device_bytes) > safety_reserve
-        ? static_cast<uint64_t>(free_device_bytes) - safety_reserve : 0;
-    if (required_new_bytes > usable_device_bytes)
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    if (required_new_bytes > 0) {
+        size_t free_device_bytes = 0, total_device_bytes = 0;
+        if (cudaMemGetInfo(&free_device_bytes, &total_device_bytes) != cudaSuccess)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        ++output->meminfo_count;
+        constexpr uint64_t minimum_safety_reserve = UINT64_C(256) * 1024 * 1024;
+        const uint64_t proportional_reserve = static_cast<uint64_t>(total_device_bytes) / 20;
+        const uint64_t safety_reserve = std::max(minimum_safety_reserve, proportional_reserve);
+        const uint64_t usable_device_bytes =
+            static_cast<uint64_t>(free_device_bytes) > safety_reserve
+                ? static_cast<uint64_t>(free_device_bytes) - safety_reserve : 0;
+        if (required_new_bytes > usable_device_bytes)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
+    }
 
-    double *r = nullptr, *z = nullptr, *p = nullptr, *ap = nullptr, *fine_tmp = nullptr;
-    double *coarse_pool = nullptr;
-    double *partials = nullptr;
-    uint64_t *hash_chunks = nullptr;
-    DevicePcgState *pcg_state = nullptr;
-    uint32_t *device_gauge_invalid = nullptr;
-    DeviceSolveMetrics *device_metrics = nullptr;
-    auto cleanup = [&]() {
-        if (r) (void)cudaFree(r);
-        if (z) (void)cudaFree(z);
-        if (p) (void)cudaFree(p);
-        if (ap) (void)cudaFree(ap);
-        if (fine_tmp) (void)cudaFree(fine_tmp);
-        if (coarse_pool) (void)cudaFree(coarse_pool);
-        if (partials) (void)cudaFree(partials);
-        if (hash_chunks) (void)cudaFree(hash_chunks);
-        if (pcg_state) (void)cudaFree(pcg_state);
-        if (device_gauge_invalid) (void)cudaFree(device_gauge_invalid);
-        if (device_metrics) (void)cudaFree(device_metrics);
-    };
-    auto alloc = [](void **pointer, uint64_t bytes) {
+    auto alloc = [&](void **pointer, uint64_t bytes) {
         if (bytes == 0) {
             *pointer = nullptr;
             return true;
         }
-        return cudaMalloc(pointer, static_cast<size_t>(bytes)) == cudaSuccess;
+        if (cudaMalloc(pointer, static_cast<size_t>(bytes)) != cudaSuccess)
+            return false;
+        ++output->alloc_count;
+        return true;
+    };
+
+    // Ensure persistent pinned host + 32 B device staging (with local fallback).
+    PinnedHostBlock local_pinned{};
+    PinnedHostBlock *pinned = &local_pinned;
+    uint8_t *device_digest_ptr = nullptr;
+    bool owned_local_digest = false;
+    if (input.staging != nullptr) {
+        if (!ensure_staging(input.staging, 0, &output->alloc_count))
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
+        pinned = static_cast<PinnedHostBlock *>(input.staging->host_pinned);
+        device_digest_ptr = input.staging->device_digest;
+    } else if (input.digest_identity != nullptr) {
+        if (!alloc(reinterpret_cast<void **>(&device_digest_ptr), 32))
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
+        owned_local_digest = true;
+    }
+
+    Buffers candidate{};
+    if (candidate_reusable) {
+        candidate = *input.reusable_candidate;
+    } else {
+        candidate.cells = cells;
+        candidate.jx_count = jx_count;
+        candidate.jy_count = jy_count;
+        candidate.jz_count = jz_count;
+        candidate.interface_count = interface_count;
+    }
+
+    uint64_t *hash_chunks_temp = nullptr;
+    auto cleanup_temp = [&]() {
+        if (hash_chunks_temp) {
+            (void)cudaFree(hash_chunks_temp);
+            hash_chunks_temp = nullptr;
+        }
+        if (owned_local_digest && device_digest_ptr) {
+            (void)cudaFree(device_digest_ptr);
+            device_digest_ptr = nullptr;
+        }
+    };
+    auto release_candidate_if_fresh = [&]() {
+        if (!candidate_reusable) release(candidate);
+    };
+    auto fail_cleanup = [&](bool sync_first) {
+        if (sync_first) (void)cudaStreamSynchronize(input.stream);
+        cleanup_temp();
+        release_candidate_if_fresh();
+        if (!cache_hit) release(cache);
     };
 
     bool cache_allocated = true;
@@ -2632,6 +3471,7 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         cache.level_count = planned_levels;
         cache.level1_edge_count = l1_edges;
         cache.cached_bytes = cache_bytes;
+        cache.thin_film_amg = thin_film_z;
         cache_allocated =
             alloc(reinterpret_cast<void **>(&cache.active), cells) &&
             alloc(reinterpret_cast<void **>(&cache.conductivity), fine_bytes) &&
@@ -2662,10 +3502,13 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
             alloc(reinterpret_cast<void **>(&cache.device_has_unbalanced_free), sizeof(uint32_t)) &&
             alloc(reinterpret_cast<void **>(&cache.pinned_mask), cells);
         if (cache_allocated) {
-            cache.levels[0] = {nx, ny, nz, cells, cache.diag, cache.gx, cache.gy, cache.gz};
+            const uint8_t z_smooth = thin_film_z ? 1u : 0u;
+            cache.levels[0] = {nx, ny, nz, cells, cache.diag, cache.gx, cache.gy, cache.gz,
+                               step_x, step_y, step_z, z_smooth};
             if (planned_levels >= 2) {
                 cache.levels[1] = {l1_nx, l1_ny, l1_nz, l1_cells,
-                                   cache.coarse_diag, nullptr, nullptr, nullptr};
+                                   cache.coarse_diag, nullptr, nullptr, nullptr,
+                                   step_x, step_y, step_z, z_smooth};
                 cache_allocated =
                     alloc(reinterpret_cast<void **>(&cache.levels[1].gx), l1_cells * sizeof(double)) &&
                     alloc(reinterpret_cast<void **>(&cache.levels[1].gy), l1_cells * sizeof(double)) &&
@@ -2673,7 +3516,8 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
             }
             for (uint32_t l = 2; l < planned_levels && cache_allocated; ++l) {
                 cache.levels[l] = {lvl_nx[l], lvl_ny[l], lvl_nz[l], lvl_cells[l],
-                                   nullptr, nullptr, nullptr, nullptr};
+                                   nullptr, nullptr, nullptr, nullptr,
+                                   step_x, step_y, step_z, z_smooth};
                 const uint64_t bytes_l = lvl_cells[l] * sizeof(double);
                 cache_allocated =
                     alloc(reinterpret_cast<void **>(&cache.levels[l].diag), bytes_l) &&
@@ -2684,46 +3528,79 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         }
     }
 
-    const bool allocated = cache_allocated &&
-        alloc(reinterpret_cast<void **>(&candidate.potential), fine_bytes) &&
-        alloc(reinterpret_cast<void **>(&candidate.jx), jx_count * sizeof(double)) &&
-        alloc(reinterpret_cast<void **>(&candidate.jy), jy_count * sizeof(double)) &&
-        alloc(reinterpret_cast<void **>(&candidate.jz), jz_count * sizeof(double)) &&
-        alloc(reinterpret_cast<void **>(&candidate.active), cells) &&
-        alloc(reinterpret_cast<void **>(&candidate.conductivity), fine_bytes) &&
-        (candidate.interface_count == 0 ||
-         (alloc(reinterpret_cast<void **>(&candidate.interface_from_trace_v),
-                candidate.interface_count * sizeof(double)) &&
-          alloc(reinterpret_cast<void **>(&candidate.interface_to_trace_v),
-                candidate.interface_count * sizeof(double)) &&
-          alloc(reinterpret_cast<void **>(&candidate.interface_delta_trace_v),
-                candidate.interface_count * sizeof(double)) &&
-          alloc(reinterpret_cast<void **>(&candidate.interface_charge_current_density),
-                candidate.interface_count * sizeof(double)))) &&
-        alloc(reinterpret_cast<void **>(&r), fine_bytes) &&
-        alloc(reinterpret_cast<void **>(&z), fine_bytes) &&
-        alloc(reinterpret_cast<void **>(&p), fine_bytes) &&
-        alloc(reinterpret_cast<void **>(&ap), fine_bytes) &&
-        alloc(reinterpret_cast<void **>(&fine_tmp), fine_bytes) &&
-        alloc(reinterpret_cast<void **>(&coarse_pool), coarse_vec_bytes) &&
-        alloc(reinterpret_cast<void **>(&partials), partials_count * sizeof(double)) &&
-        (cache_hit || alloc(reinterpret_cast<void **>(&hash_chunks), hash_chunk_bytes)) &&
-        alloc(reinterpret_cast<void **>(&pcg_state), sizeof(DevicePcgState)) &&
-        alloc(reinterpret_cast<void **>(&device_gauge_invalid), sizeof(uint32_t)) &&
-        alloc(reinterpret_cast<void **>(&device_metrics), sizeof(DeviceSolveMetrics));
-    if (!allocated) {
-        cleanup();
-        release(candidate);
-        if (!cache_hit) release(cache);
+    bool ws_allocated = ws_reusable;
+    if (cache_allocated && !ws_reusable) {
+        release(ws);
+        ws_allocated =
+            alloc(reinterpret_cast<void **>(&ws.r), fine_bytes) &&
+            alloc(reinterpret_cast<void **>(&ws.z), fine_bytes) &&
+            alloc(reinterpret_cast<void **>(&ws.p), fine_bytes) &&
+            alloc(reinterpret_cast<void **>(&ws.ap), fine_bytes) &&
+            alloc(reinterpret_cast<void **>(&ws.fine_tmp), fine_bytes) &&
+            alloc(reinterpret_cast<void **>(&ws.coarse_pool), coarse_vec_bytes) &&
+            alloc(reinterpret_cast<void **>(&ws.partials), partials_count * sizeof(double)) &&
+            alloc(&ws.pcg_state, sizeof(DevicePcgState)) &&
+            alloc(reinterpret_cast<void **>(&ws.device_gauge_invalid), sizeof(uint32_t)) &&
+            alloc(&ws.device_metrics, sizeof(DeviceSolveMetrics));
+        if (ws_allocated) {
+            ws.fine_capacity = cells;
+            ws.coarse_pool_capacity = required_coarse_doubles;
+            ws.owned_bytes =
+                5 * fine_bytes + coarse_vec_bytes + partials_count * sizeof(double) +
+                sizeof(DevicePcgState) + sizeof(uint32_t) + sizeof(DeviceSolveMetrics);
+        } else {
+            release(ws);
+        }
+    }
+
+    bool candidate_allocated = candidate_reusable;
+    if (cache_allocated && ws_allocated && !candidate_reusable) {
+        candidate_allocated =
+            alloc(reinterpret_cast<void **>(&candidate.potential), fine_bytes) &&
+            alloc(reinterpret_cast<void **>(&candidate.jx), jx_count * sizeof(double)) &&
+            alloc(reinterpret_cast<void **>(&candidate.jy), jy_count * sizeof(double)) &&
+            alloc(reinterpret_cast<void **>(&candidate.jz), jz_count * sizeof(double)) &&
+            alloc(reinterpret_cast<void **>(&candidate.active), cells) &&
+            alloc(reinterpret_cast<void **>(&candidate.conductivity), fine_bytes) &&
+            (interface_count == 0 ||
+             (alloc(reinterpret_cast<void **>(&candidate.interface_from_trace_v),
+                    interface_count * sizeof(double)) &&
+              alloc(reinterpret_cast<void **>(&candidate.interface_to_trace_v),
+                    interface_count * sizeof(double)) &&
+              alloc(reinterpret_cast<void **>(&candidate.interface_delta_trace_v),
+                    interface_count * sizeof(double)) &&
+              alloc(reinterpret_cast<void **>(&candidate.interface_charge_current_density),
+                    interface_count * sizeof(double))));
+    }
+
+    const bool hash_allocated =
+        cache_hit || hash_alias_partials ||
+        alloc(reinterpret_cast<void **>(&hash_chunks_temp), hash_chunk_bytes);
+
+    if (!cache_allocated || !ws_allocated || !candidate_allocated || !hash_allocated) {
+        fail_cleanup(false);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
     }
+
+    double *r = ws.r;
+    double *z = ws.z;
+    double *p = ws.p;
+    double *ap = ws.ap;
+    double *fine_tmp = ws.fine_tmp;
+    double *coarse_pool = ws.coarse_pool;
+    double *partials = ws.partials;
+    auto *pcg_state = static_cast<DevicePcgState *>(ws.pcg_state);
+    uint32_t *device_gauge_invalid = ws.device_gauge_invalid;
+    auto *device_metrics = static_cast<DeviceSolveMetrics *>(ws.device_metrics);
+    uint64_t *hash_chunks = hash_alias_partials
+        ? reinterpret_cast<uint64_t *>(partials)
+        : hash_chunks_temp;
+
     if (cudaMemsetAsync(device_metrics, 0, sizeof(DeviceSolveMetrics), input.stream) != cudaSuccess ||
         cudaMemsetAsync(device_gauge_invalid, 0, sizeof(uint32_t), input.stream) != cudaSuccess ||
         (!cache_hit &&
          cudaMemsetAsync(cache.pinned_mask, 0, cells, input.stream) != cudaSuccess)) {
-        cleanup();
-        release(candidate);
-        if (!cache_hit) release(cache);
+        fail_cleanup(false);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
 
@@ -2739,17 +3616,18 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
             input.payloads[1], material_view.element_count, material_view.byte_stride,
             material_view.element_type, cells, cache.active, cache.conductivity);
         assemble_charge_fv_kernel<<<blocks, threads, 0, input.stream>>>(
-            nx, ny, nz, input.cell_size[0], input.cell_size[1], input.cell_size[2],
+            nx, ny, nz, hx, hy, hz,
             cache.active, cache.conductivity, input.payloads[3], face_view.element_count,
-            face_view.byte_stride, input.payloads[2], input.views[2].element_count,
+            face_view.byte_stride, input.payloads[2], interface_count,
             input.views[2].byte_stride, cache.diag, cache.rhs, cache.gx, cache.gy,
             cache.gz);
         const uint32_t coarse_blocks = static_cast<uint32_t>(std::min<uint64_t>(
             (l1_cells + threads - 1) / threads, 65535));
         assign_geometric_aggregates_kernel<<<blocks, threads, 0, input.stream>>>(
-            nx, ny, nz, l1_nx, l1_ny, cache.aggregate);
+            nx, ny, nz, l1_nx, l1_ny, step_x, step_y, step_z, cache.aggregate);
         build_geometric_rap_kernel<<<coarse_blocks, threads, 0, input.stream>>>(
             cache.active, cache.diag, cache.gx, cache.gy, cache.gz, nx, ny, nz,
+            step_x, step_y, step_z,
             cache.aggregate, cache.coarse_diag, cache.coarse_edge_a, cache.coarse_edge_b,
             cache.coarse_edge_weight,
             cache.level_count >= 2 ? cache.levels[1].gx : nullptr,
@@ -2773,9 +3651,9 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
 
         const uint32_t label_blocks = resolve_coop_blocks(
             reinterpret_cast<const void *>(label_reference_components_coop_kernel),
-            cells, prop.multiProcessorCount, true);
+            cells, sm_count, true);
         if (label_blocks == 0u) {
-            cleanup(); release(candidate); release(cache);
+            fail_cleanup(true);
             return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
         }
         uint64_t nx_arg = nx, ny_arg = ny, nz_arg = nz;
@@ -2796,113 +3674,227 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
                 reinterpret_cast<void *>(label_reference_components_coop_kernel),
                 label_blocks, kThreads, label_args,
                 kThreads * sizeof(double), input.stream) != cudaSuccess) {
-            cleanup(); release(candidate); release(cache);
+            fail_cleanup(true);
             return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
         }
         build_pinned_mask_kernel<<<blocks, threads, 0, input.stream>>>(
             cells, cache.free_component_ids, cache.device_free_component_count,
             cache.component_pin_cell, cache.pinned_mask);
+        cache.rhs_dirty = false;
+        cache.rhs_source_revision = input.source_revision;
+        cache.cached_gauge_valid = false;
+    } else if (cache.rhs_dirty || cache.rhs_source_revision != input.source_revision) {
+        // In-place boundary RHS update: preserve AMG hierarchy, connected components,
+        // and cuDSS Cholesky factorization; recompute RHS and recheck free-component balance.
+        update_charge_rhs_kernel<<<blocks, threads, 0, input.stream>>>(
+            nx, ny, nz, hx, hy, hz, cache.active, cache.conductivity,
+            input.payloads[3], face_view.element_count, face_view.byte_stride, cache.rhs);
+        const uint32_t recheck_blocks = resolve_coop_blocks(
+            reinterpret_cast<const void *>(recheck_free_component_balance_coop_kernel),
+            cells, sm_count, true);
+        if (recheck_blocks == 0u) {
+            fail_cleanup(true);
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        }
+        uint64_t cells_arg = cells;
+        void *recheck_args[] = {
+            &cells_arg, &cache.component_labels, &cache.component_anchored,
+            &cache.free_component_ids, &cache.device_component_count,
+            &cache.device_free_component_count, &cache.rhs,
+            &cache.device_has_unbalanced_free, &z, &p, &partials};
+        if (cudaLaunchCooperativeKernel(
+                reinterpret_cast<void *>(recheck_free_component_balance_coop_kernel),
+                recheck_blocks, kThreads, recheck_args,
+                kThreads * sizeof(double), input.stream) != cudaSuccess) {
+            fail_cleanup(true);
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        }
+        cache.rhs_dirty = false;
+        cache.rhs_source_revision = input.source_revision;
+        cache.cached_gauge_valid = false;
     }
 
     evaluate_gauge_policy_kernel<<<1, 1, 0, input.stream>>>(
         input.gauge_policy, cache.device_has_unanchored,
         cache.device_has_unbalanced_free, device_gauge_invalid);
-    uint32_t gauge_invalid = 0;
+    pinned->gauge_invalid = 0;
     const cudaError_t gauge_launch = cudaGetLastError();
     if (gauge_launch == cudaSuccess && inject_cuda_failure(
             input.failure_policy, 10)) {
-        cleanup(); release(candidate);
-        if (!cache_hit) release(cache);
+        fail_cleanup(true);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
     const cudaError_t gauge_copy = gauge_launch == cudaSuccess
-        ? cudaMemcpyAsync(&gauge_invalid, device_gauge_invalid, sizeof(gauge_invalid),
+        ? cudaMemcpyAsync(&pinned->gauge_invalid, device_gauge_invalid, sizeof(uint32_t),
                           cudaMemcpyDeviceToHost, input.stream)
         : gauge_launch;
-    if (gauge_copy == cudaSuccess && inject_cuda_failure(
-            input.failure_policy, 11)) {
-        cleanup(); release(candidate);
-        if (!cache_hit) release(cache);
+    if (gauge_launch != cudaSuccess || gauge_copy != cudaSuccess) {
+        fail_cleanup(true);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
-    const cudaError_t gauge_sync = gauge_copy == cudaSuccess
-        ? cudaStreamSynchronize(input.stream) : gauge_copy;
-    if (gauge_launch != cudaSuccess || gauge_copy != cudaSuccess || gauge_sync != cudaSuccess ||
-        gauge_invalid != 0) {
-        cleanup();
-        release(candidate);
-        if (!cache_hit) release(cache);
-        return gauge_invalid == 2
-            ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_BALANCE_FAILURE
-            : gauge_invalid != 0
-                ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR
-                : FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+
+    // In AMG-PCG mode (and warm cuDSS with previously validated gauge/source), skip the
+    // intermediate gauge sync: every downstream kernel checks *device_gauge_invalid and
+    // exits immediately if non-zero, so gauge + metrics + digest share ONE final sync.
+    // On cold cuDSS or unvalidated gauge/source, fail fast before cuDSS factorization/solve.
+    const bool need_early_gauge_sync =
+        use_cudss &&
+        (cache.cudss_solver == nullptr || !cache.cached_gauge_valid ||
+         cache.cached_gauge_policy != input.gauge_policy ||
+         cache.cached_gauge_source_revision != input.source_revision);
+    if (need_early_gauge_sync) {
+        if (inject_cuda_failure(input.failure_policy, 11)) {
+            fail_cleanup(true);
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        }
+        const cudaError_t gauge_sync = cudaStreamSynchronize(input.stream);
+        ++output->sync_count;
+        if (gauge_sync != cudaSuccess || pinned->gauge_invalid != 0u) {
+            const uint32_t ginv = pinned->gauge_invalid;
+            fail_cleanup(false);
+            return ginv == 2u
+                ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_BALANCE_FAILURE
+                : ginv != 0u
+                    ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR
+                    : FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        }
     }
+
     if (inject_cuda_failure(input.failure_policy, 12) ||
         cudaMemcpyAsync(candidate.active, cache.active, cells, cudaMemcpyDeviceToDevice,
                         input.stream) != cudaSuccess ||
         cudaMemcpyAsync(candidate.conductivity, cache.conductivity, fine_bytes,
                         cudaMemcpyDeviceToDevice, input.stream) != cudaSuccess) {
-        cleanup();
-        release(candidate);
-        if (!cache_hit) release(cache);
+        fail_cleanup(true);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
 
-    const bool warm_start_used = !use_cudss && cache.warm_valid &&
-        cache.warm_potential != nullptr && cache.cells == cells &&
-        cache.warm_descriptor_revision == input.descriptor_revision &&
-        cache.warm_source_revision == input.source_revision;
-    if (cache.warm_valid && !use_cudss && !warm_start_used)
+    const bool warm_start_used =
+        cache.warm_valid && cache.warm_potential != nullptr &&
+        cache.cells == cells &&
+        cache.warm_descriptor_revision == input.descriptor_revision;
+    if (cache.warm_valid && !warm_start_used)
         cache.warm_valid = false;
 
     cudaError_t solver_launch = cudaSuccess;
+    bool cudss_warm_hit = false;
     if (use_cudss) {
-        // Lazy factor-once cuDSS direct Cholesky realization on cached operator.
+        static_assert(offsetof(DevicePcgState, active_count) ==
+                      offsetof(DevicePcgState, completed) + sizeof(uint64_t));
+        // Lazy factor-once cuDSS direct Cholesky realization on compacted active-cell
+        // lower-triangle CSR (omitting inactive cells and zero off-diagonals).
         if (cache.cudss_solver == nullptr) {
-            const uint64_t lower_nnz = cells +
-                (nx > 1 ? (nx - 1) * ny * nz : 0) +
-                (ny > 1 ? nx * (ny - 1) * nz : 0) +
-                (nz > 1 ? nx * ny * (nz - 1) : 0);
-            if (cells > static_cast<uint64_t>(INT32_MAX) ||
+            const uint32_t plan_blocks = resolve_coop_blocks(
+                reinterpret_cast<const void *>(plan_cudss_active_csr_coop_kernel),
+                cells, sm_count, true);
+            if (plan_blocks == 0u) {
+                fail_cleanup(true);
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+            }
+            uint64_t nx_arg = nx, ny_arg = ny, nz_arg = nz;
+            auto *cell_to_active_tmp = reinterpret_cast<int32_t *>(z);
+            auto *active_to_cell_tmp = reinterpret_cast<uint32_t *>(p);
+            auto *row_offsets_tmp = reinterpret_cast<int32_t *>(r);
+            uint64_t *counts_dev = &pcg_state->completed;
+            void *plan_args[] = {
+                &nx_arg, &ny_arg, &nz_arg, &cache.active,
+                &cache.gx, &cache.gy, &cache.gz,
+                &cell_to_active_tmp, &active_to_cell_tmp, &row_offsets_tmp,
+                &partials, &counts_dev};
+            if (cudaLaunchCooperativeKernel(
+                    reinterpret_cast<void *>(plan_cudss_active_csr_coop_kernel),
+                    plan_blocks, kThreads, plan_args,
+                    kThreads * sizeof(double), input.stream) != cudaSuccess ||
+                cudaMemcpyAsync(pinned->cudss_counts, counts_dev,
+                                2 * sizeof(uint64_t), cudaMemcpyDeviceToHost,
+                                input.stream) != cudaSuccess ||
+                cudaStreamSynchronize(input.stream) != cudaSuccess) {
+                fail_cleanup(true);
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+            }
+            ++output->sync_count;
+            const uint64_t active_rows = pinned->cudss_counts[0];
+            const uint64_t lower_nnz = pinned->cudss_counts[1];
+            if (active_rows == 0 || lower_nnz == 0) {
+                fail_cleanup(false);
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
+            }
+            if (active_rows > static_cast<uint64_t>(INT32_MAX) ||
                 lower_nnz > static_cast<uint64_t>(INT32_MAX)) {
-                cleanup(); release(candidate);
-                if (!cache_hit) release(cache);
+                fail_cleanup(false);
                 return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
             }
+            const bool compacted = active_rows < cells;
             const uint64_t csr_bytes =
-                (cells + 1) * sizeof(int32_t) +
+                (active_rows + 1) * sizeof(int32_t) +
                 lower_nnz * (sizeof(int32_t) + sizeof(double));
+            const uint64_t compact_aux_bytes = compacted
+                ? (active_rows * sizeof(uint32_t) + cells * sizeof(int32_t) +
+                   2 * active_rows * sizeof(double))
+                : 0;
             uint64_t with_csr_peak = 0;
             if (!checked_add(total_peak_bytes, csr_bytes, &with_csr_peak) ||
+                !checked_add(with_csr_peak, compact_aux_bytes, &with_csr_peak) ||
                 (input.allocator_limit != 0 && with_csr_peak > input.allocator_limit)) {
-                cleanup(); release(candidate);
-                if (!cache_hit) release(cache);
+                fail_cleanup(false);
                 return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_RESOURCES;
             }
             int32_t *d_offsets = nullptr;
             int32_t *d_columns = nullptr;
             double *d_values = nullptr;
-            if (!alloc(reinterpret_cast<void **>(&d_offsets), (cells + 1) * sizeof(int32_t)) ||
-                !alloc(reinterpret_cast<void **>(&d_columns), lower_nnz * sizeof(int32_t)) ||
-                !alloc(reinterpret_cast<void **>(&d_values), lower_nnz * sizeof(double))) {
-                if (d_offsets) (void)cudaFree(d_offsets);
-                if (d_columns) (void)cudaFree(d_columns);
-                if (d_values) (void)cudaFree(d_values);
-                cleanup(); release(candidate);
-                if (!cache_hit) release(cache);
+            bool cudss_mem_ok =
+                alloc(reinterpret_cast<void **>(&d_offsets), (active_rows + 1) * sizeof(int32_t)) &&
+                alloc(reinterpret_cast<void **>(&d_columns), lower_nnz * sizeof(int32_t)) &&
+                alloc(reinterpret_cast<void **>(&d_values), lower_nnz * sizeof(double));
+            if (cudss_mem_ok && compacted) {
+                cudss_mem_ok =
+                    alloc(reinterpret_cast<void **>(&cache.cudss_active_to_cell),
+                          active_rows * sizeof(uint32_t)) &&
+                    alloc(reinterpret_cast<void **>(&cache.cudss_cell_to_active),
+                          cells * sizeof(int32_t)) &&
+                    alloc(reinterpret_cast<void **>(&cache.cudss_rhs_compact),
+                          active_rows * sizeof(double)) &&
+                    alloc(reinterpret_cast<void **>(&cache.cudss_sol_compact),
+                          active_rows * sizeof(double));
+            }
+            auto release_cudss_setup_temp = [&]() {
+                if (d_offsets) { (void)cudaFree(d_offsets); d_offsets = nullptr; }
+                if (d_columns) { (void)cudaFree(d_columns); d_columns = nullptr; }
+                if (d_values) { (void)cudaFree(d_values); d_values = nullptr; }
+                if (cache.cudss_active_to_cell) { (void)cudaFree(cache.cudss_active_to_cell); cache.cudss_active_to_cell = nullptr; }
+                if (cache.cudss_cell_to_active) { (void)cudaFree(cache.cudss_cell_to_active); cache.cudss_cell_to_active = nullptr; }
+                if (cache.cudss_rhs_compact) { (void)cudaFree(cache.cudss_rhs_compact); cache.cudss_rhs_compact = nullptr; }
+                if (cache.cudss_sol_compact) { (void)cudaFree(cache.cudss_sol_compact); cache.cudss_sol_compact = nullptr; }
+            };
+            if (!cudss_mem_ok) {
+                release_cudss_setup_temp();
+                fail_cleanup(false);
                 return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
             }
-            assemble_cudss_lower_csr_kernel<<<blocks, threads, 0, input.stream>>>(
-                nx, ny, nz, lower_nnz, cache.active, cache.pinned_mask,
+            if (compacted) {
+                if (cudaMemcpyAsync(cache.cudss_active_to_cell, active_to_cell_tmp,
+                                    active_rows * sizeof(uint32_t), cudaMemcpyDeviceToDevice,
+                                    input.stream) != cudaSuccess ||
+                    cudaMemcpyAsync(cache.cudss_cell_to_active, cell_to_active_tmp,
+                                    cells * sizeof(int32_t), cudaMemcpyDeviceToDevice,
+                                    input.stream) != cudaSuccess) {
+                    (void)cudaStreamSynchronize(input.stream);
+                    release_cudss_setup_temp();
+                    fail_cleanup(false);
+                    return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+                }
+            }
+            const uint32_t act_blocks = static_cast<uint32_t>(std::min<uint64_t>(
+                (active_rows + threads - 1) / threads, 65535));
+            fill_cudss_active_csr_kernel<<<act_blocks, threads, 0, input.stream>>>(
+                nx, ny, nz, active_rows, lower_nnz, cache.pinned_mask,
                 cache.diag, cache.gx, cache.gy, cache.gz,
+                cell_to_active_tmp, active_to_cell_tmp, row_offsets_tmp,
                 d_offsets, d_columns, d_values);
             if (cudaGetLastError() != cudaSuccess) {
-                (void)cudaFree(d_offsets);
-                (void)cudaFree(d_columns);
-                (void)cudaFree(d_values);
-                cleanup(); release(candidate);
-                if (!cache_hit) release(cache);
+                (void)cudaStreamSynchronize(input.stream);
+                release_cudss_setup_temp();
+                fail_cleanup(false);
                 return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
             }
             const uint64_t allocator_remaining = input.allocator_limit != 0
@@ -2913,63 +3905,117 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
             CudssDirectStats stats{};
             std::string cudss_error;
             const uint32_t create_status = create_charge_cudss_direct_solver(
-                static_cast<int64_t>(cells), static_cast<int64_t>(lower_nnz),
+                static_cast<int64_t>(active_rows), static_cast<int64_t>(lower_nnz),
                 d_offsets, d_columns, d_values, input.stream,
                 allocator_remaining, &direct, &stats, cudss_error);
             if (create_status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
-                (void)cudaFree(d_offsets);
-                (void)cudaFree(d_columns);
-                (void)cudaFree(d_values);
+                (void)cudaStreamSynchronize(input.stream);
+                release_cudss_setup_temp();
                 std::fprintf(stderr, "charge cuDSS setup failed: %s\n", cudss_error.c_str());
-                cleanup(); release(candidate);
-                if (!cache_hit) release(cache);
+                fail_cleanup(false);
                 return create_status;
             }
             cache.cudss_solver = direct;
+            cache.cudss_active_rows = active_rows;
+            cache.cudss_lower_nnz = lower_nnz;
+            cache.cudss_aux_bytes = compact_aux_bytes;
+            cache.cudss_compacted = compacted;
         }
-        const uint64_t cudss_bytes = charge_cudss_owned_bytes(
-            static_cast<const CudssDirectSolver *>(cache.cudss_solver));
+        const uint64_t cudss_bytes =
+            charge_cudss_owned_bytes(
+                static_cast<const CudssDirectSolver *>(cache.cudss_solver)) +
+            cache.cudss_aux_bytes;
         (void)checked_add(total_peak_bytes, cudss_bytes, &total_peak_bytes);
+        output->cudss_rows = cache.cudss_active_rows;
+        output->cudss_nnz = cache.cudss_lower_nnz;
 
-        const uint32_t prep_blocks = resolve_coop_blocks(
-            reinterpret_cast<const void *>(prepare_cudss_rhs_coop_kernel),
-            cells, prop.multiProcessorCount, true);
-        const uint32_t ir_blocks = resolve_coop_blocks(
-            reinterpret_cast<const void *>(cudss_ir_residual_coop_kernel),
-            cells, prop.multiProcessorCount, true);
-        const uint32_t fin_blocks = resolve_coop_blocks(
-            reinterpret_cast<const void *>(finalize_cudss_solution_coop_kernel),
-            cells, prop.multiProcessorCount, true);
-        if (prep_blocks == 0u || ir_blocks == 0u || fin_blocks == 0u) {
-            cleanup(); release(candidate);
-            if (!cache_hit) release(cache);
+        if (cache.cached_prep_blocks == 0u) {
+            cache.cached_prep_blocks = resolve_coop_blocks(
+                reinterpret_cast<const void *>(prepare_cudss_rhs_coop_kernel),
+                cells, sm_count, true);
+        }
+        if (cache.cached_ir_blocks == 0u) {
+            cache.cached_ir_blocks = resolve_coop_blocks(
+                reinterpret_cast<const void *>(cudss_ir_residual_coop_kernel),
+                cells, sm_count, true);
+        }
+        if (cache.cached_fin_blocks == 0u) {
+            cache.cached_fin_blocks = resolve_coop_blocks(
+                reinterpret_cast<const void *>(finalize_cudss_solution_coop_kernel),
+                cells, sm_count, true);
+        }
+        if (cache.cached_prep_blocks == 0u || cache.cached_ir_blocks == 0u ||
+            cache.cached_fin_blocks == 0u) {
+            fail_cleanup(true);
             return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
         }
-        uint64_t cells_arg = cells;
+
+        CoarseLevel fine_lvl = cache.levels[0];
+        uint32_t warm_flag = warm_start_used ? 1u : 0u;
+        double warm_tol_arg = std::min(input.relative_tolerance, 1.0e-10);
         uint32_t gauge_arg = input.gauge_policy;
+        const auto *hinfo =
+            reinterpret_cast<const DeviceHierarchyInfo *>(cache.hierarchy_info);
         void *prep_args[] = {
-            &cells_arg, &cache.active, &cache.rhs, &gauge_arg,
+            &fine_lvl, &cache.active, &cache.rhs,
+            &cache.warm_potential, &warm_flag, &warm_tol_arg, &gauge_arg,
             &cache.component_labels, &cache.free_component_ids,
             &cache.free_component_sizes, &cache.device_free_component_count,
-            &fine_tmp, &partials, &pcg_state};
+            &device_gauge_invalid, &fine_tmp, &candidate.potential,
+            &r, &partials, &pcg_state, &hinfo, &device_metrics};
         solver_launch = cudaLaunchCooperativeKernel(
             reinterpret_cast<void *>(prepare_cudss_rhs_coop_kernel),
-            prep_blocks, kThreads, prep_args, kThreads * sizeof(double), input.stream);
-        if (solver_launch == cudaSuccess) {
+            cache.cached_prep_blocks, kThreads, prep_args,
+            kThreads * sizeof(double), input.stream);
+
+        if (solver_launch == cudaSuccess && warm_start_used) {
+            pinned->cudss_warm_converged = 0u;
+            if (cudaMemcpyAsync(&pinned->cudss_warm_converged, &pcg_state->changed,
+                                sizeof(uint32_t), cudaMemcpyDeviceToHost,
+                                input.stream) != cudaSuccess ||
+                cudaStreamSynchronize(input.stream) != cudaSuccess) {
+                fail_cleanup(true);
+                return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+            }
+            ++output->sync_count;
+            cudss_warm_hit = (pinned->cudss_warm_converged != 0u);
+        }
+
+        if (solver_launch == cudaSuccess && !cudss_warm_hit) {
             auto *direct_solver = static_cast<CudssDirectSolver *>(cache.cudss_solver);
             std::string solve_error;
-            const uint32_t solve_status = solve_charge_cudss_direct(
-                direct_solver, input.stream, fine_tmp, candidate.potential, solve_error);
+            const uint32_t act_blocks = static_cast<uint32_t>(std::min<uint64_t>(
+                (cache.cudss_active_rows + threads - 1) / threads, 65535));
+            auto run_cudss_direct = [&](const double *full_rhs, double *full_sol) -> uint32_t {
+                if (!cache.cudss_compacted) {
+                    return solve_charge_cudss_direct(
+                        direct_solver, input.stream, full_rhs, full_sol, solve_error);
+                }
+                gather_active_vector_kernel<<<act_blocks, threads, 0, input.stream>>>(
+                    cache.cudss_active_rows, cache.cudss_active_to_cell,
+                    full_rhs, cache.cudss_rhs_compact);
+                if (cudaGetLastError() != cudaSuccess)
+                    return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+                const uint32_t st = solve_charge_cudss_direct(
+                    direct_solver, input.stream, cache.cudss_rhs_compact,
+                    cache.cudss_sol_compact, solve_error);
+                if (st != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) return st;
+                if (cudaMemsetAsync(full_sol, 0, fine_bytes, input.stream) != cudaSuccess)
+                    return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+                scatter_active_vector_kernel<<<act_blocks, threads, 0, input.stream>>>(
+                    cache.cudss_active_rows, cache.cudss_active_to_cell,
+                    cache.cudss_sol_compact, full_sol);
+                return cudaGetLastError() == cudaSuccess
+                    ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK
+                    : FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+            };
+
+            const uint32_t solve_status = run_cudss_direct(fine_tmp, candidate.potential);
             if (solve_status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
                 std::fprintf(stderr, "charge cuDSS solve failed: %s\n", solve_error.c_str());
-                cleanup(); release(candidate);
-                if (!cache_hit) release(cache);
+                fail_cleanup(true);
                 return solve_status;
             }
-            // Device-resident iterative refinement (1 step anchored, 2 steps zero-mean)
-            // using the already-factored cuDSS handle and conservative flux-difference
-            // residuals (zero extra host transfers or host synchronizations).
-            CoarseLevel fine_lvl = cache.levels[0];
             const uint32_t ir_steps =
                 input.gauge_policy ==
                         FULLMAG_FDM_GPU_TRANSPORT_GAUGE_POLICY_ZERO_MEAN_PER_FREE_COMPONENT
@@ -2984,21 +4030,18 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
                     &corr_ptr, &candidate.potential, &r, &partials, &pcg_state};
                 solver_launch = cudaLaunchCooperativeKernel(
                     reinterpret_cast<void *>(cudss_ir_residual_coop_kernel),
-                    ir_blocks, kThreads, ir_args, kThreads * sizeof(double), input.stream);
+                    cache.cached_ir_blocks, kThreads, ir_args,
+                    kThreads * sizeof(double), input.stream);
                 if (solver_launch != cudaSuccess) break;
-                const uint32_t ir_status = solve_charge_cudss_direct(
-                    direct_solver, input.stream, r, z, solve_error);
+                const uint32_t ir_status = run_cudss_direct(r, z);
                 if (ir_status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
                     std::fprintf(stderr, "charge cuDSS IR solve failed: %s\n", solve_error.c_str());
-                    cleanup(); release(candidate);
-                    if (!cache_hit) release(cache);
+                    fail_cleanup(true);
                     return ir_status;
                 }
             }
             if (solver_launch == cudaSuccess) {
                 double tol_arg = input.relative_tolerance;
-                const auto *hinfo =
-                    reinterpret_cast<const DeviceHierarchyInfo *>(cache.hierarchy_info);
                 double *final_corr = z;
                 void *fin_args[] = {
                     &fine_lvl, &cache.active, &fine_tmp, &tol_arg, &gauge_arg,
@@ -3008,11 +4051,13 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
                     &hinfo, &device_metrics};
                 solver_launch = cudaLaunchCooperativeKernel(
                     reinterpret_cast<void *>(finalize_cudss_solution_coop_kernel),
-                    fin_blocks, kThreads, fin_args, kThreads * sizeof(double), input.stream);
+                    cache.cached_fin_blocks, kThreads, fin_args,
+                    kThreads * sizeof(double), input.stream);
             }
         }
     } else {
-        // Multi-block cooperative-groups PCG + multi-level geometric AMG W-cycle.
+        // Multi-block cooperative-groups PCG + multi-level geometric AMG W-cycle
+        // (with XY semi-coarsening + Z-line Thomas smoother on thin-film anisotropic grids).
         DeviceAmgHierarchy amg{};
         amg.level_count = cache.level_count;
         amg.split_level = cache.level_count;
@@ -3031,12 +4076,15 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
             amg_vecs.u[l] = cursor;
             cursor += cache.levels[l].cells;
         }
-        const uint32_t pcg_blocks = resolve_coop_blocks(
-            reinterpret_cast<const void *>(charge_pcg_device_amg_kernel),
-            cells, prop.multiProcessorCount, true);
-        if (pcg_blocks == 0u) {
-            cleanup(); release(candidate);
-            if (!cache_hit) release(cache);
+        const void *pcg_kernel = cache.thin_film_amg
+            ? reinterpret_cast<const void *>(charge_pcg_device_amg_kernel<true>)
+            : reinterpret_cast<const void *>(charge_pcg_device_amg_kernel<false>);
+        if (cache.cached_pcg_blocks == 0u) {
+            cache.cached_pcg_blocks = resolve_coop_blocks(
+                pcg_kernel, cells, sm_count, true);
+        }
+        if (cache.cached_pcg_blocks == 0u) {
+            fail_cleanup(true);
             return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
         }
         double tol_arg = 0.1 * input.relative_tolerance;
@@ -3049,11 +4097,13 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
             &cache.warm_potential, &warm_flag, &gauge_arg,
             &cache.component_labels, &cache.free_component_ids,
             &cache.free_component_sizes, &cache.device_free_component_count,
+            &device_gauge_invalid,
             &candidate.potential, &r, &z, &p, &ap, &fine_tmp,
             &partials, &pcg_state, &hinfo, &device_metrics};
         solver_launch = cudaLaunchCooperativeKernel(
-            reinterpret_cast<void *>(charge_pcg_device_amg_kernel),
-            pcg_blocks, kThreads, pcg_args, kThreads * sizeof(double), input.stream);
+            const_cast<void *>(pcg_kernel),
+            cache.cached_pcg_blocks, kThreads, pcg_args,
+            kThreads * sizeof(double), input.stream);
     }
 
     const uint64_t max_faces = std::max({jx_count, jy_count, jz_count});
@@ -3061,69 +4111,117 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
         std::min<uint64_t>((max_faces + threads - 1) / threads, 65535));
     if (solver_launch == cudaSuccess) {
         reconstruct_charge_flux_kernel<<<face_blocks, threads, 0, input.stream>>>(
-            nx, ny, nz, input.cell_size[0], input.cell_size[1], input.cell_size[2],
-            candidate.active, candidate.conductivity, candidate.potential, input.payloads[3], face_view.element_count,
-            face_view.byte_stride, input.payloads[2], input.views[2].element_count,
-            input.views[2].byte_stride, candidate.jx, candidate.jy, candidate.jz);
+            nx, ny, nz, hx, hy, hz,
+            candidate.active, candidate.conductivity, candidate.potential,
+            cache.gx, cache.gy, cache.gz,
+            input.payloads[3], face_view.element_count, face_view.byte_stride,
+            device_gauge_invalid, candidate.jx, candidate.jy, candidate.jz);
         if (candidate.interface_count != 0) {
             const uint32_t interface_blocks = static_cast<uint32_t>(std::min<uint64_t>(
                 (candidate.interface_count + threads - 1) / threads, 65535));
             materialize_interface_traces_kernel<<<interface_blocks, threads, 0, input.stream>>>(
                 static_cast<const fullmag_fdm_gpu_transport_spin_interface_v1 *>(input.payloads[2]),
-                candidate.interface_count, input.views[2].byte_stride, input.cell_size[0],
-                input.cell_size[1], input.cell_size[2],
+                candidate.interface_count, input.views[2].byte_stride, hx, hy, hz,
                 candidate.conductivity, candidate.potential, candidate.jx, candidate.jy,
-                candidate.jz, candidate.interface_from_trace_v, candidate.interface_to_trace_v,
+                candidate.jz, device_gauge_invalid,
+                candidate.interface_from_trace_v, candidate.interface_to_trace_v,
                 candidate.interface_delta_trace_v,
                 candidate.interface_charge_current_density);
         }
         validate_candidate_finite_kernel<<<face_blocks, threads, 0, input.stream>>>(
-            candidate, device_metrics);
-        const uint32_t bal_blocks = resolve_coop_blocks(
-            reinterpret_cast<const void *>(charge_balance_coop_kernel),
-            cells, prop.multiProcessorCount, true);
-        if (bal_blocks == 0u) {
+            candidate, device_gauge_invalid, device_metrics);
+        if (cache.cached_bal_blocks == 0u) {
+            cache.cached_bal_blocks = resolve_coop_blocks(
+                reinterpret_cast<const void *>(charge_balance_coop_kernel),
+                cells, sm_count, true);
+        }
+        if (cache.cached_bal_blocks == 0u) {
             solver_launch = cudaErrorInvalidConfiguration;
         } else {
             uint64_t nx_arg = nx, ny_arg = ny, nz_arg = nz;
-            double hx_arg = input.cell_size[0], hy_arg = input.cell_size[1], hz_arg = input.cell_size[2];
+            double hx_arg = hx, hy_arg = hy, hz_arg = hz;
             void *bal_args[] = {
                 &nx_arg, &ny_arg, &nz_arg, &hx_arg, &hy_arg, &hz_arg,
                 &candidate.active, &cache.component_labels, &cache.device_component_count,
                 &candidate.jx, &candidate.jy, &candidate.jz,
+                &device_gauge_invalid,
                 &z, &p, &partials, &pcg_state, &device_metrics};
             solver_launch = cudaLaunchCooperativeKernel(
                 reinterpret_cast<void *>(charge_balance_coop_kernel),
-                bal_blocks, kThreads, bal_args, kThreads * sizeof(double), input.stream);
+                cache.cached_bal_blocks, kThreads, bal_args,
+                kThreads * sizeof(double), input.stream);
         }
     }
 
-    DeviceSolveMetrics metrics{};
     const cudaError_t launch_status =
         solver_launch != cudaSuccess ? solver_launch : cudaGetLastError();
     if (launch_status == cudaSuccess && inject_cuda_failure(
             input.failure_policy, 13)) {
-        cleanup(); release(candidate);
-        if (!cache_hit) release(cache);
+        fail_cleanup(true);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
+    pinned->metrics = {};
     const cudaError_t copy_status = launch_status == cudaSuccess
-        ? cudaMemcpyAsync(&metrics, device_metrics, sizeof(metrics), cudaMemcpyDeviceToHost, input.stream)
+        ? cudaMemcpyAsync(&pinned->metrics, device_metrics, sizeof(DeviceSolveMetrics),
+                          cudaMemcpyDeviceToHost, input.stream)
         : launch_status;
-    if (copy_status == cudaSuccess && inject_cuda_failure(
-            input.failure_policy, 14)) {
-        cleanup(); release(candidate);
+
+    // Fused block-cooperative GPU content digest on the same stream before the
+    // single end-of-solve synchronization (0 extra cudaMalloc/cudaFree, 0 extra sync).
+    cudaError_t digest_status = copy_status;
+    if (digest_status == cudaSuccess && input.digest_identity != nullptr) {
+        content_digest_kernel<<<1, kShaThreads, 0, input.stream>>>(
+            candidate, input.payloads[3], face_view.element_count, face_view.byte_stride,
+            input.payloads[2], input.views[2].byte_stride,
+            *input.digest_identity, device_digest_ptr,
+            device_gauge_invalid, device_metrics);
+        digest_status = cudaGetLastError();
+        if (digest_status == cudaSuccess && inject_cuda_failure(
+                input.failure_policy, input.digest_copy_boundary)) {
+            fail_cleanup(true);
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        }
+        if (digest_status == cudaSuccess) {
+            digest_status = cudaMemcpyAsync(
+                pinned->digest, device_digest_ptr, 32,
+                cudaMemcpyDeviceToHost, input.stream);
+        }
+    }
+
+    const uint32_t final_sync_boundary =
+        input.digest_identity != nullptr ? input.digest_sync_boundary : 14u;
+    if (digest_status == cudaSuccess && inject_cuda_failure(
+            input.failure_policy, final_sync_boundary)) {
+        fail_cleanup(true);
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+    }
+    const cudaError_t sync_status = digest_status == cudaSuccess
+        ? cudaStreamSynchronize(input.stream) : digest_status;
+    if (digest_status == cudaSuccess) {
+        ++output->sync_count;
+    } else {
+        // Drain any already-enqueued async D2H/D2D/kernel work on input.stream
+        // before freeing device buffers or unwinding stack local_pinned.
+        (void)cudaStreamSynchronize(input.stream);
+    }
+    cleanup_temp();
+    if (launch_status != cudaSuccess || copy_status != cudaSuccess ||
+        digest_status != cudaSuccess || sync_status != cudaSuccess) {
+        release_candidate_if_fresh();
         if (!cache_hit) release(cache);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
-    const cudaError_t sync_status = copy_status == cudaSuccess
-        ? cudaStreamSynchronize(input.stream) : copy_status;
-    cleanup();
-    if (launch_status != cudaSuccess || copy_status != cudaSuccess || sync_status != cudaSuccess) {
-        release(candidate);
+
+    if (pinned->gauge_invalid != 0u) {
+        const uint32_t ginv = pinned->gauge_invalid;
+        release_candidate_if_fresh();
         if (!cache_hit) release(cache);
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+        return ginv == 2u
+            ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_BALANCE_FAILURE
+            : FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR;
     }
+
+    const DeviceSolveMetrics &metrics = pinned->metrics;
     output->iterations = metrics.iterations;
     output->amg_apply_count = metrics.amg_apply_count;
     output->reason = metrics.reason;
@@ -3139,9 +4237,10 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
     output->component_balance = metrics.component_balance;
     output->electrode_balance = metrics.electrode_balance;
     output->transfer_count = 2;
-    output->transfer_bytes = sizeof(DeviceSolveMetrics) + sizeof(gauge_invalid);
+    output->transfer_bytes = sizeof(DeviceSolveMetrics) + sizeof(uint32_t);
     output->peak_bytes = total_peak_bytes;
-    output->warm_start_used = warm_start_used;
+    output->warm_start_used = use_cudss ? cudss_warm_hit : warm_start_used;
+    output->thin_film_amg_used = !use_cudss && cache.thin_film_amg;
     if (metrics.reason != FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED) {
         std::fprintf(stderr,
                      "charge device solver failed: mode=%s reason=%u iterations=%llu residual=%.17g amg_applies=%llu levels=%u rho=%.17g denominator=%.17g\n",
@@ -3150,7 +4249,7 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
                      metrics.algebraic_residual,
                      static_cast<unsigned long long>(metrics.amg_apply_count),
                      metrics.hierarchy_levels, metrics.debug_rho, metrics.debug_denominator);
-        release(candidate);
+        release_candidate_if_fresh();
         if (!cache_hit) release(cache);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_NONCONVERGED;
     }
@@ -3167,13 +4266,21 @@ uint32_t solve_device(const SolveInput &input, SolveOutput *output) noexcept {
                      metrics.physical_residual, metrics.component_balance,
                      metrics.electrode_balance,
                      static_cast<unsigned long long>(metrics.iterations));
-        release(candidate);
+        release_candidate_if_fresh();
         if (!cache_hit) release(cache);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_BALANCE_FAILURE;
     }
+    if (input.digest_identity != nullptr) {
+        std::memcpy(output->candidate_digest, pinned->digest, 32);
+        output->digest_computed = true;
+    }
     cache.valid = true;
     cache.coarse_cells = metrics.coarse_unknown_count;
+    cache.cached_gauge_valid = true;
+    cache.cached_gauge_policy = input.gauge_policy;
+    cache.cached_gauge_source_revision = input.source_revision;
     output->buffers = candidate;
+    output->reused_candidate = candidate_reusable;
     return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
 }
 
@@ -3182,7 +4289,8 @@ uint32_t content_digest_device(
     uint64_t charge_face_stride, const void *interfaces, uint64_t interface_stride,
     const ContentDigestIdentity &identity, cudaStream_t stream,
     uint8_t digest[32], CudaFailurePolicy *failure_policy,
-    uint32_t copy_boundary, uint32_t sync_boundary) noexcept {
+    uint32_t copy_boundary, uint32_t sync_boundary,
+    PersistentStaging *staging) noexcept {
     if (digest == nullptr || stream == nullptr || buffers.active == nullptr ||
         buffers.conductivity == nullptr || buffers.potential == nullptr ||
         buffers.jx == nullptr || buffers.jy == nullptr || buffers.jz == nullptr ||
@@ -3195,32 +4303,46 @@ uint32_t content_digest_device(
         (buffers.interface_count != 0 && (interfaces == nullptr || interface_stride == 0)))
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
     uint8_t *device_digest = nullptr;
-    if (cudaMalloc(reinterpret_cast<void **>(&device_digest), 32) != cudaSuccess)
-        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
-    content_digest_kernel<<<1, 1, 0, stream>>>(
+    uint8_t *host_dst = digest;
+    bool owned_local = false;
+    if (staging != nullptr) {
+        if (!ensure_staging(staging, 0, nullptr))
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
+        device_digest = staging->device_digest;
+        host_dst = static_cast<PinnedHostBlock *>(staging->host_pinned)->digest;
+    } else {
+        owned_local = true;
+        if (cudaMalloc(reinterpret_cast<void **>(&device_digest), 32) != cudaSuccess)
+            return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OUT_OF_MEMORY;
+    }
+    content_digest_kernel<<<1, kShaThreads, 0, stream>>>(
         buffers, charge_faces, charge_face_count, charge_face_stride,
-        interfaces, interface_stride, identity, device_digest);
+        interfaces, interface_stride, identity, device_digest,
+        nullptr, nullptr);
     const cudaError_t launch_status = cudaGetLastError();
     if (launch_status == cudaSuccess && inject_cuda_failure(
             failure_policy, copy_boundary)) {
-        cudaFree(device_digest);
+        (void)cudaStreamSynchronize(stream);
+        if (owned_local) (void)cudaFree(device_digest);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
     const cudaError_t copy_status = launch_status == cudaSuccess
-        ? cudaMemcpyAsync(digest, device_digest, 32, cudaMemcpyDeviceToHost, stream)
+        ? cudaMemcpyAsync(host_dst, device_digest, 32, cudaMemcpyDeviceToHost, stream)
         : launch_status;
     if (copy_status == cudaSuccess && inject_cuda_failure(
             failure_policy, sync_boundary)) {
-        cudaFree(device_digest);
+        (void)cudaStreamSynchronize(stream);
+        if (owned_local) (void)cudaFree(device_digest);
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
     }
     const cudaError_t sync_status = copy_status == cudaSuccess
         ? cudaStreamSynchronize(stream) : copy_status;
-    cudaFree(device_digest);
-    return launch_status == cudaSuccess && copy_status == cudaSuccess &&
-                   sync_status == cudaSuccess
-        ? FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK
-        : FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+    if (owned_local) (void)cudaFree(device_digest);
+    if (launch_status != cudaSuccess || copy_status != cudaSuccess ||
+        sync_status != cudaSuccess)
+        return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
+    if (host_dst != digest) std::memcpy(digest, host_dst, 32);
+    return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
 }
 
 } // namespace fullmag::fdm::gpu::transport::charge

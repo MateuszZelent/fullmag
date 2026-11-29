@@ -236,6 +236,200 @@ pub(crate) struct FdmSpinTransportEvaluation {
     pub combined_oersted_field_apm: Option<Vec<[f64; 3]>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StaticChargeCacheKey {
+    descriptor_digest: [u8; 32],
+    multiplier_bits: u64,
+}
+
+impl StaticChargeCacheKey {
+    pub(super) fn from_descriptor_digest(descriptor_digest: [u8; 32], multiplier: f64) -> Self {
+        Self {
+            descriptor_digest,
+            multiplier_bits: normalize_f64_bits(multiplier),
+        }
+    }
+}
+
+struct CachedRustCharge {
+    key: StaticChargeCacheKey,
+    charge_problem: StructuredChargeProblem,
+    charge_solution: ChargeSolution,
+    current_density_apm2: Vec<[f64; 3]>,
+    oersted_field_apm: Option<Vec<[f64; 3]>>,
+}
+
+#[derive(Clone, Default)]
+struct StaticChargeCache {
+    descriptor_digests: BTreeMap<String, [u8; 32]>,
+    rust_entries: BTreeMap<String, std::sync::Arc<CachedRustCharge>>,
+    #[cfg(feature = "fdm-native-cpu")]
+    native_entries: BTreeMap<String, Option<super::native_transport::CachedNativeCharge>>,
+    #[cfg(test)]
+    charge_solve_count: u64,
+    #[cfg(test)]
+    charge_cache_hit_count: u64,
+}
+
+impl StaticChargeCache {
+    fn clear_entries(&mut self) {
+        self.rust_entries.clear();
+        #[cfg(feature = "fdm-native-cpu")]
+        self.native_entries.clear();
+    }
+
+    fn descriptor_digest(
+        &mut self,
+        module_id: &str,
+        grid: GridShape,
+        cell_size: CellSize,
+        descriptor: &ResolvedFdmSpinTransportIR,
+    ) -> [u8; 32] {
+        *self
+            .descriptor_digests
+            .entry(module_id.to_string())
+            .or_insert_with(|| static_charge_descriptor_digest(grid, cell_size, descriptor))
+    }
+}
+
+impl std::fmt::Debug for StaticChargeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaticChargeCache")
+            .field("rust_entries", &self.rust_entries.len())
+            .finish()
+    }
+}
+
+impl PartialEq for StaticChargeCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+fn normalize_f64_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+fn static_charge_descriptor_digest(
+    grid: GridShape,
+    cell_size: CellSize,
+    descriptor: &ResolvedFdmSpinTransportIR,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"fullmag.fdm.cpu.static_charge_key.v1\0");
+    hasher.update((grid.nx as u64).to_le_bytes());
+    hasher.update((grid.ny as u64).to_le_bytes());
+    hasher.update((grid.nz as u64).to_le_bytes());
+    hasher.update(normalize_f64_bits(cell_size.dx).to_le_bytes());
+    hasher.update(normalize_f64_bits(cell_size.dy).to_le_bytes());
+    hasher.update(normalize_f64_bits(cell_size.dz).to_le_bytes());
+    hasher.update([match descriptor.realization {
+        fullmag_ir::FdmCpuTransportRealizationIR::RustReferenceV1 => 0,
+        fullmag_ir::FdmCpuTransportRealizationIR::NativeM1V1 => 1,
+    }]);
+    hasher.update([u8::from(descriptor.oersted_source_bound)]);
+    hasher.update((descriptor.charge_conductivity_spm.len() as u64).to_le_bytes());
+    for &sigma in &descriptor.charge_conductivity_spm {
+        hasher.update(normalize_f64_bits(sigma).to_le_bytes());
+    }
+    hasher.update((descriptor.charge_active_cells.len() as u64).to_le_bytes());
+    for &active in &descriptor.charge_active_cells {
+        hasher.update([u8::from(active)]);
+    }
+    hasher.update((descriptor.charge_boundaries.len() as u64).to_le_bytes());
+    for boundary in &descriptor.charge_boundaries {
+        hasher.update([match boundary.face {
+            StructuredBoundaryFaceIR::XMin => 0,
+            StructuredBoundaryFaceIR::XMax => 1,
+            StructuredBoundaryFaceIR::YMin => 2,
+            StructuredBoundaryFaceIR::YMax => 3,
+            StructuredBoundaryFaceIR::ZMin => 4,
+            StructuredBoundaryFaceIR::ZMax => 5,
+        }]);
+        match boundary.condition {
+            ResolvedChargeBoundaryConditionIR::Voltage { potential_v } => {
+                hasher.update([1]);
+                hasher.update(normalize_f64_bits(potential_v).to_le_bytes());
+            }
+            ResolvedChargeBoundaryConditionIR::OutwardNormalCurrentDensity {
+                current_density_apm2,
+            } => {
+                hasher.update([2]);
+                hasher.update(normalize_f64_bits(current_density_apm2).to_le_bytes());
+            }
+            ResolvedChargeBoundaryConditionIR::Insulating => {
+                hasher.update([3]);
+            }
+        }
+    }
+    hasher.update((descriptor.specified_current_faces.len() as u64).to_le_bytes());
+    for face in &descriptor.specified_current_faces {
+        hasher.update([face.axis, face.outward_normal_sign as u8]);
+        hasher.update(face.face_index.to_le_bytes());
+        hasher.update(face.adjacent_cell.to_le_bytes());
+        hasher.update(normalize_f64_bits(face.area_m2).to_le_bytes());
+        hasher.update(normalize_f64_bits(face.outward_current_density_apm2).to_le_bytes());
+    }
+    match &descriptor.structured_current_closure {
+        None => hasher.update([0]),
+        Some(closure) => {
+            hasher.update([1]);
+            hasher.update((closure.source_cuts.len() as u64).to_le_bytes());
+            for cut in &closure.source_cuts {
+                hasher.update([cut.normal_sign as u8]);
+                hasher.update(normalize_f64_bits(cut.potential_jump_v).to_le_bytes());
+                hasher.update((cut.faces.len() as u64).to_le_bytes());
+                for face in &cut.faces {
+                    hasher.update([face.axis]);
+                    hasher.update(face.negative_cell.to_le_bytes());
+                    hasher.update(face.positive_cell.to_le_bytes());
+                }
+            }
+        }
+    }
+    hasher.update([match descriptor.charge_gauge {
+        ChargePotentialGaugeIR::DirichletReference => 0,
+        ChargePotentialGaugeIR::ZeroMean => 1,
+        ChargePotentialGaugeIR::TerminalReference => 2,
+    }]);
+    hasher.update((descriptor.charge_solver.engine.len() as u64).to_le_bytes());
+    hasher.update(descriptor.charge_solver.engine.as_bytes());
+    hasher.update((descriptor.charge_solver.operator_version.len() as u64).to_le_bytes());
+    hasher.update(descriptor.charge_solver.operator_version.as_bytes());
+    hasher.update(normalize_f64_bits(descriptor.charge_solver.linear.relative_tolerance).to_le_bytes());
+    hasher.update(normalize_f64_bits(descriptor.charge_solver.linear.absolute_tolerance).to_le_bytes());
+    hasher.update(descriptor.charge_solver.linear.max_iterations.to_le_bytes());
+    hasher.update((descriptor.interfaces.len() as u64).to_le_bytes());
+    for interface in &descriptor.interfaces {
+        match interface.law {
+            ResolvedSpinInterfaceLawIR::Transparent => {
+                hasher.update([0]);
+            }
+            ResolvedSpinInterfaceLawIR::MixingConductance {
+                g_up_spm2,
+                g_down_spm2,
+                ..
+            } => {
+                hasher.update([1]);
+                hasher.update((interface.source_id.len() as u64).to_le_bytes());
+                hasher.update(interface.source_id.as_bytes());
+                hasher.update([interface.face.axis]);
+                hasher.update(interface.face.negative_cell.to_le_bytes());
+                hasher.update(interface.face.positive_cell.to_le_bytes());
+                hasher.update(interface.from_cell.to_le_bytes());
+                hasher.update(interface.to_cell.to_le_bytes());
+                hasher.update(normalize_f64_bits(g_up_spm2).to_le_bytes());
+                hasher.update(normalize_f64_bits(g_down_spm2).to_le_bytes());
+            }
+        }
+    }
+    hasher.finalize().into()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FdmSpinTransportWorkflow {
     grid: GridShape,
@@ -256,6 +450,7 @@ pub(crate) struct FdmSpinTransportWorkflow {
     checkpoint_identity: FdmCoupledCheckpointIdentity,
     charge_nonlinear_history: BTreeMap<String, Vec<f64>>,
     telemetry_cursor: u64,
+    static_charge_cache: StaticChargeCache,
     #[cfg(test)]
     coupled_failure_injection: Option<CoupledFailureInjection>,
 }
@@ -1029,6 +1224,24 @@ impl FdmSpinTransportWorkflow {
         } else {
             inert_checkpoint_identity()
         };
+        let mut static_charge_cache = StaticChargeCache::default();
+        for resolved in &plan.spin_transport_plans {
+            if let Some(descriptor) = resolved.fdm_cpu_double.as_ref() {
+                static_charge_cache.descriptor_digest(
+                    &resolved.module_id,
+                    grid,
+                    cell_size,
+                    descriptor,
+                );
+            } else if let Some(transient) = resolved.fdm_cpu_double_transient.as_ref() {
+                static_charge_cache.descriptor_digest(
+                    &resolved.module_id,
+                    grid,
+                    cell_size,
+                    &transient.steady_operator,
+                );
+            }
+        }
         Ok(Some(Self {
             grid,
             cell_size,
@@ -1051,6 +1264,7 @@ impl FdmSpinTransportWorkflow {
             checkpoint_identity,
             charge_nonlinear_history,
             telemetry_cursor: 0,
+            static_charge_cache,
             #[cfg(test)]
             coupled_failure_injection: None,
         }))
@@ -1170,6 +1384,7 @@ impl FdmSpinTransportWorkflow {
                     stage,
                     stage_one_residual.as_deref(),
                     prior_candidate.as_ref(),
+                    &mut self.static_charge_cache,
                     #[cfg(test)]
                     self.coupled_failure_injection,
                     #[cfg(not(test))]
@@ -1190,6 +1405,7 @@ impl FdmSpinTransportWorkflow {
                     descriptor,
                     magnetization,
                     stage_time_s,
+                    &mut self.static_charge_cache,
                 )?
             } else {
                 let descriptor = resolved
@@ -1416,12 +1632,21 @@ impl FdmSpinTransportWorkflow {
         self.transient_attempt_origin = None;
         self.transient_candidates.clear();
         self.transient_stage_one_residuals.clear();
+        self.static_charge_cache.clear_entries();
         Ok(checkpoint)
     }
 
     #[cfg(test)]
     pub(crate) fn inject_coupled_failure(&mut self, failure: CoupledFailureInjection) {
         self.coupled_failure_injection = Some(failure);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn static_charge_cache_stats(&self) -> (u64, u64) {
+        (
+            self.static_charge_cache.charge_solve_count,
+            self.static_charge_cache.charge_cache_hit_count,
+        )
     }
 
     pub(crate) fn normalized_coupled_difference(
@@ -2706,13 +2931,24 @@ fn solve_module(
     descriptor: &ResolvedFdmSpinTransportIR,
     magnetization: &[[f64; 3]],
     stage_time_s: f64,
+    charge_cache: &mut StaticChargeCache,
 ) -> Result<FdmSpinTransportModuleSnapshot, RunError> {
     let evaluated_envelope_multiplier =
         source_envelope_multiplier(descriptor.time_envelope.as_ref(), stage_time_s)?;
+    let descriptor_digest =
+        charge_cache.descriptor_digest(&resolved.module_id, grid, cell_size, descriptor);
+    let cache_key = StaticChargeCacheKey::from_descriptor_digest(
+        descriptor_digest,
+        evaluated_envelope_multiplier,
+    );
     if descriptor.realization == fullmag_ir::FdmCpuTransportRealizationIR::NativeM1V1 {
         #[cfg(feature = "fdm-native-cpu")]
         {
-            return super::native_transport::solve_native_m1_snapshot(
+            let slot = charge_cache
+                .native_entries
+                .entry(resolved.module_id.clone())
+                .or_insert(None);
+            let (snapshot, hit) = super::native_transport::solve_native_m1_snapshot_with_cache(
                 grid,
                 cell_size,
                 resolved,
@@ -2721,7 +2957,17 @@ fn solve_module(
                 evaluated_envelope_multiplier,
                 state_revision(magnetization),
                 stage_time_s,
-            );
+                Some((cache_key, slot)),
+            )?;
+            #[cfg(test)]
+            if hit {
+                charge_cache.charge_cache_hit_count += 1;
+            } else {
+                charge_cache.charge_solve_count += 1;
+            }
+            #[cfg(not(test))]
+            let _ = hit;
+            return Ok(snapshot);
         }
         #[cfg(not(feature = "fdm-native-cpu"))]
         {
@@ -2731,20 +2977,20 @@ fn solve_module(
             )));
         }
     }
-    let (charge_solution, current_density_apm2, spin_problem) = materialize_one_way_problem(
+    let (cached_charge, spin_problem) = materialize_one_way_problem_cached(
         grid,
         cell_size,
+        &resolved.module_id,
         descriptor,
         magnetization,
         evaluated_envelope_multiplier,
+        cache_key,
+        charge_cache,
     )?;
     solve_one_way_snapshot(
-        grid,
-        cell_size,
         resolved,
         descriptor,
-        charge_solution,
-        current_density_apm2,
+        &cached_charge,
         spin_problem,
         evaluated_envelope_multiplier,
         state_revision(magnetization),
@@ -2756,6 +3002,7 @@ struct TransientStageCandidate {
     stage_one_residual: Option<Vec<[f64; 3]>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_transient_module(
     grid: GridShape,
     cell_size: CellSize,
@@ -2768,17 +3015,27 @@ fn solve_transient_module(
     stage: CoupledImexArk2Stage,
     stage_one_residual: Option<&[[f64; 3]]>,
     prior_candidate: Option<&TransientSpinState>,
+    charge_cache: &mut StaticChargeCache,
     failure_injection: Option<CoupledFailureInjection>,
 ) -> Result<(FdmSpinTransportModuleSnapshot, TransientStageCandidate), RunError> {
     let steady = &descriptor.steady_operator;
     let evaluated_envelope_multiplier =
         source_envelope_multiplier(steady.time_envelope.as_ref(), stage_time_s)?;
-    let (charge_solution, current_density_apm2, spin_problem) = materialize_one_way_problem(
+    let descriptor_digest =
+        charge_cache.descriptor_digest(&resolved.module_id, grid, cell_size, steady);
+    let cache_key = StaticChargeCacheKey::from_descriptor_digest(
+        descriptor_digest,
+        evaluated_envelope_multiplier,
+    );
+    let (cached_charge, spin_problem) = materialize_one_way_problem_cached(
         grid,
         cell_size,
+        &resolved.module_id,
         steady,
         magnetization,
         evaluated_envelope_multiplier,
+        cache_key,
+        charge_cache,
     )?;
     if failure_injection == Some(CoupledFailureInjection::ChargeSolve)
         && stage == CoupledImexArk2Stage::ImplicitStageOne
@@ -2844,6 +3101,7 @@ fn solve_transient_module(
     let observation = spin_problem
         .observe_transient_state(&candidate.spin_potential_v)
         .map_err(engine_error("transient accepted-state observation"))?;
+    let charge_solution = &cached_charge.charge_solution;
     let charge_face_current = charge_face_snapshot(&charge_solution.current_density);
     let charge_interface_observations =
         charge_interface_snapshots(&charge_solution.interface_fluxes, &steady.interfaces)?;
@@ -2881,18 +3139,7 @@ fn solve_transient_module(
         .iter()
         .map(|observation| interface_snapshot(observation, &steady.interfaces))
         .collect::<Result<Vec<_>, RunError>>()?;
-    let oersted_field_apm = steady
-        .oersted_source_bound
-        .then(|| {
-            biot_savart_midpoint_field(
-                grid,
-                cell_size,
-                &steady.charge_active_cells,
-                &current_density_apm2,
-            )
-            .map_err(engine_error("transient midpoint Oersted solve"))
-        })
-        .transpose()?;
+    let oersted_field_apm = cached_charge.oersted_field_apm.clone();
     let residual_l2 = observation
         .residual_a_per_m3
         .iter()
@@ -2925,8 +3172,8 @@ fn solve_transient_module(
         runtime_owner: "fdm_cpu_rust_transient_transport_reference_v1".into(),
         transport_realization: "rust_reference_v1".into(),
         fallback_used: false,
-        potential_volts: charge_solution.potential_volts,
-        current_density_apm2,
+        potential_volts: charge_solution.potential_volts.clone(),
+        current_density_apm2: cached_charge.current_density_apm2.clone(),
         charge_face_current: Some(charge_face_current),
         charge_interface_observations,
         spin_potential_volts: candidate.spin_potential_v.clone(),
@@ -2948,7 +3195,7 @@ fn solve_transient_module(
             spin_scaled_residual: residual_l2,
             spin_relative_balance_closure,
             convergence_reason: "transient_ars_stage_accepted".into(),
-            preconditioner: "none".into(),
+            preconditioner: "block_jacobi_3x3_v1".into(),
             nonlinear_iterations: None,
             coupled_linear_iterations: None,
             preconditioner_applications: None,
@@ -2977,69 +3224,113 @@ fn solve_transient_module(
     ))
 }
 
-fn materialize_one_way_problem(
+#[allow(clippy::too_many_arguments)]
+fn materialize_one_way_problem_cached(
     grid: GridShape,
     cell_size: CellSize,
+    module_id: &str,
     descriptor: &ResolvedFdmSpinTransportIR,
     magnetization: &[[f64; 3]],
     envelope_multiplier: f64,
-) -> Result<(ChargeSolution, Vec<[f64; 3]>, SpinDriftDiffusionProblem), RunError> {
-    let charge_boundary =
-        charge_boundary_conditions(&descriptor.charge_boundaries, envelope_multiplier)?;
-    let mut charge_problem = StructuredChargeProblem::new(
-        grid,
-        cell_size,
-        descriptor.charge_conductivity_spm.clone(),
-        Some(descriptor.charge_active_cells.clone()),
-        charge_boundary,
-    )
-    .map_err(engine_error("charge problem materialization"))?;
-    let charge_interfaces = descriptor
-        .interfaces
-        .iter()
-        .filter_map(|interface| match interface.law {
-            ResolvedSpinInterfaceLawIR::Transparent => None,
-            ResolvedSpinInterfaceLawIR::MixingConductance {
-                g_up_spm2,
-                g_down_spm2,
-                ..
-            } => Some(OrientedChargeMixingInterface {
-                face: StructuredChargeFace {
-                    axis: interface.face.axis as usize,
-                    negative_cell: interface.face.negative_cell as usize,
-                    positive_cell: interface.face.positive_cell as usize,
+    cache_key: StaticChargeCacheKey,
+    charge_cache: &mut StaticChargeCache,
+) -> Result<(std::sync::Arc<CachedRustCharge>, SpinDriftDiffusionProblem), RunError> {
+    let cached_charge = if let Some(cached) = charge_cache
+        .rust_entries
+        .get(module_id)
+        .filter(|cached| cached.key == cache_key)
+    {
+        #[cfg(test)]
+        {
+            charge_cache.charge_cache_hit_count += 1;
+        }
+        std::sync::Arc::clone(cached)
+    } else {
+        let charge_boundary =
+            charge_boundary_conditions(&descriptor.charge_boundaries, envelope_multiplier)?;
+        let mut charge_problem = StructuredChargeProblem::new(
+            grid,
+            cell_size,
+            descriptor.charge_conductivity_spm.clone(),
+            Some(descriptor.charge_active_cells.clone()),
+            charge_boundary,
+        )
+        .map_err(engine_error("charge problem materialization"))?;
+        let charge_interfaces = descriptor
+            .interfaces
+            .iter()
+            .filter_map(|interface| match interface.law {
+                ResolvedSpinInterfaceLawIR::Transparent => None,
+                ResolvedSpinInterfaceLawIR::MixingConductance {
+                    g_up_spm2,
+                    g_down_spm2,
+                    ..
+                } => Some(OrientedChargeMixingInterface {
+                    face: StructuredChargeFace {
+                        axis: interface.face.axis as usize,
+                        negative_cell: interface.face.negative_cell as usize,
+                        positive_cell: interface.face.positive_cell as usize,
+                    },
+                    from_cell: interface.from_cell as usize,
+                    to_cell: interface.to_cell as usize,
+                    g_up_s_per_m2: g_up_spm2,
+                    g_down_s_per_m2: g_down_spm2,
+                }),
+            })
+            .collect::<Vec<_>>();
+        if !charge_interfaces.is_empty() {
+            charge_problem = charge_problem
+                .with_interfaces(charge_interfaces)
+                .map_err(engine_error("charge mixing interfaces"))?;
+        }
+        let charge_solution = charge_problem
+            .solve(ChargeSolverConfig {
+                relative_tolerance: descriptor.charge_solver.linear.relative_tolerance,
+                absolute_tolerance: descriptor.charge_solver.linear.absolute_tolerance,
+                max_iterations: descriptor.charge_solver.linear.max_iterations as usize,
+                gauge: match descriptor.charge_gauge {
+                    ChargePotentialGaugeIR::DirichletReference => None,
+                    ChargePotentialGaugeIR::ZeroMean => Some(PotentialGauge::ZeroMean),
+                    ChargePotentialGaugeIR::TerminalReference => {
+                        return Err(RunError {
+                            message: "terminal-reference gauge requires dedicated FEM antenna solve"
+                                .into(),
+                        });
+                    }
                 },
-                from_cell: interface.from_cell as usize,
-                to_cell: interface.to_cell as usize,
-                g_up_s_per_m2: g_up_spm2,
-                g_down_s_per_m2: g_down_spm2,
-            }),
-        })
-        .collect::<Vec<_>>();
-    if !charge_interfaces.is_empty() {
-        charge_problem = charge_problem
-            .with_interfaces(charge_interfaces)
-            .map_err(engine_error("charge mixing interfaces"))?;
-    }
-    let charge_solution = charge_problem
-        .solve(ChargeSolverConfig {
-            relative_tolerance: descriptor.charge_solver.linear.relative_tolerance,
-            absolute_tolerance: descriptor.charge_solver.linear.absolute_tolerance,
-            max_iterations: descriptor.charge_solver.linear.max_iterations as usize,
-            gauge: match descriptor.charge_gauge {
-                ChargePotentialGaugeIR::DirichletReference => None,
-                ChargePotentialGaugeIR::ZeroMean => Some(PotentialGauge::ZeroMean),
-                ChargePotentialGaugeIR::TerminalReference => {
-                    return Err(RunError {
-                        message: "terminal-reference gauge requires dedicated FEM antenna solve".into(),
-                    });
-                }
-            },
-        })
-        .map_err(engine_error("charge solve"))?;
-    let current_density_apm2 = charge_problem
-        .cell_centered_current_density(&charge_solution.current_density)
-        .map_err(engine_error("charge current reconstruction"))?;
+            })
+            .map_err(engine_error("charge solve"))?;
+        let current_density_apm2 = charge_problem
+            .cell_centered_current_density(&charge_solution.current_density)
+            .map_err(engine_error("charge current reconstruction"))?;
+        let oersted_field_apm = descriptor
+            .oersted_source_bound
+            .then(|| {
+                biot_savart_midpoint_field(
+                    grid,
+                    cell_size,
+                    &descriptor.charge_active_cells,
+                    &current_density_apm2,
+                )
+                .map_err(engine_error("direct midpoint Oersted solve"))
+            })
+            .transpose()?;
+        #[cfg(test)]
+        {
+            charge_cache.charge_solve_count += 1;
+        }
+        let entry = std::sync::Arc::new(CachedRustCharge {
+            key: cache_key,
+            charge_problem,
+            charge_solution,
+            current_density_apm2,
+            oersted_field_apm,
+        });
+        charge_cache
+            .rust_entries
+            .insert(module_id.to_string(), std::sync::Arc::clone(&entry));
+        entry
+    };
 
     let materials = SpinMaterialFields {
         spin_conductivity_s_per_m: descriptor.spin_conductivity_spm.clone(),
@@ -3057,8 +3348,8 @@ fn materialize_one_way_problem(
             .collect(),
     };
     let mut spin_problem = SpinDriftDiffusionProblem::new(
-        charge_problem.clone(),
-        charge_solution.potential_volts.clone(),
+        cached_charge.charge_problem.clone(),
+        cached_charge.charge_solution.potential_volts.clone(),
         materials,
         Some(descriptor.spin_active_cells.clone()),
         spin_boundary_conditions(&descriptor.spin_boundaries)?,
@@ -3131,7 +3422,7 @@ fn materialize_one_way_problem(
             .map_err(engine_error("spin interfaces"))?;
     }
     spin_problem = spin_problem
-        .with_accepted_charge_solution(&charge_solution)
+        .with_accepted_charge_solution(&cached_charge.charge_solution)
         .map_err(engine_error("accepted charge interface snapshot"))?;
     if !matches!(descriptor.spin_solver.engine.as_str(), "auto" | "gmres") {
         return Err(run_error(format!(
@@ -3139,7 +3430,7 @@ fn materialize_one_way_problem(
             descriptor.spin_solver.engine
         )));
     }
-    Ok((charge_solution, current_density_apm2, spin_problem))
+    Ok((cached_charge, spin_problem))
 }
 
 fn source_envelope_multiplier(
@@ -3154,16 +3445,14 @@ fn source_envelope_multiplier(
 }
 
 fn solve_one_way_snapshot(
-    grid: GridShape,
-    cell_size: CellSize,
     resolved: &fullmag_ir::ResolvedSpinTransportPlanIR,
     descriptor: &ResolvedFdmSpinTransportIR,
-    charge_solution: ChargeSolution,
-    current_density_apm2: Vec<[f64; 3]>,
+    cached_charge: &CachedRustCharge,
     spin_problem: SpinDriftDiffusionProblem,
     evaluated_envelope_multiplier: f64,
     state_revision_value: u64,
 ) -> Result<FdmSpinTransportModuleSnapshot, RunError> {
+    let charge_solution = &cached_charge.charge_solution;
     let spin_solution = spin_problem
         .solve(SpinSolverConfig {
             relative_tolerance: descriptor.spin_solver.linear.relative_tolerance,
@@ -3201,26 +3490,15 @@ fn solve_one_way_snapshot(
         charge_interface_snapshots(&charge_solution.interface_fluxes, &descriptor.interfaces)?;
     let spin_face_current = spin_face_snapshot(&spin_solution.spin_current_density);
     let spin_reaction_channels = reaction_channels_snapshot(&spin_solution.reaction_channels);
-    let oersted_field_apm = descriptor
-        .oersted_source_bound
-        .then(|| {
-            biot_savart_midpoint_field(
-                grid,
-                cell_size,
-                &descriptor.charge_active_cells,
-                &current_density_apm2,
-            )
-            .map_err(engine_error("direct midpoint Oersted solve"))
-        })
-        .transpose()?;
+    let oersted_field_apm = cached_charge.oersted_field_apm.clone();
     Ok(FdmSpinTransportModuleSnapshot {
         module_id: resolved.module_id.clone(),
         current_source_id: resolved.current_source_id.clone(),
         runtime_owner: "fdm_cpu_rust_transport_reference_v1".into(),
         transport_realization: "rust_reference_v1".into(),
         fallback_used: false,
-        potential_volts: charge_solution.potential_volts,
-        current_density_apm2,
+        potential_volts: charge_solution.potential_volts.clone(),
+        current_density_apm2: cached_charge.current_density_apm2.clone(),
         charge_face_current: Some(charge_face_current),
         charge_interface_observations,
         spin_potential_volts: spin_solution.spin_potential_volts,
@@ -6405,6 +6683,74 @@ mod tests {
                 .expect("lattice flux vector")
                 .len(),
             3
+        );
+    }
+
+    #[test]
+    fn static_charge_cache_reuses_solution_across_rk_stages_and_invalidates_on_envelope_change() {
+        let base_plan = plan();
+        let mut cached_workflow = FdmSpinTransportWorkflow::from_plan(&base_plan)
+            .unwrap()
+            .expect("steady spin workflow");
+        let m0 = vec![[1.0, 0.0, 0.0]; 4];
+        let m1 = vec![[0.6, 0.8, 0.0]; 4];
+        let m2 = vec![[0.0, 0.6, 0.8]; 4];
+
+        let _eval0 = cached_workflow.evaluate_stage(&m0, 0.0).unwrap();
+        let _eval1 = cached_workflow.evaluate_stage(&m1, 0.0).unwrap();
+        let eval2 = cached_workflow.evaluate_stage(&m2, 0.0).unwrap();
+        assert_eq!(
+            cached_workflow.static_charge_cache_stats(),
+            (1, 2),
+            "unchanged static charge drive across RK stages must solve charge once and reuse twice"
+        );
+
+        let mut uncached_workflow = FdmSpinTransportWorkflow::from_plan(&base_plan)
+            .unwrap()
+            .expect("fresh workflow");
+        let fresh = uncached_workflow.evaluate_stage(&m2, 0.0).unwrap();
+        assert_eq!(
+            eval2.modules[0].potential_volts,
+            fresh.modules[0].potential_volts
+        );
+        assert_eq!(
+            eval2.modules[0].current_density_apm2,
+            fresh.modules[0].current_density_apm2
+        );
+        assert_eq!(
+            eval2.modules[0].spin_potential_volts,
+            fresh.modules[0].spin_potential_volts
+        );
+        assert_eq!(
+            eval2.modules[0].transport_torque_per_s,
+            fresh.modules[0].transport_torque_per_s
+        );
+
+        let mut pulsed_plan = plan();
+        pulsed_plan.spin_transport_plans[0]
+            .fdm_cpu_double
+            .as_mut()
+            .unwrap()
+            .time_envelope = Some(fullmag_ir::TimeEnvelopeIR::Pulse {
+            amplitude: 2.0,
+            t_on_s: 0.0,
+            t_off_s: 5.0e-15,
+        });
+        let mut pulsed_workflow = FdmSpinTransportWorkflow::from_plan(&pulsed_plan)
+            .unwrap()
+            .expect("pulsed workflow");
+        let on_a = pulsed_workflow.evaluate_stage(&m0, 1.0e-15).unwrap();
+        let on_b = pulsed_workflow.evaluate_stage(&m1, 2.0e-15).unwrap();
+        let off_a = pulsed_workflow.evaluate_stage(&m1, 1.0e-14).unwrap();
+        let off_b = pulsed_workflow.evaluate_stage(&m2, 2.0e-14).unwrap();
+        assert_eq!(on_a.modules[0].evaluated_envelope_multiplier, 2.0);
+        assert_eq!(on_b.modules[0].evaluated_envelope_multiplier, 2.0);
+        assert_eq!(off_a.modules[0].evaluated_envelope_multiplier, 0.0);
+        assert_eq!(off_b.modules[0].evaluated_envelope_multiplier, 0.0);
+        assert_eq!(
+            pulsed_workflow.static_charge_cache_stats(),
+            (2, 2),
+            "envelope change must invalidate cache while constant stages reuse it"
         );
     }
 }

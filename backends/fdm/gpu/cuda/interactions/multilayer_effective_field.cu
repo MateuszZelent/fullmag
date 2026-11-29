@@ -45,9 +45,9 @@ __global__ void multilayer_effective_field_kernel(
     Scalar *__restrict__ h_eff_z,
     uint64_t n,
     int has_external_field,
-    double h_ext_x,
-    double h_ext_y,
-    double h_ext_z)
+    Scalar h_ext_x,
+    Scalar h_ext_y,
+    Scalar h_ext_z)
 {
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -59,21 +59,21 @@ __global__ void multilayer_effective_field_kernel(
         return;
     }
 
-    double hx = static_cast<double>(h_ex_x[idx]) +
-                static_cast<double>(h_demag_x[idx]) +
-                static_cast<double>(h_dmi_x[idx]) +
-                (h_rotated_dmi_x != nullptr ? static_cast<double>(h_rotated_dmi_x[idx]) : 0.0) +
-                static_cast<double>(h_ani_x[idx]);
-    double hy = static_cast<double>(h_ex_y[idx]) +
-                static_cast<double>(h_demag_y[idx]) +
-                static_cast<double>(h_dmi_y[idx]) +
-                (h_rotated_dmi_y != nullptr ? static_cast<double>(h_rotated_dmi_y[idx]) : 0.0) +
-                static_cast<double>(h_ani_y[idx]);
-    double hz = static_cast<double>(h_ex_z[idx]) +
-                static_cast<double>(h_demag_z[idx]) +
-                static_cast<double>(h_dmi_z[idx]) +
-                (h_rotated_dmi_z != nullptr ? static_cast<double>(h_rotated_dmi_z[idx]) : 0.0) +
-                static_cast<double>(h_ani_z[idx]);
+    Scalar hx = h_ex_x[idx] +
+                h_demag_x[idx] +
+                h_dmi_x[idx] +
+                (h_rotated_dmi_x != nullptr ? h_rotated_dmi_x[idx] : static_cast<Scalar>(0)) +
+                h_ani_x[idx];
+    Scalar hy = h_ex_y[idx] +
+                h_demag_y[idx] +
+                h_dmi_y[idx] +
+                (h_rotated_dmi_y != nullptr ? h_rotated_dmi_y[idx] : static_cast<Scalar>(0)) +
+                h_ani_y[idx];
+    Scalar hz = h_ex_z[idx] +
+                h_demag_z[idx] +
+                h_dmi_z[idx] +
+                (h_rotated_dmi_z != nullptr ? h_rotated_dmi_z[idx] : static_cast<Scalar>(0)) +
+                h_ani_z[idx];
 
     if (has_external_field) {
         hx += h_ext_x;
@@ -81,9 +81,9 @@ __global__ void multilayer_effective_field_kernel(
         hz += h_ext_z;
     }
 
-    h_eff_x[idx] = static_cast<Scalar>(hx);
-    h_eff_y[idx] = static_cast<Scalar>(hy);
-    h_eff_z[idx] = static_cast<Scalar>(hz);
+    h_eff_x[idx] = hx;
+    h_eff_y[idx] = hy;
+    h_eff_z[idx] = hz;
 }
 
 bool layer_launch_grid(Context &ctx, uint64_t n, const char *operation, int &grid)
@@ -138,9 +138,9 @@ bool launch_multilayer_effective_field_impl(Context &ctx, const char *operation)
             static_cast<Scalar *>(layer.tmp.z),
             layer.cell_count,
             ctx.has_external_field ? 1 : 0,
-            ctx.external_field[0],
-            ctx.external_field[1],
-            ctx.external_field[2]);
+            static_cast<Scalar>(ctx.external_field[0]),
+            static_cast<Scalar>(ctx.external_field[1]),
+            static_cast<Scalar>(ctx.external_field[2]));
     }
 
     cudaError_t err = cudaGetLastError();

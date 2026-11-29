@@ -57,40 +57,40 @@ __global__ void push_multilayer_m_identity_fp64_kernel(
     const double * __restrict__ my,
     const double * __restrict__ mz,
     const uint8_t * __restrict__ active_mask,
-    cufftDoubleComplex * __restrict__ fx,
-    cufftDoubleComplex * __restrict__ fy,
-    cufftDoubleComplex * __restrict__ fz,
+    double * __restrict__ fx,
+    double * __restrict__ fy,
+    double * __restrict__ fz,
     uint32_t nx,
     uint32_t ny,
     uint32_t nz,
-    uint32_t px,
+    uint32_t real_pitch_x,
     uint32_t py,
     uint32_t pz,
     int has_active_mask,
     double ms)
 {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    uint64_t total = static_cast<uint64_t>(px) * py * pz;
+    uint64_t total = static_cast<uint64_t>(real_pitch_x) * py * pz;
     if (idx >= total) return;
 
-    uint32_t z = static_cast<uint32_t>(idx / (static_cast<uint64_t>(py) * px));
-    uint64_t rem = idx - static_cast<uint64_t>(z) * py * px;
-    uint32_t y = static_cast<uint32_t>(rem / px);
-    uint32_t x = static_cast<uint32_t>(rem - static_cast<uint64_t>(y) * px);
+    uint32_t z = static_cast<uint32_t>(idx / (static_cast<uint64_t>(py) * real_pitch_x));
+    uint64_t rem = idx - static_cast<uint64_t>(z) * py * real_pitch_x;
+    uint32_t y = static_cast<uint32_t>(rem / real_pitch_x);
+    uint32_t x = static_cast<uint32_t>(rem - static_cast<uint64_t>(y) * real_pitch_x);
 
     if (x < nx && y < ny && z < nz) {
         uint64_t src = (static_cast<uint64_t>(z) * ny + y) * nx + x;
         if (!has_active_mask || active_mask[src] != 0) {
-            fx[idx] = make_cuDoubleComplex(ms * mx[src], 0.0);
-            fy[idx] = make_cuDoubleComplex(ms * my[src], 0.0);
-            fz[idx] = make_cuDoubleComplex(ms * mz[src], 0.0);
+            fx[idx] = ms * mx[src];
+            fy[idx] = ms * my[src];
+            fz[idx] = ms * mz[src];
             return;
         }
     }
 
-    fx[idx] = make_cuDoubleComplex(0.0, 0.0);
-    fy[idx] = make_cuDoubleComplex(0.0, 0.0);
-    fz[idx] = make_cuDoubleComplex(0.0, 0.0);
+    fx[idx] = 0.0;
+    fy[idx] = 0.0;
+    fz[idx] = 0.0;
 }
 
 __global__ void push_multilayer_m_identity_fp32_kernel(
@@ -98,40 +98,40 @@ __global__ void push_multilayer_m_identity_fp32_kernel(
     const float * __restrict__ my,
     const float * __restrict__ mz,
     const uint8_t * __restrict__ active_mask,
-    cufftComplex * __restrict__ fx,
-    cufftComplex * __restrict__ fy,
-    cufftComplex * __restrict__ fz,
+    float * __restrict__ fx,
+    float * __restrict__ fy,
+    float * __restrict__ fz,
     uint32_t nx,
     uint32_t ny,
     uint32_t nz,
-    uint32_t px,
+    uint32_t real_pitch_x,
     uint32_t py,
     uint32_t pz,
     int has_active_mask,
     float ms)
 {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    uint64_t total = static_cast<uint64_t>(px) * py * pz;
+    uint64_t total = static_cast<uint64_t>(real_pitch_x) * py * pz;
     if (idx >= total) return;
 
-    uint32_t z = static_cast<uint32_t>(idx / (static_cast<uint64_t>(py) * px));
-    uint64_t rem = idx - static_cast<uint64_t>(z) * py * px;
-    uint32_t y = static_cast<uint32_t>(rem / px);
-    uint32_t x = static_cast<uint32_t>(rem - static_cast<uint64_t>(y) * px);
+    uint32_t z = static_cast<uint32_t>(idx / (static_cast<uint64_t>(py) * real_pitch_x));
+    uint64_t rem = idx - static_cast<uint64_t>(z) * py * real_pitch_x;
+    uint32_t y = static_cast<uint32_t>(rem / real_pitch_x);
+    uint32_t x = static_cast<uint32_t>(rem - static_cast<uint64_t>(y) * real_pitch_x);
 
     if (x < nx && y < ny && z < nz) {
         uint64_t src = (static_cast<uint64_t>(z) * ny + y) * nx + x;
         if (!has_active_mask || active_mask[src] != 0) {
-            fx[idx] = make_cuFloatComplex(ms * mx[src], 0.0f);
-            fy[idx] = make_cuFloatComplex(ms * my[src], 0.0f);
-            fz[idx] = make_cuFloatComplex(ms * mz[src], 0.0f);
+            fx[idx] = ms * mx[src];
+            fy[idx] = ms * my[src];
+            fz[idx] = ms * mz[src];
             return;
         }
     }
 
-    fx[idx] = make_cuFloatComplex(0.0f, 0.0f);
-    fy[idx] = make_cuFloatComplex(0.0f, 0.0f);
-    fz[idx] = make_cuFloatComplex(0.0f, 0.0f);
+    fx[idx] = 0.0f;
+    fy[idx] = 0.0f;
+    fz[idx] = 0.0f;
 }
 
 __global__ void push_multilayer_m_transfer_fp64_kernel(
@@ -142,13 +142,13 @@ __global__ void push_multilayer_m_transfer_fp64_kernel(
     const uint64_t * __restrict__ push_offsets,
     const uint64_t * __restrict__ push_indices,
     const double * __restrict__ push_weights,
-    cufftDoubleComplex * __restrict__ fx,
-    cufftDoubleComplex * __restrict__ fy,
-    cufftDoubleComplex * __restrict__ fz,
+    double * __restrict__ fx,
+    double * __restrict__ fy,
+    double * __restrict__ fz,
     uint32_t cx,
     uint32_t cy,
     uint32_t cz,
-    uint32_t px,
+    uint32_t real_pitch_x,
     uint32_t py,
     uint32_t pz,
     uint64_t push_cell_count,
@@ -156,26 +156,26 @@ __global__ void push_multilayer_m_transfer_fp64_kernel(
     double ms)
 {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    uint64_t total = static_cast<uint64_t>(px) * py * pz;
+    uint64_t total = static_cast<uint64_t>(real_pitch_x) * py * pz;
     if (idx >= total) return;
 
-    uint32_t z = static_cast<uint32_t>(idx / (static_cast<uint64_t>(py) * px));
-    uint64_t rem = idx - static_cast<uint64_t>(z) * py * px;
-    uint32_t y = static_cast<uint32_t>(rem / px);
-    uint32_t x = static_cast<uint32_t>(rem - static_cast<uint64_t>(y) * px);
+    uint32_t z = static_cast<uint32_t>(idx / (static_cast<uint64_t>(py) * real_pitch_x));
+    uint64_t rem = idx - static_cast<uint64_t>(z) * py * real_pitch_x;
+    uint32_t y = static_cast<uint32_t>(rem / real_pitch_x);
+    uint32_t x = static_cast<uint32_t>(rem - static_cast<uint64_t>(y) * real_pitch_x);
 
     if (x >= cx || y >= cy || z >= cz) {
-        fx[idx] = make_cuDoubleComplex(0.0, 0.0);
-        fy[idx] = make_cuDoubleComplex(0.0, 0.0);
-        fz[idx] = make_cuDoubleComplex(0.0, 0.0);
+        fx[idx] = 0.0;
+        fy[idx] = 0.0;
+        fz[idx] = 0.0;
         return;
     }
 
     uint64_t conv_idx = (static_cast<uint64_t>(z) * cy + y) * cx + x;
     if (conv_idx >= push_cell_count) {
-        fx[idx] = make_cuDoubleComplex(0.0, 0.0);
-        fy[idx] = make_cuDoubleComplex(0.0, 0.0);
-        fz[idx] = make_cuDoubleComplex(0.0, 0.0);
+        fx[idx] = 0.0;
+        fy[idx] = 0.0;
+        fz[idx] = 0.0;
         return;
     }
 
@@ -198,13 +198,14 @@ __global__ void push_multilayer_m_transfer_fp64_kernel(
     }
 
     if (total_weight > 0.0) {
-        fx[idx] = make_cuDoubleComplex(ms * acc_x / total_weight, 0.0);
-        fy[idx] = make_cuDoubleComplex(ms * acc_y / total_weight, 0.0);
-        fz[idx] = make_cuDoubleComplex(ms * acc_z / total_weight, 0.0);
+        const double scale = ms / total_weight;
+        fx[idx] = acc_x * scale;
+        fy[idx] = acc_y * scale;
+        fz[idx] = acc_z * scale;
     } else {
-        fx[idx] = make_cuDoubleComplex(0.0, 0.0);
-        fy[idx] = make_cuDoubleComplex(0.0, 0.0);
-        fz[idx] = make_cuDoubleComplex(0.0, 0.0);
+        fx[idx] = 0.0;
+        fy[idx] = 0.0;
+        fz[idx] = 0.0;
     }
 }
 
@@ -216,13 +217,13 @@ __global__ void push_multilayer_m_transfer_fp32_kernel(
     const uint64_t * __restrict__ push_offsets,
     const uint64_t * __restrict__ push_indices,
     const double * __restrict__ push_weights,
-    cufftComplex * __restrict__ fx,
-    cufftComplex * __restrict__ fy,
-    cufftComplex * __restrict__ fz,
+    float * __restrict__ fx,
+    float * __restrict__ fy,
+    float * __restrict__ fz,
     uint32_t cx,
     uint32_t cy,
     uint32_t cz,
-    uint32_t px,
+    uint32_t real_pitch_x,
     uint32_t py,
     uint32_t pz,
     uint64_t push_cell_count,
@@ -230,55 +231,56 @@ __global__ void push_multilayer_m_transfer_fp32_kernel(
     float ms)
 {
     uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    uint64_t total = static_cast<uint64_t>(px) * py * pz;
+    uint64_t total = static_cast<uint64_t>(real_pitch_x) * py * pz;
     if (idx >= total) return;
 
-    uint32_t z = static_cast<uint32_t>(idx / (static_cast<uint64_t>(py) * px));
-    uint64_t rem = idx - static_cast<uint64_t>(z) * py * px;
-    uint32_t y = static_cast<uint32_t>(rem / px);
-    uint32_t x = static_cast<uint32_t>(rem - static_cast<uint64_t>(y) * px);
+    uint32_t z = static_cast<uint32_t>(idx / (static_cast<uint64_t>(py) * real_pitch_x));
+    uint64_t rem = idx - static_cast<uint64_t>(z) * py * real_pitch_x;
+    uint32_t y = static_cast<uint32_t>(rem / real_pitch_x);
+    uint32_t x = static_cast<uint32_t>(rem - static_cast<uint64_t>(y) * real_pitch_x);
 
     if (x >= cx || y >= cy || z >= cz) {
-        fx[idx] = make_cuFloatComplex(0.0f, 0.0f);
-        fy[idx] = make_cuFloatComplex(0.0f, 0.0f);
-        fz[idx] = make_cuFloatComplex(0.0f, 0.0f);
+        fx[idx] = 0.0f;
+        fy[idx] = 0.0f;
+        fz[idx] = 0.0f;
         return;
     }
 
     uint64_t conv_idx = (static_cast<uint64_t>(z) * cy + y) * cx + x;
     if (conv_idx >= push_cell_count) {
-        fx[idx] = make_cuFloatComplex(0.0f, 0.0f);
-        fy[idx] = make_cuFloatComplex(0.0f, 0.0f);
-        fz[idx] = make_cuFloatComplex(0.0f, 0.0f);
+        fx[idx] = 0.0f;
+        fy[idx] = 0.0f;
+        fz[idx] = 0.0f;
         return;
     }
 
     uint64_t begin = push_offsets[conv_idx];
     uint64_t end = push_offsets[conv_idx + 1];
-    double total_weight = 0.0;
-    double acc_x = 0.0;
-    double acc_y = 0.0;
-    double acc_z = 0.0;
+    float total_weight = 0.0f;
+    float acc_x = 0.0f;
+    float acc_y = 0.0f;
+    float acc_z = 0.0f;
 
     for (uint64_t entry = begin; entry < end; ++entry) {
         uint64_t src = push_indices[entry];
         if (has_active_mask && active_mask[src] == 0) continue;
 
-        double weight = push_weights[entry];
-        acc_x += static_cast<double>(mx[src]) * weight;
-        acc_y += static_cast<double>(my[src]) * weight;
-        acc_z += static_cast<double>(mz[src]) * weight;
+        const float weight = static_cast<float>(push_weights[entry]);
+        acc_x = fmaf(mx[src], weight, acc_x);
+        acc_y = fmaf(my[src], weight, acc_y);
+        acc_z = fmaf(mz[src], weight, acc_z);
         total_weight += weight;
     }
 
-    if (total_weight > 0.0) {
-        fx[idx] = make_cuFloatComplex(ms * static_cast<float>(acc_x / total_weight), 0.0f);
-        fy[idx] = make_cuFloatComplex(ms * static_cast<float>(acc_y / total_weight), 0.0f);
-        fz[idx] = make_cuFloatComplex(ms * static_cast<float>(acc_z / total_weight), 0.0f);
+    if (total_weight > 0.0f) {
+        const float scale = ms / total_weight;
+        fx[idx] = acc_x * scale;
+        fy[idx] = acc_y * scale;
+        fz[idx] = acc_z * scale;
     } else {
-        fx[idx] = make_cuFloatComplex(0.0f, 0.0f);
-        fy[idx] = make_cuFloatComplex(0.0f, 0.0f);
-        fz[idx] = make_cuFloatComplex(0.0f, 0.0f);
+        fx[idx] = 0.0f;
+        fy[idx] = 0.0f;
+        fz[idx] = 0.0f;
     }
 }
 
@@ -411,9 +413,9 @@ __global__ void accumulate_demag_tensor_kernel_fp32(
 }
 
 __global__ void pull_multilayer_h_identity_fp64_kernel(
-    const cufftDoubleComplex * __restrict__ fx,
-    const cufftDoubleComplex * __restrict__ fy,
-    const cufftDoubleComplex * __restrict__ fz,
+    const double * __restrict__ fx,
+    const double * __restrict__ fy,
+    const double * __restrict__ fz,
     const uint8_t * __restrict__ active_mask,
     double * __restrict__ hx,
     double * __restrict__ hy,
@@ -421,7 +423,7 @@ __global__ void pull_multilayer_h_identity_fp64_kernel(
     uint32_t nx,
     uint32_t ny,
     uint32_t nz,
-    uint32_t px,
+    uint32_t real_pitch_x,
     uint32_t py,
     int has_active_mask,
     double normalisation)
@@ -441,17 +443,17 @@ __global__ void pull_multilayer_h_identity_fp64_kernel(
     uint64_t rem = idx - static_cast<uint64_t>(z) * ny * nx;
     uint32_t y = static_cast<uint32_t>(rem / nx);
     uint32_t x = static_cast<uint32_t>(rem - static_cast<uint64_t>(y) * nx);
-    uint64_t src = (static_cast<uint64_t>(z) * py + y) * px + x;
+    uint64_t src = (static_cast<uint64_t>(z) * py + y) * real_pitch_x + x;
 
-    hx[idx] += fx[src].x * normalisation;
-    hy[idx] += fy[src].x * normalisation;
-    hz[idx] += fz[src].x * normalisation;
+    hx[idx] += fx[src] * normalisation;
+    hy[idx] += fy[src] * normalisation;
+    hz[idx] += fz[src] * normalisation;
 }
 
 __global__ void pull_multilayer_h_identity_fp32_kernel(
-    const cufftComplex * __restrict__ fx,
-    const cufftComplex * __restrict__ fy,
-    const cufftComplex * __restrict__ fz,
+    const float * __restrict__ fx,
+    const float * __restrict__ fy,
+    const float * __restrict__ fz,
     const uint8_t * __restrict__ active_mask,
     float * __restrict__ hx,
     float * __restrict__ hy,
@@ -459,7 +461,7 @@ __global__ void pull_multilayer_h_identity_fp32_kernel(
     uint32_t nx,
     uint32_t ny,
     uint32_t nz,
-    uint32_t px,
+    uint32_t real_pitch_x,
     uint32_t py,
     int has_active_mask,
     float normalisation)
@@ -479,17 +481,17 @@ __global__ void pull_multilayer_h_identity_fp32_kernel(
     uint64_t rem = idx - static_cast<uint64_t>(z) * ny * nx;
     uint32_t y = static_cast<uint32_t>(rem / nx);
     uint32_t x = static_cast<uint32_t>(rem - static_cast<uint64_t>(y) * nx);
-    uint64_t src = (static_cast<uint64_t>(z) * py + y) * px + x;
+    uint64_t src = (static_cast<uint64_t>(z) * py + y) * real_pitch_x + x;
 
-    hx[idx] += fx[src].x * normalisation;
-    hy[idx] += fy[src].x * normalisation;
-    hz[idx] += fz[src].x * normalisation;
+    hx[idx] = fmaf(fx[src], normalisation, hx[idx]);
+    hy[idx] = fmaf(fy[src], normalisation, hy[idx]);
+    hz[idx] = fmaf(fz[src], normalisation, hz[idx]);
 }
 
 __global__ void pull_multilayer_h_transfer_fp64_kernel(
-    const cufftDoubleComplex * __restrict__ fx,
-    const cufftDoubleComplex * __restrict__ fy,
-    const cufftDoubleComplex * __restrict__ fz,
+    const double * __restrict__ fx,
+    const double * __restrict__ fy,
+    const double * __restrict__ fz,
     const uint64_t * __restrict__ pull_indices,
     const double * __restrict__ pull_weights,
     const uint8_t * __restrict__ active_mask,
@@ -522,9 +524,9 @@ __global__ void pull_multilayer_h_transfer_fp64_kernel(
     for (uint32_t corner = 0; corner < 8; ++corner) {
         uint64_t src = pull_indices[map_base + corner];
         double weight = pull_weights[map_base + corner];
-        acc_x += fx[src].x * weight;
-        acc_y += fy[src].x * weight;
-        acc_z += fz[src].x * weight;
+        acc_x += fx[src] * weight;
+        acc_y += fy[src] * weight;
+        acc_z += fz[src] * weight;
     }
 
     hx[idx] += acc_x * normalisation;
@@ -533,9 +535,9 @@ __global__ void pull_multilayer_h_transfer_fp64_kernel(
 }
 
 __global__ void pull_multilayer_h_transfer_fp32_kernel(
-    const cufftComplex * __restrict__ fx,
-    const cufftComplex * __restrict__ fy,
-    const cufftComplex * __restrict__ fz,
+    const float * __restrict__ fx,
+    const float * __restrict__ fy,
+    const float * __restrict__ fz,
     const uint64_t * __restrict__ pull_indices,
     const double * __restrict__ pull_weights,
     const uint8_t * __restrict__ active_mask,
@@ -561,21 +563,21 @@ __global__ void pull_multilayer_h_transfer_fp32_kernel(
         return;
     }
 
-    double acc_x = 0.0;
-    double acc_y = 0.0;
-    double acc_z = 0.0;
+    float acc_x = 0.0f;
+    float acc_y = 0.0f;
+    float acc_z = 0.0f;
     uint64_t map_base = idx * 8;
     for (uint32_t corner = 0; corner < 8; ++corner) {
         uint64_t src = pull_indices[map_base + corner];
-        double weight = pull_weights[map_base + corner];
-        acc_x += static_cast<double>(fx[src].x) * weight;
-        acc_y += static_cast<double>(fy[src].x) * weight;
-        acc_z += static_cast<double>(fz[src].x) * weight;
+        const float weight = static_cast<float>(pull_weights[map_base + corner]);
+        acc_x = fmaf(fx[src], weight, acc_x);
+        acc_y = fmaf(fy[src], weight, acc_y);
+        acc_z = fmaf(fz[src], weight, acc_z);
     }
 
-    hx[idx] += static_cast<float>(acc_x) * normalisation;
-    hy[idx] += static_cast<float>(acc_y) * normalisation;
-    hz[idx] += static_cast<float>(acc_z) * normalisation;
+    hx[idx] = fmaf(acc_x, normalisation, hx[idx]);
+    hy[idx] = fmaf(acc_y, normalisation, hy[idx]);
+    hz[idx] = fmaf(acc_z, normalisation, hz[idx]);
 }
 
 bool ensure_launch_size(Context &ctx, uint64_t total, const char *operation) {
@@ -701,6 +703,17 @@ const DeviceMultilayerTensorKernel *find_multilayer_tensor_kernel(
     return nullptr;
 }
 
+bool source_push_map_supported(
+    Context &ctx,
+    const DeviceMultilayerLayer &src,
+    const char *operation);
+
+bool destination_pull_map_supported(
+    Context &ctx,
+    const DeviceMultilayerLayer &dst,
+    const DeviceMultilayerTensorKernel &kernel,
+    const char *operation);
+
 bool classify_multilayer_batch_plan(
     Context &ctx,
     const char *operation,
@@ -711,27 +724,23 @@ bool classify_multilayer_batch_plan(
         return true;
     }
 
-    bool has_push_pull = false;
+    bool has_generic_push_pull = false;
+    bool all_identity = true;
     for (const DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
-        if (uses_multilayer_transfer_map(layer.transfer_kind)) {
-            has_push_pull = true;
+        if (layer.transfer_kind == FULLMAG_FDM_TRANSFER_PUSH_PULL) {
+            has_generic_push_pull = true;
+            all_identity = false;
+        } else if (layer.transfer_kind == FULLMAG_FDM_TRANSFER_CENTERED_ALIGNED) {
+            all_identity = false;
         } else if (layer.transfer_kind != FULLMAG_FDM_TRANSFER_IDENTITY) {
             ctx.last_error = std::string(operation) +
                 ": unsupported multilayer transfer kind; refusing native refresh";
             return false;
         }
     }
-    if (has_push_pull) {
-        // Map-based transfers use the pair-wise CUDA path, not the D-07
-        // batched identity-only workspace. The runner separately qualifies
-        // centered-aligned descriptors before selecting its resident lane.
+    if (has_generic_push_pull) {
+        // Generic heterogeneous push_pull transfer maps use the pairwise CUDA path.
         return true;
-    }
-
-    if (ctx.periodic_x || ctx.periodic_y || ctx.periodic_z) {
-        ctx.last_error = std::string(operation) +
-            ": periodic multilayer demag is not supported by the D-07 native lane";
-        return false;
     }
 
     const uint64_t layer_count = ctx.multilayer_layers.size();
@@ -757,45 +766,64 @@ bool classify_multilayer_batch_plan(
         ctx.multilayer_batch_destination_fft_x == nullptr ||
         ctx.multilayer_batch_destination_fft_y == nullptr ||
         ctx.multilayer_batch_destination_fft_z == nullptr ||
-        !ctx.fft_plan_valid)
+        !ctx.fft_plan_valid ||
+        !ctx.fft_plan_inv_valid)
     {
+        if (!all_identity) {
+            return true;
+        }
         ctx.last_error = std::string(operation) +
             ": D-07 device-resident spectra were not prepared before refresh";
         return false;
     }
 
     const DeviceMultilayerLayer &first_layer = ctx.multilayer_layers.front();
-    if (!same_grid_dimensions(first_layer.native_grid, first_layer.convolution_grid) ||
-        !same_grid_cell_size(first_layer.native_grid, first_layer.convolution_grid))
-    {
-        ctx.last_error = std::string(operation) +
-            ": D-07 native refresh requires identity native/convolution grids";
-        return false;
-    }
     for (const DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
-        if (!same_grid_dimensions(layer.native_grid, first_layer.native_grid) ||
-            !same_grid_cell_size(layer.native_grid, first_layer.native_grid) ||
-            !same_grid_dimensions(layer.convolution_grid, first_layer.convolution_grid) ||
+        if (layer.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY &&
+            (!same_grid_dimensions(layer.native_grid, layer.convolution_grid) ||
+             !same_grid_cell_size(layer.native_grid, layer.convolution_grid)))
+        {
+            if (all_identity) {
+                ctx.last_error = std::string(operation) +
+                    ": D-07 native refresh requires identity native/convolution grids";
+                return false;
+            }
+            return true;
+        }
+        if (!same_grid_dimensions(layer.convolution_grid, first_layer.convolution_grid) ||
             !same_grid_cell_size(layer.convolution_grid, first_layer.convolution_grid))
         {
-            ctx.last_error = std::string(operation) +
-                ": D-07 native refresh requires one common identity layer grid";
+            if (all_identity) {
+                ctx.last_error = std::string(operation) +
+                    ": D-07 native refresh requires one common identity layer grid";
+                return false;
+            }
+            return true;
+        }
+        if (uses_multilayer_transfer_map(layer.transfer_kind) &&
+            !source_push_map_supported(ctx, layer, operation))
+        {
+            return false;
+        }
+        if (!ensure_launch_size(ctx, layer.cell_count, operation)) {
             return false;
         }
     }
 
     const DeviceMultilayerTensorKernel &first_kernel = ctx.multilayer_kernels.front();
-    if (!ensure_launch_size(
-            ctx, ctx.multilayer_batch_component_stride, operation) ||
-        !ensure_launch_size(ctx, first_layer.cell_count, operation))
+    const uint64_t real_stride = uint64_t{2} * ctx.multilayer_batch_component_stride;
+    if (!ensure_launch_size(ctx, real_stride, operation) ||
+        !ensure_launch_size(ctx, ctx.multilayer_batch_component_stride, operation))
     {
         return false;
     }
-    if (first_kernel.kernel_len != ctx.multilayer_batch_component_stride ||
-        first_layer.native_grid.nx > first_kernel.fft_grid.nx ||
-        first_layer.native_grid.ny > first_kernel.fft_grid.ny ||
-        first_layer.native_grid.nz > first_kernel.fft_grid.nz ||
-        !same_grid_cell_size(first_layer.native_grid, first_kernel.fft_grid))
+    if (first_kernel.half_kernel_len != ctx.multilayer_batch_component_stride ||
+        ctx.fft_half_cell_count != ctx.multilayer_batch_component_stride ||
+        ctx.fft_half_nx != first_kernel.fft_half_nx ||
+        first_layer.convolution_grid.nx > first_kernel.fft_grid.nx ||
+        first_layer.convolution_grid.ny > first_kernel.fft_grid.ny ||
+        first_layer.convolution_grid.nz > first_kernel.fft_grid.nz ||
+        !same_grid_cell_size(first_layer.convolution_grid, first_kernel.fft_grid))
     {
         ctx.last_error = std::string(operation) +
             ": D-07 native refresh requires one common padded FFT grid";
@@ -806,7 +834,8 @@ bool classify_multilayer_batch_plan(
     for (size_t index = 0; index < ctx.multilayer_kernels.size(); ++index) {
         const DeviceMultilayerTensorKernel &kernel = ctx.multilayer_kernels[index];
         if (kernel.src_layer >= layer_count || kernel.dst_layer >= layer_count ||
-            kernel.kernel_len != ctx.multilayer_batch_component_stride ||
+            kernel.kernel_len != first_kernel.kernel_len ||
+            kernel.half_kernel_len != ctx.multilayer_batch_component_stride ||
             !same_grid_dimensions(kernel.fft_grid, first_kernel.fft_grid) ||
             !same_grid_cell_size(kernel.fft_grid, first_kernel.fft_grid) ||
             kernel.tensor.xx == nullptr || kernel.tensor.yy == nullptr ||
@@ -815,6 +844,12 @@ bool classify_multilayer_batch_plan(
         {
             ctx.last_error = std::string(operation) +
                 ": D-07 native refresh rejected an invalid tensor descriptor";
+            return false;
+        }
+        const DeviceMultilayerLayer &dst = ctx.multilayer_layers[kernel.dst_layer];
+        if (uses_multilayer_transfer_map(dst.transfer_kind) &&
+            !destination_pull_map_supported(ctx, dst, kernel, operation))
+        {
             return false;
         }
         const uint64_t pair = static_cast<uint64_t>(kernel.dst_layer) * layer_count +
@@ -980,8 +1015,13 @@ void launch_multilayer_demag_field_fp64_batched(Context &ctx) {
     const uint64_t layer_count = ctx.multilayer_layers.size();
     const uint64_t component_stride = ctx.multilayer_batch_component_stride;
     const uint64_t layer_stride = ctx.multilayer_batch_layer_stride;
-    const fullmag_fdm_grid_desc &fft_grid = ctx.multilayer_kernels.front().fft_grid;
-    const int grid_padded = static_cast<int>((component_stride + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    const DeviceMultilayerTensorKernel &first_kernel = ctx.multilayer_kernels.front();
+    const fullmag_fdm_grid_desc &fft_grid = first_kernel.fft_grid;
+    const uint64_t logical_fft_cells = first_kernel.kernel_len;
+    const uint32_t real_pitch_x = ctx.fft_half_nx * 2u;
+    const uint64_t real_stride = ctx.fft_real_stride;
+    const int grid_real = static_cast<int>((real_stride + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    const int grid_half = static_cast<int>((component_stride + BLOCK_SIZE - 1) / BLOCK_SIZE);
     ctx.multilayer_demag_stage_counters.begin_refresh(layer_count);
     if (!zero_layer_h_demag_fp64(ctx, stream)) {
         context_end_compute_stream_work(ctx, "launch_multilayer_demag_field_fp64_batched");
@@ -997,30 +1037,53 @@ void launch_multilayer_demag_field_fp64_batched(Context &ctx) {
         auto *source_z = static_cast<cufftDoubleComplex *>(ctx.multilayer_batch_source_fft_z) +
             static_cast<uint64_t>(src_index) * layer_stride;
 
-        push_multilayer_m_identity_fp64_kernel<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
-            static_cast<const double *>(src.m.x),
-            static_cast<const double *>(src.m.y),
-            static_cast<const double *>(src.m.z),
-            src.active_mask,
-            source_x,
-            source_y,
-            source_z,
-            src.native_grid.nx,
-            src.native_grid.ny,
-            src.native_grid.nz,
-            fft_grid.nx,
-            fft_grid.ny,
-            fft_grid.nz,
-            src.has_active_mask ? 1 : 0,
-            src.material.saturation_magnetisation);
+        if (uses_multilayer_transfer_map(src.transfer_kind)) {
+            push_multilayer_m_transfer_fp64_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
+                static_cast<const double *>(src.m.x),
+                static_cast<const double *>(src.m.y),
+                static_cast<const double *>(src.m.z),
+                src.active_mask,
+                src.push_map.offsets,
+                src.push_map.indices,
+                src.push_map.weights,
+                reinterpret_cast<double *>(source_x),
+                reinterpret_cast<double *>(source_y),
+                reinterpret_cast<double *>(source_z),
+                src.convolution_grid.nx,
+                src.convolution_grid.ny,
+                src.convolution_grid.nz,
+                real_pitch_x,
+                fft_grid.ny,
+                fft_grid.nz,
+                src.push_map.cell_count,
+                src.has_active_mask ? 1 : 0,
+                src.material.saturation_magnetisation);
+        } else {
+            push_multilayer_m_identity_fp64_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
+                static_cast<const double *>(src.m.x),
+                static_cast<const double *>(src.m.y),
+                static_cast<const double *>(src.m.z),
+                src.active_mask,
+                reinterpret_cast<double *>(source_x),
+                reinterpret_cast<double *>(source_y),
+                reinterpret_cast<double *>(source_z),
+                src.native_grid.nx,
+                src.native_grid.ny,
+                src.native_grid.nz,
+                real_pitch_x,
+                fft_grid.ny,
+                fft_grid.nz,
+                src.has_active_mask ? 1 : 0,
+                src.material.saturation_magnetisation);
+        }
         if (!check_kernel_launch(ctx, "launch_multilayer_demag_field_fp64_batched(push)")) {
             break;
         }
 
-        cufftResult fft_err = cufftExecZ2Z(
-            ctx.fft_plan, source_x, source_x, CUFFT_FORWARD);
+        cufftResult fft_err = cufftExecD2Z(
+            ctx.fft_plan, reinterpret_cast<cufftDoubleReal *>(source_x), source_x);
         if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftExecZ2Z(multilayer batched forward)", fft_err);
+            set_cufft_error(ctx, "cufftExecD2Z(multilayer batched forward)", fft_err);
             break;
         }
         ctx.multilayer_demag_stage_counters.note_forward_fft();
@@ -1035,23 +1098,14 @@ void launch_multilayer_demag_field_fp64_batched(Context &ctx) {
                 static_cast<uint64_t>(dst_index) * layer_stride;
             auto *destination_z = static_cast<cufftDoubleComplex *>(ctx.multilayer_batch_destination_fft_z) +
                 static_cast<uint64_t>(dst_index) * layer_stride;
-            const size_t bytes = static_cast<size_t>(component_stride) * sizeof(cufftDoubleComplex);
-            cudaError_t err = cudaMemsetAsync(destination_x, 0, bytes, stream);
+            const size_t component_bytes = static_cast<size_t>(component_stride) * sizeof(cufftDoubleComplex);
+            cudaError_t err = cudaMemsetAsync(destination_x, 0, component_bytes * 3, stream);
             if (err != cudaSuccess) {
-                set_cuda_error(ctx, "cudaMemsetAsync(multilayer_batch_destination.x)", err);
-                break;
-            }
-            err = cudaMemsetAsync(destination_y, 0, bytes, stream);
-            if (err != cudaSuccess) {
-                set_cuda_error(ctx, "cudaMemsetAsync(multilayer_batch_destination.y)", err);
-                break;
-            }
-            err = cudaMemsetAsync(destination_z, 0, bytes, stream);
-            if (err != cudaSuccess) {
-                set_cuda_error(ctx, "cudaMemsetAsync(multilayer_batch_destination.z)", err);
+                set_cuda_error(ctx, "cudaMemsetAsync(multilayer_batch_destination.xyz)", err);
                 break;
             }
 
+            const DeviceMultilayerTensorKernel *dst_pull_kernel = nullptr;
             for (uint32_t src_index = 0; src_index < layer_count; ++src_index) {
                 const DeviceMultilayerTensorKernel *kernel =
                     find_multilayer_tensor_kernel(ctx, dst_index, src_index);
@@ -1059,6 +1113,9 @@ void launch_multilayer_demag_field_fp64_batched(Context &ctx) {
                     ctx.last_error =
                         "launch_multilayer_demag_field_fp64_batched: tensor pair is missing";
                     break;
+                }
+                if (dst_pull_kernel == nullptr) {
+                    dst_pull_kernel = kernel;
                 }
                 const auto *source_x = static_cast<const cufftDoubleComplex *>(
                     ctx.multilayer_batch_source_fft_x) +
@@ -1070,7 +1127,7 @@ void launch_multilayer_demag_field_fp64_batched(Context &ctx) {
                     ctx.multilayer_batch_source_fft_z) +
                     static_cast<uint64_t>(src_index) * layer_stride;
 
-                accumulate_demag_tensor_kernel_fp64<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
+                accumulate_demag_tensor_kernel_fp64<<<grid_half, BLOCK_SIZE, 0, stream>>>(
                     source_x,
                     source_y,
                     source_z,
@@ -1094,31 +1151,51 @@ void launch_multilayer_demag_field_fp64_batched(Context &ctx) {
                 break;
             }
 
-            cufftResult fft_err = cufftExecZ2Z(
-                ctx.fft_plan, destination_x, destination_x, CUFFT_INVERSE);
+            cufftResult fft_err = cufftExecZ2D(
+                ctx.fft_plan_inv, destination_x, reinterpret_cast<cufftDoubleReal *>(destination_x));
             if (fft_err != CUFFT_SUCCESS) {
-                set_cufft_error(ctx, "cufftExecZ2Z(multilayer batched inverse)", fft_err);
+                set_cufft_error(ctx, "cufftExecZ2D(multilayer batched inverse)", fft_err);
                 break;
             }
             ctx.multilayer_demag_stage_counters.note_inverse_fft();
 
             const int grid_destination = static_cast<int>(
                 (dst.cell_count + BLOCK_SIZE - 1) / BLOCK_SIZE);
-            pull_multilayer_h_identity_fp64_kernel<<<grid_destination, BLOCK_SIZE, 0, stream>>>(
-                destination_x,
-                destination_y,
-                destination_z,
-                dst.active_mask,
-                static_cast<double *>(dst.h_demag.x),
-                static_cast<double *>(dst.h_demag.y),
-                static_cast<double *>(dst.h_demag.z),
-                dst.native_grid.nx,
-                dst.native_grid.ny,
-                dst.native_grid.nz,
-                fft_grid.nx,
-                fft_grid.ny,
-                dst.has_active_mask ? 1 : 0,
-                1.0 / static_cast<double>(component_stride));
+            const double normalisation = 1.0 / static_cast<double>(logical_fft_cells);
+            if (uses_multilayer_transfer_map(dst.transfer_kind)) {
+                pull_multilayer_h_transfer_fp64_kernel<<<grid_destination, BLOCK_SIZE, 0, stream>>>(
+                    reinterpret_cast<const double *>(destination_x),
+                    reinterpret_cast<const double *>(destination_y),
+                    reinterpret_cast<const double *>(destination_z),
+                    dst_pull_kernel->dst_pull_map.indices,
+                    dst_pull_kernel->dst_pull_map.weights,
+                    dst.active_mask,
+                    static_cast<double *>(dst.h_demag.x),
+                    static_cast<double *>(dst.h_demag.y),
+                    static_cast<double *>(dst.h_demag.z),
+                    dst.native_grid.nx,
+                    dst.native_grid.ny,
+                    dst.native_grid.nz,
+                    dst_pull_kernel->dst_pull_map.cell_count,
+                    dst.has_active_mask ? 1 : 0,
+                    normalisation);
+            } else {
+                pull_multilayer_h_identity_fp64_kernel<<<grid_destination, BLOCK_SIZE, 0, stream>>>(
+                    reinterpret_cast<const double *>(destination_x),
+                    reinterpret_cast<const double *>(destination_y),
+                    reinterpret_cast<const double *>(destination_z),
+                    dst.active_mask,
+                    static_cast<double *>(dst.h_demag.x),
+                    static_cast<double *>(dst.h_demag.y),
+                    static_cast<double *>(dst.h_demag.z),
+                    dst.native_grid.nx,
+                    dst.native_grid.ny,
+                    dst.native_grid.nz,
+                    real_pitch_x,
+                    fft_grid.ny,
+                    dst.has_active_mask ? 1 : 0,
+                    normalisation);
+            }
             if (!check_kernel_launch(ctx, "launch_multilayer_demag_field_fp64_batched(pull)")) {
                 break;
             }
@@ -1132,6 +1209,12 @@ void launch_multilayer_demag_field_fp64_batched(Context &ctx) {
         ctx.last_error =
             "launch_multilayer_demag_field_fp64_batched: D-07 stage counter mismatch";
     }
+    if (ctx.last_error.empty()) {
+        ctx.endpoint_field_cache.demag_forward_fft_count +=
+            ctx.multilayer_demag_stage_counters.forward_fft_count;
+        ctx.endpoint_field_cache.demag_inverse_fft_count +=
+            ctx.multilayer_demag_stage_counters.inverse_fft_count;
+    }
     context_end_compute_stream_work(ctx, "launch_multilayer_demag_field_fp64_batched");
 }
 
@@ -1143,8 +1226,13 @@ void launch_multilayer_demag_field_fp32_batched(Context &ctx) {
     const uint64_t layer_count = ctx.multilayer_layers.size();
     const uint64_t component_stride = ctx.multilayer_batch_component_stride;
     const uint64_t layer_stride = ctx.multilayer_batch_layer_stride;
-    const fullmag_fdm_grid_desc &fft_grid = ctx.multilayer_kernels.front().fft_grid;
-    const int grid_padded = static_cast<int>((component_stride + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    const DeviceMultilayerTensorKernel &first_kernel = ctx.multilayer_kernels.front();
+    const fullmag_fdm_grid_desc &fft_grid = first_kernel.fft_grid;
+    const uint64_t logical_fft_cells = first_kernel.kernel_len;
+    const uint32_t real_pitch_x = ctx.fft_half_nx * 2u;
+    const uint64_t real_stride = ctx.fft_real_stride;
+    const int grid_real = static_cast<int>((real_stride + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    const int grid_half = static_cast<int>((component_stride + BLOCK_SIZE - 1) / BLOCK_SIZE);
     ctx.multilayer_demag_stage_counters.begin_refresh(layer_count);
     if (!zero_layer_h_demag_fp32(ctx, stream)) {
         context_end_compute_stream_work(ctx, "launch_multilayer_demag_field_fp32_batched");
@@ -1160,30 +1248,53 @@ void launch_multilayer_demag_field_fp32_batched(Context &ctx) {
         auto *source_z = static_cast<cufftComplex *>(ctx.multilayer_batch_source_fft_z) +
             static_cast<uint64_t>(src_index) * layer_stride;
 
-        push_multilayer_m_identity_fp32_kernel<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
-            static_cast<const float *>(src.m.x),
-            static_cast<const float *>(src.m.y),
-            static_cast<const float *>(src.m.z),
-            src.active_mask,
-            source_x,
-            source_y,
-            source_z,
-            src.native_grid.nx,
-            src.native_grid.ny,
-            src.native_grid.nz,
-            fft_grid.nx,
-            fft_grid.ny,
-            fft_grid.nz,
-            src.has_active_mask ? 1 : 0,
-            static_cast<float>(src.material.saturation_magnetisation));
+        if (uses_multilayer_transfer_map(src.transfer_kind)) {
+            push_multilayer_m_transfer_fp32_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
+                static_cast<const float *>(src.m.x),
+                static_cast<const float *>(src.m.y),
+                static_cast<const float *>(src.m.z),
+                src.active_mask,
+                src.push_map.offsets,
+                src.push_map.indices,
+                src.push_map.weights,
+                reinterpret_cast<float *>(source_x),
+                reinterpret_cast<float *>(source_y),
+                reinterpret_cast<float *>(source_z),
+                src.convolution_grid.nx,
+                src.convolution_grid.ny,
+                src.convolution_grid.nz,
+                real_pitch_x,
+                fft_grid.ny,
+                fft_grid.nz,
+                src.push_map.cell_count,
+                src.has_active_mask ? 1 : 0,
+                static_cast<float>(src.material.saturation_magnetisation));
+        } else {
+            push_multilayer_m_identity_fp32_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
+                static_cast<const float *>(src.m.x),
+                static_cast<const float *>(src.m.y),
+                static_cast<const float *>(src.m.z),
+                src.active_mask,
+                reinterpret_cast<float *>(source_x),
+                reinterpret_cast<float *>(source_y),
+                reinterpret_cast<float *>(source_z),
+                src.native_grid.nx,
+                src.native_grid.ny,
+                src.native_grid.nz,
+                real_pitch_x,
+                fft_grid.ny,
+                fft_grid.nz,
+                src.has_active_mask ? 1 : 0,
+                static_cast<float>(src.material.saturation_magnetisation));
+        }
         if (!check_kernel_launch(ctx, "launch_multilayer_demag_field_fp32_batched(push)")) {
             break;
         }
 
-        cufftResult fft_err = cufftExecC2C(
-            ctx.fft_plan, source_x, source_x, CUFFT_FORWARD);
+        cufftResult fft_err = cufftExecR2C(
+            ctx.fft_plan, reinterpret_cast<cufftReal *>(source_x), source_x);
         if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftExecC2C(multilayer batched forward)", fft_err);
+            set_cufft_error(ctx, "cufftExecR2C(multilayer batched forward)", fft_err);
             break;
         }
         ctx.multilayer_demag_stage_counters.note_forward_fft();
@@ -1198,23 +1309,14 @@ void launch_multilayer_demag_field_fp32_batched(Context &ctx) {
                 static_cast<uint64_t>(dst_index) * layer_stride;
             auto *destination_z = static_cast<cufftComplex *>(ctx.multilayer_batch_destination_fft_z) +
                 static_cast<uint64_t>(dst_index) * layer_stride;
-            const size_t bytes = static_cast<size_t>(component_stride) * sizeof(cufftComplex);
-            cudaError_t err = cudaMemsetAsync(destination_x, 0, bytes, stream);
+            const size_t component_bytes = static_cast<size_t>(component_stride) * sizeof(cufftComplex);
+            cudaError_t err = cudaMemsetAsync(destination_x, 0, component_bytes * 3, stream);
             if (err != cudaSuccess) {
-                set_cuda_error(ctx, "cudaMemsetAsync(multilayer_batch_destination.x)", err);
-                break;
-            }
-            err = cudaMemsetAsync(destination_y, 0, bytes, stream);
-            if (err != cudaSuccess) {
-                set_cuda_error(ctx, "cudaMemsetAsync(multilayer_batch_destination.y)", err);
-                break;
-            }
-            err = cudaMemsetAsync(destination_z, 0, bytes, stream);
-            if (err != cudaSuccess) {
-                set_cuda_error(ctx, "cudaMemsetAsync(multilayer_batch_destination.z)", err);
+                set_cuda_error(ctx, "cudaMemsetAsync(multilayer_batch_destination.xyz)", err);
                 break;
             }
 
+            const DeviceMultilayerTensorKernel *dst_pull_kernel = nullptr;
             for (uint32_t src_index = 0; src_index < layer_count; ++src_index) {
                 const DeviceMultilayerTensorKernel *kernel =
                     find_multilayer_tensor_kernel(ctx, dst_index, src_index);
@@ -1222,6 +1324,9 @@ void launch_multilayer_demag_field_fp32_batched(Context &ctx) {
                     ctx.last_error =
                         "launch_multilayer_demag_field_fp32_batched: tensor pair is missing";
                     break;
+                }
+                if (dst_pull_kernel == nullptr) {
+                    dst_pull_kernel = kernel;
                 }
                 const auto *source_x = static_cast<const cufftComplex *>(
                     ctx.multilayer_batch_source_fft_x) +
@@ -1233,7 +1338,7 @@ void launch_multilayer_demag_field_fp32_batched(Context &ctx) {
                     ctx.multilayer_batch_source_fft_z) +
                     static_cast<uint64_t>(src_index) * layer_stride;
 
-                accumulate_demag_tensor_kernel_fp32<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
+                accumulate_demag_tensor_kernel_fp32<<<grid_half, BLOCK_SIZE, 0, stream>>>(
                     source_x,
                     source_y,
                     source_z,
@@ -1257,31 +1362,51 @@ void launch_multilayer_demag_field_fp32_batched(Context &ctx) {
                 break;
             }
 
-            cufftResult fft_err = cufftExecC2C(
-                ctx.fft_plan, destination_x, destination_x, CUFFT_INVERSE);
+            cufftResult fft_err = cufftExecC2R(
+                ctx.fft_plan_inv, destination_x, reinterpret_cast<cufftReal *>(destination_x));
             if (fft_err != CUFFT_SUCCESS) {
-                set_cufft_error(ctx, "cufftExecC2C(multilayer batched inverse)", fft_err);
+                set_cufft_error(ctx, "cufftExecC2R(multilayer batched inverse)", fft_err);
                 break;
             }
             ctx.multilayer_demag_stage_counters.note_inverse_fft();
 
             const int grid_destination = static_cast<int>(
                 (dst.cell_count + BLOCK_SIZE - 1) / BLOCK_SIZE);
-            pull_multilayer_h_identity_fp32_kernel<<<grid_destination, BLOCK_SIZE, 0, stream>>>(
-                destination_x,
-                destination_y,
-                destination_z,
-                dst.active_mask,
-                static_cast<float *>(dst.h_demag.x),
-                static_cast<float *>(dst.h_demag.y),
-                static_cast<float *>(dst.h_demag.z),
-                dst.native_grid.nx,
-                dst.native_grid.ny,
-                dst.native_grid.nz,
-                fft_grid.nx,
-                fft_grid.ny,
-                dst.has_active_mask ? 1 : 0,
-                1.0f / static_cast<float>(component_stride));
+            const float normalisation = 1.0f / static_cast<float>(logical_fft_cells);
+            if (uses_multilayer_transfer_map(dst.transfer_kind)) {
+                pull_multilayer_h_transfer_fp32_kernel<<<grid_destination, BLOCK_SIZE, 0, stream>>>(
+                    reinterpret_cast<const float *>(destination_x),
+                    reinterpret_cast<const float *>(destination_y),
+                    reinterpret_cast<const float *>(destination_z),
+                    dst_pull_kernel->dst_pull_map.indices,
+                    dst_pull_kernel->dst_pull_map.weights,
+                    dst.active_mask,
+                    static_cast<float *>(dst.h_demag.x),
+                    static_cast<float *>(dst.h_demag.y),
+                    static_cast<float *>(dst.h_demag.z),
+                    dst.native_grid.nx,
+                    dst.native_grid.ny,
+                    dst.native_grid.nz,
+                    dst_pull_kernel->dst_pull_map.cell_count,
+                    dst.has_active_mask ? 1 : 0,
+                    normalisation);
+            } else {
+                pull_multilayer_h_identity_fp32_kernel<<<grid_destination, BLOCK_SIZE, 0, stream>>>(
+                    reinterpret_cast<const float *>(destination_x),
+                    reinterpret_cast<const float *>(destination_y),
+                    reinterpret_cast<const float *>(destination_z),
+                    dst.active_mask,
+                    static_cast<float *>(dst.h_demag.x),
+                    static_cast<float *>(dst.h_demag.y),
+                    static_cast<float *>(dst.h_demag.z),
+                    dst.native_grid.nx,
+                    dst.native_grid.ny,
+                    dst.native_grid.nz,
+                    real_pitch_x,
+                    fft_grid.ny,
+                    dst.has_active_mask ? 1 : 0,
+                    normalisation);
+            }
             if (!check_kernel_launch(ctx, "launch_multilayer_demag_field_fp32_batched(pull)")) {
                 break;
             }
@@ -1294,6 +1419,12 @@ void launch_multilayer_demag_field_fp32_batched(Context &ctx) {
     {
         ctx.last_error =
             "launch_multilayer_demag_field_fp32_batched: D-07 stage counter mismatch";
+    }
+    if (ctx.last_error.empty()) {
+        ctx.endpoint_field_cache.demag_forward_fft_count +=
+            ctx.multilayer_demag_stage_counters.forward_fft_count;
+        ctx.endpoint_field_cache.demag_inverse_fft_count +=
+            ctx.multilayer_demag_stage_counters.inverse_fft_count;
     }
     context_end_compute_stream_work(ctx, "launch_multilayer_demag_field_fp32_batched");
 }
@@ -1329,6 +1460,8 @@ static void launch_multilayer_demag_field_fp64_assisted(Context &ctx) {
         return;
     }
 
+    uint64_t forward_ffts = 0;
+    uint64_t inverse_ffts = 0;
     for (const DeviceMultilayerTensorKernel &kernel : ctx.multilayer_kernels) {
         if (kernel.src_layer >= ctx.multilayer_layers.size() ||
             kernel.dst_layer >= ctx.multilayer_layers.size())
@@ -1342,20 +1475,25 @@ static void launch_multilayer_demag_field_fp64_assisted(Context &ctx) {
 
         const DeviceMultilayerLayer &src = ctx.multilayer_layers[kernel.src_layer];
         DeviceMultilayerLayer &dst = ctx.multilayer_layers[kernel.dst_layer];
+        const uint32_t real_pitch_x = kernel.fft_half_nx * 2u;
+        const uint64_t real_stride = uint64_t{2} * kernel.half_kernel_len;
         if (!transfer_supported(ctx, src, dst, kernel, "launch_multilayer_demag_field_fp64") ||
-            !ensure_launch_size(ctx, kernel.kernel_len, "launch_multilayer_demag_field_fp64") ||
+            !ensure_launch_size(ctx, real_stride, "launch_multilayer_demag_field_fp64") ||
+            !ensure_launch_size(ctx, kernel.half_kernel_len, "launch_multilayer_demag_field_fp64") ||
             !ensure_launch_size(ctx, dst.cell_count, "launch_multilayer_demag_field_fp64"))
         {
             break;
         }
 
-        const int grid_padded =
-            static_cast<int>((kernel.kernel_len + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        const int grid_real =
+            static_cast<int>((real_stride + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        const int grid_half =
+            static_cast<int>((kernel.half_kernel_len + BLOCK_SIZE - 1) / BLOCK_SIZE);
         const int grid_dst =
             static_cast<int>((dst.cell_count + BLOCK_SIZE - 1) / BLOCK_SIZE);
 
         if (uses_multilayer_transfer_map(src.transfer_kind)) {
-            push_multilayer_m_transfer_fp64_kernel<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
+            push_multilayer_m_transfer_fp64_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
                 static_cast<const double*>(src.m.x),
                 static_cast<const double*>(src.m.y),
                 static_cast<const double*>(src.m.z),
@@ -1363,13 +1501,13 @@ static void launch_multilayer_demag_field_fp64_assisted(Context &ctx) {
                 src.push_map.offsets,
                 src.push_map.indices,
                 src.push_map.weights,
-                static_cast<cufftDoubleComplex*>(ctx.fft_x),
-                static_cast<cufftDoubleComplex*>(ctx.fft_y),
-                static_cast<cufftDoubleComplex*>(ctx.fft_z),
+                static_cast<double*>(ctx.fft_x),
+                static_cast<double*>(ctx.fft_y),
+                static_cast<double*>(ctx.fft_z),
                 src.convolution_grid.nx,
                 src.convolution_grid.ny,
                 src.convolution_grid.nz,
-                kernel.fft_grid.nx,
+                real_pitch_x,
                 kernel.fft_grid.ny,
                 kernel.fft_grid.nz,
                 src.push_map.cell_count,
@@ -1380,18 +1518,18 @@ static void launch_multilayer_demag_field_fp64_assisted(Context &ctx) {
                 break;
             }
         } else {
-            push_multilayer_m_identity_fp64_kernel<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
+            push_multilayer_m_identity_fp64_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
                 static_cast<const double*>(src.m.x),
                 static_cast<const double*>(src.m.y),
                 static_cast<const double*>(src.m.z),
                 src.active_mask,
-                static_cast<cufftDoubleComplex*>(ctx.fft_x),
-                static_cast<cufftDoubleComplex*>(ctx.fft_y),
-                static_cast<cufftDoubleComplex*>(ctx.fft_z),
+                static_cast<double*>(ctx.fft_x),
+                static_cast<double*>(ctx.fft_y),
+                static_cast<double*>(ctx.fft_z),
                 src.native_grid.nx,
                 src.native_grid.ny,
                 src.native_grid.nz,
-                kernel.fft_grid.nx,
+                real_pitch_x,
                 kernel.fft_grid.ny,
                 kernel.fft_grid.nz,
                 src.has_active_mask ? 1 : 0,
@@ -1403,20 +1541,20 @@ static void launch_multilayer_demag_field_fp64_assisted(Context &ctx) {
         }
         if (!ctx.last_error.empty()) break;
 
-        cufftResult fft_err = cufftExecZ2Z(
+        cufftResult fft_err = cufftExecD2Z(
             ctx.fft_plan,
-            static_cast<cufftDoubleComplex*>(ctx.fft_x),
-            static_cast<cufftDoubleComplex*>(ctx.fft_x),
-            CUFFT_FORWARD);
+            static_cast<cufftDoubleReal*>(ctx.fft_x),
+            static_cast<cufftDoubleComplex*>(ctx.fft_x));
         if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftExecZ2Z(multilayer batch forward)", fft_err);
+            set_cufft_error(ctx, "cufftExecD2Z(multilayer batch forward)", fft_err);
             break;
         }
+        ++forward_ffts;
         if (track_centered_pairwise_counts) {
             ctx.multilayer_demag_stage_counters.note_forward_fft();
         }
 
-        multiply_demag_tensor_kernel_fp64<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
+        multiply_demag_tensor_kernel_fp64<<<grid_half, BLOCK_SIZE, 0, stream>>>(
             static_cast<cufftDoubleComplex*>(ctx.fft_x),
             static_cast<cufftDoubleComplex*>(ctx.fft_y),
             static_cast<cufftDoubleComplex*>(ctx.fft_z),
@@ -1426,7 +1564,7 @@ static void launch_multilayer_demag_field_fp64_assisted(Context &ctx) {
             static_cast<const cufftDoubleComplex*>(kernel.tensor.xy),
             static_cast<const cufftDoubleComplex*>(kernel.tensor.xz),
             static_cast<const cufftDoubleComplex*>(kernel.tensor.yz),
-            kernel.kernel_len);
+            kernel.half_kernel_len);
         if (!check_kernel_launch(
                 ctx, "launch_multilayer_demag_field_fp64(tensor multiply)")) {
             break;
@@ -1435,24 +1573,24 @@ static void launch_multilayer_demag_field_fp64_assisted(Context &ctx) {
             ctx.multilayer_demag_stage_counters.note_pair_accumulation();
         }
 
-        fft_err = cufftExecZ2Z(
-            ctx.fft_plan,
+        fft_err = cufftExecZ2D(
+            ctx.fft_plan_inv,
             static_cast<cufftDoubleComplex*>(ctx.fft_x),
-            static_cast<cufftDoubleComplex*>(ctx.fft_x),
-            CUFFT_INVERSE);
+            static_cast<cufftDoubleReal*>(ctx.fft_x));
         if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftExecZ2Z(multilayer batch inverse)", fft_err);
+            set_cufft_error(ctx, "cufftExecZ2D(multilayer batch inverse)", fft_err);
             break;
         }
+        ++inverse_ffts;
         if (track_centered_pairwise_counts) {
             ctx.multilayer_demag_stage_counters.note_inverse_fft();
         }
 
         if (uses_multilayer_transfer_map(dst.transfer_kind)) {
             pull_multilayer_h_transfer_fp64_kernel<<<grid_dst, BLOCK_SIZE, 0, stream>>>(
-                static_cast<const cufftDoubleComplex*>(ctx.fft_x),
-                static_cast<const cufftDoubleComplex*>(ctx.fft_y),
-                static_cast<const cufftDoubleComplex*>(ctx.fft_z),
+                static_cast<const double*>(ctx.fft_x),
+                static_cast<const double*>(ctx.fft_y),
+                static_cast<const double*>(ctx.fft_z),
                 kernel.dst_pull_map.indices,
                 kernel.dst_pull_map.weights,
                 dst.active_mask,
@@ -1471,9 +1609,9 @@ static void launch_multilayer_demag_field_fp64_assisted(Context &ctx) {
             }
         } else {
             pull_multilayer_h_identity_fp64_kernel<<<grid_dst, BLOCK_SIZE, 0, stream>>>(
-                static_cast<const cufftDoubleComplex*>(ctx.fft_x),
-                static_cast<const cufftDoubleComplex*>(ctx.fft_y),
-                static_cast<const cufftDoubleComplex*>(ctx.fft_z),
+                static_cast<const double*>(ctx.fft_x),
+                static_cast<const double*>(ctx.fft_y),
+                static_cast<const double*>(ctx.fft_z),
                 dst.active_mask,
                 static_cast<double*>(dst.h_demag.x),
                 static_cast<double*>(dst.h_demag.y),
@@ -1481,7 +1619,7 @@ static void launch_multilayer_demag_field_fp64_assisted(Context &ctx) {
                 dst.native_grid.nx,
                 dst.native_grid.ny,
                 dst.native_grid.nz,
-                kernel.fft_grid.nx,
+                real_pitch_x,
                 kernel.fft_grid.ny,
                 dst.has_active_mask ? 1 : 0,
                 1.0 / static_cast<double>(kernel.kernel_len));
@@ -1500,6 +1638,10 @@ static void launch_multilayer_demag_field_fp64_assisted(Context &ctx) {
             ctx.last_error =
                 "launch_multilayer_demag_field_fp64: centered pairwise stage counter mismatch";
         }
+    }
+    if (ctx.last_error.empty()) {
+        ctx.endpoint_field_cache.demag_forward_fft_count += forward_ffts;
+        ctx.endpoint_field_cache.demag_inverse_fft_count += inverse_ffts;
     }
 
     cudaError_t err = cudaGetLastError();
@@ -1527,6 +1669,8 @@ static void launch_multilayer_demag_field_fp32_assisted(Context &ctx) {
         return;
     }
 
+    uint64_t forward_ffts = 0;
+    uint64_t inverse_ffts = 0;
     for (const DeviceMultilayerTensorKernel &kernel : ctx.multilayer_kernels) {
         if (kernel.src_layer >= ctx.multilayer_layers.size() ||
             kernel.dst_layer >= ctx.multilayer_layers.size())
@@ -1540,20 +1684,25 @@ static void launch_multilayer_demag_field_fp32_assisted(Context &ctx) {
 
         const DeviceMultilayerLayer &src = ctx.multilayer_layers[kernel.src_layer];
         DeviceMultilayerLayer &dst = ctx.multilayer_layers[kernel.dst_layer];
+        const uint32_t real_pitch_x = kernel.fft_half_nx * 2u;
+        const uint64_t real_stride = uint64_t{2} * kernel.half_kernel_len;
         if (!transfer_supported(ctx, src, dst, kernel, "launch_multilayer_demag_field_fp32") ||
-            !ensure_launch_size(ctx, kernel.kernel_len, "launch_multilayer_demag_field_fp32") ||
+            !ensure_launch_size(ctx, real_stride, "launch_multilayer_demag_field_fp32") ||
+            !ensure_launch_size(ctx, kernel.half_kernel_len, "launch_multilayer_demag_field_fp32") ||
             !ensure_launch_size(ctx, dst.cell_count, "launch_multilayer_demag_field_fp32"))
         {
             break;
         }
 
-        const int grid_padded =
-            static_cast<int>((kernel.kernel_len + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        const int grid_real =
+            static_cast<int>((real_stride + BLOCK_SIZE - 1) / BLOCK_SIZE);
+        const int grid_half =
+            static_cast<int>((kernel.half_kernel_len + BLOCK_SIZE - 1) / BLOCK_SIZE);
         const int grid_dst =
             static_cast<int>((dst.cell_count + BLOCK_SIZE - 1) / BLOCK_SIZE);
 
         if (uses_multilayer_transfer_map(src.transfer_kind)) {
-            push_multilayer_m_transfer_fp32_kernel<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
+            push_multilayer_m_transfer_fp32_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
                 static_cast<const float*>(src.m.x),
                 static_cast<const float*>(src.m.y),
                 static_cast<const float*>(src.m.z),
@@ -1561,48 +1710,48 @@ static void launch_multilayer_demag_field_fp32_assisted(Context &ctx) {
                 src.push_map.offsets,
                 src.push_map.indices,
                 src.push_map.weights,
-                static_cast<cufftComplex*>(ctx.fft_x),
-                static_cast<cufftComplex*>(ctx.fft_y),
-                static_cast<cufftComplex*>(ctx.fft_z),
+                static_cast<float*>(ctx.fft_x),
+                static_cast<float*>(ctx.fft_y),
+                static_cast<float*>(ctx.fft_z),
                 src.convolution_grid.nx,
                 src.convolution_grid.ny,
                 src.convolution_grid.nz,
-                kernel.fft_grid.nx,
+                real_pitch_x,
                 kernel.fft_grid.ny,
                 kernel.fft_grid.nz,
                 src.push_map.cell_count,
                 src.has_active_mask ? 1 : 0,
                 static_cast<float>(src.material.saturation_magnetisation));
         } else {
-            push_multilayer_m_identity_fp32_kernel<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
+            push_multilayer_m_identity_fp32_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
                 static_cast<const float*>(src.m.x),
                 static_cast<const float*>(src.m.y),
                 static_cast<const float*>(src.m.z),
                 src.active_mask,
-                static_cast<cufftComplex*>(ctx.fft_x),
-                static_cast<cufftComplex*>(ctx.fft_y),
-                static_cast<cufftComplex*>(ctx.fft_z),
+                static_cast<float*>(ctx.fft_x),
+                static_cast<float*>(ctx.fft_y),
+                static_cast<float*>(ctx.fft_z),
                 src.native_grid.nx,
                 src.native_grid.ny,
                 src.native_grid.nz,
-                kernel.fft_grid.nx,
+                real_pitch_x,
                 kernel.fft_grid.ny,
                 kernel.fft_grid.nz,
                 src.has_active_mask ? 1 : 0,
                 static_cast<float>(src.material.saturation_magnetisation));
         }
 
-        cufftResult fft_err = cufftExecC2C(
+        cufftResult fft_err = cufftExecR2C(
             ctx.fft_plan,
-            static_cast<cufftComplex*>(ctx.fft_x),
-            static_cast<cufftComplex*>(ctx.fft_x),
-            CUFFT_FORWARD);
+            static_cast<cufftReal*>(ctx.fft_x),
+            static_cast<cufftComplex*>(ctx.fft_x));
         if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftExecC2C(multilayer batch forward)", fft_err);
+            set_cufft_error(ctx, "cufftExecR2C(multilayer batch forward)", fft_err);
             break;
         }
+        ++forward_ffts;
 
-        multiply_demag_tensor_kernel_fp32<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
+        multiply_demag_tensor_kernel_fp32<<<grid_half, BLOCK_SIZE, 0, stream>>>(
             static_cast<cufftComplex*>(ctx.fft_x),
             static_cast<cufftComplex*>(ctx.fft_y),
             static_cast<cufftComplex*>(ctx.fft_z),
@@ -1612,23 +1761,23 @@ static void launch_multilayer_demag_field_fp32_assisted(Context &ctx) {
             static_cast<const cufftComplex*>(kernel.tensor.xy),
             static_cast<const cufftComplex*>(kernel.tensor.xz),
             static_cast<const cufftComplex*>(kernel.tensor.yz),
-            kernel.kernel_len);
+            kernel.half_kernel_len);
 
-        fft_err = cufftExecC2C(
-            ctx.fft_plan,
+        fft_err = cufftExecC2R(
+            ctx.fft_plan_inv,
             static_cast<cufftComplex*>(ctx.fft_x),
-            static_cast<cufftComplex*>(ctx.fft_x),
-            CUFFT_INVERSE);
+            static_cast<cufftReal*>(ctx.fft_x));
         if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftExecC2C(multilayer batch inverse)", fft_err);
+            set_cufft_error(ctx, "cufftExecC2R(multilayer batch inverse)", fft_err);
             break;
         }
+        ++inverse_ffts;
 
         if (uses_multilayer_transfer_map(dst.transfer_kind)) {
             pull_multilayer_h_transfer_fp32_kernel<<<grid_dst, BLOCK_SIZE, 0, stream>>>(
-                static_cast<const cufftComplex*>(ctx.fft_x),
-                static_cast<const cufftComplex*>(ctx.fft_y),
-                static_cast<const cufftComplex*>(ctx.fft_z),
+                static_cast<const float*>(ctx.fft_x),
+                static_cast<const float*>(ctx.fft_y),
+                static_cast<const float*>(ctx.fft_z),
                 kernel.dst_pull_map.indices,
                 kernel.dst_pull_map.weights,
                 dst.active_mask,
@@ -1643,9 +1792,9 @@ static void launch_multilayer_demag_field_fp32_assisted(Context &ctx) {
                 1.0f / static_cast<float>(kernel.kernel_len));
         } else {
             pull_multilayer_h_identity_fp32_kernel<<<grid_dst, BLOCK_SIZE, 0, stream>>>(
-                static_cast<const cufftComplex*>(ctx.fft_x),
-                static_cast<const cufftComplex*>(ctx.fft_y),
-                static_cast<const cufftComplex*>(ctx.fft_z),
+                static_cast<const float*>(ctx.fft_x),
+                static_cast<const float*>(ctx.fft_y),
+                static_cast<const float*>(ctx.fft_z),
                 dst.active_mask,
                 static_cast<float*>(dst.h_demag.x),
                 static_cast<float*>(dst.h_demag.y),
@@ -1653,11 +1802,16 @@ static void launch_multilayer_demag_field_fp32_assisted(Context &ctx) {
                 dst.native_grid.nx,
                 dst.native_grid.ny,
                 dst.native_grid.nz,
-                kernel.fft_grid.nx,
+                real_pitch_x,
                 kernel.fft_grid.ny,
                 dst.has_active_mask ? 1 : 0,
                 1.0f / static_cast<float>(kernel.kernel_len));
         }
+    }
+
+    if (ctx.last_error.empty()) {
+        ctx.endpoint_field_cache.demag_forward_fft_count += forward_ffts;
+        ctx.endpoint_field_cache.demag_inverse_fft_count += inverse_ffts;
     }
 
     cudaError_t err = cudaGetLastError();
@@ -1691,6 +1845,7 @@ void launch_multilayer_demag_field_fp64(Context &ctx) {
         return;
     }
     if (ctx.last_error.empty()) {
+        ++ctx.endpoint_field_cache.demag_evaluation_count;
         fullmag_fdm_note_operator_device_execution(
             ctx, FULLMAG_FDM_OPERATOR_DEMAG);
         fullmag_fdm_note_operator_device_execution(
@@ -1724,6 +1879,7 @@ void launch_multilayer_demag_field_fp32(Context &ctx) {
         return;
     }
     if (ctx.last_error.empty()) {
+        ++ctx.endpoint_field_cache.demag_evaluation_count;
         fullmag_fdm_note_operator_device_execution(
             ctx, FULLMAG_FDM_OPERATOR_DEMAG);
         fullmag_fdm_note_operator_device_execution(
