@@ -112,17 +112,18 @@ Vector3 cell_integrated_kernel_m(const Grid &grid,
         return {0.0, 0.0, 0.0};
     }
 
-    double global_sign = 1.0;
-    for (std::ptrdiff_t coordinate : displacement_cells) {
-        if (coordinate < 0) {
-            global_sign = -1.0;
-            for (std::ptrdiff_t &entry : displacement_cells) {
-                entry = -entry;
-            }
-            break;
-        }
-        if (coordinate > 0) {
-            break;
+    // Exploit full octant symmetry of the cell-integrated Biot-Savart kernel:
+    // K_i(dx, dy, dz) is odd in d_i and even in the two transverse components,
+    // so K_i(dx, dy, dz) = sign(d_i) * K_i(|dx|, |dy|, |dz|).  Canonicalizing
+    // all three coordinates to the non-negative octant also eliminates
+    // subtractive cancellation in log(y + r) / log(z + r) for negative coords.
+    std::array<double, 3> component_sign{1.0, 1.0, 1.0};
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        if (displacement_cells[axis] < 0) {
+            component_sign[axis] = -1.0;
+            displacement_cells[axis] = -displacement_cells[axis];
+        } else if (displacement_cells[axis] == 0) {
+            component_sign[axis] = 0.0;
         }
     }
     Vector3 value = evaluate_canonical(grid, displacement_cells);
@@ -130,7 +131,7 @@ Vector3 cell_integrated_kernel_m(const Grid &grid,
         if (displacement_cells[component] == 0) {
             value[component] = 0.0;
         } else {
-            value[component] *= global_sign;
+            value[component] *= component_sign[component];
         }
     }
     return value;

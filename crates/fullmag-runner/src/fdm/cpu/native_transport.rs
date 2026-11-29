@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::mem::{size_of, zeroed};
@@ -1054,6 +1055,109 @@ struct NativeOersted {
     provenance: FdmOerstedClosureProvenanceSnapshot,
 }
 
+struct OerstedStaticCache {
+    grid_dims: [usize; 3],
+    metric_bits: [u64; 6],
+    conductor_mask: Vec<u8>,
+    target_mask: Vec<u8>,
+    geometry_digest: String,
+    conductor_mask_digest: String,
+    target_mask_digest: String,
+    labels: Vec<u64>,
+    component_count: usize,
+    component_ids: Vec<u64>,
+}
+
+struct OerstedBaseFieldCache {
+    closure_id: String,
+    base_current_x: Vec<f64>,
+    base_current_y: Vec<f64>,
+    base_current_z: Vec<f64>,
+    pivot_axis: u8,
+    pivot_index: usize,
+    pivot_value: f64,
+    driven_components: Vec<bool>,
+    base_max_abs_divergence: f64,
+    base_divergence_scale: f64,
+    base_max_abs_current: f64,
+    base_field_apm: Vec<[f64; 3]>,
+}
+
+struct OerstedRuntimeCache {
+    static_entry: OerstedStaticCache,
+    base_field: Option<OerstedBaseFieldCache>,
+}
+
+thread_local! {
+    static OERSTED_RUNTIME_CACHE: RefCell<Option<OerstedRuntimeCache>> = const { RefCell::new(None) };
+}
+
+fn detect_oersted_current_scale(
+    base: &OerstedBaseFieldCache,
+    charge: &NativeCharge,
+) -> Option<f64> {
+    if charge.current_x.len() != base.base_current_x.len()
+        || charge.current_y.len() != base.base_current_y.len()
+        || charge.current_z.len() != base.base_current_z.len()
+        || base.pivot_value == 0.0
+    {
+        return None;
+    }
+    let pivot_sample = match base.pivot_axis {
+        0 => *charge.current_x.get(base.pivot_index)?,
+        1 => *charge.current_y.get(base.pivot_index)?,
+        2 => *charge.current_z.get(base.pivot_index)?,
+        _ => return None,
+    };
+    if !pivot_sample.is_finite() {
+        return None;
+    }
+    let scale = pivot_sample / base.pivot_value;
+    if !scale.is_finite() || scale == 0.0 {
+        return None;
+    }
+    let rel_tol = 16.0 * f64::EPSILON;
+    for (actual_slice, ref_slice) in [
+        (charge.current_x.as_slice(), base.base_current_x.as_slice()),
+        (charge.current_y.as_slice(), base.base_current_y.as_slice()),
+        (charge.current_z.as_slice(), base.base_current_z.as_slice()),
+    ] {
+        for (&actual, &reference) in actual_slice.iter().zip(ref_slice.iter()) {
+            if !actual.is_finite() {
+                return None;
+            }
+            if reference == 0.0 {
+                if actual != 0.0 {
+                    return None;
+                }
+            } else {
+                let expected = scale * reference;
+                if (actual - expected).abs() > rel_tol * actual.abs().max(expected.abs()) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(scale)
+}
+
+fn find_face_current_pivot(charge: &NativeCharge) -> Option<(u8, usize, f64)> {
+    let mut best: Option<(u8, usize, f64, f64)> = None;
+    for (axis, slice) in [
+        (0_u8, charge.current_x.as_slice()),
+        (1_u8, charge.current_y.as_slice()),
+        (2_u8, charge.current_z.as_slice()),
+    ] {
+        for (idx, &val) in slice.iter().enumerate() {
+            let abs_val = val.abs();
+            if abs_val > 0.0 && best.map_or(true, |(_, _, _, best_abs)| abs_val > best_abs) {
+                best = Some((axis, idx, val, abs_val));
+            }
+        }
+    }
+    best.map(|(axis, idx, val, _)| (axis, idx, val))
+}
+
 fn append_runtime_source_cut(bytes: &mut CanonicalBytes, source_cut: &RuntimeSourceCut) {
     bytes.text(&source_cut.stable_id);
     bytes.u64(source_cut.component_label);
@@ -1142,118 +1246,299 @@ fn solve_public_oersted(
             "native Oersted source evaluation time or multiplier is non-finite",
         ));
     }
-    let conductor_mask = descriptor
-        .charge_active_cells
-        .iter()
-        .map(|active| u8::from(*active))
-        .collect::<Vec<_>>();
-    let target_mask = descriptor
-        .saturation_magnetization_apm
-        .iter()
-        .map(|value| u8::from(*value > 0.0))
-        .collect::<Vec<_>>();
-    let (labels, component_count) = component_labels(grid, &conductor_mask)?;
-    let mut component_ids = Vec::with_capacity(component_count);
-    for label in &labels {
-        if *label != INACTIVE_COMPONENT_LABEL && !component_ids.contains(label) {
-            component_ids.push(*label);
+    let grid_dims = [grid.nx, grid.ny, grid.nz];
+    let metric_bits = [
+        cell_size.dx.to_bits(),
+        cell_size.dy.to_bits(),
+        cell_size.dz.to_bits(),
+        closure.origin_m[0].to_bits(),
+        closure.origin_m[1].to_bits(),
+        closure.origin_m[2].to_bits(),
+    ];
+
+    // Reuse cached 3-D BFS component labels and static SHA-256 digests when
+    // grid geometry, conductor_mask, and target_mask are unchanged.  When the
+    // face current is also an exact uniform scalar multiple s * J_0 of the
+    // previously certified solve, scale H_0 directly in O(N) while still
+    // validating closure gates and emitting exact canonical SHA-256 digests —
+    // avoiding duplicate Rust/C++ BFS, full-grid scans, SHA-256, and FFTs.
+    let (
+        conductor_mask,
+        target_mask,
+        geometry_digest,
+        conductor_mask_digest,
+        target_mask_digest,
+        labels,
+        component_count,
+        component_ids,
+        scaled_fast_path,
+    ) = OERSTED_RUNTIME_CACHE.with(|cell| -> Result<_, RunError> {
+        let mut slot = cell.borrow_mut();
+        let static_matches = slot.as_ref().is_some_and(|cached| {
+            let st = &cached.static_entry;
+            st.grid_dims == grid_dims
+                && st.metric_bits == metric_bits
+                && st.conductor_mask.len() == descriptor.charge_active_cells.len()
+                && st
+                    .conductor_mask
+                    .iter()
+                    .zip(&descriptor.charge_active_cells)
+                    .all(|(&b, &active)| b == u8::from(active))
+                && st.target_mask.len() == descriptor.saturation_magnetization_apm.len()
+                && st
+                    .target_mask
+                    .iter()
+                    .zip(&descriptor.saturation_magnetization_apm)
+                    .all(|(&b, &ms)| b == u8::from(ms > 0.0))
+        });
+
+        if !static_matches {
+            let conductor_mask = descriptor
+                .charge_active_cells
+                .iter()
+                .map(|active| u8::from(*active))
+                .collect::<Vec<_>>();
+            let target_mask = descriptor
+                .saturation_magnetization_apm
+                .iter()
+                .map(|value| u8::from(*value > 0.0))
+                .collect::<Vec<_>>();
+            let (labels, component_count) = component_labels(grid, &conductor_mask)?;
+            let mut component_ids = Vec::with_capacity(component_count);
+            for label in &labels {
+                if *label != INACTIVE_COMPONENT_LABEL && !component_ids.contains(label) {
+                    component_ids.push(*label);
+                }
+            }
+            let mut geometry_bytes = CanonicalBytes::default();
+            geometry_bytes.text("fdm_oersted_union_grid_geometry.v1");
+            geometry_bytes.u64(grid.nx as u64);
+            geometry_bytes.u64(grid.ny as u64);
+            geometry_bytes.u64(grid.nz as u64);
+            geometry_bytes.f64(cell_size.dx);
+            geometry_bytes.f64(cell_size.dy);
+            geometry_bytes.f64(cell_size.dz);
+            for coordinate in closure.origin_m {
+                geometry_bytes.f64(coordinate);
+            }
+            for _ in 0..3 {
+                geometry_bytes.u64(u64::from(ffi::FULLMAG_FDM_CPU_OERSTED_BOUNDARY_OPEN));
+            }
+            let geometry_digest = canonical_digest(geometry_bytes);
+            let mask_digest = |mask: &[u8]| {
+                let mut bytes = CanonicalBytes::default();
+                bytes.text("fdm_oersted_boolean_mask.v1");
+                bytes.bytes(mask);
+                canonical_digest(bytes)
+            };
+            let conductor_mask_digest = mask_digest(&conductor_mask);
+            let target_mask_digest = mask_digest(&target_mask);
+            *slot = Some(OerstedRuntimeCache {
+                static_entry: OerstedStaticCache {
+                    grid_dims,
+                    metric_bits,
+                    conductor_mask,
+                    target_mask,
+                    geometry_digest,
+                    conductor_mask_digest,
+                    target_mask_digest,
+                    labels,
+                    component_count,
+                    component_ids,
+                },
+                base_field: None,
+            });
         }
-    }
-    let mut driven_components = vec![false; component_count];
+
+        let cached = slot.as_ref().expect("static cache initialized");
+        let st = &cached.static_entry;
+        let source_identity_fits_abi = !source_identity.is_empty()
+            && !source_identity.as_bytes().contains(&0)
+            && source_identity.len() < ffi::FULLMAG_FDM_CPU_OERSTED_TEXT_CAPACITY;
+        let scaled = if source_identity_fits_abi {
+            cached.base_field.as_ref().and_then(|base| {
+                if base.closure_id != closure.closure_id {
+                    return None;
+                }
+                let scale = detect_oersted_current_scale(base, charge)?;
+                let field_apm = if scale == 1.0 {
+                    base.base_field_apm.clone()
+                } else {
+                    base.base_field_apm
+                        .iter()
+                        .map(|v| [scale * v[0], scale * v[1], scale * v[2]])
+                        .collect::<Vec<_>>()
+                };
+                if field_apm
+                    .iter()
+                    .any(|v| !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite())
+                {
+                    return None;
+                }
+                Some((
+                    scale.abs(),
+                    base.driven_components.clone(),
+                    base.base_max_abs_divergence,
+                    base.base_divergence_scale,
+                    base.base_max_abs_current,
+                    field_apm,
+                ))
+            })
+        } else {
+            None
+        };
+
+        Ok((
+            if scaled.is_none() {
+                st.conductor_mask.clone()
+            } else {
+                Vec::new()
+            },
+            if scaled.is_none() {
+                st.target_mask.clone()
+            } else {
+                Vec::new()
+            },
+            st.geometry_digest.clone(),
+            st.conductor_mask_digest.clone(),
+            st.target_mask_digest.clone(),
+            st.labels.clone(),
+            st.component_count,
+            st.component_ids.clone(),
+            scaled,
+        ))
+    })?;
+
     let component_slot = |label: u64| {
         component_ids
             .iter()
             .position(|candidate| *candidate == label)
             .ok_or_else(|| run_error("native Oersted active component label is missing"))
     };
-    let mut inspect_face =
-        |density: f64, negative: Option<usize>, positive: Option<usize>| -> Result<(), RunError> {
-            if !density.is_finite() {
-                return Err(run_error(
-                    "native Oersted face current contains a non-finite value",
-                ));
-            }
-            if density == 0.0 {
-                return Ok(());
-            }
-            let negative_active = negative.is_some_and(|cell| conductor_mask[cell] != 0);
-            let positive_active = positive.is_some_and(|cell| conductor_mask[cell] != 0);
-            if !(negative_active && positive_active) {
-                return Err(run_error(
-                    "native Oersted face current leaks across the conductor or union-grid boundary",
-                ));
-            }
-            let negative = negative.expect("negative active face side exists");
-            let positive = positive.expect("positive active face side exists");
-            if labels[negative] != labels[positive] {
-                return Err(run_error(
-                    "native Oersted nonzero face current crosses disconnected components",
-                ));
-            }
-            driven_components[component_slot(labels[negative])?] = true;
-            Ok(())
-        };
-    for z in 0..grid.nz {
-        for y in 0..grid.ny {
-            for x in 0..=grid.nx {
-                inspect_face(
-                    charge.current_x[x_face_index(grid, x, y, z)],
-                    (x > 0).then(|| cell_index(grid, x - 1, y, z)),
-                    (x < grid.nx).then(|| cell_index(grid, x, y, z)),
-                )?;
-            }
-        }
-    }
-    for z in 0..grid.nz {
-        for y in 0..=grid.ny {
-            for x in 0..grid.nx {
-                inspect_face(
-                    charge.current_y[y_face_index(grid, x, y, z)],
-                    (y > 0).then(|| cell_index(grid, x, y - 1, z)),
-                    (y < grid.ny).then(|| cell_index(grid, x, y, z)),
-                )?;
-            }
-        }
-    }
-    for z in 0..=grid.nz {
-        for y in 0..grid.ny {
-            for x in 0..grid.nx {
-                inspect_face(
-                    charge.current_z[z_face_index(grid, x, y, z)],
-                    (z > 0).then(|| cell_index(grid, x, y, z - 1)),
-                    (z < grid.nz).then(|| cell_index(grid, x, y, z)),
-                )?;
-            }
-        }
-    }
 
-    let mut measured_max_abs_divergence = 0.0_f64;
-    let mut divergence_scale = 0.0_f64;
-    for z in 0..grid.nz {
-        for y in 0..grid.ny {
-            for x in 0..grid.nx {
-                let cell = cell_index(grid, x, y, z);
-                if conductor_mask[cell] == 0 {
-                    continue;
+    let (
+        driven_components,
+        measured_max_abs_divergence,
+        divergence_scale,
+        max_abs_current,
+        precomputed_field_apm,
+    ) = if let Some((
+        abs_scale,
+        cached_driven,
+        base_div,
+        base_div_scale,
+        base_max_j,
+        scaled_field_apm,
+    )) = scaled_fast_path
+    {
+        (
+            cached_driven,
+            base_div * abs_scale,
+            base_div_scale * abs_scale,
+            base_max_j * abs_scale,
+            Some(scaled_field_apm),
+        )
+    } else {
+        let mut driven_components = vec![false; component_count];
+        let mut max_abs_current = 0.0_f64;
+        let mut inspect_face =
+            |density: f64, negative: Option<usize>, positive: Option<usize>| -> Result<(), RunError> {
+                if !density.is_finite() {
+                    return Err(run_error(
+                        "native Oersted face current contains a non-finite value",
+                    ));
                 }
-                let terms = [
-                    (charge.current_x[x_face_index(grid, x + 1, y, z)]
-                        - charge.current_x[x_face_index(grid, x, y, z)])
-                        / cell_size.dx,
-                    (charge.current_y[y_face_index(grid, x, y + 1, z)]
-                        - charge.current_y[y_face_index(grid, x, y, z)])
-                        / cell_size.dy,
-                    (charge.current_z[z_face_index(grid, x, y, z + 1)]
-                        - charge.current_z[z_face_index(grid, x, y, z)])
-                        / cell_size.dz,
-                ];
-                let divergence = terms[0] + terms[1] + terms[2];
-                measured_max_abs_divergence = measured_max_abs_divergence.max(divergence.abs());
-                divergence_scale =
-                    divergence_scale.max(terms[0].abs() + terms[1].abs() + terms[2].abs());
+                max_abs_current = max_abs_current.max(density.abs());
+                if density == 0.0 {
+                    return Ok(());
+                }
+                let negative_active = negative.is_some_and(|cell| conductor_mask[cell] != 0);
+                let positive_active = positive.is_some_and(|cell| conductor_mask[cell] != 0);
+                if !(negative_active && positive_active) {
+                    return Err(run_error(
+                        "native Oersted face current leaks across the conductor or union-grid boundary",
+                    ));
+                }
+                let negative = negative.expect("negative active face side exists");
+                let positive = positive.expect("positive active face side exists");
+                if labels[negative] != labels[positive] {
+                    return Err(run_error(
+                        "native Oersted nonzero face current crosses disconnected components",
+                    ));
+                }
+                driven_components[component_slot(labels[negative])?] = true;
+                Ok(())
+            };
+        for z in 0..grid.nz {
+            for y in 0..grid.ny {
+                for x in 0..=grid.nx {
+                    inspect_face(
+                        charge.current_x[x_face_index(grid, x, y, z)],
+                        (x > 0).then(|| cell_index(grid, x - 1, y, z)),
+                        (x < grid.nx).then(|| cell_index(grid, x, y, z)),
+                    )?;
+                }
             }
         }
-    }
+        for z in 0..grid.nz {
+            for y in 0..=grid.ny {
+                for x in 0..grid.nx {
+                    inspect_face(
+                        charge.current_y[y_face_index(grid, x, y, z)],
+                        (y > 0).then(|| cell_index(grid, x, y - 1, z)),
+                        (y < grid.ny).then(|| cell_index(grid, x, y, z)),
+                    )?;
+                }
+            }
+        }
+        for z in 0..=grid.nz {
+            for y in 0..grid.ny {
+                for x in 0..grid.nx {
+                    inspect_face(
+                        charge.current_z[z_face_index(grid, x, y, z)],
+                        (z > 0).then(|| cell_index(grid, x, y, z - 1)),
+                        (z < grid.nz).then(|| cell_index(grid, x, y, z)),
+                    )?;
+                }
+            }
+        }
+
+        let mut measured_max_abs_divergence = 0.0_f64;
+        let mut divergence_scale = 0.0_f64;
+        for z in 0..grid.nz {
+            for y in 0..grid.ny {
+                for x in 0..grid.nx {
+                    let cell = cell_index(grid, x, y, z);
+                    if conductor_mask[cell] == 0 {
+                        continue;
+                    }
+                    let terms = [
+                        (charge.current_x[x_face_index(grid, x + 1, y, z)]
+                            - charge.current_x[x_face_index(grid, x, y, z)])
+                            / cell_size.dx,
+                        (charge.current_y[y_face_index(grid, x, y + 1, z)]
+                            - charge.current_y[y_face_index(grid, x, y, z)])
+                            / cell_size.dy,
+                        (charge.current_z[z_face_index(grid, x, y, z + 1)]
+                            - charge.current_z[z_face_index(grid, x, y, z)])
+                            / cell_size.dz,
+                    ];
+                    let divergence = terms[0] + terms[1] + terms[2];
+                    measured_max_abs_divergence =
+                        measured_max_abs_divergence.max(divergence.abs());
+                    divergence_scale =
+                        divergence_scale.max(terms[0].abs() + terms[1].abs() + terms[2].abs());
+                }
+            }
+        }
+        (
+            driven_components,
+            measured_max_abs_divergence,
+            divergence_scale,
+            max_abs_current,
+            None,
+        )
+    };
     let roundoff_divergence = 128.0 * f64::EPSILON * divergence_scale.max(1.0);
     let divergence_tolerance = descriptor
         .charge_solver
@@ -1330,29 +1615,6 @@ fn solve_public_oersted(
         )));
     }
 
-    let mut geometry_bytes = CanonicalBytes::default();
-    geometry_bytes.text("fdm_oersted_union_grid_geometry.v1");
-    geometry_bytes.u64(grid.nx as u64);
-    geometry_bytes.u64(grid.ny as u64);
-    geometry_bytes.u64(grid.nz as u64);
-    geometry_bytes.f64(cell_size.dx);
-    geometry_bytes.f64(cell_size.dy);
-    geometry_bytes.f64(cell_size.dz);
-    for coordinate in closure.origin_m {
-        geometry_bytes.f64(coordinate);
-    }
-    for _ in 0..3 {
-        geometry_bytes.u64(u64::from(ffi::FULLMAG_FDM_CPU_OERSTED_BOUNDARY_OPEN));
-    }
-    let geometry_digest = canonical_digest(geometry_bytes);
-    let mask_digest = |mask: &[u8]| {
-        let mut bytes = CanonicalBytes::default();
-        bytes.text("fdm_oersted_boolean_mask.v1");
-        bytes.bytes(mask);
-        canonical_digest(bytes)
-    };
-    let conductor_mask_digest = mask_digest(&conductor_mask);
-    let target_mask_digest = mask_digest(&target_mask);
     let mut face_bytes = CanonicalBytes::default();
     face_bytes.text("fdm_oriented_face_current_density.v1");
     face_bytes.f64_vector(&charge.current_x);
@@ -1362,12 +1624,7 @@ fn solve_public_oersted(
     let measured_component_exterior_current_a = vec![0.0; component_count];
     let exterior_current_tolerance = 128.0
         * f64::EPSILON
-        * charge
-            .current_x
-            .iter()
-            .chain(&charge.current_y)
-            .chain(&charge.current_z)
-            .fold(1.0_f64, |scale, value| scale.max(value.abs()))
+        * max_abs_current.max(1.0)
         * (cell_size.dx * cell_size.dy)
             .max(cell_size.dx * cell_size.dz)
             .max(cell_size.dy * cell_size.dz);
@@ -1428,6 +1685,49 @@ fn solve_public_oersted(
     trusted_bytes.f64(stage_time_s);
     trusted_bytes.f64(multiplier);
     let trusted_snapshot_digest = canonical_digest(trusted_bytes);
+
+    if let Some(field_apm) = precomputed_field_apm {
+        return Ok(NativeOersted {
+            field_apm,
+            provenance: FdmOerstedClosureProvenanceSnapshot {
+                api_version: OERSTED_API.into(),
+                formula_version: OERSTED_FORMULA.into(),
+                reconstruction_version: OERSTED_RECONSTRUCTION.into(),
+                operator_version: OERSTED_OPERATOR.into(),
+                realization_version: OERSTED_REALIZATION.into(),
+                engine_version: OERSTED_ENGINE.into(),
+                certificate_version: OERSTED_CERTIFICATE.into(),
+                closure_kind: "closed_geometry".into(),
+                source_identity: source_identity.into(),
+                revision,
+                geometry_digest,
+                conductor_mask_digest,
+                target_mask_digest,
+                face_current_digest,
+                certificate_digest,
+                envelope_digest,
+                trusted_snapshot_digest,
+                divergence_tolerance_apm3: divergence_tolerance,
+                measured_max_abs_divergence_apm3: measured_max_abs_divergence,
+                exterior_current_tolerance_a: exterior_current_tolerance,
+                measured_component_exterior_current_a,
+                source_cuts: source_cuts
+                    .into_iter()
+                    .map(|cut| FdmStructuredCurrentSourceCutSnapshot {
+                        source_cut_id: cut.stable_id,
+                        component_label: cut.component_label,
+                        ordered_internal_face_ids: cut.ordered_internal_face_ids,
+                        ordered_normals: cut.ordered_normals,
+                        drive_id: cut.drive_id,
+                        drive_kind: cut.drive_kind,
+                        drive_value_v: cut.drive_value,
+                        revision: cut.revision,
+                        digest: cut.digest,
+                    })
+                    .collect(),
+            },
+        });
+    }
 
     struct SourceCutStrings {
         stable_id: CString,
@@ -1653,11 +1953,32 @@ fn solve_public_oersted(
             "native M1 public Oersted field contains a non-finite value",
         ));
     }
+    let field_apm = field
+        .chunks_exact(3)
+        .map(|value| [value[0], value[1], value[2]])
+        .collect::<Vec<_>>();
+    if let Some((pivot_axis, pivot_index, pivot_value)) = find_face_current_pivot(charge) {
+        OERSTED_RUNTIME_CACHE.with(|cell| {
+            if let Some(cached) = cell.borrow_mut().as_mut() {
+                cached.base_field = Some(OerstedBaseFieldCache {
+                    closure_id: closure.closure_id.clone(),
+                    base_current_x: charge.current_x.clone(),
+                    base_current_y: charge.current_y.clone(),
+                    base_current_z: charge.current_z.clone(),
+                    pivot_axis,
+                    pivot_index,
+                    pivot_value,
+                    driven_components,
+                    base_max_abs_divergence: measured_max_abs_divergence,
+                    base_divergence_scale: divergence_scale,
+                    base_max_abs_current: max_abs_current,
+                    base_field_apm: field_apm.clone(),
+                });
+            }
+        });
+    }
     Ok(NativeOersted {
-        field_apm: field
-            .chunks_exact(3)
-            .map(|value| [value[0], value[1], value[2]])
-            .collect(),
+        field_apm,
         provenance: FdmOerstedClosureProvenanceSnapshot {
             api_version: OERSTED_API.into(),
             formula_version: OERSTED_FORMULA.into(),

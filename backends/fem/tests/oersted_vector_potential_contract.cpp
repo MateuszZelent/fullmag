@@ -843,6 +843,74 @@ void vector_potential_coarse_mesh_zero_interior_h1_and_cap_rejection()
 #endif
 }
 
+void vector_potential_operator_cache_reuses_factorization_and_preserves_parity()
+{
+    using fullmag::fem::oersted::VectorPotentialCache;
+    using fullmag::fem::oersted::resolve_oersted_execution_target;
+
+    require(resolve_oersted_execution_target(true) == SparseExecutionTarget::Cpu,
+        "resolve_oersted_execution_target(true) must force SparseExecutionTarget::Cpu");
+
+    auto mesh = mfem::Mesh::MakeCartesian3D(
+        3, 3, 3, mfem::Element::TETRAHEDRON, 1.0, 1.0, 1.0);
+    const auto current_unit = make_imported_uniform_current_view(mesh, 1.0, 4.0);
+    const auto current_scaled = make_imported_uniform_current_view(mesh, 1.0, 10.0);
+
+    VectorPotentialCache::Invalidate();
+    const auto stats0 = VectorPotentialCache::Stats();
+    require(stats0.entries == 0,
+        "VectorPotentialCache::Invalidate() did not clear cache entries");
+
+    VectorPotentialOptions options;
+    options.relative_tolerance = 1.0e-10;
+    options.cpu_backend = SparseCpuBackendPolicy::Auto;
+
+    const VectorPotentialResult first =
+        VectorPotentialSolver::Evaluate(*current_unit, options);
+    const auto stats1 = VectorPotentialCache::Stats();
+    require(stats1.misses == stats0.misses + 1u &&
+            stats1.hits == stats0.hits &&
+            stats1.entries >= 1u,
+        "first OE-F2 solve did not populate VectorPotentialCache");
+
+    // Second solve on same mesh with updated RHS (2.5x current) must hit cache.
+    const VectorPotentialResult second =
+        VectorPotentialSolver::Evaluate(*current_scaled, options);
+    const auto stats2 = VectorPotentialCache::Stats();
+    require(stats2.hits == stats1.hits + 1u &&
+            stats2.misses == stats1.misses,
+        "second OE-F2 solve with updated RHS did not reuse cached operators/factorization");
+
+    require(first.nodal_h_xyz_apm.size() == second.nodal_h_xyz_apm.size() &&
+            !first.nodal_h_xyz_apm.empty(),
+        "OE-F2 cached solve returned mismatched nodal_h_xyz_apm size");
+    double max_ref = 1.0;
+    for (double v : second.nodal_h_xyz_apm) {
+        max_ref = std::max(max_ref, std::abs(v));
+    }
+    for (std::size_t i = 0; i < first.nodal_h_xyz_apm.size(); ++i) {
+        const double diff = std::abs(second.nodal_h_xyz_apm[i] - 2.5 * first.nodal_h_xyz_apm[i]);
+        require(std::isfinite(diff) && diff <= 1.0e-10 * max_ref,
+            "OE-F2 cached operator reuse with updated RHS violated linearity parity");
+    }
+
+    // Explicit invalidation must clear entries and force a clean cold miss with identical output.
+    VectorPotentialCache::Invalidate();
+    const auto stats3 = VectorPotentialCache::Stats();
+    require(stats3.entries == 0,
+        "second VectorPotentialCache::Invalidate() did not empty cache");
+    const VectorPotentialResult cold_repeat =
+        VectorPotentialSolver::Evaluate(*current_scaled, options);
+    const auto stats4 = VectorPotentialCache::Stats();
+    require(stats4.misses == stats3.misses + 1u,
+        "post-invalidation OE-F2 solve did not register a cache miss");
+    for (std::size_t i = 0; i < second.nodal_h_xyz_apm.size(); ++i) {
+        const double diff = std::abs(cold_repeat.nodal_h_xyz_apm[i] - second.nodal_h_xyz_apm[i]);
+        require(std::isfinite(diff) && diff <= 1.0e-10 * max_ref,
+            "OE-F2 cached vs cold-after-invalidate solution diverged");
+    }
+}
+
 } // namespace
 
 int main()
@@ -853,6 +921,7 @@ int main()
         vector_potential_scales_beyond_legacy_4096_nd_cap();
         vector_potential_nanometer_scale_equilibration();
         vector_potential_coarse_mesh_zero_interior_h1_and_cap_rejection();
+        vector_potential_operator_cache_reuses_factorization_and_preserves_parity();
         std::cout << "fem mixed vector-potential Oersted contract: PASS\n";
         return 0;
     } catch (const std::exception &error) {

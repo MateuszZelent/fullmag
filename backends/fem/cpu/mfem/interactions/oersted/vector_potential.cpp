@@ -9,13 +9,27 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <list>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(FULLMAG_FEM_CUDSS_POISSON_ENABLED) && FULLMAG_FEM_CUDSS_POISSON_ENABLED && \
+    defined(FULLMAG_HAS_CUDA_RUNTIME) && FULLMAG_HAS_CUDA_RUNTIME
+#define FULLMAG_OEF2_HAS_CUDSS 1
+#include <cuda_runtime.h>
+#else
+#define FULLMAG_OEF2_HAS_CUDSS 0
+#endif
 
 #if defined(FULLMAG_OET0_DISABLE_MPI) && FULLMAG_OET0_DISABLE_MPI
 #define FULLMAG_OEF2_DISABLE_MPI 1
@@ -720,7 +734,62 @@ bool build_nd_par_to_ser_map(
     return true;
 }
 
-bool try_solve_saddle_point_hypre_ams(
+bool should_pin_hypre_single_thread() noexcept
+{
+    // Pin HYPRE OpenMP threads to 1 by default to guarantee bit-exact
+    // HYPRE 3.1.0 reductions (see sparse_linear_solver.hpp) and thread safety
+    // under MPI_THREAD_FUNNELED. Only allow multi-threaded HYPRE when
+    // explicitly opted in AND MPI supports MPI_THREAD_MULTIPLE.
+    const char *allow_mt = std::getenv("FULLMAG_HYPRE_ALLOW_MULTITHREAD");
+    if (allow_mt != nullptr && allow_mt[0] == '1' && allow_mt[1] == '\0') {
+        int mpi_thread_provided = MPI_THREAD_SINGLE;
+        MPI_Query_thread(&mpi_thread_provided);
+        if (mpi_thread_provided >= MPI_THREAD_MULTIPLE) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct CachedHypreSaddle {
+    MPI_Comm comm = MPI_COMM_SELF;
+    double beta = 1.0;
+    double alpha_a = 1.0;
+    double alpha_p = 1.0;
+
+    // Destruction runs in reverse order: preconditioners/operators -> HYPRE
+    // solvers -> HypreParMatrices -> CSR storage & forms -> ParFESpace -> ParMesh.
+    std::unique_ptr<mfem::ParMesh> pmesh;
+    std::unique_ptr<mfem::ParFiniteElementSpace> par_nd_space;
+    std::vector<int> nd_par_to_ser;
+    std::vector<int> nd_par_sign;
+
+    std::unique_ptr<mfem::ConstantCoefficient> par_curl_coeff;
+    std::unique_ptr<mfem::ConstantCoefficient> par_mass_coeff;
+    std::unique_ptr<mfem::ParBilinearForm> p_a_form;
+    mfem::OperatorPtr p_a_op;
+    std::unique_ptr<mfem::HypreAMS> hypre_ams;
+
+    std::unique_ptr<mfem::ConstantCoefficient> h1_inv_diam_coeff;
+    std::unique_ptr<mfem::BilinearForm> h1_lap_form;
+    mfem::SparseMatrix h1_lap_elim;
+    HYPRE_BigInt h1_row_starts[2] = {0, 0};
+    std::unique_ptr<mfem::HypreParMatrix> hypre_h1_lap;
+    std::unique_ptr<mfem::HypreBoomerAMG> hypre_amg;
+
+    mfem::SparseMatrix k_curl_elim;
+    mfem::SparseMatrix g_beta_elim;
+    mfem::SparseMatrix h1_bdr_identity;
+    mfem::Array<int> block_offsets;
+    std::unique_ptr<mfem::TransposeOperator> g_beta_t;
+    std::unique_ptr<mfem::BlockOperator> saddle_op;
+
+    std::unique_ptr<ScaledHypreAmsPreconditioner> ams_precond;
+    std::unique_ptr<ScaledHypreAmgPreconditioner> amg_precond;
+    std::unique_ptr<mfem::BlockDiagonalPreconditioner> block_precond;
+};
+
+bool build_cached_hypre_saddle(
     const mfem::Mesh &mesh,
     const MeshBounds &bounds,
     const mfem::ND_FECollection &nd_fec,
@@ -728,19 +797,13 @@ bool try_solve_saddle_point_hypre_ams(
     mfem::FiniteElementSpace &h1_space,
     const mfem::SparseMatrix &curl_matrix,
     const mfem::SparseMatrix &gradient_matrix,
-    const mfem::Vector &current_load,
     const std::vector<bool> &essential_nd_mask,
     const std::vector<bool> &essential_h1_mask,
     double mu0_si,
     double beta,
-    double relative_tolerance,
-    mfem::Vector &a_dofs,
-    mfem::Vector &p_dofs,
-    LinearSolveOutcome &outcome,
+    std::unique_ptr<CachedHypreSaddle> &out,
     std::string &reason)
 {
-    const auto start = SteadyClock::now();
-
     int mpi_initialized = 0;
     MPI_Initialized(&mpi_initialized);
     if (mpi_initialized == 0 && !can_initialize_openmpi_singleton()) {
@@ -763,13 +826,15 @@ bool try_solve_saddle_point_hypre_ams(
 
     fullmag::fem::ensure_mpi_initialized();
     mfem::Hypre::Init();
-    fullmag::fem::multiphysics::ScopedHypreSingleThread omp_guard;
-    MPI_Comm comm = fullmag::fem::fullmag_serial_comm();
+    std::optional<fullmag::fem::multiphysics::ScopedHypreSingleThread> omp_guard;
+    if (should_pin_hypre_single_thread()) {
+        omp_guard.emplace();
+    }
 
     const int nd_dofs = nd_space.GetVSize();
     const int h1_dofs = h1_space.GetVSize();
     const double diameter = bounds.diameter;
-    // h-independent Poincaré-Friedrichs shift gamma = 1 / (mu0 * L^2):
+    // h-independent Poincare-Friedrichs shift gamma = 1 / (mu0 * L^2):
     // keeps solenoidal eigenvalues of (K_curl + gamma*M_ND)^{-1} K_curl in
     // [C_P/(C_P+1), 1) uniformly in h, L, and mu0, and exact Schur eigenvalues +/-1.
     const double gamma = 1.0 / (mu0_si * diameter * diameter);
@@ -777,6 +842,19 @@ bool try_solve_saddle_point_hypre_ams(
         reason = "OE-F2 Tier-2 AMS shift gamma is not finite and positive";
         return false;
     }
+    const double alpha_a = mu0_si * diameter;
+    const double alpha_p = (gamma / beta) / (beta * diameter);
+    if (!std::isfinite(alpha_a) || alpha_a <= 0.0 ||
+        !std::isfinite(alpha_p) || alpha_p <= 0.0) {
+        reason = "OE-F2 Tier-2 preconditioner scaling is not finite and positive";
+        return false;
+    }
+
+    auto state = std::make_unique<CachedHypreSaddle>();
+    state->comm = fullmag::fem::fullmag_serial_comm();
+    state->beta = beta;
+    state->alpha_a = alpha_a;
+    state->alpha_p = alpha_p;
 
     // Build 1-rank ParMesh with explicit zero partition (MFEM_USE_METIS=NO).
     // Rescaling straight mesh coordinates by 1/L puts all AMS coordinates and
@@ -794,107 +872,123 @@ bool try_solve_saddle_point_hypre_ams(
     }
 
     std::vector<int> part(static_cast<std::size_t>(mesh_copy.GetNE()), 0);
-    mfem::ParMesh pmesh(comm, mesh_copy, part.data());
-    mfem::ParFiniteElementSpace par_nd_space(&pmesh, const_cast<mfem::ND_FECollection *>(&nd_fec));
+    state->pmesh = std::make_unique<mfem::ParMesh>(state->comm, mesh_copy, part.data());
+    state->par_nd_space = std::make_unique<mfem::ParFiniteElementSpace>(
+        state->pmesh.get(), const_cast<mfem::ND_FECollection *>(&nd_fec));
 
-    std::vector<int> nd_par_to_ser;
-    std::vector<int> nd_par_sign;
     if (!build_nd_par_to_ser_map(
-            mesh, pmesh, nd_space, par_nd_space, bounds, scaled_par_coords,
-            nd_par_to_ser, nd_par_sign, reason)) {
+            mesh, *state->pmesh, nd_space, *state->par_nd_space, bounds, scaled_par_coords,
+            state->nd_par_to_ser, state->nd_par_sign, reason)) {
         return false;
     }
 
     mfem::Array<int> par_ess_nd;
     par_ess_nd.Reserve(nd_dofs);
     for (int p = 0; p < nd_dofs; ++p) {
-        if (essential_nd_mask[static_cast<std::size_t>(nd_par_to_ser[static_cast<std::size_t>(p)])]) {
+        if (essential_nd_mask[static_cast<std::size_t>(
+                state->nd_par_to_ser[static_cast<std::size_t>(p)])]) {
             par_ess_nd.Append(p);
         }
     }
 
-    mfem::ConstantCoefficient curl_coeff(scaled_par_coords ? 1.0 : diameter);
-    mfem::ConstantCoefficient mass_coeff(scaled_par_coords ? 1.0 : (1.0 / diameter));
-    mfem::ParBilinearForm p_a_form(&par_nd_space);
-    p_a_form.AddDomainIntegrator(new mfem::CurlCurlIntegrator(curl_coeff));
-    p_a_form.AddDomainIntegrator(new mfem::VectorFEMassIntegrator(mass_coeff));
-    p_a_form.Assemble();
+    state->par_curl_coeff = std::make_unique<mfem::ConstantCoefficient>(
+        scaled_par_coords ? 1.0 : diameter);
+    state->par_mass_coeff = std::make_unique<mfem::ConstantCoefficient>(
+        scaled_par_coords ? 1.0 : (1.0 / diameter));
+    state->p_a_form = std::make_unique<mfem::ParBilinearForm>(state->par_nd_space.get());
+    state->p_a_form->AddDomainIntegrator(new mfem::CurlCurlIntegrator(*state->par_curl_coeff));
+    state->p_a_form->AddDomainIntegrator(new mfem::VectorFEMassIntegrator(*state->par_mass_coeff));
+    state->p_a_form->Assemble();
+    state->p_a_form->FormSystemMatrix(par_ess_nd, state->p_a_op);
 
-    mfem::OperatorPtr p_a_op;
-    p_a_form.FormSystemMatrix(par_ess_nd, p_a_op);
-    auto *hypre_p_a = p_a_op.As<mfem::HypreParMatrix>();
+    auto *hypre_p_a = state->p_a_op.As<mfem::HypreParMatrix>();
     if (hypre_p_a == nullptr || hypre_p_a->Height() != nd_dofs || hypre_p_a->Width() != nd_dofs) {
         reason = "OE-F2 Tier-2 ParBilinearForm did not produce a matching HypreParMatrix";
         return false;
     }
 
-    mfem::HypreAMS hypre_ams(*hypre_p_a, &par_nd_space);
-    hypre_ams.SetPrintLevel(0);
+    state->hypre_ams = std::make_unique<mfem::HypreAMS>(*hypre_p_a, state->par_nd_space.get());
+    state->hypre_ams->SetPrintLevel(0);
 
     // Dimensionless H1 Laplacian tilde(L_H1) = (1 / L) * L_H1 so interior entries
     // are O(h/L) ~ O(1) and decoupled boundary diagonals are 1.0.
-    mfem::ConstantCoefficient inv_diam_coeff(1.0 / diameter);
-    mfem::BilinearForm h1_lap_form(&h1_space);
-    h1_lap_form.AddDomainIntegrator(new mfem::DiffusionIntegrator(inv_diam_coeff));
-    h1_lap_form.Assemble();
-    h1_lap_form.Finalize();
+    state->h1_inv_diam_coeff = std::make_unique<mfem::ConstantCoefficient>(1.0 / diameter);
+    state->h1_lap_form = std::make_unique<mfem::BilinearForm>(&h1_space);
+    state->h1_lap_form->AddDomainIntegrator(new mfem::DiffusionIntegrator(*state->h1_inv_diam_coeff));
+    state->h1_lap_form->Assemble();
+    state->h1_lap_form->Finalize();
 
-    mfem::SparseMatrix h1_lap_elim = build_eliminated_csr(
-        h1_lap_form.SpMat(), essential_h1_mask, essential_h1_mask, 1.0, 1.0);
-    h1_lap_elim.HostReadI();
-    h1_lap_elim.HostReadJ();
-    h1_lap_elim.HostReadData();
+    state->h1_lap_elim = build_eliminated_csr(
+        state->h1_lap_form->SpMat(), essential_h1_mask, essential_h1_mask, 1.0, 1.0);
+    state->h1_lap_elim.HostReadI();
+    state->h1_lap_elim.HostReadJ();
+    state->h1_lap_elim.HostReadData();
 
-    HYPRE_BigInt h1_row_starts[2] = {0, static_cast<HYPRE_BigInt>(h1_dofs)};
-    mfem::HypreParMatrix hypre_h1_lap(
-        comm,
+    state->h1_row_starts[0] = 0;
+    state->h1_row_starts[1] = static_cast<HYPRE_BigInt>(h1_dofs);
+    state->hypre_h1_lap = std::make_unique<mfem::HypreParMatrix>(
+        state->comm,
         static_cast<HYPRE_BigInt>(h1_dofs),
-        h1_row_starts,
-        &h1_lap_elim);
-    mfem::HypreBoomerAMG hypre_amg(hypre_h1_lap);
-    hypre_amg.SetPrintLevel(0);
-    hypre_amg.SetMaxIter(1);
-    hypre_amg.SetTol(0.0);
+        state->h1_row_starts,
+        &state->h1_lap_elim);
+    state->hypre_amg = std::make_unique<mfem::HypreBoomerAMG>(*state->hypre_h1_lap);
+    state->hypre_amg->SetPrintLevel(0);
+    state->hypre_amg->SetMaxIter(1);
+    state->hypre_amg->SetTol(0.0);
 
     // Full-space symmetric equilibrated saddle-point block operator with
     // diagonal 1.0 on Gamma_{ND} in (0,0) and h1_bdr_identity (1.0 on Gamma_{H1})
     // in (1,1) so boundary rows are non-singular and decoupled from interior.
-    mfem::SparseMatrix k_curl_elim = build_eliminated_csr(
+    state->k_curl_elim = build_eliminated_csr(
         curl_matrix, essential_nd_mask, essential_nd_mask, 1.0, 1.0);
-    mfem::SparseMatrix g_beta_elim = build_eliminated_csr(
+    state->g_beta_elim = build_eliminated_csr(
         gradient_matrix, essential_nd_mask, essential_h1_mask, 0.0, beta);
-    mfem::SparseMatrix h1_bdr_identity = build_boundary_identity_csr(
-        h1_dofs, essential_h1_mask);
+    state->h1_bdr_identity = build_boundary_identity_csr(h1_dofs, essential_h1_mask);
 
-    mfem::Array<int> block_offsets(3);
-    block_offsets[0] = 0;
-    block_offsets[1] = nd_dofs;
-    block_offsets[2] = nd_dofs + h1_dofs;
+    state->block_offsets.SetSize(3);
+    state->block_offsets[0] = 0;
+    state->block_offsets[1] = nd_dofs;
+    state->block_offsets[2] = nd_dofs + h1_dofs;
 
-    mfem::TransposeOperator g_beta_t(&g_beta_elim);
-    mfem::BlockOperator saddle_op(block_offsets);
-    saddle_op.SetDiagonalBlock(0, &k_curl_elim);
-    saddle_op.SetBlock(0, 1, &g_beta_elim);
-    saddle_op.SetBlock(1, 0, &g_beta_t);
-    saddle_op.SetDiagonalBlock(1, &h1_bdr_identity);
+    state->g_beta_t = std::make_unique<mfem::TransposeOperator>(&state->g_beta_elim);
+    state->saddle_op = std::make_unique<mfem::BlockOperator>(state->block_offsets);
+    state->saddle_op->SetDiagonalBlock(0, &state->k_curl_elim);
+    state->saddle_op->SetBlock(0, 1, &state->g_beta_elim);
+    state->saddle_op->SetBlock(1, 0, state->g_beta_t.get());
+    state->saddle_op->SetDiagonalBlock(1, &state->h1_bdr_identity);
 
-    const double alpha_a = mu0_si * diameter;
-    const double alpha_p = (gamma / beta) / (beta * diameter);
-    if (!std::isfinite(alpha_a) || alpha_a <= 0.0 ||
-        !std::isfinite(alpha_p) || alpha_p <= 0.0) {
-        reason = "OE-F2 Tier-2 preconditioner scaling is not finite and positive";
-        return false;
+    state->ams_precond = std::make_unique<ScaledHypreAmsPreconditioner>(
+        state->comm, nd_dofs, *state->hypre_ams, essential_nd_mask,
+        state->nd_par_to_ser, state->nd_par_sign, alpha_a);
+    state->amg_precond = std::make_unique<ScaledHypreAmgPreconditioner>(
+        state->comm, h1_dofs, *state->hypre_amg, essential_h1_mask, alpha_p);
+
+    state->block_precond = std::make_unique<mfem::BlockDiagonalPreconditioner>(state->block_offsets);
+    state->block_precond->SetDiagonalBlock(0, state->ams_precond.get());
+    state->block_precond->SetDiagonalBlock(1, state->amg_precond.get());
+
+    out = std::move(state);
+    return true;
+}
+
+void solve_cached_hypre_saddle(
+    CachedHypreSaddle &state,
+    const mfem::Vector &current_load,
+    const std::vector<bool> &essential_nd_mask,
+    const std::vector<bool> &essential_h1_mask,
+    double relative_tolerance,
+    mfem::Vector &a_dofs,
+    mfem::Vector &p_dofs,
+    LinearSolveOutcome &outcome)
+{
+    const auto start = SteadyClock::now();
+    std::optional<fullmag::fem::multiphysics::ScopedHypreSingleThread> omp_guard;
+    if (should_pin_hypre_single_thread()) {
+        omp_guard.emplace();
     }
 
-    ScaledHypreAmsPreconditioner ams_precond(
-        comm, nd_dofs, hypre_ams, essential_nd_mask,
-        nd_par_to_ser, nd_par_sign, alpha_a);
-    ScaledHypreAmgPreconditioner amg_precond(
-        comm, h1_dofs, hypre_amg, essential_h1_mask, alpha_p);
-
-    mfem::BlockDiagonalPreconditioner block_precond(block_offsets);
-    block_precond.SetDiagonalBlock(0, &ams_precond);
-    block_precond.SetDiagonalBlock(1, &amg_precond);
+    const int nd_dofs = static_cast<int>(essential_nd_mask.size());
+    const int h1_dofs = static_cast<int>(essential_h1_mask.size());
 
     mfem::Vector rhs_block(nd_dofs + h1_dofs);
     rhs_block = 0.0;
@@ -907,7 +1001,8 @@ bool try_solve_saddle_point_hypre_ams(
     mfem::Vector sol_block(nd_dofs + h1_dofs);
     int total_iterations = 0;
     run_minres_with_refinement(
-        saddle_op, block_precond, k_curl_elim, g_beta_elim, essential_h1_mask,
+        *state.saddle_op, *state.block_precond,
+        state.k_curl_elim, state.g_beta_elim, essential_h1_mask,
         rhs_block, sol_block, relative_tolerance, 2000, total_iterations);
 
     a_dofs.SetSize(nd_dofs);
@@ -918,25 +1013,28 @@ bool try_solve_saddle_point_hypre_ams(
     for (int dof = 0; dof < h1_dofs; ++dof) {
         p_dofs[dof] = essential_h1_mask[static_cast<std::size_t>(dof)]
             ? 0.0
-            : (beta * sol_block[nd_dofs + dof]);
+            : (state.beta * sol_block[nd_dofs + dof]);
     }
 
     outcome.resolved_solver = "hypre_ams_boomeramg_minres";
     outcome.iterations = total_iterations;
     outcome.solve_ms = elapsed_ms(start);
-    return true;
 }
 #endif // FULLMAG_OEF2_HAS_MPI
 
-// Strictly SPD block preconditioner for Tier-3 serial MINRES (TSan / non-MPI).
+// Strictly linear & SPD multi-sweep symmetric Gauss-Seidel block preconditioner
+// for Tier-3 serial MINRES (TSan / non-MPI).  Running 4 symmetric GS sweeps
+// remains strictly linear and SPD (eigenvalues of I - (I - A^{1/2} B A^{1/2})^k
+// lie in (0, 1]) while materially improving block conditioning over 1 sweep.
 class ScaledSerialGsPreconditioner final : public mfem::Solver {
 public:
     ScaledSerialGsPreconditioner(
         const mfem::SparseMatrix &matrix,
         const std::vector<bool> &essential_mask,
-        double interior_scale)
+        double interior_scale,
+        int sweeps = 4)
         : mfem::Solver(matrix.Height()),
-          gs_(matrix, 0, 1),
+          gs_(matrix, 0, sweeps),
           essential_mask_(essential_mask),
           interior_scale_(interior_scale),
           tmp_in_(matrix.Height()),
@@ -971,29 +1069,41 @@ private:
     mutable mfem::Vector tmp_out_;
 };
 
-void solve_saddle_point_mfem_serial(
+struct CachedSerialSaddle {
+    double beta = 1.0;
+    mfem::SparseMatrix p_a_elim;
+    mfem::SparseMatrix h1_lap_elim;
+    mfem::SparseMatrix k_curl_elim;
+    mfem::SparseMatrix g_beta_elim;
+    mfem::SparseMatrix h1_bdr_identity;
+    mfem::Array<int> block_offsets;
+    std::unique_ptr<mfem::TransposeOperator> g_beta_t;
+    std::unique_ptr<mfem::BlockOperator> saddle_op;
+    std::unique_ptr<ScaledSerialGsPreconditioner> p_a_gs;
+    std::unique_ptr<ScaledSerialGsPreconditioner> p_h1_gs;
+    std::unique_ptr<mfem::BlockDiagonalPreconditioner> block_precond;
+};
+
+std::unique_ptr<CachedSerialSaddle> build_cached_serial_saddle(
     const MeshBounds &bounds,
     mfem::FiniteElementSpace &nd_space,
     mfem::FiniteElementSpace &h1_space,
     const mfem::SparseMatrix &curl_matrix,
     const mfem::SparseMatrix &gradient_matrix,
-    const mfem::Vector &current_load,
     const std::vector<bool> &essential_nd_mask,
     const std::vector<bool> &essential_h1_mask,
     double mu0_si,
-    double beta,
-    double relative_tolerance,
-    mfem::Vector &a_dofs,
-    mfem::Vector &p_dofs,
-    LinearSolveOutcome &outcome)
+    double beta)
 {
-    const auto start = SteadyClock::now();
     const int nd_dofs = nd_space.GetVSize();
     const int h1_dofs = h1_space.GetVSize();
     const double diameter = bounds.diameter;
     const double gamma = 1.0 / (mu0_si * diameter * diameter);
     require(std::isfinite(gamma) && gamma > 0.0,
         "OE-F2 Tier-3 shift gamma must be finite and positive");
+
+    auto state = std::make_unique<CachedSerialSaddle>();
+    state->beta = beta;
 
     mfem::ConstantCoefficient curl_coeff(diameter);
     mfem::ConstantCoefficient mass_coeff(1.0 / diameter);
@@ -1002,7 +1112,7 @@ void solve_saddle_point_mfem_serial(
     p_a_form.AddDomainIntegrator(new mfem::VectorFEMassIntegrator(mass_coeff));
     p_a_form.Assemble();
     p_a_form.Finalize();
-    mfem::SparseMatrix p_a_elim = build_eliminated_csr(
+    state->p_a_elim = build_eliminated_csr(
         p_a_form.SpMat(), essential_nd_mask, essential_nd_mask, 1.0, 1.0);
 
     mfem::ConstantCoefficient inv_diam_coeff(1.0 / diameter);
@@ -1010,36 +1120,54 @@ void solve_saddle_point_mfem_serial(
     h1_lap_form.AddDomainIntegrator(new mfem::DiffusionIntegrator(inv_diam_coeff));
     h1_lap_form.Assemble();
     h1_lap_form.Finalize();
-    mfem::SparseMatrix h1_lap_elim = build_eliminated_csr(
+    state->h1_lap_elim = build_eliminated_csr(
         h1_lap_form.SpMat(), essential_h1_mask, essential_h1_mask, 1.0, 1.0);
 
-    mfem::SparseMatrix k_curl_elim = build_eliminated_csr(
+    state->k_curl_elim = build_eliminated_csr(
         curl_matrix, essential_nd_mask, essential_nd_mask, 1.0, 1.0);
-    mfem::SparseMatrix g_beta_elim = build_eliminated_csr(
+    state->g_beta_elim = build_eliminated_csr(
         gradient_matrix, essential_nd_mask, essential_h1_mask, 0.0, beta);
-    mfem::SparseMatrix h1_bdr_identity = build_boundary_identity_csr(
-        h1_dofs, essential_h1_mask);
+    state->h1_bdr_identity = build_boundary_identity_csr(h1_dofs, essential_h1_mask);
 
-    mfem::Array<int> block_offsets(3);
-    block_offsets[0] = 0;
-    block_offsets[1] = nd_dofs;
-    block_offsets[2] = nd_dofs + h1_dofs;
+    state->block_offsets.SetSize(3);
+    state->block_offsets[0] = 0;
+    state->block_offsets[1] = nd_dofs;
+    state->block_offsets[2] = nd_dofs + h1_dofs;
 
-    mfem::TransposeOperator g_beta_t(&g_beta_elim);
-    mfem::BlockOperator saddle_op(block_offsets);
-    saddle_op.SetDiagonalBlock(0, &k_curl_elim);
-    saddle_op.SetBlock(0, 1, &g_beta_elim);
-    saddle_op.SetBlock(1, 0, &g_beta_t);
-    saddle_op.SetDiagonalBlock(1, &h1_bdr_identity);
+    state->g_beta_t = std::make_unique<mfem::TransposeOperator>(&state->g_beta_elim);
+    state->saddle_op = std::make_unique<mfem::BlockOperator>(state->block_offsets);
+    state->saddle_op->SetDiagonalBlock(0, &state->k_curl_elim);
+    state->saddle_op->SetBlock(0, 1, &state->g_beta_elim);
+    state->saddle_op->SetBlock(1, 0, state->g_beta_t.get());
+    state->saddle_op->SetDiagonalBlock(1, &state->h1_bdr_identity);
 
     const double alpha_a = mu0_si * diameter;
     const double alpha_p = (gamma / beta) / (beta * diameter);
-    ScaledSerialGsPreconditioner p_a_gs(p_a_elim, essential_nd_mask, alpha_a);
-    ScaledSerialGsPreconditioner p_h1_gs(h1_lap_elim, essential_h1_mask, alpha_p);
+    state->p_a_gs = std::make_unique<ScaledSerialGsPreconditioner>(
+        state->p_a_elim, essential_nd_mask, alpha_a, /*sweeps=*/4);
+    state->p_h1_gs = std::make_unique<ScaledSerialGsPreconditioner>(
+        state->h1_lap_elim, essential_h1_mask, alpha_p, /*sweeps=*/4);
 
-    mfem::BlockDiagonalPreconditioner block_precond(block_offsets);
-    block_precond.SetDiagonalBlock(0, &p_a_gs);
-    block_precond.SetDiagonalBlock(1, &p_h1_gs);
+    state->block_precond = std::make_unique<mfem::BlockDiagonalPreconditioner>(state->block_offsets);
+    state->block_precond->SetDiagonalBlock(0, state->p_a_gs.get());
+    state->block_precond->SetDiagonalBlock(1, state->p_h1_gs.get());
+
+    return state;
+}
+
+void solve_cached_serial_saddle(
+    CachedSerialSaddle &state,
+    const mfem::Vector &current_load,
+    const std::vector<bool> &essential_nd_mask,
+    const std::vector<bool> &essential_h1_mask,
+    double relative_tolerance,
+    mfem::Vector &a_dofs,
+    mfem::Vector &p_dofs,
+    LinearSolveOutcome &outcome)
+{
+    const auto start = SteadyClock::now();
+    const int nd_dofs = static_cast<int>(essential_nd_mask.size());
+    const int h1_dofs = static_cast<int>(essential_h1_mask.size());
 
     mfem::Vector rhs_block(nd_dofs + h1_dofs);
     rhs_block = 0.0;
@@ -1049,11 +1177,12 @@ void solve_saddle_point_mfem_serial(
         }
     }
 
-    const int max_iters = std::min(200000, std::max(4000, (nd_dofs + h1_dofs) * 4));
+    const int max_iters = std::min(20000, std::max(4000, (nd_dofs + h1_dofs) * 2));
     mfem::Vector sol_block(nd_dofs + h1_dofs);
     int total_iterations = 0;
     run_minres_with_refinement(
-        saddle_op, block_precond, k_curl_elim, g_beta_elim, essential_h1_mask,
+        *state.saddle_op, *state.block_precond,
+        state.k_curl_elim, state.g_beta_elim, essential_h1_mask,
         rhs_block, sol_block, relative_tolerance, max_iters, total_iterations);
 
     a_dofs.SetSize(nd_dofs);
@@ -1064,7 +1193,7 @@ void solve_saddle_point_mfem_serial(
     for (int dof = 0; dof < h1_dofs; ++dof) {
         p_dofs[dof] = essential_h1_mask[static_cast<std::size_t>(dof)]
             ? 0.0
-            : (beta * sol_block[nd_dofs + dof]);
+            : (state.beta * sol_block[nd_dofs + dof]);
     }
 
     outcome.resolved_solver = "mfem_block_gs_minres";
@@ -1072,26 +1201,15 @@ void solve_saddle_point_mfem_serial(
     outcome.solve_ms = elapsed_ms(start);
 }
 
-bool solve_saddle_point_direct_equilibrated(
+std::unique_ptr<SparseLinearSolver> build_cached_direct_saddle_solver(
     const mfem::SparseMatrix &k_curl_int,
     const mfem::SparseMatrix &g_int,
-    const std::vector<int> &nd_int_to_full,
-    const std::vector<int> &h1_int_to_full,
-    const mfem::Vector &current_load,
-    int nd_dofs,
-    int h1_dofs,
     double beta,
     double relative_tolerance,
     SparseExecutionTarget execution_target,
     SparseCpuBackendPolicy cpu_backend,
-    bool allow_failure_return,
-    mfem::Vector &a_dofs,
-    mfem::Vector &p_dofs,
-    LinearSolveOutcome &outcome)
+    bool allow_failure_return)
 {
-    const auto start = SteadyClock::now();
-    const int n_nd_int = static_cast<int>(nd_int_to_full.size());
-    const int n_h1_int = static_cast<int>(h1_int_to_full.size());
     const mfem::SparseMatrix saddle_beta =
         assemble_equilibrated_saddle_point_csr(k_curl_int, g_int, beta);
 
@@ -1104,16 +1222,32 @@ bool solve_saddle_point_direct_equilibrated(
     cfg.maximum_iterations = 2000;
     cfg.max_refinement_sweeps = 2;
 
-    std::unique_ptr<SparseLinearSolver> solver;
     if (allow_failure_return) {
         try {
-            solver = std::make_unique<SparseLinearSolver>(saddle_beta, cfg);
+            return std::make_unique<SparseLinearSolver>(saddle_beta, cfg);
         } catch (const std::runtime_error &) {
-            return false;
+            return nullptr;
         }
-    } else {
-        solver = std::make_unique<SparseLinearSolver>(saddle_beta, cfg);
     }
+    return std::make_unique<SparseLinearSolver>(saddle_beta, cfg);
+}
+
+bool solve_cached_direct_saddle(
+    const SparseLinearSolver &solver,
+    const std::vector<int> &nd_int_to_full,
+    const std::vector<int> &h1_int_to_full,
+    const mfem::Vector &current_load,
+    int nd_dofs,
+    int h1_dofs,
+    double beta,
+    bool allow_failure_return,
+    mfem::Vector &a_dofs,
+    mfem::Vector &p_dofs,
+    LinearSolveOutcome &outcome)
+{
+    const auto start = SteadyClock::now();
+    const int n_nd_int = static_cast<int>(nd_int_to_full.size());
+    const int n_h1_int = static_cast<int>(h1_int_to_full.size());
 
     mfem::Vector rhs_int(n_nd_int + n_h1_int);
     rhs_int = 0.0;
@@ -1122,7 +1256,7 @@ bool solve_saddle_point_direct_equilibrated(
     }
 
     mfem::Vector sol_int(n_nd_int + n_h1_int);
-    const auto stats = solver->solve(rhs_int, sol_int, 0.0);
+    const auto stats = solver.solve(rhs_int, sol_int, 0.0);
     if (!stats.converged) {
         if (allow_failure_return) {
             return false;
@@ -1153,41 +1287,584 @@ bool solve_saddle_point_direct_equilibrated(
     return true;
 }
 
-std::vector<double> project_compatible_h_to_nodes(
+std::uint64_t double_canonical_bits(double value) noexcept
+{
+    if (value == 0.0) {
+        value = 0.0; // Canonicalize -0.0 to +0.0.
+    }
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+void fnv1a_mix_u64(std::uint64_t &hash, std::uint64_t value) noexcept
+{
+    constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
+    for (int byte = 0; byte < 8; ++byte) {
+        hash ^= (value >> (byte * 8)) & 0xffULL;
+        hash *= kFnvPrime;
+    }
+}
+
+std::uint64_t compute_mesh_geometry_hash(const mfem::Mesh &mesh)
+{
+    std::uint64_t hash = 14695981039346656037ULL;
+    const int nv = mesh.GetNV();
+    const int ne = mesh.GetNE();
+    const int nbe = mesh.GetNBE();
+    fnv1a_mix_u64(hash, static_cast<std::uint64_t>(nv));
+    fnv1a_mix_u64(hash, static_cast<std::uint64_t>(ne));
+    fnv1a_mix_u64(hash, static_cast<std::uint64_t>(nbe));
+    fnv1a_mix_u64(hash, static_cast<std::uint64_t>(mesh.GetNEdges()));
+    fnv1a_mix_u64(hash, static_cast<std::uint64_t>(mesh.GetNFaces()));
+    fnv1a_mix_u64(hash, mesh.GetNodes() != nullptr ? 1ULL : 0ULL);
+
+    for (int v = 0; v < nv; ++v) {
+        const double *coord = mesh.GetVertex(v);
+        fnv1a_mix_u64(hash, double_canonical_bits(coord[0]));
+        fnv1a_mix_u64(hash, double_canonical_bits(coord[1]));
+        fnv1a_mix_u64(hash, double_canonical_bits(coord[2]));
+    }
+    if (const mfem::GridFunction *nodes = mesh.GetNodes(); nodes != nullptr) {
+        const double *data = nodes->HostRead();
+        const int sz = nodes->Size();
+        fnv1a_mix_u64(hash, static_cast<std::uint64_t>(sz));
+        for (int i = 0; i < sz; ++i) {
+            fnv1a_mix_u64(hash, double_canonical_bits(data[i]));
+        }
+    }
+    mfem::Array<int> verts;
+    for (int e = 0; e < ne; ++e) {
+        mesh.GetElementVertices(e, verts);
+        fnv1a_mix_u64(hash, static_cast<std::uint64_t>(mesh.GetAttribute(e)));
+        fnv1a_mix_u64(hash, static_cast<std::uint64_t>(verts.Size()));
+        for (int k = 0; k < verts.Size(); ++k) {
+            fnv1a_mix_u64(hash, static_cast<std::uint64_t>(verts[k]));
+        }
+    }
+    for (int b = 0; b < nbe; ++b) {
+        mesh.GetBdrElementVertices(b, verts);
+        fnv1a_mix_u64(hash, static_cast<std::uint64_t>(mesh.GetBdrAttribute(b)));
+        fnv1a_mix_u64(hash, static_cast<std::uint64_t>(verts.Size()));
+        for (int k = 0; k < verts.Size(); ++k) {
+            fnv1a_mix_u64(hash, static_cast<std::uint64_t>(verts[k]));
+        }
+    }
+    return hash;
+}
+
+struct VpCacheKey {
+    int nv = 0;
+    int ne = 0;
+    int nbe = 0;
+    int nedges = 0;
+    int nfaces = 0;
+    std::uint64_t geometry_hash = 0;
+    std::uint64_t mu0_bits = 0;
+    std::uint64_t rtol_bits = 0;
+    SparseExecutionTarget execution_target = SparseExecutionTarget::Cpu;
+    SparseCpuBackendPolicy cpu_backend = SparseCpuBackendPolicy::Auto;
+    int cuda_device = -1;
+    std::string boundary_gauge_variant;
+
+    bool operator==(const VpCacheKey &other) const noexcept
+    {
+        return nv == other.nv &&
+               ne == other.ne &&
+               nbe == other.nbe &&
+               nedges == other.nedges &&
+               nfaces == other.nfaces &&
+               geometry_hash == other.geometry_hash &&
+               mu0_bits == other.mu0_bits &&
+               rtol_bits == other.rtol_bits &&
+               execution_target == other.execution_target &&
+               cpu_backend == other.cpu_backend &&
+               cuda_device == other.cuda_device &&
+               boundary_gauge_variant == other.boundary_gauge_variant;
+    }
+};
+
+VpCacheKey make_cache_key(
     const mfem::Mesh &mesh,
-    const mfem::FiniteElementSpace &rt_space,
+    const VectorPotentialOptions &options)
+{
+    VpCacheKey key;
+    key.nv = mesh.GetNV();
+    key.ne = mesh.GetNE();
+    key.nbe = mesh.GetNBE();
+    key.nedges = mesh.GetNEdges();
+    key.nfaces = mesh.GetNFaces();
+    key.geometry_hash = compute_mesh_geometry_hash(mesh);
+    key.mu0_bits = double_canonical_bits(options.mu0_si);
+    key.rtol_bits = double_canonical_bits(options.relative_tolerance);
+    key.execution_target = options.execution_target;
+    key.cpu_backend = options.cpu_backend;
+    key.cuda_device = -1;
+#if FULLMAG_OEF2_HAS_CUDSS
+    if (options.execution_target == SparseExecutionTarget::GpuCudss) {
+        int active_device = -1;
+        if (cudaGetDevice(&active_device) == cudaSuccess) {
+            key.cuda_device = active_device;
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+#endif
+    key.boundary_gauge_variant = options.boundary_gauge_variant;
+    return key;
+}
+
+enum class CachedSolverRegime {
+    TrivialZeroInterior,
+    SpdInteriorOnly,
+    DirectSaddlePoint,
+    HypreAmsSaddlePoint,
+    MfemSerialSaddlePoint,
+};
+
+struct CachedVpEntry {
+    // Serializes concurrent Evaluate() calls that hit the same cached entry
+    // (protects owned_mesh ElementTransformation and HYPRE/serial scratch).
+    std::mutex eval_mutex;
+
+    // Owned mesh copy so cached FE spaces/operators never dangle if the caller
+    // destroys its input mfem::Mesh before cache eviction or process exit.
+    // Declared FIRST so it is destroyed LAST.
+    std::unique_ptr<mfem::Mesh> owned_mesh;
+    MeshBounds bounds;
+
+    std::unique_ptr<mfem::ND_FECollection> nd_fec;
+    std::unique_ptr<mfem::H1_FECollection> h1_fec;
+    std::unique_ptr<mfem::RT_FECollection> rt_fec;
+    std::unique_ptr<mfem::L2_FECollection> l2_fec;
+
+    std::unique_ptr<mfem::FiniteElementSpace> nd_space;
+    std::unique_ptr<mfem::FiniteElementSpace> h1_space;
+    std::unique_ptr<mfem::FiniteElementSpace> rt_space;
+    std::unique_ptr<mfem::FiniteElementSpace> l2_space;
+    std::unique_ptr<mfem::FiniteElementSpace> scalar_h1_space;
+
+    int nd_dofs = 0;
+    int h1_dofs = 0;
+    int block_size = 0;
+    int essential_nd_count = 0;
+    int essential_h1_count = 0;
+
+    std::vector<bool> essential_nd_mask;
+    std::vector<bool> essential_h1_mask;
+    std::vector<int> nd_full_to_int;
+    std::vector<int> nd_int_to_full;
+    std::vector<int> h1_full_to_int;
+    std::vector<int> h1_int_to_full;
+
+    std::unique_ptr<mfem::ConstantCoefficient> inverse_mu0_coeff;
+    std::unique_ptr<mfem::BilinearForm> curl_form;
+    std::unique_ptr<mfem::MixedBilinearForm> gradient_form;
+    std::unique_ptr<mfem::DiscreteLinearOperator> curl_to_rt;
+    std::unique_ptr<mfem::DiscreteLinearOperator> divergence;
+
+    CachedSolverRegime regime = CachedSolverRegime::TrivialZeroInterior;
+    double spd_alpha_a = 1.0;
+    double saddle_beta = 1.0;
+    std::unique_ptr<SparseLinearSolver> spd_solver;
+    std::unique_ptr<SparseLinearSolver> saddle_direct_solver;
+#if FULLMAG_OEF2_HAS_MPI
+    std::unique_ptr<CachedHypreSaddle> hypre_saddle;
+#endif
+    std::unique_ptr<CachedSerialSaddle> serial_saddle;
+
+    double proj_vol_scale = 1.0;
+    double proj_inv_vol_scale = 1.0;
+    std::unique_ptr<mfem::ConstantCoefficient> mass_scale_coeff;
+    std::unique_ptr<mfem::BilinearForm> mass_form;
+    std::unique_ptr<SparseLinearSolver> mass_solver;
+};
+
+// Process-wide serialization mutex guarding MPI/HYPRE/PETSc/cuDSS solver
+// construction, evaluation, and cache invalidation across distinct cache keys.
+// Lock ordering is strictly: vp_eval_mutex() -> vp_cache().mutex.
+std::mutex &vp_eval_mutex() noexcept
+{
+    static std::mutex m;
+    return m;
+}
+
+void vp_cache_atexit_cleanup()
+{
+    VectorPotentialCache::Invalidate();
+}
+
+struct VpLruCache {
+    static constexpr std::size_t kMaxEntries = 4;
+
+    struct Node {
+        VpCacheKey key;
+        std::shared_ptr<CachedVpEntry> entry;
+    };
+
+    std::mutex mutex;
+    std::list<Node> lru;
+    std::uint64_t hits = 0;
+    std::uint64_t misses = 0;
+
+    std::shared_ptr<CachedVpEntry> find(const VpCacheKey &key)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto it = lru.begin(); it != lru.end(); ++it) {
+            if (it->key == key) {
+                ++hits;
+                if (it != lru.begin()) {
+                    lru.splice(lru.begin(), lru, it);
+                }
+                return it->entry;
+            }
+        }
+        ++misses;
+        return nullptr;
+    }
+
+    void insert(const VpCacheKey &key, const std::shared_ptr<CachedVpEntry> &entry)
+    {
+        // Register LIFO atexit cleanup AFTER MPI/PETSc/HYPRE have been
+        // initialized (and register a second idempotent hook once CUDA/cuDSS
+        // has been initialized) so cached solver handles are destroyed while
+        // those runtimes are still live.
+        static const bool cpu_atexit_registered = []() {
+            std::atexit(&vp_cache_atexit_cleanup);
+            return true;
+        }();
+        (void)cpu_atexit_registered;
+        if (key.execution_target == SparseExecutionTarget::GpuCudss) {
+            static const bool cuda_atexit_registered = []() {
+                std::atexit(&vp_cache_atexit_cleanup);
+                return true;
+            }();
+            (void)cuda_atexit_registered;
+        }
+
+        std::list<Node> evicted;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto it = lru.begin(); it != lru.end(); ++it) {
+                if (it->key == key) {
+                    evicted.push_back(Node{it->key, std::move(it->entry)});
+                    it->entry = entry;
+                    if (it != lru.begin()) {
+                        lru.splice(lru.begin(), lru, it);
+                    }
+                    break;
+                }
+            }
+            if (evicted.empty()) {
+                lru.push_front(Node{key, entry});
+                while (lru.size() > kMaxEntries) {
+                    evicted.splice(evicted.end(), lru, std::prev(lru.end()));
+                }
+            }
+        }
+        // Destroy any evicted HYPRE/PETSc/cuDSS entries outside the cache mutex.
+        evicted.clear();
+    }
+
+    void clear() noexcept
+    {
+        std::list<Node> doomed;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            doomed.swap(lru);
+        }
+        // Destroy cached entries outside the cache mutex.
+        doomed.clear();
+    }
+
+    VectorPotentialCacheStats stats() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return VectorPotentialCacheStats{hits, misses, lru.size()};
+    }
+};
+
+VpLruCache &vp_cache() noexcept
+{
+    static VpLruCache cache;
+    return cache;
+}
+
+std::shared_ptr<CachedVpEntry> build_cached_vp_entry(
+    const mfem::Mesh &input_mesh,
+    const MeshBounds &bounds,
+    const VectorPotentialOptions &options)
+{
+    auto entry = std::make_shared<CachedVpEntry>();
+    entry->owned_mesh = std::make_unique<mfem::Mesh>(input_mesh);
+    entry->bounds = bounds;
+    mfem::Mesh &mesh = *entry->owned_mesh;
+
+    entry->nd_fec = std::make_unique<mfem::ND_FECollection>(1, 3);
+    entry->h1_fec = std::make_unique<mfem::H1_FECollection>(1, 3);
+    entry->nd_space = std::make_unique<mfem::FiniteElementSpace>(&mesh, entry->nd_fec.get());
+    entry->h1_space = std::make_unique<mfem::FiniteElementSpace>(&mesh, entry->h1_fec.get());
+
+    const int nd_dofs = entry->nd_space->GetVSize();
+    const int h1_dofs = entry->h1_space->GetVSize();
+    require(nd_dofs > 0 && h1_dofs > 0,
+        "OE-F2 assembled an empty exact-sequence space");
+    require(nd_dofs <= options.maximum_nd_dofs,
+        "OE-F2 ND system exceeds the bounded CPU reference size");
+    require(h1_dofs <= options.maximum_h1_dofs,
+        "OE-F2 H1 system exceeds the bounded CPU reference size");
+    require(nd_dofs <= std::numeric_limits<int>::max() - h1_dofs,
+        "OE-F2 mixed system dimension overflows 32-bit int");
+    entry->nd_dofs = nd_dofs;
+    entry->h1_dofs = h1_dofs;
+    entry->block_size = nd_dofs + h1_dofs;
+
+    entry->inverse_mu0_coeff = std::make_unique<mfem::ConstantCoefficient>(1.0 / options.mu0_si);
+    entry->curl_form = std::make_unique<mfem::BilinearForm>(entry->nd_space.get());
+    entry->curl_form->AddDomainIntegrator(
+        new mfem::CurlCurlIntegrator(*entry->inverse_mu0_coeff));
+    entry->curl_form->Assemble();
+    entry->curl_form->Finalize();
+
+    entry->gradient_form = std::make_unique<mfem::MixedBilinearForm>(
+        entry->h1_space.get(), entry->nd_space.get());
+    entry->gradient_form->AddDomainIntegrator(
+        new mfem::MixedVectorGradientIntegrator());
+    entry->gradient_form->Assemble();
+    entry->gradient_form->Finalize();
+
+    const mfem::SparseMatrix &curl_matrix = entry->curl_form->SpMat();
+    const mfem::SparseMatrix &gradient_matrix = entry->gradient_form->SpMat();
+    require(curl_matrix.Height() == nd_dofs &&
+            curl_matrix.Width() == nd_dofs,
+        "OE-F2 curl block has an unexpected dimension");
+    require(gradient_matrix.Height() == nd_dofs &&
+            gradient_matrix.Width() == h1_dofs,
+        "OE-F2 gradient block has an unexpected dimension");
+
+    mfem::Array<int> essential_nd;
+    mfem::Array<int> essential_h1;
+    entry->nd_space->GetBoundaryTrueDofs(essential_nd);
+    entry->h1_space->GetBoundaryTrueDofs(essential_h1);
+    entry->essential_nd_count = essential_nd.Size();
+    entry->essential_h1_count = essential_h1.Size();
+
+    entry->essential_nd_mask.assign(static_cast<std::size_t>(nd_dofs), false);
+    entry->essential_h1_mask.assign(static_cast<std::size_t>(h1_dofs), false);
+    for (int index = 0; index < essential_nd.Size(); ++index) {
+        const int dof = essential_nd[index];
+        require(dof >= 0 && dof < nd_dofs, "OE-F2 essential ND DOF is out of range");
+        entry->essential_nd_mask[static_cast<std::size_t>(dof)] = true;
+    }
+    for (int index = 0; index < essential_h1.Size(); ++index) {
+        const int dof = essential_h1[index];
+        require(dof >= 0 && dof < h1_dofs, "OE-F2 essential H1 DOF is out of range");
+        entry->essential_h1_mask[static_cast<std::size_t>(dof)] = true;
+    }
+
+    entry->nd_full_to_int.assign(static_cast<std::size_t>(nd_dofs), -1);
+    entry->nd_int_to_full.reserve(static_cast<std::size_t>(nd_dofs));
+    for (int dof = 0; dof < nd_dofs; ++dof) {
+        if (!entry->essential_nd_mask[static_cast<std::size_t>(dof)]) {
+            entry->nd_full_to_int[static_cast<std::size_t>(dof)] =
+                static_cast<int>(entry->nd_int_to_full.size());
+            entry->nd_int_to_full.push_back(dof);
+        }
+    }
+
+    entry->h1_full_to_int.assign(static_cast<std::size_t>(h1_dofs), -1);
+    entry->h1_int_to_full.reserve(static_cast<std::size_t>(h1_dofs));
+    for (int dof = 0; dof < h1_dofs; ++dof) {
+        if (!entry->essential_h1_mask[static_cast<std::size_t>(dof)]) {
+            entry->h1_full_to_int[static_cast<std::size_t>(dof)] =
+                static_cast<int>(entry->h1_int_to_full.size());
+            entry->h1_int_to_full.push_back(dof);
+        }
+    }
+
+    const int n_nd_int = static_cast<int>(entry->nd_int_to_full.size());
+    const int n_h1_int = static_cast<int>(entry->h1_int_to_full.size());
+
+    if (n_nd_int == 0) {
+        entry->regime = CachedSolverRegime::TrivialZeroInterior;
+    } else if (n_h1_int == 0) {
+        entry->regime = CachedSolverRegime::SpdInteriorOnly;
+        entry->spd_alpha_a = options.mu0_si * bounds.diameter;
+        const mfem::SparseMatrix k_scaled = extract_submatrix_csr(
+            curl_matrix, entry->nd_int_to_full, entry->nd_full_to_int, n_nd_int,
+            entry->spd_alpha_a);
+
+        SparseSolveConfig spd_cfg;
+        spd_cfg.kind = SparseMatrixKind::Spd;
+        spd_cfg.execution_target = options.execution_target;
+        spd_cfg.cpu_backend = options.cpu_backend;
+        spd_cfg.relative_tolerance =
+            std::clamp(0.1 * options.relative_tolerance, 1.0e-13, 1.0e-12);
+        spd_cfg.absolute_tolerance = 0.0;
+        spd_cfg.maximum_iterations = std::min(100000, std::max(2000, n_nd_int * 4));
+        spd_cfg.max_refinement_sweeps = 2;
+
+        entry->spd_solver = std::make_unique<SparseLinearSolver>(k_scaled, spd_cfg);
+    } else {
+        const mfem::SparseMatrix k_curl_int = extract_submatrix_csr(
+            curl_matrix, entry->nd_int_to_full, entry->nd_full_to_int, n_nd_int, 1.0);
+        const mfem::SparseMatrix g_int = extract_submatrix_csr(
+            gradient_matrix, entry->nd_int_to_full, entry->h1_full_to_int, n_h1_int, 1.0);
+        const double beta = compute_saddle_point_equilibration_beta(k_curl_int, g_int);
+        entry->saddle_beta = beta;
+
+        if (options.execution_target == SparseExecutionTarget::GpuCudss) {
+            entry->saddle_direct_solver = build_cached_direct_saddle_solver(
+                k_curl_int, g_int, beta, options.relative_tolerance,
+                SparseExecutionTarget::GpuCudss, options.cpu_backend,
+                /*allow_failure_return=*/false);
+            entry->regime = CachedSolverRegime::DirectSaddlePoint;
+        } else {
+            switch (options.cpu_backend) {
+            case SparseCpuBackendPolicy::PetscMumps:
+                entry->saddle_direct_solver = build_cached_direct_saddle_solver(
+                    k_curl_int, g_int, beta, options.relative_tolerance,
+                    SparseExecutionTarget::Cpu, SparseCpuBackendPolicy::PetscMumps,
+                    /*allow_failure_return=*/false);
+                entry->regime = CachedSolverRegime::DirectSaddlePoint;
+                break;
+            case SparseCpuBackendPolicy::Hypre: {
+#if FULLMAG_OEF2_HAS_MPI
+                std::string hypre_reason;
+                if (!build_cached_hypre_saddle(
+                        mesh, bounds, *entry->nd_fec, *entry->nd_space, *entry->h1_space,
+                        curl_matrix, gradient_matrix,
+                        entry->essential_nd_mask, entry->essential_h1_mask,
+                        options.mu0_si, beta, entry->hypre_saddle, hypre_reason)) {
+                    throw std::runtime_error(
+                        "OE-F2 explicit Hypre AMS+BoomerAMG backend unavailable: " +
+                        hypre_reason);
+                }
+                entry->regime = CachedSolverRegime::HypreAmsSaddlePoint;
+                break;
+#else
+                throw std::runtime_error(
+                    "OE-F2 explicit Hypre AMS+BoomerAMG backend unavailable "
+                    "(MFEM_USE_MPI off or FULLMAG_OET0_DISABLE_MPI=1)");
+#endif
+            }
+            case SparseCpuBackendPolicy::MfemSerial:
+                entry->serial_saddle = build_cached_serial_saddle(
+                    bounds, *entry->nd_space, *entry->h1_space,
+                    curl_matrix, gradient_matrix,
+                    entry->essential_nd_mask, entry->essential_h1_mask,
+                    options.mu0_si, beta);
+                entry->regime = CachedSolverRegime::MfemSerialSaddlePoint;
+                break;
+            case SparseCpuBackendPolicy::Auto: {
+                bool built = false;
+#if FULLMAG_OEF2_HAS_PETSC
+                entry->saddle_direct_solver = build_cached_direct_saddle_solver(
+                    k_curl_int, g_int, beta, options.relative_tolerance,
+                    SparseExecutionTarget::Cpu, SparseCpuBackendPolicy::PetscMumps,
+                    /*allow_failure_return=*/true);
+                if (entry->saddle_direct_solver != nullptr) {
+                    entry->regime = CachedSolverRegime::DirectSaddlePoint;
+                    built = true;
+                }
+#endif
+#if FULLMAG_OEF2_HAS_MPI
+                if (!built) {
+                    std::string hypre_reason;
+                    if (build_cached_hypre_saddle(
+                            mesh, bounds, *entry->nd_fec, *entry->nd_space, *entry->h1_space,
+                            curl_matrix, gradient_matrix,
+                            entry->essential_nd_mask, entry->essential_h1_mask,
+                            options.mu0_si, beta, entry->hypre_saddle, hypre_reason)) {
+                        entry->regime = CachedSolverRegime::HypreAmsSaddlePoint;
+                        built = true;
+                    }
+                }
+#endif
+                if (!built) {
+                    entry->serial_saddle = build_cached_serial_saddle(
+                        bounds, *entry->nd_space, *entry->h1_space,
+                        curl_matrix, gradient_matrix,
+                        entry->essential_nd_mask, entry->essential_h1_mask,
+                        options.mu0_si, beta);
+                    entry->regime = CachedSolverRegime::MfemSerialSaddlePoint;
+                }
+                break;
+            }
+            }
+        }
+    }
+
+    // Compatible exact-sequence curl and divergence operators.
+    entry->rt_fec = std::make_unique<mfem::RT_FECollection>(0, 3);
+    entry->rt_space = std::make_unique<mfem::FiniteElementSpace>(&mesh, entry->rt_fec.get());
+    entry->curl_to_rt = std::make_unique<mfem::DiscreteLinearOperator>(
+        entry->nd_space.get(), entry->rt_space.get());
+    entry->curl_to_rt->AddDomainInterpolator(new mfem::CurlInterpolator());
+    entry->curl_to_rt->Assemble();
+    entry->curl_to_rt->Finalize();
+
+    entry->l2_fec = std::make_unique<mfem::L2_FECollection>(0, 3);
+    entry->l2_space = std::make_unique<mfem::FiniteElementSpace>(&mesh, entry->l2_fec.get());
+    entry->divergence = std::make_unique<mfem::DiscreteLinearOperator>(
+        entry->rt_space.get(), entry->l2_space.get());
+    entry->divergence->AddDomainInterpolator(new mfem::DivergenceInterpolator());
+    entry->divergence->Assemble();
+    entry->divergence->Finalize();
+
+    // H1 nodal-projection mass matrix & factor-once SPD solver.
+    entry->scalar_h1_space = std::make_unique<mfem::FiniteElementSpace>(
+        &mesh, entry->h1_fec.get(), 1, mfem::Ordering::byNODES);
+    const int scalar_dofs = entry->scalar_h1_space->GetVSize();
+    require(scalar_dofs == mesh.GetNV(),
+        "OE-F2 nodal projection requires a P1 H1 space with one DOF per vertex");
+
+    const double vol_scale = bounds.diameter * bounds.diameter * bounds.diameter;
+    require(std::isfinite(vol_scale) && vol_scale > 0.0,
+        "OE-F2 mesh volume scale must be finite and positive");
+    entry->proj_vol_scale = vol_scale;
+    entry->proj_inv_vol_scale = 1.0 / vol_scale;
+
+    entry->mass_scale_coeff = std::make_unique<mfem::ConstantCoefficient>(
+        entry->proj_inv_vol_scale);
+    entry->mass_form = std::make_unique<mfem::BilinearForm>(entry->scalar_h1_space.get());
+    entry->mass_form->AddDomainIntegrator(
+        new mfem::MassIntegrator(*entry->mass_scale_coeff));
+    entry->mass_form->Assemble();
+    entry->mass_form->Finalize();
+
+    const double proj_rel_tol = std::max(options.relative_tolerance, 1.0e-12);
+    SparseSolveConfig mass_config;
+    mass_config.kind = SparseMatrixKind::Spd;
+    mass_config.execution_target = options.execution_target;
+    mass_config.cpu_backend = options.cpu_backend;
+    mass_config.relative_tolerance = std::clamp(0.1 * proj_rel_tol, 1.0e-13, 1.0e-12);
+    mass_config.absolute_tolerance = 0.0;
+    mass_config.maximum_iterations = std::min(20000, std::max(2000, scalar_dofs * 2));
+    mass_config.max_refinement_sweeps = 2;
+
+    entry->mass_solver = std::make_unique<SparseLinearSolver>(
+        entry->mass_form->SpMat(), mass_config);
+
+    return entry;
+}
+
+std::vector<double> project_compatible_h_to_nodes_cached(
+    CachedVpEntry &entry,
     const mfem::Vector &compatible_h,
-    const mfem::H1_FECollection &h1_fec,
-    double mesh_diameter,
     double relative_tolerance,
-    SparseExecutionTarget execution_target,
-    SparseCpuBackendPolicy cpu_backend,
     double &maximum_residual)
 {
-    mfem::GridFunction rt_h(const_cast<mfem::FiniteElementSpace *>(&rt_space));
+    mfem::Mesh &mesh = *entry.owned_mesh;
+    mfem::GridFunction rt_h(entry.rt_space.get());
     require(rt_h.Size() == compatible_h.Size(),
         "OE-F2 compatible H coefficient count does not match RT0 space");
     rt_h = compatible_h;
 
-    mfem::FiniteElementSpace scalar_space(
-        const_cast<mfem::Mesh *>(&mesh), &h1_fec, 1,
-        mfem::Ordering::byNODES);
+    mfem::FiniteElementSpace &scalar_space = *entry.scalar_h1_space;
     const int scalar_dofs = scalar_space.GetVSize();
-    require(scalar_dofs == mesh.GetNV(),
-        "OE-F2 nodal projection requires a P1 H1 space with one DOF per vertex");
-
-    // Scale M_H1 and RHS by L^{-3} so the SPD mass matrix entries stay O(1)
-    // across nanometer and macroscopic meshes while solving the exact same system.
-    const double vol_scale = mesh_diameter * mesh_diameter * mesh_diameter;
-    require(std::isfinite(vol_scale) && vol_scale > 0.0,
-        "OE-F2 mesh volume scale must be finite and positive");
-    const double inv_vol_scale = 1.0 / vol_scale;
-
-    mfem::ConstantCoefficient mass_scale_coeff(inv_vol_scale);
-    mfem::BilinearForm mass(&scalar_space);
-    mass.AddDomainIntegrator(new mfem::MassIntegrator(mass_scale_coeff));
-    mass.Assemble();
-    mass.Finalize();
+    const double vol_scale = entry.proj_vol_scale;
+    const double inv_vol_scale = entry.proj_inv_vol_scale;
 
     // Single-pass element/quadrature assembly for all three Cartesian RHS vectors.
     std::array<mfem::Vector, 3> rhs_components;
@@ -1201,8 +1878,7 @@ std::vector<double> project_compatible_h_to_nodes(
     mfem::Vector h_value(3);
     for (int element = 0; element < mesh.GetNE(); ++element) {
         const mfem::FiniteElement *fe = scalar_space.GetFE(element);
-        mfem::ElementTransformation *tr =
-            const_cast<mfem::Mesh &>(mesh).GetElementTransformation(element);
+        mfem::ElementTransformation *tr = mesh.GetElementTransformation(element);
         scalar_space.GetElementDofs(element, element_dofs);
         const int nd = fe->GetDof();
         shape.SetSize(nd);
@@ -1230,18 +1906,6 @@ std::vector<double> project_compatible_h_to_nodes(
         }
     }
 
-    // Factor-once sparse SPD solver reused across all three Cartesian components.
-    SparseSolveConfig mass_config;
-    mass_config.kind = SparseMatrixKind::Spd;
-    mass_config.execution_target = execution_target;
-    mass_config.cpu_backend = cpu_backend;
-    mass_config.relative_tolerance = std::clamp(0.1 * relative_tolerance, 1.0e-13, 1.0e-12);
-    mass_config.absolute_tolerance = 0.0;
-    mass_config.maximum_iterations = std::min(20000, std::max(2000, scalar_dofs * 2));
-    mass_config.max_refinement_sweeps = 2;
-
-    SparseLinearSolver mass_solver(mass.SpMat(), mass_config);
-
     mfem::Vector solution(scalar_dofs);
     mfem::Vector residual(scalar_dofs);
     std::vector<double> nodal(static_cast<std::size_t>(scalar_dofs) * 3u, 0.0);
@@ -1249,7 +1913,7 @@ std::vector<double> project_compatible_h_to_nodes(
     for (int component = 0; component < 3; ++component) {
         const mfem::Vector &rhs = rhs_components[static_cast<std::size_t>(component)];
         solution = 0.0;
-        const auto stats = mass_solver.solve(rhs, solution, 0.0);
+        const auto stats = entry.mass_solver->solve(rhs, solution, 0.0);
         if (!stats.converged) {
             std::ostringstream message;
             message.setf(std::ios::scientific);
@@ -1258,7 +1922,7 @@ std::vector<double> project_compatible_h_to_nodes(
                     << ") did not converge: rel_res=" << stats.independent_relative_residual;
             throw std::invalid_argument(message.str());
         }
-        mass.Mult(solution, residual);
+        entry.mass_form->Mult(solution, residual);
         residual -= rhs;
         const double scaled_res_norm = residual.Norml2();
         const double scaled_rhs_norm = rhs.Norml2();
@@ -1298,94 +1962,36 @@ VectorPotentialResult VectorPotentialSolver::Evaluate(
     validate_options(options, mesh, source);
     const MeshBounds bounds = compute_mesh_bounds(mesh);
 
-    mfem::ND_FECollection nd_fec(1, 3);
-    mfem::H1_FECollection h1_fec(1, 3);
-    mfem::FiniteElementSpace nd_space(
-        const_cast<mfem::Mesh *>(&mesh), &nd_fec);
-    mfem::FiniteElementSpace h1_space(
-        const_cast<mfem::Mesh *>(&mesh), &h1_fec);
-    const int nd_dofs = nd_space.GetVSize();
-    const int h1_dofs = h1_space.GetVSize();
-    require(nd_dofs > 0 && h1_dofs > 0,
-        "OE-F2 assembled an empty exact-sequence space");
+    // Serialize across distinct cache keys so concurrent threads never invoke
+    // MPI/HYPRE/PETSc/cuDSS simultaneously or race with cache invalidation.
+    std::lock_guard<std::mutex> global_eval_lock(vp_eval_mutex());
+
+    const VpCacheKey key = make_cache_key(mesh, options);
+    std::shared_ptr<CachedVpEntry> entry = vp_cache().find(key);
+    if (entry == nullptr) {
+        entry = build_cached_vp_entry(mesh, bounds, options);
+        vp_cache().insert(key, entry);
+    }
+
+    const int nd_dofs = entry->nd_dofs;
+    const int h1_dofs = entry->h1_dofs;
+    const int block_size = entry->block_size;
     require(nd_dofs <= options.maximum_nd_dofs,
         "OE-F2 ND system exceeds the bounded CPU reference size");
     require(h1_dofs <= options.maximum_h1_dofs,
         "OE-F2 H1 system exceeds the bounded CPU reference size");
-    require(nd_dofs <= std::numeric_limits<int>::max() - h1_dofs,
-        "OE-F2 mixed system dimension overflows 32-bit int");
-    const int block_size = nd_dofs + h1_dofs;
 
-    mfem::ConstantCoefficient inverse_mu0(1.0 / options.mu0_si);
-    mfem::BilinearForm curl_form(&nd_space);
-    curl_form.AddDomainIntegrator(
-        new mfem::CurlCurlIntegrator(inverse_mu0));
-    curl_form.Assemble();
-    curl_form.Finalize();
-
-    mfem::MixedBilinearForm gradient_form(&h1_space, &nd_space);
-    gradient_form.AddDomainIntegrator(
-        new mfem::MixedVectorGradientIntegrator());
-    gradient_form.Assemble();
-    gradient_form.Finalize();
+    std::lock_guard<std::mutex> eval_lock(entry->eval_mutex);
 
     mfem::VectorGridFunctionCoefficient current_coefficient(&source.field());
-    mfem::LinearForm current_load(&nd_space);
+    mfem::LinearForm current_load(entry->nd_space.get());
     current_load.AddDomainIntegrator(
         new mfem::VectorFEDomainLFIntegrator(current_coefficient));
     current_load.Assemble();
 
-    const mfem::SparseMatrix &curl_matrix = curl_form.SpMat();
-    const mfem::SparseMatrix &gradient_matrix = gradient_form.SpMat();
-    require(curl_matrix.Height() == nd_dofs &&
-            curl_matrix.Width() == nd_dofs,
-        "OE-F2 curl block has an unexpected dimension");
-    require(gradient_matrix.Height() == nd_dofs &&
-            gradient_matrix.Width() == h1_dofs,
-        "OE-F2 gradient block has an unexpected dimension");
-
-    mfem::Array<int> essential_nd;
-    mfem::Array<int> essential_h1;
-    nd_space.GetBoundaryTrueDofs(essential_nd);
-    h1_space.GetBoundaryTrueDofs(essential_h1);
-
-    std::vector<bool> essential_nd_mask(static_cast<std::size_t>(nd_dofs), false);
-    std::vector<bool> essential_h1_mask(static_cast<std::size_t>(h1_dofs), false);
-    for (int index = 0; index < essential_nd.Size(); ++index) {
-        const int dof = essential_nd[index];
-        require(dof >= 0 && dof < nd_dofs, "OE-F2 essential ND DOF is out of range");
-        essential_nd_mask[static_cast<std::size_t>(dof)] = true;
-    }
-    for (int index = 0; index < essential_h1.Size(); ++index) {
-        const int dof = essential_h1[index];
-        require(dof >= 0 && dof < h1_dofs, "OE-F2 essential H1 DOF is out of range");
-        essential_h1_mask[static_cast<std::size_t>(dof)] = true;
-    }
-
-    std::vector<int> nd_full_to_int(static_cast<std::size_t>(nd_dofs), -1);
-    std::vector<int> nd_int_to_full;
-    nd_int_to_full.reserve(static_cast<std::size_t>(nd_dofs));
-    for (int dof = 0; dof < nd_dofs; ++dof) {
-        if (!essential_nd_mask[static_cast<std::size_t>(dof)]) {
-            nd_full_to_int[static_cast<std::size_t>(dof)] =
-                static_cast<int>(nd_int_to_full.size());
-            nd_int_to_full.push_back(dof);
-        }
-    }
-
-    std::vector<int> h1_full_to_int(static_cast<std::size_t>(h1_dofs), -1);
-    std::vector<int> h1_int_to_full;
-    h1_int_to_full.reserve(static_cast<std::size_t>(h1_dofs));
-    for (int dof = 0; dof < h1_dofs; ++dof) {
-        if (!essential_h1_mask[static_cast<std::size_t>(dof)]) {
-            h1_full_to_int[static_cast<std::size_t>(dof)] =
-                static_cast<int>(h1_int_to_full.size());
-            h1_int_to_full.push_back(dof);
-        }
-    }
-
-    const int n_nd_int = static_cast<int>(nd_int_to_full.size());
-    const int n_h1_int = static_cast<int>(h1_int_to_full.size());
+    const mfem::SparseMatrix &curl_matrix = entry->curl_form->SpMat();
+    const mfem::SparseMatrix &gradient_matrix = entry->gradient_form->SpMat();
+    const int n_nd_int = static_cast<int>(entry->nd_int_to_full.size());
 
     mfem::Vector a_dofs(nd_dofs);
     mfem::Vector p_dofs(h1_dofs);
@@ -1393,36 +1999,22 @@ VectorPotentialResult VectorPotentialSolver::Evaluate(
     p_dofs = 0.0;
     LinearSolveOutcome linear_outcome{};
 
-    if (n_nd_int == 0) {
+    switch (entry->regime) {
+    case CachedSolverRegime::TrivialZeroInterior:
         // Every ND edge lies on the essential boundary; A == 0, p == 0 identically.
         linear_outcome.resolved_solver = "trivial_zero_interior";
         linear_outcome.iterations = 0;
         linear_outcome.solve_ms = 0.0;
-    } else if (n_h1_int == 0) {
-        // Coarse mesh with no interior H1 vertices: no gradient nullspace modes,
-        // so K_curl_int is strictly SPD and p == 0 identically.
+        break;
+    case CachedSolverRegime::SpdInteriorOnly: {
         const auto start = SteadyClock::now();
-        const double alpha_a = options.mu0_si * bounds.diameter;
-        const mfem::SparseMatrix k_scaled = extract_submatrix_csr(
-            curl_matrix, nd_int_to_full, nd_full_to_int, n_nd_int, alpha_a);
         mfem::Vector f_scaled(n_nd_int);
         for (int i = 0; i < n_nd_int; ++i) {
-            f_scaled[i] = alpha_a * current_load[nd_int_to_full[static_cast<std::size_t>(i)]];
+            f_scaled[i] = entry->spd_alpha_a *
+                current_load[entry->nd_int_to_full[static_cast<std::size_t>(i)]];
         }
-
-        SparseSolveConfig spd_cfg;
-        spd_cfg.kind = SparseMatrixKind::Spd;
-        spd_cfg.execution_target = options.execution_target;
-        spd_cfg.cpu_backend = options.cpu_backend;
-        spd_cfg.relative_tolerance =
-            std::clamp(0.1 * options.relative_tolerance, 1.0e-13, 1.0e-12);
-        spd_cfg.absolute_tolerance = 0.0;
-        spd_cfg.maximum_iterations = std::min(100000, std::max(2000, n_nd_int * 4));
-        spd_cfg.max_refinement_sweeps = 2;
-
-        SparseLinearSolver spd_solver(k_scaled, spd_cfg);
         mfem::Vector a_int(n_nd_int);
-        const auto stats = spd_solver.solve(f_scaled, a_int, 0.0);
+        const auto stats = entry->spd_solver->solve(f_scaled, a_int, 0.0);
         if (!stats.converged) {
             std::ostringstream message;
             message.setf(std::ios::scientific);
@@ -1432,93 +2024,77 @@ VectorPotentialResult VectorPotentialSolver::Evaluate(
             throw std::runtime_error(message.str());
         }
         for (int i = 0; i < n_nd_int; ++i) {
-            a_dofs[nd_int_to_full[static_cast<std::size_t>(i)]] = a_int[i];
+            a_dofs[entry->nd_int_to_full[static_cast<std::size_t>(i)]] = a_int[i];
         }
         linear_outcome.resolved_solver = stats.resolved_solver;
         linear_outcome.iterations = stats.iterations;
         linear_outcome.solve_ms = elapsed_ms(start);
-    } else {
-        // Genuine mixed saddle-point solve on interior (n_nd_int > 0, n_h1_int > 0)
-        // with symmetric block equilibration beta = d_K / g_rms.
-        const mfem::SparseMatrix k_curl_int = extract_submatrix_csr(
-            curl_matrix, nd_int_to_full, nd_full_to_int, n_nd_int, 1.0);
-        const mfem::SparseMatrix g_int = extract_submatrix_csr(
-            gradient_matrix, nd_int_to_full, h1_full_to_int, n_h1_int, 1.0);
-        const double beta = compute_saddle_point_equilibration_beta(k_curl_int, g_int);
-
-        if (options.execution_target == SparseExecutionTarget::GpuCudss) {
-            solve_saddle_point_direct_equilibrated(
-                k_curl_int, g_int, nd_int_to_full, h1_int_to_full, current_load,
-                nd_dofs, h1_dofs, beta, options.relative_tolerance,
-                SparseExecutionTarget::GpuCudss, options.cpu_backend,
-                /*allow_failure_return=*/false, a_dofs, p_dofs, linear_outcome);
-        } else {
-            switch (options.cpu_backend) {
-            case SparseCpuBackendPolicy::PetscMumps:
-                solve_saddle_point_direct_equilibrated(
-                    k_curl_int, g_int, nd_int_to_full, h1_int_to_full, current_load,
-                    nd_dofs, h1_dofs, beta, options.relative_tolerance,
-                    SparseExecutionTarget::Cpu, SparseCpuBackendPolicy::PetscMumps,
-                    /*allow_failure_return=*/false, a_dofs, p_dofs, linear_outcome);
-                break;
-            case SparseCpuBackendPolicy::Hypre: {
+        break;
+    }
+    case CachedSolverRegime::DirectSaddlePoint: {
+        const bool allow_fallback =
+            options.execution_target == SparseExecutionTarget::Cpu &&
+            options.cpu_backend == SparseCpuBackendPolicy::Auto;
+        const bool solved = solve_cached_direct_saddle(
+            *entry->saddle_direct_solver,
+            entry->nd_int_to_full, entry->h1_int_to_full, current_load,
+            nd_dofs, h1_dofs, entry->saddle_beta,
+            allow_fallback, a_dofs, p_dofs, linear_outcome);
+        if (!solved) {
+            // Runtime Auto fallback if direct solve ever failed to converge on a new RHS.
+            bool recovered = false;
 #if FULLMAG_OEF2_HAS_MPI
+            if (entry->hypre_saddle == nullptr) {
                 std::string hypre_reason;
-                if (!try_solve_saddle_point_hypre_ams(
-                        mesh, bounds, nd_fec, nd_space, h1_space,
-                        curl_matrix, gradient_matrix, current_load,
-                        essential_nd_mask, essential_h1_mask,
-                        options.mu0_si, beta, options.relative_tolerance,
-                        a_dofs, p_dofs, linear_outcome, hypre_reason)) {
-                    throw std::runtime_error(
-                        "OE-F2 explicit Hypre AMS+BoomerAMG backend unavailable: " +
-                        hypre_reason);
-                }
-                break;
-#else
-                throw std::runtime_error(
-                    "OE-F2 explicit Hypre AMS+BoomerAMG backend unavailable "
-                    "(MFEM_USE_MPI off or FULLMAG_OET0_DISABLE_MPI=1)");
-#endif
+                (void)build_cached_hypre_saddle(
+                    *entry->owned_mesh, entry->bounds,
+                    *entry->nd_fec, *entry->nd_space, *entry->h1_space,
+                    curl_matrix, gradient_matrix,
+                    entry->essential_nd_mask, entry->essential_h1_mask,
+                    options.mu0_si, entry->saddle_beta,
+                    entry->hypre_saddle, hypre_reason);
             }
-            case SparseCpuBackendPolicy::MfemSerial:
-                solve_saddle_point_mfem_serial(
-                    bounds, nd_space, h1_space, curl_matrix, gradient_matrix,
-                    current_load, essential_nd_mask, essential_h1_mask,
-                    options.mu0_si, beta, options.relative_tolerance,
-                    a_dofs, p_dofs, linear_outcome);
-                break;
-            case SparseCpuBackendPolicy::Auto: {
-                bool solved = false;
-#if FULLMAG_OEF2_HAS_PETSC
-                solved = solve_saddle_point_direct_equilibrated(
-                    k_curl_int, g_int, nd_int_to_full, h1_int_to_full, current_load,
-                    nd_dofs, h1_dofs, beta, options.relative_tolerance,
-                    SparseExecutionTarget::Cpu, SparseCpuBackendPolicy::PetscMumps,
-                    /*allow_failure_return=*/true, a_dofs, p_dofs, linear_outcome);
-#endif
-#if FULLMAG_OEF2_HAS_MPI
-                if (!solved) {
-                    std::string hypre_reason;
-                    solved = try_solve_saddle_point_hypre_ams(
-                        mesh, bounds, nd_fec, nd_space, h1_space,
-                        curl_matrix, gradient_matrix, current_load,
-                        essential_nd_mask, essential_h1_mask,
-                        options.mu0_si, beta, options.relative_tolerance,
-                        a_dofs, p_dofs, linear_outcome, hypre_reason);
-                }
-#endif
-                if (!solved) {
-                    solve_saddle_point_mfem_serial(
-                        bounds, nd_space, h1_space, curl_matrix, gradient_matrix,
-                        current_load, essential_nd_mask, essential_h1_mask,
-                        options.mu0_si, beta, options.relative_tolerance,
-                        a_dofs, p_dofs, linear_outcome);
-                }
-                break;
+            if (entry->hypre_saddle != nullptr) {
+                solve_cached_hypre_saddle(
+                    *entry->hypre_saddle, current_load,
+                    entry->essential_nd_mask, entry->essential_h1_mask,
+                    options.relative_tolerance, a_dofs, p_dofs, linear_outcome);
+                recovered = true;
             }
+#endif
+            if (!recovered) {
+                if (entry->serial_saddle == nullptr) {
+                    entry->serial_saddle = build_cached_serial_saddle(
+                        entry->bounds, *entry->nd_space, *entry->h1_space,
+                        curl_matrix, gradient_matrix,
+                        entry->essential_nd_mask, entry->essential_h1_mask,
+                        options.mu0_si, entry->saddle_beta);
+                }
+                solve_cached_serial_saddle(
+                    *entry->serial_saddle, current_load,
+                    entry->essential_nd_mask, entry->essential_h1_mask,
+                    options.relative_tolerance, a_dofs, p_dofs, linear_outcome);
             }
         }
+        break;
+    }
+    case CachedSolverRegime::HypreAmsSaddlePoint:
+#if FULLMAG_OEF2_HAS_MPI
+        solve_cached_hypre_saddle(
+            *entry->hypre_saddle, current_load,
+            entry->essential_nd_mask, entry->essential_h1_mask,
+            options.relative_tolerance, a_dofs, p_dofs, linear_outcome);
+        break;
+#else
+        throw std::runtime_error(
+            "OE-F2 Hypre AMS+BoomerAMG regime selected without MPI support");
+#endif
+    case CachedSolverRegime::MfemSerialSaddlePoint:
+        solve_cached_serial_saddle(
+            *entry->serial_saddle, current_load,
+            entry->essential_nd_mask, entry->essential_h1_mask,
+            options.relative_tolerance, a_dofs, p_dofs, linear_outcome);
+        break;
     }
 
     for (int index = 0; index < nd_dofs; ++index) {
@@ -1538,7 +2114,7 @@ VectorPotentialResult VectorPotentialSolver::Evaluate(
     gradient_matrix.AddMult(p_dofs, first_block);
     first_block -= current_load;
     for (int row = 0; row < nd_dofs; ++row) {
-        if (essential_nd_mask[static_cast<std::size_t>(row)]) {
+        if (entry->essential_nd_mask[static_cast<std::size_t>(row)]) {
             first_block[row] = 0.0;
         }
     }
@@ -1546,30 +2122,16 @@ VectorPotentialResult VectorPotentialSolver::Evaluate(
     mfem::Vector constraint_block(h1_dofs);
     gradient_matrix.MultTranspose(a_dofs, constraint_block);
     for (int row = 0; row < h1_dofs; ++row) {
-        if (essential_h1_mask[static_cast<std::size_t>(row)]) {
+        if (entry->essential_h1_mask[static_cast<std::size_t>(row)]) {
             constraint_block[row] = 0.0;
         }
     }
 
-    mfem::RT_FECollection rt_fec(0, 3);
-    mfem::FiniteElementSpace rt_space(
-        const_cast<mfem::Mesh *>(&mesh), &rt_fec);
-    mfem::DiscreteLinearOperator curl_to_rt(&nd_space, &rt_space);
-    curl_to_rt.AddDomainInterpolator(new mfem::CurlInterpolator());
-    curl_to_rt.Assemble();
-    curl_to_rt.Finalize();
-    mfem::Vector compatible_b(rt_space.GetVSize());
-    curl_to_rt.Mult(a_dofs, compatible_b);
+    mfem::Vector compatible_b(entry->rt_space->GetVSize());
+    entry->curl_to_rt->Mult(a_dofs, compatible_b);
 
-    mfem::L2_FECollection l2_fec(0, 3);
-    mfem::FiniteElementSpace l2_space(
-        const_cast<mfem::Mesh *>(&mesh), &l2_fec);
-    mfem::DiscreteLinearOperator divergence(&rt_space, &l2_space);
-    divergence.AddDomainInterpolator(new mfem::DivergenceInterpolator());
-    divergence.Assemble();
-    divergence.Finalize();
-    mfem::Vector divergence_values(l2_space.GetVSize());
-    divergence.Mult(compatible_b, divergence_values);
+    mfem::Vector divergence_values(entry->l2_space->GetVSize());
+    entry->divergence->Mult(compatible_b, divergence_values);
 
     VectorPotentialResult result;
     result.a_dofs_t_m.assign(a_dofs.GetData(), a_dofs.GetData() + nd_dofs);
@@ -1586,10 +2148,9 @@ VectorPotentialResult VectorPotentialSolver::Evaluate(
 
     double nodal_projection_residual = 0.0;
     const auto projection_start = SteadyClock::now();
-    result.nodal_h_xyz_apm = project_compatible_h_to_nodes(
-        mesh, rt_space, compatible_h, h1_fec, bounds.diameter,
+    result.nodal_h_xyz_apm = project_compatible_h_to_nodes_cached(
+        *entry, compatible_h,
         std::max(options.relative_tolerance, 1.0e-12),
-        options.execution_target, options.cpu_backend,
         nodal_projection_residual);
     const double nodal_projection_ms = elapsed_ms(projection_start);
 
@@ -1597,8 +2158,8 @@ VectorPotentialResult VectorPotentialSolver::Evaluate(
     result.diagnostics.h1_dofs = h1_dofs;
     result.diagnostics.block_size = block_size;
     result.diagnostics.harmonic_count = 0;
-    result.diagnostics.essential_nd_dof_count = essential_nd.Size();
-    result.diagnostics.essential_h1_dof_count = essential_h1.Size();
+    result.diagnostics.essential_nd_dof_count = entry->essential_nd_count;
+    result.diagnostics.essential_h1_dof_count = entry->essential_h1_count;
     result.diagnostics.first_block_residual = first_block.Norml2();
     result.diagnostics.constraint_residual = constraint_block.Norml2();
     result.diagnostics.weak_ampere_residual = first_block.Norml2();
@@ -1624,6 +2185,47 @@ VectorPotentialResult VectorPotentialSolver::Evaluate(
     require(result.diagnostics.compatible_divergence_residual <= tolerance,
         "OE-F2 compatible RT0 divergence exceeds the declared tolerance");
     return result;
+}
+
+void VectorPotentialCache::Invalidate() noexcept
+{
+    try {
+        std::lock_guard<std::mutex> global_eval_lock(vp_eval_mutex());
+        vp_cache().clear();
+    } catch (...) {
+        vp_cache().clear();
+    }
+}
+
+VectorPotentialCacheStats VectorPotentialCache::Stats() noexcept
+{
+    return vp_cache().stats();
+}
+
+fullmag::fem::multiphysics::SparseExecutionTarget
+resolve_oersted_execution_target(bool force_cpu_deterministic)
+{
+    if (force_cpu_deterministic) {
+        return SparseExecutionTarget::Cpu;
+    }
+    for (const char *name : {"FULLMAG_OERSTED_FORCE_CPU", "FULLMAG_FEM_OERSTED_FORCE_CPU"}) {
+        if (const char *env = std::getenv(name)) {
+            if (env[0] == '1' && env[1] == '\0') {
+                return SparseExecutionTarget::Cpu;
+            }
+        }
+    }
+#if FULLMAG_OEF2_HAS_CUDSS
+    int device_count = 0;
+    const cudaError_t status = cudaGetDeviceCount(&device_count);
+    if (status == cudaSuccess && device_count > 0) {
+        return SparseExecutionTarget::GpuCudss;
+    }
+    if (status != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+#endif
+    return SparseExecutionTarget::Cpu;
 }
 
 } // namespace fullmag::fem::oersted

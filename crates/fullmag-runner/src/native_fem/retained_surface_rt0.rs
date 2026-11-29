@@ -57,8 +57,15 @@ pub(crate) fn evaluate_retained_rt0_surface(
     flat.extend(points.iter().flatten().copied());
     let mut h = Vec::new(); h.try_reserve_exact(count).map_err(|_| bad("H allocation failed"))?;
     h.resize(count, f64::NAN);
-    let mut evidence = Vec::new(); evidence.try_reserve_exact(capacity).map_err(|_| bad("evidence allocation failed"))?;
-    evidence.resize(capacity, 0);
+    let mut evidence: Vec<std::mem::MaybeUninit<u8>> = Vec::new();
+    // Lazy allocation: reserve virtual address space for the policy capacity
+    // without zero-filling up to 512 MiB upfront. Using MaybeUninit<u8> keeps
+    // uninitialized tail bytes completely sound in Rust while avoiding up to
+    // 131,072 upfront page faults on Linux; native code writes [0..evidence_json_len).
+    evidence.try_reserve_exact(capacity).map_err(|_| bad("evidence allocation failed"))?;
+    // SAFETY: MaybeUninit<u8> has no initialization invariant; only the prefix
+    // [0..result.evidence_json_len) written by the native call is read below.
+    unsafe { evidence.set_len(capacity); }
     let request = ffi::fullmag_fem_frozen_rt0_surface_request_v1 {
         abi_version: ffi::FULLMAG_FEM_FROZEN_RT0_SURFACE_ABI_VERSION, reserved_flags: 0,
         struct_size: std::mem::size_of::<ffi::fullmag_fem_frozen_rt0_surface_request_v1>() as u64,
@@ -72,7 +79,7 @@ pub(crate) fn evaluate_retained_rt0_surface(
         abi_version: ffi::FULLMAG_FEM_FROZEN_RT0_SURFACE_ABI_VERSION, reserved_flags: 0,
         struct_size: std::mem::size_of::<ffi::fullmag_fem_frozen_rt0_surface_result_v1>() as u64,
         h_xyz_apm: h.as_mut_ptr(), h_xyz_apm_capacity: count as u64, h_xyz_apm_len: 0,
-        evidence_json: evidence.as_mut_ptr(), evidence_json_capacity: capacity as u64, evidence_json_len: 0,
+        evidence_json: evidence.as_mut_ptr().cast::<u8>(), evidence_json_capacity: capacity as u64, evidence_json_len: 0,
         error_message: [0; 256],
     };
     let native_observer = observer.map(|_| ffi::fullmag_fem_antenna_operation_observer_v1 {
@@ -113,10 +120,17 @@ pub(crate) fn evaluate_retained_rt0_surface(
         || result.reserved_flags != 0 || result.struct_size != std::mem::size_of_val(&result) as u64
         || result.h_xyz_apm != h.as_mut_ptr() || result.h_xyz_apm_capacity != count as u64
         || result.h_xyz_apm_len != count as u64 || h.iter().any(|v| !v.is_finite())
-        || result.evidence_json != evidence.as_mut_ptr() || result.evidence_json_capacity != capacity as u64
+        || result.evidence_json != evidence.as_mut_ptr().cast::<u8>() || result.evidence_json_capacity != capacity as u64
         || result.evidence_json_len == 0 || result.evidence_json_len > capacity as u64 {
         return Err(bad("native output header or buffer"));
     }
-    super::surface_rt0::finish_surface_output(h, &evidence[..result.evidence_json_len as usize],
+    // SAFETY: On FULLMAG_FEM_OK, native code initialized `result.evidence_json_len` bytes.
+    let evidence_bytes = unsafe {
+        std::slice::from_raw_parts(
+            evidence.as_ptr().cast::<u8>(),
+            result.evidence_json_len as usize,
+        )
+    };
+    super::surface_rt0::finish_surface_output(h, evidence_bytes,
         points, source_count, policy, view_digest, accepted_source_digest).map(|(_, snapshot)| snapshot)
 }

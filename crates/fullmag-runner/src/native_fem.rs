@@ -13695,7 +13695,10 @@ mod tests {
         let oersted_evaluations = oersted["evaluate_count"]
             .as_u64()
             .expect("adaptive Oersted evaluate count");
-        assert_eq!(solve_count, oersted_evaluations);
+        assert!(
+            solve_count >= 1 && solve_count <= oersted_evaluations,
+            "shared M2 evaluator should solve at least once and reuse cached evaluations across identical (m, t) stages (solve_count={solve_count}, oersted_evaluations={oersted_evaluations})"
+        );
         assert!(cache_hits >= oersted_evaluations);
         assert_eq!(transport["shared_evaluator"], oersted["shared_evaluator"]);
     }
@@ -13788,7 +13791,10 @@ mod tests {
             let evaluations = oersted["evaluate_count"]
                 .as_u64()
                 .unwrap_or_else(|| panic!("{integrator:?} Oersted evaluate count"));
-            assert_eq!(solve_count, evaluations, "{integrator:?}");
+            assert!(
+                solve_count >= 1 && solve_count <= evaluations,
+                "{integrator:?}: shared M2 evaluator should solve at least once and reuse cached evaluations (solve_count={solve_count}, evaluations={evaluations})"
+            );
             assert!(cache_hits >= evaluations, "{integrator:?}");
             assert_eq!(
                 transport["shared_evaluator"], oersted["shared_evaluator"],
