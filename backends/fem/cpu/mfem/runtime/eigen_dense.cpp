@@ -32,7 +32,11 @@ void eigen_dense_set_reason(fullmag_fem_eigen_dense_desc *desc, const char *msg)
     }
 }
 
+} // namespace
+
 #if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_CUSOLVER
+
+namespace {
 
 struct CachedCusolverDeviceSlot {
     std::mutex use_mutex;
@@ -165,11 +169,7 @@ struct CudaDeviceBuffer {
     }
 };
 
-#endif
-
 } // namespace
-
-#if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_CUSOLVER
 
 int solve_dense_generalized_eigenproblem(fullmag_fem_eigen_dense_desc *desc) {
     if (desc == nullptr) {
