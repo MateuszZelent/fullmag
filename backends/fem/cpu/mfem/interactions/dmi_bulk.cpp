@@ -13,8 +13,12 @@
 #include "cpu/mfem/runtime/aos_field.hpp"
 #include "cpu/mfem/runtime/element_parallel_policy.hpp"
 #include "dmi_weak_residual.hpp"
+#include "gpu/cuda/interactions/dmi/dmi_csr_operator.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <vector>
 
 #if FULLMAG_HAS_MFEM_STACK
@@ -25,6 +29,64 @@
 #endif
 
 namespace fullmag::fem {
+
+namespace {
+#if FULLMAG_HAS_MFEM_STACK
+uint64_t mix_bulk_dmi_csr_key(uint64_t seed, uint64_t value) noexcept
+{
+    return seed ^ (value + 0x9e3779b97f4a7c15ULL + (seed << 6u) + (seed >> 2u));
+}
+
+uint64_t double_bits_bulk_dmi_csr(double value) noexcept
+{
+    if (value == 0.0) {
+        value = 0.0;
+    }
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+uint64_t compute_bulk_dmi_csr_fingerprint(
+    const Context &ctx,
+    const mfem::Mesh &mesh,
+    const mfem::FiniteElementSpace &fes) noexcept
+{
+    uint64_t h = 0xbb67ae8584caa73bULL;
+    h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(mesh.GetNE()));
+    h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(mesh.GetNV()));
+    h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(fes.GetNDofs()));
+    h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(ctx.mesh.n_nodes));
+    h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(ctx.mesh.n_elements));
+    h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(ctx.dmi.bulk_enabled));
+    h = mix_bulk_dmi_csr_key(h, double_bits_bulk_dmi_csr(ctx.dmi.bulk_D));
+    h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(ctx.material_fields.Dbulk_field.size()));
+    for (double v : ctx.material_fields.Dbulk_field) {
+        h = mix_bulk_dmi_csr_key(h, double_bits_bulk_dmi_csr(v));
+    }
+    h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(ctx.mesh.magnetic_element_mask.size()));
+    for (uint8_t b : ctx.mesh.magnetic_element_mask) {
+        h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(b));
+    }
+    h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(ctx.mesh.periodic_reduced_node_count));
+    h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(ctx.mesh.periodic_reduced_node.size()));
+    for (uint32_t r : ctx.mesh.periodic_reduced_node) {
+        h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(r));
+    }
+    h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(ctx.mesh.periodic_representative_nodes.size()));
+    for (uint32_t r : ctx.mesh.periodic_representative_nodes) {
+        h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(r));
+    }
+    if (!ctx.mesh.periodic_reduced_node.empty()) {
+        h = mix_bulk_dmi_csr_key(h, static_cast<uint64_t>(ctx.integration_weights.mfem_lumped_mass.size()));
+        for (double w : ctx.integration_weights.mfem_lumped_mass) {
+            h = mix_bulk_dmi_csr_key(h, double_bits_bulk_dmi_csr(w));
+        }
+    }
+    return h;
+}
+#endif
+} // namespace
 
 bool compute_bulk_dmi_field(
     Context &ctx,
@@ -69,6 +131,160 @@ bool compute_bulk_dmi_field(
         exchange_input = &dmi_workspace->projected_m_xyz;
     }
 
+    int dmi_threads = 1;
+#ifdef _OPENMP
+    dmi_threads = std::max(1, ctx.cpu_threads.effective_omp_threads);
+#endif
+
+    // Cached P1 skew-symmetric CSR SpMV fast path (exact algebraic parity with
+    // the MFEM weak-residual element loop, avoiding per-stage GetElementTransformation
+    // and quadrature evaluation). Higher-order spaces fall through below.
+    if (n > 0u &&
+        static_cast<uint64_t>(n) <= std::numeric_limits<uint32_t>::max() &&
+        fes->GetNDofs() == static_cast<int>(n) &&
+        ctx.integration_weights.mfem_lumped_mass.size() == n) {
+        auto &cache = dmi_workspace->bulk_csr_cache;
+        const uint64_t fingerprint = compute_bulk_dmi_csr_fingerprint(ctx, *mesh, *fes);
+        if (!cache.valid ||
+            cache.mesh_ptr != mesh ||
+            cache.fes_ptr != fes ||
+            cache.n_nodes != static_cast<uint64_t>(n) ||
+            cache.n_elements != mesh->GetNE() ||
+            cache.fingerprint != fingerprint) {
+            std::string csr_error;
+            if (build_gpu_dmi_csr_from_mfem(ctx, true, cache.csr, csr_error)) {
+                cache.valid = true;
+                cache.mesh_ptr = mesh;
+                cache.fes_ptr = fes;
+                cache.n_nodes = static_cast<uint64_t>(n);
+                cache.n_elements = mesh->GetNE();
+                cache.fingerprint = fingerprint;
+            } else {
+                cache.valid = false;
+            }
+        }
+        if (cache.valid) {
+            const bool parallel_dmi = mfem_shared_element_evaluation_parallel_safe() &&
+                mesh->GetNodes() == nullptr && dmi_threads > 1 && mesh->GetNE() >= 2000;
+            dmi_workspace->element_parallel_active = parallel_dmi;
+            const double *m_data = exchange_input->data();
+            const bool compute_energy = (dmi_energy != nullptr);
+            dmi_workspace->prepare_residual(n * 3u);
+            std::vector<double> &residual_xyz = dmi_workspace->residual_xyz;
+            const double *lumped_mass_ptr = ctx.integration_weights.mfem_lumped_mass.data();
+            if (cache.csr.has_periodic_reduced) {
+                const size_t red_rows = static_cast<size_t>(cache.csr.periodic_reduced_rows);
+                auto &reduced_residual = dmi_workspace->periodic_reduced_residual;
+                reduced_residual.assign(red_rows * 3u, 0.0);
+                const auto &row_offsets = cache.csr.periodic_reduced_row_offsets;
+                const auto &col_indices = cache.csr.periodic_reduced_col_indices;
+                const auto &dx = cache.csr.periodic_reduced_dx;
+                const auto &dy = cache.csr.periodic_reduced_dy;
+                const auto &dz = cache.csr.periodic_reduced_dz;
+                const auto &reps = ctx.mesh.periodic_representative_nodes;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+ : energy) num_threads(dmi_threads) if (parallel_dmi)
+#endif
+                for (size_t red = 0; red < red_rows; ++red) {
+                    double rx = 0.0;
+                    double ry = 0.0;
+                    double rz = 0.0;
+                    const uint32_t begin = row_offsets[red];
+                    const uint32_t end = row_offsets[red + 1u];
+                    for (uint32_t p = begin; p < end; ++p) {
+                        const size_t col_base =
+                            static_cast<size_t>(reps[col_indices[p]]) * 3u;
+                        const double d_x = dx[p];
+                        const double d_y = dy[p];
+                        const double d_z = dz[p];
+                        const double mjx = m_data[col_base + 0u];
+                        const double mjy = m_data[col_base + 1u];
+                        const double mjz = m_data[col_base + 2u];
+                        rx += d_y * mjz - d_z * mjy;
+                        ry += d_z * mjx - d_x * mjz;
+                        rz += d_x * mjy - d_y * mjx;
+                    }
+                    reduced_residual[red * 3u + 0u] = rx;
+                    reduced_residual[red * 3u + 1u] = ry;
+                    reduced_residual[red * 3u + 2u] = rz;
+                    if (compute_energy) {
+                        const size_t rep_base = static_cast<size_t>(reps[red]) * 3u;
+                        energy += 0.5 *
+                            (m_data[rep_base + 0u] * rx +
+                             m_data[rep_base + 1u] * ry +
+                             m_data[rep_base + 2u] * rz);
+                    }
+                }
+                auto &periodic_lumped_mass = dmi_workspace->periodic_lumped_mass;
+                periodic_lumped_mass.resize(n);
+                for (size_t node = 0; node < n; ++node) {
+                    const size_t red =
+                        static_cast<size_t>(ctx.mesh.periodic_reduced_node[node]);
+                    residual_xyz[node * 3u + 0u] = reduced_residual[red * 3u + 0u];
+                    residual_xyz[node * 3u + 1u] = reduced_residual[red * 3u + 1u];
+                    residual_xyz[node * 3u + 2u] = reduced_residual[red * 3u + 2u];
+                    periodic_lumped_mass[node] = cache.csr.periodic_reduced_mass[red];
+                }
+                lumped_mass_ptr = periodic_lumped_mass.data();
+            } else {
+                const auto &row_offsets = cache.csr.row_offsets;
+                const auto &col_indices = cache.csr.col_indices;
+                const auto &dx = cache.csr.dx;
+                const auto &dy = cache.csr.dy;
+                const auto &dz = cache.csr.dz;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+ : energy) num_threads(dmi_threads) if (parallel_dmi)
+#endif
+                for (size_t row = 0; row < n; ++row) {
+                    double rx = 0.0;
+                    double ry = 0.0;
+                    double rz = 0.0;
+                    const uint32_t begin = row_offsets[row];
+                    const uint32_t end = row_offsets[row + 1u];
+                    for (uint32_t p = begin; p < end; ++p) {
+                        const size_t col_base =
+                            static_cast<size_t>(col_indices[p]) * 3u;
+                        const double d_x = dx[p];
+                        const double d_y = dy[p];
+                        const double d_z = dz[p];
+                        const double mjx = m_data[col_base + 0u];
+                        const double mjy = m_data[col_base + 1u];
+                        const double mjz = m_data[col_base + 2u];
+                        rx += d_y * mjz - d_z * mjy;
+                        ry += d_z * mjx - d_x * mjz;
+                        rz += d_x * mjy - d_y * mjx;
+                    }
+                    const size_t row_base = row * 3u;
+                    residual_xyz[row_base + 0u] = rx;
+                    residual_xyz[row_base + 1u] = ry;
+                    residual_xyz[row_base + 2u] = rz;
+                    if (compute_energy) {
+                        energy += 0.5 *
+                            (m_data[row_base + 0u] * rx +
+                             m_data[row_base + 1u] * ry +
+                             m_data[row_base + 2u] * rz);
+                    }
+                }
+            }
+            if (!dmi_project_lumped_field(
+                    residual_xyz.data(),
+                    lumped_mass_ptr,
+                    ctx.material_fields.Ms_field.empty()
+                        ? nullptr
+                        : ctx.material_fields.Ms_field.data(),
+                    static_cast<uint64_t>(n),
+                    uniform_Ms,
+                    h_dmi_xyz.data(),
+                    error)) {
+                return false;
+            }
+            if (dmi_energy != nullptr) {
+                *dmi_energy = energy;
+            }
+            return true;
+        }
+    }
+
     if (!refresh_dmi_grid_functions_from_magnetization(ctx, *exchange_input, error)) {
         return false;
     }
@@ -76,11 +292,6 @@ bool compute_bulk_dmi_field(
     auto *gf_mx = static_cast<mfem::GridFunction *>(ctx.mfem_context.gf_mx);
     auto *gf_my = static_cast<mfem::GridFunction *>(ctx.mfem_context.gf_my);
     auto *gf_mz = static_cast<mfem::GridFunction *>(ctx.mfem_context.gf_mz);
-
-    int dmi_threads = 1;
-#ifdef _OPENMP
-    dmi_threads = std::max(1, ctx.cpu_threads.effective_omp_threads);
-#endif
     const bool parallel_dmi = mfem_shared_element_evaluation_parallel_safe() &&
         mesh->GetNodes() == nullptr && dmi_threads > 1 && mesh->GetNE() >= 2000;
     dmi_workspace->element_parallel_active = parallel_dmi;

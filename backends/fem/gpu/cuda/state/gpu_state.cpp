@@ -74,6 +74,10 @@ void reset_metadata(FemGpuState &state)
     state.legacy_exchange.nnz = 0;
     state.legacy_exchange.device_bytes = 0;
     state.dmi_csr = {};
+    state.zhang_li_stencil = {};
+    state.slonczewski_thickness_cache = {};
+    state.regional_drive_cache = {};
+    state.host_download_scratch.clear();
     state.materials.node_count = 0;
     state.mesh_metrics.uploaded = false;
     state.mesh_metrics.node_count = 0;
@@ -116,6 +120,7 @@ void reset_metadata(FemGpuState &state)
     state.demag_poisson.field_only_evaluation_count = 0;
     state.demag_poisson.field_and_energy_evaluation_count = 0;
     gpu_demag_predictor_invalidate(state.demag_poisson.predictor);
+    state.demag_predictor_invalidation_epoch += 1u;
 }
 
 void invalidate_rk_endpoint(FemGpuState &state)
@@ -127,7 +132,40 @@ void invalidate_rk_endpoint(FemGpuState &state)
     state.rk.endpoint_consumed = true;
     state.rk.endpoint_operator_signature = 0;
     gpu_demag_predictor_invalidate(state.demag_poisson.predictor);
+    state.demag_predictor_invalidation_epoch += 1u;
 }
+
+#if FULLMAG_HAS_CUDA_RUNTIME
+bool rebuild_zhang_li_stencil_if_ready(FemGpuState &state, std::string &error)
+{
+    if (!state.lifecycle.allocated ||
+        !state.mesh_geometry.uploaded ||
+        !state.runtime_coefficients.uploaded ||
+        state.mesh_geometry.nodes_xyz == nullptr ||
+        state.mesh_geometry.elements == nullptr ||
+        state.mesh_geometry.magnetic_element_mask == nullptr ||
+        state.materials.ms == nullptr ||
+        state.mesh_geometry.element_count == 0 ||
+        state.lifecycle.node_count == 0) {
+        fullmag_cuda_zhang_li_stencil_destroy(
+            state.zhang_li_stencil,
+            state.lifecycle.device_bytes);
+        return true;
+    }
+    return fullmag_cuda_zhang_li_stencil_build(
+        state.zhang_li_stencil,
+        state.lifecycle.device_bytes,
+        state.mesh_geometry.nodes_xyz,
+        state.mesh_geometry.elements,
+        state.mesh_geometry.magnetic_element_mask,
+        state.mesh_regions.stt_active_element_mask,
+        state.materials.ms,
+        state.reductions.scalar_workspace,
+        state.lifecycle.node_count,
+        state.mesh_geometry.element_count,
+        error);
+}
+#endif
 
 } // namespace
 
@@ -470,8 +508,14 @@ bool gpu_state_upload_mesh_geometry(
         audit,
         error);
     if (uploaded) {
+        state.slonczewski_thickness_cache.valid = false;
         state.rk.fsal_valid = false;
         invalidate_rk_endpoint(state);
+#if FULLMAG_HAS_CUDA_RUNTIME
+        if (!rebuild_zhang_li_stencil_if_ready(state, error)) {
+            return false;
+        }
+#endif
     }
     return uploaded;
 }
@@ -572,9 +616,15 @@ bool gpu_state_upload_runtime_coefficients(
         audit,
         error);
     if (uploaded) {
+        state.slonczewski_thickness_cache.valid = false;
         state.fields.h_therm_cache_valid = false;
         state.rk.fsal_valid = false;
         invalidate_rk_endpoint(state);
+#if FULLMAG_HAS_CUDA_RUNTIME
+        if (!rebuild_zhang_li_stencil_if_ready(state, error)) {
+            return false;
+        }
+#endif
     }
     return uploaded;
 }
@@ -785,7 +835,7 @@ bool gpu_state_upload_stt_element_mask(
         mesh_regions.stt_active_element_count = 0;
     }
     if (active_element_mask == nullptr) {
-        return true;
+        return rebuild_zhang_li_stencil_if_ready(state, error);
     }
 
     uint8_t *device_mask = nullptr;
@@ -812,7 +862,7 @@ bool gpu_state_upload_stt_element_mask(
     record_host_to_device(audit, active_element_mask_len);
     mesh_regions.stt_active_element_mask = device_mask;
     mesh_regions.stt_active_element_count = active_element_mask_len;
-    return true;
+    return rebuild_zhang_li_stencil_if_ready(state, error);
 #else
     (void)audit;
     error = "FEM GPU Zhang-Li target element mask upload requires CUDA runtime support";
@@ -1235,6 +1285,9 @@ void gpu_state_destroy(FemGpuState &state)
         state.legacy_exchange,
         state.mesh_metrics);
     gpu_dmi_csr_free(state.lifecycle, state.dmi_csr);
+    fullmag_cuda_zhang_li_stencil_destroy(
+        state.zhang_li_stencil,
+        state.lifecycle.device_bytes);
 #endif
     reset_metadata(state);
 }

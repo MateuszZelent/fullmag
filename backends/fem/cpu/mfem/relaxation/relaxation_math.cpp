@@ -160,6 +160,98 @@ std::unique_ptr<mfem::SparseMatrix> assemble_exchange_mass_preconditioner(
     return op;
 }
 
+struct PreconditionerRowContribution {
+    int col = 0;
+    double mass = 0.0;
+    double exchange = 0.0;
+};
+
+std::unique_ptr<mfem::SparseMatrix> build_cached_exchange_mass_preconditioner_with_basis(
+    mfem::SparseMatrix &mass,
+    mfem::SparseMatrix &exchange,
+    double exchange_scale,
+    std::vector<double> &mass_values,
+    std::vector<double> &exchange_values)
+{
+    const int height = mass.Height();
+    const int width = mass.Width();
+    auto op = std::make_unique<mfem::SparseMatrix>(height, width);
+    std::vector<std::vector<PreconditionerRowContribution>> rows(
+        static_cast<size_t>(height));
+    mfem::Array<int> cols;
+    mfem::Vector vals;
+    for (int row = 0; row < height; ++row) {
+        auto &entries = rows[static_cast<size_t>(row)];
+        mass.GetRow(row, cols, vals);
+        if (cols.Size() == 0) {
+            entries.push_back(PreconditionerRowContribution{row, 1.0, 0.0});
+            op->Add(row, row, 1.0);
+            continue;
+        }
+        entries.reserve(static_cast<size_t>(cols.Size()));
+        for (int i = 0; i < cols.Size(); ++i) {
+            if (vals[i] != 0.0) {
+                entries.push_back(PreconditionerRowContribution{cols[i], vals[i], 0.0});
+            }
+        }
+        exchange.GetRow(row, cols, vals);
+        entries.reserve(entries.size() + static_cast<size_t>(cols.Size()));
+        for (int i = 0; i < cols.Size(); ++i) {
+            if (vals[i] != 0.0) {
+                entries.push_back(PreconditionerRowContribution{cols[i], 0.0, vals[i]});
+            }
+        }
+        std::sort(
+            entries.begin(),
+            entries.end(),
+            [](const PreconditionerRowContribution &a,
+               const PreconditionerRowContribution &b) {
+                return a.col < b.col;
+            });
+        size_t merged = 0u;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (merged > 0u && entries[merged - 1u].col == entries[i].col) {
+                entries[merged - 1u].mass += entries[i].mass;
+                entries[merged - 1u].exchange += entries[i].exchange;
+            } else {
+                entries[merged++] = entries[i];
+            }
+        }
+        entries.resize(merged);
+        for (const auto &entry : entries) {
+            if (entry.mass != 0.0 || entry.exchange != 0.0) {
+                op->Add(row, entry.col, 1.0);
+            }
+        }
+    }
+    op->Finalize(/*skip_zeros=*/0);
+    op->SortColumnIndices();
+    const int nnz = op->NumNonZeroElems();
+    mass_values.assign(static_cast<size_t>(nnz), 0.0);
+    exchange_values.assign(static_cast<size_t>(nnz), 0.0);
+    const int *row_ptr = op->HostReadI();
+    const int *col_ind = op->HostReadJ();
+    double *data = op->GetData();
+    for (int row = 0; row < height; ++row) {
+        const auto &entries = rows[static_cast<size_t>(row)];
+        size_t cursor = 0u;
+        for (int k = row_ptr[row]; k < row_ptr[row + 1]; ++k) {
+            const int col = col_ind[k];
+            while (cursor < entries.size() && entries[cursor].col < col) {
+                ++cursor;
+            }
+            if (cursor < entries.size() && entries[cursor].col == col) {
+                mass_values[static_cast<size_t>(k)] = entries[cursor].mass;
+                exchange_values[static_cast<size_t>(k)] = entries[cursor].exchange;
+                data[k] = entries[cursor].mass + exchange_scale * entries[cursor].exchange;
+            } else {
+                data[k] = 0.0;
+            }
+        }
+    }
+    return op;
+}
+
 mfem::SparseMatrix &cached_exchange_mass_preconditioner(
     Context &ctx,
     mfem::SparseMatrix &mass,
@@ -169,13 +261,15 @@ mfem::SparseMatrix &cached_exchange_mass_preconditioner(
     uint32_t *cache_misses)
 {
     auto &cache = ctx.relaxation;
-    const bool reusable =
+    const bool same_operators =
         cache.exchange_mass_preconditioner != nullptr &&
         cache.exchange_mass_preconditioner_mass == &mass &&
         cache.exchange_mass_preconditioner_exchange == &exchange &&
-        cache.exchange_mass_preconditioner_weight == exchange_weight &&
         cache.exchange_mass_preconditioner_height == mass.Height() &&
         cache.exchange_mass_preconditioner_width == mass.Width();
+    const bool reusable =
+        same_operators &&
+        cache.exchange_mass_preconditioner_weight == exchange_weight;
     if (reusable) {
         if (cache_hits != nullptr) {
             *cache_hits += 1u;
@@ -183,13 +277,40 @@ mfem::SparseMatrix &cached_exchange_mass_preconditioner(
         return *cache.exchange_mass_preconditioner;
     }
 
+    const double exchange_scale =
+        exchange_hessian_scale_from_step_m_per_a(exchange_weight);
+    if (same_operators) {
+        mfem::SparseMatrix &op = *cache.exchange_mass_preconditioner;
+        const size_t nnz = static_cast<size_t>(op.NumNonZeroElems());
+        if (cache.exchange_mass_preconditioner_mass_values.size() == nnz &&
+            cache.exchange_mass_preconditioner_exchange_values.size() == nnz) {
+            double *data = op.GetData();
+            const double *mass_vals =
+                cache.exchange_mass_preconditioner_mass_values.data();
+            const double *exchange_vals =
+                cache.exchange_mass_preconditioner_exchange_values.data();
+            for (size_t k = 0; k < nnz; ++k) {
+                data[k] = mass_vals[k] + exchange_scale * exchange_vals[k];
+            }
+            cache.exchange_mass_preconditioner_weight = exchange_weight;
+            if (cache_hits != nullptr) {
+                *cache_hits += 1u;
+            }
+            return op;
+        }
+    }
+
     if (cache_misses != nullptr) {
         *cache_misses += 1u;
     }
     destroy_exchange_mass_preconditioner_cache(ctx);
     cache.exchange_mass_preconditioner =
-        assemble_exchange_mass_preconditioner_for_step(
-            mass, exchange, exchange_weight).release();
+        build_cached_exchange_mass_preconditioner_with_basis(
+            mass,
+            exchange,
+            exchange_scale,
+            cache.exchange_mass_preconditioner_mass_values,
+            cache.exchange_mass_preconditioner_exchange_values).release();
     cache.exchange_mass_preconditioner_mass = &mass;
     cache.exchange_mass_preconditioner_exchange = &exchange;
     cache.exchange_mass_preconditioner_weight = exchange_weight;
@@ -356,9 +477,9 @@ bool solve_scalar_hypre_system(
     if (use_jacobi) {
         preconditioner = std::make_unique<mfem::HypreDiagScale>(A_par);
     } else if (use_none) {
-        auto identity = std::make_unique<mfem::HypreIdentity>();
-        identity->SetOperator(A_par);
-        preconditioner = std::move(identity);
+        // HypreIdentity does not bind a matrix operator; calling SetOperator
+        // on HypreIdentity triggers MFEM_ABORT / MPI_Abort.
+        preconditioner = std::make_unique<mfem::HypreIdentity>();
     } else {
         auto amg = std::make_unique<mfem::HypreBoomerAMG>(A_par);
         amg->SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
@@ -830,6 +951,8 @@ void destroy_exchange_mass_preconditioner_cache(Context &ctx)
     ctx.relaxation.exchange_mass_preconditioner_weight = 0.0;
     ctx.relaxation.exchange_mass_preconditioner_height = 0;
     ctx.relaxation.exchange_mass_preconditioner_width = 0;
+    ctx.relaxation.exchange_mass_preconditioner_mass_values.clear();
+    ctx.relaxation.exchange_mass_preconditioner_exchange_values.clear();
 }
 
 bool validate_relaxation_state_fields(

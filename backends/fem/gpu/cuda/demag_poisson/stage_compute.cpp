@@ -176,6 +176,10 @@ bool compute_device_demag_for_device_stage_impl(
             raw_stream,
             request.reset_initial_solution,
             request.evaluation_mode == GpuDemagEvaluationMode::FieldAndRecoveredEnergy,
+            static_cast<uint32_t>(request.purpose),
+            request.has_stage_time,
+            request.stage_time_s,
+            request.step_dt_s,
             reason);
     }
 #endif
@@ -398,8 +402,18 @@ bool compute_device_demag_for_device_stage_impl(
 
     int iterations = 0;
     double residual = 0.0;
+    const bool is_direct = workspace->direct_solver != nullptr;
+    const bool force_independent_certification = is_direct
+        ? (request.purpose == GpuDemagSolvePurpose::ValidationOracle)
+        : (request.purpose == GpuDemagSolvePurpose::ValidationOracle ||
+           request.purpose == GpuDemagSolvePurpose::ObservableRefresh);
     const bool solve_converged = validate_demag_poisson_hypre_device_solve(
-        ctx, *workspace, iterations, residual, reason);
+        ctx,
+        *workspace,
+        iterations,
+        residual,
+        reason,
+        force_independent_certification);
     ctx.poisson_demag.last_iterations = iterations;
     ctx.poisson_demag.last_residual = residual;
     ctx.poisson_demag.last_setup_wall_time_ns = 0;

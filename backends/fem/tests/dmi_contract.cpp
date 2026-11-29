@@ -8,7 +8,10 @@
 
 #include "context.hpp"
 #include "cpu/mfem/interactions/dmi.hpp"
+#include "cpu/mfem/runtime/mfem_context.hpp"
 
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -570,6 +573,161 @@ void dmi_plan_import_normalizes_interface_normal_and_defaults_zero() {
     check(ctx.dmi.interface_normal[2] == 1.0, "zero DMI normal defaults z");
 }
 
+void dmi_cpu_reuses_preassembled_p1_csr_operator() {
+    const std::filesystem::path root = fem_source_root();
+    const std::string interfacial = read_text_file(
+        root / "cpu" / "mfem" / "interactions" / "dmi_interfacial.cpp");
+    const std::string bulk =
+        read_text_file(root / "cpu" / "mfem" / "interactions" / "dmi_bulk.cpp");
+    const std::string workspace_header =
+        read_text_file(root / "cpu" / "mfem" / "interactions" / "dmi_workspace.hpp");
+
+    check(
+        workspace_header.find("struct CpuDmiCsrCacheEntry") != std::string::npos &&
+            workspace_header.find("interfacial_csr_cache") != std::string::npos &&
+            workspace_header.find("bulk_csr_cache") != std::string::npos,
+        "DMI workspace header must store reusable CPU P1 CSR operator caches");
+    check(
+        interfacial.find("build_gpu_dmi_csr_from_mfem(") != std::string::npos &&
+            interfacial.find("interfacial_csr_cache") != std::string::npos,
+        "interfacial CPU DMI must cache and apply the preassembled P1 CSR operator");
+    check(
+        bulk.find("build_gpu_dmi_csr_from_mfem(") != std::string::npos &&
+            bulk.find("bulk_csr_cache") != std::string::npos,
+        "bulk CPU DMI must cache and apply the preassembled P1 CSR operator");
+}
+
+#if FULLMAG_HAS_MFEM_STACK
+void cpu_p1_csr_dmi_reuses_cache_and_tracks_parameter_updates() {
+    fullmag::fem::Context ctx;
+    constexpr int nx = 2;
+    constexpr int ny = 2;
+    constexpr int nz = 1;
+    constexpr double L = 20.0e-9;
+    const auto vid = [](int ix, int iy, int iz) -> uint32_t {
+        return static_cast<uint32_t>((iz * (ny + 1) + iy) * (nx + 1) + ix);
+    };
+    const uint32_t n_nodes = static_cast<uint32_t>((nx + 1) * (ny + 1) * (nz + 1));
+    ctx.mesh.n_nodes = n_nodes;
+    ctx.mesh.nodes_xyz.resize(static_cast<size_t>(n_nodes) * 3u);
+    std::vector<double> m(static_cast<size_t>(n_nodes) * 3u, 0.0);
+    for (int iz = 0; iz <= nz; ++iz) {
+        for (int iy = 0; iy <= ny; ++iy) {
+            for (int ix = 0; ix <= nx; ++ix) {
+                const uint32_t id = vid(ix, iy, iz);
+                const size_t base = static_cast<size_t>(id) * 3u;
+                const double x = L * static_cast<double>(ix) / static_cast<double>(nx);
+                const double y = L * static_cast<double>(iy) / static_cast<double>(ny);
+                const double z = 5.0e-9 * static_cast<double>(iz);
+                ctx.mesh.nodes_xyz[base + 0u] = x;
+                ctx.mesh.nodes_xyz[base + 1u] = y;
+                ctx.mesh.nodes_xyz[base + 2u] = z;
+                const double ax = 0.5 + 1.1 * (x / L) + 0.4 * (y / L);
+                const double ay = -0.3 + 0.8 * (y / L) - 0.2 * (x / L);
+                const double az = 0.9 - 0.3 * (x / L);
+                const double inv = 1.0 / std::sqrt(ax * ax + ay * ay + az * az);
+                m[base + 0u] = ax * inv;
+                m[base + 1u] = ay * inv;
+                m[base + 2u] = az * inv;
+            }
+        }
+    }
+    ctx.mesh.cell_offsets.push_back(0u);
+    for (int iz = 0; iz < nz; ++iz) {
+        for (int iy = 0; iy < ny; ++iy) {
+            for (int ix = 0; ix < nx; ++ix) {
+                const uint32_t v000 = vid(ix, iy, iz);
+                const uint32_t v100 = vid(ix + 1, iy, iz);
+                const uint32_t v010 = vid(ix, iy + 1, iz);
+                const uint32_t v110 = vid(ix + 1, iy + 1, iz);
+                const uint32_t v001 = vid(ix, iy, iz + 1);
+                const uint32_t v101 = vid(ix + 1, iy, iz + 1);
+                const uint32_t v011 = vid(ix, iy + 1, iz + 1);
+                const uint32_t v111 = vid(ix + 1, iy + 1, iz + 1);
+                const std::array<std::array<uint32_t, 4>, 6> tets = {{
+                    {v000, v100, v110, v111},
+                    {v000, v110, v010, v111},
+                    {v000, v010, v011, v111},
+                    {v000, v011, v001, v111},
+                    {v000, v001, v101, v111},
+                    {v000, v101, v100, v111},
+                }};
+                for (const auto &tet : tets) {
+                    ctx.mesh.cell_types.push_back(FULLMAG_FEM_CELL_TET4);
+                    ctx.mesh.cell_markers.push_back(1u);
+                    for (uint32_t node : tet) {
+                        ctx.mesh.cell_nodes.push_back(node);
+                    }
+                    ctx.mesh.cell_offsets.push_back(
+                        static_cast<uint32_t>(ctx.mesh.cell_nodes.size()));
+                }
+            }
+        }
+    }
+    ctx.mesh.n_elements = static_cast<uint32_t>(ctx.mesh.cell_types.size());
+    ctx.mesh.magnetic_element_mask.assign(ctx.mesh.n_elements, 1u);
+    ctx.mesh.magnetic_node_mask.assign(n_nodes, 1u);
+    ctx.material_fields.material.saturation_magnetisation = 8.0e5;
+    ctx.material_fields.material.exchange_stiffness = 1.3e-11;
+    ctx.exchange.enabled = true;
+    ctx.demag.enabled = false;
+    ctx.state.m_xyz = m;
+    ctx.dmi.interfacial_enabled = true;
+    ctx.dmi.interfacial_D = 1.5e-3;
+    ctx.dmi.rotated_interfacial_enabled = true;
+    ctx.dmi.rotated_interfacial_D = -0.5e-3;
+    ctx.dmi.interface_normal = {0.0, 0.0, 1.0};
+    ctx.dmi.bulk_enabled = true;
+    ctx.dmi.bulk_D = 2.0e-3;
+
+    std::string error;
+    check(fullmag::fem::context_initialize_mfem(ctx, error), error.c_str());
+
+    std::vector<double> h_int_1, h_int_2, h_int_scaled;
+    double e_int_1 = 0.0, e_int_2 = 0.0, e_int_scaled = 0.0;
+    check(fullmag::fem::compute_interfacial_dmi_field(ctx, m, h_int_1, &e_int_1, error),
+          error.c_str());
+    check(fullmag::fem::compute_interfacial_dmi_field(ctx, m, h_int_2, &e_int_2, error),
+          error.c_str());
+    check(h_int_1 == h_int_2 && e_int_1 == e_int_2 && std::isfinite(e_int_1),
+          "repeated P1 CSR interfacial DMI calls must be bitwise deterministic");
+
+    ctx.dmi.interfacial_D *= 2.0;
+    ctx.dmi.rotated_interfacial_D *= 2.0;
+    check(fullmag::fem::compute_interfacial_dmi_field(ctx, m, h_int_scaled, &e_int_scaled, error),
+          error.c_str());
+    check(std::abs(e_int_scaled - 2.0 * e_int_1) <= 1.0e-12 * std::max(1.0e-30, std::abs(e_int_1)),
+          "mutating interfacial DMI constants must invalidate CSR cache and scale energy");
+    for (size_t i = 0; i < h_int_1.size(); ++i) {
+        const double scale = std::max(1.0, std::abs(h_int_1[i]));
+        check(std::abs(h_int_scaled[i] - 2.0 * h_int_1[i]) <= 1.0e-12 * scale,
+              "mutating interfacial DMI constants must invalidate CSR cache and scale field");
+    }
+
+    std::vector<double> h_bulk_1, h_bulk_2, h_bulk_scaled;
+    double e_bulk_1 = 0.0, e_bulk_2 = 0.0, e_bulk_scaled = 0.0;
+    check(fullmag::fem::compute_bulk_dmi_field(ctx, m, h_bulk_1, &e_bulk_1, error),
+          error.c_str());
+    check(fullmag::fem::compute_bulk_dmi_field(ctx, m, h_bulk_2, &e_bulk_2, error),
+          error.c_str());
+    check(h_bulk_1 == h_bulk_2 && e_bulk_1 == e_bulk_2 && std::isfinite(e_bulk_1),
+          "repeated P1 CSR bulk DMI calls must be bitwise deterministic");
+
+    ctx.dmi.bulk_D *= -3.0;
+    check(fullmag::fem::compute_bulk_dmi_field(ctx, m, h_bulk_scaled, &e_bulk_scaled, error),
+          error.c_str());
+    check(std::abs(e_bulk_scaled + 3.0 * e_bulk_1) <= 1.0e-12 * std::max(1.0e-30, std::abs(e_bulk_1)),
+          "mutating bulk DMI constant must invalidate CSR cache and scale energy");
+    for (size_t i = 0; i < h_bulk_1.size(); ++i) {
+        const double scale = std::max(1.0, std::abs(h_bulk_1[i]));
+        check(std::abs(h_bulk_scaled[i] + 3.0 * h_bulk_1[i]) <= 1.0e-12 * scale,
+              "mutating bulk DMI constant must invalidate CSR cache and scale field");
+    }
+
+    fullmag::fem::context_destroy_mfem(ctx);
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -583,10 +741,14 @@ int main() {
     dmi_runtime_state_is_owned_by_aggregate_module();
     bulk_dmi_is_owned_by_bulk_module();
     interfacial_dmi_is_owned_by_interfacial_module();
+    dmi_cpu_reuses_preassembled_p1_csr_operator();
     disabled_interfacial_dmi_is_zero();
     disabled_bulk_dmi_is_zero();
     active_dmi_reports_mfem_requirement_without_stack();
     active_bulk_dmi_reports_mfem_requirement_without_stack();
     dmi_plan_import_normalizes_interface_normal_and_defaults_zero();
+#if FULLMAG_HAS_MFEM_STACK
+    cpu_p1_csr_dmi_reuses_cache_and_tracks_parameter_updates();
+#endif
     return 0;
 }

@@ -17,6 +17,8 @@ __global__ void add_gpu_transport_torque_fp64_kernel(
     double *rhs_x,
     double *rhs_y,
     double *rhs_z,
+    const uint8_t *active_mask,
+    uint32_t has_active_mask,
     const uint8_t *frozen_mask,
     uint32_t has_frozen_mask,
     uint64_t cells,
@@ -24,6 +26,9 @@ __global__ void add_gpu_transport_torque_fp64_kernel(
 {
     const uint64_t cell = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (cell >= cells) return;
+    if (has_active_mask && active_mask != nullptr && active_mask[cell] == 0) {
+        return;
+    }
     if (has_frozen_mask && frozen_mask != nullptr && frozen_mask[cell] != 0) {
         rhs_x[cell] = 0.0;
         rhs_y[cell] = 0.0;
@@ -72,6 +77,8 @@ bool launch_add_gpu_transport_torque_fp64(
             static_cast<double *>(rhs.x),
             static_cast<double *>(rhs.y),
             static_cast<double *>(rhs.z),
+            ctx.active_mask,
+            ctx.has_active_mask ? 1u : 0u,
             ctx.frozen_mask,
             ctx.has_frozen_mask ? 1u : 0u,
             ctx.cell_count,
