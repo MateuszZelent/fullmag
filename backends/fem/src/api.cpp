@@ -6255,8 +6255,8 @@ int fullmag_fem_backend_reconfigure_hysteresis_stage_v1(
     ctx.gpu_state.device.rk.endpoint_operator_signature = 0;
     fullmag::fem::gpu_demag_predictor_invalidate(
         ctx.gpu_state.device.demag_poisson.predictor);
-    fullmag::fem::gpu_demag_fem_bem_predictor_invalidate(ctx);
 #if FULLMAG_HAS_MFEM_STACK
+    fullmag::fem::gpu_demag_fem_bem_predictor_invalidate(ctx);
     ctx.poisson_demag.fresh_initial_guess_required =
         ctx.demag.enabled && ctx.gpu_state.device.lifecycle.allocated;
     if (auto *fem_bem_workspace = fullmag::fem::demag_fem_bem_workspace(ctx)) {
@@ -6379,7 +6379,9 @@ int fullmag_fem_backend_reconfigure_regional_field_drives(
         ctx.gpu_state.device.relaxation);
     fullmag::fem::gpu_demag_predictor_invalidate(
         ctx.gpu_state.device.demag_poisson.predictor);
+#if FULLMAG_HAS_MFEM_STACK
     fullmag::fem::gpu_demag_fem_bem_predictor_invalidate(ctx);
+#endif
     ctx.gpu_state.device.rk.fsal_valid = false;
     ctx.gpu_state.device.rk.fsal_time_seconds = 0.0;
     ctx.gpu_state.device.rk.fsal_operator_signature = 0;
@@ -6407,7 +6409,9 @@ int fullmag_fem_backend_invalidate_fsal(fullmag_fem_backend *handle)
 #endif
     fullmag::fem::gpu_demag_predictor_invalidate(
         ctx.gpu_state.device.demag_poisson.predictor);
+#if FULLMAG_HAS_MFEM_STACK
     fullmag::fem::gpu_demag_fem_bem_predictor_invalidate(ctx);
+#endif
     ctx.gpu_state.device.rk.endpoint_valid = false;
     ctx.gpu_state.device.rk.endpoint_consumed = true;
     ctx.gpu_state.device.rk.endpoint_operator_signature = 0;

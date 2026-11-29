@@ -2905,57 +2905,42 @@ fn execute_settle_step_at_field(
                 on_step: &mut live_on_step,
             };
             let engine_kind = fem_engine_kind(resolution.engine);
-            let mut executed = {
-                #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-                {
-                    if crate::native_fem::PersistentNativeFemSession::is_eligible(&mutated_fem) {
-                        backend_session.fem_native.execute_relax_with_context(
-                            engine_kind,
-                            &mutated_fem,
-                            &stage_context,
-                            until_seconds,
-                            Some(live),
-                            fullmag_ir::ExecutionMode::Strict,
-                        )?
-                    } else {
-                        backend_session.clear_fem();
-                        let physics_execution_context =
-                            crate::physics_graph_execution::PhysicsGraphExecutionContext::from_problem_and_backend_plan(
-                                problem,
-                                backend_plan,
-                            )?;
-                        fem::relax::execute_fem_relax_with_context(
-                            engine_kind,
-                            &mutated_fem,
-                            &stage_context,
-                            until_seconds,
-                            &[],
-                            Some(live),
-                            None,
-                            Some(&physics_execution_context),
-                        )?
-                    }
-                }
-                #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
-                {
-                    backend_session.clear_fem();
-                    let physics_execution_context =
-                        crate::physics_graph_execution::PhysicsGraphExecutionContext::from_problem_and_backend_plan(
-                            problem,
-                            backend_plan,
-                        )?;
-                    fem::relax::execute_fem_relax_with_context(
-                        engine_kind,
-                        &mutated_fem,
-                        &stage_context,
-                        until_seconds,
-                        &[],
-                        Some(live),
-                        None,
-                        Some(&physics_execution_context),
-                    )?
-                }
-            };
+            #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+            if crate::native_fem::PersistentNativeFemSession::is_eligible(&mutated_fem) {
+                let mut executed = backend_session.fem_native.execute_relax_with_context(
+                    engine_kind,
+                    &mutated_fem,
+                    &stage_context,
+                    until_seconds,
+                    Some(live),
+                    fullmag_ir::ExecutionMode::Strict,
+                )?;
+                crate::attach_resolved_fallback_to_executed_run(
+                    &mut executed,
+                    resolution.fallback,
+                );
+                crate::attach_fem_crossover_decision_to_executed_run(
+                    &mut executed,
+                    resolution.fem_crossover_decision,
+                );
+                return Ok(executed);
+            }
+            backend_session.clear_fem();
+            let physics_execution_context =
+                crate::physics_graph_execution::PhysicsGraphExecutionContext::from_problem_and_backend_plan(
+                    problem,
+                    backend_plan,
+                )?;
+            let mut executed = fem::relax::execute_fem_relax_with_context(
+                engine_kind,
+                &mutated_fem,
+                &stage_context,
+                until_seconds,
+                &[],
+                Some(live),
+                None,
+                Some(&physics_execution_context),
+            )?;
             crate::attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
             crate::attach_fem_crossover_decision_to_executed_run(
                 &mut executed,

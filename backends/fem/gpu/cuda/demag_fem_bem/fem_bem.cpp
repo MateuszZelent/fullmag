@@ -1569,26 +1569,9 @@ bool compute_device_demag_fem_bem_for_device_stage(
 #endif
 }
 
-bool compute_device_demag_fem_bem_for_device_stage(
-    Context &ctx,
-    const FemGpuComponentField &m,
-    void *raw_stream,
-    bool reset_initial_solution,
-    bool field_and_recovered_energy,
-    std::string &reason)
-{
-    return compute_device_demag_fem_bem_for_device_stage(
-        ctx,
-        m,
-        raw_stream,
-        reset_initial_solution,
-        field_and_recovered_energy,
-        static_cast<uint32_t>(GpuDemagSolvePurpose::ObservableRefresh),
-        false,
-        0.0,
-        0.0,
-        reason);
-}
+static_assert(
+    static_cast<uint32_t>(GpuDemagSolvePurpose::ObservableRefresh) == 4u,
+    "fem_bem_dispatch.hpp inline overload must match GpuDemagSolvePurpose::ObservableRefresh");
 
 bool recover_device_demag_fem_bem_field_device(
     Context &ctx,

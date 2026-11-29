@@ -34,13 +34,28 @@ bool compute_device_demag_fem_bem_for_device_stage(
     double step_dt_s,
     std::string &reason);
 
-bool compute_device_demag_fem_bem_for_device_stage(
+inline bool compute_device_demag_fem_bem_for_device_stage(
     Context &ctx,
     const FemGpuComponentField &m,
     void *raw_stream,
     bool reset_initial_solution,
     bool field_and_recovered_energy,
-    std::string &reason);
+    std::string &reason)
+{
+    // Matches GpuDemagSolvePurpose::ObservableRefresh (static_asserted in fem_bem.cpp).
+    constexpr uint32_t kObservableRefreshPurpose = 4u;
+    return compute_device_demag_fem_bem_for_device_stage(
+        ctx,
+        m,
+        raw_stream,
+        reset_initial_solution,
+        field_and_recovered_energy,
+        kObservableRefreshPurpose,
+        false,
+        0.0,
+        0.0,
+        reason);
+}
 
 bool gpu_demag_fem_bem_predictor_commit_accepted(
     Context &ctx,
