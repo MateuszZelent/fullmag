@@ -23,8 +23,8 @@ from docker_build_control import (BuildControl, BuildControlError, DockerObserva
                                   compose_capture, build_volume_toolchain, build_volume_runtime_images, bounded_capture,
                                   DEV_CUDA_TARGET_ENV, mirror_console, receipt_dev_cuda_target)
 from docker_dev_host import (
-    docker_argv, local_volume, require_host, validate_compose_binds, validate_host_path,
-    validate_linux_mounts,
+    docker_argv, local_volume, require_host, validate_compose_binds,
+    validate_daemon_bind_aliases, validate_host_path, validate_linux_mounts,
 )
 import docker_preclaim_cancelled_restart as preclaim_restart
 import docker_saved_authoring_history as retained_history
@@ -3057,9 +3057,13 @@ def start(args, *, reuse_state=None, control=None, operation=None, prepared=None
                 if (actual.get("Config", {}).get("Labels", {}).get("com.docker.compose.project") != control.project
                         or actual.get("Config", {}).get("Labels", {}).get("com.docker.compose.service") != service):
                     raise BuildControlError("Cannot pin binds of a foreign service")
-                document["services"][service]["x-fullmag-daemon-binds"] = {
+                daemon_binds = {
                     mount["Destination"]: mount["Source"] for mount in actual.get("Mounts", [])
                     if mount["Type"] == "bind"}
+                validate_daemon_bind_aliases(
+                    service, document["services"][service].get("volumes", ()), daemon_binds
+                )
+                document["services"][service]["x-fullmag-daemon-binds"] = daemon_binds
             control.write(operation["root"] + "/compose.json", document)
         if archive_pins is not None:
             readonly_archive.load_request(control, selected, archive_pins)
