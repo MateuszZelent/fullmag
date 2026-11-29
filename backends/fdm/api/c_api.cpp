@@ -1788,6 +1788,54 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
             ctx->fft_ny = plan->demag_fft_ny;
             ctx->fft_nz = plan->demag_fft_nz;
             ctx->thin_film_2d_demag = ctx->fft_nz == 1;
+            if (ctx->nz > 1 &&
+                plan->periodic_x == 0 && plan->periodic_y == 0 && plan->periodic_z == 0 &&
+                plan->boundary_correction == FULLMAG_FDM_BOUNDARY_NONE &&
+                plan->has_demag_boundary_corr == 0 &&
+                (ctx->has_active_mask || plan->ms_field != nullptr))
+            {
+                const uint64_t plane_cells =
+                    static_cast<uint64_t>(ctx->nx) * static_cast<uint64_t>(ctx->ny);
+                uint32_t z_min = ctx->nz;
+                uint32_t z_max = 0;
+                bool found = false;
+                for (uint32_t z = 0; z < ctx->nz; ++z) {
+                    const uint64_t base = static_cast<uint64_t>(z) * plane_cells;
+                    bool plane_active = false;
+                    for (uint64_t offset = 0; offset < plane_cells; ++offset) {
+                        const uint64_t idx = base + offset;
+                        if (ctx->has_active_mask && ctx->active_mask_host[idx] == 0) {
+                            continue;
+                        }
+                        const double ms = plan->ms_field != nullptr
+                            ? plan->ms_field[idx]
+                            : plan->material.saturation_magnetisation;
+                        if (std::isfinite(ms) && ms > 0.0) {
+                            plane_active = true;
+                            break;
+                        }
+                    }
+                    if (plane_active) {
+                        if (!found) z_min = z;
+                        z_max = z;
+                        found = true;
+                    }
+                }
+                if (found) {
+                    const uint32_t nz_span = z_max - z_min + 1u;
+                    const uint32_t expected_slab_pz =
+                        nz_span == 1u ? 1u : 2u * nz_span;
+                    if (nz_span < ctx->nz &&
+                        ctx->fft_nx == 2u * ctx->nx &&
+                        ctx->fft_ny == 2u * ctx->ny &&
+                        ctx->fft_nz == expected_slab_pz)
+                    {
+                        ctx->demag_z_slab_active = true;
+                        ctx->demag_z_min = z_min;
+                        ctx->demag_z_span = nz_span;
+                    }
+                }
+            }
         } else {
             const uint64_t padded_nx = static_cast<uint64_t>(ctx->nx) * 2;
             const uint64_t padded_ny = static_cast<uint64_t>(ctx->ny) * 2;
@@ -3700,6 +3748,32 @@ int fullmag_fdm_backend_snapshot_stats(
     return FULLMAG_FDM_OK;
 #else
     (void)handle; (void)out_stats;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_average_magnetization_f64(
+    fullmag_fdm_backend *handle,
+    double               out_avg_m[3])
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle || !out_avg_m) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->has_multilayer_plan_v2) {
+        ctx->last_error = "average_magnetization_f64 is single-grid only";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    ReceiptSnapshotPhaseGuard receipt_snapshot_phase(*ctx);
+    const bool ok = ctx->precision == FULLMAG_FDM_PRECISION_DOUBLE
+        ? reduce_average_m_fp64(*ctx, out_avg_m)
+        : reduce_average_m_fp32(*ctx, out_avg_m);
+    if (!ok) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    receipt_snapshot_phase.commit();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle; (void)out_avg_m;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
 }

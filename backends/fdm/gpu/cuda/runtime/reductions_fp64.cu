@@ -1843,5 +1843,203 @@ double reduce_dmi_energy_fp32(Context &ctx) {
     return finalize_sum_reduction(ctx, ctx.reduction_scratch, blocks);
 }
 
+// ── Moment-weighted average magnetization (<mx>, <my>, <mz>) on GPU ──
+// Matches crates/fullmag-runner/src/scalar_metrics.rs:moment_weighted_average_magnetization.
+
+template <typename Scalar>
+__global__ void average_m_blocks_kernel(
+    const Scalar * __restrict__ mx,
+    const Scalar * __restrict__ my,
+    const Scalar * __restrict__ mz,
+    const uint8_t * __restrict__ active_mask,
+    const double * __restrict__ ms_field,
+    double * __restrict__ block_out,
+    uint64_t n,
+    uint64_t out_stride,
+    int has_active_mask)
+{
+    __shared__ double shared[4][REDUCTION_BLOCK_SIZE];
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    double sx = 0.0;
+    double sy = 0.0;
+    double sz = 0.0;
+    double sw = 0.0;
+    for (; idx < n; idx += stride) {
+        if (has_active_mask && active_mask[idx] == 0) {
+            continue;
+        }
+        const double vx = to_f64(mx[idx]);
+        const double vy = to_f64(my[idx]);
+        const double vz = to_f64(mz[idx]);
+        if (!isfinite(vx) || !isfinite(vy) || !isfinite(vz)) {
+            continue;
+        }
+        if (ms_field != nullptr) {
+            const double w = ms_field[idx];
+            if (!isfinite(w) || w <= 0.0) {
+                continue;
+            }
+            sx += w * vx;
+            sy += w * vy;
+            sz += w * vz;
+            sw += w;
+        } else {
+            sx += vx;
+            sy += vy;
+            sz += vz;
+            sw += 1.0;
+        }
+    }
+
+    shared[0][threadIdx.x] = sx;
+    shared[1][threadIdx.x] = sy;
+    shared[2][threadIdx.x] = sz;
+    shared[3][threadIdx.x] = sw;
+    __syncthreads();
+
+    for (int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset) {
+            for (int c = 0; c < 4; ++c) {
+                shared[c][threadIdx.x] += shared[c][threadIdx.x + offset];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        for (int c = 0; c < 4; ++c) {
+            block_out[c * out_stride + blockIdx.x] = shared[c][0];
+        }
+    }
+}
+
+__global__ void reduce_sum_quad_blocks_kernel(
+    const double * __restrict__ input,
+    double * __restrict__ output,
+    uint64_t n,
+    uint64_t in_stride,
+    uint64_t out_stride)
+{
+    __shared__ double shared[4][REDUCTION_BLOCK_SIZE];
+    const uint64_t global =
+        static_cast<uint64_t>(blockIdx.x) * blockDim.x * 2ULL + threadIdx.x;
+    const uint64_t other = global + blockDim.x;
+
+    for (int c = 0; c < 4; ++c) {
+        const double *channel = input + c * in_stride;
+        double sum = 0.0;
+        if (global < n) sum += channel[global];
+        if (other < n) sum += channel[other];
+        shared[c][threadIdx.x] = sum;
+    }
+    __syncthreads();
+
+    for (int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset) {
+            for (int c = 0; c < 4; ++c) {
+                shared[c][threadIdx.x] += shared[c][threadIdx.x + offset];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        for (int c = 0; c < 4; ++c) {
+            output[c * out_stride + blockIdx.x] = shared[c][0];
+        }
+    }
+}
+
+template <typename Scalar>
+static bool reduce_average_m_impl(Context &ctx, double out_avg_m[3]) {
+    if (out_avg_m == nullptr) return false;
+    out_avg_m[0] = 0.0;
+    out_avg_m[1] = 0.0;
+    out_avg_m[2] = 0.0;
+    if (ctx.cell_count == 0) return true;
+    if (ctx.reduction_scratch == nullptr || ctx.reduction_scratch_aux == nullptr ||
+        ctx.reduction_scratch_len < 4 || ctx.reduction_scratch_aux_len < 4) {
+        ctx.last_error = "average_m reduction scratch unavailable";
+        return false;
+    }
+    if (!context_begin_compute_stream_work(ctx, "reduce_average_m")) {
+        return false;
+    }
+    cudaStream_t stream = context_compute_stream(ctx);
+    const uint64_t max_blocks = ctx.reduction_scratch_len / 4ULL;
+    uint64_t blocks = launch_grid_for(ctx.cell_count);
+    if (blocks > max_blocks) blocks = max_blocks;
+    if (blocks == 0) blocks = 1;
+
+    average_m_blocks_kernel<Scalar><<<
+        static_cast<unsigned int>(blocks), REDUCTION_BLOCK_SIZE, 0, stream>>>(
+        static_cast<const Scalar *>(ctx.m.x),
+        static_cast<const Scalar *>(ctx.m.y),
+        static_cast<const Scalar *>(ctx.m.z),
+        ctx.active_mask,
+        ctx.ms_field,
+        ctx.reduction_scratch,
+        ctx.cell_count,
+        blocks,
+        ctx.has_active_mask ? 1 : 0);
+
+    double *src = ctx.reduction_scratch;
+    double *dst = ctx.reduction_scratch_aux;
+    uint64_t current = blocks;
+    uint64_t src_stride = blocks;
+    while (current > 1) {
+        const uint64_t next_blocks =
+            (current + REDUCTION_BLOCK_SIZE * 2ULL - 1ULL) /
+            (REDUCTION_BLOCK_SIZE * 2ULL);
+        reduce_sum_quad_blocks_kernel<<<
+            static_cast<unsigned int>(next_blocks), REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            src, dst, current, src_stride, next_blocks);
+        current = next_blocks;
+        src_stride = next_blocks;
+        double *tmp = src;
+        src = dst;
+        dst = tmp;
+    }
+
+    double host_sums[4] = {0.0, 0.0, 0.0, 0.0};
+    cudaError_t err = cudaMemcpyAsync(
+        host_sums, src, sizeof(host_sums), cudaMemcpyDeviceToHost, stream);
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, "cudaMemcpyAsync(reduce_average_m)", err);
+        context_end_compute_stream_work(ctx, "reduce_average_m");
+        return false;
+    }
+    err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, "cudaStreamSynchronize(reduce_average_m)", err);
+        context_end_compute_stream_work(ctx, "reduce_average_m");
+        return false;
+    }
+    fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_REDUCTION);
+    if (fullmag_fdm_solver_phase_active(*ctx.execution_receipt)) {
+        fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(host_sums));
+        fullmag_fdm_record_control_scalar_host_sync(ctx);
+    }
+    if (!context_end_compute_stream_work(ctx, "reduce_average_m")) {
+        return false;
+    }
+    if (host_sums[3] > 0.0) {
+        out_avg_m[0] = host_sums[0] / host_sums[3];
+        out_avg_m[1] = host_sums[1] / host_sums[3];
+        out_avg_m[2] = host_sums[2] / host_sums[3];
+    }
+    return true;
+}
+
+bool reduce_average_m_fp64(Context &ctx, double out_avg_m[3]) {
+    return reduce_average_m_impl<double>(ctx, out_avg_m);
+}
+
+bool reduce_average_m_fp32(Context &ctx, double out_avg_m[3]) {
+    return reduce_average_m_impl<float>(ctx, out_avg_m);
+}
+
 } // namespace fdm
 } // namespace fullmag
