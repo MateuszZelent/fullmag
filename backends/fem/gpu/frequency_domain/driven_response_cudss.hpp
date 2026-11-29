@@ -33,6 +33,8 @@ struct DrivenResponseCudssOutcome {
     double max_magnetic_relative_residual_l2 = 0.0;
     double max_poisson_relative_residual_l2 = 0.0;
     std::uint64_t completed_frequency_count = 0;
+    std::uint64_t solution_d2h_bytes = 0;
+    std::uint64_t airbox_phi_d2h_bytes = 0;
     std::string error_message;
 };
 

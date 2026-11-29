@@ -108,6 +108,179 @@ fn field_handoff_tolerance(scale_a_per_m: f64) -> Option<f64> {
 }
 use fullmag_ir::EquilibriumSourceIR;
 use fullmag_ir::FemEigenPlanIR;
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+const MATERIALIZED_EQUILIBRIUM_CACHE_CAPACITY: usize = 4;
+
+/// Immutable k-independent equilibrium state shared across all k-points of a
+/// multi-k Floquet sweep.
+pub(super) struct MaterializedEquilibrium {
+    pub(super) problem: FemLlgProblem,
+    pub(super) equilibrium: Vec<Vector3>,
+    pub(super) relaxation_steps: u64,
+    pub(super) observables: EffectiveFieldObservables,
+    pub(super) source_artifact: Option<LoadedEquilibriumArtifact>,
+}
+
+static MATERIALIZED_EQUILIBRIUM_CACHE: LazyLock<
+    Mutex<VecDeque<(String, Arc<MaterializedEquilibrium>)>>,
+> = LazyLock::new(|| Mutex::new(VecDeque::with_capacity(MATERIALIZED_EQUILIBRIUM_CACHE_CAPACITY)));
+
+static EQUILIBRIUM_MATERIALIZATION_EVAL_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn reset_materialized_equilibrium_cache_for_tests() {
+    let mut cache = MATERIALIZED_EQUILIBRIUM_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.clear();
+    EQUILIBRIUM_MATERIALIZATION_EVAL_COUNT.store(0, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(super) fn materialized_equilibrium_eval_count_for_tests() -> u64 {
+    EQUILIBRIUM_MATERIALIZATION_EVAL_COUNT.load(Ordering::SeqCst)
+}
+
+fn update_digest_f64(digest: &mut Sha256, value: f64) {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    digest.update(normalized.to_bits().to_le_bytes());
+}
+
+fn update_digest_vec3_slice(digest: &mut Sha256, slice: &[Vector3]) {
+    digest.update((slice.len() as u64).to_le_bytes());
+    for vec in slice {
+        update_digest_f64(digest, vec[0]);
+        update_digest_f64(digest, vec[1]);
+        update_digest_f64(digest, vec[2]);
+    }
+}
+
+/// Canonical SHA-256 fingerprint of all k-independent inputs to
+/// `materialize_equilibrium`. Explicitly excludes `k_sampling`, `count`,
+/// `target`, and solver controls so every k-point in a multi-k Floquet sweep
+/// resolves the exact same key and reuses the immutable equilibrium state.
+fn materialized_equilibrium_cache_key(
+    plan: &FemEigenPlanIR,
+    initial_magnetization: &[Vector3],
+    source_relax_handoff: Option<&AcceptedFemRelaxStageHandoff>,
+) -> Option<String> {
+    let mut digest = Sha256::new();
+    digest.update(b"fem_materialized_equilibrium_v1\0");
+
+    // 1. Mesh geometry + topology (exact coordinates, markers, periodic pairs).
+    if let Ok(mesh_fp) = plan.mesh.mixed_topology_fingerprint_v3() {
+        digest.update(b"mesh_fp:");
+        digest.update(mesh_fp.as_bytes());
+        digest.update(b"\0");
+    } else if let Ok(mesh_json) = serde_json::to_vec(&plan.mesh) {
+        digest.update(b"mesh_json:");
+        digest.update(&mesh_json);
+        digest.update(b"\0");
+    } else {
+        return None;
+    }
+    update_digest_vec3_slice(&mut digest, &plan.mesh.nodes);
+    digest.update((plan.mesh.element_markers.len() as u64).to_le_bytes());
+    for marker in &plan.mesh.element_markers {
+        digest.update(marker.to_le_bytes());
+    }
+    digest.update((plan.mesh.boundary_markers.len() as u64).to_le_bytes());
+    for marker in &plan.mesh.boundary_markers {
+        digest.update(marker.to_le_bytes());
+    }
+    digest.update((plan.mesh.periodic_node_pairs.len() as u64).to_le_bytes());
+    if let Ok(pairs_json) = serde_json::to_vec(&plan.mesh.periodic_node_pairs) {
+        digest.update(&pairs_json);
+    }
+
+    // 2. Material & k-independent physics terms.
+    let material_json = serde_json::to_vec(&plan.material).ok()?;
+    digest.update(b"mat:");
+    digest.update(&material_json);
+    digest.update(b"\0");
+    update_digest_f64(&mut digest, plan.gyromagnetic_ratio);
+    digest.update([plan.enable_exchange as u8, plan.enable_demag as u8]);
+    match plan.external_field {
+        Some(field) => {
+            digest.update([1u8]);
+            update_digest_f64(&mut digest, field[0]);
+            update_digest_f64(&mut digest, field[1]);
+            update_digest_f64(&mut digest, field[2]);
+        }
+        None => digest.update([0u8]),
+    }
+    match plan.dmi_interface_normal {
+        Some(normal) => {
+            digest.update([1u8]);
+            update_digest_f64(&mut digest, normal[0]);
+            update_digest_f64(&mut digest, normal[1]);
+            update_digest_f64(&mut digest, normal[2]);
+        }
+        None => digest.update([0u8]),
+    }
+    if let Ok(demag_json) = serde_json::to_vec(&(
+        resolved_demag_realization(plan),
+        &plan.air_box_config,
+        &plan.magnetostatic_bc,
+        super::eigen_policy::open_airbox_k0_modal_requested(plan),
+        &plan.operator.kind,
+        &plan.spin_wave_bc,
+    )) {
+        digest.update(b"demag_bc:");
+        digest.update(&demag_json);
+        digest.update(b"\0");
+    } else {
+        return None;
+    }
+
+    // 3. Equilibrium source (including live file content digest for artifacts).
+    match &plan.equilibrium {
+        EquilibriumSourceIR::Artifact { path } => {
+            digest.update(b"eq_artifact:");
+            digest.update(path.as_bytes());
+            digest.update(b"\0");
+            let raw_bytes = std::fs::read(path).ok()?;
+            let mut file_digest = Sha256::new();
+            file_digest.update(&raw_bytes);
+            digest.update(file_digest.finalize());
+        }
+        other => {
+            let other_json = serde_json::to_vec(other).ok()?;
+            digest.update(b"eq_other:");
+            digest.update(&other_json);
+            digest.update(b"\0");
+        }
+    }
+    update_digest_vec3_slice(&mut digest, initial_magnetization);
+
+    // 4. Optional relax-stage handoff certificate & fields.
+    match source_relax_handoff {
+        Some(handoff) => {
+            digest.update([1u8]);
+            digest.update(handoff.content_sha256.as_bytes());
+            digest.update(b"\0");
+            digest.update(handoff.equilibrium_content_sha256.as_bytes());
+            digest.update(b"\0");
+            update_digest_vec3_slice(&mut digest, &handoff.certified_fields.h_ex_a_per_m);
+            update_digest_vec3_slice(&mut digest, &handoff.certified_fields.h_demag_a_per_m);
+            update_digest_vec3_slice(&mut digest, &handoff.certified_fields.h_ext_a_per_m);
+            update_digest_vec3_slice(&mut digest, &handoff.certified_fields.h_eff_a_per_m);
+            if let Some(h_ani) = &handoff.certified_fields.h_anisotropy_a_per_m {
+                digest.update([1u8]);
+                update_digest_vec3_slice(&mut digest, h_ani);
+            } else {
+                digest.update([0u8]);
+            }
+        }
+        None => digest.update([0u8]),
+    }
+
+    Some(format!("sha256:{:x}", digest.finalize()))
+}
 
 pub(super) fn prepare_single_k_stage_continuation(
     plan: &FemEigenPlanIR,
@@ -385,7 +558,75 @@ pub(super) fn bind_stage_continuation_artifacts(
     Ok(())
 }
 
+pub(super) fn materialize_equilibrium_shared(
+    plan: &FemEigenPlanIR,
+    initial_magnetization: &[Vector3],
+    source_relax_handoff: Option<&AcceptedFemRelaxStageHandoff>,
+) -> Result<Arc<MaterializedEquilibrium>, RunError> {
+    let cache_key =
+        materialized_equilibrium_cache_key(plan, initial_magnetization, source_relax_handoff);
+    if let Some(ref key) = cache_key {
+        let mut cache = MATERIALIZED_EQUILIBRIUM_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = cache.iter().position(|(cached_key, _)| cached_key == key) {
+            let entry = cache.remove(pos).expect("position exists");
+            let shared = Arc::clone(&entry.1);
+            cache.push_front(entry);
+            return Ok(shared);
+        }
+    }
+
+    let (problem, equilibrium, relaxation_steps, observables, source_artifact) =
+        materialize_equilibrium_uncached(plan, initial_magnetization, source_relax_handoff)?;
+    EQUILIBRIUM_MATERIALIZATION_EVAL_COUNT.fetch_add(1, Ordering::SeqCst);
+    let shared = Arc::new(MaterializedEquilibrium {
+        problem,
+        equilibrium,
+        relaxation_steps,
+        observables,
+        source_artifact,
+    });
+    if let Some(key) = cache_key {
+        let mut cache = MATERIALIZED_EQUILIBRIUM_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !cache.iter().any(|(cached_key, _)| cached_key == &key) {
+            if cache.len() >= MATERIALIZED_EQUILIBRIUM_CACHE_CAPACITY {
+                cache.pop_back();
+            }
+            cache.push_front((key, Arc::clone(&shared)));
+        }
+    }
+    Ok(shared)
+}
+
 pub(super) fn materialize_equilibrium(
+    plan: &FemEigenPlanIR,
+    initial_magnetization: &[Vector3],
+    source_relax_handoff: Option<&AcceptedFemRelaxStageHandoff>,
+) -> Result<
+    (
+        FemLlgProblem,
+        Vec<Vector3>,
+        u64,
+        EffectiveFieldObservables,
+        Option<LoadedEquilibriumArtifact>,
+    ),
+    RunError,
+> {
+    let shared =
+        materialize_equilibrium_shared(plan, initial_magnetization, source_relax_handoff)?;
+    Ok((
+        shared.problem.clone(),
+        shared.equilibrium.clone(),
+        shared.relaxation_steps,
+        shared.observables.clone(),
+        shared.source_artifact.clone(),
+    ))
+}
+
+fn materialize_equilibrium_uncached(
     plan: &FemEigenPlanIR,
     initial_magnetization: &[Vector3],
     source_relax_handoff: Option<&AcceptedFemRelaxStageHandoff>,
@@ -1223,6 +1464,89 @@ mod magnetic_field_replay_tests {
                 &[1.0],
             ),
             None
+        );
+    }
+
+    #[test]
+    fn multi_k_floquet_sweep_reuses_materialized_equilibrium_once_per_sweep() {
+        use super::{
+            materialize_equilibrium_shared, materialized_equilibrium_eval_count_for_tests,
+            reset_materialized_equilibrium_cache_for_tests,
+        };
+        use fullmag_ir::{
+            EquilibriumSourceIR, FemConnectivityIR, FemFacetConnectivityIR, KSamplingIR, MeshIR,
+            SpinWaveBoundaryConditionIR, SpinWaveBoundaryConfigIR, SpinWaveBoundaryKindIR,
+        };
+
+        reset_materialized_equilibrium_cache_for_tests();
+
+        let mesh = MeshIR {
+            mesh_name: "unit_tet_multi_k".to_string(),
+            nodes: vec![
+                [0.0, 0.0, 0.0],
+                [10.0e-9, 0.0, 0.0],
+                [0.0, 10.0e-9, 0.0],
+                [0.0, 0.0, 10.0e-9],
+            ],
+            cells: FemConnectivityIR::from_tet4(vec![[0, 1, 2, 3]]),
+            element_markers: vec![1],
+            facets: FemFacetConnectivityIR::empty(),
+            boundary_markers: Vec::new(),
+            periodic_boundary_pairs: Vec::new(),
+            periodic_node_pairs: Vec::new(),
+            per_domain_quality: std::collections::HashMap::new(),
+        };
+        let initial_m = vec![[0.0, 0.0, 1.0]; 4];
+        let mut base_plan = super::super::eigen_tests::minimal_native_modal_plan();
+        base_plan.mesh = mesh;
+        base_plan.equilibrium = EquilibriumSourceIR::Provided;
+        base_plan.equilibrium_magnetization = initial_m.clone();
+        base_plan.enable_exchange = true;
+        base_plan.enable_demag = false;
+        base_plan.external_field = Some([0.0, 0.0, 8.0e4]);
+        base_plan.spin_wave_bc = SpinWaveBoundaryConditionIR::Config(SpinWaveBoundaryConfigIR {
+            kind: SpinWaveBoundaryKindIR::Floquet,
+            boundary_pair_id: None,
+            pair_ids: Vec::new(),
+            phase_convention: fullmag_ir::PhaseConventionIR::default(),
+            surface_anisotropy_ks: None,
+            surface_anisotropy_axis: None,
+        });
+
+        let k_points = [[0.0, 0.0, 0.0], [1.0e7, 0.0, 0.0], [2.5e7, 0.0, 0.0]];
+        let mut first_ptr = None;
+        for k_vec in k_points {
+            let mut k_plan = base_plan.clone();
+            k_plan.k_sampling = Some(KSamplingIR::Single { k_vector: k_vec });
+            let shared = materialize_equilibrium_shared(&k_plan, &initial_m, None)
+                .expect("multi-k equilibrium materialization must succeed");
+            let ptr = std::sync::Arc::as_ptr(&shared);
+            if let Some(expected) = first_ptr {
+                assert_eq!(ptr, expected, "every k-point must share the same Arc");
+            } else {
+                first_ptr = Some(ptr);
+            }
+        }
+        assert_eq!(
+            materialized_equilibrium_eval_count_for_tests(),
+            1,
+            "multi-k Floquet sweep must evaluate equilibrium exactly once"
+        );
+
+        // Changing external_field (bias-field sweep) must NOT reuse the old equilibrium.
+        let mut shifted_field_plan = base_plan.clone();
+        shifted_field_plan.external_field = Some([0.0, 0.0, 1.2e5]);
+        let shifted = materialize_equilibrium_shared(&shifted_field_plan, &initial_m, None)
+            .expect("shifted-field equilibrium materialization must succeed");
+        assert_ne!(
+            std::sync::Arc::as_ptr(&shifted),
+            first_ptr.unwrap(),
+            "different bias field must materialize a distinct equilibrium"
+        );
+        assert_eq!(
+            materialized_equilibrium_eval_count_for_tests(),
+            2,
+            "bias field change must trigger fresh equilibrium evaluation"
         );
     }
 }

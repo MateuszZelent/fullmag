@@ -348,25 +348,56 @@ bool validate_csr_view(
     return true;
 }
 
-struct StaticPeriodicReduction {
+struct ComplexScalar {
+    double re = 0.0;
+    double im = 0.0;
+};
+
+// Returns conj(a) * b = e^{i(phi_b - phi_a)} for unit-modulus phases a, b.
+ComplexScalar complex_mul_conj_left(ComplexScalar a, ComplexScalar b) noexcept
+{
+    return {a.re * b.re + a.im * b.im, a.re * b.im - a.im * b.re};
+}
+
+double wrap_phase_rad(double phase_rad) noexcept
+{
+    constexpr double kTwoPiLocal = 6.283185307179586476925286766559005768;
+    return std::remainder(phase_rad, kTwoPiLocal);
+}
+
+struct PeriodicOrFloquetReduction {
     bool active = false;
+    bool complex_floquet = false;
     std::uint64_t full_node_count = 0;
     std::uint64_t reduced_node_count = 0;
     std::vector<std::uint32_t> node_to_reduced;
     std::vector<std::uint32_t> class_size;
+    // Per-node Bloch factor e^{+i phi_u} mapping reduced -> full:
+    //   q_full[u] = node_phase[u] * q_red[node_to_reduced[u]]
+    std::vector<ComplexScalar> node_phase;
 };
 
-bool build_static_periodic_reduction(
-    const DrivenFrequencyResponseMfemValidationProblem &problem,
-    StaticPeriodicReduction &out,
+struct PhasedNodePair {
+    std::uint64_t node_a = 0;
+    std::uint64_t node_b = 0;
+    double phase_rad = 0.0;
+};
+
+bool build_phased_periodic_reduction(
+    std::uint64_t n,
+    const std::vector<PhasedNodePair> &pairs,
+    bool complex_floquet,
+    const char *label,
+    PeriodicOrFloquetReduction &out,
     std::string &error)
 {
-    const std::uint64_t n = problem.descriptor.node_count;
-    out = StaticPeriodicReduction{};
+    out = PeriodicOrFloquetReduction{};
     out.full_node_count = n;
+    out.complex_floquet = complex_floquet;
     out.node_to_reduced.resize(static_cast<std::size_t>(n));
+    out.node_phase.assign(static_cast<std::size_t>(n), ComplexScalar{1.0, 0.0});
 
-    if (problem.static_periodic_node_pair_count == 0u) {
+    if (pairs.empty()) {
         out.active = false;
         out.reduced_node_count = n;
         out.class_size.assign(static_cast<std::size_t>(n), 1u);
@@ -375,61 +406,195 @@ bool build_static_periodic_reduction(
         }
         return true;
     }
-    if (problem.static_periodic_node_pairs == nullptr) {
-        error = "cuDSS driven response static periodic reduction requires non-null node pairs";
-        return false;
-    }
 
-    std::vector<std::uint64_t> parent(static_cast<std::size_t>(n));
-    for (std::uint64_t i = 0; i < n; ++i) {
-        parent[static_cast<std::size_t>(i)] = i;
-    }
-    auto find_root = [&](std::uint64_t x) {
-        while (parent[static_cast<std::size_t>(x)] != x) {
-            parent[static_cast<std::size_t>(x)] =
-                parent[static_cast<std::size_t>(parent[static_cast<std::size_t>(x)])];
-            x = parent[static_cast<std::size_t>(x)];
-        }
-        return x;
-    };
-
-    for (std::uint64_t p = 0; p < problem.static_periodic_node_pair_count; ++p) {
-        const std::uint64_t a = problem.static_periodic_node_pairs[2u * p];
-        const std::uint64_t b = problem.static_periodic_node_pairs[2u * p + 1u];
-        if (a >= n || b >= n || a == b) {
-            error = "cuDSS driven response received invalid static periodic node pair";
+    // Build adjacency list and union-find with exact phase propagation:
+    // pair (a, b, theta) enforces u_b = e^{i theta} u_a => phi_b = phi_a + theta.
+    std::vector<std::vector<std::pair<std::uint64_t, double>>> adj(static_cast<std::size_t>(n));
+    for (const PhasedNodePair &pair : pairs) {
+        if (pair.node_a >= n || pair.node_b >= n || pair.node_a == pair.node_b ||
+            !std::isfinite(pair.phase_rad)) {
+            error = std::string("cuDSS driven response received invalid ") + label + " periodic pair";
             return false;
         }
-        const std::uint64_t ra = find_root(a);
-        const std::uint64_t rb = find_root(b);
-        if (ra != rb) {
-            if (ra < rb) {
-                parent[static_cast<std::size_t>(rb)] = ra;
-            } else {
-                parent[static_cast<std::size_t>(ra)] = rb;
+        adj[static_cast<std::size_t>(pair.node_a)].emplace_back(pair.node_b, pair.phase_rad);
+        adj[static_cast<std::size_t>(pair.node_b)].emplace_back(pair.node_a, -pair.phase_rad);
+    }
+
+    constexpr double kLoopTol = 1.0e-10;
+    std::vector<std::uint8_t> visited(static_cast<std::size_t>(n), 0u);
+    std::vector<double> phase_rad(static_cast<std::size_t>(n), 0.0);
+    std::vector<std::uint64_t> queue;
+    queue.reserve(static_cast<std::size_t>(n));
+
+    out.class_size.clear();
+    for (std::uint64_t seed = 0; seed < n; ++seed) {
+        if (visited[static_cast<std::size_t>(seed)] != 0u) {
+            continue;
+        }
+        const std::uint32_t red_id = static_cast<std::uint32_t>(out.class_size.size());
+        out.class_size.push_back(0u);
+        visited[static_cast<std::size_t>(seed)] = 1u;
+        phase_rad[static_cast<std::size_t>(seed)] = 0.0;
+        queue.clear();
+        queue.push_back(seed);
+        for (std::size_t head = 0; head < queue.size(); ++head) {
+            const std::uint64_t u = queue[head];
+            out.node_to_reduced[static_cast<std::size_t>(u)] = red_id;
+            out.class_size[static_cast<std::size_t>(red_id)] += 1u;
+            const double phi_u = phase_rad[static_cast<std::size_t>(u)];
+            for (const auto &edge : adj[static_cast<std::size_t>(u)]) {
+                const std::uint64_t v = edge.first;
+                const double expected_phi_v = phi_u + edge.second;
+                if (visited[static_cast<std::size_t>(v)] == 0u) {
+                    visited[static_cast<std::size_t>(v)] = 1u;
+                    phase_rad[static_cast<std::size_t>(v)] = expected_phi_v;
+                    queue.push_back(v);
+                } else {
+                    const double residual = std::abs(
+                        wrap_phase_rad(phase_rad[static_cast<std::size_t>(v)] - expected_phi_v));
+                    if (residual > kLoopTol) {
+                        error = std::string("cuDSS driven response ") + label +
+                            " Floquet phase loop constraints are inconsistent";
+                        return false;
+                    }
+                }
             }
         }
     }
 
-    std::vector<std::uint32_t> root_to_reduced(
-        static_cast<std::size_t>(n),
-        std::numeric_limits<std::uint32_t>::max());
-    out.class_size.clear();
     for (std::uint64_t i = 0; i < n; ++i) {
-        const std::uint64_t r = find_root(i);
-        if (root_to_reduced[static_cast<std::size_t>(r)] ==
-            std::numeric_limits<std::uint32_t>::max()) {
-            const std::uint32_t id = static_cast<std::uint32_t>(out.class_size.size());
-            root_to_reduced[static_cast<std::size_t>(r)] = id;
-            out.class_size.push_back(0u);
+        const double theta = phase_rad[static_cast<std::size_t>(i)];
+        if (theta == 0.0) {
+            out.node_phase[static_cast<std::size_t>(i)] = {1.0, 0.0};
+        } else {
+            out.node_phase[static_cast<std::size_t>(i)] = {std::cos(theta), std::sin(theta)};
         }
-        const std::uint32_t red = root_to_reduced[static_cast<std::size_t>(r)];
-        out.node_to_reduced[static_cast<std::size_t>(i)] = red;
-        out.class_size[static_cast<std::size_t>(red)] += 1u;
     }
     out.reduced_node_count = static_cast<std::uint64_t>(out.class_size.size());
     out.active = out.reduced_node_count < n;
     return true;
+}
+
+bool build_magnetic_reduction(
+    const DrivenFrequencyResponseSolveRequest &request,
+    PeriodicOrFloquetReduction &out,
+    std::string &error)
+{
+    const auto &problem = request.mfem_validation_problem;
+    const std::uint64_t n = problem.descriptor.node_count;
+    std::vector<PhasedNodePair> pairs;
+
+    if (request.floquet_periodic_pair_count > 0u) {
+        if (request.floquet_periodic_pairs == nullptr) {
+            error = "cuDSS driven response Floquet reduction requires non-null floquet_periodic_pairs";
+            return false;
+        }
+        pairs.reserve(static_cast<std::size_t>(
+            request.floquet_periodic_pair_count + problem.static_periodic_node_pair_count));
+        for (std::uint64_t p = 0; p < request.floquet_periodic_pair_count; ++p) {
+            const FrequencyDomainFloquetPeriodicPair &fp = request.floquet_periodic_pairs[p];
+            if (fp.node_a >= n || fp.node_b >= n) {
+                // Skip airbox-only pairs that live beyond magnetic node_count when airbox pairs share the buffer.
+                continue;
+            }
+            if (!fp.has_phase || !std::isfinite(fp.phase_rad)) {
+                error = "cuDSS driven response Floquet pair requires finite phase_rad";
+                return false;
+            }
+            pairs.push_back(PhasedNodePair{fp.node_a, fp.node_b, fp.phase_rad});
+        }
+    }
+
+    if (problem.static_periodic_node_pair_count > 0u) {
+        if (problem.static_periodic_node_pairs == nullptr) {
+            error = "cuDSS driven response static periodic reduction requires non-null node pairs";
+            return false;
+        }
+        for (std::uint64_t p = 0; p < problem.static_periodic_node_pair_count; ++p) {
+            pairs.push_back(PhasedNodePair{
+                problem.static_periodic_node_pairs[2u * p],
+                problem.static_periodic_node_pairs[2u * p + 1u],
+                0.0,
+            });
+        }
+    }
+
+    const bool is_floquet = request_has_nonzero_floquet_k(request);
+    return build_phased_periodic_reduction(n, pairs, is_floquet, "magnetic", out, error);
+}
+
+bool build_phi_reduction(
+    const DrivenFrequencyResponseSolveRequest &request,
+    const DrivenFrequencyResponseDemagSparseBlocks *blocks,
+    PeriodicOrFloquetReduction &out,
+    bool &out_missing_phase_metadata,
+    std::string &error)
+{
+    out = PeriodicOrFloquetReduction{};
+    out_missing_phase_metadata = false;
+    if (blocks == nullptr) {
+        return true;
+    }
+    const std::uint64_t n_phi = blocks->phi_dof_count;
+    std::vector<PhasedNodePair> pairs;
+    const bool is_floquet = request_has_nonzero_floquet_k(request);
+
+    if (is_floquet && blocks->is_periodic_reduced == 0u &&
+        request.periodic_airbox_magnetostatic_periodic_node_pair_count > 0u) {
+        if (request.periodic_airbox_magnetostatic_periodic_node_pairs == nullptr ||
+            request.floquet_periodic_pairs == nullptr ||
+            request.floquet_periodic_pair_count == 0u) {
+            out_missing_phase_metadata = true;
+            error = "cuDSS driven response Floquet airbox requires phase-annotated periodic pairs";
+            return false;
+        }
+        const std::uint64_t n_mag = blocks->magnetic_node_count;
+        const std::uint32_t *mag_to_full = blocks->magnetic_node_indices;
+        pairs.reserve(static_cast<std::size_t>(
+            request.periodic_airbox_magnetostatic_periodic_node_pair_count));
+        for (std::uint64_t p = 0;
+             p < request.periodic_airbox_magnetostatic_periodic_node_pair_count;
+             ++p) {
+            const std::uint64_t a =
+                request.periodic_airbox_magnetostatic_periodic_node_pairs[2u * p];
+            const std::uint64_t b =
+                request.periodic_airbox_magnetostatic_periodic_node_pairs[2u * p + 1u];
+            bool found = false;
+            double matched_phase = 0.0;
+            for (std::uint64_t fp_i = 0; fp_i < request.floquet_periodic_pair_count; ++fp_i) {
+                const FrequencyDomainFloquetPeriodicPair &fp = request.floquet_periodic_pairs[fp_i];
+                if (!fp.has_phase || !std::isfinite(fp.phase_rad)) {
+                    continue;
+                }
+                // Map compact magnetic indices through magnetic_node_indices when present;
+                // pairs with either endpoint >= n_mag are already in full-mesh airbox indices.
+                std::uint64_t full_a = fp.node_a;
+                std::uint64_t full_b = fp.node_b;
+                if (mag_to_full != nullptr && fp.node_a < n_mag && fp.node_b < n_mag) {
+                    full_a = static_cast<std::uint64_t>(mag_to_full[fp.node_a]);
+                    full_b = static_cast<std::uint64_t>(mag_to_full[fp.node_b]);
+                }
+                if (full_a == a && full_b == b) {
+                    matched_phase = fp.phase_rad;
+                    found = true;
+                    break;
+                }
+                if (full_a == b && full_b == a) {
+                    matched_phase = -fp.phase_rad;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                out_missing_phase_metadata = true;
+                error = "cuDSS driven response Floquet airbox delta_phi pair missing matching phase metadata";
+                return false;
+            }
+            pairs.push_back(PhasedNodePair{a, b, matched_phase});
+        }
+    }
+
+    return build_phased_periodic_reduction(n_phi, pairs, is_floquet, "airbox_phi", out, error);
 }
 
 struct DrivenResponseAugmentedCsr {
@@ -439,7 +604,7 @@ struct DrivenResponseAugmentedCsr {
     std::uint32_t n_aug = 0;
     std::vector<std::uint32_t> row_ptr;
     std::vector<std::uint32_t> col_indices;
-    std::vector<double> base_real_values;
+    std::vector<double2> base_values;
     std::vector<std::uint32_t> slot_csr_indices;
     std::vector<double> slot_mass_entries;
     double inf_norm_p = 0.0;
@@ -448,7 +613,8 @@ struct DrivenResponseAugmentedCsr {
 
 bool assemble_augmented_csr(
     const DrivenFrequencyResponseSolveRequest &request,
-    const StaticPeriodicReduction &periodic,
+    const PeriodicOrFloquetReduction &periodic,
+    const PeriodicOrFloquetReduction &phi_periodic,
     const DrivenFrequencyResponseDemagSparseBlocks *blocks,
     DrivenResponseAugmentedCsr &out,
     std::string &error)
@@ -457,7 +623,8 @@ bool assemble_augmented_csr(
     const std::uint64_t n_m = problem.descriptor.node_count;
     const std::uint64_t n_m_eff = periodic.reduced_node_count;
     const std::uint64_t n_q = n_m_eff * 2u;
-    const std::uint64_t n_phi = blocks != nullptr ? blocks->phi_dof_count : 0u;
+    const std::uint64_t n_phi_raw = blocks != nullptr ? blocks->phi_dof_count : 0u;
+    const std::uint64_t n_phi = blocks != nullptr ? phi_periodic.reduced_node_count : 0u;
     const std::uint64_t n_aug = n_q + n_phi;
     const double gamma0 = request.solve_request.operator_request.gamma0;
     const double uniform_alpha = request.solve_request.operator_request.alpha;
@@ -485,7 +652,7 @@ bool assemble_augmented_csr(
             alpha_u / static_cast<double>(periodic.class_size[static_cast<std::size_t>(ru)]);
     }
 
-    std::vector<std::vector<std::pair<std::uint32_t, double>>> rows(
+    std::vector<std::vector<std::pair<std::uint32_t, double2>>> rows(
         static_cast<std::size_t>(n_aug));
 
     // Reserve all 4 diagonal mass/damping entries for every reduced magnetic
@@ -493,14 +660,25 @@ bool assemble_augmented_csr(
     for (std::uint64_t r = 0; r < n_m_eff; ++r) {
         const std::uint32_t d0 = static_cast<std::uint32_t>(2u * r);
         const std::uint32_t d1 = d0 + 1u;
-        rows[d0].emplace_back(d0, 0.0);
-        rows[d0].emplace_back(d1, 0.0);
-        rows[d1].emplace_back(d0, 0.0);
-        rows[d1].emplace_back(d1, 0.0);
+        rows[d0].emplace_back(d0, make_double2(0.0, 0.0));
+        rows[d0].emplace_back(d1, make_double2(0.0, 0.0));
+        rows[d1].emplace_back(d0, make_double2(0.0, 0.0));
+        rows[d1].emplace_back(d1, make_double2(0.0, 0.0));
     }
 
+    auto add_phased_real_entry = [&](
+        std::uint32_t row,
+        std::uint32_t col,
+        double real_val,
+        ComplexScalar phase) {
+        if (real_val != 0.0) {
+            rows[row].emplace_back(col, make_double2(real_val * phase.re, real_val * phase.im));
+        }
+    };
+
     // Left-multiplies an effective-field 2x2 block B by R_{gamma0} = gamma0 * [[0, 1], [-1, 0]]
-    // and applies static-periodic row compression 1/|C_{r_u}| and column prolongation.
+    // and applies periodic/Floquet Bloch row compression (e^{-i phi_u} / |C_{r_u}|)
+    // and column prolongation (e^{+i phi_v}).
     auto add_effective_field_block = [&](
         std::uint64_t mag_row_u,
         std::uint64_t mag_col_v,
@@ -512,22 +690,17 @@ bool assemble_augmented_csr(
         const std::uint32_t rv = periodic.node_to_reduced[static_cast<std::size_t>(mag_col_v)];
         const double scale =
             gamma0 / static_cast<double>(periodic.class_size[static_cast<std::size_t>(ru)]);
+        const ComplexScalar ph = complex_mul_conj_left(
+            periodic.node_phase[static_cast<std::size_t>(mag_row_u)],
+            periodic.node_phase[static_cast<std::size_t>(mag_col_v)]);
         const std::uint32_t r0 = 2u * ru;
         const std::uint32_t r1 = r0 + 1u;
         const std::uint32_t c0 = 2u * rv;
         const std::uint32_t c1 = c0 + 1u;
-        if (b10 != 0.0) {
-            rows[r0].emplace_back(c0, scale * b10);
-        }
-        if (b11 != 0.0) {
-            rows[r0].emplace_back(c1, scale * b11);
-        }
-        if (b00 != 0.0) {
-            rows[r1].emplace_back(c0, -scale * b00);
-        }
-        if (b01 != 0.0) {
-            rows[r1].emplace_back(c1, -scale * b01);
-        }
+        add_phased_real_entry(r0, c0, scale * b10, ph);
+        add_phased_real_entry(r0, c1, scale * b11, ph);
+        add_phased_real_entry(r1, c0, -scale * b00, ph);
+        add_phased_real_entry(r1, c1, -scale * b01, ph);
     };
 
     // 1. Exchange edges (matches driven_response_gpu.cu::exchange_kernel)
@@ -716,13 +889,12 @@ bool assemble_augmented_csr(
                             periodic.node_to_reduced[static_cast<std::size_t>(node_b)];
                         const double scale = gamma0 /
                             static_cast<double>(periodic.class_size[static_cast<std::size_t>(ra)]);
+                        const ComplexScalar ph = complex_mul_conj_left(
+                            periodic.node_phase[static_cast<std::size_t>(node_a)],
+                            periodic.node_phase[static_cast<std::size_t>(node_b)]);
                         const std::uint32_t col = 2u * rb + static_cast<std::uint32_t>(t);
-                        if (h1 != 0.0) {
-                            rows[2u * ra].emplace_back(col, scale * h1);
-                        }
-                        if (h0 != 0.0) {
-                            rows[2u * ra + 1u].emplace_back(col, -scale * h0);
-                        }
+                        add_phased_real_entry(2u * ra, col, scale * h1, ph);
+                        add_phased_real_entry(2u * ra + 1u, col, -scale * h0, ph);
                     }
                 }
             }
@@ -742,13 +914,13 @@ bool assemble_augmented_csr(
             error = "cuDSS driven response periodic demag_sparse_blocks missing periodic_reduced_node";
             return false;
         }
-        if (!validate_csr_view(blocks->poisson_matrix, n_phi, n_phi, "poisson_matrix", error) ||
-            !validate_csr_view(blocks->rhs_x, n_phi, blocks->full_node_count, "rhs_x", error) ||
-            !validate_csr_view(blocks->rhs_y, n_phi, blocks->full_node_count, "rhs_y", error) ||
-            !validate_csr_view(blocks->rhs_z, n_phi, blocks->full_node_count, "rhs_z", error) ||
-            !validate_csr_view(blocks->recovery_x, blocks->full_node_count, n_phi, "recovery_x", error) ||
-            !validate_csr_view(blocks->recovery_y, blocks->full_node_count, n_phi, "recovery_y", error) ||
-            !validate_csr_view(blocks->recovery_z, blocks->full_node_count, n_phi, "recovery_z", error)) {
+        if (!validate_csr_view(blocks->poisson_matrix, n_phi_raw, n_phi_raw, "poisson_matrix", error) ||
+            !validate_csr_view(blocks->rhs_x, n_phi_raw, blocks->full_node_count, "rhs_x", error) ||
+            !validate_csr_view(blocks->rhs_y, n_phi_raw, blocks->full_node_count, "rhs_y", error) ||
+            !validate_csr_view(blocks->rhs_z, n_phi_raw, blocks->full_node_count, "rhs_z", error) ||
+            !validate_csr_view(blocks->recovery_x, blocks->full_node_count, n_phi_raw, "recovery_x", error) ||
+            !validate_csr_view(blocks->recovery_y, blocks->full_node_count, n_phi_raw, "recovery_y", error) ||
+            !validate_csr_view(blocks->recovery_z, blocks->full_node_count, n_phi_raw, "recovery_z", error)) {
             return false;
         }
         if (blocks->ess_tdof_count > 0u && blocks->ess_tdofs == nullptr) {
@@ -756,19 +928,21 @@ bool assemble_augmented_csr(
             return false;
         }
 
-        std::vector<std::uint8_t> is_ess_row(static_cast<std::size_t>(n_phi), 0u);
+        std::vector<std::uint8_t> is_ess_row(static_cast<std::size_t>(n_phi_raw), 0u);
+        std::vector<std::uint8_t> is_ess_reduced(static_cast<std::size_t>(n_phi), 0u);
         for (std::uint64_t i = 0; i < blocks->ess_tdof_count; ++i) {
             const std::uint32_t ess = blocks->ess_tdofs[i];
-            if (static_cast<std::uint64_t>(ess) >= n_phi) {
+            if (static_cast<std::uint64_t>(ess) >= n_phi_raw) {
                 error = "cuDSS driven response demag_sparse_blocks ess_tdof out of range";
                 return false;
             }
             is_ess_row[static_cast<std::size_t>(ess)] = 1u;
+            is_ess_reduced[phi_periodic.node_to_reduced[static_cast<std::size_t>(ess)]] = 1u;
         }
 
         if (blocks->is_periodic_reduced != 0u) {
             for (std::uint64_t u = 0; u < blocks->full_node_count; ++u) {
-                if (static_cast<std::uint64_t>(blocks->periodic_reduced_node[u]) >= n_phi) {
+                if (static_cast<std::uint64_t>(blocks->periodic_reduced_node[u]) >= n_phi_raw) {
                     error = "cuDSS driven response periodic_reduced_node entry out of range";
                     return false;
                 }
@@ -793,12 +967,13 @@ bool assemble_augmented_csr(
         const std::array<const DrivenFrequencyResponseSparseCsrView *, 3> rhs_views = {
             &blocks->rhs_x, &blocks->rhs_y, &blocks->rhs_z};
 
-        // K_{q phi} = R_{gamma0} E_lift^T G_rec (with periodic row averaging if active)
+        // K_{q phi} = C_{Fl,m} R_{gamma0} E_lift^T G_rec L_{Fl,phi}
         for (std::uint64_t u = 0; u < n_m; ++u) {
             const std::uint32_t g = blocks->magnetic_node_indices[u];
             const std::uint32_t ru = periodic.node_to_reduced[static_cast<std::size_t>(u)];
             const double scale =
                 gamma0 / static_cast<double>(periodic.class_size[static_cast<std::size_t>(ru)]);
+            const ComplexScalar mag_phase = periodic.node_phase[static_cast<std::size_t>(u)];
             const TangentFrameNode &node = problem.nodes[u];
             for (int c = 0; c < 3; ++c) {
                 const auto &rec = *rec_views[static_cast<std::size_t>(c)];
@@ -807,29 +982,35 @@ bool assemble_augmented_csr(
                 for (std::uint32_t cursor = begin; cursor < end; ++cursor) {
                     const std::uint32_t p = rec.col_indices[cursor];
                     const double val = rec.values[cursor];
-                    if (static_cast<std::uint64_t>(p) >= n_phi || !std::isfinite(val)) {
+                    if (static_cast<std::uint64_t>(p) >= n_phi_raw || !std::isfinite(val)) {
                         error = "cuDSS driven response received invalid recovery CSR entry";
                         return false;
                     }
-                    const std::uint32_t col = static_cast<std::uint32_t>(n_q) + p;
+                    const std::uint32_t rp =
+                        phi_periodic.node_to_reduced[static_cast<std::size_t>(p)];
+                    const ComplexScalar ph = complex_mul_conj_left(
+                        mag_phase,
+                        phi_periodic.node_phase[static_cast<std::size_t>(p)]);
+                    const std::uint32_t col = static_cast<std::uint32_t>(n_q) + rp;
                     const double c0 = scale * node.e2[c] * val;
                     const double c1 = -scale * node.e1[c] * val;
-                    if (c0 != 0.0) {
-                        rows[2u * ru].emplace_back(col, c0);
-                    }
-                    if (c1 != 0.0) {
-                        rows[2u * ru + 1u].emplace_back(col, c1);
-                    }
+                    add_phased_real_entry(2u * ru, col, c0, ph);
+                    add_phased_real_entry(2u * ru + 1u, col, c1, ph);
                 }
             }
         }
 
-        // -R_{phi q} = -D_rhs E_lift L_per (explicitly skipping ess_tdofs rows!)
-        for (std::uint64_t p = 0; p < n_phi; ++p) {
-            if (is_ess_row[static_cast<std::size_t>(p)] != 0u) {
+        // -R_{phi q} = -C_{Fl,phi} D_rhs E_lift L_{Fl,m} (explicitly skipping ess_tdofs rows!)
+        for (std::uint64_t p = 0; p < n_phi_raw; ++p) {
+            const std::uint32_t rp = phi_periodic.node_to_reduced[static_cast<std::size_t>(p)];
+            if (is_ess_row[static_cast<std::size_t>(p)] != 0u ||
+                is_ess_reduced[static_cast<std::size_t>(rp)] != 0u) {
                 continue;
             }
-            const std::uint32_t row_aug = static_cast<std::uint32_t>(n_q + p);
+            const double phi_scale =
+                1.0 / static_cast<double>(phi_periodic.class_size[static_cast<std::size_t>(rp)]);
+            const ComplexScalar phi_phase = phi_periodic.node_phase[static_cast<std::size_t>(p)];
+            const std::uint32_t row_aug = static_cast<std::uint32_t>(n_q + rp);
             for (int c = 0; c < 3; ++c) {
                 const auto &rhs = *rhs_views[static_cast<std::size_t>(c)];
                 const std::uint32_t begin = rhs.row_ptr[p];
@@ -847,37 +1028,49 @@ bool assemble_augmented_csr(
                         continue;
                     }
                     const std::uint32_t ru = periodic.node_to_reduced[static_cast<std::size_t>(u)];
+                    const ComplexScalar ph = complex_mul_conj_left(
+                        phi_phase,
+                        periodic.node_phase[static_cast<std::size_t>(u)]);
                     const TangentFrameNode &node = problem.nodes[u];
-                    const double v0 = -val * node.e1[c];
-                    const double v1 = -val * node.e2[c];
-                    if (v0 != 0.0) {
-                        rows[row_aug].emplace_back(2u * ru, v0);
-                    }
-                    if (v1 != 0.0) {
-                        rows[row_aug].emplace_back(2u * ru + 1u, v1);
-                    }
+                    const double v0 = -phi_scale * val * node.e1[c];
+                    const double v1 = -phi_scale * val * node.e2[c];
+                    add_phased_real_entry(row_aug, 2u * ru, v0, ph);
+                    add_phased_real_entry(row_aug, 2u * ru + 1u, v1, ph);
                 }
             }
         }
 
-        // P (poisson_matrix)
-        for (std::uint64_t p = 0; p < n_phi; ++p) {
-            const std::uint32_t row_aug = static_cast<std::uint32_t>(n_q + p);
+        // P = C_{Fl,phi} P_raw L_{Fl,phi}
+        for (std::uint64_t p = 0; p < n_phi_raw; ++p) {
+            const std::uint32_t rp = phi_periodic.node_to_reduced[static_cast<std::size_t>(p)];
+            const double phi_scale =
+                1.0 / static_cast<double>(phi_periodic.class_size[static_cast<std::size_t>(rp)]);
+            const ComplexScalar phi_phase = phi_periodic.node_phase[static_cast<std::size_t>(p)];
+            const std::uint32_t row_aug = static_cast<std::uint32_t>(n_q + rp);
             const std::uint32_t begin = blocks->poisson_matrix.row_ptr[p];
             const std::uint32_t end = blocks->poisson_matrix.row_ptr[p + 1u];
             for (std::uint32_t cursor = begin; cursor < end; ++cursor) {
                 const std::uint32_t q_col = blocks->poisson_matrix.col_indices[cursor];
                 const double val = blocks->poisson_matrix.values[cursor];
-                if (static_cast<std::uint64_t>(q_col) >= n_phi || !std::isfinite(val)) {
+                if (static_cast<std::uint64_t>(q_col) >= n_phi_raw || !std::isfinite(val)) {
                     error = "cuDSS driven response received invalid Poisson CSR entry";
                     return false;
                 }
-                rows[row_aug].emplace_back(static_cast<std::uint32_t>(n_q) + q_col, val);
+                const std::uint32_t rq =
+                    phi_periodic.node_to_reduced[static_cast<std::size_t>(q_col)];
+                const ComplexScalar ph = complex_mul_conj_left(
+                    phi_phase,
+                    phi_periodic.node_phase[static_cast<std::size_t>(q_col)]);
+                add_phased_real_entry(
+                    row_aug,
+                    static_cast<std::uint32_t>(n_q) + rq,
+                    phi_scale * val,
+                    ph);
             }
         }
     }
 
-    // Coalesce sorted rows into 0-based CSR and capture exact omega slot indices.
+    // Coalesce sorted rows into 0-based complex CSR and capture exact omega slot indices.
     out = DrivenResponseAugmentedCsr{};
     out.n_m_eff = static_cast<std::uint32_t>(n_m_eff);
     out.n_q = static_cast<std::uint32_t>(n_q);
@@ -890,7 +1083,7 @@ bool assemble_augmented_csr(
         estimated_nnz += r.size();
     }
     out.col_indices.reserve(estimated_nnz);
-    out.base_real_values.reserve(estimated_nnz);
+    out.base_values.reserve(estimated_nnz);
     out.slot_csr_indices.assign(static_cast<std::size_t>(4u * n_m_eff), 0u);
     out.slot_mass_entries.assign(static_cast<std::size_t>(4u * n_m_eff), 0.0);
 
@@ -909,19 +1102,21 @@ bool assemble_augmented_csr(
 
         for (std::size_t idx = 0; idx < entries.size();) {
             const std::uint32_t col = entries[idx].first;
-            double sum = entries[idx].second;
+            double sum_re = entries[idx].second.x;
+            double sum_im = entries[idx].second.y;
             ++idx;
             while (idx < entries.size() && entries[idx].first == col) {
-                sum += entries[idx].second;
+                sum_re += entries[idx].second.x;
+                sum_im += entries[idx].second.y;
                 ++idx;
             }
-            if (!std::isfinite(sum)) {
+            if (!std::isfinite(sum_re) || !std::isfinite(sum_im)) {
                 error = "cuDSS driven response assembled a non-finite augmented matrix entry";
                 return false;
             }
             const bool is_omega_slot =
                 is_mag_row && (col == diag_block_base || col == diag_block_base + 1u);
-            if (!is_omega_slot && sum == 0.0) {
+            if (!is_omega_slot && sum_re == 0.0 && sum_im == 0.0) {
                 continue;
             }
             if (nnz >= static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
@@ -930,7 +1125,7 @@ bool assemble_augmented_csr(
             }
             const std::uint32_t csr_idx = static_cast<std::uint32_t>(nnz);
             out.col_indices.push_back(col);
-            out.base_real_values.push_back(sum);
+            out.base_values.push_back(make_double2(sum_re, sum_im));
             ++nnz;
 
             if (is_omega_slot) {
@@ -952,10 +1147,11 @@ bool assemble_augmented_csr(
                     out.slot_mass_entries[slot] = -alpha_r;
                 }
             } else if (!is_mag_row) {
+                const double mag = std::hypot(sum_re, sum_im);
                 if (col < out.n_q) {
-                    row_sum_r_phi_q += std::abs(sum);
+                    row_sum_r_phi_q += mag;
                 } else {
-                    row_sum_p += std::abs(sum);
+                    row_sum_p += mag;
                 }
             }
         }
@@ -965,7 +1161,7 @@ bool assemble_augmented_csr(
             out.inf_norm_r_phi_q = std::max(out.inf_norm_r_phi_q, row_sum_r_phi_q);
         }
         // Release per-row temporary storage progressively to minimize host peak RAM.
-        std::vector<std::pair<std::uint32_t, double>>().swap(entries);
+        std::vector<std::pair<std::uint32_t, double2>>().swap(entries);
     }
     return true;
 }
@@ -978,16 +1174,16 @@ bool compute_ruiz_equilibration(
     std::string &error)
 {
     const std::size_t n = static_cast<std::size_t>(csr.n_aug);
-    const std::size_t nnz = csr.base_real_values.size();
+    const std::size_t nnz = csr.base_values.size();
     std::vector<double> abs_ref(nnz, 0.0);
     for (std::size_t idx = 0; idx < nnz; ++idx) {
-        abs_ref[idx] = std::abs(csr.base_real_values[idx]);
+        abs_ref[idx] = std::hypot(csr.base_values[idx].x, csr.base_values[idx].y);
     }
     for (std::size_t slot = 0; slot < csr.slot_csr_indices.size(); ++slot) {
         const std::uint32_t idx = csr.slot_csr_indices[slot];
         abs_ref[idx] = std::hypot(
-            csr.base_real_values[idx],
-            -omega_ref * csr.slot_mass_entries[slot]);
+            csr.base_values[idx].x,
+            csr.base_values[idx].y - omega_ref * csr.slot_mass_entries[slot]);
     }
 
     row_scale.assign(n, 1.0);
@@ -1246,11 +1442,23 @@ bool alloc_and_upload_device(
 void compute_tangent_h_demag_from_phi(
     const DrivenFrequencyResponseMfemValidationProblem &problem,
     const DrivenFrequencyResponseDemagSparseBlocks &blocks,
+    const PeriodicOrFloquetReduction &phi_periodic,
     const double2 *delta_phi,
     double *out_h_demag_real,
     double *out_h_demag_imag) noexcept
 {
     const std::uint64_t n_m = problem.descriptor.node_count;
+    auto eval_phi = [&](std::uint32_t raw_col) noexcept -> double2 {
+        if (!phi_periodic.active) {
+            return delta_phi[raw_col];
+        }
+        const std::uint32_t rp = phi_periodic.node_to_reduced[static_cast<std::size_t>(raw_col)];
+        const ComplexScalar ph = phi_periodic.node_phase[static_cast<std::size_t>(raw_col)];
+        const double2 val = delta_phi[rp];
+        return make_double2(
+            ph.re * val.x - ph.im * val.y,
+            ph.re * val.y + ph.im * val.x);
+    };
     for (std::uint64_t u = 0; u < n_m; ++u) {
         const std::uint32_t g = blocks.magnetic_node_indices[u];
         double hx_re = 0.0, hx_im = 0.0;
@@ -1261,7 +1469,7 @@ void compute_tangent_h_demag_from_phi(
              c < blocks.recovery_x.row_ptr[g + 1u];
              ++c) {
             const double val = blocks.recovery_x.values[c];
-            const double2 phi = delta_phi[blocks.recovery_x.col_indices[c]];
+            const double2 phi = eval_phi(blocks.recovery_x.col_indices[c]);
             hx_re += val * phi.x;
             hx_im += val * phi.y;
         }
@@ -1269,7 +1477,7 @@ void compute_tangent_h_demag_from_phi(
              c < blocks.recovery_y.row_ptr[g + 1u];
              ++c) {
             const double val = blocks.recovery_y.values[c];
-            const double2 phi = delta_phi[blocks.recovery_y.col_indices[c]];
+            const double2 phi = eval_phi(blocks.recovery_y.col_indices[c]);
             hy_re += val * phi.x;
             hy_im += val * phi.y;
         }
@@ -1277,7 +1485,7 @@ void compute_tangent_h_demag_from_phi(
              c < blocks.recovery_z.row_ptr[g + 1u];
              ++c) {
             const double val = blocks.recovery_z.values[c];
-            const double2 phi = delta_phi[blocks.recovery_z.col_indices[c]];
+            const double2 phi = eval_phi(blocks.recovery_z.col_indices[c]);
             hz_re += val * phi.x;
             hz_im += val * phi.y;
         }
@@ -1341,16 +1549,7 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
         }
 
         const bool demag_enabled = request_demag_enabled(request);
-        if (request_has_nonzero_floquet_k(request)) {
-            const char *reason = demag_enabled
-                ? "floquet_nonzero_k_demag_unsupported"
-                : "floquet_nonzero_k_unsupported";
-            return finish(handle_unsupported_or_fallback(
-                request.gpu_direct_policy,
-                reason,
-                "GPU cuDSS driven-response solver does not support nonzero-k Floquet operators",
-                outcome));
-        }
+        const bool nonzero_floquet_k = request_has_nonzero_floquet_k(request);
 
         if (demag_enabled && request.demag_sparse_blocks == nullptr) {
             return finish(handle_unsupported_or_fallback(
@@ -1361,9 +1560,21 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
         }
 
         if (demag_enabled &&
+            nonzero_floquet_k &&
+            request.demag_sparse_blocks != nullptr &&
+            request.demag_sparse_blocks->is_periodic_reduced != 0u) {
+            return finish(handle_unsupported_or_fallback(
+                request.gpu_direct_policy,
+                "floquet_nonzero_k_demag_unsupported",
+                "GPU cuDSS driven-response nonzero-k Floquet airbox requires unreduced Poisson demag sparse blocks",
+                outcome));
+        }
+
+        if (demag_enabled &&
             request.demag_sparse_blocks != nullptr &&
             (out_delta_phi_full_real_opt != nullptr || out_delta_phi_full_imag_opt != nullptr) &&
             (request.requires_periodic_airbox_dynamic_demag ||
+             request.requires_floquet_airbox_dynamic_demag ||
              request.periodic_airbox_delta_phi_dof_count > 0u)) {
             const std::uint64_t expected_out_phi_stride =
                 request.demag_sparse_blocks->is_periodic_reduced != 0u
@@ -1439,17 +1650,31 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
             }
         }
 
-        StaticPeriodicReduction periodic{};
+        PeriodicOrFloquetReduction periodic{};
         std::string error;
-        if (!build_static_periodic_reduction(problem, periodic, error)) {
+        if (!build_magnetic_reduction(request, periodic, error)) {
             outcome.error_message = error;
             return finish(FrequencyDomainStatus::validation_error);
         }
 
         const DrivenFrequencyResponseDemagSparseBlocks *blocks =
             demag_enabled ? request.demag_sparse_blocks : nullptr;
+        PeriodicOrFloquetReduction phi_periodic{};
+        bool missing_phi_phase_metadata = false;
+        if (!build_phi_reduction(request, blocks, phi_periodic, missing_phi_phase_metadata, error)) {
+            if (missing_phi_phase_metadata) {
+                return finish(handle_unsupported_or_fallback(
+                    request.gpu_direct_policy,
+                    "floquet_airbox_phase_metadata_unavailable",
+                    error,
+                    outcome));
+            }
+            outcome.error_message = error;
+            return finish(FrequencyDomainStatus::validation_error);
+        }
+
         DrivenResponseAugmentedCsr csr{};
-        if (!assemble_augmented_csr(request, periodic, blocks, csr, error)) {
+        if (!assemble_augmented_csr(request, periodic, phi_periodic, blocks, csr, error)) {
             outcome.error_message = error;
             return finish(FrequencyDomainStatus::validation_error);
         }
@@ -1465,15 +1690,17 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
 
         // Build Ruiz-scaled host arrays for one-time upload.
         const std::size_t n_aug = static_cast<std::size_t>(csr.n_aug);
-        const std::size_t nnz = csr.base_real_values.size();
+        const std::size_t nnz = csr.base_values.size();
         std::vector<double2> h_scaled_base_values(nnz);
         for (std::size_t row = 0; row < n_aug; ++row) {
             const double dr = row_scale[row];
             const std::uint32_t begin = csr.row_ptr[row];
             const std::uint32_t end = csr.row_ptr[row + 1u];
             for (std::uint32_t idx = begin; idx < end; ++idx) {
-                const double val = dr * csr.base_real_values[idx] * col_scale[csr.col_indices[idx]];
-                h_scaled_base_values[idx] = make_double2(val, 0.0);
+                const double scale_rc = dr * col_scale[csr.col_indices[idx]];
+                h_scaled_base_values[idx] = make_double2(
+                    scale_rc * csr.base_values[idx].x,
+                    scale_rc * csr.base_values[idx].y);
             }
         }
 
@@ -1492,20 +1719,22 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
                 row_scale[row] * csr.slot_mass_entries[slot] * col_scale[col];
         }
 
-        // Compress full drive into reduced magnetic space (C_per f) and zero-pad phi block.
+        // Compress full drive into reduced magnetic space (C_{Fl/per} f) and zero-pad phi block.
         std::vector<double2> h_b_unscaled(n_aug, make_double2(0.0, 0.0));
         for (std::uint64_t u = 0; u < n_m; ++u) {
             const std::uint32_t ru = periodic.node_to_reduced[static_cast<std::size_t>(u)];
             const double inv_count =
                 1.0 / static_cast<double>(periodic.class_size[static_cast<std::size_t>(ru)]);
+            const ComplexScalar ph = periodic.node_phase[static_cast<std::size_t>(u)];
+            // Multiply by conj(ph) = (ph.re, -ph.im)
             const double fr0 = drive_real[2u * u];
             const double fr1 = drive_real[2u * u + 1u];
             const double fi0 = drive_imag != nullptr ? drive_imag[2u * u] : 0.0;
             const double fi1 = drive_imag != nullptr ? drive_imag[2u * u + 1u] : 0.0;
-            h_b_unscaled[2u * ru].x += fr0 * inv_count;
-            h_b_unscaled[2u * ru].y += fi0 * inv_count;
-            h_b_unscaled[2u * ru + 1u].x += fr1 * inv_count;
-            h_b_unscaled[2u * ru + 1u].y += fi1 * inv_count;
+            h_b_unscaled[2u * ru].x += (fr0 * ph.re + fi0 * ph.im) * inv_count;
+            h_b_unscaled[2u * ru].y += (fi0 * ph.re - fr0 * ph.im) * inv_count;
+            h_b_unscaled[2u * ru + 1u].x += (fr1 * ph.re + fi1 * ph.im) * inv_count;
+            h_b_unscaled[2u * ru + 1u].y += (fi1 * ph.re - fr1 * ph.im) * inv_count;
         }
         std::vector<double2> h_b_scaled(n_aug, make_double2(0.0, 0.0));
         for (std::size_t i = 0; i < n_aug; ++i) {
@@ -1696,13 +1925,23 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
         const double omega_sign = phase_sign(request.phase_convention);
         const double rtol = resolve_direct_rtol(request);
         const double atol = resolve_direct_atol(request);
-        std::vector<double2> h_x_unscaled(n_aug);
+        const bool need_phi_d2h =
+            blocks != nullptr &&
+            (out_delta_phi_full_real_opt != nullptr ||
+             out_delta_phi_full_imag_opt != nullptr ||
+             out_h_demag_real_opt != nullptr ||
+             out_h_demag_imag_opt != nullptr);
+        const std::size_t solution_d2h_count =
+            need_phi_d2h ? n_aug : static_cast<std::size_t>(csr.n_q);
+        const std::size_t solution_d2h_bytes_per_freq = solution_d2h_count * sizeof(double2);
+        std::vector<double2> h_x_unscaled(solution_d2h_count);
         const std::uint64_t out_phi_stride = blocks != nullptr
             ? (blocks->is_periodic_reduced != 0u ? blocks->full_node_count : blocks->phi_dof_count)
             : 0u;
         if (blocks != nullptr &&
             (out_delta_phi_full_real_opt != nullptr || out_delta_phi_full_imag_opt != nullptr) &&
             (request.requires_periodic_airbox_dynamic_demag ||
+             request.requires_floquet_airbox_dynamic_demag ||
              request.periodic_airbox_delta_phi_dof_count > 0u) &&
             out_phi_stride != request.periodic_airbox_delta_phi_dof_count) {
             outcome.used_cudss = false;
@@ -1830,7 +2069,7 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
                 cudaMemcpyAsync(
                     h_x_unscaled.data(),
                     dev.d_x_unscaled,
-                    vec_bytes,
+                    solution_d2h_bytes_per_freq,
                     cudaMemcpyDeviceToHost,
                     dev.stream) != cudaSuccess ||
                 cudaStreamSynchronize(dev.stream) != cudaSuccess) {
@@ -1840,6 +2079,11 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
                 outcome.error_message =
                     "cuDSS driven response GPU residual certification readback failed";
                 return finish(FrequencyDomainStatus::solve_error);
+            }
+            outcome.solution_d2h_bytes += static_cast<std::uint64_t>(solution_d2h_bytes_per_freq);
+            if (need_phi_d2h && csr.n_phi > 0u) {
+                outcome.airbox_phi_d2h_bytes +=
+                    static_cast<std::uint64_t>(csr.n_phi) * sizeof(double2);
             }
 
             const double norm_r_q = dev.h_out_norms[0];
@@ -1911,17 +2155,18 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
             outcome.max_poisson_relative_residual_l2 =
                 std::max(outcome.max_poisson_relative_residual_l2, rel_r_phi);
 
-            // Lift reduced magnetic response back to full magnetic tangent DOFs.
+            // Lift reduced magnetic response back to full magnetic tangent DOFs (q = L_{Fl/per} q_red).
             double *resp_re = out_response_real + k * n_q_full;
             double *resp_im = out_response_imag + k * n_q_full;
             for (std::uint64_t u = 0; u < n_m; ++u) {
                 const std::uint32_t ru = periodic.node_to_reduced[static_cast<std::size_t>(u)];
+                const ComplexScalar ph = periodic.node_phase[static_cast<std::size_t>(u)];
                 const double2 q0 = h_x_unscaled[2u * ru];
                 const double2 q1 = h_x_unscaled[2u * ru + 1u];
-                resp_re[2u * u] = q0.x;
-                resp_im[2u * u] = q0.y;
-                resp_re[2u * u + 1u] = q1.x;
-                resp_im[2u * u + 1u] = q1.y;
+                resp_re[2u * u] = ph.re * q0.x - ph.im * q0.y;
+                resp_im[2u * u] = ph.re * q0.y + ph.im * q0.x;
+                resp_re[2u * u + 1u] = ph.re * q1.x - ph.im * q1.y;
+                resp_im[2u * u + 1u] = ph.re * q1.y + ph.im * q1.x;
             }
             if (out_residual_l2 != nullptr) {
                 out_residual_l2[k] = norm_r_q;
@@ -1930,13 +2175,23 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
                 out_relative_residual_l2[k] = rel_r_q;
             }
 
-            if (blocks != nullptr) {
+            if (need_phi_d2h) {
                 const double2 *delta_phi = h_x_unscaled.data() + csr.n_q;
                 if (out_delta_phi_full_real_opt != nullptr &&
                     out_delta_phi_full_imag_opt != nullptr) {
                     double *phi_re = out_delta_phi_full_real_opt + k * out_phi_stride;
                     double *phi_im = out_delta_phi_full_imag_opt + k * out_phi_stride;
-                    if (blocks->is_periodic_reduced != 0u) {
+                    if (phi_periodic.active) {
+                        for (std::uint64_t p = 0; p < blocks->phi_dof_count; ++p) {
+                            const std::uint32_t rp =
+                                phi_periodic.node_to_reduced[static_cast<std::size_t>(p)];
+                            const ComplexScalar ph =
+                                phi_periodic.node_phase[static_cast<std::size_t>(p)];
+                            const double2 val = delta_phi[rp];
+                            phi_re[p] = ph.re * val.x - ph.im * val.y;
+                            phi_im[p] = ph.re * val.y + ph.im * val.x;
+                        }
+                    } else if (blocks->is_periodic_reduced != 0u) {
                         for (std::uint64_t node = 0; node < blocks->full_node_count; ++node) {
                             const std::uint32_t red = blocks->periodic_reduced_node[node];
                             phi_re[node] = delta_phi[red].x;
@@ -1953,6 +2208,7 @@ FrequencyDomainStatus solve_driven_response_gpu_cudss(
                     compute_tangent_h_demag_from_phi(
                         problem,
                         *blocks,
+                        phi_periodic,
                         delta_phi,
                         out_h_demag_real_opt + k * n_q_full,
                         out_h_demag_imag_opt + k * n_q_full);

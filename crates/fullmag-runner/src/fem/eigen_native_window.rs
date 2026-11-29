@@ -3086,7 +3086,7 @@ fn native_poisson_airbox_execution_contract(
                 validated_scope: None,
             });
         }
-        if adapter == "k0_poisson_airbox_gpu_augmented_cudss" {
+        if !gpu && adapter == "k0_poisson_airbox_gpu_augmented_cudss" {
             return Err(RunError {
                 message: "native_open_airbox_k0_adapter_mismatch".to_string(),
             });

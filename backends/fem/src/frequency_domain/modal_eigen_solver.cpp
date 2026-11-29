@@ -2155,13 +2155,27 @@ FrequencyDomainContractResult floquet_cudss_request_error(
 
 bool floquet_cudss_request_is_conservative(const ModalEigenRequest &request)
 {
-    return request.operator_request.alpha == 0.0 &&
-        request.operator_request.damping_policy != nullptr &&
-        std::strcmp(request.operator_request.damping_policy, "ignore") == 0 &&
+    const bool damping_ignored =
+        request.operator_request.damping_policy == nullptr ||
+        std::strcmp(request.operator_request.damping_policy, "ignore") == 0;
+    const bool valid_alpha =
+        std::isfinite(request.operator_request.alpha) &&
+        request.operator_request.alpha >= 0.0;
+    const bool nearest_target =
+        request.target_kind != nullptr &&
+        std::strcmp(request.target_kind, "nearest_frequency") == 0;
+    const bool window_target =
+        request.target_kind != nullptr &&
+        std::strcmp(request.target_kind, "frequency_window") == 0 &&
+        std::isfinite(request.frequency_min_hz) &&
+        std::isfinite(request.frequency_max_hz) &&
+        request.frequency_min_hz >= 0.0 &&
+        request.frequency_max_hz > request.frequency_min_hz;
+    return valid_alpha &&
+        damping_ignored &&
         request.phase_convention == FrequencyDomainPhaseConvention::exp_i_omega_t &&
         request.scalar_representation == ModalScalarRepresentation::complex_double &&
-        request.target_kind != nullptr &&
-        std::strcmp(request.target_kind, "nearest_frequency") == 0 &&
+        (nearest_target || window_target) &&
         request.requested_mode_count > 0;
 }
 
@@ -2195,11 +2209,18 @@ FrequencyDomainContractResult solve_gpu_floquet_shared_domain(
             "FEM GPU cuDSS Floquet needs a nontrivial signed phase on a magnetic seam and an invertible potential block");
     }
 
+    const bool is_window =
+        request.target_kind != nullptr &&
+        std::strcmp(request.target_kind, "frequency_window") == 0;
     PoissonAirboxEigenBlockProblem problem;
     problem.q_dof_count = phase_operator.q_complex_dof_count;
     problem.phi_dof_count = phase_operator.phi_dof_count;
-    problem.target_kind = "nearest_frequency";
-    problem.target_frequency_hz = request.target_frequency_hz;
+    problem.target_kind = is_window ? "frequency_window" : "nearest_frequency";
+    problem.target_frequency_hz = is_window
+        ? 0.5 * (request.frequency_min_hz + request.frequency_max_hz)
+        : request.target_frequency_hz;
+    problem.frequency_min_hz = is_window ? request.frequency_min_hz : 0.0;
+    problem.frequency_max_hz = is_window ? request.frequency_max_hz : 0.0;
     problem.requested_mode_count = static_cast<std::uint32_t>(request.requested_mode_count);
     constexpr double descriptor_tolerance = 1.0e-8;
     if (!apply_poisson_airbox_iteration_policy(problem, request) ||
@@ -2265,7 +2286,8 @@ FrequencyDomainContractResult solve_gpu_floquet_shared_domain(
         append_shared_domain_operator_provenance(result, assembly_provenance);
         return result;
     };
-    if (solved->accepted_modes.size() != problem.requested_mode_count) {
+    if ((!is_window && solved->accepted_modes.size() != problem.requested_mode_count) ||
+        (is_window && solved->accepted_modes.size() > problem.requested_mode_count)) {
         return mode_failure("cudss_floquet_mode_count_mismatch");
     }
     for (const auto &mode : solved->accepted_modes) {
@@ -2332,14 +2354,18 @@ FrequencyDomainContractResult solve_gpu_floquet_shared_domain(
                 format_double(certificate.equilibrium_pair_relative_residual) + '}';
     }
     modes_json += ']';
+    const char *spectrum_completeness = !is_window
+        ? "selected_only"
+        : (solved->window_complete ? "certified_window" : "incomplete_window");
     result.result_json = R"json({"schema_version":"frequency_domain_modal_result.v1",)json"
         R"json("study_product":"modal_eigen","status":"ok","complete":true,)json"
         R"json("solver_adapter":"floquet_airbox_gpu_augmented_cudss",)json"
         R"json("execution_lane":"production_gpu","cpu_fallback":"disabled",)json"
         R"json("fallback_used":false,"demag_kind":"floquet_airbox",)json"
         R"json("phasor_convention":"exp_i_omega_t","lambda_convention":"lambda_eq_i_omega",)json"
-        R"json("spectrum_completeness":"selected_only","window_complete":false,)json"
-        R"json("accepted_mode_count":)json" + std::to_string(solved->accepted_modes.size()) +
+        R"json("spectrum_completeness":")json" + std::string(spectrum_completeness) +
+        R"json(","window_complete":)json" + std::string(solved->window_complete ? "true" : "false") +
+        R"json(,"accepted_mode_count":)json" + std::to_string(solved->accepted_modes.size()) +
         ',' + modes_json + '}';
     result.result_json = append_json_field(std::move(result.result_json), k_field);
     append_shared_domain_operator_provenance(result, assembly_provenance);
@@ -2502,7 +2528,7 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
     if (gpu_floquet && !floquet_cudss_request_is_conservative(request)) {
         return floquet_cudss_request_error(
             request, "cudss_floquet_requires_conservative_single_k_nearest",
-            "FEM GPU cuDSS Floquet requires one complex FP64 k point, ignored damping and a nearest-frequency target");
+            "FEM GPU cuDSS Floquet requires one complex FP64 k point, ignored damping, and a nearest-frequency or frequency-window target");
     }
 #else
     constexpr bool gpu_floquet = false;
@@ -3184,13 +3210,33 @@ FrequencyDomainContractResult solve_modal_eigen_contract(
         FrequencyDomainStatus status = FrequencyDomainStatus::unavailable;
         const char *gpu_adapter = "k0_poisson_airbox_gpu_petsc_slepc";
 #if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
-        const bool augmented_robin =
+        const bool open_robin =
             request.execution_target == ModalExecutionTarget::production_gpu &&
             std::strcmp(problem.demag_kind, "open_airbox_k0") == 0;
-        if (augmented_robin) {
+        const bool periodic_robin_eligible =
+            request.execution_target == ModalExecutionTarget::production_gpu &&
+            std::strcmp(problem.demag_kind, "periodic_airbox_k0") == 0 &&
+            problem.production_shared_domain &&
+            !problem.validation_only_adapter &&
+            gpu::k0_airbox_augmented_pencil_eligible(problem, fullmag::fem::kMu0);
+        if (open_robin) {
             gpu_adapter = kAugmentedRobinGpuAdapter;
             status = solve_poisson_airbox_modal_eigen_gpu_augmented_robin(
                 problem, fullmag::fem::kMu0, &poisson_result);
+        } else if (periodic_robin_eligible) {
+            gpu_adapter = kAugmentedRobinGpuAdapter;
+            status = solve_poisson_airbox_modal_eigen_gpu_augmented_robin(
+                problem, fullmag::fem::kMu0, &poisson_result);
+#if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_FEM_WITH_SLEPC
+            if (status != FrequencyDomainStatus::ok &&
+                status != FrequencyDomainStatus::interrupted) {
+                poisson_result = PoissonAirboxModalEigenResult{};
+                gpu_adapter = "k0_poisson_airbox_gpu_petsc_slepc";
+                status = solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
+                    problem,
+                    &poisson_result);
+            }
+#endif
         } else
 #endif
 #if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_FEM_WITH_SLEPC
