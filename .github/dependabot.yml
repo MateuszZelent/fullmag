@@ -4,7 +4,8 @@
 version: 2
 updates:
   - package-ecosystem: "npm"
-    directory: "/apps/control-room"
+    # Resolve all workspace packages with the shared pnpm-lock.yaml.
+    directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
