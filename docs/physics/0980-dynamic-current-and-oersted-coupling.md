@@ -2298,7 +2298,7 @@ rzadki solver PETSc+MUMPS LU (METIS + doprecyzowanie iteracyjne `long double`),
 w Tier 2 rzadki `MINRES` z prekondycjonerem blokowym HYPRE `HypreAMS`
 (`gamma = mu0^-1 L^-2`, `L = diam(Omega)`) + `HypreBoomerAMG` i nieosobliwym
 blokiem brzegowym `1.0` na `Gamma_{H1}`, a w Tier 3 szeregowy blokowy `MINRES`
-MFEM. Projekcja nodalna `project_compatible_h_to_nodes` składa trzy prawe
+MFEM. Projekcja nodalna `project_compatible_h_to_nodes_cached` składa trzy prawe
 strony w jednym przebiegu po elementach i rozwiązuje rzadką macierz masy
 `M_{H1}` jednorazowo sfaktoryzowanym solverem SPD z rzadką kontrolą rezyduum
 `O(nnz)`. Domyślne limity zostały podniesione do `maximum_nd_dofs=2'000'000`
@@ -2690,11 +2690,11 @@ evidence that the approximation is accurate.
 | `crates/fullmag-runner/src/native_fem.rs` | `native_fem_external_lead_oersted_callback_advances_one_cpu_llg_step` | managed native CPU Heun step that installs the provider, lets the real RK cadence evaluate RT0/OE-F1, commits the observation and publishes finite post-step magnetization |
 | `crates/fullmag-runner/src/native_fem.rs` | `native_fem_external_lead_oersted_callback_rolls_back_rejected_adaptive_attempt` | managed adaptive RK23 regression that forces at least one rejected native attempt and proves callback rollback count equals the integrator rejection count before an accepted retry |
 | `crates/fullmag-runner/src/native_fem.rs` | `native_fem_external_lead_oersted_callback_covers_all_explicit_rk_integrators` | managed three-step callback-trajectory regression for fixed Heun/RK4 and adaptive RK23/RK45 with persistent provider state and one commit per step |
-| `backends/fem/cpu/mfem/interactions/oersted/vector_potential.cpp` | `project_compatible_h_to_nodes` | sparse factor-once single-pass RT0-compatible H to H1/P1 nodal projection and residual |
+| `backends/fem/cpu/mfem/interactions/oersted/vector_potential.cpp` | `project_compatible_h_to_nodes_cached` | sparse factor-once single-pass RT0-compatible H to H1/P1 nodal projection and residual |
 | `crates/fullmag-runner/src/native_fem/steady_transport/stage_cache.rs` | `SteadySourceCache::reuse` | exact-key invariant-source cache and fail-closed identity guard |
 | `crates/fullmag-runner/src/native_fem/steady_transport/stage_cache.rs` | `begin_attempt` | checkpoint/rollback coordinator for accepted and rejected source stages |
 | `crates/fullmag-runner/src/native_fem/stage_oersted.rs` | `from_plan` | public CPU stage binding for closed_geometry/external_lead to the RT0/OE-F1/OE-F2 adapter, envelope/zero-drive handling, exact stage identity and transactional callbacks |
-| `crates/fullmag-runner/src/native_fem/stage_transport.rs` | `StageTransportProvider::evaluate` | public CPU reciprocal M2 stage solve, envelope scaling, torque digest and exact stage identity |
+| `crates/fullmag-runner/src/native_fem/stage_transport.rs` | `StageTransportProvider` | public CPU reciprocal M2 stage solve, envelope scaling, torque digest and exact stage identity |
 | `crates/fullmag-runner/src/native_fem/stage_coupled.rs` | `StageM2CoupledProvider::evaluate` | one exact-stage reciprocal M2 solve shared by direct torque and descriptor-free H1/P1 solved-current Oersted with common source identity |
 | `crates/fullmag-runner/src/native_fem.rs` | `native_fem_reciprocal_m2_shares_one_stage_solve_for_torque_and_oersted` | managed native CPU LLG regression proving one solve per stage, cache reuse and identical accepted source identity for both callbacks |
 | `crates/fullmag-runner/src/native_fem.rs` | `native_fem_reciprocal_m2_rolls_back_both_callbacks_before_shared_retry` | managed adaptive RK23 regression proving matched rollback/commit counts and one shared accepted source identity after rejected attempts |

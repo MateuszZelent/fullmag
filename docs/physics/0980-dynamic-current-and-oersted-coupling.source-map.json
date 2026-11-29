@@ -1315,7 +1315,7 @@
     {
       "id": "fem-stage-transport-callback-runner",
       "path": "crates/fullmag-runner/src/native_fem/stage_transport.rs",
-      "symbol": "evaluate",
+      "symbol": "StageTransportProvider",
       "responsibility": "Run the reciprocal FEM M2 charge--spin solve for each exact m_stage and t_stage, apply the canonical envelope to source-cut voltage, publish torque digest/revision and expose accepted/last observations."
     },
     {
@@ -1357,7 +1357,7 @@
     {
       "id": "fem-oef2-nodal-projection",
       "path": "backends/fem/cpu/mfem/interactions/oersted/vector_potential.cpp",
-      "symbol": "project_compatible_h_to_nodes",
+      "symbol": "project_compatible_h_to_nodes_cached",
       "responsibility": "Project compatible RT0 H=curl(A)/mu0 into a continuous scalar H1/P1 nodal field for the LLG interface via single-pass 3-RHS assembly and factor-once sparse SPD mass solve, publishing the normalized O(nnz) projection residual."
     },
     {
