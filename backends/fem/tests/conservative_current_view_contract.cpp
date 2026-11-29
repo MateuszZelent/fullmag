@@ -1,6 +1,8 @@
 #include "cpu/mfem/transport/conservative_constraint_rank.hpp"
 #include "cpu/mfem/transport/affine_trace_relations.hpp"
 #include "cpu/mfem/transport/affine_rt0_element.hpp"
+#include "cpu/mfem/interactions/oersted/direct_tetra_quadrature.hpp"
+#include "cpu/mfem/interactions/oersted/surface_rt0.hpp"
 #include "cpu/mfem/transport/conservative_current_view.hpp"
 #include "cpu/mfem/transport/periodic_charge_potential.hpp"
 #include "cpu/mfem/transport/terminal_constrained_rt0_projection.hpp"
@@ -11,6 +13,7 @@
 #include "cpu/mfem/workflows/antenna_field_solve/accepted_terminal_charge_source.hpp"
 #include "cpu/mfem/workflows/antenna_field_solve/accepted_external_lead_source.hpp"
 
+#include "fullmag_fem.h"
 #include <mfem.hpp>
 
 #include <boost/multiprecision/cpp_int.hpp>
@@ -18,10 +21,12 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <initializer_list>
@@ -29,6 +34,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -152,6 +158,32 @@ std::array<Rt0Point, 5> retained_rt0_samples(const std::array<Rt0Point, 4> &vert
     }
     const AffineRt0Element evaluator(field, 0);
     const AffineRt0Element basis_only(space, 0);
+    auto input = evaluator.frozen_input();
+    const auto original = input;
+    const AffineRt0Element detached(input);
+    input.vertices_m[0][0] += 16.;
+    input.signed_coefficients_a.fill(0.);
+    const auto roundtrip = detached.frozen_input();
+    require(std::memcmp(original.vertices_m.data(), roundtrip.vertices_m.data(),
+                12 * sizeof(double)) == 0 &&
+            std::memcmp(original.signed_coefficients_a.data(), roundtrip.signed_coefficients_a.data(),
+                4 * sizeof(double)) == 0,
+        "detached RT0 changed ordered geometry or signed coefficient bits");
+    for (int opposite = 0; opposite < 4; ++opposite) {
+        AffineRt0Element::Face face;
+        int row = 0;
+        for (int local = 0; local < 4; ++local) {
+            if (local != opposite) face[row++] = vertices[local];
+        }
+        const double owned_moment = evaluator.face_moment(face);
+        const double imported_moment = detached.face_moment(face);
+        require(std::memcmp(&owned_moment, &imported_moment, sizeof(double)) == 0,
+            "detached RT0 changed a physical face moment");
+        require(std::isfinite(basis_only.signed_face_weight(face, opposite)),
+            "MFEM basis-only evaluator lost its signed DOF map");
+        require_rejected([&] { (void)detached.signed_face_weight(face, opposite); },
+            "detached RT0 invented a signed MFEM DOF map");
+    }
     require_rejected([&] { (void)basis_only.retained_current_at(vertices[0]); },
         "retained RT0 accepted an unfrozen coefficient set");
     require_rejected([&] {
@@ -168,6 +200,21 @@ std::array<Rt0Point, 5> retained_rt0_samples(const std::array<Rt0Point, 4> &vert
         for (int local = 0; local < 4; ++local) value += static_cast<long double>(vertices[local][axis]) / 4.0L;
         center[axis] = static_cast<double>(value);
     }
+    for (const auto &point : std::array<Rt0Point, 5>{vertices[0], vertices[1], vertices[2], vertices[3], center}) {
+        const auto owned_current = evaluator.current_at(point);
+        const auto imported_current = detached.current_at(point);
+        const auto owned_retained = evaluator.retained_current_at(point);
+        const auto imported_retained = detached.retained_current_at(point);
+        require(std::memcmp(owned_current.data(), imported_current.data(), 3 * sizeof(double)) == 0 &&
+                std::memcmp(owned_retained.data(), imported_retained.data(), 3 * sizeof(double)) == 0,
+            "detached RT0 changed its corresponding current realization");
+        for (int local = 0; local < 4; ++local) {
+            const auto owned_basis = evaluator.basis_value_at(point, local);
+            const auto imported_basis = detached.basis_value_at(point, local);
+            require(std::memcmp(owned_basis.data(), imported_basis.data(), 3 * sizeof(double)) == 0,
+                "detached RT0 changed a basis value");
+        }
+    }
     for (int local = 0; local < 4; ++local) samples[local] = evaluator.retained_current_at(vertices[local]);
     samples[4] = evaluator.retained_current_at(center);
     return samples;
@@ -178,6 +225,10 @@ void retained_rt0_sampling_is_exact_frozen_and_fail_closed()
     const std::array<Rt0Point, 4> unit{{{0., 0., 0.}, {1., 0., 0.},
         {0., 1., 0.}, {0., 0., 1.}}};
     const auto dyadic = retained_rt0_samples(unit, {1., 2., 4., 8.});
+    const std::array<Rt0Point, 4> skew{{{2., -3., 1.}, {3., -3., .5},
+        {2.25, -2.5, 1.}, {1.75, -3., 2.}}};
+    (void)retained_rt0_samples(skew, {.125, -.75, 1.5, -2.125});
+    (void)retained_rt0_samples(unit, {1., -2.5, .125, -0.});
     const std::array<Rt0Point, 5> dyadic_expected{{{-2., -4., -8.},
         {13., -4., -8.}, {-2., 11., -8.}, {-2., -4., 7.}, {1.75, -.25, -4.25}}};
     require(dyadic == dyadic_expected, "retained RT0 lost exact dyadic sample values");
@@ -225,6 +276,241 @@ void retained_rt0_sampling_is_exact_frozen_and_fail_closed()
     require_rejected([&] {
         (void)retained_rt0_samples(unit, {std::numeric_limits<double>::denorm_min(), 0., 0., 0.});
     }, "retained RT0 silently rounded a nonzero exact sample to zero");
+}
+
+void frozen_dtq_preserves_signed_zero_and_detached_lifetime()
+{
+    using fullmag::fem::transport::AffineRt0Element;
+    const std::array<Rt0Point, 4> unit_vertices{{{0., 0., 0.}, {1., 0., 0.},
+        {0., 1., 0.}, {0., 0., 1.}}};
+    const AffineRt0Element::FrozenInput unit{unit_vertices, {{1., -2.5, .125, -0.}}};
+    const auto unit_roundtrip=AffineRt0Element(unit).frozen_input();
+    require(std::memcmp(unit.signed_coefficients_a.data(),unit_roundtrip.signed_coefficients_a.data(),
+            4*sizeof(double))==0,"detached RT0 changed signed-zero coefficient bits");
+    for (const double bad : {std::numeric_limits<double>::quiet_NaN(),
+             std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}) {
+        for (int vertex = 0; vertex < 4; ++vertex) {
+            for (int axis = 0; axis < 3; ++axis) {
+                auto input = unit;
+                input.vertices_m[vertex][axis] = bad;
+                require_rejected([&] { (void)AffineRt0Element(input); },
+                    "detached RT0 accepted a nonfinite coordinate");
+            }
+            auto input = unit;
+            input.signed_coefficients_a[vertex] = bad;
+            require_rejected([&] { (void)AffineRt0Element(input); },
+                "detached RT0 accepted a nonfinite coefficient");
+        }
+    }
+    auto degenerate = unit;
+    degenerate.vertices_m[3] = degenerate.vertices_m[2];
+    require_rejected([&] { (void)AffineRt0Element(degenerate); },
+        "detached RT0 accepted a repeated vertex");
+    degenerate.vertices_m[3] = {.5, .5, 0.};
+    require_rejected([&] { (void)AffineRt0Element(degenerate); },
+        "detached RT0 accepted a coplanar tetrahedron");
+    auto overflow = unit;
+    overflow.signed_coefficients_a = {{std::numeric_limits<double>::max(),
+        std::numeric_limits<double>::max(), 0., 0.}};
+    const AffineRt0Element large(overflow);
+    require_rejected([&] { (void)large.current_at({0., 1., 0.}); },
+        "detached RT0 rounded current overflow");
+    require_rejected([&] { (void)large.retained_current_at({0., 1., 0.}); },
+        "detached RT0 rounded exact retained current overflow");
+    auto underflow = unit;
+    underflow.signed_coefficients_a = {{std::numeric_limits<double>::denorm_min(), 0., 0., 0.}};
+    const AffineRt0Element small(underflow);
+    require_rejected([&] { (void)small.current_at({.25, 0., 0.}); },
+        "detached RT0 rounded nonzero current to zero");
+    require_rejected([&] { (void)small.retained_current_at({.25, 0., 0.}); },
+        "detached RT0 rounded nonzero exact retained current to zero");
+
+    std::unique_ptr<AffineRt0Element> detached;
+    Rt0Point expected{}, retained_expected{};
+    const Rt0Point point{.25, .375, .5};
+    {
+        auto mesh = mfem::Mesh::MakeCartesian3D(
+            1, 1, 1, mfem::Element::TETRAHEDRON, 1., 1., 1.);
+        mfem::RT_FECollection collection(0, 3);
+        mfem::FiniteElementSpace space(&mesh, &collection);
+        mfem::GridFunction current(&space);
+        for (int i = 0; i < current.Size(); ++i) current[i] = .125 * (i + 1);
+        const AffineRt0Element owned(current, 0);
+        expected = owned.current_at(point);
+        retained_expected = owned.retained_current_at(point);
+        detached = std::make_unique<AffineRt0Element>(owned.frozen_input());
+    }
+    const auto actual = detached->current_at(point);
+    const auto retained = detached->retained_current_at(point);
+    require(std::memcmp(actual.data(), expected.data(), 3 * sizeof(double)) == 0 &&
+            std::memcmp(retained.data(), retained_expected.data(), 3 * sizeof(double)) == 0,
+        "detached RT0 retained pointers to destroyed MFEM data");
+}
+
+void frozen_dtq_matches_owned_dtq_with_adaptation()
+{
+    using fullmag::fem::transport::AffineRt0Element;
+    using fullmag::fem::oersted::DirectTetraQuadrature;
+    using fullmag::fem::oersted::DirectTetraQuadratureOptions;
+    using fullmag::fem::oersted::DirectTetraQuadratureResult;
+    auto mesh = mfem::Mesh::MakeCartesian3D(
+        1, 1, 1, mfem::Element::TETRAHEDRON, 1., 1., 1.);
+    mfem::RT_FECollection collection(0, 3);
+    mfem::FiniteElementSpace space(&mesh, &collection);
+    mfem::GridFunction current(&space);
+    mfem::Vector value(3);
+    value = 0.;
+    value[0] = 4.;
+    mfem::VectorConstantCoefficient coefficient(value);
+    current.ProjectCoefficient(coefficient);
+    std::vector<AffineRt0Element::FrozenInput> frozen;
+    for (int element = 0; element < mesh.GetNE(); ++element) {
+        frozen.push_back(AffineRt0Element(current, element).frozen_input());
+    }
+    Rt0Point center{};
+    for (const auto &vertex : frozen.front().vertices_m) {
+        for (int axis = 0; axis < 3; ++axis) center[axis] += .25 * vertex[axis];
+    }
+    const std::vector<Rt0Point> targets{{2., .5, .5}, center};
+    DirectTetraQuadratureOptions options;
+    options.base_quadrature_order = 8;
+    const auto same = [](const DirectTetraQuadratureResult &a,
+                         const DirectTetraQuadratureResult &b) {
+        const auto bits = [](double left, double right) {
+            return std::memcmp(&left, &right, sizeof(double)) == 0;
+        };
+        require(a.operator_version == DirectTetraQuadrature::operator_version &&
+                a.operator_version == b.operator_version &&
+                a.source_view_identity_digest.empty() && b.source_view_identity_digest.empty(),
+            "detached direct field changed version or invented source authentication");
+        require(a.h_xyz_apm.size() == b.h_xyz_apm.size() &&
+                (a.h_xyz_apm.empty() || std::memcmp(a.h_xyz_apm.data(), b.h_xyz_apm.data(),
+                    a.h_xyz_apm.size() * sizeof(double)) == 0),
+            "detached direct field H differs bitwise");
+        const auto &x = a.diagnostics;
+        const auto &y = b.diagnostics;
+        require(x.source_target_pairs == y.source_target_pairs &&
+                x.refined_pairs == y.refined_pairs &&
+                x.unconverged_pair_count == y.unconverged_pair_count &&
+                bits(x.maximum_pair_error_apm, y.maximum_pair_error_apm) &&
+                x.kernel_evaluations == y.kernel_evaluations &&
+                x.ledger_leaf_visits == y.ledger_leaf_visits,
+            "detached direct field global diagnostics differ");
+        require(a.target_diagnostics.size() == b.target_diagnostics.size(),
+            "detached direct field target diagnostics count differs");
+        for (std::size_t i = 0; i < a.target_diagnostics.size(); ++i) {
+            const auto &u = a.target_diagnostics[i];
+            const auto &v = b.target_diagnostics[i];
+            require(bits(u.estimated_error_apm, v.estimated_error_apm) &&
+                    bits(u.tolerance_apm, v.tolerance_apm) &&
+                    bits(u.roundoff_indicator_apm, v.roundoff_indicator_apm) &&
+                    u.final_leaf_count == v.final_leaf_count &&
+                    u.kernel_evaluations == v.kernel_evaluations &&
+                    u.ledger_leaf_visits == v.ledger_leaf_visits,
+                "detached direct field target diagnostics differ");
+        }
+    };
+    struct Progress { std::uint64_t calls = 0; bool valid = true; } progress;
+    const fullmag::fem::oersted::SurfaceRt0ProgressObserver observer{&progress,
+        [](void *context, fullmag::fem::oersted::AntennaProgressPhase phase,
+            std::uint64_t completed, std::uint64_t total, std::uint64_t cells) noexcept {
+            auto &p = *static_cast<Progress *>(context);
+            p.valid = p.valid && phase == fullmag::fem::oersted::AntennaProgressPhase::evaluating_field &&
+                completed == p.calls && total == 2 && cells == 6;
+            ++p.calls;
+        }};
+    const auto owned = DirectTetraQuadrature::EvaluateField(mesh, current, targets, options);
+    const auto detached = DirectTetraQuadrature::EvaluateFrozenField(frozen, targets, options, &observer);
+    same(owned, detached);
+    require(owned.diagnostics.refined_pairs > 0 && progress.valid && progress.calls == 3,
+        "detached field test missed refinement or progress sequencing");
+    current *= -1.;
+    for (auto &element : frozen) {
+        for (auto &coefficient : element.signed_coefficients_a) coefficient *= -1.;
+    }
+    const auto negative = DirectTetraQuadrature::EvaluateField(mesh, current, targets, options);
+    same(negative, DirectTetraQuadrature::EvaluateFrozenField(frozen, targets, options));
+    for (std::size_t i = 0; i < owned.h_xyz_apm.size(); ++i) {
+        require(std::abs(negative.h_xyz_apm[i] + owned.h_xyz_apm[i]) <=
+                1e-13 * std::max(1., std::abs(owned.h_xyz_apm[i])),
+            "detached direct field changed current reversal");
+    }
+    same(DirectTetraQuadrature::EvaluateField(mesh, current, {}, options),
+        DirectTetraQuadrature::EvaluateFrozenField(frozen, {}, options));
+    {
+        mfem::Mesh negative_mesh(3, 4, 1, 0, 3);
+        const double vertices[][3] = {{0., 0., 0.}, {1., 0., 0.},
+            {0., 1., 0.}, {0., 0., 1.}};
+        for (const auto &vertex : vertices) negative_mesh.AddVertex(vertex);
+        const int nodes[] = {0, 1, 2, 3};
+        negative_mesh.AddTet(nodes, 1);
+        negative_mesh.FinalizeTopology();
+        negative_mesh.Finalize(false, true);
+        for (int i = 0; i < 4; ++i) {
+            auto *vertex = negative_mesh.GetVertex(i);
+            std::swap(vertex[0], vertex[1]);
+        }
+        mfem::RT_FECollection negative_collection(0, 3);
+        mfem::FiniteElementSpace negative_space(&negative_mesh, &negative_collection);
+        mfem::GridFunction negative_current(&negative_space);
+        for (int i = 0; i < negative_current.Size(); ++i) negative_current[i] = .125 * (i + 1);
+        const auto negative_input = AffineRt0Element(negative_current, 0).frozen_input();
+        const std::vector<Rt0Point> far{{2., 2., 2.}};
+        same(DirectTetraQuadrature::EvaluateField(negative_mesh, negative_current, far, options),
+            DirectTetraQuadrature::EvaluateFrozenField({negative_input}, far, options));
+    }
+    const auto before = progress.calls;
+    auto bounded = options;
+    bounded.maximum_source_target_pairs = 1;
+    auto invalid_source = frozen;
+    invalid_source.front().vertices_m[0][0] = std::numeric_limits<double>::quiet_NaN();
+    bool pair_first = false;
+    try {
+        (void)DirectTetraQuadrature::EvaluateFrozenField(
+            invalid_source, targets, bounded, &observer);
+    } catch (const std::invalid_argument &error) {
+        pair_first = std::string(error.what()).find("pair budget exceeded") != std::string::npos;
+    }
+    require(pair_first, "detached field inspected source before pair admission");
+    auto invalid_targets = targets;
+    invalid_targets[0][0] = std::numeric_limits<double>::infinity();
+    require_rejected([&] {
+        (void)DirectTetraQuadrature::EvaluateFrozenField(
+            frozen, invalid_targets, options, &observer);
+    }, "detached field accepted a nonfinite target");
+    auto bad_options = options;
+    bad_options.base_quadrature_order = 1;
+    require_rejected([&] {
+        (void)DirectTetraQuadrature::EvaluateFrozenField(
+            frozen, targets, bad_options, &observer);
+    }, "detached field accepted invalid options");
+    require(progress.calls == before,
+        "detached field admission refusal emitted false progress");
+    bounded = options;
+    bounded.maximum_subdivision_depth = 0;
+    const auto depth_failure = [&](bool detached_source) {
+        std::ostringstream log;
+        auto *previous = std::cerr.rdbuf(log.rdbuf());
+        try {
+            if (detached_source) {
+                (void)DirectTetraQuadrature::EvaluateFrozenField(frozen, {center}, bounded);
+            } else {
+                (void)DirectTetraQuadrature::EvaluateField(mesh, current, {center}, bounded);
+            }
+        } catch (const std::runtime_error &error) {
+            std::cerr.rdbuf(previous);
+            return std::string(error.what());
+        } catch (...) {
+            std::cerr.rdbuf(previous);
+            throw;
+        }
+        std::cerr.rdbuf(previous);
+        return std::string{};
+    };
+    const auto owned_failure = depth_failure(false);
+    require(!owned_failure.empty() && depth_failure(true) == owned_failure,
+        "detached field did not preserve the exact exhausted-depth refusal");
+    std::cout << "PASS: frozen RT0 import and direct field parity\n";
 }
 
 void affine_trace_relations_preserve_independent_jumps_and_reject_cycles()
@@ -960,8 +1246,8 @@ mfem::Vector element_centroid(const mfem::Mesh &mesh, int element);
 struct BoundaryFaceSample {
     int element = -1;
     mfem::IntegrationPoint element_point;
-    mfem::Vector physical_centroid{3};
-    mfem::Vector outward_area{3};
+    mfem::Vector physical_centroid = mfem::Vector(3);
+    mfem::Vector outward_area = mfem::Vector(3);
 };
 
 BoundaryFaceSample locate_boundary_face(
@@ -976,6 +1262,9 @@ BoundaryFaceSample locate_boundary_face(
         mfem::Array<int> vertices;
         mesh.GetBdrElementVertices(boundary, vertices);
         BoundaryFaceSample sample;
+        require(sample.physical_centroid.Size() == 3 &&
+                sample.outward_area.Size() == 3,
+            "periodic oracle boundary vectors must have three components");
         sample.physical_centroid = 0.0;
         for (int i = 0; i < vertices.Size(); ++i) {
             sample.physical_centroid += coordinate_copy(mesh, vertices[i]);
@@ -1165,6 +1454,66 @@ bool same_records(
         }
     }
     return true;
+}
+
+bool physical_oracle_records_agree(
+    const std::vector<CanonicalFaceFluxRecord> &left,
+    const std::vector<CanonicalFaceFluxRecord> &right)
+{
+    if (left.size() != right.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        // MFEM's rounded Piola evaluation is an independent physical oracle,
+        // not the exact-rational canonical encoding. Use the same 1e-13 A
+        // comparison as the independently decoded balance face rows below.
+        if (left[i].face_vertex_ids != right[i].face_vertex_ids ||
+            !std::isfinite(left[i].flux_a) ||
+            !std::isfinite(right[i].flux_a) ||
+            std::abs(left[i].flux_a - right[i].flux_a) > 1.0e-13) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void physical_oracle_comparison_preserves_exact_identity_checks()
+{
+    const std::vector<CanonicalFaceFluxRecord> expected{
+        CanonicalFaceFluxRecord{{1, 2, 3}, 2.0},
+        CanonicalFaceFluxRecord{{1, 2, 4}, 0.0}};
+    auto changed = expected;
+    changed.front().flux_a = std::nextafter(2.0, 3.0);
+    changed.back().flux_a = 0x1p-52;
+    require(physical_oracle_records_agree(expected, changed) &&
+            !same_records(expected, changed),
+        "physical Piola comparison lost its distinction from exact identity");
+    changed = expected;
+    changed.pop_back();
+    require(!physical_oracle_records_agree(expected, changed),
+        "physical Piola comparison accepted a missing face");
+    changed = expected;
+    changed.front().face_vertex_ids[2] = 5;
+    require(!physical_oracle_records_agree(expected, changed),
+        "physical Piola comparison accepted a different stable face key");
+    changed = expected;
+    changed.front().flux_a = -2.0;
+    require(!physical_oracle_records_agree(expected, changed),
+        "physical Piola comparison accepted an inverted current sign");
+    changed = expected;
+    changed.back().flux_a = 1.0e-12;
+    require(!physical_oracle_records_agree(expected, changed),
+        "physical Piola comparison accepted a flux outside the existing gate");
+    for (const double nonfinite : {
+            std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity()}) {
+        changed = expected;
+        changed.front().flux_a = nonfinite;
+        require(!physical_oracle_records_agree(expected, changed) &&
+                !physical_oracle_records_agree(changed, expected),
+            "physical Piola comparison accepted a non-finite flux");
+    }
 }
 
 Bytes encode_canonical_records(
@@ -1959,7 +2308,7 @@ void orientation_conservation_and_source_cut_are_canonical()
     // face fluxes geometrically, and recomputes element/shared-face balances.
     // It does not consume the KKT residual or implementation certificate.
     const auto oracle = integrate_physical_piola_oracle(view->field(), ids);
-    require(same_records(oracle.records, canonical_records),
+    require(physical_oracle_records_agree(oracle.records, canonical_records),
         "published canonical records disagree with independent Piola quadrature");
     require(std::abs(oracle.max_internal_jump_a -
                 view->balance().max_internal_face_jump_a) <= 1.0e-13,
@@ -2073,6 +2422,57 @@ void large_tetrahedral_projection_uses_sparse_kkt_lane()
         "large OE-T0 sparse KKT field is not elementwise conservative");
     require(view->balance().electrode_balance_relative <= 1.0e-10,
         "large OE-T0 sparse KKT terminal fluxes do not balance");
+}
+
+void native_current_build_benchmark_preserves_owned_fingerprints()
+{
+    ChargeFixture fixture(mfem::Mesh::MakeCartesian3D(
+        12, 12, 12, mfem::Element::TETRAHEDRON, 1.0, 1.0, 1.0));
+    const auto ids = stable_vertex_ids(fixture.mesh);
+    const auto request = periodic_request(fixture, ids, identity_input());
+    require(fixture.mesh.GetNE() == 10368 &&
+            fixture.mesh.GetNumFaces() == 21600,
+        "native current-build benchmark changed its frozen fixture");
+    std::array<std::string, 3> first_fingerprints;
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto view = ConservativeCurrentView::Build(request);
+        const double elapsed_s = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - started).count();
+        const auto *potential = view->charge_potential_vertex_values_v();
+        require(potential != nullptr && std::isfinite(elapsed_s) &&
+                elapsed_s >= 0.0,
+            "native current-build benchmark lost its owned potential or timer");
+        Bytes state;
+        const auto append_raw_f64 = [&](double value) {
+            require(std::isfinite(value), "benchmark retained a non-finite state");
+            uint64_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            append_u64_le(state, bits);
+        };
+        append_u64_le(state, potential->size());
+        for (const double value : *potential) append_raw_f64(value);
+        append_u64_le(state, view->field().Size());
+        for (int dof = 0; dof < view->field().Size(); ++dof) {
+            append_raw_f64(view->field()[dof]);
+        }
+        const auto &balance = view->canonical_balance_certificate_bytes();
+        const std::array<std::string, 3> fingerprints{
+            sha256_hex(state),
+            sha256_hex(encode_canonical_records(records(view))),
+            sha256_hex(Bytes(balance.begin(), balance.end()))};
+        if (repeat == 0) first_fingerprints = fingerprints;
+        require(fingerprints == first_fingerprints,
+            "native current-build benchmark changed an owned state or certificate");
+        std::cout << "RT0_NATIVE_BUILD_BENCHMARK"
+                  << " elements=" << fixture.mesh.GetNE()
+                  << " faces=" << fixture.mesh.GetNumFaces()
+                  << " repeat=" << repeat
+                  << " elapsed_s=" << elapsed_s
+                  << " owned_state_sha256=" << fingerprints[0]
+                  << " canonical_flux_sha256=" << fingerprints[1]
+                  << " balance_sha256=" << fingerprints[2] << '\n';
+    }
 }
 
 void identity_and_source_snapshot_are_immutable()
@@ -2684,7 +3084,7 @@ void certified_imported_rt0_is_accepted_and_deep_owned()
         "certified imported RT0 field did not survive caller destruction");
     const auto oracle = integrate_physical_piola_oracle(
         imported_view->field(), ids);
-    require(same_records(oracle.records, records(imported_view)),
+    require(physical_oracle_records_agree(oracle.records, records(imported_view)),
         "import certificate does not match independent field-to-record oracle");
     independently_decode_and_match_balance_artifact(
         imported_view, ids, boundary_roles, expected_pairs);
@@ -3221,6 +3621,174 @@ void charge_trace_workspace_reuses_owned_operator_after_sources_are_destroyed()
         "reused charge operator lost the original conductivity or its signed reaction");
     require(std::abs(unit_left_outward_current_a - 4.0) <= 4.0e-8,
         "charge workspace mutated an earlier owned reaction snapshot");
+}
+
+void charge_trace_workspace_concurrent_const_solves_are_race_free_and_consistent()
+{
+    using fullmag::fem::antenna_field_solve::ChargeTraceSolveRequest;
+    using fullmag::fem::antenna_field_solve::ChargeTraceSolution;
+    using fullmag::fem::antenna_field_solve::ChargeTraceWorkspace;
+
+    auto mesh = mfem::Mesh::MakeCartesian3D(
+        3, 2, 2, mfem::Element::TETRAHEDRON, 1.0, 1.0, 1.0);
+    mfem::ConstantCoefficient conductivity(4.0);
+    mfem::H1_FECollection collection(1, 3);
+    mfem::FiniteElementSpace space(&mesh, &collection);
+    ChargeTraceSolveRequest request;
+    request.mesh = &mesh;
+    request.conductivity = &conductivity;
+    request.stable_vertex_identities = coordinate_stable_vertex_ids(mesh);
+    for (int minus = 0; minus < mesh.GetNV(); ++minus) {
+        const auto *position = mesh.GetVertex(minus);
+        if (std::abs(position[0]) > 1.0e-12) continue;
+        for (int plus = 0; plus < mesh.GetNV(); ++plus) {
+            const auto *peer = mesh.GetVertex(plus);
+            if (std::abs(peer[0] - 1.0) > 1.0e-12 ||
+                std::abs(peer[1] - position[1]) > 1.0e-12 ||
+                std::abs(peer[2] - position[2]) > 1.0e-12) continue;
+            mfem::Array<int> minus_dofs, plus_dofs;
+            space.GetVertexDofs(minus, minus_dofs);
+            space.GetVertexDofs(plus, plus_dofs);
+            request.trace_relations.push_back({minus_dofs[0], plus_dofs[0], 0.0,
+                "concurrent-cut:" + std::to_string(minus)});
+        }
+    }
+
+    // Validate out-of-range anchor DOF rejection eagerly in constructor.
+    for (int bad_dof : {-1, space.GetVSize()}) {
+        auto bad_request = request;
+        bad_request.potential_anchors.push_back({bad_dof, 0.0});
+        bool rejected = false;
+        try {
+            ChargeTraceWorkspace invalid_ws(bad_request);
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        require(rejected,
+            "ChargeTraceWorkspace constructor accepted an out-of-range potential anchor");
+    }
+
+    mfem::Array<int> anchor_dofs;
+    space.GetVertexDofs(0, anchor_dofs);
+    request.potential_anchors.push_back({anchor_dofs[0], 0.0});
+
+    const ChargeTraceWorkspace workspace(request);
+
+    constexpr int kWorkloads = 8;
+    std::vector<std::vector<double>> jumps_list(kWorkloads);
+    std::vector<std::vector<double>> anchors_list(kWorkloads);
+    std::vector<std::shared_ptr<const ChargeTraceSolution>> reference(kWorkloads);
+    for (int k = 0; k < kWorkloads; ++k) {
+        const double jump_v = (k % 2 == 0 ? 1.0 : -1.0) * (0.25 + 0.5 * static_cast<double>(k));
+        const double anchor_v = -1.5 + 0.4 * static_cast<double>(k);
+        jumps_list[static_cast<std::size_t>(k)].assign(request.trace_relations.size(), jump_v);
+        anchors_list[static_cast<std::size_t>(k)] = {anchor_v};
+        reference[static_cast<std::size_t>(k)] = workspace.solve(
+            jumps_list[static_cast<std::size_t>(k)],
+            anchors_list[static_cast<std::size_t>(k)]);
+    }
+
+    constexpr int kThreads = 4;
+    std::vector<std::shared_ptr<const ChargeTraceSolution>> concurrent_results(kWorkloads);
+    std::mutex error_mutex;
+    std::exception_ptr first_error;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            try {
+                for (int k = t; k < kWorkloads; k += kThreads) {
+                    concurrent_results[static_cast<std::size_t>(k)] = workspace.solve(
+                        jumps_list[static_cast<std::size_t>(k)],
+                        anchors_list[static_cast<std::size_t>(k)]);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(error_mutex);
+                if (!first_error) {
+                    first_error = std::current_exception();
+                }
+            }
+        });
+    }
+    for (auto &thread : threads) {
+        thread.join();
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+    for (int k = 0; k < kWorkloads; ++k) {
+        const auto &ref = *reference[static_cast<std::size_t>(k)];
+        const auto &got = *concurrent_results[static_cast<std::size_t>(k)];
+        require(got.potential_vertex_values_v.size() == ref.potential_vertex_values_v.size() &&
+                got.reaction_vertex_values_a.size() == ref.reaction_vertex_values_a.size(),
+            "concurrent ChargeTraceWorkspace::solve changed output size");
+        for (std::size_t i = 0; i < ref.potential_vertex_values_v.size(); ++i) {
+            const double p_scale = std::max(1.0, std::abs(ref.potential_vertex_values_v[i]));
+            const double r_scale = std::max(1.0, std::abs(ref.reaction_vertex_values_a[i]));
+            require(std::abs(got.potential_vertex_values_v[i] -
+                        ref.potential_vertex_values_v[i]) <= 1.0e-13 * p_scale &&
+                    std::abs(got.reaction_vertex_values_a[i] -
+                        ref.reaction_vertex_values_a[i]) <= 1.0e-13 * r_scale,
+                "concurrent ChargeTraceWorkspace::solve disagreed with serial reference");
+        }
+    }
+}
+
+void sparse_kkt_matches_reference_and_handles_dependent_and_terminal_rows()
+{
+    // 7x7x7 Cartesian tetrahedral cube has 4410 RT0 DOFs (> 4096 sparse threshold),
+    // dependent divergence constraints certified by ConservativeConstraintRank,
+    // and source-cut pairing rows.
+    ChargeFixture fixture(mfem::Mesh::MakeCartesian3D(
+        7, 7, 7, mfem::Element::TETRAHEDRON, 1.0, 1.0, 1.0));
+    const auto ids = stable_vertex_ids(fixture.mesh);
+    const auto request_auto = periodic_request(fixture, ids, identity_input());
+    const auto view_auto = ConservativeCurrentView::Build(request_auto);
+    require(view_auto->space().GetVSize() > 4096,
+        "7x7x7 sparse KKT parity fixture did not enter the sparse KKT lane");
+    require(!view_auto->constraint_rank_certificate().omitted_rows.empty(),
+        "7x7x7 sparse KKT parity fixture did not exercise dependent-row omission");
+    require(std::isfinite(view_auto->balance().scaled_kkt_residual) &&
+            view_auto->balance().scaled_kkt_residual <= 1.0e-10,
+        "sparse KKT Tier-1/Auto scaled residual exceeds 1e-10");
+    require(view_auto->balance().max_element_divergence_a <= kAbsoluteCurrentToleranceA,
+        "sparse KKT Tier-1/Auto element divergence exceeds 1e-12 A");
+    const auto avg_auto = volume_average(view_auto->field());
+    require(std::abs(avg_auto[0] - 4.0) <= 1.0e-10 &&
+            std::abs(avg_auto[1]) <= 1.0e-10 &&
+            std::abs(avg_auto[2]) <= 1.0e-10,
+        "sparse KKT Tier-1/Auto current density disagrees with analytical 4 A/m^2");
+
+#if defined(MFEM_USE_MPI) && !defined(FULLMAG_OET0_DISABLE_MPI)
+    // Explicitly exercise Tier-2 HYPRE Schur-AMG MINRES lane via the pinned
+    // single-rank MPI policy and verify parity against Tier-1/Auto.
+    auto request_tier2 = request_auto;
+    request_tier2.reference_mpi_gather_broadcast = true;
+    const auto view_tier2 = ConservativeCurrentView::Build(request_tier2);
+    require(std::isfinite(view_tier2->balance().scaled_kkt_residual) &&
+            view_tier2->balance().scaled_kkt_residual <= 1.0e-10,
+        "sparse KKT Tier-2 Schur-AMG scaled residual exceeds 1e-10");
+    require(view_tier2->balance().max_element_divergence_a <= kAbsoluteCurrentToleranceA,
+        "sparse KKT Tier-2 Schur-AMG element divergence exceeds 1e-12 A");
+    require(view_tier2->field().Size() == view_auto->field().Size(),
+        "sparse KKT Tier-1 and Tier-2 produced different RT0 DOF counts");
+    double max_field_diff = 0.0;
+    double max_field_scale = 1.0;
+    for (int dof = 0; dof < view_auto->field().Size(); ++dof) {
+        const double a = view_auto->field()[dof];
+        const double b = view_tier2->field()[dof];
+        max_field_diff = std::max(max_field_diff, std::abs(a - b));
+        max_field_scale = std::max(max_field_scale, std::abs(a));
+    }
+    require(max_field_diff <= 1.0e-10 * max_field_scale,
+        "sparse KKT Tier-1 MUMPS and Tier-2 Schur-AMG RT0 fields disagree");
+    const double auto_corr_sq =
+        view_auto->balance().correction_norm_mw * view_auto->balance().correction_norm_mw;
+    const double tier2_corr_sq =
+        view_tier2->balance().correction_norm_mw * view_tier2->balance().correction_norm_mw;
+    require(std::abs(auto_corr_sq - tier2_corr_sq) <= 1.0e-10,
+        "sparse KKT Tier-1 MUMPS and Tier-2 Schur-AMG correction energies disagree");
+#endif
 }
 
 void charge_current_response_preserves_sign_and_independent_component_scales()
@@ -5059,8 +5627,9 @@ void accepted_external_lead_finalizer_preserves_owned_series_and_rejects_foreign
                 std::all_of(field.quadrature.h_xyz_apm.begin(), field.quadrature.h_xyz_apm.end(),
                     [](double value) { return std::isfinite(value); }),
             "external lead field lost truncation scope, owned identity or finite converged quadrature");
+        require(field.operator_version == "fem_accepted_external_lead_field.v2",
+            "external lead field has the wrong retained operator version");
         require(field.charge_content_digest == owned.content_digest() &&
-                field.operator_version == "fem_accepted_external_lead_field.v1" &&
                 field.evaluation_content_digest.size() == 64 && !field.canonical_evaluation_bytes.empty() &&
                 sha256_hex(Bytes(field.canonical_evaluation_bytes.begin(), field.canonical_evaluation_bytes.end())) ==
                     field.evaluation_content_digest,
@@ -5322,7 +5891,7 @@ void accepted_terminal_charge_source_preserves_nanometre_scale_and_rejects_degen
                     1.0e-18 + 1.0e-8 * std::abs(expected),
             "nanometre accepted terminal currents failed the unchanged signed certificate");
     }
-    auto degenerate = mesh;
+    mfem::Mesh degenerate(mesh);
     for (int vertex = 0; vertex < degenerate.GetNV(); ++vertex) degenerate.GetVertex(vertex)[2] = 0.0;
     auto invalid = request;
     invalid.mesh = &degenerate;
@@ -5740,6 +6309,98 @@ void emit_mpi_qualified_records(const std::string &path)
 }
 #endif
 
+
+void frozen_dtq_rejects_invalid_abi_before_progress()
+{
+    const fullmag_fem_frozen_rt0_element_v1 cell{
+        {0.,0.,0.,1.,0.,0.,0.,1.,0.,0.,0.,1.}, {1.,-1.,0.,-0.}};
+    const double xyz[]{2.,2.,2.};
+    fullmag_fem_direct_oersted_target_record_v1 row{};
+    fullmag_fem_frozen_rt0_direct_request_v1 request{};
+    request.abi_version=FULLMAG_FEM_FROZEN_RT0_DIRECT_ABI_VERSION;
+    request.struct_size=sizeof(request);
+    request.execution_lane=FULLMAG_FEM_STEADY_TRANSPORT_CPU_DOUBLE;
+    request.source=&cell; request.source_count=1;
+    request.target_points_xyz=xyz; request.target_points_xyz_len=3;
+    request.base_quadrature_order=8; request.maximum_subdivision_depth=6;
+    request.absolute_tolerance_apm=1.e-9; request.relative_tolerance=1.e-5;
+    request.maximum_source_target_pairs=1'000'000;
+    fullmag_fem_frozen_rt0_direct_result_v1 result{};
+    result.abi_version=FULLMAG_FEM_FROZEN_RT0_DIRECT_ABI_VERSION;
+    result.struct_size=sizeof(result); result.target_records=&row;
+    result.target_records_capacity=1;
+    std::uint64_t callbacks=0;
+    fullmag_fem_antenna_operation_observer_v1 observer{
+        FULLMAG_FEM_ANTENNA_OPERATION_PROGRESS_ABI_VERSION,0,sizeof(observer),
+        [](void *ctx,const fullmag_fem_antenna_operation_progress_v1 *) {
+            ++*static_cast<std::uint64_t *>(ctx);
+        }, &callbacks};
+    const auto invoke=[&](const auto *q,auto *v,const auto *o) {
+        return fullmag_fem_evaluate_frozen_rt0_direct_observed_v1(q,v,o);
+    };
+    require(invoke(static_cast<const fullmag_fem_frozen_rt0_direct_request_v1 *>(nullptr),&result,&observer)
+            ==FULLMAG_FEM_ERR_INVALID,"null frozen DTQ request accepted");
+    require(invoke(&request,static_cast<fullmag_fem_frozen_rt0_direct_result_v1 *>(nullptr),&observer)
+            ==FULLMAG_FEM_ERR_INVALID,"null frozen DTQ result accepted");
+    for(int mutation=0;mutation<24;++mutation){
+        auto q=request; auto v=result; auto o=observer; auto c=cell;
+        double targets[3]{2.,2.,2.};
+        switch(mutation){
+        case 0:q.abi_version+=1;break;
+        case 1:q.struct_size-=1;break;
+        case 2:q.reserved_flags=1;break;
+        case 3:q.reserved=1;break;
+        case 4:q.execution_lane=static_cast<fullmag_fem_steady_transport_execution_lane>(2);break;
+        case 5:v.abi_version+=1;break;
+        case 6:v.struct_size-=1;break;
+        case 7:v.reserved_flags=1;break;
+        case 8:v.target_records_capacity=0;break;
+        case 9:v.target_records=nullptr;break;
+        case 10:q.source=nullptr;break;
+        case 11:q.source_count=0;break;
+        case 12:q.target_points_xyz_len=2;break;
+        case 13:q.target_points_xyz=nullptr;break;
+        case 14:o.abi_version+=1;break;
+        case 15:o.struct_size-=1;break;
+        case 16:o.reserved_flags=1;break;
+        case 17:o.callback=nullptr;break;
+        case 18:v.target_records=reinterpret_cast<fullmag_fem_direct_oersted_target_record_v1 *>(&q);break;
+        case 19:targets[0]=std::numeric_limits<double>::quiet_NaN();q.target_points_xyz=targets;break;
+        case 20:c.signed_coefficients_a[0]=std::numeric_limits<double>::quiet_NaN();q.source=&c;break;
+        case 21:q.maximum_source_target_pairs=0;break;
+        case 22:q.source_count=2;q.maximum_source_target_pairs=1;break;
+        default:q.base_quadrature_order=1;break;
+        }
+        const auto before=q; const auto before_cell=c;
+        const auto before_observer=o; const auto before_row=row;
+        require(invoke(&q,&v,&o)==FULLMAG_FEM_ERR_INVALID,"malformed frozen DTQ ABI accepted");
+        require(callbacks==0,"frozen DTQ refused ABI emitted progress");
+        require(std::memcmp(&q,&before,sizeof(q))==0 &&
+                std::memcmp(&c,&before_cell,sizeof(c))==0 &&
+                std::memcmp(&o,&before_observer,sizeof(o))==0 &&
+                std::memcmp(&row,&before_row,sizeof(row))==0,
+            "frozen DTQ refusal mutated input or target payload");
+    }
+    // The new ABI has only numeric output, with no source identity field.
+    require(invoke(&request,&result,&observer)==FULLMAG_FEM_OK &&
+            result.target_records_len==1 && result.source_target_pairs==1 &&
+            result.unconverged_pair_count==0 && callbacks==2,
+        "frozen DTQ numeric ABI did not evaluate exactly one ordered target");
+    using Element=fullmag::fem::transport::AffineRt0Element;
+    Element::FrozenInput frozen{};
+    for(int i=0;i<12;++i)frozen.vertices_m[i/3][i%3]=cell.vertices_m[i];
+    for(int i=0;i<4;++i)frozen.signed_coefficients_a[i]=cell.signed_coefficients_a[i];
+    fullmag::fem::oersted::DirectTetraQuadratureOptions options;
+    options.base_quadrature_order=8;
+    const auto expected=fullmag::fem::oersted::DirectTetraQuadrature::EvaluateFrozenField(
+        {frozen},{{2.,2.,2.}},options);
+    require(std::memcmp(row.target_xyz_m,xyz,sizeof(xyz))==0 &&
+            std::memcmp(row.h_xyz_apm,expected.h_xyz_apm.data(),3*sizeof(double))==0 &&
+            row.kernel_evaluations==expected.target_diagnostics[0].kernel_evaluations &&
+            row.ledger_leaf_visits==expected.target_diagnostics[0].ledger_leaf_visits,
+        "frozen DTQ C ABI changed kernel output or target order");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -5768,6 +6429,9 @@ int main(int argc, char **argv)
 #endif
 
         retained_rt0_sampling_is_exact_frozen_and_fail_closed();
+        frozen_dtq_preserves_signed_zero_and_detached_lifetime();
+        frozen_dtq_matches_owned_dtq_with_adaptation();
+        frozen_dtq_rejects_invalid_abi_before_progress();
         affine_trace_relations_preserve_independent_jumps_and_reject_cycles();
         deterministic_constraint_rank_oracle_is_exact();
         constraint_rank_row_semantics_are_explicit_and_validated();
@@ -5775,6 +6439,7 @@ int main(int argc, char **argv)
         constraint_rank_handles_wide_exact_arithmetic_and_physical_rhs_gate();
         deterministic_constraint_rank_rejects_malformed_rows();
         global_kkt_norm_does_not_certify_a_local_current_balance();
+        physical_oracle_comparison_preserves_exact_identity_checks();
         orientation_conservation_and_source_cut_are_canonical();
         layered_conductor_preserves_series_current();
         if (std::getenv("FULLMAG_OET0_LARGE_MESH") != nullptr) {
@@ -5794,6 +6459,8 @@ int main(int argc, char **argv)
         charge_trace_workspace_preserves_component_gauges_and_weak_reactions();
         charge_trace_workspace_rejects_jumps_lost_after_anchoring();
         charge_trace_workspace_reuses_owned_operator_after_sources_are_destroyed();
+        charge_trace_workspace_concurrent_const_solves_are_race_free_and_consistent();
+        sparse_kkt_matches_reference_and_handles_dependent_and_terminal_rows();
         charge_current_response_preserves_sign_and_independent_component_scales();
         charge_current_response_uses_terminal_anchors_and_rejects_common_mode();
         prepared_charge_current_response_reuses_owned_operator_and_checks_topology();
@@ -5813,6 +6480,7 @@ int main(int argc, char **argv)
         incomplete_external_lead_extension_fails_closed();
         coupled_volumetric_external_lead_extension_is_accepted();
         canonical_records_ignore_real_mesh_face_and_rt_dof_permutations();
+        native_current_build_benchmark_preserves_owned_fingerprints();
         std::cout << "fem conservative current view contract: PASS\n";
         return EXIT_SUCCESS;
     } catch (const std::exception &error) {

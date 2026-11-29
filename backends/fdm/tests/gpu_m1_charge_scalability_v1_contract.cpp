@@ -120,6 +120,8 @@ std::string source_digest() {
         "sha256sum \"" + root + "/backends/fdm/gpu/cuda/transport/context.cu\" \"" +
         root + "/backends/fdm/gpu/cuda/transport/charge/device_solver.cu\" \"" +
         root + "/backends/fdm/gpu/cuda/transport/charge/device_solver.hpp\" \"" +
+        root + "/backends/fdm/gpu/cuda/transport/charge/cudss_solver.cpp\" \"" +
+        root + "/backends/fdm/gpu/cuda/transport/charge/cudss_solver.hpp\" \"" +
         root + "/backends/fdm/include/fullmag/fdm/transport/gpu_abi_v1.h\" \"" +
         root + "/backends/fdm/tests/gpu_m1_charge_scalability_v1_contract.cpp\""
         " | sha256sum 2>/dev/null";
@@ -542,8 +544,12 @@ Sample run_sample(const std::string &series, Shape shape, int device,
                 &sample.coarse_unknowns, &sample.hierarchy_levels,
                 sample.hierarchy_digest.data()) == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
             "scalability hierarchy audit failed");
+    const char *direct_env = std::getenv("FULLMAG_FDM_CHARGE_GPU_DIRECT_SOLVER");
+    const bool cudss_mode = direct_env != nullptr && std::strcmp(direct_env, "cudss") == 0;
     require(sample.hierarchy_builds == 1 && sample.hierarchy_hits == 1 &&
-                sample.amg_applies == cold.iterations + warm.iterations &&
+                (cudss_mode
+                     ? sample.amg_applies == 0
+                     : sample.amg_applies == cold.iterations + warm.iterations) &&
                 sample.host_fallbacks == 0 && sample.fine_unknowns == sample.active_cells &&
                 sample.coarse_unknowns > 0 && sample.coarse_unknowns < sample.fine_unknowns &&
                 sample.hierarchy_levels >= 2 &&

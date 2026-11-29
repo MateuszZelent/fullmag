@@ -22,8 +22,18 @@ std::atomic<bool> allocation_counting_enabled{false};
 std::atomic<std::size_t> counted_allocations{0};
 }
 
-void *operator new(std::size_t size) {
-    if (void *memory = std::malloc(size)) {
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 11)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#define FULLMAG_TEST_NOINLINE __attribute__((noinline))
+#elif defined(__GNUC__) || defined(__clang__)
+#define FULLMAG_TEST_NOINLINE __attribute__((noinline))
+#else
+#define FULLMAG_TEST_NOINLINE
+#endif
+
+FULLMAG_TEST_NOINLINE void *operator new(std::size_t size) {
+    if (void *memory = std::malloc(size == 0U ? 1U : size)) {
         if (allocation_counting_enabled.load(std::memory_order_relaxed)) {
             counted_allocations.fetch_add(1U, std::memory_order_relaxed);
         }
@@ -32,25 +42,30 @@ void *operator new(std::size_t size) {
     throw std::bad_alloc();
 }
 
-void *operator new[](std::size_t size) {
+FULLMAG_TEST_NOINLINE void *operator new[](std::size_t size) {
     return ::operator new(size);
 }
 
-void operator delete(void *memory) noexcept {
+FULLMAG_TEST_NOINLINE void operator delete(void *memory) noexcept {
     std::free(memory);
 }
 
-void operator delete[](void *memory) noexcept {
+FULLMAG_TEST_NOINLINE void operator delete[](void *memory) noexcept {
     std::free(memory);
 }
 
-void operator delete(void *memory, std::size_t) noexcept {
+FULLMAG_TEST_NOINLINE void operator delete(void *memory, std::size_t) noexcept {
     std::free(memory);
 }
 
-void operator delete[](void *memory, std::size_t) noexcept {
+FULLMAG_TEST_NOINLINE void operator delete[](void *memory, std::size_t) noexcept {
     std::free(memory);
 }
+
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 11)
+#pragma GCC diagnostic pop
+#endif
+#undef FULLMAG_TEST_NOINLINE
 
 namespace oe = fullmag::fdm::cpu::oersted::v1;
 namespace oracle = fullmag::fdm::cpu::oersted::test_only;
@@ -1563,6 +1578,150 @@ void negative_comparator_rejects_nonfinite_and_over_bound() {
           "comparator must reject first representable over-bound perturbation");
 }
 
+void octant_symmetry_and_smooth_r2c_fft_contract() {
+    // (1) Verify exact octant reflection parity of cell_integrated_kernel_m
+    //     across all 8 octants to < 1e-14 on an anisotropic grid.
+    const oe::Grid aniso{6, 7, 5, 0.7e-9, 1.3e-9, 2.9e-9};
+    for (std::ptrdiff_t dz = 0; dz <= 4; ++dz) {
+        for (std::ptrdiff_t dy = 0; dy <= 5; ++dy) {
+            for (std::ptrdiff_t dx = 0; dx <= 4; ++dx) {
+                if (dx == 0 && dy == 0 && dz == 0) {
+                    continue;
+                }
+                const oe::Vector3 ref = oe::cell_integrated_kernel_m(aniso, {dx, dy, dz});
+                for (int sz : {-1, 1}) {
+                    if (dz == 0 && sz < 0) continue;
+                    for (int sy : {-1, 1}) {
+                        if (dy == 0 && sy < 0) continue;
+                        for (int sx : {-1, 1}) {
+                            if (dx == 0 && sx < 0) continue;
+                            const oe::Vector3 got = oe::cell_integrated_kernel_m(
+                                aniso, {sx * dx, sy * dy, sz * dz});
+                            const oe::Vector3 expected{
+                                static_cast<double>(sx) * ref[0],
+                                static_cast<double>(sy) * ref[1],
+                                static_cast<double>(sz) * ref[2],
+                            };
+                            for (std::size_t c = 0; c < 3; ++c) {
+                                check_close(got[c],
+                                            expected[c],
+                                            1.0e-14,
+                                            1.0e-14,
+                                            "octant reflection parity");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // (2) Verify mixed-radix 2/3/5/7 AND Bluestein prime-axis (> 7) R2C/C2R
+    //     3-D FFT solves match the direct Biot-Savart reference to < 1e-12.
+    const std::array<oe::Grid, 4> test_grids{{
+        {3, 5, 7, 0.9e-9, 1.4e-9, 2.1e-9},  // padded 6x10x14 (radix 2,3,5,7)
+        {4, 6, 3, 1.1e-9, 0.8e-9, 1.9e-9},  // padded 8x12x6  (radix 4,2,3)
+        {7, 3, 5, 0.6e-9, 1.7e-9, 1.2e-9},  // padded 14x6x10 (radix 2,7,3,5)
+        {11, 4, 1, 0.8e-9, 1.1e-9, 2.5e-9}, // padded 22x8x2  (Bluestein prime 11)
+    }};
+    for (std::size_t idx = 0; idx < test_grids.size(); ++idx) {
+        const oe::Grid &g = test_grids[idx];
+        const oe::Problem prob = plaquette_problem(g, 0, 1, {1, 1, 0}, 1.35e-6);
+        oe::Solver solver;
+        const auto &res = solver.solve(prob);
+        check(res.ok(), "mixed-radix/R2C FFT solve failed: " + res.message);
+        compare_fft_with_direct(prob,
+                                res,
+                                "mixed-radix/R2C case " + std::to_string(idx));
+    }
+}
+
+void separable_envelope_scaling_and_solver_survival_contract() {
+    // 6x6x6 closed smooth loop so interior differential diagnostics are active.
+    oe::Problem base = smooth_closed_current_problem(6);
+    oe::Solver persistent_solver;
+    const auto &first = persistent_solver.solve(base);
+    check(first.ok(), first.message);
+    check(first.solution.diagnostics.available,
+          "6x6x6 smooth fixture must have active diagnostics");
+    check(persistent_solver.cache_diagnostics().plan_build_count == 1U &&
+              persistent_solver.cache_diagnostics().kernel_build_count == 1U &&
+              persistent_solver.cache_diagnostics().numerical_buffer_allocation_count == 1U,
+          "initial solve must build exactly one FFT plan and kernel set");
+
+    const std::array<double, 5> scales{0.5, -1.75, 0.25, 3.0, 1.0};
+    std::uint64_t expected_scale_hits =
+        persistent_solver.cache_diagnostics().envelope_scale_hit_count;
+    for (std::size_t step = 0; step < scales.size(); ++step) {
+        const double s = scales[step];
+        oe::Problem scaled = base;
+        for (double &v : scaled.face_current_density_a_per_m2.x) v *= s;
+        for (double &v : scaled.face_current_density_a_per_m2.y) v *= s;
+        for (double &v : scaled.face_current_density_a_per_m2.z) v *= s;
+        scaled.face_current_revision = base.face_current_revision + step + 1U;
+        scaled.envelope_revision = base.envelope_revision + step + 1U;
+        scaled.stage_identity = base.stage_identity + step + 1U;
+        scaled.evaluation_time_s = base.evaluation_time_s + 1.0e-12 * static_cast<double>(step + 1U);
+        scaled.evaluated_envelope_multiplier = base.evaluated_envelope_multiplier * s;
+        scaled.face_current_digest =
+            oe::canonical_face_current_digest(scaled.face_current_density_a_per_m2);
+        scaled.closure_certificate.revision = scaled.face_current_revision;
+        scaled.closure_certificate.face_current_revision = scaled.face_current_revision;
+        scaled.closure_certificate.face_current_digest = scaled.face_current_digest;
+        scaled.closure_certificate.measured_max_abs_divergence_a_per_m3 =
+            max_abs_face_divergence(scaled);
+        for (auto &cut : scaled.closure_certificate.source_cuts) {
+            cut.revision = scaled.face_current_revision;
+            cut.drive_value *= s;
+            cut.digest = oe::canonical_source_cut_digest(cut);
+        }
+        refresh_certificate_and_snapshot(scaled);
+
+        const auto &fast = persistent_solver.solve(scaled);
+        check(fast.ok(), "scaled solve failed: " + fast.message);
+        const auto &cd = persistent_solver.cache_diagnostics();
+        ++expected_scale_hits;
+        check(cd.plan_build_count == 1U && cd.kernel_build_count == 1U &&
+                  cd.numerical_buffer_allocation_count == 1U,
+              "stage/time/envelope scaling must preserve FFT plans and kernel spectra");
+        check(cd.envelope_scale_hit_count == expected_scale_hits,
+              "scalar envelope scaling must hit separable I(t)*H_0 fast path");
+
+        // Compare against an independent cold full-FFT solver to < 1e-12.
+        oe::Solver cold_solver;
+        const auto &cold = cold_solver.solve(scaled);
+        check(cold.ok(), "cold reference solve failed: " + cold.message);
+        check(fast.solution.field_a_per_m.size() == cold.solution.field_a_per_m.size(),
+              "scaled field size mismatch");
+        for (std::size_t i = 0; i < fast.solution.field_a_per_m.size(); ++i) {
+            for (std::size_t c = 0; c < 3; ++c) {
+                check_close(fast.solution.field_a_per_m[i][c],
+                            cold.solution.field_a_per_m[i][c],
+                            1.0e-12,
+                            1.0e-12,
+                            "separable scalar scaling vs cold full FFT");
+            }
+        }
+        check(fast.solution.diagnostics.available == cold.solution.diagnostics.available,
+              "scaled diagnostics availability mismatch");
+        check_close(fast.solution.diagnostics.divergence_field_rms_a_per_m2,
+                    cold.solution.diagnostics.divergence_field_rms_a_per_m2,
+                    1.0e-12,
+                    1.0e-12,
+                    "scaled div(H) RMS vs cold full FFT");
+        check_close(fast.solution.diagnostics.curl_h_minus_j_rms_a_per_m2,
+                    cold.solution.diagnostics.curl_h_minus_j_rms_a_per_m2,
+                    1.0e-12,
+                    1.0e-12,
+                    "scaled curl(H)-J RMS vs cold full FFT");
+        check_close(fast.solution.diagnostics.rho_ampere,
+                    cold.solution.diagnostics.rho_ampere,
+                    1.0e-12,
+                    1.0e-12,
+                    "scaled rho_ampere vs cold full FFT");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1576,6 +1735,8 @@ int main() {
     cache_and_provenance_contract();
     diagnostics_and_refinement_contract();
     negative_comparator_rejects_nonfinite_and_over_bound();
+    octant_symmetry_and_smooth_r2c_fft_contract();
+    separable_envelope_scaling_and_solver_survival_contract();
     std::puts("PASS: native FDM CPU Oersted open-boundary FFT contract");
     return 0;
 }

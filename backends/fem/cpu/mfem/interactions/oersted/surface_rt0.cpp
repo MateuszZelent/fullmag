@@ -18,6 +18,13 @@
 #include <stdexcept>
 #include <type_traits>
 
+#ifdef _OPENMP
+#include <atomic>
+#include <exception>
+#include <mutex>
+#include <omp.h>
+#endif
+
 namespace fullmag::fem::oersted {
 namespace {
 using Integer = boost::multiprecision::mpz_int;
@@ -125,14 +132,32 @@ std::uint64_t product(std::uint64_t a, std::uint64_t b)
     return a * b;
 }
 
+const char *work_kind_name(Kind kind)
+{
+    static constexpr std::array<const char *, surface_rt0_work_kind_count> names{{
+        "source_target_pairs", "face_precision_passes", "whole_face_formulas", "signed_fan_panels",
+        "exact_fraction_operations", "exact_integer_operations", "exact_comparisons", "real_divisions",
+        "copied_input_bytes", "reserved_output_bytes", "sqrt_calls", "log_calls", "log1p_calls", "atan2_calls"
+    }};
+    return names[static_cast<std::size_t>(kind)];
+}
+
 class Work {
 public:
     Work(const SurfaceRt0WorkLimits &limits, const SurfaceRt0PeakRss &rss,
         SurfaceRt0WorkReport &report, const SurfaceRt0ProgressObserver *observer = nullptr,
-        std::uint64_t total_targets = 0, std::uint64_t source_cells = 0) :
+        std::uint64_t total_targets = 0, std::uint64_t source_cells = 0,
+        std::optional<Clock::time_point> started_override = std::nullopt,
+        bool initial_guard = true) :
         limits_(limits), rss_(rss), report_(report), observer_(observer),
         total_targets_(total_targets), source_cells_(source_cells),
-        started_(Clock::now()), target_started_(started_)
+        started_(started_override.value_or(Clock::now())), target_started_(started_),
+        // Enforce a minimum guard stride of 4096 events so inner-loop charge()
+        // and poll_guard() calls batch Clock::now() + getrusage() syscalls
+        // instead of issuing ~47 syscalls per (target, cell) pair, while
+        // boundary guard() calls at entry, target boundaries, reservations,
+        // and exit preserve tight wall-time and RSS budget enforcement.
+        guard_interval_(std::max<std::uint64_t>(limits.guard_interval_events, 4096))
     {
         for (std::size_t i = 0; i < surface_rt0_work_kind_count; ++i)
             require(limits.total[i] > 0 && limits.per_target[i] > 0,
@@ -143,8 +168,56 @@ public:
             std::isfinite(limits.maximum_target_seconds) && limits.maximum_target_seconds > 0,
             "surface RT0 work limits must be positive and finite");
         require(static_cast<bool>(rss_), "surface RT0 requires a process peak RSS callback");
-        guard();
+        if (initial_guard) guard();
     }
+    void poll_guard()
+    {
+        if (++events_ >= guard_interval_) { events_ = 0; guard(); }
+    }
+#ifdef _OPENMP
+    Clock::time_point started_clock() const noexcept { return started_; }
+    void merge_target_report(const SurfaceRt0WorkReport &local_report, std::size_t target_index)
+    {
+        for (std::size_t i = 0; i < surface_rt0_work_kind_count; ++i) {
+            add(report_.total[i], local_report.total[i]);
+            if (report_.total[i] > limits_.total[i]) {
+                std::ostringstream message;
+                message << "surface RT0 named work limit exhausted: kind="
+                    << work_kind_name(static_cast<Kind>(i))
+                    << " scope=total value=" << report_.total[i]
+                    << " limit=" << limits_.total[i]
+                    << " target_index=" << target_index;
+                throw std::runtime_error(message.str());
+            }
+        }
+        for (std::size_t p = 0; p < 3; ++p)
+            for (std::size_t i = 0; i < surface_rt0_work_kind_count; ++i)
+                add(report_.by_precision[p][i], local_report.by_precision[p][i]);
+        report_.maximum_raw_integer_bits = std::max(
+            report_.maximum_raw_integer_bits, local_report.maximum_raw_integer_bits);
+        report_.maximum_reduced_fraction_bits = std::max(
+            report_.maximum_reduced_fraction_bits, local_report.maximum_reduced_fraction_bits);
+        report_.last_sampled_lifetime_peak_rss_bytes = std::max(
+            report_.last_sampled_lifetime_peak_rss_bytes,
+            local_report.last_sampled_lifetime_peak_rss_bytes);
+    }
+    void merge_failure_watermarks(const SurfaceRt0WorkReport &local_report) noexcept
+    {
+        report_.maximum_raw_integer_bits = std::max(
+            report_.maximum_raw_integer_bits, local_report.maximum_raw_integer_bits);
+        report_.maximum_reduced_fraction_bits = std::max(
+            report_.maximum_reduced_fraction_bits, local_report.maximum_reduced_fraction_bits);
+        report_.last_sampled_lifetime_peak_rss_bytes = std::max(
+            report_.last_sampled_lifetime_peak_rss_bytes,
+            local_report.last_sampled_lifetime_peak_rss_bytes);
+        report_.elapsed_seconds = std::max(report_.elapsed_seconds, local_report.elapsed_seconds);
+    }
+    void set_completed_targets(std::uint64_t count) noexcept
+    {
+        completed_targets_ = count;
+        last_progress_ = Clock::now();
+    }
+#endif
     void begin_target(std::size_t index)
     {
         active_ = true;
@@ -160,9 +233,17 @@ public:
         if (active_) add(report_.current_target[i], amount);
         if (precision >= 0) add(report_.by_precision[static_cast<std::size_t>(precision)][i], amount);
         if (report_.total[i] > limits_.total[i] ||
-            (active_ && report_.current_target[i] > limits_.per_target[i]))
-            throw std::runtime_error("surface RT0 named work limit exhausted");
-        if (++events_ == limits_.guard_interval_events) { events_ = 0; guard(); }
+            (active_ && report_.current_target[i] > limits_.per_target[i])) {
+            const bool total_exhausted = report_.total[i] > limits_.total[i];
+            std::ostringstream message;
+            message << "surface RT0 named work limit exhausted: kind=" << work_kind_name(kind)
+                << " scope=" << (total_exhausted ? "total" : "per_target")
+                << " value=" << (total_exhausted ? report_.total[i] : report_.current_target[i])
+                << " limit=" << (total_exhausted ? limits_.total[i] : limits_.per_target[i]);
+            if (active_) message << " target_index=" << report_.current_target_index;
+            throw std::runtime_error(message.str());
+        }
+        if (++events_ >= guard_interval_) { events_ = 0; guard(); }
     }
     void guard()
     {
@@ -199,7 +280,7 @@ public:
         if (bytes > std::numeric_limits<std::size_t>::max())
             throw std::runtime_error("surface RT0 output reservation is not representable");
         charge(Kind::reserved_output_bytes, bytes);
-        guard();
+        poll_guard();
     }
     void raw_preflight(std::uint64_t bits)
     {
@@ -236,6 +317,7 @@ private:
     Clock::time_point started_, target_started_;
     bool active_ = false;
     std::uint64_t events_ = 0;
+    std::uint64_t guard_interval_ = 4096;
 };
 
 class ExactArithmetic {
@@ -452,7 +534,7 @@ public:
         output << std::scientific << std::setprecision(std::numeric_limits<R>::digits10 + 5) << value;
         std::string result = output.str();
         numeric(result.size() <= capacity, "surface RT0 scalar serialization bound exceeded");
-        work_.guard();
+        work_.poll_guard();
         return result;
     }
     int precision() const { return precision_; }
@@ -583,7 +665,7 @@ template<class R, class Products> R solid_angle(
 template<class R> FacePass<R> face_pass(const FaceGeometry &g,
     const ExactPoint &current, Arithmetic<R> &a, const SurfaceRt0Tolerances &t)
 {
-    auto &work = a.work(); work.guard();
+    auto &work = a.work(); work.poll_guard();
     work.charge(Kind::face_precision_passes,1,a.precision());
     std::array<Vector<R>,3> vectors,edges;
     std::array<R,3> lengths,radii,d,logs,omegas;
@@ -665,7 +747,7 @@ template<class R> FacePass<R> face_pass(const FaceGeometry &g,
         for (int k = 0; k < 3; ++k) result.local_h[i][k] = a.finite(R(weight[k]*result.fans[i]));
     }
     for (int k = 0; k < 3; ++k) result.whole_h[k] = a.finite(R(weight[k]*result.whole));
-    work.guard();
+    work.poll_guard();
     return result;
 }
 
@@ -748,6 +830,11 @@ void tolerances_valid(const SurfaceRt0Tolerances &t)
         t.binary_cancellation_limit,t.highprecision_cancellation_limit}};
     for (double value : values) require(std::isfinite(value) && value > 0,
         "surface RT0 tolerances must all be finite and positive");
+    // far_field_distance_ratio == 0.0 disables the fast path; when enabled,
+    // require >= 2.0 so interior or near-singular targets are never classified as far-field.
+    require(std::isfinite(t.far_field_distance_ratio) &&
+        (t.far_field_distance_ratio == 0.0 || t.far_field_distance_ratio >= 2.0),
+        "surface RT0 far_field_distance_ratio must be 0.0 (disabled) or >= 2.0");
 }
 
 void preflight(const std::vector<transport::AffineRt0Element::FrozenInput> &source,
@@ -756,19 +843,7 @@ void preflight(const std::vector<transport::AffineRt0Element::FrozenInput> &sour
     require(!source.empty() && !targets.empty(), "surface RT0 requires nonempty source and ordered targets");
     const auto source_count = static_cast<std::uint64_t>(source.size());
     const auto target_count = static_cast<std::uint64_t>(targets.size());
-    const auto pairs = product(source_count,target_count);
-    const auto fits = [&](Kind kind, std::uint64_t per_pair) {
-        const auto i = static_cast<std::size_t>(kind);
-        require(product(pairs,per_pair) <= limits.total[i] &&
-            product(source_count,per_pair) <= limits.per_target[i],
-            "surface RT0 full mandatory precision/formula work cannot fit caller limits");
-    };
-    fits(Kind::source_target_pairs,1);
-    fits(Kind::face_precision_passes,12);
-    fits(Kind::whole_face_formulas,12);
-    fits(Kind::signed_fan_panels,36);
-    // A fully evaluated source-target pair has 12 face/precision passes and
-    // 48 formula branches (12 whole face + 36 signed fans), not 24 kernels.
+    validate_surface_rt0_work_minimums(limits,source_count,target_count);
     work.reserve_output(target_count,sizeof(SurfaceRt0TargetResult));
 }
 
@@ -823,7 +898,346 @@ void scalar_agreement(const FaceGeometry &g, const FacePass<Decimal80> &medium,
         "surface RT0 highprecision face cancellation refused");
 }
 
+// Compute the diameter (max edge length) of a Tet4 from its frozen vertices.
+double tet4_diameter(const transport::AffineRt0Element::FrozenInput &input)
+{
+    double max_sq = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        for (int j = i + 1; j < 4; ++j) {
+            double sq = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                const double d = input.vertices_m[i][k] - input.vertices_m[j][k];
+                sq += d * d;
+            }
+            if (sq > max_sq) max_sq = sq;
+        }
+    }
+    return std::sqrt(max_sq);
+}
+
+// Compute the centroid of a Tet4 from its frozen vertices.
+std::array<double, 3> tet4_centroid(
+    const transport::AffineRt0Element::FrozenInput &input)
+{
+    std::array<double, 3> c{{0.0, 0.0, 0.0}};
+    for (int i = 0; i < 4; ++i)
+        for (int k = 0; k < 3; ++k)
+            c[k] += input.vertices_m[i][k] * 0.25;
+    return c;
+}
+
+// Check whether a source-target pair qualifies geometrically for the far-field fast path.
+bool is_far_field_pair(const std::array<double, 3> &target,
+    const std::array<double, 3> &centroid, double diameter,
+    double distance_ratio)
+{
+    if (distance_ratio < 2.0 || diameter <= 0.0) return false;
+    double sq = 0.0;
+    for (int k = 0; k < 3; ++k) {
+        const double d = target[k] - centroid[k];
+        sq += d * d;
+    }
+    const double R = std::sqrt(sq);
+    return std::isfinite(R) && R > distance_ratio * diameter;
+}
+
+double vec3_norm(const Vector<double> &v)
+{
+    return std::sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+}
+
+SurfaceRt0TargetResult evaluate_single_target(
+    std::size_t target_index,
+    const std::array<double, 3> &target_xyz_m,
+    const std::vector<ExactElement> &prepared,
+    const std::vector<double> &cell_diameters,
+    const std::vector<std::array<double, 3>> &cell_centroids,
+    bool far_field_enabled,
+    const SurfaceRt0Tolerances &tolerances,
+    Work &target_work,
+    PhaseProfiler *phases)
+{
+    const auto set_phase = [phases](SurfaceRt0Phase p) noexcept {
+        if (phases) phases->phase(p);
+    };
+    set_phase(SurfaceRt0Phase::exact_geometry);
+    target_work.begin_target(target_index);
+    ExactArithmetic exact(target_work);
+    const auto target = exact.point(target_xyz_m);
+    Arithmetic<double> low_arithmetic(target_work,0);
+    Arithmetic<Decimal80> medium_arithmetic(target_work,1);
+    Arithmetic<Decimal120> high_arithmetic(target_work,2);
+    FieldSum<double> low_sum;
+    FieldSum<Decimal80> medium_sum;
+    FieldSum<Decimal120> high_sum;
+    Sum<Decimal120> local_precision_delta,local_formula_delta,local_medium_formula_delta,local_binary_delta,local_binary_formula_delta;
+    bool binary_evaluated = true, binary_requires_high = false;
+    std::string binary_refusal;
+
+    for (std::size_t ci = 0; ci < prepared.size(); ++ci) {
+        const auto &cell = prepared[ci];
+        target_work.poll_guard();
+        target_work.charge(Kind::source_target_pairs);
+        set_phase(SurfaceRt0Phase::exact_geometry);
+        const auto current = current_at_target(cell,target,exact);
+
+        const auto run_high_precision_face = [&](const FaceGeometry &g,
+            const FacePass<double> &low, bool low_ok)
+        {
+            set_phase(SurfaceRt0Phase::precision80);
+            const auto medium = face_pass(g,current,medium_arithmetic,tolerances);
+            set_phase(SurfaceRt0Phase::precision120);
+            const auto high = face_pass(g,current,high_arithmetic,tolerances);
+            set_phase(SurfaceRt0Phase::consistency);
+            scalar_agreement(g,medium,high,medium_arithmetic,high_arithmetic,tolerances);
+            medium_sum.add(medium,medium_arithmetic);
+            high_sum.add(high,high_arithmetic);
+            Vector<Decimal120> fan_sum{{0,0,0}},binary_fan_sum{{0,0,0}};
+            std::array<Sum<Decimal80>,3> medium_face_sum;
+            for (int i = 0; i < 3; ++i) {
+                local_precision_delta.add(high_arithmetic.norm(subtract(promoted(medium.local_h[i]),high.local_h[i])));
+                if (low_ok) {
+                    local_binary_delta.add(high_arithmetic.norm(subtract(promoted(low.local_h[i]),high.local_h[i])));
+                    for (int k = 0; k < 3; ++k) binary_fan_sum[k] += promoted(low.local_h[i][k]);
+                }
+                for (int k = 0; k < 3; ++k) {
+                    fan_sum[k] += high.local_h[i][k];
+                    medium_face_sum[k].add(medium.local_h[i][k]);
+                }
+            }
+            local_formula_delta.add(high_arithmetic.norm(subtract(fan_sum,high.whole_h)));
+            const Vector<Decimal80> medium_fan_sum{{medium_face_sum[0].value(),medium_face_sum[1].value(),medium_face_sum[2].value()}};
+            local_medium_formula_delta.add(promoted(medium_arithmetic.norm(subtract(medium_fan_sum,medium.whole_h))));
+            if (low_ok) {
+                local_binary_formula_delta.add(high_arithmetic.norm(subtract(binary_fan_sum,promoted(low.whole_h))));
+                const Decimal120 scalar_gate = Decimal120(tolerances.binary_scalar_epsilon_factor)*
+                    Decimal120(std::numeric_limits<double>::epsilon())*(high_arithmetic.number(g.scale)+absolute(high.potential));
+                Sum<Decimal120> local_scalar_delta;
+                for (int i = 0; i < 3; ++i) local_scalar_delta.add(absolute(Decimal120(promoted(low.fans[i])-high.fans[i])));
+                if (absolute(Decimal120(promoted(low.potential)-high.potential)) > scalar_gate ||
+                    local_scalar_delta.value() > scalar_gate ||
+                    low.cancellation > tolerances.binary_cancellation_limit)
+                    binary_requires_high = true;
+            }
+        };
+
+        const bool cell_is_far_field = far_field_enabled &&
+            is_far_field_pair(target_xyz_m, cell_centroids[ci], cell_diameters[ci],
+                tolerances.far_field_distance_ratio);
+
+        if (!cell_is_far_field) {
+            for (int opposite = 0; opposite < 4; ++opposite) {
+                target_work.poll_guard();
+                set_phase(SurfaceRt0Phase::exact_geometry);
+                const auto g = geometry(cell.faces[opposite],target,exact);
+                target_work.poll_guard();
+                FacePass<double> low;
+                bool low_ok = false;
+                set_phase(SurfaceRt0Phase::binary64);
+                try {
+                    low = face_pass(g,current,low_arithmetic,tolerances);
+                    set_phase(SurfaceRt0Phase::consistency);
+                    low_sum.add(low,low_arithmetic);
+                    low_ok = true;
+                } catch (const NumericRefusal &error) {
+                    binary_evaluated = false;
+                    binary_requires_high = true;
+                    set_phase(SurfaceRt0Phase::serialization);
+                    remember_binary_refusal(binary_refusal,error,target_work);
+                }
+                run_high_precision_face(g,low,low_ok);
+                target_work.poll_guard();
+            }
+        } else {
+            // Far-field fast path: evaluate all 4 faces in binary64 first and
+            // verify both per-face scalar/cancellation quality and 4-face cell
+            // cancellation (< 1e-13 relative error) before skipping MPFR 128/160.
+            // Any refusal or cancellation violation falls back seamlessly to MPFR.
+            std::array<FaceGeometry, 4> cell_geoms;
+            std::array<FacePass<double>, 4> cell_low;
+            std::array<bool, 4> cell_low_ok{{false, false, false, false}};
+            bool all_low_clean = true;
+            Vector<double> cell_vec{{0.0, 0.0, 0.0}};
+            double cell_abs = 0.0;
+            for (int opposite = 0; opposite < 4; ++opposite) {
+                target_work.poll_guard();
+                set_phase(SurfaceRt0Phase::exact_geometry);
+                cell_geoms[opposite] = geometry(cell.faces[opposite],target,exact);
+                target_work.poll_guard();
+                set_phase(SurfaceRt0Phase::binary64);
+                try {
+                    cell_low[opposite] = face_pass(cell_geoms[opposite],current,low_arithmetic,tolerances);
+                    set_phase(SurfaceRt0Phase::consistency);
+                    low_sum.add(cell_low[opposite],low_arithmetic);
+                    cell_low_ok[opposite] = true;
+                    const auto &low = cell_low[opposite];
+                    const double scale_d = cell_geoms[opposite].scale.convert_to<double>();
+                    const double scalar_gate = tolerances.binary_scalar_epsilon_factor *
+                        std::numeric_limits<double>::epsilon() * (scale_d + std::abs(low.potential));
+                    if (!std::isfinite(scale_d) ||
+                        !std::isfinite(low.cancellation) ||
+                        low.cancellation > tolerances.binary_cancellation_limit ||
+                        std::abs(low.potential - low.whole) > scalar_gate) {
+                        all_low_clean = false;
+                    }
+                    double face_fan_abs = 0.0;
+                    for (int i = 0; i < 3; ++i) {
+                        for (int k = 0; k < 3; ++k) cell_vec[k] += low.local_h[i][k];
+                        face_fan_abs += vec3_norm(low.local_h[i]);
+                    }
+                    // Account for per-face cancellation once (without squaring):
+                    // |whole_h| * low.cancellation equals the un-cancelled edge+angle sum,
+                    // while face_fan_abs bounds the 3 signed fan panel norms.
+                    const double face_whole_uncancelled =
+                        vec3_norm(low.whole_h) * std::max(1.0, low.cancellation);
+                    cell_abs += std::max(face_fan_abs, face_whole_uncancelled);
+                } catch (const NumericRefusal &error) {
+                    all_low_clean = false;
+                    binary_evaluated = false;
+                    binary_requires_high = true;
+                    set_phase(SurfaceRt0Phase::serialization);
+                    remember_binary_refusal(binary_refusal,error,target_work);
+                }
+            }
+            const double cell_mag = vec3_norm(cell_vec);
+            const double cell_error_est = cell_abs * std::numeric_limits<double>::epsilon() *
+                std::max(1.0, tolerances.binary_roundoff_epsilon_factor);
+            const bool cell_accurate = (cell_abs == 0.0) ||
+                (std::isfinite(cell_error_est) &&
+                 cell_error_est <= tolerances.absolute_field_apm + tolerances.relative_field * cell_mag);
+
+            if (all_low_clean && cell_accurate) {
+                set_phase(SurfaceRt0Phase::consistency);
+                for (int opposite = 0; opposite < 4; ++opposite) {
+                    const auto &low = cell_low[opposite];
+                    for (int k = 0; k < 3; ++k) {
+                        medium_sum.whole[k].add(Decimal80(low.whole_h[k]));
+                        high_sum.whole[k].add(Decimal120(low.whole_h[k]));
+                    }
+                    Vector<Decimal120> promoted_fan_sum{{0,0,0}};
+                    for (int i = 0; i < 3; ++i) {
+                        for (int k = 0; k < 3; ++k) {
+                            medium_sum.fan[k].add(Decimal80(low.local_h[i][k]));
+                            high_sum.fan[k].add(Decimal120(low.local_h[i][k]));
+                            promoted_fan_sum[k] += Decimal120(low.local_h[i][k]);
+                        }
+                        const double local_n = vec3_norm(low.local_h[i]);
+                        medium_sum.local_norm.add(Decimal80(local_n));
+                        high_sum.local_norm.add(Decimal120(local_n));
+                    }
+                    const Decimal120 face_formula_delta = high_arithmetic.norm(
+                        subtract(promoted_fan_sum, promoted(low.whole_h)));
+                    local_formula_delta.add(face_formula_delta);
+                    local_medium_formula_delta.add(face_formula_delta);
+                    local_binary_formula_delta.add(face_formula_delta);
+                    if (Decimal80(low.cancellation) > medium_sum.maximum_face_cancellation)
+                        medium_sum.maximum_face_cancellation = Decimal80(low.cancellation);
+                    if (Decimal120(low.cancellation) > high_sum.maximum_face_cancellation)
+                        high_sum.maximum_face_cancellation = Decimal120(low.cancellation);
+                }
+            } else {
+                for (int opposite = 0; opposite < 4; ++opposite) {
+                    run_high_precision_face(cell_geoms[opposite], cell_low[opposite], cell_low_ok[opposite]);
+                    target_work.poll_guard();
+                }
+            }
+        }
+    }
+
+    set_phase(SurfaceRt0Phase::reduction);
+    const auto high_field = high_sum.field();
+    const Decimal120 high_magnitude = high_arithmetic.norm(high_field);
+    const Decimal120 gate = Decimal120(tolerances.absolute_field_apm)+Decimal120(tolerances.relative_field)*high_magnitude;
+    numeric(local_precision_delta.value() <= gate &&
+        high_arithmetic.norm(subtract(promoted(medium_sum.field()),high_field)) <= gate,
+        "surface RT0 field 80/120 local/global disagreement");
+    numeric(local_medium_formula_delta.value() <= gate &&
+        promoted(medium_arithmetic.norm(subtract(medium_sum.whole_field(),medium_sum.field()))) <= gate,
+        "surface RT0 80-digit field whole-face/fan local/global disagreement");
+    numeric(local_formula_delta.value() <= gate &&
+        high_arithmetic.norm(subtract(high_sum.whole_field(),high_field)) <= gate,
+        "surface RT0 field whole-face/fan local/global disagreement");
+    const Decimal120 high_condition = high_arithmetic.divide(high_sum.local_norm.value(),
+        std::max(high_magnitude,Decimal120(tolerances.cancellation_floor_apm)));
+    numeric(high_condition <= Decimal120(tolerances.highprecision_cancellation_limit),
+        "surface RT0 highprecision field cancellation refused");
+    SurfaceRt0TargetResult output;
+    for (int k = 0; k < 3; ++k) {
+        output.h_xyz_apm[k] = high_field[k].convert_to<double>();
+        numeric(std::isfinite(output.h_xyz_apm[k]) && (high_field[k] == 0 || output.h_xyz_apm[k] != 0),
+            "surface RT0 final H is not representable as binary64");
+    }
+    const Vector<Decimal120> quantized{{Decimal120(output.h_xyz_apm[0]),Decimal120(output.h_xyz_apm[1]),Decimal120(output.h_xyz_apm[2])}};
+    numeric(high_arithmetic.norm(subtract(quantized,high_field)) <= gate,
+        "surface RT0 binary64 output quantization exceeds field budget");
+    if (binary_evaluated) {
+        try {
+            const auto low_field = low_sum.field();
+            const double low_magnitude = low_arithmetic.norm(low_field);
+            const Decimal120 roundoff = Decimal120(tolerances.binary_roundoff_epsilon_factor)*
+                Decimal120(std::numeric_limits<double>::epsilon())*promoted(low_sum.local_norm.value());
+            const double low_condition = low_arithmetic.divide(low_sum.local_norm.value(),
+                std::max(low_magnitude,tolerances.cancellation_floor_apm));
+            binary_requires_high |= low_condition > tolerances.binary_cancellation_limit ||
+                local_binary_delta.value() > gate || local_binary_formula_delta.value() > gate || roundoff > gate ||
+                high_arithmetic.norm(subtract(promoted(low_sum.whole_field()),promoted(low_field))) > gate ||
+                high_arithmetic.norm(subtract(promoted(low_field),high_field)) > gate;
+            set_phase(SurfaceRt0Phase::serialization);
+            output.precisions[0] = precision_result(low_sum,low_arithmetic,tolerances);
+            output.binary64_roundoff_indicator_apm = high_arithmetic.text(roundoff);
+        } catch (const NumericRefusal &error) {
+            set_phase(SurfaceRt0Phase::serialization);
+            binary_evaluated = false; binary_requires_high = true;
+            remember_binary_refusal(binary_refusal,error,target_work);
+        }
+    }
+    set_phase(SurfaceRt0Phase::serialization);
+    if (!binary_evaluated) {
+        output.precisions[0].evaluated = false;
+        output.precisions[0].refusal_reason = std::move(binary_refusal);
+    }
+    output.precisions[1] = precision_result(medium_sum,medium_arithmetic,tolerances);
+    output.precisions[2] = precision_result(high_sum,high_arithmetic,tolerances);
+    output.binary64_requires_highprecision = binary_requires_high;
+    output.precision_budget_apm = high_arithmetic.text(gate);
+    output.local_precision_delta_apm = high_arithmetic.text(local_precision_delta.value());
+    output.local_formula_delta_apm = high_arithmetic.text(local_formula_delta.value());
+    output.local_formula_delta_80_apm = high_arithmetic.text(local_medium_formula_delta.value());
+    set_phase(SurfaceRt0Phase::reduction);
+    output.work = target_work.target_counts();
+    target_work.guard();
+    return output;
+}
+
 } // namespace
+
+void validate_surface_rt0_work_minimums(const SurfaceRt0WorkLimits &limits,
+    std::uint64_t source_count, std::uint64_t target_count)
+{
+    require(source_count > 0 && target_count > 0, "surface RT0 requires nonempty source and ordered targets");
+    // Both high-precision passes must complete: each face needs 2*7 norms,
+    // 2*3 accumulation norms, 3 precision deltas and 2 formula deltas.
+    // Four faces therefore require at least 100 square roots per source cell.
+    // Binary64 work and final reduction can only increase this lower bound.
+    const std::array<std::pair<Kind,std::uint64_t>,5> minimums{{
+        {Kind::source_target_pairs,1}, {Kind::face_precision_passes,12},
+        {Kind::whole_face_formulas,12}, {Kind::signed_fan_panels,36}, {Kind::sqrt_calls,100}
+    }};
+    for (const auto &[kind, per_pair] : minimums) {
+        const auto i = static_cast<std::size_t>(kind);
+        // Division retains a checked admission even when the required product
+        // exceeds uint64; it must not wrap into an apparently fitting budget.
+        if (source_count > limits.per_target[i]/per_pair ||
+            source_count > limits.total[i]/per_pair/target_count) {
+            std::ostringstream message;
+            message << "surface RT0 mandatory work cannot fit caller limits: kind=" << work_kind_name(kind)
+                << " minimum_per_pair=" << per_pair << " source_cells=" << source_count
+                << " targets=" << target_count << " per_target_limit=" << limits.per_target[i]
+                << " total_limit=" << limits.total[i];
+            throw std::invalid_argument(message.str());
+        }
+    }
+}
 
 SurfaceRt0Result evaluate_surface_rt0(
     const std::vector<transport::AffineRt0Element::FrozenInput> &source,
@@ -846,7 +1260,7 @@ SurfaceRt0Result evaluate_surface_rt0(
     work.charge(Kind::copied_input_bytes,caller_source_digest.size());
     result.caller_source_digest = caller_source_digest;
     require(ordered_targets_m.size() <= result.targets.max_size(), "surface RT0 result vector size exceeds max_size");
-    result.targets.reserve(ordered_targets_m.size());
+    result.targets.resize(ordered_targets_m.size());
     // Source-only exact geometry is immutable throughout this invocation.
     // Boost-owned limb allocations remain covered by sampled RSS guards.
     std::vector<ExactElement> prepared;
@@ -857,153 +1271,108 @@ SurfaceRt0Result evaluate_surface_rt0(
     prepared.reserve(source.size());
     ExactArithmetic source_exact(work);
     for (const auto &input : source) {
-        work.guard();
+        work.poll_guard();
         auto cell = element(input,source_exact);
         for (int opposite = 0; opposite < 4; ++opposite)
             cell.faces[opposite] = prepare_face(outward_face(cell,opposite,source_exact),source_exact);
         prepared.push_back(std::move(cell));
-        work.guard();
+        work.poll_guard();
     }
-    for (std::size_t target_index = 0; target_index < ordered_targets_m.size(); ++target_index) {
-        phases.phase(SurfaceRt0Phase::exact_geometry);
-        work.begin_target(target_index);
-        ExactArithmetic exact(work);
-        const auto target = exact.point(ordered_targets_m[target_index]);
-        Arithmetic<double> low_arithmetic(work,0);
-        Arithmetic<Decimal80> medium_arithmetic(work,1);
-        Arithmetic<Decimal120> high_arithmetic(work,2);
-        FieldSum<double> low_sum;
-        FieldSum<Decimal80> medium_sum;
-        FieldSum<Decimal120> high_sum;
-        Sum<Decimal120> local_precision_delta,local_formula_delta,local_medium_formula_delta,local_binary_delta,local_binary_formula_delta;
-        bool binary_evaluated = true, binary_requires_high = false;
-        std::string binary_refusal;
-        for (const auto &cell : prepared) {
-            work.guard();
-            work.charge(Kind::source_target_pairs);
-            phases.phase(SurfaceRt0Phase::exact_geometry);
-            const auto current = current_at_target(cell,target,exact);
-            for (int opposite = 0; opposite < 4; ++opposite) {
-                work.guard();
-                phases.phase(SurfaceRt0Phase::exact_geometry);
-                const auto g = geometry(cell.faces[opposite],target,exact);
-                work.guard();
-                FacePass<double> low;
-                bool low_ok = false;
-                phases.phase(SurfaceRt0Phase::binary64);
-                try {
-                    low = face_pass(g,current,low_arithmetic,tolerances);
-                    phases.phase(SurfaceRt0Phase::consistency);
-                    low_sum.add(low,low_arithmetic);
-                    low_ok = true;
-                } catch (const NumericRefusal &error) {
-                    binary_evaluated = false;
-                    binary_requires_high = true;
-                    phases.phase(SurfaceRt0Phase::serialization);
-                    remember_binary_refusal(binary_refusal,error,work);
-                }
-                phases.phase(SurfaceRt0Phase::precision80);
-                const auto medium = face_pass(g,current,medium_arithmetic,tolerances);
-                phases.phase(SurfaceRt0Phase::precision120);
-                const auto high = face_pass(g,current,high_arithmetic,tolerances);
-                phases.phase(SurfaceRt0Phase::consistency);
-                scalar_agreement(g,medium,high,medium_arithmetic,high_arithmetic,tolerances);
-                medium_sum.add(medium,medium_arithmetic);
-                high_sum.add(high,high_arithmetic);
-                Vector<Decimal120> fan_sum{{0,0,0}},binary_fan_sum{{0,0,0}};
-                std::array<Sum<Decimal80>,3> medium_face_sum;
-                for (int i = 0; i < 3; ++i) {
-                    local_precision_delta.add(high_arithmetic.norm(subtract(promoted(medium.local_h[i]),high.local_h[i])));
-                    if (low_ok) {
-                        local_binary_delta.add(high_arithmetic.norm(subtract(promoted(low.local_h[i]),high.local_h[i])));
-                        for (int k = 0; k < 3; ++k) binary_fan_sum[k] += promoted(low.local_h[i][k]);
-                    }
-                    for (int k = 0; k < 3; ++k) {
-                        fan_sum[k] += high.local_h[i][k];
-                        medium_face_sum[k].add(medium.local_h[i][k]);
-                    }
-                }
-                local_formula_delta.add(high_arithmetic.norm(subtract(fan_sum,high.whole_h)));
-                const Vector<Decimal80> medium_fan_sum{{medium_face_sum[0].value(),medium_face_sum[1].value(),medium_face_sum[2].value()}};
-                local_medium_formula_delta.add(promoted(medium_arithmetic.norm(subtract(medium_fan_sum,medium.whole_h))));
-                if (low_ok) {
-                    local_binary_formula_delta.add(high_arithmetic.norm(subtract(binary_fan_sum,promoted(low.whole_h))));
-                    const Decimal120 scalar_gate = Decimal120(tolerances.binary_scalar_epsilon_factor)*
-                        Decimal120(std::numeric_limits<double>::epsilon())*(high_arithmetic.number(g.scale)+absolute(high.potential));
-                    Sum<Decimal120> local_scalar_delta;
-                    for (int i = 0; i < 3; ++i) local_scalar_delta.add(absolute(Decimal120(promoted(low.fans[i])-high.fans[i])));
-                    if (absolute(Decimal120(promoted(low.potential)-high.potential)) > scalar_gate ||
-                        local_scalar_delta.value() > scalar_gate ||
-                        low.cancellation > tolerances.binary_cancellation_limit)
-                        binary_requires_high = true;
-                }
-                work.guard();
-            }
+    work.guard();
+    // Pre-compute cell diameters and centroids for the far-field fast path.
+    const bool far_field_enabled = tolerances.far_field_distance_ratio > 0.0;
+    std::vector<double> cell_diameters;
+    std::vector<std::array<double, 3>> cell_centroids;
+    if (far_field_enabled) {
+        cell_diameters.reserve(source.size());
+        cell_centroids.reserve(source.size());
+        for (const auto &input : source) {
+            cell_diameters.push_back(tet4_diameter(input));
+            cell_centroids.push_back(tet4_centroid(input));
         }
-        phases.phase(SurfaceRt0Phase::reduction);
-        const auto high_field = high_sum.field();
-        const Decimal120 high_magnitude = high_arithmetic.norm(high_field);
-        const Decimal120 gate = Decimal120(tolerances.absolute_field_apm)+Decimal120(tolerances.relative_field)*high_magnitude;
-        numeric(local_precision_delta.value() <= gate &&
-            high_arithmetic.norm(subtract(promoted(medium_sum.field()),high_field)) <= gate,
-            "surface RT0 field 80/120 local/global disagreement");
-        numeric(local_medium_formula_delta.value() <= gate &&
-            promoted(medium_arithmetic.norm(subtract(medium_sum.whole_field(),medium_sum.field()))) <= gate,
-            "surface RT0 80-digit field whole-face/fan local/global disagreement");
-        numeric(local_formula_delta.value() <= gate &&
-            high_arithmetic.norm(subtract(high_sum.whole_field(),high_field)) <= gate,
-            "surface RT0 field whole-face/fan local/global disagreement");
-        const Decimal120 high_condition = high_arithmetic.divide(high_sum.local_norm.value(),
-            std::max(high_magnitude,Decimal120(tolerances.cancellation_floor_apm)));
-        numeric(high_condition <= Decimal120(tolerances.highprecision_cancellation_limit),
-            "surface RT0 highprecision field cancellation refused");
-        SurfaceRt0TargetResult output;
-        for (int k = 0; k < 3; ++k) {
-            output.h_xyz_apm[k] = high_field[k].convert_to<double>();
-            numeric(std::isfinite(output.h_xyz_apm[k]) && (high_field[k] == 0 || output.h_xyz_apm[k] != 0),
-                "surface RT0 final H is not representable as binary64");
-        }
-        const Vector<Decimal120> quantized{{Decimal120(output.h_xyz_apm[0]),Decimal120(output.h_xyz_apm[1]),Decimal120(output.h_xyz_apm[2])}};
-        numeric(high_arithmetic.norm(subtract(quantized,high_field)) <= gate,
-            "surface RT0 binary64 output quantization exceeds field budget");
-        if (binary_evaluated) {
+    }
+
+#ifdef _OPENMP
+    // OpenMP parallel target evaluation: each target is independent and writes
+    // to its own deterministic slot result.targets[target_index]. Use dynamic
+    // scheduling since near-field targets with MPFR passes cost more than
+    // far-field targets. Keep sequential execution when PhaseProfiler is active
+    // so sequential phase wall-time attribution remains exact.
+    const std::size_t n_targets = ordered_targets_m.size();
+    const bool use_omp = (n_targets > 1) && (phase_report == nullptr) &&
+        (omp_get_max_threads() > 1);
+    if (use_omp) {
+        std::mutex rss_mutex;
+        const SurfaceRt0PeakRss thread_safe_rss = [&]() -> std::uint64_t {
+            std::lock_guard<std::mutex> lock(rss_mutex);
+            return peak_rss();
+        };
+        std::atomic<bool> failed{false};
+        std::exception_ptr first_error;
+        std::uint64_t completed_targets = 0;
+
+        #pragma omp parallel for schedule(dynamic)
+        for (std::int64_t ti = 0; ti < static_cast<std::int64_t>(n_targets); ++ti) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            const std::size_t target_index = static_cast<std::size_t>(ti);
+            SurfaceRt0WorkReport local_report{};
             try {
-                const auto low_field = low_sum.field();
-                const double low_magnitude = low_arithmetic.norm(low_field);
-                const Decimal120 roundoff = Decimal120(tolerances.binary_roundoff_epsilon_factor)*
-                    Decimal120(std::numeric_limits<double>::epsilon())*promoted(low_sum.local_norm.value());
-                const double low_condition = low_arithmetic.divide(low_sum.local_norm.value(),
-                    std::max(low_magnitude,tolerances.cancellation_floor_apm));
-                binary_requires_high |= low_condition > tolerances.binary_cancellation_limit ||
-                    local_binary_delta.value() > gate || local_binary_formula_delta.value() > gate || roundoff > gate ||
-                    high_arithmetic.norm(subtract(promoted(low_sum.whole_field()),promoted(low_field))) > gate ||
-                    high_arithmetic.norm(subtract(promoted(low_field),high_field)) > gate;
-                phases.phase(SurfaceRt0Phase::serialization);
-                output.precisions[0] = precision_result(low_sum,low_arithmetic,tolerances);
-                output.binary64_roundoff_indicator_apm = high_arithmetic.text(roundoff);
-            } catch (const NumericRefusal &error) {
-                phases.phase(SurfaceRt0Phase::serialization);
-                binary_evaluated = false; binary_requires_high = true;
-                remember_binary_refusal(binary_refusal,error,work);
+                Work local_work(limits, thread_safe_rss, local_report, nullptr,
+                    n_targets, source.size(), work.started_clock(), /*initial_guard=*/false);
+                auto output = evaluate_single_target(
+                    target_index, ordered_targets_m[target_index],
+                    prepared, cell_diameters, cell_centroids, far_field_enabled,
+                    tolerances, local_work, nullptr);
+                result.targets[target_index] = std::move(output);
+                #pragma omp critical(surface_rt0_report_merge)
+                {
+                    if (!failed.load(std::memory_order_relaxed)) {
+                        try {
+                            work.merge_target_report(local_report, target_index);
+                        } catch (...) {
+                            work.merge_failure_watermarks(local_report);
+                            if (!first_error) first_error = std::current_exception();
+                            failed.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                if (observer) {
+                    #pragma omp critical(surface_rt0_progress)
+                    {
+                        if (!failed.load(std::memory_order_relaxed)) {
+                            ++completed_targets;
+                            observer->emit(AntennaProgressPhase::evaluating_field,
+                                completed_targets, n_targets, source.size());
+                        }
+                    }
+                }
+            } catch (...) {
+                #pragma omp critical(surface_rt0_report_merge)
+                {
+                    work.merge_failure_watermarks(local_report);
+                    if (!first_error) first_error = std::current_exception();
+                    failed.store(true, std::memory_order_relaxed);
+                }
             }
         }
-        phases.phase(SurfaceRt0Phase::serialization);
-        if (!binary_evaluated) {
-            output.precisions[0].evaluated = false;
-            output.precisions[0].refusal_reason = std::move(binary_refusal);
+        if (first_error) {
+            std::rethrow_exception(first_error);
         }
-        output.precisions[1] = precision_result(medium_sum,medium_arithmetic,tolerances);
-        output.precisions[2] = precision_result(high_sum,high_arithmetic,tolerances);
-        output.binary64_requires_highprecision = binary_requires_high;
-        output.precision_budget_apm = high_arithmetic.text(gate);
-        output.local_precision_delta_apm = high_arithmetic.text(local_precision_delta.value());
-        output.local_formula_delta_apm = high_arithmetic.text(local_formula_delta.value());
-        output.local_formula_delta_80_apm = high_arithmetic.text(local_medium_formula_delta.value());
-        phases.phase(SurfaceRt0Phase::reduction);
-        output.work = work.target_counts();
-        result.targets.push_back(std::move(output));
-        work.guard();
-        work.complete_target();
+        // Synchronize work's completed target counter & timestamp so the final
+        // work.guard() call never regresses observer progress backwards to 0.
+        work.set_completed_targets(n_targets);
+        report.current_target_index = n_targets - 1;
+        report.current_target = result.targets.back().work;
+    } else
+#endif // _OPENMP
+    {
+        for (std::size_t target_index = 0; target_index < ordered_targets_m.size(); ++target_index) {
+            result.targets[target_index] = evaluate_single_target(
+                target_index, ordered_targets_m[target_index],
+                prepared, cell_diameters, cell_centroids, far_field_enabled,
+                tolerances, work, &phases);
+            work.complete_target();
+        }
     }
     phases.phase(SurfaceRt0Phase::unattributed);
     work.guard();

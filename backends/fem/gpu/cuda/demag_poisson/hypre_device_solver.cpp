@@ -19,7 +19,10 @@
 #include "gpu/cuda/runtime/hypre_device_policy.hpp"
 #include "gpu/cuda/runtime/performance_counters.hpp"
 #include "gpu/cuda/transfer/transfer_audit.hpp"
+#include "gpu/cuda/demag_fem_bem/fem_bem.hpp"
+#include "gpu/cuda/demag_poisson/cudss_direct_solver.hpp"
 #include "gpu/cuda/demag_poisson/demag_kernels.hpp"
+#include "gpu/cuda/demag_poisson/hypre_residual_certification.hpp"
 #include "gpu/cuda/demag_poisson/hypre_validation_policy.hpp"
 
 #if FULLMAG_HAS_MFEM_STACK
@@ -36,6 +39,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <utility>
@@ -151,11 +155,6 @@ bool configure_demag_poisson_hypre_preconditioner(
     }
 }
 
-double certification_solver_tolerance(double requested)
-{
-    return requested > 0.0 ? requested * 0.1 : requested;
-}
-
 bool configure_demag_poisson_hypre_solver(
     const Context &ctx,
     GpuDemagPoissonWorkspace &workspace,
@@ -180,6 +179,13 @@ bool configure_demag_poisson_hypre_solver(
         pcg->SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
         pcg->SetOperator(*workspace.A_par);
         pcg->SetPreconditioner(*workspace.preconditioner);
+        // Set true Euclidean 2-norm residual after operator/preconditioner
+        // binding so HYPRE reports ||b - A x||_2 / ||b||_2 directly and
+        // converged hot stages do not require a redundant post-solve SpMV.
+        if (HYPRE_PCGSetTwoNorm(static_cast<HYPRE_Solver>(*pcg), 1) != 0) {
+            error = "HYPRE_PCGSetTwoNorm failed for GPU Poisson demag PCG solver";
+            return false;
+        }
         workspace.solver = std::move(pcg);
         return true;
     }
@@ -215,13 +221,21 @@ bool read_device_demag_amg_coarse_relax_type(
 {
     relax_type = -1;
 #if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
-    if (!ctx.gpu_state.device.lifecycle.allocated ||
-        ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON ||
+    if (!ctx.gpu_state.device.lifecycle.allocated) {
+        return true;
+    }
+    if (ctx.poisson_demag.gpu_demag_mode == FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM) {
+        return gpu_demag_fem_bem_amg_coarse_relax_type(ctx, relax_type, error);
+    }
+    if (ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_POISSON ||
         ctx.demag.solver.preconditioner != FULLMAG_FEM_PRECONDITIONER_AMG ||
         !ctx.poisson_demag.gpu_workspace_ready) {
         return true;
     }
     const GpuDemagPoissonWorkspace *workspace = workspace_ptr(ctx);
+    if (workspace != nullptr && workspace->direct_solver != nullptr) {
+        return true;  // No AMG under the cuDSS override: report no observation.
+    }
     if (workspace == nullptr || !workspace->ready || workspace->preconditioner == nullptr) {
         error = "GPU Poisson demag AMG context is marked initialized but has no "
             "ready Hypre preconditioner";
@@ -304,6 +318,46 @@ bool initialize_demag_poisson_hypre_device_solver(
         true);
     workspace.residual = std::make_unique<mfem::HypreParVector>(
         fullmag_serial_comm(), glob_size, workspace.row_starts);
+
+    // Three-state GPU demag strategy resolution (auto / cg_amg / cudss),
+    // covering both open and PBC-reduced SPD Poisson operators (docs/physics/0997).
+    const auto cudss_setup_start = FemSteadyClock::now();
+    workspace.direct_solver.reset();
+    workspace.direct_solver_stats = GpuDemagCudssDirectStats{};
+    ctx.poisson_demag.gpu_cudss_resolution = GpuDemagCudssResolution{};
+    if (!try_initialize_demag_cudss_direct(
+            ctx.poisson_demag.gpu_solver_strategy,
+            *A_bc,
+            workspace.direct_solver,
+            workspace.direct_solver_stats,
+            ctx.poisson_demag.gpu_cudss_resolution,
+            error)) {
+        return false;
+    }
+    if (workspace.direct_solver != nullptr) {
+        const auto &stats = workspace.direct_solver_stats;
+        workspace.device_bytes += stats.device_bytes;
+        ctx.poisson_demag.last_setup_wall_time_ns = elapsed_ns(cudss_setup_start);
+        std::fprintf(
+            stderr,
+            "fullmag: FEM GPU Poisson demag uses the cuDSS direct solve "
+            "(strategy=%u, periodic=%d): rows=%lld lower_nnz=%lld "
+            "factor_nnz=%lld estimated_device_peak_bytes=%lld device_budget_bytes=%llu "
+            "device_bytes=%llu analysis_ms=%.1f factorization_ms=%.1f\n",
+            static_cast<unsigned>(ctx.poisson_demag.gpu_cudss_resolution.effective_strategy),
+            demag_periodic_poisson_reduction_requested(ctx) ? 1 : 0,
+            static_cast<long long>(stats.rows), static_cast<long long>(stats.lower_nnz),
+            static_cast<long long>(stats.factor_nnz),
+            static_cast<long long>(stats.estimated_device_peak_bytes),
+            static_cast<unsigned long long>(stats.budget.budget_bytes),
+            static_cast<unsigned long long>(stats.device_bytes), stats.analysis_ms,
+            stats.factorization_ms);
+        workspace.solver_setup_count += 1;
+        ctx.poisson_demag.setup_count = workspace.solver_setup_count;
+        ctx.poisson_demag.setup_count_current_step += 1;
+        workspace.solver_setup_complete = true;
+        return true;
+    }
     if (!configure_demag_poisson_hypre_preconditioner(ctx, workspace, error) ||
         !configure_demag_poisson_hypre_solver(ctx, workspace, error)) {
         return false;
@@ -336,6 +390,19 @@ bool prepare_demag_poisson_hypre_device_solver_apply(
     std::string &error)
 {
 #if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+    if (workspace.direct_solver != nullptr) {
+        // A direct solve has no initial iterate; keep the warm/fresh counters.
+        if (workspace.A_par == nullptr || !workspace.solver_setup_complete) {
+            error = "GPU Poisson demag apply requires a completed cuDSS factorization";
+            return false;
+        }
+        if (fresh_zero) {
+            workspace.fresh_zero_guess_count += 1;
+        } else {
+            workspace.warm_start_count += 1;
+        }
+        return true;
+    }
     if (workspace.A_par == nullptr || workspace.solver == nullptr ||
         workspace.preconditioner == nullptr || !workspace.solver_setup_complete) {
         error = "GPU Poisson demag apply requires a completed persistent Hypre setup";
@@ -364,6 +431,9 @@ bool set_demag_poisson_hypre_solver_iterative_mode(
     std::string &error)
 {
 #if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+    if (workspace.direct_solver != nullptr) {
+        return true;  // No Krylov iterate to configure under the cuDSS override.
+    }
     if (workspace.solver == nullptr) {
         error = "GPU Poisson demag Hypre solver is not initialized";
         return false;
@@ -419,6 +489,12 @@ void read_demag_poisson_hypre_solver_stats(
     residual = 0.0;
     solver_reported_converged = false;
 #if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+    if (workspace.direct_solver != nullptr) {
+        // One factor application; the caller certifies the residual independently.
+        iterations = 1;
+        solver_reported_converged = true;
+        return;
+    }
     mfem::real_t raw_residual = 0.0;
     switch (ctx.demag.solver.solver) {
     case FULLMAG_FEM_LINEAR_SOLVER_CG: {
@@ -454,16 +530,28 @@ bool validate_demag_poisson_hypre_device_solve(
     GpuDemagPoissonWorkspace &workspace,
     int &iterations,
     double &residual,
-    std::string &error)
+    std::string &error,
+    bool force_independent_certification)
 {
 #if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
     bool solver_reported_converged = false;
     read_demag_poisson_hypre_solver_stats(
         ctx, workspace, iterations, residual, solver_reported_converged);
 
-    // HYPRE CG can report a preconditioned residual. Certify the actual
-    // candidate independently, including solver-reported successes.
-    constexpr bool force_independent_validation = true;
+    // Direct cuDSS solves and cleanly converged Euclidean-2-norm Krylov solves
+    // skip the redundant post-solve SpMV + blocking stream sync on hot stages
+    // unless strict audit/oracle certification or an absolute tolerance is
+    // requested. Non-converged or suspicious solver reports always fail closed
+    // into independent certification.
+    const bool direct = workspace.direct_solver != nullptr;
+    const bool strict_audit = demag_gpu_strict_residual_certification_requested();
+    const bool solver_residual_suspicious =
+        !direct &&
+        (!std::isfinite(residual) ||
+         residual < 0.0 ||
+         residual > ctx.demag.solver.relative_tolerance);
+    const bool force_independent_validation =
+        strict_audit || force_independent_certification || solver_residual_suspicious;
     const auto validation_needs = resolve_hypre_residual_validation_needs(
         solver_reported_converged,
         ctx.demag.solver.has_absolute_tolerance != 0,
@@ -483,76 +571,46 @@ bool validate_demag_poisson_hypre_device_solve(
             error = "GPU Poisson demag residual validation requires initialized device vectors and HYPRE stream";
             return false;
         }
-        const cudaStream_t stream = interop.hypre_stream;
-        const auto reject_queued_work = [&](std::string message) {
-            // The stage may clear the candidate on the Fullmag stream after
-            // failure. A rejected matvec can still have queued HYPRE work.
-            const auto status = cudaStreamSynchronize(stream);
-            error = std::move(message);
-            if (status != cudaSuccess) {
-                error += std::string("; synchronize HYPRE validation stream failed: ") +
-                         cudaGetErrorString(status);
-            }
-            return false;
-        };
+        GpuDemagResidualCertInput cert_input{};
+        cert_input.label = "GPU Poisson demag";
+        cert_input.A_par = workspace.A_par.get();
+        cert_input.b_par = workspace.b_par.get();
+        cert_input.x_par = workspace.x_par.get();
+        cert_input.residual = workspace.residual.get();
+        cert_input.scratch = &workspace.validation_scratch;
+        cert_input.compute_independent_residual = validation_needs.independent_residual;
+        cert_input.rows = workspace.b_par->Size();
+        cert_input.stream = interop.hypre_stream;
 
-        const int rows = workspace.b_par->Size();
-        const auto memory_class = mfem::GetHypreMemoryClass();
-        workspace.b_par->HypreRead();
-        const double *rhs_data = workspace.b_par->GetMemory().Read(memory_class, rows);
-        // The owned residual vector is private to validation. Its first
-        // entry can hold the scalar before the matvec overwrites the vector.
-        workspace.residual->HypreWrite();
-        double *scratch = workspace.residual->GetMemory().Write(memory_class, rows);
-        const auto read_validation_norm = [&](const double *values, const char *name,
-                                              double &norm) {
-            const auto status = fullmag_cuda_demag_validation_norm(
-                values, rows, scratch, norm, stream);
-            if (status != cudaSuccess) {
-                return reject_queued_work(std::string("GPU Poisson demag ") + name +
-                                          " norm failed: " + cudaGetErrorString(status));
-            }
-            record_device_control_scalar_to_host(ctx.transfer_audit.audit, sizeof(norm));
+        GpuDemagResidualCertOutput cert_output{};
+        const bool certified =
+            certify_gpu_hypre_demag_residual(cert_input, cert_output, error);
+        if (cert_output.control_fence_count > 0) {
+            record_device_control_scalar_to_host(
+                ctx.transfer_audit.audit, cert_output.control_d2h_bytes);
             GpuPerformanceCounterDelta readback_delta{};
-            readback_delta.control_fences = 1;
-            readback_delta.control_d2h_bytes = sizeof(norm);
+            readback_delta.control_fences = cert_output.control_fence_count;
+            readback_delta.control_d2h_bytes = cert_output.control_d2h_bytes;
             gpu_performance_note(ctx.gpu_state.performance_counters, readback_delta);
-            if (!std::isfinite(norm)) {
-                error = std::string("GPU Poisson demag ") + name + " norm is nonfinite";
-                return false;
+            if (std::isfinite(cert_output.rhs_norm)) {
+                GpuPerformanceCounterDelta performance_delta{};
+                performance_delta.demag_rhs_norm_evaluations = 1;
+                performance_delta.demag_rhs_norm_sum = cert_output.rhs_norm;
+                gpu_performance_note(ctx.gpu_state.performance_counters, performance_delta);
             }
-            return true;
-        };
-        if (!read_validation_norm(rhs_data, "RHS", rhs_norm)) {
+        }
+        if (!certified) {
             return false;
         }
-        GpuPerformanceCounterDelta performance_delta{};
-        performance_delta.demag_rhs_norm_evaluations = 1;
-        performance_delta.demag_rhs_norm_sum = rhs_norm;
-        gpu_performance_note(ctx.gpu_state.performance_counters, performance_delta);
-
-        if (validation_needs.independent_residual) {
-            const HYPRE_Int prior_status = HYPRE_GetError();
-            if ((prior_status & ~HYPRE_ERROR_CONV) != 0) {
-                error = "GPU Poisson demag residual validation found HYPRE status " +
-                        std::to_string(prior_status);
-                return false;
-            }
-            const HYPRE_Int matvec_status =
-                workspace.A_par->Mult(*workspace.x_par, *workspace.residual);
-            if (matvec_status != 0) {
-                return reject_queued_work("GPU Poisson demag residual matvec failed: HYPRE status " +
-                                          std::to_string(matvec_status));
-            }
-            const HYPRE_Int axpy_status = HYPRE_ParVectorAxpy(
-                -1.0, *workspace.b_par, *workspace.residual);
-            // AXPY returns the sticky HYPRE status, including an earlier
-            // nonconvergence bit. Certification must still detect new errors.
-            if ((axpy_status & ~(prior_status & HYPRE_ERROR_CONV)) != 0) {
-                return reject_queued_work("GPU Poisson demag residual AXPY failed: HYPRE status " +
-                                          std::to_string(axpy_status));
-            }
-            if (!read_validation_norm(scratch, "residual", absolute_residual)) {
+        rhs_norm = cert_output.rhs_norm;
+        if (!std::isfinite(rhs_norm)) {
+            error = "GPU Poisson demag RHS norm is nonfinite";
+            return false;
+        }
+        if (cert_output.computed_independent_residual) {
+            absolute_residual = cert_output.absolute_residual;
+            if (!std::isfinite(absolute_residual)) {
+                error = "GPU Poisson demag residual norm is nonfinite";
                 return false;
             }
             residual = rhs_norm > 0.0 ? absolute_residual / rhs_norm : absolute_residual;
@@ -565,7 +623,9 @@ bool validate_demag_poisson_hypre_device_solve(
     }
 
     DemagLinearSolveResult result;
-    result.solver_kind = ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES
+    result.solver_kind = direct
+        ? "gpu_poisson_cudss/direct"
+        : ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES
         ? "gpu_poisson_hypre/gmres"
         : "gpu_poisson_hypre/cg";
     result.solver_reported_converged = solver_reported_converged;
@@ -585,9 +645,12 @@ bool validate_demag_poisson_hypre_device_solve(
         return false;
     }
     if (gpu_execution_receipt_attempt_active(ctx.gpu_state.execution_receipt)) {
+        // Record the realization that ran; the planner requires the same bit
+        // (gpu_rk_required_operator_mask, docs/physics/0997).
         gpu_execution_receipt_note_device(
             ctx.gpu_state.execution_receipt,
-            FEM_GPU_OPERATOR_DEMAG_SOLVE | FEM_GPU_OPERATOR_PRECONDITIONER);
+            FEM_GPU_OPERATOR_DEMAG_SOLVE |
+                (direct ? FEM_GPU_OPERATOR_DIRECT_SOLVE : FEM_GPU_OPERATOR_PRECONDITIONER));
     }
     return true;
 #else

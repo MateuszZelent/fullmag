@@ -24,11 +24,13 @@ static RECENT_FIELD_REQUESTS: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTre
 fn canonical_spatial_quantity(quantity_id: &str) -> Option<String> {
     let quantity = normalize_quantity_id(quantity_id.trim()).ok()?;
     let spec = quantity_spec(quantity.as_str())?;
-    matches!(
+    let supported_shape = matches!(
         spec.shape,
         QuantityKind::VectorField | QuantityKind::SpatialScalar
-    )
-    .then(|| quantity.as_str().to_owned())
+    ) || (quantity.as_str() == "spin_current_tensor"
+        && spec.shape == QuantityKind::TensorField
+        && spec.n_comp == 9);
+    supported_shape.then(|| quantity.as_str().to_owned())
 }
 
 /// Record that a client read a spatial field, so live capture keeps it.
@@ -123,8 +125,14 @@ mod tests {
 
     #[test]
     fn display_demand_is_canonical_and_spatial_only() {
-        let demand = current_live_demand(&["m".to_string(), "E_total".to_string()]).unwrap();
+        let demand = current_live_demand(&[
+            "m".to_string(),
+            "E_total".to_string(),
+            "spin_current_tensor".to_string(),
+        ])
+        .unwrap();
         assert!(demand.contains(&"m".to_string()));
+        assert!(demand.contains(&"spin_current_tensor".to_string()));
         assert!(!demand.contains(&"E_total".to_string()));
     }
 }

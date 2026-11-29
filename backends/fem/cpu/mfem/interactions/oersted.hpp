@@ -35,6 +35,9 @@ struct OerstedRuntimeState {
     double time_dep_t_off = 0.0;
     std::vector<double> h_basis_per_ampere_xyz;
     std::vector<double> h_xyz;
+    bool materialized_valid = false;
+    double materialized_time_s = 0.0;
+    double materialized_scale = 0.0;
 
     /* Optional append-only native CPU RK stage provider.  This is interaction
        state, not a second solver policy: the callback owns transport/cache
@@ -108,6 +111,12 @@ bool configure_oersted_stage_callback(
 void add_oersted_field(
     const Context &ctx,
     double evaluation_time_s,
+    std::vector<double> &h_eff_xyz);
+
+/* Add the already-materialized `ctx.oersted.h_xyz` buffer into `h_eff_xyz`
+ * without re-materializing or re-scaling the cylinder basis. */
+void add_materialized_oersted_field(
+    const Context &ctx,
     std::vector<double> &h_eff_xyz);
 
 } // namespace fullmag::fem

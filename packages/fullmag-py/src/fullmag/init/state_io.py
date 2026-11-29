@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import struct
+import tempfile
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, BinaryIO, Literal, Sequence
 
 from .magnetization import SampledMagnetization
 from .zarr_layouts import (
@@ -158,6 +160,62 @@ def save_magnetization(
         return output_path
 
     raise ValueError(f"unsupported magnetization state format '{normalized_format}'")
+
+
+def save_magnetization_from_f64le_stream(
+    path: str | Path,
+    source: BinaryIO,
+    *,
+    vector_count: int,
+    format: str,
+    dataset: str = "values",
+) -> Path:
+    """Write an internal little-endian FP64 stream using the canonical state writer."""
+    if isinstance(vector_count, bool) or not isinstance(vector_count, int) or vector_count <= 0:
+        raise ValueError("magnetization vector_count must be a positive integer")
+
+    output_path = Path(path)
+    normalized_format = _normalize_state_format(output_path, format)
+    if normalized_format not in {"zarr", "h5"}:
+        raise ValueError("binary magnetization streams support only zarr or h5 output")
+
+    np = _require_numpy()
+    values = np.empty((vector_count, 3), dtype="<f8")
+    byte_view = memoryview(values).cast("B")
+    offset = 0
+    while offset < len(byte_view):
+        count = source.readinto(byte_view[offset:])
+        if count is None:
+            raise ValueError("magnetization binary stream did not provide readable bytes")
+        if count == 0:
+            raise ValueError("magnetization binary stream is truncated")
+        offset += count
+    if source.read(1):
+        raise ValueError("magnetization binary stream has trailing bytes")
+
+    for start in range(0, vector_count, 4096):
+        if not bool(np.isfinite(values[start : start + 4096]).all()):
+            raise ValueError("magnetization binary stream values must be finite")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_suffix = ".zarr.zip" if normalized_format == "zarr" else ".h5"
+    # Create the file with the normal writer's permissions and inherited ACL.
+    # The staging directory keeps it private until the atomic publish.
+    with tempfile.TemporaryDirectory(
+        prefix=f".{output_path.name}.",
+        dir=output_path.parent,
+    ) as staging_dir:
+        temp_path = Path(staging_dir) / f"state{temp_suffix}"
+        save_magnetization(
+            temp_path,
+            values,
+            format=normalized_format,
+            dataset=dataset,
+        )
+        with temp_path.open("r+b") as state_file:
+            os.fsync(state_file.fileno())
+        os.replace(temp_path, output_path)
+    return output_path
 
 
 def load_field_state(

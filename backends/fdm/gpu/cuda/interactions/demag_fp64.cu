@@ -8,6 +8,7 @@
  */
 
 #include "context.hpp"
+#include "../integrators/prescribed_spin_torques_fp64.cuh"
 #include "dmi_boundary.cuh"
 #include "kernels.hpp"
 #include "regional_field_drive.cuh"
@@ -75,24 +76,24 @@ __global__ void pack_magnetization_fft_fp64_kernel(
     const double * __restrict__ mz,
     const uint8_t * __restrict__ active_mask,
     const double * __restrict__ volume_fraction,
-    cufftDoubleComplex * __restrict__ fx,
-    cufftDoubleComplex * __restrict__ fy,
-    cufftDoubleComplex * __restrict__ fz,
+    double * __restrict__ fx,
+    double * __restrict__ fy,
+    double * __restrict__ fz,
     int nx, int ny, int nz,
-    int px, int py, int pz,
+    int real_pitch_x, int py, int pz,
     int has_active_mask,
     int has_volume_fraction,
     double ms_scalar,
     const double * __restrict__ ms_field)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = px * py * pz;
+    int total = real_pitch_x * py * pz;
     if (idx >= total) return;
 
-    int z = idx / (py * px);
-    int rem = idx - z * py * px;
-    int y = rem / px;
-    int x = rem - y * px;
+    int z = (pz == 1) ? 0 : (idx / (py * real_pitch_x));
+    int rem = idx - z * py * real_pitch_x;
+    int y = rem / real_pitch_x;
+    int x = rem - y * real_pitch_x;
 
     if (x < nx && y < ny && z < nz) {
         int src = z * ny * nx + y * nx + x;
@@ -100,22 +101,22 @@ __global__ void pack_magnetization_fft_fp64_kernel(
         if (has_volume_fraction) {
             // T0/T1: φ-weighted packing — M_i = φ_i × Ms × m_i
             double phi = volume_fraction[src];
-            fx[idx] = make_cuDoubleComplex(phi * ms * mx[src], 0.0);
-            fy[idx] = make_cuDoubleComplex(phi * ms * my[src], 0.0);
-            fz[idx] = make_cuDoubleComplex(phi * ms * mz[src], 0.0);
+            fx[idx] = phi * ms * mx[src];
+            fy[idx] = phi * ms * my[src];
+            fz[idx] = phi * ms * mz[src];
         } else if (!has_active_mask || active_mask[src] != 0) {
-            fx[idx] = make_cuDoubleComplex(ms * mx[src], 0.0);
-            fy[idx] = make_cuDoubleComplex(ms * my[src], 0.0);
-            fz[idx] = make_cuDoubleComplex(ms * mz[src], 0.0);
+            fx[idx] = ms * mx[src];
+            fy[idx] = ms * my[src];
+            fz[idx] = ms * mz[src];
         } else {
-            fx[idx] = make_cuDoubleComplex(0.0, 0.0);
-            fy[idx] = make_cuDoubleComplex(0.0, 0.0);
-            fz[idx] = make_cuDoubleComplex(0.0, 0.0);
+            fx[idx] = 0.0;
+            fy[idx] = 0.0;
+            fz[idx] = 0.0;
         }
     } else {
-        fx[idx] = make_cuDoubleComplex(0.0, 0.0);
-        fy[idx] = make_cuDoubleComplex(0.0, 0.0);
-        fz[idx] = make_cuDoubleComplex(0.0, 0.0);
+        fx[idx] = 0.0;
+        fy[idx] = 0.0;
+        fz[idx] = 0.0;
     }
 }
 
@@ -124,16 +125,17 @@ __global__ void spectral_projection_fp64_kernel(
     cufftDoubleComplex * __restrict__ fy,
     cufftDoubleComplex * __restrict__ fz,
     int px, int py, int pz,
+    int sx,
     double dx, double dy, double dz)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = px * py * pz;
+    int total = sx * py * pz;
     if (idx >= total) return;
 
-    int z = idx / (py * px);
-    int rem = idx - z * py * px;
-    int y = rem / px;
-    int x = rem - y * px;
+    int z = (pz == 1) ? 0 : (idx / (py * sx));
+    int rem = idx - z * py * sx;
+    int y = rem / sx;
+    int x = rem - y * sx;
 
     double lx = px * dx;
     double ly = py * dy;
@@ -158,13 +160,13 @@ __global__ void spectral_projection_fp64_kernel(
         kx * mx.x + ky * my.x + kz * mz.x,
         kx * mx.y + ky * my.y + kz * mz.y);
 
-    double sx = -kx / k2;
-    double sy = -ky / k2;
-    double sz = -kz / k2;
+    double sx_f = -kx / k2;
+    double sy_f = -ky / k2;
+    double sz_f = -kz / k2;
 
-    fx[idx] = make_cuDoubleComplex(kdotm.x * sx, kdotm.y * sx);
-    fy[idx] = make_cuDoubleComplex(kdotm.x * sy, kdotm.y * sy);
-    fz[idx] = make_cuDoubleComplex(kdotm.x * sz, kdotm.y * sz);
+    fx[idx] = make_cuDoubleComplex(kdotm.x * sx_f, kdotm.y * sx_f);
+    fy[idx] = make_cuDoubleComplex(kdotm.x * sy_f, kdotm.y * sy_f);
+    fz[idx] = make_cuDoubleComplex(kdotm.x * sz_f, kdotm.y * sz_f);
 }
 
 __global__ void tensor_convolution_fp64_kernel(
@@ -196,9 +198,9 @@ __global__ void tensor_convolution_fp64_kernel(
 }
 
 __global__ void unpack_demag_fft_fp64_kernel(
-    const cufftDoubleComplex * __restrict__ fx,
-    const cufftDoubleComplex * __restrict__ fy,
-    const cufftDoubleComplex * __restrict__ fz,
+    const double * __restrict__ fx,
+    const double * __restrict__ fy,
+    const double * __restrict__ fz,
     const uint8_t * __restrict__ active_mask,
     double * __restrict__ hx,
     double * __restrict__ hy,
@@ -207,7 +209,7 @@ __global__ void unpack_demag_fft_fp64_kernel(
     double * __restrict__ hy_visual,
     double * __restrict__ hz_visual,
     int nx, int ny, int nz,
-    int px, int py,
+    int real_pitch_x, int py,
     int has_active_mask,
     double normalisation)
 {
@@ -215,15 +217,15 @@ __global__ void unpack_demag_fft_fp64_kernel(
     int total = nx * ny * nz;
     if (idx >= total) return;
 
-    int z = idx / (ny * nx);
+    int z = (nz == 1) ? 0 : (idx / (ny * nx));
     int rem = idx - z * ny * nx;
     int y = rem / nx;
     int x = rem - y * nx;
-    int src = z * py * px + y * px + x;
+    int src = z * py * real_pitch_x + y * real_pitch_x + x;
 
-    const double hx_value = fx[src].x * normalisation;
-    const double hy_value = fy[src].x * normalisation;
-    const double hz_value = fz[src].x * normalisation;
+    const double hx_value = fx[src] * normalisation;
+    const double hy_value = fy[src] * normalisation;
+    const double hz_value = fz[src] * normalisation;
     hx_visual[idx] = hx_value;
     hy_visual[idx] = hy_value;
     hz_visual[idx] = hz_value;
@@ -240,6 +242,140 @@ __global__ void unpack_demag_fft_fp64_kernel(
     hz[idx] = hz_value;
 }
 
+__global__ void pack_magnetization_slab_fft_fp64_kernel(
+    const double * __restrict__ mx,
+    const double * __restrict__ my,
+    const double * __restrict__ mz,
+    const uint8_t * __restrict__ active_mask,
+    double * __restrict__ fx,
+    double * __restrict__ fy,
+    double * __restrict__ fz,
+    int nx, int ny, int z_min, int z_span,
+    int real_pitch_x, int py, int pz,
+    int has_active_mask,
+    double ms_scalar,
+    const double * __restrict__ ms_field)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = real_pitch_x * py * pz;
+    if (idx >= total) return;
+
+    int z_local = (pz == 1) ? 0 : (idx / (py * real_pitch_x));
+    int rem = idx - z_local * py * real_pitch_x;
+    int y = rem / real_pitch_x;
+    int x = rem - y * real_pitch_x;
+
+    if (x < nx && y < ny && z_local < z_span) {
+        int src = (z_min + z_local) * ny * nx + y * nx + x;
+        const double ms = ms_field ? ms_field[src] : ms_scalar;
+        if (!has_active_mask || active_mask[src] != 0) {
+            fx[idx] = ms * mx[src];
+            fy[idx] = ms * my[src];
+            fz[idx] = ms * mz[src];
+        } else {
+            fx[idx] = 0.0;
+            fy[idx] = 0.0;
+            fz[idx] = 0.0;
+        }
+    } else {
+        fx[idx] = 0.0;
+        fy[idx] = 0.0;
+        fz[idx] = 0.0;
+    }
+}
+
+__global__ void unpack_demag_slab_fft_fp64_kernel(
+    const double * __restrict__ fx,
+    const double * __restrict__ fy,
+    const double * __restrict__ fz,
+    const uint8_t * __restrict__ active_mask,
+    double * __restrict__ hx,
+    double * __restrict__ hy,
+    double * __restrict__ hz,
+    double * __restrict__ hx_visual,
+    double * __restrict__ hy_visual,
+    double * __restrict__ hz_visual,
+    int nx, int ny, int z_min, int z_span,
+    int real_pitch_x, int py,
+    int has_active_mask,
+    double normalisation)
+{
+    int slab_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = nx * ny * z_span;
+    if (slab_idx >= total) return;
+
+    int z_local = (z_span == 1) ? 0 : (slab_idx / (ny * nx));
+    int rem = slab_idx - z_local * ny * nx;
+    int y = rem / nx;
+    int x = rem - y * nx;
+    int dst = (z_min + z_local) * ny * nx + y * nx + x;
+    int src = z_local * py * real_pitch_x + y * real_pitch_x + x;
+
+    const double hx_value = fx[src] * normalisation;
+    const double hy_value = fy[src] * normalisation;
+    const double hz_value = fz[src] * normalisation;
+    hx_visual[dst] = hx_value;
+    hy_visual[dst] = hy_value;
+    hz_visual[dst] = hz_value;
+
+    if (has_active_mask && active_mask[dst] == 0) {
+        hx[dst] = 0.0;
+        hy[dst] = 0.0;
+        hz[dst] = 0.0;
+        return;
+    }
+
+    hx[dst] = hx_value;
+    hy[dst] = hy_value;
+    hz[dst] = hz_value;
+}
+
+__global__ void generate_thermal_noise_fp64_kernel(
+    double * __restrict__ th_x,
+    double * __restrict__ th_y,
+    double * __restrict__ th_z,
+    const uint8_t * __restrict__ active_mask,
+    int n,
+    int has_active_mask,
+    double thermal_sigma,
+    double thermal_base_prefactor,
+    double alpha_scalar,
+    const double * __restrict__ alpha_field,
+    double ms_scalar,
+    const double * __restrict__ ms_field,
+    uint64_t thermal_seed,
+    uint64_t thermal_step)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    if (has_active_mask && active_mask[idx] == 0) {
+        th_x[idx] = 0.0;
+        th_y[idx] = 0.0;
+        th_z[idx] = 0.0;
+        return;
+    }
+    double sigma = thermal_sigma;
+    if (alpha_field != nullptr || ms_field != nullptr) {
+        const double alpha_i = alpha_field != nullptr ? alpha_field[idx] : alpha_scalar;
+        const double ms_i = ms_field != nullptr ? ms_field[idx] : ms_scalar;
+        sigma = (thermal_base_prefactor > 0.0 && alpha_i > 0.0 && ms_i > 0.0)
+            ? sqrt(thermal_base_prefactor * alpha_i / ms_i)
+            : 0.0;
+    }
+    if (sigma <= 0.0) {
+        th_x[idx] = 0.0;
+        th_y[idx] = 0.0;
+        th_z[idx] = 0.0;
+        return;
+    }
+    curandStatePhilox4_32_10_t state;
+    curand_init(thermal_seed, idx, thermal_step, &state);
+    th_x[idx] = sigma * curand_normal_double(&state);
+    th_y[idx] = sigma * curand_normal_double(&state);
+    th_z[idx] = sigma * curand_normal_double(&state);
+}
+
+template<bool with_local_spin_torques>
 __global__ void combine_effective_field_fp64_kernel(
     const double * __restrict__ m_x,
     const double * __restrict__ m_y,
@@ -290,9 +426,10 @@ __global__ void combine_effective_field_fp64_kernel(
     int nx, int ny, int nz,
     int periodic_x, int periodic_y, int periodic_z,
     double inv_2dx, double inv_2dy, double inv_2dz,
-    double thermal_sigma,
-    uint64_t thermal_seed,
-    uint64_t thermal_step,
+    const double * __restrict__ thermal_noise_x,
+    const double * __restrict__ thermal_noise_y,
+    const double * __restrict__ thermal_noise_z,
+    int has_thermal_noise,
     // Magnetoelastic (prescribed strain B1/B2)
     int has_magnetoelastic,
     double mel_b1,
@@ -323,7 +460,9 @@ __global__ void combine_effective_field_fp64_kernel(
     double gamma,
     const double * __restrict__ alpha_field,
     int disable_precession,
-    int write_rhs)
+    int write_rhs,
+    SttParams stt,
+    SotParams sot)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -511,13 +650,11 @@ __global__ void combine_effective_field_fp64_kernel(
         hz += h_demag_z[idx];
     }
 
-    // --- Thermal noise ---
-    if (thermal_sigma > 0.0) {
-        curandStatePhilox4_32_10_t state;
-        curand_init(thermal_seed, idx, thermal_step, &state);
-        hx += thermal_sigma * curand_normal_double(&state);
-        hy += thermal_sigma * curand_normal_double(&state);
-        hz += thermal_sigma * curand_normal_double(&state);
+    // --- Thermal noise (cached per accepted step interval) ---
+    if (has_thermal_noise) {
+        hx += thermal_noise_x[idx];
+        hy += thermal_noise_y[idx];
+        hz += thermal_noise_z[idx];
     }
 
     if (has_profile) {
@@ -553,9 +690,16 @@ __global__ void combine_effective_field_fp64_kernel(
             rhs_y[idx] = 0.0;
             rhs_z[idx] = 0.0;
         } else {
-            rhs_x[idx] = -gamma_bar * (precession_scale * px + alpha * dx);
-            rhs_y[idx] = -gamma_bar * (precession_scale * py + alpha * dy);
-            rhs_z[idx] = -gamma_bar * (precession_scale * pz + alpha * dz);
+            double local_rhs_x = -gamma_bar * (precession_scale * px + alpha * dx);
+            double local_rhs_y = -gamma_bar * (precession_scale * py + alpha * dy);
+            double local_rhs_z = -gamma_bar * (precession_scale * pz + alpha * dz);
+            if constexpr (with_local_spin_torques) {
+                add_prescribed_spin_torques_fp64(
+                    idx, mx, my, mz, alpha, stt, sot, local_rhs_x, local_rhs_y, local_rhs_z);
+            }
+            rhs_x[idx] = local_rhs_x;
+            rhs_y[idx] = local_rhs_y;
+            rhs_z[idx] = local_rhs_z;
         }
     }
 }
@@ -670,8 +814,16 @@ void launch_demag_field_fp64(Context &ctx) {
         }
     }
 
-    int total_padded = static_cast<int>(ctx.fft_cell_count);
-    int grid_padded = (total_padded + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    if (!ctx.fft_plan_valid || !ctx.fft_plan_inv_valid || !ctx.fft_x || ctx.fft_half_nx == 0) {
+        ctx.last_error = "launch_demag_field_fp64: demag FFT workspace is not initialized";
+        return;
+    }
+
+    int real_pitch_x = static_cast<int>(ctx.fft_half_nx * 2u);
+    int total_real = static_cast<int>(ctx.fft_real_stride);
+    int grid_real = (total_real + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    int total_half = static_cast<int>(ctx.fft_half_cell_count);
+    int grid_half = (total_half + BLOCK_SIZE - 1) / BLOCK_SIZE;
     int total_physical = static_cast<int>(ctx.cell_count);
     int grid_physical = (total_physical + BLOCK_SIZE - 1) / BLOCK_SIZE;
     cudaStream_t stream = context_compute_stream(ctx);
@@ -679,40 +831,60 @@ void launch_demag_field_fp64(Context &ctx) {
         return;
     }
 
-    pack_magnetization_fft_fp64_kernel<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
-        static_cast<const double*>(ctx.m.x),
-        static_cast<const double*>(ctx.m.y),
-        static_cast<const double*>(ctx.m.z),
-        ctx.active_mask,
-        ctx.volume_fraction,
-        static_cast<cufftDoubleComplex*>(ctx.fft_x),
-        static_cast<cufftDoubleComplex*>(ctx.fft_y),
-        static_cast<cufftDoubleComplex*>(ctx.fft_z),
-        static_cast<int>(ctx.nx),
-        static_cast<int>(ctx.ny),
-        static_cast<int>(ctx.nz),
-        static_cast<int>(ctx.fft_nx),
-        static_cast<int>(ctx.fft_ny),
-        static_cast<int>(ctx.fft_nz),
-        ctx.has_active_mask ? 1 : 0,
-        (ctx.boundary_tier > 0 && ctx.volume_fraction != nullptr) ? 1 : 0,
-        ctx.Ms,
-        ctx.ms_field);
+    if (ctx.demag_z_slab_active) {
+        pack_magnetization_slab_fft_fp64_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
+            static_cast<const double*>(ctx.m.x),
+            static_cast<const double*>(ctx.m.y),
+            static_cast<const double*>(ctx.m.z),
+            ctx.active_mask,
+            static_cast<double*>(ctx.fft_x),
+            static_cast<double*>(ctx.fft_y),
+            static_cast<double*>(ctx.fft_z),
+            static_cast<int>(ctx.nx),
+            static_cast<int>(ctx.ny),
+            static_cast<int>(ctx.demag_z_min),
+            static_cast<int>(ctx.demag_z_span),
+            real_pitch_x,
+            static_cast<int>(ctx.fft_ny),
+            static_cast<int>(ctx.fft_nz),
+            ctx.has_active_mask ? 1 : 0,
+            ctx.Ms,
+            ctx.ms_field);
+    } else {
+        pack_magnetization_fft_fp64_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
+            static_cast<const double*>(ctx.m.x),
+            static_cast<const double*>(ctx.m.y),
+            static_cast<const double*>(ctx.m.z),
+            ctx.active_mask,
+            ctx.volume_fraction,
+            static_cast<double*>(ctx.fft_x),
+            static_cast<double*>(ctx.fft_y),
+            static_cast<double*>(ctx.fft_z),
+            static_cast<int>(ctx.nx),
+            static_cast<int>(ctx.ny),
+            static_cast<int>(ctx.nz),
+            real_pitch_x,
+            static_cast<int>(ctx.fft_ny),
+            static_cast<int>(ctx.fft_nz),
+            ctx.has_active_mask ? 1 : 0,
+            (ctx.boundary_tier > 0 && ctx.volume_fraction != nullptr) ? 1 : 0,
+            ctx.Ms,
+            ctx.ms_field);
+    }
 
-    cufftResult err = cufftExecZ2Z(
+    cufftResult err = cufftExecD2Z(
         ctx.fft_plan,
-        static_cast<cufftDoubleComplex*>(ctx.fft_x),
-        static_cast<cufftDoubleComplex*>(ctx.fft_x),
-        CUFFT_FORWARD);
+        static_cast<cufftDoubleReal*>(ctx.fft_x),
+        static_cast<cufftDoubleComplex*>(ctx.fft_x));
     if (err != CUFFT_SUCCESS) {
-        set_cufft_error(ctx, "cufftExecZ2Z(batch, forward)", err);
+        set_cufft_error(ctx, "cufftExecD2Z(batch, forward)", err);
         context_end_compute_stream_work(ctx, "launch_demag_field_fp64");
         return;
     }
     ++ctx.endpoint_field_cache.demag_forward_fft_count;
 
     if (ctx.has_demag_tensor_kernel) {
-        tensor_convolution_fp64_kernel<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
+        tensor_convolution_fp64_kernel<<<grid_half, BLOCK_SIZE, 0, stream>>>(
             static_cast<cufftDoubleComplex*>(ctx.fft_x),
             static_cast<cufftDoubleComplex*>(ctx.fft_y),
             static_cast<cufftDoubleComplex*>(ctx.fft_z),
@@ -722,50 +894,75 @@ void launch_demag_field_fp64(Context &ctx) {
             static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.xy),
             static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.xz),
             static_cast<const cufftDoubleComplex*>(ctx.demag_kernel.yz),
-            total_padded);
+            total_half);
     } else {
-        spectral_projection_fp64_kernel<<<grid_padded, BLOCK_SIZE, 0, stream>>>(
+        spectral_projection_fp64_kernel<<<grid_half, BLOCK_SIZE, 0, stream>>>(
             static_cast<cufftDoubleComplex*>(ctx.fft_x),
             static_cast<cufftDoubleComplex*>(ctx.fft_y),
             static_cast<cufftDoubleComplex*>(ctx.fft_z),
             static_cast<int>(ctx.fft_nx),
             static_cast<int>(ctx.fft_ny),
             static_cast<int>(ctx.fft_nz),
+            static_cast<int>(ctx.fft_half_nx),
             ctx.dx,
             ctx.dy,
             ctx.dz);
     }
 
-    err = cufftExecZ2Z(
-        ctx.fft_plan,
+    err = cufftExecZ2D(
+        ctx.fft_plan_inv,
         static_cast<cufftDoubleComplex*>(ctx.fft_x),
-        static_cast<cufftDoubleComplex*>(ctx.fft_x),
-        CUFFT_INVERSE);
+        static_cast<cufftDoubleReal*>(ctx.fft_x));
     if (err != CUFFT_SUCCESS) {
-        set_cufft_error(ctx, "cufftExecZ2Z(batch, inverse)", err);
+        set_cufft_error(ctx, "cufftExecZ2D(batch, inverse)", err);
         context_end_compute_stream_work(ctx, "launch_demag_field_fp64");
         return;
     }
     ++ctx.endpoint_field_cache.demag_inverse_fft_count;
 
-    unpack_demag_fft_fp64_kernel<<<grid_physical, BLOCK_SIZE, 0, stream>>>(
-        static_cast<const cufftDoubleComplex*>(ctx.fft_x),
-        static_cast<const cufftDoubleComplex*>(ctx.fft_y),
-        static_cast<const cufftDoubleComplex*>(ctx.fft_z),
-        ctx.active_mask,
-        static_cast<double*>(ctx.h_demag.x),
-        static_cast<double*>(ctx.h_demag.y),
-        static_cast<double*>(ctx.h_demag.z),
-        static_cast<double*>(ctx.h_demag_visual.x),
-        static_cast<double*>(ctx.h_demag_visual.y),
-        static_cast<double*>(ctx.h_demag_visual.z),
-        static_cast<int>(ctx.nx),
-        static_cast<int>(ctx.ny),
-        static_cast<int>(ctx.nz),
-        static_cast<int>(ctx.fft_nx),
-        static_cast<int>(ctx.fft_ny),
-        ctx.has_active_mask ? 1 : 0,
-        1.0 / static_cast<double>(ctx.fft_cell_count));
+    if (ctx.demag_z_slab_active) {
+        const int total_slab = static_cast<int>(
+            static_cast<uint64_t>(ctx.nx) * ctx.ny * ctx.demag_z_span);
+        const int grid_slab = (total_slab + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        unpack_demag_slab_fft_fp64_kernel<<<grid_slab, BLOCK_SIZE, 0, stream>>>(
+            static_cast<const double*>(ctx.fft_x),
+            static_cast<const double*>(ctx.fft_y),
+            static_cast<const double*>(ctx.fft_z),
+            ctx.active_mask,
+            static_cast<double*>(ctx.h_demag.x),
+            static_cast<double*>(ctx.h_demag.y),
+            static_cast<double*>(ctx.h_demag.z),
+            static_cast<double*>(ctx.h_demag_visual.x),
+            static_cast<double*>(ctx.h_demag_visual.y),
+            static_cast<double*>(ctx.h_demag_visual.z),
+            static_cast<int>(ctx.nx),
+            static_cast<int>(ctx.ny),
+            static_cast<int>(ctx.demag_z_min),
+            static_cast<int>(ctx.demag_z_span),
+            real_pitch_x,
+            static_cast<int>(ctx.fft_ny),
+            ctx.has_active_mask ? 1 : 0,
+            1.0 / static_cast<double>(ctx.fft_cell_count));
+    } else {
+        unpack_demag_fft_fp64_kernel<<<grid_physical, BLOCK_SIZE, 0, stream>>>(
+            static_cast<const double*>(ctx.fft_x),
+            static_cast<const double*>(ctx.fft_y),
+            static_cast<const double*>(ctx.fft_z),
+            ctx.active_mask,
+            static_cast<double*>(ctx.h_demag.x),
+            static_cast<double*>(ctx.h_demag.y),
+            static_cast<double*>(ctx.h_demag.z),
+            static_cast<double*>(ctx.h_demag_visual.x),
+            static_cast<double*>(ctx.h_demag_visual.y),
+            static_cast<double*>(ctx.h_demag_visual.z),
+            static_cast<int>(ctx.nx),
+            static_cast<int>(ctx.ny),
+            static_cast<int>(ctx.nz),
+            real_pitch_x,
+            static_cast<int>(ctx.fft_ny),
+            ctx.has_active_mask ? 1 : 0,
+            1.0 / static_cast<double>(ctx.fft_cell_count));
+    }
 
     // Sparse boundary correction: H_demag += H_corr
     if (ctx.has_demag_boundary_corr && ctx.demag_corr_target_count > 0) {
@@ -818,25 +1015,76 @@ void launch_demag_field_fp64(Context &ctx) {
 }
 
 /* ── Axpy kernel: dst += scale * src  (for Oersted field addition) ── */
+template<bool with_local_spin_torques = false>
 static void launch_effective_field_fp64_impl(
     Context &ctx,
     double evaluation_time,
     cudaStream_t stream,
-    DeviceVectorField *rhs_out) {
+    DeviceVectorField *rhs_out,
+    const SttParams &stt = {},
+    const SotParams &sot = {}) {
     int n = static_cast<int>(ctx.cell_count);
     int grid = (n + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-    // Compute thermal noise amplitude (FDT)
+    // Compute thermal noise amplitude (FDT) and populate per-step RNG cache once per (step, dt).
     const double thermal_dt = ctx.trial_dt > 0.0 ? ctx.trial_dt : ctx.current_dt;
-    if (ctx.temperature > 0.0 && ctx.Ms > 0.0 && thermal_dt > 0.0) {
+    double thermal_base_prefactor = 0.0;
+    if (ctx.temperature > 0.0 && thermal_dt > 0.0) {
         double MU0 = 4.0 * kFullmagPi * 1e-7;
         double KB = 1.380649e-23;
         double V = ctx.dx * ctx.dy * ctx.dz;
-        ctx.thermal_sigma = sqrt(2.0 * ctx.alpha * KB * ctx.temperature / (ctx.gamma * MU0 * ctx.Ms * V * thermal_dt));
+        thermal_base_prefactor = 2.0 * KB * ctx.temperature / (ctx.gamma * MU0 * V * thermal_dt);
+        if (ctx.Ms > 0.0) {
+            ctx.thermal_sigma = sqrt(2.0 * ctx.alpha * KB * ctx.temperature / (ctx.gamma * MU0 * ctx.Ms * V * thermal_dt));
+        } else {
+            ctx.thermal_sigma = 0.0;
+        }
     } else {
         ctx.thermal_sigma = 0.0;
     }
-    if (ctx.thermal_sigma > 0.0) ctx.thermal_rng_draws += 3 * ctx.cell_count;
+    const bool thermal_active =
+        ctx.temperature > 0.0 && thermal_dt > 0.0 &&
+        (ctx.thermal_sigma > 0.0 ||
+         (thermal_base_prefactor > 0.0 &&
+          (ctx.alpha_field != nullptr || ctx.ms_field != nullptr)));
+    const bool has_thermal_cache =
+        thermal_active &&
+        ctx.thermal_noise.x != nullptr &&
+        ctx.thermal_noise.y != nullptr &&
+        ctx.thermal_noise.z != nullptr;
+    if (has_thermal_cache) {
+        const uint64_t dt_bits = endpoint_cache_double_bits(thermal_dt);
+        const uint64_t temperature_bits = endpoint_cache_double_bits(ctx.temperature);
+        const bool cache_hit =
+            ctx.thermal_noise_cache_valid &&
+            ctx.thermal_noise_cached_step_index == ctx.accepted_step_index &&
+            ctx.thermal_noise_cached_dt_bits == dt_bits &&
+            ctx.thermal_noise_cached_temperature_bits == temperature_bits &&
+            ctx.thermal_noise_cached_seed == ctx.thermal_seed;
+        if (!cache_hit) {
+            generate_thermal_noise_fp64_kernel<<<grid, BLOCK_SIZE, 0, stream>>>(
+                static_cast<double*>(ctx.thermal_noise.x),
+                static_cast<double*>(ctx.thermal_noise.y),
+                static_cast<double*>(ctx.thermal_noise.z),
+                ctx.active_mask,
+                n,
+                ctx.has_active_mask ? 1 : 0,
+                ctx.thermal_sigma,
+                thermal_base_prefactor,
+                ctx.alpha,
+                ctx.alpha_field,
+                ctx.Ms,
+                ctx.ms_field,
+                ctx.thermal_seed,
+                ctx.accepted_step_index);
+            ctx.thermal_noise_cache_valid = true;
+            ctx.thermal_noise_cached_step_index = ctx.accepted_step_index;
+            ctx.thermal_noise_cached_dt_bits = dt_bits;
+            ctx.thermal_noise_cached_temperature_bits = temperature_bits;
+            ctx.thermal_noise_cached_seed = ctx.thermal_seed;
+            ctx.thermal_rng_draws += 3 * ctx.cell_count;
+        }
+    }
 
     const bool has_profile =
         ctx.has_static_external_field_profile || ctx.has_oersted_field;
@@ -846,7 +1094,8 @@ static void launch_effective_field_fp64_impl(
     const bool write_rhs = rhs_out != nullptr;
     const double gamma_bar = ctx.gamma / (1.0 + ctx.alpha * ctx.alpha);
 
-    combine_effective_field_fp64_kernel<<<grid, BLOCK_SIZE, 0, stream>>>(
+    combine_effective_field_fp64_kernel<with_local_spin_torques><<<
+        grid, BLOCK_SIZE, 0, stream>>>(
         static_cast<const double*>(ctx.m.x),
         static_cast<const double*>(ctx.m.y),
         static_cast<const double*>(ctx.m.z),
@@ -896,9 +1145,10 @@ static void launch_effective_field_fp64_impl(
         static_cast<int>(ctx.nx), static_cast<int>(ctx.ny), static_cast<int>(ctx.nz),
         ctx.periodic_x ? 1 : 0, ctx.periodic_y ? 1 : 0, ctx.periodic_z ? 1 : 0,
         0.5 / ctx.dx, 0.5 / ctx.dy, 0.5 / ctx.dz,
-        ctx.thermal_sigma,
-        ctx.thermal_seed,
-        ctx.accepted_step_index,
+        static_cast<const double*>(ctx.thermal_noise.x),
+        static_cast<const double*>(ctx.thermal_noise.y),
+        static_cast<const double*>(ctx.thermal_noise.z),
+        has_thermal_cache ? 1 : 0,
         // Magnetoelastic
         ctx.has_magnetoelastic ? 1 : 0,
         ctx.mel_b1,
@@ -929,7 +1179,9 @@ static void launch_effective_field_fp64_impl(
         ctx.gamma,
         ctx.alpha_field,
         ctx.disable_precession ? 1 : 0,
-        write_rhs ? 1 : 0);
+        write_rhs ? 1 : 0,
+        stt,
+        sot);
     const cudaError_t launch_error = cudaGetLastError();
     if (launch_error != cudaSuccess) {
         set_cuda_error(ctx, "launch_effective_field_fp64", launch_error);
@@ -988,6 +1240,18 @@ bool launch_effective_field_and_base_llg_rhs_fp64(
     return ctx.last_error.empty();
 }
 
+bool launch_effective_field_and_local_spin_rhs_fp64(
+    Context &ctx,
+    double evaluation_time,
+    DeviceVectorField &rhs_out,
+    const SttParams &stt,
+    const SotParams &sot,
+    cudaStream_t stream) {
+    launch_effective_field_fp64_impl<true>(
+        ctx, evaluation_time, stream, &rhs_out, stt, sot);
+    return ctx.last_error.empty();
+}
+
 void launch_effective_field_fp64(Context &ctx, double evaluation_time) {
     launch_effective_field_fp64(ctx, evaluation_time, nullptr);
 }
@@ -997,7 +1261,7 @@ cudaError_t query_local_pipeline_kernel_resources_fp64(
     if (out_resources == nullptr) return cudaErrorInvalidValue;
     cudaFuncAttributes attributes{};
     cudaError_t status = cudaFuncGetAttributes(
-        &attributes, combine_effective_field_fp64_kernel);
+        &attributes, combine_effective_field_fp64_kernel<false>);
     if (status != cudaSuccess) return status;
     int device = 0;
     status = cudaGetDevice(&device);
@@ -1013,7 +1277,7 @@ cudaError_t query_local_pipeline_kernel_resources_fp64(
     int max_active_blocks_per_sm = 0;
     status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
         &max_active_blocks_per_sm,
-        combine_effective_field_fp64_kernel,
+        combine_effective_field_fp64_kernel<false>,
         BLOCK_SIZE,
         0);
     if (status != cudaSuccess) return status;

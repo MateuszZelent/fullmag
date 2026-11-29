@@ -143,9 +143,9 @@ impl DisplaySelectionState {
     /// Normalize, deduplicate, and bound the spatial observation demand.
     ///
     /// The list is a read-side demand only. It never changes the selected
-    /// display or creates a physics command. Unknown, global-scalar, tensor,
-    /// and non-1/3-component quantities are excluded so native observers can
-    /// consume the result without a second shape policy.
+    /// display or creates a physics command. It accepts spatial scalars,
+    /// vectors and the native M1 spin-current tensor. The runner still checks
+    /// whether the resolved plan can supply each quantity.
     pub fn canonicalize_observation_quantities(&mut self) {
         let mut canonical =
             Vec::with_capacity(MAX_OBSERVATION_QUANTITIES.min(self.observation_quantities.len()));
@@ -156,11 +156,13 @@ impl DisplaySelectionState {
             let Some(spec) = quantity_spec(quantity_id.as_str()) else {
                 continue;
             };
-            if !matches!(
-                spec.shape,
-                QuantityKind::VectorField | QuantityKind::SpatialScalar
-            ) || !matches!(spec.n_comp, 1 | 3)
-            {
+            let display_shape = matches!(
+                (spec.shape, spec.n_comp),
+                (QuantityKind::SpatialScalar, 1) | (QuantityKind::VectorField, 3)
+            ) || (quantity_id.as_str() == "spin_current_tensor"
+                && spec.shape == QuantityKind::TensorField
+                && spec.n_comp == 9);
+            if !display_shape {
                 continue;
             }
             let quantity_id = quantity_id.as_str().to_string();
@@ -307,6 +309,7 @@ mod tests {
             " h_demag ".to_string(),
             "H_demag".to_string(),
             "E_total".to_string(),
+            "spin_current_tensor".to_string(),
             "frozen_spins".to_string(),
             "unknown".to_string(),
             "m".to_string(),
@@ -318,6 +321,7 @@ mod tests {
             state.observation_quantities,
             vec![
                 "H_demag".to_string(),
+                "spin_current_tensor".to_string(),
                 "frozen_spins".to_string(),
                 "m".to_string()
             ]

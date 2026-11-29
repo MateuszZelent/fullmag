@@ -44,6 +44,8 @@ set(FEM_SOURCES
     core/fem_plan_fields.cpp
     core/fem_state.cpp
     cpu/mfem/transport/steady_transport_c_api.cpp
+    cpu/mfem/workflows/antenna_field_solve/frozen_surface_rt0.cpp
+    cpu/mfem/workflows/antenna_field_solve/frozen_direct_rt0.cpp
     gpu/cuda/exchange/exchange_plan.cpp
     gpu/cuda/exchange/exchange_operator.cpp
     gpu/cuda/exchange/exchange_upload.cpp
@@ -58,6 +60,7 @@ set(FEM_SOURCES
     gpu/cuda/integrators/rk/rk_step_stats.cpp
     gpu/cuda/integrators/rk/rk_step_stats_publication.cpp
     gpu/cuda/integrators/rk/rk_workspace_memory.cpp
+    gpu/cuda/interactions/dmi/dmi_csr_operator.cpp
     gpu/cuda/interactions/local_interaction_workspace_memory.cpp
     gpu/cuda/interactions/magnetoelastic/magnetoelastic_memory.cpp
     gpu/cuda/interactions/magnetoelastic/magnetoelastic_upload.cpp
@@ -208,7 +211,9 @@ set(FEM_SOURCES
     cpu/frequency_domain/production_cpu_driven_response.cpp
     cpu/frequency_domain/slepc_modal_eigen.cpp
     cpu/frequency_domain/spectral_transform.cpp
+    gpu/cuda/demag_poisson/cudss_direct_solver.cpp
     gpu/cuda/demag_poisson/hypre_device_solver.cpp
+    gpu/cuda/demag_poisson/hypre_residual_certification.cpp
     gpu/cuda/demag_poisson/hypre_validation_policy.cpp
     gpu/cuda/runtime/hypre_device_policy.cpp
     gpu/cuda/demag_poisson/operators.cpp
@@ -227,6 +232,8 @@ set(FEM_SOURCES
     src/frequency_domain/canonical_digest.cpp
     src/frequency_domain/dense_full_coupled_oracle.cpp
     src/frequency_domain/driven_response_solver.cpp
+    gpu/frequency_domain/driven_response_cudss.cpp
+    cpu/mfem/interactions/demag_poisson_sparse_export.cpp
     src/frequency_domain/equilibrium_state.cpp
     src/frequency_domain/excitation.cpp
     src/frequency_domain/frequency_domain_contract.cpp
@@ -256,6 +263,7 @@ if(FULLMAG_USE_MFEM_STACK)
     endif()
     include("${CMAKE_SOURCE_DIR}/cmake/FindFullmagMfem.cmake")
     fullmag_find_mfem()
+    find_package(Threads REQUIRED)
     if(MFEM_USE_OPENMP)
         find_package(OpenMP REQUIRED COMPONENTS CXX)
     endif()
@@ -270,6 +278,7 @@ if(FULLMAG_USE_MFEM_STACK)
 
     list(APPEND FEM_SOURCES
         src/mfem_bridge.cpp
+        cpu/mfem/common/sparse_linear_solver.cpp
         cpu/mfem/transport/steady_transport.cpp
         cpu/mfem/transport/affine_rt0_element.cpp
         cpu/mfem/workflows/antenna_field_solve/charge_trace_workspace.cpp
@@ -278,6 +287,7 @@ if(FULLMAG_USE_MFEM_STACK)
         cpu/mfem/workflows/antenna_field_solve/charge_terminal_current_constraints.cpp
         cpu/mfem/workflows/antenna_field_solve/accepted_terminal_charge_source.cpp
         cpu/mfem/workflows/antenna_field_solve/accepted_surface_rt0.cpp
+        cpu/mfem/workflows/antenna_field_solve/surface_rt0_io.cpp
           cpu/mfem/workflows/antenna_field_solve/accepted_external_lead_source.cpp
         cpu/mfem/interactions/oersted/direct_tetra_quadrature.cpp
         cpu/mfem/interactions/oersted/surface_rt0.cpp
@@ -347,15 +357,18 @@ if(FULLMAG_USE_MFEM_STACK)
             gpu/cuda/integrators/rk/rk_total_energy_reduction.cu
             gpu/cuda/integrators/rk/rk_zhang_li_torque.cu
             gpu/cuda/interactions/anisotropy/anisotropy_kernels.cu
+            gpu/cuda/interactions/dmi/dmi_csr_kernels.cu
             gpu/cuda/interactions/dmi/dmi_kernels.cu
             gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu
             gpu/cuda/interactions/oersted/oersted_kernels.cu
+            gpu/cuda/interactions/oersted/direct_tetra_farfield_kernels.cu
             gpu/cuda/interactions/stt/stt_kernels.cu
             gpu/cuda/interactions/sot/sot_kernels.cu
             gpu/cuda/interactions/thermal/thermal_kernels.cu
             gpu/cuda/interactions/zeeman/zeeman_kernels.cu
             gpu/cuda/interactions/zeeman/regional_field_kernels.cu
             gpu/cuda/demag_poisson/demag_kernels.cu
+            gpu/cuda/demag_poisson/demag_predictor.cu
             gpu/cuda/demag_fem_bem/fem_bem_kernels.cu
             gpu/cuda/observables/observable_kernels.cu
             gpu/cuda/relaxation/pgbb_kernels.cu
@@ -477,12 +490,15 @@ if(UNIX AND NOT APPLE AND FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND
         gpu/frequency_domain/modal_augmented_ritz.cu
         gpu/frequency_domain/modal_augmented_window.cpp
         gpu/frequency_domain/modal_augmented_window_count.cpp
+        gpu/frequency_domain/driven_response_cudss_kernels.cu
     )
     target_include_directories(fullmag_fem PRIVATE "${FULLMAG_CUDSS_INCLUDE_DIR}")
     target_link_libraries(fullmag_fem PRIVATE
         "${FULLMAG_CUDSS_LIBRARY}" CUDA::cublas CUDA::cusparse CUDA::cusolver
     )
-    target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1)
+    target_compile_definitions(fullmag_fem PRIVATE FULLMAG_FEM_CUDSS_SHIFT_ENABLED=1
+        FULLMAG_FEM_CUDSS_POISSON_ENABLED=1
+        FULLMAG_FEM_CUDSS_DRIVEN_ENABLED=1)
     set(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED TRUE)
 endif()
 if(FULLMAG_FEM_CUPTI_TRACE_SUPPORTED)
@@ -534,6 +550,7 @@ if(FULLMAG_USE_MFEM_STACK)
     else()
         target_link_libraries(fullmag_fem PRIVATE mfem)
     endif()
+    target_link_libraries(fullmag_fem PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     if(MFEM_USE_OPENMP)
         target_link_libraries(fullmag_fem PRIVATE OpenMP::OpenMP_CXX)
     endif()
@@ -624,6 +641,29 @@ if(FULLMAG_USE_MFEM_STACK)
         COMMAND fem_mesh_space_preparation_contract)
 
     add_executable(
+        fem_sparse_linear_solver_contract
+        tests/sparse_linear_solver_contract.cpp
+    )
+    target_link_libraries(fem_sparse_linear_solver_contract PRIVATE fullmag_fem Threads::Threads)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_sparse_linear_solver_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_sparse_linear_solver_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+        target_compile_definitions(fem_sparse_linear_solver_contract PRIVATE
+            FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
+        target_link_libraries(fem_sparse_linear_solver_contract PRIVATE CUDA::cudart)
+    endif()
+    target_include_directories(fem_sparse_linear_solver_contract PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    add_test(
+        NAME fem_sparse_linear_solver_contract
+        COMMAND fem_sparse_linear_solver_contract)
+
+    add_executable(
         fem_oersted_direct_tetra_contract
         tests/oersted_direct_tetra_contract.cpp
     )
@@ -640,6 +680,9 @@ if(FULLMAG_USE_MFEM_STACK)
     add_test(
         NAME fem_oersted_direct_tetra_contract
         COMMAND fem_oersted_direct_tetra_contract)
+    add_test(
+        NAME fem_oersted_direct_tetra_parallel_contract
+        COMMAND fem_oersted_direct_tetra_contract --wave2)
 
     add_executable(
         fem_oersted_vector_potential_contract
@@ -677,15 +720,36 @@ if(FULLMAG_USE_MFEM_STACK)
     add_executable(
         fem_steady_transport_contract
         tests/steady_transport_contract.cpp
+        cpu/mfem/common/sparse_linear_solver.cpp
+        core/petsc_slepc_runtime.cpp
+        cpu/mfem/runtime/hypre_host_policy.cpp
         cpu/mfem/transport/steady_transport.cpp
     )
+    target_compile_definitions(fem_steady_transport_contract PRIVATE
+        FULLMAG_HAS_MFEM_STACK=1)
     if(TARGET MFEM::mfem)
-        target_link_libraries(fem_steady_transport_contract PRIVATE MFEM::mfem)
+        target_link_libraries(fem_steady_transport_contract PRIVATE MFEM::mfem Threads::Threads ${CMAKE_DL_LIBS})
     else()
-        target_link_libraries(fem_steady_transport_contract PRIVATE mfem)
+        target_link_libraries(fem_steady_transport_contract PRIVATE mfem Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
+    if(FULLMAG_FEM_WITH_SLEPC)
+        target_link_libraries(fem_steady_transport_contract PRIVATE PETSC::petsc)
+        target_compile_definitions(fem_steady_transport_contract PRIVATE
+            FULLMAG_FEM_WITH_SLEPC=1)
     endif()
     if(FULLMAG_ENABLE_CUDA)
         target_link_libraries(fem_steady_transport_contract PRIVATE CUDA::cusparse)
+    endif()
+    if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+        target_sources(fem_steady_transport_contract PRIVATE
+            gpu/cuda/demag_poisson/cudss_direct_solver.cpp)
+        target_include_directories(fem_steady_transport_contract PRIVATE
+            "${FULLMAG_CUDSS_INCLUDE_DIR}")
+        target_link_libraries(fem_steady_transport_contract PRIVATE
+            "${FULLMAG_CUDSS_LIBRARY}" CUDA::cudart)
+        target_compile_definitions(fem_steady_transport_contract PRIVATE
+            FULLMAG_FEM_CUDSS_POISSON_ENABLED=1
+            FULLMAG_HAS_CUDA_RUNTIME=1)
     endif()
     target_include_directories(fem_steady_transport_contract PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
@@ -727,6 +791,9 @@ if(FULLMAG_USE_MFEM_STACK)
             ${FULLMAG_OET0_PRODUCTION_SOURCES})
         target_sources(fem_conservative_current_view_contract PRIVATE
             ${FULLMAG_OET0_PRODUCTION_SOURCES}
+            cpu/mfem/common/sparse_linear_solver.cpp
+            cpu/mfem/runtime/hypre_host_policy.cpp
+            core/petsc_slepc_runtime.cpp
             cpu/mfem/transport/affine_rt0_element.cpp
             cpu/mfem/workflows/antenna_field_solve/charge_trace_workspace.cpp
             cpu/mfem/workflows/antenna_field_solve/charge_current_response.cpp
@@ -735,19 +802,29 @@ if(FULLMAG_USE_MFEM_STACK)
             cpu/mfem/workflows/antenna_field_solve/accepted_terminal_charge_source.cpp
             cpu/mfem/workflows/antenna_field_solve/accepted_external_lead_source.cpp
             cpu/mfem/interactions/oersted/direct_tetra_quadrature.cpp
+            cpu/mfem/workflows/antenna_field_solve/frozen_direct_rt0.cpp
             src/frequency_domain/canonical_digest.cpp)
     endif()
+    target_compile_definitions(fem_conservative_current_view_contract PRIVATE
+        FULLMAG_HAS_MFEM_STACK=1)
     find_package(Threads REQUIRED)
     if(TARGET MFEM::mfem)
         target_link_libraries(fem_conservative_current_view_contract PRIVATE
-            MFEM::mfem Threads::Threads)
+            MFEM::mfem Threads::Threads ${CMAKE_DL_LIBS})
     else()
         target_link_libraries(fem_conservative_current_view_contract PRIVATE
-            mfem Threads::Threads)
+            mfem Threads::Threads ${CMAKE_DL_LIBS})
+    endif()
+    if(FULLMAG_FEM_WITH_SLEPC AND NOT FULLMAG_OET0_TSAN)
+        target_link_libraries(fem_conservative_current_view_contract PRIVATE
+            PETSC::petsc)
+        target_compile_definitions(fem_conservative_current_view_contract PRIVATE
+            FULLMAG_FEM_WITH_SLEPC=1)
     endif()
     target_include_directories(fem_conservative_current_view_contract PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/include
     )
     if(FULLMAG_OET0_TSAN)
         target_compile_definitions(fem_conservative_current_view_contract PRIVATE
@@ -913,6 +990,16 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND FULLMAG_ENABLE_FEM_GPU)
     target_include_directories(fem_cuda_object_average_contract PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME fem_cuda_object_average_contract COMMAND fem_cuda_object_average_contract)
+    add_executable(fem_cuda_shortrange_kernels_contract tests/cuda_shortrange_kernels_contract.cpp)
+    target_link_libraries(fem_cuda_shortrange_kernels_contract PRIVATE fullmag_fem CUDA::cudart)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_cuda_shortrange_kernels_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_cuda_shortrange_kernels_contract PRIVATE mfem)
+    endif()
+    target_include_directories(fem_cuda_shortrange_kernels_contract PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME fem_cuda_shortrange_kernels_contract COMMAND fem_cuda_shortrange_kernels_contract)
 endif()
 
 add_executable(fem_cuda_sot_contract tests/cuda_sot_contract.cpp)
@@ -937,6 +1024,35 @@ target_include_directories(fem_cuda_rk_guard_contract PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 add_test(NAME fem_cuda_rk_guard_contract COMMAND fem_cuda_rk_guard_contract)
+
+add_executable(
+    fem_cuda_rk_heun_rk4_fsal_predictor_contract
+    tests/cuda_rk_heun_rk4_fsal_predictor_contract.cpp
+)
+target_link_libraries(fem_cuda_rk_heun_rk4_fsal_predictor_contract PRIVATE fullmag_fem)
+if(FULLMAG_USE_MFEM_STACK)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_cuda_rk_heun_rk4_fsal_predictor_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_cuda_rk_heun_rk4_fsal_predictor_contract PRIVATE mfem)
+    endif()
+    if(FULLMAG_ENABLE_CUDA)
+        target_link_libraries(fem_cuda_rk_heun_rk4_fsal_predictor_contract PRIVATE CUDA::cudart)
+    endif()
+endif()
+if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+    target_compile_definitions(fem_cuda_rk_heun_rk4_fsal_predictor_contract
+        PRIVATE FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
+endif()
+target_include_directories(fem_cuda_rk_heun_rk4_fsal_predictor_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/native/include
+)
+add_test(
+    NAME fem_cuda_rk_heun_rk4_fsal_predictor_contract
+    COMMAND fem_cuda_rk_heun_rk4_fsal_predictor_contract
+)
 
 add_executable(fem_cuda_pgbb_reuse_contract tests/cuda_pgbb_reuse_contract.cpp)
 target_link_libraries(fem_cuda_pgbb_reuse_contract PRIVATE fullmag_fem)
@@ -1277,6 +1393,7 @@ if(FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA AND FULLMAG_FEM_WITH_SLEPC)
         tests/frequency_domain/gpu_k0_modal_petsc_slepc_test.cpp
         tests/frequency_domain/gpu_projected_pencil_test.cu
         tests/frequency_domain/gpu_augmented_modal_pencil_contract.cpp
+        tests/frequency_domain/gpu_floquet_modal_pencil_contract.cpp
     )
     target_link_libraries(
         fem_gpu_k0_modal_petsc_slepc_contract
@@ -1569,6 +1686,20 @@ add_fem_source_facade_contract(
     tests/frequency_domain/driven_response_contract_test.cpp
 )
 add_fem_source_facade_contract(
+    fem_driven_response_cudss_contract
+    tests/frequency_domain/driven_response_cudss_contract.cpp
+)
+if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+    target_compile_definitions(fem_driven_response_cudss_contract
+        PRIVATE FULLMAG_FEM_CUDSS_DRIVEN_ENABLED=1)
+    target_link_libraries(fem_driven_response_cudss_contract PRIVATE CUDA::cudart)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_driven_response_cudss_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_driven_response_cudss_contract PRIVATE mfem)
+    endif()
+endif()
+add_fem_source_facade_contract(
     fem_window_partition_contract
     tests/frequency_domain/window_partition_test.cpp
 )
@@ -1682,6 +1813,40 @@ target_include_directories(fem_dmi_contract PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 add_test(NAME fem_dmi_contract COMMAND fem_dmi_contract)
+
+if(FULLMAG_USE_MFEM_STACK AND FULLMAG_ENABLE_CUDA)
+    add_executable(fem_cuda_csr_dmi_prism_contract tests/cuda_csr_dmi_prism_contract.cpp)
+    target_link_libraries(fem_cuda_csr_dmi_prism_contract PRIVATE fullmag_fem CUDA::cudart)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_cuda_csr_dmi_prism_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_cuda_csr_dmi_prism_contract PRIVATE mfem)
+    endif()
+    target_include_directories(fem_cuda_csr_dmi_prism_contract PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    add_test(
+        NAME fem_cuda_csr_dmi_prism_contract
+        COMMAND fem_cuda_csr_dmi_prism_contract
+    )
+
+    add_executable(fem_pure_prism_p2_gpu_contract tests/fem_pure_prism_p2_gpu_contract.cpp)
+    target_link_libraries(fem_pure_prism_p2_gpu_contract PRIVATE fullmag_fem CUDA::cudart)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_pure_prism_p2_gpu_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_pure_prism_p2_gpu_contract PRIVATE mfem)
+    endif()
+    target_include_directories(fem_pure_prism_p2_gpu_contract PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    add_test(
+        NAME fem_pure_prism_p2_gpu_contract
+        COMMAND fem_pure_prism_p2_gpu_contract
+    )
+endif()
 
 add_executable(
     fem_rotated_dmi_absolute_scale_contract
@@ -1850,6 +2015,10 @@ if(FULLMAG_USE_MFEM_STACK)
         target_link_libraries(fem_gpu_strict_execution_contract PRIVATE mfem)
     endif()
 endif()
+if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+    target_compile_definitions(fem_gpu_strict_execution_contract
+        PRIVATE FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
+endif()
 target_include_directories(fem_gpu_strict_execution_contract PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -1858,6 +2027,32 @@ target_include_directories(fem_gpu_strict_execution_contract PRIVATE
 add_test(
     NAME fem_gpu_strict_execution_contract
     COMMAND fem_gpu_strict_execution_contract
+)
+
+# Memory preflight of the opt-in cuDSS Poisson solve (docs/physics/0997). The
+# budget arithmetic always runs; the factorization part needs cuDSS and a GPU.
+add_executable(
+    fem_cudss_poisson_budget_contract
+    tests/cudss_poisson_budget_contract.cpp
+)
+target_link_libraries(fem_cudss_poisson_budget_contract PRIVATE fullmag_fem)
+target_include_directories(fem_cudss_poisson_budget_contract PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+if(FULLMAG_FEM_CUDSS_SHIFT_SUPPORTED)
+    target_compile_definitions(fem_cudss_poisson_budget_contract
+        PRIVATE FULLMAG_FEM_CUDSS_POISSON_ENABLED=1)
+    target_link_libraries(fem_cudss_poisson_budget_contract PRIVATE CUDA::cudart)
+    if(TARGET MFEM::mfem)
+        target_link_libraries(fem_cudss_poisson_budget_contract PRIVATE MFEM::mfem)
+    else()
+        target_link_libraries(fem_cudss_poisson_budget_contract PRIVATE mfem)
+    endif()
+endif()
+add_test(
+    NAME fem_cudss_poisson_budget_contract
+    COMMAND fem_cudss_poisson_budget_contract
 )
 
 add_executable(fem_state_io_contract tests/state_io_contract.cpp)

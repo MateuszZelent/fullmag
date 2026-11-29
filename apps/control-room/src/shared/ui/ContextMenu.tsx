@@ -47,17 +47,32 @@ ContextMenuSubTrigger.displayName = ContextMenuPrimitive.SubTrigger.displayName;
 function ContextMenuSubContent({
   className,
   collisionPadding = MENU_COLLISION_PADDING,
+  onFocusOutside,
   ref,
   ...props
 }: ComponentPropsWithRef<typeof ContextMenuPrimitive.SubContent>) {
   return (
-    <ContextMenuPrimitive.SubContent
-      ref={ref}
-      collisionPadding={collisionPadding}
-      data-slot="context-menu-sub-content"
-      className={cn("fm-context-menu-content", className)}
-      {...props}
-    />
+    <ContextMenuPrimitive.Portal>
+      <ContextMenuPrimitive.SubContent
+        ref={ref}
+        collisionPadding={collisionPadding}
+        data-slot="context-menu-sub-content"
+        className={cn("fm-context-menu-content", className)}
+        onFocusOutside={(event) => {
+          onFocusOutside?.(event);
+          if (event.defaultPrevented) return;
+          const target = event.target as Element | null;
+          const slot = target?.getAttribute?.("data-slot");
+          if (
+            slot === "context-menu-content" ||
+            slot === "context-menu-sub-content"
+          ) {
+            event.preventDefault();
+          }
+        }}
+        {...props}
+      />
+    </ContextMenuPrimitive.Portal>
   );
 }
 ContextMenuSubContent.displayName = ContextMenuPrimitive.SubContent.displayName;

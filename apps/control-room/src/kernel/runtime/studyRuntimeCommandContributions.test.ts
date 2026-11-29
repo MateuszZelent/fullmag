@@ -1012,13 +1012,94 @@ describe("study runtime command contributions", () => {
     expect(stage).not.toHaveProperty("torque_tolerance");
     expect(stage).not.toHaveProperty("energy_tolerance_j");
     expect(stage).not.toHaveProperty("fixed_timestep");
-    expect(stage).not.toHaveProperty("integrator");
     expect(stage).not.toHaveProperty("max_relaxation_time_s");
     expect(stage?.torque_tolerance_apm).toBeCloseTo(1e-4, 12);
     expect(stage).toMatchObject({
+      adaptive_timestep: {
+        atol: 1e-5,
+        dt_initial: 5e-14,
+        dt_max: 1e-11,
+        dt_min: 1e-16,
+        rtol: 0,
+        tolerance_mode: "max_error",
+      },
       algorithm: "llg_overdamped",
+      integrator: "rk23",
       max_steps: "50000",
     });
+  });
+
+  it("equips relax quick-add with fixed timestep on FDM GPU/single lanes and adaptive RK23 on FEM", async () => {
+    const registry = registryWithStudyRuntimeCommands();
+
+    const femCommit = vi.fn(async () => ({ scene_revision: 4 }));
+    await registry.execute("study.add-relax-stage", {
+      api: {
+        model: {
+          scene: vi.fn(async () => ({
+            scene_revision: 3,
+            study: {
+              requested_backend: "fem",
+              requested_device: "cpu",
+              requested_precision: "double",
+              stages: [],
+            },
+          })),
+          commitTransaction: femCommit,
+        },
+      } as never,
+      resourceData: runtimeResourceData({ discretization: "fem" }),
+      source: "test",
+    });
+    const femStage = (
+      femCommit.mock.calls as unknown as [[
+        { merge_patch?: { study?: { stages?: Array<Record<string, unknown>> } } },
+      ]]
+    )[0]?.[0]?.merge_patch?.study?.stages?.[0];
+    expect(femStage).toMatchObject({
+      adaptive_timestep: {
+        atol: 1e-5,
+        dt_initial: 5e-14,
+        dt_max: 1e-11,
+        dt_min: 1e-16,
+        rtol: 0,
+        tolerance_mode: "max_error",
+      },
+      algorithm: "llg_overdamped",
+      integrator: "rk23",
+    });
+    expect(femStage).not.toHaveProperty("fixed_timestep");
+
+    const fdmGpuCommit = vi.fn(async () => ({ scene_revision: 4 }));
+    await registry.execute("study.add-relax-stage", {
+      api: {
+        model: {
+          scene: vi.fn(async () => ({
+            scene_revision: 3,
+            study: {
+              requested_backend: "fdm",
+              requested_device: "gpu",
+              requested_precision: "single",
+              stages: [],
+            },
+          })),
+          commitTransaction: fdmGpuCommit,
+        },
+      } as never,
+      resourceData: runtimeResourceData({ discretization: "fdm" }),
+      source: "test",
+    });
+    const fdmGpuStage = (
+      fdmGpuCommit.mock.calls as unknown as [[
+        { merge_patch?: { study?: { stages?: Array<Record<string, unknown>> } } },
+      ]]
+    )[0]?.[0]?.merge_patch?.study?.stages?.[0];
+    expect(fdmGpuStage).toMatchObject({
+      algorithm: "llg_overdamped",
+      fixed_timestep: "5e-14",
+      integrator: "rk23",
+    });
+    expect(fdmGpuStage).not.toHaveProperty("adaptive_timestep");
   });
 
   it("fails closed when a stage mutation cannot obtain the scene revision", async () => {
@@ -4748,5 +4829,102 @@ describe("study runtime command contributions", () => {
       expect(res2?.status).toBe("failed");
       expect(res2?.message).toBe("Update k-Path is not implemented yet.");
     });
+  });
+});
+
+describe("Compute with backend-owned antenna mesh preparation", () => {
+  function fixture({ meshRevision = 0, sceneRevision = 3 } = {}) {
+    const preparation = vi.fn(async () => {
+      throw new ControlRoomApiError("simulation preparation unavailable", 404);
+    });
+    const scene = vi.fn(async () => ({ revision: sceneRevision }));
+    const sharedDomainManifest = vi.fn(async () => null);
+    const materializePreparation = vi.fn();
+    const submit = vi.fn(async () => ({ accepted: true, command_id: "cmd-antenna" }));
+    const resourceData = runtimeResourceData({
+      discretization: "fem", explicitTopology: true, sceneRevision: 3, meshRevision,
+    });
+    resourceData[MODEL_READINESS_PATH] = {
+      ...(resourceData[MODEL_READINESS_PATH] as Record<string, unknown>),
+      preparation_owns_mesh: true,
+    };
+    const context = {
+      api: {
+        commands: { submit }, model: { scene }, meshing: { sharedDomainManifest },
+        simulation: { preparation, materializePreparation },
+      } as never,
+      resourceData,
+      sessionScopeKey: "session=A&epoch=A%401&request_scope_epoch=api%3A1",
+      source: "test" as const,
+    };
+    return { context, preparation, scene, sharedDomainManifest, materializePreparation, submit };
+  }
+
+  it("submits actual study.run without requesting a magnetic mesh when current readiness delegates preparation", async () => {
+    const registry = registryWithStudyRuntimeCommands();
+    const test = fixture();
+    expect(registry.isEnabled("study.run", test.context)).toBe(true);
+    const result = await registry.execute("study.run", test.context);
+    expectPendingAcceptedRuntimeCommand(result, "Study compute command accepted.", "cmd-antenna");
+    expect(test.submit).toHaveBeenCalledWith(
+      expect.objectContaining({kind: "solve"}),
+      {sessionScopeKey: test.context.sessionScopeKey},
+    );
+    expect(test.preparation).toHaveBeenCalledWith({ sessionScopeKey: test.context.sessionScopeKey });
+    expect(test.scene).toHaveBeenCalledWith({ sessionScopeKey: test.context.sessionScopeKey });
+    expect(test.sharedDomainManifest).not.toHaveBeenCalled();
+    expect(test.materializePreparation).not.toHaveBeenCalled();
+  });
+
+  it("preserves the magnetic mesh guard with a legacy readiness response", async () => {
+    const registry = registryWithStudyRuntimeCommands();
+    const test = fixture();
+    delete (test.context.resourceData[MODEL_READINESS_PATH] as Record<string, unknown>).preparation_owns_mesh;
+    const result = await registry.execute("study.run", test.context);
+    expect(result).toMatchObject({status: "failed"});
+    expect(test.sharedDomainManifest).toHaveBeenCalled();
+    expect(test.submit).not.toHaveBeenCalled();
+  });
+
+  it.each(["study.compute-fields", "study.compute-energies"])("does not delegate %s mesh validation to antenna Solve", async (command) => {
+    const registry = registryWithStudyRuntimeCommands();
+    const test = fixture();
+    expect(registry.isEnabled(command, test.context)).toBe(false);
+    const result = await registry.execute(command, test.context);
+    expect(result).toMatchObject({status: "failed"});
+    expect(test.sharedDomainManifest).not.toHaveBeenCalled();
+    expect(test.submit).not.toHaveBeenCalled();
+  });
+
+  it("refuses Solve when the scene changes during delegated preparation", async () => {
+    const registry = registryWithStudyRuntimeCommands();
+    const test = fixture({sceneRevision: 4});
+    const result = await registry.execute("study.run", test.context);
+    expect(result).toMatchObject({status: "failed"});
+    expect(test.submit).not.toHaveBeenCalled();
+    expect(test.sharedDomainManifest).not.toHaveBeenCalled();
+  });
+
+  it("refuses Solve when preparation is present but not ready", async () => {
+    const registry = registryWithStudyRuntimeCommands();
+    const test = fixture();
+    test.preparation.mockResolvedValueOnce({ preparation_id: "failed", status: "failed" } as never);
+    const result = await registry.execute("study.run", test.context);
+    expect(result).toMatchObject({status: "failed"});
+    expect(test.submit).not.toHaveBeenCalled();
+    expect(test.scene).not.toHaveBeenCalled();
+  });
+
+  it.each(["blocked", "stale"])("refuses actual study.run for %s readiness even with ownership", async (kind) => {
+    const registry = registryWithStudyRuntimeCommands();
+    const test = fixture();
+    const readiness = test.context.resourceData[MODEL_READINESS_PATH] as Record<string, unknown>;
+    if (kind === "blocked") { readiness.ready_to_run = false; readiness.blockers = ["Blocked"]; }
+    else { readiness.scene_revision = 2; }
+    expect(registry.isEnabled("study.run", test.context)).toBe(false);
+    const result = await registry.execute("study.run", test.context);
+    expect(result).toMatchObject({status: "failed"});
+    expect(test.submit).not.toHaveBeenCalled();
+    expect(test.preparation).not.toHaveBeenCalled();
   });
 });

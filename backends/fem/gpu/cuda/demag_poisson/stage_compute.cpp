@@ -12,9 +12,12 @@
 #include "context.hpp"
 #include "fem_common.hpp"
 #include "gpu/cuda/demag_fem_bem/fem_bem_dispatch.hpp"
+#include "gpu/cuda/demag_poisson/cudss_direct_solver.hpp"
+#include "gpu/cuda/demag_poisson/demag_predictor.hpp"
 #include "gpu/cuda/demag_poisson/hypre_device_solver.hpp"
 #include "gpu/cuda/demag_poisson/hypre_stream_interop.hpp"
 #include "gpu/cuda/demag_poisson/operators.hpp"
+#include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_stats.hpp"
 #include "gpu/cuda/runtime/gpu_state_runtime.hpp"
 #include "gpu/cuda/runtime/execution_receipt.hpp"
@@ -29,6 +32,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace fullmag::fem {
@@ -172,6 +176,10 @@ bool compute_device_demag_for_device_stage_impl(
             raw_stream,
             request.reset_initial_solution,
             request.evaluation_mode == GpuDemagEvaluationMode::FieldAndRecoveredEnergy,
+            static_cast<uint32_t>(request.purpose),
+            request.has_stage_time,
+            request.stage_time_s,
+            request.step_dt_s,
             reason);
     }
 #endif
@@ -252,6 +260,44 @@ bool compute_device_demag_for_device_stage_impl(
             return false;
         }
     }
+    const bool is_rk_stage_purpose =
+        request.purpose == GpuDemagSolvePurpose::IntermediateRkStage ||
+        request.purpose == GpuDemagSolvePurpose::EndpointRkStage;
+    if (workspace->direct_solver == nullptr) {
+        if (!is_rk_stage_purpose ||
+            reset_initial_solution ||
+            ctx.poisson_demag.fresh_initial_guess_required ||
+            !gpu_rk_rhs_allows_fsal_k0_reuse(ctx)) {
+            gpu_demag_predictor_invalidate(gpu.demag_poisson.predictor);
+        } else if (request.has_stage_time) {
+            bool predictor_applied = false;
+            if (!gpu_demag_predictor_apply_warm_start(
+                    gpu.demag_poisson.predictor,
+                    request.stage_time_s,
+                    request.step_dt_s,
+                    gpu_rk_fsal_operator_signature(ctx),
+                    gpu.demag_poisson.poisson_solution,
+                    gpu.demag_poisson.scalar_dof_count,
+                    stream,
+                    predictor_applied,
+                    reason)) {
+                return false;
+            }
+            if (predictor_applied && !workspace->ess_tdofs.empty()) {
+                fullmag_cuda_zero_indexed_values(
+                    gpu.demag_poisson.poisson_solution,
+                    workspace->d_ess_tdofs,
+                    static_cast<int>(workspace->ess_tdofs.size()),
+                    stream);
+                if (!cuda_ok(
+                        cudaGetLastError(),
+                        "launch GPU Poisson demag predictor essential zero",
+                        reason)) {
+                    return false;
+                }
+            }
+        }
+    }
     // The CUDA RHS kernel writes directly to the raw device pointer wrapped by
     // HypreParVector. Mark hypre/device memory as current without copying stale
     // host data back over it.
@@ -304,7 +350,19 @@ bool compute_device_demag_for_device_stage_impl(
                 const auto host_api_start = timings.enabled
                     ? FemSteadyClock::now()
                     : FemSteadyClock::time_point{};
-                workspace->solver->Mult(*workspace->b_par, *workspace->x_par);
+                if (workspace->direct_solver != nullptr) {
+                    // Same HYPRE stream and fences as the Krylov solve below.
+                    if (!solve_demag_cudss_direct(
+                            *workspace->direct_solver,
+                            workspace->stream_interop.hypre_stream,
+                            gpu.demag_poisson.poisson_rhs,
+                            gpu.demag_poisson.poisson_solution,
+                            reason)) {
+                        return false;
+                    }
+                } else {
+                    workspace->solver->Mult(*workspace->b_par, *workspace->x_par);
+                }
                 if (timings.enabled) {
                     ctx.poisson_demag.step_hypre_host_api_wall_time_ns +=
                         elapsed_ns(host_api_start);
@@ -344,8 +402,18 @@ bool compute_device_demag_for_device_stage_impl(
 
     int iterations = 0;
     double residual = 0.0;
+    const bool is_direct = workspace->direct_solver != nullptr;
+    const bool force_independent_certification = is_direct
+        ? (request.purpose == GpuDemagSolvePurpose::ValidationOracle)
+        : (request.purpose == GpuDemagSolvePurpose::ValidationOracle ||
+           request.purpose == GpuDemagSolvePurpose::ObservableRefresh);
     const bool solve_converged = validate_demag_poisson_hypre_device_solve(
-        ctx, *workspace, iterations, residual, reason);
+        ctx,
+        *workspace,
+        iterations,
+        residual,
+        reason,
+        force_independent_certification);
     ctx.poisson_demag.last_iterations = iterations;
     ctx.poisson_demag.last_residual = residual;
     ctx.poisson_demag.last_setup_wall_time_ns = 0;
@@ -353,6 +421,9 @@ bool compute_device_demag_for_device_stage_impl(
         workspace->solver_setup_complete &&
         workspace->solver_setup_count == 1u;
     if (!solve_converged) {
+        if (workspace->direct_solver == nullptr) {
+            gpu_demag_predictor_invalidate(gpu.demag_poisson.predictor);
+        }
         if (!cuda_ok(cudaMemsetAsync(
                 gpu.demag_poisson.poisson_solution,
                 0,
@@ -364,6 +435,13 @@ bool compute_device_demag_for_device_stage_impl(
         }
         workspace->x_par->HypreWrite();
         return false;
+    }
+    if (workspace->direct_solver == nullptr &&
+        is_rk_stage_purpose &&
+        request.has_stage_time &&
+        std::isfinite(request.stage_time_s)) {
+        gpu.demag_poisson.predictor.last_solved_stage_time_s =
+            request.stage_time_s;
     }
 
     GpuDemagPhaseTimer recover_timer;
@@ -741,15 +819,12 @@ bool recover_device_demag_visual_field(
     if (!recover_device_demag_full_domain_field_device(ctx, raw_stream, reason)) {
         return false;
     }
-    cudaStream_t stream = reinterpret_cast<cudaStream_t>(raw_stream);
-    if (!cuda_ok(cudaStreamSynchronize(stream), "synchronize full-domain GPU demag visual recovery", reason)) {
-        return false;
-    }
-    return gpu_state_download_component_aos(
+    return gpu_state_download_component_aos_packed(
         ctx.gpu_state.device,
         ctx.gpu_state.device.demag_poisson.poisson_gradient,
         ctx.demag.h_visual_xyz,
         ctx.transfer_audit.audit,
+        raw_stream,
         "H_demag visual",
         reason);
 #else

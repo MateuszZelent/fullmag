@@ -17,7 +17,7 @@ import { createPortal } from "react-dom";
 import { registerViewport3DProjectionOwner } from "./viewport3dCameraCommands";
 import { useThree } from "@react-three/fiber";
 import { useSavedFieldPresentation } from "@/kernel/visualization/useObjectVisualization";
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore, useMemo, memo, type ComponentProps, type CSSProperties, type FocusEvent as ReactFocusEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore, useMemo, memo, type ComponentProps, type FocusEvent as ReactFocusEvent, type PointerEvent as ReactPointerEvent } from "react";
 
 import type { VisualizationStatePatch, VisualizationStateResource } from "@/kernel/api/apiTypes";
 import { isScalarSpatialQuantityId, quantityDisplayName } from "@/kernel/api/quantityIds";
@@ -130,8 +130,10 @@ import { planViewport3DColorbars, resolveViewport3DColorbarRangeStates, type Vie
 export { resolveViewport3DColorbarRangeStates } from "./model/viewport3DColorbarPlan";
 
 import {
+  observeViewport3DIdle,
   useViewport3DResourceCounts,
   useViewport3DResourceTracker,
+  type Viewport3DIdleObservation,
 } from "./viewport3dDiagnostics";
 import { useViewport3DWorkerRuntime } from "./viewport3dWorkerRuntime";
 import { createViewport3DEventManager } from "./viewport3dEventManager";
@@ -258,6 +260,9 @@ function resolveStableViewport3DCanvasGlOptions(
     ? VIEWPORT_3D_CANVAS_GL_ANTIALIAS
     : VIEWPORT_3D_CANVAS_GL_NO_ANTIALIAS;
 }
+
+const MANUAL_VIEWPORT_COLORBAR_RANGE_NOTE =
+  "Manual range: values outside the shown range are clipped to the nearest endpoint color.";
 
 function resolveViewport3DColorbarRangeLabel({
   hasBufferRange,
@@ -456,6 +461,9 @@ interface Viewport3DFrameProps
   ) => void;
   onClearSelection: () => void;
   onReturnToCurrentView: () => void;
+  onFitSavedField: ((aspect: number) => boolean) | null;
+  onFitSavedScene: (aspect: number) => boolean;
+  onRetrySavedAntennaContext: (() => void) | null;
   onFdmUniverseOverlayVisibilityChange: (visible: boolean) => void;
   onFrozenSpinsOverlayVisibilityChange: (visible: boolean) => void;
   onRegionOverlaySourceChange: (source: RegionDiagnosticOverlaySource) => void;
@@ -945,6 +953,11 @@ function LiveViewport3DModule({
       regionDiagnosticOverlayState={regionDiagnosticOverlayState}
       regionOverlayMode={regionDiagnosticOverlayMode(regionDiagnosticOverlayState)}
       rotationMode={commandState.widgets.rotationMode}
+      onFitSavedField={sceneModel.savedSamplingBounds
+        ? (aspect) => savedViewportCamera.fitCamera(aspect, sceneModel.savedSamplingBounds)
+        : null}
+      onFitSavedScene={savedViewportCamera.fitCamera}
+      onRetrySavedAntennaContext={sceneModel.retrySavedAntennaSourceContext}
       savedViewportActive={sceneModel.savedViewportActive}
       scaleLabelsVisible={commandState.widgets.scaleLabelsVisible}
       scaleUnitMode={commandState.widgets.scaleUnitMode}
@@ -1153,6 +1166,9 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
   onCameraPatch,
   onClearSelection,
   onReturnToCurrentView,
+  onFitSavedField,
+  onFitSavedScene,
+  onRetrySavedAntennaContext,
   onFdmUniverseOverlayVisibilityChange,
   onFrozenSpinsOverlayVisibilityChange,
   onRegionOverlaySourceChange,
@@ -1189,6 +1205,29 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
     visibleSavedScaleStore.getSnapshot,
   );
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [renderDetailsOpen, setRenderDetailsOpen] = useState(false);
+  const [idleInspection, setIdleInspection] = useState<Viewport3DIdleObservation | null>(null);
+  useEffect(() => {
+    if (!renderDetailsOpen) return;
+    return observeViewport3DIdle(sceneProps.tracker, sceneProps.requestDiagnostics, setIdleInspection);
+  }, [renderDetailsOpen, sceneProps.tracker, sceneProps.requestDiagnostics]);
+  const [webglInspection, setWebglInspection] = useState<{
+    contextLost: boolean; width: number; height: number;
+  } | null>(null);
+  const inspectWebglOnOpen = useCallback((open: boolean) => {
+    setRenderDetailsOpen(open);
+    setIdleInspection(null);
+    if (!open) return;
+    const canvas = canvasRef.current;
+    const gl = canvas?.isConnected
+      ? canvas.getContext("webgl2") ?? canvas.getContext("webgl")
+      : null;
+    setWebglInspection(gl ? {
+      contextLost: gl.isContextLost(),
+      width: gl.drawingBufferWidth,
+      height: gl.drawingBufferHeight,
+    } : null);
+  }, []);
   const antennaFieldOverlay = useAntennaFieldOverlay(!savedViewportActive);
   const artifactTarget = sceneProps.primitiveModel?.objects.find(object => object.objectId === sceneProps.selectedObjectId);
   const artifactSettings = artifactPresentationTarget?.kind === "airbox" ? sceneProps.airboxSettings :
@@ -1800,10 +1839,18 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
     },
     [inspectRevision, setInspectHover],
   );
+  const inspectSample = inspectHover?.sample;
+  const activeInspectTarget = inspectSample?.targetId
+    ? sceneProps.fdmTargetViews.find((view) =>
+        view.target.id === inspectSample.targetId && view.settings.visible,
+      )
+    : null;
   const visibleInspectHover =
     sceneProps.inspectEnabled &&
     inspectHover?.inspectRevision === inspectRevision &&
-    inspectHover.sample.quantityId === quantityId
+    (inspectSample?.targetId
+      ? activeInspectTarget?.settings.activeQuantityId === inspectSample.quantityId
+      : inspectSample?.quantityId === quantityId)
       ? inspectHover
       : null;
   const visibleInspectProvenance = resolveViewport3DInspectSelectionProvenance({
@@ -2057,16 +2104,29 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
             </span>
           </fieldset>
         ) : null}
-        {!savedViewportActive ? (
-          <Popover>
-            <PopoverTrigger asChild>
-              <Button className="fm-viewport-3d__render-details-trigger" size="sm" type="button" variant="secondary">Render details</Button>
-            </PopoverTrigger>
-            <PopoverContent align="start" aria-label="Render diagnostics" className="fm-viewport-3d__render-details">
-              {diagnostics}
-            </PopoverContent>
-          </Popover>
-        ) : null}
+        <Popover onOpenChange={inspectWebglOnOpen}>
+          <PopoverTrigger asChild>
+            <Button className="fm-viewport-3d__render-details-trigger" size="sm" type="button" variant="secondary">Render details</Button>
+          </PopoverTrigger>
+          <PopoverContent align="start" aria-label="Render diagnostics" className="fm-viewport-3d__render-details">
+            <p aria-label="WebGL inspection snapshot">
+              WebGL snapshot on opening: {webglInspection
+                ? `context ${webglInspection.contextLost ? "lost" : "active"} · drawing buffer ${webglInspection.width} × ${webglInspection.height} px`
+                : "context unavailable"}
+            </p>
+            <p aria-label="Viewport frame observation">
+              {idleInspection
+                ? `Rendered frames: ${idleInspection.frames} in ${(idleInspection.elapsedMs / 1000).toFixed(2)} s. Interaction and loading are included.`
+                : "Observing rendered frames for 2 s after settling. Leave the scene untouched to check idle rendering."}
+            </p>
+            {idleInspection?.lastFrameWindow ? (
+              <p aria-label="Last recorded frame window">
+                Last recorded frame window (may precede this observation): {idleInspection.lastFrameWindow}
+              </p>
+            ) : null}
+            {diagnostics}
+          </PopoverContent>
+        </Popover>
           </div>}
         />
         <div className="fm-viewport-3d__status" aria-label="3D view status">
@@ -2117,6 +2177,40 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
             >
               Current view
             </Button>
+            <Button
+              disabled={!onFitSavedField}
+              onClick={() => {
+                const canvas = canvasRef.current;
+                onFitSavedField?.(canvas && canvas.clientHeight > 0
+                  ? canvas.clientWidth / canvas.clientHeight : 1);
+              }}
+              size="sm" type="button" variant="secondary"
+              title="Frame the saved field sampling domain"
+            >
+              Fit field
+            </Button>
+            <Button
+              disabled={!onFitSavedField}
+              onClick={() => {
+                const canvas = canvasRef.current;
+                onFitSavedScene(canvas && canvas.clientHeight > 0
+                  ? canvas.clientWidth / canvas.clientHeight : 1);
+              }}
+              size="sm" type="button" variant="secondary"
+              title="Frame the saved field and archived source geometry"
+            >
+              Fit scene
+            </Button>
+            {onRetrySavedAntennaContext ? (
+              <Button
+                onClick={onRetrySavedAntennaContext}
+                size="sm"
+                type="button"
+                variant="secondary"
+              >
+                Retry antenna geometry
+              </Button>
+            ) : null}
           </fieldset>
         ) : null}
         {/* Informational pills share one shrinkable lane so they truncate with
@@ -2408,14 +2502,17 @@ export const Viewport3DColorbar = memo(function Viewport3DColorbar({
 }: {
   legend: Viewport3DColorbarLegend;
 }) {
+  const rangeDescriptionId = useId();
+  const manualRange = legend.rangeSource === "manual";
   const fieldMeta = useFieldMetaResource({
     component: legend.colorMode ?? null,
-    enabled: Boolean(!legend.range && legend.colorMode && legend.quantityId),
+    enabled: Boolean(!manualRange && !legend.range && legend.colorMode && legend.quantityId),
     quantityId: legend.quantityId ?? "m",
     scope_id: legend.scopeKind === "airbox" ? null : legend.scopeId ?? null,
     scope_kind: legend.scopeKind ?? null,
   });
   const metadataRange =
+    !manualRange &&
     typeof fieldMeta.data?.stats?.min === "number" &&
     typeof fieldMeta.data.stats.max === "number"
       ? {
@@ -2472,8 +2569,13 @@ export const Viewport3DColorbar = memo(function Viewport3DColorbar({
     hasMetadataRange: Boolean(metadataRange),
     rangeState: legend.rangeState,
   });
+  const rangeDescription =
+    manualRange && range
+      ? MANUAL_VIEWPORT_COLORBAR_RANGE_NOTE
+      : undefined;
   return (
     <aside
+      aria-describedby={rangeDescription ? rangeDescriptionId : undefined}
       aria-label={`Color range: ${label}, ${minLabel} to ${maxLabel}`}
       className="fm-viewport-3d__colorbar"
     >
@@ -2512,6 +2614,15 @@ export const Viewport3DColorbar = memo(function Viewport3DColorbar({
       </div>
       <div className="fm-viewport-3d__colorbar-range">
         <span className="fm-viewport-3d__colorbar-range-label">{rangeLabel}</span>
+        {rangeDescription ? (
+          <span
+            className="fm-viewport-3d__colorbar-range-label"
+            id={rangeDescriptionId}
+            style={{ overflowWrap: "anywhere", whiteSpace: "normal" }}
+          >
+            {rangeDescription}
+          </span>
+        ) : null}
         <div className="fm-viewport-3d__colorbar-row">
           <span className="fm-viewport-3d__colorbar-limit">{minLabel}</span>
           <span
@@ -2635,8 +2746,6 @@ const Viewport3DFieldRefreshCountdown = memo(
     const display = resolveViewport3DRefreshCountdownDisplay({
       enabled: refresh.enabled,
       nowMs: countdown.nowMs,
-      payloadRevision: refresh.payloadRevision,
-      requestedRevision: refresh.requestedRevision,
       sample: countdown.sample,
       status: refresh.status,
     });
@@ -2668,37 +2777,22 @@ const Viewport3DFieldRefreshCountdown = memo(
 
     if (!display) return null;
 
-    const progressDegrees = `${Math.round(display.progress * 360)}deg`;
-    const style = {
-      "--fm-refresh-progress": progressDegrees,
-    } as CSSProperties;
-
     return (
       <span
+        aria-atomic="true"
         aria-label={`${display.ariaLabel} for ${refresh.quantityId}`}
-        role="group"
+        aria-live={display.state === "updated" ? "off" : "polite"}
         className="fm-viewport-3d__refresh-countdown"
-        data-pulse-id={countdown.sample.pulseId}
         data-refresh-state={display.state}
-        data-resource-key={refresh.resourceKey}
-        data-payload-revision={refresh.payloadRevision ?? "none"}
-        data-revision={refresh.revision ?? "none"}
-        data-requested-revision={refresh.requestedRevision ?? "none"}
-        style={style}
+        role="status"
+        title={display.title}
       >
         <span
           aria-hidden="true"
           className="fm-viewport-3d__refresh-countdown-ring"
-        >
-          <span className="fm-viewport-3d__refresh-countdown-core" />
-        </span>
-        <span className="fm-viewport-3d__refresh-countdown-copy">
-          <span className="fm-viewport-3d__refresh-countdown-title">
-            {display.title}
-          </span>
-          <span className="fm-viewport-3d__refresh-countdown-detail">
-            {display.detail}
-          </span>
+        />
+        <span className="fm-viewport-3d__refresh-countdown-detail">
+          {display.detail}
         </span>
       </span>
     );

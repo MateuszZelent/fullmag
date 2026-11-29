@@ -15,12 +15,20 @@
 #include "cpu/mfem/runtime/mpi_init.hpp"
 #include "fem_common.hpp"
 #include "gpu/cuda/demag_fem_bem/fem_bem_kernels.hpp"
+#include "gpu/cuda/demag_poisson/cudss_direct_solver.hpp"
 #include "gpu/cuda/demag_poisson/demag_kernels.hpp"
+#include "gpu/cuda/demag_poisson/hypre_residual_certification.hpp"
+#include "gpu/cuda/demag_poisson/hypre_stream_interop.hpp"
+#include "gpu/cuda/demag_poisson/hypre_validation_policy.hpp"
+#include "gpu/cuda/demag_poisson/stage_compute.hpp"
 #include "gpu/cuda/fields/vector_field_kernels.hpp"
+#include "gpu/cuda/integrators/rk/rk_fsal_policy.hpp"
 #include "gpu/cuda/reductions/reduction_kernels.hpp"
 #include "gpu/cuda/runtime/execution_receipt.hpp"
 #include "gpu/cuda/runtime/hypre_device_policy.hpp"
+#include "gpu/cuda/runtime/performance_counters.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
+#include "gpu/cuda/transfer/transfer_audit.hpp"
 #include "frequency_domain/canonical_digest.hpp"
 
 #if FULLMAG_HAS_MFEM_STACK
@@ -28,6 +36,7 @@
 #endif
 
 #if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+#include <HYPRE_parcsr_ls.h>
 #include <HYPRE_utilities.h>
 #endif
 
@@ -192,6 +201,8 @@ bool copy_sparse_matrix_to_device_scalar(
 
 void destroy_linear_system(GpuFemBemLinearSystem &system)
 {
+    // Release cuDSS handles before tearing down the borrowed HYPRE stream.
+    system.direct_solver.reset();
 #if defined(MFEM_USE_MPI)
     system.solver.reset();
     system.preconditioner.reset();
@@ -205,11 +216,74 @@ void destroy_linear_system(GpuFemBemLinearSystem &system)
 #endif
 
 #if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
-void configure_amg(mfem::HypreBoomerAMG &amg, const Context &ctx)
+bool read_hypre_fem_bem_amg_coarse_relax_type(
+    HYPRE_Solver amgraw,
+    HYPRE_Int &relax_type,
+    std::string &error)
+{
+    relax_type = -1;
+    const HYPRE_Int prior_status = HYPRE_GetError();
+    if ((prior_status & ~HYPRE_ERROR_CONV) != 0) {
+        error = "HYPRE_BoomerAMGGetCycleRelaxType found pre-existing HYPRE status " +
+            std::to_string(static_cast<int>(prior_status));
+        return false;
+    }
+    HYPRE_Int observed_relax_type = -1;
+    const HYPRE_Int status =
+        HYPRE_BoomerAMGGetCycleRelaxType(amgraw, &observed_relax_type, 3);
+    const HYPRE_Int current_status = HYPRE_GetError();
+    const HYPRE_Int new_status = current_status & ~prior_status;
+    const HYPRE_Int unexpected_status = status & ~(prior_status & HYPRE_ERROR_CONV);
+    if (unexpected_status != 0 || new_status != 0) {
+        error = "HYPRE_BoomerAMGGetCycleRelaxType failed for GPU FEM/BEM demag coarse cycle: status=" +
+            std::to_string(static_cast<int>(status)) +
+            " current=" + std::to_string(static_cast<int>(current_status)) +
+            " new=" + std::to_string(static_cast<int>(new_status));
+        return false;
+    }
+    relax_type = observed_relax_type;
+    return true;
+}
+
+bool validate_fem_bem_amg_coarse_relax_type(
+    HYPRE_Solver amgraw,
+    std::string &error)
+{
+    HYPRE_Int relax_type = -1;
+    if (!read_hypre_fem_bem_amg_coarse_relax_type(amgraw, relax_type, error)) {
+        return false;
+    }
+    if (relax_type != 18) {
+        error =
+            "GPU FEM/BEM demag AMG coarse cycle must use relax type 18; "
+            "HYPRE reports " +
+            std::to_string(static_cast<int>(relax_type));
+        return false;
+    }
+    return true;
+}
+
+bool configure_amg(
+    mfem::HypreBoomerAMG &amg,
+    const Context &ctx,
+    std::string &error)
 {
     const auto &policy = ctx.demag.amg_policy;
     amg.SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
     amg.SetRelaxType(policy.relax_type);
+    const HYPRE_Solver amgraw = amg;
+    const HYPRE_Int cycle_relax_status =
+        HYPRE_BoomerAMGSetCycleRelaxType(amgraw, 18, 3);
+    if (cycle_relax_status != 0) {
+        error =
+            "HYPRE_BoomerAMGSetCycleRelaxType failed for GPU FEM/BEM demag "
+            "coarse cycle with status " +
+            std::to_string(static_cast<int>(cycle_relax_status));
+        return false;
+    }
+    if (!validate_fem_bem_amg_coarse_relax_type(amgraw, error)) {
+        return false;
+    }
     amg.SetCoarsening(policy.coarsening);
     amg.SetInterpolation(policy.interpolation);
     amg.SetAggressiveCoarsening(policy.aggressive_coarsening);
@@ -219,6 +293,7 @@ void configure_amg(mfem::HypreBoomerAMG &amg, const Context &ctx)
     if (policy.max_levels_is_set) {
         amg.SetMaxLevels(policy.max_levels);
     }
+    return true;
 }
 
 bool initialize_linear_system(
@@ -226,6 +301,7 @@ bool initialize_linear_system(
     const mfem::SparseMatrix &operator_matrix,
     double *rhs_device,
     double *solution_device,
+    std::shared_ptr<GpuDemagCudssDirectSolver> direct_solver,
     GpuFemBemLinearSystem &system,
     std::string &error)
 {
@@ -264,10 +340,19 @@ bool initialize_linear_system(
         global_rows,
         system.row_starts);
 
+    if (direct_solver != nullptr) {
+        system.direct_solver = std::move(direct_solver);
+        system.solver_setup_count = 1u;
+        system.solver_setup_complete = true;
+        return true;
+    }
+
     switch (ctx.demag.solver.preconditioner) {
     case FULLMAG_FEM_PRECONDITIONER_AMG: {
         auto amg = std::make_unique<mfem::HypreBoomerAMG>(*system.A_par);
-        configure_amg(*amg, ctx);
+        if (!configure_amg(*amg, ctx, error)) {
+            return false;
+        }
         system.preconditioner = std::move(amg);
         break;
     }
@@ -283,10 +368,12 @@ bool initialize_linear_system(
         return false;
     }
 
+    const double solver_tol =
+        certification_solver_tolerance(ctx.demag.solver.relative_tolerance);
     if (ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES) {
         auto gmres = std::make_unique<mfem::HypreGMRES>(fullmag_serial_comm());
         gmres->iterative_mode = true;
-        gmres->SetTol(ctx.demag.solver.relative_tolerance);
+        gmres->SetTol(solver_tol);
         if (ctx.demag.solver.has_absolute_tolerance &&
             ctx.demag.solver.absolute_tolerance > 0.0) {
             gmres->SetAbsTol(ctx.demag.solver.absolute_tolerance);
@@ -300,7 +387,7 @@ bool initialize_linear_system(
     } else if (ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_CG) {
         auto pcg = std::make_unique<mfem::HyprePCG>(fullmag_serial_comm());
         pcg->iterative_mode = true;
-        pcg->SetTol(ctx.demag.solver.relative_tolerance);
+        pcg->SetTol(solver_tol);
         if (ctx.demag.solver.has_absolute_tolerance &&
             ctx.demag.solver.absolute_tolerance > 0.0) {
             pcg->SetAbsTol(ctx.demag.solver.absolute_tolerance);
@@ -309,12 +396,24 @@ bool initialize_linear_system(
         pcg->SetPrintLevel(static_cast<int>(ctx.demag.solver.print_level));
         pcg->SetOperator(*system.A_par);
         pcg->SetPreconditioner(*system.preconditioner);
+        // Set true Euclidean 2-norm residual after operator/preconditioner
+        // binding so HYPRE reports ||b - A x||_2 / ||b||_2 directly and
+        // converged hot stages do not require a redundant post-solve SpMV.
+        if (HYPRE_PCGSetTwoNorm(static_cast<HYPRE_Solver>(*pcg), 1) != 0) {
+            error = "HYPRE_PCGSetTwoNorm failed for strict FEM GPU Fredkin-Koehler PCG solver";
+            return false;
+        }
         system.solver = std::move(pcg);
     } else {
         error = "strict FEM GPU Fredkin-Koehler requested an unsupported linear solver";
         return false;
     }
     system.solver->Setup(*system.b_par, *system.x_par);
+    if (ctx.demag.solver.preconditioner == FULLMAG_FEM_PRECONDITIONER_AMG &&
+        !validate_fem_bem_amg_coarse_relax_type(
+            static_cast<HYPRE_Solver>(*system.preconditioner), error)) {
+        return false;
+    }
     system.solver_setup_count = 1u;
     system.solver_setup_complete = true;
     return true;
@@ -326,12 +425,25 @@ bool configure_solver_initial_iterate(
     bool reset_initial_solution,
     std::string &error)
 {
+    if (system.direct_solver != nullptr) {
+        return true;
+    }
     if (system.solver == nullptr) {
         error = "strict FEM GPU Fredkin-Koehler scalar solver is not initialized";
         return false;
     }
+    const double solver_tol =
+        certification_solver_tolerance(ctx.demag.solver.relative_tolerance);
+    const double abs_tol =
+        (ctx.demag.solver.has_absolute_tolerance &&
+         ctx.demag.solver.absolute_tolerance > 0.0)
+            ? ctx.demag.solver.absolute_tolerance
+            : 0.0;
     if (ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES) {
         auto *gmres = static_cast<mfem::HypreGMRES *>(system.solver.get());
+        gmres->SetTol(solver_tol);
+        gmres->SetAbsTol(abs_tol);
+        gmres->SetMaxIter(static_cast<int>(ctx.demag.solver.max_iterations));
         if (reset_initial_solution) {
             gmres->SetZeroInitialIterate();
         } else {
@@ -341,6 +453,9 @@ bool configure_solver_initial_iterate(
     }
     if (ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_CG) {
         auto *pcg = static_cast<mfem::HyprePCG *>(system.solver.get());
+        pcg->SetTol(solver_tol);
+        pcg->SetAbsTol(abs_tol);
+        pcg->SetMaxIter(static_cast<int>(ctx.demag.solver.max_iterations));
         if (reset_initial_solution) {
             pcg->SetZeroInitialIterate();
         } else {
@@ -356,44 +471,60 @@ void read_solver_statistics(
     const Context &ctx,
     GpuFemBemLinearSystem &system,
     int &iterations,
+    double &reported_residual,
     bool &reported_converged)
 {
     iterations = 0;
+    reported_residual = 0.0;
     reported_converged = false;
+    if (system.direct_solver != nullptr) {
+        iterations = 1;
+        reported_converged = true;
+        return;
+    }
+    mfem::real_t raw_residual = 0.0;
     if (ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES) {
         auto *gmres = static_cast<mfem::HypreGMRES *>(system.solver.get());
         gmres->GetNumIterations(iterations);
+        gmres->GetFinalResidualNorm(raw_residual);
         HYPRE_Int converged = 0;
         HYPRE_GMRESGetConverged(static_cast<HYPRE_Solver>(*gmres), &converged);
         reported_converged = converged != 0;
     } else {
         auto *pcg = static_cast<mfem::HyprePCG *>(system.solver.get());
         pcg->GetNumIterations(iterations);
+        pcg->GetFinalResidualNorm(raw_residual);
         HYPRE_Int converged = 0;
         HYPRE_PCGGetConverged(static_cast<HYPRE_Solver>(*pcg), &converged);
         reported_converged = converged != 0;
     }
+    reported_residual = static_cast<double>(raw_residual);
 }
 
 bool solve_linear_system(
     Context &ctx,
+    GpuDemagFemBemWorkspace &workspace,
     GpuFemBemLinearSystem &system,
+    const double *rhs_device,
+    double *solution_device,
     bool reset_initial_solution,
+    bool force_independent_certification,
     cudaStream_t stream,
     uint64_t &iterations_out,
     double &relative_residual_out,
     std::string &error)
 {
-    if (!system.solver_setup_complete || system.solver == nullptr ||
+    const bool direct = system.direct_solver != nullptr;
+    if (!system.solver_setup_complete ||
+        (!direct && system.solver == nullptr) ||
         system.A_par == nullptr || system.b_par == nullptr ||
-        system.x_par == nullptr || system.residual == nullptr) {
-        error = "strict FEM GPU Fredkin-Koehler solve requires a completed Hypre setup";
-        return false;
-    }
-    if (!cuda_ok(
-            cudaStreamSynchronize(stream),
-            "synchronize Fredkin-Koehler RHS before Hypre",
-            error)) {
+        system.x_par == nullptr || system.residual == nullptr ||
+        rhs_device == nullptr || solution_device == nullptr ||
+        !workspace.stream_interop.ready ||
+        workspace.stream_interop.hypre_stream == nullptr) {
+        error = direct
+            ? "strict FEM GPU Fredkin-Koehler direct solve requires a completed cuDSS setup and HYPRE stream interop"
+            : "strict FEM GPU Fredkin-Koehler solve requires a completed Hypre setup and stream interop";
         return false;
     }
     if (!configure_solver_initial_iterate(
@@ -401,43 +532,122 @@ bool solve_linear_system(
         return false;
     }
     system.b_par->HypreWrite();
-    if (reset_initial_solution) {
+    if (reset_initial_solution || direct) {
         system.x_par->HypreWrite();
     } else {
         system.x_par->HypreReadWrite();
     }
-    system.solver->Mult(*system.b_par, *system.x_par);
-    system.A_par->Mult(*system.x_par, *system.residual);
-    system.residual->Add(-1.0, *system.b_par);
-    const double absolute_residual = system.residual->Norml2();
-    const double rhs_norm = system.b_par->Norml2();
-    const double relative_residual = rhs_norm > 0.0
-        ? absolute_residual / rhs_norm
-        : absolute_residual;
+    if (!hypre_wait_for_fullmag(workspace.stream_interop, stream, error)) {
+        return false;
+    }
+    ctx.poisson_demag.event_wait_count = workspace.stream_interop.event_wait_count;
+    ctx.poisson_demag.event_wait_count_current_step += 1u;
+    if (direct) {
+        // Pin cuDSS onto the borrowed HYPRE stream so any optional certification
+        // A_par->Mult follows in-order without an extra cross-stream event.
+        if (!solve_demag_cudss_direct(
+                *system.direct_solver,
+                workspace.stream_interop.hypre_stream,
+                rhs_device,
+                solution_device,
+                error)) {
+            return false;
+        }
+    } else {
+        system.solver->Mult(*system.b_par, *system.x_par);
+    }
+    if (!fullmag_wait_for_hypre(workspace.stream_interop, stream, error)) {
+        return false;
+    }
+    ctx.poisson_demag.event_wait_count = workspace.stream_interop.event_wait_count;
+    ctx.poisson_demag.event_wait_count_current_step += 1u;
+    ctx.poisson_demag.global_sync_count = workspace.stream_interop.global_sync_count;
+
     int iterations = 0;
+    double reported_residual = 0.0;
     bool reported_converged = false;
-    read_solver_statistics(ctx, system, iterations, reported_converged);
+    read_solver_statistics(ctx, system, iterations, reported_residual, reported_converged);
+
+    const bool strict_audit = demag_gpu_strict_residual_certification_requested();
+    const bool solver_residual_suspicious =
+        !direct &&
+        (!std::isfinite(reported_residual) ||
+         reported_residual < 0.0 ||
+         reported_residual > ctx.demag.solver.relative_tolerance);
+    const bool force_independent_validation =
+        strict_audit || force_independent_certification || solver_residual_suspicious;
+    const auto validation_needs = resolve_hypre_residual_validation_needs(
+        reported_converged,
+        ctx.demag.solver.has_absolute_tolerance != 0,
+        force_independent_validation);
+
+    bool residual_independently_certified = false;
+    double rhs_norm = 0.0;
+    double absolute_residual = 0.0;
+    double relative_residual = direct ? 0.0 : reported_residual;
+    if (validation_needs.rhs_norm) {
+        GpuDemagResidualCertInput cert_input{};
+        cert_input.label = "GPU FEM/BEM demag";
+        cert_input.A_par = system.A_par.get();
+        cert_input.b_par = system.b_par.get();
+        cert_input.x_par = system.x_par.get();
+        cert_input.residual = system.residual.get();
+        cert_input.scratch = &workspace.validation_scratch;
+        cert_input.compute_independent_residual = validation_needs.independent_residual;
+        cert_input.rows = static_cast<int>(system.rows);
+        cert_input.stream = workspace.stream_interop.hypre_stream;
+
+        GpuDemagResidualCertOutput cert_output{};
+        const bool certified =
+            certify_gpu_hypre_demag_residual(cert_input, cert_output, error);
+        if (cert_output.control_fence_count > 0u) {
+            record_device_control_scalar_to_host(
+                ctx.transfer_audit.audit, cert_output.control_d2h_bytes);
+            GpuPerformanceCounterDelta readback_delta{};
+            readback_delta.control_fences = cert_output.control_fence_count;
+            readback_delta.control_d2h_bytes = cert_output.control_d2h_bytes;
+            gpu_performance_note(ctx.gpu_state.performance_counters, readback_delta);
+            if (std::isfinite(cert_output.rhs_norm)) {
+                GpuPerformanceCounterDelta rhs_delta{};
+                rhs_delta.demag_rhs_norm_evaluations = 1;
+                rhs_delta.demag_rhs_norm_sum = cert_output.rhs_norm;
+                gpu_performance_note(ctx.gpu_state.performance_counters, rhs_delta);
+            }
+        }
+        if (!certified) {
+            return false;
+        }
+        rhs_norm = cert_output.rhs_norm;
+        if (cert_output.computed_independent_residual) {
+            absolute_residual = cert_output.absolute_residual;
+            relative_residual = rhs_norm > 0.0
+                ? absolute_residual / rhs_norm
+                : absolute_residual;
+            residual_independently_certified = true;
+        }
+    }
+
     DemagLinearSolveResult result;
-    result.solver_kind = ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES
-        ? "gpu_fem_bem/gmres"
-        : "gpu_fem_bem/cg";
+    result.solver_kind = direct
+        ? "gpu_fem_bem_cudss/direct"
+        : (ctx.demag.solver.solver == FULLMAG_FEM_LINEAR_SOLVER_GMRES
+               ? "gpu_fem_bem/gmres"
+               : "gpu_fem_bem/cg");
     result.solver_reported_converged = reported_converged;
-    result.residual_independently_certified = std::isfinite(absolute_residual);
+    result.residual_independently_certified = residual_independently_certified;
     result.iterations = iterations;
     result.relative_residual = relative_residual;
-    result.has_absolute_residual = true;
-    result.absolute_residual = absolute_residual;
+    result.has_absolute_residual =
+        validation_needs.rhs_norm &&
+        (residual_independently_certified || ctx.demag.solver.has_absolute_tolerance != 0);
+    result.absolute_residual = result.has_absolute_residual
+        ? (residual_independently_certified ? absolute_residual : relative_residual * rhs_norm)
+        : 0.0;
     result.relative_tolerance = ctx.demag.solver.relative_tolerance;
     result.has_absolute_tolerance = ctx.demag.solver.has_absolute_tolerance != 0;
     result.absolute_tolerance = ctx.demag.solver.absolute_tolerance;
     result.max_iterations = ctx.demag.solver.max_iterations;
     if (!validate_demag_linear_solve_result(result, error)) {
-        return false;
-    }
-    if (!cuda_ok(
-            cudaStreamSynchronize(stream),
-            "synchronize Fredkin-Koehler potential after Hypre",
-            error)) {
         return false;
     }
     iterations_out = static_cast<uint64_t>(std::max(0, iterations));
@@ -446,7 +656,7 @@ bool solve_linear_system(
         gpu_execution_receipt_note_device(
             ctx.gpu_state.execution_receipt,
             FEM_GPU_OPERATOR_DEMAG_SOLVE |
-                FEM_GPU_OPERATOR_PRECONDITIONER);
+                (direct ? FEM_GPU_OPERATOR_DIRECT_SOLVE : FEM_GPU_OPERATOR_PRECONDITIONER));
     }
     return true;
 }
@@ -501,7 +711,15 @@ bool build_source_operators(
 
 void destroy_gpu_workspace(GpuDemagFemBemWorkspace &workspace)
 {
+#if FULLMAG_HAS_MFEM_STACK
+    destroy_linear_system(workspace.u1_system);
+    destroy_linear_system(workspace.u2_system);
+#endif
 #if FULLMAG_HAS_CUDA_RUNTIME
+    gpu_demag_predictor_destroy(workspace.u1_predictor);
+    gpu_demag_predictor_destroy(workspace.u2_predictor);
+    fullmag_cuda_demag_validation_scratch_destroy(workspace.validation_scratch);
+    destroy_hypre_stream_interop(workspace.stream_interop);
     free_array(workspace.d_boundary_nodes);
     free_array(workspace.d_boundary_global_to_row);
     free_array(workspace.d_boundary_tdofs);
@@ -515,10 +733,6 @@ void destroy_gpu_workspace(GpuDemagFemBemWorkspace &workspace)
     free_array(workspace.d_far_u);
     free_array(workspace.d_far_v);
     destroy_scalar_operator(workspace.dirichlet_matrix);
-#endif
-#if FULLMAG_HAS_MFEM_STACK
-    destroy_linear_system(workspace.u1_system);
-    destroy_linear_system(workspace.u2_system);
 #endif
     destroy_demag_poisson_operators(workspace.source_operators);
     workspace = {};
@@ -564,6 +778,7 @@ bool gpu_demag_fem_bem_initialize(Context &ctx, std::string &error)
         error = "strict FEM GPU Fredkin-Koehler does not support periodic body meshes";
         return false;
     }
+    ensure_mpi_initialized();
     mfem::Hypre::Init();
     mfem::Hypre::InitDevice();
     const HypreDevicePolicySnapshot hypre_policy =
@@ -642,6 +857,12 @@ bool gpu_demag_fem_bem_initialize(Context &ctx, std::string &error)
                 "cudaMalloc/upload Fredkin-Koehler boundary nodes",
                 error) ||
             !upload_array(
+                workspace->d_boundary_tdofs,
+                workspace->boundary_tdofs,
+                device_bytes,
+                "cudaMalloc/upload Fredkin-Koehler boundary true DOFs",
+                error) ||
+            !upload_array(
                 workspace->d_boundary_global_to_row,
                 workspace->boundary_global_to_row,
                 device_bytes,
@@ -704,11 +925,52 @@ bool gpu_demag_fem_bem_initialize(Context &ctx, std::string &error)
             destroy_gpu_workspace(*workspace);
             return false;
         }
+        if (!initialize_hypre_stream_interop(workspace->stream_interop, error) ||
+            !cuda_ok(
+                fullmag_cuda_demag_validation_scratch_init(
+                    workspace->validation_scratch),
+                "allocate Fredkin-Koehler validation norm scratch",
+                error)) {
+            destroy_gpu_workspace(*workspace);
+            return false;
+        }
+        std::shared_ptr<GpuDemagCudssDirectSolver> u1_direct_solver;
+        std::shared_ptr<GpuDemagCudssDirectSolver> u2_direct_solver;
+        GpuDemagCudssDirectStats u1_direct_stats{};
+        GpuDemagCudssDirectStats u2_direct_stats{};
+        GpuDemagCudssResolution cudss_resolution{};
+        const bool cudss_pair_ok = try_initialize_fem_bem_cudss_pair(
+            ctx.poisson_demag.gpu_solver_strategy,
+            *cpu_workspace->neumann_op,
+            *cpu_workspace->dirichlet_op,
+            u1_direct_solver,
+            u2_direct_solver,
+            u1_direct_stats,
+            u2_direct_stats,
+            cudss_resolution,
+            error);
+        workspace->cudss_resolution = cudss_resolution;
+        ctx.poisson_demag.gpu_cudss_resolution = cudss_resolution;
+        if (!cudss_pair_ok) {
+            destroy_gpu_workspace(*workspace);
+            return false;
+        }
+        if ((u1_direct_solver != nullptr) != (u2_direct_solver != nullptr)) {
+            u1_direct_solver.reset();
+            u2_direct_solver.reset();
+            destroy_gpu_workspace(*workspace);
+            error = "strict FEM GPU Fredkin-Koehler cuDSS pair resolver returned mismatched solver handles";
+            return false;
+        }
+        if (u1_direct_solver != nullptr && u2_direct_solver != nullptr) {
+            device_bytes += u1_direct_stats.device_bytes + u2_direct_stats.device_bytes;
+        }
         if (!initialize_linear_system(
                 ctx,
                 *cpu_workspace->neumann_op,
                 gpu.demag_poisson.poisson_rhs,
                 workspace->d_u1_solution,
+                std::move(u1_direct_solver),
                 workspace->u1_system,
                 error) ||
             !initialize_linear_system(
@@ -716,6 +978,7 @@ bool gpu_demag_fem_bem_initialize(Context &ctx, std::string &error)
                 *cpu_workspace->dirichlet_op,
                 gpu.demag_poisson.poisson_rhs,
                 gpu.demag_poisson.poisson_solution,
+                std::move(u2_direct_solver),
                 workspace->u2_system,
                 error)) {
             destroy_gpu_workspace(*workspace);
@@ -826,12 +1089,132 @@ const char *gpu_demag_fem_bem_operator_mode(const Context &ctx)
     return gpu_demag_fem_bem_ready(ctx) ? "device_hypre_fem_bem" : "unsupported";
 }
 
+bool gpu_demag_fem_bem_amg_coarse_relax_type(
+    const Context &ctx,
+    std::int32_t &relax_type,
+    std::string &error)
+{
+    relax_type = -1;
+#if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+    if (!ctx.gpu_state.device.lifecycle.allocated ||
+        ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM ||
+        ctx.demag.solver.preconditioner != FULLMAG_FEM_PRECONDITIONER_AMG) {
+        return true;
+    }
+    const auto *cpu_workspace = demag_fem_bem_workspace(const_cast<Context &>(ctx));
+    if (cpu_workspace == nullptr || !cpu_workspace->gpu_workspace_ready) {
+        return true;
+    }
+    const auto *workspace = static_cast<const GpuDemagFemBemWorkspace *>(
+        cpu_workspace->gpu_workspace);
+    if (workspace == nullptr || !workspace->ready) {
+        return true;
+    }
+    if (workspace->u1_system.direct_solver != nullptr ||
+        workspace->u2_system.direct_solver != nullptr) {
+        return true; // No AMG under cuDSS direct solve: report no observation.
+    }
+    if (workspace->u1_system.preconditioner == nullptr ||
+        workspace->u2_system.preconditioner == nullptr) {
+        error = "GPU FEM/BEM demag AMG context is marked initialized but has no "
+            "ready Hypre preconditioner";
+        return false;
+    }
+    const auto *u1_amg = dynamic_cast<const mfem::HypreBoomerAMG *>(
+        workspace->u1_system.preconditioner.get());
+    const auto *u2_amg = dynamic_cast<const mfem::HypreBoomerAMG *>(
+        workspace->u2_system.preconditioner.get());
+    if (u1_amg == nullptr || u2_amg == nullptr) {
+        error = "GPU FEM/BEM demag AMG context is marked ready with a non-AMG "
+            "Hypre preconditioner";
+        return false;
+    }
+    HYPRE_Int u1_relax_type = -1;
+    HYPRE_Int u2_relax_type = -1;
+    if (!read_hypre_fem_bem_amg_coarse_relax_type(
+            static_cast<HYPRE_Solver>(*u1_amg), u1_relax_type, error) ||
+        !read_hypre_fem_bem_amg_coarse_relax_type(
+            static_cast<HYPRE_Solver>(*u2_amg), u2_relax_type, error)) {
+        return false;
+    }
+    if (u1_relax_type != u2_relax_type) {
+        error = "GPU FEM/BEM demag AMG coarse cycle mismatch between u1 (" +
+            std::to_string(static_cast<int>(u1_relax_type)) + ") and u2 (" +
+            std::to_string(static_cast<int>(u2_relax_type)) + ")";
+        return false;
+    }
+    relax_type = static_cast<std::int32_t>(u1_relax_type);
+#else
+    (void)ctx;
+    (void)error;
+#endif
+    return true;
+}
+
+GpuDemagPoissonLinearSolver gpu_demag_fem_bem_linear_solver(
+    const Context &ctx)
+{
+#if FULLMAG_HAS_MFEM_STACK
+    if (!ctx.demag.enabled ||
+        ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM) {
+        return GpuDemagPoissonLinearSolver::Unavailable;
+    }
+    const auto *cpu_workspace = demag_fem_bem_workspace(const_cast<Context &>(ctx));
+    if (cpu_workspace == nullptr || !cpu_workspace->gpu_workspace_ready) {
+        return GpuDemagPoissonLinearSolver::Unavailable;
+    }
+    const auto *workspace = static_cast<const GpuDemagFemBemWorkspace *>(
+        cpu_workspace->gpu_workspace);
+    if (workspace == nullptr || !workspace->ready) {
+        return GpuDemagPoissonLinearSolver::Unavailable;
+    }
+    return (workspace->u1_system.direct_solver != nullptr &&
+            workspace->u2_system.direct_solver != nullptr)
+        ? GpuDemagPoissonLinearSolver::CudssDirect
+        : GpuDemagPoissonLinearSolver::HypreKrylov;
+#else
+    (void)ctx;
+    return GpuDemagPoissonLinearSolver::Unavailable;
+#endif
+}
+
+bool gpu_demag_fem_bem_cudss_resolution(
+    const Context &ctx,
+    GpuDemagCudssResolution &resolution)
+{
+    resolution = GpuDemagCudssResolution{};
+#if FULLMAG_HAS_MFEM_STACK
+    if (!ctx.demag.enabled ||
+        ctx.poisson_demag.gpu_demag_mode != FULLMAG_FEM_GPU_DEMAG_DEVICE_HYPRE_FEM_BEM) {
+        return false;
+    }
+    const auto *cpu_workspace = demag_fem_bem_workspace(const_cast<Context &>(ctx));
+    if (cpu_workspace == nullptr || !cpu_workspace->gpu_workspace_ready) {
+        return false;
+    }
+    const auto *workspace = static_cast<const GpuDemagFemBemWorkspace *>(
+        cpu_workspace->gpu_workspace);
+    if (workspace == nullptr || !workspace->ready) {
+        return false;
+    }
+    resolution = workspace->cudss_resolution;
+    return true;
+#else
+    (void)ctx;
+    return false;
+#endif
+}
+
 bool compute_device_demag_fem_bem_for_device_stage(
     Context &ctx,
     const FemGpuComponentField &m,
     void *raw_stream,
     bool reset_initial_solution,
     bool field_and_recovered_energy,
+    uint32_t purpose,
+    bool has_stage_time,
+    double stage_time_s,
+    double step_dt_s,
     std::string &reason)
 {
 #if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
@@ -867,6 +1250,34 @@ bool compute_device_demag_fem_bem_for_device_stage(
         return false;
     }
     const int boundary_rows = static_cast<int>(workspace->boundary_nodes_count);
+    const bool is_direct =
+        workspace->u1_system.direct_solver != nullptr &&
+        workspace->u2_system.direct_solver != nullptr;
+    const bool is_rk_stage_purpose =
+        purpose == static_cast<uint32_t>(GpuDemagSolvePurpose::IntermediateRkStage) ||
+        purpose == static_cast<uint32_t>(GpuDemagSolvePurpose::EndpointRkStage);
+    const bool force_independent_certification = is_direct
+        ? (purpose == static_cast<uint32_t>(GpuDemagSolvePurpose::ValidationOracle))
+        : (purpose == static_cast<uint32_t>(GpuDemagSolvePurpose::ValidationOracle) ||
+           purpose == static_cast<uint32_t>(GpuDemagSolvePurpose::ObservableRefresh));
+    const uint64_t current_invalidation_epoch =
+        gpu.demag_predictor_invalidation_epoch;
+    if (workspace->predictor_invalidation_epoch != current_invalidation_epoch) {
+        gpu_demag_predictor_invalidate(workspace->u1_predictor);
+        gpu_demag_predictor_invalidate(workspace->u2_predictor);
+        workspace->predictor_invalidation_epoch = current_invalidation_epoch;
+    }
+    const bool effective_reset_initial_solution =
+        reset_initial_solution ||
+        ctx.poisson_demag.fresh_initial_guess_required ||
+        cpu_workspace->fresh_initial_guess_required;
+    const bool predictor_eligible =
+        !is_direct &&
+        is_rk_stage_purpose &&
+        !effective_reset_initial_solution &&
+        gpu_rk_rhs_allows_fsal_k0_reuse(ctx);
+    const uint64_t predictor_signature =
+        predictor_eligible && has_stage_time ? gpu_rk_fsal_operator_signature(ctx) : 0u;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(raw_stream);
     fullmag_cuda_demag_rhs_csr(
         workspace->source_operators.rhs.d_row_offsets,
@@ -891,7 +1302,7 @@ bool compute_device_demag_fem_bem_for_device_stage(
     if (!cuda_ok(cudaGetLastError(), "launch Fredkin-Koehler gauge zero", reason)) {
         return false;
     }
-    if (reset_initial_solution &&
+    if (effective_reset_initial_solution &&
         !cuda_ok(
             cudaMemsetAsync(
                 workspace->d_u1_solution,
@@ -902,14 +1313,60 @@ bool compute_device_demag_fem_bem_for_device_stage(
             reason)) {
         return false;
     }
+    if (!is_direct) {
+        if (!predictor_eligible) {
+            gpu_demag_predictor_invalidate(workspace->u1_predictor);
+            gpu_demag_predictor_invalidate(workspace->u2_predictor);
+        } else if (has_stage_time) {
+            bool u1_predicted = false;
+            if (!gpu_demag_predictor_apply_warm_start(
+                    workspace->u1_predictor,
+                    stage_time_s,
+                    step_dt_s,
+                    predictor_signature,
+                    workspace->d_u1_solution,
+                    static_cast<uint64_t>(scalar_rows),
+                    stream,
+                    u1_predicted,
+                    reason)) {
+                return false;
+            }
+            if (u1_predicted && !workspace->source_operators.ess_tdofs.empty()) {
+                fullmag_cuda_zero_indexed_values(
+                    workspace->d_u1_solution,
+                    workspace->source_operators.d_ess_tdofs,
+                    static_cast<int>(workspace->source_operators.ess_tdofs.size()),
+                    stream);
+                if (!cuda_ok(
+                        cudaGetLastError(),
+                        "launch Fredkin-Koehler u1 predictor gauge zero",
+                        reason)) {
+                    return false;
+                }
+            }
+        }
+    }
     if (!solve_linear_system(
             ctx,
+            *workspace,
             workspace->u1_system,
-            reset_initial_solution,
+            gpu.demag_poisson.poisson_rhs,
+            workspace->d_u1_solution,
+            effective_reset_initial_solution,
+            force_independent_certification,
             stream,
             workspace->u1_iterations,
             workspace->u1_residual,
             reason)) {
+        if (!is_direct) {
+            gpu_demag_predictor_invalidate(workspace->u1_predictor);
+            gpu_demag_predictor_invalidate(workspace->u2_predictor);
+            (void)cudaMemsetAsync(
+                workspace->d_u1_solution,
+                0,
+                static_cast<size_t>(scalar_rows) * sizeof(double),
+                stream);
+        }
         return false;
     }
     fullmag_cuda_fem_bem_apply(
@@ -943,7 +1400,7 @@ bool compute_device_demag_fem_bem_for_device_stage(
     if (!cuda_ok(cudaGetLastError(), "launch Fredkin-Koehler Dirichlet RHS", reason)) {
         return false;
     }
-    if (reset_initial_solution &&
+    if (effective_reset_initial_solution &&
         !cuda_ok(
             cudaMemsetAsync(
                 gpu.demag_poisson.poisson_solution,
@@ -954,15 +1411,47 @@ bool compute_device_demag_fem_bem_for_device_stage(
             reason)) {
         return false;
     }
+    if (predictor_eligible && has_stage_time) {
+        bool u2_predicted = false;
+        if (!gpu_demag_predictor_apply_warm_start(
+                workspace->u2_predictor,
+                stage_time_s,
+                step_dt_s,
+                predictor_signature,
+                gpu.demag_poisson.poisson_solution,
+                static_cast<uint64_t>(scalar_rows),
+                stream,
+                u2_predicted,
+                reason)) {
+            return false;
+        }
+    }
     if (!solve_linear_system(
             ctx,
+            *workspace,
             workspace->u2_system,
-            reset_initial_solution,
+            gpu.demag_poisson.poisson_rhs,
+            gpu.demag_poisson.poisson_solution,
+            effective_reset_initial_solution,
+            force_independent_certification,
             stream,
             workspace->u2_iterations,
             workspace->u2_residual,
             reason)) {
+        if (!is_direct) {
+            gpu_demag_predictor_invalidate(workspace->u1_predictor);
+            gpu_demag_predictor_invalidate(workspace->u2_predictor);
+            (void)cudaMemsetAsync(
+                gpu.demag_poisson.poisson_solution,
+                0,
+                static_cast<size_t>(scalar_rows) * sizeof(double),
+                stream);
+        }
         return false;
+    }
+    if (!is_direct && is_rk_stage_purpose && has_stage_time && std::isfinite(stage_time_s)) {
+        workspace->u1_predictor.last_solved_stage_time_s = stage_time_s;
+        workspace->u2_predictor.last_solved_stage_time_s = stage_time_s;
     }
     fullmag_cuda_fem_bem_combine_potentials(
         workspace->d_u1_solution,
@@ -1037,14 +1526,21 @@ bool compute_device_demag_fem_bem_for_device_stage(
                    reason)) {
         return false;
     }
+    cpu_workspace->fresh_initial_guess_required = false;
+    ctx.poisson_demag.fresh_initial_guess_required = false;
     ctx.poisson_demag.last_iterations = static_cast<int>(workspace->u2_iterations);
     ctx.poisson_demag.last_residual = workspace->u2_residual;
     ctx.poisson_demag.solves_current_step += 2u;
     note_successful_demag_linear_iterations(ctx.poisson_demag, workspace->u1_iterations);
     note_successful_demag_linear_iterations(ctx.poisson_demag, workspace->u2_iterations);
+    GpuPerformanceCounterDelta solve_work{};
+    solve_work.demag_solves = 2u;
+    solve_work.demag_iterations = workspace->u1_iterations + workspace->u2_iterations;
+    gpu_performance_note(ctx.gpu_state.performance_counters, solve_work);
     gpu.demag_poisson.last_evaluation_mode =
         field_and_recovered_energy ? 1u : 0u;
-    gpu.demag_poisson.last_evaluation_purpose = 0u;
+    gpu.demag_poisson.last_evaluation_purpose =
+        static_cast<std::uint8_t>(purpose);
     if (field_and_recovered_energy) {
         gpu.demag_poisson.field_and_energy_evaluation_count += 1u;
     } else {
@@ -1055,8 +1551,7 @@ bool compute_device_demag_fem_bem_for_device_stage(
             ctx.gpu_state.execution_receipt,
             FEM_GPU_OPERATOR_DEMAG_RHS |
                 FEM_GPU_OPERATOR_DEMAG_SOLVE |
-                FEM_GPU_OPERATOR_DEMAG_RECOVERY |
-                FEM_GPU_OPERATOR_PRECONDITIONER);
+                FEM_GPU_OPERATOR_DEMAG_RECOVERY);
     }
     return true;
 #else
@@ -1065,10 +1560,18 @@ bool compute_device_demag_fem_bem_for_device_stage(
     (void)raw_stream;
     (void)reset_initial_solution;
     (void)field_and_recovered_energy;
+    (void)purpose;
+    (void)has_stage_time;
+    (void)stage_time_s;
+    (void)step_dt_s;
     reason = "strict FEM GPU Fredkin-Koehler requires CUDA, MFEM MPI, and hypre device support";
     return false;
 #endif
 }
+
+static_assert(
+    static_cast<uint32_t>(GpuDemagSolvePurpose::ObservableRefresh) == 4u,
+    "fem_bem_dispatch.hpp inline overload must match GpuDemagSolvePurpose::ObservableRefresh");
 
 bool recover_device_demag_fem_bem_field_device(
     Context &ctx,
@@ -1114,6 +1617,87 @@ bool recover_device_demag_fem_bem_field_device(
     (void)raw_stream;
     reason = "strict FEM GPU Fredkin-Koehler observable recovery requires CUDA, MFEM MPI, and hypre";
     return false;
+#endif
+}
+
+bool gpu_demag_fem_bem_predictor_commit_accepted(
+    Context &ctx,
+    double endpoint_time_s,
+    uint64_t operator_signature,
+    void *raw_stream,
+    std::string &reason)
+{
+    reason.clear();
+#if FULLMAG_HAS_CUDA_RUNTIME && FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+    auto *cpu_workspace = demag_fem_bem_workspace(ctx);
+    if (cpu_workspace == nullptr || !cpu_workspace->gpu_workspace_ready ||
+        cpu_workspace->gpu_workspace == nullptr) {
+        return true;
+    }
+    auto *workspace = static_cast<GpuDemagFemBemWorkspace *>(
+        cpu_workspace->gpu_workspace);
+    if (!workspace->ready ||
+        workspace->u1_system.direct_solver != nullptr ||
+        workspace->u2_system.direct_solver != nullptr) {
+        return true;
+    }
+    const auto &gpu = ctx.gpu_state.device;
+    if (workspace->predictor_invalidation_epoch !=
+        ctx.gpu_state.device.demag_predictor_invalidation_epoch) {
+        gpu_demag_predictor_invalidate(workspace->u1_predictor);
+        gpu_demag_predictor_invalidate(workspace->u2_predictor);
+        workspace->predictor_invalidation_epoch =
+            ctx.gpu_state.device.demag_predictor_invalidation_epoch;
+    }
+    const uint64_t rows = workspace->u1_system.rows;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(raw_stream);
+    if (!gpu_demag_predictor_commit_accepted_potential(
+            workspace->u1_predictor,
+            workspace->d_u1_solution,
+            rows,
+            endpoint_time_s,
+            operator_signature,
+            stream,
+            reason)) {
+        gpu_demag_predictor_invalidate(workspace->u2_predictor);
+        return false;
+    }
+    if (!gpu_demag_predictor_commit_accepted_potential(
+            workspace->u2_predictor,
+            gpu.demag_poisson.poisson_solution,
+            rows,
+            endpoint_time_s,
+            operator_signature,
+            stream,
+            reason)) {
+        gpu_demag_predictor_invalidate(workspace->u1_predictor);
+        return false;
+    }
+    return true;
+#else
+    (void)ctx;
+    (void)endpoint_time_s;
+    (void)operator_signature;
+    (void)raw_stream;
+    return true;
+#endif
+}
+
+void gpu_demag_fem_bem_predictor_invalidate(Context &ctx) noexcept
+{
+#if FULLMAG_HAS_MFEM_STACK
+    auto *cpu_workspace = demag_fem_bem_workspace(ctx);
+    if (cpu_workspace == nullptr || cpu_workspace->gpu_workspace == nullptr) {
+        return;
+    }
+    auto *workspace = static_cast<GpuDemagFemBemWorkspace *>(
+        cpu_workspace->gpu_workspace);
+    gpu_demag_predictor_invalidate(workspace->u1_predictor);
+    gpu_demag_predictor_invalidate(workspace->u2_predictor);
+    workspace->predictor_invalidation_epoch =
+        ctx.gpu_state.device.demag_predictor_invalidation_epoch;
+#else
+    (void)ctx;
 #endif
 }
 

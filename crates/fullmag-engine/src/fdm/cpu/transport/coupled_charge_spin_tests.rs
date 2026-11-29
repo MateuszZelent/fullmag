@@ -137,10 +137,16 @@ fn m2_uses_block_preconditioning_and_requires_a_converged_picard_update() {
         .solve(CoupledChargeSpinSolverConfig::default(), None)
         .unwrap();
 
-    assert!(
-        solution.telemetry.picard_iterations >= 2,
-        "a cold state must not be accepted before its first nonlinear update is checked"
+    assert_eq!(
+        solution.telemetry.picard_iterations, 1,
+        "a converged linear block solve must not force a redundant second Picard sweep"
     );
+    assert_eq!(
+        solution.telemetry.convergence_reason,
+        "converged_true_block_residual_single_iteration_and_physical_balance"
+    );
+    assert!(solution.telemetry.scaled_charge_residual <= 1.0e-10);
+    assert!(solution.telemetry.scaled_spin_residual <= 1.0e-10);
     assert!(
         solution.telemetry.preconditioner_applications > 0,
         "the advertised block preconditioner must be applied by GMRES"
@@ -1034,7 +1040,7 @@ fn m2_picard_convergence_map_covers_reciprocal_and_hall_strengths() {
         let solution = problem
             .solve(CoupledChargeSpinSolverConfig::default(), None)
             .unwrap();
-        assert!(solution.telemetry.picard_iterations >= 2);
+        assert_eq!(solution.telemetry.picard_iterations, 1);
         assert_eq!(
             solution.telemetry.nonlinear_history.len(),
             solution.telemetry.picard_iterations
@@ -1042,10 +1048,25 @@ fn m2_picard_convergence_map_covers_reciprocal_and_hall_strengths() {
         let last = solution.telemetry.nonlinear_history.last().unwrap();
         assert!(last.scaled_charge_residual <= 1.0e-10);
         assert!(last.scaled_spin_residual <= 1.0e-10);
-        assert!(last.relative_charge_current_update <= 1.0e-9);
-        assert!(last.relative_spin_potential_update <= 1.0e-9);
         assert!(solution.telemetry.scaled_charge_residual <= 1.0e-10);
         assert!(solution.telemetry.scaled_spin_residual <= 1.0e-10);
+
+        let warm_start = CoupledChargeSpinWarmStart::from_solution(0, 0, &solution);
+        let warm = problem
+            .solve(CoupledChargeSpinSolverConfig::default(), Some(&warm_start))
+            .unwrap();
+        assert!(warm.telemetry.warm_start_used);
+        assert_eq!(warm.telemetry.picard_iterations, 1);
+        assert_eq!(warm.telemetry.linear_iterations, 0);
+        assert_eq!(
+            warm.telemetry.convergence_reason,
+            "converged_true_block_residual_picard_update_and_physical_balance"
+        );
+        assert!(warm.telemetry.relative_charge_current_update <= 1.0e-9);
+        assert!(warm.telemetry.relative_spin_potential_update <= 1.0e-9);
+        for (a, b) in solution.potential_volts.iter().zip(&warm.potential_volts) {
+            assert!((a - b).abs() <= 1.0e-12);
+        }
     }
 }
 
@@ -1286,5 +1307,124 @@ fn m2_homogeneous_gradient_rejects_charge_neumann_before_solve() {
             },
         );
         assert!(result.err().unwrap().to_string().contains("requires a voltage boundary"));
+    }
+}
+
+#[test]
+fn m2_multi_interface_o1_lookup_and_single_picard_converge_with_parity() {
+    let grid = GridShape {
+        nx: 4,
+        ny: 2,
+        nz: 1,
+    };
+    let count = grid.cell_count();
+    let mut fields = material(count);
+    let mut region_ids = vec![0u32; count];
+    for y in 0..grid.ny {
+        for x in 0..grid.nx {
+            let cell = grid.index(x, y, 0);
+            if x < 2 {
+                region_ids[cell] = 0;
+                fields.magnetic_active_mask[cell] = false;
+                fields.magnetization[cell] = [0.0, 0.0, 0.0];
+                fields.reciprocal[cell] = ReciprocalConstitutiveMaterial {
+                    sigma_s_per_m: 6.0,
+                    sigma_spin_s_per_m: 4.0,
+                    sigma_parallel_s_per_m: 6.0,
+                    sigma_perpendicular_s_per_m: 6.0,
+                    sigma_ahe_s_per_m: 0.0,
+                    polarization: 0.0,
+                    spin_hall_angle: 0.18,
+                };
+            } else {
+                region_ids[cell] = 1;
+                fields.magnetic_active_mask[cell] = true;
+                fields.magnetization[cell] = [0.0, 0.0, 1.0];
+                fields.reactions[cell].exchange_m = Some(1.2);
+                fields.reactions[cell].dephasing_m = Some(1.5);
+            }
+        }
+    }
+    let mut interfaces = Vec::new();
+    for y in 0..grid.ny {
+        let left = grid.index(1, y, 0);
+        let right = grid.index(2, y, 0);
+        interfaces.push(OrientedSpinInterface {
+            face: StructuredSpinFace {
+                axis: 0,
+                negative_cell: left,
+                positive_cell: right,
+            },
+            from_cell: left,
+            to_cell: right,
+            law: SpinInterfaceLaw::MixingConductance {
+                g_up_s_per_m2: 3.5,
+                g_down_s_per_m2: 1.5,
+                g_r_s_per_m2: 2.2,
+                g_i_s_per_m2: 0.4,
+                g_sml_s_per_m2: 0.0,
+                sml_reservoir: None,
+                magnetization: [0.0, 0.0, 1.0],
+            },
+        });
+    }
+    let target_cells: Vec<bool> = (0..count).map(|cell| region_ids[cell] == 1).collect();
+    let problem = CoupledChargeSpinProblem::new(
+        grid,
+        CellSize {
+            dx: 1.0,
+            dy: 1.0,
+            dz: 1.0,
+        },
+        fields,
+        None,
+        CoupledChargeSpinBoundaryConditions {
+            charge: ChargeBoundaryConditions {
+                x_min: ChargeBoundaryCondition::Voltage(1.0),
+                x_max: ChargeBoundaryCondition::Voltage(0.0),
+                ..Default::default()
+            },
+            spin: SpinBoundaryConditions {
+                x_min: SpinBoundaryCondition::SpinSink,
+                x_max: SpinBoundaryCondition::SpinSink,
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap()
+    .with_interfaces(region_ids, interfaces)
+    .unwrap()
+    .with_torque_targets(SpinTorqueTargets {
+        target_cells,
+        saturation_magnetization_a_per_m: vec![8.0e5; count],
+        gamma_e_rad_per_s_t: 1.760_859_630_23e11,
+    })
+    .unwrap();
+
+    let solution = problem
+        .solve(CoupledChargeSpinSolverConfig::default(), None)
+        .unwrap();
+    assert_eq!(solution.telemetry.picard_iterations, 1);
+    assert_eq!(
+        solution.telemetry.preconditioner,
+        "charge_scalar_spin_line_block_sweeps_v1"
+    );
+    assert!(solution.telemetry.charge_balance_relative <= 1.0e-10);
+    assert!(solution.telemetry.spin_balance_relative <= 1.0e-9);
+    assert_eq!(solution.interface_observations.len(), 2);
+
+    let warm_start = CoupledChargeSpinWarmStart::from_solution(0, 0, &solution);
+    let warm = problem
+        .solve(CoupledChargeSpinSolverConfig::default(), Some(&warm_start))
+        .unwrap();
+    assert_eq!(warm.telemetry.picard_iterations, 1);
+    assert_eq!(warm.telemetry.linear_iterations, 0);
+    for (a, b) in solution
+        .spin_potential_volts
+        .iter()
+        .flatten()
+        .zip(warm.spin_potential_volts.iter().flatten())
+    {
+        assert!((a - b).abs() <= 1.0e-10);
     }
 }

@@ -1,4 +1,5 @@
 #include "sparse_solver.hpp"
+#include "memory_policy.hpp"
 
 #include <cooperative_groups.h>
 
@@ -9,10 +10,12 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 
 namespace fullmag::fdm::gpu::transport::spin::sparse {
 namespace {
@@ -32,6 +35,8 @@ constexpr uint32_t kIntermediateSmoothingSweeps = 2;
 constexpr uint32_t kFineSmoothingSweeps = 2;
 constexpr uint32_t kCoarseChebyshevDegree = 128;
 constexpr double kJacobiWeight = 2.0 / 3.0;
+constexpr uint32_t kMaxZLineDepth = 16;
+constexpr double kZLineWeight = 0.8;
 
 enum Status : uint32_t {
     ok = 0,
@@ -396,67 +401,69 @@ __global__ void finalize_level_kernel(Level level) {
     }
 }
 
+__device__ double apply_fine_row(const Operator &op, const double *input,
+                                 uint64_t cells, uint64_t unknown) {
+    const uint32_t component = uint32_t(unknown / cells);
+    const uint64_t cell = unknown - uint64_t(component) * cells;
+    if (!op.active[cell]) return input[unknown];
+    double value = 0.0;
+    for (uint32_t column = 0; column < 3; ++column)
+        value += op.local_block_soa[(component * 3 + column) * cells + cell] *
+                 input[uint64_t(column) * cells + cell];
+    uint64_t x = 0, y = 0, z = 0;
+    coordinates(op.grid, cell, x, y, z);
+    const uint64_t coord[3]{x, y, z};
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+        if (coord[axis] > 0) {
+            uint64_t neighbor_coord[3]{x, y, z};
+            --neighbor_coord[axis];
+            const uint64_t neighbor = cell_index(op.grid, neighbor_coord[0],
+                                                 neighbor_coord[1],
+                                                 neighbor_coord[2]);
+            const double weight = fine_edge(op, axis, neighbor, cell);
+            value += weight * (input[unknown] -
+                               input[uint64_t(component) * cells + neighbor]);
+        }
+        if (coord[axis] + 1 < op.grid[axis]) {
+            uint64_t neighbor_coord[3]{x, y, z};
+            ++neighbor_coord[axis];
+            const uint64_t neighbor = cell_index(op.grid, neighbor_coord[0],
+                                                 neighbor_coord[1],
+                                                 neighbor_coord[2]);
+            const double weight = fine_edge(op, axis, cell, neighbor);
+            value += weight * (input[unknown] -
+                               input[uint64_t(component) * cells + neighbor]);
+        }
+    }
+    if (op.interface_row_offsets != nullptr) {
+        const uint64_t begin = op.interface_row_offsets[cell];
+        const uint64_t end = op.interface_row_offsets[cell + 1];
+        for (uint64_t entry = begin; entry < end; ++entry) {
+            const uint64_t neighbor = op.interface_columns[entry];
+            for (uint32_t column = 0; column < 3; ++column)
+                value += op.interface_blocks_soa[
+                             (component * 3 + column) *
+                                 op.interface_nonzeros +
+                             entry] *
+                         input[uint64_t(column) * cells + neighbor];
+        }
+    }
+    return value;
+}
+
 __device__ void apply_fine(const Operator &op, const double *input,
                            double *output, cg::grid_group grid_group) {
     const uint64_t cells = op.grid[0] * op.grid[1] * op.grid[2];
     const uint64_t unknowns = 3 * cells;
     for (uint64_t unknown = grid_group.thread_rank(); unknown < unknowns;
-         unknown += grid_group.size()) {
-        const uint32_t component = uint32_t(unknown / cells);
-        const uint64_t cell = unknown - uint64_t(component) * cells;
-        if (!op.active[cell]) {
-            output[unknown] = input[unknown];
-            continue;
-        }
-        double value = 0.0;
-        for (uint32_t column = 0; column < 3; ++column)
-            value += op.local_block_soa[(component * 3 + column) * cells + cell] *
-                     input[uint64_t(column) * cells + cell];
-        uint64_t x = 0, y = 0, z = 0;
-        coordinates(op.grid, cell, x, y, z);
-        const uint64_t coord[3]{x, y, z};
-        for (uint32_t axis = 0; axis < 3; ++axis) {
-            if (coord[axis] > 0) {
-                uint64_t neighbor_coord[3]{x, y, z};
-                --neighbor_coord[axis];
-                const uint64_t neighbor = cell_index(op.grid, neighbor_coord[0],
-                                                     neighbor_coord[1],
-                                                     neighbor_coord[2]);
-                const double weight = fine_edge(op, axis, neighbor, cell);
-                value += weight * (input[unknown] -
-                                   input[uint64_t(component) * cells + neighbor]);
-            }
-            if (coord[axis] + 1 < op.grid[axis]) {
-                uint64_t neighbor_coord[3]{x, y, z};
-                ++neighbor_coord[axis];
-                const uint64_t neighbor = cell_index(op.grid, neighbor_coord[0],
-                                                     neighbor_coord[1],
-                                                     neighbor_coord[2]);
-                const double weight = fine_edge(op, axis, cell, neighbor);
-                value += weight * (input[unknown] -
-                                   input[uint64_t(component) * cells + neighbor]);
-            }
-        }
-        if (op.interface_row_offsets != nullptr) {
-            const uint64_t begin = op.interface_row_offsets[cell];
-            const uint64_t end = op.interface_row_offsets[cell + 1];
-            for (uint64_t entry = begin; entry < end; ++entry) {
-                const uint64_t neighbor = op.interface_columns[entry];
-                for (uint32_t column = 0; column < 3; ++column)
-                    value += op.interface_blocks_soa[
-                                 (component * 3 + column) *
-                                     op.interface_nonzeros +
-                                 entry] *
-                             input[uint64_t(column) * cells + neighbor];
-            }
-        }
-        output[unknown] = value;
-    }
+         unknown += grid_group.size())
+        output[unknown] = apply_fine_row(op, input, cells, unknown);
     grid_group.sync();
 }
 
+template <typename Group>
 __device__ void apply_coarse(const Level &level, const double *input,
-                             double *output, cg::grid_group grid_group) {
+                             double *output, Group grid_group) {
     const uint64_t unknowns = 3 * level.cells;
     for (uint64_t unknown = grid_group.thread_rank(); unknown < unknowns;
          unknown += grid_group.size()) {
@@ -491,19 +498,19 @@ __device__ void apply_coarse(const Level &level, const double *input,
     grid_group.sync();
 }
 
-__device__ double deterministic_dot(const double *left, const double *right,
-                                    uint64_t count, double *partials,
-                                    double *result,
-                                    cg::grid_group grid_group) {
+template <bool Maximum = false>
+__device__ double deterministic_reduce(double local, double *partials,
+                                       double *result,
+                                       cg::grid_group grid_group) {
     extern __shared__ double shared[];
-    double local = 0.0;
-    for (uint64_t index = grid_group.thread_rank(); index < count;
-         index += grid_group.size())
-        local += left[index] * right[index];
     shared[threadIdx.x] = local;
     __syncthreads();
     for (uint32_t stride = blockDim.x / 2; stride != 0; stride >>= 1) {
-        if (threadIdx.x < stride) shared[threadIdx.x] += shared[threadIdx.x + stride];
+        if (threadIdx.x < stride) {
+            const double right = shared[threadIdx.x + stride];
+            shared[threadIdx.x] = Maximum ? fmax(shared[threadIdx.x], right)
+                                          : shared[threadIdx.x] + right;
+        }
         __syncthreads();
     }
     if (threadIdx.x == 0) partials[blockIdx.x] = shared[0];
@@ -511,11 +518,90 @@ __device__ double deterministic_dot(const double *left, const double *right,
     if (grid_group.thread_rank() == 0) {
         double total = 0.0;
         for (uint32_t block = 0; block < gridDim.x; ++block)
-            total += partials[block];
+            total = Maximum ? fmax(total, partials[block]) : total + partials[block];
         *result = total;
     }
     grid_group.sync();
     return *result;
+}
+
+__device__ double deterministic_dot(const double *left, const double *right,
+                                    uint64_t count, double *partials,
+                                    double *result,
+                                    cg::grid_group grid_group) {
+    double local = 0.0;
+    for (uint64_t index = grid_group.thread_rank(); index < count;
+         index += grid_group.size())
+        local += left[index] * right[index];
+    return deterministic_reduce(local, partials, result, grid_group);
+}
+
+template <typename ReadValue>
+__device__ double deterministic_value_norm(ReadValue values, uint64_t count,
+                                            double *partials, double *result,
+                                            cg::grid_group grid_group) {
+    double local_square_sum = 0.0;
+    for (uint64_t i = grid_group.thread_rank(); i < count; i += grid_group.size()) {
+        const double value = values(i);
+        local_square_sum += value * value;
+    }
+    const double squares = deterministic_reduce(local_square_sum, partials,
+                                                result, grid_group);
+    if ((squares >= DBL_MIN && isfinite(squares)) || isnan(squares))
+        return sqrt(squares);
+
+    // Only rescale when squaring FP64 entries underflows or overflows.
+    // In particular, a zero sum of squares does not prove an exact zero RHS.
+    double local_scale = 0.0;
+    for (uint64_t i = grid_group.thread_rank(); i < count; i += grid_group.size())
+        local_scale = fmax(local_scale, fabs(values(i)));
+    const double scale = deterministic_reduce<true>(
+        local_scale, partials, result, grid_group);
+    if (scale == 0.0 || !isfinite(scale)) return scale;
+    double local_squares = 0.0;
+    for (uint64_t i = grid_group.thread_rank(); i < count; i += grid_group.size()) {
+        const double scaled = values(i) / scale;
+        local_squares += scaled * scaled;
+    }
+    return scale * sqrt(deterministic_reduce(local_squares, partials, result, grid_group));
+}
+
+struct VectorEntry {
+    const double *values;
+    __device__ double operator()(uint64_t i) const { return values[i]; }
+};
+
+__device__ double deterministic_norm(const double *values, uint64_t count,
+                                     double *partials, double *result,
+                                     cg::grid_group grid_group) {
+    return deterministic_value_norm(VectorEntry{values}, count, partials, result, grid_group);
+}
+
+struct TrueResidualEntry {
+    const Operator &op;
+    uint64_t cells;
+    __device__ double operator()(uint64_t i) const {
+        // Keep the subtraction rounded separately, as when GMRES reads Ax
+        // back from its work vector.
+        return __dsub_rn(op.rhs_soa[i], apply_fine_row(op, op.solution_soa, cells, i));
+    }
+};
+
+__global__ void initial_residual_kernel(Operator op, double *result_and_scratch) {
+    cg::grid_group grid_group = cg::this_grid();
+    const uint64_t cells = op.grid[0] * op.grid[1] * op.grid[2];
+    const uint64_t unknowns = 3 * cells;
+    double *partials = result_and_scratch + 1;
+    double *scalar = partials + gridDim.x;
+    const double rhs_norm = deterministic_norm(op.rhs_soa, unknowns, partials,
+                                               scalar, grid_group);
+    // The normal solve owns the exact zero-RHS reset and non-finite handling.
+    double relative = INFINITY;
+    if (rhs_norm > 0.0 && isfinite(rhs_norm)) {
+        relative = deterministic_value_norm(TrueResidualEntry{op, cells}, unknowns,
+                                             partials, scalar, grid_group) / rhs_norm;
+    }
+    if (grid_group.thread_rank() == 0) result_and_scratch[0] = relative;
 }
 
 __device__ void vector_copy_scale(const double *source, double *destination,
@@ -588,6 +674,30 @@ __device__ void prolong_geometric(const double *coarse, const Level &coarse_leve
     grid_group.sync();
 }
 
+__device__ void invert_3x3(const double a[9], double inv[9]) {
+    const double determinant =
+        a[0] * (a[4] * a[8] - a[5] * a[7]) -
+        a[1] * (a[3] * a[8] - a[5] * a[6]) +
+        a[2] * (a[3] * a[7] - a[4] * a[6]);
+    if (!isfinite(determinant) || fabs(determinant) < DBL_MIN) {
+        for (uint32_t i = 0; i < 9; ++i) inv[i] = 0.0;
+        inv[0] = fabs(a[0]) >= DBL_MIN ? 1.0 / a[0] : 1.0;
+        inv[4] = fabs(a[4]) >= DBL_MIN ? 1.0 / a[4] : 1.0;
+        inv[8] = fabs(a[8]) >= DBL_MIN ? 1.0 / a[8] : 1.0;
+        return;
+    }
+    const double inv_det = 1.0 / determinant;
+    inv[0] = (a[4] * a[8] - a[5] * a[7]) * inv_det;
+    inv[1] = (a[2] * a[7] - a[1] * a[8]) * inv_det;
+    inv[2] = (a[1] * a[5] - a[2] * a[4]) * inv_det;
+    inv[3] = (a[5] * a[6] - a[3] * a[8]) * inv_det;
+    inv[4] = (a[0] * a[8] - a[2] * a[6]) * inv_det;
+    inv[5] = (a[2] * a[3] - a[0] * a[5]) * inv_det;
+    inv[6] = (a[3] * a[7] - a[4] * a[6]) * inv_det;
+    inv[7] = (a[1] * a[6] - a[0] * a[7]) * inv_det;
+    inv[8] = (a[0] * a[4] - a[1] * a[3]) * inv_det;
+}
+
 __device__ void block_jacobi(const Operator &op, const double *input,
                              double *output, cg::grid_group grid_group) {
     const uint64_t cells = op.grid[0] * op.grid[1] * op.grid[2];
@@ -623,32 +733,175 @@ __device__ void block_jacobi(const Operator &op, const double *input,
         a[0] += diffusion_diagonal;
         a[4] += diffusion_diagonal;
         a[8] += diffusion_diagonal;
-        const double determinant =
-            a[0] * (a[4] * a[8] - a[5] * a[7]) -
-            a[1] * (a[3] * a[8] - a[5] * a[6]) +
-            a[2] * (a[3] * a[7] - a[4] * a[6]);
+        if (op.interface_row_offsets != nullptr) {
+            const uint64_t begin = op.interface_row_offsets[cell];
+            const uint64_t end = op.interface_row_offsets[cell + 1];
+            for (uint64_t entry = begin; entry < end; ++entry) {
+                if (op.interface_columns[entry] == cell) {
+                    for (uint32_t i = 0; i < 9; ++i)
+                        a[i] += op.interface_blocks_soa[
+                            uint64_t(i) * op.interface_nonzeros + entry];
+                }
+            }
+        }
+        double inverse[9];
+        invert_3x3(a, inverse);
         const double rhs[3]{input[cell], input[cells + cell],
                             input[2 * cells + cell]};
-        if (!isfinite(determinant) || fabs(determinant) < DBL_MIN) {
-            for (uint32_t component = 0; component < 3; ++component)
-                output[uint64_t(component) * cells + cell] =
-                    rhs[component] / a[component * 3 + component];
-            continue;
-        }
-        const double inverse[9]{
-            (a[4]*a[8]-a[5]*a[7])/determinant,
-            (a[2]*a[7]-a[1]*a[8])/determinant,
-            (a[1]*a[5]-a[2]*a[4])/determinant,
-            (a[5]*a[6]-a[3]*a[8])/determinant,
-            (a[0]*a[8]-a[2]*a[6])/determinant,
-            (a[2]*a[3]-a[0]*a[5])/determinant,
-            (a[3]*a[7]-a[4]*a[6])/determinant,
-            (a[1]*a[6]-a[0]*a[7])/determinant,
-            (a[0]*a[4]-a[1]*a[3])/determinant};
         for (uint32_t row = 0; row < 3; ++row)
             output[uint64_t(row) * cells + cell] =
-                inverse[3*row] * rhs[0] + inverse[3*row+1] * rhs[1] +
-                inverse[3*row+2] * rhs[2];
+                inverse[3 * row] * rhs[0] + inverse[3 * row + 1] * rhs[1] +
+                inverse[3 * row + 2] * rhs[2];
+    }
+    grid_group.sync();
+}
+
+// On-the-fly exact Z-column 3x3 block-Thomas solve (T_z^-1 input) including
+// vertical Z-diffusion, lateral diagonal diffusion, R_sf/R_J/R_phi blocks,
+// and asymmetric z<->z+-1 mixing-conductance interface blocks. Zero extra
+// global workspace VRAM; safe for in-place input == output.
+template <bool Accumulate>
+__device__ void zline_block_thomas(const Operator &op, const double *input,
+                                   double *output, double scale,
+                                   cg::grid_group grid_group) {
+    const uint64_t nx = op.grid[0];
+    const uint64_t ny = op.grid[1];
+    const uint32_t nz = static_cast<uint32_t>(op.grid[2]);
+    const uint64_t plane = nx * ny;
+    const uint64_t cells = plane * nz;
+
+    for (uint64_t col = grid_group.thread_rank(); col < plane;
+         col += grid_group.size()) {
+        const uint64_t x = col % nx;
+        const uint64_t y = col / nx;
+        double u_prime[kMaxZLineDepth - 1][9];
+        double y_rhs[kMaxZLineDepth][3];
+
+        // Forward elimination along z = 0 .. nz - 1.
+        for (uint32_t z = 0; z < nz; ++z) {
+            const uint64_t cell = col + uint64_t(z) * plane;
+            const double r[3]{input[cell], input[cells + cell],
+                              input[2 * cells + cell]};
+            if (!op.active[cell]) {
+                y_rhs[z][0] = r[0];
+                y_rhs[z][1] = r[1];
+                y_rhs[z][2] = r[2];
+                if (z + 1 < nz) {
+                    for (uint32_t k = 0; k < 9; ++k) u_prime[z][k] = 0.0;
+                }
+                continue;
+            }
+
+            double B[9];
+            for (uint32_t k = 0; k < 9; ++k)
+                B[k] = op.local_block_soa[uint64_t(k) * cells + cell];
+
+            double diag_diff = 0.0;
+            if (x > 0) diag_diff += fine_edge(op, 0, cell - 1, cell);
+            if (x + 1 < nx) diag_diff += fine_edge(op, 0, cell, cell + 1);
+            if (y > 0) diag_diff += fine_edge(op, 1, cell - nx, cell);
+            if (y + 1 < ny) diag_diff += fine_edge(op, 1, cell, cell + nx);
+            const double gz_minus = (z > 0) ? fine_edge(op, 2, cell - plane, cell) : 0.0;
+            const double gz_plus = (z + 1 < nz) ? fine_edge(op, 2, cell, cell + plane) : 0.0;
+            diag_diff += gz_minus + gz_plus;
+            B[0] += diag_diff;
+            B[4] += diag_diff;
+            B[8] += diag_diff;
+
+            double A[9]{-gz_minus, 0.0, 0.0, 0.0, -gz_minus, 0.0, 0.0, 0.0, -gz_minus};
+            double C[9]{-gz_plus, 0.0, 0.0, 0.0, -gz_plus, 0.0, 0.0, 0.0, -gz_plus};
+
+            if (op.interface_row_offsets != nullptr) {
+                const uint64_t begin = op.interface_row_offsets[cell];
+                const uint64_t end = op.interface_row_offsets[cell + 1];
+                for (uint64_t entry = begin; entry < end; ++entry) {
+                    const uint64_t col_cell = op.interface_columns[entry];
+                    if (col_cell == cell) {
+                        for (uint32_t k = 0; k < 9; ++k)
+                            B[k] += op.interface_blocks_soa[
+                                uint64_t(k) * op.interface_nonzeros + entry];
+                    } else if (z > 0 && col_cell == cell - plane) {
+                        for (uint32_t k = 0; k < 9; ++k)
+                            A[k] += op.interface_blocks_soa[
+                                uint64_t(k) * op.interface_nonzeros + entry];
+                    } else if (z + 1 < nz && col_cell == cell + plane) {
+                        for (uint32_t k = 0; k < 9; ++k)
+                            C[k] += op.interface_blocks_soa[
+                                uint64_t(k) * op.interface_nonzeros + entry];
+                    }
+                }
+            }
+
+            double w[3]{r[0], r[1], r[2]};
+            if (z > 0) {
+                const double *u_prev = u_prime[z - 1];
+                for (uint32_t row = 0; row < 3; ++row) {
+                    const double a0 = A[3 * row + 0];
+                    const double a1 = A[3 * row + 1];
+                    const double a2 = A[3 * row + 2];
+                    w[row] -= a0 * y_rhs[z - 1][0] + a1 * y_rhs[z - 1][1] +
+                              a2 * y_rhs[z - 1][2];
+                    for (uint32_t c = 0; c < 3; ++c) {
+                        B[3 * row + c] -= a0 * u_prev[0 * 3 + c] +
+                                          a1 * u_prev[1 * 3 + c] +
+                                          a2 * u_prev[2 * 3 + c];
+                    }
+                }
+            }
+
+            double inv_m[9];
+            invert_3x3(B, inv_m);
+            for (uint32_t row = 0; row < 3; ++row) {
+                y_rhs[z][row] = inv_m[3 * row + 0] * w[0] +
+                                inv_m[3 * row + 1] * w[1] +
+                                inv_m[3 * row + 2] * w[2];
+            }
+            if (z + 1 < nz) {
+                double *u_cur = u_prime[z];
+                for (uint32_t row = 0; row < 3; ++row) {
+                    const double m0 = inv_m[3 * row + 0];
+                    const double m1 = inv_m[3 * row + 1];
+                    const double m2 = inv_m[3 * row + 2];
+                    for (uint32_t c = 0; c < 3; ++c) {
+                        u_cur[3 * row + c] = m0 * C[0 * 3 + c] +
+                                             m1 * C[1 * 3 + c] +
+                                             m2 * C[2 * 3 + c];
+                    }
+                }
+            }
+        }
+
+        // Back-substitution along z = nz - 1 .. 0.
+        double x_sol[3]{y_rhs[nz - 1][0], y_rhs[nz - 1][1], y_rhs[nz - 1][2]};
+        const uint64_t top_cell = col + uint64_t(nz - 1) * plane;
+        for (uint32_t c = 0; c < 3; ++c) {
+            const uint64_t idx = uint64_t(c) * cells + top_cell;
+            if constexpr (Accumulate)
+                output[idx] += scale * x_sol[c];
+            else
+                output[idx] = scale * x_sol[c];
+        }
+        for (int z = int(nz) - 2; z >= 0; --z) {
+            const double *u_cur = u_prime[z];
+            double next_x[3];
+            for (uint32_t row = 0; row < 3; ++row) {
+                next_x[row] = y_rhs[z][row] -
+                              (u_cur[3 * row + 0] * x_sol[0] +
+                               u_cur[3 * row + 1] * x_sol[1] +
+                               u_cur[3 * row + 2] * x_sol[2]);
+            }
+            x_sol[0] = next_x[0];
+            x_sol[1] = next_x[1];
+            x_sol[2] = next_x[2];
+            const uint64_t cell = col + uint64_t(z) * plane;
+            for (uint32_t c = 0; c < 3; ++c) {
+                const uint64_t idx = uint64_t(c) * cells + cell;
+                if constexpr (Accumulate)
+                    output[idx] += scale * x_sol[c];
+                else
+                    output[idx] = scale * x_sol[c];
+            }
+        }
     }
     grid_group.sync();
 }
@@ -680,12 +933,13 @@ __device__ void fine_block_jacobi_sweep(const Operator &op,
     vector_axpy(x, temporary, values, kJacobiWeight, grid_group);
 }
 
+template <typename Group>
 __device__ void coarse_chebyshev_solve(const Level &level, const double *rhs,
                                        double *x, double *temporary,
                                        double *direction,
                                        double *scaled_residual,
                                        double *coefficients,
-                                       cg::grid_group grid_group) {
+                                       Group grid_group) {
     // Gershgorin bounds for D^-1 A depend only on the cached operator. They
     // therefore preserve a fixed linear preconditioner, unlike RHS-dependent
     // CG coefficients or convergence exits. The component coarse operators
@@ -784,12 +1038,21 @@ __device__ void amg_precondition(const Operator &op,
             ? requested_level_count
             : hierarchy.level_count;
     const uint64_t fine_cells = hierarchy.levels[0].cells;
-    for (uint64_t i = grid_group.thread_rank(); i < 3 * fine_cells;
-         i += grid_group.size())
-        output[i] = 0.0;
-    grid_group.sync();
-    for (uint32_t sweep = 0; sweep < kFineSmoothingSweeps; ++sweep)
-        fine_block_jacobi_sweep(op, input, output, scratch, grid_group);
+    const bool use_zline =
+        op.grid[2] >= 2 && op.grid[2] <= kMaxZLineDepth;
+    if (use_zline) {
+        // One damped exact Z-column 3x3 block-Thomas pre-smooth from x = 0
+        // (zero apply_fine calls), capturing vertical diffusion, R_J/R_phi,
+        // and asymmetric z<->z+-1 mixing-conductance interface blocks.
+        zline_block_thomas<false>(op, input, output, kZLineWeight, grid_group);
+    } else {
+        for (uint64_t i = grid_group.thread_rank(); i < 3 * fine_cells;
+             i += grid_group.size())
+            output[i] = 0.0;
+        grid_group.sync();
+        for (uint32_t sweep = 0; sweep < kFineSmoothingSweeps; ++sweep)
+            fine_block_jacobi_sweep(op, input, output, scratch, grid_group);
+    }
     if (level_count <= 1) return;
 
     // Multiplicative V-cycle: restrict the residual after the fine 3x3
@@ -856,9 +1119,21 @@ __device__ void amg_precondition(const Operator &op,
                                    coarse_offset(hierarchy, level + 1),
                                hierarchy.levels[level + 1], grid_group);
         } else {
-            coarse_chebyshev_solve(
-                current, rhs, x, temporary, direction, operator_direction,
-                workspace.small + kScalarOffset + 4, grid_group);
+            // Every coarsest unknown fits in the first block for the usual
+            // hierarchy. Keep the 128-sweep recurrence and its arithmetic, but
+            // put only one grid-wide barrier around that entire block solve.
+            if (current.cells <= kThreads / 3) {
+                if (blockIdx.x == 0) {
+                    coarse_chebyshev_solve(
+                        current, rhs, x, temporary, direction, operator_direction,
+                        workspace.small + kScalarOffset + 4, cg::this_thread_block());
+                }
+                grid_group.sync();
+            } else {
+                coarse_chebyshev_solve(
+                    current, rhs, x, temporary, direction, operator_direction,
+                    workspace.small + kScalarOffset + 4, grid_group);
+            }
             if (down_phase_residuals != nullptr) {
                 apply_coarse(current, x, temporary, grid_group);
                 for (uint64_t i = grid_group.thread_rank();
@@ -915,8 +1190,17 @@ __device__ void amg_precondition(const Operator &op,
                           3 * hierarchy.levels[1].cells;
     prolong_geometric(level_one_x, hierarchy.levels[1], output, fine_cells,
                       op.grid, grid_group);
-    for (uint32_t sweep = 0; sweep < kFineSmoothingSweeps; ++sweep)
-        fine_block_jacobi_sweep(op, input, output, scratch, grid_group);
+    if (use_zline) {
+        apply_fine(op, output, scratch, grid_group);
+        for (uint64_t i = grid_group.thread_rank(); i < 3 * fine_cells;
+             i += grid_group.size())
+            scratch[i] = input[i] - scratch[i];
+        grid_group.sync();
+        zline_block_thomas<true>(op, scratch, output, kZLineWeight, grid_group);
+    } else {
+        for (uint32_t sweep = 0; sweep < kFineSmoothingSweeps; ++sweep)
+            fine_block_jacobi_sweep(op, input, output, scratch, grid_group);
+    }
     if (up_phase_residuals != nullptr) {
         apply_fine(op, output, scratch, grid_group);
         for (uint64_t i = grid_group.thread_rank(); i < 3 * fine_cells;
@@ -1083,19 +1367,36 @@ __global__ void persistent_gmres_kernel(Operator op, HierarchyCache hierarchy,
     double *partials = workspace.reduction_partials;
     double *scalar = small + kScalarOffset;
 
+    if (grid_group.thread_rank() == 0) {
+        result->reserved = 0;
+        result->reserved2 = 0;
+        for (uint32_t i = 0; i < 32; ++i) result->restart_residuals[i] = 0.0;
+    }
+
+    const double rhs_norm = deterministic_norm(op.rhs_soa, unknowns, partials,
+                                              scalar, grid_group);
+    if (rhs_norm == 0.0) {
+        for (uint64_t i = grid_group.thread_rank(); i < unknowns; i += grid_group.size())
+            op.solution_soa[i] = 0.0;
+        if (grid_group.thread_rank() == 0) {
+            result->iterations = 0;
+            result->amg_applications = 0;
+            result->reason = uint32_t(ConvergenceReason::converged);
+            result->relative_residual = 0.0;
+            result->restart_count = 0;
+            result->restart_residuals[0] = 0.0;
+        }
+        return;
+    }
     apply_fine(op, op.solution_soa, work, grid_group);
     for (uint64_t i = grid_group.thread_rank(); i < unknowns; i += grid_group.size())
         residual[i] = op.rhs_soa[i] - work[i];
     grid_group.sync();
-    const double rhs_norm = sqrt(deterministic_dot(op.rhs_soa, op.rhs_soa,
-                                                   unknowns, partials, scalar,
-                                                   grid_group));
-    const double normalization = rhs_norm > 0.0 ? rhs_norm : 1.0;
+    const double normalization = rhs_norm;
     uint64_t iterations = 0;
     uint64_t applications = 0;
-    double relative = sqrt(deterministic_dot(residual, residual, unknowns,
-                                             partials, scalar, grid_group)) /
-                      normalization;
+    double relative = deterministic_norm(residual, unknowns, partials, scalar,
+                                         grid_group) / normalization;
     uint32_t reason = uint32_t(ConvergenceReason::maximum_iterations);
     uint32_t restart_count = 0;
     if (grid_group.thread_rank() == 0)
@@ -1104,8 +1405,15 @@ __global__ void persistent_gmres_kernel(Operator op, HierarchyCache hierarchy,
 
     while (iterations < max_iterations && relative > relative_tolerance) {
         const double beta = relative * normalization;
-        vector_copy_scale(residual, workspace.basis, unknowns, 1.0 / beta,
-                          grid_group);
+        const double inverse_beta = 1.0 / beta;
+        if (isfinite(inverse_beta)) {
+            vector_copy_scale(residual, workspace.basis, unknowns, inverse_beta,
+                              grid_group);
+        } else {
+            for (uint64_t i = grid_group.thread_rank(); i < unknowns; i += grid_group.size())
+                workspace.basis[i] = residual[i] / beta;
+            grid_group.sync();
+        }
         if (grid_group.thread_rank() == 0) {
             for (uint32_t i = 0; i < kRestart + 1; ++i)
                 small[kGOffset + i] = i == 0 ? beta : 0.0;
@@ -1213,9 +1521,8 @@ __global__ void persistent_gmres_kernel(Operator op, HierarchyCache hierarchy,
              i += grid_group.size())
             residual[i] = op.rhs_soa[i] - work[i];
         grid_group.sync();
-        relative = sqrt(deterministic_dot(residual, residual, unknowns,
-                                          partials, scalar, grid_group)) /
-                   normalization;
+        relative = deterministic_norm(residual, unknowns, partials, scalar,
+                                      grid_group) / normalization;
         ++restart_count;
         if (grid_group.thread_rank() == 0 && restart_count < 32)
             result->restart_residuals[restart_count] = relative;
@@ -1256,8 +1563,37 @@ bool valid_operator(const Operator &input) {
     return true;
 }
 
+uint64_t reduction_block_count(int multi_processor_count) {
+    return std::min<uint64_t>(uint64_t(multi_processor_count) * 2,
+                              memory::kReductionBlockLimit);
+}
+
 bool same_grid(const Triple<uint64_t> &left, const Triple<uint64_t> &right) {
     return left[0] == right[0] && left[1] == right[1] && left[2] == right[2];
+}
+
+bool same_owner_and_shape(const Operator &input, const HierarchyCache &hierarchy) {
+    return hierarchy.valid &&
+        hierarchy.operator_revision == input.operator_revision &&
+        hierarchy.geometry_token == input.geometry_token &&
+        same_grid(hierarchy.fine_grid, input.grid) &&
+        hierarchy.cell_size[0] == input.cell_size[0] &&
+        hierarchy.cell_size[1] == input.cell_size[1] &&
+        hierarchy.cell_size[2] == input.cell_size[2];
+}
+
+uint64_t coarse_workspace_values(const HierarchyCache &hierarchy) {
+    uint64_t cells = 0;
+    for (uint32_t level = 1; level < hierarchy.level_count; ++level)
+        cells += hierarchy.levels[level].cells;
+    return 15 * cells;
+}
+
+bool workspace_matches(const Workspace &workspace, uint64_t unknowns,
+                       uint64_t coarse_values) {
+    return workspace.basis != nullptr && workspace.owned_bytes != 0 &&
+        workspace.reduction_blocks != 0 && workspace.vector_unknowns == unknowns &&
+        workspace.coarse_vector_values == coarse_values;
 }
 
 bool same_digest(const uint8_t left[32], const uint8_t right[32]) {
@@ -1283,45 +1619,162 @@ ByteLedger ledger_for(const Operator &input, const HierarchyCache &hierarchy,
     return ledger;
 }
 
+struct CachedDeviceLaunchInfo {
+    bool valid = false;
+    int multi_processor_count = 0;
+    bool cooperative_launch = false;
+    int probe_active_blocks_per_sm = 0;
+    int gmres_active_blocks_per_sm = 0;
+    int audit_active_blocks_per_sm = 0;
+};
+
+bool get_cached_device_launch_info(CachedDeviceLaunchInfo *out_info) noexcept {
+    if (out_info == nullptr) return false;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0) return false;
+    constexpr int kMaxCachedDevices = 64;
+    static std::mutex cache_mutex;
+    static std::array<CachedDeviceLaunchInfo, kMaxCachedDevices> cache{};
+    if (device < kMaxCachedDevices) {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        if (cache[device].valid) {
+            *out_info = cache[device];
+            return true;
+        }
+    }
+    cudaDeviceProp properties{};
+    int probe_blocks_per_sm = 0;
+    int gmres_blocks_per_sm = 0;
+    int audit_blocks_per_sm = 0;
+    if (cudaGetDeviceProperties(&properties, device) != cudaSuccess) return false;
+    if (properties.cooperativeLaunch) {
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &probe_blocks_per_sm, initial_residual_kernel, kThreads,
+                kThreads * sizeof(double)) != cudaSuccess)
+            probe_blocks_per_sm = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &gmres_blocks_per_sm, persistent_gmres_kernel, kThreads,
+                kThreads * sizeof(double)) != cudaSuccess)
+            gmres_blocks_per_sm = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &audit_blocks_per_sm, preconditioner_audit_kernel, kThreads,
+                kThreads * sizeof(double)) != cudaSuccess)
+            audit_blocks_per_sm = 0;
+    }
+    CachedDeviceLaunchInfo info{};
+    info.valid = true;
+    info.multi_processor_count = properties.multiProcessorCount;
+    info.cooperative_launch = properties.cooperativeLaunch != 0;
+    info.probe_active_blocks_per_sm = probe_blocks_per_sm;
+    info.gmres_active_blocks_per_sm = gmres_blocks_per_sm;
+    info.audit_active_blocks_per_sm = audit_blocks_per_sm;
+    if (device < kMaxCachedDevices) {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        cache[device] = info;
+    }
+    *out_info = info;
+    return true;
+}
+
+uint32_t gmres_launch_blocks(const CachedDeviceLaunchInfo &info,
+                             uint64_t reduction_blocks) {
+    if (!info.cooperative_launch || info.gmres_active_blocks_per_sm <= 0)
+        return 0;
+    return uint32_t(std::min<uint64_t>(
+        reduction_blocks,
+        uint64_t(info.gmres_active_blocks_per_sm) * info.multi_processor_count));
+}
+
+void release_workspace_buffers(Workspace *workspace) noexcept {
+    if (workspace == nullptr) return;
+    if (workspace->basis != nullptr) (void)cudaFree(workspace->basis);
+    workspace->basis = nullptr;
+    workspace->vector_a = nullptr;
+    workspace->vector_b = nullptr;
+    workspace->vector_c = nullptr;
+    workspace->coarse_vectors = nullptr;
+    workspace->reduction_partials = nullptr;
+    workspace->small = nullptr;
+    workspace->device_status = nullptr;
+    workspace->vector_unknowns = 0;
+    workspace->coarse_vector_values = 0;
+    workspace->reduction_blocks = 0;
+    workspace->owned_bytes = 0;
+}
+
+bool ensure_timing_events(Workspace *workspace) noexcept {
+    if (workspace == nullptr) return false;
+    if (workspace->timing_begin == nullptr &&
+        cudaEventCreate(&workspace->timing_begin) != cudaSuccess) {
+        workspace->timing_begin = nullptr;
+        return false;
+    }
+    if (workspace->timing_end == nullptr &&
+        cudaEventCreate(&workspace->timing_end) != cudaSuccess) {
+        workspace->timing_end = nullptr;
+        return false;
+    }
+    return true;
+}
+
 uint32_t allocate_workspace(const Operator &input,
                             const HierarchyCache &hierarchy,
                             Workspace *workspace) {
     const uint64_t unknowns = 3 * cells_of(input.grid);
-    if (workspace->vector_unknowns == unknowns && workspace->basis != nullptr)
-        return ok;
-    release(workspace);
-    uint64_t workspace_bytes = 0;
-    workspace->vector_unknowns = unknowns;
     uint64_t coarse_cells_sum = 0;
     for (uint32_t level = 1; level < hierarchy.level_count; ++level)
         coarse_cells_sum += hierarchy.levels[level].cells;
-    workspace->coarse_vector_values = 15 * coarse_cells_sum;
-    int device = 0;
-    cudaDeviceProp properties{};
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaGetDeviceProperties(&properties, device) != cudaSuccess) {
-        release(workspace);
+    uint64_t coarse_values = 0;
+    if (!checked_mul(15, coarse_cells_sum, &coarse_values))
+        return resource_limit;
+    CachedDeviceLaunchInfo device_info{};
+    if (!get_cached_device_launch_info(&device_info)) {
+        release_workspace_buffers(workspace);
         return cuda_failure;
     }
-    workspace->reduction_blocks = std::min<uint64_t>(
-        uint64_t(properties.multiProcessorCount) * 2, 1024);
-    if (!allocate_values(&workspace->basis, uint64_t(kRestart + 1) * unknowns,
-                         &workspace_bytes) ||
-        !allocate_values(&workspace->vector_a, unknowns, &workspace_bytes) ||
-        !allocate_values(&workspace->vector_b, unknowns, &workspace_bytes) ||
-        !allocate_values(&workspace->vector_c, unknowns, &workspace_bytes) ||
-        !allocate_values(&workspace->coarse_vectors,
-                         workspace->coarse_vector_values, &workspace_bytes) ||
-        !allocate_values(&workspace->reduction_partials,
-                         workspace->reduction_blocks, &workspace_bytes) ||
-        !allocate_values(&workspace->small, kSmallValues, &workspace_bytes) ||
-        !allocate_values(&workspace->device_status,
-                         (kDeviceStatusBytes + sizeof(uint32_t) - 1) /
-                             sizeof(uint32_t),
-                         &workspace_bytes)) {
-        release(workspace);
+    const uint64_t reduction_blocks =
+        reduction_block_count(device_info.multi_processor_count);
+    if (workspace_matches(*workspace, unknowns, coarse_values) &&
+        workspace->reduction_blocks == reduction_blocks)
+        return ok;
+    release_workspace_buffers(workspace);
+    workspace->vector_unknowns = unknowns;
+    workspace->coarse_vector_values = coarse_values;
+    workspace->reduction_blocks = reduction_blocks;
+    uint64_t basis_values = 0;
+    uint64_t vector_values = 0;
+    uint64_t scratch_values = 0;
+    uint64_t double_values = 0;
+    uint64_t workspace_bytes = 0;
+    if (!checked_mul(kRestart + 1, unknowns, &basis_values) ||
+        !checked_mul(3, unknowns, &vector_values) ||
+        !checked_add(workspace->coarse_vector_values, workspace->reduction_blocks,
+                     &scratch_values) ||
+        !checked_add(scratch_values, kSmallValues, &scratch_values) ||
+        !checked_add(basis_values, vector_values, &double_values) ||
+        !checked_add(double_values, scratch_values, &double_values) ||
+        !checked_mul(double_values, sizeof(double), &workspace_bytes) ||
+        !checked_add(workspace_bytes, kDeviceStatusBytes, &workspace_bytes)) {
+        release_workspace_buffers(workspace);
+        return resource_limit;
+    }
+
+    // All slices share the lifetime of the owning workspace.
+    // The result records need no stricter alignment than the double slices.
+    static_assert(alignof(DeviceResult) <= alignof(double));
+    static_assert(alignof(DevicePreconditionerAudit) <= alignof(double));
+    if (!allocate(reinterpret_cast<void **>(&workspace->basis), workspace_bytes)) {
+        release_workspace_buffers(workspace);
         return out_of_memory;
     }
+    workspace->vector_a = workspace->basis + basis_values;
+    workspace->vector_b = workspace->vector_a + unknowns;
+    workspace->vector_c = workspace->vector_b + unknowns;
+    double *scratch = workspace->vector_c + unknowns;
+    workspace->coarse_vectors = workspace->coarse_vector_values == 0 ? nullptr : scratch;
+    workspace->reduction_partials = scratch + workspace->coarse_vector_values;
+    workspace->small = workspace->reduction_partials + workspace->reduction_blocks;
+    workspace->device_status = reinterpret_cast<uint32_t *>(workspace->small + kSmallValues);
     workspace->owned_bytes = workspace_bytes;
     return ok;
 }
@@ -1330,13 +1783,11 @@ uint32_t allocate_workspace(const Operator &input,
 
 void release(Workspace *workspace) noexcept {
     if (workspace == nullptr) return;
-    void *pointers[] = {workspace->basis, workspace->vector_a,
-                        workspace->vector_b, workspace->vector_c,
-                        workspace->coarse_vectors,
-                        workspace->reduction_partials, workspace->small,
-                        workspace->device_status};
-    for (void *pointer : pointers)
-        if (pointer != nullptr) (void)cudaFree(pointer);
+    release_workspace_buffers(workspace);
+    if (workspace->timing_begin != nullptr)
+        (void)cudaEventDestroy(workspace->timing_begin);
+    if (workspace->timing_end != nullptr)
+        (void)cudaEventDestroy(workspace->timing_end);
     *workspace = {};
 }
 
@@ -1344,6 +1795,39 @@ void release(HierarchyCache *hierarchy) noexcept {
     if (hierarchy == nullptr) return;
     for (Level &level : hierarchy->levels) free_level(level);
     *hierarchy = {};
+}
+
+uint32_t initial_residual_blocks() noexcept {
+    CachedDeviceLaunchInfo device_info{};
+    if (!get_cached_device_launch_info(&device_info))
+        return 0;
+    const uint32_t blocks = gmres_launch_blocks(
+        device_info, reduction_block_count(device_info.multi_processor_count));
+    if (blocks == 0 ||
+        device_info.probe_active_blocks_per_sm <= 0 ||
+        blocks > uint64_t(device_info.probe_active_blocks_per_sm) *
+                     device_info.multi_processor_count)
+        return 0;
+    return blocks;
+}
+
+cudaError_t enqueue_initial_residual(const Operator &input, cudaStream_t stream,
+                                     uint32_t blocks,
+                                     double *result_and_scratch) noexcept {
+    if (blocks == 0 || blocks > memory::kReductionBlockLimit ||
+        stream == nullptr || !valid_operator(input) || result_and_scratch == nullptr)
+        return cudaErrorInvalidValue;
+    void *arguments[] = {const_cast<Operator *>(&input), &result_and_scratch};
+    return cudaLaunchCooperativeKernel(
+        reinterpret_cast<void *>(initial_residual_kernel), blocks, kThreads,
+        arguments, kThreads * sizeof(double), stream);
+}
+
+bool can_reuse_workspace(const Operator &input, const HierarchyCache &hierarchy,
+                         const Workspace &workspace) noexcept {
+    return input.geometry_token != nullptr && same_owner_and_shape(input, hierarchy) &&
+        workspace_matches(workspace, 3 * cells_of(input.grid),
+                          coarse_workspace_values(hierarchy));
 }
 
 uint32_t prepare(const Operator &input, cudaStream_t stream,
@@ -1354,9 +1838,9 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
         return invalid_argument;
     const uint64_t cells = cells_of(input.grid);
     const uint64_t unknowns = 3 * cells;
-    if (hierarchy->valid && hierarchy->operator_revision == input.operator_revision &&
-        same_digest(hierarchy->operator_digest, input.operator_digest) &&
-        same_grid(hierarchy->fine_grid, input.grid)) {
+    const bool same_geometry = same_owner_and_shape(input, *hierarchy);
+    if (same_geometry &&
+        same_digest(hierarchy->operator_digest, input.operator_digest)) {
         const uint32_t workspace_status =
             allocate_workspace(input, *hierarchy, workspace);
         if (workspace_status != ok) return workspace_status;
@@ -1370,167 +1854,192 @@ uint32_t prepare(const Operator &input, cudaStream_t stream,
         return metrics->peak_device_bytes <= input.resolved_device_budget_bytes
             ? ok : resource_limit;
     }
-    release(workspace);
-    release(hierarchy);
-
-    cudaEvent_t begin = nullptr;
-    cudaEvent_t end = nullptr;
-    if (cudaEventCreate(&begin) != cudaSuccess || cudaEventCreate(&end) != cudaSuccess)
-        return cuda_failure;
-    (void)cudaEventRecord(begin, stream);
-
-    hierarchy->levels[0].grid = input.grid;
-    hierarchy->levels[0].cells = cells;
-    hierarchy->level_count = 1;
-    unsigned long long *device_strength = nullptr;
-    if (cudaMalloc(&device_strength, 3 * sizeof(unsigned long long)) != cudaSuccess) {
-        (void)cudaEventDestroy(begin);
-        (void)cudaEventDestroy(end);
-        return out_of_memory;
+    const bool refresh_geometry = same_geometry && input.geometry_token != nullptr;
+    if (!refresh_geometry) {
+        release_workspace_buffers(workspace);
+        release(hierarchy);
     }
-    while (hierarchy->level_count < kMaximumLevels &&
-           hierarchy->levels[hierarchy->level_count - 1].cells > 32) {
-        const uint32_t level_index = hierarchy->level_count;
-        const Level &previous = hierarchy->levels[level_index - 1];
-        Level &coarse = hierarchy->levels[level_index];
-        unsigned long long host_strength[3]{};
-        if (cudaMemsetAsync(device_strength, 0,
-                            3 * sizeof(unsigned long long), stream) != cudaSuccess) {
-            (void)cudaFree(device_strength);
-            (void)cudaEventDestroy(begin);
-            (void)cudaEventDestroy(end);
+    hierarchy->valid = false;
+
+    const bool measure_setup_time = input.measure_setup_time;
+    if (measure_setup_time) {
+        if (!ensure_timing_events(workspace)) {
+            release(workspace);
             release(hierarchy);
             return cuda_failure;
         }
-        const uint32_t strength_blocks = uint32_t(std::min<uint64_t>(
-            4096, (previous.cells + kThreads - 1) / kThreads));
-        measure_direction_strength_kernel<<<strength_blocks, kThreads, 0, stream>>>(
-            input, previous, level_index - 1, device_strength);
-        if (cudaMemcpyAsync(host_strength, device_strength,
-                            sizeof(host_strength), cudaMemcpyDeviceToHost,
-                            stream) != cudaSuccess ||
-            cudaStreamSynchronize(stream) != cudaSuccess) {
-            (void)cudaFree(device_strength);
-            (void)cudaEventDestroy(begin);
-            (void)cudaEventDestroy(end);
+        (void)cudaEventRecord(workspace->timing_begin, stream);
+    }
+
+    if (refresh_geometry) {
+        // Face weights and coarsening depend on the immutable spin mask,
+        // conductivities and cell sizes. Re-evaluate the diagonal from the
+        // current reaction blocks with the original summation order.
+        for (uint32_t level = 1; level < hierarchy->level_count; ++level) {
+            const Level &previous = hierarchy->levels[level - 1];
+            const Level &current = hierarchy->levels[level];
+            const uint32_t blocks = uint32_t(std::min<uint64_t>(
+                4096, (current.cells + kThreads - 1) / kThreads));
+            build_level_cells_kernel<<<blocks, kThreads, 0, stream>>>(
+                input, previous, level - 1, current);
+            finalize_level_kernel<<<blocks, kThreads, 0, stream>>>(current);
+        }
+        if (cudaPeekAtLastError() != cudaSuccess) {
+            release(workspace);
             release(hierarchy);
             return cuda_failure;
         }
-        ++metrics->control_transfer_count;
-        metrics->control_transfer_bytes += sizeof(host_strength);
-        ++metrics->control_host_sync_count;
-        double maximum_strength = 0.0;
-        double strengths[3]{};
-        for (uint32_t axis = 0; axis < 3; ++axis) {
-            std::memcpy(&strengths[axis], &host_strength[axis], sizeof(double));
-            maximum_strength = std::max(maximum_strength, strengths[axis]);
-        }
-        uint32_t strongest_axis = 0;
-        for (uint32_t axis = 1; axis < 3; ++axis)
-            if (strengths[axis] > strengths[strongest_axis]) strongest_axis = axis;
-        coarse.strong_direction_mask = 0;
-        for (uint32_t axis = 0; axis < 3; ++axis) {
-            const bool strong = previous.grid[axis] > 1 &&
-                ((maximum_strength > 0.0 &&
-                  strengths[axis] >= kStrongThreshold * maximum_strength) ||
-                 (maximum_strength == 0.0 && axis == strongest_axis));
-            coarse.coarsen_from_parent[axis] = strong ? 2 : 1;
-            if (strong) coarse.strong_direction_mask |= 1u << axis;
-        }
-        if (coarse.strong_direction_mask == 0) {
-            for (uint32_t axis = 0; axis < 3; ++axis) {
-                if (previous.grid[axis] > 1) {
-                    coarse.coarsen_from_parent[axis] = 2;
-                    coarse.strong_direction_mask = 1u << axis;
-                    break;
-                }
-            }
-        }
-        coarse.grid = {{
-            (previous.grid[0] + coarse.coarsen_from_parent[0] - 1) /
-                coarse.coarsen_from_parent[0],
-            (previous.grid[1] + coarse.coarsen_from_parent[1] - 1) /
-                coarse.coarsen_from_parent[1],
-            (previous.grid[2] + coarse.coarsen_from_parent[2] - 1) /
-                coarse.coarsen_from_parent[2]}};
-        coarse.cells = cells_of(coarse.grid);
-        uint64_t level_bytes = 0;
-        const uint64_t fx = face_count(coarse.grid, 0);
-        const uint64_t fy = face_count(coarse.grid, 1);
-        const uint64_t fz = face_count(coarse.grid, 2);
-        if (coarse.cells == 0 || fx == 0 || fy == 0 || fz == 0 ||
-            !allocate_values(&coarse.active, coarse.cells, &level_bytes) ||
-            !allocate_values(&coarse.gx, fx, &level_bytes) ||
-            !allocate_values(&coarse.gy, fy, &level_bytes) ||
-            !allocate_values(&coarse.gz, fz, &level_bytes) ||
-            !allocate_values(&coarse.diagonal, 3 * coarse.cells, &level_bytes) ||
-            !allocate_values(&coarse.strong_edges, coarse.cells, &level_bytes)) {
-            (void)cudaEventDestroy(begin);
-            (void)cudaEventDestroy(end);
-            (void)cudaFree(device_strength);
+    } else {
+        hierarchy->levels[0].grid = input.grid;
+        hierarchy->levels[0].cells = cells;
+        hierarchy->level_count = 1;
+        unsigned long long *device_strength = nullptr;
+        if (cudaMalloc(&device_strength, 3 * sizeof(unsigned long long)) != cudaSuccess) {
+            release(workspace);
             release(hierarchy);
             return out_of_memory;
         }
-        coarse.bytes = level_bytes;
-        hierarchy->owned_bytes += level_bytes;
-        const uint32_t blocks = uint32_t(std::min<uint64_t>(
-            4096, (coarse.cells + kThreads - 1) / kThreads));
-        build_level_cells_kernel<<<blocks, kThreads, 0, stream>>>(
-            input, previous, level_index - 1, coarse);
-        build_level_faces_kernel<<<uint32_t(std::min<uint64_t>(4096, (fx+kThreads-1)/kThreads)),
-                                   kThreads, 0, stream>>>(input, previous,
-                                                         level_index - 1,
-                                                         coarse, 0, fx);
-        build_level_faces_kernel<<<uint32_t(std::min<uint64_t>(4096, (fy+kThreads-1)/kThreads)),
-                                   kThreads, 0, stream>>>(input, previous,
-                                                         level_index - 1,
-                                                         coarse, 1, fy);
-        build_level_faces_kernel<<<uint32_t(std::min<uint64_t>(4096, (fz+kThreads-1)/kThreads)),
-                                   kThreads, 0, stream>>>(input, previous,
-                                                         level_index - 1,
-                                                         coarse, 2, fz);
-        finalize_level_kernel<<<blocks, kThreads, 0, stream>>>(coarse);
-        if (cudaPeekAtLastError() != cudaSuccess) {
-            (void)cudaEventDestroy(begin);
-            (void)cudaEventDestroy(end);
-            (void)cudaFree(device_strength);
-            release(hierarchy);
-            return cuda_failure;
+        while (hierarchy->level_count < kMaximumLevels &&
+               hierarchy->levels[hierarchy->level_count - 1].cells > 32) {
+            const uint32_t level_index = hierarchy->level_count;
+            const Level &previous = hierarchy->levels[level_index - 1];
+            Level &coarse = hierarchy->levels[level_index];
+            unsigned long long host_strength[3]{};
+            if (cudaMemsetAsync(device_strength, 0,
+                                3 * sizeof(unsigned long long), stream) != cudaSuccess) {
+                (void)cudaFree(device_strength);
+                release(workspace);
+                release(hierarchy);
+                return cuda_failure;
+            }
+            const uint32_t strength_blocks = uint32_t(std::min<uint64_t>(
+                4096, (previous.cells + kThreads - 1) / kThreads));
+            measure_direction_strength_kernel<<<strength_blocks, kThreads, 0, stream>>>(
+                input, previous, level_index - 1, device_strength);
+            if (cudaMemcpyAsync(host_strength, device_strength,
+                                sizeof(host_strength), cudaMemcpyDeviceToHost,
+                                stream) != cudaSuccess ||
+                cudaStreamSynchronize(stream) != cudaSuccess) {
+                (void)cudaFree(device_strength);
+                release(workspace);
+                release(hierarchy);
+                return cuda_failure;
+            }
+            ++metrics->control_transfer_count;
+            metrics->control_transfer_bytes += sizeof(host_strength);
+            ++metrics->control_host_sync_count;
+            double maximum_strength = 0.0;
+            double strengths[3]{};
+            for (uint32_t axis = 0; axis < 3; ++axis) {
+                std::memcpy(&strengths[axis], &host_strength[axis], sizeof(double));
+                maximum_strength = std::max(maximum_strength, strengths[axis]);
+            }
+            uint32_t strongest_axis = 0;
+            for (uint32_t axis = 1; axis < 3; ++axis)
+                if (strengths[axis] > strengths[strongest_axis]) strongest_axis = axis;
+            coarse.strong_direction_mask = 0;
+            for (uint32_t axis = 0; axis < 3; ++axis) {
+                const bool strong = previous.grid[axis] > 1 &&
+                    ((maximum_strength > 0.0 &&
+                      strengths[axis] >= kStrongThreshold * maximum_strength) ||
+                     (maximum_strength == 0.0 && axis == strongest_axis));
+                coarse.coarsen_from_parent[axis] = strong ? 2 : 1;
+                if (strong) coarse.strong_direction_mask |= 1u << axis;
+            }
+            if (coarse.strong_direction_mask == 0) {
+                for (uint32_t axis = 0; axis < 3; ++axis) {
+                    if (previous.grid[axis] > 1) {
+                        coarse.coarsen_from_parent[axis] = 2;
+                        coarse.strong_direction_mask = 1u << axis;
+                        break;
+                    }
+                }
+            }
+            coarse.grid = {{
+                (previous.grid[0] + coarse.coarsen_from_parent[0] - 1) /
+                    coarse.coarsen_from_parent[0],
+                (previous.grid[1] + coarse.coarsen_from_parent[1] - 1) /
+                    coarse.coarsen_from_parent[1],
+                (previous.grid[2] + coarse.coarsen_from_parent[2] - 1) /
+                    coarse.coarsen_from_parent[2]}};
+            coarse.cells = cells_of(coarse.grid);
+            uint64_t level_bytes = 0;
+            const uint64_t fx = face_count(coarse.grid, 0);
+            const uint64_t fy = face_count(coarse.grid, 1);
+            const uint64_t fz = face_count(coarse.grid, 2);
+            if (coarse.cells == 0 || fx == 0 || fy == 0 || fz == 0 ||
+                !allocate_values(&coarse.active, coarse.cells, &level_bytes) ||
+                !allocate_values(&coarse.gx, fx, &level_bytes) ||
+                !allocate_values(&coarse.gy, fy, &level_bytes) ||
+                !allocate_values(&coarse.gz, fz, &level_bytes) ||
+                !allocate_values(&coarse.diagonal, 3 * coarse.cells, &level_bytes) ||
+                !allocate_values(&coarse.strong_edges, coarse.cells, &level_bytes)) {
+                (void)cudaFree(device_strength);
+                release(workspace);
+                release(hierarchy);
+                return out_of_memory;
+            }
+            coarse.bytes = level_bytes;
+            hierarchy->owned_bytes += level_bytes;
+            const uint32_t blocks = uint32_t(std::min<uint64_t>(
+                4096, (coarse.cells + kThreads - 1) / kThreads));
+            build_level_cells_kernel<<<blocks, kThreads, 0, stream>>>(
+                input, previous, level_index - 1, coarse);
+            build_level_faces_kernel<<<uint32_t(std::min<uint64_t>(4096, (fx+kThreads-1)/kThreads)),
+                                       kThreads, 0, stream>>>(input, previous,
+                                                             level_index - 1,
+                                                             coarse, 0, fx);
+            build_level_faces_kernel<<<uint32_t(std::min<uint64_t>(4096, (fy+kThreads-1)/kThreads)),
+                                       kThreads, 0, stream>>>(input, previous,
+                                                             level_index - 1,
+                                                             coarse, 1, fy);
+            build_level_faces_kernel<<<uint32_t(std::min<uint64_t>(4096, (fz+kThreads-1)/kThreads)),
+                                       kThreads, 0, stream>>>(input, previous,
+                                                             level_index - 1,
+                                                             coarse, 2, fz);
+            finalize_level_kernel<<<blocks, kThreads, 0, stream>>>(coarse);
+            if (cudaPeekAtLastError() != cudaSuccess) {
+                (void)cudaFree(device_strength);
+                release(workspace);
+                release(hierarchy);
+                return cuda_failure;
+            }
+            ++hierarchy->level_count;
         }
-        ++hierarchy->level_count;
+        (void)cudaFree(device_strength);
     }
-    (void)cudaFree(device_strength);
 
     const uint32_t workspace_status =
         allocate_workspace(input, *hierarchy, workspace);
     if (workspace_status != ok) {
-        (void)cudaEventDestroy(begin);
-        (void)cudaEventDestroy(end);
+        release(workspace);
         release(hierarchy);
         return workspace_status;
     }
     hierarchy->operator_revision = input.operator_revision;
     std::memcpy(hierarchy->operator_digest, input.operator_digest, 32);
     hierarchy->fine_grid = input.grid;
+    hierarchy->cell_size = input.cell_size;
+    hierarchy->geometry_token = input.geometry_token;
     hierarchy->valid = true;
 
-    (void)cudaEventRecord(end, stream);
-    if (cudaEventSynchronize(end) != cudaSuccess) {
-        (void)cudaEventDestroy(begin);
-        (void)cudaEventDestroy(end);
-        release(workspace);
-        release(hierarchy);
-        return cuda_failure;
-    }
     float milliseconds = 0.0f;
-    (void)cudaEventElapsedTime(&milliseconds, begin, end);
-    (void)cudaEventDestroy(begin);
-    (void)cudaEventDestroy(end);
+    if (measure_setup_time) {
+        (void)cudaEventRecord(workspace->timing_end, stream);
+        if (cudaEventSynchronize(workspace->timing_end) != cudaSuccess) {
+            release(workspace);
+            release(hierarchy);
+            return cuda_failure;
+        }
+        (void)cudaEventElapsedTime(&milliseconds, workspace->timing_begin,
+                                   workspace->timing_end);
+    }
     metrics->fine_unknowns = unknowns;
     metrics->coarse_unknowns =
         hierarchy->levels[hierarchy->level_count - 1].cells * 3;
     metrics->level_count = hierarchy->level_count;
     metrics->setup_milliseconds = milliseconds;
+    metrics->refreshed_fixed_geometry = refresh_geometry;
     metrics->bytes = ledger_for(input, *hierarchy, *workspace);
     metrics->peak_device_bytes = metrics->bytes.total_high_water;
     if (metrics->peak_device_bytes > input.resolved_device_budget_bytes) {
@@ -1547,8 +2056,13 @@ uint32_t solve(const Operator &input, cudaStream_t stream,
                SolveMetrics *metrics) noexcept {
     if (metrics == nullptr || stream == nullptr || !valid_operator(input) ||
         !hierarchy.valid || hierarchy.operator_revision != input.operator_revision ||
-        !same_digest(hierarchy.operator_digest, input.operator_digest) ||
+        (!input.allow_stale_hierarchy &&
+         !same_digest(hierarchy.operator_digest, input.operator_digest)) ||
         !same_grid(hierarchy.fine_grid, input.grid) ||
+        hierarchy.geometry_token != input.geometry_token ||
+        hierarchy.cell_size[0] != input.cell_size[0] ||
+        hierarchy.cell_size[1] != input.cell_size[1] ||
+        hierarchy.cell_size[2] != input.cell_size[2] ||
         workspace.vector_unknowns != 3 * cells_of(input.grid) ||
         !std::isfinite(relative_tolerance) || relative_tolerance <= 0.0 ||
         relative_tolerance >= 1.0 || max_iterations == 0)
@@ -1558,50 +2072,34 @@ uint32_t solve(const Operator &input, cudaStream_t stream,
     if (metrics->peak_device_bytes > input.resolved_device_budget_bytes)
         return resource_limit;
 
-    int device = 0;
-    cudaDeviceProp properties{};
-    int active_blocks_per_sm = 0;
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaGetDeviceProperties(&properties, device) != cudaSuccess ||
-        !properties.cooperativeLaunch ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &active_blocks_per_sm, persistent_gmres_kernel, kThreads,
-            kThreads * sizeof(double)) != cudaSuccess ||
-        active_blocks_per_sm <= 0)
+    CachedDeviceLaunchInfo device_info{};
+    if (!get_cached_device_launch_info(&device_info))
         return cuda_failure;
-    uint32_t blocks = uint32_t(std::min<uint64_t>(
-        workspace.reduction_blocks,
-        uint64_t(active_blocks_per_sm) * properties.multiProcessorCount));
+    const uint32_t blocks =
+        gmres_launch_blocks(device_info, workspace.reduction_blocks);
+    if (blocks == 0) return cuda_failure;
     DeviceResult *device_result =
         reinterpret_cast<DeviceResult *>(workspace.device_status);
     void *arguments[] = {const_cast<Operator *>(&input),
                          const_cast<HierarchyCache *>(&hierarchy), &workspace,
                          &relative_tolerance, &max_iterations, &device_result};
-    cudaEvent_t begin = nullptr;
-    cudaEvent_t end = nullptr;
-    if (cudaEventCreate(&begin) != cudaSuccess || cudaEventCreate(&end) != cudaSuccess)
-        return cuda_failure;
-    (void)cudaEventRecord(begin, stream);
+    if (!ensure_timing_events(&workspace)) return cuda_failure;
+    (void)cudaEventRecord(workspace.timing_begin, stream);
     if (cudaLaunchCooperativeKernel(
             reinterpret_cast<void *>(persistent_gmres_kernel), blocks, kThreads,
             arguments, kThreads * sizeof(double), stream) != cudaSuccess) {
-        (void)cudaEventDestroy(begin);
-        (void)cudaEventDestroy(end);
         return cuda_failure;
     }
-    (void)cudaEventRecord(end, stream);
+    (void)cudaEventRecord(workspace.timing_end, stream);
     DeviceResult host_result{};
     if (cudaMemcpyAsync(&host_result, device_result, sizeof(host_result),
                         cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
         cudaStreamSynchronize(stream) != cudaSuccess) {
-        (void)cudaEventDestroy(begin);
-        (void)cudaEventDestroy(end);
         return cuda_failure;
     }
     float milliseconds = 0.0f;
-    (void)cudaEventElapsedTime(&milliseconds, begin, end);
-    (void)cudaEventDestroy(begin);
-    (void)cudaEventDestroy(end);
+    (void)cudaEventElapsedTime(&milliseconds, workspace.timing_begin,
+                               workspace.timing_end);
     metrics->iterations = host_result.iterations;
     metrics->amg_applications = host_result.amg_applications;
     metrics->reason = static_cast<ConvergenceReason>(host_result.reason);
@@ -1631,23 +2129,22 @@ uint32_t audit_preconditioner(const Operator &input, cudaStream_t stream,
         !hierarchy.valid || hierarchy.operator_revision != input.operator_revision ||
         !same_digest(hierarchy.operator_digest, input.operator_digest) ||
         !same_grid(hierarchy.fine_grid, input.grid) ||
+        hierarchy.geometry_token != input.geometry_token ||
+        hierarchy.cell_size[0] != input.cell_size[0] ||
+        hierarchy.cell_size[1] != input.cell_size[1] ||
+        hierarchy.cell_size[2] != input.cell_size[2] ||
         workspace.vector_unknowns != 3 * cells_of(input.grid))
         return invalid_argument;
 
-    int device = 0;
-    cudaDeviceProp properties{};
-    int active_blocks_per_sm = 0;
-    if (cudaGetDevice(&device) != cudaSuccess ||
-        cudaGetDeviceProperties(&properties, device) != cudaSuccess ||
-        !properties.cooperativeLaunch ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &active_blocks_per_sm, preconditioner_audit_kernel, kThreads,
-            kThreads * sizeof(double)) != cudaSuccess ||
-        active_blocks_per_sm <= 0)
+    CachedDeviceLaunchInfo device_info{};
+    if (!get_cached_device_launch_info(&device_info) ||
+        !device_info.cooperative_launch ||
+        device_info.audit_active_blocks_per_sm <= 0)
         return cuda_failure;
     const uint32_t blocks = uint32_t(std::min<uint64_t>(
         workspace.reduction_blocks,
-        uint64_t(active_blocks_per_sm) * properties.multiProcessorCount));
+        uint64_t(device_info.audit_active_blocks_per_sm) *
+            device_info.multi_processor_count));
     auto *device_result = reinterpret_cast<DevicePreconditionerAudit *>(
         workspace.device_status);
     void *arguments[] = {const_cast<Operator *>(&input),

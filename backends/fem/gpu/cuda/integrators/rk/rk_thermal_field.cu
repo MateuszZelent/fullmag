@@ -60,6 +60,18 @@ bool gpu_rk_compute_thermal_field_contribution(
         reason = "GPU RK thermal field requires device-resident Ms, alpha, node volumes, and H_therm buffers";
         return false;
     }
+    const bool use_alpha_field = !ctx.material_fields.alpha_field.empty();
+    if (gpu.fields.h_therm_cache_valid &&
+        gpu.fields.h_therm_cached_seed == ctx.thermal_brown.seed &&
+        gpu.fields.h_therm_cached_step_count == ctx.state.step_count &&
+        gpu.fields.h_therm_cached_dt == ctx.adaptive_dt.current_dt &&
+        gpu.fields.h_therm_cached_temperature == ctx.thermal_brown.temperature &&
+        gpu.fields.h_therm_cached_gamma == ctx.material_fields.material.gyromagnetic_ratio &&
+        gpu.fields.h_therm_cached_damping == ctx.material_fields.material.damping &&
+        gpu.fields.h_therm_cached_use_alpha_field == use_alpha_field &&
+        gpu.fields.h_therm_cached_node_count == n) {
+        return true;
+    }
     fullmag_cuda_thermal_field_blocks(
         gpu.materials.ms,
         gpu.materials.alpha,
@@ -68,19 +80,30 @@ bool gpu_rk_compute_thermal_field_contribution(
         gpu.fields.h_therm.x,
         gpu.fields.h_therm.y,
         gpu.fields.h_therm.z,
-        gpu.reductions.scalar_workspace,
+        nullptr,
         ctx.material_fields.material.gyromagnetic_ratio,
         ctx.material_fields.material.damping,
         ctx.thermal_brown.temperature,
         ctx.adaptive_dt.current_dt,
         ctx.thermal_brown.seed,
         ctx.state.step_count,
-        !ctx.material_fields.alpha_field.empty(),
+        use_alpha_field,
         n,
         stream);
     if (!cuda_launch_ok("launch GPU RK deterministic thermal field", reason)) {
+        gpu.fields.h_therm_cache_valid = false;
         return false;
     }
+    gpu.fields.h_therm_cache_valid = true;
+    gpu.fields.h_therm_cached_seed = ctx.thermal_brown.seed;
+    gpu.fields.h_therm_cached_step_count = ctx.state.step_count;
+    gpu.fields.h_therm_cached_dt = ctx.adaptive_dt.current_dt;
+    gpu.fields.h_therm_cached_temperature = ctx.thermal_brown.temperature;
+    gpu.fields.h_therm_cached_gamma = ctx.material_fields.material.gyromagnetic_ratio;
+    gpu.fields.h_therm_cached_damping = ctx.material_fields.material.damping;
+    gpu.fields.h_therm_cached_use_alpha_field = use_alpha_field;
+    gpu.fields.h_therm_cached_node_count = n;
+    gpu.fields.h_therm_kernel_launches += 1u;
 
     return true;
 }

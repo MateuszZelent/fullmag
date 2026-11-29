@@ -141,7 +141,7 @@ Two mutually exclusive realizations exist:
 - `slonczewski_interface_flux.v1`: oriented surface functional from absorbed
   spin flux, without an artificial `1/t_F` in the FEM weak form.
 
-Applying both to the same target/interface is invalid.
+Applying both to the same target/interface is invalid. For multilayer MTJs where the polarizer is the live reference-layer magnetization $\hat{\mathbf{p}}(\mathbf{r}, t) = \mathbf{m}_{\mathrm{RL}}(\mathbf{r}, t)$, bias-dependent tunnel torkances $\tau_{\mathrm{DL}}(\theta, \Delta\Phi), \tau_{\mathrm{FL}}(\theta, \Delta\Phi)$ act at $\Gamma_{\mathrm{MgO}}$ with an angular-momentum-conserving reaction torque on the reference layer, and multiple torque modules sum in Gilbert form prior to the single canonical Gilbert conversion, see [`docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md`](1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md).
 
 #### 2.3.1 Authored time expression for the CPP drive
 
@@ -382,6 +382,14 @@ coefficient, conflicting realization, or unsigned source is rejected.
 ## 3. Numerical interpretation
 
 ### 3.1 FDM
+
+On a single grid, CUDA FP64 RK45 can apply the local Slonczewski and prescribed
+SOT contributions in the same kernel that combines the effective field and
+evaluates the LLG right-hand side. Both fused and separate kernels call the
+same local torque implementation. The field is still published at the normal
+evaluation boundary, and a time-dependent Slonczewski drive uses the existing
+scalar and one-sided event rules at each RK substep. Zhang–Li requires the
+separate stencil path. Frozen-cell projection remains after torque assembly.
 
 `m`, torque, and material coefficients are cell-centred; current originates as
 oriented face flux. Zhang–Li uses the advective, not conservative, operator

@@ -59,8 +59,9 @@ uint64_t requested_stats_mask(const Context &ctx) {
         return FULLMAG_FDM_STATS_QUANTITY_CONTROL;
     case FULLMAG_FDM_STATS_REQUESTED:
         return ctx.stats_quantity_mask;
-    case FULLMAG_FDM_STATS_FULL:
     case FULLMAG_FDM_STATS_NONE:
+        return 0;
+    case FULLMAG_FDM_STATS_FULL:
     default:
         return FULLMAG_FDM_STATS_QUANTITY_ALL;
     }
@@ -83,6 +84,13 @@ bool context_fill_current_stats(Context &ctx, fullmag_fdm_step_stats *out_stats)
     if (out_stats == nullptr) return false;
     const uint64_t quantity_mask =
         expand_stats_dependencies(requested_stats_mask(ctx));
+    if (quantity_mask == 0) {
+        std::memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->step = ctx.accepted_step_pending ? ctx.pending_step_count : ctx.step_count;
+        out_stats->time_seconds = ctx.accepted_step_pending ? ctx.pending_time : ctx.current_time;
+        out_stats->dt_seconds = ctx.accepted_step_pending ? ctx.pending_dt : ctx.current_dt;
+        return true;
+    }
     if (context_copy_endpoint_stats(ctx, out_stats, quantity_mask)) {
         ++ctx.endpoint_field_cache.stats_snapshot_cache_hit_count;
         return true;

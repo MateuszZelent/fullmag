@@ -7,7 +7,10 @@
 use fullmag_ir::FemPlanIR;
 
 use crate::artifact_pipeline::ArtifactRecorder;
-use crate::dispatch::{apply_native_fem_runtime_contract, fem_poisson_demag_provenance, FemEngine};
+use crate::dispatch::{
+    apply_native_fem_gpu_demag_linear_solver_provenance, apply_native_fem_runtime_contract,
+    fem_poisson_demag_provenance, FemEngine,
+};
 use crate::fem::execution_receipt::validate_strict_fem_gpu_execution_receipt;
 use crate::native_fem::NativeFemBackend;
 use crate::quantities::{active_fem_preview_quantities, field_materialization_quantity_ids};
@@ -397,6 +400,28 @@ pub(crate) fn finalize_native_fem_relaxation(
         final_provenance.fem_bem_demag = backend
             .demag_fem_bem_provenance()?
             .map(|value| value.into_provenance());
+    }
+    let gpu_demag_provenance = backend.gpu_demag_linear_solver_provenance()?;
+    apply_native_fem_gpu_demag_linear_solver_provenance(
+        &mut final_provenance,
+        Some(gpu_demag_provenance.requested_strategy),
+        gpu_demag_provenance.resolved_linear_solver,
+        gpu_demag_provenance.fallback_reason,
+    );
+    if engine == FemEngine::NativeGpu
+        && plan.relaxation.as_ref().is_some_and(|control| {
+            control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+        })
+    {
+        let bb_status = backend.gpu_bb_preconditioner_status()?;
+        crate::relaxation::apply_native_fem_gpu_bb_preconditioner_runtime_provenance(
+            &mut final_provenance,
+            Some(bb_status.requested_policy),
+            bb_status.resolved_enabled,
+            &bb_status.solver_kind,
+            &bb_status.preconditioner_kind,
+            bb_status.fallback_reason.as_deref(),
+        );
     }
     let gpu_state_info = backend.gpu_state_info()?;
     let gpu_rk_plan_info = backend.gpu_rk_plan_info()?;

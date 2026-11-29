@@ -171,6 +171,26 @@ bool reject_step_transaction_mutation(Context &ctx, const char *operation)
     return true;
 }
 
+class GpuStepTransportAccess {
+public:
+    explicit GpuStepTransportAccess(Context &ctx)
+        : busy_(ctx.gpu_step_transport_busy),
+          acquired_(!busy_.test_and_set(std::memory_order_acquire)) {}
+
+    ~GpuStepTransportAccess() {
+        if (acquired_) busy_.clear(std::memory_order_release);
+    }
+
+    GpuStepTransportAccess(const GpuStepTransportAccess &) = delete;
+    GpuStepTransportAccess &operator=(const GpuStepTransportAccess &) = delete;
+
+    bool acquired() const { return acquired_; }
+
+private:
+    std::atomic_flag &busy_;
+    bool acquired_;
+};
+
 class ReceiptSolverPhaseGuard {
 public:
     explicit ReceiptSolverPhaseGuard(Context &context)
@@ -245,19 +265,20 @@ private:
     bool committed_ = false;
 };
 
+thread_local std::optional<int> g_thread_cuda_device_override = std::nullopt;
+
 std::optional<int> selected_cuda_device_from_env() {
     const char *specific = std::getenv("FULLMAG_FDM_GPU_INDEX");
     const char *generic = std::getenv("FULLMAG_CUDA_DEVICE_INDEX");
     const char *raw = specific != nullptr ? specific : generic;
-    if (raw == nullptr || *raw == '\0') {
-        return std::nullopt;
+    if (raw != nullptr && *raw != '\0') {
+        char *end = nullptr;
+        long parsed = std::strtol(raw, &end, 10);
+        if (end != raw && *end == '\0' && parsed >= 0) {
+            return static_cast<int>(parsed);
+        }
     }
-    char *end = nullptr;
-    long parsed = std::strtol(raw, &end, 10);
-    if (end == raw || *end != '\0' || parsed < 0) {
-        return std::nullopt;
-    }
-    return static_cast<int>(parsed);
+    return g_thread_cuda_device_override;
 }
 
 #if FULLMAG_HAS_CUDA
@@ -276,10 +297,22 @@ bool select_cuda_device_if_requested(Context &ctx) {
 
 bool refresh_multilayer_transaction_observables(
     Context &ctx,
-    bool force_dmi_observable_refresh = false)
+    bool force_dmi_observable_refresh = false,
+    bool allow_endpoint_cache = false)
 {
     ctx.last_error.clear();
-    if (ctx.enable_demag) {
+    const bool skip_demag =
+        allow_endpoint_cache &&
+        ctx.enable_demag &&
+        context_endpoint_fields_are_fresh(ctx, OBSERVABLE_ENDPOINT_H_DEMAG);
+    const bool skip_exchange =
+        allow_endpoint_cache &&
+        ctx.enable_exchange &&
+        context_endpoint_fields_are_fresh(ctx, OBSERVABLE_ENDPOINT_H_EX);
+    if (skip_demag || skip_exchange) {
+        ++ctx.endpoint_field_cache.refresh_cache_hit_count;
+    }
+    if (ctx.enable_demag && !skip_demag) {
         if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
             launch_multilayer_demag_field_fp64(ctx);
         } else {
@@ -287,7 +320,7 @@ bool refresh_multilayer_transaction_observables(
         }
         if (!ctx.last_error.empty()) return false;
     }
-    if (ctx.enable_exchange) {
+    if (ctx.enable_exchange && !skip_exchange) {
         if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
             launch_multilayer_exchange_field_fp64(ctx);
         } else {
@@ -313,9 +346,17 @@ bool refresh_multilayer_transaction_observables(
             : launch_multilayer_anisotropy_field_fp32(ctx);
         if (!ok) return false;
     }
-    return ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
+    const bool ok = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
         ? launch_multilayer_effective_field_fp64(ctx)
         : launch_multilayer_effective_field_fp32(ctx);
+    if (!ok) return false;
+    context_publish_endpoint_fields(
+        ctx,
+        OBSERVABLE_ENDPOINT_H_DEMAG |
+            OBSERVABLE_ENDPOINT_H_EX |
+            OBSERVABLE_ENDPOINT_H_ANI |
+            OBSERVABLE_ENDPOINT_H_EFF);
+    return true;
 }
 
 struct RotatedDmiMutationSnapshot {
@@ -601,6 +642,7 @@ int execute_multilayer_step_transaction(
     const int status = transaction.run(
         [&]() {
             ctx.accepted_step_pending = false;
+            ctx.multilayer_pending_endpoint_field_mask = 0;
             if (!context_begin_step_transaction_attempt(ctx)) {
                 return FULLMAG_FDM_ERR_INVALID;
             }
@@ -649,6 +691,11 @@ int execute_multilayer_step_transaction(
         []() { return FULLMAG_FDM_OK; },
         [&]() {
             context_commit_accepted_step(ctx);
+            if (ctx.multilayer_pending_endpoint_field_mask != 0) {
+                context_publish_endpoint_fields(
+                    ctx, ctx.multilayer_pending_endpoint_field_mask);
+                ctx.multilayer_pending_endpoint_field_mask = 0;
+            }
             context_discard_pre_step_state(ctx);
         },
         [&]() {
@@ -662,6 +709,7 @@ int execute_multilayer_step_transaction(
                 true, trial_stats, &out_stats);
         },
         [&]() {
+            ctx.multilayer_pending_endpoint_field_mask = 0;
             return rollback_step_transaction(ctx)
                 ? FULLMAG_FDM_OK : FULLMAG_FDM_ERR_CUDA;
         });
@@ -685,7 +733,11 @@ bool refresh_multilayer_demag(Context &ctx) {
     } else {
         launch_multilayer_demag_field_fp32(ctx);
     }
-    return ctx.last_error.empty();
+    if (!ctx.last_error.empty()) {
+        return false;
+    }
+    context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_H_DEMAG);
+    return true;
 }
 #endif
 
@@ -1115,6 +1167,14 @@ int fullmag_fdm_is_available(void) {
 #else
     return 0;
 #endif
+}
+
+void fullmag_fdm_set_thread_cuda_device(int32_t ordinal) {
+    if (ordinal < 0) {
+        g_thread_cuda_device_override = std::nullopt;
+    } else {
+        g_thread_cuda_device_override = static_cast<int>(ordinal);
+    }
 }
 
 uint64_t fullmag_fdm_capability_bits_v1(void) {
@@ -1662,8 +1722,6 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
             // Only a variable A: exchange itself is fully supported.
         } else if (plan->boundary_correction != FULLMAG_FDM_BOUNDARY_NONE) {
             owner = "boundary_correction";
-        } else if (plan->temperature > 0.0) {
-            owner = "thermal";
         } else if (ctx->has_zhang_li_stt || ctx->has_slonczewski_stt || ctx->has_sot) {
             owner = "spin_torque";
         } else if (reserve_rotated_dmi && plan->ms_field != nullptr &&
@@ -1761,6 +1819,54 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
             ctx->fft_ny = plan->demag_fft_ny;
             ctx->fft_nz = plan->demag_fft_nz;
             ctx->thin_film_2d_demag = ctx->fft_nz == 1;
+            if (ctx->nz > 1 &&
+                plan->periodic_x == 0 && plan->periodic_y == 0 && plan->periodic_z == 0 &&
+                plan->boundary_correction == FULLMAG_FDM_BOUNDARY_NONE &&
+                plan->has_demag_boundary_corr == 0 &&
+                (ctx->has_active_mask || plan->ms_field != nullptr))
+            {
+                const uint64_t plane_cells =
+                    static_cast<uint64_t>(ctx->nx) * static_cast<uint64_t>(ctx->ny);
+                uint32_t z_min = ctx->nz;
+                uint32_t z_max = 0;
+                bool found = false;
+                for (uint32_t z = 0; z < ctx->nz; ++z) {
+                    const uint64_t base = static_cast<uint64_t>(z) * plane_cells;
+                    bool plane_active = false;
+                    for (uint64_t offset = 0; offset < plane_cells; ++offset) {
+                        const uint64_t idx = base + offset;
+                        if (ctx->has_active_mask && ctx->active_mask_host[idx] == 0) {
+                            continue;
+                        }
+                        const double ms = plan->ms_field != nullptr
+                            ? plan->ms_field[idx]
+                            : plan->material.saturation_magnetisation;
+                        if (std::isfinite(ms) && ms > 0.0) {
+                            plane_active = true;
+                            break;
+                        }
+                    }
+                    if (plane_active) {
+                        if (!found) z_min = z;
+                        z_max = z;
+                        found = true;
+                    }
+                }
+                if (found) {
+                    const uint32_t nz_span = z_max - z_min + 1u;
+                    const uint32_t expected_slab_pz =
+                        nz_span == 1u ? 1u : 2u * nz_span;
+                    if (nz_span < ctx->nz &&
+                        ctx->fft_nx == 2u * ctx->nx &&
+                        ctx->fft_ny == 2u * ctx->ny &&
+                        ctx->fft_nz == expected_slab_pz)
+                    {
+                        ctx->demag_z_slab_active = true;
+                        ctx->demag_z_min = z_min;
+                        ctx->demag_z_span = nz_span;
+                    }
+                }
+            }
         } else {
             const uint64_t padded_nx = static_cast<uint64_t>(ctx->nx) * 2;
             const uint64_t padded_ny = static_cast<uint64_t>(ctx->ny) * 2;
@@ -1958,6 +2064,18 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
 
     // Query device info
     context_query_device_info(*ctx);
+    if (ctx->has_region_mask && !ctx->region_mask_host.empty()) {
+        uint32_t max_region = 0;
+        for (uint32_t region_id : ctx->region_mask_host) {
+            if (region_id > max_region) {
+                max_region = region_id;
+            }
+        }
+        if (max_region > 0 &&
+            !context_prepare_multilayer_scalar_workspace(*ctx, max_region)) {
+            return reinterpret_cast<fullmag_fdm_backend *>(ctx);
+        }
+    }
     context_mark_gpu_workspace_setup_complete(*ctx);
     fullmag_fdm_commit_operator_residency(*ctx);
 
@@ -2178,6 +2296,10 @@ fullmag_fdm_backend *fullmag_fdm_backend_create_v2(
     if (!context_prepare_multilayer_fft_workspace_v2(*ctx)) {
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
+    if (!context_prepare_multilayer_scalar_workspace(
+            *ctx, static_cast<uint32_t>(ctx->multilayer_layers.size()))) {
+        return reinterpret_cast<fullmag_fdm_backend *>(ctx);
+    }
 
     ctx->last_error =
         "uploaded " + std::to_string(ctx->multilayer_layers.size())
@@ -2226,14 +2348,20 @@ int fullmag_fdm_backend_set_multilayer_xy_periodic_v1(
         }
     }
 
-    auto expected_fft_grid = common;
     if (common.nz > std::numeric_limits<uint32_t>::max() / 2u) {
         ctx.last_error = "multilayer_xy_periodic_v1_open_z_padding_overflows";
         return FULLMAG_FDM_ERR_INVALID;
     }
-    expected_fft_grid.nz *= 2u;
     for (const auto &kernel : ctx.multilayer_kernels) {
-        if (!same_multilayer_grid(kernel.fft_grid, expected_fft_grid)) {
+        const bool z_valid = (common.nz == 1u)
+            ? (kernel.fft_grid.nz == 1u || kernel.fft_grid.nz == 2u)
+            : (kernel.fft_grid.nz >= common.nz * 2u);
+        if (kernel.fft_grid.nx != common.nx ||
+            kernel.fft_grid.ny != common.ny ||
+            !z_valid ||
+            kernel.fft_grid.dx != common.dx ||
+            kernel.fft_grid.dy != common.dy ||
+            kernel.fft_grid.dz != common.dz) {
             ctx.last_error =
                 "multilayer_xy_periodic_v1_requires_unpadded_xy_and_doubled_z_fft";
             return FULLMAG_FDM_ERR_INVALID;
@@ -2638,6 +2766,8 @@ int fullmag_fdm_backend_step(
 #if FULLMAG_HAS_CUDA
     if (!handle || !out_stats) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
     if (dt_seconds <= 0.0) {
         ctx->last_error = "FDM step requires dt_seconds > 0";
         return FULLMAG_FDM_ERR_INVALID;
@@ -2704,6 +2834,8 @@ int fullmag_fdm_backend_step_adaptive_batch_v1(
         return FULLMAG_FDM_ERR_INVALID;
     }
     auto *ctx = reinterpret_cast<Context *>(handle);
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
     if (ctx->has_multilayer_plan_v2 || !ctx->adaptive_enabled ||
         ctx->stats_mode == FULLMAG_FDM_STATS_FULL ||
         (ctx->integrator != FULLMAG_FDM_INTEGRATOR_RK23 &&
@@ -2834,9 +2966,8 @@ int fullmag_fdm_context_bind_gpu_transport_v1(
 #if FULLMAG_HAS_CUDA
     if (handle == nullptr || binding == nullptr) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
-    if (reject_step_transaction_mutation(*ctx, "gpu_transport_bind")) {
-        return FULLMAG_FDM_ERR_INVALID;
-    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
     if (ctx->has_multilayer_plan_v2) {
         ctx->last_error =
             "spin transport is unsupported for v2 multilayer handles";
@@ -2914,9 +3045,8 @@ int fullmag_fdm_context_unbind_gpu_transport_v1(fullmag_fdm_backend *handle) {
 #if FULLMAG_HAS_CUDA
     if (handle == nullptr) return FULLMAG_FDM_ERR_INVALID;
     auto *ctx = reinterpret_cast<Context *>(handle);
-    if (reject_step_transaction_mutation(*ctx, "gpu_transport_unbind")) {
-        return FULLMAG_FDM_ERR_INVALID;
-    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
     if (!ctx->gpu_transport_rhs.active) return FULLMAG_FDM_ERR_INVALID;
     const bool telemetry_imported = context_unbind_gpu_transport_rhs(*ctx);
     if (ctx->gpu_transport_rhs.active) return FULLMAG_FDM_ERR_INVALID;
@@ -3519,6 +3649,71 @@ int fullmag_fdm_backend_multilayer_bb(
 #endif
 }
 
+int fullmag_fdm_backend_single_layer_bb_v1(
+    fullmag_fdm_backend *handle, uint32_t op, double lambda,
+    double *out_scalars, uint64_t scalar_count)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto &ctx = *reinterpret_cast<Context *>(handle);
+    if (ctx.has_multilayer_plan_v2 || op > FULLMAG_FDM_SINGLE_LAYER_BB_OP_RESTORE) {
+        ctx.last_error =
+            "resident single-layer BB requires a single-grid context and valid operation";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx.boundary_tier >= 2 && ctx.delta_xp != nullptr) {
+        ctx.last_error =
+            "resident single-layer BB does not support T1 delta boundary exchange";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const bool first_evaluate =
+        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_EVALUATE && !ctx.single_layer_bb_history_valid;
+    const bool first_capture =
+        op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_CAPTURE && !ctx.single_layer_bb_history_valid;
+    fullmag_fdm_reset_hot_loop_audit(ctx);
+    ReceiptSolverPhaseGuard receipt_solver_phase(ctx);
+    if (first_evaluate) {
+        // Backend creation pre-populates endpoint_field_cache before any solver
+        // receipt attempt. If a resident PG-BB stage starts at exact equilibrium
+        // (zero line-search trials), force the initial evaluation to launch and
+        // prove any required device field operators that have not yet executed
+        // under a receipt guard; reused hysteresis stages already proved them
+        // during their initial stats snapshot and skip invalidation.
+        bool unproven_field_operators = false;
+        {
+            std::lock_guard<std::mutex> lock(ctx.execution_receipt->accounting_mutex);
+            const uint64_t unproven =
+                ctx.execution_receipt->required_operator_mask &
+                ~ctx.execution_receipt->executed_device_operator_mask &
+                ~(FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR | FULLMAG_FDM_OPERATOR_REDUCTION);
+            unproven_field_operators = (unproven != 0);
+        }
+        if (unproven_field_operators) {
+            context_invalidate_observables(ctx);
+        }
+    }
+    if (!context_single_layer_bb(ctx, op, lambda, out_scalars, scalar_count)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    if (first_capture) {
+        if (!context_complete_solver_receipt_attempt(
+                ctx, "cudaStreamSynchronize(single-layer BB initial capture)")) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+        fullmag_fdm_note_operator_device_execution(
+            ctx, FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR);
+    } else if (op == FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL) {
+        fullmag_fdm_note_operator_device_execution(
+            ctx, FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR);
+    }
+    receipt_solver_phase.commit();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle; (void)op; (void)lambda; (void)out_scalars; (void)scalar_count;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
 int fullmag_fdm_backend_refresh_multilayer_demag(
     fullmag_fdm_backend *handle)
 {
@@ -3538,6 +3733,67 @@ int fullmag_fdm_backend_refresh_multilayer_demag(
     return FULLMAG_FDM_OK;
 #else
     (void)handle;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_multilayer_snapshot_scalars_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
+    uint32_t layer_count)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle || !out_layers || layer_count == 0) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (reject_step_transaction_mutation(*ctx, "multilayer_snapshot_scalars")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+
+    ReceiptSnapshotPhaseGuard snapshot_guard(*ctx);
+    if (ctx->has_multilayer_plan_v2) {
+        if (layer_count != ctx->multilayer_layers.size()) {
+            ctx->last_error = "multilayer scalar snapshot layer_count mismatch";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (!refresh_multilayer_transaction_observables(*ctx, false, true)) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+    } else {
+        if (!ctx->has_region_mask || ctx->region_mask == nullptr) {
+            ctx->last_error =
+                "multilayer scalar snapshot on single-grid handles requires a region mask";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (ctx->regional_field_drive_count != 0 || ctx->has_magnetoelastic) {
+            ctx->last_error =
+                "multilayer scalar snapshot on single-grid handles does not support regional field drives or magnetoelastic coupling";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (!context_ensure_observable_fields(
+                *ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS | OBSERVABLE_ENDPOINT_H_ANI)) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+        if (ctx->has_rotated_interfacial_dmi) {
+            const bool rot_ok = ctx->precision == FULLMAG_FDM_PRECISION_DOUBLE
+                ? launch_rotated_interfacial_dmi_field_fp64(*ctx)
+                : launch_rotated_interfacial_dmi_field_fp32(*ctx);
+            if (!rot_ok) {
+                return FULLMAG_FDM_ERR_CUDA;
+            }
+        }
+    }
+
+    if (!context_snapshot_multilayer_scalars_v1(*ctx, out_layers, layer_count)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    snapshot_guard.commit();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)out_layers;
+    (void)layer_count;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
 }
@@ -3606,6 +3862,32 @@ int fullmag_fdm_backend_snapshot_stats(
     return FULLMAG_FDM_OK;
 #else
     (void)handle; (void)out_stats;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_average_magnetization_f64(
+    fullmag_fdm_backend *handle,
+    double               out_avg_m[3])
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle || !out_avg_m) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (ctx->has_multilayer_plan_v2) {
+        ctx->last_error = "average_magnetization_f64 is single-grid only";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    ReceiptSnapshotPhaseGuard receipt_snapshot_phase(*ctx);
+    const bool ok = ctx->precision == FULLMAG_FDM_PRECISION_DOUBLE
+        ? reduce_average_m_fp64(*ctx, out_avg_m)
+        : reduce_average_m_fp32(*ctx, out_avg_m);
+    if (!ok) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    receipt_snapshot_phase.commit();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle; (void)out_avg_m;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
 }
@@ -4153,6 +4435,192 @@ int fullmag_fdm_backend_set_static_external_field_f64(
 #endif
 }
 
+int fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_hysteresis_stage_config_v1 *config)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle || !config) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (config->abi_version != FULLMAG_FDM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION ||
+        config->struct_size != sizeof(fullmag_fdm_hysteresis_stage_config_v1)) {
+        ctx->last_error = "hysteresis_stage_config_v1_abi_mismatch";
+        return FULLMAG_FDM_ERR_ABI;
+    }
+    if (config->reserved0 != 0 ||
+        (config->has_external_field != 0 && config->has_external_field != 1) ||
+        (config->disable_precession != 0 && config->disable_precession != 1) ||
+        (config->has_time_policy != 0 && config->has_time_policy != 1)) {
+        ctx->last_error = "invalid hysteresis stage reconfigure flags";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const GpuStepTransportAccess step_access(*ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (ctx->has_multilayer_plan_v2) {
+        ctx->last_error =
+            "hysteresis stage reconfigure is unsupported for multilayer v2 handles";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->gpu_transport_rhs.active) {
+        ctx->last_error =
+            "hysteresis stage reconfigure is unsupported while GPU transport is bound";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending ||
+        reject_step_transaction_mutation(*ctx, "hysteresis_stage_reconfigure")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (config->has_external_field != 0) {
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(config->external_field_am[i])) {
+                ctx->last_error =
+                    "hysteresis stage reconfigure requires finite external_field_am";
+                return FULLMAG_FDM_ERR_INVALID;
+            }
+        }
+    }
+    if (!std::isfinite(config->dt_seconds) || config->dt_seconds < 0.0) {
+        ctx->last_error =
+            "hysteresis stage reconfigure requires finite non-negative dt_seconds";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (config->has_time_policy != 0) {
+        const auto &policy = config->time_policy;
+        if (policy.adaptive_enabled != 0) {
+            const bool compatible_integrator =
+                ctx->integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
+                ctx->integrator == FULLMAG_FDM_INTEGRATOR_DP45;
+            const bool valid_mode =
+                policy.adaptive_tolerance_mode == FULLMAG_FDM_ADAPTIVE_MAX_ERROR ||
+                policy.adaptive_tolerance_mode == FULLMAG_FDM_ADAPTIVE_ADVANCED;
+            const bool valid_tolerances =
+                std::isfinite(policy.adaptive_atol) && policy.adaptive_atol >= 0.0 &&
+                std::isfinite(policy.adaptive_rtol) && policy.adaptive_rtol >= 0.0 &&
+                (policy.adaptive_atol > 0.0 || policy.adaptive_rtol > 0.0);
+            const bool compatible_tolerance_mode =
+                (policy.adaptive_tolerance_mode == FULLMAG_FDM_ADAPTIVE_MAX_ERROR &&
+                 policy.adaptive_atol > 0.0 && policy.adaptive_rtol == 0.0) ||
+                (policy.adaptive_tolerance_mode == FULLMAG_FDM_ADAPTIVE_ADVANCED &&
+                 (policy.adaptive_atol > 0.0 || policy.adaptive_rtol > 0.0));
+            const bool valid_bounds =
+                std::isfinite(policy.adaptive_dt_min) && policy.adaptive_dt_min > 0.0 &&
+                std::isfinite(policy.adaptive_dt_max) &&
+                policy.adaptive_dt_max >= policy.adaptive_dt_min;
+            const bool valid_controller =
+                std::isfinite(policy.adaptive_safety) && policy.adaptive_safety > 0.0 &&
+                policy.adaptive_safety <= 1.0 &&
+                std::isfinite(policy.adaptive_growth_limit) &&
+                policy.adaptive_growth_limit > 1.0 &&
+                std::isfinite(policy.adaptive_shrink_limit) &&
+                policy.adaptive_shrink_limit > 0.0 &&
+                policy.adaptive_shrink_limit < 1.0;
+            const bool valid_guards =
+                (policy.has_adaptive_max_spin_rotation == 0 ||
+                 (policy.has_adaptive_max_spin_rotation == 1 &&
+                  std::isfinite(policy.adaptive_max_spin_rotation) &&
+                  policy.adaptive_max_spin_rotation > 0.0)) &&
+                (policy.has_adaptive_norm_tolerance == 0 ||
+                 (policy.has_adaptive_norm_tolerance == 1 &&
+                  std::isfinite(policy.adaptive_norm_tolerance) &&
+                  policy.adaptive_norm_tolerance > 0.0));
+            if (!compatible_integrator || !valid_mode || !valid_tolerances ||
+                !compatible_tolerance_mode || !valid_bounds || !valid_controller ||
+                !valid_guards) {
+                ctx->last_error =
+                    "invalid complete adaptive timestep policy in hysteresis stage reconfigure";
+                return FULLMAG_FDM_ERR_INVALID;
+            }
+        }
+    }
+
+    ctx->has_external_field = config->has_external_field != 0;
+    for (int i = 0; i < 3; ++i) {
+        ctx->external_field[i] =
+            ctx->has_external_field ? config->external_field_am[i] : 0.0;
+    }
+    ctx->disable_precession = config->disable_precession != 0;
+    if (config->dt_seconds > 0.0) {
+        ctx->current_dt = config->dt_seconds;
+    }
+    if (config->has_time_policy != 0) {
+        const auto &policy = config->time_policy;
+        ctx->adaptive_enabled = policy.adaptive_enabled != 0;
+        if (ctx->adaptive_enabled) {
+            ctx->adaptive_tolerance_mode = policy.adaptive_tolerance_mode;
+            ctx->adaptive_atol = policy.adaptive_atol;
+            ctx->adaptive_rtol = policy.adaptive_rtol;
+            ctx->adaptive_dt_min = policy.adaptive_dt_min;
+            ctx->adaptive_dt_max = policy.adaptive_dt_max;
+            ctx->adaptive_safety = policy.adaptive_safety;
+            ctx->adaptive_growth_limit = policy.adaptive_growth_limit;
+            ctx->adaptive_shrink_limit = policy.adaptive_shrink_limit;
+            ctx->adaptive_canonical_controller = true;
+            ctx->has_adaptive_max_spin_rotation =
+                policy.has_adaptive_max_spin_rotation != 0;
+            ctx->adaptive_max_spin_rotation = policy.adaptive_max_spin_rotation;
+            ctx->has_adaptive_norm_tolerance =
+                policy.has_adaptive_norm_tolerance != 0;
+            ctx->adaptive_norm_tolerance = policy.adaptive_norm_tolerance;
+        } else {
+            ctx->adaptive_canonical_controller = false;
+            ctx->has_adaptive_max_spin_rotation = false;
+            ctx->adaptive_max_spin_rotation = 0.0;
+            ctx->has_adaptive_norm_tolerance = false;
+            ctx->adaptive_norm_tolerance = 0.0;
+        }
+    }
+
+    ctx->step_count = 0;
+    ctx->current_time = 0.0;
+    ctx->accepted_step_index = 0;
+    ctx->accepted_step_pending = false;
+    ctx->pending_step_count = 0;
+    ctx->pending_time = 0.0;
+    ctx->pending_dt = 0.0;
+    ctx->step_interrupted = false;
+    ctx->adaptive_rejected_attempts = 0;
+    ctx->adaptive_attempt_trace_count = 0;
+
+    context_reset_integrator_history(*ctx);
+    context_note_field_source_revision_change(*ctx);
+    context_invalidate_observables(*ctx);
+    fullmag_fdm_reset_hot_loop_audit(*ctx);
+
+    {
+        auto &state = *ctx->execution_receipt;
+        std::lock_guard<std::mutex> lock(state.accounting_mutex);
+        const uint64_t required = fullmag_fdm_required_operator_mask(*ctx);
+        state.required_operator_mask = required;
+        state.device_operator_mask = required;
+        state.host_operator_mask = 0;
+        state.executed_device_operator_mask = 0;
+        state.executed_host_operator_mask = 0;
+        state.pending_device_operator_mask = 0;
+        state.reduction_location = FULLMAG_FDM_LOCATION_DEVICE;
+        state.fallback_count = 0;
+        state.hot_loop_full_vector_h2d_count = 0;
+        state.hot_loop_full_vector_h2d_bytes = 0;
+        state.hot_loop_full_vector_d2h_count = 0;
+        state.hot_loop_full_vector_d2h_bytes = 0;
+        state.hot_loop_host_compute_count = 0;
+        state.hot_loop_host_sync_count = 0;
+        state.hot_loop_control_scalar_d2h_bytes = 0;
+        state.hot_loop_control_scalar_host_sync_count = 0;
+        state.observation_full_vector_h2d_count = 0;
+        state.observation_full_vector_h2d_bytes = 0;
+        state.observation_full_vector_d2h_count = 0;
+        state.observation_full_vector_d2h_bytes = 0;
+    }
+
+    ctx->last_error.clear();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)config;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
 template <typename Descriptor>
 static int set_regional_field_drives_impl(
     fullmag_fdm_backend *handle,
@@ -4291,8 +4759,27 @@ int fullmag_fdm_backend_set_slonczewski_time_expression_v1(
     fullmag_fdm_backend *handle, const double *program, uint64_t program_words,
     double stage_origin_s, const double *events_s, uint64_t event_count)
 {
+#if FULLMAG_HAS_CUDA
     if (handle == nullptr) return FULLMAG_FDM_ERR_INVALID;
     auto &ctx = *reinterpret_cast<Context *>(handle);
+    const GpuStepTransportAccess step_access(ctx);
+    if (!step_access.acquired()) return FULLMAG_FDM_ERR_INVALID;
+    if (reject_step_transaction_mutation(ctx, "slonczewski_time_expression_change")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    const bool supported_integrator =
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_HEUN ||
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK4 ||
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45 ||
+        ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3;
+    if (ctx.has_multilayer_plan_v2 ||
+        ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE ||
+        !supported_integrator) {
+        ctx.last_error =
+            "slonczewski_time_expression_unsupported: requires single-grid FP64 (Heun, RK4, RK23, DP45, or ABM3)";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
     if (!ctx.has_slonczewski_stt || ctx.current_time != 0.0 ||
         !std::isfinite(stage_origin_s) || stage_origin_s < 0.0 ||
         fullmag_time_expression_reads_t(program, program_words) < 0 ||
@@ -4313,7 +4800,15 @@ int fullmag_fdm_backend_set_slonczewski_time_expression_v1(
     if (event_count > 0) {
         ctx.slonczewski_time_events_s.assign(events_s, events_s + event_count);
     }
+    context_note_field_source_revision_change(ctx);
+    context_invalidate_observables(ctx);
+    ctx.last_error.clear();
     return FULLMAG_FDM_OK;
+#else
+    (void)handle; (void)program; (void)program_words;
+    (void)stage_origin_s; (void)events_s; (void)event_count;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
 }
 
 /* ── Error ── */

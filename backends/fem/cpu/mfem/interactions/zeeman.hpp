@@ -31,6 +31,9 @@ struct ZeemanRuntimeState {
     double stage_start_time_s = 0.0;
     double last_evaluation_time_s = 0.0;
     uint64_t regional_drive_revision = 0;
+    bool h_drive_materialized = false;
+    uint64_t last_materialized_revision = 0;
+    double last_materialized_stage_start_time_s = 0.0;
     /* First non-finite value of a host-expression drive; the step entry point
      * reports it (mask_expression_non_finite). */
     std::string host_expression_error;

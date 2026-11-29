@@ -1449,6 +1449,23 @@ pub(crate) fn execute_gpu_charge_transport(
 }
 
 #[cfg(feature = "cuda")]
+fn public_gpu_charge_device_ordinal() -> Result<i32, crate::types::RunError> {
+    if let Ok(value) = std::env::var("FULLMAG_FDM_GPU_INDEX")
+        .or_else(|_| std::env::var("FULLMAG_CUDA_DEVICE_INDEX"))
+    {
+        return value.parse::<i32>().map_err(|_| crate::types::RunError {
+            message: format!("invalid explicit CUDA device ordinal '{value}'"),
+        });
+    }
+    if let Some(index) = crate::solver_runtime::selection::fallback_runtime_gpu_index("fdm") {
+        return i32::try_from(index).map_err(|_| crate::types::RunError {
+            message: format!("runtime FDM GPU index {index} overflows i32"),
+        });
+    }
+    Ok(0)
+}
+
+#[cfg(feature = "cuda")]
 pub(crate) fn execute_public_gpu_charge_only(
     plan: &fullmag_ir::FdmPlanIR,
     artifact_writer: Option<crate::artifact_pipeline::ArtifactPipelineSender>,
@@ -1467,16 +1484,7 @@ pub(crate) fn execute_public_gpu_charge_only(
             ),
         });
     };
-    let device_ordinal = std::env::var("FULLMAG_FDM_GPU_INDEX")
-        .or_else(|_| std::env::var("FULLMAG_CUDA_DEVICE_INDEX"))
-        .ok()
-        .map(|value| {
-            value.parse::<i32>().map_err(|_| RunError {
-                message: format!("invalid explicit CUDA device ordinal '{value}'"),
-            })
-        })
-        .transpose()?
-        .unwrap_or(0);
+    let device_ordinal = public_gpu_charge_device_ordinal()?;
     let input =
         input_from_resolved(plan, descriptor, device_ordinal).map_err(|error| RunError {
             message: error.to_string(),
@@ -1588,11 +1596,17 @@ pub(crate) fn execute_public_gpu_charge_only(
     )?;
     let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
 
+    let linear_solver_realization = resolve_charge_linear_solver_realization(
+        std::env::var("FULLMAG_FDM_CHARGE_GPU_DIRECT_SOLVER")
+            .ok()
+            .as_deref(),
+    );
     let auxiliary_artifact = AuxiliaryArtifact {
         relative_path: format!("transport/{}/fdm_gpu_charge_v1.json", descriptor.module_id),
         bytes: serde_json::to_vec_pretty(&serde_json::json!({
             "execution": charge_provenance,
             "supported_features": solved.supported_features,
+            "linear_solver_realization": linear_solver_realization,
         }))
         .map_err(|error| RunError {
             message: format!("serialize FDM GPU charge provenance: {error}"),
@@ -1616,6 +1630,22 @@ pub(crate) fn execute_public_gpu_charge_only(
         auxiliary_artifacts: vec![auxiliary_artifact],
         provenance,
     })
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn resolve_charge_linear_solver_realization(override_value: Option<&str>) -> &'static str {
+    match override_value {
+        Some(raw)
+            if raw
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .eq_ignore_ascii_case("cudss") =>
+        {
+            "cudss_direct_cholesky_opt_in"
+        }
+        _ => "cg_device_amg_wcycle_v1",
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -2048,6 +2078,30 @@ mod tests {
     }
 
     #[test]
+    fn opt_in_cudss_linear_solver_realization_matches_native_env_parsing() {
+        assert_eq!(
+            resolve_charge_linear_solver_realization(None),
+            "cg_device_amg_wcycle_v1"
+        );
+        assert_eq!(
+            resolve_charge_linear_solver_realization(Some("")),
+            "cg_device_amg_wcycle_v1"
+        );
+        assert_eq!(
+            resolve_charge_linear_solver_realization(Some("amg")),
+            "cg_device_amg_wcycle_v1"
+        );
+        assert_eq!(
+            resolve_charge_linear_solver_realization(Some("cudss")),
+            "cudss_direct_cholesky_opt_in"
+        );
+        assert_eq!(
+            resolve_charge_linear_solver_realization(Some("  CuDSS \t\n")),
+            "cudss_direct_cholesky_opt_in"
+        );
+    }
+
+    #[test]
     fn expanded_boundary_faces_use_axis_local_canonical_indices() {
         use fullmag_ir::{
             ResolvedChargeBoundaryConditionIR as Condition, ResolvedChargeBoundaryFaceIR,
@@ -2335,5 +2389,30 @@ mod tests {
         ];
         input.gauge = GpuChargeGauge::ZeroMeanPerFreeComponent;
         input
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn public_gpu_charge_device_ordinal_uses_thread_local_fallback_when_env_unset() {
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({ "device": "gpu", "device_index": 2 }),
+        );
+        crate::solver_runtime::selection::apply_runtime_gpu_index(&problem, "fdm");
+
+        if std::env::var_os("FULLMAG_FDM_GPU_INDEX").is_none()
+            && std::env::var_os("FULLMAG_CUDA_DEVICE_INDEX").is_none()
+        {
+            assert_eq!(public_gpu_charge_device_ordinal().unwrap(), 2);
+        }
+
+        let clean_problem = fullmag_ir::ProblemIR::bootstrap_example();
+        crate::solver_runtime::selection::apply_runtime_gpu_index(&clean_problem, "fdm");
+        if std::env::var_os("FULLMAG_FDM_GPU_INDEX").is_none()
+            && std::env::var_os("FULLMAG_CUDA_DEVICE_INDEX").is_none()
+        {
+            assert_eq!(public_gpu_charge_device_ordinal().unwrap(), 0);
+        }
     }
 }

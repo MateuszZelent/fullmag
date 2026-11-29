@@ -141,7 +141,15 @@ bool context_complete_solver_receipt_attempt(Context &ctx, const char *operation
     if (adaptive_graph_already_completed) {
         return true;
     }
-    const cudaError_t err = cudaStreamSynchronize(nullptr);
+    cudaError_t err = cudaSuccess;
+    if (ctx.compute_stream != nullptr && ctx.compute_ready_event != nullptr) {
+        if (!context_begin_compute_stream_work(ctx, operation)) {
+            return false;
+        }
+        err = cudaStreamSynchronize(context_compute_stream(ctx));
+    } else {
+        err = cudaStreamSynchronize(context_orchestration_stream(ctx));
+    }
     if (err != cudaSuccess) {
         set_cuda_error(ctx, operation, err);
         return false;

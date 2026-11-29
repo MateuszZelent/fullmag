@@ -659,6 +659,429 @@ void cpu_double_reciprocal_m2_affine_constitutive_oracle(bool sparse = false)
         "affine reciprocal M2 diagonal response has negative dissipation");
 }
 
+void persistent_session_c_abi_m1_and_m2_parity_and_diagnostics()
+{
+    // Null destroy and invalidate must be safe no-ops.
+    fullmag_fem_steady_transport_session_destroy_v1(nullptr);
+    fullmag_fem_steady_transport_session_invalidate_v1(nullptr);
+
+    const double nodes[] = {
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0,
+    };
+    const uint32_t cell_types[] = {
+        FULLMAG_FEM_CELL_TET4, FULLMAG_FEM_CELL_TET4, FULLMAG_FEM_CELL_TET4,
+        FULLMAG_FEM_CELL_TET4, FULLMAG_FEM_CELL_TET4, FULLMAG_FEM_CELL_TET4,
+    };
+    const uint32_t cell_offsets[] = {0, 4, 8, 12, 16, 20, 24};
+    const uint32_t cell_nodes[] = {
+        0, 1, 2, 6, 0, 2, 3, 6, 0, 4, 5, 6,
+        0, 5, 1, 6, 0, 3, 7, 6, 0, 7, 4, 6,
+    };
+    const uint32_t facet_types[] = {
+        FULLMAG_FEM_FACET_TRI3, FULLMAG_FEM_FACET_TRI3, FULLMAG_FEM_FACET_TRI3,
+        FULLMAG_FEM_FACET_TRI3, FULLMAG_FEM_FACET_TRI3, FULLMAG_FEM_FACET_TRI3,
+        FULLMAG_FEM_FACET_TRI3, FULLMAG_FEM_FACET_TRI3, FULLMAG_FEM_FACET_TRI3,
+        FULLMAG_FEM_FACET_TRI3, FULLMAG_FEM_FACET_TRI3, FULLMAG_FEM_FACET_TRI3,
+    };
+    const uint32_t facet_roles[] = {
+        FULLMAG_FEM_FACET_ROLE_EXTERIOR, FULLMAG_FEM_FACET_ROLE_EXTERIOR,
+        FULLMAG_FEM_FACET_ROLE_EXTERIOR, FULLMAG_FEM_FACET_ROLE_EXTERIOR,
+        FULLMAG_FEM_FACET_ROLE_EXTERIOR, FULLMAG_FEM_FACET_ROLE_EXTERIOR,
+        FULLMAG_FEM_FACET_ROLE_EXTERIOR, FULLMAG_FEM_FACET_ROLE_EXTERIOR,
+        FULLMAG_FEM_FACET_ROLE_EXTERIOR, FULLMAG_FEM_FACET_ROLE_EXTERIOR,
+        FULLMAG_FEM_FACET_ROLE_EXTERIOR, FULLMAG_FEM_FACET_ROLE_EXTERIOR,
+    };
+    const uint32_t facet_offsets[] = {0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36};
+    const uint32_t facet_nodes[] = {
+        0, 7, 3, 0, 4, 7, 1, 2, 6, 5, 1, 6,
+        0, 1, 5, 0, 5, 4, 2, 3, 6, 3, 7, 6,
+        0, 2, 1, 0, 3, 2, 4, 5, 6, 7, 4, 6,
+    };
+    const uint32_t facet_markers[] = {1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6};
+    const double conductivity[] = {3.5, 3.5, 3.5, 3.5, 3.5, 3.5};
+    double m0[24]{};
+    double m1[24]{};
+    for (int i = 0; i < 8; ++i) {
+        m0[3 * i + 0] = 0.0; m0[3 * i + 1] = 0.0; m0[3 * i + 2] = 1.0;
+        const double inv = 1.0 / std::sqrt(1.0 + 0.02 * 0.02 + 0.01 * 0.01);
+        m1[3 * i + 0] = 0.02 * inv;
+        m1[3 * i + 1] = 0.01 * inv;
+        m1[3 * i + 2] = 1.0 * inv;
+    }
+    const uint32_t charge_attrs[] = {1, 2};
+    double charge_vals_base[] = {0.0, 1.0};
+    double charge_vals_scaled[] = {0.2, 0.7};
+
+    auto make_base = [&](const double *m_ptr, const double *v_ptr, bool is_m2) {
+        auto req = base_request();
+        if (is_m2) {
+            req.constitutive_version = "transport_constitutive.reciprocal.fullmag.v1";
+            req.operator_version = "fem_charge_spin_conforming_h1_p1.reciprocal_m2.v1";
+        }
+        req.mesh.abi_version = FULLMAG_FEM_MESH_DESC_ABI_VERSION;
+        req.mesh.struct_size = sizeof(req.mesh);
+        req.mesh.nodes_xyz = nodes; req.mesh.nodes_xyz_len = 24;
+        req.mesh.cell_types = cell_types; req.mesh.cell_types_len = 6;
+        req.mesh.cell_offsets = cell_offsets; req.mesh.cell_offsets_len = 7;
+        req.mesh.cell_nodes = cell_nodes; req.mesh.cell_nodes_len = 24;
+        req.mesh.facet_types = facet_types; req.mesh.facet_types_len = 12;
+        req.mesh.facet_roles = facet_roles; req.mesh.facet_roles_len = 12;
+        req.mesh.facet_offsets = facet_offsets; req.mesh.facet_offsets_len = 13;
+        req.mesh.facet_nodes = facet_nodes; req.mesh.facet_nodes_len = 36;
+        req.mesh.facet_markers = facet_markers; req.mesh.facet_markers_len = 12;
+        req.charge_conductivity_spm_per_element = conductivity;
+        req.charge_conductivity_spm_per_element_len = 6;
+        req.magnetization_xyz = m_ptr; req.magnetization_xyz_len = 24;
+        req.sigma_s_spm = 5.0;
+        req.polarization_p = 0.2;
+        req.theta_sh = 0.12;
+        req.lambda_sf_m = 0.4;
+        req.has_lambda_j = 1; req.lambda_j_m = 0.2;
+        req.has_lambda_phi = 1; req.lambda_phi_m = 0.3;
+        req.gamma_e_per_ts = 1.76085963023e11;
+        req.saturation_magnetization_apm = 8.0e5;
+        req.relative_tolerance = 1.0e-12;
+        req.absolute_tolerance = 0.0;
+        req.maximum_iterations = 1000;
+        req.charge_dirichlet_boundary_attributes = charge_attrs;
+        req.charge_dirichlet_values_v = v_ptr;
+        req.charge_dirichlet_count = 2;
+        return req;
+    };
+
+    auto check_array_parity = [](const double *a, const double *b, std::size_t n, const char *label) {
+        double max_diff = 0.0;
+        double max_ref = 1.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            max_diff = std::max(max_diff, std::abs(a[i] - b[i]));
+            max_ref = std::max(max_ref, std::abs(b[i]));
+        }
+        require(max_diff <= 1.0e-11 * max_ref, label);
+    };
+
+    // 1. M1 persistent session create + 3 evaluations (initial, rotated m, affine scaled V).
+    fullmag_fem_steady_transport_session_create_request_v1 create_m1{};
+    create_m1.abi_version = FULLMAG_FEM_STEADY_TRANSPORT_SESSION_ABI_VERSION;
+    create_m1.struct_size = sizeof(create_m1);
+    create_m1.base = make_base(m0, charge_vals_base, false);
+    create_m1.is_reciprocal_m2 = 0;
+
+    fullmag_fem_steady_transport_session_v1 *session_m1 = nullptr;
+    char err_buf[256]{};
+    require(fullmag_fem_steady_transport_session_create_v1(
+                &create_m1, &session_m1, err_buf, sizeof(err_buf)) == FULLMAG_FEM_OK &&
+            session_m1 != nullptr,
+        "M1 persistent session create failed");
+
+    double s_pot[8]{}, s_cur[24]{}, s_spin[24]{}, s_scur[72]{}, s_trq[24]{};
+    double c_pot[8]{}, c_cur[24]{}, c_spin[24]{}, c_scur[72]{}, c_trq[24]{};
+    auto bind_result = [](double *pot, double *cur, double *sp, double *sc, double *trq) {
+        auto r = base_result();
+        r.electric_potential_v = pot; r.electric_potential_v_len = 8;
+        r.charge_current_density_xyz_apm2 = cur; r.charge_current_density_xyz_apm2_len = 24;
+        r.spin_potential_xyz_v = sp; r.spin_potential_xyz_v_len = 24;
+        r.spin_current_tensor_row_major_qia_apm2 = sc; r.spin_current_tensor_row_major_qia_apm2_len = 72;
+        r.torque_xyz_per_s = trq; r.torque_xyz_len = 24;
+        return r;
+    };
+    auto make_diag = []() {
+        fullmag_fem_steady_transport_session_diagnostics_v1 d{};
+        d.abi_version = FULLMAG_FEM_STEADY_TRANSPORT_SESSION_ABI_VERSION;
+        d.struct_size = sizeof(d);
+        return d;
+    };
+
+    auto req_m1_0 = make_base(m0, charge_vals_base, false);
+    auto res_s = bind_result(s_pot, s_cur, s_spin, s_scur, s_trq);
+    auto diag = make_diag();
+    require(fullmag_fem_steady_transport_session_evaluate_v1(
+                session_m1, &req_m1_0, &res_s, &diag) == FULLMAG_FEM_OK,
+        "M1 session eval 0 failed");
+    require(diag.mesh_rebuild_count == 0 && diag.charge_solve_count == 1 && diag.charge_cache_hits == 0,
+        "M1 session eval 0 diagnostics mismatch");
+
+    auto req_m1_1 = make_base(m1, charge_vals_scaled, false);
+    diag = make_diag();
+    require(fullmag_fem_steady_transport_session_evaluate_v1(
+                session_m1, &req_m1_1, &res_s, &diag) == FULLMAG_FEM_OK,
+        "M1 session eval 1 (rotated m + scaled V) failed");
+    require(diag.mesh_rebuild_count == 0 && diag.charge_solve_count == 1 &&
+            diag.charge_cache_hits == 1 && diag.charge_scaled_from_cache == 1,
+        "M1 session eval 1 must scale cached charge without re-solving");
+
+    auto res_c = bind_result(c_pot, c_cur, c_spin, c_scur, c_trq);
+    require(fullmag_fem_solve_steady_transport_v1(&req_m1_1, &res_c) == FULLMAG_FEM_OK,
+        "M1 cold reference solve failed");
+    check_array_parity(s_pot, c_pot, 8, "M1 session C ABI potential parity");
+    check_array_parity(s_cur, c_cur, 24, "M1 session C ABI charge current parity");
+    check_array_parity(s_spin, c_spin, 24, "M1 session C ABI spin potential parity");
+    check_array_parity(s_trq, c_trq, 24, "M1 session C ABI torque parity");
+    fullmag_fem_steady_transport_session_destroy_v1(session_m1);
+
+    // 2. M2 persistent session create + 2 evaluations vs cold M2 one-shot.
+    fullmag_fem_steady_transport_session_create_request_v1 create_m2{};
+    create_m2.abi_version = FULLMAG_FEM_STEADY_TRANSPORT_SESSION_ABI_VERSION;
+    create_m2.struct_size = sizeof(create_m2);
+    create_m2.base = make_base(m0, charge_vals_base, true);
+    create_m2.is_reciprocal_m2 = 1;
+    create_m2.sigma_parallel_spm = 5.5;
+    create_m2.sigma_perpendicular_spm = 3.5;
+    create_m2.sigma_ahe_spm = 0.3;
+
+    fullmag_fem_steady_transport_session_v1 *session_m2 = nullptr;
+    require(fullmag_fem_steady_transport_session_create_v1(
+                &create_m2, &session_m2, err_buf, sizeof(err_buf)) == FULLMAG_FEM_OK &&
+            session_m2 != nullptr,
+        "M2 persistent session create failed");
+
+    fullmag_fem_steady_transport_m2_request_v1 m2_req_0{};
+    m2_req_0.base = make_base(m0, charge_vals_base, true);
+    m2_req_0.sigma_parallel_spm = 5.5;
+    m2_req_0.sigma_perpendicular_spm = 3.5;
+    m2_req_0.sigma_ahe_spm = 0.3;
+    diag = make_diag();
+    require(fullmag_fem_steady_transport_session_evaluate_m2_v1(
+                session_m2, &m2_req_0, &res_s, &diag) == FULLMAG_FEM_OK,
+        "M2 session eval 0 failed");
+
+    fullmag_fem_steady_transport_m2_request_v1 m2_req_1 = m2_req_0;
+    m2_req_1.base = make_base(m1, charge_vals_scaled, true);
+    diag = make_diag();
+    require(fullmag_fem_steady_transport_session_evaluate_m2_v1(
+                session_m2, &m2_req_1, &res_s, &diag) == FULLMAG_FEM_OK,
+        "M2 session eval 1 failed");
+    require(diag.mesh_rebuild_count == 0, "M2 session must never rebuild mesh");
+
+    require(fullmag_fem_solve_steady_transport_m2_v1(&m2_req_1, &res_c) == FULLMAG_FEM_OK,
+        "M2 cold reference solve failed");
+    check_array_parity(s_pot, c_pot, 8, "M2 session C ABI potential parity");
+    check_array_parity(s_spin, c_spin, 24, "M2 session C ABI spin potential parity");
+    check_array_parity(s_trq, c_trq, 24, "M2 session C ABI torque parity");
+    fullmag_fem_steady_transport_session_invalidate_v1(session_m2);
+    fullmag_fem_steady_transport_session_destroy_v1(session_m2);
+}
+
+struct FsalCallbackProbe {
+    uint64_t eval_count = 0;
+    uint64_t revision_to_publish = 42u;
+};
+
+extern "C" int fsal_probe_transport_eval(
+    void *user_data,
+    const double *m_xyz,
+    uint64_t m_xyz_len,
+    double evaluation_time_s,
+    uint64_t,
+    double *out_torque,
+    uint64_t out_len,
+    uint64_t *out_rev,
+    char *,
+    uint64_t)
+{
+    auto *p = static_cast<FsalCallbackProbe *>(user_data);
+    if (!p || !m_xyz || !out_torque || m_xyz_len != out_len) return -1;
+    p->eval_count += 1u;
+    for (uint64_t i = 0; i < m_xyz_len; i += 3u) {
+        out_torque[i + 0] = 1.0e8 * (0.2 + 0.1 * m_xyz[i + 2] + 1.0e9 * evaluation_time_s);
+        out_torque[i + 1] = -0.5e8 * m_xyz[i + 0];
+        out_torque[i + 2] = 0.3e8 * m_xyz[i + 1];
+    }
+    if (out_rev) *out_rev = p->revision_to_publish;
+    return 0;
+}
+
+extern "C" int fsal_probe_oersted_eval(
+    void *user_data,
+    const double *m_xyz,
+    uint64_t m_xyz_len,
+    double evaluation_time_s,
+    uint64_t,
+    double *out_h,
+    uint64_t out_len,
+    uint64_t *out_rev,
+    char *,
+    uint64_t)
+{
+    auto *p = static_cast<FsalCallbackProbe *>(user_data);
+    if (!p || !m_xyz || !out_h || m_xyz_len != out_len) return -1;
+    p->eval_count += 1u;
+    for (uint64_t i = 0; i < m_xyz_len; i += 3u) {
+        out_h[i + 0] = 0.0;
+        out_h[i + 1] = 0.0;
+        out_h[i + 2] = 1.0e3 * (1.0 + 0.1 * m_xyz[i + 0] + 1.0e9 * evaluation_time_s);
+    }
+    if (out_rev) *out_rev = p->revision_to_publish;
+    return 0;
+}
+
+extern "C" int fsal_probe_noop_attempt(
+    void *, uint64_t, uint64_t, double, double, char *, uint64_t)
+{
+    return 0;
+}
+
+void rk_fsal_and_endpoint_cache_reuse_with_stage_callbacks()
+{
+    const double nodes[] = {
+        0.0, 0.0, 0.0,
+        1.0e-8, 0.0, 0.0,
+        0.0, 1.0e-8, 0.0,
+        0.0, 0.0, 1.0e-8,
+    };
+    const uint32_t cell_types[] = {FULLMAG_FEM_CELL_TET4};
+    const uint32_t cell_offsets[] = {0, 4};
+    const uint32_t cell_nodes[] = {0, 1, 2, 3};
+    const uint64_t cell_ordinals[] = {0};
+    const uint32_t cell_markers[] = {1};
+    const uint32_t facet_types[] = {
+        FULLMAG_FEM_FACET_TRI3, FULLMAG_FEM_FACET_TRI3,
+        FULLMAG_FEM_FACET_TRI3, FULLMAG_FEM_FACET_TRI3,
+    };
+    const uint32_t facet_roles[] = {
+        FULLMAG_FEM_FACET_ROLE_EXTERIOR, FULLMAG_FEM_FACET_ROLE_EXTERIOR,
+        FULLMAG_FEM_FACET_ROLE_EXTERIOR, FULLMAG_FEM_FACET_ROLE_EXTERIOR,
+    };
+    const uint32_t facet_offsets[] = {0, 3, 6, 9, 12};
+    const uint32_t facet_nodes[] = {0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3};
+    const uint64_t facet_ordinals[] = {0, 1, 2, 3};
+    const uint32_t facet_markers[] = {1, 1, 1, 1};
+    const double m_init[] = {
+        1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+    };
+
+    fullmag_fem_plan_desc plan{};
+    plan.mesh.abi_version = FULLMAG_FEM_MESH_DESC_ABI_VERSION;
+    plan.mesh.struct_size = sizeof(plan.mesh);
+    plan.mesh.nodes_xyz = nodes; plan.mesh.nodes_xyz_len = 12;
+    plan.mesh.cell_types = cell_types; plan.mesh.cell_types_len = 1;
+    plan.mesh.cell_offsets = cell_offsets; plan.mesh.cell_offsets_len = 2;
+    plan.mesh.cell_nodes = cell_nodes; plan.mesh.cell_nodes_len = 4;
+    plan.mesh.cell_global_ordinals = cell_ordinals; plan.mesh.cell_global_ordinals_len = 1;
+    plan.mesh.cell_markers = cell_markers; plan.mesh.cell_markers_len = 1;
+    plan.mesh.facet_types = facet_types; plan.mesh.facet_types_len = 4;
+    plan.mesh.facet_roles = facet_roles; plan.mesh.facet_roles_len = 4;
+    plan.mesh.facet_offsets = facet_offsets; plan.mesh.facet_offsets_len = 5;
+    plan.mesh.facet_nodes = facet_nodes; plan.mesh.facet_nodes_len = 12;
+    plan.mesh.facet_global_ordinals = facet_ordinals; plan.mesh.facet_global_ordinals_len = 4;
+    plan.mesh.facet_markers = facet_markers; plan.mesh.facet_markers_len = 4;
+    plan.material.saturation_magnetisation = 8.0e5;
+    plan.material.exchange_stiffness = 1.3e-11;
+    plan.material.damping = 0.1;
+    plan.material.gyromagnetic_ratio = 2.211e5;
+    plan.fe_order = 1;
+    plan.hmax = 1.0e-8;
+    plan.precision = FULLMAG_FEM_PRECISION_DOUBLE;
+    plan.integrator = FULLMAG_FEM_INTEGRATOR_RK23_BS;
+    plan.enable_exchange = 1;
+    plan.enable_demag = 0;
+    plan.demag_realization = FULLMAG_FEM_DEMAG_AIRBOX_ROBIN;
+    plan.has_external_field = 1;
+    plan.external_field_am[2] = 1.0e4;
+    plan.initial_magnetization_xyz = m_init;
+    plan.initial_magnetization_len = 12;
+    plan.dt_seconds = 1.0e-13;
+    plan.gpu_device_index = -1;
+    plan.mfem_device_string = "cpu";
+    plan.has_precession_enabled = 1;
+    plan.precession_enabled = 1;
+
+    fullmag_fem_backend *backend = fullmag_fem_backend_create(&plan);
+    const std::string create_err =
+        std::string("RK23 FSAL callback test backend create failed: ") +
+        (fullmag_fem_backend_last_error(nullptr) ? fullmag_fem_backend_last_error(nullptr) : "(no error)");
+    require(backend != nullptr, create_err.c_str());
+
+    FsalCallbackProbe tr_probe{};
+    FsalCallbackProbe oe_probe{};
+    fullmag_fem_stage_transport_callback_v1 tr_cb{};
+    tr_cb.abi_version = FULLMAG_FEM_STAGE_TRANSPORT_CALLBACK_ABI_VERSION;
+    tr_cb.struct_size = sizeof(tr_cb);
+    tr_cb.user_data = &tr_probe;
+    tr_cb.evaluate = &fsal_probe_transport_eval;
+    tr_cb.begin_attempt = &fsal_probe_noop_attempt;
+    tr_cb.commit_attempt = &fsal_probe_noop_attempt;
+    tr_cb.rollback_attempt = &fsal_probe_noop_attempt;
+
+    fullmag_fem_stage_oersted_callback_v1 oe_cb{};
+    oe_cb.abi_version = FULLMAG_FEM_STAGE_OERSTED_CALLBACK_ABI_VERSION;
+    oe_cb.struct_size = sizeof(oe_cb);
+    oe_cb.user_data = &oe_probe;
+    oe_cb.evaluate = &fsal_probe_oersted_eval;
+    oe_cb.begin_attempt = &fsal_probe_noop_attempt;
+    oe_cb.commit_attempt = &fsal_probe_noop_attempt;
+    oe_cb.rollback_attempt = &fsal_probe_noop_attempt;
+
+    require(fullmag_fem_backend_set_stage_transport_callback_v1(backend, &tr_cb) == FULLMAG_FEM_OK,
+        "failed to bind stage transport callback");
+    require(fullmag_fem_backend_set_stage_oersted_callback_v1(backend, &oe_cb) == FULLMAG_FEM_OK,
+        "failed to bind stage oersted callback");
+
+    fullmag_fem_step_stats stats{};
+    fullmag_fem_endpoint_cache_telemetry_v1 ep{};
+    ep.abi_version = FULLMAG_FEM_ENDPOINT_CACHE_TELEMETRY_V1_ABI_VERSION;
+    ep.struct_size = sizeof(ep);
+
+    // Step 1: RK23 has 4 stages; endpoint cache hit eliminates the 5th (0xffff) solve.
+    require(fullmag_fem_backend_step(backend, 1.0e-13, &stats) == FULLMAG_FEM_OK,
+        "RK23 FSAL callback step 1 failed");
+    require(fullmag_fem_backend_snapshot_endpoint_cache_telemetry_v1(backend, &ep) == FULLMAG_FEM_OK,
+        "endpoint cache telemetry snapshot failed on step 1");
+    require(stats.fsal_reused == 0, "step 1 must not reuse FSAL");
+    require(ep.endpoint_cache_hits == 1u && ep.endpoint_refreshes == 0u &&
+            ep.final_refresh_reason == FULLMAG_FEM_ENDPOINT_REFRESH_CACHE_HIT,
+        "step 1 with revisioned callbacks must hit accepted endpoint cache");
+    require(tr_probe.eval_count == 4u && oe_probe.eval_count == 4u,
+        "step 1 must evaluate exactly 4 RK23 stages without extra 0xffff refresh");
+
+    // Step 2: FSAL reuses k0 AND hits endpoint cache -> exactly 3 callback evaluations!
+    tr_probe.eval_count = 0;
+    oe_probe.eval_count = 0;
+    require(fullmag_fem_backend_step(backend, 1.0e-13, &stats) == FULLMAG_FEM_OK,
+        "RK23 FSAL callback step 2 failed");
+    require(fullmag_fem_backend_snapshot_endpoint_cache_telemetry_v1(backend, &ep) == FULLMAG_FEM_OK,
+        "endpoint cache telemetry snapshot failed on step 2");
+    require(stats.fsal_reused == 1, "step 2 with revisioned callbacks must reuse FSAL");
+    require(ep.endpoint_cache_hits == 1u && ep.endpoint_refreshes == 0u,
+        "step 2 with revisioned callbacks must keep endpoint cache hit");
+    require(tr_probe.eval_count == 3u && oe_probe.eval_count == 3u,
+        "step 2 must save both k1 (FSAL) and 0xffff refresh (3 evaluations instead of 5)");
+
+    // External state mutation must invalidate FSAL cleanly.
+    require(fullmag_fem_backend_upload_magnetization_f64(backend, m_init, 12) == FULLMAG_FEM_OK,
+        "upload magnetization failed");
+    tr_probe.eval_count = 0;
+    oe_probe.eval_count = 0;
+    require(fullmag_fem_backend_step(backend, 1.0e-13, &stats) == FULLMAG_FEM_OK,
+        "RK23 step after magnetization upload failed");
+    require(stats.fsal_reused == 0 && tr_probe.eval_count == 4u && oe_probe.eval_count == 4u,
+        "magnetization upload must invalidate FSAL while retaining endpoint cache hit");
+
+    // Zero revision sentinel (mutable/discontinuous state) must conservatively disable FSAL & endpoint cache.
+    // On this transition step, k0 was already cached by the previous revisioned step (3 stages),
+    // then stages 1..3 publish revision 0, triggering the 0xffff endpoint refresh (4 total evals)
+    // and invalidating FSAL so the following step does all 4 stages + 0xffff (5 evals).
+    tr_probe.revision_to_publish = 0u;
+    oe_probe.revision_to_publish = 0u;
+    tr_probe.eval_count = 0;
+    oe_probe.eval_count = 0;
+    require(fullmag_fem_backend_step(backend, 1.0e-13, &stats) == FULLMAG_FEM_OK,
+        "RK23 step with zero revision sentinel failed");
+    require(fullmag_fem_backend_snapshot_endpoint_cache_telemetry_v1(backend, &ep) == FULLMAG_FEM_OK,
+        "endpoint cache telemetry snapshot failed on zero-revision step");
+    require(ep.endpoint_refreshes == 1u && tr_probe.eval_count == 4u && oe_probe.eval_count == 4u,
+        "zero revision sentinel must trigger conservative 0xffff endpoint refresh");
+    tr_probe.eval_count = 0;
+    oe_probe.eval_count = 0;
+    require(fullmag_fem_backend_step(backend, 1.0e-13, &stats) == FULLMAG_FEM_OK,
+        "RK23 second step with zero revision sentinel failed");
+    require(stats.fsal_reused == 0 && tr_probe.eval_count == 5u && oe_probe.eval_count == 5u,
+        "zero revision sentinel must disable next-step FSAL reuse");
+
+    fullmag_fem_backend_destroy(backend);
+}
+
 } // namespace
 
 int run_steady_transport_abi_contract()
@@ -674,6 +1097,8 @@ int run_steady_transport_abi_contract()
         {"cpu_double_reciprocal_m2_request_is_explicit_and_fail_closed", cpu_double_reciprocal_m2_request_is_explicit_and_fail_closed},
         {"reciprocal_m2_affine", +[] { cpu_double_reciprocal_m2_affine_constitutive_oracle(); }},
         {"reciprocal_m2_sparse_u32", +[] { cpu_double_reciprocal_m2_affine_constitutive_oracle(true); }},
+        {"persistent_session_c_abi_m1_and_m2_parity_and_diagnostics", persistent_session_c_abi_m1_and_m2_parity_and_diagnostics},
+        {"rk_fsal_and_endpoint_cache_reuse_with_stage_callbacks", rk_fsal_and_endpoint_cache_reuse_with_stage_callbacks},
     };
     unsigned failures = 0;
     for (const auto &test : cases) {

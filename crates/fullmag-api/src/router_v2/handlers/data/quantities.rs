@@ -99,16 +99,19 @@ fn annotate_runtime_quantity_state(
     let prepared_damping = prepared_only && quantity_spec("mat_alpha").is_some_and(|spec|
         prepared_damping_carriers(snapshot, spec, spec.domain.as_str()).is_some());
     for entry in &mut response.quantities {
+        let Some(spec) = quantity_spec(&entry.id) else {
+            continue;
+        };
+        let live_spec = gpu_m1_live_preview_spec(snapshot, spec);
+        let spec = live_spec.as_ref().unwrap_or(spec);
         if prepared_only
             && !(entry.id == "m" && prepared_m_without_runtime_capabilities
                 || entry.id == "mat_alpha" && prepared_damping
+                || prepared_evaluation_binding(snapshot, spec).is_some()
                 || super::fields::has_saved_transport_field(snapshot, &entry.id))
         {
             continue;
         }
-        let Some(spec) = quantity_spec(&entry.id) else {
-            continue;
-        };
         let preliminary = resolved_quantity_capability_for_snapshot(
             snapshot,
             spec,
@@ -117,7 +120,10 @@ fn annotate_runtime_quantity_state(
             spec.domain.as_str(),
         );
         let supported = preliminary.provider == fullmag_runner::QuantityProviderCapability::Available
-            && !matches!(preliminary.reason_code.as_deref(), Some(PREPARED_DAMPING_READ_ONLY | SAVED_TRANSPORT_READ_ONLY));
+            && !matches!(
+                preliminary.reason_code.as_deref(),
+                Some(PREPARED_DAMPING_READ_ONLY | PREPARED_FIELD_READ_ONLY | SAVED_TRANSPORT_READ_ONLY)
+            );
 
         let status = relevant_field_materialization_status(snapshot, &entry.id);
         let resolved_field = super::fields::resolve_transport_spatial_field(snapshot, &entry.id)
@@ -230,6 +236,18 @@ fn annotate_runtime_quantity_state(
             entry.location = "node".to_owned();
         }
         entry.renderable = resolved.render == fullmag_runner::QuantityRenderCapability::Renderable;
+        if live_spec.is_some() {
+            entry.location = spec.location.as_str().to_owned();
+            entry.interactive_preview = spec.interactive_preview;
+            entry.supports_preview_2d = spec.supports_preview_2d;
+            entry.supports_preview_3d = spec.supports_preview_3d;
+            entry.publication_state = match resolved.publication {
+                fullmag_runner::QuantityPublicationCapability::Interactive => "interactive",
+                fullmag_runner::QuantityPublicationCapability::ExportOnly => "export_only",
+                fullmag_runner::QuantityPublicationCapability::Hidden => "hidden",
+            }
+            .to_owned();
+        }
         entry.resolved_capability = Some(resolved.into());
     }
 }
@@ -253,6 +271,13 @@ fn accepted_fields_await_run(docker_runtime: bool, run_status: Option<&str>) -> 
         && !run_status.is_some_and(|status| {
             matches!(status, "running" | "stopping" | "completed" | "failed" | "cancelled")
         })
+}
+
+pub(super) fn gpu_m1_live_preview_spec(
+    snapshot: &SessionStateResponse,
+    spec: &QuantitySpec,
+) -> Option<QuantitySpec> {
+    snapshot.capabilities.as_ref()?.gpu_m1_live_preview_spec(spec)
 }
 
 pub(crate) fn current_field_carriers(
@@ -290,6 +315,42 @@ pub(crate) fn current_field_carriers(
 
 const PREPARED_DAMPING_READ_ONLY: &str = "prepared_damping_read_only";
 const SAVED_TRANSPORT_READ_ONLY: &str = "saved_transport_read_only";
+const PREPARED_FIELD_READ_ONLY: &str = "prepared_field_read_only";
+
+/// Read permission follows the published step-zero carrier, independently of
+/// whether a solver has resolved an execution lane for the Study.
+fn prepared_evaluation_binding<'a>(
+    snapshot: &'a SessionStateResponse,
+    spec: &QuantitySpec,
+) -> Option<&'a crate::schemas::common::FieldPublicationBinding> {
+    if !spec.ui_exposed
+        || !spec.interactive_preview
+        || !spec.supports_preview_3d
+        || !matches!(
+            spec.shape,
+            fullmag_quantities::QuantityShape::VectorField
+                | fullmag_quantities::QuantityShape::SpatialScalar
+        )
+    {
+        return None;
+    }
+    let quantity = spec.id.as_str();
+    let bundle = snapshot.field_publication_bundles.get(quantity)?;
+    let raw = snapshot.latest_fields.get(quantity)?;
+    let source = raw.pointer("/provenance/source")?.as_str()?;
+    if source != crate::prepared_observation_adoption::PROVENANCE_SOURCE
+        || bundle.observation_frame.source_step != 0
+        || !crate::live_authored_initial_state::qualifies_frame(snapshot, &bundle.observation_frame)
+    {
+        return None;
+    }
+    let ResolvedCurrentFieldSource::Latest(selected) =
+        resolved_current_field_source(snapshot, quantity, usize::from(spec.n_comp))?
+    else {
+        return None;
+    };
+    std::ptr::eq(selected, raw).then_some(&bundle.field)
+}
 
 pub(super) fn saved_transport_capability(
     snapshot: &SessionStateResponse,
@@ -297,8 +358,20 @@ pub(super) fn saved_transport_capability(
     carriers: Vec<FieldCarrierDescriptor>,
     scope: &str,
 ) -> fullmag_runner::ResolvedQuantityCapability {
-    use fullmag_runner::{QuantityProviderCapability, QuantityPublicationCapability,
-        QuantityRenderCapability, QuantityRequestCapability, ResolvedQuantityCapability};
+    read_only_spatial_capability(snapshot, spec, carriers, scope, SAVED_TRANSPORT_READ_ONLY)
+}
+
+fn read_only_spatial_capability(
+    snapshot: &SessionStateResponse,
+    spec: &QuantitySpec,
+    carriers: Vec<FieldCarrierDescriptor>,
+    scope: &str,
+    source: &str,
+) -> fullmag_runner::ResolvedQuantityCapability {
+    use fullmag_runner::{
+        QuantityProviderCapability, QuantityPublicationCapability, QuantityRenderCapability,
+        QuantityRequestCapability, ResolvedQuantityCapability,
+    };
 
     let provider = QuantityProviderCapability::Available;
     let request = QuantityRequestCapability::FieldVector;
@@ -318,7 +391,7 @@ pub(super) fn saved_transport_capability(
     ResolvedQuantityCapability {
         quantity_id: spec.id.as_str().to_string(), provider, request, materialization, render,
         publication: QuantityPublicationCapability::Interactive, scope: scope.to_string(),
-        reason_code: Some(SAVED_TRANSPORT_READ_ONLY.to_string()), lane: SAVED_TRANSPORT_READ_ONLY.to_string(),
+        reason_code: Some(source.to_owned()), lane: source.to_owned(),
         precision: snapshot.session.resolved_precision.as_deref()
             .unwrap_or(snapshot.session.precision.as_str()).to_string(),
         carriers, projections,
@@ -380,6 +453,25 @@ pub(crate) fn resolved_quantity_capability_for_snapshot(
         !(field_only && spec.domain == fullmag_quantities::QuantityDomain::MagneticOnly)
     });
     let mut carriers = carriers;
+    if capabilities.is_none() && !field_only {
+        if let Some(binding) = prepared_evaluation_binding(snapshot, spec) {
+            if carriers.is_empty() {
+                carriers = current_field_carriers(
+                    spec,
+                    &binding.scope_kind,
+                    binding.scope_id.as_deref(),
+                    &binding.carrier_id,
+                    Some(&binding.carrier_fingerprint),
+                    None,
+                );
+            }
+            if !carriers.is_empty() {
+                return read_only_spatial_capability(
+                    snapshot, spec, carriers, scope, PREPARED_FIELD_READ_ONLY,
+                );
+            }
+        }
+    }
     if super::field_resolution::current_fem_damping_uses_nodes(snapshot, spec.id.as_str()) {
         for carrier in &mut carriers { carrier.indexing = "node".to_owned(); }
     }
@@ -699,6 +791,31 @@ mod tests {
             supports_lossy_fallback_override: false,
         });
         snapshot
+    }
+
+    #[test]
+    fn gpu_m1_catalog_admits_the_bound_cell_vector_preview() {
+        let id = "spin_potential";
+        let mut snapshot = snapshot_with_field_provider(id);
+        let mut catalog = QuantityCatalogResponse::build();
+        annotate_runtime_quantity_state(&mut catalog, &snapshot);
+        let descriptor = |catalog: &QuantityCatalogResponse| {
+            catalog.quantities.iter().find(|field| field.id == id).unwrap().clone()
+        };
+        assert!(!descriptor(&catalog).interactive_preview);
+
+        let caps = snapshot.capabilities.as_mut().unwrap();
+        caps.engine_id = RuntimeEngineId::FdmCuda;
+        caps.resolved_quantity_registry = Some(ResolvedQuantityProviderRegistry::from_resolved_plan(
+            caps.engine_id.as_str(), "double", [id], std::iter::empty::<&str>(),
+        ));
+        annotate_runtime_quantity_state(&mut catalog, &snapshot);
+        let live = descriptor(&catalog);
+        assert!(live.requestable && live.interactive_preview && live.renderable);
+        assert_eq!(live.location, "cell");
+        assert_eq!(live.publication_state, "interactive");
+        let tensor = catalog.quantities.iter().find(|field| field.id == "spin_current_tensor").unwrap();
+        assert!(!tensor.interactive_preview);
     }
 
     fn entry(id: &str) -> crate::schemas::quantities::QuantityCatalogEntry {

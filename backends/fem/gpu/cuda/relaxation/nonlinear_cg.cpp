@@ -6,20 +6,18 @@
  * minimization. Runtime routing is enabled only through the native FEM backend
  * step boundary after the GPU transfer-audit preflight succeeds.
  *
- * NOTE: unlike the CPU/MFEM nonlinear-CG in cpu/mfem/relaxation/nonlinear_cg,
- * this GPU implementation is unpreconditioned — it does not apply the
- * exchange-mass preconditioner (M + w·K)^{-1}·M to the tangent gradient
- * before computing the PR+ beta or the descent direction.  This is a valid
- * but slower-converging variant; adding a GPU sparse CG preconditioner
- * solve is deferred.
+ * When exchange is enabled and the cooperative GPU exchange-mass preconditioner
+ * (`bb_exchange_mass`) is active, this GPU implementation applies
+ * z = P_{T_m} (M + w·K)^{-1}·M g to compute preconditioned Polak-Ribiere+ beta
+ * and descent directions, with an automatic safeguard fallback to raw steepest
+ * descent -g on non-descent, restart recovery, or policy=none.
  *
- * The GPU path also omits the CPU's third-tier raw-gradient recovery fallback
- * (retry with d = −g after both preconditioned and restart recoveries fail).
  * Primary and restarted recovery trials use the same canonical direct-energy
  * Armijo decision and bounded refinement owner.
  */
 
 #include "gpu/cuda/relaxation/nonlinear_cg.hpp"
+#include "gpu/cuda/relaxation/bb_exchange_mass.hpp"
 
 #include "context.hpp"
 #include "gpu/cuda/runtime/nvtx_ranges.hpp"
@@ -42,6 +40,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -133,6 +132,9 @@ uint64_t mix_signature(uint64_t seed, uint64_t value) noexcept
 
 uint64_t double_signature(double value) noexcept
 {
+    if (value == 0.0) {
+        value = 0.0;
+    }
     uint64_t bits = 0;
     static_assert(sizeof(bits) == sizeof(value));
     std::memcpy(&bits, &value, sizeof(bits));
@@ -180,6 +182,14 @@ uint64_t ncg_configuration_signature(const Context &ctx) noexcept
         signature, static_cast<uint64_t>(ctx.dmi.bulk_enabled));
     signature = mix_signature(
         signature, static_cast<uint64_t>(ctx.magnetoelastic.enabled));
+    signature = mix_signature(
+        signature, static_cast<uint64_t>(ctx.magnetoelastic.uniform_strain));
+    signature = mix_signature(
+        signature, ctx.magnetoelastic.strain_revision);
+    signature = mix_signature(
+        signature, double_signature(ctx.magnetoelastic.b1));
+    signature = mix_signature(
+        signature, double_signature(ctx.magnetoelastic.b2));
     signature = mix_signature(signature, ctx.material_fields.Ms_field.size());
     signature = mix_signature(signature, ctx.material_fields.A_field.size());
     signature = mix_signature(signature, ctx.material_fields.Ku_field.size());
@@ -462,6 +472,9 @@ bool gpu_relax_ncg_preflight(
         gpu.rk.k[1].x == nullptr ||
         gpu.rk.k[1].y == nullptr ||
         gpu.rk.k[1].z == nullptr ||
+        gpu.rk.k[2].x == nullptr ||
+        gpu.rk.k[2].y == nullptr ||
+        gpu.rk.k[2].z == nullptr ||
         gpu.rk.m_stage.x == nullptr ||
         gpu.rk.m_stage.y == nullptr ||
         gpu.rk.m_stage.z == nullptr) {
@@ -578,15 +591,31 @@ bool gpu_relax_compute_effective_field_energy_gradient_and_direction(
 {
     auto &gpu = ctx.gpu_state.device;
     if (evaluate_fields) {
-        if (!gpu_rk_compute_effective_field_for_magnetization_fresh_demag(
-                ctx,
-                gpu.magnetization.m,
-                stream,
-                n,
-                ctx.state.current_time,
-                "launch GPU nonlinear-CG h_eff accumulation",
-                reason) ||
-            !gpu_rk_reduce_final_energy_terms(ctx, stream, n, blocks, reason)) {
+        const bool require_fresh_demag =
+            ctx.poisson_demag.fresh_initial_guess_required;
+        const bool field_ok = require_fresh_demag
+            ? gpu_rk_compute_effective_field_for_magnetization_fresh_demag(
+                  ctx,
+                  gpu.magnetization.m,
+                  stream,
+                  n,
+                  ctx.state.current_time,
+                  "launch GPU nonlinear-CG h_eff accumulation",
+                  reason)
+            : gpu_rk_compute_effective_field_for_magnetization(
+                  ctx,
+                  gpu.magnetization.m,
+                  stream,
+                  n,
+                  ctx.state.current_time,
+                  "launch GPU nonlinear-CG h_eff accumulation",
+                  reason);
+        if (!field_ok) {
+            ctx.poisson_demag.fresh_initial_guess_required = true;
+            return false;
+        }
+        ctx.poisson_demag.fresh_initial_guess_required = false;
+        if (!gpu_rk_reduce_final_energy_terms(ctx, stream, n, blocks, reason)) {
             return false;
         }
     }
@@ -926,8 +955,8 @@ bool gpu_relax_prepare_descent_direction(
         direction.x,
         direction.y,
         direction.z,
-        gpu.reductions.scalar_workspace,
-        gpu.rk.error.x,
+        reuse_gradient_scalars ? nullptr : gpu.reductions.scalar_workspace,
+        reuse_gradient_scalars ? nullptr : gpu.rk.m_stage.x,
         n,
         stream);
     if (!cuda_launch_ok("launch GPU nonlinear-CG direction preparation", reason)) {
@@ -945,7 +974,7 @@ bool gpu_relax_prepare_descent_direction(
         !gpu_relax_reduce_scalar_sum(
             ctx,
             stream,
-            gpu.rk.error.x,
+            gpu.rk.m_stage.x,
             blocks,
             gpu.reductions.scalar_result + 1,
             "launch GPU nonlinear-CG direction norm reduction",
@@ -1002,6 +1031,62 @@ bool gpu_relax_prepare_descent_direction(
     return true;
 }
 
+bool gpu_relax_prepare_preconditioned_steepest_descent(
+    Context &ctx,
+    cudaStream_t stream,
+    int n,
+    int blocks,
+    double preconditioned_z_dot_g,
+    double &p_dot_g,
+    double &direction_norm_sq,
+    std::string &reason)
+{
+    auto &gpu = ctx.gpu_state.device;
+    auto &direction = gpu.relaxation.nonlinear_cg_direction;
+    fullmag_cuda_relax_ncg_prepare_direction_blocks(
+        gpu.rk.m_backup.x,
+        gpu.rk.m_backup.y,
+        gpu.rk.m_backup.z,
+        gpu.rk.k[2].x,
+        gpu.rk.k[2].y,
+        gpu.rk.k[2].z,
+        gpu.materials.ms,
+        gpu.mesh_metrics.lumped_mass,
+        gpu_relax_ncg_node_mask(ctx),
+        false,
+        direction.x,
+        direction.y,
+        direction.z,
+        nullptr,
+        gpu.reductions.scalar_workspace,
+        n,
+        stream);
+    if (!cuda_launch_ok("launch GPU nonlinear-CG preconditioned direction preparation", reason) ||
+        !gpu_relax_reduce_scalar_sum(
+            ctx,
+            stream,
+            gpu.reductions.scalar_workspace,
+            blocks,
+            gpu.reductions.scalar_result,
+            "launch GPU nonlinear-CG preconditioned direction norm reduction",
+            reason) ||
+        !gpu_rk_read_control_scalar_result(
+            ctx,
+            stream,
+            "cudaMemcpyAsync GPU nonlinear-CG preconditioned direction norm device->host",
+            direction_norm_sq,
+            reason)) {
+        return false;
+    }
+    p_dot_g = -preconditioned_z_dot_g;
+    if (!std::isfinite(p_dot_g) || p_dot_g >= 0.0 ||
+        !std::isfinite(direction_norm_sq) || direction_norm_sq <= 0.0) {
+        reason = "GPU nonlinear-CG preconditioned steepest descent direction is invalid";
+        return false;
+    }
+    return true;
+}
+
 bool gpu_relax_retry_ncg_line_search_with_restart(
     Context &ctx,
     cudaStream_t stream,
@@ -1011,6 +1096,8 @@ bool gpu_relax_retry_ncg_line_search_with_restart(
     FemGpuComponentField &base_h_demag,
     double gradient_norm_sq,
     double gradient_energy_norm_sq,
+    bool allow_preconditioned_restart,
+    double preconditioned_z_dot_g,
     double &p_dot_g,
     double &direction_norm_sq,
     double &trial_step,
@@ -1025,14 +1112,31 @@ bool gpu_relax_retry_ncg_line_search_with_restart(
     std::string &reason)
 {
     auto &gpu = ctx.gpu_state.device;
+    const uint32_t total_cycles =
+        kArmijoRecoveryCycles + (allow_preconditioned_restart ? 1u : 0u);
     for (uint32_t recovery_cycle = 0;
-         recovery_cycle < kArmijoRecoveryCycles;
+         recovery_cycle < total_cycles;
          ++recovery_cycle) {
+        const bool try_preconditioned_cycle =
+            allow_preconditioned_restart && recovery_cycle == 0u;
         gpu.relaxation.nonlinear_cg_direction_valid = false;
         gpu.rk.endpoint_valid = false;
         gpu.rk.endpoint_consumed = true;
         gpu.rk.endpoint_operator_signature = 0;
-        if (!gpu_relax_prepare_descent_direction(
+        if (try_preconditioned_cycle) {
+            if (!gpu_relax_prepare_preconditioned_steepest_descent(
+                    ctx,
+                    stream,
+                    n,
+                    blocks,
+                    preconditioned_z_dot_g,
+                    p_dot_g,
+                    direction_norm_sq,
+                    reason)) {
+                reason.clear();
+                continue;
+            }
+        } else if (!gpu_relax_prepare_descent_direction(
                 ctx,
                 stream,
                 n,
@@ -1050,6 +1154,8 @@ bool gpu_relax_retry_ncg_line_search_with_restart(
             kMinStepSize,
             kMaxStepSize);
         trial_step = restart_step;
+        const uint32_t cycle_max_backtracks =
+            (recovery_cycle + 2u) * kMaxBacktracks;
         while (true) {
             fullmag_cuda_relax_retract_field(
                 gpu.rk.m_backup.x,
@@ -1161,7 +1267,7 @@ bool gpu_relax_retry_ncg_line_search_with_restart(
                     armijo_result.armijo_rhs_j;
                 return true;
             }
-            if (backtracks >= 2u * kMaxBacktracks) {
+            if (backtracks >= cycle_max_backtracks) {
                 break;
             }
             trial_step *= 0.5;
@@ -1169,6 +1275,211 @@ bool gpu_relax_retry_ncg_line_search_with_restart(
         }
     }
     return false;
+}
+
+bool gpu_relax_update_next_preconditioned_direction(
+    Context &ctx,
+    cudaStream_t stream,
+    int n,
+    int blocks,
+    uint64_t accepted_step,
+    bool previous_direction_valid,
+    double accepted_step_size,
+    std::string &reason)
+{
+    auto &gpu = ctx.gpu_state.device;
+    const bool restart_step = accepted_step % kRestartInterval == 0u;
+    double *accepted_gradient_norm_sq =
+        gpu.reductions.scalar_result + kGpuFinalScalarSlots +
+        kNcgAcceptedGradientNormTailSlot;
+    double *previous_g_dot_z =
+        gpu.reductions.scalar_result + kGpuFinalScalarSlots +
+        kNcgPreviousGradientEnergyNormTailSlot;
+    double *pr_plus_numerator =
+        gpu.reductions.scalar_result + kGpuFinalScalarSlots +
+        kNcgPrPlusNumeratorTailSlot;
+    double *scratch_scalar = gpu.reductions.scalar_result;
+
+    // 1. Compute accepted physical gradient g_{k+1} into k[1] and its volume norm.
+    fullmag_cuda_relax_tangent_gradient_and_norm_blocks(
+        gpu.magnetization.m.x,
+        gpu.magnetization.m.y,
+        gpu.magnetization.m.z,
+        gpu.fields.h_eff.x,
+        gpu.fields.h_eff.y,
+        gpu.fields.h_eff.z,
+        gpu.mesh_metrics.lumped_mass,
+        gpu_relax_ncg_node_mask(ctx),
+        gpu.rk.k[1].x,
+        gpu.rk.k[1].y,
+        gpu.rk.k[1].z,
+        gpu.reductions.scalar_workspace,
+        n,
+        stream);
+    if (!cuda_launch_ok("launch GPU nonlinear-CG accepted preconditioned gradient blocks", reason) ||
+        !gpu_relax_reduce_scalar_sum(
+            ctx,
+            stream,
+            gpu.reductions.scalar_workspace,
+            blocks,
+            accepted_gradient_norm_sq,
+            "launch GPU nonlinear-CG accepted gradient norm reduction",
+            reason)) {
+        return false;
+    }
+
+    // 2. Solve z_{k+1} = P_{T_{m_{k+1}}} (M + w K)^{-1} M g_{k+1}.
+    const FemGpuComponentField *z_next = &gpu.rk.k[1];
+#if FULLMAG_HAS_MFEM_STACK
+    auto &workspace = gpu.relaxation.bb_exchange_mass;
+    if (!workspace) {
+        reason = "the backend did not prepare its BB workspace";
+        return false;
+    }
+    const auto bb_begin = std::chrono::steady_clock::now();
+    double z_next_dot_g_next = 0.0;
+    if (!gpu_bb_exchange_mass_solve_and_project(
+            *workspace,
+            gpu.magnetization.m,
+            gpu.rk.k[1],
+            gpu.materials.ms,
+            gpu.mesh_metrics.lumped_mass,
+            gpu_relax_ncg_node_mask(ctx),
+            gpu.mesh_regions.has_periodic_reduced_nodes,
+            gpu.mesh_regions.periodic_representative_nodes,
+            gpu.reductions.scalar_workspace,
+            scratch_scalar,
+            gpu.reductions.temp_storage,
+            static_cast<size_t>(gpu.reductions.temp_storage_bytes),
+            blocks,
+            accepted_step_size,
+            reinterpret_cast<void *>(stream),
+            ctx.transfer_audit.audit,
+            z_next_dot_g_next,
+            reason)) {
+        return false;
+    }
+    gpu.relaxation.bb_preconditioner_wall_time_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - bb_begin).count());
+    if (std::isfinite(z_next_dot_g_next) && z_next_dot_g_next > 0.0) {
+        z_next = &gpu_bb_exchange_mass_direction(*workspace);
+    }
+#else
+    (void)accepted_step_size;
+#endif
+
+    // 3. Reduce <g_k, z_k>, <|g_k|, |z_k|>, and <g_{k+1}, z_{k+1} - P z_k>.
+    fullmag_cuda_relax_ncg_preconditioned_pr_plus_blocks(
+        gpu.magnetization.m.x,
+        gpu.magnetization.m.y,
+        gpu.magnetization.m.z,
+        gpu.rk.k[0].x,
+        gpu.rk.k[0].y,
+        gpu.rk.k[0].z,
+        gpu.rk.k[2].x,
+        gpu.rk.k[2].y,
+        gpu.rk.k[2].z,
+        gpu.rk.k[1].x,
+        gpu.rk.k[1].y,
+        gpu.rk.k[1].z,
+        z_next->x,
+        z_next->y,
+        z_next->z,
+        gpu.materials.ms,
+        gpu.mesh_metrics.lumped_mass,
+        gpu_relax_ncg_node_mask(ctx),
+        gpu.reductions.scalar_workspace,
+        gpu.rk.error.x,
+        gpu.rk.error.y,
+        n,
+        stream);
+    if (!cuda_launch_ok("launch GPU nonlinear-CG preconditioned PR+ blocks", reason) ||
+        !gpu_relax_reduce_scalar_sum(
+            ctx,
+            stream,
+            gpu.reductions.scalar_workspace,
+            blocks,
+            previous_g_dot_z,
+            "launch GPU nonlinear-CG preconditioned PR+ denominator reduction",
+            reason) ||
+        !gpu_relax_reduce_scalar_sum(
+            ctx,
+            stream,
+            gpu.rk.error.x,
+            blocks,
+            scratch_scalar,
+            "launch GPU nonlinear-CG preconditioned PR+ denominator abs reduction",
+            reason) ||
+        !gpu_relax_reduce_scalar_sum(
+            ctx,
+            stream,
+            gpu.rk.error.y,
+            blocks,
+            pr_plus_numerator,
+            "launch GPU nonlinear-CG preconditioned PR+ numerator reduction",
+            reason)) {
+        return false;
+    }
+
+    // 4. Form p_{k+1} = -z_{k+1} + beta * P p_k in-place from the actual accepted
+    //    step direction (leaving nonlinear_cg_direction_backup strictly for rollback),
+    //    and reset to -z_{k+1} if not descent.
+    auto &direction = gpu.relaxation.nonlinear_cg_direction;
+    fullmag_cuda_relax_ncg_update_preconditioned_direction_from_reduced_pr_plus(
+        gpu.magnetization.m.x,
+        gpu.magnetization.m.y,
+        gpu.magnetization.m.z,
+        gpu.rk.k[1].x,
+        gpu.rk.k[1].y,
+        gpu.rk.k[1].z,
+        z_next->x,
+        z_next->y,
+        z_next->z,
+        direction.x,
+        direction.y,
+        direction.z,
+        previous_g_dot_z,
+        scratch_scalar,
+        pr_plus_numerator,
+        gpu.materials.ms,
+        gpu.mesh_metrics.lumped_mass,
+        gpu_relax_ncg_node_mask(ctx),
+        relaxation::reduction_roundoff_bound(3u * static_cast<size_t>(n)),
+        previous_direction_valid,
+        restart_step,
+        direction.x,
+        direction.y,
+        direction.z,
+        gpu.reductions.scalar_workspace,
+        n,
+        stream);
+    if (!cuda_launch_ok("launch GPU nonlinear-CG preconditioned next direction update", reason) ||
+        !gpu_relax_reduce_scalar_sum(
+            ctx,
+            stream,
+            gpu.reductions.scalar_workspace,
+            blocks,
+            scratch_scalar,
+            "launch GPU nonlinear-CG preconditioned next direction descent reduction",
+            reason)) {
+        return false;
+    }
+    fullmag_cuda_relax_ncg_reset_direction_if_not_descent(
+        z_next->x,
+        z_next->y,
+        z_next->z,
+        scratch_scalar,
+        gpu_relax_ncg_node_mask(ctx),
+        direction.x,
+        direction.y,
+        direction.z,
+        n,
+        stream);
+    if (!cuda_launch_ok("launch GPU nonlinear-CG preconditioned next direction device reset", reason)) {
+        return false;
+    }
+    return true;
 }
 
 bool gpu_relax_update_next_direction(
@@ -1197,9 +1508,9 @@ bool gpu_relax_update_next_direction(
         gpu.rk.k[1].x,
         gpu.rk.k[1].y,
         gpu.rk.k[1].z,
-        gpu.relaxation.nonlinear_cg_direction_backup.x,
-        gpu.relaxation.nonlinear_cg_direction_backup.y,
-        gpu.relaxation.nonlinear_cg_direction_backup.z,
+        direction.x,
+        direction.y,
+        direction.z,
         previous_gradient_energy_norm_sq,
         pr_plus_numerator,
         gpu.materials.ms,
@@ -1373,13 +1684,150 @@ int gpu_relax_nonlinear_cg_step(
         return FULLMAG_FEM_OK;
     }
 
+    double preconditioner_step = kDefaultStepSize;
+    if (std::isfinite(ctx.relaxation.step_size) &&
+        ctx.relaxation.step_size > 0.0) {
+        preconditioner_step =
+            std::clamp(ctx.relaxation.step_size, kMinStepSize, kMaxStepSize);
+    }
+    GpuBbExchangeMassStatus bb_status{};
+    gpu_bb_exchange_mass_resolve(ctx, bb_status);
+    if (bb_status.requested_policy == 2u && !bb_status.resolved_enabled) {
+        reason = std::string("FEM GPU BB exchange_mass preconditioner unavailable: ") +
+            (bb_status.fallback_reason != nullptr && bb_status.fallback_reason[0] != '\0'
+                ? bb_status.fallback_reason
+                : "unavailable");
+        return gpu_relax_restore_previous_state_after_failure(
+            ctx,
+            stream,
+            rollback,
+            "exchange-mass direction unavailable",
+            reason,
+            error);
+    }
+    const bool precondition = bb_status.resolved_enabled;
+    bool current_preconditioned_valid = false;
+    double current_z_dot_g = gradient_energy_norm_sq;
+    if (precondition) {
+#if FULLMAG_HAS_MFEM_STACK
+        const auto bb_begin = std::chrono::steady_clock::now();
+        auto &workspace = gpu.relaxation.bb_exchange_mass;
+        if (!workspace) {
+            return gpu_relax_restore_previous_state_after_failure(
+                ctx,
+                stream,
+                rollback,
+                "exchange-mass direction unavailable",
+                "the backend did not prepare its BB workspace",
+                error);
+        }
+        double z_dot_g = 0.0;
+        if (!gpu_bb_exchange_mass_solve_and_project(
+                *workspace,
+                gpu.rk.m_backup,
+                gpu.rk.k[0],
+                gpu.materials.ms,
+                gpu.mesh_metrics.lumped_mass,
+                gpu_relax_ncg_node_mask(ctx),
+                gpu.mesh_regions.has_periodic_reduced_nodes,
+                gpu.mesh_regions.periodic_representative_nodes,
+                gpu.reductions.scalar_workspace,
+                gpu.reductions.scalar_result,
+                gpu.reductions.temp_storage,
+                static_cast<size_t>(gpu.reductions.temp_storage_bytes),
+                blocks,
+                preconditioner_step,
+                reinterpret_cast<void *>(stream),
+                ctx.transfer_audit.audit,
+                z_dot_g,
+                reason)) {
+            return gpu_relax_restore_previous_state_after_failure(
+                ctx,
+                stream,
+                rollback,
+                "exchange-mass direction solve failure",
+                reason,
+                error);
+        }
+        const auto &z_curr = gpu_bb_exchange_mass_direction(*workspace);
+        if (std::isfinite(z_dot_g) && z_dot_g > 0.0) {
+            if (!gpu_rk_copy_component_device(
+                    z_curr,
+                    gpu.rk.k[2],
+                    gpu.lifecycle.node_count,
+                    stream,
+                    "cudaMemcpyAsync GPU nonlinear-CG store preconditioned z_k",
+                    reason)) {
+                return gpu_relax_restore_previous_state_after_failure(
+                    ctx,
+                    stream,
+                    rollback,
+                    "exchange-mass direction copy failure",
+                    reason,
+                    error);
+            }
+            current_preconditioned_valid = true;
+            current_z_dot_g = z_dot_g;
+        } else if (!gpu_rk_copy_component_device(
+                       gpu.rk.k[0],
+                       gpu.rk.k[2],
+                       gpu.lifecycle.node_count,
+                       stream,
+                       "cudaMemcpyAsync GPU nonlinear-CG fallback z_k = g_k",
+                       reason)) {
+            return gpu_relax_restore_previous_state_after_failure(
+                ctx,
+                stream,
+                rollback,
+                "exchange-mass fallback copy failure",
+                reason,
+                error);
+        }
+        gpu.relaxation.bb_preconditioner_wall_time_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - bb_begin).count());
+#endif
+    }
+
     const bool reset_descent_direction =
         !std::isfinite(p_dot_g) || p_dot_g >= 0.0 ||
         !std::isfinite(direction_norm_sq) || direction_norm_sq <= 0.0;
     if (reset_descent_direction) {
         gpu.relaxation.nonlinear_cg_direction_valid = false;
     }
-    if (reset_descent_direction) {
+    if (current_preconditioned_valid &&
+        (!rollback.direction_valid || reset_descent_direction)) {
+        if (!gpu_relax_prepare_preconditioned_steepest_descent(
+                ctx,
+                stream,
+                n,
+                blocks,
+                current_z_dot_g,
+                p_dot_g,
+                direction_norm_sq,
+                reason)) {
+            gpu.relaxation.nonlinear_cg_direction_valid = false;
+            reason.clear();
+            if (!gpu_relax_prepare_descent_direction(
+                    ctx,
+                    stream,
+                    n,
+                    blocks,
+                    gradient_norm_sq,
+                    gradient_energy_norm_sq,
+                    p_dot_g,
+                    direction_norm_sq,
+                    reason)) {
+                return gpu_relax_restore_previous_state_after_failure(
+                    ctx,
+                    stream,
+                    rollback,
+                    "descent-direction preparation failure",
+                    reason,
+                    error);
+            }
+        }
+    } else if (reset_descent_direction) {
         if (!gpu_relax_prepare_descent_direction(
             ctx,
             stream,
@@ -1595,6 +2043,10 @@ int gpu_relax_nonlinear_cg_step(
             backtracks += 1;
         }
         if (!line_search_accepted) {
+            const bool allow_preconditioned_restart =
+                current_preconditioned_valid &&
+                rollback.direction_valid &&
+                !reset_descent_direction;
             if (gpu_relax_retry_ncg_line_search_with_restart(
                     ctx,
                     stream,
@@ -1604,6 +2056,8 @@ int gpu_relax_nonlinear_cg_step(
                     gpu.rk.error,
                     gradient_norm_sq,
                     gradient_energy_norm_sq,
+                    allow_preconditioned_restart,
+                    current_z_dot_g,
                     p_dot_g,
                     direction_norm_sq,
                     trial_step,
@@ -1754,20 +2208,33 @@ int gpu_relax_nonlinear_cg_step(
     }
 
     const uint64_t accepted_step = ctx.relaxation.accepted_steps + 1u;
-    if (!gpu_relax_compute_accepted_gradient_norm_and_pr_plus_numerator(
-            ctx,
-            stream,
-            n,
-            blocks,
-            reason) ||
-        !gpu_relax_update_next_direction(
-            ctx,
-            stream,
-            n,
-            blocks,
-            accepted_step,
-            rollback.direction_valid,
-            reason)) {
+    const bool accepted_previous_direction_valid =
+        gpu.relaxation.nonlinear_cg_direction_valid;
+    const bool direction_updated = precondition
+        ? gpu_relax_update_next_preconditioned_direction(
+              ctx,
+              stream,
+              n,
+              blocks,
+              accepted_step,
+              accepted_previous_direction_valid,
+              std::clamp(trial_step, kMinStepSize, kMaxStepSize),
+              reason)
+        : (gpu_relax_compute_accepted_gradient_norm_and_pr_plus_numerator(
+               ctx,
+               stream,
+               n,
+               blocks,
+               reason) &&
+           gpu_relax_update_next_direction(
+               ctx,
+               stream,
+               n,
+               blocks,
+               accepted_step,
+               accepted_previous_direction_valid,
+               reason));
+    if (!direction_updated) {
         return gpu_relax_restore_previous_state_after_failure(
             ctx,
             stream,

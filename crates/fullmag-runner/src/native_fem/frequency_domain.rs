@@ -112,6 +112,16 @@ pub(crate) struct NativeDrivenFrequencyResponseRequest<'a> {
         Option<NativeDrivenFrequencyResponsePeriodicAirboxCoupledBlockProblem<'a>>,
     pub tiny_validation_problem: Option<NativeDrivenFrequencyResponseTinyValidationProblem<'a>>,
     pub mfem_operator_problem: Option<NativeDrivenFrequencyResponseMfemOperatorProblem<'a>>,
+    pub gpu_direct_policy: u32,
+    #[cfg(feature = "fem-gpu")]
+    pub demag_sparse_blocks: Option<&'a ffi::fullmag_fem_demag_poisson_sparse_blocks>,
+    pub solver_relative_tolerance: Option<f64>,
+    pub solver_absolute_tolerance: Option<f64>,
+    pub solver_max_iterations: Option<u64>,
+    pub solver_restart_iterations: Option<u64>,
+    pub solver_progress_interval_iterations: Option<u64>,
+    pub preconditioner_variant: Option<u32>,
+    pub gpu_demag_mode: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -1036,16 +1046,27 @@ pub(crate) fn solve_native_modal_eigen(
         })
         && request.shared_domain_problem.is_some()
         && request.mfem_operator_problem.is_some();
+    let nonzero_k_floquet_gpu_shared_domain_provider = matches!(
+        request.execution_target,
+        NativeModalExecutionTarget::ProductionGpu
+    ) && request.include_demag
+        && request.spin_wave_bc_kind == "floquet"
+        && request.k_vector_rad_m.is_some_and(|values| {
+            values
+                .iter()
+                .any(|value| value.abs() > GAMMA_POINT_K_COMPONENT_ABS_TOLERANCE_RAD_PER_M)
+        });
     let production_shared_domain_required = matches!(
         request.execution_target,
         NativeModalExecutionTarget::ProductionCpu | NativeModalExecutionTarget::ProductionGpu
     ) && request.include_demag
-        && request.spin_wave_bc_kind == "periodic"
-        && request.k_vector_rad_m.is_none_or(|values| {
-            values
-                .iter()
-                .all(|value| value.abs() <= GAMMA_POINT_K_COMPONENT_ABS_TOLERANCE_RAD_PER_M)
-        });
+        && ((request.spin_wave_bc_kind == "periodic"
+            && request.k_vector_rad_m.is_none_or(|values| {
+                values
+                    .iter()
+                    .all(|value| value.abs() <= GAMMA_POINT_K_COMPONENT_ABS_TOLERANCE_RAD_PER_M)
+            }))
+            || nonzero_k_floquet_gpu_shared_domain_provider);
     validate_native_modal_request_payload_ownership_with_provider(
         request.execution_target,
         production_shared_domain_required,
@@ -1156,6 +1177,7 @@ pub(crate) fn validate_planned_modal_execution_attestation(
                 "gpu_modal_device_krylov",
                 "k0_poisson_airbox_gpu_petsc_slepc",
                 "k0_poisson_airbox_gpu_augmented_cudss",
+                FLOQUET_GPU_CUDSS_ENGINE_ID,
             ],
         ),
     };
@@ -1575,29 +1597,61 @@ fn solve_native_driven_frequency_response_impl(
         mfem_observable_uniform_ms: mfem_operator
             .map_or(0.0, |problem| problem.observable_uniform_ms),
         abi_version: ffi::FULLMAG_FEM_FREQUENCY_DOMAIN_ABI_VERSION,
-        reserved_contract_flags: 0,
+        reserved_contract_flags: ffi::pack_driven_response_contract_flags(
+            request
+                .preconditioner_variant
+                .unwrap_or(ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_UNSPECIFIED),
+            request
+                .gpu_demag_mode
+                .unwrap_or(ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_UNSPECIFIED),
+        ),
         struct_size: std::mem::size_of::<ffi::fullmag_fem_frequency_domain_driven_response_request>(
         ) as u64,
-        solver_relative_tolerance: positive_env_f64(
-            "FULLMAG_FEM_FREQUENCY_RESPONSE_RTOL",
-            "FULLMAG_FMR_RESPONSE_RTOL",
-        ),
-        solver_absolute_tolerance: positive_env_f64(
-            "FULLMAG_FEM_FREQUENCY_RESPONSE_ATOL",
-            "FULLMAG_FMR_RESPONSE_ATOL",
-        ),
-        solver_max_iterations: positive_env_u64(
-            "FULLMAG_FEM_FREQUENCY_RESPONSE_MAX_ITERATIONS",
-            "FULLMAG_FMR_RESPONSE_MAX_ITERATIONS",
-        ),
-        solver_restart_iterations: positive_env_u64(
-            "FULLMAG_FEM_FREQUENCY_RESPONSE_RESTART_ITERATIONS",
-            "FULLMAG_FMR_RESPONSE_RESTART_ITERATIONS",
-        ),
-        solver_progress_interval_iterations: positive_env_u64(
-            "FULLMAG_FEM_FREQUENCY_RESPONSE_PROGRESS_INTERVAL",
-            "FULLMAG_FMR_RESPONSE_PROGRESS_INTERVAL",
-        ),
+        solver_relative_tolerance: request
+            .solver_relative_tolerance
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or_else(|| {
+                positive_env_f64(
+                    "FULLMAG_FEM_FREQUENCY_RESPONSE_RTOL",
+                    "FULLMAG_FMR_RESPONSE_RTOL",
+                )
+            }),
+        solver_absolute_tolerance: request
+            .solver_absolute_tolerance
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or_else(|| {
+                positive_env_f64(
+                    "FULLMAG_FEM_FREQUENCY_RESPONSE_ATOL",
+                    "FULLMAG_FMR_RESPONSE_ATOL",
+                )
+            }),
+        solver_max_iterations: request
+            .solver_max_iterations
+            .filter(|value| *value > 0)
+            .unwrap_or_else(|| {
+                positive_env_u64(
+                    "FULLMAG_FEM_FREQUENCY_RESPONSE_MAX_ITERATIONS",
+                    "FULLMAG_FMR_RESPONSE_MAX_ITERATIONS",
+                )
+            }),
+        solver_restart_iterations: request
+            .solver_restart_iterations
+            .filter(|value| *value > 0)
+            .unwrap_or_else(|| {
+                positive_env_u64(
+                    "FULLMAG_FEM_FREQUENCY_RESPONSE_RESTART_ITERATIONS",
+                    "FULLMAG_FMR_RESPONSE_RESTART_ITERATIONS",
+                )
+            }),
+        solver_progress_interval_iterations: request
+            .solver_progress_interval_iterations
+            .filter(|value| *value > 0)
+            .unwrap_or_else(|| {
+                positive_env_u64(
+                    "FULLMAG_FEM_FREQUENCY_RESPONSE_PROGRESS_INTERVAL",
+                    "FULLMAG_FMR_RESPONSE_PROGRESS_INTERVAL",
+                )
+            }),
         tiny_validation_stiffness_matrix_value_count: tiny_validation
             .and_then(|problem| problem.stiffness_matrix_row_major)
             .map_or(0, |values| values.len() as u64),
@@ -1651,27 +1705,27 @@ fn solve_native_driven_frequency_response_impl(
     };
     let mfem_apply_demag_tangent_with_potential =
         mfem_operator.and_then(|problem| problem.apply_demag_tangent_with_potential);
+    let direct_options = ffi::fullmag_fem_frequency_domain_gpu_direct_options {
+        abi_version: ffi::FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_OPTIONS_ABI_VERSION,
+        struct_size: std::mem::size_of::<ffi::fullmag_fem_frequency_domain_gpu_direct_options>()
+            as u32,
+        gpu_direct_policy: request.gpu_direct_policy,
+        reserved: 0,
+        demag_sparse_blocks: request
+            .demag_sparse_blocks
+            .map_or(std::ptr::null(), |blocks| {
+                blocks as *const ffi::fullmag_fem_demag_poisson_sparse_blocks
+            }),
+    };
     let mut ffi_result = NativeDrivenFrequencyResponseFfiResult::default();
     let rc = unsafe {
-        if let Some(identity) = ffi_identity.as_ref() {
-            ffi::fullmag_fem_frequency_domain_solve_driven_response_with_identity_v1(
-                &ffi_request,
-                identity,
-                mfem_apply_demag_tangent_with_potential,
-                &mut ffi_result.inner,
-            )
-        } else if mfem_apply_demag_tangent_with_potential.is_some() {
-            ffi::fullmag_fem_frequency_domain_solve_driven_response_v10(
-                &ffi_request,
-                mfem_apply_demag_tangent_with_potential,
-                &mut ffi_result.inner,
-            )
-        } else {
-            ffi::fullmag_fem_frequency_domain_solve_driven_response(
-                &ffi_request,
-                &mut ffi_result.inner,
-            )
-        }
+        ffi::fullmag_fem_frequency_domain_solve_driven_response_v14(
+            &ffi_request,
+            ffi_identity.as_ref().map_or(std::ptr::null(), |v| v),
+            mfem_apply_demag_tangent_with_potential,
+            &direct_options,
+            &mut ffi_result.inner,
+        )
     };
     if rc != ffi::FULLMAG_FEM_OK {
         return Err(format!(
@@ -1679,6 +1733,25 @@ fn solve_native_driven_frequency_response_impl(
         ));
     }
     Ok(ffi_result.to_owned_result())
+}
+
+#[cfg(feature = "fem-gpu")]
+impl super::NativeFemBackend {
+    pub(crate) fn export_demag_poisson_sparse_blocks_raw(
+        &mut self,
+    ) -> Result<ffi::fullmag_fem_demag_poisson_sparse_blocks, crate::types::RunError> {
+        let mut blocks: ffi::fullmag_fem_demag_poisson_sparse_blocks =
+            unsafe { std::mem::zeroed() };
+        let status = unsafe {
+            ffi::fullmag_fem_backend_export_demag_poisson_sparse_blocks(self.handle, &mut blocks)
+        };
+        if status != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or(
+                "failed to export FEM demag Poisson sparse blocks for GPU direct solver",
+            ));
+        }
+        Ok(blocks)
+    }
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native", test))]
@@ -2666,40 +2739,57 @@ fn solve_native_modal_eigen_impl(
                 "native FEM modal_eigen v20 boundary rejected caller envelope with status {status}"
             ));
         }
-        let attestation = match unsafe {
-            validate_modal_gpu_attestation_v1(result_v20.gpu_attestation)
-        } {
-            Ok(attestation)
-                if runtime_identity.as_ref().ok() == Some(&attestation.runtime_manifest_sha256)
-                    && session_identity.as_ref() == Some(&attestation.session_context_sha256) =>
-            {
-                attestation
-            }
-            Ok(_) => {
-                unsafe { ffi::fullmag_fem_frequency_domain_result_v20_destroy(&mut result_v20) };
-                return Err("k0_poisson_airbox_gpu_attestation_runtime_or_stage_scope_mismatch".into());
-            }
-            Err(mut error) => {
-                if let Err(reason) = runtime_identity {
-                    error.push_str(&format!("; runtime manifest: {reason}"));
+        let native_interrupted = map_contract_status(result_v20.scientific_result_v18.status)
+            == NativeFrequencyDomainStatus::Interrupted;
+        let attestation = if native_interrupted {
+            // A canceled cuDSS solve has no successful device execution to
+            // attest. Preserve the native cancellation result without
+            // publishing partial GPU capability or stage-scope claims.
+            None
+        } else {
+            Some(match unsafe {
+                validate_modal_gpu_attestation_v1(result_v20.gpu_attestation)
+            } {
+                Ok(attestation)
+                    if runtime_identity.as_ref().ok()
+                        == Some(&attestation.runtime_manifest_sha256)
+                        && session_identity.as_ref()
+                            == Some(&attestation.session_context_sha256) =>
+                {
+                    attestation
                 }
-                let native = &result_v20.scientific_result_v18;
-                append_modal_gpu_failure_context(
-                    &mut error,
-                    map_contract_status(native.status),
-                    &ffi_string(native.error_message),
-                    &ffi_string(native.diagnostics_json),
-                );
-                unsafe { ffi::fullmag_fem_frequency_domain_result_v20_destroy(&mut result_v20) };
-                return Err(error);
-            }
+                Ok(_) => {
+                    unsafe {
+                        ffi::fullmag_fem_frequency_domain_result_v20_destroy(&mut result_v20)
+                    };
+                    return Err(
+                        "k0_poisson_airbox_gpu_attestation_runtime_or_stage_scope_mismatch".into(),
+                    );
+                }
+                Err(mut error) => {
+                    if let Err(reason) = runtime_identity {
+                        error.push_str(&format!("; runtime manifest: {reason}"));
+                    }
+                    let native = &result_v20.scientific_result_v18;
+                    append_modal_gpu_failure_context(
+                        &mut error,
+                        map_contract_status(native.status),
+                        &ffi_string(native.error_message),
+                        &ffi_string(native.diagnostics_json),
+                    );
+                    unsafe {
+                        ffi::fullmag_fem_frequency_domain_result_v20_destroy(&mut result_v20)
+                    };
+                    return Err(error);
+                }
+            })
         };
         let inner = result_v20.scientific_result_v18;
         result_v20.scientific_result_v18 = NativeFrequencyDomainContractFfiResult::default().inner;
         unsafe { ffi::fullmag_fem_frequency_domain_result_v20_destroy(&mut result_v20) };
         (
             NativeFrequencyDomainContractFfiResult { inner },
-            Some(attestation),
+            attestation,
         )
     } else {
         (
@@ -3013,6 +3103,9 @@ const MODAL_GPU_FALLBACK_NONE: u32 = 1;
 #[cfg_attr(not(any(feature = "fem-native", feature = "fem-gpu", test)), expect(dead_code, reason = "native FEM validates these stable GPU attestation ABI values"))]
 const MODAL_GPU_OPERATOR_MATRIX_FREE_SCHUR_CUDA: u32 = 1;
 const MODAL_GPU_OPERATOR_AUGMENTED_ROBIN_CUDSS_CUDA: u32 = 3;
+const FLOQUET_GPU_CUDSS_ENGINE_ID: &str = "native_fem.frequency_domain.floquet_airbox_gpu_augmented_cudss.v1";
+#[cfg_attr(not(any(feature = "fem-native", feature = "fem-gpu", test)), expect(dead_code, reason = "native FEM validates this stable Floquet cuDSS attestation ABI value"))]
+const MODAL_GPU_OPERATOR_AUGMENTED_FLOQUET_CUDSS_CUDA: u32 = 4;
 #[cfg_attr(not(any(feature = "fem-native", feature = "fem-gpu", test)), expect(dead_code, reason = "native FEM validates these stable GPU attestation ABI values"))]
 const MODAL_GPU_HYPRE_MEMORY_DEVICE: u32 = 2;
 #[cfg_attr(not(any(feature = "fem-native", feature = "fem-gpu", test)), expect(dead_code, reason = "native FEM validates these stable GPU attestation ABI values"))]
@@ -3047,10 +3140,10 @@ pub(crate) enum NativeModalGpuFallbackState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(any(feature = "fem-native", feature = "fem-gpu", test)), expect(dead_code, reason = "native FEM constructs this state while validating GPU attestation"))]
 pub(crate) enum NativeModalGpuOperatorKind {
     MatrixFreeSchurCuda,
     AugmentedRobinCudssCuda,
+    AugmentedFloquetCudssCuda,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3267,6 +3360,16 @@ impl NativeModalGpuAttestation {
             ),
             NativeModalGpuOperatorKind::AugmentedRobinCudssCuda => (
                 "augmented_robin_cudss_cuda",
+                serde_json::json!({ "mfem_version": self.mfem_version }),
+                serde_json::json!({
+                    "factorization": "cudss",
+                    "sparse_application": "cusparse",
+                    "projection": "complex_block_rayleigh_ritz",
+                    "sha256": prefixed_hex(&self.object_graph_sha256),
+                }),
+            ),
+            NativeModalGpuOperatorKind::AugmentedFloquetCudssCuda => (
+                "augmented_floquet_cudss_cuda",
                 serde_json::json!({ "mfem_version": self.mfem_version }),
                 serde_json::json!({
                     "factorization": "cudss",
@@ -3555,6 +3658,21 @@ fn parse_modal_gpu_attestation_snapshot(
             }
             (
                 NativeModalGpuOperatorKind::AugmentedRobinCudssCuda,
+                NativeModalGpuHypreMemoryLocation::NotUsed,
+                NativeModalGpuHypreExecutionPolicy::NotUsed,
+            )
+        }
+        MODAL_GPU_OPERATOR_AUGMENTED_FLOQUET_CUDSS_CUDA => {
+            if snapshot.hypre_memory_location != 0
+                || snapshot.hypre_execution_policy != 0
+                || petsc_identity.iter().any(|value| !value.is_empty())
+            {
+                return Err(
+                    "k0_poisson_airbox_gpu_attestation_cudss_has_petsc_identity".to_string()
+                );
+            }
+            (
+                NativeModalGpuOperatorKind::AugmentedFloquetCudssCuda,
                 NativeModalGpuHypreMemoryLocation::NotUsed,
                 NativeModalGpuHypreExecutionPolicy::NotUsed,
             )
@@ -4968,11 +5086,12 @@ mod tests {
     }
 
     #[test]
-    fn planned_gpu_modal_attestation_accepts_only_canonical_or_adapter_engine_id() {
+    fn planned_gpu_modal_attestation_accepts_canonical_and_exact_native_engine_ids() {
         for engine_id in [
             "gpu_modal_device_krylov",
             "k0_poisson_airbox_gpu_petsc_slepc",
             "k0_poisson_airbox_gpu_augmented_cudss",
+            FLOQUET_GPU_CUDSS_ENGINE_ID,
         ] {
             validate_planned_modal_execution_attestation(
                 fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov,
@@ -4981,18 +5100,20 @@ mod tests {
                 0,
                 engine_id,
             )
-            .expect("canonical GPU engine and its explicit native adapter alias are accepted");
+            .expect("canonical and exact native GPU engine identifiers are accepted");
         }
 
-        let error = validate_planned_modal_execution_attestation(
-            fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov,
-            NativeModalExecutionTarget::ProductionGpu,
-            Some(2),
-            0,
-            "fem_eigen_native_gpu",
-        )
-        .expect_err("broad legacy engine id must not attest the exact GPU lane");
-        assert!(error.contains("native_modal_engine_mismatch"));
+        for engine_id in ["fem_eigen_native_gpu", "floquet_airbox_gpu_augmented_cudss"] {
+            let error = validate_planned_modal_execution_attestation(
+                fullmag_ir::FemEigenEngineIR::GpuModalDeviceKrylov,
+                NativeModalExecutionTarget::ProductionGpu,
+                Some(2),
+                0,
+                engine_id,
+            )
+            .expect_err("broad or unversioned adapter IDs must not attest the exact GPU lane");
+            assert!(error.contains("native_modal_engine_mismatch"));
+        }
     }
 
     #[test]
@@ -5362,6 +5483,14 @@ mod tests {
                     periodic_airbox_coupled_block_problem: None,
                     tiny_validation_problem: None,
                     mfem_operator_problem: None,
+                    gpu_direct_policy: 0,
+                    solver_relative_tolerance: None,
+                    solver_absolute_tolerance: None,
+                    solver_max_iterations: None,
+                    solver_restart_iterations: None,
+                    solver_progress_interval_iterations: None,
+                    preconditioner_variant: None,
+                    gpu_demag_mode: None,
                 })
                 .expect_err("native solve should require fem-gpu feature");
             assert!(err.contains("fem-gpu"));
@@ -6174,6 +6303,16 @@ mod tests {
             periodic_airbox_magnetostatic_periodic_node_pairs: &[],
             periodic_airbox_coupled_block_problem: None,
             tiny_validation_problem: None,
+            gpu_direct_policy: 0,
+            #[cfg(feature = "fem-gpu")]
+            demag_sparse_blocks: None,
+            solver_relative_tolerance: None,
+            solver_absolute_tolerance: None,
+            solver_max_iterations: None,
+            solver_restart_iterations: None,
+            solver_progress_interval_iterations: None,
+            preconditioner_variant: None,
+            gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
                 equilibrium_m: &equilibrium_m,
                 h_ext_a_per_m: &h_ext_a_per_m,
@@ -6245,6 +6384,16 @@ mod tests {
             periodic_airbox_magnetostatic_periodic_node_pairs: &[],
             periodic_airbox_coupled_block_problem: None,
             tiny_validation_problem: None,
+            gpu_direct_policy: 0,
+            #[cfg(feature = "fem-gpu")]
+            demag_sparse_blocks: None,
+            solver_relative_tolerance: None,
+            solver_absolute_tolerance: None,
+            solver_max_iterations: None,
+            solver_restart_iterations: None,
+            solver_progress_interval_iterations: None,
+            preconditioner_variant: None,
+            gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
                 equilibrium_m: &equilibrium_m,
                 h_ext_a_per_m: &h_ext_a_per_m,
@@ -6350,6 +6499,16 @@ mod tests {
             periodic_airbox_magnetostatic_periodic_node_pairs: &[],
             periodic_airbox_coupled_block_problem: None,
             tiny_validation_problem: None,
+            gpu_direct_policy: 0,
+            #[cfg(feature = "fem-gpu")]
+            demag_sparse_blocks: None,
+            solver_relative_tolerance: None,
+            solver_absolute_tolerance: None,
+            solver_max_iterations: None,
+            solver_restart_iterations: None,
+            solver_progress_interval_iterations: None,
+            preconditioner_variant: None,
+            gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
                 equilibrium_m: &equilibrium_m,
                 h_ext_a_per_m: &h_ext_a_per_m,
@@ -6473,6 +6632,16 @@ mod tests {
             periodic_airbox_magnetostatic_periodic_node_pairs: &[],
             periodic_airbox_coupled_block_problem: None,
             tiny_validation_problem: None,
+            gpu_direct_policy: 0,
+            #[cfg(feature = "fem-gpu")]
+            demag_sparse_blocks: None,
+            solver_relative_tolerance: None,
+            solver_absolute_tolerance: None,
+            solver_max_iterations: None,
+            solver_restart_iterations: None,
+            solver_progress_interval_iterations: None,
+            preconditioner_variant: None,
+            gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
                 equilibrium_m: &equilibrium_m,
                 h_ext_a_per_m: &h_ext_a_per_m,
@@ -6578,6 +6747,16 @@ mod tests {
             periodic_airbox_magnetostatic_periodic_node_pairs: &[],
             periodic_airbox_coupled_block_problem: None,
             mfem_operator_problem: None,
+            gpu_direct_policy: 0,
+            #[cfg(feature = "fem-gpu")]
+            demag_sparse_blocks: None,
+            solver_relative_tolerance: None,
+            solver_absolute_tolerance: None,
+            solver_max_iterations: None,
+            solver_restart_iterations: None,
+            solver_progress_interval_iterations: None,
+            preconditioner_variant: None,
+            gpu_demag_mode: None,
             tiny_validation_problem: Some(NativeDrivenFrequencyResponseTinyValidationProblem {
                 tangent_dof_count: 2,
                 stiffness_matrix_row_major: None,
@@ -6640,6 +6819,16 @@ mod tests {
             periodic_airbox_magnetostatic_periodic_node_pairs: &[],
             periodic_airbox_coupled_block_problem: None,
             mfem_operator_problem: None,
+            gpu_direct_policy: 0,
+            #[cfg(feature = "fem-gpu")]
+            demag_sparse_blocks: None,
+            solver_relative_tolerance: None,
+            solver_absolute_tolerance: None,
+            solver_max_iterations: None,
+            solver_restart_iterations: None,
+            solver_progress_interval_iterations: None,
+            preconditioner_variant: None,
+            gpu_demag_mode: None,
             tiny_validation_problem: Some(NativeDrivenFrequencyResponseTinyValidationProblem {
                 tangent_dof_count: 2,
                 stiffness_matrix_row_major: None,
@@ -6702,6 +6891,16 @@ mod tests {
             periodic_airbox_magnetostatic_periodic_node_pairs: &[],
             periodic_airbox_coupled_block_problem: None,
             mfem_operator_problem: None,
+            gpu_direct_policy: 0,
+            #[cfg(feature = "fem-gpu")]
+            demag_sparse_blocks: None,
+            solver_relative_tolerance: None,
+            solver_absolute_tolerance: None,
+            solver_max_iterations: None,
+            solver_restart_iterations: None,
+            solver_progress_interval_iterations: None,
+            preconditioner_variant: None,
+            gpu_demag_mode: None,
             tiny_validation_problem: Some(NativeDrivenFrequencyResponseTinyValidationProblem {
                 tangent_dof_count: 2,
                 stiffness_matrix_row_major: None,
@@ -6752,6 +6951,16 @@ mod tests {
                 periodic_airbox_magnetostatic_periodic_node_pairs: &[],
                 periodic_airbox_coupled_block_problem: None,
                 mfem_operator_problem: None,
+                gpu_direct_policy: 0,
+                #[cfg(feature = "fem-gpu")]
+                demag_sparse_blocks: None,
+                solver_relative_tolerance: None,
+                solver_absolute_tolerance: None,
+                solver_max_iterations: None,
+                solver_restart_iterations: None,
+                solver_progress_interval_iterations: None,
+                preconditioner_variant: None,
+                gpu_demag_mode: None,
                 tiny_validation_problem: Some(NativeDrivenFrequencyResponseTinyValidationProblem {
                     tangent_dof_count: 2,
                     stiffness_matrix_row_major: None,
@@ -6935,6 +7144,16 @@ mod tests {
             periodic_airbox_magnetostatic_periodic_node_pairs: &[],
             periodic_airbox_coupled_block_problem: None,
             tiny_validation_problem: None,
+            gpu_direct_policy: 0,
+            #[cfg(feature = "fem-gpu")]
+            demag_sparse_blocks: None,
+            solver_relative_tolerance: None,
+            solver_absolute_tolerance: None,
+            solver_max_iterations: None,
+            solver_restart_iterations: None,
+            solver_progress_interval_iterations: None,
+            preconditioner_variant: None,
+            gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
                 equilibrium_m: &equilibrium_m,
                 h_ext_a_per_m: &h_ext_a_per_m,
@@ -7045,6 +7264,16 @@ mod tests {
             periodic_airbox_magnetostatic_periodic_node_pairs: &[],
             periodic_airbox_coupled_block_problem: None,
             tiny_validation_problem: None,
+            gpu_direct_policy: 0,
+            #[cfg(feature = "fem-gpu")]
+            demag_sparse_blocks: None,
+            solver_relative_tolerance: None,
+            solver_absolute_tolerance: None,
+            solver_max_iterations: None,
+            solver_restart_iterations: None,
+            solver_progress_interval_iterations: None,
+            preconditioner_variant: None,
+            gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
                 equilibrium_m: &equilibrium_m,
                 h_ext_a_per_m: &h_ext_a_per_m,
@@ -7146,6 +7375,16 @@ mod tests {
             periodic_airbox_magnetostatic_periodic_node_pairs: &[],
             periodic_airbox_coupled_block_problem: None,
             tiny_validation_problem: None,
+            gpu_direct_policy: 0,
+            #[cfg(feature = "fem-gpu")]
+            demag_sparse_blocks: None,
+            solver_relative_tolerance: None,
+            solver_absolute_tolerance: None,
+            solver_max_iterations: None,
+            solver_restart_iterations: None,
+            solver_progress_interval_iterations: None,
+            preconditioner_variant: None,
+            gpu_demag_mode: None,
             mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
                 equilibrium_m: &equilibrium_m,
                 h_ext_a_per_m: &h_ext_a_per_m,
@@ -7192,5 +7431,94 @@ mod tests {
         assert!(result
             .diagnostics_json
             .contains("\"validation_fallback_used\":false"));
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn native_driven_frequency_response_explicit_solver_options_avoid_env_mutation() {
+        let frequencies = [1.0e9, 1.5e9];
+        let equilibrium_m = [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+        let drive_real = [1.0e3, 0.0, 1.0e3, 0.0];
+        let temp_dir = std::env::temp_dir().join(format!(
+            "fullmag-runner-explicit-abi-opts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let result = solve_native_driven_frequency_response(NativeDrivenFrequencyResponseRequest {
+            artifact_identity: None,
+            node_count: 2,
+            tangent_dof_count: 4,
+            alpha: 0.02,
+            gamma0: 2.212761569e5,
+            execution_lane: NativeFrequencyDomainExecutionLane::ProductionCpu,
+            frequencies_hz: &frequencies,
+            output_directory: &temp_dir,
+            write_response_fields: false,
+            write_partial_artifacts: false,
+            operator_diagnostics_json: None,
+            interrupt_requested: None,
+            cancel_requested: None,
+            progress_callback: None,
+            requires_periodic_airbox_dynamic_demag: false,
+            requires_floquet_airbox_dynamic_demag: false,
+            magnetic_periodic_constraint_set_count: 0,
+            magnetostatic_periodic_constraint_set_count: 0,
+            periodic_airbox_delta_m_tangent_dof_count: 0,
+            periodic_airbox_delta_phi_dof_count: 0,
+            periodic_airbox_magnetostatic_periodic_node_pairs: &[],
+            periodic_airbox_coupled_block_problem: None,
+            tiny_validation_problem: None,
+            gpu_direct_policy: 0,
+            #[cfg(feature = "fem-gpu")]
+            demag_sparse_blocks: None,
+            solver_relative_tolerance: Some(1.0e-8),
+            solver_absolute_tolerance: None,
+            solver_max_iterations: Some(512),
+            solver_restart_iterations: Some(64),
+            solver_progress_interval_iterations: None,
+            preconditioner_variant: Some(
+                ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI,
+            ),
+            gpu_demag_mode: Some(ffi::FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_DEVICE),
+            mfem_operator_problem: Some(NativeDrivenFrequencyResponseMfemOperatorProblem {
+                equilibrium_m: &equilibrium_m,
+                h_ext_a_per_m: &[0.0, 0.0, 8.0e4],
+                uniaxial_anisotropy_axis: None,
+                uniaxial_anisotropy_field_a_per_m: 0.0,
+                alpha_per_node: None,
+                drive_real: &drive_real,
+                drive_imag: None,
+                exchange_edges: &[],
+                dmi_elements: &[],
+                dmi_lumped_mass: None,
+                dmi_ms_field: None,
+                dmi_uniform_ms: 8.0e5,
+                observable_ms_field: None,
+                observable_uniform_ms: 8.0e5,
+                include_zeeman: true,
+                static_periodic_node_pairs: &[],
+                floquet_k_vector_rad_per_m: None,
+                phase_convention: FrequencyDomainPhaseConvention::ExpIOmegaT,
+                floquet_periodic_pairs: &[],
+                #[cfg(feature = "fem-gpu")]
+                apply_demag_tangent: None,
+                apply_demag_tangent_with_potential: None,
+                demag_tangent_user_data: std::ptr::null_mut(),
+                demag_tangent_matrix_row_major: None,
+            }),
+        })
+        .expect("native frequency response with explicit ABI solver options should succeed");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert_eq!(
+            result.status,
+            NativeFrequencyDomainStatus::Ok,
+            "error_message={}, diagnostics_json={}",
+            result.error_message,
+            result.diagnostics_json
+        );
+        assert_eq!(result.completed_frequency_count, 2);
     }
 }
