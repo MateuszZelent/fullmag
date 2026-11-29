@@ -44,6 +44,8 @@ use crate::relaxation::apply_energy_minimizer_provenance;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 use crate::relaxation::apply_fem_direct_minimizer_policy_provenance;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+use crate::relaxation::apply_native_fem_gpu_bb_preconditioner_runtime_provenance;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 use crate::relaxation::llg_overdamped_uses_pure_damping;
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 use crate::relaxation::RelaxationEnergyPlateauWindow;
@@ -547,6 +549,11 @@ fn normalized_fem_plan_for_runtime(plan: &FemPlanIR) -> Result<FemPlanIR, RunErr
     let normalized_markers = normalized_runtime_element_markers(plan)?;
     let mut normalized = plan.clone();
     normalized.mesh.element_markers = normalized_markers;
+    if normalized.gpu_device_index.is_none() {
+        normalized.gpu_device_index =
+            crate::solver_runtime::selection::fallback_runtime_gpu_index("fem")
+                .and_then(|index| i32::try_from(index).ok());
+    }
     validate_runtime_initial_magnetization(&normalized)?;
     Ok(normalized)
 }
@@ -1882,6 +1889,24 @@ pub fn stage_step_time_frame(
     Ok(frame)
 }
 
+/// Standalone scripted evolution publishes the CUDA FDM clock after adding
+/// the physical stage start. Retained interactive CUDA runtimes publish
+/// stage-local times and continue to use `stage_step_time_frame`.
+pub fn scripted_stage_step_time_frame(
+    problem: &ProblemIR,
+    plan: &ExecutionPlanIR,
+) -> Result<StageStepTimeFrame, RunError> {
+    let frame = stage_step_time_frame(problem, plan)?;
+    match (&plan.backend_plan, &problem.study, frame) {
+        (
+            BackendPlanIR::Fdm(fdm),
+            fullmag_ir::StudyIR::TimeEvolution { .. },
+            StageStepTimeFrame::StageLocal,
+        ) => Ok(crate::fdm::gpu::cuda::fdm_cuda_publication_time_frame(fdm)),
+        (_, _, frame) => Ok(frame),
+    }
+}
+
 fn fdm_stage_step_time_frame(engine_id: &str) -> Result<StageStepTimeFrame, RunError> {
     match engine_id {
         "fdm_cpu_reference" => Ok(StageStepTimeFrame::Absolute),
@@ -2348,13 +2373,6 @@ fn resolve_registry_runtime_for_backend(
     })
 }
 
-fn runtime_device_index(problem: &ProblemIR) -> Option<u32> {
-    runtime_selection(problem)
-        .and_then(|selection| selection.get("device_index"))
-        .and_then(Value::as_u64)
-        .map(|index| index as u32)
-}
-
 fn runtime_fem_policy(problem: &ProblemIR) -> &'static str {
     match runtime_device(problem) {
         Some("cpu") => "cpu",
@@ -2378,20 +2396,7 @@ fn fem_policy_requires_gpu(policy: &str) -> bool {
 }
 
 fn apply_runtime_gpu_index(problem: &ProblemIR, backend: &str) {
-    let Some(index) = runtime_device_index(problem) else {
-        return;
-    };
-    let specific_env = match backend {
-        "fdm" => "FULLMAG_FDM_GPU_INDEX",
-        "fem" => "FULLMAG_FEM_GPU_INDEX",
-        _ => return,
-    };
-    if std::env::var_os(specific_env).is_none() {
-        std::env::set_var(specific_env, index.to_string());
-    }
-    if std::env::var_os("FULLMAG_CUDA_DEVICE_INDEX").is_none() {
-        std::env::set_var("FULLMAG_CUDA_DEVICE_INDEX", index.to_string());
-    }
+    crate::solver_runtime::selection::apply_runtime_gpu_index(problem, backend);
 }
 #[cfg(test)]
 pub(crate) fn execute_fem<'a>(
@@ -3779,6 +3784,21 @@ fn execute_native_fem(
         gpu_demag_provenance.resolved_linear_solver,
         gpu_demag_provenance.fallback_reason,
     );
+    if execution_engine == "fem_native_gpu"
+        && plan.relaxation.as_ref().is_some_and(|control| {
+            control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+        })
+    {
+        let bb_status = backend.gpu_bb_preconditioner_status()?;
+        apply_native_fem_gpu_bb_preconditioner_runtime_provenance(
+            &mut provenance,
+            Some(bb_status.requested_policy),
+            bb_status.resolved_enabled,
+            &bb_status.solver_kind,
+            &bb_status.preconditioner_kind,
+            bb_status.fallback_reason.as_deref(),
+        );
+    }
     if execution_mode == ExecutionMode::Strict && execution_engine == "fem_native_gpu" {
         let build_info = native_fem::strict_gpu_runtime_build_info()?;
         provenance.mfem_version = Some(build_info.mfem_version);
@@ -4547,10 +4567,62 @@ mod tests {
             "native CUDA live rows carrying a full magnetization payload must use the averaged stats"
         );
         assert!(
-            execution.contains("let final_magnetization = backend.copy_m(cell_count)?;")
+            execution.contains("let final_magnetization =")
+                && execution.contains("backend.copy_m(cell_count)?")
                 && execution.contains("record_cuda_final_outputs("),
             "native CUDA final publication must share the final magnetization snapshot"
         );
+    }
+
+    #[test]
+    fn normalized_fem_plan_inherits_thread_local_gpu_device_index_without_env_mutation() {
+        let _guard = env_lock().lock().expect("env mutex");
+        let prev_fem = std::env::var_os("FULLMAG_FEM_GPU_INDEX");
+        let prev_cuda = std::env::var_os("FULLMAG_CUDA_DEVICE_INDEX");
+        unsafe {
+            std::env::remove_var("FULLMAG_FEM_GPU_INDEX");
+            std::env::remove_var("FULLMAG_CUDA_DEVICE_INDEX");
+        }
+
+        let mut problem = ProblemIR::bootstrap_example();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "gpu", "device_index": 2}),
+        );
+        apply_runtime_gpu_index(&problem, "fem");
+
+        assert!(
+            std::env::var_os("FULLMAG_FEM_GPU_INDEX").is_none(),
+            "apply_runtime_gpu_index must not mutate FULLMAG_FEM_GPU_INDEX"
+        );
+        assert!(
+            std::env::var_os("FULLMAG_CUDA_DEVICE_INDEX").is_none(),
+            "apply_runtime_gpu_index must not mutate FULLMAG_CUDA_DEVICE_INDEX"
+        );
+
+        let mut plan = FemPlanIR::default();
+        plan.mesh.nodes = vec![[0.0, 0.0, 0.0]];
+        plan.initial_magnetization = vec![[1.0, 0.0, 0.0]];
+        let normalized = normalized_fem_plan_for_runtime(&plan)
+            .expect("FEM plan normalization must propagate thread-local gpu_device_index");
+        assert_eq!(normalized.gpu_device_index, Some(2));
+
+        let mut explicit_plan = plan.clone();
+        explicit_plan.gpu_device_index = Some(1);
+        let normalized_explicit = normalized_fem_plan_for_runtime(&explicit_plan)
+            .expect("explicit plan gpu_device_index must be preserved");
+        assert_eq!(normalized_explicit.gpu_device_index, Some(1));
+
+        // Clear thread-local slot and restore any prior ambient env vars.
+        apply_runtime_gpu_index(&ProblemIR::bootstrap_example(), "fem");
+        unsafe {
+            if let Some(value) = prev_fem {
+                std::env::set_var("FULLMAG_FEM_GPU_INDEX", value);
+            }
+            if let Some(value) = prev_cuda {
+                std::env::set_var("FULLMAG_CUDA_DEVICE_INDEX", value);
+            }
+        }
     }
 
     #[cfg(feature = "cuda")]
@@ -10270,7 +10342,8 @@ mod tests {
                 && source.contains("let magnetization = if heavy_payload_due && !full_catalog_due {")
                 && source.contains("stats: live_stats,")
                 && source.contains("magnetization,")
-                && source.contains("let action = (live.on_step)(StepUpdate {")
+                && source.contains("let mut update = StepUpdate {")
+                && source.contains("let action = (live.on_step)(update);")
                 && source.contains("coupled_checkpoint: None,"),
             "native FEM direct minimizer must publish live updates after accepted steps"
         );

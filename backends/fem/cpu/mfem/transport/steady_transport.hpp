@@ -1,10 +1,14 @@
 #pragma once
 
+#include "cpu/mfem/common/sparse_linear_solver.hpp"
+
 #include <mfem.hpp>
 
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace fullmag::fem::transport {
@@ -41,6 +45,10 @@ struct SteadyTransportParameters {
     double relative_tolerance = 1.0e-12;
     int maximum_iterations = 1000;
     SpinInterfaceModel interface_model = SpinInterfaceModel::TransparentConformingH1;
+    fullmag::fem::multiphysics::SparseExecutionTarget execution_target =
+        fullmag::fem::multiphysics::SparseExecutionTarget::Cpu;
+    fullmag::fem::multiphysics::SparseCpuBackendPolicy cpu_backend =
+        fullmag::fem::multiphysics::SparseCpuBackendPolicy::Auto;
 };
 
 struct ChargeSolveDiagnostics {
@@ -49,6 +57,7 @@ struct ChargeSolveDiagnostics {
     double relative_residual = std::numeric_limits<double>::infinity();
     double net_boundary_current_a = std::numeric_limits<double>::infinity();
     std::array<double, 3> current_density_volume_average_apm2{};
+    std::string resolved_solver;
 };
 
 struct ChargeTerminalCurrentSolution {
@@ -68,6 +77,7 @@ struct SpinSolveDiagnostics {
     std::array<double, 3> torque_volume_average_per_s{};
     double torque_l2_per_s = 0.0;
     std::array<double, 3> spin_potential_top_minus_bottom_v{};
+    std::string resolved_solver;
 };
 
 struct ReciprocalSolveDiagnostics {
@@ -125,8 +135,91 @@ public:
     const mfem::GridFunction &transport_torque() const;
 
 private:
+    friend class SteadyTransportSession;
     class Impl;
     std::unique_ptr<Impl> impl_;
+};
+
+/*
+ * Persistent session for repeated M1/M2 steady transport evaluations.
+ *
+ * Owns and caches the imported mfem::Mesh, FE spaces, DOF maps, static charge
+ * operator/solution (with exact affine envelope scaling), reusable BilinearForm
+ * & SparseLinearSolver workspaces, and the consistent L2 project_torque mass
+ * matrix across RK substeps.  Warm-starts spin (M1) and coupled_state (M2)
+ * via defect correction with exact independent residual certification.
+ *
+ * Thread safety: single-owner / externally synchronized (Send, not Sync).
+ */
+struct SteadyTransportSessionDiagnostics {
+    ChargeSolveDiagnostics charge;
+    SpinSolveDiagnostics spin;
+    std::uint64_t charge_cache_hits = 0;
+    std::uint64_t charge_solve_count = 0;
+    std::uint64_t mesh_rebuild_count = 0;
+    int warm_start_iterations = 0;
+    bool warm_start_used = false;
+    bool charge_scaled_from_cache = false;
+};
+
+class SteadyTransportSession {
+public:
+    SteadyTransportSession(
+        std::unique_ptr<mfem::Mesh> mesh,
+        const std::vector<double> &charge_conductivity_spm_per_element,
+        const SteadyTransportParameters &parameters);
+    ~SteadyTransportSession();
+
+    SteadyTransportSession(const SteadyTransportSession &) = delete;
+    SteadyTransportSession &operator=(const SteadyTransportSession &) = delete;
+
+    /*
+     * Evaluate the M1 one-way charge+spin transport solve on the cached mesh
+     * and FE spaces.  Reuses or affinely scales the cached static charge
+     * solution when charge BCs are unchanged or uniformly scaled about a
+     * reference potential, and warm-starts the spin linear solve.
+     */
+    SteadyTransportSessionDiagnostics evaluate_m1(
+        const double *magnetization_xyz,
+        std::uint64_t magnetization_xyz_len,
+        const mfem::Array<int> &charge_dirichlet_marker,
+        const std::vector<double> &charge_dirichlet_attr_values,
+        ChargeGauge charge_gauge,
+        const mfem::Array<int> &spin_dirichlet_marker,
+        mfem::VectorCoefficient *spin_boundary_potential);
+
+    /*
+     * Evaluate the M2 reciprocal coupled charge+spin transport solve on the
+     * cached mesh and FE spaces with warm-start defect correction.
+     */
+    SteadyTransportSessionDiagnostics evaluate_m2(
+        const double *magnetization_xyz,
+        std::uint64_t magnetization_xyz_len,
+        const mfem::Array<int> &charge_dirichlet_marker,
+        mfem::Coefficient &charge_boundary_potential,
+        const mfem::Array<int> &spin_dirichlet_marker,
+        mfem::VectorCoefficient *spin_boundary_potential,
+        ChargeGauge charge_gauge);
+
+    const mfem::GridFunction &electric_potential() const;
+    const mfem::GridFunction &charge_current_density() const;
+    const mfem::GridFunction &spin_potential() const;
+    const mfem::GridFunction &spin_current_tensor() const;
+    const mfem::GridFunction &transport_torque() const;
+
+    const mfem::Mesh &mesh() const;
+    std::uint64_t node_count() const;
+    std::uint64_t session_id() const;
+    std::uint64_t charge_cache_hits() const;
+    std::uint64_t charge_solve_count() const;
+    std::uint64_t mesh_rebuild_count() const;
+
+    /* Reset warm-start state (e.g. after a rejected RK step). */
+    void invalidate_warm_start();
+
+private:
+    class SessionImpl;
+    std::unique_ptr<SessionImpl> impl_;
 };
 
 } // namespace fullmag::fem::transport

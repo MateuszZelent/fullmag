@@ -153,64 +153,7 @@ impl ObservationFieldSnapshot {
                 field,
                 request,
                 grid,
-            } => {
-                let quantity = normalized_quantity_name(&request.quantity)?;
-                if field.name != quantity || field.location != "cell" {
-                    return Err(RunError {
-                        message: format!(
-                            "accepted GPU M1 preview '{}' has an incompatible field identity",
-                            request.quantity
-                        ),
-                    });
-                }
-                let cell_count = grid
-                    .into_iter()
-                    .try_fold(1usize, |count, extent| count.checked_mul(extent as usize))
-                    .ok_or_else(|| RunError {
-                        message: "accepted GPU M1 preview grid size overflowed".into(),
-                    })?;
-                let spec = quantity_spec(&quantity).ok_or_else(|| RunError {
-                    message: format!(
-                        "accepted GPU M1 preview '{}' has no quantity descriptor",
-                        request.quantity
-                    ),
-                })?;
-                if spec.shape != QuantityShape::VectorField || spec.n_comp != 3 {
-                    return Err(RunError {
-                        message: format!(
-                            "accepted GPU M1 preview '{}' is not a three-component vector",
-                            request.quantity
-                        ),
-                    });
-                }
-                let expected_values = cell_count.checked_mul(3).ok_or_else(|| RunError {
-                    message: "accepted GPU M1 preview value count overflowed".into(),
-                })?;
-                if field.component_count != spec.n_comp
-                    || field.revision == 0
-                    || field.values.len() != expected_values
-                {
-                    return Err(RunError {
-                        message: format!(
-                            "accepted GPU M1 preview '{}' returned {} values, expected {}",
-                            field.name,
-                            field.values.len(),
-                            expected_values
-                        ),
-                    });
-                }
-                let vectors = field
-                    .values
-                    .chunks_exact(3)
-                    .map(|vector| [vector[0], vector[1], vector[2]])
-                    .collect::<Vec<_>>();
-                let mut preview =
-                    crate::preview::build_grid_preview_field(&request, &vectors, grid, None);
-                preview.source_step = field.step;
-                preview.source_time_seconds = Some(field.time);
-                preview.source_revision = field.revision;
-                Ok(preview)
-            }
+            } => transport_preview_from_snapshot(field, &request, grid),
             Self::Resolved { basis, request, grid, time } => {
                 let count = grid.into_iter().try_fold(1usize, |n, extent| {
                     n.checked_mul(extent as usize)
@@ -279,6 +222,141 @@ fn full_grid_request(
     // be full-grid or it is rejected by the worker instead of being relabeled.
     request.max_points = 0;
     request
+}
+
+fn transport_preview_from_snapshot(
+    field: FieldSnapshot,
+    request: &LivePreviewRequest,
+    grid: [u32; 3],
+) -> Result<LivePreviewField, RunError> {
+    let quantity = normalized_quantity_name(&request.quantity)?;
+    let expected_components = quantity_spec(quantity).map(|spec| spec.n_comp);
+    if !GPU_M1_LIVE_PREVIEW_FIELDS.contains(&quantity)
+        || field.name != quantity
+        || field.location != "cell"
+        || expected_components != Some(field.component_count)
+        || field.component_count == 0
+        || field.revision == 0
+    {
+        return Err(RunError {
+            message: format!("accepted GPU M1 preview '{quantity}' has an incompatible field identity"),
+        });
+    }
+    // The catalogue declares the canonical 1, 3 or 9 components. The existing
+    // transport publication preserves their order when projecting faces to cells.
+    let preview_plan = crate::preview::plan_grid_preview(request, grid);
+    let mut preview = crate::preview::build_grid_preview_field_from_flat_plan(
+        request,
+        &preview_plan,
+        field.values,
+        quantity,
+        None,
+    );
+    validate_full_grid_field(&preview, grid)?;
+    preview.source_step = field.step;
+    preview.source_time_seconds = Some(field.time);
+    preview.source_revision = field.revision;
+    Ok(preview)
+}
+
+fn capture_gpu_m1_observation_fields(
+    transport: Option<&GpuM1TransportSession<NativeGpuM1TransportAbi>>,
+    module_id: Option<&str>,
+    quantities: &[String],
+    grid: [u32; 3],
+    source_step: u64,
+    source_time: f64,
+    solver_dt: f64,
+) -> Result<Vec<FieldSnapshot>, RunError> {
+    let Some((transport, sequence)) = transport
+        .and_then(|transport| transport.accepted_sequence().ok().map(|sequence| (transport, sequence)))
+    else {
+        return Err(RunError {
+            message: GPU_M1_NO_ACCEPTED_SAMPLE_MESSAGE.into(),
+        });
+    };
+    let module_id = module_id.ok_or_else(|| RunError {
+        message: "GPU M1 preview has no resolved transport module".into(),
+    })?;
+    let artifacts = transport
+        .readback_accepted_artifacts_for(quantities)
+        .map_err(|error| RunError {
+            message: format!("reading accepted GPU M1 preview fields failed: {error}"),
+        })?;
+    accepted_transport_field_snapshots(
+        grid,
+        artifacts,
+        quantities,
+        source_step,
+        source_time,
+        solver_dt,
+        sequence,
+        &format!("transport_module:{module_id}:full_solve_domain"),
+    )
+}
+
+fn budgeted_m1_live_quantities(demand: Vec<String>, grid: [u32; 3]) -> Vec<String> {
+    let mut bytes: u64 = 0;
+    let mut quantities = Vec::new();
+    for quantity in demand {
+        if !GPU_M1_LIVE_PREVIEW_FIELDS.contains(&quantity.as_str())
+            || quantities.contains(&quantity)
+        {
+            continue;
+        }
+        let required = estimated_peak_bytes(std::slice::from_ref(&quantity), grid, 0);
+        if bytes.saturating_add(required) <= LIVE_OBSERVATION_MAX_BYTES {
+            bytes += required;
+            quantities.push(quantity);
+        }
+    }
+    quantities
+}
+
+/// Called on the accepted worker's heavy live-capture cadence. Couple the
+/// transport values to the same original solver sample as its magnetization.
+pub(super) fn capture_demanded_gpu_m1_previews(
+    plan: &FdmPlanIR,
+    transport: &GpuM1TransportSession<NativeGpuM1TransportAbi>,
+    stats: &StepStats,
+    config_revision: u64,
+) -> Result<Vec<LivePreviewField>, RunError> {
+    let Some(demand) = crate::live_quantity_demand() else {
+        return Ok(Vec::new());
+    };
+    let grid = plan.grid.cells;
+    // The display's active quantities precede other clients' recent reads.
+    let quantities = budgeted_m1_live_quantities(demand, grid);
+    if quantities.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut fields = capture_gpu_m1_observation_fields(
+        Some(transport),
+        plan.spin_transport_plans
+            .first()
+            .map(|module| module.module_id.as_str()),
+        &quantities,
+        grid,
+        stats.step,
+        super::canonical_fdm_publication_time(plan, stats.time),
+        stats.dt,
+    )?;
+    fields.sort_by_key(|field| quantities.iter().position(|name| name == &field.name));
+    let display = DisplaySelectionState {
+        revision: config_revision,
+        ..Default::default()
+    };
+    let materialized_at = unix_time_ms();
+    fields
+        .into_iter()
+        .map(|field| {
+            let request = full_grid_request(&display, &field.name, grid);
+            let mut preview = transport_preview_from_snapshot(field, &request, grid)?;
+            preview.source_revision = config_revision;
+            preview.materialized_at_unix_ms = materialized_at;
+            Ok(preview)
+        })
+        .collect()
 }
 
 fn quantity_payload_bytes(quantity: &str, cell_count: usize) -> u64 {
@@ -507,7 +585,7 @@ impl FdmLiveObservationScheduler {
 
     /// Construct the live runner scheduler when an accepted GPU M1 transport
     /// session is available. The session is still required at observation time;
-    /// this only makes the explicit spin-vector fields valid demand candidates.
+    /// this only makes the explicit transport fields valid demand candidates.
     pub(crate) fn new_with_gpu_m1_transport(plan: &FdmPlanIR, original_grid: [u32; 3]) -> Self {
         Self::new_with_transport_support(plan, original_grid, true)
     }
@@ -1042,40 +1120,15 @@ impl FdmLiveObservationScheduler {
             let started = Instant::now();
             let publication_time =
                 super::canonical_fdm_publication_time(&self.resolved_basis, capture_time);
-            let materialized = match gpu_transport {
-                Some(transport) => match transport.accepted_sequence() {
-                    Ok(accepted_sequence) => transport
-                        .readback_accepted_artifacts_for(&m1_quantities)
-                        .map_err(|error| RunError {
-                            message: format!(
-                                "reading accepted GPU M1 preview fields failed: {error}"
-                            ),
-                        })
-                        .and_then(|artifacts| {
-                            let module_id =
-                                self.gpu_m1_module_id.as_deref().ok_or_else(|| RunError {
-                                    message: "GPU M1 preview has no resolved transport module"
-                                        .into(),
-                                })?;
-                            accepted_transport_field_snapshots(
-                                self.original_grid,
-                                artifacts,
-                                &m1_quantities,
-                                capture_step,
-                                publication_time,
-                                solver_dt,
-                                accepted_sequence,
-                                &format!("transport_module:{module_id}:full_solve_domain"),
-                            )
-                        }),
-                    Err(_) => Err(RunError {
-                        message: GPU_M1_NO_ACCEPTED_SAMPLE_MESSAGE.into(),
-                    }),
-                },
-                None => Err(RunError {
-                    message: GPU_M1_NO_ACCEPTED_SAMPLE_MESSAGE.into(),
-                }),
-            };
+            let materialized = capture_gpu_m1_observation_fields(
+                gpu_transport,
+                self.gpu_m1_module_id.as_deref(),
+                &m1_quantities,
+                self.original_grid,
+                capture_step,
+                publication_time,
+                solver_dt,
+            );
             match materialized {
                 Ok(fields) => {
                     for field in fields {
@@ -1458,7 +1511,6 @@ mod tests {
         ObservationJobIdentity, SourceStamp, GPU_M1_LIVE_PREVIEW_FIELDS,
         LIVE_OBSERVATION_MAX_BYTES,
     };
-    use crate::quantities::QuantityShape;
     use crate::types::LivePreviewField;
     use crate::DisplaySelectionState;
     use std::collections::BTreeSet;
@@ -1520,74 +1572,80 @@ mod tests {
     }
 
     #[test]
-    fn gpu_m1_live_demand_is_explicit_and_limited_to_spin_vectors() {
-        let mut display = DisplaySelectionState::default();
-        display.revision = 15;
-        display.selection.quantity = "m".to_string();
-        display.observation_quantities = vec![
-            "spin_potential".to_string(),
-            "torque_stt".to_string(),
-            "spin_current_tensor".to_string(),
-        ];
+    fn gpu_m1_live_demand_is_explicit_and_budgeted_in_display_order() {
+        let mut display = DisplaySelectionState {
+            revision: 15,
+            observation_quantities: GPU_M1_LIVE_PREVIEW_FIELDS.map(str::to_owned).to_vec(),
+            ..Default::default()
+        };
         let supported = std::iter::once("m")
-            .chain(GPU_M1_LIVE_PREVIEW_FIELDS.iter().copied())
-            .map(str::to_string)
+            .chain(GPU_M1_LIVE_PREVIEW_FIELDS)
+            .map(str::to_owned)
             .collect::<BTreeSet<_>>();
 
         let (demand, errors) = requested_observation_demand(&display, &supported);
 
-        assert_eq!(demand.quantities, ["spin_potential", "torque_stt", "m"]);
-        assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].0, "spin_current_tensor");
-        for quantity in GPU_M1_LIVE_PREVIEW_FIELDS {
-            let spec = crate::quantities::quantity_spec(quantity).unwrap();
-            assert_eq!(spec.shape, QuantityShape::VectorField);
-            assert_eq!(spec.n_comp, 3);
-        }
+        assert!(errors.is_empty());
+        assert_eq!(
+            demand.quantities,
+            ["V_electric", "J_charge", "spin_potential", "spin_current_tensor", "torque_stt", "m"],
+        );
+        assert_eq!(
+            super::budgeted_m1_live_quantities(demand.quantities, [64, 32, 7]),
+            GPU_M1_LIVE_PREVIEW_FIELDS,
+        );
+        assert_eq!(
+            super::budgeted_m1_live_quantities(
+                ["spin_current_tensor", "J_charge", "spin_potential", "V_electric"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                [512, 256, 7],
+            ),
+            ["spin_current_tensor", "J_charge"],
+        );
 
         display.observation_quantities.clear();
         let (m_only_demand, m_only_errors) = requested_observation_demand(&display, &supported);
         assert!(m_only_errors.is_empty());
         assert_eq!(m_only_demand.quantities, ["m"]);
+        assert!(super::budgeted_m1_live_quantities(m_only_demand.quantities, [64, 32, 7]).is_empty());
     }
 
     #[test]
-    fn materialized_spin_vector_preview_keeps_the_accepted_stamp_and_full_grid_values() {
-        let mut display = DisplaySelectionState::default();
-        display.revision = 12;
-        display.selection.quantity = "spin_potential".to_string();
+    fn materialized_m1_previews_keep_the_accepted_stamp_and_full_grid_components() {
         let grid = [2, 1, 1];
-        let field = super::FieldSnapshot::new(
-            "spin_potential",
-            17,
-            2.5e-12,
-            1.0e-13,
-            3,
-            "xyz",
-            "cell",
-            "transport_module:spin:full_solve_domain",
-            18,
-            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-        )
-        .unwrap();
-        let snapshot = ObservationFieldSnapshot::Materialized {
-            field,
-            request: full_grid_request(&display, "spin_potential", grid),
-            grid,
-        };
+        let display = DisplaySelectionState { revision: 12, ..Default::default() };
+        let fields = [
+            ("V_electric", 1, "scalar"),
+            ("J_charge", 3, "xyz"),
+            ("spin_potential", 3, "xyz"),
+            ("spin_current_tensor", 9, "row_major_Q_ia"),
+            ("torque_stt", 3, "xyz"),
+        ];
+        for (quantity, components, order) in fields {
+            let values = (1..=2 * u32::from(components)).map(f64::from).collect::<Vec<_>>();
+            let field = super::FieldSnapshot::new(
+                quantity, 17, 2.5e-12, 1.0e-13, components, order, "cell",
+                "transport_module:spin:full_solve_domain", 18, values.clone(),
+            ).unwrap();
+            let snapshot = ObservationFieldSnapshot::Materialized {
+                field,
+                request: full_grid_request(&display, quantity, grid),
+                grid,
+            };
 
-        let preview = snapshot.into_live_preview_field(None).unwrap();
+            // The first cell is outside magnetic support and still belongs to transport.
+            let preview = snapshot.into_live_preview_field(Some(&[false, true])).unwrap();
 
-        assert_eq!(preview.quantity, "spin_potential");
-        assert_eq!(preview.source_step, 17);
-        assert_eq!(preview.source_time_seconds, Some(2.5e-12));
-        assert_eq!(preview.source_revision, 18);
-        assert_eq!(preview.original_grid, grid);
-        assert_eq!(preview.preview_grid, grid);
-        assert_eq!(
-            preview.vector_field_values,
-            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
-        );
+            assert_eq!(preview.quantity, quantity);
+            assert_eq!(preview.source_step, 17);
+            assert_eq!(preview.source_time_seconds, Some(2.5e-12));
+            assert_eq!(preview.source_revision, 18);
+            assert_eq!(preview.original_grid, grid);
+            assert_eq!(preview.preview_grid, grid);
+            assert_eq!(preview.vector_field_values, values);
+            assert!(preview.active_mask.is_none());
+        }
     }
 
     #[test]

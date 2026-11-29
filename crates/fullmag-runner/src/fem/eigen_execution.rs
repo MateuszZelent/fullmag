@@ -7,7 +7,8 @@ use super::eigen_capability::{
 use super::eigen_certificate::{modal_participation_for_mode, modal_participation_mesh_context};
 use super::eigen_constants::{FLOQUET_DYNAMIC_DEMAG_UNSUPPORTED, NATIVE_GPU_K0_KITTEL_SOLVER_KIND};
 use super::eigen_equilibrium::{
-    bind_stage_continuation_artifacts, materialize_equilibrium, prepare_single_k_stage_continuation,
+    bind_stage_continuation_artifacts, materialize_equilibrium_shared,
+    prepare_single_k_stage_continuation,
 };
 use super::eigen_equilibrium_contract::{
     AcceptedFemEigenEquilibriumHandoff, AcceptedFemRelaxExactArtifacts,
@@ -1567,8 +1568,11 @@ fn execute_native_gpu_k0_kittel_modal(
             native_gpu_k0_kittel_execution_provenance(plan),
         );
     }
-    let (problem, equilibrium, relaxation_steps, observables, _source_artifact) =
-        materialize_equilibrium(plan, &initial_magnetization, None)?;
+    let materialized = materialize_equilibrium_shared(plan, &initial_magnetization, None)?;
+    let problem = &materialized.problem;
+    let equilibrium = materialized.equilibrium.clone();
+    let relaxation_steps = materialized.relaxation_steps;
+    let observables = materialized.observables.clone();
     let reduction = build_reduction_map(
         &problem.topology,
         &plan.spin_wave_bc,
@@ -2047,8 +2051,13 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
         );
     }
 
-    let (problem, equilibrium, relaxation_steps, observables, source_artifact) =
-        materialize_equilibrium(plan, &initial_magnetization, source_relax_handoff)?;
+    let materialized =
+        materialize_equilibrium_shared(plan, &initial_magnetization, source_relax_handoff)?;
+    let problem = &materialized.problem;
+    let equilibrium = materialized.equilibrium.clone();
+    let relaxation_steps = materialized.relaxation_steps;
+    let observables = materialized.observables.clone();
+    let source_artifact = materialized.source_artifact.clone();
     let topology = &problem.topology;
     let mut solver_kind = solver_kind_label(plan);
     let reduction = build_reduction_map(topology, &plan.spin_wave_bc, plan.k_sampling.as_ref())?;
@@ -2174,7 +2183,7 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
             equilibrium,
             observables,
             relaxation_steps,
-            &problem,
+            problem,
             source_artifact.as_ref(),
             source_relax_handoff,
             topology,
@@ -2208,7 +2217,7 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
                 equilibrium,
                 observables,
                 relaxation_steps,
-                &problem,
+                problem,
                 source_artifact.as_ref(),
                 source_relax_handoff,
                 topology,
@@ -2248,7 +2257,7 @@ pub(super) fn execute_fem_eigen_inner_with_potential_publication(
                 equilibrium,
                 observables,
                 relaxation_steps,
-                &problem,
+                problem,
                 source_artifact.as_ref(),
                 source_relax_handoff,
                 topology,

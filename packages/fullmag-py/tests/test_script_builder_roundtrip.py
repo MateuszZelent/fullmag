@@ -134,7 +134,7 @@ class LayeredMeshAuthoringRoundTripTests(unittest.TestCase):
         self.assertIs(get_origin(transition_literal), Literal)
         self.assertEqual(
             set(get_args(transition_literal)),
-            {"pyramid_to_tetrahedra", "reject"},
+            {"pyramid_to_tetrahedra", "pure_prism", "reject"},
         )
         self.assertIs(get_origin(swept_hints["distribution"]), Literal)
         self.assertEqual(
@@ -153,7 +153,7 @@ class LayeredMeshAuthoringRoundTripTests(unittest.TestCase):
             "sweep_face_meshing": {"triangular", "quadrilateral"},
             "sweep_direction": {"auto", "x", "y", "z"},
             "element_family": {"prism", "hex"},
-            "transition_policy": {"pyramid_to_tetrahedra", "reject"},
+            "transition_policy": {"pyramid_to_tetrahedra", "pure_prism", "reject"},
         }
         for method in (
             fm.world.GeometryMeshHandle.__call__,
@@ -184,6 +184,33 @@ class LayeredMeshAuthoringRoundTripTests(unittest.TestCase):
 
         self.assertIn(".mesh.thin_film(", rendered)
         self.assertIn('topology="prismatic"', rendered)
+        self.assertIn("exact_layers=True", rendered)
+        self.assertEqual(_requested_layered_mesh(rewritten), expected)
+
+    def test_pure_prism_thin_film_round_trips_scene_python_and_ir(self) -> None:
+        with TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            loaded = self._load_layered(
+                root,
+                'film.mesh.thin_film(maximum_element_size=3e-9, layers=4, topology="prismatic", transition="pure_prism", exact_layers=True, order=1)',
+                "pure_prism_source.py",
+            )
+            expected = _requested_layered_mesh(loaded)
+            self.assertEqual(expected["transition_policy"], "pure_prism")
+            self.assertEqual(expected["through_thickness_elements"], 4)
+            scene = json.loads(
+                json.dumps(build_scene_document_from_builder(export_builder_draft(loaded)))
+            )
+            builder = build_builder_from_scene_document(scene)
+            rendered = rewrite_loaded_problem_script(loaded, overrides=builder)[
+                "rendered_source"
+            ]
+            rewritten = _load_text(str(rendered), root, "pure_prism_rewritten.py")
+
+        self.assertIn(".mesh.thin_film(", rendered)
+        self.assertIn('topology="prismatic"', rendered)
+        self.assertIn('transition="pure_prism"', rendered)
+        self.assertIn("layers=4", rendered)
         self.assertIn("exact_layers=True", rendered)
         self.assertEqual(_requested_layered_mesh(rewritten), expected)
 
@@ -1663,6 +1690,58 @@ def _stage_study_ir(loaded: object) -> list[dict[str, object]]:
 
 class SceneRoundTripFidelityTests(unittest.TestCase):
     """The scene renderer must reproduce the physics the original script means."""
+
+    def test_translate_node_and_owner_translation_round_trip_independently(self) -> None:
+        inner_offset = [4e-9, 0.0, 0.0]
+        node_offset = [0.0, 5e-9, 0.0]
+        owner_offset = [0.0, 0.0, 2e-9]
+        with TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            script = (
+                'import fullmag as fm\n'
+                'study = fm.study("translate-owner-roundtrip")\n'
+                'study.engine("fdm")\n'
+                + textwrap.dedent(_SCENE_BODY)
+                + "study.geometry_object("
+                "fm.Box(20e-9, 10e-9, 5e-9, name='lead')"
+                ".translate((4e-9, 0.0, 0.0))"
+                ".translate((0.0, 5e-9, 0.0)), "
+                "name='lead', type='conductor')\n"
+            )
+            loaded = _load_text(script, root, "source.py")
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            lead = next(obj for obj in scene["objects"] if obj["name"] == "lead")
+            geometry_params = lead["geometry"]["geometry_params"]
+            self.assertEqual(geometry_params["by"], node_offset)
+            self.assertEqual(
+                geometry_params["base"]["geometry_params"]["by"], inner_offset
+            )
+            self.assertEqual(lead["transform"]["translation"], [0, 0, 0])
+
+            lead["transform"]["translation"] = owner_offset
+            projected = build_builder_from_scene_document(scene)
+            projected_lead = next(
+                geometry
+                for geometry in projected["geometries"]
+                if geometry["object_id"] == lead["id"]
+            )
+            self.assertEqual(projected_lead["geometry_params"]["by"], node_offset)
+            self.assertEqual(
+                projected_lead["geometry_params"]["translation"], owner_offset
+            )
+
+            rendered_source = render_scene_document_as_script(scene)
+            rendered = _load_text(rendered_source, root, "rendered.py")
+            entries = rendered.problem.to_ir(include_geometry_assets=False)["geometry"]["entries"]
+            translate_entry = next(
+                entry for entry in entries if entry.get("kind") == "translate"
+            )
+            offsets = []
+            current = translate_entry
+            while isinstance(current, dict) and current.get("kind") == "translate":
+                offsets.append(current["by"])
+                current = current.get("base")
+            self.assertEqual(offsets, [owner_offset, node_offset, inner_offset])
 
     def test_region_shape_center_and_cylinder_axis_survive_both_export_routes(self) -> None:
         shapes = [

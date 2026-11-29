@@ -735,8 +735,12 @@ __global__ void ncg_prepare_direction_kernel(
         p_dot_g_sum,
         direction_norm_sum);
     if (threadIdx.x == 0) {
-        block_p_dot_g[blockIdx.x] = p_dot_g_sum;
-        block_direction_norm_sq[blockIdx.x] = direction_norm_sum;
+        if (block_p_dot_g != nullptr) {
+            block_p_dot_g[blockIdx.x] = p_dot_g_sum;
+        }
+        if (block_direction_norm_sq != nullptr) {
+            block_direction_norm_sq[blockIdx.x] = direction_norm_sum;
+        }
     }
 }
 
@@ -1097,6 +1101,143 @@ __global__ void ncg_reset_direction_if_not_descent_kernel(
     px[i] = -gx[i];
     py[i] = -gy[i];
     pz[i] = -gz[i];
+}
+
+__global__ void ncg_preconditioned_pr_plus_kernel(
+    const double *mx,
+    const double *my,
+    const double *mz,
+    const double *previous_gx,
+    const double *previous_gy,
+    const double *previous_gz,
+    const double *previous_zx,
+    const double *previous_zy,
+    const double *previous_zz,
+    const double *trial_gx,
+    const double *trial_gy,
+    const double *trial_gz,
+    const double *trial_zx,
+    const double *trial_zy,
+    const double *trial_zz,
+    const double *ms,
+    const double *lumped_mass,
+    const uint8_t *magnetic_node_mask,
+    double *block_previous_g_dot_z,
+    double *block_previous_g_dot_z_abs,
+    double *block_numerator,
+    int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double local_prev_dot = 0.0;
+    double local_prev_abs = 0.0;
+    double local_numerator = 0.0;
+    if (i < n && active_node(magnetic_node_mask, i)) {
+        const double energy_weight = kMu0 * ms[i] * node_weight(lumped_mass, i);
+        const double term_x = previous_gx[i] * previous_zx[i];
+        const double term_y = previous_gy[i] * previous_zy[i];
+        const double term_z = previous_gz[i] * previous_zz[i];
+        local_prev_dot = energy_weight * (term_x + term_y + term_z);
+        local_prev_abs = energy_weight * (fabs(term_x) + fabs(term_y) + fabs(term_z));
+
+        double transported_zx = 0.0;
+        double transported_zy = 0.0;
+        double transported_zz = 0.0;
+        project_node_tangent(
+            mx[i], my[i], mz[i],
+            previous_zx[i], previous_zy[i], previous_zz[i],
+            transported_zx, transported_zy, transported_zz);
+        local_numerator = energy_weight *
+            (trial_gx[i] * (trial_zx[i] - transported_zx) +
+             trial_gy[i] * (trial_zy[i] - transported_zy) +
+             trial_gz[i] * (trial_zz[i] - transported_zz));
+    }
+    double prev_dot_sum = 0.0;
+    double prev_abs_sum = 0.0;
+    double numerator_sum = 0.0;
+    block_reduce_triple_sum(
+        local_prev_dot,
+        local_prev_abs,
+        local_numerator,
+        prev_dot_sum,
+        prev_abs_sum,
+        numerator_sum);
+    if (threadIdx.x == 0) {
+        block_previous_g_dot_z[blockIdx.x] = prev_dot_sum;
+        block_previous_g_dot_z_abs[blockIdx.x] = prev_abs_sum;
+        block_numerator[blockIdx.x] = numerator_sum;
+    }
+}
+
+__global__ void ncg_update_preconditioned_direction_from_reduced_pr_plus_kernel(
+    const double *mx,
+    const double *my,
+    const double *mz,
+    const double *trial_gx,
+    const double *trial_gy,
+    const double *trial_gz,
+    const double *trial_zx,
+    const double *trial_zy,
+    const double *trial_zz,
+    const double *previous_px,
+    const double *previous_py,
+    const double *previous_pz,
+    const double *previous_g_dot_z_scalar,
+    const double *previous_g_dot_z_abs_scalar,
+    const double *pr_plus_numerator_scalar,
+    const double *ms,
+    const double *lumped_mass,
+    const uint8_t *magnetic_node_mask,
+    double relative_roundoff_bound,
+    bool previous_direction_valid,
+    bool restart_step,
+    double *next_px,
+    double *next_py,
+    double *next_pz,
+    double *block_p_dot_g,
+    int n)
+{
+    const double previous_g_dot_z = previous_g_dot_z_scalar[0];
+    const double previous_g_dot_z_abs = previous_g_dot_z_abs_scalar[0];
+    const double pr_plus_numerator = pr_plus_numerator_scalar[0];
+    double beta = 0.0;
+    if (previous_direction_valid &&
+        !restart_step &&
+        isfinite(previous_g_dot_z) &&
+        isfinite(previous_g_dot_z_abs) &&
+        isfinite(pr_plus_numerator) &&
+        previous_g_dot_z > relative_roundoff_bound * previous_g_dot_z_abs) {
+        beta = fmax(0.0, pr_plus_numerator / previous_g_dot_z);
+    }
+
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double local = 0.0;
+    if (i < n && active_node(magnetic_node_mask, i)) {
+        double transported_x = 0.0;
+        double transported_y = 0.0;
+        double transported_z = 0.0;
+        if (beta != 0.0) {
+            project_node_tangent(
+                mx[i], my[i], mz[i],
+                previous_px[i], previous_py[i], previous_pz[i],
+                transported_x, transported_y, transported_z);
+        }
+        const double px = -trial_zx[i] + beta * transported_x;
+        const double py = -trial_zy[i] + beta * transported_y;
+        const double pz = -trial_zz[i] + beta * transported_z;
+        next_px[i] = px;
+        next_py[i] = py;
+        next_pz[i] = pz;
+        local = kMu0 * ms[i] * node_weight(lumped_mass, i) *
+            (px * trial_gx[i] + py * trial_gy[i] + pz * trial_gz[i]);
+    } else if (i < n) {
+        next_px[i] = 0.0;
+        next_py[i] = 0.0;
+        next_pz[i] = 0.0;
+    }
+    const double sum = block_reduce_sum(local);
+    if (threadIdx.x == 0) {
+        block_p_dot_g[blockIdx.x] = sum;
+    }
 }
 
 } // namespace
@@ -1710,6 +1851,122 @@ void fullmag_cuda_relax_ncg_reset_direction_if_not_descent(
         px,
         py,
         pz,
+        n);
+}
+
+void fullmag_cuda_relax_ncg_preconditioned_pr_plus_blocks(
+    const double *mx,
+    const double *my,
+    const double *mz,
+    const double *previous_gx,
+    const double *previous_gy,
+    const double *previous_gz,
+    const double *previous_zx,
+    const double *previous_zy,
+    const double *previous_zz,
+    const double *trial_gx,
+    const double *trial_gy,
+    const double *trial_gz,
+    const double *trial_zx,
+    const double *trial_zy,
+    const double *trial_zz,
+    const double *ms,
+    const double *lumped_mass,
+    const uint8_t *magnetic_node_mask,
+    double *block_previous_g_dot_z,
+    double *block_previous_g_dot_z_abs,
+    double *block_numerator,
+    int n,
+    cudaStream_t stream)
+{
+    if (n <= 0) {
+        return;
+    }
+    const int blocks = (n + kBlockSize - 1) / kBlockSize;
+    ncg_preconditioned_pr_plus_kernel<<<blocks, kBlockSize, 0, stream>>>(
+        mx,
+        my,
+        mz,
+        previous_gx,
+        previous_gy,
+        previous_gz,
+        previous_zx,
+        previous_zy,
+        previous_zz,
+        trial_gx,
+        trial_gy,
+        trial_gz,
+        trial_zx,
+        trial_zy,
+        trial_zz,
+        ms,
+        lumped_mass,
+        magnetic_node_mask,
+        block_previous_g_dot_z,
+        block_previous_g_dot_z_abs,
+        block_numerator,
+        n);
+}
+
+void fullmag_cuda_relax_ncg_update_preconditioned_direction_from_reduced_pr_plus(
+    const double *mx,
+    const double *my,
+    const double *mz,
+    const double *trial_gx,
+    const double *trial_gy,
+    const double *trial_gz,
+    const double *trial_zx,
+    const double *trial_zy,
+    const double *trial_zz,
+    const double *previous_px,
+    const double *previous_py,
+    const double *previous_pz,
+    const double *previous_g_dot_z_scalar,
+    const double *previous_g_dot_z_abs_scalar,
+    const double *pr_plus_numerator_scalar,
+    const double *ms,
+    const double *lumped_mass,
+    const uint8_t *magnetic_node_mask,
+    double relative_roundoff_bound,
+    bool previous_direction_valid,
+    bool restart_step,
+    double *next_px,
+    double *next_py,
+    double *next_pz,
+    double *block_p_dot_g,
+    int n,
+    cudaStream_t stream)
+{
+    if (n <= 0) {
+        return;
+    }
+    const int blocks = (n + kBlockSize - 1) / kBlockSize;
+    ncg_update_preconditioned_direction_from_reduced_pr_plus_kernel<<<blocks, kBlockSize, 0, stream>>>(
+        mx,
+        my,
+        mz,
+        trial_gx,
+        trial_gy,
+        trial_gz,
+        trial_zx,
+        trial_zy,
+        trial_zz,
+        previous_px,
+        previous_py,
+        previous_pz,
+        previous_g_dot_z_scalar,
+        previous_g_dot_z_abs_scalar,
+        pr_plus_numerator_scalar,
+        ms,
+        lumped_mass,
+        magnetic_node_mask,
+        relative_roundoff_bound,
+        previous_direction_valid,
+        restart_step,
+        next_px,
+        next_py,
+        next_pz,
+        block_p_dot_g,
         n);
 }
 

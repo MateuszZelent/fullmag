@@ -283,16 +283,8 @@ static bool enqueue_rk23_adaptive_attempt_fp32(
     cudaStream_t stream)
 {
     const auto *control = ctx.adaptive_policy_scratch;
-    const size_t bytes = ctx.cell_count * sizeof(float);
-    cudaMemcpyAsync(ctx.m.x, ctx.tmp.x, bytes, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(ctx.m.y, ctx.tmp.y, bytes, cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(ctx.m.z, ctx.tmp.z, bytes, cudaMemcpyDeviceToDevice, stream);
-
-    if (!compute_rhs_into_fp32(
-            ctx, ctx.k1, n, grid, gamma_bar, alpha, step_start_time,
-            false, stream)) {
-        return false;
-    }
+    // Stage 1 (k1) is already populated in ctx.k1 before the retry WHILE loop
+    // (either reused from ctx.k_fsal or evaluated once on m0 == ctx.tmp).
     rk23_stage_1_fp32_kernel<<<grid, 256, 0, stream>>>(
         static_cast<const float *>(ctx.tmp.x),
         static_cast<const float *>(ctx.tmp.y),
@@ -396,8 +388,15 @@ static bool build_rk23_adaptive_graph_fp32(
     double step_start_time)
 {
     cudaStream_t capture_stream = nullptr;
-    if (!context_begin_adaptive_step_graph_body_capture(
+    if (!context_begin_adaptive_step_graph_fsal_capture(
             ctx, capture_stream)) {
+        return false;
+    }
+    const bool k1_enqueued = compute_rhs_into_fp32(
+        ctx, ctx.k1, n, grid, gamma_bar, alpha, step_start_time,
+        false, capture_stream);
+    if (!context_switch_adaptive_step_graph_to_attempt_capture(
+            ctx, capture_stream, k1_enqueued)) {
         return false;
     }
     const bool enqueued = enqueue_rk23_adaptive_attempt_fp32(
@@ -589,12 +588,21 @@ void launch_rk23_step_fp32(Context &ctx, double dt, fullmag_fdm_step_stats *stat
         if (abort_step_from_tmp(ctx)) return;
 
         if (!ctx.adaptive_enabled) {
-            if (!compute_rhs_into_fp32(ctx, ctx.k_fsal, n, grid, gamma_bar_f, alpha_f,
-                                       step_start_time + dt)) return;
-            if (abort_step_from_tmp(ctx)) return;
-            launch_project_frozen_fp32(ctx, nullptr);
-            context_stage_fsal_accepted_step(ctx, dt);
-            context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);
+            if (context_can_stage_fsal(ctx) || ctx.gpu_transport_rhs.active) {
+                if (!compute_rhs_into_fp32(ctx, ctx.k_fsal, n, grid, gamma_bar_f, alpha_f,
+                                           step_start_time + dt)) return;
+                if (abort_step_from_tmp(ctx)) return;
+                launch_project_frozen_fp32(ctx, nullptr);
+                context_stage_fsal_accepted_step(ctx, dt);
+                context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS);
+            } else {
+                // Skip wasted Stage 4 when FSAL cannot be staged in fixed-dt mode.
+                launch_project_frozen_fp32(ctx, nullptr);
+                context_stage_accepted_step(ctx, dt);
+                ctx.fsal_valid = false;
+                ctx.fsal_pending = false;
+                context_clear_endpoint_cache(ctx);
+            }
             if (!fullmag_fdm_should_fill_step_stats(ctx) &&
                 !fullmag_fdm_should_fill_control_stats(ctx)) {
                 fullmag_fdm_fill_step_stats_metadata(ctx, stats, dt);

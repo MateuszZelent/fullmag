@@ -216,6 +216,14 @@ IntegratorResult qualify_integrator(
     check(fullmag_fdm_backend_last_error(handle) == nullptr,
           "endpoint cache backend creation failed");
 
+    // Reserve setup-owned static external field storage before the first step so
+    // post-step revision updates reuse existing device buffers cleanly.
+    std::vector<double> initial_static_field(cell_count * 3, 0.0);
+    check(fullmag_fdm_backend_set_static_external_field_f64(
+              handle, initial_static_field.data(), initial_static_field.size()) ==
+              FULLMAG_FDM_OK,
+          "initial static external field workspace setup failed");
+
     const auto before = telemetry(handle);
     fullmag_fdm_step_stats step_stats{};
     check(fullmag_fdm_backend_step(handle, 1e-14, &step_stats) == FULLMAG_FDM_OK,

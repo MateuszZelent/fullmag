@@ -76,6 +76,48 @@ struct ValidatedProblem {
     std::array<std::size_t, 3> face_counts{};
     double volume_m3 = 0.0;
     std::vector<std::vector<std::size_t>> components;
+    std::array<std::vector<const Interface *>, 3> interface_by_face;
+    std::array<std::vector<double>, 3> mixing_delta_v_by_face;
+};
+
+struct CellNeighbors {
+    std::array<std::size_t, 6> cells{};
+    std::size_t count = 0;
+};
+
+struct Mat3 {
+    std::array<double, 9> m{};
+};
+
+struct ActiveSpinCell {
+    std::size_t cell = 0;
+    double diag_scalar = 0.0;
+    double r_exchange = 0.0;
+    double r_dephasing = 0.0;
+    Vector3 m{};
+};
+
+struct InternalSpinEdge {
+    std::size_t lower = 0;
+    std::size_t upper = 0;
+    double weight = 0.0;
+};
+
+struct MixingSpinEdge {
+    std::size_t from_cell = 0;
+    std::size_t to_cell = 0;
+    double area_g_par = 0.0;
+    double area_g_r = 0.0;
+    double area_g_i = 0.0;
+    Vector3 m{};
+};
+
+struct LinearSpinOperator {
+    std::size_t cell_count = 0;
+    std::vector<ActiveSpinCell> active_cells;
+    std::vector<InternalSpinEdge> internal_edges;
+    std::vector<MixingSpinEdge> mixing_edges;
+    std::vector<Mat3> inv_diag_blocks;
 };
 
 struct Observation {
@@ -189,51 +231,74 @@ double area(const transport::v1::Grid &grid, std::size_t axis) {
                                  grid.dx_m * grid.dy_m}[axis];
 }
 
-bool same_face(StructuredFace left, StructuredFace right) {
-    return left.axis == right.axis && left.negative_cell == right.negative_cell &&
-           left.positive_cell == right.positive_cell;
-}
-
-const Interface *find_interface(const Problem &problem, StructuredFace face) {
-    const auto found = std::find_if(problem.interfaces.begin(),
-                                    problem.interfaces.end(),
-                                    [face](const Interface &candidate) {
-                                        return same_face(candidate.face, face);
-                                    });
-    return found == problem.interfaces.end() ? nullptr : &*found;
-}
-
-bool validate_face(const Problem &problem, StructuredFace face) {
-    if (face.axis > 2 || face.negative_cell >= problem.active_cells.size() ||
-        face.positive_cell >= problem.active_cells.size()) {
+bool structured_face_index(const transport::v1::Grid &grid,
+                           std::size_t cell_count,
+                           StructuredFace face,
+                           std::size_t &result) {
+    if (face.axis > 2 || face.negative_cell >= cell_count || face.positive_cell >= cell_count) {
         return false;
     }
-    auto expected = coordinates(problem.grid, face.negative_cell);
+    const auto negative = coordinates(grid, face.negative_cell);
+    const auto positive = coordinates(grid, face.positive_cell);
+    auto expected = negative;
     ++expected[face.axis];
-    return expected == coordinates(problem.grid, face.positive_cell);
+    if (expected != positive) {
+        return false;
+    }
+    if (face.axis == 0) {
+        result = positive[0] + (grid.nx + 1) * (negative[1] + grid.ny * negative[2]);
+    } else if (face.axis == 1) {
+        result = negative[0] + grid.nx * (positive[1] + (grid.ny + 1) * negative[2]);
+    } else {
+        result = negative[0] + grid.nx * (negative[1] + grid.ny * positive[2]);
+    }
+    return true;
 }
 
-std::vector<std::size_t> active_neighbors(const Problem &problem, std::size_t cell) {
+const Interface *find_indexed_interface(const ValidatedProblem &validated,
+                                        std::size_t axis,
+                                        std::size_t face_index) {
+    return validated.interface_by_face[axis][face_index];
+}
+
+CellNeighbors active_neighbors(const Problem &problem, std::size_t cell) {
     const auto c = coordinates(problem.grid, cell);
-    std::vector<std::size_t> neighbors;
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        if (c[axis] > 0) {
-            auto n = c;
-            --n[axis];
-            const std::size_t neighbor = cell_index(problem.grid, n[0], n[1], n[2]);
-            if (problem.active_cells[neighbor]) {
-                neighbors.push_back(neighbor);
-            }
+    CellNeighbors neighbors;
+    if (c[0] > 0) {
+        const std::size_t n = cell - 1;
+        if (problem.active_cells[n]) {
+            neighbors.cells[neighbors.count++] = n;
         }
-        if (c[axis] + 1 < std::array<std::size_t, 3>{problem.grid.nx,
-                                                     problem.grid.ny,
-                                                     problem.grid.nz}[axis]) {
-            auto n = c;
-            ++n[axis];
-            const std::size_t neighbor = cell_index(problem.grid, n[0], n[1], n[2]);
-            if (problem.active_cells[neighbor]) {
-                neighbors.push_back(neighbor);
-            }
+    }
+    if (c[0] + 1 < problem.grid.nx) {
+        const std::size_t n = cell + 1;
+        if (problem.active_cells[n]) {
+            neighbors.cells[neighbors.count++] = n;
+        }
+    }
+    if (c[1] > 0) {
+        const std::size_t n = cell - problem.grid.nx;
+        if (problem.active_cells[n]) {
+            neighbors.cells[neighbors.count++] = n;
+        }
+    }
+    if (c[1] + 1 < problem.grid.ny) {
+        const std::size_t n = cell + problem.grid.nx;
+        if (problem.active_cells[n]) {
+            neighbors.cells[neighbors.count++] = n;
+        }
+    }
+    const std::size_t xy = problem.grid.nx * problem.grid.ny;
+    if (c[2] > 0) {
+        const std::size_t n = cell - xy;
+        if (problem.active_cells[n]) {
+            neighbors.cells[neighbors.count++] = n;
+        }
+    }
+    if (c[2] + 1 < problem.grid.nz) {
+        const std::size_t n = cell + xy;
+        if (problem.active_cells[n]) {
+            neighbors.cells[neighbors.count++] = n;
         }
     }
     return neighbors;
@@ -367,27 +432,57 @@ SolveResult validate(const Problem &problem,
         return failure(Status::invalid_argument,
                        "accepted charge interface descriptors and observations must match one-to-one");
     }
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        validated.interface_by_face[axis].assign(validated.face_counts[axis], nullptr);
+        validated.mixing_delta_v_by_face[axis].assign(validated.face_counts[axis], 0.0);
+    }
+    std::array<std::vector<const transport::v1::OrientedMixingInterface *>, 3>
+        charge_descriptor_by_face;
+    std::array<std::vector<const transport::v1::ChargeInterfaceFluxObservation *>, 3>
+        charge_observation_by_face;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        charge_descriptor_by_face[axis].assign(validated.face_counts[axis], nullptr);
+        charge_observation_by_face[axis].assign(validated.face_counts[axis], nullptr);
+    }
+    for (const auto &observation : charge.interface_fluxes()) {
+        std::size_t face_idx = 0;
+        if (!structured_face_index(
+                grid,
+                count,
+                {observation.face.axis, observation.face.negative_cell, observation.face.positive_cell},
+                face_idx) ||
+            charge_observation_by_face[observation.face.axis][face_idx] != nullptr) {
+            return failure(Status::invalid_argument,
+                           "accepted charge interface observation has an invalid or duplicate face");
+        }
+        charge_observation_by_face[observation.face.axis][face_idx] = &observation;
+    }
     for (const auto &descriptor : charge.interfaces()) {
-        const auto observation = std::find_if(
-            charge.interface_fluxes().begin(),
-            charge.interface_fluxes().end(),
-            [&descriptor](const transport::v1::ChargeInterfaceFluxObservation &value) {
-                return value.face.axis == descriptor.face.axis &&
-                       value.face.negative_cell == descriptor.face.negative_cell &&
-                       value.face.positive_cell == descriptor.face.positive_cell &&
-                       value.from_cell == descriptor.from_cell &&
-                       value.to_cell == descriptor.to_cell &&
-                       value.g_up_s_per_m2 == descriptor.g_up_s_per_m2 &&
-                       value.g_down_s_per_m2 == descriptor.g_down_s_per_m2;
-            });
-        if (observation == charge.interface_fluxes().end()) {
+        std::size_t face_idx = 0;
+        if (!structured_face_index(
+                grid,
+                count,
+                {descriptor.face.axis, descriptor.face.negative_cell, descriptor.face.positive_cell},
+                face_idx) ||
+            charge_descriptor_by_face[descriptor.face.axis][face_idx] != nullptr) {
             return failure(Status::invalid_argument,
                            "accepted charge interface identity is inconsistent with its observation");
         }
+        const auto *observation = charge_observation_by_face[descriptor.face.axis][face_idx];
+        if (observation == nullptr ||
+            observation->from_cell != descriptor.from_cell ||
+            observation->to_cell != descriptor.to_cell ||
+            observation->g_up_s_per_m2 != descriptor.g_up_s_per_m2 ||
+            observation->g_down_s_per_m2 != descriptor.g_down_s_per_m2) {
+            return failure(Status::invalid_argument,
+                           "accepted charge interface identity is inconsistent with its observation");
+        }
+        charge_descriptor_by_face[descriptor.face.axis][face_idx] = &descriptor;
     }
-    for (std::size_t index = 0; index < problem.interfaces.size(); ++index) {
-        const auto &interface = problem.interfaces[index];
-        if (!validate_face(problem, interface.face) ||
+    std::size_t mixing_interface_count = 0;
+    for (const auto &interface : problem.interfaces) {
+        std::size_t face_idx = 0;
+        if (!structured_face_index(grid, count, interface.face, face_idx) ||
             !((interface.from_cell == interface.face.negative_cell &&
                interface.to_cell == interface.face.positive_cell) ||
               (interface.from_cell == interface.face.positive_cell &&
@@ -402,13 +497,11 @@ SolveResult validate(const Problem &problem,
             return failure(Status::invalid_argument,
                            "spin interface requires two spin-active and charge-active endpoints");
         }
-        if (std::any_of(problem.interfaces.begin(),
-                        problem.interfaces.begin() + static_cast<std::ptrdiff_t>(index),
-                        [&interface](const Interface &other) {
-                            return same_face(other.face, interface.face);
-                        })) {
+        auto &slot = validated.interface_by_face[interface.face.axis][face_idx];
+        if (slot != nullptr) {
             return failure(Status::invalid_argument, "duplicate spin interface descriptor");
         }
+        slot = &interface;
         if (interface.kind == InterfaceKind::sml_reservoir_v2) {
             return failure(Status::unsupported_model,
                            "sml_reservoir.fullmag.v2 is not implemented in native FDM CPU M1");
@@ -423,42 +516,26 @@ SolveResult validate(const Problem &problem,
                            "mixing-conductance v2 requires finite nonnegative dissipative conductances and a unit magnetization");
         }
         if (interface.kind == InterfaceKind::mixing_conductance_v2) {
-            const auto descriptor = std::find_if(
-                charge.interfaces().begin(),
-                charge.interfaces().end(),
-                [&interface](const transport::v1::OrientedMixingInterface &value) {
-                    return value.face.axis == interface.face.axis &&
-                           value.face.negative_cell == interface.face.negative_cell &&
-                           value.face.positive_cell == interface.face.positive_cell &&
-                           value.from_cell == interface.from_cell &&
-                           value.to_cell == interface.to_cell &&
-                           value.g_up_s_per_m2 == interface.g_up_s_per_m2 &&
-                           value.g_down_s_per_m2 == interface.g_down_s_per_m2;
-                });
-            const auto accepted = std::find_if(
-                charge.interface_fluxes().begin(),
-                charge.interface_fluxes().end(),
-                [&interface](const transport::v1::ChargeInterfaceFluxObservation &value) {
-                    return value.face.axis == interface.face.axis &&
-                           value.face.negative_cell == interface.face.negative_cell &&
-                           value.face.positive_cell == interface.face.positive_cell &&
-                           value.from_cell == interface.from_cell &&
-                           value.to_cell == interface.to_cell &&
-                           value.g_up_s_per_m2 == interface.g_up_s_per_m2 &&
-                           value.g_down_s_per_m2 == interface.g_down_s_per_m2;
-                });
-            if (descriptor == charge.interfaces().end() ||
-                accepted == charge.interface_fluxes().end()) {
+            ++mixing_interface_count;
+            const auto *descriptor = charge_descriptor_by_face[interface.face.axis][face_idx];
+            const auto *accepted = charge_observation_by_face[interface.face.axis][face_idx];
+            if (descriptor == nullptr || accepted == nullptr ||
+                descriptor->from_cell != interface.from_cell ||
+                descriptor->to_cell != interface.to_cell ||
+                descriptor->g_up_s_per_m2 != interface.g_up_s_per_m2 ||
+                descriptor->g_down_s_per_m2 != interface.g_down_s_per_m2 ||
+                accepted->from_cell != interface.from_cell ||
+                accepted->to_cell != interface.to_cell ||
+                accepted->g_up_s_per_m2 != interface.g_up_s_per_m2 ||
+                accepted->g_down_s_per_m2 != interface.g_down_s_per_m2) {
                 return failure(Status::invalid_argument,
                                "mixing spin interface does not exactly match the accepted oriented charge descriptor and observation");
             }
+            validated.mixing_delta_v_by_face[interface.face.axis][face_idx] =
+                accepted->delta_potential_trace_v;
         }
     }
-    if (std::count_if(problem.interfaces.begin(),
-                      problem.interfaces.end(),
-                      [](const Interface &interface) {
-                          return interface.kind == InterfaceKind::mixing_conductance_v2;
-                      }) != static_cast<std::ptrdiff_t>(charge.interfaces().size())) {
+    if (mixing_interface_count != charge.interfaces().size()) {
         return failure(Status::invalid_argument,
                        "accepted charge mixing interfaces and spin mixing interfaces must match one-to-one");
     }
@@ -466,23 +543,43 @@ SolveResult validate(const Problem &problem,
         for (std::size_t y = 0; y < grid.ny; ++y) {
             for (std::size_t x = 0; x < grid.nx; ++x) {
                 const std::size_t lower = cell_index(grid, x, y, z);
-                for (std::size_t axis = 0; axis < 3; ++axis) {
-                    auto upper_coordinates = std::array<std::size_t, 3>{x, y, z};
-                    const auto extents = std::array<std::size_t, 3>{grid.nx, grid.ny, grid.nz};
-                    if (++upper_coordinates[axis] >= extents[axis]) {
-                        continue;
+                if (!problem.active_cells[lower]) {
+                    continue;
+                }
+                if (x + 1 < grid.nx) {
+                    const std::size_t upper = lower + 1;
+                    if (problem.active_cells[upper] &&
+                        problem.region_ids[lower] != problem.region_ids[upper]) {
+                        const std::size_t face_idx =
+                            (x + 1) + (grid.nx + 1) * (y + grid.ny * z);
+                        if (find_indexed_interface(validated, 0, face_idx) == nullptr) {
+                            return failure(Status::unsupported_model,
+                                           "cross-region spin face requires one explicit interface law");
+                        }
                     }
-                    const std::size_t upper = cell_index(grid,
-                                                         upper_coordinates[0],
-                                                         upper_coordinates[1],
-                                                         upper_coordinates[2]);
-                    if (!problem.active_cells[lower] || !problem.active_cells[upper] ||
-                        problem.region_ids[lower] == problem.region_ids[upper]) {
-                        continue;
+                }
+                if (y + 1 < grid.ny) {
+                    const std::size_t upper = lower + grid.nx;
+                    if (problem.active_cells[upper] &&
+                        problem.region_ids[lower] != problem.region_ids[upper]) {
+                        const std::size_t face_idx =
+                            x + grid.nx * ((y + 1) + (grid.ny + 1) * z);
+                        if (find_indexed_interface(validated, 1, face_idx) == nullptr) {
+                            return failure(Status::unsupported_model,
+                                           "cross-region spin face requires one explicit interface law");
+                        }
                     }
-                    if (find_interface(problem, {axis, lower, upper}) == nullptr) {
-                        return failure(Status::unsupported_model,
-                                       "cross-region spin face requires one explicit interface law");
+                }
+                if (z + 1 < grid.nz) {
+                    const std::size_t upper = lower + grid.nx * grid.ny;
+                    if (problem.active_cells[upper] &&
+                        problem.region_ids[lower] != problem.region_ids[upper]) {
+                        const std::size_t face_idx =
+                            x + grid.nx * (y + grid.ny * (z + 1));
+                        if (find_indexed_interface(validated, 2, face_idx) == nullptr) {
+                            return failure(Status::unsupported_model,
+                                           "cross-region spin face requires one explicit interface law");
+                        }
                     }
                 }
             }
@@ -514,7 +611,9 @@ SolveResult validate(const Problem &problem,
             validated.components.back().push_back(cell);
             anchored = anchored || problem.reactions[cell].spin_flip_m > 0.0 ||
                        boundary_anchors_cell(problem, cell);
-            for (std::size_t neighbor : active_neighbors(problem, cell)) {
+            const auto neighbors = active_neighbors(problem, cell);
+            for (std::size_t index = 0; index < neighbors.count; ++index) {
+                const std::size_t neighbor = neighbors.cells[index];
                 if (!visited[neighbor]) {
                     visited[neighbor] = 1;
                     queue.push(neighbor);
@@ -607,24 +706,9 @@ Vector3 constitutive_source(const Problem &problem,
                                          problem.spin_hall_angle[cell] * sigma));
 }
 
-InterfaceFluxObservation mixing_flux(const Problem &problem,
-                                     const Interface &interface,
+InterfaceFluxObservation mixing_flux(const Interface &interface,
+                                     double delta_v,
                                      const std::vector<Vector3> &mu) {
-    const auto &accepted = charge_snapshot(problem).interface_fluxes();
-    const auto charge_interface = std::find_if(
-        accepted.begin(),
-        accepted.end(),
-        [&interface](const transport::v1::ChargeInterfaceFluxObservation &value) {
-            return value.face.axis == interface.face.axis &&
-                   value.face.negative_cell == interface.face.negative_cell &&
-                   value.face.positive_cell == interface.face.positive_cell &&
-                   value.from_cell == interface.from_cell &&
-                   value.to_cell == interface.to_cell;
-        });
-    if (charge_interface == accepted.end()) {
-        throw std::logic_error("validated spin mixing interface lost its charge snapshot");
-    }
-    const double delta_v = charge_interface->delta_potential_trace_v;
     const Vector3 delta_mu = add(mu[interface.from_cell], scale(mu[interface.to_cell], -1.0));
     const Vector3 incoming = scale(interface.magnetization,
                                    (interface.g_up_s_per_m2 - interface.g_down_s_per_m2) *
@@ -659,7 +743,9 @@ InterfaceFluxObservation mixing_flux(const Problem &problem,
 }
 
 Vector3 internal_flux(const Problem &problem,
+                      const ValidatedProblem &validated,
                       std::size_t axis,
+                      std::size_t face_index,
                       std::size_t lower,
                       std::size_t upper,
                       const std::vector<Vector3> &mu,
@@ -670,9 +756,10 @@ Vector3 internal_flux(const Problem &problem,
         return {};
     }
     const StructuredFace face{axis, lower, upper};
-    const Interface *interface = find_interface(problem, face);
+    const Interface *interface = find_indexed_interface(validated, axis, face_index);
     if (interface != nullptr && interface->kind == InterfaceKind::mixing_conductance_v2) {
-        observations.push_back(mixing_flux(problem, *interface, mu));
+        observations.push_back(
+            mixing_flux(*interface, validated.mixing_delta_v_by_face[axis][face_index], mu));
         return observations.back().negative_cell_flux_positive_axis_a_per_m2;
     }
     const double half_distance = 0.5 * spacing(problem.grid, axis);
@@ -789,7 +876,9 @@ void compute_fluxes(const Problem &problem,
                                                    charge_flux.x[face]);
                 } else {
                     fluxes.x[face] = internal_flux(problem,
+                                                   validated,
                                                    0,
+                                                   face,
                                                    cell_index(grid, face_x - 1, y, z),
                                                    cell_index(grid, face_x, y, z),
                                                    mu,
@@ -824,7 +913,9 @@ void compute_fluxes(const Problem &problem,
                                                    charge_flux.y[face]);
                 } else {
                     fluxes.y[face] = internal_flux(problem,
+                                                   validated,
                                                    1,
+                                                   face,
                                                    cell_index(grid, x, face_y - 1, z),
                                                    cell_index(grid, x, face_y, z),
                                                    mu,
@@ -859,7 +950,9 @@ void compute_fluxes(const Problem &problem,
                                                    charge_flux.z[face]);
                 } else {
                     fluxes.z[face] = internal_flux(problem,
+                                                   validated,
                                                    2,
+                                                   face,
                                                    cell_index(grid, x, y, face_z - 1),
                                                    cell_index(grid, x, y, face_z),
                                                    mu,
@@ -1146,7 +1239,11 @@ SolveResult compute_torque(const Problem &problem,
         if (norm(interface_observation.absorbed_transverse_a_per_m2) == 0.0) {
             continue;
         }
-        const Interface *interface = find_interface(problem, interface_observation.face);
+        std::size_t face_idx = 0;
+        const Interface *interface =
+            structured_face_index(problem.grid, validated.count, interface_observation.face, face_idx)
+                ? find_indexed_interface(validated, interface_observation.face.axis, face_idx)
+                : nullptr;
         if (interface == nullptr || !has_targets ||
             !problem.torque_targets.target_cells[interface->to_cell]) {
             return failure(Status::invalid_argument,
@@ -1165,54 +1262,355 @@ SolveResult compute_torque(const Problem &problem,
     return {Status::ok, {}, {}};
 }
 
-} // namespace
+Mat3 identity_mat3() {
+    return {{1.0, 0.0, 0.0,
+             0.0, 1.0, 0.0,
+             0.0, 0.0, 1.0}};
+}
 
-std::vector<CellSpinCurrentTensor>
-reconstruct_cell_spin_current_tensor(const transport::v1::Grid &grid,
-                                     const FaceSpinCurrentDensity &face_spin_current_density) {
-    std::size_t count = 0;
-    std::array<std::size_t, 3> expected_faces{};
-    if (!dimensions(grid, count, expected_faces) ||
-        face_spin_current_density.x.size() != expected_faces[0] ||
-        face_spin_current_density.y.size() != expected_faces[1] ||
-        face_spin_current_density.z.size() != expected_faces[2]) {
-        throw std::invalid_argument("spin face-current dimensions do not match the grid");
+void add_scaled_identity(Mat3 &target, double weight) {
+    target.m[0] += weight;
+    target.m[4] += weight;
+    target.m[8] += weight;
+}
+
+void add_scaled_outer(Mat3 &target, Vector3 m, double weight) {
+    target.m[0] += weight * m[0] * m[0];
+    target.m[1] += weight * m[0] * m[1];
+    target.m[2] += weight * m[0] * m[2];
+    target.m[3] += weight * m[1] * m[0];
+    target.m[4] += weight * m[1] * m[1];
+    target.m[5] += weight * m[1] * m[2];
+    target.m[6] += weight * m[2] * m[0];
+    target.m[7] += weight * m[2] * m[1];
+    target.m[8] += weight * m[2] * m[2];
+}
+
+void add_scaled_transverse_projector(Mat3 &target, Vector3 m, double weight) {
+    add_scaled_identity(target, weight);
+    add_scaled_outer(target, m, -weight);
+}
+
+void add_scaled_cross_right(Mat3 &target, Vector3 m, double weight) {
+    // Represents v -> weight * (v x m)
+    target.m[1] += weight * m[2];
+    target.m[2] -= weight * m[1];
+    target.m[3] -= weight * m[2];
+    target.m[5] += weight * m[0];
+    target.m[6] += weight * m[1];
+    target.m[7] -= weight * m[0];
+}
+
+Mat3 invert_block_3x3(const Mat3 &block) {
+    double max_abs = 0.0;
+    for (double value : block.m) {
+        max_abs = std::max(max_abs, std::abs(value));
     }
-    std::vector<CellSpinCurrentTensor> result(count);
+    if (!std::isfinite(max_abs) || max_abs == 0.0) {
+        return identity_mat3();
+    }
+    const double inv_scale = 1.0 / max_abs;
+    const double a00 = block.m[0] * inv_scale;
+    const double a01 = block.m[1] * inv_scale;
+    const double a02 = block.m[2] * inv_scale;
+    const double a10 = block.m[3] * inv_scale;
+    const double a11 = block.m[4] * inv_scale;
+    const double a12 = block.m[5] * inv_scale;
+    const double a20 = block.m[6] * inv_scale;
+    const double a21 = block.m[7] * inv_scale;
+    const double a22 = block.m[8] * inv_scale;
+
+    const double c00 = a11 * a22 - a12 * a21;
+    const double c01 = -(a10 * a22 - a12 * a20);
+    const double c02 = a10 * a21 - a11 * a20;
+    const double c10 = -(a01 * a22 - a02 * a21);
+    const double c11 = a00 * a22 - a02 * a20;
+    const double c12 = -(a00 * a21 - a01 * a20);
+    const double c20 = a01 * a12 - a02 * a11;
+    const double c21 = -(a00 * a12 - a02 * a10);
+    const double c22 = a00 * a11 - a01 * a10;
+
+    const double det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (!std::isfinite(det) || std::abs(det) <= 1.0e-14) {
+        return identity_mat3();
+    }
+    const double factor = inv_scale / det;
+    if (!std::isfinite(factor)) {
+        return identity_mat3();
+    }
+    Mat3 inverse{{c00 * factor, c10 * factor, c20 * factor,
+                  c01 * factor, c11 * factor, c21 * factor,
+                  c02 * factor, c12 * factor, c22 * factor}};
+    for (double value : inverse.m) {
+        if (!std::isfinite(value)) {
+            return identity_mat3();
+        }
+    }
+    return inverse;
+}
+
+LinearSpinOperator build_linear_spin_operator(const Problem &problem,
+                                              const ValidatedProblem &validated) {
+    LinearSpinOperator op;
+    op.cell_count = validated.count;
+    op.active_cells.reserve(validated.count);
+    op.internal_edges.reserve(3 * validated.count);
+    op.mixing_edges.reserve(problem.interfaces.size());
+
+    std::vector<Mat3> diag_blocks(validated.count);
+    const auto &grid = problem.grid;
+    const auto anchored = [](const BoundaryCondition &condition) {
+        return condition.kind == BoundaryKind::sink ||
+               condition.kind == BoundaryKind::specified_potential;
+    };
+    const bool x_min_anchor = anchored(problem.boundary[transport::v1::Face::x_min]);
+    const bool x_max_anchor = anchored(problem.boundary[transport::v1::Face::x_max]);
+    const bool y_min_anchor = anchored(problem.boundary[transport::v1::Face::y_min]);
+    const bool y_max_anchor = anchored(problem.boundary[transport::v1::Face::y_max]);
+    const bool z_min_anchor = anchored(problem.boundary[transport::v1::Face::z_min]);
+    const bool z_max_anchor = anchored(problem.boundary[transport::v1::Face::z_max]);
+
+    const double area_x = area(grid, 0);
+    const double area_y = area(grid, 1);
+    const double area_z = area(grid, 2);
+    const double bc_geom_x = area_x / grid.dx_m;
+    const double bc_geom_y = area_y / grid.dy_m;
+    const double bc_geom_z = area_z / grid.dz_m;
+
     for (std::size_t z = 0; z < grid.nz; ++z) {
         for (std::size_t y = 0; y < grid.ny; ++y) {
             for (std::size_t x = 0; x < grid.nx; ++x) {
                 const std::size_t cell = cell_index(grid, x, y, z);
-                const std::array<std::size_t, 2> x_faces{
-                    x + (grid.nx + 1) * (y + grid.ny * z),
-                    x + 1 + (grid.nx + 1) * (y + grid.ny * z),
-                };
-                const std::array<std::size_t, 2> y_faces{
-                    x + grid.nx * (y + (grid.ny + 1) * z),
-                    x + grid.nx * (y + 1 + (grid.ny + 1) * z),
-                };
-                const std::array<std::size_t, 2> z_faces{
-                    x + grid.nx * (y + grid.ny * z),
-                    x + grid.nx * (y + grid.ny * (z + 1)),
-                };
-                for (std::size_t component = 0; component < 3; ++component) {
-                    result[cell][component] =
-                        0.5 * (face_spin_current_density.x[x_faces[0]][component] +
-                               face_spin_current_density.x[x_faces[1]][component]);
-                    result[cell][3 + component] =
-                        0.5 * (face_spin_current_density.y[y_faces[0]][component] +
-                               face_spin_current_density.y[y_faces[1]][component]);
-                    result[cell][6 + component] =
-                        0.5 * (face_spin_current_density.z[z_faces[0]][component] +
-                               face_spin_current_density.z[z_faces[1]][component]);
+                if (!problem.active_cells[cell]) {
+                    continue;
+                }
+                const double sigma_s = problem.spin_conductivity_s_per_m[cell];
+                double diag_scalar = 0.0;
+                if (x == 0 && x_min_anchor) {
+                    diag_scalar += bc_geom_x * sigma_s;
+                }
+                if (x + 1 == grid.nx && x_max_anchor) {
+                    diag_scalar += bc_geom_x * sigma_s;
+                }
+                if (y == 0 && y_min_anchor) {
+                    diag_scalar += bc_geom_y * sigma_s;
+                }
+                if (y + 1 == grid.ny && y_max_anchor) {
+                    diag_scalar += bc_geom_y * sigma_s;
+                }
+                if (z == 0 && z_min_anchor) {
+                    diag_scalar += bc_geom_z * sigma_s;
+                }
+                if (z + 1 == grid.nz && z_max_anchor) {
+                    diag_scalar += bc_geom_z * sigma_s;
+                }
+                const auto lengths = problem.reactions[cell];
+                if (lengths.spin_flip_m > 0.0) {
+                    diag_scalar += validated.volume_m3 * sigma_s /
+                                   (2.0 * lengths.spin_flip_m * lengths.spin_flip_m);
+                }
+                const double r_exchange =
+                    lengths.exchange_m > 0.0
+                        ? validated.volume_m3 * sigma_s /
+                              (2.0 * lengths.exchange_m * lengths.exchange_m)
+                        : 0.0;
+                const double r_dephasing =
+                    lengths.dephasing_m > 0.0
+                        ? validated.volume_m3 * sigma_s /
+                              (2.0 * lengths.dephasing_m * lengths.dephasing_m)
+                        : 0.0;
+                const Vector3 m = problem.magnetization[cell];
+                op.active_cells.push_back({cell, diag_scalar, r_exchange, r_dephasing, m});
+
+                auto &block = diag_blocks[cell];
+                add_scaled_identity(block, diag_scalar);
+                if (r_exchange > 0.0) {
+                    add_scaled_cross_right(block, m, r_exchange);
+                }
+                if (r_dephasing > 0.0) {
+                    add_scaled_transverse_projector(block, m, r_dephasing);
                 }
             }
         }
     }
-    return result;
+
+    auto register_internal_face = [&](std::size_t axis,
+                                      std::size_t face_idx,
+                                      std::size_t lower,
+                                      std::size_t upper,
+                                      double face_area,
+                                      double half_distance) {
+        if (!problem.active_cells[lower] || !problem.active_cells[upper]) {
+            return;
+        }
+        const Interface *interface = find_indexed_interface(validated, axis, face_idx);
+        if (interface != nullptr && interface->kind == InterfaceKind::mixing_conductance_v2) {
+            const double area_g_par =
+                face_area * 0.5 * (interface->g_up_s_per_m2 + interface->g_down_s_per_m2);
+            const double area_g_r = face_area * interface->g_r_s_per_m2;
+            const double area_g_i = face_area * interface->g_i_s_per_m2;
+            const Vector3 m = interface->magnetization;
+            op.mixing_edges.push_back(
+                {interface->from_cell, interface->to_cell, area_g_par, area_g_r, area_g_i, m});
+            auto &from_block = diag_blocks[interface->from_cell];
+            add_scaled_outer(from_block, m, area_g_par);
+            add_scaled_transverse_projector(from_block, m, area_g_r);
+            add_scaled_cross_right(from_block, m, area_g_i);
+            add_scaled_outer(diag_blocks[interface->to_cell], m, area_g_par);
+            return;
+        }
+        const double total_resistance =
+            half_distance / (0.5 * problem.spin_conductivity_s_per_m[lower]) +
+            half_distance / (0.5 * problem.spin_conductivity_s_per_m[upper]);
+        const double weight = face_area / total_resistance;
+        op.internal_edges.push_back({lower, upper, weight});
+        add_scaled_identity(diag_blocks[lower], weight);
+        add_scaled_identity(diag_blocks[upper], weight);
+    };
+
+    for (std::size_t z = 0; z < grid.nz; ++z) {
+        for (std::size_t y = 0; y < grid.ny; ++y) {
+            for (std::size_t face_x = 1; face_x < grid.nx; ++face_x) {
+                const std::size_t face = face_x + (grid.nx + 1) * (y + grid.ny * z);
+                const std::size_t lower = cell_index(grid, face_x - 1, y, z);
+                register_internal_face(0, face, lower, lower + 1, area_x, 0.5 * grid.dx_m);
+            }
+        }
+    }
+    for (std::size_t z = 0; z < grid.nz; ++z) {
+        for (std::size_t face_y = 1; face_y < grid.ny; ++face_y) {
+            for (std::size_t x = 0; x < grid.nx; ++x) {
+                const std::size_t face = x + grid.nx * (face_y + (grid.ny + 1) * z);
+                const std::size_t lower = cell_index(grid, x, face_y - 1, z);
+                register_internal_face(1, face, lower, lower + grid.nx, area_y, 0.5 * grid.dy_m);
+            }
+        }
+    }
+    const std::size_t xy = grid.nx * grid.ny;
+    for (std::size_t face_z = 1; face_z < grid.nz; ++face_z) {
+        for (std::size_t y = 0; y < grid.ny; ++y) {
+            for (std::size_t x = 0; x < grid.nx; ++x) {
+                const std::size_t face = x + grid.nx * (y + grid.ny * face_z);
+                const std::size_t lower = cell_index(grid, x, y, face_z - 1);
+                register_internal_face(2, face, lower, lower + xy, area_z, 0.5 * grid.dz_m);
+            }
+        }
+    }
+
+    op.inv_diag_blocks.resize(validated.count);
+    for (std::size_t cell = 0; cell < validated.count; ++cell) {
+        op.inv_diag_blocks[cell] =
+            problem.active_cells[cell] ? invert_block_3x3(diag_blocks[cell]) : identity_mat3();
+    }
+    return op;
 }
 
-SolveResult solve(const Problem &problem, const SolverOptions &options) {
+SolveResult apply_spin_operator(const LinearSpinOperator &op,
+                                const double *input,
+                                double *output,
+                                std::size_t size) {
+    std::fill_n(output, size, 0.0);
+    for (const auto &entry : op.active_cells) {
+        const std::size_t base = 3 * entry.cell;
+        const double ux = input[base];
+        const double uy = input[base + 1];
+        const double uz = input[base + 2];
+        double ox = entry.diag_scalar * ux;
+        double oy = entry.diag_scalar * uy;
+        double oz = entry.diag_scalar * uz;
+        if (entry.r_exchange > 0.0 || entry.r_dephasing > 0.0) {
+            const double mx = entry.m[0];
+            const double my = entry.m[1];
+            const double mz = entry.m[2];
+            const double cx = uy * mz - uz * my;
+            const double cy = uz * mx - ux * mz;
+            const double cz = ux * my - uy * mx;
+            if (entry.r_exchange > 0.0) {
+                ox += entry.r_exchange * cx;
+                oy += entry.r_exchange * cy;
+                oz += entry.r_exchange * cz;
+            }
+            if (entry.r_dephasing > 0.0) {
+                const double dx = my * cz - mz * cy;
+                const double dy = mz * cx - mx * cz;
+                const double dz = mx * cy - my * cx;
+                ox += entry.r_dephasing * dx;
+                oy += entry.r_dephasing * dy;
+                oz += entry.r_dephasing * dz;
+            }
+        }
+        output[base] = ox;
+        output[base + 1] = oy;
+        output[base + 2] = oz;
+    }
+    for (const auto &edge : op.internal_edges) {
+        const std::size_t lo = 3 * edge.lower;
+        const std::size_t hi = 3 * edge.upper;
+        const double d0 = edge.weight * (input[lo] - input[hi]);
+        const double d1 = edge.weight * (input[lo + 1] - input[hi + 1]);
+        const double d2 = edge.weight * (input[lo + 2] - input[hi + 2]);
+        output[lo] += d0;
+        output[lo + 1] += d1;
+        output[lo + 2] += d2;
+        output[hi] -= d0;
+        output[hi + 1] -= d1;
+        output[hi + 2] -= d2;
+    }
+    for (const auto &edge : op.mixing_edges) {
+        const std::size_t from_base = 3 * edge.from_cell;
+        const std::size_t to_base = 3 * edge.to_cell;
+        const double dmx = input[from_base] - input[to_base];
+        const double dmy = input[from_base + 1] - input[to_base + 1];
+        const double dmz = input[from_base + 2] - input[to_base + 2];
+        const double mx = edge.m[0];
+        const double my = edge.m[1];
+        const double mz = edge.m[2];
+        const double proj = mx * dmx + my * dmy + mz * dmz;
+        const double bx = edge.area_g_par * proj * mx;
+        const double by = edge.area_g_par * proj * my;
+        const double bz = edge.area_g_par * proj * mz;
+        const double cx = dmy * mz - dmz * my;
+        const double cy = dmz * mx - dmx * mz;
+        const double cz = dmx * my - dmy * mx;
+        const double tx = my * cz - mz * cy;
+        const double ty = mz * cx - mx * cz;
+        const double tz = mx * cy - my * cx;
+        const double ax = edge.area_g_r * tx + edge.area_g_i * cx;
+        const double ay = edge.area_g_r * ty + edge.area_g_i * cy;
+        const double az = edge.area_g_r * tz + edge.area_g_i * cz;
+        output[from_base] += bx + ax;
+        output[from_base + 1] += by + ay;
+        output[from_base + 2] += bz + az;
+        output[to_base] -= bx;
+        output[to_base + 1] -= by;
+        output[to_base + 2] -= bz;
+    }
+    return {Status::ok, {}, {}};
+}
+
+void apply_spin_block_jacobi(const LinearSpinOperator &op,
+                             const double *input,
+                             double *output,
+                             std::size_t /*size*/) {
+    for (std::size_t cell = 0; cell < op.cell_count; ++cell) {
+        const std::size_t base = 3 * cell;
+        const auto &inv = op.inv_diag_blocks[cell].m;
+        const double x0 = input[base];
+        const double x1 = input[base + 1];
+        const double x2 = input[base + 2];
+        output[base] = inv[0] * x0 + inv[1] * x1 + inv[2] * x2;
+        output[base + 1] = inv[3] * x0 + inv[4] * x1 + inv[5] * x2;
+        output[base + 2] = inv[6] * x0 + inv[7] * x1 + inv[8] * x2;
+    }
+}
+
+} // namespace
+
+namespace detail {
+
+SolveResult solve_with_initial_guess(const Problem &problem,
+                                     const SolverOptions &options,
+                                     const std::vector<Vector3> *initial_guess) {
     try {
         ValidatedProblem validated;
         if (auto result = validate(problem, options, validated); !result.ok()) {
@@ -1234,32 +1632,49 @@ SolveResult solve(const Problem &problem, const SolverOptions &options) {
         const double acceptance_tolerance =
             std::max(options.absolute_tolerance_a, options.relative_tolerance * rhs_norm);
         const double solver_tolerance = 0.01 * acceptance_tolerance;
-        auto apply = [&](const std::vector<double> &values,
-                         std::vector<double> &result) -> SolveResult {
-            Observation observation;
-            if (auto status = compute_observation(problem,
-                                                  validated,
-                                                  unflatten(values),
-                                                  observation);
-                !status.ok()) {
-                return status;
-            }
-            result = flatten_integrated(observation.residual_a_per_m3, validated.volume_m3);
-            for (std::size_t index = 0; index < result.size(); ++index) {
-                result[index] -= affine[index];
-            }
-            return {Status::ok, {}, {}};
+        const LinearSpinOperator linear_operator =
+            build_linear_spin_operator(problem, validated);
+        auto apply_raw = [&linear_operator](const double *input,
+                                            double *output,
+                                            std::size_t size) -> SolveResult {
+            return apply_spin_operator(linear_operator, input, output, size);
+        };
+        auto precond_raw = [&linear_operator](const double *input,
+                                              double *output,
+                                              std::size_t size) {
+            apply_spin_block_jacobi(linear_operator, input, output, size);
         };
         std::vector<double> flat_solution;
+        if (initial_guess != nullptr) {
+            if (initial_guess->size() != validated.count) {
+                return failure(Status::invalid_argument,
+                               "spin initial guess length must match grid cell count");
+            }
+            flat_solution.assign(3 * validated.count, 0.0);
+            for (std::size_t cell = 0; cell < validated.count; ++cell) {
+                if (!problem.active_cells[cell]) {
+                    continue;
+                }
+                const Vector3 value = (*initial_guess)[cell];
+                if (!finite(value)) {
+                    return failure(Status::numerical_failure,
+                                   "spin initial guess contains non-finite values");
+                }
+                flat_solution[3 * cell] = value[0];
+                flat_solution[3 * cell + 1] = value[1];
+                flat_solution[3 * cell + 2] = value[2];
+            }
+        }
         std::size_t iterations = 0;
         double recursive_residual = rhs_norm;
-        if (rhs_norm <= solver_tolerance) {
+        if (rhs_norm <= solver_tolerance && flat_solution.empty()) {
             flat_solution.assign(3 * validated.count, 0.0);
             recursive_residual = rhs_norm;
         } else if (auto result = detail::block_gmres(rhs,
                                                      options,
                                                      solver_tolerance,
-                                                     apply,
+                                                     apply_raw,
+                                                     precond_raw,
                                                      flat_solution,
                                                      iterations,
                                                      recursive_residual);
@@ -1340,6 +1755,57 @@ SolveResult solve(const Problem &problem, const SolverOptions &options) {
         return failure(Status::invalid_argument,
                        "spin grid or Krylov buffer length exceeds the implementation limit");
     }
+}
+
+} // namespace detail
+
+std::vector<CellSpinCurrentTensor>
+reconstruct_cell_spin_current_tensor(const transport::v1::Grid &grid,
+                                     const FaceSpinCurrentDensity &face_spin_current_density) {
+    std::size_t count = 0;
+    std::array<std::size_t, 3> expected_faces{};
+    if (!dimensions(grid, count, expected_faces) ||
+        face_spin_current_density.x.size() != expected_faces[0] ||
+        face_spin_current_density.y.size() != expected_faces[1] ||
+        face_spin_current_density.z.size() != expected_faces[2]) {
+        throw std::invalid_argument("spin face-current dimensions do not match the grid");
+    }
+    std::vector<CellSpinCurrentTensor> result(count);
+    for (std::size_t z = 0; z < grid.nz; ++z) {
+        for (std::size_t y = 0; y < grid.ny; ++y) {
+            for (std::size_t x = 0; x < grid.nx; ++x) {
+                const std::size_t cell = cell_index(grid, x, y, z);
+                const std::array<std::size_t, 2> x_faces{
+                    x + (grid.nx + 1) * (y + grid.ny * z),
+                    x + 1 + (grid.nx + 1) * (y + grid.ny * z),
+                };
+                const std::array<std::size_t, 2> y_faces{
+                    x + grid.nx * (y + (grid.ny + 1) * z),
+                    x + grid.nx * (y + 1 + (grid.ny + 1) * z),
+                };
+                const std::array<std::size_t, 2> z_faces{
+                    x + grid.nx * (y + grid.ny * z),
+                    x + grid.nx * (y + grid.ny * (z + 1)),
+                };
+                for (std::size_t component = 0; component < 3; ++component) {
+                    result[cell][component] =
+                        0.5 * (face_spin_current_density.x[x_faces[0]][component] +
+                               face_spin_current_density.x[x_faces[1]][component]);
+                    result[cell][3 + component] =
+                        0.5 * (face_spin_current_density.y[y_faces[0]][component] +
+                               face_spin_current_density.y[y_faces[1]][component]);
+                    result[cell][6 + component] =
+                        0.5 * (face_spin_current_density.z[z_faces[0]][component] +
+                               face_spin_current_density.z[z_faces[1]][component]);
+                }
+            }
+        }
+    }
+    return result;
+}
+
+SolveResult solve(const Problem &problem, const SolverOptions &options) {
+    return detail::solve_with_initial_guess(problem, options, nullptr);
 }
 
 } // namespace fullmag::fdm::cpu::transport::spin::v1

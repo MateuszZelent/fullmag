@@ -9,7 +9,7 @@ use std::ffi::CString;
 fn bad(message: &str) -> RunError { RunError { message: format!("prepared RT0 surface refused: {message}") } }
 pub(super) struct SurfaceSnapshotBuffer {
     pub header: ffi::fullmag_fem_prepared_closed_loop_rt0_surface_result_v1,
-    h: Vec<f64>, evidence: Vec<u8>, policy: AntennaSurfaceFieldPolicyIR,
+    h: Vec<f64>, evidence: Vec<std::mem::MaybeUninit<u8>>, policy: AntennaSurfaceFieldPolicyIR,
     policy_version: CString,
 }
 impl SurfaceSnapshotBuffer {
@@ -22,13 +22,17 @@ impl SurfaceSnapshotBuffer {
         let bytes = usize::try_from(policy.limits.total[9]).map_err(|_| bad("evidence capacity overflow"))?;
         if bytes == 0 || bytes > 512 * 1024 * 1024 - 176 { return Err(bad("evidence capacity exceeds bundle bound")); }
         let mut h = Vec::new(); h.try_reserve_exact(count).map_err(|_| bad("H allocation failed"))?; h.resize(count, f64::NAN);
-        let mut evidence = Vec::new(); evidence.try_reserve_exact(bytes).map_err(|_| bad("evidence allocation failed"))?; evidence.resize(bytes, 0);
+        let mut evidence: Vec<std::mem::MaybeUninit<u8>> = Vec::new();
+        evidence.try_reserve_exact(bytes).map_err(|_| bad("evidence allocation failed"))?;
+        // SAFETY: MaybeUninit<u8> avoids upfront page-faulting/zeroing up to 512 MiB;
+        // native code writes [0..evidence_json_len) which is the only slice read in finish().
+        unsafe { evidence.set_len(bytes); }
         let policy_version = CString::new(policy.policy_version.as_str()).map_err(|_| bad("policy contains NUL"))?;
         let header = ffi::fullmag_fem_prepared_closed_loop_rt0_surface_result_v1 {
             abi_version: 1, reserved_flags: 0,
             struct_size: std::mem::size_of::<ffi::fullmag_fem_prepared_closed_loop_rt0_surface_result_v1>() as u64,
             rt0, h_xyz_apm: h.as_mut_ptr(), h_xyz_apm_capacity: count as u64, h_xyz_apm_len: 0,
-            evidence_json: evidence.as_mut_ptr(), evidence_json_capacity: bytes as u64, evidence_json_len: 0,
+            evidence_json: evidence.as_mut_ptr().cast::<u8>(), evidence_json_capacity: bytes as u64, evidence_json_len: 0,
             error_message: [0; 256],
         };
         Ok(Self { header, h, evidence, policy: policy.clone(), policy_version })
@@ -43,12 +47,19 @@ impl SurfaceSnapshotBuffer {
             || h.struct_size != std::mem::size_of_val(h) as u64
             || h.h_xyz_apm != self.h.as_ptr().cast_mut() || h.h_xyz_apm_capacity != self.h.len() as u64
             || h.h_xyz_apm_len != self.h.len() as u64 || self.h.iter().any(|v| !v.is_finite())
-            || h.evidence_json != self.evidence.as_ptr().cast_mut()
+            || h.evidence_json != self.evidence.as_ptr().cast::<u8>().cast_mut()
             || h.evidence_json_capacity != self.evidence.len() as u64
             || h.evidence_json_len == 0 || h.evidence_json_len > self.evidence.len() as u64 {
             return Err(bad("native output header or buffer"));
         }
-        finish_surface_output(self.h, &self.evidence[..h.evidence_json_len as usize], points,
+        // SAFETY: On native success, [0..h.evidence_json_len) was initialized by C++.
+        let evidence_bytes = unsafe {
+            std::slice::from_raw_parts(
+                self.evidence.as_ptr().cast::<u8>(),
+                h.evidence_json_len as usize,
+            )
+        };
+        finish_surface_output(self.h, evidence_bytes, points,
             source.source.cells.len() as u64, &self.policy, view_digest,
             &source.accepted_source_state_digest)
     }

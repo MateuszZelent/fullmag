@@ -6,13 +6,77 @@
  */
 #pragma once
 
+#include <cstdint>
+#include <string>
+
 #if FULLMAG_HAS_CUDA_RUNTIME
 #include "fullmag_fem.h"
-
+#if defined(__has_include)
+#if __has_include(<cuda_runtime.h>)
+#define FULLMAG_STT_KERNELS_HAS_CUDA_HEADER 1
 #include <cuda_runtime.h>
-#include <cstdint>
+#else
+#define FULLMAG_STT_KERNELS_HAS_CUDA_HEADER 0
+#endif
+#else
+#define FULLMAG_STT_KERNELS_HAS_CUDA_HEADER 1
+#include <cuda_runtime.h>
+#endif
+#else
+#define FULLMAG_STT_KERNELS_HAS_CUDA_HEADER 0
+#endif
 
 namespace fullmag::fem {
+
+/// Precomputed device-resident nodal CSR gradient stencil for Zhang-Li CIP STT.
+/// Eliminates per-stage tetrahedral Jacobian recomputation, nodal weight
+/// clearing/accumulation, and element scatter atomics.
+struct FemGpuZhangLiStencilState {
+    uint32_t *row_offsets = nullptr;
+    uint32_t *col_indices = nullptr;
+    double *grad_x = nullptr;
+    double *grad_y = nullptr;
+    double *grad_z = nullptr;
+    uint64_t node_count = 0;
+    uint64_t element_count = 0;
+    uint64_t nnz = 0;
+    uint64_t device_bytes = 0;
+    bool ready = false;
+    const double *key_nodes_xyz = nullptr;
+    const uint32_t *key_elements = nullptr;
+    const uint8_t *key_magnetic_element_mask = nullptr;
+    const uint8_t *key_active_element_mask = nullptr;
+    const double *key_ms = nullptr;
+    const double *ignored_rk_scalar_workspace = nullptr;
+};
+
+#if FULLMAG_HAS_CUDA_RUNTIME
+
+/// Build (or rebuild) the precomputed device nodal CSR stencil for Zhang-Li STT
+/// from uploaded device mesh geometry, masks, and Ms buffers.
+bool fullmag_cuda_zhang_li_stencil_build(
+    FemGpuZhangLiStencilState &stencil,
+    uint64_t &lifecycle_device_bytes,
+    const double *d_nodes_xyz,
+    const uint32_t *d_elements,
+    const uint8_t *d_magnetic_element_mask,
+    const uint8_t *d_active_element_mask,
+    const double *d_ms,
+    const double *ignored_rk_scalar_workspace,
+    uint64_t node_count,
+    uint64_t element_count,
+    std::string &error);
+
+/// Release device buffers and unregister a precomputed Zhang-Li CSR stencil.
+void fullmag_cuda_zhang_li_stencil_destroy(
+    FemGpuZhangLiStencilState &stencil,
+    uint64_t &lifecycle_device_bytes);
+
+/// Diagnostic counter of single-launch zero-atomic Zhang-Li CSR kernel launches.
+uint64_t fullmag_cuda_zhang_li_csr_launch_count();
+void fullmag_cuda_zhang_li_reset_csr_launch_count();
+
+#if FULLMAG_STT_KERNELS_HAS_CUDA_HEADER
 
 /// Add Slonczewski spin-transfer torque to an already assembled RHS.
 void fullmag_cuda_add_slonczewski_stt_rhs(
@@ -79,5 +143,8 @@ void fullmag_cuda_add_zhang_li_stt_rhs(
     int node_count,
     cudaStream_t stream = nullptr);
 
+#endif // FULLMAG_STT_KERNELS_HAS_CUDA_HEADER
+
+#endif // FULLMAG_HAS_CUDA_RUNTIME
+
 } // namespace fullmag::fem
-#endif

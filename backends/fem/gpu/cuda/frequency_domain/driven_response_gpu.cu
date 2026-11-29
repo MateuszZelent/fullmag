@@ -3,8 +3,10 @@
 #include "frequency_domain/checked_extent.hpp"
 #include "frequency_domain/operator_terms.hpp"
 
+#include <cub/cub.cuh>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -971,6 +973,7 @@ bool allocate_device_buffer(
 }
 
 struct FrequencyDomainGpuOperatorContext {
+    cudaStream_t stream = nullptr;
     unsigned long long node_count = 0;
     unsigned long long tangent_dof_count = 0;
     unsigned long long exchange_edge_count = 0;
@@ -1005,6 +1008,9 @@ void destroy_context(FrequencyDomainGpuOperatorContext *context)
     if (context == nullptr) {
         return;
     }
+    if (context->stream != nullptr) {
+        (void)cudaStreamSynchronize(context->stream);
+    }
     cudaFree(context->d_nodes);
     cudaFree(context->d_edges);
     cudaFree(context->d_dmi_elements);
@@ -1020,6 +1026,10 @@ void destroy_context(FrequencyDomainGpuOperatorContext *context)
     cudaFree(context->d_dmi_ms_field);
     cudaFree(context->d_dmi_delta_xyz);
     cudaFree(context->d_dmi_residual_xyz);
+    if (context->stream != nullptr) {
+        (void)cudaStreamDestroy(context->stream);
+        context->stream = nullptr;
+    }
     delete context;
 }
 
@@ -1406,7 +1416,11 @@ extern "C" int fullmag_fem_frequency_domain_create_mfem_gpu_operator_context(
     context->dmi_element_count = dmi_enabled ? dmi_element_count : 0;
     context->dmi_uniform_ms = dmi_uniform_ms;
 
-    bool ok =
+    bool ok = cuda_success(
+        cudaStreamCreateWithFlags(&context->stream, cudaStreamNonBlocking),
+        "cudaStreamCreateWithFlags frequency-domain operator stream",
+        error_message,
+        error_message_len) &&
         allocate_and_copy(&context->d_nodes, nodes, node_count, "tangent frame", error_message, error_message_len) &&
         allocate_and_copy(&context->d_edges, exchange_edges, exchange_enabled ? exchange_edge_count : 0, "exchange edges", error_message, error_message_len) &&
         allocate_and_copy(&context->d_dmi_elements, dmi_elements, context->dmi_element_count, "DMI elements", error_message, error_message_len) &&
@@ -1505,32 +1519,35 @@ extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator_context(
         return 1;
     }
 
+    const cudaStream_t stream = context->stream;
     bool ok = cuda_success(
-        cudaMemcpy(
+        cudaMemcpyAsync(
             context->d_tangent_in,
             tangent_in,
             tangent_bytes,
-            cudaMemcpyHostToDevice),
-        "cudaMemcpy frequency-domain tangent input host-to-device",
+            cudaMemcpyHostToDevice,
+            stream),
+        "cudaMemcpyAsync frequency-domain tangent input host-to-device",
         error_message,
         error_message_len);
     if (ok && demag_tangent != nullptr) {
         ok = cuda_success(
-            cudaMemcpy(
+            cudaMemcpyAsync(
                 context->d_demag_tangent,
                 demag_tangent,
                 tangent_bytes,
-                cudaMemcpyHostToDevice),
-            "cudaMemcpy frequency-domain demag tangent host-to-device",
+                cudaMemcpyHostToDevice,
+                stream),
+            "cudaMemcpyAsync frequency-domain demag tangent host-to-device",
             error_message,
             error_message_len);
     }
     if (ok) {
-        zero_tangent_kernel<<<dof_blocks, kBlockSize>>>(context->d_effective, context->tangent_dof_count);
+        zero_tangent_kernel<<<dof_blocks, kBlockSize, 0, stream>>>(context->d_effective, context->tangent_dof_count);
         ok = cuda_success(cudaGetLastError(), "launch frequency-domain zero tangent", error_message, error_message_len);
     }
     if (ok && context->exchange_enabled) {
-        exchange_kernel<<<edge_blocks, kBlockSize>>>(
+        exchange_kernel<<<edge_blocks, kBlockSize, 0, stream>>>(
             context->d_nodes,
             context->d_edges,
             context->exchange_edge_count,
@@ -1539,12 +1556,12 @@ extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator_context(
         ok = cuda_success(cudaGetLastError(), "launch frequency-domain exchange operator", error_message, error_message_len);
     }
     if (ok && context->dmi_enabled) {
-        zero_tangent_kernel<<<full_dof_blocks, kBlockSize>>>(
+        zero_tangent_kernel<<<full_dof_blocks, kBlockSize, 0, stream>>>(
             context->d_dmi_residual_xyz,
             full_dof_count);
         ok = cuda_success(cudaGetLastError(), "launch frequency-domain DMI residual zero", error_message, error_message_len);
         if (ok) {
-            lift_tangent_to_full_kernel<<<node_blocks, kBlockSize>>>(
+            lift_tangent_to_full_kernel<<<node_blocks, kBlockSize, 0, stream>>>(
                 context->d_nodes,
                 context->d_tangent_in,
                 context->d_dmi_delta_xyz,
@@ -1552,7 +1569,7 @@ extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator_context(
             ok = cuda_success(cudaGetLastError(), "launch frequency-domain DMI tangent lift", error_message, error_message_len);
         }
         if (ok) {
-            dmi_element_tangent_kernel<<<element_blocks, kBlockSize>>>(
+            dmi_element_tangent_kernel<<<element_blocks, kBlockSize, 0, stream>>>(
                 context->d_dmi_elements,
                 context->dmi_element_count,
                 context->node_count,
@@ -1561,7 +1578,7 @@ extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator_context(
             ok = cuda_success(cudaGetLastError(), "launch frequency-domain DMI tangent operator", error_message, error_message_len);
         }
         if (ok) {
-            dmi_project_to_tangent_kernel<<<node_blocks, kBlockSize>>>(
+            dmi_project_to_tangent_kernel<<<node_blocks, kBlockSize, 0, stream>>>(
                 context->d_nodes,
                 context->d_dmi_residual_xyz,
                 context->d_dmi_lumped_mass,
@@ -1573,7 +1590,7 @@ extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator_context(
         }
     }
     if (ok) {
-        local_precession_mass_kernel<<<node_blocks, kBlockSize>>>(
+        local_precession_mass_kernel<<<node_blocks, kBlockSize, 0, stream>>>(
             context->d_nodes,
             context->node_count,
             context->d_tangent_in,
@@ -1589,23 +1606,1101 @@ extern "C" int fullmag_fem_frequency_domain_apply_mfem_gpu_operator_context(
             context->d_effective,
             context->d_stiffness,
             context->d_mass);
-        ok = cuda_success(cudaGetLastError(), "launch frequency-domain local/precession/mass operator", error_message, error_message_len) &&
-            cuda_success(cudaDeviceSynchronize(), "synchronize frequency-domain GPU operator", error_message, error_message_len);
+        ok = cuda_success(cudaGetLastError(), "launch frequency-domain local/precession/mass operator", error_message, error_message_len);
     }
     if (ok) {
         ok =
             cuda_success(
-                cudaMemcpy(out_stiffness, context->d_stiffness, tangent_bytes, cudaMemcpyDeviceToHost),
-                "cudaMemcpy frequency-domain stiffness device-to-host",
+                cudaMemcpyAsync(out_stiffness, context->d_stiffness, tangent_bytes, cudaMemcpyDeviceToHost, stream),
+                "cudaMemcpyAsync frequency-domain stiffness device-to-host",
                 error_message,
                 error_message_len) &&
             cuda_success(
-                cudaMemcpy(out_mass, context->d_mass, tangent_bytes, cudaMemcpyDeviceToHost),
-                "cudaMemcpy frequency-domain mass device-to-host",
+                cudaMemcpyAsync(out_mass, context->d_mass, tangent_bytes, cudaMemcpyDeviceToHost, stream),
+                "cudaMemcpyAsync frequency-domain mass device-to-host",
+                error_message,
+                error_message_len) &&
+            cuda_success(
+                cudaStreamSynchronize(stream),
+                "cudaStreamSynchronize frequency-domain GPU operator",
                 error_message,
                 error_message_len);
     }
     return ok ? 0 : 1;
+}
+
+namespace {
+
+constexpr int kKrylovReduceMaxBlocks = 256;
+constexpr double kKrylovTwoPi = 6.283185307179586476925286766559005768;
+
+__global__ void combine_real_split_operator_kernel(
+    const double *__restrict__ k_re,
+    const double *__restrict__ m_re,
+    const double *__restrict__ k_im,
+    const double *__restrict__ m_im,
+    double omega,
+    unsigned long long n_q,
+    double *__restrict__ out_block)
+{
+    const unsigned long long i =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_q) {
+        out_block[i] = k_re[i] + omega * m_im[i];
+        out_block[i + n_q] = k_im[i] - omega * m_re[i];
+    }
+}
+
+__global__ void static_periodic_accumulate_kernel(
+    const unsigned long long *__restrict__ rep_node,
+    const double *__restrict__ in_block,
+    unsigned long long node_count,
+    unsigned long long n_q,
+    double *__restrict__ accum_block)
+{
+    const unsigned long long node =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (node >= node_count) {
+        return;
+    }
+    const unsigned long long rep = rep_node[node];
+    const unsigned long long s0 = node * 2ull;
+    const unsigned long long r0 = rep * 2ull;
+    frequency_domain_atomic_add_double(&accum_block[r0], in_block[s0]);
+    frequency_domain_atomic_add_double(&accum_block[r0 + 1ull], in_block[s0 + 1ull]);
+    frequency_domain_atomic_add_double(&accum_block[r0 + n_q], in_block[s0 + n_q]);
+    frequency_domain_atomic_add_double(&accum_block[r0 + 1ull + n_q], in_block[s0 + 1ull + n_q]);
+}
+
+__global__ void static_periodic_broadcast_kernel(
+    const unsigned long long *__restrict__ rep_node,
+    const unsigned long long *__restrict__ rep_count,
+    const double *__restrict__ accum_block,
+    unsigned long long node_count,
+    unsigned long long n_q,
+    double *__restrict__ out_block)
+{
+    const unsigned long long node =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (node >= node_count) {
+        return;
+    }
+    const unsigned long long rep = rep_node[node];
+    const double inv_count = 1.0 / static_cast<double>(rep_count[rep]);
+    const unsigned long long s0 = node * 2ull;
+    const unsigned long long r0 = rep * 2ull;
+    out_block[s0] = accum_block[r0] * inv_count;
+    out_block[s0 + 1ull] = accum_block[r0 + 1ull] * inv_count;
+    out_block[s0 + n_q] = accum_block[r0 + n_q] * inv_count;
+    out_block[s0 + 1ull + n_q] = accum_block[r0 + 1ull + n_q] * inv_count;
+}
+
+__global__ void floquet_phase_project_kernel(
+    const unsigned long long *__restrict__ pair_nodes,
+    const double *__restrict__ pair_phases,
+    unsigned long long pair_count,
+    unsigned long long n_q,
+    double *__restrict__ block_vec)
+{
+    if (blockIdx.x != 0 || threadIdx.x != 0) {
+        return;
+    }
+    for (unsigned long long p = 0; p < pair_count; ++p) {
+        const unsigned long long a = pair_nodes[2ull * p];
+        const unsigned long long b = pair_nodes[2ull * p + 1ull];
+        const double theta = pair_phases[p];
+        const double c = cos(theta);
+        const double s = sin(theta);
+        for (unsigned long long comp = 0; comp < 2ull; ++comp) {
+            const unsigned long long sa = a * 2ull + comp;
+            const unsigned long long sb = b * 2ull + comp;
+            const double ar = block_vec[sa];
+            const double ai = block_vec[sa + n_q];
+            const double br = block_vec[sb];
+            const double bi = block_vec[sb + n_q];
+            const double pr = 0.5 * (ar + c * br + s * bi);
+            const double pi = 0.5 * (ai + c * bi - s * br);
+            block_vec[sa] = pr;
+            block_vec[sa + n_q] = pi;
+            block_vec[sb] = c * pr - s * pi;
+            block_vec[sb + n_q] = s * pr + c * pi;
+        }
+    }
+}
+
+__global__ void krylov_norm2_sq_partials_kernel(
+    const double *__restrict__ vec,
+    unsigned long long count,
+    double *__restrict__ partials)
+{
+    double sum = 0.0;
+    const unsigned long long stride =
+        static_cast<unsigned long long>(gridDim.x) * blockDim.x;
+    for (unsigned long long i =
+             static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count;
+         i += stride) {
+        const double v = vec[i];
+        sum += v * v;
+    }
+    using BlockReduce = cub::BlockReduce<double, kBlockSize>;
+    __shared__ typename BlockReduce::TempStorage temp_storage;
+    const double reduced = BlockReduce(temp_storage).Sum(sum);
+    if (threadIdx.x == 0) {
+        partials[blockIdx.x] = reduced;
+    }
+}
+
+__global__ void krylov_finalize_sqrt_kernel(
+    const double *__restrict__ partials,
+    int num_blocks,
+    double *__restrict__ out_norm)
+{
+    const double val = (threadIdx.x < num_blocks) ? partials[threadIdx.x] : 0.0;
+    using BlockReduce = cub::BlockReduce<double, kBlockSize>;
+    __shared__ typename BlockReduce::TempStorage temp_storage;
+    const double total = BlockReduce(temp_storage).Sum(val);
+    if (threadIdx.x == 0) {
+        *out_norm = sqrt(total);
+    }
+}
+
+__global__ void krylov_scale_by_inv_device_scalar_kernel(
+    const double *__restrict__ src,
+    const double *__restrict__ d_norm,
+    unsigned long long count,
+    double *__restrict__ dst)
+{
+    const unsigned long long i =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) {
+        return;
+    }
+    const double denom = *d_norm;
+    if (denom > 0.0) {
+        dst[i] = src[i] / denom;
+    }
+}
+
+__global__ void krylov_subtract_kernel(
+    const double *__restrict__ a,
+    const double *__restrict__ b,
+    unsigned long long count,
+    double *__restrict__ out)
+{
+    const unsigned long long i =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) {
+        out[i] = a[i] - b[i];
+    }
+}
+
+__global__ void krylov_batched_dots_kernel(
+    const double *__restrict__ basis,
+    const double *__restrict__ w,
+    unsigned long long block_count,
+    double *__restrict__ out_dots)
+{
+    const unsigned long long row = static_cast<unsigned long long>(blockIdx.y);
+    const double *__restrict__ v_row = basis + row * block_count;
+    double sum = 0.0;
+    const unsigned long long stride =
+        static_cast<unsigned long long>(gridDim.x) * blockDim.x;
+    for (unsigned long long i =
+             static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < block_count;
+         i += stride) {
+        sum += w[i] * v_row[i];
+    }
+    using BlockReduce = cub::BlockReduce<double, kBlockSize>;
+    __shared__ typename BlockReduce::TempStorage temp_storage;
+    const double reduced = BlockReduce(temp_storage).Sum(sum);
+    if (threadIdx.x == 0) {
+        frequency_domain_atomic_add_double(&out_dots[row], reduced);
+    }
+}
+
+__global__ void krylov_batched_axpy_sub_kernel(
+    const double *__restrict__ basis,
+    const double *__restrict__ coeffs,
+    unsigned long long num_rows,
+    unsigned long long block_count,
+    double *__restrict__ w)
+{
+    const unsigned long long i =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= block_count) {
+        return;
+    }
+    double val = w[i];
+    for (unsigned long long row = 0; row < num_rows; ++row) {
+        val -= coeffs[row] * basis[row * block_count + i];
+    }
+    w[i] = val;
+}
+
+__global__ void krylov_add_vec_kernel(
+    const double *__restrict__ delta,
+    unsigned long long count,
+    double *__restrict__ dst)
+{
+    const unsigned long long i =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) {
+        dst[i] += delta[i];
+    }
+}
+
+__global__ void krylov_update_solution_kernel(
+    const double *__restrict__ basis,
+    const double *__restrict__ y,
+    unsigned long long used_columns,
+    unsigned long long block_count,
+    double *__restrict__ x)
+{
+    const unsigned long long i =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= block_count) {
+        return;
+    }
+    double acc = x[i];
+    for (unsigned long long col = 0; col < used_columns; ++col) {
+        acc += y[col] * basis[col * block_count + i];
+    }
+    x[i] = acc;
+}
+
+void krylov_make_givens(double a, double b, double &cs, double &sn) noexcept
+{
+    const double r = std::hypot(a, b);
+    if (r == 0.0) {
+        cs = 1.0;
+        sn = 0.0;
+        return;
+    }
+    cs = a / r;
+    sn = b / r;
+}
+
+void krylov_apply_givens(double cs, double sn, double &a, double &b) noexcept
+{
+    const double tmp = cs * a + sn * b;
+    b = -sn * a + cs * b;
+    a = tmp;
+}
+
+struct DeviceKrylovWorkspace {
+    cudaStream_t stream = nullptr;
+    double *d_rhs = nullptr;
+    double *d_x = nullptr;
+    double *d_r = nullptr;
+    double *d_w = nullptr;
+    double *d_proj = nullptr;
+    double *d_k_re = nullptr;
+    double *d_m_re = nullptr;
+    double *d_k_im = nullptr;
+    double *d_m_im = nullptr;
+    double *d_basis = nullptr;
+    double *d_h_col = nullptr;
+    double *d_h_corr = nullptr;
+    double *d_y = nullptr;
+    double *d_partials = nullptr;
+    unsigned long long *d_static_rep = nullptr;
+    unsigned long long *d_static_count = nullptr;
+    unsigned long long *d_floquet_nodes = nullptr;
+    double *d_floquet_phases = nullptr;
+    double *h_scalars = nullptr;
+    bool h_scalars_pinned = false;
+
+    ~DeviceKrylovWorkspace() noexcept
+    {
+        if (stream != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+        }
+        cudaFree(d_rhs);
+        cudaFree(d_x);
+        cudaFree(d_r);
+        cudaFree(d_w);
+        cudaFree(d_proj);
+        cudaFree(d_k_re);
+        cudaFree(d_m_re);
+        cudaFree(d_k_im);
+        cudaFree(d_m_im);
+        cudaFree(d_basis);
+        cudaFree(d_h_col);
+        cudaFree(d_h_corr);
+        cudaFree(d_y);
+        cudaFree(d_partials);
+        cudaFree(d_static_rep);
+        cudaFree(d_static_count);
+        cudaFree(d_floquet_nodes);
+        cudaFree(d_floquet_phases);
+        if (h_scalars != nullptr) {
+            if (h_scalars_pinned) {
+                (void)cudaFreeHost(h_scalars);
+            } else {
+                delete[] h_scalars;
+            }
+        }
+    }
+};
+
+bool launch_device_norm2(
+    const double *d_vec,
+    unsigned long long count,
+    double *d_partials,
+    double *d_out_norm,
+    cudaStream_t stream,
+    char *error_message,
+    unsigned long long error_message_len)
+{
+    const unsigned long long needed = (count + kBlockSize - 1ull) / kBlockSize;
+    const int num_blocks = needed < 1ull
+        ? 1
+        : (needed > static_cast<unsigned long long>(kKrylovReduceMaxBlocks)
+               ? kKrylovReduceMaxBlocks
+               : static_cast<int>(needed));
+    krylov_norm2_sq_partials_kernel<<<num_blocks, kBlockSize, 0, stream>>>(
+        d_vec, count, d_partials);
+    if (!cuda_success(cudaGetLastError(), "launch GPU Krylov norm2 partials", error_message, error_message_len)) {
+        return false;
+    }
+    krylov_finalize_sqrt_kernel<<<1, kBlockSize, 0, stream>>>(
+        d_partials, num_blocks, d_out_norm);
+    return cuda_success(cudaGetLastError(), "launch GPU Krylov norm2 finalize", error_message, error_message_len);
+}
+
+bool launch_device_project_block(
+    const FrequencyDomainGpuOperatorContext *context,
+    const DeviceKrylovWorkspace &ws,
+    unsigned long long floquet_pair_count,
+    double *d_vec,
+    cudaStream_t stream,
+    char *error_message,
+    unsigned long long error_message_len)
+{
+    const unsigned long long n_q = context->tangent_dof_count;
+    const unsigned long long block_count = n_q * 2ull;
+    if (ws.d_static_rep != nullptr) {
+        const unsigned int node_blocks =
+            static_cast<unsigned int>((context->node_count + kBlockSize - 1ull) / kBlockSize);
+        if (!cuda_success(
+                cudaMemsetAsync(ws.d_proj, 0, static_cast<std::size_t>(block_count) * sizeof(double), stream),
+                "cudaMemsetAsync static periodic scratch",
+                error_message,
+                error_message_len)) {
+            return false;
+        }
+        static_periodic_accumulate_kernel<<<node_blocks, kBlockSize, 0, stream>>>(
+            ws.d_static_rep, d_vec, context->node_count, n_q, ws.d_proj);
+        if (!cuda_success(cudaGetLastError(), "launch static periodic accumulate", error_message, error_message_len)) {
+            return false;
+        }
+        static_periodic_broadcast_kernel<<<node_blocks, kBlockSize, 0, stream>>>(
+            ws.d_static_rep, ws.d_static_count, ws.d_proj, context->node_count, n_q, d_vec);
+        if (!cuda_success(cudaGetLastError(), "launch static periodic broadcast", error_message, error_message_len)) {
+            return false;
+        }
+    }
+    if (floquet_pair_count > 0ull && ws.d_floquet_nodes != nullptr) {
+        floquet_phase_project_kernel<<<1, 1, 0, stream>>>(
+            ws.d_floquet_nodes, ws.d_floquet_phases, floquet_pair_count, n_q, d_vec);
+        if (!cuda_success(cudaGetLastError(), "launch Floquet phase projection", error_message, error_message_len)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool launch_device_real_half_operator(
+    FrequencyDomainGpuOperatorContext *context,
+    const double *d_half_in,
+    double *d_half_stiffness,
+    double *d_half_mass,
+    unsigned int dof_blocks,
+    unsigned int node_blocks,
+    unsigned int edge_blocks,
+    unsigned int full_dof_blocks,
+    unsigned int element_blocks,
+    unsigned long long full_dof_count,
+    cudaStream_t stream,
+    char *error_message,
+    unsigned long long error_message_len)
+{
+    zero_tangent_kernel<<<dof_blocks, kBlockSize, 0, stream>>>(
+        context->d_effective, context->tangent_dof_count);
+    if (!cuda_success(cudaGetLastError(), "launch GPU Krylov zero tangent", error_message, error_message_len)) {
+        return false;
+    }
+    if (context->exchange_enabled) {
+        exchange_kernel<<<edge_blocks, kBlockSize, 0, stream>>>(
+            context->d_nodes,
+            context->d_edges,
+            context->exchange_edge_count,
+            d_half_in,
+            context->d_effective);
+        if (!cuda_success(cudaGetLastError(), "launch GPU Krylov exchange", error_message, error_message_len)) {
+            return false;
+        }
+    }
+    if (context->dmi_enabled) {
+        zero_tangent_kernel<<<full_dof_blocks, kBlockSize, 0, stream>>>(
+            context->d_dmi_residual_xyz, full_dof_count);
+        if (!cuda_success(cudaGetLastError(), "launch GPU Krylov DMI zero", error_message, error_message_len)) {
+            return false;
+        }
+        lift_tangent_to_full_kernel<<<node_blocks, kBlockSize, 0, stream>>>(
+            context->d_nodes, d_half_in, context->d_dmi_delta_xyz, context->node_count);
+        if (!cuda_success(cudaGetLastError(), "launch GPU Krylov DMI lift", error_message, error_message_len)) {
+            return false;
+        }
+        dmi_element_tangent_kernel<<<element_blocks, kBlockSize, 0, stream>>>(
+            context->d_dmi_elements,
+            context->dmi_element_count,
+            context->node_count,
+            context->d_dmi_delta_xyz,
+            context->d_dmi_residual_xyz);
+        if (!cuda_success(cudaGetLastError(), "launch GPU Krylov DMI element", error_message, error_message_len)) {
+            return false;
+        }
+        dmi_project_to_tangent_kernel<<<node_blocks, kBlockSize, 0, stream>>>(
+            context->d_nodes,
+            context->d_dmi_residual_xyz,
+            context->d_dmi_lumped_mass,
+            context->d_dmi_ms_field,
+            context->dmi_uniform_ms,
+            context->d_effective,
+            context->node_count);
+        if (!cuda_success(cudaGetLastError(), "launch GPU Krylov DMI project", error_message, error_message_len)) {
+            return false;
+        }
+    }
+    local_precession_mass_kernel<<<node_blocks, kBlockSize, 0, stream>>>(
+        context->d_nodes,
+        context->node_count,
+        d_half_in,
+        context->d_alpha_per_node,
+        nullptr,
+        context->alpha,
+        context->gamma0,
+        context->zeeman_enabled,
+        context->d_h_ext,
+        context->uniaxial_anisotropy_enabled,
+        context->d_anisotropy_axis,
+        context->uniaxial_anisotropy_field_a_per_m,
+        context->d_effective,
+        d_half_stiffness,
+        d_half_mass);
+    return cuda_success(
+        cudaGetLastError(),
+        "launch GPU Krylov local/precession/mass",
+        error_message,
+        error_message_len);
+}
+
+bool launch_device_block_operator(
+    FrequencyDomainGpuOperatorContext *context,
+    const DeviceKrylovWorkspace &ws,
+    unsigned long long floquet_pair_count,
+    double omega,
+    const double *d_block_in,
+    double *d_block_out,
+    unsigned int dof_blocks,
+    unsigned int node_blocks,
+    unsigned int edge_blocks,
+    unsigned int full_dof_blocks,
+    unsigned int element_blocks,
+    unsigned long long full_dof_count,
+    cudaStream_t stream,
+    char *error_message,
+    unsigned long long error_message_len)
+{
+    const unsigned long long n_q = context->tangent_dof_count;
+    const unsigned long long block_count = n_q * 2ull;
+    const double *op_in = d_block_in;
+    if (ws.d_static_rep != nullptr) {
+        if (!cuda_success(
+                cudaMemcpyAsync(
+                    d_block_out,
+                    d_block_in,
+                    static_cast<std::size_t>(block_count) * sizeof(double),
+                    cudaMemcpyDeviceToDevice,
+                    stream),
+                "cudaMemcpyAsync GPU Krylov static projection copy",
+                error_message,
+                error_message_len) ||
+            !launch_device_project_block(
+                context, ws, floquet_pair_count, d_block_out, stream, error_message, error_message_len)) {
+            return false;
+        }
+        op_in = d_block_out;
+    } else if (floquet_pair_count > 0ull) {
+        if (!cuda_success(
+                cudaMemcpyAsync(
+                    ws.d_proj,
+                    d_block_in,
+                    static_cast<std::size_t>(block_count) * sizeof(double),
+                    cudaMemcpyDeviceToDevice,
+                    stream),
+                "cudaMemcpyAsync GPU Krylov projection input",
+                error_message,
+                error_message_len) ||
+            !launch_device_project_block(
+                context, ws, floquet_pair_count, ws.d_proj, stream, error_message, error_message_len)) {
+            return false;
+        }
+        op_in = ws.d_proj;
+    }
+
+    if (!launch_device_real_half_operator(
+            context, op_in, ws.d_k_re, ws.d_m_re,
+            dof_blocks, node_blocks, edge_blocks, full_dof_blocks, element_blocks, full_dof_count,
+            stream, error_message, error_message_len) ||
+        !launch_device_real_half_operator(
+            context, op_in + n_q, ws.d_k_im, ws.d_m_im,
+            dof_blocks, node_blocks, edge_blocks, full_dof_blocks, element_blocks, full_dof_count,
+            stream, error_message, error_message_len)) {
+        return false;
+    }
+
+    combine_real_split_operator_kernel<<<dof_blocks, kBlockSize, 0, stream>>>(
+        ws.d_k_re, ws.d_m_re, ws.d_k_im, ws.d_m_im, omega, n_q, d_block_out);
+    if (!cuda_success(cudaGetLastError(), "launch GPU Krylov combine real-split", error_message, error_message_len)) {
+        return false;
+    }
+
+    if (ws.d_static_rep != nullptr || floquet_pair_count > 0ull) {
+        if (!launch_device_project_block(
+                context, ws, floquet_pair_count, d_block_out, stream, error_message, error_message_len)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+struct FullmagFemGpuDeviceKrylovStats {
+    unsigned long long completed_frequency_count;
+    unsigned long long total_iteration_count;
+    unsigned long long max_iterations_for_frequency;
+    unsigned long long operator_apply_count;
+    unsigned long long gmres_restart_count;
+    unsigned long long per_matvec_h2d_count;
+    unsigned long long per_matvec_d2h_count;
+    unsigned long long solution_d2h_count;
+};
+
+extern "C" int fullmag_fem_frequency_domain_solve_mfem_gpu_device_krylov(
+    void *opaque_context,
+    const double *frequencies_hz,
+    unsigned long long frequency_count,
+    double angular_frequency_sign,
+    const double *drive_real,
+    const double *drive_imag,
+    const unsigned long long *static_periodic_rep_node,
+    const unsigned long long *static_periodic_rep_count,
+    const unsigned long long *floquet_pair_nodes,
+    const double *floquet_pair_phases,
+    unsigned long long floquet_pair_count,
+    double relative_tolerance,
+    double absolute_tolerance,
+    unsigned long long max_iterations,
+    unsigned long long restart_iterations,
+    int (*cancel_requested)(void *user_data),
+    void *cancel_user_data,
+    double *out_response_real,
+    double *out_response_imag,
+    double *out_residual_l2,
+    double *out_relative_residual_l2,
+    FullmagFemGpuDeviceKrylovStats *out_stats,
+    char *error_message,
+    unsigned long long error_message_len)
+{
+    if (out_stats != nullptr) {
+        std::memset(out_stats, 0, sizeof(*out_stats));
+    }
+    auto *context = static_cast<FrequencyDomainGpuOperatorContext *>(opaque_context);
+    if (context == nullptr ||
+        frequencies_hz == nullptr ||
+        frequency_count == 0ull ||
+        drive_real == nullptr ||
+        out_response_real == nullptr ||
+        out_response_imag == nullptr ||
+        !std::isfinite(relative_tolerance) || !(relative_tolerance > 0.0) ||
+        !std::isfinite(absolute_tolerance) || absolute_tolerance < 0.0 ||
+        !std::isfinite(angular_frequency_sign) || std::abs(angular_frequency_sign) != 1.0 ||
+        max_iterations == 0ull ||
+        restart_iterations == 0ull ||
+        (floquet_pair_count > 0ull &&
+         (floquet_pair_nodes == nullptr || floquet_pair_phases == nullptr))) {
+        if (error_message != nullptr && error_message_len > 0) {
+            std::snprintf(
+                error_message,
+                static_cast<std::size_t>(error_message_len),
+                "invalid GPU device-resident Krylov solver arguments");
+        }
+        return 1;
+    }
+
+    const unsigned long long n_q = context->tangent_dof_count;
+    const unsigned long long block_count = n_q * 2ull;
+    const unsigned long long restart = std::max<unsigned long long>(
+        1ull,
+        std::min<unsigned long long>(restart_iterations, max_iterations));
+    if (restart > fd::kMaxFrequencyDomainKrylovRestartDimension) {
+        if (error_message != nullptr && error_message_len > 0) {
+            std::snprintf(
+                error_message,
+                static_cast<std::size_t>(error_message_len),
+                "GPU device-resident Krylov restart exceeds configured limit");
+        }
+        return 1;
+    }
+
+    std::uint32_t dof_blocks = 0;
+    std::uint32_t block_vec_blocks = 0;
+    std::uint32_t node_blocks = 0;
+    std::uint32_t edge_blocks = 0;
+    std::uint32_t full_dof_blocks = 0;
+    std::uint32_t element_blocks = 0;
+    std::uint64_t full_dof_count = 0;
+    const bool grid_ok =
+        fd::checked_cuda_grid_u32(n_q, kBlockSize, fd::kMaxFrequencyDomainCudaGridBlocks, dof_blocks) ==
+            fd::CheckedExtentStatus::ok &&
+        fd::checked_cuda_grid_u32(block_count, kBlockSize, fd::kMaxFrequencyDomainCudaGridBlocks, block_vec_blocks) ==
+            fd::CheckedExtentStatus::ok &&
+        fd::checked_cuda_grid_u32(context->node_count, kBlockSize, fd::kMaxFrequencyDomainCudaGridBlocks, node_blocks) ==
+            fd::CheckedExtentStatus::ok &&
+        (!context->exchange_enabled ||
+         fd::checked_cuda_grid_u32(context->exchange_edge_count, kBlockSize, fd::kMaxFrequencyDomainCudaGridBlocks, edge_blocks) ==
+             fd::CheckedExtentStatus::ok) &&
+        (!context->dmi_enabled ||
+         (fd::checked_mul_u64(context->node_count, 3ull, full_dof_count) &&
+          fd::checked_cuda_grid_u32(full_dof_count, kBlockSize, fd::kMaxFrequencyDomainCudaGridBlocks, full_dof_blocks) ==
+              fd::CheckedExtentStatus::ok &&
+          fd::checked_cuda_grid_u32(context->dmi_element_count, kBlockSize, fd::kMaxFrequencyDomainCudaGridBlocks, element_blocks) ==
+              fd::CheckedExtentStatus::ok));
+    if (!grid_ok) {
+        if (error_message != nullptr && error_message_len > 0) {
+            std::snprintf(
+                error_message,
+                static_cast<std::size_t>(error_message_len),
+                "GPU device-resident Krylov grid extents exceed limits");
+        }
+        return 1;
+    }
+
+    const cudaStream_t stream = context->stream;
+    DeviceKrylovWorkspace ws{};
+    ws.stream = stream;
+    std::vector<double> h_rhs(static_cast<std::size_t>(block_count), 0.0);
+    for (unsigned long long i = 0; i < n_q; ++i) {
+        const double re = drive_real[i];
+        const double im = drive_imag != nullptr ? drive_imag[i] : 0.0;
+        if (!std::isfinite(re) || !std::isfinite(im)) {
+            if (error_message != nullptr && error_message_len > 0) {
+                std::snprintf(
+                    error_message,
+                    static_cast<std::size_t>(error_message_len),
+                    "GPU device-resident Krylov drive contains non-finite entries");
+            }
+            return 1;
+        }
+        h_rhs[static_cast<std::size_t>(i)] = re;
+        h_rhs[static_cast<std::size_t>(i + n_q)] = im;
+    }
+
+    const unsigned long long basis_entries = (restart + 1ull) * block_count;
+    bool ok =
+        allocate_device_buffer(&ws.d_rhs, block_count, "GPU Krylov rhs", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_x, block_count, "GPU Krylov x", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_r, block_count, "GPU Krylov r", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_w, block_count, "GPU Krylov w", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_proj, block_count, "GPU Krylov proj", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_k_re, n_q, "GPU Krylov k_re", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_m_re, n_q, "GPU Krylov m_re", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_k_im, n_q, "GPU Krylov k_im", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_m_im, n_q, "GPU Krylov m_im", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_basis, basis_entries, "GPU Krylov basis", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_h_col, restart + 2ull, "GPU Krylov h_col", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_h_corr, restart + 2ull, "GPU Krylov h_corr", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_y, restart, "GPU Krylov y", error_message, error_message_len) &&
+        allocate_device_buffer(&ws.d_partials, static_cast<unsigned long long>(kKrylovReduceMaxBlocks), "GPU Krylov partials", error_message, error_message_len);
+
+    if (ok && static_periodic_rep_node != nullptr && static_periodic_rep_count != nullptr) {
+        ok =
+            allocate_and_copy(&ws.d_static_rep, static_periodic_rep_node, context->node_count, "GPU Krylov static rep", error_message, error_message_len) &&
+            allocate_and_copy(&ws.d_static_count, static_periodic_rep_count, context->node_count, "GPU Krylov static count", error_message, error_message_len);
+    }
+    if (ok && floquet_pair_count > 0ull) {
+        ok =
+            allocate_and_copy(&ws.d_floquet_nodes, floquet_pair_nodes, floquet_pair_count * 2ull, "GPU Krylov Floquet nodes", error_message, error_message_len) &&
+            allocate_and_copy(&ws.d_floquet_phases, floquet_pair_phases, floquet_pair_count, "GPU Krylov Floquet phases", error_message, error_message_len);
+    }
+    if (!ok) {
+        return 1;
+    }
+
+    const std::size_t scalar_bytes = static_cast<std::size_t>(restart + 2ull) * sizeof(double);
+    if (cudaMallocHost(reinterpret_cast<void **>(&ws.h_scalars), scalar_bytes) == cudaSuccess) {
+        ws.h_scalars_pinned = true;
+    } else {
+        ws.h_scalars = new (std::nothrow) double[static_cast<std::size_t>(restart + 2ull)]{};
+        ws.h_scalars_pinned = false;
+        if (ws.h_scalars == nullptr) {
+            return 1;
+        }
+    }
+
+    const std::size_t block_bytes = static_cast<std::size_t>(block_count) * sizeof(double);
+    // One-time H2D upload of RHS and zero-init of device solution vector x.
+    if (!cuda_success(cudaMemcpyAsync(ws.d_rhs, h_rhs.data(), block_bytes, cudaMemcpyHostToDevice, stream), "upload GPU Krylov RHS", error_message, error_message_len) ||
+        !cuda_success(cudaMemsetAsync(ws.d_x, 0, block_bytes, stream), "zero GPU Krylov x", error_message, error_message_len)) {
+        return 1;
+    }
+    if (ws.d_static_rep != nullptr || floquet_pair_count > 0ull) {
+        if (!launch_device_project_block(context, ws, floquet_pair_count, ws.d_rhs, stream, error_message, error_message_len)) {
+            return 1;
+        }
+    }
+    if (!launch_device_norm2(ws.d_rhs, block_count, ws.d_partials, ws.d_h_col, stream, error_message, error_message_len) ||
+        !cuda_success(cudaMemcpyAsync(ws.h_scalars, ws.d_h_col, sizeof(double), cudaMemcpyDeviceToHost, stream), "read GPU Krylov rhs norm", error_message, error_message_len) ||
+        !cuda_success(cudaStreamSynchronize(stream), "sync GPU Krylov rhs norm", error_message, error_message_len)) {
+        return 1;
+    }
+    const double rhs_l2 = ws.h_scalars[0];
+    if (!std::isfinite(rhs_l2) || !(rhs_l2 > 0.0)) {
+        if (error_message != nullptr && error_message_len > 0) {
+            std::snprintf(error_message, static_cast<std::size_t>(error_message_len), "GPU device-resident Krylov requires non-zero finite RHS");
+        }
+        return 1;
+    }
+
+    // Reusable host scalar Hessenberg workspace across frequencies.
+    std::vector<double> H(static_cast<std::size_t>((restart + 1ull) * restart), 0.0);
+    std::vector<double> cs(static_cast<std::size_t>(restart), 0.0);
+    std::vector<double> sn(static_cast<std::size_t>(restart), 0.0);
+    std::vector<double> g(static_cast<std::size_t>(restart + 1ull), 0.0);
+    std::vector<double> y(static_cast<std::size_t>(restart), 0.0);
+    std::vector<double> h_sol_buf(static_cast<std::size_t>(block_count), 0.0);
+
+    FullmagFemGpuDeviceKrylovStats stats{};
+    bool x_is_zero = true;
+
+    const unsigned long long dot_blocks_needed = (block_count + kBlockSize - 1ull) / kBlockSize;
+    const unsigned int dot_blocks_x = dot_blocks_needed < 1ull
+        ? 1u
+        : (dot_blocks_needed > static_cast<unsigned long long>(kKrylovReduceMaxBlocks)
+               ? static_cast<unsigned int>(kKrylovReduceMaxBlocks)
+               : static_cast<unsigned int>(dot_blocks_needed));
+
+    for (unsigned long long freq_idx = 0; freq_idx < frequency_count; ++freq_idx) {
+        const double freq_hz = frequencies_hz[freq_idx];
+        if (!std::isfinite(freq_hz) || !(freq_hz > 0.0)) {
+            if (error_message != nullptr && error_message_len > 0) {
+                std::snprintf(error_message, static_cast<std::size_t>(error_message_len), "GPU device-resident Krylov requires positive finite frequency");
+            }
+            if (out_stats != nullptr) {
+                *out_stats = stats;
+            }
+            return 1;
+        }
+        if (cancel_requested != nullptr && cancel_requested(cancel_user_data) != 0) {
+            if (error_message != nullptr && error_message_len > 0) {
+                std::snprintf(error_message, static_cast<std::size_t>(error_message_len), "GPU device-resident Krylov interrupted");
+            }
+            if (out_stats != nullptr) {
+                *out_stats = stats;
+            }
+            return 2;
+        }
+
+        const double omega = angular_frequency_sign * kKrylovTwoPi * freq_hz;
+        unsigned long long iter_count = 0;
+
+        // Initial residual on device: r = rhs - A(omega) * x
+        if (x_is_zero) {
+            if (!cuda_success(cudaMemcpyAsync(ws.d_r, ws.d_rhs, block_bytes, cudaMemcpyDeviceToDevice, stream), "copy rhs to r", error_message, error_message_len)) {
+                return 1;
+            }
+        } else {
+            if (!launch_device_block_operator(
+                    context, ws, floquet_pair_count, omega, ws.d_x, ws.d_w,
+                    dof_blocks, node_blocks, edge_blocks, full_dof_blocks, element_blocks, full_dof_count,
+                    stream, error_message, error_message_len)) {
+                return 1;
+            }
+            stats.operator_apply_count += 1ull;
+            krylov_subtract_kernel<<<block_vec_blocks, kBlockSize, 0, stream>>>(
+                ws.d_rhs, ws.d_w, block_count, ws.d_r);
+            if (!cuda_success(cudaGetLastError(), "launch GPU Krylov initial residual", error_message, error_message_len)) {
+                return 1;
+            }
+        }
+        if (!launch_device_norm2(ws.d_r, block_count, ws.d_partials, ws.d_h_col, stream, error_message, error_message_len) ||
+            !cuda_success(cudaMemcpyAsync(ws.h_scalars, ws.d_h_col, sizeof(double), cudaMemcpyDeviceToHost, stream), "read GPU Krylov initial residual norm", error_message, error_message_len) ||
+            !cuda_success(cudaStreamSynchronize(stream), "sync GPU Krylov initial residual norm", error_message, error_message_len)) {
+            return 1;
+        }
+        double residual_l2 = ws.h_scalars[0];
+        double rel_res = residual_l2 / rhs_l2;
+
+        auto converged_check = [&](double res, double rel) noexcept {
+            return rel <= relative_tolerance ||
+                (absolute_tolerance > 0.0 && res <= absolute_tolerance);
+        };
+
+        bool freq_converged = converged_check(residual_l2, rel_res);
+        while (!freq_converged && iter_count < max_iterations) {
+            if (cancel_requested != nullptr && cancel_requested(cancel_user_data) != 0) {
+                if (error_message != nullptr && error_message_len > 0) {
+                    std::snprintf(error_message, static_cast<std::size_t>(error_message_len), "GPU device-resident Krylov interrupted");
+                }
+                if (out_stats != nullptr) {
+                    *out_stats = stats;
+                }
+                return 2;
+            }
+            stats.gmres_restart_count += 1ull;
+
+            // V[0] = r / ||r||_2 (ws.d_h_col[0] already holds ||r||_2 on device!)
+            krylov_scale_by_inv_device_scalar_kernel<<<block_vec_blocks, kBlockSize, 0, stream>>>(
+                ws.d_r, ws.d_h_col, block_count, ws.d_basis);
+            if (!cuda_success(cudaGetLastError(), "launch GPU Krylov normalize V0", error_message, error_message_len)) {
+                return 1;
+            }
+
+            std::fill(H.begin(), H.end(), 0.0);
+            std::fill(cs.begin(), cs.end(), 0.0);
+            std::fill(sn.begin(), sn.end(), 0.0);
+            std::fill(g.begin(), g.end(), 0.0);
+            g[0] = residual_l2;
+
+            unsigned long long used_cols = 0;
+            for (unsigned long long col = 0; col < restart && iter_count < max_iterations; ++col) {
+                const double *d_v_col = ws.d_basis + col * block_count;
+                if (!launch_device_block_operator(
+                        context, ws, floquet_pair_count, omega, d_v_col, ws.d_w,
+                        dof_blocks, node_blocks, edge_blocks, full_dof_blocks, element_blocks, full_dof_count,
+                        stream, error_message, error_message_len)) {
+                    return 1;
+                }
+                stats.operator_apply_count += 1ull;
+
+                const unsigned long long num_prev = col + 1ull;
+                const std::size_t h_col_bytes = static_cast<std::size_t>(num_prev) * sizeof(double);
+                // Pass 1: Classical Gram-Schmidt batched on device
+                if (!cuda_success(cudaMemsetAsync(ws.d_h_col, 0, h_col_bytes, stream), "zero d_h_col", error_message, error_message_len)) {
+                    return 1;
+                }
+                const dim3 dot_grid(dot_blocks_x, static_cast<unsigned int>(num_prev), 1u);
+                krylov_batched_dots_kernel<<<dot_grid, kBlockSize, 0, stream>>>(
+                    ws.d_basis, ws.d_w, block_count, ws.d_h_col);
+                if (!cuda_success(cudaGetLastError(), "launch GPU Krylov dots pass 1", error_message, error_message_len)) {
+                    return 1;
+                }
+                krylov_batched_axpy_sub_kernel<<<block_vec_blocks, kBlockSize, 0, stream>>>(
+                    ws.d_basis, ws.d_h_col, num_prev, block_count, ws.d_w);
+                if (!cuda_success(cudaGetLastError(), "launch GPU Krylov axpy pass 1", error_message, error_message_len)) {
+                    return 1;
+                }
+
+                // Pass 2: DGKS reorthogonalization on device
+                if (!cuda_success(cudaMemsetAsync(ws.d_h_corr, 0, h_col_bytes, stream), "zero d_h_corr", error_message, error_message_len)) {
+                    return 1;
+                }
+                krylov_batched_dots_kernel<<<dot_grid, kBlockSize, 0, stream>>>(
+                    ws.d_basis, ws.d_w, block_count, ws.d_h_corr);
+                if (!cuda_success(cudaGetLastError(), "launch GPU Krylov dots pass 2", error_message, error_message_len)) {
+                    return 1;
+                }
+                krylov_batched_axpy_sub_kernel<<<block_vec_blocks, kBlockSize, 0, stream>>>(
+                    ws.d_basis, ws.d_h_corr, num_prev, block_count, ws.d_w);
+                if (!cuda_success(cudaGetLastError(), "launch GPU Krylov axpy pass 2", error_message, error_message_len)) {
+                    return 1;
+                }
+                const unsigned int h_blocks =
+                    static_cast<unsigned int>((num_prev + kBlockSize - 1ull) / kBlockSize);
+                krylov_add_vec_kernel<<<h_blocks, kBlockSize, 0, stream>>>(
+                    ws.d_h_corr, num_prev, ws.d_h_col);
+                if (!cuda_success(cudaGetLastError(), "launch GPU Krylov accumulate h_col", error_message, error_message_len)) {
+                    return 1;
+                }
+
+                // Compute h[col+1, col] = ||w||_2 on device and normalize V[col+1] on device.
+                if (!launch_device_norm2(
+                        ws.d_w, block_count, ws.d_partials, ws.d_h_col + num_prev,
+                        stream, error_message, error_message_len)) {
+                    return 1;
+                }
+                krylov_scale_by_inv_device_scalar_kernel<<<block_vec_blocks, kBlockSize, 0, stream>>>(
+                    ws.d_w, ws.d_h_col + num_prev, block_count, ws.d_basis + num_prev * block_count);
+                if (!cuda_success(cudaGetLastError(), "launch GPU Krylov normalize V_{j+1}", error_message, error_message_len)) {
+                    return 1;
+                }
+
+                // Transfer ONLY the tiny (col + 2) scalar Hessenberg entries D2H (zero vector D2H!).
+                if (!cuda_success(
+                        cudaMemcpyAsync(
+                            ws.h_scalars,
+                            ws.d_h_col,
+                            static_cast<std::size_t>(num_prev + 1ull) * sizeof(double),
+                            cudaMemcpyDeviceToHost,
+                            stream),
+                        "read GPU Krylov Hessenberg column",
+                        error_message,
+                        error_message_len) ||
+                    !cuda_success(cudaStreamSynchronize(stream), "sync GPU Krylov Hessenberg column", error_message, error_message_len)) {
+                    return 1;
+                }
+
+                for (unsigned long long row = 0; row <= num_prev; ++row) {
+                    const double val = ws.h_scalars[row];
+                    if (!std::isfinite(val)) {
+                        if (error_message != nullptr && error_message_len > 0) {
+                            std::snprintf(error_message, static_cast<std::size_t>(error_message_len), "GPU device-resident Krylov encountered non-finite Hessenberg entry");
+                        }
+                        return 1;
+                    }
+                    H[static_cast<std::size_t>(row * restart + col)] = val;
+                }
+
+                for (unsigned long long row = 0; row < col; ++row) {
+                    krylov_apply_givens(
+                        cs[static_cast<std::size_t>(row)],
+                        sn[static_cast<std::size_t>(row)],
+                        H[static_cast<std::size_t>(row * restart + col)],
+                        H[static_cast<std::size_t>((row + 1ull) * restart + col)]);
+                }
+                krylov_make_givens(
+                    H[static_cast<std::size_t>(col * restart + col)],
+                    H[static_cast<std::size_t>((col + 1ull) * restart + col)],
+                    cs[static_cast<std::size_t>(col)],
+                    sn[static_cast<std::size_t>(col)]);
+                krylov_apply_givens(
+                    cs[static_cast<std::size_t>(col)],
+                    sn[static_cast<std::size_t>(col)],
+                    H[static_cast<std::size_t>(col * restart + col)],
+                    H[static_cast<std::size_t>((col + 1ull) * restart + col)]);
+                krylov_apply_givens(
+                    cs[static_cast<std::size_t>(col)],
+                    sn[static_cast<std::size_t>(col)],
+                    g[static_cast<std::size_t>(col)],
+                    g[static_cast<std::size_t>(col + 1ull)]);
+
+                ++iter_count;
+                used_cols = col + 1ull;
+                residual_l2 = std::abs(g[static_cast<std::size_t>(col + 1ull)]);
+                rel_res = residual_l2 / rhs_l2;
+                if (converged_check(residual_l2, rel_res)) {
+                    break;
+                }
+            }
+
+            // Back-substitution on host for tiny upper-triangular system H y = g.
+            std::fill(y.begin(), y.end(), 0.0);
+            for (unsigned long long rev = used_cols; rev > 0ull; --rev) {
+                const unsigned long long row = rev - 1ull;
+                double sum = g[static_cast<std::size_t>(row)];
+                for (unsigned long long c = row + 1ull; c < used_cols; ++c) {
+                    sum -= H[static_cast<std::size_t>(row * restart + c)] * y[static_cast<std::size_t>(c)];
+                }
+                const double diag = H[static_cast<std::size_t>(row * restart + row)];
+                if (!(std::abs(diag) > 1.0e-30) || !std::isfinite(diag)) {
+                    if (error_message != nullptr && error_message_len > 0) {
+                        std::snprintf(error_message, static_cast<std::size_t>(error_message_len), "GPU device-resident Krylov encountered singular Hessenberg system");
+                    }
+                    return 1;
+                }
+                y[static_cast<std::size_t>(row)] = sum / diag;
+            }
+
+            // Upload tiny y vector and update x on device: x += V * y.
+            if (!cuda_success(
+                    cudaMemcpyAsync(
+                        ws.d_y,
+                        y.data(),
+                        static_cast<std::size_t>(used_cols) * sizeof(double),
+                        cudaMemcpyHostToDevice,
+                        stream),
+                    "upload GPU Krylov y",
+                    error_message,
+                    error_message_len)) {
+                return 1;
+            }
+            krylov_update_solution_kernel<<<block_vec_blocks, kBlockSize, 0, stream>>>(
+                ws.d_basis, ws.d_y, used_cols, block_count, ws.d_x);
+            if (!cuda_success(cudaGetLastError(), "launch GPU Krylov solution update", error_message, error_message_len)) {
+                return 1;
+            }
+            x_is_zero = false;
+            if (ws.d_static_rep != nullptr || floquet_pair_count > 0ull) {
+                if (!launch_device_project_block(context, ws, floquet_pair_count, ws.d_x, stream, error_message, error_message_len)) {
+                    return 1;
+                }
+            }
+
+            // Recompute true residual on device: r = rhs - A(omega) * x
+            if (!launch_device_block_operator(
+                    context, ws, floquet_pair_count, omega, ws.d_x, ws.d_w,
+                    dof_blocks, node_blocks, edge_blocks, full_dof_blocks, element_blocks, full_dof_count,
+                    stream, error_message, error_message_len)) {
+                return 1;
+            }
+            stats.operator_apply_count += 1ull;
+            krylov_subtract_kernel<<<block_vec_blocks, kBlockSize, 0, stream>>>(
+                ws.d_rhs, ws.d_w, block_count, ws.d_r);
+            if (!cuda_success(cudaGetLastError(), "launch GPU Krylov recomputed residual", error_message, error_message_len) ||
+                !launch_device_norm2(ws.d_r, block_count, ws.d_partials, ws.d_h_col, stream, error_message, error_message_len) ||
+                !cuda_success(cudaMemcpyAsync(ws.h_scalars, ws.d_h_col, sizeof(double), cudaMemcpyDeviceToHost, stream), "read GPU Krylov recomputed residual norm", error_message, error_message_len) ||
+                !cuda_success(cudaStreamSynchronize(stream), "sync GPU Krylov recomputed residual norm", error_message, error_message_len)) {
+                return 1;
+            }
+            residual_l2 = ws.h_scalars[0];
+            rel_res = residual_l2 / rhs_l2;
+            freq_converged = converged_check(residual_l2, rel_res);
+        }
+
+        stats.total_iteration_count += iter_count;
+        stats.max_iterations_for_frequency = std::max(stats.max_iterations_for_frequency, iter_count);
+        if (out_residual_l2 != nullptr) {
+            out_residual_l2[freq_idx] = residual_l2;
+        }
+        if (out_relative_residual_l2 != nullptr) {
+            out_relative_residual_l2[freq_idx] = rel_res;
+        }
+
+        if (!freq_converged) {
+            if (error_message != nullptr && error_message_len > 0) {
+                std::snprintf(error_message, static_cast<std::size_t>(error_message_len), "GPU device-resident Krylov GMRES did not converge");
+            }
+            if (out_stats != nullptr) {
+                *out_stats = stats;
+            }
+            return 1;
+        }
+
+        // Single final D2H download of converged solution for this frequency!
+        if (!cuda_success(
+                cudaMemcpyAsync(h_sol_buf.data(), ws.d_x, block_bytes, cudaMemcpyDeviceToHost, stream),
+                "download GPU Krylov final solution",
+                error_message,
+                error_message_len) ||
+            !cuda_success(cudaStreamSynchronize(stream), "sync GPU Krylov final solution", error_message, error_message_len)) {
+            return 1;
+        }
+        stats.solution_d2h_count += 1ull;
+        const unsigned long long resp_off = freq_idx * n_q;
+        std::memcpy(out_response_real + resp_off, h_sol_buf.data(), static_cast<std::size_t>(n_q) * sizeof(double));
+        std::memcpy(out_response_imag + resp_off, h_sol_buf.data() + n_q, static_cast<std::size_t>(n_q) * sizeof(double));
+        stats.completed_frequency_count = freq_idx + 1ull;
+    }
+
+    if (out_stats != nullptr) {
+        *out_stats = stats;
+    }
+    return 0;
 }
 
 extern "C" void fullmag_fem_frequency_domain_destroy_mfem_gpu_operator_context(

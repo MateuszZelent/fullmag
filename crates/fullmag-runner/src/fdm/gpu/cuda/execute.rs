@@ -15,7 +15,9 @@ use crate::fdm::gpu::cuda::artifacts::{
     record_cuda_initial_scalar, CudaFieldCaptureLedger,
 };
 #[cfg(feature = "cuda")]
-use crate::fdm::gpu::cuda::live_observations::FdmLiveObservationScheduler;
+use crate::fdm::gpu::cuda::live_observations::{
+    capture_demanded_gpu_m1_previews, FdmLiveObservationScheduler,
+};
 #[cfg(feature = "cuda")]
 use crate::capabilities::GPU_M1_LIVE_PREVIEW_FIELDS;
 #[cfg(feature = "cuda")]
@@ -564,17 +566,300 @@ mod regional_drive_energy_tests {
             3.0 * (1.0 * 1.0 + 4.0 * 0.5)
         );
     }
+
+    #[test]
+    fn step_magnetization_cache_reuses_same_step_and_reloads_on_step_advance() {
+        let mut cache = super::StepMagnetizationCache::default();
+        let mut loads = 0usize;
+
+        let first = cache
+            .get_or_load_for_step(5, || -> Result<Vec<[f64; 3]>, ()> {
+                loads += 1;
+                Ok(vec![[1.0, 0.0, 0.0]])
+            })
+            .unwrap()
+            .to_vec();
+        let second = cache
+            .get_or_load_for_step(5, || -> Result<Vec<[f64; 3]>, ()> {
+                loads += 1;
+                Ok(vec![[0.0, 1.0, 0.0]])
+            })
+            .unwrap()
+            .to_vec();
+        assert_eq!(loads, 1);
+        assert_eq!(first, second);
+        assert_eq!(cache.get_for_step(5), Some([[1.0, 0.0, 0.0]].as_slice()));
+        assert_eq!(cache.get_for_step(6), None);
+
+        let third = cache
+            .get_or_load_for_step(6, || -> Result<Vec<[f64; 3]>, ()> {
+                loads += 1;
+                Ok(vec![[0.0, 0.0, 1.0]])
+            })
+            .unwrap()
+            .to_vec();
+        assert_eq!(loads, 2);
+        assert_eq!(third, vec![[0.0, 0.0, 1.0]]);
+        assert_eq!(cache.take_for_step(5), None);
+        assert_eq!(cache.take_for_step(6), Some(vec![[0.0, 0.0, 1.0]]));
+        assert_eq!(cache.get_for_step(6), None);
+        cache.invalidate();
+        assert_eq!(cache.get_for_step(6), None);
+    }
+
+    #[test]
+    fn frozen_spins_live_checkpoint_is_gated_on_observation_cadence() {
+        assert!(!super::frozen_spins_live_checkpoint_due(
+            false, true, true, false, false, false, false
+        ));
+        assert!(super::frozen_spins_live_checkpoint_due(
+            false, true, true, true, false, false, false
+        ));
+        assert!(super::frozen_spins_live_checkpoint_due(
+            false, true, true, false, true, false, false
+        ));
+        assert!(super::frozen_spins_live_checkpoint_due(
+            false, true, true, false, false, true, false
+        ));
+        assert!(super::frozen_spins_live_checkpoint_due(
+            false, true, true, false, false, false, true
+        ));
+        assert!(!super::frozen_spins_live_checkpoint_due(
+            true, true, true, true, true, true, true
+        ));
+        assert!(!super::frozen_spins_live_checkpoint_due(
+            false, false, true, true, true, true, true
+        ));
+        assert!(!super::frozen_spins_live_checkpoint_due(
+            false, true, false, true, true, true, true
+        ));
+    }
+
+    #[test]
+    fn plan_has_active_regional_drive_energy_detects_enabled_drives_only() {
+        let mut plan = fullmag_ir::FdmPlanIR::default();
+        assert!(!super::plan_has_active_regional_drive_energy(&plan));
+
+        plan.regional_field_drive_bases
+            .push(fullmag_ir::ResolvedRegionalFieldDriveBasisIR {
+                drive: fullmag_ir::RegionalFieldDriveIR {
+                    id: "disabled".into(),
+                    name: "Disabled".into(),
+                    kind: fullmag_ir::FieldDriveKindIR::Regional,
+                    enabled: false,
+                    target: fullmag_ir::FieldTargetIR::Global {},
+                    amplitude_b_t: 1.0e-3,
+                    direction: [0.0, 0.0, 1.0],
+                    spatial_profile: fullmag_ir::FieldSpatialProfileIR::Uniform {},
+                    waveform: fullmag_ir::TimeDependenceIR::Constant,
+                    time_origin: fullmag_ir::FieldTimeOriginIR::StageLocal,
+                    activation: fullmag_ir::DriveActivationIR::AllTimeEvolution {},
+                    migration: None,
+                },
+                field_xyz: vec![[0.0, 0.0, 1.0]],
+                projection_signature: "test-signature".into(),
+            });
+        assert!(!super::plan_has_active_regional_drive_energy(&plan));
+
+        plan.regional_field_drive_bases[0].drive.enabled = true;
+        assert!(super::plan_has_active_regional_drive_energy(&plan));
+    }
 }
 
 #[cfg(feature = "cuda")]
 fn public_gpu_device_ordinal() -> Result<i32, RunError> {
-    let raw = std::env::var("FULLMAG_FDM_GPU_INDEX").unwrap_or_else(|_| "0".to_string());
-    raw.parse::<i32>()
-        .ok()
-        .filter(|ordinal| *ordinal >= 0)
-        .ok_or_else(|| RunError {
-            message: format!("FULLMAG_FDM_GPU_INDEX must be a non-negative i32, got '{raw}'"),
+    if let Ok(raw) = std::env::var("FULLMAG_FDM_GPU_INDEX") {
+        return raw
+            .parse::<i32>()
+            .ok()
+            .filter(|ordinal| *ordinal >= 0)
+            .ok_or_else(|| RunError {
+                message: format!("FULLMAG_FDM_GPU_INDEX must be a non-negative i32, got '{raw}'"),
+            });
+    }
+    if let Ok(raw) = std::env::var("FULLMAG_CUDA_DEVICE_INDEX") {
+        return raw
+            .parse::<i32>()
+            .ok()
+            .filter(|ordinal| *ordinal >= 0)
+            .ok_or_else(|| RunError {
+                message: format!(
+                    "FULLMAG_CUDA_DEVICE_INDEX must be a non-negative i32, got '{raw}'"
+                ),
+            });
+    }
+    if let Some(index) = crate::solver_runtime::selection::fallback_runtime_gpu_index("fdm") {
+        return i32::try_from(index).map_err(|_| RunError {
+            message: format!("runtime FDM GPU index {index} overflows i32"),
+        });
+    }
+    Ok(0)
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[derive(Default)]
+struct StepMagnetizationCache {
+    entry: Option<(u64, Vec<[f64; 3]>)>,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl StepMagnetizationCache {
+    fn get_for_step(&self, step: u64) -> Option<&[[f64; 3]]> {
+        self.entry
+            .as_ref()
+            .filter(|(cached_step, _)| *cached_step == step)
+            .map(|(_, values)| values.as_slice())
+    }
+
+    fn get_or_load_for_step<E>(
+        &mut self,
+        step: u64,
+        load: impl FnOnce() -> Result<Vec<[f64; 3]>, E>,
+    ) -> Result<&[[f64; 3]], E> {
+        let hit = self
+            .entry
+            .as_ref()
+            .is_some_and(|(cached_step, _)| *cached_step == step);
+        if !hit {
+            self.entry = Some((step, load()?));
+        }
+        Ok(self
+            .entry
+            .as_ref()
+            .expect("step magnetization cache populated")
+            .1
+            .as_slice())
+    }
+
+    fn take_for_step(&mut self, step: u64) -> Option<Vec<[f64; 3]>> {
+        if self
+            .entry
+            .as_ref()
+            .is_some_and(|(cached_step, _)| *cached_step == step)
+        {
+            self.entry.take().map(|(_, values)| values)
+        } else {
+            None
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.entry = None;
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn plan_has_active_regional_drive_energy(plan: &FdmPlanIR) -> bool {
+    plan.regional_field_drive_bases
+        .iter()
+        .any(|resolved| resolved.drive.enabled)
+        || plan.solved_antenna_drive_bases.iter().any(|resolved| {
+            resolved.drive.activation.is_active_for(
+                plan.time_stage.study_kind,
+                plan.time_stage.active_stage_id.as_deref(),
+            )
         })
+        || !plan.mask_field_term_bases.is_empty()
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[allow(clippy::too_many_arguments)]
+fn frozen_spins_live_checkpoint_due(
+    has_terminal_context: bool,
+    has_live_consumer: bool,
+    has_frozen_spins: bool,
+    due_scalar_row: bool,
+    live_stats_due: bool,
+    heavy_payload_due: bool,
+    preview_due: bool,
+) -> bool {
+    !has_terminal_context
+        && has_live_consumer
+        && has_frozen_spins
+        && (due_scalar_row || live_stats_due || heavy_payload_due || preview_due)
+}
+
+#[cfg(feature = "cuda")]
+fn native_policy_populates_full_stats(policy: NativeStatsPolicy) -> bool {
+    policy.mode == NativeStatsMode::Full
+        || policy.quantity_mask == fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_ALL
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CudaStepStatsSnapshotPlan {
+    None,
+    Policy,
+    Full,
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn plan_cuda_step_stats_snapshot(
+    policy: NativeStatsPolicy,
+    is_relaxation: bool,
+    due_scalar_row: bool,
+    live: bool,
+    live_stats_interval_elapsed: bool,
+) -> (CudaStepStatsSnapshotPlan, bool) {
+    let native_relaxation_full = is_relaxation && policy.mode == NativeStatsMode::Full;
+    let native_relaxation_control = is_relaxation && policy.mode == NativeStatsMode::Control;
+    if native_relaxation_full {
+        return (CudaStepStatsSnapshotPlan::None, false);
+    }
+    if native_relaxation_control {
+        return if due_scalar_row {
+            (CudaStepStatsSnapshotPlan::Full, false)
+        } else {
+            (CudaStepStatsSnapshotPlan::None, false)
+        };
+    }
+    let policy_is_full = native_policy_populates_full_stats(policy);
+    let live_stats_due = live
+        && matches!(policy.mode, NativeStatsMode::Requested | NativeStatsMode::None)
+        && live_stats_interval_elapsed
+        && (!due_scalar_row || !policy_is_full);
+    if due_scalar_row || live_stats_due {
+        // A scheduled scalars.csv / tableautosave row always records all scalar
+        // columns (E_ex, E_demag, E_ext, E_ani, E_total, max_torque_T, <m>),
+        // even when the schedule trigger output is only "mx", and a live 250 ms
+        // tick likewise requires a full snapshot.
+        let plan = if policy_is_full {
+            CudaStepStatsSnapshotPlan::Policy
+        } else {
+            CudaStepStatsSnapshotPlan::Full
+        };
+        return (plan, live_stats_due);
+    }
+    (CudaStepStatsSnapshotPlan::None, false)
+}
+
+#[cfg(feature = "cuda")]
+fn merge_snapshot_preserving_step_telemetry(
+    step_stats: &StepStats,
+    observed: StepStats,
+) -> StepStats {
+    StepStats {
+        dt_suggested: step_stats.dt_suggested,
+        error_estimate: step_stats.error_estimate,
+        rejected_attempts: step_stats.rejected_attempts,
+        wall_time_ns: step_stats.wall_time_ns,
+        hot_loop_d2h_bytes: step_stats.hot_loop_d2h_bytes,
+        hot_loop_host_sync_count: step_stats.hot_loop_host_sync_count,
+        hot_loop_control_scalar_d2h_bytes: step_stats.hot_loop_control_scalar_d2h_bytes,
+        hot_loop_control_scalar_host_sync_count: step_stats
+            .hot_loop_control_scalar_host_sync_count,
+        ..observed
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn live_step_stats_complete(
+    policy: NativeStatsPolicy,
+    full_stats_snapshotted_this_step: bool,
+) -> bool {
+    !matches!(policy.mode, NativeStatsMode::Requested | NativeStatsMode::None)
+        || full_stats_snapshotted_this_step
 }
 
 #[cfg(feature = "cuda")]
@@ -584,6 +869,43 @@ fn should_refresh_cuda_terminal_stats(
     direct_minimizer: bool,
 ) -> bool {
     (quantity_mask != 0 || has_accepted_step_table) && !direct_minimizer
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn terminal_cuda_stats_refresh_policy(
+    observation_policy: NativeStatsPolicy,
+    has_accepted_step_table: bool,
+    default_scalar_trace: bool,
+    live: bool,
+    direct_minimizer: bool,
+    terminal_step: u64,
+    last_policy_snapshot_step: Option<u64>,
+    last_full_snapshot_step: Option<u64>,
+) -> Option<bool> {
+    let need_full = has_accepted_step_table
+        || default_scalar_trace
+        || live
+        || observation_policy.mode == NativeStatsMode::Control;
+    if !should_refresh_cuda_terminal_stats(
+        observation_policy.quantity_mask,
+        need_full,
+        direct_minimizer,
+    ) {
+        return None;
+    }
+    if need_full {
+        if last_full_snapshot_step == Some(terminal_step) {
+            return None;
+        }
+        return Some(true);
+    }
+    if last_policy_snapshot_step == Some(terminal_step)
+        || last_full_snapshot_step == Some(terminal_step)
+    {
+        return None;
+    }
+    Some(false)
 }
 
 #[cfg(feature = "cuda")]
@@ -757,14 +1079,20 @@ struct ResolvedObservationPolicy {
 
 #[cfg(feature = "cuda")]
 fn scalar_stats_quantity_mask(name: &str) -> u64 {
-    match name {
-        "E_ex" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_EX,
-        "E_demag" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_DEMAG,
-        "E_ext" | "E_drive" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_EXT,
-        "E_total" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_TOTAL,
+    match name.to_ascii_lowercase().as_str() {
+        "e_ex" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_EX,
+        "e_demag" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_DEMAG,
+        "e_ext" | "e_drive" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_EXT,
+        "e_ani" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_ANI,
+        "e_dmi" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_DMI,
+        "e_total" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_TOTAL,
         "max_dm_dt" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_MAX_RHS,
         "max_h_eff" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_MAX_H_EFF,
-        "time" | "step" | "solver_dt" | "mx" | "my" | "mz" => 0,
+        "max_h_demag" => fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_MAX_H_DEMAG,
+        "max_torque" | "max_torque_t" | "max_torque_apm" => {
+            fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_MAX_TORQUE
+        }
+        "t" | "time" | "step" | "solver_dt" | "mx" | "my" | "mz" => 0,
         _ => 0,
     }
 }
@@ -810,7 +1138,13 @@ fn resolve_observation_policy(
     }
 
     let default_final_scalar = requested_quantity_ids.is_empty();
-    if default_final_scalar || live {
+    // Keep headless default-final-scalar runs, adaptive live runs, and live
+    // runs with explicit narrow scalar outputs off QUANTITY_ALL so the adaptive
+    // CUDA graph stays eligible and non-tick/unrequested steps avoid forced
+    // full reductions. On-demand t=0, scheduled scalar rows, live 250 ms ticks,
+    // global-scalar previews, and terminal snapshots request full(1) via
+    // snapshot_step_stats_with_policy.
+    if default_final_scalar && live && plan.adaptive_timestep.is_none() {
         mask |= fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_ALL;
     }
     if plan.relaxation.is_some() {
@@ -891,7 +1225,179 @@ fn adaptive_batch_target(
 }
 
 #[cfg(feature = "cuda")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PersistentCudaFdmSessionStats {
+    pub(crate) create_count: usize,
+    pub(crate) reuse_count: usize,
+    pub(crate) magnetization_upload_count: usize,
+    pub(crate) magnetization_upload_skipped_count: usize,
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CudaFdmSessionKey {
+    requested_backend: fullmag_ir::BackendTarget,
+    requested_device: String,
+    execution_mode: fullmag_ir::ExecutionMode,
+    cuda_device_index: Option<u32>,
+    grid: [u32; 3],
+    cell_size_bits: [u64; 3],
+    precision: fullmag_ir::ExecutionPrecision,
+    integrator: fullmag_ir::IntegratorChoice,
+    enable_exchange: bool,
+    enable_demag: bool,
+    use_adaptive_batch: bool,
+    ms_bits: u64,
+    a_bits: u64,
+    alpha_bits: u64,
+    gamma_bits: u64,
+    ku1_bits: Option<u64>,
+    kc1_bits: Option<u64>,
+    d_interfacial_bits: Option<u64>,
+    d_rotated_bits: Option<u64>,
+    d_bulk_bits: Option<u64>,
+    active_mask_len: Option<usize>,
+    region_mask_len: usize,
+    has_static_external_field_profile: bool,
+    has_oersted: bool,
+    regional_drive_count: usize,
+    has_boundary_geometry: bool,
+}
+
+#[cfg(feature = "cuda")]
+impl CudaFdmSessionKey {
+    fn from_plan(
+        requested_backend: fullmag_ir::BackendTarget,
+        requested_device: &str,
+        execution_mode: fullmag_ir::ExecutionMode,
+        cuda_device_index: Option<u32>,
+        plan: &FdmPlanIR,
+        use_adaptive_batch: bool,
+    ) -> Self {
+        Self {
+            requested_backend,
+            requested_device: requested_device.to_string(),
+            execution_mode,
+            cuda_device_index,
+            grid: plan.grid.cells,
+            cell_size_bits: [
+                plan.cell_size[0].to_bits(),
+                plan.cell_size[1].to_bits(),
+                plan.cell_size[2].to_bits(),
+            ],
+            precision: plan.precision,
+            integrator: plan
+                .integrator
+                .unwrap_or(fullmag_ir::IntegratorChoice::Heun),
+            enable_exchange: plan.enable_exchange,
+            enable_demag: plan.enable_demag,
+            use_adaptive_batch,
+            ms_bits: plan.material.saturation_magnetisation.to_bits(),
+            a_bits: plan.material.exchange_stiffness.to_bits(),
+            alpha_bits: plan.material.damping.to_bits(),
+            gamma_bits: plan.gyromagnetic_ratio.to_bits(),
+            ku1_bits: plan.material.uniaxial_anisotropy_ku1.map(f64::to_bits),
+            kc1_bits: plan.material.cubic_anisotropy_kc1.map(f64::to_bits),
+            d_interfacial_bits: plan.interfacial_dmi.map(f64::to_bits),
+            d_rotated_bits: plan.rotated_interfacial_dmi.map(f64::to_bits),
+            d_bulk_bits: plan.bulk_dmi.map(f64::to_bits),
+            active_mask_len: plan.active_mask.as_ref().map(Vec::len),
+            region_mask_len: plan.region_mask.len(),
+            has_static_external_field_profile: plan.static_external_field_xyz.is_some(),
+            has_oersted: plan.has_oersted_cylinder || plan.oersted_field_xyz.is_some(),
+            regional_drive_count: plan.regional_field_drive_bases.len()
+                + plan.solved_antenna_drive_bases.len()
+                + plan.mask_field_term_bases.len(),
+            has_boundary_geometry: plan.boundary_geometry.is_some(),
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) struct PersistentCudaFdmSession {
+    backend: Option<NativeFdmBackend>,
+    key: Option<CudaFdmSessionKey>,
+    resident_magnetization: Option<Vec<[f64; 3]>>,
+    stats: PersistentCudaFdmSessionStats,
+}
+
+#[cfg(feature = "cuda")]
+impl PersistentCudaFdmSession {
+    pub(crate) fn new() -> Self {
+        Self {
+            backend: None,
+            key: None,
+            resident_magnetization: None,
+            stats: PersistentCudaFdmSessionStats::default(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.backend = None;
+        self.key = None;
+        self.resident_magnetization = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> PersistentCudaFdmSessionStats {
+        self.stats
+    }
+
+    pub(crate) fn execute_cuda_fdm(
+        &mut self,
+        requested_backend: fullmag_ir::BackendTarget,
+        requested_device: &str,
+        execution_mode: fullmag_ir::ExecutionMode,
+        plan: &FdmPlanIR,
+        until_seconds: f64,
+        outputs: &[OutputIR],
+        live: Option<LiveStepConsumer<'_>>,
+        artifact_writer: Option<ArtifactPipelineSender>,
+        terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
+    ) -> Result<ExecutedRun, RunError> {
+        execute_cuda_fdm_impl(
+            requested_backend,
+            requested_device,
+            execution_mode,
+            plan,
+            until_seconds,
+            outputs,
+            live,
+            artifact_writer,
+            terminal,
+            Some(self),
+        )
+    }
+}
+
+#[cfg(feature = "cuda")]
 pub(crate) fn execute_cuda_fdm(
+    requested_backend: fullmag_ir::BackendTarget,
+    requested_device: &str,
+    execution_mode: fullmag_ir::ExecutionMode,
+    plan: &FdmPlanIR,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    live: Option<LiveStepConsumer<'_>>,
+    artifact_writer: Option<ArtifactPipelineSender>,
+    terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
+) -> Result<ExecutedRun, RunError> {
+    execute_cuda_fdm_impl(
+        requested_backend,
+        requested_device,
+        execution_mode,
+        plan,
+        until_seconds,
+        outputs,
+        live,
+        artifact_writer,
+        terminal,
+        None,
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn execute_cuda_fdm_impl(
     requested_backend: fullmag_ir::BackendTarget,
     requested_device: &str,
     execution_mode: fullmag_ir::ExecutionMode,
@@ -901,6 +1407,7 @@ pub(crate) fn execute_cuda_fdm(
     mut live: Option<LiveStepConsumer<'_>>,
     artifact_writer: Option<ArtifactPipelineSender>,
     mut terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
+    mut persistent_session: Option<&mut PersistentCudaFdmSession>,
 ) -> Result<ExecutedRun, RunError> {
     if plan.slonczewski_time_expression.is_some() && execution_mode != fullmag_ir::ExecutionMode::Extended {
         return Err(RunError { message: "Slonczewski CUDA time_expression requires extended mode for scalar substep evaluation".into() });
@@ -990,10 +1497,80 @@ pub(crate) fn execute_cuda_fdm(
         live.is_some(),
         has_accepted_step_autosave_schedules,
     );
-    let mut backend = if use_adaptive_batch {
-        NativeFdmBackend::create_for_adaptive_batch_with_policy(plan, observation_policy.native)?
+    let cuda_device_index = crate::solver_runtime::selection::fallback_runtime_gpu_index("fdm");
+    crate::solver_runtime::selection::sync_native_fdm_thread_cuda_device(cuda_device_index);
+    let persistent_eligible = persistent_session.is_some()
+        && !has_dynamic_drive
+        && plan.spin_transport_plans.is_empty()
+        && plan.fdm_gpu_charge_transports.is_empty()
+        && plan.frozen_spins.is_none()
+        && plan.temperature.unwrap_or(0.0) <= 0.0
+        && plan.thermal_seed_config.is_none()
+        && plan.slonczewski_time_expression.is_none()
+        && plan.oersted_time_dep_kind == 0
+        && terminal.is_none()
+        && outputs.is_empty()
+        && artifact_writer.is_none();
+    let persistent_key = persistent_eligible.then(|| {
+        CudaFdmSessionKey::from_plan(
+            requested_backend,
+            requested_device,
+            execution_mode,
+            cuda_device_index,
+            plan,
+            use_adaptive_batch,
+        )
+    });
+    let mut reused_without_upload = false;
+    let mut backend = if let (Some(session), Some(key)) =
+        (persistent_session.as_deref_mut(), persistent_key.as_ref())
+    {
+        let existing_backend = if session.key.as_ref() == Some(key) {
+            session.backend.take()
+        } else {
+            session.clear();
+            None
+        };
+        if let Some(mut backend) = existing_backend {
+            let resident = session.resident_magnetization.take();
+            session.key = None;
+            backend.reconfigure_hysteresis_stage(plan, observation_policy.native)?;
+            let needs_upload = resident.as_deref() != Some(plan.initial_magnetization.as_slice());
+            if needs_upload {
+                backend.upload_magnetization(&plan.initial_magnetization)?;
+                session.stats.magnetization_upload_count += 1;
+            } else {
+                session.stats.magnetization_upload_skipped_count += 1;
+                reused_without_upload = true;
+            }
+            session.stats.reuse_count += 1;
+            backend
+        } else {
+            session.clear();
+            let backend = if use_adaptive_batch {
+                NativeFdmBackend::create_for_adaptive_batch_with_policy(
+                    plan,
+                    observation_policy.native,
+                )?
+            } else {
+                NativeFdmBackend::create_with_stats_policy(plan, observation_policy.native)?
+            };
+            session.stats.create_count += 1;
+            session.stats.magnetization_upload_count += 1;
+            backend
+        }
     } else {
-        NativeFdmBackend::create_with_stats_policy(plan, observation_policy.native)?
+        if let Some(session) = persistent_session.as_deref_mut() {
+            session.clear();
+        }
+        if use_adaptive_batch {
+            NativeFdmBackend::create_for_adaptive_batch_with_policy(
+                plan,
+                observation_policy.native,
+            )?
+        } else {
+            NativeFdmBackend::create_with_stats_policy(plan, observation_policy.native)?
+        }
     };
     if let Some(session) = gpu_transport.as_ref() {
         let binding = session.llg_binding().map_err(|error| RunError {
@@ -1018,7 +1595,11 @@ pub(crate) fn execute_cuda_fdm(
     let cell_count = (plan.grid.cells[0] as usize)
         * (plan.grid.cells[1] as usize)
         * (plan.grid.cells[2] as usize);
-    let initial_magnetization = backend.copy_m(cell_count)?;
+    let initial_magnetization = if reused_without_upload {
+        plan.initial_magnetization.clone()
+    } else {
+        backend.copy_m(cell_count)?
+    };
     let frozen_spins_state = if let Some(state) = accepted_frozen_state {
         crate::constraints::require_cuda_frozen_reference(&state, &initial_magnetization)?;
         Some(state)
@@ -1104,8 +1685,10 @@ pub(crate) fn execute_cuda_fdm(
         ArtifactRecorder::in_memory(provenance.clone())
     };
     let default_scalar_trace = scalar_schedules.is_empty();
+    let has_active_regional_drive_energy = plan_has_active_regional_drive_energy(plan);
     let drive_event_schedule = cuda_drive_event_schedule(plan, until_seconds);
     let mut field_capture_ledger = CudaFieldCaptureLedger::default();
+    let mut magnetization_cache = StepMagnetizationCache::default();
     let mut latest_stats: Option<StepStats> = None;
     let mut current_time = 0.0;
     let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
@@ -1114,11 +1697,20 @@ pub(crate) fn execute_cuda_fdm(
     let mut cancelled = false;
     let mut numerical_stagnation = false;
     let mut direct_minimizer_torque_confirmed = false;
-    let mut current_stats = if observation_policy.native.mode == NativeStatsMode::Control {
+    let mut direct_minimizer_ran = false;
+    let initial_stats_full = observation_policy.native.mode == NativeStatsMode::Control
+        || observation_policy.native.mode == NativeStatsMode::Full
+        || default_scalar_trace
+        || !scalar_schedules.is_empty()
+        || live.is_some();
+    let mut current_stats = if initial_stats_full {
         backend.snapshot_step_stats_with_policy(plan.grid.cells, NativeStatsPolicy::full(1))?
     } else {
         backend.snapshot_step_stats(plan.grid.cells)?
     };
+    let mut last_policy_snapshot_step: Option<u64> = Some(current_stats.step);
+    let mut last_full_snapshot_step: Option<u64> =
+        initial_stats_full.then_some(current_stats.step);
     ensure_single_object_scalars(&mut current_stats, "free");
     capture_initial_cuda_fields(
         &backend,
@@ -1129,21 +1721,24 @@ pub(crate) fn execute_cuda_fdm(
         &mut field_capture_ledger,
         &mut artifacts,
     )?;
-    let mut initial_scalar_stats = if artifacts.accepted_step_table_due(current_stats.step) {
-        let mut table_stats = backend.snapshot_step_stats_with_policy(
-            plan.grid.cells,
-            NativeStatsPolicy::full(1),
-        )?;
-        ensure_single_object_scalars(&mut table_stats, "free");
-        table_stats
-    } else {
-        current_stats.clone()
-    };
+    let mut initial_scalar_stats =
+        if artifacts.accepted_step_table_due(current_stats.step) && !initial_stats_full {
+            let mut table_stats = backend.snapshot_step_stats_with_policy(
+                plan.grid.cells,
+                NativeStatsPolicy::full(1),
+            )?;
+            ensure_single_object_scalars(&mut table_stats, "free");
+            table_stats
+        } else {
+            current_stats.clone()
+        };
     backend.apply_average_m_to_step_stats_from_values(
         &mut initial_scalar_stats,
         &initial_magnetization,
     );
-    apply_regional_drive_energy(plan, &mut initial_scalar_stats, &initial_magnetization);
+    if has_active_regional_drive_energy {
+        apply_regional_drive_energy(plan, &mut initial_scalar_stats, &initial_magnetization);
+    }
     record_cuda_initial_scalar(
         plan,
         &initial_scalar_stats,
@@ -1171,6 +1766,10 @@ pub(crate) fn execute_cuda_fdm(
     };
 
     if let Some(direct_minimizer) = direct_minimizer_control(plan.relaxation.as_ref()) {
+        direct_minimizer_ran = true;
+        magnetization_cache.invalidate();
+        last_policy_snapshot_step = None;
+        last_full_snapshot_step = None;
         let outcome = crate::fdm::gpu::cuda::direct_minimizer::execute_direct_minimizer(
             &mut backend,
             plan,
@@ -1232,23 +1831,30 @@ pub(crate) fn execute_cuda_fdm(
                 stats.rejected_attempts = terminal.rejected_attempts;
                 stats.dt_suggested = Some(terminal.suggested_next_dt);
                 ensure_single_object_scalars(&mut stats, "free");
+                last_policy_snapshot_step = Some(stats.step);
+                if observation_policy.native.mode == NativeStatsMode::Full
+                    || observation_policy.native.quantity_mask
+                        == fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_ALL
+                {
+                    last_full_snapshot_step = Some(stats.step);
+                }
                 latest_stats = Some(stats.clone());
                 current_stats = stats.clone();
-                let magnetization = backend.copy_m(cell_count)?;
                 let mut sampled_stats = stats.clone();
-                apply_average_m_to_step_stats_with_active_mask(
-                    &mut sampled_stats,
-                    &magnetization,
-                    plan.active_mask.as_deref(),
-                    plan.material.ms_field.as_deref(),
-                );
-                apply_regional_drive_energy(plan, &mut sampled_stats, &magnetization);
+                let batch_scalar_due = scalar_row_due(&scalar_schedules, stats.time);
+                if batch_scalar_due || has_active_regional_drive_energy {
+                    let magnetization = magnetization_cache
+                        .get_or_load_for_step(stats.step, || backend.copy_m(cell_count))?;
+                    if has_active_regional_drive_energy {
+                        apply_regional_drive_energy(plan, &mut sampled_stats, magnetization);
+                    }
+                }
                 record_cuda_due_outputs(
                     &backend,
                     plan,
                     cell_count,
                     &sampled_stats,
-                    Some(&magnetization),
+                    magnetization_cache.get_for_step(stats.step),
                     None,
                     &mut scalar_schedules,
                     &mut field_schedules,
@@ -1353,103 +1959,117 @@ pub(crate) fn execute_cuda_fdm(
                 dt = next_dt;
             }
             let due_scalar_row = scalar_row_due(&scalar_schedules, stats.time);
-            let native_relaxation_full = plan.relaxation.is_some()
-                && observation_policy.native.mode == NativeStatsMode::Full;
+            let stage_table_due = artifacts.accepted_step_table_due(stats.step);
             let native_relaxation_control = plan.relaxation.is_some()
                 && observation_policy.native.mode == NativeStatsMode::Control;
-            let native_stats_observed =
-                due_scalar_row && !native_relaxation_full && !native_relaxation_control;
-            if native_relaxation_control && due_scalar_row {
-                stats = backend
-                    .snapshot_step_stats_with_policy(plan.grid.cells, NativeStatsPolicy::full(1))?;
-            } else if native_stats_observed {
-                stats = backend.snapshot_step_stats(plan.grid.cells)?;
-            }
             // Requested/None native policies never fill energies or torque in
-            // the step itself; such a step returns them as zeros. A live
-            // consumer therefore gets a real snapshot at a bounded wall-clock
-            // cadence, and the other steps are not labelled physical rows.
-            let native_step_unobserved = matches!(
-                observation_policy.native.mode,
-                NativeStatsMode::Requested | NativeStatsMode::None
-            ) && !native_stats_observed;
-            let live_stats_due = native_step_unobserved
-                && live.is_some()
+            // the step itself; such a step returns them as zeros. A scheduled
+            // scalars.csv / tableautosave row and a bounded wall-clock live
+            // tick therefore upgrade to a single full(1) snapshot, and
+            // unobserved steps are not labelled physical live measurements.
+            let live_stats_interval_elapsed = live.is_some()
                 && last_live_stats_snapshot
                     .is_none_or(|last| last.elapsed() >= LIVE_STATS_SNAPSHOT_INTERVAL);
-            if live_stats_due {
-                stats = backend.snapshot_step_stats(plan.grid.cells)?;
-                last_live_stats_snapshot = Some(Instant::now());
+            let (snapshot_plan, live_stats_due) = plan_cuda_step_stats_snapshot(
+                observation_policy.native,
+                plan.relaxation.is_some(),
+                due_scalar_row,
+                live.is_some(),
+                live_stats_interval_elapsed,
+            );
+            let mut stats_snapshotted_this_step = false;
+            let mut full_stats_snapshotted_this_step = false;
+            match snapshot_plan {
+                CudaStepStatsSnapshotPlan::Full => {
+                    let observed = backend.snapshot_step_stats_with_policy(
+                        plan.grid.cells,
+                        NativeStatsPolicy::full(1),
+                    )?;
+                    stats = merge_snapshot_preserving_step_telemetry(&stats, observed);
+                    stats_snapshotted_this_step = true;
+                    full_stats_snapshotted_this_step = true;
+                    last_policy_snapshot_step = Some(stats.step);
+                    last_full_snapshot_step = Some(stats.step);
+                    if live_stats_due {
+                        last_live_stats_snapshot = Some(Instant::now());
+                    }
+                }
+                CudaStepStatsSnapshotPlan::Policy => {
+                    let observed = backend.snapshot_step_stats(plan.grid.cells)?;
+                    stats = merge_snapshot_preserving_step_telemetry(&stats, observed);
+                    stats_snapshotted_this_step = true;
+                    last_policy_snapshot_step = Some(stats.step);
+                    if native_policy_populates_full_stats(observation_policy.native) {
+                        full_stats_snapshotted_this_step = true;
+                        last_full_snapshot_step = Some(stats.step);
+                        if live_stats_due {
+                            last_live_stats_snapshot = Some(Instant::now());
+                        }
+                    }
+                }
+                CudaStepStatsSnapshotPlan::None => {}
             }
-            let step_stats_observed = !native_step_unobserved || live_stats_due;
+            let step_stats_observed = !matches!(
+                observation_policy.native.mode,
+                NativeStatsMode::Requested | NativeStatsMode::None
+            ) || stats_snapshotted_this_step;
+            let live_stats_complete = live_step_stats_complete(
+                observation_policy.native,
+                full_stats_snapshotted_this_step,
+            );
             ensure_single_object_scalars(&mut stats, "free");
             current_time = stats.time;
             latest_stats = Some(stats.clone());
             current_stats = stats.clone();
-            if !step_stats_observed {
+            if !step_stats_observed || (live.is_some() && !live_stats_complete) {
                 // The next loop iteration publishes these stats to the live
-                // consumer before it steps; they must not read as a measurement.
+                // consumer before it steps; unobserved or narrow/STATS_NONE
+                // partial rows must not read as a full live measurement.
                 current_stats.kind = fullmag_quantities::StepDataKind::LegacyUnclassified;
-            }
-            // The checkpoint exists only for frozen-spin plans; without one this
-            // device-to-host copy of m on every live step had no consumer.
-            if terminal.is_none() && live.is_some() && frozen_spins_state.is_some() {
-                let frozen_magnetization = backend.copy_m(cell_count)?;
-                final_frozen_checkpoint = frozen_spins_checkpoint_value(
-                    plan,
-                    frozen_spins_state.as_ref(),
-                    &frozen_magnetization,
-                    stats.step,
-                    stats.time,
-                    stats.dt,
-                )?;
             }
             let mut sampled_stats = stats.clone();
             if !step_stats_observed {
                 sampled_stats.kind = fullmag_quantities::StepDataKind::LegacyUnclassified;
             }
-            let mut magnetization_cache: Option<Vec<[f64; 3]>> = None;
             if due_scalar_row {
-                if magnetization_cache.is_none() {
-                    magnetization_cache = Some(backend.copy_m(cell_count)?);
+                if has_active_regional_drive_energy {
+                    let magnetization = magnetization_cache
+                        .get_or_load_for_step(stats.step, || backend.copy_m(cell_count))?;
+                    if !stats_snapshotted_this_step {
+                        apply_average_m_to_step_stats_with_active_mask(
+                            &mut sampled_stats,
+                            magnetization,
+                            plan.active_mask.as_deref(),
+                            plan.material.ms_field.as_deref(),
+                        );
+                    }
+                    apply_regional_drive_energy(plan, &mut sampled_stats, magnetization);
+                } else {
+                    if !stats_snapshotted_this_step {
+                        let [mx, my, mz] = backend.average_magnetization()?;
+                        sampled_stats.mx = mx;
+                        sampled_stats.my = my;
+                        sampled_stats.mz = mz;
+                    }
+                    split_native_regional_drive_energy(&mut sampled_stats, 0.0);
                 }
-                apply_average_m_to_step_stats_with_active_mask(
-                    &mut sampled_stats,
-                    magnetization_cache
-                        .as_deref()
-                        .expect("magnetization cache initialized"),
-                    plan.active_mask.as_deref(),
-                    plan.material.ms_field.as_deref(),
-                );
-                apply_regional_drive_energy(
-                    plan,
-                    &mut sampled_stats,
-                    magnetization_cache
-                        .as_deref()
-                        .expect("magnetization cache initialized"),
-                );
             }
             if let Some(live) = live.as_mut() {
                 let heavy_payload_due = live.field_cadence.heavy_payload_due(stats.step);
                 if heavy_payload_due && !due_scalar_row {
-                    if magnetization_cache.is_none() {
-                        magnetization_cache = Some(backend.copy_m(cell_count)?);
+                    let magnetization = magnetization_cache
+                        .get_or_load_for_step(stats.step, || backend.copy_m(cell_count))?;
+                    if !stats_snapshotted_this_step {
+                        apply_average_m_to_step_stats_with_active_mask(
+                            &mut sampled_stats,
+                            magnetization,
+                            plan.active_mask.as_deref(),
+                            plan.material.ms_field.as_deref(),
+                        );
                     }
-                    apply_average_m_to_step_stats_with_active_mask(
-                        &mut sampled_stats,
-                        magnetization_cache
-                            .as_deref()
-                            .expect("magnetization cache initialized"),
-                        plan.active_mask.as_deref(),
-                        plan.material.ms_field.as_deref(),
-                    );
-                    apply_regional_drive_energy(
-                        plan,
-                        &mut sampled_stats,
-                        magnetization_cache
-                            .as_deref()
-                            .expect("magnetization cache initialized"),
-                    );
+                    if has_active_regional_drive_energy {
+                        apply_regional_drive_energy(plan, &mut sampled_stats, magnetization);
+                    }
                 }
                 let display_selection = live.display_selection.map(|get| get());
                 let preview_due = display_selection
@@ -1461,44 +2081,69 @@ pub(crate) fn execute_cuda_fdm(
                 let preview_targets_global_scalar = display_selection
                     .as_ref()
                     .is_some_and(display_is_global_scalar);
-                if preview_due
-                    && preview_targets_global_scalar
-                    && !native_stats_observed
-                    && !native_relaxation_control
-                {
-                    stats = backend.snapshot_step_stats(plan.grid.cells)?;
-                    ensure_single_object_scalars(&mut stats, "free");
-                    sampled_stats = stats.clone();
-                    latest_stats = Some(stats.clone());
-                    current_stats = stats.clone();
-                    if magnetization_cache.is_none() {
-                        magnetization_cache = Some(backend.copy_m(cell_count)?);
+                if preview_due && preview_targets_global_scalar && !native_relaxation_control {
+                    if !full_stats_snapshotted_this_step {
+                        let needs_full_live_policy =
+                            !native_policy_populates_full_stats(observation_policy.native);
+                        let observed = if needs_full_live_policy {
+                            backend.snapshot_step_stats_with_policy(
+                                plan.grid.cells,
+                                NativeStatsPolicy::full(1),
+                            )?
+                        } else {
+                            backend.snapshot_step_stats(plan.grid.cells)?
+                        };
+                        stats = merge_snapshot_preserving_step_telemetry(&stats, observed);
+                        full_stats_snapshotted_this_step = true;
+                        last_policy_snapshot_step = Some(stats.step);
+                        last_full_snapshot_step = Some(stats.step);
+                        ensure_single_object_scalars(&mut stats, "free");
+                        sampled_stats = stats.clone();
+                        latest_stats = Some(stats.clone());
+                        current_stats = stats.clone();
+                        if has_active_regional_drive_energy {
+                            let magnetization = magnetization_cache
+                                .get_or_load_for_step(stats.step, || backend.copy_m(cell_count))?;
+                            apply_regional_drive_energy(plan, &mut sampled_stats, magnetization);
+                        } else {
+                            split_native_regional_drive_energy(&mut sampled_stats, 0.0);
+                        }
+                    } else if has_active_regional_drive_energy
+                        && !due_scalar_row
+                        && !heavy_payload_due
+                    {
+                        let magnetization = magnetization_cache
+                            .get_or_load_for_step(stats.step, || backend.copy_m(cell_count))?;
+                        apply_regional_drive_energy(plan, &mut sampled_stats, magnetization);
                     }
-                    apply_average_m_to_step_stats_with_active_mask(
-                        &mut sampled_stats,
-                        magnetization_cache
-                            .as_deref()
-                            .expect("magnetization cache initialized"),
-                        plan.active_mask.as_deref(),
-                        plan.material.ms_field.as_deref(),
-                    );
-                    apply_regional_drive_energy(
+                }
+                // Gate frozen-spins live checkpoint copies on observation/live
+                // cadence and share `magnetization_cache` with all other step
+                // consumers instead of copying `m` on every solver step.
+                if frozen_spins_live_checkpoint_due(
+                    terminal.is_some(),
+                    true,
+                    frozen_spins_state.is_some(),
+                    due_scalar_row,
+                    live_stats_due,
+                    heavy_payload_due,
+                    preview_due,
+                ) {
+                    let frozen_magnetization = magnetization_cache
+                        .get_or_load_for_step(stats.step, || backend.copy_m(cell_count))?;
+                    final_frozen_checkpoint = frozen_spins_checkpoint_value(
                         plan,
-                        &mut sampled_stats,
-                        magnetization_cache
-                            .as_deref()
-                            .expect("magnetization cache initialized"),
-                    );
+                        frozen_spins_state.as_ref(),
+                        frozen_magnetization,
+                        stats.step,
+                        stats.time,
+                        stats.dt,
+                    )?;
                 }
                 let magnetization = if heavy_payload_due {
-                    if magnetization_cache.is_none() {
-                        magnetization_cache = Some(backend.copy_m(cell_count)?);
-                    }
-                    Some(flatten_vectors(
-                        magnetization_cache
-                            .as_deref()
-                            .expect("magnetization cache initialized"),
-                    ))
+                    let cached = magnetization_cache
+                        .get_or_load_for_step(stats.step, || backend.copy_m(cell_count))?;
+                    Some(flatten_vectors(cached))
                 } else {
                     None
                 };
@@ -1529,57 +2174,74 @@ pub(crate) fn execute_cuda_fdm(
                     heavy_payload_due && live.field_cadence.publishes_full_catalog();
                 let cached_preview_fields = if full_fields_due {
                     let capture_started = Instant::now();
-                    match capture_full_active_cuda_fields(
+                    let config_revision = display_selection
+                        .as_ref()
+                        .map(|selection| selection.revision)
+                        .unwrap_or(0);
+                    let mut fields = match capture_full_active_cuda_fields(
                         &backend,
                         plan,
                         live.grid,
                         sampled_stats.step,
                         sampled_stats.time,
-                        display_selection
-                            .as_ref()
-                            .map(|selection| selection.revision)
-                            .unwrap_or(0),
-                        magnetization_cache.as_deref(),
+                        config_revision,
+                        magnetization_cache.get_for_step(stats.step),
                     ) {
-                        Ok(mut fields) => {
-                            mark_full_fields_materialized(&mut sampled_stats, &fields);
-                            if let Some(mut scheduler_fields) = scheduler_cached_preview_fields {
-                                scheduler_fields.retain(|scheduled| {
-                                    !fields
-                                        .iter()
-                                        .any(|full| full.quantity == scheduled.quantity)
-                                });
-                                fields.extend(scheduler_fields);
-                            }
-                            sampled_stats.cached_preview_wall_time_ns = sampled_stats
-                                .cached_preview_wall_time_ns
-                                .saturating_add(capture_started.elapsed().as_nanos() as u64);
-                            Some(fields)
-                        }
+                        Ok(fields) => fields,
                         Err(error) => {
                             let source_step = sampled_stats.step;
                             mark_full_fields_materialization_error(
                                 &mut sampled_stats,
                                 plan,
                                 source_step,
-                                display_selection
-                                    .as_ref()
-                                    .map(|selection| selection.revision)
-                                    .unwrap_or(0),
+                                config_revision,
                                 &error.message,
                             );
-                            sampled_stats.cached_preview_wall_time_ns = sampled_stats
-                                .cached_preview_wall_time_ns
-                                .saturating_add(capture_started.elapsed().as_nanos() as u64);
-                            None
+                            Vec::new()
+                        }
+                    };
+                    if let Some(transport) = gpu_transport.as_ref() {
+                        match capture_demanded_gpu_m1_previews(
+                            plan, transport, &sampled_stats, config_revision,
+                        ) {
+                            Ok(mut transport_fields) if !transport_fields.is_empty() => {
+                                // Keep the displayed transport fields first if the worker
+                                // needs to trim the overall live frame to its write budget.
+                                transport_fields.append(&mut fields);
+                                fields = transport_fields;
+                            }
+                            Ok(_) => {}
+                            Err(error) => eprintln!(
+                                "[fullmag-runner] CUDA M1 live observation: {}",
+                                error.message
+                            ),
                         }
                     }
+                    mark_full_fields_materialized(&mut sampled_stats, &fields);
+                    if let Some(mut scheduler_fields) = scheduler_cached_preview_fields {
+                        scheduler_fields.retain(|scheduled| {
+                            !fields.iter().any(|full| full.quantity == scheduled.quantity)
+                        });
+                        fields.extend(scheduler_fields);
+                    }
+                    sampled_stats.cached_preview_wall_time_ns = sampled_stats
+                        .cached_preview_wall_time_ns
+                        .saturating_add(capture_started.elapsed().as_nanos() as u64);
+                    (!fields.is_empty()).then_some(fields)
                 } else {
                     scheduler_cached_preview_fields
                 };
+                let live_stats_ready = live_step_stats_complete(
+                    observation_policy.native,
+                    full_stats_snapshotted_this_step,
+                );
+                let mut live_stats = sampled_stats.clone();
+                if !live_stats_ready {
+                    live_stats.kind = fullmag_quantities::StepDataKind::LegacyUnclassified;
+                }
                 let action = (live.on_step)(StepUpdate {
                     coupled_checkpoint: final_frozen_checkpoint.clone(),
-                    stats: super::canonical_fdm_publication_stats(plan, sampled_stats.clone()),
+                    stats: super::canonical_fdm_publication_stats(plan, live_stats),
                     grid: live.grid,
                     fem_mesh_generation_id: None,
                     magnetization,
@@ -1590,7 +2252,7 @@ pub(crate) fn execute_cuda_fdm(
                     hysteresis_settle_step_index: None,
                     hysteresis_settle_step_kind: None,
                     hysteresis_settle_step_method: None,
-                    scalar_row_due: due_scalar_row
+                    scalar_row_due: (due_scalar_row && live_stats_ready)
                         || (preview_due && preview_targets_global_scalar),
                     terminal_field_snapshot: false,
                     finished: false,
@@ -1611,28 +2273,27 @@ pub(crate) fn execute_cuda_fdm(
             if cancelled {
                 break;
             }
-            let stage_table_stats = if artifacts.accepted_step_table_due(stats.step) {
+            let stage_table_stats = if stage_table_due {
                 // A stage table row always uses a full artifact snapshot, even
                 // when a narrower OutputIR row is due at the same accepted state.
-                // Keep this separate from control and live/current statistics.
-                let mut table_stats = backend.snapshot_step_stats_with_policy(
-                    plan.grid.cells,
-                    NativeStatsPolicy::full(1),
-                )?;
-                ensure_single_object_scalars(&mut table_stats, "free");
-                if magnetization_cache.is_none() {
-                    magnetization_cache = Some(backend.copy_m(cell_count)?);
+                // Reuse the full snapshot if one was already taken on this step.
+                let mut table_stats = if full_stats_snapshotted_this_step {
+                    stats.clone()
+                } else {
+                    let mut table_stats = backend.snapshot_step_stats_with_policy(
+                        plan.grid.cells,
+                        NativeStatsPolicy::full(1),
+                    )?;
+                    ensure_single_object_scalars(&mut table_stats, "free");
+                    table_stats
+                };
+                if has_active_regional_drive_energy {
+                    let magnetization = magnetization_cache
+                        .get_or_load_for_step(stats.step, || backend.copy_m(cell_count))?;
+                    apply_regional_drive_energy(plan, &mut table_stats, magnetization);
+                } else {
+                    split_native_regional_drive_energy(&mut table_stats, 0.0);
                 }
-                let magnetization = magnetization_cache
-                    .as_deref()
-                    .expect("table snapshot magnetization cache initialized");
-                apply_average_m_to_step_stats_with_active_mask(
-                    &mut table_stats,
-                    magnetization,
-                    plan.active_mask.as_deref(),
-                    plan.material.ms_field.as_deref(),
-                );
-                apply_regional_drive_energy(plan, &mut table_stats, magnetization);
                 Some(table_stats)
             } else {
                 None
@@ -1642,7 +2303,7 @@ pub(crate) fn execute_cuda_fdm(
                 plan,
                 cell_count,
                 &sampled_stats,
-                magnetization_cache.as_deref(),
+                magnetization_cache.get_for_step(stats.step),
                 stage_table_stats,
                 &mut scalar_schedules,
                 &mut field_schedules,
@@ -1674,25 +2335,43 @@ pub(crate) fn execute_cuda_fdm(
     }
 
     let has_accepted_step_table = artifacts.has_accepted_step_table();
-    if latest_stats.is_some()
-        && should_refresh_cuda_terminal_stats(
-            observation_policy.native.quantity_mask,
-            has_accepted_step_table,
+    let needs_terminal_table_stats = has_accepted_step_table || !scalar_schedules.is_empty();
+    let terminal_step = latest_stats
+        .as_ref()
+        .map(|stats| stats.step)
+        .unwrap_or(current_stats.step);
+    if latest_stats.is_some() {
+        if let Some(use_full_terminal_policy) = terminal_cuda_stats_refresh_policy(
+            observation_policy.native,
+            needs_terminal_table_stats,
+            default_scalar_trace,
+            live.is_some(),
             direct_minimizer_control(plan.relaxation.as_ref()).is_some(),
-        )
-    {
-        let mut final_stats = if has_accepted_step_table
-            || observation_policy.native.mode == NativeStatsMode::Control
-        {
-            backend.snapshot_step_stats_with_policy(plan.grid.cells, NativeStatsPolicy::full(1))?
-        } else {
-            backend.snapshot_step_stats(plan.grid.cells)?
-        };
-        ensure_single_object_scalars(&mut final_stats, "free");
-        latest_stats = Some(final_stats.clone());
+            terminal_step,
+            last_policy_snapshot_step,
+            last_full_snapshot_step,
+        ) {
+            let mut final_stats = if use_full_terminal_policy {
+                backend.snapshot_step_stats_with_policy(
+                    plan.grid.cells,
+                    NativeStatsPolicy::full(1),
+                )?
+            } else {
+                backend.snapshot_step_stats(plan.grid.cells)?
+            };
+            ensure_single_object_scalars(&mut final_stats, "free");
+            latest_stats = Some(final_stats.clone());
+        }
     }
 
-    let final_magnetization = backend.copy_m(cell_count)?;
+    let final_magnetization = if let Some(cached) = magnetization_cache.take_for_step(terminal_step)
+    {
+        cached
+    } else if terminal_step == 0 && !direct_minimizer_ran {
+        initial_magnetization.clone()
+    } else {
+        backend.copy_m(cell_count)?
+    };
     if let Some(final_stats) = latest_stats.as_mut() {
         apply_average_m_to_step_stats_with_active_mask(
             final_stats,
@@ -1700,7 +2379,9 @@ pub(crate) fn execute_cuda_fdm(
             plan.active_mask.as_deref(),
             plan.material.ms_field.as_deref(),
         );
-        apply_regional_drive_energy(plan, final_stats, &final_magnetization);
+        if has_active_regional_drive_energy {
+            apply_regional_drive_energy(plan, final_stats, &final_magnetization);
+        }
     }
     let accepted_state_snapshot = if plan.spin_transport_plans.is_empty()
         && plan.fdm_gpu_charge_transports.is_empty()
@@ -2044,6 +2725,12 @@ pub(crate) fn execute_cuda_fdm(
                 message: format!("serializing FDM GPU accepted state snapshot: {error}"),
             })?,
         });
+    }
+
+    if let (Some(session), Some(key)) = (persistent_session, persistent_key) {
+        session.backend = Some(backend);
+        session.key = Some(key);
+        session.resident_magnetization = Some(final_magnetization.clone());
     }
 
     Ok(ExecutedRun {
@@ -2593,6 +3280,307 @@ mod adaptive_batch_tests {
             resolved.native.quantity_mask,
             fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_ALL
         );
+    }
+
+    #[test]
+    fn headless_default_final_scalar_and_adaptive_live_keep_stats_none_for_graph() {
+        let plan = FdmPlanIR::default();
+        let headless_default = resolve_observation_policy(&plan, &[], false);
+        assert_eq!(headless_default.native.mode, NativeStatsMode::None);
+        assert_eq!(headless_default.native.quantity_mask, 0);
+        assert_eq!(headless_default.requested_contract, "default_final_scalar");
+
+        let field_only = vec![OutputIR::Field {
+            name: "m".to_string(),
+            every_seconds: 5.0e-15,
+        }];
+        let headless_field_only = resolve_observation_policy(&plan, &field_only, false);
+        assert_eq!(headless_field_only.native.mode, NativeStatsMode::None);
+        assert_eq!(headless_field_only.native.quantity_mask, 0);
+
+        let mut adaptive_plan = FdmPlanIR::default();
+        adaptive_plan.adaptive_timestep = Some(AdaptiveTimeStepIR {
+            tolerance_mode: AdaptiveToleranceModeIR::MaxError,
+            atol: 1.0e-6,
+            rtol: 0.0,
+            dt_initial: Some(1.0e-15),
+            dt_min: 1.0e-17,
+            dt_max: Some(1.0e-14),
+            safety: 0.9,
+            growth_limit: 2.0,
+            shrink_limit: 0.25,
+            max_spin_rotation: None,
+            norm_tolerance: None,
+        });
+        let adaptive_live = resolve_observation_policy(&adaptive_plan, &[], true);
+        assert_eq!(adaptive_live.native.mode, NativeStatsMode::None);
+        assert_eq!(adaptive_live.native.quantity_mask, 0);
+        assert_eq!(
+            adaptive_live.requested_contract,
+            "interactive_selection_plus_scheduled_outputs"
+        );
+    }
+
+    #[test]
+    fn terminal_stats_refresh_skips_duplicate_snapshot_at_same_step() {
+        let none_policy = crate::fdm::gpu::cuda::native::NativeStatsPolicy::none(1);
+        let requested_policy = crate::fdm::gpu::cuda::native::NativeStatsPolicy::requested(
+            1,
+            fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_TOTAL,
+        );
+
+        assert_eq!(
+            super::terminal_cuda_stats_refresh_policy(
+                none_policy,
+                false,
+                true,
+                false,
+                false,
+                12,
+                Some(12),
+                None,
+            ),
+            Some(true),
+            "default scalar trace on STATS_NONE must upgrade terminal snapshot to full(1)"
+        );
+        assert_eq!(
+            super::terminal_cuda_stats_refresh_policy(
+                none_policy,
+                false,
+                true,
+                false,
+                false,
+                12,
+                Some(12),
+                Some(12),
+            ),
+            None,
+            "already-taken full snapshot at terminal step must not be repeated"
+        );
+        assert_eq!(
+            super::terminal_cuda_stats_refresh_policy(
+                requested_policy,
+                false,
+                false,
+                false,
+                false,
+                12,
+                Some(12),
+                None,
+            ),
+            None,
+            "already-taken requested snapshot at terminal step must not be repeated"
+        );
+        assert_eq!(
+            super::terminal_cuda_stats_refresh_policy(
+                requested_policy,
+                false,
+                false,
+                false,
+                false,
+                12,
+                Some(11),
+                None,
+            ),
+            Some(false),
+            "stale requested snapshot must refresh at terminal step"
+        );
+        assert_eq!(
+            super::terminal_cuda_stats_refresh_policy(
+                none_policy,
+                false,
+                false,
+                false,
+                false,
+                12,
+                None,
+                None,
+            ),
+            None,
+            "narrow mz-only STATS_NONE run without default scalar trace skips terminal reductions"
+        );
+    }
+
+    #[test]
+    fn narrow_scalar_live_step_never_publishes_partial_zeros_and_upgrades_on_tick() {
+        let none_policy = crate::fdm::gpu::cuda::native::NativeStatsPolicy::none(1);
+        let narrow_policy = crate::fdm::gpu::cuda::native::NativeStatsPolicy::requested(
+            1,
+            fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_EX,
+        );
+        let full_requested_policy = crate::fdm::gpu::cuda::native::NativeStatsPolicy::requested(
+            1,
+            fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_ALL,
+        );
+
+        // Live 250 ms tick coinciding with a due narrow/STATS_NONE scalar row
+        // upgrades directly to a single Full(1) snapshot.
+        assert_eq!(
+            super::plan_cuda_step_stats_snapshot(none_policy, false, true, true, true),
+            (super::CudaStepStatsSnapshotPlan::Full, true)
+        );
+        assert_eq!(
+            super::plan_cuda_step_stats_snapshot(narrow_policy, false, true, true, true),
+            (super::CudaStepStatsSnapshotPlan::Full, true)
+        );
+        // Live 250 ms tick on a non-scalar step also upgrades to Full(1).
+        assert_eq!(
+            super::plan_cuda_step_stats_snapshot(none_policy, false, false, true, true),
+            (super::CudaStepStatsSnapshotPlan::Full, true)
+        );
+        // Scheduled scalar rows always upgrade narrow/STATS_NONE policies to a
+        // full(1) snapshot so scalars.csv and Live UI both receive complete
+        // energies/torque rather than zeroed columns.
+        assert_eq!(
+            super::plan_cuda_step_stats_snapshot(none_policy, false, true, true, false),
+            (super::CudaStepStatsSnapshotPlan::Full, false)
+        );
+        assert_eq!(
+            super::plan_cuda_step_stats_snapshot(narrow_policy, false, true, true, false),
+            (super::CudaStepStatsSnapshotPlan::Full, false)
+        );
+        // Non-scalar steps between 250 ms ticks skip reductions completely and
+        // are never marked as complete live physical measurements.
+        assert_eq!(
+            super::plan_cuda_step_stats_snapshot(none_policy, false, false, true, false),
+            (super::CudaStepStatsSnapshotPlan::None, false)
+        );
+        assert_eq!(
+            super::plan_cuda_step_stats_snapshot(narrow_policy, false, false, true, false),
+            (super::CudaStepStatsSnapshotPlan::None, false)
+        );
+        assert!(!super::live_step_stats_complete(none_policy, false));
+        assert!(!super::live_step_stats_complete(narrow_policy, false));
+        assert!(super::live_step_stats_complete(none_policy, true));
+        assert!(super::live_step_stats_complete(narrow_policy, true));
+
+        // Fixed-step live runs with QUANTITY_ALL already take full stats on due_scalar_row.
+        assert_eq!(
+            super::plan_cuda_step_stats_snapshot(full_requested_policy, false, true, true, true),
+            (super::CudaStepStatsSnapshotPlan::Policy, false)
+        );
+        assert!(super::native_policy_populates_full_stats(
+            full_requested_policy
+        ));
+        assert!(super::live_step_stats_complete(full_requested_policy, true));
+
+        // Headless runs upgrade scheduled scalar rows for full table columns
+        // and skip non-scalar steps without triggering live ticks.
+        assert_eq!(
+            super::plan_cuda_step_stats_snapshot(narrow_policy, false, true, false, true),
+            (super::CudaStepStatsSnapshotPlan::Full, false)
+        );
+        assert_eq!(
+            super::plan_cuda_step_stats_snapshot(none_policy, false, false, false, true),
+            (super::CudaStepStatsSnapshotPlan::None, false)
+        );
+    }
+
+    #[test]
+    fn live_execution_with_explicit_outputs_avoids_unrequested_quantity_all() {
+        let mut plan = FdmPlanIR::default();
+        plan.fixed_timestep = Some(8.0e-14);
+        let outputs = vec![
+            OutputIR::Scalar {
+                name: "mx".to_string(),
+                every_seconds: 1.0e-11,
+            },
+            OutputIR::Scalar {
+                name: "E_total".to_string(),
+                every_seconds: 1.0e-11,
+            },
+        ];
+
+        let resolved = resolve_observation_policy(&plan, &outputs, true);
+
+        assert_eq!(resolved.native.mode, NativeStatsMode::Requested);
+        assert_eq!(
+            resolved.native.quantity_mask,
+            fullmag_fdm_sys::FULLMAG_FDM_STATS_QUANTITY_E_TOTAL
+        );
+
+        let mag_only = vec![OutputIR::Scalar {
+            name: "mz".to_string(),
+            every_seconds: 1.0e-11,
+        }];
+        let resolved_mag_only = resolve_observation_policy(&plan, &mag_only, true);
+        assert_eq!(resolved_mag_only.native.mode, NativeStatsMode::None);
+        assert_eq!(resolved_mag_only.native.quantity_mask, 0);
+    }
+
+    #[test]
+    fn live_cuda_stats_include_energy_and_torque_between_scheduled_rows() {
+        if !super::super::native::is_cuda_available() {
+            eprintln!("skipping live CUDA observation contract: native CUDA unavailable");
+            return;
+        }
+        let plan = FdmPlanIR {
+            grid: GridDimensions { cells: [1, 1, 1] },
+            cell_size: [5.0e-9; 3],
+            region_mask: vec![0],
+            initial_magnetization: vec![[0.8, 0.0, 0.6]],
+            material: FdmMaterialIR {
+                name: "Py".to_string(),
+                saturation_magnetisation: 8.0e5,
+                damping: 0.1,
+                ..Default::default()
+            },
+            gyromagnetic_ratio: 2.211e5,
+            precision: ExecutionPrecision::Double,
+            integrator: Some(IntegratorChoice::Rk4),
+            fixed_timestep: Some(1.0e-15),
+            enable_exchange: false,
+            enable_demag: false,
+            external_field: Some([0.0, 0.0, 8.0e5]),
+            ..FdmPlanIR::default()
+        };
+        for name in ["mz", "E_demag"] {
+            let outputs = [OutputIR::Scalar {
+                name: name.to_string(),
+                every_seconds: 1.0e-12,
+            }];
+            let mut observed = None;
+            let mut on_step = |update: crate::types::StepUpdate| {
+                if update.stats.step == 1 && !update.finished && !update.scalar_row_due {
+                    assert!(update.magnetization.is_none());
+                    observed = Some(update.stats);
+                }
+                crate::types::StepAction::Continue
+            };
+            execute_cuda_fdm(
+                BackendTarget::Fdm,
+                "gpu",
+                ExecutionMode::Strict,
+                &plan,
+                2.0e-15,
+                &outputs,
+                Some(crate::types::LiveStepConsumer {
+                    grid: plan.grid.cells,
+                    field_cadence: crate::LiveFieldCadence::every_n_steps(u64::MAX),
+                    initial_snapshot: false,
+                    display_selection: None,
+                    interrupt_requested: None,
+                    on_step: &mut on_step,
+                }),
+                None,
+                None,
+            )
+            .expect("strict CUDA run with live observations must complete");
+            let stats = observed.expect("the first accepted step must publish a live snapshot");
+            assert!(stats.kind.is_physical_observation());
+            assert!(
+                stats.e_ext < 0.0,
+                "missing Zeeman energy with {name} output"
+            );
+            assert!(
+                stats.e_total < 0.0,
+                "missing total energy with {name} output"
+            );
+            assert!(
+                stats.max_torque_T > 0.0,
+                "missing torque with {name} output"
+            );
+        }
     }
 
     #[test]

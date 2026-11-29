@@ -2509,6 +2509,24 @@ typedef struct {
     uint64_t periodic_airbox_coupled_block_drive_imag_value_count;
 } fullmag_fem_frequency_domain_driven_response_request;
 
+/* Backward-compatible bitfield encodings inside
+ * fullmag_fem_frequency_domain_driven_response_request.reserved_contract_flags
+ * (0 = unspecified / use runtime default or environment fallback). */
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK 0x0000000Fu
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT 0u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_UNSPECIFIED 0u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_AUTO 1u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_GRAPH_DEMAG_COARSE 2u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_DEMAG_COARSE 3u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI 4u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE 5u
+
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK 0x000000F0u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT 4u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_UNSPECIFIED 0u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_DEVICE 1u
+#define FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_HYBRID_CPU_POISSON 2u
+
 typedef struct {
     fullmag_fem_frequency_domain_status status;
     uint64_t total_frequency_count;
@@ -4043,6 +4061,66 @@ FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_with_iden
     fullmag_fem_frequency_domain_solve_result *out_result
 );
 
+typedef struct fullmag_fem_sparse_csr_f64_view {
+    uint64_t num_rows;
+    uint64_t num_cols;
+    uint64_t nnz;
+    const uint32_t *row_ptr;     /* length num_rows + 1 */
+    const uint32_t *col_indices; /* length nnz */
+    const double *values;        /* length nnz */
+} fullmag_fem_sparse_csr_f64_view;
+
+#define FULLMAG_FEM_DEMAG_POISSON_SPARSE_BLOCKS_ABI_VERSION 1u
+
+typedef struct fullmag_fem_demag_poisson_sparse_blocks {
+    uint32_t abi_version;         /* FULLMAG_FEM_DEMAG_POISSON_SPARSE_BLOCKS_ABI_VERSION */
+    uint32_t struct_size;         /* sizeof(fullmag_fem_demag_poisson_sparse_blocks) */
+    uint32_t is_periodic_reduced; /* 0=open-airbox, 1=periodic_airbox_k0 */
+    uint32_t reserved;            /* 0 */
+    uint64_t full_node_count;     /* total mesh scalar potential DOFs */
+    uint64_t phi_dof_count;       /* poisson_matrix.num_rows */
+    uint64_t magnetic_node_count;
+    uint64_t ess_tdof_count;
+    fullmag_fem_sparse_csr_f64_view poisson_matrix; /* periodic_matrix or poisson_bc_op */
+    fullmag_fem_sparse_csr_f64_view rhs_x;          /* ess_tdofs rows explicitly zeroed */
+    fullmag_fem_sparse_csr_f64_view rhs_y;          /* ess_tdofs rows explicitly zeroed */
+    fullmag_fem_sparse_csr_f64_view rhs_z;          /* ess_tdofs rows explicitly zeroed */
+    fullmag_fem_sparse_csr_f64_view recovery_x;
+    fullmag_fem_sparse_csr_f64_view recovery_y;
+    fullmag_fem_sparse_csr_f64_view recovery_z;
+    const uint32_t *magnetic_node_indices; /* length magnetic_node_count */
+    const uint32_t *ess_tdofs;             /* length ess_tdof_count */
+    const uint32_t *periodic_reduced_node; /* length full_node_count if periodic, else NULL */
+    void *owner_state;                     /* opaque allocation freed by destroy() */
+} fullmag_fem_demag_poisson_sparse_blocks;
+
+typedef enum {
+    FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_AUTO = 0,
+    FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_DISABLED = 1,
+    FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_REQUIRED = 2,
+} fullmag_fem_frequency_domain_gpu_direct_policy;
+
+#define FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_OPTIONS_ABI_VERSION 1u
+
+typedef struct fullmag_fem_frequency_domain_gpu_direct_options {
+    uint32_t abi_version;        /* FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_OPTIONS_ABI_VERSION */
+    uint32_t struct_size;        /* sizeof(fullmag_fem_frequency_domain_gpu_direct_options) */
+    uint32_t gpu_direct_policy;  /* fullmag_fem_frequency_domain_gpu_direct_policy */
+    uint32_t reserved;           /* 0 */
+    const fullmag_fem_demag_poisson_sparse_blocks *demag_sparse_blocks; /* nullable */
+} fullmag_fem_frequency_domain_gpu_direct_options;
+
+/* Additive ABI v14 entrypoint carrying optional GPU sparse-direct (cuDSS)
+ * policy and pre-exported Poisson demag CSR blocks without mutating the
+ * layout of fullmag_fem_frequency_domain_driven_response_request. */
+FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response_v14(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    fullmag_fem_frequency_domain_solve_result *out_result
+);
+
 FULLMAG_FEM_API int fullmag_fem_frequency_domain_solve_driven_response(
     const fullmag_fem_frequency_domain_driven_response_request *request,
     fullmag_fem_frequency_domain_solve_result *out_result
@@ -4132,6 +4210,35 @@ FULLMAG_FEM_API int fullmag_fem_backend_begin_stage_v2(
     double waveform_origin_time_s
 );
 
+#define FULLMAG_FEM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION 1u
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    int32_t has_external_field;
+    int32_t precession_enabled;
+    int32_t adaptive_enabled;
+    int32_t reserved0;
+    double external_field_am[3];
+    double stage_start_time_s;
+    double waveform_origin_time_s;
+    double dt_seconds;
+    fullmag_fem_relax_stop relax_stop;
+    const fullmag_fem_adaptive_config *adaptive_config;
+    const fullmag_fem_adaptive_config_v2 *adaptive_config_v2;
+} fullmag_fem_hysteresis_stage_config_v1;
+
+/* Reconfigure a persistent native FEM backend handle for the next hysteresis
+ * field point or settle step without rebuilding the MFEM mesh, CSR operators,
+ * demag solvers (BoomerAMG/cuDSS/FEM-BEM), or preconditioner workspaces.
+ * Preserves resident magnetization; updates uniform H_ext, resets stage clock,
+ * step counter, completion state, and relaxation/FSAL caches. Rejects calls
+ * during an active GPU step attempt. */
+FULLMAG_FEM_API int fullmag_fem_backend_reconfigure_hysteresis_stage_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_hysteresis_stage_config_v1 *config
+);
+
 FULLMAG_FEM_API int fullmag_fem_backend_set_gpu_execution_request_v1(
     fullmag_fem_backend *handle,
     fullmag_fem_gpu_execution_request_v1 request
@@ -4178,10 +4285,36 @@ FULLMAG_FEM_API int fullmag_fem_backend_set_interrupt_poll(
 );
 
 /* Per-context FEM GPU projected-gradient BB direction. Set before stepping.
- * 0=auto (raw tangent gradient), 1=raw tangent gradient, 2=exchange mass.
+ * 0=auto (qualified cooperative exchange-mass PCG when eligible),
+ * 1=raw tangent gradient, 2=exchange mass (fail closed if unavailable).
  * This does not alter Poisson policy, physical gradients or convergence. */
 FULLMAG_FEM_API int fullmag_fem_backend_set_gpu_bb_preconditioner(
     fullmag_fem_backend *handle, uint32_t policy);
+
+#define FULLMAG_FEM_GPU_BB_PRECONDITIONER_STATUS_ABI_VERSION 1u
+
+typedef struct fullmag_fem_gpu_bb_preconditioner_status {
+    uint32_t abi_version;         /* FULLMAG_FEM_GPU_BB_PRECONDITIONER_STATUS_ABI_VERSION */
+    uint32_t struct_size;         /* sizeof(fullmag_fem_gpu_bb_preconditioner_status) */
+    uint32_t requested_policy;    /* 0=auto, 1=none, 2=exchange_mass */
+    uint32_t resolved_enabled;    /* 0=false, 1=true */
+    uint64_t last_iterations;
+    double last_relative_residual;
+    const char *solver_kind;         /* static literal: "cooperative_device_pcg" | "not_used" */
+    const char *preconditioner_kind; /* static literal: "device_jacobi" | "not_used" */
+    const char *fallback_reason;     /* static literal: "" | "policy_none" | ... */
+} fullmag_fem_gpu_bb_preconditioner_status;
+
+FULLMAG_FEM_API int fullmag_fem_backend_get_gpu_bb_preconditioner_status(
+    const fullmag_fem_backend *handle,
+    fullmag_fem_gpu_bb_preconditioner_status *out_status);
+
+FULLMAG_FEM_API int fullmag_fem_backend_export_demag_poisson_sparse_blocks(
+    fullmag_fem_backend *handle,
+    fullmag_fem_demag_poisson_sparse_blocks *out_blocks);
+
+FULLMAG_FEM_API void fullmag_fem_demag_poisson_sparse_blocks_destroy(
+    fullmag_fem_demag_poisson_sparse_blocks *blocks);
 
 FULLMAG_FEM_API int fullmag_fem_backend_set_step_profile(
     fullmag_fem_backend *handle,
@@ -4322,6 +4455,32 @@ FULLMAG_FEM_API int fullmag_fem_backend_apply_demag_tangent_with_potential_f64(
     uint64_t out_len,
     double *out_delta_phi,
     uint64_t out_phi_len
+);
+
+/* Explicit managed OpenMPI/PMIx default configuration passed across FFI
+ * before MPI initialization without process-global Rust env mutation. */
+#define FULLMAG_FEM_MANAGED_OPENMPI_CONFIG_ABI_VERSION 1u
+typedef struct {
+    const char *key;
+    const char *value;
+} fullmag_fem_env_default_kv_v1;
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    const fullmag_fem_env_default_kv_v1 *defaults;
+    uint64_t default_count;
+} fullmag_fem_managed_openmpi_config_v1;
+
+FULLMAG_FEM_API int fullmag_fem_configure_managed_openmpi_v1(
+    const fullmag_fem_managed_openmpi_config_v1 *config
+);
+
+/* Read the backend's current physical time in seconds directly from host state
+ * with zero GPU synchronization, field evaluation, or device-to-host transfer. */
+FULLMAG_FEM_API int fullmag_fem_backend_current_time(
+    const fullmag_fem_backend *handle,
+    double *out_time_seconds
 );
 
 FULLMAG_FEM_API int fullmag_fem_backend_snapshot_stats(
@@ -4572,6 +4731,101 @@ typedef struct {
 } fullmag_fem_eigen_dense_desc;
 
 FULLMAG_FEM_API int fullmag_fem_eigen_dense(fullmag_fem_eigen_dense_desc *desc);
+
+/*
+ * Persistent steady-transport session ABI (v1).
+ *
+ * Caches imported mesh, FE spaces, DOF maps, static charge solution,
+ * BilinearForm/SparseLinearSolver workspace, and the project_torque mass
+ * matrix across repeated evaluations (e.g. RK substeps).  Warm-starts spin
+ * (M1) / coupled_state (M2) from the previous accepted solution.
+ *
+ * The session is an opaque handle.  It is Send but not Sync: the owning
+ * thread must hold exclusive access.  Destroy with
+ * fullmag_fem_steady_transport_session_destroy_v1 (idempotent for NULL).
+ *
+ * All existing one-shot fullmag_fem_solve_steady_transport_v1 / _m2_v1
+ * symbols remain byte-for-byte backward-compatible and unchanged.
+ */
+#define FULLMAG_FEM_STEADY_TRANSPORT_SESSION_ABI_VERSION 1u
+
+typedef struct fullmag_fem_steady_transport_session_v1
+    fullmag_fem_steady_transport_session_v1;
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t reserved_flags;
+    uint64_t struct_size;
+    fullmag_fem_steady_transport_request_v1 base;
+    uint32_t is_reciprocal_m2; /* 0 = OneWay M1, 1 = Reciprocal M2 */
+    uint32_t reserved_model;   /* Must be 0. */
+    double sigma_parallel_spm;
+    double sigma_perpendicular_spm;
+    double sigma_ahe_spm;
+    uint64_t session_flags;    /* Reserved, must be 0. */
+} fullmag_fem_steady_transport_session_create_request_v1;
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t reserved_flags;
+    uint64_t struct_size;
+    uint64_t session_id;
+    uint64_t charge_cache_hits;
+    uint64_t charge_solve_count;
+    uint64_t mesh_rebuild_count;
+    int32_t warm_start_iterations;
+    int32_t warm_start_used;
+    int32_t charge_scaled_from_cache;
+    int32_t reserved;
+    char error_message[256];
+} fullmag_fem_steady_transport_session_diagnostics_v1;
+
+/*
+ * Create a persistent session for M1 (is_reciprocal_m2 == 0) or M2
+ * (is_reciprocal_m2 == 1).  The mesh, FE spaces, and static operators are
+ * built once.  Returns FULLMAG_FEM_OK on success and writes the opaque handle
+ * to *out_session.  On failure *out_session is NULL and error_message (if
+ * non-NULL and capacity > 0) receives a NUL-terminated explanation.
+ */
+FULLMAG_FEM_API int fullmag_fem_steady_transport_session_create_v1(
+    const fullmag_fem_steady_transport_session_create_request_v1 *request,
+    fullmag_fem_steady_transport_session_v1 **out_session,
+    char *error_message,
+    uint64_t error_message_capacity);
+
+/*
+ * Evaluate the M1 transport solve using a previously created session.
+ * Magnetization and boundary values in request are applied on the cached mesh
+ * and FE spaces; static charge is reused or affinely scaled when possible, and
+ * spin is warm-started from the previous solution.  diagnostics may be NULL.
+ */
+FULLMAG_FEM_API int fullmag_fem_steady_transport_session_evaluate_v1(
+    fullmag_fem_steady_transport_session_v1 *session,
+    const fullmag_fem_steady_transport_request_v1 *request,
+    fullmag_fem_steady_transport_result_v1 *result,
+    fullmag_fem_steady_transport_session_diagnostics_v1 *diagnostics);
+
+/*
+ * Evaluate the M2 reciprocal transport solve using a previously created M2
+ * session with warm-start defect correction.  diagnostics may be NULL.
+ */
+FULLMAG_FEM_API int fullmag_fem_steady_transport_session_evaluate_m2_v1(
+    fullmag_fem_steady_transport_session_v1 *session,
+    const fullmag_fem_steady_transport_m2_request_v1 *request,
+    fullmag_fem_steady_transport_result_v1 *result,
+    fullmag_fem_steady_transport_session_diagnostics_v1 *diagnostics);
+
+/*
+ * Reset warm-start state (e.g. after a rejected RK step).
+ */
+FULLMAG_FEM_API void fullmag_fem_steady_transport_session_invalidate_v1(
+    fullmag_fem_steady_transport_session_v1 *session);
+
+/*
+ * Destroy a session and release all resources.  Idempotent for NULL.
+ */
+FULLMAG_FEM_API void fullmag_fem_steady_transport_session_destroy_v1(
+    fullmag_fem_steady_transport_session_v1 *session);
 
 #ifdef __cplusplus
 }

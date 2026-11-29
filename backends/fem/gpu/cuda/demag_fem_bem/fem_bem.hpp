@@ -10,8 +10,10 @@
  */
 
 #include "cpu/mfem/interactions/demag_fem_bem_operator.hpp"
+#include "gpu/cuda/demag_fem_bem/fem_bem_dispatch.hpp"
 #include "gpu/cuda/demag_poisson/cudss_direct_solver.hpp"
 #include "gpu/cuda/demag_poisson/demag_kernels.hpp"
+#include "gpu/cuda/demag_poisson/demag_predictor.hpp"
 #include "gpu/cuda/demag_poisson/hypre_stream_interop.hpp"
 #include "gpu/cuda/demag_poisson/operators.hpp"
 #include "gpu/cuda/demag_poisson/poisson.hpp"
@@ -106,6 +108,9 @@ struct GpuDemagFemBemWorkspace {
     GpuDemagCudssResolution cudss_resolution{};
     GpuFemBemLinearSystem u1_system;
     GpuFemBemLinearSystem u2_system;
+    GpuDemagLinearPredictorState u1_predictor{};
+    GpuDemagLinearPredictorState u2_predictor{};
+    uint64_t predictor_invalidation_epoch = 0;
     uint64_t u1_iterations = 0;
     uint64_t u2_iterations = 0;
     double u1_residual = 0.0;
@@ -130,18 +135,5 @@ GpuDemagPoissonLinearSolver gpu_demag_fem_bem_linear_solver(
 bool gpu_demag_fem_bem_cudss_resolution(
     const Context &ctx,
     GpuDemagCudssResolution &resolution);
-
-bool compute_device_demag_fem_bem_for_device_stage(
-    Context &ctx,
-    const FemGpuComponentField &m,
-    void *raw_stream,
-    bool reset_initial_solution,
-    bool field_and_recovered_energy,
-    std::string &reason);
-
-bool recover_device_demag_fem_bem_field_device(
-    Context &ctx,
-    void *raw_stream,
-    std::string &reason);
 
 } // namespace fullmag::fem

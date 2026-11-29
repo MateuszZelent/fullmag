@@ -3358,6 +3358,124 @@ class ProblemApiTests(unittest.TestCase):
                 loaded = fm.load_magnetization(path)
                 self.assertEqual(loaded.values, [tuple(row) for row in values])
 
+    def test_f64le_stream_writes_exact_zarr_state_and_rejects_bad_streams(self) -> None:
+        from fullmag.init import state_io
+
+        values = np.asarray(
+            [[0.125, -0.0, 1.0 / 7.0], [-1.25, 2.5, 3.75], [4.5, -5.25, 6.125]],
+            dtype="<f8",
+        )
+        dataset = "snapshots/relaxation/m"
+
+        with TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            state_path = tmp_path / "relaxed.zarr.zip"
+            stdout = io.StringIO()
+            with patch.object(
+                runtime_helper.sys,
+                "stdin",
+                types.SimpleNamespace(buffer=io.BytesIO(values.tobytes(order="C"))),
+            ):
+                with contextlib.redirect_stdout(stdout):
+                    exit_code = runtime_helper.main(
+                        [
+                            "write-magnetization-state-f64le",
+                            "--output-path",
+                            str(state_path),
+                            "--output-format",
+                            "zarr",
+                            "--output-dataset",
+                            dataset,
+                            "--vector-count",
+                            str(len(values)),
+                        ]
+                    )
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(json.loads(stdout.getvalue())["vector_count"], len(values))
+
+            canonical_path = tmp_path / "canonical.zarr.zip"
+            fm.save_magnetization(canonical_path, values, dataset=dataset)
+            if os.name == "posix":
+                self.assertEqual(state_path.stat().st_mode, canonical_path.stat().st_mode)
+
+            loaded = fm.load_magnetization(state_path, dataset=dataset)
+            actual = np.asarray(loaded.values, dtype="<f8")
+            self.assertEqual(actual.shape, (3, 3))
+            self.assertEqual(actual.tobytes(order="C"), values.tobytes(order="C"))
+
+            zarr, _, _ = state_io._require_zarr()
+            store = state_io._open_zarr_store(state_path, mode="r")
+            try:
+                root = zarr.open_group(store=store, mode="r")
+                saved = root[dataset]
+                self.assertEqual(tuple(saved.shape), (3, 3))
+                self.assertEqual(np.dtype(saved.dtype), np.dtype("float64"))
+                self.assertEqual(root.attrs["fullmag_kind"], "magnetization_state")
+                self.assertEqual(saved.attrs["vector_count"], len(values))
+            finally:
+                store.close()
+
+            replacement = values.copy()
+            replacement[0, 0] = -9.5
+            stdout = io.StringIO()
+            with patch.object(
+                runtime_helper.sys,
+                "stdin",
+                types.SimpleNamespace(buffer=io.BytesIO(replacement.tobytes(order="C"))),
+            ):
+                with contextlib.redirect_stdout(stdout):
+                    exit_code = runtime_helper.main(
+                        [
+                            "write-magnetization-state-f64le",
+                            "--output-path",
+                            str(state_path),
+                            "--output-format",
+                            "zarr",
+                            "--output-dataset",
+                            dataset,
+                            "--vector-count",
+                            str(len(replacement)),
+                        ]
+                    )
+            self.assertEqual(exit_code, 0)
+            overwritten = np.asarray(
+                fm.load_magnetization(state_path, dataset=dataset).values,
+                dtype="<f8",
+            )
+            self.assertEqual(overwritten.tobytes(order="C"), replacement.tobytes(order="C"))
+
+            original_bytes = state_path.read_bytes()
+            with patch.object(state_io, "save_magnetization", side_effect=OSError("write failed")):
+                with self.assertRaisesRegex(OSError, "write failed"):
+                    state_io.save_magnetization_from_f64le_stream(
+                        state_path,
+                        io.BytesIO(values.tobytes(order="C")),
+                        vector_count=len(values),
+                        format="zarr",
+                        dataset=dataset,
+                    )
+            self.assertEqual(state_path.read_bytes(), original_bytes)
+            self.assertEqual(list(tmp_path.glob(".relaxed.zarr.zip.*")), [])
+
+            invalid_streams = (
+                (values.tobytes(order="C")[:-1], "truncated"),
+                (values.tobytes(order="C") + b"x", "trailing"),
+                (np.asarray([[np.nan, 0.0, 0.0]], dtype="<f8").tobytes(), "finite"),
+            )
+            for index, (payload, error) in enumerate(invalid_streams):
+                with self.subTest(error=error):
+                    invalid_path = tmp_path / f"invalid-{index}.zarr.zip"
+                    count = 1 if index == 2 else len(values)
+                    with self.assertRaisesRegex(ValueError, error):
+                        state_io.save_magnetization_from_f64le_stream(
+                            invalid_path,
+                            io.BytesIO(payload),
+                            vector_count=count,
+                            format="zarr",
+                            dataset=dataset,
+                        )
+                    self.assertFalse(invalid_path.exists())
+
     def test_field_state_roundtrip_across_h5_and_zarr(self) -> None:
         values = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
 
@@ -6428,6 +6546,53 @@ class ProblemApiTests(unittest.TestCase):
         self.assertIn("solver_max_iterations=128", rewritten)
         self.assertIn("solver_restart_iterations=32", rewritten)
         self.assertIn("solver_rtol=0.01", rewritten)
+        self.assertEqual(
+            reloaded.stages[0].problem.study.to_ir()["solver_policy"],
+            policy,
+        )
+
+    def test_frequency_response_gpu_sparse_direct_solver_method_round_trips_from_python_stage(
+        self,
+    ) -> None:
+        script = """
+        import fullmag as fm
+
+        study = fm.study("frequency_response_gpu_sparse_direct")
+        study.engine("fem")
+        study.device("gpu", precision="double")
+        film = study.geometry(fm.Box(size=(2e-7, 2e-7, 1e-8), name="film"), name="film")
+        film.Ms = 800e3
+        film.Aex = 13e-12
+        film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
+        study.stages.add_frequency_response(
+            frequencies_hz=[2.0e9, 4.0e9],
+            solver_method="gpu_sparse_direct",
+            solver_rtol=1e-10,
+            excitation_field_au_per_m=(0.0, 0.0, 1.0),
+            include_demag=True,
+            equilibrium_source="relax",
+            damping_policy="include",
+        )
+        """
+
+        with TemporaryDirectory() as tmp_dir:
+            script_path = Path(tmp_dir) / "frequency_response_gpu_sparse_direct.py"
+            script_path.write_text(textwrap.dedent(script), encoding="utf-8")
+            loaded = fm.load_problem_from_script(script_path, lightweight_assets=True)
+            rewritten = rewrite_loaded_problem_script(loaded)["rendered_source"]
+            rewrite_path = Path(tmp_dir) / "frequency_response_gpu_sparse_direct_rewritten.py"
+            rewrite_path.write_text(rewritten, encoding="utf-8")
+            reloaded = fm.load_problem_from_script(rewrite_path, lightweight_assets=True)
+
+        policy = loaded.stages[0].problem.study.to_ir()["solver_policy"]
+        self.assertEqual(
+            policy,
+            {
+                "method": "gpu_sparse_direct",
+                "rtol": 1e-10,
+            },
+        )
+        self.assertIn('solver_method="gpu_sparse_direct"', rewritten)
         self.assertEqual(
             reloaded.stages[0].problem.study.to_ir()["solver_policy"],
             policy,

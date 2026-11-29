@@ -14,6 +14,8 @@
 #include "gpu/cuda/demag_fem_bem/fem_bem.hpp"
 #include "gpu/cuda/demag_fem_bem/fem_bem_kernels.hpp"
 #include "gpu/cuda/demag_poisson/cudss_direct_solver.hpp"
+#include "gpu/cuda/demag_poisson/hypre_validation_policy.hpp"
+#include "gpu/cuda/demag_poisson/stage_compute.hpp"
 #include "gpu/cuda/runtime/execution_receipt.hpp"
 #include "gpu/cuda/runtime/performance_counters.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
@@ -555,11 +557,14 @@ void run_gpu_fem_bem_case(
         audit_before.hot_loop_control_scalar_d2h_bytes;
     const auto perf_after =
         fullmag::fem::gpu_performance_snapshot(ctx.gpu_state.performance_counters);
-    check(control_fences == 2u && control_bytes == 4u * sizeof(double) &&
-              perf_after.physical_control_fences - perf_before.physical_control_fences == 2u &&
+    const uint64_t expected_fences = is_direct ? 0u : 2u;
+    const uint64_t expected_bytes = is_direct ? 0u : 4u * sizeof(double);
+    check(control_fences == expected_fences && control_bytes == expected_bytes &&
+              perf_after.physical_control_fences - perf_before.physical_control_fences ==
+                  expected_fences &&
               perf_after.physical_control_d2h_bytes - perf_before.physical_control_d2h_bytes ==
-                  4u * sizeof(double),
-          "GPU FEM/BEM must execute exactly 1 fence / 16 B per system (2 fences / 32 B total for u1 and u2)");
+                  expected_bytes,
+          "GPU FEM/BEM ObservableRefresh must skip redundant fences on cuDSS direct solves and certify Krylov solves with 2 fences / 32 B");
     check(audit_after.hot_loop_compute_h2d_bytes == audit_before.hot_loop_compute_h2d_bytes &&
               audit_after.hot_loop_compute_d2h_bytes == audit_before.hot_loop_compute_d2h_bytes &&
               audit_after.hot_loop_compute_host_sync_count ==
@@ -590,6 +595,175 @@ void run_gpu_fem_bem_case(
         std::abs(gpu_energy - cpu_energy) / std::max(1.0e-30, std::abs(cpu_energy));
     check(rel_field_err <= 1.0e-8 && rel_energy_err <= 1.0e-8,
           "GPU FEM/BEM H_demag and energy must match CPU FEM/BEM within 1e-8");
+    const int cold_u2_iterations = ctx.poisson_demag.last_iterations;
+    const uint64_t cold_total_iterations =
+        perf_after.physical_demag_iterations - perf_before.physical_demag_iterations;
+
+    // Hot-stage RK solve: zero control fences for both cuDSS direct and cleanly
+    // converged Krylov solves; warm-start Krylov converges in <= 1 iteration per solve.
+    {
+        const auto rk_before = fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        const auto rk_perf_before =
+            fullmag::fem::gpu_performance_snapshot(ctx.gpu_state.performance_counters);
+        {
+            fullmag::fem::TransferAuditScope hot_loop(
+                ctx.transfer_audit.audit,
+                fullmag::fem::TransferAuditScopeKind::HotLoop);
+            check_result(
+                fullmag::fem::compute_device_demag_fem_bem_for_device_stage(
+                    ctx,
+                    ctx.gpu_state.device.magnetization.m,
+                    stream,
+                    false,
+                    false,
+                    static_cast<uint32_t>(fullmag::fem::GpuDemagSolvePurpose::IntermediateRkStage),
+                    true,
+                    1.0e-13,
+                    1.0e-13,
+                    error),
+                error,
+                "GPU FEM/BEM IntermediateRkStage solve");
+        }
+        check(cudaStreamSynchronize(stream) == cudaSuccess,
+              "GPU FEM/BEM IntermediateRkStage stream sync");
+        const auto rk_after = fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        const auto rk_perf_after =
+            fullmag::fem::gpu_performance_snapshot(ctx.gpu_state.performance_counters);
+        check(rk_after.hot_loop_control_scalar_host_sync_count -
+                      rk_before.hot_loop_control_scalar_host_sync_count ==
+                  0u &&
+                  rk_after.hot_loop_control_scalar_d2h_bytes -
+                      rk_before.hot_loop_control_scalar_d2h_bytes ==
+                      0u,
+              "GPU FEM/BEM IntermediateRkStage must execute zero host control fences when converged");
+        if (!is_direct) {
+            const int warm_u2_iterations = ctx.poisson_demag.last_iterations;
+            const uint64_t warm_total_iterations =
+                rk_perf_after.physical_demag_iterations -
+                rk_perf_before.physical_demag_iterations;
+            std::fprintf(
+                stderr,
+                "gpu_fem_bem_warm_start_iters: cold_total=%llu warm_total=%llu cold_u2=%d warm_u2=%d residual=%.17g\n",
+                static_cast<unsigned long long>(cold_total_iterations),
+                static_cast<unsigned long long>(warm_total_iterations),
+                cold_u2_iterations,
+                warm_u2_iterations,
+                ctx.poisson_demag.last_residual);
+            check(warm_u2_iterations <= 1 &&
+                      warm_total_iterations <= 2u &&
+                      warm_total_iterations <= cold_total_iterations &&
+                      (cold_total_iterations <= 2u ||
+                       warm_total_iterations < cold_total_iterations),
+                  "GPU FEM/BEM Krylov warm-start on identical state must converge in <= 1 iteration per solve");
+            check_result(
+                fullmag::fem::gpu_demag_fem_bem_predictor_commit_accepted(
+                    ctx, 1.0e-13, 0x12345678ULL, stream, error),
+                error,
+                "GPU FEM/BEM predictor commit step 1");
+            check_result(
+                fullmag::fem::gpu_demag_fem_bem_predictor_commit_accepted(
+                    ctx, 2.0e-13, 0x12345678ULL, stream, error),
+                error,
+                "GPU FEM/BEM predictor commit step 2");
+            {
+                fullmag::fem::TransferAuditScope hot_loop(
+                    ctx.transfer_audit.audit,
+                    fullmag::fem::TransferAuditScopeKind::HotLoop);
+                check_result(
+                    fullmag::fem::compute_device_demag_fem_bem_for_device_stage(
+                        ctx,
+                        ctx.gpu_state.device.magnetization.m,
+                        stream,
+                        false,
+                        false,
+                        static_cast<uint32_t>(fullmag::fem::GpuDemagSolvePurpose::IntermediateRkStage),
+                        true,
+                        2.5e-13,
+                        1.0e-13,
+                        error),
+                    error,
+                    "GPU FEM/BEM IntermediateRkStage solve with 2-step predictor");
+            }
+            check(cudaStreamSynchronize(stream) == cudaSuccess,
+                  "GPU FEM/BEM predictor RK stage stream sync");
+            // Advancing FemGpuState invalidation epoch must automatically
+            // invalidate FEM/BEM u1/u2 predictors without an explicit helper call.
+            ctx.gpu_state.device.demag_predictor_invalidation_epoch += 1u;
+            {
+                fullmag::fem::TransferAuditScope hot_loop(
+                    ctx.transfer_audit.audit,
+                    fullmag::fem::TransferAuditScopeKind::HotLoop);
+                check_result(
+                    fullmag::fem::compute_device_demag_fem_bem_for_device_stage(
+                        ctx,
+                        ctx.gpu_state.device.magnetization.m,
+                        stream,
+                        false,
+                        false,
+                        static_cast<uint32_t>(fullmag::fem::GpuDemagSolvePurpose::IntermediateRkStage),
+                        true,
+                        3.0e-13,
+                        1.0e-13,
+                        error),
+                    error,
+                    "GPU FEM/BEM IntermediateRkStage solve after epoch invalidation");
+            }
+            check(cudaStreamSynchronize(stream) == cudaSuccess,
+                  "GPU FEM/BEM epoch-invalidation RK stage stream sync");
+            fullmag::fem::gpu_demag_fem_bem_predictor_invalidate(ctx);
+        }
+        std::vector<double> rk_h_demag;
+        check_result(
+            fullmag::fem::gpu_state_download_component_aos(
+                ctx.gpu_state.device,
+                ctx.gpu_state.device.fields.h_demag,
+                rk_h_demag,
+                ctx.transfer_audit.audit,
+                "GPU FEM/BEM RK H_demag parity",
+                error),
+            error,
+            "GPU FEM/BEM RK H_demag download");
+        check(max_relative_field_error(rk_h_demag, cpu_h_demag) <= 1.0e-8,
+              "GPU FEM/BEM IntermediateRkStage H_demag must match CPU FEM/BEM within 1e-8");
+    }
+
+    // Strict audit env override restores independent certification even on cuDSS/RK stages.
+    {
+        ScopedEnvVar env_strict(fullmag::fem::kDemagGpuStrictResidualCertEnv);
+        env_strict.set("1");
+        const auto strict_before =
+            fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        {
+            fullmag::fem::TransferAuditScope hot_loop(
+                ctx.transfer_audit.audit,
+                fullmag::fem::TransferAuditScopeKind::HotLoop);
+            check_result(
+                fullmag::fem::compute_device_demag_fem_bem_for_device_stage(
+                    ctx,
+                    ctx.gpu_state.device.magnetization.m,
+                    stream,
+                    false,
+                    false,
+                    static_cast<uint32_t>(fullmag::fem::GpuDemagSolvePurpose::IntermediateRkStage),
+                    false,
+                    0.0,
+                    0.0,
+                    error),
+                error,
+                "GPU FEM/BEM strict-audit stage solve");
+        }
+        check(cudaStreamSynchronize(stream) == cudaSuccess,
+              "GPU FEM/BEM strict-audit stream sync");
+        const auto strict_after =
+            fullmag::fem::transfer_audit_snapshot(ctx.transfer_audit.audit);
+        check(strict_after.hot_loop_control_scalar_host_sync_count -
+                      strict_before.hot_loop_control_scalar_host_sync_count ==
+                  2u &&
+                  strict_after.hot_loop_control_scalar_d2h_bytes -
+                      strict_before.hot_loop_control_scalar_d2h_bytes ==
+                      4u * sizeof(double),
+              "GPU FEM/BEM strict audit env must restore independent residual certification on u1 and u2");
+    }
 
     cudaStreamDestroy(stream);
     fullmag::fem::gpu_demag_fem_bem_destroy(ctx);
@@ -601,14 +775,20 @@ void fem_bem_gpu_runtime_contract() {
     ScopedEnvVar env_solver(fullmag::fem::kDemagGpuDirectSolverEnv);
     ScopedEnvVar env_budget(fullmag::fem::kDemagCudssDeviceBudgetCapEnv);
     ScopedEnvVar env_mib(fullmag::fem::kDemagCudssMaxVramMibEnv);
+    ScopedEnvVar env_strict(fullmag::fem::kDemagGpuStrictResidualCertEnv);
     env_solver.unset();
     env_budget.unset();
     env_mib.unset();
+    env_strict.unset();
 
     // Compute and destroy CPU FEM/BEM oracle BEFORE activating MFEM's CUDA backend.
+    // Force serial MFEM CG for the CPU oracle so HYPRE is initialized first under
+    // MFEM's CUDA device backend rather than uninitialized host mode.
     std::vector<double> cpu_h_demag;
     double cpu_energy = 0.0;
     {
+        ScopedEnvVar env_cpu_fem_bem_solver("FULLMAG_FEM_FEM_BEM_LINEAR_SOLVER");
+        env_cpu_fem_bem_solver.set("mfem_serial");
         mfem::Mesh cpu_mesh = mfem::Mesh::MakeCartesian3D(
             2, 2, 2, mfem::Element::TETRAHEDRON, 20.0e-9, 20.0e-9, 10.0e-9);
         mfem::H1_FECollection cpu_fec(1, 3);

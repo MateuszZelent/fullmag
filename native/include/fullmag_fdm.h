@@ -822,6 +822,20 @@ typedef struct {
     uint64_t exchange_face_len;        /* cell_count for FACES, 0 for UNIFORM */
 } fullmag_fdm_plan_desc_v2;
 
+#define FULLMAG_FDM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION 1u
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    int32_t has_external_field;
+    int32_t disable_precession;
+    int32_t has_time_policy;
+    uint32_t reserved0;
+    double external_field_am[3];
+    double dt_seconds;
+    fullmag_fdm_time_policy_desc_v2 time_policy;
+} fullmag_fdm_hysteresis_stage_config_v1;
+
 typedef enum {
     FULLMAG_FDM_EXCHANGE_OPERATOR_UNIFORM = 0,
     FULLMAG_FDM_EXCHANGE_OPERATOR_FACES = 1,
@@ -1401,6 +1415,15 @@ typedef struct FULLMAG_FDM_BINDING_ALIGN8 fullmag_fdm_gpu_transport_llg_binding_
  */
 int fullmag_fdm_is_available(void);
 
+/**
+ * Configure a thread-local CUDA device ordinal override for FDM backend
+ * availability probes and handle creation on the calling thread.
+ * Explicit environment variables (`FULLMAG_FDM_GPU_INDEX`,
+ * `FULLMAG_CUDA_DEVICE_INDEX`) take precedence over the thread-local override.
+ * Passing a negative ordinal clears the thread-local override.
+ */
+void fullmag_fdm_set_thread_cuda_device(int32_t ordinal);
+
 /** Return supported append-only FDM feature bits for ABI v1. */
 uint64_t fullmag_fdm_capability_bits_v1(void);
 
@@ -1501,6 +1524,16 @@ int fullmag_fdm_backend_set_static_external_field_f64(
     fullmag_fdm_backend *handle,
     const double *field_xyz,
     uint64_t field_len);
+
+/* Reconfigure uniform H_ext, precession, and stage/adaptive timestep controls
+ * on a persistent single-grid handle between hysteresis field points / settle
+ * steps without tearing down CUDA allocations, cuFFT plans, or demag kernels.
+ * Invalidates FSAL, BB, integrator, and observable caches while keeping the
+ * resident device magnetization `m` intact.
+ */
+int fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_hysteresis_stage_config_v1 *config);
 
 /* Upload resolved cell-wise regional H-field bases and their time envelopes.
  * The operation is valid before the first solver step and owns device copies
@@ -1924,6 +1957,44 @@ int fullmag_fdm_backend_multilayer_bb(
     fullmag_fdm_backend *handle, uint32_t op, double lambda,
     double *layer_scalars, uint64_t scalar_count);
 
+/**
+ * Per-layer scalar observable summary reduced directly on GPU without
+ * downloading full 3D vector fields to the host.
+ *
+ * Fixed 128-byte POD layout (15 IEEE-754 doubles + 1 uint64_t).
+ */
+typedef struct fullmag_fdm_multilayer_layer_scalars_v1 {
+    double   e_ex;              /* Exchange energy [J] */
+    double   e_demag;           /* Demagnetization energy [J] */
+    double   e_ext;             /* External/Zeeman energy [J] */
+    double   e_ani;             /* Anisotropy energy [J] (uniaxial + cubic) */
+    double   e_dmi;             /* Total DMI energy [J] (interfacial + bulk + rotated) */
+    double   e_rotated_dmi;     /* Rotated interfacial DMI energy [J] */
+    double   e_total;           /* Total energy [J] = e_ex + e_demag + e_ext + e_ani + e_dmi */
+    double   mx;                /* Mean mx over active cells */
+    double   my;                /* Mean my over active cells */
+    double   mz;                /* Mean mz over active cells */
+    double   m_weight;          /* Sum(V_cell * Ms) over active cells [A*m^2] */
+    double   max_torque_apm;    /* max |m x H_eff| over active cells [A/m] */
+    double   max_rhs_per_s;     /* max |dm/dt| over active (non-frozen) cells [1/s] */
+    double   max_h_eff;         /* max |H_eff| over active cells [A/m] */
+    double   max_h_demag;       /* max |H_demag| over active cells [A/m] */
+    uint64_t active_cell_count; /* Active cell count in this layer/region */
+} fullmag_fdm_multilayer_layer_scalars_v1;
+
+/**
+ * Reduce per-layer scalar metrics (average m, energies, max_torque, max_rhs,
+ * max_h_eff, max_h_demag) directly on GPU into `out_layers[0..layer_count)`.
+ *
+ * Supports both staged v2 multilayer handles (`layer_count == plan.layer_count`)
+ * and single-grid native-stacked handles with `region_mask` (`region_id = 1..layer_count`).
+ * Reuses cached endpoint fields when already fresh; downloads only `layer_count * 128` bytes.
+ */
+int fullmag_fdm_multilayer_snapshot_scalars_v1(
+    fullmag_fdm_backend                     *handle,
+    fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
+    uint32_t                                 layer_count);
+
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_EVALUATE 0u
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_CAPTURE  1u
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL    2u
@@ -1978,6 +2049,14 @@ int fullmag_fdm_backend_refresh_demag_observable(
 int fullmag_fdm_backend_snapshot_stats(
     fullmag_fdm_backend   *handle,
     fullmag_fdm_step_stats *out_stats);
+
+/**
+ * Compute the moment-weighted average magnetization (<mx>, <my>, <mz>) over
+ * active cells directly on the GPU without transferring the full m field.
+ */
+int fullmag_fdm_backend_average_magnetization_f64(
+    fullmag_fdm_backend   *handle,
+    double                 out_avg_m[3]);
 
 /**
  * Query GPU device metadata.

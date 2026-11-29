@@ -2,16 +2,21 @@
 #include "gpu/frequency_domain/modal_augmented_ritz.hpp"
 
 #if FULLMAG_FEM_CUDSS_SHIFT_ENABLED
+#include "gpu/frequency_domain/modal_augmented_window.hpp"
+#include "gpu/frequency_domain/modal_augmented_window_count.hpp"
 #include "gpu/frequency_domain/modal_cudss_shift.hpp"
 #include <cuda_runtime_api.h>
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
 
 namespace fd = fullmag::fem::frequency_domain;
@@ -378,6 +383,126 @@ void verify_gpu_floquet_modal_pencil()
     require(ritz->measurements.checked_release && ritz->negative_shift_inertia == 2,
             "Floquet Ritz block did not report released resources and shifted inertia");
     verify_original_complex_residuals(fixture, *ritz, operator_scale, mass_scale);
+
+    // Compute exact positive 2x2 Schur eigenfrequency for the complex Floquet fixture:
+    // S = A_qq - A_qphi * P^{-1} * A_phiq, H = i * B_qq (zero diagonal, h01 = i * B_01).
+    // det(S - omega * H) = det(S) + 2*omega*Re(conj(h01)*S01) - omega^2*|h01|^2 = 0.
+    const Complex p00 = csr_value(fixture.p, 0u, 0u);
+    const Complex p01 = csr_value(fixture.p, 0u, 1u);
+    const Complex p10 = csr_value(fixture.p, 1u, 0u);
+    const Complex p11 = csr_value(fixture.p, 1u, 1u);
+    const Complex det_p = p00 * p11 - p01 * p10;
+    const Complex pinv[2][2] = {
+        {p11 / det_p, -p01 / det_p},
+        {-p10 / det_p, p00 / det_p}};
+    Complex s_mat[2][2]{};
+    for (std::uint32_t i = 0; i < 2u; ++i) {
+        for (std::uint32_t j = 0; j < 2u; ++j) {
+            Complex term{};
+            for (std::uint32_t a = 0; a < 2u; ++a) {
+                for (std::uint32_t b = 0; b < 2u; ++b) {
+                    term += csr_value(fixture.a_qphi, i, a) * pinv[a][b] *
+                        csr_value(fixture.a_phiq, b, j);
+                }
+            }
+            s_mat[i][j] = csr_value(fixture.a_qq, i, j) - term;
+        }
+    }
+    const double det_s = (s_mat[0][0] * s_mat[1][1] - s_mat[0][1] * s_mat[1][0]).real();
+    const Complex h01 = Complex(0.0, 1.0) * csr_value(fixture.b_qq, 0u, 1u);
+    const double h01_norm2 = std::norm(h01);
+    const double cross_re = (std::conj(h01) * s_mat[0][1]).real();
+    const double exact_omega = (cross_re + std::sqrt(cross_re * cross_re + h01_norm2 * det_s)) / h01_norm2;
+    constexpr double two_pi = 6.283185307179586476925286766559;
+    const double exact_hz = exact_omega / two_pi;
+    require(std::isfinite(exact_hz) && exact_hz > 0.0, "exact Floquet Schur frequency must be finite positive");
+
+    // Verify early Ritz convergence break and single CUDSS_PHASE_ANALYSIS reuse on Floquet blocks.
+    {
+        auto session = fd::gpu::AugmentedModalGpuSession::create(&failure);
+        require(session != nullptr, failure ? failure : "failed to create Floquet GPU modal session");
+        auto early_controls = controls;
+        early_controls.max_outer_iterations = 32u;
+        early_controls.residual_tolerance = 1.0e-10;
+        fd::gpu::AugmentedRitzEarlyStop early_stop{};
+        early_stop.enabled = true;
+        early_stop.expected_in_window_count = 0;
+        early_stop.angular_frequency_scale = 1.0;
+        early_stop.residual_tolerance = 1.0e-10;
+        const auto early_ritz = fd::gpu::solve_floquet_airbox_augmented_ritz_with_session(
+            *session, early_controls, view, operator_scale, mass_scale, shift, mu0, 2, early_stop, &failure);
+        require(early_ritz.has_value(), failure ? failure : "early-stop Floquet Ritz solve failed");
+        require(early_ritz->converged_early && early_ritz->completed_sweeps >= 4 &&
+                    early_ritz->completed_sweeps < 32,
+                "Floquet Ritz early break did not trigger before max_outer_iterations");
+        require(session->analysis_count() == 1 && session->warm_solve_count() == 1,
+                "Floquet session Ritz solve must execute CUDSS_PHASE_ANALYSIS once");
+        bool matched_positive = false;
+        for (const auto &candidate : early_ritz->candidates) {
+            if (candidate.inverse_scaled_eigenvalue > 0.0) {
+                const double found_omega = (mass_scale / operator_scale) / candidate.inverse_scaled_eigenvalue;
+                require(std::abs(found_omega - exact_omega) / exact_omega < 1.0e-10,
+                        "early-stopped Floquet Ritz mode lost < 1e-10 parity");
+                matched_positive = true;
+            }
+        }
+        require(matched_positive, "early-stopped Floquet Ritz lost positive branch");
+        require(session->close(), "Floquet GPU modal session close failed");
+    }
+
+    // Verify Floquet inertia window count skips warm_solve and runs symbolic analysis once.
+    {
+        fd::gpu::AugmentedWindowInertiaCache inertia_cache{};
+        const auto counted = fd::gpu::count_floquet_airbox_augmented_window(
+            controls, view, operator_scale, mass_scale, 1.0, mu0,
+            0.5 * exact_hz, 1.5 * exact_hz, inertia_cache, &failure);
+        require(counted.has_value(), failure ? failure : "Floquet window inertia count failed");
+        require(counted->negative_at_upper - counted->negative_at_lower == 1,
+                "Floquet window inertia count missed the single positive mode");
+        require(inertia_cache.analysis_count == 1 && inertia_cache.warm_solve_count == 0,
+                "Floquet inertia probes must run CUDSS_PHASE_ANALYSIS once and skip warm_solve");
+    }
+
+    // Verify Floquet frequency_window solve (low-level + public adapter) with < 1e-10 parity.
+    {
+        fd::PoissonAirboxEigenBlockProblem window_problem = controls;
+        window_problem.demag_kind = "floquet_airbox";
+        window_problem.outer_boundary_kind = "poisson_robin";
+        window_problem.robin_beta = 1.0;
+        window_problem.gauge_policy = "none";
+        window_problem.gauge_reason = "coercive_outer_boundary";
+        window_problem.target_kind = "frequency_window";
+        window_problem.frequency_min_hz = 0.5 * exact_hz;
+        window_problem.frequency_max_hz = 1.5 * exact_hz;
+        window_problem.requested_mode_count = 1u;
+        window_problem.residual_tolerance = 1.0e-10;
+        window_problem.max_outer_iterations = 32u;
+        const auto window = fd::gpu::solve_floquet_airbox_augmented_window(
+            window_problem, view, operator_scale, mass_scale, 1.0, mu0, &failure);
+        require(window.has_value(), failure ? failure : "Floquet augmented frequency_window solve failed");
+        require(window->certified_mode_count == 1u && window->modes.size() == 1u &&
+                    !window->truncated_by_requested_count,
+                "Floquet augmented frequency_window did not certify one positive mode");
+        require(window->cudss_analysis_count == 1u &&
+                    window->cudss_warm_solve_count == window->subsolves.size(),
+                "Floquet augmented frequency_window must run CUDSS_PHASE_ANALYSIS once and skip warm_solve on probes");
+        require(std::abs(window->modes.front().frequency_hz - exact_hz) / exact_hz < 1.0e-10,
+                "Floquet augmented frequency_window lost < 1e-10 eigenfrequency parity");
+
+        auto published = std::make_unique<fd::PoissonAirboxModalEigenResult>();
+        const std::array<double, 3> k_vec{0.25, 0.0, 0.0};
+        require(fd::solve_floquet_airbox_modal_eigen_gpu_augmented(
+                    window_problem, view, k_vec, mu0, published.get()) == fd::FrequencyDomainStatus::ok,
+                published->error_message);
+        const char *diag = published->diagnostics_json;
+        require(published->window_complete && published->accepted_mode_count == 1u &&
+                    std::strstr(diag, "\"spectrum_completeness\":\"certified_window\"") != nullptr &&
+                    std::strstr(diag, "\"window_complete\":true") != nullptr &&
+                    std::strstr(diag, "\"cudss_symbolic_analysis_count\":1") != nullptr,
+                "public GPU Floquet frequency_window adapter missing certified window diagnostics");
+        require(std::abs(published->frequency_hz - exact_hz) / exact_hz < 1.0e-10,
+                "public GPU Floquet frequency_window adapter lost < 1e-10 parity");
+    }
 #endif
     std::fprintf(stderr, "GPU Floquet modal pencil passed the complex dense-oracle contract\n");
 }

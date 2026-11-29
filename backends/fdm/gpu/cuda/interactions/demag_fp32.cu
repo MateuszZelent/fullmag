@@ -228,6 +228,140 @@ __global__ void unpack_demag_fft_fp32_kernel(
     hz[idx] = hz_value;
 }
 
+__global__ void pack_magnetization_slab_fft_fp32_kernel(
+    const float * __restrict__ mx,
+    const float * __restrict__ my,
+    const float * __restrict__ mz,
+    const uint8_t * __restrict__ active_mask,
+    float * __restrict__ fx,
+    float * __restrict__ fy,
+    float * __restrict__ fz,
+    int nx, int ny, int z_min, int z_span,
+    int real_pitch_x, int py, int pz,
+    int has_active_mask,
+    float ms_scalar,
+    const double * __restrict__ ms_field)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = real_pitch_x * py * pz;
+    if (idx >= total) return;
+
+    int z_local = (pz == 1) ? 0 : (idx / (py * real_pitch_x));
+    int rem = idx - z_local * py * real_pitch_x;
+    int y = rem / real_pitch_x;
+    int x = rem - y * real_pitch_x;
+
+    if (x < nx && y < ny && z_local < z_span) {
+        int src = (z_min + z_local) * ny * nx + y * nx + x;
+        const float ms = ms_field ? static_cast<float>(ms_field[src]) : ms_scalar;
+        if (!has_active_mask || active_mask[src] != 0) {
+            fx[idx] = ms * mx[src];
+            fy[idx] = ms * my[src];
+            fz[idx] = ms * mz[src];
+        } else {
+            fx[idx] = 0.0f;
+            fy[idx] = 0.0f;
+            fz[idx] = 0.0f;
+        }
+    } else {
+        fx[idx] = 0.0f;
+        fy[idx] = 0.0f;
+        fz[idx] = 0.0f;
+    }
+}
+
+__global__ void unpack_demag_slab_fft_fp32_kernel(
+    const float * __restrict__ fx,
+    const float * __restrict__ fy,
+    const float * __restrict__ fz,
+    const uint8_t * __restrict__ active_mask,
+    float * __restrict__ hx,
+    float * __restrict__ hy,
+    float * __restrict__ hz,
+    float * __restrict__ hx_visual,
+    float * __restrict__ hy_visual,
+    float * __restrict__ hz_visual,
+    int nx, int ny, int z_min, int z_span,
+    int real_pitch_x, int py,
+    int has_active_mask,
+    float normalisation)
+{
+    int slab_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = nx * ny * z_span;
+    if (slab_idx >= total) return;
+
+    int z_local = (z_span == 1) ? 0 : (slab_idx / (ny * nx));
+    int rem = slab_idx - z_local * ny * nx;
+    int y = rem / nx;
+    int x = rem - y * nx;
+    int dst = (z_min + z_local) * ny * nx + y * nx + x;
+    int src = z_local * py * real_pitch_x + y * real_pitch_x + x;
+
+    const float hx_value = fx[src] * normalisation;
+    const float hy_value = fy[src] * normalisation;
+    const float hz_value = fz[src] * normalisation;
+    hx_visual[dst] = hx_value;
+    hy_visual[dst] = hy_value;
+    hz_visual[dst] = hz_value;
+
+    if (has_active_mask && active_mask[dst] == 0) {
+        hx[dst] = 0.0f;
+        hy[dst] = 0.0f;
+        hz[dst] = 0.0f;
+        return;
+    }
+
+    hx[dst] = hx_value;
+    hy[dst] = hy_value;
+    hz[dst] = hz_value;
+}
+
+__global__ void generate_thermal_noise_fp32_kernel(
+    float * __restrict__ th_x,
+    float * __restrict__ th_y,
+    float * __restrict__ th_z,
+    const uint8_t * __restrict__ active_mask,
+    int n,
+    int has_active_mask,
+    double thermal_sigma,
+    double thermal_base_prefactor,
+    double alpha_scalar,
+    const double * __restrict__ alpha_field,
+    double ms_scalar,
+    const double * __restrict__ ms_field,
+    uint64_t thermal_seed,
+    uint64_t thermal_step)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    if (has_active_mask && active_mask[idx] == 0) {
+        th_x[idx] = 0.0f;
+        th_y[idx] = 0.0f;
+        th_z[idx] = 0.0f;
+        return;
+    }
+    double sigma = thermal_sigma;
+    if (alpha_field != nullptr || ms_field != nullptr) {
+        const double alpha_i = alpha_field != nullptr ? alpha_field[idx] : alpha_scalar;
+        const double ms_i = ms_field != nullptr ? ms_field[idx] : ms_scalar;
+        sigma = (thermal_base_prefactor > 0.0 && alpha_i > 0.0 && ms_i > 0.0)
+            ? sqrt(thermal_base_prefactor * alpha_i / ms_i)
+            : 0.0;
+    }
+    if (sigma <= 0.0) {
+        th_x[idx] = 0.0f;
+        th_y[idx] = 0.0f;
+        th_z[idx] = 0.0f;
+        return;
+    }
+    const float sigma_f = static_cast<float>(sigma);
+    curandStatePhilox4_32_10_t state;
+    curand_init(thermal_seed, idx, thermal_step, &state);
+    th_x[idx] = sigma_f * curand_normal(&state);
+    th_y[idx] = sigma_f * curand_normal(&state);
+    th_z[idx] = sigma_f * curand_normal(&state);
+}
+
 __global__ void combine_effective_field_fp32_kernel(
     const float * __restrict__ m_x,
     const float * __restrict__ m_y,
@@ -278,9 +412,10 @@ __global__ void combine_effective_field_fp32_kernel(
     int nx, int ny, int nz,
     int periodic_x, int periodic_y, int periodic_z,
     float inv_2dx, float inv_2dy, float inv_2dz,
-    float thermal_sigma,
-    uint64_t thermal_seed,
-    uint64_t thermal_step,
+    const float * __restrict__ thermal_noise_x,
+    const float * __restrict__ thermal_noise_y,
+    const float * __restrict__ thermal_noise_z,
+    int has_thermal_noise,
     // Magnetoelastic (prescribed strain B1/B2)
     int has_magnetoelastic,
     float mel_b1,
@@ -495,13 +630,11 @@ __global__ void combine_effective_field_fp32_kernel(
         hz += h_demag_z[idx];
     }
 
-    // --- Thermal noise ---
-    if (thermal_sigma > 0.0f) {
-        curandStatePhilox4_32_10_t state;
-        curand_init(thermal_seed, idx, thermal_step, &state);
-        hx += thermal_sigma * curand_normal(&state);
-        hy += thermal_sigma * curand_normal(&state);
-        hz += thermal_sigma * curand_normal(&state);
+    // --- Thermal noise (cached per accepted step interval) ---
+    if (has_thermal_noise) {
+        hx += thermal_noise_x[idx];
+        hy += thermal_noise_y[idx];
+        hz += thermal_noise_z[idx];
     }
 
     if (has_profile) {
@@ -671,23 +804,44 @@ void launch_demag_field_fp32(Context &ctx) {
         return;
     }
 
-    pack_magnetization_fft_fp32_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
-        static_cast<const float*>(ctx.m.x),
-        static_cast<const float*>(ctx.m.y),
-        static_cast<const float*>(ctx.m.z),
-        ctx.active_mask,
-        static_cast<float*>(ctx.fft_x),
-        static_cast<float*>(ctx.fft_y),
-        static_cast<float*>(ctx.fft_z),
-        static_cast<int>(ctx.nx),
-        static_cast<int>(ctx.ny),
-        static_cast<int>(ctx.nz),
-        real_pitch_x,
-        static_cast<int>(ctx.fft_ny),
-        static_cast<int>(ctx.fft_nz),
-        ctx.has_active_mask ? 1 : 0,
-        static_cast<float>(ctx.Ms),
-        ctx.ms_field);
+    if (ctx.demag_z_slab_active) {
+        pack_magnetization_slab_fft_fp32_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
+            static_cast<const float*>(ctx.m.x),
+            static_cast<const float*>(ctx.m.y),
+            static_cast<const float*>(ctx.m.z),
+            ctx.active_mask,
+            static_cast<float*>(ctx.fft_x),
+            static_cast<float*>(ctx.fft_y),
+            static_cast<float*>(ctx.fft_z),
+            static_cast<int>(ctx.nx),
+            static_cast<int>(ctx.ny),
+            static_cast<int>(ctx.demag_z_min),
+            static_cast<int>(ctx.demag_z_span),
+            real_pitch_x,
+            static_cast<int>(ctx.fft_ny),
+            static_cast<int>(ctx.fft_nz),
+            ctx.has_active_mask ? 1 : 0,
+            static_cast<float>(ctx.Ms),
+            ctx.ms_field);
+    } else {
+        pack_magnetization_fft_fp32_kernel<<<grid_real, BLOCK_SIZE, 0, stream>>>(
+            static_cast<const float*>(ctx.m.x),
+            static_cast<const float*>(ctx.m.y),
+            static_cast<const float*>(ctx.m.z),
+            ctx.active_mask,
+            static_cast<float*>(ctx.fft_x),
+            static_cast<float*>(ctx.fft_y),
+            static_cast<float*>(ctx.fft_z),
+            static_cast<int>(ctx.nx),
+            static_cast<int>(ctx.ny),
+            static_cast<int>(ctx.nz),
+            real_pitch_x,
+            static_cast<int>(ctx.fft_ny),
+            static_cast<int>(ctx.fft_nz),
+            ctx.has_active_mask ? 1 : 0,
+            static_cast<float>(ctx.Ms),
+            ctx.ms_field);
+    }
 
     cufftResult err = cufftExecR2C(
         ctx.fft_plan,
@@ -737,24 +891,49 @@ void launch_demag_field_fp32(Context &ctx) {
     }
     ++ctx.endpoint_field_cache.demag_inverse_fft_count;
 
-    unpack_demag_fft_fp32_kernel<<<grid_physical, BLOCK_SIZE, 0, stream>>>(
-        static_cast<const float*>(ctx.fft_x),
-        static_cast<const float*>(ctx.fft_y),
-        static_cast<const float*>(ctx.fft_z),
-        ctx.active_mask,
-        static_cast<float*>(ctx.h_demag.x),
-        static_cast<float*>(ctx.h_demag.y),
-        static_cast<float*>(ctx.h_demag.z),
-        static_cast<float*>(ctx.h_demag_visual.x),
-        static_cast<float*>(ctx.h_demag_visual.y),
-        static_cast<float*>(ctx.h_demag_visual.z),
-        static_cast<int>(ctx.nx),
-        static_cast<int>(ctx.ny),
-        static_cast<int>(ctx.nz),
-        real_pitch_x,
-        static_cast<int>(ctx.fft_ny),
-        ctx.has_active_mask ? 1 : 0,
-        1.0f / static_cast<float>(ctx.fft_cell_count));
+    if (ctx.demag_z_slab_active) {
+        const int total_slab = static_cast<int>(
+            static_cast<uint64_t>(ctx.nx) * ctx.ny * ctx.demag_z_span);
+        const int grid_slab = (total_slab + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        unpack_demag_slab_fft_fp32_kernel<<<grid_slab, BLOCK_SIZE, 0, stream>>>(
+            static_cast<const float*>(ctx.fft_x),
+            static_cast<const float*>(ctx.fft_y),
+            static_cast<const float*>(ctx.fft_z),
+            ctx.active_mask,
+            static_cast<float*>(ctx.h_demag.x),
+            static_cast<float*>(ctx.h_demag.y),
+            static_cast<float*>(ctx.h_demag.z),
+            static_cast<float*>(ctx.h_demag_visual.x),
+            static_cast<float*>(ctx.h_demag_visual.y),
+            static_cast<float*>(ctx.h_demag_visual.z),
+            static_cast<int>(ctx.nx),
+            static_cast<int>(ctx.ny),
+            static_cast<int>(ctx.demag_z_min),
+            static_cast<int>(ctx.demag_z_span),
+            real_pitch_x,
+            static_cast<int>(ctx.fft_ny),
+            ctx.has_active_mask ? 1 : 0,
+            1.0f / static_cast<float>(ctx.fft_cell_count));
+    } else {
+        unpack_demag_fft_fp32_kernel<<<grid_physical, BLOCK_SIZE, 0, stream>>>(
+            static_cast<const float*>(ctx.fft_x),
+            static_cast<const float*>(ctx.fft_y),
+            static_cast<const float*>(ctx.fft_z),
+            ctx.active_mask,
+            static_cast<float*>(ctx.h_demag.x),
+            static_cast<float*>(ctx.h_demag.y),
+            static_cast<float*>(ctx.h_demag.z),
+            static_cast<float*>(ctx.h_demag_visual.x),
+            static_cast<float*>(ctx.h_demag_visual.y),
+            static_cast<float*>(ctx.h_demag_visual.z),
+            static_cast<int>(ctx.nx),
+            static_cast<int>(ctx.ny),
+            static_cast<int>(ctx.nz),
+            real_pitch_x,
+            static_cast<int>(ctx.fft_ny),
+            ctx.has_active_mask ? 1 : 0,
+            1.0f / static_cast<float>(ctx.fft_cell_count));
+    }
 
     const cudaError_t launch_error = cudaGetLastError();
     if (launch_error != cudaSuccess) {
@@ -778,17 +957,65 @@ static void launch_effective_field_fp32_impl(
     int n = static_cast<int>(ctx.cell_count);
     int grid = (n + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-    // Compute thermal noise amplitude (FDT)
+    // Compute thermal noise amplitude (FDT) and populate per-step RNG cache once per (step, dt).
     const double thermal_dt = ctx.trial_dt > 0.0 ? ctx.trial_dt : ctx.current_dt;
-    if (ctx.temperature > 0.0 && ctx.Ms > 0.0 && thermal_dt > 0.0) {
+    double thermal_base_prefactor = 0.0;
+    if (ctx.temperature > 0.0 && thermal_dt > 0.0) {
         double MU0 = 4.0 * kFullmagPi * 1e-7;
         double KB = 1.380649e-23;
         double V = ctx.dx * ctx.dy * ctx.dz;
-        ctx.thermal_sigma = sqrt(2.0 * ctx.alpha * KB * ctx.temperature / (ctx.gamma * MU0 * ctx.Ms * V * thermal_dt));
+        thermal_base_prefactor = 2.0 * KB * ctx.temperature / (ctx.gamma * MU0 * V * thermal_dt);
+        if (ctx.Ms > 0.0) {
+            ctx.thermal_sigma = sqrt(2.0 * ctx.alpha * KB * ctx.temperature / (ctx.gamma * MU0 * ctx.Ms * V * thermal_dt));
+        } else {
+            ctx.thermal_sigma = 0.0;
+        }
     } else {
         ctx.thermal_sigma = 0.0;
     }
-    if (ctx.thermal_sigma > 0.0) ctx.thermal_rng_draws += 3 * ctx.cell_count;
+    const bool thermal_active =
+        ctx.temperature > 0.0 && thermal_dt > 0.0 &&
+        (ctx.thermal_sigma > 0.0 ||
+         (thermal_base_prefactor > 0.0 &&
+          (ctx.alpha_field != nullptr || ctx.ms_field != nullptr)));
+    const bool has_thermal_cache =
+        thermal_active &&
+        ctx.thermal_noise.x != nullptr &&
+        ctx.thermal_noise.y != nullptr &&
+        ctx.thermal_noise.z != nullptr;
+    if (has_thermal_cache) {
+        const uint64_t dt_bits = endpoint_cache_double_bits(thermal_dt);
+        const uint64_t temperature_bits = endpoint_cache_double_bits(ctx.temperature);
+        const bool cache_hit =
+            ctx.thermal_noise_cache_valid &&
+            ctx.thermal_noise_cached_step_index == ctx.accepted_step_index &&
+            ctx.thermal_noise_cached_dt_bits == dt_bits &&
+            ctx.thermal_noise_cached_temperature_bits == temperature_bits &&
+            ctx.thermal_noise_cached_seed == ctx.thermal_seed;
+        if (!cache_hit) {
+            generate_thermal_noise_fp32_kernel<<<grid, BLOCK_SIZE, 0, stream>>>(
+                static_cast<float*>(ctx.thermal_noise.x),
+                static_cast<float*>(ctx.thermal_noise.y),
+                static_cast<float*>(ctx.thermal_noise.z),
+                ctx.active_mask,
+                n,
+                ctx.has_active_mask ? 1 : 0,
+                ctx.thermal_sigma,
+                thermal_base_prefactor,
+                ctx.alpha,
+                ctx.alpha_field,
+                ctx.Ms,
+                ctx.ms_field,
+                ctx.thermal_seed,
+                ctx.accepted_step_index);
+            ctx.thermal_noise_cache_valid = true;
+            ctx.thermal_noise_cached_step_index = ctx.accepted_step_index;
+            ctx.thermal_noise_cached_dt_bits = dt_bits;
+            ctx.thermal_noise_cached_temperature_bits = temperature_bits;
+            ctx.thermal_noise_cached_seed = ctx.thermal_seed;
+            ctx.thermal_rng_draws += 3 * ctx.cell_count;
+        }
+    }
 
     const bool has_profile =
         ctx.has_static_external_field_profile || ctx.has_oersted_field;
@@ -852,9 +1079,10 @@ static void launch_effective_field_fp32_impl(
         static_cast<int>(ctx.nx), static_cast<int>(ctx.ny), static_cast<int>(ctx.nz),
         ctx.periodic_x ? 1 : 0, ctx.periodic_y ? 1 : 0, ctx.periodic_z ? 1 : 0,
         static_cast<float>(0.5 / ctx.dx), static_cast<float>(0.5 / ctx.dy), static_cast<float>(0.5 / ctx.dz),
-        static_cast<float>(ctx.thermal_sigma),
-        ctx.thermal_seed,
-        ctx.accepted_step_index,
+        static_cast<const float*>(ctx.thermal_noise.x),
+        static_cast<const float*>(ctx.thermal_noise.y),
+        static_cast<const float*>(ctx.thermal_noise.z),
+        has_thermal_cache ? 1 : 0,
         ctx.has_magnetoelastic ? 1 : 0,
         static_cast<float>(ctx.mel_b1),
         static_cast<float>(ctx.mel_b2),

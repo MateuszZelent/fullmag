@@ -3201,44 +3201,50 @@ describe("ControlRoomApi", () => {
     },
   );
 
-  it("leaves a not-yet-published field to an active solver without enqueueing compute_fields", async () => {
-    const calls: Array<{ method: string | undefined; url: string }> = [];
-    const api = new ControlRoomApi({
-      baseUrl: "http://127.0.0.1:8765",
-      fetchImpl: async (url, init) => {
-        const requestUrl = String(url);
-        calls.push({ method: init?.method, url: requestUrl });
-        if (requestUrl.includes("/data/fields/H_demag/samples/vector")) {
-          return new Response(null, { headers: contractHeaders, status: 204 });
-        }
-        if (requestUrl.includes("/data/fields/H_demag/meta")) {
-          return jsonResponse(
-            { message: "field 'H_demag' not available in memory" },
-            { status: 404 },
-          );
-        }
-        if (requestUrl.endsWith("/v2/sessions/current/simulation/solver/status")) {
-          return jsonResponse({ is_busy: true, runtime_state: "running" });
-        }
-        throw new Error(`Unexpected request ${requestUrl}`);
-      },
-    });
+  it.each([404, 200] as const)(
+    "leaves a not-yet-published field to an active solver after metadata HTTP %s",
+    async (metadataStatus) => {
+      const calls: Array<{ method: string | undefined; url: string }> = [];
+      const api = new ControlRoomApi({
+        baseUrl: "http://127.0.0.1:8765",
+        fetchImpl: async (url, init) => {
+          const requestUrl = String(url);
+          calls.push({ method: init?.method, url: requestUrl });
+          if (requestUrl.includes("/data/fields/H_demag/samples/vector")) {
+            return new Response(null, { headers: contractHeaders, status: 204 });
+          }
+          if (requestUrl.includes("/data/fields/H_demag/meta")) {
+            return metadataStatus === 200
+              ? jsonResponse({ state: "unmaterialized", materialization_reason_code: "field_unmaterialized" })
+              : jsonResponse({ message: "field 'H_demag' not available in memory" }, { status: 404 });
+          }
+          if (requestUrl.endsWith("/v2/sessions/current/simulation/solver/status")) {
+            return jsonResponse({ is_busy: true, runtime_state: "running" });
+          }
+          if (requestUrl.endsWith("/v2/sessions/current/model/geometry/validation")) {
+            return jsonResponse({ dirty: false, scene_revision: 1 });
+          }
+          throw new Error(`Unexpected request ${requestUrl}`);
+        },
+      });
 
-    await expect(
-      api.data.fields.vector("H_demag", {
-        component: "full",
-        scope_id: "body",
-        scope_kind: "part",
-      }),
-    ).resolves.toMatchObject({ status: "not-applicable" });
-    expect(
-      calls.filter(
-        (call) =>
-          call.method === "POST" &&
-          call.url.endsWith("/v2/sessions/current/simulation/commands"),
-      ),
-    ).toHaveLength(0);
-  });
+      await expect(
+        api.data.fields.vector("H_demag", {
+          component: "full",
+          scope_id: "body",
+          scope_kind: "part",
+        }),
+      ).resolves.toMatchObject({ status: "not-applicable" });
+      expect(calls.some((call) => call.url.endsWith("/simulation/solver/status"))).toBe(true);
+      expect(
+        calls.filter(
+          (call) =>
+            call.method === "POST" &&
+            call.url.endsWith("/v2/sessions/current/simulation/commands"),
+        ),
+      ).toHaveLength(0);
+    },
+  );
 
   it("loads scalar windows through the v2 data facade", async () => {
     let observedUrl = "";

@@ -951,6 +951,12 @@ This resource is a thin readiness query, not a field payload. HTTP v2 remains
 the source of truth; realtime events may invalidate this resource, but must
 not carry its full snapshot or any field samples.
 
+Podczas przebiegu FDM CUDA FP64 z aktywnym solverem SHE M1 Control Room
+może żądać `V_electric`, `J_charge`, `spin_potential` i
+`spin_current_tensor` dla obiektu przewodnika. Dane pochodzą z tej samej
+zaakceptowanej próbki co magnetyzacja i korzystają z ograniczonej kadencji
+podglądu. Tensor zachowuje dziewięć komponentów i dotychczasowe projekcje.
+
 ## 3.2 Capability ownership
 
 Capability resources have distinct scopes:

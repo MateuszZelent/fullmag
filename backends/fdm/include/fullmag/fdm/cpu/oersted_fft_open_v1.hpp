@@ -151,6 +151,7 @@ struct CacheDiagnostics {
     std::uint64_t resolved_field_miss_count = 0;
     std::uint64_t resolved_field_invalidation_count = 0;
     std::uint64_t trusted_fast_path_hit_count = 0;
+    std::uint64_t envelope_scale_hit_count = 0;
     bool resolved_field_reused = false;
     std::string last_invalidation_reason;
     std::string resolved_field_cache_key_digest;

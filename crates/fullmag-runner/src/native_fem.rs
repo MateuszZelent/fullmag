@@ -77,6 +77,20 @@ pub(crate) use plan::resolved_native_fem_demag_solver_policy;
 pub(crate) use plan::{
     native_fem_mfem_device_string_requests_gpu, native_fem_plan_requests_gpu_mfem_device,
 };
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NativeFemGpuBbPreconditionerStatus {
+    pub(crate) requested_policy: &'static str,
+    pub(crate) resolved_enabled: bool,
+    #[allow(dead_code)]
+    pub(crate) last_iterations: u64,
+    #[allow(dead_code)]
+    pub(crate) last_relative_residual: f64,
+    pub(crate) solver_kind: String,
+    pub(crate) preconditioner_kind: String,
+    pub(crate) fallback_reason: Option<String>,
+}
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 pub(crate) use runtime_info::{
     stage_completion_from_ffi, stage_completion_is_representability_stationary,
@@ -797,6 +811,91 @@ fn resolve_native_fem_plan_dt_seconds(plan: &fullmag_ir::FemPlanIR) -> Result<f6
         },
     )
     .map(|policy| policy.initial_dt())
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn native_fem_relax_stop_from_plan(plan: &fullmag_ir::FemPlanIR) -> ffi::fullmag_fem_relax_stop {
+    let relaxation = plan.relaxation.as_ref();
+    let stop = relaxation.map(|control| &control.stop);
+    let llg_relaxation_time_s = relaxation.and_then(|control| {
+        (control.algorithm == fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped)
+            .then_some(control.stop.max_relaxation_time_s)
+            .flatten()
+    });
+    ffi::fullmag_fem_relax_stop {
+        has_torque_tolerance_apm: if stop.and_then(|cfg| cfg.torque_tolerance_apm).is_some() {
+            1
+        } else {
+            0
+        },
+        torque_tolerance_apm: stop
+            .and_then(|cfg| cfg.torque_tolerance_apm)
+            .unwrap_or(0.0),
+        has_energy_tolerance_j: if stop.and_then(|cfg| cfg.energy_tolerance_j).is_some() {
+            1
+        } else {
+            0
+        },
+        energy_tolerance_j: stop.and_then(|cfg| cfg.energy_tolerance_j).unwrap_or(0.0),
+        has_max_steps: if stop.and_then(|cfg| cfg.max_steps).is_some() {
+            1
+        } else {
+            0
+        },
+        max_steps: stop.and_then(|cfg| cfg.max_steps).unwrap_or(0),
+        has_max_pseudotime_s: 0,
+        max_pseudotime_s: 0.0,
+        has_max_physical_time_s: if llg_relaxation_time_s.is_some() {
+            1
+        } else {
+            0
+        },
+        max_physical_time_s: llg_relaxation_time_s.unwrap_or(0.0),
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn native_fem_adaptive_config_from_plan(
+    plan: &fullmag_ir::FemPlanIR,
+) -> Result<Option<ffi::fullmag_fem_adaptive_config_v2>, RunError> {
+    plan.adaptive_timestep
+        .as_ref()
+        .map(
+            |a| -> Result<ffi::fullmag_fem_adaptive_config_v2, RunError> {
+                let policy = crate::resolve_timestep_policy(
+                    plan.integrator,
+                    plan.fixed_timestep,
+                    Some(a),
+                    if native_fem_plan_requests_gpu_mfem_device(plan) {
+                        crate::types::TimestepExecutionLane::fem_gpu(plan.precision)
+                    } else {
+                        crate::types::TimestepExecutionLane::fem_cpu(plan.precision)
+                    },
+                )?;
+                Ok(ffi::fullmag_fem_adaptive_config_v2 {
+                    abi_version: ffi::FULLMAG_FEM_ADAPTIVE_CONFIG_V2_ABI_VERSION,
+                    struct_size: std::mem::size_of::<ffi::fullmag_fem_adaptive_config_v2>() as u32,
+                    base: ffi::fullmag_fem_adaptive_config {
+                        atol: a.atol,
+                        rtol: a.rtol,
+                        dt_initial: policy.initial_dt(),
+                        dt_min: a.dt_min,
+                        dt_max: a.dt_max.ok_or_else(|| RunError {
+                            message: "adaptive timestep requires explicit dt_max".to_string(),
+                        })?,
+                        safety: a.safety,
+                        growth_limit: a.growth_limit,
+                        shrink_limit: a.shrink_limit,
+                        max_reject: 50,
+                    },
+                    has_max_spin_rotation: i32::from(a.max_spin_rotation.is_some()),
+                    max_spin_rotation: a.max_spin_rotation.unwrap_or(0.0),
+                    has_norm_tolerance: i32::from(a.norm_tolerance.is_some()),
+                    norm_tolerance: a.norm_tolerance.unwrap_or(0.0),
+                })
+            },
+        )
+        .transpose()
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -3397,73 +3496,127 @@ fn managed_fem_runtime_root() -> Option<PathBuf> {
     None
 }
 
-#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn set_env_if_missing(key: &str, value: impl AsRef<std::ffi::OsStr>) {
-    if std::env::var_os(key).is_none() {
-        std::env::set_var(key, value);
-    }
-}
-
-#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn configure_openmpi_loopback_oob_if_missing() {
-    set_env_if_missing("OMPI_MCA_oob", "tcp");
-    if std::env::var_os("OMPI_MCA_oob_tcp_if_include").is_none()
-        && std::env::var_os("OMPI_MCA_oob_tcp_if_exclude").is_none()
-    {
-        std::env::set_var("OMPI_MCA_oob_tcp_if_include", "lo");
-    }
-}
-
-#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn configure_pmix_loopback_ptl_if_missing() {
-    if std::env::var_os("PMIX_MCA_ptl_tcp_if_include").is_none()
-        && std::env::var_os("PMIX_MCA_ptl_tcp_if_exclude").is_none()
-    {
-        std::env::set_var("PMIX_MCA_ptl_tcp_if_include", "lo");
-    }
-}
-
-#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
-fn configure_managed_openmpi_environment() {
-    let Some(runtime_root) = managed_fem_runtime_root() else {
-        return;
+#[cfg(any(feature = "fem-gpu", feature = "fem-native", test))]
+fn managed_openmpi_defaults_for_root(
+    runtime_root: &std::path::Path,
+    has_env: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, String)> {
+    let mut defaults = Vec::new();
+    let mut push_if_missing = |key: &'static str, value: String| {
+        if !has_env(key) {
+            defaults.push((key, value));
+        }
     };
+
     let openmpi_root = runtime_root.join("openmpi");
     if openmpi_root
         .join("share/openmpi/help-mpi-runtime.txt")
         .is_file()
     {
-        set_env_if_missing("OPAL_PREFIX", &openmpi_root);
-        set_env_if_missing(
+        push_if_missing("OPAL_PREFIX", openmpi_root.to_string_lossy().into_owned());
+        push_if_missing(
             "OMPI_MCA_mca_base_component_path",
-            openmpi_root.join("lib/openmpi3"),
+            openmpi_root
+                .join("lib/openmpi3")
+                .to_string_lossy()
+                .into_owned(),
         );
-        set_env_if_missing("OMPI_MCA_orte_launch_agent", openmpi_root.join("bin/orted"));
-        set_env_if_missing("OMPI_MCA_ess", "singleton");
-        set_env_if_missing("OMPI_MCA_plm", "isolated");
-        set_env_if_missing("OMPI_MCA_pmix", "isolated");
-        set_env_if_missing("OMPI_MCA_ras", "simulator");
-        set_env_if_missing("OMPI_MCA_rmaps", "seq");
-        set_env_if_missing("OMPI_MCA_routed", "direct");
-        set_env_if_missing("OMPI_MCA_reachable", "weighted");
-        set_env_if_missing("OMPI_MCA_mca_base_component_show_load_errors", "0");
-        set_env_if_missing("OMPI_MCA_btl", "self");
-        configure_openmpi_loopback_oob_if_missing();
+        push_if_missing(
+            "OMPI_MCA_orte_launch_agent",
+            openmpi_root
+                .join("bin/orted")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        push_if_missing("OMPI_MCA_ess", "singleton".to_string());
+        push_if_missing("OMPI_MCA_plm", "isolated".to_string());
+        push_if_missing("OMPI_MCA_pmix", "isolated".to_string());
+        push_if_missing("OMPI_MCA_ras", "simulator".to_string());
+        push_if_missing("OMPI_MCA_rmaps", "seq".to_string());
+        push_if_missing("OMPI_MCA_routed", "direct".to_string());
+        push_if_missing("OMPI_MCA_reachable", "weighted".to_string());
+        push_if_missing(
+            "OMPI_MCA_mca_base_component_show_load_errors",
+            "0".to_string(),
+        );
+        push_if_missing("OMPI_MCA_btl", "self".to_string());
+        push_if_missing("OMPI_MCA_oob", "tcp".to_string());
+        if !has_env("OMPI_MCA_oob_tcp_if_include") && !has_env("OMPI_MCA_oob_tcp_if_exclude") {
+            push_if_missing("OMPI_MCA_oob_tcp_if_include", "lo".to_string());
+        }
     }
+
     let pmix_root = runtime_root.join("lib/pmix2");
     if pmix_root.join("share/pmix/help-pmix-runtime.txt").is_file() {
-        set_env_if_missing("PMIX_PREFIX", &pmix_root);
-        set_env_if_missing("PMIX_EXEC_PREFIX", &pmix_root);
-        set_env_if_missing("PMIX_DATADIR", pmix_root.join("share"));
-        set_env_if_missing("PMIX_PKGDATADIR", pmix_root.join("share/pmix"));
-        set_env_if_missing("PMIX_LIBDIR", pmix_root.join("lib"));
-        set_env_if_missing(
-            "PMIX_MCA_mca_base_component_path",
-            pmix_root.join("lib/pmix"),
+        push_if_missing("PMIX_PREFIX", pmix_root.to_string_lossy().into_owned());
+        push_if_missing("PMIX_EXEC_PREFIX", pmix_root.to_string_lossy().into_owned());
+        push_if_missing(
+            "PMIX_DATADIR",
+            pmix_root.join("share").to_string_lossy().into_owned(),
         );
-        set_env_if_missing("PMIX_MCA_pcompress_base_silence_warning", "1");
-        configure_pmix_loopback_ptl_if_missing();
+        push_if_missing(
+            "PMIX_PKGDATADIR",
+            pmix_root.join("share/pmix").to_string_lossy().into_owned(),
+        );
+        push_if_missing(
+            "PMIX_LIBDIR",
+            pmix_root.join("lib").to_string_lossy().into_owned(),
+        );
+        push_if_missing(
+            "PMIX_MCA_mca_base_component_path",
+            pmix_root.join("lib/pmix").to_string_lossy().into_owned(),
+        );
+        push_if_missing(
+            "PMIX_MCA_pcompress_base_silence_warning",
+            "1".to_string(),
+        );
+        if !has_env("PMIX_MCA_ptl_tcp_if_include") && !has_env("PMIX_MCA_ptl_tcp_if_exclude") {
+            push_if_missing("PMIX_MCA_ptl_tcp_if_include", "lo".to_string());
+        }
     }
+
+    defaults
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn configure_managed_openmpi_environment() {
+    static CONFIGURED: std::sync::Once = std::sync::Once::new();
+    CONFIGURED.call_once(|| {
+        let Some(runtime_root) = managed_fem_runtime_root() else {
+            return;
+        };
+        let defaults = managed_openmpi_defaults_for_root(&runtime_root, |key| {
+            std::env::var_os(key).is_some()
+        });
+        if defaults.is_empty() {
+            return;
+        }
+        let mut c_pairs = Vec::with_capacity(defaults.len());
+        for (key, value) in defaults {
+            if let (Ok(c_key), Ok(c_value)) =
+                (std::ffi::CString::new(key), std::ffi::CString::new(value))
+            {
+                c_pairs.push((c_key, c_value));
+            }
+        }
+        if c_pairs.is_empty() {
+            return;
+        }
+        let ffi_defaults: Vec<ffi::fullmag_fem_env_default_kv_v1> = c_pairs
+            .iter()
+            .map(|(k, v)| ffi::fullmag_fem_env_default_kv_v1 {
+                key: k.as_ptr(),
+                value: v.as_ptr(),
+            })
+            .collect();
+        let config = ffi::fullmag_fem_managed_openmpi_config_v1 {
+            abi_version: ffi::FULLMAG_FEM_MANAGED_OPENMPI_CONFIG_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_managed_openmpi_config_v1>() as u32,
+            defaults: ffi_defaults.as_ptr(),
+            default_count: ffi_defaults.len() as u64,
+        };
+        let _ = unsafe { ffi::fullmag_fem_configure_managed_openmpi_v1(&config) };
+    });
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -3508,6 +3661,20 @@ impl NativeFemBackend {
         self.stage_transport_provider
             .as_ref()
             .map(|provider| provider.telemetry())
+    }
+
+    pub fn current_time(&self) -> Result<f64, RunError> {
+        let mut time_seconds = 0.0_f64;
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_current_time(
+                self.handle as *const ffi::fullmag_fem_backend,
+                &mut time_seconds,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("reading native FEM current_time failed"));
+        }
+        Ok(time_seconds)
     }
 
     pub(crate) fn begin_stage(&mut self, stage_start_time_s: f64) -> Result<(), RunError> {
@@ -3944,49 +4111,7 @@ impl NativeFemBackend {
                     .and_then(|policy| policy.demag_interval_s)
                     .unwrap_or(0.0),
             },
-            relax_stop: {
-                let relaxation = plan.relaxation.as_ref();
-                let stop = relaxation.map(|control| &control.stop);
-                let llg_relaxation_time_s = relaxation.and_then(|control| {
-                    (control.algorithm == fullmag_ir::RelaxationAlgorithmIR::LlgOverdamped)
-                        .then_some(control.stop.max_relaxation_time_s)
-                        .flatten()
-                });
-                ffi::fullmag_fem_relax_stop {
-                    has_torque_tolerance_apm: if stop
-                        .and_then(|cfg| cfg.torque_tolerance_apm)
-                        .is_some()
-                    {
-                        1
-                    } else {
-                        0
-                    },
-                    torque_tolerance_apm: stop
-                        .and_then(|cfg| cfg.torque_tolerance_apm)
-                        .unwrap_or(0.0),
-                    has_energy_tolerance_j: if stop.and_then(|cfg| cfg.energy_tolerance_j).is_some()
-                    {
-                        1
-                    } else {
-                        0
-                    },
-                    energy_tolerance_j: stop.and_then(|cfg| cfg.energy_tolerance_j).unwrap_or(0.0),
-                    has_max_steps: if stop.and_then(|cfg| cfg.max_steps).is_some() {
-                        1
-                    } else {
-                        0
-                    },
-                    max_steps: stop.and_then(|cfg| cfg.max_steps).unwrap_or(0),
-                    has_max_pseudotime_s: 0,
-                    max_pseudotime_s: 0.0,
-                    has_max_physical_time_s: if llg_relaxation_time_s.is_some() {
-                        1
-                    } else {
-                        0
-                    },
-                    max_physical_time_s: llg_relaxation_time_s.unwrap_or(0.0),
-                }
-            },
+            relax_stop: native_fem_relax_stop_from_plan(plan),
             // F-05 fix: enable uniaxial anisotropy when ANY of the relevant
             // parameters are set (Ku, Ku2, Ku_field, Ku2_field).
             has_uniaxial_anisotropy: if plan.material.uniaxial_anisotropy.is_some()
@@ -4274,46 +4399,7 @@ impl NativeFemBackend {
         };
 
         // Build adaptive config if present.
-        let adaptive_cfg = plan
-            .adaptive_timestep
-            .as_ref()
-            .map(
-                |a| -> Result<ffi::fullmag_fem_adaptive_config_v2, RunError> {
-                    let policy = crate::resolve_timestep_policy(
-                        plan.integrator,
-                        plan.fixed_timestep,
-                        Some(a),
-                        if native_fem_plan_requests_gpu_mfem_device(plan) {
-                            crate::types::TimestepExecutionLane::fem_gpu(plan.precision)
-                        } else {
-                            crate::types::TimestepExecutionLane::fem_cpu(plan.precision)
-                        },
-                    )?;
-                    Ok(ffi::fullmag_fem_adaptive_config_v2 {
-                        abi_version: ffi::FULLMAG_FEM_ADAPTIVE_CONFIG_V2_ABI_VERSION,
-                        struct_size: std::mem::size_of::<ffi::fullmag_fem_adaptive_config_v2>()
-                            as u32,
-                        base: ffi::fullmag_fem_adaptive_config {
-                            atol: a.atol,
-                            rtol: a.rtol,
-                            dt_initial: policy.initial_dt(),
-                            dt_min: a.dt_min,
-                            dt_max: a.dt_max.ok_or_else(|| RunError {
-                                message: "adaptive timestep requires explicit dt_max".to_string(),
-                            })?,
-                            safety: a.safety,
-                            growth_limit: a.growth_limit,
-                            shrink_limit: a.shrink_limit,
-                            max_reject: 50,
-                        },
-                        has_max_spin_rotation: i32::from(a.max_spin_rotation.is_some()),
-                        max_spin_rotation: a.max_spin_rotation.unwrap_or(0.0),
-                        has_norm_tolerance: i32::from(a.norm_tolerance.is_some()),
-                        norm_tolerance: a.norm_tolerance.unwrap_or(0.0),
-                    })
-                },
-            )
-            .transpose()?;
+        let adaptive_cfg = native_fem_adaptive_config_from_plan(plan)?;
         if let Some(ref cfg) = adaptive_cfg {
             plan_desc.adaptive_config = &cfg.base as *const ffi::fullmag_fem_adaptive_config;
         }
@@ -4594,6 +4680,79 @@ impl NativeFemBackend {
             return Err(self.last_error_or("FEM GPU demag linear-solver provenance query failed"));
         }
         NativeFemGpuDemagLinearSolverProvenance::from_ffi(raw)
+    }
+
+    /// Runtime resolution and certification status of the native GPU
+    /// projected-gradient BB exchange-mass preconditioner.
+    pub(crate) fn gpu_bb_preconditioner_status(
+        &self,
+    ) -> Result<NativeFemGpuBbPreconditionerStatus, RunError> {
+        let mut raw = ffi::fullmag_fem_gpu_bb_preconditioner_status {
+            abi_version: ffi::FULLMAG_FEM_GPU_BB_PRECONDITIONER_STATUS_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_gpu_bb_preconditioner_status>()
+                as u32,
+            requested_policy: 0,
+            resolved_enabled: 0,
+            last_iterations: 0,
+            last_relative_residual: 0.0,
+            solver_kind: std::ptr::null(),
+            preconditioner_kind: std::ptr::null(),
+            fallback_reason: std::ptr::null(),
+        };
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_get_gpu_bb_preconditioner_status(
+                self.handle as *const _,
+                &mut raw,
+            )
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM GPU BB preconditioner status query failed"));
+        }
+        if raw.abi_version != ffi::FULLMAG_FEM_GPU_BB_PRECONDITIONER_STATUS_ABI_VERSION
+            || raw.struct_size
+                != std::mem::size_of::<ffi::fullmag_fem_gpu_bb_preconditioner_status>() as u32
+        {
+            return Err(RunError {
+                message: format!(
+                    "FEM GPU BB preconditioner status ABI mismatch (version={}, size={})",
+                    raw.abi_version, raw.struct_size
+                ),
+            });
+        }
+        let requested_policy = match raw.requested_policy {
+            0 => "auto",
+            1 => "none",
+            2 => "exchange_mass",
+            other => {
+                return Err(RunError {
+                    message: format!(
+                        "FEM GPU BB preconditioner status returned unknown policy {other}"
+                    ),
+                });
+            }
+        };
+        let read_c_str = |ptr: *const std::os::raw::c_char, fallback: &str| -> String {
+            if ptr.is_null() {
+                fallback.to_string()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        };
+        let solver_kind = read_c_str(raw.solver_kind, "not_used");
+        let preconditioner_kind = read_c_str(raw.preconditioner_kind, "not_used");
+        let fallback_reason_raw = read_c_str(raw.fallback_reason, "");
+        let fallback_reason = (!fallback_reason_raw.is_empty()).then_some(fallback_reason_raw);
+        Ok(NativeFemGpuBbPreconditionerStatus {
+            requested_policy,
+            resolved_enabled: raw.resolved_enabled != 0,
+            last_iterations: raw.last_iterations,
+            last_relative_residual: raw.last_relative_residual,
+            solver_kind,
+            preconditioner_kind,
+            fallback_reason,
+        })
     }
 
     pub(crate) fn gpu_state_info(&self) -> Result<NativeFemGpuStateInfo, RunError> {
@@ -5687,6 +5846,48 @@ impl NativeFemBackend {
         if rc != ffi::FULLMAG_FEM_OK {
             return Err(self.last_error_or("FEM GPU upload magnetization failed"));
         }
+        Ok(())
+    }
+
+    pub(crate) fn reconfigure_hysteresis_stage(
+        &mut self,
+        plan: &fullmag_ir::FemPlanIR,
+    ) -> Result<(), RunError> {
+        let dt_seconds = resolve_native_fem_plan_dt_seconds(plan)?;
+        let relax_stop = native_fem_relax_stop_from_plan(plan);
+        let adaptive_cfg = native_fem_adaptive_config_from_plan(plan)?;
+        let config = ffi::fullmag_fem_hysteresis_stage_config_v1 {
+            abi_version: ffi::FULLMAG_FEM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fem_hysteresis_stage_config_v1>() as u32,
+            has_external_field: i32::from(plan.external_field.is_some()),
+            precession_enabled: i32::from(native_fem_precession_enabled(plan)),
+            adaptive_enabled: i32::from(adaptive_cfg.is_some()),
+            reserved0: 0,
+            external_field_am: plan.external_field.unwrap_or([0.0, 0.0, 0.0]),
+            stage_start_time_s: plan.time_stage.start_time_s,
+            waveform_origin_time_s: plan.time_stage.waveform_origin_time_s(),
+            dt_seconds,
+            relax_stop,
+            adaptive_config: adaptive_cfg
+                .as_ref()
+                .map_or(std::ptr::null(), |cfg| &cfg.base as *const _),
+            adaptive_config_v2: adaptive_cfg
+                .as_ref()
+                .map_or(std::ptr::null(), |cfg| cfg as *const _),
+        };
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_reconfigure_hysteresis_stage_v1(self.handle, &config)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM hysteresis stage reconfigure failed"));
+        }
+        self.energy_density_terms.external = plan.external_field.is_some();
+        self.adaptive_max_error = plan
+            .adaptive_timestep
+            .as_ref()
+            .filter(|adaptive| adaptive.rtol == 0.0)
+            .map(|adaptive| adaptive.atol);
+        self.backend_create_wall_time_ns = None;
         Ok(())
     }
 
@@ -7101,6 +7302,778 @@ fn relaxation_driver_subphase_wall_time_ns(stats: &ffi::fullmag_fem_step_stats) 
         .saturating_add(stats.relaxation_metric_wall_time_ns)
         .saturating_add(stats.relaxation_line_search_wall_time_ns)
         .saturating_add(stats.relaxation_update_wall_time_ns)
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PersistentNativeFemSessionStats {
+    pub(crate) create_count: usize,
+    pub(crate) reuse_count: usize,
+    pub(crate) magnetization_upload_count: usize,
+    pub(crate) magnetization_upload_skipped_count: usize,
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NativeFemSessionKey {
+    engine: crate::dispatch::FemEngine,
+    execution_mode: fullmag_ir::ExecutionMode,
+    mfem_device_string: Option<String>,
+    gpu_device_index: Option<i32>,
+    gpu_bb_preconditioner: Option<fullmag_ir::FemGpuBbPreconditionerIR>,
+    preconditioned_algorithm_is_pgbb: bool,
+    integrator: fullmag_ir::IntegratorChoice,
+    fe_order: u32,
+    node_count: usize,
+    cell_count: usize,
+    enable_exchange: bool,
+    enable_demag: bool,
+    demag_realization: Option<fullmag_ir::ResolvedFemDemagIR>,
+    use_consistent_mass: Option<bool>,
+    ms_bits: u64,
+    a_bits: u64,
+    alpha_bits: u64,
+    gamma_bits: u64,
+    ku1_bits: Option<u64>,
+    ku2_bits: Option<u64>,
+    kc1_bits: Option<u64>,
+    d_interfacial_bits: Option<u64>,
+    d_rotated_bits: Option<u64>,
+    d_bulk_bits: Option<u64>,
+    has_magnetoelastic: bool,
+    has_oersted: bool,
+    has_spin_torque: bool,
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+impl NativeFemSessionKey {
+    fn from_plan(
+        engine: crate::dispatch::FemEngine,
+        execution_mode: fullmag_ir::ExecutionMode,
+        plan: &fullmag_ir::FemPlanIR,
+    ) -> Self {
+        Self {
+            engine,
+            execution_mode,
+            mfem_device_string: plan.mfem_device_string.clone(),
+            gpu_device_index: plan.gpu_device_index,
+            gpu_bb_preconditioner: plan.gpu_bb_preconditioner,
+            preconditioned_algorithm_is_pgbb: plan.gpu_bb_preconditioner.is_some()
+                && plan.relaxation.as_ref().is_some_and(|control| {
+                    control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+                }),
+            integrator: plan
+                .integrator
+                .unwrap_or(fullmag_ir::IntegratorChoice::Heun),
+            fe_order: plan.fe_order,
+            node_count: plan.mesh.nodes.len(),
+            cell_count: plan.mesh.cell_count(),
+            enable_exchange: plan.enable_exchange,
+            enable_demag: plan.enable_demag,
+            demag_realization: plan.demag_realization,
+            use_consistent_mass: plan.use_consistent_mass,
+            ms_bits: plan.material.saturation_magnetisation.to_bits(),
+            a_bits: plan.material.exchange_stiffness.to_bits(),
+            alpha_bits: plan.material.damping.to_bits(),
+            gamma_bits: plan.gyromagnetic_ratio.to_bits(),
+            ku1_bits: plan.material.uniaxial_anisotropy.map(f64::to_bits),
+            ku2_bits: plan.material.uniaxial_anisotropy_k2.map(f64::to_bits),
+            kc1_bits: plan.material.cubic_anisotropy_kc1.map(f64::to_bits),
+            d_interfacial_bits: plan.interfacial_dmi.map(f64::to_bits),
+            d_rotated_bits: plan.rotated_interfacial_dmi.map(f64::to_bits),
+            d_bulk_bits: plan.bulk_dmi.map(f64::to_bits),
+            has_magnetoelastic: plan.magnetoelastic.is_some(),
+            has_oersted: plan.has_oersted_cylinder
+                || plan
+                    .oersted_field_xyz
+                    .as_ref()
+                    .is_some_and(|values| !values.is_empty()),
+            has_spin_torque: plan.spin_torque_contract.is_some()
+                || has_zhang_li_stt(plan)
+                || has_slonczewski_stt(plan),
+        }
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+pub(crate) struct PersistentNativeFemSession {
+    backend: Option<NativeFemBackend>,
+    key: Option<NativeFemSessionKey>,
+    resident_magnetization: Option<Vec<[f64; 3]>>,
+    stats: PersistentNativeFemSessionStats,
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn persistent_fem_plan_for_engine(
+    engine: crate::dispatch::FemEngine,
+    plan: &fullmag_ir::FemPlanIR,
+) -> Result<fullmag_ir::FemPlanIR, RunError> {
+    let mut runtime_plan = plan.clone();
+    if let Some(element_markers) = normalized_native_runtime_element_markers(&runtime_plan)? {
+        if runtime_plan.ms_element_field.is_none() {
+            runtime_plan.mesh.element_markers = element_markers;
+        }
+    }
+    if runtime_plan.gpu_device_index.is_none() {
+        runtime_plan.gpu_device_index =
+            crate::solver_runtime::selection::fallback_runtime_gpu_index("fem")
+                .and_then(|index| i32::try_from(index).ok());
+    }
+    match engine {
+        crate::dispatch::FemEngine::CpuNative => {
+            if runtime_plan.mfem_device_string.is_none() {
+                runtime_plan.mfem_device_string = Some("cpu".to_string());
+            }
+        }
+        crate::dispatch::FemEngine::NativeGpu => {
+            if runtime_plan.mfem_device_string.is_none() {
+                let mfem_device = std::env::var("FULLMAG_FEM_MFEM_DEVICE")
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| native_fem_mfem_device_string_requests_gpu(value))
+                    .unwrap_or_else(|| "cuda".to_string());
+                runtime_plan.mfem_device_string = Some(mfem_device);
+            }
+        }
+    }
+    validate_persistent_fem_initial_magnetization(&runtime_plan)?;
+    Ok(runtime_plan)
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn validate_persistent_fem_initial_magnetization(
+    plan: &fullmag_ir::FemPlanIR,
+) -> Result<(), RunError> {
+    let node_count = plan.mesh.nodes.len();
+    if !plan.mesh.element_markers.is_empty()
+        && plan.mesh.element_markers.len() != plan.mesh.cell_count()
+    {
+        return Err(RunError {
+            message: format!(
+                "invalid FEM plan: element marker count {} does not match element count {}",
+                plan.mesh.element_markers.len(),
+                plan.mesh.cell_count()
+            ),
+        });
+    }
+    if plan.initial_magnetization.len() != node_count {
+        return Err(RunError {
+            message: format!(
+                "invalid FEM plan: initial_magnetization has {} vectors but mesh has {} nodes",
+                plan.initial_magnetization.len(),
+                node_count
+            ),
+        });
+    }
+    let mut active_nodes = vec![plan.mesh.element_markers.is_empty(); node_count];
+    for cell in plan.mesh.cells.iter() {
+        if !plan.mesh.element_markers.is_empty() && plan.mesh.element_markers[cell.ordinal] == 0 {
+            continue;
+        }
+        for node in cell.nodes {
+            let node = *node as usize;
+            if node >= node_count {
+                return Err(RunError {
+                    message: format!(
+                        "invalid FEM plan: element {} references node {} outside mesh node count {}",
+                        cell.global_ordinal, node, node_count
+                    ),
+                });
+            }
+            active_nodes[node] = true;
+        }
+    }
+    for (node, (active, value)) in active_nodes
+        .iter()
+        .zip(plan.initial_magnetization.iter())
+        .enumerate()
+    {
+        if !*active {
+            continue;
+        }
+        let norm2 = value[0] * value[0] + value[1] * value[1] + value[2] * value[2];
+        if !(norm2 > 0.0) || !norm2.is_finite() {
+            return Err(RunError {
+                message: format!(
+                    "invalid FEM plan: active magnetic node {} has zero or invalid initial magnetization {:?}",
+                    node, value
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn persistent_fem_execution_mode(plan: &fullmag_ir::FemPlanIR) -> &'static str {
+    if !native_fem_plan_requests_gpu_mfem_device(plan) {
+        "cpu_native"
+    } else if std::env::var("FULLMAG_FEM_GPU_DEMAG_MODE")
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "hybrid_cpu_poisson" | "hybrid" | "compat"
+            )
+        })
+    {
+        "hybrid_legacy_sparse"
+    } else {
+        "all_in_gpu_legacy_sparse"
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn persistent_fem_execution_engine(plan: &fullmag_ir::FemPlanIR) -> &'static str {
+    if native_fem_plan_requests_gpu_mfem_device(plan) {
+        fullmag_engine::fem::FemBackendId::GpuNative.provenance_name()
+    } else {
+        fullmag_engine::fem::FemBackendId::CpuNative.provenance_name()
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn persistent_fem_gpu_rk_plan_is_strict_device_resident(
+    gpu_rk_plan: &NativeFemGpuRkPlanInfo,
+) -> bool {
+    gpu_rk_plan.exchange_only_enabled
+        && gpu_rk_plan.stage_exchange_device_resident
+        && gpu_rk_plan.uses_gpu_poisson
+        && matches!(
+            gpu_rk_plan.demag_operator_mode.as_str(),
+            "device_hypre_poisson" | "device_hypre_fem_bem"
+        )
+        && gpu_rk_plan.hypre_execution_policy == "device"
+        && gpu_rk_plan.demag_residency == "device"
+        && matches!(
+            gpu_rk_plan.exchange_operator_mode.as_str(),
+            "legacy_sparse_gpu" | "partial_assembly_gpu"
+        )
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+impl PersistentNativeFemSession {
+    pub(crate) fn new() -> Self {
+        Self {
+            backend: None,
+            key: None,
+            resident_magnetization: None,
+            stats: PersistentNativeFemSessionStats::default(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.backend = None;
+        self.key = None;
+        self.resident_magnetization = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> PersistentNativeFemSessionStats {
+        self.stats
+    }
+
+    pub(crate) fn is_eligible(plan: &fullmag_ir::FemPlanIR) -> bool {
+        plan.precision == fullmag_ir::ExecutionPrecision::Double
+            && plan.spin_transport_plans.is_empty()
+            && plan.charge_transport_plans.is_empty()
+            && plan.frozen_spins.is_none()
+            && !plan_requests_stage_oersted_callback(plan)
+            && !plan_requests_stage_transport_callback(plan)
+            && plan.mesh.periodic_node_pairs.is_empty()
+            && plan.mesh.periodic_boundary_pairs.is_empty()
+            && plan.field_drives.is_empty()
+            && plan.solved_antenna_drive_bases.is_empty()
+            && plan.antenna_zeeman_masks.is_empty()
+            && plan.mask_field_term_bases.is_empty()
+            && plan.current_modules.is_empty()
+            && plan.temperature.unwrap_or(0.0) <= 0.0
+            && plan.thermal_seed_config.is_none()
+            && plan.time_stage.waveform_origin_time_s() == plan.time_stage.start_time_s
+    }
+
+    pub(crate) fn execute_relax_with_context<'a>(
+        &mut self,
+        engine_kind: crate::fem::engine::FemEngineKind,
+        plan: &fullmag_ir::FemPlanIR,
+        stage_context: &crate::types::FemStageExecutionContext,
+        until_seconds: f64,
+        mut live: Option<crate::types::LiveStepConsumer<'a>>,
+        execution_mode: fullmag_ir::ExecutionMode,
+    ) -> Result<crate::types::ExecutedRun, RunError> {
+        crate::fem::relax::algorithm::check_algorithm_support(plan.relaxation.as_ref(), engine_kind)?;
+        let engine = match engine_kind {
+            crate::fem::engine::FemEngineKind::CpuNative => crate::dispatch::FemEngine::CpuNative,
+            crate::fem::engine::FemEngineKind::NativeGpu => crate::dispatch::FemEngine::NativeGpu,
+        };
+        #[cfg(not(feature = "fem-gpu"))]
+        if engine == crate::dispatch::FemEngine::NativeGpu {
+            return Err(RunError {
+                message:
+                    "native FEM GPU execution requires a runner built with the 'fem-gpu' feature"
+                        .to_string(),
+            });
+        }
+        if until_seconds <= 0.0 {
+            return Err(RunError {
+                message: "until_seconds must be positive".to_string(),
+            });
+        }
+
+        let runtime_plan = persistent_fem_plan_for_engine(engine, plan)?;
+        if runtime_plan.gpu_bb_preconditioner.is_some()
+            && (!native_fem_plan_requests_gpu_mfem_device(&runtime_plan)
+                || !runtime_plan.relaxation.as_ref().is_some_and(|control| {
+                    control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+                }))
+        {
+            return Err(RunError {
+                message: "gpu_bb_preconditioner requires GPU projected_gradient_bb execution"
+                    .to_string(),
+            });
+        }
+
+        let fem_mesh_generation_id = stage_context.generation_id();
+        let native_relaxation_step =
+            crate::fem::relax::algorithm::native_step_control(runtime_plan.relaxation.as_ref());
+        let time_events = crate::time_events::build_native_fem_stage_event_schedule(
+            &runtime_plan.field_drives,
+            &runtime_plan.solved_antenna_drive_bases,
+            0.0,
+            until_seconds,
+            &[],
+            crate::schedules::OUTPUT_TIME_TOLERANCE,
+            native_relaxation_step.is_none(),
+        );
+        let mut field_schedules = Vec::new();
+        let needs_initial_snapshot = live
+            .as_ref()
+            .is_some_and(|consumer| consumer.initial_snapshot)
+            || native_relaxation_step.is_some();
+        let eager_initial_effective_field = needs_initial_snapshot
+            && runtime_plan.time_stage.waveform_origin_time_s()
+                == runtime_plan.time_stage.start_time_s;
+        let native_execution_mode = persistent_fem_execution_mode(&runtime_plan);
+        if execution_mode == fullmag_ir::ExecutionMode::Strict
+            && engine == crate::dispatch::FemEngine::NativeGpu
+            && native_execution_mode != "all_in_gpu_legacy_sparse"
+        {
+            return Err(RunError {
+                message: format!(
+                    "strict native FEM GPU preflight rejected a non-device-resident plan \
+                     (native_execution_mode={}, \
+                     preflight_reason=fem_gpu_strict_preflight_device_residency_unmet)",
+                    native_execution_mode,
+                ),
+            });
+        }
+
+        let key = NativeFemSessionKey::from_plan(engine, execution_mode, &runtime_plan);
+        let existing_backend = if self.key.as_ref() == Some(&key) {
+            self.backend.take()
+        } else {
+            self.clear();
+            None
+        };
+        let mut reused_backend = false;
+        let mut reused_without_upload = false;
+        let mut backend = if let Some(mut backend) = existing_backend {
+            let resident = self.resident_magnetization.take();
+            self.key = None;
+            backend.reconfigure_hysteresis_stage(&runtime_plan)?;
+            let needs_upload =
+                resident.as_deref() != Some(runtime_plan.initial_magnetization.as_slice());
+            if needs_upload {
+                backend.upload_magnetization(&runtime_plan.initial_magnetization)?;
+                self.stats.magnetization_upload_count += 1;
+            } else {
+                self.stats.magnetization_upload_skipped_count += 1;
+                reused_without_upload = true;
+            }
+            self.stats.reuse_count += 1;
+            reused_backend = true;
+            backend
+        } else {
+            self.clear();
+            let mut backend = match engine {
+                crate::dispatch::FemEngine::CpuNative => {
+                    NativeFemBackend::create_cpu_with_initial_effective_field(
+                        &runtime_plan,
+                        eager_initial_effective_field,
+                    )?
+                }
+                crate::dispatch::FemEngine::NativeGpu => {
+                    NativeFemBackend::create_with_initial_effective_field(
+                        &runtime_plan,
+                        eager_initial_effective_field,
+                    )?
+                }
+            };
+            if engine == crate::dispatch::FemEngine::NativeGpu {
+                backend.set_gpu_execution_request(
+                    execution_mode == fullmag_ir::ExecutionMode::Strict,
+                )?;
+            }
+            self.stats.create_count += 1;
+            self.stats.magnetization_upload_count += 1;
+            backend
+        };
+
+        let gpu_rk_plan_info = backend.gpu_rk_plan_info()?;
+        if execution_mode == fullmag_ir::ExecutionMode::Strict
+            && engine == crate::dispatch::FemEngine::NativeGpu
+        {
+            if !crate::dispatch::native_fem_gpu_rk_plan_is_device_resident_for_plan(
+                &runtime_plan,
+                &gpu_rk_plan_info,
+            ) {
+                return Err(RunError {
+                    message: format!(
+                        "strict native FEM GPU preflight rejected a non-device-resident plan \
+                         (native_execution_mode={}, gpu_rk_exchange_only_enabled={}, \
+                         stage_exchange_device_resident={}, fem_exchange_operator_mode={}, \
+                         uses_gpu_poisson={}, fem_demag_operator_mode={}, hypre_execution_policy={}, \
+                         demag_residency={}, gpu_rk_block_reason={}, \
+                         preflight_reason=fem_gpu_strict_preflight_device_residency_unmet)",
+                        native_execution_mode,
+                        gpu_rk_plan_info.exchange_only_enabled,
+                        gpu_rk_plan_info.stage_exchange_device_resident,
+                        gpu_rk_plan_info.exchange_operator_mode,
+                        gpu_rk_plan_info.uses_gpu_poisson,
+                        gpu_rk_plan_info.demag_operator_mode,
+                        gpu_rk_plan_info.hypre_execution_policy,
+                        gpu_rk_plan_info.demag_residency,
+                        if gpu_rk_plan_info.reason.is_empty() {
+                            "none"
+                        } else {
+                            gpu_rk_plan_info.reason.as_str()
+                        }
+                    ),
+                });
+            }
+            backend.validate_strict_gpu_rk_plan()?;
+        }
+        if !reused_backend {
+            backend.begin_stage_with_waveform_origin(
+                runtime_plan.time_stage.start_time_s,
+                runtime_plan.time_stage.waveform_origin_time_s(),
+            )?;
+        }
+        let device_info = backend.device_info()?;
+        let gpu_state_info = backend.gpu_state_info()?;
+        if engine == crate::dispatch::FemEngine::NativeGpu && !gpu_rk_plan_info.exchange_only_enabled
+        {
+            return Err(RunError {
+                message: format!(
+                    "native FEM GPU execution was selected, but the native GPU RK plan is disabled: {} (fallback_reason=gpu_rk_plan_disabled)",
+                    if gpu_rk_plan_info.reason.is_empty() {
+                        "unspecified prerequisite failure"
+                    } else {
+                        gpu_rk_plan_info.reason.as_str()
+                    }
+                ),
+            });
+        }
+        if crate::solver_runtime::selection::all_in_gpu_fem_required()
+            && (native_execution_mode != "all_in_gpu_legacy_sparse"
+                || !persistent_fem_gpu_rk_plan_is_strict_device_resident(&gpu_rk_plan_info))
+        {
+            return Err(RunError {
+                message: format!(
+                    "ALL_IN_GPU FEM was requested, but native FEM runtime is not all-in GPU \
+                     (execution_mode={}, gpu_rk_exchange_only_enabled={}, \
+                     stage_exchange_device_resident={}, fem_exchange_operator_mode={}, \
+                     uses_gpu_poisson={}, fem_demag_operator_mode={}, hypre_execution_policy={}, \
+                     demag_residency={}, gpu_rk_block_reason={}, fallback_reason=all_in_gpu_contract_unmet)",
+                    native_execution_mode,
+                    gpu_rk_plan_info.exchange_only_enabled,
+                    gpu_rk_plan_info.stage_exchange_device_resident,
+                    gpu_rk_plan_info.exchange_operator_mode,
+                    gpu_rk_plan_info.uses_gpu_poisson,
+                    gpu_rk_plan_info.demag_operator_mode,
+                    gpu_rk_plan_info.hypre_execution_policy,
+                    gpu_rk_plan_info.demag_residency,
+                    if gpu_rk_plan_info.reason.is_empty() {
+                        "none"
+                    } else {
+                        gpu_rk_plan_info.reason.as_str()
+                    }
+                ),
+            });
+        }
+
+        let execution_engine = persistent_fem_execution_engine(&runtime_plan);
+        let node_count = runtime_plan.mesh.nodes.len();
+        let initial_magnetization = if reused_without_upload {
+            runtime_plan.initial_magnetization.clone()
+        } else {
+            backend.copy_m(node_count)?
+        };
+        let timestep_policy = if native_relaxation_step.is_some() {
+            None
+        } else {
+            Some(crate::resolve_timestep_policy(
+                runtime_plan.integrator,
+                runtime_plan.fixed_timestep,
+                runtime_plan.adaptive_timestep.as_ref(),
+                if native_fem_plan_requests_gpu_mfem_device(&runtime_plan) {
+                    crate::types::TimestepExecutionLane::fem_gpu(runtime_plan.precision)
+                } else {
+                    crate::types::TimestepExecutionLane::fem_cpu(runtime_plan.precision)
+                },
+            )?)
+        };
+        let dt_is_fixed = runtime_plan.fixed_timestep.is_some();
+        let mut steps = Vec::new();
+        let current_stats = if needs_initial_snapshot {
+            let mut stats = backend.snapshot_step_stats(node_count)?;
+            crate::fem::relax::scalars::ensure_fem_object_scalars(&mut stats, &runtime_plan);
+            stats
+        } else {
+            StepStats::default()
+        };
+        let initial_stats = needs_initial_snapshot.then_some(&current_stats);
+        let resolved_demag = runtime_plan
+            .demag_realization
+            .unwrap_or(fullmag_ir::ResolvedFemDemagIR::PoissonRobin);
+        let mut provenance = crate::types::ExecutionProvenance {
+            execution_engine: execution_engine.to_string(),
+            precision: match runtime_plan.precision {
+                fullmag_ir::ExecutionPrecision::Single => "single".to_string(),
+                fullmag_ir::ExecutionPrecision::Double => "double".to_string(),
+            },
+            demag_operator_kind: if runtime_plan.enable_demag {
+                Some(resolved_demag.provenance_name().to_string())
+            } else {
+                None
+            },
+            fft_backend: None,
+            device_name: Some(device_info.name.clone()),
+            compute_capability: Some(device_info.compute_capability.clone()),
+            cuda_driver_version: Some(device_info.driver_version),
+            cuda_runtime_version: Some(device_info.runtime_version),
+            requested_integrator: runtime_plan
+                .integrator
+                .map(|integrator| format!("{integrator:?}")),
+            resolved_integrator: runtime_plan
+                .integrator
+                .map(|integrator| format!("{integrator:?}")),
+            requested_demag_realization: runtime_plan
+                .demag_realization
+                .map(|r| r.provenance_name().to_string()),
+            resolved_demag_realization: if runtime_plan.enable_demag {
+                Some(resolved_demag.provenance_name().to_string())
+            } else {
+                None
+            },
+            timestep_policy,
+            executed_physics_kinds: if native_relaxation_step.is_none()
+                && runtime_plan.spin_torque_contract.is_some()
+            {
+                vec!["spin_torque".to_string()]
+            } else {
+                Vec::new()
+            },
+            dt_policy: None,
+            mfem_device: runtime_plan.mfem_device_string.clone(),
+            demag_refresh_interval_s: runtime_plan
+                .field_refresh
+                .as_ref()
+                .and_then(|policy| policy.demag_interval_s),
+            fem_assembly_mode: Some("legacy_sparse".to_string()),
+            requested_cpu_threads: None,
+            resolved_cpu_threads: None,
+            requested_fem_omp_threads: initial_stats.and_then(|stats| {
+                (stats.requested_fem_omp_threads > 0)
+                    .then_some(stats.requested_fem_omp_threads as u32)
+            }),
+            effective_fem_omp_threads: initial_stats.and_then(|stats| {
+                (stats.effective_fem_omp_threads > 0)
+                    .then_some(stats.effective_fem_omp_threads as u32)
+            }),
+            fem_poisson_demag: crate::dispatch::fem_poisson_demag_provenance(
+                &runtime_plan,
+                initial_stats,
+            ),
+            fem_bem_demag: if runtime_plan.demag_realization
+                == Some(fullmag_ir::ResolvedFemDemagIR::FredkinKoehler)
+            {
+                backend
+                    .demag_fem_bem_provenance()?
+                    .map(|value| value.into_provenance())
+            } else {
+                None
+            },
+            ..Default::default()
+        };
+        crate::relaxation::apply_energy_minimizer_provenance(
+            &mut provenance,
+            runtime_plan.relaxation.as_ref(),
+        );
+        crate::relaxation::apply_fem_direct_minimizer_policy_provenance(
+            &mut provenance,
+            runtime_plan.relaxation.as_ref(),
+            execution_engine == "fem_native_gpu",
+            runtime_plan.gpu_bb_preconditioner,
+        );
+        crate::fem::relax::llg_overdamped::fill_provenance(&mut provenance, &runtime_plan);
+        if native_relaxation_step.is_some() {
+            provenance.energy_minimizer_realization =
+                runtime_plan.relaxation.as_ref().and_then(|control| {
+                    crate::relaxation::native_direct_minimizer_realization(
+                        control.algorithm,
+                        provenance.execution_engine == "fem_native_gpu",
+                    )
+                    .map(str::to_string)
+                });
+        } else if crate::fem::relax::llg_overdamped::uses_pure_damping(&runtime_plan) {
+            provenance.energy_minimizer_realization =
+                Some(crate::relaxation::NATIVE_LLG_TIME_INTEGRATOR_REALIZATION.into());
+        }
+        crate::dispatch::apply_native_fem_runtime_contract(
+            &mut provenance,
+            &runtime_plan,
+            initial_stats,
+            Some(&gpu_state_info),
+            Some(&gpu_rk_plan_info),
+        );
+        let gpu_demag_provenance = backend.gpu_demag_linear_solver_provenance()?;
+        crate::dispatch::apply_native_fem_gpu_demag_linear_solver_provenance(
+            &mut provenance,
+            Some(gpu_demag_provenance.requested_strategy),
+            gpu_demag_provenance.resolved_linear_solver,
+            gpu_demag_provenance.fallback_reason,
+        );
+        if execution_engine == "fem_native_gpu"
+            && runtime_plan.relaxation.as_ref().is_some_and(|control| {
+                control.algorithm == fullmag_ir::RelaxationAlgorithmIR::ProjectedGradientBb
+            })
+        {
+            let bb_status = backend.gpu_bb_preconditioner_status()?;
+            crate::relaxation::apply_native_fem_gpu_bb_preconditioner_runtime_provenance(
+                &mut provenance,
+                Some(bb_status.requested_policy),
+                bb_status.resolved_enabled,
+                &bb_status.solver_kind,
+                &bb_status.preconditioner_kind,
+                bb_status.fallback_reason.as_deref(),
+            );
+        }
+        if execution_mode == fullmag_ir::ExecutionMode::Strict
+            && execution_engine == "fem_native_gpu"
+        {
+            let build_info = strict_gpu_runtime_build_info()?;
+            provenance.mfem_version = Some(build_info.mfem_version);
+            provenance.hypre_version = Some(build_info.hypre_version);
+        }
+
+        let llg_initial_dt = provenance
+            .timestep_policy
+            .as_ref()
+            .map(|policy| policy.initial_dt());
+        let mut artifacts = crate::artifact_pipeline::ArtifactRecorder::in_memory(provenance);
+        if native_relaxation_step.is_some() && current_stats.step == 0 {
+            artifacts.record_scalar(&current_stats)?;
+        }
+
+        let latest_stats: Option<StepStats>;
+        let terminal_stats: Option<StepStats>;
+        let mut energy_plateau = crate::relaxation::RelaxationEnergyPlateauWindow::default();
+        let backend_completion: Option<fullmag_ir::StageCompletionIR>;
+        let last_preview_revision: Option<u64> = None;
+        let cancelled: bool;
+        let paused: bool;
+        let preview_handoff: crate::fem::relax::preview::FemPreviewHandoff;
+
+        let requires_gpu_execution_receipt = native_relaxation_step.is_none()
+            || native_relaxation_step.is_some_and(|control| {
+                crate::fem::relax::algorithm::is_direct_minimizer(control.algorithm)
+            });
+        if let Some(native_step_control) = native_relaxation_step {
+            let outcome = crate::fem::relax::direct_minimizer::execute_direct_minimizer(
+                &mut backend,
+                engine,
+                &runtime_plan,
+                &fem_mesh_generation_id,
+                node_count,
+                native_step_control,
+                current_stats,
+                live.as_mut(),
+                &mut artifacts,
+                &mut steps,
+                last_preview_revision,
+            )?;
+            latest_stats = outcome.latest_stats;
+            terminal_stats = outcome.terminal_stats;
+            backend_completion = outcome.backend_completion;
+            cancelled = outcome.cancelled;
+            paused = outcome.paused;
+            preview_handoff = outcome.preview_handoff;
+        } else {
+            let dt = llg_initial_dt.expect("LLG execution requires a resolved timestep policy");
+            let outcome = crate::fem::relax::llg_overdamped::execute_llg_overdamped(
+                &mut backend,
+                engine,
+                &runtime_plan,
+                &fem_mesh_generation_id,
+                runtime_plan.time_stage.start_time_s + until_seconds,
+                &time_events
+                    .as_ref()
+                    .expect("physical-time FEM relaxation requires an event schedule")
+                    .times_s,
+                node_count,
+                dt,
+                dt_is_fixed,
+                current_stats,
+                live.as_mut(),
+                &mut artifacts,
+                &mut steps,
+                &mut energy_plateau,
+                &mut field_schedules,
+                last_preview_revision,
+            )?;
+            latest_stats = outcome.latest_stats;
+            terminal_stats = None;
+            backend_completion = outcome.backend_completion;
+            cancelled = outcome.cancelled;
+            paused = outcome.paused;
+            preview_handoff = outcome.preview_handoff;
+        }
+
+        let executed = crate::fem::relax::finalize::finalize_native_fem_relaxation(
+            &mut backend,
+            engine,
+            &runtime_plan,
+            &fem_mesh_generation_id,
+            node_count,
+            initial_magnetization,
+            field_schedules,
+            live.as_mut(),
+            artifacts,
+            steps,
+            crate::fem::relax::finalize::NativeFemRelaxationFinalization {
+                latest_stats,
+                terminal_stats,
+                backend_completion,
+                cancelled,
+                paused,
+                preview_handoff,
+                fem_gpu_receipt_request: requires_gpu_execution_receipt.then(|| {
+                    if execution_mode == fullmag_ir::ExecutionMode::Strict {
+                        "strict_device".to_string()
+                    } else if native_execution_mode == "hybrid_legacy_sparse" {
+                        "hybrid".to_string()
+                    } else {
+                        "gpu".to_string()
+                    }
+                }),
+            },
+        )?;
+        self.resident_magnetization = Some(executed.result.final_magnetization.clone());
+        self.key = Some(key);
+        self.backend = Some(backend);
+        Ok(executed)
+    }
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
@@ -11784,29 +12757,96 @@ mod tests {
     #[test]
     fn managed_openmpi_defaults_use_isolated_single_rank_launch() {
         let source = include_str!("native_fem.rs");
+        let prod_source = source
+            .split("\nmod tests {")
+            .next()
+            .expect("production native_fem source before mod tests");
 
         assert!(
-            source.contains("set_env_if_missing(\"OMPI_MCA_ess\", \"singleton\")")
-                && source.contains("set_env_if_missing(\"OMPI_MCA_plm\", \"isolated\")")
-                && source.contains("set_env_if_missing(\"OMPI_MCA_pmix\", \"isolated\")"),
-            "managed native FEM OpenMPI setup must use singleton/isolated launch components"
+            !prod_source.contains("std::env::set_var")
+                && !prod_source.contains("std::env::remove_var"),
+            "production native_fem.rs must not mutate process-global env via std::env::set_var/remove_var"
         );
         assert!(
-            source.contains("set_env_if_missing(\"OMPI_MCA_ras\", \"simulator\")")
-                && source.contains("set_env_if_missing(\"OMPI_MCA_rmaps\", \"seq\")")
-                && source.contains("set_env_if_missing(\"OMPI_MCA_routed\", \"direct\")"),
-            "managed native FEM OpenMPI setup must avoid distributed host discovery for single-rank runs"
+            prod_source.contains("ffi::fullmag_fem_configure_managed_openmpi_v1("),
+            "managed OpenMPI configuration must pass explicit defaults across the native C ABI"
+        );
+
+        let unique = format!(
+            "fullmag_openmpi_defaults_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let ompi_help = root.join("openmpi/share/openmpi/help-mpi-runtime.txt");
+        let pmix_help = root.join("lib/pmix2/share/pmix/help-pmix-runtime.txt");
+        std::fs::create_dir_all(ompi_help.parent().expect("ompi parent"))
+            .expect("create fake openmpi dir");
+        std::fs::create_dir_all(pmix_help.parent().expect("pmix parent"))
+            .expect("create fake pmix dir");
+        std::fs::write(&ompi_help, "ok").expect("write ompi sentinel");
+        std::fs::write(&pmix_help, "ok").expect("write pmix sentinel");
+
+        let defaults: std::collections::BTreeMap<&'static str, String> =
+            super::managed_openmpi_defaults_for_root(&root, |_| false)
+                .into_iter()
+                .collect();
+        assert_eq!(defaults.get("OMPI_MCA_ess").map(String::as_str), Some("singleton"));
+        assert_eq!(defaults.get("OMPI_MCA_plm").map(String::as_str), Some("isolated"));
+        assert_eq!(defaults.get("OMPI_MCA_pmix").map(String::as_str), Some("isolated"));
+        assert_eq!(defaults.get("OMPI_MCA_ras").map(String::as_str), Some("simulator"));
+        assert_eq!(defaults.get("OMPI_MCA_rmaps").map(String::as_str), Some("seq"));
+        assert_eq!(defaults.get("OMPI_MCA_routed").map(String::as_str), Some("direct"));
+        assert_eq!(defaults.get("OMPI_MCA_oob").map(String::as_str), Some("tcp"));
+        assert_eq!(
+            defaults.get("OMPI_MCA_oob_tcp_if_include").map(String::as_str),
+            Some("lo")
+        );
+        assert_eq!(
+            defaults.get("PMIX_MCA_ptl_tcp_if_include").map(String::as_str),
+            Some("lo")
+        );
+
+        let overridden: std::collections::BTreeMap<&'static str, String> =
+            super::managed_openmpi_defaults_for_root(&root, |key| {
+                matches!(
+                    key,
+                    "OMPI_MCA_ess" | "OMPI_MCA_oob_tcp_if_exclude" | "PMIX_MCA_ptl_tcp_if_exclude"
+                )
+            })
+            .into_iter()
+            .collect();
+        assert!(!overridden.contains_key("OMPI_MCA_ess"));
+        assert!(!overridden.contains_key("OMPI_MCA_oob_tcp_if_include"));
+        assert!(!overridden.contains_key("PMIX_MCA_ptl_tcp_if_include"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_fem_gpu_h_ant_preview_uses_cheap_current_time_abi() {
+        let gpu_preview = include_str!("interactive_runtime/fem/gpu.rs");
+        let header = include_str!("../../../native/include/fullmag_fem.h");
+        let api = include_str!("../../../backends/fem/src/api.cpp");
+
+        assert!(
+            header.contains("fullmag_fem_backend_current_time(")
+                && api.contains("int fullmag_fem_backend_current_time(")
+                && api.contains("*out_time_seconds = handle->context.state.current_time;"),
+            "native FEM C ABI must expose a zero-sync host current_time getter"
+        );
+        let preview_block = source_block(
+            gpu_preview,
+            "pub(crate) fn snapshot_preview(",
+            "\n    pub(crate) fn snapshot_step_stats(",
         );
         assert!(
-            source.contains("configure_openmpi_loopback_oob_if_missing()")
-                && source.contains("set_env_if_missing(\"OMPI_MCA_oob\", \"tcp\")")
-                && source.contains(&format!("{}{}", "OMPI_MCA_oob", "_tcp_if_include")),
-            "managed native FEM OpenMPI setup must retain OpenMPI loopback OOB fallback"
-        );
-        assert!(
-            source.contains("configure_pmix_loopback_ptl_if_missing()")
-                && source.contains(&format!("{}{}", "PMIX_MCA_ptl", "_tcp_if_include")),
-            "managed native FEM OpenMPI setup must retain PMIx loopback PTL fallback"
+            preview_block.contains("self.backend.current_time()?")
+                && !preview_block.contains("snapshot_step_stats"),
+            "FEM GPU live H_ant preview must read scalar current_time instead of snapshot_step_stats"
         );
     }
 
@@ -12655,7 +13695,10 @@ mod tests {
         let oersted_evaluations = oersted["evaluate_count"]
             .as_u64()
             .expect("adaptive Oersted evaluate count");
-        assert_eq!(solve_count, oersted_evaluations);
+        assert!(
+            solve_count >= 1 && solve_count <= oersted_evaluations,
+            "shared M2 evaluator should solve at least once and reuse cached evaluations across identical (m, t) stages (solve_count={solve_count}, oersted_evaluations={oersted_evaluations})"
+        );
         assert!(cache_hits >= oersted_evaluations);
         assert_eq!(transport["shared_evaluator"], oersted["shared_evaluator"]);
     }
@@ -12748,7 +13791,10 @@ mod tests {
             let evaluations = oersted["evaluate_count"]
                 .as_u64()
                 .unwrap_or_else(|| panic!("{integrator:?} Oersted evaluate count"));
-            assert_eq!(solve_count, evaluations, "{integrator:?}");
+            assert!(
+                solve_count >= 1 && solve_count <= evaluations,
+                "{integrator:?}: shared M2 evaluator should solve at least once and reuse cached evaluations (solve_count={solve_count}, evaluations={evaluations})"
+            );
             assert!(cache_hits >= evaluations, "{integrator:?}");
             assert_eq!(
                 transport["shared_evaluator"], oersted["shared_evaluator"],

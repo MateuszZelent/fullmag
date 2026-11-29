@@ -16,6 +16,7 @@
 #include "gpu/cuda/fields/field_buffer_memory.hpp"
 #include "gpu/cuda/fields/field_buffer_upload.hpp"
 #include "gpu/cuda/integrators/rk/rk_workspace_memory.hpp"
+#include "gpu/cuda/interactions/dmi/dmi_csr_operator.hpp"
 #include "gpu/cuda/interactions/local_interaction_workspace_memory.hpp"
 #include "gpu/cuda/interactions/magnetoelastic/magnetoelastic_memory.hpp"
 #include "gpu/cuda/interactions/magnetoelastic/magnetoelastic_upload.hpp"
@@ -72,6 +73,11 @@ void reset_metadata(FemGpuState &state)
     state.legacy_exchange.cols = 0;
     state.legacy_exchange.nnz = 0;
     state.legacy_exchange.device_bytes = 0;
+    state.dmi_csr = {};
+    state.zhang_li_stencil = {};
+    state.slonczewski_thickness_cache = {};
+    state.regional_drive_cache = {};
+    state.host_download_scratch.clear();
     state.materials.node_count = 0;
     state.mesh_metrics.uploaded = false;
     state.mesh_metrics.node_count = 0;
@@ -81,8 +87,20 @@ void reset_metadata(FemGpuState &state)
     state.mesh_regions.periodic_reduced_node_count = 0;
     state.mesh_regions.stt_active_node_mask = nullptr;
     state.mesh_regions.stt_active_node_count = 0;
+    state.mesh_regions.sot_active_node_mask = nullptr;
+    state.mesh_regions.sot_active_node_count = 0;
     state.mesh_regions.stt_active_element_mask = nullptr;
     state.mesh_regions.stt_active_element_count = 0;
+    state.fields.h_therm_cache_valid = false;
+    state.fields.h_therm_cached_seed = 0;
+    state.fields.h_therm_cached_step_count = 0;
+    state.fields.h_therm_cached_dt = 0.0;
+    state.fields.h_therm_cached_temperature = 0.0;
+    state.fields.h_therm_cached_gamma = 0.0;
+    state.fields.h_therm_cached_damping = 0.0;
+    state.fields.h_therm_cached_use_alpha_field = false;
+    state.fields.h_therm_cached_node_count = 0;
+    state.fields.h_therm_kernel_launches = 0;
     state.magnetoelastic.strain_voigt_len = 0;
     state.magnetoelastic.strain_uploaded = false;
     state.mesh_geometry.element_count = 0;
@@ -102,6 +120,7 @@ void reset_metadata(FemGpuState &state)
     state.demag_poisson.field_only_evaluation_count = 0;
     state.demag_poisson.field_and_energy_evaluation_count = 0;
     gpu_demag_predictor_invalidate(state.demag_poisson.predictor);
+    state.demag_predictor_invalidation_epoch += 1u;
 }
 
 void invalidate_rk_endpoint(FemGpuState &state)
@@ -113,7 +132,40 @@ void invalidate_rk_endpoint(FemGpuState &state)
     state.rk.endpoint_consumed = true;
     state.rk.endpoint_operator_signature = 0;
     gpu_demag_predictor_invalidate(state.demag_poisson.predictor);
+    state.demag_predictor_invalidation_epoch += 1u;
 }
+
+#if FULLMAG_HAS_CUDA_RUNTIME
+bool rebuild_zhang_li_stencil_if_ready(FemGpuState &state, std::string &error)
+{
+    if (!state.lifecycle.allocated ||
+        !state.mesh_geometry.uploaded ||
+        !state.runtime_coefficients.uploaded ||
+        state.mesh_geometry.nodes_xyz == nullptr ||
+        state.mesh_geometry.elements == nullptr ||
+        state.mesh_geometry.magnetic_element_mask == nullptr ||
+        state.materials.ms == nullptr ||
+        state.mesh_geometry.element_count == 0 ||
+        state.lifecycle.node_count == 0) {
+        fullmag_cuda_zhang_li_stencil_destroy(
+            state.zhang_li_stencil,
+            state.lifecycle.device_bytes);
+        return true;
+    }
+    return fullmag_cuda_zhang_li_stencil_build(
+        state.zhang_li_stencil,
+        state.lifecycle.device_bytes,
+        state.mesh_geometry.nodes_xyz,
+        state.mesh_geometry.elements,
+        state.mesh_geometry.magnetic_element_mask,
+        state.mesh_regions.stt_active_element_mask,
+        state.materials.ms,
+        state.reductions.scalar_workspace,
+        state.lifecycle.node_count,
+        state.mesh_geometry.element_count,
+        error);
+}
+#endif
 
 } // namespace
 
@@ -173,6 +225,56 @@ bool gpu_state_upload_magnetization_aos(
     return true;
 }
 
+bool gpu_state_upload_magnetization_aos_packed(
+    FemGpuState &state,
+    const double *m_xyz,
+    uint64_t len,
+    TransferAudit &audit,
+    void *raw_stream,
+    std::string &error)
+{
+    gpu_relax_invalidate_accepted_evaluation(state.relaxation);
+    if (!state.lifecycle.allocated) {
+        return true;
+    }
+    if (m_xyz == nullptr) {
+        error = "FemGpuState magnetization upload received a null pointer";
+        return false;
+    }
+    if (len != state.lifecycle.dof_len) {
+        error = "FemGpuState magnetization upload length mismatch";
+        return false;
+    }
+    if (state.packed_field_download.aos_device == nullptr ||
+        state.packed_field_download.dof_len != state.lifecycle.dof_len) {
+        error = "FemGpuState magnetization packed upload buffer is missing or has the wrong capacity";
+        return false;
+    }
+
+    if (!gpu_component_upload_aos_packed(
+            state.lifecycle,
+            state.magnetization.m,
+            state.packed_field_download.aos_device,
+            state.packed_field_download.dof_len,
+            raw_stream,
+            m_xyz,
+            len,
+            "magnetization",
+            audit,
+            error)) {
+        return false;
+    }
+    state.residency.device_state = FemGpuSyncState::DeviceClean;
+    state.residency.host_state = FemGpuSyncState::HostClean;
+    state.residency.source_of_truth = FULLMAG_FEM_RESIDENCY_HOST_SOURCE_OF_TRUTH;
+    state.rk.fsal_valid = false;
+    invalidate_rk_endpoint(state);
+    state.fields.accepted_observables_valid = false;
+    state.relaxation.nonlinear_cg_direction_valid = false;
+    gpu_relax_note_external_state_change(state.relaxation);
+    return true;
+}
+
 bool gpu_state_download_magnetization_aos(
     FemGpuState &state,
     std::vector<double> &out_m_xyz,
@@ -192,6 +294,35 @@ bool gpu_state_download_magnetization_aos(
             state.magnetization,
             out_m_xyz,
             audit,
+            error)) {
+        return false;
+    }
+
+    state.residency.host_state = FemGpuSyncState::HostClean;
+    return true;
+}
+
+bool gpu_state_download_magnetization_aos_packed(
+    FemGpuState &state,
+    std::vector<double> &out_m_xyz,
+    TransferAudit &audit,
+    void *raw_stream,
+    std::string &error)
+{
+    if (!state.lifecycle.allocated) {
+        return true;
+    }
+    if (state.magnetization.m.x == nullptr || state.magnetization.m.y == nullptr || state.magnetization.m.z == nullptr) {
+        error = "FemGpuState magnetization readback requires allocated device buffers";
+        return false;
+    }
+    if (!gpu_state_download_component_aos_packed(
+            state,
+            state.magnetization.m,
+            out_m_xyz,
+            audit,
+            raw_stream,
+            "magnetization",
             error)) {
         return false;
     }
@@ -325,6 +456,7 @@ bool gpu_state_upload_local_vector_fields_aos(
         return false;
     }
     state.residency.device_state = FemGpuSyncState::DeviceClean;
+    state.fields.h_therm_cache_valid = false;
     state.rk.fsal_valid = false;
     invalidate_rk_endpoint(state);
     return true;
@@ -376,8 +508,14 @@ bool gpu_state_upload_mesh_geometry(
         audit,
         error);
     if (uploaded) {
+        state.slonczewski_thickness_cache.valid = false;
         state.rk.fsal_valid = false;
         invalidate_rk_endpoint(state);
+#if FULLMAG_HAS_CUDA_RUNTIME
+        if (!rebuild_zhang_li_stencil_if_ready(state, error)) {
+            return false;
+        }
+#endif
     }
     return uploaded;
 }
@@ -478,8 +616,15 @@ bool gpu_state_upload_runtime_coefficients(
         audit,
         error);
     if (uploaded) {
+        state.slonczewski_thickness_cache.valid = false;
+        state.fields.h_therm_cache_valid = false;
         state.rk.fsal_valid = false;
         invalidate_rk_endpoint(state);
+#if FULLMAG_HAS_CUDA_RUNTIME
+        if (!rebuild_zhang_li_stencil_if_ready(state, error)) {
+            return false;
+        }
+#endif
     }
     return uploaded;
 }
@@ -514,16 +659,16 @@ bool gpu_state_upload_stt_target_mask(
 
 #if FULLMAG_HAS_CUDA_RUNTIME
     auto &mesh_regions = state.mesh_regions;
-    if (mesh_regions.stt_active_node_mask != nullptr) {
-        const uint64_t old_bytes = mesh_regions.stt_active_node_count;
-        gpu_device_free_u8(mesh_regions.stt_active_node_mask);
-        state.lifecycle.device_bytes =
-            old_bytes <= state.lifecycle.device_bytes
-                ? state.lifecycle.device_bytes - old_bytes
-                : 0;
-        mesh_regions.stt_active_node_count = 0;
-    }
     if (active_node_mask == nullptr) {
+        if (mesh_regions.stt_active_node_mask != nullptr) {
+            const uint64_t old_bytes = mesh_regions.stt_active_node_count;
+            gpu_device_free_u8(mesh_regions.stt_active_node_mask);
+            state.lifecycle.device_bytes =
+                old_bytes <= state.lifecycle.device_bytes
+                    ? state.lifecycle.device_bytes - old_bytes
+                    : 0;
+            mesh_regions.stt_active_node_count = 0;
+        }
         return true;
     }
 
@@ -548,6 +693,14 @@ bool gpu_state_upload_stt_target_mask(
         error = "cudaMemcpy FemGpuState STT target mask host->device failed";
         return false;
     }
+    if (mesh_regions.stt_active_node_mask != nullptr) {
+        const uint64_t old_bytes = mesh_regions.stt_active_node_count;
+        gpu_device_free_u8(mesh_regions.stt_active_node_mask);
+        state.lifecycle.device_bytes =
+            old_bytes <= state.lifecycle.device_bytes
+                ? state.lifecycle.device_bytes - old_bytes
+                : 0;
+    }
     record_host_to_device(audit, active_node_mask_len);
     mesh_regions.stt_active_node_mask = device_mask;
     mesh_regions.stt_active_node_count = active_node_mask_len;
@@ -555,6 +708,89 @@ bool gpu_state_upload_stt_target_mask(
 #else
     (void)audit;
     error = "FEM GPU STT target mask upload requires CUDA runtime support";
+    return false;
+#endif
+}
+
+bool gpu_state_upload_sot_target_mask(
+    FemGpuState &state,
+    const uint8_t *active_node_mask,
+    uint64_t active_node_mask_len,
+    TransferAudit &audit,
+    std::string &error)
+{
+    gpu_relax_invalidate_accepted_evaluation(state.relaxation);
+    if ((active_node_mask == nullptr) != (active_node_mask_len == 0)) {
+        error = "FEM GPU SOT target mask requires a pointer and non-zero length together";
+        return false;
+    }
+    if (active_node_mask_len != 0 &&
+        active_node_mask_len != state.lifecycle.node_count) {
+        error = "FEM GPU SOT target mask length must match FEM node count";
+        return false;
+    }
+    if (active_node_mask_len > std::numeric_limits<size_t>::max()) {
+        error = "FEM GPU SOT target mask is too large for device allocation";
+        return false;
+    }
+    if (!state.lifecycle.allocated) {
+        return true;
+    }
+
+    state.rk.fsal_valid = false;
+    invalidate_rk_endpoint(state);
+
+#if FULLMAG_HAS_CUDA_RUNTIME
+    auto &mesh_regions = state.mesh_regions;
+    if (active_node_mask == nullptr) {
+        if (mesh_regions.sot_active_node_mask != nullptr) {
+            const uint64_t old_bytes = mesh_regions.sot_active_node_count;
+            gpu_device_free_u8(mesh_regions.sot_active_node_mask);
+            state.lifecycle.device_bytes =
+                old_bytes <= state.lifecycle.device_bytes
+                    ? state.lifecycle.device_bytes - old_bytes
+                    : 0;
+            mesh_regions.sot_active_node_count = 0;
+        }
+        return true;
+    }
+
+    uint8_t *device_mask = nullptr;
+    if (!gpu_device_allocate_u8(
+            device_mask,
+            active_node_mask_len,
+            state.lifecycle.device_bytes,
+            error)) {
+        return false;
+    }
+    if (cudaMemcpy(
+            device_mask,
+            active_node_mask,
+            static_cast<size_t>(active_node_mask_len),
+            cudaMemcpyHostToDevice) != cudaSuccess) {
+        gpu_device_free_u8(device_mask);
+        state.lifecycle.device_bytes =
+            active_node_mask_len <= state.lifecycle.device_bytes
+                ? state.lifecycle.device_bytes - active_node_mask_len
+                : 0;
+        error = "cudaMemcpy FemGpuState SOT target mask host->device failed";
+        return false;
+    }
+    if (mesh_regions.sot_active_node_mask != nullptr) {
+        const uint64_t old_bytes = mesh_regions.sot_active_node_count;
+        gpu_device_free_u8(mesh_regions.sot_active_node_mask);
+        state.lifecycle.device_bytes =
+            old_bytes <= state.lifecycle.device_bytes
+                ? state.lifecycle.device_bytes - old_bytes
+                : 0;
+    }
+    record_host_to_device(audit, active_node_mask_len);
+    mesh_regions.sot_active_node_mask = device_mask;
+    mesh_regions.sot_active_node_count = active_node_mask_len;
+    return true;
+#else
+    (void)audit;
+    error = "FEM GPU SOT target mask upload requires CUDA runtime support";
     return false;
 #endif
 }
@@ -599,7 +835,7 @@ bool gpu_state_upload_stt_element_mask(
         mesh_regions.stt_active_element_count = 0;
     }
     if (active_element_mask == nullptr) {
-        return true;
+        return rebuild_zhang_li_stencil_if_ready(state, error);
     }
 
     uint8_t *device_mask = nullptr;
@@ -626,7 +862,7 @@ bool gpu_state_upload_stt_element_mask(
     record_host_to_device(audit, active_element_mask_len);
     mesh_regions.stt_active_element_mask = device_mask;
     mesh_regions.stt_active_element_count = active_element_mask_len;
-    return true;
+    return rebuild_zhang_li_stencil_if_ready(state, error);
 #else
     (void)audit;
     error = "FEM GPU Zhang-Li target element mask upload requires CUDA runtime support";
@@ -1048,6 +1284,10 @@ void gpu_state_destroy(FemGpuState &state)
         state.lifecycle,
         state.legacy_exchange,
         state.mesh_metrics);
+    gpu_dmi_csr_free(state.lifecycle, state.dmi_csr);
+    fullmag_cuda_zhang_li_stencil_destroy(
+        state.zhang_li_stencil,
+        state.lifecycle.device_bytes);
 #endif
     reset_metadata(state);
 }

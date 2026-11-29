@@ -195,19 +195,31 @@ bool same_problem(const oe::Problem &left, const oe::Problem &right) noexcept {
 }
 
 const oe::SolveResult &solve_immutable_snapshot(oe::Problem candidate) {
+    // Preserve a single persistent oe::Solver across calls so its geometry-
+    // keyed FftWorkspace (FFT plans + 3-D Biot-Savart kernel spectra) and
+    // separable unit-source field cache survive stage, time, and envelope
+    // changes.  Allocate next_problem while accepted_problem is still alive so
+    // any non-identical request is guaranteed a distinct address and can never
+    // alias Solver::Impl's trusted pointer fast path.
     struct BoundaryCache {
         std::unique_ptr<oe::Solver> solver;
-        std::unique_ptr<const oe::Problem> problem;
+        std::unique_ptr<const oe::Problem> accepted_problem;
     };
     thread_local BoundaryCache cache;
-    if (!cache.problem || !same_problem(*cache.problem, candidate)) {
-        auto next_problem =
-            std::make_unique<const oe::Problem>(std::move(candidate));
-        auto next_solver = std::make_unique<oe::Solver>();
-        cache.solver = std::move(next_solver);
-        cache.problem = std::move(next_problem);
+    if (!cache.solver) {
+        cache.solver = std::make_unique<oe::Solver>();
     }
-    return cache.solver->solve(*cache.problem);
+    if (cache.accepted_problem &&
+        same_problem(*cache.accepted_problem, candidate)) {
+        return cache.solver->solve(*cache.accepted_problem);
+    }
+    auto next_problem =
+        std::make_unique<const oe::Problem>(std::move(candidate));
+    const oe::SolveResult &result = cache.solver->solve(*next_problem);
+    if (result.ok()) {
+        cache.accepted_problem = std::move(next_problem);
+    }
+    return result;
 }
 
 bool checked_size(std::uint64_t value, std::size_t &output) noexcept {

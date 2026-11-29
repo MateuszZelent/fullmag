@@ -149,6 +149,7 @@ fullmag_fdm_backend *create_backend(
     plan.initial_magnetization_len = m0.size();
     plan.stats_mode = stats_mode;
     plan.adaptive_max_error = adaptive_max_error;
+    plan.adaptive_dt_max = 1.0;
     fullmag_fdm_backend *handle = fullmag_fdm_backend_create(&plan);
     check(handle != nullptr, "backend creation returned null");
     check(fullmag_fdm_backend_last_error(handle) == nullptr,
