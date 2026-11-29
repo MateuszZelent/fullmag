@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 #include <limits>
 #include <string>
+#include <type_traits>
 
 namespace fullmag {
 namespace fdm {
@@ -52,10 +53,13 @@ __global__ void multilayer_exchange_field_kernel(
     uint32_t nz,
     bool periodic_x,
     bool periodic_y,
-    double inv_dx2,
-    double inv_dy2,
-    double inv_dz2,
-    double prefactor)
+    Scalar inv_dx2,
+    Scalar inv_dy2,
+    Scalar inv_dz2,
+    Scalar prefactor,
+    Scalar coeff_x,
+    Scalar coeff_y,
+    Scalar coeff_z)
 {
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -89,23 +93,41 @@ __global__ void multilayer_exchange_field_kernel(
         if (active_mask[zp] == 0) zp = idx;
     }
 
-    const double cx = static_cast<double>(mx[idx]);
-    const double cy = static_cast<double>(my[idx]);
-    const double cz = static_cast<double>(mz[idx]);
+    const Scalar cx = mx[idx];
+    const Scalar cy = my[idx];
+    const Scalar cz = mz[idx];
 
-    const double lap_x = (static_cast<double>(mx[xp]) - 2.0 * cx + static_cast<double>(mx[xm])) * inv_dx2
-        + (static_cast<double>(mx[yp]) - 2.0 * cx + static_cast<double>(mx[ym])) * inv_dy2
-        + (static_cast<double>(mx[zp]) - 2.0 * cx + static_cast<double>(mx[zm])) * inv_dz2;
-    const double lap_y = (static_cast<double>(my[xp]) - 2.0 * cy + static_cast<double>(my[xm])) * inv_dx2
-        + (static_cast<double>(my[yp]) - 2.0 * cy + static_cast<double>(my[ym])) * inv_dy2
-        + (static_cast<double>(my[zp]) - 2.0 * cy + static_cast<double>(my[zm])) * inv_dz2;
-    const double lap_z = (static_cast<double>(mz[xp]) - 2.0 * cz + static_cast<double>(mz[xm])) * inv_dx2
-        + (static_cast<double>(mz[yp]) - 2.0 * cz + static_cast<double>(mz[ym])) * inv_dy2
-        + (static_cast<double>(mz[zp]) - 2.0 * cz + static_cast<double>(mz[zm])) * inv_dz2;
+    if constexpr (std::is_same<Scalar, float>::value) {
+        const float two_cx = 2.0f * cx;
+        const float two_cy = 2.0f * cy;
+        const float two_cz = 2.0f * cz;
+        const float dx_x = (mx[xp] - two_cx) + mx[xm];
+        const float dy_x = (mx[yp] - two_cx) + mx[ym];
+        const float dz_x = (mx[zp] - two_cx) + mx[zm];
+        const float dx_y = (my[xp] - two_cy) + my[xm];
+        const float dy_y = (my[yp] - two_cy) + my[ym];
+        const float dz_y = (my[zp] - two_cy) + my[zm];
+        const float dx_z = (mz[xp] - two_cz) + mz[xm];
+        const float dy_z = (mz[yp] - two_cz) + mz[ym];
+        const float dz_z = (mz[zp] - two_cz) + mz[zm];
+        hx[idx] = fmaf(dz_x, coeff_z, fmaf(dy_x, coeff_y, dx_x * coeff_x));
+        hy[idx] = fmaf(dz_y, coeff_z, fmaf(dy_y, coeff_y, dx_y * coeff_x));
+        hz[idx] = fmaf(dz_z, coeff_z, fmaf(dy_z, coeff_y, dx_z * coeff_x));
+    } else {
+        const double lap_x = (mx[xp] - 2.0 * cx + mx[xm]) * inv_dx2
+            + (mx[yp] - 2.0 * cx + mx[ym]) * inv_dy2
+            + (mx[zp] - 2.0 * cx + mx[zm]) * inv_dz2;
+        const double lap_y = (my[xp] - 2.0 * cy + my[xm]) * inv_dx2
+            + (my[yp] - 2.0 * cy + my[ym]) * inv_dy2
+            + (my[zp] - 2.0 * cy + my[zm]) * inv_dz2;
+        const double lap_z = (mz[xp] - 2.0 * cz + mz[xm]) * inv_dx2
+            + (mz[yp] - 2.0 * cz + mz[ym]) * inv_dy2
+            + (mz[zp] - 2.0 * cz + mz[zm]) * inv_dz2;
 
-    hx[idx] = static_cast<Scalar>(prefactor * lap_x);
-    hy[idx] = static_cast<Scalar>(prefactor * lap_y);
-    hz[idx] = static_cast<Scalar>(prefactor * lap_z);
+        hx[idx] = prefactor * lap_x;
+        hy[idx] = prefactor * lap_y;
+        hz[idx] = prefactor * lap_z;
+    }
 }
 
 bool layer_launch_grid(Context &ctx, uint64_t n, const char *operation, int &grid) {
@@ -159,10 +181,13 @@ void launch_multilayer_exchange_field_impl(Context &ctx, const char *operation) 
             layer.native_grid.nz,
             layer.periodic_x,
             layer.periodic_y,
-            inv_dx2,
-            inv_dy2,
-            inv_dz2,
-            prefactor);
+            static_cast<Scalar>(inv_dx2),
+            static_cast<Scalar>(inv_dy2),
+            static_cast<Scalar>(inv_dz2),
+            static_cast<Scalar>(prefactor),
+            static_cast<Scalar>(prefactor * inv_dx2),
+            static_cast<Scalar>(prefactor * inv_dy2),
+            static_cast<Scalar>(prefactor * inv_dz2));
     }
 
     cudaError_t err = cudaGetLastError();
@@ -172,6 +197,7 @@ void launch_multilayer_exchange_field_impl(Context &ctx, const char *operation) 
         return;
     }
     if (context_end_compute_stream_work(ctx, operation)) {
+        ++ctx.endpoint_field_cache.exchange_evaluation_count;
         fullmag_fdm_note_operator_device_execution(
             ctx, FULLMAG_FDM_OPERATOR_EXCHANGE);
     }

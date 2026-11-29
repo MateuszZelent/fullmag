@@ -297,10 +297,22 @@ bool select_cuda_device_if_requested(Context &ctx) {
 
 bool refresh_multilayer_transaction_observables(
     Context &ctx,
-    bool force_dmi_observable_refresh = false)
+    bool force_dmi_observable_refresh = false,
+    bool allow_endpoint_cache = false)
 {
     ctx.last_error.clear();
-    if (ctx.enable_demag) {
+    const bool skip_demag =
+        allow_endpoint_cache &&
+        ctx.enable_demag &&
+        context_endpoint_fields_are_fresh(ctx, OBSERVABLE_ENDPOINT_H_DEMAG);
+    const bool skip_exchange =
+        allow_endpoint_cache &&
+        ctx.enable_exchange &&
+        context_endpoint_fields_are_fresh(ctx, OBSERVABLE_ENDPOINT_H_EX);
+    if (skip_demag || skip_exchange) {
+        ++ctx.endpoint_field_cache.refresh_cache_hit_count;
+    }
+    if (ctx.enable_demag && !skip_demag) {
         if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
             launch_multilayer_demag_field_fp64(ctx);
         } else {
@@ -308,7 +320,7 @@ bool refresh_multilayer_transaction_observables(
         }
         if (!ctx.last_error.empty()) return false;
     }
-    if (ctx.enable_exchange) {
+    if (ctx.enable_exchange && !skip_exchange) {
         if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
             launch_multilayer_exchange_field_fp64(ctx);
         } else {
@@ -334,9 +346,17 @@ bool refresh_multilayer_transaction_observables(
             : launch_multilayer_anisotropy_field_fp32(ctx);
         if (!ok) return false;
     }
-    return ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
+    const bool ok = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
         ? launch_multilayer_effective_field_fp64(ctx)
         : launch_multilayer_effective_field_fp32(ctx);
+    if (!ok) return false;
+    context_publish_endpoint_fields(
+        ctx,
+        OBSERVABLE_ENDPOINT_H_DEMAG |
+            OBSERVABLE_ENDPOINT_H_EX |
+            OBSERVABLE_ENDPOINT_H_ANI |
+            OBSERVABLE_ENDPOINT_H_EFF);
+    return true;
 }
 
 struct RotatedDmiMutationSnapshot {
@@ -622,6 +642,7 @@ int execute_multilayer_step_transaction(
     const int status = transaction.run(
         [&]() {
             ctx.accepted_step_pending = false;
+            ctx.multilayer_pending_endpoint_field_mask = 0;
             if (!context_begin_step_transaction_attempt(ctx)) {
                 return FULLMAG_FDM_ERR_INVALID;
             }
@@ -670,6 +691,11 @@ int execute_multilayer_step_transaction(
         []() { return FULLMAG_FDM_OK; },
         [&]() {
             context_commit_accepted_step(ctx);
+            if (ctx.multilayer_pending_endpoint_field_mask != 0) {
+                context_publish_endpoint_fields(
+                    ctx, ctx.multilayer_pending_endpoint_field_mask);
+                ctx.multilayer_pending_endpoint_field_mask = 0;
+            }
             context_discard_pre_step_state(ctx);
         },
         [&]() {
@@ -683,6 +709,7 @@ int execute_multilayer_step_transaction(
                 true, trial_stats, &out_stats);
         },
         [&]() {
+            ctx.multilayer_pending_endpoint_field_mask = 0;
             return rollback_step_transaction(ctx)
                 ? FULLMAG_FDM_OK : FULLMAG_FDM_ERR_CUDA;
         });
@@ -706,7 +733,11 @@ bool refresh_multilayer_demag(Context &ctx) {
     } else {
         launch_multilayer_demag_field_fp32(ctx);
     }
-    return ctx.last_error.empty();
+    if (!ctx.last_error.empty()) {
+        return false;
+    }
+    context_publish_endpoint_fields(ctx, OBSERVABLE_ENDPOINT_H_DEMAG);
+    return true;
 }
 #endif
 
@@ -2033,6 +2064,18 @@ static fullmag_fdm_backend *fullmag_fdm_backend_create_impl(
 
     // Query device info
     context_query_device_info(*ctx);
+    if (ctx->has_region_mask && !ctx->region_mask_host.empty()) {
+        uint32_t max_region = 0;
+        for (uint32_t region_id : ctx->region_mask_host) {
+            if (region_id > max_region) {
+                max_region = region_id;
+            }
+        }
+        if (max_region > 0 &&
+            !context_prepare_multilayer_scalar_workspace(*ctx, max_region)) {
+            return reinterpret_cast<fullmag_fdm_backend *>(ctx);
+        }
+    }
     context_mark_gpu_workspace_setup_complete(*ctx);
     fullmag_fdm_commit_operator_residency(*ctx);
 
@@ -2253,6 +2296,10 @@ fullmag_fdm_backend *fullmag_fdm_backend_create_v2(
     if (!context_prepare_multilayer_fft_workspace_v2(*ctx)) {
         return reinterpret_cast<fullmag_fdm_backend *>(ctx);
     }
+    if (!context_prepare_multilayer_scalar_workspace(
+            *ctx, static_cast<uint32_t>(ctx->multilayer_layers.size()))) {
+        return reinterpret_cast<fullmag_fdm_backend *>(ctx);
+    }
 
     ctx->last_error =
         "uploaded " + std::to_string(ctx->multilayer_layers.size())
@@ -2301,14 +2348,20 @@ int fullmag_fdm_backend_set_multilayer_xy_periodic_v1(
         }
     }
 
-    auto expected_fft_grid = common;
     if (common.nz > std::numeric_limits<uint32_t>::max() / 2u) {
         ctx.last_error = "multilayer_xy_periodic_v1_open_z_padding_overflows";
         return FULLMAG_FDM_ERR_INVALID;
     }
-    expected_fft_grid.nz *= 2u;
     for (const auto &kernel : ctx.multilayer_kernels) {
-        if (!same_multilayer_grid(kernel.fft_grid, expected_fft_grid)) {
+        const bool z_valid = (common.nz == 1u)
+            ? (kernel.fft_grid.nz == 1u || kernel.fft_grid.nz == 2u)
+            : (kernel.fft_grid.nz >= common.nz * 2u);
+        if (kernel.fft_grid.nx != common.nx ||
+            kernel.fft_grid.ny != common.ny ||
+            !z_valid ||
+            kernel.fft_grid.dx != common.dx ||
+            kernel.fft_grid.dy != common.dy ||
+            kernel.fft_grid.dz != common.dz) {
             ctx.last_error =
                 "multilayer_xy_periodic_v1_requires_unpadded_xy_and_doubled_z_fft";
             return FULLMAG_FDM_ERR_INVALID;
@@ -3658,6 +3711,67 @@ int fullmag_fdm_backend_refresh_multilayer_demag(
     return FULLMAG_FDM_OK;
 #else
     (void)handle;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_multilayer_snapshot_scalars_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
+    uint32_t layer_count)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle || !out_layers || layer_count == 0) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (reject_step_transaction_mutation(*ctx, "multilayer_snapshot_scalars")) {
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+
+    ReceiptSnapshotPhaseGuard snapshot_guard(*ctx);
+    if (ctx->has_multilayer_plan_v2) {
+        if (layer_count != ctx->multilayer_layers.size()) {
+            ctx->last_error = "multilayer scalar snapshot layer_count mismatch";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (!refresh_multilayer_transaction_observables(*ctx, false, true)) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+    } else {
+        if (!ctx->has_region_mask || ctx->region_mask == nullptr) {
+            ctx->last_error =
+                "multilayer scalar snapshot on single-grid handles requires a region mask";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (ctx->regional_field_drive_count != 0 || ctx->has_magnetoelastic) {
+            ctx->last_error =
+                "multilayer scalar snapshot on single-grid handles does not support regional field drives or magnetoelastic coupling";
+            return FULLMAG_FDM_ERR_INVALID;
+        }
+        if (!context_ensure_observable_fields(
+                *ctx, OBSERVABLE_ENDPOINT_CORE_FIELDS | OBSERVABLE_ENDPOINT_H_ANI)) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+        if (ctx->has_rotated_interfacial_dmi) {
+            const bool rot_ok = ctx->precision == FULLMAG_FDM_PRECISION_DOUBLE
+                ? launch_rotated_interfacial_dmi_field_fp64(*ctx)
+                : launch_rotated_interfacial_dmi_field_fp32(*ctx);
+            if (!rot_ok) {
+                return FULLMAG_FDM_ERR_CUDA;
+            }
+        }
+    }
+
+    if (!context_snapshot_multilayer_scalars_v1(*ctx, out_layers, layer_count)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    snapshot_guard.commit();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)out_layers;
+    (void)layer_count;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
 }

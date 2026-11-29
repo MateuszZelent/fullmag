@@ -112,12 +112,10 @@ uint32_t expected_flags(const char *scope, uint64_t index) {
     if (std::strcmp(scope, "source") == 0) {
         if (index == 0 || index == 2) return transfer;
         if (index == 1 || index == 3) return sync;
-        if (index >= 4 && index <= 10)
-            return ((index == 5 || index == 8 || index == 10) ? sync : transfer) |
-                provisional;
-        if (index == 11) return transfer | commit;
-        if (index == 12) return sync | commit;
-        return ((index & 1) == 1 ? transfer : sync) | cadence;
+        if (index >= 4 && index <= 8)
+            return (index == 8 ? sync : transfer) | provisional;
+        if (index == 9) return transfer | commit;
+        return ((index & 1) == 0 ? transfer : sync) | cadence;
     }
     if (index == 0 || index == 2) return transfer;
     if (index == 1 || index == 3 || index == 5 || index == 7) return sync;
@@ -449,22 +447,17 @@ int main() {
     constexpr uint32_t provisional_sync =
         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SYNCHRONIZATION |
         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_PROVISIONAL;
+    const std::array<uint32_t, 5> solve_boundary_ids{{10, 12, 13, 15, 16}};
     const std::vector<ExpectedEvent> solve_fault_boundaries{{
         {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
          FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
          0, sizeof(uint32_t), 1, provisional_transfer},
-        {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-         0, 0, 1, provisional_sync},
         {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2D,
          FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D,
          0, solve_state_bytes, 2, provisional_transfer},
         {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
          FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
          0, metrics_bytes, 1, provisional_transfer},
-        {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-         0, 0, 1, provisional_sync},
         {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
          FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
          0, 32, 1, provisional_transfer},
@@ -472,7 +465,8 @@ int main() {
          FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
          0, 0, 1, provisional_sync},
     }};
-    for (uint32_t boundary = 10; boundary <= 16; ++boundary) {
+    for (size_t idx = 0; idx < solve_boundary_ids.size(); ++idx) {
+        const uint32_t boundary = solve_boundary_ids[idx];
         fullmag_fdm_gpu_transport_context_create_result_v1 fault_context{};
         init_record(fault_context);
         require(fullmag_fdm_gpu_transport_context_create_v1(&create, &fault_context) == 0 &&
@@ -490,7 +484,7 @@ int main() {
                     FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR,
                 "solve boundary fault did not fail transactionally");
         verify_fault_suffix(fault_context.context_handle, 4,
-                            failed_prefix(solve_fault_boundaries, boundary - 10));
+                            failed_prefix(solve_fault_boundaries, idx));
         require(fullmag_fdm_gpu_transport_context_destroy_v1(
                     fault_context.context_handle) == 0,
                 "solve fault context retained provisional state");
@@ -503,12 +497,8 @@ int main() {
          FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_SUCCESS,
          warm_copy_bytes, 1,
          FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER},
-        {FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE,
-         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_SUCCESS, 0, 1,
-         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_SYNCHRONIZATION},
     }};
-    for (uint32_t boundary = 70; boundary <= 71; ++boundary) {
+    for (uint32_t boundary : {70u}) {
         fullmag_fdm_gpu_transport_context_create_result_v1 fault_context{};
         init_record(fault_context);
         require(fullmag_fdm_gpu_transport_context_create_v1(&create, &fault_context) == 0 &&
@@ -530,7 +520,7 @@ int main() {
                     fault_context.context_handle, fault_result.provisional_generation,
                     &rejected_snapshot) == FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR,
                 "accept boundary fault did not fail transactionally");
-        verify_fault_suffix(fault_context.context_handle, 11,
+        verify_fault_suffix(fault_context.context_handle, 9,
                             failed_prefix(accept_fault_boundaries, boundary - 70));
         require(fullmag_fdm_gpu_transport_context_destroy_v1(
                     fault_context.context_handle) == 0,
@@ -644,16 +634,12 @@ int main() {
         event(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
               FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
               gauge_bytes, 1),
-        event(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-              FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE, 0, 1),
         event(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2D,
               FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D,
               solve_state_bytes, 2),
         event(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
               FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H,
               metrics_bytes, 1),
-        event(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-              FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE, 0, 1),
         event(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
               FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H, 32, 1),
         event(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
@@ -661,8 +647,6 @@ int main() {
         event(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2D,
               FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D,
               potential_bytes, 1),
-        event(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_DEVICE_INTERNAL,
-              FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE, 0, 1),
         event(FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_D2H,
               FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_ARTIFACT_READBACK_D2H,
               potential_bytes, 1),
@@ -684,7 +668,7 @@ int main() {
               FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE, 0, 1),
     }, "source");
 
-    uint64_t source_fault_cursor = 21;
+    uint64_t source_fault_cursor = 18;
     const uint32_t cadence_transfer =
         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_TRANSFER |
         FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_EVENT_CADENCE_AUTHORIZED;
@@ -1006,7 +990,7 @@ int main() {
              << "  \"cuda_runtime\": " << created.cuda_runtime << ",\n"
              << "  \"cuda_driver\": " << created.cuda_driver << ",\n"
              << "  \"build_digest\": \"" << hex(created.build_digest, 32) << "\",\n"
-             << "  \"source_event_count\": 19,\n"
+             << "  \"source_event_count\": 18,\n"
              << "  \"restore_event_count\": 14,\n"
              << "  \"source_operation_audit_digest\": \""
              << hex(source_audit_digest.data(), source_audit_digest.size()) << "\",\n"

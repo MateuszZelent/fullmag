@@ -53,6 +53,41 @@ pub fn compute_shifted_kernel(
     fft_newell_to_kernel(nk, px, py, pz)
 }
 
+/// Compute a shifted cross-layer demag kernel on a 2/3/5-smooth FFT grid with
+/// `pz = 1` when `conv_cells[2] == 1`.
+pub fn compute_shifted_kernel_smooth(
+    conv_cells: [usize; 3],
+    conv_cell_size: [f64; 3],
+    z_shift: f64,
+) -> TensorDemagKernel {
+    let nx = conv_cells[0];
+    let ny = conv_cells[1];
+    let nz = conv_cells[2];
+    let dx = conv_cell_size[0];
+    let dy = conv_cell_size[1];
+    let dz = conv_cell_size[2];
+
+    let nk = newell::compute_newell_kernels_shifted_smooth(nx, ny, nz, dx, dy, dz, z_shift);
+    let px = nk.px;
+    let py = nk.py;
+    let pz = nk.pz;
+
+    fft_newell_to_kernel(nk, px, py, pz)
+}
+
+/// `f32` variant of [`compute_shifted_kernel_smooth`].
+pub fn compute_shifted_kernel_smooth_f32(
+    conv_cells: [usize; 3],
+    conv_cell_size: [f64; 3],
+    z_shift: f64,
+) -> TensorDemagKernelF32 {
+    TensorDemagKernelF32::from(&compute_shifted_kernel_smooth(
+        conv_cells,
+        conv_cell_size,
+        z_shift,
+    ))
+}
+
 /// `f32` variant of [`compute_shifted_kernel`].
 pub fn compute_shifted_kernel_f32(
     conv_cells: [usize; 3],
@@ -106,6 +141,24 @@ pub fn try_compute_periodic_xy_kernel(
 ) -> Result<TensorDemagKernel, KernelBuildError> {
     let nk =
         newell::try_compute_periodic_xy_newell_kernels(conv_cells, cell_size, z_shift, images)?;
+    let (px, py, pz) = (nk.px, nk.py, nk.pz);
+    let kernel = fft_newell_to_kernel(nk, px, py, pz);
+    ensure_kernel_finite(&kernel)?;
+    Ok(kernel)
+}
+
+/// Build a shifted or self kernel for truncated periodic images in X and Y
+/// using `pz = 1` when `conv_cells[2] == 1` and a 2/3/5-smooth `pz >= 2*nz`
+/// when `conv_cells[2] > 1`.
+pub fn try_compute_periodic_xy_kernel_smooth(
+    conv_cells: [usize; 3],
+    cell_size: [f64; 3],
+    z_shift: f64,
+    images: [u32; 2],
+) -> Result<TensorDemagKernel, KernelBuildError> {
+    let nk = newell::try_compute_periodic_xy_newell_kernels_smooth(
+        conv_cells, cell_size, z_shift, images,
+    )?;
     let (px, py, pz) = (nk.px, nk.py, nk.pz);
     let kernel = fft_newell_to_kernel(nk, px, py, pz);
     ensure_kernel_finite(&kernel)?;

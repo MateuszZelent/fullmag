@@ -14,6 +14,12 @@
 
 namespace charge = fullmag::fdm::cpu::transport::v1;
 
+namespace fullmag::fdm::cpu::transport::v1::detail {
+SolveResult solve_with_initial_guess(const Problem &problem,
+                                     const SolverOptions &options,
+                                     const std::vector<double> *initial_guess);
+} // namespace fullmag::fdm::cpu::transport::v1::detail
+
 namespace {
 
 constexpr double parity_relative_tolerance = 2.0e-10;
@@ -846,6 +852,101 @@ void compare_native_with_rust_artifact(const char *fixture_path, const char *rus
     std::puts("FDM CPU M1 charge Rust/native artifact parity: PASS");
 }
 
+void jacobi_preconditioned_cg_and_warm_start_preserve_parity() {
+    charge::Problem problem;
+    problem.grid = {16, 4, 1, 2.0e-9, 2.0e-9, 2.0e-9};
+    const std::size_t count = problem.grid.nx * problem.grid.ny * problem.grid.nz;
+    problem.conductivity_s_per_m.assign(count, 1.0e4);
+    problem.active_cells.assign(count, 1);
+    for (std::size_t y = 0; y < problem.grid.ny; ++y) {
+        for (std::size_t x = 0; x < problem.grid.nx; ++x) {
+            const std::size_t cell = x + problem.grid.nx * y;
+            problem.conductivity_s_per_m[cell] = (x >= 4 && x < 12) ? 1.0e7 : 1.0e5;
+        }
+    }
+    problem.active_cells[7 + 16 * 1] = 0;
+    problem.active_cells[8 + 16 * 2] = 0;
+    set_all_insulating(problem);
+    problem.boundary[charge::Face::x_min] = charge::BoundaryCondition::voltage(0.0);
+    problem.boundary[charge::Face::x_max] = charge::BoundaryCondition::voltage(0.25);
+
+    charge::SolverOptions options;
+    options.relative_tolerance = 1.0e-12;
+    options.absolute_tolerance_a_per_m3 = 1.0e-14;
+    options.max_iterations = 500;
+
+    const auto cold = charge::solve(problem, options);
+    check(cold.ok(), cold.message.c_str());
+    check(cold.solution.diagnostics.iterations > 0 && cold.solution.diagnostics.iterations <= 80,
+          "Jacobi-preconditioned CG must converge cleanly on 1e2-contrast heterogeneous grid");
+
+    const auto exact_warm = charge::detail::solve_with_initial_guess(
+        problem, options, &cold.solution.potential_v);
+    check(exact_warm.ok(), exact_warm.message.c_str());
+    check(exact_warm.solution.diagnostics.iterations == 0,
+          "exact charge warm start must converge in zero CG iterations");
+    compare_vector(exact_warm.solution.potential_v,
+                   cold.solution.potential_v,
+                   1.0e-12,
+                   1.0e-12,
+                   "exact charge warm-start potential parity");
+    compare_vector(exact_warm.solution.face_current_density_a_per_m2.x,
+                   cold.solution.face_current_density_a_per_m2.x,
+                   1.0e-12,
+                   1.0e-10,
+                   "exact charge warm-start x-flux parity");
+
+    std::vector<double> perturbed = cold.solution.potential_v;
+    for (double &value : perturbed) {
+        value *= 1.001;
+    }
+    const auto warm = charge::detail::solve_with_initial_guess(problem, options, &perturbed);
+    check(warm.ok(), warm.message.c_str());
+    check(warm.solution.diagnostics.iterations < cold.solution.diagnostics.iterations,
+          "perturbed charge warm start must reduce CG iterations");
+    compare_vector(warm.solution.potential_v,
+                   cold.solution.potential_v,
+                   1.0e-10,
+                   1.0e-10,
+                   "perturbed charge warm-start potential parity");
+    compare_vector(warm.solution.face_current_density_a_per_m2.x,
+                   cold.solution.face_current_density_a_per_m2.x,
+                   1.0e-6,
+                   1.0e-6,
+                   "perturbed charge warm-start x-flux parity");
+    compare_vector(warm.solution.face_current_density_a_per_m2.y,
+                   cold.solution.face_current_density_a_per_m2.y,
+                   1.0e-6,
+                   1.0e-6,
+                   "perturbed charge warm-start y-flux parity");
+
+    charge::Problem neumann;
+    neumann.grid = {8, 2, 1, 2.0e-9, 2.0e-9, 2.0e-9};
+    neumann.conductivity_s_per_m.assign(16, 1.0e5);
+    for (std::size_t idx = 0; idx < 16; ++idx) {
+        if ((idx % 8) >= 4) {
+            neumann.conductivity_s_per_m[idx] = 1.0e7;
+        }
+    }
+    neumann.active_cells.assign(16, 1);
+    set_all_insulating(neumann);
+    neumann.boundary[charge::Face::x_min] = charge::BoundaryCondition::total_current(-1.0e-6);
+    neumann.boundary[charge::Face::x_max] = charge::BoundaryCondition::total_current(1.0e-6);
+    neumann.gauge = charge::Gauge::zero_mean;
+    const auto neumann_cold = charge::solve(neumann, options);
+    check(neumann_cold.ok(), neumann_cold.message.c_str());
+    const auto neumann_exact = charge::detail::solve_with_initial_guess(
+        neumann, options, &neumann_cold.solution.potential_v);
+    check(neumann_exact.ok(), neumann_exact.message.c_str());
+    check(neumann_exact.solution.diagnostics.iterations == 0,
+          "zero-mean exact charge warm start must converge in zero iterations");
+    compare_vector(neumann_exact.solution.potential_v,
+                   neumann_cold.solution.potential_v,
+                   1.0e-12,
+                   1.0e-12,
+                   "zero-mean exact charge warm-start potential parity");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -881,6 +982,7 @@ int main(int argc, char **argv) {
     specified_outward_current_density_scope_fails_closed();
     face_count_overflow_fails_predictably_before_allocation();
     local_component_gate_cannot_be_scaled_by_an_unrelated_ampere_component();
+    jacobi_preconditioned_cg_and_warm_start_preserve_parity();
     std::puts("FDM CPU M1 charge transport contract: PASS");
     return 0;
 }
