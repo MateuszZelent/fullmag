@@ -161,26 +161,26 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 
 | Status w kontrakcie | Klucz w `registry.py` | Znaczenie |
 |---|---|---|
-| `EXACT` | `exact` | Pełny odpowiednik semantyczny w `fullmag` Python DSL (po zastosowaniu reguł konwersji z sekcji 2). |
-| `PARTIAL` | `partial` | Mapowany przy jawnych założeniach, ograniczeniach podzbioru (np. biała lista kształtów `ObjectRegion`) lub syntezie parametrów (np. `BlochSkyrmion` z jawnym `radius`/`wall_width`). |
-| `HARNESS` | `harness` | Narzędzie testowo-diagnostyczne (`Expect*`, `Print`, `Fprintln`, `sprint*`, `now`/`since`, `Flush`). Rejestrowane w `harness`, nigdy nie udaje utraty fizyki. |
-| `UNSUPPORTED_IN_FULLMAG` | `unsupported` | Brak odpowiednika w `fullmag` DSL / `ProblemIR` / runtime (np. Voronoi, okno przesuwne `Shift`, `RunShell`, pola własne `AddFieldTerm`). Trafia zawsze do `unsupported`. |
+| `EXACT` | `exact` | Pełny odpowiednik semantyczny w `fullmag` Python DSL lub dokładna ewaluacja stałych/matematyki w czasie interpretacji (po zastosowaniu reguł konwersji z sekcji 2). |
+| `PARTIAL` | `partial` | Mapowany przy jawnych założeniach, ograniczeniach podzbioru (np. biała lista kształtów `ObjectRegion`, zgodność AmuMax `Nx..PBCz`, wzajemne wykluczenie `Dind`/`Dbulk`) lub syntezie parametrów (np. `BlochSkyrmion` z jawnym `radius`/`wall_width`). |
+| `HARNESS` | `harness` | Narzędzie testowo-diagnostyczne, inspekcja w czasie interpretacji (`eval_only`) oraz stałe/selektory formatu wyjścia (`Expect*`, `Print`, `Fprintln`, `sprint*`, `now`/`since`, `Flush`, `geom`, `regions`, `OutputFormat`/`StorageFormat`, `step`/`dt`, `FIXEDLAYER_*`). Rejestrowane bez sygnalizowania utraty fizyki. |
+| `UNSUPPORTED_IN_FULLMAG` | `unsupported` | Brak odpowiednika w `fullmag` DSL / `ProblemIR` lub w bieżącym emiterze `.mx3` (np. Voronoi, okno przesuwne `Shift`, `RunShell`, pola własne `AddFieldTerm`, `RunWhile`). Trafia zawsze do `unsupported`. |
 
 ### Zestawienie liczbowe kategorii (`334 + 89 = 423`)
 
-| # | Kategoria | `upstream_3_12` | `fork_origin_master` | Razem |
-|---:|---|---:|---:|---:|
-| 4.1 | `mesh_grid_pbc_geometry_shapes_regions` | 36 | 25 | **61** |
-| 4.2 | `material_parameters` | 36 | 2 | **38** |
-| 4.3 | `magnetization_initial_textures_loadfile` | 16 | 3 | **19** |
-| 4.4 | `fields_excitations_masks_time_dependence` | 14 | 10 | **24** |
-| 4.5 | `energy_fields_torques_custom_terms` | 37 | 1 | **38** |
-| 4.6 | `solvers_integrators_stages` | 23 | 3 | **26** |
-| 4.7 | `outputs_tables_snapshots_postprocessing` | 52 | 29 | **81** |
-| 4.8 | `extensions_ext` | 48 | 13 | **61** |
-| 4.9 | `math_stdlib_constants` | 65 | 2 | **67** |
-| 4.10 | `testing_utility` | 7 | 1 | **8** |
-| | **Suma całkowita** | **334** | **89** | **423** |
+| # | Kategoria | `upstream_3_12` | `fork_origin_master` | Razem | `EXACT` | `PARTIAL` | `HARNESS` | `UNSUPPORTED` |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 4.1 | `mesh_grid_pbc_geometry_shapes_regions` | 36 | 25 | **61** | 26 | 16 | 6 | 13 |
+| 4.2 | `material_parameters` | 36 | 2 | **38** | 12 | 17 | 2 | 7 |
+| 4.3 | `magnetization_initial_textures_loadfile` | 16 | 3 | **19** | 12 | 3 | 0 | 4 |
+| 4.4 | `fields_excitations_masks_time_dependence` | 14 | 10 | **24** | 5 | 3 | 2 | 14 |
+| 4.5 | `energy_fields_torques_custom_terms` | 37 | 1 | **38** | 0 | 20 | 0 | 18 |
+| 4.6 | `solvers_integrators_stages` | 23 | 3 | **26** | 10 | 3 | 5 | 8 |
+| 4.7 | `outputs_tables_snapshots_postprocessing` | 52 | 29 | **81** | 1 | 4 | 16 | 60 |
+| 4.8 | `extensions_ext` | 48 | 13 | **61** | 1 | 2 | 2 | 56 |
+| 4.9 | `math_stdlib_constants` | 65 | 2 | **67** | 63 | 0 | 4 | 0 |
+| 4.10 | `testing_utility` | 7 | 1 | **8** | 1 | 0 | 6 | 1 |
+| | **Suma całkowita** | **334** | **89** | **423** | **131** | **68** | **43** | **181** |
 
 ---
 
@@ -189,9 +189,9 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | Symbol | Pochodzenie | Kind | Sygnatura / Jednostka / Domyślna | Status | Odpowiednik Fullmag Python DSL (lub klasyfikacja luki) | Uwagi / Pułapki |
 |---|---|---|---|---|---|---|
 | `Cell` | `upstream_3_12` | `function` | `(ix int, iy int, iz int) Shape` | `EXACT` | `fm.Box((dx, dy, dz)).translate(Index2Coord(ix, iy, iz))` | Obsługiwane także wewnątrz `ObjectRegion`. Wymaga ustalonego `SetCellSize`/`SetGridSize`. |
-| `CellIndices` | `upstream_3_12` | `function` | `() *data.Slice` | `PARTIAL` | Ewaluowane w czasie interpretacji jako `Mx3Slice` 3-komponentowy `(ix, iy, iz)` | Przydatne do budowy masek w pętlach; nie ma odpowiednika wyjściowego w runtime Fullmag. |
+| `CellIndices` | `upstream_3_12` | `function` | `() *data.Slice` | `HARNESS` | Ewaluowane w czasie interpretacji jako `Mx3Slice` 3-komponentowy `(ix, iy, iz)` | Przydatne do budowy masek w pętlach; nie ma odpowiednika wyjściowego w runtime Fullmag. |
 | `Circle` | `upstream_3_12` | `function` | `(diam float64) Shape` | `EXACT` | `fm.Cylinder(radius=diam / 2.0, height=Lz)` | **Pułapka #2:** średnica -> promień; 2D rozciągnięte na pełną wysokość `Lz` siatki. |
-| `Cone` | `upstream_3_12` | `function` | `(diam float64, height float64) Shape` | `EXACT` | `fm.Cone(radius_bottom=diam / 2.0, radius_top=0.0, height=abs(height)).translate((0.0, 0.0, height / 2.0))` | **Pułapka #15:** podstawa w `z=0`; **pułapka #8:** niedozwolone jako kształt `ObjectRegion`. |
+| `Cone` | `upstream_3_12` | `function` | `(diam float64, height float64) Shape` | `PARTIAL` | `fm.Cone(radius_bottom=diam / 2.0, radius_top=0.0, height=abs(height)).translate((0.0, 0.0, height / 2.0))` | **Pułapka #15:** podstawa w `z=0`; **pułapka #8:** niedozwolone jako kształt `ObjectRegion`. |
 | `Cuboid` | `upstream_3_12` | `function` | `(sidex float64, sidey float64, sidez float64) Shape` | `EXACT` | `fm.Box(size=(sidex, sidey, sidez))` | Wyśrodkowany w `(0, 0, 0)` w metrach. |
 | `Cylinder` | `upstream_3_12` | `function` | `(diam float64, height float64) Shape` | `EXACT` | `fm.Cylinder(radius=diam / 2.0, height=height)` | **Pułapka #2:** `diam / 2.0`. Dozwolony w `ObjectRegion`. |
 | `DefRegion` | `upstream_3_12` | `function` | `(id int, s Shape)` | `PARTIAL` | `reg = body.add_region(f"region_{id}", shape); reg.material_transition(kind="sharp")` | **Pułapki #7 i #8:** wymagane `material_transition(kind="sharp")`; kształt ograniczony do `Box`, `Cylinder`, `Sphere`, `Translate`, `Union`, `Difference`, `Intersection`. |
@@ -199,18 +199,18 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `EdgeSmooth` | `upstream_3_12` | `variable` | `int`, def=`0` | `PARTIAL` | `study.boundary_correction("none" if v == 0 else "volume" if v <= 2 else "full")` | Przybliżone mapowanie `edgeSmooth^3` próbek na model `T0`/`T1` Fullmaga. |
 | `Ellipse` | `upstream_3_12` | `function` | `(diamx float64, diamy float64) Shape` | `EXACT` | `fm.Ellipse(rx=diamx / 2.0, ry=diamy / 2.0, height=Lz)` | **Pułapki #2 i #8:** półosie `/ 2.0`; kształt niedozwolony w `ObjectRegion`. |
 | `Ellipsoid` | `upstream_3_12` | `function` | `(diamx float64, diamy float64, diamz float64) Shape` | `EXACT` | `fm.Sphere(r)` gdy `dx==dy==dz`, inaczej `fm.Ellipsoid(rx=dx/2, ry=dy/2, rz=dz/2)` | Niesferyczna `Ellipsoid` niedozwolona w `ObjectRegion` (**pułapka #8**). |
-| `geom` | `upstream_3_12` | `readonly` | `*geom`, def=`nil (1.0)` | `UNSUPPORTED_IN_FULLMAG` | Brak odpowiednika pola wyjściowego (częściowa ewaluacja `.GetCell` tylko w interpreterze dla kształtów analitycznych) | Zapis lub odczyt z runtime `geom` nie istnieje jako osobne pole w `_KNOWN_FIELDS`. |
+| `geom` | `upstream_3_12` | `readonly` | `*geom`, def=`nil (1.0)` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Zapis lub odczyt z runtime `geom` nie istnieje jako osobne pole w `_KNOWN_FIELDS`. |
 | `GrainRoughness` | `upstream_3_12` | `function` | `(grainsize float64, zmin float64, zmax float64, seed int) Shape` | `UNSUPPORTED_IN_FULLMAG` | Brak generatora losowej chropowatości ziarnistej Voronoi w `fm.shapes` | Trafia do `unsupported`. |
 | `ImageShape` | `upstream_3_12` | `function` | `(fname string) Shape` | `UNSUPPORTED_IN_FULLMAG` | Brak ładowania kształtu z bitmapy PNG w `fullmag` | Trafia do `unsupported`. |
 | `Index2Coord` | `upstream_3_12` | `function` | `(ix int, iy int, iz int) data.Vector` | `EXACT` | Wyznaczane w interpreterze i w pętlach `vector_mask.index2coord(i, j, k)` | Uwzględnia wyśrodkowanie `cx*(ix - 0.5*(Nx-1))` oraz bieżące `SetGridSize`/`SetCellSize`. |
 | `Layer` | `upstream_3_12` | `function` | `(index int) Shape` | `EXACT` | `fm.Box((Lx, Ly, dz)).translate((0.0, 0.0, -Lz/2 + (index + 0.5)*dz))` | Zamiana na `Box + Translate` działa także w `ObjectRegion`! |
 | `Layers` | `upstream_3_12` | `function` | `(a int, b int) Shape` | `EXACT` | `fm.Box((Lx, Ly, (b-a)*dz)).translate((0.0, 0.0, -Lz/2 + 0.5*(a+b)*dz))` | Przedział półotwarty `[a, b)` w indeksach `z`. |
-| `Line` | `upstream_3_12` | `function` | `(x1, y1, z1, x2, y2, z2, diam, linecap string) Shape` | `PARTIAL` | `fm.Cylinder(radius=diam/2, height=len).rotate(...).translate(...)` (+ `Sphere` przy `"round"`) | Brak obsługi linii zerowej średnicy (`diam == 0`) i `"infinite"` w `ObjectRegion`. |
-| `Line2D` | `upstream_3_12` | `function` | `(x1, y1, x2, y2, diam, linecap string) Shape` | `PARTIAL` | `fm.Box`/`fm.Cylinder` rozciągnięte na `Lz` | Przybliżenie segmentu 2D dla `diam > 0`. |
+| `Line` | `upstream_3_12` | `function` | `(x1, y1, z1, x2, y2, z2, diam, linecap string) Shape` | `UNSUPPORTED_IN_FULLMAG` | Brak wsparcia dla kształtu segmentu `Line` w emiterze `.mx3` (trafia do `unsupported`) | Obsługa kapsuł 3D i parametru `linecap` pominięta w bieżącym emiterze. |
+| `Line2D` | `upstream_3_12` | `function` | `(x1, y1, x2, y2, diam, linecap string) Shape` | `UNSUPPORTED_IN_FULLMAG` | Brak wsparcia dla kształtu segmentu `Line2D` w emiterze `.mx3` (trafia do `unsupported`) | Ekstruzja 2D segmentu `Line2D` trafia do `unsupported`. |
 | `NREGION` | `upstream_3_12` | `readonly` | `int`, def=`256` | `EXACT` | Stała `256` w interpreterze (np. w pętlach `for r := 0; r < NREGION; r++`) | Fullmag nie nakłada limitu 256 na `ObjectRegion`, ale stała skryptowa `256` zachowana w ewaluacji. |
 | `Rect` | `upstream_3_12` | `function` | `(sidex float64, sidey float64) Shape` | `EXACT` | `fm.Box(size=(sidex, sidey, Lz))` | Ekstrudowany na pełną wysokość `Lz` siatki. |
-| `RedefRegion` | `upstream_3_12` | `function` | `(startId int, endId int)` | `PARTIAL` | Przepięcie geometrii/parametrów regionu `startId` do `endId` w `Mx3ModelState` | Wykonywane w interpreterze przy definicji regionów statycznych przed etapem solvera. |
-| `regions` | `upstream_3_12` | `readonly` | `*Regions`, def=`0` | `UNSUPPORTED_IN_FULLMAG` | Brak mapy indeksów regionów jako pola wyjściowego czy `regions.LoadFile` w `fullmag` | Odczyty/zapisy `.LoadFile`/`.SetCell` raportowane w `unsupported`. |
+| `RedefRegion` | `upstream_3_12` | `function` | `(startId int, endId int)` | `UNSUPPORTED_IN_FULLMAG` | Dynamiczne przemapowanie komórek `RedefRegion` nie jest tłumaczone na Fullmag DSL | Trafia do `unsupported` w interpreterze/emiterze. |
+| `regions` | `upstream_3_12` | `readonly` | `*Regions`, def=`0` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Odczyty/zapisy `.LoadFile`/`.SetCell` raportowane w `unsupported`. |
 | `SetCellSize` | `upstream_3_12` | `function` | `(cx float64, cy float64, cz float64)` | `EXACT` | `study.cell(cx, cy, cz)` + aktualizacja `study.universe(mode="manual", size=(Nx*cx, Ny*cy, Nz*cz))` | Kolejność z `SetGridSize` dowolna; powtórne wywołanie oznacza remesh. |
 | `SetGeom` | `upstream_3_12` | `function` | `(s Shape)` | `EXACT` | `body = study.geometry(shape, name="body")` | Brak `SetGeom` w `.mx3` -> pełne pudełko `fm.Box(size=universe)`. |
 | `SetGridSize` | `upstream_3_12` | `function` | `(Nx int, Ny int, Nz int)` | `EXACT` | `study.engine("fdm"); study.universe(mode="manual", size=(Nx*cx, Ny*cy, Nz*cz))` | Wymaga też rozmiaru komórki do uzyskania wymiarów SI. |
@@ -224,30 +224,30 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `XRange` | `upstream_3_12` | `function` | `(a float64, b float64) Shape` | `EXACT` | `fm.Box((x2-x1, Ly, Lz)).translate(((x1+x2)/2, 0.0, 0.0))` (przycięte do `[-Lx/2, +Lx/2]`) | Postać `Box + Translate` działa w `SetGeom` oraz w `ObjectRegion`. |
 | `YRange` | `upstream_3_12` | `function` | `(a float64, b float64) Shape` | `EXACT` | `fm.Box((Lx, y2-y1, Lz)).translate((0.0, (y1+y2)/2, 0.0))` (przycięte do `[-Ly/2, +Ly/2]`) | Postać `Box + Translate` działa w `SetGeom` oraz w `ObjectRegion`. |
 | `ZRange` | `upstream_3_12` | `function` | `(a float64, b float64) Shape` | `EXACT` | `fm.Box((Lx, Ly, z2-z1)).translate((0.0, 0.0, (z1+z2)/2))` (przycięte do `[-Lz/2, +Lz/2]`) | Postać `Box + Translate` działa w `SetGeom` oraz w `ObjectRegion`. |
-| `ArchWaveguide` | `fork_origin_master` | `function` | `(length, width, height, archHeight, z0 float64) Shape` | `EXACT` | `fm.ArchWaveguide(length, width, height, arch_height=archHeight, z0=z0)` | Bezpośredni odpowiednik w `fullmag.model.geometry`. |
+| `ArchWaveguide` | `fork_origin_master` | `function` | `(length, width, height, archHeight, z0 float64) Shape` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` trafia do `unsupported` (mimo istnienia klasy `fm.ArchWaveguide` w `fullmag.model.geometry`) | Przyszłe rozszerzenie emitera może zmapować na `fm.ArchWaveguide`. |
 | `Diamond` | `fork_origin_master` | `function` | `(sideX float64, sideY float64) Shape` | `EXACT` | `fm.PolygonPrism(((sideX/2,0),(0,sideY/2),(-sideX/2,0),(0,-sideY/2)), thickness=Lz)` | `PolygonPrism` nie jest dozwolony w `ObjectRegion`. |
-| `dx` | `fork_origin_master` | `lvalue` | `*meshCompatFloat <- float64`, `m` | `EXACT` | Składowa X `study.cell(dx, dy, dz)` (z obsługą `AllowScriptDefineShadow` dla `dx := ...`) | Dowolne 2 z `(Nx, dx, Tx)` wyznaczają trzecie. |
-| `dy` | `fork_origin_master` | `lvalue` | `*meshCompatFloat <- float64`, `m` | `EXACT` | Składowa Y `study.cell(dx, dy, dz)` | Jak wyżej. |
-| `dz` | `fork_origin_master` | `lvalue` | `*meshCompatFloat <- float64`, `m` | `EXACT` | Składowa Z `study.cell(dx, dy, dz)` | Jak wyżej. |
+| `dx` | `fork_origin_master` | `lvalue` | `*meshCompatFloat <- float64`, `m` | `PARTIAL` | Składowa X `study.cell(dx, dy, dz)` (z obsługą `AllowScriptDefineShadow` dla `dx := ...`) | Dowolne 2 z `(Nx, dx, Tx)` wyznaczają trzecie. |
+| `dy` | `fork_origin_master` | `lvalue` | `*meshCompatFloat <- float64`, `m` | `PARTIAL` | Składowa Y `study.cell(dx, dy, dz)` | Jak wyżej. |
+| `dz` | `fork_origin_master` | `lvalue` | `*meshCompatFloat <- float64`, `m` | `PARTIAL` | Składowa Z `study.cell(dx, dy, dz)` | Jak wyżej. |
 | `EqTriangle` | `fork_origin_master` | `function` | `(side float64) Shape` | `EXACT` | `fm.PolygonPrism(...)` (trójkąt równoboczny wyśrodkowany w `(0, 0)`) | `PolygonPrism` nie jest dozwolony w `ObjectRegion`. |
 | `Hexagon` | `fork_origin_master` | `function` | `(side float64) Shape` | `EXACT` | `fm.PolygonPrism(...)` (sześciokąt foremny o boku `side`) | `PolygonPrism` nie jest dozwolony w `ObjectRegion`. |
-| `Nx` | `fork_origin_master` | `lvalue` | `*meshCompatInt <- int` | `EXACT` | Liczba komórek X (`study.universe` = `(Nx*dx, ...)`), shadowable przez `:=` | Zgodność AmuMax. |
-| `Ny` | `fork_origin_master` | `lvalue` | `*meshCompatInt <- int` | `EXACT` | Liczba komórek Y, shadowable przez `:=` | Zgodność AmuMax. |
-| `Nz` | `fork_origin_master` | `lvalue` | `*meshCompatInt <- int` | `EXACT` | Liczba komórek Z, shadowable przez `:=` | Zgodność AmuMax. |
-| `PBCx` | `fork_origin_master` | `lvalue` | `*meshCompatInt <- int` | `EXACT` | Liczba obrazów PBC X w `study.pbc(...)`, shadowable przez `:=` | Zgodność AmuMax. |
-| `PBCy` | `fork_origin_master` | `lvalue` | `*meshCompatInt <- int` | `EXACT` | Liczba obrazów PBC Y w `study.pbc(...)`, shadowable przez `:=` | Zgodność AmuMax. |
-| `PBCz` | `fork_origin_master` | `lvalue` | `*meshCompatInt <- int` | `EXACT` | Liczba obrazów PBC Z w `study.pbc(...)`, shadowable przez `:=` | Zgodność AmuMax. |
-| `RegionFromCoordinate` | `fork_origin_master` | `function` | `(x int, y int, z int) int` | `PARTIAL` | Ewaluowane w interpreterze dla zdefiniowanych regionów analitycznych | Brak bezpośredniego zapytania komórkowego w Fullmag DSL. |
-| `RTriangle` | `fork_origin_master` | `function` | `(side float64, diam float64) Shape` | `PARTIAL` | `fm.Intersection(fm.PolygonPrism(...), fm.Cylinder(radius=diam/2, height=Lz))` | `PolygonPrism` niedozwolony w `ObjectRegion`. |
+| `Nx` | `fork_origin_master` | `lvalue` | `*meshCompatInt <- int` | `PARTIAL` | Liczba komórek X (`study.universe` = `(Nx*dx, ...)`), shadowable przez `:=` | Zgodność AmuMax. |
+| `Ny` | `fork_origin_master` | `lvalue` | `*meshCompatInt <- int` | `PARTIAL` | Liczba komórek Y, shadowable przez `:=` | Zgodność AmuMax. |
+| `Nz` | `fork_origin_master` | `lvalue` | `*meshCompatInt <- int` | `PARTIAL` | Liczba komórek Z, shadowable przez `:=` | Zgodność AmuMax. |
+| `PBCx` | `fork_origin_master` | `lvalue` | `*meshCompatInt <- int` | `PARTIAL` | Liczba obrazów PBC X w `study.pbc(...)`, shadowable przez `:=` | Zgodność AmuMax. |
+| `PBCy` | `fork_origin_master` | `lvalue` | `*meshCompatInt <- int` | `PARTIAL` | Liczba obrazów PBC Y w `study.pbc(...)`, shadowable przez `:=` | Zgodność AmuMax. |
+| `PBCz` | `fork_origin_master` | `lvalue` | `*meshCompatInt <- int` | `PARTIAL` | Liczba obrazów PBC Z w `study.pbc(...)`, shadowable przez `:=` | Zgodność AmuMax. |
+| `RegionFromCoordinate` | `fork_origin_master` | `function` | `(x int, y int, z int) int` | `HARNESS` | Ewaluowane w interpreterze dla zdefiniowanych regionów analitycznych | Brak bezpośredniego zapytania komórkowego w Fullmag DSL. |
+| `RTriangle` | `fork_origin_master` | `function` | `(side float64, diam float64) Shape` | `UNSUPPORTED_IN_FULLMAG` | Brak wsparcia dla `RTriangle` w bieżącym emiterze `.mx3` (trafia do `unsupported`) | Zaokrąglony trójkąt z forka `MateuszZelent/3`. |
 | `SetTotalSize` | `fork_origin_master` | `function` | `(tx float64, ty float64, tz float64)` | `EXACT` | `study.universe(mode="manual", size=(tx, ty, tz))` + przeliczenie `cell = (tx/Nx, ty/Ny, tz/Nz)` | Zachowuje bieżącą liczbę komórek `(Nx, Ny, Nz)`. |
-| `ShapeFromRegion` | `fork_origin_master` | `function` | `(id int) Shape` | `PARTIAL` | Odtworzenie zarejestrowanego `Mx3Shape` regionu `id` w interpreterze | Działa dla regionów opartych o `DefRegion`. |
-| `SinWaveguide` | `fork_origin_master` | `function` | `(length, width, height, period, amplitude float64) Shape` | `EXACT` | `fm.SinWaveguide(length, width, height, period, amplitude)` | Bezpośredni odpowiednik w `fullmag.model.geometry`. |
-| `SinWaveguide2` | `fork_origin_master` | `function` | `(length, width, height, period, amplitude, phase, z0 float64) Shape` | `EXACT` | `fm.SinWaveguide(length, width, height, period, amplitude, phase=phase, z0=z0)` | Bezpośredni odpowiednik z `phase` i `z0`. |
-| `SmoothMesh` | `fork_origin_master` | `function` | `(smoothX bool, smoothY bool, smoothZ bool)` | `PARTIAL` | Zaokrąglenie `Nx`/`Ny`/`Nz` w dół do liczby 7-gładkiej w interpreterze przy zachowaniu `Tx/Ty/Tz` | Przeliczane przed emisją `study.cell(...)`. |
+| `ShapeFromRegion` | `fork_origin_master` | `function` | `(id int) Shape` | `HARNESS` | Odtworzenie zarejestrowanego `Mx3Shape` regionu `id` w interpreterze | Działa dla regionów opartych o `DefRegion`. |
+| `SinWaveguide` | `fork_origin_master` | `function` | `(length, width, height, period, amplitude float64) Shape` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` trafia do `unsupported` (mimo istnienia klasy `fm.SinWaveguide` w `fullmag.model.geometry`) | Przyszłe rozszerzenie emitera może zmapować na `fm.SinWaveguide`. |
+| `SinWaveguide2` | `fork_origin_master` | `function` | `(length, width, height, period, amplitude, phase, z0 float64) Shape` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` trafia do `unsupported` (mimo istnienia `fm.SinWaveguide` z `phase`/`z0`) | Przyszłe rozszerzenie emitera może zmapować na `fm.SinWaveguide`. |
+| `SmoothMesh` | `fork_origin_master` | `function` | `(smoothX bool, smoothY bool, smoothZ bool)` | `HARNESS` | Zaokrąglenie `Nx`/`Ny`/`Nz` w dół do liczby 7-gładkiej w interpreterze przy zachowaniu `Tx/Ty/Tz` | Przeliczane przed emisją `study.cell(...)`. |
 | `Squircle` | `fork_origin_master` | `function` | `(sideX, sideY, sideZ, a float64) Shape` | `UNSUPPORTED_IN_FULLMAG` | Brak prymitywu zaokrąglonego prostokąta o parametrze `a` w `fm.shapes` | Trafia do `unsupported`. |
-| `Tx` | `fork_origin_master` | `lvalue` | `*meshCompatFloat <- float64`, `m` | `EXACT` | Rozmiar fizyczny osi X (`study.universe` / `dx = Tx/Nx`), shadowable przez `:=` | Zgodność AmuMax. |
-| `Ty` | `fork_origin_master` | `lvalue` | `*meshCompatFloat <- float64`, `m` | `EXACT` | Rozmiar fizyczny osi Y, shadowable przez `:=` | Zgodność AmuMax. |
-| `Tz` | `fork_origin_master` | `lvalue` | `*meshCompatFloat <- float64`, `m` | `EXACT` | Rozmiar fizyczny osi Z, shadowable przez `:=` | Zgodność AmuMax. |
+| `Tx` | `fork_origin_master` | `lvalue` | `*meshCompatFloat <- float64`, `m` | `PARTIAL` | Rozmiar fizyczny osi X (`study.universe` / `dx = Tx/Nx`), shadowable przez `:=` | Zgodność AmuMax. |
+| `Ty` | `fork_origin_master` | `lvalue` | `*meshCompatFloat <- float64`, `m` | `PARTIAL` | Rozmiar fizyczny osi Y, shadowable przez `:=` | Zgodność AmuMax. |
+| `Tz` | `fork_origin_master` | `lvalue` | `*meshCompatFloat <- float64`, `m` | `PARTIAL` | Rozmiar fizyczny osi Z, shadowable przez `:=` | Zgodność AmuMax. |
 | `Wave` | `fork_origin_master` | `function` | `(period, minWidth, maxWidth float64) Shape` | `UNSUPPORTED_IN_FULLMAG` | Brak nieskończonego falowodu cosinusoidalnego o zmiennej szerokości w `fm.shapes` | Trafia do `unsupported`. |
 
 ---
@@ -258,21 +258,21 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 |---|---|---|---|---|---|---|
 | `Aex` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `J/m` | `EXACT` | `body.Aex = val` (lub `study.disable_exchange()` dla `0.0`); `reg.material.Aex = val` + `reg.material_transition(kind="sharp")` | **Pułapka #7 i #16:** `body.Aex` wymaga `> 0`; region z `Aex` wymusza `material_transition(kind="sharp")`. |
 | `alpha` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `1` (def=`0.0`) | `EXACT` | `body.alpha = val`; `reg.material.alpha = val` | **Pułapka #6:** przy braku `alpha` w `.mx3` emiter MUSI wpisać `body.alpha = 0.0` (Fullmag ma `0.01`). |
-| `anisC1` | `upstream_3_12` | `vector_param` | `*RegionwiseVector`, `1` | `EXACT` | `body.anisC1 = (x, y, z)` | **Uwaga:** nazwa w Fullmag to `anisC1` (nie `c1`); **brak obsługi per-region** na `ObjectRegion`! |
-| `anisC2` | `upstream_3_12` | `vector_param` | `*RegionwiseVector`, `1` | `EXACT` | `body.anisC2 = (x, y, z)` | Nie może być równoległy do `anisC1`; **brak obsługi per-region** na `ObjectRegion`! |
+| `anisC1` | `upstream_3_12` | `vector_param` | `*RegionwiseVector`, `1` | `PARTIAL` | `body.anisC1 = (x, y, z)` | **Uwaga:** nazwa w Fullmag to `anisC1` (nie `c1`); **brak obsługi per-region** na `ObjectRegion`! |
+| `anisC2` | `upstream_3_12` | `vector_param` | `*RegionwiseVector`, `1` | `PARTIAL` | `body.anisC2 = (x, y, z)` | Nie może być równoległy do `anisC1`; **brak obsługi per-region** na `ObjectRegion`! |
 | `anisU` | `upstream_3_12` | `vector_param` | `*RegionwiseVector`, `1` | `EXACT` | `body.anisU = (x, y, z)`; `reg.material.AnisotropyAxis = (x, y, z)` | Wektor kierunkowy normalizowany wewnętrznie w Fullmag. |
 | `B1` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `J/m3` | `UNSUPPORTED_IN_FULLMAG` | Brak mapowania stałej magnetostrykcji `B1` z zadanego tensora `exx..ezz` przez prosty atrybut na `MagnetHandle` | Wymagałoby osobnego `ElasticBody` + `MagnetostrictionLaw`; trafia do `unsupported`. |
 | `B2` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `J/m3` | `UNSUPPORTED_IN_FULLMAG` | Jak wyżej (`B2`) | Trafia do `unsupported`. |
-| `Dbulk` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `J/m2` | `EXACT` | `body.Dbulk = val`; `reg.material.Dbulk = val` | **Pułapka #16:** wzajemnie wyklucza się z `Dind != 0`. |
+| `Dbulk` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `J/m2` | `PARTIAL` | `body.Dbulk = val`; `reg.material.Dbulk = val` | **Pułapka #16:** wzajemnie wyklucza się z `Dind != 0`. |
 | `DemagAccuracy` | `upstream_3_12` | `variable` | `float64`, def=`6.0` | `UNSUPPORTED_IN_FULLMAG` | Brak pokrętła dokładności jądra demag a la `DemagAccuracy` w `study.demag(...)` | Trafia do `unsupported` (z opcją ostrzeżenia informacyjnego). |
-| `Dind` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `J/m2` | `EXACT` | `body.Dind = val`; `reg.material.Dind = val` | **Pułapka #16:** wzajemnie wyklucza się z `Dbulk != 0`. |
+| `Dind` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `J/m2` | `PARTIAL` | `body.Dind = val`; `reg.material.Dind = val` | **Pułapka #16:** wzajemnie wyklucza się z `Dbulk != 0`. |
 | `DisableSlonczewskiTorque` | `upstream_3_12` | `variable` | `bool`, def=`false` | `PARTIAL` | Pomija emisję `SlonczewskiSTT` lub wyłącza przez `study.stages.set_spin_torque_enabled(False)` | W Fullmag wyłącznik etapowy działa globalnie na `spin_torque`. |
 | `DisableZhangLiTorque` | `upstream_3_12` | `variable` | `bool`, def=`false` | `PARTIAL` | Pomija emisję `ZhangLiSTT` lub wyłącza przez `study.stages.set_spin_torque_enabled(False)` | Jak wyżej. |
 | `DoPrecess` | `upstream_3_12` | `variable` | `bool`, def=`true` | `PARTIAL` | Dla `DoPrecess = false` pomiędzy etapami: w Fullmag wyłącznie tryb relaksacji `add_relax(algorithm="llg_overdamped")` | Brak osobnego przełącznika `do_precess=False` w `add_run(...)`. |
 | `EnableDemag` | `upstream_3_12` | `variable` | `bool`, def=`true` | `EXACT` | `study.demag()` lub `study.demag(enabled=False)` | Musi być spójne w ramach badania (brak włączania/wyłączania w środku jednego obiektu między etapami). |
 | `EpsilonPrime` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `1` | `PARTIAL` | `fm.SlonczewskiSTT(..., epsilon_prime=val)` | Wymaga aktywnego `J`, `Pol`, `FixedLayer`. |
-| `FIXEDLAYER_BOTTOM` | `upstream_3_12` | `readonly` | `FixedLayerPosition`, def=`2` | `PARTIAL` | `fm.SlonczewskiSTT(..., fixed_layer_position="bottom")` | Dostępne wyłącznie w trybie legacy v0 `SlonczewskiSTT` (kanoniczny v2 zabrania `fixed_layer_position`). |
-| `FIXEDLAYER_TOP` | `upstream_3_12` | `readonly` | `FixedLayerPosition`, def=`1` | `PARTIAL` | `fm.SlonczewskiSTT(..., fixed_layer_position="top")` | Jak wyżej. |
+| `FIXEDLAYER_BOTTOM` | `upstream_3_12` | `readonly` | `FixedLayerPosition`, def=`2` | `HARNESS` | `fm.SlonczewskiSTT(..., fixed_layer_position="bottom")` | Dostępne wyłącznie w trybie legacy v0 `SlonczewskiSTT` (kanoniczny v2 zabrania `fixed_layer_position`). |
+| `FIXEDLAYER_TOP` | `upstream_3_12` | `readonly` | `FixedLayerPosition`, def=`1` | `HARNESS` | `fm.SlonczewskiSTT(..., fixed_layer_position="top")` | Jak wyżej. |
 | `FixedLayerPosition` | `upstream_3_12` | `lvalue` | `*flposition`, def=`FIXEDLAYER_TOP` | `PARTIAL` | `fixed_layer_position="top" \| "bottom"` | W trybie kanonicznym v2 zastępowane przez `stack_normal` + `free_layer_thickness_m` / `interface_id`. |
 | `FreeLayerThickness` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `m`, def=`0` | `PARTIAL` | `fm.SlonczewskiSTT(..., free_layer_thickness_m=val if val > 0 else dz)` | Gdy `0` w `.mx3`, MuMax3 wyznacza grubość z siatki (`Lz`). |
 | `frozenspins` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `1`, def=`0` | `EXACT` | `reg.freeze_spins(id=...)` lub `fm.FrozenSpins(id=..., selector=...)` przekazane w `constraints=[...]` | Działa dla `frozenspins = 1` oraz `frozenspins.SetRegion(r, 1)`. |
@@ -289,10 +289,10 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `NoDemagSpins` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `1` | `UNSUPPORTED_IN_FULLMAG` | Brak wyłączania udziału w demagnetyzacji per region w `fullmag` | Trafia do `unsupported` (z wyjątkiem trywialnego `0`). |
 | `OpenBC` | `upstream_3_12` | `variable` | `bool`, def=`false` | `PARTIAL` | Brak przełącznika otwartego warunku brzegowego wymiany `OpenBC` (w Fullmag wymiana używa domyślnych warunków Neumanna) | Odmienne od `SetPBC(0,0,0)`: dotyczy operatora wymiany/DMI na brzegu! Raportować jako `PARTIAL`/`unsupported` przy `OpenBC=true`. |
 | `Pol` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `1`, def=`1.0` | `PARTIAL` | `fm.ZhangLiSTT(..., degree=Pol)` / `fm.SlonczewskiSTT(..., degree=Pol)` | **Pułapka #12:** Fullmag wymaga `0 < degree <= 1` (`Pol == 0` odrzucane!). |
-| `Temp` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `K`, def=`0` | `EXACT` | `study.thermal_noise(Temp, seed=...)` dla `Temp > 0`; brak wywołania dla `Temp == 0` | **Pułapka #11:** brak zróżnicowania temperatury per region (`Temp.SetRegion`). |
-| `ThermSeed` | `upstream_3_12` | `function` | `(seed int)` | `EXACT` | `seed=seed if seed > 0 else None` w `study.thermal_noise(...)` | **Pułapka #11:** `seed == 0` niedozwolone w `ThermalNoise` -> użyć `None`. |
-| `xi` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `1` | `EXACT` | `fm.ZhangLiSTT(..., xi=xi)` (lub `beta=xi`) | Nie podawać jednocześnie `beta != 0` i `xi`. |
-| `EnableOersted` | `fork_origin_master` | `variable` | `bool`, def=`false` | `PARTIAL` | `study.oersted(fm.OerstedCylinder(...) \| fm.OerstedField(...))` | W Fullmag pole Oersteda wymaga jawnej geometrii walca lub rozwiązania transportu prądu. |
+| `Temp` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `K`, def=`0` | `PARTIAL` | `study.thermal_noise(Temp, seed=...)` dla `Temp > 0`; brak wywołania dla `Temp == 0` | **Pułapka #11:** brak zróżnicowania temperatury per region (`Temp.SetRegion`). |
+| `ThermSeed` | `upstream_3_12` | `function` | `(seed int)` | `PARTIAL` | `seed=seed if seed > 0 else None` w `study.thermal_noise(...)` | **Pułapka #11:** `seed == 0` niedozwolone w `ThermalNoise` -> użyć `None`. |
+| `xi` | `upstream_3_12` | `scalar_param` | `*RegionwiseScalar`, `1` | `PARTIAL` | `fm.ZhangLiSTT(..., xi=xi)` (lub `beta=xi`) | Nie podawać jednocześnie `beta != 0` i `xi`. |
+| `EnableOersted` | `fork_origin_master` | `variable` | `bool`, def=`false` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` trafia do `unsupported` (w Fullmag użyć jawnie `fm.OerstedCylinder` lub `fm.OerstedField`) | Brak automatycznego mapowania globalnego przełącznika Oersteda z forka. | W Fullmag pole Oersteda wymaga jawnej geometrii walca lub rozwiązania transportu prądu. |
 | `SpongeAlpha` | `fork_origin_master` | `scalar_excitation` | `*ScalarExcitation`, `1` | `PARTIAL` | `body.alpha.absorbing_boundary(...)` | Bezpośrednie `.Add(mask, f)` na `SpongeAlpha` nie ma pełnego odpowiednika bez profilu granicznego. |
 
 ---
@@ -304,7 +304,7 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `Antivortex` | `upstream_3_12` | `function` | `(circ int, pol int) Config` | `EXACT` | `fm.texture.antivortex(circulation=circ, core_polarity=pol, core_radius=2*dx)` | Skala rdzenia w MuMax3 `diam2 = 2*dx^2`. |
 | `BlochSkyrmion` | `upstream_3_12` | `function` | `(charge int, pol int) Config` | `PARTIAL` | `fm.texture.bloch_skyrmion(radius=R, wall_width=8*dx, chirality=charge, core_polarity=pol)` | **Pułapka #5:** Fullmag wymaga jawnych `radius > 0` i `wall_width > 0`; emiter syntetyzuje wartości i ostrzega. |
 | `Conical` | `upstream_3_12` | `function` | `(q, coneDirection Vector, coneAngle float64) Config` | `EXACT` | `fm.texture.conical(wavevector=q, cone_axis=coneDirection, cone_angle_rad=coneAngle)` | Kąt stożka w radianach w obu API. |
-| `CurrentMag` | `upstream_3_12` | `function` | `() Config` | `PARTIAL` | W interpreterze może odwoływać się do bieżącej tekstury statycznej przed etapem solvera (np. `.Add(w, RandomMagSeed(...))`); między etapami GPU jest `UNSUPPORTED_IN_FULLMAG` | Brak dostępu do bieżącego stanu GPU wewnątrz nowej kompozycji Pythona bez checkpointu. |
+| `CurrentMag` | `upstream_3_12` | `function` | `() Config` | `UNSUPPORTED_IN_FULLMAG` | Brak zrzutu `CurrentMag()` w bieżącym emiterze `.mx3` (trafia do `unsupported`) | Dynamiczne kopiowanie aktualnego stanu `m` między etapami nie jest obsługiwane. |
 | `Helical` | `upstream_3_12` | `function` | `(q data.Vector) Config` | `EXACT` | `fm.texture.helical(wavevector=q)` (lub `conical(q, q, math.pi/2)`) | Zgodne z `Helical(q) = Conical(q, q, pi/2)` z `engine/config.go:191`. |
 | `HopfionCompactSupport` | `upstream_3_12` | `function` | `(major_radius float64, minor_radius float64) Config` | `EXACT` | `fm.texture.hopfion_compact_support(major_radius, minor_radius)` | Bezpośredni odpowiednik. |
 | `LoadFile` | `upstream_3_12` | `function` | `(fname string) *data.Slice` | `PARTIAL` | `body.m.loadfile(fname)` (dla `m.LoadFile`) lub `fm.load_magnetization(fname)` | Dla `m.LoadFile` `EXACT` (OVF 1.0/2.0, Zarr, H5, NPZ/NPY); dla dowolnych masek `B_ext.Add(LoadFile(...))` wymaga zewnętrznego pliku na dysku. |
@@ -318,7 +318,7 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `Vortex` | `upstream_3_12` | `function` | `(circ int, pol int) Config` | `EXACT` | `fm.texture.vortex(circulation=circ, core_polarity=pol, core_radius=2*dx)` | Skala rdzenia `core_radius` w MuMax3 wynosi $\sqrt{2}\Delta x$ (domyślnie w Fullmag `1e-9` m). |
 | `VortexWall` | `upstream_3_12` | `function` | `(mleft, mright float64, circ, pol int) Config` | `EXACT` | `fm.texture.vortex_wall(wall_half_width=Ly/2, left_mx=mleft, right_mx=mright, circulation=circ, core_polarity=pol, core_radius=2*dx)` | Wymaga podania `wall_half_width` i `core_radius`. |
 | `CopyMRange` | `fork_origin_master` | `function` | `(dx,dy,dz, sx,sy,sz, w,h,d int, wrap bool)` | `UNSUPPORTED_IN_FULLMAG` | Brak kopiowania bloków komórek `m` w trakcie symulacji w `fullmag` | Trafia do `unsupported`. |
-| `LoadOvfFile` | `fork_origin_master` | `function` | `(filename string) *data.Slice` | `PARTIAL` | `body.m.loadfile(filename, format="ovf")` | Alias zgodności OVF z `LoadFile`. |
+| `LoadOvfFile` | `fork_origin_master` | `function` | `(filename string) *data.Slice` | `EXACT` | `body.m.loadfile(filename, format="ovf")` | Alias zgodności OVF z `LoadFile`. |
 | `Radial` | `fork_origin_master` | `function` | `(charge int, pol int) Config` | `UNSUPPORTED_IN_FULLMAG` | Brak presetu `fm.texture.radial(...)` w `fullmag.init.textures` | Może być emulowane tylko przez `neel_skyrmion` dla $q=+1$ z jawnym ostrzeżeniem, ogólnie `unsupported`. |
 
 ---
@@ -337,19 +337,19 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `FixedLayer` | `upstream_3_12` | `excitation` | `*Excitation <- VectorFunction`, `1` | `PARTIAL` | `fm.SlonczewskiSTT(..., spin_polarization=(px, py, pz))` | Fullmag przyjmuje jednorodny kierunek `spin_polarization` (brak zmiennej w czasie/przestrzeni warstwy stałej). |
 | `FunctionFromDatafile` | `upstream_3_12` | `function` | `(fname string, xCol, yCol int, method string) func(float64) float64` | `PARTIAL` | Dla `PiecewiseLinear` (`RegionalFieldDrive`) przy interpolacji liniowej albo w interpreterze dla argumentów skalarnych | W ogólnym użyciu z `t` jako funkcja na `Msat`/`B_ext` wymaga pliku CSV w katalogu źródłowym i dyskretyzacji do `PiecewiseLinear`. |
 | `J` | `upstream_3_12` | `excitation` | `*Excitation <- VectorFunction`, `A/m2` | `PARTIAL` | `fm.ZhangLiSTT(current_density=...)` lub `fm.SlonczewskiSTT(current_density=...)` | **Pułapka #12:** `ZhangLiSTT` nie wspiera `time_expression` ani niezerowego `J(x,y,z)`. |
-| `NewScalarMask` | `upstream_3_12` | `function` | `(Nx int, Ny int, Nz int) *data.Slice` | `PARTIAL` | Tablica pomocnicza `Mx3Slice(ncomp=1)` w interpreterze (dla masek skalarnych przy użyciu w pętlach) | Brak osobnego `study.new_scalar_mask()`; służy jako pośrednik w skryptach. |
-| `NewSlice` | `upstream_3_12` | `function` | `(ncomp, Nx, Ny, Nz int) *data.Slice` | `PARTIAL` | Gdy `ncomp == 3` i użyte w `B_ext.Add(...)` -> `study.new_vector_mask()`; inaczej bufor interpretera | `NewSlice(3, Nx, Ny, Nz)` w `b_ext_add.mx3` mapuje się bezpośrednio na `VectorMask`. |
+| `NewScalarMask` | `upstream_3_12` | `function` | `(Nx int, Ny int, Nz int) *data.Slice` | `HARNESS` | Tablica pomocnicza `Mx3Slice(ncomp=1)` w interpreterze (dla masek skalarnych przy użyciu w pętlach) | Brak osobnego `study.new_scalar_mask()`; służy jako pośrednik w skryptach. |
+| `NewSlice` | `upstream_3_12` | `function` | `(ncomp, Nx, Ny, Nz int) *data.Slice` | `HARNESS` | Gdy `ncomp == 3` i użyte w `B_ext.Add(...)` -> `study.new_vector_mask()`; inaczej bufor interpretera | `NewSlice(3, Nx, Ny, Nz)` w `b_ext_add.mx3` mapuje się bezpośrednio na `VectorMask`. |
 | `NewVectorMask` | `upstream_3_12` | `function` | `(Nx int, Ny int, Nz int) *data.Slice` | `EXACT` | `study.new_vector_mask(size=(Nx, Ny, Nz), cell=(dx, dy, dz))` | Z dokładnymi odpowiednikami `.index2coord(i, j, k)` i `.set_vector(i, j, k, (bx, by, bz))`. |
 | `Vector` | `upstream_3_12` | `function` | `(x, y, z float64) data.Vector` | `EXACT` | Krotka `(x, y, z)` (albo symboliczny `Mx3Vector` gdy argumenty zależą od `t`) | Indeksowanie `v[0..2]` oraz metody `.X()`, `.Add()` itd. |
-| `cpwVectorMask` | `fork_origin_master` | `function` | `(current, width, height, distance, xOffset, zOffset float64) *data.Slice` | `PARTIAL` | Konstrukcja analityczna / `study.new_vector_mask()` lub `CPWAntennaLayout` | Wzór Biot-Savarta falowodu współpłaszczyznowego w `engine/field_from_wire.go`. |
-| `cpwVectorMaskGPU` | `fork_origin_master` | `function` | `(current, width, height, distance, xOffset, zOffset float64) *data.Slice` | `PARTIAL` | Wariant GPU funkcji `cpwVectorMask` | Jak wyżej. |
+| `cpwVectorMask` | `fork_origin_master` | `function` | `(current, width, height, distance, xOffset, zOffset float64) *data.Slice` | `UNSUPPORTED_IN_FULLMAG` | Brak wsparcia dla maski CPW forka w bieżącym emiterze `.mx3` (trafia do `unsupported`) | Możliwa ręczna migracja na `fm.antennas` / `CPWAntennaLayout`. |
+| `cpwVectorMaskGPU` | `fork_origin_master` | `function` | `(current, width, height, distance, xOffset, zOffset float64) *data.Slice` | `UNSUPPORTED_IN_FULLMAG` | Brak wsparcia dla maski GPU CPW forka w bieżącym emiterze `.mx3` (trafia do `unsupported`) | Wariant GPU funkcji `cpwVectorMask`. |
 | `FeedbackLoop` | `fork_origin_master` | `function` | `(inputMask, outputMask *data.Slice, gain float64)` | `UNSUPPORTED_IN_FULLMAG` | Brak sprzężenia zwrotnego w pętli zamkniętej w runtime `fullmag` | Trafia do `unsupported`. |
-| `fieldFromWireVectorMask` | `fork_origin_master` | `function` | `(current, width, height, xCenter, zCenter float64) *data.Slice` | `PARTIAL` | Analityczna maska pola drutu prostokątnego w `study.new_vector_mask()` / `MaskAntenna` | Z `engine/field_from_wire.go`. |
-| `I_oersted` | `fork_origin_master` | `scalar_excitation` | `*ScalarExcitation`, `1` | `PARTIAL` | `time_dependence=` w `fm.OerstedCylinder` | Wymaga włączonego `Oersted`. |
-| `J_oersted` | `fork_origin_master` | `excitation` | `*Excitation`, `A/m2` | `PARTIAL` | `fm.OerstedCylinder` / `fm.OerstedField` | Wymaga jawnego określenia geometrii przewodnika w Fullmag. |
+| `fieldFromWireVectorMask` | `fork_origin_master` | `function` | `(current, width, height, xCenter, zCenter float64) *data.Slice` | `UNSUPPORTED_IN_FULLMAG` | Brak wsparcia dla maski drutu forka w bieżącym emiterze `.mx3` (trafia do `unsupported`) | Możliwa ręczna definicja przez `study.new_vector_mask()`. |
+| `I_oersted` | `fork_origin_master` | `scalar_excitation` | `*ScalarExcitation`, `1` | `UNSUPPORTED_IN_FULLMAG` | Brak wsparcia dla mnożnika prądu Oersteda forka w bieżącym emiterze `.mx3` (trafia do `unsupported`) | W Fullmag użyć `time_dependence` na `fm.OerstedCylinder`. |
+| `J_oersted` | `fork_origin_master` | `excitation` | `*Excitation`, `A/m2` | `UNSUPPORTED_IN_FULLMAG` | Brak wsparcia dla `J_oersted` forka w bieżącym emiterze `.mx3` (trafia do `unsupported`) | W Fullmag użyć jawnie `fm.OerstedCylinder` / `fm.OerstedField`. |
 | `magModulatedByMask` | `fork_origin_master` | `function` | `(mask *data.Slice) float64` | `UNSUPPORTED_IN_FULLMAG` | Brak funkcji projekcji na maskę w czasie wykonania | Trafia do `unsupported`. |
 | `magModulatedByMaskGPU` | `fork_origin_master` | `function` | `(mask *data.Slice) float64` | `UNSUPPORTED_IN_FULLMAG` | Brak wariantu GPU projekcji | Trafia do `unsupported`. |
-| `readArrayFromFile` | `fork_origin_master` | `function` | `(filename string) InputArray` | `PARTIAL` | Odczyt tablicy CSV w interpreterze (wyłącznie w katalogu źródłowym) | Umożliwia rozwijanie pętli po wartościach z pliku podczas translacji. |
+| `readArrayFromFile` | `fork_origin_master` | `function` | `(filename string) InputArray` | `EXACT` | Odczyt tablicy CSV w interpreterze (wyłącznie w katalogu źródłowym) | Umożliwia rozwijanie pętli po wartościach z pliku podczas translacji. |
 | `readArrayFromString` | `fork_origin_master` | `function` | `(input string) InputArray` | `EXACT` | Parsowanie listy floatów w interpreterze (`Mx3InputArray`) | W pełni ewaluowane podczas interpretacji. |
 
 ---
@@ -365,7 +365,7 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `B_demag` | `upstream_3_12` | `vector_field` | `VectorField`, `T` | `PARTIAL` | `study.save("H_demag", ...)` | **Pułapka #14:** `H_demag` [A/m]. |
 | `B_eff` | `upstream_3_12` | `vector_field` | `VectorField`, `T` | `PARTIAL` | `study.save("H_eff", ...)` | **Pułapka #14:** `H_eff` [A/m]. |
 | `B_exch` | `upstream_3_12` | `vector_field` | `VectorField`, `T` | `PARTIAL` | `study.save("H_ex", ...)` | **Pułapka #14:** `H_ex` [A/m] (uwaga na brak `c` w nazwie!). |
-| `B_mel` | `upstream_3_12` | `vector_field` | `VectorField`, `T` | `PARTIAL` | `study.save("H_mel", ...)` (tylko przy pełnym sprzężeniu magnetosprężystym) | W zwykłych skryptach z `exx..ezz` bez `ElasticBody` trafia do `unsupported`. |
+| `B_mel` | `upstream_3_12` | `vector_field` | `VectorField`, `T` | `UNSUPPORTED_IN_FULLMAG` | Pole magnetosprężyste `B_mel` nie jest mapowane w bieżącym emiterze `.mx3` (trafia do `unsupported`) | Brak automatycznego obniżania do `ElasticBody` + `MagnetostrictionLaw`. |
 | `B_therm` | `upstream_3_12` | `readonly` | `*thermField`, `T` | `PARTIAL` | `study.save("H_therm", ...)` | Nazwa `H_therm` [A/m]. |
 | `DindCoupling` | `upstream_3_12` | `scalar_field` | `ScalarField`, `arb.` | `UNSUPPORTED_IN_FULLMAG` | Brak diagnostycznego pola sprzężenia DMI w `_KNOWN_FIELDS` | Trafia do `unsupported`. |
 | `E_anis` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `J` | `PARTIAL` | `quantities=["e_ani"]` w `study.tableautosave(...)` | **Pułapka #13:** nigdy do `study.tableadd(...)`! Jednorazowy `.Get()` bez solvera nieosiągalny. |
@@ -404,29 +404,29 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | Symbol | Pochodzenie | Kind | Sygnatura / Jednostka / Domyślna | Status | Odpowiednik Fullmag Python DSL (lub klasyfikacja luki) | Uwagi / Pułapki |
 |---|---|---|---|---|---|---|
 | `ClearPostSteps` | `upstream_3_12` | `function` | `()` | `UNSUPPORTED_IN_FULLMAG` | Brak tablicy callbacków post-step w `fullmag` | Trafia do `unsupported`. |
-| `dt` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `s` | `PARTIAL` | `quantities=["dt"]` w `study.tableautosave(...)` | Jednorazowy odczyt `dt.Get()` w trakcie skryptu nieosiągalny. |
+| `dt` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `s` | `HARNESS` | `quantities=["dt"]` w `study.tableautosave(...)` | Jednorazowy odczyt `dt.Get()` w trakcie skryptu nieosiągalny. |
 | `FixDt` | `upstream_3_12` | `variable` | `float64`, `s`, def=`0.0` | `EXACT` | `study.solver(..., fix_dt=FixDt)` gdy `FixDt > 0`; `None` gdy `0.0` | Wzajemnie wyklucza się z opcjami adaptacyjnymi w `study.solver`. |
-| `Headroom` | `upstream_3_12` | `variable` | `float64`, def=`0.8` | `PARTIAL` | Zbliżone do `AdaptiveTimestep(safety=Headroom)` (domyślnie `0.9`) | Dopuszczalne jedynie przy trybie adaptacyjnym. |
-| `LastErr` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `1` | `UNSUPPORTED_IN_FULLMAG` | Brak w `table_autosave.rs` | Trafia do `unsupported`. |
+| `Headroom` | `upstream_3_12` | `variable` | `float64`, def=`0.8` | `UNSUPPORTED_IN_FULLMAG` | Parametr `Headroom` nie jest eksponowany na `study.solver(...)` i trafia do `unsupported` | Fullmag używa domyślnego `safety=0.9` w `AdaptiveTimestep`. |
+| `LastErr` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `1` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
 | `MaxDt` | `upstream_3_12` | `variable` | `float64`, `s`, def=`0.0` | `EXACT` | `study.solver(..., dt_max=MaxDt)` lub `add_relax(..., dt_max=...)` | W Fullmag wymagane również `max_err` przy ustawianiu `dt_max`. |
 | `MaxErr` | `upstream_3_12` | `variable` | `float64`, def=`1e-5` | `EXACT` | `study.solver(..., max_err=MaxErr)` | Przekazywane do solvera adaptacyjnego (`rk23`/`rk45`). |
 | `MinDt` | `upstream_3_12` | `variable` | `float64`, `s`, def=`0.0` | `EXACT` | `study.solver(..., dt_min=MinDt)` | Domyślnie `1e-15` s w Fullmag, gdy podano `max_err`. |
 | `Minimize` | `upstream_3_12` | `function` | `() bool` | `EXACT` | `study.stages.add_minimize(method="bb", tolT=MinimizerStop, max_steps=...)` | Zwraca `bool` w interpreterze (dla `ExpectB(..., Minimize(), true)`). Nie przyjmuje `dt` ani `solver`. |
-| `MinimizerSamples` | `upstream_3_12` | `variable` | `int`, def=`10` | `PARTIAL` | Brak parametru liczby próbek historii w `add_minimize` | Rejestrowane jako informacja / ostrzeżenie; nie blokuje `add_minimize`. |
+| `MinimizerSamples` | `upstream_3_12` | `variable` | `int`, def=`10` | `UNSUPPORTED_IN_FULLMAG` | Okno próbek `MinimizerSamples` nie jest eksponowane w `add_minimize(...)` i trafia do `unsupported` | Parametr specyficzny dla minimizera MuMax3. |
 | `MinimizerStop` | `upstream_3_12` | `variable` | `float64`, def=`1e-6` | `EXACT` | `tolT=MinimizerStop` w `study.stages.add_minimize(...)` | Kryterium zbieżności w Teslach / dM. |
 | `MinimizeWallClockTime` | `upstream_3_12` | `variable` | `float64`, `s`, def=`-1.0` | `UNSUPPORTED_IN_FULLMAG` | Brak limitu wall-clock na etapie `add_minimize` | Odnotowywane w `unsupported` gdy `> 0`. |
-| `NEval` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `1` | `UNSUPPORTED_IN_FULLMAG` | Brak licznika ewaluacji RHS w `table_autosave.rs` | Trafia do `unsupported`. |
-| `PeakErr` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `1` | `UNSUPPORTED_IN_FULLMAG` | Brak w `table_autosave.rs` | Trafia do `unsupported`. |
+| `NEval` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `1` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
+| `PeakErr` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `1` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
 | `Relax` | `upstream_3_12` | `function` | `() bool` | `EXACT` | `study.stages.add_relax(algorithm="llg_overdamped", tolT=..., max_steps=100000, relax_alpha=1.0, max_err=1e-5, dt_min=1e-15, dt_max=1e-11)` | **Pułapka #10:** zakaz `dt="auto"`, `max_error=`, `tol=`. Zwraca `bool` w interpreterze. |
 | `RelaxTorqueThreshold` | `upstream_3_12` | `variable` | `float64`, `T`, def=`-1.0` | `EXACT` | `tolT=RelaxTorqueThreshold` gdy `> 0`, inaczej `tolT=1e-6` | Uwaga na różnicę zatrzymania: przy `-1` MuMax3 zatrzymuje się przy wzroście średniego momentu. |
-| `RelaxWallClockTime` | `upstream_3_12` | `variable` | `float64`, `s`, def=`-1.0` | `PARTIAL` | Przybliżone przez `max_relaxation_time_s` (czas fizyczny, nie wall-clock) lub `UNSUPPORTED_IN_FULLMAG` dla ścisłego wall-clock | Odnotować różnicę czas fizyczny vs wall-clock. |
+| `RelaxWallClockTime` | `upstream_3_12` | `variable` | `float64`, `s`, def=`-1.0` | `UNSUPPORTED_IN_FULLMAG` | Limit czasu ściennego `RelaxWallClockTime` nie ma odpowiednika w `add_relax(...)` i trafia do `unsupported` | Fullmag ma wyłącznie fizyczny `max_relaxation_time_s`. |
 | `Run` | `upstream_3_12` | `function` | `(seconds float64)` | `EXACT` | `study.stages.add_run(seconds)` | Wymaga `seconds > 0`. |
 | `RunWhile` | `upstream_3_12` | `function` | `(condition func() bool)` | `UNSUPPORTED_IN_FULLMAG` | Brak `stages.add_run_while`; `study.run_while` zapada się w trybie capture (`export-run-config`) | **Pułapka #16:** jawnie trafia do `unsupported`. |
 | `SetSolver` | `upstream_3_12` | `function` | `(typ int)` | `PARTIAL` | `2 -> "heun"`, `3 -> "rk23"`, `4 -> "rk4"`, `5 -> "rk45"` (`EXACT`); `1` (Euler), `6` (RK56), `-1` (BwEuler) **brak w Fullmag** -> ostrzeżenie + `"rk45"` lub `unsupported` | Wszystkie 13 wywołań w korpusie używa kodów liczbowych. |
-| `step` | `upstream_3_12` | `variable` | `int`, def=`0` | `PARTIAL` | `quantities=["step"]` w `study.tableautosave(...)` | Mutacja `step = 0` lub odczyt w trakcie skryptu bez solvera nieosiągalne. |
+| `step` | `upstream_3_12` | `variable` | `int`, def=`0` | `HARNESS` | `quantities=["step"]` w `study.tableautosave(...)` | Mutacja `step = 0` lub odczyt w trakcie skryptu bez solvera nieosiągalne. |
 | `Steps` | `upstream_3_12` | `function` | `(n int)` | `PARTIAL` | `study.stages.add_run(n * fix_dt)` wyłącznie gdy `FixDt > 0`; inaczej `UNSUPPORTED_IN_FULLMAG` | Fullmag nie ma etapu o zadanej liczbie kroków przy kroku adaptacyjnym. |
 | `t` | `upstream_3_12` | `tvar` | `float64`, `s`, def=`0.0` | `EXACT` | Zmienna czasu w `fm.time` / `fm.space_time` / `TimeExpression` oraz kolumna `"t"` w `tableautosave` | Jedyne `DeclTVar`; nie zamraża się w `Fix()`. |
-| `MinimizeMaxSteps` | `fork_origin_master` | `variable` | `int`, def=`1_000_000` | `EXACT` | `study.stages.add_minimize(..., max_steps=MinimizeMaxSteps)` | Bezpośredni odpowiednik. |
+| `MinimizeMaxSteps` | `fork_origin_master` | `variable` | `int`, def=`1_000_000` | `PARTIAL` | `study.stages.add_minimize(..., max_steps=MinimizeMaxSteps)` | Bezpośredni odpowiednik. |
 | `MinimizeMaxTimeSeconds` | `fork_origin_master` | `variable` | `float64`, `s`, def=`604800` | `UNSUPPORTED_IN_FULLMAG` | Brak limitu wall-clock w `add_minimize` | Trafia do `unsupported` gdy zmienione na potrzeby limitu. |
 | `RunWithoutPrecession` | `fork_origin_master` | `function` | `(seconds float64)` | `UNSUPPORTED_IN_FULLMAG` | Brak flagi `do_precess=False` na `study.stages.add_run(seconds)` | Najbliższym przybliżeniem jest `add_relax(max_relaxation_time_s=seconds)`, raportować w `unsupported`. |
 
@@ -451,23 +451,23 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `CustomQuantity` | `upstream_3_12` | `function` | `(inSlice *data.Slice) Quantity` | `UNSUPPORTED_IN_FULLMAG` | Brak wstrzykiwania własnych `Quantity` ze `Slice` | Trafia do `unsupported`. |
 | `Div` | `upstream_3_12` | `function` | `(a Quantity, b Quantity) Quantity` | `UNSUPPORTED_IN_FULLMAG` | Brak algebry `Quantity` | Trafia do `unsupported`. |
 | `Dot` | `upstream_3_12` | `function` | `(a Quantity, b Quantity) Quantity` | `UNSUPPORTED_IN_FULLMAG` | Brak algebry `Quantity` | Trafia do `unsupported`. |
-| `DUMP` | `upstream_3_12` | `readonly` | `OutputFormat`, def=`5` | `UNSUPPORTED_IN_FULLMAG` | Brak formatu `DUMP` w `study.storage` | Trafia do `unsupported`. |
+| `DUMP` | `upstream_3_12` | `readonly` | `OutputFormat`, def=`5` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
 | `EdgeCarryShift` | `upstream_3_12` | `variable` | `bool`, def=`false` | `UNSUPPORTED_IN_FULLMAG` | Brak przesuwnego okna `Shift()` w `fullmag` | Trafia do `unsupported`. |
-| `FilenameFormat` | `upstream_3_12` | `lvalue` | `*fformat <- string`, def=`"%s%06d"` | `UNSUPPORTED_IN_FULLMAG` | Nazwy artefaktów Zarr/HDF5 są zarządzane przez runtime Fullmag | Trafia do `unsupported`. |
+| `FilenameFormat` | `upstream_3_12` | `lvalue` | `*fformat <- string`, def=`"%s%06d"` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
 | `Flush` | `upstream_3_12` | `function` | `()` | `HARNESS` | Zapis I/O w Fullmag opróżniany jest deterministycznie na końcu etapu | Bez wpływu na fizykę (`harness`). |
 | `Madd` | `upstream_3_12` | `function` | `(a, b Quantity, fac1, fac2 float64) *mAddition` | `UNSUPPORTED_IN_FULLMAG` | Brak algebry `Quantity` | Trafia do `unsupported`. |
 | `Masked` | `upstream_3_12` | `function` | `(q Quantity, shape Shape) Quantity` | `UNSUPPORTED_IN_FULLMAG` | Brak maskowania `Quantity` kształtem | Trafia do `unsupported`. |
 | `Mul` | `upstream_3_12` | `function` | `(a Quantity, b Quantity) Quantity` | `UNSUPPORTED_IN_FULLMAG` | Brak algebry `Quantity` | Trafia do `unsupported`. |
 | `MulMV` | `upstream_3_12` | `function` | `(Ax, Ay, Az, b Quantity) Quantity` | `UNSUPPORTED_IN_FULLMAG` | Brak operatora macierzowo-wektorowego na `Quantity` | Trafia do `unsupported`. |
 | `Normalized` | `upstream_3_12` | `function` | `(q Quantity) Quantity` | `UNSUPPORTED_IN_FULLMAG` | Brak algebry `Quantity` | Trafia do `unsupported`. |
-| `OutputFormat` | `upstream_3_12` | `lvalue` | `*oformat`, def=`OVF2_BINARY` | `UNSUPPORTED_IN_FULLMAG` | Fullmag zapisuje przebiegi w `zarr`/`hdf5`, nie w seriach OVF/DUMP | Trafia do `unsupported`. |
-| `OVF1_BINARY` | `upstream_3_12` | `readonly` | `OutputFormat`, def=`2` | `UNSUPPORTED_IN_FULLMAG` | Tylko jednorazowy import/eksport stanu `state_io` wspiera OVF1/2 | Trafia do `unsupported`. |
-| `OVF1_TEXT` | `upstream_3_12` | `readonly` | `OutputFormat`, def=`1` | `UNSUPPORTED_IN_FULLMAG` | Jak wyżej | Trafia do `unsupported`. |
-| `OVF2_BINARY` | `upstream_3_12` | `readonly` | `OutputFormat`, def=`4` | `UNSUPPORTED_IN_FULLMAG` | Jak wyżej | Trafia do `unsupported`. |
-| `OVF2_TEXT` | `upstream_3_12` | `readonly` | `OutputFormat`, def=`3` | `UNSUPPORTED_IN_FULLMAG` | Jak wyżej | Trafia do `unsupported`. |
+| `OutputFormat` | `upstream_3_12` | `lvalue` | `*oformat`, def=`OVF2_BINARY` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
+| `OVF1_BINARY` | `upstream_3_12` | `readonly` | `OutputFormat`, def=`2` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
+| `OVF1_TEXT` | `upstream_3_12` | `readonly` | `OutputFormat`, def=`1` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
+| `OVF2_BINARY` | `upstream_3_12` | `readonly` | `OutputFormat`, def=`4` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
+| `OVF2_TEXT` | `upstream_3_12` | `readonly` | `OutputFormat`, def=`3` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
 | `RunningAverage` | `upstream_3_12` | `function` | `(q Quantity) Quantity` | `UNSUPPORTED_IN_FULLMAG` | Brak wbudowanego operatora średniej kroczącej `Quantity` | Trafia do `unsupported`. |
 | `Save` | `upstream_3_12` | `function` | `(q Quantity)` | `PARTIAL` | `study.stages.add_save_state(artifact_name=...)` dla `m`; pozostałe `Quantity` -> `UNSUPPORTED_IN_FULLMAG` | **Pułapka #14:** nie używać `study.save` do jednorazowego zapisu stanu! |
-| `SaveAs` | `upstream_3_12` | `function` | `(q Quantity, fname string)` | `PARTIAL` | `study.stages.add_save_state(artifact_name=fname)` dla `m`; pozostałe pola -> `UNSUPPORTED_IN_FULLMAG` | Brak jednorazowego zrzutu dowolnego pola `B_eff`/`B_ext`. |
+| `SaveAs` | `upstream_3_12` | `function` | `(q Quantity, fname string)` | `UNSUPPORTED_IN_FULLMAG` | Jednorazowy zapis nazwanego pola `SaveAs` nie ma odpowiednika w `study.stages` (trafia do `unsupported`) | Do checkpointów stanu `m` użyć ręcznie `study.stages.add_save_state(...)`. |
 | `Shift` | `upstream_3_12` | `function` | `(dx int)` | `UNSUPPORTED_IN_FULLMAG` | Brak przesuwnego okna symulacyjnego w Fullmag | Trafia do `unsupported`. |
 | `Shifted` | `upstream_3_12` | `function` | `(q Quantity, dx, dy, dz int) Quantity` | `UNSUPPORTED_IN_FULLMAG` | Brak operatora przesunięcia `Quantity` | Trafia do `unsupported`. |
 | `ShiftGeom` | `upstream_3_12` | `variable` | `bool`, def=`true` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `Shift()` | Trafia do `unsupported`. |
@@ -479,31 +479,31 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `ShiftRegions` | `upstream_3_12` | `variable` | `bool`, def=`true` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `Shift()` | Trafia do `unsupported`. |
 | `Snapshot` | `upstream_3_12` | `function` | `(q Quantity)` | `UNSUPPORTED_IN_FULLMAG` | Brak jednorazowego renderowania obrazu PNG/JPG w `fullmag` | Trafia do `unsupported`. |
 | `SnapshotAs` | `upstream_3_12` | `function` | `(q Quantity, fname string)` | `UNSUPPORTED_IN_FULLMAG` | Jak wyżej | Trafia do `unsupported`. |
-| `SnapshotFormat` | `upstream_3_12` | `variable` | `string`, def=`"jpg"` | `UNSUPPORTED_IN_FULLMAG` | Jak wyżej | Trafia do `unsupported`. |
+| `SnapshotFormat` | `upstream_3_12` | `variable` | `string`, def=`"jpg"` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
 | `Sum` | `upstream_3_12` | `function` | `(q Quantity) float64` | `UNSUPPORTED_IN_FULLMAG` | Brak sumy przestrzennej `Quantity` w skryptach `fullmag` | Trafia do `unsupported`. |
 | `SumVector` | `upstream_3_12` | `function` | `(q Quantity) data.Vector` | `UNSUPPORTED_IN_FULLMAG` | Jak wyżej | Trafia do `unsupported`. |
 | `TableAdd` | `upstream_3_12` | `function` | `(col Quantity)` | `PARTIAL` | Skalary globalne (`E_*`, `maxTorque`) -> `quantities=[...]` w `study.tableautosave(...)`; `m` -> `study.tableadd(body.m)` (po `tableautosave`); reszta -> `unsupported` | **Pułapka #13:** `table_autosave.rs` dopuszcza w `tableadd` wyłącznie `object.m[.x/y/z]`! |
 | `TableAddVar` | `upstream_3_12` | `function` | `(x ScalarFunction, name, unit string)` | `UNSUPPORTED_IN_FULLMAG` | Brak ewaluacji dowolnych wyrażeń skalarnych jako kolumn w `table_autosave.rs` | Trafia do `unsupported`. |
 | `TableAutoSave` | `upstream_3_12` | `function` | `(period float64)` | `EXACT` | `study.tableautosave(period, quantities=[...])` | **Pułapka #13:** emitować PRZED `study.tableadd(...)`. |
-| `TablePrint` | `upstream_3_12` | `function` | `(msg ...interface{})` | `UNSUPPORTED_IN_FULLMAG` | Brak dopisywania surowego tekstu do tabeli czasowej | Trafia do `unsupported`. |
+| `TablePrint` | `upstream_3_12` | `function` | `(msg ...interface{})` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
 | `TableSave` | `upstream_3_12` | `function` | `()` | `UNSUPPORTED_IN_FULLMAG` | Brak jednorazowego zapisu wiersza tabeli poza `tableautosave` | Trafia do `unsupported`. |
 | `TotalShift` | `upstream_3_12` | `variable` | `float64`, `m`, def=`0.0` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `Shift()` | Trafia do `unsupported`. |
-| `AutoSaveAs` | `fork_origin_master` | `function` | `(quantity, name, period)` | `PARTIAL` | `study.save(mapped_qty, every=period)` | Nazwa zestawu `name` scalana z katalogiem wyjściowym Fullmag. |
-| `AutoSaveAsChunk` | `fork_origin_master` | `function` | `(quantity, name, period, requested)` | `PARTIAL` | `study.save(mapped_qty, every=period)` (ignoruje ręczne `Chunk`) | Ręczne chunkowanie Zarr zarządza runtime Fullmag. |
-| `AutoSaveOvf` | `fork_origin_master` | `function` | `(q Quantity, period float64)` | `PARTIAL` | `study.save(mapped_qty, every=period)` (z ostrzeżeniem o formacie Zarr/HDF5) | Brak okresowego zapisu OVF w runach Fullmag. |
+| `AutoSaveAs` | `fork_origin_master` | `function` | `(quantity, name, period)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` nazwany zapis forka trafia do `unsupported` | Do zapisu okresowego użyć standardowego `study.save(qty, every=...)`. |
+| `AutoSaveAsChunk` | `fork_origin_master` | `function` | `(quantity, name, period, requested)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` chunkowany zapis forka trafia do `unsupported` | Chunkowanie Zarr zarządza runtime Fullmag. |
+| `AutoSaveOvf` | `fork_origin_master` | `function` | `(q Quantity, period float64)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` okresowy zapis OVF forka trafia do `unsupported` | Fullmag zapisuje przebiegi w Zarr/HDF5. |
 | `Chunk` | `fork_origin_master` | `function` | `(x, y, z, components int) Chunking` | `UNSUPPORTED_IN_FULLMAG` | Brak ręcznej konfiguracji chunków Zarr w `StudyBuilder` | Trafia do `unsupported`. |
 | `CoreLayer` | `fork_origin_master` | `variable` | `int`, def=`-1` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `CoreTrack()` | Trafia do `unsupported`. |
 | `CoreTrack` | `fork_origin_master` | `function` | `()` | `UNSUPPORTED_IN_FULLMAG` | Brak wbudowanego śledzenia rdzenia wiru w tabeli `fullmag-runner` (dostępne jako postprocessing `fullmag.analysis.vortex`) | Trafia do `unsupported`. |
-| `FftSave` | `fork_origin_master` | `function` | `()` | `PARTIAL` | Wyniki widmowe produkowane automatycznie przez `study.stages.fft_response(...)` | Zamiast ręcznego CSV po przebiegu. |
-| `FftSavePerCell` | `fork_origin_master` | `function` | `()` | `PARTIAL` | `study.save("m", every=...)` + analiza po przebiegu (`fullmag.analysis.spectrum`) | Placeholder także w forku MuMax3. |
-| `FftTrack` | `fork_origin_master` | `function` | `(q, minFreqGHz, maxFreqGHz, dFreqGHz)` | `PARTIAL` | `study.stages.fft_response(...)` | Zakres częstotliwości / komponent odmiennie parametryzowane w `GammaResponseAnalysis`. |
-| `HDF5` | `fork_origin_master` | `readonly` | `StorageFormatType`, def=`2` | `EXACT` | `"hdf5"` w `study.storage(data_format="hdf5")` | Obsługiwane natywnie przez `StudyBuilder.storage`. |
-| `OVF` | `fork_origin_master` | `readonly` | `StorageFormatType`, def=`0` | `UNSUPPORTED_IN_FULLMAG` | `study.storage` dopuszcza wyłącznie `"zarr"` albo `"hdf5"` | Trafia do `unsupported`. |
-| `PreviewXDataPoints` | `fork_origin_master` | `variable` | `int`, def=`100` | `UNSUPPORTED_IN_FULLMAG` | Parametr UI starego webui MuMax3 | Trafia do `unsupported`. |
-| `PreviewYDataPoints` | `fork_origin_master` | `variable` | `int`, def=`100` | `UNSUPPORTED_IN_FULLMAG` | Parametr UI starego webui MuMax3 | Trafia do `unsupported`. |
-| `SaveAsChunk` | `fork_origin_master` | `function` | `(quantity, name, requested)` | `PARTIAL` | `study.stages.add_save_state(...)` dla `m` | Ignoruje ręczne `Chunk`. |
-| `SaveOvf` | `fork_origin_master` | `function` | `(q Quantity)` | `PARTIAL` | `study.stages.add_save_state(..., format="ovf")` dla `m` | Brak jednorazowego OVF dla innych pól. |
-| `SaveOvfAs` | `fork_origin_master` | `function` | `(q, fname string)` | `PARTIAL` | `study.stages.add_save_state(artifact_name=fname, format="ovf")` dla `m` | Jak wyżej. |
+| `FftSave` | `fork_origin_master` | `function` | `()` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` eksport CSV NUDFT forka trafia do `unsupported` | Analiza częstotliwościowa w Fullmag używa `study.stages.fft_response(...)`. |
+| `FftSavePerCell` | `fork_origin_master` | `function` | `()` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` placeholder forka trafia do `unsupported` | Placeholder również w forku `MateuszZelent/3`. |
+| `FftTrack` | `fork_origin_master` | `function` | `(q, minFreqGHz, maxFreqGHz, dFreqGHz)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` śledzenie NUDFT forka trafia do `unsupported` | W Fullmag służy do tego ręczne `study.stages.fft_response(...)`. |
+| `HDF5` | `fork_origin_master` | `readonly` | `StorageFormatType`, def=`2` | `HARNESS` | `"hdf5"` w `study.storage(data_format="hdf5")` | Obsługiwane natywnie przez `StudyBuilder.storage`. |
+| `OVF` | `fork_origin_master` | `readonly` | `StorageFormatType`, def=`0` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
+| `PreviewXDataPoints` | `fork_origin_master` | `variable` | `int`, def=`100` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
+| `PreviewYDataPoints` | `fork_origin_master` | `variable` | `int`, def=`100` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
+| `SaveAsChunk` | `fork_origin_master` | `function` | `(quantity, name, requested)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` chunkowany zapis forka trafia do `unsupported` | Trafia do `unsupported`. |
+| `SaveOvf` | `fork_origin_master` | `function` | `(q Quantity)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` jednorazowy zapis OVF forka trafia do `unsupported` | Trafia do `unsupported`. |
+| `SaveOvfAs` | `fork_origin_master` | `function` | `(q, fname string)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` nazwany jednorazowy zapis OVF forka trafia do `unsupported` | Trafia do `unsupported`. |
 | `SkyrmionBackground` | `fork_origin_master` | `variable` | `float64`, def=`-1.0` | `UNSUPPORTED_IN_FULLMAG` | Brak wbudowanego trackera skyrmionów w `fullmag-runner` | Trafia do `unsupported`. |
 | `SkyrmionLayer` | `fork_origin_master` | `variable` | `int`, def=`-1` | `UNSUPPORTED_IN_FULLMAG` | Brak wbudowanego trackera skyrmionów | Trafia do `unsupported`. |
 | `SkyrmionMaxDisplacement` | `fork_origin_master` | `variable` | `float64`, `m`, def=`0.0` | `UNSUPPORTED_IN_FULLMAG` | Brak wbudowanego trackera skyrmionów | Trafia do `unsupported`. |
@@ -514,9 +514,9 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `SkyrmionSeedY` | `fork_origin_master` | `variable` | `float64`, `m`, def=`0.0` | `UNSUPPORTED_IN_FULLMAG` | Brak wbudowanego trackera skyrmionów | Trafia do `unsupported`. |
 | `SkyrmionThreshold` | `fork_origin_master` | `variable` | `float64`, def=`0.1` | `UNSUPPORTED_IN_FULLMAG` | Brak wbudowanego trackera skyrmionów | Trafia do `unsupported`. |
 | `SkyrmionTrack` | `fork_origin_master` | `function` | `(polarity int)` | `UNSUPPORTED_IN_FULLMAG` | Brak wbudowanego trackera skyrmionów | Trafia do `unsupported`. |
-| `StorageFormat` | `fork_origin_master` | `lvalue` | `*storageFormatValue`, def=`ZARR` | `PARTIAL` | `study.storage(data_format="zarr" \| "hdf5")` (dla `ZARR`/`HDF5`); `OVF` -> `UNSUPPORTED_IN_FULLMAG` | Przypisanie `ZARR` lub `HDF5` przekłada się wprost na `study.storage`. |
-| `TableAddAs` | `fork_origin_master` | `function` | `(col Quantity, name string)` | `PARTIAL` | Jak `TableAdd` (własna nazwa kolumny nieobsługiwana w `table_autosave.rs`) | Patrz pułapka #13. |
-| `ZARR` | `fork_origin_master` | `readonly` | `StorageFormatType`, def=`1` | `EXACT` | `"zarr"` w `study.storage(data_format="zarr")` | Domyślny format Fullmaga. |
+| `StorageFormat` | `fork_origin_master` | `lvalue` | `*storageFormatValue`, def=`ZARR` | `HARNESS` | `study.storage(data_format="zarr" \| "hdf5")` (dla `ZARR`/`HDF5`); `OVF` -> `UNSUPPORTED_IN_FULLMAG` | Przypisanie `ZARR` lub `HDF5` przekłada się wprost na `study.storage`. |
+| `TableAddAs` | `fork_origin_master` | `function` | `(col Quantity, name string)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` aliased kolumna tabeli forka trafia do `unsupported` | Patrz ograniczenie `table_autosave.rs` w pułapce #13. |
+| `ZARR` | `fork_origin_master` | `readonly` | `StorageFormatType`, def=`1` | `HARNESS` | `"zarr"` w `study.storage(data_format="zarr")` | Domyślny format Fullmaga. |
 
 ---
 
@@ -524,7 +524,7 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 
 | Symbol | Pochodzenie | Kind | Sygnatura / Jednostka / Domyślna | Status | Odpowiednik Fullmag Python DSL (lub klasyfikacja luki) | Uwagi / Pułapki |
 |---|---|---|---|---|---|---|
-| `ext_AllRegionShapes` | `upstream_3_12` | `function` | `() func(int) Shape` | `PARTIAL` | Zwraca `Mx3Callable` z mapy zdefiniowanych regionów w interpreterze (uwaga: wywołanie w osobnym wierszu niż przypisanie!) | Nie może wywoływać `ext_AllRegionShapes()(i)` bezpośrednio w MuMax3. |
+| `ext_AllRegionShapes` | `upstream_3_12` | `function` | `() func(int) Shape` | `HARNESS` | Zwraca `Mx3Callable` z mapy zdefiniowanych regionów w interpreterze (uwaga: wywołanie w osobnym wierszu niż przypisanie!) | Nie może wywoływać `ext_AllRegionShapes()(i)` bezpośrednio w MuMax3. |
 | `ext_BackGroundTilt` | `upstream_3_12` | `variable` | `float64`, def=`0.25` | `UNSUPPORTED_IN_FULLMAG` | Brak wbudowanego trackera bąbelków | Trafia do `unsupported`. |
 | `ext_bubbledist` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `m` | `UNSUPPORTED_IN_FULLMAG` | Brak wbudowanego trackera bąbelków | Trafia do `unsupported`. |
 | `ext_BubbleMz` | `upstream_3_12` | `variable` | `float64`, def=`1.0` | `UNSUPPORTED_IN_FULLMAG` | Brak wbudowanego trackera bąbelków | Trafia do `unsupported`. |
@@ -544,8 +544,8 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `ext_emergentmagneticfield_twopointstencil` | `upstream_3_12` | `vector_field` | `VectorField`, `1/m2` | `UNSUPPORTED_IN_FULLMAG` | Brak pola emergentnego w `_KNOWN_FIELDS` | Trafia do `unsupported`. |
 | `ext_enableCenterBubbleX` | `upstream_3_12` | `variable` | `bool`, def=`true` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `ext_centerBubble` | Trafia do `unsupported`. |
 | `ext_enableCenterBubbleY` | `upstream_3_12` | `variable` | `bool`, def=`true` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `ext_centerBubble` | Trafia do `unsupported`. |
-| `ext_EnableUnsafe` | `upstream_3_12` | `function` | `()` | `UNSUPPORTED_IN_FULLMAG` | Przestarzała flaga zgodności z MuMax3.9c | Trafia do `unsupported`. |
-| `ext_GeomEdge` | `upstream_3_12` | `function` | `(axis string) Shape` | `PARTIAL` | Wyznaczane analitycznie dla znanych prostych geometrii (krawędź `+/-x, +/-y, +/-z` jako `Box` grubości jednej komórki); dla złożonych kształtów `unsupported` | Pomaga w przypinaniu brzegowych spinów na prostokątach. |
+| `ext_EnableUnsafe` | `upstream_3_12` | `function` | `()` | `HARNESS` | Narzędzie diagnostyczne / format wyjścia / stała pomocnicza (`eval_only` lub `noop` w interpreterze) | Trafia do `unsupported`. |
+| `ext_GeomEdge` | `upstream_3_12` | `function` | `(axis string) Shape` | `UNSUPPORTED_IN_FULLMAG` | Dynamiczny selektor krawędzi `ext_GeomEdge` nie jest tłumaczony na Fullmag DSL (trafia do `unsupported`) | W Fullmag użyć jawnych selektorów `fm.select.*` / `fm.Box`. |
 | `ext_grainboundaries` | `upstream_3_12` | `function` | `(startregion, numgrains, offset int, boundarythickness float64, zeroflag int)` | `UNSUPPORTED_IN_FULLMAG` | Brak teselacji granic ziaren Voronoi w `fullmag` | Trafia do `unsupported`. |
 | `ext_grainboundary_edgeX` | `upstream_3_12` | `variable` | `bool`, def=`true` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `ext_grainboundaries` | Trafia do `unsupported`. |
 | `ext_grainboundary_edgeY` | `upstream_3_12` | `variable` | `bool`, def=`true` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `ext_grainboundaries` | Trafia do `unsupported`. |
@@ -572,16 +572,16 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `ext_topologicalchargedensity` | `upstream_3_12` | `scalar_field` | `ScalarField`, `1/m2` | `UNSUPPORTED_IN_FULLMAG` | Brak w `_KNOWN_FIELDS` | Trafia do `unsupported`. |
 | `ext_topologicalchargedensitylattice` | `upstream_3_12` | `scalar_field` | `ScalarField`, `1/m2` | `UNSUPPORTED_IN_FULLMAG` | Brak w `_KNOWN_FIELDS` | Trafia do `unsupported`. |
 | `ext_topologicalchargelattice` | `upstream_3_12` | `scalar_value` | `*ScalarValue`, `1` | `UNSUPPORTED_IN_FULLMAG` | Brak w `table_autosave.rs` | Trafia do `unsupported`. |
-| `ext_AutoAbsorbingBoundary` | `fork_origin_master` | `function` | `(maxFreqGHz, direction, maxAlpha, nWavelengths)` | `PARTIAL` | `body.alpha.absorbing_boundary(total_width=..., ramp_width=..., max_damping=maxAlpha, faces=..., profile="tanh")` | Automatyczne wyliczanie szerokości z relacji dyspersyjnej trzeba wyliczyć lub przybliżyć jawnie. |
-| `ext_AutoAbsorbingBoundaryAdvanced` | `fork_origin_master` | `function` | `(fMinGHz, fMaxGHz, direction, mode, maxAlpha, targetRLdB, targetEdgeAmpdB, thetaDeg, ku1Jm3, dmiJm2)` | `PARTIAL` | `body.alpha.absorbing_boundary(...)` | Jak wyżej — szerokość dobierana w locie na podstawie dyspersji w forku. |
-| `ext_AutoAbsorbingBoundaryAdvancedFromRegion0` | `fork_origin_master` | `function` | `(fMinGHz, fMaxGHz, direction, mode, maxAlpha, targetRLdB, targetEdgeAmpdB, thetaDeg)` | `PARTIAL` | `body.alpha.absorbing_boundary(...)` | Jak wyżej. |
-| `ext_AutoAbsorbingBoundaryAdvancedFromRegion0WithHeff` | `fork_origin_master` | `function` | `(..., thetaDeg, heffApm)` | `PARTIAL` | `body.alpha.absorbing_boundary(...)` | Jak wyżej. |
-| `ext_AutoAbsorbingBoundaryAdvancedWithHeff` | `fork_origin_master` | `function` | `(..., thetaDeg, heffApm, ku1Jm3, dmiJm2)` | `PARTIAL` | `body.alpha.absorbing_boundary(...)` | Jak wyżej. |
+| `ext_AutoAbsorbingBoundary` | `fork_origin_master` | `function` | `(maxFreqGHz, direction, maxAlpha, nWavelengths)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` automatyczny ABC forka trafia do `unsupported` | W Fullmag użyć jawnie `body.alpha.absorbing_boundary(...)`. |
+| `ext_AutoAbsorbingBoundaryAdvanced` | `fork_origin_master` | `function` | `(fMinGHz, fMaxGHz, direction, mode, maxAlpha, targetRLdB, targetEdgeAmpdB, thetaDeg, ku1Jm3, dmiJm2)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` zaawansowany automatyczny ABC forka trafia do `unsupported` | W Fullmag użyć jawnie `body.alpha.absorbing_boundary(...)`. |
+| `ext_AutoAbsorbingBoundaryAdvancedFromRegion0` | `fork_origin_master` | `function` | `(fMinGHz, fMaxGHz, direction, mode, maxAlpha, targetRLdB, targetEdgeAmpdB, thetaDeg)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` wariant ABC z regionu 0 forka trafia do `unsupported` | W Fullmag użyć jawnie `body.alpha.absorbing_boundary(...)`. |
+| `ext_AutoAbsorbingBoundaryAdvancedFromRegion0WithHeff` | `fork_origin_master` | `function` | `(..., thetaDeg, heffApm)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` wariant ABC z `Heff` forka trafia do `unsupported` | W Fullmag użyć jawnie `body.alpha.absorbing_boundary(...)`. |
+| `ext_AutoAbsorbingBoundaryAdvancedWithHeff` | `fork_origin_master` | `function` | `(..., thetaDeg, heffApm, ku1Jm3, dmiJm2)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` wariant ABC z `Heff` forka trafia do `unsupported` | W Fullmag użyć jawnie `body.alpha.absorbing_boundary(...)`. |
 | `ext_BubbleLayer` | `fork_origin_master` | `variable` | `int`, def=`-1` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `ext_bubblepos` | Trafia do `unsupported`. |
-| `ext_ClearAbsorbingBoundary` | `fork_origin_master` | `function` | `()` | `EXACT` | Wyczyszczenie konfiguracji `absorbing_boundary` przed następnym ustawieniem w `Mx3ModelState` | Działa podczas budowania modelu początkowego. |
+| `ext_ClearAbsorbingBoundary` | `fork_origin_master` | `function` | `()` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` reset ABC forka trafia do `unsupported` | W Fullmag konfiguracja warstwy pochłaniającej jest deklaratywna. |
 | `ext_corevalid` | `fork_origin_master` | `scalar_value` | `*ScalarValue`, `1` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `ext_corepos` | Trafia do `unsupported`. |
-| `ext_SetAbsorbingBoundary` | `fork_origin_master` | `function` | `(width, maxAlpha, direction, profile, param)` | `EXACT` | `body.alpha.absorbing_boundary(total_width=width, ramp_width=width, max_damping=maxAlpha, faces=..., profile=...)` | Profile `"linear"`, `"quadratic"`, `"smootherstep"`, `"logarithmic"`, `"tanh"` odpowiadają `absorbing_boundary.py`. |
-| `ext_SetAbsorbingBoundaryAdvanced` | `fork_origin_master` | `function` | `(totalWidth, rampWidth, maxAlpha, direction, profile, param)` | `EXACT` | `body.alpha.absorbing_boundary(total_width=totalWidth, ramp_width=rampWidth, max_damping=maxAlpha, faces=..., profile=...)` | Bezpośredni odpowiednik rampy + plateau. |
+| `ext_SetAbsorbingBoundary` | `fork_origin_master` | `function` | `(width, maxAlpha, direction, profile, param)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` ręczny ABC forka trafia do `unsupported` (mimo istnienia `body.alpha.absorbing_boundary`) | Przyszłe rozszerzenie emitera może zmapować na `body.alpha.absorbing_boundary(...)`. |
+| `ext_SetAbsorbingBoundaryAdvanced` | `fork_origin_master` | `function` | `(totalWidth, rampWidth, maxAlpha, direction, profile, param)` | `UNSUPPORTED_IN_FULLMAG` | W bieżącym emiterze `.mx3` zaawansowany ABC forka trafia do `unsupported` (mimo istnienia `body.alpha.absorbing_boundary`) | Przyszłe rozszerzenie emitera może zmapować na `body.alpha.absorbing_boundary(...)`. |
 | `ext_skyrmionpol` | `fork_origin_master` | `scalar_value` | `*ScalarValue`, `1` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `SkyrmionTrack` | Trafia do `unsupported`. |
 | `ext_skyrmionpos` | `fork_origin_master` | `vector_value` | `*VectorValue`, `m` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `SkyrmionTrack` | Trafia do `unsupported`. |
 | `ext_skyrmionvalid` | `fork_origin_master` | `scalar_value` | `*ScalarValue`, `1` | `UNSUPPORTED_IN_FULLMAG` | Powiązane z `SkyrmionTrack` | Trafia do `unsupported`. |
@@ -594,44 +594,44 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 |---|---|---|---|---|---|---|
 | `abs` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `abs(x)` w interpreterze oraz `abs(x)` w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
 | `acos` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.acos(x)` / `acos(x)` w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
-| `acosh` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `math.acosh(x)` w interpreterze (`EXACT` dla stałych; brak w `field_expr.v1` dla `t` -> rozwinąć `log(x+sqrt(x*x-1))` lub `unsupported`) | Brak opkodu `acosh` w `fm.time`. |
+| `acosh` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.acosh(x)` w interpreterze (`EXACT` dla stałych; brak w `field_expr.v1` dla `t` -> rozwinąć `log(x+sqrt(x*x-1))` lub `unsupported`) | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `asin` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.asin(x)` / `asin(x)` w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
-| `asinh` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `math.asinh(x)` w interpreterze (`EXACT` dla stałych; brak opkodu w `fm.time`) | W `fm.time` rozwinąć przez `log(x + sqrt(x*x + 1))`. |
+| `asinh` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.asinh(x)` w interpreterze (`EXACT` dla stałych; brak opkodu w `fm.time`) | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `atan` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.atan(x)` / `atan(x)` w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
 | `atan2` | `upstream_3_12` | `function` | `(y, x float64) float64` | `EXACT` | `math.atan2(y, x)` / `atan2(y, x)` w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
-| `atanh` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `math.atanh(x)` w interpreterze (`EXACT` dla stałych; brak opkodu w `fm.time`) | W `fm.time` rozwinąć przez `0.5 * log((1 + x)/(1 - x))`. |
-| `cbrt` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `math.copysign(abs(x)**(1/3), x)` w interpreterze; brak w `fm.time` | Ewaluowane w czystym Pythonie. |
-| `ceil` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `float(math.ceil(x))` w interpreterze; brak w `fm.time` | Zwraca `float64` zgodnie z `math.Ceil` Go. |
+| `atanh` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.atanh(x)` w interpreterze (`EXACT` dla stałych; brak opkodu w `fm.time`) | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `cbrt` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.copysign(abs(x)**(1/3), x)` w interpreterze; brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `ceil` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `float(math.ceil(x))` w interpreterze; brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `cos` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.cos(x)` / `cos(x)` w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
 | `cosh` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.cosh(x)` / `cosh(x)` w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
-| `erf` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `math.erf(x)` w interpreterze; brak w `fm.time` | W czystym Pythonie przez `math.erf`. |
-| `erfc` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `math.erfc(x)` w interpreterze; brak w `fm.time` | W czystym Pythonie przez `math.erfc`. |
+| `erf` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.erf(x)` w interpreterze; brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `erfc` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.erfc(x)` w interpreterze; brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `exp` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.exp(x)` / `exp(x)` w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
-| `exp2` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `2.0 ** x` w interpreterze; w `fm.time` jako `exp(x * log(2))` | Zgodne numerycznie. |
-| `expm1` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `math.expm1(x)` w interpreterze; w `fm.time` jako `exp(x) - 1.0` | Zachowuje dokładność w interpreterze. |
+| `exp2` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `2.0 ** x` w interpreterze; w `fm.time` jako `exp(x * log(2))` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `expm1` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.expm1(x)` w interpreterze; w `fm.time` jako `exp(x) - 1.0` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `false` | `upstream_3_12` | `const` | `bool`, def=`false` | `EXACT` | `False` | Niewrażliwe na wielkość liter w MuMax3 (`FALSE`, `False`). |
-| `floor` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `float(math.floor(x))` w interpreterze; brak w `fm.time` | Zwraca `float64`. |
-| `gamma` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `math.gamma(x)` w interpreterze; brak w `fm.time` | Funkcja Gamma Eulera. |
-| `heaviside` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `1.0 if x > 0 else (0.0 if x < 0 else 0.5)` w interpreterze; w `fm.fields.function` (`EXACT`), **brak w `fm.mask`/`fm.time`!** | **Ważne:** `mask_function.py:61` dopuszcza `heaviside` tylko dla `fm.fields.function` (`kind="field"`), w impulsach `B_ext` użyć `fm.Pulse`. |
-| `hypot` | `upstream_3_12` | `function` | `(p, q float64) float64` | `PARTIAL` | `math.hypot(p, q)` w interpreterze; w `fm.time` jako `sqrt(p*p + q*q)` | Bezpieczne przed przepełnieniem w interpreterze. |
+| `floor` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `float(math.floor(x))` w interpreterze; brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `gamma` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.gamma(x)` w interpreterze; brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `heaviside` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `1.0 if x > 0 else (0.0 if x < 0 else 0.5)` w interpreterze; w `fm.fields.function` (`EXACT`), **brak w `fm.mask`/`fm.time`!** | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `hypot` | `upstream_3_12` | `function` | `(p, q float64) float64` | `EXACT` | `math.hypot(p, q)` w interpreterze; w `fm.time` jako `sqrt(p*p + q*q)` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `ilogb` | `upstream_3_12` | `function` | `(x float64) int` | `EXACT` | `math.frexp` / wykładnik dwójkowy w interpreterze -> `int` | Zwraca `int`. |
 | `inf` | `upstream_3_12` | `const` | `float64`, def=`+Inf` | `EXACT` | `math.inf` (używane głównie w `XRange(-inf, inf)`!) | W `XRange`/`YRange`/`ZRange` przycinane do granic `universe`. |
 | `isInf` | `upstream_3_12` | `function` | `(f float64, sign int) bool` | `EXACT` | Sprawdzenie `math.isinf(f)` oraz znaku w interpreterze | Zgodne z `math.IsInf` Go. |
 | `isNaN` | `upstream_3_12` | `function` | `(f float64) bool` | `EXACT` | `math.isnan(f)` w interpreterze | Zgodne z `math.IsNaN` Go. |
-| `j0` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | Czysto-pythonowa funkcja Bessela $J_0(x)$ w `stdlib.py` (dla stałych); brak opkodu w `fm.time` | Zgodna z `math.J0` Go do $\sim 10^{-14}$. |
-| `j1` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | Czysto-pythonowa funkcja Bessela $J_1(x)$ w `stdlib.py`; brak opkodu w `fm.time` | Zgodna z `math.J1` Go. |
-| `jn` | `upstream_3_12` | `function` | `(n int, x float64) float64` | `PARTIAL` | Czysto-pythonowa funkcja Bessela $J_n(x)$ (rekurencja Millera w dół dla stabilności); brak w `fm.time` | Zgodna z `math.Jn` Go. |
+| `j0` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | Czysto-pythonowa funkcja Bessela $J_0(x)$ w `stdlib.py` (dla stałych); brak opkodu w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `j1` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | Czysto-pythonowa funkcja Bessela $J_1(x)$ w `stdlib.py`; brak opkodu w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `jn` | `upstream_3_12` | `function` | `(n int, x float64) float64` | `EXACT` | Czysto-pythonowa funkcja Bessela $J_n(x)$ (rekurencja Millera w dół dla stabilności); brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `ldexp` | `upstream_3_12` | `function` | `(frac float64, exp int) float64` | `EXACT` | `math.ldexp(frac, exp)` w interpreterze | Pełna zgodność z Go. |
 | `log` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.log(x)` / `log(x)` w `fm.mask`/`fm.time` | Logarytm naturalny $\ln(x)$. |
-| `log10` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `math.log10(x)` w interpreterze; w `fm.time` jako `log(x) / log(10.0)` | Zgodne z `math.Log10`. |
-| `log1p` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `math.log1p(x)` w interpreterze; w `fm.time` jako `log(1.0 + x)` | W `mask_function.py:59` dostępne dla profili/odległości, brak opkodu czasu. |
-| `log2` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `math.log2(x)` w interpreterze; w `fm.time` jako `log(x) / log(2.0)` | Zgodne z `math.Log2`. |
+| `log10` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.log10(x)` w interpreterze; w `fm.time` jako `log(x) / log(10.0)` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `log1p` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.log1p(x)` w interpreterze; w `fm.time` jako `log(1.0 + x)` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `log2` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.log2(x)` w interpreterze; w `fm.time` jako `log(x) / log(2.0)` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `logb` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | Ekstrakcja wykładnika zmiennoprzecinkowego w `stdlib.py` | Zgodne z `math.Logb`. |
 | `max` | `upstream_3_12` | `function` | `(x, y float64) float64` | `EXACT` | `max(x, y)` w interpreterze i w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
 | `min` | `upstream_3_12` | `function` | `(x, y float64) float64` | `EXACT` | `min(x, y)` w interpreterze i w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
-| `mod` | `upstream_3_12` | `function` | `(x, y float64) float64` | `PARTIAL` | `math.fmod(x, y)` w interpreterze; brak opkodu w `fm.time` | Znak wyniku jak `x` (zgodnie z `math.Mod` Go). |
+| `mod` | `upstream_3_12` | `function` | `(x, y float64) float64` | `EXACT` | `math.fmod(x, y)` w interpreterze; brak opkodu w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `Mu0` | `upstream_3_12` | `const` | `float64`, `T*m/A`, `4*pi*1e-7` | `EXACT` | `4e-7 * math.pi` | Uwaga: `fullmag` nie eksportuje `fm.mu0` jako skrótu — emitować `4e-7 * math.pi`. |
-| `norm` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `(1.0 / math.sqrt(2.0 * math.pi)) * math.exp(-0.5 * x * x)` w interpreterze; w `fm.time` rozwinięte algebraicznie | Z `script/stdlib.go:102-104` (gęstość $N(0,1)$!). |
+| `norm` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `(1.0 / math.sqrt(2.0 * math.pi)) * math.exp(-0.5 * x * x)` w interpreterze; w `fm.time` rozwinięte algebraicznie | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `now` | `upstream_3_12` | `function` | `() time.Time` | `HARNESS` | `Mx3Time` oparte na `time.monotonic()` / `time.time()` | Służy do pomiarów czasu w testach i benchmarkach. |
 | `pi` | `upstream_3_12` | `const` | `float64`, `math.Pi` | `EXACT` | `math.pi` (lub `pi` w `fm.mask`/`fm.time`) | Niewrażliwe na wielkość liter w MuMax3. |
 | `pow` | `upstream_3_12` | `function` | `(x, y float64) float64` | `EXACT` | `math.pow(x, y)` w interpreterze; w `fm.mask`/`fm.time` jako `(x) ** (y)` | Operator `**` jest wspierany w AST `field_expr.v1`. |
@@ -641,10 +641,10 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `randInt` | `upstream_3_12` | `function` | `(upper int) int` | `EXACT` | `rng.randrange(0, upper)` (gdy `upper > 0`) w `rng_state` interpretera | Zgodne z `rng.Int() % upper`. |
 | `randNorm` | `upstream_3_12` | `function` | `() float64` | `EXACT` | `rng.gauss(0.0, 1.0)` w `rng_state` interpretera | Rozkład normalny $N(0, 1)$. |
 | `randSeed` | `upstream_3_12` | `function` | `(seed int)` | `EXACT` | `rng.seed(seed)` w `rng_state` interpretera | Zależne od uruchomienia skryptu. |
-| `remainder` | `upstream_3_12` | `function` | `(x, y float64) float64` | `PARTIAL` | `math.remainder(x, y)` w interpreterze; brak w `fm.time` | Reszta IEEE 754 (`math.Remainder`). |
-| `Sign` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `1.0 if x > 0 else (-1.0 if x < 0 else 0.0)` w interpreterze; brak opkodu w `fm.time` | Zgodne z `engine/util.go:25`. |
+| `remainder` | `upstream_3_12` | `function` | `(x, y float64) float64` | `EXACT` | `math.remainder(x, y)` w interpreterze; brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `Sign` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `1.0 if x > 0 else (-1.0 if x < 0 else 0.0)` w interpreterze; brak opkodu w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `sin` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.sin(x)` / `sin(x)` w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
-| `sinc` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `1.0 if x == 0 else math.sin(x) / x` w interpreterze; dla `sinc(2*pi*f*(t-t0))` w `B_ext` -> **`fm.SincPulse(cutoff_hz=f, t0=t0)`** | **Pułapka #9:** w MuMax3 `sinc` jest nieznormalizowany; w `fm.time` brak opkodu `sinc`! |
+| `sinc` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `1.0 if x == 0 else math.sin(x) / x` w interpreterze; dla `sinc(2*pi*f*(t-t0))` w `B_ext` -> **`fm.SincPulse(cutoff_hz=f, t0=t0)`** | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `since` | `upstream_3_12` | `function` | `(t time.Time) time.Duration` | `HARNESS` | `Mx3Duration` z różnicy czasów | Służy do benchmarków (`Since(t0).Seconds()`). |
 | `sinh` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.sinh(x)` / `sinh(x)` w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
 | `sprint` | `upstream_3_12` | `function` | `(a ...interface{}) string` | `HARNESS` | Formatowanie ciągów w stylu Go `fmt.Sprint` w `stdlib.py` | Używane w opisach `Expect` / nazwach plików. |
@@ -653,12 +653,12 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 | `tan` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.tan(x)` / `tan(x)` w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
 | `tanh` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `math.tanh(x)` / `tanh(x)` w `fm.mask`/`fm.time` | Obsługiwane w `field_expr.v1`. |
 | `true` | `upstream_3_12` | `const` | `bool`, def=`true` | `EXACT` | `True` | Niewrażliwe na wielkość liter w MuMax3. |
-| `trunc` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | `float(math.trunc(x))` w interpreterze; brak w `fm.time` | Zwraca `float64`. |
-| `y0` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | Czysto-pythonowa funkcja Bessela drugiego rodzaju $Y_0(x)$ w `stdlib.py`; brak w `fm.time` | Zgodna z `math.Y0` Go dla $x > 0$. |
-| `y1` | `upstream_3_12` | `function` | `(x float64) float64` | `PARTIAL` | Czysto-pythonowa funkcja Bessela $Y_1(x)$ w `stdlib.py`; brak w `fm.time` | Zgodna z `math.Y1` Go dla $x > 0$. |
-| `yn` | `upstream_3_12` | `function` | `(n int, x float64) float64` | `PARTIAL` | Czysto-pythonowa funkcja Bessela $Y_n(x)$ (rekurencja w górę); brak w `fm.time` | Zgodna z `math.Yn` Go dla $x > 0$. |
+| `trunc` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | `float(math.trunc(x))` w interpreterze; brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `y0` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | Czysto-pythonowa funkcja Bessela drugiego rodzaju $Y_0(x)$ w `stdlib.py`; brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `y1` | `upstream_3_12` | `function` | `(x float64) float64` | `EXACT` | Czysto-pythonowa funkcja Bessela $Y_1(x)$ w `stdlib.py`; brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
+| `yn` | `upstream_3_12` | `function` | `(n int, x float64) float64` | `EXACT` | Czysto-pythonowa funkcja Bessela $Y_n(x)$ (rekurencja w górę); brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 | `int` | `fork_origin_master` | `function` | `(x float64) int` | `EXACT` | `fork_int(x)` w `stdlib.py`: przyciąganie 4-ULP (`math.nextafter`), następnie `math.trunc(x)` | Odrzuca `NaN`/`Inf` i przepełnienie. |
-| `round` | `fork_origin_master` | `function` | `(x float64) float64` | `PARTIAL` | Zaokrąglenie `half away from zero` zgodne z `math.Round` Go w `stdlib.py`; brak w `fm.time` | Uwaga: Python `round()` zaokrągla *half-to-even*, natomiast Go `math.Round` zaokrągla *half-away-from-zero* (`int(x + 0.5)` dla `x >= 0`)! |
+| `round` | `fork_origin_master` | `function` | `(x float64) float64` | `EXACT` | Zaokrąglenie `half away from zero` zgodne z `math.Round` Go w `stdlib.py`; brak w `fm.time` | Ewaluowane dokładnie w `stdlib.py` w czasie interpretacji; w wyrażeniach zależnych od `t` obowiązuje limit 16 funkcji `fm.time` (`field_expr.v1`). |
 
 ---
 
@@ -666,7 +666,7 @@ Wszystkie 423 symbole pochodzą bezpośrednio z analizy AST `external_solvers/3/
 
 | Symbol | Pochodzenie | Kind | Sygnatura / Jednostka / Domyślna | Status | Odpowiednik Fullmag Python DSL (lub klasyfikacja luki) | Uwagi / Pułapki |
 |---|---|---|---|---|---|---|
-| `Exit` | `upstream_3_12` | `function` | `()` | `PARTIAL` | Zatrzymuje dalszą interpretację skryptu w interpreterze (z ostrzeżeniem, że `Exit()` ucięło dalsze linie) | W korpusie 176 testów występuje 0 razy. |
+| `Exit` | `upstream_3_12` | `function` | `()` | `HARNESS` | Zatrzymuje dalszą interpretację skryptu w interpreterze (z ostrzeżeniem, że `Exit()` ucięło dalsze linie) | W korpusie 176 testów występuje 0 razy. |
 | `Expect` | `upstream_3_12` | `function` | `(msg string, have, want, maxError float64)` | `HARNESS` | Zapisywane w `harness` (nie wpływa na fizykę) | Wywołanie `have` może wyzwolić ewaluację `ScalarValue`. |
 | `ExpectB` | `upstream_3_12` | `function` | `(msg string, have, want bool)` | `HARNESS` | Zapisywane w `harness` (w tym dla `ExpectB("...", Relax(), true)`) | Interpreter wykonuje argument `have`, więc `Relax()` / `Minimize()` w środku zostaje zarejestrowane jako etap! |
 | `ExpectV` | `upstream_3_12` | `function` | `(msg string, have, want Vector, maxErr float64)` | `HARNESS` | Zapisywane w `harness` | Najczęstsza asercja wektorowa w testach MuMax3 (57/176 plików). |

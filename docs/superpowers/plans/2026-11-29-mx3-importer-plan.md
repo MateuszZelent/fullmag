@@ -220,20 +220,26 @@ git commit -m "feat(mx3): add complete 423-symbol registry, 27 script types, and
 
 ---
 
-### Task 3: Wartości wykonawcze, interpreter i emiter Fullmag DSL (`values`, `interpreter`, `emitter`)
+### Task 3: Wartości wykonawcze, interpreter i emiter Fullmag DSL (`values`, `interpreter`, `emitter` z podmodułami)
 
 **Files:**
+- Create: `packages/fullmag-py/src/fullmag/importers/mx3/time_expr.py`
+- Create: `packages/fullmag-py/src/fullmag/importers/mx3/shapes.py`
 - Create: `packages/fullmag-py/src/fullmag/importers/mx3/values.py`
+- Create: `packages/fullmag-py/src/fullmag/importers/mx3/interpreter_state.py`
+- Create: `packages/fullmag-py/src/fullmag/importers/mx3/interpreter_ops.py`
 - Create: `packages/fullmag-py/src/fullmag/importers/mx3/interpreter.py`
+- Create: `packages/fullmag-py/src/fullmag/importers/mx3/emitter_shapes.py`
+- Create: `packages/fullmag-py/src/fullmag/importers/mx3/emitter_drives.py`
 - Create: `packages/fullmag-py/src/fullmag/importers/mx3/emitter.py`
 - Test: `packages/fullmag-py/tests/test_mx3_interpreter_emitter.py`
 
 **Interfaces:**
 - Consumes: `ast_nodes`, `registry`, `stdlib` (Task 1–2).
 - Produces:
-  - `values.py`: `TimeExpr` (`ConstExpr`, `TimeVarExpr`, `VarRefExpr`, `UnaryTimeExpr`, `BinaryTimeExpr`, `CallTimeExpr`), `Mx3Vector`, `Mx3Shape`, `Mx3Config`, `Mx3Slice`, `Mx3Quantity`, `SymbolicRuntimeValue`, `Mx3Mesh`, `Mx3Callable`, `Mx3Time`, `Mx3Duration`, `Mx3InputArray`, `Mx3Chunking`, `Mx3Enum`.
-  - `interpreter.py`: `Mx3ModelState`, `interpret_mx3(program: Program, *, source_path: Path | None = None, include_fork_symbols: bool = True, max_loop_iterations: int = 100_000, max_statements: int = 500_000) -> Mx3ModelState`.
-  - `emitter.py`: `Mx3TranslationResult`, `emit_fullmag_script(state: Mx3ModelState, *, study_name: str = "mx3_import") -> Mx3TranslationResult`.
+  - `time_expr.py` / `shapes.py` / `values.py`: `TimeExpr` (`ConstExpr`, `TimeVarExpr`, `VarRefExpr`, `UnaryTimeExpr`, `BinaryTimeExpr`, `CallTimeExpr`), `Mx3Vector`, `Mx3Shape`, `Mx3Config`, `Mx3Slice`, `Mx3Quantity`, `SymbolicRuntimeValue`, `Mx3Mesh`, `Mx3Callable`, `Mx3Time`, `Mx3Duration`, `Mx3InputArray`, `Mx3Chunking`, `Mx3Enum` (wszystkie re-eksportowane przez `values.py`).
+  - `interpreter_state.py` / `interpreter_ops.py` / `interpreter.py`: `Mx3ModelState`, `interpret_mx3(program: Program, *, source_path: Path | None = None, include_fork_symbols: bool = True, max_loop_iterations: int = 100_000, max_statements: int = 500_000) -> Mx3ModelState` (re-eksportowane przez `interpreter.py`).
+  - `emitter_shapes.py` / `emitter_drives.py` / `emitter.py`: `Mx3TranslationResult`, `emit_fullmag_script(state: Mx3ModelState, *, study_name: str = "mx3_import") -> Mx3TranslationResult` (re-eksportowane przez `emitter.py`).
 
 - [ ] **Step 1: Write the failing test**
 
@@ -315,20 +321,26 @@ Expected: FAIL (`ModuleNotFoundError: No module named 'mx3.interpreter'`).
 
 - [ ] **Step 3: Implement `values.py`, `interpreter.py`, and `emitter.py`**
 
-- `values.py`: zaimplementować drzewa wyrażeń czasowych `TimeExpr` (`depends_on_t`, `fix`, `to_python_expr`), klasy runtime MuMax3 (`Mx3Vector`, `Mx3Shape` wraz z CSG i `contains`, `Mx3Config`, rzadką siatkę `Mx3Slice` z szybkim wypełnianiem masek, `Mx3Quantity`/`SymbolicRuntimeValue` tak by testy statyczne nigdy nie wybuchły, `Mx3Mesh`, `Mx3Callable`, `Mx3Time`/`Mx3Duration`, `Mx3InputArray`, `Mx3Chunking`, `Mx3Enum`).
-- `interpreter.py`: zaimplementować `interpret_mx3(...)` z leksykalnymi zakresami blokowymi (shadowing `j`), inicjalizacją niezależną od kolejności (parametry przed siatką, `SetCellSize` przed `SetGridSize`, `SetMesh`, `ext_InitGeomFromOVF`, `Nx..PBCz`), rozróżnieniem `Fix()` vs `.Add(mask, expr)`, `t = 0`, zwrotem `bool` z `Relax()`/`Minimize()`, detekcją etapów i remeshów oraz pełnym rozliczeniem `supported_statements`/`unsupported`/`harness`/`unknown_symbols`.
-- `emitter.py`: zaimplementować `emit_fullmag_script(...)` realizujące wszystkie 16 reguł Fullmag DSL, walidację `ast.parse(script)` i poprawne generowanie stubów `runnable=False` dla skryptów niekompletnych / czysto statycznych.
+- `time_expr.py`, `shapes.py` i `values.py`: zaimplementować drzewa wyrażeń czasowych `TimeExpr` (`depends_on_t`, `fix`, `to_python_expr`), kształty `Mx3Shape` (CSG + `.contains`) oraz klasy runtime MuMax3 (`Mx3Vector`, `Mx3Config`, rzadką siatkę `Mx3Slice` z szybkim wypełnianiem masek, `Mx3Quantity`/`SymbolicRuntimeValue` tak by testy statyczne nigdy nie wybuchły, `Mx3Mesh`, `Mx3Callable`, `Mx3Time`/`Mx3Duration`, `Mx3InputArray`, `Mx3Chunking`, `Mx3Enum`), utrzymując każdy plik poniżej 1000 linii.
+- `interpreter_state.py`, `interpreter_ops.py` i `interpreter.py`: zaimplementować `interpret_mx3(...)` wraz z mixinami operacji i stanem modelu — leksykalne zakresy blokowe (shadowing `j`), inicjalizacja niezależna od kolejności (parametry przed siatką, `SetCellSize` przed `SetGridSize`, `SetMesh`, `ext_InitGeomFromOVF`, `Nx..PBCz`), rozróżnienie `Fix()` vs `.Add(mask, expr)`, `t = 0`, zwrot `bool` z `Relax()`/`Minimize()`, detekcja etapów i remeshów oraz pełne rozliczenie `supported_statements`/`unsupported`/`harness`/`unknown_symbols`.
+- `emitter_shapes.py`, `emitter_drives.py` i `emitter.py`: zaimplementować `emit_fullmag_script(...)` z wydzielonymi pomocnikami dla kształtów/regionów i napędów/STT, realizujące wszystkie 16 reguł Fullmag DSL, walidację `ast.parse(script)` i poprawne generowanie stubów `runnable=False` dla skryptów niekompletnych / czysto statycznych.
 
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `PYTHONPATH=$STAGE/packages/fullmag-py/src/fullmag/importers python3 -m unittest discover -s $STAGE/packages/fullmag-py/tests -p "test_mx3_*.py" -v`
-Expected: PASS (wszystkie testy jednostkowe Tasków 1–3 przechodzą).
+Expected: PASS (wszystkie testy jednostkowe Tasków 1–3 przechodzą, każdy moduł `< 1000` linii).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add packages/fullmag-py/src/fullmag/importers/mx3/values.py \
+git add packages/fullmag-py/src/fullmag/importers/mx3/time_expr.py \
+        packages/fullmag-py/src/fullmag/importers/mx3/shapes.py \
+        packages/fullmag-py/src/fullmag/importers/mx3/values.py \
+        packages/fullmag-py/src/fullmag/importers/mx3/interpreter_state.py \
+        packages/fullmag-py/src/fullmag/importers/mx3/interpreter_ops.py \
         packages/fullmag-py/src/fullmag/importers/mx3/interpreter.py \
+        packages/fullmag-py/src/fullmag/importers/mx3/emitter_shapes.py \
+        packages/fullmag-py/src/fullmag/importers/mx3/emitter_drives.py \
         packages/fullmag-py/src/fullmag/importers/mx3/emitter.py \
         packages/fullmag-py/tests/test_mx3_interpreter_emitter.py
 git commit -m "feat(mx3): add symbolic-concrete interpreter, runtime values, and Fullmag DSL emitter"
@@ -339,6 +351,7 @@ git commit -m "feat(mx3): add symbolic-concrete interpreter, runtime values, and
 ### Task 4: Publiczne API, CLI, integracja `helper.py` i weryfikacja korpusu `.mx3`
 
 **Files:**
+- Create: `packages/fullmag-py/src/fullmag/importers/__init__.py`
 - Create: `packages/fullmag-py/src/fullmag/importers/mx3/__init__.py`
 - Create: `packages/fullmag-py/src/fullmag/importers/mx3/__main__.py`
 - Create: `packages/fullmag-py/src/fullmag/importers/mx3/cli.py`
@@ -378,21 +391,22 @@ class TestMx3CliAndCorpus(unittest.TestCase):
 Run: `PYTHONPATH=$STAGE/packages/fullmag-py/src/fullmag/importers python3 -m unittest $STAGE/packages/fullmag-py/tests/test_mx3_mumax3_corpus.py -v`
 Expected: FAIL (`ImportError: cannot import name 'translate_mx3' from 'mx3'`).
 
-- [ ] **Step 3: Implement `__init__.py`, `__main__.py`, `cli.py`, `helper.py` (`translate-mx3`), `pyproject.toml`, and corpus verification suite**
+- [ ] **Step 3: Implement `importers/__init__.py`, `mx3/__init__.py`, `__main__.py`, `cli.py`, `helper.py` (`translate-mx3`), `pyproject.toml`, and corpus verification suite**
 
-- Utworzyć `__init__.py`, `__main__.py`, `cli.py` z podkomendami `translate`, `batch` i `api-coverage`.
+- Utworzyć `packages/fullmag-py/src/fullmag/importers/__init__.py` oraz `mx3/__init__.py`, `__main__.py`, `cli.py` z podkomendami `translate`, `batch` i `api-coverage`.
 - Dodać podkomendę `translate-mx3` do `packages/fullmag-py/src/fullmag/runtime/helper.py` (z leniwym importem `from fullmag.importers.mx3 import translate_mx3_file` wewnątrz `main()`).
 - Dodać `fullmag-mx3 = "fullmag.importers.mx3.cli:main"` do `[project.scripts]` w `packages/fullmag-py/pyproject.toml`.
-- Uzupełnić `test_mx3_mumax3_corpus.py` o weryfikację **wszystkich 176** plików w `external_solvers/3/test/`, `bench/bench.mx3`, **9** plików `.mx3` z `tests/`+`apps/`+`docs/` oraz **2** plików forka z `origin/master` (`abc_layers.mx3`, `skyrmionposition.mx3`) dla bramek `parse_ok`, `interpret_ok`, `ast_valid`, `unknown_symbols == []` i zero cichych odrzuceń fizyki.
+- Uzupełnić `test_mx3_mumax3_corpus.py` o weryfikację **wszystkich 176** plików w `external_solvers/3/test/`, `bench/bench.mx3`, **9** plików `.mx3` z `tests/`+`apps/`+`docs/` oraz **2** plików forka z `origin/master` (`abc_layers.mx3`, `skyrmionposition.mx3`) dla bramek `parse_ok`, `interpret_ok`, `ast_valid`, `unknown_symbols == []`, zero cichych odrzuceń fizyki oraz kontrolę limitu `< 1000` linii na moduł w `importers/mx3/*.py`.
 
 - [ ] **Step 4: Run verification gates**
 
 1. Testy jednostkowe i korpusowe:
    `PYTHONPATH=$STAGE/packages/fullmag-py/src/fullmag/importers python3 -m unittest discover -s $STAGE/packages/fullmag-py/tests -p "test_mx3_*.py" -v`
    Expected: `OK` (100% przejścia, w tym 176/176 + 1 + 9 + 2 plików `.mx3`).
-2. Pokrycie API przez CLI:
+2. Pokrycie API przez CLI oraz limit linii modułów:
    `PYTHONPATH=$STAGE/packages/fullmag-py/src/fullmag/importers python3 -m mx3 api-coverage --mumax-root /home/kkingstoun/git/fullmag/external_solvers/3`
-   Expected: pokrycie **423/423** symboli (0 brakujących).
+   `wc -l $STAGE/packages/fullmag-py/src/fullmag/importers/__init__.py $STAGE/packages/fullmag-py/src/fullmag/importers/mx3/*.py`
+   Expected: pokrycie **423/423** symboli (0 brakujących), **0** dryftów między `registry.py` a `docs/specs/mumax3-mx3-interpretation-contract.md` (`exact=131, partial=68, harness=43, unsupported=181`), oraz każdy plik `< 1000` linii.
 3. Obniżenie `ProblemIR` (tylko jeśli dostępne `numpy`/`zarr`/`h5py`, np. w kontenerze `backend` grupy Docker DEV):
    `python3 -m fullmag.runtime.helper export-run-config --skip-geometry-assets --script <generated.py>`
    Expected: poprawny JSON `ScriptExecutionConfig`, a na hoście bez `numpy` jawny zapis w raporcie: `ProblemIR lowering: NOT VERIFIED (host Python lacks numpy/zarr/h5py)`.
@@ -401,7 +415,8 @@ Expected: FAIL (`ImportError: cannot import name 'translate_mx3' from 'mx3'`).
 - [ ] **Step 5: Commit**
 
 ```bash
-git add packages/fullmag-py/src/fullmag/importers/mx3/__init__.py \
+git add packages/fullmag-py/src/fullmag/importers/__init__.py \
+        packages/fullmag-py/src/fullmag/importers/mx3/__init__.py \
         packages/fullmag-py/src/fullmag/importers/mx3/__main__.py \
         packages/fullmag-py/src/fullmag/importers/mx3/cli.py \
         packages/fullmag-py/src/fullmag/runtime/helper.py \

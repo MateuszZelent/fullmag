@@ -129,9 +129,42 @@ class TestRegistry(unittest.TestCase):
         self.assertIsNone(lookup_method("RegionwiseScalar", "SetRegionFuncGo"))
         self.assertIsNotNone(lookup_method("Duration", "seconds"))
 
+    def test_reconciled_mapping_statuses(self) -> None:
+        expected = {
+            "diamond": "exact",
+            "eqtriangle": "exact",
+            "hexagon": "exact",
+            "archwaveguide": "unsupported",
+            "sinwaveguide": "unsupported",
+            "sinwaveguide2": "unsupported",
+            "ext_setabsorbingboundary": "unsupported",
+            "ext_setabsorbingboundaryadvanced": "unsupported",
+            "ext_clearabsorbingboundary": "unsupported",
+            "ext_autoabsorbingboundary": "unsupported",
+            "runwhile": "unsupported",
+            "autosave": "partial",
+            "autosnapshot": "partial",
+            "source": "exact",
+            "t": "exact",
+            "index2coord": "exact",
+            "rand": "exact",
+            "randexp": "exact",
+            "randint": "exact",
+            "randnorm": "exact",
+            "randseed": "exact",
+            "nregion": "exact",
+            "readarrayfromstring": "exact",
+            "readarrayfromfile": "exact",
+        }
+        for name, want_status in expected.items():
+            spec = lookup_symbol(name)
+            self.assertIsNotNone(spec, msg=name)
+            assert spec is not None
+            self.assertEqual(spec.mapping_status, want_status, msg=name)
+
     def test_cross_check_against_inventory_json_if_present(self) -> None:
         if not SCRATCH_INVENTORY.is_file():
-            return
+            self.skipTest(f"Missing {SCRATCH_INVENTORY}")
         data = json.loads(SCRATCH_INVENTORY.read_text(encoding="utf-8"))
         inv_syms = data["symbols"]
         self.assertEqual(len(inv_syms), 423)

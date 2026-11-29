@@ -66,20 +66,44 @@ Celem projektu jest dostarczenie **kanonicznego, deterministycznego, weryfikowal
 flowchart TD
   SRC["Plik lub tekst .mx3 (+ opcjonalne source())"] --> LEX["lexer.py: Tokeny + Go ASI"]
   LEX --> PAR["parser.py: AST (Program / Stmt / Expr) + bezpieczne source()"]
-  PAR --> INT["interpreter.py: Wykonanie leksykalne + TimeExpr + Mx3ModelState"]
+  PAR --> INT["interpreter.py + interpreter_{state,ops}.py: Wykonanie leksykalne + TimeExpr + Mx3ModelState"]
   REG["registry.py: 423 symbole + 27 typow"] --> INT
   STD["stdlib.py: funkcje Go math / Bessel / RNG / safe_int / fork_int"] --> INT
-  VAL["values.py: TimeExpr / Mx3Shape / Mx3Config / Mx3Slice / Mx3Quantity"] <--> INT
-  INT --> EMI["emitter.py: 16 regul Fullmag DSL + ast.parse() -> Mx3TranslationResult"]
+  VAL["values.py + time_expr.py + shapes.py: TimeExpr / Mx3Shape / Mx3Config / Mx3Slice / Mx3Quantity"] <--> INT
+  INT --> EMI["emitter.py + emitter_{shapes,drives}.py: 16 regul Fullmag DSL + ast.parse() -> Mx3TranslationResult"]
   EMI --> CLI["cli.py / __main__.py: translate | batch | api-coverage"]
   EMI --> HLP["runtime/helper.py translate-mx3 -> JSON"]
   HLP -. "przyszla integracja" .-> API["POST /v2/importers/mx3/translate (crates/fullmag-api)"]
   API -. "delegacja z UI" .-> UI["apps/control-room/src/modules/start/"]
 ```
 
-### 4.2 Podział odpowiedzialności modułów
+### 4.2 Podział odpowiedzialności modułów i inwentarz plików
 
-Wszystkie pliki w `packages/fullmag-py/src/fullmag/importers/mx3/` używają **wyłącznie importów względnych** (`from .ast_nodes import ...`), dzięki czemu pakiet działa zarówno jako `fullmag.importers.mx3` (gdy obecne są zależności `fullmag`), jak i jako moduł najwyższego poziomu `mx3` (`PYTHONPATH=.../src/fullmag/importers python3 -m mx3`) bez wywoływania `fullmag/__init__.py` (który importuje `numpy`). Rozmiar każdego pliku źródłowego pozostaje ograniczony (poniżej progu ~1000 linii z `.agents/instructions/contracts.md`).
+Wszystkie pliki w `packages/fullmag-py/src/fullmag/importers/mx3/` używają **wyłącznie importów względnych** (`from .ast_nodes import ...`), dzięki czemu pakiet działa zarówno jako `fullmag.importers.mx3` (gdy obecne są zależności `fullmag`), jak i jako moduł najwyższego poziomu `mx3` (`PYTHONPATH=.../src/fullmag/importers python3 -m mx3`) bez wywoływania `fullmag/__init__.py` (który importuje `numpy`). Pakiet nadrzędny `packages/fullmag-py/src/fullmag/importers/__init__.py` zapewnia prawidłowe wykrycie paczki przez `setuptools.packages.find`. Rozmiar każdego pojedynczego pliku źródłowego pozostaje ograniczony i nie przekracza 1000 linii (`.agents/instructions/contracts.md`, sekcja 22).
+
+| Plik (względem `packages/fullmag-py/src/fullmag/`) | Linie | Rola i granica odpowiedzialności |
+|---|---:|---|
+| `importers/__init__.py` | 1 | Znacznik pakietu dla `setuptools.packages.find` (bez importów zewnętrznych). |
+| `importers/mx3/__init__.py` | 68 | Publiczne API (`translate_mx3`, `translate_mx3_file`, re-eksporty parsera, interpretera, emitera i rejestru). |
+| `importers/mx3/__main__.py` | 8 | Punkt wejścia `python -m mx3`. |
+| `importers/mx3/ast_nodes.py` | 257 | Niezmienne klasy AST (`Stmt`, `Expr`) i wyjątki `Mx3SyntaxError`, `Mx3InterpretError`. |
+| `importers/mx3/lexer.py` | 286 | Tokenizator zgodny z Go ASI, komentarzami `//`/`/* */` i literałami `lit.go`. |
+| `importers/mx3/parser.py` | 546 | Parser rekurencyjnego zstępowania podzbioru Go i bezpieczne włączanie `source("...")`. |
+| `importers/mx3/registry.py` | 910 | Rejestr **423** symboli (**334** `upstream_3_12` + **89** `fork_origin_master`; `exact=131`, `partial=68`, `harness=43`, `unsupported=181`) oraz **27** typów skryptowych. |
+| `importers/mx3/stdlib.py` | 849 | Implementacja stdlib MuMax3 w pure-Python (`safe_int`, `fork_int`, Bessel, RNG, `sprint`/`sprintf`, `symbolic_lift`). |
+| `importers/mx3/time_expr.py` | 520 | Hierarchia symbolicznego AST czasu `TimeExpr` (`depends_on_t`, `fix`, `to_python_expr`), wydzielona z `values.py`. |
+| `importers/mx3/shapes.py` | 270 | Konstruktywne kształty `Mx3Shape` (CSG, transformacje, `.contains()`), wydzielone z `values.py`. |
+| `importers/mx3/values.py` | 688 | Pozostałe typy wykonawcze (`Mx3Vector`, `Mx3Config`, rzadki `Mx3Slice`, `Mx3Quantity`, `Mx3Mesh`, `Mx3Callable`, `Mx3InputArray`) + re-eksporty z `.time_expr` i `.shapes`. |
+| `importers/mx3/interpreter_state.py` | 467 | Dataclasses stanu i tablic symboli (`Mx3ModelState`, etapy, regiony, diagnostyka), wydzielone z `interpreter.py`. |
+| `importers/mx3/interpreter_ops.py` | 939 | Mixin `_InterpreterOpsMixin` dyspozycji funkcji wbudowanych/metod oraz bezpieczne czytniki nagłówków OVF/CSV, wydzielony z `interpreter.py`. |
+| `importers/mx3/interpreter.py` | 896 | Główna pętla wykonania `_Interpreter`, `interpret_mx3` (zakresy leksykalne, `Fix()` vs `.Add()`, remeshe) + re-eksporty z `.interpreter_state`. |
+| `importers/mx3/emitter_shapes.py` | 646 | Generatory kształtów CSG, tekstur, `ObjectRegion` (`material_transition(kind="sharp")`) i sprzężeń, wydzielone z `emitter.py`. |
+| `importers/mx3/emitter_drives.py` | 597 | Generatory napędów polowych (`RegionalFieldDrive`, `MaskAntenna`, `SincPulse`, `PiecewiseLinear`), ABC i STT, wydzielone z `emitter.py`. |
+| `importers/mx3/emitter.py` | 660 | Główny generator `emit_fullmag_script`, `Mx3TranslationResult` (16 reguł Fullmag DSL + walidacja `ast.parse`) + re-eksporty pomocników. |
+| `importers/mx3/cli.py` | 284 | CLI `translate`, `batch`, `api-coverage` (`fullmag-mx3`). |
+| `runtime/helper.py` | 774 | Podkomenda `translate-mx3` z leniwym importem `translate_mx3_file` wewnątrz `main()`. |
+
+Łącznie podpakiet `importers/mx3/` liczy **8891** linii w **17** plikach `.py` (plus **1** linia `importers/__init__.py` = **8892** linii), a każdy moduł mieści się bezpiecznie poniżej limitu 1000 linii.
 
 1. **`ast_nodes.py`**
    - Definiuje niezmienne dataclasses AST z pozycją źródłową (`line: int = 0`, `col: int = 0`):
@@ -116,24 +140,21 @@ Wszystkie pliki w `packages/fullmag-py/src/fullmag/importers/mx3/` używają **w
      - `now` i `since` zwracające `Mx3Time` / `Mx3Duration`.
    - `call_stdlib(..., symbolic_lift=...)`: automatycznie podnosi operacje matematyczne do wyrażenia symbolicznego `TimeExpr` lub `SymbolicRuntimeValue`, gdy którykolwiek argument ma `is_symbolic == True`.
 
-6. **`values.py`**
-   - Reprezentacja wyrażeń zależnych od czasu `TimeExpr` (`ConstExpr`, `TimeVarExpr`, `VarRefExpr`, `UnaryTimeExpr`, `BinaryTimeExpr`, `CallTimeExpr`) z metodami `.depends_on_t()`, `.fix(resolve_var)` (zamrażającą wszystkie zmienne poza `t`) i `.to_python_expr(t_name="t")` (generującą wyrażenie zgodne z ograniczonym podzbiorem AST `fm.time` / `fm.mask` / `fm.space_time`).
-   - Reprezentacja typów wykonawczych MuMax3 (`Mx3Vector`, `Mx3Shape`, `Mx3Config`, `Mx3Slice`, `Mx3Quantity` / `SymbolicRuntimeValue`, `Mx3Mesh`, `Mx3Callable`, `Mx3Time`, `Mx3Duration`, `Mx3InputArray`, `Mx3Chunking`, `Mx3Enum`).
+6. **`time_expr.py`, `shapes.py` oraz `values.py`**
+   - `time_expr.py`: reprezentacja wyrażeń zależnych od czasu `TimeExpr` (`ConstExpr`, `TimeVarExpr`, `VarRefExpr`, `UnaryTimeExpr`, `BinaryTimeExpr`, `CallTimeExpr`) z metodami `.depends_on_t()`, `.fix(resolve_var)` (zamrażającą wszystkie zmienne poza `t`) i `.to_python_expr(t_name="t")` (generującą wyrażenie zgodne z ograniczonym podzbiorem AST `fm.time` / `fm.mask` / `fm.space_time`).
+   - `shapes.py`: konstruktywna reprezentacja kształtów `Mx3Shape` (prymitywy, CSG, transformacje, `.contains(x, y, z)`).
+   - `values.py`: pozostałe typy wykonawcze MuMax3 (`Mx3Vector`, `Mx3Config`, `Mx3Slice`, `Mx3Quantity` / `SymbolicRuntimeValue`, `Mx3Mesh`, `Mx3Callable`, `Mx3Time`, `Mx3Duration`, `Mx3InputArray`, `Mx3Chunking`, `Mx3Enum`) oraz re-eksporty `TimeExpr` i `Mx3Shape` dla zgodności importów.
    - Ochrona wydajnościowa dla `Mx3Slice`: rzadki słownik `(comp, ix, iy, iz) -> float` z szybkim śledzeniem wzorców analitycznych / limitem pełnej iteracji w dużych siatkach (np. `128x32x1` lub większych).
 
-7. **`interpreter.py`**
-   - `interpret_mx3(program, *, source_path=None, include_fork_symbols=True, max_loop_iterations=100_000, max_statements=500_000) -> Mx3ModelState`.
-   - Implementuje:
-     - stos zakresów leksykalnych (`:=` w bieżącym bloku, `=` w najbliższym zakresie zewnętrznym lub globalnym LValue `World`; poprawny shadowing `for j := 0` nad `J`);
-     - inicjalizację niezależną od kolejności (parametry `Msat`, `Aex`, `Temp`, `FixDt` przed `SetGridSize`, `SetCellSize` przed `SetGridSize`, `SetMesh`, `ext_InitGeomFromOVF`, forkowe `Nx/Ny/Nz/dx/dy/dz/Tx/Ty/Tz/PBCx/PBCy/PBCz`, `SetTotalSize`, `SmoothMesh`);
-     - rozróżnienie `Fix()` vs `.Add(mask, expr)` oraz obsługę resetu `t = 0`;
-     - wartości zwracane typu `bool` dla `Relax()` / `Minimize()` (dla `ExpectB(..., Relax(), true)`);
-     - rejestrowanie osi czasu etapów (`stages`), mutacji pól między etapami (dla `add_field_drive` / `update_field_drive`), powtórnych konfiguracji siatki (`remesh_count`), a także pełnych list `supported_statements`, `unsupported`, `harness`, `symbols_used`, `unknown_symbols` i `warnings`.
+7. **`interpreter_state.py`, `interpreter_ops.py` oraz `interpreter.py`**
+   - `interpreter_state.py`: struktury danych stanu modelu (`Mx3ModelState`, opisy etapów, regionów, napędów i raportowania).
+   - `interpreter_ops.py`: `_InterpreterOpsMixin` implementujący dyspozycję funkcji wbudowanych i metod (w tym bezpieczne wczytywanie nagłówków OVF i tablic CSV).
+   - `interpreter.py`: `interpret_mx3(program, *, source_path=None, include_fork_symbols=True, max_loop_iterations=100_000, max_statements=500_000) -> Mx3ModelState` oraz re-eksporty publicznych typów stanu. Implementuje stos zakresów leksykalnych (shadowing `for j := 0` nad `J`), inicjalizację niezależną od kolejności (parametry przed siatką, `SetCellSize` przed `SetGridSize`, `SetMesh`, `ext_InitGeomFromOVF`, `Nx..PBCz`, `SetTotalSize`, `SmoothMesh`), rozróżnienie `Fix()` vs `.Add(mask, expr)` i reset `t = 0`, zwracanie `bool` dla `Relax()`/`Minimize()`, śledzenie etapów i remeshów oraz pełne rozliczenie `supported_statements`, `unsupported`, `harness`, `symbols_used`, `unknown_symbols` i `warnings`.
 
-8. **`emitter.py`**
-   - `emit_fullmag_script(state: Mx3ModelState, *, study_name: str = "mx3_import") -> Mx3TranslationResult`.
-   - Wymusza **wszystkie 16 zweryfikowanych reguł Fullmag DSL** (m.in. konwersję `GammaLL * 4e-7 * math.pi`, dzielenie średnic na promienie/półosie, konwersję radianów na stopnie, przesunięcie `Cone` o `height/2`, zamianę argumentów `two_domain(left, right, wall)`, jawne `body.alpha = 0.0` przy pominięciu w `.mx3`, `reg.material_transition(kind="sharp")` i białą listę kształtów `ObjectRegion`, bez-deprecated argumenty `add_relax`, limity `ThermalNoise` i `STT`, napęd `MaskAntenna`/`RegionalFieldDrive`, nazwy pól `H_*`, kolejność `tableautosave` przed `tableadd` z ograniczeniem do `body.m`, wzajemne wykluczenie `Dind`/`Dbulk` oraz `Aex == 0 -> study.disable_exchange()`).
-   - Zawsze weryfikuje wygenerowany skrypt przez `ast.parse(script)` (`ast_valid == True`). Dla skryptów niekompletnych lub czysto statycznych (`runnable == False`, np. 43.8% testów MuMax3 bez wywołania `Run`/`Relax`/`Minimize`) generuje poprawny składniowo kod przygotowawczy zakończony `raise SystemExit("...")` oraz pełnym wykazem `blockers` i `unsupported`.
+8. **`emitter_shapes.py`, `emitter_drives.py` oraz `emitter.py`**
+   - `emitter_shapes.py`: serializacja drzew `Mx3Shape` do `fm.Box`/`Cylinder`/`Ellipsoid`/`Cone`/`PolygonPrism`/CSG, tekstur `fm.texture.*`, regionów `ObjectRegion` (`reg.material_transition(kind="sharp")`) oraz sprzężeń `study.couplings.exchange(...)`.
+   - `emitter_drives.py`: serializacja napędów `B_ext` (`RegionalFieldDrive`, `MaskAntenna`, `SincPulse`, `PiecewiseLinear`, `fm.mask`/`fm.time`), wymian etapowych (`add_field_drive` / `remove_field_drive`) i modułów `ZhangLiSTT`/`SlonczewskiSTT`.
+   - `emitter.py`: `emit_fullmag_script(state: Mx3ModelState, *, study_name: str = "mx3_import") -> Mx3TranslationResult`. Wymusza **wszystkie 16 zweryfikowanych reguł Fullmag DSL** oraz zawsze weryfikuje wygenerowany skrypt przez `ast.parse(script)` (`ast_valid == True`), budując poprawne składniowo skrypty przygotowawcze z `raise SystemExit("...")` dla plików niekompletnych lub statycznych (`runnable == False`).
 
 9. **`cli.py` oraz `__main__.py`**
    - Punkt wejścia `python -m mx3` oraz skrypt `fullmag-mx3` zdefiniowany w `packages/fullmag-py/pyproject.toml` (`[project.scripts]`).
