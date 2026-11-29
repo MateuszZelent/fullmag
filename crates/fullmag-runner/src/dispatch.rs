@@ -436,6 +436,74 @@ fn magnetic_markers_from_mesh_parts(plan: &FemPlanIR) -> BTreeSet<u32> {
     markers
 }
 
+pub(crate) fn non_magnetic_solid_element_markers(plan: &FemPlanIR) -> BTreeSet<u32> {
+    let Some(mech) = plan.mechanics.as_ref() else {
+        return BTreeSet::new();
+    };
+    if plan.is_elastic_only() || mech.materials_voigt_lab.is_empty() {
+        return BTreeSet::new();
+    }
+    let distinct_nonzero: Vec<u32> = plan
+        .mesh
+        .element_markers
+        .iter()
+        .copied()
+        .filter(|m| *m != 0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let resolve_marker = |object_id: &str, geometry_name: &str, fallback: u32| -> u32 {
+        for part in &plan.mesh_parts {
+            let matches = part.object_id.as_deref() == Some(object_id)
+                || part.id == object_id
+                || part.geometry_id.as_deref() == Some(geometry_name);
+            if !matches {
+                continue;
+            }
+            match &part.element_selector {
+                fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
+                    if let Some(&m) = markers.iter().find(|&&m| m != 0) {
+                        return m;
+                    }
+                }
+                fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                    let s = *start as usize;
+                    let e = s
+                        .saturating_add(*count as usize)
+                        .min(plan.mesh.element_markers.len());
+                    if let Some(&m) = plan.mesh.element_markers[s..e].iter().find(|&&m| m != 0) {
+                        return m;
+                    }
+                }
+                fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
+                | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
+            }
+        }
+        if distinct_nonzero.len() == 1 {
+            return distinct_nonzero[0];
+        }
+        if fallback != 0 {
+            fallback
+        } else {
+            distinct_nonzero.first().copied().unwrap_or(1)
+        }
+    };
+    let mut fm_markers = BTreeSet::new();
+    let mut nm_markers = BTreeSet::new();
+    for mat in &mech.materials_voigt_lab {
+        let mk = resolve_marker(&mat.object_id, &mat.geometry_name, u32::from(mat.material_id));
+        if mat.is_ferromagnet {
+            fm_markers.insert(mk);
+        } else if mk != 0 {
+            nm_markers.insert(mk);
+        }
+    }
+    nm_markers
+        .into_iter()
+        .filter(|m| !fm_markers.contains(m))
+        .collect()
+}
+
 pub(crate) fn normalized_runtime_element_markers(plan: &FemPlanIR) -> Result<Vec<u32>, RunError> {
     let markers = &plan.mesh.element_markers;
     let certified_v2_markers = mixed_v2_body_markers(plan);
@@ -447,6 +515,16 @@ pub(crate) fn normalized_runtime_element_markers(plan: &FemPlanIR) -> Result<Vec
                 plan.mesh.cell_count()
             ),
         });
+    }
+
+    // Preserve distinct FM and NM solid body markers for multi-material bidirectional mechanics
+    // (e.g., conforming FM/NM bilayers such as Ni/Al or YIG/GGG).
+    let preserve_mech_body_markers = plan.mechanics.as_ref().is_some_and(|m| {
+        m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain
+            && m.materials_voigt_lab.len() > 1
+    });
+    if preserve_mech_body_markers && certified_v2_markers.is_none() {
+        return Ok(markers.clone());
     }
 
     let distinct_nonzero = markers
@@ -579,11 +657,12 @@ fn validate_runtime_initial_magnetization(plan: &FemPlanIR) -> Result<(), RunErr
         });
     }
 
+    let nm_solid_markers = non_magnetic_solid_element_markers(plan);
     let mut active_nodes = vec![plan.mesh.element_markers.is_empty(); node_count];
     for cell in plan.mesh.cells.iter() {
         let element_index = cell.ordinal;
         let marker = plan.mesh.element_markers[element_index];
-        if marker == 0 {
+        if marker == 0 || nm_solid_markers.contains(&marker) {
             continue;
         }
         for node in cell.nodes {

@@ -902,6 +902,7 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
     bool plane_stress_2d,
     double *__restrict__ cell_eps_voigt,
     double *__restrict__ cell_sigma_voigt,
+    double *__restrict__ cell_sigma_rot,
     double *__restrict__ cell_h_mel_mech,
     double *__restrict__ cell_eden_el,
     double *__restrict__ cell_eden_mel,
@@ -918,6 +919,9 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
             cell_eps_voigt[6u * c + k] = 0.0;
             cell_sigma_voigt[6u * c + k] = 0.0;
         }
+        cell_sigma_rot[3u * c + 0u] = 0.0;
+        cell_sigma_rot[3u * c + 1u] = 0.0;
+        cell_sigma_rot[3u * c + 2u] = 0.0;
         cell_h_mel_mech[3u * c + 0u] = 0.0;
         cell_h_mel_mech[3u * c + 1u] = 0.0;
         cell_h_mel_mech[3u * c + 2u] = 0.0;
@@ -1026,6 +1030,9 @@ __global__ void compute_cell_h_mel_and_energies_kernel(
     double sig_rot[3]{};
     double de_rot_dm[3]{};
     eval_rotational_mel_device(mat, m_lab, om_v, e_rot, sig_rot, de_rot_dm);
+    cell_sigma_rot[3u * c + 0u] = sig_rot[0];
+    cell_sigma_rot[3u * c + 1u] = sig_rot[1];
+    cell_sigma_rot[3u * c + 2u] = sig_rot[2];
 
     /* Stress-free anisotropy reference delta_Kc1 offset (0710 §2.4):
      * When stress_free, subtract clamped-vs-stress-free cubic offset so H_eff matches! */
@@ -2232,7 +2239,8 @@ bool elasto_compute_h_mel_and_energies(
         ws->d_edge_omega[0], ws->d_edge_omega[1], ws->d_edge_omega[2],
         ws->d_edges[0], ws->d_edges[1], ws->d_edges[2],
         ws->d_cell_m_mech, ws->d_static_cell_stress_voigt, ws->plane_stress_2d,
-        ws->d_cell_eps_voigt, ws->d_cell_sigma_voigt, ws->d_cell_h_mel_mech,
+        ws->d_cell_eps_voigt, ws->d_cell_sigma_voigt, ws->d_cell_mel_rot,
+        ws->d_cell_h_mel_mech,
         ws->d_cell_eden_el, ws->d_cell_eden_mel, ws->d_cell_eden_kin,
         ws->d_energy_reduce);
     reduce_mech_energies_deterministic_kernel<<<1u, 256u, 0, stream>>>(
@@ -2463,6 +2471,9 @@ bool elasto_reconstruct_and_copy_field_f64(
      * ZERO device allocations during observation! */
     if (field_id == kMechFieldSigma) {
         return ws_d2h(ctx, host_out, ws->d_cell_sigma_voigt, host_len, "elasto.copy.sigma");
+    }
+    if (field_id == kMechFieldSigmaRot) {
+        return ws_d2h(ctx, host_out, ws->d_cell_mel_rot, host_len, "elasto.copy.sigma_rot");
     }
     if (field_id == kMechFieldEps) {
         if (!ws_d2h(ctx, host_out, ws->d_cell_eps_voigt, host_len, "elasto.copy.eps")) return false;

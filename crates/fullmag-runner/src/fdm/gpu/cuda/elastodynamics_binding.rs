@@ -221,7 +221,9 @@ pub(crate) fn bind_elastodynamics_to_handle(
         mat_beta_k.push(beta_k);
         mat_alpha_z.push(row.alpha_z.max(1.0));
         mat_alpha_kv_z.push(row.alpha_kv_z.max(2.0));
-        mat_delta_kc1_ms.push(row.delta_kc1_ms_j_m3);
+        // Planner (fdm.rs) already folded delta_kc1_ms_j_m3 into cubic_anisotropy_kc1
+        // for stress_free ferromagnets; pass 0.0 here (matching spectral.rs) to prevent 2x double-counting.
+        mat_delta_kc1_ms.push(0.0);
         mat_theta_c.push(row.theta_c);
         mat_crystal_rot.extend_from_slice(&rot_flat);
         mat_mel_law_kind.push(mel_kind);

@@ -31,7 +31,11 @@ bool initialize_backend_runtime(
     const fullmag_fem_mixed_body_certificate_v2 *mixed_body_certificate_v2,
     const uint32_t *canonical_boundary_marker)
 {
-    if (!validate_mixed_body_certificate_v2(plan, mixed_body_certificate_v2, error)) {
+    if (!validate_mixed_body_certificate_v2(
+            plan, mixed_body_certificate_v2, error,
+            ctx.mesh.non_magnetic_solid_markers.empty()
+                ? nullptr
+                : &ctx.mesh.non_magnetic_solid_markers)) {
         return false;
     }
     if (!context_from_plan(ctx, plan, error, canonical_boundary_marker)) {

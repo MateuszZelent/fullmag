@@ -666,10 +666,15 @@ void build_multicomponent_rbms_and_pins(
 
     if (surviving_modes.empty()) return;
 
-    // 4. M-orthonormalize surviving RBMs (modified Gram-Schmidt in M-inner product)
+    // 4. M-orthonormalize surviving RBMs (modified Gram-Schmidt in M-inner product).
+    //    Use explicit pure-host CSR SpMV via HostReadI/J/Data so MFEM CUDA device memory
+    //    coherency flags never cause stale-host reads when mfem::Device("cuda") is active.
     std::vector<std::vector<double>> R_cols;
     std::vector<std::vector<double>> MR_cols;
-    mfem::Vector v_mfem(n_vdofs), mv_mfem(n_vdofs);
+    const int *m_I = mass_mat.HostReadI();
+    const int *m_J = mass_mat.HostReadJ();
+    const double *m_V = mass_mat.HostReadData();
+    std::vector<double> mv_host(static_cast<size_t>(n_vdofs), 0.0);
     for (auto &mode : surviving_modes) {
         for (int pass = 0; pass < 2; ++pass) {
             for (size_t k = 0; k < R_cols.size(); ++k) {
@@ -682,16 +687,22 @@ void build_multicomponent_rbms_and_pins(
                 }
             }
         }
-        std::memcpy(v_mfem.GetData(), mode.data(), static_cast<size_t>(n_vdofs) * sizeof(double));
-        mass_mat.Mult(v_mfem, mv_mfem);
-        const double mnorm2 = mfem::InnerProduct(v_mfem, mv_mfem);
-        if (mnorm2 <= 1.0e-30) continue;
+        double mnorm2 = 0.0;
+        for (int r = 0; r < n_vdofs; ++r) {
+            double acc = 0.0;
+            for (int p = m_I[r]; p < m_I[r + 1]; ++p) {
+                acc += m_V[p] * mode[static_cast<size_t>(m_J[p])];
+            }
+            mv_host[static_cast<size_t>(r)] = acc;
+            mnorm2 += mode[static_cast<size_t>(r)] * acc;
+        }
+        if (mnorm2 <= 1.0e-35) continue;
         const double inv_n = 1.0 / std::sqrt(mnorm2);
         std::vector<double> r_col(static_cast<size_t>(n_vdofs));
         std::vector<double> mr_col(static_cast<size_t>(n_vdofs));
         for (int i = 0; i < n_vdofs; ++i) {
             r_col[static_cast<size_t>(i)] = mode[static_cast<size_t>(i)] * inv_n;
-            mr_col[static_cast<size_t>(i)] = mv_mfem(i) * inv_n;
+            mr_col[static_cast<size_t>(i)] = mv_host[static_cast<size_t>(i)] * inv_n;
         }
         R_cols.push_back(std::move(r_col));
         MR_cols.push_back(std::move(mr_col));
@@ -712,42 +723,52 @@ void build_multicomponent_rbms_and_pins(
             static_cast<size_t>(n_vdofs) * sizeof(double));
     }
 
-    // 5. Select d_null linearly independent non-collinear pinning DOFs via column-pivoted
-    //    Gram-Schmidt on the rows of R (max-volume 3-2-1 pinning guarantee!).
-    std::vector<std::vector<double>> row_vecs(static_cast<size_t>(n_vdofs), std::vector<double>(static_cast<size_t>(d_null), 0.0));
+    // 5. Select d_null linearly independent non-collinear pinning DOFs via two-pass
+    //    re-orthogonalized column-pivoted Gram-Schmidt on rows of R (max-volume 3-2-1 guarantee!).
+    double max_row_norm = 0.0;
     for (int i = 0; i < n_vdofs; ++i) {
         if (ess_mask[static_cast<size_t>(i)] != 0u) continue;
+        double n2 = 0.0;
         for (int k = 0; k < d_null; ++k) {
-            row_vecs[static_cast<size_t>(i)][static_cast<size_t>(k)] = R_cols[static_cast<size_t>(k)][static_cast<size_t>(i)];
+            const double v = R_cols[static_cast<size_t>(k)][static_cast<size_t>(i)];
+            n2 += v * v;
         }
+        max_row_norm = std::max(max_row_norm, std::sqrt(n2));
     }
     std::vector<uint8_t> chosen(static_cast<size_t>(n_vdofs), 0u);
     std::vector<std::vector<double>> ortho_rows;
+    std::vector<double> tmp_row(static_cast<size_t>(d_null), 0.0);
+    std::vector<double> best_vec(static_cast<size_t>(d_null), 0.0);
     for (int step = 0; step < d_null; ++step) {
         int best_dof = -1;
-        double best_norm2 = -1.0;
+        double best_norm = -1.0;
         for (int i = 0; i < n_vdofs; ++i) {
             if (ess_mask[static_cast<size_t>(i)] != 0u || chosen[static_cast<size_t>(i)] != 0u) continue;
+            for (int k = 0; k < d_null; ++k) {
+                tmp_row[static_cast<size_t>(k)] = R_cols[static_cast<size_t>(k)][static_cast<size_t>(i)];
+            }
+            for (int pass = 0; pass < 2; ++pass) {
+                for (const auto &q : ortho_rows) {
+                    double dot = 0.0;
+                    for (int k = 0; k < d_null; ++k) dot += tmp_row[static_cast<size_t>(k)] * q[static_cast<size_t>(k)];
+                    for (int k = 0; k < d_null; ++k) tmp_row[static_cast<size_t>(k)] -= dot * q[static_cast<size_t>(k)];
+                }
+            }
             double n2 = 0.0;
-            for (double v : row_vecs[static_cast<size_t>(i)]) n2 += v * v;
-            if (n2 > best_norm2) {
-                best_norm2 = n2;
+            for (double v : tmp_row) n2 += v * v;
+            const double nrm = std::sqrt(n2);
+            if (nrm > best_norm) {
+                best_norm = nrm;
                 best_dof = i;
+                best_vec = tmp_row;
             }
         }
-        if (best_dof < 0 || best_norm2 <= 1.0e-30) break;
+        if (best_dof < 0 || !(best_norm > 1.0e-10 * max_row_norm)) break;
         chosen[static_cast<size_t>(best_dof)] = 1u;
         out_pin_dofs.push_back(best_dof);
-        std::vector<double> q = row_vecs[static_cast<size_t>(best_dof)];
-        const double inv_n = 1.0 / std::sqrt(best_norm2);
-        for (double &v : q) v *= inv_n;
-        ortho_rows.push_back(q);
-        for (int i = 0; i < n_vdofs; ++i) {
-            if (ess_mask[static_cast<size_t>(i)] != 0u || chosen[static_cast<size_t>(i)] != 0u) continue;
-            double dot = 0.0;
-            for (int k = 0; k < d_null; ++k) dot += row_vecs[static_cast<size_t>(i)][static_cast<size_t>(k)] * q[static_cast<size_t>(k)];
-            for (int k = 0; k < d_null; ++k) row_vecs[static_cast<size_t>(i)][static_cast<size_t>(k)] -= dot * q[static_cast<size_t>(k)];
-        }
+        const double inv_n = 1.0 / best_norm;
+        for (double &v : best_vec) v *= inv_n;
+        ortho_rows.push_back(best_vec);
     }
 }
 

@@ -4885,6 +4885,13 @@ FULLMAG_FEM_API int fullmag_fem_backend_step_mech_only_v1(
     double dt_s
 );
 
+FULLMAG_FEM_API fullmag_fem_backend *fullmag_fem_backend_create_with_nm_markers_v1(
+    const fullmag_fem_plan_desc_v4 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config,
+    const uint32_t *non_magnetic_solid_markers,
+    uint64_t non_magnetic_solid_marker_count
+);
+
 #ifdef __cplusplus
 }
 #endif

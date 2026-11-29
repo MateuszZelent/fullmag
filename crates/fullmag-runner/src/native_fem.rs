@@ -1014,12 +1014,102 @@ fn native_magnetic_markers_from_mesh_parts(plan: &fullmag_ir::FemPlanIR) -> BTre
 }
 
 #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn resolve_fem_object_element_marker(
+    plan: &fullmag_ir::FemPlanIR,
+    object_id: &str,
+    geometry_name: &str,
+    fallback: u32,
+) -> u32 {
+    let distinct_nonzero_markers: Vec<u32> = plan
+        .mesh
+        .element_markers
+        .iter()
+        .copied()
+        .filter(|m| *m != 0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for part in &plan.mesh_parts {
+        let matches = part.object_id.as_deref() == Some(object_id)
+            || part.id == object_id
+            || part.geometry_id.as_deref() == Some(geometry_name);
+        if !matches {
+            continue;
+        }
+        match &part.element_selector {
+            fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
+                if let Some(&m) = markers.iter().find(|&&m| m != 0) {
+                    return m;
+                }
+            }
+            fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                let s = *start as usize;
+                let e = s
+                    .saturating_add(*count as usize)
+                    .min(plan.mesh.element_markers.len());
+                if let Some(&m) = plan.mesh.element_markers[s..e].iter().find(|&&m| m != 0) {
+                    return m;
+                }
+            }
+            fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
+            | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
+        }
+    }
+    if distinct_nonzero_markers.len() == 1 {
+        return distinct_nonzero_markers[0];
+    }
+    if fallback != 0 {
+        fallback
+    } else {
+        distinct_nonzero_markers.first().copied().unwrap_or(1)
+    }
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn non_magnetic_solid_markers_and_objects(
+    plan: &fullmag_ir::FemPlanIR,
+) -> (Vec<u32>, BTreeSet<String>) {
+    let Some(mech) = plan.mechanics.as_ref() else {
+        return (Vec::new(), BTreeSet::new());
+    };
+    if plan.is_elastic_only() || mech.materials_voigt_lab.is_empty() {
+        return (Vec::new(), BTreeSet::new());
+    }
+    let mut fm_markers = BTreeSet::new();
+    let mut nm_markers = BTreeSet::new();
+    let mut nm_objects = BTreeSet::new();
+    for mat in &mech.materials_voigt_lab {
+        let marker = resolve_fem_object_element_marker(
+            plan,
+            &mat.object_id,
+            &mat.geometry_name,
+            u32::from(mat.material_id),
+        );
+        if mat.is_ferromagnet {
+            fm_markers.insert(marker);
+        } else {
+            nm_markers.insert(marker);
+            nm_objects.insert(mat.object_id.clone());
+            nm_objects.insert(mat.geometry_name.clone());
+        }
+    }
+    let pure_nm_markers: Vec<u32> = nm_markers
+        .into_iter()
+        .filter(|m| *m != 0 && !fm_markers.contains(m))
+        .collect();
+    (pure_nm_markers, nm_objects)
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
 fn normalized_native_runtime_element_markers(
     plan: &fullmag_ir::FemPlanIR,
 ) -> Result<Option<Vec<u32>>, RunError> {
     if plan.mesh.element_markers.is_empty() {
         return infer_native_runtime_element_markers(plan);
     }
+
+    let (nm_solid_markers_vec, _) = non_magnetic_solid_markers_and_objects(plan);
+    let nm_solid_markers: BTreeSet<u32> = nm_solid_markers_vec.into_iter().collect();
 
     let preserve_body_markers = preserve_mixed_body_markers_for_runtime(plan)
         || plan.mechanics.as_ref().is_some_and(|m| {
@@ -1032,7 +1122,7 @@ fn normalized_native_runtime_element_markers(
         .element_markers
         .iter()
         .copied()
-        .filter(|marker| *marker != 0)
+        .filter(|marker| *marker != 0 && !nm_solid_markers.contains(marker))
         .collect::<BTreeSet<_>>();
     if distinct_nonzero.is_empty() {
         return if preserve_body_markers {
@@ -4425,7 +4515,19 @@ impl NativeFemBackend {
         let adaptive_ptr = adaptive_cfg
             .as_ref()
             .map_or(std::ptr::null(), |cfg| cfg as *const _);
-        let handle = unsafe { ffi::fullmag_fem_backend_create_v5(&plan_desc_v4, adaptive_ptr) };
+        let (nm_solid_markers, nm_solid_objects) = non_magnetic_solid_markers_and_objects(plan);
+        let handle = if nm_solid_markers.is_empty() {
+            unsafe { ffi::fullmag_fem_backend_create_v5(&plan_desc_v4, adaptive_ptr) }
+        } else {
+            unsafe {
+                ffi::fullmag_fem_backend_create_with_nm_markers_v1(
+                    &plan_desc_v4,
+                    adaptive_ptr,
+                    nm_solid_markers.as_ptr(),
+                    nm_solid_markers.len() as u64,
+                )
+            }
+        };
         if handle.is_null() {
             let availability = native_availability();
             return Err(RunError {
@@ -4447,13 +4549,32 @@ impl NativeFemBackend {
             .enable_demag
             .then(|| resolved_native_fem_demag_solver_policy(plan));
 
+        let magnetic_node_mask_vec = if !nm_solid_markers.is_empty() {
+            let nm_set: BTreeSet<u32> = nm_solid_markers.iter().copied().collect();
+            let mut mask = vec![false; plan.mesh.nodes.len()];
+            for (elem_idx, &marker) in plan.mesh.element_markers.iter().enumerate() {
+                if marker == 0 || nm_set.contains(&marker) {
+                    continue;
+                }
+                let start = plan.mesh.cells.offsets.get(elem_idx).copied().unwrap_or(0) as usize;
+                let end = plan.mesh.cells.offsets.get(elem_idx + 1).copied().unwrap_or(start as u32) as usize;
+                for &nid in &plan.mesh.cells.nodes[start..end.min(plan.mesh.cells.nodes.len())] {
+                    if let Some(slot) = mask.get_mut(nid as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            mask
+        } else {
+            mesh_quantity_active_mask("m", &plan.mesh)
+                .unwrap_or_else(|| vec![true; plan.mesh.nodes.len()])
+        };
+
         let mut backend = Self {
             handle,
             stage_oersted_provider: None,
             stage_transport_provider: None,
-            magnetic_node_mask: mesh_quantity_active_mask("m", &plan.mesh)
-                .unwrap_or_else(|| vec![true; plan.mesh.nodes.len()])
-                .into(),
+            magnetic_node_mask: magnetic_node_mask_vec.into(),
             frozen_mask: plan
                 .frozen_spins
                 .as_ref()
@@ -4467,7 +4588,7 @@ impl NativeFemBackend {
             } else {
                 let mut weights: HashMap<String, f64> = HashMap::new();
                 for segment in &plan.object_segments {
-                    if segment.object_id == "__air__" {
+                    if segment.object_id == "__air__" || nm_solid_objects.contains(&segment.object_id) {
                         continue;
                     }
                     let weight = native_fem_segment_weight(plan, segment);
@@ -4480,7 +4601,10 @@ impl NativeFemBackend {
                     collected
                 }
             },
-            object_node_indices: native_fem_object_node_indices(plan),
+            object_node_indices: native_fem_object_node_indices(plan)
+                .into_iter()
+                .filter(|(oid, _)| !nm_solid_objects.contains(oid))
+                .collect(),
             object_element_indices,
             demag_solver: demag_policy.as_ref().map(|policy| policy.solver.clone()),
             demag_preconditioner: demag_policy.map(|policy| policy.preconditioner),

@@ -7810,4 +7810,10 @@ extern "C" {
         result: *mut fullmag_fem_frozen_rt0_direct_result_v1,
         observer: *const fullmag_fem_antenna_operation_observer_v1,
     ) -> i32;
+    pub fn fullmag_fem_backend_create_with_nm_markers_v1(
+        plan: *const fullmag_fem_plan_desc_v4,
+        adaptive_config: *const fullmag_fem_adaptive_config_v2,
+        non_magnetic_solid_markers: *const u32,
+        non_magnetic_solid_marker_count: u64,
+    ) -> *mut fullmag_fem_backend;
 }

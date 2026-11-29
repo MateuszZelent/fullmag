@@ -5736,7 +5736,9 @@ fullmag_fem_backend *fullmag_fem_backend_create_v3(
 static fullmag_fem_backend *create_versioned_plan_backend(
     const fullmag_fem_plan_desc_v3 *plan,
     const fullmag_fem_adaptive_config_v2 *adaptive_config,
-    const uint32_t *canonical_boundary_marker)
+    const uint32_t *canonical_boundary_marker,
+    const uint32_t *non_magnetic_solid_markers = nullptr,
+    uint64_t non_magnetic_solid_marker_count = 0u)
 {
     if (plan == nullptr) {
         fullmag_fem_set_global_error("fullmag_fem_backend_create_v4 received null plan");
@@ -5792,6 +5794,15 @@ static fullmag_fem_backend *create_versioned_plan_backend(
     if (handle == nullptr) {
         fullmag_fem_set_global_error("failed to allocate fullmag_fem_backend");
         return nullptr;
+    }
+
+    if (non_magnetic_solid_markers != nullptr && non_magnetic_solid_marker_count > 0u) {
+        for (uint64_t i = 0u; i < non_magnetic_solid_marker_count; ++i) {
+            if (non_magnetic_solid_markers[i] != 0u) {
+                handle->context.mesh.non_magnetic_solid_markers.insert(
+                    non_magnetic_solid_markers[i]);
+            }
+        }
     }
 
     std::string error;
@@ -5850,6 +5861,33 @@ fullmag_fem_backend *fullmag_fem_backend_create_v5(
         return nullptr;
     }
     return create_versioned_plan_backend(&plan->base, adaptive_config, &plan->poisson_boundary_marker);
+}
+
+fullmag_fem_backend *fullmag_fem_backend_create_with_nm_markers_v1(
+    const fullmag_fem_plan_desc_v4 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config,
+    const uint32_t *non_magnetic_solid_markers,
+    uint64_t non_magnetic_solid_marker_count)
+{
+    if (plan == nullptr) {
+        fullmag_fem_set_global_error("fullmag_fem_backend_create_with_nm_markers_v1 received null plan");
+        return nullptr;
+    }
+    if (plan->abi_version != FULLMAG_FEM_PLAN_DESC_V4_ABI_VERSION ||
+        plan->struct_size != sizeof(fullmag_fem_plan_desc_v4) || plan->reserved != 0u) {
+        fullmag_fem_set_global_error("fullmag_fem_backend_create_with_nm_markers_v1 plan ABI version/size/reserved mismatch");
+        return nullptr;
+    }
+    if (non_magnetic_solid_marker_count > 0u && non_magnetic_solid_markers == nullptr) {
+        fullmag_fem_set_global_error("fullmag_fem_backend_create_with_nm_markers_v1 received null markers with non-zero count");
+        return nullptr;
+    }
+    return create_versioned_plan_backend(
+        &plan->base,
+        adaptive_config,
+        &plan->poisson_boundary_marker,
+        non_magnetic_solid_markers,
+        non_magnetic_solid_marker_count);
 }
 
 int fullmag_fem_get_regional_field_drive_abi_layout(

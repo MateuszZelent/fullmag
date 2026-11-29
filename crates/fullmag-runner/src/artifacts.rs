@@ -1973,10 +1973,19 @@ pub fn fem_p1_magnetization_field_semantics(
         .map_err(|errors| errors.join("; "))?;
     let normalized_markers = normalized_runtime_element_markers(fem)
         .map_err(|error| error.message)?;
+    let nm_solid_markers = crate::dispatch::non_magnetic_solid_element_markers(fem);
+    let magnetic_support_markers: Vec<u32> = if nm_solid_markers.is_empty() {
+        normalized_markers
+    } else {
+        normalized_markers
+            .into_iter()
+            .map(|mk| if nm_solid_markers.contains(&mk) { 0 } else { mk })
+            .collect()
+    };
     let active_node_mask = crate::preview::mesh_quantity_active_mask_with_element_markers(
         "m",
         &fem.mesh,
-        &normalized_markers,
+        &magnetic_support_markers,
     )
     .ok_or_else(|| "FEM magnetization active support is unavailable".to_string())?;
     // Preserve the accepted source mesh identity; runtime marker normalization

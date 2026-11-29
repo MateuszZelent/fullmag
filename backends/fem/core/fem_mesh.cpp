@@ -492,7 +492,8 @@ bool import_mesh_descriptor(
 bool validate_mixed_body_certificate_v2(
     const fullmag_fem_plan_desc &plan,
     const fullmag_fem_mixed_body_certificate_v2 *certificate,
-    std::string &error)
+    std::string &error,
+    const std::unordered_set<uint32_t> *non_magnetic_solid_markers)
 {
     error.clear();
     FemMeshRuntimeState mesh;
@@ -504,10 +505,15 @@ bool validate_mixed_body_certificate_v2(
     bool has_magnetic_prism = false;
     bool has_magnetic_tet = false;
     for (size_t cell = 0; cell < mesh.cell_types.size(); ++cell) {
-        if (mesh.cell_markers[cell] == 0u) {
+        const uint32_t mk = mesh.cell_markers[cell];
+        if (mk == 0u) {
             continue;
         }
-        magnetic_markers.insert(mesh.cell_markers[cell]);
+        if (non_magnetic_solid_markers != nullptr &&
+            non_magnetic_solid_markers->count(mk) != 0u) {
+            continue;
+        }
+        magnetic_markers.insert(mk);
         has_magnetic_prism = has_magnetic_prism ||
             mesh.cell_types[cell] == FULLMAG_FEM_CELL_PRISM6;
         has_magnetic_tet = has_magnetic_tet ||
@@ -745,9 +751,12 @@ bool initialize_mesh_plan_fields(
     const fullmag_fem_mesh_desc &mesh,
     std::string &error)
 {
+    auto saved_nm_markers = std::move(ctx.mesh.non_magnetic_solid_markers);
     if (!import_mesh_descriptor(mesh, ctx.mesh, error)) {
+        ctx.mesh.non_magnetic_solid_markers = std::move(saved_nm_markers);
         return false;
     }
+    ctx.mesh.non_magnetic_solid_markers = std::move(saved_nm_markers);
     if (!build_static_periodic_reduction(ctx, error)) {
         return false;
     }
@@ -1012,8 +1021,12 @@ void initialize_magnetic_masks(Context &ctx)
     ctx.mesh.magnetic_element_mask.assign(static_cast<size_t>(ctx.mesh.n_elements), 1u);
     if (!ctx.mesh.cell_markers.empty()) {
         for (size_t i = 0; i < ctx.mesh.cell_markers.size(); ++i) {
+            const uint32_t mk = ctx.mesh.cell_markers[i];
+            const bool is_nm_solid =
+                !ctx.mesh.non_magnetic_solid_markers.empty() &&
+                ctx.mesh.non_magnetic_solid_markers.count(mk) != 0u;
             ctx.mesh.magnetic_element_mask[i] =
-                ctx.mesh.cell_markers[i] != 0u ? 1u : 0u;
+                (mk != 0u && !is_nm_solid) ? 1u : 0u;
         }
     }
 
