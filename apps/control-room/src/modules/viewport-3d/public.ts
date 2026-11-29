@@ -50,5 +50,19 @@ export {
   Viewport3DExportPanelOutlet,
   Viewport3DInspectorOutlet,
 } from "./components/Viewport3DInspectorOutlet";
+export {
+  Viewport3DVisualizationModeControl,
+  type Viewport3DVisualizationMode,
+  type Viewport3DVisualizationModeControlProps,
+} from "./components/Viewport3DVisualizationModeControl";
+export {
+  Viewport3DQualityControl,
+  type Viewport3DQualityControlProps,
+} from "./components/Viewport3DQualityControl";
 
 export { SessionPreviewViewport } from "./SessionPreviewViewport";
+export {
+  StandaloneFieldViewport3D,
+  type StandaloneField3DGeometry,
+  type StandaloneFieldViewport3DProps,
+} from "./StandaloneFieldViewport3D";

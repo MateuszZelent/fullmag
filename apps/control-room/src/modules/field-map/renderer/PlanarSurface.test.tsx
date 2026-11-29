@@ -11,6 +11,7 @@ import {
 } from "@/kernel/layout/simulationPreparationTestDom.test-support";
 import { planarToolStore } from "@/kernel/visualization/planarToolStore";
 
+import { fieldMapDisplayStore } from "../model/fieldMapDisplayStore";
 import { PLANAR_OCCUPANCY } from "../model/planarOccupancy";
 import { planarModelRenderKey, resolvePlanarEvidenceStatus } from "../model/fieldMapEvidence";
 import { buildFieldMapRenderModel } from "../model/fieldMapRenderModel";
@@ -48,7 +49,10 @@ function makeRenderModel(
 }
 
 describe("PlanarSurface lifecycle", () => {
-  afterEach(() => planarToolStore.reset());
+  afterEach(() => {
+    planarToolStore.reset();
+    fieldMapDisplayStore.reset();
+  });
 
   it("acknowledges unchanged overlay pixels to a reused buffer without recreating canvases", async () => {
     const dom = installSimulationPreparationTestDom();
@@ -658,7 +662,7 @@ describe("PlanarSurface lifecycle", () => {
       expect(onRenderEvidence).toHaveBeenLastCalledWith(expect.objectContaining({ raster: null }));
 
       expect(onRenderEvidence).toHaveBeenLastCalledWith(expect.objectContaining({
-        overlayCounts: expect.objectContaining({ contours: 1 }),
+        overlayCounts: expect.objectContaining({ contours: 7 }),
       }));
       await act(async () => {
         root.render(<PlanarSurface model={{
@@ -670,7 +674,7 @@ describe("PlanarSurface lifecycle", () => {
       expect(requests).toHaveLength(2);
       expect(onRenderEvidence).toHaveBeenLastCalledWith(expect.objectContaining({
         raster: null,
-        overlayCounts: expect.objectContaining({ contours: 1 }),
+        overlayCounts: expect.objectContaining({ contours: 7 }),
       }));
 
       await act(async () => root.unmount());

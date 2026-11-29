@@ -1,0 +1,385 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+  type AnalysisSourceCapabilities,
+  type OpenAnalyzeForSourceInput,
+} from "@/kernel/analysis";
+
+import { shouldAutoRevealModelTab } from "../explorerStore";
+import type { ModelTreeSnapshot } from "../explorerTypes";
+import { buildModelTree, flattenExplorerNodes } from "./buildModelTree";
+import {
+  buildModelResultsShortcutsNode,
+  buildStageResultLink,
+  MODEL_RESULTS_SHORTCUTS_ROOT_ID,
+} from "./modelResultsShortcuts";
+import {
+  buildPhysicsFirstResultsTree,
+  formatPhysicalFrequencySi,
+  formatPhysicalModeLeafLabel,
+  formatPhysicalResponseLeafLabel,
+  physicsFirstResultsSnapshotFromResources,
+} from "./resultsExplorerNodes";
+import { buildStudyNodes } from "./study/studyExplorerNodes";
+
+describe("COMSOL Living Links — Model Builder Results shortcuts & StageResultLink", () => {
+  it("appends lightweight Results shortcut branch directly below Study with only All Runs & Folders… on an empty model", () => {
+    const tree = buildModelTree(null);
+    const sessionRoot = tree[0];
+    expect(sessionRoot?.id).toBe("model:session");
+
+    const topChildren = sessionRoot?.children ?? [];
+    const studyIdx = topChildren.findIndex((node) => node.id === "model:study");
+    const resultsIdx = topChildren.findIndex(
+      (node) => node.id === MODEL_RESULTS_SHORTCUTS_ROOT_ID,
+    );
+    expect(studyIdx).toBeGreaterThanOrEqual(0);
+    expect(resultsIdx).toBe(studyIdx + 1);
+
+    const resultsNode = topChildren[resultsIdx]!;
+    expect(resultsNode.kind).toBe("model.results.shortcuts");
+    expect(resultsNode.label).toBe("Results");
+    expect(resultsNode.children?.map((child) => child.label)).toEqual([
+      "All Runs & Folders…",
+    ]);
+
+    const flatLabels = flattenExplorerNodes([resultsNode]).map((node) =>
+      node.label.toLowerCase(),
+    );
+    for (const forbidden of [
+      "solutionset",
+      "member",
+      "projection",
+      "contract gap",
+      "unavailable",
+      "unknown",
+    ]) {
+      expect(flatLabels.some((label) => label.includes(forbidden))).toBe(false);
+    }
+  });
+
+  it("shows ONLY applicable ready/partial physics shortcuts + always-visible All Runs & Folders…", () => {
+    const snapshot: ModelTreeSnapshot = {
+      domainDiscretization: "fem",
+      study: {
+        stages: [
+          {
+            index: 0,
+            kind: "relax",
+            stageId: "relax_1",
+            status: "completed",
+          },
+          {
+            index: 1,
+            kind: "eigenmodes",
+            stageId: "eigen_1",
+            calculationMode: "free_modes",
+            status: "completed",
+            resultOutputCount: 12,
+          },
+          {
+            index: 2,
+            kind: "frequency_response",
+            stageId: "fmr_1",
+            calculationMode: "fmr_response",
+            status: "running",
+          },
+          {
+            index: 3,
+            kind: "hysteresis",
+            stageId: "hyst_1",
+            status: "queued",
+          },
+        ],
+      },
+    };
+
+    const shortcutsNode = buildModelResultsShortcutsNode(snapshot);
+    const labels = (shortcutsNode.children ?? []).map((child) => child.label);
+    expect(labels).toEqual([
+      "Eigenmodes",
+      "FMR / χ(f)",
+      "Time-Domain .zarr / .h5",
+      "All Runs & Folders…",
+    ]);
+    // Queued hysteresis and absent dispersion are NOT shown as empty placeholders.
+    expect(labels).not.toContain("Hysteresis M(H)");
+    expect(labels).not.toContain("Dispersion f(k)");
+
+    const eigenShortcut = shortcutsNode.children?.find(
+      (child) => child.id === `${MODEL_RESULTS_SHORTCUTS_ROOT_ID}:eigensolve`,
+    );
+    expect(eigenShortcut?.stageResultLink).toMatchObject({
+      moduleId: "analysis.eigensolve",
+      badgeLabel: "12 modes ↗",
+      status: "ready",
+      stageId: "eigen_1",
+    });
+    expect(eigenShortcut?.contextCommands).toContain(OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID);
+    const openInput = eigenShortcut?.contextCommandInputs?.[
+      OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID
+    ] as OpenAnalyzeForSourceInput;
+    expect(openInput.moduleId).toBe("analysis.eigensolve");
+    expect(openInput.source.kind).toBe("active-study");
+  });
+
+  it("exposes explicitly badged ANALYTIC MODEL shortcuts when material parameters are known before running", () => {
+    const caps: AnalysisSourceCapabilities = {
+      discretization: "fdm",
+      availableDatasets: [],
+      supportedModules: ["analysis.runs"],
+      supportsSpatial2D: false,
+      supportsSpatial3D: false,
+      supportsComparison: false,
+      isPartial: false,
+      hasMaterialParamsForAnalytic: true,
+    };
+
+    const shortcutsNode = buildModelResultsShortcutsNode(null, caps);
+    const children = shortcutsNode.children ?? [];
+    expect(children.map((c) => c.label)).toEqual([
+      "Dispersion f(k)",
+      "FMR / χ(f)",
+      "All Runs & Folders…",
+    ]);
+    expect(children[0]?.badge).toBe("ANALYTIC MODEL");
+    expect(children[0]?.stageResultLink?.status).toBe("analytic");
+    expect(children[1]?.badge).toBe("ANALYTIC MODEL");
+    expect(children[1]?.stageResultLink?.status).toBe("analytic");
+  });
+
+  it("attaches StageResultLink metadata & context menu across all physics stages (ready and running/partial)", () => {
+    const studyNode = buildStudyNodes({
+      stages: [
+        {
+          index: 0,
+          kind: "eigenmodes",
+          stageId: "eigen_free",
+          calculationMode: "free_modes",
+          status: "completed",
+          resultOutputCount: 8,
+        },
+        {
+          index: 1,
+          kind: "eigenmodes",
+          stageId: "eigen_disp",
+          calculationMode: "dispersion_modal",
+          kSamplingKind: "path",
+          status: "completed",
+        },
+        {
+          index: 2,
+          kind: "frequency_response",
+          stageId: "fmr_sweep",
+          calculationMode: "fmr_response",
+          status: "running",
+        },
+        {
+          index: 3,
+          kind: "frequency_response",
+          stageId: "resp_map",
+          calculationMode: "response_map",
+          status: "completed",
+        },
+        {
+          index: 4,
+          kind: "fft_response",
+          stageId: "fft_k",
+          fftAnalysis: "finite_k",
+          status: "completed",
+        },
+        {
+          index: 5,
+          kind: "fft_response",
+          stageId: "fft_gamma",
+          fftAnalysis: "gamma",
+          status: "completed",
+        },
+        {
+          index: 6,
+          kind: "hysteresis",
+          stageId: "hyst_loop",
+          status: "running",
+          hysteresisCurrentPointIndex: 14,
+        },
+        {
+          index: 7,
+          kind: "run",
+          stageId: "run_zarr",
+          status: "running",
+          hasAutosaveTrajectory: true,
+          resultOutputCount: 512,
+        },
+        {
+          index: 8,
+          kind: "antenna_field_solve",
+          stageId: "ant_1",
+          status: "completed",
+        },
+        {
+          index: 9,
+          kind: "add_field_drive",
+          stageId: "drive_1",
+          status: "completed",
+        },
+        {
+          index: 10,
+          kind: "run",
+          stageId: "run_not_started",
+          status: "queued",
+        },
+      ],
+    });
+
+    const stageNodes = studyNode.children?.find((n) => n.kind === "study.stages")?.children ?? [];
+    const byStageId = new Map(stageNodes.map((n) => [n.stageId, n]));
+
+    expect(byStageId.get("eigen_free")?.stageResultLink).toMatchObject({
+      moduleId: "analysis.eigensolve",
+      badgeLabel: "8 modes ↗",
+      status: "ready",
+    });
+    expect(
+      byStageId.get("eigen_free")?.contextCommandLabels?.[OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID],
+    ).toBe("Open in Analyze → Eigensolve");
+
+    expect(byStageId.get("eigen_disp")?.stageResultLink?.moduleId).toBe("analysis.dispersion");
+    expect(byStageId.get("fmr_sweep")?.stageResultLink).toMatchObject({
+      moduleId: "analysis.resonance",
+      status: "partial",
+    });
+    expect(byStageId.get("resp_map")?.stageResultLink?.moduleId).toBe("analysis.dispersion");
+    expect(byStageId.get("fft_k")?.stageResultLink?.moduleId).toBe("analysis.dispersion");
+    expect(byStageId.get("fft_gamma")?.stageResultLink?.moduleId).toBe("analysis.resonance");
+    expect(byStageId.get("hyst_loop")?.stageResultLink).toMatchObject({
+      moduleId: "analysis.hysteresis",
+      badgeLabel: "15 pts ↗",
+      status: "partial",
+    });
+    expect(byStageId.get("run_zarr")?.stageResultLink).toMatchObject({
+      moduleId: "analysis.postprocess",
+      badgeLabel: "512 frames (live) ↗",
+      status: "partial",
+    });
+    expect(byStageId.get("ant_1")?.stageResultLink).toMatchObject({
+      moduleId: "analysis.resonance",
+      rightToolId: "antenna",
+      status: "ready",
+    });
+    expect(byStageId.get("drive_1")?.stageResultLink).toBeUndefined();
+    expect(byStageId.get("run_not_started")?.stageResultLink).toBeUndefined();
+    expect(
+      buildStageResultLink({ index: 0, kind: "relax", stageId: "relax_idle", status: "ready" }),
+    ).toBeNull();
+  });
+
+  it("removes hidden Model -> Object -> Active Analysis Overlay injection", () => {
+    const tree = buildModelTree(
+      {
+        objects: [{ id: "film", label: "Permalloy Film", objectRole: "magnet" }],
+      },
+      {
+        activeAnalysisFieldOverlay: {
+          fieldId: "analysis:eigen:sample-0001:mode-0001",
+          label: "Mode 1 · 12.03 GHz",
+          query: { component: "full", phase_rad: 0, scope_kind: "full", view: "real" },
+          source: "eigen-mode",
+        },
+      },
+    );
+
+    const flat = flattenExplorerNodes(tree);
+    expect(flat.some((n) => n.kind === "object.mode_visualization")).toBe(false);
+    expect(flat.some((n) => n.label === "Active Analysis Overlay")).toBe(false);
+  });
+
+  it("removes permanent contract gap nodes from Results tree and formats mode/response leaves with SI units", () => {
+    const emptyTree = buildPhysicsFirstResultsTree({
+      entries: [],
+      resultContextRunId: "run-clean",
+    });
+    const emptyLabels = flattenExplorerNodes(emptyTree).map((n) => n.label);
+    expect(emptyLabels).not.toContain("Analysis Views unavailable");
+    expect(emptyLabels).not.toContain("Derived Values unavailable");
+    expect(emptyLabels).not.toContain("Tables unavailable");
+    expect(emptyLabels).not.toContain("Exports unavailable");
+
+    expect(formatPhysicalFrequencySi(12.03e9)).toBe("12.03\u2009GHz");
+    expect(formatPhysicalFrequencySi(450e6)).toBe("450.00\u2009MHz");
+    expect(formatPhysicalModeLeafLabel(0, 12.03e9)).toBe("Mode 1 · 12.03\u2009GHz");
+    expect(formatPhysicalModeLeafLabel(2, 14.5e9, 15e6)).toBe(
+      "Mode 3 · 14.50\u2009GHz · k = 15.0\u2009rad/µm",
+    );
+    expect(formatPhysicalResponseLeafLabel(9.75e9, 4)).toBe("Response · 9.75\u2009GHz");
+
+    const adapted = physicsFirstResultsSnapshotFromResources({
+      currentRun: { revision: 3, run_id: "run-si" },
+      manifest: {
+        result_manifest: {
+          payload: {
+            equilibrium_identity: "eq-1",
+            requested_execution: { boundary_context: "finite_open" },
+            revision: "eigen-r1",
+            stage_id: "eigen_1",
+            study_product: "modal_eigen",
+          },
+          status: "ready",
+        },
+      },
+      spectrum: {
+        payload: {
+          modes: [
+            {
+              frequency_hz: 12.03e9,
+              mode_field_id: "analysis:eigen:sample-0000:mode-0000",
+              mode_field_resource_key:
+                "data/fields/analysis:eigen:sample-0000:mode-0000",
+              raw_mode_index: 0,
+              sample_index: 0,
+            },
+          ],
+        },
+        status: "ready",
+      },
+    });
+    const modeLabel = adapted.snapshot.entries[0]?.analysisFieldTargets?.[0]?.label ?? "";
+    expect(modeLabel).toBe("Mode 1 · 12.03\u2009GHz");
+    expect(modeLabel.toLowerCase()).not.toContain("unknown");
+    expect(modeLabel).not.toContain("Sample 0");
+  });
+
+  it("never auto-yanks Explorer back to Model when focusing analysis modes, shortcuts, or working in Analyze", () => {
+    expect(
+      shouldAutoRevealModelTab(
+        "results:run:1:mode-0",
+        "model:object:film:visualization:mode-visualization",
+        "results",
+      ),
+    ).toBe(false);
+    expect(
+      shouldAutoRevealModelTab(
+        "results:run:1",
+        "model:results:shortcuts:eigensolve",
+        "results",
+      ),
+    ).toBe(false);
+    expect(
+      shouldAutoRevealModelTab("results:run:1", "model:object:film", "results", {
+        activeViewportMainModuleId: "analysis-plots",
+      }),
+    ).toBe(false);
+    expect(
+      shouldAutoRevealModelTab("results:run:1", "model:object:film", "results", {
+        selectedRefType: "frequency-domain",
+      }),
+    ).toBe(false);
+    // Genuine live 3D model selection still reveals Model tab when on Live viewport.
+    expect(
+      shouldAutoRevealModelTab("results:field:m", "model:object:film", "results", {
+        activeViewportMainModuleId: "viewport-3d",
+        selectedRefType: "scene-object",
+      }),
+    ).toBe(true);
+  });
+});

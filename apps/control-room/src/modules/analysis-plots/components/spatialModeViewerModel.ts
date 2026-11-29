@@ -1,0 +1,1758 @@
+/**
+ * Pure TypeScript geometry, colormap, ROI brushing, and Canvas2D 2D/3D painter's
+ * algorithm engine for `SpatialModeViewerPane`.
+ *
+ * Guarantees:
+ *   - 0 WebGL contexts (100% pure Canvas2D)
+ *   - Flat Catppuccin canvas rendering (no canvas shadow filters)
+ *   - No array spread into Math.min or Math.max
+ *   - Supports both regular FDM/Zarr grids and unstructured FEM `FMMT v2` / `FMVP v5` meshes
+ *   - Strict 1:1 aspect ratio viewport box for circular nanodisks
+ */
+
+import type { ActiveResultFieldPlane, ActiveResultFieldRef } from "@/kernel/analysis";
+import type {
+  DecodedComplexFieldVector,
+  DecodedFieldVector,
+  DecodedTopology,
+} from "@/kernel/api/codecs/types";
+import {
+  complexModeVectorFromInterleaved,
+  computeModeScalarField,
+  extractModeChordCut,
+  extractModeNodalLines,
+  sliceComplexMode2D,
+  type ComplexMode3DSource,
+  type ComplexModeSlice2D,
+  type ComplexModeVector,
+  type ModeChordCutResult,
+  type ModeComponentSelector,
+  type ModeScalarFieldResult,
+  type ModeScalarRepresentation,
+} from "@/shared/domain/analysis/modeDiagnostics";
+import type { PhasorConvention } from "@/shared/domain/analysis/phasorConventionAdapter";
+import type { TrajectoryModeSlice2D } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
+import { directionHslSrgb, isDirectionColormap } from "@/shared/visualization/directionColor";
+import {
+  getScalarColorPaletteStops,
+  scalarColorSrgb,
+} from "@/shared/visualization/scalarColorPalette";
+
+export type SpatialModeViewerMode = "2d" | "3d" | "compare-ab";
+export type SpatialClipAxis = "x" | "y" | "z";
+
+export interface SpatialRegularGridFieldData {
+  readonly kind: "fdm-grid";
+  readonly nx: number;
+  readonly ny: number;
+  readonly nz: number;
+  readonly bounds?: readonly [number, number, number, number, number, number];
+  readonly vector: ComplexModeVector;
+  readonly m0Dir?: readonly [number, number, number];
+  readonly circularDisk?: boolean;
+  readonly label?: string;
+  readonly frequencyHz?: number;
+}
+
+export interface SpatialFemSurfaceFieldData {
+  readonly kind: "fem-surface";
+  /** Interleaved node coordinates `[x0, y0, z0, x1, y1, z1, ...]`. */
+  readonly positions: Float64Array | Float32Array | readonly number[];
+  /** Interleaved surface triangle node indices `[a0, b0, c0, ...]`. */
+  readonly triangles: Uint32Array | readonly number[];
+  /** Optional volume tet4 connectivity for exact 2D plane slicing. */
+  readonly tetIndices?: Uint32Array | readonly number[] | null;
+  readonly vector: ComplexModeVector;
+  readonly m0Dir?: readonly [number, number, number];
+  readonly circularDisk?: boolean;
+  readonly label?: string;
+  readonly frequencyHz?: number;
+}
+
+export type SpatialModeFieldData = SpatialRegularGridFieldData | SpatialFemSurfaceFieldData;
+
+export interface AspectViewportBox {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface Canvas2DRenderSurfaceLike {
+  readonly canvas?: { width: number; height: number };
+  fillStyle: string | CanvasGradient | CanvasPattern;
+  strokeStyle: string | CanvasGradient | CanvasPattern;
+  lineWidth: number;
+  globalAlpha?: number;
+  clearRect(x: number, y: number, w: number, h: number): void;
+  fillRect(x: number, y: number, w: number, h: number): void;
+  strokeRect(x: number, y: number, w: number, h: number): void;
+  beginPath(): void;
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
+  closePath(): void;
+  fill(): void;
+  stroke(): void;
+  setLineDash?(segments: number[]): void;
+  save?(): void;
+  restore?(): void;
+}
+
+export interface SpatialCanvasThemeColors {
+  readonly backdropRgb: readonly [number, number, number];
+  readonly backdropCss: string;
+  readonly nodalStrokeCss: string;
+  readonly arrowStrokeCss: string;
+  readonly wireframeStrokeCss: string;
+  readonly chordAxisStrokeCss: string;
+  readonly chordReStrokeCss: string;
+  readonly chordImStrokeCss: string;
+  readonly chordEnvStrokeCss: string;
+  readonly roiStrokeCss: string;
+  readonly roiFillCss: string;
+}
+
+export function formatCssRgb(
+  r: number,
+  g: number,
+  b: number,
+  alpha?: number,
+): string {
+  const cr = Math.max(0, Math.min(255, Math.round(r)));
+  const cg = Math.max(0, Math.min(255, Math.round(g)));
+  const cb = Math.max(0, Math.min(255, Math.round(b)));
+  return alpha === undefined
+    ? ["rgb(", cr, " ", cg, " ", cb, ")"].join("")
+    : ["rgb(", cr, " ", cg, " ", cb, " / ", alpha, ")"].join("");
+}
+
+export const DEFAULT_SPATIAL_THEME_COLORS: SpatialCanvasThemeColors = {
+  backdropRgb: [17, 17, 27],
+  backdropCss: formatCssRgb(17, 17, 27),
+  nodalStrokeCss: formatCssRgb(205, 214, 244, 0.88),
+  arrowStrokeCss: formatCssRgb(205, 214, 244, 0.78),
+  wireframeStrokeCss: formatCssRgb(205, 214, 244, 0.16),
+  chordAxisStrokeCss: formatCssRgb(166, 173, 200, 0.45),
+  chordReStrokeCss: formatCssRgb(203, 166, 247),
+  chordImStrokeCss: formatCssRgb(137, 180, 250),
+  chordEnvStrokeCss: formatCssRgb(166, 227, 161, 0.65),
+  roiStrokeCss: formatCssRgb(203, 166, 247),
+  roiFillCss: formatCssRgb(203, 166, 247, 0.16),
+};
+
+function parseCssColorChannels(raw: string): readonly [number, number, number] | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("#")) {
+    const hex = trimmed.slice(1);
+    if (hex.length === 6) {
+      const r = Number.parseInt(hex.slice(0, 2), 16);
+      const g = Number.parseInt(hex.slice(2, 4), 16);
+      const b = Number.parseInt(hex.slice(4, 6), 16);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        return [r, g, b];
+      }
+    }
+    return null;
+  }
+  const nums = trimmed.match(/[\d.]+/g);
+  if (nums && nums.length >= 3) {
+    const r = Number.parseFloat(nums[0]!);
+    const g = Number.parseFloat(nums[1]!);
+    const b = Number.parseFloat(nums[2]!);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return [r, g, b];
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves theme-aware Canvas2D stroke/backdrop colors from Catppuccin Mocha/Latte
+ * CSS variables on the host element without embedding raw palette literals.
+ */
+export function resolveSpatialThemeColors(
+  element: { ownerDocument?: Document | null } | null | undefined,
+): SpatialCanvasThemeColors {
+  if (!element || typeof getComputedStyle !== "function") {
+    return DEFAULT_SPATIAL_THEME_COLORS;
+  }
+  try {
+    const style = getComputedStyle(element as unknown as Element);
+    const readVar = (name: string): string => style.getPropertyValue(name).trim();
+    const bgRaw = readVar("--fm-bg-canvas");
+    const textRaw = readVar("--fm-text-primary");
+    const mutedRaw = readVar("--fm-text-muted");
+    const accentRaw = readVar("--fm-analyze-accent");
+    const blueRaw = readVar("--fm-chart-blue");
+    const greenRaw = readVar("--fm-chart-green");
+
+    const bgRgb = parseCssColorChannels(bgRaw) ?? DEFAULT_SPATIAL_THEME_COLORS.backdropRgb;
+    const textRgb = parseCssColorChannels(textRaw);
+    const accentRgb = parseCssColorChannels(accentRaw);
+
+    return {
+      backdropRgb: bgRgb,
+      backdropCss: bgRaw || DEFAULT_SPATIAL_THEME_COLORS.backdropCss,
+      nodalStrokeCss: textRgb
+        ? formatCssRgb(textRgb[0], textRgb[1], textRgb[2], 0.88)
+        : DEFAULT_SPATIAL_THEME_COLORS.nodalStrokeCss,
+      arrowStrokeCss: textRgb
+        ? formatCssRgb(textRgb[0], textRgb[1], textRgb[2], 0.78)
+        : DEFAULT_SPATIAL_THEME_COLORS.arrowStrokeCss,
+      wireframeStrokeCss: textRgb
+        ? formatCssRgb(textRgb[0], textRgb[1], textRgb[2], 0.16)
+        : DEFAULT_SPATIAL_THEME_COLORS.wireframeStrokeCss,
+      chordAxisStrokeCss: mutedRaw || DEFAULT_SPATIAL_THEME_COLORS.chordAxisStrokeCss,
+      chordReStrokeCss: accentRaw || DEFAULT_SPATIAL_THEME_COLORS.chordReStrokeCss,
+      chordImStrokeCss: blueRaw || DEFAULT_SPATIAL_THEME_COLORS.chordImStrokeCss,
+      chordEnvStrokeCss: greenRaw || DEFAULT_SPATIAL_THEME_COLORS.chordEnvStrokeCss,
+      roiStrokeCss: accentRaw || DEFAULT_SPATIAL_THEME_COLORS.roiStrokeCss,
+      roiFillCss: accentRgb
+        ? formatCssRgb(accentRgb[0], accentRgb[1], accentRgb[2], 0.16)
+        : DEFAULT_SPATIAL_THEME_COLORS.roiFillCss,
+    };
+  } catch {
+    return DEFAULT_SPATIAL_THEME_COLORS;
+  }
+}
+
+export interface Spatial3DCameraState {
+  readonly azimuthRad: number;
+  readonly elevationRad: number;
+  readonly zoom: number;
+}
+
+export const DEFAULT_SPATIAL_3D_CAMERA: Spatial3DCameraState = {
+  azimuthRad: 0.62,
+  elevationRad: 0.48,
+  zoom: 1.0,
+};
+
+export interface Spatial2DRenderOptions {
+  readonly width: number;
+  readonly height: number;
+  readonly representation: ModeScalarRepresentation;
+  readonly phaseRad: number;
+  readonly component?: ModeComponentSelector;
+  readonly phasorConvention?: PhasorConvention;
+  readonly m0Dir?: readonly [number, number, number];
+  readonly colormap?: string;
+  readonly rangeMode?: "auto" | "symmetric" | "manual";
+  readonly showColor?: boolean;
+  readonly rasterOpacity?: number;
+  readonly showNodes: boolean;
+  readonly showArrows: boolean;
+  readonly vectorBudget?: number;
+  readonly vectorScale?: number;
+  readonly vectorOpacity?: number;
+  readonly vectorThickness?: number;
+  readonly vectorLengthMode?: "magnitude" | "uniform";
+  readonly vectorColorMode?: "orientation" | "monochrome" | "magnitude";
+  readonly vectorMonochromeColor?: string;
+  readonly forceSquare?: boolean;
+  readonly chordAxis?: "u" | "v";
+  readonly chordFraction?: number;
+  readonly roiBox?: readonly [number, number, number, number] | null;
+  readonly explicitRange?: readonly [number, number] | null;
+  readonly theme?: SpatialCanvasThemeColors;
+}
+
+export interface Spatial2DRenderSummary {
+  readonly viewport: AspectViewportBox;
+  readonly scalarField: ModeScalarFieldResult;
+  readonly nodalSegmentCount: number;
+  readonly drawnCells: number;
+}
+
+export interface Spatial3DRenderOptions {
+  readonly width: number;
+  readonly height: number;
+  readonly representation: ModeScalarRepresentation;
+  readonly phaseRad: number;
+  readonly component?: ModeComponentSelector;
+  readonly phasorConvention?: PhasorConvention;
+  readonly m0Dir?: readonly [number, number, number];
+  readonly colormap?: string;
+  readonly rangeMode?: "auto" | "symmetric" | "manual";
+  readonly explicitRange?: readonly [number, number] | null;
+  readonly rasterOpacity?: number;
+  readonly renderMode?: "scientific" | "presentation";
+  readonly surfaceStyle?: "surface" | "surface+edges" | "wireframe";
+  readonly camera: Spatial3DCameraState;
+  readonly clipEnabled?: boolean;
+  readonly clipAxis?: SpatialClipAxis;
+  readonly clipFraction?: number;
+  readonly clipFlipped?: boolean;
+  readonly reliefScale?: number;
+  readonly showWireframe?: boolean;
+  readonly showArrows?: boolean;
+  readonly forceSquare?: boolean;
+  readonly maxGridDim?: number;
+  readonly maxFemTriangles?: number;
+  readonly theme?: SpatialCanvasThemeColors;
+}
+
+export interface Spatial3DRenderSummary {
+  readonly kind: SpatialModeFieldData["kind"];
+  readonly viewport: AspectViewportBox;
+  readonly scalarField: ModeScalarFieldResult;
+  readonly drawnTriangles: number;
+  readonly totalSourceTriangles: number;
+}
+
+export interface ModeSliceDifferenceResult {
+  readonly values: Float64Array;
+  readonly occupancyMask: Uint8Array;
+  readonly nu: number;
+  readonly nv: number;
+  readonly maxAbsDiff: number;
+  readonly rmsDiff: number;
+}
+
+const UNICODE_MINUS = "\u2212";
+const THIN_SPACE = "\u2009";
+
+export function formatSignedScientific(value: number, digits = 2): string {
+  if (!Number.isFinite(value)) return `${UNICODE_MINUS}`;
+  const formatted = Math.abs(value).toFixed(digits);
+  return value < 0 ? `${UNICODE_MINUS}${formatted}` : formatted;
+}
+
+export function formatFrequencyGHz(frequencyHz: number | undefined): string | null {
+  if (frequencyHz == null || !Number.isFinite(frequencyHz)) return null;
+  const ghz = frequencyHz / 1e9;
+  return `${formatSignedScientific(ghz, 2)}${THIN_SPACE}GHz`;
+}
+
+export function formatPhaseDegrees(phaseRad: number): string {
+  const deg = (((phaseRad * 180) / Math.PI) % 360 + 360) % 360;
+  return `${Math.round(deg)}°`;
+}
+
+/**
+ * Converts a backend `TrajectoryModeSlice2D` (`amplitude`, `phase`, `nx`, `ny`)
+ * into a 2D regular FDM grid (`nz = 1`) preserving exact amplitude, phase, and phasor rotation.
+ */
+export function spatialRegularGridFromModeSlice2D(
+  slice: TrajectoryModeSlice2D,
+  options: { readonly label?: string; readonly circularDisk?: boolean } = {},
+): SpatialRegularGridFieldData {
+  const nx = Math.max(1, Math.floor(slice.nx));
+  const ny = Math.max(1, Math.floor(slice.ny));
+  const total = nx * ny;
+  const reX = new Float64Array(total);
+  const imX = new Float64Array(total);
+  const reY = new Float64Array(total);
+  const imY = new Float64Array(total);
+  const reZ = new Float64Array(total);
+  const imZ = new Float64Array(total);
+
+  for (let i = 0; i < total; i++) {
+    const amp = slice.amplitude[i] ?? 0;
+    const phi = slice.phase[i] ?? 0;
+    reX[i] = amp * Math.cos(phi);
+    imX[i] = amp * Math.sin(phi);
+  }
+
+  return {
+    kind: "fdm-grid",
+    nx,
+    ny,
+    nz: 1,
+    bounds: [0, nx, 0, ny, 0, 1],
+    vector: { reX, imX, reY, imY, reZ, imZ },
+    m0Dir: [0, 0, 1],
+    circularDisk: options.circularDisk,
+    label: options.label,
+    frequencyHz: slice.focus_frequency_hz,
+  };
+}
+
+/**
+ * Extracts surface triangles from a `DecodedTopology` (`FMMT v2` CSR facets
+ * with `tri3`/`quad4` triangulation, preferring exterior role `1`, or `FMMT v1`
+ * `boundaryFaces` fallback).
+ */
+export function extractSurfaceTrianglesFromTopology(topology: DecodedTopology): Uint32Array {
+  if (topology.facetOffsets && topology.facetNodes && topology.facetOffsets.length >= 2) {
+    const facetCount = topology.facetCount ?? topology.facetOffsets.length - 1;
+    const roles = topology.facetRoles;
+    const hasExterior =
+      roles != null &&
+      roles.length >= facetCount &&
+      (() => {
+        for (let f = 0; f < facetCount; f++) {
+          if (roles[f] === 1) return true;
+        }
+        return false;
+      })();
+
+    const triList: number[] = [];
+    for (let f = 0; f < facetCount; f++) {
+      if (hasExterior && roles && roles[f] !== 1) continue;
+      const start = topology.facetOffsets[f] ?? 0;
+      const end = topology.facetOffsets[f + 1] ?? start;
+      const arity = end - start;
+      if (arity < 3) continue;
+      const n0 = topology.facetNodes[start]!;
+      for (let k = 1; k < arity - 1; k++) {
+        const n1 = topology.facetNodes[start + k]!;
+        const n2 = topology.facetNodes[start + k + 1]!;
+        triList.push(n0, n1, n2);
+      }
+    }
+    if (triList.length >= 3) {
+      return Uint32Array.from(triList);
+    }
+  }
+
+  if (topology.boundaryFaces && topology.boundaryFaces.length >= 3) {
+    const count = Math.floor(topology.boundaryFaces.length / 3) * 3;
+    return topology.boundaryFaces.slice(0, count);
+  }
+
+  return new Uint32Array(0);
+}
+
+/**
+ * Builds a `SpatialFemSurfaceFieldData` from a decoded `FMMT v2`/`v1` topology
+ * and complex mode vector (e.g. `FMVP v5`).
+ */
+export function spatialFemSurfaceFromTopology(
+  topology: DecodedTopology,
+  vector: ComplexModeVector,
+  options: {
+    readonly label?: string;
+    readonly frequencyHz?: number;
+    readonly circularDisk?: boolean;
+    readonly m0Dir?: readonly [number, number, number];
+  } = {},
+): SpatialFemSurfaceFieldData {
+  const triangles = extractSurfaceTrianglesFromTopology(topology);
+  const tetIndices =
+    topology.cellNodes && topology.cellNodes.length >= 4
+      ? topology.cellNodes
+      : topology.indices && topology.indices.length >= 4
+        ? topology.indices
+        : null;
+
+  return {
+    kind: "fem-surface",
+    positions: topology.positions,
+    triangles,
+    tetIndices,
+    vector,
+    m0Dir: options.m0Dir ?? [0, 0, 1],
+    circularDisk: options.circularDisk,
+    label: options.label,
+    frequencyHz: options.frequencyHz,
+  };
+}
+
+/**
+ * Unpacks a decoded `FMVP v5` complex field vector (+ optional `FMMT v2` topology)
+ * into a unified `SpatialModeFieldData` for 2D/3D Canvas2D rendering.
+ */
+export function spatialFieldFromDecodedComplex(
+  decoded: DecodedComplexFieldVector,
+  topology?: DecodedTopology | null,
+  options: {
+    readonly label?: string;
+    readonly frequencyHz?: number;
+    readonly circularDisk?: boolean;
+    readonly m0Dir?: readonly [number, number, number];
+  } = {},
+): SpatialModeFieldData {
+  const unpacked = complexModeVectorFromInterleaved(decoded);
+
+  if (topology && topology.nodeCount > 0) {
+    let vector: ComplexModeVector = unpacked;
+    if (decoded.nodeIndices && decoded.nodeIndices.length > 0 && topology.nodeCount >= decoded.pointCount) {
+      const n = topology.nodeCount;
+      const reX = new Float64Array(n);
+      const imX = new Float64Array(n);
+      const reY = new Float64Array(n);
+      const imY = new Float64Array(n);
+      const reZ = new Float64Array(n);
+      const imZ = new Float64Array(n);
+      const count = Math.min(decoded.nodeIndices.length, decoded.pointCount);
+      for (let i = 0; i < count; i++) {
+        const target = decoded.nodeIndices[i]!;
+        if (target >= 0 && target < n) {
+          reX[target] = unpacked.reX[i] ?? 0;
+          imX[target] = unpacked.imX[i] ?? 0;
+          reY[target] = unpacked.reY[i] ?? 0;
+          imY[target] = unpacked.imY[i] ?? 0;
+          reZ[target] = unpacked.reZ[i] ?? 0;
+          imZ[target] = unpacked.imZ[i] ?? 0;
+        }
+      }
+      vector = { reX, imX, reY, imY, reZ, imZ };
+    }
+    return spatialFemSurfaceFromTopology(topology, vector, options);
+  }
+
+  const nx = Math.max(1, decoded.grid[0] || 1);
+  const ny = Math.max(1, decoded.grid[1] || 1);
+  const nz = Math.max(1, decoded.grid[2] || 1);
+  return {
+    kind: "fdm-grid",
+    nx,
+    ny,
+    nz,
+    vector: unpacked,
+    m0Dir: options.m0Dir ?? [0, 0, 1],
+    circularDisk: options.circularDisk,
+    label: options.label,
+    frequencyHz: options.frequencyHz,
+  };
+}
+
+/**
+ * Unpacks a real-valued `DecodedFieldVector` (e.g. hysteresis/saved snapshot)
+ * into a zero-imaginary `SpatialModeFieldData` for unified 2D/3D Canvas2D rendering.
+ */
+export function spatialFieldFromDecodedRealVector(
+  decoded: DecodedFieldVector,
+  topology?: DecodedTopology | null,
+  options: {
+    readonly label?: string;
+    readonly frequencyHz?: number;
+    readonly circularDisk?: boolean;
+    readonly m0Dir?: readonly [number, number, number];
+  } = {},
+): SpatialModeFieldData {
+  const n = decoded.pointCount;
+  const nComp = Math.max(1, decoded.nComp);
+  const reX = new Float64Array(n);
+  const imX = new Float64Array(n);
+  const reY = new Float64Array(n);
+  const imY = new Float64Array(n);
+  const reZ = new Float64Array(n);
+  const imZ = new Float64Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const base = i * nComp;
+    reX[i] = decoded.values[base] ?? 0;
+    if (nComp >= 2) reY[i] = decoded.values[base + 1] ?? 0;
+    if (nComp >= 3) reZ[i] = decoded.values[base + 2] ?? 0;
+  }
+
+  if (topology && topology.nodeCount > 0) {
+    return spatialFemSurfaceFromTopology(topology, { reX, imX, reY, imY, reZ, imZ }, options);
+  }
+
+  return {
+    kind: "fdm-grid",
+    nx: Math.max(1, decoded.grid[0] || 1),
+    ny: Math.max(1, decoded.grid[1] || 1),
+    nz: Math.max(1, decoded.grid[2] || 1),
+    vector: { reX, imX, reY, imY, reZ, imZ },
+    m0Dir: options.m0Dir ?? [0, 0, 1],
+    circularDisk: options.circularDisk,
+    label: options.label,
+    frequencyHz: options.frequencyHz,
+  };
+}
+
+function isTrajectoryModeSlice2D(value: unknown): value is TrajectoryModeSlice2D {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.nx === "number" &&
+    typeof candidate.ny === "number" &&
+    Array.isArray(candidate.amplitude) &&
+    Array.isArray(candidate.phase)
+  );
+}
+
+function isDecodedComplexFieldVector(value: unknown): value is DecodedComplexFieldVector {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    candidate.dtype === "complex128" &&
+    typeof candidate.pointCount === "number" &&
+    candidate.values instanceof Float64Array
+  );
+}
+
+/**
+ * Resolves heterogeneous cached payloads (from `DerivedPayloadCache`, plugin props,
+ * or inline `ActiveResultFieldRef.modeSlice2D`) into `SpatialModeFieldData`.
+ */
+export function resolveSpatialFieldDataFromPayload(
+  payload: unknown,
+  ref?: ActiveResultFieldRef | null,
+): SpatialModeFieldData | null {
+  if (payload && typeof payload === "object") {
+    const obj = payload as Record<string, unknown>;
+    if (obj.kind === "fdm-grid" || obj.kind === "fem-surface") {
+      return payload as SpatialModeFieldData;
+    }
+    if (obj.kind === "grid3d") {
+      const src = payload as Extract<ComplexMode3DSource, { kind: "grid3d" }>;
+      return {
+        kind: "fdm-grid",
+        nx: src.nx,
+        ny: src.ny,
+        nz: src.nz,
+        bounds: src.bounds,
+        vector: src.vector,
+        label: ref?.label,
+        frequencyHz: ref?.frequencyHz,
+      };
+    }
+    if (obj.kind === "unstructured") {
+      const src = payload as Extract<ComplexMode3DSource, { kind: "unstructured" }>;
+      return {
+        kind: "fem-surface",
+        positions: src.positions,
+        triangles: new Uint32Array(0),
+        tetIndices: src.tetIndices,
+        vector: src.vector,
+        label: ref?.label,
+        frequencyHz: ref?.frequencyHz,
+      };
+    }
+    if (isTrajectoryModeSlice2D(obj)) {
+      return spatialRegularGridFromModeSlice2D(obj, { label: ref?.label });
+    }
+    if (isTrajectoryModeSlice2D(obj.mode_slice_2d)) {
+      return spatialRegularGridFromModeSlice2D(obj.mode_slice_2d, { label: ref?.label });
+    }
+    if (isDecodedComplexFieldVector(obj)) {
+      return spatialFieldFromDecodedComplex(obj, null, {
+        label: ref?.label,
+        frequencyHz: ref?.frequencyHz,
+      });
+    }
+    const nestedField = obj.field ?? obj.decodedField;
+    const nestedMesh = (obj.mesh ?? obj.topology ?? obj.decodedTopology) as
+      | DecodedTopology
+      | null
+      | undefined;
+    if (isDecodedComplexFieldVector(nestedField)) {
+      return spatialFieldFromDecodedComplex(nestedField, nestedMesh ?? null, {
+        label: ref?.label,
+        frequencyHz: ref?.frequencyHz,
+      });
+    }
+  }
+
+  if (ref?.modeSlice2D) {
+    return spatialRegularGridFromModeSlice2D(ref.modeSlice2D, { label: ref.label });
+  }
+  return null;
+}
+
+export function toComplexMode3DSource(field: SpatialModeFieldData): ComplexMode3DSource {
+  if (field.kind === "fdm-grid") {
+    return {
+      kind: "grid3d",
+      nx: field.nx,
+      ny: field.ny,
+      nz: field.nz,
+      bounds: field.bounds,
+      vector: field.vector,
+    };
+  }
+  return {
+    kind: "unstructured",
+    positions: field.positions,
+    tetIndices: field.tetIndices ?? null,
+    vector: field.vector,
+  };
+}
+
+/**
+ * Detects whether a field represents a circular nanodisk / square symmetric dot
+ * that requires a strict `1:1` viewport aspect ratio (zero elliptical distortion).
+ */
+export function isCircularNanodiskGeometry(
+  field: SpatialModeFieldData | null,
+  slice?: ComplexModeSlice2D | null,
+): boolean {
+  if (!field) return false;
+  if (field.circularDisk === true) return true;
+  if (field.circularDisk === false) return false;
+
+  if (field.label && /\b(?:disk|nanodisk|dot|cylinder|circle)\b/i.test(field.label)) {
+    return true;
+  }
+
+  if (slice) {
+    const du = Math.abs(slice.uMax - slice.uMin);
+    const dv = Math.abs(slice.vMax - slice.vMin);
+    const ratio = dv > 1e-12 ? du / dv : 1;
+    if (Math.abs(ratio - 1) <= 0.08 && slice.nu >= 4 && slice.nv >= 4) {
+      const c00 = slice.occupancyMask[0] ?? 1;
+      const c10 = slice.occupancyMask[slice.nu - 1] ?? 1;
+      const c01 = slice.occupancyMask[(slice.nv - 1) * slice.nu] ?? 1;
+      const c11 = slice.occupancyMask[slice.nv * slice.nu - 1] ?? 1;
+      if (c00 === 0 && c10 === 0 && c01 === 0 && c11 === 0) {
+        return true;
+      }
+    }
+  }
+
+  if (field.kind === "fem-surface" && field.positions.length >= 9) {
+    const n = Math.floor(field.positions.length / 3);
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < n; i++) {
+      const x = field.positions[3 * i]!;
+      const y = field.positions[3 * i + 1]!;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    const dx = maxX - minX;
+    const dy = maxY - minY;
+    if (dx > 1e-12 && dy > 1e-12 && Math.abs(dx / dy - 1) <= 0.08) {
+      const cx = 0.5 * (minX + maxX);
+      const cy = 0.5 * (minY + maxY);
+      const rx = 0.5 * dx;
+      const ry = 0.5 * dy;
+      let cornerNodes = 0;
+      for (let i = 0; i < n; i++) {
+        const nx = Math.abs((field.positions[3 * i]! - cx) / rx);
+        const ny = Math.abs((field.positions[3 * i + 1]! - cy) / ry);
+        if (nx > 0.85 && ny > 0.85) {
+          cornerNodes += 1;
+        }
+      }
+      if (cornerNodes === 0) return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Computes a centered canvas viewport box preserving physical aspect ratio,
+ * or enforcing strict `width === height` (`1:1`) when `forceSquare` is true
+ * (e.g. circular nanodisks in `Analyze 2D` and `Mode A vs B`).
+ */
+export function computeAspectFittedViewport(
+  canvasWidth: number,
+  canvasHeight: number,
+  domainWidth: number,
+  domainHeight: number,
+  forceSquare = false,
+  padding = 10,
+): AspectViewportBox {
+  const safeW = Math.max(1, canvasWidth);
+  const safeH = Math.max(1, canvasHeight);
+  const pad = Math.min(padding, Math.floor(Math.min(safeW, safeH) * 0.2));
+  const availW = Math.max(1, safeW - pad * 2);
+  const availH = Math.max(1, safeH - pad * 2);
+
+  if (forceSquare) {
+    const side = Math.max(1, Math.floor(Math.min(availW, availH)));
+    return {
+      x: Math.floor((safeW - side) * 0.5),
+      y: Math.floor((safeH - side) * 0.5),
+      width: side,
+      height: side,
+    };
+  }
+
+  const safeDomW = Math.abs(domainWidth) > 1e-12 ? Math.abs(domainWidth) : 1;
+  const safeDomH = Math.abs(domainHeight) > 1e-12 ? Math.abs(domainHeight) : 1;
+  const targetAspect = safeDomW / safeDomH;
+  const availAspect = availW / availH;
+
+  let width: number;
+  let height: number;
+  if (availAspect >= targetAspect) {
+    height = Math.floor(availH);
+    width = Math.max(1, Math.floor(height * targetAspect));
+  } else {
+    width = Math.floor(availW);
+    height = Math.max(1, Math.floor(width / targetAspect));
+  }
+
+  return {
+    x: Math.floor((safeW - width) * 0.5),
+    y: Math.floor((safeH - height) * 0.5),
+    width,
+    height,
+  };
+}
+
+/**
+ * Maps a pointer drag rectangle in canvas pixels to an end-exclusive grid ROI box
+ * `[x0, x1, y0, y1]` matching Rust `TrajectoryPipelineSpec.roi_box`.
+ */
+export function mapCanvasDragToRoiBox(
+  startPx: readonly [number, number],
+  endPx: readonly [number, number],
+  viewport: AspectViewportBox,
+  nx: number,
+  ny: number,
+  minDragPixels = 4,
+): [number, number, number, number] | null {
+  if (nx < 1 || ny < 1 || viewport.width <= 0 || viewport.height <= 0) return null;
+  const dxPx = Math.abs(endPx[0] - startPx[0]);
+  const dyPx = Math.abs(endPx[1] - startPx[1]);
+  if (dxPx < minDragPixels || dyPx < minDragPixels) return null;
+
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+  const uA = clamp01((startPx[0] - viewport.x) / viewport.width);
+  const uB = clamp01((endPx[0] - viewport.x) / viewport.width);
+  // Canvas Y increases downward, while slice `v` (y-index) increases upward
+  const vA = clamp01(1 - (startPx[1] - viewport.y) / viewport.height);
+  const vB = clamp01(1 - (endPx[1] - viewport.y) / viewport.height);
+
+  const uMin = Math.min(uA, uB);
+  const uMax = Math.max(uA, uB);
+  const vMin = Math.min(vA, vB);
+  const vMax = Math.max(vA, vB);
+
+  let x0 = Math.floor(uMin * nx);
+  let x1 = Math.ceil(uMax * nx);
+  let y0 = Math.floor(vMin * ny);
+  let y1 = Math.ceil(vMax * ny);
+
+  x0 = Math.max(0, Math.min(nx - 1, x0));
+  x1 = Math.max(x0 + 1, Math.min(nx, x1));
+  y0 = Math.max(0, Math.min(ny - 1, y0));
+  y1 = Math.max(y0 + 1, Math.min(ny, y1));
+
+  return [x0, x1, y0, y1];
+}
+
+/**
+ * Samples any scientific scalar palette (all `SCALAR_COLOR_PALETTE_ITEMS` plus cyclic `twilight`)
+ * in display sRGB `[0..255]`, applying amplitude masking for cyclic `twilight` phase so nodal
+ * zones fade cleanly to backdrop.
+ */
+export function sampleModeColorRgb(
+  t: number,
+  colormap: string,
+  amplitudeMask = 1,
+  backdropRgb: readonly [number, number, number] = DEFAULT_SPATIAL_THEME_COLORS.backdropRgb,
+): [number, number, number] {
+  const clamped = Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 0.5;
+  let r: number;
+  let g: number;
+  let b: number;
+
+  if (colormap === "twilight") {
+    const stops = getScalarColorPaletteStops("twilight");
+    const scaled = clamped * (stops.length - 1);
+    const idx = Math.min(Math.floor(scaled), stops.length - 2);
+    const frac = scaled - idx;
+    const s0 = stops[idx]!;
+    const s1 = stops[idx + 1]!;
+    r = (s0[0] + (s1[0] - s0[0]) * frac) * 255;
+    g = (s0[1] + (s1[1] - s0[1]) * frac) * 255;
+    b = (s0[2] + (s1[2] - s0[2]) * frac) * 255;
+
+    const mask = Number.isFinite(amplitudeMask) ? Math.max(0, Math.min(1, amplitudeMask)) : 1;
+    r = backdropRgb[0] + mask * (r - backdropRgb[0]);
+    g = backdropRgb[1] + mask * (g - backdropRgb[1]);
+    b = backdropRgb[2] + mask * (b - backdropRgb[2]);
+  } else {
+    const [sr, sg, sb] = scalarColorSrgb(clamped, colormap);
+    r = sr * 255;
+    g = sg * 255;
+    b = sb * 255;
+  }
+
+  return [
+    Math.max(0, Math.min(255, Math.round(r))),
+    Math.max(0, Math.min(255, Math.round(g))),
+    Math.max(0, Math.min(255, Math.round(b))),
+  ];
+}
+
+function normalizeModeScalar(
+  value: number,
+  repr: ModeScalarRepresentation,
+  min: number,
+  max: number,
+  explicitRange?: readonly [number, number] | null,
+  rangeMode?: "auto" | "symmetric" | "manual",
+): number {
+  if (repr === "phase") {
+    return (value + Math.PI) / (2 * Math.PI);
+  }
+  if (repr === "chirality") {
+    return 0.5 + 0.5 * Math.max(-1, Math.min(1, value));
+  }
+  if (explicitRange && explicitRange[1] > explicitRange[0]) {
+    return (value - explicitRange[0]) / (explicitRange[1] - explicitRange[0]);
+  }
+  if (rangeMode === "symmetric" || (rangeMode == null && repr === "phasor")) {
+    const maxAbs = Math.max(Math.abs(min), Math.abs(max), 1e-12);
+    return 0.5 + 0.5 * (value / maxAbs);
+  }
+  const span = max - min;
+  if (span <= 1e-15) return max > 0 ? 1 : 0;
+  return (value - min) / span;
+}
+
+/**
+ * Pure Canvas2D renderer for `Analyze 2D`:
+ *   - 4 scalar representations (`amplitude`, amplitude-masked `phase`, `phasor`, `chirality`)
+ *   - Shared viewport palettes (`SCALAR_COLOR_PALETTE_ITEMS`) + mumax3 HSL direction coloring
+ *   - Marching Squares nodal lines (`extractModeNodalLines`)
+ *   - Configurable vector arrows (budget, scale, opacity, thickness, length & color modes)
+ *   - Docked chord cut guide & active `roiBox` overlay
+ *   - Flat rendering with zero WebGL contexts
+ */
+export function renderSpatialMode2DToCanvas(
+  ctx: Canvas2DRenderSurfaceLike,
+  slice: ComplexModeSlice2D,
+  options: Spatial2DRenderOptions,
+): Spatial2DRenderSummary {
+  const theme = options.theme ?? DEFAULT_SPATIAL_THEME_COLORS;
+  const m0Dir = options.m0Dir ?? [0, 0, 1];
+  const scalarField = computeModeScalarField(
+    slice.vector,
+    options.representation,
+    options.phaseRad,
+    m0Dir,
+    {
+      component: options.component ?? "transverse_1",
+      phasorConvention: options.phasorConvention ?? "exp_minus_i_omega_t",
+    },
+  );
+
+  const du = Math.max(1e-9, slice.uMax - slice.uMin);
+  const dv = Math.max(1e-9, slice.vMax - slice.vMin);
+  const viewport = computeAspectFittedViewport(
+    options.width,
+    options.height,
+    du,
+    dv,
+    options.forceSquare === true,
+  );
+
+  ctx.clearRect(0, 0, options.width, options.height);
+  ctx.fillStyle = theme.backdropCss;
+  ctx.fillRect(0, 0, options.width, options.height);
+
+  const cellW = viewport.width / Math.max(1, slice.nu);
+  const cellH = viewport.height / Math.max(1, slice.nv);
+  const showColor = options.showColor !== false;
+  const rasterOpacity = Math.max(0, Math.min(1, options.rasterOpacity ?? 1));
+  const useDirectionColor = isDirectionColormap(options.colormap);
+  const activeColormap =
+    options.colormap && !useDirectionColor
+      ? options.colormap
+      : scalarField.recommendedColormap;
+  const cosP = Math.cos(-options.phaseRad);
+  const sinP = Math.sin(-options.phaseRad);
+  let drawnCells = 0;
+
+  if (showColor && rasterOpacity > 0.001) {
+    const alphaArg = rasterOpacity < 0.999 ? rasterOpacity : undefined;
+    for (let iv = 0; iv < slice.nv; iv++) {
+      // Flip v so mathematical +v points upward on screen
+      const py = viewport.y + (slice.nv - 1 - iv) * cellH;
+      for (let iu = 0; iu < slice.nu; iu++) {
+        const idx = iv * slice.nu + iu;
+        if (slice.occupancyMask[idx] === 0) continue;
+
+        let r: number;
+        let g: number;
+        let b: number;
+        if (useDirectionColor) {
+          const rx = (slice.vector.reX[idx] ?? 0) * cosP - (slice.vector.imX[idx] ?? 0) * sinP;
+          const ry = (slice.vector.reY[idx] ?? 0) * cosP - (slice.vector.imY[idx] ?? 0) * sinP;
+          const rz = (slice.vector.reZ[idx] ?? 0) * cosP - (slice.vector.imZ[idx] ?? 0) * sinP;
+          const [dr, dg, db] = directionHslSrgb(rx, ry, rz);
+          r = dr * 255;
+          g = dg * 255;
+          b = db * 255;
+        } else {
+          const val = scalarField.values[idx] ?? 0;
+          const t = normalizeModeScalar(
+            val,
+            options.representation,
+            scalarField.min,
+            scalarField.max,
+            options.explicitRange,
+            options.rangeMode,
+          );
+          const mask = scalarField.amplitudeMask[idx] ?? 1;
+          [r, g, b] = sampleModeColorRgb(t, activeColormap, mask, theme.backdropRgb);
+        }
+        ctx.fillStyle = formatCssRgb(r, g, b, alphaArg);
+        const px = viewport.x + iu * cellW;
+        ctx.fillRect(px, py, cellW + 0.6, cellH + 0.6);
+        drawnCells += 1;
+      }
+    }
+  }
+
+  let nodalSegmentCount = 0;
+  if (options.showNodes) {
+    const segments = extractModeNodalLines(slice, options.phaseRad, m0Dir);
+    nodalSegmentCount = segments.length;
+    if (segments.length > 0) {
+      ctx.strokeStyle = theme.nodalStrokeCss;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i]!;
+        const x1 = viewport.x + ((seg.a[0] - slice.uMin) / du) * viewport.width;
+        const y1 = viewport.y + (1 - (seg.a[1] - slice.vMin) / dv) * viewport.height;
+        const x2 = viewport.x + ((seg.b[0] - slice.uMin) / du) * viewport.width;
+        const y2 = viewport.y + (1 - (seg.b[1] - slice.vMin) / dv) * viewport.height;
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+      }
+      ctx.stroke();
+    }
+  }
+
+  if (options.showArrows && scalarField.maxAmplitude > 1e-30) {
+    const targetPerAxis =
+      options.vectorBudget != null
+        ? Math.max(4, Math.min(36, Math.round(Math.sqrt(Math.max(16, options.vectorBudget)))))
+        : 14;
+    const strideU = Math.max(1, Math.ceil(slice.nu / targetPerAxis));
+    const strideV = Math.max(1, Math.ceil(slice.nv / targetPerAxis));
+    const vecScale = Math.max(0.2, Math.min(3, options.vectorScale ?? 1));
+    const vecOpacity = Math.max(0.05, Math.min(1, options.vectorOpacity ?? 0.85));
+    const vecThickness = Math.max(0.4, Math.min(4, options.vectorThickness ?? 1.1));
+    const lengthMode = options.vectorLengthMode ?? "magnitude";
+    const colorMode = options.vectorColorMode ?? "monochrome";
+    const arrowBaseLen = Math.min(cellW * strideU, cellH * strideV) * 0.44 * vecScale;
+    const invMax = 1 / scalarField.maxAmplitude;
+
+    const monoChannels = options.vectorMonochromeColor
+      ? parseCssColorChannels(options.vectorMonochromeColor)
+      : null;
+    const monoStroke = monoChannels
+      ? formatCssRgb(monoChannels[0], monoChannels[1], monoChannels[2], vecOpacity)
+      : theme.arrowStrokeCss;
+
+    ctx.lineWidth = vecThickness;
+    if (colorMode === "monochrome") {
+      ctx.strokeStyle = monoStroke;
+      ctx.beginPath();
+    }
+
+    const magPalette =
+      activeColormap === "twilight" || isDirectionColormap(activeColormap)
+        ? "viridis"
+        : activeColormap;
+
+    for (let iv = Math.floor(strideV / 2); iv < slice.nv; iv += strideV) {
+      const cy = viewport.y + (slice.nv - 0.5 - iv) * cellH;
+      for (let iu = Math.floor(strideU / 2); iu < slice.nu; iu += strideU) {
+        const idx = iv * slice.nu + iu;
+        if (slice.occupancyMask[idx] === 0) continue;
+        const rx = (slice.vector.reX[idx] ?? 0) * cosP - (slice.vector.imX[idx] ?? 0) * sinP;
+        const ry = (slice.vector.reY[idx] ?? 0) * cosP - (slice.vector.imY[idx] ?? 0) * sinP;
+        const rz = (slice.vector.reZ[idx] ?? 0) * cosP - (slice.vector.imZ[idx] ?? 0) * sinP;
+        const mag = Math.hypot(rx, ry);
+        if (mag * invMax < 0.05) continue;
+
+        const normLen = lengthMode === "uniform" ? 1 : Math.min(1, mag * invMax);
+        const ux = rx / mag;
+        const uy = -ry / mag;
+        const dx = ux * arrowBaseLen * normLen;
+        const dy = uy * arrowBaseLen * normLen;
+        const cx = viewport.x + (iu + 0.5) * cellW;
+        const tipX = cx + dx * 0.5;
+        const tipY = cy + dy * 0.5;
+        const tailX = cx - dx * 0.5;
+        const tailY = cy - dy * 0.5;
+
+        if (colorMode !== "monochrome") {
+          if (colorMode === "orientation") {
+            const [ar, ag, ab] = directionHslSrgb(rx, ry, rz);
+            ctx.strokeStyle = formatCssRgb(ar * 255, ag * 255, ab * 255, vecOpacity);
+          } else {
+            const [ar, ag, ab] = sampleModeColorRgb(
+              Math.min(1, Math.hypot(rx, ry, rz) * invMax),
+              magPalette,
+            );
+            ctx.strokeStyle = formatCssRgb(ar, ag, ab, vecOpacity);
+          }
+          ctx.beginPath();
+        }
+
+        ctx.moveTo(tailX, tailY);
+        ctx.lineTo(tipX, tipY);
+        const headLen = Math.min(5, arrowBaseLen * normLen * 0.34);
+        if (headLen >= 1.4) {
+          const px = -uy;
+          const py = ux;
+          ctx.moveTo(tipX, tipY);
+          ctx.lineTo(tipX - ux * headLen + px * headLen * 0.55, tipY - uy * headLen + py * headLen * 0.55);
+          ctx.moveTo(tipX, tipY);
+          ctx.lineTo(tipX - ux * headLen - px * headLen * 0.55, tipY - uy * headLen - py * headLen * 0.55);
+        }
+
+        if (colorMode !== "monochrome") {
+          ctx.stroke();
+        }
+      }
+    }
+    if (colorMode === "monochrome") {
+      ctx.stroke();
+    }
+  }
+
+  // Chord cut guide line
+  if (options.chordAxis && options.chordFraction != null) {
+    const frac = Math.max(0, Math.min(1, options.chordFraction));
+    ctx.save?.();
+    ctx.setLineDash?.([4, 3]);
+    ctx.strokeStyle = theme.chordAxisStrokeCss;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    if (options.chordAxis === "u") {
+      const y = viewport.y + (1 - frac) * viewport.height;
+      ctx.moveTo(viewport.x, y);
+      ctx.lineTo(viewport.x + viewport.width, y);
+    } else {
+      const x = viewport.x + frac * viewport.width;
+      ctx.moveTo(x, viewport.y);
+      ctx.lineTo(x, viewport.y + viewport.height);
+    }
+    ctx.stroke();
+    ctx.restore?.();
+  }
+
+  // Active ROI box overlay
+  if (options.roiBox) {
+    const [x0, x1, y0, y1] = options.roiBox;
+    const rx = viewport.x + (x0 / Math.max(1, slice.nu)) * viewport.width;
+    const rw = ((x1 - x0) / Math.max(1, slice.nu)) * viewport.width;
+    const ry = viewport.y + (1 - y1 / Math.max(1, slice.nv)) * viewport.height;
+    const rh = ((y1 - y0) / Math.max(1, slice.nv)) * viewport.height;
+    ctx.save?.();
+    ctx.fillStyle = theme.roiFillCss;
+    ctx.fillRect(rx, ry, rw, rh);
+    ctx.setLineDash?.([5, 3]);
+    ctx.strokeStyle = theme.roiStrokeCss;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(rx, ry, rw, rh);
+    ctx.restore?.();
+  }
+
+  return {
+    viewport,
+    scalarField,
+    nodalSegmentCount,
+    drawnCells,
+  };
+}
+
+/**
+ * Computes pointwise difference between two 2D complex mode slices (resampling B onto A's grid
+ * when dimensions differ) for `Mode A vs B` comparison panels.
+ */
+export function computeModeSliceDifference(
+  sliceA: ComplexModeSlice2D,
+  sliceB: ComplexModeSlice2D,
+  repr: ModeScalarRepresentation,
+  phaseRad = 0,
+  m0Dir: readonly [number, number, number] = [0, 0, 1],
+): ModeSliceDifferenceResult {
+  const fA = computeModeScalarField(sliceA.vector, repr, phaseRad, m0Dir);
+  const fB = computeModeScalarField(sliceB.vector, repr, phaseRad, m0Dir);
+  const nu = sliceA.nu;
+  const nv = sliceA.nv;
+  const total = nu * nv;
+  const values = new Float64Array(total);
+  const occupancyMask = new Uint8Array(total);
+
+  let maxAbsDiff = 0;
+  let sumSq = 0;
+  let validCount = 0;
+
+  for (let iv = 0; iv < nv; iv++) {
+    const ivB =
+      sliceB.nv === nv
+        ? iv
+        : Math.min(sliceB.nv - 1, Math.round((iv / Math.max(1, nv - 1)) * (sliceB.nv - 1)));
+    for (let iu = 0; iu < nu; iu++) {
+      const iuB =
+        sliceB.nu === nu
+          ? iu
+          : Math.min(sliceB.nu - 1, Math.round((iu / Math.max(1, nu - 1)) * (sliceB.nu - 1)));
+      const idxA = iv * nu + iu;
+      const idxB = ivB * sliceB.nu + iuB;
+      if (sliceA.occupancyMask[idxA] === 0 && sliceB.occupancyMask[idxB] === 0) continue;
+      occupancyMask[idxA] = 1;
+      const a = fA.values[idxA] ?? 0;
+      const b = fB.values[idxB] ?? 0;
+      let d = a - b;
+      if (repr === "phase") {
+        // Wrap cyclic phase difference into [-pi, pi]
+        d = ((d + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+      }
+      values[idxA] = d;
+      const ad = Math.abs(d);
+      if (ad > maxAbsDiff) maxAbsDiff = ad;
+      sumSq += d * d;
+      validCount += 1;
+    }
+  }
+
+  return {
+    values,
+    occupancyMask,
+    nu,
+    nv,
+    maxAbsDiff,
+    rmsDiff: validCount > 0 ? Math.sqrt(sumSq / validCount) : 0,
+  };
+}
+
+/**
+ * Pure Canvas2D renderer for the `Diff (A − B)` pane in `Mode A vs B`.
+ */
+export function renderModeDifferenceToCanvas(
+  ctx: Canvas2DRenderSurfaceLike,
+  diff: ModeSliceDifferenceResult,
+  options: {
+    readonly width: number;
+    readonly height: number;
+    readonly domainWidth?: number;
+    readonly domainHeight?: number;
+    readonly forceSquare?: boolean;
+    readonly theme?: SpatialCanvasThemeColors;
+  },
+): AspectViewportBox {
+  const theme = options.theme ?? DEFAULT_SPATIAL_THEME_COLORS;
+  const viewport = computeAspectFittedViewport(
+    options.width,
+    options.height,
+    options.domainWidth ?? diff.nu,
+    options.domainHeight ?? diff.nv,
+    options.forceSquare === true,
+  );
+  ctx.clearRect(0, 0, options.width, options.height);
+  ctx.fillStyle = theme.backdropCss;
+  ctx.fillRect(0, 0, options.width, options.height);
+
+  const scale = Math.max(diff.maxAbsDiff, 1e-12);
+  const cellW = viewport.width / Math.max(1, diff.nu);
+  const cellH = viewport.height / Math.max(1, diff.nv);
+
+  for (let iv = 0; iv < diff.nv; iv++) {
+    const py = viewport.y + (diff.nv - 1 - iv) * cellH;
+    for (let iu = 0; iu < diff.nu; iu++) {
+      const idx = iv * diff.nu + iu;
+      if (diff.occupancyMask[idx] === 0) continue;
+      const t = 0.5 + 0.5 * ((diff.values[idx] ?? 0) / scale);
+      const [r, g, b] = sampleModeColorRgb(t, "rdbu", 1, theme.backdropRgb);
+      ctx.fillStyle = formatCssRgb(r, g, b);
+      ctx.fillRect(viewport.x + iu * cellW, py, cellW + 0.6, cellH + 0.6);
+    }
+  }
+  return viewport;
+}
+
+/**
+ * Pure Canvas2D renderer for the docked 1D chord cut (`Re[m̃]`, `Im[m̃]`, `|m̃|`).
+ */
+export function renderModeChordCutToCanvas(
+  ctx: Canvas2DRenderSurfaceLike,
+  chord: ModeChordCutResult,
+  width: number,
+  height: number,
+  theme: SpatialCanvasThemeColors = DEFAULT_SPATIAL_THEME_COLORS,
+): void {
+  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = theme.backdropCss;
+  ctx.fillRect(0, 0, width, height);
+
+  const n = chord.coords.length;
+  if (n < 2) return;
+
+  let maxAbs = 1e-12;
+  for (let i = 0; i < n; i++) {
+    const a = Math.abs(chord.amplitude[i] ?? 0);
+    const r = Math.abs(chord.re[i] ?? 0);
+    const im = Math.abs(chord.im[i] ?? 0);
+    if (a > maxAbs) maxAbs = a;
+    if (r > maxAbs) maxAbs = r;
+    if (im > maxAbs) maxAbs = im;
+  }
+
+  const padX = 8;
+  const padY = 8;
+  const plotW = Math.max(1, width - padX * 2);
+  const plotH = Math.max(1, height - padY * 2);
+  const midY = padY + plotH * 0.5;
+  const halfH = plotH * 0.45;
+
+  // Zero reference line
+  ctx.save?.();
+  ctx.setLineDash?.([3, 3]);
+  ctx.strokeStyle = theme.chordAxisStrokeCss;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(padX, midY);
+  ctx.lineTo(padX + plotW, midY);
+  ctx.stroke();
+  ctx.restore?.();
+
+  const traceSeries = (
+    values: readonly number[],
+    strokeCss: string,
+    lineWidth: number,
+    dash?: number[],
+  ) => {
+    ctx.save?.();
+    if (dash) ctx.setLineDash?.(dash);
+    ctx.strokeStyle = strokeCss;
+    ctx.lineWidth = lineWidth;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = padX + (i / (n - 1)) * plotW;
+      const y = midY - ((values[i] ?? 0) / maxAbs) * halfH;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.restore?.();
+  };
+
+  traceSeries(chord.amplitude, theme.chordEnvStrokeCss, 1.1);
+  traceSeries(chord.im, theme.chordImStrokeCss, 1.2, [4, 3]);
+  traceSeries(chord.re, theme.chordReStrokeCss, 1.6);
+}
+
+interface ProjectedTriangle {
+  readonly x0: number;
+  readonly y0: number;
+  readonly x1: number;
+  readonly y1: number;
+  readonly x2: number;
+  readonly y2: number;
+  readonly depth: number;
+  readonly fillStyle: string;
+}
+
+/**
+ * Pure Canvas2D Z-sorted (painter's algorithm) 3D renderer for `Analyze 3D`:
+ *   - Supports regular FDM/Zarr grids (amplitude-relief surface mesh, capped to `<= 128×128`)
+ *   - Supports unstructured FEM `FMMT v2` / `FMVP v5` surface triangles (decimated cleanly when large)
+ *   - Supports 4 scalar views (`amplitude | phase (twilight masked) | phasor | chirality`),
+ *     interactive orbit camera, clip plane, and subtle Lambertian shading
+ *   - Zero WebGL contexts, flat shaded triangles
+ */
+export function renderSpatialMode3DToCanvas(
+  ctx: Canvas2DRenderSurfaceLike,
+  field: SpatialModeFieldData,
+  options: Spatial3DRenderOptions,
+): Spatial3DRenderSummary {
+  const theme = options.theme ?? DEFAULT_SPATIAL_THEME_COLORS;
+  const m0Dir = options.m0Dir ?? [0, 0, 1];
+  const scalarField = computeModeScalarField(
+    field.vector,
+    options.representation,
+    options.phaseRad,
+    m0Dir,
+    {
+      component: options.component ?? "transverse_1",
+      phasorConvention: options.phasorConvention ?? "exp_minus_i_omega_t",
+    },
+  );
+
+  const viewport = computeAspectFittedViewport(
+    options.width,
+    options.height,
+    options.width,
+    options.height,
+    options.forceSquare === true,
+    8,
+  );
+
+  ctx.clearRect(0, 0, options.width, options.height);
+  ctx.fillStyle = theme.backdropCss;
+  ctx.fillRect(0, 0, options.width, options.height);
+
+  const cosAz = Math.cos(options.camera.azimuthRad);
+  const sinAz = Math.sin(options.camera.azimuthRad);
+  const cosEl = Math.cos(options.camera.elevationRad);
+  const sinEl = Math.sin(options.camera.elevationRad);
+  const zoom = Math.max(0.35, Math.min(3.5, options.camera.zoom));
+  const cx = viewport.x + viewport.width * 0.5;
+  const cy = viewport.y + viewport.height * 0.5;
+  const scale = Math.min(viewport.width, viewport.height) * 0.38 * zoom;
+
+  const project = (nx: number, ny: number, nz: number): readonly [number, number, number] => {
+    const rx = nx * cosAz - ny * sinAz;
+    const ry = nx * sinAz + ny * cosAz;
+    const pz = ry * cosEl - nz * sinEl;
+    const py = ry * sinEl + nz * cosEl;
+    const persp = 3.2 / Math.max(1.15, 3.2 - pz * 0.42);
+    return [cx + rx * scale * persp, cy - py * scale * persp, pz];
+  };
+
+  const clipAxis = options.clipAxis ?? "z";
+  const clipFraction = Math.max(0, Math.min(1, options.clipFraction ?? 1));
+  const clipEnabled = options.clipEnabled ?? clipFraction < 0.999;
+  const clipFlipped = options.clipFlipped === true;
+  const clipThreshold = -1 + 2 * clipFraction;
+  const reliefScale = options.reliefScale ?? 0.34;
+  const useDirectionColor = isDirectionColormap(options.colormap);
+  const activeColormap =
+    options.colormap && !useDirectionColor
+      ? options.colormap
+      : scalarField.recommendedColormap;
+  const renderMode = options.renderMode ?? "presentation";
+  const rasterOpacity = Math.max(0, Math.min(1, options.rasterOpacity ?? 1));
+  const alphaArg = rasterOpacity < 0.999 ? rasterOpacity : undefined;
+  const cosP = Math.cos(-options.phaseRad);
+  const sinP = Math.sin(-options.phaseRad);
+  const triangles: ProjectedTriangle[] = [];
+  let totalSourceTriangles = 0;
+
+  const isClippedCoord = (coord: number): boolean =>
+    clipEnabled &&
+    (clipFlipped ? coord < clipThreshold - 1e-6 : coord > clipThreshold + 1e-6);
+
+  const shadeColor = (
+    val: number,
+    mask: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    vx = 0,
+    vy = 0,
+    vz = 0,
+  ): string => {
+    let r0: number;
+    let g0: number;
+    let b0: number;
+    if (useDirectionColor) {
+      const [dr, dg, db] = directionHslSrgb(vx, vy, vz);
+      r0 = dr * 255;
+      g0 = dg * 255;
+      b0 = db * 255;
+    } else {
+      const t = normalizeModeScalar(
+        val,
+        options.representation,
+        scalarField.min,
+        scalarField.max,
+        options.explicitRange,
+        options.rangeMode,
+      );
+      [r0, g0, b0] = sampleModeColorRgb(t, activeColormap, mask, theme.backdropRgb);
+    }
+    const shade =
+      renderMode === "scientific"
+        ? 1.0
+        : (() => {
+            const nLen = Math.hypot(nx, ny, nz) || 1;
+            // Fixed soft key light from top-front-left
+            const ndotl = Math.abs((nx * 0.38 + ny * 0.32 + nz * 0.87) / nLen);
+            return 0.64 + 0.36 * ndotl;
+          })();
+    const r = Math.max(0, Math.min(255, Math.round(r0 * shade)));
+    const g = Math.max(0, Math.min(255, Math.round(g0 * shade)));
+    const b = Math.max(0, Math.min(255, Math.round(b0 * shade)));
+    return formatCssRgb(r, g, b, alphaArg);
+  };
+
+  if (field.kind === "fdm-grid") {
+    const maxDim = Math.max(8, Math.min(128, options.maxGridDim ?? 48));
+    const stepX = Math.max(1, Math.ceil(field.nx / maxDim));
+    const stepY = Math.max(1, Math.ceil(field.ny / maxDim));
+    const iz =
+      clipEnabled && clipAxis === "z" && field.nz > 1
+        ? Math.min(field.nz - 1, Math.max(0, Math.floor((field.nz - 1) * clipFraction)))
+        : Math.floor((field.nz - 1) * 0.5);
+    const invMaxAmp = scalarField.maxAmplitude > 1e-30 ? 1 / scalarField.maxAmplitude : 0;
+
+    const gridIdx = (ix: number, iy: number) => (iz * field.ny + iy) * field.nx + ix;
+
+    const samplePoint = (ix: number, iy: number): {
+      px: number;
+      py: number;
+      pz: number;
+      val: number;
+      mask: number;
+      vx: number;
+      vy: number;
+      vz: number;
+      clipped: boolean;
+    } => {
+      const idx = gridIdx(ix, iy);
+      const u = field.nx > 1 ? (ix / (field.nx - 1)) * 2 - 1 : 0;
+      const v = field.ny > 1 ? (iy / (field.ny - 1)) * 2 - 1 : 0;
+      const val = scalarField.values[idx] ?? 0;
+      const mask = scalarField.amplitudeMask[idx] ?? 0;
+      const vx = (field.vector.reX[idx] ?? 0) * cosP - (field.vector.imX[idx] ?? 0) * sinP;
+      const vy = (field.vector.reY[idx] ?? 0) * cosP - (field.vector.imY[idx] ?? 0) * sinP;
+      const vz = (field.vector.reZ[idx] ?? 0) * cosP - (field.vector.imZ[idx] ?? 0) * sinP;
+      const ampNorm =
+        options.representation === "amplitude"
+          ? Math.max(0, Math.min(1, val * invMaxAmp))
+          : mask;
+      const z = (ampNorm - 0.35) * reliefScale;
+      const clipped =
+        (clipAxis === "x" && isClippedCoord(u)) ||
+        (clipAxis === "y" && isClippedCoord(v)) ||
+        (clipAxis === "z" && field.nz === 1 && isClippedCoord(ampNorm * 2 - 1));
+      return { px: u, py: v, pz: z, val, mask, vx, vy, vz, clipped };
+    };
+
+    for (let iy = 0; iy < field.ny - 1; iy += stepY) {
+      const iyNext = Math.min(field.ny - 1, iy + stepY);
+      for (let ix = 0; ix < field.nx - 1; ix += stepX) {
+        const ixNext = Math.min(field.nx - 1, ix + stepX);
+        totalSourceTriangles += 2;
+        const p00 = samplePoint(ix, iy);
+        const p10 = samplePoint(ixNext, iy);
+        const p11 = samplePoint(ixNext, iyNext);
+        const p01 = samplePoint(ix, iyNext);
+        if (p00.clipped && p10.clipped && p11.clipped && p01.clipped) continue;
+
+        const q00 = project(p00.px, p00.py, p00.pz);
+        const q10 = project(p10.px, p10.py, p10.pz);
+        const q11 = project(p11.px, p11.py, p11.pz);
+        const q01 = project(p01.px, p01.py, p01.pz);
+
+        const pushTri = (
+          a: typeof p00,
+          b: typeof p00,
+          c: typeof p00,
+          pa: readonly [number, number, number],
+          pb: readonly [number, number, number],
+          pc: readonly [number, number, number],
+        ) => {
+          const ux = b.px - a.px;
+          const uy = b.py - a.py;
+          const uz = b.pz - a.pz;
+          const vx = c.px - a.px;
+          const vy = c.py - a.py;
+          const vz = c.pz - a.pz;
+          const nx = uy * vz - uz * vy;
+          const ny = uz * vx - ux * vz;
+          const nz = ux * vy - uy * vx;
+          const avgVal = (a.val + b.val + c.val) / 3;
+          const avgMask = (a.mask + b.mask + c.mask) / 3;
+          triangles.push({
+            x0: pa[0],
+            y0: pa[1],
+            x1: pb[0],
+            y1: pb[1],
+            x2: pc[0],
+            y2: pc[1],
+            depth: (pa[2] + pb[2] + pc[2]) / 3,
+            fillStyle: shadeColor(
+              avgVal,
+              avgMask,
+              nx,
+              ny,
+              nz,
+              (a.vx + b.vx + c.vx) / 3,
+              (a.vy + b.vy + c.vy) / 3,
+              (a.vz + b.vz + c.vz) / 3,
+            ),
+          });
+        };
+
+        pushTri(p00, p10, p11, q00, q10, q11);
+        pushTri(p00, p11, p01, q00, q11, q01);
+      }
+    }
+  } else {
+    // Unstructured FEM FMMT v2 / FMVP v5 surface triangle projector
+    const nNodes = Math.floor(field.positions.length / 3);
+    const triCount = Math.floor(field.triangles.length / 3);
+    totalSourceTriangles = triCount;
+
+    if (nNodes > 0 && triCount > 0) {
+      let minX = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      let minZ = Number.POSITIVE_INFINITY;
+      let maxZ = Number.NEGATIVE_INFINITY;
+
+      for (let i = 0; i < nNodes; i++) {
+        const x = field.positions[3 * i]!;
+        const y = field.positions[3 * i + 1]!;
+        const z = field.positions[3 * i + 2]!;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+
+      const cxW = 0.5 * (minX + maxX);
+      const cyW = 0.5 * (minY + maxY);
+      const czW = 0.5 * (minZ + maxZ);
+      const halfSpan = Math.max(
+        1e-12,
+        0.5 * Math.max(maxX - minX, maxY - minY, maxZ - minZ),
+      );
+
+      const maxTris = Math.max(100, options.maxFemTriangles ?? 5000);
+      const stride = Math.max(1, Math.ceil(triCount / maxTris));
+
+      for (let t = 0; t < triCount; t += stride) {
+        const i0 = field.triangles[3 * t]!;
+        const i1 = field.triangles[3 * t + 1]!;
+        const i2 = field.triangles[3 * t + 2]!;
+        if (i0 >= nNodes || i1 >= nNodes || i2 >= nNodes) continue;
+
+        const ax = (field.positions[3 * i0]! - cxW) / halfSpan;
+        const ay = (field.positions[3 * i0 + 1]! - cyW) / halfSpan;
+        const az = (field.positions[3 * i0 + 2]! - czW) / halfSpan;
+        const bx = (field.positions[3 * i1]! - cxW) / halfSpan;
+        const by = (field.positions[3 * i1 + 1]! - cyW) / halfSpan;
+        const bz = (field.positions[3 * i1 + 2]! - czW) / halfSpan;
+        const cx3 = (field.positions[3 * i2]! - cxW) / halfSpan;
+        const cy3 = (field.positions[3 * i2 + 1]! - cyW) / halfSpan;
+        const cz3 = (field.positions[3 * i2 + 2]! - czW) / halfSpan;
+
+        const centCoord =
+          clipAxis === "x"
+            ? (ax + bx + cx3) / 3
+            : clipAxis === "y"
+              ? (ay + by + cy3) / 3
+              : (az + bz + cz3) / 3;
+        if (isClippedCoord(centCoord)) continue;
+
+        const pa = project(ax, ay, az);
+        const pb = project(bx, by, bz);
+        const pc = project(cx3, cy3, cz3);
+
+        const ux = bx - ax;
+        const uy = by - ay;
+        const uz = bz - az;
+        const vx = cx3 - ax;
+        const vy = cy3 - ay;
+        const vz = cz3 - az;
+        const nx = uy * vz - uz * vy;
+        const ny = uz * vx - ux * vz;
+        const nz = ux * vy - uy * vx;
+
+        const avgVal =
+          ((scalarField.values[i0] ?? 0) +
+            (scalarField.values[i1] ?? 0) +
+            (scalarField.values[i2] ?? 0)) /
+          3;
+        const avgMask =
+          ((scalarField.amplitudeMask[i0] ?? 1) +
+            (scalarField.amplitudeMask[i1] ?? 1) +
+            (scalarField.amplitudeMask[i2] ?? 1)) /
+          3;
+        const avgVx =
+          (((field.vector.reX[i0] ?? 0) + (field.vector.reX[i1] ?? 0) + (field.vector.reX[i2] ?? 0)) *
+            cosP -
+            ((field.vector.imX[i0] ?? 0) +
+              (field.vector.imX[i1] ?? 0) +
+              (field.vector.imX[i2] ?? 0)) *
+              sinP) /
+          3;
+        const avgVy =
+          (((field.vector.reY[i0] ?? 0) + (field.vector.reY[i1] ?? 0) + (field.vector.reY[i2] ?? 0)) *
+            cosP -
+            ((field.vector.imY[i0] ?? 0) +
+              (field.vector.imY[i1] ?? 0) +
+              (field.vector.imY[i2] ?? 0)) *
+              sinP) /
+          3;
+        const avgVz =
+          (((field.vector.reZ[i0] ?? 0) + (field.vector.reZ[i1] ?? 0) + (field.vector.reZ[i2] ?? 0)) *
+            cosP -
+            ((field.vector.imZ[i0] ?? 0) +
+              (field.vector.imZ[i1] ?? 0) +
+              (field.vector.imZ[i2] ?? 0)) *
+              sinP) /
+          3;
+
+        triangles.push({
+          x0: pa[0],
+          y0: pa[1],
+          x1: pb[0],
+          y1: pb[1],
+          x2: pc[0],
+          y2: pc[1],
+          depth: (pa[2] + pb[2] + pc[2]) / 3,
+          fillStyle: shadeColor(avgVal, avgMask, nx, ny, nz, avgVx, avgVy, avgVz),
+        });
+      }
+    }
+  }
+
+  // Painter's algorithm: draw farthest depth first, nearest last
+  triangles.sort((a, b) => a.depth - b.depth);
+
+  const surfaceStyle =
+    options.surfaceStyle ?? (options.showWireframe ? "surface+edges" : "surface");
+  const drawFill = surfaceStyle !== "wireframe";
+  const drawWireframe =
+    surfaceStyle === "wireframe" ||
+    surfaceStyle === "surface+edges" ||
+    options.showWireframe === true;
+  ctx.lineWidth = surfaceStyle === "wireframe" ? 0.85 : 0.6;
+  ctx.strokeStyle =
+    surfaceStyle === "wireframe" ? theme.nodalStrokeCss : theme.wireframeStrokeCss;
+
+  for (let i = 0; i < triangles.length; i++) {
+    const tri = triangles[i]!;
+    ctx.beginPath();
+    ctx.moveTo(tri.x0, tri.y0);
+    ctx.lineTo(tri.x1, tri.y1);
+    ctx.lineTo(tri.x2, tri.y2);
+    ctx.closePath();
+    if (drawFill) {
+      ctx.fillStyle = tri.fillStyle;
+      ctx.fill();
+    }
+    if (drawWireframe) {
+      if (surfaceStyle === "wireframe") {
+        ctx.strokeStyle = tri.fillStyle;
+      }
+      ctx.stroke();
+    }
+  }
+
+  return {
+    kind: field.kind,
+    viewport,
+    scalarField,
+    drawnTriangles: triangles.length,
+    totalSourceTriangles,
+  };
+}
+
+export function buildSpatialSliceAndChord(
+  field: SpatialModeFieldData,
+  plane: ActiveResultFieldPlane,
+  sliceFraction: number,
+  chordAxis: "u" | "v",
+  chordFraction: number,
+  phaseRad: number,
+  resolution = 48,
+): { readonly slice: ComplexModeSlice2D; readonly chord: ModeChordCutResult } {
+  const slice = sliceComplexMode2D(
+    toComplexMode3DSource(field),
+    plane,
+    sliceFraction,
+    resolution,
+  );
+  const chord = extractModeChordCut(
+    slice,
+    chordAxis,
+    chordFraction,
+    phaseRad,
+    field.m0Dir ?? [0, 0, 1],
+  );
+  return { slice, chord };
+}

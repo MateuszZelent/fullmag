@@ -22,7 +22,7 @@ describe("LayoutController", () => {
     expect(state.focusedSlot).toBeNull();
   });
 
-  it("opens Saved results atomically before the navigator mounts and preserves the viewport", () => {
+  it("opens Saved results atomically into Analyze Studio and preserves the last spatial viewport", () => {
     const { bus, controller } = setup();
     controller.setActiveViewportMainModule("field-map");
     controller.setPanelVisible("left", false);
@@ -36,7 +36,9 @@ describe("LayoutController", () => {
 
     expect(controller.get()).toMatchObject({
       activeModuleTab: "results", resultsSource: "saved",
-      activeViewportMainModuleId: "field-map", focusedSlot: "panel-left",
+      activeViewportMainModuleId: "analysis-plots",
+      lastSpatialViewportMainModuleId: "field-map",
+      focusedSlot: "panel-left",
       panelVisible: { left: true, right: false, bottom: true },
     });
     expect(layouts).toHaveBeenCalledTimes(1);
@@ -220,24 +222,31 @@ describe("LayoutController", () => {
     expect(listener).toHaveBeenCalledTimes(1);
   });
 
-  it("shows a companion surface beside the active one and never the same module twice", () => {
+  it("shows a Live companion beside the active Live surface, swaps on companion selection, and forbids Analyze companion pairing (Call A)", () => {
     const { controller } = setup();
-    controller.setActiveViewportMainModule("analysis-plots");
+    controller.setActiveViewportMainModule("field-map");
     controller.setViewportCompanion({ moduleId: "viewport-3d", placement: "beside" });
     expect(controller.get().viewportCompanion).toEqual({ moduleId: "viewport-3d", placement: "beside" });
 
-    // Making the companion the active surface closes the split.
+    // Selecting the active companion swaps primary <-> companion instead of closing the split.
     controller.setActiveViewportMainModule("viewport-3d");
+    expect(controller.get().activeViewportMainModuleId).toBe("viewport-3d");
+    expect(controller.get().viewportCompanion).toEqual({ moduleId: "field-map", placement: "beside" });
+
+    // Pairing a module with itself clears the companion.
+    controller.setViewportCompanion({ moduleId: "viewport-3d", placement: "below" });
     expect(controller.get().viewportCompanion).toBeNull();
 
-    controller.setViewportCompanion({ moduleId: "viewport-3d", placement: "below" });
+    // Call A: Analyze Studio owns its internal split and rejects ViewportTabHost companions.
+    controller.setActiveViewportMainModule("analysis-plots");
+    controller.setViewportCompanion({ moduleId: "viewport-3d", placement: "beside" });
     expect(controller.get().viewportCompanion).toBeNull();
   });
 
   it("notifies only when the companion actually changes", () => {
     const { controller } = setup();
     const listener = vi.fn();
-    controller.setActiveViewportMainModule("analysis-plots");
+    controller.setActiveViewportMainModule("field-map");
     controller.subscribe(listener);
     controller.setViewportCompanion({ moduleId: "viewport-3d", placement: "beside" });
     controller.setViewportCompanion({ moduleId: "viewport-3d", placement: "beside" });

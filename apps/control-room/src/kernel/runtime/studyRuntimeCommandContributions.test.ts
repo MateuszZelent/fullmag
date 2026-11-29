@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { analysisContextStore } from "@/kernel/analysis";
+
 import {
   ANALYSIS_HYSTERESIS_BOOKMARKS_PATH,
   DATA_FIELDS_PATH,
@@ -4731,9 +4733,10 @@ describe("study runtime command contributions", () => {
   });
 
   describe("dynamics command contributions", () => {
-    it("keeps presentation actions disabled until real command contracts exist", async () => {
+    it("gates the 6 Study->Analyze commands cleanly when context/selection is absent and enables them when matching context exists", async () => {
+      analysisContextStore.reset();
       const registry = registryWithStudyRuntimeCommands();
-      const context = {
+      const emptyContext = {
         api: {} as never,
         source: "test" as const,
       };
@@ -4747,14 +4750,45 @@ describe("study runtime command contributions", () => {
       ];
 
       for (const id of ids) {
-        expect(registry.isEnabled(id, context), id).toBe(false);
-        expect(registry.get(id)?.disabledReason?.(context), id).toContain(
-          "is not implemented",
-        );
-        const res = await registry.get(id)?.run(context);
+        expect(registry.isEnabled(id, emptyContext), id).toBe(false);
+        expect(registry.get(id)?.disabledReason?.(emptyContext), id).toBeTruthy();
+        const res = await registry.get(id)?.run(emptyContext);
         expect(res?.status, id).toBe("failed");
-        expect(res?.message, id).toContain("is not implemented");
       }
+
+      const activeContext = {
+        api: {} as never,
+        input: {
+          fieldId: "analysis:eigen:sample-0000:mode-0000",
+          frequencyHz: 12.03e9,
+          frequencyIndex: 0,
+          modeId: "mode-0",
+          modeIndex: 0,
+          runId: "run-9",
+          stageId: "eigen_1",
+        },
+        resourceData: {
+          [SESSION_STATUS_RESOURCE_KEY]: {
+            capabilities: {
+              binary_fields: true,
+              eigen_modes: true,
+              frequency_response: true,
+            },
+            domain: { discretization: "fem" },
+            run: { run_id: "run-9" },
+            session: { session_id: "sess-9" },
+          },
+        },
+        source: "test" as const,
+      };
+
+      for (const id of ids) {
+        expect(registry.isEnabled(id, activeContext), id).toBe(true);
+        expect(registry.get(id)?.disabledReason?.(activeContext), id).toBeNull();
+        const res = await registry.get(id)?.run(activeContext);
+        expect(res?.status, id).toBe("completed");
+      }
+      analysisContextStore.reset();
     });
 
     it("handles gated authoring/transaction actions", async () => {

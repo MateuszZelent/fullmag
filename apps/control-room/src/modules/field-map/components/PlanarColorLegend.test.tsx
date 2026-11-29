@@ -33,6 +33,32 @@ describe("PlanarColorLegend", () => {
     expect(html.match(/fm-field-map__colorbar--compact/g)).toHaveLength(2);
     expect(html.indexOf("film")).toBeLessThan(html.indexOf("Airbox"));
     expect(html).not.toContain("Hue: angle in XY");
+    expect(html).toContain("+x");
+    expect(html).toContain("+y");
+    expect(html).toContain("−x");
+    expect(html).toContain("−y");
     expect(renderToStaticMarkup(<PlanarLayerLegendList layers={layers} visible={false} />)).toBe("");
+  });
+
+  it("renders interactive range mode buttons and dimensionless unit fallback when callbacks are provided (2D-05)", () => {
+    const html = renderToStaticMarkup(
+      <PlanarColorLegend
+        colormap="coolwarm"
+        component="z"
+        legendUnit=""
+        probeScale={1}
+        quantityId="m"
+        range={{ max: 1, min: -1 }}
+        rangeMode="symmetric"
+        onColormapChange={() => undefined}
+        onRangeChange={() => undefined}
+      />,
+    );
+    expect(html).toContain('aria-label="Color range mode"');
+    expect(html).toContain(">Auto<");
+    expect(html).toContain(">Sym<");
+    expect(html).toContain(">Man<");
+    expect(html).toContain('data-interactive="true"');
+    expect(html).not.toContain("unit unknown");
   });
 });

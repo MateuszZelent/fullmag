@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 
+import { analysisContextStore } from "@/kernel/analysis";
 import { CommandRegistry } from "@/kernel/commands/CommandRegistry";
 import { KernelContext } from "@/kernel/KernelContext";
 import { EventBus } from "@/kernel/events/EventBus";
@@ -218,29 +219,47 @@ describe("RibbonModule layout-driven active actions", () => {
       ).getAttribute("data-active");
 
     try {
+      analysisContextStore.reset();
       await act(async () => root.render(renderRibbon()));
+      // Live 3D viewport is active — Analyze Studio layout buttons remain inactive (Live vs Analyze isolation).
       expect([
         activeState("analysis-show-chart"),
         activeState("analysis-show-field"),
         activeState("analysis-show-chart-and-field"),
-      ]).toEqual(["false", "true", "false"]);
+      ]).toEqual(["false", "false", "false"]);
 
-      await act(async () => layout.setActiveViewportMainModule("analysis-plots"));
+      await act(async () => {
+        layout.setActiveViewportMainModule("analysis-plots");
+        analysisContextStore.setViewSurface("charts");
+        analysisContextStore.setSplitMode("solo");
+      });
       expect([
         activeState("analysis-show-chart"),
         activeState("analysis-show-field"),
         activeState("analysis-show-chart-and-field"),
       ]).toEqual(["true", "false", "false"]);
 
-      await act(async () =>
-        layout.setViewportCompanion({ moduleId: "viewport-3d", placement: "beside" }),
-      );
+      await act(async () => {
+        analysisContextStore.setViewSurface("analyze-3d");
+        analysisContextStore.setSplitMode("solo");
+      });
+      expect([
+        activeState("analysis-show-chart"),
+        activeState("analysis-show-field"),
+        activeState("analysis-show-chart-and-field"),
+      ]).toEqual(["false", "true", "false"]);
+
+      await act(async () => {
+        analysisContextStore.setViewSurface("charts");
+        analysisContextStore.setSplitMode("split-3d");
+      });
       expect([
         activeState("analysis-show-chart"),
         activeState("analysis-show-field"),
         activeState("analysis-show-chart-and-field"),
       ]).toEqual(["false", "false", "true"]);
     } finally {
+      analysisContextStore.reset();
       await act(async () => root.unmount());
       restoreToolbarQuerySelectorAll();
       dom.restore();

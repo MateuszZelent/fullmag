@@ -27,10 +27,10 @@ describe("explorer store subscription performance contracts", () => {
   it("keeps model mode visualization resource loading narrower than full results loading", () => {
     expect(explorerModuleSource).toContain("modeVisualizationResourceActive");
     expect(explorerModuleSource).toContain(
-      "enabled: frequencyDomainTabActive",
+      "enabled: frequencyDomainTabActive || modelTabActive || modeVisualizationResourceActive",
     );
     expect(explorerModuleSource).toContain(
-      "enabled: activeTab === \"results\" || modeVisualizationResourceActive",
+      "enabled: activeTab === \"results\" || modelTabActive || modeVisualizationResourceActive",
     );
   });
 });

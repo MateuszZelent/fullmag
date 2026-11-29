@@ -1,7 +1,11 @@
 import type { ExplorerNode, ModelTreeStudyStageSnapshot } from "../../explorerTypes";
+import type { ModelTreeResources } from "../explorerNodeContract";
 import { buildStudyStageBaseNode } from "./studyStageCommon";
 
-export function buildRunStageNode(stage: ModelTreeStudyStageSnapshot): ExplorerNode {
+export function buildRunStageNode(
+  stage: ModelTreeStudyStageSnapshot,
+  resources?: ModelTreeResources,
+): ExplorerNode {
   return buildStudyStageBaseNode({
     badge:
       stage.untilSeconds != null
@@ -12,6 +16,7 @@ export function buildRunStageNode(stage: ModelTreeStudyStageSnapshot): ExplorerN
     icon: "play",
     kind: "study.stage.run",
     label: `Run ${stage.index + 1}`,
+    resources,
     stage,
   });
 }

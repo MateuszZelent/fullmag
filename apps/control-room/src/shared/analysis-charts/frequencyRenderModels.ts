@@ -76,9 +76,13 @@ function spectralEnvelope(
     point.dampingRateHz != null && Number.isFinite(point.dampingRateHz) && point.dampingRateHz > 0
   );
   if (damped.length === 0) return [];
-  const frequencies = data.map((point) => point.frequencyValue * hertzPerUnit);
-  const fMin = Math.min(...frequencies);
-  const fMax = Math.max(...frequencies);
+  let fMin = Number.POSITIVE_INFINITY;
+  let fMax = Number.NEGATIVE_INFINITY;
+  for (const point of data) {
+    const frequencyHz = point.frequencyValue * hertzPerUnit;
+    if (frequencyHz < fMin) fMin = frequencyHz;
+    if (frequencyHz > fMax) fMax = frequencyHz;
+  }
   const fRange = fMax - fMin || fMax * 0.1 || 1;
   const fStart = fMin - fRange * 0.15;
   const step = (fRange * 1.3) / 500;

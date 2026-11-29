@@ -46,7 +46,7 @@ import {
   resolveSelectedDispersionPoint,
   estimateGroupVelocityMPerS,
   type ReadOnlySpectralResultDraft,
-  BranchDispersionAndGroupVelocityChart,
+  OpenInAnalyzeSummaryCard,
 } from "./resonanceShared";
 
 export function DispersionOverviewResultInspector({ selection }: InspectorPanelProps) {
@@ -521,12 +521,46 @@ function DispersionRelationResultView({
           rows: [
             {
               type: "custom",
-              label: "Two-panel dispersion chart",
+              label: "Analyze Dispersion Studio",
               wide: true,
               render: () => (
-                <BranchDispersionAndGroupVelocityChart
-                  points={points}
-                  onSelectPoint={handleSelectPoint}
+                <OpenInAnalyzeSummaryCard
+                  description="Interactive 3D f(k_z, k_y) surface, 2D IFC + caustics, and smooth group velocity v_g(k) live in Analyze Studio."
+                  facts={[
+                    { label: "Points", value: String(points.length) },
+                    {
+                      label: "Band",
+                      value: fBounds
+                        ? `${formatFrequencyHz(fBounds.min)} – ${formatFrequencyHz(fBounds.max)}`
+                        : "—",
+                    },
+                    ...(selectedPoint
+                      ? [
+                          {
+                            label: "Selected f",
+                            value: formatFrequencyHz(selectedPoint.frequencyHz),
+                          },
+                          {
+                            label: "Group velocity",
+                            value:
+                              selectedVg != null
+                                ? `${(selectedVg * 1e-3).toFixed(2)} km/s`
+                                : "0.00 km/s",
+                          },
+                        ]
+                      : []),
+                  ]}
+                  focus={
+                    selectedPoint
+                      ? {
+                          branchId: selectedPoint.branchId ?? undefined,
+                          frequencyHz: selectedPoint.frequencyHz,
+                        }
+                      : undefined
+                  }
+                  moduleId="analysis.dispersion"
+                  moduleLabel="Dispersion"
+                  selection={selection}
                 />
               ),
             },

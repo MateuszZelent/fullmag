@@ -9,7 +9,79 @@ export interface PlanarProfileDisplay {
   probeScale: number;
 }
 
+export interface PlanarProfileFaceCrossing {
+  fraction: number;
+  sDisplay: number;
+  scalarDisplay: number | null;
+}
+
+export interface PlanarProfileCursorSample {
+  fraction: number;
+  sDisplay: number;
+  scalarDisplay: number | null;
+  vectorDisplay: readonly [number, number, number] | null;
+  isElementFace: boolean;
+}
+
 const VECTOR_COMPONENTS = ["x", "y", "z"] as const;
+
+/** Extracts normalized FEM `element_face` crossing coordinates along the profile segment. */
+export function planarProfileElementFaceCrossings(
+  profile: PlanarFieldProfileResource,
+  display: PlanarProfileDisplay,
+): PlanarProfileFaceCrossing[] {
+  const length = profile.length_m;
+  if (!Number.isFinite(length) || length <= 0) return [];
+  const crossings: PlanarProfileFaceCrossing[] = [];
+  for (const point of profile.points) {
+    if (point.kind !== "element_face") continue;
+    const fraction = Math.min(1, Math.max(0, point.s_m / length));
+    crossings.push({
+      fraction,
+      sDisplay: point.s_m * display.lengthScale,
+      scalarDisplay: typeof point.scalar === "number" && Number.isFinite(point.scalar)
+        ? point.scalar * display.probeScale
+        : null,
+    });
+  }
+  return crossings;
+}
+
+/** Finds the nearest sampled profile point to a normalized arc-length fraction `0..1`. */
+export function sampleProfileAtFraction(
+  profile: PlanarFieldProfileResource,
+  fraction: number,
+  display: PlanarProfileDisplay,
+): PlanarProfileCursorSample | null {
+  const length = profile.length_m;
+  if (!Number.isFinite(length) || length <= 0 || profile.points.length === 0) return null;
+  const targetS = Math.min(1, Math.max(0, fraction)) * length;
+  let best = profile.points[0]!;
+  let bestDist = Math.abs(best.s_m - targetS);
+  for (let index = 1; index < profile.points.length; index += 1) {
+    const candidate = profile.points[index]!;
+    const dist = Math.abs(candidate.s_m - targetS);
+    if (dist < bestDist) {
+      best = candidate;
+      bestDist = dist;
+    }
+  }
+  return {
+    fraction: Math.min(1, Math.max(0, best.s_m / length)),
+    isElementFace: best.kind === "element_face",
+    sDisplay: best.s_m * display.lengthScale,
+    scalarDisplay: typeof best.scalar === "number" && Number.isFinite(best.scalar)
+      ? best.scalar * display.probeScale
+      : null,
+    vectorDisplay: best.vector && best.vector.length === 3 && best.vector.every(Number.isFinite)
+      ? [
+          best.vector[0]! * display.probeScale,
+          best.vector[1]! * display.probeScale,
+          best.vector[2]! * display.probeScale,
+        ]
+      : null,
+  };
+}
 
 /**
  * Chart model of a line profile: the scalar of the selected component and, for

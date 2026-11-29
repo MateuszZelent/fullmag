@@ -1,7 +1,7 @@
 # Frontend v2 - Planar Field Map and 2D Analysis Surfaces
 
-**Status:** Active production contract; implementation and qualification in progress
-**Date:** 2026-07-18
+**Status:** Active production contract; glass-over-viewport FEM/FDM redesign implemented (browser qualification pending)
+**Date:** 2026-11-24
 **Decision records:** `docs/adr/0016-center-viewport-tabbed-surfaces.md`,
 `docs/adr/0020-planar-field-map-and-monitor.md`,
 [`docs/adr/0080-planar-field-layers-crop-and-node-probe.md`](../../adr/0080-planar-field-layers-crop-and-node-probe.md)
@@ -20,16 +20,44 @@ This file is kept only as the numbered frontend-v2 spec entry for 2D analysis
 surfaces. Historical implementation details for the removed live WebGL module
 must be recovered from git history, not treated as current architecture.
 
-## 1. Lifecycle Contract
+## 1. Lifecycle Contract and Generalized Split Companion
 
-All heavy center surfaces mount through the `viewport-main` tab host. Only the
-active tab is mounted. Switching away from `viewport-3d` must unmount the 3D
-module instead of hiding it, which releases its R3F canvas, render loop,
-observers, and viewport-local resource subscriptions.
+All heavy center surfaces mount through the `viewport-main` tab host
+(`ViewportTabHost`). Each registered surface keeps at most one mounted instance.
+When no split companion is open, only the active tab is mounted; switching away
+from `viewport-3d` unmounts the 3D module instead of hiding it, releasing its
+R3F canvas, render loop, observers, and viewport-local resource subscriptions.
 
-Inactive tabs may keep lightweight manifest metadata and command definitions in
-the module registry, but they must not keep renderer instances, WebGL contexts,
-object URLs, animation frames, or viewport-specific resource hooks alive.
+`ViewportTabHost` also provides a generalized, resizable 50/50 **Split
+Companion** (`beside` or `below`, marked on the surface rail with
+`data-companion="true"`, a `--fm-hue-visualization` accent dot, orientation
+toggle, and close `×`). Beyond Analysis overlays, users can open:
+
+- **2D Field Map + Live Charts** (`field-map` + `live-charts`);
+- **3D View + Live Charts** (`viewport-3d` + `live-charts`);
+- **3D View + 2D Field Map** (`viewport-3d` + `field-map`);
+- **Analysis + 3D View** (`analysis-plots` + `viewport-3d`).
+
+`ViewportTabHost.model.ts` enforces the single-WebGL-context invariant
+(`.agents/instructions/frontend.md` §11): a module cannot pair with itself, and
+at most **one** active WebGL surface (`viewport-3d`) can ever be mounted across
+the primary and companion panes. The center surface rail uses frosted glass
+tokens (`--fm-glass-strong`, `--fm-raised-bg`, `--fm-glass-line`) and styles
+active triggers strictly from `[aria-selected="true"]` (never
+`[data-state="active"]`, which Radix Tooltips overwrite).
+
+During saved-results and time-snapshot playback (`WorkspaceDockLayout`),
+`viewport-main` continues to mount through `ViewportTabHost` rather than
+hardcoding `viewport-3d` alone, so `field-map` (2D View) seamlessly participates
+alongside `viewport-3d` (3D View). Standalone saved-folder playback without an
+active session scopes `ViewportTabHost` to the spatial playback surfaces
+(`viewport-3d`, `field-map`), while saved Study results inside an active session
+retain full access to all center surfaces.
+
+Inactive tabs (neither active nor companion) may keep lightweight manifest
+metadata and command definitions in the module registry, but they must not keep
+renderer instances, WebGL contexts, object URLs, animation frames, or
+viewport-specific resource hooks alive.
 
 ## 2. Mesh-quality cross-section compatibility resource
 
@@ -163,41 +191,76 @@ carrier for FDM and FEM.
 
 What is drawn is one ordered list of **field layers** (`planar.field_overlays`
 on the wire, ADR 0080 W2), at most `PLANAR_FIELD_LAYERS_MAX = 16`. Each layer
-owns its target (`monitor_target` "All objects", `airbox`, or one object or
-region), quantity, component, colormap, range, opacity and its pass flags
-`visible`, `raster_visible`, `vectors_visible`, `points_visible`,
-`mesh_visible`, `contours_visible`, `streamlines_visible`. With
-`planar.layer_model = layers` the base fields (`quantity_id`, `component`,
-`colormap`, `range`, `raster_opacity`, `view_scope`) are not drawn; the base
-sample only supplies `meta` (frame, section, cut-element count) and the mesh
-overlay when the mesh mask is on. A new session starts with one layer
-`all` (`m`, `hsl_direction`). The list, its editor and the per-object
+owns its target (`monitor_target` "All objects", `airbox`, `object`, `region`,
+FEM `mesh_part`, or multilayer FDM `layer` as published by session capabilities),
+quantity (both 3-component vector fields and 1-component scalar fields such as
+`e_ex`, `e_demag`, `e_tot`, and `phi`), component, colormap, range, opacity and
+its pass flags `visible`, `raster_visible`, `vectors_visible`, `points_visible`,
+`mesh_visible`, `contours_visible`, `streamlines_visible`. Scalar 1-component
+fields expose scalar colormap and range controls while cleanly disabling vector
+component selectors (`Dir | x | y | z`). With `planar.layer_model = layers`,
+`planar.field_overlays` is the single source of truth across rendering,
+keyboard component shortcuts (`V/X/Y/Z/M`), CSV export, and Line-Cut Profile
+sampling; the base sample only supplies `meta` (frame, section, cut-element
+count) and the mesh overlay when the mesh mask is on. A new session starts with
+one layer `all` (`m`, `hsl_direction`). The list, its editor and the per-object
 selection rule are specified in
 [23 §5](23-per-object-visualization-control.md#5-2d-extension); persisted
 `legacy` sessions migrate once as defined in ADR 0080.
 
-### 4.1 Layout, toolbar, direction colours and keyboard
+### 4.1 Glass-over-viewport layout, floating toolbar, aspect control, and FEM/FDM parity
 
 Plans: `docs/plans/active/viewport-2d-mumax-parity-2026-10-27/` (direction
-colours, glyphs, section metadata) and
+colours, glyphs, section metadata),
 [`docs/superpowers/plans/2026-11-12-viewport-2d-toolbar-layers-crop-node-inspect.md`](../../superpowers/plans/2026-11-12-viewport-2d-toolbar-layers-crop-node-inspect.md)
-(layout, toolbar, tools; ADR 0080).
+(layout, toolbar, tools; ADR 0080), and the 2026-11-24 glass-over-viewport 2D
+redesign.
 
-The 2D view has four zones:
+The 2D surface renders an **edge-to-edge full-bleed canvas stage**
+(`--fm-bg-viewport` with subtle grid backdrop and on-canvas physical rulers /
+scalebar / triad) with frosted glass HUD layers (`--fm-glass-strong`,
+`--fm-glass-backdrop`, `--fm-raised-bg`, `--fm-field-bg`) floating over the
+viewport — replacing opaque `--fm-bg-panel` toolbars and wasted external DOM
+axis gutters:
 
 | Zone | Content | Contract |
 |---|---|---|
-| A — toolbar (`PlanarToolbar`) | section-plane radiogroup, then icon buttons in four groups plus an overflow menu `⋯` | 34 px, one line, never wraps; overflow goes to a `DropdownMenu`; `role="toolbar"`, `aria-label="2D view tools"` |
-| B — surface | canvas with axes (`PlanarSurface`) and the tool overlay (`PlanarToolOverlay`, SVG) | renderer unchanged; Canvas 2D + worker (ADR 0020 decision 5) |
-| C — legend (`PlanarColorLegend`) | one compact card per visible field layer, overlaid bottom-left on the surface | hidden by `field-map.toggle-legend` (`planar.viewport_colorbar_visible`) |
-| D — status bar (`PlanarStatusBar`) | plane label, position slider with `‹ ›` steps, normal coordinate, cut-element count, cursor coordinates, zoom, crop chip with a clear button | 28 px; the slider commits `default_slice.position_fraction` once on release |
+| A — floating glass toolbar (`PlanarToolbar`) | active layer pill (`Dir \| x \| y \| z \| \|v\|`), plane `XY \| XZ \| YZ` (or clickable `PlanarMonitor` chip with `Show in 3D`), tool radiogroup, overlays popover/toggles (`Vectors`, `Streamlines`, `Mesh`, `Boundaries [FMCS v4]`, `Contours`, `Multislice`), `Aspect`, `Fit (F)`, and overflow `⋯` | zero `overflow: hidden` clipping; `@container` progressive collapse (`>= 820px` labels, `< 820px` icons + chevrons, `< 560px` secondary actions move into `⋯`); `role="toolbar"`, `aria-label="2D view tools"` |
+| B — full-bleed surface | canvas (`PlanarCompositionSurface`), tool overlay (`PlanarToolOverlay`, SVG), and interactive `PlanarMultisliceGrid` | Canvas 2D + workers (ADR 0020 decision 5); free pan/zoom across the entire stage; **Aspect mode (`1:1 \| 2× \| 5× \| 8× \| Fill`)** eliminates thin-film `XZ`/`YZ` sliver collapse and flags non-1:1 vertical scaling explicitly |
+| C — interactive glass legend (`PlanarColorLegend`) | scrollable stack of compact glass legend cards (`pointer-events: auto`), one per visible layer | clickable `min`/`max` editing, `Auto \| Sym \| Man` range modes, `+x / +y / −x / −y` axis labels on the `hsl_direction` color wheel; toggled by `field-map.toggle-legend` |
+| D — bottom glass slice scrubber (`PlanarStatusBar`) | adaptive FDM/FEM slice slider with `‹ ›` steps, 0 ms live cursor readout from decoded `localProbe`, adaptive SI coordinates (`nm / µm / mm / m`), zoom, crop chip with clear button, and FEM `>200k` segment truncation `--fm-degraded` badge | commits `default_slice.position_fraction` once on release; stays visible over loading and error states |
+| E — dockable Line-Cut Profile (`PlanarProfileChart`) | resizable bottom drawer inside the 2D stage reading the active `planar.field_overlays` layer | synced bidirectionally with the 2D canvas cursor; displays exact FEM `element_face` boundary crossings when available |
 
-A and D stay visible over loading and error states. There are no Quantity,
-Component, Scope, `Single layer | Average`, `Free section` controls and
-no text toggles (`Arrows`, `Lines`, `Mesh`, `Slices`) above the surface: what
-is displayed is edited per layer in the Inspector 2D tab (ADR 0080 U1–U4). The
-former `FieldMapToolbar` and `PlanarSectionStrip` are removed. The hover badge
-"No sample" is removed; D shows `—` when the cursor is outside the frame.
+#### Unified FEM & FDM parity in ONE UI tree
+
+Both discretizations share one component tree driven strictly by resource
+metadata (`stops_kind`, `mesh_overlay_descriptor`, `domain.data.grid`,
+`capabilities`):
+
+- **FDM (`FMFG v1`, `stops_kind = "fdm_cell_layers"`):** discrete layer readout
+  (`Layer i/N · z · dx × dy`), `Single | Slab Avg | Object slab` sampling pills,
+  native resolution presets (`1:1`, `1/2`, `1/4`) derived from
+  `domain.data.grid` via `resolvePlanarSectionGeometryFromMeta`, default
+  pixel-crisp `Nearest` raster smoothing, `fdm_cell_center` node probe
+  (`Cell #id`, `(i,j,k)`), and `Boundaries` toggle cleanly disabled with
+  `target_boundaries_unavailable` reason.
+- **FEM (`FMCS v4`, continuous or swept `layer_stops_m`):** continuous slice
+  slider (step `[`/`]` = `median_element_height`) with `cut_element_count`,
+  `FMCS v4` boundary mode (`Both | Boundary | Interior`), warning badge
+  (`--fm-degraded`) when `crossSectionCodec` truncates `>200_000` segments,
+  `Nodal Smooth | Flat / Nearest` raster shading (default `Nodal Smooth`),
+  `Node #id` probe with `in_plane_distance_m`, `normal_offset_m`, and dashed
+  off-plane projection ring, plus `element_face` ticks in Line-Cut Profile.
+- **Multi-level iso-contours & theme-aware halos:** `marchingSquares` renders
+  configurable multi-level contours (`3–15` levels, default `7`) with
+  theme-aware contrast halo; vector glyph halos in `planarRenderer.ts` adapt to
+  Catppuccin Mocha (dark) vs Latte (light).
+- **Modernized 2D Inspector (`PlanarVisualizationSection`):** `Field Layers`
+  and `Section Plane` open expanded by default (no double-collapsed wrapper and
+  no triple-duplicated `XY | XZ | YZ` selectors); continuous parameters use
+  sliders with tabular readouts (`--fm-field-bg` / `--fm-raised-bg`), visual
+  colormap gradient swatches, STIX Two Text symbols, and adaptive SI length
+  units (`nm / µm / mm / m`) instead of hardcoded `nm`.
 
 Toolbar group 0 — section plane (`role="radiogroup"`, `aria-label="Section
 plane"`, text items `XY | XZ | YZ` with `aria-checked`). Each item runs

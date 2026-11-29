@@ -19,6 +19,8 @@ import { planarWindowParams } from "@/kernel/resources/planarFieldResources";
 
 import { downloadPlanarBlob, downloadPlanarPng, planarExportFilename } from "./fieldMapExport";
 import { getRegisteredFieldMapCapture } from "./fieldMapCaptureRegistry";
+import { resolveActivePlanarFieldSpec } from "./model/activePlanarLayer";
+import { fieldMapDisplayStore } from "./model/fieldMapDisplayStore";
 import { planarScopeQuery } from "./model/fieldMapDataPlan";
 import { withStalePlanarCropCleared } from "./model/planarCropPatch";
 
@@ -252,14 +254,18 @@ export const fieldMapCommands: CommandContribution[] = Object.entries(
         kind: "monitor",
         monitorId: input.monitorId,
       };
+      const activeField = resolveActivePlanarFieldSpec(
+        planar,
+        fieldMapDisplayStore.getSnapshot().activeLayerId,
+      );
       const meta = await context.api.data.fields.planar.meta(
-        planar.quantity_id,
+        activeField.quantityId,
         source,
         {
-          component: planar.component,
+          component: activeField.component,
           resolution_x: planar.resolution.width,
           resolution_y: planar.resolution.height,
-          ...planarScopeQuery(planar.view_scope),
+          ...planarScopeQuery(activeField.viewScope),
         },
         requestOptions,
       );
@@ -336,20 +342,24 @@ export const fieldMapCommands: CommandContribution[] = Object.entries(
       if (!source) {
         return { message: "Planar source is unavailable.", status: "failed" };
       }
+      const activeField = resolveActivePlanarFieldSpec(
+        planar,
+        fieldMapDisplayStore.getSnapshot().activeLayerId,
+      );
       const query = {
-        component: planar.component,
+        component: activeField.component,
         include_mesh: planar.layers.mesh,
         quality: "export",
         resolution_x: planar.resolution.width,
         resolution_y: planar.resolution.height,
-        ...planarScopeQuery(planar.view_scope),
+        ...planarScopeQuery(activeField.viewScope),
         vector_budget: planar.resolution.vector_budget,
         // The crop belongs to the current source's plane; another monitor exports in full.
         ...(explicitMonitorExport ? {} : planarWindowParams(planar.crop)),
       };
       const [meta, monitor, png] = await Promise.all([
         context.api.data.fields.planar.meta(
-          planar.quantity_id,
+          activeField.quantityId,
           source,
           query,
           requestOptions,
@@ -358,7 +368,7 @@ export const fieldMapCommands: CommandContribution[] = Object.entries(
           ? context.api.model.planarMonitors.get(source.monitorId, requestOptions)
           : Promise.resolve(null),
         context.api.data.fields.planar.renderPng(
-          planar.quantity_id,
+          activeField.quantityId,
           source,
           query,
           requestOptions,
@@ -384,7 +394,7 @@ export const fieldMapCommands: CommandContribution[] = Object.entries(
             source.kind === "default"
               ? defaultPlanarExportLabel(planar, meta.frame.origin_m)
               : undefined,
-          quantityId: planar.quantity_id,
+          quantityId: activeField.quantityId,
           unit: planar.display_unit ?? meta.canonical_unit,
         }),
       );

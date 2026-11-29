@@ -1,3 +1,4 @@
+import type { AnalysisSourceCapabilities } from "@/kernel/analysis";
 import type {
   AnalysisResultDatasetSummaryResource,
   PostprocessingDefinition,
@@ -23,6 +24,8 @@ import type { PinnedQuickChart } from "@/kernel/workspace/quickChartWorkspace";
 import type { ExplorerNode, ExplorerNodeStatus } from "../explorerTypes";
 import type { RuntimeResourceSnapshot } from "./runtimeExplorerSnapshot";
 export interface ExplorerTreeResources {
+  /** Optional pre-inspected Analyze source capabilities for living shortcuts. */
+  analysisCapabilities?: AnalysisSourceCapabilities | null;
   /** User-created Results nodes saved with the project (ADR 0054). */
   analysisDefinitions?: readonly PostprocessingDefinition[] | null;
   /** Typed results catalog of the current run; drives catalog-only families. */

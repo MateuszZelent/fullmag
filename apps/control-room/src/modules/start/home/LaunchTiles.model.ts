@@ -1,6 +1,6 @@
-import { FileCode2, FlaskConical, Grid3x3, Import, Triangle, type LucideIcon } from "lucide-react";
+import { ChartSpline, FileCode2, FlaskConical, Grid3x3, Import, Triangle, type LucideIcon } from "lucide-react";
 
-type TileTone = "fdm" | "fem" | "import" | "template" | "script";
+type TileTone = "fdm" | "fem" | "import" | "template" | "analyze" | "script";
 
 interface LaunchTile {
   readonly commandId: string;
@@ -63,6 +63,18 @@ export const LAUNCH_TILES: readonly LaunchTile[] = [
     name: "Import",
     shortcut: "Ctrl I",
     tone: "import",
+  },
+  {
+    commandId: "start.analyze",
+    description:
+      "Offline postprocessing — open an empty session, simulation folder, sweep batch, or .zarr / .h5 trajectory.",
+    foot: ".zarr · .h5 · folders",
+    icon: ChartSpline,
+    id: "analyze",
+    keys: "Control+Shift+A",
+    name: "Analyze Studio",
+    shortcut: "Ctrl ⇧ A",
+    tone: "analyze",
   },
   {
     commandId: "start.open-script",

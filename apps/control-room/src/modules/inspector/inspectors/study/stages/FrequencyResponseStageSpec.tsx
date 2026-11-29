@@ -44,6 +44,7 @@ import {
 import { useKernelStudyAuthoring } from "../../../panels/study/useConnectedStudyAuthoring";
 import {
   hasKernelResourceRuntime,
+  openStageResultInAnalyze,
   StageInitialStateRadixControl,
   StageLiveTelemetryPanel,
   StageSpecHost,
@@ -522,9 +523,14 @@ function FrequencyResponseStageInspectorPanelView({
                     )?.length,
                   )}
                   onPreviewResult={
-                    kernel?.savedResultsPlayback
+                    kernel
                       ? (result) =>
-                          kernel.savedResultsPlayback?.openStudyResult(result)
+                          openStageResultInAnalyze(kernel, result, "frequency_response", {
+                            calculation_mode: draft.calculationMode,
+                            ...(draft.kSamplingJson?.trim()
+                              ? { k_sampling: { kind: "k_grid" } }
+                              : {}),
+                          })
                       : undefined
                   }
                   sceneRevision={sceneRevision}
@@ -815,9 +821,15 @@ function FrequencyResponseStageInspectorPanelView({
               type: "custom",
               label: "Sweep solve status",
               wide: true,
-              render: () => (
+              render: ({ draft }) => (
                 <StageLiveTelemetryPanel
                   emptyDescription="Run this stage to solve the harmonic linear system across the configured frequency sweep."
+                  stageConfig={{
+                    calculation_mode: draft.calculationMode,
+                    ...(draft.kSamplingJson?.trim()
+                      ? { k_sampling: { kind: "k_grid" } }
+                      : {}),
+                  }}
                   stageModel={stageModel}
                 />
               ),

@@ -1,6 +1,17 @@
 import type { ChartDataPresentationState } from "./chartPresentationState";
-import type { ChartRenderModel } from "./chartRenderer";
+import type {
+  ChartAxisDomain,
+  ChartAxisSlot,
+  ChartDeltaCursors,
+  ChartPointSelectionPayload,
+  ChartRenderModel,
+  ChartStageMarker,
+  ChartYScaleMode,
+} from "./chartRenderer";
+import type { ChartColorName } from "./fullmagChartTokens";
 import type { ChartSeries } from "@/shared/domain/analysis/chartSeries";
+import type { ScalarTableChartSeries } from "@/shared/domain/analysis/scalarTableChart";
+import { resolveStageLabelForX } from "./chartAxisInteraction";
 
 export interface InteractiveChartSurfaceIdentity {
   ariaLabel: string;
@@ -14,6 +25,71 @@ export interface InteractiveChartSurfaceIdentity {
   provenance: NonNullable<ChartRenderModel["provenance"]>;
 }
 
+export interface ChartSeriesRenderModelOptions {
+  /** Global Y1 scale mode (`"linear" | "log"`). */
+  yScale?: ChartYScaleMode;
+  /** Optional per-axis Y scale overrides (`[y1Scale, y2Scale]`). */
+  yAxisScales?: readonly ChartYScaleMode[];
+  /** Enable Twin Y1 | Y2 visual layout & axis tags. */
+  twinY?: boolean;
+  /** Explicit per-series (keyed by series id or columnId/quantity) Y1 (0) / Y2 (1) axis assignment. */
+  seriesAxisMap?: Readonly<Record<string, ChartAxisSlot>>;
+  /** Explicit per-series color assignment (Catppuccin token name or palette index). */
+  seriesColorMap?: Readonly<Record<string, ChartColorName | number>>;
+  /** Optional physics symbol labels per series (e.g. `{ mz: "⟨m_z⟩" }`). */
+  seriesSymbolLabels?: Readonly<Record<string, string>>;
+  /** Optional emphasized series IDs/columnIds (2.0px stroke). */
+  emphasizedSeriesIds?: ReadonlySet<string> | readonly string[];
+  /** Custom Y1 / Y2 axis labels when Twin Y is enabled. */
+  y1Label?: string;
+  y2Label?: string;
+  /** Explicit X / Y1 / Y2 domain bounds in canonical SI units. */
+  xDomain?: ChartAxisDomain | null;
+  y1Domain?: ChartAxisDomain | null;
+  y2Domain?: ChartAxisDomain | null;
+  /** Stage boundary hairlines. */
+  stageMarkers?: readonly ChartStageMarker[];
+  /** Synchronized A/B delta measurement cursors. */
+  deltaCursors?: ChartDeltaCursors | null;
+  /** Hovered series ID to highlight/isolate cleanly without glow. */
+  highlightedSeriesId?: string | null;
+  /** Enable subtle area fill for single-series line charts (default: true). */
+  singleSeriesAreaFill?: boolean;
+  /** Hide X-axis tick labels (stacked multi-pane layouts). */
+  hideXLabels?: boolean;
+}
+
+function lookupSeriesOverride<T>(
+  map: Readonly<Record<string, T>> | undefined,
+  item: ChartSeries,
+): T | undefined {
+  if (!map) return undefined;
+  if (item.id in map) return map[item.id];
+  if (item.columnId && item.columnId in map) return map[item.columnId];
+  if (item.quantity in map) return map[item.quantity];
+  return undefined;
+}
+
+function isSeriesEmphasized(
+  emphasized: ReadonlySet<string> | readonly string[] | undefined,
+  item: ChartSeries,
+): boolean {
+  if (!emphasized) return false;
+  if (Array.isArray(emphasized)) {
+    return (
+      emphasized.includes(item.id) ||
+      (item.columnId ? emphasized.includes(item.columnId) : false) ||
+      emphasized.includes(item.quantity)
+    );
+  }
+  const set = emphasized as ReadonlySet<string>;
+  return (
+    set.has(item.id) ||
+    (item.columnId ? set.has(item.columnId) : false) ||
+    set.has(item.quantity)
+  );
+}
+
 export function chartSeriesRenderModel(
   series: readonly ChartSeries[],
   allSeries: readonly ChartSeries[],
@@ -21,8 +97,8 @@ export function chartSeriesRenderModel(
   xAxisLabel?: string,
   dataStatus?: string,
   presentation?: ChartDataPresentationState,
+  options?: ChartSeriesRenderModelOptions,
 ): ChartRenderModel {
-  const units = [...new Set(allSeries.map((item) => item.unit))].slice(0, 2);
   const allSeriesHaveSamples = allSeries.some((item) => item.points.length > 0);
   const xUnit =
     series.find((item) => item.xUnit)?.xUnit ??
@@ -32,6 +108,71 @@ export function chartSeriesRenderModel(
   allSeries.forEach((item, index) => {
     if (!colorIndexBySeriesId.has(item.id)) colorIndexBySeriesId.set(item.id, index);
   });
+
+  const hasExplicitAxisAssignment =
+    Boolean(options?.seriesAxisMap) ||
+    Boolean(options?.twinY) ||
+    allSeries.some(
+      (item) => (item as ScalarTableChartSeries).yAxisIndex !== undefined,
+    );
+
+  // Preserve ALL distinct unit families when no explicit Twin Y map is given (never silently drop 3rd unit).
+  const distinctUnits = [...new Set(allSeries.map((item) => item.unit))];
+  const resolveYAxis = (item: ChartSeries): number => {
+    if (hasExplicitAxisAssignment) {
+      const explicit =
+        lookupSeriesOverride(options?.seriesAxisMap, item) ??
+        (item as ScalarTableChartSeries).yAxisIndex;
+      if (explicit === 0 || explicit === 1) return explicit;
+      return Math.min(1, Math.max(0, distinctUnits.indexOf(item.unit)));
+    }
+    const unitIdx = distinctUnits.indexOf(item.unit);
+    return unitIdx >= 0 ? unitIdx : 0;
+  };
+
+  let yAxes: ChartRenderModel["yAxes"];
+  if (hasExplicitAxisAssignment) {
+    const axis0Series = allSeries.filter((item) => resolveYAxis(item) === 0);
+    const axis1Series = allSeries.filter((item) => resolveYAxis(item) === 1);
+    const hasY2Series = axis1Series.length > 0 || Boolean(options?.twinY);
+    const y1Unit = axis0Series[0]?.unit ?? distinctUnits[0] ?? "";
+    const y2Unit = axis1Series[0]?.unit ?? axis0Series[0]?.unit ?? distinctUnits[1] ?? "";
+    yAxes = [
+      {
+        label: options?.y1Label ?? quantityLabelForUnit(y1Unit, axis0Series.length > 0 ? axis0Series : allSeries),
+        unit: y1Unit,
+        ...(options?.yAxisScales?.[0] ?? options?.yScale ? { scale: options?.yAxisScales?.[0] ?? options?.yScale } : {}),
+        ...(options?.y1Domain ? { domain: options.y1Domain } : {}),
+      },
+      ...(hasY2Series
+        ? [{
+            label: options?.y2Label ?? quantityLabelForUnit(y2Unit, axis1Series.length > 0 ? axis1Series : allSeries),
+            unit: y2Unit,
+            ...(options?.yAxisScales?.[1] ? { scale: options.yAxisScales[1] } : {}),
+            ...(options?.y2Domain ? { domain: options.y2Domain } : {}),
+          }]
+        : []),
+    ];
+  } else {
+    yAxes = (distinctUnits.length > 0 ? distinctUnits : [""]).map((unit, idx) => ({
+      label:
+        idx === 0 && options?.y1Label
+          ? options.y1Label
+          : idx === 1 && options?.y2Label
+            ? options.y2Label
+            : quantityLabelForUnit(unit, allSeries),
+      unit,
+      ...(options?.yAxisScales?.[idx] ?? (idx === 0 ? options?.yScale : undefined)
+        ? { scale: options?.yAxisScales?.[idx] ?? (idx === 0 ? options?.yScale : undefined) }
+        : {}),
+      ...(idx === 0 && options?.y1Domain
+        ? { domain: options.y1Domain }
+        : idx === 1 && options?.y2Domain
+          ? { domain: options.y2Domain }
+          : {}),
+    }));
+  }
+
   const status = renderStatusForPresentation(
     presentation,
     dataStatus,
@@ -41,16 +182,27 @@ export function chartSeriesRenderModel(
     ariaLabel: surface.ariaLabel,
     key: surface.chartId,
     provenance: surface.provenance,
-    series: series.map((item, visibleIndex) => ({
-      colorIndex: colorIndexBySeriesId.get(item.id) ?? visibleIndex,
-      id: item.id,
-      kind: item.kind ?? "line",
-      label: item.label || item.quantity,
-      points: item.points,
-      selectable: item.selectable,
-      unit: item.unit,
-      yAxis: Math.max(0, units.indexOf(item.unit)),
-    })),
+    series: series.map((item, visibleIndex) => {
+      const colorOverride = lookupSeriesOverride(options?.seriesColorMap, item);
+      const symbolLabel = lookupSeriesOverride(options?.seriesSymbolLabels, item);
+      const emphasized = isSeriesEmphasized(options?.emphasizedSeriesIds, item);
+      return {
+        colorIndex:
+          typeof colorOverride === "number"
+            ? colorOverride
+            : (colorIndexBySeriesId.get(item.id) ?? visibleIndex),
+        ...(typeof colorOverride === "string" ? { colorToken: colorOverride } : {}),
+        ...(symbolLabel ? { symbolLabel } : {}),
+        ...(emphasized ? { emphasized: true } : {}),
+        id: item.id,
+        kind: item.kind ?? "line",
+        label: item.label || item.quantity,
+        points: item.points,
+        selectable: item.selectable,
+        unit: item.unit,
+        yAxis: resolveYAxis(item),
+      };
+    }),
     status,
     statusMessage: presentationMessage(
       presentation,
@@ -59,11 +211,51 @@ export function chartSeriesRenderModel(
       dataStatus,
       surface.presentationCopy,
     ),
-    xAxis: { label: xAxisLabel ?? "x", unit: xUnit },
-    yAxes: (units.length > 0 ? units : [""]).map((unit) => ({
-      label: quantityLabelForUnit(unit, allSeries),
-      unit,
-    })),
+    xAxis: {
+      label: xAxisLabel ?? "x",
+      unit: xUnit,
+      ...(options?.xDomain ? { domain: options.xDomain } : {}),
+    },
+    yAxes,
+    ...(options?.yScale ? { yScale: options.yScale } : {}),
+    ...(options?.twinY !== undefined ? { twinY: options.twinY } : {}),
+    ...(options?.xDomain ? { xDomain: options.xDomain } : {}),
+    ...(options?.y1Domain ? { y1Domain: options.y1Domain } : {}),
+    ...(options?.y2Domain ? { y2Domain: options.y2Domain } : {}),
+    ...(options?.stageMarkers ? { stageMarkers: options.stageMarkers } : {}),
+    ...(options?.deltaCursors ? { deltaCursors: options.deltaCursors } : {}),
+    ...(options?.highlightedSeriesId !== undefined
+      ? { highlightedSeriesId: options.highlightedSeriesId }
+      : {}),
+    ...(options?.singleSeriesAreaFill !== undefined
+      ? { singleSeriesAreaFill: options.singleSeriesAreaFill }
+      : {}),
+    ...(options?.hideXLabels !== undefined ? { hideXLabels: options.hideXLabels } : {}),
+  };
+}
+
+export function chartPointSelectionFromEChartsClick(
+  event: unknown,
+  chartSeries: readonly ChartSeries[],
+  stageMarkers?: readonly ChartStageMarker[],
+): ChartPointSelectionPayload | null {
+  const hit = chartPointFromEChartsClick(event, chartSeries);
+  if (!hit) return null;
+  const series = chartSeries.find((candidate) => candidate.id === hit.seriesId);
+  const point = series?.points[hit.pointIndex];
+  if (!series || !point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+    return null;
+  }
+  return {
+    xSI: point.x,
+    ySI: point.y,
+    unit: series.unit,
+    xUnit: series.xUnit,
+    seriesId: series.id,
+    seriesLabel: series.label || series.quantity,
+    pointIndex: hit.pointIndex,
+    rowIndex: point.rowIndex,
+    stageLabel: resolveStageLabelForX(point.x, stageMarkers),
   };
 }
 

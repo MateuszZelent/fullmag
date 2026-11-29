@@ -5,7 +5,7 @@ import type { PlanarFieldMetaResource, PlanarFieldQuery, PlanarFieldSource } fro
 import { decodeFieldVector } from "@/kernel/api/codecs";
 import {
   planarFieldQueryFromMeta, planarWindowFromQuery, usePlanarFieldMetaResource, usePlanarMaskResource,
-  usePlanarScalarResource, usePlanarVectorResource,
+  usePlanarMeshOverlayResource, usePlanarScalarResource, usePlanarVectorResource,
 } from "@/kernel/resources/planarFieldResources";
 import { useSessionScopedResourceKey } from "@/kernel/resources/useSessionScopedResourceKey";
 import { useSessionStatusSelector } from "@/kernel/resources/useSessionStatus";
@@ -17,6 +17,7 @@ import { alignPlanarFieldFrames, isPlanarWindowMissError, overlayPlanarWindow, p
 import { planarScopeQuery } from "../model/fieldMapDataPlan";
 import { PlanarSurface } from "../renderer/PlanarSurface";
 import { PlanarCompositionBuffers } from "./PlanarCompositionBuffers";
+import type { PlanarColorRangeMode, PlanarColorRangeUpdate } from "./PlanarColorLegend";
 import { planarCompositionLayers, type LayerPasses } from "./PlanarCompositionSurface.model";
 
 type Props = Omit<ComponentProps<typeof PlanarSurface>, "fieldOverlayContent"> & {
@@ -28,6 +29,8 @@ type Props = Omit<ComponentProps<typeof PlanarSurface>, "fieldOverlayContent"> &
   vectorBudget?: number;
   targetLabels?: Readonly<Record<string, string>>;
   renderBaseLegend?: (model: FieldMapRenderModel, meta: PlanarFieldMetaResource) => ReactNode;
+  onLayerRangeChange?: (layerId: string, next: PlanarColorRangeUpdate) => void;
+  onLayerColormapChange?: (layerId: string, colormap: string) => void;
   /**
    * Whole-view masks (`planar.layers`, ADR 0080 W5). A pass is drawn when the
    * mask AND the layer flag are on; omitted, every layer flag applies as is.
@@ -43,6 +46,7 @@ const ALL_MASKS_ON: PlanarLayerState = {
 /** One surface and one bounded atomic frame for independently requested fields. */
 export function PlanarCompositionSurface({
   active, baseMeta, baseQuery, source, profiles, renderBaseLegend, vectorBudget = 2000, targetLabels,
+  onLayerRangeChange, onLayerColormapChange,
   viewMasks = ALL_MASKS_ON, ...surface
 }: Props) {
   const store = useMemo(() => createPlanarCompositionFrameStore(), []);
@@ -51,6 +55,14 @@ export function PlanarCompositionSurface({
   const terminal = useSessionStatusSelector((status) => status.data?.lifecycle.solver === "completed", { enabled: active });
   const drawn = useMemo(() => planarCompositionLayers(profiles, viewMasks), [profiles, viewMasks]);
   const enabledProfiles = useMemo(() => drawn.map(({ profile }) => profile), [drawn]);
+  const layerRangeModes = useMemo(() => {
+    const map: Record<string, PlanarColorRangeMode> = {};
+    for (const profile of profiles) {
+      const mode = profile.range?.mode;
+      map[profile.id] = mode === "manual" || mode === "symmetric" ? mode : "auto";
+    }
+    return map;
+  }, [profiles]);
   const key = useMemo(() => JSON.stringify([
     sessionKey, source, baseQuery.snapshot_id, baseQuery.stage_id, baseMeta.scene_revision,
     baseMeta.generation_id, baseMeta.quantity_id, baseMeta.component,
@@ -70,6 +82,7 @@ export function PlanarCompositionSurface({
       active={active}
       baseMeta={baseMeta}
       baseQuery={baseQuery}
+      boundariesEnabled={viewMasks.boundaries}
       key={profile.id}
       passes={passes}
       profile={profile}
@@ -80,6 +93,9 @@ export function PlanarCompositionSurface({
     />)}
     <PlanarCompositionBuffers
       frame={frame}
+      layerRangeModes={layerRangeModes}
+      onLayerColormapChange={onLayerColormapChange}
+      onLayerRangeChange={onLayerRangeChange}
       scopeKey={JSON.stringify([sessionKey, baseMeta.generation_id, baseMeta.scene_revision])}
       payloadPending={pending}
       surfaceProps={surface}
@@ -103,10 +119,10 @@ function useValueStable<T>(value: T): T {
 }
 
 function PlanarOverlayLoader({
-  active, baseMeta: baseMetaInput, baseQuery: baseQueryInput, source: sourceInput,
+  active, baseMeta: baseMetaInput, baseQuery: baseQueryInput, boundariesEnabled, source: sourceInput,
   passes: passesInput, profile: profileInput, requestKey, store, vectorBudget,
 }: {
-  active: boolean; baseMeta: PlanarFieldMetaResource; baseQuery: PlanarFieldQuery; passes: LayerPasses;
+  active: boolean; baseMeta: PlanarFieldMetaResource; baseQuery: PlanarFieldQuery; boundariesEnabled: boolean; passes: LayerPasses;
   source: PlanarFieldSource; profile: PlanarFieldOverlay; requestKey: string; store: PlanarCompositionFrameStore; vectorBudget: number;
 }) {
   const passes = useValueStable(passesInput);
@@ -115,6 +131,9 @@ function PlanarOverlayLoader({
   const baseQuery = useValueStable(baseQueryInput);
   const baseMeta = useValueStable(baseMetaInput);
   const needsVectors = passes.vectors || passes.streamlines || (passes.raster && isDirectionColormap(profile.colormap));
+  // 2D-11: subdomain/airbox layers request their own mesh overlay when mesh is
+  // enabled for them (`monitor_target` already gets whole-domain mesh on base).
+  const needsOverlayMesh = passes.mesh && profile.view_scope.kind !== "monitor_target";
   // The crop window is sampled at crop resolution for every layer, in the
   // layer's own frame. Until that frame's offset to the base is known, the
   // layer is requested without a window to learn it (the frame origin does
@@ -138,9 +157,9 @@ function PlanarOverlayLoader({
     ...(source.kind === "default" ? { position_m: planarPhysicalPosition(baseMeta) } : {}),
     quality: baseQuery.quality, resolution_x: baseQuery.resolution_x, resolution_y: baseQuery.resolution_y,
     snapshot_id: baseQuery.snapshot_id, stage_id: baseQuery.stage_id,
-    include_mesh: false, vector_budget: needsVectors ? Math.max(1, vectorBudget) : 0,
+    include_mesh: needsOverlayMesh, vector_budget: needsVectors ? Math.max(1, vectorBudget) : 0,
     ...overlayWindow,
-  }), [profile.component, profile.view_scope, source.kind, baseMeta, baseQuery, needsVectors, vectorBudget, overlayWindow]);
+  }), [profile.component, profile.view_scope, source.kind, baseMeta, baseQuery, needsOverlayMesh, needsVectors, vectorBudget, overlayWindow]);
   const meta = usePlanarFieldMetaResource(profile.quantity_id, source, query, { enabled: active });
   // The layer frame offset is learned from the layer's own metadata (render-
   // time state adjustment: the next query depends on it, no effect needed).
@@ -160,6 +179,7 @@ function PlanarOverlayLoader({
   const scalar = usePlanarScalarResource(profile.quantity_id, source, canonical ?? query, { enabled: payloadEnabled });
   const mask = usePlanarMaskResource(profile.quantity_id, source, canonical ?? query, { enabled: payloadEnabled });
   const vectors = usePlanarVectorResource(profile.quantity_id, source, canonical ?? query, { enabled: payloadEnabled && needsVectors });
+  const meshOverlay = usePlanarMeshOverlayResource(profile.quantity_id, source, canonical ?? query, { enabled: payloadEnabled && needsOverlayMesh });
   const candidate = useMemo<{ frame: PlanarLayerFrame | null; error: string | null; empty?: true }>(() => {
     if (parsed && !parsed.ok) return { frame: null, error: parsed.error.message };
     const failure = meta.error ?? scalar.error ?? mask.error ?? (needsVectors ? vectors.error : null);
@@ -167,8 +187,9 @@ function PlanarOverlayLoader({
     if (failure) return { frame: null, error: `Field layer ${profile.quantity_id}: ${failure.message}` };
     // The full-frame sample only teaches the frame offset; it is not drawn.
     if (learning) return { frame: null, error: null };
+    const meshSettled = !needsOverlayMesh || meshOverlay.status === "ready" || meshOverlay.status === "stale" || meshOverlay.status === "error";
     if (!meta.data || meta.status !== "ready" || scalar.status !== "ready" || !scalar.data ||
-        mask.status !== "ready" || !mask.data || (needsVectors && (vectors.status !== "ready" || !vectors.data))) {
+        mask.status !== "ready" || !mask.data || !meshSettled || (needsVectors && (vectors.status !== "ready" || !vectors.data))) {
       return { frame: null, error: null };
     }
     try {
@@ -180,14 +201,31 @@ function PlanarOverlayLoader({
         return { frame: null, error: "Field layer payload does not match its canonical sample resolution." };
       }
       const frame = planarMetaFrame(meta.data);
+      const overlayMeshDescriptor = meta.data.mesh_overlay_descriptor
+        ? {
+            available: meta.data.mesh_overlay_descriptor.available,
+            boundaryClassification: meta.data.mesh_overlay_descriptor.boundary_classification,
+            codec: meta.data.mesh_overlay_descriptor.codec,
+            geometrySource: meta.data.mesh_overlay_descriptor.geometry_source,
+          }
+        : undefined;
       const model = buildFieldMapRenderModel({
         bounds: meta.data.frame.bounds_uv_m as [number, number, number, number],
         canonicalUnit: meta.data.canonical_unit, colormap: profile.colormap, component: profile.component,
         frame, layers: {
-          contours: passes.contours, mesh: false, points: passes.points, probes: false,
-          raster: passes.raster, streamlines: passes.streamlines, vectors: passes.vectors,
+          boundaries: needsOverlayMesh && boundariesEnabled,
+          contours: passes.contours,
+          mesh: needsOverlayMesh && Boolean(meshOverlay.data),
+          points: passes.points,
+          probes: false,
+          raster: passes.raster,
+          streamlines: passes.streamlines,
+          vectors: passes.vectors,
         },
-        mask: occupancy, range: normalizePlanarColorRange(profile.range), rasterOpacity: profile.raster_opacity,
+        mask: occupancy,
+        meshOverlay: needsOverlayMesh ? meshOverlay.data : null,
+        meshOverlayDescriptor: overlayMeshDescriptor,
+        range: normalizePlanarColorRange(profile.range), rasterOpacity: profile.raster_opacity,
         resolution: meta.data.resolution as [number, number], sampleIdentity: meta.data.etag, scalar: values,
         vectors: worldVectors ? projectPlanarVectors(worldVectors, frame) : null, worldVectors,
         vectorBudget, vectorScale: profile.vector_style.scale,
@@ -200,6 +238,7 @@ function PlanarOverlayLoader({
     }
   }, [parsed, meta.data, meta.status, meta.error, scalar.data, scalar.status, scalar.error,
     mask.data, mask.status, mask.error, vectors.data, vectors.status, vectors.error,
+    meshOverlay.data, meshOverlay.status, boundariesEnabled, needsOverlayMesh,
     needsVectors, passes, profile, vectorBudget, windowed, learning]);
   const publish = useCallback(() => candidate.empty
     ? store.acceptEmpty(requestKey, profile.id)

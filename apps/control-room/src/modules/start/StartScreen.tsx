@@ -2,7 +2,9 @@
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
+import { ANALYZE_VIEWPORT_MODULE_ID } from "@/kernel/analysis";
 import { createCommandContext } from "@/kernel/commands/commandContext";
+import { analyzeSessionTabs } from "@/kernel/layout/analyzeSessionTabs";
 import { homeView } from "@/kernel/layout/homeView";
 import { instanceTabs, useEmbeddedInstanceTab } from "@/kernel/layout/instanceTabs";
 import { useInstanceDiscovery } from "@/kernel/resources/instanceDiscoveryResources";
@@ -23,7 +25,6 @@ import {
   SheetTrigger,
 } from "@/shared/ui/Sheet";
 
-import { OpenSavedRunForm } from "./OpenSavedRunForm";
 import { HomeSection } from "./home/HomeSection";
 import { LAUNCH_TILES } from "./home/LaunchTiles.model";
 import { ProjectInspector } from "./inspector/ProjectInspector";
@@ -52,6 +53,7 @@ import { StartRail } from "./rail/StartRail";
 import { useStartPreferences } from "./model/useStartPreferences";
 import { StartStatusBar } from "./ui/StartStatusBar";
 import { AboutSection } from "./sections/AboutSection";
+import { AnalyzeSection } from "./sections/AnalyzeSection";
 import { DocsSection } from "./sections/DocsSection";
 import { ImportSection } from "./sections/ImportSection";
 import { LearnSection } from "./sections/LearnSection";
@@ -399,20 +401,24 @@ export function StartScreen({ kernel }: ModuleProps) {
   };
 
   const openSavedPlayback = async (item: ApiWorkspaceItem): Promise<string | null> => {
-    const result = await kernel.commands.execute(
-      "workspace.open-results-folder",
-      createCommandContext("inspector", kernel, {
-        feedback: "local",
-        input: { itemId: item.id, name: item.name },
-        sessionScopeKey: null,
-        sourceDetail: "start-screen",
-      }),
-    );
-    if (result.status === "completed") {
-      homeView.close();
-      return null;
-    }
-    return result.message ?? `Could not open saved playback for ${item.name}.`;
+    analyzeSessionTabs.openNew({
+      mode: "standalone-folder",
+      title: item.name,
+      initialAnalysisState: {
+        activeSource: {
+          kind: "saved-run",
+          id: `saved-run:workspace-item:${item.id}`,
+          runId: item.id,
+          workspaceItemId: item.id,
+          folderPath: item.path,
+          label: item.name,
+        },
+        activeModuleId: "analysis.runs",
+      },
+    });
+    kernel.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
+    kernel.layout.setFocusedSlot("viewport-main");
+    return null;
   };
 
   const selectedScript =
@@ -581,7 +587,6 @@ export function StartScreen({ kernel }: ModuleProps) {
           </div>
         ) : null}
         <div className="fm-start__content-inner">
-          {section === "home" ? <OpenSavedRunForm kernel={kernel} /> : null}
           {section === "home" ? (
             <HomeSection
               browseDisabledReason={browseDisabledReason}
@@ -619,6 +624,8 @@ export function StartScreen({ kernel }: ModuleProps) {
               openDisabledReason={browseDisabledReason}
               stlWorkspaceState={stlWorkspaceState}
             />
+          ) : section === "analyze" ? (
+            <AnalyzeSection kernel={kernel} />
           ) : section === "docs" ? (
             <DocsSection />
           ) : section === "learn" ? (

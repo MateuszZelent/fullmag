@@ -1,0 +1,350 @@
+"use client";
+
+import { useState, type JSX } from "react";
+import { Atom, Download, GitCompare, Layers } from "lucide-react";
+
+import {
+  analysisContextStore,
+  derivedDatasetRegistry,
+  useAnalysisContextSelector,
+  type ActiveResultFieldPlane,
+  type AnalyzeModulePanelProps,
+  type AnalyzeRightToolPanelDescriptor,
+  type AnalyzeSplitMode,
+} from "@/kernel/analysis";
+import type { ModeScalarRepresentation } from "@/shared/domain/analysis/modeDiagnostics";
+import { Badge } from "@/shared/ui/Badge";
+import { Button } from "@/shared/ui/Button";
+import { Input } from "@/shared/ui/Input";
+import { SegmentedControl } from "@/shared/ui/SegmentedControl";
+import { Switch } from "@/shared/ui/Switch";
+import { eigensolveBulkModeLoader } from "../bulkModeLoader";
+import {
+  formatEigenNumber,
+  generateEigensolvePythonSnippet,
+  resolveEigensolveBundle,
+  type StiffnessDisplayUnit,
+} from "../eigensolveModel";
+import { eigensolveModuleStore, useEigensolveSelector } from "../eigensolveStore";
+
+function ModeStiffnessToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const stiffnessUnit = useEigensolveSelector((s) => s.stiffnessUnit);
+  const allowClientStiffnessEstimate = useEigensolveSelector((s) => s.allowClientStiffnessEstimate);
+  const material = useEigensolveSelector((s) => s.material);
+
+  return (
+    <div style={{ display: "grid", gap: "var(--fm-space-3)", padding: "var(--fm-space-3)", minInlineSize: 0 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Mode &amp; Stiffness</strong>
+        <Badge variant={allowClientStiffnessEstimate ? "warning" : "secondary"}>
+          {allowClientStiffnessEstimate ? "APPROXIMATE (Client)" : "SOLVER ONLY"}
+        </Badge>
+      </div>
+
+      <SegmentedControl<StiffnessDisplayUnit>
+        aria-label="Stiffness display unit"
+        options={[
+          { label: "GHz", value: "GHz" },
+          { label: "mT", value: "mT" },
+        ]}
+        value={stiffnessUnit}
+        onValueChange={(next) => eigensolveModuleStore.patchState({ stiffnessUnit: next })}
+      />
+
+      <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--fm-font-size-xs)" }}>
+        <span>Allow APPROXIMATE (Client) stiffness</span>
+        <Switch
+          checked={allowClientStiffnessEstimate}
+          onCheckedChange={(v) => eigensolveModuleStore.patchState({ allowClientStiffnessEstimate: v })}
+        />
+      </label>
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
+        <label style={{ display: "grid", gap: 4 }}>
+          <span>M_s (kA/m)</span>
+          <Input
+            type="number"
+            value={Math.round(material.Ms / 1e3)}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v) && v > 0) eigensolveModuleStore.patchMaterial({ Ms: v * 1e3 });
+            }}
+          />
+        </label>
+        <label style={{ display: "grid", gap: 4 }}>
+          <span>μ₀H₀ (mT)</span>
+          <Input
+            type="number"
+            value={material.H0_mT}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v) && v >= 0) eigensolveModuleStore.patchMaterial({ H0_mT: v });
+            }}
+          />
+        </label>
+        <label style={{ display: "grid", gap: 4 }}>
+          <span>Gilbert α</span>
+          <Input
+            type="number"
+            step="0.001"
+            value={material.alpha}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v) && v > 0) eigensolveModuleStore.patchMaterial({ alpha: v });
+            }}
+          />
+        </label>
+        <label style={{ display: "grid", gap: 4 }}>
+          <span>D_int (mJ/m²)</span>
+          <Input
+            type="number"
+            step="0.1"
+            value={material.D_int_mJpm2}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v)) eigensolveModuleStore.patchMaterial({ D_int_mJpm2: v });
+            }}
+          />
+        </label>
+      </div>
+    </div>
+  );
+}
+
+function OverlapCompareToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
+  const maxBytesCap = useEigensolveSelector((s) => s.maxBytesCap);
+  const comparePairIds = useEigensolveSelector((s) => s.comparePairIds);
+  const stats = eigensolveBulkModeLoader.stats();
+
+  return (
+    <div style={{ display: "grid", gap: "var(--fm-space-3)", padding: "var(--fm-space-3)", minInlineSize: 0 }}>
+      <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Overlap &amp; A/B (Call E LRU)</strong>
+
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
+        <label style={{ display: "grid", gap: 4 }}>
+          <span>Max Modes Cap</span>
+          <Input
+            type="number"
+            min={2}
+            max={128}
+            value={maxModesCap}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v) && v >= 2) {
+                eigensolveModuleStore.patchState({ maxModesCap: Math.floor(v) });
+                eigensolveBulkModeLoader.configureCaps({ maxModes: Math.floor(v) });
+              }
+            }}
+          />
+        </label>
+        <label style={{ display: "grid", gap: 4 }}>
+          <span>Max Memory (MB)</span>
+          <Input
+            type="number"
+            min={4}
+            max={2048}
+            value={Math.round(maxBytesCap / (1024 * 1024))}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              if (Number.isFinite(v) && v >= 4) {
+                const bytes = Math.floor(v) * 1024 * 1024;
+                eigensolveModuleStore.patchState({ maxBytesCap: bytes });
+                eigensolveBulkModeLoader.configureCaps({ maxBytes: bytes });
+              }
+            }}
+          />
+        </label>
+      </div>
+
+      <div style={{ fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)", fontVariantNumeric: "tabular-nums" }}>
+        Cached vectors: {stats.entryCount} / {stats.maxModes} (
+        {formatEigenNumber(stats.usedBytes / (1024 * 1024), 2, "MB")})
+      </div>
+
+      {comparePairIds && (
+        <div style={{ fontSize: "var(--fm-font-size-xs)" }}>
+          Active Compare A vs B: <strong>{comparePairIds[0]}</strong> ↔ <strong>{comparePairIds[1]}</strong>
+        </div>
+      )}
+
+      <Button
+        size="sm"
+        variant="secondary"
+        onClick={() => {
+          eigensolveBulkModeLoader.clear();
+          eigensolveModuleStore.patchState({ bulkLoadProgress: null });
+        }}
+      >
+        Evict Cached Mode Vectors
+      </Button>
+    </div>
+  );
+}
+
+function EigensolveModeToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const activeField = useAnalysisContextSelector((s) => s.activeResultFieldRef);
+  const splitMode = useAnalysisContextSelector((s) => s.splitMode);
+
+  return (
+    <div style={{ display: "grid", gap: "var(--fm-space-3)", padding: "var(--fm-space-3)", minInlineSize: 0 }}>
+      <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>2D / 3D Spatial Mode</strong>
+
+      <SegmentedControl<AnalyzeSplitMode>
+        aria-label="Master detail split mode"
+        options={[
+          { label: "Solo", value: "solo" },
+          { label: "+ 2D", value: "split-2d" },
+          { label: "+ 3D", value: "split-3d" },
+          { label: "A vs B", value: "compare-ab" },
+        ]}
+        value={splitMode}
+        onValueChange={(next) => analysisContextStore.setSplitMode(next)}
+      />
+
+      {activeField ? (
+        <div style={{ display: "grid", gap: "var(--fm-space-2)", fontSize: "var(--fm-font-size-xs)" }}>
+          <div>Active Mode: {activeField.label}</div>
+          <SegmentedControl<ModeScalarRepresentation>
+            aria-label="Mode scalar representation"
+            options={[
+              { label: "|m̃|", value: "amplitude" },
+              { label: "φ", value: "phase" },
+              { label: "Re", value: "phasor" },
+              { label: "s₃", value: "chirality" },
+            ]}
+            value={activeField.representation}
+            onValueChange={(representation) =>
+              analysisContextStore.setActiveResultFieldRef({ ...activeField, representation })
+            }
+          />
+          <SegmentedControl<ActiveResultFieldPlane>
+            aria-label="Slice plane"
+            options={[
+              { label: "XY", value: "xy" },
+              { label: "XZ", value: "xz" },
+              { label: "YZ", value: "yz" },
+            ]}
+            value={activeField.plane}
+            onValueChange={(plane) =>
+              analysisContextStore.setActiveResultFieldRef({ ...activeField, plane })
+            }
+          />
+          <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <span>Nodal lines</span>
+            <Switch
+              checked={activeField.showNodes}
+              onCheckedChange={(showNodes) =>
+                analysisContextStore.setActiveResultFieldRef({ ...activeField, showNodes })
+              }
+            />
+          </label>
+          <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <span>Precession arrows</span>
+            <Switch
+              checked={activeField.showArrows}
+              onCheckedChange={(showArrows) =>
+                analysisContextStore.setActiveResultFieldRef({ ...activeField, showArrows })
+              }
+            />
+          </label>
+        </div>
+      ) : (
+        <p style={{ margin: 0, fontSize: "var(--fm-font-size-xs)", color: "var(--fm-text-muted)" }}>
+          Click any mode thumbnail to inspect its 2D/3D spatial eigenmode profile.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function EigensolveExportToolPanel(_props: AnalyzeModulePanelProps): JSX.Element {
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource);
+  const activeDerivedDatasetId = useAnalysisContextSelector((s) => s.activeDerivedDatasetId);
+  const sortBy = useEigensolveSelector((s) => s.sortBy);
+  const selectedModeId = useEigensolveSelector((s) => s.selectedModeId);
+  const allowClientStiffnessEstimate = useEigensolveSelector((s) => s.allowClientStiffnessEstimate);
+  const material = useEigensolveSelector((s) => s.material);
+  const maxModesCap = useEigensolveSelector((s) => s.maxModesCap);
+  const maxBytesCap = useEigensolveSelector((s) => s.maxBytesCap);
+  const [copied, setCopied] = useState(false);
+
+  const bundle = resolveEigensolveBundle({
+    activeSource,
+    activeDerivedDatasetId,
+    registry: derivedDatasetRegistry,
+    loader: eigensolveBulkModeLoader,
+    sortBy,
+    selectedModeId,
+    allowClientStiffnessEstimate,
+    material,
+  });
+
+  const snippet = generateEigensolvePythonSnippet(
+    bundle.selectedMode,
+    maxModesCap,
+    maxBytesCap,
+  );
+
+  const handleCopy = () => {
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      void navigator.clipboard.writeText(snippet);
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <div style={{ display: "grid", gap: "var(--fm-space-3)", padding: "var(--fm-space-3)", minInlineSize: 0 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <strong style={{ fontSize: "var(--fm-font-size-sm)" }}>Export &amp; Python</strong>
+        <Button size="sm" variant="secondary" onClick={handleCopy}>
+          {copied ? "Copied" : "Copy Python"}
+        </Button>
+      </div>
+      <pre
+        style={{
+          margin: 0,
+          padding: "var(--fm-space-2)",
+          border: "1px solid var(--fm-border-default)",
+          borderRadius: "var(--fm-radius-md)",
+          background: "var(--fm-bg-canvas)",
+          color: "var(--fm-text-secondary)",
+          fontFamily: "var(--fm-font-mono)",
+          fontSize: 11,
+          overflowX: "auto",
+          maxHeight: 320,
+        }}
+      >
+        {snippet}
+      </pre>
+    </div>
+  );
+}
+
+export const EIGENSOLVE_RIGHT_TOOL_PANELS: readonly AnalyzeRightToolPanelDescriptor[] = [
+  {
+    id: "mode-stiffness",
+    label: "Mode & Stiffness",
+    icon: Atom,
+    Component: ModeStiffnessToolPanel,
+  },
+  {
+    id: "overlap-ab",
+    label: "Overlap & A/B",
+    icon: GitCompare,
+    Component: OverlapCompareToolPanel,
+  },
+  {
+    id: "mode-2d-3d",
+    label: "2D/3D Mode",
+    icon: Layers,
+    Component: EigensolveModeToolPanel,
+  },
+  {
+    id: "export-python",
+    label: "Export & Python",
+    icon: Download,
+    Component: EigensolveExportToolPanel,
+  },
+];

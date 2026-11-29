@@ -2163,7 +2163,7 @@ describe("frequencyDomainChartModels", () => {
     expect(context.classification?.kContext.kind).toBe("gamma");
   });
 
-  it("keeps a claimed response map unavailable without a typed map resource adapter", () => {
+  it("routes response_map as available when real map artifacts or resource keys are published", () => {
     const route = routeFrequencyDomainCalculationMode({
       artifacts: { response_map_v2_path: "response/map.v2.bin" },
       requested_execution: { calculation_mode: "response_map" },
@@ -2172,9 +2172,10 @@ describe("frequencyDomainChartModels", () => {
     expect(route).toMatchObject({
       mode: "response_map",
       primaryChart: "response-map",
-      status: "unavailable",
-      unavailableReason: "Typed response-map resource is not available in the current Analysis contract.",
+      status: "available",
+      unavailableReason: null,
     });
+    expect(route.supportingCharts).toEqual(["slice-1d", "ifc-2d"]);
   });
 
   it("does not treat response sweep artifacts as computed response maps", () => {
@@ -2191,9 +2192,62 @@ describe("frequencyDomainChartModels", () => {
         mode: "response_map",
         primaryChart: "response-map",
         status: "unavailable",
-        unavailableReason: "Typed response-map resource is not available in the current Analysis contract.",
+        unavailableReason: "response map artifact is missing",
       }),
     );
+  });
+
+  it("routes fmr_modal_driven as available when spectrum_v3 and driven sweep artifacts both exist", () => {
+    const route = routeFrequencyDomainCalculationMode({
+      artifacts: {
+        spectrum_v3_path: "eigen/spectrum.v3.json",
+        response_sweep_v2_path: "response/magnetic_response_sweep.v2.json",
+      },
+      requested_execution: { calculation_mode: "fmr_modal_driven" },
+    });
+    expect(route).toMatchObject({
+      mode: "fmr_modal_driven",
+      primaryChart: "comparison",
+      status: "available",
+      unavailableReason: null,
+    });
+  });
+
+  it("exposes separated chi'(f) and chi''(f) alongside |chi(f)| on response points and optional complex series", () => {
+    const resource = jsonResource({
+      points: [
+        {
+          frequency_hz: 9.5e9,
+          observable_id: "mx",
+          susceptibility_tensor: [[1, 2], [3, 4]],
+        },
+        {
+          frequency_hz: 10.0e9,
+          observable_id: "mx",
+          susceptibility_tensor: [[-0.5, 1.5], [-2.0, 5.0]],
+        },
+      ],
+      schema_version: "magnetic_response_sweep.v2",
+    });
+    const manifest = {
+      observables: [{ identity: "chi-xx", kind: "susceptibility", unit: "m/A" }],
+    };
+
+    const model = buildFrequencyResponseChartModel(resource, manifest, {
+      includeComplexSusceptibilitySeries: true,
+    });
+    expect(model.points[0]?.susceptibilityReal).toEqual([1, 3]);
+    expect(model.points[0]?.susceptibilityImag).toEqual([2, 4]);
+    expect(model.points[0]?.susceptibilityAbs?.[1]).toBeCloseTo(5, 6);
+
+    const chiRe = model.series.find((s) => s.quantity === "susceptibility-real");
+    const chiIm = model.series.find((s) => s.quantity === "susceptibility-imag");
+    const chiAbs = model.series.find((s) => s.quantity === "susceptibility-max-abs");
+    expect(chiRe?.points.map((p) => p.y)).toEqual([3, -2]);
+    expect(chiIm?.points.map((p) => p.y)).toEqual([4, 5]);
+    expect(chiAbs?.points[0]?.y).toBeCloseTo(5, 6);
+    expect(chiRe?.unit).toBe("m/A");
+    expect(chiIm?.unit).toBe("m/A");
   });
 
   it("routes dispersion_modal manifests to path_s dispersion charts", () => {

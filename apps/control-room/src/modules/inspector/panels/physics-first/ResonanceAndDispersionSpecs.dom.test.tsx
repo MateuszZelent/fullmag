@@ -1390,7 +1390,7 @@ describe("Task 24 — Physics-First Results, 2x Dispersion P0 fixes, 3D harmonic
       container,
       (el) =>
         el.tagName === "BUTTON" &&
-        (el.textContent ?? "").includes("Open in Analysis"),
+        (el.textContent ?? "").includes("Open in Analyze"),
     );
     expect(postOpenAnalysisBtn).not.toBeNull();
     await act(async () => {

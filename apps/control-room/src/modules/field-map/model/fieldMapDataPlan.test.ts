@@ -168,7 +168,7 @@ describe("field-map data plan", () => {
     expect(source).toContain("describePlanarError(sampleError)");
     // Scalar, mask, vectors, mesh overlay and line profile wait for the
     // canonical sample; node probes replay each layer's canonical meta links.
-    expect(source.match(/canonicalSampleReady/g)).toHaveLength(6);
+    expect(source.match(/canonicalSampleReady/g)).toHaveLength(7);
     expect(source).toContain("planarFieldQueryFromMeta(plan.quantityId, plan.source, sample.meta)");
   });
 

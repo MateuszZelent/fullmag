@@ -41,6 +41,7 @@ import {
 import { useKernelStudyAuthoring } from "../../../panels/study/useConnectedStudyAuthoring";
 import {
   hasKernelResourceRuntime,
+  openStageResultInAnalyze,
   StageInitialStateRadixControl,
   StageLiveTelemetryPanel,
   StageSpecHost,
@@ -483,9 +484,12 @@ function EigenmodesStageInspectorPanelView({
                     )?.length,
                   )}
                   onPreviewResult={
-                    kernel?.savedResultsPlayback
+                    kernel
                       ? (result) =>
-                          kernel.savedResultsPlayback?.openStudyResult(result)
+                          openStageResultInAnalyze(kernel, result, "eigenmodes", {
+                            calculation_mode: draft.calculationMode,
+                            k_sampling: { kind: draft.kSamplingMode },
+                          })
                       : undefined
                   }
                   sceneRevision={sceneRevision}
@@ -811,9 +815,13 @@ function EigenmodesStageInspectorPanelView({
               type: "custom",
               label: "Modal solve status",
               wide: true,
-              render: () => (
+              render: ({ draft }) => (
                 <StageLiveTelemetryPanel
                   emptyDescription="Run this stage to compute modal frequencies, damping linewidths, and 3D mode shapes."
+                  stageConfig={{
+                    calculation_mode: draft.calculationMode,
+                    k_sampling: { kind: draft.kSamplingMode },
+                  }}
                   stageModel={stageModel}
                 />
               ),

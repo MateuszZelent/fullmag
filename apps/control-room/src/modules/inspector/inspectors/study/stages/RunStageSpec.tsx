@@ -47,6 +47,7 @@ import { useKernelStudyAuthoring } from "../../../panels/study/useConnectedStudy
 import { SamplingDiagnostics } from "../../../panels/stages/SamplingDiagnostics";
 import { formatEngineering } from "../../../panels/stages/samplingPresentation";
 import {
+  openStageResultInAnalyze,
   serializeStageEnabled,
   StageAutosaveRadixEditor,
   StageInitialStateRadixControl,
@@ -673,9 +674,8 @@ function RunStageInspectorPanelView({
                     )?.length,
                   )}
                   onPreviewResult={
-                    kernel?.savedResultsPlayback
-                      ? (result) =>
-                          kernel.savedResultsPlayback?.openStudyResult(result)
+                    kernel
+                      ? (result) => openStageResultInAnalyze(kernel, result, "run")
                       : undefined
                   }
                   sceneRevision={sceneRevision}

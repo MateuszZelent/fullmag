@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
+import { fieldMapSurfaceStore } from "@/kernel/visualization/fieldMapSurfaceStore";
+import { resolveEffectiveRasterSmoothing } from "@/kernel/visualization/planarSectionModel";
+
+import { fieldMapDisplayStore, useFieldMapDisplayOptions } from "../model/fieldMapDisplayStore";
 import {
   planarRasterChecksum,
   planarModelRenderKey,
@@ -7,7 +11,7 @@ import {
   type PlanarRenderEvidence,
 } from "../model/fieldMapEvidence";
 import type { FieldMapRenderModel } from "../model/fieldMapRenderModel";
-import type { ContourSegment } from "./marchingSquares";
+import { computeContourLevels, type ContourSegment } from "./marchingSquares";
 import { decodePlanarMeshOverlayForDescriptor } from "./meshOverlay";
 import { createPlanarColorizer } from "./planarColorizer";
 import {
@@ -19,11 +23,24 @@ import {
 import type { PlanarStreamlines } from "./planarStreamlines";
 import { usePlanarStreamlines } from "./usePlanarStreamlines";
 
+export interface UsePlanarSurfaceRendererOptions {
+  discretization?: string | null;
+  reportMeshTruncation?: boolean;
+  verticalExaggeration?: number;
+}
+
+const FEM_MESH_SEGMENT_CAP = 200_000;
+
 export function usePlanarSurfaceRenderer(
   model: FieldMapRenderModel,
   onRenderEvidence?: (evidence: PlanarRenderEvidence) => void,
-  verticalExaggeration = 1,
+  optionsOrVerticalExaggeration?: UsePlanarSurfaceRendererOptions | number,
 ) {
+  const options = typeof optionsOrVerticalExaggeration === "number"
+    ? { verticalExaggeration: optionsOrVerticalExaggeration }
+    : optionsOrVerticalExaggeration;
+  const verticalExaggeration = options?.verticalExaggeration ?? 1;
+  const displayOptions = useFieldMapDisplayOptions();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
   const valuesRef = useRef<Float32Array | Float64Array | null>(null);
@@ -68,6 +85,21 @@ export function usePlanarSurfaceRenderer(
   }, [replayCompletedEvidence]);
   const rangeMin = model.range?.min;
   const rangeMax = model.range?.max;
+  const inferredDiscretization = options?.discretization
+    ?? (model.meshOverlayDescriptor?.codec === "fmcs.v4" || model.meshOverlayDescriptor?.codec === "fmcs.v3"
+      ? "fem"
+      : model.meshOverlayDescriptor?.codec === "fmfg.v1"
+        ? "fdm"
+        : fieldMapSurfaceStore.get().sectionGeometry?.layerCount !== null &&
+            fieldMapSurfaceStore.get().sectionGeometry !== null
+          ? "fdm"
+          : null);
+  const effectiveSmooth = resolveEffectiveRasterSmoothing(
+    displayOptions.rasterSmoothing,
+    inferredDiscretization,
+  ) === "smooth";
+  const contourLevelCount = displayOptions.contourLevels;
+  const reportMeshTruncation = options?.reportMeshTruncation === true;
 
   // Invalidate obsolete worker replies at commit, before passive effects can
   // dispatch the next presentation. Replies must acknowledge completed inputs.
@@ -121,8 +153,20 @@ export function usePlanarSurfaceRenderer(
       drawOverlayRef.current();
       replayCompletedEvidence();
     });
+    const htmlElement = canvas.ownerDocument?.documentElement;
+    let themeObserver: MutationObserver | null = null;
+    if (htmlElement && typeof MutationObserver !== "undefined") {
+      themeObserver = new MutationObserver(() => {
+        drawOverlayRef.current();
+      });
+      themeObserver.observe(htmlElement, {
+        attributeFilter: ["data-theme"],
+        attributes: true,
+      });
+    }
     observer.observe(canvas);
     return () => {
+      themeObserver?.disconnect();
       observer.disconnect();
       observedSizeRef.current = { height: -1, width: -1 };
       colorizerRef.current?.dispose();
@@ -136,15 +180,31 @@ export function usePlanarSurfaceRenderer(
   }, [replayCompletedEvidence]);
 
   useEffect(() => {
+    rendererRef.current?.setSmoothing?.(effectiveSmooth);
+  }, [effectiveSmooth]);
+
+  useEffect(() => {
     const renderer = rendererRef.current;
     const overlayContext = overlayContextRef.current;
     const overlayCanvas = overlayRef.current;
     if (!renderer || !overlayContext || !overlayCanvas) return;
+    renderer.setSmoothing?.(effectiveSmooth);
     valuesRef.current = model.layers.probes ? model.scalar : null;
     maskRef.current = model.layers.probes ? model.mask : null;
     const mesh = (model.layers.mesh || model.layers.boundaries) && model.meshOverlay
-      ? decodePlanarMeshOverlayForDescriptor(model.meshOverlay, model.meshOverlayDescriptor ?? {})
+      ? decodePlanarMeshOverlayForDescriptor(
+          model.meshOverlay,
+          model.meshOverlayDescriptor ?? {},
+          FEM_MESH_SEGMENT_CAP,
+        )
       : null;
+    if (reportMeshTruncation) {
+      fieldMapDisplayStore.setMeshTruncated(
+        mesh?.truncated
+          ? { cap: FEM_MESH_SEGMENT_CAP, segmentCount: mesh.segmentCount }
+          : null,
+      );
+    }
     renderStateRef.current = {
       axisPointer: model.layers.probes ? renderStateRef.current.axisPointer : null,
       contours: [],
@@ -159,8 +219,10 @@ export function usePlanarSurfaceRenderer(
       const drawn = drawPlanarOverlays(overlayContext, overlayCanvas.width, overlayCanvas.height, {
         axisPointer: state.axisPointer,
         boundsOutline: current.boundsOutline,
+        contourHalo: true,
         contours: state.contours,
         boundarySegments: currentMeshSegments?.boundarySegments,
+        interiorSegments: currentMeshSegments?.interiorSegments,
         vectorField: current.layers.vectors && current.vectors
           ? {
               budget: current.vectorBudget,
@@ -206,8 +268,8 @@ export function usePlanarSurfaceRenderer(
     const colorizeInputs = needsColorizer
       ? [
           model.scalar, model.mask, model.directionVectors, range.min, range.max,
-          model.colormap, model.layers.contours, model.layers.raster,
-          model.rasterOpacity ?? 1, model.resolution[0], model.resolution[1],
+          model.colormap, model.layers.contours, model.layers.contours ? contourLevelCount : 0,
+          model.layers.raster, model.rasterOpacity ?? 1, model.resolution[0], model.resolution[1],
         ]
       : null;
     const lastColorize = lastColorizeRef.current;
@@ -274,12 +336,16 @@ export function usePlanarSurfaceRenderer(
       );
       lastColorizeRef.current = { contours: [], inputs: colorizeInputs!, raster: null };
       workerInputRef.current = { model: modelRef.current, renderKey: renderKeyRef.current };
+      const contourLevels = model.layers.contours
+        ? computeContourLevels(range.min, range.max, contourLevelCount)
+        : undefined;
       colorizerRef.current.colorize(model.scalar, range, model.mask ?? undefined, {
         colormap: model.colormap,
         contours: model.layers.contours,
         directionVectors: model.directionVectors,
         height: model.resolution[1],
         level: (range.min + range.max) / 2,
+        levels: contourLevels,
         opacity: model.rasterOpacity ?? 1,
         width: model.resolution[0],
       });
@@ -306,8 +372,11 @@ export function usePlanarSurfaceRenderer(
       }
     }
   }, [
+    contourLevelCount,
+    effectiveSmooth,
     renderKey,
     reportEvidence,
+    reportMeshTruncation,
     model.bounds,
     model.viewport,
     model.colormap,

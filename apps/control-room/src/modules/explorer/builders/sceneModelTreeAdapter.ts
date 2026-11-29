@@ -901,6 +901,10 @@ function sceneStudyStageSnapshot(
       stringValue(stage.calculation_mode) ??
       stringValue(stage.eigen_calculation_mode) ??
       stringValue(stage.frequency_calculation_mode),
+    fftAnalysis:
+      stringValue(stage.analysis) ??
+      stringValue(recordValue(stage.fft_response)?.analysis),
+    hasAutosaveTrajectory: stageHasTrajectoryAutosave(stage),
     device: stringValue(stage.device),
     energyTolerance: scalarText(stage.energy_tolerance),
     hysteresisBranchMode: stringValue(stage.branch_mode) ?? stringValue(stage.branchMode),
@@ -933,6 +937,19 @@ function sceneStudyStageSnapshot(
 function boundaryConditionKind(value: unknown): string | null {
   const record = recordValue(value);
   return stringValue(record?.kind) ?? stringValue(value);
+}
+
+function stageHasTrajectoryAutosave(stage: Record<string, unknown>): boolean {
+  const autosave = recordValue(stage.stage_autosave) ?? recordValue(stage.autosave);
+  if (!autosave) return false;
+  const format = stringValue(autosave.format)?.toLowerCase() ?? "";
+  if (format === "zarr" || format === "hdf5" || format === "h5") return true;
+  const fields = Array.isArray(autosave.fields) ? autosave.fields : [];
+  return fields.some((entry) => {
+    const rec = recordValue(entry);
+    const fmt = stringValue(rec?.format)?.toLowerCase() ?? "";
+    return fmt === "zarr" || fmt === "hdf5" || fmt === "h5";
+  });
 }
 
 function kSamplingKind(value: unknown): string | null {

@@ -1,3 +1,13 @@
+import {
+  analysisContextStore,
+  ANALYZE_VIEWPORT_MODULE_ID,
+  OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+  openAnalyzeForSource,
+  type AnalysisSource,
+  type AnalyzeModuleId,
+  type AnalyzeSplitMode,
+  type AnalyzeViewSurface,
+} from "@/kernel/analysis";
 import type {
   FrozenSpinsDefinition,
   LiveStatusResource,
@@ -57,6 +67,19 @@ import {
 export const RIBBON_ANALYSIS_SHOW_CHART_COMMAND = "ribbon.analysis.show-chart";
 export const RIBBON_ANALYSIS_SHOW_FIELD_COMMAND = "ribbon.analysis.show-field";
 export const RIBBON_ANALYSIS_SHOW_CHART_AND_FIELD_COMMAND = "ribbon.analysis.show-chart-and-field";
+export const RIBBON_RESULTS_OPEN_ANALYZE_COMMAND = "ribbon.results.open-analyze";
+export const RIBBON_RESULTS_OPEN_POSTPROCESS_COMMAND = "ribbon.results.open-postprocess";
+export const RIBBON_RESULTS_OPEN_FOLDER_BATCH_COMMAND = "ribbon.results.open-folder-batch";
+export const RIBBON_RESULTS_COMPARE_RUNS_COMMAND = "ribbon.results.compare-runs";
+export const RIBBON_RESULTS_COMPARE_MODES_AB_COMMAND = "ribbon.results.compare-modes-ab";
+export const RIBBON_RESULTS_LAYOUT_CHARTS_COMMAND = "ribbon.results.layout-charts";
+export const RIBBON_RESULTS_LAYOUT_2D_COMMAND = "ribbon.results.layout-2d";
+export const RIBBON_RESULTS_LAYOUT_3D_COMMAND = "ribbon.results.layout-3d";
+export const RIBBON_RESULTS_LAYOUT_SPLIT_2D_COMMAND = "ribbon.results.layout-split-2d";
+export const RIBBON_RESULTS_LAYOUT_SPLIT_3D_COMMAND = "ribbon.results.layout-split-3d";
+export const RIBBON_RESULTS_EXPORT_FIGURE_COMMAND = "ribbon.results.export-figure";
+export const RIBBON_RESULTS_COPY_PYTHON_COMMAND = "ribbon.results.copy-python";
+export const RIBBON_RESULTS_EXPORT_DATA_COMMAND = "ribbon.results.export-data";
 export const RIBBON_VISUALIZATION_PATCH_STATE_COMMAND =
   "ribbon.visualization.patch-state";
 export const RIBBON_VISUALIZATION_APPLY_GLOBAL_QUANTITY_COMMAND =
@@ -214,58 +237,262 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
   },
   {
     id: RIBBON_ANALYSIS_SHOW_CHART_COMMAND,
-    title: "Show analysis chart",
+    title: "Show analysis charts",
     group: "ribbon-analysis",
-    category: "View",
+    category: "Results",
     scope: "workspace",
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
-    isActive: (context) =>
-      context.layout?.get().activeViewportMainModuleId === "analysis-plots" &&
-      !context.layout.get().viewportCompanion,
-    run: (context) => {
-      context.layout?.setViewportCompanion(null);
-      context.layout?.setActiveViewportMainModule("analysis-plots");
-      context.layout?.setFocusedSlot("viewport-main");
-      return { status: "completed" };
+    isActive: (context) => {
+      const state = analysisContextStore.get();
+      return (
+        context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
+        state.viewSurface === "charts" &&
+        state.splitMode === "solo"
+      );
     },
+    run: (context) => applyAnalyzeSurfaceLayout(context, { viewSurface: "charts", splitMode: "solo" }),
   },
   {
     id: RIBBON_ANALYSIS_SHOW_FIELD_COMMAND,
-    title: "Show field in the 3D viewport",
+    title: "Show Analyze 3D field",
     group: "ribbon-analysis",
-    category: "View",
+    category: "Results",
     scope: "workspace",
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
-    isActive: (context) =>
-      context.layout?.get().activeViewportMainModuleId === "viewport-3d" &&
-      !context.layout.get().viewportCompanion,
-    run: (context) => {
-      context.layout?.setViewportCompanion(null);
-      context.layout?.setActiveViewportMainModule("viewport-3d");
-      context.layout?.setFocusedSlot("viewport-main");
-      return { status: "completed" };
+    isActive: (context) => {
+      const state = analysisContextStore.get();
+      return (
+        context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
+        state.viewSurface === "analyze-3d" &&
+        state.splitMode === "solo"
+      );
     },
+    run: (context) => applyAnalyzeSurfaceLayout(context, { viewSurface: "analyze-3d", splitMode: "solo" }),
   },
   {
     id: RIBBON_ANALYSIS_SHOW_CHART_AND_FIELD_COMMAND,
-    title: "Show analysis chart and 3D field side by side",
+    title: "Show analysis charts and Analyze 3D side by side",
     group: "ribbon-analysis",
-    category: "View",
+    category: "Results",
     scope: "workspace",
     isEnabled: (context) => Boolean(context.layout),
     disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
     isActive: (context) =>
-      context.layout?.get().activeViewportMainModuleId === "analysis-plots" &&
-      context.layout.get().viewportCompanion?.moduleId === "viewport-3d",
-    run: (context) => {
-      // One viewport-3d instance, placed beside the chart (ADR 0054).
-      context.layout?.setActiveViewportMainModule("analysis-plots");
-      context.layout?.setViewportCompanion({ moduleId: "viewport-3d", placement: "beside" });
-      context.layout?.setFocusedSlot("viewport-main");
-      return { status: "completed" };
+      context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
+      analysisContextStore.get().splitMode === "split-3d",
+    run: (context) => applyAnalyzeSurfaceLayout(context, { viewSurface: "charts", splitMode: "split-3d" }),
+  },
+  {
+    id: RIBBON_RESULTS_OPEN_ANALYZE_COMMAND,
+    title: "Open in Analyze Studio",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    isActive: (context) =>
+      context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID,
+    run: (context) => openRibbonAnalyzeTarget(context),
+  },
+  {
+    id: RIBBON_RESULTS_OPEN_POSTPROCESS_COMMAND,
+    title: "Postprocess .zarr / .h5 trajectory",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    isActive: (context) =>
+      context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
+      analysisContextStore.get().activeModuleId === "analysis.postprocess",
+    run: (context) => openRibbonAnalyzeTarget(context, { moduleId: "analysis.postprocess" }),
+  },
+  {
+    id: RIBBON_RESULTS_OPEN_FOLDER_BATCH_COMMAND,
+    title: "Open simulation folder or batch sweep",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    isActive: (context) =>
+      context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
+      analysisContextStore.get().activeModuleId === "analysis.runs",
+    run: (context) =>
+      openRibbonAnalyzeTarget(context, {
+        moduleId: "analysis.runs",
+        rightToolId: "runs-summary",
+      }),
+  },
+  {
+    id: RIBBON_RESULTS_COMPARE_RUNS_COMMAND,
+    title: "Compare Runs",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    run: async (context) => {
+      const source = resolveRibbonAnalysisSource(context);
+      analysisContextStore.pinCompareSource(source);
+      return openRibbonAnalyzeTarget(context, {
+        moduleId: "analysis.runs",
+        rightToolId: "compare",
+      });
     },
+  },
+  {
+    id: RIBBON_RESULTS_COMPARE_MODES_AB_COMMAND,
+    title: "Compare Mode A vs B",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    isActive: (context) =>
+      context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
+      analysisContextStore.get().splitMode === "compare-ab",
+    run: (context) => applyAnalyzeSurfaceLayout(context, { splitMode: "compare-ab" }),
+  },
+  {
+    id: RIBBON_RESULTS_LAYOUT_CHARTS_COMMAND,
+    title: "Analyze Charts surface",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    isActive: (context) => {
+      const state = analysisContextStore.get();
+      return (
+        context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
+        state.viewSurface === "charts" &&
+        state.splitMode === "solo"
+      );
+    },
+    run: (context) => applyAnalyzeSurfaceLayout(context, { viewSurface: "charts", splitMode: "solo" }),
+  },
+  {
+    id: RIBBON_RESULTS_LAYOUT_2D_COMMAND,
+    title: "Analyze 2D spatial surface",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    isActive: (context) => {
+      const state = analysisContextStore.get();
+      return (
+        context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
+        state.viewSurface === "analyze-2d" &&
+        state.splitMode === "solo"
+      );
+    },
+    run: (context) => applyAnalyzeSurfaceLayout(context, { viewSurface: "analyze-2d", splitMode: "solo" }),
+  },
+  {
+    id: RIBBON_RESULTS_LAYOUT_3D_COMMAND,
+    title: "Analyze 3D spatial surface",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    isActive: (context) => {
+      const state = analysisContextStore.get();
+      return (
+        context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
+        state.viewSurface === "analyze-3d" &&
+        state.splitMode === "solo"
+      );
+    },
+    run: (context) => applyAnalyzeSurfaceLayout(context, { viewSurface: "analyze-3d", splitMode: "solo" }),
+  },
+  {
+    id: RIBBON_RESULTS_LAYOUT_SPLIT_2D_COMMAND,
+    title: "Analyze Split +2D surface",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    isActive: (context) =>
+      context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
+      analysisContextStore.get().splitMode === "split-2d",
+    run: (context) => applyAnalyzeSurfaceLayout(context, { splitMode: "split-2d" }),
+  },
+  {
+    id: RIBBON_RESULTS_LAYOUT_SPLIT_3D_COMMAND,
+    title: "Analyze Split +3D surface",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    isActive: (context) =>
+      context.layout?.get().activeViewportMainModuleId === ANALYZE_VIEWPORT_MODULE_ID &&
+      analysisContextStore.get().splitMode === "split-3d",
+    run: (context) => applyAnalyzeSurfaceLayout(context, { splitMode: "split-3d" }),
+  },
+  {
+    id: RIBBON_RESULTS_EXPORT_FIGURE_COMMAND,
+    title: "Export Publication Figure",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    run: (context) =>
+      openRibbonAnalyzeTarget(context, {
+        moduleId: analysisContextStore.get().activeModuleId,
+        rightToolId: "export",
+      }),
+  },
+  {
+    id: RIBBON_RESULTS_COPY_PYTHON_COMMAND,
+    title: "Copy reproducible Python script",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: () => true,
+    run: async (context) => {
+      const source = resolveRibbonAnalysisSource(context);
+      const state = analysisContextStore.get();
+      const snippet = buildRibbonAnalysisPythonSnippet(source, state.activeModuleId);
+      try {
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(snippet);
+        }
+      } catch {
+        // Clipboard permission unavailable in headless/non-secure contexts.
+      }
+      if (context.layout) {
+        await openRibbonAnalyzeTarget(context, {
+          moduleId: state.activeModuleId,
+          rightToolId: "export",
+        });
+      }
+      return {
+        status: "completed",
+        message: `Prepared Python analysis script for ${source.label}.`,
+      };
+    },
+  },
+  {
+    id: RIBBON_RESULTS_EXPORT_DATA_COMMAND,
+    title: "Export analysis data",
+    group: "ribbon-results",
+    category: "Results",
+    scope: "workspace",
+    isEnabled: (context) => Boolean(context.layout),
+    disabledReason: (context) => (context.layout ? null : "Workspace layout is unavailable."),
+    run: (context) =>
+      openRibbonAnalyzeTarget(context, {
+        moduleId: analysisContextStore.get().activeModuleId,
+        rightToolId: "export",
+      }),
   },
   {
     id: RIBBON_GEOMETRY_MOVE_SELECTED_COMMAND,
@@ -499,6 +726,103 @@ export const RIBBON_COMMANDS: CommandContribution[] = [
     run: selectPhysicsInteractionFromCommand,
   },
 ];
+
+function resolveRibbonAnalysisSource(context: CommandContext): AnalysisSource {
+  const active = analysisContextStore.get().activeSource;
+  if (active) return active;
+
+  const rawStatus = context.resourceData?.[SESSION_STATUS_RESOURCE_KEY];
+  const record = asRecord(rawStatus);
+  const status = (record?.data ?? rawStatus) as Partial<LiveStatusResource> | null | undefined;
+  const runId = status?.run?.run_id ?? "current";
+  const sessionId = status?.session?.session_id ?? "current";
+  const discretizationRaw = status?.domain?.discretization?.toLowerCase();
+  const discretization =
+    discretizationRaw === "fdm" || discretizationRaw === "fem"
+      ? discretizationRaw
+      : undefined;
+
+  return {
+    kind: "active-study",
+    id: `active-study:${runId}`,
+    sessionId,
+    runId,
+    status: "completed",
+    label: runId === "current" ? "Active Study" : `Run ${runId}`,
+    ...(discretization ? { discretization } : {}),
+  };
+}
+
+async function openRibbonAnalyzeTarget(
+  context: CommandContext,
+  options: {
+    readonly moduleId?: AnalyzeModuleId;
+    readonly rightToolId?: string;
+    readonly splitMode?: AnalyzeSplitMode;
+    readonly viewSurface?: AnalyzeViewSurface;
+  } = {},
+): Promise<CommandResult> {
+  if (!context.layout) {
+    return { status: "failed", message: "Workspace layout is unavailable." };
+  }
+  const source = resolveRibbonAnalysisSource(context);
+  const outcome = await openAnalyzeForSource(
+    {
+      source,
+      ...(options.moduleId ? { moduleId: options.moduleId } : {}),
+      ...(options.rightToolId ? { rightToolId: options.rightToolId } : {}),
+      ...(options.splitMode ? { splitMode: options.splitMode } : {}),
+      ...(options.viewSurface ? { viewSurface: options.viewSurface } : {}),
+    },
+    { layout: context.layout },
+  );
+  return {
+    status: "completed",
+    commandId: OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
+    message: `Opened ${outcome.source.label} in ${outcome.moduleId}.`,
+  };
+}
+
+function applyAnalyzeSurfaceLayout(
+  context: CommandContext,
+  patch: {
+    readonly splitMode?: AnalyzeSplitMode;
+    readonly viewSurface?: AnalyzeViewSurface;
+  },
+): CommandResult {
+  if (!context.layout) {
+    return { status: "failed", message: "Workspace layout is unavailable." };
+  }
+  if (patch.viewSurface !== undefined) {
+    analysisContextStore.setViewSurface(patch.viewSurface);
+  }
+  if (patch.splitMode !== undefined) {
+    analysisContextStore.setSplitMode(patch.splitMode);
+  }
+  context.layout.setActiveViewportMainModule(ANALYZE_VIEWPORT_MODULE_ID);
+  context.layout.setFocusedSlot("viewport-main");
+  return { status: "completed" };
+}
+
+function buildRibbonAnalysisPythonSnippet(
+  source: AnalysisSource,
+  moduleId: AnalyzeModuleId,
+): string {
+  const sourceComment =
+    source.kind === "standalone-file"
+      ? `source_path = ${JSON.stringify(source.path)}`
+      : source.kind === "folder-batch"
+        ? `folder_path = ${JSON.stringify(source.rootPath)}`
+        : source.kind === "saved-run" && source.folderPath
+          ? `folder_path = ${JSON.stringify(source.folderPath)}`
+          : `run_id = ${JSON.stringify(source.runId)}`;
+  return [
+    "# Fullmag Analyze Studio reproducible snippet",
+    `# Module: ${moduleId}`,
+    sourceComment,
+    "import numpy as np",
+  ].join("\n");
+}
 
 function selectedSceneObjectId(context: CommandContext): string | null {
   const selection = context.selection?.get();

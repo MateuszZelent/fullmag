@@ -27,6 +27,7 @@ function defaultExpandedIds(): ExpandedIdsByTab {
     "model",
     "resources",
     "results",
+    "live-charts",
     "jobs",
     "diagnostics",
     "helper",
@@ -34,6 +35,10 @@ function defaultExpandedIds(): ExpandedIdsByTab {
   ];
   const result = {} as ExpandedIdsByTab;
   for (const tab of tabs) {
+    if (tab === "live-charts") {
+      result[tab] = new Set();
+      continue;
+    }
     const expandedIds = new Set(collectExplorerNodeIds(buildExplorerTree(tab)));
     if (tab === "model") {
       expandedIds.delete("model:mesh");
@@ -137,14 +142,42 @@ export function setExplorerActiveTab(activeTab: ExplorerTabId): void {
   explorerStore.setState({ activeTab, keyboardRow: null });
 }
 
+export interface AutoRevealModelTabOptions {
+  readonly activeViewportMainModuleId?: string | null;
+  readonly selectedRefType?: string | null;
+}
+
+const ANALYSIS_SELECTION_REF_TYPES = new Set<string>([
+  "mode-visualization",
+  "frequency-domain",
+  "analysis-result",
+  "analysis-pinned-group",
+  "observation-frame",
+  "postprocessing",
+]);
+
 export function shouldAutoRevealModelTab(
   previousNodeId: string | null,
   selectedNodeId: string | null,
   activeTab: ExplorerTabId,
+  options: AutoRevealModelTabOptions = {},
 ): boolean {
-  return previousNodeId !== selectedNodeId
-    && selectedNodeId?.startsWith("model:") === true
-    && activeTab !== "model";
+  if (previousNodeId === selectedNodeId) return false;
+  if (!selectedNodeId || !selectedNodeId.startsWith("model:")) return false;
+  if (activeTab === "model") return false;
+  if (
+    selectedNodeId.startsWith("model:results:") ||
+    selectedNodeId.includes(":mode-visualization")
+  ) {
+    return false;
+  }
+  if (options.activeViewportMainModuleId === "analysis-plots") {
+    return false;
+  }
+  if (options.selectedRefType && ANALYSIS_SELECTION_REF_TYPES.has(options.selectedRefType)) {
+    return false;
+  }
+  return true;
 }
 
 export function setExplorerFilterText(filterText: string): void {
