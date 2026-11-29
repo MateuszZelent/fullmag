@@ -4732,6 +4732,101 @@ typedef struct {
 
 FULLMAG_FEM_API int fullmag_fem_eigen_dense(fullmag_fem_eigen_dense_desc *desc);
 
+/*
+ * Persistent steady-transport session ABI (v1).
+ *
+ * Caches imported mesh, FE spaces, DOF maps, static charge solution,
+ * BilinearForm/SparseLinearSolver workspace, and the project_torque mass
+ * matrix across repeated evaluations (e.g. RK substeps).  Warm-starts spin
+ * (M1) / coupled_state (M2) from the previous accepted solution.
+ *
+ * The session is an opaque handle.  It is Send but not Sync: the owning
+ * thread must hold exclusive access.  Destroy with
+ * fullmag_fem_steady_transport_session_destroy_v1 (idempotent for NULL).
+ *
+ * All existing one-shot fullmag_fem_solve_steady_transport_v1 / _m2_v1
+ * symbols remain byte-for-byte backward-compatible and unchanged.
+ */
+#define FULLMAG_FEM_STEADY_TRANSPORT_SESSION_ABI_VERSION 1u
+
+typedef struct fullmag_fem_steady_transport_session_v1
+    fullmag_fem_steady_transport_session_v1;
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t reserved_flags;
+    uint64_t struct_size;
+    fullmag_fem_steady_transport_request_v1 base;
+    uint32_t is_reciprocal_m2; /* 0 = OneWay M1, 1 = Reciprocal M2 */
+    uint32_t reserved_model;   /* Must be 0. */
+    double sigma_parallel_spm;
+    double sigma_perpendicular_spm;
+    double sigma_ahe_spm;
+    uint64_t session_flags;    /* Reserved, must be 0. */
+} fullmag_fem_steady_transport_session_create_request_v1;
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t reserved_flags;
+    uint64_t struct_size;
+    uint64_t session_id;
+    uint64_t charge_cache_hits;
+    uint64_t charge_solve_count;
+    uint64_t mesh_rebuild_count;
+    int32_t warm_start_iterations;
+    int32_t warm_start_used;
+    int32_t charge_scaled_from_cache;
+    int32_t reserved;
+    char error_message[256];
+} fullmag_fem_steady_transport_session_diagnostics_v1;
+
+/*
+ * Create a persistent session for M1 (is_reciprocal_m2 == 0) or M2
+ * (is_reciprocal_m2 == 1).  The mesh, FE spaces, and static operators are
+ * built once.  Returns FULLMAG_FEM_OK on success and writes the opaque handle
+ * to *out_session.  On failure *out_session is NULL and error_message (if
+ * non-NULL and capacity > 0) receives a NUL-terminated explanation.
+ */
+FULLMAG_FEM_API int fullmag_fem_steady_transport_session_create_v1(
+    const fullmag_fem_steady_transport_session_create_request_v1 *request,
+    fullmag_fem_steady_transport_session_v1 **out_session,
+    char *error_message,
+    uint64_t error_message_capacity);
+
+/*
+ * Evaluate the M1 transport solve using a previously created session.
+ * Magnetization and boundary values in request are applied on the cached mesh
+ * and FE spaces; static charge is reused or affinely scaled when possible, and
+ * spin is warm-started from the previous solution.  diagnostics may be NULL.
+ */
+FULLMAG_FEM_API int fullmag_fem_steady_transport_session_evaluate_v1(
+    fullmag_fem_steady_transport_session_v1 *session,
+    const fullmag_fem_steady_transport_request_v1 *request,
+    fullmag_fem_steady_transport_result_v1 *result,
+    fullmag_fem_steady_transport_session_diagnostics_v1 *diagnostics);
+
+/*
+ * Evaluate the M2 reciprocal transport solve using a previously created M2
+ * session with warm-start defect correction.  diagnostics may be NULL.
+ */
+FULLMAG_FEM_API int fullmag_fem_steady_transport_session_evaluate_m2_v1(
+    fullmag_fem_steady_transport_session_v1 *session,
+    const fullmag_fem_steady_transport_m2_request_v1 *request,
+    fullmag_fem_steady_transport_result_v1 *result,
+    fullmag_fem_steady_transport_session_diagnostics_v1 *diagnostics);
+
+/*
+ * Reset warm-start state (e.g. after a rejected RK step).
+ */
+FULLMAG_FEM_API void fullmag_fem_steady_transport_session_invalidate_v1(
+    fullmag_fem_steady_transport_session_v1 *session);
+
+/*
+ * Destroy a session and release all resources.  Idempotent for NULL.
+ */
+FULLMAG_FEM_API void fullmag_fem_steady_transport_session_destroy_v1(
+    fullmag_fem_steady_transport_session_v1 *session);
+
 #ifdef __cplusplus
 }
 #endif

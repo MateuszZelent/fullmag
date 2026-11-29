@@ -862,6 +862,27 @@ pub struct fullmag_fdm_step_stats {
     pub multilayer_pair_accumulation_count: u64,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct fullmag_fdm_multilayer_layer_scalars_v1 {
+    pub e_ex: f64,
+    pub e_demag: f64,
+    pub e_ext: f64,
+    pub e_ani: f64,
+    pub e_dmi: f64,
+    pub e_rotated_dmi: f64,
+    pub e_total: f64,
+    pub mx: f64,
+    pub my: f64,
+    pub mz: f64,
+    pub m_weight: f64,
+    pub max_torque_apm: f64,
+    pub max_rhs_per_s: f64,
+    pub max_h_eff: f64,
+    pub max_h_demag: f64,
+    pub active_cell_count: u64,
+}
+
 pub const FULLMAG_FDM_ADAPTIVE_ATTEMPT_ABI_V1: u32 = 1;
 pub const FULLMAG_FDM_ADAPTIVE_ATTEMPT_CAPACITY_V1: usize = 51;
 pub type fullmag_fdm_adaptive_attempt_decision_v1 = u32;
@@ -2263,6 +2284,12 @@ extern "C" {
         layer_scalars: *mut f64, scalar_count: u64,
     ) -> ::std::os::raw::c_int;
 
+    pub fn fullmag_fdm_multilayer_snapshot_scalars_v1(
+        handle: *mut fullmag_fdm_backend,
+        out_layers: *mut fullmag_fdm_multilayer_layer_scalars_v1,
+        layer_count: u32,
+    ) -> i32;
+
     pub fn fullmag_fdm_backend_single_layer_bb_v1(
         handle: *mut fullmag_fdm_backend, op: u32, lambda: f64,
         out_scalars: *mut f64, scalar_count: u64,
@@ -3581,6 +3608,31 @@ mod tests {
             offset_of!(fullmag_fdm_plan_desc, frozen_reference_len)
                 > offset_of!(fullmag_fdm_plan_desc, frozen_reference_xyz)
         );
+    }
+
+    #[test]
+    fn multilayer_layer_scalars_v1_has_frozen_layout_and_ffi_symbol() {
+        assert_eq!(size_of::<fullmag_fdm_multilayer_layer_scalars_v1>(), 128);
+        assert_eq!(align_of::<fullmag_fdm_multilayer_layer_scalars_v1>(), 8);
+        assert_eq!(offset_of!(fullmag_fdm_multilayer_layer_scalars_v1, e_ex), 0);
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_layer_scalars_v1, e_total),
+            48
+        );
+        assert_eq!(offset_of!(fullmag_fdm_multilayer_layer_scalars_v1, mx), 56);
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_layer_scalars_v1, max_torque_apm),
+            88
+        );
+        assert_eq!(
+            offset_of!(fullmag_fdm_multilayer_layer_scalars_v1, active_cell_count),
+            120
+        );
+        let _snapshot: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *mut fullmag_fdm_multilayer_layer_scalars_v1,
+            u32,
+        ) -> i32 = fullmag_fdm_multilayer_snapshot_scalars_v1;
     }
 
     #[test]

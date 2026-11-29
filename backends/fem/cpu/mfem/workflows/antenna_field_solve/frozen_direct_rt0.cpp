@@ -85,12 +85,24 @@ extern "C" int fullmag_fem_evaluate_frozen_rt0_direct_observed_v1(
     namespace oe=fullmag::fem::oersted;
     using Frozen=fullmag::fem::transport::AffineRt0Element::FrozenInput;
     try {
+        const std::uint64_t target_count_for_policy =
+            (request->target_points_xyz_len % 3 == 0)
+                ? (request->target_points_xyz_len / 3)
+                : 0;
+        // Dispatch production-sized pair batches to GPU hybrid far-field when
+        // CUDA is compiled & available; keep tiny batches (<256 pairs) on CPU
+        // deterministic to avoid GPU launch overhead and preserve bitwise small-batch contracts.
+        const bool small_batch_cpu =
+            request->source_count == 0 || target_count_for_policy == 0 ||
+            request->source_count <= 255 / target_count_for_policy;
+        const oe::DirectTetraExecutionPolicy execution_policy =
+            oe::resolve_oersted_direct_execution_policy(small_batch_cpu);
         const oe::DirectTetraQuadratureOptions options{
             request->base_quadrature_order,request->maximum_subdivision_depth,
             request->absolute_tolerance_apm,request->relative_tolerance,
             request->maximum_source_target_pairs,
             0,
-            oe::DirectTetraExecutionPolicy::CpuDeterministic};
+            execution_policy};
         const auto limits=oe::DirectTetraQuadrature::ResolveWorkLimits(options);
         require(request->target_points_xyz_len%3==0,"frozen direct target XYZ framing");
         const auto count=request->target_points_xyz_len/3;

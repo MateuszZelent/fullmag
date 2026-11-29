@@ -4142,6 +4142,76 @@ extern "C" {
     pub fn fullmag_fem_eigen_dense(desc: *mut fullmag_fem_eigen_dense_desc) -> i32;
 }
 
+// ── Persistent steady-transport session ABI (v1) ─────────────────────────
+
+pub const FULLMAG_FEM_STEADY_TRANSPORT_SESSION_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+pub struct fullmag_fem_steady_transport_session_v1 {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct fullmag_fem_steady_transport_session_create_request_v1 {
+    pub abi_version: u32,
+    pub reserved_flags: u32,
+    pub struct_size: u64,
+    pub base: fullmag_fem_steady_transport_request_v1,
+    pub is_reciprocal_m2: u32,
+    pub reserved_model: u32,
+    pub sigma_parallel_spm: f64,
+    pub sigma_perpendicular_spm: f64,
+    pub sigma_ahe_spm: f64,
+    pub session_flags: u64,
+}
+
+#[repr(C)]
+pub struct fullmag_fem_steady_transport_session_diagnostics_v1 {
+    pub abi_version: u32,
+    pub reserved_flags: u32,
+    pub struct_size: u64,
+    pub session_id: u64,
+    pub charge_cache_hits: u64,
+    pub charge_solve_count: u64,
+    pub mesh_rebuild_count: u64,
+    pub warm_start_iterations: i32,
+    pub warm_start_used: i32,
+    pub charge_scaled_from_cache: i32,
+    pub reserved: i32,
+    pub error_message: [c_char; 256],
+}
+
+extern "C" {
+    pub fn fullmag_fem_steady_transport_session_create_v1(
+        request: *const fullmag_fem_steady_transport_session_create_request_v1,
+        out_session: *mut *mut fullmag_fem_steady_transport_session_v1,
+        error_message: *mut c_char,
+        error_message_capacity: u64,
+    ) -> i32;
+
+    pub fn fullmag_fem_steady_transport_session_evaluate_v1(
+        session: *mut fullmag_fem_steady_transport_session_v1,
+        request: *const fullmag_fem_steady_transport_request_v1,
+        result: *mut fullmag_fem_steady_transport_result_v1,
+        diagnostics: *mut fullmag_fem_steady_transport_session_diagnostics_v1,
+    ) -> i32;
+
+    pub fn fullmag_fem_steady_transport_session_evaluate_m2_v1(
+        session: *mut fullmag_fem_steady_transport_session_v1,
+        request: *const fullmag_fem_steady_transport_m2_request_v1,
+        result: *mut fullmag_fem_steady_transport_result_v1,
+        diagnostics: *mut fullmag_fem_steady_transport_session_diagnostics_v1,
+    ) -> i32;
+
+    pub fn fullmag_fem_steady_transport_session_invalidate_v1(
+        session: *mut fullmag_fem_steady_transport_session_v1,
+    );
+
+    pub fn fullmag_fem_steady_transport_session_destroy_v1(
+        session: *mut fullmag_fem_steady_transport_session_v1,
+    );
+}
+
 // ── FND-010: compile-time FFI enum parity checks ──
 
 #[cfg(test)]
@@ -4657,6 +4727,63 @@ mod tests {
                     fullmag_fem_steady_transport_result_v1,
                     electric_potential_v
                 )
+        );
+    }
+
+    #[test]
+    fn steady_transport_session_v1_layout_is_versioned_and_stable() {
+        assert_eq!(FULLMAG_FEM_STEADY_TRANSPORT_SESSION_ABI_VERSION, 1);
+        assert_eq!(
+            std::mem::size_of::<fullmag_fem_steady_transport_session_diagnostics_v1>(),
+            320
+        );
+        assert_eq!(
+            std::mem::align_of::<fullmag_fem_steady_transport_session_diagnostics_v1>(),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_diagnostics_v1,
+                abi_version
+            ),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_diagnostics_v1,
+                session_id
+            ),
+            16
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_diagnostics_v1,
+                error_message
+            ),
+            64
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_create_request_v1,
+                abi_version
+            ),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_create_request_v1,
+                base
+            ),
+            16
+        );
+        assert!(
+            std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_create_request_v1,
+                session_flags
+            ) > std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_create_request_v1,
+                sigma_ahe_spm
+            )
         );
     }
 

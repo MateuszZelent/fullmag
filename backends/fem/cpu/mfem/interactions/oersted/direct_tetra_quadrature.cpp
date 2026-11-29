@@ -5,6 +5,7 @@
 
 #if defined(FULLMAG_HAS_CUDA_RUNTIME) && FULLMAG_HAS_CUDA_RUNTIME
 #include "gpu/cuda/interactions/oersted/direct_tetra_farfield_kernels.hpp"
+#include <cuda_runtime.h>
 #endif
 
 #include <mfem.hpp>
@@ -2047,6 +2048,32 @@ DirectTetraQuadratureDiagnostics DirectTetraQuadrature::ProjectField(
         }
     }
     return evaluated.diagnostics;
+}
+
+DirectTetraExecutionPolicy
+resolve_oersted_direct_execution_policy(bool force_cpu_deterministic)
+{
+    if (force_cpu_deterministic) {
+        return DirectTetraExecutionPolicy::CpuDeterministic;
+    }
+    for (const char *name : {"FULLMAG_OERSTED_FORCE_CPU", "FULLMAG_FEM_OERSTED_FORCE_CPU"}) {
+        if (const char *env = std::getenv(name)) {
+            if (env[0] == '1' && env[1] == '\0') {
+                return DirectTetraExecutionPolicy::CpuDeterministic;
+            }
+        }
+    }
+#if defined(FULLMAG_HAS_CUDA_RUNTIME) && FULLMAG_HAS_CUDA_RUNTIME
+    int device_count = 0;
+    const cudaError_t status = cudaGetDeviceCount(&device_count);
+    if (status == cudaSuccess && device_count > 0) {
+        return DirectTetraExecutionPolicy::GpuHybridFarField;
+    }
+    if (status != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+#endif
+    return DirectTetraExecutionPolicy::CpuDeterministic;
 }
 
 } // namespace fullmag::fem::oersted

@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -15,7 +17,11 @@ namespace fullmag::fem::oersted {
 namespace {
 
 constexpr double kPi = 3.141592653589793238462643383279502884;
+constexpr int kWarpSize = 32;
 constexpr int kFarFieldBlockSize = 128;
+constexpr int kNumWarps = kFarFieldBlockSize / kWarpSize;
+static_assert(kFarFieldBlockSize % kWarpSize == 0,
+    "kFarFieldBlockSize must be a multiple of warp size");
 constexpr std::size_t kMaxCpuMaskBatchBytes = 64u * 1024u * 1024u;
 constexpr std::size_t kMaxGridBlocksPerLaunch = 65535u;
 
@@ -38,19 +44,29 @@ public:
     CudaDeviceBuffer(const CudaDeviceBuffer &) = delete;
     CudaDeviceBuffer &operator=(const CudaDeviceBuffer &) = delete;
 
-    void reset()
+    void reset() noexcept
     {
         if (ptr_ != nullptr) {
             (void)cudaFree(ptr_);
             ptr_ = nullptr;
-            count_ = 0;
+            capacity_ = 0;
         }
     }
 
-    bool allocate(std::size_t count, const char *context, std::string &error)
+    // Used only during process shutdown if the CUDA runtime is already unloading.
+    void detach() noexcept
     {
-        reset();
-        if (count == 0) {
+        ptr_ = nullptr;
+        capacity_ = 0;
+    }
+
+    bool ensure_capacity(
+        std::size_t count,
+        const char *context,
+        std::string &error,
+        std::uint64_t *alloc_counter = nullptr)
+    {
+        if (count == 0 || count <= capacity_) {
             return true;
         }
         if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
@@ -58,35 +74,305 @@ public:
                 context;
             return false;
         }
+        reset();
         T *raw = nullptr;
         if (!check_cuda(cudaMalloc(reinterpret_cast<void **>(&raw), count * sizeof(T)),
                 context, error)) {
             return false;
         }
         ptr_ = raw;
-        count_ = count;
+        capacity_ = count;
+        if (alloc_counter != nullptr) {
+            ++(*alloc_counter);
+        }
         return true;
     }
 
-    bool upload(const T *host_data, std::size_t count, const char *context, std::string &error)
+    bool upload_async(
+        const T *host_data,
+        std::size_t count,
+        cudaStream_t stream,
+        const char *context,
+        std::string &error,
+        std::uint64_t *alloc_counter = nullptr)
     {
-        if (!allocate(count, context, error)) {
+        if (!ensure_capacity(count, context, error, alloc_counter)) {
             return false;
         }
         if (count == 0) {
             return true;
         }
         return check_cuda(
-            cudaMemcpy(ptr_, host_data, count * sizeof(T), cudaMemcpyHostToDevice),
+            cudaMemcpyAsync(ptr_, host_data, count * sizeof(T), cudaMemcpyHostToDevice, stream),
             context, error);
     }
 
     T *get() const noexcept { return ptr_; }
+    std::size_t capacity() const noexcept { return capacity_; }
 
 private:
     T *ptr_ = nullptr;
-    std::size_t count_ = 0;
+    std::size_t capacity_ = 0;
 };
+
+struct ContentHash128 {
+    std::uint64_t lo = 0xcbf29ce484222325ull;
+    std::uint64_t hi = 0x9e3779b97f4a7c15ull;
+
+    bool operator==(const ContentHash128 &other) const noexcept
+    {
+        return lo == other.lo && hi == other.hi;
+    }
+    bool operator!=(const ContentHash128 &other) const noexcept
+    {
+        return !(*this == other);
+    }
+};
+
+inline std::uint64_t mix64(std::uint64_t x) noexcept
+{
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebull;
+    x ^= x >> 31;
+    return x;
+}
+
+inline void hash_u64(ContentHash128 &h, std::uint64_t v) noexcept
+{
+    h.lo ^= v;
+    h.lo *= 0x100000001b3ull;
+    h.hi = mix64(h.hi ^ (v + 0x9e3779b97f4a7c15ull));
+}
+
+inline void hash_double_span(ContentHash128 &h, const double *data, std::size_t count) noexcept
+{
+    hash_u64(h, static_cast<std::uint64_t>(count));
+    for (std::size_t i = 0; i < count; ++i) {
+        std::uint64_t bits = 0;
+        std::memcpy(&bits, &data[i], sizeof(bits));
+        hash_u64(h, bits);
+    }
+}
+
+ContentHash128 compute_geometry_hash(const GpuDirectTetraSourceHostData &sources) noexcept
+{
+    ContentHash128 h;
+    hash_u64(h, static_cast<std::uint64_t>(sources.source_count));
+    hash_double_span(h, sources.vertex_x.data(), sources.vertex_x.size());
+    hash_double_span(h, sources.vertex_y.data(), sources.vertex_y.size());
+    hash_double_span(h, sources.vertex_z.data(), sources.vertex_z.size());
+    hash_double_span(h, sources.center_x.data(), sources.center_x.size());
+    hash_double_span(h, sources.center_y.data(), sources.center_y.size());
+    hash_double_span(h, sources.center_z.data(), sources.center_z.size());
+    hash_double_span(h, sources.bounding_radius.data(), sources.bounding_radius.size());
+    hash_double_span(h, sources.abs_det.data(), sources.abs_det.size());
+    return h;
+}
+
+ContentHash128 compute_coeff_hash(const GpuDirectTetraSourceHostData &sources) noexcept
+{
+    ContentHash128 h;
+    hash_u64(h, static_cast<std::uint64_t>(sources.source_count));
+    hash_double_span(h, sources.signed_coefficients_a.data(), sources.signed_coefficients_a.size());
+    return h;
+}
+
+ContentHash128 compute_rules_hash(
+    const double *low_rule_xyzw,
+    int low_npts,
+    const double *high_rule_xyzw,
+    int high_npts) noexcept
+{
+    ContentHash128 h;
+    hash_u64(h, static_cast<std::uint64_t>(low_npts));
+    hash_double_span(h, low_rule_xyzw, static_cast<std::size_t>(low_npts) * 4u);
+    hash_u64(h, static_cast<std::uint64_t>(high_npts));
+    hash_double_span(h, high_rule_xyzw, static_cast<std::size_t>(high_npts) * 4u);
+    return h;
+}
+
+struct PersistentGpuWorkspace {
+    int device_id = -1;
+    cudaStream_t stream = nullptr;
+
+    // Source SoA device buffers (retained & reused across calls).
+    CudaDeviceBuffer<double> d_vx;
+    CudaDeviceBuffer<double> d_vy;
+    CudaDeviceBuffer<double> d_vz;
+    CudaDeviceBuffer<double> d_coeff;
+    CudaDeviceBuffer<double> d_cx;
+    CudaDeviceBuffer<double> d_cy;
+    CudaDeviceBuffer<double> d_cz;
+    CudaDeviceBuffer<double> d_radius;
+    CudaDeviceBuffer<double> d_abs_det;
+
+    // Quadrature rule device buffers (retained & reused across calls).
+    CudaDeviceBuffer<double> d_low_rule;
+    CudaDeviceBuffer<double> d_high_rule;
+
+    // Per-batch target/output device buffers (grow-only, reused across batches & calls).
+    CudaDeviceBuffer<double> d_targets;
+    CudaDeviceBuffer<double> d_far_h_xyz;
+    CudaDeviceBuffer<double> d_far_error_sum;
+    CudaDeviceBuffer<double> d_far_wn_sum;
+    CudaDeviceBuffer<double> d_far_max_err;
+    CudaDeviceBuffer<std::uint64_t> d_far_pair_count;
+    CudaDeviceBuffer<std::uint64_t> d_far_kernel_evals;
+    CudaDeviceBuffer<std::uint32_t> d_cpu_mask;
+    CudaDeviceBuffer<std::uint8_t> d_target_full_cpu;
+
+    // Reusable host staging buffer for per-batch CPU handoff bitmasks.
+    std::vector<std::uint32_t> h_cpu_mask;
+
+    // Fingerprints for avoiding redundant H2D transfers.
+    bool geom_valid = false;
+    std::size_t geom_source_count = 0;
+    ContentHash128 geom_hash{};
+
+    bool coeff_valid = false;
+    std::size_t coeff_source_count = 0;
+    ContentHash128 coeff_hash{};
+
+    bool rules_valid = false;
+    int cached_low_npts = 0;
+    int cached_high_npts = 0;
+    ContentHash128 rules_hash{};
+
+    GpuDirectTetraWorkspaceStats stats{};
+
+    ~PersistentGpuWorkspace() { release_all(); }
+
+    void invalidate_fingerprints() noexcept
+    {
+        geom_valid = false;
+        geom_source_count = 0;
+        coeff_valid = false;
+        coeff_source_count = 0;
+        rules_valid = false;
+        cached_low_npts = 0;
+        cached_high_npts = 0;
+    }
+
+    void detach_without_free() noexcept
+    {
+        d_vx.detach();
+        d_vy.detach();
+        d_vz.detach();
+        d_coeff.detach();
+        d_cx.detach();
+        d_cy.detach();
+        d_cz.detach();
+        d_radius.detach();
+        d_abs_det.detach();
+        d_low_rule.detach();
+        d_high_rule.detach();
+        d_targets.detach();
+        d_far_h_xyz.detach();
+        d_far_error_sum.detach();
+        d_far_wn_sum.detach();
+        d_far_max_err.detach();
+        d_far_pair_count.detach();
+        d_far_kernel_evals.detach();
+        d_cpu_mask.detach();
+        d_target_full_cpu.detach();
+        stream = nullptr;
+        device_id = -1;
+        h_cpu_mask.clear();
+        h_cpu_mask.shrink_to_fit();
+        invalidate_fingerprints();
+        stats.stream_initialized = false;
+    }
+
+    void release_all() noexcept
+    {
+        int dev_count = 0;
+        const cudaError_t probe = cudaGetDeviceCount(&dev_count);
+        if (probe == cudaErrorCudartUnloading) {
+            detach_without_free();
+            return;
+        }
+
+        int prev_device = -1;
+        bool restore_device = false;
+        if (device_id >= 0 && probe == cudaSuccess && dev_count > 0) {
+            if (cudaGetDevice(&prev_device) == cudaSuccess && prev_device != device_id) {
+                if (cudaSetDevice(device_id) == cudaSuccess) {
+                    restore_device = true;
+                }
+            }
+        }
+
+        if (stream != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaStreamDestroy(stream);
+            stream = nullptr;
+        }
+
+        d_vx.reset();
+        d_vy.reset();
+        d_vz.reset();
+        d_coeff.reset();
+        d_cx.reset();
+        d_cy.reset();
+        d_cz.reset();
+        d_radius.reset();
+        d_abs_det.reset();
+        d_low_rule.reset();
+        d_high_rule.reset();
+        d_targets.reset();
+        d_far_h_xyz.reset();
+        d_far_error_sum.reset();
+        d_far_wn_sum.reset();
+        d_far_max_err.reset();
+        d_far_pair_count.reset();
+        d_far_kernel_evals.reset();
+        d_cpu_mask.reset();
+        d_target_full_cpu.reset();
+
+        if (restore_device) {
+            (void)cudaSetDevice(prev_device);
+        }
+
+        device_id = -1;
+        h_cpu_mask.clear();
+        h_cpu_mask.shrink_to_fit();
+        invalidate_fingerprints();
+        stats.stream_initialized = false;
+    }
+
+    bool ensure_stream(int current_device, std::string &error)
+    {
+        if (device_id >= 0 && device_id != current_device) {
+            release_all();
+        }
+        if (stream == nullptr) {
+            if (!check_cuda(
+                    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+                    "create persistent far-field stream", error)) {
+                stream = nullptr;
+                stats.stream_initialized = false;
+                return false;
+            }
+            device_id = current_device;
+            stats.stream_initialized = true;
+        }
+        return true;
+    }
+};
+
+std::mutex &workspace_mutex()
+{
+    static std::mutex m;
+    return m;
+}
+
+PersistentGpuWorkspace &global_workspace()
+{
+    static PersistentGpuWorkspace ws;
+    return ws;
+}
 
 struct DoubleDouble {
     double hi;
@@ -290,6 +576,44 @@ struct GpuSourceDeviceViews {
     std::size_t source_count;
 };
 
+__device__ __forceinline__ DoubleDouble warp_reduce_dd(DoubleDouble v, int lane)
+{
+    #pragma unroll
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        const double other_hi = __shfl_down_sync(0xffffffffu, v.hi, offset);
+        const double other_lo = __shfl_down_sync(0xffffffffu, v.lo, offset);
+        if (lane < offset) {
+            v = dd_add(v, DoubleDouble{other_hi, other_lo});
+        }
+    }
+    return v;
+}
+
+__device__ __forceinline__ double warp_reduce_max(double v, int lane)
+{
+    #pragma unroll
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        const double other = __shfl_down_sync(0xffffffffu, v, offset);
+        if (lane < offset && (other > v || isnan(other))) {
+            v = other;
+        }
+    }
+    return v;
+}
+
+__device__ __forceinline__ std::uint64_t warp_reduce_u64(std::uint64_t v, int lane)
+{
+    unsigned long long acc = static_cast<unsigned long long>(v);
+    #pragma unroll
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        const unsigned long long other = __shfl_down_sync(0xffffffffu, acc, offset);
+        if (lane < offset) {
+            acc += other;
+        }
+    }
+    return static_cast<std::uint64_t>(acc);
+}
+
 __global__ void direct_tetra_root_farfield_kernel(
     GpuSourceDeviceViews src,
     const double *__restrict__ d_target_xyz,
@@ -316,27 +640,23 @@ __global__ void direct_tetra_root_farfield_kernel(
         return;
     }
     const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
+    const int lane = tid & (kWarpSize - 1);
     const int warp_id = tid >> 5;
 
     const double tx = __ldg(&d_target_xyz[3u * local_target + 0u]);
     const double ty = __ldg(&d_target_xyz[3u * local_target + 1u]);
     const double tz = __ldg(&d_target_xyz[3u * local_target + 2u]);
 
-    __shared__ DoubleDouble sh_hx[kFarFieldBlockSize];
-    __shared__ DoubleDouble sh_hy[kFarFieldBlockSize];
-    __shared__ DoubleDouble sh_hz[kFarFieldBlockSize];
-    __shared__ double sh_err[kFarFieldBlockSize];
-    __shared__ DoubleDouble sh_wn[kFarFieldBlockSize];
-    __shared__ std::uint8_t sh_accepted[kFarFieldBlockSize];
-
-    DoubleDouble acc_hx{0.0, 0.0};
-    DoubleDouble acc_hy{0.0, 0.0};
-    DoubleDouble acc_hz{0.0, 0.0};
-    DoubleDouble acc_err{0.0, 0.0};
-    DoubleDouble acc_wn{0.0, 0.0};
-    double max_pair_err = 0.0;
-    std::uint64_t accepted_pairs = 0;
+    // Thread-local 106-bit DoubleDouble accumulators across strided source tiles:
+    // all 128 threads accumulate in parallel with zero per-tile barriers, then
+    // combine once via deterministic warp/block tree reduction.
+    DoubleDouble t_hx{0.0, 0.0};
+    DoubleDouble t_hy{0.0, 0.0};
+    DoubleDouble t_hz{0.0, 0.0};
+    DoubleDouble t_err{0.0, 0.0};
+    DoubleDouble t_wn{0.0, 0.0};
+    double t_max_err = 0.0;
+    std::uint64_t t_accepted_pairs = 0;
 
     const double inv_source_count = 1.0 / static_cast<double>(src.source_count);
     const double per_pair_atol = absolute_tolerance_apm * inv_source_count;
@@ -347,12 +667,6 @@ __global__ void direct_tetra_root_farfield_kernel(
         const bool active = (s < src.source_count);
 
         std::uint8_t needs_cpu = 0;
-        std::uint8_t accepted = 0;
-        DoubleDouble pair_hx{0.0, 0.0};
-        DoubleDouble pair_hy{0.0, 0.0};
-        DoubleDouble pair_hz{0.0, 0.0};
-        DoubleDouble pair_wn{0.0, 0.0};
-        double pair_err = 0.0;
 
         if (active) {
             const double cx = __ldg(&src.center_x[s]);
@@ -404,12 +718,15 @@ __global__ void direct_tetra_root_farfield_kernel(
                             isfinite(hi_norm) &&
                             isfinite(wn.hi) && isfinite(wn.lo) && wn.hi >= 0.0 &&
                             isfinite(pair_hint) && err <= pair_hint) {
-                        accepted = 1;
-                        pair_hx = hi_hx;
-                        pair_hy = hi_hy;
-                        pair_hz = hi_hz;
-                        pair_err = err;
-                        pair_wn = wn;
+                        t_hx = dd_add(t_hx, hi_hx);
+                        t_hy = dd_add(t_hy, hi_hy);
+                        t_hz = dd_add(t_hz, hi_hz);
+                        t_err = dd_add_d(t_err, err);
+                        t_wn = dd_add(t_wn, wn);
+                        if (err > t_max_err) {
+                            t_max_err = err;
+                        }
+                        ++t_accepted_pairs;
                     } else {
                         needs_cpu = 1;
                     }
@@ -423,39 +740,71 @@ __global__ void direct_tetra_root_farfield_kernel(
             d_cpu_mask[local_target * words_per_target + word_idx] =
                 static_cast<std::uint32_t>(warp_mask);
         }
-
-        sh_hx[tid] = pair_hx;
-        sh_hy[tid] = pair_hy;
-        sh_hz[tid] = pair_hz;
-        sh_err[tid] = pair_err;
-        sh_wn[tid] = pair_wn;
-        sh_accepted[tid] = accepted;
-        __syncthreads();
-
-        // Deterministic ascending source-index accumulation in 106-bit DoubleDouble.
-        if (tid == 0) {
-            const std::size_t remaining = src.source_count - tile_base;
-            const int tile_len = remaining < static_cast<std::size_t>(kFarFieldBlockSize)
-                ? static_cast<int>(remaining)
-                : kFarFieldBlockSize;
-            for (int i = 0; i < tile_len; ++i) {
-                if (sh_accepted[i] != 0) {
-                    acc_hx = dd_add(acc_hx, sh_hx[i]);
-                    acc_hy = dd_add(acc_hy, sh_hy[i]);
-                    acc_hz = dd_add(acc_hz, sh_hz[i]);
-                    acc_err = dd_add_d(acc_err, sh_err[i]);
-                    acc_wn = dd_add(acc_wn, sh_wn[i]);
-                    if (sh_err[i] > max_pair_err) {
-                        max_pair_err = sh_err[i];
-                    }
-                    ++accepted_pairs;
-                }
-            }
-        }
-        __syncthreads();
     }
 
+    // Parallel warp-level DoubleDouble tree reduction + 4-warp block reduction.
+    __shared__ DoubleDouble sh_warp_hx[kNumWarps];
+    __shared__ DoubleDouble sh_warp_hy[kNumWarps];
+    __shared__ DoubleDouble sh_warp_hz[kNumWarps];
+    __shared__ DoubleDouble sh_warp_err[kNumWarps];
+    __shared__ DoubleDouble sh_warp_wn[kNumWarps];
+    __shared__ double sh_warp_max_err[kNumWarps];
+    __shared__ std::uint64_t sh_warp_accepted[kNumWarps];
+
+    const unsigned int warp_has_accepted = __ballot_sync(0xffffffffu, t_accepted_pairs != 0u);
+    if (warp_has_accepted != 0u) {
+        const DoubleDouble w_hx = warp_reduce_dd(t_hx, lane);
+        const DoubleDouble w_hy = warp_reduce_dd(t_hy, lane);
+        const DoubleDouble w_hz = warp_reduce_dd(t_hz, lane);
+        const DoubleDouble w_err = warp_reduce_dd(t_err, lane);
+        const DoubleDouble w_wn = warp_reduce_dd(t_wn, lane);
+        const double w_max_err = warp_reduce_max(t_max_err, lane);
+        const std::uint64_t w_accepted = warp_reduce_u64(t_accepted_pairs, lane);
+        if (lane == 0) {
+            sh_warp_hx[warp_id] = w_hx;
+            sh_warp_hy[warp_id] = w_hy;
+            sh_warp_hz[warp_id] = w_hz;
+            sh_warp_err[warp_id] = w_err;
+            sh_warp_wn[warp_id] = w_wn;
+            sh_warp_max_err[warp_id] = w_max_err;
+            sh_warp_accepted[warp_id] = w_accepted;
+        }
+    } else if (lane == 0) {
+        sh_warp_hx[warp_id] = {0.0, 0.0};
+        sh_warp_hy[warp_id] = {0.0, 0.0};
+        sh_warp_hz[warp_id] = {0.0, 0.0};
+        sh_warp_err[warp_id] = {0.0, 0.0};
+        sh_warp_wn[warp_id] = {0.0, 0.0};
+        sh_warp_max_err[warp_id] = 0.0;
+        sh_warp_accepted[warp_id] = 0u;
+    }
+    __syncthreads();
+
     if (tid == 0) {
+        DoubleDouble acc_hx{0.0, 0.0};
+        DoubleDouble acc_hy{0.0, 0.0};
+        DoubleDouble acc_hz{0.0, 0.0};
+        DoubleDouble acc_err{0.0, 0.0};
+        DoubleDouble acc_wn{0.0, 0.0};
+        double max_pair_err = 0.0;
+        std::uint64_t accepted_pairs = 0;
+
+        #pragma unroll
+        for (int w = 0; w < kNumWarps; ++w) {
+            const std::uint64_t w_count = sh_warp_accepted[w];
+            if (w_count != 0u) {
+                acc_hx = dd_add(acc_hx, sh_warp_hx[w]);
+                acc_hy = dd_add(acc_hy, sh_warp_hy[w]);
+                acc_hz = dd_add(acc_hz, sh_warp_hz[w]);
+                acc_err = dd_add(acc_err, sh_warp_err[w]);
+                acc_wn = dd_add(acc_wn, sh_warp_wn[w]);
+                if (sh_warp_max_err[w] > max_pair_err || isnan(sh_warp_max_err[w])) {
+                    max_pair_err = sh_warp_max_err[w];
+                }
+                accepted_pairs += w_count;
+            }
+        }
+
         const double out_hx = __dadd_rn(acc_hx.hi, acc_hx.lo);
         const double out_hy = __dadd_rn(acc_hy.hi, acc_hy.lo);
         const double out_hz = __dadd_rn(acc_hz.hi, acc_hz.lo);
@@ -575,6 +924,11 @@ bool fullmag_cuda_direct_tetra_evaluate_root_farfield(
         return false;
     }
 
+    int current_device = 0;
+    if (!check_cuda(cudaGetDevice(&current_device), "query active CUDA device", error)) {
+        return false;
+    }
+
     out.far_h_xyz_apm.assign(3u * target_count, 0.0);
     out.far_error_sum_apm.assign(target_count, 0.0);
     out.far_weighted_norm_sum_apm.assign(target_count, 0.0);
@@ -588,31 +942,101 @@ bool fullmag_cuda_direct_tetra_evaluate_root_farfield(
         return true;
     }
 
-    CudaDeviceBuffer<double> d_vx, d_vy, d_vz, d_coeff;
-    CudaDeviceBuffer<double> d_cx, d_cy, d_cz, d_radius, d_abs_det;
-    CudaDeviceBuffer<double> d_low_rule, d_high_rule;
+    const ContentHash128 geom_hash = compute_geometry_hash(sources);
+    const ContentHash128 coeff_hash = compute_coeff_hash(sources);
+    const ContentHash128 rules_hash =
+        compute_rules_hash(low_rule_xyzw, low_npts, high_rule_xyzw, high_npts);
 
-    if (!d_vx.upload(sources.vertex_x.data(), sources.vertex_x.size(), "vertex_x", error) ||
-            !d_vy.upload(sources.vertex_y.data(), sources.vertex_y.size(), "vertex_y", error) ||
-            !d_vz.upload(sources.vertex_z.data(), sources.vertex_z.size(), "vertex_z", error) ||
-            !d_coeff.upload(sources.signed_coefficients_a.data(),
-                sources.signed_coefficients_a.size(), "signed_coefficients_a", error) ||
-            !d_cx.upload(sources.center_x.data(), sources.center_x.size(), "center_x", error) ||
-            !d_cy.upload(sources.center_y.data(), sources.center_y.size(), "center_y", error) ||
-            !d_cz.upload(sources.center_z.data(), sources.center_z.size(), "center_z", error) ||
-            !d_radius.upload(sources.bounding_radius.data(),
-                sources.bounding_radius.size(), "bounding_radius", error) ||
-            !d_abs_det.upload(sources.abs_det.data(), sources.abs_det.size(), "abs_det", error) ||
-            !d_low_rule.upload(low_rule_xyzw,
-                static_cast<std::size_t>(low_npts) * 4u, "low_rule", error) ||
-            !d_high_rule.upload(high_rule_xyzw,
-                static_cast<std::size_t>(high_npts) * 4u, "high_rule", error)) {
+    std::lock_guard<std::mutex> lock(workspace_mutex());
+    PersistentGpuWorkspace &ws = global_workspace();
+    if (!ws.ensure_stream(current_device, error)) {
         return false;
     }
 
+    struct StreamCleanupGuard {
+        PersistentGpuWorkspace &workspace;
+        bool active = true;
+        ~StreamCleanupGuard()
+        {
+            if (active && workspace.stream != nullptr) {
+                (void)cudaStreamSynchronize(workspace.stream);
+                workspace.invalidate_fingerprints();
+            }
+        }
+    } cleanup_guard{ws, true};
+
+    std::uint64_t *alloc_counter = &ws.stats.device_allocations;
+
+    const bool geom_hit = ws.geom_valid &&
+        ws.geom_source_count == sources.source_count &&
+        ws.geom_hash == geom_hash;
+    if (!geom_hit) {
+        ws.geom_valid = false;
+        if (!ws.d_vx.upload_async(sources.vertex_x.data(), sources.vertex_x.size(),
+                    ws.stream, "vertex_x", error, alloc_counter) ||
+                !ws.d_vy.upload_async(sources.vertex_y.data(), sources.vertex_y.size(),
+                    ws.stream, "vertex_y", error, alloc_counter) ||
+                !ws.d_vz.upload_async(sources.vertex_z.data(), sources.vertex_z.size(),
+                    ws.stream, "vertex_z", error, alloc_counter) ||
+                !ws.d_cx.upload_async(sources.center_x.data(), sources.center_x.size(),
+                    ws.stream, "center_x", error, alloc_counter) ||
+                !ws.d_cy.upload_async(sources.center_y.data(), sources.center_y.size(),
+                    ws.stream, "center_y", error, alloc_counter) ||
+                !ws.d_cz.upload_async(sources.center_z.data(), sources.center_z.size(),
+                    ws.stream, "center_z", error, alloc_counter) ||
+                !ws.d_radius.upload_async(sources.bounding_radius.data(),
+                    sources.bounding_radius.size(), ws.stream, "bounding_radius", error,
+                    alloc_counter) ||
+                !ws.d_abs_det.upload_async(sources.abs_det.data(), sources.abs_det.size(),
+                    ws.stream, "abs_det", error, alloc_counter)) {
+            return false;
+        }
+        ws.geom_valid = true;
+        ws.geom_source_count = sources.source_count;
+        ws.geom_hash = geom_hash;
+        ++ws.stats.source_geometry_uploads;
+    }
+
+    const bool coeff_hit = ws.coeff_valid &&
+        ws.coeff_source_count == sources.source_count &&
+        ws.coeff_hash == coeff_hash;
+    if (!coeff_hit) {
+        ws.coeff_valid = false;
+        if (!ws.d_coeff.upload_async(sources.signed_coefficients_a.data(),
+                sources.signed_coefficients_a.size(), ws.stream,
+                "signed_coefficients_a", error, alloc_counter)) {
+            return false;
+        }
+        ws.coeff_valid = true;
+        ws.coeff_source_count = sources.source_count;
+        ws.coeff_hash = coeff_hash;
+        ++ws.stats.source_coeff_uploads;
+    }
+
+    const bool rules_hit = ws.rules_valid &&
+        ws.cached_low_npts == low_npts &&
+        ws.cached_high_npts == high_npts &&
+        ws.rules_hash == rules_hash;
+    if (!rules_hit) {
+        ws.rules_valid = false;
+        if (!ws.d_low_rule.upload_async(low_rule_xyzw,
+                    static_cast<std::size_t>(low_npts) * 4u, ws.stream,
+                    "low_rule", error, alloc_counter) ||
+                !ws.d_high_rule.upload_async(high_rule_xyzw,
+                    static_cast<std::size_t>(high_npts) * 4u, ws.stream,
+                    "high_rule", error, alloc_counter)) {
+            return false;
+        }
+        ws.rules_valid = true;
+        ws.cached_low_npts = low_npts;
+        ws.cached_high_npts = high_npts;
+        ws.rules_hash = rules_hash;
+        ++ws.stats.rule_uploads;
+    }
+
     const GpuSourceDeviceViews src_views{
-        d_vx.get(), d_vy.get(), d_vz.get(), d_coeff.get(),
-        d_cx.get(), d_cy.get(), d_cz.get(), d_radius.get(), d_abs_det.get(),
+        ws.d_vx.get(), ws.d_vy.get(), ws.d_vz.get(), ws.d_coeff.get(),
+        ws.d_cx.get(), ws.d_cy.get(), ws.d_cz.get(), ws.d_radius.get(), ws.d_abs_det.get(),
         sources.source_count};
 
     const std::size_t words_per_target = (sources.source_count + 31u) / 32u;
@@ -622,98 +1046,110 @@ bool fullmag_cuda_direct_tetra_evaluate_root_farfield(
     const std::size_t max_batch = std::min<std::size_t>(
         target_count, std::min<std::size_t>(kMaxGridBlocksPerLaunch, max_batch_by_mask));
 
-    CudaDeviceBuffer<double> d_targets;
-    CudaDeviceBuffer<double> d_far_h_xyz, d_far_error_sum, d_far_wn_sum, d_far_max_err;
-    CudaDeviceBuffer<std::uint64_t> d_far_pair_count, d_far_kernel_evals;
-    CudaDeviceBuffer<std::uint32_t> d_cpu_mask;
-    CudaDeviceBuffer<std::uint8_t> d_target_full_cpu;
-
-    if (!d_targets.allocate(3u * max_batch, "targets", error) ||
-            !d_far_h_xyz.allocate(3u * max_batch, "far_h_xyz", error) ||
-            !d_far_error_sum.allocate(max_batch, "far_error_sum", error) ||
-            !d_far_wn_sum.allocate(max_batch, "far_weighted_norm_sum", error) ||
-            !d_far_max_err.allocate(max_batch, "far_max_pair_error", error) ||
-            !d_far_pair_count.allocate(max_batch, "far_pair_count", error) ||
-            !d_far_kernel_evals.allocate(max_batch, "far_kernel_evals", error) ||
-            !d_cpu_mask.allocate(max_batch * words_per_target, "cpu_mask", error) ||
-            !d_target_full_cpu.allocate(max_batch, "target_full_cpu", error)) {
+    if (!ws.d_targets.ensure_capacity(3u * max_batch, "targets", error, alloc_counter) ||
+            !ws.d_far_h_xyz.ensure_capacity(3u * max_batch, "far_h_xyz", error, alloc_counter) ||
+            !ws.d_far_error_sum.ensure_capacity(max_batch, "far_error_sum", error, alloc_counter) ||
+            !ws.d_far_wn_sum.ensure_capacity(
+                max_batch, "far_weighted_norm_sum", error, alloc_counter) ||
+            !ws.d_far_max_err.ensure_capacity(
+                max_batch, "far_max_pair_error", error, alloc_counter) ||
+            !ws.d_far_pair_count.ensure_capacity(
+                max_batch, "far_pair_count", error, alloc_counter) ||
+            !ws.d_far_kernel_evals.ensure_capacity(
+                max_batch, "far_kernel_evals", error, alloc_counter) ||
+            !ws.d_cpu_mask.ensure_capacity(
+                max_batch * words_per_target, "cpu_mask", error, alloc_counter) ||
+            !ws.d_target_full_cpu.ensure_capacity(
+                max_batch, "target_full_cpu", error, alloc_counter)) {
         return false;
     }
 
-    std::vector<std::uint32_t> h_cpu_mask(max_batch * words_per_target);
+    const std::size_t required_mask_words = max_batch * words_per_target;
+    if (ws.h_cpu_mask.size() < required_mask_words) {
+        ws.h_cpu_mask.resize(required_mask_words);
+    }
 
     for (std::size_t target_offset = 0; target_offset < target_count;
             target_offset += max_batch) {
         const std::size_t batch_count = std::min(max_batch, target_count - target_offset);
 
         if (!check_cuda(
-                cudaMemcpy(d_targets.get(), target_xyz + 3u * target_offset,
-                    3u * batch_count * sizeof(double), cudaMemcpyHostToDevice),
+                cudaMemcpyAsync(ws.d_targets.get(), target_xyz + 3u * target_offset,
+                    3u * batch_count * sizeof(double), cudaMemcpyHostToDevice, ws.stream),
                 "upload target batch", error)) {
             return false;
         }
 
         direct_tetra_root_farfield_kernel<<<
             static_cast<unsigned int>(batch_count),
-            static_cast<unsigned int>(kFarFieldBlockSize)>>>(
+            static_cast<unsigned int>(kFarFieldBlockSize),
+            0,
+            ws.stream>>>(
                 src_views,
-                d_targets.get(),
+                ws.d_targets.get(),
                 batch_count,
-                d_low_rule.get(),
+                ws.d_low_rule.get(),
                 low_npts,
-                d_high_rule.get(),
+                ws.d_high_rule.get(),
                 high_npts,
                 near_radius_factor,
                 relative_tolerance,
                 absolute_tolerance_apm,
                 words_per_target,
-                d_far_h_xyz.get(),
-                d_far_error_sum.get(),
-                d_far_wn_sum.get(),
-                d_far_max_err.get(),
-                d_far_pair_count.get(),
-                d_far_kernel_evals.get(),
-                d_cpu_mask.get(),
-                d_target_full_cpu.get());
+                ws.d_far_h_xyz.get(),
+                ws.d_far_error_sum.get(),
+                ws.d_far_wn_sum.get(),
+                ws.d_far_max_err.get(),
+                ws.d_far_pair_count.get(),
+                ws.d_far_kernel_evals.get(),
+                ws.d_cpu_mask.get(),
+                ws.d_target_full_cpu.get());
 
-        if (!check_cuda(cudaGetLastError(), "launch direct_tetra_root_farfield_kernel", error) ||
-                !check_cuda(cudaDeviceSynchronize(), "synchronize direct_tetra_root_farfield_kernel", error)) {
+        if (!check_cuda(cudaGetLastError(), "launch direct_tetra_root_farfield_kernel", error)) {
             return false;
         }
 
         if (!check_cuda(
-                cudaMemcpy(out.far_h_xyz_apm.data() + 3u * target_offset,
-                    d_far_h_xyz.get(), 3u * batch_count * sizeof(double),
-                    cudaMemcpyDeviceToHost), "download far_h_xyz", error) ||
+                cudaMemcpyAsync(out.far_h_xyz_apm.data() + 3u * target_offset,
+                    ws.d_far_h_xyz.get(), 3u * batch_count * sizeof(double),
+                    cudaMemcpyDeviceToHost, ws.stream), "download far_h_xyz", error) ||
                 !check_cuda(
-                    cudaMemcpy(out.far_error_sum_apm.data() + target_offset,
-                        d_far_error_sum.get(), batch_count * sizeof(double),
-                        cudaMemcpyDeviceToHost), "download far_error_sum", error) ||
+                    cudaMemcpyAsync(out.far_error_sum_apm.data() + target_offset,
+                        ws.d_far_error_sum.get(), batch_count * sizeof(double),
+                        cudaMemcpyDeviceToHost, ws.stream), "download far_error_sum", error) ||
                 !check_cuda(
-                    cudaMemcpy(out.far_weighted_norm_sum_apm.data() + target_offset,
-                        d_far_wn_sum.get(), batch_count * sizeof(double),
-                        cudaMemcpyDeviceToHost), "download far_weighted_norm_sum", error) ||
+                    cudaMemcpyAsync(out.far_weighted_norm_sum_apm.data() + target_offset,
+                        ws.d_far_wn_sum.get(), batch_count * sizeof(double),
+                        cudaMemcpyDeviceToHost, ws.stream),
+                    "download far_weighted_norm_sum", error) ||
                 !check_cuda(
-                    cudaMemcpy(out.far_max_pair_error_apm.data() + target_offset,
-                        d_far_max_err.get(), batch_count * sizeof(double),
-                        cudaMemcpyDeviceToHost), "download far_max_pair_error", error) ||
+                    cudaMemcpyAsync(out.far_max_pair_error_apm.data() + target_offset,
+                        ws.d_far_max_err.get(), batch_count * sizeof(double),
+                        cudaMemcpyDeviceToHost, ws.stream), "download far_max_pair_error", error) ||
                 !check_cuda(
-                    cudaMemcpy(out.far_pair_count.data() + target_offset,
-                        d_far_pair_count.get(), batch_count * sizeof(std::uint64_t),
-                        cudaMemcpyDeviceToHost), "download far_pair_count", error) ||
+                    cudaMemcpyAsync(out.far_pair_count.data() + target_offset,
+                        ws.d_far_pair_count.get(), batch_count * sizeof(std::uint64_t),
+                        cudaMemcpyDeviceToHost, ws.stream), "download far_pair_count", error) ||
                 !check_cuda(
-                    cudaMemcpy(out.far_kernel_evaluations.data() + target_offset,
-                        d_far_kernel_evals.get(), batch_count * sizeof(std::uint64_t),
-                        cudaMemcpyDeviceToHost), "download far_kernel_evaluations", error) ||
+                    cudaMemcpyAsync(out.far_kernel_evaluations.data() + target_offset,
+                        ws.d_far_kernel_evals.get(), batch_count * sizeof(std::uint64_t),
+                        cudaMemcpyDeviceToHost, ws.stream),
+                    "download far_kernel_evaluations", error) ||
                 !check_cuda(
-                    cudaMemcpy(out.target_requires_full_cpu_fallback.data() + target_offset,
-                        d_target_full_cpu.get(), batch_count * sizeof(std::uint8_t),
-                        cudaMemcpyDeviceToHost), "download target_full_cpu", error) ||
+                    cudaMemcpyAsync(out.target_requires_full_cpu_fallback.data() + target_offset,
+                        ws.d_target_full_cpu.get(), batch_count * sizeof(std::uint8_t),
+                        cudaMemcpyDeviceToHost, ws.stream), "download target_full_cpu", error) ||
                 !check_cuda(
-                    cudaMemcpy(h_cpu_mask.data(),
-                        d_cpu_mask.get(),
+                    cudaMemcpyAsync(ws.h_cpu_mask.data(),
+                        ws.d_cpu_mask.get(),
                         batch_count * words_per_target * sizeof(std::uint32_t),
-                        cudaMemcpyDeviceToHost), "download cpu_mask", error)) {
+                        cudaMemcpyDeviceToHost, ws.stream), "download cpu_mask", error)) {
+            return false;
+        }
+
+        // Single stream synchronization per batch after kernel + all 8 async D2H copies.
+        if (!check_cuda(cudaStreamSynchronize(ws.stream),
+                "synchronize direct_tetra_root_farfield batch", error)) {
             return false;
         }
 
@@ -721,7 +1157,7 @@ bool fullmag_cuda_direct_tetra_evaluate_root_farfield(
             const std::size_t global_t = target_offset + local_t;
             if (out.target_requires_full_cpu_fallback[global_t] == 0) {
                 const std::uint32_t *row_mask =
-                    h_cpu_mask.data() + local_t * words_per_target;
+                    ws.h_cpu_mask.data() + local_t * words_per_target;
                 for (std::size_t word = 0; word < words_per_target; ++word) {
                     std::uint32_t bits = row_mask[word];
                     if (bits == 0u) {
@@ -729,6 +1165,9 @@ bool fullmag_cuda_direct_tetra_evaluate_root_farfield(
                     }
                     const std::size_t base_s = word * 32u;
                     while (bits != 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+                        const int bit = __builtin_ctz(bits);
+#else
                         const std::uint32_t lsb = bits & (~bits + 1u);
                         int bit = 0;
                         std::uint32_t shifted = lsb;
@@ -736,6 +1175,7 @@ bool fullmag_cuda_direct_tetra_evaluate_root_farfield(
                             shifted >>= 1u;
                             ++bit;
                         }
+#endif
                         const std::size_t s = base_s + static_cast<std::size_t>(bit);
                         if (s < sources.source_count) {
                             out.cpu_pair_sources.push_back(static_cast<std::uint32_t>(s));
@@ -749,7 +1189,21 @@ bool fullmag_cuda_direct_tetra_evaluate_root_farfield(
         }
     }
 
+    ++ws.stats.evaluation_calls;
+    cleanup_guard.active = false;
     return true;
+}
+
+void fullmag_cuda_direct_tetra_release_workspace()
+{
+    std::lock_guard<std::mutex> lock(workspace_mutex());
+    global_workspace().release_all();
+}
+
+GpuDirectTetraWorkspaceStats fullmag_cuda_direct_tetra_workspace_stats()
+{
+    std::lock_guard<std::mutex> lock(workspace_mutex());
+    return global_workspace().stats;
 }
 
 } // namespace fullmag::fem::oersted

@@ -210,6 +210,8 @@ struct DeviceMultilayerTensorKernel {
     uint32_t src_layer = 0;
     double z_shift_meters = 0.0;
     uint64_t kernel_len = 0;
+    uint32_t fft_half_nx = 0;
+    uint64_t half_kernel_len = 0;
     DeviceDemagKernel tensor;
     DeviceMultilayerPullMap dst_pull_map;
 };
@@ -330,7 +332,10 @@ inline uint32_t adaptive_batch_pack_fsal_state(
 
 struct DeviceMultilayerFftWorkspace {
     fullmag_fdm_grid_desc fft_grid{};
+    uint32_t half_nx = 0;
     uint64_t cell_count = 0;
+    uint64_t half_cell_count = 0;
+    uint64_t real_stride = 0;
     uint64_t component_stride = 0;
     void *fft_x = nullptr;
     void *fft_y = nullptr;
@@ -338,11 +343,14 @@ struct DeviceMultilayerFftWorkspace {
     void *work_area = nullptr;
     uint64_t work_area_bytes = 0;
 #if FULLMAG_HAS_CUDA
-    cufftHandle plan = 0;
+    cufftHandle plan = 0;      // Forward plan (D2Z / R2C)
+    cufftHandle plan_inv = 0;  // Inverse plan (Z2D / C2R)
 #else
     void *plan = nullptr;
+    void *plan_inv = nullptr;
 #endif
     bool plan_valid = false;
+    bool plan_inv_valid = false;
     bool components_share_allocation = false;
 };
 
@@ -927,8 +935,8 @@ struct Context {
     uint64_t fft_work_area_bytes = 0;
     DeviceDemagKernel demag_kernel;
 #if FULLMAG_HAS_CUDA
-    cufftHandle fft_plan = 0;          // Forward plan (D2Z / R2C single-layer; Z2Z / C2C when bound to multilayer)
-    cufftHandle fft_plan_inv = 0;      // Inverse plan (Z2D / C2R single-layer)
+    cufftHandle fft_plan = 0;          // Forward plan (D2Z / R2C)
+    cufftHandle fft_plan_inv = 0;      // Inverse plan (Z2D / C2R)
 #else
     void *fft_plan = nullptr;
     void *fft_plan_inv = nullptr;
@@ -970,6 +978,9 @@ struct Context {
     // Native FDM ABI v2 multilayer staging. These buffers are uploaded and
     // stepped separately from the legacy single-grid state.
     bool has_multilayer_plan_v2 = false;
+    // Pending endpoint observable field mask produced by a multilayer step
+    // attempt; published into endpoint_field_cache only on step commit.
+    uint64_t multilayer_pending_endpoint_field_mask = 0;
     // Valid only after the DMI launcher has cleared every multilayer channel.
     // Active DMI invalidates it before writing any nonzero candidate field.
     bool multilayer_dmi_zero_fields_valid = false;
@@ -979,7 +990,15 @@ struct Context {
     bool multilayer_bb_evaluation_valid = false;
     double *multilayer_bb_partials = nullptr;
     double *multilayer_bb_scalars = nullptr;
+    double *multilayer_bb_host_pinned = nullptr;
     uint64_t multilayer_bb_partial_capacity = 0;
+    uint64_t multilayer_bb_host_pinned_capacity = 0;
+    // Lazily allocated once for lightweight GPU multilayer scalar snapshots.
+    double *multilayer_scalar_partials = nullptr;
+    double *multilayer_scalar_results = nullptr;
+    double *multilayer_scalar_host_pinned = nullptr;
+    uint64_t multilayer_scalar_partial_capacity = 0;
+    uint32_t multilayer_scalar_layer_capacity = 0;
     // Lazily allocated once for single-layer PG-BB scalar reductions.
     bool single_layer_bb_history_valid = false;
     bool single_layer_bb_evaluation_valid = false;
@@ -3304,6 +3323,16 @@ bool context_download_scalar_f32(
 // FP64 PG-BB: op 0 evaluates, 1 captures accepted m/g/H, 2 retracts a
 // trial from accepted state, 3 restores accepted m. Scalars are layer-major.
 bool context_multilayer_bb(Context &, uint32_t, double, double *, uint64_t);
+// GPU scalar-only snapshot for staged v2 multilayer or region-masked stacked handles.
+bool context_prepare_multilayer_scalar_workspace(
+    Context &ctx,
+    uint32_t layer_count);
+bool context_snapshot_multilayer_scalars_v1(
+    Context &ctx,
+    fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
+    uint32_t layer_count);
+bool launch_rotated_interfacial_dmi_field_fp64(Context &ctx);
+bool launch_rotated_interfacial_dmi_field_fp32(Context &ctx);
 // Single-layer PG-BB: op 0 evaluates, 1 captures accepted m/g/H, 2 retracts a
 // trial from accepted state, 3 restores accepted m.
 bool context_single_layer_bb(Context &, uint32_t, double, double *, uint64_t);
