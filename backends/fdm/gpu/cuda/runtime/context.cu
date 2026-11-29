@@ -1277,6 +1277,11 @@ static void free_multilayer_fft_workspace(
         workspace.plan = 0;
         workspace.plan_valid = false;
     }
+    if (workspace.plan_inv_valid) {
+        cufftDestroy(workspace.plan_inv);
+        workspace.plan_inv = 0;
+        workspace.plan_inv_valid = false;
+    }
     if (workspace.work_area) {
         cudaFree(workspace.work_area);
         workspace.work_area = nullptr;
@@ -1292,7 +1297,10 @@ static void free_multilayer_fft_workspace(
         if (workspace.fft_y) { cudaFree(workspace.fft_y); workspace.fft_y = nullptr; }
         if (workspace.fft_z) { cudaFree(workspace.fft_z); workspace.fft_z = nullptr; }
     }
+    workspace.half_nx = 0;
     workspace.cell_count = 0;
+    workspace.half_cell_count = 0;
+    workspace.real_stride = 0;
     workspace.component_stride = 0;
     workspace.components_share_allocation = false;
 }
@@ -1336,6 +1344,17 @@ static void free_multilayer_fft_workspaces(Context &ctx) {
 
 static uint64_t flatten_grid_index(uint32_t x, uint32_t y, uint32_t z, const fullmag_fdm_grid_desc &grid) {
     return (static_cast<uint64_t>(z) * grid.ny + y) * grid.nx + x;
+}
+
+static uint64_t flatten_real_fft_index(
+    uint32_t x,
+    uint32_t y,
+    uint32_t z,
+    const fullmag_fdm_grid_desc &fft_grid)
+{
+    const uint64_t real_pitch_x =
+        static_cast<uint64_t>(fft_grid.nx / 2u + 1u) * 2u;
+    return (static_cast<uint64_t>(z) * fft_grid.ny + y) * real_pitch_x + x;
 }
 
 static uint64_t clamp_grid_index(int64_t value, uint32_t upper) {
@@ -1520,7 +1539,7 @@ static void build_pull_map_host(
                             const uint32_t ix = static_cast<uint32_t>(clamp_grid_index(x0 + dx, convolution_grid.nx));
                             const double wx_i = dx == 0 ? 1.0 - wx : wx;
                             const uint64_t dst = native_idx * 8 + corner;
-                            indices[dst] = flatten_grid_index(ix, iy, iz, fft_grid);
+                            indices[dst] = flatten_real_fft_index(ix, iy, iz, fft_grid);
                             weights[dst] = wx_i * wy_i * wz_i;
                             ++corner;
                         }
@@ -1592,7 +1611,7 @@ static void build_centered_aligned_pull_map_host(
             for (uint32_t nx = 0; nx < native_grid.nx; ++nx) {
                 const uint64_t native_idx =
                     flatten_grid_index(nx, ny, nz, native_grid);
-                const uint64_t fft_idx = flatten_grid_index(
+                const uint64_t fft_idx = flatten_real_fft_index(
                     nx + offset_x,
                     ny + offset_y,
                     nz,
@@ -1911,9 +1930,14 @@ bool context_preflight_multilayer_workspace_v2(
          kernel_index < plan.kernel_count;
          ++kernel_index)
     {
+        const fullmag_fdm_grid_desc &kgrid = plan.kernels[kernel_index].fft_grid;
+        const uint64_t half_nx = static_cast<uint64_t>(kgrid.nx) / 2u + 1u;
+        uint64_t half_kernel_len = 0;
         uint64_t kernel_component_bytes = 0;
-        if (!multiply(
-                plan.kernels[kernel_index].kernel_len,
+        if (!multiply(half_nx, kgrid.ny, half_kernel_len) ||
+            !multiply(half_kernel_len, kgrid.nz, half_kernel_len) ||
+            !multiply(
+                half_kernel_len,
                 complex_bytes,
                 kernel_component_bytes) ||
             !add_multilayer_workspace_allocations(
@@ -2012,8 +2036,19 @@ bool context_preflight_multilayer_workspace_v2(
 
         for (const fullmag_fdm_grid_desc &grid : unique_fft_grids) {
             const uint64_t fft_cell_count = grid_cell_count(grid);
+            const uint64_t half_nx = static_cast<uint64_t>(grid.nx) / 2u + 1u;
+            uint64_t half_cell_count = 0;
+            uint64_t real_stride = 0;
+            if (!multiply(half_nx, grid.ny, half_cell_count) ||
+                !multiply(half_cell_count, grid.nz, half_cell_count) ||
+                !multiply(half_cell_count, uint64_t{2}, real_stride))
+            {
+                return false;
+            }
             if (fft_cell_count >
-                static_cast<uint64_t>(std::numeric_limits<int>::max()))
+                    static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                real_stride >
+                    static_cast<uint64_t>(std::numeric_limits<int>::max()))
             {
                 ctx.last_error =
                     "multilayer demag FFT component stride exceeds cuFFT PlanMany limit";
@@ -2022,7 +2057,7 @@ bool context_preflight_multilayer_workspace_v2(
             uint64_t fft_buffer_element_count = 0;
             uint64_t fft_buffer_allocation_bytes = 0;
             if (!multiply(
-                    fft_cell_count,
+                    half_cell_count,
                     uint64_t{3},
                     fft_buffer_element_count) ||
                 !multiply(
@@ -2064,13 +2099,14 @@ bool context_preflight_multilayer_workspace_v2(
             }
         }
 
-        const bool all_identity = std::all_of(
+        const bool all_batch_eligible_transfers = std::all_of(
             plan.layers,
             plan.layers + plan.layer_count,
             [](const fullmag_fdm_layer_desc_v2 &layer) {
-                return layer.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY;
+                return layer.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY ||
+                    layer.transfer_kind == FULLMAG_FDM_TRANSFER_CENTERED_ALIGNED;
             });
-        if (all_identity) {
+        if (all_batch_eligible_transfers) {
             const fullmag_fdm_layer_desc_v2 &first_layer = plan.layers[0];
             auto same_grid = [](
                 const fullmag_fdm_grid_desc &lhs,
@@ -2079,83 +2115,108 @@ bool context_preflight_multilayer_workspace_v2(
                     lhs.nz == rhs.nz && lhs.dx == rhs.dx &&
                     lhs.dy == rhs.dy && lhs.dz == rhs.dz;
             };
-            if (!same_grid(
-                    first_layer.native_grid,
-                    first_layer.convolution_grid))
-            {
-                ctx.last_error =
-                    "D-07 batched multilayer workspace requires identity native/convolution grids";
-                return false;
-            }
+            bool batch_geometry_common = true;
             for (uint32_t layer_index = 0;
                  layer_index < plan.layer_count;
                  ++layer_index)
             {
                 const fullmag_fdm_layer_desc_v2 &layer =
                     plan.layers[layer_index];
-                if (!same_grid(layer.native_grid, first_layer.native_grid) ||
-                    !same_grid(
+                if (layer.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY &&
+                    !same_grid(layer.native_grid, layer.convolution_grid))
+                {
+                    if (std::all_of(
+                            plan.layers,
+                            plan.layers + plan.layer_count,
+                            [](const fullmag_fdm_layer_desc_v2 &l) {
+                                return l.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY;
+                            })) {
+                        ctx.last_error =
+                            "D-07 batched multilayer workspace requires identity native/convolution grids";
+                        return false;
+                    }
+                    batch_geometry_common = false;
+                    break;
+                }
+                if (!same_grid(
                         layer.convolution_grid,
                         first_layer.convolution_grid))
                 {
-                    ctx.last_error =
-                        "D-07 batched multilayer workspace requires one common identity layer grid";
-                    return false;
+                    if (std::all_of(
+                            plan.layers,
+                            plan.layers + plan.layer_count,
+                            [](const fullmag_fdm_layer_desc_v2 &l) {
+                                return l.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY;
+                            })) {
+                        ctx.last_error =
+                            "D-07 batched multilayer workspace requires one common identity layer grid";
+                        return false;
+                    }
+                    batch_geometry_common = false;
+                    break;
                 }
             }
 
-            const fullmag_fdm_grid_desc &fft_grid = plan.kernels[0].fft_grid;
-            const uint64_t fft_cell_count = grid_cell_count(fft_grid);
-            const bool native_grid_fits_fft =
-                first_layer.native_grid.nx <= fft_grid.nx &&
-                first_layer.native_grid.ny <= fft_grid.ny &&
-                first_layer.native_grid.nz <= fft_grid.nz &&
-                first_layer.native_grid.dx == fft_grid.dx &&
-                first_layer.native_grid.dy == fft_grid.dy &&
-                first_layer.native_grid.dz == fft_grid.dz;
-            if (fft_cell_count == 0 || !native_grid_fits_fft) {
-                ctx.last_error =
-                    "D-07 batched multilayer workspace requires a common padded FFT grid";
-                return false;
-            }
-            for (uint32_t kernel_index = 0;
-                 kernel_index < plan.kernel_count;
-                 ++kernel_index)
-            {
-                const fullmag_fdm_tensor_kernel_desc_v2 &kernel =
-                    plan.kernels[kernel_index];
-                if (kernel.kernel_len != fft_cell_count ||
-                    !same_grid(kernel.fft_grid, fft_grid) ||
-                    kernel.src_layer >= plan.layer_count ||
-                    kernel.dst_layer >= plan.layer_count)
+            if (batch_geometry_common) {
+                const fullmag_fdm_grid_desc &fft_grid = plan.kernels[0].fft_grid;
+                const uint64_t fft_cell_count = grid_cell_count(fft_grid);
+                const uint64_t half_nx = static_cast<uint64_t>(fft_grid.nx) / 2u + 1u;
+                uint64_t half_cell_count = 0;
+                if (!multiply(half_nx, fft_grid.ny, half_cell_count) ||
+                    !multiply(half_cell_count, fft_grid.nz, half_cell_count)) {
+                    return false;
+                }
+                const bool conv_grid_fits_fft =
+                    first_layer.convolution_grid.nx <= fft_grid.nx &&
+                    first_layer.convolution_grid.ny <= fft_grid.ny &&
+                    first_layer.convolution_grid.nz <= fft_grid.nz &&
+                    first_layer.convolution_grid.dx == fft_grid.dx &&
+                    first_layer.convolution_grid.dy == fft_grid.dy &&
+                    first_layer.convolution_grid.dz == fft_grid.dz;
+                if (fft_cell_count == 0 || !conv_grid_fits_fft) {
+                    ctx.last_error =
+                        "D-07 batched multilayer workspace requires a common padded FFT grid";
+                    return false;
+                }
+                for (uint32_t kernel_index = 0;
+                     kernel_index < plan.kernel_count;
+                     ++kernel_index)
                 {
-                    ctx.last_error =
-                        "D-07 batched multilayer workspace requires one common FFT grid and valid layer pairs";
+                    const fullmag_fdm_tensor_kernel_desc_v2 &kernel =
+                        plan.kernels[kernel_index];
+                    if (kernel.kernel_len != fft_cell_count ||
+                        !same_grid(kernel.fft_grid, fft_grid) ||
+                        kernel.src_layer >= plan.layer_count ||
+                        kernel.dst_layer >= plan.layer_count)
+                    {
+                        ctx.last_error =
+                            "D-07 batched multilayer workspace requires one common FFT grid and valid layer pairs";
+                        return false;
+                    }
+                }
+
+                uint64_t batch_element_count = 0;
+                if (!multiply(
+                        static_cast<uint64_t>(plan.layer_count),
+                        uint64_t{3},
+                        batch_element_count) ||
+                    !multiply(
+                        batch_element_count,
+                        half_cell_count,
+                        batch_element_count) ||
+                    !multiply(
+                        batch_element_count,
+                        complex_bytes,
+                        batch_element_count) ||
+                    !add_multilayer_workspace_allocations(
+                        ctx,
+                        estimate,
+                        estimate.batch_fft_bytes,
+                        2,
+                        batch_element_count))
+                {
                     return false;
                 }
-            }
-
-            uint64_t batch_element_count = 0;
-            if (!multiply(
-                    static_cast<uint64_t>(plan.layer_count),
-                    uint64_t{3},
-                    batch_element_count) ||
-                !multiply(
-                    batch_element_count,
-                    fft_cell_count,
-                    batch_element_count) ||
-                !multiply(
-                    batch_element_count,
-                    complex_bytes,
-                    batch_element_count) ||
-                !add_multilayer_workspace_allocations(
-                    ctx,
-                    estimate,
-                    estimate.batch_fft_bytes,
-                    2,
-                    batch_element_count))
-            {
-                return false;
             }
         }
 
@@ -2321,15 +2382,61 @@ static bool upload_tensor_kernel_component(
     return true;
 }
 
+static bool upload_tensor_kernel_component_r2c(
+    Context &ctx,
+    void *dst,
+    const fullmag_fdm_complex64 *src,
+    const fullmag_fdm_grid_desc &fft_grid,
+    uint32_t half_nx,
+    uint64_t half_kernel_len,
+    const char *label)
+{
+    const uint64_t px = fft_grid.nx;
+    const uint64_t py = fft_grid.ny;
+    const uint64_t pz = fft_grid.nz;
+    const uint64_t sx = half_nx;
+    if (sx == 0 || sx > px || half_kernel_len != sx * py * pz) {
+        ctx.last_error = "multilayer R2C kernel half-spectrum dimensions mismatch";
+        return false;
+    }
+    // Extract the Hermitian half-spectrum (0 <= kx < px/2 + 1) from the full
+    // complex spectrum supplied over the public C ABI, then reuse the
+    // existing upload_tensor_kernel_component H2D path.
+    std::vector<fullmag_fdm_complex64> half(static_cast<size_t>(half_kernel_len));
+    for (uint64_t z = 0; z < pz; ++z) {
+        for (uint64_t y = 0; y < py; ++y) {
+            const uint64_t src_row = (z * py + y) * px;
+            const uint64_t dst_row = (z * py + y) * sx;
+            std::memcpy(
+                half.data() + dst_row,
+                src + src_row,
+                static_cast<size_t>(sx) * sizeof(fullmag_fdm_complex64));
+        }
+    }
+    return upload_tensor_kernel_component(ctx, dst, half.data(), half_kernel_len, label);
+}
+
 static bool free_multilayer_plan_v2(Context &ctx) {
     if (ctx.multilayer_bb_partials) cudaFree(ctx.multilayer_bb_partials);
     if (ctx.multilayer_bb_scalars) cudaFree(ctx.multilayer_bb_scalars);
+    if (ctx.multilayer_bb_host_pinned) cudaFreeHost(ctx.multilayer_bb_host_pinned);
+    if (ctx.multilayer_scalar_partials) cudaFree(ctx.multilayer_scalar_partials);
+    if (ctx.multilayer_scalar_results) cudaFree(ctx.multilayer_scalar_results);
+    if (ctx.multilayer_scalar_host_pinned) cudaFreeHost(ctx.multilayer_scalar_host_pinned);
     ctx.multilayer_xy_periodic = false;
+    ctx.multilayer_pending_endpoint_field_mask = 0;
     ctx.multilayer_bb_history_valid = false;
     ctx.multilayer_bb_evaluation_valid = false;
     ctx.multilayer_bb_partials = nullptr;
     ctx.multilayer_bb_scalars = nullptr;
+    ctx.multilayer_bb_host_pinned = nullptr;
     ctx.multilayer_bb_partial_capacity = 0;
+    ctx.multilayer_bb_host_pinned_capacity = 0;
+    ctx.multilayer_scalar_partials = nullptr;
+    ctx.multilayer_scalar_results = nullptr;
+    ctx.multilayer_scalar_host_pinned = nullptr;
+    ctx.multilayer_scalar_partial_capacity = 0;
+    ctx.multilayer_scalar_layer_capacity = 0;
     free_multilayer_fft_workspaces(ctx);
     bool rotated_dmi_released = true;
     for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
@@ -3016,6 +3123,7 @@ static bool multilayer_fft_workspace_matches_grid(
     uint64_t cell_count)
 {
     return workspace.plan_valid &&
+        workspace.plan_inv_valid &&
         workspace.fft_x != nullptr &&
         workspace.fft_y != nullptr &&
         workspace.fft_z != nullptr &&
@@ -3032,10 +3140,10 @@ static void bind_multilayer_fft_workspace(
     ctx.fft_nx = workspace.fft_grid.nx;
     ctx.fft_ny = workspace.fft_grid.ny;
     ctx.fft_nz = workspace.fft_grid.nz;
-    ctx.fft_half_nx = 0;
+    ctx.fft_half_nx = workspace.half_nx;
     ctx.fft_cell_count = workspace.cell_count;
-    ctx.fft_half_cell_count = 0;
-    ctx.fft_real_stride = 0;
+    ctx.fft_half_cell_count = workspace.half_cell_count;
+    ctx.fft_real_stride = workspace.real_stride;
     ctx.fft_component_stride = workspace.component_stride;
     ctx.fft_x = workspace.fft_x;
     ctx.fft_y = workspace.fft_y;
@@ -3043,9 +3151,9 @@ static void bind_multilayer_fft_workspace(
     ctx.fft_work_area = workspace.work_area;
     ctx.fft_work_area_bytes = workspace.work_area_bytes;
     ctx.fft_plan = workspace.plan;
-    ctx.fft_plan_inv = 0;
+    ctx.fft_plan_inv = workspace.plan_inv;
     ctx.fft_plan_valid = workspace.plan_valid;
-    ctx.fft_plan_inv_valid = false;
+    ctx.fft_plan_inv_valid = workspace.plan_inv_valid;
     ctx.fft_components_share_allocation = workspace.components_share_allocation;
     ctx.thin_film_2d_demag = workspace.fft_grid.nz == 1;
     ctx.fft_workspace_bound_to_multilayer_cache = true;
@@ -3057,9 +3165,14 @@ static bool alloc_multilayer_fft_workspace(
     const fullmag_fdm_grid_desc &grid)
 {
     workspace.fft_grid = grid;
+    workspace.half_nx = grid.nx / 2u + 1u;
     workspace.cell_count = grid_cell_count(grid);
+    workspace.half_cell_count =
+        static_cast<uint64_t>(workspace.half_nx) * grid.ny * grid.nz;
+    workspace.real_stride = uint64_t{2} * workspace.half_cell_count;
 
-    if (workspace.cell_count > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+    if (workspace.cell_count > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+        workspace.real_stride > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
         ctx.last_error = "multilayer demag FFT component stride exceeds cuFFT PlanMany limit";
         return false;
     }
@@ -3067,132 +3180,172 @@ static bool alloc_multilayer_fft_workspace(
     const bool thin_film = grid.nz == 1;
     const int rank = thin_film ? 2 : 3;
     int dims[3] = {};
+    int real_nembed[3] = {};
+    int complex_nembed[3] = {};
+    const int real_pitch_x = static_cast<int>(uint64_t{2} * workspace.half_nx);
+    const int complex_pitch_x = static_cast<int>(workspace.half_nx);
     if (thin_film) {
         dims[0] = static_cast<int>(grid.ny);
         dims[1] = static_cast<int>(grid.nx);
+        real_nembed[0] = static_cast<int>(grid.ny);
+        real_nembed[1] = real_pitch_x;
+        complex_nembed[0] = static_cast<int>(grid.ny);
+        complex_nembed[1] = complex_pitch_x;
     } else {
         dims[0] = static_cast<int>(grid.nz);
         dims[1] = static_cast<int>(grid.ny);
         dims[2] = static_cast<int>(grid.nx);
+        real_nembed[0] = static_cast<int>(grid.nz);
+        real_nembed[1] = static_cast<int>(grid.ny);
+        real_nembed[2] = real_pitch_x;
+        complex_nembed[0] = static_cast<int>(grid.nz);
+        complex_nembed[1] = static_cast<int>(grid.ny);
+        complex_nembed[2] = complex_pitch_x;
     }
-    int inembed[3] = {dims[0], dims[1], dims[2]};
-    int onembed[3] = {dims[0], dims[1], dims[2]};
-    const int component_stride = static_cast<int>(workspace.cell_count);
+    const int real_component_stride = static_cast<int>(workspace.real_stride);
+    const int complex_component_stride = static_cast<int>(workspace.half_cell_count);
+    const bool is_fp64 = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE;
+    const cufftType forward_transform = is_fp64 ? CUFFT_D2Z : CUFFT_R2C;
+    const cufftType inverse_transform = is_fp64 ? CUFFT_Z2D : CUFFT_C2R;
+    const size_t complex_bytes = is_fp64 ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);
+    const size_t component_bytes = static_cast<size_t>(workspace.half_cell_count) * complex_bytes;
 
-    if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
-        size_t bytes = workspace.cell_count * sizeof(cufftDoubleComplex);
-        cudaError_t err = cudaMalloc(&workspace.fft_x, bytes * 3);
-        if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMalloc(multilayer_fft_xyz)", err); return false; }
-        auto *base = static_cast<cufftDoubleComplex*>(workspace.fft_x);
-        workspace.fft_y = base + workspace.cell_count;
-        workspace.fft_z = base + (2 * workspace.cell_count);
-        workspace.component_stride = workspace.cell_count;
-        workspace.components_share_allocation = true;
+    cudaError_t err = cudaMalloc(&workspace.fft_x, component_bytes * 3);
+    if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMalloc(multilayer_fft_xyz)", err); return false; }
+    auto *base = static_cast<unsigned char *>(workspace.fft_x);
+    workspace.fft_y = base + component_bytes;
+    workspace.fft_z = base + (2 * component_bytes);
+    workspace.component_stride = workspace.half_cell_count;
+    workspace.components_share_allocation = true;
 
-        cufftResult fft_err = cufftCreate(&workspace.plan);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftCreate(multilayer Z2Z, batch=3)", fft_err);
-            return false;
-        }
-        workspace.plan_valid = true;
+    cufftResult fft_err = cufftCreate(&workspace.plan);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftCreate(multilayer D2Z, batch=3)" : "cufftCreate(multilayer R2C, batch=3)",
+            fft_err);
+        return false;
+    }
+    workspace.plan_valid = true;
 
-        fft_err = cufftSetAutoAllocation(workspace.plan, 0);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftSetAutoAllocation(multilayer Z2Z, batch=3)", fft_err);
-            return false;
-        }
+    fft_err = cufftSetAutoAllocation(workspace.plan, 0);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftSetAutoAllocation(multilayer D2Z, batch=3)"
+                    : "cufftSetAutoAllocation(multilayer R2C, batch=3)",
+            fft_err);
+        return false;
+    }
 
-        size_t work_area_bytes = 0;
-        fft_err = cufftMakePlanMany(
-            workspace.plan,
-            rank,
-            dims,
-            inembed,
-            1,
-            component_stride,
-            onembed,
-            1,
-            component_stride,
-            CUFFT_Z2Z,
-            3,
-            &work_area_bytes);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftMakePlanMany(multilayer Z2Z, batch=3)", fft_err);
-            return false;
-        }
+    size_t fwd_work_area_bytes = 0;
+    fft_err = cufftMakePlanMany(
+        workspace.plan,
+        rank,
+        dims,
+        real_nembed,
+        1,
+        real_component_stride,
+        complex_nembed,
+        1,
+        complex_component_stride,
+        forward_transform,
+        3,
+        &fwd_work_area_bytes);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftMakePlanMany(multilayer D2Z, batch=3)"
+                    : "cufftMakePlanMany(multilayer R2C, batch=3)",
+            fft_err);
+        return false;
+    }
 
-        workspace.work_area_bytes = static_cast<uint64_t>(work_area_bytes);
-        if (work_area_bytes > 0) {
-            err = cudaMalloc(&workspace.work_area, work_area_bytes);
-            if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMalloc(multilayer_fft_work_area)", err); return false; }
-        }
-        fft_err = cufftSetWorkArea(workspace.plan, workspace.work_area);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftSetWorkArea(multilayer Z2Z, batch=3)", fft_err);
-            return false;
-        }
-        fft_err = cufftSetStream(workspace.plan, context_compute_stream(ctx));
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftSetStream(multilayer Z2Z, batch=3)", fft_err);
-            return false;
-        }
-    } else {
-        size_t bytes = workspace.cell_count * sizeof(cufftComplex);
-        cudaError_t err = cudaMalloc(&workspace.fft_x, bytes * 3);
-        if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMalloc(multilayer_fft_xyz)", err); return false; }
-        auto *base = static_cast<cufftComplex*>(workspace.fft_x);
-        workspace.fft_y = base + workspace.cell_count;
-        workspace.fft_z = base + (2 * workspace.cell_count);
-        workspace.component_stride = workspace.cell_count;
-        workspace.components_share_allocation = true;
+    fft_err = cufftCreate(&workspace.plan_inv);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftCreate(multilayer Z2D, batch=3)" : "cufftCreate(multilayer C2R, batch=3)",
+            fft_err);
+        return false;
+    }
+    workspace.plan_inv_valid = true;
 
-        cufftResult fft_err = cufftCreate(&workspace.plan);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftCreate(multilayer C2C, batch=3)", fft_err);
-            return false;
-        }
-        workspace.plan_valid = true;
+    fft_err = cufftSetAutoAllocation(workspace.plan_inv, 0);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftSetAutoAllocation(multilayer Z2D, batch=3)"
+                    : "cufftSetAutoAllocation(multilayer C2R, batch=3)",
+            fft_err);
+        return false;
+    }
 
-        fft_err = cufftSetAutoAllocation(workspace.plan, 0);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftSetAutoAllocation(multilayer C2C, batch=3)", fft_err);
-            return false;
-        }
+    size_t inv_work_area_bytes = 0;
+    fft_err = cufftMakePlanMany(
+        workspace.plan_inv,
+        rank,
+        dims,
+        complex_nembed,
+        1,
+        complex_component_stride,
+        real_nembed,
+        1,
+        real_component_stride,
+        inverse_transform,
+        3,
+        &inv_work_area_bytes);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftMakePlanMany(multilayer Z2D, batch=3)"
+                    : "cufftMakePlanMany(multilayer C2R, batch=3)",
+            fft_err);
+        return false;
+    }
 
-        size_t work_area_bytes = 0;
-        fft_err = cufftMakePlanMany(
-            workspace.plan,
-            rank,
-            dims,
-            inembed,
-            1,
-            component_stride,
-            onembed,
-            1,
-            component_stride,
-            CUFFT_C2C,
-            3,
-            &work_area_bytes);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftMakePlanMany(multilayer C2C, batch=3)", fft_err);
-            return false;
-        }
-
-        workspace.work_area_bytes = static_cast<uint64_t>(work_area_bytes);
-        if (work_area_bytes > 0) {
-            err = cudaMalloc(&workspace.work_area, work_area_bytes);
-            if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMalloc(multilayer_fft_work_area)", err); return false; }
-        }
-        fft_err = cufftSetWorkArea(workspace.plan, workspace.work_area);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftSetWorkArea(multilayer C2C, batch=3)", fft_err);
-            return false;
-        }
-        fft_err = cufftSetStream(workspace.plan, context_compute_stream(ctx));
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftSetStream(multilayer C2C, batch=3)", fft_err);
-            return false;
-        }
+    const size_t work_area_bytes = std::max(fwd_work_area_bytes, inv_work_area_bytes);
+    workspace.work_area_bytes = static_cast<uint64_t>(work_area_bytes);
+    if (work_area_bytes > 0) {
+        err = cudaMalloc(&workspace.work_area, work_area_bytes);
+        if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMalloc(multilayer_fft_work_area)", err); return false; }
+    }
+    fft_err = cufftSetWorkArea(workspace.plan, workspace.work_area);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftSetWorkArea(multilayer D2Z, batch=3)"
+                    : "cufftSetWorkArea(multilayer R2C, batch=3)",
+            fft_err);
+        return false;
+    }
+    fft_err = cufftSetWorkArea(workspace.plan_inv, workspace.work_area);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftSetWorkArea(multilayer Z2D, batch=3)"
+                    : "cufftSetWorkArea(multilayer C2R, batch=3)",
+            fft_err);
+        return false;
+    }
+    cudaStream_t stream = context_compute_stream(ctx);
+    fft_err = cufftSetStream(workspace.plan, stream);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftSetStream(multilayer D2Z, batch=3)"
+                    : "cufftSetStream(multilayer R2C, batch=3)",
+            fft_err);
+        return false;
+    }
+    fft_err = cufftSetStream(workspace.plan_inv, stream);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftSetStream(multilayer Z2D, batch=3)"
+                    : "cufftSetStream(multilayer C2R, batch=3)",
+            fft_err);
+        return false;
     }
 
     return true;
@@ -3378,17 +3531,18 @@ bool context_alloc_device(Context &ctx) {
 }
 
 static bool copy_field_d2d_async(
+    Context &ctx,
     DeviceVectorField &destination,
     const DeviceVectorField &source,
     size_t bytes,
     cudaStream_t stream)
 {
-    return (::cudaMemcpyAsync)(destination.x, source.x, bytes,
-                               cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
-        (::cudaMemcpyAsync)(destination.y, source.y, bytes,
-                            cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
-        (::cudaMemcpyAsync)(destination.z, source.z, bytes,
-                            cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+    return cudaMemcpyAsync(destination.x, source.x, bytes,
+                           cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+        cudaMemcpyAsync(destination.y, source.y, bytes,
+                        cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+        cudaMemcpyAsync(destination.z, source.z, bytes,
+                        cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
 }
 
 static void capture_pre_step_metadata(Context &ctx) {
@@ -3437,7 +3591,7 @@ bool context_capture_pre_step_state(Context &ctx) {
             total_cells += layer.cell_count;
             const size_t bytes = static_cast<size_t>(layer.cell_count) * scalar_bytes;
             if (!copy_field_d2d_async(
-                    layer.pre_step_m, layer.m, bytes, stream)) {
+                    ctx, layer.pre_step_m, layer.m, bytes, stream)) {
                 ctx.step_transaction_accounting_valid = false;
                 ctx.last_error = "failed to capture multilayer pre-step magnetization";
                 return false;
@@ -3494,11 +3648,11 @@ bool context_capture_pre_step_state(Context &ctx) {
     ctx.gpu_transport_pre_step_m_valid = true;
     if (ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3) {
         if (!copy_field_d2d_async(
-                ctx.gpu_transport_pre_step_abm_f_n, ctx.abm_f_n, bytes, stream) ||
+                ctx, ctx.gpu_transport_pre_step_abm_f_n, ctx.abm_f_n, bytes, stream) ||
             !copy_field_d2d_async(
-                ctx.gpu_transport_pre_step_abm_f_n1, ctx.abm_f_n1, bytes, stream) ||
+                ctx, ctx.gpu_transport_pre_step_abm_f_n1, ctx.abm_f_n1, bytes, stream) ||
             !copy_field_d2d_async(
-                ctx.gpu_transport_pre_step_abm_f_n2, ctx.abm_f_n2, bytes, stream) ||
+                ctx, ctx.gpu_transport_pre_step_abm_f_n2, ctx.abm_f_n2, bytes, stream) ||
             cudaStreamSynchronize(stream) != cudaSuccess) {
             ctx.gpu_transport_pre_step_m_valid = false;
             ctx.step_transaction_accounting_valid = false;
@@ -3544,7 +3698,7 @@ bool context_rollback_pre_step_state(Context &ctx) {
             }
             total_cells += layer.cell_count;
             const size_t bytes = static_cast<size_t>(layer.cell_count) * scalar_bytes;
-            if (!copy_field_d2d_async(layer.m, layer.pre_step_m, bytes, stream)) {
+            if (!copy_field_d2d_async(ctx, layer.m, layer.pre_step_m, bytes, stream)) {
                 context_discard_step_transaction_rollback_sample(ctx);
                 ctx.last_error = "failed to restore multilayer pre-step magnetization";
                 return false;
@@ -3607,11 +3761,11 @@ bool context_rollback_pre_step_state(Context &ctx) {
     }
     if (ctx.gpu_transport_pre_step_abm_valid &&
         (!copy_field_d2d_async(
-             ctx.abm_f_n, ctx.gpu_transport_pre_step_abm_f_n, bytes, stream) ||
+             ctx, ctx.abm_f_n, ctx.gpu_transport_pre_step_abm_f_n, bytes, stream) ||
          !copy_field_d2d_async(
-             ctx.abm_f_n1, ctx.gpu_transport_pre_step_abm_f_n1, bytes, stream) ||
+             ctx, ctx.abm_f_n1, ctx.gpu_transport_pre_step_abm_f_n1, bytes, stream) ||
          !copy_field_d2d_async(
-             ctx.abm_f_n2, ctx.gpu_transport_pre_step_abm_f_n2, bytes, stream) ||
+             ctx, ctx.abm_f_n2, ctx.gpu_transport_pre_step_abm_f_n2, bytes, stream) ||
          cudaStreamSynchronize(stream) != cudaSuccess)) {
         context_discard_step_transaction_rollback_sample(ctx);
         ctx.last_error = "failed to restore pre-step ABM history";
@@ -4238,27 +4392,37 @@ bool context_upload_multilayer_plan_v2(
         dst.src_layer = src.src_layer;
         dst.z_shift_meters = src.z_shift_meters;
         dst.kernel_len = src.kernel_len;
+        dst.fft_half_nx = src.fft_grid.nx / 2u + 1u;
+        dst.half_kernel_len =
+            static_cast<uint64_t>(dst.fft_half_nx) * src.fft_grid.ny * src.fft_grid.nz;
 
-        if (!alloc_tensor_kernel_cells(ctx, dst.tensor, dst.kernel_len, "multilayer_kernel")) {
+        if (!alloc_tensor_kernel_cells(
+                ctx, dst.tensor, dst.half_kernel_len, "multilayer_kernel")) {
             return fail();
         }
-        if (!upload_tensor_kernel_component(
-                ctx, dst.tensor.xx, src.kernel_xx, dst.kernel_len,
+        if (!upload_tensor_kernel_component_r2c(
+                ctx, dst.tensor.xx, src.kernel_xx, dst.fft_grid,
+                dst.fft_half_nx, dst.half_kernel_len,
                 "cudaMemcpy(multilayer_kernel_xx)") ||
-            !upload_tensor_kernel_component(
-                ctx, dst.tensor.yy, src.kernel_yy, dst.kernel_len,
+            !upload_tensor_kernel_component_r2c(
+                ctx, dst.tensor.yy, src.kernel_yy, dst.fft_grid,
+                dst.fft_half_nx, dst.half_kernel_len,
                 "cudaMemcpy(multilayer_kernel_yy)") ||
-            !upload_tensor_kernel_component(
-                ctx, dst.tensor.zz, src.kernel_zz, dst.kernel_len,
+            !upload_tensor_kernel_component_r2c(
+                ctx, dst.tensor.zz, src.kernel_zz, dst.fft_grid,
+                dst.fft_half_nx, dst.half_kernel_len,
                 "cudaMemcpy(multilayer_kernel_zz)") ||
-            !upload_tensor_kernel_component(
-                ctx, dst.tensor.xy, src.kernel_xy, dst.kernel_len,
+            !upload_tensor_kernel_component_r2c(
+                ctx, dst.tensor.xy, src.kernel_xy, dst.fft_grid,
+                dst.fft_half_nx, dst.half_kernel_len,
                 "cudaMemcpy(multilayer_kernel_xy)") ||
-            !upload_tensor_kernel_component(
-                ctx, dst.tensor.xz, src.kernel_xz, dst.kernel_len,
+            !upload_tensor_kernel_component_r2c(
+                ctx, dst.tensor.xz, src.kernel_xz, dst.fft_grid,
+                dst.fft_half_nx, dst.half_kernel_len,
                 "cudaMemcpy(multilayer_kernel_xz)") ||
-            !upload_tensor_kernel_component(
-                ctx, dst.tensor.yz, src.kernel_yz, dst.kernel_len,
+            !upload_tensor_kernel_component_r2c(
+                ctx, dst.tensor.yz, src.kernel_yz, dst.fft_grid,
+                dst.fft_half_nx, dst.half_kernel_len,
                 "cudaMemcpy(multilayer_kernel_yz)"))
         {
             return fail();
@@ -4536,10 +4700,14 @@ bool context_prepare_multilayer_batch_fft_workspace_v2(Context &ctx) {
         return false;
     }
 
-    // Map-based transfers use the pair-wise CUDA route and are not part of the
-    // D-07 batched identity workspace. Keep this allocation path identity-only.
+    // Generic non-centered push_pull transfers remain on the pairwise route.
+    // Identity and centered-aligned layers sharing a common convolution grid
+    // use the D-07 batched L-forward / L-inverse half-spectrum workspace.
+    bool all_identity = true;
     for (const DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
-        if (layer.transfer_kind != FULLMAG_FDM_TRANSFER_IDENTITY) {
+        if (layer.transfer_kind == FULLMAG_FDM_TRANSFER_CENTERED_ALIGNED) {
+            all_identity = false;
+        } else if (layer.transfer_kind != FULLMAG_FDM_TRANSFER_IDENTITY) {
             return true;
         }
     }
@@ -4557,33 +4725,40 @@ bool context_prepare_multilayer_batch_fft_workspace_v2(Context &ctx) {
     }
 
     const DeviceMultilayerLayer &first_layer = ctx.multilayer_layers.front();
-    if (!multilayer_grid_shape_matches(
-            first_layer.native_grid, first_layer.convolution_grid))
-    {
-        ctx.last_error =
-            "D-07 batched multilayer workspace requires identity native/convolution grids";
-        return false;
-    }
     for (const DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
-        if (layer.transfer_kind != FULLMAG_FDM_TRANSFER_IDENTITY ||
-            !multilayer_grid_shape_matches(layer.native_grid, first_layer.native_grid) ||
-            !multilayer_grid_shape_matches(layer.convolution_grid, first_layer.convolution_grid))
+        if (layer.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY &&
+            !multilayer_grid_shape_matches(layer.native_grid, layer.convolution_grid))
         {
-            ctx.last_error =
-                "D-07 batched multilayer workspace requires one common identity layer grid";
-            return false;
+            if (all_identity) {
+                ctx.last_error =
+                    "D-07 batched multilayer workspace requires identity native/convolution grids";
+                return false;
+            }
+            return true;
+        }
+        if (!multilayer_grid_shape_matches(layer.convolution_grid, first_layer.convolution_grid)) {
+            if (all_identity) {
+                ctx.last_error =
+                    "D-07 batched multilayer workspace requires one common identity layer grid";
+                return false;
+            }
+            return true;
         }
     }
 
     const fullmag_fdm_grid_desc &fft_grid = ctx.multilayer_kernels.front().fft_grid;
     const uint64_t fft_cell_count = grid_cell_count(fft_grid);
-    if (fft_cell_count == 0 || !multilayer_grid_fits_fft(first_layer.native_grid, fft_grid)) {
+    const uint64_t half_nx = static_cast<uint64_t>(fft_grid.nx) / 2u + 1u;
+    const uint64_t half_cell_count = half_nx * fft_grid.ny * fft_grid.nz;
+    if (fft_cell_count == 0 || half_cell_count == 0 ||
+        !multilayer_grid_fits_fft(first_layer.convolution_grid, fft_grid)) {
         ctx.last_error =
             "D-07 batched multilayer workspace requires a common padded FFT grid";
         return false;
     }
     for (const DeviceMultilayerTensorKernel &kernel : ctx.multilayer_kernels) {
         if (kernel.kernel_len != fft_cell_count ||
+            kernel.half_kernel_len != half_cell_count ||
             !multilayer_grid_shape_matches(kernel.fft_grid, fft_grid) ||
             kernel.src_layer >= layer_count || kernel.dst_layer >= layer_count)
         {
@@ -4594,8 +4769,8 @@ bool context_prepare_multilayer_batch_fft_workspace_v2(Context &ctx) {
     }
 
     if (ctx.multilayer_batch_layer_count == layer_count &&
-        ctx.multilayer_batch_component_stride == fft_cell_count &&
-        ctx.multilayer_batch_layer_stride == fft_cell_count * 3u &&
+        ctx.multilayer_batch_component_stride == half_cell_count &&
+        ctx.multilayer_batch_layer_stride == half_cell_count * 3u &&
         ctx.multilayer_batch_source_fft_x != nullptr &&
         ctx.multilayer_batch_source_fft_y != nullptr &&
         ctx.multilayer_batch_source_fft_z != nullptr &&
@@ -4607,11 +4782,11 @@ bool context_prepare_multilayer_batch_fft_workspace_v2(Context &ctx) {
     }
 
     free_multilayer_batch_fft_buffers(ctx);
-    if (fft_cell_count > std::numeric_limits<uint64_t>::max() / 3u) {
+    if (half_cell_count > std::numeric_limits<uint64_t>::max() / 3u) {
         ctx.last_error = "D-07 batched multilayer layer stride overflows uint64";
         return false;
     }
-    const uint64_t component_stride = fft_cell_count;
+    const uint64_t component_stride = half_cell_count;
     const uint64_t layer_stride = component_stride * 3u;
     if (layer_count > std::numeric_limits<uint64_t>::max() / layer_stride) {
         ctx.last_error = "D-07 batched multilayer spectrum size overflows uint64";
@@ -4678,6 +4853,7 @@ bool context_prepare_multilayer_fft_workspace_for_kernel(
 
     if (ctx.fft_workspace_bound_to_multilayer_cache &&
         ctx.fft_plan_valid &&
+        ctx.fft_plan_inv_valid &&
         ctx.fft_x != nullptr &&
         ctx.fft_y != nullptr &&
         ctx.fft_z != nullptr &&
@@ -5641,7 +5817,10 @@ static bool context_upload_layer_magnetization_impl(
         m_xyz,
         layer.cell_count,
         "cudaMemcpy(multilayer_layer_m)");
-    if (uploaded) context_reset_integrator_history(ctx);
+    if (uploaded) {
+        context_reset_integrator_history(ctx);
+        context_invalidate_observables(ctx);
+    }
     return uploaded;
 }
 

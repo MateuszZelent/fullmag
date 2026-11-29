@@ -23,6 +23,105 @@ constexpr int BLOCK_SIZE = 256;
 constexpr double MU0 = 4.0 * 3.141592653589793238462643383279502884 * 1.0e-7;
 
 template <typename Scalar>
+__device__ __forceinline__ void add_interfacial_dmi_boundary_correction_scalar(
+    Scalar mx,
+    Scalar my,
+    Scalar mz,
+    Scalar qx,
+    Scalar qy,
+    const DmiMissingFaces &missing,
+    Scalar &hx,
+    Scalar &hy,
+    Scalar &hz)
+{
+    if (missing.xp) {
+        hx -= qx * mz;
+        hz += qx * mx;
+    }
+    if (missing.xm) {
+        hx += qx * mz;
+        hz -= qx * mx;
+    }
+    if (missing.yp) {
+        hy -= qy * mz;
+        hz += qy * my;
+    }
+    if (missing.ym) {
+        hy += qy * mz;
+        hz -= qy * my;
+    }
+}
+
+template <typename Scalar>
+__device__ __forceinline__ void add_rotated_interfacial_dmi_boundary_correction_scalar(
+    Scalar mx,
+    Scalar my,
+    Scalar mz,
+    Scalar qx,
+    Scalar qy,
+    const DmiMissingFaces &missing,
+    Scalar &hx,
+    Scalar &hy,
+    Scalar &hz)
+{
+    if (missing.xp) {
+        hx -= qx * mz;
+        hz += qx * mx;
+    }
+    if (missing.xm) {
+        hx += qx * mz;
+        hz -= qx * mx;
+    }
+    if (missing.yp) {
+        hx += qy * my;
+        hy -= qy * mx;
+    }
+    if (missing.ym) {
+        hx -= qy * my;
+        hy += qy * mx;
+    }
+}
+
+template <typename Scalar>
+__device__ __forceinline__ void add_bulk_dmi_boundary_correction_scalar(
+    Scalar mx,
+    Scalar my,
+    Scalar mz,
+    Scalar qx,
+    Scalar qy,
+    Scalar qz,
+    const DmiMissingFaces &missing,
+    Scalar &hx,
+    Scalar &hy,
+    Scalar &hz)
+{
+    if (missing.xp) {
+        hy -= qx * mz;
+        hz += qx * my;
+    }
+    if (missing.xm) {
+        hy += qx * mz;
+        hz -= qx * my;
+    }
+    if (missing.yp) {
+        hx += qy * mz;
+        hz -= qy * mx;
+    }
+    if (missing.ym) {
+        hx -= qy * mz;
+        hz += qy * mx;
+    }
+    if (missing.zp) {
+        hx -= qz * my;
+        hy += qz * mx;
+    }
+    if (missing.zm) {
+        hx += qz * my;
+        hy -= qz * mx;
+    }
+}
+
+template <typename Scalar>
 __global__ void multilayer_dmi_field_kernel(
     const Scalar *__restrict__ mx,
     const Scalar *__restrict__ my,
@@ -41,22 +140,23 @@ __global__ void multilayer_dmi_field_kernel(
     int periodic_x,
     int periodic_y,
     int periodic_z,
-    double inv_2dx,
-    double inv_2dy,
-    double inv_2dz,
-    double ms,
+    int has_valid_ms,
     int has_interfacial_dmi,
-    double dmi_d_interfacial,
+    Scalar qx_i,
+    Scalar qy_i,
     int has_rotated_interfacial_dmi,
-    double dmi_d_rotated_interfacial,
+    Scalar qx_r,
+    Scalar qy_r,
     int has_bulk_dmi,
-    double dmi_d_bulk)
+    Scalar qx_b,
+    Scalar qy_b,
+    Scalar qz_b)
 {
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
 
     if ((active_mask && active_mask[idx] == 0) ||
-        ms <= 0.0 ||
+        !has_valid_ms ||
         (!has_interfacial_dmi && !has_rotated_interfacial_dmi && !has_bulk_dmi))
     {
         hx[idx] = static_cast<Scalar>(0);
@@ -103,106 +203,50 @@ __global__ void multilayer_dmi_field_kernel(
         if (missing_zp) zp = idx;
     }
 
-    double h0 = 0.0;
-    double h1 = 0.0;
-    double h2 = 0.0;
-    double rotated_h0 = 0.0;
-    double rotated_h1 = 0.0;
-    double rotated_h2 = 0.0;
-    const double dmi_pf = 2.0 / (MU0 * ms);
+    const Scalar m0 = mx[idx];
+    const Scalar m1 = my[idx];
+    const Scalar m2 = mz[idx];
+    Scalar h0 = static_cast<Scalar>(0);
+    Scalar h1 = static_cast<Scalar>(0);
+    Scalar h2 = static_cast<Scalar>(0);
+    Scalar rotated_h0 = static_cast<Scalar>(0);
+    Scalar rotated_h1 = static_cast<Scalar>(0);
+    Scalar rotated_h2 = static_cast<Scalar>(0);
     const DmiMissingFaces missing{
         missing_xp, missing_xm, missing_yp, missing_ym, missing_zp, missing_zm};
 
     if (has_interfacial_dmi) {
-        const double dmz_dx =
-            (static_cast<double>(mz[xp]) - static_cast<double>(mz[xm])) * inv_2dx;
-        const double dmz_dy =
-            (static_cast<double>(mz[yp]) - static_cast<double>(mz[ym])) * inv_2dy;
-        const double dmx_dx =
-            (static_cast<double>(mx[xp]) - static_cast<double>(mx[xm])) * inv_2dx;
-        const double dmy_dy =
-            (static_cast<double>(my[yp]) - static_cast<double>(my[ym])) * inv_2dy;
-        h0 += dmi_pf * dmi_d_interfacial * dmz_dx;
-        h1 += dmi_pf * dmi_d_interfacial * dmz_dy;
-        h2 -= dmi_pf * dmi_d_interfacial * (dmx_dx + dmy_dy);
-        add_interfacial_dmi_boundary_correction(
-            static_cast<double>(mx[idx]),
-            static_cast<double>(my[idx]),
-            static_cast<double>(mz[idx]),
-            dmi_pf,
-            dmi_d_interfacial,
-            inv_2dx,
-            inv_2dy,
-            missing,
-            h0,
-            h1,
-            h2);
+        h0 += qx_i * (mz[xp] - mz[xm]);
+        h1 += qy_i * (mz[yp] - mz[ym]);
+        h2 -= qx_i * (mx[xp] - mx[xm]) + qy_i * (my[yp] - my[ym]);
+        add_interfacial_dmi_boundary_correction_scalar(
+            m0, m1, m2, qx_i, qy_i, missing, h0, h1, h2);
     }
 
-
     if (has_rotated_interfacial_dmi) {
-        const double dmz_dx =
-            (static_cast<double>(mz[xp]) - static_cast<double>(mz[xm])) * inv_2dx;
-        const double dmy_dy =
-            (static_cast<double>(my[yp]) - static_cast<double>(my[ym])) * inv_2dy;
-        const double dmx_dy =
-            (static_cast<double>(mx[yp]) - static_cast<double>(mx[ym])) * inv_2dy;
-        const double dmx_dx =
-            (static_cast<double>(mx[xp]) - static_cast<double>(mx[xm])) * inv_2dx;
-        rotated_h0 += dmi_pf * dmi_d_rotated_interfacial * (dmz_dx - dmy_dy);
-        rotated_h1 += dmi_pf * dmi_d_rotated_interfacial * dmx_dy;
-        rotated_h2 -= dmi_pf * dmi_d_rotated_interfacial * dmx_dx;
-        add_rotated_interfacial_dmi_boundary_correction(
-            static_cast<double>(mx[idx]),
-            static_cast<double>(my[idx]),
-            static_cast<double>(mz[idx]),
-            dmi_pf,
-            dmi_d_rotated_interfacial,
-            inv_2dx,
-            inv_2dy,
+        rotated_h0 += qx_r * (mz[xp] - mz[xm]) - qy_r * (my[yp] - my[ym]);
+        rotated_h1 += qy_r * (mx[yp] - mx[ym]);
+        rotated_h2 -= qx_r * (mx[xp] - mx[xm]);
+        add_rotated_interfacial_dmi_boundary_correction_scalar(
+            m0, m1, m2, qx_r, qy_r,
             missing,
-            rotated_h0,
-            rotated_h1,
-            rotated_h2);
+            rotated_h0, rotated_h1, rotated_h2);
     }
 
     if (has_bulk_dmi) {
-        const double dmz_dy =
-            (static_cast<double>(mz[yp]) - static_cast<double>(mz[ym])) * inv_2dy;
-        const double dmy_dz =
-            (static_cast<double>(my[zp]) - static_cast<double>(my[zm])) * inv_2dz;
-        const double dmx_dz =
-            (static_cast<double>(mx[zp]) - static_cast<double>(mx[zm])) * inv_2dz;
-        const double dmz_dx =
-            (static_cast<double>(mz[xp]) - static_cast<double>(mz[xm])) * inv_2dx;
-        const double dmy_dx =
-            (static_cast<double>(my[xp]) - static_cast<double>(my[xm])) * inv_2dx;
-        const double dmx_dy =
-            (static_cast<double>(mx[yp]) - static_cast<double>(mx[ym])) * inv_2dy;
-        h0 -= dmi_pf * dmi_d_bulk * (dmz_dy - dmy_dz);
-        h1 -= dmi_pf * dmi_d_bulk * (dmx_dz - dmz_dx);
-        h2 -= dmi_pf * dmi_d_bulk * (dmy_dx - dmx_dy);
-        add_bulk_dmi_boundary_correction(
-            static_cast<double>(mx[idx]),
-            static_cast<double>(my[idx]),
-            static_cast<double>(mz[idx]),
-            dmi_pf,
-            dmi_d_bulk,
-            inv_2dx,
-            inv_2dy,
-            inv_2dz,
-            missing,
-            h0,
-            h1,
-            h2);
+        h0 -= qy_b * (mz[yp] - mz[ym]) - qz_b * (my[zp] - my[zm]);
+        h1 -= qz_b * (mx[zp] - mx[zm]) - qx_b * (mz[xp] - mz[xm]);
+        h2 -= qx_b * (my[xp] - my[xm]) - qy_b * (mx[yp] - mx[ym]);
+        add_bulk_dmi_boundary_correction_scalar(
+            m0, m1, m2, qx_b, qy_b, qz_b, missing, h0, h1, h2);
     }
 
-    hx[idx] = static_cast<Scalar>(h0);
-    hy[idx] = static_cast<Scalar>(h1);
-    hz[idx] = static_cast<Scalar>(h2);
-    if (rotated_hx) rotated_hx[idx] = static_cast<Scalar>(rotated_h0);
-    if (rotated_hy) rotated_hy[idx] = static_cast<Scalar>(rotated_h1);
-    if (rotated_hz) rotated_hz[idx] = static_cast<Scalar>(rotated_h2);
+    hx[idx] = h0;
+    hy[idx] = h1;
+    hz[idx] = h2;
+    if (rotated_hx) rotated_hx[idx] = rotated_h0;
+    if (rotated_hy) rotated_hy[idx] = rotated_h1;
+    if (rotated_hz) rotated_hz[idx] = rotated_h2;
 }
 
 // The single-grid rotated-DMI observable has only one logical output field.
@@ -355,6 +399,13 @@ bool launch_multilayer_dmi_field_impl(Context &ctx, const char *operation)
             return false;
         }
 
+        const double ms = layer.material.saturation_magnetisation;
+        const int has_valid_ms = ms > 0.0 ? 1 : 0;
+        const double dmi_pf = has_valid_ms ? (2.0 / (MU0 * ms)) : 0.0;
+        const double inv_2dx = 0.5 / layer.native_grid.dx;
+        const double inv_2dy = 0.5 / layer.native_grid.dy;
+        const double inv_2dz = 0.5 / layer.native_grid.dz;
+
         multilayer_dmi_field_kernel<Scalar><<<grid, BLOCK_SIZE, 0, stream>>>(
             static_cast<const Scalar *>(layer.m.x),
             static_cast<const Scalar *>(layer.m.y),
@@ -373,16 +424,17 @@ bool launch_multilayer_dmi_field_impl(Context &ctx, const char *operation)
             layer.periodic_x ? 1 : 0,
             layer.periodic_y ? 1 : 0,
             0,
-            0.5 / layer.native_grid.dx,
-            0.5 / layer.native_grid.dy,
-            0.5 / layer.native_grid.dz,
-            layer.material.saturation_magnetisation,
+            has_valid_ms,
             ctx.has_interfacial_dmi ? 1 : 0,
-            ctx.D_interfacial,
+            static_cast<Scalar>(dmi_pf * ctx.D_interfacial * inv_2dx),
+            static_cast<Scalar>(dmi_pf * ctx.D_interfacial * inv_2dy),
             layer.has_rotated_interfacial_dmi ? 1 : 0,
-            layer.D_rotated_interfacial,
+            static_cast<Scalar>(dmi_pf * layer.D_rotated_interfacial * inv_2dx),
+            static_cast<Scalar>(dmi_pf * layer.D_rotated_interfacial * inv_2dy),
             ctx.has_bulk_dmi ? 1 : 0,
-            ctx.D_bulk);
+            static_cast<Scalar>(dmi_pf * ctx.D_bulk * inv_2dx),
+            static_cast<Scalar>(dmi_pf * ctx.D_bulk * inv_2dy),
+            static_cast<Scalar>(dmi_pf * ctx.D_bulk * inv_2dz));
     }
 
     cudaError_t err = cudaGetLastError();

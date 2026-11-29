@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iomanip>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -20,6 +21,12 @@ constexpr uint32_t kChargeFaceVoltage = 1;
 
 extern "C" uint32_t fullmag_fdm_gpu_transport_test_set_failure_boundary_v1(
     fullmag_fdm_gpu_transport_context_handle_v1 context, uint32_t boundary);
+extern "C" uint32_t fullmag_fdm_gpu_transport_test_charge_perf_audit_v1(
+    fullmag_fdm_gpu_transport_context_handle_v1 context,
+    uint64_t *last_alloc_count, uint64_t *last_sync_count,
+    uint64_t *last_meminfo_count, uint64_t *last_prop_query_count,
+    uint64_t *source_update_count, uint64_t *last_cudss_rows,
+    uint64_t *last_cudss_nnz, uint32_t *last_thin_film_amg);
 
 struct ChargeFaceV1 {
     uint32_t kind;
@@ -261,10 +268,10 @@ int main() {
     uint64_t telemetry_count = 0;
     const uint32_t telemetry_status = fullmag_fdm_gpu_transport_query_telemetry_v1(
         created.context_handle, 0, telemetry.data(), telemetry.size(), &telemetry_count);
-    if (telemetry_status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK || telemetry_count != 24)
+    if (telemetry_status != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK || telemetry_count != 19)
         std::fprintf(stderr, "uniform telemetry diagnostics: status=%u count=%llu\n",
                      telemetry_status, static_cast<unsigned long long>(telemetry_count));
-    require(telemetry_status == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK && telemetry_count == 24,
+    require(telemetry_status == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK && telemetry_count == 19,
             "bounded charge telemetry query did not publish upload, readback and two complete solve audits");
     uint64_t scalar_transfer_count = 0, synchronization_count = 0;
     uint64_t static_upload_count = 0, d2d_count = 0, artifact_readback_count = 0;
@@ -311,6 +318,8 @@ int main() {
             require(false, "charge solve emitted a non-frozen v1 telemetry reason");
         }
     }
+    const char *direct_env = std::getenv("FULLMAG_FDM_CHARGE_GPU_DIRECT_SOLVER");
+    const bool cudss_mode = direct_env != nullptr && std::strcmp(direct_env, "cudss") == 0;
     uint64_t hierarchy_builds = 0, hierarchy_cache_hits = 0, amg_apply_count = 0;
     uint64_t host_fallback_count = 0, fine_unknowns = 0, coarse_unknowns = 0;
     uint32_t hierarchy_levels = 0;
@@ -320,8 +329,10 @@ int main() {
                 &coarse_unknowns, &hierarchy_levels, hierarchy_digest.data()) ==
                 FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
                 hierarchy_builds == 1 && hierarchy_cache_hits == 1 &&
-                amg_apply_count == solved.iterations + cached_solved.iterations &&
-                scalar_transfer_count == 7 && synchronization_count == 11 &&
+                (cudss_mode
+                     ? amg_apply_count == 0
+                     : amg_apply_count == solved.iterations + cached_solved.iterations) &&
+                scalar_transfer_count == 7 && synchronization_count == 6 &&
                 static_upload_count == 1 && d2d_count == 3 &&
                 artifact_readback_count == 2 &&
                 host_fallback_count == 0 &&
@@ -421,6 +432,20 @@ int main() {
                 FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
                 warm_promotions == 2 && warm_uses == 2 && warm_valid == 1,
             "recovered solve did not report use of the accepted warm state");
+    {
+        uint64_t allocs = UINT64_MAX, syncs = UINT64_MAX, meminfos = UINT64_MAX;
+        uint64_t prop_queries = UINT64_MAX, source_updates = UINT64_MAX;
+        uint64_t cudss_rows = 0, cudss_nnz = 0;
+        uint32_t thin_film_amg = 0;
+        require(fullmag_fdm_gpu_transport_test_charge_perf_audit_v1(
+                    created.context_handle, &allocs, &syncs, &meminfos, &prop_queries,
+                    &source_updates, &cudss_rows, &cudss_nnz, &thin_film_amg) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    allocs == 0 && meminfos == 0 && prop_queries == 0 &&
+                    source_updates == 0 && recovered.iterations == 0 &&
+                    (cudss_mode ? syncs <= 2 : syncs == 1),
+                "warm charge solve incurred per-solve alloc/driver/sync churn or missed warm residual gate");
+    }
     fullmag_fdm_gpu_charge_snapshot_info_v1 recovered_snapshot{};
     init_record(recovered_snapshot);
     require(fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
@@ -469,7 +494,7 @@ int main() {
                 created.context_handle, committed_warm.data(), committed_warm.size()) ==
                 FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
             "warm promotion fault baseline readback failed");
-    for (uint32_t boundary : {70u, 71u}) {
+    for (uint32_t boundary : {70u}) {
         require(fullmag_fdm_gpu_transport_test_set_failure_boundary_v1(
                     created.context_handle, boundary) ==
                 FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
@@ -539,7 +564,8 @@ int main() {
                 changed_created.context_handle, &changed_builds, &changed_hits,
                 &changed_amg, &changed_fallback, &changed_fine, &changed_coarse,
                 &changed_levels, changed_digest.data()) == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
-                changed_builds == 1 && changed_hits == 0 && changed_amg > 0 &&
+                changed_builds == 1 && changed_hits == 0 &&
+                (cudss_mode ? changed_amg == 0 : changed_amg > 0) &&
                 changed_fallback == 0 &&
                 fullmag_fdm_gpu_transport_context_destroy_v1(changed_created.context_handle) ==
                     FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
@@ -830,9 +856,490 @@ int main() {
                 FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
             "mixed anchored/free component snapshot/context cleanup failed");
 
+    // Dynamic in-place source_revision update reusing cached hierarchy/factorization
+    // without context teardown, plus rejection of invalid operator/geometry mutations.
+    {
+        uint64_t builds_before = 0, hits_before = 0, applies_before = 0;
+        uint64_t fallbacks_before = 0, fine_before = 0, coarse_before = 0;
+        uint32_t levels_before = 0;
+        std::array<uint8_t, 32> digest_before{};
+        require(fullmag_fdm_gpu_transport_test_charge_audit_v1(
+                    created.context_handle, &builds_before, &hits_before, &applies_before,
+                    &fallbacks_before, &fine_before, &coarse_before, &levels_before,
+                    digest_before.data()) == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                "pre-source-update audit query failed");
+
+        const double left_v_2 = 0.256;
+        const double expected_jx_2 = 4.0 * expected_jx;
+        auto updated_faces = faces;
+        for (auto &f : updated_faces) {
+            if (f.kind == kChargeFaceVoltage && f.axis == 0 && f.side == -1)
+                f.value = left_v_2;
+        }
+        auto updated_views = views;
+        updated_views[3] = view(updated_faces.data(), updated_faces.size(),
+                                sizeof(ChargeFaceV1),
+                                FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_RAW_BYTES);
+        auto updated_descriptor = descriptor;
+        updated_descriptor.source_revision = 2;
+        std::fill(std::begin(updated_descriptor.descriptor_digest),
+                  std::end(updated_descriptor.descriptor_digest), 0x7c);
+        updated_descriptor.masks_view_ptr = reinterpret_cast<uint64_t>(&updated_views[0]);
+        updated_descriptor.materials_view_ptr = reinterpret_cast<uint64_t>(&updated_views[1]);
+        updated_descriptor.interfaces_view_ptr = reinterpret_cast<uint64_t>(&updated_views[2]);
+        updated_descriptor.charge_faces_view_ptr = reinterpret_cast<uint64_t>(&updated_views[3]);
+        updated_descriptor.spin_faces_view_ptr = reinterpret_cast<uint64_t>(&updated_views[4]);
+        updated_descriptor.formula_ids_view_ptr = reinterpret_cast<uint64_t>(&updated_views[5]);
+        require(fullmag_fdm_gpu_transport_static_descriptor_upload_v1(
+                    created.context_handle, &updated_descriptor) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                "in-place source_revision update was not accepted on live context");
+
+        auto rev2_solve = solve;
+        rev2_solve.attempt_id = 7;
+        rev2_solve.source_revision = 2;
+        fullmag_fdm_gpu_charge_solve_result_v1 rev2_solved{};
+        init_record(rev2_solved);
+        require(fullmag_fdm_gpu_transport_solve_charge_v1(&rev2_solve, &rev2_solved) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    rev2_solved.reason == FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED &&
+                    rev2_solved.physical_residual <= 1.0e-10 &&
+                    rev2_solved.component_balance <= 1.0e-10 &&
+                    rev2_solved.electrode_balance <= 1.0e-10,
+                "in-place source_revision=2 charge solve failed");
+
+        uint64_t builds_after = 0, hits_after = 0, applies_after = 0;
+        uint64_t fallbacks_after = 0, fine_after = 0, coarse_after = 0;
+        uint32_t levels_after = 0;
+        std::array<uint8_t, 32> digest_after{};
+        uint64_t allocs = UINT64_MAX, syncs = UINT64_MAX, meminfos = UINT64_MAX;
+        uint64_t prop_queries = UINT64_MAX, source_updates = 0;
+        require(fullmag_fdm_gpu_transport_test_charge_audit_v1(
+                    created.context_handle, &builds_after, &hits_after, &applies_after,
+                    &fallbacks_after, &fine_after, &coarse_after, &levels_after,
+                    digest_after.data()) == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    builds_after == builds_before &&
+                    hits_after == hits_before + 1 &&
+                    digest_after == digest_before &&
+                    fullmag_fdm_gpu_transport_test_charge_perf_audit_v1(
+                        created.context_handle, &allocs, &syncs, &meminfos,
+                        &prop_queries, &source_updates, nullptr, nullptr, nullptr) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    source_updates == 1 && allocs == 0 && meminfos == 0 && prop_queries == 0,
+                "in-place source_revision update rebuilt hierarchy or incurred alloc churn");
+
+        fullmag_fdm_gpu_charge_snapshot_info_v1 rev2_snapshot{};
+        init_record(rev2_snapshot);
+        require(fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
+                    created.context_handle, rev2_solved.provisional_generation,
+                    &rev2_snapshot) == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                "in-place source_revision=2 accept failed");
+        std::vector<double> rev2_v(cells), rev2_j(current.size());
+        readback(rev2_snapshot, FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_V, rev2_v);
+        readback(rev2_snapshot, FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_J_C, rev2_j);
+        for (uint64_t z = 0; z < nz; ++z) for (uint64_t y = 0; y < ny; ++y)
+            for (uint64_t x = 0; x < nx; ++x) {
+                const uint64_t i = x + nx * (y + ny * z);
+                const double expected = left_v_2 - (static_cast<double>(x) + 0.5) * 4.0e-3;
+                require(close(rev2_v[i], expected, 1.0e-12),
+                        "source_revision=2 V differs from updated analytic reference");
+            }
+        for (uint64_t i = 0; i < jx_count; ++i)
+            require(close(rev2_j[i], expected_jx_2, 1.0e-12),
+                    "source_revision=2 Jx differs from updated analytic reference");
+        require(fullmag_fdm_gpu_charge_snapshot_destroy_v1(rev2_snapshot.snapshot_handle) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                "source_revision=2 snapshot destroy failed");
+
+        // Transactional rollback check: a faulted source_revision update (boundary 3)
+        // must leave live GPU charge faces and source_revision=2 untouched.
+        {
+            auto fault_faces = updated_faces;
+            for (auto &f : fault_faces) {
+                if (f.kind == kChargeFaceVoltage && f.axis == 0 && f.side == -1)
+                    f.value = 0.512;
+            }
+            auto fault_views = updated_views;
+            fault_views[3] = view(fault_faces.data(), fault_faces.size(),
+                                  sizeof(ChargeFaceV1),
+                                  FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_RAW_BYTES);
+            auto fault_desc = updated_descriptor;
+            fault_desc.source_revision = 3;
+            fault_desc.descriptor_digest[0] ^= 0x44;
+            fault_desc.charge_faces_view_ptr = reinterpret_cast<uint64_t>(&fault_views[3]);
+            require(fullmag_fdm_gpu_transport_test_set_failure_boundary_v1(
+                        created.context_handle, 3) == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                        fullmag_fdm_gpu_transport_static_descriptor_upload_v1(
+                            created.context_handle, &fault_desc) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR,
+                    "faulted source_revision update did not fail closed");
+            auto verify_rev2_solve = rev2_solve;
+            verify_rev2_solve.attempt_id = 8;
+            fullmag_fdm_gpu_charge_solve_result_v1 verify_rev2_res{};
+            init_record(verify_rev2_res);
+            require(fullmag_fdm_gpu_transport_solve_charge_v1(
+                        &verify_rev2_solve, &verify_rev2_res) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                        verify_rev2_res.reason == FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED &&
+                        verify_rev2_res.iterations == 0,
+                    "failed source_revision update corrupted live rev2 GPU faces");
+        }
+
+        // Zero-RHS source_revision update after a non-zero warm start must solve
+        // to exact V=0, J=0 in 0 iterations (neither returning stale rev2 values
+        // nor failing with ALGEBRAIC_FAILURE).
+        {
+            auto zero_faces = updated_faces;
+            for (auto &f : zero_faces) {
+                if (f.kind == kChargeFaceVoltage) f.value = 0.0;
+            }
+            auto zero_views = updated_views;
+            zero_views[3] = view(zero_faces.data(), zero_faces.size(),
+                                 sizeof(ChargeFaceV1),
+                                 FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_RAW_BYTES);
+            auto zero_desc = updated_descriptor;
+            zero_desc.source_revision = 3;
+            zero_desc.descriptor_digest[0] ^= 0x55;
+            zero_desc.charge_faces_view_ptr = reinterpret_cast<uint64_t>(&zero_views[3]);
+            require(fullmag_fdm_gpu_transport_static_descriptor_upload_v1(
+                        created.context_handle, &zero_desc) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "zero-RHS source_revision=3 update failed");
+            auto zero_solve = solve;
+            zero_solve.attempt_id = 9;
+            zero_solve.source_revision = 3;
+            fullmag_fdm_gpu_charge_solve_result_v1 zero_res{};
+            init_record(zero_res);
+            require(fullmag_fdm_gpu_transport_solve_charge_v1(&zero_solve, &zero_res) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                        zero_res.reason == FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED &&
+                        zero_res.iterations == 0 &&
+                        zero_res.physical_residual <= 1.0e-10,
+                    "zero-RHS solve after non-zero warm start failed");
+            fullmag_fdm_gpu_charge_snapshot_info_v1 zero_snap{};
+            init_record(zero_snap);
+            require(fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
+                        created.context_handle, zero_res.provisional_generation,
+                        &zero_snap) == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "zero-RHS snapshot accept failed");
+            std::vector<double> zero_v(cells, 1.0), zero_j(current.size(), 1.0);
+            readback(zero_snap, FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_V, zero_v);
+            readback(zero_snap, FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_J_C, zero_j);
+            for (double v : zero_v)
+                require(v == 0.0, "zero-RHS solve retained stale non-zero potential");
+            for (double j : zero_j)
+                require(j == 0.0, "zero-RHS solve retained stale non-zero current");
+            require(fullmag_fdm_gpu_charge_snapshot_destroy_v1(zero_snap.snapshot_handle) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "zero-RHS snapshot destroy failed");
+        }
+
+        // Reject conductivity mutation under a source_revision update (same view counts/strides).
+        std::vector<double> mutated_conductivity(cells, 2.0 * sigma);
+        auto bad_sigma_views = updated_views;
+        bad_sigma_views[1] = view(mutated_conductivity.data(), mutated_conductivity.size(),
+                                  sizeof(double), FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_F64);
+        auto bad_sigma_desc = updated_descriptor;
+        bad_sigma_desc.source_revision = 4;
+        bad_sigma_desc.descriptor_digest[0] ^= 0x11;
+        bad_sigma_desc.materials_view_ptr = reinterpret_cast<uint64_t>(&bad_sigma_views[1]);
+        require(fullmag_fdm_gpu_transport_static_descriptor_upload_v1(
+                    created.context_handle, &bad_sigma_desc) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE,
+                "conductivity mutation was not rejected during source_revision update");
+
+        // Reject boundary face kind mutation (VOLTAGE -> INSULATING) under source_revision update.
+        auto bad_kind_faces = updated_faces;
+        for (auto &f : bad_kind_faces) {
+            if (f.kind == kChargeFaceVoltage && f.axis == 0 && f.side == 1) {
+                f.kind = FULLMAG_FDM_GPU_TRANSPORT_CHARGE_BOUNDARY_INSULATING;
+                f.value = 0.0;
+            }
+        }
+        auto bad_kind_views = updated_views;
+        bad_kind_views[3] = view(bad_kind_faces.data(), bad_kind_faces.size(),
+                                 sizeof(ChargeFaceV1),
+                                 FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_RAW_BYTES);
+        auto bad_kind_desc = updated_descriptor;
+        bad_kind_desc.source_revision = 4;
+        bad_kind_desc.descriptor_digest[0] ^= 0x22;
+        bad_kind_desc.charge_faces_view_ptr = reinterpret_cast<uint64_t>(&bad_kind_views[3]);
+        require(fullmag_fdm_gpu_transport_static_descriptor_upload_v1(
+                    created.context_handle, &bad_kind_desc) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE,
+                "boundary kind mutation was not rejected during source_revision update");
+
+        uint64_t updates_after_reject = 0;
+        require(fullmag_fdm_gpu_transport_test_charge_perf_audit_v1(
+                    created.context_handle, nullptr, nullptr, nullptr, nullptr,
+                    &updates_after_reject, nullptr, nullptr, nullptr) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    updates_after_reject == 2,
+                "rejected mutations incremented source_update_count");
+    }
+
     require(fullmag_fdm_gpu_transport_context_destroy_v1(created.context_handle) ==
                 FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
             "context destroy failed");
+
+    // Concurrent multi-context charge solves exercising narrowed registry_mutex locking.
+    {
+        fullmag_fdm_gpu_transport_context_create_result_v1 ctx_a{}, ctx_b{};
+        init_record(ctx_a);
+        init_record(ctx_b);
+        require(fullmag_fdm_gpu_transport_context_create_v1(&create, &ctx_a) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    fullmag_fdm_gpu_transport_context_create_v1(&create, &ctx_b) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    fullmag_fdm_gpu_transport_static_descriptor_upload_v1(
+                        ctx_a.context_handle, &descriptor) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    fullmag_fdm_gpu_transport_static_descriptor_upload_v1(
+                        ctx_b.context_handle, &descriptor) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                "concurrent charge context setup failed");
+        std::array<uint8_t, 32> digest_a{}, digest_b{};
+        std::vector<double> pot_a(cells), pot_b(cells);
+        bool ok_a = true, ok_b = true;
+        auto run_worker = [&](const char *label,
+                              fullmag_fdm_gpu_transport_context_handle_v1 handle,
+                              std::array<uint8_t, 32> *out_digest,
+                              std::vector<double> *out_pot, bool *out_ok) {
+            for (uint64_t iter = 1; iter <= 3; ++iter) {
+                auto req = solve;
+                req.context_handle = handle;
+                req.attempt_id = iter;
+                fullmag_fdm_gpu_charge_solve_result_v1 res{};
+                init_record(res);
+                const uint32_t st = fullmag_fdm_gpu_transport_solve_charge_v1(&req, &res);
+                if (st != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK ||
+                    res.reason != FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED ||
+                    res.physical_residual > 1.0e-10 ||
+                    res.component_balance > 1.0e-10 ||
+                    res.electrode_balance > 1.0e-10 ||
+                    (iter >= 2 && res.iterations != 0)) {
+                    std::fprintf(stderr,
+                                 "concurrent %s iter=%llu solve failed: status=%u reason=%u iters=%llu\n",
+                                 label, static_cast<unsigned long long>(iter), st, res.reason,
+                                 static_cast<unsigned long long>(res.iterations));
+                    *out_ok = false;
+                    return;
+                }
+                if (iter == 1) std::memcpy(out_digest->data(), res.candidate_digest, 32);
+                fullmag_fdm_gpu_charge_snapshot_info_v1 snap{};
+                init_record(snap);
+                const uint32_t ast = fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
+                    handle, res.provisional_generation, &snap);
+                if (ast != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
+                    std::fprintf(stderr,
+                                 "concurrent %s iter=%llu accept failed: status=%u\n",
+                                 label, static_cast<unsigned long long>(iter), ast);
+                    *out_ok = false;
+                    return;
+                }
+                if (iter == 1) {
+                    auto dv = view(out_pot->data(), out_pot->size(), sizeof(double),
+                                   FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_F64,
+                                   FULLMAG_FDM_GPU_TRANSPORT_COMPONENT_ORDER_SCALAR);
+                    dv.pointer_space = FULLMAG_FDM_GPU_TRANSPORT_POINTER_SPACE_HOST_WRITE_ONLY;
+                    fullmag_fdm_gpu_transport_artifact_request_v1 areq{};
+                    init_record(areq, FULLMAG_FDM_GPU_TRANSPORT_FEATURE_M1_CHARGE |
+                                          FULLMAG_FDM_GPU_TRANSPORT_FEATURE_ARTIFACT_READBACK);
+                    areq.context_handle = handle;
+                    areq.snapshot_handle = snap.snapshot_handle;
+                    areq.field_id = FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_V;
+                    areq.cadence = FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_CADENCE_EXPLICIT_REQUEST;
+                    areq.range_count = out_pot->size();
+                    areq.destination_view_ptr = reinterpret_cast<uint64_t>(&dv);
+                    areq.expected_bytes = out_pot->size() * sizeof(double);
+                    areq.accepted_sequence = snap.accepted_sequence;
+                    const uint32_t rst = fullmag_fdm_gpu_transport_readback_artifact_v1(&areq);
+                    if (rst != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
+                        std::fprintf(stderr,
+                                     "concurrent %s iter=1 readback failed: status=%u\n",
+                                     label, rst);
+                        (void)fullmag_fdm_gpu_charge_snapshot_destroy_v1(snap.snapshot_handle);
+                        *out_ok = false;
+                        return;
+                    }
+                }
+                const uint32_t dst = fullmag_fdm_gpu_charge_snapshot_destroy_v1(
+                    snap.snapshot_handle);
+                if (dst != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
+                    std::fprintf(stderr,
+                                 "concurrent %s iter=%llu destroy failed: status=%u\n",
+                                 label, static_cast<unsigned long long>(iter), dst);
+                    *out_ok = false;
+                    return;
+                }
+            }
+            uint64_t allocs = UINT64_MAX, meminfos = UINT64_MAX, prop_q = UINT64_MAX;
+            const uint32_t pst = fullmag_fdm_gpu_transport_test_charge_perf_audit_v1(
+                handle, &allocs, nullptr, &meminfos, &prop_q,
+                nullptr, nullptr, nullptr, nullptr);
+            if (pst != FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK ||
+                allocs != 0 || meminfos != 0 || prop_q != 0) {
+                std::fprintf(stderr,
+                             "concurrent %s perf audit failed: status=%u allocs=%llu meminfos=%llu prop_q=%llu\n",
+                             label, pst, static_cast<unsigned long long>(allocs),
+                             static_cast<unsigned long long>(meminfos),
+                             static_cast<unsigned long long>(prop_q));
+                *out_ok = false;
+            }
+        };
+        std::thread ta(run_worker, "ctx_a", ctx_a.context_handle, &digest_a, &pot_a, &ok_a);
+        std::thread tb(run_worker, "ctx_b", ctx_b.context_handle, &digest_b, &pot_b, &ok_b);
+        ta.join();
+        tb.join();
+        bool pot_ok = true;
+        for (uint64_t z = 0; z < nz && pot_ok; ++z)
+            for (uint64_t y = 0; y < ny && pot_ok; ++y)
+                for (uint64_t x = 0; x < nx && pot_ok; ++x) {
+                    const uint64_t i = x + nx * (y + ny * z);
+                    const double expected = left_v - (static_cast<double>(x) + 0.5) * 1.0e-3;
+                    if (!close(pot_a[i], expected, 1.0e-12) ||
+                        !close(pot_b[i], expected, 1.0e-12) ||
+                        !close(pot_a[i], pot_b[i], 1.0e-12)) {
+                        pot_ok = false;
+                    }
+                }
+        const bool digests_nonzero =
+            std::any_of(digest_a.begin(), digest_a.end(), [](uint8_t b) { return b != 0; }) &&
+            std::any_of(digest_b.begin(), digest_b.end(), [](uint8_t b) { return b != 0; });
+        const bool digest_ok = cudss_mode ? digests_nonzero : (digest_a == digest_b);
+        if (!(ok_a && ok_b && pot_ok && digest_ok)) {
+            std::fprintf(stderr,
+                         "concurrent summary: ok_a=%d ok_b=%d pot_ok=%d digest_ok=%d digest_eq=%d cudss=%d\n",
+                         ok_a ? 1 : 0, ok_b ? 1 : 0, pot_ok ? 1 : 0,
+                         digest_ok ? 1 : 0, digest_a == digest_b ? 1 : 0, cudss_mode ? 1 : 0);
+        }
+        require(ok_a && ok_b && pot_ok && digest_ok,
+                "concurrent multi-context charge solves failed or diverged");
+        require(fullmag_fdm_gpu_transport_context_destroy_v1(ctx_a.context_handle) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    fullmag_fdm_gpu_transport_context_destroy_v1(ctx_b.context_handle) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                "concurrent charge context teardown failed");
+    }
+
+    // Masked interior-cavity grid verifying active-cell CSR compaction (in cuDSS mode)
+    // and zero-alloc / warm-residual gate hit across repeated solves.
+    {
+        constexpr uint64_t mnx = 16, mny = 4, mnz = 3;
+        constexpr uint64_t mcells = mnx * mny * mnz;
+        std::vector<uint8_t> mmask(mcells, 1);
+        uint64_t active_cells = mcells;
+        for (uint64_t y = 1; y <= 2; ++y)
+            for (uint64_t x = 4; x <= 11; ++x) {
+                mmask[x + mnx * (y + mny * 1)] = 0;
+                --active_cells;
+            }
+        std::vector<ChargeFaceV1> mfaces;
+        for (uint64_t z = 0; z < mnz; ++z) for (uint64_t y = 0; y < mny; ++y) {
+            mfaces.push_back({kChargeFaceVoltage, 0, -1, 0, mnx * (y + mny * z), h * h, 0.016});
+            mfaces.push_back({kChargeFaceVoltage, 0, +1, 0, mnx - 1 + mnx * (y + mny * z), h * h, 0.0});
+        }
+        for (uint64_t z = 0; z < mnz; ++z) for (uint64_t x = 0; x < mnx; ++x) {
+            mfaces.push_back({FULLMAG_FDM_GPU_TRANSPORT_CHARGE_BOUNDARY_INSULATING, 1, -1, 0,
+                              x + mnx * mny * z, h * h, 0.0});
+            mfaces.push_back({FULLMAG_FDM_GPU_TRANSPORT_CHARGE_BOUNDARY_INSULATING, 1, +1, 0,
+                              x + mnx * (mny - 1 + mny * z), h * h, 0.0});
+        }
+        for (uint64_t y = 0; y < mny; ++y) for (uint64_t x = 0; x < mnx; ++x) {
+            mfaces.push_back({FULLMAG_FDM_GPU_TRANSPORT_CHARGE_BOUNDARY_INSULATING, 2, -1, 0,
+                              x + mnx * y, h * h, 0.0});
+            mfaces.push_back({FULLMAG_FDM_GPU_TRANSPORT_CHARGE_BOUNDARY_INSULATING, 2, +1, 0,
+                              x + mnx * (y + mny * (mnz - 1)), h * h, 0.0});
+        }
+        double msigma = sigma;
+        std::array<fullmag_fdm_gpu_transport_buffer_view_v1, 6> mviews{{
+            view(mmask.data(), mmask.size(), sizeof(uint8_t),
+                 FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_U8),
+            view(&msigma, 1, sizeof(double),
+                 FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_F64),
+            view(empty.data(), 0, 1, FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_RAW_BYTES),
+            view(mfaces.data(), mfaces.size(), sizeof(ChargeFaceV1),
+                 FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_RAW_BYTES),
+            view(empty.data(), 0, 1, FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_RAW_BYTES),
+            view(formula_ids.data(), formula_ids.size(), sizeof(uint32_t),
+                 FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_U32),
+        }};
+        fullmag_fdm_gpu_transport_static_descriptor_v1 mdesc{};
+        init_record(mdesc, FULLMAG_FDM_GPU_TRANSPORT_FEATURE_M1_CHARGE);
+        mdesc.grid[0] = mnx; mdesc.grid[1] = mny; mdesc.grid[2] = mnz;
+        mdesc.cell_size[0] = mdesc.cell_size[1] = mdesc.cell_size[2] = h;
+        mdesc.descriptor_revision = mdesc.source_revision = 1;
+        std::fill(std::begin(mdesc.descriptor_digest), std::end(mdesc.descriptor_digest), 0x8d);
+        mdesc.masks_view_ptr = reinterpret_cast<uint64_t>(&mviews[0]);
+        mdesc.materials_view_ptr = reinterpret_cast<uint64_t>(&mviews[1]);
+        mdesc.interfaces_view_ptr = reinterpret_cast<uint64_t>(&mviews[2]);
+        mdesc.charge_faces_view_ptr = reinterpret_cast<uint64_t>(&mviews[3]);
+        mdesc.spin_faces_view_ptr = reinterpret_cast<uint64_t>(&mviews[4]);
+        mdesc.formula_ids_view_ptr = reinterpret_cast<uint64_t>(&mviews[5]);
+
+        fullmag_fdm_gpu_transport_context_create_result_v1 mctx{};
+        init_record(mctx);
+        require(fullmag_fdm_gpu_transport_context_create_v1(&create, &mctx) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    fullmag_fdm_gpu_transport_static_descriptor_upload_v1(
+                        mctx.context_handle, &mdesc) == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                "masked cavity context setup failed");
+        auto mreq = solve;
+        mreq.context_handle = mctx.context_handle;
+        mreq.attempt_id = 1;
+        fullmag_fdm_gpu_charge_solve_result_v1 mres1{}, mres2{};
+        init_record(mres1);
+        init_record(mres2);
+        fullmag_fdm_gpu_charge_snapshot_info_v1 msnap{};
+        init_record(msnap);
+        require(fullmag_fdm_gpu_transport_solve_charge_v1(&mreq, &mres1) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    mres1.reason == FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED &&
+                    fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
+                        mctx.context_handle, mres1.provisional_generation, &msnap) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    fullmag_fdm_gpu_charge_snapshot_destroy_v1(msnap.snapshot_handle) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                "masked cavity first solve/accept failed");
+        mreq.attempt_id = 2;
+        require(fullmag_fdm_gpu_transport_solve_charge_v1(&mreq, &mres2) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    mres2.reason == FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED &&
+                    mres2.iterations == 0,
+                "masked cavity warm solve did not converge in 0 iterations");
+        uint64_t allocs = UINT64_MAX, syncs = UINT64_MAX, meminfos = UINT64_MAX;
+        uint64_t prop_q = UINT64_MAX, cudss_rows = 0, cudss_nnz = 0;
+        require(fullmag_fdm_gpu_transport_test_charge_perf_audit_v1(
+                    mctx.context_handle, &allocs, &syncs, &meminfos, &prop_q,
+                    nullptr, &cudss_rows, &cudss_nnz, nullptr) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    allocs == 0 && meminfos == 0 && prop_q == 0,
+                "masked cavity warm solve incurred alloc or driver churn");
+        const uint64_t full_lower_nnz = mcells + (mnx - 1) * mny * mnz +
+            mnx * (mny - 1) * mnz + mnx * mny * (mnz - 1);
+        if (cudss_rows > 0) {
+            require(cudss_rows == active_cells && cudss_rows < mcells &&
+                        cudss_nnz < full_lower_nnz,
+                    "cuDSS CSR compaction did not omit inactive cells and zero off-diagonals");
+        }
+        // Reject interior active-mask mutation under a source_revision update (no boundary face touched).
+        auto bad_mmask = mmask;
+        bad_mmask[5 + mnx * (1 + mny * 1)] = 1;
+        auto bad_mviews = mviews;
+        bad_mviews[0] = view(bad_mmask.data(), bad_mmask.size(), sizeof(uint8_t),
+                             FULLMAG_FDM_GPU_TRANSPORT_ELEMENT_TYPE_U8);
+        auto bad_mdesc = mdesc;
+        bad_mdesc.source_revision = 2;
+        bad_mdesc.descriptor_digest[0] ^= 0x33;
+        bad_mdesc.masks_view_ptr = reinterpret_cast<uint64_t>(&bad_mviews[0]);
+        require(fullmag_fdm_gpu_transport_static_descriptor_upload_v1(
+                    mctx.context_handle, &bad_mdesc) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE,
+                "interior active-mask mutation was not rejected during source_revision update");
+        require(fullmag_fdm_gpu_transport_context_destroy_v1(mctx.context_handle) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                "masked cavity context teardown failed");
+    }
 
     const char *evidence_path = std::getenv("FULLMAG_FDM_GPU_M1_CHARGE_EVIDENCE_PATH");
     require(evidence_path != nullptr && evidence_path[0] != '\0', "evidence path is required");

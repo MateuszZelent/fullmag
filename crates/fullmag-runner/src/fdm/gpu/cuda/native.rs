@@ -455,7 +455,7 @@ fn validate_multilayer_stage_telemetry_impl(
         .ok_or_else(|| RunError {
             message: "d07_stage_telemetry_counter_overflow: L^2 does not fit u64".to_string(),
         })?;
-    let expected_ffts = if centered_pairwise { expected_pairs } else { layer_count };
+    let expected_ffts = layer_count;
     if refresh_count != 1
         || forward_fft_count != expected_ffts
         || inverse_fft_count != expected_ffts
@@ -1449,7 +1449,7 @@ impl NativeFdmBackend {
                 for (dst_index, dst_layer) in plan.layers.iter().enumerate() {
                     let z_shift = dst_layer.native_origin[2] - src_layer.native_origin[2];
                     let kernel = if let Some(images) = periodic_images {
-                        fullmag_fdm_demag::try_compute_periodic_xy_kernel(
+                        fullmag_fdm_demag::try_compute_periodic_xy_kernel_smooth(
                             conv_grid,
                             conv_cell_size,
                             z_shift,
@@ -1461,7 +1461,7 @@ impl NativeFdmBackend {
                             ),
                         })?
                     } else if src_index == dst_index {
-                        fullmag_fdm_demag::compute_exact_self_kernel(
+                        fullmag_fdm_demag::compute_exact_self_kernel_smooth(
                             conv_grid[0],
                             conv_grid[1],
                             conv_grid[2],
@@ -1470,7 +1470,7 @@ impl NativeFdmBackend {
                             conv_cell_size[2],
                         )
                     } else {
-                        fullmag_fdm_demag::compute_shifted_kernel(
+                        fullmag_fdm_demag::compute_shifted_kernel_smooth(
                             conv_grid,
                             conv_cell_size,
                             z_shift,
@@ -3942,6 +3942,52 @@ impl NativeFdmBackend {
             stats.multilayer_pair_accumulation_count,
             self.centered_aligned_multilayer,
         )
+    }
+
+    pub(crate) fn snapshot_multilayer_scalars(
+        &mut self,
+        layer_count: usize,
+    ) -> Result<Vec<ffi::fullmag_fdm_multilayer_layer_scalars_v1>, RunError> {
+        let layer_count_u32 = u32::try_from(layer_count).map_err(|_| RunError {
+            message: "CUDA multilayer scalar snapshot layer count exceeds u32".to_string(),
+        })?;
+        if layer_count == 0 {
+            return Err(RunError {
+                message: "CUDA multilayer scalar snapshot requires at least one layer".to_string(),
+            });
+        }
+        let mut out = vec![
+            ffi::fullmag_fdm_multilayer_layer_scalars_v1 {
+                e_ex: 0.0,
+                e_demag: 0.0,
+                e_ext: 0.0,
+                e_ani: 0.0,
+                e_dmi: 0.0,
+                e_rotated_dmi: 0.0,
+                e_total: 0.0,
+                mx: 0.0,
+                my: 0.0,
+                mz: 0.0,
+                m_weight: 0.0,
+                max_torque_apm: 0.0,
+                max_rhs_per_s: 0.0,
+                max_h_eff: 0.0,
+                max_h_demag: 0.0,
+                active_cell_count: 0,
+            };
+            layer_count
+        ];
+        let rc = unsafe {
+            ffi::fullmag_fdm_multilayer_snapshot_scalars_v1(
+                self.handle,
+                out.as_mut_ptr(),
+                layer_count_u32,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("snapshot_multilayer_scalars failed"));
+        }
+        Ok(out)
     }
 
     pub fn refresh_observables(&mut self) -> Result<(), RunError> {
@@ -8195,11 +8241,11 @@ mod exact_metric_contract_tests {
 mod centered_pairwise_stage_telemetry_tests {
     use super::*;
     #[test]
-    fn centered_pairwise_reports_actual_pair_fft_counts() {
-        let telemetry = validate_multilayer_stage_telemetry_impl(2, 1, 4, 4, 4, true).unwrap();
+    fn centered_pairwise_reports_batched_layer_fft_counts() {
+        let telemetry = validate_multilayer_stage_telemetry_impl(2, 1, 2, 2, 4, true).unwrap();
         assert_eq!(telemetry.execution_engine, "cuda_native_multilayer_demag_v2_centered_pairwise");
-        assert!(validate_multilayer_stage_telemetry_impl(2, 1, 2, 2, 4, true).is_err());
-        assert!(validate_multilayer_stage_telemetry_impl(2, 1, 4, 3, 4, true).is_err());
+        assert!(validate_multilayer_stage_telemetry_impl(2, 1, 4, 4, 4, true).is_err());
+        assert!(validate_multilayer_stage_telemetry_impl(2, 1, 2, 1, 4, true).is_err());
         assert!(validate_multilayer_stage_telemetry(2, 1, 4, 4, 4).is_err());
     }
 

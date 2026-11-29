@@ -3,9 +3,10 @@ use super::{
     StructuredChargeProblem,
 };
 use crate::fdm::shared::types::{EngineError, GridShape, Result};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 type Vector3 = [f64; 3];
+type Matrix3 = [[f64; 3]; 3];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SpinBoundaryCondition {
@@ -262,9 +263,12 @@ pub struct SpinDriftDiffusionProblem {
     torque_targets: Option<SpinTorqueTargets>,
     region_ids: Vec<u32>,
     interfaces: Vec<OrientedSpinInterface>,
+    interface_by_face: [Vec<Option<usize>>; 3],
     accepted_charge_interfaces: Vec<ChargeInterfaceFluxObservation>,
+    accepted_charge_interface_by_face: [Vec<Option<usize>>; 3],
     accepted_charge_face_fluxes: Option<OrientedFaceFluxes>,
     internal_contacts: Vec<InternalSpinContact>,
+    internal_contact_by_face: [Vec<Option<usize>>; 3],
 }
 
 impl SpinDriftDiffusionProblem {
@@ -394,9 +398,12 @@ impl SpinDriftDiffusionProblem {
             torque_targets: None,
             region_ids: vec![0; count],
             interfaces: Vec::new(),
+            interface_by_face: [Vec::new(), Vec::new(), Vec::new()],
             accepted_charge_interfaces: Vec::new(),
+            accepted_charge_interface_by_face: [Vec::new(), Vec::new(), Vec::new()],
             accepted_charge_face_fluxes: None,
             internal_contacts: Vec::new(),
+            internal_contact_by_face: [Vec::new(), Vec::new(), Vec::new()],
         })
     }
 
@@ -480,6 +487,9 @@ impl SpinDriftDiffusionProblem {
             }
             validate_interface_law(interface.law)?;
         }
+        self.interface_by_face = build_face_index(count, &interfaces, |interface| {
+            (interface.face.axis, interface.face.negative_cell)
+        });
         self.region_ids = region_ids;
         self.interfaces = interfaces;
         Ok(self)
@@ -537,6 +547,11 @@ impl SpinDriftDiffusionProblem {
                 ));
             }
         }
+        let count = self.charge.grid.cell_count();
+        self.accepted_charge_interface_by_face =
+            build_face_index(count, &observations, |observation| {
+                (observation.face.axis, observation.face.negative_cell)
+            });
         self.accepted_charge_interfaces = observations;
         Ok(self)
     }
@@ -589,8 +604,44 @@ impl SpinDriftDiffusionProblem {
                 validate_boundary_condition(condition)?;
             }
         }
+        let count = self.charge.grid.cell_count();
+        self.internal_contact_by_face = build_face_index(count, &contacts, |contact| {
+            (contact.face.axis, contact.face.negative_cell)
+        });
         self.internal_contacts = contacts;
         Ok(self)
+    }
+
+    fn find_interface(&self, axis: usize, negative_cell: usize) -> Option<&OrientedSpinInterface> {
+        self.interface_by_face[axis]
+            .get(negative_cell)
+            .copied()
+            .flatten()
+            .map(|index| &self.interfaces[index])
+    }
+
+    fn find_accepted_charge_interface(
+        &self,
+        axis: usize,
+        negative_cell: usize,
+    ) -> Option<&ChargeInterfaceFluxObservation> {
+        self.accepted_charge_interface_by_face[axis]
+            .get(negative_cell)
+            .copied()
+            .flatten()
+            .map(|index| &self.accepted_charge_interfaces[index])
+    }
+
+    fn find_internal_contact(
+        &self,
+        axis: usize,
+        negative_cell: usize,
+    ) -> Option<&InternalSpinContact> {
+        self.internal_contact_by_face[axis]
+            .get(negative_cell)
+            .copied()
+            .flatten()
+            .map(|index| &self.internal_contacts[index])
     }
 
     pub fn grid(&self) -> GridShape {
@@ -790,12 +841,18 @@ impl SpinDriftDiffusionProblem {
                 }
             }
         }
+        let mut seen_faces = (fluxes.interface_observations.len() > 8)
+            .then(|| HashSet::with_capacity(fluxes.interface_observations.len()));
         for (index, observation) in fluxes.interface_observations.iter().enumerate() {
             self.validate_structured_face(observation.face)?;
-            if fluxes.interface_observations[..index]
-                .iter()
-                .any(|existing| existing.face == observation.face)
-            {
+            let duplicate = if let Some(seen) = seen_faces.as_mut() {
+                !seen.insert(observation.face)
+            } else {
+                fluxes.interface_observations[..index]
+                    .iter()
+                    .any(|existing| existing.face == observation.face)
+            };
+            if duplicate {
                 return Err(EngineError::new(
                     "duplicate side-specific spin flux observation on one face",
                 ));
@@ -899,12 +956,24 @@ impl SpinDriftDiffusionProblem {
     }
 
     pub fn solve(&self, config: SpinSolverConfig) -> Result<SpinSolution> {
+        self.solve_with_initial_guess(config, None)
+    }
+
+    pub fn solve_with_initial_guess(
+        &self,
+        config: SpinSolverConfig,
+        initial_guess: Option<&[Vector3]>,
+    ) -> Result<SpinSolution> {
         self.validate_solver_config(config)?;
         self.validate_anchoring()?;
+        if let Some(guess) = initial_guess {
+            self.validate_spin_values(guess)?;
+        }
         let count = self.charge.grid.cell_count();
         let zero_vectors = vec![[0.0; 3]; count];
         let affine = flatten(&self.steady_residual(&zero_vectors)?);
-        let rhs: Vec<f64> = affine.iter().map(|value| -value).collect();
+        let mut rhs: Vec<f64> = affine.iter().map(|value| -value).collect();
+        zero_inactive(&mut rhs, &self.active_cells);
         let rhs_norm = norm_active(&rhs, &self.active_cells);
         // The global flux/torque closure is a cancellation of independently
         // accumulated face and volume channels. Solve two decades tighter than
@@ -912,30 +981,48 @@ impl SpinDriftDiffusionProblem {
         // reliably satisfy its 10*rtol contract.
         let tolerance =
             (0.01 * config.absolute_tolerance).max(0.01 * config.relative_tolerance * rhs_norm);
-        let apply = |values: &[f64]| -> Result<Vec<f64>> {
-            let vectors = unflatten(values, count);
-            Ok(flatten(&self.steady_residual(&vectors)?)
-                .into_iter()
-                .zip(&affine)
-                .map(|(value, offset)| value - offset)
-                .collect())
+        let operator = self.build_linear_operator(1.0, None)?;
+        let mut flat_solution = match initial_guess {
+            Some(guess) => {
+                let mut flat = flatten(guess);
+                zero_inactive(&mut flat, &self.active_cells);
+                flat
+            }
+            None => vec![0.0; 3 * count],
         };
-        let (flat_solution, iterations) = if rhs_norm <= tolerance {
-            (vec![0.0; 3 * count], 0)
+        let iterations = if rhs_norm <= tolerance && initial_guess.is_none() {
+            0
         } else {
-            restarted_gmres(
+            let mut workspace = SpinGmresWorkspace::new();
+            restarted_gmres_preconditioned(
                 &rhs,
-                &self.active_cells,
+                operator.active_cells(),
                 config.restart,
                 config.max_iterations,
                 tolerance,
-                apply,
+                &mut flat_solution,
+                &mut workspace,
+                |input, out| {
+                    operator.apply(input, out);
+                    Ok(())
+                },
+                |input, out| {
+                    operator.apply_block_jacobi(input, out);
+                    Ok(())
+                },
             )?
         };
         let spin_potential_volts = unflatten(&flat_solution, count);
         let spin_current_density = self.face_fluxes(&spin_potential_volts)?;
         let reaction_channels = self.reaction_channels(&spin_potential_volts)?;
-        let residual = self.steady_residual(&spin_potential_volts)?;
+        let mut residual = self.conservative_divergence(&spin_current_density)?;
+        for cell in 0..residual.len() {
+            for component in 0..3 {
+                residual[cell][component] += reaction_channels.spin_flip[cell][component]
+                    + reaction_channels.exchange[cell][component]
+                    + reaction_channels.dephasing[cell][component];
+            }
+        }
         let residual_flat = flatten(&residual);
         let residual_l2 = norm_active(&residual_flat, &self.active_cells);
         let relative_residual = if rhs_norm == 0.0 {
@@ -991,7 +1078,7 @@ impl SpinDriftDiffusionProblem {
             telemetry: SpinSolverTelemetry {
                 convergence_reason: "converged_true_residual_and_balance",
                 operator_version,
-                preconditioner: "none",
+                preconditioner: "block_jacobi_3x3_v1",
                 initial_residual_l2: rhs_norm,
                 final_residual_l2: residual_l2,
                 scaled_residual,
@@ -999,6 +1086,267 @@ impl SpinDriftDiffusionProblem {
                 iterations,
                 restart: config.restart,
             },
+        })
+    }
+
+    pub(super) fn build_linear_operator(
+        &self,
+        residual_factor: f64,
+        mass: Option<(f64, &[f64])>,
+    ) -> Result<LinearSpinOperator> {
+        let grid = self.charge.grid;
+        let count = grid.cell_count();
+        let active_cells: Vec<usize> = (0..count).filter(|&cell| self.active_cells[cell]).collect();
+        let mut diag = vec![[[0.0; 3]; 3]; count];
+        let mut scalar_edges = Vec::new();
+        let mut mixing_edges = Vec::new();
+
+        let periodic = [
+            matches!(self.boundary.x_min, SpinBoundaryCondition::PeriodicSpin),
+            matches!(self.boundary.y_min, SpinBoundaryCondition::PeriodicSpin),
+            matches!(self.boundary.z_min, SpinBoundaryCondition::PeriodicSpin),
+        ];
+
+        for &cell in &active_cells {
+            let sigma_s = self.materials.spin_conductivity_s_per_m[cell];
+            let m = self.materials.magnetization[cell];
+            let lengths = self.materials.reactions[cell];
+            if let Some(length) = lengths.spin_flip_m {
+                let coeff = residual_factor * sigma_s / (2.0 * length * length);
+                add_diagonal_scalar3(&mut diag[cell], coeff);
+            }
+            if let Some(length) = lengths.exchange_m {
+                let coeff = residual_factor * sigma_s / (2.0 * length * length);
+                add_scaled_mat3(&mut diag[cell], cross_right3(m), coeff);
+            }
+            if let Some(length) = lengths.dephasing_m {
+                let coeff = residual_factor * sigma_s / (2.0 * length * length);
+                add_scaled_mat3(&mut diag[cell], transverse_proj3(m), coeff);
+            }
+            if let Some((mass_factor, capacitance)) = mass {
+                add_diagonal_scalar3(&mut diag[cell], mass_factor * capacitance[cell]);
+            }
+
+            let [x, y, z] = cell_coordinates(grid, cell);
+            let coords = [x, y, z];
+            let extents = [grid.nx, grid.ny, grid.nz];
+            for axis in 0..3 {
+                if periodic[axis] {
+                    continue;
+                }
+                let spacing = self.axis_spacing(axis);
+                let dirichlet_coeff = residual_factor * sigma_s / (spacing * spacing);
+                if coords[axis] == 0
+                    && matches!(
+                        self.spin_boundary(axis, false),
+                        SpinBoundaryCondition::SpinSink
+                            | SpinBoundaryCondition::SpecifiedPotential(_)
+                    )
+                {
+                    add_diagonal_scalar3(&mut diag[cell], dirichlet_coeff);
+                }
+                if coords[axis] + 1 == extents[axis]
+                    && matches!(
+                        self.spin_boundary(axis, true),
+                        SpinBoundaryCondition::SpinSink
+                            | SpinBoundaryCondition::SpecifiedPotential(_)
+                    )
+                {
+                    add_diagonal_scalar3(&mut diag[cell], dirichlet_coeff);
+                }
+            }
+        }
+
+        let push_diffusive_edge = |axis: usize,
+                                   left: usize,
+                                   right: usize,
+                                   diag: &mut [Matrix3],
+                                   scalar_edges: &mut Vec<ScalarEdge>| {
+            let spacing = self.axis_spacing(axis);
+            let half_distance = 0.5 * spacing;
+            let resistance_left =
+                half_distance / (0.5 * self.materials.spin_conductivity_s_per_m[left]);
+            let resistance_right =
+                half_distance / (0.5 * self.materials.spin_conductivity_s_per_m[right]);
+            let coeff = residual_factor / ((resistance_left + resistance_right) * spacing);
+            add_diagonal_scalar3(&mut diag[left], coeff);
+            add_diagonal_scalar3(&mut diag[right], coeff);
+            scalar_edges.push(ScalarEdge { left, right, coeff });
+        };
+
+        let mut visit_internal_face = |axis: usize, left: usize, right: usize| -> Result<()> {
+            if !self.active_cells[left] || !self.active_cells[right] {
+                return Ok(());
+            }
+            let spacing = self.axis_spacing(axis);
+            if let Some(contact) = self.find_internal_contact(axis, left) {
+                if matches!(
+                    contact.negative_cell_condition,
+                    Some(
+                        SpinBoundaryCondition::SpinSink
+                            | SpinBoundaryCondition::SpecifiedPotential(_)
+                    )
+                ) {
+                    let coeff = residual_factor * self.materials.spin_conductivity_s_per_m[left]
+                        / (spacing * spacing);
+                    add_diagonal_scalar3(&mut diag[left], coeff);
+                }
+                if matches!(
+                    contact.positive_cell_condition,
+                    Some(
+                        SpinBoundaryCondition::SpinSink
+                            | SpinBoundaryCondition::SpecifiedPotential(_)
+                    )
+                ) {
+                    let coeff = residual_factor * self.materials.spin_conductivity_s_per_m[right]
+                        / (spacing * spacing);
+                    add_diagonal_scalar3(&mut diag[right], coeff);
+                }
+                return Ok(());
+            }
+            if self.region_ids[left] != self.region_ids[right] {
+                let interface = self.find_interface(axis, left).ok_or_else(|| {
+                    EngineError::new(
+                        "cross-region spin face requires an explicit oriented interface law",
+                    )
+                })?;
+                if let SpinInterfaceLaw::MixingConductance {
+                    g_up_s_per_m2,
+                    g_down_s_per_m2,
+                    g_r_s_per_m2,
+                    g_i_s_per_m2,
+                    g_sml_s_per_m2,
+                    sml_reservoir,
+                    magnetization,
+                } = interface.law
+                {
+                    let inv_h = residual_factor / spacing;
+                    let g_par = scale_mat3(
+                        outer3(magnetization, magnetization),
+                        0.5 * (g_up_s_per_m2 + g_down_s_per_m2),
+                    );
+                    let mut g_perp = scale_mat3(transverse_proj3(magnetization), g_r_s_per_m2);
+                    add_scaled_mat3(&mut g_perp, cross_right3(magnetization), g_i_s_per_m2);
+                    let mut g_from = add_mat3(g_par, g_perp);
+                    let mut g_to = g_par;
+                    let mut off_ft = negate_mat3(g_from);
+                    let mut off_tf = negate_mat3(g_par);
+                    if let Some(reservoir) = sml_reservoir {
+                        let denom = reservoir.g_n_s_per_m2
+                            + reservoir.g_f_s_per_m2
+                            + reservoir.g_lattice_s_per_m2;
+                        let s_ff = reservoir.g_n_s_per_m2
+                            * (reservoir.g_f_s_per_m2 + reservoir.g_lattice_s_per_m2)
+                            / denom;
+                        let s_tt = reservoir.g_f_s_per_m2
+                            * (reservoir.g_n_s_per_m2 + reservoir.g_lattice_s_per_m2)
+                            / denom;
+                        let s_ft = -reservoir.g_n_s_per_m2 * reservoir.g_f_s_per_m2 / denom;
+                        add_diagonal_scalar3(&mut g_from, s_ff);
+                        add_diagonal_scalar3(&mut g_to, s_tt);
+                        add_diagonal_scalar3(&mut off_ft, s_ft);
+                        add_diagonal_scalar3(&mut off_tf, s_ft);
+                    } else if g_sml_s_per_m2 != 0.0 {
+                        add_diagonal_scalar3(&mut g_from, g_sml_s_per_m2);
+                        add_diagonal_scalar3(&mut off_ft, -g_sml_s_per_m2);
+                    }
+                    add_scaled_mat3(&mut diag[interface.from_cell], g_from, inv_h);
+                    add_scaled_mat3(&mut diag[interface.to_cell], g_to, inv_h);
+                    mixing_edges.push(MixingEdge {
+                        from: interface.from_cell,
+                        to: interface.to_cell,
+                        off_ft: scale_mat3(off_ft, inv_h),
+                        off_tf: scale_mat3(off_tf, inv_h),
+                    });
+                    return Ok(());
+                }
+            }
+            push_diffusive_edge(axis, left, right, &mut diag, &mut scalar_edges);
+            Ok(())
+        };
+
+        for z in 0..grid.nz {
+            for y in 0..grid.ny {
+                for x in 0..grid.nx.saturating_sub(1) {
+                    visit_internal_face(0, grid.index(x, y, z), grid.index(x + 1, y, z))?;
+                }
+            }
+        }
+        for z in 0..grid.nz {
+            for y in 0..grid.ny.saturating_sub(1) {
+                for x in 0..grid.nx {
+                    visit_internal_face(1, grid.index(x, y, z), grid.index(x, y + 1, z))?;
+                }
+            }
+        }
+        for z in 0..grid.nz.saturating_sub(1) {
+            for y in 0..grid.ny {
+                for x in 0..grid.nx {
+                    visit_internal_face(2, grid.index(x, y, z), grid.index(x, y, z + 1))?;
+                }
+            }
+        }
+
+        if periodic[0] {
+            for z in 0..grid.nz {
+                for y in 0..grid.ny {
+                    let last = grid.index(grid.nx - 1, y, z);
+                    let first = grid.index(0, y, z);
+                    if self.region_ids[last] != self.region_ids[first] {
+                        return Err(EngineError::new(
+                            "PeriodicSpin across different regions requires a periodic interface law",
+                        ));
+                    }
+                    if last != first && self.active_cells[last] && self.active_cells[first] {
+                        push_diffusive_edge(0, last, first, &mut diag, &mut scalar_edges);
+                    }
+                }
+            }
+        }
+        if periodic[1] {
+            for z in 0..grid.nz {
+                for x in 0..grid.nx {
+                    let last = grid.index(x, grid.ny - 1, z);
+                    let first = grid.index(x, 0, z);
+                    if self.region_ids[last] != self.region_ids[first] {
+                        return Err(EngineError::new(
+                            "PeriodicSpin across different regions requires a periodic interface law",
+                        ));
+                    }
+                    if last != first && self.active_cells[last] && self.active_cells[first] {
+                        push_diffusive_edge(1, last, first, &mut diag, &mut scalar_edges);
+                    }
+                }
+            }
+        }
+        if periodic[2] {
+            for y in 0..grid.ny {
+                for x in 0..grid.nx {
+                    let last = grid.index(x, y, grid.nz - 1);
+                    let first = grid.index(x, y, 0);
+                    if self.region_ids[last] != self.region_ids[first] {
+                        return Err(EngineError::new(
+                            "PeriodicSpin across different regions requires a periodic interface law",
+                        ));
+                    }
+                    if last != first && self.active_cells[last] && self.active_cells[first] {
+                        push_diffusive_edge(2, last, first, &mut diag, &mut scalar_edges);
+                    }
+                }
+            }
+        }
+
+        let mut inv_diag = vec![identity3(); count];
+        for &cell in &active_cells {
+            inv_diag[cell] = inverse3_scaled(diag[cell]).unwrap_or_else(identity3);
+        }
+
+        Ok(LinearSpinOperator {
+            active_cells,
+            diag,
+            inv_diag,
+            scalar_edges,
+            mixing_edges,
         })
     }
 
@@ -1056,9 +1404,7 @@ impl SpinDriftDiffusionProblem {
                 continue;
             }
             let target = self
-                .interfaces
-                .iter()
-                .find(|interface| interface.face == observation.face)
+                .find_interface(observation.face.axis, observation.face.negative_cell)
                 .map(|interface| interface.to_cell)
                 .ok_or_else(|| EngineError::new("missing interface descriptor for torque flux"))?;
             if !targets.target_cells[target] {
@@ -1164,9 +1510,8 @@ impl SpinDriftDiffusionProblem {
         for observation in &fluxes.interface_observations {
             let area = self.face_area(observation.face.axis);
             if self
-                .internal_contacts
-                .iter()
-                .any(|contact| contact.face == observation.face)
+                .find_internal_contact(observation.face.axis, observation.face.negative_cell)
+                .is_some()
             {
                 let outward = add(
                     observation.negative_cell_flux_positive_axis_a_per_m2,
@@ -1233,11 +1578,7 @@ impl SpinDriftDiffusionProblem {
                     negative_cell: left,
                     positive_cell: right,
                 };
-                if let Some(contact) = self
-                    .internal_contacts
-                    .iter()
-                    .find(|contact| contact.face == face)
-                {
+                if let Some(contact) = self.find_internal_contact(axis, left) {
                     let negative_flux = self.internal_contact_side_flux(
                         axis,
                         left,
@@ -1275,15 +1616,11 @@ impl SpinDriftDiffusionProblem {
                     return Ok((negative_flux, Some(observation)));
                 }
                 let transparent_interface = if self.region_ids[left] != self.region_ids[right] {
-                    let interface = self
-                        .interfaces
-                        .iter()
-                        .find(|interface| interface.face == face)
-                        .ok_or_else(|| {
-                            EngineError::new(
-                                "cross-region spin face requires an explicit oriented interface law",
-                            )
-                        })?;
+                    let interface = self.find_interface(axis, left).ok_or_else(|| {
+                        EngineError::new(
+                            "cross-region spin face requires an explicit oriented interface law",
+                        )
+                    })?;
                     if let SpinInterfaceLaw::MixingConductance { .. } = interface.law {
                         let observation = self.mixing_interface_flux(*interface, spin_potential)?;
                         return Ok((
@@ -1512,12 +1849,9 @@ impl SpinDriftDiffusionProblem {
             ));
         };
         let delta_v = self
-            .accepted_charge_interfaces
-            .iter()
-            .find(|observation| {
-                observation.face.axis == interface.face.axis
-                    && observation.face.negative_cell == interface.face.negative_cell
-                    && observation.face.positive_cell == interface.face.positive_cell
+            .find_accepted_charge_interface(interface.face.axis, interface.face.negative_cell)
+            .filter(|observation| {
+                observation.face.positive_cell == interface.face.positive_cell
                     && observation.from_cell == interface.from_cell
                     && observation.to_cell == interface.to_cell
             })
@@ -1815,28 +2149,54 @@ impl SpinDriftDiffusionProblem {
             let mut anchored = false;
             while let Some(cell) = queue.pop_front() {
                 anchored |= self.materials.reactions[cell].spin_flip_m.is_some();
-                anchored |= self.internal_contacts.iter().any(|contact| {
-                    (contact.face.negative_cell == cell
-                        && matches!(
-                            contact.negative_cell_condition,
-                            Some(
-                                SpinBoundaryCondition::SpecifiedPotential(_)
-                                    | SpinBoundaryCondition::SpinSink
-                            )
-                        ))
-                        || (contact.face.positive_cell == cell
-                            && matches!(
-                                contact.positive_cell_condition,
-                                Some(
-                                    SpinBoundaryCondition::SpecifiedPotential(_)
-                                        | SpinBoundaryCondition::SpinSink
-                                )
-                            ))
-                });
                 let x = cell % self.charge.grid.nx;
                 let yz = cell / self.charge.grid.nx;
                 let y = yz % self.charge.grid.ny;
                 let z = yz / self.charge.grid.ny;
+                let contact_anchors = |condition: Option<SpinBoundaryCondition>| {
+                    matches!(
+                        condition,
+                        Some(
+                            SpinBoundaryCondition::SpecifiedPotential(_)
+                                | SpinBoundaryCondition::SpinSink
+                        )
+                    )
+                };
+                if !self.internal_contacts.is_empty() {
+                    if x > 0 {
+                        let left = self.charge.grid.index(x - 1, y, z);
+                        anchored |= self
+                            .find_internal_contact(0, left)
+                            .is_some_and(|contact| contact_anchors(contact.positive_cell_condition));
+                    }
+                    if x + 1 < self.charge.grid.nx {
+                        anchored |= self
+                            .find_internal_contact(0, cell)
+                            .is_some_and(|contact| contact_anchors(contact.negative_cell_condition));
+                    }
+                    if y > 0 {
+                        let down = self.charge.grid.index(x, y - 1, z);
+                        anchored |= self
+                            .find_internal_contact(1, down)
+                            .is_some_and(|contact| contact_anchors(contact.positive_cell_condition));
+                    }
+                    if y + 1 < self.charge.grid.ny {
+                        anchored |= self
+                            .find_internal_contact(1, cell)
+                            .is_some_and(|contact| contact_anchors(contact.negative_cell_condition));
+                    }
+                    if z > 0 {
+                        let back = self.charge.grid.index(x, y, z - 1);
+                        anchored |= self
+                            .find_internal_contact(2, back)
+                            .is_some_and(|contact| contact_anchors(contact.positive_cell_condition));
+                    }
+                    if z + 1 < self.charge.grid.nz {
+                        anchored |= self
+                            .find_internal_contact(2, cell)
+                            .is_some_and(|contact| contact_anchors(contact.negative_cell_condition));
+                    }
+                }
                 anchored |= (x == 0
                     && matches!(
                         self.boundary.x_min,
@@ -1890,25 +2250,22 @@ impl SpinDriftDiffusionProblem {
     }
 
     fn active_neighbors(&self, x: usize, y: usize, z: usize) -> Vec<usize> {
+        let cell = self.charge.grid.index(x, y, z);
         let mut neighbors = Vec::with_capacity(6);
-        for (nx, ny, nz) in [
-            x.checked_sub(1).map(|value| (value, y, z)),
-            (x + 1 < self.charge.grid.nx).then_some((x + 1, y, z)),
-            y.checked_sub(1).map(|value| (x, value, z)),
-            (y + 1 < self.charge.grid.ny).then_some((x, y + 1, z)),
-            z.checked_sub(1).map(|value| (x, y, value)),
-            (z + 1 < self.charge.grid.nz).then_some((x, y, z + 1)),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let neighbor = self.charge.grid.index(nx, ny, nz);
-            let cut_by_contact = self.internal_contacts.iter().any(|contact| {
-                (contact.face.negative_cell == self.charge.grid.index(x, y, z)
-                    && contact.face.positive_cell == neighbor)
-                    || (contact.face.positive_cell == self.charge.grid.index(x, y, z)
-                        && contact.face.negative_cell == neighbor)
-            });
+        let candidates = [
+            x.checked_sub(1).map(|value| (0usize, self.charge.grid.index(value, y, z), true)),
+            (x + 1 < self.charge.grid.nx)
+                .then(|| (0usize, self.charge.grid.index(x + 1, y, z), false)),
+            y.checked_sub(1).map(|value| (1usize, self.charge.grid.index(x, value, z), true)),
+            (y + 1 < self.charge.grid.ny)
+                .then(|| (1usize, self.charge.grid.index(x, y + 1, z), false)),
+            z.checked_sub(1).map(|value| (2usize, self.charge.grid.index(x, y, value), true)),
+            (z + 1 < self.charge.grid.nz)
+                .then(|| (2usize, self.charge.grid.index(x, y, z + 1), false)),
+        ];
+        for (axis, neighbor, neighbor_is_negative) in candidates.into_iter().flatten() {
+            let negative_cell = if neighbor_is_negative { neighbor } else { cell };
+            let cut_by_contact = self.find_internal_contact(axis, negative_cell).is_some();
             if self.active_cells[neighbor] && !cut_by_contact {
                 neighbors.push(neighbor);
             }
@@ -1979,6 +2336,307 @@ impl SpinDriftDiffusionProblem {
     }
 }
 
+struct ScalarEdge {
+    left: usize,
+    right: usize,
+    coeff: f64,
+}
+
+struct MixingEdge {
+    from: usize,
+    to: usize,
+    off_ft: Matrix3,
+    off_tf: Matrix3,
+}
+
+pub(super) struct LinearSpinOperator {
+    active_cells: Vec<usize>,
+    diag: Vec<Matrix3>,
+    inv_diag: Vec<Matrix3>,
+    scalar_edges: Vec<ScalarEdge>,
+    mixing_edges: Vec<MixingEdge>,
+}
+
+impl LinearSpinOperator {
+    pub(super) fn active_cells(&self) -> &[usize] {
+        &self.active_cells
+    }
+
+    pub(super) fn apply(&self, input: &[f64], out: &mut [f64]) {
+        debug_assert_eq!(input.len(), out.len());
+        out.fill(0.0);
+        for &cell in &self.active_cells {
+            let offset = 3 * cell;
+            let x = [input[offset], input[offset + 1], input[offset + 2]];
+            let y = mat3_vec3(self.diag[cell], x);
+            out[offset] = y[0];
+            out[offset + 1] = y[1];
+            out[offset + 2] = y[2];
+        }
+        for edge in &self.scalar_edges {
+            let l = 3 * edge.left;
+            let r = 3 * edge.right;
+            let c = edge.coeff;
+            out[l] -= c * input[r];
+            out[l + 1] -= c * input[r + 1];
+            out[l + 2] -= c * input[r + 2];
+            out[r] -= c * input[l];
+            out[r + 1] -= c * input[l + 1];
+            out[r + 2] -= c * input[l + 2];
+        }
+        for edge in &self.mixing_edges {
+            let f = 3 * edge.from;
+            let t = 3 * edge.to;
+            let xf = [input[f], input[f + 1], input[f + 2]];
+            let xt = [input[t], input[t + 1], input[t + 2]];
+            let y_ft = mat3_vec3(edge.off_ft, xt);
+            let y_tf = mat3_vec3(edge.off_tf, xf);
+            out[f] += y_ft[0];
+            out[f + 1] += y_ft[1];
+            out[f + 2] += y_ft[2];
+            out[t] += y_tf[0];
+            out[t + 1] += y_tf[1];
+            out[t + 2] += y_tf[2];
+        }
+    }
+
+    pub(super) fn apply_block_jacobi(&self, input: &[f64], out: &mut [f64]) {
+        debug_assert_eq!(input.len(), out.len());
+        out.fill(0.0);
+        for &cell in &self.active_cells {
+            let offset = 3 * cell;
+            let x = [input[offset], input[offset + 1], input[offset + 2]];
+            let y = mat3_vec3(self.inv_diag[cell], x);
+            out[offset] = y[0];
+            out[offset + 1] = y[1];
+            out[offset + 2] = y[2];
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct SpinGmresWorkspace {
+    residual: Vec<f64>,
+    w: Vec<f64>,
+    z: Vec<f64>,
+    update: Vec<f64>,
+    basis: Vec<f64>,
+    hessenberg: Vec<f64>,
+    cosine: Vec<f64>,
+    sine: Vec<f64>,
+    projected_rhs: Vec<f64>,
+    coefficients: Vec<f64>,
+}
+
+impl SpinGmresWorkspace {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure(&mut self, n: usize, cycle: usize) {
+        if self.residual.len() != n {
+            self.residual.resize(n, 0.0);
+        }
+        if self.w.len() != n {
+            self.w.resize(n, 0.0);
+        }
+        if self.z.len() != n {
+            self.z.resize(n, 0.0);
+        }
+        if self.update.len() != n {
+            self.update.resize(n, 0.0);
+        }
+        let basis_len = (cycle + 1) * n;
+        if self.basis.len() < basis_len {
+            self.basis.resize(basis_len, 0.0);
+        }
+        let hess_len = (cycle + 1) * cycle;
+        if self.hessenberg.len() < hess_len {
+            self.hessenberg.resize(hess_len, 0.0);
+        }
+        if self.cosine.len() < cycle {
+            self.cosine.resize(cycle, 0.0);
+        }
+        if self.sine.len() < cycle {
+            self.sine.resize(cycle, 0.0);
+        }
+        if self.projected_rhs.len() < cycle + 1 {
+            self.projected_rhs.resize(cycle + 1, 0.0);
+        }
+        if self.coefficients.len() < cycle {
+            self.coefficients.resize(cycle, 0.0);
+        }
+    }
+}
+
+pub(super) fn restarted_gmres_preconditioned<FA, FP>(
+    rhs: &[f64],
+    active_cells: &[usize],
+    restart: usize,
+    max_iterations: usize,
+    tolerance: f64,
+    solution: &mut [f64],
+    workspace: &mut SpinGmresWorkspace,
+    mut apply_operator: FA,
+    mut apply_preconditioner: FP,
+) -> Result<usize>
+where
+    FA: FnMut(&[f64], &mut [f64]) -> Result<()>,
+    FP: FnMut(&[f64], &mut [f64]) -> Result<()>,
+{
+    let n = rhs.len();
+    debug_assert_eq!(solution.len(), n);
+    let mut iterations = 0;
+    let mut cold_zero = active_cells.iter().all(|&cell| {
+        let offset = 3 * cell;
+        solution[offset] == 0.0 && solution[offset + 1] == 0.0 && solution[offset + 2] == 0.0
+    });
+    if workspace.residual.len() != n {
+        workspace.residual.resize(n, 0.0);
+    }
+    if workspace.w.len() != n {
+        workspace.w.resize(n, 0.0);
+    }
+    loop {
+        if cold_zero {
+            workspace.residual.fill(0.0);
+            for &cell in active_cells {
+                let offset = 3 * cell;
+                workspace.residual[offset] = rhs[offset];
+                workspace.residual[offset + 1] = rhs[offset + 1];
+                workspace.residual[offset + 2] = rhs[offset + 2];
+            }
+            cold_zero = false;
+        } else {
+            apply_operator(solution, &mut workspace.w)?;
+            workspace.residual.fill(0.0);
+            for &cell in active_cells {
+                let offset = 3 * cell;
+                workspace.residual[offset] = rhs[offset] - workspace.w[offset];
+                workspace.residual[offset + 1] = rhs[offset + 1] - workspace.w[offset + 1];
+                workspace.residual[offset + 2] = rhs[offset + 2] - workspace.w[offset + 2];
+            }
+        }
+        let beta = norm_active_indices(&workspace.residual, active_cells);
+        if !beta.is_finite() {
+            return Err(EngineError::new("spin GMRES encountered a non-finite residual"));
+        }
+        if beta <= tolerance {
+            return Ok(iterations);
+        }
+        if iterations >= max_iterations {
+            return Err(EngineError::new(format!(
+                "spin GMRES did not converge in {max_iterations} iterations (residual {beta:.6e}, tolerance {tolerance:.6e})"
+            )));
+        }
+        let cycle = restart.min(max_iterations - iterations);
+        workspace.ensure(n, cycle);
+        let stride = cycle + 1;
+        workspace.hessenberg[..cycle * stride].fill(0.0);
+        workspace.projected_rhs[..stride].fill(0.0);
+        workspace.projected_rhs[0] = beta;
+
+        let inv_beta = 1.0 / beta;
+        workspace.basis[..n].fill(0.0);
+        for &cell in active_cells {
+            let offset = 3 * cell;
+            workspace.basis[offset] = workspace.residual[offset] * inv_beta;
+            workspace.basis[offset + 1] = workspace.residual[offset + 1] * inv_beta;
+            workspace.basis[offset + 2] = workspace.residual[offset + 2] * inv_beta;
+        }
+        let mut used = 0;
+
+        for column in 0..cycle {
+            let col_start = column * n;
+            apply_preconditioner(
+                &workspace.basis[col_start..col_start + n],
+                &mut workspace.z,
+            )?;
+            apply_operator(&workspace.z, &mut workspace.w)?;
+            let column_norm = norm_active_indices(&workspace.w, active_cells);
+            let hess_col = column * stride;
+            for row in 0..=column {
+                let row_slice = &workspace.basis[row * n..(row + 1) * n];
+                let projection = dot_active_indices(row_slice, &workspace.w, active_cells);
+                workspace.hessenberg[hess_col + row] = projection;
+                axpy_active_indices(&mut workspace.w, -projection, row_slice, active_cells);
+            }
+            // A second modified Gram-Schmidt pass controls loss of orthogonality
+            // for the strongly scaled reaction/diffusion blocks used in SI units.
+            for row in 0..=column {
+                let row_slice = &workspace.basis[row * n..(row + 1) * n];
+                let correction = dot_active_indices(row_slice, &workspace.w, active_cells);
+                workspace.hessenberg[hess_col + row] += correction;
+                axpy_active_indices(&mut workspace.w, -correction, row_slice, active_cells);
+            }
+            let h_next = norm_active_indices(&workspace.w, active_cells);
+            workspace.hessenberg[hess_col + column + 1] = h_next;
+            let next_start = (column + 1) * n;
+            let happy_breakdown_threshold = 32.0 * f64::EPSILON * column_norm;
+            workspace.basis[next_start..next_start + n].fill(0.0);
+            if h_next > happy_breakdown_threshold {
+                let inverse = 1.0 / h_next;
+                for &cell in active_cells {
+                    let offset = 3 * cell;
+                    workspace.basis[next_start + offset] = workspace.w[offset] * inverse;
+                    workspace.basis[next_start + offset + 1] = workspace.w[offset + 1] * inverse;
+                    workspace.basis[next_start + offset + 2] = workspace.w[offset + 2] * inverse;
+                }
+            }
+            for row in 0..column {
+                let upper = workspace.hessenberg[hess_col + row];
+                let lower = workspace.hessenberg[hess_col + row + 1];
+                workspace.hessenberg[hess_col + row] =
+                    workspace.cosine[row] * upper + workspace.sine[row] * lower;
+                workspace.hessenberg[hess_col + row + 1] =
+                    -workspace.sine[row] * upper + workspace.cosine[row] * lower;
+            }
+            let diagonal = workspace.hessenberg[hess_col + column];
+            let subdiagonal = workspace.hessenberg[hess_col + column + 1];
+            let magnitude = diagonal.hypot(subdiagonal);
+            if magnitude == 0.0 || !magnitude.is_finite() {
+                return Err(EngineError::new(
+                    "spin GMRES encountered a singular Krylov basis",
+                ));
+            }
+            workspace.cosine[column] = diagonal / magnitude;
+            workspace.sine[column] = subdiagonal / magnitude;
+            workspace.hessenberg[hess_col + column] = magnitude;
+            workspace.hessenberg[hess_col + column + 1] = 0.0;
+            let upper_rhs = workspace.projected_rhs[column];
+            workspace.projected_rhs[column] = workspace.cosine[column] * upper_rhs;
+            workspace.projected_rhs[column + 1] = -workspace.sine[column] * upper_rhs;
+            used = column + 1;
+            iterations += 1;
+            if workspace.projected_rhs[column + 1].abs() <= tolerance
+                || iterations >= max_iterations
+            {
+                break;
+            }
+        }
+        back_substitute_flat(
+            &workspace.hessenberg,
+            stride,
+            &workspace.projected_rhs,
+            used,
+            &mut workspace.coefficients,
+        )?;
+        workspace.update.fill(0.0);
+        for column in 0..used {
+            let col_slice = &workspace.basis[column * n..(column + 1) * n];
+            axpy_active_indices(
+                &mut workspace.update,
+                workspace.coefficients[column],
+                col_slice,
+                active_cells,
+            );
+        }
+        apply_preconditioner(&workspace.update, &mut workspace.z)?;
+        axpy_active_indices(solution, 1.0, &workspace.z, active_cells);
+    }
+}
+
+#[allow(dead_code)]
 pub(super) fn restarted_gmres<F>(
     rhs: &[f64],
     active_cells: &[bool],
@@ -1990,116 +2648,217 @@ pub(super) fn restarted_gmres<F>(
 where
     F: Fn(&[f64]) -> Result<Vec<f64>>,
 {
+    let active_indices: Vec<usize> = active_cells
+        .iter()
+        .enumerate()
+        .filter_map(|(cell, active)| (*active).then_some(cell))
+        .collect();
     let mut solution = vec![0.0; rhs.len()];
-    let mut iterations = 0;
-    loop {
-        let applied = apply(&solution)?;
-        let mut residual: Vec<f64> = rhs
-            .iter()
-            .zip(applied)
-            .map(|(right, applied)| right - applied)
-            .collect();
-        zero_inactive(&mut residual, active_cells);
-        let beta = norm_active(&residual, active_cells);
-        if beta <= tolerance {
-            return Ok((solution, iterations));
-        }
-        if iterations >= max_iterations {
-            return Err(EngineError::new(format!(
-                "spin GMRES did not converge in {max_iterations} iterations (residual {beta:.6e}, tolerance {tolerance:.6e})"
-            )));
-        }
-        let cycle = restart.min(max_iterations - iterations);
-        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(cycle + 1);
-        basis.push(residual.into_iter().map(|value| value / beta).collect());
-        let mut hessenberg = vec![vec![0.0; cycle]; cycle + 1];
-        let mut cosine = vec![0.0; cycle];
-        let mut sine = vec![0.0; cycle];
-        let mut projected_rhs = vec![0.0; cycle + 1];
-        projected_rhs[0] = beta;
-        let mut used = 0;
-
-        for column in 0..cycle {
-            let mut vector = apply(&basis[column])?;
-            zero_inactive(&mut vector, active_cells);
-            let column_norm = norm_active(&vector, active_cells);
-            for row in 0..=column {
-                hessenberg[row][column] = dot_active(&basis[row], &vector, active_cells);
-                axpy_active(
-                    &mut vector,
-                    -hessenberg[row][column],
-                    &basis[row],
-                    active_cells,
-                );
-            }
-            // A second modified Gram-Schmidt pass controls loss of orthogonality
-            // for the strongly scaled reaction/diffusion blocks used in SI units.
-            for row in 0..=column {
-                let correction = dot_active(&basis[row], &vector, active_cells);
-                hessenberg[row][column] += correction;
-                axpy_active(&mut vector, -correction, &basis[row], active_cells);
-            }
-            hessenberg[column + 1][column] = norm_active(&vector, active_cells);
-            let happy_breakdown_threshold = 32.0 * f64::EPSILON * column_norm;
-            if hessenberg[column + 1][column] > happy_breakdown_threshold {
-                let inverse = 1.0 / hessenberg[column + 1][column];
-                basis.push(vector.into_iter().map(|value| value * inverse).collect());
-            } else {
-                basis.push(vec![0.0; rhs.len()]);
-            }
-            for row in 0..column {
-                let upper = hessenberg[row][column];
-                let lower = hessenberg[row + 1][column];
-                hessenberg[row][column] = cosine[row] * upper + sine[row] * lower;
-                hessenberg[row + 1][column] = -sine[row] * upper + cosine[row] * lower;
-            }
-            let diagonal = hessenberg[column][column];
-            let subdiagonal = hessenberg[column + 1][column];
-            let magnitude = diagonal.hypot(subdiagonal);
-            if magnitude == 0.0 || !magnitude.is_finite() {
-                return Err(EngineError::new(
-                    "spin GMRES encountered a singular Krylov basis",
-                ));
-            }
-            cosine[column] = diagonal / magnitude;
-            sine[column] = subdiagonal / magnitude;
-            hessenberg[column][column] = magnitude;
-            hessenberg[column + 1][column] = 0.0;
-            let upper_rhs = projected_rhs[column];
-            projected_rhs[column] = cosine[column] * upper_rhs;
-            projected_rhs[column + 1] = -sine[column] * upper_rhs;
-            used = column + 1;
-            iterations += 1;
-            if projected_rhs[column + 1].abs() <= tolerance || iterations >= max_iterations {
-                break;
-            }
-        }
-        let coefficients = back_substitute(&hessenberg, &projected_rhs, used)?;
-        for column in 0..used {
-            axpy_active(
-                &mut solution,
-                coefficients[column],
-                &basis[column],
-                active_cells,
-            );
-        }
-    }
+    let mut workspace = SpinGmresWorkspace::new();
+    let iterations = restarted_gmres_preconditioned(
+        rhs,
+        &active_indices,
+        restart,
+        max_iterations,
+        tolerance,
+        &mut solution,
+        &mut workspace,
+        |input, out| {
+            let result = apply(input)?;
+            out.copy_from_slice(&result);
+            Ok(())
+        },
+        |input, out| {
+            out.copy_from_slice(input);
+            Ok(())
+        },
+    )?;
+    Ok((solution, iterations))
 }
 
-fn back_substitute(matrix: &[Vec<f64>], rhs: &[f64], count: usize) -> Result<Vec<f64>> {
-    let mut solution = vec![0.0; count];
+fn back_substitute_flat(
+    hessenberg: &[f64],
+    stride: usize,
+    rhs: &[f64],
+    count: usize,
+    solution: &mut [f64],
+) -> Result<()> {
     for row in (0..count).rev() {
         let mut value = rhs[row];
         for column in row + 1..count {
-            value -= matrix[row][column] * solution[column];
+            value -= hessenberg[column * stride + row] * solution[column];
         }
-        let diagonal = matrix[row][row];
+        let diagonal = hessenberg[row * stride + row];
         if diagonal == 0.0 || !diagonal.is_finite() {
             return Err(EngineError::new("spin GMRES triangular solve is singular"));
         }
         solution[row] = value / diagonal;
     }
-    Ok(solution)
+    Ok(())
+}
+
+fn build_face_index<T>(
+    count: usize,
+    items: &[T],
+    face_of: impl Fn(&T) -> (usize, usize),
+) -> [Vec<Option<usize>>; 3] {
+    let mut table = [Vec::new(), Vec::new(), Vec::new()];
+    if items.is_empty() {
+        return table;
+    }
+    for axis_map in &mut table {
+        axis_map.resize(count, None);
+    }
+    for (index, item) in items.iter().enumerate() {
+        let (axis, negative_cell) = face_of(item);
+        table[axis][negative_cell] = Some(index);
+    }
+    table
+}
+
+fn identity3() -> Matrix3 {
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+}
+
+fn add_diagonal_scalar3(matrix: &mut Matrix3, value: f64) {
+    matrix[0][0] += value;
+    matrix[1][1] += value;
+    matrix[2][2] += value;
+}
+
+fn add_mat3(left: Matrix3, right: Matrix3) -> Matrix3 {
+    let mut out = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = left[r][c] + right[r][c];
+        }
+    }
+    out
+}
+
+fn add_scaled_mat3(target: &mut Matrix3, source: Matrix3, factor: f64) {
+    for r in 0..3 {
+        for c in 0..3 {
+            target[r][c] += factor * source[r][c];
+        }
+    }
+}
+
+fn scale_mat3(matrix: Matrix3, factor: f64) -> Matrix3 {
+    let mut out = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = matrix[r][c] * factor;
+        }
+    }
+    out
+}
+
+fn negate_mat3(matrix: Matrix3) -> Matrix3 {
+    scale_mat3(matrix, -1.0)
+}
+
+fn outer3(a: Vector3, b: Vector3) -> Matrix3 {
+    [
+        [a[0] * b[0], a[0] * b[1], a[0] * b[2]],
+        [a[1] * b[0], a[1] * b[1], a[1] * b[2]],
+        [a[2] * b[0], a[2] * b[1], a[2] * b[2]],
+    ]
+}
+
+fn cross_right3(m: Vector3) -> Matrix3 {
+    [[0.0, m[2], -m[1]], [-m[2], 0.0, m[0]], [m[1], -m[0], 0.0]]
+}
+
+fn transverse_proj3(m: Vector3) -> Matrix3 {
+    let m2 = dot(m, m);
+    [
+        [m2 - m[0] * m[0], -m[0] * m[1], -m[0] * m[2]],
+        [-m[1] * m[0], m2 - m[1] * m[1], -m[1] * m[2]],
+        [-m[2] * m[0], -m[2] * m[1], m2 - m[2] * m[2]],
+    ]
+}
+
+fn mat3_vec3(matrix: Matrix3, vector: Vector3) -> Vector3 {
+    [
+        matrix[0][0] * vector[0] + matrix[0][1] * vector[1] + matrix[0][2] * vector[2],
+        matrix[1][0] * vector[0] + matrix[1][1] * vector[1] + matrix[1][2] * vector[2],
+        matrix[2][0] * vector[0] + matrix[2][1] * vector[1] + matrix[2][2] * vector[2],
+    ]
+}
+
+fn inverse3_scaled(matrix: Matrix3) -> Option<Matrix3> {
+    let mut max_abs = 0.0_f64;
+    for row in &matrix {
+        for &value in row {
+            if !value.is_finite() {
+                return None;
+            }
+            max_abs = max_abs.max(value.abs());
+        }
+    }
+    if max_abs <= 1.0e-300 {
+        return None;
+    }
+    let inv_scale = 1.0 / max_abs;
+    let a = scale_mat3(matrix, inv_scale);
+    let c00 = a[1][1] * a[2][2] - a[1][2] * a[2][1];
+    let c01 = -(a[1][0] * a[2][2] - a[1][2] * a[2][0]);
+    let c02 = a[1][0] * a[2][1] - a[1][1] * a[2][0];
+    let det = a[0][0] * c00 + a[0][1] * c01 + a[0][2] * c02;
+    if !det.is_finite() || det.abs() <= 1.0e-30 {
+        return None;
+    }
+    let factor = inv_scale / det;
+    if !factor.is_finite() {
+        return None;
+    }
+    Some([
+        [
+            c00 * factor,
+            (a[0][2] * a[2][1] - a[0][1] * a[2][2]) * factor,
+            (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * factor,
+        ],
+        [
+            c01 * factor,
+            (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * factor,
+            (a[0][2] * a[1][0] - a[0][0] * a[1][2]) * factor,
+        ],
+        [
+            c02 * factor,
+            (a[0][1] * a[2][0] - a[0][0] * a[2][1]) * factor,
+            (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * factor,
+        ],
+    ])
+}
+
+fn dot_active_indices(left: &[f64], right: &[f64], active_cells: &[usize]) -> f64 {
+    let mut sum = 0.0;
+    for &cell in active_cells {
+        let offset = 3 * cell;
+        sum += left[offset] * right[offset]
+            + left[offset + 1] * right[offset + 1]
+            + left[offset + 2] * right[offset + 2];
+    }
+    sum
+}
+
+fn norm_active_indices(values: &[f64], active_cells: &[usize]) -> f64 {
+    dot_active_indices(values, values, active_cells).sqrt()
+}
+
+fn axpy_active_indices(
+    target: &mut [f64],
+    factor: f64,
+    values: &[f64],
+    active_cells: &[usize],
+) {
+    for &cell in active_cells {
+        let offset = 3 * cell;
+        target[offset] += factor * values[offset];
+        target[offset + 1] += factor * values[offset + 1];
+        target[offset + 2] += factor * values[offset + 2];
+    }
 }
 
 fn validate_scalar_field(values: &[f64], count: usize, name: &str) -> Result<()> {
@@ -2268,32 +3027,19 @@ fn accumulate_scaled(target: &mut Vector3, value: Vector3, factor: f64) {
     }
 }
 
-fn dot_active(left: &[f64], right: &[f64], active_cells: &[bool]) -> f64 {
+fn norm_active(values: &[f64], active_cells: &[bool]) -> f64 {
     active_cells
         .iter()
         .enumerate()
         .filter(|(_, active)| **active)
         .map(|(cell, _)| {
             let offset = 3 * cell;
-            left[offset] * right[offset]
-                + left[offset + 1] * right[offset + 1]
-                + left[offset + 2] * right[offset + 2]
+            values[offset] * values[offset]
+                + values[offset + 1] * values[offset + 1]
+                + values[offset + 2] * values[offset + 2]
         })
-        .sum()
-}
-
-fn norm_active(values: &[f64], active_cells: &[bool]) -> f64 {
-    dot_active(values, values, active_cells).sqrt()
-}
-
-fn axpy_active(target: &mut [f64], factor: f64, values: &[f64], active_cells: &[bool]) {
-    for (cell, active) in active_cells.iter().enumerate() {
-        if *active {
-            for component in 0..3 {
-                target[3 * cell + component] += factor * values[3 * cell + component];
-            }
-        }
-    }
+        .sum::<f64>()
+        .sqrt()
 }
 
 fn zero_inactive(values: &mut [f64], active_cells: &[bool]) {

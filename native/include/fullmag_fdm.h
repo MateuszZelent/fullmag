@@ -1957,6 +1957,44 @@ int fullmag_fdm_backend_multilayer_bb(
     fullmag_fdm_backend *handle, uint32_t op, double lambda,
     double *layer_scalars, uint64_t scalar_count);
 
+/**
+ * Per-layer scalar observable summary reduced directly on GPU without
+ * downloading full 3D vector fields to the host.
+ *
+ * Fixed 128-byte POD layout (15 IEEE-754 doubles + 1 uint64_t).
+ */
+typedef struct fullmag_fdm_multilayer_layer_scalars_v1 {
+    double   e_ex;              /* Exchange energy [J] */
+    double   e_demag;           /* Demagnetization energy [J] */
+    double   e_ext;             /* External/Zeeman energy [J] */
+    double   e_ani;             /* Anisotropy energy [J] (uniaxial + cubic) */
+    double   e_dmi;             /* Total DMI energy [J] (interfacial + bulk + rotated) */
+    double   e_rotated_dmi;     /* Rotated interfacial DMI energy [J] */
+    double   e_total;           /* Total energy [J] = e_ex + e_demag + e_ext + e_ani + e_dmi */
+    double   mx;                /* Mean mx over active cells */
+    double   my;                /* Mean my over active cells */
+    double   mz;                /* Mean mz over active cells */
+    double   m_weight;          /* Sum(V_cell * Ms) over active cells [A*m^2] */
+    double   max_torque_apm;    /* max |m x H_eff| over active cells [A/m] */
+    double   max_rhs_per_s;     /* max |dm/dt| over active (non-frozen) cells [1/s] */
+    double   max_h_eff;         /* max |H_eff| over active cells [A/m] */
+    double   max_h_demag;       /* max |H_demag| over active cells [A/m] */
+    uint64_t active_cell_count; /* Active cell count in this layer/region */
+} fullmag_fdm_multilayer_layer_scalars_v1;
+
+/**
+ * Reduce per-layer scalar metrics (average m, energies, max_torque, max_rhs,
+ * max_h_eff, max_h_demag) directly on GPU into `out_layers[0..layer_count)`.
+ *
+ * Supports both staged v2 multilayer handles (`layer_count == plan.layer_count`)
+ * and single-grid native-stacked handles with `region_mask` (`region_id = 1..layer_count`).
+ * Reuses cached endpoint fields when already fresh; downloads only `layer_count * 128` bytes.
+ */
+int fullmag_fdm_multilayer_snapshot_scalars_v1(
+    fullmag_fdm_backend                     *handle,
+    fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
+    uint32_t                                 layer_count);
+
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_EVALUATE 0u
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_CAPTURE  1u
 #define FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL    2u

@@ -1,6 +1,7 @@
 #include <fullmag/fdm/cpu/charge_transport_v1.hpp>
 #include <fullmag/fdm/cpu/spin_transport_v1.hpp>
 
+#include "spin_transport_gmres_v1.hpp"
 #include "spin_transport_validation_v1.hpp"
 
 #include <algorithm>
@@ -730,6 +731,188 @@ void unsupported_and_invalid_inputs_fail_closed() {
             "missing accepted charge snapshot did not fail closed");
 }
 
+void block_jacobi_preconditioned_fast_operator_and_warm_start_parity() {
+    charge::Grid grid{8, 2, 2, 1.0, 1.0, 1.0};
+    const std::size_t count = cell_count(grid);
+    std::vector<double> charge_sigma(count, 6.0);
+    std::vector<charge::OrientedMixingInterface> charge_interfaces;
+    auto problem = base_problem(grid);
+    problem.boundary[charge::Face::x_min] =
+        spin::BoundaryCondition::specified_potential({0.1, -0.05, 0.02});
+    problem.boundary[charge::Face::x_max] = spin::BoundaryCondition::sink();
+    std::vector<std::uint8_t> target_cells(count, 0);
+
+    for (std::size_t z = 0; z < grid.nz; ++z) {
+        for (std::size_t y = 0; y < grid.ny; ++y) {
+            for (std::size_t x = 0; x < grid.nx; ++x) {
+                const std::size_t cell = x + grid.nx * (y + grid.ny * z);
+                if (x < 4) {
+                    problem.region_ids[cell] = 1;
+                    charge_sigma[cell] = 6.0;
+                    problem.spin_conductivity_s_per_m[cell] = 4.0;
+                    problem.spin_hall_angle[cell] = 0.2;
+                    problem.reactions[cell].spin_flip_m = 1.5;
+                } else {
+                    problem.region_ids[cell] = 2;
+                    charge_sigma[cell] = 3.0;
+                    problem.spin_conductivity_s_per_m[cell] = 2.0;
+                    problem.polarization[cell] = 0.4;
+                    problem.magnetization[cell] = Vec3{0.6, 0.0, 0.8};
+                    problem.reactions[cell].spin_flip_m = 1.2;
+                    problem.reactions[cell].exchange_m = 0.15;
+                    problem.reactions[cell].dephasing_m = 0.2;
+                    target_cells[cell] = 1;
+                }
+            }
+            const std::size_t lower = 3 + grid.nx * (y + grid.ny * z);
+            const std::size_t upper = 4 + grid.nx * (y + grid.ny * z);
+            charge_interfaces.push_back(charge::OrientedMixingInterface::one_way(
+                charge::StructuredFace{0, lower, upper}, lower, upper, 3.0, 1.0));
+            problem.interfaces.push_back(spin::Interface::mixing_conductance_v2(
+                spin::StructuredFace{0, lower, upper},
+                lower,
+                upper,
+                3.0,
+                1.0,
+                2.5,
+                0.6,
+                Vec3{0.6, 0.0, 0.8}));
+        }
+    }
+    problem.accepted_charge_snapshot =
+        accepted_charge(grid, std::move(charge_sigma), 1.2, -0.4, std::move(charge_interfaces));
+    problem.torque_targets = spin::TorqueTargets{
+        std::move(target_cells),
+        std::vector<double>(count, 8.0e5),
+        1.76085963023e11,
+    };
+
+    const auto cold = spin::solve(problem, tight_options());
+    require(cold.ok(), "stiff heterogeneous spin solve failed: " + cold.message);
+    require(cold.solution.diagnostics.iterations > 0 &&
+                cold.solution.diagnostics.iterations <= 40,
+            "3x3 block-Jacobi right-preconditioned GMRES must converge rapidly on stiff problem");
+    require(cold.solution.diagnostics.relative_global_balance <= 1.0e-9,
+            "preconditioned spin solve exceeded global balance tolerance");
+    require(cold.solution.diagnostics.max_relative_local_residual <= 1.0,
+            "preconditioned spin solve exceeded local FV residual tolerance");
+
+    const auto exact_warm = spin::detail::solve_with_initial_guess(
+        problem, tight_options(), &cold.solution.spin_potential_v);
+    require(exact_warm.ok(), "exact warm-start spin solve failed: " + exact_warm.message);
+    require(exact_warm.solution.diagnostics.iterations == 0,
+            "exact spin warm start must converge in zero GMRES iterations");
+    for (std::size_t cell = 0; cell < count; ++cell) {
+        for (std::size_t c = 0; c < 3; ++c) {
+            const double mu_tol =
+                1.0e-12 + 1.0e-12 * std::max(std::abs(cold.solution.spin_potential_v[cell][c]),
+                                             std::abs(exact_warm.solution.spin_potential_v[cell][c]));
+            require_close(exact_warm.solution.spin_potential_v[cell][c],
+                          cold.solution.spin_potential_v[cell][c],
+                          mu_tol,
+                          "exact warm-start spin potential parity");
+            const double t_tol =
+                1.0e-12 +
+                1.0e-12 * std::max(std::abs(cold.solution.transport_gilbert_torque_per_s[cell][c]),
+                                   std::abs(exact_warm.solution.transport_gilbert_torque_per_s[cell][c]));
+            require_close(exact_warm.solution.transport_gilbert_torque_per_s[cell][c],
+                          cold.solution.transport_gilbert_torque_per_s[cell][c],
+                          t_tol,
+                          "exact warm-start torque parity");
+        }
+    }
+
+    auto perturbed = cold.solution.spin_potential_v;
+    for (Vec3 &value : perturbed) {
+        value[0] *= 0.999;
+        value[1] *= 0.999;
+        value[2] *= 0.999;
+    }
+    const auto warm =
+        spin::detail::solve_with_initial_guess(problem, tight_options(), &perturbed);
+    require(warm.ok(), "perturbed warm-start spin solve failed: " + warm.message);
+    require(warm.solution.diagnostics.iterations < cold.solution.diagnostics.iterations,
+            "perturbed spin warm start must reduce GMRES iterations");
+    for (std::size_t cell = 0; cell < count; ++cell) {
+        for (std::size_t c = 0; c < 3; ++c) {
+            const double mu_tol =
+                1.0e-10 + 1.0e-10 * std::max(std::abs(cold.solution.spin_potential_v[cell][c]),
+                                             std::abs(warm.solution.spin_potential_v[cell][c]));
+            require_close(warm.solution.spin_potential_v[cell][c],
+                          cold.solution.spin_potential_v[cell][c],
+                          mu_tol,
+                          "perturbed warm-start spin potential parity");
+            const double t_tol =
+                1.0e-10 +
+                1.0e-10 * std::max(std::abs(cold.solution.transport_gilbert_torque_per_s[cell][c]),
+                                   std::abs(warm.solution.transport_gilbert_torque_per_s[cell][c]));
+            require_close(warm.solution.transport_gilbert_torque_per_s[cell][c],
+                          cold.solution.transport_gilbert_torque_per_s[cell][c],
+                          t_tol,
+                          "perturbed warm-start torque parity");
+        }
+    }
+
+    // Verify reusable GmresWorkspace performs zero reallocations across solves.
+    constexpr std::size_t dim = 12;
+    std::vector<double> rhs1(dim, 0.0);
+    std::vector<double> rhs2(dim, 0.0);
+    for (std::size_t i = 0; i < dim; ++i) {
+        rhs1[i] = static_cast<double>(i + 1) * 0.25;
+        rhs2[i] = 2.0 * rhs1[i];
+    }
+    const auto raw_apply = [](const double *x, double *out, std::size_t n) -> spin::SolveResult {
+        for (std::size_t i = 0; i < n; ++i) {
+            double v = (3.0 + 0.5 * static_cast<double>(i % 3)) * x[i];
+            if (i > 0) {
+                v -= 0.25 * x[i - 1];
+            }
+            if (i + 1 < n) {
+                v += 0.15 * x[i + 1];
+            }
+            out[i] = v;
+        }
+        return {spin::Status::ok, {}, {}};
+    };
+    const auto raw_precond = [](const double *x, double *out, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) {
+            out[i] = x[i] / (3.0 + 0.5 * static_cast<double>(i % 3));
+        }
+    };
+    spin::SolverOptions gmres_opts;
+    gmres_opts.gmres_restart = 12;
+    gmres_opts.max_iterations = 64;
+    spin::detail::GmresWorkspace workspace;
+    std::vector<double> sol1(dim, 0.0);
+    std::size_t iters1 = 0;
+    double res1 = 0.0;
+    const auto gmres1 = spin::detail::block_gmres(
+        rhs1, gmres_opts, 1.0e-12, raw_apply, raw_precond, sol1, iters1, res1, &workspace);
+    require(gmres1.ok(), "workspace GMRES first solve failed: " + gmres1.message);
+    require(iters1 > 0 && res1 <= 1.0e-12, "workspace GMRES first solve did not converge");
+    const double *basis_ptr = workspace.basis.data();
+    const std::size_t basis_cap = workspace.basis.capacity();
+
+    std::vector<double> sol2(dim, 0.0);
+    std::size_t iters2 = 0;
+    double res2 = 0.0;
+    const auto gmres2 = spin::detail::block_gmres(
+        rhs2, gmres_opts, 1.0e-12, raw_apply, raw_precond, sol2, iters2, res2, &workspace);
+    require(gmres2.ok(), "workspace GMRES second solve failed: " + gmres2.message);
+    require(workspace.basis.data() == basis_ptr && workspace.basis.capacity() == basis_cap,
+            "GmresWorkspace reallocated basis buffer across repeated solves");
+    for (std::size_t i = 0; i < dim; ++i) {
+        require_close(sol2[i], 2.0 * sol1[i], 1.0e-11, "workspace GMRES linearity parity");
+    }
+
+    std::size_t iters3 = 99;
+    double res3 = 0.0;
+    const auto gmres3 = spin::detail::block_gmres(
+        rhs1, gmres_opts, 1.0e-12, raw_apply, raw_precond, sol1, iters3, res3, &workspace);
+    require(gmres3.ok() && iters3 == 0,
+            "workspace GMRES exact warm start must converge in zero iterations");
+}
+
 } // namespace
 
 int main() {
@@ -748,6 +931,7 @@ int main() {
         transverse_only_mixing_absorbs_spin_without_charge_conduction();
         accepted_charge_snapshot_identity_and_interfaces_fail_closed();
         unsupported_and_invalid_inputs_fail_closed();
+        block_jacobi_preconditioned_fast_operator_and_warm_start_parity();
         std::cout << "FDM CPU M1 steady spin transport contract: PASS\n";
         return EXIT_SUCCESS;
     } catch (const std::exception &error) {
