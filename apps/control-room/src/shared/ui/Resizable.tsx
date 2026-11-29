@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, type ComponentPropsWithoutRef } from "react";
+import { useEffect, useImperativeHandle, useRef, type ComponentPropsWithoutRef } from "react";
 import {
   Group,
   type GroupImperativeHandle,
@@ -60,15 +60,10 @@ export function ResizablePanelGroup({
 }: ResizablePanelGroupProps) {
   const groupRef = useRef<GroupImperativeHandle | null>(null);
   const canPersistLayoutRef = useRef(!autoSaveId);
-  const bindGroupRef = useCallback((group: GroupImperativeHandle | null) => {
-    groupRef.current = group;
-    if (typeof externalGroupRef === "function") {
-      return externalGroupRef(group);
-    }
-    if (externalGroupRef) {
-      externalGroupRef.current = group;
-    }
-  }, [externalGroupRef]);
+  useImperativeHandle(externalGroupRef, (): GroupImperativeHandle => ({
+    getLayout: () => groupRef.current?.getLayout() ?? {},
+    setLayout: (layout) => groupRef.current?.setLayout(layout) ?? {},
+  }), []);
 
   useEffect(() => {
     if (!autoSaveId) {
@@ -107,7 +102,7 @@ export function ResizablePanelGroup({
   return (
     <Group
       className={cn("fm-resizable-group", className)}
-      groupRef={bindGroupRef}
+      groupRef={groupRef}
       onLayoutChanged={handleLayoutChanged}
       orientation={direction}
       {...props}
