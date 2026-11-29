@@ -2747,7 +2747,7 @@ fn execute_pure_elastic_native_fem(
     let resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
     if resolved_solver.is_some() && resolved_solver != provenance.resolved_linear_solver {
         provenance.resolved_linear_solver = resolved_solver;
-        artifacts.update_provenance(provenance.clone());
+        artifacts.replace_provenance_synchronously(provenance.clone())?;
     }
     let completion = crate::relaxation::resolve_stage_completion(
         crate::types::RunStatus::Completed,

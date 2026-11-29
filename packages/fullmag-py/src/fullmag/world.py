@@ -10986,7 +10986,7 @@ def _build_problem(
     relax_mechanics: Literal["none", "prescribed_strain", "quasistatic"] = "none",
     relax_elastic_rtol: float = 1e-10,
     relax_mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
-    run_mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] = "none",
+    run_mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] | None = None,
     run_mechanical_scheme: Literal[
         "auto",
         "verlet",
@@ -11381,11 +11381,16 @@ def _build_problem(
     elif study_kind == "hysteresis":
         study = hysteresis_spec
     else:
+        resolved_run_mechanics = (
+            ("elastodynamics" if elastic_only else "none")
+            if run_mechanics is None
+            else run_mechanics
+        )
         study = TimeEvolution(
             dynamics=dynamics,
             outputs=td_outputs,
             table_autosave=s._table_autosave,
-            mechanics=run_mechanics,
+            mechanics=resolved_run_mechanics,
             mechanical_scheme=run_mechanical_scheme,
             mechanical_solver=run_mechanical_solver,
             elastic_rtol=run_elastic_rtol,

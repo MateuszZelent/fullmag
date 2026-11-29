@@ -67,7 +67,6 @@ for _p in (
         sys.path.insert(0, str(_p))
 
 import fullmag as fm  # noqa: E402
-from fullmag.model.dynamics import PrescribedStrain  # noqa: E402
 from fullmag.model.energy import BulkDMI, Demag, Exchange, InterfacialDMI, Zeeman  # noqa: E402
 from fullmag.model.geometry import Box  # noqa: E402
 from fullmag.model.mechanics import (  # noqa: E402
@@ -1710,23 +1709,23 @@ def test_group_6_fail_closed_roundtrip_and_api_v2(results: dict[str, Any]) -> No
             raise AssertionError(f"Expected elastic_only StageAutosave to reject {bad_policy!r}")
 
     # 6B: Fail-closed in Rust IR validation & engine dispatch via fullmag-bin (C1 + C2 + I1)
-    bad_ir_cases: list[tuple[str, dict[str, Any], dict[str, str] | None]] = []
+    bad_ir_cases: list[tuple[str, dict[str, Any], dict[str, str] | None, str | None]] = []
 
     b = copy.deepcopy(valid_ir)
     b["energy_terms"] = [{"kind": "exchange"}]
-    bad_ir_cases.append(("exchange", b, None))
+    bad_ir_cases.append(("exchange", b, None, "elastic_only"))
 
     b = copy.deepcopy(valid_ir)
     b["study"]["sampling"]["outputs"] = [{"kind": "field", "name": "m", "every_seconds": 1e-12}]
-    bad_ir_cases.append(("field_m", b, None))
+    bad_ir_cases.append(("field_m", b, None, "elastic_only"))
 
     b = copy.deepcopy(valid_ir)
     b["study"]["sampling"]["outputs"] = [{"kind": "snapshot", "field": "m", "component": "z", "every_seconds": 1e-12}]
-    bad_ir_cases.append(("snapshot_m", b, None))
+    bad_ir_cases.append(("snapshot_m", b, None, "elastic_only"))
 
     b = copy.deepcopy(valid_ir)
     b["study"]["sampling"]["outputs"] = [{"kind": "save_quantity", "quantity_id": "m", "every_seconds": 1e-12}]
-    bad_ir_cases.append(("save_quantity_m", b, None))
+    bad_ir_cases.append(("save_quantity_m", b, None, "elastic_only"))
 
     b = copy.deepcopy(valid_ir)
     b["study"]["sampling"]["stage_autosave"] = {
@@ -1736,7 +1735,7 @@ def test_group_6_fail_closed_roundtrip_and_api_v2(results: dict[str, Any]) -> No
         "format": "zarr",
         "fields": [{"kind": "field_autosave", "quantity": "m", "every_seconds": 1e-12}],
     }
-    bad_ir_cases.append(("stage_autosave_field_m", b, None))
+    bad_ir_cases.append(("stage_autosave_field_m", b, None, "elastic_only"))
 
     b = copy.deepcopy(valid_ir)
     b["study"]["sampling"]["stage_autosave"] = {
@@ -1746,27 +1745,40 @@ def test_group_6_fail_closed_roundtrip_and_api_v2(results: dict[str, Any]) -> No
         "format": "zarr",
         "table": {"kind": "table_autosave", "every_seconds": 1e-12, "quantities": ["E_ex"]},
     }
-    bad_ir_cases.append(("stage_autosave_table_E_ex", b, None))
+    bad_ir_cases.append(("stage_autosave_table_E_ex", b, None, "elastic_only"))
 
     b = copy.deepcopy(valid_ir)
     b["study"]["mechanics"] = None
-    bad_ir_cases.append(("time_evolution_mechanics_none", b, None))
+    bad_ir_cases.append(("time_evolution_mechanics_none", b, None, "elastic_only"))
 
     b = copy.deepcopy(valid_ir)
-    b["study"]["mechanics"] = {"kind": "prescribed_strain", "strain": [1e-4, 0.0, 0.0, 0.0, 0.0, 0.0]}
-    bad_ir_cases.append(("prescribed_strain", b, None))
+    b["study"]["mechanics"] = {"kind": "prescribed_strain"}
+    bad_ir_cases.append(("prescribed_strain", b, None, "elastic_only"))
 
     b = copy.deepcopy(valid_ir)
-    b["antenna_port_modes"] = [{"id": "port1", "name": "port1", "source_object_id": "sio2"}]
-    bad_ir_cases.append(("antenna_port_modes", b, None))
+    b["antenna_port_modes"] = [
+        {
+            "schema_version": "antenna_port_mode.v2",
+            "id": "port1",
+            "source_object_id": "sio2",
+            "current_transport_id": "ct1",
+            "branches": [],
+        }
+    ]
+    bad_ir_cases.append(("antenna_port_modes", b, None, "elastic_only"))
 
     b = copy.deepcopy(valid_ir)
-    b["excitation_analysis"] = {"source": "ant1", "method": "fft", "samples": 16}
-    bad_ir_cases.append(("excitation_analysis", b, None))
+    b["excitation_analysis"] = {
+        "source": "ant1",
+        "method": "fft",
+        "propagation_axis": [1.0, 0.0, 0.0],
+        "samples": 16,
+    }
+    bad_ir_cases.append(("excitation_analysis", b, None, "elastic_only"))
 
     b = copy.deepcopy(valid_ir)
     b["physics_objects"][0]["type"] = "conductor"
-    bad_ir_cases.append(("non_solid_physics_object", b, None))
+    bad_ir_cases.append(("non_solid_physics_object", b, None, "elastic_only"))
 
     # C1: Explicit CpuNativeHpc request on elastic_only MUST fail closed (never spoof fdm_cpu_native_hpc)
     fm.reset()
@@ -1778,9 +1790,20 @@ def test_group_6_fail_closed_roundtrip_and_api_v2(results: dict[str, Any]) -> No
     sol_hpc.elasticity = fm.Elasticity(symmetry="isotropic", rho=SIO2_RHO, E=SIO2_E_PA, nu=SIO2_NU)
     sol_hpc.mechanical_bc.clamped(faces=("z-",))
     s_hpc.cell(10e-9, 10e-9, 10e-9)
+    # Also verify StudyBuilder.to_problem() / .to_ir() with default stage_index=None!
+    assert len(s_hpc.to_problem().magnets) == 0
+    assert s_hpc.to_ir(include_geometry_assets=False)["magnets"] == []
     s_hpc.stages.add_run(1e-12, mechanics="elastodynamics", mechanical_dt=2e-13)
-    ir_hpc = s_hpc.to_ir(stage_index=0, include_geometry_assets=False)
-    bad_ir_cases.append(("fdm_cpu_native_hpc_elastic_only", ir_hpc, {"FULLMAG_FDM_EXECUTION": "fdm_cpu_native_hpc"}))
+    assert len(s_hpc.to_problem().magnets) == 0
+    ir_hpc = s_hpc.to_ir(include_geometry_assets=False)
+    bad_ir_cases.append(
+        (
+            "fdm_cpu_native_hpc_elastic_only",
+            ir_hpc,
+            {"FULLMAG_FDM_EXECUTION": "fdm_cpu_native_hpc"},
+            "fdm_cpu_native_hpc_elastic_only_unsupported",
+        )
+    )
 
     # I1: FDM GPU single-precision IMEX-z elastic_only MUST fail closed
     fm.reset()
@@ -1794,11 +1817,22 @@ def test_group_6_fail_closed_roundtrip_and_api_v2(results: dict[str, Any]) -> No
     s_gpu_f32.cell(10e-9, 10e-9, 10e-9)
     s_gpu_f32.stages.add_run(1e-12, mechanics="elastodynamics", mechanical_scheme="imex_z", mechanical_dt=2e-13)
     ir_gpu_f32 = s_gpu_f32.to_ir(stage_index=0, include_geometry_assets=False)
-    bad_ir_cases.append(("fdm_gpu_single_imex_z", ir_gpu_f32, None))
+    bad_ir_cases.append(
+        (
+            "fdm_gpu_single_imex_z",
+            ir_gpu_f32,
+            None,
+            "fdm_gpu_elastic_only_precision_unsupported",
+        )
+    )
 
-    for label, bad_ir, env_ov in bad_ir_cases:
+    for label, bad_ir, env_ov, expected_substr in bad_ir_cases:
         rc, _, _, out = run_ir_direct(bad_ir, expect_ok=False, env_overrides=env_ov)
         assert rc != 0, f"Expected fullmag-bin to reject {label} in elastic_only IR:\n{out}"
+        if expected_substr is not None:
+            assert expected_substr in out, (
+                f"Expected {label} failure to mention {expected_substr!r}, got:\n{out}"
+            )
 
     # 6C: Bit-exact Python DSL scene_document / script_builder round-trip for elastic_only study
     rt_script = f"""import fullmag as fm

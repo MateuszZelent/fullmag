@@ -1259,6 +1259,29 @@ study.stages.add_run(5e-12, stage_id="dyn", mechanics="elastodynamics", mechanic
     ir_2 = _norm_ir_for_roundtrip(loaded_2.stages[0].problem.to_ir(include_geometry_assets=False))
     assert ir_2 == ir_1
 
+    # Also verify StudyBuilder.to_problem() and .to_ir() with default stage_index=None
+    fm.reset()
+    s_def = fm.study("elastic_only_default_to_problem")
+    s_def.engine("fdm")
+    s_def.device("cpu", precision="double")
+    s_def.mode("strict")
+    sol_def = s_def.solid(fm.Box(40e-9, 40e-9, 40e-9), name="SiO2_def", object_id="sio2_def")
+    sol_def.elasticity = fm.Elasticity(symmetry="isotropic", rho=2200.0, E=73e9, nu=0.17)
+    s_def.cell(10e-9, 10e-9, 10e-9)
+    # Before declaring any stage: stage_index=None materializes valid elastic_only Problem & IR
+    prob_no_stage = s_def.to_problem()
+    ir_no_stage = s_def.to_ir(include_geometry_assets=False)
+    assert len(prob_no_stage.magnets) == 0
+    assert ir_no_stage["magnets"] == []
+    assert ir_no_stage["study"]["mechanics"]["kind"] == "elastodynamics"
+    # After declaring a stage: stage_index=None materializes latest solver stage cleanly
+    s_def.stages.add_relax(mechanics="quasistatic")
+    prob_with_stage = s_def.to_problem()
+    ir_with_stage = s_def.to_ir(include_geometry_assets=False)
+    assert len(prob_with_stage.magnets) == 0
+    assert ir_with_stage["magnets"] == []
+    assert ir_with_stage["study"]["kind"] == "relaxation"
+
 
 def test_elastic_only_fail_closed_rejects_magnetic_terms_couplings_and_outputs() -> None:
     from fullmag.model.energy import BulkDMI, Demag, Exchange, InterfacialDMI, Zeeman
@@ -1313,7 +1336,6 @@ def test_elastic_only_fail_closed_rejects_magnetic_terms_couplings_and_outputs()
             )
         )
 
-    from fullmag.model.dynamics import PrescribedStrain
     from fullmag.model.outputs import SaveQuantity, Snapshot
     from fullmag.model.study import FieldAutosave, Relaxation, StageAutosave, TableAutosave
 
