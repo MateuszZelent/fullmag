@@ -3,7 +3,7 @@
 import type { DecodedFieldVector } from "@/kernel/api/codecs";
 import { isVisualizationAirboxId } from "@/kernel/selection/selectionTypes";
 import { viewport3DVectorLayersEnabledFromBrowserConfig } from "@/kernel/browserFullmagConfig";
-import type { MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
+import { resolveMechanicalDisplacementRevisionToken, type MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
 import { memoryBudgetRegistry } from "@/kernel/performance/MemoryBudgetRegistry";
 
 import type { VisualizationTargetSettings } from "@/kernel/visualization/ObjectVisualizationController";
@@ -67,11 +67,11 @@ import {
   type RegionOverlayInput,
 } from "./regionOverlayModel";
 import type { RegionOverlaySelection } from "./RegionOverlayLayer";
-import { buildFdmPointPositions, type FdmCuboidBuildRequest, type FdmCuboidInstanceModel } from "./fdmCuboidBuildModel";
+import { type FdmCuboidBuildRequest, type FdmCuboidInstanceModel } from "./fdmCuboidBuildModel";
 import { buildViewport3DFdmCuboidOffMainThread } from "./fdmCuboidBuildScheduler";
 import { createFdmCuboidBuildStateController, EMPTY_FDM_CUBOID_BUILD_SNAPSHOT, resolveFdmCuboidBuildState, type FdmCuboidBuildState } from "./fdmCuboidBuildState";
 import { resolveFdmCuboidPassPlan } from "./fdmCuboidPasses";
-import { fdmVectorSegmentCacheCounter, FDM_VECTOR_SEGMENT_CACHE_MAX_BYTES_PER_FIELD, resolveFdmCuboidSourceInstanceOrdinal, type FdmCuboidAsyncBuildEntry, createFdmCuboidBatchBuildController, EMPTY_FDM_CUBOID_BUILD_RESULTS, type FdmCuboidAsyncBuildInput, type FdmCuboidPreparedInstances, fdmCuboidUsesInstanceColors, recordFdmCuboidSurfaceAdoption, fdmCuboidSurfaceAdoptionIdentity, uploadFdmCuboidAttribute, disposeFdmCuboidInstanceColorBeforeReplace, resolveFdmCuboidColorUploadRevision, handleFdmCuboidContextLost, resolveFdmCuboidGeometryScopeInstanceOrdinals, prepareFdmCuboidInstanceMatrices, shouldAttachFdmCuboidInspectListener, visibleFdmCuboidInspectTargets, resolveFdmCuboidPreparedSourceOrdinal, fdmCuboidVectorPassCanRenderWithoutCellModel } from "./FdmCuboidLayer.model";
+import { buildWarpedFdmPointPositions, fdmVectorSegmentCacheCounter, FDM_VECTOR_SEGMENT_CACHE_MAX_BYTES_PER_FIELD, resolveFdmCuboidSourceInstanceOrdinal, type FdmCuboidAsyncBuildEntry, createFdmCuboidBatchBuildController, EMPTY_FDM_CUBOID_BUILD_RESULTS, type FdmCuboidAsyncBuildInput, type FdmCuboidPreparedInstances, fdmCuboidUsesInstanceColors, recordFdmCuboidSurfaceAdoption, fdmCuboidSurfaceAdoptionIdentity, uploadFdmCuboidAttribute, disposeFdmCuboidInstanceColorBeforeReplace, resolveFdmCuboidColorUploadRevision, handleFdmCuboidContextLost, resolveFdmCuboidGeometryScopeInstanceOrdinals, prepareFdmCuboidInstanceMatrices, shouldAttachFdmCuboidInspectListener, visibleFdmCuboidInspectTargets, resolveFdmCuboidPreparedSourceOrdinal, fdmCuboidVectorPassCanRenderWithoutCellModel } from "./FdmCuboidLayer.model";
 
 export {
   buildFdmCuboidInstanceModel,
@@ -781,6 +781,8 @@ const FdmCuboidSurfacePass = memo(function FdmCuboidSurfacePass({
 const FdmCuboidPointsPass = memo(function FdmCuboidPointsPass({
   colors,
   instanceOrdinals,
+  mechanicalDisplacementField,
+  mechanicalWarpScale = 0,
   model,
   renderSettings,
   opacity,
@@ -788,17 +790,26 @@ const FdmCuboidPointsPass = memo(function FdmCuboidPointsPass({
 }: {
   colors: Viewport3DColors;
   instanceOrdinals?: Uint32Array | null;
+  mechanicalDisplacementField?: MechanicalDisplacementCarrier | DecodedFieldVector | null;
+  mechanicalWarpScale?: number;
   model: FdmCuboidInstanceModel;
   renderSettings: VisualizationTargetSettings;
   opacity: number;
   tracker: Viewport3DResourceTracker;
 }) {
+  const displacementRevision =
+    mechanicalWarpScale > 0 && mechanicalDisplacementField
+      ? resolveMechanicalDisplacementRevisionToken(mechanicalDisplacementField)
+      : "none";
   const geometry = useMemo(() => {
-    const positions = buildFdmPointPositions(
+    void displacementRevision;
+    const positions = buildWarpedFdmPointPositions({
       model,
-      renderSettings.geometryScope,
+      geometryScope: renderSettings.geometryScope,
       instanceOrdinals,
-    );
+      displacementField: mechanicalDisplacementField,
+      warpScale: mechanicalWarpScale,
+    });
     if (!positions) return null;
     return tracker.track(
       "geometry",
@@ -807,7 +818,15 @@ const FdmCuboidPointsPass = memo(function FdmCuboidPointsPass({
         new BufferAttribute(positions, 3),
       ),
     );
-  }, [instanceOrdinals, model, renderSettings.geometryScope, tracker]);
+  }, [
+    displacementRevision,
+    instanceOrdinals,
+    mechanicalDisplacementField,
+    mechanicalWarpScale,
+    model,
+    renderSettings.geometryScope,
+    tracker,
+  ]);
   useEffect(
     () => () => tracker.release("geometry", geometry),
     [geometry, tracker],
@@ -1226,6 +1245,8 @@ export const FdmCuboidLayer = memo(function FdmCuboidLayer({
         <FdmCuboidPointsPass
           colors={colors}
           instanceOrdinals={geometryScopeOrdinals}
+          mechanicalDisplacementField={resolvedMechanicalDisplacementField}
+          mechanicalWarpScale={mechanicalWarpScale}
           model={model}
           opacity={targetRenderPlan.points.opacity}
           renderSettings={renderSettings}

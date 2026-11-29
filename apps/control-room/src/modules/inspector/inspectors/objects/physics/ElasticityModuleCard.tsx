@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import { Activity, ShieldAlert, ShieldCheck } from "lucide-react";
 
 import { Badge } from "@/shared/ui/Badge";
@@ -266,14 +267,116 @@ export function validateStiffnessTensorSpd(
   return null;
 }
 
-function parseCsvVector21(raw: string, scale: number, fallback: readonly number[]): number[] {
-  const tokens = raw
+export function parseStrictCsvVector21(
+  raw: string,
+  scale: number,
+): { values: number[] } | { error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { error: "Expected 21 finite comma-separated numbers (currently 0)." };
+  }
+  const tokens = trimmed
     .split(/[,\s]+/)
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
-  if (tokens.length !== 21) return [...fallback];
-  const parsed = tokens.map((tok) => Number(tok) * scale);
-  return parsed.every((n) => Number.isFinite(n)) ? parsed : [...fallback];
+  if (tokens.length !== 21) {
+    return {
+      error: `Expected 21 finite comma-separated numbers (currently ${tokens.length}).`,
+    };
+  }
+  const parsed: number[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    // Reject incomplete numeric prefixes/exponents like "-", "+", ".", "1e", "1e-"
+    if (/^[+-]?\.?$/.test(tok) || /[eE][+-]?$/.test(tok)) {
+      return { error: `Entry ${i + 1} ('${tok}') is an incomplete number.` };
+    }
+    const num = Number(tok);
+    if (!Number.isFinite(num)) {
+      return { error: `Entry ${i + 1} ('${tok}') is not a finite number.` };
+    }
+    parsed.push(num * scale);
+  }
+  return { values: parsed };
+}
+
+function formatVector21ForDisplay(values: readonly number[], displayScale: number): string {
+  return values.map((v) => String(Number(v * displayScale))).join(", ");
+}
+
+export function Vector21CsvInput({
+  ariaLabel,
+  className,
+  commitScale,
+  disabled,
+  displayScale,
+  label,
+  onCommit,
+  onDraftErrorChange,
+  values,
+}: {
+  ariaLabel: string;
+  className?: string;
+  commitScale: number;
+  disabled: boolean;
+  displayScale: number;
+  label: string;
+  onCommit: (nextValues: number[]) => void;
+  onDraftErrorChange?: (error: string | null) => void;
+  values: readonly number[];
+}) {
+  const propSignature = formatVector21ForDisplay(values, displayScale);
+  const [prevPropSignature, setPrevPropSignature] = useState(propSignature);
+  const [draftText, setDraftText] = useState(propSignature);
+
+  if (propSignature !== prevPropSignature) {
+    setPrevPropSignature(propSignature);
+    const parsedDraft = parseStrictCsvVector21(draftText, commitScale);
+    const numericallySame =
+      "values" in parsedDraft &&
+      parsedDraft.values.length === values.length &&
+      parsedDraft.values.every(
+        (v, idx) =>
+          Math.abs(v - (values[idx] ?? 0)) <=
+          1e-9 * Math.max(1, Math.abs(v), Math.abs(values[idx] ?? 0)),
+      );
+    if (!numericallySame) {
+      setDraftText(propSignature);
+    }
+  }
+
+  const parsedCurrent = parseStrictCsvVector21(draftText, commitScale);
+  const draftError = "error" in parsedCurrent ? parsedCurrent.error : null;
+
+  return (
+    <label className={className ?? "col-span-2 flex flex-col gap-1 text-[var(--fm-text-muted)]"}>
+      <span>{label}</span>
+      <Input
+        aria-invalid={draftError !== null}
+        aria-label={ariaLabel}
+        className="font-mono text-xs"
+        disabled={disabled}
+        type="text"
+        value={draftText}
+        onChange={(e) => {
+          const nextRaw = e.target.value;
+          setDraftText(nextRaw);
+          const parsed = parseStrictCsvVector21(nextRaw, commitScale);
+          if ("values" in parsed) {
+            onDraftErrorChange?.(null);
+            onCommit(parsed.values);
+          } else {
+            onDraftErrorChange?.(parsed.error);
+          }
+        }}
+      />
+      {draftError ? (
+        <span className="text-[11px] text-[var(--fm-status-err)]" role="alert">
+          {draftError}
+        </span>
+      ) : null}
+    </label>
+  );
 }
 
 export function ElasticityModuleCard({
@@ -281,6 +384,15 @@ export function ElasticityModuleCard({
   onChange,
   readOnly = false,
 }: ElasticityModuleCardProps) {
+  const [stiffnessCsvError, setStiffnessCsvError] = useState<string | null>(null);
+  const [viscosityCsvError, setViscosityCsvError] = useState<string | null>(null);
+  const activeStiffnessCsvError =
+    value.symmetry === "anisotropic_voigt_21" ? stiffnessCsvError : null;
+  const activeViscosityCsvError =
+    value.dampingKind === "kelvin_voigt" || value.dampingKind === "combined"
+      ? viscosityCsvError
+      : null;
+
   const bornError = validateStiffnessTensorSpd(value);
   const densityError = !(value.densityKgM3 > 0)
     ? "Mass density ρ must be strictly positive."
@@ -293,7 +405,8 @@ export function ElasticityModuleCard({
           value.massProportionalEtaPerS < 0
         ? "Mass-proportional damping η_m must be non-negative."
         : null;
-  const stabilityError = densityError ?? bornError ?? dampingError;
+  const stabilityError =
+    activeStiffnessCsvError ?? activeViscosityCsvError ?? densityError ?? bornError ?? dampingError;
 
   const parseFinite = (raw: string, fallback: number): number => {
     const parsed = Number(raw);
@@ -456,25 +569,16 @@ export function ElasticityModuleCard({
         ) : null}
 
         {value.symmetry === "anisotropic_voigt_21" ? (
-          <label className="col-span-2 flex flex-col gap-1 text-[var(--fm-text-muted)]">
-            <span>Voigt 6×6 upper triangle [GPa] (21 entries, row-major)</span>
-            <Input
-              aria-label="Voigt 21 upper triangle GPa"
-              className="font-mono text-xs"
-              disabled={readOnly || !onChange}
-              type="text"
-              value={value.upperTrianglePa.map((v) => Number(v / 1e9)).join(", ")}
-              onChange={(e) =>
-                onChange?.({
-                  upperTrianglePa: parseCsvVector21(
-                    e.target.value,
-                    1e9,
-                    value.upperTrianglePa,
-                  ),
-                })
-              }
-            />
-          </label>
+          <Vector21CsvInput
+            ariaLabel="Voigt 21 upper triangle GPa"
+            commitScale={1e9}
+            disabled={readOnly || !onChange}
+            displayScale={1 / 1e9}
+            label="Voigt 6×6 upper triangle [GPa] (21 entries, row-major)"
+            values={value.upperTrianglePa}
+            onCommit={(upperTrianglePa) => onChange?.({ upperTrianglePa })}
+            onDraftErrorChange={setStiffnessCsvError}
+          />
         ) : null}
 
         <label className="col-span-2 flex flex-col gap-1 text-[var(--fm-text-muted)]">
@@ -554,25 +658,17 @@ export function ElasticityModuleCard({
       ) : null}
 
       {value.dampingKind === "kelvin_voigt" || value.dampingKind === "combined" ? (
-        <label className="flex flex-col gap-1 text-xs text-[var(--fm-text-muted)]">
-          <span>Kelvin-Voigt viscosity upper triangle [Pa·s] (21 entries)</span>
-          <Input
-            aria-label="Kelvin-Voigt viscosity upper triangle Pa*s"
-            className="font-mono text-xs"
-            disabled={readOnly || !onChange}
-            type="text"
-            value={value.kelvinVoigtViscosityPaS.join(", ")}
-            onChange={(e) =>
-              onChange?.({
-                kelvinVoigtViscosityPaS: parseCsvVector21(
-                  e.target.value,
-                  1,
-                  value.kelvinVoigtViscosityPaS,
-                ),
-              })
-            }
-          />
-        </label>
+        <Vector21CsvInput
+          ariaLabel="Kelvin-Voigt viscosity upper triangle Pa*s"
+          className="flex flex-col gap-1 text-xs text-[var(--fm-text-muted)]"
+          commitScale={1}
+          disabled={readOnly || !onChange}
+          displayScale={1}
+          label="Kelvin-Voigt viscosity upper triangle [Pa·s] (21 entries)"
+          values={value.kelvinVoigtViscosityPaS}
+          onCommit={(kelvinVoigtViscosityPaS) => onChange?.({ kelvinVoigtViscosityPaS })}
+          onDraftErrorChange={setViscosityCsvError}
+        />
       ) : null}
 
       <div className="flex items-center justify-between gap-2 text-xs text-[var(--fm-text-muted)]">

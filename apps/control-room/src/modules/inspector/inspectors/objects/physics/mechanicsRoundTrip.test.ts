@@ -6,7 +6,10 @@ import {
   DEFAULT_VOIGT_21_UPPER_TRIANGLE_PA,
   validateStiffnessTensorSpd,
 } from "./ElasticityModuleCard";
-import { hydratePhysicsModuleBaseline } from "./physicsModuleHydration";
+import {
+  evaluatePhysicsModuleConflictOrLaneError,
+  hydratePhysicsModuleBaseline,
+} from "./physicsModuleHydration";
 import {
   activeLaneOperationIdForModule,
   readObjectInteractionState,
@@ -347,5 +350,50 @@ describe("Control Room Elasticity & Magnetoelastic Inspector Round-Trip (C3, I3,
       present: true,
       enabled: true,
     });
+  });
+
+  it("blocks Apply in evaluatePhysicsModuleConflictOrLaneError when elasticity tensor fails SPD or density <= 0", () => {
+    const validDraft = hydrateMechanics("elasticity", {
+      density_kg_m3: 5170,
+      stiffness: { symmetry: "cubic", c11_pa: 269e9, c12_pa: 107.7e9, c44_pa: 76.4e9 },
+      damping: { kind: "none" },
+    });
+    expect(
+      evaluatePhysicsModuleConflictOrLaneError(validDraft, "fem", null, undefined, {}),
+    ).toBeNull();
+
+    const badSpdDraft = hydrateMechanics("elasticity", {
+      density_kg_m3: 5170,
+      stiffness: { symmetry: "cubic", c11_pa: 100e9, c12_pa: 150e9, c44_pa: 76.4e9 },
+      damping: { kind: "none" },
+    });
+    expect(
+      evaluatePhysicsModuleConflictOrLaneError(badSpdDraft, "fem", null, undefined, {}),
+    ).toMatch(/positive definite/i);
+
+    const badHexDraft = hydrateMechanics("elasticity", {
+      density_kg_m3: 5170,
+      stiffness: {
+        symmetry: "hexagonal",
+        c11_pa: 269e9,
+        c12_pa: 107.7e9,
+        c13_pa: 400e9,
+        c33_pa: 358e9,
+        c44_pa: 76.4e9,
+      },
+      damping: { kind: "none" },
+    });
+    expect(
+      evaluatePhysicsModuleConflictOrLaneError(badHexDraft, "fdm", null, undefined, {}),
+    ).toMatch(/positive definite/i);
+
+    const badRhoDraft = hydrateMechanics("elasticity", {
+      density_kg_m3: 0,
+      stiffness: { symmetry: "cubic", c11_pa: 269e9, c12_pa: 107.7e9, c44_pa: 76.4e9 },
+      damping: { kind: "none" },
+    });
+    expect(
+      evaluatePhysicsModuleConflictOrLaneError(badRhoDraft, "fem", null, undefined, {}),
+    ).toMatch(/density/i);
   });
 });

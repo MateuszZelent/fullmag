@@ -5,7 +5,10 @@ import {
   applyMechanicalDisplacementWarp,
   resolveMechanicalDisplacementRevisionToken,
 } from "./MeshPartLayer.model";
-import { prepareFdmCuboidInstanceMatrices } from "./FdmCuboidLayer.model";
+import {
+  buildWarpedFdmPointPositions,
+  prepareFdmCuboidInstanceMatrices,
+} from "./FdmCuboidLayer.model";
 import type { FdmCuboidInstanceModel } from "./fdmCuboidBuildModel";
 import { createViewport3DIndexedPointGeometry } from "../viewport3dPointGeometry";
 import {
@@ -147,6 +150,29 @@ describe("applyMechanicalDisplacementWarp & SymmetricVoigt6 projections", () => 
     const tok1 = resolveMechanicalDisplacementRevisionToken(uStep1);
     const tok2 = resolveMechanicalDisplacementRevisionToken(uStep2);
     expect(tok1).not.toBe(tok2);
+
+    // FDM points pass centers warp identically to cuboid matrices
+    const warpedPoints = buildWarpedFdmPointPositions({
+      model,
+      geometryScope: "full",
+      displacementField: uStep2,
+      warpScale: 100,
+    });
+    expect(warpedPoints).not.toBeNull();
+    expect(warpedPoints![0]).toBeCloseTo(5.0, 5);
+    expect(warpedPoints![1]).toBeCloseTo(-1.0, 5);
+    expect(warpedPoints![3]).toBeCloseTo(9.0, 5);
+    expect(warpedPoints![4]).toBeCloseTo(2.0, 5);
+
+    // Unwarped points when warpScale === 0 match model.centers
+    expect(
+      buildWarpedFdmPointPositions({
+        model,
+        geometryScope: "full",
+        displacementField: uStep2,
+        warpScale: 0,
+      }),
+    ).toBe(model.centers);
   });
 
   it("warps both surface vertices and point overlays when coloring by sigma:von_mises with active u carrier (I2)", () => {

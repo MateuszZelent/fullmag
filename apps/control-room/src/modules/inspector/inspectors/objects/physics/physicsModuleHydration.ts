@@ -36,6 +36,7 @@ import {
 import {
   DEFAULT_VISCOSITY_VOIGT_21_PA_S,
   DEFAULT_VOIGT_21_UPPER_TRIANGLE_PA,
+  validateStiffnessTensorSpd,
 } from "./ElasticityModuleCard";
 
 export const effectiveFieldMath = createElement(
@@ -476,6 +477,41 @@ export function evaluatePhysicsModuleConflictOrLaneError(
         avail.reason ??
         `${d.moduleKind} is unavailable in the current discretization lane.`
       );
+    }
+  }
+  if (d.moduleKind === "elasticity" && d.present && d.enabled) {
+    if (!(d.elasticDensityKgM3 > 0)) {
+      return "Mass density ρ must be strictly positive.";
+    }
+    const spdError = validateStiffnessTensorSpd({
+      symmetry: d.elasticSymmetry,
+      lambdaPa: d.elasticLambdaPa,
+      muPa: d.elasticMuPa,
+      c11: d.c11,
+      c12: d.c12,
+      c13: d.c13,
+      c14: d.c14,
+      c22: d.c22,
+      c23: d.c23,
+      c33: d.c33,
+      c44: d.c44,
+      c55: d.c55,
+      c66: d.c66,
+      upperTrianglePa: d.elasticUpperTrianglePa,
+    });
+    if (spdError) return spdError;
+    if (
+      d.elasticDampingKind === "rayleigh" &&
+      (d.elasticRayleighAlphaPerS < 0 || d.elasticRayleighBetaS < 0)
+    ) {
+      return "Rayleigh damping coefficients α_R and β_R must be non-negative.";
+    }
+    if (
+      (d.elasticDampingKind === "mass_proportional" ||
+        d.elasticDampingKind === "combined") &&
+      d.elasticMassProportionalEtaPerS < 0
+    ) {
+      return "Mass-proportional damping η_m must be non-negative.";
     }
   }
   const opId = activeLaneOperationIdForModule(d.moduleKind);

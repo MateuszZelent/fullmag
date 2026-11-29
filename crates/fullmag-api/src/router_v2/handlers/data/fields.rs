@@ -3940,6 +3940,7 @@ enum ResolvedFieldScopeDomain {
     Air,
     Conductive,
     Magnetic,
+    NonMagneticSolid,
 }
 
 impl ResolvedFieldScope {
@@ -4187,7 +4188,16 @@ fn resolve_field_scope(
             "unsupported_scope: field '{quantity_id}' is not available on airbox mesh scope"
         )));
     }
-    let node_indices = scope
+    if matches!(
+        quantity_domain,
+        Some(fullmag_quantities::QuantityDomain::MagneticOnly)
+    ) && scope.domain == ResolvedFieldScopeDomain::NonMagneticSolid
+    {
+        return Err(ApiError::unprocessable(format!(
+            "unsupported_scope: magnetic field '{quantity_id}' is not available on non-magnetic solid mesh scope"
+        )));
+    }
+    let raw_node_indices = scope
         .node_indices
         .into_iter()
         .filter(|index| *index < mesh.nodes.len())
@@ -4196,26 +4206,28 @@ fn resolve_field_scope(
         resolved_field.map(|field| &field.carrier),
         Some(SpatialFieldCarrier::FemNodes { .. })
     );
-    let value_indices =
+    let (node_indices, value_indices) =
         if !carrier_is_fem_nodes
             && !current_fem_damping_uses_nodes(snapshot, quantity_id)
             && quantity_spec(quantity_id).is_some_and(|spec| spec.location.as_str() == "cell")
         {
-            node_indices
-                .iter()
-                .copied()
+            let filtered = raw_node_indices
+                .into_iter()
                 .filter(|index| *index < raw_point_count)
-                .collect()
+                .collect::<Vec<_>>();
+            (filtered.clone(), filtered)
         } else {
-            mapping
-                .cloned()
-                .unwrap_or(resolve_fem_node_mapping(
-                    mesh,
-                    quantity_id,
-                    raw_point_count,
-                )?)
-                .value_indices_for_global_entities(&node_indices)
+            let effective_mapping = match mapping {
+                Some(existing) => existing.clone(),
+                None => resolve_fem_node_mapping(mesh, quantity_id, raw_point_count)?,
+            };
+            effective_mapping.global_and_value_indices_for_global_entities(&raw_node_indices)
         };
+    if node_indices.is_empty() {
+        return Err(ApiError::unprocessable(format!(
+            "unsupported_scope: field '{quantity_id}' has no mapped samples on scope '{scope_kind}'"
+        )));
+    }
     Ok(Some(ResolvedFieldScope {
         node_indices,
         value_indices,
@@ -4834,6 +4846,25 @@ fn is_air_fem_part(part: &fullmag_runner::FemMeshPartPayload) -> bool {
         || matches!(part.id.as_str(), "__air__" | "airbox")
 }
 
+fn fem_part_scope_domain(part: &fullmag_runner::FemMeshPartPayload) -> ResolvedFieldScopeDomain {
+    if is_air_fem_part(part) {
+        ResolvedFieldScopeDomain::Air
+    } else if matches!(
+        part.role.as_str(),
+        "solid"
+            | "solid_object"
+            | "non_magnetic"
+            | "non_magnetic_solid"
+            | "substrate"
+            | "mechanical_solid"
+            | "elastic_solid"
+    ) {
+        ResolvedFieldScopeDomain::NonMagneticSolid
+    } else {
+        ResolvedFieldScopeDomain::Magnetic
+    }
+}
+
 fn part_matches_object_id(part: &fullmag_runner::FemMeshPartPayload, object_id: &str) -> bool {
     part.object_id
         .as_deref()
@@ -4862,7 +4893,7 @@ fn resolve_object_scope(
         });
     if let Some(part) = matched_part {
         return Ok(ResolvedFieldScope {
-            domain: ResolvedFieldScopeDomain::Magnetic,
+            domain: fem_part_scope_domain(part),
             kind: "object".to_string(),
             id: Some(object_id.to_string()),
             node_indices: node_indices_for_part(part),
@@ -5046,11 +5077,7 @@ fn resolve_part_scope(
         .find(|part| part.id == part_id)
         .ok_or_else(|| ApiError::not_found(format!("mesh part not found: {part_id}")))?;
     Ok(ResolvedFieldScope {
-        domain: if is_air_fem_part(part) {
-            ResolvedFieldScopeDomain::Air
-        } else {
-            ResolvedFieldScopeDomain::Magnetic
-        },
+        domain: fem_part_scope_domain(part),
         kind: public_kind.to_string(),
         id: Some(part.id.clone()),
         node_indices: node_indices_for_part(part),

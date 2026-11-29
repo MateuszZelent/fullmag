@@ -1117,6 +1117,32 @@ def test_3_live_api_v2_fmvp_v5_and_voigt6_projections(
                 "boundary_face_count": 0,
             },
             {
+                "id": "partial_solid",
+                "label": "Partial Overlap Solid",
+                "object_id": "partial_solid",
+                "role": "solid_object",
+                "node_indices": [10, 11, 16, 17],
+                "node_start": 10,
+                "node_count": 4,
+                "element_start": 2,
+                "element_count": 1,
+                "boundary_face_start": 0,
+                "boundary_face_count": 0,
+            },
+            {
+                "id": "non_elastic_solid",
+                "label": "Unmapped Non-Elastic Solid",
+                "object_id": "non_elastic_solid",
+                "role": "solid_object",
+                "node_indices": [16, 17],
+                "node_start": 16,
+                "node_count": 2,
+                "element_start": 4,
+                "element_count": 1,
+                "boundary_face_start": 0,
+                "boundary_face_count": 0,
+            },
+            {
                 "id": "airbox",
                 "label": "Airbox",
                 "object_id": "airbox",
@@ -1361,6 +1387,42 @@ def test_3_live_api_v2_fmvp_v5_and_voigt6_projections(
         "/v2/sessions/current/data/fields/sigma/samples/vector?component=von_mises&scope_kind=part&scope_id=airbox",
     )
     assert status == 422, f"Expected 422 for part=airbox on sigma, got {status}: {air_part_body.decode('utf-8', 'replace')}"
+
+    # Fix Round 2 (#1): Querying magnetic `m` on non-magnetic solid `ggg_sub` (object & part)
+    # MUST return HTTP 422 (NEVER 500!), partial-overlap solid MUST pair-filter node_indices == value_indices,
+    # and unmapped non-elastic solid MUST return HTTP 422 (NEVER 500!).
+    status, _, mag_on_nm_obj = http_request(
+        api.base_url,
+        "GET",
+        "/v2/sessions/current/data/fields/m/samples/vector?scope_kind=object&scope_id=ggg_sub",
+    )
+    assert status == 422, f"Expected 422 for magnetic m on NM object=ggg_sub, got {status}: {mag_on_nm_obj.decode('utf-8', 'replace')}"
+
+    status, _, mag_on_nm_part = http_request(
+        api.base_url,
+        "GET",
+        "/v2/sessions/current/data/fields/m/samples/vector?scope_kind=part&scope_id=ggg_sub",
+    )
+    assert status == 422, f"Expected 422 for magnetic m on NM part=ggg_sub, got {status}: {mag_on_nm_part.decode('utf-8', 'replace')}"
+
+    status, _, raw_partial_vm = http_request(
+        api.base_url,
+        "GET",
+        "/v2/sessions/current/data/fields/sigma/samples/vector?component=von_mises&scope_kind=part&scope_id=partial_solid",
+    )
+    assert status == 200, f"Partial-overlap solid sigma failed ({status}): {raw_partial_vm.decode('utf-8', 'replace')}"
+    dec_partial_vm = decode_fmvp_binary(raw_partial_vm)
+    assert dec_partial_vm["node_indices"] == [10, 11], dec_partial_vm
+    assert len(dec_partial_vm["node_indices"]) == dec_partial_vm["value_count"] == 2, dec_partial_vm
+    expected_partial_vm = [ref_vm[mech_pos_by_global[g]] for g in [10, 11]]
+    assert max(abs(a - b) / max(abs(b), 1.0) for a, b in zip(dec_partial_vm["values"], expected_partial_vm)) <= 1e-12
+
+    status, _, unmapped_solid_body = http_request(
+        api.base_url,
+        "GET",
+        "/v2/sessions/current/data/fields/sigma/samples/vector?component=von_mises&scope_kind=part&scope_id=non_elastic_solid",
+    )
+    assert status == 422, f"Expected 422 for unmapped non_elastic_solid on sigma, got {status}: {unmapped_solid_body.decode('utf-8', 'replace')}"
 
     # 3c. Verify `sigma:trace` and `eps:yz` (tensor shear) and `eps:xz`
     status, _, raw_tr = http_request(

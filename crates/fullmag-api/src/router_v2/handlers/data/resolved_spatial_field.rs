@@ -57,26 +57,40 @@ impl EntityMapping {
         }
     }
 
-    pub(crate) fn value_indices_for_global_entities(
+    /// Pair-filter `(global_entity_id, local_value_index)` so callers always preserve
+    /// the strict invariant `node_indices.len() == value_indices.len()`, even when a
+    /// scope partially overlaps or lies outside a compact subdomain carrier.
+    pub(crate) fn global_and_value_indices_for_global_entities(
         &self,
         global_entity_ids: &[usize],
-    ) -> Vec<usize> {
+    ) -> (Vec<usize>, Vec<usize>) {
         match self {
-            Self::Identity { entity_count } => global_entity_ids
-                .iter()
-                .copied()
-                .filter(|index| *index < *entity_count)
-                .collect(),
+            Self::Identity { entity_count } => {
+                let mut nodes = Vec::new();
+                let mut values = Vec::new();
+                for &global in global_entity_ids {
+                    if global < *entity_count {
+                        nodes.push(global);
+                        values.push(global);
+                    }
+                }
+                (nodes, values)
+            }
             Self::ExplicitLocalToGlobal(local_to_global) => {
                 let local_index_by_global = local_to_global
                     .iter()
                     .enumerate()
                     .map(|(local, global)| (*global as usize, local))
                     .collect::<BTreeMap<_, _>>();
-                global_entity_ids
-                    .iter()
-                    .filter_map(|global| local_index_by_global.get(global).copied())
-                    .collect()
+                let mut nodes = Vec::new();
+                let mut values = Vec::new();
+                for &global in global_entity_ids {
+                    if let Some(&local) = local_index_by_global.get(&global) {
+                        nodes.push(global);
+                        values.push(local);
+                    }
+                }
+                (nodes, values)
             }
         }
     }
