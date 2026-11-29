@@ -39,6 +39,10 @@ docker-dev-retire-stopped attempt config_sha256 source_root port="3197":
 docker-dev-quarantine-failed-bootstrap source_root operation_attempt recovery_id apply="false" expected_plan_sha256="":
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" quarantine-failed-bootstrap --source-root {{quote(source_root)}} --operation-attempt {{quote(operation_attempt)}} --recovery-id {{quote(recovery_id)}}{{if apply == "true" { " --apply --expected-plan-sha256 " + quote(expected_plan_sha256) } else if apply == "false" { "" } else { error("apply must be true or false") } }}
 
+# Cold quarantine one stopped failed-diagnostic empty-store namespace without claiming a native drain.
+docker-dev-quarantine-failed-diagnostic source_root attempt config_sha256 recovery_id apply="false" expected_plan_sha256="":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" quarantine-failed-diagnostic --source-root {{quote(source_root)}} --attempt {{quote(attempt)}} --config-sha256 {{quote(config_sha256)}} --recovery-id {{quote(recovery_id)}}{{if apply == "true" { " --apply --expected-plan-sha256 " + quote(expected_plan_sha256) } else if apply == "false" { "" } else { error("apply must be true or false") } }}
+
 # Additive reconciliation of one private package omitted by a completed retirement.
 docker-dev-reconcile-completed-cache registry volume recovery_id apply="false" expected_plan_sha256="":
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" reconcile-completed-cache --registry {{quote(registry)}} --volume {{quote(volume)}} --recovery-id {{quote(recovery_id)}}{{if apply == "true" { " --apply --expected-plan-sha256 " + quote(expected_plan_sha256) } else if apply == "false" { "" } else { error("apply must be true or false") } }}

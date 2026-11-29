@@ -1184,6 +1184,17 @@ def _empty_stopped_namespace_ledger_generation(control):
                 or not isinstance(retirement.get("ledger_volume"), str)):
             raise BuildControlError("Cold quarantine namespace has an invalid fresh-ledger binding")
         return token
+    if retirement.get("schema") == "fullmag.docker-failed-diagnostic-quarantine.v1":
+        token = retirement.get("recovery_id")
+        if (retirement.get("state") != "failed-diagnostic-quarantined-not-drained"
+                or retirement.get("scope") != "stopped-failed-diagnostic-empty-store"
+                or retirement.get("native_owner_drained") is not False
+                or retirement.get("allow_old_request_replay") is not False
+                or not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{32}", token) is None
+                or control.namespace != "namespaces/" + token
+                or not isinstance(retirement.get("ledger_volume"), str)):
+            raise BuildControlError("Failed-diagnostic quarantine namespace has an invalid fresh-ledger binding")
+        return token
     if retirement.get("schema") != "fullmag.docker-control-namespace-empty-quarantine.v1":
         return None
     token = retirement.get("recovery_id")
@@ -1209,7 +1220,10 @@ def _validate_empty_quarantine_ledger_volume(control, empty_generation, volume):
         return
     retirement = control.namespace_registry.get("retirement", {})
     if volume == retirement.get("ledger_volume"):
-        if (retirement.get("schema") == "fullmag.docker-failed-bootstrap-quarantine.v1"
+        if (retirement.get("schema") in {
+                    "fullmag.docker-failed-bootstrap-quarantine.v1",
+                    "fullmag.docker-failed-diagnostic-quarantine.v1",
+                }
                 and volume == control.volume):
             old_subpath = retirement.get("ledger_subpath")
             new_subpath = control.namespace + "/private/ledger"
