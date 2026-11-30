@@ -135,7 +135,7 @@
     {"id": "Z_0", "latex": "Z_0", "meaning": "Characteristic RF transmission-line and generator impedance ($50\\;\\Omega$)", "si_unit": "\\Omega"},
     {"id": "P_inc", "latex": "P_{\\mathrm{inc}}", "meaning": "Incident available microwave generator power", "si_unit": "\\mathrm{W}"},
     {"id": "S_diode", "latex": "\\mathcal{S}", "meaning": "Zero-bias spin-diode voltage sensitivity $|V_{\\mathrm{rec}}| / P_{\\mathrm{inc}}$", "si_unit": "\\mathrm{V\\,W^{-1}}"},
-    {"id": "eta_rf_dc", "latex": "\\eta_{\\mathrm{RF\\to DC}}", "meaning": "RF-to-DC energy-harvesting power conversion efficiency", "si_unit": "1"},
+    {"id": "eta_rf_dc", "latex": "\\eta_{\\mathrm{RF\\to DC}}", "meaning": "Passive zero-DC-bias RF-to-DC energy-harvesting power conversion efficiency", "si_unit": "1"},
     {"id": "P_dc_load", "latex": "P_{\\mathrm{DC,load}}", "meaning": "Harvested DC power delivered into load resistor $R_{\\mathrm{load}}$", "si_unit": "\\mathrm{W}"},
     {"id": "delta_cg", "latex": "\\delta_{\\mathrm{CG}}", "meaning": "Relative CPU-versus-GPU parity discrepancy metric", "si_unit": "1"},
     {"id": "delta_cf", "latex": "\\delta_{\\mathrm{CF}}", "meaning": "Relative FDM-versus-FEM continuum convergence discrepancy metric", "si_unit": "1"},

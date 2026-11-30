@@ -381,6 +381,13 @@
       "symbol": "DOC-ANCHOR:contract-1030-stage-step",
       "responsibility": "Normative implicit trapezoidal stage-coupled RK circuit DAE update.",
       "evidence_status": "planned_contract"
+    },
+    {
+      "id": "plan-coupled-convergence",
+      "path": "docs/physics/1030-mtj-lumped-external-circuit-bias-tee-and-rectenna-coupling.md",
+      "symbol": "DOC-ANCHOR:validation",
+      "responsibility": "Normative coupled magnetic-circuit temporal convergence gate with common-time state and rectification comparisons and solver-tolerance controls.",
+      "evidence_status": "planned_contract"
     }
   ]
 }

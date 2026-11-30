@@ -130,7 +130,7 @@
     {"id": "V_DC_load", "latex": "$V_{\\mathrm{DC,load}}$", "meaning": "Harvested DC voltage across finite load resistor $R_{\\mathrm{load}}$", "si_unit": "$\\mathrm{V}$"},
     {"id": "P_DC_load", "latex": "$P_{\\mathrm{DC,load}}$", "meaning": "Harvested DC power delivered to $R_{\\mathrm{load}}$", "si_unit": "$\\mathrm{W}$"},
     {"id": "P_inc", "latex": "$P_{\\mathrm{inc}}$", "meaning": "Incident available RF power from generator", "si_unit": "$\\mathrm{W}$"},
-    {"id": "eta_RF_DC", "latex": "$\\eta_{\\mathrm{RF\\to DC}}$", "meaning": "RF-to-DC power conversion efficiency", "si_unit": "$1$"},
+    {"id": "eta_RF_DC", "latex": "$\\eta_{\\mathrm{RF\\to DC}}$", "meaning": "Passive zero-DC-bias RF-to-DC power conversion efficiency", "si_unit": "$1$"},
     {"id": "S_sens", "latex": "$\\mathcal{S}$", "meaning": "Zero-bias spin-diode voltage sensitivity $\\lvert V_{\\mathrm{rec}}\\rvert / P_{\\mathrm{inc}}$", "si_unit": "$\\mathrm{V\\,W^{-1}}$"},
     {"id": "V_in_phase", "latex": "$V_{\\mathrm{in\\text{-}phase}}$", "meaning": "Fundamental-harmonic cosine lock-in demodulated voltage", "si_unit": "$\\mathrm{V}$"},
     {"id": "V_quad", "latex": "$V_{\\mathrm{quad}}$", "meaning": "Fundamental-harmonic sine lock-in demodulated voltage", "si_unit": "$\\mathrm{V}$"},
@@ -375,7 +375,7 @@
       "id": "plan-spin-diode-lockin",
       "path": "docs/physics/1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md",
       "symbol": "DOC-ANCHOR:contract-1040-spin-diode-lockin",
-      "responsibility": "Normative time-domain rectified voltage, lock-in quadrature, harvesting efficiency, and chirality symmetry breaking.",
+      "responsibility": "Normative time-domain rectified voltage, lock-in quadrature, passive zero-DC-bias harvesting efficiency, biased incremental power comparison and energy-accounting requirements, and chirality symmetry breaking.",
       "evidence_status": "planned_contract"
     },
     {
