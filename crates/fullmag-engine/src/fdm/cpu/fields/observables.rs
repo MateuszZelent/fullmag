@@ -18,12 +18,22 @@ impl ExchangeLlgProblem {
         ws: &mut FftWorkspace,
         time_seconds: f64,
     ) -> EffectiveFieldObservables {
+        self.observe_vectors_opt_ws_at_time(magnetization, Some(ws), time_seconds)
+    }
+
+    pub(crate) fn observe_vectors_opt_ws_at_time(
+        &self,
+        magnetization: &[Vector3],
+        ws: Option<&mut FftWorkspace>,
+        time_seconds: f64,
+    ) -> EffectiveFieldObservables {
         let exchange_field = if self.terms.exchange {
             self.exchange_field_from_vectors(magnetization)
         } else {
             zero_vectors(self.grid.cell_count())
         };
         let demag_field = if self.terms.demag {
+            let ws = ws.expect("demag observation requires an FFT workspace");
             self.demag_field_from_vectors_ws(magnetization, ws)
         } else {
             zero_vectors(self.grid.cell_count())
@@ -151,12 +161,26 @@ impl ExchangeLlgProblem {
         ws: &mut FftWorkspace,
         time_seconds: f64,
     ) -> Vec<Vector3> {
+        self.observable_effective_field_from_vectors_opt_ws_at_time(
+            magnetization,
+            Some(ws),
+            time_seconds,
+        )
+    }
+
+    pub(crate) fn observable_effective_field_from_vectors_opt_ws_at_time(
+        &self,
+        magnetization: &[Vector3],
+        ws: Option<&mut FftWorkspace>,
+        time_seconds: f64,
+    ) -> Vec<Vector3> {
         let exchange_field = if self.terms.exchange {
             self.exchange_field_from_vectors(magnetization)
         } else {
             zero_vectors(self.grid.cell_count())
         };
         let demag_field = if self.terms.demag {
+            let ws = ws.expect("demag field evaluation requires an FFT workspace");
             self.demag_field_from_vectors_ws(magnetization, ws)
         } else {
             zero_vectors(self.grid.cell_count())

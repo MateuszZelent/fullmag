@@ -10306,7 +10306,24 @@ export interface components {
             m_parallel: number;
             measurement_axis?: unknown;
             minor_loop_id?: string | null;
+            /** Format: double */
+            mtj_breakdown_ratio?: number | null;
+            /** Format: double */
+            mtj_conductance_s?: number | null;
+            /** Format: double */
+            mtj_current_a?: number | null;
+            /** Format: double */
+            mtj_joule_power_w?: number | null;
+            /** Format: double */
+            mtj_resistance_ohm?: number | null;
+            /** Format: double */
+            mtj_tmr?: number | null;
+            /** Format: double */
+            mtj_voltage_v?: number | null;
             parent_branch_id?: string | null;
+            per_layer_m_avg?: {
+                [key: string]: number[];
+            } | null;
             point_id: number;
             protocol_role?: string | null;
             recoil_start_point_id?: number | null;
@@ -10327,6 +10344,19 @@ export interface components {
             snapshot_zarr_store_ref?: string | null;
             status: string;
             terminal_settle_reason?: string | null;
+            /** Format: int32 */
+            vortex_core_chirality?: number | null;
+            /** Format: double */
+            vortex_core_local_energy_j?: number | null;
+            /** Format: int32 */
+            vortex_core_polarity?: number | null;
+            /** Format: double */
+            vortex_core_radius_m?: number | null;
+            /** Format: double */
+            vortex_core_x_m?: number | null;
+            /** Format: double */
+            vortex_core_y_m?: number | null;
+            vortex_multi_core_detected?: boolean | null;
             /** Format: int32 */
             warning_count?: number | null;
         };
@@ -11362,7 +11392,7 @@ export interface components {
         /** @enum {string} */
         MaterializedDatasetProjectionMethodResource: "nearest" | "linear" | "conservative" | "l2";
         /** @enum {string} */
-        MaterializedDatasetQuantityResource: "m" | "frozen_spins" | "H_ex" | "H_demag" | "H_ext" | "H_ant" | "H_drive" | "H_eff" | "torque" | "H_ani" | "H_dmi" | "H_rotated_dmi" | "H_mel" | "u" | "eps" | "sigma" | "H_ani_cubic" | "H_dmi_bulk" | "H_oe" | "H_therm" | "E_ex" | "E_demag" | "E_ext" | "E_drive" | "E_ani" | "E_dmi" | "E_rotated_dmi" | "E_el" | "E_kin_el" | "elastic_residual_norm" | "E_total" | "mode_amplitude" | "mode_real" | "mode_imag" | "mode_phase" | "eden_ex" | "eden_demag" | "demag_phi" | "eden_ext" | "eden_drive" | "eden_ani" | "eden_dmi" | "eden_rotated_dmi" | "eden_total" | "mat_ms" | "mat_aex" | "mat_alpha" | "mat_dind" | "mat_dbulk" | "dm_dt" | "V_electric" | "J_charge" | "spin_potential" | "spin_current_tensor" | "torque_stt" | "torque_sot";
+        MaterializedDatasetQuantityResource: "m" | "frozen_spins" | "H_ex" | "H_demag" | "H_ext" | "H_ant" | "H_drive" | "H_eff" | "torque" | "H_ani" | "H_dmi" | "H_rotated_dmi" | "H_mel" | "u" | "eps" | "sigma" | "H_ani_cubic" | "H_dmi_bulk" | "H_oe" | "H_therm" | "E_ex" | "E_demag" | "E_ext" | "E_drive" | "E_ani" | "E_dmi" | "E_rotated_dmi" | "E_el" | "E_kin_el" | "elastic_residual_norm" | "E_total" | "mode_amplitude" | "mode_real" | "mode_imag" | "mode_phase" | "eden_ex" | "eden_demag" | "demag_phi" | "eden_ext" | "eden_drive" | "eden_ani" | "eden_dmi" | "eden_rotated_dmi" | "eden_total" | "mat_ms" | "mat_aex" | "mat_alpha" | "mat_dind" | "mat_dbulk" | "dm_dt" | "V_electric" | "J_charge" | "spin_potential" | "spin_current_tensor" | "torque_stt" | "torque_sot" | "mtj_resistance" | "mtj_conductance" | "mtj_voltage" | "mtj_current" | "mtj_tmr" | "mtj_joule_power" | "mtj_breakdown_ratio" | "spin_diode_rectified_voltage" | "spin_diode_in_phase" | "spin_diode_quadrature" | "spin_diode_sensitivity" | "vortex_core_state" | "vortex_core_local_energy";
         /** @enum {string} */
         MaterializedDatasetResolutionResource: "quantitative" | "preview_only";
         MaterializedDatasetResource: {

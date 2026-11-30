@@ -93,11 +93,27 @@ impl TableAutosaveConfig {
         };
         let mut columns = Vec::with_capacity(quantity_ids.len() + ir.expressions.len() * 3);
         for quantity_id in quantity_ids {
-            columns.push(
-                table_column_meta(quantity_id).ok_or_else(|| {
-                    format!("unsupported table_autosave quantity '{quantity_id}'")
-                })?,
-            );
+            if quantity_id == "vortex_core_state" {
+                for sub_id in [
+                    "vortex_core_x_m",
+                    "vortex_core_y_m",
+                    "vortex_core_polarity",
+                    "vortex_core_chirality",
+                    "vortex_core_radius_m",
+                ] {
+                    columns.push(
+                        table_column_meta(sub_id).ok_or_else(|| {
+                            format!("unsupported table_autosave quantity '{sub_id}'")
+                        })?,
+                    );
+                }
+            } else {
+                columns.push(
+                    table_column_meta(quantity_id).ok_or_else(|| {
+                        format!("unsupported table_autosave quantity '{quantity_id}'")
+                    })?,
+                );
+            }
         }
         for expression in &ir.expressions {
             columns.extend(table_expression_columns(expression)?);
@@ -393,6 +409,168 @@ pub fn table_column_meta(column: &str) -> Option<TableColumnMeta> {
             Some("max"),
             "float",
         ),
+        "mtj_resistance" | "mtj_resistance_ohm" => (
+            "mtj_resistance",
+            "MTJ resistance",
+            "Ohm",
+            "resistance",
+            None,
+            None,
+            "float",
+        ),
+        "mtj_conductance" | "mtj_conductance_s" => (
+            "mtj_conductance",
+            "MTJ conductance",
+            "S",
+            "conductance",
+            None,
+            None,
+            "float",
+        ),
+        "mtj_voltage" | "mtj_voltage_v" => (
+            "mtj_voltage",
+            "MTJ voltage",
+            "V",
+            "voltage",
+            None,
+            None,
+            "float",
+        ),
+        "mtj_current" | "mtj_current_a" => (
+            "mtj_current",
+            "MTJ current",
+            "A",
+            "current",
+            None,
+            None,
+            "float",
+        ),
+        "mtj_tmr" => (
+            "mtj_tmr",
+            "MTJ TMR",
+            "1",
+            "dimensionless",
+            None,
+            None,
+            "float",
+        ),
+        "mtj_joule_power" | "mtj_joule_power_w" => (
+            "mtj_joule_power",
+            "MTJ Joule power",
+            "W",
+            "power",
+            None,
+            None,
+            "float",
+        ),
+        "mtj_breakdown_ratio" => (
+            "mtj_breakdown_ratio",
+            "MTJ breakdown ratio",
+            "1",
+            "dimensionless",
+            None,
+            Some("max"),
+            "float",
+        ),
+        "spin_diode_rectified_voltage" | "spin_diode_rectified_voltage_v" => (
+            "spin_diode_rectified_voltage",
+            "Spin-diode V_rec",
+            "V",
+            "voltage",
+            None,
+            None,
+            "float",
+        ),
+        "spin_diode_in_phase" | "spin_diode_in_phase_v" => (
+            "spin_diode_in_phase",
+            "Spin-diode in-phase",
+            "V",
+            "voltage",
+            None,
+            None,
+            "float",
+        ),
+        "spin_diode_quadrature" | "spin_diode_quadrature_v" => (
+            "spin_diode_quadrature",
+            "Spin-diode quadrature",
+            "V",
+            "voltage",
+            None,
+            None,
+            "float",
+        ),
+        "spin_diode_sensitivity" | "spin_diode_sensitivity_v_per_w" => (
+            "spin_diode_sensitivity",
+            "Spin-diode sensitivity",
+            "V/W",
+            "sensitivity",
+            None,
+            None,
+            "float",
+        ),
+        "vortex_core_state" => (
+            "vortex_core_state",
+            "Vortex core polarity",
+            "1",
+            "dimensionless",
+            None,
+            None,
+            "integer",
+        ),
+        "vortex_core_x_m" => (
+            "vortex_core_x_m",
+            "Vortex core x",
+            "m",
+            "length",
+            Some("x"),
+            None,
+            "float",
+        ),
+        "vortex_core_y_m" => (
+            "vortex_core_y_m",
+            "Vortex core y",
+            "m",
+            "length",
+            Some("y"),
+            None,
+            "float",
+        ),
+        "vortex_core_polarity" => (
+            "vortex_core_polarity",
+            "Vortex core polarity",
+            "1",
+            "dimensionless",
+            None,
+            None,
+            "integer",
+        ),
+        "vortex_core_chirality" => (
+            "vortex_core_chirality",
+            "Vortex core chirality",
+            "1",
+            "dimensionless",
+            None,
+            None,
+            "integer",
+        ),
+        "vortex_core_radius_m" => (
+            "vortex_core_radius_m",
+            "Vortex core radius",
+            "m",
+            "length",
+            None,
+            None,
+            "float",
+        ),
+        "vortex_core_local_energy" | "vortex_core_local_energy_j" => (
+            "vortex_core_local_energy",
+            "Vortex core local energy",
+            "J",
+            "energy",
+            None,
+            Some("sum"),
+            "float",
+        ),
         _ => return None,
     };
     Some(TableColumnMeta {
@@ -467,6 +645,51 @@ pub fn table_column_value(stats: &StepStats, column: &str) -> Result<f64, String
         "max_h_demag" => stats.max_h_demag,
         "max_torque" | "max_torque_Apm" => stats.max_torque_Apm,
         "max_torque_T" => stats.max_torque_T,
+        "mtj_resistance" | "mtj_resistance_ohm" => stats
+            .mtj_electrical
+            .map_or(f64::NAN, |e| e.mtj_resistance_ohm),
+        "mtj_conductance" | "mtj_conductance_s" => stats
+            .mtj_electrical
+            .map_or(f64::NAN, |e| e.mtj_conductance_s),
+        "mtj_voltage" | "mtj_voltage_v" => stats
+            .mtj_electrical
+            .map_or(f64::NAN, |e| e.mtj_voltage_v),
+        "mtj_current" | "mtj_current_a" => stats
+            .mtj_electrical
+            .map_or(f64::NAN, |e| e.mtj_current_a),
+        "mtj_tmr" => stats
+            .mtj_electrical
+            .map_or(f64::NAN, |e| e.mtj_tmr_ratio),
+        "mtj_joule_power" | "mtj_joule_power_w" => stats
+            .mtj_electrical
+            .map_or(f64::NAN, |e| e.mtj_joule_power_w),
+        "mtj_breakdown_ratio" => stats
+            .mtj_electrical
+            .map_or(f64::NAN, |e| e.mtj_breakdown_ratio),
+        "spin_diode_rectified_voltage" | "spin_diode_rectified_voltage_v" => stats
+            .mtj_electrical
+            .map_or(f64::NAN, |e| e.spin_diode_rectified_voltage_v),
+        "spin_diode_in_phase" | "spin_diode_in_phase_v" => stats
+            .mtj_electrical
+            .map_or(f64::NAN, |e| e.spin_diode_in_phase_v),
+        "spin_diode_quadrature" | "spin_diode_quadrature_v" => stats
+            .mtj_electrical
+            .map_or(f64::NAN, |e| e.spin_diode_quadrature_v),
+        "spin_diode_sensitivity" | "spin_diode_sensitivity_v_per_w" => stats
+            .mtj_electrical
+            .map_or(f64::NAN, |e| e.spin_diode_sensitivity_v_per_w),
+        "vortex_core_state" | "vortex_core_polarity" => stats
+            .vortex_core
+            .map_or(f64::NAN, |v| v.polarity as f64),
+        "vortex_core_x_m" => stats.vortex_core.map_or(f64::NAN, |v| v.x_m),
+        "vortex_core_y_m" => stats.vortex_core.map_or(f64::NAN, |v| v.y_m),
+        "vortex_core_chirality" => stats
+            .vortex_core
+            .map_or(f64::NAN, |v| v.chirality as f64),
+        "vortex_core_radius_m" => stats.vortex_core.map_or(f64::NAN, |v| v.core_radius_m),
+        "vortex_core_local_energy" | "vortex_core_local_energy_j" => stats
+            .vortex_core
+            .map_or(f64::NAN, |v| v.core_local_energy_j),
         _ => return Err(format!("unsupported table column '{column}'")),
     })
 }

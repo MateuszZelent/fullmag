@@ -478,8 +478,16 @@ impl ExchangeLlgProblem {
 
     pub fn observable_effective_field(&self, state: &ExchangeLlgState) -> Result<Vec<Vector3>> {
         self.ensure_state_matches_grid(state)?;
-        let mut ws = self.create_workspace();
-        self.observable_effective_field_with_workspace(state, &mut ws)
+        if self.terms.demag {
+            let mut ws = self.create_workspace();
+            self.observable_effective_field_with_workspace(state, &mut ws)
+        } else {
+            Ok(self.observable_effective_field_from_vectors_opt_ws_at_time(
+                state.magnetization(),
+                None,
+                state.time_seconds,
+            ))
+        }
     }
 
     /// Evaluate the current observable field without rebuilding FFT plans or
@@ -592,8 +600,16 @@ impl ExchangeLlgProblem {
 
     pub fn observe(&self, state: &ExchangeLlgState) -> Result<EffectiveFieldObservables> {
         self.ensure_state_matches_grid(state)?;
-        let mut ws = self.create_workspace();
-        Ok(self.observe_vectors_ws_at_time(state.magnetization(), &mut ws, state.time_seconds))
+        if self.terms.demag {
+            let mut ws = self.create_workspace();
+            Ok(self.observe_vectors_ws_at_time(state.magnetization(), &mut ws, state.time_seconds))
+        } else {
+            Ok(self.observe_vectors_opt_ws_at_time(
+                state.magnetization(),
+                None,
+                state.time_seconds,
+            ))
+        }
     }
 
     /// Single step using a disposable FFT workspace.

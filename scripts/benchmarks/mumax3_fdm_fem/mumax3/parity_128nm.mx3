@@ -1,0 +1,21 @@
+SetGridSize(32, 32, 1)
+SetCellSize(4e-9, 4e-9, 4e-9)
+Msat = 800e3
+Aex = 13e-12
+alpha = 0.01
+GammaLL = 1.7595e11
+B_ext = vector(0, 0.01, 0)
+m = uniform(1, 0, 0)
+SetSolver(2)
+FixDt = 1e-13
+TableAdd(E_exch)
+TableAdd(E_demag)
+TableAdd(E_Zeeman)
+TableAdd(E_total)
+TableAutoSave(1e-12)
+t0 := now()
+neval0 := Neval.get()
+Run(100e-12)
+wall := since(t0).Seconds()
+nevl := Neval.get() - neval0
+fprintln("parity_meta.txt", nevl, wall, t, GammaLL)

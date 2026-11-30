@@ -2892,6 +2892,9 @@ fn study_mechanics(problem: &ProblemIR) -> Option<&fullmag_ir::MechanicsIR> {
             })
         }
         fullmag_ir::StudyIR::Hysteresis { .. }
+        | fullmag_ir::StudyIR::IvSweep { .. }
+        | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+        | fullmag_ir::StudyIR::RfFrequencySweep { .. }
         | fullmag_ir::StudyIR::FieldOnly { .. }
         | fullmag_ir::StudyIR::AntennaFieldSolve { .. } => None,
     }
@@ -4296,6 +4299,7 @@ pub(crate) fn plan_fem(
         ] });
     }
     let mut errors = Vec::new();
+    crate::mtj::validate_mtj_problem_legality(problem, resolved_backend, false)?;
 
     let fem_hints = match &problem.backend_policy.discretization_hints {
         Some(DiscretizationHintsIR { fem: Some(fem), .. }) => fem,
@@ -6109,6 +6113,7 @@ pub(crate) fn plan_fem_eigen(
     resolved_backend: BackendTarget,
 ) -> Result<ExecutionPlanIR, PlanError> {
     let mut errors = Vec::new();
+    crate::mtj::validate_mtj_problem_legality(problem, resolved_backend, false)?;
 
     let fem_hints = match &problem.backend_policy.discretization_hints {
         Some(DiscretizationHintsIR { fem: Some(fem), .. }) => fem,

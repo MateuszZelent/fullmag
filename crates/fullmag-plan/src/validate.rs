@@ -289,8 +289,13 @@ pub(crate) fn validate_region_owned_planning(
             }
         }
     }
+    let has_multiple_magnets = problem.magnets.len() > 1;
     for coupling in problem.couplings.iter().filter(|coupling| coupling.enabled) {
-        if region_coupling_is_executable_for_backend(coupling, resolved_backend) {
+        if region_coupling_is_executable_for_backend(
+            coupling,
+            resolved_backend,
+            has_multiple_magnets,
+        ) {
             continue;
         }
         match coupling.capability_policy {
@@ -324,38 +329,62 @@ fn coupling_kind_label(kind: CouplingKindIR) -> &'static str {
 fn region_coupling_is_executable_for_backend(
     coupling: &fullmag_ir::CouplingIR,
     resolved_backend: BackendTarget,
+    has_multiple_magnets: bool,
 ) -> bool {
     // FDM CPU and CUDA both resolve region rules through the shared
-    // per-connection exchange operator (note 0104).
+    // per-connection exchange operator (note 0104), and multilayer FDM
+    // materializes MTJ interlayer exchange between distinct layer objects.
     if resolved_backend != BackendTarget::Fdm
         || coupling.capability_policy != CouplingCapabilityPolicyIR::RequireRuntime
     {
         return false;
     }
-    if coupling.kind != CouplingKindIR::Exchange {
-        return false;
-    }
-    if !matches!(coupling.source, CouplingEndpointIR::Region { .. })
-        || !matches!(coupling.target, CouplingEndpointIR::Region { .. })
-    {
-        return false;
-    }
-    match &coupling.parameters {
-        CouplingParametersIR::Exchange {
-            mode: ExchangeCouplingModeIR::Explicit,
-            inter_exchange: Some(value),
-            ..
-        } => value.is_finite() && *value >= 0.0,
-        CouplingParametersIR::Exchange {
-            mode: ExchangeCouplingModeIR::Disabled,
-            ..
-        } => true,
-        CouplingParametersIR::Exchange {
-            mode: ExchangeCouplingModeIR::HarmonicMean,
-            scale,
-            ..
-        } => scale.is_none_or(|value| value.is_finite() && value >= 0.0),
-        _ => false,
+    match coupling.kind {
+        CouplingKindIR::Exchange => {
+            if !matches!(coupling.source, CouplingEndpointIR::Region { .. })
+                || !matches!(coupling.target, CouplingEndpointIR::Region { .. })
+            {
+                return false;
+            }
+            match &coupling.parameters {
+                CouplingParametersIR::Exchange {
+                    mode: ExchangeCouplingModeIR::Explicit,
+                    inter_exchange: Some(value),
+                    ..
+                } => value.is_finite() && *value >= 0.0,
+                CouplingParametersIR::Exchange {
+                    mode: ExchangeCouplingModeIR::Disabled,
+                    ..
+                } => true,
+                CouplingParametersIR::Exchange {
+                    mode: ExchangeCouplingModeIR::HarmonicMean,
+                    scale,
+                    ..
+                } => scale.is_none_or(|value| value.is_finite() && value >= 0.0),
+                _ => false,
+            }
+        }
+        CouplingKindIR::InterlayerExchange => {
+            if !has_multiple_magnets {
+                return false;
+            }
+            let (
+                CouplingEndpointIR::Surface { object: src, .. },
+                CouplingEndpointIR::Surface { object: dst, .. },
+            ) = (&coupling.source, &coupling.target)
+            else {
+                return false;
+            };
+            if src == dst {
+                return false;
+            }
+            matches!(
+                coupling.parameters,
+                CouplingParametersIR::InterlayerExchange { j1, j2 }
+                    if j1.is_finite() && j2.is_none_or(f64::is_finite)
+            )
+        }
+        CouplingKindIR::Rkky => false,
     }
 }
 
@@ -379,6 +408,9 @@ pub(crate) fn planned_study_controls(
         problem.study,
         fullmag_ir::StudyIR::TimeEvolution { .. }
             | fullmag_ir::StudyIR::Hysteresis { .. }
+            | fullmag_ir::StudyIR::IvSweep { .. }
+            | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+            | fullmag_ir::StudyIR::RfFrequencySweep { .. }
             | fullmag_ir::StudyIR::Relaxation {
                 algorithm: RelaxationAlgorithmIR::LlgOverdamped,
                 ..
@@ -440,6 +472,9 @@ pub(crate) fn planned_study_controls(
                 "frequency response is a direct harmonic solve and has no time integrator"
             ),
             fullmag_ir::StudyIR::Hysteresis { .. } => Some(IntegratorChoice::Heun),
+            fullmag_ir::StudyIR::IvSweep { .. } => Some(IntegratorChoice::Heun),
+            fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+            | fullmag_ir::StudyIR::RfFrequencySweep { .. } => Some(IntegratorChoice::Rk45),
             fullmag_ir::StudyIR::FieldOnly { .. } => None,
             fullmag_ir::StudyIR::AntennaFieldSolve { .. } => None,
         })
@@ -691,6 +726,51 @@ pub(crate) fn validate_executable_outputs(
     enable_spin_transport: bool,
     errors: &mut Vec<String>,
 ) {
+    validate_executable_outputs_with_mtj(
+        outputs,
+        enable_exchange,
+        enable_demag,
+        enable_zeeman,
+        enable_oersted,
+        enable_h_dmi,
+        enable_h_dmi_bulk,
+        enable_h_rotated_dmi,
+        enable_e_rotated_dmi,
+        allow_h_dmi_bulk,
+        enable_magnetoelastic,
+        enable_thermal,
+        enable_antenna_field,
+        enable_regional_field_drive,
+        enable_spin_transport,
+        false,
+        false,
+        false,
+        errors,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_executable_outputs_with_mtj(
+    outputs: &[OutputIR],
+    enable_exchange: bool,
+    enable_demag: bool,
+    enable_zeeman: bool,
+    enable_oersted: bool,
+    enable_h_dmi: bool,
+    enable_h_dmi_bulk: bool,
+    enable_h_rotated_dmi: bool,
+    enable_e_rotated_dmi: bool,
+    allow_h_dmi_bulk: bool,
+    enable_magnetoelastic: bool,
+    enable_thermal: bool,
+    enable_antenna_field: bool,
+    enable_regional_field_drive: bool,
+    enable_spin_transport: bool,
+    enable_mtj_electrical: bool,
+    enable_spin_diode: bool,
+    enable_vortex_core: bool,
+    errors: &mut Vec<String>,
+) {
     let allowed_fields = [
         "m",
         "H_ex",
@@ -736,6 +816,30 @@ pub(crate) fn validate_executable_outputs(
         "max_u",
         "max_sigma_vm",
         "elastic_residual_norm",
+    ];
+    let mtj_electrical_scalars = [
+        "mtj_resistance",
+        "mtj_conductance",
+        "mtj_voltage",
+        "mtj_current",
+        "mtj_tmr",
+        "mtj_joule_power",
+        "mtj_breakdown_ratio",
+    ];
+    let spin_diode_scalars = [
+        "spin_diode_rectified_voltage",
+        "spin_diode_in_phase",
+        "spin_diode_quadrature",
+        "spin_diode_sensitivity",
+    ];
+    let vortex_scalars = [
+        "vortex_core_state",
+        "vortex_core_local_energy",
+        "vortex_core_x_m",
+        "vortex_core_y_m",
+        "vortex_core_polarity",
+        "vortex_core_chirality",
+        "vortex_core_radius_m",
     ];
     let mut seen = BTreeSet::new();
 
@@ -809,11 +913,28 @@ pub(crate) fn validate_executable_outputs(
             | OutputIR::ScalarResolvedAuto { name, .. } => {
                 if !allowed_scalars.contains(&name.as_str())
                     && !mechanical_scalars.contains(&name.as_str())
+                    && !mtj_electrical_scalars.contains(&name.as_str())
+                    && !spin_diode_scalars.contains(&name.as_str())
+                    && !vortex_scalars.contains(&name.as_str())
                     && !(enable_regional_field_drive && name == "E_drive")
                 {
                     errors.push(format!(
-                        "scalar output '{}' is not executable in the current executable path; allowed scalars are E_ex, E_demag, E_ext, E_ani, E_dmi, E_mel, E_total, time, step, solver_dt, mx, my, mz, max_dm_dt, and max_h_eff",
+                        "scalar output '{}' is not executable in the current executable path; allowed scalars are E_ex, E_demag, E_ext, E_ani, E_dmi, E_mel, E_total, time, step, solver_dt, mx, my, mz, max_dm_dt, max_h_eff, and enabled MTJ/vortex observables",
                         name
+                    ));
+                } else if mtj_electrical_scalars.contains(&name.as_str())
+                    && !enable_mtj_electrical
+                {
+                    errors.push(format!(
+                        "scalar output '{name}' requires an enabled TunnelBarrierInterface on multilayer FDM FP64"
+                    ));
+                } else if spin_diode_scalars.contains(&name.as_str()) && !enable_spin_diode {
+                    errors.push(format!(
+                        "scalar output '{name}' requires an enabled TunnelBarrierInterface with an RF ExternalCircuit or RfFrequencySweep on multilayer FDM FP64"
+                    ));
+                } else if vortex_scalars.contains(&name.as_str()) && !enable_vortex_core {
+                    errors.push(format!(
+                        "scalar output '{name}' requires a magnetic multilayer FDM lane"
                     ));
                 } else if name == "E_ex" && !enable_exchange {
                     errors.push("scalar output 'E_ex' requires Exchange()".to_string());

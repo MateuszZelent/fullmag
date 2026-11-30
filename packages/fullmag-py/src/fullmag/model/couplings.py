@@ -158,6 +158,7 @@ class CouplingRegistry:
         *,
         J1: float,
         J2: float | None = None,
+        surface_selector: object | None = None,
         coupling_id: str | None = None,
         enabled: bool = True,
         capability_policy: str = "require_runtime",
@@ -168,10 +169,12 @@ class CouplingRegistry:
         }
         if J2 is not None:
             parameters["j2"] = require_finite(float(J2), "J2")
+        resolved_source = _resolve_surface_coupling_endpoint(source, surface_selector)
+        resolved_target = _resolve_surface_coupling_endpoint(target, surface_selector)
         return self._surface_coupling(
             "interlayer_exchange",
-            source,
-            target,
+            resolved_source,
+            resolved_target,
             J1=J1,
             parameters=parameters,
             coupling_id=coupling_id,
@@ -259,12 +262,101 @@ def _normalize_choice(value: str, allowed: set[str], name: str) -> str:
     return normalized
 
 
+@dataclass(frozen=True, slots=True)
+class InterlayerExchangeCoupling:
+    """Authoring object for bilinear + biquadratic interlayer exchange (§3.2)."""
+
+    source: object
+    target: object
+    J1: float
+    J2: float = 0.0
+    surface_selector: object = "auto_facing"
+    id: str | None = None
+    enabled: bool = True
+    capability_policy: str = "require_runtime"
+
+    def to_coupling(self) -> Coupling:
+        resolved_source = _resolve_surface_coupling_endpoint(self.source, self.surface_selector)
+        resolved_target = _resolve_surface_coupling_endpoint(self.target, self.surface_selector)
+        parameters: dict[str, object] = {
+            "kind": "interlayer_exchange",
+            "j1": require_finite(float(self.J1), "J1"),
+            "j2": require_finite(float(self.J2), "J2"),
+        }
+        return Coupling(
+            coupling_id=self.id or _default_coupling_id("interlayer_exchange", resolved_source, resolved_target),
+            kind="interlayer_exchange",
+            source=resolved_source,
+            target=resolved_target,
+            enabled=bool(self.enabled),
+            parameters=parameters,
+            capability_policy=self.capability_policy,
+        )
+
+    def to_ir(self) -> dict[str, object]:
+        coupling = self.to_coupling()
+        return {
+            "id": coupling.coupling_id,
+            "schema_version": "mtj_interlayer_exchange.v1",
+            "formula_version": "interlayer_exchange_bilinear_biquadratic.fullmag.v1",
+            "surface_selector": {
+                "kind": "multilayer_face_pair",
+                "lower_object_id": coupling.source.payload["object"],
+                "upper_object_id": coupling.target.payload["object"],
+                "axis": "z",
+            },
+            "J1": float(self.J1),
+            "J2": float(self.J2),
+            "enabled": bool(self.enabled),
+        }
+
+
+def _resolve_surface_coupling_selector_str(selector: object) -> str:
+    if isinstance(selector, str):
+        return _normalize_surface_selector(selector)
+    kind = getattr(selector, "kind", None)
+    if kind == "box_face":
+        return _normalize_surface_selector(str(getattr(selector, "face")))
+    if kind == "axial_cap":
+        return _normalize_surface_selector(str(getattr(selector, "cap")))
+    if kind == "interface_marker":
+        return _normalize_surface_selector(f"marker:{getattr(selector, 'marker_name')}")
+    if kind == "multilayer_face_pair":
+        return "auto_facing"
+    raise TypeError(f"unsupported surface_selector {selector!r}")
+
+
+def _resolve_surface_coupling_endpoint(value: object, surface_selector: object | None) -> CouplingEndpoint:
+    if isinstance(value, CouplingEndpoint):
+        return value
+    if surface_selector is None:
+        return resolve_coupling_endpoint(value)
+    base = resolve_coupling_endpoint(value)
+    if base.payload.get("kind") == "surface":
+        return base
+    object_name = base.payload.get("object")
+    if not isinstance(object_name, str) or not object_name.strip():
+        raise ValueError("surface coupling endpoint must reference a magnetic object")
+    return CouplingEndpoint.surface(
+        object_name,
+        _resolve_surface_coupling_selector_str(surface_selector),
+    )
+
+
 def _normalize_surface_selector(value: str) -> str:
-    selector = require_non_empty(value, "selector").strip().lower()
-    allowed = {"top", "bottom", "left", "right", "front", "back"}
-    if selector not in allowed:
-        raise ValueError(f"surface selector must be one of {sorted(allowed)!r}, got {value!r}")
-    return selector
+    raw = require_non_empty(value, "selector").strip()
+    lowered = raw.lower()
+    allowed = {"top", "bottom", "left", "right", "front", "back", "auto_facing"}
+    if lowered in allowed:
+        return lowered
+    if lowered.startswith("marker:"):
+        marker_name = raw.split(":", 1)[1].strip()
+        if not marker_name:
+            raise ValueError("marker surface selector must include non-empty marker name")
+        return f"marker:{marker_name}"
+    raise ValueError(
+        f"surface selector must be one of {sorted(allowed)!r} or 'marker:<name>', got {value!r}"
+    )
 
 
 def _default_coupling_id(
@@ -285,4 +377,10 @@ def _endpoint_label(endpoint: CouplingEndpoint) -> str:
     return str(payload["object"])
 
 
-__all__ = ["Coupling", "CouplingEndpoint", "CouplingRegistry", "resolve_coupling_endpoint"]
+__all__ = [
+    "Coupling",
+    "CouplingEndpoint",
+    "CouplingRegistry",
+    "InterlayerExchangeCoupling",
+    "resolve_coupling_endpoint",
+]

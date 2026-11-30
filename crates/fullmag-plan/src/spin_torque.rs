@@ -189,6 +189,18 @@ pub(crate) fn has_active_spin_torque_modules(problem: &ProblemIR) -> Result<bool
     executable_spin_torque_modules(problem).map(|modules| !modules.is_empty())
 }
 
+/// True when all active spin-torque modules are `InterfaceCpp` entries
+/// bound to an MTJ multilayer tunnel barrier.
+pub(crate) fn has_only_mtj_interface_cpp_spin_torque_modules(
+    problem: &ProblemIR,
+) -> Result<bool, PlanError> {
+    let modules = executable_spin_torque_modules(problem)?;
+    Ok(!modules.is_empty()
+        && modules
+            .iter()
+            .all(|module| matches!(module, SpinTorqueModuleIR::InterfaceCpp { .. })))
+}
+
 pub(crate) fn resolve_legacy_spin_torque(
     problem: &ProblemIR,
     lane: SpinTorqueExecutableLane,
