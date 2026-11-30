@@ -163,6 +163,21 @@ field-solve declaration is not a stage action: a dedicated stage-first workflow 
 explicitly. A source spectrum is not evidence of an excited magnetization wavevector response; that
 requires a separate magnetization analysis.
 
+### Multilayer MTJ interface and circuit collections
+
+Containers and identifiers are dimensionless ($1$); physical parameters of nested MTJ interface and
+circuit objects retain their declared SI units ($\mathrm{J\,m^{-2}}$, $\mathrm{J\,V^{-1}\,m^{-1}}$,
+$\Omega\,\mathrm{m^2}$, $\Omega$, $\mathrm{F}$, $\mathrm{H}$, $\mathrm{A}$, $\mathrm{V}$, $\mathrm{Hz}$).
+Authoring in `Problem` preserves requested intent separately from planner capability resolution and
+does not imply execution on unsupported lanes.
+
+| Python | Type | Default | SI | Construction validation | Meaning | Support | ProblemIR |
+|---|---|---|---|---|---|---|---|
+| `Problem.exchange_bias_interfaces` | `Sequence[ExchangeBiasInterface]` | `()` | $1$ | ExchangeBiasInterface entries; unique id within collection; target_object_id must match a magnet | interfacial unidirectional exchange-bias pinning modules | shared FDM/FEM CPU/GPU authoring; execution follows explicit multilayer FDM FP64 capabilities | `exchange_bias_interfaces` |
+| `Problem.interfacial_anisotropies` | `Sequence[InterfacialAnisotropy]` | `()` | $1$ | InterfacialAnisotropy entries; unique id within collection; target_object_id must match a magnet | interfacial PMA and optional VCMA surface anisotropy modules | shared FDM/FEM CPU/GPU authoring; execution follows explicit multilayer FDM FP64 capabilities | `interfacial_anisotropies` |
+| `Problem.tunnel_barriers` | `Sequence[TunnelBarrierInterface]` | `()` | $1$ | TunnelBarrierInterface entries; unique id within collection | sharp MgO tunnel-barrier conductance, torkance, and breakdown modules | shared FDM/FEM CPU/GPU authoring; execution follows explicit multilayer FDM FP64 capabilities | `tunnel_barriers` |
+| `Problem.external_circuits` | `Sequence[ExternalCircuit]` | `()` | $1$ | ExternalCircuit entries; unique id within collection; tunnel_barrier_id references an authored barrier | lumped external circuit, bias-tee, RF generator, and field-line coupling modules | shared FDM/FEM CPU/GPU authoring; execution follows explicit multilayer FDM FP64 capabilities | `external_circuits` |
+
 ### Physics graph (`PhysicsGraph` and `build_physics_graph`)
 
 `packages/fullmag-py/src/fullmag/model/physics_scope.py` exposes the deterministic multiphysics

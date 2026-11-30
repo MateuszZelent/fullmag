@@ -19407,9 +19407,74 @@
               "null"
             ]
           },
+          "mtj_breakdown_ratio": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "mtj_conductance_s": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "mtj_current_a": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "mtj_joule_power_w": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "mtj_resistance_ohm": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "mtj_tmr": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "mtj_voltage_v": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "parent_branch_id": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "per_layer_m_avg": {
+            "additionalProperties": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": [
+              "object",
               "null"
             ]
           },
@@ -19527,6 +19592,54 @@
           "terminal_settle_reason": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "vortex_core_chirality": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vortex_core_local_energy_j": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_core_polarity": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "vortex_core_radius_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_core_x_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_core_y_m": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "vortex_multi_core_detected": {
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -23746,7 +23859,20 @@
           "spin_potential",
           "spin_current_tensor",
           "torque_stt",
-          "torque_sot"
+          "torque_sot",
+          "mtj_resistance",
+          "mtj_conductance",
+          "mtj_voltage",
+          "mtj_current",
+          "mtj_tmr",
+          "mtj_joule_power",
+          "mtj_breakdown_ratio",
+          "spin_diode_rectified_voltage",
+          "spin_diode_in_phase",
+          "spin_diode_quadrature",
+          "spin_diode_sensitivity",
+          "vortex_core_state",
+          "vortex_core_local_energy"
         ],
         "type": "string"
       },
