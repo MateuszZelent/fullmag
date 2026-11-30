@@ -59,11 +59,20 @@ bool rk_rhs_allows_fsal_reuse(const fullmag::fem::Context &ctx)
     if (ctx.thermal_brown.temperature > 0.0) {
         return false;
     }
-    // Stage callbacks receive a stage identity and may carry mutable source
-    // state. Without a separate query-only revision endpoint, reusing their
-    // last-stage RHS across accepted-step boundaries would be speculative.
+    // Stage callbacks publish a nonzero source_state_revision when their
+    // realization is a deterministic function of (m, t).  A zero revision
+    // is the conservative sentinel for uninitialized, mutable, or
+    // discontinuous callback state and disables FSAL reuse.
     if (ctx.oersted.has_stage_callback || ctx.stage_transport.has_stage_callback) {
-        return false;
+        const bool oersted_allows =
+            !ctx.oersted.has_stage_callback ||
+            ctx.oersted.stage_source_state_revision != 0u;
+        const bool transport_allows =
+            !ctx.stage_transport.has_stage_callback ||
+            ctx.stage_transport.stage_source_state_revision != 0u;
+        if (!oersted_allows || !transport_allows) {
+            return false;
+        }
     }
     if (ctx.cpu_mechanics != nullptr && ctx.cpu_mechanics->active) {
         return false;
@@ -913,8 +922,17 @@ bool context_step_explicit_rk_mfem(
             // the next-step FSAL gate. Callback realizations are stage-identity
             // and mutable-source aware; they require an explicit endpoint
             // evaluation instead of assuming the last stage is reusable.
-            validity.dynamic_sources = validity.time && !ctx.oersted.has_stage_callback;
-            validity.transport = validity.time && !ctx.stage_transport.has_stage_callback;
+            // When a stage callback participates in the revision protocol
+            // (nonzero stage_source_state_revision), the endpoint field is
+            // deterministically reusable as long as the state m matches the
+            // last-stage sample.  A zero revision is the legacy unknown
+            // sentinel requiring a full refresh.
+            validity.dynamic_sources = validity.time &&
+                (!ctx.oersted.has_stage_callback ||
+                 ctx.oersted.stage_source_state_revision != 0);
+            validity.transport = validity.time &&
+                (!ctx.stage_transport.has_stage_callback ||
+                 ctx.stage_transport.stage_source_state_revision != 0);
             validity.projection = validity.state;
             final_stage_cache_valid = validity.valid();
         }
@@ -930,7 +948,10 @@ bool context_step_explicit_rk_mfem(
             return false;
         }
 
-        if (tab.fsal && fsal_reuse_allowed && final_stage_cache_valid) {
+        // Re-check rk_rhs_allows_fsal_reuse(ctx) after stage evaluations have
+        // populated stage_source_state_revision so Step 1 can already seed
+        // FSAL for Step 2 when callbacks publish a nonzero revision.
+        if (tab.fsal && rk_rhs_allows_fsal_reuse(ctx) && final_stage_cache_valid) {
             std::swap(ws.k[0], ws.k[tab.stages - 1]);
             ws.fsal_valid = true;
         } else {

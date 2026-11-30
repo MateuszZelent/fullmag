@@ -12,8 +12,10 @@
 #include "gpu/cuda/exchange/exchange_state.hpp"
 #include "gpu/cuda/fields/field_buffer_state.hpp"
 #include "gpu/cuda/integrators/rk/rk_workspace_state.hpp"
+#include "gpu/cuda/interactions/dmi/dmi_csr_state.hpp"
 #include "gpu/cuda/interactions/local_interaction_workspace_state.hpp"
 #include "gpu/cuda/interactions/magnetoelastic/magnetoelastic_state.hpp"
+#include "gpu/cuda/interactions/stt/stt_kernels.hpp"
 #include "gpu/cuda/materials/material_state.hpp"
 #include "gpu/cuda/mesh/mesh_geometry_state.hpp"
 #include "gpu/cuda/mesh/mesh_metrics_state.hpp"
@@ -36,6 +38,39 @@ namespace fullmag::fem {
 
 struct Context;
 
+struct FemGpuSlonczewskiThicknessCache {
+    bool valid = false;
+    uint64_t mesh_nodes = 0;
+    const double *coords_ptr = nullptr;
+    size_t coords_len = 0;
+    const uint8_t *mask_ptr = nullptr;
+    size_t mask_len = 0;
+    double first_coord_x = 0.0;
+    double first_coord_y = 0.0;
+    double first_coord_z = 0.0;
+    double last_coord_x = 0.0;
+    double last_coord_y = 0.0;
+    double last_coord_z = 0.0;
+    double hmax = 0.0;
+    double axis_x = 0.0;
+    double axis_y = 0.0;
+    double axis_z = 0.0;
+    double thickness = 0.0;
+    uint64_t compute_count = 0;
+};
+
+struct FemGpuRegionalDriveCacheState {
+    bool valid = false;
+    bool all_constant = false;
+    const void *descs_ptr = nullptr;
+    uint64_t drive_count = 0;
+    uint64_t cached_nodes = 0;
+    uint64_t upload_generation = 0;
+    double stage_start_time_s = 0.0;
+    double evaluation_time_s = 0.0;
+    uint64_t kernel_launches = 0;
+};
+
 struct FemGpuState {
     FemGpuLifecycleDeviceState lifecycle{};
     FemGpuResidencyDeviceState residency{};
@@ -45,6 +80,8 @@ struct FemGpuState {
 
     FemGpuDemagPoissonDeviceState demag_poisson{};
     LegacyGpuExchangeDeviceState legacy_exchange{};
+    FemGpuDmiCsrDeviceState dmi_csr{};
+    FemGpuZhangLiStencilState zhang_li_stencil{};
     FemGpuFieldBufferDeviceState fields{};
     FemGpuPackedFieldDownloadDeviceState packed_field_download{};
     FemGpuRkWorkspaceDeviceState rk{};
@@ -56,6 +93,10 @@ struct FemGpuState {
     FemGpuMeshRegionDeviceState mesh_regions{};
     FemGpuReductionWorkspaceDeviceState reductions{};
     FemGpuRelaxationDeviceState relaxation{};
+    uint64_t demag_predictor_invalidation_epoch = 0;
+    mutable FemGpuSlonczewskiThicknessCache slonczewski_thickness_cache{};
+    mutable FemGpuRegionalDriveCacheState regional_drive_cache{};
+    mutable std::vector<double> host_download_scratch{};
 };
 
 uint32_t gpu_state_stage_count(fullmag_fem_integrator integrator);
@@ -84,10 +125,25 @@ bool gpu_state_upload_magnetization_aos(
     TransferAudit &audit,
     std::string &error);
 
+bool gpu_state_upload_magnetization_aos_packed(
+    FemGpuState &state,
+    const double *m_xyz,
+    uint64_t len,
+    TransferAudit &audit,
+    void *raw_stream,
+    std::string &error);
+
 bool gpu_state_download_magnetization_aos(
     FemGpuState &state,
     std::vector<double> &out_m_xyz,
     TransferAudit &audit,
+    std::string &error);
+
+bool gpu_state_download_magnetization_aos_packed(
+    FemGpuState &state,
+    std::vector<double> &out_m_xyz,
+    TransferAudit &audit,
+    void *raw_stream,
     std::string &error);
 
 bool gpu_state_download_component_aos(
@@ -185,6 +241,14 @@ bool gpu_state_upload_runtime_coefficients(
 
 /* Upload the optional canonical Slonczewski target-node mask. */
 bool gpu_state_upload_stt_target_mask(
+    FemGpuState &state,
+    const uint8_t *active_node_mask,
+    uint64_t active_node_mask_len,
+    TransferAudit &audit,
+    std::string &error);
+
+/* Upload the optional canonical prescribed-SOT target-node mask. */
+bool gpu_state_upload_sot_target_mask(
     FemGpuState &state,
     const uint8_t *active_node_mask,
     uint64_t active_node_mask_len,

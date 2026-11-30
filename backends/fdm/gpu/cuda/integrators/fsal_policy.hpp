@@ -61,8 +61,8 @@ inline FsalReuseDecision rhs_allows_fsal_reuse(const FsalReuseInput &input) {
         return {false, FULLMAG_FDM_FSAL_INVALIDATION_UNKNOWN_IDENTITY};
     if (input.cached.accepted_state_revision != input.requested.accepted_state_revision)
         return {false, FULLMAG_FDM_FSAL_INVALIDATION_STATE_MISMATCH};
-    if (input.cached.accepted_time_bits != input.requested.accepted_time_bits ||
-        input.cached.accepted_dt_bits != input.requested.accepted_dt_bits)
+    // F(t_n, m_n) depends on accepted time t_n and state m_n, not on the next candidate dt.
+    if (input.cached.accepted_time_bits != input.requested.accepted_time_bits)
         return {false, FULLMAG_FDM_FSAL_INVALIDATION_TIME_MISMATCH};
     if (input.cached.source_revision != input.requested.source_revision)
         return {false, FULLMAG_FDM_FSAL_INVALIDATION_SOURCE_MISMATCH};
@@ -102,13 +102,27 @@ inline FsalEndpointIdentity context_cached_fsal_identity(const Context &ctx) {
             ctx.fsal_integrator_identity, ctx.fsal_precision_identity};
 }
 
+inline bool context_has_fsal_waveform_discontinuity(const Context &ctx) {
+    // Smooth sinusoidal Oersted (kind == 1) is continuous across step boundaries;
+    // pulse or unknown time-dependent Oersted waveforms may jump discontinuously.
+    const bool discontinuous_oersted =
+        ctx.oersted_time_dep_kind != 0 && ctx.oersted_time_dep_kind != 1;
+    return discontinuous_oersted ||
+           ctx.regional_field_drive_has_discontinuity ||
+           ctx.gpu_transport_rhs.active ||
+           !ctx.slonczewski_time_program.empty();
+}
+
+inline bool context_can_stage_fsal(const Context &ctx) {
+    return ctx.temperature <= 0.0 &&
+           !context_has_fsal_waveform_discontinuity(ctx);
+}
+
 inline FsalReuseDecision rhs_allows_fsal_reuse(const Context &ctx, double dt) {
     FsalReuseInput input;
     input.cache_valid = ctx.fsal_valid;
     input.temperature = ctx.temperature;
-    input.waveform_discontinuity = ctx.oersted_time_dep_kind != 0 ||
-                                   ctx.gpu_transport_rhs.active ||
-                                   !ctx.slonczewski_time_program.empty();
+    input.waveform_discontinuity = context_has_fsal_waveform_discontinuity(ctx);
     input.cached = context_cached_fsal_identity(ctx);
     input.requested = context_current_fsal_identity(ctx, dt);
     return rhs_allows_fsal_reuse(input);
@@ -181,8 +195,7 @@ inline void context_note_field_source_revision_change(Context &ctx) {
 }
 
 inline void context_stage_pending_fsal(Context &ctx, double dt) {
-    if (ctx.temperature > 0.0 || ctx.oersted_time_dep_kind != 0 ||
-        ctx.gpu_transport_rhs.active) {
+    if (!context_can_stage_fsal(ctx)) {
         ctx.fsal_valid = false;
         ctx.fsal_pending = false;
         return;

@@ -1,0 +1,406 @@
+{
+  "document": {
+    "path": "docs/physics/1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Zero-thickness interface operators for J1/J2, ExchangeBiasInterface, InterfacialAnisotropy, Voronoi fields, and touching swept Cone prism6 stacks (mixed_certificate_v3) are planned for Milestone 2/3."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Requires Milestone 2/3 device-resident CUDA interface kernels and mixed_certificate_v3 FEM GPU lowering without CPU fallback."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "plan_fdm_multilayer rejects couplings and spatial fields; Rkky/InterlayerExchange, ExchangeBiasInterface, InterfacialAnisotropy, and Voronoi fields fail closed pending Milestone 1/3."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "CUDA multilayer convolution exists for bare demag, but interlayer couplings, exchange bias, iPMA/VCMA, Voronoi fields, and two_d_stack qualification await Milestone 1/3."
+    }
+  ],
+  "symbols": [
+    {"id": "m_pair", "latex": "\\mathbf{m}_1, \\mathbf{m}_2", "meaning": "Unit magnetization vectors in coupled ferromagnetic layers $1$ and $2$", "si_unit": "1"},
+    {"id": "m", "latex": "\\mathbf{m}", "meaning": "Local unit magnetization vector $\\mathbf{M}/M_s$", "si_unit": "1"},
+    {"id": "Ms", "latex": "M_s, M_{s,1}, M_{s,2}", "meaning": "Saturation magnetization in local, layer-$1$, and layer-$2$ ferromagnetic domains", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "Ms_grain", "latex": "\\bar{M}_s, M_{s,k}", "meaning": "Mean and grain-$k$ saturation magnetization in a Voronoi polycrystalline domain", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "mu0", "latex": "\\mu_0", "meaning": "Vacuum magnetic permeability ($4\\pi \\times 10^{-7}$)", "si_unit": "\\mathrm{H\\,m^{-1}}"},
+    {"id": "gamma0", "latex": "\\gamma_0", "meaning": "Reduced gyromagnetic ratio $\\mu_0 \\gamma_e$", "si_unit": "\\mathrm{m\\,A^{-1}\\,s^{-1}}"},
+    {"id": "E_iec", "latex": "E_{\\mathrm{IEC}}", "meaning": "Interlayer exchange coupling energy across spacer interface $\\Gamma_{12}$", "si_unit": "\\mathrm{J}"},
+    {"id": "J1", "latex": "J_1", "meaning": "Bilinear interlayer exchange coupling constant ($J_1 < 0$ AFM, $J_1 > 0$ FM)", "si_unit": "\\mathrm{J\\,m^{-2}}"},
+    {"id": "J2", "latex": "J_2", "meaning": "Biquadratic interlayer exchange coupling constant ($J_2 < 0$ favors $90^\\circ$)", "si_unit": "\\mathrm{J\\,m^{-2}}"},
+    {"id": "Gamma12", "latex": "\\Gamma_{12}", "meaning": "Oriented spacer interface separating ferromagnetic layers $1$ and $2$", "si_unit": "\\mathrm{m^2}"},
+    {"id": "dSdV", "latex": "dS, dV", "meaning": "Surface area and volume integration measures", "si_unit": "\\mathrm{m^2}, \\mathrm{m^3}"},
+    {"id": "t_layers", "latex": "t_1, t_2, t_F", "meaning": "Homogenized adjacent ferromagnetic layer or boundary-cell thicknesses", "si_unit": "\\mathrm{m}"},
+    {"id": "H_iec", "latex": "\\mathbf{H}_{\\mathrm{IEC},1}, \\mathbf{H}_{\\mathrm{IEC},2}", "meaning": "Interlayer exchange effective magnetic fields on layers $1$ and $2$", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "E_eb", "latex": "E_{\\mathrm{eb}}", "meaning": "Interfacial exchange-bias energy on $\\Gamma_{\\mathrm{AF/FM}}$", "si_unit": "\\mathrm{J}"},
+    {"id": "J_eb", "latex": "J_{\\mathrm{eb}}", "meaning": "Interfacial unidirectional exchange-bias energy density ($J_{\\mathrm{eb}} \\ge 0$)", "si_unit": "\\mathrm{J\\,m^{-2}}"},
+    {"id": "K_rot", "latex": "K_{\\mathrm{rot}}", "meaning": "Interfacial rotatable/uniaxial anisotropy energy density ($K_{\\mathrm{rot}} \\ge 0$)", "si_unit": "\\mathrm{J\\,m^{-2}}"},
+    {"id": "u_eb", "latex": "\\hat{\\mathbf{u}}_{\\mathrm{eb}}", "meaning": "Unit exchange-bias pinning direction vector", "si_unit": "1"},
+    {"id": "Gamma_af", "latex": "\\Gamma_{\\mathrm{AF/FM}}", "meaning": "Antiferromagnet/ferromagnet pinning interface", "si_unit": "\\mathrm{m^2}"},
+    {"id": "H_eb", "latex": "\\mathbf{H}_{\\mathrm{eb},1}", "meaning": "Exchange-bias effective magnetic field acting on pinned layer FM1", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "e_mauri", "latex": "e_{\\mathrm{Mauri}}", "meaning": "Mauri partial AF domain-wall areal energy density", "si_unit": "\\mathrm{J\\,m^{-2}}"},
+    {"id": "J_int", "latex": "J_{\\mathrm{int}}", "meaning": "Direct AF/FM interfacial exchange coupling in the Mauri model", "si_unit": "\\mathrm{J\\,m^{-2}}"},
+    {"id": "sigma_dw", "latex": "\\sigma_{\\mathrm{DW}}", "meaning": "Antiferromagnetic domain-wall areal energy density $2\\sqrt{A_{\\mathrm{AF}} K_{\\mathrm{AF}}}$", "si_unit": "\\mathrm{J\\,m^{-2}}"},
+    {"id": "angles_af", "latex": "\\theta_1, \\beta_{\\mathrm{AF}}", "meaning": "In-plane azimuth angles of FM1 magnetization and interfacial AF Néel vector", "si_unit": "\\mathrm{rad}"},
+    {"id": "B_sf", "latex": "B, B_{\\mathrm{SF},\\pm}", "meaning": "Easy-axis magnetic flux density $\\mu_0 H$ and positive/negative SAF spin-flop fields", "si_unit": "\\mathrm{T}"},
+    {"id": "B_eb_ex", "latex": "B_{\\mathrm{eb}}, B_{\\mathrm{ex}}", "meaning": "Characteristic SAF exchange-bias field $J_{\\mathrm{eb}}/m^{\\mathrm{2D}}$ and RKKY field $|J_1|/m^{\\mathrm{2D}}$", "si_unit": "\\mathrm{T}"},
+    {"id": "E_ipma", "latex": "E_{\\mathrm{iPMA+VCMA}}", "meaning": "Interfacial perpendicular magnetic anisotropy plus VCMA energy", "si_unit": "\\mathrm{J}"},
+    {"id": "Ks0", "latex": "K_{s,0}", "meaning": "Zero-field interfacial perpendicular magnetic anisotropy density", "si_unit": "\\mathrm{J\\,m^{-2}}"},
+    {"id": "xi_vcma", "latex": "\\xi_{\\mathrm{VCMA}}", "meaning": "Linear voltage-controlled magnetic anisotropy coefficient", "si_unit": "\\mathrm{J\\,V^{-1}\\,m^{-1}}"},
+    {"id": "E_mgo", "latex": "E_{\\mathrm{MgO}}", "meaning": "Normal electric field across the MgO tunnel barrier ($\\Delta\\Phi / t_{\\mathrm{MgO}}$)", "si_unit": "\\mathrm{V\\,m^{-1}}"},
+    {"id": "dPhi", "latex": "\\Delta\\Phi", "meaning": "Local electrostatic potential jump across MgO ($\\Phi^- - \\Phi^+$ along $\\hat{\\mathbf{n}}$)", "si_unit": "\\mathrm{V}"},
+    {"id": "t_mgo", "latex": "t_{\\mathrm{MgO}}", "meaning": "Nominal MgO tunnel barrier thickness for VCMA electric-field conversion", "si_unit": "\\mathrm{m}"},
+    {"id": "n_hat", "latex": "\\hat{\\mathbf{n}}", "meaning": "Oriented unit interface normal ($\\mathrm{RL} \\to \\mathrm{FL}$, $+\\hat{\\mathbf{z}}$ in `VPW34-TJ8562`)", "si_unit": "1"},
+    {"id": "Gamma_mgo", "latex": "\\Gamma_{\\mathrm{MgO}}", "meaning": "Oriented tunnel-barrier interface", "si_unit": "\\mathrm{m^2}"},
+    {"id": "H_ipma", "latex": "\\mathbf{H}_{\\mathrm{iPMA+VCMA}}", "meaning": "Homogenized interfacial PMA and VCMA effective magnetic field", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "delta_M", "latex": "\\delta_M", "meaning": "Relative standard deviation of per-grain saturation magnetization", "si_unit": "1"},
+    {"id": "xi_k", "latex": "\\xi_k", "meaning": "Standard normal zero-mean unit-variance per-grain random variate", "si_unit": "1"},
+    {"id": "A_ex", "latex": "A_{\\mathrm{ex}}, A_{\\mathrm{ex,gb}}", "meaning": "Intragranular and intergranular exchange stiffness constants", "si_unit": "\\mathrm{J\\,m^{-1}}"},
+    {"id": "eta_gb", "latex": "\\eta_{\\mathrm{gb}}", "meaning": "Dimensionless intergranular exchange stiffness multiplier ($\\eta_{\\mathrm{gb}} \\in [0, 1]$)", "si_unit": "1"},
+    {"id": "l_ex", "latex": "\\ell_{\\mathrm{ex}}", "meaning": "Magnetostatic exchange length $\\sqrt{2 A_{\\mathrm{ex}}/(\\mu_0 M_s^2)}$", "si_unit": "\\mathrm{m}"},
+    {"id": "Omega1", "latex": "\\Omega_1", "meaning": "Ferromagnetic subdomain volume of layer $1$", "si_unit": "\\mathrm{m^3}"},
+    {"id": "v_test", "latex": "\\mathbf{v}", "meaning": "Vector finite-element test function in $[H^1(\\Omega_1)]^3$", "si_unit": "1"},
+    {"id": "H_surf", "latex": "\\mathbf{H}_{\\mathrm{surf},1}", "meaning": "Combined interfacial effective field on layer $1$ in the FEM weak form", "si_unit": "\\mathrm{A\\,m^{-1}}"}
+  ],
+  "sources": [
+    {
+      "id": "py-coupling-registry",
+      "path": "packages/fullmag-py/src/fullmag/model/couplings.py",
+      "symbol": "class CouplingRegistry",
+      "responsibility": "Public registry exposing rkky and interlayer_exchange constructors.",
+      "evidence_status": "implemented_authoring_only"
+    },
+    {
+      "id": "py-interlayer-exchange",
+      "path": "packages/fullmag-py/src/fullmag/model/couplings.py",
+      "symbol": "interlayer_exchange",
+      "responsibility": "Python constructor for bilinear J1 and biquadratic J2 interlayer exchange.",
+      "evidence_status": "implemented_authoring_only"
+    },
+    {
+      "id": "ir-coupling-kind",
+      "path": "crates/fullmag-ir/src/model.rs",
+      "symbol": "CouplingKindIR",
+      "responsibility": "ProblemIR enum holding Exchange, Rkky, and InterlayerExchange.",
+      "evidence_status": "implemented_ir_only"
+    },
+    {
+      "id": "ir-material-field",
+      "path": "crates/fullmag-ir/src/model.rs",
+      "symbol": "MaterialParameterFieldIR",
+      "responsibility": "ProblemIR enum for spatial material parameter fields.",
+      "evidence_status": "implemented_ir_only"
+    },
+    {
+      "id": "plan-coupling-gate",
+      "path": "crates/fullmag-plan/src/validate.rs",
+      "symbol": "region_coupling_is_executable_for_backend",
+      "responsibility": "Fail-closed planner gate for Rkky and InterlayerExchange.",
+      "evidence_status": "verified_fail_closed"
+    },
+    {
+      "id": "plan-fdm-multilayer",
+      "path": "crates/fullmag-plan/src/fdm.rs",
+      "symbol": "plan_fdm_multilayer",
+      "responsibility": "Multilayer FDM planner admission boundary.",
+      "evidence_status": "verified_fail_closed"
+    },
+    {
+      "id": "fdm-shifted-kernel",
+      "path": "crates/fullmag-fdm-demag/src/shifted_kernel.rs",
+      "symbol": "compute_shifted_kernel_pair",
+      "responsibility": "Shifted Newell demag kernel for variable-dz multilayer stacks.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "py-cone-geometry",
+      "path": "packages/fullmag-py/src/fullmag/model/geometry.py",
+      "symbol": "class Cone",
+      "responsibility": "Conical frustum geometry primitive for tapered MTJ pillars.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "fem-swept-classifier",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_swept.py",
+      "symbol": "classify_sweepability",
+      "responsibility": "Thin-film swept-prism classifier to extend to tapered Cone stacks.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "contract-iec",
+      "path": "docs/physics/1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md",
+      "symbol": "DOC-ANCHOR:mtj-1010-interlayer-exchange-contract",
+      "responsibility": "Normative bilinear and biquadratic interlayer exchange contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "contract-eb",
+      "path": "docs/physics/1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md",
+      "symbol": "DOC-ANCHOR:mtj-1010-exchange-bias-contract",
+      "responsibility": "Normative IrMn exchange-bias (EB-1/2/3) and SAF spin-flop contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "contract-ipma-vcma",
+      "path": "docs/physics/1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md",
+      "symbol": "DOC-ANCHOR:mtj-1010-interfacial-pma-vcma-contract",
+      "responsibility": "Normative interfacial PMA and linear VCMA surface operator contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "contract-voronoi",
+      "path": "docs/physics/1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md",
+      "symbol": "DOC-ANCHOR:mtj-1010-voronoi-granular-contract",
+      "responsibility": "Normative deterministic Voronoi polycrystalline pinning field contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "contract-swept-mesh",
+      "path": "docs/physics/1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md",
+      "symbol": "DOC-ANCHOR:mtj-1010-swept-frustum-mesh-contract",
+      "responsibility": "Normative mixed_certificate_v3 swept conical prism6 and variable-dz FDM contract.",
+      "evidence_status": "planned_contract"
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-1010-iec-energy",
+      "symbols": ["E_iec", "J1", "J2", "m_pair", "Gamma12", "dSdV"],
+      "sources": ["py-interlayer-exchange", "ir-coupling-kind", "contract-iec"]
+    },
+    {
+      "id": "eq-1010-iec-field",
+      "symbols": ["H_iec", "J1", "J2", "m_pair", "mu0", "Ms", "t_layers"],
+      "sources": ["plan-coupling-gate", "contract-iec"]
+    },
+    {
+      "id": "eq-1010-eb-energy",
+      "symbols": ["E_eb", "J_eb", "K_rot", "m_pair", "u_eb", "Gamma_af", "dSdV"],
+      "sources": ["contract-eb"]
+    },
+    {
+      "id": "eq-1010-eb-field",
+      "symbols": ["H_eb", "J_eb", "K_rot", "m_pair", "u_eb", "mu0", "Ms", "t_layers"],
+      "sources": ["contract-eb"]
+    },
+    {
+      "id": "eq-1010-eb-mauri",
+      "symbols": ["e_mauri", "J_int", "sigma_dw", "angles_af"],
+      "sources": ["contract-eb"]
+    },
+    {
+      "id": "eq-1010-saf-spinflop",
+      "symbols": ["B_sf", "B_eb_ex"],
+      "sources": ["contract-eb", "contract-iec"]
+    },
+    {
+      "id": "eq-1010-ipma-vcma",
+      "symbols": ["E_ipma", "Ks0", "xi_vcma", "E_mgo", "dPhi", "t_mgo", "m", "n_hat", "Gamma_mgo", "dSdV", "H_ipma", "mu0", "Ms", "t_layers"],
+      "sources": ["contract-ipma-vcma"]
+    },
+    {
+      "id": "eq-1010-voronoi-fields",
+      "symbols": ["Ms_grain", "delta_M", "xi_k", "A_ex", "eta_gb", "l_ex", "mu0", "Ms"],
+      "sources": ["ir-material-field", "contract-voronoi"]
+    },
+    {
+      "id": "eq-1010-fem-weak-iec",
+      "symbols": ["Omega1", "mu0", "Ms", "v_test", "H_surf", "dSdV", "Gamma12", "J1", "J2", "m_pair", "Gamma_af", "J_eb", "K_rot", "u_eb", "Gamma_mgo", "Ks0", "xi_vcma", "E_mgo", "n_hat"],
+      "sources": ["contract-iec", "contract-eb", "contract-ipma-vcma", "contract-swept-mesh"]
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "InterlayerExchangeCoupling.J1",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "Finite float; `ValueError` if NaN/Inf",
+        "meaning": "Bilinear interlayer exchange constant ($J_1 < 0$ AFM, $J_1 > 0$ FM)",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "couplings[].parameters.J1"
+      },
+      {
+        "python": "InterlayerExchangeCoupling.J2",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "Finite float or `None` (normalized to `0.0`); `ValueError` if NaN/Inf",
+        "meaning": "Biquadratic interlayer exchange constant ($J_2 < 0$ favors $90^\\circ$)",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "couplings[].parameters.J2"
+      },
+      {
+        "python": "InterlayerExchangeCoupling.surface_selector",
+        "type": "str",
+        "default": "\"auto_facing\"",
+        "si_unit": "1",
+        "validation": "Non-empty canonical selector (`top`, `bottom`, `auto_facing`, or `marker:<name>`); `ValueError` if empty/unknown",
+        "meaning": "Selects paired planar or curved/conical interface surfaces across a spacer",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "couplings[].{source,target}.selector"
+      },
+      {
+        "python": "ExchangeBiasInterface.J_eb",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "Finite float $\\ge 0$; `ValueError` if $< 0$ or non-finite",
+        "meaning": "Interfacial unidirectional exchange-bias energy density",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "interactions[].exchange_bias.J_eb"
+      },
+      {
+        "python": "ExchangeBiasInterface.K_rot",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "Finite float $\\ge 0$; `ValueError` if $< 0$ or non-finite",
+        "meaning": "Interfacial rotatable/uniaxial anisotropy energy density",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "interactions[].exchange_bias.K_rot"
+      },
+      {
+        "python": "ExchangeBiasInterface.direction",
+        "type": "tuple[float, float, float]",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Finite 3-vector with norm $> 10^{-12}$; normalized to unit vector",
+        "meaning": "Unit exchange-bias pinning axis $\\hat{\\mathbf{u}}_{\\mathrm{eb}}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "interactions[].exchange_bias.direction"
+      },
+      {
+        "python": "ExchangeBiasInterface.af_model",
+        "type": "str",
+        "default": "\"static_unidirectional\"",
+        "si_unit": "1",
+        "validation": "Enum in `{\"static_unidirectional\", \"mauri_domain_wall\", \"granular_thermal_af\"}`; `ValueError` otherwise",
+        "meaning": "Selects exchange-bias fidelity tier (EB-1, EB-2, or EB-3)",
+        "backend_support": "Planned M1 (`static_unidirectional`), M3 (`mauri_domain_wall`, `granular_thermal_af`)",
+        "problem_ir": "interactions[].exchange_bias.af_model"
+      },
+      {
+        "python": "InterfacialAnisotropy.K_s",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "Finite float; `ValueError` if NaN/Inf",
+        "meaning": "Zero-field interfacial perpendicular magnetic anisotropy density $K_{s,0}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "interactions[].interfacial_anisotropy.K_s"
+      },
+      {
+        "python": "InterfacialAnisotropy.vcma_xi",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,V^{-1}\\,m^{-1}}",
+        "validation": "Finite float; `ValueError` if NaN/Inf",
+        "meaning": "Linear voltage-controlled magnetic anisotropy coefficient $\\xi_{\\mathrm{VCMA}}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "interactions[].interfacial_anisotropy.vcma_xi"
+      },
+      {
+        "python": "InterfacialAnisotropy.barrier_thickness",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Strictly positive float required whenever `vcma_xi != 0`; `ValueError` if $\\le 0$",
+        "meaning": "Nominal barrier thickness $t_{\\mathrm{MgO}}$ converting $\\Delta\\Phi$ to $E_{\\mathrm{MgO}}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "interactions[].interfacial_anisotropy.barrier_thickness"
+      },
+      {
+        "python": "InterfacialAnisotropy.normal",
+        "type": "tuple[float, float, float]",
+        "default": "(0.0, 0.0, 1.0)",
+        "si_unit": "1",
+        "validation": "Finite 3-vector with norm $> 10^{-12}$; normalized to unit vector",
+        "meaning": "Oriented interface normal $\\hat{\\mathbf{n}}$ ($\\mathrm{RL} \\to \\mathrm{FL}$)",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "interactions[].interfacial_anisotropy.normal"
+      },
+      {
+        "python": "fm.fields.voronoi.grain_size",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Strictly positive finite float; `ValueError` if $\\le 0$",
+        "meaning": "Mean Voronoi grain diameter $D_g$",
+        "backend_support": "Planned M3 FDM/FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "material_parameter_fields[].voronoi.grain_size"
+      },
+      {
+        "python": "fm.fields.voronoi.seed",
+        "type": "int",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Non-negative 64-bit integer; `TypeError`/`ValueError` otherwise",
+        "meaning": "Deterministic RNG seed for reproducible grain tessellation",
+        "backend_support": "Planned M3 FDM/FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "material_parameter_fields[].voronoi.seed"
+      },
+      {
+        "python": "fm.fields.voronoi.ms_std",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "1",
+        "validation": "Finite float $\\in [0, 0.5]$; `ValueError` if out of bounds",
+        "meaning": "Relative standard deviation $\\delta_M$ of per-grain $M_s$",
+        "backend_support": "Planned M3 FDM/FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "material_parameter_fields[].voronoi.ms_std"
+      },
+      {
+        "python": "fm.fields.voronoi.ku1_mean",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-3}}",
+        "validation": "Finite float; `ValueError` if NaN/Inf",
+        "meaning": "Mean per-grain uniaxial anisotropy constant $\\bar{K}_{u1}$",
+        "backend_support": "Planned M3 FDM/FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "material_parameter_fields[].voronoi.ku1_mean"
+      },
+      {
+        "python": "fm.fields.voronoi.ku1_std",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-3}}",
+        "validation": "Finite float $\\ge 0$; `ValueError` if $< 0$",
+        "meaning": "Standard deviation $\\sigma_{K_{u1}}$ of per-grain $K_{u1}$",
+        "backend_support": "Planned M3 FDM/FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "material_parameter_fields[].voronoi.ku1_std"
+      },
+      {
+        "python": "fm.fields.voronoi.axis_distribution",
+        "type": "str",
+        "default": "\"uniform_3d\"",
+        "si_unit": "1",
+        "validation": "Enum in `{\"uniform_3d\", \"uniform_in_plane\", \"cone_around_axis\"}`; `ValueError` otherwise",
+        "meaning": "Statistical distribution of random per-grain easy axes $\\hat{\\mathbf{u}}_k$",
+        "backend_support": "Planned M3 FDM/FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "material_parameter_fields[].voronoi.axis_distribution"
+      },
+      {
+        "python": "fm.fields.voronoi.gb_exchange_scale",
+        "type": "float",
+        "default": "1.0",
+        "si_unit": "1",
+        "validation": "Finite float $\\in [0.0, 1.0]$; `ValueError` if out of bounds",
+        "meaning": "Intergranular exchange stiffness multiplier $\\eta_{\\mathrm{gb}}$ across grain walls",
+        "backend_support": "Planned M3 FDM/FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "material_parameter_fields[].voronoi.gb_exchange_scale"
+      }
+    ]
+  }
+}

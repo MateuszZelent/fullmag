@@ -1713,42 +1713,70 @@ fn execute_native_device_resident_cuda_multilayer(
             .collect::<Vec<_>>(),
     );
 
+    let magnet_names: Vec<&str> = contexts
+        .iter()
+        .map(|context| context.magnet_name.as_str())
+        .collect();
     backend.refresh_multilayer_demag()?;
     stage_telemetry =
         Some(backend.snapshot_multilayer_demag_stage_telemetry(plan.layers.len() as u64)?);
-    let initial_observables =
-        snapshot_native_multilayer_observables(plan, &contexts, &backend, &mut transfer_counters)?;
-    let initial_stats = make_step_stats(0, 0.0, 0.0, 0, &initial_observables);
+    let initial_autosave_fields = artifacts.due_accepted_step_fields(0, false);
+    let initial_field_output_due = !initial_autosave_fields.is_empty()
+        || field_schedules
+            .iter()
+            .any(|schedule| is_due(0.0, schedule.next_time));
+    let (initial_stats, mut latest_observables) = if initial_field_output_due {
+        let initial_observables = snapshot_native_multilayer_observables(
+            plan,
+            &contexts,
+            &backend,
+            &mut transfer_counters,
+        )?;
+        let initial_stats = make_step_stats(0, 0.0, 0.0, 0, &initial_observables);
+        record_due_fields(
+            &initial_observables,
+            0,
+            0.0,
+            0.0,
+            &mut field_schedules,
+            &mut artifacts,
+        )?;
+        record_accepted_step_autosave_fields(
+            &initial_autosave_fields,
+            &initial_observables,
+            0,
+            0.0,
+            0.0,
+            &field_schedules,
+            &mut artifacts,
+        )?;
+        (initial_stats, Some((0u64, 0.0f64, initial_observables)))
+    } else {
+        let layer_scalars = backend.snapshot_multilayer_scalars(plan.layers.len())?;
+        let initial_stats = make_step_stats_from_gpu_layer_scalars(
+            0,
+            0.0,
+            0.0,
+            0,
+            None,
+            &magnet_names,
+            &layer_scalars,
+            true,
+        );
+        (initial_stats, None)
+    };
     let mut steps = Vec::new();
     if default_scalar_trace {
         artifacts.record_scalar(&initial_stats)?;
         steps.push(initial_stats.clone());
     }
-    let initial_autosave_fields = artifacts.due_accepted_step_fields(0, false);
-    record_due_fields(
-        &initial_observables,
-        0,
-        0.0,
-        0.0,
-        &mut field_schedules,
-        &mut artifacts,
-    )?;
-    record_accepted_step_autosave_fields(
-        &initial_autosave_fields,
-        &initial_observables,
-        0,
-        0.0,
-        0.0,
-        &field_schedules,
-        &mut artifacts,
-    )?;
-    let mut latest_observables = Some((0, 0.0, initial_observables));
 
     let pure_damping_relax = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
     let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
     let mut torque_confirmation = RelaxationTorqueConfirmation::default();
     let mut current_time = 0.0;
     let mut latest_native_stats = None;
+    let mut latest_scalar_stats: Option<StepStats> = Some(initial_stats);
     let mut cancelled = false;
     let mut paused = false;
     while current_time < until_seconds {
@@ -1767,15 +1795,15 @@ fn execute_native_device_resident_cuda_multilayer(
         let live_snapshot_due = live.as_mut().is_some_and(|(_, field_cadence, _, _)| {
             field_cadence.multilayer_field_due(native_stats.step)
         });
-        let snapshot_due = default_scalar_trace
+        let full_field_snapshot_due = field_output_due || live_snapshot_due;
+        let scalar_due = default_scalar_trace
             || scalar_schedules
                 .iter()
                 .any(|schedule| is_due(native_stats.time, schedule.next_time))
-            || field_output_due
-            || live_snapshot_due
-            || plan.relaxation.is_some();
+            || plan.relaxation.is_some()
+            || live.is_some();
         let mut live_observation_error = None;
-        let observables = if snapshot_due {
+        let observables = if full_field_snapshot_due {
             match snapshot_native_multilayer_observables(
                 plan,
                 &contexts,
@@ -1796,18 +1824,29 @@ fn execute_native_device_resident_cuda_multilayer(
         } else {
             None
         };
-        let stats = observables
-            .as_ref()
-            .map(|observables| {
-                make_step_stats(
-                    native_stats.step,
-                    native_stats.time,
-                    native_stats.dt,
-                    native_stats.wall_time_ns,
-                    observables,
-                )
-            })
-            .unwrap_or_else(|| native_stats.clone());
+        let stats = if let Some(observables) = observables.as_ref() {
+            make_step_stats(
+                native_stats.step,
+                native_stats.time,
+                native_stats.dt,
+                native_stats.wall_time_ns,
+                observables,
+            )
+        } else if scalar_due {
+            let layer_scalars = backend.snapshot_multilayer_scalars(plan.layers.len())?;
+            make_step_stats_from_gpu_layer_scalars(
+                native_stats.step,
+                native_stats.time,
+                native_stats.dt,
+                native_stats.wall_time_ns,
+                native_stats.dt_suggested,
+                &magnet_names,
+                &layer_scalars,
+                true,
+            )
+        } else {
+            native_stats.clone()
+        };
 
         if default_scalar_trace
             || scalar_schedules
@@ -1887,8 +1926,12 @@ fn execute_native_device_resident_cuda_multilayer(
                     pure_damping_relax,
                 )
         });
+        let has_scalars = observables.is_some() || scalar_due;
         if let Some(observables) = observables {
             latest_observables = Some((stats.step, stats.time, observables));
+        }
+        if has_scalars {
+            latest_scalar_stats = Some(stats);
         }
         latest_native_stats = Some(native_stats);
         if cancelled || paused || stop_for_relaxation {
@@ -1904,43 +1947,62 @@ fn execute_native_device_resident_cuda_multilayer(
                 .last_sampled_time
                 .is_some_and(|time| same_time(time, final_native_stats.time))
         });
+    let need_terminal_observables = final_field_output_due || live.is_some();
     let mut terminal_observation_error = None;
-    let final_observables = match latest_observables {
-        Some((step, time, observables))
-            if step == final_native_stats.step && same_time(time, final_native_stats.time) =>
-        {
-            Some(observables)
-        }
-        _ => match snapshot_native_multilayer_observables(
-            plan,
-            &contexts,
-            &backend,
-            &mut transfer_counters,
-        ) {
-            Ok(observables) => Some(observables),
-            Err(error) if !final_field_output_due => {
-                eprintln!(
-                    "[fullmag-runner] CUDA multilayer terminal observation unavailable: {}",
-                    error.message
-                );
-                terminal_observation_error = Some(error.message);
-                None
+    let final_observables = if need_terminal_observables {
+        match latest_observables {
+            Some((step, time, observables))
+                if step == final_native_stats.step && same_time(time, final_native_stats.time) =>
+            {
+                Some(observables)
             }
-            Err(error) => return Err(error),
-        },
+            _ => match snapshot_native_multilayer_observables(
+                plan,
+                &contexts,
+                &backend,
+                &mut transfer_counters,
+            ) {
+                Ok(observables) => Some(observables),
+                Err(error) if !final_field_output_due => {
+                    eprintln!(
+                        "[fullmag-runner] CUDA multilayer terminal observation unavailable: {}",
+                        error.message
+                    );
+                    terminal_observation_error = Some(error.message);
+                    None
+                }
+                Err(error) => return Err(error),
+            },
+        }
+    } else {
+        None
     };
-    let final_stats = final_observables
-        .as_ref()
-        .map(|observables| {
-            make_step_stats(
-                final_native_stats.step,
-                final_native_stats.time,
-                final_native_stats.dt,
-                final_native_stats.wall_time_ns,
-                observables,
-            )
-        })
-        .unwrap_or_else(|| final_native_stats.clone());
+    let final_stats = if let Some(observables) = final_observables.as_ref() {
+        make_step_stats(
+            final_native_stats.step,
+            final_native_stats.time,
+            final_native_stats.dt,
+            final_native_stats.wall_time_ns,
+            observables,
+        )
+    } else if let Some(cached) = latest_scalar_stats.as_ref().filter(|cached| {
+        cached.step == final_native_stats.step
+            && same_time(cached.time, final_native_stats.time)
+    }) {
+        cached.clone()
+    } else {
+        let layer_scalars = backend.snapshot_multilayer_scalars(plan.layers.len())?;
+        make_step_stats_from_gpu_layer_scalars(
+            final_native_stats.step,
+            final_native_stats.time,
+            final_native_stats.dt,
+            final_native_stats.wall_time_ns,
+            final_native_stats.dt_suggested,
+            &magnet_names,
+            &layer_scalars,
+            true,
+        )
+    };
     let final_magnetization = match final_observables.as_ref() {
         Some(observables) => observables.magnetization.clone(),
         None => copy_native_multilayer_m(&backend, plan)?,
@@ -4138,30 +4200,56 @@ fn execute_native_stacked_cuda_multilayer(
             .collect::<Vec<_>>(),
     );
 
-    let initial_observables = observe_native_stacked_cuda(&backend, native)?;
-    let initial_stats = make_step_stats(0, 0.0, 0.0, 0, &initial_observables);
+    let magnet_names: Vec<&str> = native
+        .layers
+        .iter()
+        .map(|layer| layer.magnet_name.as_str())
+        .collect();
+    let initial_field_output_due = field_schedules
+        .iter()
+        .any(|schedule| is_due(0.0, schedule.next_time));
+    let (initial_stats, mut latest_observables) = if initial_field_output_due {
+        let initial_observables = observe_native_stacked_cuda(&backend, native)?;
+        let initial_stats = make_step_stats(0, 0.0, 0.0, 0, &initial_observables);
+        record_due_fields(
+            &initial_observables,
+            0,
+            0.0,
+            0.0,
+            &mut field_schedules,
+            &mut artifacts,
+        )?;
+        (initial_stats, Some((0u64, 0.0f64, initial_observables)))
+    } else {
+        let layer_scalars = backend.snapshot_multilayer_scalars(native.layers.len())?;
+        let initial_stats = make_step_stats_from_gpu_layer_scalars(
+            0,
+            0.0,
+            0.0,
+            0,
+            None,
+            &magnet_names,
+            &layer_scalars,
+            true,
+        );
+        (initial_stats, None)
+    };
     if default_scalar_trace {
         artifacts.record_scalar(&initial_stats)?;
         steps.push(initial_stats.clone());
     }
-    record_due_fields(
-        &initial_observables,
-        0,
-        0.0,
-        0.0,
-        &mut field_schedules,
-        &mut artifacts,
-    )?;
 
     let mut energy_plateau = RelaxationEnergyPlateauWindow::default();
     let mut torque_confirmation = RelaxationTorqueConfirmation::default();
-    let mut latest_stats: Option<StepStats> = Some(initial_stats);
+    let mut current_time = 0.0;
+    let mut latest_native_stats: Option<StepStats> = None;
+    let mut latest_scalar_stats: Option<StepStats> = Some(initial_stats);
     let mut cancelled = false;
     let mut paused = false;
-    while latest_stats.as_ref().map_or(0.0, |stats| stats.time) < until_seconds {
-        let current_time = latest_stats.as_ref().map_or(0.0, |stats| stats.time);
+    while current_time < until_seconds {
         let dt_step = dt.min(until_seconds - current_time);
         let native_stats = backend.step(dt_step)?;
+        current_time = native_stats.time;
         if let Some(next) = native_stats.dt_suggested {
             dt = next;
         }
@@ -4172,15 +4260,15 @@ fn execute_native_stacked_cuda_multilayer(
         let live_snapshot_due = live.as_mut().is_some_and(|(_, field_cadence, _, _)| {
             field_cadence.multilayer_field_due(native_stats.step)
         });
-        let need_observables = default_scalar_trace
+        let full_field_snapshot_due = field_output_due || live_snapshot_due;
+        let scalar_due = default_scalar_trace
             || scalar_schedules
                 .iter()
                 .any(|schedule| is_due(native_stats.time, schedule.next_time))
-            || field_output_due
-            || live_snapshot_due
-            || plan.relaxation.is_some();
+            || plan.relaxation.is_some()
+            || live.is_some();
         let mut live_observation_error = None;
-        let observables = if need_observables {
+        let observables = if full_field_snapshot_due {
             match observe_native_stacked_cuda(&backend, native) {
                 Ok(observables) => Some(observables),
                 Err(error) if !field_output_due => {
@@ -4196,10 +4284,23 @@ fn execute_native_stacked_cuda_multilayer(
         } else {
             None
         };
-        let stats = observables
-            .as_ref()
-            .map(|observables| make_native_stacked_step_stats(&native_stats, observables))
-            .unwrap_or_else(|| native_stats.clone());
+        let stats = if let Some(observables) = observables.as_ref() {
+            make_native_stacked_step_stats(&native_stats, observables)
+        } else if scalar_due {
+            let layer_scalars = backend.snapshot_multilayer_scalars(native.layers.len())?;
+            make_step_stats_from_gpu_layer_scalars(
+                native_stats.step,
+                native_stats.time,
+                native_stats.dt,
+                native_stats.wall_time_ns,
+                native_stats.dt_suggested,
+                &magnet_names,
+                &layer_scalars,
+                true,
+            )
+        } else {
+            native_stats.clone()
+        };
 
         if default_scalar_trace
             || scalar_schedules
@@ -4264,7 +4365,15 @@ fn execute_native_stacked_cuda_multilayer(
             }
         }
 
+        let has_scalars = observables.is_some() || scalar_due;
+        if let Some(observables) = observables {
+            latest_observables = Some((stats.step, stats.time, observables));
+        }
+        latest_native_stats = Some(native_stats);
         if cancelled || paused {
+            if has_scalars {
+                latest_scalar_stats = Some(stats);
+            }
             break;
         }
 
@@ -4280,37 +4389,66 @@ fn execute_native_stacked_cuda_multilayer(
                     pure_damping_relax,
                 )
         });
-        latest_stats = Some(stats);
+        if has_scalars {
+            latest_scalar_stats = Some(stats);
+        }
         if stop_for_relaxation {
             break;
         }
     }
 
-    let terminal_time = latest_stats.as_ref().map_or(0.0, |stats| stats.time);
+    let final_native_stats = latest_native_stats.unwrap_or_default();
+    let terminal_step = final_native_stats.step;
+    let terminal_time = final_native_stats.time;
     let final_field_output_due = field_schedules.iter().any(|schedule| {
         !schedule
             .last_sampled_time
             .is_some_and(|time| same_time(time, terminal_time))
     });
+    let need_terminal_observables = final_field_output_due || live.is_some();
     let mut terminal_observation_error = None;
-    let final_observables = match observe_native_stacked_cuda(&backend, native) {
-        Ok(observables) => Some(observables),
-        Err(error) if !final_field_output_due => {
-            eprintln!(
-                "[fullmag-runner] CUDA native-stacked terminal observation unavailable: {}",
-                error.message
-            );
-            terminal_observation_error = Some(error.message);
-            None
+    let final_observables = if need_terminal_observables {
+        match latest_observables {
+            Some((step, time, observables))
+                if step == terminal_step && same_time(time, terminal_time) =>
+            {
+                Some(observables)
+            }
+            _ => match observe_native_stacked_cuda(&backend, native) {
+                Ok(observables) => Some(observables),
+                Err(error) if !final_field_output_due => {
+                    eprintln!(
+                        "[fullmag-runner] CUDA native-stacked terminal observation unavailable: {}",
+                        error.message
+                    );
+                    terminal_observation_error = Some(error.message);
+                    None
+                }
+                Err(error) => return Err(error),
+            },
         }
-        Err(error) => return Err(error),
+    } else {
+        None
     };
-    let final_stats = latest_stats.unwrap_or_else(|| {
-        final_observables
-            .as_ref()
-            .map(|observables| make_step_stats(0, 0.0, 0.0, 0, observables))
-            .unwrap_or_default()
-    });
+    let final_stats = if let Some(observables) = final_observables.as_ref() {
+        make_native_stacked_step_stats(&final_native_stats, observables)
+    } else if let Some(cached) = latest_scalar_stats.as_ref().filter(|cached| {
+        cached.step == terminal_step && same_time(cached.time, terminal_time)
+    }) {
+        cached.clone()
+    } else {
+        let layer_scalars = backend.snapshot_multilayer_scalars(native.layers.len())?;
+        make_step_stats_from_gpu_layer_scalars(
+            final_native_stats.step,
+            final_native_stats.time,
+            final_native_stats.dt,
+            final_native_stats.wall_time_ns,
+            final_native_stats.dt_suggested,
+            &magnet_names,
+            &layer_scalars,
+            true,
+        )
+    };
     let final_magnetization = match final_observables.as_ref() {
         Some(observables) => observables.magnetization.clone(),
         None => copy_native_stacked_m(&backend, native)?,
@@ -4417,6 +4555,131 @@ fn make_native_stacked_step_stats(
         observables,
     );
     stats.dt_suggested = native_step.dt_suggested;
+    stats
+}
+
+fn make_step_stats_from_gpu_layer_scalars(
+    step: u64,
+    time: f64,
+    solver_dt: f64,
+    wall_time_ns: u64,
+    dt_suggested: Option<f64>,
+    magnet_names: &[&str],
+    layer_scalars: &[fullmag_fdm_sys::fullmag_fdm_multilayer_layer_scalars_v1],
+    include_m_weight: bool,
+) -> StepStats {
+    let mut e_ex = 0.0;
+    let mut e_demag = 0.0;
+    let mut e_ext = 0.0;
+    let mut e_ani = 0.0;
+    let mut e_dmi = 0.0;
+    let mut e_rotated_dmi = 0.0;
+    let mut max_dm_dt = 0.0_f64;
+    let mut max_h_eff = 0.0_f64;
+    let mut max_h_demag = 0.0_f64;
+    let mut max_torque_apm = 0.0_f64;
+    let mut weighted_mx = 0.0;
+    let mut weighted_my = 0.0;
+    let mut weighted_mz = 0.0;
+    let mut total_weight = 0.0;
+    let mut count_weighted_mx = 0.0;
+    let mut count_weighted_my = 0.0;
+    let mut count_weighted_mz = 0.0;
+    let mut total_active_cells = 0u64;
+
+    let mut per_object_scalars = std::collections::HashMap::with_capacity(layer_scalars.len());
+    for (magnet_name, layer) in magnet_names.iter().zip(layer_scalars.iter()) {
+        e_ex += layer.e_ex;
+        e_demag += layer.e_demag;
+        e_ext += layer.e_ext;
+        e_ani += layer.e_ani;
+        e_dmi += layer.e_dmi;
+        e_rotated_dmi += layer.e_rotated_dmi;
+        max_dm_dt = max_dm_dt.max(layer.max_rhs_per_s);
+        max_h_eff = max_h_eff.max(layer.max_h_eff);
+        max_h_demag = max_h_demag.max(layer.max_h_demag);
+        max_torque_apm = max_torque_apm.max(layer.max_torque_apm);
+
+        if layer.m_weight > 0.0 && layer.m_weight.is_finite() {
+            weighted_mx += layer.mx * layer.m_weight;
+            weighted_my += layer.my * layer.m_weight;
+            weighted_mz += layer.mz * layer.m_weight;
+            total_weight += layer.m_weight;
+        }
+        if layer.active_cell_count > 0 {
+            let c = layer.active_cell_count as f64;
+            count_weighted_mx += layer.mx * c;
+            count_weighted_my += layer.my * c;
+            count_weighted_mz += layer.mz * c;
+            total_active_cells = total_active_cells.saturating_add(layer.active_cell_count);
+        }
+
+        let mut map = std::collections::HashMap::from([
+            ("e_ex".to_string(), layer.e_ex),
+            ("e_demag".to_string(), layer.e_demag),
+            ("e_ext".to_string(), layer.e_ext),
+            ("e_ani".to_string(), layer.e_ani),
+            ("e_dmi".to_string(), layer.e_dmi),
+            ("e_rotated_dmi".to_string(), layer.e_rotated_dmi),
+            ("e_total".to_string(), layer.e_total),
+            ("mx".to_string(), layer.mx),
+            ("my".to_string(), layer.my),
+            ("mz".to_string(), layer.mz),
+        ]);
+        if include_m_weight {
+            map.insert("m_weight".to_string(), layer.m_weight);
+        }
+        per_object_scalars.insert((*magnet_name).to_string(), map);
+    }
+
+    for values in per_object_scalars.values_mut() {
+        values.insert("max_dm_dt".to_string(), max_dm_dt);
+        values.insert("max_h_eff".to_string(), max_h_eff);
+        values.insert("max_h_demag".to_string(), max_h_demag);
+    }
+
+    let [mx, my, mz] = if total_weight > 0.0 {
+        [
+            weighted_mx / total_weight,
+            weighted_my / total_weight,
+            weighted_mz / total_weight,
+        ]
+    } else if total_active_cells > 0 {
+        let inv = 1.0 / total_active_cells as f64;
+        [
+            count_weighted_mx * inv,
+            count_weighted_my * inv,
+            count_weighted_mz * inv,
+        ]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+
+    let e_total = e_ex + e_demag + e_ext + e_ani + e_dmi;
+    let mut stats = StepStats {
+        step,
+        time,
+        dt: solver_dt,
+        e_ex,
+        e_demag,
+        e_ext,
+        e_ani,
+        e_total,
+        mx,
+        my,
+        mz,
+        max_dm_dt,
+        max_rhs_norm_per_s: max_dm_dt,
+        max_h_eff,
+        max_h_demag,
+        max_torque_Apm: max_torque_apm,
+        max_torque_T: max_torque_apm * crate::MU0,
+        wall_time_ns,
+        dt_suggested,
+        per_object_scalars,
+        ..StepStats::default()
+    };
+    stats.set_dmi_energy_components(e_dmi - e_rotated_dmi, 0.0, e_rotated_dmi);
     stats
 }
 
@@ -5655,6 +5918,9 @@ fn observe_native_stacked_fields(
         } else {
             0.0
         };
+        let m_weight = active_count as f64
+            * cell_volume
+            * layer.context.problem.material.saturation_magnetisation;
         per_object_scalars.insert(
             layer.magnet_name.clone(),
             std::collections::HashMap::from([
@@ -5675,6 +5941,7 @@ fn observe_native_stacked_fields(
                 ("mx".to_string(), mx_sum * inv),
                 ("my".to_string(), my_sum * inv),
                 ("mz".to_string(), mz_sum * inv),
+                ("m_weight".to_string(), m_weight),
             ]),
         );
     }
@@ -6477,8 +6744,36 @@ mod tests {
         assert_ne!(rk4, rk23);
     }
 
+    fn populate_kernel_summary(
+        plan: &mut FdmMultilayerPlanIR,
+        admission_model: fullmag_fdm_demag::KernelAdmissionModel,
+    ) {
+        if let Ok(estimate) = fullmag_plan::resolve_multilayer_kernel_memory(
+            &plan.mode,
+            plan.common_cells,
+            &plan.layers,
+            plan.precision,
+            plan.enable_demag,
+            admission_model,
+        ) {
+            plan.planner_summary.estimated_pair_kernels =
+                estimate.catalog.pair_bindings.len() as u32;
+            plan.planner_summary.estimated_unique_kernels = estimate.catalog.keys.len() as u32;
+            plan.planner_summary.estimated_kernel_bytes = estimate.accounting.admission_bytes;
+        }
+    }
+
+    fn with_cpu_kernel_summary(plan: &FdmMultilayerPlanIR) -> FdmMultilayerPlanIR {
+        let mut cpu_plan = plan.clone();
+        populate_kernel_summary(
+            &mut cpu_plan,
+            fullmag_fdm_demag::KernelAdmissionModel::CpuFp64Catalog,
+        );
+        cpu_plan
+    }
+
     fn make_plan(enable_demag: bool, precision: ExecutionPrecision) -> FdmMultilayerPlanIR {
-        FdmMultilayerPlanIR {
+        let mut plan = FdmMultilayerPlanIR {
             mode: "three_d".to_string(),
             common_cells: [4, 4, 1],
             requested_common_cell_size: None,
@@ -6570,7 +6865,10 @@ mod tests {
                 estimated_kernel_bytes: 0,
                 warnings: Vec::new(),
             },
-        }
+        };
+        let admission_model = cuda_multilayer_kernel_admission_model(&plan);
+        populate_kernel_summary(&mut plan, admission_model);
+        plan
     }
 
     fn make_assisted_plan(
@@ -6579,12 +6877,16 @@ mod tests {
     ) -> FdmMultilayerPlanIR {
         let mut plan = make_plan(enable_demag, precision);
         plan.layers[1].material.name = "Py_variant".to_string();
+        let admission_model = cuda_multilayer_kernel_admission_model(&plan);
+        populate_kernel_summary(&mut plan, admission_model);
         plan
     }
 
     fn make_auto_plan(enable_demag: bool, precision: ExecutionPrecision) -> FdmMultilayerPlanIR {
         let mut plan = make_plan(enable_demag, precision);
         plan.planner_summary.requested_strategy = "auto".to_string();
+        let admission_model = cuda_multilayer_kernel_admission_model(&plan);
+        populate_kernel_summary(&mut plan, admission_model);
         plan
     }
 
@@ -6665,10 +6967,11 @@ mod tests {
 
         let mut push_pull = make_bounded_device_resident_plan();
         push_pull.layers[0].transfer_kind = "push_pull".to_string();
+        push_pull.layers[0].native_origin[0] += 0.5e-9;
         assert!(validate_device_resident_cuda_multilayer_lane(&push_pull)
             .unwrap_err()
             .message
-            .contains("identity_common_grid_required"));
+            .contains("aligned_embedding_contract"));
 
         let mut non_common = make_bounded_device_resident_plan();
         non_common.layers[0].convolution_grid[0] -= 1;
@@ -6934,6 +7237,7 @@ mod tests {
             {
                 let mut plan = make_plan(true, ExecutionPrecision::Double);
                 plan.layers[0].transfer_kind = "push_pull".to_string();
+                plan.layers[0].native_origin[0] += 0.5e-9;
                 (plan, "fdm_cuda_multilayer_push_pull_unqualified")
             },
             {
@@ -6953,7 +7257,9 @@ mod tests {
             },
         ];
 
-        for (plan, reason_code) in cases {
+        for (mut plan, reason_code) in cases {
+            let admission_model = cuda_multilayer_kernel_admission_model(&plan);
+            populate_kernel_summary(&mut plan, admission_model);
             let error = execute_cuda_fdm_multilayer(&plan, 1e-13, &[])
                 .expect_err("unqualified CUDA multilayer plan must fail before probing CUDA");
             assert!(
@@ -7144,7 +7450,7 @@ mod tests {
     }
 
     fn make_touching_plan(precision: ExecutionPrecision) -> FdmMultilayerPlanIR {
-        FdmMultilayerPlanIR {
+        let mut plan = FdmMultilayerPlanIR {
             mode: "three_d".to_string(),
             common_cells: [2, 1, 1],
             requested_common_cell_size: None,
@@ -7228,7 +7534,10 @@ mod tests {
                 estimated_kernel_bytes: 0,
                 warnings: Vec::new(),
             },
-        }
+        };
+        let admission_model = cuda_multilayer_kernel_admission_model(&plan);
+        populate_kernel_summary(&mut plan, admission_model);
+        plan
     }
 
     fn max_vector_component_diff(actual: &[[f64; 3]], expected: &[[f64; 3]]) -> f64 {
@@ -7820,10 +8129,20 @@ mod tests {
             return;
         }
 
-        let plan = make_auto_plan(true, ExecutionPrecision::Double);
-        let cpu =
-            multilayer_reference::execute_reference_fdm_multilayer(&plan, 2e-13, &[], None, None)
-                .expect("cpu multilayer");
+        let mut plan = make_auto_plan(true, ExecutionPrecision::Double);
+        plan.integrator = IntegratorChoice::Rk4;
+        let admission_model = cuda_multilayer_kernel_admission_model(&plan);
+        populate_kernel_summary(&mut plan, admission_model);
+        certify_plan(&mut plan);
+        let cpu_plan = with_cpu_kernel_summary(&plan);
+        let cpu = multilayer_reference::execute_reference_fdm_multilayer(
+            &cpu_plan,
+            2e-13,
+            &[],
+            None,
+            None,
+        )
+        .expect("cpu multilayer");
         let cuda =
             execute_cuda_fdm_multilayer(&plan, 2e-13, &[]).expect("cuda-assisted multilayer");
 
@@ -7852,9 +8171,19 @@ mod tests {
 
         let mut plan = make_touching_plan(ExecutionPrecision::Double);
         plan.planner_summary.requested_strategy = "auto".to_string();
-        let cpu =
-            multilayer_reference::execute_reference_fdm_multilayer(&plan, 1e-13, &[], None, None)
-                .expect("cpu multilayer");
+        plan.integrator = IntegratorChoice::Rk4;
+        let admission_model = cuda_multilayer_kernel_admission_model(&plan);
+        populate_kernel_summary(&mut plan, admission_model);
+        certify_plan(&mut plan);
+        let cpu_plan = with_cpu_kernel_summary(&plan);
+        let cpu = multilayer_reference::execute_reference_fdm_multilayer(
+            &cpu_plan,
+            1e-13,
+            &[],
+            None,
+            None,
+        )
+        .expect("cpu multilayer");
         let cuda = execute_cuda_fdm_multilayer(&plan, 1e-13, &[]).expect("cuda multilayer");
 
         let cpu_initial = cpu.result.steps.first().expect("cpu initial");
@@ -7892,8 +8221,14 @@ mod tests {
             return;
         }
 
-        let double_plan = make_auto_plan(true, ExecutionPrecision::Double);
-        let single_plan = make_auto_plan(true, ExecutionPrecision::Single);
+        let mut double_plan = make_auto_plan(true, ExecutionPrecision::Double);
+        let mut single_plan = make_auto_plan(true, ExecutionPrecision::Single);
+        for plan in [&mut double_plan, &mut single_plan] {
+            plan.integrator = IntegratorChoice::Rk4;
+            let admission_model = cuda_multilayer_kernel_admission_model(plan);
+            populate_kernel_summary(plan, admission_model);
+            certify_plan(plan);
+        }
         let double_run =
             execute_cuda_fdm_multilayer(&double_plan, 2e-13, &[]).expect("double multilayer");
         let single_run =
@@ -7937,8 +8272,14 @@ mod tests {
             return;
         }
 
-        let double_plan = make_assisted_plan(true, ExecutionPrecision::Double);
-        let single_plan = make_assisted_plan(true, ExecutionPrecision::Single);
+        let mut double_plan = make_assisted_plan(true, ExecutionPrecision::Double);
+        let mut single_plan = make_assisted_plan(true, ExecutionPrecision::Single);
+        for plan in [&mut double_plan, &mut single_plan] {
+            plan.integrator = IntegratorChoice::Rk4;
+            let admission_model = cuda_multilayer_kernel_admission_model(plan);
+            populate_kernel_summary(plan, admission_model);
+            certify_plan(plan);
+        }
         let double_run = execute_cuda_fdm_multilayer(&double_plan, 2e-13, &[])
             .expect("double assisted multilayer");
         let single_run = execute_cuda_fdm_multilayer(&single_plan, 2e-13, &[])
@@ -7975,6 +8316,287 @@ mod tests {
         assert!(
             rel_gap <= 1e-4,
             "assisted multilayer single precision total-energy drift too large: rel_gap={rel_gap}"
+        );
+    }
+
+    #[test]
+    fn gpu_layer_scalars_step_stats_matches_host_observables_step_stats() {
+        let layer_scalars = [
+            fullmag_fdm_sys::fullmag_fdm_multilayer_layer_scalars_v1 {
+                e_ex: -1.5e-18,
+                e_demag: 2.0e-18,
+                e_ext: -0.5e-18,
+                e_ani: -0.25e-18,
+                e_dmi: 0.75e-18,
+                e_rotated_dmi: 0.25e-18,
+                e_total: 0.5e-18,
+                mx: 0.5,
+                my: 0.0,
+                mz: 0.5,
+                m_weight: 2.0,
+                max_torque_apm: 120.0,
+                max_rhs_per_s: 3.0e9,
+                max_h_eff: 400.0,
+                max_h_demag: 250.0,
+                active_cell_count: 8,
+            },
+            fullmag_fdm_sys::fullmag_fdm_multilayer_layer_scalars_v1 {
+                e_ex: -0.5e-18,
+                e_demag: 1.0e-18,
+                e_ext: -0.25e-18,
+                e_ani: -0.75e-18,
+                e_dmi: 0.25e-18,
+                e_rotated_dmi: 0.0,
+                e_total: -0.25e-18,
+                mx: -0.25,
+                my: 0.75,
+                mz: 0.25,
+                m_weight: 6.0,
+                max_torque_apm: 180.0,
+                max_rhs_per_s: 5.0e9,
+                max_h_eff: 300.0,
+                max_h_demag: 350.0,
+                active_cell_count: 8,
+            },
+        ];
+
+        let stats = make_step_stats_from_gpu_layer_scalars(
+            7,
+            7.0e-13,
+            1.0e-13,
+            1234,
+            Some(1.5e-13),
+            &["bottom", "top"],
+            &layer_scalars,
+            true,
+        );
+
+        assert_eq!(stats.step, 7);
+        assert_eq!(stats.time, 7.0e-13);
+        assert_eq!(stats.dt, 1.0e-13);
+        assert_eq!(stats.wall_time_ns, 1234);
+        assert_eq!(stats.dt_suggested, Some(1.5e-13));
+        assert!((stats.e_ex - (-2.0e-18)).abs() < 1e-32);
+        assert!((stats.e_demag - 3.0e-18).abs() < 1e-32);
+        assert!((stats.e_ext - (-0.75e-18)).abs() < 1e-32);
+        assert!((stats.e_ani - (-1.0e-18)).abs() < 1e-32);
+        assert!((stats.e_dmi - 1.0e-18).abs() < 1e-32);
+        assert!((stats.e_rotated_dmi - 0.25e-18).abs() < 1e-32);
+        assert!((stats.e_total - 0.25e-18).abs() < 1e-32);
+        assert!((stats.mx - ((0.5 * 2.0 - 0.25 * 6.0) / 8.0)).abs() < 1e-15);
+        assert!((stats.my - ((0.75 * 6.0) / 8.0)).abs() < 1e-15);
+        assert!((stats.mz - ((0.5 * 2.0 + 0.25 * 6.0) / 8.0)).abs() < 1e-15);
+        assert_eq!(stats.max_torque_Apm, 180.0);
+        assert_eq!(stats.max_torque_T, 180.0 * crate::MU0);
+        assert_eq!(stats.max_dm_dt, 5.0e9);
+        assert_eq!(stats.max_rhs_norm_per_s, 5.0e9);
+        assert_eq!(stats.max_h_eff, 400.0);
+        assert_eq!(stats.max_h_demag, 350.0);
+        assert_eq!(stats.per_object_scalars.len(), 2);
+        assert_eq!(
+            stats.per_object_scalars["bottom"].get("m_weight"),
+            Some(&2.0)
+        );
+        assert_eq!(
+            stats.per_object_scalars["top"].get("max_h_demag"),
+            Some(&350.0)
+        );
+    }
+
+    #[test]
+    fn device_resident_scalar_only_run_avoids_full_field_d2h_snapshots() {
+        if !is_cuda_available() {
+            eprintln!("skipping device-resident scalar-only D2H test: CUDA backend is not available");
+            return;
+        }
+
+        let plan = make_bounded_device_resident_plan();
+        let cpu_plan = with_cpu_kernel_summary(&plan);
+        let cpu = multilayer_reference::execute_reference_fdm_multilayer(
+            &cpu_plan,
+            3e-13,
+            &[],
+            None,
+            None,
+        )
+        .expect("cpu multilayer reference");
+        let cuda = execute_cuda_fdm_multilayer(&plan, 3e-13, &[])
+            .expect("device-resident scalar-only multilayer run");
+
+        let telemetry = cuda
+            .provenance
+            .fdm_multilayer_transfer_telemetry
+            .expect("device-resident provenance must expose transfer telemetry");
+        assert_eq!(
+            telemetry.host_snapshot_count, 0,
+            "scalar-only device-resident run must not perform full-grid host snapshots"
+        );
+        assert_eq!(
+            telemetry.observed_snapshot_d2h_transfer_count, 0,
+            "scalar-only device-resident run must download zero full-grid observable vector fields"
+        );
+        assert_eq!(cuda.result.steps.len(), cpu.result.steps.len());
+        let cpu_final = cpu.result.steps.last().expect("cpu final");
+        let cuda_final = cuda.result.steps.last().expect("cuda final");
+        let rel_gap =
+            (cuda_final.e_total - cpu_final.e_total).abs() / cpu_final.e_total.abs().max(1e-30);
+        assert!(
+            rel_gap < 1e-6,
+            "GPU scalar reduction must match CPU reference energies; rel_gap={rel_gap} cpu={} cuda={}",
+            cpu_final.e_total,
+            cuda_final.e_total
+        );
+    }
+
+    #[test]
+    fn masked_native_stacked_observables_match_gpu_scalar_global_average_m() {
+        let mut plan = make_auto_plan(false, ExecutionPrecision::Double);
+        // Mask off half of layer 1 (8 active cells vs 16 in layer 0) with distinct directions.
+        let mut mask = vec![true; 16];
+        for (i, active) in mask.iter_mut().enumerate() {
+            if i >= 8 {
+                *active = false;
+                plan.layers[1].initial_magnetization[i] = [0.0, 0.0, 0.0];
+            } else {
+                plan.layers[1].initial_magnetization[i] = [0.0, 0.0, 1.0];
+            }
+        }
+        plan.layers[1].native_active_mask = Some(mask);
+        let native = build_native_stacked_cuda_plan(&plan)
+            .expect("native stacked plan should build")
+            .expect("masked stacked plan should use native stacked fast path");
+        let cell_count = native.combined_plan.initial_magnetization.len();
+        let zero_field = vec![[0.0, 0.0, 0.0]; cell_count];
+
+        let observables = observe_native_stacked_fields(
+            &native,
+            &native.combined_plan.initial_magnetization,
+            &zero_field,
+            &zero_field,
+            &zero_field,
+            &zero_field,
+            &zero_field,
+        )
+        .expect("masked native stacked observables");
+        let host_stats = make_step_stats(0, 0.0, 0.0, 0, &observables);
+
+        let cell_volume = native.combined_plan.cell_size[0]
+            * native.combined_plan.cell_size[1]
+            * native.combined_plan.cell_size[2];
+        let ms = native.combined_plan.material.saturation_magnetisation;
+        let gpu_scalars = [
+            fullmag_fdm_sys::fullmag_fdm_multilayer_layer_scalars_v1 {
+                e_ex: 0.0,
+                e_demag: 0.0,
+                e_ext: 0.0,
+                e_ani: 0.0,
+                e_dmi: 0.0,
+                e_rotated_dmi: 0.0,
+                e_total: 0.0,
+                mx: 1.0,
+                my: 0.0,
+                mz: 0.0,
+                m_weight: 16.0 * cell_volume * ms,
+                max_torque_apm: 0.0,
+                max_rhs_per_s: 0.0,
+                max_h_eff: 0.0,
+                max_h_demag: 0.0,
+                active_cell_count: 16,
+            },
+            fullmag_fdm_sys::fullmag_fdm_multilayer_layer_scalars_v1 {
+                e_ex: 0.0,
+                e_demag: 0.0,
+                e_ext: 0.0,
+                e_ani: 0.0,
+                e_dmi: 0.0,
+                e_rotated_dmi: 0.0,
+                e_total: 0.0,
+                mx: 0.0,
+                my: 0.0,
+                mz: 1.0,
+                m_weight: 8.0 * cell_volume * ms,
+                max_torque_apm: 0.0,
+                max_rhs_per_s: 0.0,
+                max_h_eff: 0.0,
+                max_h_demag: 0.0,
+                active_cell_count: 8,
+            },
+        ];
+        let gpu_stats = make_step_stats_from_gpu_layer_scalars(
+            0,
+            0.0,
+            0.0,
+            0,
+            None,
+            &["free", "ref"],
+            &gpu_scalars,
+            true,
+        );
+
+        assert!(
+            observables.per_object_scalars["free"].contains_key("m_weight")
+                && observables.per_object_scalars["ref"].contains_key("m_weight"),
+            "observe_native_stacked_fields must publish per-layer m_weight"
+        );
+        assert!(
+            (host_stats.mx - gpu_stats.mx).abs() < 1e-15
+                && (host_stats.my - gpu_stats.my).abs() < 1e-15
+                && (host_stats.mz - gpu_stats.mz).abs() < 1e-15,
+            "masked native stacked global <m> must match GPU scalar active-cell average: host=({}, {}, {}) gpu=({}, {}, {})",
+            host_stats.mx,
+            host_stats.my,
+            host_stats.mz,
+            gpu_stats.mx,
+            gpu_stats.my,
+            gpu_stats.mz
+        );
+        assert!((host_stats.mx - (16.0 / 24.0)).abs() < 1e-15);
+        assert!((host_stats.mz - (8.0 / 24.0)).abs() < 1e-15);
+    }
+
+    #[test]
+    fn device_resident_custom_scalar_schedule_preserves_nonzero_terminal_stats() {
+        if !is_cuda_available() {
+            eprintln!("skipping custom scalar schedule terminal stats test: CUDA backend is not available");
+            return;
+        }
+
+        let mut plan = make_bounded_device_resident_plan();
+        // Disable relaxation so step 3 genuinely has scalar_due == false and
+        // exercises the terminal GPU scalar snapshot fallback path.
+        plan.relaxation = None;
+        // Custom scalar schedule at 2e-13 does not land on until_seconds=3e-13 (step 3).
+        let outputs = [OutputIR::Scalar {
+            name: "E_total".to_string(),
+            every_seconds: 2.0e-13,
+        }];
+        let cpu_plan = with_cpu_kernel_summary(&plan);
+        let cpu = multilayer_reference::execute_reference_fdm_multilayer(
+            &cpu_plan,
+            3.0e-13,
+            &outputs,
+            None,
+            None,
+        )
+        .expect("cpu multilayer reference with custom scalar schedule");
+        let cuda = execute_cuda_fdm_multilayer(&plan, 3.0e-13, &outputs)
+            .expect("device-resident multilayer run with custom scalar schedule");
+
+        let cpu_final = cpu.result.steps.last().expect("cpu final");
+        let cuda_final = cuda.result.steps.last().expect("cuda final");
+        assert_eq!(cuda_final.step, 3);
+        assert_eq!(cuda_final.per_object_scalars.len(), 2);
+        assert!(
+            cuda_final.max_torque_Apm > 0.0 && cuda_final.e_total.abs() > 0.0,
+            "terminal stats must not be zeroed when final step skips scalar_schedules"
+        );
+        let rel_gap =
+            (cuda_final.e_total - cpu_final.e_total).abs() / cpu_final.e_total.abs().max(1e-30);
+        assert!(
+            rel_gap < 1e-6,
+            "terminal stats with custom scalar schedule must match CPU reference; rel_gap={rel_gap} cpu={} cuda={}",
+            cpu_final.e_total,
+            cuda_final.e_total
         );
     }
 }

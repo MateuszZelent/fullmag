@@ -71,6 +71,7 @@ constexpr std::size_t no_component = std::numeric_limits<std::size_t>::max();
 
 struct DomainAnalysis {
     std::vector<std::uint8_t> conducting;
+    std::vector<std::size_t> conducting_cells;
     std::vector<std::size_t> component_of_cell;
     std::vector<std::vector<std::size_t>> component_cells;
     std::vector<std::uint8_t> component_anchored;
@@ -83,6 +84,46 @@ struct DomainAnalysis {
     std::array<std::vector<const SpecifiedOutwardCurrentDensityFace *>, 3>
         outward_density_by_face;
     std::array<std::size_t, 6> outward_density_count_by_boundary{};
+};
+
+struct CellNeighbors {
+    std::array<std::size_t, 6> cells{};
+    std::array<std::size_t, 6> axis{};
+    std::array<std::size_t, 6> face_index{};
+    std::size_t count = 0;
+};
+
+struct InternalChargeEdge {
+    std::size_t lower = 0;
+    std::size_t upper = 0;
+    double weight = 0.0;
+    double sigma_or_inv_r = 0.0;
+    double spacing = 1.0;
+    bool direct_weight_finite = true;
+    bool is_mixing = false;
+};
+
+struct VoltageElectrodeTerm {
+    std::size_t cell = 0;
+    double conductivity = 0.0;
+    double half_spacing = 0.0;
+    double spacing = 1.0;
+};
+
+struct TotalCurrentElectrodeTerm {
+    double inv_conductance_sum = 0.0;
+    double half_spacing = 0.0;
+    double spacing = 1.0;
+    std::vector<std::size_t> cells;
+    std::vector<double> conductivities;
+    std::vector<double> cell_conductances;
+};
+
+struct LinearChargeOperator {
+    std::vector<InternalChargeEdge> internal_edges;
+    std::vector<VoltageElectrodeTerm> voltage_terms;
+    std::vector<TotalCurrentElectrodeTerm> total_current_terms;
+    std::vector<double> inv_diag;
 };
 
 struct OperatorWorkspace {
@@ -249,61 +290,50 @@ double face_area(const Grid &grid, Face face) {
     return grid.dx_m * grid.dy_m;
 }
 
-std::vector<std::size_t> neighboring_cells(const Grid &grid, std::size_t cell) {
+CellNeighbors neighboring_cells(const Grid &grid, std::size_t cell) {
     const std::size_t x = cell % grid.nx;
     const std::size_t yz = cell / grid.nx;
     const std::size_t y = yz % grid.ny;
     const std::size_t z = yz / grid.ny;
-    std::vector<std::size_t> neighbors;
-    neighbors.reserve(6);
+    const std::size_t xy = grid.nx * grid.ny;
+    CellNeighbors neighbors;
     if (x > 0) {
-        neighbors.push_back(cell_index(grid, x - 1, y, z));
+        const std::size_t idx = neighbors.count++;
+        neighbors.cells[idx] = cell - 1;
+        neighbors.axis[idx] = 0;
+        neighbors.face_index[idx] = x + (grid.nx + 1) * (y + grid.ny * z);
     }
     if (x + 1 < grid.nx) {
-        neighbors.push_back(cell_index(grid, x + 1, y, z));
+        const std::size_t idx = neighbors.count++;
+        neighbors.cells[idx] = cell + 1;
+        neighbors.axis[idx] = 0;
+        neighbors.face_index[idx] = (x + 1) + (grid.nx + 1) * (y + grid.ny * z);
     }
     if (y > 0) {
-        neighbors.push_back(cell_index(grid, x, y - 1, z));
+        const std::size_t idx = neighbors.count++;
+        neighbors.cells[idx] = cell - grid.nx;
+        neighbors.axis[idx] = 1;
+        neighbors.face_index[idx] = x + grid.nx * (y + (grid.ny + 1) * z);
     }
     if (y + 1 < grid.ny) {
-        neighbors.push_back(cell_index(grid, x, y + 1, z));
+        const std::size_t idx = neighbors.count++;
+        neighbors.cells[idx] = cell + grid.nx;
+        neighbors.axis[idx] = 1;
+        neighbors.face_index[idx] = x + grid.nx * ((y + 1) + (grid.ny + 1) * z);
     }
     if (z > 0) {
-        neighbors.push_back(cell_index(grid, x, y, z - 1));
+        const std::size_t idx = neighbors.count++;
+        neighbors.cells[idx] = cell - xy;
+        neighbors.axis[idx] = 2;
+        neighbors.face_index[idx] = x + grid.nx * (y + grid.ny * z);
     }
     if (z + 1 < grid.nz) {
-        neighbors.push_back(cell_index(grid, x, y, z + 1));
+        const std::size_t idx = neighbors.count++;
+        neighbors.cells[idx] = cell + xy;
+        neighbors.axis[idx] = 2;
+        neighbors.face_index[idx] = x + grid.nx * (y + grid.ny * (z + 1));
     }
     return neighbors;
-}
-
-const OrientedMixingInterface *interface_between(const Grid &grid,
-                                                 const DomainAnalysis &analysis,
-                                                 std::size_t left,
-                                                 std::size_t right) {
-    const auto coordinates = [&grid](std::size_t cell) {
-        const std::size_t x = cell % grid.nx;
-        const std::size_t yz = cell / grid.nx;
-        return std::array<std::size_t, 3>{x, yz % grid.ny, yz / grid.ny};
-    };
-    const auto left_coordinates = coordinates(left);
-    const auto right_coordinates = coordinates(right);
-    std::size_t axis = 0;
-    while (axis < 3 && left_coordinates[axis] == right_coordinates[axis]) {
-        ++axis;
-    }
-    if (axis == 3) {
-        return nullptr;
-    }
-    const std::size_t negative = left_coordinates[axis] < right_coordinates[axis]
-                                     ? left
-                                     : right;
-    const std::size_t positive = negative == left ? right : left;
-    std::size_t face = 0;
-    if (!structured_face_index(grid, {axis, negative, positive}, face)) {
-        return nullptr;
-    }
-    return analysis.interface_by_face[axis][face];
 }
 
 void populate_boundary_cells(const Problem &problem, DomainAnalysis &analysis) {
@@ -378,18 +408,21 @@ SolveResult analyze_problem(const Problem &problem,
     }
 
     analysis.conducting.assign(count, 0);
+    analysis.conducting_cells.clear();
+    analysis.conducting_cells.reserve(count);
     for (std::size_t cell = 0; cell < count; ++cell) {
         const double conductivity = problem.conductivity_s_per_m[cell];
         if (!std::isfinite(conductivity) || conductivity < 0.0) {
             return failure(Status::invalid_argument,
                            "charge conductivity must be finite and non-negative");
         }
-        analysis.conducting[cell] =
-            static_cast<std::uint8_t>(problem.active_cells[cell] != 0 && conductivity > 0.0);
+        const bool is_conducting = problem.active_cells[cell] != 0 && conductivity > 0.0;
+        analysis.conducting[cell] = static_cast<std::uint8_t>(is_conducting);
+        if (is_conducting) {
+            analysis.conducting_cells.push_back(cell);
+        }
     }
-    if (std::none_of(analysis.conducting.begin(),
-                     analysis.conducting.end(),
-                     [](std::uint8_t value) { return value != 0; })) {
+    if (analysis.conducting_cells.empty()) {
         return failure(Status::invalid_argument,
                        "charge transport requires at least one active conducting cell");
     }
@@ -524,8 +557,8 @@ SolveResult analyze_problem(const Problem &problem,
     }
 
     analysis.component_of_cell.assign(count, no_component);
-    for (std::size_t seed = 0; seed < count; ++seed) {
-        if (!analysis.conducting[seed] || analysis.component_of_cell[seed] != no_component) {
+    for (std::size_t seed : analysis.conducting_cells) {
+        if (analysis.component_of_cell[seed] != no_component) {
             continue;
         }
         const std::size_t component = analysis.component_cells.size();
@@ -537,8 +570,11 @@ SolveResult analyze_problem(const Problem &problem,
             const std::size_t cell = queue.front();
             queue.pop();
             analysis.component_cells.back().push_back(cell);
-            for (std::size_t neighbor : neighboring_cells(grid, cell)) {
-                const auto *interface = interface_between(grid, analysis, cell, neighbor);
+            const auto neighbors = neighboring_cells(grid, cell);
+            for (std::size_t idx = 0; idx < neighbors.count; ++idx) {
+                const std::size_t neighbor = neighbors.cells[idx];
+                const auto *interface =
+                    analysis.interface_by_face[neighbors.axis[idx]][neighbors.face_index[idx]];
                 const bool charge_connected =
                     interface == nullptr ||
                     interface->g_up_s_per_m2 + interface->g_down_s_per_m2 > 0.0;
@@ -577,35 +613,21 @@ SolveResult analyze_problem(const Problem &problem,
                                "one driven conductor component may contain exactly one impressed potential jump source cut");
             }
         }
+        std::vector<std::uint8_t> visited(count, 0);
         for (const auto &jump : problem.impressed_potential_jump_faces) {
-            std::vector<std::uint8_t> visited(count, 0);
+            std::fill(visited.begin(), visited.end(), 0);
             std::queue<std::size_t> queue;
             queue.push(jump.face.negative_cell);
             visited[jump.face.negative_cell] = 1;
             while (!queue.empty()) {
                 const std::size_t cell = queue.front();
                 queue.pop();
-                for (std::size_t neighbor : neighboring_cells(grid, cell)) {
-                    const auto coordinates = [&grid](std::size_t index) {
-                        const std::size_t x = index % grid.nx;
-                        const std::size_t yz = index / grid.nx;
-                        return std::array<std::size_t, 3>{x, yz % grid.ny,
-                                                          yz / grid.ny};
-                    };
-                    const auto left = coordinates(cell);
-                    const auto right = coordinates(neighbor);
-                    std::size_t axis = 0;
-                    while (axis < 3 && left[axis] == right[axis]) {
-                        ++axis;
-                    }
-                    const std::size_t negative =
-                        left[axis] < right[axis] ? cell : neighbor;
-                    const std::size_t positive = negative == cell ? neighbor : cell;
-                    std::size_t face = 0;
-                    const bool valid_face = structured_face_index(
-                        grid, {axis, negative, positive}, face);
-                    if (!valid_face ||
-                        analysis.potential_jump_by_face[axis][face] != nullptr ||
+                const auto neighbors = neighboring_cells(grid, cell);
+                for (std::size_t idx = 0; idx < neighbors.count; ++idx) {
+                    const std::size_t neighbor = neighbors.cells[idx];
+                    const std::size_t axis = neighbors.axis[idx];
+                    const std::size_t face = neighbors.face_index[idx];
+                    if (analysis.potential_jump_by_face[axis][face] != nullptr ||
                         !analysis.conducting[neighbor] || visited[neighbor]) {
                         continue;
                     }
@@ -957,10 +979,8 @@ double dot_conducting(const std::vector<double> &left,
                       const std::vector<double> &right,
                       const DomainAnalysis &analysis) {
     double result = 0.0;
-    for (std::size_t cell = 0; cell < left.size(); ++cell) {
-        if (analysis.conducting[cell]) {
-            result += left[cell] * right[cell];
-        }
+    for (std::size_t cell : analysis.conducting_cells) {
+        result += left[cell] * right[cell];
     }
     return result;
 }
@@ -969,11 +989,12 @@ double l2_conducting(const std::vector<double> &values,
                      const DomainAnalysis &analysis) {
     double scale = 0.0;
     double sum_squares = 1.0;
-    for (std::size_t cell = 0; cell < values.size(); ++cell) {
-        if (!analysis.conducting[cell] || values[cell] == 0.0) {
+    for (std::size_t cell : analysis.conducting_cells) {
+        const double value = values[cell];
+        if (value == 0.0) {
             continue;
         }
-        const double magnitude = std::abs(values[cell]);
+        const double magnitude = std::abs(value);
         if (!std::isfinite(magnitude)) {
             return std::numeric_limits<double>::quiet_NaN();
         }
@@ -1222,45 +1243,266 @@ Diagnostics diagnostics(const Problem &problem,
     return result;
 }
 
-} // namespace
+LinearChargeOperator build_linear_charge_operator(const Problem &problem,
+                                                  const DomainAnalysis &analysis) {
+    const auto &grid = problem.grid;
+    const std::size_t count = problem.conductivity_s_per_m.size();
+    LinearChargeOperator op;
+    op.internal_edges.reserve(3 * analysis.conducting_cells.size());
 
-std::vector<CellCurrentDensity>
-reconstruct_cell_current_density(const Grid &grid,
-                                 const FaceCurrentDensity &face_current_density) {
-    std::size_t count = 0;
-    std::array<std::size_t, 3> expected_faces{};
-    if (!cell_count(grid, count) || !face_counts(grid, expected_faces) ||
-        face_current_density.x.size() != expected_faces[0] ||
-        face_current_density.y.size() != expected_faces[1] ||
-        face_current_density.z.size() != expected_faces[2]) {
-        throw std::invalid_argument("charge face-current dimensions do not match the grid");
+    // Normalize diagonal assembly to avoid overflow/underflow for extreme SI
+    // conductivities (e.g., sigma ~ 1e308 S/m or nanoscale dx ~ 1e-9 m).
+    double max_sigma = 0.0;
+    for (std::size_t cell : analysis.conducting_cells) {
+        max_sigma = std::max(max_sigma, problem.conductivity_s_per_m[cell]);
     }
-    std::vector<CellCurrentDensity> result(count);
+    const double inv_sigma_scale = max_sigma > 0.0 ? 1.0 / max_sigma : 1.0;
+    const double min_spacing = std::min({grid.dx_m, grid.dy_m, grid.dz_m});
+    const double inv_h_scale = min_spacing > 0.0 ? 1.0 / min_spacing : 1.0;
+
+    std::vector<double> diag_raw(count, 0.0);
+    std::vector<double> diag_norm(count, 0.0);
+
+    auto register_internal_edge = [&](std::size_t axis,
+                                      std::size_t face,
+                                      std::size_t lower,
+                                      std::size_t upper,
+                                      double spacing) {
+        if (!analysis.conducting[lower] || !analysis.conducting[upper]) {
+            return;
+        }
+        const double s_lo = problem.conductivity_s_per_m[lower];
+        const double s_hi = problem.conductivity_s_per_m[upper];
+        const double d_norm = spacing * inv_h_scale;
+        if (const auto *interface = analysis.interface_by_face[axis][face];
+            interface != nullptr) {
+            const double g_i = interface->g_up_s_per_m2 + interface->g_down_s_per_m2;
+            if (g_i == 0.0) {
+                return;
+            }
+            const double resistance =
+                0.5 * spacing / s_lo + 1.0 / g_i + 0.5 * spacing / s_hi;
+            const double inv_r = 1.0 / resistance;
+            const double weight = inv_r / spacing;
+            const double g_i_norm = (g_i * min_spacing) * inv_sigma_scale;
+            const double s_lo_norm = s_lo * inv_sigma_scale;
+            const double s_hi_norm = s_hi * inv_sigma_scale;
+            const double r_norm =
+                0.5 * d_norm / s_lo_norm +
+                (g_i_norm > 0.0 ? 1.0 / g_i_norm : 0.0) +
+                0.5 * d_norm / s_hi_norm;
+            const double w_norm = (std::isfinite(r_norm) && r_norm > 0.0)
+                                      ? 1.0 / (r_norm * d_norm)
+                                      : 0.0;
+            op.internal_edges.push_back(
+                {lower, upper, weight, inv_r, spacing, std::isfinite(weight), true});
+            if (std::isfinite(weight)) {
+                diag_raw[lower] += weight;
+                diag_raw[upper] += weight;
+            } else {
+                diag_raw[lower] = std::numeric_limits<double>::infinity();
+                diag_raw[upper] = std::numeric_limits<double>::infinity();
+            }
+            diag_norm[lower] += w_norm;
+            diag_norm[upper] += w_norm;
+            return;
+        }
+        const double sigma_h = harmonic_mean(s_lo, s_hi);
+        const double weight = (sigma_h / spacing) / spacing;
+        const double sigma_h_norm = harmonic_mean(s_lo * inv_sigma_scale, s_hi * inv_sigma_scale);
+        const double w_norm = (sigma_h_norm / d_norm) / d_norm;
+        op.internal_edges.push_back(
+            {lower, upper, weight, sigma_h, spacing, std::isfinite(weight), false});
+        if (std::isfinite(weight)) {
+            diag_raw[lower] += weight;
+            diag_raw[upper] += weight;
+        } else {
+            diag_raw[lower] = std::numeric_limits<double>::infinity();
+            diag_raw[upper] = std::numeric_limits<double>::infinity();
+        }
+        diag_norm[lower] += w_norm;
+        diag_norm[upper] += w_norm;
+    };
+
     for (std::size_t z = 0; z < grid.nz; ++z) {
         for (std::size_t y = 0; y < grid.ny; ++y) {
-            for (std::size_t x = 0; x < grid.nx; ++x) {
-                const std::size_t cell = cell_index(grid, x, y, z);
-                const std::size_t x_low = x + (grid.nx + 1) * (y + grid.ny * z);
-                const std::size_t x_high = x_low + 1;
-                const std::size_t y_low = x + grid.nx * (y + (grid.ny + 1) * z);
-                const std::size_t y_high = y_low + grid.nx;
-                const std::size_t z_low = x + grid.nx * (y + grid.ny * z);
-                const std::size_t z_high = z_low + grid.nx * grid.ny;
-                result[cell] = {
-                    0.5 * (face_current_density.x[x_low] +
-                           face_current_density.x[x_high]),
-                    0.5 * (face_current_density.y[y_low] +
-                           face_current_density.y[y_high]),
-                    0.5 * (face_current_density.z[z_low] +
-                           face_current_density.z[z_high]),
-                };
+            for (std::size_t face_x = 1; face_x < grid.nx; ++face_x) {
+                const std::size_t face = face_x + (grid.nx + 1) * (y + grid.ny * z);
+                const std::size_t lower = cell_index(grid, face_x - 1, y, z);
+                register_internal_edge(0, face, lower, lower + 1, grid.dx_m);
             }
         }
     }
-    return result;
+    for (std::size_t z = 0; z < grid.nz; ++z) {
+        for (std::size_t face_y = 1; face_y < grid.ny; ++face_y) {
+            for (std::size_t x = 0; x < grid.nx; ++x) {
+                const std::size_t face = x + grid.nx * (face_y + (grid.ny + 1) * z);
+                const std::size_t lower = cell_index(grid, x, face_y - 1, z);
+                register_internal_edge(1, face, lower, lower + grid.nx, grid.dy_m);
+            }
+        }
+    }
+    const std::size_t xy = grid.nx * grid.ny;
+    for (std::size_t face_z = 1; face_z < grid.nz; ++face_z) {
+        for (std::size_t y = 0; y < grid.ny; ++y) {
+            for (std::size_t x = 0; x < grid.nx; ++x) {
+                const std::size_t face = x + grid.nx * (y + grid.ny * face_z);
+                const std::size_t lower = cell_index(grid, x, y, face_z - 1);
+                register_internal_edge(2, face, lower, lower + xy, grid.dz_m);
+            }
+        }
+    }
+
+    for (std::size_t side = 0; side < 6; ++side) {
+        const auto &condition = analysis.boundary[side];
+        const Face face_enum = static_cast<Face>(side);
+        const double spacing = face_spacing(grid, face_enum);
+        const double half_spacing = 0.5 * spacing;
+        const double d_norm = spacing * inv_h_scale;
+        if (condition.kind == BoundaryKind::voltage_electrode) {
+            for (std::size_t cell : analysis.boundary_cells[side]) {
+                if (!analysis.conducting[cell]) {
+                    continue;
+                }
+                const double sigma = problem.conductivity_s_per_m[cell];
+                op.voltage_terms.push_back({cell, sigma, half_spacing, spacing});
+                diag_raw[cell] += (sigma / half_spacing) / spacing;
+                diag_norm[cell] += 2.0 * (sigma * inv_sigma_scale) / (d_norm * d_norm);
+            }
+        } else if (condition.kind == BoundaryKind::total_current_electrode) {
+            TotalCurrentElectrodeTerm term;
+            term.half_spacing = half_spacing;
+            term.spacing = spacing;
+            const double area = face_area(grid, face_enum);
+            double conductance_sum = 0.0;
+            for (std::size_t cell : analysis.boundary_cells[side]) {
+                if (!analysis.conducting[cell]) {
+                    continue;
+                }
+                const double sigma = problem.conductivity_s_per_m[cell];
+                const double conductance = sigma * area / half_spacing;
+                term.cells.push_back(cell);
+                term.conductivities.push_back(sigma);
+                term.cell_conductances.push_back(conductance);
+                conductance_sum += conductance;
+            }
+            if (conductance_sum > 0.0 && std::isfinite(conductance_sum)) {
+                term.inv_conductance_sum = 1.0 / conductance_sum;
+                for (std::size_t idx = 0; idx < term.cells.size(); ++idx) {
+                    const double share = term.cell_conductances[idx] * term.inv_conductance_sum;
+                    const double sigma_norm = term.conductivities[idx] * inv_sigma_scale;
+                    const double weight_factor = std::max(0.0, 1.0 - share);
+                    diag_raw[term.cells[idx]] +=
+                        ((term.conductivities[idx] / half_spacing) / spacing) * weight_factor;
+                    diag_norm[term.cells[idx]] +=
+                        (2.0 * sigma_norm / (d_norm * d_norm)) * weight_factor;
+                }
+                op.total_current_terms.push_back(std::move(term));
+            }
+        }
+    }
+
+    // Prefer the exact physical inverse diagonal whenever all conducting cell
+    // diagonals lie well away from IEEE-754 overflow/underflow bounds; fall back
+    // to normalized inverse diagonals for extreme synthetic scales (e.g. 1e308).
+    bool use_raw_diag = !analysis.conducting_cells.empty();
+    for (std::size_t cell : analysis.conducting_cells) {
+        const double d = diag_raw[cell];
+        if (!std::isfinite(d) || d < 1.0e-100 || d > 1.0e100) {
+            use_raw_diag = false;
+            break;
+        }
+    }
+
+    op.inv_diag.assign(count, 0.0);
+    if (use_raw_diag) {
+        for (std::size_t cell : analysis.conducting_cells) {
+            op.inv_diag[cell] = 1.0 / diag_raw[cell];
+        }
+    } else {
+        double min_positive_diag = std::numeric_limits<double>::infinity();
+        for (std::size_t cell : analysis.conducting_cells) {
+            if (diag_norm[cell] > 0.0 && std::isfinite(diag_norm[cell])) {
+                min_positive_diag = std::min(min_positive_diag, diag_norm[cell]);
+            }
+        }
+        if (!std::isfinite(min_positive_diag)) {
+            min_positive_diag = 1.0;
+        }
+        for (std::size_t cell : analysis.conducting_cells) {
+            if (diag_norm[cell] > 0.0 && std::isfinite(diag_norm[cell])) {
+                const double scaled_inv = min_positive_diag / diag_norm[cell];
+                op.inv_diag[cell] =
+                    std::max(scaled_inv, std::numeric_limits<double>::min());
+            } else {
+                op.inv_diag[cell] = 1.0;
+            }
+        }
+    }
+    return op;
 }
 
+void apply_linear_charge_operator(const LinearChargeOperator &op,
+                                  const DomainAnalysis &analysis,
+                                  const std::vector<double> &input,
+                                  std::vector<double> &output) {
+    for (std::size_t cell : analysis.conducting_cells) {
+        output[cell] = 0.0;
+    }
+    for (const auto &edge : op.internal_edges) {
+        const double diff = input[edge.lower] - input[edge.upper];
+        double contribution = 0.0;
+        if (edge.direct_weight_finite) {
+            contribution = edge.weight * diff;
+        } else if (edge.is_mixing) {
+            contribution = (edge.sigma_or_inv_r * diff) / edge.spacing;
+        } else {
+            contribution = (edge.sigma_or_inv_r * (diff / edge.spacing)) / edge.spacing;
+        }
+        output[edge.lower] += contribution;
+        output[edge.upper] -= contribution;
+    }
+    for (const auto &term : op.voltage_terms) {
+        output[term.cell] +=
+            (term.conductivity * (input[term.cell] / term.half_spacing)) / term.spacing;
+    }
+    for (const auto &term : op.total_current_terms) {
+        double weighted = 0.0;
+        for (std::size_t idx = 0; idx < term.cells.size(); ++idx) {
+            weighted += term.cell_conductances[idx] * input[term.cells[idx]];
+        }
+        const double electrode_v = weighted * term.inv_conductance_sum;
+        for (std::size_t idx = 0; idx < term.cells.size(); ++idx) {
+            const std::size_t cell = term.cells[idx];
+            output[cell] += (term.conductivities[idx] *
+                             ((input[cell] - electrode_v) / term.half_spacing)) /
+                            term.spacing;
+        }
+    }
+}
+
+thread_local const std::vector<double> *tls_initial_guess = nullptr;
+
+struct ScopedInitialGuess {
+    const std::vector<double> *previous = nullptr;
+
+    explicit ScopedInitialGuess(const std::vector<double> *guess)
+        : previous(tls_initial_guess) {
+        tls_initial_guess = guess;
+    }
+
+    ~ScopedInitialGuess() {
+        tls_initial_guess = previous;
+    }
+
+    ScopedInitialGuess(const ScopedInitialGuess &) = delete;
+    ScopedInitialGuess &operator=(const ScopedInitialGuess &) = delete;
+};
+
+} // namespace
+
 SolveResult solve(const Problem &problem, const SolverOptions &options) {
+    const std::vector<double> *initial_guess = tls_initial_guess;
     try {
     DomainAnalysis analysis;
     if (auto validation = analyze_problem(problem, options, analysis); !validation.ok()) {
@@ -1277,7 +1519,7 @@ SolveResult solve(const Problem &problem, const SolverOptions &options) {
     }
     const std::vector<double> affine_offset = workspace.divergence;
     std::vector<double> rhs(count, 0.0);
-    for (std::size_t cell = 0; cell < count; ++cell) {
+    for (std::size_t cell : analysis.conducting_cells) {
         rhs[cell] = -affine_offset[cell];
     }
     if (!all_finite(rhs)) {
@@ -1311,78 +1553,167 @@ SolveResult solve(const Problem &problem, const SolverOptions &options) {
         return failure(Status::numerical_failure,
                        "charge RHS norm or algebraic tolerance is non-finite");
     }
-    std::vector<double> residual = rhs;
-    std::vector<double> direction = residual;
+
+    const LinearChargeOperator linear_operator =
+        build_linear_charge_operator(problem, analysis);
+
+    std::vector<double> residual(count, 0.0);
     std::vector<double> applied(count, 0.0);
-    double residual_squared = dot_conducting(residual, residual, analysis);
-    if (!std::isfinite(residual_squared) || residual_squared < 0.0) {
+    if (initial_guess != nullptr) {
+        if (initial_guess->size() != count) {
+            return failure(Status::invalid_argument,
+                           "charge initial guess length must match grid cell count");
+        }
+        for (std::size_t cell : analysis.conducting_cells) {
+            const double value = (*initial_guess)[cell];
+            if (!std::isfinite(value)) {
+                return failure(Status::numerical_failure,
+                               "charge initial guess contains a non-finite value");
+            }
+            potential[cell] = value;
+        }
+        project_unanchored_zero_mean(potential, analysis);
+        apply_linear_charge_operator(linear_operator, analysis, potential, applied);
+        project_unanchored_zero_mean(applied, analysis);
+        for (std::size_t cell : analysis.conducting_cells) {
+            residual[cell] = rhs[cell] - applied[cell];
+        }
+        project_unanchored_zero_mean(residual, analysis);
+    } else {
+        for (std::size_t cell : analysis.conducting_cells) {
+            residual[cell] = rhs[cell];
+        }
+    }
+
+    std::vector<double> preconditioned(count, 0.0);
+    std::vector<double> direction(count, 0.0);
+    double algebraic_residual = l2_conducting(residual, analysis);
+    for (std::size_t cell : analysis.conducting_cells) {
+        preconditioned[cell] = linear_operator.inv_diag[cell] * residual[cell];
+    }
+    project_unanchored_zero_mean(preconditioned, analysis);
+    double r_dot_z = 0.0;
+    for (std::size_t cell : analysis.conducting_cells) {
+        direction[cell] = preconditioned[cell];
+        r_dot_z += residual[cell] * preconditioned[cell];
+    }
+    if (!std::isfinite(algebraic_residual) || algebraic_residual < 0.0 ||
+        !std::isfinite(r_dot_z) || r_dot_z < 0.0) {
         return failure(Status::numerical_failure,
                        "charge recursive residual norm is non-finite");
     }
     std::size_t iterations = 0;
+    std::size_t residual_restarts = 0;
+    constexpr std::size_t max_residual_restarts = 8;
+    bool workspace_matches_potential = false;
 
-    while (std::sqrt(residual_squared) > tolerance && iterations < options.max_iterations) {
-        apply_residual(problem, analysis, direction, workspace);
-        if (!workspace_is_finite(workspace)) {
-            return failure(Status::numerical_failure,
-                           "charge operator produced a non-finite Krylov vector");
+    while (algebraic_residual > tolerance && iterations < options.max_iterations) {
+        if (r_dot_z <= 0.0) {
+            return failure(Status::singular_operator,
+                           "charge Jacobi preconditioner produced a non-positive inner product");
         }
-        for (std::size_t cell = 0; cell < count; ++cell) {
-            applied[cell] = workspace.divergence[cell] - affine_offset[cell];
-        }
+        apply_linear_charge_operator(linear_operator, analysis, direction, applied);
         project_unanchored_zero_mean(applied, analysis);
         const double denominator = dot_conducting(direction, applied, analysis);
         if (!std::isfinite(denominator) || denominator <= 0.0) {
             return failure(Status::singular_operator,
                            "charge operator is singular or not positive definite on the gauged conducting domain");
         }
-        const double alpha = residual_squared / denominator;
+        const double alpha = r_dot_z / denominator;
         if (!std::isfinite(alpha)) {
             return failure(Status::numerical_failure, "charge CG alpha is non-finite");
         }
-        for (std::size_t cell = 0; cell < count; ++cell) {
-            if (analysis.conducting[cell]) {
-                potential[cell] += alpha * direction[cell];
-                residual[cell] -= alpha * applied[cell];
-            }
+        for (std::size_t cell : analysis.conducting_cells) {
+            potential[cell] += alpha * direction[cell];
+            residual[cell] -= alpha * applied[cell];
         }
         project_unanchored_zero_mean(potential, analysis);
         project_unanchored_zero_mean(residual, analysis);
-        const double next_squared = dot_conducting(residual, residual, analysis);
-        if (!std::isfinite(next_squared) || next_squared < 0.0 ||
-            !all_finite(potential) || !all_finite(residual)) {
+        workspace_matches_potential = false;
+
+        const double next_residual = l2_conducting(residual, analysis);
+        if (!std::isfinite(next_residual) || next_residual < 0.0) {
             return failure(Status::numerical_failure,
                            "charge CG iterate or recursive residual is non-finite");
         }
         ++iterations;
-        if (std::sqrt(next_squared) <= tolerance) {
-            residual_squared = next_squared;
-            break;
+        if (next_residual <= tolerance) {
+            // Recompute the true finite-volume residual on candidate convergence
+            // so recursive residual drift at tight tolerances triggers a clean
+            // residual-replacement restart instead of premature exit.
+            apply_residual(problem, analysis, potential, workspace);
+            if (!workspace_is_finite(workspace) || !all_finite(potential)) {
+                return failure(Status::numerical_failure,
+                               "charge solution contains a non-finite potential, flux, or balance");
+            }
+            for (std::size_t cell : analysis.conducting_cells) {
+                residual[cell] =
+                    rhs[cell] - (workspace.divergence[cell] - affine_offset[cell]);
+            }
+            project_unanchored_zero_mean(residual, analysis);
+            const double true_residual = l2_conducting(residual, analysis);
+            if (!std::isfinite(true_residual)) {
+                return failure(Status::numerical_failure,
+                               "recomputed charge algebraic residual is non-finite");
+            }
+            workspace_matches_potential = true;
+            if (true_residual <= tolerance ||
+                residual_restarts >= max_residual_restarts ||
+                iterations >= options.max_iterations) {
+                algebraic_residual = next_residual;
+                break;
+            }
+            ++residual_restarts;
+            workspace_matches_potential = false;
+            for (std::size_t cell : analysis.conducting_cells) {
+                preconditioned[cell] = linear_operator.inv_diag[cell] * residual[cell];
+            }
+            project_unanchored_zero_mean(preconditioned, analysis);
+            r_dot_z = 0.0;
+            for (std::size_t cell : analysis.conducting_cells) {
+                direction[cell] = preconditioned[cell];
+                r_dot_z += residual[cell] * preconditioned[cell];
+            }
+            if (!std::isfinite(r_dot_z) || r_dot_z < 0.0) {
+                return failure(Status::numerical_failure,
+                               "charge CG residual replacement produced a non-finite inner product");
+            }
+            algebraic_residual = true_residual;
+            continue;
         }
-        const double beta = next_squared / residual_squared;
+        for (std::size_t cell : analysis.conducting_cells) {
+            preconditioned[cell] = linear_operator.inv_diag[cell] * residual[cell];
+        }
+        project_unanchored_zero_mean(preconditioned, analysis);
+        const double next_r_dot_z = dot_conducting(residual, preconditioned, analysis);
+        if (!std::isfinite(next_r_dot_z) || next_r_dot_z < 0.0) {
+            return failure(Status::numerical_failure,
+                           "charge CG iterate or recursive residual is non-finite");
+        }
+        const double beta = next_r_dot_z / r_dot_z;
         if (!std::isfinite(beta)) {
             return failure(Status::numerical_failure, "charge CG beta is non-finite");
         }
-        for (std::size_t cell = 0; cell < count; ++cell) {
-            if (analysis.conducting[cell]) {
-                direction[cell] = residual[cell] + beta * direction[cell];
-            }
+        for (std::size_t cell : analysis.conducting_cells) {
+            direction[cell] = preconditioned[cell] + beta * direction[cell];
         }
-        residual_squared = next_squared;
+        algebraic_residual = next_residual;
+        r_dot_z = next_r_dot_z;
     }
-    const double algebraic_residual = std::sqrt(residual_squared);
     if (algebraic_residual > tolerance) {
         return failure(Status::did_not_converge,
                        "charge CG did not converge within the requested iteration budget");
     }
 
-    apply_residual(problem, analysis, potential, workspace);
-    if (!workspace_is_finite(workspace) || !all_finite(potential)) {
-        return failure(Status::numerical_failure,
-                       "charge solution contains a non-finite potential, flux, or balance");
+    if (!workspace_matches_potential) {
+        apply_residual(problem, analysis, potential, workspace);
+        if (!workspace_is_finite(workspace) || !all_finite(potential)) {
+            return failure(Status::numerical_failure,
+                           "charge solution contains a non-finite potential, flux, or balance");
+        }
     }
     std::vector<double> recomputed_residual(count, 0.0);
-    for (std::size_t cell = 0; cell < count; ++cell) {
+    for (std::size_t cell : analysis.conducting_cells) {
         recomputed_residual[cell] =
             rhs[cell] - (workspace.divergence[cell] - affine_offset[cell]);
     }
@@ -1448,9 +1779,8 @@ SolveResult solve(const Problem &problem, const SolverOptions &options) {
                  condition.value});
         }
     }
-    const auto observations = interface_observations(problem,
-                                                     solution.potential_v,
-                                                     solution.face_current_density_a_per_m2);
+    auto interface_flux_observations = interface_observations(
+        problem, solution.potential_v, solution.face_current_density_a_per_m2);
     static std::atomic<std::uint64_t> next_snapshot_identity{1};
     const std::uint64_t snapshot_identity =
         next_snapshot_identity.fetch_add(1, std::memory_order_relaxed);
@@ -1467,7 +1797,7 @@ SolveResult solve(const Problem &problem, const SolverOptions &options) {
                                    solution.face_current_density_a_per_m2,
                                    problem.interfaces,
                                    problem.impressed_potential_jump_faces,
-                                   observations));
+                                   std::move(interface_flux_observations)));
     solution.provenance = {api_version,
                            problem.impressed_potential_jump_faces.empty()
                                ? operator_version
@@ -1479,11 +1809,58 @@ SolveResult solve(const Problem &problem, const SolverOptions &options) {
     return {Status::ok, {}, std::move(solution)};
     } catch (const std::bad_alloc &) {
         return failure(Status::invalid_argument,
-                       "charge grid or face buffers exceed available allocation capacity");
+                       "charge grid or solver buffers exceed available allocation capacity");
     } catch (const std::length_error &) {
         return failure(Status::invalid_argument,
-                       "charge grid or face buffer length exceeds the implementation limit");
+                       "charge grid or solver buffer length exceeds the implementation limit");
     }
+}
+
+namespace detail {
+
+SolveResult solve_with_initial_guess(const Problem &problem,
+                                     const SolverOptions &options,
+                                     const std::vector<double> *initial_guess) {
+    const ScopedInitialGuess guard(initial_guess);
+    return solve(problem, options);
+}
+
+} // namespace detail
+
+std::vector<CellCurrentDensity>
+reconstruct_cell_current_density(const Grid &grid,
+                                 const FaceCurrentDensity &face_current_density) {
+    std::size_t count = 0;
+    std::array<std::size_t, 3> expected_faces{};
+    if (!cell_count(grid, count) || !face_counts(grid, expected_faces) ||
+        face_current_density.x.size() != expected_faces[0] ||
+        face_current_density.y.size() != expected_faces[1] ||
+        face_current_density.z.size() != expected_faces[2]) {
+        throw std::invalid_argument("charge face-current dimensions do not match the grid");
+    }
+    std::vector<CellCurrentDensity> result(count);
+    for (std::size_t z = 0; z < grid.nz; ++z) {
+        for (std::size_t y = 0; y < grid.ny; ++y) {
+            for (std::size_t x = 0; x < grid.nx; ++x) {
+                const std::size_t cell = cell_index(grid, x, y, z);
+                const std::size_t x_low = x + (grid.nx + 1) * (y + grid.ny * z);
+                const std::size_t x_high = x_low + 1;
+                const std::size_t y_low = x + grid.nx * (y + (grid.ny + 1) * z);
+                const std::size_t y_high = y_low + grid.nx;
+                const std::size_t z_low = x + grid.nx * (y + grid.ny * z);
+                const std::size_t z_high = z_low + grid.nx * grid.ny;
+                result[cell] = {
+                    0.5 * (face_current_density.x[x_low] +
+                           face_current_density.x[x_high]),
+                    0.5 * (face_current_density.y[y_low] +
+                           face_current_density.y[y_high]),
+                    0.5 * (face_current_density.z[z_low] +
+                           face_current_density.z[z_high]),
+                };
+            }
+        }
+    }
+    return result;
 }
 
 } // namespace fullmag::fdm::cpu::transport::v1

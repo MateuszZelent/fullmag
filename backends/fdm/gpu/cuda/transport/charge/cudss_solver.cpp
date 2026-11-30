@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 
@@ -39,6 +40,11 @@ std::string format_bytes(uint64_t bytes) {
 }
 
 #if FULLMAG_FDM_CHARGE_CUDSS_ACTIVE
+std::mutex &cudss_api_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
 bool cuda_step(cudaError_t status, const char *what, std::string &error) {
     if (status == cudaSuccess) return true;
     error = std::string("cuDSS charge solver ") + what + " failed: " +
@@ -241,6 +247,11 @@ uint32_t create_charge_cudss_direct_solver(
         out_stats->rows = rows;
         out_stats->lower_nnz = lower_nnz;
 
+        // Serialize cuDSS setup/analysis/factorization across host threads so
+        // concurrent contexts cannot race inside cuDSS internals or skew
+        // cudaMemGetInfo deltas.
+        std::lock_guard<std::mutex> cudss_lock(cudss_api_mutex());
+
         size_t free_before = 0;
         size_t total = 0;
         if (!cuda_step(cudaStreamSynchronize(stream), "pre-setup synchronize", error) ||
@@ -422,6 +433,7 @@ uint32_t solve_charge_cudss_direct(
             return FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_STATE;
         }
 #if FULLMAG_FDM_CHARGE_CUDSS_ACTIVE
+        std::lock_guard<std::mutex> cudss_lock(cudss_api_mutex());
         if (!cudss_step(cudssSetStream(solver->handle, stream), "stream binding", error) ||
             !cudss_step(cudssMatrixSetValues(solver->rhs, const_cast<double *>(d_rhs)),
                         "right-hand side binding", error) ||
@@ -430,7 +442,8 @@ uint32_t solve_charge_cudss_direct(
             !cudss_step(cudssExecute(solver->handle, CUDSS_PHASE_SOLVE,
                                      solver->config, solver->data,
                                      solver->matrix, solver->solution, solver->rhs),
-                        "solve", error)) {
+                        "solve", error) ||
+            !cuda_step(cudaStreamSynchronize(stream), "solve synchronize", error)) {
             return FULLMAG_FDM_GPU_TRANSPORT_ERROR_CUDA_RUNTIME_ERROR;
         }
         return FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK;
@@ -446,6 +459,10 @@ uint32_t solve_charge_cudss_direct(
 }
 
 void destroy_charge_cudss_direct_solver(CudssDirectSolver *solver) noexcept {
+#if FULLMAG_FDM_CHARGE_CUDSS_ACTIVE
+    if (solver == nullptr) return;
+    std::lock_guard<std::mutex> cudss_lock(cudss_api_mutex());
+#endif
     delete solver;
 }
 

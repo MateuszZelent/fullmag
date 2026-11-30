@@ -13,10 +13,10 @@ use std::path::PathBuf;
     about = "Rust-hosted Fullmag CLI for Python-authored ProblemIR validation, planning, and execution"
 )]
 #[command(
-    override_usage = "fullmag <COMMAND>\n       fullmag [-i|--interactive] [--dev] <script.py> [--backend <auto|fdm|fem|hybrid>] [--mode <strict|extended|hybrid>] [--precision <single|double>] [--headless]"
+    override_usage = "fullmag <COMMAND>\n       fullmag [-i|--interactive] [--dev] <script.py> [--backend <auto|fdm|fem|hybrid>] [--mode <strict|extended|hybrid>] [--precision <single|double>] [--headless] [--checkpoint-only]"
 )]
 #[command(
-    after_help = "Script mode examples:\n  fullmag examples/exchange_relax.py\n  fullmag --dev examples/exchange_relax.py\n  fullmag -i examples/exchange_relax.py\n\nBy default script.py writes one sibling script.zarr result bundle; --output-dir overrides that location.\nThe launcher gets the run horizon from the script itself.\nFor time evolution scripts define DEFAULT_UNTIL in the script.\nFor relaxation studies Fullmag derives the execution horizon from the study settings.\nDefault behavior serves the built control room from the embedded API unless --headless is passed.\nUse --dev to run the Next.js control room in dev mode.\nUse -i / --interactive to keep the session alive after the scripted stages finish so that more run/relax commands can be queued from the control room or API."
+    after_help = "Script mode examples:\n  fullmag examples/exchange_relax.py\n  fullmag --dev examples/exchange_relax.py\n  fullmag -i examples/exchange_relax.py\n\nBy default script.py writes one sibling script.zarr result bundle; --output-dir overrides that location.\nThe launcher gets the run horizon from the script itself.\nFor time evolution scripts define DEFAULT_UNTIL in the script.\nFor relaxation studies Fullmag derives the execution horizon from the study settings.\nDefault behavior serves the built control room from the embedded API unless --headless is passed.\nUse --dev to run the Next.js control room in dev mode.\nUse -i / --interactive to keep the session alive after the scripted stages finish so that more run/relax commands can be queued from the control room or API.\nUse --checkpoint-only with --headless to run supported FDM Run/Relax stages without periodic field or table output; the script must contain exactly one explicit SaveState stage."
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -56,6 +56,12 @@ pub(crate) struct ScriptCli {
     pub session_root: PathBuf,
     #[arg(long, default_value_t = false)]
     pub headless: bool,
+    #[arg(
+        long,
+        default_value_t = false,
+        help = "Run headlessly without periodic/table artifacts; requires one explicit SaveState stage in a supported FDM Run/Relax pipeline."
+    )]
+    pub checkpoint_only: bool,
     #[arg(long, default_value_t = false)]
     pub dev: bool,
     #[arg(long)]
@@ -729,5 +735,23 @@ pub(crate) fn execution_precision_name(value: ExecutionPrecision) -> &'static st
     match value {
         ExecutionPrecision::Single => "single",
         ExecutionPrecision::Double => "double",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_mode_accepts_checkpoint_only_flag() {
+        let parsed = ScriptCli::try_parse_from([
+            "fullmag",
+            "--headless",
+            "--checkpoint-only",
+            "examples/she_m1.py",
+        ])
+        .expect("checkpoint-only arguments should parse");
+        assert!(parsed.headless);
+        assert!(parsed.checkpoint_only);
     }
 }

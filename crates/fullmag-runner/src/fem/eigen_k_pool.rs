@@ -492,11 +492,12 @@ pub(super) fn prepare_process_pool_samples(
             })
         })
         .collect::<Result<Vec<_>, RunError>>()?;
+    let shared_equilibrium_artifact_sha256 =
+        crate::fem::eigen_k_worker::equilibrium_artifact_sha256(&worker_plan)?;
     let mut requests = requests;
     for request in &mut requests {
         request.expected_plan_sha256 = crate::fem::eigen_k_worker::plan_sha256(&request.plan)?;
-        request.expected_equilibrium_artifact_sha256 =
-            crate::fem::eigen_k_worker::equilibrium_artifact_sha256(&request.plan)?;
+        request.expected_equilibrium_artifact_sha256 = shared_equilibrium_artifact_sha256.clone();
     }
     let pool = crate::eigen::k_process_pool::EigenKProcessPool::new(
         process_root.join("eigen-k-workers"),

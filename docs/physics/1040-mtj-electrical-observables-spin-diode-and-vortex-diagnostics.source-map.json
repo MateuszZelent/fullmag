@@ -1,0 +1,396 @@
+{
+  "document": {
+    "path": "docs/physics/1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Electrical QuantityId variants, add_iv_sweep/add_rf_frequency_sweep/add_bias_current_sweep, polarity-agnostic online VortexCoreState, and VortexCoreLocalEnergy are planned_contract (Milestone 1 target); only magnetic HysteresisPoint and offline vortex.py/spectrum.py exist today."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Device-resident electrical/vortex reductions and MTJ sweep orchestration are planned_contract (Milestone 1 target)."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Surface-quadrature barrier observables, electrical HysteresisPoint, and online vortex diagnostics on swept prism6 meshes are planned_contract (Milestone 2 target); FEM Full2x2 eigenmodes exist separately without MTJ electrical/STT terms."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "CUDA device-resident FEM electrical/vortex reductions and MTJ sweeps are planned_contract (Milestone 2 target)."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-1040-terminal-scalars",
+      "symbols": ["I_MTJ", "Gamma_MgO", "J_n", "r_s", "t", "G_MTJ", "V_junc", "R_MTJ", "TMR_eff", "R_P"],
+      "sources": ["plan-electrical-quantities", "src-quantity-id"]
+    },
+    {
+      "id": "eq-1040-joule-breakdown",
+      "symbols": ["P_J", "Omega_c", "J_c", "E", "r", "t", "Gamma_MgO", "J_n", "Delta_Phi", "r_s", "eta_bd", "V_bd"],
+      "sources": ["plan-electrical-quantities", "src-quantity-id"]
+    },
+    {
+      "id": "eq-1040-spin-diode-dc",
+      "symbols": ["V_rec", "N_c", "T", "t_0", "V_node", "t"],
+      "sources": ["plan-spin-diode-lockin", "src-quantity-id", "src-stages-builder"]
+    },
+    {
+      "id": "eq-1040-harvesting-sensitivity",
+      "symbols": ["V_DC_load", "R_load", "R_0", "R_s", "I_rf", "delta_R_MTJ", "T", "P_DC_load", "eta_RF_DC", "P_inc", "S_sens", "V_rec", "t"],
+      "sources": ["plan-spin-diode-lockin", "src-quantity-id"]
+    },
+    {
+      "id": "eq-1040-lockin-quadrature",
+      "symbols": ["V_in_phase", "V_quad", "N_c", "T", "t_0", "V_node", "omega", "t"],
+      "sources": ["plan-spin-diode-lockin", "src-quantity-id"]
+    },
+    {
+      "id": "eq-1040-small-signal-lineshape",
+      "symbols": ["V_rec", "omega", "I_rf_phasor", "S_k", "A_k", "omega_k", "Delta_omega_k"],
+      "sources": ["plan-spin-diode-lockin", "src-fit-lorentzian"]
+    },
+    {
+      "id": "eq-1040-chirality-symmetry",
+      "symbols": ["V_rec", "C", "H_y", "V_STT", "V_OFT", "Delta_V_chir"],
+      "sources": ["plan-spin-diode-lockin", "src-hysteresis-point"]
+    },
+    {
+      "id": "eq-1040-vortex-core-centroid",
+      "symbols": ["Omega_FL", "m_z_i", "P", "w_i", "q", "X_c", "r_core", "V_i", "r_perp"],
+      "sources": ["plan-vortex-diagnostics", "src-vortex-track", "src-vortex-subpixel"]
+    },
+    {
+      "id": "eq-1040-vortex-chirality",
+      "symbols": ["C_raw", "Omega_FL", "X_c", "r_in", "r_perp", "m_perp", "r", "C"],
+      "sources": ["plan-vortex-diagnostics", "src-orbit-metrics"]
+    },
+    {
+      "id": "eq-1040-core-local-energy",
+      "symbols": ["E_core", "X_c", "t", "Omega_FL", "r", "r_perp", "r_ap", "e_total"],
+      "sources": ["plan-vortex-diagnostics", "src-quantity-id"]
+    },
+    {
+      "id": "eq-1040-spatial-fft",
+      "symbols": ["m_alpha_tilde", "f_k", "N_t", "W_n", "m_alpha", "m_alpha_bar", "t_n", "A_alpha", "phi_alpha"],
+      "sources": ["plan-spatial-fft-sweeps", "src-fft-trace", "src-psd-trace", "src-stno-report"]
+    }
+  ],
+  "symbols": [
+    {"id": "t", "latex": "$t$", "meaning": "Physical simulation time", "si_unit": "$\\mathrm{s}$"},
+    {"id": "t_0", "latex": "$t_0$", "meaning": "Post-transient integration start time $N_{\\mathrm{tr}} T$", "si_unit": "$\\mathrm{s}$"},
+    {"id": "t_n", "latex": "$t_n$", "meaning": "Uniform snapshot timestamp $t_0 + n \\Delta t_s$", "si_unit": "$\\mathrm{s}$"},
+    {"id": "dt_s", "latex": "$\\Delta t_s$", "meaning": "Uniform temporal sampling interval between snapshots", "si_unit": "$\\mathrm{s}$"},
+    {"id": "T", "latex": "$T$", "meaning": "RF carrier period $1 / f_{\\mathrm{rf}}$", "si_unit": "$\\mathrm{s}$"},
+    {"id": "f_rf", "latex": "$f_{\\mathrm{rf}}$", "meaning": "RF drive carrier frequency", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "f_k", "latex": "$f_k$", "meaning": "Discrete Fourier frequency bin $k / (N_t \\Delta t_s)$", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "omega", "latex": "$\\omega$", "meaning": "Angular RF frequency $2\\pi f_{\\mathrm{rf}}$", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "omega_k", "latex": "$\\omega_k$", "meaning": "Eigenmode angular resonance frequency", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "Delta_omega_k", "latex": "$\\Delta\\omega_k$", "meaning": "Eigenmode angular half-linewidth", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "N_c", "latex": "$N_c$", "meaning": "Number of complete integer RF cycles in demodulation window", "si_unit": "$1$"},
+    {"id": "N_t", "latex": "$N_t$", "meaning": "Total number of temporal snapshots in spatial FFT", "si_unit": "$1$"},
+    {"id": "W_n", "latex": "$W_n$", "meaning": "Dimensionless temporal taper window sample", "si_unit": "$1$"},
+    {"id": "Gamma_MgO", "latex": "$\\Gamma_{\\mathrm{MgO}}$", "meaning": "MgO tunnel-barrier interface surface manifold", "si_unit": "$\\mathrm{m^2}$"},
+    {"id": "Omega_c", "latex": "$\\Omega_c$", "meaning": "Conducting 3D domain of pillar and electrodes", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "Omega_FL", "latex": "$\\Omega_{\\mathrm{FL}}$", "meaning": "Target free-layer magnetic domain for vortex tracking", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "r", "latex": "$\\mathbf{r}$", "meaning": "Spatial 3D position vector", "si_unit": "$\\mathrm{m}$"},
+    {"id": "r_s", "latex": "$\\mathbf{r}_s$", "meaning": "Surface coordinate on MgO barrier interface $\\Gamma_{\\mathrm{MgO}}$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "r_perp", "latex": "$\\mathbf{r}_\\perp$", "meaning": "In-plane $(x, y)$ position vector", "si_unit": "$\\mathrm{m}$"},
+    {"id": "V_i", "latex": "$V_i$", "meaning": "Discrete cell or lumped nodal volume of element $i$", "si_unit": "$\\mathrm{m^3}$"},
+    {"id": "J_n", "latex": "$J_n$", "meaning": "Normal tunneling charge current density along $+\\hat{\\mathbf{n}}_{\\mathrm{stack}}$", "si_unit": "$\\mathrm{A\\,m^{-2}}$"},
+    {"id": "J_c", "latex": "$\\mathbf{J}_c$", "meaning": "3D conventional charge current density vector", "si_unit": "$\\mathrm{A\\,m^{-2}}$"},
+    {"id": "E", "latex": "$\\mathbf{E}$", "meaning": "Electric field vector $-\\nabla\\Phi$", "si_unit": "$\\mathrm{V\\,m^{-1}}$"},
+    {"id": "Delta_Phi", "latex": "$\\Delta\\Phi$", "meaning": "Local barrier potential drop $\\Phi_{\\mathrm{RL}} - \\Phi_{\\mathrm{FL}}$", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_junc", "latex": "$V_{\\mathrm{junc}}$", "meaning": "Intrinsic junction voltage drop", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_node", "latex": "$V_{\\mathrm{node}}$", "meaning": "External two-terminal port node voltage", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_bd", "latex": "$V_{\\mathrm{bd}}$", "meaning": "Critical MgO dielectric breakdown voltage threshold", "si_unit": "$\\mathrm{V}$"},
+    {"id": "I_MTJ", "latex": "$I_{\\mathrm{MTJ}}$", "meaning": "Total instantaneous tunneling current across MgO barrier", "si_unit": "$\\mathrm{A}$"},
+    {"id": "I_rf", "latex": "$I_{\\mathrm{rf}}$", "meaning": "Instantaneous RF branch current", "si_unit": "$\\mathrm{A}$"},
+    {"id": "I_rf_phasor", "latex": "$\\tilde{I}_{\\mathrm{rf}}$", "meaning": "Small-signal complex peak RF current phasor", "si_unit": "$\\mathrm{A}$"},
+    {"id": "G_MTJ", "latex": "$G_{\\mathrm{MTJ}}$", "meaning": "Instantaneous MTJ chord conductance", "si_unit": "$\\mathrm{S}$"},
+    {"id": "R_MTJ", "latex": "$R_{\\mathrm{MTJ}}$", "meaning": "Instantaneous MTJ resistance $G_{\\mathrm{MTJ}}^{-1}$", "si_unit": "$\\Omega$"},
+    {"id": "R_P", "latex": "$R_P$", "meaning": "Zero-bias parallel-state reference resistance", "si_unit": "$\\Omega$"},
+    {"id": "R_0", "latex": "$R_0$", "meaning": "Cycle-averaged operating MTJ resistance", "si_unit": "$\\Omega$"},
+    {"id": "delta_R_MTJ", "latex": "$\\delta R_{\\mathrm{MTJ}}$", "meaning": "Dynamic resistance fluctuation $R_{\\mathrm{MTJ}}(t) - R_0$", "si_unit": "$\\Omega$"},
+    {"id": "R_s", "latex": "$R_s$", "meaning": "Series lead and contact resistance", "si_unit": "$\\Omega$"},
+    {"id": "R_load", "latex": "$R_{\\mathrm{load}}$", "meaning": "DC port energy-harvesting or voltmeter load resistance", "si_unit": "$\\Omega$"},
+    {"id": "TMR_eff", "latex": "$\\mathrm{TMR}_{\\mathrm{eff}}$", "meaning": "Instantaneous effective tunnel magnetoresistance ratio", "si_unit": "$1$"},
+    {"id": "P_J", "latex": "$P_J$", "meaning": "Total instantaneous Joule heating power dissipation", "si_unit": "$\\mathrm{W}$"},
+    {"id": "eta_bd", "latex": "$\\eta_{\\mathrm{bd}}$", "meaning": "Dimensionless peak barrier breakdown stress ratio", "si_unit": "$1$"},
+    {"id": "V_rec", "latex": "$V_{\\mathrm{rec}}$", "meaning": "Time-averaged spin-diode rectified DC voltage", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_DC_load", "latex": "$V_{\\mathrm{DC,load}}$", "meaning": "Harvested DC voltage across finite load resistor $R_{\\mathrm{load}}$", "si_unit": "$\\mathrm{V}$"},
+    {"id": "P_DC_load", "latex": "$P_{\\mathrm{DC,load}}$", "meaning": "Harvested DC power delivered to $R_{\\mathrm{load}}$", "si_unit": "$\\mathrm{W}$"},
+    {"id": "P_inc", "latex": "$P_{\\mathrm{inc}}$", "meaning": "Incident available RF power from generator", "si_unit": "$\\mathrm{W}$"},
+    {"id": "eta_RF_DC", "latex": "$\\eta_{\\mathrm{RF\\to DC}}$", "meaning": "Passive zero-DC-bias RF-to-DC power conversion efficiency", "si_unit": "$1$"},
+    {"id": "S_sens", "latex": "$\\mathcal{S}$", "meaning": "Zero-bias spin-diode voltage sensitivity $\\lvert V_{\\mathrm{rec}}\\rvert / P_{\\mathrm{inc}}$", "si_unit": "$\\mathrm{V\\,W^{-1}}$"},
+    {"id": "V_in_phase", "latex": "$V_{\\mathrm{in\\text{-}phase}}$", "meaning": "Fundamental-harmonic cosine lock-in demodulated voltage", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_quad", "latex": "$V_{\\mathrm{quad}}$", "meaning": "Fundamental-harmonic sine lock-in demodulated voltage", "si_unit": "$\\mathrm{V}$"},
+    {"id": "S_k", "latex": "$S_k$", "meaning": "Symmetric Lorentzian lineshape weight for mode $k$", "si_unit": "$\\Omega\\,\\mathrm{A^{-1}}$"},
+    {"id": "A_k", "latex": "$A_k$", "meaning": "Antisymmetric dispersive lineshape weight for mode $k$", "si_unit": "$\\Omega\\,\\mathrm{A^{-1}}$"},
+    {"id": "H_y", "latex": "$H_y$", "meaning": "Static in-plane bias magnetic field along reference axis $\\hat{\\mathbf{y}}$", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "V_STT", "latex": "$V_{\\mathrm{STT}}$", "meaning": "Chirality-even STT contribution to rectified voltage", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_OFT", "latex": "$V_{\\mathrm{OFT}}$", "meaning": "Chirality-odd Oersted-field-torque contribution to rectified voltage", "si_unit": "$\\mathrm{V}$"},
+    {"id": "Delta_V_chir", "latex": "$\\Delta V_{\\mathrm{chir}}$", "meaning": "Chirality-difference rectified voltage $V_{\\mathrm{rec}}(+1) - V_{\\mathrm{rec}}(-1)$", "si_unit": "$\\mathrm{V}$"},
+    {"id": "m_z_i", "latex": "$m_{z,i}$", "meaning": "Out-of-plane reduced magnetization component at cell or node $i$", "si_unit": "$1$"},
+    {"id": "m_perp", "latex": "$\\mathbf{m}_\\perp$", "meaning": "In-plane reduced magnetization vector $(m_x, m_y, 0)$", "si_unit": "$1$"},
+    {"id": "P", "latex": "$P$", "meaning": "Vortex core polarity $\\in \\{+1, -1\\}$ ($0$ when expelled)", "si_unit": "$1$"},
+    {"id": "C", "latex": "$C$", "meaning": "Vortex chirality $\\in \\{+1, -1\\}$ ($+1$ = CW from bottom = CCW from top)", "si_unit": "$1$"},
+    {"id": "C_raw", "latex": "$\\mathcal{C}_{\\mathrm{raw}}$", "meaning": "Normalized continuous vortex circulation index in $[-1, 1]$", "si_unit": "$1$"},
+    {"id": "w_i", "latex": "$w_i$", "meaning": "Polarity-matched centroid weighting factor", "si_unit": "$1$"},
+    {"id": "q", "latex": "$q$", "meaning": "Centroid localization exponent", "si_unit": "$1$"},
+    {"id": "X_c", "latex": "$\\mathbf{X}_c$", "meaning": "Tracked vortex core in-plane position $(x_m, y_m)$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "r_core", "latex": "$r_{\\mathrm{core}}$", "meaning": "Fitted vortex core radius reported in `VortexCoreState`", "si_unit": "$\\mathrm{m}$"},
+    {"id": "r_in", "latex": "$r_{\\mathrm{in}}$", "meaning": "Inner core exclusion radius for circulation integral", "si_unit": "$\\mathrm{m}$"},
+    {"id": "r_ap", "latex": "$r_{\\mathrm{ap}}$", "meaning": "Moving-aperture integration radius for core-local energy", "si_unit": "$\\mathrm{m}$"},
+    {"id": "e_total", "latex": "$e_{\\mathrm{total}}$", "meaning": "Spatial total micromagnetic energy density", "si_unit": "$\\mathrm{J\\,m^{-3}}$"},
+    {"id": "E_core", "latex": "$E_{\\mathrm{core}}$", "meaning": "Moving-aperture core-local micromagnetic energy", "si_unit": "$\\mathrm{J}$"},
+    {"id": "m_alpha", "latex": "$m_\\alpha$", "meaning": "Cartesian magnetization component $\\alpha \\in \\{x, y, z\\}$", "si_unit": "$1$"},
+    {"id": "m_alpha_bar", "latex": "$\\bar{m}_\\alpha$", "meaning": "Temporal mean of magnetization component $m_\\alpha$", "si_unit": "$1$"},
+    {"id": "m_alpha_tilde", "latex": "$\\tilde{m}_\\alpha$", "meaning": "Complex discrete Fourier mode coefficient at pixel $(x_i, y_j)$ and frequency $f_k$", "si_unit": "$1$"},
+    {"id": "A_alpha", "latex": "$A_\\alpha$", "meaning": "Spatial eigenmode amplitude map $\\lvert\\tilde{m}_\\alpha\\rvert$", "si_unit": "$1$"},
+    {"id": "phi_alpha", "latex": "$\\phi_\\alpha$", "meaning": "Spatial eigenmode phase map $\\arg\\tilde{m}_\\alpha$", "si_unit": "$\\mathrm{rad}$"}
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "StudyStagesBuilder.add_iv_sweep.mode",
+        "type": "str",
+        "default": "\"voltage\"",
+        "si_unit": "$1$",
+        "validation": "Must be in `{\"voltage\", \"current\"}`; raises `ValueError` otherwise",
+        "meaning": "Selects DC voltage-controlled or current-controlled bias sweep",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "stages[].iv_sweep.mode"
+      },
+      {
+        "python": "StudyStagesBuilder.add_iv_sweep.schedule",
+        "type": "Sequence[float]",
+        "default": "required",
+        "si_unit": "$\\mathrm{V}$",
+        "validation": "Non-empty finite sequence (units $\\mathrm{V}$ in voltage mode or $\\mathrm{A}$ in current mode)",
+        "meaning": "Ordered bias points for forward and return $I(V)$ / $R(I)$ branches",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "stages[].iv_sweep.schedule"
+      },
+      {
+        "python": "StudyStagesBuilder.add_iv_sweep.stop_on_breakdown_ratio",
+        "type": "float",
+        "default": "1.0",
+        "si_unit": "$1$",
+        "validation": "Finite and `> 0`; aborts sweep safely when $\\eta_{\\mathrm{bd}}$ exceeds threshold",
+        "meaning": "Dielectric breakdown safety cutoff matching INL Fig. 20 rupture limit",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "stages[].iv_sweep.stop_on_breakdown_ratio"
+      },
+      {
+        "python": "StudyStagesBuilder.add_rf_frequency_sweep.frequencies_hz",
+        "type": "Sequence[float]",
+        "default": "required",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Non-empty finite strictly positive frequencies",
+        "meaning": "Carrier frequency grid for time-domain spin-diode spectroscopy",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "stages[].rf_frequency_sweep.frequencies_hz"
+      },
+      {
+        "python": "StudyStagesBuilder.add_rf_frequency_sweep.rf_power_dbm",
+        "type": "float",
+        "default": "-20.0",
+        "si_unit": "$1$",
+        "validation": "Finite float in `[-120.0, 30.0]`; converted to $P_{\\mathrm{inc}}$ in $\\mathrm{W}$",
+        "meaning": "Incident microwave power per frequency point (INL Fig. 40 uses $-20\\;\\mathrm{dBm}$)",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "stages[].rf_frequency_sweep.rf_power_dbm"
+      },
+      {
+        "python": "StudyStagesBuilder.add_rf_frequency_sweep.transient_cycles",
+        "type": "int",
+        "default": "10",
+        "si_unit": "$1$",
+        "validation": "Integer `>= 1`; raises `ValueError` otherwise",
+        "meaning": "Number of RF cycles discarded before lock-in accumulation",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "stages[].rf_frequency_sweep.transient_cycles"
+      },
+      {
+        "python": "StudyStagesBuilder.add_rf_frequency_sweep.average_cycles",
+        "type": "int",
+        "default": "10",
+        "si_unit": "$1$",
+        "validation": "Integer `>= 1`; raises `ValueError` otherwise",
+        "meaning": "Number of complete integer RF cycles $N_c$ averaged for $V_{\\mathrm{rec}}$ and quadrature",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "stages[].rf_frequency_sweep.average_cycles"
+      },
+      {
+        "python": "StudyStagesBuilder.add_bias_current_sweep.currents_a",
+        "type": "Sequence[float]",
+        "default": "required",
+        "si_unit": "$\\mathrm{A}$",
+        "validation": "Non-empty finite DC currents oriented RL to FL",
+        "meaning": "DC bias current points for STNO threshold and chirality sweeps",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "stages[].bias_current_sweep.currents_a"
+      },
+      {
+        "python": "StudyStagesBuilder.add_hysteresis_sweep.record_electrical",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "$1$",
+        "validation": "Boolean; requires active `TunnelBarrierInterface` when `True`",
+        "meaning": "Appends $R(H), G(H), V(H), I(H), \\mathrm{TMR}(H)$ to `HysteresisPoint`",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "stages[].hysteresis.record_electrical"
+      },
+      {
+        "python": "StudyStagesBuilder.add_hysteresis_sweep.per_layer_magnetization",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "$1$",
+        "validation": "Boolean; records per-layer $\\langle\\mathbf{m}_l\\rangle(H)$ projections in Zarr",
+        "meaning": "Separates SAF spin-flop from free-layer vortex expulsion (INL Fig. 1)",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "stages[].hysteresis.per_layer_magnetization"
+      },
+      {
+        "python": "StudyStagesBuilder.add_hysteresis_sweep.dc_bias_current",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{A}$",
+        "validation": "Finite float; requires time-domain settle step when nonzero",
+        "meaning": "Concurrent DC bias current during $R(H)$ field sweep",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "stages[].hysteresis.dc_bias_current"
+      },
+      {
+        "python": "compute_spatial_fft_mode_map.window",
+        "type": "str",
+        "default": "\"hann\"",
+        "si_unit": "$1$",
+        "validation": "Must be in `{\"hann\", \"hamming\", \"blackman\", \"rectangular\"}`",
+        "meaning": "Temporal taper window $W_n$ suppressing spectral leakage in 2D mode maps",
+        "backend_support": "Python offline analysis (operates on Zarr from all 4 lanes)",
+        "problem_ir": "analysis.spatial_fft.window"
+      },
+      {
+        "python": "compute_core_local_energy.aperture_radius",
+        "type": "float",
+        "default": "16.0e-9",
+        "si_unit": "$\\mathrm{m}$",
+        "validation": "Finite and `> 0`; default $16\\;\\mathrm{nm}$ matches INL Fig. 32",
+        "meaning": "Moving cylindrical integration radius $r_{\\mathrm{ap}}$ centered on tracked core $\\mathbf{X}_c$",
+        "backend_support": "Planned online 4-lane observable + offline Python helper",
+        "problem_ir": "observables.vortex_core_local_energy.aperture_radius"
+      }
+    ]
+  },
+  "sources": [
+    {
+      "id": "src-quantity-id",
+      "path": "crates/fullmag-quantities/src/id.rs",
+      "symbol": "QuantityId",
+      "responsibility": "Frozen wire-format quantity registry (target for Mtj*, SpinDiode*, VortexCore*).",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-hysteresis-point",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "HysteresisPoint",
+      "responsibility": "Settled hysteresis output record (target for electrical R(H) and per-layer fields).",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-stages-builder",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "class StudyStagesBuilder",
+      "responsibility": "Stage-first Python study builder (target for add_iv_sweep, add_rf_frequency_sweep, add_bias_current_sweep).",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-vortex-track",
+      "path": "packages/fullmag-py/src/fullmag/analysis/vortex.py",
+      "symbol": "track_vortex_core",
+      "responsibility": "Existing offline vortex core centroid tracker (baseline to fix +mz polarity bias).",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-vortex-subpixel",
+      "path": "packages/fullmag-py/src/fullmag/analysis/vortex_fit.py",
+      "symbol": "track_vortex_core_subpixel",
+      "responsibility": "Existing subpixel vortex core position refinement.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-orbit-metrics",
+      "path": "packages/fullmag-py/src/fullmag/analysis/vortex_fit.py",
+      "symbol": "compute_orbit_metrics",
+      "responsibility": "Existing gyrotropic orbit radius and frequency analyzer.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-fft-trace",
+      "path": "packages/fullmag-py/src/fullmag/analysis/spectrum.py",
+      "symbol": "fft_from_trace",
+      "responsibility": "Existing 1D trace FFT utility (baseline for 2D pixelwise mode-map extension).",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-psd-trace",
+      "path": "packages/fullmag-py/src/fullmag/analysis/spectrum.py",
+      "symbol": "psd_from_trace",
+      "responsibility": "Existing 1D trace PSD utility for STNO/bias-current sweeps.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-fit-lorentzian",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fitting.py",
+      "symbol": "fit_lorentzian_linewidth",
+      "responsibility": "Existing Lorentzian linewidth fitting utility.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-stno-report",
+      "path": "packages/fullmag-py/src/fullmag/analysis/stno_report.py",
+      "symbol": "analyze_stno_artifacts",
+      "responsibility": "Existing STNO artifact summary helper.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "plan-electrical-quantities",
+      "path": "docs/physics/1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md",
+      "symbol": "DOC-ANCHOR:contract-1040-electrical-quantities",
+      "responsibility": "Normative terminal resistance, conductance, TMR, Joule power, and breakdown ratio definitions.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "plan-spin-diode-lockin",
+      "path": "docs/physics/1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md",
+      "symbol": "DOC-ANCHOR:contract-1040-spin-diode-lockin",
+      "responsibility": "Normative time-domain rectified voltage, lock-in quadrature, passive zero-DC-bias harvesting efficiency, biased incremental power comparison and energy-accounting requirements, and chirality symmetry breaking.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "plan-vortex-diagnostics",
+      "path": "docs/physics/1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md",
+      "symbol": "DOC-ANCHOR:contract-1040-vortex-diagnostics",
+      "responsibility": "Normative polarity-agnostic 5-field online core tracker (x_m, y_m, P, C, core_radius_m) and moving-aperture core-local energy.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "plan-spatial-fft-sweeps",
+      "path": "docs/physics/1040-mtj-electrical-observables-spin-diode-and-vortex-diagnostics.md",
+      "symbol": "DOC-ANCHOR:contract-1040-spatial-fft-sweeps",
+      "responsibility": "Normative 2D pixelwise spatial FFT mode maps and MTJ sweep stage contracts.",
+      "evidence_status": "planned_contract"
+    }
+  ]
+}

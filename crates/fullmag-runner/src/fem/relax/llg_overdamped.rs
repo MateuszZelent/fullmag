@@ -246,13 +246,16 @@ pub(crate) fn execute_llg_overdamped(
         !dt_is_fixed,
     );
 
+    let mut pending_initial_snapshot = live
+        .as_ref()
+        .is_some_and(|consumer| consumer.initial_snapshot);
+
     while !cancelled && !paused && current_time < until_seconds {
-        if live
-            .as_ref()
-            .is_some_and(|consumer| consumer.initial_snapshot)
-        {
+        if pending_initial_snapshot {
+            pending_initial_snapshot = false;
             if let Some(live) = live.as_mut() {
                 if let Some(display_selection) = live.display_selection.map(|get| get()) {
+                    let full_catalog_due = live.field_cadence.publishes_full_catalog();
                     let preview_due = display_refresh_due(
                         last_preview_revision,
                         &display_selection,
@@ -280,12 +283,13 @@ pub(crate) fn execute_llg_overdamped(
                         preview_handoff.poll_active()?
                     };
                     live_stats.preview_wall_time_ns = preview_start.elapsed().as_nanos() as u64;
-                    let cached_preview_due = cached_display_refresh_due(
-                        last_cached_preview_revision,
-                        &display_selection,
-                        current_stats.step,
-                        live.field_cadence.every_n(),
-                    );
+                    let cached_preview_due = !full_catalog_due
+                        && cached_display_refresh_due(
+                            last_cached_preview_revision,
+                            &display_selection,
+                            current_stats.step,
+                            live.field_cadence.every_n(),
+                        );
                     let cached_start = std::time::Instant::now();
                     let cached_preview_fields = if cached_preview_due {
                         preview_handoff.request_cached_previews(
@@ -298,6 +302,8 @@ pub(crate) fn execute_llg_overdamped(
                             current_stats.time,
                             current_stats.dt,
                         )?
+                    } else if full_catalog_due {
+                        None
                     } else {
                         preview_handoff.poll_cached(
                             backend,
@@ -307,14 +313,18 @@ pub(crate) fn execute_llg_overdamped(
                             current_stats.dt,
                         )?
                     };
-                    let magnetization_payload = preview_handoff.request_magnetization(
-                        backend,
-                        node_count,
-                        current_stats.step,
-                        current_stats.time,
-                        current_stats.dt,
-                        fem_mesh_generation_id.as_deref(),
-                    )?;
+                    let magnetization_payload = if !full_catalog_due {
+                        preview_handoff.request_magnetization(
+                            backend,
+                            node_count,
+                            current_stats.step,
+                            current_stats.time,
+                            current_stats.dt,
+                            fem_mesh_generation_id.as_deref(),
+                        )?
+                    } else {
+                        None
+                    };
                     preview_handoff.dispatch_staged(backend);
                     live_stats.preview_superseded_count = preview_handoff.take_superseded_count();
                     live_stats.field_materialization_states =
@@ -374,7 +384,7 @@ pub(crate) fn execute_llg_overdamped(
                         terminal_field_snapshot: false,
                         finished: false,
                     };
-                    if live.field_cadence.publishes_full_catalog() {
+                    if full_catalog_due {
                         if let Err(error) = super::preview::capture_native_fem_observables(
                             backend, engine, plan, fem_mesh_generation_id.as_deref(), &mut update,
                         ) { eprintln!("[fullmag-runner] native FEM observation: {}", error.message); }
@@ -383,7 +393,7 @@ pub(crate) fn execute_llg_overdamped(
                     if preview_due {
                         last_preview_revision = Some(display_selection.revision);
                     }
-                    if cached_preview_due {
+                    if cached_preview_due || full_catalog_due {
                         last_cached_preview_revision = Some(display_selection.revision);
                     }
                     match action {
@@ -518,11 +528,15 @@ pub(crate) fn execute_llg_overdamped(
             live_stats.preview_wall_time_ns = preview_start.elapsed().as_nanos() as u64;
             // `cached_display_refresh_due` with its stride term replaced by
             // the admitted heavy-payload cadence (identical at zero interval).
-            let cached_preview_due = display_selection.as_ref().is_some_and(|selection| {
-                last_cached_preview_revision != Some(selection.revision)
-                    || stats.step <= 1
-                    || heavy_payload_due
-            });
+            // When `full_catalog_due` runs synchronous `capture_native_fem_observables`
+            // (which overwrites `update.cached_preview_fields`), do not also
+            // schedule redundant async `request_cached_previews` on the same step.
+            let cached_preview_due = !full_catalog_due
+                && display_selection.as_ref().is_some_and(|selection| {
+                    last_cached_preview_revision != Some(selection.revision)
+                        || stats.step <= 1
+                        || heavy_payload_due
+                });
             let cached_start = std::time::Instant::now();
             let cached_preview_fields = if cached_preview_due {
                 match display_selection.as_ref() {
@@ -544,6 +558,8 @@ pub(crate) fn execute_llg_overdamped(
                         current_stats.dt,
                     )?,
                 }
+            } else if full_catalog_due {
+                None
             } else {
                 preview_handoff.poll_cached(
                     backend,
@@ -600,13 +616,10 @@ pub(crate) fn execute_llg_overdamped(
                         .revision,
                 );
             }
-            if cached_preview_due {
-                last_cached_preview_revision = Some(
-                    display_selection
-                        .as_ref()
-                        .map(|selection| selection.revision)
-                        .unwrap_or_default(),
-                );
+            if cached_preview_due || full_catalog_due {
+                if let Some(selection) = display_selection.as_ref() {
+                    last_cached_preview_revision = Some(selection.revision);
+                }
             }
             match action {
                 StepAction::Continue => {}
@@ -771,6 +784,42 @@ mod tests {
                 && source.contains("cancelled = true;\n                break;")
                 && !source.contains("backend.step_interruptible(dt_step, interrupt_requested)? else {\n            continue;"),
             "FEM LLG must not continue without advancing time when the native step reports interruption"
+        );
+    }
+
+    #[test]
+    fn llg_overdamped_clears_initial_snapshot_and_deduplicates_full_catalog_preview() {
+        let source = include_str!("llg_overdamped.rs");
+        let prod = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source before tests");
+        let pending_decl = prod
+            .find("let mut pending_initial_snapshot = live")
+            .expect("pending_initial_snapshot flag outside loop");
+        let loop_start = prod
+            .find("while !cancelled && !paused && current_time < until_seconds")
+            .expect("main LLG loop");
+        assert!(
+            pending_decl < loop_start,
+            "pending_initial_snapshot must be initialized outside the stepping loop"
+        );
+        assert!(
+            prod[loop_start..].contains("if pending_initial_snapshot {\n            pending_initial_snapshot = false;"),
+            "initial snapshot branch must clear pending_initial_snapshot immediately on first iteration"
+        );
+        assert!(
+            !prod[loop_start..].contains("consumer.initial_snapshot"),
+            "main loop must not re-check immutable consumer.initial_snapshot on every iteration"
+        );
+        assert!(
+            prod.contains("let cached_preview_due = !full_catalog_due"),
+            "cached async previews must be skipped when full_catalog_due captures synchronously"
+        );
+        assert!(
+            prod.contains("let magnetization_payload = if !full_catalog_due {")
+                && prod.contains("let magnetization = if heavy_payload_due && !full_catalog_due {"),
+            "full_catalog_due steps must not trigger duplicate magnetization D2H copies"
         );
     }
 }

@@ -461,6 +461,39 @@ pub(crate) fn run_planned_hysteresis_with_live_preview(
     stage_id: Option<&str>,
     on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
 ) -> Result<RunResult, RunError> {
+    crate::validate_execution_plan_mechanics_support(plan)?;
+    let mut backend_session = HysteresisBackendSession::new();
+    run_planned_hysteresis_with_live_preview_and_session(
+        problem,
+        plan,
+        fem_mesh_identity,
+        until_seconds,
+        output_dir,
+        field_every_n,
+        display_selection,
+        interrupt_requested,
+        initial_snapshot,
+        stage_id,
+        on_step,
+        &mut backend_session,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_planned_hysteresis_with_live_preview_and_session(
+    problem: &ProblemIR,
+    plan: &ExecutionPlanIR,
+    fem_mesh_identity: Option<&crate::types::StageFemMeshIdentity>,
+    until_seconds: f64,
+    output_dir: &Path,
+    field_every_n: u64,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    initial_snapshot: bool,
+    stage_id: Option<&str>,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+    backend_session: &mut HysteresisBackendSession,
+) -> Result<RunResult, RunError> {
         crate::validate_execution_plan_mechanics_support(plan)?;
         let mut performance = crate::run_performance_integration::start(problem, plan, output_dir, "hysteresis_numeric_callbacks");
         let result = (|| {
@@ -614,6 +647,7 @@ pub(crate) fn run_planned_hysteresis_with_live_preview(
             initial_snapshot,
             on_step,
             &mut performance,
+            backend_session,
         )?;
         current_m = probe_run.final_magnetization;
         final_status = probe_run.status;
@@ -631,7 +665,7 @@ pub(crate) fn run_planned_hysteresis_with_live_preview(
         saturation_result = Some(probe_run.result);
     } else if let Some(preparation_field_mT) = preparation_field_mT {
         let preparation_field_Apm = field_mT_to_h_apm(preparation_field_mT);
-        let solve_res = run_settle_at_field(
+        let solve_res = run_settle_at_field_with_session(
             &plan.backend_plan,
             &fem_mesh_generation_id,
             problem,
@@ -655,6 +689,7 @@ pub(crate) fn run_planned_hysteresis_with_live_preview(
             initial_snapshot,
             on_step,
             &mut performance,
+            backend_session,
         )?;
         final_status = solve_res.executed_run.result.status;
         merge_hysteresis_execution_provenance(
@@ -678,7 +713,7 @@ pub(crate) fn run_planned_hysteresis_with_live_preview(
             let index_metadata =
                 primary_hysteresis_snapshot_index_metadata(&sweep_values_mT, point_idx);
 
-            let point_run = run_settle_at_field(
+            let point_run = run_settle_at_field_with_session(
                 &plan.backend_plan,
                 &fem_mesh_generation_id,
                 problem,
@@ -698,6 +733,7 @@ pub(crate) fn run_planned_hysteresis_with_live_preview(
                 initial_snapshot,
                 on_step,
                 &mut performance,
+                backend_session,
             )?;
 
             current_m = point_run.executed_run.result.final_magnetization.clone();
@@ -928,6 +964,7 @@ pub(crate) fn run_planned_hysteresis_with_live_preview(
                     stage_id,
                     on_step,
                     &mut performance,
+                    backend_session,
                 )?;
                 final_status = combine_run_status(final_status, variant_run.status);
                 merge_hysteresis_execution_provenance(
@@ -967,6 +1004,7 @@ pub(crate) fn run_planned_hysteresis_with_live_preview(
                 stage_id,
                 on_step,
                 &mut performance,
+                backend_session,
             )?;
             final_status = combine_run_status(final_status, adaptive_run.status);
             merge_hysteresis_execution_provenance(
@@ -1022,6 +1060,7 @@ pub(crate) fn run_planned_hysteresis_with_live_preview(
                     stage_id,
                     on_step,
                     &mut performance,
+                    backend_session,
                 )?;
                 final_status = combine_run_status(final_status, minor_run.status);
                 merge_hysteresis_execution_provenance(
@@ -1277,6 +1316,7 @@ fn append_stage_steps(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_hysteresis_saturation_probe(
     backend_plan: &BackendPlanIR,
     fem_mesh_generation_id: &Option<String>,
@@ -1292,6 +1332,7 @@ fn run_hysteresis_saturation_probe(
     initial_snapshot: bool,
     on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
     performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
 ) -> Result<HysteresisSaturationProbeRun, RunError> {
     let mut current_m = initial_m.to_vec();
     let mut all_steps = Vec::new();
@@ -1305,7 +1346,7 @@ fn run_hysteresis_saturation_probe(
         .enumerate()
     {
         let H_Apm = field_mT_to_h_apm(field_value_mT);
-        let solve_res = run_settle_at_field(
+        let solve_res = run_settle_at_field_with_session(
             backend_plan,
             fem_mesh_generation_id,
             problem,
@@ -1325,6 +1366,7 @@ fn run_hysteresis_saturation_probe(
             initial_snapshot,
             on_step,
             performance,
+            backend_session,
         )?;
         status = solve_res.executed_run.result.status;
         merge_hysteresis_execution_provenance(
@@ -2212,6 +2254,7 @@ struct HysteresisProgressContext {
     branch_id: Option<String>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_settle_at_field(
     backend_plan: &BackendPlanIR,
     fem_mesh_generation_id: &Option<String>,
@@ -2227,6 +2270,44 @@ fn run_settle_at_field(
     initial_snapshot: bool,
     on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
     performance: &mut crate::run_performance_integration::PerformanceSession,
+) -> Result<SettledFieldRun, RunError> {
+    let mut backend_session = HysteresisBackendSession::new();
+    run_settle_at_field_with_session(
+        backend_plan,
+        fem_mesh_generation_id,
+        problem,
+        initial_m,
+        H_ext,
+        hysteresis_progress,
+        pipeline,
+        until_seconds,
+        field_every_n,
+        display_selection,
+        interrupt_requested,
+        initial_snapshot,
+        on_step,
+        performance,
+        &mut backend_session,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_settle_at_field_with_session(
+    backend_plan: &BackendPlanIR,
+    fem_mesh_generation_id: &Option<String>,
+    problem: &ProblemIR,
+    initial_m: &[[f64; 3]],
+    H_ext: [f64; 3],
+    hysteresis_progress: Option<HysteresisProgressContext>,
+    pipeline: Option<&SettlePipelineIR>,
+    until_seconds: f64,
+    field_every_n: u64,
+    display_selection: &(dyn Fn() -> crate::interactive::DisplaySelectionState + Send + Sync),
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    initial_snapshot: bool,
+    on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
+    performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
 ) -> Result<SettledFieldRun, RunError> {
     let steps = materialize_settle_steps(pipeline);
 
@@ -2353,6 +2434,7 @@ fn run_settle_at_field(
                     .map(|progress| (progress.point_idx, progress.field_m_t, settle_idx, &step)),
                 on_step,
                 performance,
+                backend_session,
             )?;
             if executed_run
                 .result
@@ -2634,6 +2716,72 @@ fn ensure_fem_settle_timestep(plan: &mut fullmag_ir::FemPlanIR) {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HysteresisBackendSessionStats {
+    fdm_cuda_create_count: usize,
+    fdm_cuda_reuse_count: usize,
+    fdm_cuda_magnetization_upload_count: usize,
+    fdm_cuda_magnetization_upload_skipped_count: usize,
+    fem_native_create_count: usize,
+    fem_native_reuse_count: usize,
+    fem_native_magnetization_upload_count: usize,
+    fem_native_magnetization_upload_skipped_count: usize,
+}
+
+struct HysteresisBackendSession {
+    #[cfg(feature = "cuda")]
+    fdm_cuda: crate::fdm::gpu::cuda::execute::PersistentCudaFdmSession,
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    fem_native: crate::native_fem::PersistentNativeFemSession,
+}
+
+impl HysteresisBackendSession {
+    fn new() -> Self {
+        Self {
+            #[cfg(feature = "cuda")]
+            fdm_cuda: crate::fdm::gpu::cuda::execute::PersistentCudaFdmSession::new(),
+            #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+            fem_native: crate::native_fem::PersistentNativeFemSession::new(),
+        }
+    }
+
+    fn clear_fdm(&mut self) {
+        #[cfg(feature = "cuda")]
+        self.fdm_cuda.clear();
+    }
+
+    fn clear_fem(&mut self) {
+        #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+        self.fem_native.clear();
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> HysteresisBackendSessionStats {
+        let mut stats = HysteresisBackendSessionStats::default();
+        #[cfg(feature = "cuda")]
+        {
+            let fdm = self.fdm_cuda.stats();
+            stats.fdm_cuda_create_count = fdm.create_count;
+            stats.fdm_cuda_reuse_count = fdm.reuse_count;
+            stats.fdm_cuda_magnetization_upload_count = fdm.magnetization_upload_count;
+            stats.fdm_cuda_magnetization_upload_skipped_count =
+                fdm.magnetization_upload_skipped_count;
+        }
+        #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+        {
+            let fem = self.fem_native.stats();
+            stats.fem_native_create_count = fem.create_count;
+            stats.fem_native_reuse_count = fem.reuse_count;
+            stats.fem_native_magnetization_upload_count = fem.magnetization_upload_count;
+            stats.fem_native_magnetization_upload_skipped_count =
+                fem.magnetization_upload_skipped_count;
+        }
+        stats
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_settle_step_at_field(
     backend_plan: &BackendPlanIR,
     fem_mesh_generation_id: &Option<String>,
@@ -2650,6 +2798,7 @@ fn execute_settle_step_at_field(
     hysteresis_progress: Option<(Option<usize>, f64, usize, &SettleStepIR)>,
     on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
     performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
 ) -> Result<ExecutedRun, RunError> {
     performance.begin_hysteresis_segment();
     let live_display_selection = (field_every_n != u64::MAX).then_some(display_selection);
@@ -2681,17 +2830,42 @@ fn execute_settle_step_at_field(
                 interrupt_requested,
                 on_step: &mut live_on_step,
             };
-            let mut executed = dispatch::execute_fdm_in_mode(
-                resolution.engine,
-                problem.backend_policy.requested_backend,
-                &crate::solver_runtime::selection::requested_registry_device_for_fdm(problem),
-                problem.validation_profile.execution_mode,
-                &mutated_fdm,
-                until_seconds,
-                &[],
-                Some(live),
-                None,
-            )?;
+            let requested_device =
+                crate::solver_runtime::selection::requested_registry_device_for_fdm(problem);
+            let mut executed = match resolution.engine {
+                #[cfg(feature = "cuda")]
+                dispatch::FdmEngine::CudaFdm
+                    if mutated_fdm.spin_transport_plans.is_empty()
+                        && mutated_fdm.fdm_gpu_charge_transports.is_empty()
+                        && mutated_fdm.field_drives.is_empty() =>
+                {
+                    backend_session.fdm_cuda.execute_cuda_fdm(
+                        problem.backend_policy.requested_backend,
+                        &requested_device,
+                        problem.validation_profile.execution_mode,
+                        &mutated_fdm,
+                        until_seconds,
+                        &[],
+                        Some(live),
+                        None,
+                        None,
+                    )?
+                }
+                engine => {
+                    backend_session.clear_fdm();
+                    dispatch::execute_fdm_in_mode(
+                        engine,
+                        problem.backend_policy.requested_backend,
+                        &requested_device,
+                        problem.validation_profile.execution_mode,
+                        &mutated_fdm,
+                        until_seconds,
+                        &[],
+                        Some(live),
+                        None,
+                    )?
+                }
+            };
             crate::attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
             Ok(executed)
         }
@@ -2718,11 +2892,6 @@ fn execute_settle_step_at_field(
                 &mutated_fem,
                 field_every_n != u64::MAX,
             )?;
-            let physics_execution_context =
-                crate::physics_graph_execution::PhysicsGraphExecutionContext::from_problem_and_backend_plan(
-                    problem,
-                    backend_plan,
-                )?;
             let mut live_on_step = |update: StepUpdate| {
                 performance.observe_hysteresis_numeric(&update);
                 let update = annotate_hysteresis_live_update(update, hysteresis_progress);
@@ -2737,8 +2906,35 @@ fn execute_settle_step_at_field(
                 interrupt_requested,
                 on_step: &mut live_on_step,
             };
+            let engine_kind = fem_engine_kind(resolution.engine);
+            #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+            if crate::native_fem::PersistentNativeFemSession::is_eligible(&mutated_fem) {
+                let mut executed = backend_session.fem_native.execute_relax_with_context(
+                    engine_kind,
+                    &mutated_fem,
+                    &stage_context,
+                    until_seconds,
+                    Some(live),
+                    fullmag_ir::ExecutionMode::Strict,
+                )?;
+                crate::attach_resolved_fallback_to_executed_run(
+                    &mut executed,
+                    resolution.fallback,
+                );
+                crate::attach_fem_crossover_decision_to_executed_run(
+                    &mut executed,
+                    resolution.fem_crossover_decision,
+                );
+                return Ok(executed);
+            }
+            backend_session.clear_fem();
+            let physics_execution_context =
+                crate::physics_graph_execution::PhysicsGraphExecutionContext::from_problem_and_backend_plan(
+                    problem,
+                    backend_plan,
+                )?;
             let mut executed = fem::relax::execute_fem_relax_with_context(
-                fem_engine_kind(resolution.engine),
+                engine_kind,
                 &mutated_fem,
                 &stage_context,
                 until_seconds,
@@ -4348,6 +4544,7 @@ fn combine_run_status(left: RunStatus, right: RunStatus) -> RunStatus {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_hysteresis_angular_family_variant(
     variant: &fullmag_ir::HysteresisAngularVariantIR,
     plan: &ExecutionPlanIR,
@@ -4366,6 +4563,7 @@ fn run_hysteresis_angular_family_variant(
     stage_id: Option<&str>,
     on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
     performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
 ) -> Result<HysteresisAngularFamilyVariantRun, RunError> {
     let variant_dir = output_dir
         .join("hysteresis_angular_family")
@@ -4396,7 +4594,7 @@ fn run_hysteresis_angular_family_variant(
     for (point_idx, H_mT) in sweep_values_mT.iter().copied().enumerate() {
         let H_Apm = field_mT_to_h_apm(H_mT);
         let field_vector_A_per_m = [H_Apm * u_H[0], H_Apm * u_H[1], H_Apm * u_H[2]];
-        let point_run = run_settle_at_field(
+        let point_run = run_settle_at_field_with_session(
             &plan.backend_plan,
             fem_mesh_generation_id,
             problem,
@@ -4418,6 +4616,7 @@ fn run_hysteresis_angular_family_variant(
             false,
             on_step,
             performance,
+            backend_session,
         )?;
         current_m = point_run.executed_run.result.final_magnetization.clone();
         status = combine_run_status(status, point_run.executed_run.result.status);
@@ -4604,6 +4803,7 @@ fn build_hysteresis_minor_loops(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_hysteresis_adaptive_refinement(
     policy: &AdaptiveRefinementIR,
     major_states: &[HysteresisMajorPointState],
@@ -4623,6 +4823,7 @@ fn run_hysteresis_adaptive_refinement(
     stage_id: Option<&str>,
     on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
     performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
 ) -> Result<HysteresisAdaptiveRefinementRun, RunError> {
     let backend_plan = &plan.backend_plan;
     let source_points: Vec<HysteresisPoint> = major_states
@@ -4680,7 +4881,7 @@ fn run_hysteresis_adaptive_refinement(
             next_point_id += 1;
             let field_Apm = field_mT_to_h_apm(candidate.field_value_mT);
             let field_vector_A_per_m = [field_Apm * u_H[0], field_Apm * u_H[1], field_Apm * u_H[2]];
-            let solve_res = run_settle_at_field(
+            let solve_res = run_settle_at_field_with_session(
                 backend_plan,
                 fem_mesh_generation_id,
                 problem,
@@ -4700,6 +4901,7 @@ fn run_hysteresis_adaptive_refinement(
                 false,
                 on_step,
                 performance,
+                backend_session,
             )?;
             status = combine_run_status(status, solve_res.executed_run.result.status);
             merge_hysteresis_execution_provenance(
@@ -4826,6 +5028,7 @@ fn run_hysteresis_adaptive_refinement(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_hysteresis_minor_loops(
     configured_loops: &[fullmag_ir::MinorLoopIR],
     major_states: &[HysteresisMajorPointState],
@@ -4845,6 +5048,7 @@ fn run_hysteresis_minor_loops(
     stage_id: Option<&str>,
     on_step: &mut (dyn FnMut(StepUpdate) -> StepAction + Send),
     performance: &mut crate::run_performance_integration::PerformanceSession,
+    backend_session: &mut HysteresisBackendSession,
 ) -> Result<HysteresisMinorLoopRun, RunError> {
     let mut loops = Vec::new();
     let mut all_steps = Vec::new();
@@ -4875,7 +5079,7 @@ fn run_hysteresis_minor_loops(
                 point.protocol_role = Some("minor".to_string());
                 (parent.magnetization.clone(), point, Vec::new())
             } else {
-                let reversal_res = run_settle_at_field(
+                let reversal_res = run_settle_at_field_with_session(
                     &plan.backend_plan,
                     fem_mesh_generation_id,
                     problem,
@@ -4895,6 +5099,7 @@ fn run_hysteresis_minor_loops(
                     false,
                     on_step,
                     performance,
+                    backend_session,
                 )?;
                 status = combine_run_status(status, reversal_res.executed_run.result.status);
                 merge_hysteresis_execution_provenance(
@@ -5006,7 +5211,7 @@ fn run_hysteresis_minor_loops(
                 target_field_Apm * u_H[1],
                 target_field_Apm * u_H[2],
             ];
-            let solve_res = run_settle_at_field(
+            let solve_res = run_settle_at_field_with_session(
                 &plan.backend_plan,
                 fem_mesh_generation_id,
                 problem,
@@ -5026,6 +5231,7 @@ fn run_hysteresis_minor_loops(
                 false,
                 on_step,
                 performance,
+                backend_session,
             )?;
             status = combine_run_status(status, solve_res.executed_run.result.status);
             merge_hysteresis_execution_provenance(
@@ -10027,5 +10233,528 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&output_dir);
+    }
+
+    #[test]
+    fn persistent_hysteresis_session_contract_invariants() {
+        let mut session = HysteresisBackendSession::new();
+        assert_eq!(session.stats(), HysteresisBackendSessionStats::default());
+        session.clear_fdm();
+        session.clear_fem();
+        assert_eq!(session.stats(), HysteresisBackendSessionStats::default());
+
+        let source = include_str!("hysteresis.rs");
+        let prod = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("production source before tests");
+        assert!(
+            prod.contains("backend_session.fdm_cuda.execute_cuda_fdm("),
+            "CUDA FDM hysteresis settle path must reuse PersistentCudaFdmSession"
+        );
+        assert!(
+            prod.contains("backend_session.fem_native.execute_relax_with_context("),
+            "Native FEM hysteresis settle path must reuse PersistentNativeFemSession"
+        );
+    }
+
+    #[cfg(any(feature = "cuda", feature = "fem-gpu", feature = "fem-native"))]
+    fn max_vec3_diff(lhs: &[[f64; 3]], rhs: &[[f64; 3]]) -> f64 {
+        assert_eq!(lhs.len(), rhs.len(), "magnetization vector length mismatch");
+        lhs.iter()
+            .zip(rhs.iter())
+            .flat_map(|(a, b)| a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()))
+            .fold(0.0_f64, f64::max)
+    }
+
+    #[cfg(any(feature = "cuda", feature = "fem-gpu", feature = "fem-native"))]
+    fn two_step_mixed_settle_pipeline() -> SettlePipelineIR {
+        SettlePipelineIR::Sequence {
+            steps: vec![
+                SettleStepIR::Minimize {
+                    method: "projected_gradient_bb".to_string(),
+                    torque_tolerance: 1.0e-6,
+                    energy_tolerance: 1.0e-24,
+                    max_steps: 3,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: None,
+                    max_pseudotime_s: None,
+                    max_physical_time_s: None,
+                    on_non_convergence: "run_next_algorithm".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                },
+                SettleStepIR::Relax {
+                    method: "llg_overdamped".to_string(),
+                    alpha: 1.0,
+                    torque_tolerance: 1.0e-6,
+                    max_steps: 3,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: Some(1.0e-13),
+                    max_pseudotime_s: None,
+                    max_physical_time_s: None,
+                    on_non_convergence: "continue_with_warning".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                },
+            ],
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_fdm_hysteresis_reuses_persistent_backend_with_exact_parity() {
+        if !crate::fdm::gpu::cuda::native::is_cuda_available() {
+            return;
+        }
+        let field_values = vec![150.0, 50.0, -50.0, -150.0];
+        let pipeline = two_step_mixed_settle_pipeline();
+        let mut problem = minimal_fdm_hysteresis_problem();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": "gpu", "precision": "double"}),
+        );
+        problem.geometry = fullmag_ir::GeometryIR {
+            entries: vec![fullmag_ir::GeometryEntryIR::Box {
+                name: "cell".to_string(),
+                size: [8.0e-9, 8.0e-9, 2.0e-9],
+            }],
+        };
+        problem.magnets[0].initial_magnetization = Some(fullmag_ir::InitialMagnetizationIR::Uniform {
+            value: [0.6, 0.2, 0.774_596_669_241_483_4],
+        });
+        problem.energy_terms = vec![
+            fullmag_ir::EnergyTermIR::Exchange,
+            fullmag_ir::EnergyTermIR::Demag {
+                realization: Default::default(),
+            },
+        ];
+        if let StudyIR::Hysteresis {
+            field_values_mT,
+            settle_pipeline,
+            ..
+        } = &mut problem.study
+        {
+            *field_values_mT = Some(field_values.clone());
+            *settle_pipeline = Some(pipeline.clone());
+        }
+
+        let plan = fullmag_plan::plan(&problem).expect("plan CUDA FDM hysteresis");
+        let output_dir = tempfile::tempdir().expect("tempdir");
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let mut on_step = |_| StepAction::Continue;
+        let mut session = HysteresisBackendSession::new();
+        let persistent_result = run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &plan,
+            None,
+            0.0,
+            output_dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut on_step,
+            &mut session,
+        )
+        .expect("persistent CUDA FDM hysteresis sweep should succeed");
+
+        let stats_after_sweep = session.stats();
+        assert_eq!(
+            stats_after_sweep.fdm_cuda_create_count, 1,
+            "CUDA FDM backend must be created once across the entire sweep"
+        );
+        assert_eq!(
+            stats_after_sweep.fdm_cuda_reuse_count, 7,
+            "all subsequent field points and settle steps must reuse the persistent CUDA handle"
+        );
+        assert_eq!(
+            stats_after_sweep.fdm_cuda_magnetization_upload_count, 1,
+            "continuous sweep must not re-upload resident magnetization between field points"
+        );
+        assert_eq!(
+            stats_after_sweep.fdm_cuda_magnetization_upload_skipped_count, 7,
+            "every reused settle step continuing from resident m must skip H2D upload"
+        );
+
+        let persistent_points: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(output_dir.path().join("hysteresis_points.json"))
+                .expect("read hysteresis_points.json"),
+        )
+        .expect("decode hysteresis_points.json");
+        assert_eq!(persistent_points.len(), field_values.len());
+
+        // Reference execution: fresh backend per settle step (via run_settle_at_field).
+        let BackendPlanIR::Fdm(ref fdm_plan) = plan.backend_plan else {
+            panic!("expected FDM plan");
+        };
+        let averaging = hysteresis_averaging_context(&plan.backend_plan);
+        let mut ref_m = fdm_plan.initial_magnetization.clone();
+        for (idx, field_mT) in field_values.iter().copied().enumerate() {
+            let h_apm = field_mT_to_h_apm(field_mT);
+            let mut ref_perf = crate::run_performance_integration::PerformanceSession::disabled();
+            let mut ref_on_step = |_| StepAction::Continue;
+            let ref_run = run_settle_at_field(
+                &plan.backend_plan,
+                &None,
+                &problem,
+                &ref_m,
+                [0.0, 0.0, h_apm],
+                Some(HysteresisProgressContext {
+                    point_idx: Some(idx),
+                    field_m_t: field_mT,
+                    point_role: "major",
+                    branch_id: None,
+                }),
+                Some(&pipeline),
+                0.0,
+                u64::MAX,
+                &display,
+                None,
+                false,
+                &mut ref_on_step,
+                &mut ref_perf,
+            )
+            .expect("fresh-backend reference settle should succeed");
+            ref_m = ref_run.executed_run.result.final_magnetization;
+            let ref_avg = average_hysteresis_magnetization(&ref_m, &averaging);
+            for c in 0..3 {
+                assert!(
+                    (persistent_points[idx].m_avg[c] - ref_avg[c]).abs() < 1.0e-11,
+                    "point {idx} component {c} mismatch: persistent={} reference={}",
+                    persistent_points[idx].m_avg[c],
+                    ref_avg[c]
+                );
+            }
+        }
+        assert!(
+            max_vec3_diff(&persistent_result.final_magnetization, &ref_m) < 1.0e-11,
+            "final magnetization must match fresh-backend trajectory"
+        );
+
+        // Rollback / branch jump with a divergent starting magnetization must
+        // keep reusing the persistent backend while uploading the new m once.
+        let jumped_m = vec![[0.0, 0.8, 0.6]; ref_m.len()];
+        let jump_h = [0.0, 0.0, field_mT_to_h_apm(25.0)];
+        let mut perf = crate::run_performance_integration::PerformanceSession::disabled();
+        let persistent_jump = run_settle_at_field_with_session(
+            &plan.backend_plan,
+            &None,
+            &problem,
+            &jumped_m,
+            jump_h,
+            None,
+            Some(&pipeline),
+            0.0,
+            u64::MAX,
+            &display,
+            None,
+            false,
+            &mut on_step,
+            &mut perf,
+            &mut session,
+        )
+        .expect("divergent-start persistent settle should succeed");
+        let fresh_jump = run_settle_at_field(
+            &plan.backend_plan,
+            &None,
+            &problem,
+            &jumped_m,
+            jump_h,
+            None,
+            Some(&pipeline),
+            0.0,
+            u64::MAX,
+            &display,
+            None,
+            false,
+            &mut on_step,
+            &mut perf,
+        )
+        .expect("divergent-start fresh settle should succeed");
+        let stats_after_jump = session.stats();
+        assert_eq!(stats_after_jump.fdm_cuda_create_count, 1);
+        assert_eq!(stats_after_jump.fdm_cuda_reuse_count, 9);
+        assert_eq!(stats_after_jump.fdm_cuda_magnetization_upload_count, 2);
+        assert_eq!(stats_after_jump.fdm_cuda_magnetization_upload_skipped_count, 8);
+        assert!(
+            max_vec3_diff(
+                &persistent_jump.executed_run.result.final_magnetization,
+                &fresh_jump.executed_run.result.final_magnetization,
+            ) < 1.0e-11,
+            "divergent-start persistent settle must match fresh backend"
+        );
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    fn minimal_fem_hysteresis_problem(
+        device: &str,
+        field_values: Vec<f64>,
+        pipeline: SettlePipelineIR,
+    ) -> ProblemIR {
+        let mut problem = minimal_fdm_hysteresis_problem();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".to_string(),
+            serde_json::json!({"device": device, "precision": "double"}),
+        );
+        problem.geometry = fullmag_ir::GeometryIR {
+            entries: vec![fullmag_ir::GeometryEntryIR::Box {
+                name: "tet_sample".to_string(),
+                size: [5.0e-9, 5.0e-9, 5.0e-9],
+            }],
+        };
+        problem.regions = vec![fullmag_ir::RegionIR {
+            name: "tet_sample".to_string(),
+            geometry: "tet_sample".to_string(),
+        }];
+        problem.magnets = vec![fullmag_ir::MagnetIR {
+            object_id: Some("tet_sample".to_string()),
+            name: "tet_sample".to_string(),
+            region: "tet_sample".to_string(),
+            material: "Py".to_string(),
+            absorbing_boundary: None,
+            initial_magnetization: Some(fullmag_ir::InitialMagnetizationIR::Uniform {
+                value: [0.6, 0.2, 0.774_596_669_241_483_4],
+            }),
+        }];
+        problem.energy_terms = vec![fullmag_ir::EnergyTermIR::Exchange];
+        if let Some(material) = problem.materials.first_mut() {
+            material.uniaxial_anisotropy = Some(2.0e5);
+            material.anisotropy_axis = Some([1.0, 0.0, 0.0]);
+        }
+        problem.backend_policy.requested_backend = fullmag_ir::BackendTarget::Fem;
+        problem.backend_policy.discretization_hints = Some(fullmag_ir::DiscretizationHintsIR {
+            fdm: None,
+            fem: Some(fullmag_ir::FemHintsIR {
+                gpu_bb_preconditioner: None,
+                order: 1,
+                hmax: 5.0e-9,
+                mesh: Some("meshes/unit_tet.msh".to_string()),
+                demag_solver_policy: None,
+            }),
+            hybrid: None,
+        });
+        problem.geometry_assets = Some(fullmag_ir::GeometryAssetsIR {
+            fdm_grid_assets: Vec::new(),
+            fem_mesh_assets: vec![fullmag_ir::FemMeshAssetIR {
+                geometry_name: "tet_sample".to_string(),
+                mesh_source: Some("meshes/unit_tet.msh".to_string()),
+                mesh: Some(fullmag_ir::MeshIR::from_legacy_tet4(
+                    "tet_sample".to_string(),
+                    vec![
+                        [0.0, 0.0, 0.0],
+                        [5.0e-9, 0.0, 0.0],
+                        [0.0, 5.0e-9, 0.0],
+                        [0.0, 0.0, 5.0e-9],
+                        [5.0e-9, 5.0e-9, 5.0e-9],
+                    ],
+                    vec![[0, 1, 2, 3], [1, 2, 3, 4]],
+                    vec![1, 1],
+                    vec![
+                        [0, 1, 2],
+                        [0, 1, 3],
+                        [0, 2, 3],
+                        [1, 2, 4],
+                        [1, 3, 4],
+                        [2, 3, 4],
+                    ],
+                    vec![1; 6],
+                    Vec::new(),
+                    Vec::new(),
+                    std::collections::HashMap::new(),
+                )),
+            }],
+            fem_domain_mesh_asset: None,
+        });
+        if let StudyIR::Hysteresis {
+            field_values_mT,
+            settle_pipeline,
+            ..
+        } = &mut problem.study
+        {
+            *field_values_mT = Some(field_values);
+            *settle_pipeline = Some(pipeline);
+        }
+        problem
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    fn assert_fem_hysteresis_persistent_reuse_and_parity(device: &str) {
+        // MFEM Device / HYPRE runtime configuration is process-global, so
+        // serialize CPU and GPU native FEM hysteresis tests under parallel cargo test.
+        static FEM_HYSTERESIS_RUNTIME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _runtime_guard = FEM_HYSTERESIS_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let field_values = vec![150.0, 50.0, -50.0, -150.0];
+        let pipeline = two_step_mixed_settle_pipeline();
+        let problem = minimal_fem_hysteresis_problem(device, field_values.clone(), pipeline.clone());
+        let plan = fullmag_plan::plan(&problem).expect("plan native FEM hysteresis");
+        let BackendPlanIR::Fem(ref fem_plan) = plan.backend_plan else {
+            panic!("expected FEM plan");
+        };
+        let stage_asset = crate::types::StageFemMeshAsset::build_from_fem_plan(fem_plan);
+        let fem_generation_id = Some(stage_asset.identity.generation_id().to_string());
+
+        let output_dir = tempfile::tempdir().expect("tempdir");
+        let display = || crate::interactive::DisplaySelectionState::default();
+        let mut on_step = |_| StepAction::Continue;
+        let mut session = HysteresisBackendSession::new();
+        let persistent_result = run_planned_hysteresis_with_live_preview_and_session(
+            &problem,
+            &plan,
+            Some(&stage_asset.identity),
+            0.0,
+            output_dir.path(),
+            u64::MAX,
+            &display,
+            None,
+            false,
+            None,
+            &mut on_step,
+            &mut session,
+        )
+        .expect("persistent native FEM hysteresis sweep should succeed");
+
+        let stats_after_sweep = session.stats();
+        assert_eq!(
+            stats_after_sweep.fem_native_create_count, 1,
+            "native FEM ({device}) backend must be created once across the entire sweep"
+        );
+        assert_eq!(
+            stats_after_sweep.fem_native_reuse_count, 7,
+            "all subsequent FEM ({device}) field points and settle steps must reuse the handle"
+        );
+        assert_eq!(
+            stats_after_sweep.fem_native_magnetization_upload_count, 1,
+            "continuous FEM ({device}) sweep must not re-upload resident magnetization"
+        );
+        assert_eq!(
+            stats_after_sweep.fem_native_magnetization_upload_skipped_count, 7,
+            "every reused FEM ({device}) settle step continuing from resident m must skip upload"
+        );
+
+        let persistent_points: Vec<HysteresisPoint> = serde_json::from_str(
+            &std::fs::read_to_string(output_dir.path().join("hysteresis_points.json"))
+                .expect("read hysteresis_points.json"),
+        )
+        .expect("decode hysteresis_points.json");
+        assert_eq!(persistent_points.len(), field_values.len());
+
+        let averaging = hysteresis_averaging_context(&plan.backend_plan);
+        let mut ref_m = fem_plan.initial_magnetization.clone();
+        for (idx, field_mT) in field_values.iter().copied().enumerate() {
+            let h_apm = field_mT_to_h_apm(field_mT);
+            let mut ref_perf = crate::run_performance_integration::PerformanceSession::disabled();
+            let mut ref_on_step = |_| StepAction::Continue;
+            let ref_run = run_settle_at_field(
+                &plan.backend_plan,
+                &fem_generation_id,
+                &problem,
+                &ref_m,
+                [0.0, 0.0, h_apm],
+                Some(HysteresisProgressContext {
+                    point_idx: Some(idx),
+                    field_m_t: field_mT,
+                    point_role: "major",
+                    branch_id: None,
+                }),
+                Some(&pipeline),
+                0.0,
+                u64::MAX,
+                &display,
+                None,
+                false,
+                &mut ref_on_step,
+                &mut ref_perf,
+            )
+            .expect("fresh-backend FEM reference settle should succeed");
+            ref_m = ref_run.executed_run.result.final_magnetization;
+            let ref_avg = average_hysteresis_magnetization(&ref_m, &averaging);
+            for c in 0..3 {
+                assert!(
+                    (persistent_points[idx].m_avg[c] - ref_avg[c]).abs() < 1.0e-11,
+                    "FEM ({device}) point {idx} component {c} mismatch: persistent={} reference={}",
+                    persistent_points[idx].m_avg[c],
+                    ref_avg[c]
+                );
+            }
+        }
+        assert!(
+            max_vec3_diff(&persistent_result.final_magnetization, &ref_m) < 1.0e-11,
+            "FEM ({device}) final magnetization must match fresh-backend trajectory"
+        );
+
+        let jumped_m = vec![[0.0, 0.8, 0.6]; ref_m.len()];
+        let jump_h = [0.0, 0.0, field_mT_to_h_apm(25.0)];
+        let mut perf = crate::run_performance_integration::PerformanceSession::disabled();
+        let persistent_jump = run_settle_at_field_with_session(
+            &plan.backend_plan,
+            &fem_generation_id,
+            &problem,
+            &jumped_m,
+            jump_h,
+            None,
+            Some(&pipeline),
+            0.0,
+            u64::MAX,
+            &display,
+            None,
+            false,
+            &mut on_step,
+            &mut perf,
+            &mut session,
+        )
+        .expect("divergent-start persistent FEM settle should succeed");
+        let fresh_jump = run_settle_at_field(
+            &plan.backend_plan,
+            &fem_generation_id,
+            &problem,
+            &jumped_m,
+            jump_h,
+            None,
+            Some(&pipeline),
+            0.0,
+            u64::MAX,
+            &display,
+            None,
+            false,
+            &mut on_step,
+            &mut perf,
+        )
+        .expect("divergent-start fresh FEM settle should succeed");
+        let stats_after_jump = session.stats();
+        assert_eq!(stats_after_jump.fem_native_create_count, 1);
+        assert_eq!(stats_after_jump.fem_native_reuse_count, 9);
+        assert_eq!(stats_after_jump.fem_native_magnetization_upload_count, 2);
+        assert_eq!(stats_after_jump.fem_native_magnetization_upload_skipped_count, 8);
+        assert!(
+            max_vec3_diff(
+                &persistent_jump.executed_run.result.final_magnetization,
+                &fresh_jump.executed_run.result.final_magnetization,
+            ) < 1.0e-11,
+            "divergent-start persistent FEM ({device}) settle must match fresh backend"
+        );
+    }
+
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    #[test]
+    fn fem_cpu_hysteresis_reuses_persistent_backend_with_exact_parity() {
+        if !crate::native_fem::is_cpu_available() {
+            return;
+        }
+        assert_fem_hysteresis_persistent_reuse_and_parity("cpu");
+    }
+
+    #[cfg(feature = "fem-gpu")]
+    #[test]
+    fn fem_gpu_hysteresis_reuses_persistent_backend_with_exact_parity() {
+        if !crate::native_fem::is_gpu_available() {
+            return;
+        }
+        assert_fem_hysteresis_persistent_reuse_and_parity("gpu");
     }
 }

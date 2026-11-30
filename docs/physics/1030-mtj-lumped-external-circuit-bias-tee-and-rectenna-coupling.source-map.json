@@ -1,0 +1,393 @@
+{
+  "document": {
+    "path": "docs/physics/1030-mtj-lumped-external-circuit-bias-tee-and-rectenna-coupling.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "ExternalCircuit native stage-coupled DAE and multi-source Oersted/antenna superposition are planned_contract (Milestone 1 target); current single-grid FDM CPU admits only prescribed electrodes and single OerstedCylinder."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "ExternalCircuit native CUDA stage-coupled DAE, cuFFT open-boundary Oersted, and multilayer antenna superposition are planned_contract (Milestone 1 target)."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "ExternalCircuit native stage-coupled DAE and simultaneous pillar-Oersted plus SolvedAntennaDrive superposition are planned_contract (Milestone 2 target); AntennaFieldSolve exists separately as semantic_only and plan_fem restricts OerstedCylinder XOR OerstedField."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "ExternalCircuit native CUDA stage-coupled DAE, FEM GPU transport, and GPU Oersted/antenna superposition are planned_contract (Milestone 2 target)."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-1030-rf-thevenin",
+      "symbols": ["P_inc", "P_dBm", "V_Th_peak", "Z_0", "v_s", "f_rf", "t", "phi_rf"],
+      "sources": ["plan-rf-matching"]
+    },
+    {
+      "id": "eq-1030-junction-kcl",
+      "symbols": ["C_p", "V_junc", "t", "G_MTJ", "m", "R_p", "I_tot"],
+      "sources": ["plan-circuit-dae", "src-equipotential-terminal"]
+    },
+    {
+      "id": "eq-1030-series-kvl",
+      "symbols": ["V_node", "V_junc", "R_s", "I_tot", "L_FL", "t"],
+      "sources": ["plan-circuit-dae", "src-voltage-electrode"]
+    },
+    {
+      "id": "eq-1030-bias-tee-dae",
+      "symbols": ["I_tot", "I_dc", "I_rf", "v_s", "Z_0", "V_C", "V_node", "C_tee", "L_tee", "V_dc_port", "t"],
+      "sources": ["plan-circuit-dae"]
+    },
+    {
+      "id": "eq-1030-dc-port-source",
+      "symbols": ["V_dc_port", "R_load", "I_bias", "I_dc", "V_bias", "t"],
+      "sources": ["plan-circuit-dae"]
+    },
+    {
+      "id": "eq-1030-ideal-bias-tee",
+      "symbols": ["I_rf", "T", "V_C", "V_node", "V_DC", "I_dc", "I_bias", "R_load", "V_bias"],
+      "sources": ["plan-circuit-dae"]
+    },
+    {
+      "id": "eq-1030-small-signal-impedance",
+      "symbols": ["Z_MTJ_eff", "omega", "R_s", "G_MTJ", "R_p", "C_p", "L_FL", "Gamma", "Z_0", "P_abs", "P_inc"],
+      "sources": ["plan-rf-matching"]
+    },
+    {
+      "id": "eq-1030-shunt-divider",
+      "symbols": ["I_L_phasor", "Z_0", "P_inc", "Z_MTJ_eff", "omega", "I_MTJ_phasor", "R_MTJ", "R_p", "C_p"],
+      "sources": ["plan-rf-matching"]
+    },
+    {
+      "id": "eq-1030-2t-diameter-scaling",
+      "symbols": ["R_2T", "d", "R_s", "RA_eff", "delta_d_etch"],
+      "sources": ["plan-rf-matching"]
+    },
+    {
+      "id": "eq-1030-oersted-superposition",
+      "symbols": ["H_oe_tot", "H_oe_pillar", "I_FL", "h_FL", "I_FL_ext", "I_tot", "r", "t"],
+      "sources": ["plan-rectenna-oersted", "src-solved-antenna-drive", "src-stage-oersted", "src-rt0-projection"]
+    },
+    {
+      "id": "eq-1030-field-line-strip",
+      "symbols": ["h_FL_y", "H_FL_y", "I_FL", "w", "h", "B_FL_y", "mu_0"],
+      "sources": ["plan-rectenna-oersted", "src-microstrip-antenna", "src-antenna-stage"]
+    },
+    {
+      "id": "eq-1030-stage-implicit-update",
+      "symbols": ["M_ckt", "y_state", "delta_t_s", "F_ckt", "m", "t_n", "t_ns"],
+      "sources": ["plan-circuit-stage-step", "src-oersted-cylinder"]
+    }
+  ],
+  "symbols": [
+    {"id": "t", "latex": "$t$", "meaning": "Physical simulation time", "si_unit": "$\\mathrm{s}$"},
+    {"id": "t_n", "latex": "$t_n$", "meaning": "Accepted magnetic step start time", "si_unit": "$\\mathrm{s}$"},
+    {"id": "t_ns", "latex": "$t_{n,s}$", "meaning": "Runge-Kutta stage evaluation time $t_n + c_s \\Delta t$", "si_unit": "$\\mathrm{s}$"},
+    {"id": "delta_t_s", "latex": "$\\delta t_s$", "meaning": "Stage-local circuit integration increment", "si_unit": "$\\mathrm{s}$"},
+    {"id": "dt", "latex": "$\\Delta t$", "meaning": "Magnetic time-integrator step size", "si_unit": "$\\mathrm{s}$"},
+    {"id": "c_s", "latex": "$c_s$", "meaning": "Runge-Kutta stage abscissa", "si_unit": "$1$"},
+    {"id": "T", "latex": "$T$", "meaning": "RF carrier period $1 / f_{\\mathrm{rf}}$", "si_unit": "$\\mathrm{s}$"},
+    {"id": "f_rf", "latex": "$f_{\\mathrm{rf}}$", "meaning": "RF generator carrier frequency", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "omega", "latex": "$\\omega$", "meaning": "Angular RF frequency $2\\pi f_{\\mathrm{rf}}$", "si_unit": "$\\mathrm{rad\\,s^{-1}}$"},
+    {"id": "phi_rf", "latex": "$\\phi_{\\mathrm{rf}}$", "meaning": "Initial RF generator phase", "si_unit": "$\\mathrm{rad}$"},
+    {"id": "P_dBm", "latex": "$P_{\\mathrm{dBm}}$", "meaning": "Incident RF source power in dBm referenced to $1\\;\\mathrm{mW}$", "si_unit": "$1$"},
+    {"id": "P_inc", "latex": "$P_{\\mathrm{inc}}$", "meaning": "Incident RF available power", "si_unit": "$\\mathrm{W}$"},
+    {"id": "P_abs", "latex": "$P_{\\mathrm{abs}}$", "meaning": "Net RF power absorbed by effective MTJ load", "si_unit": "$\\mathrm{W}$"},
+    {"id": "Z_0", "latex": "$Z_0$", "meaning": "RF transmission line and generator characteristic impedance", "si_unit": "$\\Omega$"},
+    {"id": "V_Th_peak", "latex": "$V_{\\mathrm{Th,peak}}$", "meaning": "Thévenin open-circuit peak RF voltage amplitude", "si_unit": "$\\mathrm{V}$"},
+    {"id": "v_s", "latex": "$v_s$", "meaning": "Instantaneous Thévenin RF source voltage", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_junc", "latex": "$V_{\\mathrm{junc}}$", "meaning": "Intrinsic MTJ barrier voltage drop $\\Phi_{\\mathrm{RL}} - \\Phi_{\\mathrm{FL}}$", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_node", "latex": "$V_{\\mathrm{node}}$", "meaning": "External two-terminal port node voltage", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_sense", "latex": "$V_{\\mathrm{sense}}$", "meaning": "Four-terminal Kelvin voltage sense readout", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_C", "latex": "$V_C$", "meaning": "Bias-tee RF blocking capacitor voltage", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_dc_port", "latex": "$V_{\\mathrm{dc,port}}$", "meaning": "Voltage at DC port side of bias-tee choke", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_DC", "latex": "$V_{\\mathrm{DC}}$", "meaning": "Cycle-averaged DC node voltage", "si_unit": "$\\mathrm{V}$"},
+    {"id": "V_bias", "latex": "$V_{\\mathrm{bias}}$", "meaning": "Prescribed DC voltage-source bias", "si_unit": "$\\mathrm{V}$"},
+    {"id": "I_tot", "latex": "$I_{\\mathrm{tot}}$", "meaning": "Total conventional current entering the MTJ branch along $+\\hat{\\mathbf{n}}_{\\mathrm{stack}}$", "si_unit": "$\\mathrm{A}$"},
+    {"id": "I_MTJ", "latex": "$I_{\\mathrm{MTJ}}$", "meaning": "Intrinsic tunneling current traversing the MgO barrier", "si_unit": "$\\mathrm{A}$"},
+    {"id": "I_dc", "latex": "$I_{\\mathrm{dc}}$", "meaning": "Instantaneous current through bias-tee DC choke branch", "si_unit": "$\\mathrm{A}$"},
+    {"id": "I_rf", "latex": "$I_{\\mathrm{rf}}$", "meaning": "Instantaneous current through bias-tee RF blocking branch", "si_unit": "$\\mathrm{A}$"},
+    {"id": "I_bias", "latex": "$I_{\\mathrm{bias}}$", "meaning": "Prescribed DC bias current source", "si_unit": "$\\mathrm{A}$"},
+    {"id": "I_FL", "latex": "$I_{\\mathrm{FL}}$", "meaning": "Instantaneous current in the elevated integrated field line", "si_unit": "$\\mathrm{A}$"},
+    {"id": "I_FL_ext", "latex": "$I_{\\mathrm{FL,ext}}$", "meaning": "Independent external field-line drive current in 2T+FL topology", "si_unit": "$\\mathrm{A}$"},
+    {"id": "I_L_phasor", "latex": "$\\tilde{I}_L$", "meaning": "Small-signal complex peak RF load current phasor", "si_unit": "$\\mathrm{A}$"},
+    {"id": "I_MTJ_phasor", "latex": "$\\tilde{I}_{\\mathrm{MTJ}}$", "meaning": "Small-signal complex peak RF current phasor through intrinsic MTJ", "si_unit": "$\\mathrm{A}$"},
+    {"id": "G_MTJ", "latex": "$G_{\\mathrm{MTJ}}$", "meaning": "Instantaneous 3D MTJ chord conductance", "si_unit": "$\\mathrm{S}$"},
+    {"id": "R_MTJ", "latex": "$R_{\\mathrm{MTJ}}$", "meaning": "Instantaneous 3D MTJ resistance $G_{\\mathrm{MTJ}}^{-1}$", "si_unit": "$\\Omega$"},
+    {"id": "R_s", "latex": "$R_s$", "meaning": "Series lead and contact resistance", "si_unit": "$\\Omega$"},
+    {"id": "R_p", "latex": "$R_p$", "meaning": "Parallel pad and Si-substrate shunt leakage resistance", "si_unit": "$\\Omega$"},
+    {"id": "R_load", "latex": "$R_{\\mathrm{load}}$", "meaning": "DC port voltmeter or energy-harvesting load resistance", "si_unit": "$\\Omega$"},
+    {"id": "R_2T", "latex": "$R_{\\mathrm{2T}}$", "meaning": "Measured two-terminal DC device resistance", "si_unit": "$\\Omega$"},
+    {"id": "RA_eff", "latex": "$(RA)_{\\mathrm{eff}}$", "meaning": "Effective resistance-area product of the MTJ barrier", "si_unit": "$\\Omega\\,\\mathrm{m^2}$"},
+    {"id": "C_p", "latex": "$C_p$", "meaning": "Shunt contact-pad and substrate capacitance", "si_unit": "$\\mathrm{F}$"},
+    {"id": "L_FL", "latex": "$L_{\\mathrm{FL}}$", "meaning": "Series integrated field-line inductance", "si_unit": "$\\mathrm{H}$"},
+    {"id": "C_tee", "latex": "$C_{\\mathrm{tee}}$", "meaning": "Bias-tee RF blocking capacitance", "si_unit": "$\\mathrm{F}$"},
+    {"id": "L_tee", "latex": "$L_{\\mathrm{tee}}$", "meaning": "Bias-tee RF choke inductance", "si_unit": "$\\mathrm{H}$"},
+    {"id": "Z_MTJ_eff", "latex": "$Z_{\\mathrm{MTJ,eff}}$", "meaning": "Small-signal complex effective load impedance", "si_unit": "$\\Omega$"},
+    {"id": "Gamma", "latex": "$\\Gamma$", "meaning": "Complex microwave reflection coefficient at $Z_0$", "si_unit": "$1$"},
+    {"id": "d", "latex": "$d$", "meaning": "Nominal circular nanopillar diameter", "si_unit": "$\\mathrm{m}$"},
+    {"id": "delta_d_etch", "latex": "$\\Delta d_{\\mathrm{etch}}$", "meaning": "Sidewall etch narrowing diameter offset", "si_unit": "$\\mathrm{m}$"},
+    {"id": "w", "latex": "$w$", "meaning": "Integrated field-line strip width", "si_unit": "$\\mathrm{m}$"},
+    {"id": "h", "latex": "$h$", "meaning": "Vertical center-to-center height of field line above free layer", "si_unit": "$\\mathrm{m}$"},
+    {"id": "mu_0", "latex": "$\\mu_0$", "meaning": "Vacuum magnetic permeability", "si_unit": "$\\mathrm{N\\,A^{-2}}$"},
+    {"id": "m", "latex": "$\\mathbf{m}$", "meaning": "Reduced unit magnetization vector field", "si_unit": "$1$"},
+    {"id": "r", "latex": "$\\mathbf{r}$", "meaning": "Spatial position vector", "si_unit": "$\\mathrm{m}$"},
+    {"id": "H_oe_tot", "latex": "$\\mathbf{H}_{\\mathrm{oe,tot}}$", "meaning": "Total superposed current-induced magnetic field", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "H_oe_pillar", "latex": "$\\mathbf{H}_{\\mathrm{oe}}^{\\mathrm{pillar}}$", "meaning": "Self-consistent 3D nanopillar Oersted field", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "h_FL", "latex": "$\\mathbf{h}_{\\mathrm{FL}}$", "meaning": "Precomputed unit-current field-line magnetic transfer vector", "si_unit": "$\\mathrm{m^{-1}}$"},
+    {"id": "h_FL_y", "latex": "$h_{\\mathrm{FL},y}$", "meaning": "Analytical $y$-component unit-current transfer factor for flat strip", "si_unit": "$\\mathrm{m^{-1}}$"},
+    {"id": "H_FL_y", "latex": "$H_{\\mathrm{FL},y}$", "meaning": "In-plane $y$-component magnetic field from integrated field line", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "B_FL_y", "latex": "$B_{\\mathrm{FL},y}$", "meaning": "In-plane $y$-component magnetic flux density from integrated field line", "si_unit": "$\\mathrm{T}$"},
+    {"id": "y_state", "latex": "$\\mathbf{y}$", "meaning": "Lumped circuit state vector $[V_{\\mathrm{junc}}, I_{\\mathrm{tot}}, V_C, I_{\\mathrm{dc}}]^T$", "si_unit": "$\\mathrm{V}$"},
+    {"id": "M_ckt", "latex": "$\\mathbf{M}_{\\mathrm{ckt}}$", "meaning": "Diagonal circuit mass matrix $\\operatorname{diag}(C_p, L_{\\mathrm{FL}}, C_{\\mathrm{tee}}, L_{\\mathrm{tee}})$", "si_unit": "$\\mathrm{s}$"},
+    {"id": "F_ckt", "latex": "$\\mathbf{F}_{\\mathrm{ckt}}$", "meaning": "Nonlinear circuit DAE right-hand-side vector", "si_unit": "$\\mathrm{A}$"}
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "ExternalCircuit.topology",
+        "type": "str",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "Must be in `{\"four_terminal\", \"two_terminal_with_field_line\", \"series_rectenna\"}`; raises `ValueError` otherwise",
+        "meaning": "Electrical measurement and field-line connection topology",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.topology"
+      },
+      {
+        "python": "ExternalCircuit.z0",
+        "type": "float",
+        "default": "50.0",
+        "si_unit": "$\\Omega$",
+        "validation": "Finite and `z0 > 0`; raises `ValueError` otherwise",
+        "meaning": "RF generator and transmission-line characteristic impedance",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.z0"
+      },
+      {
+        "python": "ExternalCircuit.r_series",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\Omega$",
+        "validation": "Finite and `r_series >= 0`; raises `ValueError` otherwise",
+        "meaning": "Series lead, contact, and pad resistance $R_s$",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.r_series"
+      },
+      {
+        "python": "ExternalCircuit.r_shunt",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "$\\Omega$",
+        "validation": "`None` (open circuit) or finite `r_shunt > 0`; raises `ValueError` otherwise",
+        "meaning": "Parallel pad and Si-substrate shunt leakage resistance $R_p$",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.r_shunt"
+      },
+      {
+        "python": "ExternalCircuit.c_pad",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{F}$",
+        "validation": "Finite and `c_pad >= 0`; raises `ValueError` otherwise",
+        "meaning": "Shunt pad and substrate parasitic capacitance $C_p$",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.c_pad"
+      },
+      {
+        "python": "ExternalCircuit.l_field_line",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{H}$",
+        "validation": "Finite and `l_field_line >= 0`; must be `0.0` unless `topology == \"series_rectenna\"`",
+        "meaning": "Series inductance of the integrated field-line antenna $L_{\\mathrm{FL}}$",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.l_field_line"
+      },
+      {
+        "python": "ExternalCircuit.bias_tee_c",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "$\\mathrm{F}$",
+        "validation": "`None` (ideal blocking cap) or finite `bias_tee_c > 0`; must match `bias_tee_l` nullability",
+        "meaning": "Bias-tee RF blocking capacitance $C_{\\mathrm{tee}}$",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.bias_tee_c"
+      },
+      {
+        "python": "ExternalCircuit.bias_tee_l",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "$\\mathrm{H}$",
+        "validation": "`None` (ideal choke) or finite `bias_tee_l > 0`; must match `bias_tee_c` nullability",
+        "meaning": "Bias-tee RF choke inductance $L_{\\mathrm{tee}}$",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.bias_tee_l"
+      },
+      {
+        "python": "ExternalCircuit.r_load",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "$\\Omega$",
+        "validation": "`None` (ideal open voltmeter for current bias or zero-impedance source for voltage bias) or finite `r_load > 0`",
+        "meaning": "DC port voltmeter or energy-harvesting load resistance $R_{\\mathrm{load}}$",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.r_load"
+      },
+      {
+        "python": "ExternalCircuit.dc_bias_current",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{A}$",
+        "validation": "Finite float; mutually exclusive with non-`None` `dc_bias_voltage`",
+        "meaning": "DC port bias current $I_{\\mathrm{bias}}$ oriented RL to FL",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.dc_bias_current"
+      },
+      {
+        "python": "ExternalCircuit.dc_bias_voltage",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "$\\mathrm{V}$",
+        "validation": "`None` or finite float; requires `dc_bias_current == 0.0`",
+        "meaning": "DC port bias voltage $V_{\\mathrm{bias}}$ oriented RL minus FL",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.dc_bias_voltage"
+      },
+      {
+        "python": "ExternalCircuit.rf_power_dbm",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "`None` (RF off) or finite float in `[-120.0, 30.0]`; converted to $P_{\\mathrm{inc}}$ in $\\mathrm{W}$",
+        "meaning": "Incident RF power $P_{\\mathrm{dBm}}$ referenced to $1\\;\\mathrm{mW}$",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.rf_power_dbm"
+      },
+      {
+        "python": "ExternalCircuit.rf_frequency_hz",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "$\\mathrm{Hz}$",
+        "validation": "Finite and `>= 0`; must be `> 0` whenever `rf_power_dbm is not None`",
+        "meaning": "RF generator carrier frequency $f_{\\mathrm{rf}}$",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.rf_frequency_hz"
+      },
+      {
+        "python": "ExternalCircuit.field_line_drive",
+        "type": "Optional[SolvedAntennaDrive]",
+        "default": "None",
+        "si_unit": "$1$",
+        "validation": "Required when `topology == \"series_rectenna\"`; forbidden when `topology == \"four_terminal\"`",
+        "meaning": "Reference to precomputed `0950` unit-current field-line basis $\\mathbf{h}_{\\mathrm{FL}}(\\mathbf{r})$",
+        "backend_support": "Planned contract (FDM/FEM CPU/GPU unsupported today)",
+        "problem_ir": "external_circuit.field_line_drive"
+      }
+    ]
+  },
+  "sources": [
+    {
+      "id": "src-solved-antenna-drive",
+      "path": "packages/fullmag-py/src/fullmag/model/antenna.py",
+      "symbol": "class SolvedAntennaDrive",
+      "responsibility": "Separable unit-current antenna field drive reference (0950).",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-antenna-stage",
+      "path": "packages/fullmag-py/src/fullmag/model/antenna.py",
+      "symbol": "class AntennaFieldSolveStage",
+      "responsibility": "Precompute 3D unit-current conductor field basis h_FL(r).",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-microstrip-antenna",
+      "path": "packages/fullmag-py/src/fullmag/model/antenna.py",
+      "symbol": "class MicrostripAntenna",
+      "responsibility": "Planar strip conductor geometry for elevated field line.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-equipotential-terminal",
+      "path": "packages/fullmag-py/src/fullmag/model/current_transport.py",
+      "symbol": "class EquipotentialCurrentTerminal",
+      "responsibility": "Floating equipotential total-current boundary condition.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-voltage-electrode",
+      "path": "packages/fullmag-py/src/fullmag/model/current_transport.py",
+      "symbol": "class VoltageElectrode",
+      "responsibility": "Fixed-potential Dirichlet terminal boundary condition.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-oersted-cylinder",
+      "path": "packages/fullmag-py/src/fullmag/model/energy.py",
+      "symbol": "class OerstedCylinder",
+      "responsibility": "Analytic uniform-cylinder Oersted reference baseline.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-stage-oersted",
+      "path": "crates/fullmag-runner/src/native_fem/stage_oersted.rs",
+      "symbol": "StageOerstedProvider",
+      "responsibility": "FEM stage-level Oersted orchestration hook.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-rt0-projection",
+      "path": "backends/fem/cpu/mfem/transport/conservative_current_view.cpp",
+      "symbol": "solve_weighted_rt0_projection",
+      "responsibility": "Conservative divergence-free H(div) current reconstruction for Oersted.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "plan-rf-matching",
+      "path": "docs/physics/1030-mtj-lumped-external-circuit-bias-tee-and-rectenna-coupling.md",
+      "symbol": "DOC-ANCHOR:contract-1030-rf-matching",
+      "responsibility": "Normative Z0 Thevenin RF source, reflection coefficient, shunt divider, and 2T diameter scaling.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "plan-circuit-dae",
+      "path": "docs/physics/1030-mtj-lumped-external-circuit-bias-tee-and-rectenna-coupling.md",
+      "symbol": "DOC-ANCHOR:contract-1030-circuit-dae",
+      "responsibility": "Normative lumped circuit and finite/ideal bias-tee DAE contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "plan-rectenna-oersted",
+      "path": "docs/physics/1030-mtj-lumped-external-circuit-bias-tee-and-rectenna-coupling.md",
+      "symbol": "DOC-ANCHOR:contract-1030-rectenna-oersted",
+      "responsibility": "Normative multi-source pillar Oersted plus elevated field-line superposition contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "plan-circuit-stage-step",
+      "path": "docs/physics/1030-mtj-lumped-external-circuit-bias-tee-and-rectenna-coupling.md",
+      "symbol": "DOC-ANCHOR:contract-1030-stage-step",
+      "responsibility": "Normative implicit trapezoidal stage-coupled RK circuit DAE update.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "plan-coupled-convergence",
+      "path": "docs/physics/1030-mtj-lumped-external-circuit-bias-tee-and-rectenna-coupling.md",
+      "symbol": "DOC-ANCHOR:validation",
+      "responsibility": "Normative coupled magnetic-circuit temporal convergence gate with common-time state and rectification comparisons and solver-tolerance controls.",
+      "evidence_status": "planned_contract"
+    }
+  ]
+}

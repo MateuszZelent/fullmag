@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <unordered_set>
 
 namespace fullmag::fem {
@@ -155,11 +156,119 @@ CellRelation geometry_cell_relation(
         }
         return CellRelation::Boundary;
     }
-    case FULLMAG_FEM_GEOMETRY_CYLINDER:
+    case FULLMAG_FEM_GEOMETRY_CYLINDER: {
         // A finite cylinder is convex, hence all vertices inside implies the
-        // complete tetrahedron is inside. Conservative boundary subdivision
-        // handles every other case without falsely discarding an intersection.
-        return all_inside() ? CellRelation::Inside : CellRelation::Boundary;
+        // complete tetrahedron is inside. Outside rejection uses sound
+        // separating planes (end-cap planes and planes perpendicular to the
+        // axis) with a conservative scale-invariant margin so intersecting or
+        // boundary-grazing tetrahedra are never misclassified as Outside.
+        if (all_inside()) return CellRelation::Inside;
+        if (!(node.radius_m > 0.0) || !(node.height_m > 0.0)) {
+            return CellRelation::Outside;
+        }
+        const double axis_norm2 =
+            node.axis[0] * node.axis[0] +
+            node.axis[1] * node.axis[1] +
+            node.axis[2] * node.axis[2];
+        const double axis_norm_err = std::abs(axis_norm2 - 1.0);
+        if (!std::isfinite(axis_norm2) || axis_norm_err > 1.0e-9) {
+            return CellRelation::Boundary;
+        }
+        const double inv_axis_norm = 1.0 / std::sqrt(axis_norm2);
+        const Point unit_axis{
+            node.axis[0] * inv_axis_norm,
+            node.axis[1] * inv_axis_norm,
+            node.axis[2] * inv_axis_norm,
+        };
+        const double half_height = 0.5 * node.height_m;
+        std::array<Point, 4> radial{};
+        double min_axial = std::numeric_limits<double>::infinity();
+        double max_axial = -std::numeric_limits<double>::infinity();
+        double max_scale = std::max(node.radius_m, half_height);
+        Point mean_radial{0.0, 0.0, 0.0};
+        for (size_t k = 0; k < 4u; ++k) {
+            const Point delta{
+                tetra[k][0] - node.center_m[0],
+                tetra[k][1] - node.center_m[1],
+                tetra[k][2] - node.center_m[2],
+            };
+            const double axial =
+                delta[0] * unit_axis[0] +
+                delta[1] * unit_axis[1] +
+                delta[2] * unit_axis[2];
+            min_axial = std::min(min_axial, axial);
+            max_axial = std::max(max_axial, axial);
+            radial[k] = {
+                delta[0] - axial * unit_axis[0],
+                delta[1] - axial * unit_axis[1],
+                delta[2] - axial * unit_axis[2],
+            };
+            for (size_t axis = 0; axis < 3u; ++axis) {
+                mean_radial[axis] += 0.25 * radial[k][axis];
+                max_scale = std::max(max_scale, std::abs(delta[axis]));
+            }
+        }
+        const double margin =
+            (64.0 * std::numeric_limits<double>::epsilon() + axis_norm_err) * max_scale;
+        if (min_axial > half_height + margin || max_axial < -half_height - margin) {
+            return CellRelation::Outside;
+        }
+        const auto separated_by_radial_direction = [&](const Point &dir) -> bool {
+            const double norm = std::hypot(std::hypot(dir[0], dir[1]), dir[2]);
+            if (!(norm > 0.0) || !std::isfinite(norm)) {
+                return false;
+            }
+            const Point unit{dir[0] / norm, dir[1] / norm, dir[2] / norm};
+            double min_proj = std::numeric_limits<double>::infinity();
+            double max_proj = -std::numeric_limits<double>::infinity();
+            for (size_t k = 0; k < 4u; ++k) {
+                const double proj =
+                    radial[k][0] * unit[0] +
+                    radial[k][1] * unit[1] +
+                    radial[k][2] * unit[2];
+                min_proj = std::min(min_proj, proj);
+                max_proj = std::max(max_proj, proj);
+            }
+            return min_proj > node.radius_m + margin || max_proj < -node.radius_m - margin;
+        };
+        if (separated_by_radial_direction(mean_radial)) {
+            return CellRelation::Outside;
+        }
+        const Point helper = (std::abs(unit_axis[0]) < 0.9)
+            ? Point{1.0, 0.0, 0.0}
+            : Point{0.0, 1.0, 0.0};
+        const Point e1{
+            unit_axis[1] * helper[2] - unit_axis[2] * helper[1],
+            unit_axis[2] * helper[0] - unit_axis[0] * helper[2],
+            unit_axis[0] * helper[1] - unit_axis[1] * helper[0],
+        };
+        const Point e2{
+            unit_axis[1] * e1[2] - unit_axis[2] * e1[1],
+            unit_axis[2] * e1[0] - unit_axis[0] * e1[2],
+            unit_axis[0] * e1[1] - unit_axis[1] * e1[0],
+        };
+        if (separated_by_radial_direction(e1) || separated_by_radial_direction(e2)) {
+            return CellRelation::Outside;
+        }
+        for (size_t i = 0; i < 4u; ++i) {
+            for (size_t j = i + 1u; j < 4u; ++j) {
+                const Point edge{
+                    radial[j][0] - radial[i][0],
+                    radial[j][1] - radial[i][1],
+                    radial[j][2] - radial[i][2],
+                };
+                const Point edge_normal{
+                    unit_axis[1] * edge[2] - unit_axis[2] * edge[1],
+                    unit_axis[2] * edge[0] - unit_axis[0] * edge[2],
+                    unit_axis[0] * edge[1] - unit_axis[1] * edge[0],
+                };
+                if (separated_by_radial_direction(edge_normal)) {
+                    return CellRelation::Outside;
+                }
+            }
+        }
+        return CellRelation::Boundary;
+    }
     case FULLMAG_FEM_GEOMETRY_TRANSLATE: {
         Tetra translated = tetra;
         for (auto &point : translated) for (size_t axis = 0; axis < 3; ++axis) {
@@ -295,7 +404,10 @@ bool integrate_profile_adaptive(
     const Moments high = integrate_tetra_rule(drive, original, subtetra, p4, w4);
     double error = 0.0;
     for (size_t i = 0; i < 4; ++i) error = std::max(error, std::abs(high[i] - low[i]));
-    if (error <= 1.0e-6 * tetra_volume(subtetra)) {
+    // Compare each sub-tet quadrature error against the parent element volume
+    // rather than subtetra_volume, which scales identically with the O(V_sub)
+    // jump error across curved or non-dyadic geometry-mask boundaries.
+    if (error <= 1.0e-6 * tetra_volume(original)) {
         for (size_t i = 0; i < 4; ++i) out[i] += high[i];
         return true;
     }
@@ -323,6 +435,7 @@ bool copy_regional_field_drive_plan(
     }
     ctx.zeeman.regional_drives.clear();
     ctx.zeeman.stage_start_time_s = plan.stage_start_time_s;
+    ctx.zeeman.h_drive_materialized = false;
     for (uint64_t index = 0; index < plan.regional_field_drive_count; ++index) {
         const auto &source = plan.regional_field_drives[index];
         if (source.abi_version != FULLMAG_FEM_REGIONAL_FIELD_DRIVE_ABI_VERSION ||
@@ -578,38 +691,126 @@ bool project_regional_field_drive_bases(Context &ctx, std::string &error)
             }
         }
     }
+    for (auto &drive : ctx.zeeman.regional_drives) {
+        drive.active_nodes.clear();
+        const size_t basis_nodes = std::min(nodes, drive.basis_h_xyz.size() / 3u);
+        for (size_t node = 0; node < basis_nodes; ++node) {
+            const size_t base = node * 3u;
+            if (drive.basis_h_xyz[base + 0u] != 0.0 ||
+                drive.basis_h_xyz[base + 1u] != 0.0 ||
+                drive.basis_h_xyz[base + 2u] != 0.0) {
+                drive.active_nodes.push_back(static_cast<uint32_t>(node));
+            }
+        }
+        drive.active_nodes_built = true;
+    }
     ctx.zeeman.h_drive_xyz.assign(nodes * 3u, 0.0);
+    ctx.zeeman.h_drive_materialized = false;
     return true;
 }
 
 void materialize_regional_field_drive(Context &ctx, double evaluation_time_s)
 {
     const size_t expected = static_cast<size_t>(ctx.mesh.n_nodes) * 3u;
+    if (ctx.zeeman.regional_drives.empty()) {
+        if (ctx.zeeman.h_drive_xyz.size() != expected) {
+            ctx.zeeman.h_drive_xyz.assign(expected, 0.0);
+            ctx.zeeman.h_drive_materialized = true;
+            ctx.zeeman.last_materialized_revision = ctx.zeeman.regional_drive_revision;
+            ctx.zeeman.last_materialized_stage_start_time_s = ctx.zeeman.stage_start_time_s;
+        } else if (!ctx.zeeman.h_drive_materialized ||
+                   ctx.zeeman.last_materialized_revision != ctx.zeeman.regional_drive_revision) {
+            std::fill(ctx.zeeman.h_drive_xyz.begin(), ctx.zeeman.h_drive_xyz.end(), 0.0);
+            ctx.zeeman.h_drive_materialized = true;
+            ctx.zeeman.last_materialized_revision = ctx.zeeman.regional_drive_revision;
+            ctx.zeeman.last_materialized_stage_start_time_s = ctx.zeeman.stage_start_time_s;
+        }
+        ctx.zeeman.last_evaluation_time_s = evaluation_time_s;
+        return;
+    }
+
+    const bool all_constant = std::all_of(
+        ctx.zeeman.regional_drives.begin(),
+        ctx.zeeman.regional_drives.end(),
+        [](const RegionalFieldDriveRuntime &drive) {
+            return drive.waveform.kind == FULLMAG_FEM_TIME_CONSTANT;
+        });
+    if (ctx.zeeman.h_drive_materialized &&
+        ctx.zeeman.h_drive_xyz.size() == expected &&
+        ctx.zeeman.last_materialized_revision == ctx.zeeman.regional_drive_revision &&
+        ctx.zeeman.last_materialized_stage_start_time_s == ctx.zeeman.stage_start_time_s &&
+        (all_constant || ctx.zeeman.last_evaluation_time_s == evaluation_time_s)) {
+        ctx.zeeman.last_evaluation_time_s = evaluation_time_s;
+        return;
+    }
+
     if (ctx.zeeman.h_drive_xyz.size() != expected) {
         ctx.zeeman.h_drive_xyz.assign(expected, 0.0);
+    } else {
+        std::fill(ctx.zeeman.h_drive_xyz.begin(), ctx.zeeman.h_drive_xyz.end(), 0.0);
     }
-    std::fill(ctx.zeeman.h_drive_xyz.begin(), ctx.zeeman.h_drive_xyz.end(), 0.0);
+
+    const size_t n_nodes = static_cast<size_t>(ctx.mesh.n_nodes);
+    const bool has_magnetic_mask = ctx.mesh.magnetic_node_mask.size() == n_nodes;
+    bool all_finite = true;
     for (size_t index = 0; index < ctx.zeeman.regional_drives.size(); ++index) {
         const auto &drive = ctx.zeeman.regional_drives[index];
         const double time = drive.time_origin == FULLMAG_FEM_TIME_STAGE_LOCAL
             ? evaluation_time_s - ctx.zeeman.stage_start_time_s : evaluation_time_s;
         const double value = evaluate_time_dependence(drive.waveform, time);
-        if (!std::isfinite(value) && ctx.zeeman.host_expression_error.empty()) {
-            char text[160];
-            std::snprintf(text, sizeof(text),
-                "mask_expression_non_finite: regional field drive %zu gives a non-finite "
-                "time factor at time function argument %.9e s", index, time);
-            ctx.zeeman.host_expression_error = text;
+        if (!std::isfinite(value)) {
+            all_finite = false;
+            if (ctx.zeeman.host_expression_error.empty()) {
+                char text[160];
+                std::snprintf(text, sizeof(text),
+                    "mask_expression_non_finite: regional field drive %zu gives a non-finite "
+                    "time factor at time function argument %.9e s", index, time);
+                ctx.zeeman.host_expression_error = text;
+            }
         }
-        for (size_t i = 0; i < ctx.zeeman.h_drive_xyz.size(); ++i) {
-            ctx.zeeman.h_drive_xyz[i] += value * drive.basis_h_xyz[i];
+        if (value == 0.0) {
+            continue;
+        }
+        const size_t drive_size = std::min(expected, drive.basis_h_xyz.size());
+        if (drive.active_nodes_built) {
+            for (const uint32_t node_idx : drive.active_nodes) {
+                const size_t base = static_cast<size_t>(node_idx) * 3u;
+                if (base + 2u >= drive_size) {
+                    continue;
+                }
+                ctx.zeeman.h_drive_xyz[base + 0u] += value * drive.basis_h_xyz[base + 0u];
+                ctx.zeeman.h_drive_xyz[base + 1u] += value * drive.basis_h_xyz[base + 1u];
+                ctx.zeeman.h_drive_xyz[base + 2u] += value * drive.basis_h_xyz[base + 2u];
+            }
+        } else if (has_magnetic_mask &&
+                   drive.spatial_profile_kind != FULLMAG_FEM_SPATIAL_PROFILE_PREPROJECTED_NODAL) {
+            const size_t max_nodes = std::min(n_nodes, drive_size / 3u);
+            for (size_t node = 0; node < max_nodes; ++node) {
+                if (ctx.mesh.magnetic_node_mask[node] == 0u) {
+                    continue;
+                }
+                const size_t base = node * 3u;
+                ctx.zeeman.h_drive_xyz[base + 0u] += value * drive.basis_h_xyz[base + 0u];
+                ctx.zeeman.h_drive_xyz[base + 1u] += value * drive.basis_h_xyz[base + 1u];
+                ctx.zeeman.h_drive_xyz[base + 2u] += value * drive.basis_h_xyz[base + 2u];
+            }
+        } else {
+            for (size_t i = 0; i < drive_size; ++i) {
+                ctx.zeeman.h_drive_xyz[i] += value * drive.basis_h_xyz[i];
+            }
         }
     }
     ctx.zeeman.last_evaluation_time_s = evaluation_time_s;
+    ctx.zeeman.last_materialized_revision = ctx.zeeman.regional_drive_revision;
+    ctx.zeeman.last_materialized_stage_start_time_s = ctx.zeeman.stage_start_time_s;
+    ctx.zeeman.h_drive_materialized = all_finite;
 }
 
 double regional_field_drive_energy(const Context &ctx, const std::vector<double> &m_xyz)
 {
+    if (ctx.zeeman.regional_drives.empty()) {
+        return 0.0;
+    }
     if (!ctx.material_fields.Ms_element_field.empty() &&
         ctx.material_fields.runtime.has_value()) {
         return -kMu0 * ctx.material_fields.runtime->ms_weighted_aos3_mass_bilinear(

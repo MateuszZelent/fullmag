@@ -18,17 +18,37 @@ pub(super) struct BlockDiagonalPreconditioner {
 impl BlockDiagonalPreconditioner {
     pub fn apply(&self, values: &[f64]) -> Vec<f64> {
         let mut result = vec![0.0; values.len()];
+        self.apply_into(values, &mut result);
+        result
+    }
+
+    pub fn apply_into(&self, values: &[f64], out: &mut [f64]) {
+        debug_assert_eq!(values.len(), out.len());
         for (cell, block) in self.blocks.iter().enumerate() {
-            result[4 * cell] = block.inverse_charge * values[4 * cell];
+            out[4 * cell] = block.inverse_charge * values[4 * cell];
             let spin = [
                 values[4 * cell + 1],
                 values[4 * cell + 2],
                 values[4 * cell + 3],
             ];
             let solved = matrix_vector(block.inverse_spin, spin);
-            result[4 * cell + 1..4 * cell + 4].copy_from_slice(&solved);
+            out[4 * cell + 1..4 * cell + 4].copy_from_slice(&solved);
         }
-        result
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct BlockLineScratch {
+    rhs: Vec<[f64; 4]>,
+    solution: Vec<[f64; 4]>,
+}
+
+impl BlockLineScratch {
+    pub fn with_capacity(max_line_len: usize) -> Self {
+        Self {
+            rhs: vec![[0.0; 4]; max_line_len],
+            solution: vec![[0.0; 4]; max_line_len],
+        }
     }
 }
 
@@ -96,20 +116,42 @@ impl BlockLinePreconditioner {
         Ok(Self { lines })
     }
 
+    pub fn max_line_len(&self) -> usize {
+        self.lines
+            .iter()
+            .map(|line| line.indices.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn apply(&self, values: &[f64]) -> Vec<f64> {
         let mut result = vec![0.0; values.len()];
+        let mut scratch = BlockLineScratch::with_capacity(self.max_line_len());
+        self.apply_into(values, &mut result, &mut scratch);
+        result
+    }
+
+    pub fn apply_into(&self, values: &[f64], out: &mut [f64], scratch: &mut BlockLineScratch) {
+        debug_assert_eq!(values.len(), out.len());
+        out.fill(0.0);
         for line in &self.lines {
             let length = line.indices.len();
-            let mut right_hand_side = Vec::with_capacity(length);
-            for &cell in &line.indices {
-                right_hand_side.push(read_block4(values, cell));
+            if scratch.rhs.len() < length {
+                scratch.rhs.resize(length, [0.0; 4]);
+            }
+            if scratch.solution.len() < length {
+                scratch.solution.resize(length, [0.0; 4]);
+            }
+            let right_hand_side = &mut scratch.rhs[..length];
+            let solution = &mut scratch.solution[..length];
+            for (index, &cell) in line.indices.iter().enumerate() {
+                right_hand_side[index] = read_block4(values, cell);
             }
             for index in 1..length {
                 let correction =
                     multiply_vector4(line.lower_multiplier[index - 1], right_hand_side[index - 1]);
                 right_hand_side[index] = subtract_vector4(right_hand_side[index], correction);
             }
-            let mut solution = vec![[0.0; 4]; length];
             solution[length - 1] = multiply_vector4(
                 line.diagonal_inverse[length - 1],
                 right_hand_side[length - 1],
@@ -122,10 +164,9 @@ impl BlockLinePreconditioner {
                 );
             }
             for (index, &cell) in line.indices.iter().enumerate() {
-                write_block4(&mut result, cell, solution[index]);
+                write_block4(out, cell, solution[index]);
             }
         }
-        result
     }
 }
 
@@ -310,26 +351,90 @@ pub(super) fn relative_spin_state_update(new: &[f64], old: &[f64], count: usize)
     delta.sqrt() / value.sqrt().max(1.0e-30)
 }
 
-pub(super) fn restarted_gmres<F>(
+#[derive(Debug, Clone, Default)]
+pub(super) struct GmresWorkspace {
+    residual: Vec<f64>,
+    applied: Vec<f64>,
+    basis: Vec<f64>,
+    hessenberg: Vec<f64>,
+    cosine: Vec<f64>,
+    sine: Vec<f64>,
+    rotated_rhs: Vec<f64>,
+    coefficients: Vec<f64>,
+}
+
+impl GmresWorkspace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure(&mut self, n: usize, dimension: usize) {
+        if self.residual.len() != n {
+            self.residual.resize(n, 0.0);
+        }
+        if self.applied.len() != n {
+            self.applied.resize(n, 0.0);
+        }
+        let basis_len = (dimension + 1) * n;
+        if self.basis.len() < basis_len {
+            self.basis.resize(basis_len, 0.0);
+        }
+        let hessenberg_len = (dimension + 1) * dimension;
+        if self.hessenberg.len() < hessenberg_len {
+            self.hessenberg.resize(hessenberg_len, 0.0);
+        }
+        if self.cosine.len() < dimension {
+            self.cosine.resize(dimension, 0.0);
+        }
+        if self.sine.len() < dimension {
+            self.sine.resize(dimension, 0.0);
+        }
+        if self.rotated_rhs.len() < dimension + 1 {
+            self.rotated_rhs.resize(dimension + 1, 0.0);
+        }
+        if self.coefficients.len() < dimension {
+            self.coefficients.resize(dimension, 0.0);
+        }
+    }
+}
+
+pub(super) fn restarted_gmres_into<F>(
     rhs: &[f64],
     restart: usize,
     max_iterations: usize,
     tolerance: f64,
-    apply: F,
-) -> Result<(Vec<f64>, usize)>
+    solution: &mut [f64],
+    workspace: &mut GmresWorkspace,
+    mut apply: F,
+) -> Result<usize>
 where
-    F: Fn(&[f64]) -> Result<Vec<f64>>,
+    F: FnMut(&[f64], &mut [f64]) -> Result<()>,
 {
-    let mut solution = vec![0.0; rhs.len()];
+    let n = rhs.len();
+    debug_assert_eq!(solution.len(), n);
     let mut iterations = 0;
     let mut effective_restart = restart;
     let mut previous_cycle_residual = None;
+    let mut cold_zero = solution.iter().all(|&value| value == 0.0);
+    if workspace.residual.len() != n {
+        workspace.residual.resize(n, 0.0);
+    }
+    if workspace.applied.len() != n {
+        workspace.applied.resize(n, 0.0);
+    }
     loop {
-        let applied = apply(&solution)?;
-        let residual: Vec<f64> = rhs.iter().zip(applied).map(|(b, a)| b - a).collect();
-        let beta = norm(&residual);
+        if cold_zero {
+            workspace.residual.copy_from_slice(rhs);
+            cold_zero = false;
+        } else {
+            apply(solution, &mut workspace.applied)?;
+            for index in 0..n {
+                workspace.residual[index] = rhs[index] - workspace.applied[index];
+            }
+        }
+        let beta = norm(&workspace.residual);
         if beta <= tolerance {
-            return Ok((solution, iterations));
+            return Ok(iterations);
         }
         if iterations >= max_iterations {
             return Err(EngineError::new(format!(
@@ -350,81 +455,124 @@ where
         }
         previous_cycle_residual = Some(beta);
         let dimension = effective_restart.min(max_iterations - iterations);
-        let mut basis = Vec::with_capacity(dimension + 1);
-        basis.push(
-            residual
-                .iter()
-                .map(|value| value / beta)
-                .collect::<Vec<_>>(),
-        );
-        let mut hessenberg = vec![vec![0.0; dimension]; dimension + 1];
-        let mut cosine = vec![0.0; dimension];
-        let mut sine = vec![0.0; dimension];
-        let mut rotated_rhs = vec![0.0; dimension + 1];
-        rotated_rhs[0] = beta;
+        workspace.ensure(n, dimension);
+        let stride = dimension + 1;
+        workspace.hessenberg[..dimension * stride].fill(0.0);
+        workspace.rotated_rhs[..stride].fill(0.0);
+        workspace.rotated_rhs[0] = beta;
+        let inverse_beta = 1.0 / beta;
+        for index in 0..n {
+            workspace.basis[index] = workspace.residual[index] * inverse_beta;
+        }
         let mut used = 0;
         for column in 0..dimension {
-            let mut vector = apply(&basis[column])?;
+            let col_start = column * n;
+            apply(
+                &workspace.basis[col_start..col_start + n],
+                &mut workspace.applied,
+            )?;
+            let hess_col = column * stride;
             for row in 0..=column {
-                hessenberg[row][column] = dot_slice(&vector, &basis[row]);
-                for index in 0..vector.len() {
-                    vector[index] -= hessenberg[row][column] * basis[row][index];
+                let row_slice = &workspace.basis[row * n..(row + 1) * n];
+                let projection = dot_slice(&workspace.applied, row_slice);
+                workspace.hessenberg[hess_col + row] = projection;
+                for index in 0..n {
+                    workspace.applied[index] -= projection * row_slice[index];
                 }
             }
             for row in 0..=column {
-                let correction = dot_slice(&vector, &basis[row]);
-                hessenberg[row][column] += correction;
-                for index in 0..vector.len() {
-                    vector[index] -= correction * basis[row][index];
+                let row_slice = &workspace.basis[row * n..(row + 1) * n];
+                let correction = dot_slice(&workspace.applied, row_slice);
+                workspace.hessenberg[hess_col + row] += correction;
+                for index in 0..n {
+                    workspace.applied[index] -= correction * row_slice[index];
                 }
             }
-            hessenberg[column + 1][column] = norm(&vector);
-            if hessenberg[column + 1][column] > 1.0e-30 {
-                basis.push(
-                    vector
-                        .iter()
-                        .map(|value| value / hessenberg[column + 1][column])
-                        .collect(),
-                );
+            let next_norm = norm(&workspace.applied);
+            workspace.hessenberg[hess_col + column + 1] = next_norm;
+            let next_start = (column + 1) * n;
+            if next_norm > 1.0e-30 {
+                let inverse_norm = 1.0 / next_norm;
+                for index in 0..n {
+                    workspace.basis[next_start + index] = workspace.applied[index] * inverse_norm;
+                }
             } else {
-                basis.push(vec![0.0; vector.len()]);
+                workspace.basis[next_start..next_start + n].fill(0.0);
             }
             for row in 0..column {
-                let upper =
-                    cosine[row] * hessenberg[row][column] + sine[row] * hessenberg[row + 1][column];
-                hessenberg[row + 1][column] = -sine[row] * hessenberg[row][column]
-                    + cosine[row] * hessenberg[row + 1][column];
-                hessenberg[row][column] = upper;
+                let upper = workspace.cosine[row] * workspace.hessenberg[hess_col + row]
+                    + workspace.sine[row] * workspace.hessenberg[hess_col + row + 1];
+                workspace.hessenberg[hess_col + row + 1] =
+                    -workspace.sine[row] * workspace.hessenberg[hess_col + row]
+                        + workspace.cosine[row] * workspace.hessenberg[hess_col + row + 1];
+                workspace.hessenberg[hess_col + row] = upper;
             }
-            let denominator = hessenberg[column][column].hypot(hessenberg[column + 1][column]);
+            let diagonal = workspace.hessenberg[hess_col + column];
+            let subdiagonal = workspace.hessenberg[hess_col + column + 1];
+            let denominator = diagonal.hypot(subdiagonal);
             if denominator <= 1.0e-300 {
                 return Err(EngineError::new("M2 block GMRES Arnoldi breakdown"));
             }
-            cosine[column] = hessenberg[column][column] / denominator;
-            sine[column] = hessenberg[column + 1][column] / denominator;
-            hessenberg[column][column] = denominator;
-            hessenberg[column + 1][column] = 0.0;
-            rotated_rhs[column + 1] = -sine[column] * rotated_rhs[column];
-            rotated_rhs[column] = cosine[column] * rotated_rhs[column];
+            workspace.cosine[column] = diagonal / denominator;
+            workspace.sine[column] = subdiagonal / denominator;
+            workspace.hessenberg[hess_col + column] = denominator;
+            workspace.hessenberg[hess_col + column + 1] = 0.0;
+            workspace.rotated_rhs[column + 1] =
+                -workspace.sine[column] * workspace.rotated_rhs[column];
+            workspace.rotated_rhs[column] *= workspace.cosine[column];
             used = column + 1;
             iterations += 1;
-            if rotated_rhs[column + 1].abs() <= tolerance || iterations >= max_iterations {
+            if workspace.rotated_rhs[column + 1].abs() <= tolerance
+                || iterations >= max_iterations
+            {
                 break;
             }
         }
-        let mut coefficients = vec![0.0; used];
         for row in (0..used).rev() {
-            let tail: f64 = ((row + 1)..used)
-                .map(|column| hessenberg[row][column] * coefficients[column])
-                .sum();
-            coefficients[row] = (rotated_rhs[row] - tail) / hessenberg[row][row];
+            let mut tail = 0.0;
+            for column in (row + 1)..used {
+                tail += workspace.hessenberg[column * stride + row] * workspace.coefficients[column];
+            }
+            workspace.coefficients[row] =
+                (workspace.rotated_rhs[row] - tail) / workspace.hessenberg[row * stride + row];
         }
         for column in 0..used {
-            for index in 0..solution.len() {
-                solution[index] += coefficients[column] * basis[column][index];
+            let coeff = workspace.coefficients[column];
+            let col_slice = &workspace.basis[column * n..(column + 1) * n];
+            for index in 0..n {
+                solution[index] += coeff * col_slice[index];
             }
         }
     }
+}
+
+#[allow(dead_code)]
+pub(super) fn restarted_gmres<F>(
+    rhs: &[f64],
+    restart: usize,
+    max_iterations: usize,
+    tolerance: f64,
+    apply: F,
+) -> Result<(Vec<f64>, usize)>
+where
+    F: Fn(&[f64]) -> Result<Vec<f64>>,
+{
+    let mut solution = vec![0.0; rhs.len()];
+    let mut workspace = GmresWorkspace::new();
+    let iterations = restarted_gmres_into(
+        rhs,
+        restart,
+        max_iterations,
+        tolerance,
+        &mut solution,
+        &mut workspace,
+        |input, out| {
+            let result = apply(input)?;
+            out.copy_from_slice(&result);
+            Ok(())
+        },
+    )?;
+    Ok((solution, iterations))
 }
 
 pub(super) fn norm(values: &[f64]) -> f64 {
@@ -449,7 +597,10 @@ fn dot_slice(left: &[f64], right: &[f64]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{norm, restarted_gmres, BlockLinePreconditioner, BlockLineSystem};
+    use super::{
+        norm, restarted_gmres, restarted_gmres_into, BlockLinePreconditioner, BlockLineScratch,
+        BlockLineSystem, GmresWorkspace,
+    };
 
     #[test]
     fn gmres_grows_restart_after_a_krylov_plateau() {
@@ -494,5 +645,82 @@ mod tests {
         for value in result {
             assert!((value - 1.0 / 3.0).abs() < 1.0e-12);
         }
+    }
+
+    #[test]
+    fn block_line_apply_into_and_gmres_workspace_reuse_match_reference() {
+        let mut diagonal = [[0.0; 4]; 4];
+        for index in 0..4 {
+            diagonal[index][index] = 5.0;
+        }
+        diagonal[0][1] = 0.25;
+        diagonal[1][2] = -0.3;
+        let mut lower = [[0.0; 4]; 4];
+        let mut upper = [[0.0; 4]; 4];
+        for index in 0..4 {
+            lower[index][index] = -1.0;
+            upper[index][index] = -0.8;
+        }
+        let preconditioner = BlockLinePreconditioner::new(vec![
+            BlockLineSystem {
+                indices: vec![0, 1],
+                diagonal: vec![diagonal, diagonal],
+                lower: vec![lower],
+                upper: vec![upper],
+            },
+            BlockLineSystem {
+                indices: vec![2, 3],
+                diagonal: vec![diagonal, diagonal],
+                lower: vec![lower],
+                upper: vec![upper],
+            },
+        ])
+        .expect("two-line block preconditioner must factor");
+        let rhs: Vec<f64> = (0..16).map(|index| (index as f64 + 1.0) * 0.25).collect();
+        let reference = preconditioner.apply(&rhs);
+        let mut scratch = BlockLineScratch::with_capacity(preconditioner.max_line_len());
+        let rhs_ptr = scratch.rhs.as_ptr();
+        let sol_ptr = scratch.solution.as_ptr();
+        let mut out = vec![0.0; 16];
+        preconditioner.apply_into(&rhs, &mut out, &mut scratch);
+        preconditioner.apply_into(&rhs, &mut out, &mut scratch);
+        assert_eq!(out, reference);
+        assert_eq!(scratch.rhs.as_ptr(), rhs_ptr);
+        assert_eq!(scratch.solution.as_ptr(), sol_ptr);
+
+        let mut workspace = GmresWorkspace::new();
+        let mut sol1 = vec![0.0; 16];
+        let apply = |input: &[f64], output: &mut [f64]| {
+            for index in 0..input.len() {
+                output[index] = (2.0 + 0.5 * (index % 4) as f64) * input[index]
+                    - if index > 0 { 0.2 * input[index - 1] } else { 0.0 }
+                    + if index + 1 < input.len() {
+                        0.15 * input[index + 1]
+                    } else {
+                        0.0
+                    };
+            }
+            Ok(())
+        };
+        let iters1 =
+            restarted_gmres_into(&rhs, 8, 64, 1.0e-12, &mut sol1, &mut workspace, apply).unwrap();
+        assert!(iters1 > 0);
+        let basis_ptr = workspace.basis.as_ptr();
+        let basis_cap = workspace.basis.capacity();
+
+        let rhs2: Vec<f64> = rhs.iter().map(|v| 2.0 * v).collect();
+        let mut sol2 = vec![0.0; 16];
+        let iters2 =
+            restarted_gmres_into(&rhs2, 8, 64, 1.0e-12, &mut sol2, &mut workspace, apply).unwrap();
+        assert_eq!(iters2, iters1);
+        assert_eq!(workspace.basis.as_ptr(), basis_ptr);
+        assert_eq!(workspace.basis.capacity(), basis_cap);
+        for (a, b) in sol1.iter().zip(&sol2) {
+            assert!((2.0 * a - b).abs() <= 1.0e-11);
+        }
+
+        let warm_iters =
+            restarted_gmres_into(&rhs, 8, 64, 1.0e-12, &mut sol1, &mut workspace, apply).unwrap();
+        assert_eq!(warm_iters, 0);
     }
 }

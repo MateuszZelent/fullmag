@@ -19,6 +19,8 @@ physics. The qualified boundary mode is `open`. The aligned FP64 CUDA PG-BB
 source path also supports [lateral periodic cells](0501-fdm-multilayer-projected-gradient-bb.md#lateral-periodic-cells-fp64-cuda-pg-bb),
 pending managed device qualification.
 
+> **Multilayer MTJ Extension (Milestone 1):** Extending variable-$dz$ multilayer FDM from magnetostatic convolution alone to full multilayer MTJ dynamics (interlayer exchange $J_1/J_2$, exchange bias, interfacial PMA/VCMA, variable-$dz$ finite-volume tunnel-barrier charge transport, interface-localized dynamic-RL STT, dynamic Oersted superposition, granular Voronoi fields, thermal noise, and CUDA `two_d_stack` qualification) is specified in [`docs/physics/1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md`](1010-mtj-multilayer-stack-interlayer-exchange-and-exchange-bias.md), [`docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md`](1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md), and [`docs/adr/0088-mtj-tunnel-barrier-and-multilayer-interface-architecture.md`](../adr/0088-mtj-tunnel-barrier-and-multilayer-interface-architecture.md). Until Milestone 1 gates pass, `crates/fullmag-plan/src/fdm.rs::plan_fdm_multilayer` remains fail-closed for those interactions.
+
 (governing-equations)=
 ## Governing equations
 

@@ -1317,7 +1317,12 @@ fn current_live_metadata(
             "lossy_fallback_used": runtime.resolved_fallback.is_some(),
         })
     });
-    let capabilities = fullmag_runner::resolve_planned_runtime_capabilities(problem, plan).ok();
+    let mut capabilities = fullmag_runner::resolve_planned_runtime_capabilities(problem, plan).ok();
+    if let (Some(capabilities), BackendPlanIR::Fdm(fdm)) =
+        (capabilities.as_mut(), &plan.backend_plan)
+    {
+        capabilities.register_gpu_m1_live_preview(fdm);
+    }
     let live_preview_supported_quantities = capabilities
         .as_ref()
         .map(|caps| caps.preview_quantities.clone())
@@ -7991,23 +7996,7 @@ fn write_magnetization_state_artifact(
         return Ok(());
     }
 
-    let temp_source_path = parent.join(format!(
-        ".state-export-{}-{}.json",
-        unix_time_millis().unwrap_or(0),
-        std::process::id()
-    ));
-    fs::write(&temp_source_path, magnetization_state_json_payload(vectors))?;
-    let convert_result = convert_magnetization_state(
-        &temp_source_path,
-        output_path,
-        Some("json"),
-        Some(format),
-        None,
-        dataset,
-        None,
-    );
-    let _ = fs::remove_file(&temp_source_path);
-    convert_result
+    write_magnetization_state_from_f64le(output_path, vectors, format, dataset)
 }
 
 fn current_stage_magnetization_vectors(
@@ -9331,9 +9320,59 @@ fn resolve_rayon_cpu_threads(
     )
 }
 
+fn validate_checkpoint_only_stage_contract(stages: &[ResolvedScriptStage]) -> Result<()> {
+    let save_indices = stages
+        .iter()
+        .enumerate()
+        .filter_map(|(index, stage)| {
+            matches!(stage.action.as_ref(), Some(ResolvedScriptStageAction::SaveState { .. }))
+                .then_some(index)
+        })
+        .collect::<Vec<_>>();
+    if save_indices.len() != 1 {
+        bail!("--checkpoint-only requires exactly one explicit SaveState stage");
+    }
+    let save_index = save_indices[0];
+    if !stages[..save_index]
+        .iter()
+        .any(|stage| stage.action.is_none() && stage.entrypoint_kind != "flat_workspace")
+    {
+        bail!("--checkpoint-only SaveState must follow a successful physical Run or Relax stage");
+    }
+    for stage in stages {
+        match stage.action.as_ref() {
+            None
+            | Some(ResolvedScriptStageAction::SetTransportCurrent { .. })
+            | Some(ResolvedScriptStageAction::SetSpinTorqueEnabled { .. }) => {}
+            Some(ResolvedScriptStageAction::SaveState {
+                artifact_name,
+                format,
+                ..
+            }) => {
+                let format =
+                    normalize_magnetization_state_format(format.as_deref(), Some(artifact_name))?;
+                if format == "json" {
+                    bail!("--checkpoint-only requires binary SaveState format h5 or zarr");
+                }
+            }
+            Some(_) => bail!(
+                "--checkpoint-only supports only physical FDM Run/Relax stages, one SaveState, and transport/torque state setters"
+            ),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
     let mut args = ScriptCli::parse_from(raw_args);
     let ui_plan = crate::script_launch::ui_plan(&args);
+    if args.checkpoint_only
+        && (ui_plan != crate::script_launch::UiPlan::None
+            || args.interactive
+            || args.wait_for_solve)
+    {
+        bail!("--checkpoint-only requires --headless or --ui none and cannot be combined with interactive or wait-for-solve mode");
+    }
     if ui_plan == crate::script_launch::UiPlan::None {
         // `--ui none` is the headless web side.
         args.headless = true;
@@ -9822,7 +9861,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             &live_workspace,
             "script_materialization_failed",
             "Python script materialization failed",
-            || materialize_script_stages(early_config),
+            || materialize_script_stages_for_mode(early_config, args.checkpoint_only),
         )?;
         run_script_preparation_preflight(
             &live_workspace,
@@ -9938,6 +9977,9 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             return Err(error);
         }
     };
+    if args.checkpoint_only && collect_authored_output_storage(&script_config)?.is_some() {
+        bail!("--checkpoint-only does not accept script-authored study.storage/output_storage because Python lowers it to stage autosaves. Remove it and choose the compact result location with --output-dir and --existing-output.");
+    }
     // Grid authoring must not reserve the user's next scientific output path
     // or modify its existing-output policy in the canonical script/IR.
     let (mut storage_lease, storage_settings, resolved_storage) =
@@ -9990,7 +10032,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         &live_workspace,
         "script_materialization_failed",
         "Simulation stage materialization failed",
-        || materialize_script_stages(script_config),
+        || materialize_script_stages_for_mode(script_config, args.checkpoint_only),
     )?;
     if !early_preflight_completed {
         if args.headless {
@@ -10077,6 +10119,15 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     .iter()
                     .map(plan_materialized_stage_snapshot)
                     .collect::<Result<Vec<_>>>()?;
+                if args.checkpoint_only {
+                    validate_checkpoint_only_stage_contract(&stages)?;
+                    for (stage, plan) in stages.iter().zip(&stage_execution_plans) {
+                        if stage.action.is_none() && stage.entrypoint_kind != "flat_workspace" {
+                            fullmag_runner::validate_fdm_checkpoint_only(&stage.ir, plan)
+                                .map_err(|error| anyhow!(error.message))?;
+                        }
+                    }
+                }
                 let current_plan_summary = stages[0]
                     .ir
                     .plan_for(args.backend.map(BackendTarget::from))
@@ -11628,7 +11679,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
         let stage_time_frame = if synthetic_action.is_some() {
             fullmag_runner::StageStepTimeFrame::StageLocal
         } else {
-            fullmag_runner::stage_step_time_frame(&stage.ir, &execution_plan)
+            fullmag_runner::scripted_stage_step_time_frame(&stage.ir, &execution_plan)
                 .map_err(|error| anyhow!(error.message))?
         };
         let runner_time_offset = match stage_time_frame {
@@ -11998,6 +12049,25 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                     return Err(error);
                 }
             };
+            if args.checkpoint_only
+                && matches!(&action, ResolvedScriptStageAction::SaveState { .. })
+            {
+                let source = aggregated_steps
+                    .last()
+                    .context("--checkpoint-only SaveState has no accepted source step")?;
+                let record_path = synthetic_stage_output_dir.join("synthetic_stage.json");
+                let mut record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&record_path).with_context(|| {
+                        format!("failed to read SaveState provenance record {}", record_path.display())
+                    })?)?;
+                record["source_stage_id"] = serde_json::json!(
+                    continuation_stage_source.as_ref().map(|source| source.stage_id.clone())
+                );
+                record["source_step"] = serde_json::json!(source.step);
+                record["source_time_seconds"] = serde_json::json!(source.time);
+                fs::write(&record_path, serde_json::to_vec_pretty(&record)?)?;
+            }
+
             if let ResolvedScriptStageAction::AntennaFieldSolve {
                 stage_id,
                 port_mode_id,
@@ -12038,7 +12108,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             };
 
             let synthetic_stats = aggregated_steps.last().cloned().unwrap_or_default();
-            let final_update = snapshot_step_update_from_stats(
+            let mut final_update = snapshot_step_update_from_stats(
                 &execution_plan.backend_plan,
                 stage_fem_mesh_asset
                     .as_ref()
@@ -12047,6 +12117,12 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 &synthetic_outcome.magnetization,
                 is_session_final_stage,
             );
+            if args.checkpoint_only {
+                final_update.magnetization = None;
+                final_update.preview_field = None;
+                final_update.cached_preview_fields = None;
+                final_update.magnetization_carrier = None;
+            }
             let synthetic_completed_at_unix_ms = unix_time_millis()?;
             live_workspace.update(|state| {
                 // Synthetic stages still produce a real magnetization snapshot.  Route the
@@ -12265,11 +12341,109 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             &execution_plan,
             &current_stage_artifact_dir,
         )?;
-        let stage_execution_result = if use_live_callback {
+        let mut live_cadence = LiveProgressCadence::default();
+        let display_selection = || display_selection_handle.display_selection_snapshot();
+        let interrupt_signal = display_selection_handle.running_interrupt_signal();
+        let mut on_step = |update: fullmag_runner::StepUpdate| {
+            let callback_start = solver_profile_callback_start(&live_workspace);
+            let _callback_nvtx = nvtx_range::Range::new(b"fem.host.callback\0");
+            let finished = update.finished && is_session_final_stage;
+            let mut adjusted = offset_step_update(
+                update,
+                step_offset,
+                runner_time_offset,
+                finished,
+            );
+            if args.checkpoint_only {
+                adjusted.magnetization = None;
+                adjusted.preview_field = None;
+                adjusted.cached_preview_fields = None;
+                adjusted.magnetization_carrier = None;
+            }
+            if let Some(heartbeat) = stage_heartbeat.as_mut() {
+                heartbeat.record(&mut adjusted);
+            }
+            drain_solver_profile_commands(&display_selection_handle, &live_workspace);
+            let profile_record = begin_solver_profile_step_with_orchestration(
+                &live_workspace,
+                &mut adjusted.stats,
+                callback_start,
+            );
+            if is_control_checkpoint_only(&adjusted) {
+                if live_cadence.should_publish(&adjusted) {
+                    adjusted = publish_live_step_update(
+                        &live_workspace,
+                        &run_id,
+                        &session_id,
+                        &artifact_dir,
+                        adjusted,
+                        false,
+                    );
+                }
+                if let Some(action) = display_selection_handle.process_running_control()
+                {
+                    finish_solver_profile_step_with_orchestration(
+                        &live_workspace,
+                        callback_start,
+                        profile_record,
+                    );
+                    return action;
+                }
+                finish_solver_profile_step_with_orchestration(
+                    &live_workspace,
+                    callback_start,
+                    profile_record,
+                );
+                return fullmag_runner::StepAction::Continue;
+            }
+            if live_cadence.should_log(&adjusted) {
+                eprintln!(
+                    "{}",
+                    format_stage_progress_line(
+                        &stage_progress_label,
+                        &adjusted.stats,
+                        torque_mode,
+                        None,
+                        adjusted.hysteresis_field_m_t,
+                    )
+                );
+            }
+
+            if live_cadence.should_publish(&adjusted) {
+                adjusted = publish_live_step_update(
+                    &live_workspace,
+                    &run_id,
+                    &session_id,
+                    &artifact_dir,
+                    adjusted,
+                    true,
+                );
+            }
+            if let Some(action) = display_selection_handle.process_running_control() {
+                finish_solver_profile_step_with_orchestration(
+                    &live_workspace,
+                    callback_start,
+                    profile_record,
+                );
+                return action;
+            }
+            finish_solver_profile_step_with_orchestration(
+                &live_workspace,
+                callback_start,
+                profile_record,
+            );
+            fullmag_runner::StepAction::Continue
+        };
+        let stage_execution_result = if args.checkpoint_only {
+            fullmag_runner::run_planned_fdm_checkpoint_only(
+                &stage.ir,
+                &execution_plan,
+                stage.until_seconds,
+                Some(interrupt_signal.as_ref()),
+                &mut on_step,
+            )
+        } else if use_live_callback {
             if supports_dynamic_live_preview(&execution_plan.backend_plan) {
-                let mut live_cadence = LiveProgressCadence::default();
-                let display_selection = || display_selection_handle.display_selection_snapshot();
-                let interrupt_signal = display_selection_handle.running_interrupt_signal();
                 fullmag_runner::run_planned_problem_with_live_preview_interruptible_with_initial_snapshot_and_hysteresis_stage_id_and_fem_mesh_identity_and_autosave_root_and_frozen_stage_context(
                     &stage.ir,
                     &execution_plan,
@@ -12286,90 +12460,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                         context,
                         headless_frozen_continuation.as_ref().and_then(|source| source.source_plan.as_ref()),
                     )),
-                    |update| {
-                        let callback_start = solver_profile_callback_start(&live_workspace);
-                        let _callback_nvtx = nvtx_range::Range::new(b"fem.host.callback\0");
-                        let finished = update.finished && is_session_final_stage;
-                        let mut adjusted = offset_step_update(
-                            update,
-                            step_offset,
-                            runner_time_offset,
-                            finished,
-                        );
-                        if let Some(heartbeat) = stage_heartbeat.as_mut() {
-                            heartbeat.record(&mut adjusted);
-                        }
-                        drain_solver_profile_commands(&display_selection_handle, &live_workspace);
-                        let profile_record = begin_solver_profile_step_with_orchestration(
-                            &live_workspace,
-                            &mut adjusted.stats,
-                            callback_start,
-                        );
-                        if is_control_checkpoint_only(&adjusted) {
-                            if live_cadence.should_publish(&adjusted) {
-                                adjusted = publish_live_step_update(
-                                    &live_workspace,
-                                    &run_id,
-                                    &session_id,
-                                    &artifact_dir,
-                                    adjusted,
-                                    false,
-                                );
-                            }
-                            if let Some(action) = display_selection_handle.process_running_control()
-                            {
-                                finish_solver_profile_step_with_orchestration(
-                                    &live_workspace,
-                                    callback_start,
-                                    profile_record,
-                                );
-                                return action;
-                            }
-                            finish_solver_profile_step_with_orchestration(
-                                &live_workspace,
-                                callback_start,
-                                profile_record,
-                            );
-                            return fullmag_runner::StepAction::Continue;
-                        }
-                        if live_cadence.should_log(&adjusted) {
-                            eprintln!(
-                                "{}",
-                                format_stage_progress_line(
-                                    &stage_progress_label,
-                                    &adjusted.stats,
-                                    torque_mode,
-                                    None,
-                                    adjusted.hysteresis_field_m_t,
-                                )
-                            );
-                        }
-
-                        if live_cadence.should_publish(&adjusted) {
-                            adjusted = publish_live_step_update(
-                                &live_workspace,
-                                &run_id,
-                                &session_id,
-                                &artifact_dir,
-                                adjusted,
-                                true,
-                            );
-                        }
-                        if let Some(action) = display_selection_handle.process_running_control() {
-                            finish_solver_profile_step_with_orchestration(
-                                &live_workspace,
-                                callback_start,
-                                profile_record,
-                            );
-                            return action;
-                        }
-                        finish_solver_profile_step_with_orchestration(
-                            &live_workspace,
-                            callback_start,
-                            profile_record,
-                        );
-                        fullmag_runner::StepAction::Continue
-                    },
+                    &mut on_step,
                 )
             } else {
                 let mut live_cadence = LiveProgressCadence::default();
@@ -12533,7 +12624,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             runner_time_offset,
         );
 
-        if !use_live_callback {
+        if !use_live_callback && !args.checkpoint_only {
             let frozen_spins_checkpoint =
                 frozen_spins_checkpoint_from_stage_artifacts(&current_stage_artifact_dir)?;
             let grid = match &execution_plan.backend_plan {
@@ -12615,7 +12706,7 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
                 .completion
                 .as_ref()
                 .is_some_and(|completion| completion.status == "failed");
-        if let Some(final_update) = final_stage_step_update(
+        let mut terminal_update = final_stage_step_update(
             &execution_plan.backend_plan,
             stage_fem_mesh_asset
                 .as_ref()
@@ -12626,7 +12717,16 @@ pub(crate) fn run_script_mode(raw_args: Vec<OsString>) -> Result<()> {
             runner_time_offset,
             is_session_final_stage && !stage_failed,
             frozen_spins_checkpoint_from_stage_artifacts(&current_stage_artifact_dir)?,
-        ) {
+        );
+        if args.checkpoint_only {
+            if let Some(update) = terminal_update.as_mut() {
+                update.magnetization = None;
+                update.preview_field = None;
+                update.cached_preview_fields = None;
+                update.magnetization_carrier = None;
+            }
+        }
+        if let Some(final_update) = terminal_update {
             live_workspace.update(|state| {
                 // The terminal solver payload must use the same ingest path as ordinary live
                 // callbacks; otherwise the latest-step view changes while latest_fields.m
@@ -21306,6 +21406,7 @@ mod tests {
             initial_magnetization_state_sample_index: None,
             session_root: PathBuf::from(".fullmag/local-live/history"),
             headless: true,
+            checkpoint_only: false,
             dev: false,
             json: true,
             web_port: None,

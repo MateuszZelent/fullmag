@@ -712,9 +712,9 @@ Result run_dynamic_oersted(
     plan.oersted_center[1] = 0.5;
     plan.oersted_center[2] = 0.5;
     plan.oersted_axis[2] = 1.0;
-    plan.oersted_time_dep_kind = 1;
-    plan.oersted_time_dep_freq = 1.0e9;
-    plan.oersted_time_dep_offset = 1.0;
+    plan.oersted_time_dep_kind = 2;
+    plan.oersted_time_dep_t_on = 0.0;
+    plan.oersted_time_dep_t_off = 1.0e-12;
     auto *backend = create_backend(plan);
     uint64_t wall_time_ns = 0;
     for (int step = 0; step < 2; ++step) {

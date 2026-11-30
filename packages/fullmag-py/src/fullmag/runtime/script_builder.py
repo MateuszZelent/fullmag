@@ -3225,6 +3225,41 @@ def _render_translate_suffix(
     return f"{expr}.translate(({offset_args}))"
 
 
+def _translate_geometry_offsets(
+    params: Mapping[str, object],
+) -> tuple[
+    tuple[float, float, float],
+    tuple[float, float, float] | None,
+] | None:
+    """Decode a Translate node and its separate SceneObject translation.
+
+    Older scene documents moved the Translate node's displacement into the
+    object's ``translation`` field. Keep accepting that shape when no explicit
+    node displacement is present. New canonical ``by`` values take precedence,
+    while ``translation`` remains the independent owner transform.
+    """
+    node_key = next(
+        (
+            key
+            for key in ("offset", "by", "translate", "translation")
+            if params.get(key) is not None
+        ),
+        None,
+    )
+    if node_key is None:
+        return None
+    node_offset = _scene_float_sequence(params.get(node_key), count=3)
+    if node_offset is None:
+        return None
+
+    owner_offset = None
+    if node_key != "translation" and params.get("translation") is not None:
+        owner_offset = _scene_float_sequence(params.get("translation"), count=3)
+        if owner_offset is None:
+            return None
+    return node_offset, owner_offset
+
+
 def _fold_fluent_csg(op: str, operand_exprs: list[str], *, name: str | None = None) -> str:
     method = {
         "union": "union",
@@ -3539,17 +3574,16 @@ def _render_shape_expression(entry: Mapping[str, object]) -> str:
         expression = f"fm.ImportedGeometry({_python_keyword_args(kwargs)})"
     elif kind == "translate":
         base = params.get("child") if isinstance(params.get("child"), Mapping) else params.get("base")
-        raw_translation = params.get("offset")
-        if raw_translation is None:
-            raw_translation = params.get("translation")
-        if raw_translation is None:
-            raw_translation = params.get("translate")
-        if raw_translation is None:
-            raw_translation = params.get("by")
-        translation = _scene_float_sequence(raw_translation, count=3)
-        if not isinstance(base, Mapping) or translation is None:
+        offsets = _translate_geometry_offsets(params)
+        if not isinstance(base, Mapping) or offsets is None:
             raise ValueError("Translate geometry requires a child/base and three finite coordinates.")
-        return _render_translate_suffix(_render_shape_expression(base), translation, name=explicit_name)
+        node_offset, owner_offset = offsets
+        expression = _render_translate_suffix(
+            _render_shape_expression(base), node_offset, name=explicit_name
+        )
+        if owner_offset is not None and any(value != 0.0 for value in owner_offset):
+            expression = _render_translate_suffix(expression, owner_offset)
+        return expression
     elif kind == "transform":
         child = params.get("child") if isinstance(params.get("child"), Mapping) else params.get("base")
         if not isinstance(child, Mapping):
@@ -5080,12 +5114,20 @@ def _fem_demag_solver_policy_from_value(
         return None
     if not isinstance(value, Mapping):
         raise ValueError(f"{context} must be an object or null")
-    allowed = {"solver", "preconditioner", "rtol", "atol", "max_iterations", "print_level"}
+    allowed = {
+        "solver",
+        "preconditioner",
+        "rtol",
+        "atol",
+        "max_iterations",
+        "print_level",
+        "gpu_strategy",
+    }
     unknown = sorted(str(key) for key in value if key not in allowed)
     if unknown:
         raise ValueError(f"{context} has unsupported keys: {', '.join(unknown)}")
     kwargs: dict[str, object] = {}
-    for key in ("solver", "preconditioner"):
+    for key in ("solver", "preconditioner", "gpu_strategy"):
         if value.get(key) is not None:
             kwargs[key] = str(value[key])
     for key in ("rtol", "atol"):
@@ -5158,7 +5200,8 @@ def _render_fem_demag_solver_call(policy: FemLinearSolverPolicy, *, surface: str
         f"rtol={_py_number(policy.rtol)}, "
         f"atol={_py_literal(policy.atol)}, "
         f"max_iterations={policy.max_iterations}, "
-        f"print_level={policy.print_level})"
+        f"print_level={policy.print_level}, "
+        f"gpu_strategy={_py_repr(policy.gpu_strategy)})"
     )
 
 
@@ -5184,6 +5227,7 @@ def _export_fem_demag_solver_policy(problem: Problem) -> dict[str, object] | Non
         "rtol": policy.rtol,
         "max_iterations": policy.max_iterations,
         "print_level": policy.print_level,
+        "gpu_strategy": policy.gpu_strategy,
     }
     if policy.atol is not None:
         payload["atol"] = policy.atol
@@ -9595,7 +9639,7 @@ def _render_thin_film_mesh_kwargs(mesh_config: dict[str, object]) -> list[str] |
     if prismatic and (
         mesh_config.get("sweep_direction") != "auto"
         or mesh_config.get("element_family") != "prism"
-        or mesh_config.get("transition_policy") != "pyramid_to_tetrahedra"
+        or mesh_config.get("transition_policy") not in {"pyramid_to_tetrahedra", "pure_prism"}
         or not isinstance(mesh_config.get("exact_layer_count"), bool)
         or mesh_config.get("through_thickness_element_ratio") is not None
         or mesh_config.get("through_thickness_symmetric") is True
@@ -12830,14 +12874,14 @@ def _render_geometry_expr_from_override(
             name=name,
             source_root=source_root,
         )
-        for key in ("offset", "translation", "translate", "by"):
-            raw_offset = params.get(key)
-            if raw_offset is not None:
-                break
-        offset = _scene_float_sequence(raw_offset, count=3)
-        if offset is None:
+        offsets = _translate_geometry_offsets(params)
+        if offsets is None:
             raise ValueError(f"Translate geometry for object {name!r} requires three finite coordinates")
-        return _render_translate_suffix(base_expr, offset, name=explicit_name)
+        node_offset, owner_offset = offsets
+        expression = _render_translate_suffix(base_expr, node_offset, name=explicit_name)
+        if owner_offset is not None and any(value != 0.0 for value in owner_offset):
+            expression = _render_translate_suffix(expression, owner_offset)
+        return expression
     elif normalized_kind == "transform":
         raw_child = params.get("child") if params.get("child") is not None else params.get("base")
         child_kind, child_params = _extract_override_child_geometry(
@@ -14102,7 +14146,7 @@ def _export_geometry_descriptor_without_name(
             "geometry_kind": "Translate",
             "geometry_params": {
                 "base": _export_geometry_descriptor(geom.geometry, flatten_translation=False),
-                "translation": list(geom.offset),
+                "by": list(geom.offset),
             },
         }
     if isinstance(geom, Difference):

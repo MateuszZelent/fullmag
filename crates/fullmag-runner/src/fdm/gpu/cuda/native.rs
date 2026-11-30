@@ -455,7 +455,7 @@ fn validate_multilayer_stage_telemetry_impl(
         .ok_or_else(|| RunError {
             message: "d07_stage_telemetry_counter_overflow: L^2 does not fit u64".to_string(),
         })?;
-    let expected_ffts = if centered_pairwise { expected_pairs } else { layer_count };
+    let expected_ffts = layer_count;
     if refresh_count != 1
         || forward_fft_count != expected_ffts
         || inverse_fft_count != expected_ffts
@@ -1450,7 +1450,7 @@ impl NativeFdmBackend {
                 for (dst_index, dst_layer) in plan.layers.iter().enumerate() {
                     let z_shift = dst_layer.native_origin[2] - src_layer.native_origin[2];
                     let kernel = if let Some(images) = periodic_images {
-                        fullmag_fdm_demag::try_compute_periodic_xy_kernel(
+                        fullmag_fdm_demag::try_compute_periodic_xy_kernel_smooth(
                             conv_grid,
                             conv_cell_size,
                             z_shift,
@@ -1462,7 +1462,7 @@ impl NativeFdmBackend {
                             ),
                         })?
                     } else if src_index == dst_index {
-                        fullmag_fdm_demag::compute_exact_self_kernel(
+                        fullmag_fdm_demag::compute_exact_self_kernel_smooth(
                             conv_grid[0],
                             conv_grid[1],
                             conv_grid[2],
@@ -1471,7 +1471,7 @@ impl NativeFdmBackend {
                             conv_cell_size[2],
                         )
                     } else {
-                        fullmag_fdm_demag::compute_shifted_kernel(
+                        fullmag_fdm_demag::compute_shifted_kernel_smooth(
                             conv_grid,
                             conv_cell_size,
                             z_shift,
@@ -1911,6 +1911,24 @@ impl NativeFdmBackend {
         } else {
             Some(plan.region_mask.clone())
         };
+        let active_z_slab = if plan.enable_demag {
+            detect_active_demag_z_slab(
+                plan.grid.cells,
+                plan.active_mask.as_deref(),
+                plan.material.ms_field.as_deref(),
+                plan.material.saturation_magnetisation,
+                plan.periodicity.as_ref().is_some_and(|p| p.is_periodic(0)),
+                plan.periodicity.as_ref().is_some_and(|p| p.is_periodic(1)),
+                plan.periodicity.as_ref().is_some_and(|p| p.is_periodic(2)),
+                plan.boundary_correction.as_deref(),
+                plan.boundary_geometry
+                    .as_ref()
+                    .is_some_and(|bg| !bg.demag_corr_target_idx.is_empty()),
+            )
+        } else {
+            None
+        };
+        let demag_nz = active_z_slab.map_or(plan.grid.cells[2] as usize, |(_, span)| span as usize);
         let demag_kernel_spectra = if plan.enable_demag {
             if let Some(images) = centered_periodic_xy_images {
                 let kernel = fullmag_fdm_demag::try_compute_periodic_xy_kernel(
@@ -1953,7 +1971,7 @@ impl NativeFdmBackend {
                         .unwrap_or([false, false, false]),
                     image_counts,
                 ))
-            } else if plan.grid.cells[2] == 1 {
+            } else if demag_nz == 1 {
                 Some(fullmag_engine::compute_newell_kernel_spectra_thin_film_2d(
                     plan.grid.cells[0] as usize,
                     plan.grid.cells[1] as usize,
@@ -1965,7 +1983,7 @@ impl NativeFdmBackend {
                 Some(fullmag_engine::compute_newell_kernel_spectra(
                     plan.grid.cells[0] as usize,
                     plan.grid.cells[1] as usize,
-                    plan.grid.cells[2] as usize,
+                    demag_nz,
                     plan.cell_size[0],
                     plan.cell_size[1],
                     plan.cell_size[2],
@@ -3942,6 +3960,57 @@ impl NativeFdmBackend {
         Ok(())
     }
 
+    pub(crate) fn reconfigure_hysteresis_stage(
+        &mut self,
+        plan: &fullmag_ir::FdmPlanIR,
+        stats_policy: NativeStatsPolicy,
+    ) -> Result<(), RunError> {
+        let integrator_choice = plan
+            .integrator
+            .unwrap_or(fullmag_ir::IntegratorChoice::Heun);
+        validate_native_adaptive_policy(
+            integrator_choice,
+            plan.adaptive_timestep.as_ref(),
+            plan.temperature.unwrap_or(0.0) > 0.0,
+            plan.oersted_time_dep_kind != 0,
+            !plan.spin_transport_plans.is_empty(),
+        )?;
+        let time_policy = native_time_policy(plan.adaptive_timestep.as_ref())?;
+        let disable_precession = llg_overdamped_uses_pure_damping(plan.relaxation.as_ref());
+        let dt_seconds = plan
+            .fixed_timestep
+            .or_else(|| {
+                plan.adaptive_timestep
+                    .as_ref()
+                    .and_then(|adaptive| adaptive.dt_initial)
+            })
+            .unwrap_or(0.0);
+        let config = ffi::fullmag_fdm_hysteresis_stage_config_v1 {
+            abi_version: ffi::FULLMAG_FDM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::fullmag_fdm_hysteresis_stage_config_v1>() as u32,
+            has_external_field: i32::from(plan.external_field.is_some()),
+            disable_precession: i32::from(disable_precession),
+            has_time_policy: 1,
+            reserved0: 0,
+            external_field_am: plan.external_field.unwrap_or([0.0, 0.0, 0.0]),
+            dt_seconds,
+            time_policy,
+        };
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_reconfigure_hysteresis_stage_v1(
+                self.handle as *mut _,
+                &config,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("reconfigure_hysteresis_stage failed"));
+        }
+        self.precession_enabled = !disable_precession;
+        self.adaptive_timestep_enabled = plan.adaptive_timestep.is_some();
+        self.set_stats_policy(stats_policy)?;
+        Ok(())
+    }
+
     pub fn upload_magnetization_f32(&mut self, magnetization: &[[f32; 3]]) -> Result<(), RunError> {
         let flat = flatten_vectors_f32(magnetization);
         let rc = unsafe {
@@ -4081,6 +4150,52 @@ impl NativeFdmBackend {
         )
     }
 
+    pub(crate) fn snapshot_multilayer_scalars(
+        &mut self,
+        layer_count: usize,
+    ) -> Result<Vec<ffi::fullmag_fdm_multilayer_layer_scalars_v1>, RunError> {
+        let layer_count_u32 = u32::try_from(layer_count).map_err(|_| RunError {
+            message: "CUDA multilayer scalar snapshot layer count exceeds u32".to_string(),
+        })?;
+        if layer_count == 0 {
+            return Err(RunError {
+                message: "CUDA multilayer scalar snapshot requires at least one layer".to_string(),
+            });
+        }
+        let mut out = vec![
+            ffi::fullmag_fdm_multilayer_layer_scalars_v1 {
+                e_ex: 0.0,
+                e_demag: 0.0,
+                e_ext: 0.0,
+                e_ani: 0.0,
+                e_dmi: 0.0,
+                e_rotated_dmi: 0.0,
+                e_total: 0.0,
+                mx: 0.0,
+                my: 0.0,
+                mz: 0.0,
+                m_weight: 0.0,
+                max_torque_apm: 0.0,
+                max_rhs_per_s: 0.0,
+                max_h_eff: 0.0,
+                max_h_demag: 0.0,
+                active_cell_count: 0,
+            };
+            layer_count
+        ];
+        let rc = unsafe {
+            ffi::fullmag_fdm_multilayer_snapshot_scalars_v1(
+                self.handle,
+                out.as_mut_ptr(),
+                layer_count_u32,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("snapshot_multilayer_scalars failed"));
+        }
+        Ok(out)
+    }
+
     pub fn refresh_observables(&mut self) -> Result<(), RunError> {
         let rc = unsafe { ffi::fullmag_fdm_backend_refresh_observables(self.handle as *mut _) };
         if rc != ffi::FULLMAG_FDM_OK {
@@ -4160,7 +4275,24 @@ impl NativeFdmBackend {
         })
     }
 
-    pub fn snapshot_step_stats(&mut self, grid: [u32; 3]) -> Result<StepStats, RunError> {
+    pub fn average_magnetization(&self) -> Result<[f64; 3], RunError> {
+        let mut avg = [0.0f64; 3];
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_average_magnetization_f64(
+                self.handle as *mut _,
+                avg.as_mut_ptr(),
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_or("average_magnetization failed"));
+        }
+        Ok(avg)
+    }
+
+    /// Snapshot native scalar step statistics without downloading magnetization (`copy_m` D2H)
+    /// or building `per_object_scalars`. Used by host-driven line-search trials (e.g. NCG)
+    /// where the caller already holds `m` on host and only needs scalar energies/metrics.
+    pub(crate) fn snapshot_step_stats_scalars_only(&mut self) -> Result<StepStats, RunError> {
         let mut stats = ffi::fullmag_fdm_step_stats {
             step: 0,
             time_seconds: 0.0,
@@ -4194,8 +4326,6 @@ impl NativeFdmBackend {
             return Err(self.last_error_or("snapshot_step_stats failed"));
         }
 
-        let cell_count = (grid[0] as usize) * (grid[1] as usize) * (grid[2] as usize);
-        let magnetization = self.copy_m(cell_count)?;
         let native_metrics =
             validate_native_step_metrics(stats.max_torque_Apm, stats.max_rhs_amplitude)?;
         let (e_dmi, e_rotated_dmi) = self.split_dmi_energy(stats.dmi_energy_joules);
@@ -4239,12 +4369,16 @@ impl NativeFdmBackend {
                 + e_el
                 + e_kin_el;
         }
-        crate::scalar_metrics::apply_average_m_to_step_stats_with_active_mask(
-            &mut step_stats,
-            &magnetization,
-            self.active_mask.as_deref(),
-            self.ms_field.as_deref(),
-        );
+        Ok(step_stats)
+    }
+
+    pub fn snapshot_step_stats(&mut self, grid: [u32; 3]) -> Result<StepStats, RunError> {
+        let _ = grid;
+        let mut step_stats = self.snapshot_step_stats_scalars_only()?;
+        let [mx, my, mz] = self.average_magnetization()?;
+        step_stats.mx = mx;
+        step_stats.my = my;
+        step_stats.mz = mz;
         step_stats.per_object_scalars = single_object_scalars("free", &step_stats);
         Ok(step_stats)
     }
@@ -8331,11 +8465,164 @@ mod exact_metric_contract_tests {
 mod centered_pairwise_stage_telemetry_tests {
     use super::*;
     #[test]
-    fn centered_pairwise_reports_actual_pair_fft_counts() {
-        let telemetry = validate_multilayer_stage_telemetry_impl(2, 1, 4, 4, 4, true).unwrap();
+    fn centered_pairwise_reports_batched_layer_fft_counts() {
+        let telemetry = validate_multilayer_stage_telemetry_impl(2, 1, 2, 2, 4, true).unwrap();
         assert_eq!(telemetry.execution_engine, "cuda_native_multilayer_demag_v2_centered_pairwise");
-        assert!(validate_multilayer_stage_telemetry_impl(2, 1, 2, 2, 4, true).is_err());
-        assert!(validate_multilayer_stage_telemetry_impl(2, 1, 4, 3, 4, true).is_err());
+        assert!(validate_multilayer_stage_telemetry_impl(2, 1, 4, 4, 4, true).is_err());
+        assert!(validate_multilayer_stage_telemetry_impl(2, 1, 2, 1, 4, true).is_err());
         assert!(validate_multilayer_stage_telemetry(2, 1, 4, 4, 4).is_err());
     }
+
+    #[test]
+    fn detects_contiguous_active_magnetic_z_slab() {
+        let cells = [4u32, 4, 7];
+        let plane = 16usize;
+        let mut active = vec![false; plane * 7];
+        for idx in (5 * plane)..(7 * plane) {
+            active[idx] = true;
+        }
+        assert_eq!(
+            detect_active_demag_z_slab(
+                cells,
+                Some(&active),
+                None,
+                8.0e5,
+                false,
+                false,
+                false,
+                None,
+                false,
+            ),
+            Some((5, 2))
+        );
+        // Periodic or boundary-corrected plans fall back to full-grid demag.
+        assert_eq!(
+            detect_active_demag_z_slab(
+                cells,
+                Some(&active),
+                None,
+                8.0e5,
+                false,
+                false,
+                true,
+                None,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            detect_active_demag_z_slab(
+                cells,
+                Some(&active),
+                None,
+                8.0e5,
+                false,
+                false,
+                false,
+                Some("volume"),
+                false,
+            ),
+            None
+        );
+        // Single active magnetic layer resolves nz_span = 1 (2D thin-film path).
+        let mut one_plane = vec![false; plane * 7];
+        for idx in (3 * plane)..(4 * plane) {
+            one_plane[idx] = true;
+        }
+        assert_eq!(
+            detect_active_demag_z_slab(
+                cells,
+                Some(&one_plane),
+                None,
+                8.0e5,
+                false,
+                false,
+                false,
+                None,
+                false,
+            ),
+            Some((3, 1))
+        );
+        // Ms=0 planes are also excluded even when active_mask is all true.
+        let mut ms_field = vec![0.0f64; plane * 7];
+        for idx in (5 * plane)..(7 * plane) {
+            ms_field[idx] = 1.0e6;
+        }
+        assert_eq!(
+            detect_active_demag_z_slab(
+                cells,
+                None,
+                Some(&ms_field),
+                8.0e5,
+                false,
+                false,
+                false,
+                None,
+                false,
+            ),
+            Some((5, 2))
+        );
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn detect_active_demag_z_slab(
+    cells: [u32; 3],
+    active_mask: Option<&[bool]>,
+    ms_field: Option<&[f64]>,
+    ms_scalar: f64,
+    periodic_x: bool,
+    periodic_y: bool,
+    periodic_z: bool,
+    boundary_correction: Option<&str>,
+    has_demag_boundary_corr: bool,
+) -> Option<(u32, u32)> {
+    let [nx, ny, nz] = cells;
+    if nz <= 1
+        || periodic_x
+        || periodic_y
+        || periodic_z
+        || matches!(boundary_correction, Some("volume" | "full"))
+        || has_demag_boundary_corr
+        || (active_mask.is_none() && ms_field.is_none())
+    {
+        return None;
+    }
+    let plane_cells = (nx as usize).checked_mul(ny as usize)?;
+    let total_cells = plane_cells.checked_mul(nz as usize)?;
+    if active_mask.is_some_and(|mask| mask.len() != total_cells)
+        || ms_field.is_some_and(|field| field.len() != total_cells)
+    {
+        return None;
+    }
+    let mut z_min = nz;
+    let mut z_max = 0u32;
+    let mut found = false;
+    for z in 0..nz {
+        let base = (z as usize) * plane_cells;
+        let mut plane_active = false;
+        for offset in 0..plane_cells {
+            let idx = base + offset;
+            if active_mask.is_some_and(|mask| !mask[idx]) {
+                continue;
+            }
+            let ms = ms_field.map_or(ms_scalar, |field| field[idx]);
+            if ms.is_finite() && ms > 0.0 {
+                plane_active = true;
+                break;
+            }
+        }
+        if plane_active {
+            if !found {
+                z_min = z;
+            }
+            z_max = z;
+            found = true;
+        }
+    }
+    if !found {
+        return None;
+    }
+    let nz_span = z_max - z_min + 1;
+    (nz_span < nz).then_some((z_min, nz_span))
 }

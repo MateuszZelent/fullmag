@@ -465,6 +465,22 @@ No PR-00 documentation change promotes a runtime lane. `validated` always
 requires a named workload, discretization, device, precision, boundary scope,
 artifact hash, and the applicable managed-runtime gate.
 
+### Multilayer MTJ stack, tunnel barrier, external circuit, and electrical sweep overlay
+
+Normative physics: `docs/physics/1010`–`1050`. Governing ADRs: `docs/adr/0088`, `0089`. Runtime contract: `docs/specs/mtj-dynamics-runtime-contract-v1.md`. All tuples below remain `semantic_only` or `unsupported` until their Milestone 1–3 managed container-backed qualification gates pass; forced GPU lanes fail closed with zero CPU fallback.
+
+| Capability id | Version scope | Backend / device / precision / mode | Workload scope | Status | Promotion rule |
+|---|---|---|---|---|---|
+| `mtj.interlayer_exchange` | `interlayer_exchange_bilinear_biquadratic.fullmag.v1` | FDM/FEM / CPU/GPU / double / strict | SAF AFM ($J_1<0$), composite FL FM ($J_1>0$), biquadratic ($J_2$) | `semantic_only` | Milestone 1 (multilayer FDM) / Milestone 2 (FEM interior face); INL `1050` B1 spin-flop & B2 $R(H)$ |
+| `mtj.exchange_bias` | `exchange_bias_unidirectional.fullmag.v1` / `exchange_bias_rotatable_af.fullmag.v1` | FDM/FEM / CPU/GPU / double / strict | IrMn/CoFe30 interfacial unidirectional & rotatable AF pinning | `semantic_only` | Milestone 1 (FDM) / Milestone 2 (FEM); INL `1050` B1 asymmetric $+100\text{–}150 / -450\text{ mT}$ spin-flop |
+| `mtj.interfacial_pma_vcma` | `interfacial_pma_vcma.fullmag.v1` | FDM/FEM / CPU/GPU / double / strict | MgO/CoFeB surface $K_s$ + bias-coupled $\xi_{\mathrm{VCMA}}\Delta\Phi/t_{\mathrm{MgO}}$ | `semantic_only` | Milestone 1 (FDM) / Milestone 2 (FEM); surface energy conservation & voltage-shift oracle |
+| `mtj.tunnel_barrier.charge_stt` | `tunnel_barrier_bdr_torkance.fullmag.v1` + `mtj_tier1_ohm_robin_tunnel.v1` | FDM / CPU/GPU / double / strict | Variable-$dz$ multilayer FVM charge + MgO Robin $g(\theta,\Delta\Phi)$ + dynamic-RL DL/FL STT | `semantic_only` | Milestone 1; flux balance $\le 10^{-10}$, CPU↔GPU parity, `1050` B2/B4/B6 |
+| `mtj.tunnel_barrier.charge_stt` | `tunnel_barrier_bdr_torkance.fullmag.v1` + `fem_charge_tunnel_broken_h1_robin.v1` | FEM / CPU/GPU / double / strict | Broken-$H^1$ subdomain-$P_1$ Robin jump (`Formulation 2A`) + `mixed_certificate_v3` | `semantic_only` | Milestone 2 (includes new `backends/fem/gpu/cuda/transport/`); SPD PCG+BoomerAMG/cuDSS + FDM↔FEM parity |
+| `mtj.tunnel_barrier.volumetric_ref` | `fem_charge_tunnel_volumetric_sigma.v1` | FEM / CPU/GPU / double / strict | Optional Tier-2 Fiorentini comparative reference (`Formulation 2B`) | `unsupported` | Milestone 3 explicit opt-in only; never selected by `auto` |
+| `mtj.external_circuit` | `mtj_circuit_lumped_dae.fullmag.v1` (`4T`, `2T+FL`, `series_rectenna`) | FDM/FEM / CPU/GPU / double / strict | Native per-RK-stage circuit DAE + multi-source pillar/field-line Oersted superposition | `semantic_only` | Milestone 1 (FDM) / Milestone 2 (FEM); RC/RLC phase oracle, atomic rollback, `1050` B4/B6 |
+| `mtj.voronoi_granular` | `voronoi_granular_field.v1` + `Sampled` `Ku1`/`AnisotropyAxis` | FDM/FEM / CPU/GPU / double / strict | Polycrystalline pinning grains, inter-grain $A_{\mathrm{ex}}$, core-local $E_{\mathrm{core}}$ | `unsupported` | Milestone 3; `1050` B5 pinning staircases & $P_{\mathrm{rf}}^t$ scaling (`NiFe` vs `CoFeSiB`) |
+| `mtj.sweeps_and_observables` | `mtj_iv_sweep_stage.v1`, `mtj_rf_frequency_sweep_stage.v1`, `mtj_bias_current_sweep_stage.v1`, `QuantityId` electrical/vortex additions | FDM/FEM / CPU/GPU / double / strict | Electrical $R(H)$, $I(V)$ breakdown watch, lock-in $V_{\mathrm{rec}}$, online $(x_c, y_c, P, C)$, 2D spatial FFT | `semantic_only` | Milestone 1–3 stage, Zarr/FMVP, and Control Room API v2 contract gates |
+
 ### FDM periodic demagnetization boundary semantics
 
 The FDM CPU reference and CUDA production lanes share one resolved boundary

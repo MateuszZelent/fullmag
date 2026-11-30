@@ -14,6 +14,7 @@
 #include "backend_handle.hpp"
 #include "context.hpp"
 #include "cpu/mfem/interactions/demag.hpp"
+#include "cpu/mfem/interactions/demag_poisson_sparse_export.hpp"
 #include "cpu/mfem/interactions/dmi.hpp"
 #include "cpu/mfem/interactions/magnetoelastic.hpp"
 #include "cpu/mfem/mechanics/mechanics_runtime.hpp"
@@ -27,6 +28,7 @@
 #include "cpu/mfem/runtime/mfem_host_access.hpp"
 #include "cpu/mfem/runtime/mfem_device.hpp"
 #include "cpu/mfem/runtime/mfem_mesh_builder.hpp"
+#include "cpu/mfem/runtime/mpi_init.hpp"
 #include "cpu/mfem/runtime/indexed_geometry.hpp"
 #include "cpu/mfem/runtime/runtime_build_info.hpp"
 #include "cpu/mfem/runtime/snapshot.hpp"
@@ -48,12 +50,14 @@
 #if FULLMAG_HAS_MFEM_STACK && defined(FULLMAG_FEM_WITH_SLEPC) && FULLMAG_FEM_WITH_SLEPC
 #include "cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.hpp"
 #endif
+#include "gpu/cuda/demag_poisson/demag_predictor.hpp"
 #include "gpu/cuda/demag_poisson/operators.hpp"
 #include "gpu/cuda/demag_poisson/hypre_device_solver.hpp"
 #include "gpu/cuda/demag_poisson/poisson.hpp"
 #include "gpu/cuda/demag_poisson/stage_compute.hpp"
 #include "gpu/cuda/fields/vector_field_kernels.hpp"
 #include "gpu/cuda/integrators/rk/rk.hpp"
+#include "gpu/cuda/relaxation/bb_exchange_mass.hpp"
 #include "gpu/cuda/runtime/execution_receipt.hpp"
 #include "gpu/cuda/runtime/gpu_state_runtime.hpp"
 #include "gpu/cuda/runtime/performance_counters.hpp"
@@ -83,11 +87,13 @@
 #include <complex>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <exception>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <string_view>
@@ -425,24 +431,43 @@ bool apply_device_demag_tangent_with_potential_f64(
         return false;
     }
     ctx.gpu_state.device.rk.fsal_valid = false;
-    const cudaError_t stream_status =
-        cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream));
-    if (stream_status != cudaSuccess) {
-        error = std::string("device demag tangent-with-potential stream synchronize failed: ") +
-            cudaGetErrorString(stream_status);
-        return false;
-    }
-
     std::vector<double> delta_h_demag;
-    if (!fullmag::fem::gpu_state_download_component_aos(
-            ctx.gpu_state.device,
-            ctx.gpu_state.device.fields.h_demag,
-            delta_h_demag,
-            ctx.transfer_audit.audit,
-            "frequency-domain delta_H_demag",
-            error)) {
-        error = "device demag tangent-with-potential H_demag download failed: " + error;
-        return false;
+    const bool use_packed_download =
+        ctx.gpu_state.cuda.compute_stream != nullptr &&
+        (ctx.gpu_state.device.lifecycle.dof_len == 0 ||
+            (ctx.gpu_state.device.packed_field_download.aos_device != nullptr &&
+             ctx.gpu_state.device.packed_field_download.dof_len ==
+                 ctx.gpu_state.device.lifecycle.dof_len));
+    if (use_packed_download) {
+        if (!fullmag::fem::gpu_state_download_component_aos_packed(
+                ctx.gpu_state.device,
+                ctx.gpu_state.device.fields.h_demag,
+                delta_h_demag,
+                ctx.transfer_audit.audit,
+                ctx.gpu_state.cuda.compute_stream,
+                "frequency-domain delta_H_demag",
+                error)) {
+            error = "device demag tangent-with-potential H_demag download failed: " + error;
+            return false;
+        }
+    } else {
+        const cudaError_t stream_status =
+            cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(ctx.gpu_state.cuda.compute_stream));
+        if (stream_status != cudaSuccess) {
+            error = std::string("device demag tangent-with-potential stream synchronize failed: ") +
+                cudaGetErrorString(stream_status);
+            return false;
+        }
+        if (!fullmag::fem::gpu_state_download_component_aos(
+                ctx.gpu_state.device,
+                ctx.gpu_state.device.fields.h_demag,
+                delta_h_demag,
+                ctx.transfer_audit.audit,
+                "frequency-domain delta_H_demag",
+                error)) {
+            error = "device demag tangent-with-potential H_demag download failed: " + error;
+            return false;
+        }
     }
     if (delta_h_demag.size() != static_cast<std::size_t>(expected_vector_len)) {
         error = "device demag tangent-with-potential H_demag download returned mismatched length";
@@ -2594,7 +2619,8 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     const fullmag_fem_frequency_domain_driven_response_request *request,
     fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
     fullmag_fem_frequency_domain_solve_result *out_result,
-    const FullmagFemFrequencyDomainArtifactIdentityV1 *artifact_identity = nullptr
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *artifact_identity = nullptr,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options = nullptr
 ) {
     if (request == nullptr || out_result == nullptr) {
         fullmag_fem_set_global_error(
@@ -2667,6 +2693,55 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     }
     fd::DrivenFrequencyResponseSolveRequest native_request{};
     native_request.artifact_identity = artifact_identity;
+    fd::DrivenFrequencyResponseDemagSparseBlocks native_demag_sparse_blocks{};
+    if (direct_options != nullptr) {
+        if (direct_options->abi_version != FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_OPTIONS_ABI_VERSION ||
+            direct_options->struct_size != sizeof(fullmag_fem_frequency_domain_gpu_direct_options) ||
+            direct_options->gpu_direct_policy > FULLMAG_FEM_FREQUENCY_DOMAIN_GPU_DIRECT_POLICY_REQUIRED) {
+            fullmag_fem_set_global_error(
+                "fullmag_fem_frequency_domain_solve_driven_response_v14 received invalid direct_options");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+        native_request.gpu_direct_policy =
+            static_cast<fd::DrivenFrequencyResponseGpuDirectPolicy>(
+                direct_options->gpu_direct_policy);
+        if (direct_options->demag_sparse_blocks != nullptr) {
+            const auto &src = *direct_options->demag_sparse_blocks;
+            if (src.abi_version != FULLMAG_FEM_DEMAG_POISSON_SPARSE_BLOCKS_ABI_VERSION ||
+                src.struct_size != sizeof(fullmag_fem_demag_poisson_sparse_blocks)) {
+                fullmag_fem_set_global_error(
+                    "fullmag_fem_frequency_domain_solve_driven_response_v14 received invalid demag_sparse_blocks");
+                return FULLMAG_FEM_ERR_INVALID;
+            }
+            const auto copy_csr = [](const fullmag_fem_sparse_csr_f64_view &v) {
+                return fd::DrivenFrequencyResponseSparseCsrView{
+                    v.num_rows,
+                    v.num_cols,
+                    v.nnz,
+                    v.row_ptr,
+                    v.col_indices,
+                    v.values,
+                };
+            };
+            native_demag_sparse_blocks.is_periodic_reduced = src.is_periodic_reduced;
+            native_demag_sparse_blocks.reserved = src.reserved;
+            native_demag_sparse_blocks.full_node_count = src.full_node_count;
+            native_demag_sparse_blocks.phi_dof_count = src.phi_dof_count;
+            native_demag_sparse_blocks.magnetic_node_count = src.magnetic_node_count;
+            native_demag_sparse_blocks.ess_tdof_count = src.ess_tdof_count;
+            native_demag_sparse_blocks.poisson_matrix = copy_csr(src.poisson_matrix);
+            native_demag_sparse_blocks.rhs_x = copy_csr(src.rhs_x);
+            native_demag_sparse_blocks.rhs_y = copy_csr(src.rhs_y);
+            native_demag_sparse_blocks.rhs_z = copy_csr(src.rhs_z);
+            native_demag_sparse_blocks.recovery_x = copy_csr(src.recovery_x);
+            native_demag_sparse_blocks.recovery_y = copy_csr(src.recovery_y);
+            native_demag_sparse_blocks.recovery_z = copy_csr(src.recovery_z);
+            native_demag_sparse_blocks.magnetic_node_indices = src.magnetic_node_indices;
+            native_demag_sparse_blocks.ess_tdofs = src.ess_tdofs;
+            native_demag_sparse_blocks.periodic_reduced_node = src.periodic_reduced_node;
+            native_request.demag_sparse_blocks = &native_demag_sparse_blocks;
+        }
+    }
     std::vector<fd::TangentFrameNode> frequency_domain_tangent_nodes;
     std::vector<fd::TangentOperatorEdgeBlock> frequency_domain_exchange_edges;
     std::vector<fd::MfemDmiElementTangentData> frequency_domain_dmi_elements;
@@ -2684,7 +2759,7 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
     native_request.struct_size = request->struct_size == 0
         ? 0
         : sizeof(fd::DrivenFrequencyResponseSolveRequest);
-    if (artifact_identity != nullptr) {
+    if (artifact_identity != nullptr || direct_options != nullptr) {
         native_request.abi_version = fd::kDrivenFrequencyResponseSolveRequestAbiVersion;
         native_request.struct_size = sizeof(fd::DrivenFrequencyResponseSolveRequest);
     }
@@ -2930,7 +3005,8 @@ static int fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         const bool has_mfem_demag_tangent =
             request->mfem_apply_demag_tangent != nullptr ||
             mfem_apply_demag_tangent_with_potential != nullptr ||
-            request->mfem_demag_tangent_matrix_row_major != nullptr;
+            request->mfem_demag_tangent_matrix_row_major != nullptr ||
+            native_request.demag_sparse_blocks != nullptr;
         native_request.mfem_validation_problem.descriptor.demag_enabled =
             has_mfem_demag_tangent;
         native_request.mfem_validation_problem.descriptor.demag_kind =
@@ -3126,6 +3202,25 @@ int fullmag_fem_frequency_domain_solve_driven_response_with_identity_v1(
     }
     return fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
         request, mfem_apply_demag_tangent_with_potential, out_result, identity);
+}
+
+int fullmag_fem_frequency_domain_solve_driven_response_v14(
+    const fullmag_fem_frequency_domain_driven_response_request *request,
+    const FullmagFemFrequencyDomainArtifactIdentityV1 *identity,
+    fullmag_fem_frequency_domain_apply_with_potential_callback mfem_apply_demag_tangent_with_potential,
+    const fullmag_fem_frequency_domain_gpu_direct_options *direct_options,
+    fullmag_fem_frequency_domain_solve_result *out_result)
+{
+    if (identity != nullptr &&
+        fullmag_fem_frequency_domain_validate_artifact_identity_v1(identity) != FULLMAG_FEM_OK) {
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    return fullmag_fem_frequency_domain_solve_driven_response_from_c_abi(
+        request,
+        mfem_apply_demag_tangent_with_potential,
+        out_result,
+        identity,
+        direct_options);
 }
 
 int fullmag_fem_frequency_domain_solve_driven_response(
@@ -4994,13 +5089,14 @@ int fullmag_fem_modal_eigen_solve_v20_with_runtime_scope(
             }
         }
 
-        // The augmented Robin adapter supplies typed native measurements.
+        // Both augmented cuDSS adapters supply typed native measurements.
         // Only this boundary can bind them to the validated input and runtime
         // digests before making the result visible to the caller.
         bool measured = false;
         const char *augmented_robin_failure = nullptr;
         if (out_result->scientific_result_v18.status == FULLMAG_FEM_FD_OK &&
-            gpu_snapshot.operator_kind == FULLMAG_FEM_MODAL_OPERATOR_AUGMENTED_ROBIN_CUDSS_CUDA) {
+            (gpu_snapshot.operator_kind == FULLMAG_FEM_MODAL_OPERATOR_AUGMENTED_ROBIN_CUDSS_CUDA ||
+             gpu_snapshot.operator_kind == FULLMAG_FEM_MODAL_OPERATOR_AUGMENTED_FLOQUET_CUDSS_CUDA)) {
             augmented_robin_failure =
                 fullmag::fem::frequency_domain::augmented_robin_attestation_failure(gpu_snapshot);
             measured = augmented_robin_failure == nullptr;
@@ -5737,6 +5833,8 @@ static fullmag_fem_backend *create_versioned_plan_backend(
     const fullmag_fem_plan_desc_v3 *plan,
     const fullmag_fem_adaptive_config_v2 *adaptive_config,
     const uint32_t *canonical_boundary_marker,
+    fullmag::fem::GpuDemagSolverStrategy gpu_demag_solver_strategy =
+        fullmag::fem::GpuDemagSolverStrategy::Auto,
     const uint32_t *non_magnetic_solid_markers = nullptr,
     uint64_t non_magnetic_solid_marker_count = 0u)
 {
@@ -5819,6 +5917,13 @@ static fullmag_fem_backend *create_versioned_plan_backend(
         handle->context,
         base.has_rotated_interfacial_dmi,
         base.rotated_interfacial_dmi_constant);
+    // Must be recorded BEFORE initialize_backend_runtime triggers
+    // gpu_demag_poisson_initialize inside create.
+#if FULLMAG_HAS_MFEM_STACK
+    handle->context.poisson_demag.gpu_solver_strategy = gpu_demag_solver_strategy;
+#else
+    (void)gpu_demag_solver_strategy;
+#endif
     fullmag_fem_plan_desc native_plan = base.base;
     if (adaptive_config != nullptr) {
         native_plan.adaptive_config = &adaptive_config->base;
@@ -5886,8 +5991,50 @@ fullmag_fem_backend *fullmag_fem_backend_create_with_nm_markers_v1(
         &plan->base,
         adaptive_config,
         &plan->poisson_boundary_marker,
+        fullmag::fem::GpuDemagSolverStrategy::Auto,
         non_magnetic_solid_markers,
         non_magnetic_solid_marker_count);
+}
+
+fullmag_fem_backend *fullmag_fem_backend_create_v6(
+    const fullmag_fem_plan_desc_v5 *plan,
+    const fullmag_fem_adaptive_config_v2 *adaptive_config)
+{
+    if (plan == nullptr) {
+        fullmag_fem_set_global_error("fullmag_fem_backend_create_v6 received null plan");
+        return nullptr;
+    }
+    if (plan->abi_version != FULLMAG_FEM_PLAN_DESC_V5_ABI_VERSION ||
+        plan->struct_size != sizeof(fullmag_fem_plan_desc_v5) || plan->reserved != 0u) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6 plan ABI version/size/reserved mismatch");
+        return nullptr;
+    }
+    fullmag::fem::GpuDemagSolverStrategy strategy = fullmag::fem::GpuDemagSolverStrategy::Auto;
+    switch (plan->gpu_demag_solver_strategy) {
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO:
+        strategy = fullmag::fem::GpuDemagSolverStrategy::Auto;
+        break;
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CG_AMG:
+        strategy = fullmag::fem::GpuDemagSolverStrategy::CgAmg;
+        break;
+    case FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_CUDSS:
+        strategy = fullmag::fem::GpuDemagSolverStrategy::Cudss;
+        break;
+    default:
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6 received unsupported gpu_demag_solver_strategy");
+        return nullptr;
+    }
+    const fullmag_fem_plan_desc_v4 &base_v4 = plan->base;
+    if (base_v4.abi_version != FULLMAG_FEM_PLAN_DESC_V4_ABI_VERSION ||
+        base_v4.struct_size != sizeof(fullmag_fem_plan_desc_v4) || base_v4.reserved != 0u) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_create_v6 base v4 plan ABI version/size/reserved mismatch");
+        return nullptr;
+    }
+    return create_versioned_plan_backend(
+        &base_v4.base, adaptive_config, &base_v4.poisson_boundary_marker, strategy);
 }
 
 int fullmag_fem_get_regional_field_drive_abi_layout(
@@ -5941,6 +6088,7 @@ int fullmag_fem_backend_begin_stage_v2(
     }
     ctx.zeeman.stage_start_time_s = waveform_origin_time_s;
     ctx.zeeman.regional_drive_revision += 1;
+    ctx.zeeman.h_drive_materialized = false;
     ctx.stepper.workspace.fsal_valid = false;
     ctx.gpu_state.device.rk.fsal_valid = false;
     ctx.gpu_state.device.rk.endpoint_valid = false;
@@ -5951,6 +6099,9 @@ int fullmag_fem_backend_begin_stage_v2(
 #if FULLMAG_HAS_MFEM_STACK
     ctx.poisson_demag.fresh_initial_guess_required =
         ctx.demag.enabled && ctx.gpu_state.device.lifecycle.allocated;
+    if (auto *fem_bem_workspace = fullmag::fem::demag_fem_bem_workspace(ctx)) {
+        fem_bem_workspace->fresh_initial_guess_required = true;
+    }
 #endif
     std::fill(ctx.zeeman.h_drive_xyz.begin(), ctx.zeeman.h_drive_xyz.end(), 0.0);
     std::fill(ctx.effective_field.h_xyz.begin(), ctx.effective_field.h_xyz.end(), 0.0);
@@ -5964,6 +6115,249 @@ int fullmag_fem_backend_begin_stage(
 {
     return fullmag_fem_backend_begin_stage_v2(
         handle, stage_start_time_s, stage_start_time_s);
+}
+
+int fullmag_fem_backend_reconfigure_hysteresis_stage_v1(
+    fullmag_fem_backend *handle,
+    const fullmag_fem_hysteresis_stage_config_v1 *config)
+{
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_reconfigure_hysteresis_stage_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (config == nullptr) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_reconfigure_hysteresis_stage_v1 received null config");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (config->abi_version != FULLMAG_FEM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION ||
+        config->struct_size != sizeof(fullmag_fem_hysteresis_stage_config_v1)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_reconfigure_hysteresis_stage_v1 ABI version/size mismatch");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (config->reserved0 != 0) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_reconfigure_hysteresis_stage_v1 reserved0 must be zero");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if ((config->has_external_field != 0 && config->has_external_field != 1) ||
+        (config->precession_enabled != 0 && config->precession_enabled != 1) ||
+        (config->adaptive_enabled != 0 && config->adaptive_enabled != 1)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_reconfigure_hysteresis_stage_v1 boolean flags must be 0 or 1");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    auto &ctx = handle->context;
+    if (fullmag::fem::gpu_execution_receipt_attempt_active(
+            ctx.gpu_state.execution_receipt)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_reconfigure_hysteresis_stage_v1 cannot reconfigure during an active GPU step attempt");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (config->has_external_field != 0 &&
+        (!std::isfinite(config->external_field_am[0]) ||
+         !std::isfinite(config->external_field_am[1]) ||
+         !std::isfinite(config->external_field_am[2]))) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_reconfigure_hysteresis_stage_v1 external_field_am must be finite");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!std::isfinite(config->stage_start_time_s) ||
+        config->stage_start_time_s < 0.0 ||
+        !std::isfinite(config->waveform_origin_time_s) ||
+        config->waveform_origin_time_s < 0.0 ||
+        config->waveform_origin_time_s > config->stage_start_time_s) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_reconfigure_hysteresis_stage_v1 requires finite non-negative times with waveform origin no later than stage start");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (!std::isfinite(config->dt_seconds) || config->dt_seconds <= 0.0) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_reconfigure_hysteresis_stage_v1 requires positive finite dt_seconds");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    std::string error;
+    if (!fullmag::fem::validate_relax_stop_config(config->relax_stop, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (config->adaptive_enabled != 0 && config->adaptive_config == nullptr) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_reconfigure_hysteresis_stage_v1 requires adaptive_config when adaptive_enabled != 0");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (config->adaptive_enabled != 0 &&
+        ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_RK23_BS &&
+        ctx.base_plan.integrator != FULLMAG_FEM_INTEGRATOR_RK45_DP54) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_reconfigure_hysteresis_stage_v1 adaptive stepping requires RK23 or RK45 integrator");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+
+    const auto saved_adaptive = ctx.adaptive_dt;
+    const double saved_dt_seconds = ctx.base_plan.dt_seconds;
+    if (config->adaptive_enabled != 0) {
+        fullmag_fem_plan_desc tmp_plan{};
+        tmp_plan.dt_seconds = config->dt_seconds;
+        tmp_plan.adaptive_config = config->adaptive_config;
+        ctx.adaptive_dt = {};
+        if (!fullmag::fem::initialize_adaptive_dt_plan_fields(ctx, tmp_plan, error) ||
+            !fullmag::fem::apply_adaptive_dt_v2_guard_fields(
+                ctx, config->adaptive_config_v2, error)) {
+            ctx.adaptive_dt = saved_adaptive;
+            ctx.base_plan.dt_seconds = saved_dt_seconds;
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    } else {
+        ctx.base_plan.dt_seconds = config->dt_seconds;
+        ctx.adaptive_dt.enabled = false;
+        ctx.adaptive_dt.current_dt = config->dt_seconds;
+        ctx.adaptive_dt.has_max_spin_rotation = false;
+        ctx.adaptive_dt.max_spin_rotation = 0.0;
+        ctx.adaptive_dt.has_norm_tolerance = false;
+        ctx.adaptive_dt.norm_tolerance = 0.0;
+    }
+
+    const bool saved_has_external_field = ctx.zeeman.has_external_field;
+    const auto saved_external_field_am = ctx.zeeman.external_field_am;
+    auto saved_h_ext_xyz = ctx.zeeman.h_ext_xyz;
+
+    ctx.zeeman.has_external_field = config->has_external_field != 0;
+    if (ctx.zeeman.has_external_field) {
+        ctx.zeeman.external_field_am = {
+            config->external_field_am[0],
+            config->external_field_am[1],
+            config->external_field_am[2],
+        };
+    } else {
+        ctx.zeeman.external_field_am = {0.0, 0.0, 0.0};
+    }
+    fullmag::fem::initialize_uniform_zeeman_field(ctx);
+
+    if (ctx.gpu_state.device.lifecycle.allocated) {
+        const bool gpu_ext_ok = ctx.zeeman.has_external_field
+            ? fullmag::fem::gpu_component_upload_aos(
+                  ctx.gpu_state.device.lifecycle,
+                  ctx.gpu_state.device.fields.h_ext,
+                  ctx.zeeman.h_ext_xyz.data(),
+                  static_cast<uint64_t>(ctx.zeeman.h_ext_xyz.size()),
+                  "h_ext",
+                  ctx.transfer_audit.audit,
+                  error)
+            : fullmag::fem::gpu_component_zero_device(
+                  ctx.gpu_state.device.lifecycle,
+                  ctx.gpu_state.device.fields.h_ext,
+                  "h_ext",
+                  ctx.transfer_audit.audit,
+                  error);
+        if (!gpu_ext_ok) {
+            ctx.zeeman.has_external_field = saved_has_external_field;
+            ctx.zeeman.external_field_am = saved_external_field_am;
+            ctx.zeeman.h_ext_xyz = std::move(saved_h_ext_xyz);
+            ctx.adaptive_dt = saved_adaptive;
+            ctx.base_plan.dt_seconds = saved_dt_seconds;
+            fullmag_fem_set_handle_error(handle, error);
+            return FULLMAG_FEM_ERR_INTERNAL;
+        }
+    }
+
+    ctx.base_plan.precession_enabled = config->precession_enabled != 0;
+    ctx.adaptive_dt.prev_error_norm = 1.0;
+    ctx.adaptive_dt.has_prev_error_norm = false;
+    ctx.adaptive_dt.rejected_steps = 0;
+
+    ctx.state.step_count = 0;
+    ctx.state.current_time = config->stage_start_time_s;
+    fullmag::fem::initialize_stage_completion_state(ctx, config->relax_stop);
+
+    // Reset per-stage CPU relaxation iteration history while retaining the
+    // cached exchange-mass preconditioner matrix and MFEM operators.
+    ctx.relaxation.step_size = 1.0e-6;
+    ctx.relaxation.use_bb1 = true;
+    ctx.relaxation.reset_consecutive = 0;
+    ctx.relaxation.accepted_steps = 0;
+    ctx.relaxation.accepted_energy_proof = {};
+    ctx.relaxation.nonlinear_cg_direction.clear();
+    ctx.relaxation.tangent_plane_prev_direction_xyz.clear();
+    ctx.relaxation.cached_current_stats_valid = false;
+    ctx.relaxation.cached_current_stats_step = 0;
+    ctx.relaxation.cached_current_stats_time = 0.0;
+    ctx.relaxation.cached_current_stats = {};
+    ctx.relaxation.pgbb_accepted_guard.valid = false;
+
+    // Reset per-stage GPU relaxation history while keeping device buffers and
+    // the cached GPU exchange-mass preconditioner workspace intact.
+    fullmag::fem::gpu_relax_note_external_state_change(
+        ctx.gpu_state.device.relaxation);
+    ctx.gpu_state.device.relaxation.nonlinear_cg_direction_valid = false;
+    fullmag::fem::gpu_relax_reset_step_diagnostics(
+        ctx.gpu_state.device.relaxation);
+
+    ctx.zeeman.stage_start_time_s = config->waveform_origin_time_s;
+    ctx.zeeman.regional_drive_revision += 1;
+    ctx.zeeman.h_drive_materialized = false;
+    ctx.zeeman.host_expression_error.clear();
+    ctx.gpu_state.device.regional_drive_cache = {};
+    std::fill(ctx.zeeman.h_drive_xyz.begin(), ctx.zeeman.h_drive_xyz.end(), 0.0);
+    std::fill(ctx.effective_field.h_xyz.begin(), ctx.effective_field.h_xyz.end(), 0.0);
+
+    ctx.demag.cache_valid = false;
+    ctx.demag.last_refresh_time = -1.0;
+    ctx.stepper.workspace.fsal_valid = false;
+    ctx.stepper.workspace.endpoint_telemetry = {};
+    ctx.stepper.attempt_trace.records.clear();
+
+    ctx.gpu_state.device.fields.accepted_observables_valid = false;
+    ctx.gpu_state.device.fields.accepted_observables_step = 0;
+    ctx.gpu_state.device.rk.fsal_valid = false;
+    ctx.gpu_state.device.rk.fsal_time_seconds = 0.0;
+    ctx.gpu_state.device.rk.fsal_operator_signature = 0;
+    ctx.gpu_state.device.rk.endpoint_valid = false;
+    ctx.gpu_state.device.rk.endpoint_consumed = true;
+    ctx.gpu_state.device.rk.endpoint_operator_signature = 0;
+    fullmag::fem::gpu_demag_predictor_invalidate(
+        ctx.gpu_state.device.demag_poisson.predictor);
+#if FULLMAG_HAS_MFEM_STACK
+    fullmag::fem::gpu_demag_fem_bem_predictor_invalidate(ctx);
+    ctx.poisson_demag.fresh_initial_guess_required =
+        ctx.demag.enabled && ctx.gpu_state.device.lifecycle.allocated;
+    if (auto *fem_bem_workspace = fullmag::fem::demag_fem_bem_workspace(ctx)) {
+        fem_bem_workspace->fresh_initial_guess_required = true;
+    }
+#endif
+
+    {
+        std::lock_guard<std::mutex> lock(ctx.gpu_state.execution_receipt.mutex);
+        if (ctx.gpu_state.execution_receipt.accounting_valid) {
+            ctx.gpu_state.execution_receipt.executed_device_operator_mask = 0;
+            ctx.gpu_state.execution_receipt.executed_host_operator_mask = 0;
+            ctx.gpu_state.execution_receipt.executed_unknown_operator_mask = 0;
+            ctx.gpu_state.execution_receipt.fallback_count = 0;
+            ctx.gpu_state.execution_receipt.accepted_step_count = 0;
+            ctx.gpu_state.execution_receipt.rejected_attempt_count = 0;
+            ctx.gpu_state.execution_receipt.failed_attempt_count = 0;
+            ctx.gpu_state.execution_receipt.hot_loop_compute_h2d_bytes = 0;
+            ctx.gpu_state.execution_receipt.hot_loop_compute_d2h_bytes = 0;
+            ctx.gpu_state.execution_receipt.hot_loop_compute_host_sync_count = 0;
+        }
+    }
+
+    handle->last_error.clear();
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
 }
 
 int fullmag_fem_backend_set_gpu_execution_request_v1(
@@ -6007,6 +6401,33 @@ int fullmag_fem_backend_reconfigure_regional_field_drives(
         return FULLMAG_FEM_ERR_INVALID;
     }
     auto &ctx = handle->context;
+    if (fullmag::fem::gpu_execution_receipt_attempt_active(
+            ctx.gpu_state.execution_receipt)) {
+        fullmag_fem_set_handle_error(
+            handle,
+            "fullmag_fem_backend_reconfigure_regional_field_drives cannot reconfigure during an active GPU step attempt");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+
+    auto saved_drives = ctx.zeeman.regional_drives;
+    const double saved_stage_start_time_s = ctx.zeeman.stage_start_time_s;
+    auto saved_h_drive_xyz = ctx.zeeman.h_drive_xyz;
+    const bool saved_h_drive_materialized = ctx.zeeman.h_drive_materialized;
+    const double saved_last_evaluation_time_s = ctx.zeeman.last_evaluation_time_s;
+    const uint64_t saved_last_materialized_revision = ctx.zeeman.last_materialized_revision;
+    const double saved_last_materialized_stage_start_time_s =
+        ctx.zeeman.last_materialized_stage_start_time_s;
+    auto restore_zeeman_state = [&]() {
+        ctx.zeeman.regional_drives = std::move(saved_drives);
+        ctx.zeeman.stage_start_time_s = saved_stage_start_time_s;
+        ctx.zeeman.h_drive_xyz = std::move(saved_h_drive_xyz);
+        ctx.zeeman.h_drive_materialized = saved_h_drive_materialized;
+        ctx.zeeman.last_evaluation_time_s = saved_last_evaluation_time_s;
+        ctx.zeeman.last_materialized_revision = saved_last_materialized_revision;
+        ctx.zeeman.last_materialized_stage_start_time_s =
+            saved_last_materialized_stage_start_time_s;
+    };
+
     fullmag_fem_plan_desc plan{};
     plan.regional_field_drives = drives;
     plan.regional_field_drive_count = drive_count;
@@ -6014,19 +6435,31 @@ int fullmag_fem_backend_reconfigure_regional_field_drives(
     std::string error;
     if (!fullmag::fem::copy_regional_field_drive_plan(ctx, plan, error) ||
         !fullmag::fem::project_regional_field_drive_bases(ctx, error)) {
+        restore_zeeman_state();
         fullmag_fem_set_handle_error(handle, error);
         return FULLMAG_FEM_ERR_INVALID;
     }
 #if FULLMAG_HAS_CUDA_RUNTIME
     if (ctx.gpu_state.device.lifecycle.allocated &&
         !fullmag::fem::gpu_regional_field_drive_upload(ctx, error)) {
+        restore_zeeman_state();
         fullmag_fem_set_handle_error(handle, error);
         return FULLMAG_FEM_ERR_INTERNAL;
     }
 #endif
     ctx.zeeman.regional_drive_revision += 1;
+    ctx.zeeman.h_drive_materialized = false;
     ctx.stepper.workspace.fsal_valid = false;
+    fullmag::fem::gpu_relax_note_external_state_change(
+        ctx.gpu_state.device.relaxation);
+    fullmag::fem::gpu_demag_predictor_invalidate(
+        ctx.gpu_state.device.demag_poisson.predictor);
+#if FULLMAG_HAS_MFEM_STACK
+    fullmag::fem::gpu_demag_fem_bem_predictor_invalidate(ctx);
+#endif
     ctx.gpu_state.device.rk.fsal_valid = false;
+    ctx.gpu_state.device.rk.fsal_time_seconds = 0.0;
+    ctx.gpu_state.device.rk.fsal_operator_signature = 0;
     ctx.gpu_state.device.rk.endpoint_valid = false;
     ctx.gpu_state.device.rk.endpoint_consumed = true;
     ctx.gpu_state.device.rk.endpoint_operator_signature = 0;
@@ -6048,6 +6481,11 @@ int fullmag_fem_backend_invalidate_fsal(fullmag_fem_backend *handle)
     fullmag::fem::gpu_relax_note_external_state_change(
         ctx.gpu_state.device.relaxation);
     ctx.gpu_state.device.rk.fsal_valid = false;
+#endif
+    fullmag::fem::gpu_demag_predictor_invalidate(
+        ctx.gpu_state.device.demag_poisson.predictor);
+#if FULLMAG_HAS_MFEM_STACK
+    fullmag::fem::gpu_demag_fem_bem_predictor_invalidate(ctx);
 #endif
     ctx.gpu_state.device.rk.endpoint_valid = false;
     ctx.gpu_state.device.rk.endpoint_consumed = true;
@@ -6201,6 +6639,75 @@ int fullmag_fem_backend_set_gpu_bb_preconditioner(
     state.bb_preconditioner_policy = policy;
     fullmag::fem::gpu_relax_invalidate_accepted_evaluation(state);
     return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_get_gpu_bb_preconditioner_status(
+    const fullmag_fem_backend *handle,
+    fullmag_fem_gpu_bb_preconditioner_status *out_status)
+{
+    if (out_status == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_gpu_bb_preconditioner_status received null out_status");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_gpu_bb_preconditioner_status received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    fullmag::fem::GpuBbExchangeMassStatus resolved{};
+    fullmag::fem::gpu_bb_exchange_mass_resolve(handle->context, resolved);
+    *out_status = {};
+    out_status->abi_version = FULLMAG_FEM_GPU_BB_PRECONDITIONER_STATUS_ABI_VERSION;
+    out_status->struct_size =
+        static_cast<uint32_t>(sizeof(fullmag_fem_gpu_bb_preconditioner_status));
+    out_status->requested_policy = resolved.requested_policy;
+    out_status->resolved_enabled = resolved.resolved_enabled ? 1u : 0u;
+    out_status->last_iterations = resolved.last_iterations;
+    out_status->last_relative_residual = resolved.last_relative_residual;
+    out_status->solver_kind = resolved.solver_kind;
+    out_status->preconditioner_kind = resolved.preconditioner_kind;
+    out_status->fallback_reason = resolved.fallback_reason;
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_export_demag_poisson_sparse_blocks(
+    fullmag_fem_backend *handle,
+    fullmag_fem_demag_poisson_sparse_blocks *out_blocks)
+{
+    if (out_blocks == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_export_demag_poisson_sparse_blocks received null out_blocks");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_blocks = {};
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_export_demag_poisson_sparse_blocks received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_MFEM_STACK
+    std::string error;
+    if (!fullmag::fem::export_demag_poisson_sparse_blocks(
+            handle->context, *out_blocks, error)) {
+        fullmag_fem_set_handle_error(handle, error);
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    }
+    handle->last_error.clear();
+    return FULLMAG_FEM_OK;
+#else
+    fullmag_fem_set_handle_error(handle, kUnavailableMessage);
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
+void fullmag_fem_demag_poisson_sparse_blocks_destroy(
+    fullmag_fem_demag_poisson_sparse_blocks *blocks)
+{
+    if (blocks == nullptr) {
+        return;
+    }
+    fullmag::fem::destroy_demag_poisson_sparse_blocks(*blocks);
 }
 
 int fullmag_fem_backend_set_step_profile(
@@ -6755,6 +7262,69 @@ int fullmag_fem_backend_apply_demag_tangent_with_potential_f64(
         fullmag_fem_set_handle_error(handle, handle->last_error);
         return phi_status;
     }
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_configure_managed_openmpi_v1(
+    const fullmag_fem_managed_openmpi_config_v1 *config
+) {
+    if (config == nullptr ||
+        config->abi_version != FULLMAG_FEM_MANAGED_OPENMPI_CONFIG_ABI_VERSION ||
+        config->struct_size != sizeof(fullmag_fem_managed_openmpi_config_v1) ||
+        ((config->default_count == 0u) != (config->defaults == nullptr))) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_configure_managed_openmpi_v1 received invalid config descriptor");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    for (uint64_t i = 0; i < config->default_count; ++i) {
+        const auto &entry = config->defaults[i];
+        if (entry.key == nullptr || entry.key[0] == '\0' || entry.value == nullptr ||
+            std::string_view(entry.key).find('=') != std::string_view::npos) {
+            fullmag_fem_set_global_error(
+                "fullmag_fem_configure_managed_openmpi_v1 received invalid key/value entry");
+            return FULLMAG_FEM_ERR_INVALID;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(fullmag::fem::mpi_lifecycle_mutex());
+#if FULLMAG_HAS_MFEM_STACK && defined(MFEM_USE_MPI)
+    int mpi_initialized = 0;
+    MPI_Initialized(&mpi_initialized);
+    if (mpi_initialized != 0) {
+        fullmag_fem_clear_global_error();
+        return FULLMAG_FEM_OK;
+    }
+#endif
+    for (uint64_t i = 0; i < config->default_count; ++i) {
+        const auto &entry = config->defaults[i];
+        if (std::getenv(entry.key) != nullptr) {
+            continue;
+        }
+#ifdef _WIN32
+        _putenv_s(entry.key, entry.value);
+#else
+        setenv(entry.key, entry.value, 0);
+#endif
+    }
+    fullmag_fem_clear_global_error();
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_current_time(
+    const fullmag_fem_backend *handle,
+    double *out_time_seconds
+) {
+    if (out_time_seconds == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_current_time received null out_time_seconds");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error("fullmag_fem_backend_current_time received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_time_seconds = handle->context.state.current_time;
+    fullmag_fem_clear_global_error();
     return FULLMAG_FEM_OK;
 }
 
@@ -7529,6 +8099,63 @@ int fullmag_fem_backend_get_gpu_demag_linear_solver_v1(
     default:
         *out_linear_solver = FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_UNAVAILABLE;
         break;
+    }
+    return FULLMAG_FEM_OK;
+}
+
+int fullmag_fem_backend_get_gpu_demag_linear_solver_provenance_v1(
+    const fullmag_fem_backend *handle,
+    fullmag_fem_gpu_demag_linear_solver_provenance_v1 *out_provenance
+) {
+    if (out_provenance == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_gpu_demag_linear_solver_provenance_v1 "
+            "received null out_provenance");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    if (handle == nullptr) {
+        fullmag_fem_set_global_error(
+            "fullmag_fem_backend_get_gpu_demag_linear_solver_provenance_v1 received null handle");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_provenance = {};
+    switch (fullmag::fem::gpu_demag_poisson_linear_solver(handle->context)) {
+    case fullmag::fem::GpuDemagPoissonLinearSolver::HypreKrylov:
+        out_provenance->resolved_linear_solver =
+            FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_HYPRE_KRYLOV;
+        break;
+    case fullmag::fem::GpuDemagPoissonLinearSolver::CudssDirect:
+        out_provenance->resolved_linear_solver =
+            FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_CUDSS_DIRECT;
+        break;
+    case fullmag::fem::GpuDemagPoissonLinearSolver::Unavailable:
+    default:
+        out_provenance->resolved_linear_solver =
+            FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_UNAVAILABLE;
+        break;
+    }
+    fullmag::fem::GpuDemagCudssResolution resolution{};
+    if (fullmag::fem::gpu_demag_linear_solver_provenance(handle->context, resolution)) {
+        out_provenance->requested_strategy =
+            static_cast<uint32_t>(resolution.requested_strategy);
+        out_provenance->fallback_reason =
+            static_cast<uint32_t>(resolution.fallback_reason);
+        out_provenance->estimated_device_peak_bytes =
+            resolution.estimated_device_peak_bytes > 0
+                ? static_cast<uint64_t>(resolution.estimated_device_peak_bytes)
+                : 0u;
+        out_provenance->device_budget_bytes = resolution.device_budget_bytes;
+        out_provenance->factor_nnz =
+            resolution.factor_nnz > 0 ? static_cast<uint64_t>(resolution.factor_nnz) : 0u;
+        out_provenance->factor_device_bytes = resolution.factor_device_bytes;
+    } else {
+#if FULLMAG_HAS_MFEM_STACK
+        out_provenance->requested_strategy =
+            static_cast<uint32_t>(handle->context.poisson_demag.gpu_solver_strategy);
+#else
+        out_provenance->requested_strategy = FULLMAG_FEM_GPU_DEMAG_SOLVER_STRATEGY_AUTO;
+#endif
+        out_provenance->fallback_reason = FULLMAG_FEM_GPU_DEMAG_FALLBACK_NONE;
     }
     return FULLMAG_FEM_OK;
 }

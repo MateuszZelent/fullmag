@@ -49,6 +49,10 @@ pub(crate) fn evaluate_retained_rt0_direct(
         roundoff_indicator_apm: f64::NAN, final_leaf_count: 0,
         kernel_evaluations: 0, ledger_leaf_visits: 0,
     });
+    // Note: `FULLMAG_FEM_STEADY_TRANSPORT_CPU_DOUBLE` is the stable C ABI lane
+    // for retained DTQ; native `frozen_direct_rt0.cpp` resolves production-sized
+    // far-field batches onto `GpuHybridFarField` via
+    // `resolve_oersted_direct_execution_policy()` whenever CUDA is available.
     let request = ffi::fullmag_fem_frozen_rt0_direct_request_v1 {
         abi_version: ffi::FULLMAG_FEM_FROZEN_RT0_DIRECT_ABI_VERSION, reserved_flags: 0,
         struct_size: std::mem::size_of::<ffi::fullmag_fem_frozen_rt0_direct_request_v1>() as u64,

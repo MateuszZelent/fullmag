@@ -17,11 +17,67 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cmath>
+#include <cstring>
 #include <limits>
-#include <math_constants.h>
+#include <type_traits>
 
 namespace fullmag {
 namespace fdm {
+
+namespace {
+
+constexpr size_t kPinnedScalarSlots = 16;
+constexpr size_t kStepStatsScalarCount = 11;
+constexpr uint64_t kMaxSecondPassBlocks = 8;
+constexpr uint64_t kStepStatsMinScratchLen =
+    static_cast<uint64_t>(kStepStatsScalarCount) + kMaxSecondPassBlocks;
+
+struct PinnedReductionStaging {
+    double *host = nullptr;
+    bool alloc_attempted = false;
+
+    ~PinnedReductionStaging() {
+        if (host != nullptr) {
+            if (cudaFreeHost(host) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            host = nullptr;
+        }
+    }
+
+    double *acquire() {
+        if (!alloc_attempted) {
+            alloc_attempted = true;
+            void *ptr = nullptr;
+            if (cudaHostAlloc(
+                    &ptr,
+                    kPinnedScalarSlots * sizeof(double),
+                    cudaHostAllocPortable) == cudaSuccess) {
+                host = static_cast<double *>(ptr);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        return host;
+    }
+
+    void invalidate() {
+        if (host != nullptr) {
+            if (cudaFreeHost(host) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            host = nullptr;
+        }
+        alloc_attempted = false;
+    }
+};
+
+PinnedReductionStaging &pinned_reduction_staging() {
+    thread_local PinnedReductionStaging staging;
+    return staging;
+}
+
+} // namespace
 
 extern void set_cuda_error(Context &ctx, const char *operation, cudaError_t err);
 
@@ -874,47 +930,147 @@ static uint64_t launch_grid_for(uint64_t n) {
 }
 
 static double finalize_sum_reduction(Context &ctx, double *device_values, uint64_t n) {
+    if (device_values == nullptr || n == 0) {
+        return 0.0;
+    }
+    const bool use_compute_stream =
+        ctx.compute_stream != nullptr &&
+        ctx.compute_ready_event != nullptr &&
+        ctx.compute_done_event != nullptr;
+    if (use_compute_stream &&
+        !context_begin_compute_stream_work(ctx, "finalize_sum_reduction")) {
+        return 0.0;
+    }
+    cudaStream_t stream = use_compute_stream
+        ? context_compute_stream(ctx)
+        : context_orchestration_stream(ctx);
+
+    const uint64_t first_pass_blocks =
+        (n + REDUCTION_BLOCK_SIZE * 2ULL - 1ULL) / (REDUCTION_BLOCK_SIZE * 2ULL);
+    double *src = device_values;
+    double *dst = (ctx.reduction_scratch_aux != nullptr &&
+                   ctx.reduction_scratch_aux != device_values &&
+                   ctx.reduction_scratch_aux_len >= first_pass_blocks)
+        ? ctx.reduction_scratch_aux
+        : device_values;
     uint64_t current = n;
     while (current > 1) {
         uint64_t blocks = (current + REDUCTION_BLOCK_SIZE * 2 - 1) / (REDUCTION_BLOCK_SIZE * 2);
-        reduce_sum_blocks_kernel<<<static_cast<unsigned int>(blocks), REDUCTION_BLOCK_SIZE>>>(
-            device_values,
-            device_values,
+        reduce_sum_blocks_kernel<<<static_cast<unsigned int>(blocks), REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            src,
+            dst,
             current);
         current = blocks;
+        if (dst != src) {
+            double *tmp = src;
+            src = dst;
+            dst = tmp;
+        }
     }
+
     double result = 0.0;
-    if (cudaMemcpy(&result, device_values, sizeof(double), cudaMemcpyDeviceToHost) ==
-            cudaSuccess) {
+    auto &staging = pinned_reduction_staging();
+    double *pinned = staging.acquire();
+    double *dst_host = pinned != nullptr ? pinned : &result;
+    cudaError_t err = cudaMemcpyAsync(dst_host, src, sizeof(double), cudaMemcpyDeviceToHost, stream);
+    if (err != cudaSuccess && pinned != nullptr) {
+        (void)cudaGetLastError();
+        staging.invalidate();
+        pinned = nullptr;
+        err = cudaMemcpyAsync(&result, src, sizeof(double), cudaMemcpyDeviceToHost, stream);
+    }
+    if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(stream);
+    }
+    if (err == cudaSuccess && pinned != nullptr) {
+        result = *pinned;
+    }
+    if (err == cudaSuccess) {
         fullmag_fdm_note_operator_device_execution(
             ctx, FULLMAG_FDM_OPERATOR_REDUCTION);
         if (fullmag_fdm_solver_phase_active(*ctx.execution_receipt)) {
             fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(double));
             fullmag_fdm_record_control_scalar_host_sync(ctx);
         }
+    } else {
+        set_cuda_error(ctx, "finalize_sum_reduction", err);
+        result = 0.0;
+    }
+    if (use_compute_stream) {
+        context_end_compute_stream_work(ctx, "finalize_sum_reduction");
     }
     return result;
 }
 
 static double finalize_max_reduction(Context &ctx, double *device_values, uint64_t n) {
+    if (device_values == nullptr || n == 0) {
+        return 0.0;
+    }
+    const bool use_compute_stream =
+        ctx.compute_stream != nullptr &&
+        ctx.compute_ready_event != nullptr &&
+        ctx.compute_done_event != nullptr;
+    if (use_compute_stream &&
+        !context_begin_compute_stream_work(ctx, "finalize_max_reduction")) {
+        return 0.0;
+    }
+    cudaStream_t stream = use_compute_stream
+        ? context_compute_stream(ctx)
+        : context_orchestration_stream(ctx);
+
+    const uint64_t first_pass_blocks =
+        (n + REDUCTION_BLOCK_SIZE * 2ULL - 1ULL) / (REDUCTION_BLOCK_SIZE * 2ULL);
+    double *src = device_values;
+    double *dst = (ctx.reduction_scratch_aux != nullptr &&
+                   ctx.reduction_scratch_aux != device_values &&
+                   ctx.reduction_scratch_aux_len >= first_pass_blocks)
+        ? ctx.reduction_scratch_aux
+        : device_values;
     uint64_t current = n;
     while (current > 1) {
         uint64_t blocks = (current + REDUCTION_BLOCK_SIZE * 2 - 1) / (REDUCTION_BLOCK_SIZE * 2);
-        reduce_max_blocks_kernel<<<static_cast<unsigned int>(blocks), REDUCTION_BLOCK_SIZE>>>(
-            device_values,
-            device_values,
+        reduce_max_blocks_kernel<<<static_cast<unsigned int>(blocks), REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            src,
+            dst,
             current);
         current = blocks;
+        if (dst != src) {
+            double *tmp = src;
+            src = dst;
+            dst = tmp;
+        }
     }
+
     double result = 0.0;
-    if (cudaMemcpy(&result, device_values, sizeof(double), cudaMemcpyDeviceToHost) ==
-            cudaSuccess) {
+    auto &staging = pinned_reduction_staging();
+    double *pinned = staging.acquire();
+    double *dst_host = pinned != nullptr ? pinned : &result;
+    cudaError_t err = cudaMemcpyAsync(dst_host, src, sizeof(double), cudaMemcpyDeviceToHost, stream);
+    if (err != cudaSuccess && pinned != nullptr) {
+        (void)cudaGetLastError();
+        staging.invalidate();
+        pinned = nullptr;
+        err = cudaMemcpyAsync(&result, src, sizeof(double), cudaMemcpyDeviceToHost, stream);
+    }
+    if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(stream);
+    }
+    if (err == cudaSuccess && pinned != nullptr) {
+        result = *pinned;
+    }
+    if (err == cudaSuccess) {
         fullmag_fdm_note_operator_device_execution(
             ctx, FULLMAG_FDM_OPERATOR_REDUCTION);
         if (fullmag_fdm_solver_phase_active(*ctx.execution_receipt)) {
             fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(double));
             fullmag_fdm_record_control_scalar_host_sync(ctx);
         }
+    } else {
+        set_cuda_error(ctx, "finalize_max_reduction", err);
+        result = 0.0;
+    }
+    if (use_compute_stream) {
+        context_end_compute_stream_work(ctx, "finalize_max_reduction");
     }
     return result;
 }
@@ -1841,6 +1997,705 @@ double reduce_dmi_energy_fp32(Context &ctx) {
         ctx.A,
         ctx.active_mask, ctx.has_active_mask ? 1 : 0);
     return finalize_sum_reduction(ctx, ctx.reduction_scratch, blocks);
+}
+
+// ── Moment-weighted average magnetization (<mx>, <my>, <mz>) on GPU ──
+// Matches crates/fullmag-runner/src/scalar_metrics.rs:moment_weighted_average_magnetization.
+
+template <typename Scalar>
+__global__ void average_m_blocks_kernel(
+    const Scalar * __restrict__ mx,
+    const Scalar * __restrict__ my,
+    const Scalar * __restrict__ mz,
+    const uint8_t * __restrict__ active_mask,
+    const double * __restrict__ ms_field,
+    double * __restrict__ block_out,
+    uint64_t n,
+    uint64_t out_stride,
+    int has_active_mask)
+{
+    __shared__ double shared[4][REDUCTION_BLOCK_SIZE];
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    double sx = 0.0;
+    double sy = 0.0;
+    double sz = 0.0;
+    double sw = 0.0;
+    for (; idx < n; idx += stride) {
+        if (has_active_mask && active_mask[idx] == 0) {
+            continue;
+        }
+        const double vx = to_f64(mx[idx]);
+        const double vy = to_f64(my[idx]);
+        const double vz = to_f64(mz[idx]);
+        if (!isfinite(vx) || !isfinite(vy) || !isfinite(vz)) {
+            continue;
+        }
+        if (ms_field != nullptr) {
+            const double w = ms_field[idx];
+            if (!isfinite(w) || w <= 0.0) {
+                continue;
+            }
+            sx += w * vx;
+            sy += w * vy;
+            sz += w * vz;
+            sw += w;
+        } else {
+            sx += vx;
+            sy += vy;
+            sz += vz;
+            sw += 1.0;
+        }
+    }
+
+    shared[0][threadIdx.x] = sx;
+    shared[1][threadIdx.x] = sy;
+    shared[2][threadIdx.x] = sz;
+    shared[3][threadIdx.x] = sw;
+    __syncthreads();
+
+    for (int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset) {
+            for (int c = 0; c < 4; ++c) {
+                shared[c][threadIdx.x] += shared[c][threadIdx.x + offset];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        for (int c = 0; c < 4; ++c) {
+            block_out[c * out_stride + blockIdx.x] = shared[c][0];
+        }
+    }
+}
+
+__global__ void reduce_sum_quad_blocks_kernel(
+    const double * __restrict__ input,
+    double * __restrict__ output,
+    uint64_t n,
+    uint64_t in_stride,
+    uint64_t out_stride)
+{
+    __shared__ double shared[4][REDUCTION_BLOCK_SIZE];
+    const uint64_t global =
+        static_cast<uint64_t>(blockIdx.x) * blockDim.x * 2ULL + threadIdx.x;
+    const uint64_t other = global + blockDim.x;
+
+    for (int c = 0; c < 4; ++c) {
+        const double *channel = input + c * in_stride;
+        double sum = 0.0;
+        if (global < n) sum += channel[global];
+        if (other < n) sum += channel[other];
+        shared[c][threadIdx.x] = sum;
+    }
+    __syncthreads();
+
+    for (int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset) {
+            for (int c = 0; c < 4; ++c) {
+                shared[c][threadIdx.x] += shared[c][threadIdx.x + offset];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        for (int c = 0; c < 4; ++c) {
+            output[c * out_stride + blockIdx.x] = shared[c][0];
+        }
+    }
+}
+
+template <typename Scalar>
+static bool reduce_average_m_impl(Context &ctx, double out_avg_m[3]) {
+    if (out_avg_m == nullptr) return false;
+    out_avg_m[0] = 0.0;
+    out_avg_m[1] = 0.0;
+    out_avg_m[2] = 0.0;
+    if (ctx.cell_count == 0) return true;
+    if (ctx.reduction_scratch == nullptr || ctx.reduction_scratch_aux == nullptr ||
+        ctx.reduction_scratch_len < 4 || ctx.reduction_scratch_aux_len < 4) {
+        ctx.last_error = "average_m reduction scratch unavailable";
+        return false;
+    }
+    if (!context_begin_compute_stream_work(ctx, "reduce_average_m")) {
+        return false;
+    }
+    cudaStream_t stream = context_compute_stream(ctx);
+    const uint64_t max_blocks = ctx.reduction_scratch_len / 4ULL;
+    uint64_t blocks = launch_grid_for(ctx.cell_count);
+    if (blocks > max_blocks) blocks = max_blocks;
+    if (blocks == 0) blocks = 1;
+
+    average_m_blocks_kernel<Scalar><<<
+        static_cast<unsigned int>(blocks), REDUCTION_BLOCK_SIZE, 0, stream>>>(
+        static_cast<const Scalar *>(ctx.m.x),
+        static_cast<const Scalar *>(ctx.m.y),
+        static_cast<const Scalar *>(ctx.m.z),
+        ctx.active_mask,
+        ctx.ms_field,
+        ctx.reduction_scratch,
+        ctx.cell_count,
+        blocks,
+        ctx.has_active_mask ? 1 : 0);
+
+    double *src = ctx.reduction_scratch;
+    double *dst = ctx.reduction_scratch_aux;
+    uint64_t current = blocks;
+    uint64_t src_stride = blocks;
+    while (current > 1) {
+        const uint64_t next_blocks =
+            (current + REDUCTION_BLOCK_SIZE * 2ULL - 1ULL) /
+            (REDUCTION_BLOCK_SIZE * 2ULL);
+        reduce_sum_quad_blocks_kernel<<<
+            static_cast<unsigned int>(next_blocks), REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            src, dst, current, src_stride, next_blocks);
+        current = next_blocks;
+        src_stride = next_blocks;
+        double *tmp = src;
+        src = dst;
+        dst = tmp;
+    }
+
+    double host_sums[4] = {0.0, 0.0, 0.0, 0.0};
+    auto &staging = pinned_reduction_staging();
+    double *pinned = staging.acquire();
+    double *dst_host = pinned != nullptr ? pinned : host_sums;
+    cudaError_t err = cudaMemcpyAsync(
+        dst_host, src, sizeof(host_sums), cudaMemcpyDeviceToHost, stream);
+    if (err != cudaSuccess && pinned != nullptr) {
+        (void)cudaGetLastError();
+        staging.invalidate();
+        pinned = nullptr;
+        err = cudaMemcpyAsync(
+            host_sums, src, sizeof(host_sums), cudaMemcpyDeviceToHost, stream);
+    }
+    if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(stream);
+    }
+    if (err == cudaSuccess && pinned != nullptr) {
+        std::memcpy(host_sums, pinned, sizeof(host_sums));
+    }
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, "cudaMemcpyAsync(reduce_average_m)", err);
+        context_end_compute_stream_work(ctx, "reduce_average_m");
+        return false;
+    }
+    fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_REDUCTION);
+    if (fullmag_fdm_solver_phase_active(*ctx.execution_receipt)) {
+        fullmag_fdm_record_control_scalar_d2h(ctx, sizeof(host_sums));
+        fullmag_fdm_record_control_scalar_host_sync(ctx);
+    }
+    if (!context_end_compute_stream_work(ctx, "reduce_average_m")) {
+        return false;
+    }
+    if (host_sums[3] > 0.0) {
+        out_avg_m[0] = host_sums[0] / host_sums[3];
+        out_avg_m[1] = host_sums[1] / host_sums[3];
+        out_avg_m[2] = host_sums[2] / host_sums[3];
+    }
+    return true;
+}
+
+bool reduce_average_m_fp64(Context &ctx, double out_avg_m[3]) {
+    return reduce_average_m_impl<double>(ctx, out_avg_m);
+}
+
+bool reduce_average_m_fp32(Context &ctx, double out_avg_m[3]) {
+    return reduce_average_m_impl<float>(ctx, out_avg_m);
+}
+
+// ── Batched multi-scalar step stats reduction (1 D2H + 1 sync per snapshot) ──
+
+static void finalize_sum_into_slot(
+    double *scratch,
+    double *slots_and_tmp,
+    size_t slot_index,
+    uint64_t blocks,
+    cudaStream_t stream)
+{
+    if (blocks <= 1) {
+        return;
+    }
+    if (blocks <= REDUCTION_BLOCK_SIZE * 2ULL) {
+        reduce_sum_blocks_kernel<<<1U, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            scratch, slots_and_tmp + slot_index, blocks);
+        return;
+    }
+    const uint64_t second_pass_blocks =
+        (blocks + REDUCTION_BLOCK_SIZE * 2ULL - 1ULL) / (REDUCTION_BLOCK_SIZE * 2ULL);
+    reduce_sum_blocks_kernel<<<static_cast<unsigned int>(second_pass_blocks), REDUCTION_BLOCK_SIZE, 0, stream>>>(
+        scratch, slots_and_tmp + kStepStatsScalarCount, blocks);
+    reduce_sum_blocks_kernel<<<1U, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+        slots_and_tmp + kStepStatsScalarCount, slots_and_tmp + slot_index, second_pass_blocks);
+}
+
+static void finalize_max_into_slot(
+    double *scratch,
+    double *slots_and_tmp,
+    size_t slot_index,
+    uint64_t blocks,
+    cudaStream_t stream)
+{
+    if (blocks <= 1) {
+        return;
+    }
+    if (blocks <= REDUCTION_BLOCK_SIZE * 2ULL) {
+        reduce_max_blocks_kernel<<<1U, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            scratch, slots_and_tmp + slot_index, blocks);
+        return;
+    }
+    const uint64_t second_pass_blocks =
+        (blocks + REDUCTION_BLOCK_SIZE * 2ULL - 1ULL) / (REDUCTION_BLOCK_SIZE * 2ULL);
+    reduce_max_blocks_kernel<<<static_cast<unsigned int>(second_pass_blocks), REDUCTION_BLOCK_SIZE, 0, stream>>>(
+        scratch, slots_and_tmp + kStepStatsScalarCount, blocks);
+    reduce_max_blocks_kernel<<<1U, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+        slots_and_tmp + kStepStatsScalarCount, slots_and_tmp + slot_index, second_pass_blocks);
+}
+
+template <typename Scalar>
+static void reduce_step_stats_impl(
+    Context &ctx,
+    double dt,
+    const DeviceVectorField &rhs_field,
+    fullmag_fdm_step_stats *stats)
+{
+    if (stats == nullptr) {
+        return;
+    }
+
+    const bool can_batch =
+        ctx.cell_count > 0 &&
+        ctx.compute_stream != nullptr &&
+        ctx.compute_ready_event != nullptr &&
+        ctx.compute_done_event != nullptr &&
+        ctx.reduction_scratch != nullptr &&
+        ctx.reduction_scratch_aux != nullptr &&
+        ctx.reduction_scratch_aux_len >= kStepStatsMinScratchLen;
+
+    if (!can_batch) {
+        double e_ex = 0.0;
+        if (ctx.enable_exchange) {
+            ++ctx.endpoint_field_cache.energy_reduction_count;
+            e_ex = reduce_exchange_energy_dispatch<Scalar>(ctx);
+        }
+        ++ctx.endpoint_field_cache.energy_reduction_count;
+        const double e_demag = std::is_same<Scalar, double>::value
+            ? reduce_demag_energy_fp64(ctx)
+            : reduce_demag_energy_fp32(ctx);
+        ++ctx.endpoint_field_cache.energy_reduction_count;
+        const double e_ext = std::is_same<Scalar, double>::value
+            ? reduce_external_energy_fp64(ctx)
+            : reduce_external_energy_fp32(ctx);
+        const double e_aniso = std::is_same<Scalar, double>::value
+            ? reduce_uniaxial_anisotropy_energy_fp64(ctx)
+            : reduce_uniaxial_anisotropy_energy_fp32(ctx);
+        const double e_cubic = std::is_same<Scalar, double>::value
+            ? reduce_cubic_anisotropy_energy_fp64(ctx)
+            : reduce_cubic_anisotropy_energy_fp32(ctx);
+        const double e_dmi = std::is_same<Scalar, double>::value
+            ? reduce_dmi_energy_fp64(ctx)
+            : reduce_dmi_energy_fp32(ctx);
+        const double e_mel = reduce_magnetoelastic_energy<Scalar>(ctx);
+        const double max_h_eff = std::is_same<Scalar, double>::value
+            ? reduce_max_norm_fp64(ctx, ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count)
+            : reduce_max_norm_fp32(ctx, ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count);
+        const double max_h_demag = ctx.enable_demag
+            ? (std::is_same<Scalar, double>::value
+                ? reduce_max_norm_fp64(ctx, ctx.h_demag.x, ctx.h_demag.y, ctx.h_demag.z, ctx.cell_count)
+                : reduce_max_norm_fp32(ctx, ctx.h_demag.x, ctx.h_demag.y, ctx.h_demag.z, ctx.cell_count))
+            : 0.0;
+        const double max_torque = std::is_same<Scalar, double>::value
+            ? reduce_max_cross_norm_fp64(
+                ctx, ctx.m.x, ctx.m.y, ctx.m.z, ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count)
+            : reduce_max_cross_norm_fp32(
+                ctx, ctx.m.x, ctx.m.y, ctx.m.z, ctx.work.x, ctx.work.y, ctx.work.z, ctx.cell_count);
+        const double max_dm_dt = std::is_same<Scalar, double>::value
+            ? reduce_max_norm_fp64(ctx, rhs_field.x, rhs_field.y, rhs_field.z, ctx.cell_count)
+            : reduce_max_norm_fp32(ctx, rhs_field.x, rhs_field.y, rhs_field.z, ctx.cell_count);
+
+        stats->step = ctx.pending_step_count;
+        stats->time_seconds = ctx.pending_time;
+        stats->dt_seconds = dt;
+        stats->exchange_energy_joules = e_ex;
+        stats->demag_energy_joules = e_demag;
+        stats->external_energy_joules = e_ext;
+        stats->anisotropy_energy_joules = e_aniso;
+        stats->cubic_energy_joules = e_cubic;
+        stats->dmi_energy_joules = e_dmi;
+        stats->total_energy_joules = e_ex + e_demag + e_ext + e_aniso + e_cubic + e_dmi + e_mel;
+        stats->max_effective_field_amplitude = max_h_eff;
+        stats->max_demag_field_amplitude = max_h_demag;
+        stats->max_rhs_amplitude = max_dm_dt;
+        stats->max_torque_Apm = max_torque;
+        return;
+    }
+
+    if (!context_begin_compute_stream_work(ctx, "reduce_step_stats")) {
+        return;
+    }
+
+    // Preserve exact endpoint_field_cache energy reduction accounting.
+    if (ctx.enable_exchange) {
+        ++ctx.endpoint_field_cache.energy_reduction_count;
+    }
+    ctx.endpoint_field_cache.energy_reduction_count += 5; // demag, ext, uniaxial, cubic, dmi
+    if (ctx.has_magnetoelastic) {
+        ++ctx.endpoint_field_cache.energy_reduction_count;
+    }
+    cudaStream_t stream = context_compute_stream(ctx);
+    const uint64_t blocks = launch_grid_for(ctx.cell_count);
+    const unsigned int grid_blocks = static_cast<unsigned int>(blocks);
+    double *scratch = ctx.reduction_scratch;
+    double *slots = ctx.reduction_scratch_aux;
+    const double cell_volume = ctx.dx * ctx.dy * ctx.dz;
+    const int has_vf = (ctx.boundary_tier > 0 && ctx.volume_fraction != nullptr) ? 1 : 0;
+
+    bool active[kStepStatsScalarCount] = {};
+    auto block_target = [&](size_t slot_index) -> double * {
+        return blocks == 1 ? (slots + slot_index) : scratch;
+    };
+
+    // Slot 0: exchange energy
+    if (ctx.enable_exchange) {
+        active[0] = true;
+        double *out = block_target(0);
+        if (ctx.boundary_tier >= 2 && ctx.delta_xp != nullptr) {
+            exchange_energy_t1_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+                static_cast<const Scalar *>(ctx.m.x),
+                static_cast<const Scalar *>(ctx.m.y),
+                static_cast<const Scalar *>(ctx.m.z),
+                ctx.active_mask,
+                ctx.volume_fraction,
+                ctx.delta_xp, ctx.delta_xm,
+                ctx.delta_yp, ctx.delta_ym,
+                ctx.delta_zp, ctx.delta_zm,
+                ctx.exchange_face_xp, ctx.exchange_face_yp, ctx.exchange_face_zp,
+                out,
+                static_cast<int>(ctx.nx),
+                static_cast<int>(ctx.ny),
+                static_cast<int>(ctx.nz),
+                ctx.has_active_mask ? 1 : 0,
+                ctx.A,
+                cell_volume,
+                ctx.dx, ctx.dy, ctx.dz,
+                ctx.delta_min,
+                ctx.phi_floor);
+        } else if (ctx.boundary_tier >= 1 && ctx.face_link_xp != nullptr) {
+            exchange_energy_t0_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+                static_cast<const Scalar *>(ctx.m.x),
+                static_cast<const Scalar *>(ctx.m.y),
+                static_cast<const Scalar *>(ctx.m.z),
+                ctx.active_mask,
+                ctx.volume_fraction,
+                ctx.face_link_xp, ctx.face_link_xm,
+                ctx.face_link_yp, ctx.face_link_ym,
+                ctx.face_link_zp, ctx.face_link_zm,
+                ctx.exchange_face_xp, ctx.exchange_face_yp, ctx.exchange_face_zp,
+                out,
+                static_cast<int>(ctx.nx),
+                static_cast<int>(ctx.ny),
+                static_cast<int>(ctx.nz),
+                ctx.has_active_mask ? 1 : 0,
+                ctx.A,
+                cell_volume,
+                ctx.phi_floor,
+                1.0 / (ctx.dx * ctx.dx),
+                1.0 / (ctx.dy * ctx.dy),
+                1.0 / (ctx.dz * ctx.dz));
+        } else {
+            exchange_energy_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+                static_cast<const Scalar *>(ctx.m.x),
+                static_cast<const Scalar *>(ctx.m.y),
+                static_cast<const Scalar *>(ctx.m.z),
+                ctx.active_mask,
+                ctx.exchange_face_xp,
+                ctx.exchange_face_yp,
+                ctx.exchange_face_zp,
+                ctx.volume_fraction,
+                out,
+                static_cast<int>(ctx.nx),
+                static_cast<int>(ctx.ny),
+                static_cast<int>(ctx.nz),
+                ctx.has_active_mask ? 1 : 0,
+                ctx.has_exchange_faces ? 1 : 0,
+                has_vf,
+                ctx.A * cell_volume,
+                cell_volume,
+                1.0 / (ctx.dx * ctx.dx),
+                1.0 / (ctx.dy * ctx.dy),
+                1.0 / (ctx.dz * ctx.dz),
+                ctx.periodic_x ? 1 : 0,
+                ctx.periodic_y ? 1 : 0,
+                ctx.periodic_z ? 1 : 0);
+        }
+        finalize_sum_into_slot(scratch, slots, 0, blocks, stream);
+    }
+
+    // Slot 1: demag energy
+    if (ctx.enable_demag) {
+        active[1] = true;
+        const double coeff = -0.5 * MU0 * (ctx.ms_field ? 1.0 : ctx.Ms) * cell_volume;
+        demag_energy_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            static_cast<const Scalar *>(ctx.m.x),
+            static_cast<const Scalar *>(ctx.m.y),
+            static_cast<const Scalar *>(ctx.m.z),
+            static_cast<const Scalar *>(ctx.h_demag.x),
+            static_cast<const Scalar *>(ctx.h_demag.y),
+            static_cast<const Scalar *>(ctx.h_demag.z),
+            ctx.volume_fraction,
+            ctx.ms_field,
+            block_target(1),
+            ctx.cell_count,
+            has_vf,
+            coeff);
+        finalize_sum_into_slot(scratch, slots, 1, blocks, stream);
+    }
+
+    // Slot 2: external / oersted / regional drive energy
+    const bool has_external_profile =
+        ctx.has_static_external_field_profile || ctx.has_oersted_field;
+    if (ctx.has_external_field || has_external_profile ||
+        ctx.regional_field_drive_count != 0) {
+        active[2] = true;
+        const double coeff = -MU0 * (ctx.ms_field ? 1.0 : ctx.Ms) * cell_volume;
+        const auto *oe_x = has_external_profile ? static_cast<const Scalar *>(ctx.h_oe_static.x) : nullptr;
+        const auto *oe_y = has_external_profile ? static_cast<const Scalar *>(ctx.h_oe_static.y) : nullptr;
+        const auto *oe_z = has_external_profile ? static_cast<const Scalar *>(ctx.h_oe_static.z) : nullptr;
+        external_energy_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            static_cast<const Scalar *>(ctx.m.x),
+            static_cast<const Scalar *>(ctx.m.y),
+            static_cast<const Scalar *>(ctx.m.z),
+            ctx.volume_fraction,
+            ctx.ms_field,
+            block_target(2),
+            ctx.cell_count,
+            has_vf,
+            coeff,
+            ctx.external_field[0],
+            ctx.external_field[1],
+            ctx.external_field[2],
+            oe_x,
+            oe_y,
+            oe_z,
+            ctx.has_static_external_field_profile ? 1.0 : oersted_field_scale(ctx, ctx.current_time),
+            static_cast<const Scalar *>(ctx.regional_field_drive_x),
+            static_cast<const Scalar *>(ctx.regional_field_drive_y),
+            static_cast<const Scalar *>(ctx.regional_field_drive_z),
+            ctx.regional_field_drive_params,
+            ctx.regional_field_drive_points,
+            context_regional_field_drive_host_multipliers(ctx, ctx.current_time),
+            ctx.regional_field_drive_count,
+            ctx.cell_count,
+            ctx.current_time);
+        finalize_sum_into_slot(scratch, slots, 2, blocks, stream);
+    }
+
+    // Slot 3: uniaxial anisotropy energy
+    if (ctx.has_uniaxial_anisotropy) {
+        active[3] = true;
+        uniaxial_anisotropy_energy_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            static_cast<const Scalar *>(ctx.m.x),
+            static_cast<const Scalar *>(ctx.m.y),
+            static_cast<const Scalar *>(ctx.m.z),
+            ctx.volume_fraction,
+            block_target(3),
+            ctx.cell_count,
+            has_vf,
+            -cell_volume,
+            ctx.Ku1,
+            ctx.Ku2,
+            ctx.anisU[0],
+            ctx.anisU[1],
+            ctx.anisU[2],
+            ctx.ku1_field,
+            ctx.ku2_field);
+        finalize_sum_into_slot(scratch, slots, 3, blocks, stream);
+    }
+
+    // Slot 4: cubic anisotropy energy
+    if (ctx.has_cubic_anisotropy) {
+        active[4] = true;
+        cubic_anisotropy_energy_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            static_cast<const Scalar *>(ctx.m.x),
+            static_cast<const Scalar *>(ctx.m.y),
+            static_cast<const Scalar *>(ctx.m.z),
+            ctx.volume_fraction,
+            block_target(4),
+            ctx.cell_count,
+            has_vf,
+            cell_volume,
+            ctx.Kc1, ctx.Kc2, ctx.Kc3,
+            ctx.cubic_axis1[0], ctx.cubic_axis1[1], ctx.cubic_axis1[2],
+            ctx.cubic_axis2[0], ctx.cubic_axis2[1], ctx.cubic_axis2[2],
+            ctx.kc1_field, ctx.kc2_field, ctx.kc3_field);
+        finalize_sum_into_slot(scratch, slots, 4, blocks, stream);
+    }
+
+    // Slot 5: DMI energy
+    if (ctx.has_interfacial_dmi || ctx.has_rotated_interfacial_dmi || ctx.has_bulk_dmi) {
+        active[5] = true;
+        dmi_energy_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            static_cast<const Scalar *>(ctx.m.x),
+            static_cast<const Scalar *>(ctx.m.y),
+            static_cast<const Scalar *>(ctx.m.z),
+            block_target(5),
+            ctx.cell_count,
+            cell_volume,
+            ctx.has_interfacial_dmi ? 1 : 0,
+            ctx.has_rotated_interfacial_dmi ? 1 : 0,
+            ctx.has_bulk_dmi ? 1 : 0,
+            ctx.D_interfacial, ctx.D_rotated_interfacial, ctx.D_bulk,
+            static_cast<int>(ctx.nx), static_cast<int>(ctx.ny), static_cast<int>(ctx.nz),
+            ctx.periodic_x ? 1 : 0, ctx.periodic_y ? 1 : 0, ctx.periodic_z ? 1 : 0,
+            0.5 / ctx.dx, 0.5 / ctx.dy, 0.5 / ctx.dz,
+            ctx.A,
+            ctx.active_mask, ctx.has_active_mask ? 1 : 0);
+        finalize_sum_into_slot(scratch, slots, 5, blocks, stream);
+    }
+
+    // Slot 6: magnetoelastic energy
+    if (ctx.has_magnetoelastic) {
+        active[6] = true;
+        magnetoelastic_energy_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            static_cast<const Scalar *>(ctx.m.x),
+            static_cast<const Scalar *>(ctx.m.y),
+            static_cast<const Scalar *>(ctx.m.z),
+            ctx.active_mask,
+            ctx.volume_fraction,
+            block_target(6),
+            ctx.cell_count,
+            ctx.has_active_mask ? 1 : 0,
+            has_vf,
+            cell_volume,
+            ctx.mel_b1,
+            ctx.mel_b2,
+            ctx.mel_strain[0], ctx.mel_strain[1], ctx.mel_strain[2],
+            0.5 * ctx.mel_strain[3], 0.5 * ctx.mel_strain[4], 0.5 * ctx.mel_strain[5]);
+        finalize_sum_into_slot(scratch, slots, 6, blocks, stream);
+    }
+
+    // Slot 7: max |H_eff|^2
+    active[7] = true;
+    vector_max_norm_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+        static_cast<const Scalar *>(ctx.work.x),
+        static_cast<const Scalar *>(ctx.work.y),
+        static_cast<const Scalar *>(ctx.work.z),
+        block_target(7),
+        ctx.cell_count);
+    finalize_max_into_slot(scratch, slots, 7, blocks, stream);
+
+    // Slot 8: max |H_demag|^2
+    if (ctx.enable_demag) {
+        active[8] = true;
+        vector_max_norm_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            static_cast<const Scalar *>(ctx.h_demag.x),
+            static_cast<const Scalar *>(ctx.h_demag.y),
+            static_cast<const Scalar *>(ctx.h_demag.z),
+            block_target(8),
+            ctx.cell_count);
+        finalize_max_into_slot(scratch, slots, 8, blocks, stream);
+    }
+
+    // Slot 9: max |m x H_eff|^2
+    active[9] = true;
+    cross_max_norm_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+        static_cast<const Scalar *>(ctx.m.x),
+        static_cast<const Scalar *>(ctx.m.y),
+        static_cast<const Scalar *>(ctx.m.z),
+        static_cast<const Scalar *>(ctx.work.x),
+        static_cast<const Scalar *>(ctx.work.y),
+        static_cast<const Scalar *>(ctx.work.z),
+        ctx.active_mask,
+        ctx.frozen_mask,
+        ctx.has_active_mask ? 1 : 0,
+        ctx.has_frozen_mask ? 1 : 0,
+        block_target(9),
+        ctx.cell_count);
+    finalize_max_into_slot(scratch, slots, 9, blocks, stream);
+
+    // Slot 10: max |dm/dt|^2
+    active[10] = true;
+    vector_max_norm_blocks_kernel<<<grid_blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+        static_cast<const Scalar *>(rhs_field.x),
+        static_cast<const Scalar *>(rhs_field.y),
+        static_cast<const Scalar *>(rhs_field.z),
+        block_target(10),
+        ctx.cell_count);
+    finalize_max_into_slot(scratch, slots, 10, blocks, stream);
+
+    double host_scalars[kStepStatsScalarCount] = {};
+    constexpr size_t copy_bytes = kStepStatsScalarCount * sizeof(double);
+    auto &staging = pinned_reduction_staging();
+    double *pinned = staging.acquire();
+    double *dst_host = pinned != nullptr ? pinned : host_scalars;
+    cudaError_t err = cudaMemcpyAsync(dst_host, slots, copy_bytes, cudaMemcpyDeviceToHost, stream);
+    if (err != cudaSuccess && pinned != nullptr) {
+        (void)cudaGetLastError();
+        staging.invalidate();
+        pinned = nullptr;
+        err = cudaMemcpyAsync(host_scalars, slots, copy_bytes, cudaMemcpyDeviceToHost, stream);
+    }
+    if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(stream);
+    }
+    if (err == cudaSuccess && pinned != nullptr) {
+        std::memcpy(host_scalars, pinned, copy_bytes);
+    }
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, "reduce_step_stats", err);
+        context_end_compute_stream_work(ctx, "reduce_step_stats");
+        return;
+    }
+    fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_REDUCTION);
+    if (fullmag_fdm_solver_phase_active(*ctx.execution_receipt)) {
+        fullmag_fdm_record_control_scalar_d2h(ctx, copy_bytes);
+        fullmag_fdm_record_control_scalar_host_sync(ctx);
+    }
+    context_end_compute_stream_work(ctx, "reduce_step_stats");
+
+    const double e_ex = active[0] ? host_scalars[0] : 0.0;
+    const double e_demag = active[1] ? host_scalars[1] : 0.0;
+    const double e_ext = active[2] ? host_scalars[2] : 0.0;
+    const double e_aniso = active[3] ? host_scalars[3] : 0.0;
+    const double e_cubic = active[4] ? host_scalars[4] : 0.0;
+    const double e_dmi = active[5] ? host_scalars[5] : 0.0;
+    const double e_mel = active[6] ? host_scalars[6] : 0.0;
+
+    stats->step = ctx.pending_step_count;
+    stats->time_seconds = ctx.pending_time;
+    stats->dt_seconds = dt;
+    stats->exchange_energy_joules = e_ex;
+    stats->demag_energy_joules = e_demag;
+    stats->external_energy_joules = e_ext;
+    stats->anisotropy_energy_joules = e_aniso;
+    stats->cubic_energy_joules = e_cubic;
+    stats->dmi_energy_joules = e_dmi;
+    stats->total_energy_joules = e_ex + e_demag + e_ext + e_aniso + e_cubic + e_dmi + e_mel;
+    stats->max_effective_field_amplitude = std::sqrt(host_scalars[7]);
+    stats->max_demag_field_amplitude = active[8] ? std::sqrt(host_scalars[8]) : 0.0;
+    stats->max_torque_Apm = std::sqrt(host_scalars[9]);
+    stats->max_rhs_amplitude = std::sqrt(host_scalars[10]);
+}
+
+void reduce_step_stats_fp64(
+    Context &ctx,
+    double dt,
+    const DeviceVectorField &rhs_field,
+    fullmag_fdm_step_stats *stats)
+{
+    reduce_step_stats_impl<double>(ctx, dt, rhs_field, stats);
+}
+
+void reduce_step_stats_fp32(
+    Context &ctx,
+    double dt,
+    const DeviceVectorField &rhs_field,
+    fullmag_fdm_step_stats *stats)
+{
+    reduce_step_stats_impl<float>(ctx, dt, rhs_field, stats);
 }
 
 } // namespace fdm

@@ -17,6 +17,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace fullmag {
 namespace fdm {
@@ -31,6 +32,115 @@ constexpr int SCALAR_COUNT = static_cast<int>(FULLMAG_FDM_SINGLE_LAYER_BB_SCALAR
 constexpr double MU0 = 4.0 * kFullmagPi * 1e-7;
 
 static_assert(SCALAR_COUNT == 22, "single-layer BB scalar pack layout mismatch");
+
+struct PinnedBbScalarStaging {
+    double *host = nullptr;
+    bool alloc_attempted = false;
+
+    ~PinnedBbScalarStaging() {
+        if (host != nullptr) {
+            if (cudaFreeHost(host) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            host = nullptr;
+        }
+    }
+
+    double *acquire() {
+        if (!alloc_attempted) {
+            alloc_attempted = true;
+            void *ptr = nullptr;
+            if (cudaHostAlloc(
+                    &ptr,
+                    static_cast<size_t>(SCALAR_COUNT) * sizeof(double),
+                    cudaHostAllocPortable) == cudaSuccess) {
+                host = static_cast<double *>(ptr);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        return host;
+    }
+
+    void invalidate() {
+        if (host != nullptr) {
+            if (cudaFreeHost(host) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            host = nullptr;
+        }
+        alloc_attempted = false;
+    }
+};
+
+PinnedBbScalarStaging &pinned_bb_scalar_staging() {
+    thread_local PinnedBbScalarStaging staging;
+    return staging;
+}
+
+bool readback_bb_scalars_pinned(
+    Context &ctx,
+    const double *device_scalars,
+    double *host_out,
+    size_t copy_bytes,
+    cudaStream_t producer_stream,
+    const char *operation)
+{
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, operation, err);
+        return false;
+    }
+    const bool use_compute_stream =
+        ctx.compute_stream != nullptr &&
+        ctx.compute_ready_event != nullptr &&
+        ctx.compute_done_event != nullptr;
+    if (use_compute_stream && !context_begin_compute_stream_work(ctx, operation)) {
+        return false;
+    }
+    const cudaStream_t copy_stream = use_compute_stream
+        ? context_compute_stream(ctx)
+        : producer_stream;
+
+    auto &staging = pinned_bb_scalar_staging();
+    const bool can_stage_pinned =
+        copy_bytes <= static_cast<size_t>(SCALAR_COUNT) * sizeof(double);
+    double *pinned = can_stage_pinned ? staging.acquire() : nullptr;
+    double *dst_host = pinned != nullptr ? pinned : host_out;
+    err = fullmag_fdm_receipt_cuda_memcpy_async(
+        ctx,
+        dst_host,
+        device_scalars,
+        copy_bytes,
+        cudaMemcpyDeviceToHost,
+        copy_stream);
+    if (err != cudaSuccess && pinned != nullptr) {
+        (void)cudaGetLastError();
+        staging.invalidate();
+        pinned = nullptr;
+        err = fullmag_fdm_receipt_cuda_memcpy_async(
+            ctx,
+            host_out,
+            device_scalars,
+            copy_bytes,
+            cudaMemcpyDeviceToHost,
+            copy_stream);
+    }
+    if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(copy_stream);
+    }
+    if (err == cudaSuccess && pinned != nullptr) {
+        std::memcpy(host_out, pinned, copy_bytes);
+    }
+    if (use_compute_stream) {
+        context_end_compute_stream_work(ctx, operation);
+    }
+    if (err != cudaSuccess) {
+        set_cuda_error(ctx, operation, err);
+        return false;
+    }
+    return true;
+}
 
 struct Vec3 {
     double x;
@@ -987,21 +1097,13 @@ bool run_single_layer_bb_typed(
             blocks);
 
         double trial_status[2] = {0.0, 0.0};
-        cudaError_t err = cudaGetLastError();
-        if (err == cudaSuccess) {
-            err = fullmag_fdm_receipt_cuda_memcpy_async(
+        if (!readback_bb_scalars_pinned(
                 ctx,
-                trial_status,
                 ctx.single_layer_bb_scalars,
+                trial_status,
                 sizeof(trial_status),
-                cudaMemcpyDeviceToHost,
-                stream);
-        }
-        if (err == cudaSuccess) {
-            err = cudaStreamSynchronize(stream);
-        }
-        if (err != cudaSuccess) {
-            set_cuda_error(ctx, "resident single-layer BB trial reduction", err);
+                stream,
+                "resident single-layer BB trial reduction")) {
             return false;
         }
         for (uint64_t k = 0; k < count; ++k) {
@@ -1051,22 +1153,14 @@ bool run_single_layer_bb_typed(
         ctx.single_layer_bb_scalars,
         blocks);
 
-    cudaError_t err = cudaGetLastError();
     const size_t copy_bytes = static_cast<size_t>(SCALAR_COUNT) * sizeof(double);
-    if (err == cudaSuccess) {
-        err = fullmag_fdm_receipt_cuda_memcpy_async(
+    if (!readback_bb_scalars_pinned(
             ctx,
-            out,
             ctx.single_layer_bb_scalars,
+            out,
             copy_bytes,
-            cudaMemcpyDeviceToHost,
-            stream);
-    }
-    if (err == cudaSuccess) {
-        err = cudaStreamSynchronize(stream);
-    }
-    if (err != cudaSuccess) {
-        set_cuda_error(ctx, "resident single-layer BB scalar reduction", err);
+            stream,
+            "resident single-layer BB scalar reduction")) {
         return false;
     }
     ++ctx.endpoint_field_cache.energy_reduction_count;

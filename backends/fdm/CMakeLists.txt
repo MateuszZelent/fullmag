@@ -847,7 +847,10 @@ if(FULLMAG_ENABLE_CUDA)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
     target_link_libraries(fdm_gpu_m1_transport_llg_stage_v1_contract PRIVATE
-        fullmag_fdm CUDA::cudart
+        fullmag_fdm CUDA::cudart CUDA::cufft
+    )
+    target_compile_definitions(fdm_gpu_m1_transport_llg_stage_v1_contract PRIVATE
+        FULLMAG_HAS_CUDA=1
     )
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(fdm_gpu_m1_transport_llg_stage_v1_contract PRIVATE
@@ -958,6 +961,18 @@ if(FULLMAG_ENABLE_CUDA)
     target_link_libraries(fdm_stats_dt_cuda_runtime_contract PRIVATE fullmag_fdm)
     add_test(NAME fdm_stats_dt_cuda_runtime_contract
         COMMAND fdm_stats_dt_cuda_runtime_contract)
+
+    add_executable(fdm_p0_audit_regression_cuda_runtime
+        tests/p0_audit_regression_cuda_runtime.cpp)
+    target_include_directories(fdm_p0_audit_regression_cuda_runtime PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(fdm_p0_audit_regression_cuda_runtime PRIVATE
+        fullmag_fdm CUDA::cudart CUDA::cufft)
+    target_compile_definitions(fdm_p0_audit_regression_cuda_runtime PRIVATE
+        FULLMAG_HAS_CUDA=1)
+    add_test(NAME fdm_p0_audit_regression_cuda_runtime
+        COMMAND fdm_p0_audit_regression_cuda_runtime)
 
     add_executable(local_pipeline_fusion_cuda_contract
         tests/local_pipeline_fusion_cuda_contract.cu)

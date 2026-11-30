@@ -44,12 +44,15 @@ struct FemRelaxationRuntimeState {
     uint64_t accepted_steps = 0;
     AcceptedEnergyProof accepted_energy_proof;
     std::vector<double> nonlinear_cg_direction;
+    std::vector<double> tangent_plane_prev_direction_xyz;
     mfem::SparseMatrix *exchange_mass_preconditioner = nullptr;
     const mfem::SparseMatrix *exchange_mass_preconditioner_mass = nullptr;
     const mfem::SparseMatrix *exchange_mass_preconditioner_exchange = nullptr;
     double exchange_mass_preconditioner_weight = 0.0;
     int exchange_mass_preconditioner_height = 0;
     int exchange_mass_preconditioner_width = 0;
+    std::vector<double> exchange_mass_preconditioner_mass_values;
+    std::vector<double> exchange_mass_preconditioner_exchange_values;
     bool cached_current_stats_valid = false;
     uint64_t cached_current_stats_step = 0;
     double cached_current_stats_time = 0.0;

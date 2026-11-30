@@ -10,6 +10,7 @@
 #include "context.hpp"
 #include "cpu/mfem/runtime/mfem_context.hpp"
 #include "gpu/cuda/demag_poisson/poisson.hpp"
+#include "gpu/cuda/interactions/dmi/dmi_csr_operator.hpp"
 #include "gpu/cuda/reductions/object_average.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 #include "gpu/cuda/interactions/zeeman/regional_field_kernels.cuh"
@@ -22,9 +23,7 @@ namespace fullmag::fem {
 
 bool gpu_state_requires_tetrahedral_mesh_geometry(const Context &ctx)
 {
-    return ctx.dmi.interfacial_enabled || ctx.dmi.rotated_interfacial_enabled ||
-        ctx.dmi.bulk_enabled ||
-        ctx.stt.zhang_li_enabled;
+    return ctx.stt.zhang_li_enabled;
 }
 
 namespace {
@@ -148,16 +147,21 @@ bool initialize_context_gpu_state(Context &ctx, std::string &error) {
             error)) {
         return gpu_bootstrap_failed(ctx, error);
     }
-    // The executable planner currently allows one direct spin-torque module
-    // at a time, so the shared node-mask device slot carries either the
-    // Slonczewski target or the prescribed-SOT target.
-    const auto &direct_torque_target_mask = !ctx.sot.active_node_mask.empty()
-        ? ctx.sot.active_node_mask
-        : ctx.stt.active_node_mask;
+    // Keep Slonczewski STT and prescribed SOT target-node masks in independent
+    // device slots so enabling both modules never aliases one mask onto the
+    // other.
     if (!gpu_state_upload_stt_target_mask(
             ctx.gpu_state.device,
-            direct_torque_target_mask.empty() ? nullptr : direct_torque_target_mask.data(),
-            static_cast<uint64_t>(direct_torque_target_mask.size()),
+            ctx.stt.active_node_mask.empty() ? nullptr : ctx.stt.active_node_mask.data(),
+            static_cast<uint64_t>(ctx.stt.active_node_mask.size()),
+            ctx.transfer_audit.audit,
+            error)) {
+        return gpu_bootstrap_failed(ctx, error);
+    }
+    if (!gpu_state_upload_sot_target_mask(
+            ctx.gpu_state.device,
+            ctx.sot.active_node_mask.empty() ? nullptr : ctx.sot.active_node_mask.data(),
+            static_cast<uint64_t>(ctx.sot.active_node_mask.size()),
             ctx.transfer_audit.audit,
             error)) {
         return gpu_bootstrap_failed(ctx, error);
@@ -224,6 +228,9 @@ bool initialize_context_gpu_state(Context &ctx, std::string &error) {
     }
 #if FULLMAG_HAS_MFEM_STACK
     if (!context_upload_mfem_exchange_to_gpu_state(ctx, error)) {
+        return gpu_bootstrap_failed(ctx, error);
+    }
+    if (!context_upload_mfem_dmi_to_gpu_state(ctx, error)) {
         return gpu_bootstrap_failed(ctx, error);
     }
     if (!gpu_demag_poisson_initialize(ctx, error)) {

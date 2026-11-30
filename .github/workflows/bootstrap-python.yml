@@ -66,6 +66,9 @@ jobs:
           python -m pip install 'pytest>=9,<10'
           python -m pip install -e 'packages/fullmag-py[meshing,figures]'
 
+      - name: Run MuMax3 Zarr field-state input regressions
+        run: python -B -m pytest -q packages/fullmag-py/tests/test_zarr_state_layouts.py
+
       - name: Verify optimized regional convergence gate
         run: |
           python -B -m unittest discover -s scripts/benchmarks -p test_regional_fdm_fem_convergence.py -v

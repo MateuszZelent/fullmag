@@ -246,6 +246,11 @@ Reguły dla tego drzewa:
 - Jeśli plik źródłowy jest za duży, dzielimy go wewnątrz tego samego natywnego
   właściciela backendu, zanim przeniesiemy odpowiedzialność do innego języka
   albo warstwy.
+- **Własność podsystemów wielowarstwowego MTJ (ADR 0088, ADR 0089, `mtj-dynamics-runtime-contract-v1.md`):**
+  - Produkcja wielowarstwowego FDM (interlayer exchange $J_1/J_2$, exchange bias, iPMA/VCMA, FVM transport tunelowy ze zmiennym $dz$, interfejsowe STT z dynamicznym $\mathbf{m}_{\mathrm{RL}}$, superpozycja Oersteda) żyje w `backends/fdm/{cpu,gpu/cuda}/{interactions,transport,observables}/`; `crates/fullmag-engine/` pozostaje wyłącznie wyrocznią referencyjną CPU.
+  - Produkcja FEM CPU dla bariery MgO (broken-$H^1$ subdomain-$P_1$ Robin jump, `Formulation 2A`) oraz sprzężeń interfejsowych żyje w `backends/fem/cpu/mfem/{interactions,transport,mesh,observables}/`; produkcja FEM GPU otrzymuje dedykowane drzewo `backends/fem/gpu/cuda/transport/` oraz moduły w `backends/fem/gpu/cuda/{interactions,mesh,observables}/` z zakazem cichego fallbacku CPU.
+  - Natywny solver obwodu zewnętrznego DAE (4T, 2T+FL, series rectenna, bias tee) wywoływany w każdym etapie RK żyje w `backends/fdm/core/circuit_network.*` oraz `backends/fem/core/circuit_network.*` ze wspólnym C11 ABI (`fullmag_mtj_circuit_desc_v1`); `crates/fullmag-runner/` zachowuje wyłącznie orkiestrację, walidację ABI, artefakty i provenance.
+  - `backends/fem/include/context.hpp::Context` przyjmuje wyłącznie typowane uchwyty stanów podsystemów (`InterlayerExchangeRuntimeState`, `ExchangeBiasRuntimeState`, `InterfacialAnisotropyRuntimeState`, `TunnelTransportRuntimeState`, `ExternalCircuitRuntimeState`); `backends/fem/src/mfem_bridge.cpp` pozostaje pustą/cienką fasadą bez fizyki.
 
 ## 7. Architektura FEM
 

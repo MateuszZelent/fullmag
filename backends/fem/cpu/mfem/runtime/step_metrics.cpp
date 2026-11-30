@@ -274,8 +274,12 @@ void fill_common_step_metrics(
 #endif
 
     stats.external_energy_joules = zeeman_energy_from_field(ctx, ctx.state.m_xyz);
-    materialize_regional_field_drive(ctx, ctx.state.current_time);
-    stats.drive_energy_joules = regional_field_drive_energy(ctx, ctx.state.m_xyz);
+    if (ctx.zeeman.regional_drives.empty()) {
+        stats.drive_energy_joules = 0.0;
+    } else {
+        materialize_regional_field_drive(ctx, ctx.state.current_time);
+        stats.drive_energy_joules = regional_field_drive_energy(ctx, ctx.state.m_xyz);
+    }
     stats.anisotropy_energy_joules = ctx.anisotropy.energy_joules;
     stats.dmi_energy_joules = ctx.dmi.energy_joules;
     stats.magnetoelastic_energy_joules = ctx.magnetoelastic.energy_joules;
