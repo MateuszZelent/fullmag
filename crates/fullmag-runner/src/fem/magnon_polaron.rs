@@ -840,6 +840,85 @@ fn build_fem_plan_from_eigen(plan: &FemEigenPlanIR, use_gpu: bool) -> FemPlanIR 
     }
 }
 
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn tet4_volume_m3(nodes: &[[f64; 3]], i0: u32, i1: u32, i2: u32, i3: u32) -> f64 {
+    let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+        nodes.get(i0 as usize),
+        nodes.get(i1 as usize),
+        nodes.get(i2 as usize),
+        nodes.get(i3 as usize),
+    ) else {
+        return 0.0;
+    };
+    let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let b = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+    let c = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+    let cx = b[1] * c[2] - b[2] * c[1];
+    let cy = b[2] * c[0] - b[0] * c[2];
+    let cz = b[0] * c[1] - b[1] * c[0];
+    ((a[0] * cx + a[1] * cy + a[2] * cz).abs()) / 6.0
+}
+
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn fem_active_physical_volume_m3(mesh: &MeshIR, mesh_parts: &[fullmag_ir::FemMeshPartIR]) -> f64 {
+    let mut air_markers = std::collections::HashSet::new();
+    air_markers.insert(0u32);
+    let mut air_ranges: Vec<(usize, usize)> = Vec::new();
+    for part in mesh_parts {
+        if part.role == fullmag_ir::FemMeshPartRole::Air {
+            match &part.element_selector {
+                fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
+                    air_markers.extend(markers.iter().copied());
+                }
+                fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                    let s = *start as usize;
+                    air_ranges.push((s, s.saturating_add(*count as usize)));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut vol_m3 = 0.0_f64;
+    for (cell_idx, cell) in mesh.cells.iter().enumerate() {
+        let is_air_range = air_ranges
+            .iter()
+            .any(|&(s, e)| cell_idx >= s && cell_idx < e);
+        if is_air_range {
+            continue;
+        }
+        if let Some(&marker) = mesh.element_markers.get(cell_idx) {
+            if air_markers.contains(&marker) {
+                continue;
+            }
+        }
+        let v = cell.nodes;
+        vol_m3 += match cell.cell_type {
+            fullmag_ir::FemCellTypeIR::Tet4 if v.len() == 4 => {
+                tet4_volume_m3(&mesh.nodes, v[0], v[1], v[2], v[3])
+            }
+            fullmag_ir::FemCellTypeIR::Pyramid5 if v.len() == 5 => {
+                tet4_volume_m3(&mesh.nodes, v[0], v[1], v[2], v[4])
+                    + tet4_volume_m3(&mesh.nodes, v[0], v[2], v[3], v[4])
+            }
+            fullmag_ir::FemCellTypeIR::Prism6 if v.len() == 6 => {
+                tet4_volume_m3(&mesh.nodes, v[0], v[1], v[2], v[3])
+                    + tet4_volume_m3(&mesh.nodes, v[1], v[2], v[3], v[5])
+                    + tet4_volume_m3(&mesh.nodes, v[1], v[3], v[4], v[5])
+            }
+            fullmag_ir::FemCellTypeIR::Hex8 if v.len() == 8 => {
+                tet4_volume_m3(&mesh.nodes, v[0], v[1], v[2], v[4])
+                    + tet4_volume_m3(&mesh.nodes, v[1], v[2], v[4], v[6])
+                    + tet4_volume_m3(&mesh.nodes, v[1], v[4], v[5], v[6])
+                    + tet4_volume_m3(&mesh.nodes, v[0], v[2], v[3], v[4])
+                    + tet4_volume_m3(&mesh.nodes, v[2], v[3], v[4], v[7])
+                    + tet4_volume_m3(&mesh.nodes, v[2], v[4], v[6], v[7])
+            }
+            _ => 0.0,
+        };
+    }
+    vol_m3
+}
+
 /// Execute coupled magnetoelastic FEM `FrequencyResponse` on FEM CPU (`oneMKL PARDISO mtype=13`)
 /// or FEM GPU (complex `cuDSS` `CUDSS_C_64F`).
 pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
@@ -989,11 +1068,17 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
 
         let mut sweep_points = Vec::with_capacity(plan.frequencies_hz.values_hz.len());
         let mut point_paths = Vec::with_capacity(plan.frequencies_hz.values_hz.len());
+        let active_volume_m3 = fem_active_physical_volume_m3(&plan.mesh, &plan.mesh_parts);
 
         for (fi, &freq_hz) in plan.frequencies_hz.values_hz.iter().enumerate() {
             let omega = resp.omega_re_rad_s[fi];
             let max_res = resp.max_block_residual[fi];
             let p_abs = resp.absorbed_power_w[fi];
+            let p_abs_density = if active_volume_m3 > 0.0 {
+                p_abs / active_volume_m3
+            } else {
+                0.0
+            };
             let disp_amp = resp.disp_amplitude_m[fi];
             let mean_u_re = [
                 resp.mean_delta_u_re_im[6 * fi],
@@ -1031,7 +1116,8 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                 "m_complex": m_complex,
                 "response_amplitude": max_m_amp,
                 "absorbed_power_w": p_abs,
-                "absorbed_power_density": p_abs,
+                "absorbed_power_density": p_abs_density,
+                "active_volume_m3": active_volume_m3,
                 "displacement_amplitude_m": disp_amp,
                 "mean_delta_u_real_m": mean_u_re,
                 "mean_delta_u_imag_m": mean_u_im,
@@ -1066,9 +1152,11 @@ pub(crate) fn execute_fem_coupled_magnon_polaron_frequency_response(
                 "frequency": "Hz",
                 "angular_frequency": "rad/s",
                 "displacement": "m",
-                "absorbed_power": "W"
+                "absorbed_power": "W",
+                "absorbed_power_density": "W/m^3"
             },
             "coupled_mechanics": true,
+            "active_volume_m3": active_volume_m3,
             "point_count": sweep_points.len(),
             "points": sweep_points,
         });

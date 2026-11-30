@@ -592,10 +592,9 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
 
         s_list, l_list, j_list = [], [], []
         for mf, vf in zip(m_fr, v_fr):
-            # S_spin = -(Ms / gamma) * sum(m) * vc  (check both sign conventions: in LLG dm/dt = -gamma0 m x H, dS/dt = +tau_mag!)
-            # Wait: check sign directly! For dm/dt = -gamma * mu0 * (m x H) = -gamma * (m x B),
-            # since tau_mag = M x B = Ms * (m x B), d(Ms*m / gamma)/dt = -tau_mag -> d(-Ms*m/gamma)/dt = +tau_mag!
-            # Mechanical lattice receives -tau_mag -> dL_lat/dt = -tau_mag -> d(L_lat + S_spin)/dt = 0 with S_spin = -(Ms/gamma)*int m dV!
+            # Under LLG dm/dt = -gamma * (m x B), magnetic torque tau_mag = M x B satisfies
+            # dS_spin/dt = +tau_mag with S_spin = -(Ms / gamma) * integral(m dV), while the
+            # mechanical lattice receives -tau_mag, giving d(L_lat + S_spin)/dt = 0.
             s_vec = -(MS / GAMMA_GYRO) * vc * np.sum(mf, axis=0)
             l_vec = RHO * vc * np.sum(np.cross(r_flat, vf), axis=0)
             s_list.append(s_vec)

@@ -2864,13 +2864,6 @@ pub(crate) fn field_only_plan_not_executable_as_llg() -> RunError {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn fdm_coupled_spectral_pending_task14() -> RunError {
-    RunError {
-        message: "UnsupportedCapability(\"fdm_coupled_spectral_pending_task14\"): coupled FDM eigenmodes / frequency_response runtime execution is pending Task 14".to_string(),
-    }
-}
-
 pub fn fdm_bidirectional_mechanics_pending_error() -> RunError {
     RunError {
         message: "UnsupportedCapability(\"fdm_bidirectional_mechanics_pending_task7_task8_task9\"): bidirectional FDM magnetoelastic elastodynamics / quasistatic runtime execution is pending Tasks 7-9".to_string(),
