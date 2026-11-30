@@ -13,7 +13,8 @@ pub use oracle::constant_z_field_llg_from_positive_x;
 
 pub use cpu::fft::{
     compute_newell_kernel_spectra, compute_newell_kernel_spectra_thin_film_2d,
-    compute_periodic_newell_kernel_spectra, DemagKernelSpectra, FftWorkspace,
+    compute_periodic_newell_kernel_spectra, try_compute_periodic_newell_kernel_spectra,
+    DemagKernelSpectra, FftWorkspace,
     FftWorkspaceTelemetry, FDM_FFT_WORKSPACE_TELEMETRY_SCHEMA_VERSION,
 };
 

@@ -1641,11 +1641,6 @@ impl ExchangeLlgProblem {
             .collect()
     }
 
-    pub(crate) fn llg_rhs_from_vectors(&self, magnetization: &[Vector3]) -> Vec<Vector3> {
-        let mut ws = self.create_workspace();
-        self.llg_rhs_from_vectors_ws(magnetization, &mut ws)
-    }
-
     pub(crate) fn llg_rhs_from_vectors_ws(
         &self,
         magnetization: &[Vector3],

@@ -192,6 +192,11 @@ $$\tilde{N}_{\alpha\beta}[\Delta r] =
 $p_i = 2 N_i$ (open).  The kernel-building loop iterates over image
 indices only for periodic axes.
 
+
+For one magnetic cell across the thickness with open $z$, see
+[stable single-layer dipolar images](0601-single-layer-dipolar-images.md)
+for the centred finite-image sum and its CPU/CUDA realization.
+
 #### 3.1.5 CUDA backend
 
 Same neighbor policy and demag padding changes via C ABI.  The CUDA exchange

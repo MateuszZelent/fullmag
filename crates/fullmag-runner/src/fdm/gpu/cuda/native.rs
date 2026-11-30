@@ -2190,7 +2190,7 @@ impl NativeFdmBackend {
             } else if let fullmag_engine::FdmDemagBoundary::PeriodicTruncatedImages { image_counts } =
                 resolved_demag_boundary
             {
-                Some(fullmag_engine::compute_periodic_newell_kernel_spectra(
+                Some(fullmag_engine::try_compute_periodic_newell_kernel_spectra(
                     plan.grid.cells[0] as usize,
                     plan.grid.cells[1] as usize,
                     plan.grid.cells[2] as usize,
@@ -2202,7 +2202,8 @@ impl NativeFdmBackend {
                         .map(|pbc| [pbc.is_periodic(0), pbc.is_periodic(1), pbc.is_periodic(2)])
                         .unwrap_or([false, false, false]),
                     image_counts,
-                ))
+                )
+                .map_err(|message| RunError { message })?)
             } else if demag_nz == 1 {
                 Some(fullmag_engine::compute_newell_kernel_spectra_thin_film_2d(
                     plan.grid.cells[0] as usize,

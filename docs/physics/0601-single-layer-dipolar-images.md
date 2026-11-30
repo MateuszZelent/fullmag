@@ -1,28 +1,33 @@
 # Stable FDM demagnetizing images for a single magnetic layer
 
 - Status: numerical correction under validation
-- Last updated: 2026-11-23
+- Last updated: 2026-11-30
 - Physical boundary contract: [Periodic boundary conditions](0600-periodic-boundary-conditions.md)
 
 (single-layer-dipolar-problem-statement)=
 ## 1. Problem statement
 
-A magnetic cell layer can be periodic along one in-plane axis while
-the transverse direction and thickness remain open. The requested
-finite replica count applies to dipolar coupling and is distinct
-from the local exchange wrapping. The Gruszecki Fig. 4b control
-has a 500 × 800 × 1 mesh, 20 nm cubic cells and 32 images of the
-10 µm period on each side.
+A magnetic cell layer can be periodic along one or both in-plane axes
+with an open thickness direction. Each periodic axis has a finite
+dipolar replica count. Local exchange uses its own wrapping policy.
+The Gruszecki Fig. 4b control has a 500 × 800 × 1 mesh, 20 nm cubic
+cells and 32 images of the 10 µm period on each side. The Fig. 2a
+dispersion control uses a 20 nm layer periodic in both in-plane axes.
 
 (single-layer-dipolar-governing-equations)=
 ## 2. Physical model
 
 For a grid lag r, normalize the Newell tensor N by the destination
-cell volume and sum the requested source images. With p a periodic
-axis, L_p = N_p h_p, and I the image count, the discrete tensor is
+cell volume. Use the nearest signed lag along each periodic axis.
+Let the set of periodic in-plane axes be $\mathcal{P}$. For each
+$p \in \mathcal{P}$, the period is $L_p=N_p h_p$ and the image count
+per side is $I_p$.
 ```{math}
 :label: eq-single-layer-images
-N^{P}_{ij}(\mathbf{r}) = \sum_{n=-I}^{I} N_{ij}(\mathbf{r}+nL_p\hat{\mathbf{e}}_p), \qquad \mathbf{H}_d = -N^{P} * \mathbf{M}.
+N^{P}_{ij}(\mathbf{r}) =
+\sum_{\substack{-I_p \le n_p \le I_p\\p\in\mathcal P}}
+N_{ij}\!\left(\mathbf{r}+\sum_{p\in\mathcal P}n_p L_p\hat{\mathbf{e}}_p\right),
+\qquad \mathbf{H}_d = -N^{P} * \mathbf{M}.
 ```
 
 Use Cartesian cell pitches h in metres,
@@ -45,8 +50,7 @@ for the 500-cell period versus 7.986e−6 for the 100-cell control.
 
 Evaluate near lags with the existing equal-cell Newell primitive
 stencil. For distance at least 40 times the largest cell pitch,
-use the same point-dipole limit as the existing centred XY FDM
-builder.
+use the point-dipole limit.
 
 ```{math}
 :label: eq-single-layer-distant-tensor
@@ -63,7 +67,9 @@ quadrature over 19 in-plane directions gives relative Frobenius
 errors up to 1.71e−7 for cubic cells and 6.24e−4 for the tested
 anisotropic cells, including pitches in a 20:1 ratio. At the
 self-conjugate Nyquist lag, use
-the average of the equivalent nearest signed representatives.
+the average of the equivalent nearest signed representatives. This sets
+the $N_{xy}$ entry to zero on a self-reflected zero or Nyquist lag of
+either lateral axis.
 
 
 (single-layer-dipolar-symbols-and-si-units)=
@@ -74,9 +80,10 @@ the average of the equivalent nearest signed representatives.
 | $N^{P}_{ij}$ | Periodically folded demagnetizing tensor component | $1$ |
 | $N_{ij}$ | Open equal-cell demagnetizing tensor component | $1$ |
 | $\mathbf{r}$ | Displacement between cell centers | $\mathrm{m}$ |
-| $n$ | Signed image index | $1$ |
-| $I$ | Number of replicas per side | $1$ |
+| $n_p$ | Signed image index along axis $p$ | $1$ |
+| $I_p$ | Number of replicas per side along axis $p$ | $1$ |
 | $p$ | Periodic Cartesian axis index | $1$ |
+| $\mathcal{P}$ | Set of periodic in-plane axes | $1$ |
 | $L_p$ | Physical period along the periodic axis | $\mathrm{m}$ |
 | $\hat{\mathbf{e}}_p$ | Unit vector along the periodic axis | $1$ |
 | $\mathbf{H}_d$ | Demagnetizing field | $\mathrm{A\,m^{-1}}$ |
@@ -91,21 +98,22 @@ the average of the equivalent nearest signed representatives.
 
 ### 3.1 FDM
 
-Compute on the minimal circular lattice along the periodic axis
-and on the doubled zero-padded lattice along the open axis. Fold
-images directly into centred lags. Populate the opposite lags by
-tensor parity. This removes both the distant subtraction and the
-allocation proportional to the number of replicas. The largest
-intermediate kernel has the same shape as the requested padded
-convolution. Retain the existing one-layer open-Z layout.
+Use a circular grid of length $N_p$ along each periodic axis and
+a doubled grid along a remaining open in-plane axis. Fold the
+images directly into centred lags and fill the reflected lags by
+tensor parity. Intermediate tensor storage has the shape of the
+padded convolution and is independent of the number of replicas.
+The standard XY workspace has shape $(N_x,N_y,2)$.
 
 (single-layer-dipolar-implementation-mapping)=
 #### CPU and CUDA
 
-The CPU reference and native CUDA share the host tensor builder.
-CUDA uploads the same physical coefficients before its FFT.
-The regression targets binary64. Existing CUDA single-precision
-qualification policy still applies.
+The CPU reference and native CUDA use the same host tensor sums.
+The dedicated centred XY CUDA path uses a single plane for the
+one-layer Fourier transform. The standard host workspace retains
+its two-plane padding. Existing CUDA precision and admission policy
+still applies. The shared XY builder reports unsupported cell
+geometry before FFT planning.
 
 ### 3.2 FEM and hybrid
 
@@ -133,7 +141,7 @@ print(periodicity.to_ir())
 
 | Python parameter | Type | Default | SI unit | Validation | Meaning | Backend | IR destination |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| FdmPbc.axes | tuple[bool, bool, bool] | required | 1 | Three Cartesian flags with one lateral periodic axis for this kernel | Periodic axes | FDM CPU/GPU | backend_policy.pbc.axes |
+| FdmPbc.axes | tuple[bool, bool, bool] | required | 1 | Three Cartesian flags with one or both lateral axes periodic and open z for this kernel | Periodic axes | FDM CPU/GPU | backend_policy.pbc.axes |
 | FdmPbc.demag | str | open | 1 | truncated_images selects this kernel for a supported mesh | Dipolar boundary policy | FDM CPU/GPU | backend_policy.pbc.demag |
 | FdmPbc.image_counts | tuple[int, int, int] or None | None | 1 | Three nonnegative counts for truncated_images or None | Replicas per side by axis | FDM CPU/GPU | backend_policy.pbc.image_counts |
 
@@ -160,14 +168,18 @@ contract follow the existing interfaces.
 
 1. Compare selected legacy and corrected tensor coefficients with
    independent cell-volume quadrature through the far replica range.
-2. Test reflection and Nyquist parity, padding and stable self terms
-   for X-periodic/Y-open and Y-periodic/X-open one-layer cases.
-3. Compare CPU and CUDA on the same physical inputs and rerun the
-   500 × 800 × 1 saturated YIG control with the full image count.
-4. Verify perpendicular saturation through the tested propagation
-   window before using the result for the published Fig. 4b beam.
-   Save stage status, settings, runtime build, field metrics, and data
-   checksums beside the numerical comparison.
+2. Check padding, diagonal parity and $N_{xy}$ reflection, including
+   Nyquist lags, for each supported periodic plane configuration.
+3. For periodic XY, compare the uniform-film $N_{zz}$ coefficient with
+   an independent cell-averaged solid-angle integral. Verify that
+   unrepresentable cell geometry returns an engine error.
+4. Compare native Fig. 2a free-wave trajectories against the discrete
+   dispersion and the publication. Compare CPU and CUDA on the same
+   physical inputs to qualify backend parity.
+5. Verify perpendicular saturation in the 500 × 800 × 1 control
+   through the propagation window used for the published Fig. 4b
+   beam. Save stage status, settings, runtime build, field metrics
+   and data checksums beside the numerical comparison.
 
 ## 6. Completeness checklist
 
@@ -176,6 +188,7 @@ contract follow the existing interfaces.
 - [x] FDM CPU/CUDA realization and FEM limits
 - [x] Reproducibility and verification design
 - [x] Kernel regression in the CPU engine
+- [ ] Native Fig. 2a free-wave validation with the centred one-layer XY operator
 - [ ] Cross-backend validation of the corrected full-grid result
 - [x] Full-grid 3.2 ns CUDA replay with corrected build
 - [ ] Published 24 ns beam comparison
@@ -199,6 +212,10 @@ truncated-image realizations require a separate geometry audit.
 | Repository path | Symbol | Role |
 | --- | --- | --- |
 | crates/fullmag-fdm-demag/src/newell/mixed_single_layer.rs | compute_single_layer_mixed_newell_kernels | Fold the requested finite replica range into the mixed-boundary tensor. |
+| crates/fullmag-fdm-demag/src/newell.rs | try_compute_periodic_xy_newell_kernels | Fold the centred rectangular image sum into the standard padded XY grid. |
+| crates/fullmag-engine/src/fdm/cpu/fft.rs | one_layer_xy_periodic_images_preserve_tensor_reciprocity | Check one-layer XY padding, tensor parity and Nyquist lags. |
+| crates/fullmag-engine/src/fdm/cpu/fft.rs | one_layer_xy_periodic_images_match_uniform_film_cell_average | Check the folded normal field against an independent cell-volume average. |
+| crates/fullmag-engine/src/fdm/cpu/fft.rs | one_layer_xy_periodic_images_report_unsupported_cpu_geometry | Check that invalid geometry returns an error from a CPU field observation. |
 | crates/fullmag-fdm-demag/src/newell.rs | point_dipole_pair_tensor | Evaluate the distant equal-cell tensor with its point-dipole limit. |
 | crates/fullmag-engine/src/fdm/cpu/fft.rs | one_layer_periodic_images_preserve_demag_tensor_at_long_lags | Check the distant diagonal and off-diagonal tensor terms. |
 | packages/fullmag-py/src/fullmag/model/problem.py | class FdmPbc | Normalize axes and author the finite truncated image count. |
