@@ -430,8 +430,7 @@ impl ExchangeLlgProblem {
     pub fn demag_field(&self, state: &ExchangeLlgState) -> Result<Vec<Vector3>> {
         self.ensure_state_matches_grid(state)?;
         Ok(if self.terms.demag {
-            let mut ws = self.try_create_workspace()?;
-            self.demag_field_from_vectors_ws(state.magnetization(), &mut ws)
+            self.demag_field_from_vectors(state.magnetization())?
         } else {
             zero_vectors(self.grid.cell_count())
         })
@@ -443,8 +442,7 @@ impl ExchangeLlgProblem {
     pub fn observable_demag_field(&self, state: &ExchangeLlgState) -> Result<Vec<Vector3>> {
         self.ensure_state_matches_grid(state)?;
         Ok(if self.terms.demag {
-            let mut ws = self.try_create_workspace()?;
-            self.observable_demag_field_from_vectors_ws(state.magnetization(), &mut ws)
+            self.observable_demag_field_from_vectors(state.magnetization())?
         } else {
             zero_vectors(self.grid.cell_count())
         })

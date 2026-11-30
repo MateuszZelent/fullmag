@@ -2,9 +2,25 @@
 
 use crate::fdm::cpu::fft_backend::FdmFftBackend;
 use crate::vector::scale;
-use crate::{ExchangeLlgProblem, FftWorkspace, Vector3, VectorFieldSoA};
+use crate::{ExchangeLlgProblem, FftWorkspace, Result, Vector3, VectorFieldSoA};
 
 impl ExchangeLlgProblem {
+    pub(crate) fn demag_field_from_vectors(
+        &self,
+        magnetization: &[Vector3],
+    ) -> Result<Vec<Vector3>> {
+        let mut ws = self.try_create_workspace()?;
+        Ok(self.demag_field_from_vectors_ws(magnetization, &mut ws))
+    }
+
+    pub(crate) fn observable_demag_field_from_vectors(
+        &self,
+        magnetization: &[Vector3],
+    ) -> Result<Vec<Vector3>> {
+        let mut ws = self.try_create_workspace()?;
+        Ok(self.observable_demag_field_from_vectors_ws(magnetization, &mut ws))
+    }
+
     pub(crate) fn demag_field_from_vectors_ws(
         &self,
         magnetization: &[Vector3],

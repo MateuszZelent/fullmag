@@ -91,13 +91,13 @@
     {
       "id": "n",
       "latex": "n_p",
-      "meaning": "Signed image index along axis p",
+      "meaning": "Signed image index along axis $p$",
       "si_unit": "1"
     },
     {
       "id": "I",
       "latex": "I_p",
-      "meaning": "Number of replicas per side along axis p",
+      "meaning": "Number of replicas per side along axis $p$",
       "si_unit": "1"
     },
     {
