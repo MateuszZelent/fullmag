@@ -6358,7 +6358,7 @@ pub(crate) fn plan_fdm_eigen(
         },
         provenance: ProvenancePlanIR {
             notes: vec![
-                "FDM coupled magnon-phonon eigenmodes plan (runtime execution pending Task 14)"
+                "FDM coupled magnon-phonon eigenmodes plan (coupled spectral execution active)"
                     .to_string(),
             ],
             integrator_resolution: None,
@@ -6438,7 +6438,7 @@ pub(crate) fn plan_fdm_frequency_response(
         },
         provenance: ProvenancePlanIR {
             notes: vec![
-                "FDM coupled magnon-phonon frequency-response plan (runtime execution pending Task 14)"
+                "FDM coupled magnon-phonon frequency-response plan (coupled spectral execution active)"
                     .to_string(),
             ],
             integrator_resolution: None,

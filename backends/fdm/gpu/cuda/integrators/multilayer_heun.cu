@@ -255,9 +255,9 @@ __global__ void multilayer_llg_rhs_kernel(
         h2 += h_ex_z[idx];
     }
     if (h_mel_x != nullptr) {
-        h0 += static_cast<double>(h_mel_x[idx]);
-        h1 += static_cast<double>(h_mel_y[idx]);
-        h2 += static_cast<double>(h_mel_z[idx]);
+        h0 += h_mel_x[idx];
+        h1 += h_mel_y[idx];
+        h2 += h_mel_z[idx];
     }
 
     const Scalar px = m1 * h2 - m2 * h1;

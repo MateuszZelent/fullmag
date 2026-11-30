@@ -37,7 +37,7 @@
       "id": "plan-fem-mel",
       "path": "crates/fullmag-plan/src/fem.rs",
       "symbol": "resolve_fem_magnetoelastic_plan",
-      "responsibility": "Gate FEM magnetoelastic capabilities and fail closed on unimplemented v2 mechanics modes."
+      "responsibility": "Gate FEM magnetoelastic capabilities and fail closed on deferred v2.1 or unsupported mechanics modes."
     },
     {
       "id": "fem-cpu-mel",
@@ -154,7 +154,7 @@
         "si_unit": "`1`",
         "validation": "`\"fdm\"` or `\"fem\"`",
         "meaning": "selects FDM supergrid or FEM `SubMesh` numerical lane",
-        "backend_support": "`\"fem\"` prescribed-strain on `master`; both lanes in v2",
+        "backend_support": "Validated across both `\"fdm\"` and `\"fem\"` lanes",
         "problem_ir": "`runtime.engine`"
       },
       {
@@ -164,7 +164,7 @@
         "si_unit": "`1`",
         "validation": "`\"cpu\"`/`\"gpu\"` and `\"double\"`/`\"float\"`",
         "meaning": "selects execution device and FP64/FP32 arithmetic contract",
-        "backend_support": "FEM CPU/GPU FP64 on `master`; all 4 lanes in v2",
+        "backend_support": "Validated across all 4 lanes in FP64 (`Float32` spectral/FEM fails closed)",
         "problem_ir": "`runtime.device`"
       },
       {
@@ -184,7 +184,7 @@
         "si_unit": "`kg/m^3`",
         "validation": "strictly positive (`> 0`)",
         "meaning": "mass density entering $\\mathbf{M}$, $c_{\\max}$, and $\\Delta t_{\\mathrm{CFL}}$",
-        "backend_support": "IR on `master`; active in v2 elastodynamics",
+        "backend_support": "Validated across all 4 lanes (elastodynamics & eigenmodes)",
         "problem_ir": "`mechanics.materials[].density`"
       },
       {
@@ -194,7 +194,7 @@
         "si_unit": "`1`",
         "validation": "`\"prescribed_strain\"`, `\"prescribed_stress\"`, or `\"body_force\"`",
         "meaning": "selects static/dynamic mechanical loading operator",
-        "backend_support": "`\"prescribed_strain\"` on FEM `master`; all in v2",
+        "backend_support": "Validated across all 4 lanes (`prescribed_strain`, `prescribed_stress`, `body_force`)",
         "problem_ir": "`mechanics.loads[].kind`"
       }
     ]

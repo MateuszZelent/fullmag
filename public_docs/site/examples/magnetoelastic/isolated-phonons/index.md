@@ -67,8 +67,8 @@ When a study defines zero magnetic objects and at least one `NonMagneticSolid` c
 
 | Material | Symmetry | $\rho$ [$\mathrm{kg\,m^{-3}}$] | Elastic constants | Acoustic wave speeds [$\mathrm{m\,s^{-1}}$] |
 |---|---|---:|---|---|
-| **$\mathrm{SiO}_2$** (fused silica) | `isotropic` | `2200` | $E = 73.0\,\mathrm{GPa}$, $\nu = 0.17$ ($\lambda = 16.05\,\mathrm{GPa}$, $\mu = 31.20\,\mathrm{GPa}$) | $c_T = 3765.669$, $c_L = 5972.061$, $v_R = 3410.840$ |
-| **$\mathrm{Si}$** (substrate) | `isotropic` | `2329` | $\lambda = 52.0\,\mathrm{GPa}$, $\mu = 68.0\,\mathrm{GPa}$ ($E \approx 165.47\,\mathrm{GPa}$, $\nu \approx 0.2167$) | $c_T = 5403.431$, $c_L = 8984.221$ |
+| **$\mathrm{SiO}_2$** (fused silica) | `isotropic` | `2200` | $E = 73.0\,\mathrm{GPa}$, $\nu = 0.17$ ($\lambda = 16.07\,\mathrm{GPa}$, $\mu = 31.20\,\mathrm{GPa}$) | $c_T = 3765.669$, $c_L = 5972.061$, $v_R = 3410.840$ |
+| **$\mathrm{Si}$** (substrate) | `isotropic` | `2329` | $\lambda = 52.0\,\mathrm{GPa}$, $\mu = 68.0\,\mathrm{GPa}$ ($E \approx 165.47\,\mathrm{GPa}$, $\nu \approx 0.2167$) | $c_T = 5403.432$, $c_L = 8984.506$ |
 | **$\mathrm{YZ\text{-}LiNbO}_3$** | `trigonal_3m` | `4647` | $C_{11}=203$, $C_{12}=53$, $C_{13}=75$, $C_{14}=9$, $C_{33}=245$, $C_{44}=60\,\mathrm{GPa}$ | Stroh $v_R = 3389.879$ (`+Y` normal, `+Z` propagation) |
 
 ---
@@ -82,13 +82,15 @@ transverse acoustic (TA) doublet with $\omega_T = c_T k$.
 ### Stage-first Python script (Bulk LA / TA eigenmodes, quasistatics & time-domain)
 
 The script below runs on any lane by toggling `study.engine("fdm" | "fem")` and
-`study.device("cpu" | "gpu", precision="double")` with zero `Ferromagnet` objects:
+`study.device("cpu" | "gpu", precision="double")` with zero `Ferromagnet` objects (note that
+`study.cell(...)` applies to FDM grids; for FEM lanes, omit `study.cell(...)` and configure a
+periodic `Tet4` mesh via `study.objects.mesh.defaults(...)` or an attached mesh asset):
 
 ```python
 import fullmag as fm
 
 study = fm.study("bulk_sio2_la_ta_elastic_only")
-study.engine("fdm")          # or "fem"
+study.engine("fdm")                      # or "fem" (replace study.cell with FEM mesh settings)
 study.device("gpu", precision="double")  # or "cpu"
 study.mode("strict")
 
@@ -96,7 +98,7 @@ study.mode("strict")
 bulk = study.solid(fm.Box(20e-9, 20e-9, 20e-9), name="SiO2_bulk", object_id="sio2")
 bulk.elasticity = fm.Elasticity(symmetry="isotropic", rho=2200.0, E=73.0e9, nu=0.17)
 study.pbc(x=1, y=1, z=1)
-study.cell(10e-9, 10e-9, 10e-9)
+study.cell(10e-9, 10e-9, 10e-9)          # FDM grid spacing; omit for FEM and attach a Tet4 mesh
 
 # 1. Modal dispersion at k = (2e7, 0, 0) rad/m
 study.stages.add_eigenmodes(
@@ -173,6 +175,7 @@ study = fm.study("td_sio2_la_wavefront")
 study.engine("fem")
 study.device("gpu", precision="double")
 study.mode("strict")
+study.objects.mesh.defaults(hmax=5e-9, order=1)  # or attach a structured Tet4 mesh asset
 
 bar = study.solid(fm.Box(20e-9, 20e-9, 100e-9), name="SiO2_bar", object_id="sio2")
 bar.elasticity = fm.Elasticity(symmetry="isotropic", rho=2200.0, E=73.0e9, nu=0.17)
@@ -187,8 +190,8 @@ study.save("E_kin_el", every=2.0e-12)
 study.stages.add_run(
     1.4e-11,
     mechanics="elastodynamics",
-    mechanical_scheme="generalized_alpha",  # or "central_difference" (FEM), "verlet" / "imex_z" (FDM)
-    mechanical_dt=2.0e-13,
+    mechanical_scheme="generalized_alpha",  # or "central_difference" (use mechanical_dt=5.0e-14 for CFL)
+    mechanical_dt=2.0e-13,                  # FDM "verlet"/"imex_z" replaces mesh defaults with study.cell(...)
 )
 ```
 
@@ -487,7 +490,7 @@ study.stages.add_eigenmodes(
 In the same slow-on-fast $\mathrm{SiO}_2/\mathrm{Si}$ bilayer, sagittal $P$–$SV$ displacements
 $(u_x, u_z)$ form the fundamental Rayleigh-like mode $M_{11}$ (approaching $v_R(\mathrm{SiO}_2) = 3410.840\,\mathrm{m\,s^{-1}}$
 as $kd \to \infty$) together with higher-order **Sezawa guided modes** ($M_{21}, \dots$) that emerge
-below the substrate shear cutoff $c_{T,2}(\mathrm{Si}) = 5403.431\,\mathrm{m\,s^{-1}}$. Enforcing
+below the substrate shear cutoff $c_{T,2}(\mathrm{Si}) = 5403.432\,\mathrm{m\,s^{-1}}$. Enforcing
 zero traction ($\sigma_{zz} = \sigma_{xz} = 0$) at the free top surface $z = +d$ and continuity
 of $(u_x, u_z, \sigma_{zz}, \sigma_{xz})$ across the bonded interface $z = 0$ yields the exact
 $6\times 6$ **Farnell–Adler secular determinant** $\det\mathbf{M}_{\mathrm{FA}}(kd, c) = 0$.

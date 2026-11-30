@@ -4619,8 +4619,8 @@ impl NativeFemBackend {
             unsafe { ffi::fullmag_fem_backend_create_v6(&plan_desc_v5, adaptive_ptr) }
         } else {
             unsafe {
-                ffi::fullmag_fem_backend_create_with_nm_markers_v1(
-                    &plan_desc_v4,
+                ffi::fullmag_fem_backend_create_v6_with_nm_markers_v1(
+                    &plan_desc_v5,
                     adaptive_ptr,
                     nm_solid_markers.as_ptr(),
                     nm_solid_markers.len() as u64,

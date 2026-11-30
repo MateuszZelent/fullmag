@@ -8269,6 +8269,12 @@ extern "C" {
         non_magnetic_solid_markers: *const u32,
         non_magnetic_solid_marker_count: u64,
     ) -> *mut fullmag_fem_backend;
+    pub fn fullmag_fem_backend_create_v6_with_nm_markers_v1(
+        plan: *const fullmag_fem_plan_desc_v5,
+        adaptive_config: *const fullmag_fem_adaptive_config_v2,
+        non_magnetic_solid_markers: *const u32,
+        non_magnetic_solid_marker_count: u64,
+    ) -> *mut fullmag_fem_backend;
 }
 
 pub const FULLMAG_FEM_MANAGED_OPENMPI_CONFIG_ABI_VERSION: u32 = 1;

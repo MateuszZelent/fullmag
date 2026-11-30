@@ -141,9 +141,9 @@
         "type": "`str`",
         "default": "required",
         "si_unit": "`1`",
-        "validation": "`\"traction_free\"`, `\"clamped\"`, `\"prescribed_displacement\"`, or `\"prescribed_traction\"` (8 variants in v2)",
+        "validation": "`\"traction_free\"`, `\"clamped\"`, `\"prescribed_displacement\"`, `\"prescribed_traction\"`, `\"roller_symmetry\"`, `\"periodic\"`, `\"lysmer_kuhlemeyer\"`, or `\"ade_cfs_pml\"`",
         "meaning": "mechanical boundary condition family on `surface`",
-        "backend_support": "IR authoring on `master`; assembled in v2 FDM/FEM",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU)",
         "problem_ir": "`mechanics.boundary_conditions[].kind`"
       },
       {
@@ -153,7 +153,7 @@
         "si_unit": "`1`",
         "validation": "non-empty surface selector name",
         "meaning": "named boundary patch mapped via `FaceKey` (FEM) or grid face (FDM)",
-        "backend_support": "IR authoring on `master`; assembled in v2 FDM/FEM",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU)",
         "problem_ir": "`mechanics.boundary_conditions[].surface`"
       },
       {
@@ -163,7 +163,7 @@
         "si_unit": "`m`",
         "validation": "required 3-vector for `\"prescribed_displacement\"`",
         "meaning": "prescribed Dirichlet boundary displacement $\\bar{\\mathbf{u}}$",
-        "backend_support": "IR authoring on `master`; essential BC in v2",
+        "backend_support": "Validated essential BC across all 4 lanes (FDM/FEM CPU & GPU)",
         "problem_ir": "`mechanics.boundary_conditions[].u`"
       },
       {
@@ -173,7 +173,7 @@
         "si_unit": "`Pa`",
         "validation": "required 3-vector for `\"prescribed_traction\"`",
         "meaning": "prescribed Neumann boundary traction $\\bar{\\mathbf{t}}$",
-        "backend_support": "IR authoring on `master`; natural BC in v2",
+        "backend_support": "Validated natural BC across all 4 lanes (FDM/FEM CPU & GPU)",
         "problem_ir": "`mechanics.boundary_conditions[].t`"
       }
     ]

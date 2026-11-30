@@ -2547,7 +2547,9 @@ inline uint64_t context_local_pipeline_active_feature_mask(const Context &ctx) {
 }
 
 inline bool context_local_pipeline_graph_is_resolved(const Context &ctx) {
-    return ctx.adaptive_enabled &&
+    return ctx.elasto_ws == nullptr &&
+        !ctx.has_elastodynamics_v1 &&
+        ctx.adaptive_enabled &&
         (ctx.stats_mode == FULLMAG_FDM_STATS_NONE ||
          (ctx.adaptive_public_batch_call_count != 0 &&
           ctx.stats_mode != FULLMAG_FDM_STATS_FULL)) &&

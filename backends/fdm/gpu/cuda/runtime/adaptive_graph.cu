@@ -532,6 +532,10 @@ bool context_adaptive_step_graph_key_matches(
 }
 
 bool context_adaptive_step_graph_configuration_supported(Context &ctx) {
+    if (ctx.elasto_ws != nullptr || ctx.has_elastodynamics_v1) {
+        ctx.last_error = "adaptive_device_loop_elastodynamics_unsupported";
+        return false;
+    }
     if (ctx.temperature > 0.0) {
         ctx.last_error = "adaptive_device_loop_thermal_unsupported";
         return false;

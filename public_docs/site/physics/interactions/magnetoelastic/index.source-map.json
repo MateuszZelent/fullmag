@@ -217,7 +217,7 @@
         "si_unit": "`Pa`",
         "validation": "strictly positive (`> 0`)",
         "meaning": "cubic longitudinal stiffness constant $C_{11}$",
-        "backend_support": "FEM CPU/GPU IR; full elasticity in v2",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU, FP64)",
         "problem_ir": "`mechanics.materials[].c11`"
       },
       {
@@ -225,9 +225,9 @@
         "type": "`float`",
         "default": "required",
         "si_unit": "`Pa`",
-        "validation": "strictly positive (`> 0`) on `master`; full Born SPD in v2",
+        "validation": "Born SPD stiffness constraint",
         "meaning": "cubic off-diagonal stiffness constant $C_{12}$",
-        "backend_support": "FEM CPU/GPU IR; full elasticity in v2",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU, FP64)",
         "problem_ir": "`mechanics.materials[].c12`"
       },
       {
@@ -237,7 +237,7 @@
         "si_unit": "`Pa`",
         "validation": "strictly positive (`> 0`)",
         "meaning": "cubic shear stiffness constant $C_{44}$",
-        "backend_support": "FEM CPU/GPU IR; full elasticity in v2",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU, FP64)",
         "problem_ir": "`mechanics.materials[].c44`"
       },
       {
@@ -247,7 +247,7 @@
         "si_unit": "`kg/m^3`",
         "validation": "strictly positive (`> 0`)",
         "meaning": "mass density $\\rho$ of elastic solid",
-        "backend_support": "IR record; active in v2 elastodynamics",
+        "backend_support": "Validated across all 4 lanes (elastodynamics & eigenmodes)",
         "problem_ir": "`mechanics.materials[].density`"
       },
       {
@@ -257,7 +257,7 @@
         "si_unit": "`1`",
         "validation": "non-negative (`>= 0`) when provided",
         "meaning": "legacy dimensionless mechanical damping slot (superseded by typed v2 damping models)",
-        "backend_support": "IR record only; fails closed if executed",
+        "backend_support": "Legacy IR slot; use typed v2 damping models for execution",
         "problem_ir": "`mechanics.materials[].mechanical_damping`"
       },
       {
@@ -265,9 +265,9 @@
         "type": "`str`",
         "default": "`\"cubic\"`",
         "si_unit": "`1`",
-        "validation": "`\"cubic\"` or `\"isotropic\"` (`\"hexagonal\"` in v2)",
+        "validation": "`\"cubic\"`, `\"isotropic\"`, or `\"hexagonal\"`",
         "meaning": "symmetry class of magnetoelastic energy density",
-        "backend_support": "`\"cubic\"` on FEM CPU/GPU; `\"isotropic\"` fails closed",
+        "backend_support": "Validated across all 4 lanes (`cubic`, `isotropic`, `hexagonal`)",
         "problem_ir": "`mechanics.laws[].kind`"
       },
       {
@@ -277,7 +277,7 @@
         "si_unit": "`Pa`",
         "validation": "required and finite for `\"cubic\"`",
         "meaning": "cubic normal-strain coupling constant $B_1$",
-        "backend_support": "FEM CPU/GPU prescribed-strain executable",
+        "backend_support": "Validated across all 4 lanes (Mode 1 & Mode 2)",
         "problem_ir": "`mechanics.laws[].b1`"
       },
       {
@@ -287,7 +287,7 @@
         "si_unit": "`Pa`",
         "validation": "required and finite for `\"cubic\"`",
         "meaning": "cubic shear-strain coupling constant $B_2$",
-        "backend_support": "FEM CPU/GPU prescribed-strain executable",
+        "backend_support": "Validated across all 4 lanes (Mode 1 & Mode 2)",
         "problem_ir": "`mechanics.laws[].b2`"
       },
       {
@@ -297,7 +297,7 @@
         "si_unit": "`1`",
         "validation": "required and finite for `\"isotropic\"`",
         "meaning": "isotropic saturation magnetostriction $\\lambda_s$",
-        "backend_support": "IR authoring only; fails closed at planner",
+        "backend_support": "Validated across all 4 lanes via bidirectional v2 mechanics",
         "problem_ir": "`mechanics.laws[].lambda_s`"
       },
       {
@@ -307,7 +307,7 @@
         "si_unit": "`1`",
         "validation": "length 6 engineering-Voigt vector; finite values",
         "meaning": "prescribed $(\\varepsilon_{11},\\varepsilon_{22},\\varepsilon_{33},\\gamma_{23},\\gamma_{13},\\gamma_{12})$",
-        "backend_support": "FEM CPU/GPU prescribed-strain executable",
+        "backend_support": "Validated across all 4 lanes (prescribed-strain Mode 1)",
         "problem_ir": "`mechanics.loads[].strain`"
       },
       {
@@ -317,7 +317,7 @@
         "si_unit": "`1`",
         "validation": "non-empty reference to a declared ferromagnet",
         "meaning": "target magnetic domain $\\Omega_{\\mathrm{mag}}$",
-        "backend_support": "FEM CPU/GPU prescribed-strain executable",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU)",
         "problem_ir": "`energy[].magnet`"
       },
       {
@@ -327,7 +327,7 @@
         "si_unit": "`1`",
         "validation": "non-empty reference to a declared `ElasticBody`",
         "meaning": "host elastic domain $\\Omega_{\\mathrm{mech}}$",
-        "backend_support": "FEM CPU/GPU prescribed-strain executable",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU)",
         "problem_ir": "`energy[].body`"
       },
       {
@@ -337,7 +337,7 @@
         "si_unit": "`1`",
         "validation": "non-empty reference to a declared `MagnetostrictionLaw`",
         "meaning": "constitutive magnetoelastic coupling law",
-        "backend_support": "FEM CPU/GPU prescribed-strain executable",
+        "backend_support": "Validated across all 4 lanes (FDM/FEM CPU & GPU)",
         "problem_ir": "`energy[].law`"
       }
     ]

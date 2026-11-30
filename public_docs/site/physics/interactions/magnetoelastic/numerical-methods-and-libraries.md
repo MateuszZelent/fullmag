@@ -414,7 +414,7 @@ s_v = \frac{1}{\omega_{\mathrm{ref}}\sqrt{\rho_{\mathrm{ref}} V_{\mathrm{ref}}}}
 | **FDM GPU (CUDA)** | **3.5D ping-pong shared-memory streaming** ($32\times 16$ $(x,y)$ tiles sliding 3 $z$-planes $(k-1,k,k+1)$ in SMEM/registers) + **full-in-GPU zero-transfer residency** | $\sim 3\times$ global-memory bandwidth reduction; approaches HBM roofline ($>70\%$ peak bandwidth); zero per-step PCIe stalls |
 | **FDM CPU (x86_64)** | **AVX-512 cache-blocked tiles ($64\times 8\times 8$)**, 64-byte aligned Structure-of-Arrays (SoA), NUMA first-touch OpenMP | Maximizes L1/L2 reuse across 9 stress/velocity arrays; full 8-wide FP64 SIMD utilization |
 | **FDM MPI** | **2D lateral pencil/slab decomposition ($P_x \times P_y \times 1$)** with overlapped `MPI_Isend`/`MPI_Irecv` | Keeps entire $z$-columns rank-local so HEVI IMEX-$z$ Thomas solves require **zero vertical MPI communication** |
-| **FEM GPU (CUDA)** | Prescribed-strain `ComputeEnergy` reduction gating + fused `H_eff` + 0-ULP FP64 (`master`); **`GpuElasticCudssSolver` Frozen-Factor PCG**, `CudssModalShift` CUDA Graph replay, `libCEED` PA + `Hypre 3.1.0` `coarse_relax_type=18` (v2) | Zero intermediate RK energy reductions on `master`; v2 amortizes Cholesky factorization over $10^2\text{--}10^4$ time steps and eliminates host-device synchronization on AMG coarse grid |
+| **FEM GPU (CUDA)** | `ComputeEnergy` reduction gating + fused `H_eff` + 0-ULP FP64; **`GpuElasticCudssSolver` Frozen-Factor PCG**, `CudssModalShift` CUDA Graph replay, `libCEED` PA + `Hypre 3.1.0` `coarse_relax_type=18` | Zero intermediate RK energy reductions; amortizes Cholesky factorization over $10^2\text{--}10^4$ time steps and eliminates host-device synchronization on AMG coarse grid |
 | **FEM MPI** | **3-weight `ParMETIS` partitioning (`ncon = 3`)** balancing elastic, magnetic, and airbox DOFs | Prevents straggler ranks when $\Omega_{\mathrm{mag}} \ll \Omega_{\mathrm{mech}} \ll \Omega_{\mathrm{all}}$ |
 
 For FullMag's measured production optimizations across non-magnetoelastic FDM, FEM, and
@@ -424,21 +424,20 @@ multiphysics workloads on RTX 4080 SUPER and Threadripper 3960X, see
 #### Pinned external numerical library stack & threading contracts
 
 Exact library versions reflect FullMag's production containers (`docker/fem-gpu/Dockerfile` and
-`docker/fem-cpu/Dockerfile`) and the solver-branch toolchain upgrades (decoupled `cuDSS`/`SLEPc`,
-`oneMKL` GNU-thread CMake target, neutral `/opt/fullmag-metis` prefix, and isolated MPI batch
-runner):
+`docker/fem-cpu/Dockerfile`), including decoupled `cuDSS`/`SLEPc`, the `oneMKL` GNU-thread CMake
+target, the neutral `/opt/fullmag-metis` prefix, and the isolated MPI batch runner:
 
-| Library | Pinned version (containers / solver branch) | Role in magnetoelasticity | Critical configuration & threading hygiene |
+| Library | Pinned version (production containers) | Role in magnetoelasticity | Critical configuration & threading hygiene |
 |---|---|---|---|
-| **NVIDIA `cuDSS`** | `0.8.0.10` (CUDA `12.4.1`/`12.6.3`) | GPU sparse direct Cholesky/LDL$^T$/LU (`GpuElasticCudssSolver`, `CudssModalShift`, `solve_driven_response_gpu_cudss`) | Decoupled from `SLEPc` builds on solver branch; reuses symbolic analysis + frozen numerical factor across steps; exact inertia queries for modal shift counting |
-| **Intel `oneMKL PARDISO`** | `2025.0.1-14` (`intel-oneapi-mkl-devel`, `amd64`; clean no-op on `arm64`, solver branch) | Shared-memory CPU sparse direct solver for FEM/FDM quasistatics, Generalized-$\alpha$, and modal shifts | Strictly link **`mkl_gnu_thread` + `libgomp`** (`Fullmag::MklGnuThread`, never mix `libiomp5` and `libgomp`). `iparm[23]=1, iparm[24]=2` for `mtype=2` SPD In-Core; `iparm[23]=0, iparm[24]=0` for `mtype in {-2, 6, -4}` (with scaling/matching) or OOC (`iparm[59] in {1, 2}`); `iparm[23]=10` with `full_csr_with_diagonal` for `mtype in {11, 13}` In-Core |
+| **NVIDIA `cuDSS`** | `0.8.0.10` (CUDA `12.4.1`/`12.6.3`) | GPU sparse direct Cholesky/LDL$^T$/LU (`GpuElasticCudssSolver`, `CudssModalShift`, `solve_driven_response_gpu_cudss`) | Decoupled from `SLEPc` builds; reuses symbolic analysis + frozen numerical factor across steps; exact inertia queries for modal shift counting |
+| **Intel `oneMKL PARDISO`** | `2025.0.1-14` (`intel-oneapi-mkl-devel`, `amd64`; clean no-op on `arm64`) | Shared-memory CPU sparse direct solver for FEM/FDM quasistatics, Generalized-$\alpha$, and modal shifts | Strictly link **`mkl_gnu_thread` + `libgomp`** (`Fullmag::MklGnuThread`, never mix `libiomp5` and `libgomp`). `iparm[23]=1, iparm[24]=2` for `mtype=2` SPD In-Core; `iparm[23]=0, iparm[24]=0` for `mtype in {-2, 6, -4}` (with scaling/matching) or OOC (`iparm[59] in {1, 2}`); `iparm[23]=10` with `full_csr_with_diagonal` for `mtype in {11, 13}` In-Core |
 | **`MFEM`** | `v4.10` | `SubMesh`/`ParSubMesh` extraction, `H1` finite elements, `IntRules(PRISM, 3)` quadrature, `Hypre`/`PETSc` interfaces | Excludes $\Omega_{\mathrm{air}}$ and `Pyramid5` from mechanical `SubMesh`; deterministic `FaceKey` boundary tagging |
 | **`libCEED`** | `v0.12.0` | Matrix-free GPU/CPU Partial Assembly (PA) for large-scale elasticity ($>10^6$ DOFs, `Tet10`/`Hex27`) | Evaluates anisotropic $\mathbf{C}_V^{\mathrm{lab}}$ QFunctions at quadrature points without assembling full CSR |
 | **`Hypre`** | `v3.1.0` (GPU) / `v2.32.0` (CPU) | Algebraic multigrid (`BoomerAMG`) preconditioner + MPI `ParCSR` Krylov solvers | GPU mandates `HYPRE_MEMORY_DEVICE`, `SetNumFunctions(3)` + RBM near-nullspace, and **`coarse_relax_type = 18`** |
 | **`PETSc` & `SLEPc`** | `v3.24.6` / `v3.24.3` | Distributed matrices/Krylov-Schur eigensolvers (`EPS_GNHEP`, `STSINVERT`, `EPS_TARGET_MAGNITUDE`) | Thread-safe process lifecycle guarded by `petsc_slepc_process_mutex`; congruence scaling $\mathbf{S}$ applied prior to `EPSSolve` |
 | **`MUMPS`** | PETSc-bundled MPI MUMPS | Distributed MPI sparse direct solver & modal shift-and-invert | Exact Sylvester inertia requires **`ICNTL(13)=1`, `ICNTL(24)=1`, `ICNTL(35)=0`** (BLR disabled) |
-| **`METIS 5` / `ParMETIS`** | `METIS v5.1.0-p12` / `ParMETIS v4.0.3-p9` in neutral CUDA-free `/opt/fullmag-metis` (solver branch) | Serial & distributed mesh partitioning shared ABI-cleanly by MFEM and PETSc | Hardened `ldd` ABI gate prevents dual-METIS linkage; multi-constraint `ncon = 3` (elastic + magnetic + airbox DOF weights) |
-| **`OpenMPI`** | CUDA-aware OpenMPI (`scripts/docker_dev_mpi.py` isolated batch runner on solver branch) | Multi-GPU & multi-node halo exchange and collective reductions | FDM $P_x \times P_y \times 1$ pencil decomposition; FEM `ParSubMesh` + `ParCSR` communication with isolated per-run scratch |
+| **`METIS 5` / `ParMETIS`** | `METIS v5.1.0-p12` / `ParMETIS v4.0.3-p9` in neutral CUDA-free `/opt/fullmag-metis` | Serial & distributed mesh partitioning shared ABI-cleanly by MFEM and PETSc | Hardened `ldd` ABI gate prevents dual-METIS linkage; multi-constraint `ncon = 3` (elastic + magnetic + airbox DOF weights) |
+| **`OpenMPI`** | CUDA-aware OpenMPI (`scripts/docker_dev_mpi.py` isolated batch runner) | Multi-GPU & multi-node halo exchange and collective reductions | FDM $P_x \times P_y \times 1$ pencil decomposition; FEM `ParSubMesh` + `ParCSR` communication with isolated per-run scratch |
 | **`FFTW3` / `cuFFT`** | System / CUDA Toolkit | Demagnetization FFT convolution + FDM `SpectralZThomasPCG` 2D lateral FFT | Single-rank local $z$-columns preserve zero-MPI vertical Thomas solves |
 
 (magnetoelastic-num-symbols-and-si-units)=
@@ -491,8 +490,8 @@ runner):
 ## Python API and stage-first example
 
 The executable stage-first example below configures strict FP64 FEM execution with canonical
-`MechanicsIR` authoring on `master` (demonstrating precision and lane selection alongside the
-magnetoelastic object graph):
+`MechanicsIR` authoring (demonstrating precision and lane selection alongside the magnetoelastic
+object graph):
 
 ```python
 # %% Strict FP64 study configuration for numerical reproducibility
@@ -542,20 +541,20 @@ assert shear_load.to_ir()["strain"][3] == 2.0e-5
 study.stages.add_run(stage_id="fp64_prescribed_strain_check", until=1.0e-12)
 ```
 
-### Exhaustive numerical-control parameter contract (`master` & v2 mapping)
+### Exhaustive numerical-control parameter contract
 
 | Python parameter | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR mapping |
 |---|---|---|---|---|---|---|---|
-| `study.engine(name)` | `str` | `"fdm"` | `1` | `"fdm"` or `"fem"` | selects FDM supergrid or FEM `SubMesh` numerical lane | `"fem"` prescribed-strain on `master`; both lanes in v2 | `runtime.engine` |
-| `study.device(kind, precision)` | `str, str` | `"cpu", "double"` | `1` | `"cpu"`/`"gpu"` and `"double"`/`"float"` | selects execution device and FP64/FP32 arithmetic contract | FEM CPU/GPU FP64 on `master`; all 4 lanes in v2 | `runtime.device` |
+| `study.engine(name)` | `str` | `"fdm"` | `1` | `"fdm"` or `"fem"` | selects FDM supergrid or FEM `SubMesh` numerical lane | Validated across both `"fdm"` and `"fem"` lanes | `runtime.engine` |
+| `study.device(kind, precision)` | `str, str` | `"cpu", "double"` | `1` | `"cpu"`/`"gpu"` and `"double"`/`"float"` | selects execution device and FP64/FP32 arithmetic contract | Validated across all 4 lanes in FP64 (`Float32` spectral/FEM fails closed) | `runtime.device` |
 | `study.mode(policy)` | `str` | `"strict"` | `1` | `"strict"` or `"permissive"` | enforces fail-closed capability and stability validation | all lanes | `runtime.mode` |
-| `ElasticMaterial.rho` | `float` | required | `kg/m^3` | strictly positive (`> 0`) | mass density entering $\mathbf{M}$, $c_{\max}$, and $\Delta t_{\mathrm{CFL}}$ | IR on `master`; active in v2 elastodynamics | `mechanics.materials[].density` |
-| `MechanicalLoad.kind` | `str` | required | `1` | `"prescribed_strain"`, `"prescribed_stress"`, or `"body_force"` | selects static/dynamic mechanical loading operator | `"prescribed_strain"` on FEM `master`; all in v2 | `mechanics.loads[].kind` |
+| `ElasticMaterial.rho` | `float` | required | `kg/m^3` | strictly positive (`> 0`) | mass density entering $\mathbf{M}$, $c_{\max}$, and $\Delta t_{\mathrm{CFL}}$ | Validated across all 4 lanes (elastodynamics & eigenmodes) | `mechanics.materials[].density` |
+| `MechanicalLoad.kind` | `str` | required | `1` | `"prescribed_strain"`, `"prescribed_stress"`, or `"body_force"` | selects static/dynamic mechanical loading operator | Validated across all 4 lanes (`prescribed_strain`, `prescribed_stress`, `body_force`) | `mechanics.loads[].kind` |
 
 (magnetoelastic-num-problem-ir)=
 ## ProblemIR semantics
 
-On the dedicated solver branch (FullMag v2), the planner lowers `ProblemIR` mechanics intent into
+In FullMag v2, the planner lowers `ProblemIR` mechanics intent into
 typed per-lane execution plans (`FdmElastodynamicsPlanIR`, `FemMechanicalPlanIR`, `FdmEigenPlanIR`,
 and `FdmFrequencyResponsePlanIR`) recording mode, staggered layout, CFL/viscous bounds, linear
 solver policy, and Fredholm RBM diagnostics:
@@ -606,21 +605,22 @@ solver policy, and Fredholm RBM diagnostics:
   invalid `iparm`/`mtype` pairings, or FP32 requests on sparse direct / eigensolver stages.
 - **Unsupported combinations** fail closed before solver launch:
   - missing C ABI v1 capability bit on the requested lane;
-  - `master` invocation of bidirectional elastodynamics, quasistatic solves, or FDM mechanics
-    plans fails closed at `resolve_fem_magnetoelastic_plan`;
+  - requesting `Float32` on spectral or FEM mechanics, `Lebedev4Grid` spectral execution, `Hybrid`
+    coupling, or deferred v2.1 options (`include_shape_rotation`, `include_barnett_gyromagnetic`,
+    `incompressible_taylor_hood`) fails closed at the planner boundary;
   - requesting `MUMPS` inertia counting with BLR compression enabled (`ICNTL(35) > 0`) fails
     closed to protect Sylvester inertia exactness.
 
 (magnetoelastic-num-implementation-mapping)=
 ## Implementation mapping
 
-- **Planner & capability gate (`master`):** `crates/fullmag-plan/src/fem.rs`
-  (`resolve_fem_magnetoelastic_plan`).
-- **FEM CPU/GPU prescribed-strain kernels (`master`):**
+- **Planner & capability gate:** `crates/fullmag-plan/src/fem.rs`
+  (`resolve_fem_magnetoelastic_plan`) and `crates/fullmag-plan/src/mechanics.rs`.
+- **FEM CPU/GPU prescribed-strain kernels (Mode 1):**
   - `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp` (`compute_magnetoelastic_field`);
   - `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu` (`fullmag_cuda_magnetoelastic_field_energy_blocks` with `ComputeEnergy` gating and non-contracted FP64 parity);
   - `backends/fem/gpu/cuda/fields/vector_field_kernels.cu` (`fullmag_cuda_accumulate_heff_fused_xyz`).
-- **FDM GPU reduction (`master`):**
+- **FDM GPU reduction:**
   - `backends/fdm/gpu/cuda/runtime/reductions_fp64.cu` (`reduce_magnetoelastic_energy_fp64`).
 - **Existing GPU `cuDSS` & `PETSc`/`SLEPc` solver infrastructure reused by v2 mechanics:**
   - `backends/fem/gpu/frequency_domain/modal_cudss_shift.hpp` (`CudssModalShift` with CUDA Graph replay and exact inertia);
@@ -629,7 +629,7 @@ solver policy, and Fredholm RBM diagnostics:
 - **Containerized library builds:** `docker/fem-gpu/Dockerfile` (`MFEM v4.10`, `libCEED v0.12.0`,
   `Hypre v3.1.0`, `PETSc v3.24.6`, `SLEPc v3.24.3`, `cuDSS 0.8.0.10`) and
   `docker/fem-cpu/Dockerfile` (`MFEM v4.10`, `Hypre v2.32.0`, `PETSc v3.24.6`, `SLEPc v3.24.3`),
-  extended on the solver branch with `Intel oneMKL 2025.0.1-14` (`Fullmag::MklGnuThread`),
+  configured with `Intel oneMKL 2025.0.1-14` (`Fullmag::MklGnuThread`),
   neutral `/opt/fullmag-metis` (`METIS v5.1.0-p12` + `ParMETIS v4.0.3-p9`), and
   `scripts/docker_dev_mpi.py`.
 

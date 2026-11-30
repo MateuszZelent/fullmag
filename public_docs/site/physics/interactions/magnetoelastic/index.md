@@ -53,18 +53,19 @@ on Y-cut $\mathrm{LiNbO}_3$.
 
 Two distinct physical regimes arise:
 
-1. **One-way prescribed strain (currently executable FEM CPU/GPU subset):** an externally supplied
+1. **One-way prescribed strain (Mode 1):** an externally supplied
    engineering-Voigt strain field $\boldsymbol{\varepsilon}^{\mathrm{eng}}(\mathbf{r})$ generates
    a magnetoelastic effective field $\mathbf{H}_{\mathrm{mel}}[\mathbf{m}, \boldsymbol{\varepsilon}]$
    in the LLG equation without solving for mechanical displacement $\mathbf{u}(\mathbf{r},t)$ or
    magnetic back-action stress $\boldsymbol{\sigma}^{\mathrm{mel}}(\mathbf{m})$.
-2. **Bidirectional magnon–phonon coupling (FullMag v2 architecture):** the magnetization field
+2. **Bidirectional magnon–phonon coupling (Mode 2, validated across all 4 lanes):** the magnetization field
    $\mathbf{m}(\mathbf{r},t)$ on $\Omega_{\mathrm{mag}}$ and the elastic displacement field
-   $\mathbf{u}(\mathbf{r},t)$ on the entire solid $\Omega_{\mathrm{mech}}$ evolve self-consistently.
+   $\mathbf{u}(\mathbf{r},t)$ on the entire solid $\Omega_{\mathrm{mech}}$ evolve self-consistently
+   (or purely elastically in zero-magnet `elastic_only` mode).
    Lattice strain and rotation act on spins through $\mathbf{H}_{\mathrm{mel}} + \mathbf{H}_{\mathrm{rot}}$,
    while spin textures exert magnetostrictive and rotational back-action stresses
    $\boldsymbol{\sigma}^{\mathrm{mel}} + \boldsymbol{\sigma}^{\mathrm{rot}}$ that launch bulk
-   longitudinal/transverse acoustic waves, surface Rayleigh/Love waves, and hybrid
+   longitudinal/transverse acoustic waves, surface Rayleigh/Love/Sezawa waves, and hybrid
    magnon–polarons into $\Omega_{\mathrm{sub}}$.
 
 ```{figure} /_static/diagrams/magnetoelastic-voigt-strain-coupling.svg
@@ -365,7 +366,7 @@ partial derivatives
 
 #### Cubic magnetostriction: prescribed-strain vs. traceless bidirectional convention
 
-In the currently executable **prescribed-strain** realization (`master`), the cubic magnetoelastic
+In the **prescribed-strain** realization (Mode 1), the cubic magnetoelastic
 energy density is written in the classical Kittel (1949) form:
 
 ```{math}
@@ -954,13 +955,19 @@ with the dark $\mathrm{TA}_-$ mode at exactly $5.000\,\mathrm{GHz}$.
    deferred to v2.1.
 2. **Linear elasticity and positive-definiteness:** stress–strain linearity holds with strictly
    Born-stable $\mathbf{C}_V \succ 0$ on every elastic material.
-3. **Current executable boundary vs. v2 scope:**
-   - On `master`, only one-way cubic $B_1/B_2$ prescribed-strain field/energy evaluation executes on
-     FEM CPU and FEM GPU. `H_mel` divides by local $M_{s,i}$, non-magnetic nodes ($\Omega_{\mathrm{mech}}\setminus\Omega_{\mathrm{mag}}$)
-     contribute zero magnetic field and energy, and no displacement solve is executed.
-   - Bidirectional elastodynamics, quasistatic equilibrium solves, 7-class anisotropic elasticity,
-     hexagonal 4-constant laws, Melcher rotational coupling, mechanical damping, absorbing layers,
-     and thermal acoustic baths are validated in the v2 specification and fail closed on `master`.
+3. **Executable boundary and deferred v2.1 scope:**
+   - **Validated across all 4 lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`, FP64):** one-way
+     prescribed strain (Mode 1), bidirectional quasistatic equilibrium (single-body and multidomain
+     FM+NM), bidirectional time-domain elastodynamics, 7-class anisotropic elasticity with $SO(3)$
+     Bond transformations, cubic/isotropic/hexagonal 4-constant magnetostriction, Melcher
+     $\mathcal{O}(\omega^2)$ rotational coupling, all five mechanical damping models, absorbing
+     boundaries (`ABL`, `Lysmer–Kuhlemeyer`, `ADE-CFS-PML`), thermal Langevin FDT acoustic baths,
+     coupled magnon–polaron `Eigenmodes` and `FrequencyResponse`, and zero-magnet `elastic_only`
+     pure-phonon studies (`G1`–`G8` + Task 15b verified).
+   - **Deferred to v2.1 (strictly fail closed):** `include_shape_rotation=True`,
+     `include_barnett_gyromagnetic=True`, `incompressible_taylor_hood` ($\nu_{\mathrm{eff}} \ge 0.499$),
+     `Hybrid` coupling, self-consistent piezoelectric Gauss-law PDE solves, and `Float32` spectral/FEM
+     mechanics.
 4. **Anisotropy renormalization consistency:** combining bidirectional magnetoelasticity with
    magnetocrystalline anisotropy requires declaring `anisotropy_convention` (`"stress_free"` vs.
    `"clamped"`) so $\Delta K_{c1}^{\mathrm{ms}}$ is neither omitted nor double-counted.
@@ -983,9 +990,9 @@ with the dark $\mathrm{TA}_-$ mode at exactly $5.000\,\mathrm{GHz}$.
 (physics-magnetoelastic-python-api)=
 ## Python API and stage-first example
 
-The stage-first example below executes against the current `master` Python package, demonstrating
-the study setup together with the canonical `MechanicsIR` object constructors (`ElasticMaterial`,
-`ElasticBody`, `MagnetostrictionLaw`, `MechanicalLoad`, and `Magnetoelastic`):
+The stage-first example below demonstrates the study setup together with the canonical
+`MechanicsIR` object constructors (`ElasticMaterial`, `ElasticBody`, `MagnetostrictionLaw`,
+`MechanicalLoad`, and `Magnetoelastic`):
 
 ```python
 # %% Study, execution lane, and magnetic film
@@ -1044,31 +1051,33 @@ study.stages.add_run(stage_id="authoring_boundary", until=1.0e-15)
 For constructor signatures on `fm.Magnetoelastic`, see {doc}`/python-api/interactions/magnetoelastic`,
 {doc}`/python-api/materials/elastic-materials`, and {doc}`/python-api/materials/magnetostriction-laws`.
 
-### Exhaustive Python parameter contract (`master`)
+### Exhaustive Python parameter contract (graph `MechanicsIR`)
 
 | Python parameter | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR mapping |
 |---|---|---|---|---|---|---|---|
-| `ElasticMaterial.C11` | `float` | required | `Pa` | strictly positive (`> 0`) | cubic longitudinal stiffness constant $C_{11}$ | FEM CPU/GPU IR; full elasticity in v2 | `mechanics.materials[].c11` |
-| `ElasticMaterial.C12` | `float` | required | `Pa` | strictly positive (`> 0`) on `master`; full Born SPD in v2 | cubic off-diagonal stiffness constant $C_{12}$ | FEM CPU/GPU IR; full elasticity in v2 | `mechanics.materials[].c12` |
-| `ElasticMaterial.C44` | `float` | required | `Pa` | strictly positive (`> 0`) | cubic shear stiffness constant $C_{44}$ | FEM CPU/GPU IR; full elasticity in v2 | `mechanics.materials[].c44` |
-| `ElasticMaterial.rho` | `float` | required | `kg/m^3` | strictly positive (`> 0`) | mass density $\rho$ of elastic solid | IR record; active in v2 elastodynamics | `mechanics.materials[].density` |
-| `ElasticMaterial.eta_mech` | `float \| None` | `None` | `1` | non-negative (`>= 0`) when provided | legacy dimensionless mechanical damping slot (superseded by typed v2 damping models) | IR record only; fails closed if executed | `mechanics.materials[].mechanical_damping` |
-| `MagnetostrictionLaw.kind` | `str` | `"cubic"` | `1` | `"cubic"` or `"isotropic"` (`"hexagonal"` in v2) | symmetry class of magnetoelastic energy density | `"cubic"` on FEM CPU/GPU; `"isotropic"` fails closed | `mechanics.laws[].kind` |
-| `MagnetostrictionLaw.B1` | `float \| None` | `None` | `Pa` | required and finite for `"cubic"` | cubic normal-strain coupling constant $B_1$ | FEM CPU/GPU prescribed-strain executable | `mechanics.laws[].b1` |
-| `MagnetostrictionLaw.B2` | `float \| None` | `None` | `Pa` | required and finite for `"cubic"` | cubic shear-strain coupling constant $B_2$ | FEM CPU/GPU prescribed-strain executable | `mechanics.laws[].b2` |
-| `MagnetostrictionLaw.lambda_s` | `float \| None` | `None` | `1` | required and finite for `"isotropic"` | isotropic saturation magnetostriction $\lambda_s$ | IR authoring only; fails closed at planner | `mechanics.laws[].lambda_s` |
-| `MechanicalLoad.strain` | `tuple[float, ...] \| None` | `None` | `1` | length 6 engineering-Voigt vector; finite values | prescribed $(\varepsilon_{11},\varepsilon_{22},\varepsilon_{33},\gamma_{23},\gamma_{13},\gamma_{12})$ | FEM CPU/GPU prescribed-strain executable | `mechanics.loads[].strain` |
-| `Magnetoelastic.magnet` | `str` | required | `1` | non-empty reference to a declared ferromagnet | target magnetic domain $\Omega_{\mathrm{mag}}$ | FEM CPU/GPU prescribed-strain executable | `energy[].magnet` |
-| `Magnetoelastic.body` | `str` | required | `1` | non-empty reference to a declared `ElasticBody` | host elastic domain $\Omega_{\mathrm{mech}}$ | FEM CPU/GPU prescribed-strain executable | `energy[].body` |
-| `Magnetoelastic.law` | `str` | required | `1` | non-empty reference to a declared `MagnetostrictionLaw` | constitutive magnetoelastic coupling law | FEM CPU/GPU prescribed-strain executable | `energy[].law` |
+| `ElasticMaterial.C11` | `float` | required | `Pa` | strictly positive (`> 0`) | cubic longitudinal stiffness constant $C_{11}$ | Validated across all 4 lanes (FDM/FEM CPU & GPU, FP64) | `mechanics.materials[].c11` |
+| `ElasticMaterial.C12` | `float` | required | `Pa` | Born SPD stiffness constraint | cubic off-diagonal stiffness constant $C_{12}$ | Validated across all 4 lanes (FDM/FEM CPU & GPU, FP64) | `mechanics.materials[].c12` |
+| `ElasticMaterial.C44` | `float` | required | `Pa` | strictly positive (`> 0`) | cubic shear stiffness constant $C_{44}$ | Validated across all 4 lanes (FDM/FEM CPU & GPU, FP64) | `mechanics.materials[].c44` |
+| `ElasticMaterial.rho` | `float` | required | `kg/m^3` | strictly positive (`> 0`) | mass density $\rho$ of elastic solid | Validated across all 4 lanes (elastodynamics & eigenmodes) | `mechanics.materials[].density` |
+| `ElasticMaterial.eta_mech` | `float \| None` | `None` | `1` | non-negative (`>= 0`) when provided | legacy dimensionless mechanical damping slot (superseded by typed v2 damping models) | Legacy IR slot; use typed v2 damping models for execution | `mechanics.materials[].mechanical_damping` |
+| `MagnetostrictionLaw.kind` | `str` | `"cubic"` | `1` | `"cubic"`, `"isotropic"`, or `"hexagonal"` | symmetry class of magnetoelastic energy density | Validated across all 4 lanes (`cubic`, `isotropic`, `hexagonal`) | `mechanics.laws[].kind` |
+| `MagnetostrictionLaw.B1` | `float \| None` | `None` | `Pa` | required and finite for `"cubic"` | cubic normal-strain coupling constant $B_1$ | Validated across all 4 lanes (Mode 1 & Mode 2) | `mechanics.laws[].b1` |
+| `MagnetostrictionLaw.B2` | `float \| None` | `None` | `Pa` | required and finite for `"cubic"` | cubic shear-strain coupling constant $B_2$ | Validated across all 4 lanes (Mode 1 & Mode 2) | `mechanics.laws[].b2` |
+| `MagnetostrictionLaw.lambda_s` | `float \| None` | `None` | `1` | required and finite for `"isotropic"` | isotropic saturation magnetostriction $\lambda_s$ | Validated across all 4 lanes via bidirectional v2 mechanics | `mechanics.laws[].lambda_s` |
+| `MechanicalLoad.strain` | `tuple[float, ...] \| None` | `None` | `1` | length 6 engineering-Voigt vector; finite values | prescribed $(\varepsilon_{11},\varepsilon_{22},\varepsilon_{33},\gamma_{23},\gamma_{13},\gamma_{12})$ | Validated across all 4 lanes (prescribed-strain Mode 1) | `mechanics.loads[].strain` |
+| `Magnetoelastic.magnet` | `str` | required | `1` | non-empty reference to a declared ferromagnet | target magnetic domain $\Omega_{\mathrm{mag}}$ | Validated across all 4 lanes (FDM/FEM CPU & GPU) | `energy[].magnet` |
+| `Magnetoelastic.body` | `str` | required | `1` | non-empty reference to a declared `ElasticBody` | host elastic domain $\Omega_{\mathrm{mech}}$ | Validated across all 4 lanes (FDM/FEM CPU & GPU) | `energy[].body` |
+| `Magnetoelastic.law` | `str` | required | `1` | non-empty reference to a declared `MagnetostrictionLaw` | constitutive magnetoelastic coupling law | Validated across all 4 lanes (FDM/FEM CPU & GPU) | `energy[].law` |
 
-### Planned FullMag v2 Python DSL extensions
+### Bidirectional FullMag v2 Python DSL extensions
 
-In FullMag v2, stage-level bidirectional mechanics attaches through `study.mechanics` with typed
-constructors covering all 7 crystal symmetries, crystal orientations, damping models, rotational
-invariance, thermal baths, and drives:
+In FullMag v2, object- and stage-level bidirectional mechanics attaches through
+`obj.elasticity` / `obj.magnetoelastic` / `obj.mechanical_bc` with typed constructors covering all
+7 crystal symmetries, crystal orientations, damping models, rotational invariance, thermal baths,
+and drives (validated across all 4 lanes; see {doc}`/examples/magnetoelastic/isolated-phonons/index`
+for zero-magnet `elastic_only` examples):
 
-| Planned v2 Python symbol | Role | Key fields / invariants |
+| Bidirectional v2 Python symbol | Role | Key fields / invariants |
 |---|---|---|
 | `ElasticMaterial.isotropic / cubic / hexagonal / trigonal_3m / tetragonal_4mmm / orthorhombic / voigt21` | 7-class Born-validated stiffness constructors | Cholesky $\mathbf{C}_V \succ 0$, optional `orientation: CrystalOrientation` ($SO(3)$ Bond transform) |
 | `MagnetostrictionLaw.cubic / cubic_from_lambda / isotropic / hexagonal` | Traceless bidirectional magnetoelastic laws | `B1, B2`, `(lambda_100, lambda_111)`, `lambda_s`, or `(B1_hex, B2_hex, B3_hex, B4_hex)` |
@@ -1080,8 +1089,8 @@ invariance, thermal baths, and drives:
 (physics-magnetoelastic-problem-ir)=
 ## ProblemIR semantics
 
-On `master`, the canonical energy term (`coupling.to_ir()`) references named records inside
-`MechanicsIR` (`crates/fullmag-ir/src/mechanics.rs`):
+In the canonical graph representation, the energy term (`coupling.to_ir()`) references named
+records inside `MechanicsIR` (`crates/fullmag-ir/src/mechanics.rs`):
 
 ```json
 {
@@ -1115,7 +1124,7 @@ In FullMag v2, `MechanicsIR` extends additively with explicit `coupling_mode`
 (`"stress_free" | "clamped"`), `ElasticMaterialV2IR` (`symmetry`, 21-entry upper-triangle Voigt
 storage, $SO(3)$ `orientation_matrix`, `damping`), `RotationalCouplingIR`, `ThermalAcousticBathIR`,
 typed `MechanicalBoundaryConditionV2IR` (8 variants), and `AcousticDriveIR`. Every legacy
-`master` `MechanicsIR` document remains strictly deserializable without silent semantic mutation.
+Mode 1 `MechanicsIR` document remains strictly deserializable without silent semantic mutation.
 
 (physics-magnetoelastic-round-trip-and-failure-semantics)=
 ## Round-trip and failure semantics
@@ -1123,8 +1132,8 @@ typed `MechanicalBoundaryConditionV2IR` (8 variants), and `AcousticDriveIR`. Eve
 - **Requested intent** preserves all authored graph names (`magnet`, `body`, `law`), stiffness
   constants, crystal orientation matrices, magnetostriction coefficients, anisotropy convention,
   damping variant, mechanical loads, and device/precision requests verbatim in `ProblemIR`.
-- **Resolved execution** records the selected execution plan (`FemMagnetoelasticPlanIR` and
-  `FemMechanicalPlanIR` on `master`, extended with `MechanicsExecutionPlanIR` in v2), the active
+- **Resolved execution** records the selected execution plan (`FemMagnetoelasticPlanIR`,
+  `FemMechanicalPlanIR`, and `FdmElastodynamicsPlanIR`), the active
   solver lane, floating-point precision, and whether strain is prescribed or solved dynamically.
 - **Validation errors** reject missing graph references (`magnet`, `body`, `law`), duplicate
   `Magnetoelastic` terms on the same magnetic body, Voigt vectors whose length differs from 6,
@@ -1133,11 +1142,11 @@ typed `MechanicalBoundaryConditionV2IR` (8 variants), and `AcousticDriveIR`. Eve
   $\det\mathbf{R} \neq +1$), indefinite Kelvin–Voigt viscosity matrices, or $T > 0$ paired with
   `NoMechanicalDamping` (`thermal_acoustic_bath_requires_damping`).
 - **Unsupported combinations** fail closed at the planner boundary and are never silently
-  converted or dropped: on `master`, this includes `kind="isotropic"` (`lambda_s`),
-  `QuasistaticElasticity`, `Elastodynamics`, `prescribed_stress`, `body_force`, and full public
-  FDM workflows. In v2, requesting `include_barnett_gyromagnetic=True`,
-  `include_shape_rotation=True`, or piezoelectric electro-elastic Gauss solves fails closed with
-  explicit v2.1 deferral diagnostics.
+  converted or dropped: requesting `include_barnett_gyromagnetic=True`,
+  `include_shape_rotation=True`, `incompressible_taylor_hood` ($\nu_{\mathrm{eff}} \ge 0.499$),
+  `Hybrid` coupling, `Float32` spectral/FEM mechanics, `Lebedev4Grid` spectral execution, or
+  self-consistent piezoelectric electro-elastic Gauss solves fails closed with explicit v2.1
+  deferral or unsupported-capability diagnostics.
 
 (physics-magnetoelastic-implementation-mapping)=
 ## Implementation mapping
@@ -1147,9 +1156,10 @@ typed `MechanicalBoundaryConditionV2IR` (8 variants), and `AcousticDriveIR`. Eve
   (`class ElasticMaterial`, `class ElasticBody`, `class MagnetostrictionLaw`,
   `class MechanicalBoundaryCondition`, `class MechanicalLoad`).
 - **Canonical IR & planning:** `crates/fullmag-ir/src/mechanics.rs` (`MechanicsIR` and typed
-  records) and `crates/fullmag-plan/src/fem.rs` (`resolve_fem_magnetoelastic_plan`) enforce
-  prescribed-strain legality and fail-closed diagnostics.
-- **Native field/energy kernels (`master`):**
+  records) and `crates/fullmag-plan/src/fem.rs` (`resolve_fem_magnetoelastic_plan`) plus
+  `crates/fullmag-plan/src/mechanics.rs` enforce legality and fail-closed diagnostics across all
+  4 lanes.
+- **Native field/energy kernels (Mode 1 prescribed-strain & bidirectional v2):**
   - Rust FDM reference routines: `crates/fullmag-engine/src/magnetoelastic.rs`
     (`h_mel_single_with_ms`, `e_mel_density_single`).
   - FEM CPU MFEM realization: `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp`
@@ -1166,7 +1176,7 @@ typed `MechanicalBoundaryConditionV2IR` (8 variants), and `AcousticDriveIR`. Eve
 (physics-magnetoelastic-validation)=
 ## Validation and verification benchmarks
 
-### Current prescribed-strain verification suite (`master`)
+### Prescribed-strain verification suite (Mode 1)
 
 - Zero field and zero energy identically for zero strain $\boldsymbol{\varepsilon}^{\mathrm{eng}} = \mathbf{0}$.
 - Exact analytical normal-strain components ($B_1$) and factor-of-two engineering-shear verification
@@ -1207,13 +1217,10 @@ verification gates (detailed quantitatively in {doc}`numerical-methods-and-libra
 (physics-magnetoelastic-limitations)=
 ## Limitations
 
-- On `master`, quasistatic elasticity, bidirectional elastodynamics, anisotropic 7-class elasticity,
-  hexagonal 4-constant magnetostriction, Melcher rotational coupling, mechanical damping, absorbing
-  layers, and thermal acoustic baths are schema/architecture specifications and are not yet
-  executable runtime features.
 - Finite-strain kinematics, self-consistent piezoelectric Gauss-law electrostatics, Barnett
-  gyromagnetic fields (`include_barnett_gyromagnetic`), and deformed-mesh magnetostatic shape-tilt
-  rotation (`include_shape_rotation`) are deferred to v2.1.
+  gyromagnetic fields (`include_barnett_gyromagnetic`), deformed-mesh magnetostatic shape-tilt
+  rotation (`include_shape_rotation`), mixed Taylor–Hood elements for $\nu_{\mathrm{eff}} \ge 0.499$,
+  `Hybrid` coupling, and `Float32` spectral/FEM mechanics are deferred to v2.1 and fail closed.
 - Plasticity, viscoelastic creep beyond Kelvin–Voigt/Rayleigh models, and temperature-dependent
   elastic moduli $C_{ijkl}(T)$ are outside current scope.
 
