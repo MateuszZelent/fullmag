@@ -128,7 +128,7 @@ compiled native capability bitmasks before allocating solver memory:
 For a 3D staggered grid with cell spacings $(\Delta x, \Delta y, \Delta z)$ and orthonormal
 Kelvin–Mandel stiffness $\mathbf{C}_{\mathrm{KM}}$ and viscosity $\boldsymbol{\eta}_{\mathrm{KM}}$,
 explicit time stepping must obey both the hyperbolic acoustic CFL condition and the parabolic
-Kelvin–Voigt diffusion limit (both enforced in the solver-branch planner's
+Kelvin–Voigt diffusion limit (both enforced in the planner's
 `FdmElastodynamicsPlanIR` alongside the horizontal IMEX-$z$ wave-speed guard `v_imex_m_s`):
 
 ```{math}

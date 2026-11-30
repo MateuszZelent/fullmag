@@ -69,19 +69,21 @@ Two distinct physical regimes arise:
    magnon–polarons into $\Omega_{\mathrm{sub}}$.
 
 ```{figure} /_static/diagrams/magnetoelastic-voigt-strain-coupling.svg
-:alt: Two-panel diagram of magnetoelastic coupling in Fullmag: Panel (a) maps the symmetric 3x3 strain tensor to the 6-component engineering-Voigt vector (epsilon_11, epsilon_22, epsilon_33, gamma_23, gamma_13, gamma_12), highlighting the factor of 2 in engineering shear gamma_ij = 2 epsilon_ij and the resulting B_1/B_2 energy density and field; Panel (b) maps the Fullmag mechanics object graph and separates the executable FEM prescribed-strain subset from fail-closed FDM and coupled-mechanics roadmaps.
+:alt: Two-panel diagram of magnetoelastic coupling in FullMag: Panel (a) maps the symmetric 3x3 strain tensor to the 6-component engineering-Voigt vector (epsilon_11, epsilon_22, epsilon_33, gamma_23, gamma_13, gamma_12), highlighting the factor of 2 in engineering shear gamma_ij = 2 epsilon_ij and the resulting B_1/B_2 energy density and field; Panel (b) shows bidirectional magnon-phonon coupling between LLG spin dynamics on Omega_mag and elastodynamics on Omega_mech through H_mel + H_rot, sigma^me + sigma^rot, energy balance, and Melcher angular-momentum conservation.
 :width: 100%
 :name: fig-magnetoelastic-voigt-strain-coupling
 :figclass: fm-physics-figure
 
-Engineering-Voigt strain convention and FullMag magnetoelastic object-graph boundaries. Panel (a)
+Engineering-Voigt strain convention and bidirectional magnon–phonon coupling in FullMag. Panel (a)
 shows the tensor-to-Voigt mapping where normal strains couple through $B_1$ and engineering shear
 strains $\gamma_{ij}=2\varepsilon_{ij}$ are halved in the kernel to recover tensor shear
 $\varepsilon_{ij}$ in $2B_2\varepsilon_{ij}m_im_j$ (compare Kittel 1949; Vanderveken *et al.*
-2021). Panel (b) shows `ElasticMaterial`, `ElasticBody`, `MagnetostrictionLaw`, `MechanicalLoad`,
-and `Magnetoelastic`, isolating the executable FEM CPU/GPU prescribed-strain subset from
-semantic-only isotropic laws, FDM public plans, and coupled elasticity/elastodynamics solvers
-(Vanderveken *et al.* 2021; Flauger *et al.* 2026).
+2021). Panel (b) summarizes the validated bidirectional coupling between LLG spin dynamics on
+$\Omega_{\mathrm{mag}}$ and small-strain elastodynamics on $\Omega_{\mathrm{mech}}$ via
+$\mathbf{H}_{\mathrm{mel}} + \mathbf{H}_{\mathrm{rot}}$,
+$\boldsymbol{\sigma}^{\mathrm{me}} + \boldsymbol{\sigma}^{\mathrm{rot}}$, total energy balance,
+and Melcher angular-momentum conservation across all four FDM/FEM CPU/GPU lanes (Vanderveken
+*et al.* 2021; Flauger *et al.* 2026).
 ```
 
 Boundary conditions, absorbing boundaries (Rayleigh sponge ABL and ADE CFS-PML), multilayer
