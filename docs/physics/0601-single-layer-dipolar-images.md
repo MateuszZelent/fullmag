@@ -108,12 +108,12 @@ The standard XY workspace has shape $(N_x,N_y,2)$.
 (single-layer-dipolar-implementation-mapping)=
 #### CPU and CUDA
 
-The CPU reference and native CUDA use the same host tensor sums.
-The dedicated centred XY CUDA path uses a single plane for the
-one-layer Fourier transform. The standard host workspace retains
-its two-plane padding. Existing CUDA precision and admission policy
-still applies. The shared XY builder reports unsupported cell
-geometry before FFT planning.
+The CPU reference and native single-grid CUDA FDM use the same
+host tensor sums. The dedicated centred XY CUDA path and the
+standard CPU workspace both pad the one-layer transform to two
+planes in Z. The CUDA precision and admission policies still
+apply. The shared XY builder reports unsupported cell geometry
+before FFT planning.
 
 ### 3.2 FEM and hybrid
 
