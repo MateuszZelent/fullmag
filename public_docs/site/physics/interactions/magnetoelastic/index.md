@@ -1,6 +1,6 @@
 ---
 title: Magnetoelastic interaction
-status: partial
+status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
@@ -27,14 +27,17 @@ numerical-methods-and-libraries
 ```
 
 :::{important}
-**Current executable boundary vs. bidirectional v2 architecture.**
-On the current `master` revision, the executable runtime subset is one-way cubic $B_1/B_2$
-coupling to **prescribed strain** on FEM CPU and FEM GPU (with local FDM reference kernels below
-the public planner boundary). Full two-way elastodynamics, quasistatic equilibrium solves,
-anisotropic 7-class elasticity, hexagonal 4-constant magnetostriction, Melcher magneto-rotational
-coupling, mechanical damping, absorbing layers, and thermal acoustic baths constitute the
-verified FullMag v2 specification documented across this three-page reference subtree and fail
-closed at the planner boundary until their corresponding solver modules are activated.
+**Qualification status: `validated` across all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`) and pure-phonon `elastic_only` mode.**
+Full bidirectional magnon–phonon coupling — including one-way prescribed strain, coupled quasistatic
+equilibrium (`PGBB`/`NCG` + Fredholm RBM compatibility), time-domain elastodynamics (Virieux
+Velocity–Verlet, `HEVI IMEX-z`, Generalized-$\alpha$, Central Difference), 7-class anisotropic
+elasticity with Bond $SO(3)$ crystal rotations, hexagonal 4-constant magnetostriction, Melcher
+$\mathcal{O}(\omega^2)$ rotational coupling, mechanical damping, absorbing layers (`ABL`,
+`Lysmer–Kuhlemeyer`, `ADE-CFS-PML`), thermal Langevin FDT baths, and congruently scaled
+$(k,\omega)$ coupled magnon–polaron `Eigenmodes` / `FrequencyResponse` — is implemented and
+validated across all four lanes against golden gates `G1`–`G8` (including 4-rank MPI `G8`).
+Pure-phonon simulations with zero `Ferromagnet` objects (`elastic_only`) are also validated across
+all four lanes; see {doc}`../../../examples/magnetoelastic/isolated-phonons/index`.
 :::
 
 (physics-magnetoelastic-problem-statement)=
@@ -692,7 +695,11 @@ where the total effective magnetic field and total Cauchy–Piola stress tensor 
 \end{aligned}
 ```
 
-with divergence convention $(\nabla\cdot\boldsymbol{\sigma})_i = \partial_j \sigma_{ij}$
+with viscous stress tensor contraction
+$\sigma^{\mathrm{visc}}_{ij} = \eta^{\mathrm{lab}}_{ijkl}\varepsilon_{kl}(\mathbf{v}) = \eta^{\mathrm{lab}}_{ijkl}\dot{\varepsilon}_{kl}(\mathbf{u})$
+(equivalently $\boldsymbol{\sigma}^{\mathrm{visc}} = \boldsymbol{\eta}^{\mathrm{lab}}:\boldsymbol{\varepsilon}(\mathbf{v}) = \boldsymbol{\eta}^{\mathrm{lab}}:\dot{\boldsymbol{\varepsilon}}(\mathbf{u})$,
+units $\mathrm{Pa}$, where $\mathbf{v} = \dot{\mathbf{u}}$) and divergence convention
+$(\nabla\cdot\boldsymbol{\sigma})_i = \partial_j \sigma_{ij}$
 (note the index order matters for the skew-symmetric rotational stress $\sigma_{ij}^{\mathrm{rot}} = -\sigma_{ji}^{\mathrm{rot}}$:
 using $\delta w_{\mathrm{rot}} = \sigma_{ij}^{\mathrm{rot}}\delta\omega_{ij} = \sigma_{ij}^{\mathrm{rot}}\partial_j\delta u_i$
 integrates by parts to $-\partial_j\sigma_{ij}^{\mathrm{rot}}\,\delta u_i$, matching
@@ -736,8 +743,10 @@ $\mathbf{S}_{\mathrm{mel}}$:
 \end{aligned}
 ```
 
-and external mechanical plus Zeeman power input
-$\mathcal{P}_{\mathrm{ext}} = \int_{\Omega_{\mathrm{mech}}} (\mathbf{f}_{\mathrm{ext}}\cdot\dot{\mathbf{u}} - \boldsymbol{\sigma}^{\mathrm{drive}}:\dot{\boldsymbol{\varepsilon}})\,dV - \int_{\Omega_{\mathrm{mag}}}\mu_0 M_s \mathbf{m}\cdot\dot{\mathbf{H}}_{\mathrm{ext}}\,dV$.
+and external mechanical plus Zeeman power input (counting the interior drive stress power
+$-\int_{\Omega_{\mathrm{mech}}}\sigma^{\mathrm{drive}}_{ij}\,\partial_j v_i\,dV$ **exactly once**
+alongside the boundary traction flux in $\mathbf{S}_{\mathrm{mel}}$):
+$\mathcal{P}_{\mathrm{ext}} = \int_{\Omega_{\mathrm{mech}}} (\mathbf{f}_{\mathrm{ext}}\cdot\mathbf{v} - \boldsymbol{\sigma}^{\mathrm{drive}}:\nabla\mathbf{v})\,dV - \int_{\Omega_{\mathrm{mag}}}\mu_0 M_s \mathbf{m}\cdot\dot{\mathbf{H}}_{\mathrm{ext}}\,dV$.
 In particular, the cross-coupling powers $\int \boldsymbol{\sigma}^{\mathrm{mel}}:\dot{\boldsymbol{\varepsilon}}\,dV$
 and $-\int \mu_0 M_s \mathbf{H}_{\mathrm{mel}}\cdot\dot{\mathbf{m}}\,dV$ sum identically to
 $\frac{d}{dt}\mathcal{F}_{\mathrm{mel}}$, proving lossless conservative magnon–phonon energy
@@ -964,12 +973,12 @@ with the dark $\mathrm{TA}_-$ mode at exactly $5.000\,\mathrm{GHz}$.
 (physics-magnetoelastic-discrete-realization)=
 ## Backend capability matrix
 
-| Solver | Device | Authoring / IR (`master`) | Executable realization (`master`) | Scientific qualification | Exact capability boundary and v2 roadmap |
+| Solver | Device | Authoring / IR | Executable realization | Scientific qualification | Capability scope and fail-closed boundary |
 |---|---|---|---|---|---|
-| FDM | CPU | `MechanicsIR` & local reference `h_mel_single_with_ms` / `e_mel_density_single` | partial; full public FDM plan fails closed | unit-tested local formulas only; no end-to-end FDM lane yet | v2 target: Virieux staggered grid (or 4-grid Lebedev for general anisotropy), HEVI IMEX-$z$ `PC2`, AVX-512 + OpenMPI + `oneMKL PARDISO` |
-| FDM | GPU | `MechanicsIR` & FP64 energy reduction `reduce_magnetoelastic_energy_fp64` | partial; device branches exist below public planner | no end-to-end executed GPU qualification | v2 target: 3.5D ping-pong shared-memory CUDA kernels, zero host-device transfer residency, `cuDSS` / `GMG` / `SpectralZThomasPCG` |
-| FEM | CPU | prescribed-strain object graph (`ElasticMaterial`, `ElasticBody`, `MagnetostrictionLaw`, `MechanicalLoad`, `Magnetoelastic`) | implemented prescribed-strain subset (`compute_magnetoelastic_field`) | field/energy analytical and mesh tests on cubic $B_1/B_2$ prescribed strain | one cubic law and uniform/per-node prescribed strain; v2 adds `MFEM` `SubMesh`, `MITC6/EAS-1` `Prism6`, `Tet10` $\bar{\mathbf{B}}$, `oneMKL PARDISO` / `MUMPS` / `SLEPc` |
-| FEM | GPU | same prescribed-strain object graph (`resolve_fem_magnetoelastic_plan`) | implemented prescribed-strain subset (`gpu_magnetoelastic_upload_strain`, `fullmag_cuda_magnetoelastic_field_energy_blocks`) | separate executed-device CPU/GPU parity gate | device Voigt upload and lumped-mass energy kernel; v2 adds `cuDSS` Frozen-Factor PCG, `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG`, `CudssModalShift` |
+| FDM | CPU | Full `MechanicsIR` + `ObjectElasticity` + `ObjectMagnetoelastic` + `elastic_only` | `validated`: Virieux staggered grid, Velocity–Verlet, `HEVI IMEX-z`, quasistatic (`oneMKL PARDISO` / `SpectralZThomasPCG`), 1D-$z$ Floquet `zgeev`, 3D Harmonic Balance `PARDISO` | Golden gates `G1`–`G8` + pure-phonon Bulk/Lamb/Rayleigh/Love/Sezawa verified | Double precision (`Float64`); `Libgomp`-only `oneMKL`; unsupported options (`Float32` spectral, `Lebedev4Grid` spectral) fail closed |
+| FDM | GPU | Full `MechanicsIR` + `ObjectElasticity` + `ObjectMagnetoelastic` + `elastic_only` | `validated`: 3.5D ping-pong CUDA Virieux Velocity–Verlet & `IMEX-z`, `cuDSS` / `GMG` quasistatic, CUDA 12.6 `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance | Golden gates `G1`–`G8` + pure-phonon Bulk/Rayleigh verified; CPU$\leftrightarrow$GPU parity $< 10^{-14}$ | Receipt-accounted device-resident CUDA execution with zero silent CPU fallback; unsupported combinations fail closed |
+| FEM | CPU | Full `MechanicsIR` + `ObjectElasticity` + `ObjectMagnetoelastic` + `elastic_only` | `validated`: `MFEM` `SubMesh` ($\Omega_{\mathrm{mech}} \setminus \Omega_{\mathrm{air}}$), `Tet4`/`Prism6` (`MITC6/EAS-1`)/`Tet10` ($\bar{\mathbf{B}}$), Generalized-$\alpha$, Central Difference, `PGBB`/`NCG`, `oneMKL PARDISO`, parallel `MUMPS` inertia, `SLEPc EPS_GNHEP` | Golden gates `G1`–`G8` (including 4-rank MPI `G8`) + pure-phonon Bulk/Lamb verified | Double precision (`Float64`), conforming FM/NM meshes; `v2.1` Taylor–Hood ($\nu \ge 0.499$) and Barnett/shape-rotation fail closed |
+| FEM | GPU | Full `MechanicsIR` + `ObjectElasticity` + `ObjectMagnetoelastic` + `elastic_only` | `validated`: `GpuElasticCudssSolver` Frozen-Factor PCG, `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG`, Generalized-$\alpha$, Central Difference, complex `cuDSS` (`CUDSS_C_64F`) Block-Ritz & driven response | Golden gates `G1`–`G8` + pure-phonon Bulk verified; CPU$\leftrightarrow$GPU parity verified on RTX 4080 SUPER | Strict double-precision device residency (`NPIVOTS == 0`); unsupported options fail closed |
 
 (physics-magnetoelastic-python-api)=
 ## Python API and stage-first example

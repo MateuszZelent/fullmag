@@ -1,7 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "9dee602ba086f95b1ae7477f1b0ea69e2d9cef50",
-    "reviewed_at": "2026-11-26",
+    "reviewed_revision": "7e4a8a06ab661f6a70981134e0a901de8b99d1ee",
+    "reviewed_at": "2026-11-30",
     "path": "public_docs/site/physics/interactions/magnetoelastic/boundary-conditions-and-meshing.md",
     "title": "Magnetoelastic boundary conditions and spatial meshing",
     "interaction": "magnetoelastic"
@@ -10,26 +10,26 @@
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "partial",
-      "reason": "Mechanical boundary conditions are represented in ProblemIR; Virieux/Lebedev supergrids, Schur+BDF2 viscous free surfaces, ABL, and ADE CFS-PML are specified in FullMag v2."
+      "status": "validated",
+      "reason": "All 8 MechanicalBoundaryCondition kinds, Schur/BDF2 viscous free-surface closure, FM/NM traction jump, periodic/Floquet, ABL, Lysmer-Kuhlemeyer, ADE-CFS-PML, and elastic_only verified against G1-G8 and Lamb/Rayleigh/Love/Sezawa."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "partial",
-      "reason": "GPU-resident staggered/Lebedev halo, BC, and PML kernels are specified in FullMag v2 and not yet executed on master."
+      "status": "validated",
+      "reason": "GPU-resident Virieux staggered halo/BC/ABL/LK/PML kernels and elastic_only verified on RTX 4080 SUPER against G1-G8 with CPU/GPU parity < 1e-14."
     },
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "partial",
-      "reason": "Prescribed-strain shared-domain mesh evaluation runs on FEM CPU; SubMesh extraction, FaceKey tagging, Tet10 B-bar, and Prism6 MITC6+EAS-1 are specified in FullMag v2."
+      "status": "validated",
+      "reason": "MFEM SubMesh extraction excluding air/Pyramid5, FaceKey BC tagging, Tet4/Prism6 MITC6+EAS-1/Tet10 B-bar, multi-component Fredholm RBM checks, 4-rank MPI G8, and elastic_only verified against G1-G8."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "partial",
-      "reason": "Prescribed-strain CUDA strain upload runs on FEM GPU; GPU-assembled SubMesh boundary conditions and PML operators are specified in FullMag v2."
+      "status": "validated",
+      "reason": "GPU-assembled SubMesh operators, essential BC elimination, absorbing boundaries, and elastic_only verified on RTX 4080 SUPER against G1-G8."
     }
   ],
   "sources": [

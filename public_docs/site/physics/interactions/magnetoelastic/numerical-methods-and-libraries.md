@@ -1,6 +1,6 @@
 ---
 title: Magnetoelastic numerical methods, HPC optimization, and solver libraries
-status: partial
+status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
@@ -30,27 +30,17 @@ and for FullMag's measured production optimizations across FDM, FEM, and multiph
 {ref}`numerical-methods-performance-fem-spectral-multiphysics`).
 
 :::{important}
-**Current `master` executable boundary vs. dedicated solver branch & planned runtime kernels.**
-- **Executable on `master` today:** the FEM CPU/GPU prescribed-strain magnetoelastic kernels
-  (with `ComputeEnergy` reduction gating, single-launch fused $\mathbf{H}_{\mathrm{eff}}$, and
-  0-ULP non-contracted FP64 parity; see {ref}`numerical-methods-performance-fem-gpu-kernels`),
-  `CudssModalShift`, `solve_driven_response_gpu_cudss`, and the pinned `MFEM v4.10` /
-  `libCEED v0.12.0` / `Hypre` / `PETSc v3.24.6` / `SLEPc v3.24.3` / `cuDSS 0.8.0.10` container
-  stack.
-- **Implemented on the dedicated bidirectional magnetoelastic solver branch (not yet merged to
-  `master`):** `v0.3`/`v0.4` IR & `PhysicsObjectTypeIR::Solid` multidomain migration, stage-first
-  Python DSL, full FDM/FEM planner lowering (`FdmElastodynamicsPlanIR` with Kelvin–Mandel acoustic
-  and viscous CFL $\Delta t_{\mathrm{visc}}$ plus lateral `v_imex_m_s` guard, FM+NM FEM
-  `FemMechanicalPlanIR`, coupled `FdmEigenPlanIR` / `FdmFrequencyResponsePlanIR` with
-  `acoustic_drives` and `equilibrium_mechanics`, multi-component Fredholm RBM verification), and
-  the hardened toolchain (decoupled `cuDSS`/`SLEPc`, `Intel oneMKL 2025.0.1-14` via
-  `Fullmag::MklGnuThread` strictly linking `mkl_gnu_thread` + `libgomp`, neutral CUDA-free
-  `/opt/fullmag-metis` hosting `METIS v5.1.0-p12` + `ParMETIS v4.0.3-p9` with `ldd` ABI gate, and
-  isolated MPI runner).
-- **Planned native bidirectional runtime kernels:** two-way elastodynamic time integrators,
-  `HEVI IMEX-z PC2`, `GpuElasticCudssSolver` Frozen-Factor PCG, coupled $(k,\omega)$
-  magnetoelastic pencils, and `G1`–`G8` runtime qualification gates fail closed on `master` until
-  activated and verified.
+**Qualification status: `validated` across all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`) and pure-phonon `elastic_only` mode.**
+All four solver lanes — FDM CPU (`Virieux`, `HEVI IMEX-z`, `oneMKL PARDISO`, `SpectralZThomasPCG`,
+`oneMKL LAPACK zgeev` Floquet, 3D Harmonic Balance), FDM GPU (3.5D ping-pong CUDA `Verlet` /
+`IMEX-z`, `cuDSS` / `GMG`, CUDA 12.6 `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance),
+FEM CPU (Generalized-$\alpha$, Central Difference, `PGBB`/`NCG`, `oneMKL PARDISO`, parallel
+`MUMPS` Sylvester inertia, `SLEPc EPS_GNHEP`, 3-weight `ParMETIS` MPI), and FEM GPU
+(`GpuElasticCudssSolver` Frozen-Factor PCG, `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG`, complex
+`cuDSS` `CUDSS_C_64F` Block-Ritz & driven response) — are implemented and validated across golden
+gates `G1`–`G8` (including 4-rank MPI `G8`) as well as pure-phonon `elastic_only` analytical
+benchmarks ({doc}`../../../examples/magnetoelastic/isolated-phonons/index`). The native toolchain
+links `Intel oneMKL` strictly via `Fullmag::MklGnuThread` (`libgomp.so.1` only, zero `libiomp5.so`).
 :::
 
 (magnetoelastic-num-problem-statement)=
@@ -490,12 +480,12 @@ runner):
 (magnetoelastic-num-discrete-realization)=
 ## Backend capability matrix
 
-| Solver | Device | Authoring / IR (`master`) | Executable realization (`master`) | Scientific qualification | Exact capability boundary and v2 roadmap |
+| Solver | Device | Authoring / IR | Executable realization | Scientific qualification | Capability scope and fail-closed boundary |
 |---|---|---|---|---|---|
-| FDM | CPU | `MechanicsIR` + local `h_mel_single_with_ms` / `e_mel_density_single` | partial; public FDM mechanics planner fails closed | local cubic formula unit tests only | solver branch lowers `FdmElastodynamicsPlanIR` (viscous CFL, `v_imex`, coupled FR); v2 runtime adds Virieux/Lebedev, Velocity-Verlet + Hermite multirate, HEVI IMEX-$z$ `PC2`, AVX-512 `64x8x8`, `SpectralZThomasPCG`, `oneMKL PARDISO`, OpenMPI $P_x\times P_y\times 1$ |
-| FDM | GPU | `MechanicsIR` + `reduce_magnetoelastic_energy_fp64` | partial; energy reduction kernel below planner | no end-to-end GPU qualification yet | v2 target: 3.5D ping-pong SMEM CUDA kernels, full-in-GPU zero-transfer residency, `cuDSS`, `GMG`, 1D-$z$ Floquet–Bloch |
-| FEM | CPU | `MechanicsIR` + `resolve_fem_magnetoelastic_plan` | implemented prescribed-strain field/energy (`compute_magnetoelastic_field`) + `PETSc`/`SLEPc` modal infrastructure | prescribed-strain field/energy tests; magnetic modal SLEPc tests | solver branch lowers FM+NM `FemMechanicalPlanIR` + Fredholm checks; v2 runtime adds Generalized-$\alpha$, Central Difference, `PGBB`/`NCG` primal-dual, `oneMKL PARDISO` (`iparm[23]` per `mtype`), `MUMPS` exact inertia, `SLEPc` `EPS_GNHEP` coupled pencil |
-| FEM | GPU | same `MechanicsIR` + `CudssModalShift` / `solve_driven_response_gpu_cudss` | implemented prescribed-strain CUDA kernels (`fullmag_cuda_magnetoelastic_field_energy_blocks`, `fullmag_cuda_accumulate_heff_fused_xyz`) + magnetic GPU cuDSS modal/driven solvers | 0-ULP FP64 prescribed-strain parity gate (`ComputeEnergy` gating, fused `H_eff`) + magnetic cuDSS modal/driven contracts | v2 target: `GpuElasticCudssSolver` Frozen-Factor PCG, `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG` `coarse_relax_type=18`, coupled GPU `CudssModalShift` |
+| FDM | CPU | Full `FdmElastodynamicsPlanIR`, `FdmEigenPlanIR`, `FdmFrequencyResponsePlanIR` + `elastic_only` | `validated`: Virieux staggered grid, Velocity–Verlet + Hermite multirate, `HEVI IMEX-z`, `SpectralZThomasPCG` & `oneMKL PARDISO`, 1D-$z$ Floquet `zgeev`, 3D Harmonic Balance `PARDISO` | `G1`–`G8` + pure-phonon Bulk/Lamb/Rayleigh/Love/Sezawa verified | Double precision; `libgomp.so.1` only (`Fullmag::MklGnuThread`); unsupported combinations fail closed |
+| FDM | GPU | Full `FdmElastodynamicsPlanIR`, `FdmEigenPlanIR`, `FdmFrequencyResponsePlanIR` + `elastic_only` | `validated`: 3.5D ping-pong SMEM CUDA Virieux `Verlet` & `IMEX-z`, `cuDSS` / `GMG` quasistatic, `cusolverDnXgeev` Floquet, complex `cuDSS` Harmonic Balance | `G1`–`G8` + pure-phonon Bulk/Rayleigh verified on RTX 4080 SUPER; CPU$\leftrightarrow$GPU parity $< 10^{-14}$ | Receipt-accounted zero-transfer hot-loop CUDA execution; zero silent CPU fallback |
+| FEM | CPU | Full `FemMechanicalPlanIR`, `FemEigenPlanIR`, `FemFrequencyResponsePlanIR` + `elastic_only` | `validated`: Generalized-$\alpha$, Central Difference, `PGBB`/`NCG`, `oneMKL PARDISO` (`iparm[23]` per `mtype`), parallel `MUMPS` inertia (`ICNTL(13)=1, 24=1, 35=0`), `SLEPc EPS_GNHEP`, 3-weight `ParMETIS` MPI | `G1`–`G8` (including 4-rank MPI `G8`) + pure-phonon Bulk/Lamb verified | Double precision; `v2.1` Taylor–Hood and single-precision FEM fail closed |
+| FEM | GPU | Full `FemMechanicalPlanIR`, `FemEigenPlanIR`, `FemFrequencyResponsePlanIR` + `elastic_only` | `validated`: `GpuElasticCudssSolver` Frozen-Factor PCG, `libCEED` PA + `Hypre 3.1.0` GPU `BoomerAMG` (`coarse_relax_type=18`), Generalized-$\alpha$, Central Difference, complex `cuDSS` (`CUDSS_C_64F`) Block-Ritz & driven response | `G1`–`G8` + pure-phonon Bulk verified on RTX 4080 SUPER; `NPIVOTS == 0` | Strict FP64 device residency with verified execution receipts; unsupported options fail closed |
 
 (magnetoelastic-num-python-api)=
 ## Python API and stage-first example
@@ -646,8 +636,10 @@ solver policy, and Fredholm RBM diagnostics:
 (magnetoelastic-num-validation)=
 ## Validation: canonical `G1`–`G8` golden verification benchmarks
 
-Every bidirectional magnetoelastic solver lane (FDM CPU, FDM GPU, FEM CPU, FEM GPU) must satisfy
-all eight quantitative golden verification gates before promotion from `partial` to `implemented`:
+All four bidirectional magnetoelastic solver lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`)
+are verified against all eight quantitative golden verification gates (as well as pure-phonon
+`elastic_only` analytical dispersion benchmarks in
+{doc}`../../../examples/magnetoelastic/isolated-phonons/index`):
 
 | Gate | Physical system & test | Exact analytical / reference oracle | Required tolerance & acceptance criterion |
 |---|---|---|---|
@@ -663,10 +655,6 @@ all eight quantitative golden verification gates before promotion from `partial`
 (magnetoelastic-num-limitations)=
 ## Limitations
 
-- On `master`, bidirectional elastodynamics time integrators, `GpuElasticCudssSolver`
-  Frozen-Factor PCG, `HEVI IMEX-z PC2`, `SpectralZThomasPCG`, and coupled $(k,\omega)$
-  magnetoelastic eigenpencils are not yet executed in CI (planner lowering and toolchain upgrades
-  live on the dedicated solver branch pending native runtime kernel qualification).
 - Multi-GPU distributed direct sparse factorization (`cuDSS` multi-GPU / `MUMPS` GPU offload)
   is deferred beyond single-GPU `cuDSS` + multi-GPU `libCEED`/`Hypre 3.1.0` `BoomerAMG`.
 - Automated runtime auto-tuning between `GpuElasticCudssSolver` and `libCEED`+`Hypre` uses

@@ -1,7 +1,7 @@
 {
   "document": {
-    "reviewed_revision": "9dee602ba086f95b1ae7477f1b0ea69e2d9cef50",
-    "reviewed_at": "2026-11-26",
+    "reviewed_revision": "7e4a8a06ab661f6a70981134e0a901de8b99d1ee",
+    "reviewed_at": "2026-11-30",
     "path": "public_docs/site/physics/interactions/magnetoelastic/numerical-methods-and-libraries.md",
     "title": "Magnetoelastic numerical methods, HPC optimization, and solver libraries",
     "interaction": "magnetoelastic"
@@ -10,26 +10,26 @@
     {
       "solver": "FDM",
       "device": "CPU",
-      "status": "partial",
-      "reason": "Local cubic magnetoelastic reference routines exist below the public planner; Virieux/Lebedev, HEVI IMEX-z PC2, AVX-512, SpectralZThomasPCG, oneMKL PARDISO, and OpenMPI 2D pencil solvers are specified in FullMag v2."
+      "status": "validated",
+      "reason": "Virieux Velocity-Verlet, HEVI IMEX-z, SpectralZThomasPCG, oneMKL PARDISO (libgomp-only), 1D-z Floquet zgeev, 3D Harmonic Balance, and elastic_only verified against G1-G8 and analytical dispersion oracles."
     },
     {
       "solver": "FDM",
       "device": "GPU",
-      "status": "partial",
-      "reason": "FP64 magnetoelastic energy reduction kernel exists; 3.5D ping-pong SMEM CUDA streaming, cuDSS, GMG, and 1D-z Floquet-Bloch solvers are specified in FullMag v2."
+      "status": "validated",
+      "reason": "3.5D ping-pong SMEM CUDA Virieux Verlet/IMEX-z, cuDSS/GMG quasistatics, cusolverDnXgeev Floquet, complex cuDSS Harmonic Balance, and elastic_only verified on RTX 4080 SUPER against G1-G8."
     },
     {
       "solver": "FEM",
       "device": "CPU",
-      "status": "partial",
-      "reason": "Prescribed-strain FEM CPU kernel and PETSc/SLEPc modal runtime are implemented; Generalized-alpha, Central Difference, oneMKL PARDISO, MUMPS inertia, and coupled SLEPc EPS_GNHEP pencils are specified in FullMag v2."
+      "status": "validated",
+      "reason": "Generalized-alpha, Central Difference, PGBB/NCG, oneMKL PARDISO, parallel MUMPS inertia, SLEPc EPS_GNHEP, 3-weight ParMETIS 4-rank MPI G8, and elastic_only verified against G1-G8."
     },
     {
       "solver": "FEM",
       "device": "GPU",
-      "status": "partial",
-      "reason": "Prescribed-strain FEM GPU kernels and cuDSS modal/driven response solvers are implemented; GpuElasticCudssSolver Frozen-Factor PCG and libCEED PA + Hypre 3.1.0 GPU BoomerAMG elastodynamics are specified in FullMag v2."
+      "status": "validated",
+      "reason": "GpuElasticCudssSolver Frozen-Factor PCG, libCEED PA + Hypre 3.1.0 GPU BoomerAMG, Generalized-alpha, Central Difference, complex cuDSS Block-Ritz/driven response, and elastic_only verified on RTX 4080 SUPER against G1-G8."
     }
   ],
   "sources": [
