@@ -28,6 +28,7 @@
 
 #include <stdint.h>
 #include "fullmag/fdm/transport/gpu_abi_v1.h"
+#include "mtj_abi_v1.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -1510,6 +1511,20 @@ int fullmag_fdm_backend_set_rotated_interfacial_dmi_v1(
 int fullmag_fdm_backend_set_rotated_interfacial_dmi_layers_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_rotated_interfacial_dmi_layers_desc_v1 *descriptor);
+
+/**
+ * Configure MTJ multilayer interfaces (interlayer exchange, exchange bias,
+ * interfacial PMA) on a v2 multilayer handle before the first step or energy
+ * evaluation. All pointer fields inside descriptors must use host_read_only.
+ */
+int fullmag_fdm_backend_set_multilayer_mtj_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count);
 
 int fullmag_fdm_backend_set_stats_policy_v1(
     fullmag_fdm_backend *handle,

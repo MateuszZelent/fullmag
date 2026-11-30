@@ -16,6 +16,8 @@ pub struct HysteresisPointSchema {
     pub m_oop: f64,
     pub m_ip: f64,
     pub m_avg: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_layer_m_avg: Option<BTreeMap<String, [f64; 3]>>,
     pub status: String,
     pub run_status: Option<String>,
     pub settle_status: Option<String>,

@@ -5,6 +5,7 @@
 
 set(FDM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fdm.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/mtj_abi_v1.h
 )
 
 set(FDM_SOURCES
@@ -40,6 +41,9 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/interactions/multilayer_exchange.cu
         gpu/cuda/interactions/multilayer_dmi.cu
         gpu/cuda/interactions/multilayer_anisotropy.cu
+        gpu/cuda/interactions/multilayer_interlayer_exchange.cu
+        gpu/cuda/interactions/multilayer_exchange_bias.cu
+        gpu/cuda/interactions/multilayer_interfacial_anisotropy.cu
         gpu/cuda/interactions/multilayer_effective_field.cu
         gpu/cuda/interactions/exchange_t0_fp64.cu
         gpu/cuda/interactions/exchange_t1_fp64.cu
@@ -265,6 +269,17 @@ target_include_directories(multilayer_abi_v2_contract PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 add_test(NAME fdm_multilayer_abi_v2_contract COMMAND multilayer_abi_v2_contract)
+
+add_executable(mtj_multilayer_abi_v1_contract tests/mtj_multilayer_abi_v1_contract.cpp)
+target_include_directories(mtj_multilayer_abi_v1_contract PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(mtj_multilayer_abi_v1_contract PRIVATE fullmag_fdm)
+target_compile_definitions(mtj_multilayer_abi_v1_contract PRIVATE
+    FULLMAG_FDM_TEST_CUDA_BUILD=$<BOOL:${FULLMAG_ENABLE_CUDA}>
+)
+add_test(NAME mtj_multilayer_abi_v1_contract COMMAND mtj_multilayer_abi_v1_contract)
 
 add_executable(frozen_spins_abi_contract tests/frozen_spins_abi_contract.cpp)
 target_include_directories(frozen_spins_abi_contract PRIVATE

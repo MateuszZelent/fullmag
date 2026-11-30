@@ -59,6 +59,8 @@ extern bool launch_multilayer_dmi_field_fp64(Context &ctx);
 extern bool launch_multilayer_dmi_field_fp32(Context &ctx);
 extern bool launch_multilayer_anisotropy_field_fp64(Context &ctx);
 extern bool launch_multilayer_anisotropy_field_fp32(Context &ctx);
+extern bool launch_multilayer_mtj_field_fp64(Context &ctx);
+extern bool launch_multilayer_mtj_field_fp32(Context &ctx);
 extern bool launch_multilayer_effective_field_fp64(Context &ctx);
 extern bool launch_multilayer_effective_field_fp32(Context &ctx);
 extern void launch_multilayer_heun_step_fp64(Context &ctx, double dt, fullmag_fdm_step_stats *stats);
@@ -345,6 +347,12 @@ bool refresh_multilayer_transaction_observables(
             ? launch_multilayer_anisotropy_field_fp64(ctx)
             : launch_multilayer_anisotropy_field_fp32(ctx);
         if (!ok) return false;
+    }
+    if (ctx.has_multilayer_mtj) {
+        const bool mtj_ok = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
+            ? launch_multilayer_mtj_field_fp64(ctx)
+            : launch_multilayer_mtj_field_fp32(ctx);
+        if (!mtj_ok) return false;
     }
     const bool ok = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
         ? launch_multilayer_effective_field_fp64(ctx)
@@ -2380,6 +2388,51 @@ int fullmag_fdm_backend_set_multilayer_xy_periodic_v1(
     return FULLMAG_FDM_OK;
 #else
     (void)handle;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_set_multilayer_mtj_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (!ctx->has_multilayer_plan_v2 || !ctx->gpu_workspace_setup_complete) {
+        ctx->last_error =
+            "multilayer_mtj_v1_requires_prepared_multilayer_v2_handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->has_multilayer_mtj || ctx->accepted_step_pending ||
+        ctx->step_count != 0 || ctx->current_time != 0.0 ||
+        ctx->multilayer_bb_partials != nullptr) {
+        ctx->last_error =
+            "multilayer_mtj_v1_must_be_set_once_before_first_evaluation";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+
+    bool abi_error = false;
+    if (!context_configure_multilayer_mtj_v1(
+            *ctx, iecs, iec_count, ebs, eb_count, ipmas, ipma_count, abi_error)) {
+        return abi_error ? FULLMAG_FDM_ERR_ABI : FULLMAG_FDM_ERR_INVALID;
+    }
+    context_invalidate_observables(*ctx);
+    fullmag_fdm_commit_operator_residency(*ctx);
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)iecs;
+    (void)iec_count;
+    (void)ebs;
+    (void)eb_count;
+    (void)ipmas;
+    (void)ipma_count;
     return FULLMAG_FDM_ERR_CUDA;
 #endif
 }

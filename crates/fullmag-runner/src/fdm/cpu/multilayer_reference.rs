@@ -57,6 +57,21 @@ use std::time::{Duration, Instant};
 const MULTILAYER_ABM3_CHECKPOINT_SCHEMA: &str = "fullmag.fdm.cpu.multilayer.abm3-checkpoint.v1";
 const ABM3_DT_RELATIVE_TOLERANCE: f64 = 1.0e-12;
 
+#[derive(Debug, Clone, Default)]
+struct MultilayerMtjContextTerms {
+    interlayer_couplings: Vec<fullmag_ir::ResolvedFdmInterlayerCouplingIR>,
+    exchange_bias_interfaces: Vec<fullmag_ir::ResolvedFdmExchangeBiasIR>,
+    interfacial_anisotropies: Vec<fullmag_ir::ResolvedFdmInterfacialAnisotropyIR>,
+}
+
+impl MultilayerMtjContextTerms {
+    fn is_empty(&self) -> bool {
+        self.interlayer_couplings.is_empty()
+            && self.exchange_bias_interfaces.is_empty()
+            && self.interfacial_anisotropies.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LayerContext {
     magnet_name: String,
@@ -66,6 +81,7 @@ struct LayerContext {
     needs_transfer: bool,
     transfer_boundary_policy: TransferBoundaryPolicy,
     problem: ExchangeLlgProblem,
+    mtj_terms: std::sync::Arc<MultilayerMtjContextTerms>,
 }
 
 /// Persistent CPU multilayer ABM3 state.  The history is stored newest first
@@ -1926,6 +1942,11 @@ fn build_contexts_and_states(
     let mut contexts = Vec::with_capacity(plan.layers.len());
     let mut states = Vec::with_capacity(plan.layers.len());
 
+    let mtj_terms = std::sync::Arc::new(MultilayerMtjContextTerms {
+        interlayer_couplings: plan.interlayer_couplings.clone(),
+        exchange_bias_interfaces: plan.exchange_bias_interfaces.clone(),
+        interfacial_anisotropies: plan.interfacial_anisotropies.clone(),
+    });
     for layer in &plan.layers {
         let grid = GridShape::new(
             layer.native_grid[0] as usize,
@@ -2071,6 +2092,7 @@ fn build_contexts_and_states(
                     .unwrap_or([false; 3]),
             ),
             problem,
+            mtj_terms: std::sync::Arc::clone(&mtj_terms),
         });
     }
 
@@ -2296,12 +2318,46 @@ fn build_multilayer_demag_runtime(
     })
 }
 
+fn accumulate_multilayer_mtj_for_contexts(
+    contexts: &[LayerContext],
+    magnetizations: &[&[[f64; 3]]],
+) -> Option<fullmag_engine::multilayer_mtj::MtjMultilayerAccumulation> {
+    let first = contexts.first()?;
+    if first.mtj_terms.is_empty() {
+        return None;
+    }
+    let views = contexts
+        .iter()
+        .zip(magnetizations.iter())
+        .map(|(context, m)| fullmag_engine::multilayer_mtj::MtjLayerView {
+            magnetization: m,
+            active_mask: context.problem.active_mask.as_deref(),
+            ms_scalar: context.problem.material.saturation_magnetisation,
+            ms_field: context.problem.ms_field.as_deref(),
+            cell_volume_m3: context.problem.cell_size.volume(),
+        })
+        .collect::<Vec<_>>();
+    Some(
+        fullmag_engine::multilayer_mtj::accumulate_multilayer_mtj_fields_and_energies(
+            &views,
+            &first.mtj_terms.interlayer_couplings,
+            &first.mtj_terms.exchange_bias_interfaces,
+            &first.mtj_terms.interfacial_anisotropies,
+        ),
+    )
+}
+
 fn observe_multilayer(
     contexts: &[LayerContext],
     states: &[ExchangeLlgState],
     demag_runtime: Option<&MultilayerDemagRuntime>,
 ) -> Result<StateObservables, RunError> {
     let mut layer_demag = compute_demag_fields(contexts, states, demag_runtime)?;
+    let layer_m_refs = states
+        .iter()
+        .map(ExchangeLlgState::magnetization)
+        .collect::<Vec<_>>();
+    let mtj_acc = accumulate_multilayer_mtj_for_contexts(contexts, &layer_m_refs);
     let mut magnetization = Vec::new();
     let mut exchange_field = Vec::new();
     let mut demag_field = Vec::new();
@@ -2365,12 +2421,18 @@ fn observe_multilayer(
         let mut local_effective = local_observables.effective_field;
         for cell in 0..local_effective.len() {
             local_effective[cell] = add(local_effective[cell], local_demag[cell]);
+            if let Some(ref mtj) = mtj_acc {
+                local_effective[cell] = add(local_effective[cell], mtj.fields[index][cell]);
+            }
         }
         zero_outside_active(&mut local_effective, context.problem.active_mask.as_deref());
         let rhs = llg_rhs_for_layer(context, state.magnetization(), &local_effective);
 
         let layer_cell_volume = context.problem.cell_size.volume();
-        let local_exchange_energy = local_observables.exchange_energy_joules;
+        let local_exchange_energy = local_observables.exchange_energy_joules
+            + mtj_acc
+                .as_ref()
+                .map_or(0.0, |mtj| mtj.exchange_energy_delta_j[index]);
         let local_demag_energy = state
             .magnetization()
             .iter()
@@ -2389,7 +2451,10 @@ fn observe_multilayer(
                 -MU0 * context.problem.ms_at(cell) * dot(*m, *h) * layer_cell_volume
             })
             .sum::<f64>();
-        let local_anisotropy_energy = local_observables.anisotropy_energy_joules;
+        let local_anisotropy_energy = local_observables.anisotropy_energy_joules
+            + mtj_acc
+                .as_ref()
+                .map_or(0.0, |mtj| mtj.anisotropy_energy_delta_j[index]);
         let local_dmi_energy = local_observables.dmi_energy_joules;
         let local_rotated_dmi_energy = context
             .problem
@@ -3017,6 +3082,11 @@ fn llg_rhs_multilayer(
         );
     }
     let mut layer_demag = compute_demag_fields(contexts, &states, demag_runtime)?;
+    let layer_m_refs = states
+        .iter()
+        .map(ExchangeLlgState::magnetization)
+        .collect::<Vec<_>>();
+    let mtj_acc = accumulate_multilayer_mtj_for_contexts(contexts, &layer_m_refs);
     let mut rhs_layers = Vec::with_capacity(contexts.len());
     for (index, context) in contexts.iter().enumerate() {
         let state = &states[index];
@@ -3034,6 +3104,9 @@ fn llg_rhs_multilayer(
         zero_outside_active(&mut local_demag, context.problem.active_mask.as_deref());
         for cell in 0..local_effective.len() {
             local_effective[cell] = add(local_effective[cell], local_demag[cell]);
+            if let Some(ref mtj) = mtj_acc {
+                local_effective[cell] = add(local_effective[cell], mtj.fields[index][cell]);
+            }
         }
         zero_outside_active(&mut local_effective, context.problem.active_mask.as_deref());
         rhs_layers.push(llg_rhs_for_layer(
@@ -3433,6 +3506,9 @@ mod tests {
                     max_relaxation_time_s: None,
                 },
             }),
+            interlayer_couplings: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

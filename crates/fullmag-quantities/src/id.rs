@@ -87,6 +87,32 @@ pub enum QuantityId {
     TorqueStt,
     /// Spin-orbit torque — damping-like (spatial vector field).
     TorqueSot,
+    /// Two-terminal / differential MTJ stack resistance.
+    MtjResistance,
+    /// Two-terminal / differential MTJ stack conductance.
+    MtjConductance,
+    /// Terminal or junction voltage across the MTJ tunnel barrier.
+    MtjVoltage,
+    /// Total electric current flowing through the MTJ tunnel barrier.
+    MtjCurrent,
+    /// Effective voltage-dependent TMR ratio (R - R_P) / R_P.
+    MtjTmr,
+    /// Instantaneous MTJ Ohmic + barrier Joule dissipation power.
+    MtjJoulePower,
+    /// Peak dielectric breakdown stress ratio max|DeltaPhi| / V_bd.
+    MtjBreakdownRatio,
+    /// Spin-diode DC rectified open-circuit or loaded output voltage.
+    SpinDiodeRectifiedVoltage,
+    /// In-phase lock-in demodulated RF voltage component.
+    SpinDiodeInPhase,
+    /// Quadrature lock-in demodulated RF voltage component.
+    SpinDiodeQuadrature,
+    /// Spin-diode voltage-to-RF-power sensitivity |V_rec| / P_inc.
+    SpinDiodeSensitivity,
+    /// Tracked vortex core polarity, chirality, position, and core radius state.
+    VortexCoreState,
+    /// Moving-aperture core-local micromagnetic energy.
+    VortexCoreLocalEnergy,
 }
 
 impl QuantityId {
@@ -149,6 +175,19 @@ impl QuantityId {
             Self::SpinCurrentTensor => "spin_current_tensor",
             Self::TorqueStt => "torque_stt",
             Self::TorqueSot => "torque_sot",
+            Self::MtjResistance => "mtj_resistance",
+            Self::MtjConductance => "mtj_conductance",
+            Self::MtjVoltage => "mtj_voltage",
+            Self::MtjCurrent => "mtj_current",
+            Self::MtjTmr => "mtj_tmr",
+            Self::MtjJoulePower => "mtj_joule_power",
+            Self::MtjBreakdownRatio => "mtj_breakdown_ratio",
+            Self::SpinDiodeRectifiedVoltage => "spin_diode_rectified_voltage",
+            Self::SpinDiodeInPhase => "spin_diode_in_phase",
+            Self::SpinDiodeQuadrature => "spin_diode_quadrature",
+            Self::SpinDiodeSensitivity => "spin_diode_sensitivity",
+            Self::VortexCoreState => "vortex_core_state",
+            Self::VortexCoreLocalEnergy => "vortex_core_local_energy",
         }
     }
 
@@ -211,6 +250,19 @@ impl QuantityId {
         Self::SpinCurrentTensor,
         Self::TorqueStt,
         Self::TorqueSot,
+        Self::MtjResistance,
+        Self::MtjConductance,
+        Self::MtjVoltage,
+        Self::MtjCurrent,
+        Self::MtjTmr,
+        Self::MtjJoulePower,
+        Self::MtjBreakdownRatio,
+        Self::SpinDiodeRectifiedVoltage,
+        Self::SpinDiodeInPhase,
+        Self::SpinDiodeQuadrature,
+        Self::SpinDiodeSensitivity,
+        Self::VortexCoreState,
+        Self::VortexCoreLocalEnergy,
     ];
 }
 
@@ -297,6 +349,19 @@ pub fn normalize_quantity_id(requested: &str) -> Result<QuantityId, QuantityIdEr
         "spin_current_tensor" => Ok(QuantityId::SpinCurrentTensor),
         "torque_stt" => Ok(QuantityId::TorqueStt),
         "torque_sot" => Ok(QuantityId::TorqueSot),
+        "mtj_resistance" => Ok(QuantityId::MtjResistance),
+        "mtj_conductance" => Ok(QuantityId::MtjConductance),
+        "mtj_voltage" => Ok(QuantityId::MtjVoltage),
+        "mtj_current" => Ok(QuantityId::MtjCurrent),
+        "mtj_tmr" => Ok(QuantityId::MtjTmr),
+        "mtj_joule_power" => Ok(QuantityId::MtjJoulePower),
+        "mtj_breakdown_ratio" => Ok(QuantityId::MtjBreakdownRatio),
+        "spin_diode_rectified_voltage" => Ok(QuantityId::SpinDiodeRectifiedVoltage),
+        "spin_diode_in_phase" => Ok(QuantityId::SpinDiodeInPhase),
+        "spin_diode_quadrature" => Ok(QuantityId::SpinDiodeQuadrature),
+        "spin_diode_sensitivity" => Ok(QuantityId::SpinDiodeSensitivity),
+        "vortex_core_state" => Ok(QuantityId::VortexCoreState),
+        "vortex_core_local_energy" => Ok(QuantityId::VortexCoreLocalEnergy),
         other => Err(QuantityIdError {
             requested: other.to_string(),
         }),

@@ -72,7 +72,18 @@ from fullmag.model.absorbing_boundary import AbsorbingBoundaryLayer, AbsorbingBo
 from fullmag.model.mask_field_drive import MaskAntenna
 from fullmag.model.vector_mask import VectorMask
 from fullmag.model.antenna_inventory import AntennaAuthoringInventory
-from fullmag.model.couplings import CouplingEndpoint, CouplingRegistry
+from fullmag.model.couplings import (
+    CouplingEndpoint,
+    CouplingRegistry,
+    InterlayerExchangeCoupling,
+)
+from fullmag.model.circuit import ExternalCircuit
+from fullmag.model.mtj import (
+    ExchangeBiasInterface,
+    InterfacialAnisotropy,
+    SurfaceSelector,
+    TunnelBarrierInterface,
+)
 from fullmag.model.constraints import FrozenSpins, merge_constraint_stage_ids
 from fullmag.model.current_transport import (
     ChargeBoundary,
@@ -2730,6 +2741,10 @@ class _WorldState:
     _auxiliary_geometry_names: dict[str, str] = field(default_factory=dict)
     _auxiliary_geometry_object_ids: dict[str, str] = field(default_factory=dict)
     _couplings: CouplingRegistry = field(default_factory=CouplingRegistry)
+    _exchange_bias_interfaces: list[ExchangeBiasInterface] = field(default_factory=list)
+    _interfacial_anisotropies: list[InterfacialAnisotropy] = field(default_factory=list)
+    _tunnel_barriers: list[TunnelBarrierInterface] = field(default_factory=list)
+    _external_circuits: list[ExternalCircuit] = field(default_factory=list)
     _loaded_field_states: dict[tuple[str, str, str], object] = field(default_factory=dict)
 
     # External field
@@ -3816,15 +3831,38 @@ def _capture_stage(stage_spec: object) -> CapturedStage:
                 "dataset": stage_spec.dataset,
             },
         )
-    from fullmag.model.study import Hysteresis
+    from fullmag.model.study import (
+        BiasCurrentSweep,
+        Hysteresis,
+        IvSweep,
+        RfFrequencySweep,
+    )
     if isinstance(stage_spec, Hysteresis):
         return CapturedStage(
             problem=_build_problem(study_kind="hysteresis", hysteresis_spec=stage_spec),
             entrypoint_kind="flat_hysteresis",
             default_until_seconds=None,
         )
+    if isinstance(stage_spec, IvSweep):
+        return CapturedStage(
+            problem=_build_problem(study_kind="iv_sweep", mtj_stage_spec=stage_spec),
+            entrypoint_kind="flat_iv_sweep",
+            default_until_seconds=None,
+        )
+    if isinstance(stage_spec, BiasCurrentSweep):
+        return CapturedStage(
+            problem=_build_problem(study_kind="bias_current_sweep", mtj_stage_spec=stage_spec),
+            entrypoint_kind="flat_bias_current_sweep",
+            default_until_seconds=None,
+        )
+    if isinstance(stage_spec, RfFrequencySweep):
+        return CapturedStage(
+            problem=_build_problem(study_kind="rf_frequency_sweep", mtj_stage_spec=stage_spec),
+            entrypoint_kind="flat_rf_frequency_sweep",
+            default_until_seconds=None,
+        )
     raise TypeError(
-        "study.stages.add_stage(...) expects fm.relax_stage(...), fm.run_stage(...), fm.eigenmodes_stage(...), fm.frequency_response_stage(...), fm.save_state_stage(...), or fm.Hysteresis(...)"
+        "study.stages.add_stage(...) expects fm.relax_stage(...), fm.run_stage(...), fm.eigenmodes_stage(...), fm.frequency_response_stage(...), fm.save_state_stage(...), fm.Hysteresis(...), fm.IvSweep(...), fm.BiasCurrentSweep(...), or fm.RfFrequencySweep(...)"
     )
 
 
@@ -4908,13 +4946,20 @@ class StudyStagesBuilder:
 
     def autosave(
         self,
-        quantity: str | None = None,
+        quantity: str | StageAutosave | None = None,
         every: SamplingPeriod | None = None,
         *,
         enabled: bool = True,
         stage_id: str | None = None,
     ) -> "StudyStagesBuilder":
         """Enable, replace, or disable periodic output for subsequent stages."""
+        if isinstance(quantity, StageAutosave):
+            if not _state._declared_stages:
+                raise ValueError("autosave(StageAutosave(...)) requires a previously declared stage")
+            last_stage = _state._declared_stages[-1]
+            idx = len(_state._declared_stages) - 1
+            _state._declared_stages[idx] = replace(last_stage, autosave=quantity)
+            return self
         output: SaveField | SaveScalar | None = None
         if enabled:
             if quantity is None:
@@ -5381,6 +5426,10 @@ class StudyStagesBuilder:
         schedule_refinements: Sequence[FieldWindow] | None = None,
         adaptive_refinement: AdaptiveRefinement | None = None,
         minor_loops: Sequence[MinorLoop] | None = None,
+        record_electrical: bool = False,
+        per_layer_magnetization: bool = False,
+        dc_bias_current: float = 0.0,
+        circuit_id: str | None = None,
     ) -> "StudyStagesBuilder":
         """Add a canonical hysteresis sweep stage."""
         from fullmag.model.study import Hysteresis, SaveField, SaveScalar
@@ -5389,6 +5438,10 @@ class StudyStagesBuilder:
             SaveField(field="m", every=1e-12),
             SaveScalar(scalar="E_total", every=1e-12),
         ]
+        resolved_circuit_id = circuit_id
+        if resolved_circuit_id is None and (record_electrical or dc_bias_current != 0.0):
+            if len(s._external_circuits) == 1:
+                resolved_circuit_id = s._external_circuits[0].id
         stage = Hysteresis(
             outputs=outputs,
             field_min_mT=field_min_mT,
@@ -5409,8 +5462,111 @@ class StudyStagesBuilder:
             schedule_refinements=schedule_refinements,
             adaptive_refinement=adaptive_refinement,
             minor_loops=minor_loops,
+            record_electrical=record_electrical,
+            per_layer_magnetization=per_layer_magnetization,
+            dc_bias_current=dc_bias_current,
+            circuit_id=resolved_circuit_id,
+            _table_autosave=s._table_autosave,
         )
         return self.add_stage(stage)
+
+    def add_iv_sweep(
+        self,
+        *,
+        stage_id: str | None = None,
+        mode: str = "voltage",
+        schedule: Sequence[float],
+        circuit_id: str | None = None,
+        settle_policy: str = "damped_llg_steady_state",
+        stop_on_breakdown_ratio: float = 1.0,
+        record_per_layer_magnetization: bool = True,
+    ) -> "StudyStagesBuilder":
+        """Add an MTJ I(V) / R(I) quasistatic bias sweep stage."""
+        from fullmag.model.study import IvSweep
+
+        s = _state
+        resolved_cid = circuit_id
+        if resolved_cid is None and len(s._external_circuits) == 1:
+            resolved_cid = s._external_circuits[0].id
+        stage = IvSweep(
+            mode=mode,
+            schedule=schedule,
+            circuit_id=resolved_cid,
+            settle_policy=settle_policy,
+            stop_on_breakdown_ratio=stop_on_breakdown_ratio,
+            record_per_layer_magnetization=record_per_layer_magnetization,
+            outputs=tuple(s._outputs),
+            _table_autosave=s._table_autosave,
+        )
+        return self.add_stage(stage, stage_id=stage_id)
+
+    def add_bias_current_sweep(
+        self,
+        *,
+        stage_id: str | None = None,
+        currents_a: Sequence[float],
+        circuit_id: str | None = None,
+        transient_discard_s: float = 5.0e-9,
+        window_duration_s: float = 10.0e-9,
+        record_psd: bool = True,
+        record_vortex_core: bool = True,
+    ) -> "StudyStagesBuilder":
+        """Add an MTJ DC bias-current sweep stage."""
+        from fullmag.model.study import BiasCurrentSweep
+
+        s = _state
+        resolved_cid = circuit_id
+        if resolved_cid is None and len(s._external_circuits) == 1:
+            resolved_cid = s._external_circuits[0].id
+        stage = BiasCurrentSweep(
+            currents_a=currents_a,
+            transient_discard_s=transient_discard_s,
+            window_duration_s=window_duration_s,
+            circuit_id=resolved_cid,
+            record_psd=record_psd,
+            record_vortex_core=record_vortex_core,
+            outputs=tuple(s._outputs),
+            _table_autosave=s._table_autosave,
+        )
+        return self.add_stage(stage, stage_id=stage_id)
+
+    def add_rf_frequency_sweep(
+        self,
+        *,
+        stage_id: str | None = None,
+        frequencies_hz: Sequence[float],
+        rf_power_dbm: float | Sequence[float] = -20.0,
+        circuit_id: str | None = None,
+        field_vector_T: tuple[float, float, float] | None = None,
+        field_schedule_t: Sequence[tuple[float, float, float]] | None = None,
+        dc_bias_current: float = 0.0,
+        transient_cycles: int = 10,
+        average_cycles: int = 10,
+        lockin_demodulation: bool = True,
+        record_spatial_fft_snapshots: bool = False,
+    ) -> "StudyStagesBuilder":
+        """Add an MTJ time-domain RF spin-diode frequency sweep stage."""
+        from fullmag.model.study import RfFrequencySweep
+
+        s = _state
+        resolved_cid = circuit_id
+        if resolved_cid is None and len(s._external_circuits) == 1:
+            resolved_cid = s._external_circuits[0].id
+        stage = RfFrequencySweep(
+            frequencies_hz=frequencies_hz,
+            rf_power_dbm=rf_power_dbm,
+            circuit_id=resolved_cid,
+            field_vector_T=field_vector_T,
+            field_schedule_t=field_schedule_t,
+            dc_bias_current=dc_bias_current,
+            transient_cycles=transient_cycles,
+            average_cycles=average_cycles,
+            lockin_demodulation=lockin_demodulation,
+            record_spatial_fft_snapshots=record_spatial_fft_snapshots,
+            outputs=tuple(s._outputs),
+            _table_autosave=s._table_autosave,
+        )
+        return self.add_stage(stage, stage_id=stage_id)
 
     def add_hysteresis_branch(
         self,
@@ -6137,6 +6293,7 @@ class StudyCouplingsHandle:
         *,
         J1: float,
         J2: float | None = None,
+        surface_selector: object | None = None,
         coupling_id: str | None = None,
         enabled: bool = True,
         capability_policy: str = "require_runtime",
@@ -6146,6 +6303,7 @@ class StudyCouplingsHandle:
             target,
             J1=J1,
             J2=J2,
+            surface_selector=surface_selector,
             coupling_id=coupling_id,
             enabled=enabled,
             capability_policy=capability_policy,
@@ -6458,6 +6616,39 @@ class StudyBuilder:
     def name(self, problem_name: str) -> "StudyBuilder":
         name(problem_name)
         return self
+
+    def add(self, component: object) -> object:
+        """Attach an MTJ interface, tunnel barrier, coupling, or external circuit."""
+        if isinstance(component, ExchangeBiasInterface):
+            if any(existing.id == component.id for existing in _state._exchange_bias_interfaces):
+                raise ValueError(f"duplicate ExchangeBiasInterface id {component.id!r}")
+            _state._exchange_bias_interfaces.append(component)
+            return component
+        if isinstance(component, InterfacialAnisotropy):
+            if any(existing.id == component.id for existing in _state._interfacial_anisotropies):
+                raise ValueError(f"duplicate InterfacialAnisotropy id {component.id!r}")
+            _state._interfacial_anisotropies.append(component)
+            return component
+        if isinstance(component, TunnelBarrierInterface):
+            if any(existing.id == component.id for existing in _state._tunnel_barriers):
+                raise ValueError(f"duplicate TunnelBarrierInterface id {component.id!r}")
+            _state._tunnel_barriers.append(component)
+            return component
+        if isinstance(component, ExternalCircuit):
+            if any(existing.id == component.id for existing in _state._external_circuits):
+                raise ValueError(f"duplicate ExternalCircuit id {component.id!r}")
+            _state._external_circuits.append(component)
+            return component
+        if isinstance(component, InterlayerExchangeCoupling):
+            coupling = component.to_coupling()
+            if any(existing.coupling_id == coupling.coupling_id for existing in _state._couplings.items()):
+                raise ValueError(f"duplicate coupling_id {coupling.coupling_id!r}")
+            _state._couplings._items.append(coupling)
+            return component
+        raise TypeError(
+            "study.add(...) expects ExchangeBiasInterface, InterfacialAnisotropy, "
+            f"TunnelBarrierInterface, ExternalCircuit, or InterlayerExchangeCoupling, got {type(component).__name__}"
+        )
 
     def new_vector_mask(
         self,
@@ -10368,6 +10559,7 @@ def _build_problem(
     frequency_magnetostatic_bc: str = "open",
     frequency_solver_policy: FrequencyResponseSolverPolicy | None = None,
     hysteresis_spec: Any = None,
+    mtj_stage_spec: Any = None,
 ) -> Problem:
     """Construct a Problem from the current world state."""
     s = _state
@@ -10651,6 +10843,8 @@ def _build_problem(
         study = AntennaFieldSolve()
     elif study_kind == "hysteresis":
         study = hysteresis_spec
+    elif study_kind in {"iv_sweep", "bias_current_sweep", "rf_frequency_sweep"}:
+        study = mtj_stage_spec
     else:
         study = TimeEvolution(
             dynamics=dynamics,
@@ -10683,6 +10877,10 @@ def _build_problem(
         spin_torque_activation=dict(s._spin_torque_activation),
         spin_transports=tuple(s._spin_transports),
         couplings=s._couplings.items(),
+        exchange_bias_interfaces=tuple(s._exchange_bias_interfaces),
+        interfacial_anisotropies=tuple(s._interfacial_anisotropies),
+        tunnel_barriers=tuple(s._tunnel_barriers),
+        external_circuits=tuple(s._external_circuits),
         temperature=s._thermal_noise.temperature if s._thermal_noise is not None else None,
         excitation_analysis=s._excitation_analysis,
         geometry_asset_cache=s._geometry_asset_cache,

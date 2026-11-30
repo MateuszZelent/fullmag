@@ -1762,7 +1762,10 @@ pub(crate) fn build_interactive_command_stage(
                 | fullmag_ir::StudyIR::AntennaFieldSolve { .. }
                 | fullmag_ir::StudyIR::Eigenmodes { .. }
                 | fullmag_ir::StudyIR::FrequencyResponse { .. }
-                | fullmag_ir::StudyIR::Hysteresis { .. } => {
+                | fullmag_ir::StudyIR::Hysteresis { .. }
+                | fullmag_ir::StudyIR::IvSweep { .. }
+                | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+                | fullmag_ir::StudyIR::RfFrequencySweep { .. } => {
                     anyhow::bail!("interactive 'solve' is not supported for this study kind")
                 }
             };

@@ -14,6 +14,7 @@ pub mod fem_sparse;
 pub mod hpc_runtime;
 pub mod magnetoelastic;
 pub mod multilayer;
+pub mod multilayer_mtj;
 pub mod newell;
 pub mod periodic;
 pub mod studies;

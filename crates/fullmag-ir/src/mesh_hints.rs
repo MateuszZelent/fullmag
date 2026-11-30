@@ -279,6 +279,12 @@ pub struct FdmMultilayerPlanIR {
     pub field_refresh: Option<FieldRefreshPolicyIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaxation: Option<RelaxationControlIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interlayer_couplings: Vec<crate::mtj::ResolvedFdmInterlayerCouplingIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exchange_bias_interfaces: Vec<crate::mtj::ResolvedFdmExchangeBiasIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfacial_anisotropies: Vec<crate::mtj::ResolvedFdmInterfacialAnisotropyIR>,
     pub planner_summary: FdmMultilayerSummaryIR,
 }
 
@@ -609,6 +615,12 @@ struct FdmMultilayerPlanWireIR {
     field_refresh: Option<FieldRefreshPolicyIR>,
     #[serde(default)]
     relaxation: Option<RelaxationControlIR>,
+    #[serde(default)]
+    interlayer_couplings: Vec<crate::mtj::ResolvedFdmInterlayerCouplingIR>,
+    #[serde(default)]
+    exchange_bias_interfaces: Vec<crate::mtj::ResolvedFdmExchangeBiasIR>,
+    #[serde(default)]
+    interfacial_anisotropies: Vec<crate::mtj::ResolvedFdmInterfacialAnisotropyIR>,
     planner_summary: FdmMultilayerSummaryIR,
 }
 
@@ -825,6 +837,9 @@ impl<'de> Deserialize<'de> for FdmMultilayerPlanIR {
             fixed_timestep: wire.fixed_timestep,
             field_refresh: wire.field_refresh,
             relaxation: wire.relaxation,
+            interlayer_couplings: wire.interlayer_couplings,
+            exchange_bias_interfaces: wire.exchange_bias_interfaces,
+            interfacial_anisotropies: wire.interfacial_anisotropies,
             planner_summary: wire.planner_summary,
         };
         plan.validate()
@@ -1062,6 +1077,92 @@ impl FdmMultilayerPlanIR {
                 ));
             }
         }
+        for (idx, coupling) in self.interlayer_couplings.iter().enumerate() {
+            if coupling.lower_layer_index as usize >= self.layers.len()
+                || coupling.upper_layer_index as usize >= self.layers.len()
+            {
+                errors.push(format!(
+                    "interlayer_couplings[{idx}] layer index out of bounds"
+                ));
+            }
+            if coupling.lower_cell_ids.len() != coupling.upper_cell_ids.len()
+                || coupling.lower_cell_ids.len() != coupling.face_areas_m2.len()
+            {
+                errors.push(format!(
+                    "interlayer_couplings[{idx}] cell/area arrays must have equal length"
+                ));
+            }
+            if coupling
+                .face_areas_m2
+                .iter()
+                .any(|area| !area.is_finite() || *area <= 0.0)
+            {
+                errors.push(format!(
+                    "interlayer_couplings[{idx}].face_areas_m2 must be finite and > 0"
+                ));
+            }
+            if !coupling.j1_j_per_m2.is_finite() || !coupling.j2_j_per_m2.is_finite() {
+                errors.push(format!(
+                    "interlayer_couplings[{idx}] J1/J2 must be finite"
+                ));
+            }
+        }
+        for (idx, eb) in self.exchange_bias_interfaces.iter().enumerate() {
+            if eb.target_layer_index as usize >= self.layers.len() {
+                errors.push(format!(
+                    "exchange_bias_interfaces[{idx}].target_layer_index out of bounds"
+                ));
+            }
+            if eb.target_cell_ids.len() != eb.face_areas_m2.len() {
+                errors.push(format!(
+                    "exchange_bias_interfaces[{idx}] target_cell_ids and face_areas_m2 lengths differ"
+                ));
+            }
+            if eb
+                .face_areas_m2
+                .iter()
+                .any(|area| !area.is_finite() || *area <= 0.0)
+            {
+                errors.push(format!(
+                    "exchange_bias_interfaces[{idx}].face_areas_m2 must be finite and > 0"
+                ));
+            }
+            if !eb.j_eb_j_per_m2.is_finite()
+                || eb.j_eb_j_per_m2 < 0.0
+                || !eb.k_rot_j_per_m2.is_finite()
+                || eb.k_rot_j_per_m2 < 0.0
+            {
+                errors.push(format!(
+                    "exchange_bias_interfaces[{idx}] J_eb and K_rot must be finite and >= 0"
+                ));
+            }
+        }
+        for (idx, ipma) in self.interfacial_anisotropies.iter().enumerate() {
+            if ipma.target_layer_index as usize >= self.layers.len() {
+                errors.push(format!(
+                    "interfacial_anisotropies[{idx}].target_layer_index out of bounds"
+                ));
+            }
+            if ipma.target_cell_ids.len() != ipma.face_areas_m2.len() {
+                errors.push(format!(
+                    "interfacial_anisotropies[{idx}] target_cell_ids and face_areas_m2 lengths differ"
+                ));
+            }
+            if ipma
+                .face_areas_m2
+                .iter()
+                .any(|area| !area.is_finite() || *area <= 0.0)
+            {
+                errors.push(format!(
+                    "interfacial_anisotropies[{idx}].face_areas_m2 must be finite and > 0"
+                ));
+            }
+            if !ipma.k_s_j_per_m2.is_finite() {
+                errors.push(format!(
+                    "interfacial_anisotropies[{idx}].k_s_j_per_m2 must be finite"
+                ));
+            }
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1233,6 +1334,9 @@ mod multilayer_contract_tests {
             fixed_timestep: Some(1e-13),
             field_refresh: None,
             relaxation: None,
+            interlayer_couplings: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
             planner_summary: FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

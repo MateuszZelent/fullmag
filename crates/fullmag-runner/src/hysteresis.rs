@@ -30,6 +30,8 @@ pub struct HysteresisPoint {
     pub m_oop: f64,
     pub m_ip: f64,
     pub m_avg: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_layer_m_avg: Option<BTreeMap<String, [f64; 3]>>,
     pub status: String,
     pub run_status: String,
     pub settle_status: String,
@@ -413,7 +415,7 @@ pub(crate) fn run_planned_hysteresis(
         stage_asset.as_ref().map(|asset| &asset.identity),
         until_seconds,
         output_dir,
-        1,
+        u64::MAX,
         &dummy_display,
         None,
         true,
@@ -582,6 +584,11 @@ fn run_planned_hysteresis_with_live_preview_and_session(
 
     let mut current_m = match &plan.backend_plan {
         BackendPlanIR::Fdm(fdm) => fdm.initial_magnetization.clone(),
+        BackendPlanIR::FdmMultilayer(multilayer) => multilayer
+            .layers
+            .iter()
+            .flat_map(|layer| layer.initial_magnetization.iter().copied())
+            .collect(),
         BackendPlanIR::Fem(fem) => fem.initial_magnetization.clone(),
         _ => {
             return Err(RunError {
@@ -814,6 +821,11 @@ fn run_planned_hysteresis_with_live_preview_and_session(
                 m_oop,
                 m_ip,
                 m_avg,
+                per_layer_m_avg: compute_per_layer_m_avg(
+                    &plan.backend_plan,
+                    &current_m,
+                    averaging.weights.as_deref(),
+                ),
                 status: point_quality.run_status.clone(),
                 run_status: point_quality.run_status,
                 settle_status: point_quality.settle_status,
@@ -1541,6 +1553,7 @@ fn is_turning_point(previous: Option<f64>, current: f64, next: Option<f64>) -> b
 fn hysteresis_magnetization_grid(plan: &ExecutionPlanIR, magnetization: &[[f64; 3]]) -> [u32; 3] {
     match &plan.backend_plan {
         BackendPlanIR::Fdm(fdm) => [fdm.grid.cells[0], fdm.grid.cells[1], fdm.grid.cells[2]],
+        BackendPlanIR::FdmMultilayer(_) => [magnetization.len() as u32, 1, 1],
         _ => [magnetization.len() as u32, 1, 1],
     }
 }
@@ -2708,6 +2721,12 @@ fn ensure_fdm_settle_timestep(plan: &mut fullmag_ir::FdmPlanIR) {
     }
 }
 
+fn ensure_fdm_multilayer_settle_timestep(plan: &mut fullmag_ir::FdmMultilayerPlanIR) {
+    if plan.fixed_timestep.is_none() {
+        plan.fixed_timestep = Some(HYSTERESIS_SETTLE_STEP_DT_SECONDS);
+    }
+}
+
 fn ensure_fem_settle_timestep(plan: &mut fullmag_ir::FemPlanIR) {
     if plan.fixed_timestep.is_none() && plan.adaptive_timestep.is_none() {
         plan.fixed_timestep = Some(HYSTERESIS_SETTLE_STEP_DT_SECONDS);
@@ -2948,6 +2967,62 @@ fn execute_settle_step_at_field(
             );
             Ok(executed)
         }
+        BackendPlanIR::FdmMultilayer(multilayer) => {
+            let mut mutated_ml = multilayer.clone();
+            let mut offset = 0usize;
+            for layer in &mut mutated_ml.layers {
+                let count = layer.initial_magnetization.len();
+                let end = offset.checked_add(count).ok_or_else(|| RunError {
+                    message: "Multilayer hysteresis initial magnetization slice overflow"
+                        .to_string(),
+                })?;
+                let slice = initial_magnetization.get(offset..end).ok_or_else(|| RunError {
+                    message: format!(
+                        "Multilayer hysteresis state length mismatch: expected at least {end} cells, got {}",
+                        initial_magnetization.len()
+                    ),
+                })?;
+                layer.initial_magnetization = slice.to_vec();
+                offset = end;
+            }
+            if offset != initial_magnetization.len() {
+                return Err(RunError {
+                    message: format!(
+                        "Multilayer hysteresis state length mismatch: expected {offset} cells, got {}",
+                        initial_magnetization.len()
+                    ),
+                });
+            }
+            mutated_ml.external_field = Some(H_ext);
+            mutated_ml.relaxation = Some(control);
+            ensure_fdm_multilayer_settle_timestep(&mut mutated_ml);
+            if let Some(dt) = timestep_override {
+                mutated_ml.fixed_timestep = Some(dt);
+            }
+            let resolution = dispatch::resolve_fdm_engine_with_trail(problem)?;
+            backend_session.clear_fdm();
+            let mut live_on_step = |update: StepUpdate| {
+                performance.observe_hysteresis_numeric(&update);
+                let update = annotate_hysteresis_live_update(update, hysteresis_progress);
+                (*on_step)(update)
+            };
+            let grid = [initial_magnetization.len() as u32, 1, 1];
+            let mut executed = dispatch::execute_fdm_multilayer(
+                resolution.engine,
+                &mutated_ml,
+                until_seconds,
+                &[],
+                Some((
+                    &grid,
+                    crate::LiveFieldCadence::every_n_steps(field_every_n),
+                    None,
+                    &mut live_on_step,
+                )),
+                None,
+            )?;
+            crate::attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+            Ok(executed)
+        }
         _ => Err(RunError {
             message: "Unsupported backend plan in settle step".to_string(),
         }),
@@ -2973,6 +3048,9 @@ fn resolved_settle_timestep(
                     .as_ref()
                     .and_then(|adaptive| adaptive.dt_initial)
             })
+            .unwrap_or(HYSTERESIS_SETTLE_STEP_DT_SECONDS),
+        BackendPlanIR::FdmMultilayer(ml) => ml
+            .fixed_timestep
             .unwrap_or(HYSTERESIS_SETTLE_STEP_DT_SECONDS),
         BackendPlanIR::Fem(fem) => fem
             .fixed_timestep
@@ -3502,6 +3580,7 @@ fn hysteresis_progress_grid(
     if let Some(magnetization) = magnetization {
         return match backend_plan {
             BackendPlanIR::Fdm(fdm) => [fdm.grid.cells[0], fdm.grid.cells[1], fdm.grid.cells[2]],
+            BackendPlanIR::FdmMultilayer(_) => [magnetization.len() as u32, 1, 1],
             _ => [magnetization.len() as u32, 1, 1],
         };
     }
@@ -3511,6 +3590,14 @@ fn hysteresis_progress_grid(
 fn hysteresis_backend_grid(backend_plan: &BackendPlanIR) -> [u32; 3] {
     match backend_plan {
         BackendPlanIR::Fdm(fdm) => [fdm.grid.cells[0], fdm.grid.cells[1], fdm.grid.cells[2]],
+        BackendPlanIR::FdmMultilayer(ml) => [
+            ml.layers
+                .iter()
+                .map(|layer| layer.initial_magnetization.len() as u32)
+                .sum(),
+            1,
+            1,
+        ],
         BackendPlanIR::Fem(_) => [0, 0, 0],
         _ => [0, 0, 0],
     }
@@ -3519,12 +3606,138 @@ fn hysteresis_backend_grid(backend_plan: &BackendPlanIR) -> [u32; 3] {
 fn hysteresis_averaging_context(backend_plan: &BackendPlanIR) -> HysteresisAveragingContext {
     match backend_plan {
         BackendPlanIR::Fdm(fdm) => fdm_hysteresis_averaging_context(fdm),
+        BackendPlanIR::FdmMultilayer(ml) => fdm_multilayer_hysteresis_averaging_context(ml),
         BackendPlanIR::Fem(fem) => fem_hysteresis_averaging_context(fem),
         _ => HysteresisAveragingContext {
             weights: None,
             weighting: "uniform_sample_average".to_string(),
         },
     }
+}
+
+fn fdm_multilayer_hysteresis_averaging_context(
+    multilayer: &fullmag_ir::FdmMultilayerPlanIR,
+) -> HysteresisAveragingContext {
+    let total_cells = multilayer
+        .layers
+        .iter()
+        .map(|layer| layer.initial_magnetization.len())
+        .sum::<usize>();
+    if total_cells == 0 {
+        return uniform_hysteresis_averaging_context();
+    }
+    let mut weights = Vec::with_capacity(total_cells);
+    for layer in &multilayer.layers {
+        let cell_count = layer.initial_magnetization.len();
+        let base_ms = layer.material.saturation_magnetisation;
+        let cell_volume =
+            layer.native_cell_size[0] * layer.native_cell_size[1] * layer.native_cell_size[2];
+        if !base_ms.is_finite()
+            || base_ms <= 0.0
+            || !cell_volume.is_finite()
+            || cell_volume <= 0.0
+            || layer
+                .native_active_mask
+                .as_ref()
+                .is_some_and(|mask| mask.len() != cell_count)
+            || layer
+                .material
+                .ms_field
+                .as_ref()
+                .is_some_and(|field| field.len() != cell_count)
+        {
+            return uniform_hysteresis_averaging_context();
+        }
+        for idx in 0..cell_count {
+            if layer
+                .native_active_mask
+                .as_ref()
+                .is_some_and(|mask| !mask[idx])
+            {
+                weights.push(0.0);
+                continue;
+            }
+            let ms = layer
+                .material
+                .ms_field
+                .as_ref()
+                .map(|field| field[idx])
+                .unwrap_or(base_ms);
+            if !ms.is_finite() || ms <= 0.0 {
+                weights.push(0.0);
+            } else {
+                weights.push(ms * cell_volume);
+            }
+        }
+    }
+    if weights.iter().any(|w| *w > 0.0) {
+        HysteresisAveragingContext {
+            weights: Some(weights),
+            weighting: "volume_ms_weighted_multilayer".to_string(),
+        }
+    } else {
+        uniform_hysteresis_averaging_context()
+    }
+}
+
+fn compute_per_layer_m_avg(
+    backend_plan: &BackendPlanIR,
+    magnetization: &[[f64; 3]],
+    weights: Option<&[f64]>,
+) -> Option<BTreeMap<String, [f64; 3]>> {
+    let BackendPlanIR::FdmMultilayer(multilayer) = backend_plan else {
+        return None;
+    };
+    let mut per_layer = BTreeMap::new();
+    let mut offset = 0usize;
+    for layer in &multilayer.layers {
+        let count = layer.initial_magnetization.len();
+        let end = offset.checked_add(count)?;
+        let slice = magnetization.get(offset..end)?;
+        let avg = if let Some(lw) = weights.and_then(|w| w.get(offset..end)) {
+            let mut total = [0.0; 3];
+            let mut weight_sum = 0.0;
+            for (m, weight) in slice.iter().zip(lw.iter()) {
+                if !weight.is_finite()
+                    || *weight <= 0.0
+                    || !m[0].is_finite()
+                    || !m[1].is_finite()
+                    || !m[2].is_finite()
+                {
+                    continue;
+                }
+                total[0] += m[0] * weight;
+                total[1] += m[1] * weight;
+                total[2] += m[2] * weight;
+                weight_sum += weight;
+            }
+            if weight_sum > 0.0 {
+                [
+                    total[0] / weight_sum,
+                    total[1] / weight_sum,
+                    total[2] / weight_sum,
+                ]
+            } else {
+                crate::scalar_metrics::average_magnetization_components_with_active_mask(
+                    slice,
+                    layer.native_active_mask.as_deref(),
+                )
+            }
+        } else {
+            crate::scalar_metrics::average_magnetization_components_with_active_mask(
+                slice,
+                layer.native_active_mask.as_deref(),
+            )
+        };
+        let key = if layer.magnet_name.is_empty() {
+            layer.object_id.clone()
+        } else {
+            layer.magnet_name.clone()
+        };
+        per_layer.insert(key, avg);
+        offset = end;
+    }
+    Some(per_layer)
 }
 
 fn fdm_hysteresis_averaging_context(fdm: &fullmag_ir::FdmPlanIR) -> HysteresisAveragingContext {
@@ -3777,6 +3990,13 @@ fn hysteresis_easy_axis(plan: &ExecutionPlanIR) -> [f64; 3] {
     match &plan.backend_plan {
         BackendPlanIR::Fdm(fdm) => normalize_axis(
             fdm.material.anisotropy_axis.unwrap_or(default_axis),
+            default_axis,
+        ),
+        BackendPlanIR::FdmMultilayer(ml) => normalize_axis(
+            ml.layers
+                .first()
+                .and_then(|layer| layer.material.anisotropy_axis)
+                .unwrap_or(default_axis),
             default_axis,
         ),
         BackendPlanIR::Fem(fem) => normalize_axis(
@@ -4686,6 +4906,11 @@ fn run_hysteresis_angular_family_variant(
             m_oop,
             m_ip,
             m_avg,
+            per_layer_m_avg: compute_per_layer_m_avg(
+                &plan.backend_plan,
+                &current_m,
+                averaging.weights.as_deref(),
+            ),
             status: point_quality.run_status.clone(),
             run_status: point_quality.run_status,
             settle_status: point_quality.settle_status,
@@ -4962,6 +5187,11 @@ fn run_hysteresis_adaptive_refinement(
                 m_oop,
                 m_ip,
                 m_avg,
+                per_layer_m_avg: compute_per_layer_m_avg(
+                    &plan.backend_plan,
+                    &magnetization,
+                    averaging.weights.as_deref(),
+                ),
                 status: point_quality.run_status.clone(),
                 run_status: point_quality.run_status,
                 settle_status: point_quality.settle_status,
@@ -5159,6 +5389,11 @@ fn run_hysteresis_minor_loops(
                     m_oop,
                     m_ip,
                     m_avg,
+                    per_layer_m_avg: compute_per_layer_m_avg(
+                        &plan.backend_plan,
+                        &magnetization,
+                        averaging.weights.as_deref(),
+                    ),
                     status: point_quality.run_status.clone(),
                     run_status: point_quality.run_status,
                     settle_status: point_quality.settle_status,
@@ -5296,6 +5531,11 @@ fn run_hysteresis_minor_loops(
                 m_oop,
                 m_ip,
                 m_avg,
+                per_layer_m_avg: compute_per_layer_m_avg(
+                    &plan.backend_plan,
+                    &magnetization,
+                    averaging.weights.as_deref(),
+                ),
                 status: point_quality.run_status.clone(),
                 run_status: point_quality.run_status,
                 settle_status: point_quality.settle_status,
@@ -6222,6 +6462,10 @@ mod tests {
             schedule_refinements: None,
             adaptive_refinement: None,
             minor_loops: None,
+            record_electrical: false,
+            per_layer_magnetization: false,
+            dc_bias_current: 0.0,
+            circuit_id: None,
             sampling: fullmag_ir::SamplingIR {
                 table_autosave: None,
                 stage_autosave: None,
@@ -6363,6 +6607,7 @@ mod tests {
             m_oop: m_parallel,
             m_ip: 0.0,
             m_avg: [0.0, 0.0, m_parallel],
+            per_layer_m_avg: None,
             status: "Completed".to_string(),
             run_status: "Completed".to_string(),
             settle_status: "converged".to_string(),

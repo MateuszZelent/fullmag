@@ -111,6 +111,9 @@ fn study_kind_name(study_kind: StudyKindIR) -> &'static str {
         StudyKindIR::TimeEvolution => "time_evolution",
         StudyKindIR::Relaxation => "relaxation",
         StudyKindIR::Hysteresis => "hysteresis",
+        StudyKindIR::IvSweep => "iv_sweep",
+        StudyKindIR::BiasCurrentSweep => "bias_current_sweep",
+        StudyKindIR::RfFrequencySweep => "rf_frequency_sweep",
         StudyKindIR::Eigenmodes => "eigenmodes",
         StudyKindIR::FrequencyResponse => "frequency_response",
     }

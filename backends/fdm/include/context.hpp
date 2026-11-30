@@ -192,6 +192,7 @@ struct DeviceMultilayerLayer {
     DeviceVectorField h_dmi;
     DeviceVectorField h_rotated_dmi;
     DeviceVectorField h_ani;
+    DeviceVectorField h_mtj;
     DeviceVectorField tmp;
     DeviceVectorField k1;
     DeviceVectorField k2;
@@ -202,6 +203,61 @@ struct DeviceMultilayerLayer {
     bool periodic_x = false;
     bool periodic_y = false;
     DeviceMultilayerPushMap push_map;
+    uint64_t mtj_iec_row_count = 0;
+    uint32_t *mtj_iec_target_cells = nullptr;
+    uint32_t *mtj_iec_row_offsets = nullptr;
+    uint32_t *mtj_iec_partner_layers = nullptr;
+    uint32_t *mtj_iec_partner_cells = nullptr;
+    double *mtj_iec_areas = nullptr;
+    double *mtj_iec_j1 = nullptr;
+    double *mtj_iec_j2 = nullptr;
+    uint64_t mtj_eb_row_count = 0;
+    uint32_t *mtj_eb_target_cells = nullptr;
+    uint32_t *mtj_eb_row_offsets = nullptr;
+    double *mtj_eb_areas = nullptr;
+    double *mtj_eb_jeb = nullptr;
+    double *mtj_eb_krot = nullptr;
+    double *mtj_eb_dir_x = nullptr;
+    double *mtj_eb_dir_y = nullptr;
+    double *mtj_eb_dir_z = nullptr;
+    uint64_t mtj_ipma_row_count = 0;
+    uint32_t *mtj_ipma_target_cells = nullptr;
+    uint32_t *mtj_ipma_row_offsets = nullptr;
+    double *mtj_ipma_areas = nullptr;
+    double *mtj_ipma_ks = nullptr;
+    double *mtj_ipma_norm_x = nullptr;
+    double *mtj_ipma_norm_y = nullptr;
+    double *mtj_ipma_norm_z = nullptr;
+};
+
+struct DeviceMultilayerMtjIecInterface {
+    uint32_t lower_layer_index = 0;
+    uint32_t upper_layer_index = 0;
+    uint64_t pair_count = 0;
+    double j1 = 0.0;
+    double j2 = 0.0;
+    uint32_t *lower_cells = nullptr;
+    uint32_t *upper_cells = nullptr;
+    double *face_areas = nullptr;
+};
+
+struct DeviceMultilayerMtjEbInterface {
+    uint32_t target_layer_index = 0;
+    uint64_t face_count = 0;
+    double j_eb = 0.0;
+    double k_rot = 0.0;
+    double dir[3] = {1.0, 0.0, 0.0};
+    uint32_t *target_cells = nullptr;
+    double *face_areas = nullptr;
+};
+
+struct DeviceMultilayerMtjIpmaInterface {
+    uint32_t target_layer_index = 0;
+    uint64_t face_count = 0;
+    double k_s = 0.0;
+    double normal[3] = {0.0, 0.0, 1.0};
+    uint32_t *target_cells = nullptr;
+    double *face_areas = nullptr;
 };
 
 struct DeviceMultilayerTensorKernel {
@@ -1007,6 +1063,18 @@ struct Context {
     uint64_t single_layer_bb_partial_capacity = 0;
     std::vector<DeviceMultilayerLayer> multilayer_layers;
     std::vector<DeviceMultilayerTensorKernel> multilayer_kernels;
+    bool has_multilayer_mtj = false;
+    std::vector<DeviceMultilayerMtjIecInterface> mtj_iec_interfaces;
+    std::vector<DeviceMultilayerMtjEbInterface> mtj_eb_interfaces;
+    std::vector<DeviceMultilayerMtjIpmaInterface> mtj_ipma_interfaces;
+    void **mtj_layer_mx = nullptr;
+    void **mtj_layer_my = nullptr;
+    void **mtj_layer_mz = nullptr;
+    const uint8_t **mtj_layer_active_mask = nullptr;
+    double *mtj_energy_partials = nullptr;
+    uint64_t mtj_energy_partial_capacity = 0;
+    double *mtj_layer_e_ex = nullptr;
+    double *mtj_layer_e_ani = nullptr;
 
     // Cooperative interrupt hook for interactive control-plane.
     fullmag_fdm_interrupt_poll_fn interrupt_poll = nullptr;
@@ -3384,6 +3452,17 @@ bool context_query_device_info(Context &ctx);
 bool context_refresh_observables(Context &ctx);
 bool context_ensure_observable_fields(Context &ctx, uint64_t required_mask);
 void context_invalidate_observables(Context &ctx);
+
+/// Stage multilayer MTJ interface tables (IEC, EB, iPMA) on device before step 0.
+bool context_configure_multilayer_mtj_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count,
+    bool &out_abi_error);
 
 /// Populate only H_demag for the current state without advancing time.
 bool context_refresh_demag_observable(Context &ctx);

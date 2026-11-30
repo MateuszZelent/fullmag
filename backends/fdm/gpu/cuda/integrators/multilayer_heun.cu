@@ -23,6 +23,8 @@ extern void launch_multilayer_demag_field_fp64(Context &ctx);
 extern void launch_multilayer_demag_field_fp32(Context &ctx);
 extern void launch_multilayer_exchange_field_fp64(Context &ctx);
 extern void launch_multilayer_exchange_field_fp32(Context &ctx);
+extern bool launch_multilayer_mtj_field_fp64(Context &ctx);
+extern bool launch_multilayer_mtj_field_fp32(Context &ctx);
 
 namespace {
 
@@ -86,6 +88,9 @@ __global__ void multilayer_llg_rhs_kernel(
     const Scalar * __restrict__ h_ex_x,
     const Scalar * __restrict__ h_ex_y,
     const Scalar * __restrict__ h_ex_z,
+    const Scalar * __restrict__ h_mtj_x,
+    const Scalar * __restrict__ h_mtj_y,
+    const Scalar * __restrict__ h_mtj_z,
     const uint8_t * __restrict__ active_mask,
     Scalar * __restrict__ out_x,
     Scalar * __restrict__ out_y,
@@ -249,6 +254,11 @@ __global__ void multilayer_llg_rhs_kernel(
         h0 += h_ex_x[idx];
         h1 += h_ex_y[idx];
         h2 += h_ex_z[idx];
+    }
+    if (h_mtj_x != nullptr) {
+        h0 += h_mtj_x[idx];
+        h1 += h_mtj_y[idx];
+        h2 += h_mtj_z[idx];
     }
 
     const Scalar px = m1 * h2 - m2 * h1;
@@ -431,6 +441,9 @@ bool save_original_and_predict(Context &ctx, double dt, const char *operation) {
             static_cast<const Scalar *>(layer.h_ex.x),
             static_cast<const Scalar *>(layer.h_ex.y),
             static_cast<const Scalar *>(layer.h_ex.z),
+            ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.x) : nullptr,
+            ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.y) : nullptr,
+            ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.z) : nullptr,
             layer.active_mask,
             static_cast<Scalar *>(layer.k1.x),
             static_cast<Scalar *>(layer.k1.y),
@@ -543,6 +556,9 @@ bool correct_from_predicted(Context &ctx, double dt, const char *operation) {
             static_cast<const Scalar *>(layer.h_ex.x),
             static_cast<const Scalar *>(layer.h_ex.y),
             static_cast<const Scalar *>(layer.h_ex.z),
+            ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.x) : nullptr,
+            ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.y) : nullptr,
+            ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.z) : nullptr,
             layer.active_mask,
             static_cast<Scalar *>(layer.k2.x),
             static_cast<Scalar *>(layer.k2.y),
@@ -627,6 +643,7 @@ void launch_multilayer_heun_step_impl(
     fullmag_fdm_step_stats *stats,
     void (*refresh_demag)(Context &ctx),
     void (*refresh_exchange)(Context &ctx),
+    bool (*refresh_mtj)(Context &ctx),
     const char *operation)
 {
     if (!ctx.has_multilayer_plan_v2) {
@@ -656,6 +673,9 @@ void launch_multilayer_heun_step_impl(
         refresh_exchange(ctx);
         if (!ctx.last_error.empty()) return;
     }
+    if (ctx.has_multilayer_mtj && !refresh_mtj(ctx)) {
+        return;
+    }
 
     // Clear endpoint freshness before mutating layer.m and staging Stage 2
     // so an aborted/rolled-back step never leaves stale fields marked fresh.
@@ -673,6 +693,9 @@ void launch_multilayer_heun_step_impl(
         refresh_exchange(ctx);
         if (!ctx.last_error.empty()) return;
     }
+    if (ctx.has_multilayer_mtj && !refresh_mtj(ctx)) {
+        return;
+    }
 
     if (!correct_from_predicted<Scalar>(ctx, dt, operation)) return;
 
@@ -683,6 +706,9 @@ void launch_multilayer_heun_step_impl(
     if (ctx.enable_exchange) {
         refresh_exchange(ctx);
         if (!ctx.last_error.empty()) return;
+    }
+    if (ctx.has_multilayer_mtj && !refresh_mtj(ctx)) {
+        return;
     }
 
     ctx.multilayer_pending_endpoint_field_mask =
@@ -706,6 +732,7 @@ void launch_multilayer_heun_step_fp64(
         stats,
         launch_multilayer_demag_field_fp64,
         launch_multilayer_exchange_field_fp64,
+        launch_multilayer_mtj_field_fp64,
         "launch_multilayer_heun_step_fp64");
 }
 
@@ -720,6 +747,7 @@ void launch_multilayer_heun_step_fp32(
         stats,
         launch_multilayer_demag_field_fp32,
         launch_multilayer_exchange_field_fp32,
+        launch_multilayer_mtj_field_fp32,
         "launch_multilayer_heun_step_fp32");
 }
 

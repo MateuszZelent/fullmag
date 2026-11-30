@@ -2330,6 +2330,10 @@ class Hysteresis:
     schedule_refinements: Sequence[FieldWindow] | None = None
     adaptive_refinement: AdaptiveRefinement | None = None
     minor_loops: Sequence[MinorLoop] | None = None
+    record_electrical: bool = False
+    per_layer_magnetization: bool = False
+    dc_bias_current: float = 0.0
+    circuit_id: str | None = None
     _table_autosave: TableAutosave | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -2402,6 +2406,16 @@ class Hysteresis:
             )
         if self.minor_loops is not None:
             object.__setattr__(self, "minor_loops", tuple(self.minor_loops))
+        if not isinstance(self.record_electrical, bool):
+            raise TypeError("record_electrical must be bool")
+        if not isinstance(self.per_layer_magnetization, bool):
+            raise TypeError("per_layer_magnetization must be bool")
+        dc_bias = float(self.dc_bias_current)
+        if not math.isfinite(dc_bias):
+            raise ValueError("dc_bias_current must be finite")
+        object.__setattr__(self, "dc_bias_current", dc_bias)
+        if self.circuit_id is not None:
+            object.__setattr__(self, "circuit_id", require_non_empty(str(self.circuit_id), "circuit_id"))
 
     def to_ir(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -2446,6 +2460,199 @@ class Hysteresis:
             payload["adaptive_refinement"] = self.adaptive_refinement.to_ir()
         if self.minor_loops is not None:
             payload["minor_loops"] = [l.to_ir() for l in self.minor_loops]
+        if self.record_electrical:
+            payload["record_electrical"] = True
+        if self.per_layer_magnetization:
+            payload["per_layer_magnetization"] = True
+        if self.dc_bias_current != 0.0:
+            payload["dc_bias_current"] = self.dc_bias_current
+        if self.circuit_id is not None:
+            payload["circuit_id"] = self.circuit_id
         if self._table_autosave is not None:
             payload["sampling"]["table_autosave"] = self._table_autosave.to_ir()
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class IvSweep:
+    """Quasistatic current-voltage sweep stage with dielectric breakdown guard (§3.5)."""
+
+    mode: str = "voltage"
+    schedule: Sequence[float] = ()
+    circuit_id: str | None = None
+    settle_policy: str = "damped_llg_steady_state"
+    stop_on_breakdown_ratio: float = 1.0
+    record_per_layer_magnetization: bool = True
+    outputs: Sequence[TimeOutputSpec] = ()
+    _table_autosave: TableAutosave | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        mode = require_non_empty(str(self.mode), "mode").lower()
+        if mode not in {"voltage", "current"}:
+            raise ValueError(f"IvSweep.mode must be 'voltage' or 'current', got {self.mode!r}")
+        values = tuple(float(v) for v in self.schedule)
+        if not values or not all(math.isfinite(v) for v in values):
+            raise ValueError("IvSweep.schedule must be a non-empty sequence of finite floats")
+        stop_ratio = require_positive(float(self.stop_on_breakdown_ratio), "stop_on_breakdown_ratio")
+        settle = require_non_empty(str(self.settle_policy), "settle_policy")
+        if settle != "damped_llg_steady_state":
+            raise ValueError("IvSweep.settle_policy must be 'damped_llg_steady_state'")
+        if not isinstance(self.record_per_layer_magnetization, bool):
+            raise TypeError("record_per_layer_magnetization must be bool")
+        cid = require_non_empty(str(self.circuit_id), "circuit_id") if self.circuit_id is not None else None
+        object.__setattr__(self, "mode", mode)
+        object.__setattr__(self, "schedule", values)
+        object.__setattr__(self, "circuit_id", cid)
+        object.__setattr__(self, "settle_policy", settle)
+        object.__setattr__(self, "stop_on_breakdown_ratio", stop_ratio)
+
+    def to_ir(self) -> dict[str, object]:
+        sampling: dict[str, object] = {"outputs": [output.to_ir() for output in self.outputs]}
+        if self._table_autosave is not None:
+            sampling["table_autosave"] = self._table_autosave.to_ir()
+        payload: dict[str, object] = {
+            "kind": "iv_sweep",
+            "schema_version": "mtj_iv_sweep_stage.v1",
+            "mode": self.mode,
+            "schedule": list(self.schedule),
+            "settle_policy": self.settle_policy,
+            "stop_on_breakdown_ratio": self.stop_on_breakdown_ratio,
+            "record_per_layer_magnetization": bool(self.record_per_layer_magnetization),
+            "sampling": sampling,
+        }
+        if self.circuit_id is not None:
+            payload["circuit_id"] = self.circuit_id
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class BiasCurrentSweep:
+    """DC bias current sweep stage for STNO thresholds & chirality writing (§3.5)."""
+
+    currents_a: Sequence[float]
+    transient_discard_s: float = 5.0e-9
+    window_duration_s: float = 10.0e-9
+    circuit_id: str | None = None
+    record_psd: bool = True
+    record_vortex_core: bool = True
+    outputs: Sequence[TimeOutputSpec] = ()
+    _table_autosave: TableAutosave | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        currents = tuple(float(v) for v in self.currents_a)
+        if not currents or not all(math.isfinite(v) for v in currents):
+            raise ValueError("BiasCurrentSweep.currents_a must be a non-empty sequence of finite floats")
+        t_discard = float(self.transient_discard_s)
+        if not math.isfinite(t_discard) or t_discard < 0.0:
+            raise ValueError("BiasCurrentSweep.transient_discard_s must be finite and >= 0")
+        t_window = require_positive(float(self.window_duration_s), "window_duration_s")
+        if not isinstance(self.record_psd, bool) or not isinstance(self.record_vortex_core, bool):
+            raise TypeError("record_psd and record_vortex_core must be bool")
+        cid = require_non_empty(str(self.circuit_id), "circuit_id") if self.circuit_id is not None else None
+        object.__setattr__(self, "currents_a", currents)
+        object.__setattr__(self, "transient_discard_s", t_discard)
+        object.__setattr__(self, "window_duration_s", t_window)
+        object.__setattr__(self, "circuit_id", cid)
+
+    def to_ir(self) -> dict[str, object]:
+        sampling: dict[str, object] = {"outputs": [output.to_ir() for output in self.outputs]}
+        if self._table_autosave is not None:
+            sampling["table_autosave"] = self._table_autosave.to_ir()
+        payload: dict[str, object] = {
+            "kind": "bias_current_sweep",
+            "schema_version": "mtj_bias_current_sweep_stage.v1",
+            "currents_a": list(self.currents_a),
+            "transient_discard_s": self.transient_discard_s,
+            "window_duration_s": self.window_duration_s,
+            "record_psd": bool(self.record_psd),
+            "record_vortex_core": bool(self.record_vortex_core),
+            "sampling": sampling,
+        }
+        if self.circuit_id is not None:
+            payload["circuit_id"] = self.circuit_id
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class RfFrequencySweep:
+    """Time-domain RF frequency + power spin-diode rectification sweep stage (§3.5)."""
+
+    frequencies_hz: Sequence[float]
+    rf_power_dbm: float | Sequence[float] = -20.0
+    circuit_id: str | None = None
+    field_vector_T: tuple[float, float, float] | None = None
+    field_schedule_t: Sequence[tuple[float, float, float]] | None = None
+    dc_bias_current: float = 0.0
+    transient_cycles: int = 10
+    average_cycles: int = 10
+    lockin_demodulation: bool = True
+    record_spatial_fft_snapshots: bool = False
+    outputs: Sequence[TimeOutputSpec] = ()
+    _table_autosave: TableAutosave | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        freqs = tuple(float(f) for f in self.frequencies_hz)
+        if not freqs or not all(math.isfinite(f) and f > 0.0 for f in freqs):
+            raise ValueError("RfFrequencySweep.frequencies_hz must contain positive finite frequencies")
+        if isinstance(self.rf_power_dbm, Sequence) and not isinstance(self.rf_power_dbm, (str, bytes)):
+            powers: float | tuple[float, ...] = tuple(float(p) for p in self.rf_power_dbm)
+            if not powers or not all(math.isfinite(p) for p in powers):
+                raise ValueError("RfFrequencySweep.rf_power_dbm list must be non-empty finite floats")
+        else:
+            p = float(self.rf_power_dbm)  # type: ignore[arg-type]
+            if not math.isfinite(p):
+                raise ValueError("RfFrequencySweep.rf_power_dbm must be finite")
+            powers = p
+        if self.field_vector_T is not None and self.field_schedule_t is not None:
+            raise ValueError("field_vector_T and field_schedule_t are mutually exclusive")
+        if self.field_vector_T is not None:
+            object.__setattr__(self, "field_vector_T", _normalize_finite_vec3(self.field_vector_T, "field_vector_T"))
+        if self.field_schedule_t is not None:
+            sched = tuple(_normalize_finite_vec3(v, "field_schedule_t") for v in self.field_schedule_t)
+            if not sched:
+                raise ValueError("field_schedule_t must not be empty")
+            object.__setattr__(self, "field_schedule_t", sched)
+        dc_bias = float(self.dc_bias_current)
+        if not math.isfinite(dc_bias):
+            raise ValueError("dc_bias_current must be finite")
+        if isinstance(self.transient_cycles, bool) or self.transient_cycles < 1:
+            raise ValueError("transient_cycles must be integer >= 1")
+        if isinstance(self.average_cycles, bool) or self.average_cycles < 1:
+            raise ValueError("average_cycles must be integer >= 1")
+        if not isinstance(self.lockin_demodulation, bool) or not isinstance(
+            self.record_spatial_fft_snapshots, bool
+        ):
+            raise TypeError("lockin_demodulation and record_spatial_fft_snapshots must be bool")
+        cid = require_non_empty(str(self.circuit_id), "circuit_id") if self.circuit_id is not None else None
+        object.__setattr__(self, "frequencies_hz", freqs)
+        object.__setattr__(self, "rf_power_dbm", powers)
+        object.__setattr__(self, "dc_bias_current", dc_bias)
+        object.__setattr__(self, "circuit_id", cid)
+
+    def to_ir(self) -> dict[str, object]:
+        sampling: dict[str, object] = {"outputs": [output.to_ir() for output in self.outputs]}
+        if self._table_autosave is not None:
+            sampling["table_autosave"] = self._table_autosave.to_ir()
+        payload: dict[str, object] = {
+            "kind": "rf_frequency_sweep",
+            "schema_version": "mtj_rf_frequency_sweep_stage.v1",
+            "frequencies_hz": list(self.frequencies_hz),
+            "rf_power_dbm": (
+                list(self.rf_power_dbm)
+                if isinstance(self.rf_power_dbm, tuple)
+                else self.rf_power_dbm
+            ),
+            "dc_bias_current": self.dc_bias_current,
+            "transient_cycles": int(self.transient_cycles),
+            "average_cycles": int(self.average_cycles),
+            "lockin_demodulation": bool(self.lockin_demodulation),
+            "record_spatial_fft_snapshots": bool(self.record_spatial_fft_snapshots),
+            "sampling": sampling,
+        }
+        if self.circuit_id is not None:
+            payload["circuit_id"] = self.circuit_id
+        if self.field_vector_T is not None:
+            payload["field_vector_T"] = list(self.field_vector_T)
+        if self.field_schedule_t is not None:
+            payload["field_schedule_t"] = [list(v) for v in self.field_schedule_t]
         return payload

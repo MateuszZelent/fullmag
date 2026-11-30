@@ -5453,6 +5453,9 @@ mod tests {
             fixed_timestep: Some(1e-13),
             field_refresh: None,
             relaxation: None,
+            interlayer_couplings: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".into(),
                 selected_strategy: "multilayer_convolution".into(),

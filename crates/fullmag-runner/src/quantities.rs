@@ -196,7 +196,20 @@ fn fdm_plan_enables_quantity(plan: &FdmPlanIR, id: QuantityId) -> bool {
         | QuantityId::SpinPotential
         | QuantityId::SpinCurrentTensor
         | QuantityId::TorqueStt
-        | QuantityId::TorqueSot => false,
+        | QuantityId::TorqueSot
+        | QuantityId::MtjResistance
+        | QuantityId::MtjConductance
+        | QuantityId::MtjVoltage
+        | QuantityId::MtjCurrent
+        | QuantityId::MtjTmr
+        | QuantityId::MtjJoulePower
+        | QuantityId::MtjBreakdownRatio
+        | QuantityId::SpinDiodeRectifiedVoltage
+        | QuantityId::SpinDiodeInPhase
+        | QuantityId::SpinDiodeQuadrature
+        | QuantityId::SpinDiodeSensitivity
+        | QuantityId::VortexCoreState
+        | QuantityId::VortexCoreLocalEnergy => false,
     }
 }
 
@@ -267,7 +280,20 @@ fn fdm_multilayer_quantity_is_active(plan: &FdmMultilayerPlanIR, id: QuantityId)
         | QuantityId::SpinPotential
         | QuantityId::SpinCurrentTensor
         | QuantityId::TorqueStt
-        | QuantityId::TorqueSot => false,
+        | QuantityId::TorqueSot
+        | QuantityId::MtjResistance
+        | QuantityId::MtjConductance
+        | QuantityId::MtjVoltage
+        | QuantityId::MtjCurrent
+        | QuantityId::MtjTmr
+        | QuantityId::MtjJoulePower
+        | QuantityId::MtjBreakdownRatio
+        | QuantityId::SpinDiodeRectifiedVoltage
+        | QuantityId::SpinDiodeInPhase
+        | QuantityId::SpinDiodeQuadrature
+        | QuantityId::SpinDiodeSensitivity
+        | QuantityId::VortexCoreState
+        | QuantityId::VortexCoreLocalEnergy => false,
     }
 }
 
@@ -381,7 +407,20 @@ fn fem_plan_enables_quantity(plan: &FemPlanIR, id: QuantityId) -> bool {
         | QuantityId::MatDind
         | QuantityId::MatDbulk
         | QuantityId::DmDt
-        | QuantityId::TorqueSot => false,
+        | QuantityId::TorqueSot
+        | QuantityId::MtjResistance
+        | QuantityId::MtjConductance
+        | QuantityId::MtjVoltage
+        | QuantityId::MtjCurrent
+        | QuantityId::MtjTmr
+        | QuantityId::MtjJoulePower
+        | QuantityId::MtjBreakdownRatio
+        | QuantityId::SpinDiodeRectifiedVoltage
+        | QuantityId::SpinDiodeInPhase
+        | QuantityId::SpinDiodeQuadrature
+        | QuantityId::SpinDiodeSensitivity
+        | QuantityId::VortexCoreState
+        | QuantityId::VortexCoreLocalEnergy => false,
     }
 }
 
@@ -496,6 +535,9 @@ mod tests {
             fixed_timestep: Some(1e-13),
             field_refresh: None,
             relaxation: None,
+            interlayer_couplings: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
             planner_summary: FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

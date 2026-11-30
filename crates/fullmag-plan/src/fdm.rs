@@ -2517,6 +2517,7 @@ pub(crate) fn plan_fdm(
     let mut errors = Vec::new();
     let active_transport_graph =
         crate::spin_transport::resolve_active_transport_graph(problem)?;
+    crate::mtj::validate_mtj_problem_legality(problem, resolved_backend, false)?;
 
     let first_material = problem.magnets.first().and_then(|magnet| {
         problem
@@ -4578,6 +4579,7 @@ pub(crate) fn plan_fdm_multilayer(
     let mut errors = Vec::new();
     let active_transport_graph =
         crate::spin_transport::resolve_active_transport_graph(problem)?;
+    crate::mtj::validate_mtj_problem_legality(problem, resolved_backend, true)?;
 
     let fdm_hints = match &problem.backend_policy.discretization_hints {
         Some(DiscretizationHintsIR { fdm: Some(fdm), .. }) => fdm,
@@ -4619,9 +4621,16 @@ pub(crate) fn plan_fdm_multilayer(
                 .to_string(),
         );
     }
-    if problem.couplings.iter().any(|coupling| coupling.enabled) {
+    if problem.couplings.iter().any(|coupling| {
+        coupling.enabled
+            && !(coupling.kind == fullmag_ir::CouplingKindIR::InterlayerExchange
+                && matches!(
+                    coupling.parameters,
+                    fullmag_ir::CouplingParametersIR::InterlayerExchange { .. }
+                ))
+    }) {
         errors.push(
-            "active coupling is not executable in the current multilayer FDM path; planner refuses to emit a partial plan without the runner coupling realization"
+            "active non-interlayer_exchange coupling is not executable in the current multilayer FDM path; planner refuses to emit a partial plan without the runner coupling realization"
                 .to_string(),
         );
     }
@@ -4785,7 +4794,8 @@ pub(crate) fn plan_fdm_multilayer(
         || enable_demag
         || external_field.is_some()
         || rotated_interfacial_dmi.is_some()
-        || has_referenced_material_anisotropy(problem))
+        || has_referenced_material_anisotropy(problem)
+        || crate::mtj::has_mtj_m1_fdm_interfaces(problem))
     {
         errors.push(
             "the current executable multilayer FDM path requires Exchange, Demag, Zeeman, RotatedInterfacialDmi, or nonzero anisotropy in a referenced material"
@@ -5510,8 +5520,10 @@ pub(crate) fn plan_fdm_multilayer(
             }
         })
         .collect::<Vec<_>>();
+    let has_mtj_interfaces = crate::mtj::has_mtj_m1_fdm_interfaces(problem);
     let native_cuda_single_grid = runtime_requests_cuda(problem)
         && !projected_bb
+        && !has_mtj_interfaces
         && requested_strategy == "auto"
         && integrator != Some(IntegratorChoice::Heun)
         && fdm_multilayer_cuda_native_single_grid_eligible_with_body_local_dmi(
@@ -5583,6 +5595,7 @@ pub(crate) fn plan_fdm_multilayer(
     }
     let native_cuda_lane = runtime_requests_cuda(problem)
         && !projected_bb
+        && !has_mtj_interfaces
         && requested_strategy == "auto"
         && integrator != Some(IntegratorChoice::Heun)
         && fdm_multilayer_cuda_native_single_grid_eligible_with_body_local_dmi(
@@ -5625,6 +5638,7 @@ pub(crate) fn plan_fdm_multilayer(
     if !errors.is_empty() {
         return Err(PlanError { reasons: errors });
     }
+    let resolved_mtj = crate::mtj::resolve_fdm_multilayer_mtj_interfaces(problem, &layers)?;
 
     let grid_certificate = FdmGridCertificateIR::new_with_topology_tokens(
         common_origin,
@@ -5668,6 +5682,9 @@ pub(crate) fn plan_fdm_multilayer(
         fixed_timestep,
         field_refresh,
         relaxation,
+        interlayer_couplings: resolved_mtj.interlayer_couplings,
+        exchange_bias_interfaces: resolved_mtj.exchange_bias_interfaces,
+        interfacial_anisotropies: resolved_mtj.interfacial_anisotropies,
         planner_summary: FdmMultilayerSummaryIR {
             requested_strategy: requested_strategy.to_string(),
             selected_strategy: "multilayer_convolution".to_string(),

@@ -79,6 +79,9 @@ fn make_plan(enable_demag: bool, precision: ExecutionPrecision) -> FdmMultilayer
                 max_steps: Some(10),
             },
         }),
+        interlayer_couplings: Vec::new(),
+        exchange_bias_interfaces: Vec::new(),
+        interfacial_anisotropies: Vec::new(),
         planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
             requested_strategy: "multilayer_convolution".to_string(),
             selected_strategy: "multilayer_convolution".to_string(),
@@ -169,6 +172,9 @@ fn make_touching_plan(precision: ExecutionPrecision) -> FdmMultilayerPlanIR {
         integrator: IntegratorChoice::Heun,
         fixed_timestep: Some(1e-13),
         relaxation: None,
+        interlayer_couplings: Vec::new(),
+        exchange_bias_interfaces: Vec::new(),
+        interfacial_anisotropies: Vec::new(),
         planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
             requested_strategy: "multilayer_convolution".to_string(),
             selected_strategy: "multilayer_convolution".to_string(),

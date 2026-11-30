@@ -1368,12 +1368,25 @@ impl NativeFdmBackend {
                 let z_offset_cells = ((layer.native_origin[2] - layer.convolution_origin[2])
                     / layer.convolution_cell_size[2])
                     .round() as i32;
+                let (convolution_grid, transfer_kind) = if !plan.enable_demag {
+                    (
+                        ffi_grid(layer.native_grid, layer.native_cell_size),
+                        ffi::fullmag_fdm_transfer_kind::FULLMAG_FDM_TRANSFER_IDENTITY,
+                    )
+                } else {
+                    (
+                        ffi_grid(layer.convolution_grid, layer.convolution_cell_size),
+                        if centered_aligned_multilayer && layer.transfer_kind == "push_pull" {
+                            ffi::fullmag_fdm_transfer_kind::FULLMAG_FDM_TRANSFER_CENTERED_ALIGNED
+                        } else {
+                            ffi_transfer_kind(&layer.transfer_kind)?
+                        },
+                    )
+                };
                 Ok(ffi::fullmag_fdm_layer_desc_v2 {
                     native_grid: ffi_grid(layer.native_grid, layer.native_cell_size),
-                    convolution_grid: ffi_grid(layer.convolution_grid, layer.convolution_cell_size),
-                    transfer_kind: if centered_aligned_multilayer && layer.transfer_kind == "push_pull" {
-                        ffi::fullmag_fdm_transfer_kind::FULLMAG_FDM_TRANSFER_CENTERED_ALIGNED
-                    } else { ffi_transfer_kind(&layer.transfer_kind)? },
+                    convolution_grid,
+                    transfer_kind,
                     layer_index: index as u32,
                     z_offset_cells,
                     material: ffi::fullmag_fdm_material_desc {
@@ -1654,6 +1667,221 @@ impl NativeFdmBackend {
                     let err = ffi::fullmag_fdm_backend_last_error(handle);
                     if err.is_null() {
                         "failed to configure per-layer rotated interfacial DMI on CUDA FDM multilayer backend"
+                            .to_string()
+                    } else {
+                        CStr::from_ptr(err).to_string_lossy().to_string()
+                    }
+                };
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError { message });
+            }
+        }
+
+        if !plan.interlayer_couplings.is_empty()
+            || !plan.exchange_bias_interfaces.is_empty()
+            || !plan.interfacial_anisotropies.is_empty()
+        {
+            let slice_len_mismatch = plan.interlayer_couplings.iter().any(|iec| {
+                iec.lower_cell_ids.len() != iec.face_areas_m2.len()
+                    || iec.upper_cell_ids.len() != iec.face_areas_m2.len()
+            }) || plan
+                .exchange_bias_interfaces
+                .iter()
+                .any(|eb| eb.target_cell_ids.len() != eb.face_areas_m2.len())
+                || plan
+                    .interfacial_anisotropies
+                    .iter()
+                    .any(|ipma| ipma.target_cell_ids.len() != ipma.face_areas_m2.len());
+            if slice_len_mismatch {
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(RunError {
+                    message: "MTJ interface resolved cell/area array lengths do not match"
+                        .to_string(),
+                });
+            }
+
+            let iec_descs: Vec<ffi::fullmag_fdm_mtj_iec_desc_v1> = plan
+                .interlayer_couplings
+                .iter()
+                .map(|iec| {
+                    let pair_count = u32::try_from(iec.face_areas_m2.len()).map_err(|_| RunError {
+                        message: format!(
+                            "MTJ IEC interface '{}' pair_count exceeds u32",
+                            iec.coupling_id
+                        ),
+                    })?;
+                    Ok(ffi::fullmag_fdm_mtj_iec_desc_v1 {
+                        base: ffi::fullmag_mtj_interlayer_exchange_desc_v1 {
+                            prefix: ffi::fullmag_abi_prefix_v1 {
+                                abi_version: ffi::FULLMAG_MTJ_ABI_V1,
+                                struct_version: ffi::FULLMAG_MTJ_STRUCT_VERSION_V1,
+                                struct_size: std::mem::size_of::<
+                                    ffi::fullmag_mtj_interlayer_exchange_desc_v1,
+                                >() as u32,
+                                reserved_flags: 0,
+                                required_features: ffi::FULLMAG_MTJ_FEAT_STRICT_RESIDENCY
+                                    | ffi::FULLMAG_MTJ_FEAT_INTERLAYER_EXCHANGE,
+                                reserved0: 0,
+                            },
+                            pair_count,
+                            pointer_space: ffi::FULLMAG_MTJ_POINTER_SPACE_HOST_READ_ONLY,
+                            reserved1: 0,
+                            lower_cell_or_node_ids: if iec.lower_cell_ids.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                iec.lower_cell_ids.as_ptr()
+                            },
+                            upper_cell_or_node_ids: if iec.upper_cell_ids.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                iec.upper_cell_ids.as_ptr()
+                            },
+                            face_area_m2: if iec.face_areas_m2.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                iec.face_areas_m2.as_ptr()
+                            },
+                            j1_j_per_m2: iec.j1_j_per_m2,
+                            j2_j_per_m2: iec.j2_j_per_m2,
+                        },
+                        lower_layer_index: iec.lower_layer_index,
+                        upper_layer_index: iec.upper_layer_index,
+                    })
+                })
+                .collect::<Result<Vec<_>, RunError>>()
+                .inspect_err(|_| unsafe { ffi::fullmag_fdm_backend_destroy(handle) })?;
+
+            let eb_descs: Vec<ffi::fullmag_fdm_mtj_eb_desc_v1> = plan
+                .exchange_bias_interfaces
+                .iter()
+                .map(|eb| {
+                    let face_count = u32::try_from(eb.face_areas_m2.len()).map_err(|_| RunError {
+                        message: format!(
+                            "MTJ exchange bias interface '{}' face_count exceeds u32",
+                            eb.id
+                        ),
+                    })?;
+                    Ok(ffi::fullmag_fdm_mtj_eb_desc_v1 {
+                        base: ffi::fullmag_mtj_exchange_bias_desc_v1 {
+                            prefix: ffi::fullmag_abi_prefix_v1 {
+                                abi_version: ffi::FULLMAG_MTJ_ABI_V1,
+                                struct_version: ffi::FULLMAG_MTJ_STRUCT_VERSION_V1,
+                                struct_size: std::mem::size_of::<
+                                    ffi::fullmag_mtj_exchange_bias_desc_v1,
+                                >() as u32,
+                                reserved_flags: 0,
+                                required_features: ffi::FULLMAG_MTJ_FEAT_STRICT_RESIDENCY
+                                    | ffi::FULLMAG_MTJ_FEAT_EXCHANGE_BIAS,
+                                reserved0: 0,
+                            },
+                            af_model: ffi::FULLMAG_MTJ_AF_MODEL_STATIC_UNIDIRECTIONAL,
+                            face_count,
+                            pointer_space: ffi::FULLMAG_MTJ_POINTER_SPACE_HOST_READ_ONLY,
+                            reserved1: 0,
+                            j_eb_j_per_m2: eb.j_eb_j_per_m2,
+                            k_rot_j_per_m2: eb.k_rot_j_per_m2,
+                            direction_unit: eb.direction_unit,
+                            af_thickness_m: 0.0,
+                            af_anisotropy_j_per_m3: 0.0,
+                            target_cell_or_node_ids: if eb.target_cell_ids.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                eb.target_cell_ids.as_ptr()
+                            },
+                            face_area_m2: if eb.face_areas_m2.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                eb.face_areas_m2.as_ptr()
+                            },
+                        },
+                        target_layer_index: eb.target_layer_index,
+                        reserved0: 0,
+                    })
+                })
+                .collect::<Result<Vec<_>, RunError>>()
+                .inspect_err(|_| unsafe { ffi::fullmag_fdm_backend_destroy(handle) })?;
+
+            let ipma_descs: Vec<ffi::fullmag_fdm_mtj_ipma_desc_v1> = plan
+                .interfacial_anisotropies
+                .iter()
+                .map(|ipma| {
+                    let face_count =
+                        u32::try_from(ipma.face_areas_m2.len()).map_err(|_| RunError {
+                            message: format!(
+                                "MTJ iPMA interface '{}' face_count exceeds u32",
+                                ipma.id
+                            ),
+                        })?;
+                    Ok(ffi::fullmag_fdm_mtj_ipma_desc_v1 {
+                        base: ffi::fullmag_mtj_interfacial_anisotropy_desc_v1 {
+                            prefix: ffi::fullmag_abi_prefix_v1 {
+                                abi_version: ffi::FULLMAG_MTJ_ABI_V1,
+                                struct_version: ffi::FULLMAG_MTJ_STRUCT_VERSION_V1,
+                                struct_size: std::mem::size_of::<
+                                    ffi::fullmag_mtj_interfacial_anisotropy_desc_v1,
+                                >() as u32,
+                                reserved_flags: 0,
+                                required_features: ffi::FULLMAG_MTJ_FEAT_STRICT_RESIDENCY
+                                    | ffi::FULLMAG_MTJ_FEAT_IPMA_VCMA,
+                                reserved0: 0,
+                            },
+                            face_count,
+                            vcma_enabled: 0,
+                            pointer_space: ffi::FULLMAG_MTJ_POINTER_SPACE_HOST_READ_ONLY,
+                            reserved1: 0,
+                            k_s_j_per_m2: ipma.k_s_j_per_m2,
+                            vcma_xi_j_per_v_m: 0.0,
+                            barrier_thickness_m: 0.0,
+                            normal_unit: ipma.normal_unit,
+                            target_cell_or_node_ids: if ipma.target_cell_ids.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                ipma.target_cell_ids.as_ptr()
+                            },
+                            face_area_m2: if ipma.face_areas_m2.is_empty() {
+                                std::ptr::null()
+                            } else {
+                                ipma.face_areas_m2.as_ptr()
+                            },
+                        },
+                        target_layer_index: ipma.target_layer_index,
+                        reserved0: 0,
+                    })
+                })
+                .collect::<Result<Vec<_>, RunError>>()
+                .inspect_err(|_| unsafe { ffi::fullmag_fdm_backend_destroy(handle) })?;
+
+            let iec_ptr = if iec_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                iec_descs.as_ptr()
+            };
+            let eb_ptr = if eb_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                eb_descs.as_ptr()
+            };
+            let ipma_ptr = if ipma_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                ipma_descs.as_ptr()
+            };
+            let status = unsafe {
+                ffi::fullmag_fdm_backend_set_multilayer_mtj_v1(
+                    handle,
+                    iec_ptr,
+                    iec_descs.len() as u32,
+                    eb_ptr,
+                    eb_descs.len() as u32,
+                    ipma_ptr,
+                    ipma_descs.len() as u32,
+                )
+            };
+            if status != ffi::FULLMAG_FDM_OK {
+                let message = unsafe {
+                    let err = ffi::fullmag_fdm_backend_last_error(handle);
+                    if err.is_null() {
+                        "failed to configure multilayer MTJ interfaces on CUDA FDM backend"
                             .to_string()
                     } else {
                         CStr::from_ptr(err).to_string_lossy().to_string()

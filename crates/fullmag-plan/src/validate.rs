@@ -289,8 +289,13 @@ pub(crate) fn validate_region_owned_planning(
             }
         }
     }
+    let has_multiple_magnets = problem.magnets.len() > 1;
     for coupling in problem.couplings.iter().filter(|coupling| coupling.enabled) {
-        if region_coupling_is_executable_for_backend(coupling, resolved_backend) {
+        if region_coupling_is_executable_for_backend(
+            coupling,
+            resolved_backend,
+            has_multiple_magnets,
+        ) {
             continue;
         }
         match coupling.capability_policy {
@@ -324,38 +329,62 @@ fn coupling_kind_label(kind: CouplingKindIR) -> &'static str {
 fn region_coupling_is_executable_for_backend(
     coupling: &fullmag_ir::CouplingIR,
     resolved_backend: BackendTarget,
+    has_multiple_magnets: bool,
 ) -> bool {
     // FDM CPU and CUDA both resolve region rules through the shared
-    // per-connection exchange operator (note 0104).
+    // per-connection exchange operator (note 0104), and multilayer FDM
+    // materializes MTJ interlayer exchange between distinct layer objects.
     if resolved_backend != BackendTarget::Fdm
         || coupling.capability_policy != CouplingCapabilityPolicyIR::RequireRuntime
     {
         return false;
     }
-    if coupling.kind != CouplingKindIR::Exchange {
-        return false;
-    }
-    if !matches!(coupling.source, CouplingEndpointIR::Region { .. })
-        || !matches!(coupling.target, CouplingEndpointIR::Region { .. })
-    {
-        return false;
-    }
-    match &coupling.parameters {
-        CouplingParametersIR::Exchange {
-            mode: ExchangeCouplingModeIR::Explicit,
-            inter_exchange: Some(value),
-            ..
-        } => value.is_finite() && *value >= 0.0,
-        CouplingParametersIR::Exchange {
-            mode: ExchangeCouplingModeIR::Disabled,
-            ..
-        } => true,
-        CouplingParametersIR::Exchange {
-            mode: ExchangeCouplingModeIR::HarmonicMean,
-            scale,
-            ..
-        } => scale.is_none_or(|value| value.is_finite() && value >= 0.0),
-        _ => false,
+    match coupling.kind {
+        CouplingKindIR::Exchange => {
+            if !matches!(coupling.source, CouplingEndpointIR::Region { .. })
+                || !matches!(coupling.target, CouplingEndpointIR::Region { .. })
+            {
+                return false;
+            }
+            match &coupling.parameters {
+                CouplingParametersIR::Exchange {
+                    mode: ExchangeCouplingModeIR::Explicit,
+                    inter_exchange: Some(value),
+                    ..
+                } => value.is_finite() && *value >= 0.0,
+                CouplingParametersIR::Exchange {
+                    mode: ExchangeCouplingModeIR::Disabled,
+                    ..
+                } => true,
+                CouplingParametersIR::Exchange {
+                    mode: ExchangeCouplingModeIR::HarmonicMean,
+                    scale,
+                    ..
+                } => scale.is_none_or(|value| value.is_finite() && value >= 0.0),
+                _ => false,
+            }
+        }
+        CouplingKindIR::InterlayerExchange => {
+            if !has_multiple_magnets {
+                return false;
+            }
+            let (
+                CouplingEndpointIR::Surface { object: src, .. },
+                CouplingEndpointIR::Surface { object: dst, .. },
+            ) = (&coupling.source, &coupling.target)
+            else {
+                return false;
+            };
+            if src == dst {
+                return false;
+            }
+            matches!(
+                coupling.parameters,
+                CouplingParametersIR::InterlayerExchange { j1, j2 }
+                    if j1.is_finite() && j2.is_none_or(f64::is_finite)
+            )
+        }
+        CouplingKindIR::Rkky => false,
     }
 }
 
@@ -440,6 +469,9 @@ pub(crate) fn planned_study_controls(
                 "frequency response is a direct harmonic solve and has no time integrator"
             ),
             fullmag_ir::StudyIR::Hysteresis { .. } => Some(IntegratorChoice::Heun),
+            fullmag_ir::StudyIR::IvSweep { .. } => Some(IntegratorChoice::Heun),
+            fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+            | fullmag_ir::StudyIR::RfFrequencySweep { .. } => Some(IntegratorChoice::Rk45),
             fullmag_ir::StudyIR::FieldOnly { .. } => None,
             fullmag_ir::StudyIR::AntennaFieldSolve { .. } => None,
         })

@@ -209,7 +209,57 @@ pub enum StudyIRV04 {
         adaptive_refinement: Option<AdaptiveRefinementIR>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         minor_loops: Option<Vec<MinorLoopIR>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        record_electrical: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        per_layer_magnetization: bool,
+        #[serde(default)]
+        dc_bias_current: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        circuit_id: Option<String>,
         #[serde(deserialize_with = "crate::v04_spectral_wire::deserialize_sampling")]
+        sampling: SamplingIR,
+        spatial_representation: SpatialRepresentationIR,
+    },
+    IvSweep {
+        schema_version: String,
+        mode: crate::IvSweepModeIR,
+        schedule: Vec<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        circuit_id: Option<String>,
+        settle_policy: String,
+        stop_on_breakdown_ratio: f64,
+        record_per_layer_magnetization: bool,
+        sampling: SamplingIR,
+        spatial_representation: SpatialRepresentationIR,
+    },
+    BiasCurrentSweep {
+        schema_version: String,
+        currents_a: Vec<f64>,
+        transient_discard_s: f64,
+        window_duration_s: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        circuit_id: Option<String>,
+        record_psd: bool,
+        record_vortex_core: bool,
+        sampling: SamplingIR,
+        spatial_representation: SpatialRepresentationIR,
+    },
+    RfFrequencySweep {
+        schema_version: String,
+        frequencies_hz: Vec<f64>,
+        rf_power_dbm: crate::RfPowerSpecIR,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        circuit_id: Option<String>,
+        #[serde(rename = "field_vector_T", default, skip_serializing_if = "Option::is_none")]
+        field_vector_t: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_schedule_t: Option<Vec<[f64; 3]>>,
+        dc_bias_current: f64,
+        transient_cycles: usize,
+        average_cycles: usize,
+        lockin_demodulation: bool,
+        record_spatial_fft_snapshots: bool,
         sampling: SamplingIR,
         spatial_representation: SpatialRepresentationIR,
     },
@@ -256,6 +306,18 @@ impl StudyIRV04 {
                 ..
             }
             | Self::Hysteresis {
+                spatial_representation,
+                ..
+            }
+            | Self::IvSweep {
+                spatial_representation,
+                ..
+            }
+            | Self::BiasCurrentSweep {
+                spatial_representation,
+                ..
+            }
+            | Self::RfFrequencySweep {
                 spatial_representation,
                 ..
             } => spatial_representation,
@@ -378,6 +440,10 @@ impl StudyIRV04 {
                 schedule_refinements,
                 adaptive_refinement,
                 minor_loops,
+                record_electrical,
+                per_layer_magnetization,
+                dc_bias_current,
+                circuit_id,
                 sampling,
                 ..
             } => crate::StudyIR::Hysteresis {
@@ -400,6 +466,78 @@ impl StudyIRV04 {
                 schedule_refinements: schedule_refinements.clone(),
                 adaptive_refinement: adaptive_refinement.clone(),
                 minor_loops: minor_loops.clone(),
+                record_electrical: *record_electrical,
+                per_layer_magnetization: *per_layer_magnetization,
+                dc_bias_current: *dc_bias_current,
+                circuit_id: circuit_id.clone(),
+                sampling: sampling.clone(),
+            },
+            Self::IvSweep {
+                schema_version,
+                mode,
+                schedule,
+                circuit_id,
+                settle_policy,
+                stop_on_breakdown_ratio,
+                record_per_layer_magnetization,
+                spatial_representation: _,
+                sampling,
+            } => crate::StudyIR::IvSweep {
+                schema_version: schema_version.clone(),
+                mode: *mode,
+                schedule: schedule.clone(),
+                circuit_id: circuit_id.clone(),
+                settle_policy: settle_policy.clone(),
+                stop_on_breakdown_ratio: *stop_on_breakdown_ratio,
+                record_per_layer_magnetization: *record_per_layer_magnetization,
+                sampling: sampling.clone(),
+            },
+            Self::BiasCurrentSweep {
+                schema_version,
+                currents_a,
+                transient_discard_s,
+                window_duration_s,
+                circuit_id,
+                record_psd,
+                record_vortex_core,
+                spatial_representation: _,
+                sampling,
+            } => crate::StudyIR::BiasCurrentSweep {
+                schema_version: schema_version.clone(),
+                currents_a: currents_a.clone(),
+                transient_discard_s: *transient_discard_s,
+                window_duration_s: *window_duration_s,
+                circuit_id: circuit_id.clone(),
+                record_psd: *record_psd,
+                record_vortex_core: *record_vortex_core,
+                sampling: sampling.clone(),
+            },
+            Self::RfFrequencySweep {
+                schema_version,
+                frequencies_hz,
+                rf_power_dbm,
+                circuit_id,
+                field_vector_t,
+                field_schedule_t,
+                dc_bias_current,
+                transient_cycles,
+                average_cycles,
+                lockin_demodulation,
+                record_spatial_fft_snapshots,
+                spatial_representation: _,
+                sampling,
+            } => crate::StudyIR::RfFrequencySweep {
+                schema_version: schema_version.clone(),
+                frequencies_hz: frequencies_hz.clone(),
+                rf_power_dbm: rf_power_dbm.clone(),
+                circuit_id: circuit_id.clone(),
+                field_vector_t: *field_vector_t,
+                field_schedule_t: field_schedule_t.clone(),
+                dc_bias_current: *dc_bias_current,
+                transient_cycles: *transient_cycles,
+                average_cycles: *average_cycles,
+                lockin_demodulation: *lockin_demodulation,
+                record_spatial_fft_snapshots: *record_spatial_fft_snapshots,
                 sampling: sampling.clone(),
             },
         }

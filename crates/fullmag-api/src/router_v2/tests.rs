@@ -1070,7 +1070,10 @@ fn public_m1_fem_run_fixture() -> (fullmag_ir::ProblemIR, fullmag_runner::FemMes
         | StudyIR::Relaxation { sampling, .. }
         | StudyIR::Eigenmodes { sampling, .. }
         | StudyIR::FrequencyResponse { sampling, .. }
-        | StudyIR::Hysteresis { sampling, .. } => {
+        | StudyIR::Hysteresis { sampling, .. }
+        | StudyIR::IvSweep { sampling, .. }
+        | StudyIR::BiasCurrentSweep { sampling, .. }
+        | StudyIR::RfFrequencySweep { sampling, .. } => {
             sampling.outputs = vec![
                 OutputIR::Field {
                     name: "V_electric".into(),
