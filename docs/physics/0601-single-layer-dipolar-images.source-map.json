@@ -36,6 +36,7 @@
         "n",
         "I",
         "p",
+        "P",
         "Lp",
         "ep",
         "Hd",
@@ -44,7 +45,10 @@
       ],
       "sources": [
         "image-sum",
-        "kernel-test"
+        "kernel-test",
+        "image-sum-xy",
+        "xy-tensor-test",
+        "xy-uniform-test"
       ]
     },
     {
@@ -59,7 +63,9 @@
       ],
       "sources": [
         "dipole-pair",
-        "kernel-test"
+        "kernel-test",
+        "image-sum-xy",
+        "xy-uniform-test"
       ]
     }
   ],
@@ -84,20 +90,26 @@
     },
     {
       "id": "n",
-      "latex": "n",
-      "meaning": "Signed image index",
+      "latex": "n_p",
+      "meaning": "Signed image index along axis $p$",
       "si_unit": "1"
     },
     {
       "id": "I",
-      "latex": "I",
-      "meaning": "Number of replicas per side",
+      "latex": "I_p",
+      "meaning": "Number of replicas per side along axis $p$",
       "si_unit": "1"
     },
     {
       "id": "p",
       "latex": "p",
       "meaning": "Periodic Cartesian axis index",
+      "si_unit": "1"
+    },
+    {
+      "id": "P",
+      "latex": "\\mathcal{P}",
+      "meaning": "Set of periodic in-plane axes",
       "si_unit": "1"
     },
     {
@@ -157,6 +169,30 @@
       "responsibility": "Fold the requested finite replica range into the mixed-boundary tensor."
     },
     {
+      "id": "image-sum-xy",
+      "path": "crates/fullmag-fdm-demag/src/newell.rs",
+      "symbol": "try_compute_periodic_xy_newell_kernels",
+      "responsibility": "Fold the centred rectangular image sum into the standard padded XY grid."
+    },
+    {
+      "id": "xy-tensor-test",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fft.rs",
+      "symbol": "one_layer_xy_periodic_images_preserve_tensor_reciprocity",
+      "responsibility": "Check one-layer XY padding, tensor parity and Nyquist lags."
+    },
+    {
+      "id": "xy-uniform-test",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fft.rs",
+      "symbol": "one_layer_xy_periodic_images_match_uniform_film_cell_average",
+      "responsibility": "Check the folded normal field against an independent cell-volume average."
+    },
+    {
+      "id": "xy-geometry-test",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fft.rs",
+      "symbol": "one_layer_xy_periodic_images_report_unsupported_cpu_geometry",
+      "responsibility": "Check that invalid geometry returns an error from a CPU field observation."
+    },
+    {
       "id": "dipole-pair",
       "path": "crates/fullmag-fdm-demag/src/newell.rs",
       "symbol": "point_dipole_pair_tensor",
@@ -188,7 +224,7 @@
         "type": "tuple[bool, bool, bool]",
         "default": "required",
         "si_unit": "1",
-        "validation": "Three Cartesian flags with one lateral periodic axis for this kernel",
+        "validation": "Three Cartesian flags with one or both lateral axes periodic and open z for this kernel",
         "meaning": "Periodic axes",
         "backend_support": "FDM CPU/GPU",
         "problem_ir": "backend_policy.pbc.axes"
