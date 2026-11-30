@@ -595,59 +595,23 @@ impl ArtifactPipelineSender {
     }
 
     fn update_provenance(&self, provenance: ExecutionProvenance) -> Result<(), RunError> {
-        self.update_provenance_with_timeout(provenance, Duration::from_secs(10))
-    }
-
-    fn update_provenance_with_timeout(
-        &self,
-        provenance: ExecutionProvenance,
-        timeout: Duration,
-    ) -> Result<(), RunError> {
-        let deadline = std::time::Instant::now() + timeout;
         let (acknowledgement, completed) = mpsc::channel();
-        let mut job = ArtifactJob::UpdateProvenance {
+        // Final metadata follows earlier samples on the writer queue. Stage
+        // shutdown already joins the writer, so a separate deadline here could
+        // fail the run even when the subsequent drain succeeds.
+        self.push(ArtifactJob::UpdateProvenance {
             provenance,
             acknowledgement,
-        };
-        let queue_depth_after = self.queue_depth.fetch_add(1, Ordering::Relaxed) + 1;
-        self.diagnostics
-            .current_queue_depth
-            .store(queue_depth_after as u64, Ordering::Relaxed);
-        update_atomic_max(&self.diagnostics.max_queue_depth, queue_depth_after as u64);
-        loop {
-            match self.tx.try_send(job) {
-                Ok(()) => break,
-                Err(mpsc::TrySendError::Full(returned)) => {
-                    job = returned;
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        self.rollback_queue_depth();
-                        return Err(RunError {
-                            message: "timed out enqueueing artifact provenance update".into(),
-                        });
-                    }
-                    thread::park_timeout(remaining.min(Duration::from_millis(1)));
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    self.rollback_queue_depth();
-                    return Err(RunError {
-                        message: "artifact writer stopped before provenance update was queued"
-                            .into(),
-                    });
-                }
-            }
-        }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        match completed.recv_timeout(remaining) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(RunError { message }),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(RunError {
-                message: "timed out waiting for artifact provenance update".into(),
-            }),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RunError {
+        })
+        .map_err(|_| RunError {
+            message: "artifact writer stopped before provenance update was queued".into(),
+        })?;
+        completed
+            .recv()
+            .map_err(|_| RunError {
                 message: "artifact writer stopped before provenance update completed".into(),
-            }),
-        }
+            })?
+            .map_err(|message| RunError { message })
     }
 
     #[cfg(any(feature = "cuda", test))]
@@ -3518,57 +3482,68 @@ mod tests {
     }
 
     #[test]
-    fn provenance_update_full_queue_obeys_one_deadline() {
-        let (tx, receiver) = mpsc::sync_channel(1);
-        tx.send(ArtifactJob::Shutdown).expect("fill queue");
-        let sender = isolated_pipeline_sender(tx, 1);
-        let error = sender
-            .update_provenance_with_timeout(
-                ExecutionProvenance::default(),
-                Duration::from_millis(25),
-            )
-            .expect_err("full queue must time out");
-        assert!(error
-            .message
-            .contains("enqueueing artifact provenance update"));
-        drop(receiver);
-    }
-
-    #[test]
-    fn provenance_update_disconnected_queue_fails_without_waiting_for_ack() {
+    fn provenance_update_reports_a_disconnected_writer() {
         let (tx, receiver) = mpsc::sync_channel(1);
         drop(receiver);
         let sender = isolated_pipeline_sender(tx, 0);
         let error = sender
-            .update_provenance_with_timeout(
-                ExecutionProvenance::default(),
-                Duration::from_millis(25),
-            )
-            .expect_err("disconnected queue must fail");
+            .update_provenance(ExecutionProvenance::default())
+            .expect_err("disconnected writer must fail");
         assert!(error
             .message
-            .contains("before provenance update was queued"));
+            .contains("artifact writer stopped before provenance update was queued"));
     }
 
     #[test]
-    fn provenance_update_stalled_ack_uses_remaining_deadline() {
+    fn terminal_provenance_accepts_acknowledgement_after_slow_writer_drain() {
         let (tx, receiver) = mpsc::sync_channel(1);
         let sender = isolated_pipeline_sender(tx, 0);
-        let stalled = thread::spawn(move || {
-            let job = receiver.recv().expect("receive update job");
-            thread::sleep(Duration::from_millis(75));
-            drop(job);
-        });
-        let error = sender
-            .update_provenance_with_timeout(
-                ExecutionProvenance::default(),
-                Duration::from_millis(25),
-            )
-            .expect_err("stalled acknowledgement must time out");
-        assert!(error
-            .message
-            .contains("waiting for artifact provenance update"));
-        stalled.join().expect("stalled receiver exits");
+        let producer =
+            thread::spawn(move || sender.update_provenance(ExecutionProvenance::default()));
+        let job = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive terminal provenance update");
+        let ArtifactJob::UpdateProvenance {
+            acknowledgement, ..
+        } = job
+        else {
+            panic!("expected terminal provenance update");
+        };
+
+        // Simulate storage completing successfully past the old 10-second limit.
+        thread::sleep(Duration::from_millis(10_100));
+        let _ = acknowledgement.send(Ok(()));
+        producer
+            .join()
+            .expect("producer exits after the writer acknowledgement")
+            .expect("successful write must complete the terminal provenance update");
+    }
+
+    #[test]
+    fn provenance_update_reports_a_write_failure() {
+        let (tx, receiver) = mpsc::sync_channel(1);
+        let sender = isolated_pipeline_sender(tx, 0);
+        let producer =
+            thread::spawn(move || sender.update_provenance(ExecutionProvenance::default()));
+        let job = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive terminal provenance update");
+        let ArtifactJob::UpdateProvenance {
+            acknowledgement, ..
+        } = job
+        else {
+            panic!("expected terminal provenance update");
+        };
+        let write_error = "failed to sync Zarr table metadata";
+        acknowledgement
+            .send(Err(write_error.into()))
+            .expect("send writer failure");
+
+        let error = producer
+            .join()
+            .expect("producer exits after the writer acknowledgement")
+            .expect_err("writer failure must fail the terminal provenance update");
+        assert_eq!(error.message, write_error);
     }
 
     #[test]
