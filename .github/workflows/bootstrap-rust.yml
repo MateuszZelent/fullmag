@@ -358,6 +358,9 @@ jobs:
       - name: Run CPU periodic Newell kernel cache regressions
         run: cargo test -p fullmag-engine periodic_newell_kernel_cache_tests --lib
 
+      - name: Run the Gruszecki Figure 2a CPU dispersion regression
+        run: cargo test --locked -p fullmag-engine --test gruszecki_periodic_dispersion -- --nocapture
+
       - name: Run field_expr.v1 mask function and time bytecode contracts
         run: cargo test --locked -p fullmag-expr
 
