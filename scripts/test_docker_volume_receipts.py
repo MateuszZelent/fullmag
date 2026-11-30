@@ -1826,6 +1826,145 @@ class WorkerCgroupNamespaceTests(unittest.TestCase):
     def test_private_pid_namespace_is_not_accepted_as_success(self):
         self.exercise_delegation(pid_namespace="private")
 
+    def test_prestaged_helper_skips_duplicate_upload_and_records_compose_on_failure(self):
+        import json
+        import docker_worker_cgroup as worker
+        backend_id, image = "b" * 64, "sha256:" + "c" * 64
+        control = mock.Mock(project="fullmag-master", volume="control-volume", namespace=None)
+        control.subpath.side_effect = lambda rel="": rel
+        operation = {"root": "resume/attempts/test", "receipt": {"attempt": "a" * 32}}
+        request = {"schema": "fullmag.worker-cgroup-request.v1",
+                   "compose_project": control.project, "nonce": "d" * 32}
+        backend = {"Id": backend_id, "Image": image,
+                   "Config": {"User": "65532:65532", "Labels": {
+                       "com.docker.compose.project": control.project,
+                       "com.docker.compose.service": "backend"}},
+                   "HostConfig": {"Privileged": False, "CapAdd": []},
+                   "State": {"Running": True, "Pid": 123}}
+        document = {"services": {"backend": {"environment": {
+            "FULLMAG_WORKER_CGROUP_PROFILE": worker.PROFILE}}}}
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            helper_path = source / "scripts/lib/docker_worker_cgroup.py"
+            helper_path.parent.mkdir(parents=True)
+            helper_path.write_text("# fixture helper\n", encoding="utf-8")
+            staged = worker.stage_helper(control, operation, document, source)
+            self.assertEqual(staged["relative"], operation["root"] + "/docker_worker_cgroup.py")
+            control.write_bytes.assert_called_once()
+            control.write_bytes.reset_mock()
+            with mock.patch.object(worker, "docker_text", side_effect=[
+                    json.dumps([backend]), json.dumps(request), "{}"]), \
+                 mock.patch.object(worker, "compose_capture", side_effect=BuildControlError("EBUSY")):
+                with self.assertRaisesRegex(BuildControlError, "EBUSY"):
+                    worker.ensure_delegation(control, operation, document, backend_id, image, source)
+            control.write_bytes.assert_not_called()
+            compose_writes = [call.args[0] for call in control.write.call_args_list]
+            self.assertIn(operation["root"] + "/worker-cgroup-compose.json", compose_writes)
+
+
+class WorkerCgroupRestartDelegationOrderTests(unittest.TestCase):
+    def _run_finish(self, *, restart_verified: bool, fail_delegation: bool = False):
+        import json
+        import os
+        import docker_volume_dev as dev
+        import docker_worker_cgroup as worker
+        import docker_host_ledger as ledger
+        import fullmag_docker_runtime as runtime
+        from subprocess import CompletedProcess
+
+        control = mock.Mock(project='fullmag-master', volume='fullmag-control-test')
+        operation = {'root': 'resume/attempts/check', 'receipt': {'attempt': 'a' * 32}}
+        events = []
+        written = []
+
+        def record_write(path, value):
+            written.append(path)
+            events.append('write:' + path.rsplit('/', 1)[-1])
+
+        control.write.side_effect = record_write
+        image = 'sha256:' + 'b' * 64
+        probe_id = 'c' * 64
+        probe_name = 'fullmag-ledger-verify-' + 'a' * 32
+
+        def text(*arguments, **kwargs):
+            if arguments == ('inspect', probe_name):
+                return json.dumps([{'Id': probe_id, 'Image': image,
+                    'State': {'Running': False, 'ExitCode': 0},
+                    'Config': {'Labels': {'com.docker.compose.project': control.project}}}])
+            if arguments == ('logs', probe_name):
+                return 'successful verify log'
+            if arguments == ('inspect', 'backend-id'):
+                return json.dumps([{'Id': 'backend-id'}])
+            raise AssertionError(arguments)
+
+        def wait_pub(ctrl, op, bid, **kwargs):
+            if kwargs.get('defer_handoff_log'):
+                op['_pending_handoff_log'] = {'started_at': '2026-11-30T00:00:00Z', 'log': 'handoff'}
+            else:
+                ctrl.write(op['root'] + '/handoff-log.json', {'started_at': '2026-11-30T00:00:00Z', 'log': 'handoff'})
+            return {'state': 'succeeded'}, {'state': 'succeeded'}
+
+        def storage_ready(*arguments, **kwargs):
+            events.append('storage-ready')
+
+        def delegate(*arguments):
+            events.append('cgroup-ready')
+            if fail_delegation:
+                raise BuildControlError('delegation failed')
+
+        document = {'services': {'backend': {'environment': {
+            'FULLMAG_DOCKER_DEVICE_ACCESS': 'gpu',
+            'FULLMAG_WORKER_CGROUP_PROFILE': worker.PROFILE,
+        }}}}
+        certificate = {
+            'restart_verified': restart_verified,
+            'storage_profile': 'windows-folder-v1' if os.name == 'nt' else 'linux-native-v1',
+        }
+        host_mock = mock.Mock(OWNER_NAME='owner.json', complete_preflight=storage_ready)
+        with mock.patch.object(dev, '_operator_probe_record_from_retained', return_value={}), \
+             mock.patch.object(dev, '_wait_for_publication', side_effect=wait_pub), \
+             mock.patch.object(dev, 'compose_capture', return_value=b''), \
+             mock.patch.object(dev, 'docker_text', side_effect=text), \
+             mock.patch.object(dev, 'docker_capture', return_value=CompletedProcess([], 0, b'', b'')), \
+             mock.patch.object(runtime, '_assembly_from_backend_start', return_value={}), \
+             mock.patch.object(runtime, '_refresh_development_certificate', side_effect=lambda cert, *_: cert), \
+             mock.patch.object(runtime, '_complete_backend_storage_preflight', side_effect=storage_ready), \
+             mock.patch.object(dev, '_session_host', return_value=host_mock), \
+             mock.patch('docker_worker_cgroup.ensure_delegation', side_effect=delegate), \
+             mock.patch.object(ledger, '_parse_json_lines', return_value={'schema': 'verified'}), \
+             mock.patch.object(ledger, '_validate_host_receipt'), \
+             mock.patch.object(ledger, 'validate_container', side_effect=BuildControlError('stop-here')):
+            expected_err = 'delegation failed' if fail_delegation else 'stop-here'
+            with self.assertRaisesRegex(BuildControlError, expected_err):
+                dev._finish(
+                    control, operation, document,
+                    'backend-id', 'frontend-id', Path('/source'), Path('/state'), Path('/certificate'),
+                    certificate, {}, {'image_id': image}, image, Path('/git'),
+                    {'maintenance_document': {}, 'project_id': 'project',
+                     'mount_root': '/ledger', 'backing_image': '/ledger.ext4'}, 3197,
+                )
+        return events, written
+
+    def test_restarted_container_delegates_worker_cgroup_before_writes_and_storage_preflight(self):
+        events, written = self._run_finish(restart_verified=True)
+        self.assertEqual(events[0], 'cgroup-ready')
+        self.assertLess(events.index('cgroup-ready'), events.index('write:handoff-log.json'))
+        self.assertLess(events.index('cgroup-ready'), events.index('write:backend-build-receipt.json'))
+        self.assertLess(events.index('cgroup-ready'), events.index('write:provenance.json'))
+        self.assertLess(events.index('cgroup-ready'), events.index('storage-ready'))
+        for name in ('handoff-log.json', 'backend-build-receipt.json', 'provenance.json'):
+            self.assertIn('resume/attempts/check/' + name, written)
+
+    def test_restarted_container_flushes_publication_receipts_even_if_delegation_fails(self):
+        events, written = self._run_finish(restart_verified=True, fail_delegation=True)
+        self.assertEqual(events[0], 'cgroup-ready')
+        for name in ('handoff-log.json', 'backend-build-receipt.json', 'provenance.json'):
+            self.assertIn('resume/attempts/check/' + name, written)
+
+    def test_fresh_container_runs_storage_preflight_before_worker_cgroup_delegation(self):
+        events, _ = self._run_finish(restart_verified=False)
+        self.assertLess(events.index('storage-ready'), events.index('cgroup-ready'))
+
 
 if __name__ == '__main__':
     unittest.main()
