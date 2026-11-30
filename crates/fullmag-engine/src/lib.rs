@@ -1,4 +1,5 @@
 // ── Existing sub-crate modules ────────────────────────────────────────
+pub mod circuit;
 pub mod distributed;
 pub mod fem;
 pub mod fem_afem_loop;
@@ -15,6 +16,8 @@ pub mod hpc_runtime;
 pub mod magnetoelastic;
 pub mod multilayer;
 pub mod multilayer_mtj;
+pub mod multilayer_mtj_oersted;
+pub mod multilayer_mtj_transport;
 pub mod newell;
 pub mod periodic;
 pub mod studies;

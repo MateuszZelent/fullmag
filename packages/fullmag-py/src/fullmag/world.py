@@ -10117,6 +10117,19 @@ _SCALAR_QUANTITIES = {
     "max_h_eff",
     "max_dm_dt",
     "max_h_demag",
+    "mtj_resistance",
+    "mtj_conductance",
+    "mtj_voltage",
+    "mtj_current",
+    "mtj_tmr",
+    "mtj_joule_power",
+    "mtj_breakdown_ratio",
+    "spin_diode_rectified_voltage",
+    "spin_diode_in_phase",
+    "spin_diode_quadrature",
+    "spin_diode_sensitivity",
+    "vortex_core_state",
+    "vortex_core_local_energy",
 }
 _EIGEN_QUANTITIES = {"spectrum", "mode", "dispersion", "diagnostics"}
 

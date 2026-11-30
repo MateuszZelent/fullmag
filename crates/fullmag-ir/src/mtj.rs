@@ -614,6 +614,332 @@ pub struct ResolvedFdmInterfacialAnisotropyIR {
     pub normal_unit: [f64; 3],
 }
 
+/// Default metallic conductivity [S/m] assigned when an MTJ multilayer stack
+/// enables tunnel transport without an explicit per-layer `CurrentTransport`
+/// material conductivity override (typical CoFeB/CoFeSiB ~100 uOhm*cm).
+pub const DEFAULT_MTJ_METAL_CONDUCTIVITY_SPM: f64 = 1.0e6;
+
+/// Resolved vertical terminal lead closure policy for dynamic multilayer Oersted.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MtjOerstedLeadClosureIR {
+    None,
+    #[default]
+    SemiInfiniteZ,
+}
+
+/// Analytic flat-strip elevated field-line transfer model (docs/physics/1030 Eq. 147).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMtjAnalyticFieldLineStripIR {
+    pub width_m: f64,
+    pub height_m: f64,
+    pub direction_unit: [f64; 3],
+}
+
+/// Unit-current elevated field-line magnetic transfer basis `h_FL(r)` [m^-1].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResolvedFdmMtjFieldLineBasisIR {
+    /// Projected from a `0950` `SolvedAntennaDrive` onto each magnetic layer at setup.
+    SolvedAntennaDrive {
+        drive_id: String,
+        projection_ref: String,
+        port_mode_id: String,
+    },
+    /// Analytic flat-strip transfer factor `h_FL = (1/(pi*w))*atan(w/(2*h)) * direction_unit`.
+    AnalyticStrip(ResolvedFdmMtjAnalyticFieldLineStripIR),
+    /// Pre-sampled per-magnetic-layer unit-current basis `h_FL(r)` [m^-1].
+    PrecomputedPerLayer {
+        basis_per_layer_m_inv: Vec<Vec<[f64; 3]>>,
+    },
+}
+
+/// Conducting layer inside the resolved variable-`dz` multilayer FVM charge stack.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMtjChargeLayerIR {
+    pub layer_id: String,
+    pub object_id: String,
+    /// Index into `FdmMultilayerPlanIR.layers`, or `None` for non-magnetic metallic spacers/leads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetic_layer_index: Option<u32>,
+    pub native_grid: [u32; 3],
+    pub native_cell_size: [f64; 3],
+    pub native_origin: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_mask: Option<Vec<bool>>,
+    pub sigma_scalar_spm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma_cell_spm: Option<Vec<f64>>,
+}
+
+/// Resolved MgO tunnel barrier + `InterfaceCppSTT` descriptor inside `FdmMultilayerPlanIR`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmTunnelBarrierIR {
+    pub id: String,
+    pub lower_charge_layer_index: u32,
+    pub upper_charge_layer_index: u32,
+    pub lower_mag_layer_index: u32,
+    pub upper_mag_layer_index: u32,
+    pub lower_cell_ids: Vec<u32>,
+    pub upper_cell_ids: Vec<u32>,
+    pub face_areas_m2: Vec<f64>,
+    pub g_p_s_per_m2: f64,
+    pub g_ap_s_per_m2: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v_half_v: Option<f64>,
+    #[serde(default)]
+    pub bdr_c1_p_per_v: f64,
+    #[serde(default)]
+    pub bdr_c2_p_per_v2: f64,
+    #[serde(default)]
+    pub bdr_c1_ap_per_v: f64,
+    #[serde(default)]
+    pub bdr_c2_ap_per_v2: f64,
+    #[serde(default)]
+    pub torkance_dl_a1: f64,
+    #[serde(default)]
+    pub torkance_dl_a2: f64,
+    #[serde(default)]
+    pub torkance_fl_b0: f64,
+    #[serde(default)]
+    pub torkance_fl_b1: f64,
+    #[serde(default)]
+    pub torkance_fl_b2: f64,
+    pub v_breakdown_v: f64,
+    pub breakdown_policy: TunnelBreakdownPolicyIR,
+    pub refresh_mode: TunnelRefreshModeIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_epsilon_m: Option<f64>,
+    pub barrier_formulation: TunnelBarrierFormulationIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub barrier_thickness_m: Option<f64>,
+    pub reaction_on_reference: bool,
+    pub enable_stt: bool,
+    pub stack_normal_unit: [f64; 3],
+}
+
+/// Live VCMA binding connecting an `interfacial_anisotropies[ipma_index]` entry
+/// to per-face barrier voltage drops of `tunnel_barriers[tunnel_barrier_index]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMtjVcmaBindingIR {
+    pub ipma_index: u32,
+    pub tunnel_barrier_index: u32,
+    pub vcma_xi_j_per_v_m: f64,
+    pub barrier_thickness_m: f64,
+    pub ipma_to_barrier_face_map: Vec<u32>,
+}
+
+/// Resolved dynamic pillar + elevated field-line Oersted configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ResolvedFdmMtjOerstedIR {
+    pub enabled: bool,
+    #[serde(default)]
+    pub lead_closure: MtjOerstedLeadClosureIR,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_line_basis: Option<ResolvedFdmMtjFieldLineBasisIR>,
+}
+
+/// Complete resolved variable-`dz` multilayer charge/tunnel/VCMA/STT/Oersted plan.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmMtjTransportPlanIR {
+    pub charge_layers: Vec<ResolvedFdmMtjChargeLayerIR>,
+    pub tunnel_barriers: Vec<ResolvedFdmTunnelBarrierIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vcma_bindings: Vec<ResolvedFdmMtjVcmaBindingIR>,
+    pub bottom_terminal_layer_index: u32,
+    pub top_terminal_layer_index: u32,
+    pub bottom_terminal_cells: Vec<u32>,
+    pub top_terminal_cells: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interlayer_contact_resistance_ohm_m2: Vec<f64>,
+    pub cg_rel_tol: f64,
+    pub flux_balance_tol: f64,
+    pub cg_max_iters: u32,
+    pub newton_max_iters: u32,
+    #[serde(default)]
+    pub oersted: ResolvedFdmMtjOerstedIR,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provenance_identifiers: Vec<String>,
+}
+
+/// DC source mode for resolved `ExternalCircuit` DAE execution.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MtjDcSourceKindIR {
+    #[default]
+    None,
+    Current,
+    Voltage,
+}
+
+/// Resolved stage-coupled `ExternalCircuit` DAE descriptor inside `FdmMultilayerPlanIR`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedFdmExternalCircuitIR {
+    pub id: String,
+    pub topology: ExternalCircuitTopologyIR,
+    pub tunnel_barrier_index: u32,
+    pub tunnel_barrier_id: String,
+    pub top_terminal_id: String,
+    pub bottom_terminal_id: String,
+    pub dc_source_kind: MtjDcSourceKindIR,
+    pub dc_bias_si: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dc_envelope: Option<crate::TimeEnvelopeIR>,
+    pub rf_enabled: bool,
+    pub z0_ohm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rf_power_dbm: Option<f64>,
+    pub rf_v_th_peak_v: f64,
+    pub rf_frequency_hz: f64,
+    pub rf_phase_rad: f64,
+    pub r_series_ohm: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r_shunt_ohm: Option<f64>,
+    pub c_pad_f: f64,
+    pub l_field_line_h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bias_tee_c_f: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bias_tee_l_h: Option<f64>,
+    pub ideal_bias_tee: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r_load_ohm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_line_ext_current_a: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_line_ext_envelope: Option<crate::TimeEnvelopeIR>,
+    pub newton_tol_v: f64,
+    pub newton_max_iters: u32,
+}
+
+/// Parsed view of `ExternalCircuitIR.field_line_drive` JSON metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedFieldLineDriveIR {
+    pub drive_id: Option<String>,
+    pub analytic_strip: Option<ResolvedFdmMtjAnalyticFieldLineStripIR>,
+    pub has_independent_waveform: bool,
+    pub peak_current_a: Option<f64>,
+    pub envelope: Option<crate::TimeEnvelopeIR>,
+}
+
+impl ExternalCircuitIR {
+    /// Parse the optional `field_line_drive` payload into a deterministic typed descriptor.
+    pub fn parse_field_line_drive(&self) -> Result<Option<ParsedFieldLineDriveIR>, String> {
+        let Some(raw) = self.field_line_drive.as_ref() else {
+            return Ok(None);
+        };
+        if raw.is_null() {
+            return Ok(None);
+        }
+        if let Some(drive_id) = raw.as_str() {
+            if drive_id.trim().is_empty() {
+                return Err("field_line_drive string ID must not be empty".to_string());
+            }
+            return Ok(Some(ParsedFieldLineDriveIR {
+                drive_id: Some(drive_id.to_string()),
+                analytic_strip: None,
+                has_independent_waveform: false,
+                peak_current_a: None,
+                envelope: None,
+            }));
+        }
+        let Some(obj) = raw.as_object() else {
+            return Err("field_line_drive must be a string drive ID or JSON object".to_string());
+        };
+        let kind = obj.get("kind").and_then(Value::as_str);
+        let drive_id = obj
+            .get("drive_id")
+            .or_else(|| obj.get("solved_antenna_drive_id"))
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let analytic_strip = if kind == Some("analytic_strip") {
+            let width_m = obj
+                .get("width_m")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "field_line_drive.analytic_strip requires width_m".to_string())?;
+            let height_m = obj
+                .get("height_m")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "field_line_drive.analytic_strip requires height_m".to_string())?;
+            if !width_m.is_finite() || width_m <= 0.0 || !height_m.is_finite() || height_m <= 0.0 {
+                return Err(
+                    "field_line_drive.analytic_strip width_m and height_m must be finite and > 0"
+                        .to_string(),
+                );
+            }
+            let dir_raw = obj
+                .get("direction")
+                .or_else(|| obj.get("direction_unit"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    if arr.len() != 3 {
+                        return Err(
+                            "field_line_drive.analytic_strip direction must have 3 elements"
+                                .to_string(),
+                        );
+                    }
+                    let mut v = [0.0; 3];
+                    for i in 0..3 {
+                        v[i] = arr[i].as_f64().ok_or_else(|| {
+                            "field_line_drive.analytic_strip direction must be numeric".to_string()
+                        })?;
+                    }
+                    Ok(v)
+                })
+                .transpose()?
+                .unwrap_or([0.0, 1.0, 0.0]);
+            let norm = (dir_raw[0] * dir_raw[0] + dir_raw[1] * dir_raw[1] + dir_raw[2] * dir_raw[2])
+                .sqrt();
+            if !norm.is_finite() || norm <= 1.0e-12 {
+                return Err(
+                    "field_line_drive.analytic_strip direction must be finite non-zero".to_string(),
+                );
+            }
+            Some(ResolvedFdmMtjAnalyticFieldLineStripIR {
+                width_m,
+                height_m,
+                direction_unit: [dir_raw[0] / norm, dir_raw[1] / norm, dir_raw[2] / norm],
+            })
+        } else {
+            None
+        };
+        if drive_id.is_none() && analytic_strip.is_none() {
+            return Err(
+                "field_line_drive must specify drive_id/id or kind='analytic_strip'".to_string(),
+            );
+        }
+        let peak_current_a = obj
+            .get("peak_current_a")
+            .or_else(|| obj.get("current_a"))
+            .and_then(Value::as_f64);
+        if peak_current_a.is_some_and(|v| !v.is_finite()) {
+            return Err("field_line_drive current_a must be finite".to_string());
+        }
+        let raw_env = obj
+            .get("time_envelope")
+            .or_else(|| obj.get("envelope"))
+            .or_else(|| obj.get("waveform"))
+            .filter(|v| !v.is_null());
+        let has_independent_waveform = raw_env.is_some() || peak_current_a.is_some();
+        let envelope = raw_env
+            .map(|v| {
+                serde_json::from_value::<crate::TimeEnvelopeIR>(v.clone())
+                    .map_err(|err| format!("invalid field_line_drive time_envelope: {err}"))
+            })
+            .transpose()?;
+        Ok(Some(ParsedFieldLineDriveIR {
+            drive_id,
+            analytic_strip,
+            has_independent_waveform,
+            peak_current_a,
+            envelope,
+        }))
+    }
+}
+
 fn default_true() -> bool {
     true
 }

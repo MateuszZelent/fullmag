@@ -15,20 +15,38 @@ pub(crate) fn explicit_rk_step<F>(
 where
     F: FnMut(&MultilayerVectorState) -> Result<MultilayerVectorState, String>,
 {
-    let k1 = rhs(initial)?;
+    explicit_rk_step_staged(initial, 0.0, dt, integrator, |_stage_idx, _t, _dt_s, y| {
+        rhs(y)
+    })
+}
+
+/// Staged explicit Runge-Kutta step passing `(stage_index, t_stage, dt_stage, m_stage)`
+/// to `rhs` so stage-coupled external circuits, tunnel-barrier transport, VCMA, and
+/// dynamic Oersted fields advance on exact Butcher abscissae.
+pub(crate) fn explicit_rk_step_staged<F>(
+    initial: &MultilayerVectorState,
+    t0: f64,
+    dt: f64,
+    integrator: IntegratorChoice,
+    mut rhs: F,
+) -> Result<MultilayerVectorState, String>
+where
+    F: FnMut(usize, f64, f64, &MultilayerVectorState) -> Result<MultilayerVectorState, String>,
+{
+    let k1 = rhs(0, t0, 0.0, initial)?;
     match integrator {
         IntegratorChoice::Heun => {
             let y2 = combine_normalized(initial, &[(&k1, dt)])?;
-            let k2 = rhs(&y2)?;
+            let k2 = rhs(1, t0 + dt, dt, &y2)?;
             combine_normalized(initial, &[(&k1, 0.5 * dt), (&k2, 0.5 * dt)])
         }
         IntegratorChoice::Rk4 => {
             let y2 = combine_normalized(initial, &[(&k1, 0.5 * dt)])?;
-            let k2 = rhs(&y2)?;
+            let k2 = rhs(1, t0 + 0.5 * dt, 0.5 * dt, &y2)?;
             let y3 = combine_normalized(initial, &[(&k2, 0.5 * dt)])?;
-            let k3 = rhs(&y3)?;
+            let k3 = rhs(2, t0 + 0.5 * dt, 0.5 * dt, &y3)?;
             let y4 = combine_normalized(initial, &[(&k3, dt)])?;
-            let k4 = rhs(&y4)?;
+            let k4 = rhs(3, t0 + dt, dt, &y4)?;
             combine_normalized(
                 initial,
                 &[
@@ -41,9 +59,9 @@ where
         }
         IntegratorChoice::Rk23 => {
             let y2 = combine_normalized(initial, &[(&k1, 0.5 * dt)])?;
-            let k2 = rhs(&y2)?;
+            let k2 = rhs(1, t0 + 0.5 * dt, 0.5 * dt, &y2)?;
             let y3 = combine_normalized(initial, &[(&k2, 0.75 * dt)])?;
-            let k3 = rhs(&y3)?;
+            let k3 = rhs(2, t0 + 0.75 * dt, 0.75 * dt, &y3)?;
             combine_normalized(
                 initial,
                 &[

@@ -320,6 +320,19 @@ SUPPORTED_TABLE_AUTOSAVE_QUANTITIES = frozenset(
         "max_torque",
         "max_torque_Apm",
         "max_torque_T",
+        "mtj_resistance",
+        "mtj_conductance",
+        "mtj_voltage",
+        "mtj_current",
+        "mtj_tmr",
+        "mtj_joule_power",
+        "mtj_breakdown_ratio",
+        "spin_diode_rectified_voltage",
+        "spin_diode_in_phase",
+        "spin_diode_quadrature",
+        "spin_diode_sensitivity",
+        "vortex_core_state",
+        "vortex_core_local_energy",
     )
 )
 TABLE_AUTOSAVE_QUANTITY_ALIASES = {

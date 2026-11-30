@@ -40,6 +40,19 @@ pub struct MtjMultilayerAccumulation {
     pub anisotropy_energy_delta_j: Vec<f64>,
 }
 
+/// Live per-face VCMA modulation attached to one entry of `interfacial_anisotropies`.
+///
+/// Modulates `K_{s,eff}(f) = K_s + vcma_xi_j_per_v_m * (delta_phi_v[f] / barrier_thickness_m)`
+/// where `delta_phi_v[f] = Phi^- - Phi^+` [V] is aligned with
+/// `interfacial_anisotropies[ipma_index].target_cell_ids`.
+#[derive(Debug, Clone, Copy)]
+pub struct MtjVcmaModulation<'a> {
+    pub ipma_index: usize,
+    pub vcma_xi_j_per_v_m: f64,
+    pub barrier_thickness_m: f64,
+    pub delta_phi_v: &'a [f64],
+}
+
 #[inline]
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -53,6 +66,26 @@ pub fn accumulate_multilayer_mtj_fields_and_energies(
     interlayer_couplings: &[ResolvedFdmInterlayerCouplingIR],
     exchange_bias_interfaces: &[ResolvedFdmExchangeBiasIR],
     interfacial_anisotropies: &[ResolvedFdmInterfacialAnisotropyIR],
+) -> MtjMultilayerAccumulation {
+    accumulate_multilayer_mtj_fields_and_energies_with_vcma(
+        layers,
+        interlayer_couplings,
+        exchange_bias_interfaces,
+        interfacial_anisotropies,
+        None,
+    )
+}
+
+/// Accumulate exact SI variational fields and energies for multilayer IEC ($J_1, J_2$),
+/// static unidirectional + rotatable exchange bias ($J_{\mathrm{eb}}, K_{\mathrm{rot}}$), and
+/// interfacial PMA ($K_s$) with optional live per-face VCMA modulation
+/// ($\Delta K_s = \xi_{\mathrm{VCMA}} \Delta\Phi_f / t_b$).
+pub fn accumulate_multilayer_mtj_fields_and_energies_with_vcma(
+    layers: &[MtjLayerView<'_>],
+    interlayer_couplings: &[ResolvedFdmInterlayerCouplingIR],
+    exchange_bias_interfaces: &[ResolvedFdmExchangeBiasIR],
+    interfacial_anisotropies: &[ResolvedFdmInterfacialAnisotropyIR],
+    vcma_modulations: Option<&[MtjVcmaModulation<'_>]>,
 ) -> MtjMultilayerAccumulation {
     let mut out = MtjMultilayerAccumulation {
         fields: layers
@@ -147,15 +180,28 @@ pub fn accumulate_multilayer_mtj_fields_and_energies(
         out.exchange_energy_delta_j[li] += eb_energy;
     }
 
-    for ipma in interfacial_anisotropies {
+    for (ipma_idx, ipma) in interfacial_anisotropies.iter().enumerate() {
         let li = ipma.target_layer_index as usize;
-        if li >= layers.len() || ipma.k_s_j_per_m2 == 0.0 {
+        let vcma = vcma_modulations
+            .and_then(|mods| mods.iter().find(|entry| entry.ipma_index == ipma_idx));
+        let vcma_active = vcma.is_some_and(|entry| {
+            entry.vcma_xi_j_per_v_m.is_finite()
+                && entry.vcma_xi_j_per_v_m != 0.0
+                && entry.barrier_thickness_m.is_finite()
+                && entry.barrier_thickness_m > 0.0
+        });
+        if li >= layers.len() || (ipma.k_s_j_per_m2 == 0.0 && !vcma_active) {
             continue;
         }
         let view = &layers[li];
         let n = ipma.normal_unit;
         let mut ipma_energy = 0.0;
-        for (&cell_u32, &area) in ipma.target_cell_ids.iter().zip(ipma.face_areas_m2.iter()) {
+        for (face_idx, (&cell_u32, &area)) in ipma
+            .target_cell_ids
+            .iter()
+            .zip(ipma.face_areas_m2.iter())
+            .enumerate()
+        {
             let cell = cell_u32 as usize;
             if cell >= view.magnetization.len() || !view.is_active(cell) {
                 continue;
@@ -164,12 +210,24 @@ pub fn accumulate_multilayer_mtj_fields_and_energies(
             if ms <= 0.0 {
                 continue;
             }
+            let k_s_eff = if let Some(entry) = vcma.filter(|_| vcma_active) {
+                let delta_phi = entry.delta_phi_v.get(face_idx).copied().unwrap_or(0.0);
+                if !delta_phi.is_finite() {
+                    continue;
+                }
+                ipma.k_s_j_per_m2
+                    + entry.vcma_xi_j_per_v_m * (delta_phi / entry.barrier_thickness_m)
+            } else {
+                ipma.k_s_j_per_m2
+            };
+            if k_s_eff == 0.0 {
+                continue;
+            }
             let m = view.magnetization[cell];
             let mn = dot3(m, n);
-            ipma_energy += -area * ipma.k_s_j_per_m2 * mn * mn;
+            ipma_energy += -area * k_s_eff * mn * mn;
 
-            let scale =
-                2.0 * area * ipma.k_s_j_per_m2 * mn / (MU0 * ms * view.cell_volume_m3);
+            let scale = 2.0 * area * k_s_eff * mn / (MU0 * ms * view.cell_volume_m3);
             out.fields[li][cell][0] += scale * n[0];
             out.fields[li][cell][1] += scale * n[1];
             out.fields[li][cell][2] += scale * n[2];
@@ -187,6 +245,25 @@ mod tests {
     fn normalize(v: [f64; 3]) -> [f64; 3] {
         let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         [v[0] / n, v[1] / n, v[2] / n]
+    }
+
+    fn make_ipma(
+        id: &str,
+        target_layer_index: u32,
+        target_cell_ids: Vec<u32>,
+        face_areas_m2: Vec<f64>,
+        k_s_j_per_m2: f64,
+        normal_unit: [f64; 3],
+    ) -> ResolvedFdmInterfacialAnisotropyIR {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "target_layer_index": target_layer_index,
+            "target_cell_ids": target_cell_ids,
+            "face_areas_m2": face_areas_m2,
+            "k_s_j_per_m2": k_s_j_per_m2,
+            "normal_unit": normal_unit,
+        }))
+        .expect("valid ResolvedFdmInterfacialAnisotropyIR test fixture")
     }
 
     #[test]
@@ -218,14 +295,14 @@ mod tests {
             k_rot_j_per_m2: 0.09e-3,
             direction_unit: [0.0, 1.0, 0.0],
         }];
-        let ipma = vec![ResolvedFdmInterfacialAnisotropyIR {
-            id: "ipma".to_string(),
-            target_layer_index: 1,
-            target_cell_ids: vec![0, 1],
-            face_areas_m2: vec![area, area],
-            k_s_j_per_m2: 0.45e-3,
-            normal_unit: [0.0, 0.0, 1.0],
-        }];
+        let ipma = vec![make_ipma(
+            "ipma",
+            1,
+            vec![0, 1],
+            vec![area, area],
+            0.45e-3,
+            [0.0, 0.0, 1.0],
+        )];
 
         let views = [
             MtjLayerView {
@@ -291,6 +368,111 @@ mod tests {
                         "layer={layer_idx} cell={cell} comp={comp}: actual={actual_h} expected={expected_h}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn mtj_multilayer_vcma_energy_gradient_and_zero_ks_modulation() {
+        let m0 = vec![normalize([0.3, 0.5, 0.8]), normalize([-0.4, 0.6, -0.68])];
+        let ms0 = 1.15e6_f64;
+        let v0 = 5e-9 * 5e-9 * 2.0e-9;
+        let area = 25.0e-18;
+        let delta_phi = [0.42_f64, -0.25_f64];
+        let xi = 60.0e-15_f64; // 60 fJ/(V*m)
+        let t_b = 1.0e-9_f64;
+
+        // Exercise zero base K_s so VCMA modulation alone drives the interfacial term.
+        let ipma = vec![make_ipma(
+            "ipma_vcma",
+            0,
+            vec![0, 1],
+            vec![area, area],
+            0.0,
+            [0.0, 0.0, 1.0],
+        )];
+        let vcma = [MtjVcmaModulation {
+            ipma_index: 0,
+            vcma_xi_j_per_v_m: xi,
+            barrier_thickness_m: t_b,
+            delta_phi_v: &delta_phi,
+        }];
+
+        let view = [MtjLayerView {
+            magnetization: &m0,
+            active_mask: None,
+            ms_scalar: ms0,
+            ms_field: None,
+            cell_volume_m3: v0,
+        }];
+        let none_acc =
+            accumulate_multilayer_mtj_fields_and_energies_with_vcma(&view, &[], &[], &ipma, None);
+        let legacy_acc = accumulate_multilayer_mtj_fields_and_energies(&view, &[], &[], &ipma);
+        assert_eq!(none_acc.fields, legacy_acc.fields);
+        assert_eq!(
+            none_acc.anisotropy_energy_delta_j,
+            legacy_acc.anisotropy_energy_delta_j
+        );
+
+        let base = accumulate_multilayer_mtj_fields_and_energies_with_vcma(
+            &view,
+            &[],
+            &[],
+            &ipma,
+            Some(&vcma),
+        );
+        let expected_e: f64 = (0..2)
+            .map(|i| -area * (xi * delta_phi[i] / t_b) * m0[i][2] * m0[i][2])
+            .sum();
+        assert!(
+            (base.anisotropy_energy_delta_j[0] - expected_e).abs()
+                <= expected_e.abs().max(1.0) * 1.0e-13
+        );
+
+        let eps = 1.0e-5_f64;
+        for cell in 0..2 {
+            for comp in 0..3 {
+                let mut mp = m0.clone();
+                let mut mq = m0.clone();
+                mp[cell][comp] += eps;
+                mq[cell][comp] -= eps;
+                let vp = [MtjLayerView {
+                    magnetization: &mp,
+                    active_mask: None,
+                    ms_scalar: ms0,
+                    ms_field: None,
+                    cell_volume_m3: v0,
+                }];
+                let vq = [MtjLayerView {
+                    magnetization: &mq,
+                    active_mask: None,
+                    ms_scalar: ms0,
+                    ms_field: None,
+                    cell_volume_m3: v0,
+                }];
+                let ep = accumulate_multilayer_mtj_fields_and_energies_with_vcma(
+                    &vp,
+                    &[],
+                    &[],
+                    &ipma,
+                    Some(&vcma),
+                )
+                .anisotropy_energy_delta_j[0];
+                let eq = accumulate_multilayer_mtj_fields_and_energies_with_vcma(
+                    &vq,
+                    &[],
+                    &[],
+                    &ipma,
+                    Some(&vcma),
+                )
+                .anisotropy_energy_delta_j[0];
+                let expected_h = -((ep - eq) / (2.0 * eps)) / (MU0 * ms0 * v0);
+                let actual_h = base.fields[0][cell][comp];
+                let scale = expected_h.abs().max(actual_h.abs()).max(1.0);
+                assert!(
+                    (actual_h - expected_h).abs() / scale < 1.0e-9,
+                    "vcma cell={cell} comp={comp}: actual={actual_h} expected={expected_h}"
+                );
             }
         }
     }

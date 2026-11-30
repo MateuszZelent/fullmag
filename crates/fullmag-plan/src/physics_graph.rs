@@ -1681,6 +1681,8 @@ mod tests {
             interlayer_couplings: Vec::new(),
             exchange_bias_interfaces: Vec::new(),
             interfacial_anisotropies: Vec::new(),
+            mtj_transport: None,
+            mtj_circuit: None,
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

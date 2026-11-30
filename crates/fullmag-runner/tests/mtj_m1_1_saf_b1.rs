@@ -492,8 +492,9 @@ fn benchmark_b1_saf_spin_flop_hysteresis_cpu() {
 
 #[test]
 fn mtj_planner_legality_fails_closed_for_deferred_m1_1_contracts() {
-    // 1. Tunnel barrier + circuit + forced GPU
+    // 1. Tunnel barrier + circuit on unsupported FP32 lane + FourTerminal r_series != 0 + forced GPU
     let mut tb = with_runtime_device(saf_two_layer_base_problem(false, false), "cuda");
+    tb.backend_policy.execution_precision = ExecutionPrecision::Single;
     tb.tunnel_barriers.push(TunnelBarrierInterfaceIR {
         id: "mgo".to_string(),
         schema_version: "mtj_tunnel_barrier.v1".to_string(),
@@ -550,18 +551,18 @@ fn mtj_planner_legality_fails_closed_for_deferred_m1_1_contracts() {
         field_line_drive: None,
         enabled: true,
     });
-    let err = plan(&tb).expect_err("tunnel barrier + external circuit must fail in M1.1");
+    let err = plan(&tb).expect_err("FP32 tunnel barrier + invalid FourTerminal r_series must fail closed");
     assert!(err.reasons.iter().any(|r| r.contains(ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH)));
     assert!(err.reasons.iter().any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)));
     assert!(err.reasons.iter().any(|r| r.contains(ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN)));
 
-    // 2. Nonzero VCMA
+    // 2. Nonzero VCMA without a matching enabled tunnel barrier
     let mut vcma = saf_two_layer_base_problem(false, false);
     add_combined_mtj_terms(&mut vcma);
     vcma.interfacial_anisotropies[0].vcma_xi = 30.0e-15;
     vcma.interfacial_anisotropies[0].barrier_thickness = Some(1.0e-9);
     vcma.interfacial_anisotropies[0].tunnel_barrier_id = Some("mgo".to_string());
-    let err = plan(&vcma).expect_err("nonzero VCMA must fail in M1.1");
+    let err = plan(&vcma).expect_err("nonzero VCMA without matching enabled tunnel barrier must fail closed");
     assert!(err.reasons.iter().any(|r| r.contains(ERR_MTJ_MULTILAYER_FDM_FEATURE_UNQUALIFIED)));
 
     // 3. Non-static AF model

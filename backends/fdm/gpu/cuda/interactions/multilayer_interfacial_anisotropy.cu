@@ -1,6 +1,6 @@
 /*
  * multilayer_interfacial_anisotropy.cu - Deterministic CUDA multilayer MTJ
- * zero-VCMA interfacial PMA field and energy kernels.
+ * interfacial PMA + live VCMA (xi * DeltaPhi / t_b) field and energy kernels.
  */
 
 #include "context.hpp"
@@ -33,6 +33,10 @@ __global__ void multilayer_mtj_ipma_field_kernel(
     const double * __restrict__ norm_x,
     const double * __restrict__ norm_y,
     const double * __restrict__ norm_z,
+    const double * __restrict__ vcma_coeffs,
+    const int32_t * __restrict__ vcma_barrier_idxs,
+    const uint32_t * __restrict__ vcma_barrier_faces,
+    const double *const * __restrict__ barrier_delta_phi_ptrs,
     uint64_t row_count,
     double inv_mu0_ms_vol,
     Scalar * __restrict__ h_mtj_x,
@@ -58,7 +62,18 @@ __global__ void multilayer_mtj_ipma_field_kernel(
         const double ny = norm_y[e];
         const double nz = norm_z[e];
         const double mn = m0 * nx + m1 * ny + m2 * nz;
-        const double scale = 2.0 * areas[e] * kss[e] * mn * inv_mu0_ms_vol;
+        double ks_eff = kss[e];
+        if (vcma_coeffs != nullptr && vcma_barrier_idxs != nullptr &&
+            vcma_barrier_faces != nullptr && barrier_delta_phi_ptrs != nullptr) {
+            const int32_t bidx = vcma_barrier_idxs[e];
+            if (bidx >= 0) {
+                const double *dphi = barrier_delta_phi_ptrs[bidx];
+                if (dphi != nullptr) {
+                    ks_eff += vcma_coeffs[e] * dphi[vcma_barrier_faces[e]];
+                }
+            }
+        }
+        const double scale = 2.0 * areas[e] * ks_eff * mn * inv_mu0_ms_vol;
         acc_x += scale * nx;
         acc_y += scale * ny;
         acc_z += scale * nz;
@@ -79,6 +94,9 @@ __global__ void multilayer_mtj_ipma_energy_partials_kernel(
     const double * __restrict__ face_areas,
     uint64_t face_count,
     double k_s,
+    double vcma_coeff,
+    const uint32_t * __restrict__ vcma_barrier_face_map,
+    const double * __restrict__ barrier_delta_phi,
     double nx,
     double ny,
     double nz,
@@ -98,7 +116,12 @@ __global__ void multilayer_mtj_ipma_energy_partials_kernel(
             static_cast<double>(mx[ci]) * nx +
             static_cast<double>(my[ci]) * ny +
             static_cast<double>(mz[ci]) * nz;
-        sum += -face_areas[f] * k_s * mn * mn;
+        double ks_eff = k_s;
+        if (vcma_coeff != 0.0 && vcma_barrier_face_map != nullptr &&
+            barrier_delta_phi != nullptr) {
+            ks_eff += vcma_coeff * barrier_delta_phi[vcma_barrier_face_map[f]];
+        }
+        sum += -face_areas[f] * ks_eff * mn * mn;
     }
     shared[threadIdx.x] = sum;
     __syncthreads();
@@ -141,6 +164,7 @@ __global__ void finish_mtj_ipma_energy_add_kernel(
 
 template <typename Scalar>
 bool launch_multilayer_mtj_ipma_field_on_stream(Context &ctx, cudaStream_t stream) {
+    const double *const *barrier_dphi_table = context_mtj_barrier_delta_phi_table(ctx);
     for (const DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
         if (layer.mtj_ipma_row_count == 0) {
             continue;
@@ -166,6 +190,10 @@ bool launch_multilayer_mtj_ipma_field_on_stream(Context &ctx, cudaStream_t strea
                 layer.mtj_ipma_norm_x,
                 layer.mtj_ipma_norm_y,
                 layer.mtj_ipma_norm_z,
+                layer.mtj_ipma_vcma_coeff,
+                layer.mtj_ipma_vcma_barrier_idx,
+                layer.mtj_ipma_vcma_barrier_face,
+                barrier_dphi_table,
                 layer.mtj_ipma_row_count,
                 inv_mu0_ms_vol,
                 static_cast<Scalar *>(layer.h_mtj.x),
@@ -183,9 +211,16 @@ bool launch_multilayer_mtj_ipma_field_on_stream(Context &ctx, cudaStream_t strea
 template <typename Scalar>
 bool launch_multilayer_mtj_ipma_energy_on_stream(Context &ctx, cudaStream_t stream) {
     for (const DeviceMultilayerMtjIpmaInterface &ipma : ctx.mtj_ipma_interfaces) {
-        if (ipma.face_count == 0 || ipma.k_s == 0.0) {
+        const bool has_live_vcma =
+            ipma.vcma_enabled && ipma.vcma_xi != 0.0 && ipma.barrier_thickness_m > 0.0 &&
+            ipma.vcma_barrier_index >= 0 && ipma.vcma_barrier_face_map != nullptr;
+        if (ipma.face_count == 0 || (ipma.k_s == 0.0 && !has_live_vcma)) {
             continue;
         }
+        const double vcma_coeff = has_live_vcma ? (ipma.vcma_xi / ipma.barrier_thickness_m) : 0.0;
+        const double *d_dphi = has_live_vcma
+            ? context_mtj_barrier_delta_phi_ptr(ctx, static_cast<uint32_t>(ipma.vcma_barrier_index))
+            : nullptr;
         const uint64_t blocks = std::min<uint64_t>(
             MTJ_MAX_BLOCKS,
             std::max<uint64_t>(1, (ipma.face_count + MTJ_BLOCK_SIZE - 1) / MTJ_BLOCK_SIZE));
@@ -200,6 +235,9 @@ bool launch_multilayer_mtj_ipma_energy_on_stream(Context &ctx, cudaStream_t stre
                 ipma.face_areas,
                 ipma.face_count,
                 ipma.k_s,
+                vcma_coeff,
+                has_live_vcma ? ipma.vcma_barrier_face_map : nullptr,
+                d_dphi,
                 ipma.normal[0],
                 ipma.normal[1],
                 ipma.normal[2],

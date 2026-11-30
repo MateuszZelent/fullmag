@@ -10,6 +10,8 @@ pub(crate) mod execute;
 mod gpu_m1_transport_session;
 #[cfg(feature = "cuda")]
 pub(crate) mod live_observations;
+#[cfg(any(feature = "cuda", test))]
+pub(crate) mod mtj_transport;
 #[cfg(feature = "cuda")]
 pub(crate) mod multilayer;
 pub(crate) mod native;

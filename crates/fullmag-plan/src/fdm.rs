@@ -4635,6 +4635,10 @@ pub(crate) fn plan_fdm_multilayer(
         );
     }
     reject_fdm_spatial_material_fields(problem, "multilayer FDM", &mut errors);
+    let mtj_transport_active = crate::mtj::has_mtj_m1_2_fdm_transport(problem);
+    let mtj_interface_cpp_only = mtj_transport_active
+        && active_transport_graph.has_active_torque_modules
+        && crate::spin_torque::has_only_mtj_interface_cpp_spin_torque_modules(problem)?;
     if problem.current_density.is_some()
         || problem.stt_degree.is_some()
         || problem.stt_beta.is_some()
@@ -4643,7 +4647,7 @@ pub(crate) fn plan_fdm_multilayer(
         || problem.stt_epsilon_prime.is_some()
         || problem.stt_thickness.is_some()
         || problem.stt_fixed_layer_position.is_some()
-        || active_transport_graph.has_active_torque_modules
+        || (active_transport_graph.has_active_torque_modules && !mtj_interface_cpp_only)
     {
         errors.push(
             "spin_torque is not executable in the current public multilayer FDM path; staged CPU/GPU multilayer RHS coverage is not implemented yet"
@@ -4712,6 +4716,12 @@ pub(crate) fn plan_fdm_multilayer(
                 if rotated_interfacial_dmi.replace(*d).is_some() {
                     errors.push("RotatedInterfacialDmi is declared more than once".to_string());
                 }
+            }
+            fullmag_ir::EnergyTermIR::OerstedField {
+                model: fullmag_ir::OerstedFieldModelIR::FromCurrentSolution,
+                ..
+            } if mtj_transport_active => {
+                // Resolved into `FdmMultilayerPlanIR.mtj_transport.oersted`.
             }
             fullmag_ir::EnergyTermIR::OerstedCylinder { .. }
             | fullmag_ir::EnergyTermIR::OerstedField { .. } => {
@@ -4790,12 +4800,20 @@ pub(crate) fn plan_fdm_multilayer(
             );
         }
     }
+    let mtj_oersted_active = mtj_transport_active
+        && (crate::oersted::problem_has_mtj_oersted_field(problem)?
+            || problem.external_circuits.iter().any(|circ| {
+                circ.enabled
+                    && (circ.topology == fullmag_ir::ExternalCircuitTopologyIR::SeriesRectenna
+                        || circ.field_line_drive.is_some())
+            }));
     if !(enable_exchange
         || enable_demag
         || external_field.is_some()
         || rotated_interfacial_dmi.is_some()
         || has_referenced_material_anisotropy(problem)
-        || crate::mtj::has_mtj_m1_fdm_interfaces(problem))
+        || crate::mtj::has_mtj_m1_fdm_interfaces(problem)
+        || mtj_transport_active)
     {
         errors.push(
             "the current executable multilayer FDM path requires Exchange, Demag, Zeeman, RotatedInterfacialDmi, or nonzero anisotropy in a referenced material"
@@ -4807,12 +4825,13 @@ pub(crate) fn plan_fdm_multilayer(
         enable_exchange,
         enable_demag,
         external_field.is_some(),
-        problem.energy_terms.iter().any(|term| {
-            matches!(
-                term,
-                EnergyTermIR::OerstedCylinder { .. } | EnergyTermIR::OerstedField { .. }
-            )
-        }),
+        mtj_oersted_active
+            || problem.energy_terms.iter().any(|term| {
+                matches!(
+                    term,
+                    EnergyTermIR::OerstedCylinder { .. } | EnergyTermIR::OerstedField { .. }
+                )
+            }),
         interfacial_dmi.is_some(),
         bulk_dmi.is_some(),
         rotated_interfacial_dmi.is_some(),
@@ -5520,7 +5539,8 @@ pub(crate) fn plan_fdm_multilayer(
             }
         })
         .collect::<Vec<_>>();
-    let has_mtj_interfaces = crate::mtj::has_mtj_m1_fdm_interfaces(problem);
+    let has_mtj_interfaces =
+        crate::mtj::has_mtj_m1_fdm_interfaces(problem) || mtj_transport_active;
     let native_cuda_single_grid = runtime_requests_cuda(problem)
         && !projected_bb
         && !has_mtj_interfaces
@@ -5611,8 +5631,9 @@ pub(crate) fn plan_fdm_multilayer(
     if !native_cuda_lane && requested_auto_integrator {
         integrator = Some(IntegratorChoice::Heun);
     }
-    let staged_cpu_abm3 =
-        !runtime_requests_cuda(problem) && integrator == Some(IntegratorChoice::Abm3);
+    let staged_cpu_abm3 = !runtime_requests_cuda(problem)
+        && integrator == Some(IntegratorChoice::Abm3)
+        && !mtj_transport_active;
     if !projected_bb && !native_cuda_lane
         && !staged_cpu_abm3
         && !matches!(
@@ -5685,6 +5706,8 @@ pub(crate) fn plan_fdm_multilayer(
         interlayer_couplings: resolved_mtj.interlayer_couplings,
         exchange_bias_interfaces: resolved_mtj.exchange_bias_interfaces,
         interfacial_anisotropies: resolved_mtj.interfacial_anisotropies,
+        mtj_transport: resolved_mtj.mtj_transport,
+        mtj_circuit: resolved_mtj.mtj_circuit,
         planner_summary: FdmMultilayerSummaryIR {
             requested_strategy: requested_strategy.to_string(),
             selected_strategy: "multilayer_convolution".to_string(),
@@ -5751,6 +5774,30 @@ pub(crate) fn plan_fdm_multilayer(
         "study: time_evolution".to_string()
     };
 
+    let mut provenance_notes = vec![
+        "Phase 2 public multilayer FDM planner".to_string(),
+        format!(
+            "multibody demag strategy: requested={}, selected=multilayer_convolution",
+            requested_strategy
+        ),
+        format!(
+            "multilayer common grid: {}x{}x{}",
+            common_cells[0], common_cells[1], common_cells[2]
+        ),
+        format!(
+            "active terms: exchange={}, demag={}, zeeman={}",
+            enable_exchange,
+            enable_demag,
+            external_field.is_some()
+        ),
+        study_note,
+    ];
+    if let Some(ref transport) = plan.mtj_transport {
+        for identifier in &transport.provenance_identifiers {
+            provenance_notes.push(format!("mtj:{identifier}"));
+        }
+    }
+
     Ok(ExecutionPlanIR {
         common: CommonPlanMeta {
             ir_version: IR_VERSION.to_string(),
@@ -5764,24 +5811,7 @@ pub(crate) fn plan_fdm_multilayer(
             outputs: crate::sampling::runtime_outputs(problem),
         },
         provenance: ProvenancePlanIR {
-            notes: vec![
-                "Phase 2 public multilayer FDM planner".to_string(),
-                format!(
-                    "multibody demag strategy: requested={}, selected=multilayer_convolution",
-                    requested_strategy
-                ),
-                format!(
-                    "multilayer common grid: {}x{}x{}",
-                    common_cells[0], common_cells[1], common_cells[2]
-                ),
-                format!(
-                    "active terms: exchange={}, demag={}, zeeman={}",
-                    enable_exchange,
-                    enable_demag,
-                    external_field.is_some()
-                ),
-                study_note,
-            ],
+            notes: provenance_notes,
             integrator_resolution: requested_integrator.map(|requested_integrator| {
                 fullmag_ir::IntegratorResolutionProvenanceIR {
                     requested_integrator: Some(requested_integrator),

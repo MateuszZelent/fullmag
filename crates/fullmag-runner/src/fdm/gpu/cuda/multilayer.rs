@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 use crate::artifact_pipeline::{ArtifactPipelineSender, ArtifactRecorder};
 use crate::derived_fields::{compute_torque_field, max_torque_residual_apm_from_field};
 use crate::fdm::artifacts::select_state_observable_field;
+use crate::fdm::cpu::multilayer_mtj_driver::MTJ_ELECTRICAL_FINAL_ARTIFACT_PATH;
 use crate::fdm::gpu::cuda::native::{
     is_cuda_available, reject_cuda_multilayer_containment, DeviceInfo, NativeFdmBackend,
 };
@@ -44,9 +45,9 @@ use crate::schedules::{
     advance_due_schedules, collect_field_schedules, collect_scalar_schedules, is_due, same_time,
 };
 use crate::types::{
-    ExecutedRun, ExecutionProvenance, FdmMultilayerStageTelemetry, FdmMultilayerTransferTelemetry,
-    FieldSnapshot, LivePreviewField, RunError, RunResult, RunStatus, StateObservables, StepAction,
-    StepStats, StepUpdate,
+    AuxiliaryArtifact, ExecutedRun, ExecutionProvenance, FdmMultilayerStageTelemetry,
+    FdmMultilayerTransferTelemetry, FieldSnapshot, LivePreviewField, RunError, RunResult,
+    RunStatus, StateObservables, StepAction, StepStats, StepUpdate,
 };
 
 use std::time::Instant;
@@ -438,6 +439,8 @@ fn plan_has_mtj_interfaces(plan: &FdmMultilayerPlanIR) -> bool {
     !plan.interlayer_couplings.is_empty()
         || !plan.exchange_bias_interfaces.is_empty()
         || !plan.interfacial_anisotropies.is_empty()
+        || plan.mtj_transport.is_some()
+        || plan.mtj_circuit.is_some()
 }
 
 fn cuda_multilayer_kernel_admission_model(
@@ -647,6 +650,13 @@ fn validate_device_resident_cuda_multilayer_lane(
         });
     }
     if plan_has_mtj_interfaces(plan) {
+        if (plan.mtj_transport.is_some() || plan.mtj_circuit.is_some())
+            && plan.precision != ExecutionPrecision::Double
+        {
+            return Err(RunError {
+                message: "fdm_cuda_device_resident_multilayer_fp32_not_qualified: MTJ coupled transport/circuit device-resident lane requires precision='double'".to_string(),
+            });
+        }
         if !matches!(
             plan.integrator,
             IntegratorChoice::Heun | IntegratorChoice::Rk4 | IntegratorChoice::Rk23
@@ -2175,6 +2185,17 @@ fn execute_native_device_resident_cuda_multilayer(
         },
     );
 
+    let mut auxiliary_artifacts = Vec::new();
+    if let Some(electrical_artifact) = backend.build_cuda_mtj_final_electrical_artifact(plan)? {
+        let payload = serde_json::to_vec_pretty(&electrical_artifact).map_err(|error| RunError {
+            message: format!("serialize CUDA MTJ final electrical artifact failed: {error}"),
+        })?;
+        auxiliary_artifacts.push(AuxiliaryArtifact {
+            relative_path: MTJ_ELECTRICAL_FINAL_ARTIFACT_PATH.to_string(),
+            bytes: payload,
+        });
+    }
+
     Ok(ExecutedRun {
         result: RunResult {
             status,
@@ -2185,7 +2206,7 @@ fn execute_native_device_resident_cuda_multilayer(
         initial_magnetization,
         field_snapshots,
         field_snapshot_count,
-        auxiliary_artifacts: Vec::new(),
+        auxiliary_artifacts,
         provenance,
     })
 }
@@ -2244,6 +2265,7 @@ fn snapshot_native_multilayer_observables(
     let mut anisotropy_field = Vec::new();
     let mut dmi_field = Vec::new();
     let mut rotated_dmi_field = Vec::new();
+    let mut oersted_field = Vec::new();
     let mut effective_field = Vec::new();
     let mut torque_field = Vec::new();
     let mut exchange_energy = 0.0;
@@ -2257,12 +2279,28 @@ fn snapshot_native_multilayer_observables(
     let mut max_h_demag: f64 = 0.0;
     let mut per_object_scalars = std::collections::HashMap::new();
 
+    let has_mtj_oersted = plan.mtj_transport.as_ref().is_some_and(|transport| {
+        transport.oersted.enabled || transport.oersted.field_line_basis.is_some()
+    });
+    let has_live_vcma = plan
+        .mtj_transport
+        .as_ref()
+        .is_some_and(|transport| !transport.vcma_bindings.is_empty());
+    let gpu_vcma_layer_scalars = if has_live_vcma {
+        Some(backend.snapshot_multilayer_scalars(plan.layers.len())?)
+    } else {
+        None
+    };
+
     let mut layer_m = Vec::with_capacity(plan.layers.len());
     for (layer_index, layer) in plan.layers.iter().enumerate() {
         let cell_count = layer.initial_magnetization.len();
         layer_m.push(backend.copy_layer_m(layer_index as u32, cell_count)?);
     }
-    let mtj_accum = if plan_has_mtj_interfaces(plan) {
+    let mtj_accum = if !plan.interlayer_couplings.is_empty()
+        || !plan.exchange_bias_interfaces.is_empty()
+        || !plan.interfacial_anisotropies.is_empty()
+    {
         let views: Vec<MtjLayerView<'_>> = contexts
             .iter()
             .zip(layer_m.iter())
@@ -2301,6 +2339,11 @@ fn snapshot_native_multilayer_observables(
         } else {
             vec![[0.0; 3]; cell_count]
         };
+        let mut h_oersted = if has_mtj_oersted {
+            Some(backend.copy_layer_h_oersted(layer_index as u32, cell_count)?)
+        } else {
+            None
+        };
         let mut native_h_eff = backend.copy_layer_h_eff(layer_index as u32, cell_count)?;
         let active_mask = context.problem.active_mask.as_deref();
         // The native multilayer ABI materializes the uniform Zeeman field in
@@ -2328,9 +2371,11 @@ fn snapshot_native_multilayer_observables(
         // H_rotated_dmi is a real native observable only when the plan
         // contains the rotated term.  Keep the receipt count exact for
         // conventional-DMI snapshots (six fields) while retaining the
-        // seventh device-to-host vector for an active rDMI term.
+        // seventh device-to-host vector for an active rDMI term and one
+        // additional vector when dynamic MTJ Oersted is enabled.
         let observed_vector_fields =
-            observed_snapshot_vector_field_count(has_rotated_interfacial_dmi(plan));
+            observed_snapshot_vector_field_count(has_rotated_interfacial_dmi(plan))
+                + u64::from(has_mtj_oersted);
         for _ in 0..observed_vector_fields {
             transfer_counters.record_observed_snapshot_d2h_vector(cell_count);
         }
@@ -2348,25 +2393,31 @@ fn snapshot_native_multilayer_observables(
         if let Some(ref mut mtj_field) = h_mtj {
             zero_outside_active(mtj_field, active_mask);
         }
-        let h_eff = if let Some(ref mtj_field) = h_mtj {
-            canonical_snapshot_effective_field(
-                &native_h_eff,
-                &[
-                    &h_ex,
-                    &h_demag,
-                    &h_ext,
-                    &h_ani,
-                    &h_dmi,
-                    &h_rotated_dmi,
-                    mtj_field.as_slice(),
-                ],
-                plan.precision,
-                &layer.layer_id,
-            )?
+        if let Some(ref mut oe_field) = h_oersted {
+            zero_outside_active(oe_field, active_mask);
+        }
+        let h_eff = if has_live_vcma {
+            // Live VCMA modulates interfacial anisotropy K_{s,eff} = K_s + xi * delta_phi / t_b
+            // directly inside GPU H_eff while host mtj_accum evaluates K_s only.
+            native_h_eff
         } else {
+            let mut terms: Vec<&[[f64; 3]]> = vec![
+                &h_ex,
+                &h_demag,
+                &h_ext,
+                &h_ani,
+                &h_dmi,
+                &h_rotated_dmi,
+            ];
+            if let Some(ref mtj_field) = h_mtj {
+                terms.push(mtj_field.as_slice());
+            }
+            if let Some(ref oe_field) = h_oersted {
+                terms.push(oe_field.as_slice());
+            }
             canonical_snapshot_effective_field(
                 &native_h_eff,
-                &[&h_ex, &h_demag, &h_ext, &h_ani, &h_dmi, &h_rotated_dmi],
+                &terms,
                 plan.precision,
                 &layer.layer_id,
             )?
@@ -2391,6 +2442,7 @@ fn snapshot_native_multilayer_observables(
             .zip(h_demag.iter())
             .map(|(m, h)| -0.5 * MU0 * ms * cell_volume * dot(*m, *h))
             .sum::<f64>();
+        // Non-variational Oersted H_oe MUST NEVER enter conservative external/total energy.
         let local_external_energy = m
             .iter()
             .zip(h_ext.iter())
@@ -2398,11 +2450,19 @@ fn snapshot_native_multilayer_observables(
             .sum::<f64>();
         // Local energies must not call problem.observe(): that convenience
         // method constructs a CPU FFT/Newell workspace even with demag off.
-        // Use the canonical local energy functionals without recomputing fields.
-        let local_anisotropy_energy = context.problem
-            .anisotropy_energy_density_from_vectors(&m)
-            .into_iter().sum::<f64>() * cell_volume
-            + mtj_anisotropy_energy;
+        // Use the canonical local energy functionals without recomputing fields,
+        // or the GPU-reduced layer e_ani when live VCMA is active.
+        let local_anisotropy_energy = if let Some(ref scalars) = gpu_vcma_layer_scalars {
+            scalars[layer_index].e_ani
+        } else {
+            context
+                .problem
+                .anisotropy_energy_density_from_vectors(&m)
+                .into_iter()
+                .sum::<f64>()
+                * cell_volume
+                + mtj_anisotropy_energy
+        };
         let local_dmi_energy = context.problem
             .dmi_energy_density_from_vectors(&m)
             .into_iter().sum::<f64>() * cell_volume;
@@ -2462,6 +2522,9 @@ fn snapshot_native_multilayer_observables(
         anisotropy_field.extend(h_ani);
         dmi_field.extend(h_dmi);
         rotated_dmi_field.extend(h_rotated_dmi);
+        if let Some(oe_field) = h_oersted {
+            oersted_field.extend(oe_field);
+        }
         effective_field.extend(h_eff);
         torque_field.extend(local_torque);
     }
@@ -2489,7 +2552,7 @@ fn snapshot_native_multilayer_observables(
         magnetoelastic_field: Vec::new(),
         cubic_anisotropy_field: Vec::new(),
         bulk_dmi_field: Vec::new(),
-        oersted_field: Vec::new(),
+        oersted_field,
         thermal_field: Vec::new(),
         exchange_energy,
         demag_energy,
@@ -6985,6 +7048,8 @@ mod tests {
             interlayer_couplings: Vec::new(),
             exchange_bias_interfaces: Vec::new(),
             interfacial_anisotropies: Vec::new(),
+            mtj_transport: None,
+            mtj_circuit: None,
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),
@@ -7659,6 +7724,8 @@ mod tests {
             interlayer_couplings: Vec::new(),
             exchange_bias_interfaces: Vec::new(),
             interfacial_anisotropies: Vec::new(),
+            mtj_transport: None,
+            mtj_circuit: None,
             planner_summary: fullmag_ir::FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

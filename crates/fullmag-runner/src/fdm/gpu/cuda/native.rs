@@ -1804,7 +1804,8 @@ impl NativeFdmBackend {
             let ipma_descs: Vec<ffi::fullmag_fdm_mtj_ipma_desc_v1> = plan
                 .interfacial_anisotropies
                 .iter()
-                .map(|ipma| {
+                .enumerate()
+                .map(|(ipma_index, ipma)| {
                     let face_count =
                         u32::try_from(ipma.face_areas_m2.len()).map_err(|_| RunError {
                             message: format!(
@@ -1812,6 +1813,20 @@ impl NativeFdmBackend {
                                 ipma.id
                             ),
                         })?;
+                    let vcma_binding = plan.mtj_transport.as_ref().and_then(|tr| {
+                        tr.vcma_bindings
+                            .iter()
+                            .find(|binding| binding.ipma_index as usize == ipma_index)
+                    });
+                    let (vcma_enabled, vcma_xi_j_per_v_m, barrier_thickness_m) = match vcma_binding
+                    {
+                        Some(binding) => (
+                            1u32,
+                            binding.vcma_xi_j_per_v_m,
+                            binding.barrier_thickness_m,
+                        ),
+                        None => (0u32, 0.0, 0.0),
+                    };
                     Ok(ffi::fullmag_fdm_mtj_ipma_desc_v1 {
                         base: ffi::fullmag_mtj_interfacial_anisotropy_desc_v1 {
                             prefix: ffi::fullmag_abi_prefix_v1 {
@@ -1826,12 +1841,12 @@ impl NativeFdmBackend {
                                 reserved0: 0,
                             },
                             face_count,
-                            vcma_enabled: 0,
+                            vcma_enabled,
                             pointer_space: ffi::FULLMAG_MTJ_POINTER_SPACE_HOST_READ_ONLY,
                             reserved1: 0,
                             k_s_j_per_m2: ipma.k_s_j_per_m2,
-                            vcma_xi_j_per_v_m: 0.0,
-                            barrier_thickness_m: 0.0,
+                            vcma_xi_j_per_v_m,
+                            barrier_thickness_m,
                             normal_unit: ipma.normal_unit,
                             target_cell_or_node_ids: if ipma.target_cell_ids.is_empty() {
                                 std::ptr::null()
@@ -1889,6 +1904,15 @@ impl NativeFdmBackend {
                 };
                 unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
                 return Err(RunError { message });
+            }
+        }
+
+        if plan.mtj_transport.is_some() || plan.mtj_circuit.is_some() {
+            if let Err(error) =
+                super::mtj_transport::attach_multilayer_mtj_transport_and_circuit(handle, plan)
+            {
+                unsafe { ffi::fullmag_fdm_backend_destroy(handle) };
+                return Err(error);
             }
         }
 
@@ -2914,6 +2938,17 @@ impl NativeFdmBackend {
         let rc = unsafe { ffi::fullmag_fdm_backend_step(self.handle, dt, &mut stats) };
         if rc == ffi::FULLMAG_FDM_ERR_INTERRUPTED {
             return Ok(None);
+        }
+        if rc == ffi::FULLMAG_FDM_ERR_MTJ_BREAKDOWN {
+            let err = self.last_error_or(
+                "mtj_barrier_breakdown_exceeded: MTJ tunnel barrier voltage exceeded v_breakdown",
+            );
+            let message = if err.message.contains("mtj_barrier_breakdown_exceeded") {
+                err.message
+            } else {
+                format!("mtj_barrier_breakdown_exceeded: {}", err.message)
+            };
+            return Err(RunError { message });
         }
         if rc != ffi::FULLMAG_FDM_OK {
             return Err(self.last_error_or("step failed"));
@@ -4173,7 +4208,7 @@ impl NativeFdmBackend {
     }
 
     pub(crate) fn snapshot_multilayer_scalars(
-        &mut self,
+        &self,
         layer_count: usize,
     ) -> Result<Vec<ffi::fullmag_fdm_multilayer_layer_scalars_v1>, RunError> {
         let layer_count_u32 = u32::try_from(layer_count).map_err(|_| RunError {
@@ -4212,6 +4247,17 @@ impl NativeFdmBackend {
                 layer_count_u32,
             )
         };
+        if rc == ffi::FULLMAG_FDM_ERR_MTJ_BREAKDOWN {
+            let err = self.last_error_or(
+                "mtj_barrier_breakdown_exceeded: MTJ tunnel barrier voltage exceeded v_breakdown",
+            );
+            let message = if err.message.contains("mtj_barrier_breakdown_exceeded") {
+                err.message
+            } else {
+                format!("mtj_barrier_breakdown_exceeded: {}", err.message)
+            };
+            return Err(RunError { message });
+        }
         if rc != ffi::FULLMAG_FDM_OK {
             return Err(self.last_error_or("snapshot_multilayer_scalars failed"));
         }
@@ -4410,6 +4456,14 @@ impl NativeFdmBackend {
             (Ok(_), Err(error)) => Err(error),
             (Err(error), Err(_restore_error)) => Err(error),
         }
+    }
+
+    pub(super) fn handle_ptr(&self) -> *mut ffi::fullmag_fdm_backend {
+        self.handle
+    }
+
+    pub(super) fn last_error_message(&self, fallback: &str) -> RunError {
+        self.last_error_or(fallback)
     }
 
     fn last_error_or(&self, fallback: &str) -> RunError {

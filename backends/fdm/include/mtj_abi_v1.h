@@ -204,6 +204,168 @@ typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fdm_mtj_ipma_desc_v1 {
     uint32_t reserved0;
 } fullmag_fdm_mtj_ipma_desc_v1; /* 120 bytes */
 
+/* ── Slice M1.2 additive enums and multilayer transport/circuit ABI v1 records ── */
+
+enum {
+    FULLMAG_MTJ_BARRIER_BROKEN_H1_ROBIN = 0,
+    FULLMAG_MTJ_BARRIER_VOLUMETRIC_SIGMA = 1,
+};
+
+enum {
+    FULLMAG_MTJ_REFRESH_PER_RK_STAGE = 0,
+    FULLMAG_MTJ_REFRESH_UNIT_BIAS_LINEAR = 1,
+    FULLMAG_MTJ_REFRESH_MAG_THRESHOLD = 2,
+};
+
+enum {
+    FULLMAG_MTJ_BREAKDOWN_ABORT_STAGE = 0,
+    FULLMAG_MTJ_BREAKDOWN_WARN_AND_RECORD = 1,
+};
+
+enum {
+    FULLMAG_MTJ_CIRCUIT_FOUR_TERMINAL = 0,
+    FULLMAG_MTJ_CIRCUIT_TWO_TERMINAL_WITH_FL = 1,
+    FULLMAG_MTJ_CIRCUIT_SERIES_RECTENNA = 2,
+};
+
+enum {
+    FULLMAG_MTJ_DC_SOURCE_NONE = 0,
+    FULLMAG_MTJ_DC_SOURCE_CURRENT = 1,
+    FULLMAG_MTJ_DC_SOURCE_VOLTAGE = 2,
+};
+
+enum {
+    FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_NONE = 0,
+    FULLMAG_MTJ_OERSTED_LEAD_CLOSURE_SEMI_INFINITE_Z = 1,
+};
+
+enum {
+    FULLMAG_MTJ_OERSTED_KERNEL_VOLUME_3D = 0,
+    FULLMAG_MTJ_OERSTED_KERNEL_LEAD_BOTTOM_2D = 1,
+    FULLMAG_MTJ_OERSTED_KERNEL_LEAD_TOP_2D = 2,
+};
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_mtj_complex64_v1 {
+    FULLMAG_MTJ_ALIGN8_FIELD double re;
+    double im;
+} fullmag_mtj_complex64_v1; /* 16 bytes */
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fdm_mtj_charge_layer_desc_v1 {
+    FULLMAG_MTJ_ALIGN8_FIELD uint32_t is_magnetic_layer;
+    uint32_t magnetic_layer_index; /* UINT32_MAX when is_magnetic_layer == 0 */
+    uint32_t nx;
+    uint32_t ny;
+    uint32_t nz;
+    uint32_t reserved0;
+    double   dx_m;
+    double   dy_m;
+    double   dz_m;
+    double   origin_z_m;
+    double   sigma_scalar_spm;
+    const double  *sigma_cell_spm; /* nullable; if non-null, length == cell_count */
+    const uint8_t *active_mask;    /* nullable; if non-null, length == cell_count */
+    uint64_t cell_count;           /* must equal (uint64_t)nx * ny * nz */
+} fullmag_fdm_mtj_charge_layer_desc_v1; /* 88 bytes */
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fdm_mtj_tunnel_barrier_desc_v1 {
+    fullmag_mtj_tunnel_barrier_desc_v1 base;
+    uint32_t lower_charge_layer_index;
+    uint32_t upper_charge_layer_index;
+    uint32_t lower_mag_layer_index;
+    uint32_t upper_mag_layer_index;
+    uint32_t pair_count;
+    uint32_t pointer_space;
+    uint32_t enable_stt;
+    uint32_t reserved0;
+    const uint32_t *lower_cell_ids;
+    const uint32_t *upper_cell_ids;
+    const double   *face_area_m2;
+    double          barrier_thickness_m;
+} fullmag_fdm_mtj_tunnel_barrier_desc_v1; /* 248 bytes */
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fdm_mtj_vcma_binding_v1 {
+    FULLMAG_MTJ_ALIGN8_FIELD uint32_t ipma_index;
+    uint32_t tunnel_barrier_index;
+    uint32_t face_count;
+    uint32_t reserved0;
+    const uint32_t *ipma_to_barrier_face_map;
+} fullmag_fdm_mtj_vcma_binding_v1; /* 24 bytes */
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fdm_mtj_oersted_kernel_pair_v1 {
+    FULLMAG_MTJ_ALIGN8_FIELD uint32_t dst_mag_layer;
+    uint32_t src_cond_layer;
+    uint32_t dst_iz;
+    uint32_t src_iz;
+    uint32_t fft_nx;
+    uint32_t fft_ny;
+    uint32_t fft_nz;      /* 1 for 2D-XY plane-pair kernels */
+    uint32_t kernel_kind; /* FULLMAG_MTJ_OERSTED_KERNEL_* */
+    const fullmag_mtj_complex64_v1 *gx;
+    const fullmag_mtj_complex64_v1 *gy;
+    const fullmag_mtj_complex64_v1 *gz; /* nullable for 2D vertical lead kernels */
+    uint64_t kernel_len; /* complex count: fft_nx*fft_ny (full) or (fft_nx/2+1)*fft_ny (half) */
+} fullmag_fdm_mtj_oersted_kernel_pair_v1; /* 64 bytes */
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fdm_mtj_transport_stack_desc_v1 {
+    fullmag_abi_prefix_v1 prefix;
+    const fullmag_fdm_mtj_charge_layer_desc_v1 *charge_layers;
+    uint32_t charge_layer_count;
+    uint32_t barrier_count;
+    const fullmag_fdm_mtj_tunnel_barrier_desc_v1 *barriers;
+    const fullmag_fdm_mtj_vcma_binding_v1 *vcma_bindings;
+    uint32_t vcma_binding_count;
+    uint32_t bottom_terminal_layer_index;
+    uint32_t top_terminal_layer_index;
+    uint32_t bottom_terminal_cell_count;
+    const uint32_t *bottom_terminal_cells;
+    const uint32_t *top_terminal_cells;
+    uint32_t top_terminal_cell_count;
+    uint32_t cg_max_iters;
+    const double *interlayer_contact_resistance_ohm_m2; /* nullable; len = charge_layer_count - 1 */
+    double   cg_rel_tol;
+    double   flux_balance_tol;
+    uint32_t newton_max_iters;
+    uint32_t oersted_enabled;
+    uint32_t oersted_lead_closure;
+    uint32_t oersted_kernel_count;
+    const fullmag_fdm_mtj_oersted_kernel_pair_v1 *oersted_kernels;
+    const double *const *field_line_basis_xyz_per_mag_layer; /* nullable; array of mag_layer_count ptrs */
+    uint32_t field_line_basis_layer_count;
+    uint32_t reserved0;
+} fullmag_fdm_mtj_transport_stack_desc_v1; /* 168 bytes */
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fdm_mtj_circuit_attach_desc_v1 {
+    fullmag_mtj_circuit_desc_v1 base;
+    uint32_t tunnel_barrier_index;
+    uint32_t ideal_bias_tee;
+    uint32_t lockin_enabled;
+    uint32_t newton_max_iters;
+    double   newton_tol_v;
+    double   lockin_window_start_s;
+    double   lockin_window_end_s;
+    const double *dc_envelope_program;
+    uint64_t dc_envelope_program_len;
+    const double *fl_ext_program;
+    uint64_t fl_ext_program_len;
+    const fullmag_mtj_circuit_stage_state_v1 *initial_state;
+    double   fl_ext_current_a;
+    double   v_dc_baseline_v;
+} fullmag_fdm_mtj_circuit_attach_desc_v1; /* 240 bytes */
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fdm_mtj_breakdown_info_v1 {
+    fullmag_abi_prefix_v1 prefix;
+    uint32_t triggered;
+    uint32_t barrier_index;
+    uint32_t peak_face_index;
+    uint32_t peak_lower_cell;
+    uint32_t peak_upper_cell;
+    uint32_t reserved0;
+    double   time_s;
+    double   peak_voltage_v;
+    double   v_breakdown_v;
+    double   breakdown_ratio;
+} fullmag_fdm_mtj_breakdown_info_v1; /* 88 bytes */
+
 #ifdef __cplusplus
 static_assert(sizeof(fullmag_abi_prefix_v1) == 32, "prefix size must be 32");
 static_assert(alignof(fullmag_abi_prefix_v1) == 8, "prefix align must be 8");
@@ -218,6 +380,15 @@ static_assert(sizeof(fullmag_vortex_core_state_v1) == 80, "vortex core size must
 static_assert(sizeof(fullmag_fdm_mtj_iec_desc_v1) == 96, "fdm iec size must be 96");
 static_assert(sizeof(fullmag_fdm_mtj_eb_desc_v1) == 128, "fdm eb size must be 128");
 static_assert(sizeof(fullmag_fdm_mtj_ipma_desc_v1) == 120, "fdm ipma size must be 120");
+static_assert(sizeof(fullmag_mtj_complex64_v1) == 16, "mtj complex64 size must be 16");
+static_assert(alignof(fullmag_mtj_complex64_v1) == 8, "mtj complex64 align must be 8");
+static_assert(sizeof(fullmag_fdm_mtj_charge_layer_desc_v1) == 88, "fdm charge layer size must be 88");
+static_assert(sizeof(fullmag_fdm_mtj_tunnel_barrier_desc_v1) == 248, "fdm tunnel barrier size must be 248");
+static_assert(sizeof(fullmag_fdm_mtj_vcma_binding_v1) == 24, "fdm vcma binding size must be 24");
+static_assert(sizeof(fullmag_fdm_mtj_oersted_kernel_pair_v1) == 64, "fdm oersted kernel pair size must be 64");
+static_assert(sizeof(fullmag_fdm_mtj_transport_stack_desc_v1) == 168, "fdm transport stack size must be 168");
+static_assert(sizeof(fullmag_fdm_mtj_circuit_attach_desc_v1) == 240, "fdm circuit attach size must be 240");
+static_assert(sizeof(fullmag_fdm_mtj_breakdown_info_v1) == 88, "fdm breakdown info size must be 88");
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(fullmag_abi_prefix_v1) == 32, "prefix size must be 32");
 _Static_assert(_Alignof(fullmag_abi_prefix_v1) == 8, "prefix align must be 8");
@@ -232,6 +403,15 @@ _Static_assert(sizeof(fullmag_vortex_core_state_v1) == 80, "vortex core size mus
 _Static_assert(sizeof(fullmag_fdm_mtj_iec_desc_v1) == 96, "fdm iec size must be 96");
 _Static_assert(sizeof(fullmag_fdm_mtj_eb_desc_v1) == 128, "fdm eb size must be 128");
 _Static_assert(sizeof(fullmag_fdm_mtj_ipma_desc_v1) == 120, "fdm ipma size must be 120");
+_Static_assert(sizeof(fullmag_mtj_complex64_v1) == 16, "mtj complex64 size must be 16");
+_Static_assert(_Alignof(fullmag_mtj_complex64_v1) == 8, "mtj complex64 align must be 8");
+_Static_assert(sizeof(fullmag_fdm_mtj_charge_layer_desc_v1) == 88, "fdm charge layer size must be 88");
+_Static_assert(sizeof(fullmag_fdm_mtj_tunnel_barrier_desc_v1) == 248, "fdm tunnel barrier size must be 248");
+_Static_assert(sizeof(fullmag_fdm_mtj_vcma_binding_v1) == 24, "fdm vcma binding size must be 24");
+_Static_assert(sizeof(fullmag_fdm_mtj_oersted_kernel_pair_v1) == 64, "fdm oersted kernel pair size must be 64");
+_Static_assert(sizeof(fullmag_fdm_mtj_transport_stack_desc_v1) == 168, "fdm transport stack size must be 168");
+_Static_assert(sizeof(fullmag_fdm_mtj_circuit_attach_desc_v1) == 240, "fdm circuit attach size must be 240");
+_Static_assert(sizeof(fullmag_fdm_mtj_breakdown_info_v1) == 88, "fdm breakdown info size must be 88");
 #endif
 
 #endif /* FULLMAG_FDM_MTJ_ABI_V1_H */
