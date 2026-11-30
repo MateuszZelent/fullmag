@@ -277,9 +277,9 @@ def load_field(out_dir: Path, name: str, *, index: int = -1) -> np.ndarray:
             cc = int(zattrs.get("component_count", default_cc))
             arr = np.frombuffer((fdir / f"{fidx}.0").read_bytes(), dtype="<f8")
             mat = arr.reshape(-1) if cc == 1 else arr.reshape(-1, cc)
-            node_idx = zattrs.get("explicit_node_indices")
+            node_idx = zattrs.get("explicit_node_indices") or zattrs.get("mech_node_indices")
             if node_idx is None and isinstance(zattrs.get("layout"), dict):
-                node_idx = zattrs["layout"].get("explicit_node_indices")
+                node_idx = zattrs["layout"].get("explicit_node_indices") or zattrs["layout"].get("mech_node_indices")
             if node_idx is not None and len(node_idx) == len(mat):
                 n_parent = max(int(i) for i in node_idx) + 1
                 parent = np.zeros((n_parent,) + mat.shape[1:], dtype=np.float64)
@@ -711,21 +711,50 @@ def run_g2(work_dir: Path) -> dict[str, Any]:
                     sxx_all.append(float(s_el_xx))
 
             al_nodes_mask = nodes_b[:, 0] >= l_ni - 1.0e-12
+            ni_int_mask = nodes_b[:, 0] < l_ni - 1.0e-12
+            al_int_mask = nodes_b[:, 0] > l_ni + 1.0e-12
+            assert np.any(ni_int_mask) and np.any(al_int_mask), "Missing interior Ni/Al nodes in FEM mesh"
             ux_al_vals = u_arr[al_nodes_mask, 0]
-            measured_jump = float(np.mean(sig_el_al_list)) - float(np.mean(sig_el_ni_list))
+            measured_jump_grad = float(np.mean(sig_el_al_list)) - float(np.mean(sig_el_ni_list))
 
-            err_dux = float(np.max(np.abs(np.asarray(eps_ni_list) - eps_xx_ref))) / abs(eps_xx_ref)
+            # Directly verify solver-exported Zarr `eps` and `sigma` fields on interior Ni & Al nodes (I6)!
+            zarr_eps_ni_xx = eps_arr[ni_int_mask, 0]
+            zarr_eps_al_xx = eps_arr[al_int_mask, 0]
+            zarr_sig_ni = sig_arr[ni_int_mask, :3]  # [xx, yy, zz]
+            zarr_sig_al_xx = sig_arr[al_int_mask, 0]
+            zarr_jump = (
+                c11_al * float(np.mean(zarr_eps_al_xx)) - c11_ni * float(np.mean(zarr_eps_ni_xx))
+            )
+
+            err_dux_zarr = float(np.max(np.abs(zarr_eps_ni_xx - eps_xx_ref))) / abs(eps_xx_ref)
+            err_al_eps_zarr = float(np.max(np.abs(zarr_eps_al_xx))) / abs(eps_xx_ref)
+            err_sxx_zarr = max(
+                float(np.max(np.abs(zarr_sig_ni[:, 0]))),
+                float(np.max(np.abs(zarr_sig_al_xx))),
+            ) / abs(b1_ni)
+            err_syy_zarr = float(np.max(np.abs(zarr_sig_ni[:, 1] - sig_tot_ref[1]))) / abs(sig_tot_ref[1])
+            err_szz_zarr = float(np.max(np.abs(zarr_sig_ni[:, 2] - sig_tot_ref[2]))) / abs(sig_tot_ref[2])
+            err_jump_zarr = abs(zarr_jump - sig_el_jump_ref) / abs(sig_el_jump_ref)
+            assert err_al_eps_zarr < 1.0e-3, f"[G2:{lane_key}] Zarr Al eps_xx nonzero: {err_al_eps_zarr:.3e}"
+
+            err_dux = max(
+                err_dux_zarr,
+                float(np.max(np.abs(np.asarray(eps_ni_list) - eps_xx_ref))) / abs(eps_xx_ref),
+            )
             err_al_const = float(np.max(np.abs(ux_al_vals - ux_al_ref))) / abs(ux_al_ref)
-            err_sxx_abs = float(np.max(np.abs(sxx_all))) / abs(b1_ni)
-            err_syy = float(np.max(np.abs(np.asarray(syy_ni_list) - sig_tot_ref[1]))) / abs(sig_tot_ref[1])
-            err_szz = float(np.max(np.abs(np.asarray(szz_ni_list) - sig_tot_ref[2]))) / abs(sig_tot_ref[2])
-            err_jump = abs(measured_jump - sig_el_jump_ref) / abs(sig_el_jump_ref)
-            meas_eps_xx = float(np.mean(eps_ni_list))
-            meas_sig_ni = [
-                float(np.mean(sxx_all[: len(eps_ni_list)])) / 1.0e6,
-                float(np.mean(syy_ni_list)) / 1.0e6,
-                float(np.mean(szz_ni_list)) / 1.0e6,
-            ]
+            err_sxx_abs = max(err_sxx_zarr, float(np.max(np.abs(sxx_all))) / abs(b1_ni))
+            err_syy = max(
+                err_syy_zarr,
+                float(np.max(np.abs(np.asarray(syy_ni_list) - sig_tot_ref[1]))) / abs(sig_tot_ref[1]),
+            )
+            err_szz = max(
+                err_szz_zarr,
+                float(np.max(np.abs(np.asarray(szz_ni_list) - sig_tot_ref[2]))) / abs(sig_tot_ref[2]),
+            )
+            err_jump = max(err_jump_zarr, abs(measured_jump_grad - sig_el_jump_ref) / abs(sig_el_jump_ref))
+            measured_jump = zarr_jump
+            meas_eps_xx = float(np.mean(zarr_eps_ni_xx))
+            meas_sig_ni = [float(np.mean(zarr_sig_ni[:, k])) / 1.0e6 for k in range(3)]
 
         assert err_sxx_abs < 1.0e-4, f"[G2:{lane_key}] |sigma_xx^tot|/|B1| = {err_sxx_abs:.3e} >= 1e-4"
         assert err_dux < 1.0e-3, f"[G2:{lane_key}] d_x u_x err = {err_dux:.3e} >= 1e-3"

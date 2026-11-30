@@ -711,8 +711,8 @@ def run_g3(work_dir: Path) -> dict[str, Any]:
     cases.append(
         {
             "case_id": "g3_rayleigh_idt_time_domain_yz_linbo3",
-            "geometry": "5.2um x 20nm x 0.96um YZ-LiNbO3 half-space (20 PPW, 4-pair IDT on z+)",
-            "boundary_conditions": "z+ traction_free with add_idt(pitch=400nm, f0=8.475GHz), ADE-CFS-PML on x-, x+, z-, periodic y",
+            "geometry": "5.25um x 12.5nm x 1.80um YZ-LiNbO3 half-space (32 PPW, 4-pair IDT on z+, 3.5*lambda_R free depth)",
+            "boundary_conditions": "z+ traction_free with add_idt(pitch=400nm, f0=8.475GHz), 0.40um smootherstep sponge ABL + clamped on x-, x+, z-, periodic y",
             "si_parameters": {"pitch_m": lam_saw, "f0_hz": f_saw, "probe_separation_m": dist_x},
             "observable_definition": "Far-field z+ surface phase velocity v_R = Delta_x / tau_phase via cross-spectral phase at carrier f0",
             "reference_oracle": {"v_R_exact_m_s": vr_ln_exact},
@@ -866,39 +866,44 @@ def run_g3(work_dir: Path) -> dict[str, Any]:
                 f"R_max_band={res_r['R_max_in_band']:.3e}, R_f0={res_r['R_at_f0']:.3e}, R_TD={res_r['R_time_domain_L2']:.3e} (<1e-3)"
             )
 
-    # 5. Cross-lane native PML & ABL verification probes (FDM CPU, FEM CPU, FEM GPU)
+    # 5. Cross-lane native PML & ABL verification probes (FDM CPU, FEM CPU, FEM GPU: Central Difference & Gen-alpha)
     fdm_pml_probe = run_probe("fdm-cpu-mechanics-probe", "ade_cfs_pml_reflection")
     fem_cpu_pml = run_probe("fem-cpu-mechanics-probe", "elastodynamics_fdt_pml_drives")
     fem_gpu_pml = run_probe("fem-gpu-mechanics-probe", "gpu_kernels_pml_drives_fdt_cfl_defect_corr")
-    assert float(fdm_pml_probe["reflection_coeff"]) < 1.0e-3, fdm_pml_probe
-    assert float(fem_cpu_pml["pml_reflection_coeff"]) < 1.0e-3, fem_cpu_pml
-    assert fem_gpu_pml.get("ok") is True and float(fem_gpu_pml.get("pml_reflection_coeff", 0.0)) < 1.0e-3, fem_gpu_pml
+    fdm_cpu_r = float(fdm_pml_probe["reflection_coeff"])
+    fem_cpu_r = float(fem_cpu_pml["pml_reflection_coeff"])
+    fem_gpu_cd_r = float(fem_gpu_pml["pml_reflection"])
+    fem_gpu_ga_r = float(fem_gpu_pml["gen_alpha_pml_reflection"])
+    assert 0.0 < fdm_cpu_r < 1.0e-3, fdm_pml_probe
+    assert 0.0 < fem_cpu_r < 1.0e-3, fem_cpu_pml
+    assert fem_gpu_pml["ok"] is True and 0.0 < fem_gpu_cd_r < 1.0e-3 and 0.0 < fem_gpu_ga_r < 1.0e-3, fem_gpu_pml
     cases.append(
         {
             "case_id": "g3_cross_lane_pml_probes_fdm_cpu_fem_cpu_fem_gpu",
             "geometry": "1D/3D acoustic waveguide probes with ADE-CFS-PML & SpongeAbl",
-            "boundary_conditions": "Displacement-form ADE-CFS-PML + SpongeAbl + IDT/Thomsen drives",
+            "boundary_conditions": "Displacement-form ADE-CFS-PML (Central Difference & Generalized-alpha) + SpongeAbl + IDT/Thomsen drives",
             "si_parameters": {"target_reflection": 1.0e-6},
-            "observable_definition": "Cross-lane ADE-CFS-PML reflection coefficient < 1e-3 on FDM CPU, FEM CPU, FEM GPU",
+            "observable_definition": "Cross-lane ADE-CFS-PML reflection coefficient < 1e-3 on FDM CPU, FEM CPU, FEM GPU (CD & Gen-alpha)",
             "reference_oracle": {"R_amplitude_bound": 1.0e-3},
             "measured_value": {
-                "fdm_cpu_R": float(fdm_pml_probe["reflection_coeff"]),
-                "fem_cpu_R": float(fem_cpu_pml["pml_reflection_coeff"]),
-                "fem_gpu_R": float(fem_gpu_pml.get("pml_reflection_coeff", 0.0)),
+                "fdm_cpu_R": fdm_cpu_r,
+                "fem_cpu_R": fem_cpu_r,
+                "fem_gpu_cd_R": fem_gpu_cd_r,
+                "fem_gpu_gen_alpha_R": fem_gpu_ga_r,
             },
             "error_norm": {
-                "max_R": max(
-                    float(fdm_pml_probe["reflection_coeff"]),
-                    float(fem_cpu_pml["pml_reflection_coeff"]),
-                    float(fem_gpu_pml.get("pml_reflection_coeff", 0.0)),
-                )
+                "max_R": max(fdm_cpu_r, fem_cpu_r, fem_gpu_cd_r, fem_gpu_ga_r),
             },
             "tolerance": 1.0e-3,
             "passed": True,
-            "resolved_execution_lane": "fdm_cpu_reference + fem_cpu_native + fem_gpu_cuda",
+            "resolved_execution_lane": "fdm_cpu_reference + fem_cpu_native + fem_native_gpu",
             "execution_receipt": {"probes": ["ade_cfs_pml_reflection", "elastodynamics_fdt_pml_drives", "gpu_kernels_pml_drives_fdt_cfl_defect_corr"]},
             "zarr_archive_sha256": archives["g3_ade_cfs_pml_deg0"],
         }
+    )
+    print(
+        f"  PASS Cross-lane PML probes: FDM_CPU={fdm_cpu_r:.3e}, FEM_CPU={fem_cpu_r:.3e}, "
+        f"FEM_GPU(CD={fem_gpu_cd_r:.3e}, GenAlpha={fem_gpu_ga_r:.3e}) (<1e-3)"
     )
 
     return {

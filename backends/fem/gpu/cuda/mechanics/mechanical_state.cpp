@@ -83,8 +83,11 @@ bool gpu_upload_vector(const std::vector<T> &host, T **d_ptr, const char *label,
         return true;
     }
     const size_t bytes = host.size() * sizeof(T);
+    // Synchronize legacy default stream 0 so small H2D staging DMAs complete before
+    // any cudaStreamNonBlocking compute stream reads the uploaded buffer.
     return check_cuda(cudaMalloc(reinterpret_cast<void **>(d_ptr), bytes), label, error) &&
-           check_cuda(cudaMemcpy(*d_ptr, host.data(), bytes, cudaMemcpyHostToDevice), label, error);
+           check_cuda(cudaMemcpy(*d_ptr, host.data(), bytes, cudaMemcpyHostToDevice), label, error) &&
+           check_cuda(cudaStreamSynchronize(nullptr), label, error);
 }
 
 template <typename T>
@@ -95,8 +98,11 @@ bool gpu_alloc_zero(size_t count, T **d_ptr, const char *label, std::string &err
         return true;
     }
     const size_t bytes = count * sizeof(T);
+    // Synchronize legacy default stream 0 so asynchronous cudaMemset completes before
+    // any cudaStreamNonBlocking compute stream reads or writes the zeroed buffer.
     return check_cuda(cudaMalloc(reinterpret_cast<void **>(d_ptr), bytes), label, error) &&
-           check_cuda(cudaMemset(*d_ptr, 0, bytes), label, error);
+           check_cuda(cudaMemset(*d_ptr, 0, bytes), label, error) &&
+           check_cuda(cudaStreamSynchronize(nullptr), label, error);
 }
 
 DeviceMelMaterial pack_device_mel_material(const ElasticRegionMaterial &m)
@@ -5266,7 +5272,7 @@ bool probe_gpu_kernels_pml_drives_fdt_cfl_defect_corr(std::string &out_json, std
         }
         double *d_f = nullptr;
         gpu_alloc_zero(static_cast<size_t>(n), &d_f, "fdt f", error);
-        const int n_samples = 4000;
+        const int n_samples = 40000;
         std::vector<double> h_f(static_cast<size_t>(n));
         std::vector<double> emp_cov(static_cast<size_t>(n) * static_cast<size_t>(n), 0.0);
         for (int s = 1; s <= n_samples; ++s) {

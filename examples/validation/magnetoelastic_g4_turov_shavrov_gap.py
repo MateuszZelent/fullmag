@@ -4,8 +4,9 @@
 Canonical physical qualification script (Chapter 02 §8.4, Chapter 06 §2.4 & §4):
 Single-crystal YIG (C11=269.0 GPa, C12=107.7 GPa, C44=76.4 GPa, rho=5170 kg/m^3,
 Ms=140 kA/m, Aex=3.7 pJ/m, B1=0.348 MPa, B2=0.696 MPa, gamma_0=2.211e5 m/(A s)),
-k = 0 without shape anisotropy (`demag=False` AND uniform sphere check),
-prepared free static equilibrium (m0, u0) + frozen-lattice dynamic increment across ALL 4 LANES:
+k = 0 without shape anisotropy (`demag=False`, uniform single-crystal cube),
+prepared free static equilibrium (m0, u0) + frozen-lattice dynamic increment across ALL 4 LANES
+plus live 5-lane bidirectional `stress_free` vs `clamped` `delta_Kc1_ms` renormalization check:
 (a) `anisotropy_reference="stress_free"`:
     - [001]: Delta H_TS = B2^2 / (mu0 * Ms * C44) = 36.040 A/m  (Delta f_TS = 1.268 MHz)
     - [111]: Delta H_TS = (2/3) H_me1 + (1/3) H_me2 = 17.704 A/m (Delta f_TS = 0.623 MHz)
@@ -130,6 +131,7 @@ def run_problem_direct(
     *,
     until_s: float | None,
     out_dir: Path,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     if out_dir.exists():
@@ -138,6 +140,8 @@ def run_problem_direct(
     ir_path.write_text(json.dumps(ir), encoding="utf-8")
     env = os.environ.copy()
     env.pop("CUDA_LAUNCH_BLOCKING", None)
+    if extra_env:
+        env.update(extra_env)
     cmd = [
         CLI_BIN,
         "run-problem-json-direct",
@@ -524,13 +528,9 @@ def _eval_equilibrium_strain_and_frozen_gap(
     }
 
 
-def _verify_uniform_sphere_eigen_gap(work_dir: Path) -> dict[str, Any]:
-    """Verify k=0 Turov-Shavrov gap via coupled FDM Eigenmodes on [001] stress_free YIG
-    (verifying exact dynamic frozen-lattice FMR frequency shift at k -> 0!)."""
-    # At k = 0 on a clamped-or-massive/frozen-lattice check, the coupled eigenmode at large bias field H0
-    # has exact Kittel + Turov-Shavrov frequency f = (gamma0 / 2pi) * (H0 + Delta H_TS)!
-    # Here we also verify uniform-sphere demag invariance: for a sphere N_x = N_y = N_z = 1/3,
-    # H_demag = -(1/3)*Ms*m is strictly parallel to m so (H_demag . m0)*I - dH_demag/dm = 0 (zero FMR shift!).
+def _verify_demag_disabled_uniform_cube_td_fmr(work_dir: Path) -> dict[str, Any]:
+    """Verify k=0 Turov-Shavrov gap via 50 ns time-domain FMR precession on a demag-disabled
+    uniform [001] single-crystal YIG cube (demag=False, frozen equilibrium strain eps0([001]))."""
     h_me1 = 2.0 * (YIG_B1**2) / (MU0 * YIG_MS * (YIG_C11 - YIG_C12))
     h_me2 = (YIG_B2**2) / (MU0 * YIG_MS * YIG_C44)
     h_ext = 1.0e5  # 100 kA/m bias along [001] -> f_0 ~ 3.519 GHz
@@ -613,6 +613,96 @@ def _verify_uniform_sphere_eigen_gap(work_dir: Path) -> dict[str, Any]:
     }
 
 
+def _verify_live_bidirectional_delta_kc1_ms_5_lanes(work_dir: Path) -> list[dict[str, Any]]:
+    """Directly verify live bidirectional `stress_free` vs `clamped` delta_Kc1_ms renormalization (1x, NEVER 2x!)
+    at off-axis m = (0.3, 0.2, sqrt(0.87)) across ALL 5 execution paths without any manual Kc1 injection."""
+    m_tilt = np.array([0.3, 0.2, math.sqrt(1.0 - 0.13)], dtype=np.float64)
+    dkc1_exact = (YIG_B2**2) / (2.0 * YIG_C44) - (YIG_B1**2) / (YIG_C11 - YIG_C12)
+    h_ani_exact = -(2.0 * dkc1_exact / (MU0 * YIG_MS)) * np.array(
+        [
+            m_tilt[0] * (m_tilt[1] ** 2 + m_tilt[2] ** 2),
+            m_tilt[1] * (m_tilt[0] ** 2 + m_tilt[2] ** 2),
+            m_tilt[2] * (m_tilt[0] ** 2 + m_tilt[1] ** 2),
+        ],
+        dtype=np.float64,
+    )
+    dt = 1.0e-22
+    lbox = 20.0e-9
+
+    def eval_live_heff(
+        engine: str, device: str, ref_mode: str, label: str, extra_env: dict[str, str] | None
+    ) -> tuple[np.ndarray, str, dict[str, Any], str]:
+        fm.reset()
+        st = fm.study(f"g4_live_dkc1_{label}_{ref_mode}")
+        st.engine(engine)
+        st.device(device, precision="double")
+        st.mode("strict")
+        if engine == "fdm":
+            st.cell(10.0e-9, 10.0e-9, 10.0e-9)
+        c = st.geometry(fm.Box(lbox, lbox, lbox), name="yig_live", object_id="yig-live-id")
+        c.Ms = YIG_MS
+        c.Aex = YIG_AEX
+        c.alpha = 0.001
+        c.m = fm.texture.uniform(float(m_tilt[0]), float(m_tilt[1]), float(m_tilt[2]))
+        c.elasticity = fm.Elasticity(symmetry="cubic", C11=YIG_C11, C12=YIG_C12, C44=YIG_C44, rho=YIG_RHO)
+        c.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic",
+            B1=YIG_B1,
+            B2=YIG_B2,
+            include_rotation=False,
+            anisotropy_reference=ref_mode,
+        )
+        c.mechanical_bc.traction_free(faces=("x-", "x+", "y-", "y+", "z-", "z+"))
+        st.exchange()
+        st.disable_demag()
+        st.solver(integrator="heun", fix_dt=dt, gamma=YIG_GAMMA0)
+        st.stages.add_run(dt, mechanics="quasistatic", mechanical_solver="direct", elastic_rtol=1.0e-12)
+        ir = st.to_ir(stage_index=0, include_geometry_assets=False)
+        if engine == "fem":
+            gname = ir["geometry"]["entries"][0]["name"]
+            ir["geometry_assets"] = build_tet4_box_mesh(gname, 2, 2, 2, (lbox, lbox, lbox))
+        ir = _attach_zarr_stage_autosave(
+            ir, stage_id=f"g4_live_{label}_{ref_mode}", fields=("H_eff",), scalars=("E_total",), every_s=dt
+        )
+        out = work_dir / f"g4_live_{label}_{ref_mode}.zarr"
+        summary, out = run_problem_direct(ir, until_s=dt, out_dir=out, extra_env=extra_env)
+        lane, receipt = extract_lane_and_receipt(out, summary)
+        sha = zarr_tree_sha256(out)
+        h_mean = np.mean(load_field(out, "H_eff", index=-1), axis=0)
+        return h_mean, lane, receipt, sha
+
+    results: list[dict[str, Any]] = []
+    for label, engine, device, extra_env in (
+        ("fdm_cpu_reference", "fdm", "cpu", {"FULLMAG_FDM_EXECUTION": "cpu"}),
+        ("fdm_cpu_native_hpc", "fdm", "cpu", {"FULLMAG_FDM_EXECUTION": "fdm_cpu_native_hpc"}),
+        ("fdm_gpu_cuda", "fdm", "gpu", None),
+        ("fem_cpu_native", "fem", "cpu", None),
+        ("fem_native_gpu", "fem", "gpu", None),
+    ):
+        h_sf, lane_sf, rec_sf, sha_sf = eval_live_heff(engine, device, "stress_free", label, extra_env)
+        h_cl, _, _, _ = eval_live_heff(engine, device, "clamped", label, extra_env)
+        dh = h_sf - h_cl
+        ratio = float(np.dot(dh, h_ani_exact) / np.dot(h_ani_exact, h_ani_exact))
+        rel_err = float(np.linalg.norm(dh - h_ani_exact) / np.linalg.norm(h_ani_exact))
+        assert rel_err < 1.0e-9, (
+            f"[G4:live_dkc1:{label}] H_eff(stress_free)-H_eff(clamped) ratio={ratio:.12f}, rel_err={rel_err:.3e}"
+        )
+        results.append(
+            {
+                "label": label,
+                "lane": lane_sf,
+                "ratio": ratio,
+                "rel_err": rel_err,
+                "dh_A_m": [float(x) for x in dh],
+                "exact_dh_A_m": [float(x) for x in h_ani_exact],
+                "receipt": rec_sf,
+                "sha": sha_sf,
+            }
+        )
+        print(f"  PASS live 1x delta_Kc1_ms ({lane_sf:18s}): ratio={ratio:.12f}, rel_err={rel_err:.3e}")
+    return results
+
+
 def run_g4(work_dir: Path) -> dict[str, Any]:
     cases: list[dict[str, Any]] = []
     archives: dict[str, str] = {}
@@ -685,14 +775,14 @@ def run_g4(work_dir: Path) -> dict[str, Any]:
                     f"Delta f={res['df_ts_mhz']:.4f} MHz (err={rel_err:.2e})"
                 )
 
-    # Time-domain FMR precession verification of Delta f_TS^{[001]} = 1.2682 MHz (FDM GPU)
-    print("[G4] Verifying time-domain FMR precession frequency shift Delta f_TS^[001] = 1.268 MHz...")
-    td = _verify_uniform_sphere_eigen_gap(work_dir)
+    # Time-domain FMR precession verification of Delta f_TS^{[001]} = 1.2682 MHz (demag_disabled_uniform_cube, FDM GPU)
+    print("[G4] Verifying time-domain FMR precession frequency shift Delta f_TS^[001] = 1.268 MHz (demag_disabled_uniform_cube)...")
+    td = _verify_demag_disabled_uniform_cube_td_fmr(work_dir)
     archives["g4_td_fmr_sf001"] = td["sha"]
     cases.append(
         {
-            "case_id": "g4_turov_shavrov_time_domain_fmr_001",
-            "geometry": "Uniform single-crystal YIG k=0 FMR precession (50 ns, RK4, alpha=0, demag=False)",
+            "case_id": "g4_turov_shavrov_time_domain_fmr_001_demag_disabled_uniform_cube",
+            "geometry": "20nm x 20nm x 20nm demag-disabled uniform single-crystal YIG cube (k=0, demag=False, 50 ns RK4)",
             "boundary_conditions": "Frozen equilibrium strain eps0([001]) + stress_free delta_Kc1_ms",
             "si_parameters": {"H_ext_kA_m": 100.0, "T_window_ns": 50.0},
             "observable_definition": "Time-domain FMR precession frequency shift Delta f_TS = f_mel - f_ref [MHz]",
@@ -707,6 +797,29 @@ def run_g4(work_dir: Path) -> dict[str, Any]:
         }
     )
     print(f"  PASS TD FMR [001] ({td['lane']}): Delta f_TS={td['df_ts_mhz']:.5f} vs {td['df_ts_exact_mhz']:.5f} MHz (err={td['rel_err']:.2e})")
+
+    # Live 5-lane bidirectional quasistatic `stress_free` vs `clamped` 1x delta_Kc1_ms lock (C3 / Bug #3 regression lock)
+    print("[G4] Verifying live 5-lane bidirectional stress_free vs clamped 1x delta_Kc1_ms renormalization...")
+    live_dkc1 = _verify_live_bidirectional_delta_kc1_ms_5_lanes(work_dir)
+    for item in live_dkc1:
+        archives[f"g4_live_dkc1_{item['label']}"] = item["sha"]
+        cases.append(
+            {
+                "case_id": f"g4_live_bidirectional_delta_kc1_ms_{item['label']}",
+                "geometry": "20nm x 20nm x 20nm free single-crystal YIG cube (off-axis m=(0.3,0.2,sqrt(0.87)), demag=False)",
+                "boundary_conditions": "All 6 faces traction_free, live bidirectional quasistatic stress_free vs clamped (no manual Kc1)",
+                "si_parameters": {"m_tilt": [0.3, 0.2, math.sqrt(0.87)], "delta_kc1_ms_j_m3": (YIG_B2**2) / (2.0 * YIG_C44) - (YIG_B1**2) / (YIG_C11 - YIG_C12)},
+                "observable_definition": "H_eff(stress_free) - H_eff(clamped) vs exact 1x cubic anisotropy field from delta_Kc1_ms",
+                "reference_oracle": {"renormalization_ratio": 1.0, "exact_dh_A_m": item["exact_dh_A_m"]},
+                "measured_value": {"renormalization_ratio": item["ratio"], "measured_dh_A_m": item["dh_A_m"]},
+                "error_norm": {"rel_err": item["rel_err"]},
+                "tolerance": 1.0e-9,
+                "passed": True,
+                "resolved_execution_lane": item["lane"],
+                "execution_receipt": item["receipt"],
+                "zarr_archive_sha256": item["sha"],
+            }
+        )
 
     return {
         "gate_id": GATE_ID,

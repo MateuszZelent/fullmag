@@ -631,7 +631,9 @@ bool validate_mixed_body_certificate_v2(
         const uint32_t marker = mesh.cell_markers[cell];
         const uint32_t start = mesh.cell_offsets[cell];
         const uint32_t end = mesh.cell_offsets[cell + 1u];
-        if (marker != 0u) {
+        const bool is_nm = (non_magnetic_solid_markers != nullptr &&
+                            non_magnetic_solid_markers->count(marker) != 0u);
+        if (marker != 0u && !is_nm) {
             const int32_t body = body_for_marker(marker);
             if (body < 0) {
                 error = "mixed-body certificate has no owner for a magnetic cell marker";
@@ -646,11 +648,10 @@ bool validate_mixed_body_certificate_v2(
                 node_seen_in_magnetic_cell[node] = 1u;
             }
         } else {
-            // A conforming air cell may contain boundary nodes from more than
-            // one magnetic body.  It belongs to the shared Poisson domain and
-            // is precisely how the demagnetizing field couples separated
-            // bodies through air.  Only a non-zero-marker cell is a magnetic
-            // ownership bridge; the branch above rejects that case.
+            // A conforming air (marker == 0) or non-magnetic solid (is_nm) cell
+            // may contain boundary nodes from one or more magnetic bodies. Only
+            // a magnetic cell is an ownership bridge; the branch above enforces
+            // magnetic-body ownership while preserving bonded FM/NM interfaces.
             (void)start;
             (void)end;
         }

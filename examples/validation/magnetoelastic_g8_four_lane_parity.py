@@ -423,7 +423,7 @@ def _run_part_a_fdt_equipartition(work_dir: Path) -> list[dict[str, Any]]:
     fem_cpu_cov_err = float(fem_cpu_fdt["fdt_consistent_mass_diag_rel_err"])
     fem_gpu_cov_err = float(fem_gpu_fdt["philox_fdt_rel_err"])
     assert fem_cpu_cov_err < 0.03 and bool(fem_cpu_fdt["fdt_has_nonzero_offdiag"]), fem_cpu_fdt
-    assert fem_gpu_fdt.get("ok") is True and fem_gpu_cov_err < 0.10, fem_gpu_fdt
+    assert fem_gpu_fdt["ok"] is True and 0.0 < fem_gpu_cov_err < 0.03, fem_gpu_fdt
 
     # 2. Full E2E FDM GPU thermal Langevin trajectory in autonomous potential H0 = T + E_{pot,0}
     #    after t_eq >= 5 / Gamma_min, checking <E_kin> = (1/2) N_osc k_B T, <E_pot> = (1/2) N_osc k_B T,
@@ -532,7 +532,7 @@ def _run_part_a_fdt_equipartition(work_dir: Path) -> list[dict[str, Any]]:
             },
             "tolerance": 0.03,
             "passed": True,
-            "resolved_execution_lane": f"{lane_fdt} + fdm_cpu_reference + fem_cpu_native + fem_gpu_cuda",
+            "resolved_execution_lane": f"{lane_fdt} + fdm_cpu_reference + fem_cpu_native + fem_native_gpu",
             "execution_receipt": rec_fdt,
             "zarr_archive_sha256": sha_fdt,
         }

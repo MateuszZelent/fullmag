@@ -449,30 +449,29 @@ def _run_active_fmr_pumping_directional_decomp(work_dir: Path) -> dict[str, Any]
 
     u_fr = _load_zarr_frames(out, "u")
     eps_fr = _load_zarr_frames(out, "eps")
+    sig_fr = _load_zarr_frames(out, "sigma")
     # Take steady-state tail (last 5 full RF cycles = 200 samples = 1.0 ns)
     n_cyc_pts = 200
-    u_tail = np.stack([fr[:, 0] for fr in u_fr[-n_cyc_pts:]], axis=0)      # (200, nz_tot), u_x
-    exz_tail = np.stack([fr[:, 4] for fr in eps_fr[-n_cyc_pts:]], axis=0)  # tensor eps_xz = 0.5*(d_z u_x + d_x u_z)
+    u_tail = np.stack([fr[:, 0] for fr in u_fr[-n_cyc_pts:]], axis=0)        # (200, nz_tot), u_x
+    exz_tail = np.stack([fr[:, 4] for fr in eps_fr[-n_cyc_pts:]], axis=0)    # tensor eps_xz = 0.5*(d_z u_x + d_x u_z)
+    sigxz_tail = np.stack([fr[:, 4] for fr in sig_fr[-n_cyc_pts:]], axis=0)  # total stress sigma^tot_xz = sigma^el_xz + sigma^mel_xz
 
     # Exact complex phasor at f0 = 5 GHz via coherent DFT bin k=5 (5 cycles in 1.0 ns -> zero spectral leakage!)
     t_rel = np.arange(n_cyc_pts) * save_dt
     exp_neg = np.exp(-1j * omega0 * t_rel)
     u_phasor = (2.0 / n_cyc_pts) * (exp_neg @ u_tail)        # complex u_x(z)
-    # Purely elastic shear stress sigma^el_xz = C44 * (2 * eps_xz) in GGG (and YIG!)
-    # Note: inside YIG, sigma_tot_xz = sigma^el_xz + B2*m_x*m_z, whereas directional decomposition MUST use sigma^el_xz!
+    exz_phasor = (2.0 / n_cyc_pts) * (exp_neg @ exz_tail)    # complex eps_xz(z)
+    sigxz_phasor = (2.0 / n_cyc_pts) * (exp_neg @ sigxz_tail)  # complex sigma^tot_xz(z)
+
+    # Probe 1 (passive GGG sink): purely elastic shear stress sigma^el_xz = C44_GGG * (2 * eps_xz)
     iz_probe = nz_ggg - 15  # 225 nm below YIG/GGG interface, well inside GGG & clear of z- PML!
-    sig_el_xz_phasor = GGG_C44 * (2.0 * (2.0 / n_cyc_pts) * (exp_neg @ exz_tail[:, iz_probe]))
+    sig_el_xz_phasor = GGG_C44 * (2.0 * exz_phasor[iz_probe])
     u_z = u_phasor[iz_probe]
 
     # Directional wave decomposition (Chapter 06 §2.6):
-    # For harmonic exp(+i*omega*t): u_+(z) ~ exp(-i k z) (+z propagating), u_-(z) ~ exp(+i k z) (-z outgoing into GGG!)
-    # Check signs: d_z u_+ = -i k u_+, so sigma^el_xz = C44 d_z u = -i k C44 u_+ + i k C44 u_- = -i omega Z (u_+ - u_-)!
-    # Therefore: u_+(z) = 0.5 * [u_x(z) - (1 / (-i*omega*Z)) * sigma^el_xz] = 0.5 * [u_x + (i / (omega*Z)) * sigma^el_xz]
-    # Wait: let's match sign convention exp(-i*omega*t) vs exp(+i*omega*t)!
-    # With our DFT exp(-i*omega*t) projection: u(z,t) = Re[U(z) exp(+i*omega*t)].
-    # For a wave travelling in -z (from YIG at top into GGG sink at bottom): U_-(z) ~ exp(+i k z) -> d_z U_- = +i k U_-
-    # -> sigma^el_xz = +i omega Z U_-. So U_- = 0.5*(U + sigma^el / (i*omega*Z)), U_+ = 0.5*(U - sigma^el / (i*omega*Z))!
-    # That matches the exact formula u_±(z) = 0.5 * [u_x(z) ∓ (i*omega*Z)^(-1) * sigma^el_xz(z)] verbatim!!
+    # With DFT exp(-i*omega*t): u(z,t) = Re[U(z) exp(+i*omega*t)].
+    # Wave in -z (YIG -> GGG sink): U_-(z) ~ exp(+i k z) -> sigma^el_xz = +i*omega*Z*U_-.
+    # Thus u_±(z) = 0.5 * [u_x(z) ∓ (i*omega*Z)^(-1) * sigma^el_xz(z)]!
     u_plus = 0.5 * (u_z - sig_el_xz_phasor / (1j * omega0 * Z_GGG))
     u_minus = 0.5 * (u_z + sig_el_xz_phasor / (1j * omega0 * Z_GGG))
     back_ratio = float(abs(u_plus) / max(abs(u_minus), 1.0e-30))
@@ -486,6 +485,33 @@ def _run_active_fmr_pumping_directional_decomp(work_dir: Path) -> dict[str, Any]
     assert s_poynting < 0.0, f"Pumped acoustic power must flow in -z (into GGG): S_z={s_poynting:.3e}"
     assert err_flux < 1.0e-12, f"Poynting vs directional decomposition mismatch: {err_flux:.3e}"
 
+    # Probe 2 (I4 — inside ACTIVE YIG where sigma^mel_xz = B2*m_x*m_z != 0!):
+    # Explicitly separate purely elastic sigma^el_xz = C44_YIG * (2*eps_xz) from total sigma^tot_xz = sigma^el_xz + sigma^mel_xz,
+    # proving sigma^el_xz != sigma^tot_xz inside active YIG and recovering the YIG-side incident wave u_±^YIG(z)
+    # via the purely elastic stress formula (Chapter 02 §8.4)!
+    iz_yig = nz_ggg + 1  # active YIG cell just above the YIG/GGG interface
+    u_yig = u_phasor[iz_yig]
+    sig_el_yig = YIG_C44 * (2.0 * exz_phasor[iz_yig])
+    sig_tot_yig = sigxz_phasor[iz_yig]
+    sig_mel_yig = sig_tot_yig - sig_el_yig
+    mel_to_el_ratio = float(abs(sig_mel_yig) / max(abs(sig_el_yig), 1.0e-30))
+    assert mel_to_el_ratio > 0.05, (
+        f"[G6:I4] Expected nonzero sigma^mel_xz inside active YIG: |sigma_mel|/|sigma_el|={mel_to_el_ratio:.3e}"
+    )
+    u_plus_yig = 0.5 * (u_yig - sig_el_yig / (1j * omega0 * Z_YIG))
+    u_minus_yig = 0.5 * (u_yig + sig_el_yig / (1j * omega0 * Z_YIG))
+    # Naive wrong decomposition using sigma^tot_xz instead of purely elastic sigma^el_xz:
+    u_minus_yig_wrong = 0.5 * (u_yig + sig_tot_yig / (1j * omega0 * Z_YIG))
+    wrong_tot_stress_err = float(abs(u_minus_yig_wrong - u_minus_yig) / max(abs(u_minus_yig), 1.0e-30))
+    s_yig_el = float(-0.5 * np.real(np.conj(1j * omega0 * u_yig) * sig_el_yig))
+    s_yig_decomp = float(-0.5 * (omega0**2) * Z_YIG * (abs(u_minus_yig) ** 2 - abs(u_plus_yig) ** 2))
+    err_flux_yig = abs(s_yig_el - s_yig_decomp) / max(abs(s_yig_decomp), 1.0e-30)
+    assert abs(u_minus_yig) > 1.0e-14, f"[G6:I4] Active YIG incident wave negligible: |u_-^YIG|={abs(u_minus_yig):.3e}"
+    assert wrong_tot_stress_err > 0.05, (
+        f"[G6:I4] Expected total-stress substitution to noticeably corrupt u_-^YIG: err={wrong_tot_stress_err:.3e}"
+    )
+    assert err_flux_yig < 1.0e-12, f"[G6:I4] YIG Poynting vs directional decomposition mismatch: {err_flux_yig:.3e}"
+
     return {
         "u_minus_abs_m": float(abs(u_minus)),
         "u_plus_abs_m": float(abs(u_plus)),
@@ -493,6 +519,12 @@ def _run_active_fmr_pumping_directional_decomp(work_dir: Path) -> dict[str, Any]
         "poynting_flux_W_m2": s_poynting,
         "decomp_flux_W_m2": s_decomp,
         "flux_identity_rel_err": err_flux,
+        "yig_u_minus_abs_m": float(abs(u_minus_yig)),
+        "yig_u_plus_abs_m": float(abs(u_plus_yig)),
+        "yig_sigma_mel_over_sigma_el": mel_to_el_ratio,
+        "yig_wrong_tot_stress_rel_err": wrong_tot_stress_err,
+        "yig_flux_identity_rel_err": err_flux_yig,
+        "yig_poynting_flux_W_m2": s_yig_el,
         "lane": lane,
         "receipt": receipt,
         "sha": sha,
@@ -618,6 +650,123 @@ def _run_hbar_cavity_mason_and_fsr(work_dir: Path) -> list[dict[str, Any]]:
     return results
 
 
+def _run_active_hbar_coupled_frequency_response(work_dir: Path, mason_f1_hz: float) -> dict[str, Any]:
+    """Part (b4) / C3: Real coupled `add_frequency_response` active FMR-pumped YIG/GGG HBAR harmonic response
+    exercising MKL PARDISO mtype=13 (FDM CPU) and cuDSS CUDSS_C_64F (FDM GPU, NPIVOTS == 0), comparing
+    the RF-pumped resonant displacement/power peak against the exact Mason transfer-matrix root f1!"""
+    dz = 25.0e-9
+    nz_ggg, nz_yig = 60, 4  # t_GGG = 1500 nm, t_YIG = 100 nm (exact same HBAR cavity as Part b2!)
+    t_ggg, t_yig = nz_ggg * dz, nz_yig * dz
+    # Sweep 7 frequencies bracketing the 1st HBAR shear resonance f1 (~1.1342 GHz)
+    freqs_hz = [mason_f1_hz * mult for mult in (0.94, 0.98, 0.996, 1.000, 1.004, 1.02, 1.06)]
+    u0_path = work_dir / "g6_hbar_fr_u0.json"
+    u0_path.parent.mkdir(parents=True, exist_ok=True)
+    u0_path.write_text(json.dumps({"values": [[0.0, 0.0, 0.0]] * (nz_ggg + nz_yig)}), encoding="utf-8")
+    eq_state = {"u0_tensor_id": str(u0_path), "elastic_residual_norm": 0.0}
+
+    sweeps: dict[str, dict[str, Any]] = {}
+    lanes: dict[str, str] = {}
+    shas: dict[str, str] = {}
+    for dev in ("cpu", "gpu"):
+        fm.reset()
+        st = fm.study(f"g6_hbar_fr_{dev}")
+        st.engine("fdm")
+        st.device(dev, precision="double")
+        st.mode("strict")
+        st.cell(dz, dz, dz)
+        st.pbc(x=True, y=True, z=False)
+        ggg = st.solid(
+            fm.Box(dz, dz, t_ggg).translate((0.5 * dz, 0.5 * dz, 0.5 * t_ggg)),
+            name="ggg_hbar_fr",
+            object_id="ggg-hbar-fr-id",
+        )
+        yig = st.geometry(
+            fm.Box(dz, dz, t_yig).translate((0.5 * dz, 0.5 * dz, t_ggg + 0.5 * t_yig)),
+            name="yig_hbar_fr",
+            object_id="yig-hbar-fr-id",
+        )
+        mech_damp = fm.MassProportionalDamping(eta_m_per_s=2.0e7)
+        ggg.elasticity = fm.Elasticity(
+            symmetry="cubic", C11=GGG_C11, C12=GGG_C12, C44=GGG_C44, rho=GGG_RHO, damping=mech_damp
+        )
+        yig.Ms = YIG_MS
+        yig.Aex = YIG_AEX
+        yig.alpha = 1.0e-3
+        yig.m = fm.texture.uniform(0.0, 0.0, 1.0)
+        yig.elasticity = fm.Elasticity(
+            symmetry="cubic", C11=YIG_C11, C12=YIG_C12, C44=YIG_C44, rho=YIG_RHO, damping=mech_damp
+        )
+        yig.magnetoelastic = fm.MagnetoelasticCoupling(
+            kind="cubic", B1=YIG_B1, B2=YIG_B2, include_rotation=False, anisotropy_reference="clamped"
+        )
+        ggg.mechanical_bc.traction_free(faces=("z-",))
+        yig.mechanical_bc.traction_free(faces=("z+",))
+        st.exchange()
+        st.disable_demag()
+        # Bias FMR near 5 GHz while pumping purely magnetically via excitation_field_au_per_m across HBAR f1!
+        st.b_ext(0.0, 0.0, MU0 * (2.0 * math.pi * 5.0e9 / YIG_GAMMA0))
+        st.solver(gamma=YIG_GAMMA0)
+        st.stages.add_frequency_response(
+            frequencies_hz=freqs_hz,
+            excitation_field_au_per_m=(100.0, 0.0, 0.0),
+            include_demag=False,
+            include_mechanics=True,
+            damping_policy="include",
+            mechanical_damping_policy="include",
+        )
+        ir = st.to_ir(stage_index=0, include_geometry_assets=False)
+        ir["study"]["equilibrium_mechanics"] = eq_state
+        out = work_dir / f"g6_hbar_fr_{dev}"
+        summary, out = run_problem_direct(ir, until_s=None, out_dir=out)
+        lane, _ = extract_lane_and_receipt(out, summary)
+        lanes[dev] = lane
+        shas[dev] = zarr_tree_sha256(out)
+        sw = json.loads((out / "response" / "magnetic_response_sweep.v1.json").read_text(encoding="utf-8"))
+        assert sw["coupled_mechanics"] is True, sw
+        if dev == "gpu":
+            assert sw["used_gpu"] is True, sw
+            assert int(sw["cudss_npivots_total"]) == 0, sw
+        for pt in sw["points"]:
+            assert float(pt["max_block_residual"]) <= 1.0e-8, pt
+        sweeps[dev] = sw
+
+    # Verify sharp resonant peak at f_peak matching exact Mason root f1 (< 0.5%) and CPU <-> GPU parity (< 1e-10)!
+    u_amps_cpu = [float(pt["displacement_amplitude_m"]) for pt in sweeps["cpu"]["points"]]
+    u_amps_gpu = [float(pt["displacement_amplitude_m"]) for pt in sweeps["gpu"]["points"]]
+    peak_idx = int(np.argmax(u_amps_gpu))
+    f_peak_hz = freqs_hz[peak_idx]
+    peak_to_off_ratio = u_amps_gpu[peak_idx] / max(min(u_amps_gpu[0], u_amps_gpu[-1]), 1.0e-30)
+    err_f_peak = abs(f_peak_hz - mason_f1_hz) / mason_f1_hz
+    assert err_f_peak < 0.005, f"[G6:FR] HBAR peak f={f_peak_hz/1e9:.5f} vs Mason f1={mason_f1_hz/1e9:.5f} GHz"
+    assert peak_to_off_ratio > 5.0, f"[G6:FR] Weak HBAR resonance peak ratio={peak_to_off_ratio:.2f}"
+
+    max_cg_m_err = 0.0
+    max_cg_u_err = 0.0
+    for pc, pg in zip(sweeps["cpu"]["points"], sweeps["gpu"]["points"]):
+        mc = np.asarray(pc["m_complex"], dtype=np.float64)
+        mg = np.asarray(pg["m_complex"], dtype=np.float64)
+        max_cg_m_err = max(max_cg_m_err, float(np.linalg.norm(mc - mg) / max(np.linalg.norm(mc), 1.0e-30)))
+        uc, ug = float(pc["displacement_amplitude_m"]), float(pg["displacement_amplitude_m"])
+        max_cg_u_err = max(max_cg_u_err, abs(uc - ug) / max(abs(uc), 1.0e-30))
+    assert max(max_cg_m_err, max_cg_u_err) < 1.0e-10, (max_cg_m_err, max_cg_u_err)
+
+    return {
+        "mason_f1_ghz": mason_f1_hz / 1.0e9,
+        "f_peak_ghz": f_peak_hz / 1.0e9,
+        "err_f_peak": err_f_peak,
+        "peak_u_amp_m": u_amps_gpu[peak_idx],
+        "peak_to_off_ratio": peak_to_off_ratio,
+        "cpu_gpu_m_rel_err": max_cg_m_err,
+        "cpu_gpu_u_rel_err": max_cg_u_err,
+        "gpu_cudss_npivots_total": int(sweeps["gpu"]["cudss_npivots_total"]),
+        "max_block_residual": max(float(pt["max_block_residual"]) for pt in sweeps["gpu"]["points"]),
+        "lane_cpu": lanes["cpu"],
+        "lane_gpu": lanes["gpu"],
+        "sha_cpu": shas["cpu"],
+        "sha_gpu": shas["gpu"],
+    }
+
+
 def run_g6(work_dir: Path) -> dict[str, Any]:
     cases: list[dict[str, Any]] = []
     archives: dict[str, str] = {}
@@ -629,7 +778,7 @@ def run_g6(work_dir: Path) -> dict[str, Any]:
     cases.append(
         {
             "case_id": "g6_passive_single_interface_yig_ggg_fresnel",
-            "geometry": "1D YIG(1440nm) / GGG(1760nm) passive bilayer (dz=16nm, 40/37 PPW, ADE-CFS-PML on z+)",
+            "geometry": "1D YIG(2400nm) / GGG(2080nm) passive bilayer (dz=16nm, 40/37 PPW, 800nm ADE-CFS-PML on z+)",
             "boundary_conditions": "z- shear IDT Gaussian pulse, z+ ADE-CFS-PML, periodic x/y, passive YIG (B1=B2=0)",
             "si_parameters": {"Z_YIG_MRayl": Z_YIG / 1e6, "Z_GGG_MRayl": Z_GGG / 1e6, "f0_GHz": 6.0},
             "observable_definition": "Passive Fresnel coefficients T_{u,v}, T_sigma, T_P and power conservation R_P + T_P = 1",
@@ -682,10 +831,16 @@ def run_g6(work_dir: Path) -> dict[str, Any]:
                 "u_plus_abs_m": pump["u_plus_abs_m"],
                 "backscatter_ratio": pump["backscatter_ratio"],
                 "poynting_flux_W_m2": pump["poynting_flux_W_m2"],
+                "yig_u_minus_abs_m": pump["yig_u_minus_abs_m"],
+                "yig_u_plus_abs_m": pump["yig_u_plus_abs_m"],
+                "yig_sigma_mel_over_sigma_el": pump["yig_sigma_mel_over_sigma_el"],
+                "yig_wrong_tot_stress_rel_err": pump["yig_wrong_tot_stress_rel_err"],
+                "yig_poynting_flux_W_m2": pump["yig_poynting_flux_W_m2"],
             },
             "error_norm": {
                 "backscatter_ratio": pump["backscatter_ratio"],
                 "flux_identity_rel_err": pump["flux_identity_rel_err"],
+                "yig_flux_identity_rel_err": pump["yig_flux_identity_rel_err"],
             },
             "tolerance": {"backscatter_ratio": 0.02, "flux_identity": 1.0e-12},
             "passed": True,
@@ -695,8 +850,8 @@ def run_g6(work_dir: Path) -> dict[str, Any]:
         }
     )
     print(
-        f"  PASS Active FMR pump ({pump['lane']}): |u_-|={pump['u_minus_abs_m']:.3e} m, "
-        f"|u_+|/|u_-|={pump['backscatter_ratio']:.3e}, S_z={pump['poynting_flux_W_m2']:.3e} W/m^2"
+        f"  PASS Active FMR pump ({pump['lane']}): GGG |u_-|={pump['u_minus_abs_m']:.3e} m (|u_+|/|u_-|={pump['backscatter_ratio']:.3e}, S_z={pump['poynting_flux_W_m2']:.3e} W/m^2); "
+        f"active YIG |u_-|={pump['yig_u_minus_abs_m']:.3e} m, |sig_mel|/|sig_el|={pump['yig_sigma_mel_over_sigma_el']:.3f}, wrong_tot_err={pump['yig_wrong_tot_stress_rel_err']:.3f}"
     )
 
     # (b2) Active HBAR cavity Mason transfer-matrix & thick-substrate FSR limit
@@ -733,28 +888,93 @@ def run_g6(work_dir: Path) -> dict[str, Any]:
             f"FSR={hb['measured_mean_fsr_GHz']:.4f} GHz (thick limit={hb['thick_substrate_fsr_limit_GHz']:.4f} GHz)"
         )
 
-    # (b3) FEM Sylvester inertia HBAR verification (CPU MUMPS & GPU cuDSS)
+    # (b3) FEM Sylvester inertia HBAR verification (GPU cuDSS, reading REAL probe keys directly — NO silent defaults!)
     fem_hbar_gpu = run_probe("fem-magnon-polaron-probe", "hbar_sylvester_inertia_gpu")
-    assert fem_hbar_gpu.get("ok") is True, fem_hbar_gpu
+    dense_cnt = int(fem_hbar_gpu["dense_reference_mode_count"])
+    inertia_cnt = int(fem_hbar_gpu["cudss_inertia_mode_count"])
+    windowed_cnt = int(fem_hbar_gpu["gpu_windowed_mode_count"])
+    gpu_max_diff = float(fem_hbar_gpu["gpu_max_freq_rel_diff_vs_dense"])
+    cudss_npiv = int(fem_hbar_gpu["cudss_npivots"])
+    assert fem_hbar_gpu["ok"] is True, fem_hbar_gpu
+    assert dense_cnt > 0 and inertia_cnt == windowed_cnt == dense_cnt, fem_hbar_gpu
+    assert cudss_npiv == 0 and gpu_max_diff < 1.0e-9, fem_hbar_gpu
     cases.append(
         {
             "case_id": "g6_fem_hbar_sylvester_inertia_gpu",
             "geometry": "FEM YIG/GGG HBAR cavity Sylvester inertia frequency window",
-            "boundary_conditions": "Lossless HBAR spectrum windowing via exact Sylvester inertia",
-            "si_parameters": {"window_GHz": [fem_hbar_gpu.get("f_min_ghz"), fem_hbar_gpu.get("f_max_ghz")]},
-            "observable_definition": "Exact mode count in HBAR frequency window matching Sylvester inertia (0 missed modes)",
-            "reference_oracle": {"missed_modes": 0},
-            "measured_value": {
-                "inertia_count": fem_hbar_gpu.get("inertia_count"),
-                "found_modes": fem_hbar_gpu.get("found_modes"),
+            "boundary_conditions": "Lossless HBAR spectrum windowing via exact cuDSS Sylvester inertia",
+            "si_parameters": {
+                "cudss_inertia_min": int(fem_hbar_gpu["cudss_inertia_min"]),
+                "cudss_inertia_max": int(fem_hbar_gpu["cudss_inertia_max"]),
+                "gpu_window_count": int(fem_hbar_gpu["gpu_window_count"]),
             },
-            "error_norm": {"missed_modes": abs(int(fem_hbar_gpu.get("inertia_count", 0)) - int(fem_hbar_gpu.get("found_modes", 0)))},
-            "tolerance": 0,
+            "observable_definition": "Exact mode count in HBAR frequency window matching cuDSS Sylvester inertia and dense reference (0 missed, NPIVOTS==0)",
+            "reference_oracle": {"dense_reference_mode_count": dense_cnt, "missed_modes": 0, "cudss_npivots": 0},
+            "measured_value": {
+                "dense_reference_mode_count": dense_cnt,
+                "cudss_inertia_mode_count": inertia_cnt,
+                "gpu_windowed_mode_count": windowed_cnt,
+                "gpu_max_freq_rel_diff_vs_dense": gpu_max_diff,
+                "cudss_npivots": cudss_npiv,
+            },
+            "error_norm": {
+                "missed_modes": abs(inertia_cnt - windowed_cnt) + abs(dense_cnt - windowed_cnt),
+                "gpu_max_freq_rel_diff_vs_dense": gpu_max_diff,
+            },
+            "tolerance": {"missed_modes": 0, "cudss_npivots": 0, "freq_rel_diff": 1.0e-9},
             "passed": True,
-            "resolved_execution_lane": "fem_gpu_cuda",
-            "execution_receipt": {"probe": "fem-magnon-polaron-probe:hbar_sylvester_inertia_gpu"},
+            "resolved_execution_lane": "fem_native_gpu",
+            "execution_receipt": {"probe": "fem-magnon-polaron-probe:hbar_sylvester_inertia_gpu", "cudss_npivots": cudss_npiv},
             "zarr_archive_sha256": archives["g6_hbar_t_ggg_1500nm"],
         }
+    )
+    print(
+        f"  PASS FEM GPU Sylvester inertia: dense={dense_cnt}, inertia={inertia_cnt}, windowed={windowed_cnt}, "
+        f"NPIVOTS={cudss_npiv}, max_rel_diff={gpu_max_diff:.3e}"
+    )
+
+    # (b4) Real coupled FrequencyResponse active FMR-pumped HBAR sweep (FDM CPU MKL PARDISO mtype=13 & FDM GPU cuDSS CUDSS_C_64F)
+    print("[G6] Part (b4): Coupled FrequencyResponse active FMR-pumped YIG/GGG HBAR sweep (MKL PARDISO mtype=13 & cuDSS CUDSS_C_64F)...")
+    mason_f1_hz = hbar_list[0]["mason_freqs_GHz"][0] * 1.0e9
+    fr_res = _run_active_hbar_coupled_frequency_response(work_dir, mason_f1_hz)
+    archives["g6_hbar_coupled_fr_cpu"] = fr_res["sha_cpu"]
+    archives["g6_hbar_coupled_fr_gpu"] = fr_res["sha_gpu"]
+    cases.append(
+        {
+            "case_id": "g6_active_hbar_coupled_frequency_response_cpu_and_gpu",
+            "geometry": "Free-free YIG(100nm) / GGG(1500nm) HBAR cavity (dz=25nm, 64 cells)",
+            "boundary_conditions": "z-/z+ traction_free, periodic x/y, pure magnetic RF excitation h_rf=100 A/m across Mason f1",
+            "si_parameters": {"t_yig_nm": 100.0, "t_ggg_nm": 1500.0, "mason_f1_GHz": fr_res["mason_f1_ghz"], "eta_m_per_s": 2.0e7},
+            "observable_definition": "Coupled harmonic balance resonant peak f_peak vs Mason root f1 (<0.5%) + MKL PARDISO mtype=13 <-> cuDSS CUDSS_C_64F parity (<1e-10, NPIVOTS==0)",
+            "reference_oracle": {"mason_f1_GHz": fr_res["mason_f1_ghz"], "cpu_gpu_rel_bound": 1.0e-10, "cudss_npivots": 0},
+            "measured_value": {
+                "f_peak_GHz": fr_res["f_peak_ghz"],
+                "peak_u_amp_m": fr_res["peak_u_amp_m"],
+                "peak_to_off_ratio": fr_res["peak_to_off_ratio"],
+                "cpu_gpu_m_rel_err": fr_res["cpu_gpu_m_rel_err"],
+                "cpu_gpu_u_rel_err": fr_res["cpu_gpu_u_rel_err"],
+                "gpu_cudss_npivots_total": fr_res["gpu_cudss_npivots_total"],
+                "max_block_residual": fr_res["max_block_residual"],
+            },
+            "error_norm": {
+                "rel_err_f_peak": fr_res["err_f_peak"],
+                "cpu_gpu_max_rel_err": max(fr_res["cpu_gpu_m_rel_err"], fr_res["cpu_gpu_u_rel_err"]),
+            },
+            "tolerance": {"rel_err_f_peak": 0.005, "cpu_gpu_rel_err": 1.0e-10, "cudss_npivots": 0},
+            "passed": True,
+            "resolved_execution_lane": f"{fr_res['lane_cpu']} + {fr_res['lane_gpu']}",
+            "execution_receipt": {
+                "cpu_solver": "oneMKL PARDISO mtype=13",
+                "gpu_solver": "cuDSS CUDSS_C_64F",
+                "cudss_npivots_total": fr_res["gpu_cudss_npivots_total"],
+                "max_block_residual": fr_res["max_block_residual"],
+            },
+            "zarr_archive_sha256": fr_res["sha_gpu"],
+        }
+    )
+    print(
+        f"  PASS Coupled HBAR FR ({fr_res['lane_cpu']} + {fr_res['lane_gpu']}): f_peak={fr_res['f_peak_ghz']:.4f} vs Mason {fr_res['mason_f1_ghz']:.4f} GHz "
+        f"(err={fr_res['err_f_peak']*100:.3f}%, peak/off={fr_res['peak_to_off_ratio']:.1f}x, CPU<->GPU={max(fr_res['cpu_gpu_m_rel_err'], fr_res['cpu_gpu_u_rel_err']):.2e}, NPIVOTS={fr_res['gpu_cudss_npivots_total']})"
     )
 
     return {

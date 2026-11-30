@@ -275,21 +275,9 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
     err_mat = abs(ratio_mat_meas - ratio_mat_exact) / ratio_mat_exact
     assert err_mat < 1.0e-9, f"[G7:mat_elem] ratio={ratio_mat_meas:.12f} vs {ratio_mat_exact:.12f} (err={err_mat:.3e})"
 
-    # (b) Full 3D spectral anticrossing gap ratio at common crossing omega* = 2*pi*15.0 GHz
-    #     (large enough omega* so omega_K = gamma0*(2*Ku1/(mu0*Ms) + H0) = 15 GHz with positive H0 > 0!)
-    #     Check H_ani = 2*Ku1/(mu0*Ms) = 2e6 / (4pi*1e-7 * 1.4e5) = 11.368 MA/m -> f_ani = 400 GHz?!
-    #     WHOA! Check Ku1 value! For Ku1 = 1e6 J/m^3, 2*Ku1/(mu0*Ms) = 11.37 MA/m -> 400 GHz!
-    #     Use realistic YIG-scale uniaxial anisotropy Ku1 = 2.0e4 J/m^3, B2 = 6.0e4 J/m^3 (or Ku1 = 1.0e5, B2 = 3.0e5 J/m^3):
-    #     Check Ku1 = 1.0e5 J/m^3, B2 = 3.0e5 J/m^3, Ms = 140 kA/m:
-    #       H_ani = 2*Ku1/(mu0*Ms) = 1.1368e6 A/m -> f_ani = 40.0 GHz!
-    #     Use Ku1 = 2.0e4 J/m^3, B2 = 6.0e4 J/m^3 (exact same ratio |B2-Ku1|/|B2+Ku1| = 0.5!):
-    #       H_ani = 2.2736e5 A/m -> f_ani = 8.000 GHz! Set f* = 10.0 GHz -> H0 = 56.8 kA/m > 0!
-    b2_sp = 6.0e5     # 0.60 MPa (strong clean gap ~ 100 MHz!)
-    ku1_sp = 2.0e4    # wait: to make |B2 - Ku1|/|B2 + Ku1| strongly distinct from 1, pick Ku1 = 2.0e5, B2 = 6.0e5 (or Ms = 1.0e6 A/m like CoFeB/Permalloy!)
-    # With Ms = 1.0e6 A/m, Ku1 = 2.0e5 J/m^3, B2 = 6.0e5 J/m^3:
-    #   H_ani = 2*Ku1/(mu0*Ms) = 318.31 kA/m -> f_ani = 11.20 GHz!
-    #   Set f* = 15.0 GHz -> H0 = 107.9 kA/m > 0, k* = 2*pi*15e9 / 3844.16 = 2.4517e7 rad/m!
-    #   And |B2 - Ku1| / |B2 + Ku1| = 4e5 / 8e5 = 0.500000 EXACT!
+    # (b) Full 3D spectral anticrossing gap ratio at common crossing f* = 15.0 GHz (Ms = 1.0 MA/m,
+    #     Ku1 = 2.0e5 J/m^3, B2 = 6.0e5 J/m^3 -> H_ani = 318.31 kA/m, f_ani = 11.20 GHz, H_ext = +107.9 kA/m > 0;
+    #     exact |B2 - Ku1| / |B2 + Ku1| = 0.500000 and 3D doublet/singlet ratio = sqrt(2)/2 = 0.707107).
     ms_sp = 1.0e6
     ku1_sp = 2.0e5
     b2_sp = 6.0e5
@@ -303,16 +291,19 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
     h_ext = (2.0 * math.pi * f_disc) / GAMMA0 - h_ani - h_ex
     assert h_ext > 0.0, f"H_ext must be positive: {h_ext}"
 
-    def run_spectral_gap(k_axis: str, ku_val: float, dev: str) -> tuple[float, str, dict[str, Any], str]:
+    def run_spectral_gap(
+        k_axis: str, ku_val: float, b2_val: float, dev: str
+    ) -> tuple[float, float, str, dict[str, Any], str]:
         h_ani_v = 2.0 * ku_val / (MU0 * ms_sp)
         h_ext_v = (2.0 * math.pi * f_disc) / GAMMA0 - h_ani_v - h_ex
+        assert h_ext_v > 0.0, f"Positive bias H_ext required for Melcher spectral check, got {h_ext_v}"
         # Use pure in-plane wavevector k = (k*, 0, 0) in 1D-in-z Virieux Floquet-Bloch:
         #   - k_axis == "z" (k || m0 || e_u): orient m0 || e_u || x -> 2 degenerate TA modes (u_y, u_z), gap ~ sqrt(2)|B2 - Ku1|!
         #   - k_axis == "x" (k perp m0 || e_u): orient m0 || e_u || z -> 1 active SV mode (u_z), gap ~ |B2 + Ku1|!
         k_vec = (k_star, 0.0, 0.0)
         axis_vec = (1.0, 0.0, 0.0) if k_axis == "z" else (0.0, 0.0, 1.0)
         fm.reset()
-        st = fm.study(f"g7_spec_k{k_axis}_ku{int(ku_val)}_{dev}")
+        st = fm.study(f"g7_spec_k{k_axis}_ku{int(ku_val)}_b2{int(b2_val)}_{dev}")
         st.engine("fdm")
         st.device(dev, precision="double")
         st.mode("strict")
@@ -327,7 +318,7 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
         c.m = fm.texture.uniform(*axis_vec)
         c.elasticity = fm.Elasticity(symmetry="isotropic", E=E_ISO, nu=NU_ISO, rho=RHO)
         c.magnetoelastic = fm.MagnetoelasticCoupling(
-            kind="cubic", B1=b2_sp, B2=b2_sp, include_rotation=True, anisotropy_reference="clamped"
+            kind="cubic", B1=b2_val, B2=b2_val, include_rotation=True, anisotropy_reference="clamped"
         )
         st.exchange()
         st.disable_demag()
@@ -343,14 +334,14 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
             bc=fm.FloquetBC(["x_faces", "y_faces"], phase_convention="exp_minus_i_k_dot_delta_r"),
         )
         ir = st.to_ir(stage_index=0, include_geometry_assets=False)
-        u0_path = work_dir / f"g7_spec_k{k_axis}_ku{int(ku_val)}_{dev}_u0.json"
+        u0_path = work_dir / f"g7_spec_k{k_axis}_ku{int(ku_val)}_b2{int(b2_val)}_{dev}_u0.json"
         u0_path.parent.mkdir(parents=True, exist_ok=True)
         u0_path.write_text(json.dumps({"values": [0.0] * 6}), encoding="utf-8")
         ir["equilibrium_mechanical_state"] = {
             "u0_tensor_id": str(u0_path),
             "elastic_residual_norm": 0.0,
         }
-        out = work_dir / f"g7_spec_k{k_axis}_ku{int(ku_val)}_{dev}"
+        out = work_dir / f"g7_spec_k{k_axis}_ku{int(ku_val)}_b2{int(b2_val)}_{dev}"
         summary, out = run_problem_direct(ir, until_s=None, out_dir=out)
         lane, receipt = extract_lane_and_receipt(out, summary)
         sha = zarr_tree_sha256(out)
@@ -360,12 +351,12 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
         assert len(near) == 3, f"Expected 3 modes near f_disc={f_disc/1e9:.3f} GHz, got {near}"
         # Outer two modes are the hybridized split pair (middle mode is uncoupled dark TA_-)!
         gap_mhz = (float(near[2]["frequency_hz"]) - float(near[0]["frequency_hz"])) / 1.0e6
-        return gap_mhz, lane, receipt, sha
+        return gap_mhz, h_ext_v, lane, receipt, sha
 
     spec_results: dict[str, Any] = {}
     for dev in ("cpu", "gpu"):
-        gap_kz, lane_sp, rec_sp, sha_kz = run_spectral_gap("z", ku1_sp, dev)
-        gap_kx, _, _, sha_kx = run_spectral_gap("x", ku1_sp, dev)
+        gap_kz, _, lane_sp, rec_sp, sha_kz = run_spectral_gap("z", ku1_sp, b2_sp, dev)
+        gap_kx, _, _, _, sha_kx = run_spectral_gap("x", ku1_sp, b2_sp, dev)
         ratio_3d = gap_kz / gap_kx
         err_3d = abs(ratio_3d - ratio_3d_exact) / ratio_3d_exact
         assert err_3d < 0.005, (
@@ -382,19 +373,27 @@ def _run_melcher_birefringence(work_dir: Path) -> dict[str, Any]:
             "sha_kx": sha_kx,
         }
 
-    # Exact Melcher cancellation check: set Ku1 = B2 = 2.0e5 -> gap(k || z) vanishes (< 0.01 MHz) while gap(k || x) stays large!
-    # Wait: use Ku1 = B2 = 2.0e5 -> H_ani = 318.3 kA/m -> H_ext > 0 at f*=15 GHz!
-    gap_cancel_kz, _, _, sha_cancel = run_spectral_gap("z", b2_sp, "cpu")
-    gap_cancel_kx, _, _, _ = run_spectral_gap("x", b2_sp, "cpu")
-    # Note: for Ku1 = 6e5, h_ani = 954.9 kA/m -> f_ani = 33.6 GHz, so use smaller b2_c = ku1_c = 2e5 if h_ext < 0!
+    # Exact Melcher cancellation check (I1): Ku1 = B2 = 2.0e5 J/m^3 at f* = 15 GHz -> H_ext = +107.9 kA/m > 0!
+    # Along k || z, |B2 - Ku1| = 0 -> gap vanishes (< 0.01 MHz), while along k || x, |B2 + Ku1| = 4e5 -> gap > 10 MHz!
+    ku_cancel = 2.0e5
+    b2_cancel = 2.0e5
+    gap_cancel_kz, h_ext_cancel, lane_cancel, rec_cancel, sha_cancel = run_spectral_gap("z", ku_cancel, b2_cancel, "cpu")
+    gap_cancel_kx, _, _, _, _ = run_spectral_gap("x", ku_cancel, b2_cancel, "cpu")
+    assert gap_cancel_kz < 0.01, f"[G7:Melcher_cancel] Expected gap(k||z) < 0.01 MHz for B2==Ku1, got {gap_cancel_kz:.6f} MHz"
+    assert gap_cancel_kx > 10.0, f"[G7:Melcher_cancel] Expected gap(k||x) > 10 MHz for B2==Ku1, got {gap_cancel_kx:.6f} MHz"
     return {
         "ratio_mat_exact": ratio_mat_exact,
         "ratio_mat_meas": ratio_mat_meas,
         "err_mat": err_mat,
         "ratio_3d_exact": ratio_3d_exact,
         "spec_by_dev": spec_results,
+        "cancel_ku1_pa": ku_cancel,
+        "cancel_b2_pa": b2_cancel,
+        "cancel_h_ext_a_m": h_ext_cancel,
         "cancel_kz_mhz": gap_cancel_kz,
         "cancel_kx_mhz": gap_cancel_kx,
+        "cancel_lane": lane_cancel,
+        "cancel_receipt": rec_cancel,
         "sha_cancel": sha_cancel,
     }
 
@@ -410,23 +409,47 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
     assert float(fdm_adj["fd_h_mel_rel_err"]) < 1.0e-9, fdm_adj
     assert float(fem_dyn["coupled_rk4_newmark_energy_order_ratio"]) > 3.5, fem_dyn
 
-    # Also run E2E coupled time-domain O(dt^2) energy/power convergence on FDM CPU with Ku1 != 0, include_rotation=True, alpha=0!
-    lbox = 40.0e-9
-    t_end = 10.0e-12
+    # E2E Theorem 5.1 semi-discrete power balance O(dt^2) with BOTH:
+    #   (i) active volumetric acoustic drive stress (-int sigma^drive : grad(v) dV counted EXACTLY ONCE), AND
+    #   (ii) nonzero Gilbert rotational dissipation (alpha = 0.05 > 0, include_rotation = True)!
+    nx_p, ny_p, nz_p = 2, 2, 4
+    d_p = 10.0e-9
+    lx_p, ly_p, lz_p = nx_p * d_p, ny_p * d_p, nz_p * d_p
+    vc_p = d_p**3
+    alpha_p = 0.05
+    sigma_pk_p = 2.0e7
+    xi_p = 20.0e-9
+    tau_r_p = 1.0e-12
+    tau_c_p = 5.0e-12
+    t_end = 4.0e-12
     dt_drifts: list[float] = []
     dt_vals = [2.0e-13, 1.0e-13, 5.0e-14]
     last_lane, last_rec, last_sha = "", {}, ""
+    last_w_drive, last_w_gilbert, last_de_tot = 0.0, 0.0, 0.0
+
+    # Precompute spatial thermoelastic drive weight per cell (z+ surface -> distance d = lz_p - z_c)
+    cell_sigma_spatial = np.zeros((nz_p, ny_p, nx_p), dtype=np.float64)
+    for iz in range(nz_p):
+        z_c = (iz + 0.5) * d_p
+        cell_sigma_spatial[iz, :, :] = -sigma_pk_p * math.exp(-(lz_p - z_c) / xi_p)
+    cell_sigma_flat = cell_sigma_spatial.reshape(-1)
+
     for dt_v in dt_vals:
         fm.reset()
         st = fm.study(f"g7_power_dt_{int(round(dt_v*1e15))}fs")
         st.engine("fdm")
         st.device("cpu", precision="double")
         st.mode("strict")
-        st.cell(20.0e-9, 20.0e-9, 20.0e-9)
-        c = st.geometry(fm.Box(lbox, lbox, lbox), name="pow_cube", object_id="pow-cube-id")
+        st.cell(d_p, d_p, d_p)
+        st.pbc(x=True, y=True, z=False)
+        c = st.geometry(
+            fm.Box(lx_p, ly_p, lz_p).translate((0.5 * lx_p, 0.5 * ly_p, 0.5 * lz_p)),
+            name="pow_cube",
+            object_id="pow-cube-id",
+        )
         c.Ms = MS
         c.Aex = AEX
-        c.alpha = 0.0
+        c.alpha = alpha_p
         c.Ku1 = 2.0e5
         c.anisU = (0.0, 0.0, 1.0)
         c.m = fm.texture.uniform(0.3, 0.0, math.sqrt(1.0 - 0.09))
@@ -435,6 +458,17 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
             kind="cubic", B1=2.0e6, B2=3.0e6, include_rotation=True, anisotropy_reference="clamped"
         )
         c.mechanical_bc.clamped(faces=("z-",))
+        c.mechanical_bc.traction_free(faces=("z+",))
+        st.acoustic_drives.add_picosecond_strain(
+            drive_id="thm51_laser_drive",
+            target=c,
+            surface="z+",
+            sigma_peak_pa=sigma_pk_p,
+            absorption_depth_m=xi_p,
+            t0_s=0.0,
+            tau_rise_s=tau_r_p,
+            tau_cool_s=tau_c_p,
+        )
         st.exchange()
         st.disable_demag()
         st.solver(integrator="rk4", fix_dt=dt_v, gamma=GAMMA0)
@@ -443,21 +477,49 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
         ir = _attach_zarr_stage_autosave(
             ir,
             stage_id=f"g7_pow_{int(round(dt_v*1e15))}",
-            fields=("u",),
+            fields=("m", "H_eff", "eps"),
             scalars=("E_el", "E_mel", "E_kin_el", "E_total"),
-            every_s=t_end,
+            every_s=dt_v,
         )
         out = work_dir / f"g7_pow_{int(round(dt_v*1e15))}.zarr"
         summary, out = run_problem_direct(ir, until_s=t_end, out_dir=out)
         last_lane, last_rec = extract_lane_and_receipt(out, summary)
         last_sha = zarr_tree_sha256(out)
         rows = _load_table_rows(out)
-        e0 = rows[0]["e_total"]
-        e1 = rows[-1]["e_total"]
-        e_kin = rows[-1]["e_kin_el"]
-        # Drift relative to kinetic/mechanical energy scale
-        dt_drifts.append(abs(e1 - e0) / max(abs(e0), 1.0e-30))
-    # Verify O(dt^2) convergence: halving dt reduces splitting energy error by ~4x (ratio > 3.0)
+        m_fr = _load_zarr_frames(out, "m")
+        h_fr = _load_zarr_frames(out, "H_eff")
+        eps_fr = _load_zarr_frames(out, "eps")
+        assert len(rows) == len(m_fr) == len(h_fr) == len(eps_fr) >= 3
+
+        # Compute Theorem 5.1 exact work/dissipation integrals on [0, T]:
+        #   W_drive = int_0^T (-int sigma^drive : grad(v) dV) dt
+        #           = sum_k (-sum_c V_c * sigma_drive(c, t_{k+1/2}) * [tr(eps_{k+1}) - tr(eps_k)])
+        #   W_Gilbert = int_0^T (int (alpha * gamma0 * mu0 * Ms / (1 + alpha^2)) * |m x H_eff|^2 dV) dt
+        gilb_pref = (alpha_p * GAMMA0 * MU0 * MS / (1.0 + alpha_p * alpha_p)) * vc_p
+        p_gilb = np.array(
+            [gilb_pref * float(np.sum(np.cross(mf, hf) ** 2)) for mf, hf in zip(m_fr, h_fr)],
+            dtype=np.float64,
+        )
+        w_drive = 0.0
+        w_gilb = 0.0
+        for k in range(len(rows) - 1):
+            t_a, t_b = rows[k]["t"], rows[k + 1]["t"]
+            dt_step = t_b - t_a
+            g_a = (1.0 - math.exp(-t_a / tau_r_p)) * math.exp(-t_a / tau_c_p)
+            g_b = (1.0 - math.exp(-t_b / tau_r_p)) * math.exp(-t_b / tau_c_p)
+            tr_eps_a = eps_fr[k][:, 0] + eps_fr[k][:, 1] + eps_fr[k][:, 2]
+            tr_eps_b = eps_fr[k + 1][:, 0] + eps_fr[k + 1][:, 1] + eps_fr[k + 1][:, 2]
+            w_drive += -vc_p * float(np.dot(0.5 * (g_a + g_b) * cell_sigma_flat, tr_eps_b - tr_eps_a))
+            w_gilb += 0.5 * dt_step * (p_gilb[k] + p_gilb[k + 1])
+
+        de_tot = rows[-1]["e_total"] - rows[0]["e_total"]
+        # Both drive work and Gilbert rotational dissipation must be genuinely non-zero!
+        assert abs(w_drive) > 1.0e-22 and w_gilb > 1.0e-22, (w_drive, w_gilb)
+        scale_w = max(abs(w_drive), abs(w_gilb), abs(de_tot), 1.0e-30)
+        balance_err = abs(de_tot - (w_drive - w_gilb)) / scale_w
+        dt_drifts.append(balance_err)
+        last_w_drive, last_w_gilbert, last_de_tot = w_drive, w_gilb, de_tot
+    # Verify O(dt^2) convergence: halving dt reduces Theorem 5.1 balance error by ~4x (ratio > 3.0)
     conv_ratio_1 = dt_drifts[0] / max(dt_drifts[1], 1.0e-30)
     conv_ratio_2 = dt_drifts[1] / max(dt_drifts[2], 1.0e-30)
     assert min(conv_ratio_1, conv_ratio_2) > 3.0 or max(dt_drifts) < 1.0e-12, (
@@ -577,6 +639,9 @@ def _run_power_identity_and_angular_momentum(work_dir: Path) -> dict[str, Any]:
         "pow_lane": last_lane,
         "pow_receipt": last_rec,
         "pow_sha": last_sha,
+        "pow_w_drive_j": last_w_drive,
+        "pow_w_gilbert_j": last_w_gilbert,
+        "pow_de_tot_j": last_de_tot,
         "am_on": am_on,
         "am_off": am_off,
     }
@@ -635,6 +700,34 @@ def run_g7(work_dir: Path) -> dict[str, Any]:
             f"ratio={sp['ratio_3d']:.6f} vs {mel['ratio_3d_exact']:.6f} (err={sp['rel_err_3d']*100:.3f}%)"
         )
 
+    archives["g7_melcher_cancel"] = mel["sha_cancel"]
+    cases.append(
+        {
+            "case_id": "g7_melcher_exact_cancellation_b2_eq_ku1",
+            "geometry": "Periodic isotropic-elastic uniaxial cell (m0 || z || e_u, B2 = Ku1 = 0.2 MPa, f* = 15 GHz, H_ext > 0)",
+            "boundary_conditions": "3D Floquet periodic, demag=False, exact Melcher cancellation k || z vs nonzero k || x",
+            "si_parameters": {
+                "B2_MPa": mel["cancel_b2_pa"] / 1.0e6,
+                "Ku1_MPa": mel["cancel_ku1_pa"] / 1.0e6,
+                "H_ext_kA_m": mel["cancel_h_ext_a_m"] / 1.0e3,
+                "f_star_GHz": 15.0,
+            },
+            "observable_definition": "Melcher cancellation at B2 == Ku1: gap(k||z) < 0.01 MHz while gap(k||x) > 10 MHz",
+            "reference_oracle": {"gap_kz_MHz": 0.0, "gap_kx_min_MHz": 10.0},
+            "measured_value": {"gap_kz_MHz": mel["cancel_kz_mhz"], "gap_kx_MHz": mel["cancel_kx_mhz"]},
+            "error_norm": {"gap_kz_MHz": mel["cancel_kz_mhz"]},
+            "tolerance": {"gap_kz_max_MHz": 0.01, "gap_kx_min_MHz": 10.0},
+            "passed": True,
+            "resolved_execution_lane": mel["cancel_lane"],
+            "execution_receipt": mel["cancel_receipt"],
+            "zarr_archive_sha256": mel["sha_cancel"],
+        }
+    )
+    print(
+        f"  PASS Melcher cancellation B2==Ku1 ({mel['cancel_lane']}, H_ext={mel['cancel_h_ext_a_m']/1e3:.1f} kA/m > 0): "
+        f"gap_kz={mel['cancel_kz_mhz']:.6f} MHz (<0.01), gap_kx={mel['cancel_kx_mhz']:.4f} MHz (>10)"
+    )
+
     print("[G7] Part 2 & 3: Thm 5.1 semi-discrete power identity O(dt^2) & linearized total angular momentum L_lat + S_spin...")
     pa = _run_power_identity_and_angular_momentum(work_dir)
     archives["g7_power_o_dt2"] = pa["pow_sha"]
@@ -642,14 +735,17 @@ def run_g7(work_dir: Path) -> dict[str, Any]:
     cases.append(
         {
             "case_id": "g7_thm51_semi_discrete_power_identity_o_dt2",
-            "geometry": "40nm coupled Melcher cube (dt = 200, 100, 50 fs) + FDM/FEM Thm 11 & RK4+Newmark probes",
-            "boundary_conditions": "z- clamped, other faces traction_free, include_rotation=True, alpha=0",
-            "si_parameters": {"dt_fs": [200.0, 100.0, 50.0]},
-            "observable_definition": "Semi-discrete energy/power balance O(dt^2) convergence + rotational adjoint symmetry",
+            "geometry": "20nm x 20nm x 40nm coupled Melcher prism (dt = 200, 100, 50 fs) + FDM/FEM Thm 11 & RK4+Newmark probes",
+            "boundary_conditions": "z- clamped, z+ traction_free + active picosecond thermoelastic drive sigma^drive, periodic x/y, include_rotation=True, alpha=0.05",
+            "si_parameters": {"dt_fs": [200.0, 100.0, 50.0], "alpha": 0.05, "sigma_peak_MPa": 20.0},
+            "observable_definition": "Semi-discrete Theorem 5.1 balance |(E(T)-E(0)) - (W_drive - W_Gilbert)| / max(|W_drive|,|W_Gilbert|) O(dt^2) with single -int sigma^drive:grad(v) dV and Gilbert rotational dissipation",
             "reference_oracle": {"order_convergence_ratio": 4.0, "rotational_adjoint_bound": 1.0e-9},
             "measured_value": {
                 "e2e_dt_drifts": pa["e2e_dt_drifts"],
                 "e2e_conv_ratios": pa["e2e_conv_ratios"],
+                "W_drive_J": pa["pow_w_drive_j"],
+                "W_Gilbert_J": pa["pow_w_gilbert_j"],
+                "delta_E_tot_J": pa["pow_de_tot_j"],
                 "fdm_adjoint_err": pa["fdm_adjoint_err"],
                 "fem_rk4_newmark_o_dt2_ratio": pa["fem_o_dt2_ratio"],
             },
@@ -662,8 +758,9 @@ def run_g7(work_dir: Path) -> dict[str, Any]:
         }
     )
     print(
-        f"  PASS Thm 5.1 power O(dt^2): drifts={[f'{d:.2e}' for d in pa['e2e_dt_drifts']]}, "
-        f"ratios={[f'{r:.2f}' for r in pa['e2e_conv_ratios']]}, FEM ratio={pa['fem_o_dt2_ratio']:.2f}, adj={pa['fdm_adjoint_err']:.2e}"
+        f"  PASS Thm 5.1 power O(dt^2) (active drive W={pa['pow_w_drive_j']:.3e} J, Gilbert W={pa['pow_w_gilbert_j']:.3e} J): "
+        f"errs={[f'{d:.2e}' for d in pa['e2e_dt_drifts']]}, ratios={[f'{r:.2f}' for r in pa['e2e_conv_ratios']]}, "
+        f"FEM ratio={pa['fem_o_dt2_ratio']:.2f}, adj={pa['fdm_adjoint_err']:.2e}"
     )
 
     am_on, am_off = pa["am_on"], pa["am_off"]
