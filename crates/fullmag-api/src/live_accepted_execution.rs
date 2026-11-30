@@ -4425,6 +4425,11 @@ mod tests {
             periodicity: None, resolved_periodic_images: None, integrator: IntegratorChoice::Rk23,
             fixed_timestep: None, field_refresh: None,
             relaxation: Some(RelaxationControlIR { algorithm: RelaxationAlgorithmIR::ProjectedGradientBb, stop }),
+            interlayer_couplings: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
+            mtj_transport: None,
+            mtj_circuit: None,
             planner_summary: FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".into(), selected_strategy: "multilayer_convolution".into(),
                 requested_mode: "three_d".into(), resolved_mode: "three_d".into(), eligibility: "eligible".into(),

@@ -228,6 +228,37 @@ impl StepDiagnostics {
     }
 }
 
+/// Canonical MTJ terminal electrical & spin-diode lock-in observable record
+/// matching `docs/physics/1040` §2.1–2.2 and `fullmag_mtj_electrical_observables_v1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct MtjElectricalObservablesRow {
+    pub mtj_resistance_ohm: f64,
+    pub mtj_conductance_s: f64,
+    pub mtj_voltage_v: f64,
+    pub mtj_current_a: f64,
+    pub mtj_tmr_ratio: f64,
+    pub mtj_joule_power_w: f64,
+    pub mtj_breakdown_ratio: f64,
+    pub spin_diode_rectified_voltage_v: f64,
+    pub spin_diode_in_phase_v: f64,
+    pub spin_diode_quadrature_v: f64,
+    pub spin_diode_sensitivity_v_per_w: f64,
+}
+
+/// Canonical online polarity-agnostic vortex core record & moving-aperture
+/// core-local energy matching `docs/physics/1040` §2.3 and `fullmag_vortex_core_state_v1`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct VortexCoreObservablesRow {
+    pub x_m: f64,
+    pub y_m: f64,
+    pub polarity: i32,
+    pub chirality: i32,
+    pub core_radius_m: f64,
+    pub core_local_energy_j: f64,
+    #[serde(default)]
+    pub multi_core_detected: bool,
+}
+
 /// Per-step physical scalar observations.
 ///
 /// Each entry corresponds to a `GlobalScalar` quantity from the catalog.
@@ -265,6 +296,10 @@ pub struct GlobalQuantityRow {
     pub max_torque_T: f64,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub per_object_scalars: HashMap<String, HashMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_electrical: Option<MtjElectricalObservablesRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_core: Option<VortexCoreObservablesRow>,
 }
 
 impl GlobalQuantityRow {
@@ -293,6 +328,29 @@ impl GlobalQuantityRow {
             "max_h_demag" => Some(self.max_h_demag),
             "max_torque_Apm" => Some(self.max_torque_Apm),
             "max_torque_T" => Some(self.max_torque_T),
+            "mtj_resistance" => self.mtj_electrical.map(|e| e.mtj_resistance_ohm),
+            "mtj_conductance" => self.mtj_electrical.map(|e| e.mtj_conductance_s),
+            "mtj_voltage" => self.mtj_electrical.map(|e| e.mtj_voltage_v),
+            "mtj_current" => self.mtj_electrical.map(|e| e.mtj_current_a),
+            "mtj_tmr" => self.mtj_electrical.map(|e| e.mtj_tmr_ratio),
+            "mtj_joule_power" => self.mtj_electrical.map(|e| e.mtj_joule_power_w),
+            "mtj_breakdown_ratio" => self.mtj_electrical.map(|e| e.mtj_breakdown_ratio),
+            "spin_diode_rectified_voltage" => {
+                self.mtj_electrical.map(|e| e.spin_diode_rectified_voltage_v)
+            }
+            "spin_diode_in_phase" => self.mtj_electrical.map(|e| e.spin_diode_in_phase_v),
+            "spin_diode_quadrature" => self.mtj_electrical.map(|e| e.spin_diode_quadrature_v),
+            "spin_diode_sensitivity" => {
+                self.mtj_electrical.map(|e| e.spin_diode_sensitivity_v_per_w)
+            }
+            "vortex_core_state" | "vortex_core_polarity" => {
+                self.vortex_core.map(|v| f64::from(v.polarity))
+            }
+            "vortex_core_x_m" => self.vortex_core.map(|v| v.x_m),
+            "vortex_core_y_m" => self.vortex_core.map(|v| v.y_m),
+            "vortex_core_chirality" => self.vortex_core.map(|v| f64::from(v.chirality)),
+            "vortex_core_radius_m" => self.vortex_core.map(|v| v.core_radius_m),
+            "vortex_core_local_energy" => self.vortex_core.map(|v| v.core_local_energy_j),
             _ => None,
         }
     }
@@ -372,5 +430,69 @@ mod modal_quantity_availability_tests {
             "metrics": {}
         });
         assert!(serde_json::from_value::<super::SolverProgress>(unknown_progress).is_err());
+    }
+
+    #[test]
+    fn mtj_electrical_and_vortex_core_rows_resolve_all_keys_and_omit_when_absent() {
+        let default_json =
+            serde_json::to_value(GlobalQuantityRow::default()).expect("default row serializes");
+        assert!(default_json.get("mtj_electrical").is_none());
+        assert!(default_json.get("vortex_core").is_none());
+
+        let mut row = GlobalQuantityRow {
+            mtj_electrical: Some(super::MtjElectricalObservablesRow {
+                mtj_resistance_ohm: 285.0,
+                mtj_conductance_s: 0.004,
+                mtj_voltage_v: 0.285,
+                mtj_current_a: 0.001,
+                mtj_tmr_ratio: 0.9,
+                mtj_joule_power_w: 2.85e-4,
+                mtj_breakdown_ratio: 0.2,
+                spin_diode_rectified_voltage_v: 2.5e-4,
+                spin_diode_in_phase_v: 1.2e-2,
+                spin_diode_quadrature_v: -3.0e-3,
+                spin_diode_sensitivity_v_per_w: 25.0,
+            }),
+            vortex_core: Some(super::VortexCoreObservablesRow {
+                x_m: 12.0e-9,
+                y_m: -8.0e-9,
+                polarity: -1,
+                chirality: 1,
+                core_radius_m: 11.5e-9,
+                core_local_energy_j: 4.5e-19,
+                multi_core_detected: true,
+            }),
+            ..GlobalQuantityRow::default()
+        };
+
+        assert_eq!(row.scalar_value("mtj_resistance"), Some(285.0));
+        assert_eq!(row.scalar_value("mtj_conductance"), Some(0.004));
+        assert_eq!(row.scalar_value("mtj_voltage"), Some(0.285));
+        assert_eq!(row.scalar_value("mtj_current"), Some(0.001));
+        assert_eq!(row.scalar_value("mtj_tmr"), Some(0.9));
+        assert_eq!(row.scalar_value("mtj_joule_power"), Some(2.85e-4));
+        assert_eq!(row.scalar_value("mtj_breakdown_ratio"), Some(0.2));
+        assert_eq!(row.scalar_value("spin_diode_rectified_voltage"), Some(2.5e-4));
+        assert_eq!(row.scalar_value("spin_diode_in_phase"), Some(1.2e-2));
+        assert_eq!(row.scalar_value("spin_diode_quadrature"), Some(-3.0e-3));
+        assert_eq!(row.scalar_value("spin_diode_sensitivity"), Some(25.0));
+        assert_eq!(row.scalar_value("vortex_core_state"), Some(-1.0));
+        assert_eq!(row.scalar_value("vortex_core_polarity"), Some(-1.0));
+        assert_eq!(row.scalar_value("vortex_core_chirality"), Some(1.0));
+        assert_eq!(row.scalar_value("vortex_core_x_m"), Some(12.0e-9));
+        assert_eq!(row.scalar_value("vortex_core_y_m"), Some(-8.0e-9));
+        assert_eq!(row.scalar_value("vortex_core_radius_m"), Some(11.5e-9));
+        assert_eq!(row.scalar_value("vortex_core_local_energy"), Some(4.5e-19));
+
+        let roundtrip: GlobalQuantityRow = serde_json::from_value(
+            serde_json::to_value(&row).expect("MTJ row serializes"),
+        )
+        .expect("MTJ row deserializes");
+        assert_eq!(roundtrip.mtj_electrical, row.mtj_electrical);
+        assert_eq!(roundtrip.vortex_core, row.vortex_core);
+
+        row.kind = StepDataKind::LegacyUnclassified;
+        assert_eq!(row.scalar_value("mtj_resistance"), None);
+        assert_eq!(row.scalar_value("vortex_core_local_energy"), None);
     }
 }

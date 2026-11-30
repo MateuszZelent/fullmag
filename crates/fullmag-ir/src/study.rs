@@ -151,8 +151,69 @@ pub enum StudyKindIR {
     TimeEvolution,
     Relaxation,
     Hysteresis,
+    IvSweep,
+    BiasCurrentSweep,
+    RfFrequencySweep,
     Eigenmodes,
     FrequencyResponse,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IvSweepModeIR {
+    Voltage,
+    Current,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum RfPowerSpecIR {
+    Scalar(f64),
+    List(Vec<f64>),
+}
+
+fn default_iv_sweep_schema_version() -> String {
+    "mtj_iv_sweep_stage.v1".to_string()
+}
+
+fn default_bias_current_sweep_schema_version() -> String {
+    "mtj_bias_current_sweep_stage.v1".to_string()
+}
+
+fn default_rf_frequency_sweep_schema_version() -> String {
+    "mtj_rf_frequency_sweep_stage.v1".to_string()
+}
+
+fn default_iv_settle_policy() -> String {
+    "damped_llg_steady_state".to_string()
+}
+
+fn default_breakdown_ratio() -> f64 {
+    1.0
+}
+
+fn default_study_true() -> bool {
+    true
+}
+
+fn default_transient_discard_s() -> f64 {
+    5.0e-9
+}
+
+fn default_window_duration_s() -> f64 {
+    10.0e-9
+}
+
+fn default_rf_power() -> RfPowerSpecIR {
+    RfPowerSpecIR::Scalar(-20.0)
+}
+
+fn default_transient_cycles() -> usize {
+    10
+}
+
+fn default_average_cycles() -> usize {
+    10
 }
 
 impl StudyKindIR {
@@ -1819,6 +1880,69 @@ pub enum StudyIR {
         adaptive_refinement: Option<AdaptiveRefinementIR>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         minor_loops: Option<Vec<MinorLoopIR>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        record_electrical: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        per_layer_magnetization: bool,
+        #[serde(default)]
+        dc_bias_current: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        circuit_id: Option<String>,
+        sampling: SamplingIR,
+    },
+    IvSweep {
+        #[serde(default = "default_iv_sweep_schema_version")]
+        schema_version: String,
+        mode: IvSweepModeIR,
+        schedule: Vec<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        circuit_id: Option<String>,
+        #[serde(default = "default_iv_settle_policy")]
+        settle_policy: String,
+        #[serde(default = "default_breakdown_ratio")]
+        stop_on_breakdown_ratio: f64,
+        #[serde(default = "default_study_true")]
+        record_per_layer_magnetization: bool,
+        sampling: SamplingIR,
+    },
+    BiasCurrentSweep {
+        #[serde(default = "default_bias_current_sweep_schema_version")]
+        schema_version: String,
+        currents_a: Vec<f64>,
+        #[serde(default = "default_transient_discard_s")]
+        transient_discard_s: f64,
+        #[serde(default = "default_window_duration_s")]
+        window_duration_s: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        circuit_id: Option<String>,
+        #[serde(default = "default_study_true")]
+        record_psd: bool,
+        #[serde(default = "default_study_true")]
+        record_vortex_core: bool,
+        sampling: SamplingIR,
+    },
+    RfFrequencySweep {
+        #[serde(default = "default_rf_frequency_sweep_schema_version")]
+        schema_version: String,
+        frequencies_hz: Vec<f64>,
+        #[serde(default = "default_rf_power")]
+        rf_power_dbm: RfPowerSpecIR,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        circuit_id: Option<String>,
+        #[serde(rename = "field_vector_T", default, skip_serializing_if = "Option::is_none")]
+        field_vector_t: Option<[f64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field_schedule_t: Option<Vec<[f64; 3]>>,
+        #[serde(default)]
+        dc_bias_current: f64,
+        #[serde(default = "default_transient_cycles")]
+        transient_cycles: usize,
+        #[serde(default = "default_average_cycles")]
+        average_cycles: usize,
+        #[serde(default = "default_study_true")]
+        lockin_demodulation: bool,
+        #[serde(default)]
+        record_spatial_fft_snapshots: bool,
         sampling: SamplingIR,
     },
 }
@@ -1862,6 +1986,9 @@ impl StudyIR {
             Self::Eigenmodes { .. } => StudyKindIR::Eigenmodes,
             Self::FrequencyResponse { .. } => StudyKindIR::FrequencyResponse,
             Self::Hysteresis { .. } => StudyKindIR::Hysteresis,
+            Self::IvSweep { .. } => StudyKindIR::IvSweep,
+            Self::BiasCurrentSweep { .. } => StudyKindIR::BiasCurrentSweep,
+            Self::RfFrequencySweep { .. } => StudyKindIR::RfFrequencySweep,
         }
     }
 
@@ -1877,7 +2004,10 @@ impl StudyIR {
             | StudyIR::Eigenmodes { dynamics, .. }
             | StudyIR::FrequencyResponse { dynamics, .. } => Some(dynamics),
             StudyIR::Relaxation { dynamics, .. } => dynamics.as_ref(),
-            StudyIR::Hysteresis { .. } => Some(get_default_dynamics()),
+            StudyIR::Hysteresis { .. }
+            | StudyIR::IvSweep { .. }
+            | StudyIR::BiasCurrentSweep { .. }
+            | StudyIR::RfFrequencySweep { .. } => Some(get_default_dynamics()),
             StudyIR::FieldOnly { .. } => None,
         }
     }
@@ -1890,7 +2020,10 @@ impl StudyIR {
             | StudyIR::Relaxation { sampling, .. }
             | StudyIR::Eigenmodes { sampling, .. }
             | StudyIR::FrequencyResponse { sampling, .. }
-            | StudyIR::Hysteresis { sampling, .. } => sampling,
+            | StudyIR::Hysteresis { sampling, .. }
+            | StudyIR::IvSweep { sampling, .. }
+            | StudyIR::BiasCurrentSweep { sampling, .. }
+            | StudyIR::RfFrequencySweep { sampling, .. } => sampling,
         }
     }
 
@@ -1902,7 +2035,10 @@ impl StudyIR {
             | StudyIR::Relaxation { sampling, .. }
             | StudyIR::Eigenmodes { sampling, .. }
             | StudyIR::FrequencyResponse { sampling, .. }
-            | StudyIR::Hysteresis { sampling, .. } => sampling,
+            | StudyIR::Hysteresis { sampling, .. }
+            | StudyIR::IvSweep { sampling, .. }
+            | StudyIR::BiasCurrentSweep { sampling, .. }
+            | StudyIR::RfFrequencySweep { sampling, .. } => sampling,
         }
     }
 
@@ -1913,7 +2049,10 @@ impl StudyIR {
             | StudyIR::TimeEvolution { .. }
             | StudyIR::Eigenmodes { .. }
             | StudyIR::FrequencyResponse { .. }
-            | StudyIR::Hysteresis { .. } => None,
+            | StudyIR::Hysteresis { .. }
+            | StudyIR::IvSweep { .. }
+            | StudyIR::BiasCurrentSweep { .. }
+            | StudyIR::RfFrequencySweep { .. } => None,
             StudyIR::Relaxation {
                 algorithm, stop, ..
             } => Some(RelaxationControlIR {

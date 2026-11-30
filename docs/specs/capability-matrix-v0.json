@@ -1015,6 +1015,68 @@
       },
       "validated_workloads": [],
       "notes": "The postprocessing representation is independent of PlanarMonitor/ProblemIR and sampling identity. FDM returns unavailable (204) because topology is not published. FEM FMCS v4 publishes exact adjacency-derived mesh_interior, target_boundary, and unclassified_degenerate classes only after the codec and route test gates. Legacy FMCS v3 is degraded and must not be reclassified by geometric float deduplication. Browser/runtime qualification remains pending."
+    },
+    {
+      "id": "mtj.multilayer_interfaces.fdm_m1.v1",
+      "capability_id": "mtj.multilayer_interfaces",
+      "formula_version": "mtj_interfaces.fullmag.v1",
+      "label": "MTJ multilayer IEC (J1/J2), exchange bias, and interfacial PMA/VCMA",
+      "lanes": {
+        "fdm_cpu_reference": "reference_executable",
+        "fdm_gpu_production": "implemented",
+        "fem_cpu_public": "unsupported",
+        "fem_gpu_public": "unsupported"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "Multilayer FDM FP64 variable-dz stacks with bilinear/biquadratic InterlayerExchangeCoupling (J1, J2), static unidirectional ExchangeBiasInterface (EB-1), and InterfacialAnisotropy (iPMA plus live VCMA); FEM, single-grid FDM, FP32, Mauri/granular AF, and Voronoi fields fail closed.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Slice M1.1 CPU reference and device-resident CUDA multilayer interface kernels are implemented with SAF B1 spin-flop CPU/CUDA contract coverage and zero silent GPU-to-CPU fallback. No source-bound managed release qualification receipt exists yet, so fdm_gpu_production remains implemented with validation_state=unvalidated and validated_workloads=[]. Existing fdm_multilayer_fixed_explicit_rk status is unchanged."
+    },
+    {
+      "id": "mtj.tunnel_transport_and_circuit.fdm_m1.v1",
+      "capability_id": "mtj.tunnel_transport_and_circuit",
+      "formula_version": "mtj_tunnel_transport_circuit.fullmag.v1",
+      "operator_versions": [
+        "fdm_multilayer_fvm_robin_v1",
+        "mtj_circuit_trapezoidal_dae_v1",
+        "fdm_oersted_multilayer_fft_v1"
+      ],
+      "label": "MTJ multilayer tunnel transport, InterfaceCppSTT, ExternalCircuit DAE, and pillar/field-line Oersted",
+      "lanes": {
+        "fdm_cpu_reference": "reference_executable",
+        "fdm_gpu_production": "implemented",
+        "fem_cpu_public": "unsupported",
+        "fem_gpu_public": "unsupported"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "Multilayer FDM FP64 3D FVM charge transport with sharp MgO Robin tunnel barrier (linear and nonlinear BDR), InterfaceCppSTT (FL plus optional RL reaction), stage-coupled ExternalCircuit DAE (four_terminal, two_terminal_with_field_line, series_rectenna, finite/ideal bias-tee), dynamic pillar Oersted plus elevated field-line superposition, and dielectric breakdown abort/rollback. Forced GPU fails closed without CPU fallback; Relaxation forbids non-conservative STT and nonzero bias.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Slice M1.2 CPU reference and device-resident CUDA runtime pass unit, ABI, transport/circuit parity, and INL VPW34-TJ8562 B2/B4/B6 CPU-GPU contracts with zero warm-step full-vector H2D/D2H transfers. No source-bound managed release qualification receipt exists yet, so fdm_gpu_production remains implemented with validation_state=unvalidated and validated_workloads=[]. FEM broken-H1 Robin transport and FEM GPU await Milestone 2."
+    },
+    {
+      "id": "mtj.observables_and_sweeps.fdm_m1.v1",
+      "capability_id": "mtj.observables_and_sweeps",
+      "formula_version": "mtj_observables_sweeps.fullmag.v1",
+      "label": "MTJ electrical/spin-diode/vortex observables, electrical R(H) hysteresis, and Iv/Bias/RF sweeps",
+      "lanes": {
+        "fdm_cpu_reference": "reference_executable",
+        "fdm_gpu_production": "implemented",
+        "fem_cpu_public": "unsupported",
+        "fem_gpu_public": "unsupported"
+      },
+      "precision_scope": ["double"],
+      "execution_mode_scope": ["strict", "extended"],
+      "workload_scope": "Multilayer FDM FP64 online electrical/spin-diode/vortex observables (13 canonical QuantityId variants including polarity-agnostic 5-field VortexCoreState and moving-aperture VortexCoreLocalEnergy), electrical R(H) hysteresis (nonzero dc_bias_current requires damped LLG settle and rejects conservative minimizers), IvSweep, BiasCurrentSweep, RfFrequencySweep, and offline Python compute_spatial_fft_mode_map/compute_core_local_energy helpers.",
+      "implementation_state": "implemented",
+      "validation_state": "unvalidated",
+      "validated_workloads": [],
+      "notes": "Slice M1.2 online CPU and CUDA reductions, persistent sweep sessions, Zarr/CSV/JSON artifacts, and INL B2/B3/B4/B6 CPU-GPU parity contracts are implemented. Requested intent (including auto) remains distinct from resolved execution and provenance. No source-bound managed release qualification receipt exists yet, so fdm_gpu_production remains implemented with validation_state=unvalidated and validated_workloads=[]."
     }
   ]
 }

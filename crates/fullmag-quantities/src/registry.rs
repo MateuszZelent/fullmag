@@ -309,6 +309,19 @@ pub fn register_standard_providers(registry: &mut QuantityRegistry) {
         (EKinEl, "e_kin_el"),
         (ElasticResidualNorm, "elastic_residual_norm"),
         (ETotal, "e_total"),
+        (MtjResistance, "mtj_resistance"),
+        (MtjConductance, "mtj_conductance"),
+        (MtjVoltage, "mtj_voltage"),
+        (MtjCurrent, "mtj_current"),
+        (MtjTmr, "mtj_tmr"),
+        (MtjJoulePower, "mtj_joule_power"),
+        (MtjBreakdownRatio, "mtj_breakdown_ratio"),
+        (SpinDiodeRectifiedVoltage, "spin_diode_rectified_voltage"),
+        (SpinDiodeInPhase, "spin_diode_in_phase"),
+        (SpinDiodeQuadrature, "spin_diode_quadrature"),
+        (SpinDiodeSensitivity, "spin_diode_sensitivity"),
+        (VortexCoreState, "vortex_core_state"),
+        (VortexCoreLocalEnergy, "vortex_core_local_energy"),
     ];
     for &(id, key) in scalars {
         registry.register(Box::new(GlobalScalarProvider::new(id, key)));

@@ -1102,6 +1102,10 @@ pub struct StepStats {
     pub hot_loop_control_scalar_host_sync_count: u64,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub per_object_scalars: HashMap<String, HashMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_electrical: Option<fullmag_quantities::step_data::MtjElectricalObservablesRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_core: Option<fullmag_quantities::step_data::VortexCoreObservablesRow>,
 }
 
 impl Default for StepStats {
@@ -1276,6 +1280,8 @@ impl Default for StepStats {
             hot_loop_control_scalar_d2h_bytes: 0,
             hot_loop_control_scalar_host_sync_count: 0,
             per_object_scalars: HashMap::new(),
+            mtj_electrical: None,
+            vortex_core: None,
         }
     }
 }
@@ -1952,6 +1958,8 @@ impl StepStats {
             max_torque_Apm: self.max_torque_Apm,
             max_torque_T: self.max_torque_T,
             per_object_scalars: self.per_object_scalars.clone(),
+            mtj_electrical: self.mtj_electrical,
+            vortex_core: self.vortex_core,
         }
     }
 }

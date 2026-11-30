@@ -1,6 +1,7 @@
 // Resident FP64 PG-BB vector algebra and layer-local physical reductions.
 // The host owns Armijo/BB scalar decisions; no field is downloaded here.
 #include "context.hpp"
+#include "kernels.hpp"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <algorithm>
@@ -27,6 +28,20 @@ __device__ V tangent(V m,V a) {return sub(a,scale(m,dot(m,a)/dot(m,m)));}
 __device__ bool finite(V v) {return isfinite(v.x)&&isfinite(v.y)&&isfinite(v.z);}
 __device__ double length(V v) {return sqrt(dot(v,v));}
 __device__ bool max_metric(int k) {return k>=6 && k<=8;}
+
+__global__ void add_mtj_layer_energies_kernel(
+    uint32_t layer_count,
+    uint64_t stride,
+    const double * __restrict__ e_ex,
+    const double * __restrict__ e_ani,
+    double * __restrict__ scalars)
+{
+    const uint32_t li = blockIdx.x * blockDim.x + threadIdx.x;
+    if (li < layer_count) {
+        scalars[static_cast<uint64_t>(li) * stride + 0] += e_ex[li];
+        scalars[static_cast<uint64_t>(li) * stride + 3] += e_ani[li];
+    }
+}
 
 __global__ void vector_op(DeviceMultilayerLayer l, uint32_t op) {
     const uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
@@ -292,6 +307,19 @@ bool context_multilayer_bb(Context &ctx, uint32_t op, double lambda,
             {ctx.external_field[0],ctx.external_field[1],ctx.external_field[2]},ctx.multilayer_bb_history_valid);
         finish<<<N,B,0,stream>>>(ctx.multilayer_bb_partials,ctx.multilayer_bb_scalars+layer*N,blocks);
         layer++;
+    }
+    if (ctx.has_multilayer_mtj) {
+        if (!launch_multilayer_mtj_energy_fp64(ctx)) {
+            return false;
+        }
+        const uint64_t layer_count = ctx.multilayer_layers.size();
+        const unsigned add_blocks = static_cast<unsigned>((layer_count + B - 1) / B);
+        add_mtj_layer_energies_kernel<<<add_blocks, B, 0, stream>>>(
+            static_cast<uint32_t>(layer_count),
+            static_cast<uint64_t>(N),
+            ctx.mtj_layer_e_ex,
+            ctx.mtj_layer_e_ani,
+            ctx.multilayer_bb_scalars);
     }
     auto err=cudaGetLastError();
     double *eval_dst = ctx.multilayer_bb_host_pinned ? ctx.multilayer_bb_host_pinned : out;
@@ -854,6 +882,14 @@ bool context_snapshot_multilayer_scalars_v1(
     if (!ensure_multilayer_scalar_buffers(ctx, max_blocks, layer_count)) {
         return false;
     }
+    if (ctx.has_multilayer_plan_v2 && ctx.has_multilayer_mtj) {
+        const bool mtj_ok = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
+            ? launch_multilayer_mtj_energy_fp64(ctx)
+            : launch_multilayer_mtj_energy_fp32(ctx);
+        if (!mtj_ok) {
+            return false;
+        }
+    }
     if (!context_begin_compute_stream_work(ctx, "context_snapshot_multilayer_scalars_v1")) {
         return false;
     }
@@ -922,6 +958,15 @@ bool context_snapshot_multilayer_scalars_v1(
                 ctx.multilayer_scalar_results +
                     static_cast<uint64_t>(li) * SCALAR_CHANNELS,
                 blocks);
+        }
+        if (ctx.has_multilayer_mtj) {
+            const unsigned add_blocks = static_cast<unsigned>((layer_count + B - 1) / B);
+            add_mtj_layer_energies_kernel<<<add_blocks, B, 0, stream>>>(
+                layer_count,
+                static_cast<uint64_t>(SCALAR_CHANNELS),
+                ctx.mtj_layer_e_ex,
+                ctx.mtj_layer_e_ani,
+                ctx.multilayer_scalar_results);
         }
     } else {
         double u[3] = {0.0, 0.0, 0.0};

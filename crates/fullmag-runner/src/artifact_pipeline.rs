@@ -8,7 +8,8 @@
 #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
 use crate::artifacts::field_unit;
 use crate::artifacts::{
-    write_field_snapshot_artifact, write_scalar_row, write_scalars_csv_header, FieldArtifactContext,
+    write_field_snapshot_artifact, write_scalar_row_with_schema,
+    write_scalars_csv_header_with_schema, FieldArtifactContext, ScalarsCsvSchema,
 };
 use crate::autosave_storage::{
     AutosaveTargetState, AutosaveTargetWriter, ContinuousIndexEntry, StageManifest,
@@ -392,6 +393,8 @@ pub(crate) struct ArtifactPipelineSender {
     accepted_step_fields: Arc<Vec<(String, u64)>>,
     #[cfg(feature = "fem-gpu")]
     accepted_step_table_every: Option<u64>,
+    scalars_schema: ScalarsCsvSchema,
+    vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
 }
 
 impl ArtifactPipelineSender {
@@ -731,6 +734,8 @@ pub(crate) struct ArtifactPipeline {
     accepted_step_fields: Arc<Vec<(String, u64)>>,
     #[cfg(feature = "fem-gpu")]
     accepted_step_table_every: Option<u64>,
+    scalars_schema: ScalarsCsvSchema,
+    vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
 }
 
 impl ArtifactPipeline {
@@ -793,7 +798,18 @@ impl ArtifactPipeline {
             crate::physics_graph_execution::PhysicsGraphExecutionContext::from_problem_and_plan(
                 problem, plan,
             )?;
-        Self::start_with_stage_autosave_roots_and_identity(
+        let scalars_schema = ScalarsCsvSchema::from_problem_and_plan(problem, plan);
+        let vortex_tracker_params = match &plan.backend_plan {
+            fullmag_ir::BackendPlanIR::FdmMultilayer(ml) => Some(
+                crate::fdm::multilayer::resolve_vortex_tracker_params(
+                    ml,
+                    Some(&problem.problem_meta.runtime_metadata),
+                ),
+            ),
+            _ => None,
+        };
+        let field_storage = configured_field_artifact_storage()?;
+        Self::start_with_full_config(
             output_dir,
             autosave_root,
             field_context,
@@ -801,6 +817,9 @@ impl ArtifactPipeline {
             stage_autosave,
             Some(physics_execution_context),
             Some(stage_id),
+            field_storage,
+            scalars_schema,
+            vortex_tracker_params,
         )
     }
 
@@ -882,6 +901,35 @@ impl ArtifactPipeline {
         stage_id: Option<String>,
         field_storage: FieldArtifactStorage,
     ) -> Result<Self, RunError> {
+        Self::start_with_full_config(
+            output_dir,
+            autosave_root,
+            field_context,
+            capacity,
+            stage_autosave,
+            physics_execution_context,
+            stage_id,
+            field_storage,
+            ScalarsCsvSchema::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_full_config(
+        output_dir: PathBuf,
+        autosave_root: PathBuf,
+        field_context: FieldArtifactContext,
+        capacity: usize,
+        stage_autosave: Option<StageAutosavePipelineConfig>,
+        physics_execution_context: Option<
+            crate::physics_graph_execution::PhysicsGraphExecutionContext,
+        >,
+        stage_id: Option<String>,
+        field_storage: FieldArtifactStorage,
+        scalars_schema: ScalarsCsvSchema,
+        vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+    ) -> Result<Self, RunError> {
         fs::create_dir_all(&output_dir).map_err(|error| RunError {
             message: format!(
                 "failed to create artifact output directory '{}': {}",
@@ -934,6 +982,7 @@ impl ArtifactPipeline {
                     stage_autosave,
                     field_storage,
                     stage_id,
+                    scalars_schema,
                 )
             })
             .map_err(|error| RunError {
@@ -951,6 +1000,8 @@ impl ArtifactPipeline {
             accepted_step_fields,
             #[cfg(feature = "fem-gpu")]
             accepted_step_table_every,
+            scalars_schema,
+            vortex_tracker_params,
         })
     }
 
@@ -969,6 +1020,8 @@ impl ArtifactPipeline {
             accepted_step_fields: Arc::clone(&self.accepted_step_fields),
             #[cfg(feature = "fem-gpu")]
             accepted_step_table_every: self.accepted_step_table_every,
+            scalars_schema: self.scalars_schema,
+            vortex_tracker_params: self.vortex_tracker_params.clone(),
         }
     }
 
@@ -1334,6 +1387,20 @@ pub(crate) struct ArtifactRecorder {
 }
 
 impl ArtifactRecorder {
+    pub(crate) fn requests_vortex_core(&self) -> bool {
+        self.pipeline
+            .as_ref()
+            .is_some_and(|pipeline| pipeline.scalars_schema.include_vortex_core)
+    }
+
+    pub(crate) fn vortex_tracker_params(
+        &self,
+    ) -> Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams> {
+        self.pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.vortex_tracker_params.as_ref())
+    }
+
     pub(crate) fn in_memory(provenance: ExecutionProvenance) -> Self {
         Self {
             field_snapshots: Vec::new(),
@@ -2132,6 +2199,7 @@ fn write_terminal_history_line(writer: &mut BufWriter<File>, value: &serde_json:
     writer.write_all(b"\n").map_err(|error| error.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn writer_loop(
     output_dir: &Path,
     autosave_root: &Path,
@@ -2142,6 +2210,7 @@ fn writer_loop(
     stage_autosave_config: Option<StageAutosavePipelineConfig>,
     field_storage: FieldArtifactStorage,
     regular_zarr_stage_id: Option<String>,
+    scalars_schema: ScalarsCsvSchema,
 ) -> Result<ArtifactPipelineSummary, String> {
     fs::create_dir_all(output_dir)
         .map_err(|error| format!("failed to prepare output directory: {}", error))?;
@@ -2195,7 +2264,8 @@ fn writer_loop(
     let mut history_ordinals = std::collections::BTreeMap::<String, u64>::new();
     let mut scalar_byte_offset = {
         let mut header = Vec::new();
-        write_scalars_csv_header(&mut header).map_err(|error| error.to_string())?;
+        write_scalars_csv_header_with_schema(&mut header, scalars_schema)
+            .map_err(|error| error.to_string())?;
         header.len() as u64
     };
     loop {
@@ -2260,23 +2330,26 @@ fn writer_loop(
                         )
                     })?;
                     let mut writer = BufWriter::new(file);
-                    write_scalars_csv_header(&mut writer).map_err(|error| {
-                        format!(
-                            "failed to write scalar trace header '{}': {}",
-                            scalars_path.display(),
-                            error
-                        )
-                    })?;
+                    write_scalars_csv_header_with_schema(&mut writer, scalars_schema).map_err(
+                        |error| {
+                            format!(
+                                "failed to write scalar trace header '{}': {}",
+                                scalars_path.display(),
+                                error
+                            )
+                        },
+                    )?;
                     scalar_writer = Some(writer);
                 }
                 let scalar_row = if terminal_history.is_some() {
                     let mut row = Vec::with_capacity(512);
-                    write_scalar_row(&mut row, &stats).map_err(|error| error.to_string())?;
+                    write_scalar_row_with_schema(&mut row, &stats, scalars_schema)
+                        .map_err(|error| error.to_string())?;
                     row
                 } else { Vec::new() };
                 let writer = scalar_writer.as_mut().expect("scalar writer initialized before row write");
                 (if terminal_history.is_some() { writer.write_all(&scalar_row) }
-                    else { write_scalar_row(writer, &stats) })
+                    else { write_scalar_row_with_schema(writer, &stats, scalars_schema) })
                 .map_err(|error| {
                     format!(
                         "failed to append scalar trace row to '{}': {}",
@@ -3262,6 +3335,8 @@ mod tests {
             accepted_step_fields: Arc::new(Vec::new()),
             #[cfg(feature = "fem-gpu")]
             accepted_step_table_every: None,
+            scalars_schema: ScalarsCsvSchema::default(),
+            vortex_tracker_params: None,
         }
     }
 
@@ -3726,6 +3801,7 @@ mod tests {
             None,
             FieldArtifactStorage::Zarr,
             None,
+            ScalarsCsvSchema::default(),
         )
         .expect("drain field snapshots");
 

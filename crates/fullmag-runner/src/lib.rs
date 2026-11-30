@@ -175,6 +175,7 @@ pub use frequency_response::{
 };
 pub mod frames_index;
 pub mod hysteresis;
+pub mod mtj_sweeps;
 pub mod interactive;
 mod interactive_runtime;
 mod live_demand;
@@ -3839,8 +3840,16 @@ fn run_planned_problem_with_artifact_context(
     if frozen_stage.is_some() && !matches!(plan.backend_plan, BackendPlanIR::Fdm(_)) {
         return Err(RunError { message: "frozen stage context requires an accepted FDM CPU plan".into() });
     }
-    if frozen_stage.is_some() && matches!(problem.study, fullmag_ir::StudyIR::Hysteresis { .. }) {
-        return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis workflow; legacy calls remain separate".into() });
+    if frozen_stage.is_some()
+        && matches!(
+            problem.study,
+            fullmag_ir::StudyIR::Hysteresis { .. }
+                | fullmag_ir::StudyIR::IvSweep { .. }
+                | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+                | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+        )
+    {
+        return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis/MTJ sweep workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
@@ -3851,6 +3860,14 @@ fn run_planned_problem_with_artifact_context(
     let parallel_execution = validate_parallel_execution_workflow(problem, plan)?;
     if let fullmag_ir::StudyIR::Hysteresis { .. } = &problem.study {
         return hysteresis::run_planned_hysteresis(problem, plan, until_seconds, output_dir, None);
+    }
+    if matches!(
+        problem.study,
+        fullmag_ir::StudyIR::IvSweep { .. }
+            | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+            | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+    ) {
+        return mtj_sweeps::run_planned_mtj_sweep(problem, plan, until_seconds, output_dir, None);
     }
     let mut artifact_pipeline = artifact_pipeline::ArtifactPipeline::start_for_problem_and_plan(
         problem,
@@ -4439,8 +4456,16 @@ fn run_planned_problem_with_callback_artifact_context(
     if frozen_stage.is_some() && !matches!(plan.backend_plan, BackendPlanIR::Fdm(_)) {
         return Err(RunError { message: "frozen stage context requires an accepted FDM CPU plan".into() });
     }
-    if frozen_stage.is_some() && matches!(problem.study, fullmag_ir::StudyIR::Hysteresis { .. }) {
-        return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis workflow; legacy calls remain separate".into() });
+    if frozen_stage.is_some()
+        && matches!(
+            problem.study,
+            fullmag_ir::StudyIR::Hysteresis { .. }
+                | fullmag_ir::StudyIR::IvSweep { .. }
+                | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+                | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+        )
+    {
+        return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis/MTJ sweep workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
@@ -4459,6 +4484,20 @@ fn run_planned_problem_with_callback_artifact_context(
             None,
             fem_mesh_identity,
             &mut on_step,
+        );
+    }
+    if matches!(
+        problem.study,
+        fullmag_ir::StudyIR::IvSweep { .. }
+            | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+            | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+    ) {
+        return mtj_sweeps::run_planned_mtj_sweep(
+            problem,
+            plan,
+            until_seconds,
+            output_dir,
+            Some(&mut on_step),
         );
     }
     let fem_stage_context = fem_mesh_identity
@@ -4807,6 +4846,25 @@ pub fn run_planned_problem_with_callback_and_hysteresis_stage_id_and_relax_hando
             hysteresis_stage_id,
             None,
             &mut on_step,
+        );
+    }
+    if matches!(
+        problem.study,
+        fullmag_ir::StudyIR::IvSweep { .. }
+            | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+            | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+    ) {
+        if relax_handoff.is_some() {
+            return Err(RunError {
+                message: "relax_stage_handoff_requires_single_k_target".to_string(),
+            });
+        }
+        return mtj_sweeps::run_planned_mtj_sweep(
+            problem,
+            plan,
+            until_seconds,
+            output_dir,
+            Some(&mut on_step),
         );
     }
     let stage_asset = StageFemMeshAsset::build_from_backend_plan(&plan.backend_plan);
@@ -5200,8 +5258,16 @@ fn run_planned_problem_with_live_preview_artifact_context(
     if frozen_stage.is_some() && !matches!(plan.backend_plan, BackendPlanIR::Fdm(_)) {
         return Err(RunError { message: "frozen stage context requires an accepted FDM CPU plan".into() });
     }
-    if frozen_stage.is_some() && matches!(problem.study, fullmag_ir::StudyIR::Hysteresis { .. }) {
-        return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis workflow; legacy calls remain separate".into() });
+    if frozen_stage.is_some()
+        && matches!(
+            problem.study,
+            fullmag_ir::StudyIR::Hysteresis { .. }
+                | fullmag_ir::StudyIR::IvSweep { .. }
+                | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+                | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+        )
+    {
+        return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis/MTJ sweep workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
@@ -5222,6 +5288,20 @@ fn run_planned_problem_with_live_preview_artifact_context(
             initial_snapshot,
             None,
             &mut on_step,
+        );
+    }
+    if matches!(
+        problem.study,
+        fullmag_ir::StudyIR::IvSweep { .. }
+            | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+            | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+    ) {
+        return mtj_sweeps::run_planned_mtj_sweep(
+            problem,
+            plan,
+            until_seconds,
+            output_dir,
+            Some(&mut on_step),
         );
     }
     let fem_stage_context = fem_mesh_identity
