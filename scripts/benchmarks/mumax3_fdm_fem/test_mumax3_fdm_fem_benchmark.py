@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 import ctypes
 import importlib.util
+import json
 import math
 import py_compile
 import re
@@ -16,6 +18,9 @@ from pathlib import Path
 BENCH_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCH_DIR.parents[2]
 FDM_HEADER = REPO_ROOT / "native" / "include" / "fullmag_fdm.h"
+DATA_DIR = REPO_ROOT / "benchmarks" / "mumax3-fdm-fem"
+REPORT_MD = REPO_ROOT / "docs" / "performance" / "mumax3-fdm-fem-benchmark-2026-11-30.md"
+PLOT_DIR = REPO_ROOT / "docs" / "performance" / "mumax3-fdm-fem-benchmark-2026-11-30"
 
 
 def _load_module(name: str, path: Path):
@@ -35,15 +40,23 @@ class Mumax3FdmFemBenchmarkSuiteTests(unittest.TestCase):
             py_compile.compile(str(py_path), doraise=True)
 
         forbidden_re = re.compile(r"/home/[A-Za-z0-9_.-]+|C:\\\\Users\\\\")
-        for file_path in sorted(BENCH_DIR.rglob("*")):
-            if not file_path.is_file() or file_path.name == Path(__file__).name:
+        for root in (BENCH_DIR, DATA_DIR, PLOT_DIR):
+            if not root.exists():
                 continue
-            if file_path.suffix in {".py", ".mx3", ".md", ".json", ".csv"}:
-                text = file_path.read_text(encoding="utf-8")
-                self.assertIsNone(
-                    forbidden_re.search(text),
-                    f"Hardcoded user path found in {file_path}",
-                )
+            for file_path in sorted(root.rglob("*")):
+                if not file_path.is_file() or file_path.name == Path(__file__).name:
+                    continue
+                if file_path.suffix in {".py", ".mx3", ".md", ".json", ".csv"}:
+                    text = file_path.read_text(encoding="utf-8")
+                    self.assertIsNone(
+                        forbidden_re.search(text),
+                        f"Hardcoded user path found in {file_path}",
+                    )
+        self.assertIsNone(
+            re.compile(r"/home/[A-Za-z0-9_.-]+|C:\\\\Users\\\\").search(
+                REPORT_MD.read_text(encoding="utf-8")
+            )
+        )
 
     def test_fdm_abi_header_parser_matches_contract_sizes(self) -> None:
         abi = _load_module("bench_fdm_gpu_abi_test", BENCH_DIR / "bench_fdm_gpu_abi.py")
@@ -126,7 +139,6 @@ class Mumax3FdmFemBenchmarkSuiteTests(unittest.TestCase):
 
     def test_plot_benchmarks_spline_and_table_parser_stdlib_only(self) -> None:
         plotter = _load_module("plot_benchmarks_test", BENCH_DIR / "plot_benchmarks.py")
-        # Natural cubic spline is exact for affine functions and < 1e-6 on smooth sinusoid.
         xs_lin = [0.0, 1.0, 2.5, 4.0]
         ys_lin = [2.0 * x - 0.5 for x in xs_lin]
         eval_lin = [0.3, 1.7, 3.25]
@@ -155,6 +167,78 @@ class Mumax3FdmFemBenchmarkSuiteTests(unittest.TestCase):
             self.assertAlmostEqual(rows[1]["my"], 0.01)
 
         self.assertEqual(plotter.hex_rgb("#0284C7", 0.5), (2 / 255.0, 132 / 255.0, 199 / 255.0, 0.5))
+
+    def test_committed_benchmark_summary_datasets_and_parity_thresholds(self) -> None:
+        summary_json_path = DATA_DIR / "benchmark_summary.json"
+        summary_csv_path = DATA_DIR / "benchmark_summary.csv"
+        self.assertTrue(summary_json_path.is_file())
+        self.assertTrue(summary_csv_path.is_file())
+        self.assertTrue((DATA_DIR / "mumax3_results.json").is_file())
+        self.assertTrue((DATA_DIR / "fdm_gpu_abi_results.json").is_file())
+
+        with summary_csv_path.open(newline="", encoding="utf-8") as handle:
+            csv_rows = list(csv.DictReader(handle))
+        self.assertEqual(len(csv_rows), 43)
+
+        summary = json.loads(summary_json_path.read_text(encoding="utf-8"))
+        self.assertEqual(summary["schema"], "fullmag.mumax3-benchmark-summary.v1")
+
+        sc = summary["scaling"]
+        expected_scaling_count = (
+            len(sc["mumax3_fixdt_34fs"])
+            + len(sc["mumax3_adaptive"])
+            + len(sc["fdm_gpu_fp32"])
+            + len(sc["fdm_gpu_fp64"])
+            + len(sc["fdm_cpu_fp64"])
+            + len(sc["fem_gpu_fp64"])
+            + len(sc["fem_cpu_fp64"])
+        )
+        self.assertEqual(expected_scaling_count, 43)
+
+        for lane in ("fdm_cpu_fp64", "fem_gpu_fp64", "fem_cpu_fp64"):
+            for item in sc[lane]:
+                if item.get("status") == "ok":
+                    fb = item.get("fallback_occurred")
+                    if fb is None:
+                        fb = item.get("provenance", {}).get("fallback_occurred")
+                    self.assertFalse(fb, f"Unexpected fallback in {lane}: {item}")
+
+        par = summary["parity_128nm"]
+        self.assertEqual(len(par["mumax3"]["rows"]), 101)
+        sols = par["solvers"]
+        expected_solvers = {
+            "parity_fdm_gpu_fp32",
+            "parity_fdm_gpu_fp64",
+            "parity_fdm_cpu_fp64",
+            "parity_fem_gpu_fp64",
+            "parity_fem_cpu_fp64",
+        }
+        self.assertEqual(set(sols), expected_solvers)
+        for key, entry in sols.items():
+            self.assertEqual(len(entry["aligned_rows"]), 101, key)
+
+        self.assertLess(sols["parity_fdm_gpu_fp32"]["max_vec_dm_vs_fdm_gpu_fp64"], 1e-6)
+        self.assertLess(sols["parity_fdm_cpu_fp64"]["max_vec_dm_vs_fdm_gpu_fp64"], 1e-12)
+        self.assertLess(sols["parity_fem_cpu_fp64"]["max_vec_dm_vs_fem_gpu_fp64"], 1e-9)
+
+        for key in ("parity_fdm_gpu_fp32", "parity_fdm_gpu_fp64", "parity_fdm_cpu_fp64"):
+            self.assertLess(sols[key]["max_vec_dm_vs_mumax3"], 2e-3, key)
+            self.assertLess(abs(sols[key]["final"]["E_total_rel_delta_vs_mumax3_pct"]), 0.5, key)
+
+    def test_report_links_and_plot_artifacts_resolve(self) -> None:
+        self.assertTrue(REPORT_MD.is_file())
+        for stem in ("benchmark_throughput_scaling", "benchmark_physics_parity"):
+            for ext in (".png", ".svg"):
+                p = PLOT_DIR / f"{stem}{ext}"
+                self.assertTrue(p.is_file(), f"Missing plot asset: {p}")
+                self.assertGreater(p.stat().st_size, 1024, f"Plot asset too small: {p}")
+
+        text = REPORT_MD.read_text(encoding="utf-8")
+        targets = re.findall(r"\]\(([^)]+)\)", text)
+        self.assertGreaterEqual(len(targets), 8)
+        for rel in targets:
+            resolved = (REPORT_MD.parent / rel).resolve()
+            self.assertTrue(resolved.exists(), f"Broken relative link in report: {rel} -> {resolved}")
 
 
 if __name__ == "__main__":
