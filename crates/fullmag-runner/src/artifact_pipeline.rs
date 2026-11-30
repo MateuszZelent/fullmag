@@ -602,6 +602,9 @@ impl ArtifactPipelineSender {
         self.push(ArtifactJob::UpdateProvenance {
             provenance,
             acknowledgement,
+        })
+        .map_err(|_| RunError {
+            message: "artifact writer stopped before provenance update was queued".into(),
         })?;
         completed
             .recv()
@@ -3486,7 +3489,9 @@ mod tests {
         let error = sender
             .update_provenance(ExecutionProvenance::default())
             .expect_err("disconnected writer must fail");
-        assert!(error.message.contains("artifact writer thread became unavailable"));
+        assert!(error
+            .message
+            .contains("artifact writer stopped before provenance update was queued"));
     }
 
     #[test]
