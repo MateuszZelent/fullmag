@@ -1051,6 +1051,142 @@ impl NativeFdmBackend {
         Ok(())
     }
 
+    /// Configure online GPU-resident MTJ electrical and vortex-core observables (M1.2C).
+    /// Must be called once before step 0 on a multilayer v2 handle.
+    pub(crate) fn configure_mtj_observables_v1(
+        &mut self,
+        plan: &FdmMultilayerPlanIR,
+        target_layer_index: usize,
+        vortex_enabled: bool,
+        vortex_config: &fullmag_engine::mtj_observables::VortexTrackerConfig,
+    ) -> Result<(), RunError> {
+        let layer = plan.layers.get(target_layer_index).ok_or_else(|| RunError {
+            message: format!(
+                "configure_mtj_observables_v1 target_layer_index {target_layer_index} out of range (layers={})",
+                plan.layers.len()
+            ),
+        })?;
+        let cfg = ffi::fullmag_mtj_vortex_tracker_config_v1 {
+            prefix: prefix_v1(
+                std::mem::size_of::<ffi::fullmag_mtj_vortex_tracker_config_v1>(),
+                ffi::FULLMAG_MTJ_FEAT_STRICT_RESIDENCY,
+            ),
+            target_layer_index: target_layer_index as u32,
+            enabled: u32::from(vortex_enabled),
+            min_abs_mz: vortex_config.min_abs_mz,
+            weight_power: vortex_config.weight_power,
+            chirality_r_in_m: vortex_config.chirality_r_in_m,
+            local_energy_aperture_m: vortex_config.local_energy_aperture_m,
+            origin_x_m: layer.native_origin[0],
+            origin_y_m: layer.native_origin[1],
+        };
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_configure_mtj_observables_v1(self.handle_ptr(), &cfg)
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_message("configure_mtj_observables_v1 failed"));
+        }
+        Ok(())
+    }
+
+    /// Snapshot device-resident MTJ electrical and/or vortex-core scalar observables (208 B max,
+    /// zero full-field D2H transfers).
+    pub(crate) fn snapshot_mtj_observables_v1(
+        &self,
+        include_electrical: bool,
+        include_vortex: bool,
+    ) -> Result<
+        (
+            Option<fullmag_quantities::step_data::MtjElectricalObservablesRow>,
+            Option<fullmag_quantities::step_data::VortexCoreObservablesRow>,
+        ),
+        RunError,
+    > {
+        if !include_electrical && !include_vortex {
+            return Ok((None, None));
+        }
+        let mut out_elec = ffi::fullmag_mtj_electrical_observables_v1 {
+            prefix: prefix_v1(
+                std::mem::size_of::<ffi::fullmag_mtj_electrical_observables_v1>(),
+                ffi::FULLMAG_MTJ_FEAT_STRICT_RESIDENCY,
+            ),
+            time_s: 0.0,
+            mtj_resistance_ohm: 0.0,
+            mtj_conductance_s: 0.0,
+            mtj_voltage_v: 0.0,
+            mtj_current_a: 0.0,
+            mtj_tmr_ratio: 0.0,
+            mtj_joule_power_w: 0.0,
+            mtj_breakdown_ratio: 0.0,
+            spin_diode_rectified_voltage_v: 0.0,
+            spin_diode_in_phase_v: 0.0,
+            spin_diode_quadrature_v: 0.0,
+            spin_diode_sensitivity_v_per_w: 0.0,
+        };
+        let mut out_vortex = ffi::fullmag_vortex_core_state_v1 {
+            prefix: prefix_v1(
+                std::mem::size_of::<ffi::fullmag_vortex_core_state_v1>(),
+                ffi::FULLMAG_MTJ_FEAT_STRICT_RESIDENCY,
+            ),
+            time_s: 0.0,
+            x_core_m: f64::NAN,
+            y_core_m: f64::NAN,
+            core_radius_m: f64::NAN,
+            core_local_energy_j: f64::NAN,
+            polarity: 0,
+            chirality: 0,
+        };
+        let elec_ptr = if include_electrical {
+            &mut out_elec as *mut _
+        } else {
+            std::ptr::null_mut()
+        };
+        let vortex_ptr = if include_vortex {
+            &mut out_vortex as *mut _
+        } else {
+            std::ptr::null_mut()
+        };
+        let rc = unsafe {
+            ffi::fullmag_fdm_backend_snapshot_mtj_observables_v1(
+                self.handle_ptr(),
+                elec_ptr,
+                vortex_ptr,
+            )
+        };
+        if rc != ffi::FULLMAG_FDM_OK {
+            return Err(self.last_error_message("snapshot_mtj_observables_v1 failed"));
+        }
+        let elec_row = include_electrical.then_some(
+            fullmag_quantities::step_data::MtjElectricalObservablesRow {
+                mtj_resistance_ohm: out_elec.mtj_resistance_ohm,
+                mtj_conductance_s: out_elec.mtj_conductance_s,
+                mtj_voltage_v: out_elec.mtj_voltage_v,
+                mtj_current_a: out_elec.mtj_current_a,
+                mtj_tmr_ratio: out_elec.mtj_tmr_ratio,
+                mtj_joule_power_w: out_elec.mtj_joule_power_w,
+                mtj_breakdown_ratio: out_elec.mtj_breakdown_ratio,
+                spin_diode_rectified_voltage_v: out_elec.spin_diode_rectified_voltage_v,
+                spin_diode_in_phase_v: out_elec.spin_diode_in_phase_v,
+                spin_diode_quadrature_v: out_elec.spin_diode_quadrature_v,
+                spin_diode_sensitivity_v_per_w: out_elec.spin_diode_sensitivity_v_per_w,
+            },
+        );
+        let vortex_row = include_vortex.then_some(
+            fullmag_quantities::step_data::VortexCoreObservablesRow {
+                x_m: out_vortex.x_core_m,
+                y_m: out_vortex.y_core_m,
+                polarity: out_vortex.polarity,
+                chirality: out_vortex.chirality,
+                core_radius_m: out_vortex.core_radius_m,
+                core_local_energy_j: out_vortex.core_local_energy_j,
+                multi_core_detected: (out_vortex.prefix.reserved_flags
+                    & ffi::FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED)
+                    != 0,
+            },
+        );
+        Ok((elec_row, vortex_row))
+    }
+
     /// Build the canonical `mtj/electrical_final.v1.json` artifact from the GPU electrical state.
     pub(crate) fn build_cuda_mtj_final_electrical_artifact(
         &self,

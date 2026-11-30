@@ -2624,6 +2624,86 @@ int fullmag_fdm_backend_copy_layer_h_oersted_f64(
 #endif
 }
 
+int fullmag_fdm_backend_configure_mtj_observables_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_mtj_vortex_tracker_config_v1 *config)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (!ctx->has_multilayer_plan_v2 || !ctx->gpu_workspace_setup_complete) {
+        ctx->last_error = "mtj_observables_v1_requires_prepared_multilayer_v2_handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->accepted_step_pending || ctx->step_count != 0 || ctx->current_time != 0.0) {
+        ctx->last_error = "mtj_observables_v1_must_be_configured_before_first_step";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    bool abi_error = false;
+    if (!context_configure_multilayer_mtj_observables_v1(*ctx, config, abi_error)) {
+        return abi_error ? FULLMAG_FDM_ERR_ABI : FULLMAG_FDM_ERR_INVALID;
+    }
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)config;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
+int fullmag_fdm_backend_snapshot_mtj_observables_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_mtj_electrical_observables_v1 *out_electrical,
+    fullmag_vortex_core_state_v1 *out_vortex)
+{
+#if FULLMAG_HAS_CUDA
+    if (!handle || (!out_electrical && !out_vortex)) return FULLMAG_FDM_ERR_INVALID;
+    auto *ctx = reinterpret_cast<Context *>(handle);
+    if (!ctx->has_multilayer_plan_v2 || ctx->accepted_step_pending) {
+        ctx->last_error = "mtj_observables_v1_snapshot_requires_idle_multilayer_v2_handle";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (ctx->mtj_observables == nullptr) {
+        ctx->last_error = "mtj_observables_v1_not_configured";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (out_vortex != nullptr && !context_mtj_observables_vortex_enabled(*ctx)) {
+        ctx->last_error = "mtj_observables_v1_vortex_tracking_not_enabled";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+    if (out_electrical != nullptr && !context_mtj_observable_view(*ctx).valid) {
+        ctx->last_error = "mtj_observables_v1_electrical_requires_configured_transport_and_circuit";
+        return FULLMAG_FDM_ERR_INVALID;
+    }
+
+    ReceiptSnapshotPhaseGuard snapshot_phase(*ctx);
+    if (out_vortex != nullptr &&
+        !context_endpoint_fields_are_fresh(
+            *ctx, OBSERVABLE_ENDPOINT_H_DEMAG | OBSERVABLE_ENDPOINT_H_EX)) {
+        if (!refresh_multilayer_transaction_observables(*ctx, false)) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+    }
+    if (out_electrical != nullptr &&
+        ctx->mtj_circuit != nullptr &&
+        !context_mtj_circuit_is_initialized(*ctx)) {
+        if (!launch_multilayer_mtj_stage_eval_fp64(*ctx, ctx->current_time, 0.0, 0)) {
+            return FULLMAG_FDM_ERR_CUDA;
+        }
+    }
+    if (!context_snapshot_multilayer_mtj_observables_v1(*ctx, out_electrical, out_vortex)) {
+        return FULLMAG_FDM_ERR_CUDA;
+    }
+    snapshot_phase.commit();
+    return FULLMAG_FDM_OK;
+#else
+    (void)handle;
+    (void)out_electrical;
+    (void)out_vortex;
+    return FULLMAG_FDM_ERR_CUDA;
+#endif
+}
+
 int fullmag_fdm_backend_set_rotated_interfacial_dmi_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_rotated_interfacial_dmi_desc_v1 *descriptor)

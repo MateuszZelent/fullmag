@@ -765,15 +765,20 @@ FULLMAG_CIRCUIT_HD inline void commit_accepted_step(
         const double di_dt = (i_tot_next - rt.i_tot_n) / dt;
         while (rem_dt > 0.0) {
             const double to_end = period - rt.cycle_t_elapsed_s;
-            if (rem_dt >= to_end - 1.0e-15 * period) {
+            // Match CPU ExternalCircuitDae (1e-12 * period snap tolerance) so N ~ 100..2000
+            // fixed-dt additions (`sum(dt)` drifting by a few 1e-15 * period in FP64) trigger
+            // on the exact cycle boundary step identically on CPU and GPU.
+            if (rem_dt >= to_end - 1.0e-12 * period) {
                 const double step_part = (to_end > 0.0) ? fmin(rem_dt, to_end) : 0.0;
                 const double seg_t1 = seg_t0 + step_part;
                 const double seg_v1 = seg_v0 + dv_dt * step_part;
                 const double seg_i1 = seg_i0 + di_dt * step_part;
                 rt.cycle_v_node_acc += 0.5 * (seg_v0 + seg_v1) * step_part;
                 rt.cycle_i_tot_acc += 0.5 * (seg_i0 + seg_i1) * step_part;
-                const double v_node_avg = rt.cycle_v_node_acc / period;
-                const double i_tot_avg = rt.cycle_i_tot_acc / period;
+                const double cycle_weight = rt.cycle_t_elapsed_s + step_part;
+                const double denom = (cycle_weight > 0.0) ? cycle_weight : period;
+                const double v_node_avg = rt.cycle_v_node_acc / denom;
+                const double i_tot_avg = rt.cycle_i_tot_acc / denom;
                 const double dc_at_split = eval_dc_drive(p, dc_prog, dc_len, seg_t1);
                 const double g_load = (p.has_r_load != 0 && p.r_load_ohm > 0.0)
                     ? (1.0 / p.r_load_ohm)

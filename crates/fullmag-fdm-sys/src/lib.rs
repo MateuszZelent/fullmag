@@ -950,6 +950,22 @@ pub struct fullmag_fdm_mtj_breakdown_info_v1 {
     pub breakdown_ratio: f64,
 }
 
+pub const FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED: u32 = 1 << 0;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct fullmag_mtj_vortex_tracker_config_v1 {
+    pub prefix: fullmag_abi_prefix_v1,
+    pub target_layer_index: u32,
+    pub enabled: u32,
+    pub min_abs_mz: f64,
+    pub weight_power: f64,
+    pub chirality_r_in_m: f64,
+    pub local_energy_aperture_m: f64,
+    pub origin_x_m: f64,
+    pub origin_y_m: f64,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum fullmag_fdm_regional_field_drive_waveform {
@@ -2466,6 +2482,17 @@ extern "C" {
         layer_index: u32,
         out_xyz: *mut f64,
         out_len: u64,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_configure_mtj_observables_v1(
+        handle: *mut fullmag_fdm_backend,
+        config: *const fullmag_mtj_vortex_tracker_config_v1,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_snapshot_mtj_observables_v1(
+        handle: *mut fullmag_fdm_backend,
+        out_electrical: *mut fullmag_mtj_electrical_observables_v1,
+        out_vortex: *mut fullmag_vortex_core_state_v1,
     ) -> i32;
 
     pub fn fullmag_fdm_backend_set_stats_policy_v1(
@@ -4285,6 +4312,55 @@ mod tests {
             *mut fullmag_fdm_backend,
             *const fullmag_mtj_circuit_stage_state_v1,
         ) -> i32 = fullmag_fdm_backend_set_multilayer_mtj_circuit_state_v1;
+        assert_eq!(size_of::<fullmag_mtj_vortex_tracker_config_v1>(), 88);
+        assert_eq!(align_of::<fullmag_mtj_vortex_tracker_config_v1>(), 8);
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, target_layer_index),
+            32
+        );
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, enabled),
+            36
+        );
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, min_abs_mz),
+            40
+        );
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, weight_power),
+            48
+        );
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, chirality_r_in_m),
+            56
+        );
+        assert_eq!(
+            offset_of!(
+                fullmag_mtj_vortex_tracker_config_v1,
+                local_energy_aperture_m
+            ),
+            64
+        );
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, origin_x_m),
+            72
+        );
+        assert_eq!(
+            offset_of!(fullmag_mtj_vortex_tracker_config_v1, origin_y_m),
+            80
+        );
+        assert_eq!(FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED, 1);
+
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *const fullmag_mtj_vortex_tracker_config_v1,
+        ) -> i32 = fullmag_fdm_backend_configure_mtj_observables_v1;
+        let _: unsafe extern "C" fn(
+            *mut fullmag_fdm_backend,
+            *mut fullmag_mtj_electrical_observables_v1,
+            *mut fullmag_vortex_core_state_v1,
+        ) -> i32 = fullmag_fdm_backend_snapshot_mtj_observables_v1;
+
         let _: unsafe extern "C" fn(*mut fullmag_fdm_backend, u32, *mut f64, u64) -> i32 =
             fullmag_fdm_backend_copy_layer_h_oersted_f64;
     }

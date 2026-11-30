@@ -51,7 +51,8 @@ use crate::util::{
 };
 
 use crate::validate::{
-    planned_study_controls, validate_executable_outputs, validate_grid_asset_cell_size,
+    planned_study_controls, validate_executable_outputs, validate_executable_outputs_with_mtj,
+    validate_grid_asset_cell_size,
 };
 use crate::{BoundaryMembership, GeometryPredicate};
 
@@ -4820,7 +4821,15 @@ pub(crate) fn plan_fdm_multilayer(
                 .to_string(),
         );
     }
-    validate_executable_outputs(
+    let enable_mtj_electrical = problem.tunnel_barriers.iter().any(|tb| tb.enabled);
+    let enable_spin_diode = enable_mtj_electrical
+        && (problem
+            .external_circuits
+            .iter()
+            .any(|circ| circ.enabled && circ.rf_power_dbm.is_some())
+            || matches!(problem.study, fullmag_ir::StudyIR::RfFrequencySweep { .. }));
+    let enable_vortex_core = !problem.magnets.is_empty();
+    validate_executable_outputs_with_mtj(
         &problem.study.sampling().outputs,
         enable_exchange,
         enable_demag,
@@ -4845,8 +4854,43 @@ pub(crate) fn plan_fdm_multilayer(
         // pipeline is temporarily inactive; runtime scheduling filters those
         // quantities until a resolved transport session exists.
         !problem.spin_transport_modules.is_empty(),
+        enable_mtj_electrical,
+        enable_spin_diode,
+        enable_vortex_core,
         &mut errors,
     );
+    if let Some(table) = problem.study.sampling().table_autosave.as_ref() {
+        for qty in &table.quantities {
+            let q = qty.as_str();
+            let is_mtj_elec = matches!(
+                q,
+                "mtj_resistance"
+                    | "mtj_conductance"
+                    | "mtj_voltage"
+                    | "mtj_current"
+                    | "mtj_tmr"
+                    | "mtj_joule_power"
+                    | "mtj_breakdown_ratio"
+            );
+            let is_spin_diode = matches!(
+                q,
+                "spin_diode_rectified_voltage"
+                    | "spin_diode_in_phase"
+                    | "spin_diode_quadrature"
+                    | "spin_diode_sensitivity"
+            );
+            if is_mtj_elec && !enable_mtj_electrical {
+                errors.push(format!(
+                    "table_autosave quantity '{q}' requires an enabled TunnelBarrierInterface on multilayer FDM FP64"
+                ));
+            }
+            if is_spin_diode && !enable_spin_diode {
+                errors.push(format!(
+                    "table_autosave quantity '{q}' requires an enabled TunnelBarrierInterface with an RF ExternalCircuit or RfFrequencySweep on multilayer FDM FP64"
+                ));
+            }
+        }
+    }
     if problem.backend_policy.execution_precision != ExecutionPrecision::Double
         && !runtime_requests_cuda(problem)
     {
@@ -5411,11 +5455,28 @@ pub(crate) fn plan_fdm_multilayer(
     };
     let convolution_cell_size = demag_hints
         .and_then(|policy| policy.common_cell_size)
-        .unwrap_or([
-            common_xy_extent[0] / common_cells[0] as f64,
-            common_xy_extent[1] / common_cells[1] as f64,
-            max_native_z_size / common_cells[2] as f64,
-        ]);
+        .unwrap_or_else(|| {
+            let mut derived = [
+                common_xy_extent[0] / common_cells[0] as f64,
+                common_xy_extent[1] / common_cells[1] as f64,
+                max_native_z_size / common_cells[2] as f64,
+            ];
+            if let Some(first) = lowered_bodies.first() {
+                for axis in 0..3 {
+                    let uniform = lowered_bodies
+                        .iter()
+                        .all(|body| body.native_cell_size[axis] == first.native_cell_size[axis]);
+                    if uniform {
+                        let native = first.native_cell_size[axis];
+                        let tol = 64.0 * f64::EPSILON * native.abs().max(1.0e-30);
+                        if (derived[axis] - native).abs() <= tol {
+                            derived[axis] = native;
+                        }
+                    }
+                }
+            }
+            derived
+        });
 
     // Record the native-to-scratch placement that a descriptor-aware runtime
     // must use.  The current CPU/CUDA runners accept only a common scratch
@@ -5460,7 +5521,39 @@ pub(crate) fn plan_fdm_multilayer(
     let controls = planned_study_controls(problem, resolved_backend, &mut errors);
     let requested_integrator = controls.requested_integrator;
     let mut integrator = controls.integrator;
-    let fixed_timestep = controls.fixed_timestep;
+    let fixed_timestep = controls.fixed_timestep.or_else(|| match &problem.study {
+        fullmag_ir::StudyIR::Hysteresis { settle_pipeline, .. } => {
+            let extract_step_dt = |step: &fullmag_ir::SettleStepIR| match step {
+                fullmag_ir::SettleStepIR::Relax { timestep_s, .. }
+                | fullmag_ir::SettleStepIR::DynamicsSettle { timestep_s, .. } => {
+                    timestep_s.filter(|dt| dt.is_finite() && *dt > 0.0)
+                }
+                fullmag_ir::SettleStepIR::Minimize { .. } => None,
+            };
+            let step_dt = settle_pipeline.as_ref().and_then(|pipeline| match pipeline {
+                fullmag_ir::SettlePipelineIR::Sequence { steps } => {
+                    steps.iter().find_map(extract_step_dt)
+                }
+                fullmag_ir::SettlePipelineIR::Tree { default, branches } => {
+                    extract_step_dt(default)
+                        .or_else(|| branches.iter().find_map(|branch| extract_step_dt(&branch.run)))
+                }
+            });
+            Some(step_dt.unwrap_or(1.0e-12))
+        }
+        fullmag_ir::StudyIR::IvSweep { .. }
+        | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+        | fullmag_ir::StudyIR::RfFrequencySweep { .. } => {
+            let meta_dt = problem
+                .problem_meta
+                .runtime_metadata
+                .get("mtj_sweep_dt_s")
+                .and_then(|value| value.as_f64())
+                .filter(|dt| dt.is_finite() && *dt > 0.0);
+            Some(meta_dt.unwrap_or(1.0e-12))
+        }
+        _ => None,
+    });
     let gyromagnetic_ratio = controls.gyromagnetic_ratio;
     let relaxation = controls.relaxation;
     let adaptive_timestep = controls.adaptive_timestep;

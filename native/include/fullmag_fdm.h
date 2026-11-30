@@ -1589,6 +1589,26 @@ int fullmag_fdm_backend_copy_layer_h_oersted_f64(
     double *out_xyz,
     uint64_t out_len);
 
+/**
+ * Configure device-resident MTJ electrical & online polarity-agnostic vortex
+ * core observable reductions on a prepared v2 multilayer handle before step 0.
+ * Allocates all bounded reduction & pinned scalar bounce buffers once at setup.
+ */
+int fullmag_fdm_backend_configure_mtj_observables_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_mtj_vortex_tracker_config_v1 *config);
+
+/**
+ * Execute device-resident FP64 reductions and copy bounded scalar records
+ * (128 B electrical and/or 80 B vortex core state + core-local energy) from
+ * device to host with zero full-vector transfers. Either output pointer may be
+ * NULL, but not both.
+ */
+int fullmag_fdm_backend_snapshot_mtj_observables_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_mtj_electrical_observables_v1 *out_electrical,
+    fullmag_vortex_core_state_v1 *out_vortex);
+
 int fullmag_fdm_backend_set_stats_policy_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_stats_policy_v1 *policy);

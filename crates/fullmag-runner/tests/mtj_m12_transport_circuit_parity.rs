@@ -664,7 +664,7 @@ fn mtj_m12_planner_legality_and_fail_closed_gates() {
         err.reasons
     );
 
-    // 7. M1.2C sweeps stay fail-closed until Wave 2 unlocks them.
+    // 7. Wave 2 unlocks FP64 multilayer FDM IvSweep, while FP32 and FEM stay fail-closed.
     let mut iv = mtj_m12_three_layer_problem(
         false,
         false,
@@ -687,12 +687,32 @@ fn mtj_m12_planner_legality_and_fail_closed_gates() {
             outputs: vec![],
         },
     };
-    let err = plan(&iv).expect_err("IvSweep must stay fail-closed in Wave 1");
+    let planned_iv = plan(&iv).expect("FP64 multilayer FDM IvSweep must plan in Wave 2");
+    assert!(matches!(
+        planned_iv.backend_plan,
+        fullmag_ir::BackendPlanIR::FdmMultilayer(_)
+    ));
+
+    let mut iv_fp32 = iv.clone();
+    iv_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+    let err = plan(&iv_fp32).expect_err("FP32 IvSweep must remain fail-closed");
     assert!(
         err.reasons
             .iter()
             .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)),
-        "expected {ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}, got {:?}",
+        "expected {ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE} for FP32 IvSweep, got {:?}",
+        err.reasons
+    );
+
+    let mut iv_fem = iv;
+    iv_fem.couplings.clear();
+    iv_fem.backend_policy.requested_backend = BackendTarget::Fem;
+    let err = plan(&iv_fem).expect_err("FEM IvSweep must remain fail-closed");
+    assert!(
+        err.reasons
+            .iter()
+            .any(|r| r.contains(ERR_MTJ_BROKEN_H1_UNIMPLEMENTED)),
+        "expected {ERR_MTJ_BROKEN_H1_UNIMPLEMENTED} for FEM IvSweep, got {:?}",
         err.reasons
     );
 }

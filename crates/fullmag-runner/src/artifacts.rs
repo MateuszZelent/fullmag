@@ -201,6 +201,7 @@ struct RunMetadata<'a> {
     artifact_pipeline: &'a serde_json::Value,
     material_field_assets: &'a [serde_json::Value],
     sampling_resolution: Option<&'a serde_json::Value>,
+    mtj_observables: Option<&'a serde_json::Value>,
 }
 
 impl serde::Serialize for RunMetadata<'_> {
@@ -210,7 +211,9 @@ impl serde::Serialize for RunMetadata<'_> {
     {
         use serde::ser::SerializeMap;
 
-        let mut map = serializer.serialize_map(Some(26))?;
+        let extra_entries =
+            usize::from(self.sampling_resolution.is_some()) + usize::from(self.mtj_observables.is_some());
+        let mut map = serializer.serialize_map(Some(25 + extra_entries))?;
         map.serialize_entry("problem_name", &self.problem.problem_meta.name)?;
         map.serialize_entry("ir_version", &self.problem.ir_version)?;
         map.serialize_entry("source_hash", &self.problem.problem_meta.source_hash)?;
@@ -250,6 +253,9 @@ impl serde::Serialize for RunMetadata<'_> {
         map.serialize_entry("material_field_assets", self.material_field_assets)?;
         if let Some(sampling_resolution) = self.sampling_resolution {
             map.serialize_entry("sampling_resolution", sampling_resolution)?;
+        }
+        if let Some(mtj_observables) = self.mtj_observables {
+            map.serialize_entry("mtj_observables", mtj_observables)?;
         }
         map.end()
     }
@@ -2826,6 +2832,7 @@ pub(crate) fn write_artifacts(
             "native_field_snapshot_writer_wall_time_ns": summary.native_field_snapshot_writer_wall_time_ns,
         })
     });
+    let mtj_observables = mtj_observables_metadata(problem, plan, accepted_steps);
     let metadata = RunMetadata {
         problem,
         plan,
@@ -2844,6 +2851,7 @@ pub(crate) fn write_artifacts(
         artifact_pipeline: &artifact_pipeline,
         material_field_assets: &material_field_assets,
         sampling_resolution,
+        mtj_observables: mtj_observables.as_ref(),
     };
     let metadata_path = output_dir.join("metadata.json");
     let metadata_bytes = serialize_run_metadata(&metadata)?;
@@ -2860,7 +2868,13 @@ pub(crate) fn write_artifacts(
     }
 
     if streamed.is_none_or(|summary| summary.scalar_rows_written == 0) {
-        write_scalars_csv(&output_dir.join("scalars.csv"), &executed.result.steps)?;
+        let csv_schema = ScalarsCsvSchema::from_problem_and_plan(problem, plan)
+            .with_observed_steps(&executed.result.steps);
+        write_scalars_csv_with_schema(
+            &output_dir.join("scalars.csv"),
+            &executed.result.steps,
+            csv_schema,
+        )?;
     }
     write_table_autosave_artifacts(output_dir, problem, &executed.result.steps)?;
     if should_write_solver_diagnostics(plan, execution_provenance.timestep_policy.as_ref()) {
@@ -5421,24 +5435,200 @@ fn resolve_current_transport_geometry<'a>(
         })
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ScalarsCsvSchema {
+    pub include_mtj_electrical: bool,
+    pub include_spin_diode: bool,
+    pub include_vortex_core: bool,
+}
+
+impl ScalarsCsvSchema {
+    pub(crate) fn from_problem_and_plan(
+        problem: &fullmag_ir::ProblemIR,
+        plan: &fullmag_ir::ExecutionPlanIR,
+    ) -> Self {
+        let has_ml_transport = matches!(
+            &plan.backend_plan,
+            BackendPlanIR::FdmMultilayer(ml) if ml.mtj_transport.is_some()
+        );
+        let has_ml_rf = matches!(
+            &plan.backend_plan,
+            BackendPlanIR::FdmMultilayer(ml)
+                if ml.mtj_circuit.as_ref().is_some_and(|c| c.rf_enabled)
+        );
+        let mut has_mtj_scalar = false;
+        let mut has_spin_diode_scalar = false;
+        let mut has_vortex_scalar = false;
+        for output in &problem.study.sampling().outputs {
+            let name = match output {
+                fullmag_ir::OutputIR::Scalar { name, .. }
+                | fullmag_ir::OutputIR::ScalarAuto { name, .. }
+                | fullmag_ir::OutputIR::ScalarResolvedAuto { name, .. } => name.as_str(),
+                _ => continue,
+            };
+            if name.starts_with("mtj_") {
+                has_mtj_scalar = true;
+            } else if name.starts_with("spin_diode_") {
+                has_spin_diode_scalar = true;
+            } else if name.starts_with("vortex_core_") {
+                has_vortex_scalar = true;
+            }
+        }
+        if let Some(table) = problem.study.sampling().table_autosave.as_ref() {
+            for qty in &table.quantities {
+                if qty.starts_with("mtj_") {
+                    has_mtj_scalar = true;
+                } else if qty.starts_with("spin_diode_") {
+                    has_spin_diode_scalar = true;
+                } else if qty.starts_with("vortex_core_") {
+                    has_vortex_scalar = true;
+                }
+            }
+        }
+        let has_vortex_meta = problem
+            .problem_meta
+            .runtime_metadata
+            .contains_key("vortex_diagnostics");
+        Self {
+            include_mtj_electrical: has_ml_transport || has_mtj_scalar,
+            include_spin_diode: has_ml_rf
+                || matches!(problem.study, fullmag_ir::StudyIR::RfFrequencySweep { .. })
+                || has_spin_diode_scalar,
+            include_vortex_core: has_vortex_scalar || has_vortex_meta,
+        }
+    }
+
+    pub(crate) fn with_observed_steps(mut self, steps: &[StepStats]) -> Self {
+        if steps.iter().any(|s| s.mtj_electrical.is_some()) {
+            self.include_mtj_electrical = true;
+        }
+        if steps.iter().any(|s| s.vortex_core.is_some()) {
+            self.include_vortex_core = true;
+        }
+        self
+    }
+}
+
+fn mtj_observables_metadata(
+    problem: &fullmag_ir::ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    accepted_steps: &[StepStats],
+) -> Option<serde_json::Value> {
+    let schema = ScalarsCsvSchema::from_problem_and_plan(problem, plan)
+        .with_observed_steps(accepted_steps);
+    if !schema.include_mtj_electrical && !schema.include_spin_diode && !schema.include_vortex_core {
+        return None;
+    }
+    let (barrier_ids, circuit_id, terminal_mode, r_series_ohm) = match &plan.backend_plan {
+        BackendPlanIR::FdmMultilayer(ml) => {
+            let bids: Vec<String> = ml
+                .mtj_transport
+                .as_ref()
+                .map(|tr| tr.tunnel_barriers.iter().map(|b| b.id.clone()).collect())
+                .unwrap_or_default();
+            let (cid, topo, rs) = ml
+                .mtj_circuit
+                .as_ref()
+                .map(|c| {
+                    let t = match c.topology {
+                        fullmag_ir::ExternalCircuitTopologyIR::FourTerminal => "four_terminal",
+                        fullmag_ir::ExternalCircuitTopologyIR::TwoTerminalWithFieldLine => {
+                            "two_terminal_field_line"
+                        }
+                        fullmag_ir::ExternalCircuitTopologyIR::SeriesRectenna => "series_rectenna",
+                    };
+                    (Some(c.id.clone()), Some(t), c.r_series_ohm)
+                })
+                .unwrap_or((None, None, 0.0));
+            (bids, cid, topo, rs)
+        }
+        _ => (Vec::new(), None, None, 0.0),
+    };
+    let peak_breakdown_ratio = accepted_steps
+        .iter()
+        .filter_map(|s| s.mtj_electrical.map(|e| e.mtj_breakdown_ratio))
+        .filter(|v| v.is_finite())
+        .fold(0.0_f64, f64::max);
+    let multi_core_detected_any = accepted_steps
+        .iter()
+        .any(|s| s.vortex_core.is_some_and(|v| v.multi_core_detected));
+    Some(serde_json::json!({
+        "schema_version": "mtj_observables.v1",
+        "barrier_ids": barrier_ids,
+        "circuit_id": circuit_id,
+        "terminal_mode": terminal_mode,
+        "r_series_ohm": r_series_ohm,
+        "include_mtj_electrical": schema.include_mtj_electrical,
+        "include_spin_diode": schema.include_spin_diode,
+        "include_vortex_core": schema.include_vortex_core,
+        "peak_breakdown_ratio": peak_breakdown_ratio,
+        "vortex_multi_core_detected_any": multi_core_detected_any,
+    }))
+}
+
+#[allow(dead_code)]
 pub(crate) fn write_scalars_csv(path: &Path, steps: &[StepStats]) -> std::io::Result<()> {
+    write_scalars_csv_with_schema(path, steps, ScalarsCsvSchema::default())
+}
+
+pub(crate) fn write_scalars_csv_with_schema(
+    path: &Path,
+    steps: &[StepStats],
+    schema: ScalarsCsvSchema,
+) -> std::io::Result<()> {
     let mut csv_file = fs::File::create(path)?;
-    write_scalars_csv_header(&mut csv_file)?;
+    write_scalars_csv_header_with_schema(&mut csv_file, schema)?;
     for step in steps {
-        write_scalar_row(&mut csv_file, step)?;
+        write_scalar_row_with_schema(&mut csv_file, step, schema)?;
     }
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(crate) fn write_scalars_csv_header(writer: &mut impl Write) -> std::io::Result<()> {
-    writeln!(
-        writer,
-        "step,time,solver_dt,mx,my,mz,E_ex,E_demag,E_ext,E_drive,E_ani,E_rotated_dmi,E_dmi,E_total,max_dm_dt,max_h_eff,max_h_demag,max_torque_Apm,max_torque_T"
-    )
+    write_scalars_csv_header_with_schema(writer, ScalarsCsvSchema::default())
 }
 
+pub(crate) fn write_scalars_csv_header_with_schema(
+    writer: &mut impl Write,
+    schema: ScalarsCsvSchema,
+) -> std::io::Result<()> {
+    write!(
+        writer,
+        "step,time,solver_dt,mx,my,mz,E_ex,E_demag,E_ext,E_drive,E_ani,E_rotated_dmi,E_dmi,E_total,max_dm_dt,max_h_eff,max_h_demag,max_torque_Apm,max_torque_T"
+    )?;
+    if schema.include_mtj_electrical {
+        write!(
+            writer,
+            ",mtj_resistance_ohm,mtj_conductance_s,mtj_voltage_v,mtj_current_a,mtj_tmr,mtj_joule_power_w,mtj_breakdown_ratio"
+        )?;
+    }
+    if schema.include_spin_diode {
+        write!(
+            writer,
+            ",spin_diode_rectified_voltage_v,spin_diode_in_phase_v,spin_diode_quadrature_v,spin_diode_sensitivity_v_per_w"
+        )?;
+    }
+    if schema.include_vortex_core {
+        write!(
+            writer,
+            ",vortex_core_x_m,vortex_core_y_m,vortex_core_polarity,vortex_core_chirality,vortex_core_radius_m,vortex_core_local_energy_j"
+        )?;
+    }
+    writeln!(writer)
+}
+
+#[allow(dead_code)]
 pub(crate) fn write_scalar_row(writer: &mut impl Write, step: &StepStats) -> std::io::Result<()> {
-    writeln!(
+    write_scalar_row_with_schema(writer, step, ScalarsCsvSchema::default())
+}
+
+pub(crate) fn write_scalar_row_with_schema(
+    writer: &mut impl Write,
+    step: &StepStats,
+    schema: ScalarsCsvSchema,
+) -> std::io::Result<()> {
+    write!(
         writer,
         "{},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e}",
         step.step,
@@ -5460,7 +5650,79 @@ pub(crate) fn write_scalar_row(writer: &mut impl Write, step: &StepStats) -> std
         step.max_h_demag,
         step.max_torque_Apm,
         step.max_torque_T
-    )
+    )?;
+    if schema.include_mtj_electrical {
+        let e = step.mtj_electrical.unwrap_or(
+            fullmag_quantities::step_data::MtjElectricalObservablesRow {
+                mtj_resistance_ohm: f64::NAN,
+                mtj_conductance_s: f64::NAN,
+                mtj_voltage_v: f64::NAN,
+                mtj_current_a: f64::NAN,
+                mtj_tmr_ratio: f64::NAN,
+                mtj_joule_power_w: f64::NAN,
+                mtj_breakdown_ratio: f64::NAN,
+                spin_diode_rectified_voltage_v: f64::NAN,
+                spin_diode_in_phase_v: f64::NAN,
+                spin_diode_quadrature_v: f64::NAN,
+                spin_diode_sensitivity_v_per_w: f64::NAN,
+            },
+        );
+        write!(
+            writer,
+            ",{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e},{:.15e}",
+            e.mtj_resistance_ohm,
+            e.mtj_conductance_s,
+            e.mtj_voltage_v,
+            e.mtj_current_a,
+            e.mtj_tmr_ratio,
+            e.mtj_joule_power_w,
+            e.mtj_breakdown_ratio
+        )?;
+    }
+    if schema.include_spin_diode {
+        let e = step.mtj_electrical.unwrap_or(
+            fullmag_quantities::step_data::MtjElectricalObservablesRow {
+                mtj_resistance_ohm: f64::NAN,
+                mtj_conductance_s: f64::NAN,
+                mtj_voltage_v: f64::NAN,
+                mtj_current_a: f64::NAN,
+                mtj_tmr_ratio: f64::NAN,
+                mtj_joule_power_w: f64::NAN,
+                mtj_breakdown_ratio: f64::NAN,
+                spin_diode_rectified_voltage_v: f64::NAN,
+                spin_diode_in_phase_v: f64::NAN,
+                spin_diode_quadrature_v: f64::NAN,
+                spin_diode_sensitivity_v_per_w: f64::NAN,
+            },
+        );
+        write!(
+            writer,
+            ",{:.15e},{:.15e},{:.15e},{:.15e}",
+            e.spin_diode_rectified_voltage_v,
+            e.spin_diode_in_phase_v,
+            e.spin_diode_quadrature_v,
+            e.spin_diode_sensitivity_v_per_w
+        )?;
+    }
+    if schema.include_vortex_core {
+        let v = step.vortex_core.unwrap_or(
+            fullmag_quantities::step_data::VortexCoreObservablesRow {
+                x_m: f64::NAN,
+                y_m: f64::NAN,
+                polarity: 0,
+                chirality: 0,
+                core_radius_m: f64::NAN,
+                core_local_energy_j: f64::NAN,
+                multi_core_detected: false,
+            },
+        );
+        write!(
+            writer,
+            ",{:.15e},{:.15e},{},{},{:.15e},{:.15e}",
+            v.x_m, v.y_m, v.polarity, v.chirality, v.core_radius_m, v.core_local_energy_j
+        )?;
+    }
+    writeln!(writer)
 }
 
 fn write_table_autosave_artifacts(

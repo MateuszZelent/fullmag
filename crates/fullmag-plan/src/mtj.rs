@@ -14,9 +14,9 @@ use fullmag_ir::{
     CouplingKindIR, CouplingParametersIR, CurrentModuleIR, EnergyTermIR, ExchangeBiasAfModelIR,
     ExecutionPrecision, ExternalCircuitTopologyIR, FdmLayerPlanIR, MaterialParameterFieldIR,
     MultilayerAxisIR, OerstedFieldModelIR, ProblemIR, ResolvedFdmExchangeBiasIR,
-    ResolvedFdmInterfacialAnisotropyIR, ResolvedFdmInterlayerCouplingIR, SettlePipelineIR,
-    SettleStepIR, StudyIR, SurfaceSelectorIR, TimeEnvelopeIR, TunnelBarrierFormulationIR,
-    TunnelBarrierInterfaceIR, TunnelRefreshModeIR,
+    ResolvedFdmInterfacialAnisotropyIR, ResolvedFdmInterlayerCouplingIR, RfPowerSpecIR,
+    SettlePipelineIR, SettleStepIR, StudyIR, SurfaceSelectorIR, TimeEnvelopeIR,
+    TunnelBarrierFormulationIR, TunnelBarrierInterfaceIR, TunnelRefreshModeIR,
 };
 
 // §8 Canonical Fail-Closed Planner/Runtime Error Codes
@@ -368,6 +368,13 @@ pub fn validate_mtj_problem_legality(
         )
     });
 
+    let enabled_circuit_ids: BTreeSet<&str> = problem
+        .external_circuits
+        .iter()
+        .filter(|circ| circ.enabled)
+        .map(|circ| circ.id.as_str())
+        .collect();
+
     let mut enabled_circuit_count = 0usize;
     for (idx, circ) in problem.external_circuits.iter().enumerate() {
         let parsed_fl = match circ.parse_field_line_drive() {
@@ -501,6 +508,11 @@ pub fn validate_mtj_problem_legality(
             settle_pipeline,
             ..
         } => {
+            if !dc_bias_current.is_finite() {
+                errors.push(format!(
+                    "{ERR_MTJ_HYSTERESIS_NONCONSERVATIVE_BIAS}: dc_bias_current must be finite",
+                ));
+            }
             if *dc_bias_current != 0.0
                 && settle_pipeline
                     .as_ref()
@@ -511,9 +523,28 @@ pub fn validate_mtj_problem_legality(
                 ));
             }
             if *record_electrical || *dc_bias_current != 0.0 || circuit_id.is_some() {
-                errors.push(format!(
-                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: electrical hysteresis recording/bias requires Milestone 1.2C sweep runtime support",
-                ));
+                if !is_multilayer_fdm_fp64 {
+                    errors.push(format!(
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: electrical hysteresis recording/bias requires multilayer FDM FP64 in Milestone 1.2",
+                    ));
+                    if forced_gpu {
+                        errors.push(format!(
+                            "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for electrical hysteresis on an unsupported lane/precision",
+                        ));
+                    }
+                }
+                if enabled_barrier_ids.is_empty() {
+                    errors.push(format!(
+                        "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: electrical hysteresis requires at least one enabled TunnelBarrierInterface",
+                    ));
+                }
+                if let Some(cid) = circuit_id.as_deref() {
+                    if !enabled_circuit_ids.contains(cid) {
+                        errors.push(format!(
+                            "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: hysteresis circuit_id '{cid}' does not match any enabled ExternalCircuit",
+                        ));
+                    }
+                }
             }
         }
         StudyIR::Relaxation { .. } => {
@@ -538,12 +569,169 @@ pub fn validate_mtj_problem_legality(
                 ));
             }
         }
-        StudyIR::IvSweep { .. }
-        | StudyIR::BiasCurrentSweep { .. }
-        | StudyIR::RfFrequencySweep { .. } => {
-            errors.push(format!(
-                "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: MTJ electrical sweep study requires Milestone 1.2C runtime execution",
-            ));
+        StudyIR::IvSweep {
+            schedule,
+            circuit_id,
+            stop_on_breakdown_ratio,
+            ..
+        } => {
+            if !is_multilayer_fdm_fp64 {
+                errors.push(format!(
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: IvSweep requires multilayer FDM FP64 in Milestone 1.2",
+                ));
+                if forced_gpu {
+                    errors.push(format!(
+                        "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for IvSweep on an unsupported lane/precision",
+                    ));
+                }
+            }
+            if enabled_barrier_ids.is_empty() || enabled_circuit_count == 0 {
+                errors.push(format!(
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: IvSweep requires an enabled TunnelBarrierInterface and ExternalCircuit",
+                ));
+            }
+            if let Some(cid) = circuit_id.as_deref() {
+                if !enabled_circuit_ids.contains(cid) {
+                    errors.push(format!(
+                        "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: IvSweep circuit_id '{cid}' does not match any enabled ExternalCircuit",
+                    ));
+                }
+            }
+            if schedule.is_empty() || !schedule.iter().all(|v| v.is_finite()) {
+                errors.push(
+                    "IvSweep schedule must be non-empty and contain only finite values".to_string(),
+                );
+            }
+            if !stop_on_breakdown_ratio.is_finite() || *stop_on_breakdown_ratio <= 0.0 {
+                errors.push(
+                    "IvSweep stop_on_breakdown_ratio must be finite and > 0".to_string(),
+                );
+            }
+        }
+        StudyIR::BiasCurrentSweep {
+            currents_a,
+            transient_discard_s,
+            window_duration_s,
+            circuit_id,
+            ..
+        } => {
+            if !is_multilayer_fdm_fp64 {
+                errors.push(format!(
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: BiasCurrentSweep requires multilayer FDM FP64 in Milestone 1.2",
+                ));
+                if forced_gpu {
+                    errors.push(format!(
+                        "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for BiasCurrentSweep on an unsupported lane/precision",
+                    ));
+                }
+            }
+            if enabled_barrier_ids.is_empty() || enabled_circuit_count == 0 {
+                errors.push(format!(
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: BiasCurrentSweep requires an enabled TunnelBarrierInterface and ExternalCircuit",
+                ));
+            }
+            if let Some(cid) = circuit_id.as_deref() {
+                if !enabled_circuit_ids.contains(cid) {
+                    errors.push(format!(
+                        "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: BiasCurrentSweep circuit_id '{cid}' does not match any enabled ExternalCircuit",
+                    ));
+                }
+            }
+            if currents_a.is_empty() || !currents_a.iter().all(|v| v.is_finite()) {
+                errors.push(
+                    "BiasCurrentSweep currents_a must be non-empty and contain only finite values"
+                        .to_string(),
+                );
+            }
+            if !transient_discard_s.is_finite() || *transient_discard_s < 0.0 {
+                errors.push(
+                    "BiasCurrentSweep transient_discard_s must be finite and >= 0".to_string(),
+                );
+            }
+            if !window_duration_s.is_finite() || *window_duration_s <= 0.0 {
+                errors.push(
+                    "BiasCurrentSweep window_duration_s must be finite and > 0".to_string(),
+                );
+            }
+        }
+        StudyIR::RfFrequencySweep {
+            frequencies_hz,
+            rf_power_dbm,
+            circuit_id,
+            field_vector_t,
+            field_schedule_t,
+            dc_bias_current,
+            transient_cycles,
+            average_cycles,
+            ..
+        } => {
+            if !is_multilayer_fdm_fp64 {
+                errors.push(format!(
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: RfFrequencySweep requires multilayer FDM FP64 in Milestone 1.2",
+                ));
+                if forced_gpu {
+                    errors.push(format!(
+                        "{ERR_MTJ_FORCED_GPU_FALLBACK_FORBIDDEN}: forced GPU requested for RfFrequencySweep on an unsupported lane/precision",
+                    ));
+                }
+            }
+            if enabled_barrier_ids.is_empty() || enabled_circuit_count == 0 {
+                errors.push(format!(
+                    "{ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE}: RfFrequencySweep requires an enabled TunnelBarrierInterface and ExternalCircuit",
+                ));
+            }
+            if let Some(cid) = circuit_id.as_deref() {
+                if !enabled_circuit_ids.contains(cid) {
+                    errors.push(format!(
+                        "{ERR_MTJ_CIRCUIT_TOPOLOGY_MISMATCH}: RfFrequencySweep circuit_id '{cid}' does not match any enabled ExternalCircuit",
+                    ));
+                }
+            }
+            if frequencies_hz.is_empty()
+                || !frequencies_hz.iter().all(|f| f.is_finite() && *f > 0.0)
+            {
+                errors.push(
+                    "RfFrequencySweep frequencies_hz must be non-empty and contain only finite positive frequencies"
+                        .to_string(),
+                );
+            }
+            match rf_power_dbm {
+                RfPowerSpecIR::Scalar(p) => {
+                    if !p.is_finite() {
+                        errors.push("RfFrequencySweep rf_power_dbm must be finite".to_string());
+                    }
+                }
+                RfPowerSpecIR::List(ps) => {
+                    if ps.is_empty() || !ps.iter().all(|p| p.is_finite()) {
+                        errors.push(
+                            "RfFrequencySweep rf_power_dbm list must be non-empty and finite"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            if !dc_bias_current.is_finite() {
+                errors.push("RfFrequencySweep dc_bias_current must be finite".to_string());
+            }
+            if *transient_cycles < 1 {
+                errors.push("RfFrequencySweep transient_cycles must be >= 1".to_string());
+            }
+            if *average_cycles < 1 {
+                errors.push("RfFrequencySweep average_cycles must be >= 1".to_string());
+            }
+            if let Some(fv) = field_vector_t {
+                if !fv.iter().all(|c| c.is_finite()) {
+                    errors.push("RfFrequencySweep field_vector_t must be finite".to_string());
+                }
+            }
+            if let Some(fs) = field_schedule_t {
+                if fs.is_empty() || !fs.iter().all(|v| v.iter().all(|c| c.is_finite())) {
+                    errors.push(
+                        "RfFrequencySweep field_schedule_t must be non-empty and finite"
+                            .to_string(),
+                    );
+                }
+            }
         }
         _ => {}
     }
@@ -1488,6 +1676,66 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
                 newton_tol_v: 1.0e-12,
                 newton_max_iters: 24,
             });
+        } else if !resolved_barriers.is_empty() {
+            let needs_implicit_probe = match &problem.study {
+                StudyIR::Hysteresis {
+                    record_electrical,
+                    dc_bias_current,
+                    ..
+                } => *record_electrical || *dc_bias_current != 0.0,
+                _ => problem.study.sampling().outputs.iter().any(|o| {
+                    matches!(
+                        o,
+                        fullmag_ir::OutputIR::Scalar { name, .. }
+                            | fullmag_ir::OutputIR::ScalarAuto { name, .. }
+                            | fullmag_ir::OutputIR::ScalarResolvedAuto { name, .. }
+                            if name.starts_with("mtj_") || name.starts_with("spin_diode_")
+                    )
+                }) || problem.study.sampling().table_autosave.as_ref().is_some_and(|t| {
+                    t.quantities
+                        .iter()
+                        .any(|q| q.starts_with("mtj_") || q.starts_with("spin_diode_"))
+                }),
+            };
+            if needs_implicit_probe {
+                let (dc_source_kind, dc_bias_si) = match &problem.study {
+                    StudyIR::Hysteresis {
+                        dc_bias_current, ..
+                    } if *dc_bias_current != 0.0 => {
+                        (MtjDcSourceKindIR::Current, *dc_bias_current)
+                    }
+                    _ => (MtjDcSourceKindIR::None, 0.0),
+                };
+                resolved_circuit = Some(ResolvedFdmExternalCircuitIR {
+                    id: "__implicit_4t_probe__".to_string(),
+                    topology: ExternalCircuitTopologyIR::FourTerminal,
+                    tunnel_barrier_index: 0,
+                    tunnel_barrier_id: resolved_barriers[0].id.clone(),
+                    top_terminal_id: "top".to_string(),
+                    bottom_terminal_id: "bottom".to_string(),
+                    dc_source_kind,
+                    dc_bias_si,
+                    dc_envelope: None,
+                    rf_enabled: false,
+                    z0_ohm: 50.0,
+                    rf_power_dbm: None,
+                    rf_v_th_peak_v: 0.0,
+                    rf_frequency_hz: 0.0,
+                    rf_phase_rad: 0.0,
+                    r_series_ohm: 0.0,
+                    r_shunt_ohm: None,
+                    c_pad_f: 0.0,
+                    l_field_line_h: 0.0,
+                    bias_tee_c_f: None,
+                    bias_tee_l_h: None,
+                    ideal_bias_tee: true,
+                    r_load_ohm: None,
+                    field_line_ext_current_a: None,
+                    field_line_ext_envelope: None,
+                    newton_tol_v: 1.0e-12,
+                    newton_max_iters: 24,
+                });
+            }
         }
 
         let explicit_oersted_term = problem.energy_terms.iter().any(|term| {
@@ -1545,7 +1793,7 @@ pub fn resolve_fdm_multilayer_mtj_interfaces(
                 }
             };
             provenance_identifiers.push(topo_id.to_string());
-            if circ.rf_enabled {
+            if circ.rf_enabled || matches!(problem.study, StudyIR::RfFrequencySweep { .. }) {
                 provenance_identifiers.push("formula:mtj_spin_diode_lockin.fullmag.v1".to_string());
                 provenance_identifiers
                     .push("operator:mtj_lockin_cycle_demodulator.v1".to_string());
@@ -2318,7 +2566,7 @@ mod tests {
             .iter()
             .any(|r| r.contains(ERR_MTJ_RELAXATION_NONCONSERVATIVE_STT_FORBIDDEN)));
 
-        // M1.2C sweeps remain fail-closed in Wave 1
+        // M1.2C sweeps plan cleanly on multilayer FDM FP64, and remain fail-closed on FP32/FEM/missing circuit
         let mut iv = mtj_m12_three_layer_problem();
         iv.study = StudyIR::IvSweep {
             schema_version: "mtj_iv_sweep_stage.v1".to_string(),
@@ -2326,7 +2574,7 @@ mod tests {
             schedule: vec![0.0, 1.0e-3],
             circuit_id: Some("circ".to_string()),
             settle_policy: "damped_llg_steady_state".to_string(),
-            stop_on_breakdown_ratio: 1.0,
+            stop_on_breakdown_ratio: 0.95,
             record_per_layer_magnetization: true,
             sampling: SamplingIR {
                 table_autosave: None,
@@ -2334,11 +2582,161 @@ mod tests {
                 outputs: Vec::new(),
             },
         };
-        let err = validate_mtj_problem_legality(&iv, BackendTarget::Fdm, true)
-            .expect_err("IvSweep must remain fail-closed in Wave 1");
+        plan(&iv).expect("IvSweep must plan on multilayer FDM FP64 in M1.2C");
+
+        let mut iv_fp32 = iv.clone();
+        iv_fp32.backend_policy.execution_precision = ExecutionPrecision::Single;
+        let err = validate_mtj_problem_legality(&iv_fp32, BackendTarget::Fdm, true)
+            .expect_err("IvSweep on FP32 must fail closed");
         assert!(err
             .reasons
             .iter()
             .any(|r| r.contains(ERR_MTJ_TUNNEL_BARRIER_UNSUPPORTED_LANE)));
+
+        let mut bias_sweep = mtj_m12_three_layer_problem();
+        bias_sweep.study = StudyIR::BiasCurrentSweep {
+            schema_version: "mtj_bias_current_sweep_stage.v1".to_string(),
+            currents_a: vec![-1.0e-3, 1.0e-3],
+            transient_discard_s: 1.0e-11,
+            window_duration_s: 5.0e-11,
+            circuit_id: Some("circ".to_string()),
+            record_psd: true,
+            record_vortex_core: true,
+            sampling: SamplingIR {
+                table_autosave: None,
+                stage_autosave: None,
+                outputs: Vec::new(),
+            },
+        };
+        plan(&bias_sweep).expect("BiasCurrentSweep must plan on multilayer FDM FP64 in M1.2C");
+
+        let mut rf_sweep = mtj_m12_three_layer_problem();
+        rf_sweep.study = StudyIR::RfFrequencySweep {
+            schema_version: "mtj_rf_frequency_sweep_stage.v1".to_string(),
+            frequencies_hz: vec![500.0e6, 1.0e9],
+            rf_power_dbm: RfPowerSpecIR::Scalar(-20.0),
+            circuit_id: Some("circ".to_string()),
+            field_vector_t: Some([0.0, 0.0, 0.0]),
+            field_schedule_t: None,
+            dc_bias_current: 0.0,
+            transient_cycles: 2,
+            average_cycles: 4,
+            lockin_demodulation: true,
+            record_spatial_fft_snapshots: true,
+            sampling: SamplingIR {
+                table_autosave: None,
+                stage_autosave: None,
+                outputs: Vec::new(),
+            },
+        };
+        plan(&rf_sweep).expect("RfFrequencySweep must plan on multilayer FDM FP64 in M1.2C");
+
+        // Electrical hysteresis with nonzero dc_bias_current + direct minimizer fails closed
+        let mut hyst_bad = mtj_m12_three_layer_problem();
+        hyst_bad.study = StudyIR::Hysteresis {
+            field_min_mT: Some(-50.0),
+            field_max_mT: Some(50.0),
+            field_step_mT: Some(50.0),
+            field_values_mT: None,
+            field_unit_provenance: None,
+            direction: Some([0.0, 1.0, 0.0]),
+            orientation: None,
+            measurement_axis: fullmag_ir::MeasurementAxisIR::field_axis(),
+            angular_family: None,
+            initial_protocol: "as_authored".to_string(),
+            initial_state_ref: None,
+            saturation: None,
+            branch_mode: "virgin_curve".to_string(),
+            settle_pipeline: Some(SettlePipelineIR::Sequence {
+                steps: vec![SettleStepIR::Minimize {
+                    method: "projected_gradient_bb".to_string(),
+                    torque_tolerance: 1.0,
+                    energy_tolerance: 1.0e-22,
+                    max_steps: 100,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: None,
+                    max_pseudotime_s: None,
+                    max_physical_time_s: None,
+                    on_non_convergence: "continue_with_warning".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                }],
+            }),
+            storage: None,
+            field_schedule: None,
+            schedule_refinements: None,
+            adaptive_refinement: None,
+            minor_loops: None,
+            record_electrical: true,
+            per_layer_magnetization: true,
+            dc_bias_current: 1.0e-3,
+            circuit_id: Some("circ".to_string()),
+            sampling: SamplingIR {
+                table_autosave: None,
+                stage_autosave: None,
+                outputs: Vec::new(),
+            },
+        };
+        let err = plan(&hyst_bad)
+            .expect_err("nonzero dc_bias_current hysteresis with projected_gradient_bb must fail");
+        assert!(
+            err.reasons
+                .iter()
+                .any(|r| r.contains(ERR_MTJ_HYSTERESIS_NONCONSERVATIVE_BIAS)),
+            "expected {ERR_MTJ_HYSTERESIS_NONCONSERVATIVE_BIAS}, got {:?}",
+            err.reasons
+        );
+
+        // Electrical hysteresis with damped LLG succeeds
+        if let StudyIR::Hysteresis {
+            ref mut settle_pipeline,
+            ..
+        } = hyst_bad.study
+        {
+            *settle_pipeline = Some(SettlePipelineIR::Sequence {
+                steps: vec![SettleStepIR::Relax {
+                    method: "llg_overdamped".to_string(),
+                    alpha: 1.0,
+                    torque_tolerance: 1.0,
+                    max_steps: 100,
+                    applies_to: None,
+                    stop_criteria: None,
+                    timestep_s: Some(1.0e-13),
+                    max_pseudotime_s: Some(1.0e-11),
+                    max_physical_time_s: None,
+                    on_non_convergence: "continue_with_warning".to_string(),
+                    retry_timestep_scale: None,
+                    retry_max_attempts: None,
+                }],
+            });
+        }
+        plan(&hyst_bad).expect("electrical hysteresis with damped LLG must plan");
+
+        // All 13 MTJ/spin-diode/vortex scalar outputs plan with active barrier + RF circuit
+        let mut scalar_ir = mtj_m12_three_layer_problem();
+        if let StudyIR::TimeEvolution { ref mut sampling, .. } = scalar_ir.study {
+            for name in [
+                "mtj_resistance",
+                "mtj_conductance",
+                "mtj_voltage",
+                "mtj_current",
+                "mtj_tmr",
+                "mtj_joule_power",
+                "mtj_breakdown_ratio",
+                "spin_diode_rectified_voltage",
+                "spin_diode_in_phase",
+                "spin_diode_quadrature",
+                "spin_diode_sensitivity",
+                "vortex_core_state",
+                "vortex_core_local_energy",
+            ] {
+                sampling.outputs.push(OutputIR::Scalar {
+                    name: name.to_string(),
+                    every_seconds: 1.0e-13,
+                });
+            }
+        }
+        plan(&scalar_ir).expect("all 13 MTJ/spin-diode/vortex scalars must plan");
     }
 }

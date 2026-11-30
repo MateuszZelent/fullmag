@@ -366,6 +366,28 @@ typedef struct FULLMAG_MTJ_ALIGN8 fullmag_fdm_mtj_breakdown_info_v1 {
     double   breakdown_ratio;
 } fullmag_fdm_mtj_breakdown_info_v1; /* 88 bytes */
 
+/*
+ * Slice M1.2C — Online MTJ electrical & polarity-agnostic vortex core
+ * observable configuration (append-only; preserves all frozen v1 layouts above).
+ *
+ * FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED is reported in
+ * fullmag_vortex_core_state_v1::prefix.reserved_flags when a secondary
+ * |m_z| >= min_abs_mz core exists beyond max(3 * core_radius_m, 2 * chirality_r_in_m).
+ */
+#define FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED (UINT32_C(1) << 0)
+
+typedef struct FULLMAG_MTJ_ALIGN8 fullmag_mtj_vortex_tracker_config_v1 {
+    fullmag_abi_prefix_v1 prefix;       /* offset 0, size 32 */
+    uint32_t target_layer_index;        /* offset 32: target magnetic layer index */
+    uint32_t enabled;                   /* offset 36: 0=electrical only, 1=electrical+vortex */
+    double   min_abs_mz;                /* offset 40: default 0.5 (1040 Eq. 100) */
+    double   weight_power;              /* offset 48: default 4.0 (1040 Eq. 102) */
+    double   chirality_r_in_m;          /* offset 56: default 15e-9 (1040 Eq. 111) */
+    double   local_energy_aperture_m;   /* offset 64: default 16e-9 (1040 Eq. 119) */
+    double   origin_x_m;                /* offset 72: layer native_origin[0] [m] */
+    double   origin_y_m;                /* offset 80: layer native_origin[1] [m] */
+} fullmag_mtj_vortex_tracker_config_v1; /* 88 bytes */
+
 #ifdef __cplusplus
 static_assert(sizeof(fullmag_abi_prefix_v1) == 32, "prefix size must be 32");
 static_assert(alignof(fullmag_abi_prefix_v1) == 8, "prefix align must be 8");
@@ -389,6 +411,8 @@ static_assert(sizeof(fullmag_fdm_mtj_oersted_kernel_pair_v1) == 64, "fdm oersted
 static_assert(sizeof(fullmag_fdm_mtj_transport_stack_desc_v1) == 168, "fdm transport stack size must be 168");
 static_assert(sizeof(fullmag_fdm_mtj_circuit_attach_desc_v1) == 240, "fdm circuit attach size must be 240");
 static_assert(sizeof(fullmag_fdm_mtj_breakdown_info_v1) == 88, "fdm breakdown info size must be 88");
+static_assert(sizeof(fullmag_mtj_vortex_tracker_config_v1) == 88, "vortex tracker config size must be 88");
+static_assert(alignof(fullmag_mtj_vortex_tracker_config_v1) == 8, "vortex tracker config align must be 8");
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(fullmag_abi_prefix_v1) == 32, "prefix size must be 32");
 _Static_assert(_Alignof(fullmag_abi_prefix_v1) == 8, "prefix align must be 8");
@@ -412,6 +436,8 @@ _Static_assert(sizeof(fullmag_fdm_mtj_oersted_kernel_pair_v1) == 64, "fdm oerste
 _Static_assert(sizeof(fullmag_fdm_mtj_transport_stack_desc_v1) == 168, "fdm transport stack size must be 168");
 _Static_assert(sizeof(fullmag_fdm_mtj_circuit_attach_desc_v1) == 240, "fdm circuit attach size must be 240");
 _Static_assert(sizeof(fullmag_fdm_mtj_breakdown_info_v1) == 88, "fdm breakdown info size must be 88");
+_Static_assert(sizeof(fullmag_mtj_vortex_tracker_config_v1) == 88, "vortex tracker config size must be 88");
+_Static_assert(_Alignof(fullmag_mtj_vortex_tracker_config_v1) == 8, "vortex tracker config align must be 8");
 #endif
 
 #endif /* FULLMAG_FDM_MTJ_ABI_V1_H */

@@ -2013,6 +2013,84 @@ bool context_configure_multilayer_mtj_transport_v1(
         return fail();
     }
 
+    // Precompute exact zero-bias full-stack parallel reference resistance R_{P,ref}
+    // matching CPU MultilayerMtjTransportSolver::new (1040 §2.1 Eq. 35, including metallic
+    // pillar & contact resistance so TMR_eff == 0 identically in the parallel state).
+    if (!tr->barriers.empty()) {
+        if (!context_begin_compute_stream_work(ctx, "mtj_transport_setup_r_p_ref")) {
+            return fail();
+        }
+        const cudaStream_t setup_stream = context_compute_stream(ctx);
+        for (size_t bi = 0; bi < tr->barriers.size(); ++bi) {
+            TunnelBarrierRuntime &br = tr->barriers[bi];
+            const fullmag_fdm_mtj_tunnel_barrier_desc_v1 &src = desc->barriers[bi];
+            const ChargeLayerRuntime &lc = tr->charge_layers[br.lower_charge_layer];
+            const ChargeLayerRuntime &uc = tr->charge_layers[br.upper_charge_layer];
+            std::vector<double> h_t_p(br.params.pair_count, 0.0);
+            for (uint32_t f = 0; f < br.params.pair_count; ++f) {
+                const uint64_t gl = lc.cell_offset + src.lower_cell_ids[f];
+                const uint64_t gu = uc.cell_offset + src.upper_cell_ids[f];
+                const double r_metal = 0.5 * lc.dz / h_sigma[static_cast<size_t>(gl)] +
+                                       0.5 * uc.dz / h_sigma[static_cast<size_t>(gu)];
+                h_t_p[f] = src.face_area_m2[f] / (r_metal + 1.0 / br.params.g_p);
+            }
+            if (br.params.pair_count > 0 &&
+                fullmag_fdm_receipt_cuda_memcpy(
+                    ctx,
+                    br.d_t_mgo,
+                    h_t_p.data(),
+                    static_cast<size_t>(br.params.pair_count) * sizeof(double),
+                    cudaMemcpyHostToDevice) != cudaSuccess) {
+                context_end_compute_stream_work(ctx, "mtj_transport_setup_r_p_ref");
+                ctx.last_error = "mtj_transport_stack failed uploading parallel reference t_mgo";
+                return fail();
+            }
+        }
+        cudaMemsetAsync(tr->d_metrics, 0, sizeof(DeviceMtjStageMetrics), setup_stream);
+        if (!assemble_matrix_and_thomas_on_device(ctx, *tr, setup_stream) ||
+            !solve_fvm_pcg_device(ctx, *tr, tr->d_t_bot_dir, tr->d_phi_unit, true, setup_stream)) {
+            context_end_compute_stream_work(ctx, "mtj_transport_setup_r_p_ref");
+            return fail();
+        }
+        const int cgrid = static_cast<int>((tr->total_cells + kBlockSize - 1) / kBlockSize);
+        reduce_terminal_currents_kernel<<<cgrid, kBlockSize, 0, setup_stream>>>(
+            tr->d_active, tr->d_t_bot_dir, tr->d_t_top_dir,
+            tr->d_phi_unit, nullptr, nullptr, 1.0, nullptr,
+            tr->total_cells, &tr->d_metrics->i_bot, &tr->d_metrics->i_top, nullptr);
+        if (fullmag_fdm_receipt_cuda_memcpy_async(
+                ctx,
+                tr->h_metrics_pinned,
+                tr->d_metrics,
+                sizeof(DeviceMtjStageMetrics),
+                cudaMemcpyDeviceToHost,
+                setup_stream) != cudaSuccess ||
+            cudaStreamSynchronize(setup_stream) != cudaSuccess) {
+            context_end_compute_stream_work(ctx, "mtj_transport_setup_r_p_ref");
+            ctx.last_error = "mtj_transport_stack failed reading parallel reference resistance";
+            return fail();
+        }
+        const double i_p = tr->h_metrics_pinned->i_bot;
+        if (i_p > 0.0 && std::isfinite(i_p)) {
+            const double r_p_stack = 1.0 / i_p;
+            for (TunnelBarrierRuntime &br : tr->barriers) {
+                br.r_p_ref_4t_ohm = r_p_stack;
+            }
+        }
+        cudaMemsetAsync(tr->d_phi_unit, 0, tc_bytes, setup_stream);
+        cudaMemsetAsync(tr->d_metrics, 0, sizeof(DeviceMtjStageMetrics), setup_stream);
+        for (TunnelBarrierRuntime &br : tr->barriers) {
+            if (br.params.pair_count > 0) {
+                cudaMemsetAsync(
+                    br.d_t_mgo,
+                    0,
+                    static_cast<size_t>(br.params.pair_count) * sizeof(double),
+                    setup_stream);
+            }
+        }
+        cudaStreamSynchronize(setup_stream);
+        context_end_compute_stream_work(ctx, "mtj_transport_setup_r_p_ref");
+    }
+
     // Allocate per-magnetic-layer t_mtj and/or h_oersted buffers.
     if (tr->any_stt) {
         for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {

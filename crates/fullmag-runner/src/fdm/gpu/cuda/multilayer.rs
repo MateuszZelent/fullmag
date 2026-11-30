@@ -1794,6 +1794,22 @@ fn execute_native_device_resident_cuda_multilayer(
         .iter()
         .map(|context| context.magnet_name.as_str())
         .collect();
+    let track_vortex =
+        crate::fdm::multilayer::outputs_request_vortex_core(outputs) || artifacts.requests_vortex_core();
+    let can_snapshot_electrical = plan.mtj_transport.is_some() && plan.mtj_circuit.is_some();
+    let configure_mtj_obs = can_snapshot_electrical || track_vortex;
+    if configure_mtj_obs {
+        let vortex_tracker = artifacts
+            .vortex_tracker_params()
+            .cloned()
+            .unwrap_or_else(|| crate::fdm::multilayer::resolve_vortex_tracker_params(plan, None));
+        backend.configure_mtj_observables_v1(
+            plan,
+            vortex_tracker.target_layer_index,
+            track_vortex,
+            &vortex_tracker.config,
+        )?;
+    }
     if plan.enable_demag {
         backend.refresh_multilayer_demag()?;
         stage_telemetry =
@@ -1804,7 +1820,7 @@ fn execute_native_device_resident_cuda_multilayer(
         || field_schedules
             .iter()
             .any(|schedule| is_due(0.0, schedule.next_time));
-    let (initial_stats, mut latest_observables) = if initial_field_output_due {
+    let (mut initial_stats, mut latest_observables) = if initial_field_output_due {
         let initial_observables = snapshot_native_multilayer_observables(
             plan,
             &contexts,
@@ -1844,6 +1860,12 @@ fn execute_native_device_resident_cuda_multilayer(
         );
         (initial_stats, None)
     };
+    if configure_mtj_obs {
+        let (mtj_elec, vortex_core) =
+            backend.snapshot_mtj_observables_v1(can_snapshot_electrical, track_vortex)?;
+        initial_stats.mtj_electrical = mtj_elec;
+        initial_stats.vortex_core = vortex_core;
+    }
     let mut steps = Vec::new();
     if default_scalar_trace {
         artifacts.record_scalar(&initial_stats)?;
@@ -1905,7 +1927,7 @@ fn execute_native_device_resident_cuda_multilayer(
         } else {
             None
         };
-        let stats = if let Some(observables) = observables.as_ref() {
+        let mut stats = if let Some(observables) = observables.as_ref() {
             make_step_stats(
                 native_stats.step,
                 native_stats.time,
@@ -1928,6 +1950,12 @@ fn execute_native_device_resident_cuda_multilayer(
         } else {
             native_stats.clone()
         };
+        if configure_mtj_obs && (observables.is_some() || scalar_due) {
+            let (mtj_elec, vortex_core) =
+                backend.snapshot_mtj_observables_v1(can_snapshot_electrical, track_vortex)?;
+            stats.mtj_electrical = mtj_elec;
+            stats.vortex_core = vortex_core;
+        }
 
         if default_scalar_trace
             || scalar_schedules
@@ -2058,7 +2086,7 @@ fn execute_native_device_resident_cuda_multilayer(
     } else {
         None
     };
-    let final_stats = if let Some(observables) = final_observables.as_ref() {
+    let mut final_stats = if let Some(observables) = final_observables.as_ref() {
         make_step_stats(
             final_native_stats.step,
             final_native_stats.time,
@@ -2084,6 +2112,15 @@ fn execute_native_device_resident_cuda_multilayer(
             true,
         )
     };
+    if configure_mtj_obs
+        && (final_stats.mtj_electrical.is_none() && can_snapshot_electrical
+            || final_stats.vortex_core.is_none() && track_vortex)
+    {
+        let (mtj_elec, vortex_core) =
+            backend.snapshot_mtj_observables_v1(can_snapshot_electrical, track_vortex)?;
+        final_stats.mtj_electrical = mtj_elec;
+        final_stats.vortex_core = vortex_core;
+    }
     let final_magnetization = match final_observables.as_ref() {
         Some(observables) => observables.magnetization.clone(),
         None => copy_native_multilayer_m(&backend, plan)?,
@@ -2129,15 +2166,14 @@ fn execute_native_device_resident_cuda_multilayer(
             location: "sample".into(),
             scope: "full".into(),
             revision: final_stats.step.saturating_add(1),
-            values: FieldSnapshot::flatten_vec3(select_state_observable_field(
-                final_observables.as_ref().ok_or_else(|| RunError {
+            values: FieldSnapshot::flatten_vec3({
+                let obs = final_observables.as_ref().ok_or_else(|| RunError {
                     message: terminal_observation_error
                         .clone()
                         .unwrap_or_else(|| "CUDA multilayer terminal field snapshot is unavailable".into()),
-                })?,
-                &schedule.name,
-                false,
-            )?),
+                })?;
+                select_state_observable_field(obs, &schedule.name, !obs.oersted_field.is_empty())?
+            }),
         })?;
         schedule.last_sampled_time = Some(final_stats.time);
     }
@@ -2250,6 +2286,248 @@ fn device_resident_multilayer_provenance(
         fdm_multilayer_stage_telemetry: stage_telemetry,
         ..Default::default()
     })
+}
+
+/// Persistent device-resident CUDA multilayer MTJ session reusing cuFFT plans, FVM charge
+/// transport buffers, circuit DAE state, and observable workspaces across sweep/hysteresis points
+/// with zero warm-step full-vector H2D/D2H transfers.
+pub(crate) struct PersistentCudaMultilayerMtjSession {
+    plan: FdmMultilayerPlanIR,
+    backend: NativeFdmBackend,
+    magnet_names: Vec<String>,
+    device_info: Option<DeviceInfo>,
+    stage_telemetry: Option<FdmMultilayerStageTelemetry>,
+    transfer_counters: DeviceResidentMultilayerTransferCounters,
+    can_snapshot_electrical: bool,
+    track_vortex: bool,
+    current_time_s: f64,
+    step_count: u64,
+}
+
+impl PersistentCudaMultilayerMtjSession {
+    pub(crate) fn create(
+        plan: &FdmMultilayerPlanIR,
+        tracker: &crate::fdm::multilayer::ResolvedVortexTrackerParams,
+        track_vortex: bool,
+    ) -> Result<Self, RunError> {
+        validate_device_resident_cuda_multilayer_lane(plan)?;
+        let mut backend = NativeFdmBackend::create_multilayer_v2(plan)?;
+        let device_info = backend.device_info().ok();
+        let can_snapshot_electrical = plan.mtj_transport.is_some() && plan.mtj_circuit.is_some();
+        if can_snapshot_electrical || track_vortex {
+            backend.configure_mtj_observables_v1(
+                plan,
+                tracker.target_layer_index,
+                track_vortex,
+                &tracker.config,
+            )?;
+        }
+        let scalar_bytes = match plan.precision {
+            ExecutionPrecision::Single => std::mem::size_of::<f32>(),
+            ExecutionPrecision::Double => std::mem::size_of::<f64>(),
+        };
+        let mut transfer_counters =
+            DeviceResidentMultilayerTransferCounters::new(plan.layers.len(), scalar_bytes);
+        for layer in &plan.layers {
+            transfer_counters.record_setup_h2d_vector(layer.initial_magnetization.len());
+        }
+        let mut stage_telemetry = None;
+        if plan.enable_demag {
+            backend.refresh_multilayer_demag()?;
+            stage_telemetry =
+                Some(backend.snapshot_multilayer_demag_stage_telemetry(plan.layers.len() as u64)?);
+        }
+        let magnet_names = plan.layers.iter().map(|l| l.magnet_name.clone()).collect();
+        Ok(Self {
+            plan: plan.clone(),
+            backend,
+            magnet_names,
+            device_info,
+            stage_telemetry,
+            transfer_counters,
+            can_snapshot_electrical,
+            track_vortex,
+            current_time_s: 0.0,
+            step_count: 0,
+        })
+    }
+
+    pub(crate) fn current_time(&self) -> f64 {
+        self.current_time_s
+    }
+
+    pub(crate) fn step_count(&self) -> u64 {
+        self.step_count
+    }
+
+    pub(crate) fn plan(&self) -> &FdmMultilayerPlanIR {
+        &self.plan
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reconfigure_circuit(
+        &mut self,
+        circ: &fullmag_ir::mtj::ResolvedFdmExternalCircuitIR,
+        external_field_am: Option<[f64; 3]>,
+        reset_lockin: bool,
+        reset_reactive_state: bool,
+        lockin_window_start_s: f64,
+        lockin_window_end_s: Option<f64>,
+        v_dc_baseline_v: f64,
+    ) -> Result<(), RunError> {
+        if let Some(h) = external_field_am {
+            self.plan.external_field = Some(h);
+        }
+        self.plan.mtj_circuit = Some(circ.clone());
+        self.can_snapshot_electrical = self.plan.mtj_transport.is_some();
+        self.backend.reconfigure_multilayer_mtj_circuit_v1(
+            circ,
+            external_field_am,
+            reset_lockin,
+            reset_reactive_state,
+            lockin_window_start_s,
+            lockin_window_end_s,
+            v_dc_baseline_v,
+        )
+    }
+
+    pub(crate) fn upload_flat_magnetization(&mut self, flat_m: &[[f64; 3]]) -> Result<(), RunError> {
+        let mut offset = 0usize;
+        for (layer_index, layer) in self.plan.layers.iter().enumerate() {
+            let count = layer.initial_magnetization.len();
+            let end = offset.checked_add(count).ok_or_else(|| RunError {
+                message: "CUDA persistent MTJ session magnetization slice overflow".to_string(),
+            })?;
+            let slice = flat_m.get(offset..end).ok_or_else(|| RunError {
+                message: format!(
+                    "CUDA persistent MTJ session magnetization length mismatch: expected at least {end}, got {}",
+                    flat_m.len()
+                ),
+            })?;
+            self.backend
+                .upload_layer_magnetization(layer_index as u32, slice)?;
+            offset = end;
+        }
+        if offset != flat_m.len() {
+            return Err(RunError {
+                message: format!(
+                    "CUDA persistent MTJ session magnetization length mismatch: expected {offset}, got {}",
+                    flat_m.len()
+                ),
+            });
+        }
+        if self.plan.enable_demag {
+            self.backend.refresh_multilayer_demag()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn step(&mut self, dt_s: f64, include_vortex: bool) -> Result<StepStats, RunError> {
+        let native_stats = self.backend.step(dt_s)?;
+        self.current_time_s = native_stats.time;
+        self.step_count = native_stats.step;
+        if self.plan.enable_demag {
+            self.stage_telemetry = Some(
+                self.backend
+                    .snapshot_multilayer_demag_stage_telemetry(self.plan.layers.len() as u64)?,
+            );
+        }
+        let magnet_refs: Vec<&str> = self.magnet_names.iter().map(String::as_str).collect();
+        let layer_scalars = self.backend.snapshot_multilayer_scalars(self.plan.layers.len())?;
+        let mut stats = make_step_stats_from_gpu_layer_scalars(
+            native_stats.step,
+            native_stats.time,
+            native_stats.dt,
+            native_stats.wall_time_ns,
+            native_stats.dt_suggested,
+            &magnet_refs,
+            &layer_scalars,
+            true,
+        );
+        let want_vortex = include_vortex && self.track_vortex;
+        if self.can_snapshot_electrical || want_vortex {
+            let (mtj_elec, vortex_core) = self
+                .backend
+                .snapshot_mtj_observables_v1(self.can_snapshot_electrical, want_vortex)?;
+            stats.mtj_electrical = mtj_elec;
+            stats.vortex_core = vortex_core;
+        }
+        Ok(stats)
+    }
+
+    pub(crate) fn snapshot_observables(&mut self, include_vortex: bool) -> Result<StepStats, RunError> {
+        let magnet_refs: Vec<&str> = self.magnet_names.iter().map(String::as_str).collect();
+        let layer_scalars = self.backend.snapshot_multilayer_scalars(self.plan.layers.len())?;
+        let mut stats = make_step_stats_from_gpu_layer_scalars(
+            self.step_count,
+            self.current_time_s,
+            0.0,
+            0,
+            None,
+            &magnet_refs,
+            &layer_scalars,
+            true,
+        );
+        let want_vortex = include_vortex && self.track_vortex;
+        if self.can_snapshot_electrical || want_vortex {
+            let (mtj_elec, vortex_core) = self
+                .backend
+                .snapshot_mtj_observables_v1(self.can_snapshot_electrical, want_vortex)?;
+            stats.mtj_electrical = mtj_elec;
+            stats.vortex_core = vortex_core;
+        }
+        Ok(stats)
+    }
+
+    pub(crate) fn per_layer_m_avg(&mut self) -> Result<std::collections::BTreeMap<String, [f64; 3]>, RunError> {
+        let layer_scalars = self.backend.snapshot_multilayer_scalars(self.plan.layers.len())?;
+        let mut map = std::collections::BTreeMap::new();
+        for (name, layer) in self.magnet_names.iter().zip(layer_scalars.iter()) {
+            map.insert(name.clone(), [layer.mx, layer.my, layer.mz]);
+        }
+        Ok(map)
+    }
+
+    pub(crate) fn get_electrical_detail(
+        &self,
+    ) -> Result<
+        (
+            fullmag_fdm_sys::fullmag_mtj_circuit_stage_state_v1,
+            fullmag_fdm_sys::fullmag_mtj_electrical_observables_v1,
+            fullmag_fdm_sys::fullmag_fdm_mtj_breakdown_info_v1,
+        ),
+        RunError,
+    > {
+        self.backend.get_multilayer_mtj_electrical_v1()
+    }
+
+    pub(crate) fn copy_layer_m_for_snapshot(
+        &mut self,
+        layer_index: usize,
+    ) -> Result<Vec<[f64; 3]>, RunError> {
+        let layer = self.plan.layers.get(layer_index).ok_or_else(|| RunError {
+            message: format!("CUDA snapshot layer_index {layer_index} out of range"),
+        })?;
+        let count = layer.initial_magnetization.len();
+        let m = self.backend.copy_layer_m(layer_index as u32, count)?;
+        self.transfer_counters
+            .record_observed_snapshot_d2h_vector(count);
+        self.transfer_counters.finish_host_snapshot();
+        Ok(m)
+    }
+
+    pub(crate) fn copy_final_m(&self) -> Result<Vec<[f64; 3]>, RunError> {
+        copy_native_multilayer_m(&self.backend, &self.plan)
+    }
+
+    pub(crate) fn provenance(&self) -> Result<ExecutionProvenance, RunError> {
+        device_resident_multilayer_provenance(
+            &self.plan,
+            self.device_info.clone(),
+            self.stage_telemetry.clone(),
+            self.transfer_counters,
+        )
+    }
 }
 
 fn snapshot_native_multilayer_observables(

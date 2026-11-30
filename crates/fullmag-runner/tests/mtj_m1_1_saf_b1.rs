@@ -312,7 +312,7 @@ fn make_b1_hysteresis_study(field_values_mt: Vec<f64>, use_direct_minimizer: boo
             max_steps: 12_000,
             applies_to: None,
             stop_criteria: None,
-            timestep_s: Some(1.0e-10),
+            timestep_s: Some(2.0e-12),
             max_pseudotime_s: None,
             max_physical_time_s: None,
             on_non_convergence: "continue_with_warning".to_string(),

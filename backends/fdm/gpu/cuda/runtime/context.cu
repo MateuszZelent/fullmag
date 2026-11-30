@@ -2504,6 +2504,7 @@ static bool free_multilayer_mtj(Context &ctx) {
 }
 
 static bool free_multilayer_plan_v2(Context &ctx) {
+    context_destroy_multilayer_mtj_observables(ctx);
     context_destroy_multilayer_mtj_transport_and_circuit(ctx);
     if (ctx.multilayer_bb_partials) cudaFree(ctx.multilayer_bb_partials);
     if (ctx.multilayer_bb_scalars) cudaFree(ctx.multilayer_bb_scalars);

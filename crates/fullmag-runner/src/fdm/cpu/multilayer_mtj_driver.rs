@@ -720,7 +720,7 @@ impl MultilayerMtjDriver {
     #[allow(dead_code)]
     pub(crate) fn electrical_snapshot(&self) -> Option<MtjCircuitStageSnapshot> {
         let out = self.last_transport_output.as_ref()?;
-        let r_p_ref = self.transport.r_p_stack_ref_ohm();
+        let r_p_ref = self.r_p_ref_ohm();
         let v_bd = self.transport.config().barriers[0].v_breakdown_v;
         if let Some(ref circuit) = self.circuit {
             Some(circuit.stage_snapshot(r_p_ref, out.joule_power_stack_w, v_bd))
@@ -789,7 +789,93 @@ impl MultilayerMtjDriver {
         })
     }
 
-    /// Reconfigure circuit parameters on a persistent session (M1.2C sweep seam).
+    /// Evaluate canonical M1.2C electrical & spin-diode observables from the latest accepted state.
+    pub(crate) fn evaluate_electrical_observables(
+        &self,
+    ) -> Option<fullmag_quantities::step_data::MtjElectricalObservablesRow> {
+        let snap = self.electrical_snapshot()?;
+        let obs = fullmag_engine::mtj_observables::evaluate_mtj_electrical_observables(&snap);
+        Some(crate::fdm::multilayer::mtj_electrical_row_from_engine(&obs))
+    }
+
+    /// Evaluate a zero-bias linear-conductance probe at the current magnetization (used by
+    /// `Hysteresis(record_electrical=true, dc_bias_current=0.0)` so `R(H)` / `G(H)` / `TMR(H)`
+    /// are exact without injecting nonzero current or modifying magnetization).
+    pub(crate) fn evaluate_zero_bias_probe(
+        &mut self,
+        mag_layers: &[MtjLayerView<'_>],
+        time_s: f64,
+    ) -> Result<fullmag_quantities::step_data::MtjElectricalObservablesRow, RunError> {
+        let out = self
+            .transport
+            .solve_at_voltage(mag_layers, 0.0, time_s)
+            .map_err(|e| RunError {
+                message: format!("MTJ zero-bias probe failed: {e}"),
+            })?;
+        let r_p_ref = self.r_p_ref_ohm();
+        let v_bd = self.transport.config().barriers[0].v_breakdown_v;
+        let r_series_ohm = self
+            .circuit
+            .as_ref()
+            .map_or(0.0, |c| match c.config().topology {
+                MtjCircuitTopology::FourTerminal => 0.0,
+                MtjCircuitTopology::TwoTerminalWithFieldLine
+                | MtjCircuitTopology::SeriesRectenna => c.config().r_series_ohm,
+            });
+        let r_intr = if out.g_mtj_s > 0.0 && out.g_mtj_s.is_finite() {
+            1.0 / out.g_mtj_s
+        } else {
+            f64::INFINITY
+        };
+        let r_mtj = r_intr + r_series_ohm;
+        let g_mtj = if r_mtj > 0.0 && r_mtj.is_finite() {
+            1.0 / r_mtj
+        } else {
+            0.0
+        };
+        let snap = MtjCircuitStageSnapshot {
+            time_s,
+            v_mtj_v: 0.0,
+            i_mtj_a: 0.0,
+            r_mtj_ohm: r_mtj,
+            g_mtj_s: g_mtj,
+            r_p_ref_ohm: r_p_ref,
+            r_series_ohm,
+            joule_power_w: 0.0,
+            max_barrier_voltage_v: 0.0,
+            v_breakdown_v: v_bd,
+            lockin_v_dc_acc: 0.0,
+            lockin_in_phase_acc: 0.0,
+            lockin_quad_acc: 0.0,
+            lockin_weight_s: 0.0,
+            rf_power_w: 0.0,
+            v_dc_baseline_v: 0.0,
+        };
+        let obs = fullmag_engine::mtj_observables::evaluate_mtj_electrical_observables(&snap);
+        Ok(crate::fdm::multilayer::mtj_electrical_row_from_engine(&obs))
+    }
+
+    pub(crate) fn last_breakdown(&self) -> MtjBreakdownInfo {
+        self.transport.last_breakdown()
+    }
+
+    pub(crate) fn r_p_ref_ohm(&self) -> f64 {
+        let r_series_ohm = self
+            .circuit
+            .as_ref()
+            .map_or(0.0, |c| match c.config().topology {
+                MtjCircuitTopology::FourTerminal => 0.0,
+                MtjCircuitTopology::TwoTerminalWithFieldLine
+                | MtjCircuitTopology::SeriesRectenna => c.config().r_series_ohm,
+            });
+        self.transport.r_p_stack_ref_ohm() + r_series_ohm
+    }
+
+    pub(crate) fn circuit_stage_state(&self) -> Option<MtjCircuitStageState> {
+        self.circuit.as_ref().map(|c| *c.accepted_state())
+    }
+
+    /// Reconfigure circuit parameters and lock-in window on a persistent session (M1.2C sweeps).
     #[allow(dead_code)]
     pub(crate) fn reconfigure_circuit(
         &mut self,
@@ -797,7 +883,31 @@ impl MultilayerMtjDriver {
         reset_lockin: bool,
         reset_reactive_state: bool,
     ) -> Result<(), RunError> {
-        let cfg = build_circuit_config(circ_ir);
+        self.reconfigure_circuit_with_window(
+            circ_ir,
+            reset_lockin,
+            reset_reactive_state,
+            0.0,
+            None,
+            0.0,
+        )
+    }
+
+    /// Reconfigure circuit parameters and explicit event-clipped lock-in window on a persistent
+    /// CPU session.
+    pub(crate) fn reconfigure_circuit_with_window(
+        &mut self,
+        circ_ir: &ResolvedFdmExternalCircuitIR,
+        reset_lockin: bool,
+        reset_reactive_state: bool,
+        lockin_window_start_s: f64,
+        lockin_window_end_s: Option<f64>,
+        v_dc_baseline_v: f64,
+    ) -> Result<(), RunError> {
+        let mut cfg = build_circuit_config(circ_ir);
+        cfg.lockin_window_start_s = lockin_window_start_s;
+        cfg.lockin_window_end_s = lockin_window_end_s;
+        cfg.v_dc_baseline_v = v_dc_baseline_v;
         self.dc_envelope = circ_ir.dc_envelope.clone();
         self.field_line_ext_current_a = circ_ir.field_line_ext_current_a.unwrap_or(0.0);
         self.field_line_ext_envelope = circ_ir.field_line_ext_envelope.clone();

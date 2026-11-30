@@ -2,7 +2,166 @@
 
 use crate::scalar_metrics::weighted_average_m_from_object_scalars;
 use crate::types::{StateObservables, StepStats};
-use fullmag_ir::IntegratorChoice;
+use fullmag_engine::mtj_observables::{
+    MtjElectricalObservables, VortexCoreObservables, VortexTrackerConfig,
+};
+use fullmag_ir::{FdmMultilayerPlanIR, IntegratorChoice, OutputIR};
+use fullmag_quantities::step_data::{MtjElectricalObservablesRow, VortexCoreObservablesRow};
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedVortexTrackerParams {
+    pub target_layer_index: usize,
+    pub config: VortexTrackerConfig,
+}
+
+pub(crate) fn resolve_vortex_tracker_params(
+    plan: &FdmMultilayerPlanIR,
+    runtime_metadata: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+) -> ResolvedVortexTrackerParams {
+    let mut target_layer_index = plan.layers.len().saturating_sub(1);
+    let mut config = VortexTrackerConfig::default();
+    if let Some(vortex_meta) = runtime_metadata.and_then(|meta| meta.get("vortex_diagnostics")) {
+        if let Some(target_id) = vortex_meta
+            .get("target_object_id")
+            .and_then(serde_json::Value::as_str)
+        {
+            if let Some(idx) = plan.layers.iter().position(|layer| {
+                layer.object_id == target_id || layer.magnet_name == target_id
+            }) {
+                target_layer_index = idx;
+            }
+        }
+        if let Some(v) = vortex_meta
+            .get("min_abs_mz")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
+        {
+            config.min_abs_mz = v;
+        }
+        if let Some(v) = vortex_meta
+            .get("weight_power")
+            .or_else(|| vortex_meta.get("centroid_exponent"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            config.weight_power = v;
+        }
+        if let Some(v) = vortex_meta
+            .get("chirality_r_in_m")
+            .or_else(|| vortex_meta.get("chirality_inner_radius"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        {
+            config.chirality_r_in_m = v;
+        }
+        if let Some(v) = vortex_meta
+            .get("local_energy_aperture_m")
+            .or_else(|| vortex_meta.get("aperture_radius"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            config.local_energy_aperture_m = v;
+        }
+    }
+    ResolvedVortexTrackerParams {
+        target_layer_index,
+        config,
+    }
+}
+
+pub(crate) fn outputs_request_vortex_core(outputs: &[OutputIR]) -> bool {
+    outputs.iter().any(|output| match output {
+        OutputIR::Scalar { name, .. }
+        | OutputIR::ScalarAuto { name, .. }
+        | OutputIR::ScalarResolvedAuto { name, .. } => name.starts_with("vortex_core_"),
+        _ => false,
+    })
+}
+
+pub(crate) fn mtj_electrical_row_from_engine(
+    obs: &MtjElectricalObservables,
+) -> MtjElectricalObservablesRow {
+    MtjElectricalObservablesRow {
+        mtj_resistance_ohm: obs.mtj_resistance_ohm,
+        mtj_conductance_s: obs.mtj_conductance_s,
+        mtj_voltage_v: obs.mtj_voltage_v,
+        mtj_current_a: obs.mtj_current_a,
+        mtj_tmr_ratio: obs.mtj_tmr_ratio,
+        mtj_joule_power_w: obs.mtj_joule_power_w,
+        mtj_breakdown_ratio: obs.mtj_breakdown_ratio,
+        spin_diode_rectified_voltage_v: obs.spin_diode_rectified_voltage_v,
+        spin_diode_in_phase_v: obs.spin_diode_in_phase_v,
+        spin_diode_quadrature_v: obs.spin_diode_quadrature_v,
+        spin_diode_sensitivity_v_per_w: obs.spin_diode_sensitivity_v_per_w,
+    }
+}
+
+pub(crate) fn vortex_core_row_from_engine(
+    obs: &VortexCoreObservables,
+) -> VortexCoreObservablesRow {
+    VortexCoreObservablesRow {
+        x_m: obs.x_m,
+        y_m: obs.y_m,
+        polarity: obs.polarity,
+        chirality: obs.chirality,
+        core_radius_m: obs.core_radius_m,
+        core_local_energy_j: obs.core_local_energy_j,
+        multi_core_detected: obs.multi_core_detected,
+    }
+}
+
+/// Compute a conservative Heun exchange/demag/anisotropy/interlayer CFL-safe timestep [s].
+pub(crate) fn compute_cfl_safe_heun_dt(plan: &FdmMultilayerPlanIR, dt_cap_s: f64) -> f64 {
+    let gamma = plan.gyromagnetic_ratio.abs().max(1.0e4);
+    let mut omega_max = 1.0_f64;
+    for layer in &plan.layers {
+        let ms = layer.material.saturation_magnetisation.abs().max(1.0);
+        let aex = layer.material.exchange_stiffness.abs();
+        let [nx, ny, nz] = layer.native_grid;
+        let [dx, dy, dz] = layer.native_cell_size;
+        let mut inv_h2 = 0.0;
+        if nx > 1 && dx > 0.0 {
+            inv_h2 += 1.0 / (dx * dx);
+        }
+        if ny > 1 && dy > 0.0 {
+            inv_h2 += 1.0 / (dy * dy);
+        }
+        if nz > 1 && dz > 0.0 {
+            inv_h2 += 1.0 / (dz * dz);
+        }
+        let h_ex_max = (4.0 * aex) / (fullmag_engine::MU0 * ms) * inv_h2;
+        let h_demag_max = if plan.enable_demag { ms } else { 0.0 };
+        let h_ani_max = (2.0 * layer.material.uniaxial_anisotropy_ku1.unwrap_or(0.0).abs())
+            / (fullmag_engine::MU0 * ms);
+        let h_ext_max = plan.external_field.map_or(0.0, |h| {
+            (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt()
+        });
+        let alpha = layer.material.damping.abs();
+        let h_tot = h_ex_max + h_demag_max + h_ani_max + h_ext_max;
+        omega_max = omega_max.max(gamma * (1.0 + alpha) * h_tot);
+    }
+    for iec in &plan.interlayer_couplings {
+        let j_eff = iec.j1_j_per_m2.abs() + 2.0 * iec.j2_j_per_m2.abs();
+        for &li in &[iec.lower_layer_index as usize, iec.upper_layer_index as usize] {
+            if let Some(layer) = plan.layers.get(li) {
+                let ms = layer.material.saturation_magnetisation.abs().max(1.0);
+                let dz = layer.native_cell_size[2].max(1.0e-12);
+                let h_ie = j_eff / (fullmag_engine::MU0 * ms * dz);
+                omega_max = omega_max.max(gamma * (1.0 + layer.material.damping.abs()) * h_ie);
+            }
+        }
+    }
+    for eb in &plan.exchange_bias_interfaces {
+        if let Some(layer) = plan.layers.get(eb.target_layer_index as usize) {
+            let ms = layer.material.saturation_magnetisation.abs().max(1.0);
+            let dz = layer.native_cell_size[2].max(1.0e-12);
+            let h_eb = (eb.j_eb_j_per_m2.abs() + 2.0 * eb.k_rot_j_per_m2.abs())
+                / (fullmag_engine::MU0 * ms * dz);
+            omega_max = omega_max.max(gamma * (1.0 + layer.material.damping.abs()) * h_eb);
+        }
+    }
+    (0.25 / omega_max).clamp(1.0e-15, dt_cap_s.max(1.0e-15))
+}
 
 pub(crate) type MultilayerVectorState = Vec<Vec<[f64; 3]>>;
 

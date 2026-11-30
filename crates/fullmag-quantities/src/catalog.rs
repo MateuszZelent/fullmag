@@ -1208,7 +1208,7 @@ const CATALOG: [QuantitySpec; 69] = [
     QuantitySpec {
         id: QuantityId::MtjResistance,
         label: "MTJ Resistance",
-        description: "Instantaneous two-terminal MTJ resistance",
+        description: "Instantaneous MTJ terminal resistance (R_4T in four-terminal or R_2T = R_4T + R_series)",
         shape: QuantityShape::GlobalScalar,
         unit: "Ohm",
         interactive_preview: false,
@@ -1229,7 +1229,7 @@ const CATALOG: [QuantitySpec; 69] = [
     QuantitySpec {
         id: QuantityId::MtjConductance,
         label: "MTJ Conductance",
-        description: "Instantaneous two-terminal MTJ conductance",
+        description: "Instantaneous intrinsic MTJ junction conductance",
         shape: QuantityShape::GlobalScalar,
         unit: "S",
         interactive_preview: false,
@@ -1250,7 +1250,7 @@ const CATALOG: [QuantitySpec; 69] = [
     QuantitySpec {
         id: QuantityId::MtjVoltage,
         label: "MTJ Voltage",
-        description: "Instantaneous MTJ junction voltage drop",
+        description: "Instantaneous MTJ sense-node terminal voltage (V_junc in 4T or V_node in 2T)",
         shape: QuantityShape::GlobalScalar,
         unit: "V",
         interactive_preview: false,
@@ -1439,15 +1439,15 @@ const CATALOG: [QuantitySpec; 69] = [
     QuantitySpec {
         id: QuantityId::VortexCoreState,
         label: "Vortex Core State",
-        description: "Tracked vortex core summary state",
+        description: "Online polarity-agnostic vortex core record (x_m, y_m, P, C, core_radius_m)",
         shape: QuantityShape::GlobalScalar,
-        unit: "1",
+        unit: "m,m,1,1,m",
         interactive_preview: false,
         cached_preview: false,
         quick_access_label: Some("Core"),
         scalar_metric_key: Some("vortex_core_state"),
         ui_exposed: false,
-        n_comp: 1,
+        n_comp: 5,
         location: QuantityLocation::Global,
         domain: QuantityDomain::MagneticOnly,
         normalization_hint: NormalizationHint::None,
@@ -1724,5 +1724,82 @@ mod tests {
         assert!(materialized.contains(&"spin_potential"));
         assert!(materialized.contains(&"spin_current_tensor"));
         assert!(!materialized.contains(&"E_total"));
+    }
+
+    #[test]
+    fn mtj_electrical_spin_diode_and_vortex_quantities_are_canonical() {
+        let expected = [
+            ("mtj_resistance", QuantityId::MtjResistance, "Ohm", 1, "mtj_resistance"),
+            ("mtj_conductance", QuantityId::MtjConductance, "S", 1, "mtj_conductance"),
+            ("mtj_voltage", QuantityId::MtjVoltage, "V", 1, "mtj_voltage"),
+            ("mtj_current", QuantityId::MtjCurrent, "A", 1, "mtj_current"),
+            ("mtj_tmr", QuantityId::MtjTmr, "1", 1, "mtj_tmr"),
+            ("mtj_joule_power", QuantityId::MtjJoulePower, "W", 1, "mtj_joule_power"),
+            (
+                "mtj_breakdown_ratio",
+                QuantityId::MtjBreakdownRatio,
+                "1",
+                1,
+                "mtj_breakdown_ratio",
+            ),
+            (
+                "spin_diode_rectified_voltage",
+                QuantityId::SpinDiodeRectifiedVoltage,
+                "V",
+                1,
+                "spin_diode_rectified_voltage",
+            ),
+            (
+                "spin_diode_in_phase",
+                QuantityId::SpinDiodeInPhase,
+                "V",
+                1,
+                "spin_diode_in_phase",
+            ),
+            (
+                "spin_diode_quadrature",
+                QuantityId::SpinDiodeQuadrature,
+                "V",
+                1,
+                "spin_diode_quadrature",
+            ),
+            (
+                "spin_diode_sensitivity",
+                QuantityId::SpinDiodeSensitivity,
+                "V/W",
+                1,
+                "spin_diode_sensitivity",
+            ),
+            (
+                "vortex_core_state",
+                QuantityId::VortexCoreState,
+                "m,m,1,1,m",
+                5,
+                "vortex_core_state",
+            ),
+            (
+                "vortex_core_local_energy",
+                QuantityId::VortexCoreLocalEnergy,
+                "J",
+                1,
+                "vortex_core_local_energy",
+            ),
+        ];
+
+        for (id, quantity_id, unit, n_comp, metric_key) in expected {
+            assert_eq!(
+                normalize_quantity_id(id).expect("known MTJ quantity"),
+                quantity_id
+            );
+            let spec = quantity_spec(id).expect("MTJ quantity should be catalogued");
+            assert_eq!(spec.id, quantity_id);
+            assert_eq!(spec.shape, QuantityShape::GlobalScalar);
+            assert_eq!(spec.unit, unit);
+            assert_eq!(spec.n_comp, n_comp);
+            assert_eq!(spec.scalar_metric_key, Some(metric_key));
+            assert_eq!(spec.location, QuantityLocation::Global);
+            assert!(spec.supports_history);
+            assert!(spec.supports_export);
+        }
     }
 }

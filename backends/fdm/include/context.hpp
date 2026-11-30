@@ -275,6 +275,7 @@ struct DeviceMultilayerMtjIpmaInterface {
 struct MultilayerMtjTransportState;
 struct MultilayerMtjCircuitState;
 struct MultilayerMtjOerstedState;
+struct MultilayerMtjObservablesState;
 
 struct MtjDeviceObservableView {
     const fullmag_mtj_circuit_stage_state_v1 *d_circuit_stage_state = nullptr;
@@ -1112,6 +1113,7 @@ struct Context {
     MultilayerMtjTransportState *mtj_transport = nullptr;
     MultilayerMtjCircuitState *mtj_circuit = nullptr;
     MultilayerMtjOerstedState *mtj_oersted = nullptr;
+    MultilayerMtjObservablesState *mtj_observables = nullptr;
 
     // Cooperative interrupt hook for interactive control-plane.
     fullmag_fdm_interrupt_poll_fn interrupt_poll = nullptr;
@@ -3572,6 +3574,18 @@ bool context_configure_multilayer_mtj_oersted_v1(
     const fullmag_fdm_mtj_transport_stack_desc_v1 &desc);
 void context_destroy_multilayer_mtj_oersted(Context &ctx);
 bool launch_multilayer_oersted_fp64(Context &ctx);
+
+/// Slice M1.2C device-resident MTJ electrical & vortex core observable reductions.
+bool context_configure_multilayer_mtj_observables_v1(
+    Context &ctx,
+    const fullmag_mtj_vortex_tracker_config_v1 *config,
+    bool &out_abi_error);
+bool context_mtj_observables_vortex_enabled(const Context &ctx);
+bool context_snapshot_multilayer_mtj_observables_v1(
+    Context &ctx,
+    fullmag_mtj_electrical_observables_v1 *out_electrical,
+    fullmag_vortex_core_state_v1 *out_vortex);
+void context_destroy_multilayer_mtj_observables(Context &ctx);
 
 /// Populate only H_demag for the current state without advancing time.
 bool context_refresh_demag_observable(Context &ctx);

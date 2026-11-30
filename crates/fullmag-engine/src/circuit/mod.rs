@@ -591,37 +591,38 @@ impl ExternalCircuitDae {
         }
 
         // Advance ideal bias-tee cycle-synchronous update (`1030` §2.4 Eq. 91-97).
+        // Track per-cycle elapsed time (`self.cycle_weight_s`, reset to 0 each cycle) identically
+        // to `backends/fdm/core/circuit_network.hpp` so cumulative FP64 time summation drift never
+        // delays a cycle boundary update relative to GPU.
         let mut cycle_macro_jump = false;
         if self.config.rf_enabled
             && self.config.is_ideal_bias_tee()
             && self.config.rf_frequency_hz > 0.0
-            && t_next_s > prev_time
+            && dt_step_s > 0.0
         {
             let period = 1.0 / self.config.rf_frequency_hz;
-            let mut seg_t0 = prev_time;
             let mut seg_vn0 = prev_v_node;
             let mut seg_it0 = prev_i_tot;
-            let dt_full = t_next_s - prev_time;
+            let mut rem_dt = dt_step_s;
+            let dv_dt = (res.v_node_v - prev_v_node) / dt_step_s;
+            let di_dt = (res.i_tot_a - prev_i_tot) / dt_step_s;
 
-            while seg_t0 < t_next_s {
-                let cycle_end = self.cycle_start_time_s + period;
-                let seg_t1 = t_next_s.min(cycle_end);
-                let frac = (seg_t1 - prev_time) / dt_full;
-                let seg_vn1 = prev_v_node + frac * (res.v_node_v - prev_v_node);
-                let seg_it1 = prev_i_tot + frac * (res.i_tot_a - prev_i_tot);
-                let seg_dt = seg_t1 - seg_t0;
-                if seg_dt > 0.0 {
-                    self.cycle_v_node_acc += 0.5 * (seg_vn0 + seg_vn1) * seg_dt;
-                    self.cycle_i_tot_acc += 0.5 * (seg_it0 + seg_it1) * seg_dt;
-                    self.cycle_weight_s += seg_dt;
-                }
-                seg_t0 = seg_t1;
-                seg_vn0 = seg_vn1;
-                seg_it0 = seg_it1;
-
-                if seg_t1 >= cycle_end - 1.0e-15 * period && self.cycle_weight_s > 0.0 {
-                    let v_dc = self.cycle_v_node_acc / self.cycle_weight_s;
-                    let i_tot_avg = self.cycle_i_tot_acc / self.cycle_weight_s;
+            while rem_dt > 0.0 {
+                let to_end = period - self.cycle_weight_s;
+                // Use a 1e-12 * period snap tolerance so N ~ 100..2000 fixed-dt additions
+                // (`sum(dt)` drifting by a few 1e-15 * period in FP64) still trigger the
+                // cycle-synchronous bias-tee update on the exact boundary step rather than
+                // slipping one step late into the next cycle / lock-in window.
+                if rem_dt >= to_end - 1.0e-12 * period {
+                    let step_part = if to_end > 0.0 { rem_dt.min(to_end) } else { 0.0 };
+                    let seg_vn1 = seg_vn0 + dv_dt * step_part;
+                    let seg_it1 = seg_it0 + di_dt * step_part;
+                    self.cycle_v_node_acc += 0.5 * (seg_vn0 + seg_vn1) * step_part;
+                    self.cycle_i_tot_acc += 0.5 * (seg_it0 + seg_it1) * step_part;
+                    let cycle_weight = self.cycle_weight_s + step_part;
+                    let denom = if cycle_weight > 0.0 { cycle_weight } else { period };
+                    let v_dc = self.cycle_v_node_acc / denom;
+                    let i_tot_avg = self.cycle_i_tot_acc / denom;
                     let old_vc = res.state.v_c_bias_tee_v;
                     let old_idc = res.state.i_l_bias_tee_a;
                     // Exact Newton / quasi-linear DC-blocking update driving <I_rf> = <I_tot> - I_dc -> 0:
@@ -685,10 +686,23 @@ impl ExternalCircuitDae {
                     if (new_vc - old_vc).abs() > 1.0e-3 {
                         cycle_macro_jump = true;
                     }
-                    self.cycle_start_time_s = cycle_end;
+                    self.cycle_start_time_s += period;
                     self.cycle_v_node_acc = 0.0;
                     self.cycle_i_tot_acc = 0.0;
                     self.cycle_weight_s = 0.0;
+                    seg_vn0 = seg_vn1;
+                    seg_it0 = seg_it1;
+                    rem_dt -= step_part;
+                    if step_part <= 0.0 {
+                        break;
+                    }
+                } else {
+                    let seg_vn1 = seg_vn0 + dv_dt * rem_dt;
+                    let seg_it1 = seg_it0 + di_dt * rem_dt;
+                    self.cycle_v_node_acc += 0.5 * (seg_vn0 + seg_vn1) * rem_dt;
+                    self.cycle_i_tot_acc += 0.5 * (seg_it0 + seg_it1) * rem_dt;
+                    self.cycle_weight_s += rem_dt;
+                    rem_dt = 0.0;
                 }
             }
         }
@@ -915,8 +929,10 @@ impl ExternalCircuitDae {
     {
         for iter in 0..self.config.newton_max_iters {
             let ev = self.eval_system(*y, 0.0, dc_multiplier, true, eval_mtj)?;
+            let row1_is_current = ev.mass[1] == 0.0 && ev.jac_f[1][0] == 0.0;
             let res = [-ev.rhs_f[0], -ev.rhs_f[1], -ev.rhs_f[2], -ev.rhs_f[3]];
-            let max_res = scaled_residual_inf(&res, *y, *y, [0.0; 4], 0.0, 0.0, ev.i_mtj_a);
+            let max_res =
+                scaled_residual_inf(&res, *y, *y, [0.0; 4], 0.0, 0.0, ev.i_mtj_a, row1_is_current);
             if max_res <= 1.0e-12 {
                 return Ok((iter, ev));
             }
@@ -946,9 +962,33 @@ impl ExternalCircuitDae {
                             -cand_ev.rhs_f[2],
                             -cand_ev.rhs_f[3],
                         ];
-                        let cand_norm =
-                            scaled_residual_inf(&cand_res, cand, cand, [0.0; 4], 0.0, 0.0, cand_ev.i_mtj_a);
-                        if cand_norm < max_res || cand_norm <= 1.0e-12 {
+                        // Compare `res` and `cand_res` in the shared symmetric metric
+                        // `max(scale(y), scale(cand))` so neither growing from 0 nor shrinking to 0
+                        // can invert Newton descent during backtracking.
+                        let (base_in_shared, cand_in_shared) = scaled_residual_inf_pair(
+                            &res,
+                            &cand_res,
+                            *y,
+                            cand,
+                            *y,
+                            [0.0; 4],
+                            0.0,
+                            0.0,
+                            ev.i_mtj_a,
+                            cand_ev.i_mtj_a,
+                            row1_is_current,
+                        );
+                        let cand_norm = scaled_residual_inf(
+                            &cand_res,
+                            cand,
+                            cand,
+                            [0.0; 4],
+                            0.0,
+                            0.0,
+                            cand_ev.i_mtj_a,
+                            row1_is_current,
+                        );
+                        if cand_in_shared < base_in_shared || cand_norm <= 1.0e-12 {
                             *y = cand;
                             accepted = true;
                             if (alpha * delta[0]).abs() <= self.config.newton_tol_v
@@ -1069,8 +1109,18 @@ impl ExternalCircuitDae {
 
         for iter in 0..self.config.newton_max_iters {
             let ev = self.eval_system(y, v_s, dc_multiplier, false, eval_mtj)?;
+            let row1_is_current = ev.mass[1] == 0.0 && ev.jac_f[1][0] == 0.0;
             let (res, jac) = build_residual_and_jac(y, &ev);
-            let res_inf = scaled_residual_inf(&res, y, y_n, ev.mass, dt_stage_s, v_s, ev.i_mtj_a);
+            let res_inf = scaled_residual_inf(
+                &res,
+                y,
+                y_n,
+                ev.mass,
+                dt_stage_s,
+                v_s,
+                ev.i_mtj_a,
+                row1_is_current,
+            );
             if res_inf <= 1.0e-12 {
                 final_ev = Some(ev);
                 final_res = res_inf;
@@ -1091,6 +1141,22 @@ impl ExternalCircuitDae {
                 ];
                 if let Ok(cand_ev) = self.eval_system(cand, v_s, dc_multiplier, false, eval_mtj) {
                     let (cand_res, _) = build_residual_and_jac(cand, &cand_ev);
+                    // Compare `res` and `cand_res` in the shared symmetric metric
+                    // `max(scale(y), scale(cand))` so neither growing from 0 nor shrinking to 0
+                    // can invert Newton descent during backtracking.
+                    let (base_in_shared, cand_in_shared) = scaled_residual_inf_pair(
+                        &res,
+                        &cand_res,
+                        y,
+                        cand,
+                        y_n,
+                        ev.mass,
+                        dt_stage_s,
+                        v_s,
+                        ev.i_mtj_a,
+                        cand_ev.i_mtj_a,
+                        row1_is_current,
+                    );
                     let cand_inf = scaled_residual_inf(
                         &cand_res,
                         cand,
@@ -1099,8 +1165,9 @@ impl ExternalCircuitDae {
                         dt_stage_s,
                         v_s,
                         cand_ev.i_mtj_a,
+                        row1_is_current,
                     );
-                    if cand_inf < res_inf || cand_inf <= 1.0e-12 {
+                    if cand_in_shared < base_in_shared || cand_inf <= 1.0e-12 {
                         y = cand;
                         accepted = true;
                         if (alpha * delta[0]).abs() <= self.config.newton_tol_v
@@ -1133,8 +1200,17 @@ impl ExternalCircuitDae {
             None => {
                 let ev = self.eval_system(y, v_s, dc_multiplier, false, eval_mtj)?;
                 let (res, _) = build_residual_and_jac(y, &ev);
-                let res_inf =
-                    scaled_residual_inf(&res, y, y_n, ev.mass, dt_stage_s, v_s, ev.i_mtj_a);
+                let row1_is_current = ev.mass[1] == 0.0 && ev.jac_f[1][0] == 0.0;
+                let res_inf = scaled_residual_inf(
+                    &res,
+                    y,
+                    y_n,
+                    ev.mass,
+                    dt_stage_s,
+                    v_s,
+                    ev.i_mtj_a,
+                    row1_is_current,
+                );
                 if res_inf > 1.0e-12 {
                     return Err(EngineError::with_code(
                         EngineErrorCode::NonConvergence,
@@ -1185,6 +1261,59 @@ impl ExternalCircuitDae {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
+fn scaled_residual_inf_pair(
+    res_a: &[f64; 4],
+    res_b: &[f64; 4],
+    y_a: [f64; 4],
+    y_b: [f64; 4],
+    y_n: [f64; 4],
+    mass: [f64; 4],
+    dt_stage_s: f64,
+    v_s: f64,
+    i_mtj_a: f64,
+    i_mtj_b: f64,
+    row1_is_current: bool,
+) -> (f64, f64) {
+    let scale_i = i_mtj_a
+        .abs()
+        .max(i_mtj_b.abs())
+        .max(y_a[1].abs())
+        .max(y_b[1].abs())
+        .max(y_a[3].abs())
+        .max(y_b[3].abs())
+        .max(1.0e-6);
+    let scale_v = v_s
+        .abs()
+        .max(y_a[0].abs())
+        .max(y_b[0].abs())
+        .max(y_a[2].abs())
+        .max(y_b[2].abs())
+        .max(1.0e-3);
+    let row1_scale = if row1_is_current { scale_i } else { scale_v };
+    let base_scales = [scale_i, row1_scale, scale_i.max(scale_v), scale_v.max(scale_i)];
+    let state_scales = [
+        y_a[0].abs().max(y_b[0].abs()).max(y_n[0].abs()).max(scale_v),
+        y_a[1].abs().max(y_b[1].abs()).max(y_n[1].abs()).max(scale_i),
+        y_a[2].abs().max(y_b[2].abs()).max(y_n[2].abs()).max(scale_v),
+        y_a[3].abs().max(y_b[3].abs()).max(y_n[3].abs()).max(scale_i),
+    ];
+    let mut max_a = 0.0_f64;
+    let mut max_b = 0.0_f64;
+    for i in 0..4 {
+        let mut scale = base_scales[i];
+        if dt_stage_s > 0.0 && mass[i] > 0.0 {
+            let inv_dt = mass[i] / dt_stage_s;
+            scale = scale.max(inv_dt * state_scales[i]);
+        }
+        max_a = max_a.max(res_a[i].abs() / scale);
+        max_b = max_b.max(res_b[i].abs() / scale);
+    }
+    (max_a, max_b)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn scaled_residual_inf(
     res: &[f64; 4],
     y: [f64; 4],
@@ -1193,10 +1322,12 @@ fn scaled_residual_inf(
     dt_stage_s: f64,
     v_s: f64,
     i_mtj: f64,
+    row1_is_current: bool,
 ) -> f64 {
     let scale_i = i_mtj.abs().max(y[1].abs()).max(y[3].abs()).max(1.0e-6);
     let scale_v = v_s.abs().max(y[0].abs()).max(y[2].abs()).max(1.0e-3);
-    let base_scales = [scale_i, scale_v, scale_i.max(scale_v), scale_v.max(scale_i)];
+    let row1_scale = if row1_is_current { scale_i } else { scale_v };
+    let base_scales = [scale_i, row1_scale, scale_i.max(scale_v), scale_v.max(scale_i)];
     let state_scales = [
         y[0].abs().max(y_n[0].abs()).max(scale_v),
         y[1].abs().max(y_n[1].abs()).max(scale_i),

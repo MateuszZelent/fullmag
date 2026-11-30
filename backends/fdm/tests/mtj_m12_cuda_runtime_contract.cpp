@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -543,6 +544,14 @@ void run_nonlinear_bdr_v_half_cuda_contract() {
     check(fullmag_fdm_backend_set_multilayer_mtj_circuit_v1(handle, &circ_desc) == FULLMAG_FDM_OK,
           "nonlinear circuit attach failed");
 
+    // Configure electrical-only MTJ observables before step 0.
+    fullmag_mtj_vortex_tracker_config_v1 obs_cfg{};
+    obs_cfg.prefix = make_prefix(sizeof(obs_cfg), 0);
+    obs_cfg.target_layer_index = 1;
+    obs_cfg.enabled = 0;
+    check(fullmag_fdm_backend_configure_mtj_observables_v1(handle, &obs_cfg) == FULLMAG_FDM_OK,
+          "configure_mtj_observables_v1 (electrical-only) failed", handle);
+
     fullmag_fdm_step_stats stats{};
     check(fullmag_fdm_backend_step(handle, 1.0e-13, &stats) == FULLMAG_FDM_OK,
           "nonlinear BDR + v_half RK4 step failed");
@@ -552,6 +561,27 @@ void run_nonlinear_bdr_v_half_cuda_contract() {
     check(fullmag_fdm_backend_get_multilayer_mtj_electrical_v1(
               handle, &st, &obs, nullptr) == FULLMAG_FDM_OK,
           "nonlinear electrical query failed");
+
+    // Verify device-resident snapshot_mtj_observables_v1 matches get_multilayer_mtj_electrical_v1 bit-for-bit.
+    fullmag_mtj_electrical_observables_v1 obs_snap{};
+    check(fullmag_fdm_backend_snapshot_mtj_observables_v1(
+              handle, &obs_snap, nullptr) == FULLMAG_FDM_OK,
+          "snapshot_mtj_observables_v1 (electrical) failed", handle);
+    check_close(obs_snap.time_s, obs.time_s, 0.0, "snapshot time_s parity");
+    check_close(obs_snap.mtj_resistance_ohm, obs.mtj_resistance_ohm, 0.0, "snapshot R parity");
+    check_close(obs_snap.mtj_conductance_s, obs.mtj_conductance_s, 0.0, "snapshot G parity");
+    check_close(obs_snap.mtj_voltage_v, obs.mtj_voltage_v, 0.0, "snapshot V parity");
+    check_close(obs_snap.mtj_current_a, obs.mtj_current_a, 0.0, "snapshot I parity");
+    check_close(obs_snap.mtj_tmr_ratio, obs.mtj_tmr_ratio, 0.0, "snapshot TMR parity");
+    check_close(obs_snap.mtj_joule_power_w, obs.mtj_joule_power_w, 1.0e-15 * std::fabs(obs.mtj_joule_power_w) + 1.0e-30,
+                "snapshot Joule power parity");
+    check_close(obs_snap.mtj_breakdown_ratio, obs.mtj_breakdown_ratio, 0.0, "snapshot breakdown parity");
+
+    // Requesting vortex snapshot when enabled == 0 must fail closed.
+    fullmag_vortex_core_state_v1 vortex_unused{};
+    check(fullmag_fdm_backend_snapshot_mtj_observables_v1(
+              handle, nullptr, &vortex_unused) == FULLMAG_FDM_ERR_INVALID,
+          "snapshot vortex when disabled must fail closed");
 
     // Verify exact 1D nonlinear KVL: V_src == DeltaPhi + I * (R_metal_total + R_s)
     const double v_b = st.max_barrier_voltage_v;
@@ -582,6 +612,471 @@ void run_nonlinear_bdr_v_half_cuda_contract() {
     fullmag_fdm_backend_destroy(handle);
 }
 
+struct CpuVortexRef {
+    double x_m;
+    double y_m;
+    int32_t polarity;
+    int32_t chirality;
+    double core_radius_m;
+    double core_local_energy_j;
+    bool multi_core;
+};
+
+CpuVortexRef compute_cpu_vortex_reference(
+    const std::vector<double> &m_xyz,
+    const std::vector<uint8_t> &mask,
+    const std::vector<double> &h_ex_xyz,
+    uint32_t nx,
+    uint32_t ny,
+    uint32_t nz,
+    double dx,
+    double dy,
+    double dz,
+    double origin_x,
+    double origin_y,
+    double ms,
+    double ku1,
+    double ku2,
+    const double h_ext[3],
+    double min_abs_mz,
+    double weight_power,
+    double r_in,
+    double r_ap)
+{
+    const uint64_t n_cells = static_cast<uint64_t>(nx) * ny * nz;
+    double peak_abs = -1.0;
+    double peak_mz = 0.0;
+    for (uint64_t i = 0; i < n_cells; ++i) {
+        if (!mask.empty() && mask[i] == 0u) continue;
+        const double mz = m_xyz[3 * i + 2];
+        const double amz = std::fabs(mz);
+        if (amz > peak_abs) {
+            peak_abs = amz;
+            peak_mz = mz;
+        }
+    }
+    if (!std::isfinite(peak_abs) || peak_abs < min_abs_mz || peak_abs < 1.0e-30) {
+        const double qnan = std::numeric_limits<double>::quiet_NaN();
+        return CpuVortexRef{qnan, qnan, 0, 0, qnan, qnan, false};
+    }
+
+    const int32_t polarity = (peak_mz > 0.0) ? 1 : -1;
+    const double pol_f = static_cast<double>(polarity);
+    double sum_w = 0.0;
+    double sum_wx = 0.0;
+    double sum_wy = 0.0;
+    for (uint32_t iz = 0; iz < nz; ++iz) {
+        for (uint32_t iy = 0; iy < ny; ++iy) {
+            const double y = origin_y + (static_cast<double>(iy) + 0.5) * dy;
+            for (uint32_t ix = 0; ix < nx; ++ix) {
+                const uint64_t idx = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
+                if (!mask.empty() && mask[idx] == 0u) continue;
+                const double pmz = pol_f * m_xyz[3 * idx + 2];
+                if (pmz > 0.0) {
+                    const double x = origin_x + (static_cast<double>(ix) + 0.5) * dx;
+                    const double w = std::pow(pmz, weight_power);
+                    sum_w += w;
+                    sum_wx += w * x;
+                    sum_wy += w * y;
+                }
+            }
+        }
+    }
+    const double xc = sum_wx / sum_w;
+    const double yc = sum_wy / sum_w;
+
+    const double vol = dx * dy * dz;
+    const double w_mag = kMu0 * ms * vol;
+    double sum_w_r2 = 0.0;
+    double circ_num = 0.0;
+    double circ_den = 0.0;
+    double e_core = 0.0;
+    for (uint32_t iz = 0; iz < nz; ++iz) {
+        for (uint32_t iy = 0; iy < ny; ++iy) {
+            const double y = origin_y + (static_cast<double>(iy) + 0.5) * dy;
+            const double dy_c = y - yc;
+            for (uint32_t ix = 0; ix < nx; ++ix) {
+                const uint64_t idx = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
+                if (!mask.empty() && mask[idx] == 0u) continue;
+                const double x = origin_x + (static_cast<double>(ix) + 0.5) * dx;
+                const double dx_c = x - xc;
+                const double r_sq = dx_c * dx_c + dy_c * dy_c;
+                const double mx = m_xyz[3 * idx + 0];
+                const double my = m_xyz[3 * idx + 1];
+                const double mz = m_xyz[3 * idx + 2];
+                const double pmz = pol_f * mz;
+                if (pmz > 0.0) {
+                    sum_w_r2 += std::pow(pmz, weight_power) * r_sq;
+                }
+                if (r_sq >= r_in * r_in) {
+                    const double r = std::sqrt(r_sq);
+                    circ_num += dx_c * my - dy_c * mx;
+                    circ_den += r * std::hypot(mx, my);
+                }
+                if (r_sq <= r_ap * r_ap) {
+                    const double hx = h_ex_xyz[3 * idx + 0];
+                    const double hy = h_ex_xyz[3 * idx + 1];
+                    const double hz = h_ex_xyz[3 * idx + 2];
+                    double cell_e = -0.5 * w_mag * (mx * hx + my * hy + mz * hz);
+                    cell_e += -w_mag * (mx * h_ext[0] + my * h_ext[1] + mz * h_ext[2]);
+                    const double a2 = mz * mz;
+                    cell_e += -vol * (ku1 * a2 + ku2 * a2 * a2);
+                    e_core += cell_e;
+                }
+            }
+        }
+    }
+    const double r_core = std::sqrt(std::fmax(0.0, sum_w_r2 / sum_w));
+    const double c_raw = (circ_den > 1.0e-30) ? (circ_num / circ_den) : 0.0;
+    const int32_t chirality = (c_raw > 0.0) ? 1 : ((c_raw < 0.0) ? -1 : 0);
+
+    const double excl_r = std::fmax(3.0 * r_core, 2.0 * r_in);
+    const double excl_r_sq = excl_r * excl_r;
+    bool multi_core = false;
+    for (uint32_t iz = 0; iz < nz && !multi_core; ++iz) {
+        for (uint32_t iy = 0; iy < ny && !multi_core; ++iy) {
+            const double y = origin_y + (static_cast<double>(iy) + 0.5) * dy;
+            const double dy_c = y - yc;
+            for (uint32_t ix = 0; ix < nx; ++ix) {
+                const uint64_t idx = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
+                if (!mask.empty() && mask[idx] == 0u) continue;
+                const double x = origin_x + (static_cast<double>(ix) + 0.5) * dx;
+                const double dx_c = x - xc;
+                if (dx_c * dx_c + dy_c * dy_c > excl_r_sq &&
+                    std::fabs(m_xyz[3 * idx + 2]) >= min_abs_mz) {
+                    multi_core = true;
+                    break;
+                }
+            }
+        }
+    }
+    return CpuVortexRef{xc, yc, polarity, chirality, r_core, e_core, multi_core};
+}
+
+void build_vortex_disk_state(
+    uint32_t nx,
+    uint32_t ny,
+    uint32_t nz,
+    double dx,
+    double dy,
+    double disk_radius_m,
+    double core_x_m,
+    double core_y_m,
+    double core_width_m,
+    int32_t polarity,
+    int32_t chirality,
+    double edge_mz_cant,
+    std::vector<double> &out_m_xyz,
+    std::vector<uint8_t> &out_mask)
+{
+    const uint64_t n_cells = static_cast<uint64_t>(nx) * ny * nz;
+    const double origin_x = -0.5 * static_cast<double>(nx) * dx;
+    const double origin_y = -0.5 * static_cast<double>(ny) * dy;
+    out_m_xyz.assign(n_cells * 3u, 0.0);
+    out_mask.assign(n_cells, 0u);
+    const double pol = static_cast<double>(polarity);
+    const double chir = static_cast<double>(chirality);
+
+    for (uint32_t iz = 0; iz < nz; ++iz) {
+        for (uint32_t iy = 0; iy < ny; ++iy) {
+            const double y = origin_y + (static_cast<double>(iy) + 0.5) * dy;
+            for (uint32_t ix = 0; ix < nx; ++ix) {
+                const double x = origin_x + (static_cast<double>(ix) + 0.5) * dx;
+                const uint64_t idx = (static_cast<uint64_t>(iz) * ny + iy) * nx + ix;
+                if (x * x + y * y > disk_radius_m * disk_radius_m) {
+                    out_m_xyz[3 * idx + 0] = 1.0;
+                    continue;
+                }
+                out_mask[idx] = 1u;
+                const double rx = x - core_x_m;
+                const double ry = y - core_y_m;
+                const double r = std::hypot(rx, ry);
+                const double u = r / core_width_m;
+                double mz = pol * std::exp(-u * u) + edge_mz_cant;
+                if (mz > 0.999999999) mz = 0.999999999;
+                if (mz < -0.999999999) mz = -0.999999999;
+                const double mp = std::sqrt(std::fmax(0.0, 1.0 - mz * mz));
+                const double mx = (r > 1.0e-18) ? (-chir * (ry / r) * mp) : 0.0;
+                const double my = (r > 1.0e-18) ? (chir * (rx / r) * mp) : 0.0;
+                const double norm = std::sqrt(mx * mx + my * my + mz * mz);
+                out_m_xyz[3 * idx + 0] = mx / norm;
+                out_m_xyz[3 * idx + 1] = my / norm;
+                out_m_xyz[3 * idx + 2] = mz / norm;
+            }
+        }
+    }
+}
+
+void run_vortex_core_and_local_energy_cuda_contract() {
+    constexpr uint32_t nx = 48;
+    constexpr uint32_t ny = 48;
+    constexpr uint32_t nz = 2;
+    constexpr uint64_t n_cells = static_cast<uint64_t>(nx) * ny * nz;
+    constexpr double dx = 5.0e-9;
+    constexpr double dy = 5.0e-9;
+    constexpr double dz = 10.0e-9;
+    constexpr double origin_x = -0.5 * static_cast<double>(nx) * dx;
+    constexpr double origin_y = -0.5 * static_cast<double>(ny) * dy;
+    constexpr double disk_radius = 115.0e-9;
+    constexpr double ms = 5.5e5;
+    constexpr double a_ex = 1.0e-11;
+    constexpr double ku1 = 1.2e4;
+    constexpr double ku2 = 1.5e3;
+    const double h_ext[3] = {0.0, 1.5e4, 0.0};
+    constexpr double min_abs_mz = 0.5;
+    constexpr double weight_power = 4.0;
+    constexpr double r_in = 15.0e-9;
+    constexpr double r_ap = 16.0e-9;
+
+    const int32_t polarities[2] = {-1, 1};
+    const int32_t chiralities[2] = {-1, 1};
+
+    for (int32_t p : polarities) {
+        for (int32_t c : chiralities) {
+            std::vector<double> m_vortex;
+            std::vector<uint8_t> mask;
+            // +0.05 positive edge canting verifies polarity-agnostic P=-1 detection.
+            build_vortex_disk_state(
+                nx, ny, nz, dx, dy, disk_radius,
+                28.0e-9, -20.0e-9, 12.0e-9,
+                p, c, 0.05, m_vortex, mask);
+
+            fullmag_fdm_layer_desc_v2 layer{};
+            layer.native_grid = {nx, ny, nz, dx, dy, dz};
+            layer.convolution_grid = {nx, ny, nz, dx, dy, dz};
+            layer.transfer_kind = FULLMAG_FDM_TRANSFER_IDENTITY;
+            layer.layer_index = 0;
+            layer.z_offset_cells = 0;
+            layer.material = {ms, a_ex, 0.01, 2.211e5};
+            layer.has_uniaxial_anisotropy = 1;
+            layer.uniaxial_anisotropy_constant = ku1;
+            layer.uniaxial_anisotropy_k2 = ku2;
+            layer.anisotropy_axis[2] = 1.0;
+            layer.initial_magnetization_xyz = m_vortex.data();
+            layer.initial_magnetization_len = m_vortex.size();
+            layer.active_mask = mask.data();
+            layer.active_mask_len = mask.size();
+
+            fullmag_fdm_multilayer_plan_desc_v2 plan{};
+            plan.kind = FULLMAG_FDM_PLAN_MULTILAYER_CONV;
+            plan.precision = FULLMAG_FDM_PRECISION_DOUBLE;
+            plan.integrator = FULLMAG_FDM_INTEGRATOR_HEUN;
+            plan.enable_exchange = 1;
+            plan.enable_demag = 0;
+            plan.has_external_field = 1;
+            plan.external_field_am[0] = h_ext[0];
+            plan.external_field_am[1] = h_ext[1];
+            plan.external_field_am[2] = h_ext[2];
+            plan.layers = &layer;
+            plan.layer_count = 1;
+            plan.stats_mode = FULLMAG_FDM_STATS_NONE;
+            plan.stats_stride = 1;
+
+            fullmag_fdm_backend *handle = fullmag_fdm_backend_create_v2(&plan);
+            check(handle != nullptr, "vortex create_v2 failed");
+
+            fullmag_mtj_vortex_tracker_config_v1 vcfg{};
+            vcfg.prefix = make_prefix(sizeof(vcfg), 0);
+            vcfg.target_layer_index = 0;
+            vcfg.enabled = 1;
+            vcfg.min_abs_mz = min_abs_mz;
+            vcfg.weight_power = weight_power;
+            vcfg.chirality_r_in_m = r_in;
+            vcfg.local_energy_aperture_m = r_ap;
+            vcfg.origin_x_m = origin_x;
+            vcfg.origin_y_m = origin_y;
+            check(fullmag_fdm_backend_configure_mtj_observables_v1(handle, &vcfg) == FULLMAG_FDM_OK,
+                  "configure_mtj_observables_v1 (vortex) failed", handle);
+
+            fullmag_vortex_core_state_v1 gpu_vortex{};
+            check(fullmag_fdm_backend_snapshot_mtj_observables_v1(
+                      handle, nullptr, &gpu_vortex) == FULLMAG_FDM_OK,
+                  "snapshot_mtj_observables_v1 (vortex step 0) failed", handle);
+
+            std::vector<double> h_ex(n_cells * 3u, 0.0);
+            check(fullmag_fdm_backend_copy_layer_field_f64(
+                      handle, 0, FULLMAG_FDM_OBSERVABLE_H_EX, h_ex.data(), h_ex.size()) ==
+                      FULLMAG_FDM_OK,
+                  "copy H_EX for vortex CPU oracle failed", handle);
+
+            const CpuVortexRef cpu_ref = compute_cpu_vortex_reference(
+                m_vortex, mask, h_ex, nx, ny, nz, dx, dy, dz,
+                origin_x, origin_y, ms, ku1, ku2, h_ext,
+                min_abs_mz, weight_power, r_in, r_ap);
+
+            check(gpu_vortex.polarity == p && cpu_ref.polarity == p,
+                  "GPU & CPU vortex polarity must match ground truth (P=-1/+1)");
+            check(gpu_vortex.chirality == c && cpu_ref.chirality == c,
+                  "GPU & CPU vortex chirality must match ground truth (C=-1/+1)");
+            check((gpu_vortex.prefix.reserved_flags & FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED) == 0u,
+                  "single vortex must not trigger multi_core_detected");
+            check_close(gpu_vortex.x_core_m, cpu_ref.x_m,
+                        1.0e-11 * std::fabs(cpu_ref.x_m) + 1.0e-22,
+                        "GPU vs CPU vortex x_core_m parity (< 1e-11)");
+            check_close(gpu_vortex.y_core_m, cpu_ref.y_m,
+                        1.0e-11 * std::fabs(cpu_ref.y_m) + 1.0e-22,
+                        "GPU vs CPU vortex y_core_m parity (< 1e-11)");
+            check_close(gpu_vortex.core_radius_m, cpu_ref.core_radius_m,
+                        1.0e-11 * std::fabs(cpu_ref.core_radius_m) + 1.0e-22,
+                        "GPU vs CPU vortex core_radius_m parity (< 1e-11)");
+            check_close(
+                gpu_vortex.core_local_energy_j,
+                cpu_ref.core_local_energy_j,
+                1.0e-11 * std::fabs(cpu_ref.core_local_energy_j) + 1.0e-30,
+                "GPU vs CPU vortex core_local_energy_j parity (< 1e-11)");
+
+            // Advance 3 steps and snapshot online, asserting zero warm-step H2D/D2H and zero step allocations.
+            if (p == -1 && c == 1) {
+                fullmag_fdm_step_stats stats{};
+                for (int s = 0; s < 3; ++s) {
+                    check(fullmag_fdm_backend_step(handle, 1.0e-13, &stats) == FULLMAG_FDM_OK,
+                          "vortex step failed", handle);
+                }
+                fullmag_vortex_core_state_v1 gpu_after{};
+                check(fullmag_fdm_backend_snapshot_mtj_observables_v1(
+                          handle, nullptr, &gpu_after) == FULLMAG_FDM_OK,
+                      "snapshot_mtj_observables_v1 after stepping failed", handle);
+                check(gpu_after.polarity == -1 && gpu_after.chirality == 1,
+                      "vortex P=-1, C=+1 preserved across steps");
+                check(std::isfinite(gpu_after.core_local_energy_j),
+                      "vortex E_core must remain finite after stepping");
+
+                const auto receipt = get_receipt(handle);
+                check(receipt.hot_loop_full_vector_h2d_count == 0,
+                      "vortex online tracking must have zero warm-step H2D");
+                check(receipt.hot_loop_full_vector_d2h_count == 0,
+                      "vortex online tracking must have zero warm-step D2H");
+                check(receipt.accounting_valid == 1,
+                      "vortex execution receipt accounting must be valid");
+
+                fullmag_fdm_gpu_workspace_telemetry_v1 ws{};
+                ws.abi_version = FULLMAG_FDM_GPU_WORKSPACE_TELEMETRY_ABI_V1;
+                ws.struct_size = sizeof(ws);
+                check(fullmag_fdm_backend_get_gpu_workspace_telemetry_v1(handle, &ws) ==
+                          FULLMAG_FDM_OK,
+                      "gpu workspace telemetry failed");
+                check(ws.step_device_allocation_count == 0,
+                      "vortex snapshot must allocate zero device buffers during stepping");
+            }
+
+            fullmag_fdm_backend_destroy(handle);
+        }
+    }
+
+    // Expelled state (uniform in-plane m_z = 0.05 < 0.5) & synthetic 2-core state.
+    {
+        std::vector<double> m_exp(n_cells * 3u, 0.0);
+        for (uint64_t i = 0; i < n_cells; ++i) {
+            m_exp[3 * i + 0] = std::sqrt(1.0 - 0.05 * 0.05);
+            m_exp[3 * i + 2] = 0.05;
+        }
+        fullmag_fdm_layer_desc_v2 layer{};
+        layer.native_grid = {nx, ny, nz, dx, dy, dz};
+        layer.convolution_grid = {nx, ny, nz, dx, dy, dz};
+        layer.transfer_kind = FULLMAG_FDM_TRANSFER_IDENTITY;
+        layer.material = {ms, a_ex, 0.01, 2.211e5};
+        layer.initial_magnetization_xyz = m_exp.data();
+        layer.initial_magnetization_len = m_exp.size();
+
+        fullmag_fdm_multilayer_plan_desc_v2 plan{};
+        plan.kind = FULLMAG_FDM_PLAN_MULTILAYER_CONV;
+        plan.precision = FULLMAG_FDM_PRECISION_DOUBLE;
+        plan.integrator = FULLMAG_FDM_INTEGRATOR_HEUN;
+        plan.enable_exchange = 1;
+        plan.layers = &layer;
+        plan.layer_count = 1;
+        plan.stats_mode = FULLMAG_FDM_STATS_NONE;
+        plan.stats_stride = 1;
+
+        fullmag_fdm_backend *handle = fullmag_fdm_backend_create_v2(&plan);
+        check(handle != nullptr, "expelled vortex create_v2 failed");
+        fullmag_mtj_vortex_tracker_config_v1 vcfg{};
+        vcfg.prefix = make_prefix(sizeof(vcfg), 0);
+        vcfg.target_layer_index = 0;
+        vcfg.enabled = 1;
+        vcfg.min_abs_mz = min_abs_mz;
+        vcfg.weight_power = weight_power;
+        vcfg.chirality_r_in_m = r_in;
+        vcfg.local_energy_aperture_m = r_ap;
+        vcfg.origin_x_m = origin_x;
+        vcfg.origin_y_m = origin_y;
+        check(fullmag_fdm_backend_configure_mtj_observables_v1(handle, &vcfg) == FULLMAG_FDM_OK,
+              "configure expelled vortex failed");
+
+        fullmag_vortex_core_state_v1 exp_state{};
+        check(fullmag_fdm_backend_snapshot_mtj_observables_v1(
+                  handle, nullptr, &exp_state) == FULLMAG_FDM_OK,
+              "snapshot expelled vortex failed");
+        check(exp_state.polarity == 0 && exp_state.chirality == 0,
+              "expelled state must report polarity=0, chirality=0");
+        check(std::isnan(exp_state.x_core_m) && std::isnan(exp_state.y_core_m) &&
+                  std::isnan(exp_state.core_radius_m) && std::isnan(exp_state.core_local_energy_j),
+              "expelled state must report NaN coordinates, radius, and core energy");
+        check((exp_state.prefix.reserved_flags & FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED) == 0u,
+              "expelled state must not set multi_core_detected");
+        fullmag_fdm_backend_destroy(handle);
+    }
+
+    {
+        std::vector<double> m_two;
+        std::vector<uint8_t> mask;
+        build_vortex_disk_state(
+            nx, ny, nz, dx, dy, disk_radius,
+            -50.0e-9, 0.0, 10.0e-9,
+            1, 1, 0.0, m_two, mask);
+        // Inject unit-norm secondary -m_z core (|m_z| = 0.72 < primary peak ~0.8825,
+        // >= min_abs_mz = 0.5) at (+50 nm, 0) well outside exclusion radius.
+        const uint64_t idx2 = (0u * ny + 24u) * nx + 34u;
+        m_two[3 * idx2 + 0] = std::sqrt(1.0 - 0.72 * 0.72);
+        m_two[3 * idx2 + 1] = 0.0;
+        m_two[3 * idx2 + 2] = -0.72;
+
+        fullmag_fdm_layer_desc_v2 layer{};
+        layer.native_grid = {nx, ny, nz, dx, dy, dz};
+        layer.convolution_grid = {nx, ny, nz, dx, dy, dz};
+        layer.transfer_kind = FULLMAG_FDM_TRANSFER_IDENTITY;
+        layer.material = {ms, a_ex, 0.01, 2.211e5};
+        layer.initial_magnetization_xyz = m_two.data();
+        layer.initial_magnetization_len = m_two.size();
+        layer.active_mask = mask.data();
+        layer.active_mask_len = mask.size();
+
+        fullmag_fdm_multilayer_plan_desc_v2 plan{};
+        plan.kind = FULLMAG_FDM_PLAN_MULTILAYER_CONV;
+        plan.precision = FULLMAG_FDM_PRECISION_DOUBLE;
+        plan.integrator = FULLMAG_FDM_INTEGRATOR_HEUN;
+        plan.enable_exchange = 1;
+        plan.layers = &layer;
+        plan.layer_count = 1;
+        plan.stats_mode = FULLMAG_FDM_STATS_NONE;
+        plan.stats_stride = 1;
+
+        fullmag_fdm_backend *handle = fullmag_fdm_backend_create_v2(&plan);
+        check(handle != nullptr, "multi-core create_v2 failed");
+        fullmag_mtj_vortex_tracker_config_v1 vcfg{};
+        vcfg.prefix = make_prefix(sizeof(vcfg), 0);
+        vcfg.target_layer_index = 0;
+        vcfg.enabled = 1;
+        vcfg.min_abs_mz = min_abs_mz;
+        vcfg.weight_power = weight_power;
+        vcfg.chirality_r_in_m = r_in;
+        vcfg.local_energy_aperture_m = r_ap;
+        vcfg.origin_x_m = origin_x;
+        vcfg.origin_y_m = origin_y;
+        check(fullmag_fdm_backend_configure_mtj_observables_v1(handle, &vcfg) == FULLMAG_FDM_OK,
+              "configure multi-core vortex failed");
+
+        fullmag_vortex_core_state_v1 mc_state{};
+        check(fullmag_fdm_backend_snapshot_mtj_observables_v1(
+                  handle, nullptr, &mc_state) == FULLMAG_FDM_OK,
+              "snapshot multi-core vortex failed");
+        check(mc_state.polarity == 1, "primary core polarity == +1");
+        check((mc_state.prefix.reserved_flags & FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED) != 0u,
+              "synthetic 2-core state must set FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED");
+        fullmag_fdm_backend_destroy(handle);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -591,6 +1086,7 @@ int main() {
     }
     run_linear_mtj_transport_vcma_stt_oersted_and_rollback_contract();
     run_nonlinear_bdr_v_half_cuda_contract();
+    run_vortex_core_and_local_energy_cuda_contract();
     std::printf("MTJ M1.2 CUDA runtime contract: PASS\n");
     return 0;
 }

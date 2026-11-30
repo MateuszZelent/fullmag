@@ -99,6 +99,28 @@ void verify_abi_layouts_and_constants() {
     check(offsetof(fullmag_fdm_mtj_breakdown_info_v1, triggered) == 32, "breakdown triggered offset");
     check(offsetof(fullmag_fdm_mtj_breakdown_info_v1, breakdown_ratio) == 80, "breakdown ratio offset");
 
+    // Additive M1.2C vortex tracker config layout & flag bit.
+    check(sizeof(fullmag_mtj_vortex_tracker_config_v1) == 88, "vortex tracker config size");
+    check(alignof(fullmag_mtj_vortex_tracker_config_v1) == 8, "vortex tracker config align");
+    check(offsetof(fullmag_mtj_vortex_tracker_config_v1, target_layer_index) == 32,
+          "vortex config target_layer_index offset");
+    check(offsetof(fullmag_mtj_vortex_tracker_config_v1, enabled) == 36,
+          "vortex config enabled offset");
+    check(offsetof(fullmag_mtj_vortex_tracker_config_v1, min_abs_mz) == 40,
+          "vortex config min_abs_mz offset");
+    check(offsetof(fullmag_mtj_vortex_tracker_config_v1, weight_power) == 48,
+          "vortex config weight_power offset");
+    check(offsetof(fullmag_mtj_vortex_tracker_config_v1, chirality_r_in_m) == 56,
+          "vortex config chirality_r_in_m offset");
+    check(offsetof(fullmag_mtj_vortex_tracker_config_v1, local_energy_aperture_m) == 64,
+          "vortex config local_energy_aperture_m offset");
+    check(offsetof(fullmag_mtj_vortex_tracker_config_v1, origin_x_m) == 72,
+          "vortex config origin_x_m offset");
+    check(offsetof(fullmag_mtj_vortex_tracker_config_v1, origin_y_m) == 80,
+          "vortex config origin_y_m offset");
+    check(FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED == 1u,
+          "FULLMAG_VORTEX_FLAG_MULTI_CORE_DETECTED == 1u");
+
     // Error codes & capability bit.
     check(FULLMAG_FDM_ERR_MTJ_BREAKDOWN == -7, "ERR_MTJ_BREAKDOWN == -7");
     check(FULLMAG_FDM_ERR_MTJ_NUMERICAL == -8, "ERR_MTJ_NUMERICAL == -8");
@@ -129,6 +151,10 @@ void verify_fail_closed_null_api_calls() {
     double dummy[3] = {0.0, 0.0, 0.0};
     check(fullmag_fdm_backend_copy_layer_h_oersted_f64(nullptr, 0, dummy, 3) == expected_rc,
           "null handle copy_layer_h_oersted_f64");
+    check(fullmag_fdm_backend_configure_mtj_observables_v1(nullptr, nullptr) == expected_rc,
+          "null handle configure_mtj_observables_v1");
+    check(fullmag_fdm_backend_snapshot_mtj_observables_v1(nullptr, nullptr, nullptr) == expected_rc,
+          "null handle snapshot_mtj_observables_v1");
 }
 
 struct LinearResistor {
