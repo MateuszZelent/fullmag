@@ -1,7 +1,7 @@
 "use client";
 
 import { Line } from "@react-three/drei";
-import { useFrame, useThree } from "@react-three/fiber";
+import { useThree } from "@react-three/fiber";
 import { useCallback, useEffect, useMemo, useRef, memo, type ReactNode } from "react";
 import {
   BufferAttribute,
@@ -15,7 +15,8 @@ import {
 } from "three";
 
 import { viewport3dStore } from "../viewport3dStore";
-import { VIEWPORT_3D_HUD_LAYER } from "../viewport3dHudLayer";
+import { VIEWPORT_3D_ORIENTATION_LAYER } from "../viewport3dHudLayer";
+import { useViewport3DCaptureLayout } from "../layers/useViewport3DCaptureLayout";
 import {
   markViewport3DCameraGestureChanged,
   settleViewport3DCameraGesture,
@@ -295,7 +296,6 @@ function ScreenAnchoredGroup({
   tracker: Viewport3DResourceTracker;
 }) {
   const ref = useRef<Group>(null);
-  const camera = useThree((state) => state.camera);
   const invalidate = useBatchedInvalidate("resize");
   const size = useThree((state) => state.size);
   const anchors = useMemo(() => resolveOrientationHudAnchors(size), [size]);
@@ -315,10 +315,10 @@ function ScreenAnchoredGroup({
     invalidate();
   }, [invalidate, tracker]);
 
-  useFrame(() => {
+  useViewport3DCaptureLayout(({ camera }) => {
     const group = ref.current;
     if (!group) return;
-    group.traverse((object) => object.layers.set(VIEWPORT_3D_HUD_LAYER));
+    group.traverse((object) => object.layers.set(VIEWPORT_3D_ORIENTATION_LAYER));
     const worldPerPixel = updateScreenAnchor(
       group,
       camera,
@@ -329,7 +329,7 @@ function ScreenAnchoredGroup({
     const compactScale = size.width < 640 || size.height < 420 ? 0.68 : 1;
     group.scale.setScalar(worldPerPixel * pixelScale * compactScale);
     group.visible = true;
-  });
+  }, -1);
 
   return (
     <group
@@ -371,7 +371,7 @@ function HslReferenceSphere({ colors }: { colors: Viewport3DColors }) {
 
   // Only the camera-facing half of the equator is drawn (the HUD ignores
   // depth), so turn the half circle towards the viewer every frame.
-  useFrame(({ camera }) => {
+  useViewport3DCaptureLayout(({ camera }) => {
     // Children subscribe first, so every axis has reported its chip here.
     placeHslChips(chipLayout, camera, chipAxes);
     // Face the rim and the equator towards the camera position: the HUD sits
@@ -471,7 +471,7 @@ function HslReferenceAxis({
   );
   const markerStyle = { font: "ui", fontPx: 13, halo: hud.halo } as const;
 
-  useFrame(({ camera }) => {
+  useViewport3DCaptureLayout(({ camera }) => {
     const { forward, right, up } = scratch;
     forward.set(0, 0, -1).applyQuaternion(camera.quaternion);
     right.set(1, 0, 0).applyQuaternion(camera.quaternion);

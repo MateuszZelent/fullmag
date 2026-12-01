@@ -99,6 +99,8 @@ describe("Viewport3DExportPanel", () => {
     );
     expect(tabs).toEqual(["PNG", "3D model"]);
     expect(html).toContain('aria-label="3D Export"');
+    expect(html).toMatch(/<button[^>]*role="switch"[^>]*aria-checked="false"[^>]*id="fm-view-export-orientation"/);
+    expect(html).toMatch(/<button[^>]*role="switch"[^>]*aria-checked="false"[^>]*id="fm-view-export-align"/);
   });
 
   it("exports PNG through the capture command and exposes PNG options", async () => {

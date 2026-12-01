@@ -20,6 +20,7 @@ import {
   TogglePreference,
 } from "../components/Viewport3DSettingsPrimitives";
 import type { Viewport3DExportMode } from "../viewport3dInspectorState";
+import { Viewport3DPngToggles } from "./Viewport3DPngToggles";
 import { useViewport3DCommandState, viewport3dStore } from "../viewport3dStore";
 import {
   computeViewportModelExportCapabilities,
@@ -259,15 +260,7 @@ export function Viewport3DExportPanel({
               <p className="fm-viewport-3d-settings__help">
                 PNG uses the active geometry effects. Large captures may need a lower scale on this device.
               </p>
-              <TogglePreference
-                checked={appearance.exportAnnotations}
-                description="Include the reference scale, legend and orientation in the captured image."
-                id="fm-view-export-annotations"
-                label="Include annotations"
-                onCheckedChange={(exportAnnotations) =>
-                  viewport3dStore.setAppearance({ exportAnnotations })
-                }
-              />
+              <Viewport3DPngToggles appearance={appearance} idPrefix="fm-view-export" />
               {state.captureError ? (
                 <p className="fm-viewport-3d-settings__error" role="alert">
                   {state.captureError}
