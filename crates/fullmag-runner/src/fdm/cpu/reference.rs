@@ -2050,7 +2050,7 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
             schedule.next_time = origin;
         }
         if origin != 0.0 && !field_schedules.is_empty() {
-            artifacts.set_field_schedule_origin(origin)?;
+            artifacts.start_field_schedule(origin, crate::schedules::FieldScheduleClock::Solver)?;
         }
     }
     let mut time_events = crate::time_events::build_resolved_stage_event_schedule_with_origin(
