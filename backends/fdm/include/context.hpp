@@ -747,6 +747,14 @@ struct Context {
     // allocation-free and never invokes CUDA APIs or synchronization.
     std::shared_ptr<ExecutionReceiptState> execution_receipt =
         std::make_shared<ExecutionReceiptState>();
+    fullmag_cuda_wait_mode_provenance_v1 cuda_wait_mode_provenance{
+        FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1,
+        static_cast<uint32_t>(sizeof(fullmag_cuda_wait_mode_provenance_v1)),
+        FULLMAG_CUDA_WAIT_MODE_REQUEST_DEFAULT,
+        FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT,
+        FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_UNKNOWN,
+        0};
+    bool cuda_wait_mode_provenance_valid = false;
     fullmag_fdm_checkpoint_execution_identity_v3 checkpoint_execution_identity_v3{};
     bool checkpoint_execution_identity_v3_valid = false;
     fullmag_fdm_workspace_dependency_identity_v1 workspace_dependency_identity_v1{};

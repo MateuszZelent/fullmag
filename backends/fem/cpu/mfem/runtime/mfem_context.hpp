@@ -31,6 +31,14 @@ struct Context;
  */
 struct MfemContextRuntimeState {
     int selected_device_index = -1;
+    fullmag_cuda_wait_mode_provenance_v1 cuda_wait_mode_provenance{
+        FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1,
+        static_cast<uint32_t>(sizeof(fullmag_cuda_wait_mode_provenance_v1)),
+        FULLMAG_CUDA_WAIT_MODE_REQUEST_DEFAULT,
+        FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT,
+        FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_UNKNOWN,
+        0};
+    bool cuda_wait_mode_provenance_valid = false;
     mfem::Device *device = nullptr;
     std::vector<double> m_x;
     std::vector<double> m_y;

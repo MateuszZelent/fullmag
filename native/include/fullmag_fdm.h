@@ -27,6 +27,7 @@
 #define FULLMAG_FDM_H
 
 #include <stdint.h>
+#include "fullmag_cuda_wait_mode.h"
 #include "fullmag/fdm/transport/gpu_abi_v1.h"
 #include "mtj_abi_v1.h"
 
@@ -2170,6 +2171,11 @@ int fullmag_fdm_backend_execution_receipt_v1(
 int fullmag_fdm_backend_execution_receipt_v2(
     fullmag_fdm_backend *handle,
     fullmag_fdm_execution_receipt_v2 *out_receipt);
+
+/** Query the effective CUDA wait scheduling mode captured at backend creation. */
+int fullmag_fdm_backend_get_cuda_wait_mode_provenance_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_cuda_wait_mode_provenance_v1 *out_provenance);
 
 /**
  * Return the last error message, or NULL if no error.

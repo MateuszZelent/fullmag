@@ -30,6 +30,30 @@ pub const FULLMAG_FDM_SINGLE_LAYER_BB_OP_TRIAL: u32 = 2;
 pub const FULLMAG_FDM_SINGLE_LAYER_BB_OP_RESTORE: u32 = 3;
 pub const FULLMAG_FDM_SINGLE_LAYER_BB_SCALAR_COUNT_V1: u64 = 22;
 
+pub const FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1: u32 = 1;
+pub const FULLMAG_CUDA_WAIT_MODE_REQUEST_DEFAULT: u32 = 0;
+pub const FULLMAG_CUDA_WAIT_MODE_REQUEST_SPIN: u32 = 1;
+pub const FULLMAG_CUDA_WAIT_MODE_REQUEST_YIELD: u32 = 2;
+pub const FULLMAG_CUDA_WAIT_MODE_REQUEST_BLOCKING: u32 = 3;
+pub const FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT: u32 = 0;
+pub const FULLMAG_CUDA_WAIT_MODE_RESOLUTION_REQUESTED: u32 = 1;
+pub const FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_AUTO: u32 = 0;
+pub const FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_SPIN: u32 = 1;
+pub const FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_YIELD: u32 = 2;
+pub const FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_BLOCKING: u32 = 4;
+pub const FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_UNKNOWN: u32 = u32::MAX;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct fullmag_cuda_wait_mode_provenance_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub requested_mode: u32,
+    pub resolution: u32,
+    pub effective_mode: u32,
+    pub effective_schedule_flags: u32,
+}
+
 // ── Return codes ──
 
 pub const FULLMAG_FDM_OK: i32 = 0;
@@ -2835,6 +2859,11 @@ extern "C" {
     pub fn fullmag_fdm_backend_execution_receipt_v2(
         handle: *mut fullmag_fdm_backend,
         out_receipt: *mut fullmag_fdm_execution_receipt_v2,
+    ) -> i32;
+
+    pub fn fullmag_fdm_backend_get_cuda_wait_mode_provenance_v1(
+        handle: *mut fullmag_fdm_backend,
+        out_provenance: *mut fullmag_cuda_wait_mode_provenance_v1,
     ) -> i32;
 
     pub fn fullmag_fdm_backend_get_adaptive_execution_telemetry_v1(

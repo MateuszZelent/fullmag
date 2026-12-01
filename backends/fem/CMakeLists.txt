@@ -27,6 +27,7 @@ include(FullmagCudaDriverLibrary)
 
 set(FEM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem.h
+    ${CMAKE_SOURCE_DIR}/include/fullmag_cuda_wait_mode.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_fem_cuda_trace.h
 )
 
@@ -217,6 +218,8 @@ set(FEM_SOURCES
     gpu/cuda/demag_poisson/hypre_validation_policy.cpp
     gpu/cuda/runtime/hypre_device_policy.cpp
     gpu/cuda/demag_poisson/operators.cpp
+    gpu/cuda/demag_poisson/mixed_operator_assembly_csr.cpp
+    gpu/cuda/demag_poisson/mixed_operator_assembly_maps.cpp
     gpu/cuda/demag_poisson/poisson.cpp
     gpu/cuda/demag_poisson/stage_compute.cpp
     gpu/cuda/demag_fem_bem/fem_bem.cpp
