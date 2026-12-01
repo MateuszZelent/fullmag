@@ -175,6 +175,11 @@ pub(crate) fn collect_field_schedules(
     Ok(schedules)
 }
 
+/// Stage autosave must accept snapshots already admitted by the solver output clock.
+pub(crate) fn autosave_time_tolerance(period_s: f64) -> f64 {
+    (period_s.abs() * 1e-9).max(OUTPUT_TIME_TOLERANCE)
+}
+
 pub(crate) fn is_due(current_time: f64, next_time: f64) -> bool {
     current_time + OUTPUT_TIME_TOLERANCE >= next_time
 }

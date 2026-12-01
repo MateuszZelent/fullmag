@@ -1253,10 +1253,11 @@ impl StageAutosaveRuntime {
         let due = if cadence.every_steps.is_some() {
             true
         } else if let Some(every_seconds) = cadence.every_seconds {
-            if time + every_seconds.abs() * 1e-9 < cadence.next_time_s {
+            let due_through = time + crate::schedules::autosave_time_tolerance(every_seconds);
+            if due_through < cadence.next_time_s {
                 false
             } else {
-                while cadence.next_time_s <= time + every_seconds.abs() * 1e-9 {
+                while cadence.next_time_s <= due_through {
                     cadence.next_time_s += every_seconds;
                 }
                 true
@@ -3977,6 +3978,61 @@ mod tests {
             serde_json::to_value(resolution).expect("serialize execution resolution")
         );
         fs::remove_dir_all(output_dir).expect("remove exact physics fixture");
+    }
+
+    #[test]
+    fn field_autosave_preserves_snapshots_admitted_by_the_output_clock() {
+        let output = tempfile::tempdir().expect("temporary field autosave");
+        let period = 10e-12;
+        let tolerance = crate::schedules::OUTPUT_TIME_TOLERANCE;
+        let config = StageAutosavePipelineConfig {
+            stage_id: "run".into(),
+            policy: fullmag_ir::StageAutosaveIR {
+                kind: "stage_autosave".into(),
+                target: "state".into(),
+                layout: fullmag_ir::AutosaveLayoutIR::Continuous,
+                format: fullmag_ir::AutosaveFormatIR::Zarr,
+                table: None,
+                fields: vec![fullmag_ir::FieldAutosaveIR {
+                    kind: "field_autosave".into(),
+                    quantity: "m".into(),
+                    every_seconds: Some(period),
+                    sample_period_policy: None,
+                    every_steps: None,
+                }],
+            },
+        };
+        let mut runtime = StageAutosaveRuntime::new(output.path(), config).expect("start autosave");
+        let dt = 0.4e-12;
+        let early = period - 2.0 * tolerance;
+        let admitted = period - 0.5 * tolerance;
+        assert!(!crate::schedules::is_due(early, period));
+        assert!(crate::schedules::is_due(admitted, period));
+        for (step, time) in [
+            (1, dt),
+            (24, early),
+            (25, admitted),
+            (25, admitted),
+            (50, 2.0 * period),
+        ] {
+            runtime
+                .append_field_values("m", step, time, dt, &[0.0, 0.0, 1.0])
+                .expect("record field snapshot");
+        }
+        runtime.finish().expect("finish field autosave");
+        let index = fs::read_to_string(output.path().join("state.zarr/continuous/index.jsonl"))
+            .expect("read exported frame index");
+        let times: Vec<f64> = index
+            .lines()
+            .map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).expect("decode index row");
+                row["coordinate"]["time_s"].as_f64().expect("field time")
+            })
+            .collect();
+        assert_eq!(times.len(), 3);
+        for (actual, expected) in times.iter().zip([dt, admitted, 2.0 * period]) {
+            assert!((actual - expected).abs() <= period * 1e-14);
+        }
     }
 
     #[test]
