@@ -710,7 +710,21 @@ pub struct StepStats {
     pub e_dmi: f64,
     #[serde(default, alias = "E_rotated_dmi")]
     pub e_rotated_dmi: f64,
+    #[serde(default, alias = "E_mel")]
+    pub e_mel: f64,
+    #[serde(default, alias = "E_el")]
+    pub e_el: f64,
+    #[serde(default, alias = "E_kin_el")]
+    pub e_kin_el: f64,
     pub e_total: f64,
+    #[serde(default)]
+    pub elastic_residual_norm: f64,
+    #[serde(default)]
+    pub mech_amg_coarse_relax_type: i32,
+    #[serde(default)]
+    pub mech_max_pcg_iters: u32,
+    #[serde(default)]
+    pub mech_dt_refactor_count: u32,
     pub max_dm_dt: f64,
     /// Maximum total dynamic RHS norm in 1/s.
     ///
@@ -1127,7 +1141,14 @@ impl Default for StepStats {
             e_ani: 0.0,
             e_dmi: 0.0,
             e_rotated_dmi: 0.0,
+            e_mel: 0.0,
+            e_el: 0.0,
+            e_kin_el: 0.0,
             e_total: 0.0,
+            elastic_residual_norm: 0.0,
+            mech_amg_coarse_relax_type: 0,
+            mech_max_pcg_iters: 0,
+            mech_dt_refactor_count: 0,
             max_dm_dt: 0.0,
             max_rhs_norm_per_s: 0.0,
             max_rhs_all_norm_per_s: 0.0,
@@ -1948,10 +1969,11 @@ impl StepStats {
             e_ani: self.e_ani,
             e_dmi: self.e_dmi,
             e_rotated_dmi: self.e_rotated_dmi,
-            e_el: 0.0,
-            e_kin_el: 0.0,
+            e_mel: self.e_mel,
+            e_el: self.e_el,
+            e_kin_el: self.e_kin_el,
             e_total: self.e_total,
-            elastic_residual_norm: 0.0,
+            elastic_residual_norm: self.elastic_residual_norm,
             max_dm_dt: self.max_dm_dt,
             max_h_eff: self.max_h_eff,
             max_h_demag: self.max_h_demag,
@@ -2715,6 +2737,8 @@ impl FemStageExecutionContext {
             }
             fullmag_ir::BackendPlanIR::Fdm(_)
             | fullmag_ir::BackendPlanIR::FdmMultilayer(_)
+            | fullmag_ir::BackendPlanIR::FdmEigen(_)
+            | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_)
             | fullmag_ir::BackendPlanIR::AntennaExternalLeadInspection(_)
             | fullmag_ir::BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
             | fullmag_ir::BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | fullmag_ir::BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => {
@@ -3005,6 +3029,8 @@ impl StageFemMeshAsset {
             }
             fullmag_ir::BackendPlanIR::Fdm(_)
             | fullmag_ir::BackendPlanIR::FdmMultilayer(_)
+            | fullmag_ir::BackendPlanIR::FdmEigen(_)
+            | fullmag_ir::BackendPlanIR::FdmFrequencyResponse(_)
             | fullmag_ir::BackendPlanIR::AntennaExternalLeadInspection(_)
             | fullmag_ir::BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
             | fullmag_ir::BackendPlanIR::AntennaRetainedDirectFieldInspection(_) | fullmag_ir::BackendPlanIR::AntennaRetainedPreparationFieldInspection(_) => None,
@@ -4836,6 +4862,10 @@ pub struct ExecutionProvenance {
     /// Native accounting for accepted PG-BB/NCG steps, without RK operators.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_gpu_minimizer_execution_receipt: Option<FemGpuMinimizerExecutionReceipt>,
+    /// Parent-mesh vertex indices corresponding 1:1 with FEM mechanical SubMesh vertices
+    /// (used for `scope: "mech_submesh"` snapshot metadata and FMVP v5 ExplicitNodeIndices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fem_mech_submesh_node_indices: Option<Vec<u32>>,
     /// Legacy compatibility observations retained for historical artifacts.
     /// Physics-graph realization must never infer an executed module from a
     /// kind-only observation.
@@ -5052,6 +5082,43 @@ pub struct ExecutionProvenance {
     /// Measured body-only Fredkin-Koehler FEM/BEM operator provenance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fem_bem_demag: Option<FemBemDemagProvenance>,
+    /// ADR-0032 explicit execution realization identifier (e.g. "fdm_cpu_native_hpc").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_realization: Option<String>,
+    /// Resolved sparse direct/iterative linear solver identifier
+    /// (e.g. "mkl_pardiso_incore" | "mkl_pardiso_ooc").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_linear_solver: Option<String>,
+    /// Native CPU HPC (`fdm_cpu_native_hpc`) SIMD/OpenMP/MKL/OpenMPI provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fdm_cpu_native_hpc: Option<FdmCpuNativeHpcProvenance>,
+}
+
+/// Runtime provenance emitted by the explicit ADR-0032 `fdm_cpu_native_hpc` engine.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct FdmCpuNativeHpcProvenance {
+    pub simd_isa: String,
+    pub avx512_supported: bool,
+    pub brick_tile: [u32; 3],
+    pub omp_max_threads: u32,
+    pub proc_maps_has_libgomp: bool,
+    pub proc_maps_has_libiomp5: bool,
+    pub mkl_mtype: i64,
+    pub mkl_ooc_mode: i64,
+    pub mkl_iparm_23: i64,
+    pub mkl_iparm_24: i64,
+    pub mkl_iparm_59: i64,
+    pub mkl_csr_storage: String,
+    pub n_dof: u32,
+    pub rbm_modes: u32,
+    pub mpi_world_size: i32,
+    pub mpi_rank: i32,
+    pub mpi_grid: [i32; 3],
+    pub mpi_halo_width: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpi_parity_rel_u_diff: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpi_parity_rel_e_el_diff: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -5250,6 +5317,10 @@ pub(crate) struct FieldSnapshot {
 
 impl FieldSnapshot {
     pub(crate) fn flatten_vec3(values: Vec<[f64; 3]>) -> Vec<f64> {
+        values.into_iter().flatten().collect()
+    }
+
+    pub(crate) fn flatten_vec6(values: Vec<[f64; 6]>) -> Vec<f64> {
         values.into_iter().flatten().collect()
     }
 
@@ -5775,6 +5846,10 @@ mod tests {
             k0_kittel_validation: None,
             solver_policy: None,
             magnetostatic_bc: Default::default(),
+            include_mechanics: false,
+            mechanical_plan: None,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         }
     }
 
@@ -5828,6 +5903,10 @@ mod tests {
             demag_solver_policy: None,
             periodic_constraint_sets: Vec::new(),
             equilibrium_provenance: None,
+            include_mechanics: false,
+            mechanical_plan: None,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         }
     }
 

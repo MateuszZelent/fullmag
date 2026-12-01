@@ -685,6 +685,24 @@ case "${recipe}" in
     fi
     exec "${python_cmd}" -B "${script_dir}/docker_dev_browser_qa.py" "${browser_qa_args[@]}"
     ;;
+  *"scripts/docker_dev_mpi.py"*)
+    # MPI batch runner owns its resolver, Compose project discovery, and
+    # read-only control-volume verification; do not create host compatibility
+    # links or enter the generic linux-host storage wrapper.
+    mpi_script_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev_mpi.py\" --repo-root \"[^\"]+\"[[:space:]]+--np '([0-9]{1,4})'[[:space:]]+--script '([^']+)'([[:space:]]+--source-root '([^']+)')?([[:space:]]+--port '([0-9]{1,5})')?[[:space:]]*$"
+    if [[ ! "${recipe}" =~ ${mpi_script_pattern} ]]; then
+      echo "[fullmag just] invalid managed Docker DEV MPI script recipe" >&2
+      exit 2
+    fi
+    mpi_script_args=(--repo-root "${repo_root}" --np "${BASH_REMATCH[1]}" --script "${BASH_REMATCH[2]}")
+    if [[ -n "${BASH_REMATCH[4]:-}" ]]; then
+      mpi_script_args+=(--source-root "${BASH_REMATCH[4]}")
+    fi
+    if [[ -n "${BASH_REMATCH[6]:-}" ]]; then
+      mpi_script_args+=(--port "${BASH_REMATCH[6]}")
+    fi
+    exec "${python_cmd}" -B "${script_dir}/docker_dev_mpi.py" "${mpi_script_args[@]}"
+    ;;
   *"scripts/docker_dev.py"*" stop-diagnostic-volume "*)
     diagnostic_stop_pattern="^[^[:space:]]+ \"[^\"]+/scripts/docker_dev.py\" --repo-root \"[^\"]+\" stop-diagnostic-volume --attempt '([0-9a-f]{32})' --config-sha256 '([0-9a-f]{64})' --source-root '([^']+)' --port '([0-9]{4,5})'( --resume-attempt '([0-9a-f]{32})')?( --preview)?[[:space:]]*$"
     if [[ ! "${recipe}" =~ ${diagnostic_stop_pattern} ]]; then

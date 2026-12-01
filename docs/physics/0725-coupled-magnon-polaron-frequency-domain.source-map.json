@@ -1,0 +1,205 @@
+{
+  "document": {
+    "path": "docs/physics/0725-coupled-magnon-polaron-frequency-domain.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented",
+      "reason": "Executable congruently-scaled 3D P1 coupled magnon-polaron Eigenmodes and FrequencyResponse E2E (airbox Poisson static+dynamic demag, harmonic & IDT drives, multi-k M_track branch_id, multi-window SLEPc EPS_GNHEP with Schur delta_v, lossless parallel MUMPS Sylvester inertia across np=1,4, oneMKL PARDISO mtype=13) plus kernel-level 2.5D canonical-z waveguide template (assemble_waveguide_2p5d_template); unsupported options (P2, DMI, Fredkin-Koehler FEM-BEM, oblique roller/LK/PML/SpongeAbl, PicosecondLaserStrain, 2.5D E2E dispatch, multi-k FrequencyResponse) fail closed."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "implemented",
+      "reason": "Executable congruently-scaled 3D P1 complex cuDSS (CUDSS_C_64F, full CUDSS_PHASE_FACTORIZATION, NPIVOTS==0) Shift-and-Invert Block-Ritz eigensolver (including lossless Hermitian cuDSS Sylvester inertia window slicing) and frequency-sweep driven response E2E in magnon_polaron_gpu_ritz.cu and crates/fullmag-runner/src/fem/magnon_polaron.rs; identical fail-closed scope as FEM CPU."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "implemented",
+      "reason": "Executable congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch multilayer (kx, ky, omega) eigensolver (oneMKL LAPACK zgeev via Fullmag::MklGnuThread, libgomp.so.1 ONLY, exact thin-film/multilayer dynamic demag N_hat_{k,k'}, Melcher K_uu^rot Goldstone preservation, exact static-Schur/dynamic-viscous boundary ghost shear closure, M_track branch_id) AND 3D Virieux Harmonic Balance driven response (oneMKL PARDISO mtype=13 reusing Phase 11 symbolic analysis across frequencies, 04 §3.4.5 per-block residual certification <= 1e-8, m_complex on fdm_base.grid, absorbed_power_density in W/m^3). Double precision only; Float32, scalar/spatial DMI, Lebedev4Grid, PlaneStress2D, non-periodic/non-uniform lateral 1D-z eigen, AdeCfsPml/k!=0/periodic-demag/multi-k 3D FrequencyResponse, STT/SOT/Oersted/frozen-spins/thermal, and uncertified EquilibriumMechanicalStateIR fail closed."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "implemented",
+      "reason": "Executable congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch eigensolver via CUDA 12.6 cusolverDnXgeev (CUDA_C_64F, ZERO silent CPU fallback) AND 3D Virieux Harmonic Balance driven response via NVIDIA cuDSS (CUDSS_C_64F, CUDSS_DATA_INFO==0, CUDSS_DATA_NPIVOTS==0) with receipt-accounted CUDA transfers (floquet_dispersion_1d.cu & crates/fullmag-runner/src/fdm/spectral.rs); identical fail-closed scope as FDM CPU."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-mp-coupled-pencil",
+      "symbols": ["L_B_mp", "omega_lambda", "K_qu_uq", "nu_herm"],
+      "sources": [
+        "source-native-pencil-base",
+        "source-fem-mp-pencil-3d",
+        "source-fem-mp-waveguide-2p5d",
+        "source-fem-mp-slepc-hbar",
+        "source-fem-mp-gpu-cudss",
+        "source-fdm-floquet-1d-cpu",
+        "source-fdm-harmonic-balance-3d",
+        "source-fdm-spectral-gpu"
+      ]
+    },
+    {
+      "id": "eq-mp-congruent-scaling",
+      "symbols": ["L_B_tilde", "S_mats", "u_phi_ref", "E_scale", "omega_lambda"],
+      "sources": [
+        "source-fem-mp-congruent-scaling",
+        "source-fem-mp-slepc-hbar",
+        "source-fem-mp-gpu-cudss",
+        "source-fdm-floquet-1d-cpu",
+        "source-fdm-harmonic-balance-3d",
+        "source-fdm-spectral-gpu"
+      ]
+    },
+    {
+      "id": "eq-mp-anticrossing-gap",
+      "symbols": ["H_me_gap", "df_mp", "chi_ph", "M_track", "S_mats"],
+      "sources": [
+        "source-fem-mp-unscale-chi",
+        "source-fem-mp-m-track",
+        "source-fem-mp-runner-runtime",
+        "source-fdm-floquet-1d-cpu",
+        "source-fdm-spectral-runner",
+        "source-py-fd-stage"
+      ]
+    }
+  ],
+  "symbols": [
+    {"id": "L_B_mp", "latex": "$L_{\\text{mp}}, B_{\\text{mp}}$", "meaning": "coupled magnon–polaron stiffness and gyrotropic-mass pencil matrices", "si_unit": "$\\mathrm{J}, \\mathrm{J\\,s}$"},
+    {"id": "L_B_tilde", "latex": "$\\widetilde{L}_{\\text{mp}}, \\widetilde{B}_{\\text{mp}}$", "meaning": "congruently scaled dimensionless pencil matrices", "si_unit": "$1$"},
+    {"id": "S_mats", "latex": "$S, S_L^{\\mathsf{T}}$", "meaning": "right and left diagonal congruence scaling matrices", "si_unit": "$1, \\mathrm{m}, \\mathrm{m\\,s^{-1}}, \\mathrm{A}$"},
+    {"id": "u_phi_ref", "latex": "$u_{\\text{ref}}, \\phi_{\\text{ref}}$", "meaning": "displacement and scalar-potential congruence scales", "si_unit": "$\\mathrm{m}, \\mathrm{A}$"},
+    {"id": "E_scale", "latex": "$E_{\\text{scale}}$", "meaning": "characteristic modal energy scale", "si_unit": "$\\mathrm{J}$"},
+    {"id": "omega_lambda", "latex": "$\\omega, \\lambda$", "meaning": "angular frequency and modal eigenvalue $\\lambda = \\mathrm{i}\\omega$", "si_unit": "$\\mathrm{rad\\,s^{-1}}, \\mathrm{s^{-1}}$"},
+    {"id": "K_qu_uq", "latex": "$K_{qu}, K_{uq}$", "meaning": "cross-coupling magnetoelastic and rotational tangent blocks", "si_unit": "$\\mathrm{N}$"},
+    {"id": "H_me_gap", "latex": "$H_{\\text{me,gap}}$", "meaning": "Turov–Shavrov frozen-lattice effective field gap", "si_unit": "$\\mathrm{A\\,m^{-1}}$"},
+    {"id": "df_mp", "latex": "$\\Delta f_{\\text{mp}}$", "meaning": "magnon–polaron anticrossing frequency gap", "si_unit": "$\\mathrm{Hz}$"},
+    {"id": "chi_ph", "latex": "$\\chi_{\\text{ph}}^{(n)}$", "meaning": "dimensionless phonon participation hybridization index", "si_unit": "$1$"},
+    {"id": "M_track", "latex": "$\\mathcal{M}_{\\text{track}}$", "meaning": "dimensionally uniform branch-tracking energy metric", "si_unit": "$\\mathrm{J}$"},
+    {"id": "nu_herm", "latex": "$\\nu_-^{\\text{Herm}}$", "meaning": "lossless Hermitian Sylvester negative eigenvalue count", "si_unit": "$1$"}
+  ],
+  "sources": [
+    {
+      "id": "source-py-fd-stage",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "frequency_response_stage",
+      "responsibility": "Existing stage-first frequency-response lowering and Floquet metadata entrypoint."
+    },
+    {
+      "id": "source-native-pencil-base",
+      "path": "backends/fem/include/frequency_domain/linearized_dynamic_pencil.hpp",
+      "symbol": "apply_Aomega",
+      "responsibility": "Existing phase-aware magnetic linearized dynamic pencil operator."
+    },
+    {
+      "id": "source-fem-mp-pencil-3d",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "assemble_coupled_magnon_polaron_3d",
+      "responsibility": "3D open/clamped/floquet_airbox coupled magnon-polaron pencil assembly with disjoint K_qq^{mel,0} (anti-double-counting of H_parallel_mel), K_uu^{rot}(m0), N_i*-conjugated A_qu(k) (A_uq = A_qu^H), and unscaled dynamic magnetostatics."
+    },
+    {
+      "id": "source-fem-mp-waveguide-2p5d",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "assemble_waveguide_2p5d_template",
+      "responsibility": "Pre-assembled 2.5D cross-section waveguide template along canonical z (K_uu(k_z) = K_uu^(0) + i*k_z*(K_uu^(1) - (K_uu^(1))^T) + k_z^2*K_uu^(2), A_qu(k_z) = A_qu^(0) - i*k_z*A_qu^(1))."
+    },
+    {
+      "id": "source-fem-mp-congruent-scaling",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "build_congruent_scaling",
+      "responsibility": "Mandatory diagonal congruence scaling L_tilde = E_scale^{-1} S_L^T L S and B_tilde = omega_ref E_scale^{-1} S_L^T B S with corrected row-4 signs (L_44=+M_uu, B_34=-M_uu, B_43=+M_uu) and 3-block Schur impedance assembly."
+    },
+    {
+      "id": "source-fem-mp-unscale-chi",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "unscale_and_certify_mode",
+      "responsibility": "Post-unscaling Psi = S * Psi_tilde evaluation of physical phonon participation ratio chi_ph in [0, 1] and original-descriptor block residuals max(eps_q, eps_phi, eps_u)."
+    },
+    {
+      "id": "source-fem-mp-m-track",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_pencil.cpp",
+      "symbol": "evaluate_m_track_overlap",
+      "responsibility": "Dimensionally homogeneous branch-tracking inner product M_track(omega_ref) = diag(omega_ref * M_G_qq, 0, omega_ref^2 * M_uu) in [J]."
+    },
+    {
+      "id": "source-fem-mp-slepc-hbar",
+      "path": "backends/fem/cpu/frequency_domain/magnon_polaron/magnon_polaron_slepc.cpp",
+      "symbol": "compute_lossless_sylvester_inertia_mumps",
+      "responsibility": "Multi-window SLEPc EPS_GNHEP (STSINVERT + Schur delta_v PCSHELL), lossless parallel MUMPS Sylvester inertia (ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0, INFOG(1)==0, INFOG(28)==0) with static Hessian kernel check, and CPU oneMKL PARDISO mtype=13 driven response."
+    },
+    {
+      "id": "source-fem-mp-gpu-cudss",
+      "path": "backends/fem/gpu/frequency_domain/magnon_polaron/magnon_polaron_gpu_ritz.cu",
+      "symbol": "solve_magnon_polaron_gpu_block_ritz",
+      "responsibility": "GPU complex cuDSS (CUDSS_C_64F) Shift-and-Invert Block-Ritz eigensolver with device-resident Schur delta_v elimination, lossless Hermitian cuDSS Sylvester inertia, and full-factorization frequency-sweep driven response (NPIVOTS == 0)."
+    },
+    {
+      "id": "source-fem-mp-runner-runtime",
+      "path": "crates/fullmag-runner/src/fem/magnon_polaron.rs",
+      "symbol": "execute_fem_coupled_magnon_polaron_frequency_response",
+      "responsibility": "Strict EquilibriumMechanicalStateIR validation, coupled FEM CPU/GPU FrequencyResponse and Eigenmodes runtime wiring, and canonical spectral artifact emission."
+    },
+    {
+      "id": "source-fdm-floquet-1d-cpu",
+      "path": "backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp",
+      "symbol": "solve_floquet_1d_ext",
+      "responsibility": "Congruently-scaled 1D-in-z Virieux staggered Floquet-Bloch multilayer eigensolver (oneMKL LAPACK zgeev), canonical FullMag Ku2/Kc3 anisotropy with SO(3) rot0 pullback, Melcher K_uu^rot, exact 1D-z dynamic demag N_hat_{k,k'}, static-Schur/dynamic-viscous boundary ghost closure, unscaled block residual certification <= 1e-8, and M_track branch_id."
+    },
+    {
+      "id": "source-fdm-harmonic-balance-3d",
+      "path": "backends/fdm/cpu/elastodynamics/floquet_dispersion_1d.cpp",
+      "symbol": "solve_harmonic_balance_3d",
+      "responsibility": "Congruently-scaled 3D Virieux Harmonic Balance driven-response solver (oneMKL PARDISO mtype=13 with Phase 11 reuse on CPU / cuDSS CUDSS_C_64F on GPU) with solid-air-safe u0 gradient reconstruction, coupled LK ghost traction, exact 04 §3.4.5 per-block residual certification <= 1e-8, and absorbed power."
+    },
+    {
+      "id": "source-fdm-spectral-gpu",
+      "path": "backends/fdm/gpu/cuda/elastodynamics/floquet_dispersion_1d.cu",
+      "symbol": "gpu_cusolver_zgeev_colmajor",
+      "responsibility": "Genuine GPU 1D-in-z Floquet eigensolver via CUDA 12.6 cusolverDnXgeev (CUDA_C_64F) and GPU 3D Harmonic Balance via complex cuDSS (CUDSS_C_64F, NPIVOTS == 0) with receipt-accounted transfers."
+    },
+    {
+      "id": "source-fdm-spectral-runner",
+      "path": "crates/fullmag-runner/src/fdm/spectral.rs",
+      "symbol": "execute_fdm_coupled_eigen",
+      "responsibility": "Production FDM CPU/GPU runner wiring for FdmEigenPlanIR and FdmFrequencyResponsePlanIR (routing via fullmag_fdm_solve_floquet_1d_ext_v1 and fullmag_fdm_solve_harmonic_balance_3d_v1; frozen v1 stub fullmag_fdm_solve_floquet_1d_v1 returns UNSUPPORTED), canonical Voigt b_iso, strict EquilibriumMechanicalStateIR & fail-closed validation, m_complex extraction on fdm_base.grid, and absorbed_power_density in W/m^3."
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "study.stages.add_eigenmodes.include_mechanics",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "$1$",
+        "validation": "boolean requiring active elasticity",
+        "meaning": "enable coupled magnon–polaron eigenproblem",
+        "backend_support": "FEM CPU/GPU & FDM CPU/GPU (implemented)",
+        "problem_ir": "studies[].eigenmodes.include_mechanics"
+      },
+      {
+        "python": "study.stages.add_eigenmodes.equilibrium_source",
+        "type": "str",
+        "default": "required",
+        "si_unit": "$1$",
+        "validation": "valid prior coupled relax stage id",
+        "meaning": "certified $(\\mathbf{m}_0, \\mathbf{u}_0)$ handoff source",
+        "backend_support": "FEM CPU/GPU & FDM CPU/GPU (implemented)",
+        "problem_ir": "studies[].eigenmodes.equilibrium_source"
+      },
+      {
+        "python": "study.stages.add_frequency_response.include_mechanics",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "$1$",
+        "validation": "boolean requiring active elasticity",
+        "meaning": "enable coupled harmonic response and $S_{21}(\\omega)$",
+        "backend_support": "FEM CPU/GPU & FDM CPU/GPU (implemented)",
+        "problem_ir": "studies[].frequency_response.include_mechanics"
+      }
+    ]
+  }
+}

@@ -376,7 +376,10 @@ pub enum FdmMultilayerObservationLane {
 impl FdmMultilayerObservationLane {
     fn accepts_engine(self, execution_engine: &str) -> bool {
         match self {
-            Self::Cpu => execution_engine == "cpu_reference_multilayer",
+            Self::Cpu => matches!(
+                execution_engine,
+                "cpu_reference_multilayer" | "fdm_cpu_native_hpc"
+            ),
             Self::Gpu => matches!(
                 execution_engine,
                 "cuda_assisted_multilayer"
@@ -600,6 +603,8 @@ impl ObservationProviderResolver {
             BackendPlanIR::Fem(_) => Some(ObservationLane::FemMagneticOnly),
             BackendPlanIR::FemEigen(_)
             | BackendPlanIR::FemFrequencyResponse(_)
+            | BackendPlanIR::FdmEigen(_)
+            | BackendPlanIR::FdmFrequencyResponse(_)
             | BackendPlanIR::AntennaExternalLeadInspection(_) => None,
         };
         Self { lane }

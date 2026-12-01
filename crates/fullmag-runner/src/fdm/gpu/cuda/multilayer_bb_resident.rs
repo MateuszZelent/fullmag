@@ -27,6 +27,10 @@ fn ns(at: Instant) -> u64 {
 struct Evaluation {
     state: StateObservables,
     products: [f64; 6],
+    e_el: f64,
+    e_kin_el: f64,
+    e_mel: f64,
+    elastic_res: f64,
 }
 fn evaluate(
     backend: &RefCell<NativeFdmBackend>,
@@ -36,6 +40,12 @@ fn evaluate(
     packed: &mut [[f64; 20]],
 ) -> Result<Evaluation, RunError> {
     backend.borrow_mut().multilayer_bb_op(0, 0.0, packed)?;
+    let (e_el, e_kin_el, e_mel, elastic_res) = if backend.borrow().has_elastodynamics() {
+        let (el, kin, mel, res, _, _) = backend.borrow().get_mech_scalars()?;
+        (el, kin, mel, res)
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    };
     let mut state = template.clone();
     state.exchange_energy = 0.0;
     state.demag_energy = 0.0;
@@ -94,9 +104,18 @@ fn evaluate(
         + state.demag_energy
         + state.external_energy
         + state.anisotropy_energy
-        + state.dmi_energy;
+        + state.dmi_energy
+        + e_mel
+        + e_el;
     state.max_torque_all_Apm = state.max_torque_Apm;
-    Ok(Evaluation { state, products })
+    Ok(Evaluation {
+        state,
+        products,
+        e_el,
+        e_kin_el,
+        e_mel,
+        elastic_res,
+    })
 }
 /// Every trial-side error crosses the accepted-state restoration seam.
 /// Keep the primary failure legible if restoration or its fresh field fails.
@@ -121,7 +140,7 @@ fn restore_after_error(
 }
 
 fn stats(
-    state: &StateObservables,
+    eval: &Evaluation,
     step: u64,
     lambda: f64,
     started: Instant,
@@ -133,8 +152,17 @@ fn stats(
     scalar_reads: u64,
     scalar_bytes: u64,
 ) -> StepStats {
-    let mut s =
-        crate::fdm::multilayer::make_multilayer_step_stats(step, 0.0, 0.0, ns(started), state);
+    let mut s = crate::fdm::multilayer::make_multilayer_step_stats(
+        step,
+        0.0,
+        0.0,
+        ns(started),
+        &eval.state,
+    );
+    s.e_el = eval.e_el;
+    s.e_kin_el = eval.e_kin_el;
+    s.e_mel = eval.e_mel;
+    s.elastic_residual_norm = eval.elastic_res;
     s.pseudo_time_s = None;
     s.relaxation_line_search_wall_time_ns = evaluate_ns;
     s.relaxation_retraction_wall_time_ns = retract_ns;
@@ -207,7 +235,7 @@ pub(super) fn execute_resident_bb(
     let mut plateau = RelaxationEnergyPlateauWindow::default();
     let mut confirmation = RelaxationTorqueConfirmation::default();
     let mut s = stats(
-        &current.state,
+        &current,
         0,
         0.0,
         started,
@@ -363,12 +391,11 @@ pub(super) fn execute_resident_bb(
             current = evaluate(backend, plan, contexts, &template, &mut packed)?;
             evaluations += 1;
             control_reads += 1;
-            if unrepresentable
-                && control
-                    .stop
-                    .torque_tolerance_apm
-                    .is_some_and(|limit| s.max_torque_Apm <= limit)
-            {
+            let torque_below_threshold = control
+                .stop
+                .torque_tolerance_apm
+                .is_some_and(|limit| s.max_torque_Apm.is_finite() && s.max_torque_Apm <= limit);
+            if torque_below_threshold && control.stop.energy_tolerance_j.is_none() {
                 for _ in 0..3 {
                     if poll(observe, &s)? {
                         cancelled = true;
@@ -378,7 +405,7 @@ pub(super) fn execute_resident_bb(
                     evaluations += 1;
                     control_reads += 1;
                     s = stats(
-                        &current.state,
+                        &current,
                         accepted_steps,
                         0.0,
                         started,
@@ -422,7 +449,7 @@ pub(super) fn execute_resident_bb(
         accepted_steps += 1;
         plateau.record(current.state.total_energy);
         s = stats(
-            &current.state,
+            &current,
             accepted_steps,
             trial_lambda,
             started,

@@ -446,11 +446,16 @@ pub(crate) fn resolved_quantity_capability_for_snapshot(
         .resolved_precision
         .as_deref()
         .unwrap_or(snapshot.session.precision.as_str());
+    let domain_allowed_in_field_only = match spec.domain {
+        fullmag_quantities::QuantityDomain::MagneticOnly => false,
+        fullmag_quantities::QuantityDomain::MechanicalDomain
+        | fullmag_quantities::QuantityDomain::FullDomain => true,
+    };
     let field_only = snapshot.metadata.as_ref()
         .and_then(|metadata| metadata.get("magnetic_state_present"))
         .and_then(serde_json::Value::as_bool) == Some(false);
     let capabilities = snapshot.capabilities.as_ref().filter(|_| {
-        !(field_only && spec.domain == fullmag_quantities::QuantityDomain::MagneticOnly)
+        !field_only || domain_allowed_in_field_only
     });
     let mut carriers = carriers;
     if capabilities.is_none() && !field_only {
@@ -490,7 +495,7 @@ pub(crate) fn resolved_quantity_capability_for_snapshot(
         ),
         None if materialization == QuantityMaterializationCapability::Materialized
             && !carriers.is_empty()
-            && spec.domain != fullmag_quantities::QuantityDomain::MagneticOnly
+            && domain_allowed_in_field_only
             && field_only =>
         {
             // A validated stored field is a read provider, not a solver provider.

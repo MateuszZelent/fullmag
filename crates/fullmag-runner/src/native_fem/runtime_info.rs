@@ -422,16 +422,35 @@ const FEM_GPU_KNOWN_OPERATOR_MASK: u64 = ffi::FULLMAG_FEM_GPU_OPERATOR_EXCHANGE
     | ffi::FULLMAG_FEM_GPU_OPERATOR_PRECONDITIONER
     | ffi::FULLMAG_FEM_GPU_OPERATOR_PROJECTED_GRADIENT_BB
     | ffi::FULLMAG_FEM_GPU_OPERATOR_NONLINEAR_CG
-    | ffi::FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE;
+    | ffi::FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE
+    | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION
+    | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE
+    | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG
+    | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG;
 
 /// One linear-solve realization per demag solve (docs/physics/0997): a
 /// preconditioned Krylov solve or a direct factorization, never both, and a
-/// direct factorization only as the demag solve.
+/// direct factorization only as the demag solve. Likewise, a coupled mechanics
+/// direct solve excludes mechanics Krylov AMG, and any mechanics linear-solve
+/// bit requires `MECHANICS_RHS_AND_PROJECTION`.
 fn linear_solve_operator_bits_are_consistent(required_operator_mask: u64) -> bool {
     let krylov = required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_PRECONDITIONER != 0;
     let direct = required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE != 0;
     let demag_solve = required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_DEMAG_SOLVE != 0;
-    !(krylov && direct) && (!direct || demag_solve)
+    let mech_direct =
+        required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE != 0;
+    let mech_frozen =
+        required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG != 0;
+    let mech_krylov =
+        required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG != 0;
+    let mech_rhs =
+        required_operator_mask & ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION != 0;
+    let mech_solve = mech_direct || mech_krylov || mech_frozen;
+    !(krylov && direct)
+        && (!direct || demag_solve)
+        && !(mech_direct && mech_krylov)
+        && !(mech_frozen && mech_krylov)
+        && (!mech_solve || mech_rhs)
 }
 
 /// Provenance name of the native GPU demag linear-solver realization, or
@@ -962,9 +981,10 @@ pub(crate) fn stage_completion_is_representability_stationary(
 mod tests {
     use super::*;
 
-    /// Every known operator with the default Krylov linear solve.
-    const KRYLOV_RECEIPT_MASK: u64 =
-        FEM_GPU_KNOWN_OPERATOR_MASK & !ffi::FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE;
+    /// Every known operator with the default Krylov linear solve (excluding both direct-solve bits).
+    const KRYLOV_RECEIPT_MASK: u64 = FEM_GPU_KNOWN_OPERATOR_MASK
+        & !(ffi::FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE);
 
     fn execution_receipt_fixture() -> ffi::fullmag_fem_gpu_execution_receipt_v1 {
         ffi::fullmag_fem_gpu_execution_receipt_v1 {
@@ -1161,6 +1181,53 @@ mod tests {
     }
 
     #[test]
+    fn gpu_execution_receipt_validates_mechanics_linear_solve_bits() {
+        let base = ffi::FULLMAG_FEM_GPU_OPERATOR_EXCHANGE
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_LLG_RHS
+            | ffi::FULLMAG_FEM_GPU_OPERATOR_RK_STEPPER;
+        let receipt_for = |mech_bits: u64| {
+            let mask = base | mech_bits;
+            ffi::fullmag_fem_gpu_execution_receipt_v1 {
+                required_operator_mask: mask,
+                resolved_device_operator_mask: mask,
+                executed_device_operator_mask: mask,
+                ..execution_receipt_fixture()
+            }
+        };
+
+        for valid_mech in [
+            ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION
+                | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE
+                | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG,
+            ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION
+                | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
+        ] {
+            assert!(
+                NativeFemGpuExecutionReceipt::from_ffi(receipt_for(valid_mech)).is_ok(),
+                "valid mechanics bit mask {valid_mech:#x} must be accepted"
+            );
+        }
+
+        for invalid_mech in [
+            ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION
+                | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE
+                | ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
+            ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE,
+            ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG,
+            ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
+        ] {
+            let err = NativeFemGpuExecutionReceipt::from_ffi(receipt_for(invalid_mech))
+                .expect_err("conflicting or orphan mechanics bit mask must be rejected");
+            assert!(
+                err.message
+                    .contains("conflicting_linear_solve_operator_bits"),
+                "unexpected error for {invalid_mech:#x}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
     fn gpu_demag_linear_solver_maps_native_values() {
         assert_eq!(
             gpu_demag_linear_solver_name(ffi::FULLMAG_FEM_GPU_DEMAG_LINEAR_SOLVER_UNAVAILABLE)
@@ -1254,7 +1321,7 @@ mod tests {
     #[test]
     fn gpu_operator_bits_and_linear_solver_values_mirror_the_c_header() {
         let header = include_str!("../../../../native/include/fullmag_fem.h");
-        let mirrored: [(&str, u64); 13] = [
+        let mirrored: [(&str, u64); 17] = [
             ("FULLMAG_FEM_GPU_OPERATOR_EXCHANGE", ffi::FULLMAG_FEM_GPU_OPERATOR_EXCHANGE),
             ("FULLMAG_FEM_GPU_OPERATOR_DEMAG_RHS", ffi::FULLMAG_FEM_GPU_OPERATOR_DEMAG_RHS),
             ("FULLMAG_FEM_GPU_OPERATOR_DEMAG_SOLVE", ffi::FULLMAG_FEM_GPU_OPERATOR_DEMAG_SOLVE),
@@ -1271,6 +1338,22 @@ mod tests {
             ),
             ("FULLMAG_FEM_GPU_OPERATOR_NONLINEAR_CG", ffi::FULLMAG_FEM_GPU_OPERATOR_NONLINEAR_CG),
             ("FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE", ffi::FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE),
+            (
+                "FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION",
+                ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_RHS_AND_PROJECTION,
+            ),
+            (
+                "FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE",
+                ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_DIRECT_SOLVE,
+            ),
+            (
+                "FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG",
+                ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_FROZEN_FACTOR_PCG,
+            ),
+            (
+                "FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG",
+                ffi::FULLMAG_FEM_GPU_OPERATOR_MECHANICS_KRYLOV_AMG,
+            ),
         ];
         let mut union = 0_u64;
         for (name, value) in mirrored {

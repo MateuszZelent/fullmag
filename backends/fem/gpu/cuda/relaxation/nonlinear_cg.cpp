@@ -20,6 +20,7 @@
 #include "gpu/cuda/relaxation/bb_exchange_mass.hpp"
 
 #include "context.hpp"
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 #include "gpu/cuda/runtime/nvtx_ranges.hpp"
 
 #if FULLMAG_HAS_CUDA_RUNTIME
@@ -182,6 +183,7 @@ uint64_t ncg_configuration_signature(const Context &ctx) noexcept
         signature, static_cast<uint64_t>(ctx.dmi.bulk_enabled));
     signature = mix_signature(
         signature, static_cast<uint64_t>(ctx.magnetoelastic.enabled));
+    signature = mix_signature(signature, gpu_mechanics_config_signature(ctx));
     signature = mix_signature(
         signature, static_cast<uint64_t>(ctx.magnetoelastic.uniform_strain));
     signature = mix_signature(
@@ -204,6 +206,7 @@ bool consume_ncg_accepted_evaluation(
     auto &relaxation = ctx.gpu_state.device.relaxation;
     auto &token = relaxation.accepted_evaluation;
     const bool exact_match =
+        !gpu_mechanics_is_active(ctx) &&
         token.valid &&
         token.accepted_step == ctx.relaxation.accepted_steps &&
         token.state_generation == relaxation.state_generation &&
@@ -885,6 +888,10 @@ bool gpu_relax_restore_previous_state(
             "cudaMemcpyAsync GPU nonlinear-CG restore previous m",
             reason) ||
         !gpu_relax_restore_previous_direction(ctx, stream, rollback, reason)) {
+        return false;
+    }
+    if (gpu_mechanics_is_active(ctx) &&
+        !restore_gpu_mechanics_primal_dual_reference(ctx, reason)) {
         return false;
     }
     if (!cuda_ok(
@@ -1604,6 +1611,11 @@ int gpu_relax_nonlinear_cg_step(
         error = reason;
         return FULLMAG_FEM_ERR_INTERNAL;
     }
+    if (gpu_mechanics_is_active(ctx) &&
+        !capture_gpu_mechanics_primal_dual_reference(ctx, gpu.rk.m_backup, reason)) {
+        error = reason;
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
 
     double current_energy = 0.0;
     GpuDirectEnergySnapshot current_snapshot{};
@@ -1894,6 +1906,15 @@ int gpu_relax_nonlinear_cg_step(
     GpuNcgArmijoState armijo_state;
     {
         FULLMAG_NVTX_RANGE("fem.relax.armijo");
+        struct GpuMechTrialScope {
+            Context &c;
+            explicit GpuMechTrialScope(Context &ctx_in) : c(ctx_in) {
+                if (gpu_mechanics_is_active(c)) c.gpu_mechanics->in_direct_minimizer_trial = true;
+            }
+            ~GpuMechTrialScope() {
+                if (gpu_mechanics_is_active(c)) c.gpu_mechanics->in_direct_minimizer_trial = false;
+            }
+        } mech_trial_scope(ctx);
         while (true) {
             fullmag_cuda_relax_retract_field(
                 gpu.rk.m_backup.x,
@@ -2204,6 +2225,17 @@ int gpu_relax_nonlinear_cg_step(
             rollback,
             "accepted Armijo proof validation failure",
             "GPU nonlinear-CG accepted Armijo proof is invalid",
+            error);
+    }
+
+    if (gpu_mechanics_is_active(ctx) &&
+        !commit_gpu_mechanics_quasistatic_accepted(ctx, gpu.magnetization.m, reason)) {
+        return gpu_relax_restore_previous_state_after_failure(
+            ctx,
+            stream,
+            rollback,
+            "accepted-step GPU mechanics commit failure",
+            reason,
             error);
     }
 

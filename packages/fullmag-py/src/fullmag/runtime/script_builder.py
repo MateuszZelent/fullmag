@@ -468,6 +468,27 @@ def export_builder_draft(
         ],
         "excitation_analysis": _export_excitation_analysis(base_problem),
     }
+    if base_problem.elasticity_modules:
+        draft["elasticity_modules"] = [
+            module.to_ir() for module in base_problem.elasticity_modules
+        ]
+    if base_problem.magnetoelastic_modules:
+        elasticity_by_object = {
+            module.object_id: module.elasticity
+            for module in base_problem.elasticity_modules
+        }
+        draft["magnetoelastic_modules"] = [
+            module.to_ir(elasticity=elasticity_by_object.get(module.object_id))
+            for module in base_problem.magnetoelastic_modules
+        ]
+    if base_problem.acoustic_drives:
+        draft["acoustic_drives"] = [
+            drive.to_ir() for drive in base_problem.acoustic_drives
+        ]
+    if base_problem.mechanical_bcs:
+        draft["mechanical_bcs"] = [
+            bc.to_ir() for bc in base_problem.mechanical_bcs
+        ]
     hidden_object_ids = authored_problem.runtime_metadata.get("hidden_scene_object_ids")
     if hidden_object_ids:
         draft["hidden_scene_object_ids"] = hidden_object_ids
@@ -686,6 +707,15 @@ def render_loaded_problem_as_script(
     if region_owned_lines:
         lines.append("")
         lines.extend(region_owned_lines)
+    mechanics_lines = _render_mechanics_modules_and_drives(
+        base_problem,
+        magnet_vars,
+        overrides=overrides,
+        surface=surface,
+    )
+    if mechanics_lines:
+        lines.append("")
+        lines.extend(mechanics_lines)
     geom_viz_lines = _render_geometry_visualization_hints(
         base_problem, magnet_vars, base_problem.runtime_metadata
     )
@@ -1506,6 +1536,7 @@ def _render_scene_document_bootstrap(
     handles: list[str] = []
     snapshot_handles: dict[str, str] = {}
     snapshot_handles_by_id: dict[str, str] = {}
+    mechanics_handles_by_id: dict[str, str] = {}
     for index, raw_object in enumerate(objects):
         if not isinstance(raw_object, Mapping):
             raise ValueError(f"SceneDocument geometry {index} must be an object.")
@@ -1522,6 +1553,12 @@ def _render_scene_document_bootstrap(
                     f"{auxiliary} = study.antenna_object({shape}, "
                     f"name={_python_literal(name)}, object_id={_python_literal(object_id)}{key_arg})"
                 )
+            elif role == "solid":
+                lines.append(
+                    f"{auxiliary} = study.solid({shape}, "
+                    f"name={_python_literal(name)}, object_id={_python_literal(object_id)}{key_arg})"
+                )
+                mechanics_handles_by_id[object_id] = auxiliary
             else:
                 lines.append(
                     f"{auxiliary} = study.geometry_object({shape}, "
@@ -1543,6 +1580,7 @@ def _render_scene_document_bootstrap(
         handles.append(handle)
         snapshot_handles[name] = handle
         snapshot_handles_by_id[object_id] = handle
+        mechanics_handles_by_id[object_id] = handle
         material = raw_object.get("material")
         physics_stack = raw_object.get("physics_stack")
         explicit_dmi_kinds = (
@@ -1704,6 +1742,16 @@ def _render_scene_document_bootstrap(
         lines.append(_render_current_module_override(module, surface="study"))
     for mode in builder.get("antenna_port_modes") or []:
         lines.append(_render_antenna_port_mode_payload_line(mode))
+    lines.extend(
+        _render_mechanics_payload_lines(
+            elasticity_modules=builder.get("elasticity_modules") or (),
+            magnetoelastic_modules=builder.get("magnetoelastic_modules") or (),
+            acoustic_drives=builder.get("acoustic_drives") or (),
+            mechanical_bcs=builder.get("mechanical_bcs") or (),
+            vars_by_object_id=mechanics_handles_by_id,
+            magnet_vars_by_object_id=snapshot_handles_by_id,
+        )
+    )
 
     active_execution_intent = validate_execution_intent_fields(builder, context="builder")
     # Region references are also used by object-scoped damping, even before a stage is added.
@@ -2146,6 +2194,9 @@ def _render_scene_stage_bootstrap(
                 "g",
                 "autosave",
                 "table_autosave",
+                "mechanics",
+                "elastic_rtol",
+                "mechanical_solver",
             },
         )
         kwargs = _scene_relax_stage_kwargs(stage, solver=solver)
@@ -2179,6 +2230,11 @@ def _render_scene_stage_bootstrap(
                 "g",
                 "autosave",
                 "sampling",
+                "mechanics",
+                "mechanical_scheme",
+                "mechanical_solver",
+                "elastic_rtol",
+                "mechanical_dt",
             },
         )
         until_seconds = _finite_number(stage.get("until_seconds"))
@@ -2189,6 +2245,21 @@ def _render_scene_stage_bootstrap(
         solver_call = _render_scene_solver_call(stage)
         solver_lines = [solver_call] if solver_call is not None else []
         kwargs: dict[str, object] = {"until": until_seconds, **stage_id_arg}
+        run_mechanics = _text_value(stage.get("mechanics"))
+        if run_mechanics and run_mechanics != "none":
+            kwargs["mechanics"] = run_mechanics
+        run_mech_scheme = _text_value(stage.get("mechanical_scheme"))
+        if run_mech_scheme and run_mech_scheme != "auto":
+            kwargs["mechanical_scheme"] = run_mech_scheme
+        run_mech_solver = _text_value(stage.get("mechanical_solver"))
+        if run_mech_solver and run_mech_solver != "auto":
+            kwargs["mechanical_solver"] = run_mech_solver
+        run_elastic_rtol = _finite_number(stage.get("elastic_rtol"))
+        if run_elastic_rtol is not None and run_mechanics == "quasistatic":
+            kwargs["elastic_rtol"] = run_elastic_rtol
+        run_mech_dt = _finite_number(stage.get("mechanical_dt"))
+        if run_mech_dt is not None:
+            kwargs["mechanical_dt"] = run_mech_dt
         run_call = f"study.stages.add_run({_python_keyword_args(kwargs)})"
         run_call += _render_scene_stage_autosave_suffix(stage.get("autosave"))
         return [
@@ -2220,6 +2291,9 @@ def _render_scene_stage_bootstrap(
                 "g",
                 "autosave",
                 "table_autosave",
+                "mechanics",
+                "elastic_rtol",
+                "mechanical_solver",
             },
         )
         kwargs = _scene_relax_stage_kwargs(stage, solver=solver)
@@ -2269,6 +2343,9 @@ def _render_scene_stage_bootstrap(
                 "eigen_spin_wave_bc_config",
                 "eigen_magnetostatic_bc",
                 "eigen_bias_field_sweep",
+                "eigen_include_mechanics",
+                "eigen_equilibrium_mechanics",
+                "eigen_mechanical_damping_policy",
             },
         )
         raw_count = stage.get("eigen_count")
@@ -2302,6 +2379,16 @@ def _render_scene_stage_bootstrap(
         equilibrium_artifact = _text_value(stage.get("eigen_equilibrium_artifact"))
         if equilibrium_artifact:
             kwargs["equilibrium_artifact"] = equilibrium_artifact
+        if stage.get("eigen_include_mechanics") is True:
+            kwargs["include_mechanics"] = True
+        eigen_mech_damp = _text_value(stage.get("eigen_mechanical_damping_policy"))
+        if eigen_mech_damp:
+            kwargs["mechanical_damping_policy"] = eigen_mech_damp
+        eigen_eq_mech = stage.get("eigen_equilibrium_mechanics")
+        if isinstance(eigen_eq_mech, Mapping):
+            kwargs["equilibrium_mechanics"] = _RawExpression(
+                _render_equilibrium_mechanics_expr(eigen_eq_mech)
+            )
         solver_fields = (
             ("solver_rtol", "eigen_solver_rtol", ("eigen_solver_residual_tolerance",)),
             (
@@ -2408,6 +2495,9 @@ def _render_scene_stage_bootstrap(
                 "frequency_k_path",
                 "frequency_spin_wave_bc_config",
                 "frequency_spin_wave_bc",
+                "frequency_include_mechanics",
+                "frequency_equilibrium_mechanics",
+                "frequency_mechanical_damping_policy",
             },
         )
         frequencies = _scene_float_sequence(
@@ -2444,6 +2534,16 @@ def _render_scene_stage_bootstrap(
             value = stage.get(source)
             if value not in (None, ""):
                 kwargs[target] = value
+        if stage.get("frequency_include_mechanics") is True:
+            kwargs["include_mechanics"] = True
+        freq_mech_damp = _text_value(stage.get("frequency_mechanical_damping_policy"))
+        if freq_mech_damp:
+            kwargs["mechanical_damping_policy"] = freq_mech_damp
+        freq_eq_mech = stage.get("frequency_equilibrium_mechanics")
+        if isinstance(freq_eq_mech, Mapping):
+            kwargs["equilibrium_mechanics"] = _RawExpression(
+                _render_equilibrium_mechanics_expr(freq_eq_mech)
+            )
         max_iterations = _positive_int(stage.get("frequency_solver_max_iterations"))
         if max_iterations is not None:
             kwargs["solver_max_iterations"] = max_iterations
@@ -2950,6 +3050,15 @@ def _scene_relax_stage_kwargs(
     # Global integration settings apply to LLG, not to direct minimization.
     # Explicit stage controls still reach the public DSL's strict validator.
     kwargs.update(_relax_stage_timestep_kwargs(stage, solver if _scene_relax_uses_llg(stage) else {}))
+    relax_mechanics = _text_value(stage.get("mechanics"))
+    if relax_mechanics and relax_mechanics != "none":
+        kwargs["mechanics"] = relax_mechanics
+    relax_elastic_rtol = _finite_number(stage.get("elastic_rtol"))
+    if relax_elastic_rtol is not None:
+        kwargs["elastic_rtol"] = relax_elastic_rtol
+    relax_mech_solver = _text_value(stage.get("mechanical_solver"))
+    if relax_mech_solver and relax_mech_solver != "auto":
+        kwargs["mechanical_solver"] = relax_mech_solver
     return kwargs
 
 
@@ -4230,6 +4339,11 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
             payload["table_autosave"] = stage.table_autosave.to_ir()
         if stage.autosave is not None:
             payload["autosave"] = stage.autosave.to_ir()
+        if study.mechanics != "none":
+            payload["mechanics"] = study.mechanics
+            payload["elastic_rtol"] = study.elastic_rtol
+        if study.mechanical_solver != "auto":
+            payload["mechanical_solver"] = study.mechanical_solver
         if study.dynamics is not None:
             payload.update(
                 {
@@ -4293,6 +4407,21 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
                 and solver_policy.max_linear_iterations is not None
                 else ""
             ),
+            **(
+                {"eigen_include_mechanics": True}
+                if study.include_mechanics
+                else {}
+            ),
+            **(
+                {"eigen_equilibrium_mechanics": study.equilibrium_mechanics.to_ir()}
+                if study.equilibrium_mechanics is not None
+                else {}
+            ),
+            **(
+                {"eigen_mechanical_damping_policy": study.mechanical_damping_policy}
+                if study.mechanical_damping_policy is not None
+                else {}
+            ),
         }
     if isinstance(study, FrequencyResponse):
         return {
@@ -4344,6 +4473,21 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
                 and study.solver_policy.restart_iterations is not None
                 else ""
             ),
+            **(
+                {"frequency_include_mechanics": True}
+                if study.include_mechanics
+                else {}
+            ),
+            **(
+                {"frequency_equilibrium_mechanics": study.equilibrium_mechanics.to_ir()}
+                if study.equilibrium_mechanics is not None
+                else {}
+            ),
+            **(
+                {"frequency_mechanical_damping_policy": study.mechanical_damping_policy}
+                if study.mechanical_damping_policy is not None
+                else {}
+            ),
         }
     payload = {
         "kind": "run",
@@ -4372,6 +4516,16 @@ def _export_stage_draft(stage: LoadedStage) -> dict[str, object]:
     }
     if stage.autosave is not None:
         payload["autosave"] = stage.autosave.to_ir()
+    if study.mechanics != "none":
+        payload["mechanics"] = study.mechanics
+        if study.mechanics == "quasistatic":
+            payload["elastic_rtol"] = study.elastic_rtol
+    if study.mechanical_scheme != "auto":
+        payload["mechanical_scheme"] = study.mechanical_scheme
+    if study.mechanical_solver != "auto":
+        payload["mechanical_solver"] = study.mechanical_solver
+    if study.mechanical_dt is not None:
+        payload["mechanical_dt"] = study.mechanical_dt
     return payload
 
 
@@ -5351,6 +5505,9 @@ def _render_geometry_and_materials(
         if role == "antenna":
             constructor = "antenna_object"
             type_suffix = ""
+        elif role == "solid":
+            constructor = "solid"
+            type_suffix = ""
         else:
             constructor = "geometry_object"
             type_suffix = f", type={_py_repr(role)}"
@@ -6050,6 +6207,10 @@ def _render_geometries_from_override(
             if role == "antenna":
                 lines.append(
                     f"{var_name} = {_surface_call(surface, 'antenna_object')}({expr}, name={_py_repr(name)}{object_id_arg})"
+                )
+            elif role == "solid":
+                lines.append(
+                    f"{var_name} = {_surface_call(surface, 'solid')}({expr}, name={_py_repr(name)}{object_id_arg})"
                 )
             else:
                 lines.append(
@@ -11129,6 +11290,35 @@ def _render_stages(
                     f"equilibrium_policy={_py_repr(sweep.equilibrium_policy)}, "
                     f"continuation_seed={_py_repr(sweep.continuation_seed)})"
                 )
+            eigen_include_mech_ov = stage_override.get("eigen_include_mechanics")
+            eigen_include_mech = (
+                bool(eigen_include_mech_ov)
+                if isinstance(eigen_include_mech_ov, bool)
+                else study.include_mechanics
+            )
+            if eigen_include_mech:
+                call_parts.append("include_mechanics=True")
+            eigen_eq_mech_ov = stage_override.get("eigen_equilibrium_mechanics")
+            eigen_eq_mech = (
+                eigen_eq_mech_ov
+                if isinstance(eigen_eq_mech_ov, Mapping)
+                else (
+                    study.equilibrium_mechanics.to_ir()
+                    if study.equilibrium_mechanics is not None
+                    else None
+                )
+            )
+            if isinstance(eigen_eq_mech, Mapping):
+                call_parts.append(
+                    f"equilibrium_mechanics={_render_equilibrium_mechanics_expr(eigen_eq_mech)}"
+                )
+            eigen_mech_damp = _override_string(
+                stage_override,
+                "eigen_mechanical_damping_policy",
+                study.mechanical_damping_policy,
+            )
+            if eigen_mech_damp is not None:
+                call_parts.append(f"mechanical_damping_policy={_py_repr(eigen_mech_damp)}")
             if is_study_surface:
                 lines.append(f"study.stages.add_eigenmodes({', '.join(call_parts)})")
             else:
@@ -11179,6 +11369,35 @@ def _render_stages(
                     call_parts.append(f"solver_rtol={_py_number(study.solver_policy.rtol)}")
             if study.k_vector is not None:
                 call_parts.append(f"k_vector={study.k_vector!r}")
+            freq_include_mech_ov = stage_override.get("frequency_include_mechanics")
+            freq_include_mech = (
+                bool(freq_include_mech_ov)
+                if isinstance(freq_include_mech_ov, bool)
+                else study.include_mechanics
+            )
+            if freq_include_mech:
+                call_parts.append("include_mechanics=True")
+            freq_eq_mech_ov = stage_override.get("frequency_equilibrium_mechanics")
+            freq_eq_mech = (
+                freq_eq_mech_ov
+                if isinstance(freq_eq_mech_ov, Mapping)
+                else (
+                    study.equilibrium_mechanics.to_ir()
+                    if study.equilibrium_mechanics is not None
+                    else None
+                )
+            )
+            if isinstance(freq_eq_mech, Mapping):
+                call_parts.append(
+                    f"equilibrium_mechanics={_render_equilibrium_mechanics_expr(freq_eq_mech)}"
+                )
+            freq_mech_damp = _override_string(
+                stage_override,
+                "frequency_mechanical_damping_policy",
+                study.mechanical_damping_policy,
+            )
+            if freq_mech_damp is not None:
+                call_parts.append(f"mechanical_damping_policy={_py_repr(freq_mech_damp)}")
             if is_study_surface:
                 lines.append(f"study.stages.add_frequency_response({', '.join(call_parts)})")
             else:
@@ -11337,6 +11556,17 @@ def _render_stages(
                             study.dynamics.adaptive_timestep
                         )
                     )
+            relax_mechanics = _override_string(stage_override, "mechanics", study.mechanics) or study.mechanics
+            relax_elastic_rtol = _override_number(stage_override, "elastic_rtol", study.elastic_rtol)
+            relax_mech_solver = _override_string(
+                stage_override, "mechanical_solver", study.mechanical_solver
+            ) or study.mechanical_solver
+            if relax_mechanics != "none":
+                call_parts.append(f"mechanics={_py_repr(relax_mechanics)}")
+                if relax_elastic_rtol is not None and relax_elastic_rtol != 1e-10:
+                    call_parts.append(f"elastic_rtol={_py_float_roundtrip(relax_elastic_rtol)}")
+            if relax_mech_solver != "auto":
+                call_parts.append(f"mechanical_solver={_py_repr(relax_mech_solver)}")
             if is_study_surface:
                 relax_call = f"study.stages.add_relax({', '.join(call_parts)})"
                 if stage.table_autosave is not None:
@@ -11384,6 +11614,27 @@ def _render_stages(
             if stage.stage_id is not None:
                 run_parts.append(f"stage_id={_py_repr(stage.stage_id)}")
             run_parts.append(f"until={_py_number(until_seconds)}")
+            run_mechanics = _override_string(stage_override, "mechanics", study.mechanics) or study.mechanics
+            run_mech_scheme = (
+                _override_string(stage_override, "mechanical_scheme", study.mechanical_scheme)
+                or study.mechanical_scheme
+            )
+            run_mech_solver = (
+                _override_string(stage_override, "mechanical_solver", study.mechanical_solver)
+                or study.mechanical_solver
+            )
+            run_elastic_rtol = _override_number(stage_override, "elastic_rtol", study.elastic_rtol)
+            run_mech_dt = _override_number(stage_override, "mechanical_dt", study.mechanical_dt)
+            if run_mechanics != "none":
+                run_parts.append(f"mechanics={_py_repr(run_mechanics)}")
+                if run_mechanics == "quasistatic" and run_elastic_rtol is not None and run_elastic_rtol != 1e-10:
+                    run_parts.append(f"elastic_rtol={_py_float_roundtrip(run_elastic_rtol)}")
+            if run_mech_scheme != "auto":
+                run_parts.append(f"mechanical_scheme={_py_repr(run_mech_scheme)}")
+            if run_mech_solver != "auto":
+                run_parts.append(f"mechanical_solver={_py_repr(run_mech_solver)}")
+            if run_mech_dt is not None:
+                run_parts.append(f"mechanical_dt={_py_float_roundtrip(run_mech_dt)}")
             run_call = f"study.stages.add_run({', '.join(run_parts)})"
             run_autosave = _stage_autosave_with_override(stage_override, stage.autosave)
             if run_autosave is not None:
@@ -14229,6 +14480,26 @@ def _script_api_surface(
         isinstance(monitors_override, list) and len(monitors_override) > 0
     ) or has_rotated_dmi:
         return "study"
+    has_mechanics_dsl = (
+        bool(problem.elasticity_modules)
+        or bool(problem.magnetoelastic_modules)
+        or bool(problem.acoustic_drives)
+        or bool(problem.mechanical_bcs)
+        or any(role == "solid" for role in problem.auxiliary_geometry_roles.values())
+        or any(
+            isinstance(overrides.get(key), list) and len(overrides[key]) > 0  # type: ignore[arg-type]
+            for key in ("elasticity_modules", "magnetoelastic_modules", "acoustic_drives", "mechanical_bcs")
+        )
+        or (
+            isinstance(overrides.get("geometries"), list)
+            and any(
+                isinstance(entry, Mapping) and str(entry.get("role") or "").lower() == "solid"
+                for entry in overrides["geometries"]  # type: ignore[union-attr]
+            )
+        )
+    )
+    if has_mechanics_dsl:
+        return "study"
     return "study" if surface == "study" else "flat"
 
 
@@ -15512,6 +15783,10 @@ def _validate_stage_compatibility(
 
 def _stage_signature(problem: Problem, *, ignore_uniform_field: bool = False) -> dict[str, object]:
     runtime_metadata = _normalize_mapping(problem.runtime_metadata)
+    elasticity_by_object = {
+        module.object_id: module.elasticity
+        for module in problem.elasticity_modules
+    }
     return {
         "name": problem.name,
         "runtime": problem.runtime.to_runtime_metadata(),
@@ -15541,6 +15816,13 @@ def _stage_signature(problem: Problem, *, ignore_uniform_field: bool = False) ->
         ],
         "current_modules": _stage_current_module_signatures(problem),
         "spin_torque_modules": [module.to_ir_module() for module in problem.spin_torques],
+        "elasticity_modules": [module.to_ir() for module in problem.elasticity_modules],
+        "magnetoelastic_modules": [
+            module.to_ir(elasticity=elasticity_by_object.get(module.object_id))
+            for module in problem.magnetoelastic_modules
+        ],
+        "acoustic_drives": [drive.to_ir() for drive in problem.acoustic_drives],
+        "mechanical_bcs": [bc.to_ir() for bc in problem.mechanical_bcs],
         "excitation_analysis": problem.excitation_analysis.to_ir()
         if problem.excitation_analysis is not None
         else None,
@@ -15720,6 +16002,503 @@ def _validate_energy_terms(
         raise ValueError(
             "canonical flat-script rewrite does not yet support multiple Zeeman or DMI terms"
         )
+
+
+def _render_equilibrium_mechanics_expr(raw: Mapping[str, object]) -> str:
+    parts = [f"u0_tensor_id={_py_repr(str(raw['u0_tensor_id']))}"]
+    if raw.get("eps0_tensor_id") is not None:
+        parts.append(f"eps0_tensor_id={_py_repr(str(raw['eps0_tensor_id']))}")
+    if raw.get("elastic_residual_norm") is not None:
+        parts.append(
+            f"elastic_residual_norm={_py_float_roundtrip(float(raw['elastic_residual_norm']))}"
+        )
+    return f"fm.EquilibriumMechanicalState({', '.join(parts)})"
+
+
+def _render_time_envelope_expr(raw: Mapping[str, object]) -> str:
+    kind = str(raw.get("kind") or "").strip().lower()
+    if kind == "constant":
+        return f"fm.ConstantEnvelope(value={_py_float_roundtrip(float(raw['value']))})"
+    if kind == "sinusoidal":
+        return (
+            "fm.SinusoidalEnvelope("
+            f"amplitude={_py_float_roundtrip(float(raw['amplitude']))}, "
+            f"frequency_hz={_py_float_roundtrip(float(raw['frequency_hz']))}, "
+            f"phase_rad={_py_float_roundtrip(float(raw.get('phase_rad', 0.0)))}, "
+            f"offset={_py_float_roundtrip(float(raw.get('offset', 0.0)))})"
+        )
+    if kind == "pulse":
+        return (
+            "fm.PulseEnvelope("
+            f"amplitude={_py_float_roundtrip(float(raw['amplitude']))}, "
+            f"t_on_s={_py_float_roundtrip(float(raw['t_on_s']))}, "
+            f"t_off_s={_py_float_roundtrip(float(raw['t_off_s']))})"
+        )
+    if kind == "piecewise_linear":
+        pts = raw.get("points") or []
+        rendered_pts = ", ".join(
+            f"fm.TimeEnvelopePoint(time_s={_py_float_roundtrip(float(pt['time_s']))}, "
+            f"value={_py_float_roundtrip(float(pt['value']))})"
+            for pt in pts
+            if isinstance(pt, Mapping)
+        )
+        return f"fm.PiecewiseLinearEnvelope([{rendered_pts}])"
+    if kind == "sinc":
+        return (
+            "fm.SincEnvelope("
+            f"amplitude={_py_float_roundtrip(float(raw['amplitude']))}, "
+            f"center_s={_py_float_roundtrip(float(raw.get('center_s', 0.0)))}, "
+            f"bandwidth_hz={_py_float_roundtrip(float(raw['bandwidth_hz']))}, "
+            f"offset={_py_float_roundtrip(float(raw.get('offset', 0.0)))})"
+        )
+    if kind == "tabulated":
+        parts = [
+            f"artifact_ref={_py_repr(str(raw['artifact_ref']))}",
+            f"interpolation={_py_repr(str(raw.get('interpolation', 'linear')))}",
+            f"extrapolation={_py_repr(str(raw.get('extrapolation', 'error')))}",
+        ]
+        if raw.get("bandwidth_hz") is not None:
+            parts.append(f"bandwidth_hz={_py_float_roundtrip(float(raw['bandwidth_hz']))}")
+        return f"fm.TabulatedEnvelope({', '.join(parts)})"
+    raise ValueError(f"unsupported time envelope kind {kind!r} in canonical export")
+
+
+def _render_spatial_absorbing_layer_single_expr(raw: Mapping[str, object]) -> str:
+    layer = SpatialAbsorbingLayer.from_ir(raw)
+    args = layer.to_ir()
+    geometry = dict(args.pop("geometry"))  # type: ignore[arg-type]
+    geom_kind = str(geometry.pop("kind"))
+
+    def _exact_val(v: object) -> str:
+        if isinstance(v, float) and not isinstance(v, bool):
+            return _py_float_roundtrip(v)
+        if isinstance(v, list):
+            return "[" + ", ".join(_exact_val(item) for item in v) + "]"
+        return _py_literal(v)
+
+    geometry_args = ", ".join(f"{key}={_exact_val(value)}" for key, value in geometry.items())
+    parts = [f"{key}={_exact_val(value)}" for key, value in args.items()]
+    parts.append(f"geometry=fm.AbsorbingGeometry.{geom_kind}({geometry_args})")
+    return f"fm.SpatialAbsorbingLayer({', '.join(parts)})"
+
+
+def _render_mechanical_damping_expr(raw: Mapping[str, object] | None) -> str | None:
+    if raw is None:
+        return None
+    kind = str(raw.get("kind") or "none").strip().lower()
+    if kind == "none":
+        return None
+    if kind == "mass_proportional":
+        return (
+            "fm.MassProportionalDamping("
+            f"eta_m_per_s={_py_float_roundtrip(float(raw['eta_m_per_s']))})"
+        )
+    if kind == "kelvin_voigt":
+        visc = ", ".join(_py_float_roundtrip(float(v)) for v in raw["viscosity_voigt_pa_s"])  # type: ignore[index]
+        return f"fm.KelvinVoigtDamping(viscosity_voigt_pa_s=[{visc}])"
+    if kind == "rayleigh":
+        return (
+            "fm.RayleighDamping("
+            f"alpha_r_per_s={_py_float_roundtrip(float(raw['alpha_r_per_s']))}, "
+            f"beta_r_s={_py_float_roundtrip(float(raw['beta_r_s']))})"
+        )
+    if kind == "combined":
+        visc = ", ".join(_py_float_roundtrip(float(v)) for v in raw["viscosity_voigt_pa_s"])  # type: ignore[index]
+        return (
+            "fm.CombinedMechanicalDamping("
+            f"eta_m_per_s={_py_float_roundtrip(float(raw['eta_m_per_s']))}, "
+            f"viscosity_voigt_pa_s=[{visc}])"
+        )
+    raise ValueError(f"unsupported mechanical damping kind {kind!r} in canonical export")
+
+
+def _render_elasticity_expr(payload: Mapping[str, object]) -> str:
+    stiffness = _normalize_mapping(payload.get("stiffness"))
+    raw_sym = str(stiffness.get("symmetry") or "").strip().lower()
+    sym_map = {
+        "isotropic": "isotropic",
+        "cubic": "cubic",
+        "hexagonal": "hexagonal",
+        "trigonal3m": "trigonal_3m",
+        "trigonal_3m": "trigonal_3m",
+        "tetragonal4mmm": "tetragonal_4mmm",
+        "tetragonal_4mmm": "tetragonal_4mmm",
+        "orthorhombic": "orthorhombic",
+        "anisotropic_voigt21": "anisotropic",
+        "anisotropic": "anisotropic",
+    }
+    sym = sym_map.get(raw_sym)
+    if sym is None:
+        raise ValueError(f"unsupported stiffness symmetry {raw_sym!r} in canonical export")
+    parts = [
+        f"symmetry={_py_repr(sym)}",
+        f"rho={_py_float_roundtrip(float(payload['density_kg_m3']))}",
+    ]
+    if sym == "isotropic":
+        # Emit exact Lame constants (C12=lambda_pa, C44=mu_pa) so IEEE-754
+        # (lambda_pa, mu_pa) round-trips bit-for-bit without (E, nu) drift.
+        parts.append(f"C12={_py_float_roundtrip(float(stiffness['lambda_pa']))}")
+        parts.append(f"C44={_py_float_roundtrip(float(stiffness['mu_pa']))}")
+    elif sym == "cubic":
+        for py_key, ir_key in (("C11", "c11_pa"), ("C12", "c12_pa"), ("C44", "c44_pa")):
+            parts.append(f"{py_key}={_py_float_roundtrip(float(stiffness[ir_key]))}")
+    elif sym == "hexagonal":
+        for py_key, ir_key in (
+            ("C11", "c11_pa"),
+            ("C12", "c12_pa"),
+            ("C13", "c13_pa"),
+            ("C33", "c33_pa"),
+            ("C44", "c44_pa"),
+        ):
+            parts.append(f"{py_key}={_py_float_roundtrip(float(stiffness[ir_key]))}")
+    elif sym == "trigonal_3m":
+        for py_key, ir_key in (
+            ("C11", "c11_pa"),
+            ("C12", "c12_pa"),
+            ("C13", "c13_pa"),
+            ("C14", "c14_pa"),
+            ("C33", "c33_pa"),
+            ("C44", "c44_pa"),
+        ):
+            parts.append(f"{py_key}={_py_float_roundtrip(float(stiffness[ir_key]))}")
+    elif sym == "tetragonal_4mmm":
+        for py_key, ir_key in (
+            ("C11", "c11_pa"),
+            ("C12", "c12_pa"),
+            ("C13", "c13_pa"),
+            ("C33", "c33_pa"),
+            ("C44", "c44_pa"),
+            ("C66", "c66_pa"),
+        ):
+            parts.append(f"{py_key}={_py_float_roundtrip(float(stiffness[ir_key]))}")
+    elif sym == "orthorhombic":
+        for py_key, ir_key in (
+            ("C11", "c11_pa"),
+            ("C12", "c12_pa"),
+            ("C13", "c13_pa"),
+            ("C22", "c22_pa"),
+            ("C23", "c23_pa"),
+            ("C33", "c33_pa"),
+            ("C44", "c44_pa"),
+            ("C55", "c55_pa"),
+            ("C66", "c66_pa"),
+        ):
+            parts.append(f"{py_key}={_py_float_roundtrip(float(stiffness[ir_key]))}")
+    elif sym == "anisotropic":
+        vals = ", ".join(_py_float_roundtrip(float(v)) for v in stiffness["upper_triangle_pa"])  # type: ignore[index]
+        parts.append(f"voigt_21=[{vals}]")
+
+    rot = payload.get("crystal_rotation_so3")
+    if isinstance(rot, Sequence) and len(rot) == 3:
+        rows = ", ".join(
+            "(" + ", ".join(_py_float_roundtrip(float(v)) for v in row) + ")"
+            for row in rot
+        )
+        parts.append(f"crystal_axes=fm.CrystalOrientation.from_matrix(({rows}))")
+
+    damping_expr = _render_mechanical_damping_expr(
+        payload.get("damping") if isinstance(payload.get("damping"), Mapping) else None
+    )
+    if damping_expr is not None:
+        parts.append(f"damping={damping_expr}")
+    if payload.get("thermal_bath_enabled") is True:
+        parts.append("thermal_bath=True")
+    return f"fm.Elasticity({', '.join(parts)})"
+
+
+def _render_magnetoelastic_expr(payload: Mapping[str, object]) -> str:
+    law = _normalize_mapping(payload.get("law"))
+    kind = str(law.get("kind") or "").strip().lower()
+    parts = [f"kind={_py_repr(kind)}"]
+    if law.get("name"):
+        parts.append(f"name={_py_repr(str(law['name']))}")
+    if kind == "cubic":
+        parts.append(f"B1={_py_float_roundtrip(float(law['b1']))}")
+        parts.append(f"B2={_py_float_roundtrip(float(law['b2']))}")
+    elif kind == "isotropic":
+        parts.append(f"lambda_s={_py_float_roundtrip(float(law['lambda_s']))}")
+    elif kind == "hexagonal":
+        parts.append(f"B1={_py_float_roundtrip(float(law['b1_pa']))}")
+        parts.append(f"B2={_py_float_roundtrip(float(law['b2_pa']))}")
+        parts.append(f"B3={_py_float_roundtrip(float(law['b3_pa']))}")
+        parts.append(f"B4={_py_float_roundtrip(float(law['b4_pa']))}")
+    else:
+        raise ValueError(f"unsupported magnetoelastic law kind {kind!r} in canonical export")
+    if payload.get("include_lattice_rotation", True) is False:
+        parts.append("include_rotation=False")
+    if payload.get("include_shape_rotation") is True:
+        parts.append("include_shape_rotation=True")
+    if payload.get("include_barnett_gyromagnetic") is True:
+        parts.append("include_barnett_field=True")
+    ref = str(payload.get("anisotropy_reference") or "stress_free")
+    if ref != "stress_free":
+        parts.append(f"anisotropy_reference={_py_repr(ref)}")
+    return f"fm.MagnetoelasticCoupling({', '.join(parts)})"
+
+
+def _render_vec3_exact(values: Sequence[object]) -> str:
+    return (
+        "("
+        + ", ".join(_py_float_roundtrip(float(values[i])) for i in range(3))
+        + ")"
+    )
+
+
+def _render_mechanics_payload_lines(
+    *,
+    elasticity_modules: Sequence[object],
+    magnetoelastic_modules: Sequence[object],
+    acoustic_drives: Sequence[object],
+    mechanical_bcs: Sequence[object],
+    vars_by_object_id: Mapping[str, str],
+    magnet_vars_by_object_id: Mapping[str, str] | None = None,
+) -> list[str]:
+    lines: list[str] = []
+    allowed_mel_vars = (
+        magnet_vars_by_object_id if magnet_vars_by_object_id is not None else vars_by_object_id
+    )
+    for raw_mod in elasticity_modules:
+        mod = _normalize_mapping(raw_mod)
+        oid = str(mod.get("object_id") or "")
+        var = vars_by_object_id.get(oid)
+        if var is None:
+            raise ValueError(
+                f"elasticity module references unknown or non-mechanical object_id {oid!r} "
+                "(only magnet and solid handles support elasticity)"
+            )
+        lines.append(f"{var}.elasticity = {_render_elasticity_expr(mod)}")
+        abl = mod.get("absorbing_boundary")
+        if isinstance(abl, Mapping):
+            lines.append(
+                f"{var}.elasticity.absorbing_boundary("
+                f"{_render_spatial_absorbing_layer_single_expr(abl)})"
+            )
+
+    for raw_mel in magnetoelastic_modules:
+        mel = _normalize_mapping(raw_mel)
+        oid = str(mel.get("object_id") or "")
+        var = allowed_mel_vars.get(oid)
+        if var is None:
+            raise ValueError(
+                f"magnetoelastic module targets non-magnetic or unknown object_id {oid!r} "
+                "(only magnet handles support magnetoelastic coupling)"
+            )
+        lines.append(f"{var}.magnetoelastic = {_render_magnetoelastic_expr(mel)}")
+
+    for raw_bc in mechanical_bcs:
+        bc = _normalize_mapping(raw_bc)
+        kind = str(bc.get("kind") or "").strip().lower()
+        if kind in {
+            "clamped",
+            "traction_free",
+            "prescribed_displacement",
+            "prescribed_traction",
+            "roller_symmetry",
+            "lysmer_kuhlemeyer",
+        }:
+            surface = str(bc.get("surface") or "")
+            owner_var = None
+            face_name = surface
+            if ":" in surface:
+                prefix, suffix = surface.split(":", 1)
+                if prefix in vars_by_object_id:
+                    owner_var = vars_by_object_id[prefix]
+                    face_name = suffix
+            if owner_var is not None:
+                kwargs = [f"faces=({_py_repr(face_name)},)"]
+                if kind == "prescribed_displacement":
+                    kwargs.append(f"u={_render_vec3_exact(bc['u'])}")  # type: ignore[arg-type]
+                elif kind == "prescribed_traction":
+                    kwargs.append(f"t={_render_vec3_exact(bc['t'])}")  # type: ignore[arg-type]
+                lines.append(f"{owner_var}.mechanical_bc.{kind}({', '.join(kwargs)})")
+            else:
+                bc_args = [_py_repr(kind), _py_repr(surface)]
+                if kind == "prescribed_displacement":
+                    bc_args.append(f"u={_render_vec3_exact(bc['u'])}")  # type: ignore[arg-type]
+                elif kind == "prescribed_traction":
+                    bc_args.append(f"t={_render_vec3_exact(bc['t'])}")  # type: ignore[arg-type]
+                lines.append(
+                    f"study.add_mechanical_bc(fm.MechanicalBoundaryCondition({', '.join(bc_args)}))"
+                )
+        elif kind == "periodic":
+            lines.append(
+                f"study.add_mechanical_bc(fm.MechanicalBoundaryCondition("
+                f"'periodic', pair_id={_py_repr(str(bc['pair_id']))}))"
+            )
+        elif kind == "ade_cfs_pml":
+            raw_faces = [str(f) for f in (bc.get("faces") or [])]
+            owners = {
+                f.split(":", 1)[0]
+                for f in raw_faces
+                if ":" in f and f.split(":", 1)[0] in vars_by_object_id
+            }
+            if len(owners) == 1 and all(f.startswith(f"{next(iter(owners))}:") for f in raw_faces):
+                owner_id = next(iter(owners))
+                owner_var = vars_by_object_id[owner_id]
+                stripped = tuple(f.split(":", 1)[1] for f in raw_faces)
+                lines.append(
+                    f"{owner_var}.mechanical_bc.ade_cfs_pml("
+                    f"faces={_py_literal(stripped)}, "
+                    f"width_m={_py_float_roundtrip(float(bc['width_m']))}, "
+                    f"target_reflection={_py_float_roundtrip(float(bc['target_reflection']))}, "
+                    f"f0_hz={_py_float_roundtrip(float(bc['f0_hz']))})"
+                )
+            else:
+                lines.append(
+                    "study.add_mechanical_bc(fm.MechanicalBoundaryCondition("
+                    f"'ade_cfs_pml', faces={_py_literal(tuple(raw_faces))}, "
+                    f"width_m={_py_float_roundtrip(float(bc['width_m']))}, "
+                    f"target_reflection={_py_float_roundtrip(float(bc['target_reflection']))}, "
+                    f"f0_hz={_py_float_roundtrip(float(bc['f0_hz']))}))"
+                )
+        else:
+            raise ValueError(f"unsupported mechanical_bc kind {kind!r} in canonical export")
+
+    for raw_drive in acoustic_drives:
+        drive = _normalize_mapping(raw_drive)
+        kind = str(drive.get("kind") or "").strip().lower()
+        oid = str(drive.get("object_id") or "")
+        target_var = vars_by_object_id.get(oid)
+        if target_var is None:
+            raise ValueError(
+                f"acoustic drive {drive.get('drive_id')!r} targets unknown or non-mechanical "
+                f"object_id {oid!r} (only magnet and solid handles support acoustic drives)"
+            )
+        target_arg = f"target={target_var}"
+        if kind == "idt_surface_traction":
+            parts = [
+                f"drive_id={_py_repr(str(drive['drive_id']))}",
+                target_arg,
+                f"surface={_py_repr(str(drive['surface']))}",
+                f"center_m={_render_vec3_exact(drive['center_m'])}",  # type: ignore[arg-type]
+                f"direction={_render_vec3_exact(drive['direction'])}",  # type: ignore[arg-type]
+                f"pitch_m={_py_float_roundtrip(float(drive['pitch_m']))}",
+                f"finger_pairs={int(drive['finger_pairs'])}",
+                f"metallization_ratio={_py_float_roundtrip(float(drive.get('metallization_ratio', 0.5)))}",
+                f"aperture_m={_py_float_roundtrip(float(drive['aperture_m']))}",
+                f"traction_amplitude_pa={_render_vec3_exact(drive['traction_amplitude_pa'])}",  # type: ignore[arg-type]
+                f"frequency_hz={_py_float_roundtrip(float(drive['frequency_hz']))}",
+                f"phase_rad={_py_float_roundtrip(float(drive.get('phase_rad', 0.0)))}",
+            ]
+            env = drive.get("envelope")
+            if isinstance(env, Mapping):
+                parts.append(f"envelope={_render_time_envelope_expr(env)}")
+            lines.append(f"study.acoustic_drives.add_idt({', '.join(parts)})")
+        elif kind == "picosecond_laser_strain":
+            parts = [
+                f"drive_id={_py_repr(str(drive['drive_id']))}",
+                target_arg,
+                f"surface={_py_repr(str(drive['surface']))}",
+                f"sigma_peak_pa={_py_float_roundtrip(float(drive['sigma_peak_pa']))}",
+                f"absorption_depth_m={_py_float_roundtrip(float(drive['absorption_depth_m']))}",
+            ]
+            if drive.get("spot_radius_m") is not None:
+                parts.append(
+                    f"spot_radius_m={_py_float_roundtrip(float(drive['spot_radius_m']))}"
+                )
+            else:
+                parts.append("spot_radius_m=None")
+            parts.extend(
+                [
+                    f"t0_s={_py_float_roundtrip(float(drive['t0_s']))}",
+                    f"tau_rise_s={_py_float_roundtrip(float(drive['tau_rise_s']))}",
+                    f"tau_cool_s={_py_float_roundtrip(float(drive['tau_cool_s']))}",
+                ]
+            )
+            lines.append(f"study.acoustic_drives.add_picosecond_strain({', '.join(parts)})")
+        elif kind == "harmonic_surface_traction":
+            phasor = drive["traction_phasor_pa"]
+            phasor_expr = (
+                "("
+                + ", ".join(
+                    f"({_py_float_roundtrip(float(pair[0]))}, {_py_float_roundtrip(float(pair[1]))})"
+                    for pair in phasor  # type: ignore[union-attr]
+                )
+                + ")"
+            )
+            lines.append(
+                "study.acoustic_drives.add_harmonic_traction("
+                f"drive_id={_py_repr(str(drive['drive_id']))}, "
+                f"{target_arg}, "
+                f"surface={_py_repr(str(drive['surface']))}, "
+                f"traction_phasor_pa={phasor_expr})"
+            )
+        else:
+            raise ValueError(f"unsupported acoustic drive kind {kind!r} in canonical export")
+    return lines
+
+
+def _render_mechanics_modules_and_drives(
+    problem: Problem,
+    magnet_vars: dict[str, str],
+    *,
+    overrides: dict[str, object],
+    surface: str,
+) -> list[str]:
+    elasticity_modules = (
+        overrides["elasticity_modules"]
+        if isinstance(overrides.get("elasticity_modules"), list)
+        else [module.to_ir() for module in problem.elasticity_modules]
+    )
+    if isinstance(overrides.get("magnetoelastic_modules"), list):
+        magnetoelastic_modules = overrides["magnetoelastic_modules"]
+    else:
+        el_by_obj = {m.object_id: m.elasticity for m in problem.elasticity_modules}
+        magnetoelastic_modules = [
+            module.to_ir(elasticity=el_by_obj.get(module.object_id))
+            for module in problem.magnetoelastic_modules
+        ]
+    acoustic_drives = (
+        overrides["acoustic_drives"]
+        if isinstance(overrides.get("acoustic_drives"), list)
+        else [drive.to_ir() for drive in problem.acoustic_drives]
+    )
+    mechanical_bcs = (
+        overrides["mechanical_bcs"]
+        if isinstance(overrides.get("mechanical_bcs"), list)
+        else [bc.to_ir() for bc in problem.mechanical_bcs]
+    )
+    if not (elasticity_modules or magnetoelastic_modules or acoustic_drives or mechanical_bcs):
+        return []
+    if surface != "study":
+        raise ValueError("multidomain mechanics authoring requires the canonical study API surface")
+
+    vars_by_object_id: dict[str, str] = {}
+    magnet_vars_by_object_id: dict[str, str] = {}
+    geometries_override = overrides.get("geometries")
+    if isinstance(geometries_override, list):
+        for raw_geo in geometries_override:
+            geo = _normalize_mapping(raw_geo)
+            role = str(geo.get("role") or "magnet").lower()
+            if role not in {"magnet", "solid"}:
+                continue
+            name = str(geo.get("name", ""))
+            oid = str(geo.get("object_id") or geo.get("id") or name)
+            var_name = magnet_vars.get(name, _safe_identifier(name or "body"))
+            vars_by_object_id[oid] = var_name
+            if role == "magnet":
+                magnet_vars_by_object_id[oid] = var_name
+    else:
+        for magnet in problem.magnets:
+            oid = magnet.object_id if magnet.object_id is not None else magnet.name
+            vars_by_object_id[oid] = magnet_vars[magnet.name]
+            magnet_vars_by_object_id[oid] = magnet_vars[magnet.name]
+        for geometry in problem.auxiliary_geometries:
+            gname = geometry.geometry_name
+            if problem.auxiliary_geometry_roles.get(gname) != "solid":
+                continue
+            oid = problem.auxiliary_geometry_object_ids.get(gname, gname)
+            vars_by_object_id[oid] = _safe_identifier(gname)
+
+    body = _render_mechanics_payload_lines(
+        elasticity_modules=elasticity_modules,  # type: ignore[arg-type]
+        magnetoelastic_modules=magnetoelastic_modules,  # type: ignore[arg-type]
+        acoustic_drives=acoustic_drives,  # type: ignore[arg-type]
+        mechanical_bcs=mechanical_bcs,  # type: ignore[arg-type]
+        vars_by_object_id=vars_by_object_id,
+        magnet_vars_by_object_id=magnet_vars_by_object_id,
+    )
+    return ["# Mechanics & Acoustic Drives", *body] if body else []
 
 
 def _builder_source_kind(entrypoint_kind: str) -> str:

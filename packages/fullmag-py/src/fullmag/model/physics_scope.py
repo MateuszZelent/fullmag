@@ -212,6 +212,70 @@ def build_physics_graph(problem: Any) -> PhysicsGraph:
         activation = PhysicsActivation.ACTIVE if enabled else PhysicsActivation.INACTIVE
         add(_module(module_id, "regional_field_drive", (), (), activation, f"/field_drives/{index}", payload, scopes=(scope,)))
 
+    elasticity_by_object: dict[str, str] = {}
+    elasticity_obj_by_id: dict[str, Any] = {}
+    for index, source in enumerate(getattr(problem, "elasticity_modules", ())):
+        payload = _payload(source)
+        module_id = str(payload.get("id") or f"elasticity:{index}")
+        object_id = str(payload.get("object_id") or "")
+        if object_id and object_id not in elasticity_by_object:
+            elasticity_by_object[object_id] = module_id
+            if hasattr(source, "elasticity"):
+                elasticity_obj_by_id[object_id] = source.elasticity
+        domain = ({"object_id": object_id},) if object_id else ()
+        scope = PhysicsScope("object", object_id=object_id) if object_id else PhysicsScope("unresolved", reason="missing object_id")
+        add(_module(module_id, "elasticity", domain, (), PhysicsActivation.ACTIVE, f"/elasticity_modules/{index}", payload, scopes=(scope,)))
+
+    statuses = {module.id: module.activation for module in modules}
+    for index, source in enumerate(getattr(problem, "magnetoelastic_modules", ())):
+        source_object_id = getattr(source, "object_id", None)
+        if source_object_id is not None and hasattr(source, "coupling") and getattr(source, "resolved_law", None) is None:
+            payload = dict(source.to_ir(elasticity=elasticity_obj_by_id.get(str(source_object_id))))
+        else:
+            payload = _payload(source)
+        module_id = str(payload.get("id") or f"magnetoelastic:{index}")
+        object_id = str(payload.get("object_id") or "")
+        domain = ({"object_id": object_id},) if object_id else ()
+        scope = PhysicsScope("object", object_id=object_id) if object_id else PhysicsScope("unresolved", reason="missing object_id")
+        elasticity_id = elasticity_by_object.get(object_id)
+        if elasticity_id is not None:
+            activation = _dependency_activation(PhysicsActivation.ACTIVE, elasticity_id, statuses)
+            add(_module(module_id, "magnetoelastic", domain, (elasticity_id,), activation, f"/magnetoelastic_modules/{index}", payload, scopes=(scope,)))
+            edges.append(_edge("elasticity_to_magnetoelastic", elasticity_id, module_id, activation))
+        else:
+            missing_source = f"missing:elasticity:{object_id}"
+            add(
+                PhysicsModule(
+                    id=module_id,
+                    kind="magnetoelastic",
+                    applies_to=(scope,),
+                    solve_domain=tuple(dict(region) for region in domain),
+                    depends_on=(missing_source,),
+                    activation=PhysicsActivation.BLOCKED,
+                    authored_state="authored",
+                    capability="magnetoelastic_requires_object_elasticity",
+                    source_path=f"/magnetoelastic_modules/{index}",
+                    family_payload=dict(payload),
+                )
+            )
+            edges.append(_edge("elasticity_to_magnetoelastic", missing_source, module_id, PhysicsActivation.BLOCKED))
+
+    statuses = {module.id: module.activation for module in modules}
+    for index, source in enumerate(getattr(problem, "acoustic_drives", ())):
+        payload = _payload(source)
+        drive_id = str(payload.get("drive_id") or f"acoustic_drive:{index}")
+        object_id = str(payload.get("object_id") or "")
+        domain = ({"object_id": object_id},) if object_id else ()
+        scope = PhysicsScope("object", object_id=object_id) if object_id else PhysicsScope("unresolved", reason="missing object_id")
+        elasticity_id = elasticity_by_object.get(object_id)
+        if elasticity_id is not None:
+            activation = _dependency_activation(PhysicsActivation.ACTIVE, elasticity_id, statuses)
+            deps: tuple[str, ...] = (elasticity_id,)
+        else:
+            activation = PhysicsActivation.BLOCKED
+            deps = ()
+        add(_module(drive_id, "acoustic_drive", domain, deps, activation, f"/acoustic_drives/{index}", payload, scopes=(scope,)))
+
     modules.sort(key=lambda module: (_module_rank(module.kind), module.id))
     edges.sort(key=lambda edge: (edge.kind, edge.source_id, edge.target_id))
     objects = tuple(
@@ -439,7 +503,17 @@ def _optional_string(value: object) -> str | None:
 
 
 def _module_rank(kind: str) -> int:
-    return {"current_transport": 0, "spin_transport": 1, "spin_interface": 2, "spin_torque": 3, "oersted_field": 4, "regional_field_drive": 5}.get(kind, 9)
+    return {
+        "current_transport": 0,
+        "spin_transport": 1,
+        "spin_interface": 2,
+        "spin_torque": 3,
+        "oersted_field": 4,
+        "regional_field_drive": 5,
+        "elasticity": 6,
+        "magnetoelastic": 7,
+        "acoustic_drive": 8,
+    }.get(kind, 9)
 
 
 def _edge(kind: str, source_id: str, target_id: str, status: PhysicsActivation) -> PhysicsEdge:

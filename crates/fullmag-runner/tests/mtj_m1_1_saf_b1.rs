@@ -675,6 +675,7 @@ mod cuda_mtj_tests {
                     every_seconds: 5.0e-13,
                 }],
             },
+            mechanics: None,
         };
 
         let cpu_dir = TempDirGuard::new("mtj-heun-cpu");
@@ -755,6 +756,7 @@ mod cuda_mtj_tests {
                     every_seconds: 1.0e-13,
                 }],
             },
+            mechanics: None,
         };
 
         let cpu_dir = TempDirGuard::new("mtj-pgbb-cpu");
@@ -796,6 +798,7 @@ mod cuda_mtj_tests {
                     every_seconds: 1.0e-13,
                 }],
             },
+            mechanics: None,
         };
         base.magnetization_constraints = vec![MagnetizationConstraintIR::FrozenSpins(FrozenSpinsIR {
             schema_version: FROZEN_SPINS_SCHEMA_VERSION.to_string(),

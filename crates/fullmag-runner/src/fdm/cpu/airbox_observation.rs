@@ -1004,6 +1004,7 @@ mod tests {
                 estimated_kernel_bytes: 1,
                 warnings: Vec::new(),
             },
+            elastodynamics: None,
         }
     }
 

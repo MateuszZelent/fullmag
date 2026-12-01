@@ -423,6 +423,31 @@ study.stages.add_run(stage_id="run", until=1e-12)
             loaded.stages[-1].problem.magnets[0].to_ir()["absorbing_boundary"],
         )
 
+    def test_magnetic_spatial_layer_rejects_target_reflection_and_zero_damping(self) -> None:
+        film = self._film()
+        refl_layer = fm.SpatialAbsorbingLayer(
+            layer_id="mag-refl",
+            name="Magnetic Refl",
+            geometry=fm.AbsorbingGeometry.faces(("x+", "x-")),
+            total_width_m=20e-9,
+            ramp_width_m=10e-9,
+            max_damping=0.0,
+            target_reflection=1.0e-4,
+        )
+        with self.assertRaisesRegex(ValueError, "magnetic_absorbing_boundary_does_not_support_target_reflection"):
+            film.alpha.absorbing_boundary(layers=[refl_layer])
+
+        zero_layer = fm.SpatialAbsorbingLayer(
+            layer_id="mag-zero",
+            name="Magnetic Zero",
+            geometry=fm.AbsorbingGeometry.faces(("x+",)),
+            total_width_m=20e-9,
+            ramp_width_m=10e-9,
+            max_damping=0.0,
+        )
+        with self.assertRaisesRegex(ValueError, "magnetic_absorbing_boundary_does_not_support_target_reflection"):
+            film.alpha.absorbing_boundary(layers=[zero_layer])
+
 
 if __name__ == "__main__":
     unittest.main()

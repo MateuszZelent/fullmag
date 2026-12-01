@@ -1,6 +1,7 @@
 // Resident FP64 PG-BB vector algebra and layer-local physical reductions.
 // The host owns Armijo/BB scalar decisions; no field is downloaded here.
 #include "context.hpp"
+#include "../elastodynamics/elastodynamics_gpu.hpp"
 #include "kernels.hpp"
 #include <cuda_runtime.h>
 #include <cmath>
@@ -257,6 +258,13 @@ bool context_multilayer_bb(Context &ctx, uint32_t op, double lambda,
         }
         for(auto &l:ctx.multilayer_layers)
             vector_op<<<unsigned((l.cell_count+B-1)/B),B,0,stream>>>(l,op);
+        if (ctx.elasto_ws != nullptr) {
+            if (op == 1) {
+                if (!elastodynamics::elasto_snapshot_state_to_pre_step(ctx, stream)) return false;
+            } else if (op == 3) {
+                if (!elastodynamics::elasto_restore_state_from_pre_step(ctx, stream)) return false;
+            }
+        }
         const auto err=cudaGetLastError();
         if(err!=cudaSuccess) {set_cuda_error(ctx,"resident BB vector operation",err);return false;}
         if(op==1) ctx.multilayer_bb_history_valid=true;
@@ -270,6 +278,9 @@ bool context_multilayer_bb(Context &ctx, uint32_t op, double lambda,
     uint64_t maxblocks=0;
     for(auto &l:ctx.multilayer_layers) maxblocks=std::max(maxblocks,(l.cell_count+B-1)/B);
     const bool setup_extension = !ctx.multilayer_bb_partials || !ctx.multilayer_bb_scalars;
+    if (setup_extension && ctx.gpu_workspace_observed_step_count == 0) {
+        ctx.gpu_workspace_setup_complete = false;
+    }
     if(!ctx.multilayer_bb_partials) {
         auto err=context_gpu_workspace_cuda_malloc(ctx,&ctx.multilayer_bb_partials,maxblocks*N*sizeof(double));
         if(err!=cudaSuccess) {set_cuda_error(ctx,"allocate resident BB partials",err);return false;}

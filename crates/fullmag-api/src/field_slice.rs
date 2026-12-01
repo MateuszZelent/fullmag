@@ -575,6 +575,8 @@ fn fdm_slice_via_planar_engine(
         ComponentSelection::Index(index) => PlanarComponent::Index(index),
         ComponentSelection::Frobenius => PlanarComponent::Frobenius,
         ComponentSelection::SpinFlow(axis) => PlanarComponent::SpinFlow(axis),
+        ComponentSelection::Trace => PlanarComponent::Trace,
+        ComponentSelection::VonMises => PlanarComponent::VonMises,
     };
     let source = FdmPlanarField::new(
         field.n_comp,
@@ -1054,6 +1056,8 @@ fn projection_planar_component(
         ComponentSelection::Index(index) => PlanarComponent::Index(*index),
         ComponentSelection::Frobenius => PlanarComponent::Frobenius,
         ComponentSelection::SpinFlow(axis) => PlanarComponent::SpinFlow(*axis),
+        ComponentSelection::Trace => PlanarComponent::Trace,
+        ComponentSelection::VonMises => PlanarComponent::VonMises,
         ComponentSelection::AbsIndex(index) => {
             return Err(ApiError::bad_request(format!(
                 "invalid_component: planar projection supports vector components 0..2, got {index}"
@@ -1349,6 +1353,8 @@ fn fem_projection_via_planar_engine(
             ComponentSelection::Index(index) => PlanarComponent::Index(index),
             ComponentSelection::Frobenius => PlanarComponent::Frobenius,
             ComponentSelection::SpinFlow(axis) => PlanarComponent::SpinFlow(axis),
+            ComponentSelection::Trace => PlanarComponent::Trace,
+            ComponentSelection::VonMises => PlanarComponent::VonMises,
             ComponentSelection::AbsIndex(index) => {
                 return Err(ApiError::bad_request(format!(
                     "invalid_component: planar projection supports vector components 0..2, got {index}"
@@ -1565,6 +1571,18 @@ fn component_sample(
             })
             .sum::<f64>()
             .sqrt(),
+        ComponentSelection::Trace => {
+            values.get(base).copied().unwrap_or(0.0)
+                + values.get(base + 1).copied().unwrap_or(0.0)
+                + values.get(base + 2).copied().unwrap_or(0.0)
+        }
+        ComponentSelection::VonMises => {
+            if base + 6 <= values.len() {
+                crate::field_projection::symmetric_voigt6_von_mises(&values[base..base + 6])
+            } else {
+                0.0
+            }
+        }
         ComponentSelection::Frobenius | ComponentSelection::Magnitude => {
             let mut sum = 0.0;
             for c in 0..n_comp {
@@ -1777,6 +1795,8 @@ pub fn slice_etag_token(
         ComponentSelection::Magnitude => "magnitude".to_string(),
         ComponentSelection::Frobenius => "frobenius".to_string(),
         ComponentSelection::SpinFlow(axis) => format!("spin_flow_{}", ["x", "y", "z"][*axis]),
+        ComponentSelection::Trace => "trace".to_string(),
+        ComponentSelection::VonMises => "von_mises".to_string(),
         ComponentSelection::MagnitudeSquared => "magnitude_squared".to_string(),
         ComponentSelection::AbsIndex(i) => format!("abs_c{}", i),
         ComponentSelection::Index(i) => format!("c{}", i),

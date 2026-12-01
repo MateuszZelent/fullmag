@@ -378,6 +378,10 @@ fn execute_native_fem(
         fem_bem_demag,
         ..Default::default()
     };
+    if backend.has_cpu_mechanics() {
+        provenance.fem_mech_submesh_node_indices = Some(backend.copy_mech_vertex_to_parent()?);
+        provenance.resolved_linear_solver = backend.mechanics_resolved_linear_solver()?;
+    }
     apply_energy_minimizer_provenance(&mut provenance, plan.relaxation.as_ref());
     apply_fem_direct_minimizer_policy_provenance(
         &mut provenance,

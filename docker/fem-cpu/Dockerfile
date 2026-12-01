@@ -12,6 +12,11 @@ ENV PETSC_REF=v3.24.6
 ENV PETSC_SOURCE_COMMIT=1467453aedb62826efc970ceafc4bd6dab8229ab
 ENV SLEPC_REF=v3.24.3
 ENV SLEPC_SOURCE_COMMIT=4c754d7d3ae067837670828a304512798334fb3a
+ENV METIS_REF=v5.1.0-p12
+ENV METIS_SOURCE_COMMIT=69fb26dd042836aa16f26fb939b540c5ca71133d
+ENV PARMETIS_REF=v4.0.3-p9
+ENV PARMETIS_SOURCE_COMMIT=f5e3aab04fd5fe6e09fa02f885c1c29d349f9f8b
+ENV METIS_PREFIX=/opt/fullmag-metis
 ENV INSTALL_PREFIX=/opt/fullmag-deps
 ENV CC=gcc
 ENV CXX=g++
@@ -74,6 +79,56 @@ RUN build_jobs="${FULLMAG_FEM_CPU_BUILD_JOBS}"; \
     make -j"$build_jobs" && \
     make install
 
+# Build METIS 5 and ParMETIS into a dedicated neutral prefix (/opt/fullmag-metis)
+# before MFEM and optional PETSc/SLEPc so both share one ABI-consistent installation.
+RUN set -eu; \
+    build_jobs="${FULLMAG_FEM_CPU_BUILD_JOBS}"; \
+    if [ "$build_jobs" = auto ]; then build_jobs="$(nproc)"; fi; \
+    case "$build_jobs" in ''|*[!0-9]*) echo "FULLMAG_FEM_CPU_BUILD_JOBS must be auto or a positive integer" >&2; exit 2 ;; esac; \
+    [ "$build_jobs" -gt 0 ]; \
+    git clone --depth 1 --branch "${METIS_REF}" https://bitbucket.org/petsc/pkg-metis.git /tmp/build/metis; \
+    test "$(git -C /tmp/build/metis rev-parse HEAD)" = "${METIS_SOURCE_COMMIT}"; \
+    git clone --depth 1 --branch "${PARMETIS_REF}" https://bitbucket.org/petsc/pkg-parmetis.git /tmp/build/parmetis; \
+    test "$(git -C /tmp/build/parmetis rev-parse HEAD)" = "${PARMETIS_SOURCE_COMMIT}"; \
+    env -u LD_LIBRARY_PATH -u CMAKE_PREFIX_PATH \
+      cmake -S /tmp/build/metis -B /tmp/build/metis/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=gcc \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_INSTALL_PREFIX="${METIS_PREFIX}" \
+        -DCMAKE_INSTALL_RPATH="${METIS_PREFIX}/lib" \
+        -DGKLIB_PATH=/tmp/build/metis/GKlib \
+        -DGKRAND=1 \
+        -DSHARED=1 \
+        -DMATH_LIB=-lm; \
+    env -u LD_LIBRARY_PATH -u CMAKE_PREFIX_PATH \
+      cmake --build /tmp/build/metis/build -j"$build_jobs"; \
+    env -u LD_LIBRARY_PATH -u CMAKE_PREFIX_PATH \
+      cmake --install /tmp/build/metis/build; \
+    env -u LD_LIBRARY_PATH -u CMAKE_PREFIX_PATH \
+      cmake -S /tmp/build/parmetis -B /tmp/build/parmetis/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=mpicc \
+        -DCMAKE_C_FLAGS="-O3 -fPIC" \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_INSTALL_PREFIX="${METIS_PREFIX}" \
+        -DCMAKE_INSTALL_RPATH="${METIS_PREFIX}/lib" \
+        -DGKLIB_PATH=/tmp/build/parmetis/headers \
+        -DMETIS_PATH="${METIS_PREFIX}" \
+        -DGKRAND=1 \
+        -DSHARED=1; \
+    env -u LD_LIBRARY_PATH -u CMAKE_PREFIX_PATH \
+      cmake --build /tmp/build/parmetis/build -j"$build_jobs"; \
+    env -u LD_LIBRARY_PATH -u CMAKE_PREFIX_PATH \
+      cmake --install /tmp/build/parmetis/build; \
+    chmod -R a+rX "${METIS_PREFIX}"; \
+    printf '%s\n' "${METIS_PREFIX}/lib" > /etc/ld.so.conf.d/fullmag-metis.conf; \
+    ldconfig; \
+    test -r "${METIS_PREFIX}/include/metis.h"; \
+    test -r "${METIS_PREFIX}/include/parmetis.h"; \
+    test -r "${METIS_PREFIX}/lib/libmetis.so"; \
+    test -r "${METIS_PREFIX}/lib/libparmetis.so"
+
 RUN build_jobs="${FULLMAG_FEM_CPU_BUILD_JOBS}"; \
     if [ "$build_jobs" = auto ]; then build_jobs="$(nproc)"; fi; \
     case "$build_jobs" in ''|*[!0-9]*) echo "FULLMAG_FEM_CPU_BUILD_JOBS must be auto or a positive integer" >&2; exit 2 ;; esac; \
@@ -87,7 +142,9 @@ RUN build_jobs="${FULLMAG_FEM_CPU_BUILD_JOBS}"; \
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
       -DMFEM_USE_MPI=YES \
       -DMFEM_USE_OPENMP=YES \
-      -DMFEM_USE_METIS=NO \
+      -DMFEM_USE_METIS=YES \
+      -DMFEM_USE_METIS_5=YES \
+      -DMETIS_DIR=/opt/fullmag-metis \
       -DMFEM_USE_CUDA=NO \
       -DMFEM_USE_CEED=NO \
       -DMFEM_USE_HYPRE=YES \
@@ -127,7 +184,7 @@ RUN set -eu; \
         --with-scalar-type=real --with-precision=double \
         --with-cuda=0 --with-hip=0 --with-sycl=0 --with-opencl=0 \
         --with-blaslapack-lib="-llapack -lblas" \
-        --download-mumps --download-scalapack --download-metis --download-parmetis \
+        --download-mumps --download-scalapack --with-metis-dir=/opt/fullmag-metis --with-parmetis-dir=/opt/fullmag-metis \
         --with-hypre=1 --with-hypre-dir="${INSTALL_PREFIX}"; \
       make PETSC_DIR=/tmp/build/petsc-cpu PETSC_ARCH=arch-linux-cpu -j"$build_jobs" all; \
       make PETSC_DIR=/tmp/build/petsc-cpu PETSC_ARCH=arch-linux-cpu install; \
@@ -237,11 +294,49 @@ RUN curl https://sh.rustup.rs -sSf | bash -s -- -y --default-toolchain stable
 RUN corepack enable && corepack prepare pnpm@10.8.1 --activate
 
 COPY --from=deps /opt/fullmag-deps /opt/fullmag-deps
+COPY --from=deps /opt/fullmag-metis /opt/fullmag-metis
+RUN printf '%s\n' '/opt/fullmag-metis/lib' > /etc/ld.so.conf.d/fullmag-metis.conf && ldconfig
 
 # The native FEM sources use Boost, GMP and MPFR for exact surface arithmetic.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends libboost-dev libgmp-dev libmpfr-dev && \
     rm -rf /var/lib/apt/lists/*
+
+# Pinned Intel oneMKL development package (amd64 only; arm64 stays a clean no-op).
+# Fullmag links strictly against the GNU OpenMP threading layer (libmkl_gnu_thread.so
+# + libgomp.so) and intentionally keeps Intel's OpenMP runtime directory out of ld.so.conf.d.
+ARG FULLMAG_ONEMKL_DEBIAN_VERSION="2025.0.1-14"
+ENV FULLMAG_ONEMKL_DEBIAN_VERSION=${FULLMAG_ONEMKL_DEBIAN_VERSION}
+ENV MKLROOT=/opt/intel/oneapi/mkl/latest
+RUN set -eu; \
+    arch="$(dpkg --print-architecture)"; \
+    if [ "${arch}" = "amd64" ]; then \
+      mkdir -p /etc/apt/keyrings; \
+      curl -fsSL --connect-timeout 30 --max-time 120 --retry 2 --retry-delay 2 --retry-connrefused \
+        https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+        -o /etc/apt/keyrings/oneapi-archive-keyring.asc; \
+      chmod 0644 /etc/apt/keyrings/oneapi-archive-keyring.asc; \
+      printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/oneapi-archive-keyring.asc] https://apt.repos.intel.com/oneapi all main\n' \
+        > /tmp/fullmag-oneapi.list; \
+      apt-get -o Dir::Etc::sourcelist=/tmp/fullmag-oneapi.list -o Dir::Etc::sourceparts=- \
+        -o APT::Update::Error-Mode=any update; \
+      apt-get -o Dir::Etc::sourcelist=/tmp/fullmag-oneapi.list -o Dir::Etc::sourceparts=- \
+        install -y --no-install-recommends "intel-oneapi-mkl-devel=${FULLMAG_ONEMKL_DEBIAN_VERSION}"; \
+      rm -rf /tmp/fullmag-oneapi.list /var/lib/apt/lists/*; \
+      test -r "${MKLROOT}/include/mkl_pardiso.h"; \
+      test -r "${MKLROOT}/include/mkl_spblas.h"; \
+      mkl_lib_dir="${MKLROOT}/lib"; \
+      if [ ! -r "${mkl_lib_dir}/libmkl_gnu_thread.so" ] && [ -r "${MKLROOT}/lib/intel64/libmkl_gnu_thread.so" ]; then \
+        mkl_lib_dir="${MKLROOT}/lib/intel64"; \
+      fi; \
+      test -r "${mkl_lib_dir}/libmkl_intel_lp64.so"; \
+      test -r "${mkl_lib_dir}/libmkl_gnu_thread.so"; \
+      test -r "${mkl_lib_dir}/libmkl_core.so"; \
+      printf '%s\n' "${mkl_lib_dir}" > /etc/ld.so.conf.d/fullmag-mkl.conf; \
+      ldconfig; \
+    else \
+      echo "Intel oneMKL skipped on non-amd64 architecture: ${arch}"; \
+    fi
 
 WORKDIR /workspace
 RUN git config --global --add safe.directory /workspace

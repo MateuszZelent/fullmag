@@ -463,6 +463,7 @@ fn set_relaxation(problem: &mut ProblemIR) {
             max_relaxation_time_s: None,
         },
         sampling: problem.study.sampling().clone(),
+        mechanics: None,
     };
 }
 

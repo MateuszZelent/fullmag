@@ -181,6 +181,7 @@ interface Viewport3DWidgetState {
   hslReferenceMode: Viewport3DHslReferenceMode;
   inspectEnabled: boolean;
   inspectRevision: number;
+  mechanicalWarpScale: number;
   rotationMode: Viewport3DRotationMode;
   scaleLabelsVisible: boolean;
   scaleUnitMode: Viewport3DScaleUnitMode;
@@ -236,6 +237,7 @@ const DEFAULT_VIEWPORT_3D_STATE: Viewport3DCommandState = {
     hslReferenceMode: "auto",
     inspectEnabled: false,
     inspectRevision: 0,
+    mechanicalWarpScale: 0,
     rotationMode: "object",
     scaleLabelsVisible: true,
     scaleUnitMode: "auto",
@@ -1034,6 +1036,21 @@ class Viewport3DStore {
       widgets: {
         ...this.snapshot.widgets,
         fdmTopographyAmplitudeCells: nextAmplitude,
+      },
+    };
+    this.notify();
+  }
+
+  setMechanicalWarpScale(scale: number): void {
+    const nextScale = Number.isFinite(scale) && scale > 0 ? scale : 0;
+    if (this.snapshot.widgets.mechanicalWarpScale === nextScale) {
+      return;
+    }
+    this.snapshot = {
+      ...this.snapshot,
+      widgets: {
+        ...this.snapshot.widgets,
+        mechanicalWarpScale: nextScale,
       },
     };
     this.notify();

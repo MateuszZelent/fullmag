@@ -332,6 +332,18 @@ bool initialize_exchange_operator_mfem(
                 "assembly would be empty.  Check element_markers.";
         return false;
     }
+    if (!ctx.exchange.enabled && n_active_attrs == 0) {
+        const auto active_key = make_exchange_operator_dependency_key(ctx, mesh, use_device);
+        ctx.integration_weights.mfem_lumped_mass.assign(static_cast<size_t>(fes.GetNDofs()), 0.0);
+        ctx.mesh.node_volumes.assign(static_cast<size_t>(fes.GetNDofs()), 0.0);
+        ctx.gpu_state.legacy_exchange.legacy_sparse_metadata_ready = false;
+        ctx.gpu_state.legacy_exchange.lumped_mass_ready = false;
+        ctx.exchange.mfem.operator_lifecycle.active_key = active_key;
+        ctx.exchange.mfem.operator_lifecycle.setup_count += 1u;
+        ctx.exchange.mfem.operator_lifecycle.setup_complete = true;
+        setup_attempt.commit();
+        return true;
+    }
 
     // Partial assembly is the intended end state, but MFEM 4.7 tetrahedral H1
     // can abort in `GetDofToQuad(..., DofToQuad::FULL)` before startup. Use the

@@ -68,6 +68,11 @@ fm.TimeEvolution(
     outputs: Sequence[TimeOutputSpec],
     constraints: Sequence[FrozenSpins] = (),
     table_autosave: TableAutosave | None = None,
+    mechanics: Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"] = "none",
+    mechanical_scheme: Literal["auto", "verlet", "imex_z", "implicit_hht", "central_difference", "generalized_alpha"] = "auto",
+    mechanical_solver: Literal["auto", "direct", "iterative"] = "auto",
+    elastic_rtol: float = 1e-10,
+    mechanical_dt: float | None = None,
 )
 
 study.stages.add_run(
@@ -85,6 +90,11 @@ study.stages.add_run(
 | `TimeEvolution.outputs` | `Sequence[TimeOutputSpec]` | required | mixed | typed outputs; empty sequence legal | requested field/scalar/snapshot sampling | planner-dependent | `study.sampling.outputs` |
 | `TimeEvolution.constraints` | `Sequence[FrozenSpins]` | `()` | $1$ | typed frozen-spin constraints; references resolved at problem/planner boundary | stage-applicable magnetization constraints | capability-gated by target and lane | canonical magnetization constraints associated with the study |
 | `TimeEvolution.table_autosave` | `TableAutosave \| None` | `None` | mixed | typed autosave policy | optional scalar-table sampling | planner/runtime-dependent | `study.sampling.table_autosave` |
+| `TimeEvolution.mechanics` | `Literal["none", "prescribed_strain", "quasistatic", "elastodynamics"]` | `"none"` | $1$ | validated coupling mode | optional mechanical/elastodynamic coupling mode | capability-gated by target and lane | `study.mechanics` |
+| `TimeEvolution.mechanical_scheme` | `Literal["auto", "verlet", "imex_z", "implicit_hht", "central_difference", "generalized_alpha"]` | `"auto"` | $1$ | validated time-integration scheme | mechanical time-stepping scheme for elastodynamics | capability-gated by target and lane | stage mechanics policy |
+| `TimeEvolution.mechanical_solver` | `Literal["auto", "direct", "iterative"]` | `"auto"` | $1$ | validated linear solver choice | linear solver policy for elastic subproblems | capability-gated by target and lane | stage mechanics policy |
+| `TimeEvolution.elastic_rtol` | `float` | `1e-10` | $1$ | strictly positive finite tolerance | Picard convergence tolerance for quasistatic elasticity | capability-gated by target and lane | `study.mechanics.picard_tolerance` |
+| `TimeEvolution.mechanical_dt` | `float \| None` | `None` | $\mathrm{s}$ | strictly positive finite time step when provided | optional explicit elastodynamics sub-step | capability-gated by target and lane | `study.mechanics.mechanical_dt` |
 
 ### Executable Python example
 

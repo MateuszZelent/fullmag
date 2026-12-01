@@ -3,7 +3,13 @@ import type {
   QuantityCatalogResource,
 } from "./apiTypes";
 
-import { isFlowMajorTensorDescriptor, normalizeTensorProjection, tensorProjectionOptions, tensorProjectionOutputKind } from "./tensorFieldProjection";
+import {
+  isFlowMajorTensorDescriptor,
+  isSymmetricVoigt6TensorDescriptor,
+  normalizeTensorProjection,
+  tensorProjectionOptions,
+  tensorProjectionOutputKind,
+} from "./tensorFieldProjection";
 
 export type FieldCatalogQuantity = FieldCatalogResource["quantities"][number];
 export type QuantityCatalogEntry = QuantityCatalogResource["quantities"][number];
@@ -13,10 +19,13 @@ export function quantityCatalogEntrySupportsSpatialVisualization(
   projection?: unknown,
 ): boolean {
   const resolved = quantity.resolved_capability;
-  const tensor = quantity.shape === "tensor_field" || quantity.tensor != null || quantity.n_comp === 9;
+  const tensor = quantity.shape === "tensor_field" || quantity.tensor != null || quantity.n_comp === 9 || quantity.n_comp === 6;
   if (tensor || normalizeTensorProjection(projection) !== null) {
     const token = normalizeTensorProjection(projection);
-    if (!tensor || !isFlowMajorTensorDescriptor(quantity.tensor) || !token ||
+    const validDescriptor =
+      isFlowMajorTensorDescriptor(quantity.tensor) ||
+      isSymmetricVoigt6TensorDescriptor(quantity.tensor);
+    if (!tensor || !validDescriptor || !token ||
       resolved?.provider !== "available" || resolved.request !== "field_vector" ||
       resolveCanonicalQuantityId(resolved.quantity_id) !== resolveCanonicalQuantityId(quantity.id) ||
       !["materialized", "pending", "unmaterialized"].includes(resolved.materialization)) return false;
@@ -188,6 +197,9 @@ const CANONICAL_QUANTITY_IDS: Record<string, string> = {
   eden_demag: "eden_demag",
   eden_dmi: "eden_dmi",
   eden_drive: "eden_drive",
+  eden_el: "eden_el",
+  eden_kin_el: "eden_kin_el",
+  eden_mel: "eden_mel",
   eden_rotated_dmi: "eden_rotated_dmi",
   eden_ex: "eden_ex",
   eden_ext: "eden_ext",
@@ -195,8 +207,17 @@ const CANONICAL_QUANTITY_IDS: Record<string, string> = {
   e_ani: "E_ani",
   e_demag: "E_demag",
   e_dmi: "E_dmi",
+  e_el: "E_el",
+  e_kin_el: "E_kin_el",
+  e_mel: "E_mel",
   e_rotated_dmi: "E_rotated_dmi",
   e_ex: "E_ex",
+  eps: "eps",
+  sigma: "sigma",
+  u: "u",
+  u_dot: "u_dot",
+  omega_rot: "omega_rot",
+  sigma_rot: "sigma_rot",
   frozen_mask: "frozen_spins",
   frozen_spins: "frozen_spins",
   h_ani: "H_ani",
@@ -242,6 +263,9 @@ const SCALAR_SPATIAL_QUANTITY_IDS = new Set([
   "eden_demag",
   "eden_dmi",
   "eden_drive",
+  "eden_el",
+  "eden_kin_el",
+  "eden_mel",
   "eden_rotated_dmi",
   "eden_ex",
   "eden_ext",
@@ -259,6 +283,9 @@ const QUANTITY_UNITS: Record<string, string> = {
   E_ani: "J",
   E_demag: "J",
   E_dmi: "J",
+  E_el: "J",
+  E_kin_el: "J",
+  E_mel: "J",
   E_rotated_dmi: "J",
   E_ex: "J",
   E_ext: "J",
@@ -284,10 +311,14 @@ const QUANTITY_UNITS: Record<string, string> = {
   eden_demag: "J/m³",
   eden_dmi: "J/m³",
   eden_drive: "J/m³",
+  eden_el: "J/m³",
+  eden_kin_el: "J/m³",
+  eden_mel: "J/m³",
   eden_rotated_dmi: "J/m³",
   eden_ex: "J/m³",
   eden_ext: "J/m³",
   eden_total: "J/m³",
+  eps: "1",
   frozen_spins: "1",
   m: "1",
   mat_aex: "J/m",
@@ -295,7 +326,13 @@ const QUANTITY_UNITS: Record<string, string> = {
   mat_dbulk: "J/m²",
   mat_dind: "J/m²",
   mat_ms: "A/m",
+  mode_hybridization_index: "1",
+  omega_rot: "1",
+  sigma: "Pa",
+  sigma_rot: "Pa",
   torque: "T",
+  u: "m",
+  u_dot: "m/s",
 };
 
 const QUANTITY_DISPLAY_NAMES: Record<string, string> = {
@@ -303,8 +340,11 @@ const QUANTITY_DISPLAY_NAMES: Record<string, string> = {
   E_ani: "Anisotropy energy",
   E_demag: "Demagnetization energy",
   E_dmi: "DMI energy",
+  E_el: "Elastic energy",
   E_ex: "Exchange energy",
   E_ext: "Zeeman energy",
+  E_kin_el: "Elastic kinetic energy",
+  E_mel: "Magnetoelastic energy",
   E_total: "Total energy",
   H_ani: "Anisotropy field",
   H_demag: "Demagnetizing field",
@@ -313,16 +353,26 @@ const QUANTITY_DISPLAY_NAMES: Record<string, string> = {
   H_eff: "Effective field",
   H_ex: "Exchange field",
   H_ext: "External field",
+  H_mel: "Magnetoelastic field",
   H_oe: "Oersted field",
   H_therm: "Thermal field",
   dm_dt: "Magnetization rate dm/dt",
   eden_ani: "Anisotropy energy density",
   eden_demag: "Demagnetization energy density",
   eden_dmi: "DMI energy density",
+  eden_el: "Elastic energy density",
   eden_ex: "Exchange energy density",
   eden_ext: "Zeeman energy density",
+  eden_kin_el: "Elastic kinetic energy density",
+  eden_mel: "Magnetoelastic energy density",
   eden_total: "Total energy density",
+  eps: "Strain tensor ε",
   m: "Magnetization m",
+  omega_rot: "Lattice rotation ω_rot",
+  sigma: "Cauchy stress tensor σ",
+  sigma_rot: "Magnetorotational stress σ_rot",
+  u: "Displacement u",
+  u_dot: "Mechanical velocity u_dot",
 };
 
 /**

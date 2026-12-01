@@ -11,10 +11,14 @@
 #include "cpu/mfem/runtime/backend_lifecycle.hpp"
 
 #include "context.hpp"
+#include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/runtime/mfem_context.hpp"
 #include "core/fem_mesh.hpp"
 #include "fem_memory_trace.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_stats.hpp"
+#if FULLMAG_HAS_CUDA_RUNTIME
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
+#endif
 #include "gpu/cuda/runtime/performance_counters.hpp"
 #include "gpu/cuda/state/gpu_state.hpp"
 #include "gpu/cuda/transfer/transfer_audit.hpp"
@@ -28,7 +32,11 @@ bool initialize_backend_runtime(
     const fullmag_fem_mixed_body_certificate_v2 *mixed_body_certificate_v2,
     const uint32_t *canonical_boundary_marker)
 {
-    if (!validate_mixed_body_certificate_v2(plan, mixed_body_certificate_v2, error)) {
+    if (!validate_mixed_body_certificate_v2(
+            plan, mixed_body_certificate_v2, error,
+            ctx.mesh.non_magnetic_solid_markers.empty()
+                ? nullptr
+                : &ctx.mesh.non_magnetic_solid_markers)) {
         return false;
     }
     if (!context_from_plan(ctx, plan, error, canonical_boundary_marker)) {
@@ -41,7 +49,9 @@ bool initialize_backend_runtime(
 void destroy_backend_runtime(Context &ctx)
 {
     fem_memory_trace_phase("destroy:enter");
+    destroy_cpu_mechanics_runtime(ctx);
 #if FULLMAG_HAS_CUDA_RUNTIME
+    destroy_gpu_mechanics_runtime(ctx);
     gpu_rk_destroy_phase_timing_events(ctx);
 #endif
 #if FULLMAG_HAS_MFEM_STACK

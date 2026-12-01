@@ -48,6 +48,20 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
     if let Some(message) = fullmag_plan::fdm_multilayer_cuda_projected_bb_error(plan) {
         return Err(RunError { message });
     }
+    if let Some(elasto) = plan.elastodynamics.as_ref() {
+        if elasto.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
+            if plan.precision != fullmag_ir::ExecutionPrecision::Double
+                || elasto.mode != fullmag_ir::FdmMechanicalModeIR::Quasistatic
+            {
+                return Err(RunError {
+                    message: format!(
+                        "UnsupportedCapability(\"fdm_gpu_multilayer_elastodynamics_lane_unsupported\"): native CUDA multilayer BB elastodynamics supports FP64 Quasistatic only (got precision={:?}, mode={:?})",
+                        plan.precision, elasto.mode
+                    ),
+                });
+            }
+        }
+    }
     reject_cuda_multilayer_containment(plan.enable_demag, &plan.mode, &plan.layers)?;
     validate_multilayer_grid_budget(plan, cuda_multilayer_kernel_admission_model(plan))?;
     validate_cuda_multilayer_execution_contract(plan)?;
@@ -69,6 +83,13 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
         })?;
     let (contexts, _) = build_contexts_and_states(plan, false)?;
     let mut backend = NativeFdmBackend::create_multilayer_v2(plan)?;
+    if plan
+        .elastodynamics
+        .as_ref()
+        .is_some_and(|e| e.mode == fullmag_ir::FdmMechanicalModeIR::Quasistatic)
+    {
+        backend.solve_mech_quasistatic(0.0)?;
+    }
     let device_info = backend.device_info().ok();
     let mut transfer_counters = DeviceResidentMultilayerTransferCounters::new(
         plan.layers.len(),
@@ -101,7 +122,17 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
         None => ArtifactRecorder::in_memory(initial_provenance),
     };
     let mut scalar_schedules = crate::schedules::collect_scalar_schedules(outputs)?;
-    let mut field_schedules = crate::schedules::collect_field_schedules(outputs)?;
+    let (mut mech_field_schedules, mut field_schedules): (Vec<_>, Vec<_>) =
+        crate::schedules::collect_field_schedules(outputs)?
+            .into_iter()
+            .partition(|schedule| {
+                crate::fdm::cpu::elastodynamics_driver::is_mechanical_field_name(&schedule.name)
+            });
+    let total_mag_cells: usize = plan
+        .layers
+        .iter()
+        .map(|layer| layer.initial_magnetization.len())
+        .sum();
     let default_scalar_trace = scalar_schedules.is_empty();
     let backend = RefCell::new(backend);
     let mut last_live_field_update = Instant::now();
@@ -212,11 +243,39 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
                         &mut field_schedules,
                         &mut artifacts,
                     )?;
+                    if let Some(elasto) = plan.elastodynamics.as_ref() {
+                        for schedule in &mut mech_field_schedules {
+                            if crate::schedules::is_due(stats.time, schedule.next_time) {
+                                let snap = crate::fdm::gpu::cuda::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(
+                                    &backend.borrow(),
+                                    elasto,
+                                    total_mag_cells,
+                                    &schedule.name,
+                                    stats.step,
+                                    stats.time,
+                                    stats.dt,
+                                )?;
+                                artifacts.record_field_snapshot(snap)?;
+                                scheduled_field_steps.insert(schedule.name.clone(), stats.step);
+                                schedule.last_sampled_time = Some(stats.time);
+                                if schedule.every_seconds > 0.0 {
+                                    while schedule.next_time <= stats.time + 1.0e-18 {
+                                        schedule.next_time += schedule.every_seconds;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for name in scheduled_now {
                         scheduled_field_steps.insert(name, stats.step);
                     }
+                    let (mech_autosave, mag_autosave): (Vec<_>, Vec<_>) = autosave_fields
+                        .into_iter()
+                        .partition(|name| {
+                            crate::fdm::cpu::elastodynamics_driver::is_mechanical_field_name(name)
+                        });
                     record_bb_accepted_step_autosave_fields(
-                        &autosave_fields,
+                        &mag_autosave,
                         observables,
                         stats.step,
                         stats.time,
@@ -224,6 +283,23 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
                         &scheduled_field_steps,
                         &mut artifacts,
                     )?;
+                    if let Some(elasto) = plan.elastodynamics.as_ref() {
+                        for name in &mech_autosave {
+                            if field_was_sampled_at_accepted_step(name, stats.step, &scheduled_field_steps) {
+                                continue;
+                            }
+                            let snap = crate::fdm::gpu::cuda::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(
+                                &backend.borrow(),
+                                elasto,
+                                total_mag_cells,
+                                name,
+                                stats.step,
+                                stats.time,
+                                stats.dt,
+                            )?;
+                            artifacts.record_field_snapshot(snap)?;
+                        }
+                    }
 
                     if let Some((grid, field_cadence, layout, on_step)) = live.as_mut() {
                         if live_fields_due {
@@ -356,8 +432,34 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
         &mut scheduled_field_steps,
         &mut artifacts,
     )?;
+    if let Some(elasto) = plan.elastodynamics.as_ref() {
+        for schedule in &mut mech_field_schedules {
+            if field_was_sampled_at_accepted_step(
+                &schedule.name,
+                final_stats.step,
+                &scheduled_field_steps,
+            ) {
+                continue;
+            }
+            let snap = crate::fdm::gpu::cuda::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(
+                &backend.borrow(),
+                elasto,
+                total_mag_cells,
+                &schedule.name,
+                final_stats.step,
+                final_stats.time,
+                final_stats.dt,
+            )?;
+            artifacts.record_field_snapshot(snap)?;
+            scheduled_field_steps.insert(schedule.name.clone(), final_stats.step);
+            schedule.last_sampled_time = Some(final_stats.time);
+        }
+    }
+    let (final_mech_autosave, final_mag_autosave): (Vec<_>, Vec<_>) = final_autosave_fields
+        .into_iter()
+        .partition(|name| crate::fdm::cpu::elastodynamics_driver::is_mechanical_field_name(name));
     record_bb_accepted_step_autosave_fields(
-        &final_autosave_fields,
+        &final_mag_autosave,
         final_observables,
         final_stats.step,
         final_stats.time,
@@ -365,6 +467,23 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
         &scheduled_field_steps,
         &mut artifacts,
     )?;
+    if let Some(elasto) = plan.elastodynamics.as_ref() {
+        for name in &final_mech_autosave {
+            if field_was_sampled_at_accepted_step(name, final_stats.step, &scheduled_field_steps) {
+                continue;
+            }
+            let snap = crate::fdm::gpu::cuda::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(
+                &backend.borrow(),
+                elasto,
+                total_mag_cells,
+                name,
+                final_stats.step,
+                final_stats.time,
+                final_stats.dt,
+            )?;
+            artifacts.record_field_snapshot(snap)?;
+        }
+    }
     if !steps
         .iter()
         .any(|step| step.step == final_stats.step && same_time(step.time, final_stats.time))
@@ -417,9 +536,10 @@ pub(super) fn execute_cuda_fdm_multilayer_projected_bb(
 /// Unknown, derived, torque, and energy-density quantities conservatively need
 /// the complete snapshot, as do any due non-M artifact fields.
 fn bb_snapshot_needs_full_fields<'a>(quantities: impl Iterator<Item = &'a str>) -> bool {
-    quantities
-        .into_iter()
-        .any(|quantity| !matches!(quantity, "m" | "m.x" | "m.y" | "m.z"))
+    quantities.into_iter().any(|quantity| {
+        !matches!(quantity, "m" | "m.x" | "m.y" | "m.z")
+            && !crate::fdm::cpu::elastodynamics_driver::is_mechanical_field_name(quantity)
+    })
 }
 
 fn snapshot_native_multilayer_bb_m(

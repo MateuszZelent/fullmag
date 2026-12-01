@@ -322,7 +322,8 @@ class SpatialAbsorbingLayer(_DampingRamp):
     geometry: AbsorbingGeometry
     total_width_m: float
     ramp_width_m: float
-    max_damping: float
+    max_damping: float = 0.0
+    target_reflection: float | None = None
     region_id: str | None = None
     enabled: bool = True
     profile: str = "smootherstep"
@@ -341,6 +342,15 @@ class SpatialAbsorbingLayer(_DampingRamp):
             raise TypeError("geometry must be an AbsorbingGeometry")
         for key in ("total_width_m", "ramp_width_m", "max_damping"):
             _finite_real(getattr(self, key), key)
+        if self.target_reflection is not None:
+            refl = _finite_real(self.target_reflection, "target_reflection")
+            if refl <= 0.0 or refl >= 1.0:
+                raise ValueError("target_reflection must be strictly in (0, 1)")
+            if self.max_damping > 0.0:
+                raise ValueError(
+                    "SpatialAbsorbingLayer cannot specify both target_reflection and positive max_damping"
+                )
+            object.__setattr__(self, "target_reflection", refl)
         self._validate_ramp()
         shape = self.geometry.to_ir()
         if shape.get("direction") == "outward" and self.total_width_m > shape["radius_m"]:
@@ -358,6 +368,8 @@ class SpatialAbsorbingLayer(_DampingRamp):
             "frame": self.frame, "total_width_m": self.total_width_m, "ramp_width_m": self.ramp_width_m,
             "max_damping": self.max_damping, "profile": self.profile, "geometry": self.geometry.to_ir(),
         }
+        if self.target_reflection is not None:
+            wire["target_reflection"] = self.target_reflection
         if self.expression is not None:
             wire["expression"] = self.expression
         if self.region_id is not None:
@@ -384,6 +396,18 @@ class AbsorbingBoundaryLayers:
             raise TypeError("layers must contain SpatialAbsorbingLayer instances")
         if len({layer.layer_id for layer in layers}) != len(layers):
             raise ValueError("absorbing layer IDs must be unique within an object")
+        for layer in layers:
+            if layer.target_reflection is not None:
+                raise ValueError(
+                    "magnetic_absorbing_boundary_does_not_support_target_reflection: "
+                    f"layer {layer.layer_id!r} cannot specify target_reflection on a magnetic absorbing boundary; "
+                    "specify positive max_damping instead"
+                )
+            if layer.max_damping <= 0.0:
+                raise ValueError(
+                    "magnetic_absorbing_boundary_does_not_support_target_reflection: "
+                    f"layer {layer.layer_id!r} on a magnetic absorbing boundary requires max_damping > 0"
+                )
         object.__setattr__(self, "layers", layers)
 
     def validate_regions(self, region_ids: set[str]) -> None:

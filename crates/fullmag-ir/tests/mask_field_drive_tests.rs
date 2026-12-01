@@ -321,6 +321,7 @@ fn drive_active_in_relax_requires_constant_time() {
             max_relaxation_time_s: None,
         },
         sampling,
+        mechanics: None,
     };
     problem
         .problem_meta

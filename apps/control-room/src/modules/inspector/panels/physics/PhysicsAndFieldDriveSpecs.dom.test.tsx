@@ -888,9 +888,9 @@ describe("Physics, Transport, Spin & FieldDrive Specs (Wave 4 Parity)", () => {
         }}
       />,
     );
-    expect(mounted.host.textContent).toContain("Prescribed shear strain ε_yz");
-    expect(mounted.host.textContent).toContain("Prescribed shear strain ε_xz");
-    expect(mounted.host.textContent).toContain("Prescribed shear strain ε_xy");
+    expect(mounted.host.textContent).toContain("Bidirectional Magnetoelastic Coupling");
+    expect(mounted.host.textContent).toContain("Voigt [xx,yy,zz,yz,xz,xy]");
+    expect(mounted.host.textContent).toContain("Include lattice rotation (Melcher ω_rot torque)");
 
     // Unknown graph module kind renders read-only without coercing to Symmetric Exchange
     mounted.rerender(

@@ -647,6 +647,12 @@ pub(crate) fn execute_llg_overdamped(
                 artifacts.record_field_snapshot(super::snapshots::build_antenna_field_snapshot(
                     plan, &name, stats.step, stats.time, stats.dt,
                 )?)?
+            } else if backend.has_cpu_mechanics()
+                && super::snapshots::is_mechanics_field_snapshot(&name)
+            {
+                artifacts.record_field_snapshot(super::snapshots::build_mechanics_field_snapshot(
+                    backend, &name, stats.step, stats.time, stats.dt,
+                )?)?
             } else if artifacts.is_streaming() {
                 let snapshot =
                     backend.begin_field_snapshot(&name, stats.step, stats.time, stats.dt)?;

@@ -239,6 +239,10 @@ docker-dev-reconcile-activation request request_sha256 source_root port="3197" p
 docker-dev-script script source_root="" port="" request_id="":
     @{{storage_python}} "{{repo_root}}/scripts/docker_dev.py" --repo-root "{{repo_root}}" script --script {{quote(script)}} {{if source_root == "" { "" } else { "--source-root " + quote(source_root) } }} {{if port == "" { "" } else { "--port " + quote(port) } }} {{if request_id == "" { "" } else { "--request-id " + quote(request_id) } }}
 
+# Execute one batch MPI script via mpirun inside the selected group's running backend container.
+docker-dev-mpi-script np script source_root="" port="":
+    @{{storage_python}} "{{repo_root}}/scripts/docker_dev_mpi.py" --repo-root "{{repo_root}}" --np {{quote(np)}} --script {{quote(script)}} {{if source_root == "" { "" } else { "--source-root " + quote(source_root) } }} {{if port == "" { "" } else { "--port " + quote(port) } }}
+
 # Run in the foreground with live progress and exact-run Ctrl+C cancellation.
 # Explicit attempt/config/source pins are verified before activation.
 docker-dev-script-pinned attempt config_sha256 source_root script request_id="":

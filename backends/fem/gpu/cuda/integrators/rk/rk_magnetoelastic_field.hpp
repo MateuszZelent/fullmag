@@ -23,6 +23,7 @@ bool gpu_rk_compute_magnetoelastic_field_contribution(
     const FemGpuComponentField &m,
     cudaStream_t stream,
     int n,
+    double evaluation_time_s,
     std::string &reason);
 
 } // namespace fullmag::fem

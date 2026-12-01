@@ -278,6 +278,7 @@ interface Viewport3DSceneProps {
     string,
     Viewport3DMagnetizationTexturePreview
   >;
+  mechanicalDisplacementField?: DecodedFieldVector | null;
   maxVectorGlyphs: number;
   meshQualityColors: ScalarColorBuffer | null;
   meshQualityOverlayVisible: boolean;
@@ -1454,6 +1455,7 @@ function Viewport3DModelLayerStack({
   getPartSettings,
   inspectEnabled,
   magnetizationTexturePreviews,
+  mechanicalDisplacementField,
   materialProfile,
   meshQualityColors,
   meshQualityOverlayVisible,
@@ -1523,6 +1525,7 @@ function Viewport3DModelLayerStack({
   | "getPartSettings"
   | "hysteresisReplayGlyphModel"
   | "magnetizationTexturePreviews"
+  | "mechanicalDisplacementField"
   | "meshQualityColors"
   | "meshQualityOverlayVisible"
   | "modeCompositionFieldLayers"
@@ -1804,6 +1807,7 @@ function Viewport3DModelLayerStack({
               colors={colors}
               sessionIdentity={sessionIdentity}
               fieldVector={view.fieldVector}
+              mechanicalDisplacementField={mechanicalDisplacementField}
               instanceModel={view.model}
               inspectEnabled={false}
               inspectQuantityId={view.settings.activeQuantityId}
@@ -1868,6 +1872,7 @@ function Viewport3DModelLayerStack({
               colors={colors}
               sessionIdentity={sessionIdentity}
               fieldVector={view.fieldVector}
+              mechanicalDisplacementField={mechanicalDisplacementField}
               geometryScopeInstanceOrdinals={view.surfaceInstanceOrdinals}
               instanceModel={view.sourceModel}
               instanceOrdinals={view.instanceOrdinals}
@@ -2010,6 +2015,7 @@ function Viewport3DModelLayerStack({
             getPartSettings={effectiveGetPartSettings}
             materialProfile={materialProfile}
             magnetizationTexturePreviews={magnetizationTexturePreviews}
+            mechanicalDisplacementField={mechanicalDisplacementField}
             meshQualityColors={meshQualityColors}
             meshQualityOverlayVisible={stagedMeshQualityOverlayVisible}
             modeCompositionFieldLayers={modeCompositionFieldLayers}
@@ -2333,6 +2339,7 @@ export function Viewport3DScene({
   getPartSettings,
   hysteresisReplayGlyphModel,
   magnetizationTexturePreviews,
+  mechanicalDisplacementField,
   meshQualityColors,
   meshQualityOverlayVisible,
   modeCompositionFieldLayers,
@@ -2840,6 +2847,7 @@ export function Viewport3DScene({
         getPartSettings={getPartSettings}
         hysteresisReplayGlyphModel={hysteresisReplayGlyphModel}
         magnetizationTexturePreviews={magnetizationTexturePreviews}
+        mechanicalDisplacementField={mechanicalDisplacementField}
         materialProfile={materialProfile}
         meshQualityColors={meshQualityColors}
         meshQualityOverlayVisible={meshQualityOverlayVisible}

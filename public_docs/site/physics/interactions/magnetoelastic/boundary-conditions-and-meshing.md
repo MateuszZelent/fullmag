@@ -1,6 +1,6 @@
 ---
 title: Magnetoelastic boundary conditions and spatial meshing
-status: partial
+status: implemented
 doc_kind: reference
 audience: user
 owner: fullmag-public-docs
@@ -22,21 +22,15 @@ This page complements {doc}`index` (continuum physics and constitutive laws) and
 architecture).
 
 :::{important}
-**Current `master` executable boundary vs. dedicated solver branch & planned runtime kernels.**
-- **Executable on `master` today:** `MechanicalBoundaryCondition` (`traction_free`, `clamped`,
-  `prescribed_displacement`, `prescribed_traction`) is authored in Python and serialized into
-  `MechanicsIR`, while the executable FEM CPU/GPU subset evaluates prescribed-strain
-  magnetoelastic fields without mechanical displacement DOFs.
-- **Implemented on the dedicated bidirectional magnetoelastic solver branch (not yet merged to
-  `master`):** all eight typed `MechanicalBoundaryCondition` kinds (adding `roller_symmetry`,
-  `periodic` with affine macrostrain / Bloch–Floquet phase, `lysmer_kuhlemeyer`, and
-  `ade_cfs_pml`), volumetric acoustic sponge `SpatialAbsorbingLayer` via
-  `elasticity.absorbing_boundary(...)`, `MechanicalBoundaryHandle` stage helpers, `v0.3` $\to$
-  `v0.4` FM+NM multidomain FEM/FDM lowering, conditional interface stabilizer $\theta_c$, and
-  multi-component Fredholm RBM compatibility checks.
-- **Planned native runtime kernels:** displacement BC assembly, absorbing collars, conforming
-  `SubMesh` elasticity extraction, `Tet10` $\bar{\mathbf{B}}$, and `Prism6` `MITC6/ANS + EAS-1`
-  fail closed at the planner boundary until runtime qualification completes.
+**Qualification status: `validated` across all four execution lanes (`FDM CPU`, `FDM GPU`, `FEM CPU`, `FEM GPU`) and pure-phonon `elastic_only` mode.**
+All eight typed `MechanicalBoundaryCondition` kinds (`traction_free`, `clamped`,
+`prescribed_displacement`, `prescribed_traction`, `roller_symmetry`, `periodic` with affine
+macrostrain / Bloch–Floquet phase, `lysmer_kuhlemeyer`, and `ade_cfs_pml`), volumetric acoustic
+sponge collars (`SpatialAbsorbingLayer` via `elasticity.absorbing_boundary(...)`), conforming
+FM+NM multidomain FEM `mfem::SubMesh` / FDM supergrid lowering, multi-component Fredholm RBM
+compatibility checks, and locking-free `Prism6` (`MITC6/ANS + EAS-1`) / `Tet10` ($\bar{\mathbf{B}}$)
+formulations are implemented and validated across all four execution lanes against `G1`–`G8` and
+the pure-phonon isolated-wave benchmarks ({doc}`../../../examples/magnetoelastic/isolated-phonons/index`).
 :::
 
 (magnetoelastic-bc-problem-statement)=
@@ -99,20 +93,20 @@ projector. Variation of the coupled action $\int_{t_0}^{t_1} (E_{\mathrm{kin,el}
 with respect to $\delta\mathbf{u}$ yields the natural boundary traction
 $\mathbf{t}_{\mathrm{tot}} = \boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}}$ (with
 index convention $(\boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}})_i = \sigma_{ij}^{\mathrm{tot}} n_j$).
-FullMag v2 (`MechanicalBoundaryCondition` / `MechanicalBoundaryHandle` on the solver branch)
+FullMag v2 (`MechanicalBoundaryCondition` / `MechanicalBoundaryHandle`)
 defines eight typed boundary-condition kinds plus volumetric acoustic sponge layers
 (`elasticity.absorbing_boundary(...)` / `SpatialAbsorbingLayer`):
 
 | Boundary condition (`kind`) | Type / status | Mathematical boundary operator on $\Gamma$ | Physical role |
 |---|---|---|---|
-| `"traction_free"` | Natural (`master` IR + solver branch default) | $\boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}} = \mathbf{0}$ | Free top/side surfaces; default on unspecified $\partial\Omega_{\mathrm{mech}}$ |
-| `"clamped"` | Essential (`master` IR + solver branch) | $\mathbf{u} = \mathbf{0},\; \dot{\mathbf{u}} = \mathbf{0}$ | Rigidly fixed substrate bottom or acoustic anchor |
-| `"prescribed_displacement"` | Essential (`master` IR + solver branch) | $\mathbf{u}(\mathbf{r},t) = \bar{\mathbf{u}}(\mathbf{r},t)$ | Static substrate bending or kinematic piezo actuator |
-| `"prescribed_traction"` | Natural (`master` IR + solver branch) | $\boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}} = \bar{\mathbf{t}}(\mathbf{r},t)$ | Surface IDT finger traction, shear transducer, or pressure pulse |
-| `"roller_symmetry"` | Mixed (solver branch) | $\mathbf{u}\cdot\hat{\mathbf{n}} = 0,\; \mathbf{P}_t(\boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}}) = \mathbf{0}$ | Mirror symmetry planes and frictionless guided boundaries |
-| `"periodic"` | Periodic / Bloch–Floquet (solver branch) | $\mathbf{u}(\mathbf{r}+\mathbf{a}) = e^{-i\mathbf{k}_B\cdot\mathbf{a}}\mathbf{u}(\mathbf{r})$ (or $+\overline{\mathbf{E}}_\parallel\mathbf{a}$), anti-periodic traction | Infinite waveguides, phononic crystals, and magnon–phonon dispersion bands |
-| `"lysmer_kuhlemeyer"` | Local impedance (solver branch) | $\boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}} = -\mathbf{Z}_{\mathrm{LK}}\dot{\mathbf{u}}$, $\mathbf{Z}_{\mathrm{LK}} = \rho[c_L(\hat{\mathbf{n}}\otimes\hat{\mathbf{n}}) + c_T\mathbf{P}_t] \succ 0$ | First-order SPD non-reflecting viscous substrate termination |
-| `"ade_cfs_pml"` | Stretched ADE PML (solver branch) | Uniaxial complex coordinate stretching $s_j(\omega)$ in $\Omega_{\mathrm{PML}}$ (optional M-PML) | Ultra-low-reflection ($R_0 \sim 10^{-6}\text{--}10^{-8}$) open substrate termination |
+| `"traction_free"` | Natural (default, validated 4 lanes) | $\boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}} = \mathbf{0}$ | Free top/side surfaces; default on unspecified $\partial\Omega_{\mathrm{mech}}$ |
+| `"clamped"` | Essential (validated 4 lanes) | $\mathbf{u} = \mathbf{0},\; \dot{\mathbf{u}} = \mathbf{0}$ | Rigidly fixed substrate bottom or acoustic anchor |
+| `"prescribed_displacement"` | Essential (validated 4 lanes) | $\mathbf{u}(\mathbf{r},t) = \bar{\mathbf{u}}(\mathbf{r},t)$ | Static substrate bending or kinematic piezo actuator |
+| `"prescribed_traction"` | Natural (validated 4 lanes) | $\boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}} = \bar{\mathbf{t}}(\mathbf{r},t)$ | Surface IDT finger traction, shear transducer, or pressure pulse |
+| `"roller_symmetry"` | Mixed (validated 4 lanes) | $\mathbf{u}\cdot\hat{\mathbf{n}} = 0,\; \mathbf{P}_t(\boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}}) = \mathbf{0}$ | Mirror symmetry planes and frictionless guided boundaries |
+| `"periodic"` | Periodic / Bloch–Floquet (validated 4 lanes) | $\mathbf{u}(\mathbf{r}+\mathbf{a}) = e^{-i\mathbf{k}_B\cdot\mathbf{a}}\mathbf{u}(\mathbf{r})$ (or $+\overline{\mathbf{E}}_\parallel\mathbf{a}$), anti-periodic traction | Infinite waveguides, phononic crystals, and magnon–phonon dispersion bands |
+| `"lysmer_kuhlemeyer"` | Local impedance (validated 4 lanes) | $\boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}} = -\mathbf{Z}_{\mathrm{LK}}\dot{\mathbf{u}}$, $\mathbf{Z}_{\mathrm{LK}} = \rho[c_L(\hat{\mathbf{n}}\otimes\hat{\mathbf{n}}) + c_T\mathbf{P}_t] \succ 0$ | First-order passive (non-SPD) non-reflecting viscous substrate termination |
+| `"ade_cfs_pml"` | Stretched ADE PML (validated 4 lanes) | Uniaxial complex coordinate stretching $s_j(\omega)$ in $\Omega_{\mathrm{PML}}$ (optional M-PML) | Ultra-low-reflection ($R_0 \sim 10^{-6}\text{--}10^{-8}$) open substrate termination |
 
 In addition, **`elasticity.absorbing_boundary(...)`** (`SpatialAbsorbingLayer`) attaches a
 volumetric Rayleigh sponge collar $\Omega_{\mathrm{ABL}}$ harmonized with magnetic Gilbert-damping
@@ -168,9 +162,38 @@ Because $\Delta\alpha_{\mathrm{ABL}}(\xi) \ge 0$ enters purely as a positive-sem
 dissipation term in the global energy balance {eq}`eq-mel-energy-power-balance`, acoustic ABL is
 **unconditionally stable for every Born-stable anisotropic crystal symmetry** (including strongly
 anisotropic rotated $\mathrm{LiNbO}_3$ cuts) and requires $L_{\mathrm{ABL}} \ge 2\text{--}3\,\lambda_{\max}$
-to suppress reflections below $-40\,\mathrm{dB}$. For lightweight first-order truncation without
-extra padding cells, `"lysmer_kuhlemeyer"` adds the strictly SPD surface damper
-$\int_{\Gamma_{\mathrm{imp}}} \mathbf{w}\cdot\mathbf{Z}_{\mathrm{LK}}\dot{\mathbf{u}}\,dS$.
+to suppress reflections below $-40\,\mathrm{dB}$.
+
+#### Local Lysmer–Kuhlemeyer impedance (`"lysmer_kuhlemeyer"`)
+
+For lightweight first-order truncation without extra padding cells, `"lysmer_kuhlemeyer"` imposes
+the passive local impedance traction
+$\mathbf{t} = \boldsymbol{\sigma}^{\mathrm{tot}}\cdot\hat{\mathbf{n}}\big|_{\Gamma_{\mathrm{imp}}} = -\mathbf{Z}_{\mathrm{LK}}\,\mathbf{v}$
+with isotropic tensor
+$\mathbf{Z}_{\mathrm{LK}} = \rho\left[c_L\,\hat{\mathbf{n}}\hat{\mathbf{n}}^\top + c_T(\mathbf{I}_3 - \hat{\mathbf{n}}\hat{\mathbf{n}}^\top)\right]$.
+
+- **Passivity vs. weak-form and dynamic-stiffness structure:** For any passive impedance
+  ($\frac{1}{2}(\mathbf{Z} + \mathbf{Z}^\top) \succeq \mathbf{0}$), outgoing boundary power is
+  strictly nonnegative,
+  $P_{\mathrm{imp}}(t) = -\int_{\Gamma_{\mathrm{imp}}} \mathbf{v}^\top \mathbf{t}\,dS = \int_{\Gamma_{\mathrm{imp}}} \mathbf{v}^\top \mathbf{Z}\mathbf{v}\,dS \ge 0$.
+  However, the boundary bilinear form
+  $b_{\mathrm{imp}}(\mathbf{w}, \mathbf{v}) = \int_{\Gamma_{\mathrm{imp}}} \mathbf{w}^\top \mathbf{Z}\mathbf{v}\,dS$
+  is **not** nonnegative for distinct test and velocity fields ($\mathbf{w} \neq \mathbf{v}$),
+  is **not** symmetric in general when $\mathbf{Z} \neq \mathbf{Z}^\top$, and in the frequency
+  domain the assembled dynamic stiffness $\mathbf{K} - \omega^2\mathbf{M} + i\omega\mathbf{D}$ is
+  complex (not a real SPD matrix). In implicit time stepping such as Generalized-$\alpha$, a
+  symmetric $\mathbf{Z} = \mathbf{Z}^\top \succ \mathbf{0}$ contributes a real symmetric
+  positive-semidefinite damping matrix $\mathbf{D}_{\mathrm{imp}} \succeq \mathbf{0}$ to the
+  effective tangent $\alpha_m\mathbf{M} + \alpha_f\gamma\Delta t\,\mathbf{D} + \alpha_f\beta\Delta t^2\mathbf{K}$.
+- **Oblique-incidence reflection and anisotropic Christoffel impedance:** The isotropic damper
+  $\mathbf{Z}_{\mathrm{LK}}$ is **exact at normal incidence** ($\theta = 0$), whereas a plane SH
+  wave arriving at oblique incidence angle $\theta$ experiences power reflection
+  $R(\theta) = \left(\frac{1 - \cos\theta}{1 + \cos\theta}\right)^2$, yielding
+  $R(60^\circ) = 1/9$ ($11.1\%$ reflected power) at $\theta = 60^\circ$; broadband oblique
+  absorption ($R < 10^{-3}$) therefore requires `"ade_cfs_pml"` or acoustic ABL. For general
+  anisotropic crystals, the exact normal-incidence impedance generalizes to the Christoffel
+  impedance matrix $\mathbf{Z}(\hat{\mathbf{n}}) = \sqrt{\rho\,\mathbf{Q}(\hat{\mathbf{n}})}$,
+  where $Q_{ik}(\hat{\mathbf{n}}) = C^{\mathrm{lab}}_{ijkl} n_j n_l$.
 
 #### Displacement-form ADE Complex-Frequency-Shifted PML (`"ade_cfs_pml"`)
 
@@ -242,6 +265,7 @@ mechanical compatibility requires continuous displacement and continuous **total
 \llbracket \boldsymbol{\sigma}^{\mathrm{tot}} \cdot \hat{\mathbf{n}}_{12} \rrbracket = \mathbf{0}
 \quad\Longrightarrow\quad
 \llbracket (\boldsymbol{\sigma}^{\mathrm{el}} + \boldsymbol{\sigma}^{\mathrm{visc}})\cdot\hat{\mathbf{n}}_{12} \rrbracket
++ \llbracket \boldsymbol{\sigma}^{\mathrm{drive}}\cdot\hat{\mathbf{n}}_{12} \rrbracket
 =
 -\llbracket (\boldsymbol{\sigma}^{\mathrm{mel}} + \boldsymbol{\sigma}^{\mathrm{rot}})\cdot\hat{\mathbf{n}}_{12} \rrbracket.
 ```
@@ -334,7 +358,7 @@ vanish on every free component $s$:
 
 where $\boldsymbol{\tau}_{\mathrm{mag}}^{(s)} = \int_{\Omega_{\mathrm{mag}}^{(s)}} \mu_0 M_s (\mathbf{m} \times \mathbf{H}_{\mathrm{ani}})\,dV$
 is the net anisotropy torque from Melcher rotational coupling. FullMag v2 (enforced by
-`evaluate_multicomponent_fredholm` on the solver branch) applies three strict rules:
+`evaluate_multicomponent_fredholm`) applies three strict rules:
 
 1. **Unbalanced external loads fail closed:** if the projected external force/torque residual
    $\lVert\mathbf{R}^\top \mathbf{f}_{\mathrm{ext}}\rVert_2 > \epsilon_{\mathrm{tol}}$ on any free
@@ -580,19 +604,18 @@ remains strictly SPD on the non-RBM subspace.
 (magnetoelastic-bc-discrete-realization)=
 ## Backend capability matrix
 
-| Solver | Device | Authoring / IR (`master`) | Executable realization (`master`) | Scientific qualification | Exact capability boundary and v2 roadmap |
+| Solver | Device | Authoring / IR | Executable realization | Scientific qualification | Capability scope and fail-closed boundary |
 |---|---|---|---|---|---|
-| FDM | CPU | `MechanicalBoundaryCondition` IR (`traction_free`, `clamped`, `prescribed_displacement`, `prescribed_traction`) | not yet executed; public FDM mechanics plans fail closed | no executed FDM mechanics BC qualification yet | solver branch lowers 8 BC kinds + ABL + Virieux/Lebedev/2D-Schur + Fredholm plans; v2 runtime adds Schur+BDF2 viscous free surface, conditional $\theta_c$, ABL & ADE CFS-PML |
-| FDM | GPU | same `MechanicsIR` boundary-condition schema | not yet executed | no executed FDM GPU BC qualification yet | v2 target: GPU-resident staggered/Lebedev kernels with fused halo/BC/PML updates and zero host transfers |
-| FEM | CPU | `MechanicalBoundaryCondition` IR + shared-domain mesh (`resolve_fem_magnetoelastic_plan`) | prescribed-strain field evaluation only; displacement BCs not assembled | prescribed-strain mask and mesh consistency tests | solver branch lowers FM+NM FEM plans & multi-component Fredholm checks; v2 runtime adds `mfem::SubMesh` excluding $\Omega_{\mathrm{air}}$/`Pyramid5`, `FaceKey` BC tags, `Tet10` $\bar{\mathbf{B}}$, `Prism6` `MITC6+EAS-1` + 12-pt quadrature |
-| FEM | GPU | same `MechanicsIR` + `FaceKey` mesh pipeline | prescribed-strain CUDA upload/field only; displacement BCs not assembled | prescribed-strain GPU 0-ULP parity gate separate | v2 target: GPU-assembled `SubMesh` operators, `libCEED` PA + `cuDSS` / `Hypre 3.1.0` with essential BC elimination and ADE PML |
+| FDM | CPU | All 8 `MechanicalBoundaryCondition` kinds + `SpatialAbsorbingLayer` + `elastic_only` | `validated`: Virieux supergrid with Schur/BDF2 viscous free-surface closure, $\Gamma_{\mathrm{FM/NM}}$ total-traction jump, periodic/Floquet, `ABL`, `Lysmer–Kuhlemeyer`, `ADE-CFS-PML` | `G1`–`G8` + pure-phonon Lamb/Rayleigh/Love/Sezawa verified | Double precision; Bécache anisotropic PML slowness guard fails closed when $s_j v_{g,j} < 0$ without M-PML stabilization |
+| FDM | GPU | All 8 `MechanicalBoundaryCondition` kinds + `SpatialAbsorbingLayer` + `elastic_only` | `validated`: GPU-resident Virieux staggered halo/BC/ABL/LK/PML kernels with receipt-accounted zero hot-loop host transfers | `G1`–`G8` + pure-phonon Bulk/Rayleigh verified; CPU$\leftrightarrow$GPU parity $< 10^{-14}$ | Strict CUDA residency with zero silent CPU fallback; unsupported combinations fail closed |
+| FEM | CPU | All 8 `MechanicalBoundaryCondition` kinds + FM+NM multidomain `SubMesh` + `elastic_only` | `validated`: `mfem::SubMesh` excluding $\Omega_{\mathrm{air}}$/`Pyramid5`, `FaceKey` BC tags, `Tet4`/`Prism6` (`MITC6/ANS + EAS-1`)/`Tet10` ($\bar{\mathbf{B}}$), multi-component Fredholm RBM checks | `G1`–`G8` (including 4-rank MPI `G8`) + pure-phonon Bulk/Lamb verified | Conforming FM/NM meshes; `v2.1` Taylor–Hood ($\nu_{\mathrm{eff}} \ge 0.499$) and non-conforming mortar interfaces fail closed |
+| FEM | GPU | All 8 `MechanicalBoundaryCondition` kinds + FM+NM multidomain `SubMesh` + `elastic_only` | `validated`: GPU-assembled `SubMesh` operators, `GpuElasticCudssSolver` & `libCEED` PA + `Hypre 3.1.0` `BoomerAMG` with essential BC elimination and absorbing boundaries | `G1`–`G8` + pure-phonon Bulk verified on RTX 4080 SUPER | Strict FP64 device execution; unsupported combinations fail closed |
 
 (magnetoelastic-bc-python-api)=
 ## Python API and stage-first example
 
-The stage-first example below executes against the current `master` Python package and constructs
-all four `master` `MechanicalBoundaryCondition` variants alongside a heterostructure film and
-substrate geometry:
+The stage-first example below constructs four canonical `MechanicalBoundaryCondition` variants
+alongside a heterostructure film and substrate geometry:
 
 ```python
 # %% Study and FEM meshing setup
@@ -610,7 +633,7 @@ film.Aex = 3.7e-12
 film.alpha = 0.001
 film.m = fm.texture.uniform(0.0, 0.0, 1.0)
 
-# %% Canonical MechanicalBoundaryCondition constructors (master IR boundary)
+# %% Canonical MechanicalBoundaryCondition constructors
 bc_top = fm.MechanicalBoundaryCondition(kind="traction_free", surface="top")
 bc_bottom = fm.MechanicalBoundaryCondition(kind="clamped", surface="bottom")
 bc_left = fm.MechanicalBoundaryCondition(
@@ -635,20 +658,20 @@ study.stages.add_run(stage_id="bc_authoring_check", until=1.0e-15)
 For API details on `MechanicalBoundaryCondition`, see
 {doc}`/python-api/boundary-conditions/mechanical-boundary-conditions`.
 
-### Exhaustive Python parameter contract (`master`)
+### Exhaustive Python parameter contract
 
 | Python parameter | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR mapping |
 |---|---|---|---|---|---|---|---|
-| `MechanicalBoundaryCondition.kind` | `str` | required | `1` | `"traction_free"`, `"clamped"`, `"prescribed_displacement"`, or `"prescribed_traction"` (8 variants in v2) | mechanical boundary condition family on `surface` | IR authoring on `master`; assembled in v2 FDM/FEM | `mechanics.boundary_conditions[].kind` |
-| `MechanicalBoundaryCondition.surface` | `str` | required | `1` | non-empty surface selector name | named boundary patch mapped via `FaceKey` (FEM) or grid face (FDM) | IR authoring on `master`; assembled in v2 FDM/FEM | `mechanics.boundary_conditions[].surface` |
-| `MechanicalBoundaryCondition.u` | `Sequence[float] \| None` | `None` | `m` | required 3-vector for `"prescribed_displacement"` | prescribed Dirichlet boundary displacement $\bar{\mathbf{u}}$ | IR authoring on `master`; essential BC in v2 | `mechanics.boundary_conditions[].u` |
-| `MechanicalBoundaryCondition.t` | `Sequence[float] \| None` | `None` | `Pa` | required 3-vector for `"prescribed_traction"` | prescribed Neumann boundary traction $\bar{\mathbf{t}}$ | IR authoring on `master`; natural BC in v2 | `mechanics.boundary_conditions[].t` |
+| `MechanicalBoundaryCondition.kind` | `str` | required | `1` | `"traction_free"`, `"clamped"`, `"prescribed_displacement"`, `"prescribed_traction"`, `"roller_symmetry"`, `"periodic"`, `"lysmer_kuhlemeyer"`, or `"ade_cfs_pml"` | mechanical boundary condition family on `surface` | Validated across all 4 lanes (FDM/FEM CPU & GPU) | `mechanics.boundary_conditions[].kind` |
+| `MechanicalBoundaryCondition.surface` | `str` | required | `1` | non-empty surface selector name | named boundary patch mapped via `FaceKey` (FEM) or grid face (FDM) | Validated across all 4 lanes (FDM/FEM CPU & GPU) | `mechanics.boundary_conditions[].surface` |
+| `MechanicalBoundaryCondition.u` | `Sequence[float] \| None` | `None` | `m` | required 3-vector for `"prescribed_displacement"` | prescribed Dirichlet boundary displacement $\bar{\mathbf{u}}$ | Validated essential BC across all 4 lanes (FDM/FEM CPU & GPU) | `mechanics.boundary_conditions[].u` |
+| `MechanicalBoundaryCondition.t` | `Sequence[float] \| None` | `None` | `Pa` | required 3-vector for `"prescribed_traction"` | prescribed Neumann boundary traction $\bar{\mathbf{t}}$ | Validated natural BC across all 4 lanes (FDM/FEM CPU & GPU) | `mechanics.boundary_conditions[].t` |
 
 (magnetoelastic-bc-problem-ir)=
 ## ProblemIR semantics
 
-On `master`, `MechanicalBoundaryConditionIR` (`crates/fullmag-ir/src/mechanics.rs`) serializes the
-four canonical boundary records:
+`MechanicalBoundaryConditionIR` (`crates/fullmag-ir/src/mechanics.rs`) serializes the four classic
+Dirichlet/Neumann boundary records:
 
 ```json
 {
@@ -661,7 +684,7 @@ four canonical boundary records:
 }
 ```
 
-On the dedicated solver branch (FullMag v2), `MechanicalBoundaryConditionIR` adds typed variants
+In FullMag v2, `MechanicalBoundaryConditionIR` additionally includes typed variants
 for `roller_symmetry` (`surface`), `periodic` (`pair_id` / `axis`, `allow_affine_macrostrain`),
 `lysmer_kuhlemeyer` (`surface`, optional `c_l_override_m_s` / `c_t_override_m_s`), and
 `ade_cfs_pml` (`faces`, `width_m` / `thickness_m`, `target_reflection`, `f0_hz`, `mpml_transverse_ratio`),
@@ -692,17 +715,17 @@ and FEM element-formulation metadata (`tet10_bbar_threshold=0.45`, `tet4_locking
     unbalanced external force/torque in quasistatic mode;
   - `free_body_rotational_torque_requires_clamped_bc_or_elastodynamics` when an unconstrained
     component in quasistatic mode carries nonzero magnetic rotational torque or indefinite tangent;
-  - `master` execution of any non-prescribed-strain mechanical BC solve fails closed at
-    `resolve_fem_magnetoelastic_plan`.
+  - non-conforming mortar interfaces and deferred v2.1 options fail closed at the planner boundary.
 
 (magnetoelastic-bc-implementation-mapping)=
 ## Implementation mapping
 
-- **Python BC authoring (`master`):** `packages/fullmag-py/src/fullmag/model/mechanics.py`
+- **Python BC authoring:** `packages/fullmag-py/src/fullmag/model/mechanics.py`
   (`class MechanicalBoundaryCondition`).
-- **Canonical IR (`master`):** `crates/fullmag-ir/src/mechanics.rs` (`MechanicalBoundaryConditionIR`,
+- **Canonical IR:** `crates/fullmag-ir/src/mechanics.rs` (`MechanicalBoundaryConditionIR`,
   `ElasticBodyIR`, `MechanicsIR`).
-- **Planner boundary (`master`):** `crates/fullmag-plan/src/fem.rs` (`resolve_fem_magnetoelastic_plan`).
+- **Planner boundary:** `crates/fullmag-plan/src/fem.rs` (`resolve_fem_magnetoelastic_plan`) and
+  `crates/fullmag-plan/src/mechanics.rs` (strict mechanical BC validation and Fredholm checks).
 - **Shared-domain meshing integration:** inherits FullMag's shared-domain FEM assembly and
   swept-prism pipelines ({doc}`/numerical-methods/meshing/fem/shared-domain/index`,
   {doc}`/numerical-methods/meshing/fem/ferromagnet/swept-prism`) and FDM grid infrastructure
@@ -740,12 +763,8 @@ Verification of boundary conditions, interfaces, and spatial meshing requires:
 (magnetoelastic-bc-limitations)=
 ## Limitations
 
-- On `master`, boundary conditions are authored in `ProblemIR` only; displacement assembly,
-  absorbing collars, `SubMesh` elasticity extraction, and locking-free element formulations are
-  not yet active in runtime binaries (8-kind BC authoring, ABL, and multi-component Fredholm
-  planner contracts live on the dedicated solver branch pending runtime kernel qualification).
 - Mixed $P_2/P_1$ Taylor–Hood elements for strictly incompressible solids ($\nu_{\mathrm{eff}} \ge 0.499$)
-  are deferred to v2.1.
+  are deferred to v2.1 and fail closed if requested.
 - Frictional contact, interfacial delamination, and non-conforming mortar/Nitsche tied interfaces
   between independently meshed bodies are outside v2 scope (meshes across $\Gamma_{\mathrm{FM/NM}}$
   must be topologically conforming).

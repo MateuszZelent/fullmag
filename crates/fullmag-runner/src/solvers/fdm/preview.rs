@@ -27,6 +27,9 @@ pub(crate) fn snapshot_fdm_preview(
     }
     match engine {
         FdmEngine::CpuReference => cpu_reference::snapshot_preview(plan, request),
+        FdmEngine::CpuNativeHpc => Err(RunError {
+            message: "fdm_cpu_native_hpc does not support interactive live preview snapshots; use fdm_cpu_reference or batch execution".to_string(),
+        }),
         FdmEngine::CudaFdm => snapshot_native_fdm_preview(plan, request),
     }
 }
@@ -42,6 +45,9 @@ pub(crate) fn snapshot_fdm_vector_fields(
         FdmEngine::CpuReference => {
             cpu_reference::snapshot_vector_fields(plan, &quantities, request)
         }
+        FdmEngine::CpuNativeHpc => Err(RunError {
+            message: "fdm_cpu_native_hpc does not support interactive live vector-field snapshots; use fdm_cpu_reference or batch execution".to_string(),
+        }),
         FdmEngine::CudaFdm => snapshot_native_fdm_vector_fields(plan, &quantities, request),
     }
 }

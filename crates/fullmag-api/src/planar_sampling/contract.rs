@@ -18,6 +18,8 @@ pub(crate) enum PlanarComponent {
     Index(usize),
     Frobenius,
     SpinFlow(usize),
+    Trace,
+    VonMises,
     Magnitude,
     MagnitudeSquared,
     WorldX,
@@ -616,6 +618,32 @@ fn apply_component(
             }
             return Ok(());
         }
+        PlanarComponent::Trace | PlanarComponent::VonMises => {
+            if result.n_comp != 6 {
+                return Err(ApiError::bad_request(
+                    "invalid_planar_component: SymmetricVoigt6 projection requires six components",
+                ));
+            }
+            result.scalar_values = result
+                .component_values
+                .chunks_exact(6)
+                .zip(&result.occupancy)
+                .map(|(point, occupancy)| {
+                    if *occupancy == Occupancy::Empty {
+                        return f64::NAN;
+                    }
+                    match request.component {
+                        PlanarComponent::Trace => point[0] + point[1] + point[2],
+                        PlanarComponent::VonMises => {
+                            crate::field_projection::symmetric_voigt6_von_mises(point)
+                        }
+                        _ => unreachable!(),
+                    }
+                })
+                .collect();
+            result.vector_values = None;
+            return Ok(());
+        }
         _ => {}
     }
     if request.component == PlanarComponent::Scalar {
@@ -645,7 +673,9 @@ fn apply_component(
                 PlanarComponent::Scalar
                 | PlanarComponent::Index(_)
                 | PlanarComponent::Frobenius
-                | PlanarComponent::SpinFlow(_) => unreachable!(),
+                | PlanarComponent::SpinFlow(_)
+                | PlanarComponent::Trace
+                | PlanarComponent::VonMises => unreachable!(),
                 PlanarComponent::Magnitude => dot(*vector, *vector).sqrt(),
                 PlanarComponent::MagnitudeSquared => dot(*vector, *vector),
                 PlanarComponent::WorldX => vector[0],

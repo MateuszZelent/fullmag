@@ -26,10 +26,11 @@ inline std::mutex &mpi_lifecycle_mutex() {
 #ifdef MFEM_USE_MPI
 
 #include <cassert>
+#include <cstdlib>
 
 namespace fullmag::fem {
 
-/// Ensure MPI is initialized exactly once with MPI_THREAD_FUNNELED.
+/// Ensure MPI is initialized exactly once with MPI_THREAD_FUNNELED and finalized cleanly at exit.
 inline void ensure_mpi_initialized() {
     std::lock_guard<std::mutex> lock(mpi_lifecycle_mutex());
     int initialized = 0;
@@ -37,6 +38,15 @@ inline void ensure_mpi_initialized() {
     if (!initialized) {
         int provided = 0;
         MPI_Init_thread(nullptr, nullptr, MPI_THREAD_FUNNELED, &provided);
+        std::atexit([]() {
+            int init = 0;
+            int fin = 0;
+            MPI_Initialized(&init);
+            MPI_Finalized(&fin);
+            if (init && !fin) {
+                MPI_Finalize();
+            }
+        });
     }
 }
 

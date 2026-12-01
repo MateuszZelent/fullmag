@@ -1,0 +1,256 @@
+{
+  "document": {
+    "path": "docs/physics/0720-fem-magnetoelastic-small-strain-mfem-gpu.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "implemented",
+      "reason": "Executable single-node & MPI SubMesh + FaceKey, 3-constraint ParMETIS (ncon=3) + ParSubMesh::CreateFromDomain, MITC6/ANS+EAS-1, Tet10 B-bar, Intel oneMKL PARDISO (In-Core, NVMe OOC, Frozen-Factor PCG + mkl_sparse_d_mv Inspector-Executor), distributed MUMPS BLR & exact Sylvester inertia, distributed HyprePCG+BoomerAMG(SetElasticityOptions), Central Difference, Generalized-alpha, ADE-CFS-PML, acoustic drives, and quadrature FDT implemented in backends/fem/cpu/mfem/mechanics/*."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "implemented",
+      "reason": "Executable GPU-resident GpuElasticCudssSolver (cuDSS Cholesky + CudssDeviceGraph + sync-free Frozen-Factor PCG with explicit Euclidean residual), CeedElasticOperator (libCEED PA + Hex27 LOR + Tet10/Prism15 p-MG), dual-path Hypre 3.1.0 GPU BoomerAMG (coarse_relax_type = 18, 6-RBM GM-2 migration), DeviceCsrTriple (without w_a), GPU ADE-CFS-PML/drives/Philox FDT/Defect-Correction RK45, and primal-dual PGBB/NCG implemented in backends/fem/gpu/cuda/mechanics/* with zero hot-loop compute H2D/D2H/host sync."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "not-applicable",
+      "reason": "FDM small-strain magnetoelasticity is owned by docs/physics/0710-fdm-magnetoelastic-small-strain.md."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "not-applicable",
+      "reason": "FDM small-strain magnetoelasticity is owned by docs/physics/0710-fdm-magnetoelastic-small-strain.md."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-fem-submesh-weak-form",
+      "symbols": ["u_h_w_h", "M_D_K", "K_tilde", "rho_inf", "c_M", "phi_stiff", "Sigma_mag", "B_bar", "Z_LK", "d_null", "zeta_mel", "tau_res"],
+      "sources": [
+        "source-fem-cpu-prescribed",
+        "source-fem-gpu-prescribed",
+        "source-fem-cpu-submesh",
+        "source-fem-cpu-bond",
+        "source-fem-cpu-policy",
+        "source-fem-cpu-operators",
+        "source-fem-cpu-absorbers-fdt",
+        "source-fem-cpu-quasistatic",
+        "source-fem-cpu-genalpha",
+        "source-fem-cpu-runtime",
+        "source-fem-cpu-mkl-pardiso",
+        "source-fem-cpu-parmetis-ncon3",
+        "source-fem-cpu-mumps",
+        "source-fem-cpu-mpi-hypre",
+        "source-fem-gpu-runtime",
+        "source-fem-gpu-cudss",
+        "source-fem-gpu-ceed",
+        "source-fem-gpu-hypre",
+        "source-fem-gpu-kernels",
+        "source-ir-fem-plan",
+        "source-bc-fem",
+        "source-output-fem"
+      ]
+    }
+  ],
+  "symbols": [
+    {"id": "u_h_w_h", "latex": "$\\mathbf{u}_h, \\mathbf{w}_h$", "meaning": "finite-element displacement and test fields in $\\mathcal{U}_h$", "si_unit": "$\\mathrm{m}$"},
+    {"id": "M_D_K", "latex": "$\\mathbf{M}, \\mathbf{D}, \\mathbf{K}$", "meaning": "consistent mass, damping, and elastic stiffness matrices", "si_unit": "$\\mathrm{kg}, \\mathrm{N\\,s\\,m^{-1}}, \\mathrm{N\\,m^{-1}}$"},
+    {"id": "K_tilde", "latex": "$\\widetilde{\\mathbf{K}}(\\Delta t)$", "meaning": "mass-scaled Generalized-$\\alpha$ dynamic matrix", "si_unit": "$\\mathrm{kg}$"},
+    {"id": "rho_inf", "latex": "$\\rho_\\infty$", "meaning": "Generalized-$\\alpha$ high-frequency spectral radius", "si_unit": "$1$"},
+    {"id": "c_M", "latex": "$c_M$", "meaning": "Chung–Hulbert mass coefficient $1 - \\alpha_m = (2-\\rho_\\infty)/(1+\\rho_\\infty)$", "si_unit": "$1$"},
+    {"id": "phi_stiff", "latex": "$\\phi_{\\text{stiff}}$", "meaning": "super-CFL kinematic predictor stiffness filter", "si_unit": "$1$"},
+    {"id": "Sigma_mag", "latex": "$\\boldsymbol{\\Sigma}^{\\text{mag}}$", "meaning": "combined asymmetric magnetic stress $\\boldsymbol{\\sigma}^{\\text{mel}} + \\boldsymbol{\\sigma}^{\\text{rot}}$", "si_unit": "$\\mathrm{Pa}$"},
+    {"id": "B_bar", "latex": "$\\bar{\\mathbf{B}}$", "meaning": "anti-locking projected strain-displacement matrix", "si_unit": "$\\mathrm{m^{-1}}$"},
+    {"id": "Z_LK", "latex": "$\\mathbf{Z}_{\\text{LK}}$", "meaning": "Lysmer–Kuhlemeyer boundary impedance tensor", "si_unit": "$\\mathrm{kg\\,m^{-2}\\,s^{-1}}$"},
+    {"id": "d_null", "latex": "$d_{\\text{null}}$", "meaning": "total multi-component rigid-body nullspace dimension", "si_unit": "$1$"},
+    {"id": "zeta_mel", "latex": "$\\zeta_{\\text{mel}}$", "meaning": "dimensionless magnetoelastic coupling strength parameter", "si_unit": "$1$"},
+    {"id": "tau_res", "latex": "$\\tau_{\\text{rel}}, \\tau_{\\text{abs}}$", "meaning": "explicit Euclidean residual acceptance tolerances", "si_unit": "$1, \\mathrm{kg\\,m}$"}
+  ],
+  "sources": [
+    {
+      "id": "source-fem-cpu-prescribed",
+      "path": "backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp",
+      "symbol": "compute_magnetoelastic_field",
+      "responsibility": "Mode 1 FEM CPU prescribed-strain evaluator with Voigt engineering-shear conversion."
+    },
+    {
+      "id": "source-fem-gpu-prescribed",
+      "path": "backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu",
+      "symbol": "fullmag_cuda_magnetoelastic_field_energy_blocks",
+      "responsibility": "Mode 1 FEM GPU prescribed-strain CUDA kernel launcher."
+    },
+    {
+      "id": "source-fem-cpu-submesh",
+      "path": "backends/fem/core/fem_mechanical_mesh.cpp",
+      "symbol": "build_from_parent",
+      "responsibility": "Vacuum-free mfem::SubMesh extraction (zero Pyramid5), FaceKey boundary reconstruction, non-conforming touching-interface rejection, and multi-component RBM / 3-2-1 isostatic pin builder."
+    },
+    {
+      "id": "source-fem-cpu-bond",
+      "path": "backends/fem/core/fem_elastic_material_bond.cpp",
+      "symbol": "compute_bond_m_sigma",
+      "responsibility": "Lab-frame Bond M_sigma(R) congruence rotation, traceless v2 magnetoelastic stress/energy, and Melcher O(omega^2) rotational stress & stiffness K_rot(m)."
+    },
+    {
+      "id": "source-fem-cpu-policy",
+      "path": "backends/fem/core/fem_mechanical_solver_policy.cpp",
+      "symbol": "resolve_fem_mechanical_cpu_solver_policy",
+      "responsibility": "FEM CPU linear solver selection policy (oneMKL PARDISO In-Core/OOC, distributed MUMPS BLR, HyprePCG + HypreBoomerAMG, explicit lumped mass, dense direct fallback) with fail-closed TangentPlaneImex & GPU-on-CPU guards."
+    },
+    {
+      "id": "source-fem-cpu-operators",
+      "path": "backends/fem/cpu/mfem/mechanics/elastic_operators.cpp",
+      "symbol": "compute_prism6_mitc6_eas1_element_stiffness",
+      "responsibility": "MITC6/ANS + EAS-1 anti-locking Prism6 stiffness (rank 12, torsion 1/36), Tet10/Hex8 B-bar (P2/P0), split 12-pt magnetoelastic RHS quadrature, and exact discrete variational adjoint H_mel."
+    },
+    {
+      "id": "source-fem-cpu-absorbers-fdt",
+      "path": "backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp",
+      "symbol": "sample_thermal_force",
+      "responsibility": "Displacement-form ADE-CFS-PML, SpongeAbl, LysmerKuhlemeyer, IDT/Thomsen/Harmonic/Tabulated acoustic drives, and quadrature-sampled FDT Langevin noise matching 2 k_B T D_h dt."
+    },
+    {
+      "id": "source-fem-cpu-quasistatic",
+      "path": "backends/fem/cpu/mfem/mechanics/quasistatic_mechanics.cpp",
+      "symbol": "solve_equilibrium",
+      "responsibility": "Baseline CPU HyprePCG + HypreBoomerAMG (SetElasticityOptions) quasistatic elasticity solver with Fredholm check, RBM orthogonal projection, and primal-dual energy increment for PGBB/NCG."
+    },
+    {
+      "id": "source-fem-cpu-genalpha",
+      "path": "backends/fem/cpu/mfem/mechanics/generalized_alpha_stepper.cpp",
+      "symbol": "advance_step",
+      "responsibility": "Explicit Central Difference (-D_L V^{n+1/2}) and mass-scaled Chung-Hulbert Generalized-alpha with stiffness filter phi_stiff and cubic Hermite Defect Correction."
+    },
+    {
+      "id": "source-fem-cpu-runtime",
+      "path": "backends/fem/cpu/mfem/mechanics/mechanics_runtime.cpp",
+      "symbol": "configure_cpu_mechanics_from_abi",
+      "responsibility": "FEM CPU mechanics runtime lifecycle controller wired into Context, api.cpp, effective field, RK explicit stepping, and nodal observable export."
+    },
+    {
+      "id": "source-fem-cpu-mkl-pardiso",
+      "path": "backends/fem/cpu/mfem/mechanics/mkl_pardiso_solver.cpp",
+      "symbol": "solve_dynamic_frozen_pcg",
+      "responsibility": "Intel oneMKL PARDISO (pardiso_64, GNU libgomp only) direct solver with upper/full CSR, NVMe OOC iparm[59] in {1,2}, Inspector-Executor mkl_sparse_d_mv, and Frozen-Factor PCG with explicit Euclidean residual acceptance."
+    },
+    {
+      "id": "source-fem-cpu-parmetis-ncon3",
+      "path": "backends/fem/core/fem_mechanical_mesh.cpp",
+      "symbol": "partition_multidomain_mesh_parmetis_ncon3",
+      "responsibility": "3-constraint ParMETIS (ncon=3, adjwgt=50 on Gamma_{FM/NM}, ubvec={1.03,1.03,1.05}) multi-domain mesh partitioning and mfem::ParSubMesh::CreateFromDomain extraction with distributed FaceKey reconstruction."
+    },
+    {
+      "id": "source-fem-cpu-mumps",
+      "path": "backends/fem/cpu/mfem/mechanics/mumps_elastic_solver.cpp",
+      "symbol": "factorize_hypre_par_matrix",
+      "responsibility": "Distributed MPI MUMPS (dmumps_c) direct solver with ParMETIS ordering (ICNTL(28)=2, ICNTL(29)=2), BLR compression (ICNTL(35)=1, CNTL(7)=1e-9), and exact lossless Sylvester inertia (ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0)."
+    },
+    {
+      "id": "source-fem-cpu-mpi-hypre",
+      "path": "backends/fem/cpu/mfem/mechanics/hypre_elastic_amg_solver.cpp",
+      "symbol": "solve_free_body_quasistatic",
+      "responsibility": "Distributed MPI HyprePCG + HypreBoomerAMG (SetElasticityOptions on ParFiniteElementSpace) elastic solver for elastodynamics and free-body distributed quasistatics."
+    },
+    {
+      "id": "source-fem-gpu-runtime",
+      "path": "backends/fem/gpu/cuda/mechanics/mechanical_state.cpp",
+      "symbol": "configure_gpu_mechanics_from_abi",
+      "responsibility": "FEM GPU device-resident mechanics state, transactional GPU D2D snapshot/rollback, stiffness filter phi_stiff, primal-dual energy increment, and submesh export."
+    },
+    {
+      "id": "source-fem-gpu-cudss",
+      "path": "backends/fem/gpu/cuda/mechanics/cudss_elastic_solver.cpp",
+      "symbol": "run_frozen_pcg_device",
+      "responsibility": "GPU cuDSS SPD Cholesky solver (GpuElasticCudssSolver) with VRAM preflight, CudssElasticDeviceGraph capture, and sync-free CUBLAS_POINTER_MODE_DEVICE Frozen-Factor PCG with explicit Euclidean residual check."
+    },
+    {
+      "id": "source-fem-gpu-ceed",
+      "path": "backends/fem/gpu/cuda/mechanics/ceed_elastic_operator.cu",
+      "symbol": "build_coarse_sparse_matrix",
+      "responsibility": "libCEED partial-assembly elastic operator (CeedElasticOperator) with Hex27 LORDiscretization and Tet10/Prism15 P2->P1 p-MG coarse operator."
+    },
+    {
+      "id": "source-fem-gpu-hypre",
+      "path": "backends/fem/gpu/cuda/mechanics/hypre_elastic_device_solver.cpp",
+      "symbol": "setup_amg_path2_host_gm2_and_migrate",
+      "responsibility": "Dual-path Hypre 3.1.0 GPU BoomerAMG (HypreElasticDeviceSolver: Path I GPU-native elastodynamics PMIS NumFunctions=3; Path II GM-2 6*N_free_comp-RBM migration) with mandatory coarse_relax_type = 18 and zero hot-loop host transfers."
+    },
+    {
+      "id": "source-fem-gpu-kernels",
+      "path": "backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu",
+      "symbol": "launch_device_csr_triple_f_mel_kernel",
+      "responsibility": "DeviceCsrTriple variational force/adjoint kernels (strictly without w_a in f_mel), GPU ADE-CFS-PML, drives, Philox cuRAND FDT noise, Central Difference, Generalized-alpha, and nodal field reconstruction."
+    },
+    {
+      "id": "source-ir-fem-plan",
+      "path": "docs/specs/problem-ir-magnetoelastic-v1.md",
+      "symbol": "DOC-ANCHOR:mel-ir-fem-submesh-solver-plan",
+      "responsibility": "Planned v2 MPI HPC (oneMKL PARDISO, 3-weight ParMETIS) contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "source-bc-fem",
+      "path": "docs/specs/mechanical-bc-policy-v0.md",
+      "symbol": "DOC-ANCHOR:mel-bc-free-surface-and-interface",
+      "responsibility": "Planned v2 MPI natural free-surface and FM/NM variational BC contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "source-output-fem",
+      "path": "docs/specs/output-naming-policy-magnetoelastic-v1.md",
+      "symbol": "DOC-ANCHOR:mel-output-canonical-fields-and-scalars",
+      "responsibility": "Planned v2 MPI mechanical observable export contract.",
+      "evidence_status": "planned_contract"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "study.stages.add_run.mechanics",
+        "type": "str",
+        "default": "\"none\"",
+        "si_unit": "$1$",
+        "validation": "none, prescribed_strain, quasistatic, or elastodynamics",
+        "meaning": "mechanical execution mode for the FEM run stage",
+        "backend_support": "FEM CPU (implemented), FEM GPU (implemented)",
+        "problem_ir": "studies[].run.mechanics"
+      },
+      {
+        "python": "study.stages.add_run.mechanical_scheme",
+        "type": "str",
+        "default": "\"auto\"",
+        "si_unit": "$1$",
+        "validation": "auto, generalized_alpha, or central_difference",
+        "meaning": "FEM elastodynamics time-integration scheme",
+        "backend_support": "FEM CPU (implemented), FEM GPU (implemented)",
+        "problem_ir": "FemPlanIR.mechanical_plan.time_scheme"
+      },
+      {
+        "python": "study.stages.add_run.mechanical_solver",
+        "type": "str",
+        "default": "\"auto\"",
+        "si_unit": "$1$",
+        "validation": "auto, direct, or iterative",
+        "meaning": "requested mechanical linear solver policy (`direct` = cuDSS/PARDISO, `iterative` = libCEED+Hypre BoomerAMG)",
+        "backend_support": "FEM CPU (implemented), FEM GPU (implemented)",
+        "problem_ir": "FemPlanIR.mechanical_plan.requested_linear_solver"
+      },
+      {
+        "python": "study.stages.add_relax.elastic_rtol",
+        "type": "float",
+        "default": "1e-10",
+        "si_unit": "$1$",
+        "validation": "finite elastic_rtol > 0",
+        "meaning": "relative residual tolerance for quasistatic mechanical equilibrium",
+        "backend_support": "FEM CPU (implemented), FEM GPU (implemented)",
+        "problem_ir": "studies[].relax.elastic_rtol"
+      }
+    ]
+  }
+}

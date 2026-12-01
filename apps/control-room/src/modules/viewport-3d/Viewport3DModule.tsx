@@ -2291,6 +2291,7 @@ const Viewport3DFrame = memo(function Viewport3DFrame({
             bounds={artifactBounds}
             selectionBounds={ownUniverseInspection ? artifactBounds : sceneProps.selectionBounds}
             fieldModel={artifactField.historical ? null : sceneProps.fieldModel}
+            mechanicalDisplacementField={artifactField.historical ? null : sceneProps.mechanicalDisplacementField}
             fdmVectorSegments={artifactField.historical ? null : sceneProps.fdmVectorSegments}
             fdmVectorColors={artifactField.historical ? null : sceneProps.fdmVectorColors}
             adoptionRegistry={visualizationDebugAdoptionRegistry}
