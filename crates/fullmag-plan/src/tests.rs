@@ -5063,6 +5063,9 @@ fn fem_static_time_domain_plans_exchange_only_periodic_mesh_pairs() {
         | fullmag_ir::StudyIR::Eigenmodes { sampling, .. }
         | fullmag_ir::StudyIR::FrequencyResponse { sampling, .. }
         | fullmag_ir::StudyIR::Hysteresis { sampling, .. }
+        | fullmag_ir::StudyIR::IvSweep { sampling, .. }
+        | fullmag_ir::StudyIR::BiasCurrentSweep { sampling, .. }
+        | fullmag_ir::StudyIR::RfFrequencySweep { sampling, .. }
         | fullmag_ir::StudyIR::AntennaFieldSolve { sampling, .. } => sampling,
     };
     sampling.outputs.push(fullmag_ir::OutputIR::Field {
@@ -16696,6 +16699,9 @@ fn fdm_prescribed_zeeman_mask_antenna_plans_with_extra_geometry() {
         | StudyIR::Eigenmodes { sampling, .. }
         | StudyIR::FrequencyResponse { sampling, .. }
         | StudyIR::Hysteresis { sampling, .. }
+        | StudyIR::IvSweep { sampling, .. }
+        | StudyIR::BiasCurrentSweep { sampling, .. }
+        | StudyIR::RfFrequencySweep { sampling, .. }
         | StudyIR::AntennaFieldSolve { sampling, .. } => sampling.outputs.push(output),
     }
 
@@ -16745,6 +16751,9 @@ fn fdm_regional_field_drive_is_carried_as_canonical_plan_input() {
         | StudyIR::Eigenmodes { sampling, .. }
         | StudyIR::FrequencyResponse { sampling, .. }
         | StudyIR::Hysteresis { sampling, .. }
+        | StudyIR::IvSweep { sampling, .. }
+        | StudyIR::BiasCurrentSweep { sampling, .. }
+        | StudyIR::RfFrequencySweep { sampling, .. }
         | StudyIR::AntennaFieldSolve { sampling, .. } => {
             sampling.outputs.push(OutputIR::Field {
                 name: "H_drive".into(),
@@ -20178,6 +20187,10 @@ fn minimal_hysteresis_study() -> StudyIR {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             table_autosave: None,
             stage_autosave: None,

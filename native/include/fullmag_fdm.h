@@ -29,6 +29,7 @@
 #include <stdint.h>
 #include "fullmag_cuda_wait_mode.h"
 #include "fullmag/fdm/transport/gpu_abi_v1.h"
+#include "mtj_abi_v1.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -43,6 +44,8 @@ extern "C" {
 #define FULLMAG_FDM_ERR_INTERRUPTED -4
 #define FULLMAG_FDM_ERR_DT_MIN_EXHAUSTED -5
 #define FULLMAG_FDM_ERR_ABI -6
+#define FULLMAG_FDM_ERR_MTJ_BREAKDOWN -7
+#define FULLMAG_FDM_ERR_MTJ_NUMERICAL -8
 
 /*
  * Region ids are unbounded uint32 values. Exchange between regions is carried
@@ -55,6 +58,8 @@ extern "C" {
 #define FULLMAG_FDM_CAPABILITY_FROZEN_SPINS_V1 (UINT64_C(1) << 0)
 /* Regional field drives accept HOST_MULTIPLIER terms (descriptor v3). */
 #define FULLMAG_FDM_CAPABILITY_HOST_MULTIPLIER_DRIVES_V1 (UINT64_C(1) << 1)
+/* Multilayer MTJ FVM charge, MgO Robin barrier, VCMA, STT, Oersted, and circuit DAE v1. */
+#define FULLMAG_FDM_CAPABILITY_MTJ_TRANSPORT_CIRCUIT_V1 (UINT64_C(1) << 2)
 #define FULLMAG_FDM_PLAN_DESC_ABI_V2 UINT32_C(2)
 #define FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_ABI_V1 UINT32_C(1)
 #define FULLMAG_FDM_ROTATED_INTERFACIAL_DMI_LAYERS_ABI_V1 UINT32_C(1)
@@ -1511,6 +1516,99 @@ int fullmag_fdm_backend_set_rotated_interfacial_dmi_v1(
 int fullmag_fdm_backend_set_rotated_interfacial_dmi_layers_v1(
     fullmag_fdm_backend *handle,
     const fullmag_fdm_rotated_interfacial_dmi_layers_desc_v1 *descriptor);
+
+/**
+ * Configure MTJ multilayer interfaces (interlayer exchange, exchange bias,
+ * interfacial PMA) on a v2 multilayer handle before the first step or energy
+ * evaluation. All pointer fields inside descriptors must use host_read_only.
+ */
+int fullmag_fdm_backend_set_multilayer_mtj_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count);
+
+/**
+ * Configure multilayer MTJ FVM charge transport, MgO Robin tunnel barrier(s),
+ * live VCMA bindings, InterfaceCppSTT, and dynamic multilayer Oersted kernels
+ * + elevated field-line basis on a v2 FP64 multilayer handle before step 0.
+ * All workspace and kernel buffers remain device-resident across warm steps.
+ */
+int fullmag_fdm_backend_set_multilayer_mtj_transport_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mtj_transport_stack_desc_v1 *desc);
+
+/**
+ * Attach a stage-coupled ExternalCircuit index-1 DAE to a multilayer handle
+ * that already has MTJ transport configured (called before step 0).
+ */
+int fullmag_fdm_backend_set_multilayer_mtj_circuit_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mtj_circuit_attach_desc_v1 *desc);
+
+/**
+ * Reconfigure scalar circuit parameters, drive programs, lock-in window, and
+ * optional uniform H_ext on a persistent multilayer handle between sweep points
+ * without reallocating CUDA buffers or rebuilding cuFFT plans.
+ */
+int fullmag_fdm_backend_reconfigure_multilayer_mtj_circuit_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_fdm_mtj_circuit_attach_desc_v1 *desc,
+    const double *external_field_am_opt,
+    int reset_lockin,
+    int reset_reactive_state);
+
+/**
+ * Copy bounded MTJ electrical stage state, derived electrical observables,
+ * and dielectric breakdown telemetry at observation/checkpoint cadences.
+ * Any output pointer may be NULL if not requested.
+ */
+int fullmag_fdm_backend_get_multilayer_mtj_electrical_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_mtj_circuit_stage_state_v1 *out_stage_state,
+    fullmag_mtj_electrical_observables_v1 *out_observables,
+    fullmag_fdm_mtj_breakdown_info_v1 *out_breakdown);
+
+/**
+ * Restore the device-resident ExternalCircuit stage state (including lock-in
+ * accumulators) from a checkpoint record.
+ */
+int fullmag_fdm_backend_set_multilayer_mtj_circuit_state_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_mtj_circuit_stage_state_v1 *state);
+
+/**
+ * Copy a v2 multilayer layer's non-variational total Oersted field H_oe [A/m]
+ * from device to host as f64 AoS (length == 3 * layer native cell count).
+ */
+int fullmag_fdm_backend_copy_layer_h_oersted_f64(
+    fullmag_fdm_backend *handle,
+    uint32_t layer_index,
+    double *out_xyz,
+    uint64_t out_len);
+
+/**
+ * Configure device-resident MTJ electrical & online polarity-agnostic vortex
+ * core observable reductions on a prepared v2 multilayer handle before step 0.
+ * Allocates all bounded reduction & pinned scalar bounce buffers once at setup.
+ */
+int fullmag_fdm_backend_configure_mtj_observables_v1(
+    fullmag_fdm_backend *handle,
+    const fullmag_mtj_vortex_tracker_config_v1 *config);
+
+/**
+ * Execute device-resident FP64 reductions and copy bounded scalar records
+ * (128 B electrical and/or 80 B vortex core state + core-local energy) from
+ * device to host with zero full-vector transfers. Either output pointer may be
+ * NULL, but not both.
+ */
+int fullmag_fdm_backend_snapshot_mtj_observables_v1(
+    fullmag_fdm_backend *handle,
+    fullmag_mtj_electrical_observables_v1 *out_electrical,
+    fullmag_vortex_core_state_v1 *out_vortex);
 
 int fullmag_fdm_backend_set_stats_policy_v1(
     fullmag_fdm_backend *handle,

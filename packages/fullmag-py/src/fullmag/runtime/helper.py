@@ -358,6 +358,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--function", required=True, help="Qualified name, for example fullmag.antennas.gaussian_k_source."
     )
     rebuild_antenna.add_argument("--arguments-json", required=True, help="JSON object of numeric arguments.")
+
+    translate_mx3 = subparsers.add_parser(
+        "translate-mx3",
+        help="Translate a MuMax3 (.mx3) file into canonical Fullmag DSL Python and diagnostics JSON.",
+    )
+    translate_mx3.add_argument("--mx3", required=True, help="Path to the MuMax3 (.mx3) script file.")
+    translate_mx3.add_argument(
+        "--study-name",
+        default=None,
+        help="Optional Fullmag Study name (defaults to the input .mx3 filename stem).",
+    )
+    translate_mx3.add_argument(
+        "--strict-upstream",
+        action="store_true",
+        help="Disallow MuMax3 fork/custom extensions not in upstream MuMax3.",
+    )
     return parser
 
 
@@ -399,6 +415,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         from fullmag.antennas import registry_ir
 
         _write_json(registry_ir())
+        return 0
+    if args.command == "translate-mx3":
+        from fullmag.importers.mx3 import translate_mx3_file
+
+        result = translate_mx3_file(
+            args.mx3,
+            study_name=args.study_name,
+            include_fork_symbols=not args.strict_upstream,
+        )
+        _write_json(result.to_dict())
         return 0
 
     if args.command == "rebuild-ready-antenna":

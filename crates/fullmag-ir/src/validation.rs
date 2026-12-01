@@ -4371,6 +4371,9 @@ pub(crate) fn validate_magnetoelastic(problem: &ProblemIR, errors: &mut Vec<Stri
             mechanics.as_ref()
         }),
         crate::StudyIR::Hysteresis { .. }
+        | crate::StudyIR::IvSweep { .. }
+        | crate::StudyIR::BiasCurrentSweep { .. }
+        | crate::StudyIR::RfFrequencySweep { .. }
         | crate::StudyIR::FieldOnly { .. }
         | crate::StudyIR::AntennaFieldSolve { .. } => None,
     };

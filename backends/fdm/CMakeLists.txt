@@ -5,6 +5,7 @@
 
 set(FDM_PUBLIC_HEADERS
     ${CMAKE_SOURCE_DIR}/include/fullmag_fdm.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/mtj_abi_v1.h
     ${CMAKE_SOURCE_DIR}/include/fullmag_cuda_wait_mode.h
 )
 
@@ -12,6 +13,7 @@ set(FDM_SOURCES
     api/c_api.cpp
     api/error.cpp
     api/plan_ingestion_v2.cpp
+    core/circuit_network.cpp
     gpu/cuda/transport/layout_abi_v1.cpp
     gpu/cuda/transport/checkpoint_abi_v1.cpp
     gpu/cuda/transport/charge/checkpoint_codec.cpp
@@ -23,6 +25,7 @@ if(FULLMAG_ENABLE_CUDA)
     list(APPEND FDM_SOURCES
         gpu/cuda/transport/context.cu
         gpu/cuda/transport/charge/device_solver.cu
+        gpu/cuda/transport/charge/multilayer_tunnel_solver.cu
         gpu/cuda/transport/charge/cudss_solver.cpp
         gpu/cuda/transport/spin/device_solver.cu
         gpu/cuda/transport/spin/sparse_solver.cu
@@ -41,6 +44,11 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/interactions/multilayer_exchange.cu
         gpu/cuda/interactions/multilayer_dmi.cu
         gpu/cuda/interactions/multilayer_anisotropy.cu
+        gpu/cuda/interactions/multilayer_interlayer_exchange.cu
+        gpu/cuda/interactions/multilayer_exchange_bias.cu
+        gpu/cuda/interactions/multilayer_interfacial_anisotropy.cu
+        gpu/cuda/interactions/multilayer_interface_stt.cu
+        gpu/cuda/interactions/multilayer_oersted.cu
         gpu/cuda/interactions/multilayer_effective_field.cu
         gpu/cuda/interactions/exchange_t0_fp64.cu
         gpu/cuda/interactions/exchange_t1_fp64.cu
@@ -61,6 +69,7 @@ if(FULLMAG_ENABLE_CUDA)
         gpu/cuda/integrators/llg_abm3_fp32.cu
         gpu/cuda/integrators/multilayer_heun.cu
         gpu/cuda/integrators/multilayer_explicit_rk.cu
+        gpu/cuda/observables/mtj_observables.cu
         gpu/cuda/demag/multilayer_convolution.cu
         gpu/cuda/demag/newell_gpu_fp64.cu
         gpu/cuda/demag/newell_gpu_fp32.cu
@@ -194,6 +203,10 @@ target_include_directories(fullmag_fdm
     PUBLIC
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/cuda/transport/charge
+        ${CMAKE_CURRENT_SOURCE_DIR}/gpu/cuda/observables
 )
 
 if(FULLMAG_ENABLE_CUDA)
@@ -266,6 +279,70 @@ target_include_directories(multilayer_abi_v2_contract PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 add_test(NAME fdm_multilayer_abi_v2_contract COMMAND multilayer_abi_v2_contract)
+
+add_executable(mtj_multilayer_abi_v1_contract tests/mtj_multilayer_abi_v1_contract.cpp)
+target_include_directories(mtj_multilayer_abi_v1_contract PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(mtj_multilayer_abi_v1_contract PRIVATE fullmag_fdm)
+target_compile_definitions(mtj_multilayer_abi_v1_contract PRIVATE
+    FULLMAG_FDM_TEST_CUDA_BUILD=$<BOOL:${FULLMAG_ENABLE_CUDA}>
+)
+add_test(NAME mtj_multilayer_abi_v1_contract COMMAND mtj_multilayer_abi_v1_contract)
+
+add_executable(mtj_m12_abi_v1_contract
+    tests/mtj_m12_abi_v1_contract.cpp
+    core/circuit_network.cpp
+)
+target_include_directories(mtj_m12_abi_v1_contract PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/core
+)
+target_link_libraries(mtj_m12_abi_v1_contract PRIVATE fullmag_fdm)
+set_target_properties(mtj_m12_abi_v1_contract PROPERTIES
+    BUILD_RPATH "$<TARGET_FILE_DIR:fullmag_fdm>"
+)
+target_compile_definitions(mtj_m12_abi_v1_contract PRIVATE
+    FULLMAG_FDM_TEST_CUDA_BUILD=$<BOOL:${FULLMAG_ENABLE_CUDA}>
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(mtj_m12_abi_v1_contract PRIVATE
+        -Wall -Wextra -Wpedantic -Werror
+    )
+endif()
+add_test(NAME mtj_m12_abi_v1_contract COMMAND mtj_m12_abi_v1_contract)
+set_tests_properties(mtj_m12_abi_v1_contract PROPERTIES
+    ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
+)
+
+if(FULLMAG_ENABLE_CUDA)
+    add_executable(mtj_m12_cuda_runtime_contract
+        tests/mtj_m12_cuda_runtime_contract.cpp
+    )
+    target_include_directories(mtj_m12_cuda_runtime_contract PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/core
+    )
+    target_link_libraries(mtj_m12_cuda_runtime_contract PRIVATE
+        fullmag_fdm
+        CUDA::cudart
+    )
+    set_target_properties(mtj_m12_cuda_runtime_contract PROPERTIES
+        BUILD_RPATH "$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(mtj_m12_cuda_runtime_contract PRIVATE
+            -Wall -Wextra -Wpedantic -Werror
+        )
+    endif()
+    add_test(NAME mtj_m12_cuda_runtime_contract COMMAND mtj_m12_cuda_runtime_contract)
+    set_tests_properties(mtj_m12_cuda_runtime_contract PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:fullmag_fdm>"
+    )
+endif()
 
 add_executable(frozen_spins_abi_contract tests/frozen_spins_abi_contract.cpp)
 target_include_directories(frozen_spins_abi_contract PRIVATE

@@ -454,6 +454,46 @@
         "meaning": "source-spectrum requests rather than magnetization response",
         "backend_support": "shared FDM/FEM CPU/GPU authoring; execution follows explicit capabilities",
         "problem_ir": "antenna_spectrum_requests"
+      },
+      {
+        "python": "Problem.exchange_bias_interfaces",
+        "type": "Sequence[ExchangeBiasInterface]",
+        "default": "()",
+        "si_unit": "$1$",
+        "validation": "ExchangeBiasInterface entries; unique id within collection; target_object_id must match a magnet",
+        "meaning": "interfacial unidirectional exchange-bias pinning modules",
+        "backend_support": "shared FDM/FEM CPU/GPU authoring; execution follows explicit multilayer FDM FP64 capabilities",
+        "problem_ir": "exchange_bias_interfaces"
+      },
+      {
+        "python": "Problem.interfacial_anisotropies",
+        "type": "Sequence[InterfacialAnisotropy]",
+        "default": "()",
+        "si_unit": "$1$",
+        "validation": "InterfacialAnisotropy entries; unique id within collection; target_object_id must match a magnet",
+        "meaning": "interfacial PMA and optional VCMA surface anisotropy modules",
+        "backend_support": "shared FDM/FEM CPU/GPU authoring; execution follows explicit multilayer FDM FP64 capabilities",
+        "problem_ir": "interfacial_anisotropies"
+      },
+      {
+        "python": "Problem.tunnel_barriers",
+        "type": "Sequence[TunnelBarrierInterface]",
+        "default": "()",
+        "si_unit": "$1$",
+        "validation": "TunnelBarrierInterface entries; unique id within collection",
+        "meaning": "sharp MgO tunnel-barrier conductance, torkance, and breakdown modules",
+        "backend_support": "shared FDM/FEM CPU/GPU authoring; execution follows explicit multilayer FDM FP64 capabilities",
+        "problem_ir": "tunnel_barriers"
+      },
+      {
+        "python": "Problem.external_circuits",
+        "type": "Sequence[ExternalCircuit]",
+        "default": "()",
+        "si_unit": "$1$",
+        "validation": "ExternalCircuit entries; unique id within collection; tunnel_barrier_id references an authored barrier",
+        "meaning": "lumped external circuit, bias-tee, RF generator, and field-line coupling modules",
+        "backend_support": "shared FDM/FEM CPU/GPU authoring; execution follows explicit multilayer FDM FP64 capabilities",
+        "problem_ir": "external_circuits"
       }
     ]
   }

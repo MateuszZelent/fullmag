@@ -2582,6 +2582,10 @@ fn hysteresis_validation_accepts_field_unit_provenance() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2628,6 +2632,10 @@ fn hysteresis_validation_rejects_invalid_field_unit_provenance() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2692,6 +2700,10 @@ fn hysteresis_validation_rejects_invalid_piecewise_schedule() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2750,6 +2762,10 @@ fn hysteresis_validation_rejects_overlapping_dense_windows_without_priority() {
         ]),
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2798,6 +2814,10 @@ fn hysteresis_validation_accepts_major_with_minor_loops_branch_mode() {
             intermediate_fields_mT: Vec::new(),
             continuation_policy: "branch_only".to_string(),
         }]),
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Field {
                 name: "m".to_string(),
@@ -2852,6 +2872,10 @@ fn hysteresis_validation_accepts_replace_parent_minor_loop_continuation_policy()
             intermediate_fields_mT: Vec::new(),
             continuation_policy: "replace_parent".to_string(),
         }]),
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2895,6 +2919,10 @@ fn hysteresis_validation_accepts_minor_loop_intermediate_fields() {
             intermediate_fields_mT: vec![0.0],
             continuation_policy: "branch_only".to_string(),
         }]),
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2938,6 +2966,10 @@ fn hysteresis_validation_rejects_duplicate_minor_loop_intermediate_boundary() {
             intermediate_fields_mT: vec![50.0],
             continuation_policy: "branch_only".to_string(),
         }]),
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -2987,6 +3019,10 @@ fn hysteresis_validation_rejects_unknown_minor_loop_continuation_policy() {
             intermediate_fields_mT: Vec::new(),
             continuation_policy: "teleport_parent".to_string(),
         }]),
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3048,6 +3084,10 @@ fn hysteresis_validation_rejects_run_next_algorithm_without_next_step() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3107,6 +3147,10 @@ fn hysteresis_validation_rejects_run_next_algorithm_tree_without_fallback_branch
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3168,6 +3212,10 @@ fn hysteresis_validation_rejects_retry_with_smaller_dt_without_scale() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3229,6 +3277,10 @@ fn hysteresis_validation_rejects_invalid_settle_step_selection_contract() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3290,6 +3342,10 @@ fn hysteresis_validation_rejects_direct_minimizer_physical_time_budget() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3402,6 +3458,10 @@ fn hysteresis_validation_rejects_dynamics_settle_stop_criteria() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3479,6 +3539,10 @@ fn hysteresis_validation_rejects_invalid_public_contract_values() {
             intermediate_fields_mT: Vec::new(),
             continuation_policy: "branch_only".to_string(),
         }]),
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3548,6 +3612,10 @@ fn hysteresis_validation_accepts_custom_measurement_axis_vector() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3588,6 +3656,10 @@ fn hysteresis_validation_accepts_checkpoint_with_initial_state_ref() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![OutputIR::Scalar {
                 name: "mz".to_string(),
@@ -3628,6 +3700,10 @@ fn hysteresis_validation_rejects_checkpoint_without_initial_state_ref() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![],
             table_autosave: None,
@@ -3672,6 +3748,10 @@ fn hysteresis_validation_rejects_zero_custom_measurement_axis_vector() {
         schedule_refinements: None,
         adaptive_refinement: None,
         minor_loops: None,
+        record_electrical: false,
+        per_layer_magnetization: false,
+        dc_bias_current: 0.0,
+        circuit_id: None,
         sampling: SamplingIR {
             outputs: vec![],
             table_autosave: None,

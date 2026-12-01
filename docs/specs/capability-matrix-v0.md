@@ -954,3 +954,24 @@ convergence remain separate gates. Requested GPU intent must fail explicitly
 when unavailable and must never fall back to CPU. Source byte identity, units,
 scale and asset ownership survive archive round-trip under ADR 0081; the
 scientific domain partition is defined in physics note 0100 section 8.3.
+
+### Multilayer FDM MTJ dynamics, transport, circuit, and observables (Milestone 1)
+
+Milestone 1 adds three separate FP64 multilayer FDM capability rows in
+`docs/specs/capability-matrix-v0.json` without modifying the existing
+`fdm_multilayer_fixed_explicit_rk` row:
+
+| Capability ID | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Validation state | Scope and fail-closed rules |
+|---|---|---|---|---|---|---|
+| `mtj.multilayer_interfaces.fdm_m1.v1` | `reference_executable` | `implemented` | `unsupported` | `unsupported` | `unvalidated` | Variable-dz multilayer FDM FP64 IEC (`J1`/`J2`), static unidirectional `ExchangeBiasInterface` (EB-1), and `InterfacialAnisotropy` (iPMA + live VCMA); FEM, single-grid FDM, FP32, Mauri/granular AF, and Voronoi fields fail closed. |
+| `mtj.tunnel_transport_and_circuit.fdm_m1.v1` | `reference_executable` | `implemented` | `unsupported` | `unsupported` | `unvalidated` | Multilayer FDM FP64 3D FVM charge transport with sharp MgO Robin tunnel barrier (linear and nonlinear BDR), `InterfaceCppSTT`, stage-coupled `ExternalCircuit` DAE (`four_terminal`, `two_terminal_with_field_line`, `series_rectenna`, finite/ideal bias-tee), dynamic pillar/field-line Oersted superposition, and dielectric breakdown abort/rollback. Forced GPU fails closed without CPU fallback; `Relaxation` rejects non-conservative STT and nonzero bias. |
+| `mtj.observables_and_sweeps.fdm_m1.v1` | `reference_executable` | `implemented` | `unsupported` | `unsupported` | `unvalidated` | Multilayer FDM FP64 online electrical/spin-diode/vortex observables (13 canonical `QuantityId` entries), electrical `R(H)` hysteresis (nonzero `dc_bias_current` requires damped LLG settle and rejects conservative minimizers), `IvSweep`, `BiasCurrentSweep`, `RfFrequencySweep`, and offline Python spatial-FFT/core-energy helpers. |
+
+CPU and CUDA Milestone 1 contract suites (ABI, transport/circuit parity, zero
+warm-step full-vector H2D/D2H residency, and INL `VPW34-TJ8562` B1/B2/B3/B4/B6
+parity) execute in development builds, but no source-bound managed release
+qualification receipt exists yet. Accordingly, `fdm_gpu_production` remains
+`implemented`, `validation_state` remains `unvalidated`, `validated_workloads`
+remains empty, requested intent (`auto` vs explicit `cpu`/`gpu`) remains
+separate from resolved execution, and FEM CPU/GPU remain `unsupported` pending
+Milestone 2.

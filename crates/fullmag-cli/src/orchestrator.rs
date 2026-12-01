@@ -1560,7 +1560,12 @@ fn torque_display_mode(problem: &ProblemIR) -> Option<TorqueDisplayMode> {
         ),
         StudyIR::Eigenmodes { .. } => return None,
         StudyIR::FrequencyResponse { .. } => return None,
-        StudyIR::Hysteresis { .. } | StudyIR::FieldOnly { .. } | StudyIR::AntennaFieldSolve { .. } => return None,
+        StudyIR::Hysteresis { .. }
+        | StudyIR::IvSweep { .. }
+        | StudyIR::BiasCurrentSweep { .. }
+        | StudyIR::RfFrequencySweep { .. }
+        | StudyIR::FieldOnly { .. }
+        | StudyIR::AntennaFieldSolve { .. } => return None,
     };
     let damping = problem.materials.first()?.damping;
     Some(TorqueDisplayMode::FromDmdt {
@@ -19748,6 +19753,11 @@ mod tests {
             pbc: None,
             mesh_semantics: None,
             couplings: Vec::new(),
+            mtj_schema_version: None,
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
+            tunnel_barriers: Vec::new(),
+            external_circuits: Vec::new(),
             material_parameter_fields: Vec::new(),
             object_regions: Vec::new(),
         }

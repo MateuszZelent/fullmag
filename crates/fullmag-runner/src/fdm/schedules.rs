@@ -33,7 +33,7 @@ pub(crate) fn record_due_fields(
             values: FieldSnapshot::flatten_vec3(select_state_observable_field(
                 observables,
                 &name,
-                false,
+                !observables.oersted_field.is_empty(),
             )?),
         })?;
     }

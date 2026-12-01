@@ -192,6 +192,9 @@ struct DeviceMultilayerLayer {
     DeviceVectorField h_dmi;
     DeviceVectorField h_rotated_dmi;
     DeviceVectorField h_ani;
+    DeviceVectorField h_mtj;
+    DeviceVectorField t_mtj;     // direct Gilbert torque source T_G [s^-1]
+    DeviceVectorField h_oersted; // nonvariational Oersted H_oe,tot [A/m]
     DeviceVectorField tmp;
     DeviceVectorField k1;
     DeviceVectorField k2;
@@ -202,6 +205,94 @@ struct DeviceMultilayerLayer {
     bool periodic_x = false;
     bool periodic_y = false;
     DeviceMultilayerPushMap push_map;
+    uint64_t mtj_iec_row_count = 0;
+    uint32_t *mtj_iec_target_cells = nullptr;
+    uint32_t *mtj_iec_row_offsets = nullptr;
+    uint32_t *mtj_iec_partner_layers = nullptr;
+    uint32_t *mtj_iec_partner_cells = nullptr;
+    double *mtj_iec_areas = nullptr;
+    double *mtj_iec_j1 = nullptr;
+    double *mtj_iec_j2 = nullptr;
+    uint64_t mtj_eb_row_count = 0;
+    uint32_t *mtj_eb_target_cells = nullptr;
+    uint32_t *mtj_eb_row_offsets = nullptr;
+    double *mtj_eb_areas = nullptr;
+    double *mtj_eb_jeb = nullptr;
+    double *mtj_eb_krot = nullptr;
+    double *mtj_eb_dir_x = nullptr;
+    double *mtj_eb_dir_y = nullptr;
+    double *mtj_eb_dir_z = nullptr;
+    uint64_t mtj_ipma_row_count = 0;
+    uint32_t *mtj_ipma_target_cells = nullptr;
+    uint32_t *mtj_ipma_row_offsets = nullptr;
+    double *mtj_ipma_areas = nullptr;
+    double *mtj_ipma_ks = nullptr;
+    double *mtj_ipma_norm_x = nullptr;
+    double *mtj_ipma_norm_y = nullptr;
+    double *mtj_ipma_norm_z = nullptr;
+    double *mtj_ipma_vcma_coeff = nullptr;
+    int32_t *mtj_ipma_vcma_barrier_idx = nullptr;
+    uint32_t *mtj_ipma_vcma_barrier_face = nullptr;
+    std::vector<uint32_t> mtj_ipma_csr_src_ipma_index;
+    std::vector<uint32_t> mtj_ipma_csr_src_face_index;
+};
+
+struct DeviceMultilayerMtjIecInterface {
+    uint32_t lower_layer_index = 0;
+    uint32_t upper_layer_index = 0;
+    uint64_t pair_count = 0;
+    double j1 = 0.0;
+    double j2 = 0.0;
+    uint32_t *lower_cells = nullptr;
+    uint32_t *upper_cells = nullptr;
+    double *face_areas = nullptr;
+};
+
+struct DeviceMultilayerMtjEbInterface {
+    uint32_t target_layer_index = 0;
+    uint64_t face_count = 0;
+    double j_eb = 0.0;
+    double k_rot = 0.0;
+    double dir[3] = {1.0, 0.0, 0.0};
+    uint32_t *target_cells = nullptr;
+    double *face_areas = nullptr;
+};
+
+struct DeviceMultilayerMtjIpmaInterface {
+    uint32_t target_layer_index = 0;
+    uint64_t face_count = 0;
+    double k_s = 0.0;
+    double normal[3] = {0.0, 0.0, 1.0};
+    uint32_t *target_cells = nullptr;
+    double *face_areas = nullptr;
+    bool vcma_enabled = false;
+    double vcma_xi = 0.0;
+    double barrier_thickness_m = 0.0;
+    int32_t vcma_barrier_index = -1;
+    uint32_t *vcma_barrier_face_map = nullptr;
+};
+
+struct MultilayerMtjTransportState;
+struct MultilayerMtjCircuitState;
+struct MultilayerMtjOerstedState;
+struct MultilayerMtjObservablesState;
+
+struct MtjDeviceObservableView {
+    const fullmag_mtj_circuit_stage_state_v1 *d_circuit_stage_state = nullptr;
+    const uint32_t *d_barrier_fl_cell_ids = nullptr;
+    const uint32_t *d_barrier_rl_cell_ids = nullptr;
+    const double *d_barrier_face_areas = nullptr;
+    const double *d_barrier_delta_phi_v = nullptr;
+    const double *d_barrier_g_local_spm2 = nullptr;
+    uint32_t barrier_face_count = 0;
+    uint32_t fl_layer_index = 0;
+    uint32_t rl_layer_index = 0;
+    double r_series_ohm = 0.0;
+    double r_p_ref_ohm = 0.0;
+    double v_breakdown_v = 0.0;
+    double rf_power_w = 0.0;
+    double v_dc_baseline_v = 0.0;
+    bool valid = false;
 };
 
 struct DeviceMultilayerTensorKernel {
@@ -1015,6 +1106,22 @@ struct Context {
     uint64_t single_layer_bb_partial_capacity = 0;
     std::vector<DeviceMultilayerLayer> multilayer_layers;
     std::vector<DeviceMultilayerTensorKernel> multilayer_kernels;
+    bool has_multilayer_mtj = false;
+    std::vector<DeviceMultilayerMtjIecInterface> mtj_iec_interfaces;
+    std::vector<DeviceMultilayerMtjEbInterface> mtj_eb_interfaces;
+    std::vector<DeviceMultilayerMtjIpmaInterface> mtj_ipma_interfaces;
+    void **mtj_layer_mx = nullptr;
+    void **mtj_layer_my = nullptr;
+    void **mtj_layer_mz = nullptr;
+    const uint8_t **mtj_layer_active_mask = nullptr;
+    double *mtj_energy_partials = nullptr;
+    uint64_t mtj_energy_partial_capacity = 0;
+    double *mtj_layer_e_ex = nullptr;
+    double *mtj_layer_e_ani = nullptr;
+    MultilayerMtjTransportState *mtj_transport = nullptr;
+    MultilayerMtjCircuitState *mtj_circuit = nullptr;
+    MultilayerMtjOerstedState *mtj_oersted = nullptr;
+    MultilayerMtjObservablesState *mtj_observables = nullptr;
 
     // Cooperative interrupt hook for interactive control-plane.
     fullmag_fdm_interrupt_poll_fn interrupt_poll = nullptr;
@@ -2435,6 +2542,12 @@ inline bool fullmag_fdm_multilayer_has_active_mask(const Context &ctx) {
     return false;
 }
 
+#if FULLMAG_HAS_CUDA
+bool context_mtj_has_interface_stt(const Context &ctx);
+#else
+inline bool context_mtj_has_interface_stt(const Context &) { return false; }
+#endif
+
 inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
     uint64_t required_operator_mask = FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR;
     if (ctx.adaptive_enabled ||
@@ -2462,9 +2575,13 @@ inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
     if (ctx.has_magnetoelastic) required_operator_mask |= FULLMAG_FDM_OPERATOR_MAGNETOELASTIC;
     if (ctx.temperature > 0.0) required_operator_mask |= FULLMAG_FDM_OPERATOR_THERMAL;
     if (ctx.has_zhang_li_stt) required_operator_mask |= FULLMAG_FDM_OPERATOR_ZHANG_LI_STT;
-    if (ctx.has_slonczewski_stt) required_operator_mask |= FULLMAG_FDM_OPERATOR_SLONCZEWSKI_STT;
+    if (ctx.has_slonczewski_stt || context_mtj_has_interface_stt(ctx)) {
+        required_operator_mask |= FULLMAG_FDM_OPERATOR_SLONCZEWSKI_STT;
+    }
     if (ctx.has_sot) required_operator_mask |= FULLMAG_FDM_OPERATOR_SOT;
-    if (ctx.has_oersted_field) required_operator_mask |= FULLMAG_FDM_OPERATOR_OERSTED;
+    if (ctx.has_oersted_field || ctx.mtj_oersted != nullptr) {
+        required_operator_mask |= FULLMAG_FDM_OPERATOR_OERSTED;
+    }
     if (ctx.boundary_tier != 0 || ctx.has_demag_boundary_corr) {
         required_operator_mask |= FULLMAG_FDM_OPERATOR_BOUNDARY_CORRECTION;
     }
@@ -2477,7 +2594,9 @@ inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
                                       FULLMAG_FDM_OPERATOR_MULTILAYER_DEMAG;
         }
     }
-    if (ctx.gpu_transport_rhs.active) required_operator_mask |= FULLMAG_FDM_OPERATOR_GPU_TRANSPORT;
+    if (ctx.gpu_transport_rhs.active || ctx.mtj_transport != nullptr) {
+        required_operator_mask |= FULLMAG_FDM_OPERATOR_GPU_TRANSPORT;
+    }
     return required_operator_mask;
 }
 
@@ -2857,6 +2976,16 @@ inline void fullmag_fdm_note_multilayer_rhs_device_execution(Context &ctx) {
     }
     if (fullmag_fdm_multilayer_has_active_mask(ctx)) {
         fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_MASKS);
+    }
+    if (ctx.mtj_transport != nullptr) {
+        fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_GPU_TRANSPORT);
+        if (context_mtj_has_interface_stt(ctx)) {
+            fullmag_fdm_note_operator_device_execution(
+                ctx, FULLMAG_FDM_OPERATOR_SLONCZEWSKI_STT);
+        }
+    }
+    if (ctx.mtj_oersted != nullptr) {
+        fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_OERSTED);
     }
 }
 
@@ -3392,6 +3521,79 @@ bool context_query_device_info(Context &ctx);
 bool context_refresh_observables(Context &ctx);
 bool context_ensure_observable_fields(Context &ctx, uint64_t required_mask);
 void context_invalidate_observables(Context &ctx);
+
+/// Stage multilayer MTJ interface tables (IEC, EB, iPMA) on device before step 0.
+bool context_configure_multilayer_mtj_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count,
+    bool &out_abi_error);
+
+/// Slice M1.2A+B multilayer MTJ transport, circuit, STT, VCMA, and Oersted entrypoints.
+bool context_configure_multilayer_mtj_transport_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_transport_stack_desc_v1 *desc,
+    bool &out_abi_error);
+bool context_configure_multilayer_mtj_circuit_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_circuit_attach_desc_v1 *desc,
+    bool &out_abi_error);
+bool context_reconfigure_multilayer_mtj_circuit_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_circuit_attach_desc_v1 *desc,
+    const double *external_field_am_opt,
+    bool reset_lockin,
+    bool reset_reactive_state,
+    bool &out_abi_error);
+bool context_get_multilayer_mtj_electrical_v1(
+    Context &ctx,
+    fullmag_mtj_circuit_stage_state_v1 *out_stage_state,
+    fullmag_mtj_electrical_observables_v1 *out_observables,
+    fullmag_fdm_mtj_breakdown_info_v1 *out_breakdown,
+    bool &out_abi_error);
+bool context_set_multilayer_mtj_circuit_state_v1(
+    Context &ctx,
+    const fullmag_mtj_circuit_stage_state_v1 *state,
+    bool &out_abi_error);
+void context_destroy_multilayer_mtj_transport_and_circuit(Context &ctx);
+bool context_capture_multilayer_mtj_pre_step_state(Context &ctx);
+bool context_rollback_multilayer_mtj_pre_step_state(Context &ctx);
+const double *context_mtj_barrier_delta_phi_ptr(const Context &ctx, uint32_t barrier_index);
+const double *const *context_mtj_barrier_delta_phi_table(const Context &ctx);
+bool context_mtj_circuit_is_initialized(const Context &ctx);
+MtjDeviceObservableView context_mtj_observable_view(const Context &ctx);
+
+bool launch_multilayer_mtj_stage_eval_fp64(
+    Context &ctx,
+    double t_stage,
+    double dt_stage,
+    uint32_t stage_idx);
+bool launch_multilayer_mtj_commit_step_fp64(
+    Context &ctx,
+    double t_n,
+    double dt);
+bool launch_multilayer_interface_stt_fp64(Context &ctx);
+bool context_configure_multilayer_mtj_oersted_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_transport_stack_desc_v1 &desc);
+void context_destroy_multilayer_mtj_oersted(Context &ctx);
+bool launch_multilayer_oersted_fp64(Context &ctx);
+
+/// Slice M1.2C device-resident MTJ electrical & vortex core observable reductions.
+bool context_configure_multilayer_mtj_observables_v1(
+    Context &ctx,
+    const fullmag_mtj_vortex_tracker_config_v1 *config,
+    bool &out_abi_error);
+bool context_mtj_observables_vortex_enabled(const Context &ctx);
+bool context_snapshot_multilayer_mtj_observables_v1(
+    Context &ctx,
+    fullmag_mtj_electrical_observables_v1 *out_electrical,
+    fullmag_vortex_core_state_v1 *out_vortex);
+void context_destroy_multilayer_mtj_observables(Context &ctx);
 
 /// Populate only H_demag for the current state without advancing time.
 bool context_refresh_demag_observable(Context &ctx);

@@ -55,6 +55,31 @@ def configure_backend(document):
     environment["FULLMAG_WORKER_CGROUP_ROOT"] = ROOT
 
 
+def stage_helper(control, operation, document, selected):
+    """Pre-stage the bounded cgroup helper before restarting a reused backend.
+
+    A restarted container only waits a short grace window for delegation;
+    staging the helper before ``backend`` starts removes a control-volume
+    write from the post-handoff critical path while keeping the same source
+    hash verification inside ``ensure_delegation``.
+    """
+    environment = document["services"]["backend"]["environment"]
+    if environment.get("FULLMAG_WORKER_CGROUP_PROFILE") is None:
+        return None
+    if environment.get("FULLMAG_WORKER_CGROUP_PROFILE") != PROFILE:
+        raise BuildControlError("Unexpected backend cgroup delegation profile")
+    helper_path = Path(selected) / "scripts/lib/docker_worker_cgroup.py"
+    helper_bytes = helper_path.read_bytes()
+    if len(helper_bytes) > 128 * 1024 or helper_path.is_symlink():
+        raise BuildControlError("Worker cgroup helper is not a bounded source file")
+    helper_sha = hashlib.sha256(helper_bytes).hexdigest()
+    helper_relative = operation["root"] + "/docker_worker_cgroup.py"
+    control.write_bytes(helper_relative, helper_bytes)
+    staged = {"relative": helper_relative, "sha256": helper_sha}
+    operation["_staged_worker_cgroup_helper"] = staged
+    return staged
+
+
 def ensure_delegation(control, operation, document, backend_id, image, selected):
     environment = document["services"]["backend"]["environment"]
     if environment.get("FULLMAG_WORKER_CGROUP_PROFILE") is None:
@@ -83,7 +108,7 @@ def ensure_delegation(control, operation, document, backend_id, image, selected)
             break
         if time.monotonic() >= deadline:
             raise BuildControlError("Backend did not publish its worker cgroup request")
-        time.sleep(1)
+        time.sleep(0.25)
     # A replay of a succeeded gate validates the exact request and root again
     # in the image-owned backend module; it must not recreate host children.
     previous = operation["receipt"].get("worker_cgroup")
@@ -115,7 +140,10 @@ def ensure_delegation(control, operation, document, backend_id, image, selected)
         raise BuildControlError("Worker cgroup helper is not a bounded source file")
     helper_sha = hashlib.sha256(helper_bytes).hexdigest()
     helper_relative = operation["root"] + "/docker_worker_cgroup.py"
-    control.write_bytes(helper_relative, helper_bytes)
+    staged = operation.get("_staged_worker_cgroup_helper")
+    if not (isinstance(staged, dict) and staged.get("relative") == helper_relative
+            and staged.get("sha256") == helper_sha):
+        control.write_bytes(helper_relative, helper_bytes)
     helper_name = "fullmag-cgroup-" + operation["receipt"]["attempt"]
     service = {
         "image": image, "pull_policy": "never", "user": "0:0",
@@ -139,9 +167,11 @@ def ensure_delegation(control, operation, document, backend_id, image, selected)
     }
     spec = {"name": control.project, "services": {"worker-cgroup-maintenance": service},
             "volumes": {"build-control": {"name": control.volume, "external": True}}}
-    control.write(operation["root"] + "/worker-cgroup-compose.json", spec)
     operation["receipt"]["worker_cgroup_helper"] = {"name": helper_name, "sha256": helper_sha, "state": "starting"}
-    output = compose_capture(spec, "run", "--name", helper_name, "--no-deps", "worker-cgroup-maintenance", timeout=180)
+    try:
+        output = compose_capture(spec, "run", "--name", helper_name, "--no-deps", "worker-cgroup-maintenance", timeout=180)
+    finally:
+        control.write(operation["root"] + "/worker-cgroup-compose.json", spec)
     helper = json.loads(docker_text("inspect", helper_name))[0]
     if (helper.get("Image") != image or helper.get("State", {}).get("Running")
             or helper.get("HostConfig", {}).get("CgroupnsMode") != "host"

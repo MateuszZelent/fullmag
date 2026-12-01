@@ -69,7 +69,14 @@ from .current_transport import (
     StructuredCutPlane,
     VoltageElectrode,
 )
-from .couplings import Coupling, CouplingEndpoint, CouplingRegistry
+from .couplings import Coupling, CouplingEndpoint, CouplingRegistry, InterlayerExchangeCoupling
+from .mtj import (
+    ExchangeBiasInterface,
+    InterfacialAnisotropy,
+    SurfaceSelector,
+    TunnelBarrierInterface,
+)
+from .circuit import ExternalCircuit
 from .constraints import FrozenSpins
 from .planar_monitor import (
     DepthProjection,
@@ -227,7 +234,7 @@ from .structure import (
     RegionMaterialOverride,
     RegionTextureOverride,
 )
-from .study import AntennaFieldSolve, FieldOnly, Eigenmodes, FemEigenSolverPolicy, FieldAutosave, FloquetBC, FrequencyResponse, FrequencyResponseSolverPolicy, GammaResponseAnalysis, PeriodicBC, RelaxStop, Relaxation, StageAutosave, TableAutosave, TimeEvolution, FieldOrientation, MeasurementAxis, HysteresisAngularVariant, HysteresisAngularFamily, SaturationProbe, HysteresisStorage, MinorLoop, FieldSegment, PiecewiseFieldSchedule, FieldWindow, AdaptiveRefinement, SettleStep, RelaxStep, MinimizeStep, DynamicsSettleStep, SettleBranch, SettlePipeline, SettleTree, Hysteresis
+from .study import AntennaFieldSolve, BiasCurrentSweep, FieldOnly, Eigenmodes, FemEigenSolverPolicy, FieldAutosave, FloquetBC, FrequencyResponse, FrequencyResponseSolverPolicy, GammaResponseAnalysis, IvSweep, PeriodicBC, RelaxStop, Relaxation, RfFrequencySweep, StageAutosave, TableAutosave, TimeEvolution, FieldOrientation, MeasurementAxis, HysteresisAngularVariant, HysteresisAngularFamily, SaturationProbe, HysteresisStorage, MinorLoop, FieldSegment, PiecewiseFieldSchedule, FieldWindow, AdaptiveRefinement, SettleStep, RelaxStep, MinimizeStep, DynamicsSettleStep, SettleBranch, SettlePipeline, SettleTree, Hysteresis
 from .study import FiniteKResponseAnalysis
 from .eigen import (
     BiasFieldSweep,
@@ -500,4 +507,13 @@ __all__ = [
     "SettlePipeline",
     "SettleTree",
     "Hysteresis",
+    "SurfaceSelector",
+    "InterlayerExchangeCoupling",
+    "ExchangeBiasInterface",
+    "InterfacialAnisotropy",
+    "TunnelBarrierInterface",
+    "ExternalCircuit",
+    "IvSweep",
+    "BiasCurrentSweep",
+    "RfFrequencySweep",
 ]
