@@ -8,6 +8,7 @@ export async function downloadSavedPlaybackPng(
   const { appearance } = viewport3dStore.getSnapshot();
   const blob = await captureViewport3DImage(canvas, {
     annotations: appearance.exportAnnotations,
+    alignToAxis: appearance.exportAlignToAxis,
     background: appearance.exportBackground,
     scale: appearance.exportScale,
   });

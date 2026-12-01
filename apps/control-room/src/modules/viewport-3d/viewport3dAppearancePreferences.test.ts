@@ -31,7 +31,19 @@ describe("viewport3dAppearancePreferences", () => {
       aoRadius: 0.02,
       exportBackground: "view",
       exportAnnotations: true,
+      exportOrientationWidgets: false,
+      exportAlignToAxis: false,
     });
+  });
+
+  it("keeps existing PNG preferences and makes both new choices opt-in", () => {
+    const previous = normalizeViewport3DAppearancePreferences({ exportAnnotations: true, exportScale: 4 });
+    expect(previous).toMatchObject({
+      exportAnnotations: true, exportScale: 4, exportOrientationWidgets: false, exportAlignToAxis: false,
+    });
+    const updated = applyViewport3DAppearancePatch(previous, { exportOrientationWidgets: true, exportAlignToAxis: true });
+    expect(normalizeViewport3DAppearancePreferences(updated)).toEqual(updated);
+    expect(updated).toMatchObject({ exportOrientationWidgets: true, exportAlignToAxis: true });
   });
 
   it("bounds finite numeric values and ignores invalid patch fields", () => {

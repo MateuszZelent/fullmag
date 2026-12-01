@@ -385,6 +385,8 @@ async function completePendingViewport3DCapture(
       scale: appearance.exportScale,
       background: appearance.exportBackground,
       annotations: appearance.exportAnnotations,
+      orientationWidgets: appearance.exportOrientationWidgets,
+      alignToAxis: appearance.exportAlignToAxis,
     });
     url = URL.createObjectURL(blob);
     const link = document.createElement("a");

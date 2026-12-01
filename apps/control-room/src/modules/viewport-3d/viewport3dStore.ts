@@ -438,6 +438,8 @@ class Viewport3DStore {
         aoRadius: DEFAULT_VIEWPORT_3D_APPEARANCE_PREFERENCES.aoRadius,
         exportScale: DEFAULT_VIEWPORT_3D_APPEARANCE_PREFERENCES.exportScale,
         exportAnnotations: DEFAULT_VIEWPORT_3D_APPEARANCE_PREFERENCES.exportAnnotations,
+        exportOrientationWidgets: DEFAULT_VIEWPORT_3D_APPEARANCE_PREFERENCES.exportOrientationWidgets,
+        exportAlignToAxis: DEFAULT_VIEWPORT_3D_APPEARANCE_PREFERENCES.exportAlignToAxis,
       };
       widgets = {
         ...widgets,
@@ -1327,7 +1329,9 @@ function sameViewport3DAppearancePreferences(
     left.aoIntensity === right.aoIntensity &&
     left.aoRadius === right.aoRadius &&
     left.exportBackground === right.exportBackground &&
-    left.exportAnnotations === right.exportAnnotations;
+    left.exportAnnotations === right.exportAnnotations &&
+    left.exportOrientationWidgets === right.exportOrientationWidgets &&
+    left.exportAlignToAxis === right.exportAlignToAxis;
 }
 
 function samePersistedViewport3DPreferences(

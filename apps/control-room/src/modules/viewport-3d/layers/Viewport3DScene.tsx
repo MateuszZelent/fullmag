@@ -2770,7 +2770,7 @@ export function Viewport3DScene({
       <AntennaFieldLayer model={antennaFieldOverlay ?? null} colors={colors} tracker={tracker} sessionIdentity={sessionIdentity ?? null} />
       <SavedAntennaSourceLayer model={savedAntennaSourceModel ?? null} colors={colors} tracker={tracker} />
       <Viewport3DBackground colors={colors} mode={appearance.backgroundMode} strength={appearance.backgroundStrength} tracker={tracker} />
-      <Viewport3DCaptureSource />
+      <Viewport3DCaptureSource bounds={bounds} />
       <Viewport3DComplexPhaseInvalidator subscribe={subscribeComplexPhaseFrames} />
       <Viewport3DLightingRig profileId={qualityProfileId ?? visualProfileId} appearance={appearance} bounds={bounds} tracker={tracker} />
       {viewport3DCanvasLifecycleProbeEnabledFromBrowserConfig() ? (
