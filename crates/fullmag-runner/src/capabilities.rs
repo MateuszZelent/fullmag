@@ -93,15 +93,27 @@ pub struct BackendCapabilities {
     pub supports_lossy_fallback_override: bool,
 }
 
-// Only cell vectors use the existing live field path. The spin-current tensor
-// is available through the transport field/export path.
-pub(crate) const GPU_M1_LIVE_PREVIEW_FIELDS: [&str; 2] = ["spin_potential", "torque_stt"];
+/// Cell-centred fields available from the retained native M1 transport sample.
+pub(crate) const GPU_M1_LIVE_PREVIEW_FIELDS: [&str; 5] = [
+    "V_electric",
+    "J_charge",
+    "spin_potential",
+    "spin_current_tensor",
+    "torque_stt",
+];
 
 impl BackendCapabilities {
-    /// Register the bound M1 observer for runners that forward interactive
-    /// display demand to the active solver. Accepted worker capabilities use
-    /// the artifact evaluation path instead.
+    /// Register the spin vectors supported by the in-process scripted preview.
     pub fn register_gpu_m1_live_preview(&mut self, plan: &fullmag_ir::FdmPlanIR) {
+        self.register_gpu_m1_preview_fields(plan, &["spin_potential", "torque_stt"]);
+    }
+
+    /// Register the complete transport catalog for accepted worker live frames.
+    pub fn register_gpu_m1_accepted_live_preview(&mut self, plan: &fullmag_ir::FdmPlanIR) {
+        self.register_gpu_m1_preview_fields(plan, &GPU_M1_LIVE_PREVIEW_FIELDS);
+    }
+
+    fn register_gpu_m1_preview_fields(&mut self, plan: &fullmag_ir::FdmPlanIR, quantities: &[&str]) {
         if self.engine_id != RuntimeEngineId::FdmCuda
             || plan.precision != fullmag_ir::ExecutionPrecision::Double
             || !plan.fdm_gpu_charge_transports.is_empty()
@@ -119,7 +131,7 @@ impl BackendCapabilities {
         }) else {
             return;
         };
-        for quantity in GPU_M1_LIVE_PREVIEW_FIELDS {
+        for &quantity in quantities {
             if !self.preview_quantities.iter().any(|id| id == quantity) {
                 self.preview_quantities.push(quantity.to_owned());
             }
@@ -130,8 +142,8 @@ impl BackendCapabilities {
         registry.field_quantities.sort_unstable();
     }
 
-    /// The accepted GPU M1 observer publishes cell vectors only on resolved
-    /// plans that have an active, bound steady-spin solver.
+    /// The GPU M1 observer publishes cell-centred scalar, vector and tensor
+    /// fields on resolved plans with a bound steady-spin solver.
     pub fn gpu_m1_live_preview_spec(
         &self,
         spec: &fullmag_quantities::QuantitySpec,
@@ -148,7 +160,9 @@ impl BackendCapabilities {
         .then(|| fullmag_quantities::QuantitySpec {
             location: fullmag_quantities::QuantityLocation::Cell,
             ui_exposed: true,
-            interactive_preview: true,
+            // The full tensor is a data carrier. Its declared projections
+            // are the interactive representations.
+            interactive_preview: spec.shape != fullmag_quantities::QuantityShape::TensorField,
             supports_preview_2d: false,
             supports_preview_3d: true,
             ..spec.clone()
@@ -2083,6 +2097,38 @@ mod tests {
             Some("field_unmaterialized")
         );
         assert!(resolved.carriers.is_empty());
+    }
+
+    #[test]
+    fn gpu_m1_tensor_registers_interactive_projections_and_an_export_only_source() {
+        let mut capabilities = with_resolved_quantity_providers(
+            capabilities_for_fdm_engine(FdmEngine::CudaFdm, FdmCapabilityProfile::SingleGrid),
+            &["spin_current_tensor"],
+            &[],
+        );
+        capabilities.preview_quantities.push("spin_current_tensor".into());
+        let spec = fullmag_quantities::quantity_spec("spin_current_tensor").unwrap();
+        let live_spec = capabilities.gpu_m1_live_preview_spec(spec).unwrap();
+        assert_eq!(live_spec.location, fullmag_quantities::QuantityLocation::Cell);
+        assert!(live_spec.supports_preview_3d);
+        assert!(!live_spec.interactive_preview);
+
+        let resolved = resolve_quantity_capability(
+            &capabilities,
+            spec,
+            ResolvedQuantityCapabilityContext {
+                scope: "full_domain",
+                precision: "double",
+                materialization: QuantityMaterializationCapability::Unmaterialized,
+                carriers: Vec::new(),
+            },
+        );
+        assert_eq!(resolved.render, QuantityRenderCapability::UnsupportedShape);
+        assert_eq!(resolved.publication, QuantityPublicationCapability::ExportOnly);
+        assert!(resolved.projections.iter().any(|projection| {
+            projection.token == "frobenius"
+                && projection.publication == QuantityPublicationCapability::Interactive
+        }));
     }
 
     #[test]

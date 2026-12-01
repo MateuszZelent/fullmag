@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -1576,11 +1577,13 @@ mfem::Array<int> boundary_marker(
     uint64_t count,
     const fullmag::fem::CompactMarkerMap &markers)
 {
-    mfem::Array<int> marker(mesh.bdr_attributes.Max());
+    const int max_bdr_attr =
+        mesh.bdr_attributes.Size() > 0 ? mesh.bdr_attributes.Max() : 0;
+    mfem::Array<int> marker(max_bdr_attr > 0 ? max_bdr_attr : 0);
     marker = 0;
     for (uint64_t i = 0; i < count; ++i) {
         const int attribute = native_boundary_attribute(markers, attributes[i]);
-        if (attribute > marker.Size()) {
+        if (attribute < 1 || attribute > marker.Size()) {
             throw std::invalid_argument("boundary attribute is not present in the MFEM mesh");
         }
         marker[attribute - 1] = 1;
@@ -2522,6 +2525,19 @@ int solve_rt0(
         options.relative_tolerance = oersted_request->relative_tolerance;
         options.maximum_source_target_pairs =
             oersted_request->maximum_source_target_pairs;
+        // Production GPU OE-F1 dispatch: delegate to canonical Slice 4B
+        // resolver (honoring FULLMAG_OERSTED_FORCE_CPU=1), keeping tiny
+        // (<256-pair) batches on CPU deterministic to match frozen_direct_rt0.
+        const auto *source_mesh = view->space().GetMesh();
+        const std::uint64_t source_count =
+            (source_mesh != nullptr && source_mesh->GetNE() > 0)
+                ? static_cast<std::uint64_t>(source_mesh->GetNE())
+                : 0u;
+        const bool small_batch_cpu =
+            source_count == 0u || target_count == 0u ||
+            source_count <= 255u / target_count;
+        options.execution_policy =
+            fullmag::fem::oersted::resolve_oersted_direct_execution_policy(small_batch_cpu);
         const auto work_limits = fullmag::fem::oersted::DirectTetraQuadrature::ResolveWorkLimits(options);
         std::vector<std::array<double, 3>> target_points;
         target_points.reserve(static_cast<std::size_t>(target_count));
@@ -2641,6 +2657,11 @@ int solve_rt0(
         options.maximum_nd_dofs = vector_potential_request->maximum_nd_dofs;
         options.maximum_h1_dofs = vector_potential_request->maximum_h1_dofs;
         options.boundary_gauge_variant = gauge;
+        // Production GPU OE-F2 dispatch: delegate to canonical Slice 4B
+        // resolver (selects GpuCudss when CUDA + cuDSS are available, honoring
+        // FULLMAG_OERSTED_FORCE_CPU=1).
+        options.execution_target =
+            fullmag::fem::oersted::resolve_oersted_execution_target(false);
         const auto mixed = fullmag::fem::oersted::VectorPotentialSolver::Evaluate(
             *view, options);
         rt0_require(vector_potential_result->a_dofs_t_m != nullptr &&
@@ -3740,4 +3761,618 @@ extern "C" int fullmag_fem_solve_prepared_closed_loop_rt0_surface_profiled_v1(
 {
     if(!profile)return FULLMAG_FEM_ERR_INVALID;
     return solve_prepared_closed_loop_rt0_surface(request,result,charge,source,profile);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent steady-transport session C ABI (v1)
+// ---------------------------------------------------------------------------
+
+#if INTPTR_MAX == INT64_MAX
+static_assert(sizeof(fullmag_fem_steady_transport_session_diagnostics_v1) == 320);
+static_assert(alignof(fullmag_fem_steady_transport_session_diagnostics_v1) == 8);
+static_assert(offsetof(fullmag_fem_steady_transport_session_diagnostics_v1, error_message) == 64);
+#endif
+
+struct fullmag_fem_steady_transport_session_v1 {
+#if FULLMAG_HAS_MFEM_STACK
+    std::unique_ptr<fullmag::fem::transport::SteadyTransportSession> session;
+    fullmag::fem::FemMarkerMaps marker_maps;
+    uint64_t n_nodes = 0;
+    uint64_t n_elements = 0;
+    bool is_reciprocal_m2 = false;
+#else
+    int placeholder = 0;
+#endif
+};
+
+namespace {
+
+void write_session_error(
+    char *buffer,
+    uint64_t capacity,
+    const char *message)
+{
+    if (buffer == nullptr || capacity == 0) {
+        return;
+    }
+    std::snprintf(buffer, static_cast<std::size_t>(capacity), "%s", message ? message : "");
+}
+
+void reset_session_diagnostics(
+    fullmag_fem_steady_transport_session_diagnostics_v1 *diagnostics,
+    const char *error_message = "")
+{
+    if (diagnostics == nullptr) {
+        return;
+    }
+    if (diagnostics->struct_size < sizeof(*diagnostics)) {
+        return;
+    }
+    diagnostics->session_id = 0;
+    diagnostics->charge_cache_hits = 0;
+    diagnostics->charge_solve_count = 0;
+    diagnostics->mesh_rebuild_count = 0;
+    diagnostics->warm_start_iterations = 0;
+    diagnostics->warm_start_used = 0;
+    diagnostics->charge_scaled_from_cache = 0;
+    diagnostics->reserved = 0;
+    std::snprintf(
+        diagnostics->error_message,
+        sizeof(diagnostics->error_message),
+        "%s",
+        error_message ? error_message : "");
+}
+
+#if FULLMAG_HAS_MFEM_STACK
+void validate_session_diagnostics_header(
+    const fullmag_fem_steady_transport_session_diagnostics_v1 *diagnostics)
+{
+    if (diagnostics == nullptr) {
+        return;
+    }
+    if (diagnostics->abi_version != FULLMAG_FEM_STEADY_TRANSPORT_SESSION_ABI_VERSION ||
+        diagnostics->struct_size != sizeof(*diagnostics) ||
+        diagnostics->reserved_flags != 0) {
+        throw std::invalid_argument("steady transport session diagnostics ABI header mismatch");
+    }
+}
+
+void validate_session_result_buffers(
+    const fullmag_fem_steady_transport_result_v1 &result,
+    uint64_t nodes)
+{
+    if (result.abi_version != FULLMAG_FEM_STEADY_TRANSPORT_ABI_VERSION ||
+        result.struct_size != sizeof(result) ||
+        result.reserved_flags != 0) {
+        throw std::invalid_argument("steady transport result ABI header mismatch");
+    }
+    if (result.electric_potential_v == nullptr || result.electric_potential_v_len < nodes ||
+        result.charge_current_density_xyz_apm2 == nullptr ||
+        result.charge_current_density_xyz_apm2_len < 3u * nodes ||
+        result.spin_potential_xyz_v == nullptr ||
+        result.spin_potential_xyz_v_len < 3u * nodes ||
+        result.spin_current_tensor_row_major_qia_apm2 == nullptr ||
+        result.spin_current_tensor_row_major_qia_apm2_len < 9u * nodes ||
+        result.torque_xyz_per_s == nullptr ||
+        result.torque_xyz_len < 3u * nodes) {
+        throw std::invalid_argument(
+            "steady transport session output buffer is null or smaller than mesh node count");
+    }
+}
+
+void populate_session_diagnostics(
+    const fullmag::fem::transport::SteadyTransportSession &session,
+    const fullmag::fem::transport::SteadyTransportSessionDiagnostics &diag,
+    fullmag_fem_steady_transport_session_diagnostics_v1 *out)
+{
+    if (out == nullptr) {
+        return;
+    }
+    out->session_id = session.session_id();
+    out->charge_cache_hits = diag.charge_cache_hits;
+    out->charge_solve_count = diag.charge_solve_count;
+    out->mesh_rebuild_count = diag.mesh_rebuild_count;
+    out->warm_start_iterations = diag.warm_start_iterations;
+    out->warm_start_used = diag.warm_start_used ? 1 : 0;
+    out->charge_scaled_from_cache = diag.charge_scaled_from_cache ? 1 : 0;
+    out->reserved = 0;
+    out->error_message[0] = '\0';
+}
+
+void fill_session_result(
+    const fullmag::fem::transport::SteadyTransportSession &session,
+    const fullmag::fem::transport::SteadyTransportSessionDiagnostics &diag,
+    uint64_t nodes,
+    bool is_m2,
+    fullmag_fem_steady_transport_result_v1 &result)
+{
+    copy_scalar(session.electric_potential(), result.electric_potential_v, nodes);
+    copy_by_vdim(session.charge_current_density(), 3,
+        result.charge_current_density_xyz_apm2, nodes);
+    copy_by_vdim(session.spin_potential(), 3, result.spin_potential_xyz_v, nodes);
+    copy_by_vdim(session.spin_current_tensor(), 9,
+        result.spin_current_tensor_row_major_qia_apm2, nodes);
+    copy_by_vdim(session.transport_torque(), 3, result.torque_xyz_per_s, nodes);
+
+    result.charge_converged = diag.charge.converged ? 1 : 0;
+    result.charge_iterations = static_cast<uint32_t>(diag.charge.iterations);
+    result.charge_relative_residual = diag.charge.relative_residual;
+    result.net_boundary_current_a = diag.charge.net_boundary_current_a;
+    result.spin_converged = diag.spin.converged ? 1 : 0;
+    result.spin_iterations = static_cast<uint32_t>(diag.spin.iterations);
+    result.spin_relative_residual = diag.spin.relative_residual;
+    result.torque_l2_per_s = diag.spin.torque_l2_per_s;
+    for (int component = 0; component < 3; ++component) {
+        result.current_density_volume_average_apm2[component] =
+            diag.charge.current_density_volume_average_apm2[component];
+        result.boundary_spin_flux_a[component] = diag.spin.boundary_spin_flux_a[component];
+        result.reaction_integral_a[component] = diag.spin.reaction_integral_a[component];
+        result.angular_momentum_balance_apm2[component] =
+            diag.spin.angular_momentum_balance_apm2[component];
+        result.torque_volume_average_per_s[component] =
+            diag.spin.torque_volume_average_per_s[component];
+    }
+    result.error_message[0] = '\0';
+    if (is_m2) {
+        std::snprintf(
+            result.diagnostics_json,
+            sizeof(result.diagnostics_json),
+            "{\"schema_version\":\"fem_steady_transport_diagnostics.v1\","
+            "\"constitutive_version\":\"%s\",\"operator_version\":\"%s\","
+            "\"physical_residual_version\":\"%s\",\"execution_lane\":\"fem_cpu_double\","
+            "\"interface_model\":\"transparent_conforming_h1\",\"constitutive_model\":\"reciprocal_m2\","
+            "\"charge_converged\":true,\"charge_iterations\":%u,"
+            "\"charge_relative_residual\":%.17g,\"spin_converged\":true,\"spin_iterations\":%u,"
+            "\"spin_relative_residual\":%.17g,\"torque_l2_per_s\":%.17g,"
+            "\"resolved_charge_solver\":\"%s\",\"resolved_spin_solver\":\"%s\","
+            "\"session_id\":%llu,\"mesh_rebuild_count\":%llu}",
+            kM2ConstitutiveVersion,
+            kM2OperatorVersion,
+            kPhysicalResidualVersion,
+            result.charge_iterations,
+            result.charge_relative_residual,
+            result.spin_iterations,
+            result.spin_relative_residual,
+            result.torque_l2_per_s,
+            diag.charge.resolved_solver.c_str(),
+            diag.spin.resolved_solver.c_str(),
+            static_cast<unsigned long long>(session.session_id()),
+            static_cast<unsigned long long>(diag.mesh_rebuild_count));
+    } else {
+        std::snprintf(
+            result.diagnostics_json,
+            sizeof(result.diagnostics_json),
+            "{\"schema_version\":\"fem_steady_transport_diagnostics.v1\","
+            "\"constitutive_version\":\"%s\",\"operator_version\":\"%s\","
+            "\"physical_residual_version\":\"%s\",\"execution_lane\":\"fem_cpu_double\","
+            "\"interface_model\":\"transparent_conforming_h1\","
+            "\"charge_converged\":true,\"charge_iterations\":%u,"
+            "\"charge_relative_residual\":%.17g,\"net_boundary_current_A\":%.17g,"
+            "\"spin_converged\":true,\"spin_iterations\":%u,"
+            "\"spin_relative_residual\":%.17g,\"torque_l2_per_s\":%.17g,"
+            "\"resolved_charge_solver\":\"%s\",\"resolved_spin_solver\":\"%s\","
+            "\"session_id\":%llu,\"charge_cache_hits\":%llu,\"mesh_rebuild_count\":%llu}",
+            kConstitutiveVersion,
+            kOperatorVersion,
+            kPhysicalResidualVersion,
+            result.charge_iterations,
+            result.charge_relative_residual,
+            result.net_boundary_current_a,
+            result.spin_iterations,
+            result.spin_relative_residual,
+            result.torque_l2_per_s,
+            diag.charge.resolved_solver.c_str(),
+            diag.spin.resolved_solver.c_str(),
+            static_cast<unsigned long long>(session.session_id()),
+            static_cast<unsigned long long>(diag.charge_cache_hits),
+            static_cast<unsigned long long>(diag.mesh_rebuild_count));
+    }
+}
+#endif
+
+} // namespace
+
+extern "C" int fullmag_fem_steady_transport_session_create_v1(
+    const fullmag_fem_steady_transport_session_create_request_v1 *request,
+    fullmag_fem_steady_transport_session_v1 **out_session,
+    char *error_message,
+    uint64_t error_message_capacity)
+{
+    if (out_session == nullptr) {
+        write_session_error(error_message, error_message_capacity,
+            "steady transport session create requires non-null out_session");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+    *out_session = nullptr;
+    write_session_error(error_message, error_message_capacity, "");
+    if (request == nullptr) {
+        write_session_error(error_message, error_message_capacity,
+            "steady transport session create requires non-null request");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_MFEM_STACK
+    try {
+        if (request->abi_version != FULLMAG_FEM_STEADY_TRANSPORT_SESSION_ABI_VERSION ||
+            request->struct_size != sizeof(*request) ||
+            request->reserved_flags != 0 ||
+            request->reserved_model != 0 ||
+            request->session_flags != 0 ||
+            (request->is_reciprocal_m2 != 0 && request->is_reciprocal_m2 != 1)) {
+            throw std::invalid_argument("steady transport session create ABI header mismatch");
+        }
+        const auto &base = request->base;
+        const bool is_m2 = request->is_reciprocal_m2 != 0;
+        if (base.abi_version != FULLMAG_FEM_STEADY_TRANSPORT_ABI_VERSION ||
+            base.struct_size != sizeof(base) ||
+            base.reserved_flags != 0) {
+            throw std::invalid_argument("steady transport session base ABI header mismatch");
+        }
+        if (base.execution_lane == FULLMAG_FEM_STEADY_TRANSPORT_GPU_DOUBLE) {
+            throw std::domain_error(
+                "FEM steady spin transport GPU is unavailable; strict requests cannot fall back to CPU");
+        }
+        if (base.execution_lane != FULLMAG_FEM_STEADY_TRANSPORT_CPU_DOUBLE) {
+            throw std::invalid_argument("unknown FEM steady transport execution lane");
+        }
+        if (base.interface_model == FULLMAG_FEM_STEADY_TRANSPORT_MIXING_BROKEN_H1) {
+            throw std::domain_error(
+                "mixing/SML transport requires the unavailable broken-H1 mortar realization");
+        }
+        if (base.interface_model != FULLMAG_FEM_STEADY_TRANSPORT_TRANSPARENT_CONFORMING_H1) {
+            throw std::invalid_argument("unknown FEM steady transport interface model");
+        }
+        const char *expected_constitutive = is_m2 ? kM2ConstitutiveVersion : kConstitutiveVersion;
+        const char *expected_operator = is_m2 ? kM2OperatorVersion : kOperatorVersion;
+        if (!equals(base.constitutive_version, expected_constitutive) ||
+            !equals(base.operator_version, expected_operator) ||
+            !equals(base.physical_residual_version, kPhysicalResidualVersion)) {
+            throw std::invalid_argument(
+                "unsupported FEM steady transport constitutive/operator/residual version");
+        }
+        if (base.mesh.periodic_node_pairs != nullptr ||
+            base.mesh.periodic_node_pairs_len != 0 ||
+            base.mesh.periodic_boundary_pair_markers != nullptr ||
+            base.mesh.periodic_boundary_pair_markers_len != 0) {
+            throw std::domain_error(
+                "PeriodicSpin is not implemented by the FEM conforming-H1 steady transport session");
+        }
+        if (base.absolute_tolerance != 0.0) {
+            throw std::domain_error(
+                "FEM steady transport absolute_tolerance is not implemented; use zero");
+        }
+        if (!(std::isfinite(base.relative_tolerance) &&
+                base.relative_tolerance > 0.0 && base.relative_tolerance < 1.0)) {
+            throw std::invalid_argument("relative_tolerance must lie in (0, 1)");
+        }
+        if (base.maximum_iterations == 0 ||
+            base.maximum_iterations > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("maximum_iterations must fit a positive int");
+        }
+
+        const MeshView mesh_view = make_mesh_view(base.mesh);
+        if (!pointer_matches_count(
+                base.charge_conductivity_spm_per_element,
+                base.charge_conductivity_spm_per_element_len) ||
+            base.charge_conductivity_spm_per_element_len != mesh_view.n_elements) {
+            throw std::invalid_argument("charge conductivity must contain one value per tetrahedron");
+        }
+        std::vector<double> conductivity_vec(
+            base.charge_conductivity_spm_per_element,
+            base.charge_conductivity_spm_per_element + mesh_view.n_elements);
+        if (is_m2) {
+            if (!(std::isfinite(request->sigma_parallel_spm) && request->sigma_parallel_spm > 0.0) ||
+                !(std::isfinite(request->sigma_perpendicular_spm) &&
+                    request->sigma_perpendicular_spm > 0.0) ||
+                !std::isfinite(request->sigma_ahe_spm)) {
+                throw std::invalid_argument(
+                    "reciprocal charge conductivities must be finite and positive");
+            }
+            const double minimum_charge_conductivity = std::min(
+                request->sigma_parallel_spm, request->sigma_perpendicular_spm);
+            for (double sigma : conductivity_vec) {
+                if (!(minimum_charge_conductivity * base.sigma_s_spm -
+                        base.polarization_p * base.polarization_p * sigma * sigma > 0.0)) {
+                    throw std::invalid_argument(
+                        "reciprocal spin material violates the positive Schur complement");
+                }
+            }
+        }
+
+        auto handle = std::make_unique<fullmag_fem_steady_transport_session_v1>();
+        auto mesh = import_mesh(base.mesh, mesh_view, false, false, &handle->marker_maps);
+
+        fullmag::fem::transport::SteadyTransportParameters parameters;
+        parameters.constitutive_model = is_m2
+            ? fullmag::fem::transport::TransportConstitutiveModel::Reciprocal
+            : fullmag::fem::transport::TransportConstitutiveModel::OneWay;
+        parameters.sigma_s_spm = base.sigma_s_spm;
+        if (is_m2) {
+            parameters.sigma_parallel_spm = request->sigma_parallel_spm;
+            parameters.sigma_perpendicular_spm = request->sigma_perpendicular_spm;
+            parameters.sigma_ahe_spm = request->sigma_ahe_spm;
+        }
+        parameters.polarization_p = base.polarization_p;
+        parameters.theta_sh = base.theta_sh;
+        parameters.lambda_sf_m = base.lambda_sf_m;
+        parameters.lambda_j_m = base.has_lambda_j != 0
+            ? base.lambda_j_m : std::numeric_limits<double>::infinity();
+        parameters.lambda_phi_m = base.has_lambda_phi != 0
+            ? base.lambda_phi_m : std::numeric_limits<double>::infinity();
+        parameters.gamma_e_per_ts = base.gamma_e_per_ts;
+        parameters.saturation_magnetization_apm = base.saturation_magnetization_apm;
+        parameters.relative_tolerance = base.relative_tolerance;
+        parameters.maximum_iterations = static_cast<int>(base.maximum_iterations);
+
+        handle->session = std::make_unique<fullmag::fem::transport::SteadyTransportSession>(
+            std::move(mesh), conductivity_vec, parameters);
+        handle->n_nodes = mesh_view.n_nodes;
+        handle->n_elements = mesh_view.n_elements;
+        handle->is_reciprocal_m2 = is_m2;
+        if (handle->session->node_count() != mesh_view.n_nodes) {
+            throw std::runtime_error(
+                "steady transport session P1 space DOF count does not equal n_nodes");
+        }
+        *out_session = handle.release();
+        return FULLMAG_FEM_OK;
+    } catch (const std::domain_error &error) {
+        write_session_error(error_message, error_message_capacity, error.what());
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    } catch (const std::invalid_argument &error) {
+        write_session_error(error_message, error_message_capacity, error.what());
+        return FULLMAG_FEM_ERR_INVALID;
+    } catch (const std::exception &error) {
+        write_session_error(error_message, error_message_capacity, error.what());
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
+#else
+    write_session_error(error_message, error_message_capacity,
+        "FEM steady transport session requires FULLMAG_USE_MFEM_STACK=ON");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
+extern "C" int fullmag_fem_steady_transport_session_evaluate_v1(
+    fullmag_fem_steady_transport_session_v1 *session,
+    const fullmag_fem_steady_transport_request_v1 *request,
+    fullmag_fem_steady_transport_result_v1 *result,
+    fullmag_fem_steady_transport_session_diagnostics_v1 *diagnostics)
+{
+    if (session == nullptr || request == nullptr || result == nullptr) {
+        set_error(result, "steady transport session evaluate requires non-null session, request, and result");
+        reset_session_diagnostics(diagnostics,
+            "steady transport session evaluate requires non-null session, request, and result");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_MFEM_STACK
+    try {
+        validate_request_header(*request, *result);
+        validate_session_diagnostics_header(diagnostics);
+        if (session->session == nullptr || session->is_reciprocal_m2) {
+            throw std::invalid_argument("evaluate_v1 requires an active OneWay M1 session");
+        }
+        if (!equals(request->constitutive_version, kConstitutiveVersion) ||
+            !equals(request->operator_version, kOperatorVersion) ||
+            !equals(request->physical_residual_version, kPhysicalResidualVersion)) {
+            throw std::invalid_argument(
+                "unsupported FEM steady transport constitutive/operator/residual version");
+        }
+        validate_session_result_buffers(*result, session->n_nodes);
+        if (request->magnetization_xyz == nullptr ||
+            request->magnetization_xyz_len != 3u * session->n_nodes) {
+            throw std::invalid_argument("magnetization_xyz length must equal 3*n_nodes");
+        }
+        if (!pointer_matches_count(
+                request->charge_dirichlet_boundary_attributes,
+                request->charge_dirichlet_count) ||
+            !pointer_matches_count(
+                request->charge_dirichlet_values_v,
+                request->charge_dirichlet_count)) {
+            throw std::invalid_argument("charge Dirichlet attributes and values must have equal presence");
+        }
+        if (!pointer_matches_count(
+                request->spin_dirichlet_boundary_attributes,
+                request->spin_dirichlet_count) ||
+            (request->spin_dirichlet_count > 0 && request->spin_dirichlet_values_v == nullptr)) {
+            throw std::invalid_argument("spin Dirichlet attributes require three values per attribute");
+        }
+
+        const auto &mesh = session->session->mesh();
+        const auto charge_marker = boundary_marker(
+            mesh,
+            request->charge_dirichlet_boundary_attributes,
+            request->charge_dirichlet_count,
+            session->marker_maps.boundary);
+        const int max_bdr_attr =
+            mesh.bdr_attributes.Size() > 0 ? mesh.bdr_attributes.Max() : 0;
+        std::vector<double> charge_attr_values(
+            max_bdr_attr > 0 ? static_cast<std::size_t>(max_bdr_attr) : 0u, 0.0);
+        for (uint64_t i = 0; i < request->charge_dirichlet_count; ++i) {
+            const int native_attr = native_boundary_attribute(
+                session->marker_maps.boundary,
+                request->charge_dirichlet_boundary_attributes[i]);
+            if (native_attr < 1 ||
+                static_cast<std::size_t>(native_attr) > charge_attr_values.size()) {
+                throw std::invalid_argument("charge Dirichlet boundary attribute out of range");
+            }
+            const double val = request->charge_dirichlet_values_v[i];
+            if (!std::isfinite(val)) {
+                throw std::invalid_argument("charge Dirichlet value must be finite");
+            }
+            charge_attr_values[static_cast<std::size_t>(native_attr - 1)] = val;
+        }
+        const auto charge_gauge =
+            request->charge_gauge == FULLMAG_FEM_STEADY_TRANSPORT_ZERO_MEAN_POTENTIAL
+                ? fullmag::fem::transport::ChargeGauge::ZeroMeanPotential
+                : fullmag::fem::transport::ChargeGauge::BoundaryReference;
+
+        const auto spin_marker = boundary_marker(
+            mesh,
+            request->spin_dirichlet_boundary_attributes,
+            request->spin_dirichlet_count,
+            session->marker_maps.boundary);
+        std::unique_ptr<BoundaryVectorCoefficient> spin_boundary;
+        if (request->spin_dirichlet_count > 0) {
+            spin_boundary = std::make_unique<BoundaryVectorCoefficient>(
+                request->spin_dirichlet_boundary_attributes,
+                request->spin_dirichlet_values_v,
+                request->spin_dirichlet_count,
+                session->marker_maps.boundary);
+        }
+
+        const auto diag = session->session->evaluate_m1(
+            request->magnetization_xyz,
+            request->magnetization_xyz_len,
+            charge_marker,
+            charge_attr_values,
+            charge_gauge,
+            spin_marker,
+            spin_boundary.get());
+        fill_session_result(*session->session, diag, session->n_nodes, false, *result);
+        populate_session_diagnostics(*session->session, diag, diagnostics);
+        return FULLMAG_FEM_OK;
+    } catch (const std::domain_error &error) {
+        set_error(result, error.what());
+        reset_session_diagnostics(diagnostics, error.what());
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    } catch (const std::invalid_argument &error) {
+        set_error(result, error.what());
+        reset_session_diagnostics(diagnostics, error.what());
+        return FULLMAG_FEM_ERR_INVALID;
+    } catch (const std::exception &error) {
+        set_error(result, error.what());
+        reset_session_diagnostics(diagnostics, error.what());
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
+#else
+    set_error(result, "FEM steady transport session requires FULLMAG_USE_MFEM_STACK=ON");
+    reset_session_diagnostics(diagnostics,
+        "FEM steady transport session requires FULLMAG_USE_MFEM_STACK=ON");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
+extern "C" int fullmag_fem_steady_transport_session_evaluate_m2_v1(
+    fullmag_fem_steady_transport_session_v1 *session,
+    const fullmag_fem_steady_transport_m2_request_v1 *request,
+    fullmag_fem_steady_transport_result_v1 *result,
+    fullmag_fem_steady_transport_session_diagnostics_v1 *diagnostics)
+{
+    if (session == nullptr || request == nullptr || result == nullptr) {
+        set_error(result, "steady transport M2 session evaluate requires non-null session, request, and result");
+        reset_session_diagnostics(diagnostics,
+            "steady transport M2 session evaluate requires non-null session, request, and result");
+        return FULLMAG_FEM_ERR_INVALID;
+    }
+#if FULLMAG_HAS_MFEM_STACK
+    try {
+        const auto &base = request->base;
+        validate_request_header(base, *result);
+        validate_session_diagnostics_header(diagnostics);
+        if (session->session == nullptr || !session->is_reciprocal_m2) {
+            throw std::invalid_argument("evaluate_m2_v1 requires an active Reciprocal M2 session");
+        }
+        if (!equals(base.constitutive_version, kM2ConstitutiveVersion) ||
+            !equals(base.operator_version, kM2OperatorVersion) ||
+            !equals(base.physical_residual_version, kPhysicalResidualVersion)) {
+            throw std::invalid_argument(
+                "unsupported FEM reciprocal M2 steady transport constitutive/operator/residual version");
+        }
+        validate_session_result_buffers(*result, session->n_nodes);
+        if (base.magnetization_xyz == nullptr ||
+            base.magnetization_xyz_len != 3u * session->n_nodes) {
+            throw std::invalid_argument("magnetization_xyz length must equal 3*n_nodes");
+        }
+        if (base.charge_gauge == FULLMAG_FEM_STEADY_TRANSPORT_ZERO_MEAN_POTENTIAL) {
+            throw std::domain_error(
+                "reciprocal FEM reference lane requires a Dirichlet charge reference");
+        }
+        if (!pointer_matches_count(
+                base.charge_dirichlet_boundary_attributes,
+                base.charge_dirichlet_count) ||
+            !pointer_matches_count(
+                base.charge_dirichlet_values_v,
+                base.charge_dirichlet_count) ||
+            base.charge_dirichlet_count == 0) {
+            throw std::invalid_argument("reciprocal M2 requires valid charge Dirichlet electrodes");
+        }
+        if (!pointer_matches_count(
+                base.spin_dirichlet_boundary_attributes,
+                base.spin_dirichlet_count) ||
+            (base.spin_dirichlet_count > 0 && base.spin_dirichlet_values_v == nullptr)) {
+            throw std::invalid_argument("spin Dirichlet attributes require three values per attribute");
+        }
+
+        const auto &mesh = session->session->mesh();
+        const auto charge_marker = boundary_marker(
+            mesh,
+            base.charge_dirichlet_boundary_attributes,
+            base.charge_dirichlet_count,
+            session->marker_maps.boundary);
+        BoundaryScalarCoefficient charge_boundary(
+            base.charge_dirichlet_boundary_attributes,
+            base.charge_dirichlet_values_v,
+            base.charge_dirichlet_count,
+            session->marker_maps.boundary);
+        const auto spin_marker = boundary_marker(
+            mesh,
+            base.spin_dirichlet_boundary_attributes,
+            base.spin_dirichlet_count,
+            session->marker_maps.boundary);
+        std::unique_ptr<BoundaryVectorCoefficient> spin_boundary;
+        if (base.spin_dirichlet_count > 0) {
+            spin_boundary = std::make_unique<BoundaryVectorCoefficient>(
+                base.spin_dirichlet_boundary_attributes,
+                base.spin_dirichlet_values_v,
+                base.spin_dirichlet_count,
+                session->marker_maps.boundary);
+        }
+
+        const auto diag = session->session->evaluate_m2(
+            base.magnetization_xyz,
+            base.magnetization_xyz_len,
+            charge_marker,
+            charge_boundary,
+            spin_marker,
+            spin_boundary.get(),
+            fullmag::fem::transport::ChargeGauge::BoundaryReference);
+        fill_session_result(*session->session, diag, session->n_nodes, true, *result);
+        populate_session_diagnostics(*session->session, diag, diagnostics);
+        return FULLMAG_FEM_OK;
+    } catch (const std::domain_error &error) {
+        set_error(result, error.what());
+        reset_session_diagnostics(diagnostics, error.what());
+        return FULLMAG_FEM_ERR_UNAVAILABLE;
+    } catch (const std::invalid_argument &error) {
+        set_error(result, error.what());
+        reset_session_diagnostics(diagnostics, error.what());
+        return FULLMAG_FEM_ERR_INVALID;
+    } catch (const std::exception &error) {
+        set_error(result, error.what());
+        reset_session_diagnostics(diagnostics, error.what());
+        return FULLMAG_FEM_ERR_INTERNAL;
+    }
+#else
+    set_error(result, "FEM reciprocal steady transport session requires FULLMAG_USE_MFEM_STACK=ON");
+    reset_session_diagnostics(diagnostics,
+        "FEM reciprocal steady transport session requires FULLMAG_USE_MFEM_STACK=ON");
+    return FULLMAG_FEM_ERR_UNAVAILABLE;
+#endif
+}
+
+extern "C" void fullmag_fem_steady_transport_session_invalidate_v1(
+    fullmag_fem_steady_transport_session_v1 *session)
+{
+#if FULLMAG_HAS_MFEM_STACK
+    if (session != nullptr && session->session != nullptr) {
+        session->session->invalidate_warm_start();
+    }
+#else
+    (void)session;
+#endif
+}
+
+extern "C" void fullmag_fem_steady_transport_session_destroy_v1(
+    fullmag_fem_steady_transport_session_v1 *session)
+{
+    delete session;
 }

@@ -39,6 +39,7 @@ class CoreTrackResult:
     confidence: float
     method: str
     residual: float | None = None
+    polarity: int | None = None
 
 
 def _quadratic_subpixel_2d(
@@ -52,13 +53,15 @@ def _quadratic_subpixel_2d(
     nx = len(np.unique(x))
     ny = len(np.unique(y))
     if nx * ny != len(mz):
-        # Unstructured mesh — fallback to weighted centroid in window
+        # Unstructured mesh — fallback to polarity-matched weighted centroid in window
         dists = np.sqrt((x - x[idx_peak]) ** 2 + (y - y[idx_peak]) ** 2)
         cell_size = np.sort(dists)[1] if len(dists) > 1 else 1.0
         r_cut = cell_size * (window + 0.5)
         mask = dists <= r_cut
-        w = np.abs(mz[mask]) ** 4
-        total_w = np.sum(w)
+        peak_val = float(mz[idx_peak])
+        polarity = 1.0 if peak_val >= 0.0 else -1.0
+        w = np.maximum(polarity * mz[mask], 0.0) ** 4
+        total_w = float(np.sum(w))
         if total_w < 1e-30:
             return float(x[idx_peak]), float(y[idx_peak]), 1.0
         xc = float(np.sum(x[mask] * w) / total_w)
@@ -87,29 +90,36 @@ def _quadratic_subpixel_2d(
     if patch.shape[0] < 3 or patch.shape[1] < 3:
         return float(x[idx_peak]), float(y[idx_peak]), 1.0
 
-    # Fit z = a*x² + b*y² + c*x + d*y + e*xy + f
+    # Fit z = a*u² + b*v² + c*u + d*v + e*u*v + f in centered/normalized
+    # coordinates (u, v) in [-1, 1] so nanometer-scale coordinates (1e-9 m)
+    # do not make the quadratic columns (1e-18) rank-deficient in lstsq.
     xx, yy = np.meshgrid(xp, yp)
-    xx_flat = xx.ravel()
-    yy_flat = yy.ravel()
+    x0 = float(x[idx_peak])
+    y0 = float(y[idx_peak])
+    scale = max(float(xp[-1] - xp[0]), float(yp[-1] - yp[0]), 1e-30)
+    u_flat = (xx.ravel() - x0) / scale
+    v_flat = (yy.ravel() - y0) / scale
     z_flat = patch.ravel()
 
     A = np.column_stack([
-        xx_flat ** 2, yy_flat ** 2, xx_flat, yy_flat,
-        xx_flat * yy_flat, np.ones(len(xx_flat)),
+        u_flat ** 2, v_flat ** 2, u_flat, v_flat,
+        u_flat * v_flat, np.ones(len(u_flat)),
     ])
     coeffs, res, _, _ = np.linalg.lstsq(A, z_flat, rcond=None)
     a, b, c, d, e, _f = coeffs
 
     denom = 4 * a * b - e * e
     if abs(denom) < 1e-30:
-        return float(x[idx_peak]), float(y[idx_peak]), 1.0
+        return x0, y0, 1.0
 
-    xc = float((e * d - 2 * b * c) / denom)
-    yc = float((e * c - 2 * a * d) / denom)
+    uc = float((e * d - 2 * b * c) / denom)
+    vc = float((e * c - 2 * a * d) / denom)
+    xc = x0 + uc * scale
+    yc = y0 + vc * scale
 
     # Clamp to patch bounds
-    xc = np.clip(xc, float(xp[0]), float(xp[-1]))
-    yc = np.clip(yc, float(yp[0]), float(yp[-1]))
+    xc = float(np.clip(xc, float(xp[0]), float(xp[-1])))
+    yc = float(np.clip(yc, float(yp[0]), float(yp[-1])))
 
     residual = float(np.sqrt(np.mean(res))) if len(res) > 0 else 0.0
     return xc, yc, residual
@@ -161,23 +171,30 @@ def track_vortex_core_subpixel(
         raise ValueError("mz, x, y must have the same length")
 
     idx_peak = int(np.argmax(np.abs(mz)))
+    peak_val = float(mz[idx_peak])
+    polarity: int = (1 if peak_val > 0.0 else -1) if abs(peak_val) >= 1e-30 else 0
 
     if method == "argmax_mz":
         xc, yc = float(x[idx_peak]), float(y[idx_peak])
         contrast = float(np.abs(mz[idx_peak]) / (np.std(mz) + 1e-30))
         confidence = min(1.0, contrast / 10.0)
-        return CoreTrackResult(x=xc, y=yc, confidence=confidence, method=method)
+        return CoreTrackResult(
+            x=xc, y=yc, confidence=confidence, method=method, polarity=polarity,
+        )
 
     if method == "weighted_centroid":
-        w = np.maximum(mz, 0.0) ** power
-        total_w = np.sum(w)
-        if total_w < 1e-30:
-            w = np.abs(mz) ** power
-            total_w = np.sum(w)
+        if polarity == 0:
+            return CoreTrackResult(
+                x=float(x[idx_peak]), y=float(y[idx_peak]),
+                confidence=0.0, method=method, polarity=0,
+            )
+        # Polarity-agnostic weighting eliminates +m_z-first bias for P = -1 cores
+        w = np.maximum(float(polarity) * mz, 0.0) ** power
+        total_w = float(np.sum(w))
         if total_w < 1e-30:
             return CoreTrackResult(
                 x=float(x[idx_peak]), y=float(y[idx_peak]),
-                confidence=0.0, method=method,
+                confidence=0.0, method=method, polarity=0,
             )
         xc = float(np.sum(x * w) / total_w)
         yc = float(np.sum(y * w) / total_w)
@@ -186,14 +203,17 @@ def track_vortex_core_subpixel(
         w_radius = float(np.sum(r_from_peak * w) / total_w) if total_w > 0 else 1.0
         domain_size = max(float(x.max() - x.min()), float(y.max() - y.min()), 1e-30)
         confidence = max(0.0, 1.0 - w_radius / domain_size)
-        return CoreTrackResult(x=xc, y=yc, confidence=confidence, method=method)
+        return CoreTrackResult(
+            x=xc, y=yc, confidence=confidence, method=method, polarity=polarity,
+        )
 
     if method in ("quadratic_subpixel", "gaussian_local_fit"):
         xc, yc, residual = _quadratic_subpixel_2d(mz, x, y, idx_peak, window=window)
         contrast = float(np.abs(mz[idx_peak]) / (np.std(mz) + 1e-30))
         confidence = min(1.0, contrast / 10.0)
         result = CoreTrackResult(
-            x=xc, y=yc, confidence=confidence, method=method, residual=residual,
+            x=xc, y=yc, confidence=confidence, method=method,
+            residual=residual, polarity=polarity,
         )
 
     elif method == "continuity_regularized":
@@ -214,7 +234,8 @@ def track_vortex_core_subpixel(
                 domain_size = max(float(x.max() - x.min()), float(y.max() - y.min()), 1e-30)
                 confidence = max(0.0, 1.0 - jump / domain_size)
         result = CoreTrackResult(
-            x=xc, y=yc, confidence=confidence, method=method, residual=residual,
+            x=xc, y=yc, confidence=confidence, method=method,
+            residual=residual, polarity=polarity,
         )
 
     else:

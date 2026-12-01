@@ -102,13 +102,13 @@ pub mod capabilities;
 pub mod constraints;
 mod derived_fields;
 mod dispatch;
-pub use dispatch::{stage_step_time_frame, StageStepTimeFrame};
+pub use dispatch::{scripted_stage_step_time_frame, stage_step_time_frame, StageStepTimeFrame};
 pub mod eigen;
 mod fdm;
 pub use fdm::live_layout::{live_fdm_grid_layout, live_fdm_multilayer_grid_layout};
 mod accepted_materialization;
 pub use accepted_materialization::{
-    accepted_observation_quantity_ids, capture_solver_observables,
+    accepted_observation_quantity_ids, capture_live_solver_observables, capture_solver_observables,
     materialize_captured_observables, CapturedSolverObservables,
     materialize_accepted_observables, AcceptedMagnetizationInput,
     AcceptedMaterializationBatch, AcceptedMaterializationLane,
@@ -175,6 +175,7 @@ pub use frequency_response::{
 };
 pub mod frames_index;
 pub mod hysteresis;
+pub mod mtj_sweeps;
 pub mod interactive;
 mod interactive_runtime;
 mod live_demand;
@@ -3839,8 +3840,16 @@ fn run_planned_problem_with_artifact_context(
     if frozen_stage.is_some() && !matches!(plan.backend_plan, BackendPlanIR::Fdm(_)) {
         return Err(RunError { message: "frozen stage context requires an accepted FDM CPU plan".into() });
     }
-    if frozen_stage.is_some() && matches!(problem.study, fullmag_ir::StudyIR::Hysteresis { .. }) {
-        return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis workflow; legacy calls remain separate".into() });
+    if frozen_stage.is_some()
+        && matches!(
+            problem.study,
+            fullmag_ir::StudyIR::Hysteresis { .. }
+                | fullmag_ir::StudyIR::IvSweep { .. }
+                | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+                | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+        )
+    {
+        return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis/MTJ sweep workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
@@ -3851,6 +3860,14 @@ fn run_planned_problem_with_artifact_context(
     let parallel_execution = validate_parallel_execution_workflow(problem, plan)?;
     if let fullmag_ir::StudyIR::Hysteresis { .. } = &problem.study {
         return hysteresis::run_planned_hysteresis(problem, plan, until_seconds, output_dir, None);
+    }
+    if matches!(
+        problem.study,
+        fullmag_ir::StudyIR::IvSweep { .. }
+            | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+            | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+    ) {
+        return mtj_sweeps::run_planned_mtj_sweep(problem, plan, until_seconds, output_dir, None);
     }
     let mut artifact_pipeline = artifact_pipeline::ArtifactPipeline::start_for_problem_and_plan(
         problem,
@@ -4439,8 +4456,16 @@ fn run_planned_problem_with_callback_artifact_context(
     if frozen_stage.is_some() && !matches!(plan.backend_plan, BackendPlanIR::Fdm(_)) {
         return Err(RunError { message: "frozen stage context requires an accepted FDM CPU plan".into() });
     }
-    if frozen_stage.is_some() && matches!(problem.study, fullmag_ir::StudyIR::Hysteresis { .. }) {
-        return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis workflow; legacy calls remain separate".into() });
+    if frozen_stage.is_some()
+        && matches!(
+            problem.study,
+            fullmag_ir::StudyIR::Hysteresis { .. }
+                | fullmag_ir::StudyIR::IvSweep { .. }
+                | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+                | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+        )
+    {
+        return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis/MTJ sweep workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
@@ -4459,6 +4484,20 @@ fn run_planned_problem_with_callback_artifact_context(
             None,
             fem_mesh_identity,
             &mut on_step,
+        );
+    }
+    if matches!(
+        problem.study,
+        fullmag_ir::StudyIR::IvSweep { .. }
+            | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+            | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+    ) {
+        return mtj_sweeps::run_planned_mtj_sweep(
+            problem,
+            plan,
+            until_seconds,
+            output_dir,
+            Some(&mut on_step),
         );
     }
     let fem_stage_context = fem_mesh_identity
@@ -4809,6 +4848,25 @@ pub fn run_planned_problem_with_callback_and_hysteresis_stage_id_and_relax_hando
             &mut on_step,
         );
     }
+    if matches!(
+        problem.study,
+        fullmag_ir::StudyIR::IvSweep { .. }
+            | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+            | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+    ) {
+        if relax_handoff.is_some() {
+            return Err(RunError {
+                message: "relax_stage_handoff_requires_single_k_target".to_string(),
+            });
+        }
+        return mtj_sweeps::run_planned_mtj_sweep(
+            problem,
+            plan,
+            until_seconds,
+            output_dir,
+            Some(&mut on_step),
+        );
+    }
     let stage_asset = StageFemMeshAsset::build_from_backend_plan(&plan.backend_plan);
     run_planned_problem_with_callback_and_fem_mesh_identity_and_relax_handoff(
         problem,
@@ -5087,6 +5145,92 @@ fn with_interruptible_fem_live_consumer<R>(
     })
 }
 
+/// Validate the state-only route before any stage of a script starts.
+/// Workflows that depend on other published artifacts use the standard runner.
+pub fn validate_fdm_checkpoint_only(
+    problem: &ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+) -> Result<(), RunError> {
+    let BackendPlanIR::Fdm(fdm) = &plan.backend_plan else {
+        return Err(RunError {
+            message: "--checkpoint-only requires a single-grid FDM plan".into(),
+        });
+    };
+    if !matches!(
+        &problem.study,
+        fullmag_ir::StudyIR::TimeEvolution { .. } | fullmag_ir::StudyIR::Relaxation { .. }
+    ) || fdm.frozen_spins.is_some()
+        || !fdm.fdm_gpu_charge_transports.is_empty()
+        || fdm
+            .spin_transport_plans
+            .iter()
+            .any(|transport| transport.fdm_cpu_double_transient.is_some())
+    {
+        return Err(RunError {
+            message: "--checkpoint-only requires FDM Run or Relax with magnetization-only handoff"
+                .into(),
+        });
+    }
+    let sampling = problem.study.sampling();
+    if !sampling.outputs.is_empty()
+        || sampling.table_autosave.is_some()
+        || sampling.stage_autosave.is_some()
+        || !plan.output_plan.outputs.is_empty()
+    {
+        return Err(RunError {
+            message: "--checkpoint-only conflicts with requested periodic or auxiliary output"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
+/// Execute a scripted FDM stage with the normal engine resolution and accepted
+/// step control. The caller owns publication of the explicitly saved state.
+pub fn run_planned_fdm_checkpoint_only(
+    problem: &ProblemIR,
+    plan: &fullmag_ir::ExecutionPlanIR,
+    until_seconds: f64,
+    interrupt_requested: Option<&std::sync::atomic::AtomicBool>,
+    mut on_step: impl FnMut(StepUpdate) -> StepAction + Send,
+) -> Result<RunResult, RunError> {
+    validate_fdm_checkpoint_only(problem, plan)?;
+    require_resolved_runtime_sampling(problem, plan)?;
+    require_physics_graph_runtime_provenance(problem, plan)?;
+    validate_parallel_execution_workflow(problem, plan)?;
+    let BackendPlanIR::Fdm(fdm) = &plan.backend_plan else {
+        unreachable!("state-only plan was validated")
+    };
+    let resolution = dispatch::resolve_fdm_engine_for_plan_with_trail(problem, fdm)?;
+    let cpu_threads = configured_control_pool_threads(problem, plan);
+    let mut observe = |update: StepUpdate| {
+        live_step_action_with_interrupt(update, &mut on_step, interrupt_requested)
+    };
+    let mut executed = with_cpu_parallelism(cpu_threads, || {
+        crate::solvers::fdm::execute::execute_fdm_in_mode(
+            resolution.engine,
+            plan.common.requested_backend,
+            &solver_runtime::selection::requested_registry_device_for_fdm(problem),
+            plan.common.execution_mode,
+            fdm,
+            until_seconds,
+            &[],
+            Some(types::LiveStepConsumer {
+                grid: fdm.grid.cells,
+                field_cadence: LiveFieldCadence::every_n_steps(u64::MAX),
+                initial_snapshot: false,
+                display_selection: None,
+                interrupt_requested,
+                on_step: &mut observe,
+            }),
+            None,
+        )
+    })?;
+    attach_resolved_fallback_to_executed_run(&mut executed, resolution.fallback);
+    physics_graph_execution::attach_executed_module_ids(problem, &mut executed)?;
+    Ok(executed.result)
+}
+
 fn run_planned_problem_with_live_preview_artifact_context(
     problem: &ProblemIR,
     plan: &fullmag_ir::ExecutionPlanIR,
@@ -5114,8 +5258,16 @@ fn run_planned_problem_with_live_preview_artifact_context(
     if frozen_stage.is_some() && !matches!(plan.backend_plan, BackendPlanIR::Fdm(_)) {
         return Err(RunError { message: "frozen stage context requires an accepted FDM CPU plan".into() });
     }
-    if frozen_stage.is_some() && matches!(problem.study, fullmag_ir::StudyIR::Hysteresis { .. }) {
-        return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis workflow; legacy calls remain separate".into() });
+    if frozen_stage.is_some()
+        && matches!(
+            problem.study,
+            fullmag_ir::StudyIR::Hysteresis { .. }
+                | fullmag_ir::StudyIR::IvSweep { .. }
+                | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+                | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+        )
+    {
+        return Err(RunError { message: "full-history frozen context is not implemented by the hysteresis/MTJ sweep workflow; legacy calls remain separate".into() });
     }
     require_magnetic_execution_plan(plan)?;
     require_frequency_response_artifact_identity(plan, artifact_identity)?;
@@ -5136,6 +5288,20 @@ fn run_planned_problem_with_live_preview_artifact_context(
             initial_snapshot,
             None,
             &mut on_step,
+        );
+    }
+    if matches!(
+        problem.study,
+        fullmag_ir::StudyIR::IvSweep { .. }
+            | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+            | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+    ) {
+        return mtj_sweeps::run_planned_mtj_sweep(
+            problem,
+            plan,
+            until_seconds,
+            output_dir,
+            Some(&mut on_step),
         );
     }
     let fem_stage_context = fem_mesh_identity
@@ -8086,8 +8252,8 @@ mod tests {
                 .expect("lib.rs should contain production code")
                 .matches("require_resolved_runtime_sampling(problem, plan)?;")
                 .count(),
-            8,
-            "all eight public planned runner entry points must fail closed before dispatch"
+            9,
+            "all nine public planned runner entry points must fail closed before dispatch"
         );
         let interactive_source = fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -11903,6 +12069,42 @@ mod tests {
             "exchange energy should scale with A: got ratio {}",
             ratio
         );
+    }
+
+    #[test]
+    fn fdm_checkpoint_only_rejects_scheduled_outputs_and_preserves_terminal_state() {
+        let mut problem = fullmag_ir::ProblemIR::bootstrap_example();
+        problem.problem_meta.runtime_metadata.insert(
+            "runtime_selection".into(),
+            serde_json::json!({"device": "cpu", "source": "qualification_fixture"}),
+        );
+        let with_outputs = fullmag_plan::plan(&problem).expect("bootstrap plan");
+        assert!(validate_fdm_checkpoint_only(&problem, &with_outputs).is_err());
+
+        let sampling = problem.study.sampling_mut();
+        sampling.outputs.clear();
+        sampling.stage_autosave = None;
+        sampling.table_autosave = None;
+        let plan = fullmag_plan::plan(&problem).expect("state-only plan");
+        let mut observed_step = 0;
+        let state_only = run_planned_fdm_checkpoint_only(&problem, &plan, 2e-13, None, |update| {
+            observed_step = observed_step.max(update.stats.step);
+            StepAction::Continue
+        })
+        .expect("state-only run");
+        let work_dir =
+            std::env::temp_dir().join(format!("fullmag-state-only-{}", uuid::Uuid::new_v4()));
+        let standard =
+            run_planned_problem(&problem, &plan, 2e-13, &work_dir).expect("standard run");
+        fs::remove_dir_all(&work_dir).expect("remove private test results");
+
+        assert_eq!(state_only.status, RunStatus::Completed);
+        assert!(observed_step > 0);
+        assert_eq!(
+            state_only.steps.last().unwrap().step,
+            standard.steps.last().unwrap().step
+        );
+        assert_eq!(state_only.final_magnetization, standard.final_magnetization);
     }
 
     #[test]

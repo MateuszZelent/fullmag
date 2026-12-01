@@ -34,6 +34,7 @@ struct AugmentedWindowSubsolve {
     int inertia_count;
     int accepted_count;
     int block_columns;
+    int completed_sweeps = 0;
     cuda_trace::ModalEpsSolveTraceV1 native_trace{};
     AugmentedRitzDeviceMeasurements measurements{};
 };
@@ -56,6 +57,9 @@ struct CertifiedOpenAirboxWindow {
     std::uint64_t certified_mode_count = 0;
     std::size_t certified_inertia_factorizations = 0;
     std::size_t reused_inertia_probes = 0;
+    std::size_t cudss_analysis_count = 0;
+    std::size_t cudss_factorization_count = 0;
+    std::size_t cudss_warm_solve_count = 0;
     bool truncated_by_requested_count = false;
 };
 
@@ -71,6 +75,19 @@ std::optional<CertifiedOpenAirboxWindow> solve_open_airbox_augmented_window(
 std::optional<CertifiedOpenAirboxWindow> solve_open_airbox_augmented_nearest(
     const PoissonAirboxEigenBlockProblem &problem, double operator_scale,
     double mass_scale, double angular_frequency_scale, double mu0, const char **failure);
+
+std::optional<CertifiedOpenAirboxWindow> solve_k0_airbox_augmented_window(
+    const PoissonAirboxEigenBlockProblem &problem, double operator_scale,
+    double mass_scale, double angular_frequency_scale, double mu0, const char **failure);
+
+std::optional<CertifiedOpenAirboxWindow> solve_k0_airbox_augmented_nearest(
+    const PoissonAirboxEigenBlockProblem &problem, double operator_scale,
+    double mass_scale, double angular_frequency_scale, double mu0, const char **failure);
+
+std::optional<CertifiedOpenAirboxWindow> solve_floquet_airbox_augmented_window(
+    const PoissonAirboxEigenBlockProblem &problem, const FloquetAirboxAugmentedPencilView &blocks,
+    double operator_scale, double mass_scale, double angular_frequency_scale, double mu0,
+    const char **failure);
 
 std::optional<CertifiedOpenAirboxWindow> solve_floquet_airbox_augmented_nearest(
     const PoissonAirboxEigenBlockProblem &problem, const FloquetAirboxAugmentedPencilView &blocks,

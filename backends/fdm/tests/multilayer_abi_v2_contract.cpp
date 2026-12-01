@@ -400,27 +400,33 @@ void native_multilayer_demag_transforms_all_vector_components() {
                        "multilayer_convolution.cu");
 
     check(
-        context_source.find("cufftMakePlanMany(\n            workspace.plan") !=
+        context_source.find("cufftMakePlanMany(\n        workspace.plan") !=
                 std::string::npos &&
-            context_source.find("CUFFT_Z2Z,\n            3,") != std::string::npos &&
-            context_source.find("CUFFT_C2C,\n            3,") != std::string::npos,
-        "cached multilayer cuFFT workspaces must plan x/y/z as one batch");
+            context_source.find("cufftMakePlanMany(\n        workspace.plan_inv") !=
+                std::string::npos &&
+            context_source.find("is_fp64 ? CUFFT_D2Z : CUFFT_R2C") != std::string::npos &&
+            context_source.find("is_fp64 ? CUFFT_Z2D : CUFFT_C2R") != std::string::npos,
+        "cached multilayer cuFFT workspaces must plan x/y/z as real-to-complex D2Z/Z2D and R2C/C2R batches");
     check(
-        count_occurrences(multilayer_source, "CUFFT_FORWARD") == 4 &&
-            count_occurrences(multilayer_source, "CUFFT_INVERSE") == 4 &&
+        count_occurrences(multilayer_source, "= cufftExecD2Z(") == 2 &&
+            count_occurrences(multilayer_source, "= cufftExecZ2D(") == 2 &&
+            count_occurrences(multilayer_source, "= cufftExecR2C(") == 2 &&
+            count_occurrences(multilayer_source, "= cufftExecC2R(") == 2 &&
+            multilayer_source.find("cufftExecZ2Z(") == std::string::npos &&
+            multilayer_source.find("cufftExecC2C(") == std::string::npos &&
             multilayer_source.find("launch_multilayer_demag_field_fp64_batched") !=
                 std::string::npos &&
             multilayer_source.find("launch_multilayer_demag_field_fp32_batched") !=
                 std::string::npos &&
-            multilayer_source.find("cufftExecZ2Z(multilayer batch forward)") !=
+            multilayer_source.find("cufftExecD2Z(multilayer batched forward)") !=
                 std::string::npos &&
-            multilayer_source.find("cufftExecZ2Z(multilayer batch inverse)") !=
+            multilayer_source.find("cufftExecZ2D(multilayer batched inverse)") !=
                 std::string::npos &&
-            multilayer_source.find("cufftExecC2C(multilayer batch forward)") !=
+            multilayer_source.find("cufftExecR2C(multilayer batched forward)") !=
                 std::string::npos &&
-            multilayer_source.find("cufftExecC2C(multilayer batch inverse)") !=
+            multilayer_source.find("cufftExecC2R(multilayer batched inverse)") !=
                 std::string::npos,
-        "multilayer demag must retain assisted transforms and expose one D-07 batched forward/inverse lane per precision");
+        "multilayer demag must use R2C/C2R transforms in both assisted and D-07 batched lanes per precision");
 }
 
 void native_multilayer_identity_transfer_accepts_padded_fft_grid() {
@@ -747,14 +753,14 @@ void native_multilayer_v2_rhs_includes_uniform_external_field() {
     check(
         heun_source.find("ctx.has_external_field ? 1 : 0") != std::string::npos &&
             heun_source.find("ctx.external_field[0]") != std::string::npos &&
-            heun_source.find("h0 += has_external_field ? h_ext_x : 0.0") !=
-                std::string::npos,
+            heun_source.find("if (has_external_field)") != std::string::npos &&
+            heun_source.find("h0 += h_ext_x;") != std::string::npos,
         "v2 multilayer Heun RHS must include the staged uniform external field");
     check(
         rk4_source.find("ctx.has_external_field ? 1 : 0") != std::string::npos &&
             rk4_source.find("ctx.external_field[0]") != std::string::npos &&
-            rk4_source.find("h0 += has_external_field ? h_ext_x : 0.0") !=
-                std::string::npos,
+            rk4_source.find("if (has_external_field)") != std::string::npos &&
+            rk4_source.find("h0 += h_ext_x;") != std::string::npos,
         "v2 multilayer RK4 RHS must include the staged uniform external field");
 }
 
@@ -834,14 +840,14 @@ void native_multilayer_v2_rhs_includes_uniaxial_anisotropy() {
         "native v2 upload must stage per-layer uniaxial anisotropy parameters");
     check(
         heun_source.find("has_uniaxial_anisotropy") != std::string::npos &&
-            heun_source.find("ku1 * m_dot_u + 2.0 * ku2 * m_dot_u * m_dot_u * m_dot_u") !=
+            heun_source.find("m_dot_u * (uni_pf1 + uni_pf2 * m_dot_u_sq)") !=
                 std::string::npos &&
             heun_source.find("layer.has_uniaxial_anisotropy ? 1 : 0") !=
                 std::string::npos,
         "v2 multilayer Heun RHS must include per-layer uniaxial anisotropy field");
     check(
         rk4_source.find("has_uniaxial_anisotropy") != std::string::npos &&
-            rk4_source.find("ku1 * m_dot_u + 2.0 * ku2 * m_dot_u * m_dot_u * m_dot_u") !=
+            rk4_source.find("m_dot_u * (uni_pf1 + uni_pf2 * m_dot_u_sq)") !=
                 std::string::npos &&
             rk4_source.find("layer.has_uniaxial_anisotropy ? 1 : 0") !=
                 std::string::npos,
@@ -936,18 +942,14 @@ void native_multilayer_v2_rhs_includes_cubic_anisotropy() {
         "native v2 upload must stage per-layer cubic anisotropy parameters");
     check(
         heun_source.find("has_cubic_anisotropy") != std::string::npos &&
-            heun_source.find("kc1 * mc1 * (m2sq + m3sq)") !=
-                std::string::npos &&
-            heun_source.find("kc3 * sigma * mc1 * (m2sq + m3sq)") !=
+            heun_source.find("(cub_pf1 + cub_pf3 * sigma) * (m2sq + m3sq) + cub_pf2 * m2sq * m3sq") !=
                 std::string::npos &&
             heun_source.find("layer.has_cubic_anisotropy ? 1 : 0") !=
                 std::string::npos,
         "v2 multilayer Heun RHS must include per-layer cubic anisotropy field");
     check(
         rk4_source.find("has_cubic_anisotropy") != std::string::npos &&
-            rk4_source.find("kc1 * mc1 * (m2sq + m3sq)") !=
-                std::string::npos &&
-            rk4_source.find("kc3 * sigma * mc1 * (m2sq + m3sq)") !=
+            rk4_source.find("(cub_pf1 + cub_pf3 * sigma) * (m2sq + m3sq) + cub_pf2 * m2sq * m3sq") !=
                 std::string::npos &&
             rk4_source.find("layer.has_cubic_anisotropy ? 1 : 0") !=
                 std::string::npos,
@@ -1054,17 +1056,17 @@ void native_multilayer_v2_rhs_includes_dmi() {
         "Context must own staged DMI constants for v2 multilayer RHS");
     check(
         heun_source.find("has_interfacial_dmi") != std::string::npos &&
-            heun_source.find("dmz_dx") != std::string::npos &&
+            heun_source.find("qx_i * (mz[xp] - mz[xm])") != std::string::npos &&
             heun_source.find("has_bulk_dmi") != std::string::npos &&
-            heun_source.find("dmz_dy - dmy_dz") != std::string::npos &&
+            heun_source.find("qy_b * (mz[yp] - mz[ym]) - qz_b * (my[zp] - my[zm])") != std::string::npos &&
             heun_source.find("ctx.has_interfacial_dmi ? 1 : 0") !=
                 std::string::npos,
         "v2 multilayer Heun RHS must include staged DMI field");
     check(
         rk4_source.find("has_interfacial_dmi") != std::string::npos &&
-            rk4_source.find("dmz_dx") != std::string::npos &&
+            rk4_source.find("qx_i * (mz[xp] - mz[xm])") != std::string::npos &&
             rk4_source.find("has_bulk_dmi") != std::string::npos &&
-            rk4_source.find("dmz_dy - dmy_dz") != std::string::npos &&
+            rk4_source.find("qy_b * (mz[yp] - mz[ym]) - qz_b * (my[zp] - my[zm])") != std::string::npos &&
             rk4_source.find("ctx.has_interfacial_dmi ? 1 : 0") !=
                 std::string::npos,
         "v2 multilayer RK4 RHS must include staged DMI field");
@@ -1459,6 +1461,35 @@ void rust_runner_builds_multilayer_v2_plan_descriptor() {
         "Rust native runner wrapper must build and submit v2 multilayer plan descriptors");
 }
 
+void native_sources_expose_multilayer_scalar_snapshot_v1() {
+    const std::filesystem::path root = native_root();
+    const std::string c_header = read_text_file(native_include_root() / "include" / "fullmag_fdm.h");
+    const std::string rust =
+        read_text_file(repo_root() / "crates" / "fullmag-fdm-sys" / "src" / "lib.rs");
+    const std::string c_api =
+        read_text_file(root / "backends" / "fdm" / "api" / "c_api.cpp");
+    const std::string bb_source =
+        read_text_file(root / "backends" / "fdm" / "gpu" / "cuda" / "runtime" / "multilayer_bb.cu");
+    const std::string rust_runner = read_text_file(runner_native_fdm_source());
+    const std::string multilayer_runner = read_text_file(runner_multilayer_cuda_source());
+
+    check(
+        sizeof(fullmag_fdm_multilayer_layer_scalars_v1) == 128 &&
+            offsetof(fullmag_fdm_multilayer_layer_scalars_v1, active_cell_count) == 120,
+        "fullmag_fdm_multilayer_layer_scalars_v1 must keep its exact 128-byte POD layout");
+    check(
+        c_header.find("fullmag_fdm_multilayer_snapshot_scalars_v1") != std::string::npos &&
+            rust.find("pub struct fullmag_fdm_multilayer_layer_scalars_v1") != std::string::npos &&
+            rust.find("pub fn fullmag_fdm_multilayer_snapshot_scalars_v1") != std::string::npos,
+        "C ABI and Rust FFI must expose fullmag_fdm_multilayer_snapshot_scalars_v1");
+    check(
+        c_api.find("int fullmag_fdm_multilayer_snapshot_scalars_v1(") != std::string::npos &&
+            bb_source.find("bool context_snapshot_multilayer_scalars_v1(") != std::string::npos &&
+            rust_runner.find("pub(crate) fn snapshot_multilayer_scalars(") != std::string::npos &&
+            multilayer_runner.find("backend.snapshot_multilayer_scalars(") != std::string::npos,
+        "GPU multilayer scalar snapshot must be wired through C API, CUDA runtime, native wrapper, and runner");
+}
+
 } // namespace
 
 int main() {
@@ -1481,6 +1512,7 @@ int main() {
     native_sources_expose_explicit_multilayer_demag_refresh();
     multilayer_stage_telemetry_is_append_only_and_crosses_ffi_provenance();
     rust_runner_builds_multilayer_v2_plan_descriptor();
+    native_sources_expose_multilayer_scalar_snapshot_v1();
     std::printf("multilayer ABI v2 contract: PASS\n");
     return 0;
 }

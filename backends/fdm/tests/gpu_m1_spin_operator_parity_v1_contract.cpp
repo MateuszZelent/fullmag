@@ -1,4 +1,5 @@
 #include "fullmag_fdm.h"
+#include "../gpu/cuda/transport/spin/sparse_solver.hpp"
 
 #include <fullmag/fdm/cpu/charge_transport_v1.hpp>
 #include <fullmag/fdm/cpu/spin_transport_v1.hpp>
@@ -25,6 +26,8 @@
 namespace charge = fullmag::fdm::cpu::transport::v1;
 namespace spin = fullmag::fdm::cpu::transport::spin::v1;
 
+extern "C" uint32_t fullmag_fdm_gpu_transport_test_spin_workspace_bytes_v1(
+    fullmag_fdm_gpu_transport_context_handle_v1, uint64_t *);
 extern "C" uint32_t fullmag_fdm_gpu_transport_test_spin_audit_v1(
     fullmag_fdm_gpu_transport_context_handle_v1,
     uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *,
@@ -44,6 +47,12 @@ extern "C" int fullmag_fdm_test_force_gpu_transport_adaptive_retry(
     fullmag_fdm_backend *);
 extern "C" uint32_t fullmag_fdm_gpu_transport_test_retry_reset_audit_v1(
     fullmag_fdm_gpu_transport_context_handle_v1, uint64_t *, uint64_t *);
+extern "C" uint32_t fullmag_fdm_gpu_transport_test_torque_fsal_hits_v1(
+    fullmag_fdm_gpu_transport_context_handle_v1, uint64_t *);
+extern "C" uint32_t
+fullmag_fdm_gpu_transport_test_accept_zero_charge_snapshot_v1(
+    fullmag_fdm_gpu_transport_context_handle_v1,
+    fullmag_fdm_gpu_charge_snapshot_info_v1 *);
 
 namespace {
 
@@ -78,14 +87,14 @@ void require(bool condition, const std::string &message) {
     if (!condition) fail(message);
 }
 
-fullmag_fdm_execution_receipt_v1 query_execution_receipt(
+fullmag_fdm_execution_receipt_v2 query_execution_receipt(
     fullmag_fdm_backend *backend,
     const std::string &scenario)
 {
-    fullmag_fdm_execution_receipt_v1 receipt{};
-    receipt.abi_version = FULLMAG_FDM_EXECUTION_RECEIPT_ABI_V1;
+    fullmag_fdm_execution_receipt_v2 receipt{};
+    receipt.abi_version = FULLMAG_FDM_EXECUTION_RECEIPT_ABI_V2;
     receipt.struct_size = sizeof(receipt);
-    require(fullmag_fdm_backend_execution_receipt_v1(backend, &receipt) ==
+    require(fullmag_fdm_backend_execution_receipt_v2(backend, &receipt) ==
                 FULLMAG_FDM_OK,
             scenario + ": execution receipt query failed");
     return receipt;
@@ -116,11 +125,19 @@ void require_llg_stage_transfer_audit(
                 context, cursor, records.data(), records.size(), &count) ==
                 FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
             scenario + ": LLG stage telemetry query failed");
-    require(count == 4 * expected_stages,
-            scenario + ": LLG stage transfer audit has the wrong record count");
+    uint64_t static_upload_count = 0;
     std::array<uint64_t, 4> reason_counts{};
     for (uint64_t index = 0; index < count; ++index) {
         const auto &record = records[index];
+        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STATIC_UPLOAD_H2D) {
+            ++static_upload_count;
+            require(record.status == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_SUCCESS &&
+                    record.direction == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_H2D &&
+                    record.attempt_id == 0 && record.stage_id == 0 &&
+                    record.bytes >= (cell_count + 1) * sizeof(uint64_t) && record.count > 0,
+                    scenario + ": invalid sparse setup upload");
+            continue;
+        }
         require(record.status ==
                     FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_STATUS_SUCCESS &&
                     record.attempt_id == 1 && record.stage_id >= 1 &&
@@ -169,6 +186,8 @@ void require_llg_stage_transfer_audit(
                  ": forbidden field, artifact, or checkpoint transfer entered the LLG hot loop");
         }
     }
+    require(static_upload_count <= 1 && count == 4 * expected_stages + static_upload_count,
+            scenario + ": LLG stage transfer audit has the wrong record count");
     for (uint64_t reason_count : reason_counts) {
         require(reason_count == expected_stages,
                 scenario + ": LLG stage audit is missing a required transfer class");
@@ -559,6 +578,14 @@ SpinAudit spin_audit(fullmag_fdm_gpu_transport_context_handle_v1 context) {
     return audit;
 }
 
+uint64_t spin_workspace_bytes(fullmag_fdm_gpu_transport_context_handle_v1 context) {
+    uint64_t bytes = 0;
+    require(fullmag_fdm_gpu_transport_test_spin_workspace_bytes_v1(context, &bytes) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+            "spin Krylov workspace audit failed");
+    return bytes;
+}
+
 std::vector<double> read_llg_m(fullmag_fdm_backend *llg, uint64_t count) {
     std::vector<double> result(3 * count);
     require(fullmag_fdm_backend_copy_field_f64(
@@ -676,7 +703,12 @@ void require_observations_equal(
     }
 }
 
-void require_bound_spin_checkpoint(
+struct BoundSpinCheckpoint {
+    std::vector<uint8_t> payload;
+    fullmag_fdm_gpu_transport_checkpoint_export_result_v1 metadata;
+};
+
+BoundSpinCheckpoint require_bound_spin_checkpoint(
     fullmag_fdm_gpu_transport_context_handle_v1 context,
     const fullmag_fdm_gpu_charge_snapshot_info_v1 &snapshot,
     const uint8_t *static_digest)
@@ -752,6 +784,7 @@ void require_bound_spin_checkpoint(
     require(std::memcmp(first.spin_digest, second.spin_digest, 32) == 0 &&
                 std::memcmp(first.warm_start_digest, second.warm_start_digest, 32) == 0,
             "repeat checkpoint export changed the accepted scientific state");
+    return {std::move(payload), second};
 }
 
 std::vector<double> readback(
@@ -780,6 +813,262 @@ std::vector<double> readback(
     require(status == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
             "public GPU artifact readback failed");
     return values;
+}
+
+void set_checkpoint_identity(
+    fullmag_fdm_backend *backend,
+    fullmag_fdm_integrator integrator)
+{
+    fullmag_fdm_execution_receipt_v2 receipt{};
+    receipt.abi_version = FULLMAG_FDM_EXECUTION_RECEIPT_ABI_V2;
+    receipt.struct_size = sizeof(receipt);
+    require(fullmag_fdm_backend_execution_receipt_v2(backend, &receipt) ==
+              FULLMAG_FDM_OK,
+          "checkpoint device receipt query failed");
+    require(receipt.device_ordinal >= 0,
+          "checkpoint device receipt has no CUDA ordinal");
+    fullmag_fdm_checkpoint_execution_identity_v3 identity{};
+    identity.abi_version = FULLMAG_FDM_CHECKPOINT_EXECUTION_IDENTITY_ABI_V3;
+    identity.struct_size = sizeof(identity);
+    identity.requested_backend = FULLMAG_FDM_CHECKPOINT_BACKEND_FDM;
+    identity.resolved_backend = FULLMAG_FDM_CHECKPOINT_BACKEND_FDM;
+    identity.executed_backend = FULLMAG_FDM_CHECKPOINT_BACKEND_FDM;
+    identity.requested_policy = FULLMAG_FDM_CHECKPOINT_POLICY_STRICT;
+    identity.resolved_policy = FULLMAG_FDM_CHECKPOINT_POLICY_STRICT;
+    identity.executed_policy = FULLMAG_FDM_CHECKPOINT_POLICY_STRICT;
+    identity.requested_realization = FULLMAG_FDM_CHECKPOINT_REALIZATION_CUDA_FDM;
+    identity.resolved_realization = FULLMAG_FDM_CHECKPOINT_REALIZATION_CUDA_FDM;
+    identity.executed_realization = FULLMAG_FDM_CHECKPOINT_REALIZATION_CUDA_FDM;
+    identity.requested_device = FULLMAG_FDM_CHECKPOINT_DEVICE_GPU;
+    identity.resolved_device = FULLMAG_FDM_CHECKPOINT_DEVICE_GPU;
+    identity.executed_device = FULLMAG_FDM_CHECKPOINT_DEVICE_GPU;
+    identity.requested_precision = FULLMAG_FDM_PRECISION_DOUBLE;
+    identity.resolved_precision = FULLMAG_FDM_PRECISION_DOUBLE;
+    identity.executed_precision = FULLMAG_FDM_PRECISION_DOUBLE;
+    identity.requested_integrator = integrator;
+    identity.resolved_integrator = integrator;
+    identity.executed_integrator = integrator;
+    identity.device_ordinal = receipt.device_ordinal;
+    require(fullmag_fdm_backend_set_checkpoint_execution_identity_v3(
+              backend, &identity) == FULLMAG_FDM_OK,
+          "checkpoint execution identity setup failed");
+}
+
+uint64_t query_torque_fsal_hits(
+    fullmag_fdm_gpu_transport_context_handle_v1 context)
+{
+    uint64_t hits = 0;
+    require(fullmag_fdm_gpu_transport_test_torque_fsal_hits_v1(context, &hits) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+            "torque FSAL hit count query failed");
+    return hits;
+}
+
+uint64_t advance_telemetry_cursor(
+    fullmag_fdm_gpu_transport_context_handle_v1 context,
+    uint64_t cursor)
+{
+    std::array<fullmag_fdm_gpu_transport_telemetry_v1, 128> records{};
+    while (true) {
+        uint64_t count = 0;
+        require(fullmag_fdm_gpu_transport_query_telemetry_v1(
+                    context, cursor, records.data(), records.size(), &count) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                "incremental transport telemetry cursor query failed");
+        if (count == 0) return cursor;
+        cursor = records[count - 1].audit_sequence;
+        if (count < records.size()) return cursor;
+    }
+}
+
+void require_warm_first_rk_stage(
+    fullmag_fdm_gpu_transport_context_handle_v1 context, uint64_t cursor,
+    uint64_t cell_count, bool expect_fsal_hit)
+{
+    std::array<fullmag_fdm_gpu_transport_telemetry_v1, 32> records{};
+    uint64_t count = 0;
+    require(fullmag_fdm_gpu_transport_query_telemetry_v1(
+                context, cursor, records.data(), records.size(), &count) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+            "warm RK4 stage telemetry query failed");
+    bool copied_seed = false;
+    bool had_stage1_d2d = false;
+    bool had_stage1_scalar_d2h = false;
+    bool had_stage1_sync = false;
+    bool converged_from_seed = false;
+    for (uint64_t i = 0; i < count; ++i) {
+        const auto &record = records[i];
+        if (record.stage_id != 1) continue;
+        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D) {
+            had_stage1_d2d = true;
+            copied_seed = record.count == 6 && record.bytes == 6 * cell_count * sizeof(double);
+        }
+        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SCALAR_REDUCTION_D2H)
+            had_stage1_scalar_d2h = true;
+        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_STREAM_SYNCHRONIZE)
+            had_stage1_sync = true;
+        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVED_TRANSPORT_RHS)
+            converged_from_seed = record.iteration == 0 && record.count == 1 && record.bytes == 0;
+    }
+    if (expect_fsal_hit) {
+        require(converged_from_seed && !had_stage1_d2d && !had_stage1_scalar_d2h && !had_stage1_sync,
+                "RK4 stage 1 did not reuse the committed FSAL torque without a spin solve");
+    } else {
+        require(copied_seed && converged_from_seed,
+                "RK4 did not reuse the accepted spin solution");
+    }
+}
+
+void require_cold_first_rk_stage(
+    fullmag_fdm_gpu_transport_context_handle_v1 context, uint64_t cursor,
+    uint64_t cell_count)
+{
+    std::array<fullmag_fdm_gpu_transport_telemetry_v1, 32> records{};
+    uint64_t count = 0;
+    require(fullmag_fdm_gpu_transport_query_telemetry_v1(
+                context, cursor, records.data(), records.size(), &count) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+            "cold RK4 stage telemetry query failed");
+    bool staged_without_seed = false;
+    bool solved_stage1 = false;
+    for (uint64_t i = 0; i < count; ++i) {
+        const auto &record = records[i];
+        if (record.stage_id != 1) continue;
+        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVE_STATE_D2D)
+            staged_without_seed = record.count == 3 && record.bytes == 3 * cell_count * sizeof(double);
+        if (record.reason == FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_SOLVED_TRANSPORT_RHS)
+            solved_stage1 = record.count == 1 && record.bytes == 0;
+    }
+    require(staged_without_seed && solved_stage1,
+            "RK4 stage 1 reused a stale accepted spin seed after state upload");
+}
+
+void verify_bound_rk4_checkpoint_continuation(
+    fullmag_fdm_backend *continuous, const fullmag_fdm_plan_desc &plan,
+    const fullmag_fdm_gpu_transport_context_create_request_v1 &create,
+    const fullmag_fdm_gpu_transport_static_descriptor_v1 &descriptor,
+    const fullmag_fdm_gpu_transport_llg_binding_v1 &binding,
+    const fullmag_fdm_gpu_charge_snapshot_info_v1 &snapshot, uint64_t cell_count,
+    bool nonzero_seed)
+{
+    constexpr double dt = 1.0e-18;
+    set_checkpoint_identity(continuous, plan.integrator);
+    uint64_t size = 0;
+    require(fullmag_fdm_backend_llg_checkpoint_query_size_v4(continuous, &size) ==
+                FULLMAG_FDM_OK && size > 0, "bound LLG checkpoint size failed");
+    std::vector<uint8_t> llg_checkpoint(size);
+    fullmag_fdm_llg_checkpoint_info_v4 llg_metadata{};
+    require(fullmag_fdm_backend_llg_checkpoint_export_v4(
+                continuous, llg_checkpoint.data(), size, &llg_metadata) ==
+                FULLMAG_FDM_OK, "bound LLG checkpoint export failed");
+    if (nonzero_seed) {
+        require(spin_workspace_bytes(binding.transport_context) > 0,
+                "accepted RK4 step discarded its Krylov workspace");
+    }
+    const auto spin_checkpoint = require_bound_spin_checkpoint(
+        binding.transport_context, snapshot, descriptor.descriptor_digest);
+    require(spin_workspace_bytes(binding.transport_context) == 0,
+            "full spin observation retained the Krylov workspace");
+    const auto source = host_view(spin_checkpoint.payload.data(),
+                                  spin_checkpoint.payload.size(), 1);
+
+    fullmag_fdm_gpu_transport_context_create_result_v1 restored_context{};
+    init_record(restored_context, create.required_features);
+    require(fullmag_fdm_gpu_transport_context_create_v1(&create, &restored_context) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+            fullmag_fdm_gpu_transport_static_descriptor_upload_v1(
+                restored_context.context_handle, &descriptor) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+            "bound spin restore context setup failed");
+    fullmag_fdm_gpu_transport_checkpoint_import_request_v1 import_request{};
+    init_record(import_request, kChargeSpin | kCheckpoint);
+    import_request.context_handle = restored_context.context_handle;
+    import_request.source_view_ptr = reinterpret_cast<uint64_t>(&source);
+    std::memcpy(import_request.expected_payload_sha256,
+                spin_checkpoint.metadata.payload_sha256, 32);
+    std::memcpy(import_request.device_uuid, restored_context.device_uuid, 16);
+    std::memcpy(import_request.build_digest, restored_context.build_digest, 32);
+    std::memcpy(import_request.static_descriptor_digest, descriptor.descriptor_digest, 32);
+    std::memcpy(import_request.audit_parent_digest,
+                spin_checkpoint.metadata.operation_audit_digest, 32);
+    import_request.restore_policy =
+        FULLMAG_FDM_GPU_TRANSPORT_CHECKPOINT_RESTORE_POLICY_EXACT_SAME_DEVICE_BUILD;
+    import_request.expected_bytes = spin_checkpoint.payload.size();
+    fullmag_fdm_gpu_transport_checkpoint_restore_result_v1 imported{};
+    init_record(imported, kChargeSpin | kCheckpoint);
+    require(fullmag_fdm_gpu_transport_checkpoint_import_v1(&import_request, &imported) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+            "bound spin restore failed");
+
+    auto restored_binding = binding;
+    restored_binding.transport_context = restored_context.context_handle;
+    restored_binding.charge_snapshot = imported.snapshot_handle;
+    restored_binding.accepted_sequence = imported.accepted_sequence;
+    fullmag_fdm_backend *restored = fullmag_fdm_backend_create(&plan);
+    require(restored != nullptr, "bound LLG restore context creation failed");
+    set_checkpoint_identity(restored, plan.integrator);
+    const auto require_restore_ok = [&](int status, const std::string &operation) {
+        if (status == FULLMAG_FDM_OK) return;
+        const char *diagnostic = fullmag_fdm_backend_last_error(restored);
+        fail(operation + ": " + (diagnostic == nullptr ? "no diagnostic" : diagnostic));
+    };
+    require_restore_ok(fullmag_fdm_backend_llg_checkpoint_import_v4(
+                           restored, llg_checkpoint.data(), size, &llg_metadata),
+                       "bound LLG checkpoint import failed");
+    require_restore_ok(fullmag_fdm_context_bind_gpu_transport_v1(restored, &restored_binding),
+                       "restored transport binding failed");
+
+    auto restored_snapshot = snapshot;
+    restored_snapshot.snapshot_handle = imported.snapshot_handle;
+    restored_snapshot.accepted_sequence = imported.accepted_sequence;
+    uint64_t continuous_cursor = latest_telemetry_cursor(binding.transport_context);
+    uint64_t restored_cursor = latest_telemetry_cursor(restored_binding.transport_context);
+    for (int step = 0; step < 2; ++step) {
+        continuous_cursor = advance_telemetry_cursor(binding.transport_context, continuous_cursor);
+        restored_cursor = advance_telemetry_cursor(restored_binding.transport_context, restored_cursor);
+        const uint64_t continuous_hits_before = query_torque_fsal_hits(binding.transport_context);
+        const uint64_t restored_hits_before = query_torque_fsal_hits(restored_binding.transport_context);
+        const SpinAudit before_step = spin_audit(binding.transport_context);
+        fullmag_fdm_step_stats expected{}, actual{};
+        require(fullmag_fdm_backend_step(continuous, dt, &expected) == FULLMAG_FDM_OK &&
+                fullmag_fdm_backend_step(restored, dt, &actual) == FULLMAG_FDM_OK &&
+                expected.time_seconds == actual.time_seconds && expected.step == actual.step,
+                "restored bound RK4 step failed");
+        const uint64_t continuous_hits_after = query_torque_fsal_hits(binding.transport_context);
+        const uint64_t restored_hits_after = query_torque_fsal_hits(restored_binding.transport_context);
+        require(continuous_hits_after == continuous_hits_before + 1,
+                "continuous bound RK4 step did not record an FSAL torque hit");
+        require(restored_hits_after == restored_hits_before + (step == 0 ? 0 : 1),
+                "restored bound RK4 step had unexpected FSAL torque hit behavior");
+        require_warm_first_rk_stage(binding.transport_context, continuous_cursor, cell_count, true);
+        require_warm_first_rk_stage(restored_binding.transport_context, restored_cursor, cell_count, step > 0);
+        if (nonzero_seed) {
+            // The unchanged accepted endpoint already meets the tolerance at k1.
+            const SpinAudit after_step = spin_audit(binding.transport_context);
+            const uint64_t preparations =
+                (after_step.hierarchy_builds - before_step.hierarchy_builds) +
+                (after_step.hierarchy_hits - before_step.hierarchy_hits);
+            require(preparations < 5, "converged RK4 seed prepared AMG");
+        }
+        const auto left = read_llg_m(continuous, cell_count);
+        const auto right = read_llg_m(restored, cell_count);
+        require(left.size() == right.size() &&
+                std::memcmp(left.data(), right.data(), left.size() * sizeof(double)) == 0,
+                "bound RK4 restart changed magnetization bits");
+    }
+    const auto left = require_bound_spin_checkpoint(
+        binding.transport_context, snapshot, descriptor.descriptor_digest);
+    const auto right = require_bound_spin_checkpoint(
+        restored_binding.transport_context, restored_snapshot, descriptor.descriptor_digest);
+    require(std::memcmp(left.metadata.spin_digest, right.metadata.spin_digest, 32) == 0 &&
+            std::memcmp(left.metadata.warm_start_digest,
+                        right.metadata.warm_start_digest, 32) == 0,
+            "bound RK4 restart changed the committed spin state");
+    fullmag_fdm_backend_destroy(restored);
+    require(fullmag_fdm_gpu_charge_snapshot_destroy_v1(imported.snapshot_handle) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+            fullmag_fdm_gpu_transport_context_destroy_v1(restored_context.context_handle) ==
+                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK, "bound spin restore cleanup failed");
 }
 
 std::vector<fullmag_fdm_gpu_transport_spin_observation_record_v1>
@@ -916,32 +1205,36 @@ GpuResult solve_gpu(const Scenario &scenario) {
     descriptor.charge_faces_view_ptr = reinterpret_cast<uint64_t>(&views[3]);
     descriptor.spin_faces_view_ptr = reinterpret_cast<uint64_t>(&views[4]);
     descriptor.formula_ids_view_ptr = reinterpret_cast<uint64_t>(&views[5]);
-    require(fullmag_fdm_gpu_transport_static_descriptor_upload_v1(
-                created.context_handle, &descriptor) == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
-            scenario.name + ": GPU descriptor upload failed");
-    fullmag_fdm_gpu_charge_solve_request_v1 charge_request{};
-    init_record(charge_request, kCharge);
-    charge_request.context_handle = created.context_handle;
-    charge_request.solver_policy = FULLMAG_FDM_GPU_TRANSPORT_CHARGE_SOLVER_POLICY_CG_DEVICE_AMG_V1;
-    charge_request.gauge_policy =
-        FULLMAG_FDM_GPU_TRANSPORT_GAUGE_POLICY_BOUNDARY_REFERENCE_PER_COMPONENT;
-    charge_request.attempt_id = 43;
-    charge_request.stage_id = 47;
-    charge_request.source_revision = descriptor.source_revision;
-    charge_request.static_revision = descriptor.descriptor_revision;
-    charge_request.relative_tolerance = 1.0e-12;
-    charge_request.max_iterations = 1000;
-    fullmag_fdm_gpu_charge_solve_result_v1 charge_result{};
-    init_record(charge_result, kCharge);
-    require(fullmag_fdm_gpu_transport_solve_charge_v1(&charge_request, &charge_result) ==
-                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
-            scenario.name + ": GPU charge solve failed");
-    fullmag_fdm_gpu_charge_snapshot_info_v1 snapshot{};
-    init_record(snapshot, kCharge);
-    require(fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
-                created.context_handle, charge_result.provisional_generation, &snapshot) ==
-                FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
-            scenario.name + ": GPU charge snapshot accept failed");
+    const auto prepare_charge_snapshot = [&](fullmag_fdm_gpu_transport_context_handle_v1 context) {
+        require(fullmag_fdm_gpu_transport_static_descriptor_upload_v1(
+                    context, &descriptor) == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                scenario.name + ": GPU descriptor upload failed");
+        fullmag_fdm_gpu_charge_solve_request_v1 charge_request{};
+        init_record(charge_request, kCharge);
+        charge_request.context_handle = context;
+        charge_request.solver_policy = FULLMAG_FDM_GPU_TRANSPORT_CHARGE_SOLVER_POLICY_CG_DEVICE_AMG_V1;
+        charge_request.gauge_policy =
+            FULLMAG_FDM_GPU_TRANSPORT_GAUGE_POLICY_BOUNDARY_REFERENCE_PER_COMPONENT;
+        charge_request.attempt_id = 43;
+        charge_request.stage_id = 47;
+        charge_request.source_revision = descriptor.source_revision;
+        charge_request.static_revision = descriptor.descriptor_revision;
+        charge_request.relative_tolerance = 1.0e-12;
+        charge_request.max_iterations = 1000;
+        fullmag_fdm_gpu_charge_solve_result_v1 charge_result{};
+        init_record(charge_result, kCharge);
+        require(fullmag_fdm_gpu_transport_solve_charge_v1(&charge_request, &charge_result) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                scenario.name + ": GPU charge solve failed");
+        fullmag_fdm_gpu_charge_snapshot_info_v1 snapshot{};
+        init_record(snapshot, kCharge);
+        require(fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
+                    context, charge_result.provisional_generation, &snapshot) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                scenario.name + ": GPU charge snapshot accept failed");
+        return snapshot;
+    };
+    auto snapshot = prepare_charge_snapshot(created.context_handle);
 
     std::vector<double> magnetization(3 * cells(scenario));
     for (uint64_t cell = 0; cell < cells(scenario); ++cell)
@@ -1097,7 +1390,7 @@ GpuResult solve_gpu(const Scenario &scenario) {
                         FULLMAG_FDM_ERR_CUDA,
                     scenario.name + ": " + label + " failure was accepted");
             const auto failed_receipt = query_execution_receipt(llg, scenario.name);
-            require((failed_receipt.device_operator_mask &
+            require((failed_receipt.executed_device_operator_mask &
                          FULLMAG_FDM_OPERATOR_GPU_TRANSPORT) == 0,
                     scenario.name + ": " + label +
                         " failure published executed GPU transport");
@@ -1193,9 +1486,12 @@ GpuResult solve_gpu(const Scenario &scenario) {
                 scenario.name + ": in-flight hold release failed");
         held_step.join();
         require(held_step_status == FULLMAG_FDM_OK,
-                scenario.name + ": held transport step did not finish after release");
+                scenario.name + ": held transport step did not finish after release: " +
+                    (fullmag_fdm_backend_last_error(llg) == nullptr
+                        ? std::string("no diagnostic")
+                        : std::string(fullmag_fdm_backend_last_error(llg))));
         const auto successful_receipt = query_execution_receipt(llg, scenario.name);
-        require((successful_receipt.device_operator_mask &
+        require((successful_receipt.executed_device_operator_mask &
                      FULLMAG_FDM_OPERATOR_GPU_TRANSPORT) != 0,
                 scenario.name + ": successful transport step did not commit execution");
         require(fullmag_fdm_context_unbind_gpu_transport_v1(llg) ==
@@ -1367,10 +1663,35 @@ GpuResult solve_gpu(const Scenario &scenario) {
 
         llg_plan.integrator = FULLMAG_FDM_INTEGRATOR_RK23;
         llg_plan.adaptive_max_error = 1.0e-8;
+        llg_plan.adaptive_dt_min = 1.0e-22;
         fullmag_fdm_backend *rk23_llg = fullmag_fdm_backend_create(&llg_plan);
         require(rk23_llg != nullptr &&
                     fullmag_fdm_backend_last_error(rk23_llg) == nullptr,
                 scenario.name + ": bound RK23 LLG context create failed");
+        struct BindFromInterruptPoll {
+            fullmag_fdm_backend *backend;
+            const fullmag_fdm_gpu_transport_llg_binding_v1 *binding;
+            int status = FULLMAG_FDM_OK;
+        } attempted_bind{rk23_llg, &binding};
+        const auto poll_and_bind = [](void *data) {
+            auto &attempt = *static_cast<BindFromInterruptPoll *>(data);
+            attempt.status = fullmag_fdm_context_bind_gpu_transport_v1(
+                attempt.backend, attempt.binding);
+            return 1;
+        };
+        require(fullmag_fdm_backend_set_interrupt_poll(rk23_llg, poll_and_bind,
+                                                      &attempted_bind) == FULLMAG_FDM_OK,
+                scenario.name + ": adaptive preflight interrupt setup failed");
+        fullmag_fdm_adaptive_batch_step_v1 interrupted_step{};
+        uint32_t interrupted_count = 0;
+        require(fullmag_fdm_backend_step_adaptive_batch_v1(
+                    rk23_llg, 1.0e-18, 2.0e-18, 1, &interrupted_step, 1,
+                    &interrupted_count) == FULLMAG_FDM_ERR_INTERRUPTED &&
+                    interrupted_count == 0 && attempted_bind.status == FULLMAG_FDM_ERR_INVALID,
+                scenario.name + ": adaptive preflight allowed reentrant transport binding");
+        require(fullmag_fdm_backend_set_interrupt_poll(rk23_llg, nullptr, nullptr) ==
+                    FULLMAG_FDM_OK,
+                scenario.name + ": adaptive preflight interrupt cleanup failed");
         require(fullmag_fdm_context_bind_gpu_transport_v1(rk23_llg, &binding) ==
                     FULLMAG_FDM_OK,
                 scenario.name + ": public RK23 transport binding failed");
@@ -1408,8 +1729,28 @@ GpuResult solve_gpu(const Scenario &scenario) {
                 scenario.name + ": RK23 owner could not release claim");
         fullmag_fdm_backend_destroy(rk23_llg);
 
+        // Independent LLG owners need complete telemetry from their transport
+        // context. Start each scenario before its ring buffer can wrap.
+        const auto reset_transport = [&] {
+            require(fullmag_fdm_gpu_charge_snapshot_destroy_v1(snapshot.snapshot_handle) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    fullmag_fdm_gpu_transport_context_destroy_v1(created.context_handle) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    scenario.name + ": retiring the test transport context failed");
+            created = {};
+            init_record(created, create_features);
+            require(fullmag_fdm_gpu_transport_context_create_v1(&create, &created) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    scenario.name + ": creating a fresh test transport context failed");
+            snapshot = prepare_charge_snapshot(created.context_handle);
+            binding.transport_context = created.context_handle;
+            binding.charge_snapshot = snapshot.snapshot_handle;
+            binding.accepted_sequence = snapshot.accepted_sequence;
+        };
+        reset_transport();
         llg_plan.integrator = FULLMAG_FDM_INTEGRATOR_RK4;
         llg_plan.adaptive_max_error = 0.0;
+        llg_plan.adaptive_dt_min = 0.0;
         fullmag_fdm_backend *rk4_llg = fullmag_fdm_backend_create(&llg_plan);
         require(rk4_llg != nullptr &&
                     fullmag_fdm_backend_last_error(rk4_llg) == nullptr,
@@ -1543,6 +1884,171 @@ GpuResult solve_gpu(const Scenario &scenario) {
                     FULLMAG_FDM_ERR_INVALID,
                 scenario.name + ": public unbind accepted a missing/zero claim");
         fullmag_fdm_backend_destroy(second_llg);
+
+        reset_transport();
+        rk4_llg = fullmag_fdm_backend_create(&llg_plan);
+        require(rk4_llg != nullptr &&
+                    fullmag_fdm_context_bind_gpu_transport_v1(rk4_llg, &binding) ==
+                        FULLMAG_FDM_OK &&
+                    fullmag_fdm_backend_step(rk4_llg, 1.0e-18, &llg_stats) ==
+                        FULLMAG_FDM_OK,
+                scenario.name + ": checkpoint prefix step failed");
+        const bool nonzero_seed = std::any_of(
+            rk4_fresh_mu.begin(), rk4_fresh_mu.end(),
+            [](double component) { return component != 0.0; });
+        verify_bound_rk4_checkpoint_continuation(
+            rk4_llg, llg_plan, create, descriptor, binding, snapshot, cells(scenario),
+            nonzero_seed);
+        fullmag_fdm_backend_destroy(rk4_llg);
+
+        // Verify Opt 2 FSAL stage-5 -> stage-1 torque reuse: exact bit parity,
+        // rebind invalidation, upload_magnetization invalidation (both FSAL
+        // and accepted warm seed), and rollback/retry invalidation.
+        {
+            constexpr double fsal_dt = 1.0e-18;
+            reset_transport();
+            fullmag_fdm_backend *fsal_llg = fullmag_fdm_backend_create(&llg_plan);
+            require(fsal_llg != nullptr &&
+                        fullmag_fdm_context_bind_gpu_transport_v1(fsal_llg, &binding) ==
+                            FULLMAG_FDM_OK,
+                    scenario.name + ": FSAL RK4 setup failed");
+            uint64_t fsal_cursor = latest_telemetry_cursor(created.context_handle);
+            require(fullmag_fdm_backend_step(fsal_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 0,
+                    scenario.name + ": cold RK4 step 1 unexpectedly hit FSAL");
+            fsal_cursor = advance_telemetry_cursor(created.context_handle, fsal_cursor);
+            require(fullmag_fdm_backend_step(fsal_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 1,
+                    scenario.name + ": warm RK4 step 2 did not hit FSAL");
+            require_warm_first_rk_stage(
+                created.context_handle, fsal_cursor, cells(scenario), true);
+            const std::vector<double> fsal_step2_m =
+                read_llg_m(fsal_llg, cells(scenario));
+            const std::vector<double> fsal_step2_mu = readback(
+                created.context_handle, snapshot,
+                FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_MU_S,
+                3 * cells(scenario));
+            const std::vector<double> fsal_step2_torque = readback(
+                created.context_handle, snapshot,
+                FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_TORQUE_STT,
+                3 * cells(scenario));
+            require(fullmag_fdm_context_unbind_gpu_transport_v1(fsal_llg) ==
+                        FULLMAG_FDM_OK,
+                    scenario.name + ": FSAL RK4 unbind failed");
+            fullmag_fdm_backend_destroy(fsal_llg);
+
+            reset_transport();
+            fullmag_fdm_backend *ref_llg = fullmag_fdm_backend_create(&llg_plan);
+            require(ref_llg != nullptr &&
+                        fullmag_fdm_context_bind_gpu_transport_v1(ref_llg, &binding) ==
+                            FULLMAG_FDM_OK,
+                    scenario.name + ": FSAL reference RK4 setup failed");
+            uint64_t ref_cursor = latest_telemetry_cursor(created.context_handle);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 0,
+                    scenario.name + ": FSAL reference step 1 failed");
+            // Unbind + rebind must invalidate cached FSAL torque.
+            require(fullmag_fdm_context_unbind_gpu_transport_v1(ref_llg) ==
+                        FULLMAG_FDM_OK &&
+                        fullmag_fdm_context_bind_gpu_transport_v1(ref_llg, &binding) ==
+                            FULLMAG_FDM_OK,
+                    scenario.name + ": FSAL rebind invalidation setup failed");
+            ref_cursor = advance_telemetry_cursor(created.context_handle, ref_cursor);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 0,
+                    scenario.name + ": rebind did not invalidate FSAL torque");
+            require_warm_first_rk_stage(
+                created.context_handle, ref_cursor, cells(scenario), false);
+            require_vectors_identical(
+                scenario.name + ": FSAL vs rebind step 2 m",
+                fsal_step2_m, read_llg_m(ref_llg, cells(scenario)));
+            require_vectors_identical(
+                scenario.name + ": FSAL vs rebind step 2 mu_s",
+                fsal_step2_mu,
+                readback(created.context_handle, snapshot,
+                         FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_MU_S,
+                         3 * cells(scenario)));
+            require_vectors_identical(
+                scenario.name + ": FSAL vs rebind step 2 torque",
+                fsal_step2_torque,
+                readback(created.context_handle, snapshot,
+                         FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_TORQUE_STT,
+                         3 * cells(scenario)));
+
+            // Step 3 must resume FSAL after the transient rebind miss.
+            ref_cursor = advance_telemetry_cursor(created.context_handle, ref_cursor);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 1,
+                    scenario.name + ": FSAL did not resume after rebind");
+            require_warm_first_rk_stage(
+                created.context_handle, ref_cursor, cells(scenario), true);
+
+            // Magnetization upload while bound must invalidate BOTH FSAL torque
+            // AND the stale accepted spin seed via accepted_state_revision.
+            std::vector<double> rotated_m(3 * cells(scenario), 0.0);
+            for (uint64_t cell = 0; cell < cells(scenario); ++cell) {
+                rotated_m[3 * cell + 0] = 0.6;
+                rotated_m[3 * cell + 1] = 0.0;
+                rotated_m[3 * cell + 2] = 0.8;
+            }
+            require(fullmag_fdm_backend_upload_magnetization_f64(
+                        ref_llg, rotated_m.data(), rotated_m.size()) ==
+                        FULLMAG_FDM_OK,
+                    scenario.name + ": bound magnetization upload failed");
+            ref_cursor = advance_telemetry_cursor(created.context_handle, ref_cursor);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 1,
+                    scenario.name + ": magnetization upload did not invalidate FSAL");
+            require_cold_first_rk_stage(
+                created.context_handle, ref_cursor, cells(scenario));
+
+            // Step 5 resumes FSAL on the newly committed rotated state.
+            ref_cursor = advance_telemetry_cursor(created.context_handle, ref_cursor);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 2,
+                    scenario.name + ": FSAL did not resume after magnetization upload");
+            require_warm_first_rk_stage(
+                created.context_handle, ref_cursor, cells(scenario), true);
+
+            // Late-stage rollback on attempt 6 must invalidate FSAL so the
+            // retry on attempt 7 misses FSAL and falls back to the accepted seed.
+            require(fullmag_fdm_gpu_transport_test_fail_llg_stage_v1(
+                        created.context_handle, 6, 5) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    scenario.name + ": FSAL rollback failure injection failed");
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_ERR_CUDA &&
+                        query_torque_fsal_hits(created.context_handle) == 3,
+                    scenario.name + ": FSAL rollback attempt did not fail as injected");
+            ref_cursor = advance_telemetry_cursor(created.context_handle, ref_cursor);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 3,
+                    scenario.name + ": rollback did not invalidate FSAL on retry");
+            require_warm_first_rk_stage(
+                created.context_handle, ref_cursor, cells(scenario), false);
+
+            // Step 8 resumes FSAL after the clean retry commit.
+            ref_cursor = advance_telemetry_cursor(created.context_handle, ref_cursor);
+            require(fullmag_fdm_backend_step(ref_llg, fsal_dt, &llg_stats) ==
+                        FULLMAG_FDM_OK &&
+                        query_torque_fsal_hits(created.context_handle) == 4,
+                    scenario.name + ": FSAL did not resume after retry commit");
+            require_warm_first_rk_stage(
+                created.context_handle, ref_cursor, cells(scenario), true);
+
+            require(fullmag_fdm_context_unbind_gpu_transport_v1(ref_llg) ==
+                        FULLMAG_FDM_OK,
+                    scenario.name + ": FSAL reference RK4 unbind failed");
+            fullmag_fdm_backend_destroy(ref_llg);
+        }
     }
     (void)cudaFree(m_device);
     (void)cudaFree(torque_device);
@@ -1838,6 +2344,566 @@ Scenario unsorted_interfaces() {
     return scenario;
 }
 
+void verify_opt4_zline_preconditioner_audit() {
+    namespace sp = fullmag::fdm::gpu::transport::spin::sparse;
+    constexpr uint64_t nx = 16, ny = 8, nz = 7;
+    constexpr uint64_t plane = nx * ny;
+    constexpr uint64_t cells = plane * nz;
+    constexpr uint64_t unknowns = 3 * cells;
+    constexpr double dx = 6.25e-9, dy = 6.25e-9, dz = 0.85e-9;
+    constexpr double w_sigma = 1.0 / 170.0e-8;
+    constexpr double fm_sigma = 1.0 / 168.0e-8;
+    constexpr double w_lsf = 2.1e-9;
+    constexpr double fm_lsf = 5.0e-9, fm_lj = 1.0e-9, fm_lphi = 1.0e-9;
+    constexpr double g_up = 2.5e14, g_down = 2.5e14, g_r = 3.9e14, g_i = 0.0;
+
+    std::vector<uint8_t> h_active(cells, 1u);
+    std::vector<double> h_sigma(cells, w_sigma);
+    std::vector<double> h_local(9 * cells, 0.0);
+    std::vector<double> h_rhs(unknowns, 0.0);
+    std::vector<double> h_sol(unknowns, 0.0);
+    std::vector<std::array<double, 3>> m_field(cells, {0.0, 0.0, 0.0});
+
+    for (uint64_t z = 0; z < nz; ++z) {
+        for (uint64_t y = 0; y < ny; ++y) {
+            for (uint64_t x = 0; x < nx; ++x) {
+                const uint64_t c = x + nx * (y + ny * z);
+                const bool is_fm = z >= 5;
+                const double sig = is_fm ? fm_sigma : w_sigma;
+                h_sigma[c] = sig;
+                const double sf = is_fm
+                    ? sig / (2.0 * fm_lsf * fm_lsf)
+                    : sig / (2.0 * w_lsf * w_lsf);
+                if (!is_fm) {
+                    h_local[0 * cells + c] = sf;
+                    h_local[4 * cells + c] = sf;
+                    h_local[8 * cells + c] = sf;
+                    // SHE injection along y-polarized spin at z=4.
+                    if (z == 4) h_rhs[1 * cells + c] = 1.0e20;
+                } else {
+                    const double theta = 0.35 + 0.08 * static_cast<double>(x) +
+                                         0.11 * static_cast<double>(y) +
+                                         0.2 * static_cast<double>(z - 5);
+                    const double phi = 0.25 + 0.13 * (static_cast<double>(x) -
+                                                      static_cast<double>(y));
+                    const double m[3]{
+                        std::sin(theta) * std::cos(phi),
+                        std::sin(theta) * std::sin(phi),
+                        std::cos(theta)};
+                    m_field[c] = {m[0], m[1], m[2]};
+                    const double ex = sig / (2.0 * fm_lj * fm_lj);
+                    const double dp = sig / (2.0 * fm_lphi * fm_lphi);
+                    const double cross[9]{0.0, m[2], -m[1], -m[2], 0.0, m[0], m[1], -m[0], 0.0};
+                    for (uint32_t r = 0; r < 3; ++r)
+                        for (uint32_t col = 0; col < 3; ++col)
+                            h_local[(r * 3 + col) * cells + c] =
+                                (r == col ? sf + dp : 0.0) - dp * m[r] * m[col] +
+                                ex * cross[r * 3 + col];
+                }
+            }
+        }
+    }
+
+    // Build exact z=4 <-> z=5 mixing-conductance CSR interface blocks.
+    const uint64_t interface_nonzeros = 4 * plane;
+    std::vector<uint64_t> h_row_offsets(cells + 1, 0);
+    for (uint64_t xy = 0; xy < plane; ++xy) {
+        h_row_offsets[4 * plane + xy + 1] = 2;
+        h_row_offsets[5 * plane + xy + 1] = 2;
+    }
+    for (uint64_t c = 0; c < cells; ++c) h_row_offsets[c + 1] += h_row_offsets[c];
+    std::vector<uint32_t> h_cols(interface_nonzeros, 0);
+    std::vector<double> h_iblocks(9 * interface_nonzeros, 0.0);
+    const double base_gz = 0.5 * (2.0 * w_sigma * fm_sigma / (w_sigma + fm_sigma)) / (dz * dz);
+    const double scale = 1.0 / dz;
+    const double gl = 0.5 * (g_up + g_down);
+    for (uint64_t xy = 0; xy < plane; ++xy) {
+        const uint64_t ncell = 4 * plane + xy;
+        const uint64_t pcell = 5 * plane + xy;
+        const auto &m = m_field[pcell];
+        const uint64_t entries[4] = {
+            h_row_offsets[ncell], h_row_offsets[ncell] + 1,
+            h_row_offsets[pcell], h_row_offsets[pcell] + 1};
+        const uint32_t cols[4] = {
+            static_cast<uint32_t>(ncell), static_cast<uint32_t>(pcell),
+            static_cast<uint32_t>(pcell), static_cast<uint32_t>(ncell)};
+        const bool is_self[4] = {true, false, true, false};
+        const bool is_from[4] = {true, true, false, false};
+        for (uint32_t e = 0; e < 4; ++e) {
+            h_cols[entries[e]] = cols[e];
+            for (uint32_t r = 0; r < 3; ++r) {
+                for (uint32_t col = 0; col < 3; ++col) {
+                    const double longitudinal = gl * m[r] * m[col];
+                    const double cross =
+                        (r == 0 && col == 1) ? m[2] : (r == 0 && col == 2) ? -m[1] :
+                        (r == 1 && col == 0) ? -m[2] : (r == 1 && col == 2) ? m[0] :
+                        (r == 2 && col == 0) ? m[1] : (r == 2 && col == 1) ? -m[0] : 0.0;
+                    const double full = longitudinal +
+                        g_r * ((r == col ? 1.0 : 0.0) - m[r] * m[col]) + g_i * cross;
+                    const double mat = is_from[e] ? full : longitudinal;
+                    const double corr = (is_self[e] ? mat : -mat) * scale +
+                        ((r == col) ? (is_self[e] ? -base_gz : base_gz) : 0.0);
+                    h_iblocks[(r * 3 + col) * interface_nonzeros + entries[e]] = corr;
+                }
+            }
+        }
+    }
+
+    cudaStream_t stream = nullptr;
+    require(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess,
+            "opt4 zline audit: stream create failed");
+    uint8_t *d_active = nullptr;
+    double *d_sigma = nullptr, *d_local = nullptr, *d_rhs = nullptr, *d_sol = nullptr;
+    uint64_t *d_row_offsets = nullptr;
+    uint32_t *d_cols = nullptr;
+    double *d_iblocks = nullptr;
+    auto cleanup = [&]() {
+        (void)cudaFree(d_iblocks);
+        (void)cudaFree(d_cols);
+        (void)cudaFree(d_row_offsets);
+        (void)cudaFree(d_sol);
+        (void)cudaFree(d_rhs);
+        (void)cudaFree(d_local);
+        (void)cudaFree(d_sigma);
+        (void)cudaFree(d_active);
+        (void)cudaStreamDestroy(stream);
+    };
+    require(cudaMalloc(reinterpret_cast<void **>(&d_active), cells) == cudaSuccess &&
+            cudaMalloc(reinterpret_cast<void **>(&d_sigma), cells * sizeof(double)) == cudaSuccess &&
+            cudaMalloc(reinterpret_cast<void **>(&d_local), h_local.size() * sizeof(double)) == cudaSuccess &&
+            cudaMalloc(reinterpret_cast<void **>(&d_rhs), h_rhs.size() * sizeof(double)) == cudaSuccess &&
+            cudaMalloc(reinterpret_cast<void **>(&d_sol), h_sol.size() * sizeof(double)) == cudaSuccess &&
+            cudaMalloc(reinterpret_cast<void **>(&d_row_offsets), h_row_offsets.size() * sizeof(uint64_t)) == cudaSuccess &&
+            cudaMalloc(reinterpret_cast<void **>(&d_cols), h_cols.size() * sizeof(uint32_t)) == cudaSuccess &&
+            cudaMalloc(reinterpret_cast<void **>(&d_iblocks), h_iblocks.size() * sizeof(double)) == cudaSuccess,
+            "opt4 zline audit: device alloc failed");
+    require(cudaMemcpyAsync(d_active, h_active.data(), cells, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+            cudaMemcpyAsync(d_sigma, h_sigma.data(), cells * sizeof(double), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+            cudaMemcpyAsync(d_local, h_local.data(), h_local.size() * sizeof(double), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+            cudaMemcpyAsync(d_rhs, h_rhs.data(), h_rhs.size() * sizeof(double), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+            cudaMemsetAsync(d_sol, 0, h_sol.size() * sizeof(double), stream) == cudaSuccess &&
+            cudaMemcpyAsync(d_row_offsets, h_row_offsets.data(), h_row_offsets.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+            cudaMemcpyAsync(d_cols, h_cols.data(), h_cols.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+            cudaMemcpyAsync(d_iblocks, h_iblocks.data(), h_iblocks.size() * sizeof(double), cudaMemcpyHostToDevice, stream) == cudaSuccess,
+            "opt4 zline audit: host->device upload failed");
+
+    sp::Operator op{};
+    op.grid = {{nx, ny, nz}};
+    op.cell_size = {{dx, dy, dz}};
+    op.active = d_active;
+    op.spin_conductivity = d_sigma;
+    op.local_block_soa = d_local;
+    op.interface_row_offsets = d_row_offsets;
+    op.interface_columns = d_cols;
+    op.interface_blocks_soa = d_iblocks;
+    op.interface_nonzeros = interface_nonzeros;
+    op.rhs_soa = d_rhs;
+    op.solution_soa = d_sol;
+    op.operator_revision = 401;
+    op.resolved_device_budget_bytes = UINT64_C(512) * 1024 * 1024;
+
+    sp::HierarchyCache hierarchy{};
+    sp::Workspace workspace{};
+    sp::BuildMetrics build{};
+    require(sp::prepare(op, stream, &hierarchy, &workspace, &build) == 0,
+            "opt4 zline audit: sparse::prepare failed");
+
+    sp::PreconditionerAuditMetrics audit{};
+    require(sp::audit_preconditioner(op, stream, hierarchy, workspace, &audit) == 0,
+            "opt4 zline audit: sparse::audit_preconditioner failed");
+    require(audit.additive_relative_error <= 2.0e-12 &&
+            audit.homogeneity_relative_error <= 2.0e-12 &&
+            audit.repeat_relative_error == 0.0 &&
+            std::isfinite(audit.energy) && audit.energy > 0.0,
+            "opt4 zline audit: Z-line AMG preconditioner failed linearity/determinism/energy audit");
+
+    sp::SolveMetrics solve{};
+    require(sp::solve(op, stream, hierarchy, workspace, 1.0e-10, 100, &solve) == 0 &&
+            solve.reason == sp::ConvergenceReason::converged &&
+            solve.relative_residual <= 1.0e-10 &&
+            solve.iterations <= 12,
+            "opt4 zline audit: anisotropic 16x8x7 mixing bilayer did not converge tightly in <= 12 Z-line GMRES iters");
+    std::printf("Opt4 Z-line 16x8x7 bilayer audit PASS: iters=%llu res=%.2e add=%.2e hom=%.2e rep=%.2e\n",
+                static_cast<unsigned long long>(solve.iterations), solve.relative_residual,
+                audit.additive_relative_error, audit.homogeneity_relative_error,
+                audit.repeat_relative_error);
+
+    sp::release(&workspace);
+    sp::release(&hierarchy);
+    cleanup();
+}
+
+void verify_opt4_static_assembly_skip_and_invalidation() {
+    // 2-material 4x4x7 beta-W/CoFeB bilayer with z=4<->5 mixing interface:
+    // verifies static beta-W + static RHS skip matches fresh full assembly
+    // across rotated m, invalidates cleanly on charge-voltage update, handles
+    // G_up != G_down + polarization != 0, and still rejects non-magnetic NaN.
+    int device = -1;
+    require(cudaGetDevice(&device) == cudaSuccess, "opt4 static skip: CUDA device required");
+    constexpr uint64_t nx = 4, ny = 4, nz = 7;
+    constexpr uint64_t plane = nx * ny;
+    constexpr uint64_t total_cells = plane * nz;
+    constexpr double dx = 6.25e-9, dy = 6.25e-9, dz = 0.85e-9;
+
+    auto run_bilayer_sequence = [&](bool with_interfaces, double g_up, double g_down,
+                                    double polarization, double voltage,
+                                    bool fresh_second_context, bool inject_beta_w_nan,
+                                    bool test_charge_snapshot_switch) {
+        const uint64_t mixing_flag =
+            with_interfaces ? FULLMAG_FDM_GPU_TRANSPORT_FEATURE_MIXING_V2 : 0;
+        const uint64_t create_feats = kChargeSpin | kReadback | mixing_flag;
+        const uint64_t desc_feats = kChargeSpin | mixing_flag;
+        auto make_ctx = [&]() {
+            fullmag_fdm_gpu_transport_context_create_request_v1 req{};
+            init_record(req, create_feats);
+            req.device_ordinal = device;
+            req.precision = FULLMAG_FDM_GPU_TRANSPORT_PRECISION_DOUBLE;
+            req.strict_residency = FULLMAG_FDM_GPU_TRANSPORT_BOOL_TRUE;
+            req.deterministic = FULLMAG_FDM_GPU_TRANSPORT_BOOL_TRUE;
+            req.stream_policy =
+                FULLMAG_FDM_GPU_TRANSPORT_STREAM_POLICY_CONTEXT_OWNED_SINGLE_STREAM;
+            req.allocator_limit = 128ULL * 1024ULL * 1024ULL;
+            req.workspace_limit = 128ULL * 1024ULL * 1024ULL;
+            req.requested_device_features = create_feats;
+            fullmag_fdm_gpu_transport_context_create_result_v1 res{};
+            init_record(res, create_feats);
+            require(fullmag_fdm_gpu_transport_context_create_v1(&req, &res) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: context create failed");
+            return res.context_handle;
+        };
+
+        auto upload_and_charge = [&](fullmag_fdm_gpu_transport_context_handle_v1 ctx,
+                                     double left_voltage, uint64_t rev) {
+            std::vector<fullmag_fdm_gpu_transport_spin_cell_v1> cell_recs(total_cells);
+            for (uint64_t z = 0; z < nz; ++z) {
+                for (uint64_t xy = 0; xy < plane; ++xy) {
+                    const uint64_t c = z * plane + xy;
+                    auto &r = cell_recs[c];
+                    init_record(r, kCharge);
+                    r.active = r.conductor = r.spin_active = 1;
+                    r.torque_target = z >= 5 ? 1 : 0;
+                    r.material_index = z >= 5 ? 2u : 1u;
+                    r.region_id = z >= 5 ? 2u : 1u;
+                    r.saturation_magnetization = z >= 5 ? 5.21e5 : 0.0;
+                }
+            }
+            fullmag_fdm_gpu_transport_spin_material_v1 mats[2]{};
+            init_record(mats[0], kCharge);
+            mats[0].material_index = 1;
+            mats[0].conductivity = 1.0 / 170.0e-8;
+            mats[0].spin_conductivity = 1.0 / 170.0e-8;
+            mats[0].polarization = 0.0;
+            mats[0].spin_hall_angle = -0.21;
+            mats[0].spin_flip_length = 2.1e-9;
+            mats[0].exchange_length = 0.0;
+            mats[0].dephasing_length = 0.0;
+            mats[0].material_revision = rev;
+            mats[0].spin_revision = rev;
+            init_record(mats[1], kCharge);
+            mats[1].material_index = 2;
+            mats[1].conductivity = 1.0 / 168.0e-8;
+            mats[1].spin_conductivity = 1.0 / 168.0e-8;
+            mats[1].polarization = polarization;
+            mats[1].spin_hall_angle = 0.0;
+            mats[1].spin_flip_length = 5.0e-9;
+            mats[1].exchange_length = 1.0e-9;
+            mats[1].dephasing_length = 1.0e-9;
+            mats[1].material_revision = rev;
+            mats[1].spin_revision = rev;
+
+            Scenario sc{};
+            sc.nx = nx; sc.ny = ny; sc.nz = nz;
+            sc.dx = dx; sc.dy = dy; sc.dz = dz;
+            sc.left_voltage = left_voltage;
+            sc.right_voltage = 0.0;
+            std::vector<fullmag_fdm_gpu_transport_spin_interface_v1> ifaces;
+            if (with_interfaces) {
+                ifaces.reserve(plane);
+                for (uint64_t xy = 0; xy < plane; ++xy) {
+                    InterfaceSpec spec{};
+                    spec.kind = FULLMAG_FDM_GPU_TRANSPORT_SPIN_INTERFACE_MIXING_CONDUCTANCE_V2;
+                    spec.axis = 2;
+                    spec.negative_cell = 4 * plane + xy;
+                    spec.positive_cell = 5 * plane + xy;
+                    spec.from_cell = 4 * plane + xy;
+                    spec.to_cell = 5 * plane + xy;
+                    spec.g_up = g_up;
+                    spec.g_down = g_down;
+                    spec.g_r = 3.9e14;
+                    spec.g_i = 0.0;
+                    spec.magnetization = {0.0, 0.0, 1.0};
+                    spec.source_id = 1000 + xy;
+                    spec.topology_id = 2000 + xy;
+                    ifaces.push_back(gpu_interface(sc, spec));
+                }
+            }
+            std::vector<fullmag_fdm_gpu_transport_charge_face_v1> cfaces;
+            std::vector<fullmag_fdm_gpu_transport_spin_boundary_face_v1> sfaces;
+            append_external_faces(sc, cfaces, sfaces);
+            fullmag_fdm_gpu_transport_formula_ids_v1 formula{};
+            init_record(formula, kCharge);
+            formula.formula_id = FULLMAG_FDM_GPU_TRANSPORT_CHARGE_FORMULA_OHMIC_FV_V1;
+            formula.operator_id = FULLMAG_FDM_GPU_TRANSPORT_CHARGE_OPERATOR_CONSERVATIVE_FV_V1;
+            formula.engine_id = FULLMAG_FDM_GPU_TRANSPORT_CHARGE_ENGINE_CG_DEVICE_AMG_V1;
+            formula.residual_id = FULLMAG_FDM_GPU_TRANSPORT_CHARGE_RESIDUAL_FIXED_TREE_FP64_V1;
+            formula.operator_revision = 23;
+            formula.spin_formula_id = FULLMAG_FDM_GPU_TRANSPORT_SPIN_FORMULA_ONE_WAY_FULLMAG_V1;
+            formula.spin_operator_id = FULLMAG_FDM_GPU_TRANSPORT_SPIN_OPERATOR_FV_UPWIND_V1;
+            formula.electric_reconstruction_id =
+                FULLMAG_FDM_GPU_TRANSPORT_ELECTRIC_RECONSTRUCTION_EXACT_FACE_CURRENT_V1;
+            formula.interface_formula_id =
+                FULLMAG_FDM_GPU_TRANSPORT_INTERFACE_FORMULA_MAGNETOELECTRONIC_FULLMAG_V2;
+            formula.torque_operator_id =
+                FULLMAG_FDM_GPU_TRANSPORT_TORQUE_OPERATOR_CELL_SURFACE_BALANCE_V1;
+            formula.spin_engine_id = FULLMAG_FDM_GPU_TRANSPORT_SPIN_ENGINE_BLOCK_GMRES_CUDA_V1;
+            formula.preconditioner_id =
+                FULLMAG_FDM_GPU_TRANSPORT_SPIN_PRECONDITIONER_COMPONENT_AMG_BLOCK_JACOBI_V1;
+            formula.spin_residual_id = FULLMAG_FDM_GPU_TRANSPORT_SPIN_RESIDUAL_INTEGRATED_L2_V1;
+            formula.local_residual_id = FULLMAG_FDM_GPU_TRANSPORT_SPIN_LOCAL_RESIDUAL_FV_V1;
+            formula.spin_operator_revision = 29;
+            formula.preconditioner_revision = 31;
+            formula.gamma_e = 1.76085963023e11;
+            formula.gmres_restart = 50;
+
+            std::array<fullmag_fdm_gpu_transport_buffer_view_v1, 6> views{{
+                host_view(cell_recs.data(), cell_recs.size(), sizeof(cell_recs[0])),
+                host_view(mats, 2, sizeof(mats[0])),
+                host_view(ifaces.data(), ifaces.size(),
+                          sizeof(fullmag_fdm_gpu_transport_spin_interface_v1)),
+                host_view(cfaces.data(), cfaces.size(), sizeof(cfaces[0])),
+                host_view(sfaces.data(), sfaces.size(), sizeof(sfaces[0])),
+                host_view(&formula, 1, sizeof(formula)),
+            }};
+            fullmag_fdm_gpu_transport_static_descriptor_v1 desc{};
+            init_record(desc, desc_feats);
+            desc.grid[0] = nx; desc.grid[1] = ny; desc.grid[2] = nz;
+            desc.cell_size[0] = dx; desc.cell_size[1] = dy; desc.cell_size[2] = dz;
+            desc.descriptor_revision = rev;
+            desc.source_revision = rev;
+            std::fill(std::begin(desc.descriptor_digest), std::end(desc.descriptor_digest),
+                      static_cast<uint8_t>(0x50 + rev));
+            desc.masks_view_ptr = reinterpret_cast<uint64_t>(&views[0]);
+            desc.materials_view_ptr = reinterpret_cast<uint64_t>(&views[1]);
+            desc.interfaces_view_ptr = reinterpret_cast<uint64_t>(&views[2]);
+            desc.charge_faces_view_ptr = reinterpret_cast<uint64_t>(&views[3]);
+            desc.spin_faces_view_ptr = reinterpret_cast<uint64_t>(&views[4]);
+            desc.formula_ids_view_ptr = reinterpret_cast<uint64_t>(&views[5]);
+            require(fullmag_fdm_gpu_transport_static_descriptor_upload_v1(ctx, &desc) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: descriptor upload failed");
+            fullmag_fdm_gpu_charge_solve_request_v1 creq{};
+            init_record(creq, kCharge);
+            creq.context_handle = ctx;
+            creq.solver_policy = FULLMAG_FDM_GPU_TRANSPORT_CHARGE_SOLVER_POLICY_CG_DEVICE_AMG_V1;
+            creq.gauge_policy =
+                FULLMAG_FDM_GPU_TRANSPORT_GAUGE_POLICY_BOUNDARY_REFERENCE_PER_COMPONENT;
+            creq.attempt_id = rev; creq.stage_id = 1;
+            creq.source_revision = rev; creq.static_revision = rev;
+            creq.relative_tolerance = 1.0e-12; creq.max_iterations = 1000;
+            fullmag_fdm_gpu_charge_solve_result_v1 cres{};
+            init_record(cres, kCharge);
+            require(fullmag_fdm_gpu_transport_solve_charge_v1(&creq, &cres) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: charge solve failed");
+            fullmag_fdm_gpu_charge_snapshot_info_v1 snap{};
+            init_record(snap, kCharge);
+            require(fullmag_fdm_gpu_transport_accept_charge_snapshot_v1(
+                        ctx, cres.provisional_generation, &snap) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: charge accept failed");
+            return snap;
+        };
+
+        auto make_m = [&](double angle_offset, bool with_beta_w_nan) {
+            std::vector<double> m(3 * total_cells, 0.0);
+            for (uint64_t z = 5; z < nz; ++z) {
+                for (uint64_t xy = 0; xy < plane; ++xy) {
+                    const uint64_t c = z * plane + xy;
+                    const double th = 0.4 + angle_offset + 0.05 * static_cast<double>(xy % nx);
+                    const double ph = 0.3 - 0.5 * angle_offset + 0.07 * static_cast<double>(xy / nx);
+                    m[0 * total_cells + c] = std::sin(th) * std::cos(ph);
+                    m[1 * total_cells + c] = std::sin(th) * std::sin(ph);
+                    m[2 * total_cells + c] = std::cos(th);
+                }
+            }
+            if (with_beta_w_nan) {
+                m[0 * total_cells + 2 * plane + 3] = std::numeric_limits<double>::quiet_NaN();
+            }
+            return m;
+        };
+
+        auto run_spin = [&](fullmag_fdm_gpu_transport_context_handle_v1 ctx,
+                            const fullmag_fdm_gpu_charge_snapshot_info_v1 &snap,
+                            uint64_t rev, uint64_t stage_id, const std::vector<double> &m_host,
+                            uint32_t *out_status, std::vector<double> *out_mu,
+                            std::vector<double> *out_torque) {
+            double *m_dev = nullptr, *t_dev = nullptr;
+            require(cudaMalloc(reinterpret_cast<void **>(&m_dev), m_host.size() * sizeof(double)) == cudaSuccess &&
+                    cudaMalloc(reinterpret_cast<void **>(&t_dev), m_host.size() * sizeof(double)) == cudaSuccess,
+                    "opt4 static skip: m/torque alloc failed");
+            require(cudaMemcpy(m_dev, m_host.data(), m_host.size() * sizeof(double),
+                               cudaMemcpyHostToDevice) == cudaSuccess &&
+                    cudaMemset(t_dev, 0, m_host.size() * sizeof(double)) == cudaSuccess,
+                    "opt4 static skip: m upload failed");
+            auto mv = device_view(m_dev, m_host.size(),
+                                  FULLMAG_FDM_GPU_TRANSPORT_POINTER_SPACE_DEVICE_READ_ONLY);
+            auto tv = device_view(t_dev, m_host.size(),
+                                  FULLMAG_FDM_GPU_TRANSPORT_POINTER_SPACE_DEVICE_WRITE_ONLY);
+            fullmag_fdm_gpu_steady_spin_solve_request_v1 sreq{};
+            init_record(sreq, kChargeSpin);
+            sreq.context_handle = ctx;
+            sreq.snapshot_handle = snap.snapshot_handle;
+            sreq.accepted_sequence = snap.accepted_sequence;
+            sreq.m_stage_view_ptr = reinterpret_cast<uint64_t>(&mv);
+            sreq.torque_view_ptr = reinterpret_cast<uint64_t>(&tv);
+            sreq.solver_policy =
+                FULLMAG_FDM_GPU_TRANSPORT_SPIN_SOLVER_POLICY_RESTARTED_GMRES_COMPONENT_AMG_V1;
+            sreq.attempt_id = stage_id;
+            sreq.stage_id = stage_id;
+            sreq.source_revision = rev;
+            sreq.operator_revision = 29;
+            sreq.relative_tolerance = 1.0e-11;
+            sreq.max_iterations = 500;
+            fullmag_fdm_gpu_steady_spin_solve_result_v1 sres{};
+            init_record(sres, kChargeSpin);
+            const uint32_t st = fullmag_fdm_gpu_transport_solve_steady_spin_v1(&sreq, &sres);
+            if (out_status != nullptr) *out_status = st;
+            if (st == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK) {
+                require(sres.reason == FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_CONVERGED,
+                        "opt4 static skip: spin solve did not converge");
+                if (out_mu != nullptr) {
+                    *out_mu = readback(ctx, snap,
+                                       FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_MU_S,
+                                       3 * total_cells);
+                }
+                if (out_torque != nullptr) {
+                    *out_torque = readback(ctx, snap,
+                                           FULLMAG_FDM_GPU_TRANSPORT_ARTIFACT_FIELD_TORQUE_STT,
+                                           3 * total_cells);
+                }
+            }
+            (void)cudaFree(t_dev);
+            (void)cudaFree(m_dev);
+        };
+
+        auto ctx1 = make_ctx();
+        auto snap1 = upload_and_charge(ctx1, voltage, 100);
+        uint32_t st1 = 0;
+        std::vector<double> mu1, tq1;
+        run_spin(ctx1, snap1, 100, 1, make_m(0.0, false), &st1, &mu1, &tq1);
+        require(st1 == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK, "opt4 static skip: stage 1 failed");
+
+        // Stage 2: rotated m on SAME context (hits static skip when g_up==g_down && pol==0).
+        uint32_t st2 = 0;
+        std::vector<double> mu2, tq2;
+        run_spin(ctx1, snap1, 100, 2, make_m(0.6, false), &st2, &mu2, &tq2);
+        require(st2 == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK, "opt4 static skip: stage 2 failed");
+        double max_mu2 = 0.0;
+        for (double v : mu2) max_mu2 = std::max(max_mu2, std::abs(v));
+        require(max_mu2 > 1.0e-12, "opt4 static skip: expected nonzero mu_s");
+
+        if (fresh_second_context) {
+            auto ctx_ref = make_ctx();
+            auto snap_ref = upload_and_charge(ctx_ref, voltage, 100);
+            uint32_t st_ref = 0;
+            std::vector<double> mu_ref, tq_ref;
+            run_spin(ctx_ref, snap_ref, 100, 1, make_m(0.6, false), &st_ref, &mu_ref, &tq_ref);
+            require(st_ref == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: fresh ref solve failed");
+            for (size_t i = 0; i < mu2.size(); ++i) {
+                require_close(mu2[i], mu_ref[i], 1.0e-9,
+                              "opt4 static skip: mu_s mismatch vs fresh full assembly");
+                require_close(tq2[i], tq_ref[i], 1.0e-5,
+                              "opt4 static skip: torque mismatch vs fresh full assembly");
+            }
+            require(fullmag_fdm_gpu_charge_snapshot_destroy_v1(snap_ref.snapshot_handle) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    fullmag_fdm_gpu_transport_context_destroy_v1(ctx_ref) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: ref teardown failed");
+        }
+
+        if (inject_beta_w_nan) {
+            uint32_t st_nan = 0;
+            run_spin(ctx1, snap1, 100, 3, make_m(0.6, true), &st_nan, nullptr, nullptr);
+            require(st_nan == FULLMAG_FDM_GPU_TRANSPORT_ERROR_INVALID_DESCRIPTOR,
+                    "opt4 static skip: non-magnetic beta-W NaN was not rejected on fast path");
+            // Subsequent valid solve must still succeed and match a fresh context.
+            uint32_t st_rec = 0;
+            std::vector<double> mu_rec, tq_rec;
+            run_spin(ctx1, snap1, 100, 4, make_m(0.9, false), &st_rec, &mu_rec, &tq_rec);
+            require(st_rec == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: post-NaN recovery solve failed");
+            auto ctx_ref2 = make_ctx();
+            auto snap_ref2 = upload_and_charge(ctx_ref2, voltage, 100);
+            uint32_t st_ref2 = 0;
+            std::vector<double> mu_ref2, tq_ref2;
+            run_spin(ctx_ref2, snap_ref2, 100, 1, make_m(0.9, false), &st_ref2, &mu_ref2, &tq_ref2);
+            require(st_ref2 == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: post-NaN fresh ref failed");
+            for (size_t i = 0; i < mu_rec.size(); ++i) {
+                require_close(mu_rec[i], mu_ref2[i], 1.0e-9,
+                              "opt4 static skip: post-NaN mu_s mismatch");
+                require_close(tq_rec[i], tq_ref2[i], 1.0e-5,
+                              "opt4 static skip: post-NaN torque mismatch");
+            }
+            require(fullmag_fdm_gpu_charge_snapshot_destroy_v1(snap_ref2.snapshot_handle) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                    fullmag_fdm_gpu_transport_context_destroy_v1(ctx_ref2) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: ref2 teardown failed");
+        }
+
+        if (test_charge_snapshot_switch) {
+            fullmag_fdm_gpu_charge_snapshot_info_v1 zero_snap{};
+            require(fullmag_fdm_gpu_transport_test_accept_zero_charge_snapshot_v1(
+                        ctx1, &zero_snap) == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: zero charge snapshot failed");
+            uint32_t st_zero = 0;
+            std::vector<double> mu_zero, tq_zero;
+            run_spin(ctx1, zero_snap, 100, 5, make_m(0.6, false), &st_zero, &mu_zero, &tq_zero);
+            require(st_zero == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: zero-charge solve failed");
+            for (size_t i = 0; i < mu_zero.size(); ++i) {
+                require_close(mu_zero[i], 0.0, 1.0e-15,
+                              "opt4 static skip: static RHS did not invalidate on zero charge snapshot");
+                require_close(tq_zero[i], 0.0, 1.0e-15,
+                              "opt4 static skip: torque nonzero on zero charge snapshot");
+            }
+            // Switching back to snap1 must also invalidate zero RHS and restore mu2/tq2.
+            uint32_t st_back = 0;
+            std::vector<double> mu_back, tq_back;
+            run_spin(ctx1, snap1, 100, 6, make_m(0.6, false), &st_back, &mu_back, &tq_back);
+            require(st_back == FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: switch-back solve failed");
+            for (size_t i = 0; i < mu_back.size(); ++i) {
+                require_close(mu_back[i], mu2[i], 1.0e-9,
+                              "opt4 static skip: switch-back mu_s mismatch");
+                require_close(tq_back[i], tq2[i], 1.0e-5,
+                              "opt4 static skip: switch-back torque mismatch");
+            }
+            require(fullmag_fdm_gpu_charge_snapshot_destroy_v1(zero_snap.snapshot_handle) ==
+                        FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                    "opt4 static skip: zero_snap destroy failed");
+        }
+        require(fullmag_fdm_gpu_charge_snapshot_destroy_v1(snap1.snapshot_handle) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK &&
+                fullmag_fdm_gpu_transport_context_destroy_v1(ctx1) ==
+                    FULLMAG_FDM_GPU_TRANSPORT_ERROR_OK,
+                "opt4 static skip: ctx1 destroy failed");
+    };
+
+    // Case 1: Static RHS + static beta-W fast path (G_up == G_down, pol == 0)
+    // with mixing interfaces, fresh-context parity, and non-magnetic NaN rejection.
+    run_bilayer_sequence(true, 2.5e14, 2.5e14, 0.0, 1.0e-3, true, true, false);
+    // Case 2: Dynamic RHS path (G_up != G_down, pol != 0) matches fresh full assembly.
+    run_bilayer_sequence(true, 3.5e14, 1.5e14, 0.3, 1.0e-3, true, false, false);
+    // Case 3: Charge-snapshot invalidation (nonzero -> zero -> nonzero) on same context.
+    run_bilayer_sequence(false, 0.0, 0.0, 0.0, 1.0e-3, true, false, true);
+    std::puts("Opt4 static beta-W/RHS skip & invalidation contract: PASS");
+}
+
 } // namespace
 
 int main() {
@@ -1850,6 +2916,8 @@ int main() {
                           "integrated direct-SHE sign reversal");
         (void)verify_case(volume_reaction_torque());
         (void)verify_case(unsorted_interfaces());
+        verify_opt4_zline_preconditioner_audit();
+        verify_opt4_static_assembly_skip_and_invalidation();
         Scenario concurrent_a = signed_she(1.0e-3);
         Scenario concurrent_b = concurrent_a;
         concurrent_a.name = "independent_concurrent_spin_a";

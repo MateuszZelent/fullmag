@@ -1691,6 +1691,58 @@ def _stage_study_ir(loaded: object) -> list[dict[str, object]]:
 class SceneRoundTripFidelityTests(unittest.TestCase):
     """The scene renderer must reproduce the physics the original script means."""
 
+    def test_translate_node_and_owner_translation_round_trip_independently(self) -> None:
+        inner_offset = [4e-9, 0.0, 0.0]
+        node_offset = [0.0, 5e-9, 0.0]
+        owner_offset = [0.0, 0.0, 2e-9]
+        with TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            script = (
+                'import fullmag as fm\n'
+                'study = fm.study("translate-owner-roundtrip")\n'
+                'study.engine("fdm")\n'
+                + textwrap.dedent(_SCENE_BODY)
+                + "study.geometry_object("
+                "fm.Box(20e-9, 10e-9, 5e-9, name='lead')"
+                ".translate((4e-9, 0.0, 0.0))"
+                ".translate((0.0, 5e-9, 0.0)), "
+                "name='lead', type='conductor')\n"
+            )
+            loaded = _load_text(script, root, "source.py")
+            scene = build_scene_document_from_builder(export_builder_draft(loaded))
+            lead = next(obj for obj in scene["objects"] if obj["name"] == "lead")
+            geometry_params = lead["geometry"]["geometry_params"]
+            self.assertEqual(geometry_params["by"], node_offset)
+            self.assertEqual(
+                geometry_params["base"]["geometry_params"]["by"], inner_offset
+            )
+            self.assertEqual(lead["transform"]["translation"], [0, 0, 0])
+
+            lead["transform"]["translation"] = owner_offset
+            projected = build_builder_from_scene_document(scene)
+            projected_lead = next(
+                geometry
+                for geometry in projected["geometries"]
+                if geometry["object_id"] == lead["id"]
+            )
+            self.assertEqual(projected_lead["geometry_params"]["by"], node_offset)
+            self.assertEqual(
+                projected_lead["geometry_params"]["translation"], owner_offset
+            )
+
+            rendered_source = render_scene_document_as_script(scene)
+            rendered = _load_text(rendered_source, root, "rendered.py")
+            entries = rendered.problem.to_ir(include_geometry_assets=False)["geometry"]["entries"]
+            translate_entry = next(
+                entry for entry in entries if entry.get("kind") == "translate"
+            )
+            offsets = []
+            current = translate_entry
+            while isinstance(current, dict) and current.get("kind") == "translate":
+                offsets.append(current["by"])
+                current = current.get("base")
+            self.assertEqual(offsets, [owner_offset, node_offset, inner_offset])
+
     def test_region_shape_center_and_cylinder_axis_survive_both_export_routes(self) -> None:
         shapes = [
             'fm.Box(size=(10e-9, 12e-9, 4e-9))',

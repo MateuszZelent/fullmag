@@ -818,6 +818,7 @@ int context_llg_checkpoint_import_v4(
     ctx.fsal_precision_identity = header.info.fsal_precision_identity;
     context_invalidate_fsal_cache(
         ctx, FULLMAG_FDM_FSAL_INVALIDATION_CHECKPOINT_RESTORE);
+    ctx.thermal_noise_cache_valid = false;
     context_discard_pre_step_state(ctx);
     context_invalidate_observables(ctx);
     ctx.last_error.clear();

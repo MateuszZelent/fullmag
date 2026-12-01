@@ -15,6 +15,7 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <type_traits>
 
 namespace fullmag {
 namespace fdm {
@@ -24,11 +25,59 @@ extern void launch_multilayer_demag_field_fp64(Context &ctx);
 extern void launch_multilayer_demag_field_fp32(Context &ctx);
 extern void launch_multilayer_exchange_field_fp64(Context &ctx);
 extern void launch_multilayer_exchange_field_fp32(Context &ctx);
+extern bool launch_multilayer_mtj_field_fp64(Context &ctx);
+extern bool launch_multilayer_mtj_field_fp32(Context &ctx);
 
 namespace {
 
 constexpr int BLOCK_SIZE = 256;
 constexpr double MU0 = 4.0 * 3.141592653589793238462643383279502884 * 1.0e-7;
+
+template <typename Scalar>
+__device__ __forceinline__ Scalar scalar_inv_norm(Scalar x, Scalar y, Scalar z) {
+    if constexpr (std::is_same<Scalar, float>::value) {
+        const float n2 = fmaf(z, z, fmaf(y, y, x * x));
+        return n2 > 1e-30f ? rsqrtf(n2) : 0.0f;
+    } else {
+        const double n = sqrt(x * x + y * y + z * z);
+        return n > 0.0 ? 1.0 / n : 0.0;
+    }
+}
+
+template <typename Scalar>
+__device__ __forceinline__ void add_interfacial_dmi_boundary_scalar(
+    Scalar mx, Scalar my, Scalar mz, Scalar qx, Scalar qy,
+    const DmiMissingFaces &missing, Scalar &hx, Scalar &hy, Scalar &hz)
+{
+    if (missing.xp) { hx -= qx * mz; hz += qx * mx; }
+    if (missing.xm) { hx += qx * mz; hz -= qx * mx; }
+    if (missing.yp) { hy -= qy * mz; hz += qy * my; }
+    if (missing.ym) { hy += qy * mz; hz -= qy * my; }
+}
+
+template <typename Scalar>
+__device__ __forceinline__ void add_rotated_interfacial_dmi_boundary_scalar(
+    Scalar mx, Scalar my, Scalar mz, Scalar qx, Scalar qy,
+    const DmiMissingFaces &missing, Scalar &hx, Scalar &hy, Scalar &hz)
+{
+    if (missing.xp) { hx -= qx * mz; hz += qx * mx; }
+    if (missing.xm) { hx += qx * mz; hz -= qx * mx; }
+    if (missing.yp) { hx += qy * my; hy -= qy * mx; }
+    if (missing.ym) { hx -= qy * my; hy += qy * mx; }
+}
+
+template <typename Scalar>
+__device__ __forceinline__ void add_bulk_dmi_boundary_scalar(
+    Scalar mx, Scalar my, Scalar mz, Scalar qx, Scalar qy, Scalar qz,
+    const DmiMissingFaces &missing, Scalar &hx, Scalar &hy, Scalar &hz)
+{
+    if (missing.xp) { hy -= qx * mz; hz += qx * my; }
+    if (missing.xm) { hy += qx * mz; hz -= qx * my; }
+    if (missing.yp) { hx += qy * mz; hz -= qy * mx; }
+    if (missing.ym) { hx -= qy * mz; hz += qy * mx; }
+    if (missing.zp) { hx -= qz * my; hy += qz * mx; }
+    if (missing.zm) { hx += qz * my; hy -= qz * mx; }
+}
 
 template <typename Scalar>
 __global__ void multilayer_llg_rhs_kernel(
@@ -41,50 +90,63 @@ __global__ void multilayer_llg_rhs_kernel(
     const Scalar * __restrict__ h_ex_x,
     const Scalar * __restrict__ h_ex_y,
     const Scalar * __restrict__ h_ex_z,
+    const Scalar * __restrict__ h_mtj_x,
+    const Scalar * __restrict__ h_mtj_y,
+    const Scalar * __restrict__ h_mtj_z,
+    const Scalar * __restrict__ h_oe_x,
+    const Scalar * __restrict__ h_oe_y,
+    const Scalar * __restrict__ h_oe_z,
+    const Scalar * __restrict__ t_mtj_x,
+    const Scalar * __restrict__ t_mtj_y,
+    const Scalar * __restrict__ t_mtj_z,
     const uint8_t * __restrict__ active_mask,
     Scalar * __restrict__ out_x,
     Scalar * __restrict__ out_y,
     Scalar * __restrict__ out_z,
     uint64_t n,
-    double gamma_bar,
-    double alpha,
-    int disable_precession,
+    Scalar neg_gamma_bar,
+    Scalar alpha,
+    Scalar precession_scale,
     int has_external_field,
-    double h_ext_x,
-    double h_ext_y,
-    double h_ext_z,
+    Scalar h_ext_x,
+    Scalar h_ext_y,
+    Scalar h_ext_z,
+    int has_valid_ms,
     int has_uniaxial_anisotropy,
-    double ms,
-    double ku1,
-    double ku2,
-    double anis_u_x,
-    double anis_u_y,
-    double anis_u_z,
+    Scalar uni_pf1,
+    Scalar uni_pf2,
+    Scalar anis_u_x,
+    Scalar anis_u_y,
+    Scalar anis_u_z,
     int has_cubic_anisotropy,
-    double kc1,
-    double kc2,
-    double kc3,
-    double cubic_axis1_x,
-    double cubic_axis1_y,
-    double cubic_axis1_z,
-    double cubic_axis2_x,
-    double cubic_axis2_y,
-    double cubic_axis2_z,
+    Scalar cub_pf1,
+    Scalar cub_pf2,
+    Scalar cub_pf3,
+    Scalar cubic_axis1_x,
+    Scalar cubic_axis1_y,
+    Scalar cubic_axis1_z,
+    Scalar cubic_axis2_x,
+    Scalar cubic_axis2_y,
+    Scalar cubic_axis2_z,
+    Scalar cubic_axis3_x,
+    Scalar cubic_axis3_y,
+    Scalar cubic_axis3_z,
     int has_interfacial_dmi,
-    double dmi_d_interfacial,
+    Scalar qx_i,
+    Scalar qy_i,
     int has_rotated_interfacial_dmi,
-    double dmi_d_rotated_interfacial,
+    Scalar qx_r,
+    Scalar qy_r,
     int has_bulk_dmi,
-    double dmi_d_bulk,
+    Scalar qx_b,
+    Scalar qy_b,
+    Scalar qz_b,
     uint32_t nx,
     uint32_t ny,
     uint32_t nz,
     int periodic_x,
     int periodic_y,
     int periodic_z,
-    double inv_2dx,
-    double inv_2dy,
-    double inv_2dz,
     int enable_exchange)
 {
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -97,56 +159,46 @@ __global__ void multilayer_llg_rhs_kernel(
         return;
     }
 
-    const double m0 = static_cast<double>(mx[idx]);
-    const double m1 = static_cast<double>(my[idx]);
-    const double m2 = static_cast<double>(mz[idx]);
-    double h0 = static_cast<double>(h_demag_x[idx]);
-    double h1 = static_cast<double>(h_demag_y[idx]);
-    double h2 = static_cast<double>(h_demag_z[idx]);
-    h0 += has_external_field ? h_ext_x : 0.0;
-    h1 += has_external_field ? h_ext_y : 0.0;
-    h2 += has_external_field ? h_ext_z : 0.0;
-    if (has_uniaxial_anisotropy && ms > 0.0) {
-        const double m_dot_u = m0 * anis_u_x + m1 * anis_u_y + m2 * anis_u_z;
-        const double term =
-            (2.0 / (MU0 * ms)) *
-            (ku1 * m_dot_u + 2.0 * ku2 * m_dot_u * m_dot_u * m_dot_u);
+    const Scalar m0 = mx[idx];
+    const Scalar m1 = my[idx];
+    const Scalar m2 = mz[idx];
+    Scalar h0 = h_demag_x[idx];
+    Scalar h1 = h_demag_y[idx];
+    Scalar h2 = h_demag_z[idx];
+    if (has_external_field) {
+        h0 += h_ext_x;
+        h1 += h_ext_y;
+        h2 += h_ext_z;
+    }
+    if (has_uniaxial_anisotropy && has_valid_ms) {
+        const Scalar m_dot_u = m0 * anis_u_x + m1 * anis_u_y + m2 * anis_u_z;
+        const Scalar m_dot_u_sq = m_dot_u * m_dot_u;
+        const Scalar term = m_dot_u * (uni_pf1 + uni_pf2 * m_dot_u_sq);
         h0 += term * anis_u_x;
         h1 += term * anis_u_y;
         h2 += term * anis_u_z;
     }
-    if (has_cubic_anisotropy && ms > 0.0) {
-        const double c3x = cubic_axis1_y * cubic_axis2_z - cubic_axis1_z * cubic_axis2_y;
-        const double c3y = cubic_axis1_z * cubic_axis2_x - cubic_axis1_x * cubic_axis2_z;
-        const double c3z = cubic_axis1_x * cubic_axis2_y - cubic_axis1_y * cubic_axis2_x;
+    if (has_cubic_anisotropy && has_valid_ms) {
+        const Scalar mc1 = m0 * cubic_axis1_x + m1 * cubic_axis1_y + m2 * cubic_axis1_z;
+        const Scalar mc2 = m0 * cubic_axis2_x + m1 * cubic_axis2_y + m2 * cubic_axis2_z;
+        const Scalar mc3 = m0 * cubic_axis3_x + m1 * cubic_axis3_y + m2 * cubic_axis3_z;
+        const Scalar m1sq = mc1 * mc1;
+        const Scalar m2sq = mc2 * mc2;
+        const Scalar m3sq = mc3 * mc3;
+        const Scalar sigma = m1sq * m2sq + m2sq * m3sq + m1sq * m3sq;
 
-        const double mc1 = m0 * cubic_axis1_x + m1 * cubic_axis1_y + m2 * cubic_axis1_z;
-        const double mc2 = m0 * cubic_axis2_x + m1 * cubic_axis2_y + m2 * cubic_axis2_z;
-        const double mc3 = m0 * c3x + m1 * c3y + m2 * c3z;
-        const double m1sq = mc1 * mc1;
-        const double m2sq = mc2 * mc2;
-        const double m3sq = mc3 * mc3;
-        const double sigma = m1sq * m2sq + m2sq * m3sq + m1sq * m3sq;
-        const double pf = -2.0 / (MU0 * ms);
+        const Scalar g1 =
+            mc1 * ((cub_pf1 + cub_pf3 * sigma) * (m2sq + m3sq) + cub_pf2 * m2sq * m3sq);
+        const Scalar g2 =
+            mc2 * ((cub_pf1 + cub_pf3 * sigma) * (m1sq + m3sq) + cub_pf2 * m1sq * m3sq);
+        const Scalar g3 =
+            mc3 * ((cub_pf1 + cub_pf3 * sigma) * (m1sq + m2sq) + cub_pf2 * m1sq * m2sq);
 
-        const double g1 =
-            pf * (kc1 * mc1 * (m2sq + m3sq) +
-                  kc2 * mc1 * m2sq * m3sq +
-                  2.0 * kc3 * sigma * mc1 * (m2sq + m3sq));
-        const double g2 =
-            pf * (kc1 * mc2 * (m1sq + m3sq) +
-                  kc2 * m1sq * mc2 * m3sq +
-                  2.0 * kc3 * sigma * mc2 * (m1sq + m3sq));
-        const double g3 =
-            pf * (kc1 * mc3 * (m1sq + m2sq) +
-                  kc2 * m1sq * m2sq * mc3 +
-                  2.0 * kc3 * sigma * mc3 * (m1sq + m2sq));
-
-        h0 += g1 * cubic_axis1_x + g2 * cubic_axis2_x + g3 * c3x;
-        h1 += g1 * cubic_axis1_y + g2 * cubic_axis2_y + g3 * c3y;
-        h2 += g1 * cubic_axis1_z + g2 * cubic_axis2_z + g3 * c3z;
+        h0 += g1 * cubic_axis1_x + g2 * cubic_axis2_x + g3 * cubic_axis3_x;
+        h1 += g1 * cubic_axis1_y + g2 * cubic_axis2_y + g3 * cubic_axis3_y;
+        h2 += g1 * cubic_axis1_z + g2 * cubic_axis2_z + g3 * cubic_axis3_z;
     }
-    if ((has_interfacial_dmi || has_rotated_interfacial_dmi || has_bulk_dmi) && ms > 0.0) {
+    if ((has_interfacial_dmi || has_rotated_interfacial_dmi || has_bulk_dmi) && has_valid_ms) {
         const uint64_t plane = static_cast<uint64_t>(nx) * ny;
         const uint32_t iz = static_cast<uint32_t>(idx / plane);
         const uint64_t rem = idx - static_cast<uint64_t>(iz) * plane;
@@ -182,80 +234,82 @@ __global__ void multilayer_llg_rhs_kernel(
             if (missing_zp) zp = idx;
         }
 
-        const double dmi_pf = 2.0 / (MU0 * ms);
         const DmiMissingFaces missing{
             missing_xp, missing_xm, missing_yp, missing_ym, missing_zp, missing_zm};
         if (has_interfacial_dmi) {
-            const double dmz_dx =
-                (static_cast<double>(mz[xp]) - static_cast<double>(mz[xm])) * inv_2dx;
-            const double dmz_dy =
-                (static_cast<double>(mz[yp]) - static_cast<double>(mz[ym])) * inv_2dy;
-            const double dmx_dx =
-                (static_cast<double>(mx[xp]) - static_cast<double>(mx[xm])) * inv_2dx;
-            const double dmy_dy =
-                (static_cast<double>(my[yp]) - static_cast<double>(my[ym])) * inv_2dy;
-            h0 += dmi_pf * dmi_d_interfacial * dmz_dx;
-            h1 += dmi_pf * dmi_d_interfacial * dmz_dy;
-            h2 -= dmi_pf * dmi_d_interfacial * (dmx_dx + dmy_dy);
-            add_interfacial_dmi_boundary_correction(
-                m0, m1, m2, dmi_pf, dmi_d_interfacial, inv_2dx, inv_2dy,
-                missing, h0, h1, h2);
+            h0 += qx_i * (mz[xp] - mz[xm]);
+            h1 += qy_i * (mz[yp] - mz[ym]);
+            h2 -= qx_i * (mx[xp] - mx[xm]) + qy_i * (my[yp] - my[ym]);
+            add_interfacial_dmi_boundary_scalar(
+                m0, m1, m2, qx_i, qy_i, missing, h0, h1, h2);
         }
         if (has_rotated_interfacial_dmi) {
-            const double dmz_dx =
-                (static_cast<double>(mz[xp]) - static_cast<double>(mz[xm])) * inv_2dx;
-            const double dmy_dy =
-                (static_cast<double>(my[yp]) - static_cast<double>(my[ym])) * inv_2dy;
-            const double dmx_dy =
-                (static_cast<double>(mx[yp]) - static_cast<double>(mx[ym])) * inv_2dy;
-            const double dmx_dx =
-                (static_cast<double>(mx[xp]) - static_cast<double>(mx[xm])) * inv_2dx;
-            h0 += dmi_pf * dmi_d_rotated_interfacial * (dmz_dx - dmy_dy);
-            h1 += dmi_pf * dmi_d_rotated_interfacial * dmx_dy;
-            h2 -= dmi_pf * dmi_d_rotated_interfacial * dmx_dx;
-            add_rotated_interfacial_dmi_boundary_correction(
-                m0, m1, m2, dmi_pf, dmi_d_rotated_interfacial, inv_2dx, inv_2dy,
-                missing, h0, h1, h2);
+            h0 += qx_r * (mz[xp] - mz[xm]) - qy_r * (my[yp] - my[ym]);
+            h1 += qy_r * (mx[yp] - mx[ym]);
+            h2 -= qx_r * (mx[xp] - mx[xm]);
+            add_rotated_interfacial_dmi_boundary_scalar(
+                m0, m1, m2, qx_r, qy_r, missing, h0, h1, h2);
         }
         if (has_bulk_dmi) {
-            const double dmz_dy =
-                (static_cast<double>(mz[yp]) - static_cast<double>(mz[ym])) * inv_2dy;
-            const double dmy_dz =
-                (static_cast<double>(my[zp]) - static_cast<double>(my[zm])) * inv_2dz;
-            const double dmx_dz =
-                (static_cast<double>(mx[zp]) - static_cast<double>(mx[zm])) * inv_2dz;
-            const double dmz_dx =
-                (static_cast<double>(mz[xp]) - static_cast<double>(mz[xm])) * inv_2dx;
-            const double dmy_dx =
-                (static_cast<double>(my[xp]) - static_cast<double>(my[xm])) * inv_2dx;
-            const double dmx_dy =
-                (static_cast<double>(mx[yp]) - static_cast<double>(mx[ym])) * inv_2dy;
-            h0 -= dmi_pf * dmi_d_bulk * (dmz_dy - dmy_dz);
-            h1 -= dmi_pf * dmi_d_bulk * (dmx_dz - dmz_dx);
-            h2 -= dmi_pf * dmi_d_bulk * (dmy_dx - dmx_dy);
-            add_bulk_dmi_boundary_correction(
-                m0, m1, m2, dmi_pf, dmi_d_bulk, inv_2dx, inv_2dy, inv_2dz,
-                missing, h0, h1, h2);
+            h0 -= qy_b * (mz[yp] - mz[ym]) - qz_b * (my[zp] - my[zm]);
+            h1 -= qz_b * (mx[zp] - mx[zm]) - qx_b * (mz[xp] - mz[xm]);
+            h2 -= qx_b * (my[xp] - my[xm]) - qy_b * (mx[yp] - mx[ym]);
+            add_bulk_dmi_boundary_scalar(
+                m0, m1, m2, qx_b, qy_b, qz_b, missing, h0, h1, h2);
         }
     }
     if (enable_exchange) {
-        h0 += static_cast<double>(h_ex_x[idx]);
-        h1 += static_cast<double>(h_ex_y[idx]);
-        h2 += static_cast<double>(h_ex_z[idx]);
+        h0 += h_ex_x[idx];
+        h1 += h_ex_y[idx];
+        h2 += h_ex_z[idx];
+    }
+    if (h_mtj_x != nullptr) {
+        h0 += h_mtj_x[idx];
+        h1 += h_mtj_y[idx];
+        h2 += h_mtj_z[idx];
+    }
+    if (h_oe_x != nullptr) {
+        h0 += h_oe_x[idx];
+        h1 += h_oe_y[idx];
+        h2 += h_oe_z[idx];
     }
 
-    const double px = m1 * h2 - m2 * h1;
-    const double py = m2 * h0 - m0 * h2;
-    const double pz = m0 * h1 - m1 * h0;
+    const Scalar px = m1 * h2 - m2 * h1;
+    const Scalar py = m2 * h0 - m0 * h2;
+    const Scalar pz = m0 * h1 - m1 * h0;
 
-    const double dx = m1 * pz - m2 * py;
-    const double dy = m2 * px - m0 * pz;
-    const double dz = m0 * py - m1 * px;
+    const Scalar dx = m1 * pz - m2 * py;
+    const Scalar dy = m2 * px - m0 * pz;
+    const Scalar dz = m0 * py - m1 * px;
 
-    const double precession_scale = disable_precession ? 0.0 : 1.0;
-    out_x[idx] = static_cast<Scalar>(-gamma_bar * (precession_scale * px + alpha * dx));
-    out_y[idx] = static_cast<Scalar>(-gamma_bar * (precession_scale * py + alpha * dy));
-    out_z[idx] = static_cast<Scalar>(-gamma_bar * (precession_scale * pz + alpha * dz));
+    Scalar ox, oy, oz;
+    if constexpr (std::is_same<Scalar, float>::value) {
+        ox = neg_gamma_bar * fmaf(alpha, dx, precession_scale * px);
+        oy = neg_gamma_bar * fmaf(alpha, dy, precession_scale * py);
+        oz = neg_gamma_bar * fmaf(alpha, dz, precession_scale * pz);
+    } else {
+        ox = neg_gamma_bar * (precession_scale * px + alpha * dx);
+        oy = neg_gamma_bar * (precession_scale * py + alpha * dy);
+        oz = neg_gamma_bar * (precession_scale * pz + alpha * dz);
+    }
+
+    if (t_mtj_x != nullptr) {
+        const Scalar tx = t_mtj_x[idx];
+        const Scalar ty = t_mtj_y[idx];
+        const Scalar tz = t_mtj_z[idx];
+        const Scalar inv_1_a2 =
+            static_cast<Scalar>(1.0) / (static_cast<Scalar>(1.0) + alpha * alpha);
+        const Scalar mxt_x = m1 * tz - m2 * ty;
+        const Scalar mxt_y = m2 * tx - m0 * tz;
+        const Scalar mxt_z = m0 * ty - m1 * tx;
+        ox += (tx + alpha * mxt_x) * inv_1_a2;
+        oy += (ty + alpha * mxt_y) * inv_1_a2;
+        oz += (tz + alpha * mxt_z) * inv_1_a2;
+    }
+
+    out_x[idx] = ox;
+    out_y[idx] = oy;
+    out_z[idx] = oz;
 }
 
 template <typename Scalar>
@@ -271,7 +325,7 @@ __global__ void multilayer_rk_predictor_kernel(
     Scalar * __restrict__ my,
     Scalar * __restrict__ mz,
     uint64_t n,
-    double scale)
+    Scalar scale)
 {
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -283,15 +337,21 @@ __global__ void multilayer_rk_predictor_kernel(
         return;
     }
 
-    const double px = static_cast<double>(orig_x[idx]) + scale * static_cast<double>(kx[idx]);
-    const double py = static_cast<double>(orig_y[idx]) + scale * static_cast<double>(ky[idx]);
-    const double pz = static_cast<double>(orig_z[idx]) + scale * static_cast<double>(kz[idx]);
-    const double norm = sqrt(px * px + py * py + pz * pz);
-    const double inv_norm = norm > 0.0 ? 1.0 / norm : 0.0;
+    Scalar px, py, pz;
+    if constexpr (std::is_same<Scalar, float>::value) {
+        px = fmaf(scale, kx[idx], orig_x[idx]);
+        py = fmaf(scale, ky[idx], orig_y[idx]);
+        pz = fmaf(scale, kz[idx], orig_z[idx]);
+    } else {
+        px = orig_x[idx] + scale * kx[idx];
+        py = orig_y[idx] + scale * ky[idx];
+        pz = orig_z[idx] + scale * kz[idx];
+    }
+    const Scalar inv_norm = scalar_inv_norm(px, py, pz);
 
-    mx[idx] = static_cast<Scalar>(px * inv_norm);
-    my[idx] = static_cast<Scalar>(py * inv_norm);
-    mz[idx] = static_cast<Scalar>(pz * inv_norm);
+    mx[idx] = px * inv_norm;
+    my[idx] = py * inv_norm;
+    mz[idx] = pz * inv_norm;
 }
 
 template <typename Scalar>
@@ -316,7 +376,7 @@ __global__ void multilayer_rk4_corrector_kernel(
     Scalar * __restrict__ my,
     Scalar * __restrict__ mz,
     uint64_t n,
-    double dt_over_6)
+    Scalar dt_over_6)
 {
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -328,27 +388,24 @@ __global__ void multilayer_rk4_corrector_kernel(
         return;
     }
 
-    const double cx = static_cast<double>(orig_x[idx]) +
-        dt_over_6 * (static_cast<double>(k1x[idx]) +
-                     2.0 * static_cast<double>(k2x[idx]) +
-                     2.0 * static_cast<double>(k3x[idx]) +
-                     static_cast<double>(k4x[idx]));
-    const double cy = static_cast<double>(orig_y[idx]) +
-        dt_over_6 * (static_cast<double>(k1y[idx]) +
-                     2.0 * static_cast<double>(k2y[idx]) +
-                     2.0 * static_cast<double>(k3y[idx]) +
-                     static_cast<double>(k4y[idx]));
-    const double cz = static_cast<double>(orig_z[idx]) +
-        dt_over_6 * (static_cast<double>(k1z[idx]) +
-                     2.0 * static_cast<double>(k2z[idx]) +
-                     2.0 * static_cast<double>(k3z[idx]) +
-                     static_cast<double>(k4z[idx]));
-    const double norm = sqrt(cx * cx + cy * cy + cz * cz);
-    const double inv_norm = norm > 0.0 ? 1.0 / norm : 0.0;
+    Scalar cx, cy, cz;
+    if constexpr (std::is_same<Scalar, float>::value) {
+        const float sx = k1x[idx] + 2.0f * (k2x[idx] + k3x[idx]) + k4x[idx];
+        const float sy = k1y[idx] + 2.0f * (k2y[idx] + k3y[idx]) + k4y[idx];
+        const float sz = k1z[idx] + 2.0f * (k2z[idx] + k3z[idx]) + k4z[idx];
+        cx = fmaf(dt_over_6, sx, orig_x[idx]);
+        cy = fmaf(dt_over_6, sy, orig_y[idx]);
+        cz = fmaf(dt_over_6, sz, orig_z[idx]);
+    } else {
+        cx = orig_x[idx] + dt_over_6 * (k1x[idx] + 2.0 * k2x[idx] + 2.0 * k3x[idx] + k4x[idx]);
+        cy = orig_y[idx] + dt_over_6 * (k1y[idx] + 2.0 * k2y[idx] + 2.0 * k3y[idx] + k4y[idx]);
+        cz = orig_z[idx] + dt_over_6 * (k1z[idx] + 2.0 * k2z[idx] + 2.0 * k3z[idx] + k4z[idx]);
+    }
+    const Scalar inv_norm = scalar_inv_norm(cx, cy, cz);
 
-    mx[idx] = static_cast<Scalar>(cx * inv_norm);
-    my[idx] = static_cast<Scalar>(cy * inv_norm);
-    mz[idx] = static_cast<Scalar>(cz * inv_norm);
+    mx[idx] = cx * inv_norm;
+    my[idx] = cy * inv_norm;
+    mz[idx] = cz * inv_norm;
 }
 
 template <typename Scalar>
@@ -370,7 +427,9 @@ __global__ void multilayer_rk23_corrector_kernel(
     Scalar * __restrict__ my,
     Scalar * __restrict__ mz,
     uint64_t n,
-    double dt)
+    Scalar dt_b1,
+    Scalar dt_b2,
+    Scalar dt_b3)
 {
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= n) return;
@@ -382,24 +441,21 @@ __global__ void multilayer_rk23_corrector_kernel(
         return;
     }
 
-    const double cx = static_cast<double>(orig_x[idx]) +
-        dt * ((2.0 / 9.0) * static_cast<double>(k1x[idx]) +
-              (1.0 / 3.0) * static_cast<double>(k2x[idx]) +
-              (4.0 / 9.0) * static_cast<double>(k3x[idx]));
-    const double cy = static_cast<double>(orig_y[idx]) +
-        dt * ((2.0 / 9.0) * static_cast<double>(k1y[idx]) +
-              (1.0 / 3.0) * static_cast<double>(k2y[idx]) +
-              (4.0 / 9.0) * static_cast<double>(k3y[idx]));
-    const double cz = static_cast<double>(orig_z[idx]) +
-        dt * ((2.0 / 9.0) * static_cast<double>(k1z[idx]) +
-              (1.0 / 3.0) * static_cast<double>(k2z[idx]) +
-              (4.0 / 9.0) * static_cast<double>(k3z[idx]));
-    const double norm = sqrt(cx * cx + cy * cy + cz * cz);
-    const double inv_norm = norm > 0.0 ? 1.0 / norm : 0.0;
+    Scalar cx, cy, cz;
+    if constexpr (std::is_same<Scalar, float>::value) {
+        cx = fmaf(dt_b3, k3x[idx], fmaf(dt_b2, k2x[idx], fmaf(dt_b1, k1x[idx], orig_x[idx])));
+        cy = fmaf(dt_b3, k3y[idx], fmaf(dt_b2, k2y[idx], fmaf(dt_b1, k1y[idx], orig_y[idx])));
+        cz = fmaf(dt_b3, k3z[idx], fmaf(dt_b2, k2z[idx], fmaf(dt_b1, k1z[idx], orig_z[idx])));
+    } else {
+        cx = orig_x[idx] + dt_b1 * k1x[idx] + dt_b2 * k2x[idx] + dt_b3 * k3x[idx];
+        cy = orig_y[idx] + dt_b1 * k1y[idx] + dt_b2 * k2y[idx] + dt_b3 * k3y[idx];
+        cz = orig_z[idx] + dt_b1 * k1z[idx] + dt_b2 * k2z[idx] + dt_b3 * k3z[idx];
+    }
+    const Scalar inv_norm = scalar_inv_norm(cx, cy, cz);
 
-    mx[idx] = static_cast<Scalar>(cx * inv_norm);
-    my[idx] = static_cast<Scalar>(cy * inv_norm);
-    mz[idx] = static_cast<Scalar>(cz * inv_norm);
+    mx[idx] = cx * inv_norm;
+    my[idx] = cy * inv_norm;
+    mz[idx] = cz * inv_norm;
 }
 
 bool layer_launch_grid(Context &ctx, uint64_t n, const char *operation, int &grid) {
@@ -469,6 +525,18 @@ bool compute_rhs_into(
         DeviceVectorField &out = layer.*stage;
         const double alpha = layer.material.damping;
         const double gamma_bar = layer.material.gyromagnetic_ratio / (1.0 + alpha * alpha);
+        const double ms = layer.material.saturation_magnetisation;
+        const int has_valid_ms = ms > 0.0 ? 1 : 0;
+        const double inv_mu0_ms = has_valid_ms ? (2.0 / (MU0 * ms)) : 0.0;
+        const double inv_2dx = 0.5 / layer.native_grid.dx;
+        const double inv_2dy = 0.5 / layer.native_grid.dy;
+        const double inv_2dz = 0.5 / layer.native_grid.dz;
+        const double c3x = layer.cubic_axis1[1] * layer.cubic_axis2[2] -
+                           layer.cubic_axis1[2] * layer.cubic_axis2[1];
+        const double c3y = layer.cubic_axis1[2] * layer.cubic_axis2[0] -
+                           layer.cubic_axis1[0] * layer.cubic_axis2[2];
+        const double c3z = layer.cubic_axis1[0] * layer.cubic_axis2[1] -
+                           layer.cubic_axis1[1] * layer.cubic_axis2[0];
         multilayer_llg_rhs_kernel<Scalar><<<grid, BLOCK_SIZE, 0, stream>>>(
             static_cast<const Scalar *>(layer.m.x),
             static_cast<const Scalar *>(layer.m.y),
@@ -479,50 +547,63 @@ bool compute_rhs_into(
             static_cast<const Scalar *>(layer.h_ex.x),
             static_cast<const Scalar *>(layer.h_ex.y),
             static_cast<const Scalar *>(layer.h_ex.z),
+            ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.x) : nullptr,
+            ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.y) : nullptr,
+            ctx.has_multilayer_mtj ? static_cast<const Scalar *>(layer.h_mtj.z) : nullptr,
+            (ctx.mtj_oersted != nullptr) ? static_cast<const Scalar *>(layer.h_oersted.x) : nullptr,
+            (ctx.mtj_oersted != nullptr) ? static_cast<const Scalar *>(layer.h_oersted.y) : nullptr,
+            (ctx.mtj_oersted != nullptr) ? static_cast<const Scalar *>(layer.h_oersted.z) : nullptr,
+            context_mtj_has_interface_stt(ctx) ? static_cast<const Scalar *>(layer.t_mtj.x) : nullptr,
+            context_mtj_has_interface_stt(ctx) ? static_cast<const Scalar *>(layer.t_mtj.y) : nullptr,
+            context_mtj_has_interface_stt(ctx) ? static_cast<const Scalar *>(layer.t_mtj.z) : nullptr,
             layer.active_mask,
             static_cast<Scalar *>(out.x),
             static_cast<Scalar *>(out.y),
             static_cast<Scalar *>(out.z),
             layer.cell_count,
-            gamma_bar,
-            alpha,
-            ctx.disable_precession ? 1 : 0,
+            static_cast<Scalar>(-gamma_bar),
+            static_cast<Scalar>(alpha),
+            static_cast<Scalar>(ctx.disable_precession ? 0.0 : 1.0),
             ctx.has_external_field ? 1 : 0,
-            ctx.external_field[0],
-            ctx.external_field[1],
-            ctx.external_field[2],
+            static_cast<Scalar>(ctx.external_field[0]),
+            static_cast<Scalar>(ctx.external_field[1]),
+            static_cast<Scalar>(ctx.external_field[2]),
+            has_valid_ms,
             layer.has_uniaxial_anisotropy ? 1 : 0,
-            layer.material.saturation_magnetisation,
-            layer.Ku1,
-            layer.Ku2,
-            layer.anisU[0],
-            layer.anisU[1],
-            layer.anisU[2],
+            static_cast<Scalar>(inv_mu0_ms * layer.Ku1),
+            static_cast<Scalar>(2.0 * inv_mu0_ms * layer.Ku2),
+            static_cast<Scalar>(layer.anisU[0]),
+            static_cast<Scalar>(layer.anisU[1]),
+            static_cast<Scalar>(layer.anisU[2]),
             layer.has_cubic_anisotropy ? 1 : 0,
-            layer.Kc1,
-            layer.Kc2,
-            layer.Kc3,
-            layer.cubic_axis1[0],
-            layer.cubic_axis1[1],
-            layer.cubic_axis1[2],
-            layer.cubic_axis2[0],
-            layer.cubic_axis2[1],
-            layer.cubic_axis2[2],
+            static_cast<Scalar>(-inv_mu0_ms * layer.Kc1),
+            static_cast<Scalar>(-inv_mu0_ms * layer.Kc2),
+            static_cast<Scalar>(-2.0 * inv_mu0_ms * layer.Kc3),
+            static_cast<Scalar>(layer.cubic_axis1[0]),
+            static_cast<Scalar>(layer.cubic_axis1[1]),
+            static_cast<Scalar>(layer.cubic_axis1[2]),
+            static_cast<Scalar>(layer.cubic_axis2[0]),
+            static_cast<Scalar>(layer.cubic_axis2[1]),
+            static_cast<Scalar>(layer.cubic_axis2[2]),
+            static_cast<Scalar>(c3x),
+            static_cast<Scalar>(c3y),
+            static_cast<Scalar>(c3z),
             ctx.has_interfacial_dmi ? 1 : 0,
-            ctx.D_interfacial,
+            static_cast<Scalar>(inv_mu0_ms * ctx.D_interfacial * inv_2dx),
+            static_cast<Scalar>(inv_mu0_ms * ctx.D_interfacial * inv_2dy),
             layer.has_rotated_interfacial_dmi ? 1 : 0,
-            layer.D_rotated_interfacial,
+            static_cast<Scalar>(inv_mu0_ms * layer.D_rotated_interfacial * inv_2dx),
+            static_cast<Scalar>(inv_mu0_ms * layer.D_rotated_interfacial * inv_2dy),
             ctx.has_bulk_dmi ? 1 : 0,
-            ctx.D_bulk,
+            static_cast<Scalar>(inv_mu0_ms * ctx.D_bulk * inv_2dx),
+            static_cast<Scalar>(inv_mu0_ms * ctx.D_bulk * inv_2dy),
+            static_cast<Scalar>(inv_mu0_ms * ctx.D_bulk * inv_2dz),
             layer.native_grid.nx,
             layer.native_grid.ny,
             layer.native_grid.nz,
             ctx.periodic_x ? 1 : 0,
             ctx.periodic_y ? 1 : 0,
             ctx.periodic_z ? 1 : 0,
-            0.5 / layer.native_grid.dx,
-            0.5 / layer.native_grid.dy,
-            0.5 / layer.native_grid.dz,
             ctx.enable_exchange ? 1 : 0);
     }
 
@@ -566,7 +647,7 @@ bool predict_from_stage(
             static_cast<Scalar *>(layer.m.y),
             static_cast<Scalar *>(layer.m.z),
             layer.cell_count,
-            scale);
+            static_cast<Scalar>(scale));
     }
 
     cudaError_t err = cudaGetLastError();
@@ -612,7 +693,7 @@ bool correct_rk4(Context &ctx, double dt, const char *operation) {
             static_cast<Scalar *>(layer.m.y),
             static_cast<Scalar *>(layer.m.z),
             layer.cell_count,
-            dt / 6.0);
+            static_cast<Scalar>(dt / 6.0));
     }
 
     cudaError_t err = cudaGetLastError();
@@ -655,7 +736,9 @@ bool correct_rk23(Context &ctx, double dt, const char *operation) {
             static_cast<Scalar *>(layer.m.y),
             static_cast<Scalar *>(layer.m.z),
             layer.cell_count,
-            dt);
+            static_cast<Scalar>(dt * (2.0 / 9.0)),
+            static_cast<Scalar>(dt * (1.0 / 3.0)),
+            static_cast<Scalar>(dt * (4.0 / 9.0)));
     }
 
     cudaError_t err = cudaGetLastError();
@@ -668,12 +751,43 @@ bool correct_rk23(Context &ctx, double dt, const char *operation) {
 }
 
 template <typename Scalar>
+bool refresh_mtj_transport_and_fields(
+    Context &ctx,
+    bool (*refresh_mtj)(Context &ctx),
+    double t_stage,
+    double dt_stage,
+    uint32_t stage_idx)
+{
+    if constexpr (std::is_same<Scalar, double>::value) {
+        if (ctx.mtj_transport != nullptr) {
+            if (!launch_multilayer_mtj_stage_eval_fp64(ctx, t_stage, dt_stage, stage_idx)) {
+                return false;
+            }
+            if (!launch_multilayer_interface_stt_fp64(ctx)) {
+                return false;
+            }
+            if (ctx.mtj_oersted != nullptr && !launch_multilayer_oersted_fp64(ctx)) {
+                return false;
+            }
+        }
+    } else if (ctx.mtj_transport != nullptr) {
+        ctx.last_error = "multilayer MTJ transport/circuit requires FP64 precision";
+        return false;
+    }
+    if (ctx.has_multilayer_mtj && !refresh_mtj(ctx)) {
+        return false;
+    }
+    return true;
+}
+
+template <typename Scalar>
 void launch_multilayer_rk4_step_impl(
     Context &ctx,
     double dt,
     fullmag_fdm_step_stats *stats,
     void (*refresh_demag)(Context &ctx),
     void (*refresh_exchange)(Context &ctx),
+    bool (*refresh_mtj)(Context &ctx),
     const char *operation)
 {
     if (!ctx.has_multilayer_plan_v2) {
@@ -686,16 +800,33 @@ void launch_multilayer_rk4_step_impl(
     }
 
     ctx.last_error.clear();
+    const double t_n = ctx.current_time;
     if (!save_original<Scalar>(ctx, operation)) return;
 
-    if (ctx.enable_demag) {
+    const bool reuse_demag =
+        ctx.enable_demag &&
+        context_endpoint_fields_are_fresh(ctx, OBSERVABLE_ENDPOINT_H_DEMAG);
+    const bool reuse_exchange =
+        ctx.enable_exchange &&
+        context_endpoint_fields_are_fresh(ctx, OBSERVABLE_ENDPOINT_H_EX);
+    if (reuse_demag || reuse_exchange) {
+        ++ctx.endpoint_field_cache.refresh_cache_hit_count;
+    }
+    if (ctx.enable_demag && !reuse_demag) {
         refresh_demag(ctx);
         if (!ctx.last_error.empty()) return;
     }
-    if (ctx.enable_exchange) {
+    if (ctx.enable_exchange && !reuse_exchange) {
         refresh_exchange(ctx);
         if (!ctx.last_error.empty()) return;
     }
+    if (!refresh_mtj_transport_and_fields<Scalar>(ctx, refresh_mtj, t_n, 0.0, 0u)) {
+        return;
+    }
+    ctx.endpoint_field_cache.valid_field_mask = 0;
+    ctx.observables_valid = false;
+    ctx.multilayer_pending_endpoint_field_mask = 0;
+
     if (!compute_rhs_into<Scalar>(ctx, &DeviceMultilayerLayer::k1, operation)) return;
     if (!predict_from_stage<Scalar>(ctx, &DeviceMultilayerLayer::k1, 0.5 * dt, operation)) return;
 
@@ -706,6 +837,9 @@ void launch_multilayer_rk4_step_impl(
     if (ctx.enable_exchange) {
         refresh_exchange(ctx);
         if (!ctx.last_error.empty()) return;
+    }
+    if (!refresh_mtj_transport_and_fields<Scalar>(ctx, refresh_mtj, t_n + 0.5 * dt, 0.5 * dt, 1u)) {
+        return;
     }
     if (!compute_rhs_into<Scalar>(ctx, &DeviceMultilayerLayer::k2, operation)) return;
     if (!predict_from_stage<Scalar>(ctx, &DeviceMultilayerLayer::k2, 0.5 * dt, operation)) return;
@@ -718,6 +852,9 @@ void launch_multilayer_rk4_step_impl(
         refresh_exchange(ctx);
         if (!ctx.last_error.empty()) return;
     }
+    if (!refresh_mtj_transport_and_fields<Scalar>(ctx, refresh_mtj, t_n + 0.5 * dt, 0.5 * dt, 2u)) {
+        return;
+    }
     if (!compute_rhs_into<Scalar>(ctx, &DeviceMultilayerLayer::k3, operation)) return;
     if (!predict_from_stage<Scalar>(ctx, &DeviceMultilayerLayer::k3, dt, operation)) return;
 
@@ -728,6 +865,9 @@ void launch_multilayer_rk4_step_impl(
     if (ctx.enable_exchange) {
         refresh_exchange(ctx);
         if (!ctx.last_error.empty()) return;
+    }
+    if (!refresh_mtj_transport_and_fields<Scalar>(ctx, refresh_mtj, t_n + dt, dt, 3u)) {
+        return;
     }
     if (!compute_rhs_into<Scalar>(ctx, &DeviceMultilayerLayer::k4, operation)) return;
     if (!correct_rk4<Scalar>(ctx, dt, operation)) return;
@@ -740,7 +880,19 @@ void launch_multilayer_rk4_step_impl(
         refresh_exchange(ctx);
         if (!ctx.last_error.empty()) return;
     }
+    if (!refresh_mtj_transport_and_fields<Scalar>(ctx, refresh_mtj, t_n + dt, dt, 4u)) {
+        return;
+    }
+    if constexpr (std::is_same<Scalar, double>::value) {
+        if (ctx.mtj_transport != nullptr &&
+            !launch_multilayer_mtj_commit_step_fp64(ctx, t_n, dt)) {
+            return;
+        }
+    }
 
+    ctx.multilayer_pending_endpoint_field_mask =
+        (ctx.enable_demag ? OBSERVABLE_ENDPOINT_H_DEMAG : 0) |
+        (ctx.enable_exchange ? OBSERVABLE_ENDPOINT_H_EX : 0);
     context_stage_accepted_step(ctx, dt);
     fullmag_fdm_note_multilayer_rhs_device_execution(ctx);
     fullmag_fdm_fill_step_stats_metadata(ctx, stats, dt);
@@ -753,6 +905,7 @@ void launch_multilayer_rk23_step_impl(
     fullmag_fdm_step_stats *stats,
     void (*refresh_demag)(Context &ctx),
     void (*refresh_exchange)(Context &ctx),
+    bool (*refresh_mtj)(Context &ctx),
     const char *operation)
 {
     if (!ctx.has_multilayer_plan_v2) {
@@ -765,16 +918,33 @@ void launch_multilayer_rk23_step_impl(
     }
 
     ctx.last_error.clear();
+    const double t_n = ctx.current_time;
     if (!save_original<Scalar>(ctx, operation)) return;
 
-    if (ctx.enable_demag) {
+    const bool reuse_demag =
+        ctx.enable_demag &&
+        context_endpoint_fields_are_fresh(ctx, OBSERVABLE_ENDPOINT_H_DEMAG);
+    const bool reuse_exchange =
+        ctx.enable_exchange &&
+        context_endpoint_fields_are_fresh(ctx, OBSERVABLE_ENDPOINT_H_EX);
+    if (reuse_demag || reuse_exchange) {
+        ++ctx.endpoint_field_cache.refresh_cache_hit_count;
+    }
+    if (ctx.enable_demag && !reuse_demag) {
         refresh_demag(ctx);
         if (!ctx.last_error.empty()) return;
     }
-    if (ctx.enable_exchange) {
+    if (ctx.enable_exchange && !reuse_exchange) {
         refresh_exchange(ctx);
         if (!ctx.last_error.empty()) return;
     }
+    if (!refresh_mtj_transport_and_fields<Scalar>(ctx, refresh_mtj, t_n, 0.0, 0u)) {
+        return;
+    }
+    ctx.endpoint_field_cache.valid_field_mask = 0;
+    ctx.observables_valid = false;
+    ctx.multilayer_pending_endpoint_field_mask = 0;
+
     if (!compute_rhs_into<Scalar>(ctx, &DeviceMultilayerLayer::k1, operation)) return;
     if (!predict_from_stage<Scalar>(ctx, &DeviceMultilayerLayer::k1, 0.5 * dt, operation)) return;
 
@@ -785,6 +955,9 @@ void launch_multilayer_rk23_step_impl(
     if (ctx.enable_exchange) {
         refresh_exchange(ctx);
         if (!ctx.last_error.empty()) return;
+    }
+    if (!refresh_mtj_transport_and_fields<Scalar>(ctx, refresh_mtj, t_n + 0.5 * dt, 0.5 * dt, 1u)) {
+        return;
     }
     if (!compute_rhs_into<Scalar>(ctx, &DeviceMultilayerLayer::k2, operation)) return;
     if (!predict_from_stage<Scalar>(ctx, &DeviceMultilayerLayer::k2, 0.75 * dt, operation)) return;
@@ -797,6 +970,9 @@ void launch_multilayer_rk23_step_impl(
         refresh_exchange(ctx);
         if (!ctx.last_error.empty()) return;
     }
+    if (!refresh_mtj_transport_and_fields<Scalar>(ctx, refresh_mtj, t_n + 0.75 * dt, 0.75 * dt, 2u)) {
+        return;
+    }
     if (!compute_rhs_into<Scalar>(ctx, &DeviceMultilayerLayer::k3, operation)) return;
     if (!correct_rk23<Scalar>(ctx, dt, operation)) return;
 
@@ -808,7 +984,19 @@ void launch_multilayer_rk23_step_impl(
         refresh_exchange(ctx);
         if (!ctx.last_error.empty()) return;
     }
+    if (!refresh_mtj_transport_and_fields<Scalar>(ctx, refresh_mtj, t_n + dt, dt, 3u)) {
+        return;
+    }
+    if constexpr (std::is_same<Scalar, double>::value) {
+        if (ctx.mtj_transport != nullptr &&
+            !launch_multilayer_mtj_commit_step_fp64(ctx, t_n, dt)) {
+            return;
+        }
+    }
 
+    ctx.multilayer_pending_endpoint_field_mask =
+        (ctx.enable_demag ? OBSERVABLE_ENDPOINT_H_DEMAG : 0) |
+        (ctx.enable_exchange ? OBSERVABLE_ENDPOINT_H_EX : 0);
     context_stage_accepted_step(ctx, dt);
     fullmag_fdm_note_multilayer_rhs_device_execution(ctx);
     fullmag_fdm_fill_step_stats_metadata(ctx, stats, dt);
@@ -827,6 +1015,7 @@ void launch_multilayer_rk4_step_fp64(
         stats,
         launch_multilayer_demag_field_fp64,
         launch_multilayer_exchange_field_fp64,
+        launch_multilayer_mtj_field_fp64,
         "launch_multilayer_rk4_step_fp64");
 }
 
@@ -841,6 +1030,7 @@ void launch_multilayer_rk4_step_fp32(
         stats,
         launch_multilayer_demag_field_fp32,
         launch_multilayer_exchange_field_fp32,
+        launch_multilayer_mtj_field_fp32,
         "launch_multilayer_rk4_step_fp32");
 }
 
@@ -855,6 +1045,7 @@ void launch_multilayer_rk23_step_fp64(
         stats,
         launch_multilayer_demag_field_fp64,
         launch_multilayer_exchange_field_fp64,
+        launch_multilayer_mtj_field_fp64,
         "launch_multilayer_rk23_step_fp64");
 }
 
@@ -869,6 +1060,7 @@ void launch_multilayer_rk23_step_fp32(
         stats,
         launch_multilayer_demag_field_fp32,
         launch_multilayer_exchange_field_fp32,
+        launch_multilayer_mtj_field_fp32,
         "launch_multilayer_rk23_step_fp32");
 }
 

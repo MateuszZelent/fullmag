@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <vector>
 
 namespace fullmag::fem {
@@ -18,6 +19,7 @@ struct MagnetoelasticRuntimeState {
     double b1 = 0.0;
     double b2 = 0.0;
     bool uniform_strain = true;
+    uint64_t strain_revision = 0;
     std::vector<double> strain_voigt;
     std::vector<double> h_xyz;
     double energy_joules = 0.0;

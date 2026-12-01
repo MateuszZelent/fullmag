@@ -1,0 +1,451 @@
+{
+  "document": {
+    "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "SteadyTransportOracle admits TransparentConformingH1 only; broken-H1 Robin MgO jump (Formulation 2A), nonlinear chord g(theta,V), and InterfaceCppSTT await Milestone 2."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "No backends/fem/gpu/cuda/transport/ directory exists (fail-closed at spin_transport.rs:1176-1181); requires native CUDA broken-H1 PCG/BoomerAMG and interface-STT kernels in Milestone 2."
+    },
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Single-grid ohmic/Valet-Fert exists, but variable-dz multilayer FVM tunnel-barrier transport, nonlinear g(theta,V), and InterfaceCppSTT fail closed pending Milestone 1."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Bounded single-grid M1 CUDA transport lacks multilayer variable-dz FVM MgO jump, nonlinear bias torkances, InterfaceCppSTT, and cuFFT open-boundary Oersted; Milestone 1 target."
+    }
+  ],
+  "symbols": [
+    {"id": "Phi", "latex": "\\Phi, \\Phi^-, \\Phi^+", "meaning": "Electrostatic scalar potential and its bottom (RL) and top (FL) traces on $\\Gamma_{\\mathrm{MgO}}$", "si_unit": "\\mathrm{V}"},
+    {"id": "dPhi", "latex": "\\Delta\\Phi, V", "meaning": "Local potential drop across the MgO tunnel barrier ($\\Phi^- - \\Phi^+$)", "si_unit": "\\mathrm{V}"},
+    {"id": "E_vec", "latex": "\\mathbf{E}", "meaning": "Electroquasistatic electric field $-\\nabla\\Phi$", "si_unit": "\\mathrm{V\\,m^{-1}}"},
+    {"id": "J_c", "latex": "\\mathbf{J}_c, \\mathbf{J}_c^\\pm", "meaning": "Signed conventional charge-current density and its traces on $\\Gamma_{\\mathrm{MgO}}$", "si_unit": "\\mathrm{A\\,m^{-2}}"},
+    {"id": "J_n", "latex": "J_n, J_{\\mathrm{in}}", "meaning": "Signed normal charge current density $\\mathbf{J}_c\\cdot\\hat{\\mathbf{n}}$ and terminal inlet flux", "si_unit": "\\mathrm{A\\,m^{-2}}"},
+    {"id": "sigma", "latex": "\\boldsymbol{\\sigma}, \\sigma, \\sigma_{\\mathrm{metal}}", "meaning": "Electrical conductivity tensor, isotropic scalar conductivity, and metallic layer conductivity", "si_unit": "\\mathrm{S\\,m^{-1}}"},
+    {"id": "Omega_c", "latex": "\\Omega_c, \\Omega^-, \\Omega^+", "meaning": "Conducting domain and lower (RL-side) / upper (FL-side) subdomains", "si_unit": "\\mathrm{m^3}"},
+    {"id": "Gamma_mgo", "latex": "\\Gamma_{\\mathrm{MgO}}, \\Gamma_{\\mathrm{bot}}", "meaning": "Oriented MgO tunnel interface and bottom terminal electrode boundary", "si_unit": "\\mathrm{m^2}"},
+    {"id": "n_hat", "latex": "\\hat{\\mathbf{n}}", "meaning": "Oriented stack unit normal pointing $\\mathrm{RL} \\to \\mathrm{FL}$ ($+\\hat{\\mathbf{z}}$ in `VPW34-TJ8562`)", "si_unit": "1"},
+    {"id": "m_vecs", "latex": "\\mathbf{m}, \\mathbf{m}_{\\mathrm{FL}}, \\mathbf{m}_{\\mathrm{RL}}", "meaning": "Local, free-layer interface, and reference-layer interface unit magnetizations", "si_unit": "1"},
+    {"id": "theta", "latex": "\\theta", "meaning": "Local relative angle between $\\mathbf{m}_{\\mathrm{FL}}$ and $\\mathbf{m}_{\\mathrm{RL}}$ ($\\cos\\theta = \\mathbf{m}_{\\mathrm{FL}}\\cdot\\mathbf{m}_{\\mathrm{RL}}$)", "si_unit": "\\mathrm{rad}"},
+    {"id": "g_cond", "latex": "g(\\theta, V), g_{\\mathrm{P}}, g_{\\mathrm{AP}}, g_{\\perp,0}", "meaning": "Local, parallel, antiparallel, and zero-bias midpoint areal chord tunnel conductances", "si_unit": "\\mathrm{S\\,m^{-2}}"},
+    {"id": "g_bdr", "latex": "G_{\\mathrm{diff,BDR}}, g_{\\mathrm{chord,BDR}}", "meaning": "Brinkman–Dynes–Rowell differential ($dJ_n/dV$) and chord ($J_n/V$) tunnel conductances", "si_unit": "\\mathrm{S\\,m^{-2}}"},
+    {"id": "Pt_tmr", "latex": "P_t, \\mathrm{TMR}_0", "meaning": "Effective tunnel spin polarization and zero-bias tunneling magnetoresistance ratio", "si_unit": "1"},
+    {"id": "A0", "latex": "A_0", "meaning": "WKB tunneling barrier decay factor $4\\sqrt{2 m_{\\mathrm{eff}}} t_{\\mathrm{MgO}}/(3\\hbar)$", "si_unit": "\\mathrm{J^{-1/2}}"},
+    {"id": "phi_B", "latex": "\\bar{\\phi}_B, \\Delta\\phi_B", "meaning": "Mean tunnel barrier height and barrier energy asymmetry", "si_unit": "\\mathrm{J}"},
+    {"id": "e_chg", "latex": "e", "meaning": "Elementary charge magnitude ($1.602\\,176\\,634\\times 10^{-19}$)", "si_unit": "\\mathrm{C}"},
+    {"id": "hbar", "latex": "\\hbar", "meaning": "Reduced Planck constant ($1.054\\,571\\,817\\times 10^{-34}$)", "si_unit": "\\mathrm{J\\,s}"},
+    {"id": "V_I_term", "latex": "V_{\\mathrm{term}}, I_{\\mathrm{app}}", "meaning": "Floating equipotential terminal voltage and prescribed total terminal current", "si_unit": "\\mathrm{V}, \\mathrm{A}"},
+    {"id": "Lambda_crowd", "latex": "\\Lambda_{\\mathrm{crowd}}", "meaning": "Dimensionless lateral vortex current-crowding parameter $g_{\\mathrm{P},0} R^2/(\\sigma_{\\mathrm{metal}} t_{\\mathrm{metal}})$", "si_unit": "1"},
+    {"id": "R_t_metal", "latex": "R, t_{\\mathrm{metal}}", "meaning": "Pillar radius and lateral metallic-shunt layer thickness", "si_unit": "\\mathrm{m}"},
+    {"id": "tau_surf", "latex": "\\boldsymbol{\\tau}_{\\mathrm{surf}}^{\\mathrm{FL}}, \\boldsymbol{\\tau}_{\\mathrm{surf}}^{\\mathrm{RL}}", "meaning": "Interfacial spin-transfer torque densities on free and reference MgO faces", "si_unit": "\\mathrm{J\\,m^{-2}}"},
+    {"id": "tau_tilde", "latex": "\\tilde{\\tau}_{\\mathrm{DL}}^{\\mathrm{FL}}, \\tilde{\\tau}_{\\mathrm{DL}}^{\\mathrm{RL}}, \\tilde{\\tau}_{\\mathrm{FL}}", "meaning": "Damping-like and field-like interfacial torque amplitudes ($\\tau/\\sin\\theta$)", "si_unit": "\\mathrm{J\\,m^{-2}}"},
+    {"id": "gamma_e", "latex": "\\gamma_e", "meaning": "Electron angular gyromagnetic ratio magnitude ($1.760\\,859\\,63\\times 10^{11}$)", "si_unit": "\\mathrm{s^{-1}\\,T^{-1}}"},
+    {"id": "Ms_alpha", "latex": "M_s, \\alpha", "meaning": "Local saturation magnetization and Gilbert damping constant", "si_unit": "\\mathrm{A\\,m^{-1}}, 1"},
+    {"id": "T_sl", "latex": "\\mathbf{T}_{\\mathrm{SL},G}, \\boldsymbol{\\tau}_{\\mathrm{SL,explicit}}", "meaning": "Slonczewski Gilbert-source torque and single-converted explicit LLG RHS torque", "si_unit": "\\mathrm{s^{-1}}"},
+    {"id": "test_v", "latex": "\\mathbf{v}, v", "meaning": "Vector and scalar finite-element test functions", "si_unit": "1"},
+    {"id": "Q_qs", "latex": "Q_{ia}, q_{s,\\parallel}", "meaning": "Charge-equivalent spin-current tensor and longitudinal interfacial spin flux", "si_unit": "\\mathrm{A\\,m^{-2}}"},
+    {"id": "mu_s", "latex": "\\boldsymbol{\\mu}_s, \\Delta\\boldsymbol{\\mu}_s", "meaning": "Full spin-channel potential splitting ($V_\\uparrow - V_\\downarrow$) and interface jump", "si_unit": "\\mathrm{V}"},
+    {"id": "sigma_s", "latex": "\\sigma_s", "meaning": "Bulk spin conductivity in the Valet–Fert drift-diffusion model", "si_unit": "\\mathrm{S\\,m^{-1}}"},
+    {"id": "lambdas", "latex": "\\lambda_{\\mathrm{sf}}, \\lambda_J, \\lambda_\\phi", "meaning": "Spin-diffusion, exchange precession, and transverse spin-dephasing lengths", "si_unit": "\\mathrm{m}"},
+    {"id": "R_spin", "latex": "\\mathbf{R}_J, \\mathbf{R}_\\phi", "meaning": "Exchange-precession and transverse-dephasing spin-current reaction densities", "si_unit": "\\mathrm{A\\,m^{-3}}"},
+    {"id": "T_tr", "latex": "\\mathbf{T}_{\\mathrm{tr},G}", "meaning": "Absorbed drift-diffusion Gilbert-source spin torque", "si_unit": "\\mathrm{s^{-1}}"},
+    {"id": "G_updown", "latex": "G_\\uparrow, G_\\downarrow", "meaning": "Spin-up and spin-down metallic FM/NM interface conductances", "si_unit": "\\mathrm{S\\,m^{-2}}"},
+    {"id": "H_oe", "latex": "\\mathbf{H}_{\\mathrm{oe}}", "meaning": "Self-consistent magnetoquasistatic Oersted magnetic field", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "V_bd", "latex": "V_{\\mathrm{BD}}, \\rho_{\\mathrm{BD}}", "meaning": "MgO dielectric breakdown voltage threshold and dimensionless safety ratio", "si_unit": "\\mathrm{V}, 1"},
+    {"id": "dSdV", "latex": "dS, dV", "meaning": "Surface area and volume integration measures", "si_unit": "\\mathrm{m^2}, \\mathrm{m^3}"}
+  ],
+  "sources": [
+    {
+      "id": "py-current-transport",
+      "path": "packages/fullmag-py/src/fullmag/model/current_transport.py",
+      "symbol": "class CurrentTransport",
+      "responsibility": "Public 3D charge transport model definition.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "py-equipotential-terminal",
+      "path": "packages/fullmag-py/src/fullmag/model/current_transport.py",
+      "symbol": "class EquipotentialCurrentTerminal",
+      "responsibility": "Floating equipotential total-current boundary condition.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "py-interface-cpp-stt",
+      "path": "packages/fullmag-py/src/fullmag/model/spin_torque.py",
+      "symbol": "class InterfaceCppSTT",
+      "responsibility": "Semantic-only placeholder for interface-flux CPP STT.",
+      "evidence_status": "semantic_only"
+    },
+    {
+      "id": "py-spin-drift-diffusion",
+      "path": "packages/fullmag-py/src/fullmag/model/spin_transport.py",
+      "symbol": "class SpinDriftDiffusion",
+      "responsibility": "Public 3D Valet-Fert spin-charge drift-diffusion model.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "py-mixing-interface",
+      "path": "packages/fullmag-py/src/fullmag/model/spin_transport.py",
+      "symbol": "class MixingConductanceSpinInterface",
+      "responsibility": "Public metallic FM/NM Brataas-Nazarov-Bauer spin-mixing interface.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "fdm-cpu-slonc",
+      "path": "crates/fullmag-engine/src/fdm/cpu/fields/direct_torques.rs",
+      "symbol": "slonczewski_prefactor",
+      "responsibility": "Canonical slonczewski.fullmag.v2 prefactor on FDM CPU reference.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "fdm-gpu-slonc",
+      "path": "backends/fdm/gpu/cuda/integrators/prescribed_spin_torques_fp64.cuh",
+      "symbol": "add_prescribed_spin_torques_fp64",
+      "responsibility": "Canonical slonczewski.fullmag.v2 direct-torque kernel on FDM GPU.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "fem-cpu-slonc",
+      "path": "backends/fem/cpu/mfem/interactions/stt_slonczewski.cpp",
+      "symbol": "add_slonczewski_stt_rhs_aos",
+      "responsibility": "Canonical slonczewski.fullmag.v2 direct-torque kernel on FEM CPU.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "fem-gpu-slonc",
+      "path": "backends/fem/gpu/cuda/interactions/stt/stt_kernels.cu",
+      "symbol": "slonczewski_stt_rhs_kernel",
+      "responsibility": "Canonical slonczewski.fullmag.v2 CUDA direct-torque kernel on FEM GPU.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "fdm-cpu-coupled-transport",
+      "path": "crates/fullmag-engine/src/fdm/cpu/transport/coupled_charge_spin.rs",
+      "symbol": "CoupledChargeSpinProblem",
+      "responsibility": "Single-grid reference 3D Valet-Fert charge and spin solver.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "fem-cpu-rt0-oersted",
+      "path": "backends/fem/cpu/mfem/transport/conservative_current_view.cpp",
+      "symbol": "solve_weighted_rt0_projection",
+      "responsibility": "Sparse KKT conservative H(div) RT0 current projection for Oersted.",
+      "evidence_status": "implemented_partial"
+    },
+    {
+      "id": "plan-spin-torque-gate",
+      "path": "crates/fullmag-plan/src/spin_torque.rs",
+      "symbol": "resolve_legacy_spin_torque",
+      "responsibility": "Planner gate enforcing slonczewski.fullmag.v2 and fail-closing InterfaceCppSTT.",
+      "evidence_status": "verified_fail_closed"
+    },
+    {
+      "id": "plan-fem-transport-gate",
+      "path": "crates/fullmag-plan/src/spin_transport.rs",
+      "symbol": "resolve_m1_fem_spin_transport",
+      "responsibility": "Planner gate admitting bounded FEM CPU M1 and fail-closing FEM GPU and broken-H1.",
+      "evidence_status": "verified_fail_closed"
+    },
+    {
+      "id": "contract-tunnel-charge",
+      "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
+      "symbol": "DOC-ANCHOR:mtj-1020-tunnel-charge-contract",
+      "responsibility": "Normative Tier-1 3D Ohm plus sharp MgO jump condition contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "contract-bdr-conductance",
+      "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
+      "symbol": "DOC-ANCHOR:mtj-1020-bdr-conductance-contract",
+      "responsibility": "Normative coherent Delta-1 and Brinkman-Dynes-Rowell chord conductance contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "contract-torkance-stt",
+      "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
+      "symbol": "DOC-ANCHOR:mtj-1020-torkance-stt-contract",
+      "responsibility": "Normative Sankey-Kubota bias-dependent DL/FL torkance and RL reaction contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "contract-broken-h1",
+      "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
+      "symbol": "DOC-ANCHOR:mtj-1020-broken-h1-mortar-contract",
+      "responsibility": "Normative Tier-1 broken-H1 subdomain-P1 SPD Robin weak form (Formulation 2A).",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "contract-tier2-dd",
+      "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
+      "symbol": "DOC-ANCHOR:mtj-1020-drift-diffusion-tier2-contract",
+      "responsibility": "Normative Tier-2 3D Valet-Fert plus Onsager spin-mixing and 2A/2B barrier contract.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "contract-pillar-oersted",
+      "path": "docs/physics/1020-mtj-tunnel-barrier-coupled-charge-spin-transport.md",
+      "symbol": "DOC-ANCHOR:mtj-1020-multilayer-oersted-contract",
+      "responsibility": "Normative dynamic non-uniform pillar Oersted and dielectric breakdown watch contract.",
+      "evidence_status": "planned_contract"
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-1020-bulk-ohm",
+      "symbols": ["E_vec", "Phi", "J_c", "sigma", "m_vecs", "Omega_c", "Gamma_mgo"],
+      "sources": ["py-current-transport", "contract-tunnel-charge"]
+    },
+    {
+      "id": "eq-1020-tunnel-jump",
+      "symbols": ["J_c", "n_hat", "J_n", "g_cond", "theta", "dPhi", "Phi", "m_vecs", "Gamma_mgo"],
+      "sources": ["contract-tunnel-charge"]
+    },
+    {
+      "id": "eq-1020-zero-bias-conductance",
+      "symbols": ["g_cond", "theta", "Pt_tmr"],
+      "sources": ["contract-bdr-conductance"]
+    },
+    {
+      "id": "eq-1020-bdr-chord-vs-diff",
+      "symbols": ["g_bdr", "g_cond", "dPhi", "A0", "phi_B", "e_chg", "theta"],
+      "sources": ["contract-bdr-conductance"]
+    },
+    {
+      "id": "eq-1020-floating-terminal",
+      "symbols": ["Phi", "Gamma_mgo", "V_I_term", "sigma", "n_hat", "dSdV", "Lambda_crowd", "g_cond", "R_t_metal"],
+      "sources": ["py-equipotential-terminal", "contract-tunnel-charge"]
+    },
+    {
+      "id": "eq-1020-slonczewski-torkance",
+      "symbols": ["tau_surf", "tau_tilde", "dPhi", "m_vecs"],
+      "sources": ["fdm-cpu-slonc", "fdm-gpu-slonc", "fem-cpu-slonc", "fem-gpu-slonc", "contract-torkance-stt"]
+    },
+    {
+      "id": "eq-1020-interface-flux-llg",
+      "symbols": ["test_v", "T_sl", "dSdV", "Gamma_mgo", "gamma_e", "Ms_alpha", "tau_surf", "m_vecs"],
+      "sources": ["py-interface-cpp-stt", "plan-spin-torque-gate", "contract-torkance-stt"]
+    },
+    {
+      "id": "eq-1020-broken-h1-weak",
+      "symbols": ["Omega_c", "sigma", "Phi", "test_v", "dSdV", "Gamma_mgo", "g_cond", "theta", "dPhi", "J_n"],
+      "sources": ["plan-fem-transport-gate", "contract-broken-h1"]
+    },
+    {
+      "id": "eq-1020-tier2-valet-fert",
+      "symbols": ["Q_qs", "sigma_s", "lambdas", "mu_s", "m_vecs", "T_tr", "gamma_e", "Ms_alpha", "hbar", "e_chg", "R_spin", "G_updown", "dPhi"],
+      "sources": ["py-spin-drift-diffusion", "py-mixing-interface", "fdm-cpu-coupled-transport", "contract-tier2-dd"]
+    },
+    {
+      "id": "eq-1020-dynamic-oersted",
+      "symbols": ["H_oe", "J_c", "Omega_c", "dSdV", "V_bd", "Gamma_mgo", "dPhi"],
+      "sources": ["fem-cpu-rt0-oersted", "contract-pillar-oersted"]
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "TunnelBarrierInterface.ra_p",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "\\Omega\\cdot\\mathrm{m}^2",
+        "validation": "Strictly positive float; mutually exclusive with explicit `g_p`",
+        "meaning": "Parallel-state zero-bias resistance-area product $(RA)_{\\mathrm{P},0} = g_{\\mathrm{P},0}^{-1}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].ra_p"
+      },
+      {
+        "python": "TunnelBarrierInterface.tmr_0",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Finite float $\\ge 0$; mutually exclusive with explicit `g_ap`",
+        "meaning": "Zero-bias tunneling magnetoresistance ratio $(g_{\\mathrm{P},0}-g_{\\mathrm{AP},0})/g_{\\mathrm{AP},0}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].tmr_0"
+      },
+      {
+        "python": "TunnelBarrierInterface.g_p",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "\\mathrm{S\\,m^{-2}}",
+        "validation": "Strictly positive float (or derived from `1/ra_p`); `ValueError` if $\\le 0$",
+        "meaning": "Parallel-state zero-bias areal chord conductance $g_{\\mathrm{P},0}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].g_p"
+      },
+      {
+        "python": "TunnelBarrierInterface.g_ap",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "\\mathrm{S\\,m^{-2}}",
+        "validation": "Strictly positive float $\\le g_{\\mathrm{P},0}$ (or derived from `g_p/(1+tmr_0)`)",
+        "meaning": "Antiparallel-state zero-bias areal chord conductance $g_{\\mathrm{AP},0}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].g_ap"
+      },
+      {
+        "python": "TunnelBarrierInterface.v_half",
+        "type": "float | None",
+        "default": "None",
+        "si_unit": "\\mathrm{V}",
+        "validation": "Strictly positive float or `None`; `ValueError` if $\\le 0$",
+        "meaning": "Half-TMR bias roll-off voltage $V_{1/2}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].v_half"
+      },
+      {
+        "python": "TunnelBarrierInterface.bdr_c1_p",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{V^{-1}}",
+        "validation": "Finite float; `ValueError` if NaN/Inf",
+        "meaning": "Linear chord-conductance bias coefficient $c_{\\mathrm{P},1}$ in P state",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].bdr_c1_p"
+      },
+      {
+        "python": "TunnelBarrierInterface.bdr_c2_p",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{V^{-2}}",
+        "validation": "Finite float $\\ge 0$; `ValueError` if $< 0$",
+        "meaning": "Quadratic chord-conductance bias coefficient $c_{\\mathrm{P},2}$ in P state",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].bdr_c2_p"
+      },
+      {
+        "python": "TunnelBarrierInterface.bdr_c1_ap",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{V^{-1}}",
+        "validation": "Finite float; `ValueError` if NaN/Inf",
+        "meaning": "Linear chord-conductance bias coefficient $c_{\\mathrm{AP},1}$ in AP state",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].bdr_c1_ap"
+      },
+      {
+        "python": "TunnelBarrierInterface.bdr_c2_ap",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{V^{-2}}",
+        "validation": "Finite float $\\ge 0$; `ValueError` if $< 0$",
+        "meaning": "Quadratic chord-conductance bias coefficient $c_{\\mathrm{AP},2}$ in AP state",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].bdr_c2_ap"
+      },
+      {
+        "python": "TunnelBarrierInterface.torkance_dl_a1",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{J\\,m^{-2}\\,V^{-1}}",
+        "validation": "Finite float; `ValueError` if NaN/Inf",
+        "meaning": "Linear damping-like interfacial torkance $a_1$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].torkance_dl_a1"
+      },
+      {
+        "python": "TunnelBarrierInterface.torkance_dl_a2",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-2}\\,V^{-2}}",
+        "validation": "Finite float; `ValueError` if NaN/Inf",
+        "meaning": "Quadratic bias-asymmetry damping-like torque coefficient $a_2$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].torkance_dl_a2"
+      },
+      {
+        "python": "TunnelBarrierInterface.torkance_fl_b0",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "Finite float; `ValueError` if NaN/Inf",
+        "meaning": "Zero-bias field-like / MgO interlayer exchange coefficient $b_0 = -J_{\\mathrm{IEC}}^{\\mathrm{MgO}}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].torkance_fl_b0"
+      },
+      {
+        "python": "TunnelBarrierInterface.torkance_fl_b1",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-2}\\,V^{-1}}",
+        "validation": "Finite float; `ValueError` if NaN/Inf",
+        "meaning": "Linear field-like interfacial torkance $b_1$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].torkance_fl_b1"
+      },
+      {
+        "python": "TunnelBarrierInterface.torkance_fl_b2",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\mathrm{J\\,m^{-2}\\,V^{-2}}",
+        "validation": "Finite float; `ValueError` if NaN/Inf",
+        "meaning": "Quadratic field-like interfacial torque coefficient $b_2$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].torkance_fl_b2"
+      },
+      {
+        "python": "TunnelBarrierInterface.v_breakdown",
+        "type": "float",
+        "default": "1.0",
+        "si_unit": "\\mathrm{V}",
+        "validation": "Strictly positive finite float; `ValueError` if $\\le 0$",
+        "meaning": "Dielectric breakdown voltage limit $V_{\\mathrm{BD}}$ for barrier monitoring",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].v_breakdown"
+      },
+      {
+        "python": "TunnelBarrierInterface.refresh_mode",
+        "type": "str",
+        "default": "\"per_rk_stage\"",
+        "si_unit": "1",
+        "validation": "Enum in `{\"per_rk_stage\", \"unit_bias_linear_scaling\", \"magnetization_threshold\"}`; `ValueError` otherwise",
+        "meaning": "Quasi-static transport refresh cadence inside RK time integration",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].refresh_mode"
+      },
+      {
+        "python": "TunnelBarrierInterface.barrier_formulation",
+        "type": "str",
+        "default": "\"broken_h1_robin\"",
+        "si_unit": "1",
+        "validation": "Enum in `{\"broken_h1_robin\", \"volumetric_effective_sigma\"}`; `ValueError` otherwise",
+        "meaning": "Selects canonical broken-$H^1$ Robin jump (Formulation 2A) or comparative volumetric $\\sigma_{\\mathrm{MgO}}$ (Formulation 2B)",
+        "backend_support": "Planned M1 (FVM face jump), M2 (`broken_h1_robin`), M3 (`volumetric_effective_sigma`)",
+        "problem_ir": "transport.tunnel_barriers[].barrier_formulation"
+      },
+      {
+        "python": "TunnelBarrierInterface.reaction_on_reference",
+        "type": "bool",
+        "default": "True",
+        "si_unit": "1",
+        "validation": "Boolean; `TypeError` if non-bool",
+        "meaning": "Enables angular-momentum-conserving reaction torque $\\boldsymbol{\\tau}_{\\mathrm{surf}}^{\\mathrm{RL}}$ on RL",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].reaction_on_reference"
+      },
+      {
+        "python": "InterfaceCppSTT.realization",
+        "type": "str",
+        "default": "\"slonczewski_interface_flux.v1\"",
+        "si_unit": "1",
+        "validation": "Must equal `\"slonczewski_interface_flux.v1\"`; mutually exclusive with thin-layer homogenized STT on the same interface",
+        "meaning": "Binds interfacial spin-transfer torque flux directly to $\\Gamma_{\\mathrm{MgO}}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`semantic_only` today)",
+        "problem_ir": "spin_torques[].realization"
+      }
+    ]
+  }
+}

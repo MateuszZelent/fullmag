@@ -38,7 +38,7 @@ return-current paths.
 
 The scientific target is not a full transient Maxwell solve. Fullmag will
 calculate a spatial magnetic-field basis once and reuse it in subsequent LLG
-stages:
+stages (including circuit-coupled MTJ field-line antennas and series rectennas where $I_{\mathrm{FL}}(t)$ is solved inside each RK stage by `ExternalCircuit` and superposed with dynamic pillar Oersted fields; see [`docs/physics/1030-mtj-lumped-external-circuit-bias-tee-and-rectenna-coupling.md`](1030-mtj-lumped-external-circuit-bias-tee-and-rectenna-coupling.md) and [`docs/adr/0089-mtj-external-circuit-and-electrical-observables-contract.md`](../adr/0089-mtj-external-circuit-and-electrical-observables-contract.md)):
 
 (antenna-separable-field-basis)=
 ```{math}

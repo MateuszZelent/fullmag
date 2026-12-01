@@ -9,7 +9,11 @@ import {
   useState,
   type CSSProperties,
 } from "react";
-import type { PanelImperativeHandle } from "react-resizable-panels";
+import type {
+  GroupImperativeHandle,
+  Layout,
+  PanelImperativeHandle,
+} from "react-resizable-panels";
 import { GripVertical } from "lucide-react";
 
 import { Button } from "@/shared/ui/Button";
@@ -201,7 +205,7 @@ export function WorkspaceDockLayout() {
   });
   const [panelModes, setPanelModes] = useState<Record<string, PanelMode>>({});
   const panels = useRef<Record<string, PanelImperativeHandle | null>>({});
-
+  const columnGroup = useRef<GroupImperativeHandle | null>(null);
   // Docked and visible, but folded to its header like the collapsed ribbon.
   const bottomDockFolded =
     panelVisible.bottom &&
@@ -211,7 +215,8 @@ export function WorkspaceDockLayout() {
   // Narrow windows give the content the width: side panels collapse to their
   // rails below 760 px and come back as they were when the window widens.
   // A rail icon still opens a panel docked in a narrow window.
-  const narrowRestore = useRef<{ left: boolean; right: boolean } | null>(null);
+  const narrowRestore = useRef<{ left: boolean; right: boolean; layout?: Layout } | null>(null);
+  const pendingWideLayout = useRef<Layout | undefined>(undefined);
   useEffect(() => {
     if (typeof window.matchMedia !== "function") return;
     const query = window.matchMedia("(max-width: 759px)");
@@ -221,12 +226,14 @@ export function WorkspaceDockLayout() {
         narrowRestore.current = {
           left: visibleNow.left,
           right: visibleNow.right,
+          layout: columnGroup.current?.getLayout(),
         };
         kernel.layout.setPanelVisible("left", false);
         kernel.layout.setPanelVisible("right", false);
       } else if (!query.matches && narrowRestore.current !== null) {
         const previous = narrowRestore.current;
         narrowRestore.current = null;
+        pendingWideLayout.current = previous.layout;
         kernel.layout.setPanelVisible("left", previous.left);
         kernel.layout.setPanelVisible("right", previous.right);
       }
@@ -317,8 +324,36 @@ export function WorkspaceDockLayout() {
   }, []);
 
   useEffect(() => {
+    const group = columnGroup.current;
+    const currentLayout = group?.getLayout();
+    const savedLayout = pendingWideLayout.current;
+    if (group && currentLayout && savedLayout && narrowRestore.current === null) {
+      pendingWideLayout.current = undefined;
+      const panelIds = Object.keys(currentLayout);
+      if (panelIds.length === Object.keys(savedLayout).length && panelIds.every(id => id in savedLayout)) {
+        group.setLayout(savedLayout);
+      }
+    }
+
+    const hideNarrowSides = group && currentLayout &&
+      "panel-left" in currentLayout && "panel-right" in currentLayout && "viewport-main" in currentLayout &&
+      narrowRestore.current !== null && !dockedPanels["panel-left"] && !dockedPanels["panel-right"];
+    if (hideNarrowSides) {
+      const sideSize = currentLayout["panel-left"] + currentLayout["panel-right"];
+      if (sideSize > 0) {
+        // Apply both collapses together so the remaining panel minimums can fit.
+        group.setLayout({
+          ...currentLayout,
+          "panel-left": 0,
+          "panel-right": 0,
+          "viewport-main": currentLayout["viewport-main"] + sideSize,
+        });
+      }
+    }
+
     for (const [id, panel] of Object.entries(panels.current)) {
       if (!panel || dockedPanels[id] === undefined) continue;
+      if (hideNarrowSides && (id === "panel-left" || id === "panel-right")) continue;
       if (dockedPanels[id]) {
         if (panel.isCollapsed()) panel.expand();
       } else {
@@ -416,6 +451,7 @@ export function WorkspaceDockLayout() {
                 autoSaveId={`fullmag-workspace-columns:${surfaceTone === "analyze" ? "analyze-v1" : "retained-v1"}:${columns.map((column) => column.slotId).join("|")}`}
                 direction="horizontal"
                 panelCount={columns.length}
+                groupRef={columnGroup}
               >
                 {columns.map((column, index) => {
                   const isAnalyzeSurface = surfaceTone === "analyze";

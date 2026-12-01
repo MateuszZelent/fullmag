@@ -10,6 +10,8 @@ pub(crate) mod execute;
 mod gpu_m1_transport_session;
 #[cfg(feature = "cuda")]
 pub(crate) mod live_observations;
+#[cfg(any(feature = "cuda", test))]
+pub(crate) mod mtj_transport;
 #[cfg(feature = "cuda")]
 pub(crate) mod multilayer;
 pub(crate) mod native;
@@ -29,17 +31,31 @@ pub(crate) fn canonical_fdm_time(plan: &fullmag_ir::FdmPlanIR, solver_time_s: f6
     solver_time_s + plan.time_stage.start_time_s
 }
 
-/// Translate only published copies. Native integration, schedules and waveform
-/// evaluation retain their stage-local clock; relaxation retains pseudo-time.
+/// Clock emitted by standalone CUDA FDM stage execution.
+pub(crate) fn fdm_cuda_publication_time_frame(
+    plan: &fullmag_ir::FdmPlanIR,
+) -> crate::StageStepTimeFrame {
+    use crate::StageStepTimeFrame::{Absolute, StageLocal};
+
+    if plan.relaxation.is_none()
+        && matches!(
+            plan.time_stage.study_kind,
+            fullmag_ir::StudyKindIR::TimeEvolution | fullmag_ir::StudyKindIR::Unknown
+        )
+    {
+        Absolute
+    } else {
+        StageLocal
+    }
+}
+
+/// Translate only published copies. Native integration and schedules retain
+/// their stage-local clock, including relaxation pseudo-time.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn canonical_fdm_publication_time(plan: &fullmag_ir::FdmPlanIR, solver_time_s: f64) -> f64 {
-    if plan.relaxation.is_none()
-        && matches!(plan.time_stage.study_kind,
-            fullmag_ir::StudyKindIR::TimeEvolution | fullmag_ir::StudyKindIR::Unknown)
-    {
-        canonical_fdm_time(plan, solver_time_s)
-    } else {
-        solver_time_s
+    match fdm_cuda_publication_time_frame(plan) {
+        crate::StageStepTimeFrame::Absolute => canonical_fdm_time(plan, solver_time_s),
+        crate::StageStepTimeFrame::StageLocal => solver_time_s,
     }
 }
 
@@ -69,6 +85,10 @@ mod publication_clock_tests {
         let mut plan = fullmag_ir::FdmPlanIR::default();
         plan.time_stage.start_time_s = 2e-12;
         plan.time_stage.study_kind = fullmag_ir::StudyKindIR::TimeEvolution;
+        assert_eq!(
+            super::fdm_cuda_publication_time_frame(&plan),
+            crate::StageStepTimeFrame::Absolute
+        );
         let local = crate::types::StepStats {step: 22, time: 3e-12, dt: 1e-14, ..Default::default()};
         let published = super::canonical_fdm_publication_stats(&plan, local.clone());
         let clock = super::canonical_fdm_publication_clock(&plan, &local);
@@ -83,6 +103,10 @@ mod publication_clock_tests {
         let initial = crate::types::StepStats::default();
         assert_eq!(super::canonical_fdm_publication_clock(&plan, &initial).time_seconds, 2e-12);
         plan.time_stage.study_kind = fullmag_ir::StudyKindIR::Relaxation;
+        assert_eq!(
+            super::fdm_cuda_publication_time_frame(&plan),
+            crate::StageStepTimeFrame::StageLocal
+        );
         assert_eq!(super::canonical_fdm_publication_stats(&plan, local.clone()).time, local.time);
         plan.time_stage.study_kind = fullmag_ir::StudyKindIR::Unknown;
         plan.relaxation = Some(fullmag_ir::RelaxationControlIR {

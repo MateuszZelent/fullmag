@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -28,6 +29,7 @@ using fullmag::fem::transport::ChargeGauge;
 using fullmag::fem::transport::TransportConstitutiveModel;
 using fullmag::fem::transport::SteadyTransportOracle;
 using fullmag::fem::transport::SteadyTransportParameters;
+using fullmag::fem::transport::SteadyTransportSession;
 
 constexpr double kTolerance = 2.0e-10;
 
@@ -1387,6 +1389,282 @@ void gpu_cudss_transport_parity_when_cuda_enabled()
 #endif
 }
 
+void persistent_session_m1_parity_charge_reuse_and_warm_start()
+{
+    using fullmag::fem::multiphysics::SparseCpuBackendPolicy;
+
+    auto mesh = std::make_unique<mfem::Mesh>(
+        mfem::Mesh::MakeCartesian3D(6, 2, 2, mfem::Element::TETRAHEDRON, 1.0, 0.4, 0.4));
+    const int n_nodes = mesh->GetNV();
+    const int n_elems = mesh->GetNE();
+    std::vector<double> sigma_vec(static_cast<std::size_t>(n_elems), 4.0);
+    for (int e = 0; e < n_elems; ++e) {
+        mesh->GetElement(e)->SetAttribute(e + 1);
+    }
+
+    const auto electrodes = x_electrodes(*mesh);
+    const int max_bdr = mesh->bdr_attributes.Max();
+    mfem::Array<int> no_spin_dirichlet(max_bdr);
+    no_spin_dirichlet = 0;
+
+    // Identify left (x=0) and right (x=1) boundary attributes.
+    std::vector<double> base_bdr_values(static_cast<std::size_t>(max_bdr), 0.0);
+    std::vector<double> scaled_bdr_values(static_cast<std::size_t>(max_bdr), 0.0);
+    constexpr double kRefV = 0.25;
+    constexpr double kScale = 0.5;
+    for (int b = 0; b < mesh->GetNBE(); ++b) {
+        const int attr = mesh->GetBdrAttribute(b);
+        if (electrodes[attr - 1] == 0) {
+            continue;
+        }
+        mfem::Array<int> verts;
+        mesh->GetBdrElementVertices(b, verts);
+        const double x = mesh->GetVertex(verts[0])[0];
+        const double v0 = (x < 0.5) ? 1.0 : 0.0;
+        base_bdr_values[static_cast<std::size_t>(attr - 1)] = v0;
+        scaled_bdr_values[static_cast<std::size_t>(attr - 1)] = kRefV + kScale * (v0 - 1.0);
+    }
+
+    SteadyTransportParameters params;
+    params.constitutive_model = TransportConstitutiveModel::OneWay;
+    params.sigma_s_spm = 5.0;
+    params.polarization_p = 0.25;
+    params.theta_sh = 0.12;
+    params.lambda_sf_m = 0.3;
+    params.lambda_j_m = 0.15;
+    params.lambda_phi_m = 0.25;
+    params.gamma_e_per_ts = 1.76085963023e11;
+    params.saturation_magnetization_apm = 8.0e5;
+    params.relative_tolerance = 1.0e-12;
+    params.maximum_iterations = 2000;
+    // Use iterative MFEM GMRES to deterministically exercise Krylov warm-start reduction.
+    params.cpu_backend = SparseCpuBackendPolicy::MfemSerial;
+
+    // Keep a separate mesh clone for independent cold one-shot oracle comparisons.
+    mfem::Mesh cold_mesh(*mesh);
+    mfem::Vector sigma_mfem(n_elems);
+    for (int e = 0; e < n_elems; ++e) {
+        sigma_mfem[e] = sigma_vec[static_cast<std::size_t>(e)];
+    }
+    mfem::PWConstCoefficient cold_sigma(sigma_mfem);
+
+    SteadyTransportSession session(std::move(mesh), sigma_vec, params);
+    require(session.session_id() > 0, "persistent session must have a nonzero session_id");
+    require(session.node_count() == static_cast<std::uint64_t>(n_nodes),
+        "persistent session node_count mismatch");
+
+    auto make_uniform_m = [&](double mx, double my, double mz) {
+        const double inv = 1.0 / std::sqrt(mx * mx + my * my + mz * mz);
+        std::vector<double> out(static_cast<std::size_t>(3 * n_nodes));
+        for (int i = 0; i < n_nodes; ++i) {
+            out[3 * i + 0] = mx * inv;
+            out[3 * i + 1] = my * inv;
+            out[3 * i + 2] = mz * inv;
+        }
+        return out;
+    };
+
+    const auto m0 = make_uniform_m(0.1, 0.2, 1.0);
+    const auto m1 = make_uniform_m(0.1008, 0.2005, 1.0);
+
+    // 1. Initial evaluation at m0 with base voltage.
+    const auto d0 = session.evaluate_m1(
+        m0.data(), static_cast<std::uint64_t>(m0.size()),
+        electrodes, base_bdr_values, ChargeGauge::BoundaryReference,
+        no_spin_dirichlet, nullptr);
+    require(d0.charge.converged && d0.spin.converged, "session M1 eval 0 did not converge");
+    require(d0.mesh_rebuild_count == 0, "session M1 eval 0 rebuilt mesh");
+    require(d0.charge_solve_count == 1 && d0.charge_cache_hits == 0,
+        "session M1 eval 0 must perform exactly one initial charge solve");
+
+    // 2. Rotated m1 with SAME base voltage: zero extra charge solve, warm-start reduces iterations.
+    const auto d1 = session.evaluate_m1(
+        m1.data(), static_cast<std::uint64_t>(m1.size()),
+        electrodes, base_bdr_values, ChargeGauge::BoundaryReference,
+        no_spin_dirichlet, nullptr);
+    require(d1.charge.converged && d1.spin.converged, "session M1 eval 1 did not converge");
+    require(d1.mesh_rebuild_count == 0, "session M1 eval 1 rebuilt mesh");
+    require(d1.charge_solve_count == 1 && d1.charge_cache_hits == 1 && !d1.charge_scaled_from_cache,
+        "session M1 eval 1 must reuse cached charge solution without re-solving");
+    require(d1.warm_start_used, "session M1 eval 1 must use warm-start");
+
+    // Independent cold solve at m1 with base voltage.
+    mfem::Vector m1_vec({m1[0], m1[1], m1[2]});
+    mfem::VectorConstantCoefficient cold_m1(m1_vec);
+    mfem::FunctionCoefficient cold_v_base([](const mfem::Vector &x) { return x[0] < 0.5 ? 1.0 : 0.0; });
+    SteadyTransportOracle cold_oracle_1(cold_mesh, cold_sigma, cold_m1, params);
+    const auto cold_c1 = cold_oracle_1.solve_charge(electrodes, cold_v_base, ChargeGauge::BoundaryReference);
+    const auto cold_s1 = cold_oracle_1.solve_spin(no_spin_dirichlet, nullptr);
+    require(cold_c1.converged && cold_s1.converged, "cold M1 reference solve 1 did not converge");
+    require(d1.warm_start_iterations < cold_s1.iterations,
+        "session M1 warm-start must reduce Krylov iterations relative to cold start");
+
+    auto check_gf_parity = [](const mfem::GridFunction &a, const mfem::GridFunction &b, const char *label) {
+        mfem::Vector diff(a);
+        diff -= b;
+        const double scale = std::max(1.0, b.Normlinf());
+        require(diff.Normlinf() <= 1.0e-11 * scale, label);
+    };
+    check_gf_parity(session.electric_potential(), cold_oracle_1.electric_potential(),
+        "session M1 potential diverged from cold oracle");
+    check_gf_parity(session.charge_current_density(), cold_oracle_1.charge_current_density(),
+        "session M1 charge current diverged from cold oracle");
+    check_gf_parity(session.spin_potential(), cold_oracle_1.spin_potential(),
+        "session M1 spin potential diverged from cold oracle");
+    check_gf_parity(session.spin_current_tensor(), cold_oracle_1.spin_current_tensor(),
+        "session M1 spin current diverged from cold oracle");
+    check_gf_parity(session.transport_torque(), cold_oracle_1.transport_torque(),
+        "session M1 torque diverged from cold oracle");
+
+    // 3. Exact repeat at m1: 0 spin iterations via exact residual gate.
+    const auto d1_rep = session.evaluate_m1(
+        m1.data(), static_cast<std::uint64_t>(m1.size()),
+        electrodes, base_bdr_values, ChargeGauge::BoundaryReference,
+        no_spin_dirichlet, nullptr);
+    require(d1_rep.warm_start_used && d1_rep.warm_start_iterations == 0,
+        "session M1 exact repeat must hit zero-iteration residual gate");
+
+    // 4. Affinely scaled charge envelope at m1: 0 charge solves, exact parity < 1e-11.
+    const auto d2 = session.evaluate_m1(
+        m1.data(), static_cast<std::uint64_t>(m1.size()),
+        electrodes, scaled_bdr_values, ChargeGauge::BoundaryReference,
+        no_spin_dirichlet, nullptr);
+    require(d2.charge.converged && d2.spin.converged, "session M1 scaled eval did not converge");
+    require(d2.charge_solve_count == 1 && d2.charge_scaled_from_cache,
+        "session M1 affine envelope must scale cached charge without re-solving");
+
+    mfem::FunctionCoefficient cold_v_scaled([](const mfem::Vector &x) {
+        const double v0 = x[0] < 0.5 ? 1.0 : 0.0;
+        return kRefV + kScale * (v0 - 1.0);
+    });
+    SteadyTransportOracle cold_oracle_2(cold_mesh, cold_sigma, cold_m1, params);
+    const auto cold_c2 = cold_oracle_2.solve_charge(electrodes, cold_v_scaled, ChargeGauge::BoundaryReference);
+    const auto cold_s2 = cold_oracle_2.solve_spin(no_spin_dirichlet, nullptr);
+    require(cold_c2.converged && cold_s2.converged, "cold M1 scaled reference solve did not converge");
+    check_gf_parity(session.electric_potential(), cold_oracle_2.electric_potential(),
+        "session M1 scaled potential diverged from cold oracle");
+    check_gf_parity(session.charge_current_density(), cold_oracle_2.charge_current_density(),
+        "session M1 scaled current diverged from cold oracle");
+    check_gf_parity(session.spin_potential(), cold_oracle_2.spin_potential(),
+        "session M1 scaled spin diverged from cold oracle");
+    check_gf_parity(session.transport_torque(), cold_oracle_2.transport_torque(),
+        "session M1 scaled torque diverged from cold oracle");
+
+    // 5. Invalidate warm-start and verify clean cold re-convergence.
+    session.invalidate_warm_start();
+    const auto d3 = session.evaluate_m1(
+        m1.data(), static_cast<std::uint64_t>(m1.size()),
+        electrodes, scaled_bdr_values, ChargeGauge::BoundaryReference,
+        no_spin_dirichlet, nullptr);
+    require(!d3.warm_start_used && d3.spin.converged,
+        "session M1 post-invalidation solve must cold-start cleanly");
+    check_gf_parity(session.transport_torque(), cold_oracle_2.transport_torque(),
+        "session M1 post-invalidation torque diverged from cold oracle");
+}
+
+void persistent_session_m2_parity_and_warm_start_iteration_reduction()
+{
+    using fullmag::fem::multiphysics::SparseCpuBackendPolicy;
+
+    auto mesh = std::make_unique<mfem::Mesh>(
+        mfem::Mesh::MakeCartesian3D(6, 2, 2, mfem::Element::TETRAHEDRON, 1.0, 0.4, 0.4));
+    const int n_nodes = mesh->GetNV();
+    const int n_elems = mesh->GetNE();
+    std::vector<double> sigma_vec(static_cast<std::size_t>(n_elems), 4.0);
+    for (int e = 0; e < n_elems; ++e) {
+        mesh->GetElement(e)->SetAttribute(e + 1);
+    }
+
+    const auto electrodes = x_electrodes(*mesh);
+    mfem::Array<int> no_spin_dirichlet(mesh->bdr_attributes.Max());
+    no_spin_dirichlet = 0;
+    mfem::FunctionCoefficient voltage([](const mfem::Vector &x) { return 1.0 - x[0]; });
+
+    SteadyTransportParameters params;
+    params.constitutive_model = TransportConstitutiveModel::Reciprocal;
+    params.sigma_s_spm = 5.0;
+    params.sigma_parallel_spm = 6.0;
+    params.sigma_perpendicular_spm = 3.5;
+    params.sigma_ahe_spm = 0.4;
+    params.polarization_p = 0.25;
+    params.theta_sh = 0.1;
+    params.lambda_sf_m = 0.3;
+    params.lambda_j_m = 0.15;
+    params.lambda_phi_m = 0.25;
+    params.gamma_e_per_ts = 1.76085963023e11;
+    params.saturation_magnetization_apm = 8.0e5;
+    params.relative_tolerance = 1.0e-12;
+    params.maximum_iterations = 2000;
+    params.cpu_backend = SparseCpuBackendPolicy::MfemSerial;
+
+    mfem::Mesh cold_mesh(*mesh);
+    mfem::Vector sigma_mfem(n_elems);
+    for (int e = 0; e < n_elems; ++e) {
+        sigma_mfem[e] = sigma_vec[static_cast<std::size_t>(e)];
+    }
+    mfem::PWConstCoefficient cold_sigma(sigma_mfem);
+
+    SteadyTransportSession session(std::move(mesh), sigma_vec, params);
+    auto make_uniform_m = [&](double mx, double my, double mz) {
+        const double inv = 1.0 / std::sqrt(mx * mx + my * my + mz * mz);
+        std::vector<double> out(static_cast<std::size_t>(3 * n_nodes));
+        for (int i = 0; i < n_nodes; ++i) {
+            out[3 * i + 0] = mx * inv;
+            out[3 * i + 1] = my * inv;
+            out[3 * i + 2] = mz * inv;
+        }
+        return out;
+    };
+    const auto m0 = make_uniform_m(0.2, -0.1, 1.0);
+    const auto m1 = make_uniform_m(0.2005, -0.0996, 1.0);
+
+    const auto d0 = session.evaluate_m2(
+        m0.data(), static_cast<std::uint64_t>(m0.size()),
+        electrodes, voltage, no_spin_dirichlet, nullptr,
+        ChargeGauge::BoundaryReference);
+    require(d0.charge.converged && d0.spin.converged && d0.mesh_rebuild_count == 0,
+        "session M2 eval 0 failed");
+
+    const auto d1 = session.evaluate_m2(
+        m1.data(), static_cast<std::uint64_t>(m1.size()),
+        electrodes, voltage, no_spin_dirichlet, nullptr,
+        ChargeGauge::BoundaryReference);
+    require(d1.charge.converged && d1.spin.converged && d1.mesh_rebuild_count == 0,
+        "session M2 eval 1 failed");
+    require(d1.warm_start_used, "session M2 eval 1 must warm-start from previous coupled state");
+
+    mfem::Vector m1_vec({m1[0], m1[1], m1[2]});
+    mfem::VectorConstantCoefficient cold_m1(m1_vec);
+    SteadyTransportOracle cold_oracle(cold_mesh, cold_sigma, cold_m1, params);
+    const auto cold_diag = cold_oracle.solve_reciprocal(
+        electrodes, voltage, no_spin_dirichlet, nullptr, ChargeGauge::BoundaryReference);
+    require(cold_diag.charge.converged && cold_diag.spin.converged,
+        "cold M2 reference solve did not converge");
+    require(d1.warm_start_iterations < cold_diag.spin.iterations,
+        "session M2 warm-start must reduce Krylov iterations relative to cold start");
+
+    auto check_gf_parity = [](const mfem::GridFunction &a, const mfem::GridFunction &b, const char *label) {
+        mfem::Vector diff(a);
+        diff -= b;
+        const double scale = std::max(1.0, b.Normlinf());
+        require(diff.Normlinf() <= 1.0e-11 * scale, label);
+    };
+    check_gf_parity(session.electric_potential(), cold_oracle.electric_potential(),
+        "session M2 potential diverged from cold oracle");
+    check_gf_parity(session.spin_potential(), cold_oracle.spin_potential(),
+        "session M2 spin potential diverged from cold oracle");
+    check_gf_parity(session.transport_torque(), cold_oracle.transport_torque(),
+        "session M2 torque diverged from cold oracle");
+
+    // Exact repeat at m1: 0 iterations via exact residual gate.
+    const auto d1_rep = session.evaluate_m2(
+        m1.data(), static_cast<std::uint64_t>(m1.size()),
+        electrodes, voltage, no_spin_dirichlet, nullptr,
+        ChargeGauge::BoundaryReference);
+    require(d1_rep.warm_start_used && d1_rep.warm_start_iterations == 0,
+        "session M2 exact repeat must converge in zero iterations");
+}
+
 } // namespace
 
 int main()
@@ -1410,6 +1688,8 @@ int main()
         multi_terminal_factor_once_matches_independent_charge_solves();
         stiff_precession_m1_and_reciprocal_m2_converge_with_strong_ahe_and_contrast();
         gpu_cudss_transport_parity_when_cuda_enabled();
+        persistent_session_m1_parity_charge_reuse_and_warm_start();
+        persistent_session_m2_parity_and_warm_start_iteration_reduction();
         std::cout << "fem steady transport contract: PASS\n";
         return EXIT_SUCCESS;
     } catch (const std::exception &error) {

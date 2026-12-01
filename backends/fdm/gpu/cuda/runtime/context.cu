@@ -16,7 +16,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <new>
+#include <type_traits>
 #include <vector>
 
 namespace fullmag {
@@ -47,6 +49,8 @@ extern bool launch_multilayer_anisotropy_field_fp64(Context &ctx);
 extern bool launch_multilayer_anisotropy_field_fp32(Context &ctx);
 extern void launch_multilayer_exchange_field_fp64(Context &ctx);
 extern void launch_multilayer_exchange_field_fp32(Context &ctx);
+extern bool launch_multilayer_mtj_field_fp64(Context &ctx);
+extern bool launch_multilayer_mtj_field_fp32(Context &ctx);
 extern bool launch_multilayer_effective_field_fp64(Context &ctx);
 extern bool launch_multilayer_effective_field_fp32(Context &ctx);
 extern bool launch_energy_density_observable(
@@ -172,6 +176,7 @@ bool context_preflight_single_grid_workspace(
     uint64_t vector_field_count = 10;
     if (reserve_rotated_dmi) ++vector_field_count;
     if (ctx.has_frozen_mask) ++vector_field_count;
+    if (ctx.temperature > 0.0) ++vector_field_count;
     switch (ctx.integrator) {
     case FULLMAG_FDM_INTEGRATOR_DP45:
         vector_field_count += 7;
@@ -217,7 +222,8 @@ bool context_preflight_single_grid_workspace(
     const uint64_t adaptive_metric_blocks = (ctx.cell_count + 255ULL) / 256ULL;
     if (adaptive_metric_blocks > maximum / 3) return overflow();
     const uint64_t scratch_len = std::max<uint64_t>(
-        ctx.cell_count, uint64_t{3} * adaptive_metric_blocks);
+        uint64_t{4},
+        std::max<uint64_t>(ctx.cell_count, uint64_t{3} * adaptive_metric_blocks));
     if (!add_product(scratch_len, uint64_t{2} * sizeof(double)) ||
         !add_bytes(sizeof(AdaptiveDeviceControl)) ||
         !add_bytes(sizeof(AdaptiveDeviceBatchState)) ||
@@ -624,7 +630,10 @@ static void free_regional_field_drives(Context &ctx) {
     }
     ctx.regional_field_drive_count = 0;
     ctx.regional_field_drive_time_dependent = false;
+    ctx.regional_field_drive_has_discontinuity = false;
     ctx.regional_field_drive_point_count = 0;
+    ctx.regional_field_drive_params_host.clear();
+    ctx.regional_field_drive_points_host.clear();
     ctx.regional_field_drive_host_programs.clear();
     ctx.regional_field_drive_host_time_offsets.clear();
 }
@@ -1090,12 +1099,43 @@ static bool upload_cell_profile(
             return false;
         }
     }
-    return upload_vector_field_aos_f64(
-        ctx,
-        ctx.h_oe_static,
-        field_xyz,
-        ctx.cell_count,
-        label);
+    if (!upload_vector_field_aos_f64(
+            ctx,
+            ctx.h_oe_static,
+            field_xyz,
+            ctx.cell_count,
+            label)) {
+        ctx.h_oe_static_host_valid = false;
+        return false;
+    }
+    const uint64_t n = ctx.cell_count;
+    if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+        ctx.h_oe_static_host_f64_x.resize(n);
+        ctx.h_oe_static_host_f64_y.resize(n);
+        ctx.h_oe_static_host_f64_z.resize(n);
+        ctx.h_oe_static_host_f32_x.clear();
+        ctx.h_oe_static_host_f32_y.clear();
+        ctx.h_oe_static_host_f32_z.clear();
+        for (uint64_t i = 0; i < n; ++i) {
+            ctx.h_oe_static_host_f64_x[i] = field_xyz[i * 3 + 0];
+            ctx.h_oe_static_host_f64_y[i] = field_xyz[i * 3 + 1];
+            ctx.h_oe_static_host_f64_z[i] = field_xyz[i * 3 + 2];
+        }
+    } else {
+        ctx.h_oe_static_host_f32_x.resize(n);
+        ctx.h_oe_static_host_f32_y.resize(n);
+        ctx.h_oe_static_host_f32_z.resize(n);
+        ctx.h_oe_static_host_f64_x.clear();
+        ctx.h_oe_static_host_f64_y.clear();
+        ctx.h_oe_static_host_f64_z.clear();
+        for (uint64_t i = 0; i < n; ++i) {
+            ctx.h_oe_static_host_f32_x[i] = static_cast<float>(field_xyz[i * 3 + 0]);
+            ctx.h_oe_static_host_f32_y[i] = static_cast<float>(field_xyz[i * 3 + 1]);
+            ctx.h_oe_static_host_f32_z[i] = static_cast<float>(field_xyz[i * 3 + 2]);
+        }
+    }
+    ctx.h_oe_static_host_valid = true;
+    return true;
 }
 
 template <typename HostScalar>
@@ -1240,6 +1280,11 @@ static void free_multilayer_fft_workspace(
         workspace.plan = 0;
         workspace.plan_valid = false;
     }
+    if (workspace.plan_inv_valid) {
+        cufftDestroy(workspace.plan_inv);
+        workspace.plan_inv = 0;
+        workspace.plan_inv_valid = false;
+    }
     if (workspace.work_area) {
         cudaFree(workspace.work_area);
         workspace.work_area = nullptr;
@@ -1255,7 +1300,10 @@ static void free_multilayer_fft_workspace(
         if (workspace.fft_y) { cudaFree(workspace.fft_y); workspace.fft_y = nullptr; }
         if (workspace.fft_z) { cudaFree(workspace.fft_z); workspace.fft_z = nullptr; }
     }
+    workspace.half_nx = 0;
     workspace.cell_count = 0;
+    workspace.half_cell_count = 0;
+    workspace.real_stride = 0;
     workspace.component_stride = 0;
     workspace.components_share_allocation = false;
 }
@@ -1299,6 +1347,17 @@ static void free_multilayer_fft_workspaces(Context &ctx) {
 
 static uint64_t flatten_grid_index(uint32_t x, uint32_t y, uint32_t z, const fullmag_fdm_grid_desc &grid) {
     return (static_cast<uint64_t>(z) * grid.ny + y) * grid.nx + x;
+}
+
+static uint64_t flatten_real_fft_index(
+    uint32_t x,
+    uint32_t y,
+    uint32_t z,
+    const fullmag_fdm_grid_desc &fft_grid)
+{
+    const uint64_t real_pitch_x =
+        static_cast<uint64_t>(fft_grid.nx / 2u + 1u) * 2u;
+    return (static_cast<uint64_t>(z) * fft_grid.ny + y) * real_pitch_x + x;
 }
 
 static uint64_t clamp_grid_index(int64_t value, uint32_t upper) {
@@ -1483,7 +1542,7 @@ static void build_pull_map_host(
                             const uint32_t ix = static_cast<uint32_t>(clamp_grid_index(x0 + dx, convolution_grid.nx));
                             const double wx_i = dx == 0 ? 1.0 - wx : wx;
                             const uint64_t dst = native_idx * 8 + corner;
-                            indices[dst] = flatten_grid_index(ix, iy, iz, fft_grid);
+                            indices[dst] = flatten_real_fft_index(ix, iy, iz, fft_grid);
                             weights[dst] = wx_i * wy_i * wz_i;
                             ++corner;
                         }
@@ -1555,7 +1614,7 @@ static void build_centered_aligned_pull_map_host(
             for (uint32_t nx = 0; nx < native_grid.nx; ++nx) {
                 const uint64_t native_idx =
                     flatten_grid_index(nx, ny, nz, native_grid);
-                const uint64_t fft_idx = flatten_grid_index(
+                const uint64_t fft_idx = flatten_real_fft_index(
                     nx + offset_x,
                     ny + offset_y,
                     nz,
@@ -1874,9 +1933,14 @@ bool context_preflight_multilayer_workspace_v2(
          kernel_index < plan.kernel_count;
          ++kernel_index)
     {
+        const fullmag_fdm_grid_desc &kgrid = plan.kernels[kernel_index].fft_grid;
+        const uint64_t half_nx = static_cast<uint64_t>(kgrid.nx) / 2u + 1u;
+        uint64_t half_kernel_len = 0;
         uint64_t kernel_component_bytes = 0;
-        if (!multiply(
-                plan.kernels[kernel_index].kernel_len,
+        if (!multiply(half_nx, kgrid.ny, half_kernel_len) ||
+            !multiply(half_kernel_len, kgrid.nz, half_kernel_len) ||
+            !multiply(
+                half_kernel_len,
                 complex_bytes,
                 kernel_component_bytes) ||
             !add_multilayer_workspace_allocations(
@@ -1975,8 +2039,19 @@ bool context_preflight_multilayer_workspace_v2(
 
         for (const fullmag_fdm_grid_desc &grid : unique_fft_grids) {
             const uint64_t fft_cell_count = grid_cell_count(grid);
+            const uint64_t half_nx = static_cast<uint64_t>(grid.nx) / 2u + 1u;
+            uint64_t half_cell_count = 0;
+            uint64_t real_stride = 0;
+            if (!multiply(half_nx, grid.ny, half_cell_count) ||
+                !multiply(half_cell_count, grid.nz, half_cell_count) ||
+                !multiply(half_cell_count, uint64_t{2}, real_stride))
+            {
+                return false;
+            }
             if (fft_cell_count >
-                static_cast<uint64_t>(std::numeric_limits<int>::max()))
+                    static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                real_stride >
+                    static_cast<uint64_t>(std::numeric_limits<int>::max()))
             {
                 ctx.last_error =
                     "multilayer demag FFT component stride exceeds cuFFT PlanMany limit";
@@ -1985,7 +2060,7 @@ bool context_preflight_multilayer_workspace_v2(
             uint64_t fft_buffer_element_count = 0;
             uint64_t fft_buffer_allocation_bytes = 0;
             if (!multiply(
-                    fft_cell_count,
+                    half_cell_count,
                     uint64_t{3},
                     fft_buffer_element_count) ||
                 !multiply(
@@ -2027,13 +2102,14 @@ bool context_preflight_multilayer_workspace_v2(
             }
         }
 
-        const bool all_identity = std::all_of(
+        const bool all_batch_eligible_transfers = std::all_of(
             plan.layers,
             plan.layers + plan.layer_count,
             [](const fullmag_fdm_layer_desc_v2 &layer) {
-                return layer.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY;
+                return layer.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY ||
+                    layer.transfer_kind == FULLMAG_FDM_TRANSFER_CENTERED_ALIGNED;
             });
-        if (all_identity) {
+        if (all_batch_eligible_transfers) {
             const fullmag_fdm_layer_desc_v2 &first_layer = plan.layers[0];
             auto same_grid = [](
                 const fullmag_fdm_grid_desc &lhs,
@@ -2042,83 +2118,108 @@ bool context_preflight_multilayer_workspace_v2(
                     lhs.nz == rhs.nz && lhs.dx == rhs.dx &&
                     lhs.dy == rhs.dy && lhs.dz == rhs.dz;
             };
-            if (!same_grid(
-                    first_layer.native_grid,
-                    first_layer.convolution_grid))
-            {
-                ctx.last_error =
-                    "D-07 batched multilayer workspace requires identity native/convolution grids";
-                return false;
-            }
+            bool batch_geometry_common = true;
             for (uint32_t layer_index = 0;
                  layer_index < plan.layer_count;
                  ++layer_index)
             {
                 const fullmag_fdm_layer_desc_v2 &layer =
                     plan.layers[layer_index];
-                if (!same_grid(layer.native_grid, first_layer.native_grid) ||
-                    !same_grid(
+                if (layer.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY &&
+                    !same_grid(layer.native_grid, layer.convolution_grid))
+                {
+                    if (std::all_of(
+                            plan.layers,
+                            plan.layers + plan.layer_count,
+                            [](const fullmag_fdm_layer_desc_v2 &l) {
+                                return l.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY;
+                            })) {
+                        ctx.last_error =
+                            "D-07 batched multilayer workspace requires identity native/convolution grids";
+                        return false;
+                    }
+                    batch_geometry_common = false;
+                    break;
+                }
+                if (!same_grid(
                         layer.convolution_grid,
                         first_layer.convolution_grid))
                 {
-                    ctx.last_error =
-                        "D-07 batched multilayer workspace requires one common identity layer grid";
-                    return false;
+                    if (std::all_of(
+                            plan.layers,
+                            plan.layers + plan.layer_count,
+                            [](const fullmag_fdm_layer_desc_v2 &l) {
+                                return l.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY;
+                            })) {
+                        ctx.last_error =
+                            "D-07 batched multilayer workspace requires one common identity layer grid";
+                        return false;
+                    }
+                    batch_geometry_common = false;
+                    break;
                 }
             }
 
-            const fullmag_fdm_grid_desc &fft_grid = plan.kernels[0].fft_grid;
-            const uint64_t fft_cell_count = grid_cell_count(fft_grid);
-            const bool native_grid_fits_fft =
-                first_layer.native_grid.nx <= fft_grid.nx &&
-                first_layer.native_grid.ny <= fft_grid.ny &&
-                first_layer.native_grid.nz <= fft_grid.nz &&
-                first_layer.native_grid.dx == fft_grid.dx &&
-                first_layer.native_grid.dy == fft_grid.dy &&
-                first_layer.native_grid.dz == fft_grid.dz;
-            if (fft_cell_count == 0 || !native_grid_fits_fft) {
-                ctx.last_error =
-                    "D-07 batched multilayer workspace requires a common padded FFT grid";
-                return false;
-            }
-            for (uint32_t kernel_index = 0;
-                 kernel_index < plan.kernel_count;
-                 ++kernel_index)
-            {
-                const fullmag_fdm_tensor_kernel_desc_v2 &kernel =
-                    plan.kernels[kernel_index];
-                if (kernel.kernel_len != fft_cell_count ||
-                    !same_grid(kernel.fft_grid, fft_grid) ||
-                    kernel.src_layer >= plan.layer_count ||
-                    kernel.dst_layer >= plan.layer_count)
+            if (batch_geometry_common) {
+                const fullmag_fdm_grid_desc &fft_grid = plan.kernels[0].fft_grid;
+                const uint64_t fft_cell_count = grid_cell_count(fft_grid);
+                const uint64_t half_nx = static_cast<uint64_t>(fft_grid.nx) / 2u + 1u;
+                uint64_t half_cell_count = 0;
+                if (!multiply(half_nx, fft_grid.ny, half_cell_count) ||
+                    !multiply(half_cell_count, fft_grid.nz, half_cell_count)) {
+                    return false;
+                }
+                const bool conv_grid_fits_fft =
+                    first_layer.convolution_grid.nx <= fft_grid.nx &&
+                    first_layer.convolution_grid.ny <= fft_grid.ny &&
+                    first_layer.convolution_grid.nz <= fft_grid.nz &&
+                    first_layer.convolution_grid.dx == fft_grid.dx &&
+                    first_layer.convolution_grid.dy == fft_grid.dy &&
+                    first_layer.convolution_grid.dz == fft_grid.dz;
+                if (fft_cell_count == 0 || !conv_grid_fits_fft) {
+                    ctx.last_error =
+                        "D-07 batched multilayer workspace requires a common padded FFT grid";
+                    return false;
+                }
+                for (uint32_t kernel_index = 0;
+                     kernel_index < plan.kernel_count;
+                     ++kernel_index)
                 {
-                    ctx.last_error =
-                        "D-07 batched multilayer workspace requires one common FFT grid and valid layer pairs";
+                    const fullmag_fdm_tensor_kernel_desc_v2 &kernel =
+                        plan.kernels[kernel_index];
+                    if (kernel.kernel_len != fft_cell_count ||
+                        !same_grid(kernel.fft_grid, fft_grid) ||
+                        kernel.src_layer >= plan.layer_count ||
+                        kernel.dst_layer >= plan.layer_count)
+                    {
+                        ctx.last_error =
+                            "D-07 batched multilayer workspace requires one common FFT grid and valid layer pairs";
+                        return false;
+                    }
+                }
+
+                uint64_t batch_element_count = 0;
+                if (!multiply(
+                        static_cast<uint64_t>(plan.layer_count),
+                        uint64_t{3},
+                        batch_element_count) ||
+                    !multiply(
+                        batch_element_count,
+                        half_cell_count,
+                        batch_element_count) ||
+                    !multiply(
+                        batch_element_count,
+                        complex_bytes,
+                        batch_element_count) ||
+                    !add_multilayer_workspace_allocations(
+                        ctx,
+                        estimate,
+                        estimate.batch_fft_bytes,
+                        2,
+                        batch_element_count))
+                {
                     return false;
                 }
-            }
-
-            uint64_t batch_element_count = 0;
-            if (!multiply(
-                    static_cast<uint64_t>(plan.layer_count),
-                    uint64_t{3},
-                    batch_element_count) ||
-                !multiply(
-                    batch_element_count,
-                    fft_cell_count,
-                    batch_element_count) ||
-                !multiply(
-                    batch_element_count,
-                    complex_bytes,
-                    batch_element_count) ||
-                !add_multilayer_workspace_allocations(
-                    ctx,
-                    estimate,
-                    estimate.batch_fft_bytes,
-                    2,
-                    batch_element_count))
-            {
-                return false;
             }
         }
 
@@ -2284,17 +2385,149 @@ static bool upload_tensor_kernel_component(
     return true;
 }
 
+static bool upload_tensor_kernel_component_r2c(
+    Context &ctx,
+    void *dst,
+    const fullmag_fdm_complex64 *src,
+    const fullmag_fdm_grid_desc &fft_grid,
+    uint32_t half_nx,
+    uint64_t half_kernel_len,
+    const char *label)
+{
+    const uint64_t px = fft_grid.nx;
+    const uint64_t py = fft_grid.ny;
+    const uint64_t pz = fft_grid.nz;
+    const uint64_t sx = half_nx;
+    if (sx == 0 || sx > px || half_kernel_len != sx * py * pz) {
+        ctx.last_error = "multilayer R2C kernel half-spectrum dimensions mismatch";
+        return false;
+    }
+    // Extract the Hermitian half-spectrum (0 <= kx < px/2 + 1) from the full
+    // complex spectrum supplied over the public C ABI, then reuse the
+    // existing upload_tensor_kernel_component H2D path.
+    std::vector<fullmag_fdm_complex64> half(static_cast<size_t>(half_kernel_len));
+    for (uint64_t z = 0; z < pz; ++z) {
+        for (uint64_t y = 0; y < py; ++y) {
+            const uint64_t src_row = (z * py + y) * px;
+            const uint64_t dst_row = (z * py + y) * sx;
+            std::memcpy(
+                half.data() + dst_row,
+                src + src_row,
+                static_cast<size_t>(sx) * sizeof(fullmag_fdm_complex64));
+        }
+    }
+    return upload_tensor_kernel_component(ctx, dst, half.data(), half_kernel_len, label);
+}
+
+template <typename Ptr>
+static bool free_tracked_mtj_ptr(Context &ctx, Ptr *&ptr) {
+    if (ptr == nullptr) {
+        return true;
+    }
+    if (context_gpu_workspace_cuda_free(ctx, const_cast<void *>(reinterpret_cast<const void *>(ptr))) ==
+        cudaSuccess) {
+        ptr = nullptr;
+        return true;
+    }
+    ctx.gpu_workspace_accounting_valid = false;
+    return false;
+}
+
+static bool free_multilayer_mtj(Context &ctx) {
+    bool released = true;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_layer_mx) && released;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_layer_my) && released;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_layer_mz) && released;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_layer_active_mask) && released;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_energy_partials) && released;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_layer_e_ex) && released;
+    released = free_tracked_mtj_ptr(ctx, ctx.mtj_layer_e_ani) && released;
+    ctx.mtj_energy_partial_capacity = 0;
+
+    for (DeviceMultilayerMtjIecInterface &iec : ctx.mtj_iec_interfaces) {
+        released = free_tracked_mtj_ptr(ctx, iec.lower_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, iec.upper_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, iec.face_areas) && released;
+    }
+    for (DeviceMultilayerMtjEbInterface &eb : ctx.mtj_eb_interfaces) {
+        released = free_tracked_mtj_ptr(ctx, eb.target_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, eb.face_areas) && released;
+    }
+    for (DeviceMultilayerMtjIpmaInterface &ipma : ctx.mtj_ipma_interfaces) {
+        released = free_tracked_mtj_ptr(ctx, ipma.target_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, ipma.face_areas) && released;
+        released = free_tracked_mtj_ptr(ctx, ipma.vcma_barrier_face_map) && released;
+    }
+    if (released) {
+        ctx.mtj_iec_interfaces.clear();
+        ctx.mtj_eb_interfaces.clear();
+        ctx.mtj_ipma_interfaces.clear();
+    }
+
+    for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
+        released = free_tracked_vector_field(ctx, layer.h_mtj) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_target_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_row_offsets) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_partner_layers) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_partner_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_areas) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_j1) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_iec_j2) && released;
+        layer.mtj_iec_row_count = 0;
+
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_target_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_row_offsets) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_areas) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_jeb) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_krot) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_dir_x) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_dir_y) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_eb_dir_z) && released;
+        layer.mtj_eb_row_count = 0;
+
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_target_cells) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_row_offsets) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_areas) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_ks) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_norm_x) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_norm_y) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_norm_z) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_vcma_coeff) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_vcma_barrier_idx) && released;
+        released = free_tracked_mtj_ptr(ctx, layer.mtj_ipma_vcma_barrier_face) && released;
+        layer.mtj_ipma_csr_src_ipma_index.clear();
+        layer.mtj_ipma_csr_src_face_index.clear();
+        layer.mtj_ipma_row_count = 0;
+    }
+    ctx.has_multilayer_mtj = false;
+    return released;
+}
+
 static bool free_multilayer_plan_v2(Context &ctx) {
+    context_destroy_multilayer_mtj_observables(ctx);
+    context_destroy_multilayer_mtj_transport_and_circuit(ctx);
     if (ctx.multilayer_bb_partials) cudaFree(ctx.multilayer_bb_partials);
     if (ctx.multilayer_bb_scalars) cudaFree(ctx.multilayer_bb_scalars);
+    if (ctx.multilayer_bb_host_pinned) cudaFreeHost(ctx.multilayer_bb_host_pinned);
+    if (ctx.multilayer_scalar_partials) cudaFree(ctx.multilayer_scalar_partials);
+    if (ctx.multilayer_scalar_results) cudaFree(ctx.multilayer_scalar_results);
+    if (ctx.multilayer_scalar_host_pinned) cudaFreeHost(ctx.multilayer_scalar_host_pinned);
     ctx.multilayer_xy_periodic = false;
+    ctx.multilayer_pending_endpoint_field_mask = 0;
     ctx.multilayer_bb_history_valid = false;
     ctx.multilayer_bb_evaluation_valid = false;
     ctx.multilayer_bb_partials = nullptr;
     ctx.multilayer_bb_scalars = nullptr;
+    ctx.multilayer_bb_host_pinned = nullptr;
     ctx.multilayer_bb_partial_capacity = 0;
+    ctx.multilayer_bb_host_pinned_capacity = 0;
+    ctx.multilayer_scalar_partials = nullptr;
+    ctx.multilayer_scalar_results = nullptr;
+    ctx.multilayer_scalar_host_pinned = nullptr;
+    ctx.multilayer_scalar_partial_capacity = 0;
+    ctx.multilayer_scalar_layer_capacity = 0;
     free_multilayer_fft_workspaces(ctx);
-    bool rotated_dmi_released = true;
+    bool rotated_dmi_released = free_multilayer_mtj(ctx);
     for (DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
         free_vector_field(layer.m);
         free_vector_field(layer.pre_step_m);
@@ -2449,8 +2682,8 @@ static bool alloc_reduction_scratch(Context &ctx) {
     const uint64_t adaptive_metric_blocks =
         (ctx.cell_count + 255ULL) / 256ULL;
     const uint64_t scratch_len = std::max<uint64_t>(
-        ctx.cell_count,
-        uint64_t{3} * adaptive_metric_blocks);
+        uint64_t{4},
+        std::max<uint64_t>(ctx.cell_count, uint64_t{3} * adaptive_metric_blocks));
     cudaError_t err = cudaMalloc(reinterpret_cast<void **>(&ctx.reduction_scratch),
         scratch_len * sizeof(double));
     if (err != cudaSuccess) {
@@ -2979,6 +3212,7 @@ static bool multilayer_fft_workspace_matches_grid(
     uint64_t cell_count)
 {
     return workspace.plan_valid &&
+        workspace.plan_inv_valid &&
         workspace.fft_x != nullptr &&
         workspace.fft_y != nullptr &&
         workspace.fft_z != nullptr &&
@@ -2995,10 +3229,10 @@ static void bind_multilayer_fft_workspace(
     ctx.fft_nx = workspace.fft_grid.nx;
     ctx.fft_ny = workspace.fft_grid.ny;
     ctx.fft_nz = workspace.fft_grid.nz;
-    ctx.fft_half_nx = 0;
+    ctx.fft_half_nx = workspace.half_nx;
     ctx.fft_cell_count = workspace.cell_count;
-    ctx.fft_half_cell_count = 0;
-    ctx.fft_real_stride = 0;
+    ctx.fft_half_cell_count = workspace.half_cell_count;
+    ctx.fft_real_stride = workspace.real_stride;
     ctx.fft_component_stride = workspace.component_stride;
     ctx.fft_x = workspace.fft_x;
     ctx.fft_y = workspace.fft_y;
@@ -3006,9 +3240,9 @@ static void bind_multilayer_fft_workspace(
     ctx.fft_work_area = workspace.work_area;
     ctx.fft_work_area_bytes = workspace.work_area_bytes;
     ctx.fft_plan = workspace.plan;
-    ctx.fft_plan_inv = 0;
+    ctx.fft_plan_inv = workspace.plan_inv;
     ctx.fft_plan_valid = workspace.plan_valid;
-    ctx.fft_plan_inv_valid = false;
+    ctx.fft_plan_inv_valid = workspace.plan_inv_valid;
     ctx.fft_components_share_allocation = workspace.components_share_allocation;
     ctx.thin_film_2d_demag = workspace.fft_grid.nz == 1;
     ctx.fft_workspace_bound_to_multilayer_cache = true;
@@ -3020,9 +3254,14 @@ static bool alloc_multilayer_fft_workspace(
     const fullmag_fdm_grid_desc &grid)
 {
     workspace.fft_grid = grid;
+    workspace.half_nx = grid.nx / 2u + 1u;
     workspace.cell_count = grid_cell_count(grid);
+    workspace.half_cell_count =
+        static_cast<uint64_t>(workspace.half_nx) * grid.ny * grid.nz;
+    workspace.real_stride = uint64_t{2} * workspace.half_cell_count;
 
-    if (workspace.cell_count > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+    if (workspace.cell_count > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+        workspace.real_stride > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
         ctx.last_error = "multilayer demag FFT component stride exceeds cuFFT PlanMany limit";
         return false;
     }
@@ -3030,132 +3269,172 @@ static bool alloc_multilayer_fft_workspace(
     const bool thin_film = grid.nz == 1;
     const int rank = thin_film ? 2 : 3;
     int dims[3] = {};
+    int real_nembed[3] = {};
+    int complex_nembed[3] = {};
+    const int real_pitch_x = static_cast<int>(uint64_t{2} * workspace.half_nx);
+    const int complex_pitch_x = static_cast<int>(workspace.half_nx);
     if (thin_film) {
         dims[0] = static_cast<int>(grid.ny);
         dims[1] = static_cast<int>(grid.nx);
+        real_nembed[0] = static_cast<int>(grid.ny);
+        real_nembed[1] = real_pitch_x;
+        complex_nembed[0] = static_cast<int>(grid.ny);
+        complex_nembed[1] = complex_pitch_x;
     } else {
         dims[0] = static_cast<int>(grid.nz);
         dims[1] = static_cast<int>(grid.ny);
         dims[2] = static_cast<int>(grid.nx);
+        real_nembed[0] = static_cast<int>(grid.nz);
+        real_nembed[1] = static_cast<int>(grid.ny);
+        real_nembed[2] = real_pitch_x;
+        complex_nembed[0] = static_cast<int>(grid.nz);
+        complex_nembed[1] = static_cast<int>(grid.ny);
+        complex_nembed[2] = complex_pitch_x;
     }
-    int inembed[3] = {dims[0], dims[1], dims[2]};
-    int onembed[3] = {dims[0], dims[1], dims[2]};
-    const int component_stride = static_cast<int>(workspace.cell_count);
+    const int real_component_stride = static_cast<int>(workspace.real_stride);
+    const int complex_component_stride = static_cast<int>(workspace.half_cell_count);
+    const bool is_fp64 = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE;
+    const cufftType forward_transform = is_fp64 ? CUFFT_D2Z : CUFFT_R2C;
+    const cufftType inverse_transform = is_fp64 ? CUFFT_Z2D : CUFFT_C2R;
+    const size_t complex_bytes = is_fp64 ? sizeof(cufftDoubleComplex) : sizeof(cufftComplex);
+    const size_t component_bytes = static_cast<size_t>(workspace.half_cell_count) * complex_bytes;
 
-    if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
-        size_t bytes = workspace.cell_count * sizeof(cufftDoubleComplex);
-        cudaError_t err = cudaMalloc(&workspace.fft_x, bytes * 3);
-        if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMalloc(multilayer_fft_xyz)", err); return false; }
-        auto *base = static_cast<cufftDoubleComplex*>(workspace.fft_x);
-        workspace.fft_y = base + workspace.cell_count;
-        workspace.fft_z = base + (2 * workspace.cell_count);
-        workspace.component_stride = workspace.cell_count;
-        workspace.components_share_allocation = true;
+    cudaError_t err = cudaMalloc(&workspace.fft_x, component_bytes * 3);
+    if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMalloc(multilayer_fft_xyz)", err); return false; }
+    auto *base = static_cast<unsigned char *>(workspace.fft_x);
+    workspace.fft_y = base + component_bytes;
+    workspace.fft_z = base + (2 * component_bytes);
+    workspace.component_stride = workspace.half_cell_count;
+    workspace.components_share_allocation = true;
 
-        cufftResult fft_err = cufftCreate(&workspace.plan);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftCreate(multilayer Z2Z, batch=3)", fft_err);
-            return false;
-        }
-        workspace.plan_valid = true;
+    cufftResult fft_err = cufftCreate(&workspace.plan);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftCreate(multilayer D2Z, batch=3)" : "cufftCreate(multilayer R2C, batch=3)",
+            fft_err);
+        return false;
+    }
+    workspace.plan_valid = true;
 
-        fft_err = cufftSetAutoAllocation(workspace.plan, 0);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftSetAutoAllocation(multilayer Z2Z, batch=3)", fft_err);
-            return false;
-        }
+    fft_err = cufftSetAutoAllocation(workspace.plan, 0);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftSetAutoAllocation(multilayer D2Z, batch=3)"
+                    : "cufftSetAutoAllocation(multilayer R2C, batch=3)",
+            fft_err);
+        return false;
+    }
 
-        size_t work_area_bytes = 0;
-        fft_err = cufftMakePlanMany(
-            workspace.plan,
-            rank,
-            dims,
-            inembed,
-            1,
-            component_stride,
-            onembed,
-            1,
-            component_stride,
-            CUFFT_Z2Z,
-            3,
-            &work_area_bytes);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftMakePlanMany(multilayer Z2Z, batch=3)", fft_err);
-            return false;
-        }
+    size_t fwd_work_area_bytes = 0;
+    fft_err = cufftMakePlanMany(
+        workspace.plan,
+        rank,
+        dims,
+        real_nembed,
+        1,
+        real_component_stride,
+        complex_nembed,
+        1,
+        complex_component_stride,
+        forward_transform,
+        3,
+        &fwd_work_area_bytes);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftMakePlanMany(multilayer D2Z, batch=3)"
+                    : "cufftMakePlanMany(multilayer R2C, batch=3)",
+            fft_err);
+        return false;
+    }
 
-        workspace.work_area_bytes = static_cast<uint64_t>(work_area_bytes);
-        if (work_area_bytes > 0) {
-            err = cudaMalloc(&workspace.work_area, work_area_bytes);
-            if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMalloc(multilayer_fft_work_area)", err); return false; }
-        }
-        fft_err = cufftSetWorkArea(workspace.plan, workspace.work_area);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftSetWorkArea(multilayer Z2Z, batch=3)", fft_err);
-            return false;
-        }
-        fft_err = cufftSetStream(workspace.plan, context_compute_stream(ctx));
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftSetStream(multilayer Z2Z, batch=3)", fft_err);
-            return false;
-        }
-    } else {
-        size_t bytes = workspace.cell_count * sizeof(cufftComplex);
-        cudaError_t err = cudaMalloc(&workspace.fft_x, bytes * 3);
-        if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMalloc(multilayer_fft_xyz)", err); return false; }
-        auto *base = static_cast<cufftComplex*>(workspace.fft_x);
-        workspace.fft_y = base + workspace.cell_count;
-        workspace.fft_z = base + (2 * workspace.cell_count);
-        workspace.component_stride = workspace.cell_count;
-        workspace.components_share_allocation = true;
+    fft_err = cufftCreate(&workspace.plan_inv);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftCreate(multilayer Z2D, batch=3)" : "cufftCreate(multilayer C2R, batch=3)",
+            fft_err);
+        return false;
+    }
+    workspace.plan_inv_valid = true;
 
-        cufftResult fft_err = cufftCreate(&workspace.plan);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftCreate(multilayer C2C, batch=3)", fft_err);
-            return false;
-        }
-        workspace.plan_valid = true;
+    fft_err = cufftSetAutoAllocation(workspace.plan_inv, 0);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftSetAutoAllocation(multilayer Z2D, batch=3)"
+                    : "cufftSetAutoAllocation(multilayer C2R, batch=3)",
+            fft_err);
+        return false;
+    }
 
-        fft_err = cufftSetAutoAllocation(workspace.plan, 0);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftSetAutoAllocation(multilayer C2C, batch=3)", fft_err);
-            return false;
-        }
+    size_t inv_work_area_bytes = 0;
+    fft_err = cufftMakePlanMany(
+        workspace.plan_inv,
+        rank,
+        dims,
+        complex_nembed,
+        1,
+        complex_component_stride,
+        real_nembed,
+        1,
+        real_component_stride,
+        inverse_transform,
+        3,
+        &inv_work_area_bytes);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftMakePlanMany(multilayer Z2D, batch=3)"
+                    : "cufftMakePlanMany(multilayer C2R, batch=3)",
+            fft_err);
+        return false;
+    }
 
-        size_t work_area_bytes = 0;
-        fft_err = cufftMakePlanMany(
-            workspace.plan,
-            rank,
-            dims,
-            inembed,
-            1,
-            component_stride,
-            onembed,
-            1,
-            component_stride,
-            CUFFT_C2C,
-            3,
-            &work_area_bytes);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftMakePlanMany(multilayer C2C, batch=3)", fft_err);
-            return false;
-        }
-
-        workspace.work_area_bytes = static_cast<uint64_t>(work_area_bytes);
-        if (work_area_bytes > 0) {
-            err = cudaMalloc(&workspace.work_area, work_area_bytes);
-            if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMalloc(multilayer_fft_work_area)", err); return false; }
-        }
-        fft_err = cufftSetWorkArea(workspace.plan, workspace.work_area);
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftSetWorkArea(multilayer C2C, batch=3)", fft_err);
-            return false;
-        }
-        fft_err = cufftSetStream(workspace.plan, context_compute_stream(ctx));
-        if (fft_err != CUFFT_SUCCESS) {
-            set_cufft_error(ctx, "cufftSetStream(multilayer C2C, batch=3)", fft_err);
-            return false;
-        }
+    const size_t work_area_bytes = std::max(fwd_work_area_bytes, inv_work_area_bytes);
+    workspace.work_area_bytes = static_cast<uint64_t>(work_area_bytes);
+    if (work_area_bytes > 0) {
+        err = cudaMalloc(&workspace.work_area, work_area_bytes);
+        if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMalloc(multilayer_fft_work_area)", err); return false; }
+    }
+    fft_err = cufftSetWorkArea(workspace.plan, workspace.work_area);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftSetWorkArea(multilayer D2Z, batch=3)"
+                    : "cufftSetWorkArea(multilayer R2C, batch=3)",
+            fft_err);
+        return false;
+    }
+    fft_err = cufftSetWorkArea(workspace.plan_inv, workspace.work_area);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftSetWorkArea(multilayer Z2D, batch=3)"
+                    : "cufftSetWorkArea(multilayer C2R, batch=3)",
+            fft_err);
+        return false;
+    }
+    cudaStream_t stream = context_compute_stream(ctx);
+    fft_err = cufftSetStream(workspace.plan, stream);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftSetStream(multilayer D2Z, batch=3)"
+                    : "cufftSetStream(multilayer R2C, batch=3)",
+            fft_err);
+        return false;
+    }
+    fft_err = cufftSetStream(workspace.plan_inv, stream);
+    if (fft_err != CUFFT_SUCCESS) {
+        set_cufft_error(
+            ctx,
+            is_fp64 ? "cufftSetStream(multilayer Z2D, batch=3)"
+                    : "cufftSetStream(multilayer C2R, batch=3)",
+            fft_err);
+        return false;
     }
 
     return true;
@@ -3281,6 +3560,12 @@ bool context_alloc_device(Context &ctx) {
         if (!alloc_vector_field(ctx, ctx.h_oe_static)) return false;
     }
 
+    // Per-step cached stochastic thermal field buffer (allocated only when T > 0)
+    if (ctx.temperature > 0.0) {
+        if (!alloc_vector_field(ctx, ctx.thermal_noise)) return false;
+    }
+    ctx.thermal_noise_cache_valid = false;
+
     // Zero out working buffers
     size_t bytes = ctx.cell_count * scalar_size(ctx.precision);
     cudaMemset(ctx.h_ex.x, 0, bytes);
@@ -3312,6 +3597,11 @@ bool context_alloc_device(Context &ctx) {
     cudaMemset(ctx.work.x, 0, bytes);
     cudaMemset(ctx.work.y, 0, bytes);
     cudaMemset(ctx.work.z, 0, bytes);
+    if (ctx.temperature > 0.0) {
+        cudaMemset(ctx.thermal_noise.x, 0, bytes);
+        cudaMemset(ctx.thermal_noise.y, 0, bytes);
+        cudaMemset(ctx.thermal_noise.z, 0, bytes);
+    }
     cudaMemset(ctx.energy_density, 0, bytes);
 
     if (!initialize_async_field_snapshot_pool(ctx)) return false;
@@ -3330,17 +3620,18 @@ bool context_alloc_device(Context &ctx) {
 }
 
 static bool copy_field_d2d_async(
+    Context &ctx,
     DeviceVectorField &destination,
     const DeviceVectorField &source,
     size_t bytes,
     cudaStream_t stream)
 {
-    return (::cudaMemcpyAsync)(destination.x, source.x, bytes,
-                               cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
-        (::cudaMemcpyAsync)(destination.y, source.y, bytes,
-                            cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
-        (::cudaMemcpyAsync)(destination.z, source.z, bytes,
-                            cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+    return cudaMemcpyAsync(destination.x, source.x, bytes,
+                           cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+        cudaMemcpyAsync(destination.y, source.y, bytes,
+                        cudaMemcpyDeviceToDevice, stream) == cudaSuccess &&
+        cudaMemcpyAsync(destination.z, source.z, bytes,
+                        cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
 }
 
 static void capture_pre_step_metadata(Context &ctx) {
@@ -3371,6 +3662,7 @@ static void restore_pre_step_metadata(Context &ctx) {
     ctx.adaptive_previous_error = ctx.gpu_transport_pre_step_adaptive_previous_error;
     ctx.abm_startup = ctx.gpu_transport_pre_step_abm_startup;
     ctx.abm_last_dt = ctx.gpu_transport_pre_step_abm_last_dt;
+    ctx.thermal_noise_cache_valid = false;
 }
 
 bool context_capture_pre_step_state(Context &ctx) {
@@ -3388,11 +3680,15 @@ bool context_capture_pre_step_state(Context &ctx) {
             total_cells += layer.cell_count;
             const size_t bytes = static_cast<size_t>(layer.cell_count) * scalar_bytes;
             if (!copy_field_d2d_async(
-                    layer.pre_step_m, layer.m, bytes, stream)) {
+                    ctx, layer.pre_step_m, layer.m, bytes, stream)) {
                 ctx.step_transaction_accounting_valid = false;
                 ctx.last_error = "failed to capture multilayer pre-step magnetization";
                 return false;
             }
+        }
+        if (!context_capture_multilayer_mtj_pre_step_state(ctx)) {
+            ctx.step_transaction_accounting_valid = false;
+            return false;
         }
         // Multilayer integrators use the same compute stream.  Keeping the
         // snapshot asynchronous preserves ordering without adding a hot-loop
@@ -3445,11 +3741,11 @@ bool context_capture_pre_step_state(Context &ctx) {
     ctx.gpu_transport_pre_step_m_valid = true;
     if (ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3) {
         if (!copy_field_d2d_async(
-                ctx.gpu_transport_pre_step_abm_f_n, ctx.abm_f_n, bytes, stream) ||
+                ctx, ctx.gpu_transport_pre_step_abm_f_n, ctx.abm_f_n, bytes, stream) ||
             !copy_field_d2d_async(
-                ctx.gpu_transport_pre_step_abm_f_n1, ctx.abm_f_n1, bytes, stream) ||
+                ctx, ctx.gpu_transport_pre_step_abm_f_n1, ctx.abm_f_n1, bytes, stream) ||
             !copy_field_d2d_async(
-                ctx.gpu_transport_pre_step_abm_f_n2, ctx.abm_f_n2, bytes, stream) ||
+                ctx, ctx.gpu_transport_pre_step_abm_f_n2, ctx.abm_f_n2, bytes, stream) ||
             cudaStreamSynchronize(stream) != cudaSuccess) {
             ctx.gpu_transport_pre_step_m_valid = false;
             ctx.step_transaction_accounting_valid = false;
@@ -3495,11 +3791,15 @@ bool context_rollback_pre_step_state(Context &ctx) {
             }
             total_cells += layer.cell_count;
             const size_t bytes = static_cast<size_t>(layer.cell_count) * scalar_bytes;
-            if (!copy_field_d2d_async(layer.m, layer.pre_step_m, bytes, stream)) {
+            if (!copy_field_d2d_async(ctx, layer.m, layer.pre_step_m, bytes, stream)) {
                 context_discard_step_transaction_rollback_sample(ctx);
                 ctx.last_error = "failed to restore multilayer pre-step magnetization";
                 return false;
             }
+        }
+        if (!context_rollback_multilayer_mtj_pre_step_state(ctx)) {
+            context_discard_step_transaction_rollback_sample(ctx);
+            return false;
         }
         if (cudaStreamSynchronize(stream) != cudaSuccess) {
             context_discard_step_transaction_rollback_sample(ctx);
@@ -3558,11 +3858,11 @@ bool context_rollback_pre_step_state(Context &ctx) {
     }
     if (ctx.gpu_transport_pre_step_abm_valid &&
         (!copy_field_d2d_async(
-             ctx.abm_f_n, ctx.gpu_transport_pre_step_abm_f_n, bytes, stream) ||
+             ctx, ctx.abm_f_n, ctx.gpu_transport_pre_step_abm_f_n, bytes, stream) ||
          !copy_field_d2d_async(
-             ctx.abm_f_n1, ctx.gpu_transport_pre_step_abm_f_n1, bytes, stream) ||
+             ctx, ctx.abm_f_n1, ctx.gpu_transport_pre_step_abm_f_n1, bytes, stream) ||
          !copy_field_d2d_async(
-             ctx.abm_f_n2, ctx.gpu_transport_pre_step_abm_f_n2, bytes, stream) ||
+             ctx, ctx.abm_f_n2, ctx.gpu_transport_pre_step_abm_f_n2, bytes, stream) ||
          cudaStreamSynchronize(stream) != cudaSuccess)) {
         context_discard_step_transaction_rollback_sample(ctx);
         ctx.last_error = "failed to restore pre-step ABM history";
@@ -3676,6 +3976,16 @@ void context_free_device(Context &ctx) {
     free_vector_field(ctx.abm_f_n2);
     // Oersted static field
     free_vector_field(ctx.h_oe_static);
+    ctx.h_oe_static_host_f64_x.clear();
+    ctx.h_oe_static_host_f64_y.clear();
+    ctx.h_oe_static_host_f64_z.clear();
+    ctx.h_oe_static_host_f32_x.clear();
+    ctx.h_oe_static_host_f32_y.clear();
+    ctx.h_oe_static_host_f32_z.clear();
+    ctx.h_oe_static_host_valid = false;
+    // Cached per-step thermal noise field
+    free_vector_field(ctx.thermal_noise);
+    ctx.thermal_noise_cache_valid = false;
     // Regional time-domain field drives
     free_regional_field_drives(ctx);
     free_fft_workspace(ctx);
@@ -4179,27 +4489,37 @@ bool context_upload_multilayer_plan_v2(
         dst.src_layer = src.src_layer;
         dst.z_shift_meters = src.z_shift_meters;
         dst.kernel_len = src.kernel_len;
+        dst.fft_half_nx = src.fft_grid.nx / 2u + 1u;
+        dst.half_kernel_len =
+            static_cast<uint64_t>(dst.fft_half_nx) * src.fft_grid.ny * src.fft_grid.nz;
 
-        if (!alloc_tensor_kernel_cells(ctx, dst.tensor, dst.kernel_len, "multilayer_kernel")) {
+        if (!alloc_tensor_kernel_cells(
+                ctx, dst.tensor, dst.half_kernel_len, "multilayer_kernel")) {
             return fail();
         }
-        if (!upload_tensor_kernel_component(
-                ctx, dst.tensor.xx, src.kernel_xx, dst.kernel_len,
+        if (!upload_tensor_kernel_component_r2c(
+                ctx, dst.tensor.xx, src.kernel_xx, dst.fft_grid,
+                dst.fft_half_nx, dst.half_kernel_len,
                 "cudaMemcpy(multilayer_kernel_xx)") ||
-            !upload_tensor_kernel_component(
-                ctx, dst.tensor.yy, src.kernel_yy, dst.kernel_len,
+            !upload_tensor_kernel_component_r2c(
+                ctx, dst.tensor.yy, src.kernel_yy, dst.fft_grid,
+                dst.fft_half_nx, dst.half_kernel_len,
                 "cudaMemcpy(multilayer_kernel_yy)") ||
-            !upload_tensor_kernel_component(
-                ctx, dst.tensor.zz, src.kernel_zz, dst.kernel_len,
+            !upload_tensor_kernel_component_r2c(
+                ctx, dst.tensor.zz, src.kernel_zz, dst.fft_grid,
+                dst.fft_half_nx, dst.half_kernel_len,
                 "cudaMemcpy(multilayer_kernel_zz)") ||
-            !upload_tensor_kernel_component(
-                ctx, dst.tensor.xy, src.kernel_xy, dst.kernel_len,
+            !upload_tensor_kernel_component_r2c(
+                ctx, dst.tensor.xy, src.kernel_xy, dst.fft_grid,
+                dst.fft_half_nx, dst.half_kernel_len,
                 "cudaMemcpy(multilayer_kernel_xy)") ||
-            !upload_tensor_kernel_component(
-                ctx, dst.tensor.xz, src.kernel_xz, dst.kernel_len,
+            !upload_tensor_kernel_component_r2c(
+                ctx, dst.tensor.xz, src.kernel_xz, dst.fft_grid,
+                dst.fft_half_nx, dst.half_kernel_len,
                 "cudaMemcpy(multilayer_kernel_xz)") ||
-            !upload_tensor_kernel_component(
-                ctx, dst.tensor.yz, src.kernel_yz, dst.kernel_len,
+            !upload_tensor_kernel_component_r2c(
+                ctx, dst.tensor.yz, src.kernel_yz, dst.fft_grid,
+                dst.fft_half_nx, dst.half_kernel_len,
                 "cudaMemcpy(multilayer_kernel_yz)"))
         {
             return fail();
@@ -4425,6 +4745,547 @@ bool context_ensure_rotated_dmi_workspace(Context &ctx) {
     return valid;
 }
 
+template <typename T>
+static bool alloc_and_upload_mtj_vec(
+    Context &ctx,
+    T *&dst,
+    const std::vector<T> &host_data,
+    const char *label)
+{
+    if (host_data.empty()) {
+        dst = nullptr;
+        return true;
+    }
+    const size_t bytes = host_data.size() * sizeof(T);
+    const cudaError_t alloc_err = context_gpu_workspace_cuda_malloc(ctx, &dst, bytes);
+    if (alloc_err != cudaSuccess) {
+        set_cuda_error(ctx, label, alloc_err);
+        return false;
+    }
+    const cudaError_t copy_err = fullmag_fdm_receipt_cuda_memcpy(
+        ctx,
+        const_cast<void *>(reinterpret_cast<const void *>(dst)),
+        reinterpret_cast<const void *>(host_data.data()),
+        bytes,
+        cudaMemcpyHostToDevice);
+    if (copy_err != cudaSuccess) {
+        set_cuda_error(ctx, label, copy_err);
+        return false;
+    }
+    return true;
+}
+
+static bool validate_mtj_prefix_v1(
+    const fullmag_abi_prefix_v1 &prefix,
+    uint32_t expected_min_size,
+    std::string &error)
+{
+    if (prefix.abi_version != FULLMAG_MTJ_ABI_V1 ||
+        prefix.struct_version != FULLMAG_MTJ_STRUCT_VERSION_V1 ||
+        prefix.struct_size < expected_min_size ||
+        prefix.reserved_flags != 0 ||
+        prefix.reserved0 != 0 ||
+        (prefix.required_features & ~FULLMAG_MTJ_KNOWN_FEATURES_V1) != 0) {
+        error = "mtj_multilayer_v1_abi_mismatch";
+        return false;
+    }
+    return true;
+}
+
+bool context_configure_multilayer_mtj_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count,
+    bool &out_abi_error)
+{
+    out_abi_error = false;
+    if (!ctx.has_multilayer_plan_v2 || ctx.multilayer_layers.empty()) {
+        ctx.last_error = "mtj_multilayer_v1 requires a prepared multilayer v2 handle";
+        return false;
+    }
+    if ((iec_count != 0 && iecs == nullptr) ||
+        (eb_count != 0 && ebs == nullptr) ||
+        (ipma_count != 0 && ipmas == nullptr)) {
+        out_abi_error = true;
+        ctx.last_error = "mtj_multilayer_v1_abi_mismatch";
+        return false;
+    }
+
+    const size_t layer_count = ctx.multilayer_layers.size();
+    std::string abi_err;
+    for (uint32_t i = 0; i < iec_count; ++i) {
+        const auto &d = iecs[i];
+        if (!validate_mtj_prefix_v1(
+                d.base.prefix,
+                static_cast<uint32_t>(sizeof(fullmag_mtj_interlayer_exchange_desc_v1)),
+                abi_err) ||
+            d.base.pointer_space != FULLMAG_MTJ_POINTER_SPACE_HOST_READ_ONLY ||
+            d.base.reserved1 != 0) {
+            out_abi_error = true;
+            ctx.last_error = abi_err.empty() ? "mtj_multilayer_v1_abi_mismatch" : abi_err;
+            return false;
+        }
+        if (d.lower_layer_index >= layer_count || d.upper_layer_index >= layer_count ||
+            d.lower_layer_index == d.upper_layer_index) {
+            ctx.last_error = "mtj_multilayer_v1 IEC layer indices invalid";
+            return false;
+        }
+        if (!std::isfinite(d.base.j1_j_per_m2) || !std::isfinite(d.base.j2_j_per_m2)) {
+            ctx.last_error = "mtj_multilayer_v1 IEC J1/J2 must be finite";
+            return false;
+        }
+        if (d.base.pair_count > 0 &&
+            (!d.base.lower_cell_or_node_ids || !d.base.upper_cell_or_node_ids ||
+             !d.base.face_area_m2)) {
+            out_abi_error = true;
+            ctx.last_error = "mtj_multilayer_v1 IEC arrays must be non-null when pair_count > 0";
+            return false;
+        }
+        const uint64_t l_cells = ctx.multilayer_layers[d.lower_layer_index].cell_count;
+        const uint64_t u_cells = ctx.multilayer_layers[d.upper_layer_index].cell_count;
+        for (uint32_t p = 0; p < d.base.pair_count; ++p) {
+            const uint32_t cl = d.base.lower_cell_or_node_ids[p];
+            const uint32_t cu = d.base.upper_cell_or_node_ids[p];
+            const double area = d.base.face_area_m2[p];
+            if (cl >= l_cells || cu >= u_cells || !std::isfinite(area) || area < 0.0) {
+                ctx.last_error = "mtj_multilayer_v1 IEC cell index or area out of range";
+                return false;
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < eb_count; ++i) {
+        const auto &d = ebs[i];
+        if (!validate_mtj_prefix_v1(
+                d.base.prefix,
+                static_cast<uint32_t>(sizeof(fullmag_mtj_exchange_bias_desc_v1)),
+                abi_err) ||
+            d.base.pointer_space != FULLMAG_MTJ_POINTER_SPACE_HOST_READ_ONLY ||
+            d.base.reserved1 != 0 ||
+            d.reserved0 != 0) {
+            out_abi_error = true;
+            ctx.last_error = abi_err.empty() ? "mtj_multilayer_v1_abi_mismatch" : abi_err;
+            return false;
+        }
+        if (d.base.af_model != FULLMAG_MTJ_AF_MODEL_STATIC_UNIDIRECTIONAL) {
+            ctx.last_error = "mtj_multilayer_v1 Slice M1.1 supports only static_unidirectional EB";
+            return false;
+        }
+        if (d.target_layer_index >= layer_count ||
+            !std::isfinite(d.base.j_eb_j_per_m2) || d.base.j_eb_j_per_m2 < 0.0 ||
+            !std::isfinite(d.base.k_rot_j_per_m2) || d.base.k_rot_j_per_m2 < 0.0) {
+            ctx.last_error = "mtj_multilayer_v1 EB target layer or constants invalid";
+            return false;
+        }
+        const double norm = std::sqrt(
+            d.base.direction_unit[0] * d.base.direction_unit[0] +
+            d.base.direction_unit[1] * d.base.direction_unit[1] +
+            d.base.direction_unit[2] * d.base.direction_unit[2]);
+        if (!std::isfinite(norm) || norm <= 1.0e-12) {
+            ctx.last_error = "mtj_multilayer_v1 EB direction_unit must be non-zero";
+            return false;
+        }
+        if (d.base.face_count > 0 &&
+            (!d.base.target_cell_or_node_ids || !d.base.face_area_m2)) {
+            out_abi_error = true;
+            ctx.last_error = "mtj_multilayer_v1 EB arrays must be non-null when face_count > 0";
+            return false;
+        }
+        const uint64_t t_cells = ctx.multilayer_layers[d.target_layer_index].cell_count;
+        for (uint32_t f = 0; f < d.base.face_count; ++f) {
+            const uint32_t tc = d.base.target_cell_or_node_ids[f];
+            const double area = d.base.face_area_m2[f];
+            if (tc >= t_cells || !std::isfinite(area) || area < 0.0) {
+                ctx.last_error = "mtj_multilayer_v1 EB cell index or area out of range";
+                return false;
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < ipma_count; ++i) {
+        const auto &d = ipmas[i];
+        if (!validate_mtj_prefix_v1(
+                d.base.prefix,
+                static_cast<uint32_t>(sizeof(fullmag_mtj_interfacial_anisotropy_desc_v1)),
+                abi_err) ||
+            d.base.pointer_space != FULLMAG_MTJ_POINTER_SPACE_HOST_READ_ONLY ||
+            d.base.reserved1 != 0 ||
+            d.reserved0 != 0) {
+            out_abi_error = true;
+            ctx.last_error = abi_err.empty() ? "mtj_multilayer_v1_abi_mismatch" : abi_err;
+            return false;
+        }
+        if (d.base.vcma_enabled > 1) {
+            out_abi_error = true;
+            ctx.last_error = "mtj_multilayer_v1 iPMA vcma_enabled must be 0 or 1";
+            return false;
+        }
+        if (d.base.vcma_enabled != 0) {
+            if (!std::isfinite(d.base.vcma_xi_j_per_v_m) ||
+                !std::isfinite(d.base.barrier_thickness_m) ||
+                !(d.base.barrier_thickness_m > 0.0)) {
+                ctx.last_error = "mtj_multilayer_v1 iPMA VCMA requires finite vcma_xi and positive barrier_thickness_m";
+                return false;
+            }
+        } else if (d.base.vcma_xi_j_per_v_m != 0.0) {
+            ctx.last_error = "mtj_multilayer_v1 iPMA nonzero vcma_xi requires vcma_enabled=1";
+            return false;
+        }
+        if (d.target_layer_index >= layer_count || !std::isfinite(d.base.k_s_j_per_m2)) {
+            ctx.last_error = "mtj_multilayer_v1 iPMA target layer or k_s invalid";
+            return false;
+        }
+        const double norm = std::sqrt(
+            d.base.normal_unit[0] * d.base.normal_unit[0] +
+            d.base.normal_unit[1] * d.base.normal_unit[1] +
+            d.base.normal_unit[2] * d.base.normal_unit[2]);
+        if (!std::isfinite(norm) || norm <= 1.0e-12) {
+            ctx.last_error = "mtj_multilayer_v1 iPMA normal_unit must be non-zero";
+            return false;
+        }
+        if (d.base.face_count > 0 &&
+            (!d.base.target_cell_or_node_ids || !d.base.face_area_m2)) {
+            out_abi_error = true;
+            ctx.last_error = "mtj_multilayer_v1 iPMA arrays must be non-null when face_count > 0";
+            return false;
+        }
+        const uint64_t t_cells = ctx.multilayer_layers[d.target_layer_index].cell_count;
+        for (uint32_t f = 0; f < d.base.face_count; ++f) {
+            const uint32_t tc = d.base.target_cell_or_node_ids[f];
+            const double area = d.base.face_area_m2[f];
+            if (tc >= t_cells || !std::isfinite(area) || area < 0.0) {
+                ctx.last_error = "mtj_multilayer_v1 iPMA cell index or area out of range";
+                return false;
+            }
+        }
+    }
+
+    if (iec_count == 0 && eb_count == 0 && ipma_count == 0) {
+        ctx.last_error.clear();
+        return true;
+    }
+
+    struct IecEntry {
+        uint32_t partner_layer;
+        uint32_t partner_cell;
+        double area;
+        double j1;
+        double j2;
+    };
+    struct EbEntry {
+        double area;
+        double j_eb;
+        double k_rot;
+        double dir[3];
+    };
+    struct IpmaEntry {
+        double area;
+        double k_s;
+        double norm[3];
+        double vcma_coeff;
+        uint32_t src_ipma_index;
+        uint32_t src_face_index;
+    };
+    std::vector<std::map<uint32_t, std::vector<IecEntry>>> iec_csr(layer_count);
+    std::vector<std::map<uint32_t, std::vector<EbEntry>>> eb_csr(layer_count);
+    std::vector<std::map<uint32_t, std::vector<IpmaEntry>>> ipma_csr(layer_count);
+
+    for (uint32_t i = 0; i < iec_count; ++i) {
+        const auto &d = iecs[i];
+        if (d.base.j1_j_per_m2 == 0.0 && d.base.j2_j_per_m2 == 0.0) {
+            continue;
+        }
+        for (uint32_t p = 0; p < d.base.pair_count; ++p) {
+            const uint32_t cl = d.base.lower_cell_or_node_ids[p];
+            const uint32_t cu = d.base.upper_cell_or_node_ids[p];
+            const double area = d.base.face_area_m2[p];
+            iec_csr[d.lower_layer_index][cl].push_back(
+                {d.upper_layer_index, cu, area, d.base.j1_j_per_m2, d.base.j2_j_per_m2});
+            iec_csr[d.upper_layer_index][cu].push_back(
+                {d.lower_layer_index, cl, area, d.base.j1_j_per_m2, d.base.j2_j_per_m2});
+        }
+    }
+    for (uint32_t i = 0; i < eb_count; ++i) {
+        const auto &d = ebs[i];
+        if (d.base.j_eb_j_per_m2 == 0.0 && d.base.k_rot_j_per_m2 == 0.0) {
+            continue;
+        }
+        const double norm = std::sqrt(
+            d.base.direction_unit[0] * d.base.direction_unit[0] +
+            d.base.direction_unit[1] * d.base.direction_unit[1] +
+            d.base.direction_unit[2] * d.base.direction_unit[2]);
+        const double dx = d.base.direction_unit[0] / norm;
+        const double dy = d.base.direction_unit[1] / norm;
+        const double dz = d.base.direction_unit[2] / norm;
+        for (uint32_t f = 0; f < d.base.face_count; ++f) {
+            eb_csr[d.target_layer_index][d.base.target_cell_or_node_ids[f]].push_back(
+                {d.base.face_area_m2[f], d.base.j_eb_j_per_m2, d.base.k_rot_j_per_m2, {dx, dy, dz}});
+        }
+    }
+    for (uint32_t i = 0; i < ipma_count; ++i) {
+        const auto &d = ipmas[i];
+        const bool vcma_active = (d.base.vcma_enabled != 0 && d.base.vcma_xi_j_per_v_m != 0.0);
+        if (d.base.k_s_j_per_m2 == 0.0 && !vcma_active) {
+            continue;
+        }
+        const double norm = std::sqrt(
+            d.base.normal_unit[0] * d.base.normal_unit[0] +
+            d.base.normal_unit[1] * d.base.normal_unit[1] +
+            d.base.normal_unit[2] * d.base.normal_unit[2]);
+        const double nx = d.base.normal_unit[0] / norm;
+        const double ny = d.base.normal_unit[1] / norm;
+        const double nz = d.base.normal_unit[2] / norm;
+        const double vcma_coeff = vcma_active
+            ? (d.base.vcma_xi_j_per_v_m / d.base.barrier_thickness_m)
+            : 0.0;
+        for (uint32_t f = 0; f < d.base.face_count; ++f) {
+            ipma_csr[d.target_layer_index][d.base.target_cell_or_node_ids[f]].push_back(
+                {d.base.face_area_m2[f], d.base.k_s_j_per_m2, {nx, ny, nz}, vcma_coeff, i, f});
+        }
+    }
+
+    auto rollback_mtj = [&]() {
+        if (free_multilayer_mtj(ctx)) {
+            reset_rotated_dmi_workspace_extension_baseline(ctx);
+        }
+        return false;
+    };
+
+    std::vector<void *> h_mx(layer_count, nullptr);
+    std::vector<void *> h_my(layer_count, nullptr);
+    std::vector<void *> h_mz(layer_count, nullptr);
+    std::vector<const uint8_t *> h_masks(layer_count, nullptr);
+    for (size_t li = 0; li < layer_count; ++li) {
+        DeviceMultilayerLayer &layer = ctx.multilayer_layers[li];
+        h_mx[li] = layer.m.x;
+        h_my[li] = layer.m.y;
+        h_mz[li] = layer.m.z;
+        h_masks[li] = layer.active_mask;
+        if (!alloc_vector_field_cells(ctx, layer.h_mtj, layer.cell_count, "multilayer_h_mtj") ||
+            !zero_vector_field(ctx, layer.h_mtj, layer.cell_count, "multilayer_h_mtj")) {
+            return rollback_mtj();
+        }
+    }
+
+    if (!alloc_and_upload_mtj_vec(ctx, ctx.mtj_layer_mx, h_mx, "mtj_layer_mx") ||
+        !alloc_and_upload_mtj_vec(ctx, ctx.mtj_layer_my, h_my, "mtj_layer_my") ||
+        !alloc_and_upload_mtj_vec(ctx, ctx.mtj_layer_mz, h_mz, "mtj_layer_mz") ||
+        !alloc_and_upload_mtj_vec(ctx, ctx.mtj_layer_active_mask, h_masks, "mtj_layer_active_mask")) {
+        return rollback_mtj();
+    }
+
+    constexpr uint64_t MTJ_ENERGY_PARTIALS_CAP = 1024;
+    if (context_gpu_workspace_cuda_malloc(
+            ctx, &ctx.mtj_energy_partials, MTJ_ENERGY_PARTIALS_CAP * sizeof(double)) !=
+        cudaSuccess) {
+        set_cuda_error(ctx, "cudaMalloc(mtj_energy_partials)", cudaGetLastError());
+        return rollback_mtj();
+    }
+    ctx.mtj_energy_partial_capacity = MTJ_ENERGY_PARTIALS_CAP;
+    if (context_gpu_workspace_cuda_malloc(
+            ctx, &ctx.mtj_layer_e_ex, layer_count * sizeof(double)) != cudaSuccess ||
+        context_gpu_workspace_cuda_malloc(
+            ctx, &ctx.mtj_layer_e_ani, layer_count * sizeof(double)) != cudaSuccess) {
+        set_cuda_error(ctx, "cudaMalloc(mtj_layer_energies)", cudaGetLastError());
+        return rollback_mtj();
+    }
+
+    for (size_t li = 0; li < layer_count; ++li) {
+        DeviceMultilayerLayer &layer = ctx.multilayer_layers[li];
+        if (!iec_csr[li].empty()) {
+            std::vector<uint32_t> tcells;
+            std::vector<uint32_t> roff(1, 0);
+            std::vector<uint32_t> players;
+            std::vector<uint32_t> pcells;
+            std::vector<double> areas;
+            std::vector<double> j1s;
+            std::vector<double> j2s;
+            for (const auto &kv : iec_csr[li]) {
+                tcells.push_back(kv.first);
+                for (const IecEntry &e : kv.second) {
+                    players.push_back(e.partner_layer);
+                    pcells.push_back(e.partner_cell);
+                    areas.push_back(e.area);
+                    j1s.push_back(e.j1);
+                    j2s.push_back(e.j2);
+                }
+                roff.push_back(static_cast<uint32_t>(players.size()));
+            }
+            layer.mtj_iec_row_count = tcells.size();
+            if (!alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_target_cells, tcells, "mtj_iec_t") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_row_offsets, roff, "mtj_iec_off") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_partner_layers, players, "mtj_iec_pl") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_partner_cells, pcells, "mtj_iec_pc") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_areas, areas, "mtj_iec_area") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_j1, j1s, "mtj_iec_j1") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_iec_j2, j2s, "mtj_iec_j2")) {
+                return rollback_mtj();
+            }
+        }
+        if (!eb_csr[li].empty()) {
+            std::vector<uint32_t> tcells;
+            std::vector<uint32_t> roff(1, 0);
+            std::vector<double> areas, jebs, krots, dx, dy, dz;
+            for (const auto &kv : eb_csr[li]) {
+                tcells.push_back(kv.first);
+                for (const EbEntry &e : kv.second) {
+                    areas.push_back(e.area);
+                    jebs.push_back(e.j_eb);
+                    krots.push_back(e.k_rot);
+                    dx.push_back(e.dir[0]);
+                    dy.push_back(e.dir[1]);
+                    dz.push_back(e.dir[2]);
+                }
+                roff.push_back(static_cast<uint32_t>(areas.size()));
+            }
+            layer.mtj_eb_row_count = tcells.size();
+            if (!alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_target_cells, tcells, "mtj_eb_t") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_row_offsets, roff, "mtj_eb_off") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_areas, areas, "mtj_eb_area") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_jeb, jebs, "mtj_eb_jeb") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_krot, krots, "mtj_eb_krot") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_dir_x, dx, "mtj_eb_dx") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_dir_y, dy, "mtj_eb_dy") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_eb_dir_z, dz, "mtj_eb_dz")) {
+                return rollback_mtj();
+            }
+        }
+        if (!ipma_csr[li].empty()) {
+            std::vector<uint32_t> tcells;
+            std::vector<uint32_t> roff(1, 0);
+            std::vector<double> areas, kss, nx, ny, nz, vcma_coeffs;
+            std::vector<int32_t> vcma_bidx;
+            std::vector<uint32_t> vcma_bface;
+            layer.mtj_ipma_csr_src_ipma_index.clear();
+            layer.mtj_ipma_csr_src_face_index.clear();
+            for (const auto &kv : ipma_csr[li]) {
+                tcells.push_back(kv.first);
+                for (const IpmaEntry &e : kv.second) {
+                    areas.push_back(e.area);
+                    kss.push_back(e.k_s);
+                    nx.push_back(e.norm[0]);
+                    ny.push_back(e.norm[1]);
+                    nz.push_back(e.norm[2]);
+                    vcma_coeffs.push_back(e.vcma_coeff);
+                    vcma_bidx.push_back(-1);
+                    vcma_bface.push_back(0u);
+                    layer.mtj_ipma_csr_src_ipma_index.push_back(e.src_ipma_index);
+                    layer.mtj_ipma_csr_src_face_index.push_back(e.src_face_index);
+                }
+                roff.push_back(static_cast<uint32_t>(areas.size()));
+            }
+            layer.mtj_ipma_row_count = tcells.size();
+            if (!alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_target_cells, tcells, "mtj_ipma_t") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_row_offsets, roff, "mtj_ipma_off") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_areas, areas, "mtj_ipma_area") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_ks, kss, "mtj_ipma_ks") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_norm_x, nx, "mtj_ipma_nx") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_norm_y, ny, "mtj_ipma_ny") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_norm_z, nz, "mtj_ipma_nz") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_vcma_coeff, vcma_coeffs, "mtj_ipma_vc") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_vcma_barrier_idx, vcma_bidx, "mtj_ipma_vbi") ||
+                !alloc_and_upload_mtj_vec(ctx, layer.mtj_ipma_vcma_barrier_face, vcma_bface, "mtj_ipma_vbf")) {
+                return rollback_mtj();
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < iec_count; ++i) {
+        const auto &d = iecs[i];
+        DeviceMultilayerMtjIecInterface dev;
+        dev.lower_layer_index = d.lower_layer_index;
+        dev.upper_layer_index = d.upper_layer_index;
+        dev.pair_count = d.base.pair_count;
+        dev.j1 = d.base.j1_j_per_m2;
+        dev.j2 = d.base.j2_j_per_m2;
+        std::vector<uint32_t> lc(
+            d.base.lower_cell_or_node_ids,
+            d.base.lower_cell_or_node_ids + d.base.pair_count);
+        std::vector<uint32_t> uc(
+            d.base.upper_cell_or_node_ids,
+            d.base.upper_cell_or_node_ids + d.base.pair_count);
+        std::vector<double> areas(d.base.face_area_m2, d.base.face_area_m2 + d.base.pair_count);
+        if (!alloc_and_upload_mtj_vec(ctx, dev.lower_cells, lc, "mtj_if_iec_l") ||
+            !alloc_and_upload_mtj_vec(ctx, dev.upper_cells, uc, "mtj_if_iec_u") ||
+            !alloc_and_upload_mtj_vec(ctx, dev.face_areas, areas, "mtj_if_iec_area")) {
+            ctx.mtj_iec_interfaces.push_back(dev);
+            return rollback_mtj();
+        }
+        ctx.mtj_iec_interfaces.push_back(dev);
+    }
+
+    for (uint32_t i = 0; i < eb_count; ++i) {
+        const auto &d = ebs[i];
+        DeviceMultilayerMtjEbInterface dev;
+        dev.target_layer_index = d.target_layer_index;
+        dev.face_count = d.base.face_count;
+        dev.j_eb = d.base.j_eb_j_per_m2;
+        dev.k_rot = d.base.k_rot_j_per_m2;
+        const double norm = std::sqrt(
+            d.base.direction_unit[0] * d.base.direction_unit[0] +
+            d.base.direction_unit[1] * d.base.direction_unit[1] +
+            d.base.direction_unit[2] * d.base.direction_unit[2]);
+        dev.dir[0] = d.base.direction_unit[0] / norm;
+        dev.dir[1] = d.base.direction_unit[1] / norm;
+        dev.dir[2] = d.base.direction_unit[2] / norm;
+        std::vector<uint32_t> tc(
+            d.base.target_cell_or_node_ids,
+            d.base.target_cell_or_node_ids + d.base.face_count);
+        std::vector<double> areas(d.base.face_area_m2, d.base.face_area_m2 + d.base.face_count);
+        if (!alloc_and_upload_mtj_vec(ctx, dev.target_cells, tc, "mtj_if_eb_t") ||
+            !alloc_and_upload_mtj_vec(ctx, dev.face_areas, areas, "mtj_if_eb_area")) {
+            ctx.mtj_eb_interfaces.push_back(dev);
+            return rollback_mtj();
+        }
+        ctx.mtj_eb_interfaces.push_back(dev);
+    }
+
+    for (uint32_t i = 0; i < ipma_count; ++i) {
+        const auto &d = ipmas[i];
+        DeviceMultilayerMtjIpmaInterface dev;
+        dev.target_layer_index = d.target_layer_index;
+        dev.face_count = d.base.face_count;
+        dev.k_s = d.base.k_s_j_per_m2;
+        dev.vcma_enabled = (d.base.vcma_enabled != 0);
+        dev.vcma_xi = d.base.vcma_xi_j_per_v_m;
+        dev.barrier_thickness_m = d.base.barrier_thickness_m;
+        dev.vcma_barrier_index = -1;
+        dev.vcma_barrier_face_map = nullptr;
+        const double norm = std::sqrt(
+            d.base.normal_unit[0] * d.base.normal_unit[0] +
+            d.base.normal_unit[1] * d.base.normal_unit[1] +
+            d.base.normal_unit[2] * d.base.normal_unit[2]);
+        dev.normal[0] = d.base.normal_unit[0] / norm;
+        dev.normal[1] = d.base.normal_unit[1] / norm;
+        dev.normal[2] = d.base.normal_unit[2] / norm;
+        std::vector<uint32_t> tc(
+            d.base.target_cell_or_node_ids,
+            d.base.target_cell_or_node_ids + d.base.face_count);
+        std::vector<double> areas(d.base.face_area_m2, d.base.face_area_m2 + d.base.face_count);
+        if (!alloc_and_upload_mtj_vec(ctx, dev.target_cells, tc, "mtj_if_ipma_t") ||
+            !alloc_and_upload_mtj_vec(ctx, dev.face_areas, areas, "mtj_if_ipma_area")) {
+            ctx.mtj_ipma_interfaces.push_back(dev);
+            return rollback_mtj();
+        }
+        ctx.mtj_ipma_interfaces.push_back(dev);
+    }
+
+    ctx.has_multilayer_mtj = true;
+    if (ctx.gpu_workspace_setup_complete) {
+        ctx.gpu_workspace_setup_device_allocation_count =
+            ctx.gpu_workspace_total_device_allocation_count;
+        ctx.gpu_workspace_setup_device_allocation_bytes =
+            ctx.gpu_workspace_total_device_allocation_bytes;
+    }
+    context_invalidate_observables(ctx);
+    ctx.last_error.clear();
+    return true;
+}
+
 bool context_prepare_multilayer_fft_workspace_v2(Context &ctx) {
     if (!ctx.has_multilayer_plan_v2 || !ctx.enable_demag) {
         return true;
@@ -4477,10 +5338,14 @@ bool context_prepare_multilayer_batch_fft_workspace_v2(Context &ctx) {
         return false;
     }
 
-    // Map-based transfers use the pair-wise CUDA route and are not part of the
-    // D-07 batched identity workspace. Keep this allocation path identity-only.
+    // Generic non-centered push_pull transfers remain on the pairwise route.
+    // Identity and centered-aligned layers sharing a common convolution grid
+    // use the D-07 batched L-forward / L-inverse half-spectrum workspace.
+    bool all_identity = true;
     for (const DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
-        if (layer.transfer_kind != FULLMAG_FDM_TRANSFER_IDENTITY) {
+        if (layer.transfer_kind == FULLMAG_FDM_TRANSFER_CENTERED_ALIGNED) {
+            all_identity = false;
+        } else if (layer.transfer_kind != FULLMAG_FDM_TRANSFER_IDENTITY) {
             return true;
         }
     }
@@ -4498,33 +5363,40 @@ bool context_prepare_multilayer_batch_fft_workspace_v2(Context &ctx) {
     }
 
     const DeviceMultilayerLayer &first_layer = ctx.multilayer_layers.front();
-    if (!multilayer_grid_shape_matches(
-            first_layer.native_grid, first_layer.convolution_grid))
-    {
-        ctx.last_error =
-            "D-07 batched multilayer workspace requires identity native/convolution grids";
-        return false;
-    }
     for (const DeviceMultilayerLayer &layer : ctx.multilayer_layers) {
-        if (layer.transfer_kind != FULLMAG_FDM_TRANSFER_IDENTITY ||
-            !multilayer_grid_shape_matches(layer.native_grid, first_layer.native_grid) ||
-            !multilayer_grid_shape_matches(layer.convolution_grid, first_layer.convolution_grid))
+        if (layer.transfer_kind == FULLMAG_FDM_TRANSFER_IDENTITY &&
+            !multilayer_grid_shape_matches(layer.native_grid, layer.convolution_grid))
         {
-            ctx.last_error =
-                "D-07 batched multilayer workspace requires one common identity layer grid";
-            return false;
+            if (all_identity) {
+                ctx.last_error =
+                    "D-07 batched multilayer workspace requires identity native/convolution grids";
+                return false;
+            }
+            return true;
+        }
+        if (!multilayer_grid_shape_matches(layer.convolution_grid, first_layer.convolution_grid)) {
+            if (all_identity) {
+                ctx.last_error =
+                    "D-07 batched multilayer workspace requires one common identity layer grid";
+                return false;
+            }
+            return true;
         }
     }
 
     const fullmag_fdm_grid_desc &fft_grid = ctx.multilayer_kernels.front().fft_grid;
     const uint64_t fft_cell_count = grid_cell_count(fft_grid);
-    if (fft_cell_count == 0 || !multilayer_grid_fits_fft(first_layer.native_grid, fft_grid)) {
+    const uint64_t half_nx = static_cast<uint64_t>(fft_grid.nx) / 2u + 1u;
+    const uint64_t half_cell_count = half_nx * fft_grid.ny * fft_grid.nz;
+    if (fft_cell_count == 0 || half_cell_count == 0 ||
+        !multilayer_grid_fits_fft(first_layer.convolution_grid, fft_grid)) {
         ctx.last_error =
             "D-07 batched multilayer workspace requires a common padded FFT grid";
         return false;
     }
     for (const DeviceMultilayerTensorKernel &kernel : ctx.multilayer_kernels) {
         if (kernel.kernel_len != fft_cell_count ||
+            kernel.half_kernel_len != half_cell_count ||
             !multilayer_grid_shape_matches(kernel.fft_grid, fft_grid) ||
             kernel.src_layer >= layer_count || kernel.dst_layer >= layer_count)
         {
@@ -4535,8 +5407,8 @@ bool context_prepare_multilayer_batch_fft_workspace_v2(Context &ctx) {
     }
 
     if (ctx.multilayer_batch_layer_count == layer_count &&
-        ctx.multilayer_batch_component_stride == fft_cell_count &&
-        ctx.multilayer_batch_layer_stride == fft_cell_count * 3u &&
+        ctx.multilayer_batch_component_stride == half_cell_count &&
+        ctx.multilayer_batch_layer_stride == half_cell_count * 3u &&
         ctx.multilayer_batch_source_fft_x != nullptr &&
         ctx.multilayer_batch_source_fft_y != nullptr &&
         ctx.multilayer_batch_source_fft_z != nullptr &&
@@ -4548,11 +5420,11 @@ bool context_prepare_multilayer_batch_fft_workspace_v2(Context &ctx) {
     }
 
     free_multilayer_batch_fft_buffers(ctx);
-    if (fft_cell_count > std::numeric_limits<uint64_t>::max() / 3u) {
+    if (half_cell_count > std::numeric_limits<uint64_t>::max() / 3u) {
         ctx.last_error = "D-07 batched multilayer layer stride overflows uint64";
         return false;
     }
-    const uint64_t component_stride = fft_cell_count;
+    const uint64_t component_stride = half_cell_count;
     const uint64_t layer_stride = component_stride * 3u;
     if (layer_count > std::numeric_limits<uint64_t>::max() / layer_stride) {
         ctx.last_error = "D-07 batched multilayer spectrum size overflows uint64";
@@ -4619,6 +5491,7 @@ bool context_prepare_multilayer_fft_workspace_for_kernel(
 
     if (ctx.fft_workspace_bound_to_multilayer_cache &&
         ctx.fft_plan_valid &&
+        ctx.fft_plan_inv_valid &&
         ctx.fft_x != nullptr &&
         ctx.fft_y != nullptr &&
         ctx.fft_z != nullptr &&
@@ -4927,6 +5800,12 @@ bool context_precompute_oersted_field(Context &ctx) {
         if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMemcpy(h_oe_y)", err); return false; }
         err = cudaMemcpy(ctx.h_oe_static.z, hz.data(), bytes, cudaMemcpyHostToDevice);
         if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMemcpy(h_oe_z)", err); return false; }
+        ctx.h_oe_static_host_f64_x = std::move(hx);
+        ctx.h_oe_static_host_f64_y = std::move(hy);
+        ctx.h_oe_static_host_f64_z = std::move(hz);
+        ctx.h_oe_static_host_f32_x.clear();
+        ctx.h_oe_static_host_f32_y.clear();
+        ctx.h_oe_static_host_f32_z.clear();
     } else {
         // Convert to float and upload
         std::vector<float> hx_f(n), hy_f(n), hz_f(n);
@@ -4942,7 +5821,14 @@ bool context_precompute_oersted_field(Context &ctx) {
         if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMemcpy(h_oe_y)", err); return false; }
         err = cudaMemcpy(ctx.h_oe_static.z, hz_f.data(), bytes, cudaMemcpyHostToDevice);
         if (err != cudaSuccess) { set_cuda_error(ctx, "cudaMemcpy(h_oe_z)", err); return false; }
+        ctx.h_oe_static_host_f32_x = std::move(hx_f);
+        ctx.h_oe_static_host_f32_y = std::move(hy_f);
+        ctx.h_oe_static_host_f32_z = std::move(hz_f);
+        ctx.h_oe_static_host_f64_x.clear();
+        ctx.h_oe_static_host_f64_y.clear();
+        ctx.h_oe_static_host_f64_z.clear();
     }
+    ctx.h_oe_static_host_valid = true;
 
     return true;
 }
@@ -5144,16 +6030,17 @@ bool context_upload_regional_field_drives(
             }
             resolved.point_offset = static_cast<uint64_t>(piecewise_points.size() / 2u);
             resolved.point_count = descriptor.piecewise_point_count;
+            double prev_time_s = 0.0;
             for (uint64_t point = 0; point < descriptor.piecewise_point_count; ++point) {
                 const double time_s = descriptor.piecewise_points[2u * point];
                 const double value = descriptor.piecewise_points[2u * point + 1u];
                 if (!std::isfinite(time_s) || !std::isfinite(value) ||
-                    (!piecewise_points.empty() &&
-                     time_s <= piecewise_points.back())) {
+                    (point > 0 && time_s <= prev_time_s)) {
                     ctx.last_error =
                         "piecewise regional field drive times must be finite and strictly increasing";
                     return false;
                 }
+                prev_time_s = time_s;
                 piecewise_points.push_back(time_s);
                 piecewise_points.push_back(value);
             }
@@ -5314,7 +6201,14 @@ bool context_upload_regional_field_drives(
             }
             return drive.waveform != FULLMAG_FDM_REGIONAL_FIELD_DRIVE_CONSTANT;
         });
+    ctx.regional_field_drive_has_discontinuity = std::any_of(
+        params.begin(), params.end(), [&](const RegionalFieldDriveParams &drive) {
+            return drive.waveform == FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PULSE ||
+                drive.waveform == FULLMAG_FDM_REGIONAL_FIELD_DRIVE_HOST_MULTIPLIER;
+        });
     ctx.regional_field_drive_point_count = static_cast<uint64_t>(piecewise_points.size() / 2u);
+    ctx.regional_field_drive_params_host = std::move(params);
+    ctx.regional_field_drive_points_host = std::move(piecewise_points);
     ctx.regional_field_drive_host_programs = std::move(host_programs);
     ctx.regional_field_drive_host_time_offsets = std::move(host_time_offsets);
     return true;
@@ -5351,6 +6245,65 @@ bool context_upload_regional_field_drives(
     return context_upload_regional_field_drives(ctx, upgraded.data(), drive_count);
 }
 
+static double regional_field_drive_host_stable_sinc(double x) {
+    const double ax = std::fabs(x);
+    if (ax <= 1.0e-4) {
+        const double x2 = x * x;
+        return 1.0 - x2 / 6.0 + x2 * x2 / 120.0;
+    }
+    return std::sin(x) / x;
+}
+
+static double evaluate_regional_field_drive_host_multiplier(
+    const RegionalFieldDriveParams &params,
+    const std::vector<double> &piecewise_points,
+    const RegionalFieldDriveHostMultipliers &host,
+    double evaluation_time_s)
+{
+    constexpr double two_pi = 6.283185307179586476925286766559;
+    const double time_s = evaluation_time_s - params.time_offset_s;
+    switch (params.waveform) {
+    case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_CONSTANT:
+        return 1.0;
+    case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_SINUSOIDAL:
+        return params.offset + std::sin(
+            two_pi * params.frequency_hz * time_s + params.phase_rad);
+    case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PULSE:
+        return time_s >= params.t_on_s && time_s < params.t_off_s ? 1.0 : 0.0;
+    case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_PIECEWISE_LINEAR: {
+        if (piecewise_points.empty() || params.point_count == 0) return 0.0;
+        const uint64_t first = 2u * params.point_offset;
+        const uint64_t last = first + 2u * (params.point_count - 1u);
+        if (last + 1u >= piecewise_points.size()) return 0.0;
+        if (time_s <= piecewise_points[first]) return piecewise_points[first + 1u];
+        if (time_s >= piecewise_points[last]) return piecewise_points[last + 1u];
+        uint64_t lo = 0;
+        uint64_t hi = params.point_count - 1u;
+        while (lo + 1u < hi) {
+            const uint64_t mid = lo + (hi - lo) / 2u;
+            if (piecewise_points[first + 2u * mid] <= time_s) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        const uint64_t lower = first + 2u * lo;
+        const uint64_t upper = first + 2u * hi;
+        const double u = (time_s - piecewise_points[lower]) /
+            (piecewise_points[upper] - piecewise_points[lower]);
+        return piecewise_points[lower + 1u] + u *
+            (piecewise_points[upper + 1u] - piecewise_points[lower + 1u]);
+    }
+    case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_SINC_PULSE:
+        return params.amplitude * regional_field_drive_host_stable_sinc(
+            two_pi * params.cutoff_hz * (time_s - params.t0_s));
+    case FULLMAG_FDM_REGIONAL_FIELD_DRIVE_HOST_MULTIPLIER:
+        return host.value[params.host_multiplier_slot];
+    default:
+        return 0.0;
+    }
+}
+
 RegionalFieldDriveHostMultipliers context_regional_field_drive_host_multipliers(
     Context &ctx,
     double evaluation_time_s)
@@ -5376,6 +6329,18 @@ RegionalFieldDriveHostMultipliers context_regional_field_drive_host_multipliers(
         }
         host.value[slot] = value;
     }
+    const uint32_t drive_count = static_cast<uint32_t>(
+        std::min<size_t>(
+            ctx.regional_field_drive_params_host.size(),
+            kMaxPrecomputedRegionalDriveMultipliers));
+    for (uint32_t drive = 0; drive < drive_count; ++drive) {
+        host.precomputed[drive] = evaluate_regional_field_drive_host_multiplier(
+            ctx.regional_field_drive_params_host[drive],
+            ctx.regional_field_drive_points_host,
+            host,
+            evaluation_time_s);
+    }
+    host.precomputed_count = drive_count;
     return host;
 }
 
@@ -5490,7 +6455,10 @@ static bool context_upload_layer_magnetization_impl(
         m_xyz,
         layer.cell_count,
         "cudaMemcpy(multilayer_layer_m)");
-    if (uploaded) context_reset_integrator_history(ctx);
+    if (uploaded) {
+        context_reset_integrator_history(ctx);
+        context_invalidate_observables(ctx);
+    }
     return uploaded;
 }
 
@@ -5542,7 +6510,7 @@ static bool context_download_field_impl(
         case FULLMAG_FDM_OBSERVABLE_H_EX:
             required_mask = OBSERVABLE_ENDPOINT_H_EX; break;
         case FULLMAG_FDM_OBSERVABLE_H_DEMAG:
-            required_mask = OBSERVABLE_ENDPOINT_H_DEMAG; break;
+            required_mask = OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL; break;
         case FULLMAG_FDM_OBSERVABLE_H_ANI:
             required_mask = OBSERVABLE_ENDPOINT_H_ANI; break;
         case FULLMAG_FDM_OBSERVABLE_H_EFF:
@@ -5575,16 +6543,38 @@ static bool context_download_field_impl(
                 return true;
             }
             const double scale = oersted_field_scale(ctx, ctx.current_time);
-            for (uint64_t i = 0; i < n; i++) {
-                const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
-                out_xyz[3 * i + 0] = 0.0;
-                out_xyz[3 * i + 1] = 0.0;
-                out_xyz[3 * i + 2] = 0.0;
-                if (!ctx.has_oersted_field || !is_active || scale == 0.0) {
-                    continue;
+            std::fill(out_xyz, out_xyz + (n * 3u), static_cast<HostScalar>(0.0));
+            if (!ctx.has_oersted_field || scale == 0.0) {
+                return true;
+            }
+            if (ctx.h_oe_static_host_valid) {
+                if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE &&
+                    ctx.h_oe_static_host_f64_x.size() == n) {
+                    for (uint64_t i = 0; i < n; ++i) {
+                        const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                        if (!is_active) continue;
+                        out_xyz[3 * i + 0] = static_cast<HostScalar>(scale * ctx.h_oe_static_host_f64_x[i]);
+                        out_xyz[3 * i + 1] = static_cast<HostScalar>(scale * ctx.h_oe_static_host_f64_y[i]);
+                        out_xyz[3 * i + 2] = static_cast<HostScalar>(scale * ctx.h_oe_static_host_f64_z[i]);
+                    }
+                    return true;
+                }
+                if (ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE &&
+                    ctx.h_oe_static_host_f32_x.size() == n) {
+                    for (uint64_t i = 0; i < n; ++i) {
+                        const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                        if (!is_active) continue;
+                        out_xyz[3 * i + 0] = static_cast<HostScalar>(scale * static_cast<double>(ctx.h_oe_static_host_f32_x[i]));
+                        out_xyz[3 * i + 1] = static_cast<HostScalar>(scale * static_cast<double>(ctx.h_oe_static_host_f32_y[i]));
+                        out_xyz[3 * i + 2] = static_cast<HostScalar>(scale * static_cast<double>(ctx.h_oe_static_host_f32_z[i]));
+                    }
+                    return true;
                 }
             }
-            const DeviceVectorField *oe_field = ctx.has_oersted_field ? &ctx.h_oe_static : nullptr;
+            const DeviceVectorField *oe_field = &ctx.h_oe_static;
+            if (oe_field->x == nullptr || oe_field->y == nullptr || oe_field->z == nullptr) {
+                return true;
+            }
             auto copy_components = [&](auto tag) -> bool {
                 using DeviceScalar = decltype(tag);
                 std::vector<DeviceScalar> hx(n), hy(n), hz(n);
@@ -5622,6 +6612,40 @@ static bool context_download_field_impl(
         }
         case FULLMAG_FDM_OBSERVABLE_H_EXT: {
             if (ctx.has_static_external_field_profile) {
+                if (ctx.h_oe_static_host_valid) {
+                    if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE &&
+                        ctx.h_oe_static_host_f64_x.size() == n) {
+                        for (uint64_t i = 0; i < n; ++i) {
+                            const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                            out_xyz[3u * i + 0] = is_active
+                                ? static_cast<HostScalar>(ctx.external_field[0] + ctx.h_oe_static_host_f64_x[i])
+                                : static_cast<HostScalar>(0.0);
+                            out_xyz[3u * i + 1] = is_active
+                                ? static_cast<HostScalar>(ctx.external_field[1] + ctx.h_oe_static_host_f64_y[i])
+                                : static_cast<HostScalar>(0.0);
+                            out_xyz[3u * i + 2] = is_active
+                                ? static_cast<HostScalar>(ctx.external_field[2] + ctx.h_oe_static_host_f64_z[i])
+                                : static_cast<HostScalar>(0.0);
+                        }
+                        return true;
+                    }
+                    if (ctx.precision != FULLMAG_FDM_PRECISION_DOUBLE &&
+                        ctx.h_oe_static_host_f32_x.size() == n) {
+                        for (uint64_t i = 0; i < n; ++i) {
+                            const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                            out_xyz[3u * i + 0] = is_active
+                                ? static_cast<HostScalar>(ctx.external_field[0] + static_cast<double>(ctx.h_oe_static_host_f32_x[i]))
+                                : static_cast<HostScalar>(0.0);
+                            out_xyz[3u * i + 1] = is_active
+                                ? static_cast<HostScalar>(ctx.external_field[1] + static_cast<double>(ctx.h_oe_static_host_f32_y[i]))
+                                : static_cast<HostScalar>(0.0);
+                            out_xyz[3u * i + 2] = is_active
+                                ? static_cast<HostScalar>(ctx.external_field[2] + static_cast<double>(ctx.h_oe_static_host_f32_z[i]))
+                                : static_cast<HostScalar>(0.0);
+                        }
+                        return true;
+                    }
+                }
                 const DeviceVectorField *profile = &ctx.h_oe_static;
                 auto copy_profile = [&](auto tag) -> bool {
                     using DeviceScalar = decltype(tag);
@@ -5854,6 +6878,20 @@ static bool context_download_layer_field_impl(
             return false;
         }
     }
+    if (observable == FULLMAG_FDM_OBSERVABLE_H_OE) {
+        if (ctx.mtj_oersted == nullptr || layer.h_oersted.x == nullptr ||
+            layer.h_oersted.y == nullptr || layer.h_oersted.z == nullptr) {
+            std::fill(out_xyz, out_xyz + (layer.cell_count * 3u), static_cast<HostScalar>(0.0));
+            return true;
+        }
+        if (ctx.step_count == 0 && ctx.mtj_transport != nullptr &&
+            ctx.mtj_circuit != nullptr && ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+            if (!launch_multilayer_mtj_stage_eval_fp64(ctx, ctx.current_time, 0.0, 0u) ||
+                !launch_multilayer_oersted_fp64(ctx)) {
+                return false;
+            }
+        }
+    }
     if (observable == FULLMAG_FDM_OBSERVABLE_H_EFF) {
         if (!context_refresh_multilayer_exchange_observable(ctx)) {
             return false;
@@ -5869,6 +6907,23 @@ static bool context_download_layer_field_impl(
             : launch_multilayer_anisotropy_field_fp32(ctx);
         if (!anisotropy_ok) {
             return false;
+        }
+        if (ctx.mtj_transport != nullptr && ctx.mtj_circuit != nullptr &&
+            ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE && ctx.step_count == 0) {
+            if (!launch_multilayer_mtj_stage_eval_fp64(ctx, ctx.current_time, 0.0, 0u)) {
+                return false;
+            }
+            if (ctx.mtj_oersted != nullptr && !launch_multilayer_oersted_fp64(ctx)) {
+                return false;
+            }
+        }
+        if (ctx.has_multilayer_mtj) {
+            const bool mtj_ok = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
+                ? launch_multilayer_mtj_field_fp64(ctx)
+                : launch_multilayer_mtj_field_fp32(ctx);
+            if (!mtj_ok) {
+                return false;
+            }
         }
         const bool effective_ok = ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
             ? launch_multilayer_effective_field_fp64(ctx)
@@ -5927,6 +6982,9 @@ static bool context_download_layer_field_impl(
             break;
         case FULLMAG_FDM_OBSERVABLE_H_ANI:
             field = &layer.h_ani;
+            break;
+        case FULLMAG_FDM_OBSERVABLE_H_OE:
+            field = &layer.h_oersted;
             break;
         case FULLMAG_FDM_OBSERVABLE_H_EFF:
             field = &layer.tmp;
@@ -6038,7 +7096,7 @@ static bool context_download_field_preview_impl(
         case FULLMAG_FDM_OBSERVABLE_H_EX:
             required_mask = OBSERVABLE_ENDPOINT_H_EX; break;
         case FULLMAG_FDM_OBSERVABLE_H_DEMAG:
-            required_mask = OBSERVABLE_ENDPOINT_H_DEMAG; break;
+            required_mask = OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL; break;
         case FULLMAG_FDM_OBSERVABLE_H_ANI:
             required_mask = OBSERVABLE_ENDPOINT_H_ANI; break;
         case FULLMAG_FDM_OBSERVABLE_H_EFF:
@@ -6088,22 +7146,48 @@ static bool context_download_field_preview_impl(
                 const DeviceVectorField *profile = &ctx.h_oe_static;
                 auto copy_profile_preview = [&](auto tag) -> bool {
                     using DeviceScalar = decltype(tag);
-                    std::vector<DeviceScalar> hx(ctx.cell_count), hy(ctx.cell_count), hz(ctx.cell_count);
-                    size_t bytes = ctx.cell_count * sizeof(DeviceScalar);
-                    cudaError_t err = cudaMemcpy(hx.data(), profile->x, bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) {
-                        set_cuda_error(ctx, "cudaMemcpy(h_ext_profile_preview.x)", err);
-                        return false;
+                    const DeviceScalar *hx_ptr = nullptr;
+                    const DeviceScalar *hy_ptr = nullptr;
+                    const DeviceScalar *hz_ptr = nullptr;
+                    std::vector<DeviceScalar> hx, hy, hz;
+                    if constexpr (std::is_same_v<DeviceScalar, double>) {
+                        if (ctx.h_oe_static_host_valid &&
+                            ctx.h_oe_static_host_f64_x.size() == ctx.cell_count) {
+                            hx_ptr = ctx.h_oe_static_host_f64_x.data();
+                            hy_ptr = ctx.h_oe_static_host_f64_y.data();
+                            hz_ptr = ctx.h_oe_static_host_f64_z.data();
+                        }
+                    } else {
+                        if (ctx.h_oe_static_host_valid &&
+                            ctx.h_oe_static_host_f32_x.size() == ctx.cell_count) {
+                            hx_ptr = ctx.h_oe_static_host_f32_x.data();
+                            hy_ptr = ctx.h_oe_static_host_f32_y.data();
+                            hz_ptr = ctx.h_oe_static_host_f32_z.data();
+                        }
                     }
-                    err = cudaMemcpy(hy.data(), profile->y, bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) {
-                        set_cuda_error(ctx, "cudaMemcpy(h_ext_profile_preview.y)", err);
-                        return false;
-                    }
-                    err = cudaMemcpy(hz.data(), profile->z, bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) {
-                        set_cuda_error(ctx, "cudaMemcpy(h_ext_profile_preview.z)", err);
-                        return false;
+                    if (hx_ptr == nullptr) {
+                        hx.resize(ctx.cell_count);
+                        hy.resize(ctx.cell_count);
+                        hz.resize(ctx.cell_count);
+                        size_t bytes = ctx.cell_count * sizeof(DeviceScalar);
+                        cudaError_t err = cudaMemcpy(hx.data(), profile->x, bytes, cudaMemcpyDeviceToHost);
+                        if (err != cudaSuccess) {
+                            set_cuda_error(ctx, "cudaMemcpy(h_ext_profile_preview.x)", err);
+                            return false;
+                        }
+                        err = cudaMemcpy(hy.data(), profile->y, bytes, cudaMemcpyDeviceToHost);
+                        if (err != cudaSuccess) {
+                            set_cuda_error(ctx, "cudaMemcpy(h_ext_profile_preview.y)", err);
+                            return false;
+                        }
+                        err = cudaMemcpy(hz.data(), profile->z, bytes, cudaMemcpyDeviceToHost);
+                        if (err != cudaSuccess) {
+                            set_cuda_error(ctx, "cudaMemcpy(h_ext_profile_preview.z)", err);
+                            return false;
+                        }
+                        hx_ptr = hx.data();
+                        hy_ptr = hy.data();
+                        hz_ptr = hz.data();
                     }
                     for (uint32_t pz = 0; pz < preview_nz; ++pz) {
                         uint32_t z_start = z_origin + pz * z_stride;
@@ -6139,9 +7223,9 @@ static bool context_download_field_preview_impl(
                                             bool is_active =
                                                 !ctx.has_active_mask || ctx.active_mask_host[index] != 0;
                                             if (is_active) {
-                                                profile_x += static_cast<double>(hx[index]);
-                                                profile_y += static_cast<double>(hy[index]);
-                                                profile_z += static_cast<double>(hz[index]);
+                                                profile_x += static_cast<double>(hx_ptr[index]);
+                                                profile_y += static_cast<double>(hy_ptr[index]);
+                                                profile_z += static_cast<double>(hz_ptr[index]);
                                                 active_count += 1.0;
                                             }
                                             count += 1.0;
@@ -6409,7 +7493,7 @@ AsyncFieldSnapshot *context_begin_async_field_snapshot(
             break;
         case FULLMAG_FDM_OBSERVABLE_H_DEMAG:
             if (!context_ensure_observable_fields(
-                    ctx, OBSERVABLE_ENDPOINT_H_DEMAG)) {
+                    ctx, OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL)) {
                 return fail_message(
                     ctx.last_error.empty() ? "failed to refresh H_demag snapshot"
                                            : ctx.last_error);
@@ -6465,7 +7549,7 @@ AsyncFieldSnapshot *context_begin_async_field_snapshot(
             field = &ctx.h_eff_visual;
             break;
         case FULLMAG_FDM_OBSERVABLE_H_OE:
-            if (ctx.has_static_external_field_profile) {
+            if (ctx.has_static_external_field_profile || !ctx.has_oersted_field) {
                 if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
                     auto *host = reinterpret_cast<double *>(snapshot->host_soa);
                     std::fill(host, host + (ctx.cell_count * 3u), 0.0);
@@ -6477,52 +7561,86 @@ AsyncFieldSnapshot *context_begin_async_field_snapshot(
                 return snapshot;
             }
             if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
-                if (!ctx.has_oersted_field) {
-                    auto *host = reinterpret_cast<double *>(snapshot->host_soa);
+                auto *host = reinterpret_cast<double *>(snapshot->host_soa);
+                const double scale = oersted_field_scale(ctx, ctx.current_time);
+                if (scale == 0.0) {
                     std::fill(host, host + (ctx.cell_count * 3u), 0.0);
                     snapshot->needs_wait = false;
                     return snapshot;
                 }
-                std::vector<double> hx(ctx.cell_count), hy(ctx.cell_count), hz(ctx.cell_count);
-                err = cudaMemcpy(hx.data(), ctx.h_oe_static.x, component_bytes, cudaMemcpyDeviceToHost);
-                if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_oe_x)", err);
-                err = cudaMemcpy(hy.data(), ctx.h_oe_static.y, component_bytes, cudaMemcpyDeviceToHost);
-                if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_oe_y)", err);
-                err = cudaMemcpy(hz.data(), ctx.h_oe_static.z, component_bytes, cudaMemcpyDeviceToHost);
-                if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_oe_z)", err);
-                auto *host = reinterpret_cast<double *>(snapshot->host_soa);
-                const double scale = oersted_field_scale(ctx, ctx.current_time);
+                if (ctx.h_oe_static_host_valid &&
+                    ctx.h_oe_static_host_f64_x.size() == ctx.cell_count) {
+                    for (uint64_t i = 0; i < ctx.cell_count; ++i) {
+                        const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                        host[i] = is_active ? ctx.h_oe_static_host_f64_x[i] * scale : 0.0;
+                        host[ctx.cell_count + i] =
+                            is_active ? ctx.h_oe_static_host_f64_y[i] * scale : 0.0;
+                        host[(ctx.cell_count * 2u) + i] =
+                            is_active ? ctx.h_oe_static_host_f64_z[i] * scale : 0.0;
+                    }
+                    snapshot->needs_wait = false;
+                    return snapshot;
+                }
+                // Fallback if h_oe_static was populated directly on device: stream into
+                // pinned host_soa asynchronously on io_stream without temporary vectors.
+                err = cudaMemcpyAsync(host, ctx.h_oe_static.x, component_bytes,
+                                      cudaMemcpyDeviceToHost, io_stream);
+                if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_oe_x)", err);
+                err = cudaMemcpyAsync(host + ctx.cell_count, ctx.h_oe_static.y, component_bytes,
+                                      cudaMemcpyDeviceToHost, io_stream);
+                if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_oe_y)", err);
+                err = cudaMemcpyAsync(host + (ctx.cell_count * 2u), ctx.h_oe_static.z, component_bytes,
+                                      cudaMemcpyDeviceToHost, io_stream);
+                if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_oe_z)", err);
+                err = cudaStreamSynchronize(io_stream);
+                if (err != cudaSuccess) return fail("cudaStreamSynchronize(snapshot.h_oe)", err);
                 for (uint64_t i = 0; i < ctx.cell_count; ++i) {
                     const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
-                    host[i] = (ctx.has_oersted_field && is_active) ? hx[i] * scale : 0.0;
+                    host[i] = is_active ? host[i] * scale : 0.0;
                     host[ctx.cell_count + i] =
-                        (ctx.has_oersted_field && is_active) ? hy[i] * scale : 0.0;
+                        is_active ? host[ctx.cell_count + i] * scale : 0.0;
                     host[(ctx.cell_count * 2u) + i] =
-                        (ctx.has_oersted_field && is_active) ? hz[i] * scale : 0.0;
+                        is_active ? host[(ctx.cell_count * 2u) + i] * scale : 0.0;
                 }
             } else {
-                if (!ctx.has_oersted_field) {
-                    auto *host = reinterpret_cast<float *>(snapshot->host_soa);
+                auto *host = reinterpret_cast<float *>(snapshot->host_soa);
+                const float scale = static_cast<float>(oersted_field_scale(ctx, ctx.current_time));
+                if (scale == 0.0f) {
                     std::fill(host, host + (ctx.cell_count * 3u), 0.0f);
                     snapshot->needs_wait = false;
                     return snapshot;
                 }
-                std::vector<float> hx(ctx.cell_count), hy(ctx.cell_count), hz(ctx.cell_count);
-                err = cudaMemcpy(hx.data(), ctx.h_oe_static.x, component_bytes, cudaMemcpyDeviceToHost);
-                if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_oe_x)", err);
-                err = cudaMemcpy(hy.data(), ctx.h_oe_static.y, component_bytes, cudaMemcpyDeviceToHost);
-                if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_oe_y)", err);
-                err = cudaMemcpy(hz.data(), ctx.h_oe_static.z, component_bytes, cudaMemcpyDeviceToHost);
-                if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_oe_z)", err);
-                auto *host = reinterpret_cast<float *>(snapshot->host_soa);
-                const float scale = static_cast<float>(oersted_field_scale(ctx, ctx.current_time));
+                if (ctx.h_oe_static_host_valid &&
+                    ctx.h_oe_static_host_f32_x.size() == ctx.cell_count) {
+                    for (uint64_t i = 0; i < ctx.cell_count; ++i) {
+                        const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                        host[i] = is_active ? ctx.h_oe_static_host_f32_x[i] * scale : 0.0f;
+                        host[ctx.cell_count + i] =
+                            is_active ? ctx.h_oe_static_host_f32_y[i] * scale : 0.0f;
+                        host[(ctx.cell_count * 2u) + i] =
+                            is_active ? ctx.h_oe_static_host_f32_z[i] * scale : 0.0f;
+                    }
+                    snapshot->needs_wait = false;
+                    return snapshot;
+                }
+                err = cudaMemcpyAsync(host, ctx.h_oe_static.x, component_bytes,
+                                      cudaMemcpyDeviceToHost, io_stream);
+                if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_oe_x)", err);
+                err = cudaMemcpyAsync(host + ctx.cell_count, ctx.h_oe_static.y, component_bytes,
+                                      cudaMemcpyDeviceToHost, io_stream);
+                if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_oe_y)", err);
+                err = cudaMemcpyAsync(host + (ctx.cell_count * 2u), ctx.h_oe_static.z, component_bytes,
+                                      cudaMemcpyDeviceToHost, io_stream);
+                if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_oe_z)", err);
+                err = cudaStreamSynchronize(io_stream);
+                if (err != cudaSuccess) return fail("cudaStreamSynchronize(snapshot.h_oe)", err);
                 for (uint64_t i = 0; i < ctx.cell_count; ++i) {
                     const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
-                    host[i] = (ctx.has_oersted_field && is_active) ? hx[i] * scale : 0.0f;
+                    host[i] = is_active ? host[i] * scale : 0.0f;
                     host[ctx.cell_count + i] =
-                        (ctx.has_oersted_field && is_active) ? hy[i] * scale : 0.0f;
+                        is_active ? host[ctx.cell_count + i] * scale : 0.0f;
                     host[(ctx.cell_count * 2u) + i] =
-                        (ctx.has_oersted_field && is_active) ? hz[i] * scale : 0.0f;
+                        is_active ? host[(ctx.cell_count * 2u) + i] * scale : 0.0f;
                 }
             }
             snapshot->needs_wait = false;
@@ -6530,34 +7648,76 @@ AsyncFieldSnapshot *context_begin_async_field_snapshot(
         case FULLMAG_FDM_OBSERVABLE_H_EXT:
             if (ctx.has_static_external_field_profile) {
                 if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
-                    std::vector<double> hx(ctx.cell_count), hy(ctx.cell_count), hz(ctx.cell_count);
-                    err = cudaMemcpy(hx.data(), ctx.h_oe_static.x, component_bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_ext_profile_x)", err);
-                    err = cudaMemcpy(hy.data(), ctx.h_oe_static.y, component_bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_ext_profile_y)", err);
-                    err = cudaMemcpy(hz.data(), ctx.h_oe_static.z, component_bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_ext_profile_z)", err);
                     auto *host = reinterpret_cast<double *>(snapshot->host_soa);
+                    if (ctx.h_oe_static_host_valid &&
+                        ctx.h_oe_static_host_f64_x.size() == ctx.cell_count) {
+                        for (uint64_t i = 0; i < ctx.cell_count; ++i) {
+                            const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                            host[i] = is_active ? ctx.external_field[0] + ctx.h_oe_static_host_f64_x[i] : 0.0;
+                            host[ctx.cell_count + i] =
+                                is_active ? ctx.external_field[1] + ctx.h_oe_static_host_f64_y[i] : 0.0;
+                            host[(ctx.cell_count * 2u) + i] =
+                                is_active ? ctx.external_field[2] + ctx.h_oe_static_host_f64_z[i] : 0.0;
+                        }
+                        snapshot->needs_wait = false;
+                        return snapshot;
+                    }
+                    err = cudaMemcpyAsync(host, ctx.h_oe_static.x, component_bytes,
+                                          cudaMemcpyDeviceToHost, io_stream);
+                    if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_ext_profile_x)", err);
+                    err = cudaMemcpyAsync(host + ctx.cell_count, ctx.h_oe_static.y, component_bytes,
+                                          cudaMemcpyDeviceToHost, io_stream);
+                    if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_ext_profile_y)", err);
+                    err = cudaMemcpyAsync(host + (ctx.cell_count * 2u), ctx.h_oe_static.z, component_bytes,
+                                          cudaMemcpyDeviceToHost, io_stream);
+                    if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_ext_profile_z)", err);
+                    err = cudaStreamSynchronize(io_stream);
+                    if (err != cudaSuccess) return fail("cudaStreamSynchronize(snapshot.h_ext_profile)", err);
                     for (uint64_t i = 0; i < ctx.cell_count; ++i) {
                         const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
-                        host[i] = is_active ? ctx.external_field[0] + hx[i] : 0.0;
-                        host[ctx.cell_count + i] = is_active ? ctx.external_field[1] + hy[i] : 0.0;
-                        host[(ctx.cell_count * 2u) + i] = is_active ? ctx.external_field[2] + hz[i] : 0.0;
+                        host[i] = is_active ? ctx.external_field[0] + host[i] : 0.0;
+                        host[ctx.cell_count + i] =
+                            is_active ? ctx.external_field[1] + host[ctx.cell_count + i] : 0.0;
+                        host[(ctx.cell_count * 2u) + i] =
+                            is_active ? ctx.external_field[2] + host[(ctx.cell_count * 2u) + i] : 0.0;
                     }
                 } else {
-                    std::vector<float> hx(ctx.cell_count), hy(ctx.cell_count), hz(ctx.cell_count);
-                    err = cudaMemcpy(hx.data(), ctx.h_oe_static.x, component_bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_ext_profile_x)", err);
-                    err = cudaMemcpy(hy.data(), ctx.h_oe_static.y, component_bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_ext_profile_y)", err);
-                    err = cudaMemcpy(hz.data(), ctx.h_oe_static.z, component_bytes, cudaMemcpyDeviceToHost);
-                    if (err != cudaSuccess) return fail("cudaMemcpy(snapshot.h_ext_profile_z)", err);
                     auto *host = reinterpret_cast<float *>(snapshot->host_soa);
+                    if (ctx.h_oe_static_host_valid &&
+                        ctx.h_oe_static_host_f32_x.size() == ctx.cell_count) {
+                        for (uint64_t i = 0; i < ctx.cell_count; ++i) {
+                            const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
+                            host[i] = is_active
+                                ? static_cast<float>(ctx.external_field[0]) + ctx.h_oe_static_host_f32_x[i]
+                                : 0.0f;
+                            host[ctx.cell_count + i] = is_active
+                                ? static_cast<float>(ctx.external_field[1]) + ctx.h_oe_static_host_f32_y[i]
+                                : 0.0f;
+                            host[(ctx.cell_count * 2u) + i] = is_active
+                                ? static_cast<float>(ctx.external_field[2]) + ctx.h_oe_static_host_f32_z[i]
+                                : 0.0f;
+                        }
+                        snapshot->needs_wait = false;
+                        return snapshot;
+                    }
+                    err = cudaMemcpyAsync(host, ctx.h_oe_static.x, component_bytes,
+                                          cudaMemcpyDeviceToHost, io_stream);
+                    if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_ext_profile_x)", err);
+                    err = cudaMemcpyAsync(host + ctx.cell_count, ctx.h_oe_static.y, component_bytes,
+                                          cudaMemcpyDeviceToHost, io_stream);
+                    if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_ext_profile_y)", err);
+                    err = cudaMemcpyAsync(host + (ctx.cell_count * 2u), ctx.h_oe_static.z, component_bytes,
+                                          cudaMemcpyDeviceToHost, io_stream);
+                    if (err != cudaSuccess) return fail("cudaMemcpyAsync(snapshot.h_ext_profile_z)", err);
+                    err = cudaStreamSynchronize(io_stream);
+                    if (err != cudaSuccess) return fail("cudaStreamSynchronize(snapshot.h_ext_profile)", err);
                     for (uint64_t i = 0; i < ctx.cell_count; ++i) {
                         const bool is_active = !ctx.has_active_mask || ctx.active_mask_host[i] != 0;
-                        host[i] = is_active ? static_cast<float>(ctx.external_field[0]) + hx[i] : 0.0f;
-                        host[ctx.cell_count + i] = is_active ? static_cast<float>(ctx.external_field[1]) + hy[i] : 0.0f;
-                        host[(ctx.cell_count * 2u) + i] = is_active ? static_cast<float>(ctx.external_field[2]) + hz[i] : 0.0f;
+                        host[i] = is_active ? static_cast<float>(ctx.external_field[0]) + host[i] : 0.0f;
+                        host[ctx.cell_count + i] =
+                            is_active ? static_cast<float>(ctx.external_field[1]) + host[ctx.cell_count + i] : 0.0f;
+                        host[(ctx.cell_count * 2u) + i] =
+                            is_active ? static_cast<float>(ctx.external_field[2]) + host[(ctx.cell_count * 2u) + i] : 0.0f;
                     }
                 }
                 snapshot->needs_wait = false;
@@ -6787,6 +7947,12 @@ AsyncPreviewSnapshot *context_begin_async_preview_snapshot(
             field = &ctx.h_ex;
             break;
         case FULLMAG_FDM_OBSERVABLE_H_DEMAG:
+            if (!context_ensure_observable_fields(
+                    ctx, OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL)) {
+                return fail_message(
+                    ctx.last_error.empty() ? "failed to refresh H_demag preview snapshot"
+                                           : ctx.last_error);
+            }
             if (ctx.h_demag_visual.x == nullptr || ctx.h_demag_visual.y == nullptr ||
                 ctx.h_demag_visual.z == nullptr) {
                 return fail_message("demag_visual_buffer_unavailable");
@@ -7168,11 +8334,19 @@ bool context_ensure_observable_fields(Context &ctx, uint64_t required_mask) {
 
     ++cache.refresh_execution_count;
     uint64_t expanded_mask = required_mask;
-    if ((expanded_mask & (OBSERVABLE_ENDPOINT_H_EFF |
-                          OBSERVABLE_ENDPOINT_H_EFF_VISUAL)) != 0) {
+    if ((expanded_mask & OBSERVABLE_ENDPOINT_H_EFF) != 0) {
         expanded_mask |= OBSERVABLE_ENDPOINT_CORE_FIELDS;
     }
+    if ((expanded_mask & OBSERVABLE_ENDPOINT_H_EFF_VISUAL) != 0) {
+        expanded_mask |= OBSERVABLE_ENDPOINT_CORE_FIELDS |
+            OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL;
+    }
+    if (!ctx.demag_z_slab_active &&
+        (expanded_mask & OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL) != 0) {
+        expanded_mask |= OBSERVABLE_ENDPOINT_H_DEMAG;
+    }
     const uint64_t needed = expanded_mask & ~cache.valid_field_mask;
+    uint64_t published = needed;
     const double evaluation_time =
         ctx.accepted_step_pending ? ctx.pending_time : ctx.current_time;
     if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
@@ -7181,6 +8355,14 @@ bool context_ensure_observable_fields(Context &ctx, uint64_t required_mask) {
         }
         if ((needed & OBSERVABLE_ENDPOINT_H_DEMAG) != 0 && ctx.enable_demag) {
             launch_demag_field_fp64(ctx);
+            if (!ctx.demag_z_slab_active) {
+                published |= OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL;
+            }
+        }
+        if (ctx.demag_z_slab_active &&
+            (needed & OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL) != 0 &&
+            ctx.enable_demag) {
+            if (!launch_demag_visual_full_grid_fp64(ctx)) return false;
         }
         if ((needed & OBSERVABLE_ENDPOINT_H_ANI) != 0 &&
             !launch_anisotropy_observable(ctx)) return false;
@@ -7193,6 +8375,14 @@ bool context_ensure_observable_fields(Context &ctx, uint64_t required_mask) {
         }
         if ((needed & OBSERVABLE_ENDPOINT_H_DEMAG) != 0 && ctx.enable_demag) {
             launch_demag_field_fp32(ctx);
+            if (!ctx.demag_z_slab_active) {
+                published |= OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL;
+            }
+        }
+        if (ctx.demag_z_slab_active &&
+            (needed & OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL) != 0 &&
+            ctx.enable_demag) {
+            if (!launch_demag_visual_full_grid_fp32(ctx)) return false;
         }
         if ((needed & OBSERVABLE_ENDPOINT_H_ANI) != 0 &&
             !launch_anisotropy_observable(ctx)) return false;
@@ -7210,7 +8400,7 @@ bool context_ensure_observable_fields(Context &ctx, uint64_t required_mask) {
         set_cuda_error(ctx, "context_refresh_observables", err);
         return false;
     }
-    context_publish_endpoint_fields(ctx, needed);
+    context_publish_endpoint_fields(ctx, published);
     return true;
 }
 
@@ -7219,7 +8409,8 @@ void context_invalidate_observables(Context &ctx) {
 }
 
 bool context_refresh_demag_observable(Context &ctx) {
-    return context_ensure_observable_fields(ctx, OBSERVABLE_ENDPOINT_H_DEMAG);
+    return context_ensure_observable_fields(
+        ctx, OBSERVABLE_ENDPOINT_H_DEMAG | OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL);
 }
 
 static bool launch_anisotropy_observable(Context &ctx) {
@@ -7255,37 +8446,39 @@ bool context_refresh_energy_density_observable(
     const bool wants_anisotropy =
         wants_total || observable == FULLMAG_FDM_OBSERVABLE_EDEN_ANI;
 
+    uint64_t required_mask = 0;
     if (wants_exchange && ctx.enable_exchange) {
-        if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
-            launch_exchange_field_fp64(ctx);
-        } else {
-            launch_exchange_field_fp32(ctx);
-        }
-        if (!ctx.last_error.empty()) return false;
+        required_mask |= OBSERVABLE_ENDPOINT_H_EX;
     }
     if (wants_demag && ctx.enable_demag) {
-        if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
-            launch_demag_field_fp64(ctx);
-        } else {
-            launch_demag_field_fp32(ctx);
-        }
-        if (!ctx.last_error.empty()) return false;
+        required_mask |= OBSERVABLE_ENDPOINT_H_DEMAG;
     }
     if (wants_anisotropy &&
         (ctx.has_uniaxial_anisotropy || ctx.has_cubic_anisotropy)) {
-        if (!context_ensure_observable_fields(
-                ctx, OBSERVABLE_ENDPOINT_H_ANI)) return false;
-        // The anisotropy kernels currently use the legacy default stream.
-        // Synchronize it before the scalar kernel is queued on the compute
-        // stream so the materialized value cannot observe stale H_ani data.
-        const cudaError_t err = cudaStreamSynchronize(nullptr);
+        required_mask |= OBSERVABLE_ENDPOINT_H_ANI;
+    }
+
+    const uint64_t refresh_exec_before =
+        ctx.endpoint_field_cache.refresh_execution_count;
+    if (required_mask != 0 &&
+        !context_ensure_observable_fields(ctx, required_mask)) {
+        return false;
+    }
+
+    // launch_energy_density_observable calls context_begin_compute_stream_work,
+    // which GPU-orders default-stream producers (exchange/anisotropy) before the
+    // energy-density kernel on ctx.compute_stream without stalling the default stream.
+    if (!launch_energy_density_observable(ctx, observable)) {
+        return false;
+    }
+    if (ctx.endpoint_field_cache.refresh_execution_count != refresh_exec_before) {
+        const cudaError_t err = cudaStreamSynchronize(context_compute_stream(ctx));
         if (err != cudaSuccess) {
-            set_cuda_error(ctx, "cudaStreamSynchronize(anisotropy)", err);
+            set_cuda_error(ctx, "cudaStreamSynchronize(energy_density)", err);
             return false;
         }
     }
-
-    return launch_energy_density_observable(ctx, observable);
+    return true;
 }
 
 } // namespace fdm

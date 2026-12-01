@@ -50,6 +50,20 @@ _KNOWN_SCALARS = {
     "e_dmi",
     "e_rotated_dmi",
     "e_total",
+    # MTJ / spin-diode / vortex canonical observables (docs/physics/1040)
+    "mtj_resistance",
+    "mtj_conductance",
+    "mtj_voltage",
+    "mtj_current",
+    "mtj_tmr",
+    "mtj_joule_power",
+    "mtj_breakdown_ratio",
+    "spin_diode_rectified_voltage",
+    "spin_diode_in_phase",
+    "spin_diode_quadrature",
+    "spin_diode_sensitivity",
+    "vortex_core_state",
+    "vortex_core_local_energy",
 }
 
 _U32_MAX = 0xFFFF_FFFF

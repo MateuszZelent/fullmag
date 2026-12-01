@@ -59,6 +59,7 @@ struct SparseOperatorStorage {
     uint8_t *interface_roles = nullptr;
     double *interface_blocks_soa = nullptr;
     unsigned long long *digest_accumulator = nullptr;
+    uint32_t initial_residual_blocks = 0;
     uint64_t cells = 0;
     uint64_t interface_count = 0;
     uint64_t interface_nonzeros = 0;
@@ -69,6 +70,7 @@ struct SparseState {
     SparseOperatorStorage storage{};
     sparse::HierarchyCache hierarchy{};
     sparse::Workspace workspace{};
+    bool workspace_reusable = false;
     uint64_t hierarchy_build_count = 0;
     uint64_t hierarchy_cache_hit_count = 0;
     uint64_t amg_apply_count = 0;
@@ -76,6 +78,20 @@ struct SparseState {
     uint64_t coarse_unknown_count = 0;
     uint32_t hierarchy_levels = 0;
     uint8_t hierarchy_digest[32]{};
+    uint64_t cached_cold_grid[3]{};
+    uint64_t cached_cold_interface_count = 0;
+    memory::UpperBound cached_cold_memory{};
+    bool force_hierarchy_refresh = false;
+    bool static_assembly_valid = false;
+    bool static_rhs_valid = false;
+    bool has_dirichlet_boundary = false;
+    uint64_t static_operator_revision = 0;
+    const void *static_geometry_token = nullptr;
+    const double *static_accepted_jx = nullptr;
+    const double *static_accepted_jy = nullptr;
+    const double *static_accepted_jz = nullptr;
+    const double *static_accepted_delta_v = nullptr;
+    uint8_t static_snapshot_digest[32]{};
 };
 
 struct SolveInput {
@@ -98,6 +114,8 @@ struct SolveInput {
     SolveOutputMode output_mode = SolveOutputMode::FullFields;
     // The binding owns a converged iterate from this same LLG attempt.
     bool reuse_trial_solution = false;
+    // Read-only components of the previous committed spin iterate.
+    const double *accepted_seed[3]{};
     uint8_t accepted_snapshot_digest[32]{};
     const double *m_stage = nullptr;
     double *torque_destination = nullptr;
@@ -117,10 +135,15 @@ struct SolveInput {
     uint32_t test_failure_boundary = 0;
     const uint64_t *interface_negative_cells_host = nullptr;
     const uint64_t *interface_positive_cells_host = nullptr;
+    // Optional preallocated compact endpoint (3 * unknowns doubles) transferred
+    // from the caller's double-buffer spare pool for RetainEndpoint solves.
+    double *reusable_retained_endpoint = nullptr;
+    uint64_t reusable_retained_endpoint_bytes = 0;
 };
 
 struct SolveOutput {
     Buffers buffers{};
+    bool reused_retained_endpoint = false;
     uint64_t iterations = 0;
     uint64_t failed_warm_iterations = 0;
     uint32_t reason = FULLMAG_FDM_GPU_TRANSPORT_CONVERGENCE_UNSET;

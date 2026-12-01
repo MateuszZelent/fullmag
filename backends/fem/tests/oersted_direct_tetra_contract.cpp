@@ -1,5 +1,8 @@
 #include "cpu/mfem/interactions/oersted/direct_tetra_quadrature.hpp"
 #include "cpu/mfem/interactions/oersted/surface_rt0.hpp"
+#if defined(FULLMAG_HAS_CUDA_RUNTIME) && FULLMAG_HAS_CUDA_RUNTIME
+#include "gpu/cuda/interactions/oersted/direct_tetra_farfield_kernels.hpp"
+#endif
 
 #include <mfem.hpp>
 
@@ -1066,8 +1069,8 @@ void direct_tetra_gpu_hybrid_farfield_parity_and_singular_handoff()
                 gpu_res.h_xyz_apm[3u * t + 2u]};
             const double cpu_norm = field_distance(h_cpu, {0.0, 0.0, 0.0});
             const double err = field_distance(h_gpu, h_cpu);
-            require(std::isfinite(err) && err <= 1.0e-13 * std::max(1.0, cpu_norm),
-                "GPU hybrid far-field + CPU singular handoff exceeded 1e-13 parity tolerance");
+            require(std::isfinite(err) && err <= 1.0e-14 * std::max(1.0, cpu_norm),
+                "GPU hybrid far-field parallel DoubleDouble reduction exceeded 1e-14 parity tolerance");
         }
     }
 #else
@@ -1080,6 +1083,229 @@ void direct_tetra_gpu_hybrid_farfield_parity_and_singular_handoff()
     require(rejected,
         "GPU hybrid policy must fail closed with std::runtime_error when CUDA runtime is absent");
 #endif
+}
+
+void direct_tetra_execution_policy_resolver_and_gpu_workspace_reuse()
+{
+    require(fullmag::fem::oersted::resolve_oersted_direct_execution_policy(true) ==
+            fullmag::fem::oersted::DirectTetraExecutionPolicy::CpuDeterministic,
+        "resolve_oersted_direct_execution_policy(true) must force CpuDeterministic");
+
+#if defined(FULLMAG_HAS_CUDA_RUNTIME) && FULLMAG_HAS_CUDA_RUNTIME
+    const char *cuda_visible = std::getenv("CUDA_VISIBLE_DEVICES");
+    const bool cuda_hidden = cuda_visible != nullptr && std::string(cuda_visible).empty();
+    if (cuda_hidden) {
+        require(fullmag::fem::oersted::resolve_oersted_direct_execution_policy(false) ==
+                fullmag::fem::oersted::DirectTetraExecutionPolicy::CpuDeterministic,
+            "resolve_oersted_direct_execution_policy(false) must fall back to CpuDeterministic when no GPU is visible");
+        return;
+    }
+    require(fullmag::fem::oersted::resolve_oersted_direct_execution_policy(false) ==
+            fullmag::fem::oersted::DirectTetraExecutionPolicy::GpuHybridFarField,
+        "resolve_oersted_direct_execution_policy(false) must resolve GpuHybridFarField on CUDA host");
+
+    auto mesh = mfem::Mesh::MakeCartesian3D(
+        3, 3, 2, mfem::Element::TETRAHEDRON, 1.0, 1.0, 0.5);
+    mfem::RT_FECollection collection(0, 3);
+    mfem::FiniteElementSpace space(&mesh, &collection);
+    mfem::GridFunction current(&space);
+    mfem::Vector vec(3);
+    vec = 0.0;
+    vec[0] = 2.5;
+    vec[1] = -1.25;
+    mfem::VectorConstantCoefficient coeff(vec);
+    current.ProjectCoefficient(coeff);
+
+    std::vector<std::array<double, 3>> targets;
+    for (int i = 0; i < 6; ++i) {
+        targets.push_back({6.0 + 0.5 * static_cast<double>(i), 5.5, 4.5});
+    }
+
+    DirectTetraQuadratureOptions gpu_options;
+    gpu_options.base_quadrature_order = 4;
+    gpu_options.maximum_subdivision_depth = 6;
+    gpu_options.absolute_tolerance_apm = 1.0e-12;
+    gpu_options.relative_tolerance = 1.0e-9;
+    gpu_options.execution_policy =
+        fullmag::fem::oersted::DirectTetraExecutionPolicy::GpuHybridFarField;
+
+    fullmag::fem::oersted::fullmag_cuda_direct_tetra_release_workspace();
+    const auto stats0 = fullmag::fem::oersted::fullmag_cuda_direct_tetra_workspace_stats();
+
+    const auto res1 = DirectTetraQuadrature::EvaluateField(mesh, current, targets, gpu_options);
+    const auto stats1 = fullmag::fem::oersted::fullmag_cuda_direct_tetra_workspace_stats();
+    require(stats1.evaluation_calls == stats0.evaluation_calls + 1u &&
+            stats1.device_allocations > stats0.device_allocations &&
+            stats1.source_geometry_uploads == stats0.source_geometry_uploads + 1u &&
+            stats1.source_coeff_uploads == stats0.source_coeff_uploads + 1u &&
+            stats1.stream_initialized,
+        "first GPU OE-F1 evaluation did not initialize persistent workspace");
+
+    // Second identical evaluation must reuse allocations, geometry, and coefficients.
+    const auto res2 = DirectTetraQuadrature::EvaluateField(mesh, current, targets, gpu_options);
+    const auto stats2 = fullmag::fem::oersted::fullmag_cuda_direct_tetra_workspace_stats();
+    require(res2.h_xyz_apm == res1.h_xyz_apm,
+        "repeat GPU OE-F1 workspace reuse call was not bit-identical");
+    require(stats2.evaluation_calls == stats1.evaluation_calls + 1u &&
+            stats2.device_allocations == stats1.device_allocations &&
+            stats2.source_geometry_uploads == stats1.source_geometry_uploads &&
+            stats2.source_coeff_uploads == stats1.source_coeff_uploads,
+        "repeat GPU OE-F1 evaluation re-allocated or re-uploaded unchanged workspace data");
+
+    // Current-only scaling must reuse geometry and device buffers while uploading only coeffs.
+    current *= 2.0;
+    const auto res3 = DirectTetraQuadrature::EvaluateField(mesh, current, targets, gpu_options);
+    const auto stats3 = fullmag::fem::oersted::fullmag_cuda_direct_tetra_workspace_stats();
+    require(stats3.evaluation_calls == stats2.evaluation_calls + 1u &&
+            stats3.device_allocations == stats2.device_allocations &&
+            stats3.source_geometry_uploads == stats2.source_geometry_uploads &&
+            stats3.source_coeff_uploads == stats2.source_coeff_uploads + 1u,
+        "current-only GPU OE-F1 update unexpectedly re-uploaded geometry or re-allocated buffers");
+    for (std::size_t i = 0; i < res1.h_xyz_apm.size(); ++i) {
+        const double err = std::abs(res3.h_xyz_apm[i] - 2.0 * res1.h_xyz_apm[i]);
+        require(err <= 1.0e-14 * std::max(1.0, std::abs(res3.h_xyz_apm[i])),
+            "scaled GPU OE-F1 workspace reuse field failed linearity check");
+    }
+#endif
+}
+
+void surface_rt0_farfield_parity_guard_throttling_and_parallel_determinism()
+{
+    using Frozen = fullmag::fem::transport::AffineRt0Element::FrozenInput;
+    namespace oe = fullmag::fem::oersted;
+
+    // 6-element mesh decomposed from unit cube (each with divergence-free RT0 coefficients).
+    std::vector<Frozen> sources;
+    for (int k = 0; k < 6; ++k) {
+        const double ox = 0.25 * static_cast<double>(k);
+        Frozen cell{};
+        cell.vertices_m = {{
+            {ox, 0.0, 0.0},
+            {ox + 0.2, 0.0, 0.0},
+            {ox, 0.2, 0.0},
+            {ox, 0.0, 0.2},
+        }};
+        cell.signed_coefficients_a = {1.0 + 0.1 * k, -(1.0 + 0.1 * k), 0.0, 0.0};
+        sources.push_back(cell);
+    }
+
+    // 8 well-separated targets at moderate R / h_cell ~ 6..12 where the
+    // surface formula has O((R/h)^2) ~ 100 cancellation so the certified
+    // binary64 fast path satisfies cell_error_est <= relative_field * cell_mag
+    // and achieves < 1e-13 parity vs MPFR without skipping the safety gate.
+    std::vector<std::array<double, 3>> targets;
+    for (int i = 0; i < 8; ++i) {
+        targets.push_back({
+            2.0 + 0.12 * static_cast<double>(i),
+            1.4 + 0.08 * static_cast<double>(i),
+            1.1,
+        });
+    }
+
+    oe::SurfaceRt0WorkLimits limits{};
+    for (std::size_t k = 0; k < oe::surface_rt0_work_kind_count; ++k) {
+        limits.per_target[k] = 100'000'000ULL;
+        limits.total[k] = 1'000'000'000ULL;
+    }
+    limits.maximum_raw_integer_bits = 1'000'000ULL;
+    limits.maximum_reduced_fraction_bits = 1'000'000ULL;
+    limits.maximum_lifetime_peak_rss_bytes = 64ULL * 1024ULL * 1024ULL * 1024ULL;
+    // Deliberately request guard_interval_events = 1 to verify internal floor throttling.
+    limits.guard_interval_events = 1ULL;
+    limits.maximum_total_seconds = 60.0;
+    limits.maximum_target_seconds = 30.0;
+
+    oe::SurfaceRt0Tolerances mpfr_tol{};
+    mpfr_tol.absolute_field_apm = 1.0e-15;
+    mpfr_tol.relative_field = 1.0e-9;
+    mpfr_tol.cancellation_floor_apm = 1.0e-15;
+    mpfr_tol.scalar_relative_80 = 1.0e-12;
+    mpfr_tol.scalar_relative_120 = 1.0e-12;
+    mpfr_tol.angle_relative_80 = 1.0e-12;
+    mpfr_tol.angle_relative_120 = 1.0e-12;
+    mpfr_tol.binary_scalar_epsilon_factor = 1.0e4;
+    mpfr_tol.binary_roundoff_epsilon_factor = 32.0;
+    mpfr_tol.binary_cancellation_limit = 1.0e6;
+    mpfr_tol.highprecision_cancellation_limit = 1.0e12;
+    mpfr_tol.far_field_distance_ratio = 0.0;
+
+    // Unsafe far_field_distance_ratio in (0, 2) must be rejected fail-closed.
+    {
+        oe::SurfaceRt0Tolerances unsafe_tol = mpfr_tol;
+        unsafe_tol.far_field_distance_ratio = 0.5;
+        oe::SurfaceRt0WorkReport dummy_report{};
+        bool rejected = false;
+        try {
+            (void)oe::evaluate_surface_rt0(
+                sources, std::array<std::uint8_t, 32>{}, targets, limits, unsafe_tol,
+                []() -> std::uint64_t { return 64ULL * 1024ULL * 1024ULL; }, dummy_report);
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        require(rejected, "surface_rt0 must reject unsafe far_field_distance_ratio < 2.0");
+    }
+
+    oe::SurfaceRt0Tolerances fast_tol = mpfr_tol;
+    fast_tol.far_field_distance_ratio = 4.0;
+
+    const std::array<std::uint8_t, 32> digest{};
+    std::atomic<std::uint64_t> mpfr_rss_calls{0};
+    auto mpfr_rss = [&]() -> std::uint64_t {
+        mpfr_rss_calls.fetch_add(1u, std::memory_order_relaxed);
+        return 64ULL * 1024ULL * 1024ULL;
+    };
+    oe::SurfaceRt0WorkReport mpfr_report{};
+    const auto mpfr_res = oe::evaluate_surface_rt0(
+        sources, digest, targets, limits, mpfr_tol, mpfr_rss, mpfr_report);
+
+    std::atomic<std::uint64_t> fast_rss_calls{0};
+    auto fast_rss = [&]() -> std::uint64_t {
+        fast_rss_calls.fetch_add(1u, std::memory_order_relaxed);
+        return 64ULL * 1024ULL * 1024ULL;
+    };
+    oe::SurfaceRt0WorkReport fast_report{};
+    const auto fast_res = oe::evaluate_surface_rt0(
+        sources, digest, targets, limits, fast_tol, fast_rss, fast_report);
+
+    oe::SurfaceRt0WorkReport fast_report_repeat{};
+    const auto fast_res_repeat = oe::evaluate_surface_rt0(
+        sources, digest, targets, limits, fast_tol, fast_rss, fast_report_repeat);
+
+    require(mpfr_res.targets.size() == targets.size() &&
+            fast_res.targets.size() == targets.size() &&
+            fast_res_repeat.targets.size() == targets.size(),
+        "surface_rt0 target count mismatch");
+
+    // Guard throttling: 48 pairs previously caused > 37 * 48 = 1776 peak_rss syscalls.
+    const std::uint64_t pairs = sources.size() * targets.size();
+    require(mpfr_rss_calls.load() > 0 && mpfr_rss_calls.load() < pairs * 4u,
+        "surface_rt0 guard() throttling did not eliminate per-pair getrusage storm");
+    require(fast_rss_calls.load() > 0 && fast_rss_calls.load() < pairs * 8u,
+        "surface_rt0 far-field guard() throttling exceeded expected syscall bound");
+
+    // Far-field fast path must skip MPFR 128/160 passes while full-MPFR runs them.
+    constexpr std::size_t kFacePasses =
+        static_cast<std::size_t>(oe::SurfaceRt0WorkKind::face_precision_passes);
+    require(mpfr_report.by_precision[1][kFacePasses] > 0 &&
+            mpfr_report.by_precision[2][kFacePasses] > 0,
+        "surface_rt0 strict MPFR mode did not execute MPFR 128/160 passes");
+    require(fast_report.by_precision[1][kFacePasses] == 0 &&
+            fast_report.by_precision[2][kFacePasses] == 0,
+        "surface_rt0 far-field fast path did not skip MPFR 128/160 passes for distant targets");
+
+    // Exact < 1e-13 parity between far-field fast path and strict full-MPFR,
+    // plus bitwise deterministic repeatability across OpenMP parallel runs.
+    for (std::size_t t = 0; t < targets.size(); ++t) {
+        const auto &h_ref = mpfr_res.targets[t].h_xyz_apm;
+        const auto &h_fast = fast_res.targets[t].h_xyz_apm;
+        const auto &h_rep = fast_res_repeat.targets[t].h_xyz_apm;
+        require(h_fast == h_rep,
+            "surface_rt0 multi-target evaluation was not bitwise deterministic");
+        const double ref_norm = field_distance(h_ref, {0.0, 0.0, 0.0});
+        const double err = field_distance(h_fast, h_ref);
+        require(std::isfinite(err) && err <= 1.0e-13 * std::max(1.0, ref_norm),
+            "surface_rt0 far-field fast path exceeded 1e-13 parity vs strict MPFR");
+    }
 }
 
 // Failure-only test diagnostics; the original contract remains fatal.
@@ -1263,6 +1489,10 @@ int main(int argc, char **argv)
         direct_tetra_project_field_single_pass_parity();
         std::cerr << "OE-F1 CASE direct_tetra_gpu_hybrid_farfield_parity_and_singular_handoff\n";
         direct_tetra_gpu_hybrid_farfield_parity_and_singular_handoff();
+        std::cerr << "OE-F1 CASE direct_tetra_execution_policy_resolver_and_gpu_workspace_reuse\n";
+        direct_tetra_execution_policy_resolver_and_gpu_workspace_reuse();
+        std::cerr << "OE-F1 CASE surface_rt0_farfield_parity_guard_throttling_and_parallel_determinism\n";
+        surface_rt0_farfield_parity_guard_throttling_and_parallel_determinism();
         std::cout << "fem direct tetrahedral Oersted contract: PASS\n";
         return 0;
     } catch (const std::exception &error) {

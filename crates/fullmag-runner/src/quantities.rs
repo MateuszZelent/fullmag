@@ -196,7 +196,20 @@ fn fdm_plan_enables_quantity(plan: &FdmPlanIR, id: QuantityId) -> bool {
         | QuantityId::SpinPotential
         | QuantityId::SpinCurrentTensor
         | QuantityId::TorqueStt
-        | QuantityId::TorqueSot => false,
+        | QuantityId::TorqueSot
+        | QuantityId::MtjResistance
+        | QuantityId::MtjConductance
+        | QuantityId::MtjVoltage
+        | QuantityId::MtjCurrent
+        | QuantityId::MtjTmr
+        | QuantityId::MtjJoulePower
+        | QuantityId::MtjBreakdownRatio
+        | QuantityId::SpinDiodeRectifiedVoltage
+        | QuantityId::SpinDiodeInPhase
+        | QuantityId::SpinDiodeQuadrature
+        | QuantityId::SpinDiodeSensitivity
+        | QuantityId::VortexCoreState
+        | QuantityId::VortexCoreLocalEnergy => false,
     }
 }
 
@@ -234,8 +247,11 @@ fn fdm_multilayer_quantity_is_active(plan: &FdmMultilayerPlanIR, id: QuantityId)
         // magnetoelastic, transport, or electric-field terms.  They must stay
         // unavailable rather than being inferred from another plan family.
         QuantityId::FrozenSpins => plan.frozen_spins.is_some(),
+        QuantityId::HOe => plan
+            .mtj_transport
+            .as_ref()
+            .is_some_and(|transport| transport.oersted.enabled || transport.oersted.field_line_basis.is_some()),
         QuantityId::HDrive
-        | QuantityId::HOe
         | QuantityId::HAnt
         | QuantityId::HMel
         | QuantityId::HTherm
@@ -267,7 +283,20 @@ fn fdm_multilayer_quantity_is_active(plan: &FdmMultilayerPlanIR, id: QuantityId)
         | QuantityId::SpinPotential
         | QuantityId::SpinCurrentTensor
         | QuantityId::TorqueStt
-        | QuantityId::TorqueSot => false,
+        | QuantityId::TorqueSot
+        | QuantityId::MtjResistance
+        | QuantityId::MtjConductance
+        | QuantityId::MtjVoltage
+        | QuantityId::MtjCurrent
+        | QuantityId::MtjTmr
+        | QuantityId::MtjJoulePower
+        | QuantityId::MtjBreakdownRatio
+        | QuantityId::SpinDiodeRectifiedVoltage
+        | QuantityId::SpinDiodeInPhase
+        | QuantityId::SpinDiodeQuadrature
+        | QuantityId::SpinDiodeSensitivity
+        | QuantityId::VortexCoreState
+        | QuantityId::VortexCoreLocalEnergy => false,
     }
 }
 
@@ -381,7 +410,20 @@ fn fem_plan_enables_quantity(plan: &FemPlanIR, id: QuantityId) -> bool {
         | QuantityId::MatDind
         | QuantityId::MatDbulk
         | QuantityId::DmDt
-        | QuantityId::TorqueSot => false,
+        | QuantityId::TorqueSot
+        | QuantityId::MtjResistance
+        | QuantityId::MtjConductance
+        | QuantityId::MtjVoltage
+        | QuantityId::MtjCurrent
+        | QuantityId::MtjTmr
+        | QuantityId::MtjJoulePower
+        | QuantityId::MtjBreakdownRatio
+        | QuantityId::SpinDiodeRectifiedVoltage
+        | QuantityId::SpinDiodeInPhase
+        | QuantityId::SpinDiodeQuadrature
+        | QuantityId::SpinDiodeSensitivity
+        | QuantityId::VortexCoreState
+        | QuantityId::VortexCoreLocalEnergy => false,
     }
 }
 
@@ -496,6 +538,11 @@ mod tests {
             fixed_timestep: Some(1e-13),
             field_refresh: None,
             relaxation: None,
+            interlayer_couplings: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
+            mtj_transport: None,
+            mtj_circuit: None,
             planner_summary: FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

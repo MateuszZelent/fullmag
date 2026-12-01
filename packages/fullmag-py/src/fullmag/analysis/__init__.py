@@ -30,6 +30,13 @@ from fullmag.analysis.magnetization_comparison import (
     load_fullmag_fem_magnetization,
     load_mumax_magnetization,
 )
+from fullmag.analysis.spatial_fft import (
+    CoreLocalEnergyResult,
+    DEFAULT_CORE_ENERGY_APERTURE_RADIUS_M,
+    SpatialFftModeMapResult,
+    compute_core_local_energy,
+    compute_spatial_fft_mode_map,
+)
 from fullmag.analysis.spectrum import (
     fft_from_trace,
     linewidth_lorentzian,
@@ -46,8 +53,10 @@ from fullmag.analysis.stno_report import (
     write_stno_report,
 )
 from fullmag.analysis.vortex import (
+    VortexCoreStateResult,
     core_orbit_radius,
     core_phase,
+    extract_vortex_core_state,
     track_vortex_core,
 )
 from fullmag.analysis.vortex_fit import (
@@ -60,20 +69,27 @@ from fullmag.analysis.vortex_fit import (
 __all__ = [
     "CartesianGrid",
     "CartesianRestriction",
+    "CoreLocalEnergyResult",
     "CoreTrackResult",
+    "DEFAULT_CORE_ENERGY_APERTURE_RADIUS_M",
     "FEMMagnetizationState",
     "LinewidthFitResult",
     "MagnetizationComparison",
     "MagnetizationComparisonError",
     "OrbitMetrics",
+    "SpatialFftModeMapResult",
     "StructuredMagnetization",
+    "VortexCoreStateResult",
     "build_prism6_cartesian_restriction",
     "build_tet4_cartesian_restriction",
     "compare_magnetization_textures",
     "compare_relaxed_states",
+    "compute_core_local_energy",
     "compute_orbit_metrics",
+    "compute_spatial_fft_mode_map",
     "core_orbit_radius",
     "core_phase",
+    "extract_vortex_core_state",
     "fft_from_trace",
     "fit_lorentzian_linewidth",
     "linewidth_halfmax",

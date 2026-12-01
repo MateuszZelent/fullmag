@@ -8,6 +8,18 @@
  * instead of hand-rolling MPI_Init or using MPI_COMM_WORLD.
  */
 
+#include <mutex>
+
+namespace fullmag::fem {
+
+/// Shared mutex serializing pre-MPI environment configuration and MPI_Init_thread.
+inline std::mutex &mpi_lifecycle_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+} // namespace fullmag::fem
+
 #if FULLMAG_HAS_MFEM_STACK
 #include <mfem.hpp>
 
@@ -19,6 +31,7 @@ namespace fullmag::fem {
 
 /// Ensure MPI is initialized exactly once with MPI_THREAD_FUNNELED.
 inline void ensure_mpi_initialized() {
+    std::lock_guard<std::mutex> lock(mpi_lifecycle_mutex());
     int initialized = 0;
     MPI_Initialized(&initialized);
     if (!initialized) {

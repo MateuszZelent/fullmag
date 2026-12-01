@@ -465,6 +465,22 @@ No PR-00 documentation change promotes a runtime lane. `validated` always
 requires a named workload, discretization, device, precision, boundary scope,
 artifact hash, and the applicable managed-runtime gate.
 
+### Multilayer MTJ stack, tunnel barrier, external circuit, and electrical sweep overlay
+
+Normative physics: `docs/physics/1010`–`1050`. Governing ADRs: `docs/adr/0088`, `0089`. Runtime contract: `docs/specs/mtj-dynamics-runtime-contract-v1.md`. All tuples below remain `semantic_only` or `unsupported` until their Milestone 1–3 managed container-backed qualification gates pass; forced GPU lanes fail closed with zero CPU fallback.
+
+| Capability id | Version scope | Backend / device / precision / mode | Workload scope | Status | Promotion rule |
+|---|---|---|---|---|---|
+| `mtj.interlayer_exchange` | `interlayer_exchange_bilinear_biquadratic.fullmag.v1` | FDM/FEM / CPU/GPU / double / strict | SAF AFM ($J_1<0$), composite FL FM ($J_1>0$), biquadratic ($J_2$) | `semantic_only` | Milestone 1 (multilayer FDM) / Milestone 2 (FEM interior face); INL `1050` B1 spin-flop & B2 $R(H)$ |
+| `mtj.exchange_bias` | `exchange_bias_unidirectional.fullmag.v1` / `exchange_bias_rotatable_af.fullmag.v1` | FDM/FEM / CPU/GPU / double / strict | IrMn/CoFe30 interfacial unidirectional & rotatable AF pinning | `semantic_only` | Milestone 1 (FDM) / Milestone 2 (FEM); INL `1050` B1 asymmetric $+100\text{–}150 / -450\text{ mT}$ spin-flop |
+| `mtj.interfacial_pma_vcma` | `interfacial_pma_vcma.fullmag.v1` | FDM/FEM / CPU/GPU / double / strict | MgO/CoFeB surface $K_s$ + bias-coupled $\xi_{\mathrm{VCMA}}\Delta\Phi/t_{\mathrm{MgO}}$ | `semantic_only` | Milestone 1 (FDM) / Milestone 2 (FEM); surface energy conservation & voltage-shift oracle |
+| `mtj.tunnel_barrier.charge_stt` | `tunnel_barrier_bdr_torkance.fullmag.v1` + `mtj_tier1_ohm_robin_tunnel.v1` | FDM / CPU/GPU / double / strict | Variable-$dz$ multilayer FVM charge + MgO Robin $g(\theta,\Delta\Phi)$ + dynamic-RL DL/FL STT | `semantic_only` | Milestone 1; flux balance $\le 10^{-10}$, CPU↔GPU parity, `1050` B2/B4/B6 |
+| `mtj.tunnel_barrier.charge_stt` | `tunnel_barrier_bdr_torkance.fullmag.v1` + `fem_charge_tunnel_broken_h1_robin.v1` | FEM / CPU/GPU / double / strict | Broken-$H^1$ subdomain-$P_1$ Robin jump (`Formulation 2A`) + `mixed_certificate_v3` | `semantic_only` | Milestone 2 (includes new `backends/fem/gpu/cuda/transport/`); SPD PCG+BoomerAMG/cuDSS + FDM↔FEM parity |
+| `mtj.tunnel_barrier.volumetric_ref` | `fem_charge_tunnel_volumetric_sigma.v1` | FEM / CPU/GPU / double / strict | Optional Tier-2 Fiorentini comparative reference (`Formulation 2B`) | `unsupported` | Milestone 3 explicit opt-in only; never selected by `auto` |
+| `mtj.external_circuit` | `mtj_circuit_lumped_dae.fullmag.v1` (`4T`, `2T+FL`, `series_rectenna`) | FDM/FEM / CPU/GPU / double / strict | Native per-RK-stage circuit DAE + multi-source pillar/field-line Oersted superposition | `semantic_only` | Milestone 1 (FDM) / Milestone 2 (FEM); RC/RLC phase oracle, atomic rollback, `1050` B4/B6 |
+| `mtj.voronoi_granular` | `voronoi_granular_field.v1` + `Sampled` `Ku1`/`AnisotropyAxis` | FDM/FEM / CPU/GPU / double / strict | Polycrystalline pinning grains, inter-grain $A_{\mathrm{ex}}$, core-local $E_{\mathrm{core}}$ | `unsupported` | Milestone 3; `1050` B5 pinning staircases & $P_{\mathrm{rf}}^t$ scaling (`NiFe` vs `CoFeSiB`) |
+| `mtj.sweeps_and_observables` | `mtj_iv_sweep_stage.v1`, `mtj_rf_frequency_sweep_stage.v1`, `mtj_bias_current_sweep_stage.v1`, `QuantityId` electrical/vortex additions | FDM/FEM / CPU/GPU / double / strict | Electrical $R(H)$, $I(V)$ breakdown watch, lock-in $V_{\mathrm{rec}}$, online $(x_c, y_c, P, C)$, 2D spatial FFT | `semantic_only` | Milestone 1–3 stage, Zarr/FMVP, and Control Room API v2 contract gates |
+
 ### FDM periodic demagnetization boundary semantics
 
 The FDM CPU reference and CUDA production lanes share one resolved boundary
@@ -938,3 +954,24 @@ convergence remain separate gates. Requested GPU intent must fail explicitly
 when unavailable and must never fall back to CPU. Source byte identity, units,
 scale and asset ownership survive archive round-trip under ADR 0081; the
 scientific domain partition is defined in physics note 0100 section 8.3.
+
+### Multilayer FDM MTJ dynamics, transport, circuit, and observables (Milestone 1)
+
+Milestone 1 adds three separate FP64 multilayer FDM capability rows in
+`docs/specs/capability-matrix-v0.json` without modifying the existing
+`fdm_multilayer_fixed_explicit_rk` row:
+
+| Capability ID | FDM CPU | FDM GPU | FEM CPU | FEM GPU | Validation state | Scope and fail-closed rules |
+|---|---|---|---|---|---|---|
+| `mtj.multilayer_interfaces.fdm_m1.v1` | `reference_executable` | `implemented` | `unsupported` | `unsupported` | `unvalidated` | Variable-dz multilayer FDM FP64 IEC (`J1`/`J2`), static unidirectional `ExchangeBiasInterface` (EB-1), and `InterfacialAnisotropy` (iPMA + live VCMA); FEM, single-grid FDM, FP32, Mauri/granular AF, and Voronoi fields fail closed. |
+| `mtj.tunnel_transport_and_circuit.fdm_m1.v1` | `reference_executable` | `implemented` | `unsupported` | `unsupported` | `unvalidated` | Multilayer FDM FP64 3D FVM charge transport with sharp MgO Robin tunnel barrier (linear and nonlinear BDR), `InterfaceCppSTT`, stage-coupled `ExternalCircuit` DAE (`four_terminal`, `two_terminal_with_field_line`, `series_rectenna`, finite/ideal bias-tee), dynamic pillar/field-line Oersted superposition, and dielectric breakdown abort/rollback. Forced GPU fails closed without CPU fallback; `Relaxation` rejects non-conservative STT and nonzero bias. |
+| `mtj.observables_and_sweeps.fdm_m1.v1` | `reference_executable` | `implemented` | `unsupported` | `unsupported` | `unvalidated` | Multilayer FDM FP64 online electrical/spin-diode/vortex observables (13 canonical `QuantityId` entries), electrical `R(H)` hysteresis (nonzero `dc_bias_current` requires damped LLG settle and rejects conservative minimizers), `IvSweep`, `BiasCurrentSweep`, `RfFrequencySweep`, and offline Python spatial-FFT/core-energy helpers. |
+
+CPU and CUDA Milestone 1 contract suites (ABI, transport/circuit parity, zero
+warm-step full-vector H2D/D2H residency, and INL `VPW34-TJ8562` B1/B2/B3/B4/B6
+parity) execute in development builds, but no source-bound managed release
+qualification receipt exists yet. Accordingly, `fdm_gpu_production` remains
+`implemented`, `validation_state` remains `unvalidated`, `validated_workloads`
+remains empty, requested intent (`auto` vs explicit `cpu`/`gpu`) remains
+separate from resolved execution, and FEM CPU/GPU remain `unsupported` pending
+Milestone 2.

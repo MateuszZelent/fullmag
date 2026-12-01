@@ -1,0 +1,503 @@
+{
+  "document": {
+    "path": "docs/physics/1050-inl-vpw34-tj8562-vortex-mtj-validation-suite.md",
+    "audited_source_revision": "29fbab9b9ba422b4ca0da9083d4e4777a5674021"
+  },
+  "backend_matrix": [
+    {
+      "solver": "FDM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Benchmarks B1-B6 are semantic_only target contracts at HEAD 29fbab9b9b; plan_fdm_multilayer rejects couplings, STT, Oersted, thermal noise, and spatial fields, and MTJ tunnel/circuit/sweep runtime modules await Milestone 1 (B1-B4, B6) and Milestone 3 (B5)."
+    },
+    {
+      "solver": "FDM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Benchmarks B1-B6 are semantic_only target contracts at HEAD 29fbab9b9b; device-resident CUDA multilayer tunnel charge, interfacial STT, native circuit stage DAE, cuFFT open-boundary Oersted, and Voronoi/thermal kernels await Milestone 1 (B1-B4, B6) and Milestone 3 (B5) with zero silent CPU fallback."
+    },
+    {
+      "solver": "FEM",
+      "device": "CPU",
+      "status": "unsupported",
+      "reason": "Benchmarks B1-B6 are semantic_only target contracts at HEAD 29fbab9b9b; SteadyTransportOracle rejects MixingBrokenH1, classify_sweepability excludes frustum Cone, mixed_certificate_v3 and Formulation 2A broken-H1 Robin tunnel transport are unimplemented, and Full2x2 eigenmodes omit RKKY/EB/STT until Milestone 2 (B1-B4, B6) and Milestone 3 (B5)."
+    },
+    {
+      "solver": "FEM",
+      "device": "GPU",
+      "status": "unsupported",
+      "reason": "Benchmarks B1-B6 are semantic_only target contracts at HEAD 29fbab9b9b; backends/fem/gpu/cuda/transport/ does not exist, resolve_m1_fem_spin_transport rejects FEM GPU, CAP-THERM-GPU-001 blocks GPU thermal noise, and device-resident broken-H1 Robin/circuit kernels await Milestone 2 (B1-B4, B6) and Milestone 3 (B5) with zero silent CPU fallback."
+    }
+  ],
+  "equations": [
+    {
+      "id": "eq-1050-saf-spinflop-inversion",
+      "symbols": ["B", "B_eb", "B_ex", "B_sf_pm", "B_sf_pos", "B_sf_neg", "B_sat_ha"],
+      "sources": ["src-b1-contract", "src-coupling-registry", "src-hysteresis-point"]
+    },
+    {
+      "id": "eq-1050-rh-transfer-scaling",
+      "symbols": ["X_eq", "H_y", "C", "R", "L", "xi_v", "M_s", "kappa_ms", "mu_0", "my_avg", "R_2t", "d", "R_s", "RA_eff", "delta_d_etch"],
+      "sources": ["src-b2-contract", "src-hysteresis-point", "src-quantity-id"]
+    },
+    {
+      "id": "eq-1050-thiele-finite-beta",
+      "symbols": ["G", "p", "L", "M_s", "gamma_e", "kappa_ms_thin", "mu_0", "R", "f_0", "beta", "kappa_ms", "A_alpha", "phi_alpha", "m_tilde_alpha", "x_i", "y_j", "f_k"],
+      "sources": ["src-b3-contract", "src-fft-trace", "src-psd-trace", "src-fit-lorentzian", "src-stno-report"]
+    },
+    {
+      "id": "eq-1050-chirality-oft-parity",
+      "symbols": ["H_oe", "J_z", "r", "phi_hat", "V_rec", "C", "H_y", "V_stt", "V_oft", "delta_V_chir"],
+      "sources": ["src-b4-contract", "src-vortex-preset", "src-vortex-track", "src-vortex-subpixel"]
+    },
+    {
+      "id": "eq-1050-core-local-pinning",
+      "symbols": ["E_core", "X_c", "r_perp", "r_ap", "e_total", "r_vec", "dV", "f_pm", "f_gm", "kappa_ms", "kappa_pin", "G"],
+      "sources": ["src-b5-contract", "src-vortex-subpixel", "src-orbit-metrics", "src-quantity-id"]
+    },
+    {
+      "id": "eq-1050-bias-rectenna-sensitivity",
+      "symbols": ["g_chord", "g_0", "V", "c_1", "c_2", "eta_bd", "t", "V_bd", "r_s", "Gamma_mgo", "delta_Phi", "V_th_peak", "Z_0", "P_inc", "S_diode", "V_rec", "eta_rf_dc", "P_dc_load"],
+      "sources": ["src-b6-contract", "src-stages-builder", "src-quantity-id"]
+    },
+    {
+      "id": "eq-1050-lane-parity-metrics",
+      "symbols": ["delta_cg", "delta_cf", "Q", "Q_gpu", "Q_cpu", "Q_fem", "Q_fdm", "Q_floor"],
+      "sources": ["src-parity-contract", "src-fdm-multilayer-plan", "src-validate-coupling", "src-fem-transport-plan", "src-shifted-kernel", "src-gmsh-swept"]
+    }
+  ],
+  "symbols": [
+    {"id": "B", "latex": "B", "meaning": "Applied easy-axis magnetic flux density $\\mu_0 H$", "si_unit": "\\mathrm{T}"},
+    {"id": "B_eb", "latex": "B_{\\mathrm{eb}}", "meaning": "Characteristic SAF exchange-bias flux density $J_{\\mathrm{eb}}/m^{\\mathrm{2D}}$", "si_unit": "\\mathrm{T}"},
+    {"id": "B_ex", "latex": "B_{\\mathrm{ex}}", "meaning": "Characteristic SAF antiferromagnetic RKKY flux density $|J_1|/m^{\\mathrm{2D}}$", "si_unit": "\\mathrm{T}"},
+    {"id": "B_sf_pm", "latex": "B_{\\mathrm{SF},\\pm}", "meaning": "Positive and negative easy-axis SAF spin-flop transition flux densities", "si_unit": "\\mathrm{T}"},
+    {"id": "B_sf_pos", "latex": "B_{\\mathrm{SF},+}", "meaning": "Positive-branch easy-axis SAF spin-flop flux density", "si_unit": "\\mathrm{T}"},
+    {"id": "B_sf_neg", "latex": "B_{\\mathrm{SF},-}", "meaning": "Negative-branch easy-axis SAF spin-flop flux density", "si_unit": "\\mathrm{T}"},
+    {"id": "B_sat_ha", "latex": "B_{\\mathrm{sat}}^{\\mathrm{HA}}", "meaning": "Hard-axis SAF saturation magnetic flux density", "si_unit": "\\mathrm{T}"},
+    {"id": "X_eq", "latex": "X_{\\mathrm{eq}}", "meaning": "Equilibrium in-plane vortex core $x$-displacement under $H_y$", "si_unit": "\\mathrm{m}"},
+    {"id": "H_y", "latex": "H_y", "meaning": "Applied static in-plane magnetic field along easy axis $\\hat{\\mathbf{y}}$", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "C", "latex": "C", "meaning": "Vortex chirality ($+1$ = CW from bottom = CCW from $+z$, $-1$ opposite)", "si_unit": "1"},
+    {"id": "R", "latex": "R", "meaning": "Circular nanopillar radius $d/2$", "si_unit": "\\mathrm{m}"},
+    {"id": "L", "latex": "L", "meaning": "Composite free-layer thickness", "si_unit": "\\mathrm{m}"},
+    {"id": "xi_v", "latex": "\\xi_v", "meaning": "Two-vortex / rigid-vortex geometric susceptibility factor ($\\approx 2/3$)", "si_unit": "1"},
+    {"id": "M_s", "latex": "M_s", "meaning": "Ferromagnetic saturation magnetization", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "kappa_ms", "latex": "\\kappa_{\\mathrm{ms}}", "meaning": "Magnetostatic vortex-core confinement stiffness", "si_unit": "\\mathrm{N\\,m^{-1}}"},
+    {"id": "mu_0", "latex": "\\mu_0", "meaning": "Vacuum magnetic permeability ($4\\pi\\times 10^{-7}$)", "si_unit": "\\mathrm{H\\,m^{-1}}"},
+    {"id": "my_avg", "latex": "\\langle m_y \\rangle", "meaning": "Free-layer volume-averaged reduced magnetization along $\\hat{\\mathbf{y}}$", "si_unit": "1"},
+    {"id": "R_2t", "latex": "R_{\\mathrm{2T}}", "meaning": "Measured two-terminal DC MTJ device resistance", "si_unit": "\\Omega"},
+    {"id": "d", "latex": "d", "meaning": "Nominal circular nanopillar diameter $2R$", "si_unit": "\\mathrm{m}"},
+    {"id": "R_s", "latex": "R_s", "meaning": "Series lead and contact pad resistance", "si_unit": "\\Omega"},
+    {"id": "RA_eff", "latex": "(RA)_{\\mathrm{eff}}", "meaning": "Effective zero-bias resistance-area product of the tunnel junction", "si_unit": "\\Omega\\,\\mathrm{m^2}"},
+    {"id": "delta_d_etch", "latex": "\\Delta d_{\\mathrm{etch}}", "meaning": "Effective pillar diameter narrowing from ion-mill sidewall taper", "si_unit": "\\mathrm{m}"},
+    {"id": "G", "latex": "G", "meaning": "Thiele gyrovector $z$-component $2\\pi p L M_s / \\gamma_e$", "si_unit": "\\mathrm{N\\,s\\,m^{-1}}"},
+    {"id": "p", "latex": "p", "meaning": "Vortex core out-of-plane polarity ($+1$ or $-1$)", "si_unit": "1"},
+    {"id": "gamma_e", "latex": "\\gamma_e", "meaning": "Electron angular gyromagnetic ratio magnitude ($1.760\\,859\\,63\\times 10^{11}$)", "si_unit": "\\mathrm{s^{-1}\\,T^{-1}}"},
+    {"id": "kappa_ms_thin", "latex": "\\kappa_{\\mathrm{ms}}^{\\mathrm{thin}}", "meaning": "Thin-disk limit magnetostatic vortex stiffness $\\frac{10}{9}\\mu_0 M_s^2 L^2/R$", "si_unit": "\\mathrm{N\\,m^{-1}}"},
+    {"id": "f_0", "latex": "f_0", "meaning": "Unpinned gyrotropic vortex eigenfrequency", "si_unit": "\\mathrm{Hz}"},
+    {"id": "beta", "latex": "\\beta", "meaning": "Free-layer pillar aspect ratio $L/R$", "si_unit": "1"},
+    {"id": "A_alpha", "latex": "A_\\alpha", "meaning": "Pixelwise 2D spatial FFT eigenmode amplitude map for component $\\alpha$", "si_unit": "1"},
+    {"id": "phi_alpha", "latex": "\\phi_\\alpha", "meaning": "Pixelwise 2D spatial FFT eigenmode phase map for component $\\alpha$", "si_unit": "\\mathrm{rad}"},
+    {"id": "m_tilde_alpha", "latex": "\\tilde{m}_\\alpha", "meaning": "Complex discrete temporal Fourier coefficient of magnetization component $\\alpha$", "si_unit": "1"},
+    {"id": "x_i", "latex": "x_i", "meaning": "In-plane discrete grid coordinate along $x$", "si_unit": "\\mathrm{m}"},
+    {"id": "y_j", "latex": "y_j", "meaning": "In-plane discrete grid coordinate along $y$", "si_unit": "\\mathrm{m}"},
+    {"id": "f_k", "latex": "f_k", "meaning": "Discrete Fourier frequency bin index $k$", "si_unit": "\\mathrm{Hz}"},
+    {"id": "H_oe", "latex": "\\mathbf{H}_{\\mathrm{oe}}", "meaning": "Self-consistent pillar Oersted magnetic field", "si_unit": "\\mathrm{A\\,m^{-1}}"},
+    {"id": "J_z", "latex": "J_z", "meaning": "Axial conventional charge-current density along $+\\hat{\\mathbf{z}}$", "si_unit": "\\mathrm{A\\,m^{-2}}"},
+    {"id": "r", "latex": "r", "meaning": "Radial cylindrical distance from pillar center", "si_unit": "\\mathrm{m}"},
+    {"id": "phi_hat", "latex": "\\hat{\\boldsymbol{\\phi}}", "meaning": "Azimuthal unit vector (CCW viewed from $+z$, CW viewed from $-z$)", "si_unit": "1"},
+    {"id": "V_rec", "latex": "V_{\\mathrm{rec}}", "meaning": "Cycle-averaged spin-diode rectified DC voltage", "si_unit": "\\mathrm{V}"},
+    {"id": "V_stt", "latex": "V_{\\mathrm{STT}}", "meaning": "Chirality-even spin-transfer-torque rectified voltage contribution", "si_unit": "\\mathrm{V}"},
+    {"id": "V_oft", "latex": "V_{\\mathrm{OFT}}", "meaning": "Chirality-odd Oersted-field-torque rectified voltage contribution", "si_unit": "\\mathrm{V}"},
+    {"id": "delta_V_chir", "latex": "\\Delta V_{\\mathrm{chir}}", "meaning": "Chirality-difference rectified voltage $V_{\\mathrm{rec}}(+1) - V_{\\mathrm{rec}}(-1)$", "si_unit": "\\mathrm{V}"},
+    {"id": "E_core", "latex": "E_{\\mathrm{core}}", "meaning": "Moving-aperture core-local micromagnetic energy", "si_unit": "\\mathrm{J}"},
+    {"id": "X_c", "latex": "\\mathbf{X}_c", "meaning": "Tracked vortex core in-plane position $(x_c, y_c)$", "si_unit": "\\mathrm{m}"},
+    {"id": "r_perp", "latex": "\\mathbf{r}_\\perp", "meaning": "In-plane position vector $(x, y)$", "si_unit": "\\mathrm{m}"},
+    {"id": "r_ap", "latex": "r_{\\mathrm{ap}}", "meaning": "Moving cylindrical aperture radius for `VortexCoreLocalEnergy` (canonically $16\\;\\mathrm{nm}$)", "si_unit": "\\mathrm{m}"},
+    {"id": "r_core", "latex": "r_{\\mathrm{core}}", "meaning": "Fitted vortex core profile radius reported in 5-field `VortexCoreState`", "si_unit": "\\mathrm{m}"},
+    {"id": "e_total", "latex": "e_{\\mathrm{total}}", "meaning": "Spatial total micromagnetic energy density", "si_unit": "\\mathrm{J\\,m^{-3}}"},
+    {"id": "r_vec", "latex": "\\mathbf{r}", "meaning": "Three-dimensional spatial position vector", "si_unit": "\\mathrm{m}"},
+    {"id": "dV", "latex": "\\mathrm{d}V", "meaning": "Physical volume integration element", "si_unit": "\\mathrm{m^3}"},
+    {"id": "f_pm", "latex": "f_{\\mathrm{PM}}", "meaning": "Sub-threshold granular Pinned Mode frequency ($P_{\\mathrm{rf}} < P_{\\mathrm{rf}}^t$)", "si_unit": "\\mathrm{Hz}"},
+    {"id": "f_gm", "latex": "f_{\\mathrm{GM}}", "meaning": "Super-threshold global Gyrotropic Mode frequency ($P_{\\mathrm{rf}} > P_{\\mathrm{rf}}^t$)", "si_unit": "\\mathrm{Hz}"},
+    {"id": "kappa_pin", "latex": "\\kappa_{\\mathrm{pin}}", "meaning": "Local granular pinning potential stiffness", "si_unit": "\\mathrm{N\\,m^{-1}}"},
+    {"id": "g_chord", "latex": "g_{\\mathrm{chord,BDR}}", "meaning": "Brinkman–Dynes–Rowell areal chord tunnel conductance $J_n/V$", "si_unit": "\\mathrm{S\\,m^{-2}}"},
+    {"id": "g_0", "latex": "g(0)", "meaning": "Zero-bias areal tunnel conductance", "si_unit": "\\mathrm{S\\,m^{-2}}"},
+    {"id": "V", "latex": "V", "meaning": "Local bias voltage across the MgO tunnel barrier", "si_unit": "\\mathrm{V}"},
+    {"id": "c_1", "latex": "c_1", "meaning": "Signed linear BDR chord-conductance coefficient $-A_0\\Delta\\phi_B e/(32\\bar{\\phi}_B^{3/2})$", "si_unit": "\\mathrm{V^{-1}}"},
+    {"id": "c_2", "latex": "c_2", "meaning": "Quadratic BDR chord-conductance curvature coefficient $3 A_0^2 e^2/(128\\bar{\\phi}_B)$", "si_unit": "\\mathrm{V^{-2}}"},
+    {"id": "eta_bd", "latex": "\\eta_{\\mathrm{bd}}", "meaning": "Dimensionless peak barrier dielectric breakdown stress ratio", "si_unit": "1"},
+    {"id": "t", "latex": "t", "meaning": "Physical simulation time", "si_unit": "\\mathrm{s}"},
+    {"id": "V_bd", "latex": "V_{\\mathrm{bd}}", "meaning": "Critical MgO dielectric breakdown voltage threshold", "si_unit": "\\mathrm{V}"},
+    {"id": "r_s", "latex": "\\mathbf{r}_s", "meaning": "Interface coordinate on the MgO barrier manifold $\\Gamma_{\\mathrm{MgO}}$", "si_unit": "\\mathrm{m}"},
+    {"id": "Gamma_mgo", "latex": "\\Gamma_{\\mathrm{MgO}}", "meaning": "Oriented MgO tunnel-barrier interface surface", "si_unit": "\\mathrm{m^2}"},
+    {"id": "delta_Phi", "latex": "\\Delta\\Phi", "meaning": "Local electrostatic potential jump $\\Phi_{\\mathrm{RL}} - \\Phi_{\\mathrm{FL}}$ across MgO", "si_unit": "\\mathrm{V}"},
+    {"id": "V_th_peak", "latex": "V_{\\mathrm{Th,peak}}", "meaning": "Thévenin open-circuit peak RF generator voltage amplitude", "si_unit": "\\mathrm{V}"},
+    {"id": "Z_0", "latex": "Z_0", "meaning": "Characteristic RF transmission-line and generator impedance ($50\\;\\Omega$)", "si_unit": "\\Omega"},
+    {"id": "P_inc", "latex": "P_{\\mathrm{inc}}", "meaning": "Incident available microwave generator power", "si_unit": "\\mathrm{W}"},
+    {"id": "S_diode", "latex": "\\mathcal{S}", "meaning": "Zero-bias spin-diode voltage sensitivity $|V_{\\mathrm{rec}}| / P_{\\mathrm{inc}}$", "si_unit": "\\mathrm{V\\,W^{-1}}"},
+    {"id": "eta_rf_dc", "latex": "\\eta_{\\mathrm{RF\\to DC}}", "meaning": "Passive zero-DC-bias RF-to-DC energy-harvesting power conversion efficiency", "si_unit": "1"},
+    {"id": "P_dc_load", "latex": "P_{\\mathrm{DC,load}}", "meaning": "Harvested DC power delivered into load resistor $R_{\\mathrm{load}}$", "si_unit": "\\mathrm{W}"},
+    {"id": "delta_cg", "latex": "\\delta_{\\mathrm{CG}}", "meaning": "Relative CPU-versus-GPU parity discrepancy metric", "si_unit": "1"},
+    {"id": "delta_cf", "latex": "\\delta_{\\mathrm{CF}}", "meaning": "Relative FDM-versus-FEM continuum convergence discrepancy metric", "si_unit": "1"},
+    {"id": "Q", "latex": "Q", "meaning": "Generic scalar qualification observable", "si_unit": "[Q]"},
+    {"id": "Q_gpu", "latex": "Q_{\\mathrm{GPU}}", "meaning": "Scalar observable evaluated on the native GPU lane", "si_unit": "[Q]"},
+    {"id": "Q_cpu", "latex": "Q_{\\mathrm{CPU}}", "meaning": "Scalar observable evaluated on the reference or native CPU lane", "si_unit": "[Q]"},
+    {"id": "Q_fem", "latex": "Q_{\\mathrm{FEM}}", "meaning": "Scalar observable evaluated on the swept-prism FEM lane", "si_unit": "[Q]"},
+    {"id": "Q_fdm", "latex": "Q_{\\mathrm{FDM}}", "meaning": "Scalar observable evaluated on the variable-$dz$ multilayer FDM lane", "si_unit": "[Q]"},
+    {"id": "Q_floor", "latex": "Q_{\\mathrm{floor}}", "meaning": "Positive denominator noise floor preventing division by zero in parity metrics", "si_unit": "[Q]"}
+  ],
+  "sources": [
+    {
+      "id": "src-b1-contract",
+      "path": "docs/physics/1050-inl-vpw34-tj8562-vortex-mtj-validation-suite.md",
+      "symbol": "DOC-ANCHOR:mtj-1050-b1-saf-spinflop",
+      "responsibility": "Normative B1 SAF VSM asymmetric spin-flop inversion and pass/fail gate.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "src-b2-contract",
+      "path": "docs/physics/1050-inl-vpw34-tj8562-vortex-mtj-validation-suite.md",
+      "symbol": "DOC-ANCHOR:mtj-1050-b2-rh-transfer-curves",
+      "responsibility": "Normative B2 R(H_y) transfer curve and diameter scaling gate.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "src-b3-contract",
+      "path": "docs/physics/1050-inl-vpw34-tj8562-vortex-mtj-validation-suite.md",
+      "symbol": "DOC-ANCHOR:mtj-1050-b3-gyrotropic-ghz-eigenmodes",
+      "responsibility": "Normative B3 gyrotropic finite-beta and GHz eigenmode spectroscopy gate.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "src-b4-contract",
+      "path": "docs/physics/1050-inl-vpw34-tj8562-vortex-mtj-validation-suite.md",
+      "symbol": "DOC-ANCHOR:mtj-1050-b4-chirality-oft-stt-symmetry",
+      "responsibility": "Normative B4 3-step chirality control and OFT/STT parity gate.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "src-b5-contract",
+      "path": "docs/physics/1050-inl-vpw34-tj8562-vortex-mtj-validation-suite.md",
+      "symbol": "DOC-ANCHOR:mtj-1050-b5-granular-pinning-threshold",
+      "responsibility": "Normative B5 Voronoi pinning staircases, E_core, and P_rf^t gate.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "src-b6-contract",
+      "path": "docs/physics/1050-inl-vpw34-tj8562-vortex-mtj-validation-suite.md",
+      "symbol": "DOC-ANCHOR:mtj-1050-b6-iv-breakdown-rectenna",
+      "responsibility": "Normative B6 BDR R(I), breakdown abort, and series rectenna gate.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "src-parity-contract",
+      "path": "docs/physics/1050-inl-vpw34-tj8562-vortex-mtj-validation-suite.md",
+      "symbol": "DOC-ANCHOR:mtj-1050-four-lane-parity-contract",
+      "responsibility": "Normative CPU-GPU and FDM-FEM relative parity definitions.",
+      "evidence_status": "planned_contract"
+    },
+    {
+      "id": "src-vortex-track",
+      "path": "packages/fullmag-py/src/fullmag/analysis/vortex.py",
+      "symbol": "track_vortex_core",
+      "responsibility": "Existing offline vortex core tracker (baseline to fix +m_z-first bias).",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-vortex-subpixel",
+      "path": "packages/fullmag-py/src/fullmag/analysis/vortex_fit.py",
+      "symbol": "track_vortex_core_subpixel",
+      "responsibility": "Existing subpixel vortex core position refinement.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-orbit-metrics",
+      "path": "packages/fullmag-py/src/fullmag/analysis/vortex_fit.py",
+      "symbol": "compute_orbit_metrics",
+      "responsibility": "Existing orbital radius, ellipticity, and gyrotropic frequency analyzer.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-fft-trace",
+      "path": "packages/fullmag-py/src/fullmag/analysis/spectrum.py",
+      "symbol": "fft_from_trace",
+      "responsibility": "Existing 1D trace FFT utility (baseline for 2D spatial FFT extension).",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-psd-trace",
+      "path": "packages/fullmag-py/src/fullmag/analysis/spectrum.py",
+      "symbol": "psd_from_trace",
+      "responsibility": "Existing one-sided power spectral density estimator.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-fit-lorentzian",
+      "path": "packages/fullmag-py/src/fullmag/analysis/fitting.py",
+      "symbol": "fit_lorentzian_linewidth",
+      "responsibility": "Existing least-squares Lorentzian linewidth fitter for spectral peaks.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-stno-report",
+      "path": "packages/fullmag-py/src/fullmag/analysis/stno_report.py",
+      "symbol": "analyze_stno_artifacts",
+      "responsibility": "Existing STNO artifact report pipeline.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-vortex-preset",
+      "path": "packages/fullmag-py/src/fullmag/init/preset_eval_v2.py",
+      "symbol": "_vortex",
+      "responsibility": "Canonical vortex texture preset verifying circulation=+1 equals CW from bottom.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-stages-builder",
+      "path": "packages/fullmag-py/src/fullmag/world.py",
+      "symbol": "class StudyStagesBuilder",
+      "responsibility": "Stage-first Python study builder for relax, run, hysteresis, and eigenmode workflows.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-coupling-registry",
+      "path": "packages/fullmag-py/src/fullmag/model/couplings.py",
+      "symbol": "class CouplingRegistry",
+      "responsibility": "Existing Python interlayer and RKKY coupling registry.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-hysteresis-point",
+      "path": "crates/fullmag-runner/src/hysteresis.rs",
+      "symbol": "HysteresisPoint",
+      "responsibility": "Existing magnetic hysteresis output record to extend with electrical and per-layer fields.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-quantity-id",
+      "path": "crates/fullmag-quantities/src/id.rs",
+      "symbol": "QuantityId",
+      "responsibility": "Frozen observable wire-ID registry to extend with 13 MTJ and vortex variants.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-fdm-multilayer-plan",
+      "path": "crates/fullmag-plan/src/fdm.rs",
+      "symbol": "plan_fdm_multilayer",
+      "responsibility": "Existing multilayer FDM planner fail-closed guard (Milestone 1 unlock point).",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-validate-coupling",
+      "path": "crates/fullmag-plan/src/validate.rs",
+      "symbol": "region_coupling_is_executable_for_backend",
+      "responsibility": "Existing fail-closed guard rejecting Rkky and InterlayerExchange across all 4 lanes.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-fem-transport-plan",
+      "path": "crates/fullmag-plan/src/spin_transport.rs",
+      "symbol": "resolve_m1_fem_spin_transport",
+      "responsibility": "Existing FEM transport planner rejecting broken-H1 interfaces and FEM GPU.",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-shifted-kernel",
+      "path": "crates/fullmag-fdm-demag/src/shifted_kernel.rs",
+      "symbol": "compute_shifted_kernel_pair",
+      "responsibility": "Variable-dz multilayer FDM shifted Newell demagnetization kernel (0421).",
+      "evidence_status": "source_implemented"
+    },
+    {
+      "id": "src-gmsh-swept",
+      "path": "packages/fullmag-py/src/fullmag/meshing/_gmsh_swept.py",
+      "symbol": "classify_sweepability",
+      "responsibility": "FEM swept-prism classifier targeted for conical frustum Cone extension in Milestone 2.",
+      "evidence_status": "source_implemented"
+    }
+  ],
+  "public_api": {
+    "parameters": [
+      {
+        "python": "InterlayerExchangeCoupling.J1",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "Finite float; `ValueError` if NaN/Inf",
+        "meaning": "Bilinear interlayer exchange ($J_1 < 0$ AFM Ru, $J_1 > 0$ FM Ta)",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "couplings[].parameters.J1"
+      },
+      {
+        "python": "InterlayerExchangeCoupling.J2",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "Finite float or `None` (normalized to `0.0`)",
+        "meaning": "Biquadratic interlayer exchange ($J_2 < 0$ favors $90^\\circ$)",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "couplings[].parameters.J2"
+      },
+      {
+        "python": "ExchangeBiasInterface.J_eb",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{J\\,m^{-2}}",
+        "validation": "Finite float $\\ge 0$; `ValueError` if $< 0$",
+        "meaning": "Interfacial IrMn/CoFe30 unidirectional pinning energy density",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "interactions[].exchange_bias.J_eb"
+      },
+      {
+        "python": "TunnelBarrierInterface.ra_p",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "\\Omega\\,\\mathrm{m^2}",
+        "validation": "Strictly positive float; mutually exclusive with `g_p`",
+        "meaning": "Parallel zero-bias resistance-area product $(RA)_{\\mathrm{P},0}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].ra_p"
+      },
+      {
+        "python": "TunnelBarrierInterface.tmr_0",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "Finite float $\\ge 0$; mutually exclusive with `g_ap`",
+        "meaning": "Zero-bias tunneling magnetoresistance ratio $(g_{\\mathrm{P},0}-g_{\\mathrm{AP},0})/g_{\\mathrm{AP},0}$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].tmr_0"
+      },
+      {
+        "python": "TunnelBarrierInterface.v_breakdown",
+        "type": "float",
+        "default": "1.0",
+        "si_unit": "\\mathrm{V}",
+        "validation": "Strictly positive finite float; `ValueError` if $\\le 0$",
+        "meaning": "Critical dielectric breakdown threshold $V_{\\mathrm{bd}}$ across MgO",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].v_breakdown"
+      },
+      {
+        "python": "TunnelBarrierInterface.refresh_mode",
+        "type": "str",
+        "default": "\"per_rk_stage\"",
+        "si_unit": "1",
+        "validation": "Enum in `{\"per_rk_stage\", \"unit_bias_linear_scaling\", \"magnetization_threshold\"}`",
+        "meaning": "Quasi-static transport solve cadence inside RK stages",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "transport.tunnel_barriers[].refresh_mode"
+      },
+      {
+        "python": "TunnelBarrierInterface.barrier_formulation",
+        "type": "str",
+        "default": "\"broken_h1_robin\"",
+        "si_unit": "1",
+        "validation": "Enum in `{\"broken_h1_robin\", \"volumetric_effective_sigma\"}`",
+        "meaning": "Selects broken-$H^1$ Robin jump (Formulation 2A) vs volumetric $\\sigma_{\\mathrm{MgO}}$ (Formulation 2B)",
+        "backend_support": "Planned M1 (FVM face jump), M2 (2A), M3 (2B)",
+        "problem_ir": "transport.tunnel_barriers[].barrier_formulation"
+      },
+      {
+        "python": "ExternalCircuit.topology",
+        "type": "str",
+        "default": "required",
+        "si_unit": "1",
+        "validation": "Enum in `{\"four_terminal\", \"two_terminal_with_field_line\", \"series_rectenna\"}`",
+        "meaning": "Electrical terminal and integrated field-line coupling topology",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "external_circuit.topology"
+      },
+      {
+        "python": "ExternalCircuit.r_series",
+        "type": "float",
+        "default": "0.0",
+        "si_unit": "\\Omega",
+        "validation": "Finite float $\\ge 0$; `ValueError` if $< 0$",
+        "meaning": "Two-terminal series lead and contact resistance $R_s$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "external_circuit.r_series"
+      },
+      {
+        "python": "ExternalCircuit.rf_power_dbm",
+        "type": "Optional[float]",
+        "default": "None",
+        "si_unit": "1",
+        "validation": "`None` or finite float in `[-120.0, 30.0]`",
+        "meaning": "Incident microwave generator power $P_{\\mathrm{dBm}}$ into $Z_0$",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "external_circuit.rf_power_dbm"
+      },
+      {
+        "python": "StudyStagesBuilder.add_hysteresis_sweep.record_electrical",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "1",
+        "validation": "Boolean; requires active `TunnelBarrierInterface` when `True`",
+        "meaning": "Appends $R(H), G(H), V(H), I(H), \\mathrm{TMR}(H)$ to `HysteresisPoint`",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "stages[].hysteresis.record_electrical"
+      },
+      {
+        "python": "StudyStagesBuilder.add_hysteresis_sweep.per_layer_magnetization",
+        "type": "bool",
+        "default": "False",
+        "si_unit": "1",
+        "validation": "Boolean; records per-layer $\\langle\\mathbf{m}_l\\rangle(H)$ columns",
+        "meaning": "Separates SAF spin-flop from free-layer expulsion",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "stages[].hysteresis.per_layer_magnetization"
+      },
+      {
+        "python": "StudyStagesBuilder.add_iv_sweep.stop_on_breakdown_ratio",
+        "type": "float",
+        "default": "1.0",
+        "si_unit": "1",
+        "validation": "Strictly positive finite float; aborts when $\\eta_{\\mathrm{bd}}$ exceeds cutoff",
+        "meaning": "Dielectric breakdown safety stop ratio matching INL Fig. 20",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "stages[].iv_sweep.stop_on_breakdown_ratio"
+      },
+      {
+        "python": "StudyStagesBuilder.add_rf_frequency_sweep.frequencies_hz",
+        "type": "Sequence[float]",
+        "default": "required",
+        "si_unit": "\\mathrm{Hz}",
+        "validation": "Non-empty sequence of strictly positive finite frequencies",
+        "meaning": "Carrier frequency grid for spin-diode rectification sweeps",
+        "backend_support": "Planned M1 FDM CPU/GPU, M2 FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "stages[].rf_frequency_sweep.frequencies_hz"
+      },
+      {
+        "python": "fm.fields.voronoi.grain_size",
+        "type": "float",
+        "default": "required",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Strictly positive finite float; `ValueError` if $\\le 0$",
+        "meaning": "Mean lateral polycrystalline Voronoi grain diameter $D_g$",
+        "backend_support": "Planned M3 FDM/FEM CPU/GPU (`unsupported` today)",
+        "problem_ir": "material_parameter_fields[].voronoi.grain_size"
+      },
+      {
+        "python": "compute_core_local_energy.aperture_radius",
+        "type": "float",
+        "default": "16.0e-9",
+        "si_unit": "\\mathrm{m}",
+        "validation": "Strictly positive finite float; default $16\\;\\mathrm{nm}$ (INL Fig. 32)",
+        "meaning": "Moving cylindrical aperture radius $r_{\\mathrm{ap}}$ around tracked core $\\mathbf{X}_c$",
+        "backend_support": "Planned M3 online observable + offline Python helper",
+        "problem_ir": "observables.vortex_core_local_energy.aperture_radius"
+      },
+      {
+        "python": "compute_spatial_fft_mode_map.window",
+        "type": "str",
+        "default": "\"hann\"",
+        "si_unit": "1",
+        "validation": "Enum in `{\"hann\", \"hamming\", \"blackman\", \"rectangular\"}`",
+        "meaning": "Temporal taper window for 2D spatial FFT eigenmode maps",
+        "backend_support": "Offline Python analysis consuming Zarr from all 4 lanes",
+        "problem_ir": "analysis.spatial_fft.window"
+      }
+    ]
+  }
+}

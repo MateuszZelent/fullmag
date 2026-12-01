@@ -495,7 +495,6 @@ fn execute_resident_projected_gradient_bb(
             {
                 for _ in 0..2 {
                     let fresh = evaluate_resident_bb(backend, &mut packed)?;
-                    current_eval = fresh;
                     if torque_confirmation.observe(
                         control,
                         energy_plateau.range(),
@@ -627,7 +626,6 @@ fn execute_resident_projected_gradient_bb(
                 {
                     for _ in 0..2 {
                         let fresh = evaluate_resident_bb(backend, &mut packed)?;
-                        current_eval = fresh;
                         if torque_confirmation.observe(
                             control,
                             energy_plateau.range(),
@@ -841,7 +839,7 @@ pub(crate) fn execute_direct_minimizer(
                         current_stats.step,
                         current_stats.time,
                         config_revision,
-                        None,
+                        Some(&state.magnetization),
                     ) {
                         Ok(mut fields) => {
                             super::execute::mark_full_fields_materialized(
@@ -879,12 +877,17 @@ pub(crate) fn execute_direct_minimizer(
                 } else {
                     scheduler_cached_preview_fields
                 };
+                let magnetization = if heavy_payload_due {
+                    Some(flatten_vectors(&state.magnetization))
+                } else {
+                    None
+                };
                 let action = (live.on_step)(StepUpdate {
                     coupled_checkpoint: None,
                     stats: current_stats.clone(),
                     grid: live.grid,
                     fem_mesh_generation_id: None,
-                    magnetization: Some(flatten_vectors(&state.magnetization)),
+                    magnetization,
                     preview_field,
                     cached_preview_fields,
                     hysteresis_field_m_t: None,
@@ -994,8 +997,9 @@ pub(crate) fn execute_direct_minimizer(
                     initial_trial_step_size * 0.5_f64.powi(trial_evaluations as i32);
                 trial_evaluations = trial_evaluations.saturating_add(1);
                 backend.upload_magnetization(trial)?;
-                let mut stats = backend.snapshot_step_stats(plan.grid.cells)?;
-                ensure_single_object_scalars(&mut stats, "free");
+                // Trial magnetization is already on host; query native scalar
+                // energies directly without triggering a full `copy_m` D2H.
+                let stats = backend.snapshot_step_stats_scalars_only()?;
                 last_trial_energy_j = stats.e_total;
                 last_trial_step_size = step_size;
                 Ok::<_, RunError>(DirectMinimizerTrialEvaluation {
@@ -1057,7 +1061,7 @@ pub(crate) fn execute_direct_minimizer(
         state.energy_j = trial_stats.e_total;
         state.accepted_steps += 1;
 
-        let mut accepted_stats = trial_stats.clone();
+        let mut accepted_stats = trial_stats;
         let torque_apm = apply_direct_minimizer_step_metrics(
             &mut accepted_stats,
             state.accepted_steps,
@@ -1067,12 +1071,13 @@ pub(crate) fn execute_direct_minimizer(
             plan.active_mask.as_deref(),
             plan.material.ms_field.as_deref(),
         );
-        ensure_single_object_scalars(&mut accepted_stats, "free");
+        accepted_stats.per_object_scalars = single_object_scalars("free", &accepted_stats);
         let scalar_metrics = accepted_stats
             .per_object_scalars
             .entry("free".to_string())
             .or_default();
         let evaluation_counts = snapshot_trial_evaluation_counts(energy_evaluations);
+        scalar_metrics.insert("accepted_step_m_per_A".to_string(), trial_lambda);
         scalar_metrics.insert(
             "line_search_backtracks".to_string(),
             f64::from(line_search_backtracks),
@@ -1115,4 +1120,134 @@ pub(crate) fn execute_direct_minimizer(
         torque_confirmed,
         numerical_stagnation,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nonlinear_cg_hot_loop_avoids_copy_m_on_trials_and_gates_live_magnetization() {
+        let source = include_str!("direct_minimizer.rs");
+        let prod = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source before tests");
+        let ncg = prod
+            .split("pub(crate) fn execute_direct_minimizer(")
+            .nth(1)
+            .expect("execute_direct_minimizer body");
+
+        assert!(
+            ncg.contains("backend.snapshot_step_stats_scalars_only()?"),
+            "NCG line-search trial must read scalar stats without copy_m D2H"
+        );
+        assert!(
+            !ncg.contains("backend.snapshot_step_stats("),
+            "NCG hot loop must not invoke full copy_m snapshot_step_stats"
+        );
+        assert!(
+            ncg.contains("let magnetization = if heavy_payload_due {\n                    Some(flatten_vectors(&state.magnetization))\n                } else {\n                    None\n                };"),
+            "NCG live StepUpdate must gate magnetization flattening on heavy_payload_due"
+        );
+        assert!(
+            !ncg.contains("magnetization: Some(flatten_vectors(&state.magnetization))"),
+            "NCG live StepUpdate must not unconditionally clone/flatten magnetization every iteration"
+        );
+    }
+
+    #[test]
+    fn cuda_nonlinear_cg_converges_and_gates_live_magnetization_cadence() {
+        if !crate::fdm::gpu::cuda::native::is_cuda_available() {
+            return;
+        }
+        let mut plan = FdmPlanIR {
+            grid: fullmag_ir::GridDimensions { cells: [4, 4, 1] },
+            cell_size: [4.0e-9, 4.0e-9, 4.0e-9],
+            precision: ExecutionPrecision::Double,
+            enable_exchange: true,
+            enable_demag: false,
+            external_field: Some([1.0e5, 0.0, 0.0]),
+            initial_magnetization: vec![[0.6, 0.8, 0.0]; 16],
+            relaxation: Some(RelaxationControlIR {
+                algorithm: fullmag_ir::RelaxationAlgorithmIR::NonlinearCg,
+                stop: fullmag_ir::RelaxStopIR {
+                    torque_tolerance_apm: Some(1.0e-2),
+                    energy_tolerance_j: None,
+                    max_steps: Some(32),
+                    max_relaxation_time_s: None,
+                },
+            }),
+            ..FdmPlanIR::default()
+        };
+        plan.material.saturation_magnetisation = 8.0e5;
+        plan.material.exchange_stiffness = 1.3e-11;
+        plan.material.damping = 0.5;
+        plan.gyromagnetic_ratio = 2.211e5;
+
+        let display_selection = || crate::interactive::DisplaySelectionState::default();
+        let mut live_updates: Vec<(u64, bool)> = Vec::new();
+        let mut on_step = |update: StepUpdate| {
+            if !update.terminal_field_snapshot {
+                live_updates.push((update.stats.step, update.magnetization.is_some()));
+            }
+            StepAction::Continue
+        };
+        let live = LiveStepConsumer {
+            grid: plan.grid.cells,
+            field_cadence: crate::LiveFieldCadence::every_n_steps(4),
+            initial_snapshot: false,
+            display_selection: Some(&display_selection),
+            interrupt_requested: None,
+            on_step: &mut on_step,
+        };
+        let run = crate::fdm::gpu::cuda::execute::execute_cuda_fdm(
+            fullmag_ir::BackendTarget::Fdm,
+            "gpu",
+            fullmag_ir::ExecutionMode::Extended,
+            &plan,
+            1.0e-9,
+            &[],
+            Some(live),
+            None,
+            None,
+        )
+        .expect("CUDA FDM NCG relaxation should succeed");
+
+        assert!(!run.result.steps.is_empty());
+        let last = run.result.steps.last().expect("final NCG step");
+        assert!(last.e_total.is_finite());
+        assert!(last.mx > 0.99, "NCG must align m with +x H_ext, got mx={}", last.mx);
+        let free_scalars = last
+            .per_object_scalars
+            .get("free")
+            .expect("accepted NCG step must populate free object scalars");
+        assert!(free_scalars.contains_key("e_total"));
+        assert!(free_scalars.contains_key("accepted_step_m_per_A"));
+        assert!(free_scalars.contains_key("energy_evaluations"));
+
+        // Non-cadence steps (and step 0, matching ProjectedGradientBb) must not
+        // clone/flatten magnetization into live updates.
+        assert!(
+            !live_updates.is_empty(),
+            "NCG must emit live updates during relaxation"
+        );
+        assert!(
+            live_updates
+                .iter()
+                .all(|&(step, has_m)| has_m == (step > 0 && step % 4 == 0)),
+            "NCG live magnetization must obey every_n_steps(4) cadence (step > 0), got {:?}",
+            live_updates
+        );
+        assert!(
+            live_updates.iter().any(|&(step, has_m)| step > 0 && !has_m),
+            "NCG must skip live magnetization cloning on non-cadence steps, got {:?}",
+            live_updates
+        );
+        assert!(
+            live_updates.iter().any(|&(_, has_m)| has_m),
+            "NCG must still publish live magnetization on cadence steps, got {:?}",
+            live_updates
+        );
+    }
 }

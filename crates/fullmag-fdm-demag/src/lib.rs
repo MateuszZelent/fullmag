@@ -37,12 +37,14 @@ pub use multiply::{
 };
 pub use self_kernel::{
     compute_exact_self_kernel, compute_exact_self_kernel_2d, compute_exact_self_kernel_2d_f32,
-    compute_exact_self_kernel_f32,
+    compute_exact_self_kernel_f32, compute_exact_self_kernel_smooth,
+    compute_exact_self_kernel_smooth_f32,
 };
 pub use shifted_kernel::{
     compute_shifted_kernel, compute_shifted_kernel_f32, compute_shifted_kernel_irregular,
-    compute_shifted_kernel_pair, compute_shifted_kernel_pair_f32, try_compute_periodic_xy_kernel,
-    try_compute_shifted_kernel_pair,
+    compute_shifted_kernel_pair, compute_shifted_kernel_pair_f32, compute_shifted_kernel_smooth,
+    compute_shifted_kernel_smooth_f32, try_compute_periodic_xy_kernel,
+    try_compute_periodic_xy_kernel_smooth, try_compute_shifted_kernel_pair,
 };
 pub use transfer::{
     pull_h, pull_h_f32, pull_h_f32_with_boundary_policy, pull_h_with_boundary_policy, push_m,
@@ -56,5 +58,7 @@ pub use types::{
 
 pub use newell::{
     cell_pair_tensor, compute_cell_pair_tensor, compute_newell_kernels_shifted_irregular,
-    compute_newell_kernels_shifted_pair, try_compute_newell_kernels_shifted_pair, NewellKernels,
+    compute_newell_kernels_shifted_pair, compute_newell_kernels_shifted_smooth,
+    compute_newell_kernels_smooth, next_smooth_235, padded_fft_axis_smooth, padded_fft_z_smooth,
+    try_compute_newell_kernels_shifted_pair, NewellKernels,
 };

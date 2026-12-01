@@ -580,11 +580,65 @@ fn split_kernel_plane_regions_mut(
     values: &mut [f64],
     plane_len: usize,
     nz: usize,
+    pz: usize,
 ) -> (&mut [f64], &mut [f64], &mut [f64]) {
+    let gap_planes = pz - (2 * nz - 1);
     let (zero_plane, after_zero_plane) = values.split_at_mut(plane_len);
-    let (positive_planes, from_midplane) = after_zero_plane.split_at_mut((nz - 1) * plane_len);
-    let (_, negative_planes) = from_midplane.split_at_mut(plane_len);
+    let (positive_planes, from_gap) = after_zero_plane.split_at_mut((nz - 1) * plane_len);
+    let (_, negative_planes) = from_gap.split_at_mut(gap_planes * plane_len);
     (zero_plane, positive_planes, negative_planes)
+}
+
+/// Smallest 2/3/5-smooth integer `>= min_len` (returns `1` for `min_len <= 1`).
+pub fn next_smooth_235(min_len: usize) -> usize {
+    if min_len <= 1 {
+        return 1;
+    }
+    let mut best = usize::MAX;
+    let mut p5 = 1usize;
+    while p5 < best {
+        let mut p35 = p5;
+        while p35 < best {
+            let mut candidate = p35;
+            while candidate < min_len {
+                match candidate.checked_mul(2) {
+                    Some(next) => candidate = next,
+                    None => break,
+                }
+            }
+            if candidate >= min_len && candidate < best {
+                best = candidate;
+            }
+            match p35.checked_mul(3) {
+                Some(next) => p35 = next,
+                None => break,
+            }
+        }
+        match p5.checked_mul(5) {
+            Some(next) => p5 = next,
+            None => break,
+        }
+    }
+    best
+}
+
+/// Padded open-boundary FFT length along X/Y rounded up to an even 2/3/5-smooth
+/// size (`>= 2*n`). Keeping the fastest axis even enables cuFFT's half-size
+/// even-length R2C/C2R kernel while remaining `2*n` for all already-smooth `n`.
+pub fn padded_fft_axis_smooth(n: usize) -> usize {
+    let base = next_smooth_235(n.max(1));
+    base.checked_mul(2)
+        .expect("padded_fft_axis_smooth length overflow")
+}
+
+/// Padded open-boundary FFT length along Z: `1` for 2D thin films (`nz == 1`)
+/// and an even 2/3/5-smooth size `>= 2*nz` for `nz > 1`.
+pub fn padded_fft_z_smooth(nz: usize) -> usize {
+    if nz <= 1 {
+        1
+    } else {
+        padded_fft_axis_smooth(nz)
+    }
 }
 
 /// Compute the six Newell demagnetization tensor components on the zero-padded
@@ -601,9 +655,53 @@ pub fn compute_newell_kernels(
     dy: f64,
     dz: f64,
 ) -> NewellKernels {
-    let px = 2 * nx;
-    let py = 2 * ny;
-    let pz = 2 * nz;
+    compute_newell_kernels_with_fft_shape(nx, ny, nz, dx, dy, dz, 2 * nx, 2 * ny, 2 * nz)
+}
+
+/// Compute the six Newell demagnetization tensor components on a 2/3/5-smooth
+/// zero-padded FFT grid with `pz = 1` when `nz == 1`.
+pub fn compute_newell_kernels_smooth(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> NewellKernels {
+    compute_newell_kernels_with_fft_shape(
+        nx,
+        ny,
+        nz,
+        dx,
+        dy,
+        dz,
+        padded_fft_axis_smooth(nx),
+        padded_fft_axis_smooth(ny),
+        padded_fft_z_smooth(nz),
+    )
+}
+
+/// Compute the six Newell demagnetization tensor components on an explicit
+/// zero-padded `(px, py, pz)` grid (`px >= 2*nx - 1`, `py >= 2*ny - 1`, and
+/// `pz == 1` when `nz == 1` or `pz >= 2*nz - 1` when `nz > 1`).
+pub fn compute_newell_kernels_with_fft_shape(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    px: usize,
+    py: usize,
+    pz: usize,
+) -> NewellKernels {
+    let min_px = if nx <= 1 { 1 } else { 2 * nx - 1 };
+    let min_py = if ny <= 1 { 1 } else { 2 * ny - 1 };
+    let min_pz = if nz <= 1 { 1 } else { 2 * nz - 1 };
+    assert!(
+        px >= min_px && py >= min_py && pz >= min_pz,
+        "Newell padded FFT shape ({px}, {py}, {pz}) is smaller than linear convolution minimum ({min_px}, {min_py}, {min_pz}) for grid ({nx}, {ny}, {nz})"
+    );
     let padded_len = px * py * pz;
 
     // Step 1: Precompute f and g values on the extended grid.
@@ -858,17 +956,17 @@ pub fn compute_newell_kernels(
 
         if nz > 1 && plane_len > 0 {
             let (xx_zero, xx_positive, xx_negative) =
-                split_kernel_plane_regions_mut(&mut n_xx, plane_len, nz);
+                split_kernel_plane_regions_mut(&mut n_xx, plane_len, nz, pz);
             let (yy_zero, yy_positive, yy_negative) =
-                split_kernel_plane_regions_mut(&mut n_yy, plane_len, nz);
+                split_kernel_plane_regions_mut(&mut n_yy, plane_len, nz, pz);
             let (zz_zero, zz_positive, zz_negative) =
-                split_kernel_plane_regions_mut(&mut n_zz, plane_len, nz);
+                split_kernel_plane_regions_mut(&mut n_zz, plane_len, nz, pz);
             let (xy_zero, xy_positive, xy_negative) =
-                split_kernel_plane_regions_mut(&mut n_xy, plane_len, nz);
+                split_kernel_plane_regions_mut(&mut n_xy, plane_len, nz, pz);
             let (xz_zero, xz_positive, xz_negative) =
-                split_kernel_plane_regions_mut(&mut n_xz, plane_len, nz);
+                split_kernel_plane_regions_mut(&mut n_xz, plane_len, nz, pz);
             let (yz_zero, yz_positive, yz_negative) =
-                split_kernel_plane_regions_mut(&mut n_yz, plane_len, nz);
+                split_kernel_plane_regions_mut(&mut n_yz, plane_len, nz, pz);
             let mut zero_plane = KernelPlaneMut {
                 n_xx: xx_zero,
                 n_yy: yy_zero,
@@ -974,13 +1072,69 @@ pub fn compute_newell_kernels_shifted(
     dz: f64,
     z_offset: f64,
 ) -> NewellKernels {
+    compute_newell_kernels_shifted_with_fft_shape(
+        nx,
+        ny,
+        nz,
+        dx,
+        dy,
+        dz,
+        z_offset,
+        2 * nx,
+        2 * ny,
+        2 * nz,
+    )
+}
+
+/// Compute shifted Newell kernels on a 2/3/5-smooth FFT grid with `pz = 1`
+/// when `nz == 1`.
+pub fn compute_newell_kernels_shifted_smooth(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    z_offset: f64,
+) -> NewellKernels {
+    compute_newell_kernels_shifted_with_fft_shape(
+        nx,
+        ny,
+        nz,
+        dx,
+        dy,
+        dz,
+        z_offset,
+        padded_fft_axis_smooth(nx),
+        padded_fft_axis_smooth(ny),
+        padded_fft_z_smooth(nz),
+    )
+}
+
+/// Compute shifted Newell kernels on an explicit zero-padded `(px, py, pz)` grid.
+pub fn compute_newell_kernels_shifted_with_fft_shape(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    z_offset: f64,
+    px: usize,
+    py: usize,
+    pz: usize,
+) -> NewellKernels {
     if z_offset == 0.0 {
-        return compute_newell_kernels(nx, ny, nz, dx, dy, dz);
+        return compute_newell_kernels_with_fft_shape(nx, ny, nz, dx, dy, dz, px, py, pz);
     }
 
-    let px = 2 * nx;
-    let py = 2 * ny;
-    let pz = 2 * nz;
+    let min_px = if nx <= 1 { 1 } else { 2 * nx - 1 };
+    let min_py = if ny <= 1 { 1 } else { 2 * ny - 1 };
+    let min_pz = if nz <= 1 { 1 } else { 2 * nz - 1 };
+    assert!(
+        px >= min_px && py >= min_py && pz >= min_pz,
+        "Shifted Newell padded FFT shape ({px}, {py}, {pz}) is smaller than linear convolution minimum ({min_px}, {min_py}, {min_pz}) for grid ({nx}, {ny}, {nz})"
+    );
     let padded_len = px * py * pz;
 
     let nx_dist = nx.min(ASYMPTOTIC_DISTANCE);
@@ -1309,11 +1463,37 @@ pub fn try_compute_newell_kernels_shifted_pair(
 }
 
 /// Fold a finite XY image rectangle directly into the circular lateral grid.
-pub(crate) fn try_compute_periodic_xy_newell_kernels(
+/// Build centered real-space XY image sums with the standard open-Z padding.
+pub fn try_compute_periodic_xy_newell_kernels(
     [nx, ny, nz]: [usize; 3],
     cell_size: [f64; 3],
     z_shift: f64,
     images: [u32; 2],
+) -> Result<NewellKernels, KernelBuildError> {
+    let pz = nz.checked_mul(2).ok_or_else(|| KernelBuildError::UnsupportedGeometry {
+        reason: "periodic XY kernel storage size overflows addressable memory".to_string(),
+    })?;
+    try_compute_periodic_xy_newell_kernels_with_pz([nx, ny, nz], cell_size, z_shift, images, pz)
+}
+
+/// Fold a finite XY image rectangle directly into the circular lateral grid
+/// using `pz = 1` when `nz == 1` and a 2/3/5-smooth `pz >= 2*nz` when `nz > 1`.
+pub(crate) fn try_compute_periodic_xy_newell_kernels_smooth(
+    [nx, ny, nz]: [usize; 3],
+    cell_size: [f64; 3],
+    z_shift: f64,
+    images: [u32; 2],
+) -> Result<NewellKernels, KernelBuildError> {
+    let pz = padded_fft_z_smooth(nz);
+    try_compute_periodic_xy_newell_kernels_with_pz([nx, ny, nz], cell_size, z_shift, images, pz)
+}
+
+fn try_compute_periodic_xy_newell_kernels_with_pz(
+    [nx, ny, nz]: [usize; 3],
+    cell_size: [f64; 3],
+    z_shift: f64,
+    images: [u32; 2],
+    pz: usize,
 ) -> Result<NewellKernels, KernelBuildError> {
     validate_shifted_pair_inputs(nx, ny, nz, cell_size, cell_size, [0.0, 0.0, z_shift])?;
 
@@ -1331,7 +1511,14 @@ pub(crate) fn try_compute_periodic_xy_newell_kernels(
     let storage_overflow = || KernelBuildError::UnsupportedGeometry {
         reason: "periodic XY kernel storage size overflows addressable memory".to_string(),
     };
-    let pz = nz.checked_mul(2).ok_or_else(storage_overflow)?;
+    let min_pz = if nz <= 1 { 1 } else { 2 * nz - 1 };
+    if pz < min_pz {
+        return Err(KernelBuildError::UnsupportedGeometry {
+            reason: format!(
+                "periodic XY kernel z padding {pz} is smaller than open-Z minimum {min_pz}"
+            ),
+        });
+    }
     let plane_len = nx.checked_mul(ny).ok_or_else(storage_overflow)?;
     let len = plane_len.checked_mul(pz).ok_or_else(storage_overflow)?;
     // The public builder materializes all six complex FFT components.
@@ -1359,10 +1546,11 @@ pub(crate) fn try_compute_periodic_xy_newell_kernels(
     let mut n_xz = vec![0.0; len];
     let mut n_yz = vec![0.0; len];
 
+    let neg_z_start = pz - (nz - 1);
     let fill_plane = |iz: usize, plane: KernelPlaneMut<'_>| {
-        // Open Z keeps its unused Nyquist plane zero. For a self kernel
+        // Open Z keeps unused zero-gap planes zero. For a self kernel
         // the negative Z lags can be filled by reflection after the sum.
-        if iz == nz || (z_shift == 0.0 && iz > nz) {
+        if iz >= nz && (iz < neg_z_start || z_shift == 0.0) {
             return;
         }
         let z_lag = if iz < nz {
@@ -1453,7 +1641,8 @@ pub(crate) fn try_compute_periodic_xy_newell_kernels(
         );
     }
 
-    if z_shift == 0.0 {
+    if z_shift == 0.0 && nz > 1 {
+        let gap_planes = pz - (2 * nz - 1);
         for (component, sign) in [
             (&mut n_xx, 1.0),
             (&mut n_yy, 1.0),
@@ -1462,11 +1651,12 @@ pub(crate) fn try_compute_periodic_xy_newell_kernels(
             (&mut n_xz, -1.0),
             (&mut n_yz, -1.0),
         ] {
-            let (positive, negative) = component.split_at_mut(nz * plane_len);
+            let (positive, rest) = component.split_at_mut(nz * plane_len);
+            let (_, negative) = rest.split_at_mut(gap_planes * plane_len);
             for (src, dst) in positive
                 .chunks_exact(plane_len)
                 .skip(1)
-                .zip(negative.chunks_exact_mut(plane_len).skip(1).rev())
+                .zip(negative.chunks_exact_mut(plane_len).rev())
             {
                 for (src, dst) in src.iter().zip(dst) {
                     *dst = sign * src;

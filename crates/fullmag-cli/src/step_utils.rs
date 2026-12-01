@@ -912,14 +912,32 @@ pub(crate) fn snapshot_step_update_from_stats(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn materialize_script_stages(
+    config: ScriptExecutionConfig,
+) -> Result<Vec<ResolvedScriptStage>> {
+    materialize_script_stages_for_mode(config, false)
+}
+
+pub(crate) fn materialize_script_stages_for_mode(
     mut config: ScriptExecutionConfig,
+    checkpoint_only: bool,
 ) -> Result<Vec<ResolvedScriptStage>> {
     crate::python_bridge::bind_script_execution_profiles(&mut config, &[])?;
-    materialize_script_stages_with_output_policy(
-        config,
-        fullmag_runner::project_storage::configure_project_autosave,
-    )
+    let output_policy: fullmag_application::script_stage_materialization::StageOutputPolicy = if checkpoint_only {
+        skip_implicit_project_autosave
+    } else {
+        fullmag_runner::project_storage::configure_project_autosave
+    };
+    materialize_script_stages_with_output_policy(config, output_policy)
+}
+
+fn skip_implicit_project_autosave(
+    _problem: &mut ProblemIR,
+    _format: fullmag_ir::OutputDataFormatIR,
+    _until_seconds: f64,
+) -> std::result::Result<(), String> {
+    Ok(())
 }
 
 pub(crate) fn requires_antenna_lead_materialization(config: &ScriptExecutionConfig) -> bool {
@@ -1744,7 +1762,10 @@ pub(crate) fn build_interactive_command_stage(
                 | fullmag_ir::StudyIR::AntennaFieldSolve { .. }
                 | fullmag_ir::StudyIR::Eigenmodes { .. }
                 | fullmag_ir::StudyIR::FrequencyResponse { .. }
-                | fullmag_ir::StudyIR::Hysteresis { .. } => {
+                | fullmag_ir::StudyIR::Hysteresis { .. }
+                | fullmag_ir::StudyIR::IvSweep { .. }
+                | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+                | fullmag_ir::StudyIR::RfFrequencySweep { .. } => {
                     anyhow::bail!("interactive 'solve' is not supported for this study kind")
                 }
             };
@@ -3448,6 +3469,30 @@ mod tests {
             } if integrator == "rk45" && (*fixed_timestep - 2e-13).abs() < 1e-24
         ));
         assert!(stages[1].until_seconds.is_infinite());
+    }
+
+    #[test]
+    fn checkpoint_only_materialization_skips_implicit_project_autosave() {
+        let mut ir = sample_problem_ir();
+        ir.problem_meta.runtime_metadata.insert(
+            "output_storage".to_string(),
+            serde_json::to_value(fullmag_ir::OutputStorageIR::default()).unwrap(),
+        );
+        let config = ScriptExecutionConfig {
+            ir,
+            antenna_inventory: Default::default(),
+            shared_geometry_assets: None,
+            default_until_seconds: Some(1e-12),
+            study_pipeline: None,
+            stages: vec![],
+        };
+
+        let compact = materialize_script_stages_for_mode(config.clone(), true).unwrap();
+        assert!(compact[0].ir.study.sampling().stage_autosave.is_none());
+        assert!(compact[0].ir.study.sampling().table_autosave.is_none());
+
+        let regular = materialize_script_stages_for_mode(config, false).unwrap();
+        assert!(regular[0].ir.study.sampling().stage_autosave.is_some());
     }
 
     #[test]

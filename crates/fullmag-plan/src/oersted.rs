@@ -226,6 +226,24 @@ fn oersted_execution_enabled(problem: &ProblemIR, term_index: usize) -> Result<b
     }
 }
 
+/// True when the problem enables a dynamic `OerstedField(FromCurrentSolution)`
+/// term eligible for multilayer FDM MTJ transport superposition.
+pub(crate) fn problem_has_mtj_oersted_field(problem: &ProblemIR) -> Result<bool, PlanError> {
+    for (term_index, term) in problem.energy_terms.iter().enumerate() {
+        if matches!(
+            term,
+            EnergyTermIR::OerstedField {
+                model: OerstedFieldModelIR::FromCurrentSolution,
+                ..
+            }
+        ) && oersted_execution_enabled(problem, term_index)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Resolve a current-solution Oersted term whose current is produced by the
 /// steady/transient transport solver rather than authored as a prescribed
 /// density.  The planner returns a marker and the runtime derives the field

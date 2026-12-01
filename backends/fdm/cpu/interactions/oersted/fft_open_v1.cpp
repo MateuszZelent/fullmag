@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -13,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -189,27 +191,40 @@ struct FaceTopologyAnalysis {
     std::vector<bool> component_has_cycle;
 };
 
+struct PreflightTopologyCache {
+    std::string geometry_digest;
+    std::string conductor_mask_digest;
+    std::vector<std::uint64_t> labels;
+    std::size_t component_count = 0;
+    std::vector<std::uint64_t> component_ids;
+
+    std::string face_current_digest;
+    bool has_face_analysis = false;
+    FaceTopologyAnalysis face_topology;
+    double measured_divergence = 0.0;
+};
+
 FaceTopologyAnalysis analyze_face_topology(
     const Problem &problem,
     const std::vector<std::uint64_t> &labels,
-    std::size_t component_count) {
+    std::size_t component_count,
+    const std::vector<std::uint64_t> &component_ids) {
     FaceTopologyAnalysis analysis;
     analysis.component_exterior_current_a.assign(component_count, 0.0);
     analysis.component_has_nonzero_current.assign(component_count, false);
     analysis.component_has_cycle.assign(component_count, false);
-    std::vector<std::uint64_t> component_ids;
-    component_ids.reserve(component_count);
-    for (std::uint64_t label : labels) {
-        if (label != inactive_component_label &&
-            std::find(component_ids.begin(), component_ids.end(), label) ==
-                component_ids.end()) {
-            component_ids.push_back(label);
+    std::unordered_map<std::uint64_t, std::size_t> slot_map;
+    if (component_count > 1U) {
+        slot_map.reserve(component_count);
+        for (std::size_t i = 0; i < component_ids.size(); ++i) {
+            slot_map.emplace(component_ids[i], i);
         }
     }
-    const auto component_slot = [&component_ids](std::uint64_t label) {
-        return static_cast<std::size_t>(
-            std::find(component_ids.begin(), component_ids.end(), label) -
-            component_ids.begin());
+    const auto component_slot = [component_count, &slot_map](std::uint64_t label) -> std::size_t {
+        if (component_count <= 1U) {
+            return 0U;
+        }
+        return slot_map.at(label);
     };
     UnionFind current_graph(labels.size());
 
@@ -450,7 +465,8 @@ bool decode_internal_face(const Problem &problem,
     return false;
 }
 
-PreflightResult preflight(const Problem &problem) {
+PreflightResult preflight(const Problem &problem,
+                          PreflightTopologyCache &topo_cache) {
     bool cell_count_ok = false;
     const std::size_t cells = detail::checked_cell_count(problem.grid, cell_count_ok);
     if (!cell_count_ok || !finite_grid(problem.grid) ||
@@ -541,9 +557,33 @@ PreflightResult preflight(const Problem &problem) {
         return {Status::closure_failure, "certificate reports a failed closure gate"};
     }
 
-    std::size_t component_count = 0;
-    const auto labels =
-        compute_component_labels(problem.grid, problem.conductor_mask, component_count);
+    // Reuse cached 3-D BFS component labels whenever the cryptographically
+    // verified (geometry_digest, conductor_mask_digest) pair is unchanged.
+    if (topo_cache.geometry_digest != problem.geometry_digest ||
+        topo_cache.conductor_mask_digest != problem.conductor_mask_digest) {
+        std::size_t computed_count = 0;
+        auto computed_labels = compute_component_labels(
+            problem.grid, problem.conductor_mask, computed_count);
+        std::vector<std::uint64_t> computed_ids;
+        computed_ids.reserve(computed_count);
+        for (std::uint64_t label : computed_labels) {
+            if (label != inactive_component_label &&
+                std::find(computed_ids.begin(), computed_ids.end(), label) ==
+                    computed_ids.end()) {
+                computed_ids.push_back(label);
+            }
+        }
+        topo_cache.geometry_digest = problem.geometry_digest;
+        topo_cache.conductor_mask_digest = problem.conductor_mask_digest;
+        topo_cache.labels = std::move(computed_labels);
+        topo_cache.component_count = computed_count;
+        topo_cache.component_ids = std::move(computed_ids);
+        topo_cache.face_current_digest.clear();
+        topo_cache.has_face_analysis = false;
+    }
+    const auto &labels = topo_cache.labels;
+    const std::size_t component_count = topo_cache.component_count;
+    const auto &component_ids = topo_cache.component_ids;
     if (certificate.component_count != component_count ||
         certificate.component_labels != labels ||
         certificate.measured_component_exterior_current_a.size() != component_count ||
@@ -551,11 +591,22 @@ PreflightResult preflight(const Problem &problem) {
         return {Status::stale_certificate,
                 "certificate component labels or exterior-current vector are stale"};
     }
-    const auto topology = analyze_face_topology(problem, labels, component_count);
+    if (!topo_cache.has_face_analysis ||
+        topo_cache.face_current_digest != problem.face_current_digest) {
+        topo_cache.face_topology = analyze_face_topology(
+            problem, labels, component_count, component_ids);
+        topo_cache.measured_divergence =
+            (topo_cache.face_topology.status == Status::ok)
+                ? max_abs_divergence(problem)
+                : 0.0;
+        topo_cache.face_current_digest = problem.face_current_digest;
+        topo_cache.has_face_analysis = true;
+    }
+    const auto &topology = topo_cache.face_topology;
     if (topology.status != Status::ok) {
         return {topology.status, topology.message};
     }
-    const double measured_divergence = max_abs_divergence(problem);
+    const double measured_divergence = topo_cache.measured_divergence;
     if (measured_divergence > certificate.divergence_tolerance_a_per_m3) {
         return {Status::closure_failure,
                 "oriented finite-volume divergence exceeds certificate tolerance"};
@@ -605,15 +656,6 @@ PreflightResult preflight(const Problem &problem) {
                         "every driven component requires exactly one explicit source_cut"};
             }
 
-            std::vector<std::uint64_t> component_ids;
-            component_ids.reserve(component_count);
-            for (std::uint64_t label : labels) {
-                if (label != inactive_component_label &&
-                    std::find(component_ids.begin(), component_ids.end(), label) ==
-                        component_ids.end()) {
-                    component_ids.push_back(label);
-                }
-            }
             std::vector<bool> covered(component_count, false);
             std::vector<std::string_view> stable_ids;
             std::vector<std::string_view> drive_ids;
@@ -755,7 +797,7 @@ class FftWorkspace {
           px_(padded_[0]), py_(padded_[1]), pz_(padded_[2]),
           padded_cells_(px_ * py_ * pz_), reduced_x_(px_ / 2U + 1U),
           reduced_cells_(reduced_x_ * py_ * pz_), plan_(px_, py_, pz_),
-          full_buffer_(padded_cells_) {
+          physical_scalar_buffer_(grid_.nx * grid_.ny * grid_.nz) {
         for (auto &spectrum : kernel_spectrum_) {
             spectrum.resize(reduced_cells_);
         }
@@ -778,23 +820,28 @@ class FftWorkspace {
         }
         full_field.resize(physical_cells);
         published_field.resize(physical_cells);
-        std::fill(full_field.begin(), full_field.end(), Vector3{});
-        std::fill(published_field.begin(), published_field.end(), Vector3{});
+        const std::size_t stride_y = grid_.nx;
+        const std::size_t stride_z = grid_.nx * grid_.ny;
+
+        // Forward 3-D R2C FFTs of the three current components, skipping all
+        // zero-padded rows/slices outside the physical [nz][ny][nx] box.
         for (std::size_t component = 0; component < 3; ++component) {
-            std::fill(full_buffer_.begin(), full_buffer_.end(), detail::Complex{});
-            for (std::size_t z = 0; z < grid_.nz; ++z) {
-                for (std::size_t y = 0; y < grid_.ny; ++y) {
-                    for (std::size_t x = 0; x < grid_.nx; ++x) {
-                        const std::size_t physical = detail::cell_index(grid_, x, y, z);
-                        full_buffer_[full_index(x, y, z)] =
-                            detail::Complex(cell_current[physical][component], 0.0);
-                    }
-                }
+            for (std::size_t i = 0; i < physical_cells; ++i) {
+                physical_scalar_buffer_[i] = cell_current[i][component];
             }
-            plan_.transform(full_buffer_, false);
-            copy_full_to_reduced(full_buffer_, current_spectrum_[component]);
+            plan_.forward_r2c(physical_scalar_buffer_.data(),
+                              stride_y,
+                              stride_z,
+                              grid_.nx,
+                              grid_.ny,
+                              grid_.nz,
+                              current_spectrum_[component].data());
         }
 
+        // Spectral Biot-Savart cross product: H_hat = J_hat x K_hat
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
         for (std::size_t index = 0; index < reduced_cells_; ++index) {
             const auto &jx = current_spectrum_[0][index];
             const auto &jy = current_spectrum_[1][index];
@@ -807,32 +854,26 @@ class FftWorkspace {
             field_spectrum_[2][index] = jx * ky - jy * kx;
         }
 
+        // Inverse 3-D C2R FFTs, evaluating only the physical [nz][ny][nx] crop.
         const double normalization = 1.0 / static_cast<double>(padded_cells_);
         for (std::size_t component = 0; component < 3; ++component) {
-            reconstruct_full_from_reduced(field_spectrum_[component], full_buffer_);
-            plan_.transform(full_buffer_, true);
-            for (std::size_t z = 0; z < grid_.nz; ++z) {
-                for (std::size_t y = 0; y < grid_.ny; ++y) {
-                    for (std::size_t x = 0; x < grid_.nx; ++x) {
-                        const std::size_t physical = detail::cell_index(grid_, x, y, z);
-                        const detail::Complex value =
-                            full_buffer_[full_index(x, y, z)] * normalization;
-                        const double imaginary_budget =
-                            4096.0 * std::numeric_limits<double>::epsilon() *
-                            std::max(1.0, std::abs(value.real()));
-                        if (!std::isfinite(value.real()) || !std::isfinite(value.imag()) ||
-                            std::abs(value.imag()) > imaginary_budget) {
-                            throw std::runtime_error(
-                                "inverse Oersted FFT is non-finite or non-real");
-                        }
-                        full_field[physical][component] = value.real();
-                    }
-                }
+            plan_.inverse_c2r(field_spectrum_[component].data(),
+                              grid_.nx,
+                              grid_.ny,
+                              grid_.nz,
+                              normalization,
+                              physical_scalar_buffer_.data(),
+                              stride_y,
+                              stride_z);
+            for (std::size_t i = 0; i < physical_cells; ++i) {
+                full_field[i][component] = physical_scalar_buffer_[i];
             }
         }
         for (std::size_t physical = 0; physical < physical_cells; ++physical) {
             if (target_mask[physical] != 0U) {
                 published_field[physical] = full_field[physical];
+            } else {
+                published_field[physical] = Vector3{};
             }
         }
     }
@@ -852,19 +893,6 @@ class FftWorkspace {
         return (z * py_ + y) * reduced_x_ + x;
     }
 
-    static std::ptrdiff_t displacement(std::size_t q,
-                                       std::size_t physical,
-                                       std::size_t padded) noexcept {
-        if (q < physical) {
-            return static_cast<std::ptrdiff_t>(q);
-        }
-        if (q == physical) {
-            return 0;
-        }
-        return static_cast<std::ptrdiff_t>(q) -
-               static_cast<std::ptrdiff_t>(padded);
-    }
-
     bool is_full_self_conjugate(std::size_t x,
                                 std::size_t y,
                                 std::size_t z) const noexcept {
@@ -873,63 +901,85 @@ class FftWorkspace {
                (z == 0 || z == pz_ / 2U);
     }
 
-    void copy_full_to_reduced(const std::vector<detail::Complex> &full,
-                              std::vector<detail::Complex> &reduced) const {
-        for (std::size_t z = 0; z < pz_; ++z) {
-            for (std::size_t y = 0; y < py_; ++y) {
-                for (std::size_t x = 0; x < reduced_x_; ++x) {
-                    reduced[reduced_index(x, y, z)] = full[full_index(x, y, z)];
-                }
-            }
-        }
-    }
-
-    void reconstruct_full_from_reduced(
-        const std::vector<detail::Complex> &reduced,
-        std::vector<detail::Complex> &full) const {
-        for (std::size_t z = 0; z < pz_; ++z) {
-            for (std::size_t y = 0; y < py_; ++y) {
-                for (std::size_t x = 0; x < px_; ++x) {
-                    if (x < reduced_x_) {
-                        full[full_index(x, y, z)] =
-                            reduced[reduced_index(x, y, z)];
-                    } else {
-                        const std::size_t mirror_x = px_ - x;
-                        const std::size_t mirror_y = (py_ - y) % py_;
-                        const std::size_t mirror_z = (pz_ - z) % pz_;
-                        full[full_index(x, y, z)] = std::conj(
-                            reduced[reduced_index(mirror_x, mirror_y, mirror_z)]);
-                    }
-                }
-            }
-        }
-    }
-
     void build_kernel_spectra() {
-        for (std::size_t component = 0; component < 3; ++component) {
-            std::fill(full_buffer_.begin(), full_buffer_.end(), detail::Complex{});
-            for (std::size_t z = 0; z < pz_; ++z) {
-                for (std::size_t y = 0; y < py_; ++y) {
-                    for (std::size_t x = 0; x < px_; ++x) {
-                        if (x == grid_.nx || y == grid_.ny || z == grid_.nz) {
-                            continue;
+        // Single-pass octant-symmetric kernel evaluation:
+        // Evaluate cell_integrated_kernel_m ONLY on the non-negative octant
+        // [0..nx-1] x [0..ny-1] x [0..nz-1] (eliminating both the 3x component
+        // redundancy and the 8x octant redundancy -> 24x fewer evaluations),
+        // then scatter to all 8 octants using exact Biot-Savart reflection parity:
+        //   K_x(±dx, ±dy, ±dz) = sign(dx) * K_x(|dx|, |dy|, |dz|)
+        //   K_y(±dx, ±dy, ±dz) = sign(dy) * K_y(|dx|, |dy|, |dz|)
+        //   K_z(±dx, ±dy, ±dz) = sign(dz) * K_z(|dx|, |dy|, |dz|)
+        // Padding indices [n, P - n] remain exact zero.
+        std::array<std::vector<double>, 3> real_kernels;
+        for (auto &buf : real_kernels) {
+            buf.assign(padded_cells_, 0.0);
+        }
+
+        std::atomic<bool> nonfinite_kernel{false};
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) schedule(static)
+#endif
+        for (std::size_t dz = 0; dz < grid_.nz; ++dz) {
+            for (std::size_t dy = 0; dy < grid_.ny; ++dy) {
+                for (std::size_t dx = 0; dx < grid_.nx; ++dx) {
+                    if (dx == 0U && dy == 0U && dz == 0U) {
+                        continue;
+                    }
+                    const Vector3 kernel = cell_integrated_kernel_m(
+                        grid_,
+                        {static_cast<std::ptrdiff_t>(dx),
+                         static_cast<std::ptrdiff_t>(dy),
+                         static_cast<std::ptrdiff_t>(dz)});
+                    if (!std::isfinite(kernel[0]) || !std::isfinite(kernel[1]) ||
+                        !std::isfinite(kernel[2])) {
+                        nonfinite_kernel.store(true, std::memory_order_relaxed);
+                        continue;
+                    }
+                    const std::size_t xs[2] = {dx, dx == 0U ? 0U : px_ - dx};
+                    const double sx[2] = {dx == 0U ? 0.0 : 1.0, -1.0};
+                    const std::size_t nx_imgs = (dx == 0U) ? 1U : 2U;
+
+                    const std::size_t ys[2] = {dy, dy == 0U ? 0U : py_ - dy};
+                    const double sy[2] = {dy == 0U ? 0.0 : 1.0, -1.0};
+                    const std::size_t ny_imgs = (dy == 0U) ? 1U : 2U;
+
+                    const std::size_t zs[2] = {dz, dz == 0U ? 0U : pz_ - dz};
+                    const double sz[2] = {dz == 0U ? 0.0 : 1.0, -1.0};
+                    const std::size_t nz_imgs = (dz == 0U) ? 1U : 2U;
+
+                    for (std::size_t iz = 0; iz < nz_imgs; ++iz) {
+                        for (std::size_t iy = 0; iy < ny_imgs; ++iy) {
+                            for (std::size_t ix = 0; ix < nx_imgs; ++ix) {
+                                const std::size_t idx =
+                                    full_index(xs[ix], ys[iy], zs[iz]);
+                                real_kernels[0][idx] = sx[ix] * kernel[0];
+                                real_kernels[1][idx] = sy[iy] * kernel[1];
+                                real_kernels[2][idx] = sz[iz] * kernel[2];
+                            }
                         }
-                        const auto kernel = cell_integrated_kernel_m(
-                            grid_,
-                            {displacement(x, grid_.nx, px_),
-                             displacement(y, grid_.ny, py_),
-                             displacement(z, grid_.nz, pz_)});
-                        if (!std::isfinite(kernel[component])) {
-                            throw std::runtime_error("non-finite Oersted kernel entry");
-                        }
-                        full_buffer_[full_index(x, y, z)] =
-                            detail::Complex(kernel[component], 0.0);
                     }
                 }
             }
-            plan_.transform(full_buffer_, false);
+        }
+        if (nonfinite_kernel.load(std::memory_order_relaxed)) {
+            throw std::runtime_error("non-finite Oersted kernel entry");
+        }
+
+        // Transform each real kernel directly into the reduced R2C spectrum,
+        // verify odd-real / Hermitian / self-conjugate-zero consistency, and
+        // enforce exact antisymmetric purely-imaginary representation.
+        for (std::size_t component = 0; component < 3; ++component) {
+            auto &spectrum = kernel_spectrum_[component];
+            plan_.forward_r2c(real_kernels[component].data(),
+                              px_,
+                              px_ * py_,
+                              px_,
+                              py_,
+                              pz_,
+                              spectrum.data());
             double spectral_scale = 0.0;
-            for (const detail::Complex &value : full_buffer_) {
+            for (const detail::Complex &value : spectrum) {
                 if (!std::isfinite(value.real()) || !std::isfinite(value.imag())) {
                     throw std::runtime_error(
                         "non-finite Oersted kernel spectrum");
@@ -940,15 +990,10 @@ class FftWorkspace {
                 8192.0 * std::numeric_limits<double>::epsilon() * spectral_scale;
             for (std::size_t z = 0; z < pz_; ++z) {
                 for (std::size_t y = 0; y < py_; ++y) {
-                    for (std::size_t x = 0; x < px_; ++x) {
+                    for (std::size_t x = 0; x < reduced_x_; ++x) {
                         const detail::Complex value =
-                            full_buffer_[full_index(x, y, z)];
-                        const detail::Complex mirror = std::conj(full_buffer_[
-                            full_index((px_ - x) % px_,
-                                       (py_ - y) % py_,
-                                       (pz_ - z) % pz_)]);
-                        if (std::abs(value - mirror) > spectral_tolerance ||
-                            std::abs(value.real()) > spectral_tolerance ||
+                            spectrum[reduced_index(x, y, z)];
+                        if (std::abs(value.real()) > spectral_tolerance ||
                             (is_full_self_conjugate(x, y, z) &&
                              std::abs(value) > spectral_tolerance)) {
                             throw std::runtime_error(
@@ -958,17 +1003,28 @@ class FftWorkspace {
                     }
                 }
             }
-            copy_full_to_reduced(full_buffer_, kernel_spectrum_[component]);
+            for (std::size_t x : {std::size_t{0}, px_ / 2U}) {
+                for (std::size_t z = 0; z < pz_; ++z) {
+                    for (std::size_t y = 0; y < py_; ++y) {
+                        const std::size_t mirror_y = (py_ - y) % py_;
+                        const std::size_t mirror_z = (pz_ - z) % pz_;
+                        const detail::Complex value =
+                            spectrum[reduced_index(x, y, z)];
+                        const detail::Complex mirror =
+                            std::conj(spectrum[reduced_index(x, mirror_y, mirror_z)]);
+                        if (std::abs(value - mirror) > spectral_tolerance) {
+                            throw std::runtime_error(
+                                "Oersted kernel spectrum violates Hermitian, odd or "
+                                "self-conjugate-zero consistency");
+                        }
+                    }
+                }
+            }
             for (std::size_t z = 0; z < pz_; ++z) {
                 for (std::size_t y = 0; y < py_; ++y) {
                     for (std::size_t x = 0; x < reduced_x_; ++x) {
                         detail::Complex &value =
-                            kernel_spectrum_[component][reduced_index(x, y, z)];
-                        if (!std::isfinite(value.real()) ||
-                            !std::isfinite(value.imag())) {
-                            throw std::runtime_error(
-                                "non-finite Oersted kernel spectrum");
-                        }
+                            spectrum[reduced_index(x, y, z)];
                         if (is_full_self_conjugate(x, y, z)) {
                             value = detail::Complex(0.0, 0.0);
                         } else {
@@ -989,17 +1045,14 @@ class FftWorkspace {
                             continue;
                         }
                         if (index == mirror_index) {
-                            kernel_spectrum_[component][index] =
-                                detail::Complex(0.0, 0.0);
+                            spectrum[index] = detail::Complex(0.0, 0.0);
                             continue;
                         }
                         const double imaginary =
-                            0.5 * (kernel_spectrum_[component][index].imag() -
-                                   kernel_spectrum_[component][mirror_index].imag());
-                        kernel_spectrum_[component][index] =
-                            detail::Complex(0.0, imaginary);
-                        kernel_spectrum_[component][mirror_index] =
-                            detail::Complex(0.0, -imaginary);
+                            0.5 * (spectrum[index].imag() -
+                                   spectrum[mirror_index].imag());
+                        spectrum[index] = detail::Complex(0.0, imaginary);
+                        spectrum[mirror_index] = detail::Complex(0.0, -imaginary);
                     }
                 }
             }
@@ -1018,7 +1071,7 @@ class FftWorkspace {
     std::array<std::vector<detail::Complex>, 3> kernel_spectrum_;
     std::array<std::vector<detail::Complex>, 3> current_spectrum_;
     std::array<std::vector<detail::Complex>, 3> field_spectrum_;
-    std::vector<detail::Complex> full_buffer_;
+    std::vector<double> physical_scalar_buffer_;
 };
 
 void fill_provenance(const Problem &problem,
@@ -1125,12 +1178,14 @@ class Solver::Impl {
             accepted_cache.resolved_field_hit_count = cache_.resolved_field_hit_count;
             accepted_cache.trusted_fast_path_hit_count =
                 cache_.trusted_fast_path_hit_count;
+            accepted_cache.envelope_scale_hit_count =
+                cache_.envelope_scale_hit_count;
             accepted_cache.resolved_field_reused = true;
             accepted_cache.last_invalidation_reason.clear();
             accepted_result_.message.clear();
             return accepted_result_;
         }
-        const PreflightResult validation = preflight(problem);
+        const PreflightResult validation = preflight(problem, preflight_cache_);
         if (validation.status != Status::ok) {
             return fail(validation.status, validation.message);
         }
@@ -1148,6 +1203,9 @@ class Solver::Impl {
             }
             kernel_key_ = new_kernel_key;
             last_resolved_key_.clear();
+            has_base_solution_ = false;
+            base_cell_current_.clear();
+            base_full_field_.clear();
             ++cache_.plan_build_count;
             ++cache_.kernel_build_count;
             ++cache_.numerical_buffer_allocation_count;
@@ -1167,6 +1225,7 @@ class Solver::Impl {
             accepted_snapshot_digest_ = problem.trusted_snapshot_digest;
             return accepted_result_;
         }
+
         if (!last_resolved_key_.empty()) {
             ++cache_.resolved_field_invalidation_count;
             cache_.last_invalidation_reason = "source_mask_certificate_or_stage_revision";
@@ -1185,19 +1244,87 @@ class Solver::Impl {
         if (reconstruction != Status::ok) {
             return fail(reconstruction, reconstruction_message);
         }
-        std::vector<Vector3> full_diagnostic_field;
-        try {
-            workspace_->convolve(candidate_result_.solution.cell_current_density_a_per_m2,
-                                 problem.target_mask,
-                                 full_diagnostic_field,
-                                 candidate_result_.solution.field_a_per_m);
-        } catch (const std::exception &error) {
-            return fail(Status::numerical_failure, error.what());
+
+        const auto &cell_current =
+            candidate_result_.solution.cell_current_density_a_per_m2;
+        const std::size_t physical_cells = cell_current.size();
+
+        // Separable I(t)*H_0 fast path: if cell_current is identically zero or
+        // an exact uniform scalar multiple s * base_cell_current_ (including
+        // s == 1 when only target_mask, stage_identity, or evaluation_time_s
+        // changed), scale the cached full-grid field and diagnostics in O(N)
+        // without re-running 3-D FFTs or full-grid finite-difference diagnostics.
+        double scale = 0.0;
+        if (detect_scalar_scale(cell_current, scale)) {
+            candidate_result_.solution.field_a_per_m.assign(
+                physical_cells, Vector3{});
+            if (scale == 0.0) {
+                candidate_result_.solution.diagnostics = DifferentialDiagnostics{};
+            } else {
+                const auto &target_mask = problem.target_mask;
+                auto &published = candidate_result_.solution.field_a_per_m;
+                if (scale == 1.0) {
+                    for (std::size_t i = 0; i < physical_cells; ++i) {
+                        if (target_mask[i] != 0U) {
+                            published[i] = base_full_field_[i];
+                        }
+                    }
+                    candidate_result_.solution.diagnostics = base_diagnostics_;
+                } else {
+                    for (std::size_t i = 0; i < physical_cells; ++i) {
+                        if (target_mask[i] != 0U) {
+                            const Vector3 &h0 = base_full_field_[i];
+                            const Vector3 scaled{
+                                scale * h0[0],
+                                scale * h0[1],
+                                scale * h0[2],
+                            };
+                            if (!std::isfinite(scaled[0]) ||
+                                !std::isfinite(scaled[1]) ||
+                                !std::isfinite(scaled[2])) {
+                                return fail(Status::numerical_failure,
+                                            "scaled Oersted field overflowed to non-finite");
+                            }
+                            published[i] = scaled;
+                        }
+                    }
+                    DifferentialDiagnostics scaled_diag = base_diagnostics_;
+                    const double abs_scale = std::abs(scale);
+                    scaled_diag.current_scale_a_per_m2 *= abs_scale;
+                    scaled_diag.ampere_scale_a_per_m2 *= abs_scale;
+                    scaled_diag.divergence_current_rms_a_per_m3 *= abs_scale;
+                    scaled_diag.divergence_field_rms_a_per_m2 *= abs_scale;
+                    scaled_diag.curl_h_minus_j_rms_a_per_m2 *= abs_scale;
+                    scaled_diag.available =
+                        base_diagnostics_.available &&
+                        scaled_diag.current_scale_a_per_m2 > 0.0 &&
+                        scaled_diag.ampere_scale_a_per_m2 > 0.0 &&
+                        std::isfinite(scaled_diag.current_scale_a_per_m2) &&
+                        std::isfinite(scaled_diag.ampere_scale_a_per_m2) &&
+                        std::isfinite(scaled_diag.divergence_current_rms_a_per_m3) &&
+                        std::isfinite(scaled_diag.divergence_field_rms_a_per_m2) &&
+                        std::isfinite(scaled_diag.curl_h_minus_j_rms_a_per_m2);
+                    candidate_result_.solution.diagnostics = scaled_diag;
+                }
+            }
+            ++cache_.envelope_scale_hit_count;
+        } else {
+            try {
+                workspace_->convolve(cell_current,
+                                     problem.target_mask,
+                                     full_diagnostic_field_,
+                                     candidate_result_.solution.field_a_per_m);
+            } catch (const std::exception &error) {
+                return fail(Status::numerical_failure, error.what());
+            }
+            candidate_result_.solution.diagnostics =
+                detail::compute_differential_diagnostics(
+                    problem.grid, cell_current, full_diagnostic_field_);
+            seed_base_solution(cell_current,
+                               full_diagnostic_field_,
+                               candidate_result_.solution.diagnostics);
         }
-        candidate_result_.solution.diagnostics = detail::compute_differential_diagnostics(
-            problem.grid,
-            candidate_result_.solution.cell_current_density_a_per_m2,
-            full_diagnostic_field);
+
         cache_.resolved_field_cache_key_digest = new_resolved_key;
         fill_provenance(
             problem, *workspace_, cache_, candidate_result_.solution.provenance);
@@ -1214,6 +1341,80 @@ class Solver::Impl {
     const CacheDiagnostics &cache() const noexcept { return cache_; }
 
   private:
+    bool detect_scalar_scale(const std::vector<Vector3> &current,
+                             double &scale_out) const noexcept {
+        bool all_zero = true;
+        for (const Vector3 &v : current) {
+            if (v[0] != 0.0 || v[1] != 0.0 || v[2] != 0.0) {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) {
+            scale_out = 0.0;
+            return true;
+        }
+        if (!has_base_solution_ || current.size() != base_cell_current_.size() ||
+            base_pivot_value_ == 0.0) {
+            return false;
+        }
+        const double candidate_scale =
+            current[base_pivot_index_][base_pivot_component_] / base_pivot_value_;
+        if (!std::isfinite(candidate_scale) || candidate_scale == 0.0) {
+            return false;
+        }
+        constexpr double kRelTol = 16.0 * std::numeric_limits<double>::epsilon();
+        const std::size_t n = current.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            const Vector3 &ref = base_cell_current_[i];
+            const Vector3 &val = current[i];
+            for (std::size_t c = 0; c < 3; ++c) {
+                if (ref[c] == 0.0) {
+                    if (val[c] != 0.0) {
+                        return false;
+                    }
+                } else {
+                    const double expected = candidate_scale * ref[c];
+                    const double mag = std::max(std::abs(val[c]), std::abs(expected));
+                    if (std::abs(val[c] - expected) > kRelTol * mag) {
+                        return false;
+                    }
+                }
+            }
+        }
+        scale_out = candidate_scale;
+        return true;
+    }
+
+    void seed_base_solution(const std::vector<Vector3> &cell_current,
+                            const std::vector<Vector3> &full_field,
+                            const DifferentialDiagnostics &diagnostics) {
+        double max_abs = 0.0;
+        std::size_t pivot_i = 0;
+        std::size_t pivot_c = 0;
+        double pivot_val = 0.0;
+        for (std::size_t i = 0; i < cell_current.size(); ++i) {
+            for (std::size_t c = 0; c < 3; ++c) {
+                const double a = std::abs(cell_current[i][c]);
+                if (a > max_abs) {
+                    max_abs = a;
+                    pivot_i = i;
+                    pivot_c = c;
+                    pivot_val = cell_current[i][c];
+                }
+            }
+        }
+        if (max_abs > 0.0) {
+            base_cell_current_ = cell_current;
+            base_full_field_ = full_field;
+            base_diagnostics_ = diagnostics;
+            base_pivot_index_ = pivot_i;
+            base_pivot_component_ = pivot_c;
+            base_pivot_value_ = pivot_val;
+            has_base_solution_ = true;
+        }
+    }
+
     const SolveResult &fail(Status status, std::string message) {
         failure_result_ = SolveResult{};
         failure_result_.status = status;
@@ -1224,6 +1425,15 @@ class Solver::Impl {
     std::unique_ptr<FftWorkspace> workspace_;
     std::string kernel_key_;
     std::string last_resolved_key_;
+    PreflightTopologyCache preflight_cache_;
+    std::vector<Vector3> full_diagnostic_field_;
+    bool has_base_solution_ = false;
+    std::size_t base_pivot_index_ = 0;
+    std::size_t base_pivot_component_ = 0;
+    double base_pivot_value_ = 0.0;
+    std::vector<Vector3> base_cell_current_;
+    std::vector<Vector3> base_full_field_;
+    DifferentialDiagnostics base_diagnostics_;
     const Problem *accepted_problem_ = nullptr;
     std::uint64_t accepted_snapshot_revision_ = 0;
     std::string accepted_snapshot_digest_;

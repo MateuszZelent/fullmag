@@ -18,6 +18,12 @@ from docker_volume_reconcile import fingerprint
 PHASE = 'preowner-probe-stop'
 REASON = ('native Docker host profile initialization failed: native runtime service failed: '
           'parse GPU temperature from nvidia-smi: invalid digit found in string')
+WORKER_CGROUP_DEFERRED_REASON = (
+    'native Docker host profile initialization failed: '
+    'delegated worker cgroup CPU quota probe failed: '
+    'delegated worker root is not on a cgroup v2 filesystem'
+)
+DRAINED_ADMISSION_SCHEMA = 'fullmag.pre-owner-drained-diagnostic-admission.v1'
 
 
 def require(value, message):
@@ -48,8 +54,28 @@ def validate_origin(development, resume, document, scope):
             and resume.get('inputs', {}).get('config_sha256') == scope['config_sha256']
             and sha(canonical(document)) == scope['config_sha256']
             and document.get('name') == scope['project'], 'predecessor/Compose digest differs')
-    require(resume.get('error') == 'Runtime startup failed; diagnostic API retained: ' + REASON,
-            'not the supported pre-owner GPU probe failure')
+    error_text = resume.get('error')
+    if error_text == 'Runtime startup failed; diagnostic API retained: ' + REASON:
+        mode = 'empty-gpu-probe'
+    elif error_text == 'Runtime startup failed; diagnostic API retained: ' + WORKER_CGROUP_DEFERRED_REASON:
+        cgroup = resume.get('worker_cgroup')
+        require(isinstance(cgroup, dict)
+                and cgroup.get('schema') == 'fullmag.worker-cgroup-ready.v1'
+                and cgroup.get('state') == 'ready'
+                and cgroup.get('compose_project') == scope['project']
+                and cgroup.get('image_id') == image
+                and cgroup.get('root') == '/opt/fullmag/worker-cgroup'
+                and isinstance(cgroup.get('container_id'), str)
+                and re.fullmatch(r'[0-9a-f]{64}', cgroup['container_id']),
+                'worker-cgroup deferral stop requires a matching ready delegation receipt')
+        for record in (development, resume):
+            recorded_backend = record.get('backend_container')
+            if recorded_backend is not None:
+                require(recorded_backend == cgroup['container_id'],
+                        'worker-cgroup delegation container differs from pinned backend')
+        mode = 'drained-worker-cgroup-deferred'
+    else:
+        require(False, 'not a supported pre-owner startup failure')
     require(set(document.get('services', {})) == {'backend', 'frontend'}
             and document['services']['backend'].get('environment', {}).get('FULLMAG_STARTUP_ENABLED') != '1'
             and development['inputs'].get('script') is None
@@ -59,6 +85,7 @@ def validate_origin(development, resume, document, scope):
     require(all(isinstance(resume.get(role + '_started_at'), str)
                 and resume[role + '_started_at'] for role in ('backend', 'frontend')),
             'both service incarnations are required')
+    return mode
 
 
 def require_apply_plan(preview, inputs, expected, current):
@@ -120,6 +147,211 @@ print(json.dumps({'preserved':preserved(fence_path),'api':process_pin(api[0]),
                   'supervisor':process_pin(supervisor[0])}))
 '''
 
+DRAINED_PRESERVATION_PROBE = r'''import hashlib,json,os,pathlib,re,stat,sys,uuid
+
+WORKER_CGROUP_DEFERRED_REASON = (
+    'native Docker host profile initialization failed: '
+    'delegated worker cgroup CPU quota probe failed: '
+    'delegated worker root is not on a cgroup v2 filesystem'
+)
+
+def bounded(path, maximum=1048576):
+ p=pathlib.Path(path)
+ if any(x.is_symlink() for x in (p,*p.parents)): raise RuntimeError('evidence traverses symlink')
+ fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW)
+ try:
+  st=os.fstat(fd)
+  if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>maximum: raise RuntimeError('unbounded evidence')
+  raw=os.read(fd,maximum+1)
+  if len(raw)!=st.st_size or raw!=p.read_bytes(): raise RuntimeError('evidence changed')
+  return raw
+ finally: os.close(fd)
+
+def unique_object(raw, label):
+ def hook(pairs):
+  result={}
+  for key,val in pairs:
+   if key in result: raise RuntimeError('duplicate JSON key in '+label)
+   result[key]=val
+  return result
+ value=json.loads(raw.decode('utf-8'), object_pairs_hook=hook)
+ if not isinstance(value,dict): raise RuntimeError(label+' is not an object')
+ return value
+
+def validate_drained_owner(owner):
+ if (owner.get('schema_version')!='runtime_service_owner.v1'
+     or owner.get('protocol')!='stdin-v1'
+     or owner.get('state')!='drained'
+     or owner.get('target_id')!='docker-all'):
+  raise RuntimeError('historical owner is not a drained docker-all owner')
+ for field in ('owner_token','process_start_token'):
+  val=owner.get(field)
+  if not isinstance(val,str) or str(uuid.UUID(val))!=val or uuid.UUID(val).int==0:
+   raise RuntimeError('historical owner has invalid '+field)
+ for field in ('host','control_address','acquired_at','heartbeat_at','compute_pool_id','preparation_pool_id'):
+  if not isinstance(owner.get(field),str) or not owner[field]:
+   raise RuntimeError('historical owner is missing '+field)
+ if owner['compute_pool_id']==owner['preparation_pool_id']:
+  raise RuntimeError('historical owner reuses one scheduler pool')
+ if not isinstance(owner.get('build_commit'),str) or re.fullmatch(r'[0-9a-f]{40}',owner['build_commit']) is None:
+  raise RuntimeError('historical owner has invalid build_commit')
+ if not isinstance(owner.get('build_snapshot'),str) or re.fullmatch(r'[0-9a-f]{64}',owner['build_snapshot']) is None:
+  raise RuntimeError('historical owner has invalid build_snapshot')
+ for field in ('pid','compute_pool_generation','preparation_pool_generation'):
+  if type(owner.get(field)) is not int or owner[field]<=0:
+   raise RuntimeError('historical owner has invalid '+field)
+ children=owner.get('children')
+ if not isinstance(children,list) or len(children)!=2:
+  raise RuntimeError('historical owner does not have exactly two children')
+ roles=set(); pids={owner['pid']}
+ for child in children:
+  if not isinstance(child,dict): raise RuntimeError('historical owner child is invalid')
+  role,pid,status=child.get('role'),child.get('pid'),child.get('status')
+  if (role not in {'compute','preparation'} or role in roles
+      or type(pid) is not int or pid<=0 or pid in pids
+      or status!='exited_success'):
+   raise RuntimeError('historical owner child is not cleanly exited_success')
+  roles.add(role); pids.add(pid)
+ if roles!={'compute','preparation'}:
+  raise RuntimeError('historical owner child roles are incomplete')
+ return sorted(pids)
+
+def preserved_drained(fence, control_root='/opt/fullmag/runtime-control',
+                      store_root='/state/runs/docker-all/session-store',
+                      ledger_root='/host-ledger/ledger'):
+ control=pathlib.Path(control_root)
+ store=pathlib.Path(store_root)
+ ledger_dir=pathlib.Path(ledger_root)
+ fence_path=pathlib.Path(fence)
+ expected_parent=control/'runtime-service'
+ if (fence_path.parent!=expected_parent
+     or re.fullmatch(r'api-failure-[0-9a-f]{32}\.json',fence_path.name) is None):
+  raise RuntimeError('noncanonical fence')
+ owner_raw=bounded(control/'runtime-services/OWNER.json',256*1024)
+ owner=unique_object(owner_raw,'historical owner')
+ owner_pids=validate_drained_owner(owner)
+ store_owner=store/'runtime-services/OWNER.json'
+ if os.path.lexists(store_owner):
+  if bounded(store_owner,256*1024)!=owner_raw:
+   raise RuntimeError('store historical owner differs from runtime-control owner')
+ process_raw=bounded(control/'runtime-service/process-tree.json',1048576)
+ process=unique_object(process_raw,'historical process receipt')
+ if (process.get('schema')!='fullmag.docker-process-tree.v1'
+     or process.get('state')!='drained'
+     or process.get('accepted_store')!=str(store)
+     or process.get('terminal_service_owner')!=owner):
+  raise RuntimeError('historical process receipt does not match drained owner')
+ config_raw=bounded(control/'runtime-service/docker-all.json',256*1024)
+ config=unique_object(config_raw,'runtime configuration')
+ if (config.get('schema_version')!='runtime_service_config.v2'
+     or config.get('target_id')!='docker-all'
+     or config.get('store_root')!=str(store)
+     or config.get('host_execution',{}).get('ledger_root')!=str(ledger_dir)):
+  raise RuntimeError('runtime configuration differs from canonical group paths')
+ runs=store/'runs'
+ if runs.is_symlink() or not runs.is_dir() or any(runs.iterdir()):
+  raise RuntimeError('accepted run exists or store unknown')
+ fence_raw=bounded(fence_path,256*1024)
+ fence_doc=unique_object(fence_raw,'startup failure fence')
+ reason_lines=[line.strip() for line in str(fence_doc.get('reason','')).splitlines() if line.strip()]
+ if (fence_doc.get('schema')!='fullmag.api-runtime-failure-fence.v1'
+     or fence_doc.get('stage')!='runtime_startup'
+     or not reason_lines
+     or reason_lines[0]!=WORKER_CGROUP_DEFERRED_REASON):
+  raise RuntimeError('failure fence does not match worker-cgroup deferral')
+ ledger_file=ledger_dir/'HOST_RESOURCE_LEDGER.json'
+ ledger_sha=None
+ if os.path.lexists(ledger_file):
+  ledger_raw=bounded(ledger_file,4*1024*1024)
+  ledger_doc=unique_object(ledger_raw,'group ledger')
+  if ledger_doc.get('schema_version')!='host_resource_ledger.v4' or ledger_doc.get('reservations')!=[]:
+   raise RuntimeError('ledger is not empty')
+  ledger_sha=hashlib.sha256(ledger_raw).hexdigest()
+ return {'fence_path':str(fence_path),'fence_sha256':hashlib.sha256(fence_raw).hexdigest(),
+         'owner_sha256':hashlib.sha256(owner_raw).hexdigest(),
+         'process_receipt_sha256':hashlib.sha256(process_raw).hexdigest(),
+         'runtime_config_sha256':hashlib.sha256(config_raw).hexdigest(),
+         'ledger_sha256':ledger_sha,'owner_pids':owner_pids,
+         'historical_owner_drained':True,'runs_empty':True}
+'''
+
+DRAINED_LIVE_PROBE = DRAINED_PRESERVATION_PROBE + r'''
+import urllib.request
+rows=[]
+for path in pathlib.Path('/proc').iterdir():
+ if not path.name.isdigit(): continue
+ try:
+  raw=(path/'cmdline').read_bytes()
+  if len(raw)>65536: raise RuntimeError('process command exceeds bound')
+  argv=[val.decode() for val in raw.split(b'\0') if val]
+  st=(path/'stat').read_text().rsplit(')',1)[1].split()
+  rows.append((int(path.name),int(st[1]),os.readlink(path/'exe'),argv))
+ except FileNotFoundError: pass
+if len(rows)>256: raise RuntimeError('process inventory exceeds bound')
+supervisors=[row for row in rows if '/opt/fullmag/entrypoint.py' in row[3]]
+apis=[row for row in rows if row[2].endswith('/fullmag-api')]
+if len(supervisors)!=1 or len(apis)!=1: raise RuntimeError('diagnostic process identity is ambiguous')
+supervisor,api=supervisors[0],apis[0]
+if supervisor[1]!=1 or api[1]!=supervisor[0]: raise RuntimeError('diagnostic process parent differs')
+allowed={1,supervisor[0],api[0],os.getpid()}
+if any(row[0] not in allowed and '/opt/fullmag/healthcheck.py' not in row[3] for row in rows):
+ raise RuntimeError('unexpected process in diagnostic backend')
+env_raw=(pathlib.Path('/proc')/str(api[0])/'environ').read_bytes()
+if len(env_raw)>1024*1024: raise RuntimeError('environment exceeds bound')
+fences=[item.split(b'=',1)[1].decode() for item in env_raw.split(b'\0')
+        if item.startswith(b'FULLMAG_API_RUNTIME_FAILURE_FENCE=')]
+if len(fences)!=1: raise RuntimeError('API must bind exactly one runtime fence')
+fence_path=fences[0]
+preserved_before=preserved_drained(fence_path)
+if any(pathlib.Path('/proc',str(pid)).exists() for pid in preserved_before['owner_pids']):
+ raise RuntimeError('historical drained owner or child pid is alive')
+with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=10) as response:
+ raw=response.read(256*1024+1)
+ if len(raw)>256*1024: raise RuntimeError('health response exceeds bound')
+ health=unique_object(raw,'API health')
+ instance=response.headers.get('x-fullmag-api-instance')
+if not isinstance(instance,str) or str(uuid.UUID(instance))!=instance:
+ raise RuntimeError('API incarnation is invalid')
+preserved_after=preserved_drained(fence_path)
+if preserved_after!=preserved_before:
+ raise RuntimeError('preserved drained evidence changed during observation')
+def process_pin(pid):
+ fields=(pathlib.Path('/proc')/str(pid)/'stat').read_text().rsplit(')',1)[1].split()
+ return {'pid':pid,'ppid':int(fields[1]),'start_ticks':int(fields[19])}
+admission={'schema':'fullmag.pre-owner-drained-diagnostic-admission.v1',
+ 'api_instance_id':instance,'fence_sha256':preserved_after['fence_sha256'],
+ 'owner_sha256':preserved_after['owner_sha256'],
+ 'process_receipt_sha256':preserved_after['process_receipt_sha256'],
+ 'historical_owner_drained':True,'native_processes':0,
+ 'active_reservations':0,'active_local_leases':0,
+ 'api_health':health.get('status'),'active_session':health.get('active_session')}
+print(json.dumps(admission,sort_keys=True))
+print(json.dumps({'preserved':preserved_after,'api':process_pin(api[0]),
+                  'supervisor':process_pin(supervisor[0])},sort_keys=True))
+'''
+
+
+def validate_drained_diagnostic_evidence(value):
+    import uuid
+    require(isinstance(value, dict) and value.get('schema') == DRAINED_ADMISSION_SCHEMA,
+            'unrecognized drained diagnostic admission evidence')
+    require(value.get('historical_owner_drained') is True,
+            'drained diagnostic admission requires drained historical owner proof')
+    for field in ('native_processes', 'active_reservations', 'active_local_leases'):
+        require(type(value.get(field)) is int and value[field] == 0,
+                'drained diagnostic admission requires zero ' + field)
+    require(value.get('api_health') == 'degraded' and value.get('active_session') is False,
+            'drained diagnostic API is not empty and execution-fenced')
+    for field in ('fence_sha256', 'owner_sha256', 'process_receipt_sha256'):
+        require(isinstance(value.get(field), str) and re.fullmatch(r'[0-9a-f]{64}', value[field]),
+                'drained diagnostic admission is missing digest pin: ' + field)
+    try:
+        parsed = uuid.UUID(str(value.get('api_instance_id', '')))
+        require(str(parsed) == value['api_instance_id'] and parsed.int != 0, 'invalid API instance UUID')
+    except (ValueError, TypeError) as error:
+        raise BuildControlError('Pre-owner probe stop: drained diagnostic API incarnation is not pinned') from error
+    return value
+
 
 def inspect_container(identifier):
     rows = json.loads(docker_capture('inspect', '--type', 'container', identifier).stdout)
@@ -158,10 +390,13 @@ def collect(control, args, selected, operation):
     scope = {'attempt': args.attempt, 'resume_attempt': args.resume_attempt,
              'source_root': str(selected), 'project': control.project,
              'volume': control.volume, 'config_sha256': args.config_sha256}
-    validate_origin(development, resume, document, scope)
+    mode = validate_origin(development, resume, document, scope)
     require(development['inputs']['image_id'] == control.image, 'control helper/backend image differs')
     _port_matches(document, args.port)
     ids = {role: _compose_container_id(document, role) for role in ('backend', 'frontend')}
+    if mode == 'drained-worker-cgroup-deferred':
+        require(resume['worker_cgroup']['container_id'] == ids['backend'],
+                'worker-cgroup delegation receipt binds a different backend container')
     actual = {role: inspect_container(identifier) for role, identifier in ids.items()}
     for role, row in actual.items():
         validate_source_labels(row, control.identity)
@@ -181,27 +416,38 @@ def collect(control, args, selected, operation):
             'private native/build/control mounts differ')
     _validate_network(actual, ids, control.project)
     assert_consumers(control, operation, ids)
-    result = docker_capture('exec', ids['backend'], 'python3', '-I', '-B', '-c', LIVE_PROBE, timeout=60)
+    live_probe = DRAINED_LIVE_PROBE if mode == 'drained-worker-cgroup-deferred' else LIVE_PROBE
+    result = docker_capture('exec', ids['backend'], 'python3', '-I', '-B', '-c', live_probe, timeout=60)
     lines = result.stdout.decode('utf-8').splitlines()
     require(len(lines) == 2, 'diagnostic observation is incomplete')
     admission, guest = (json.loads(line) for line in lines)
-    validate_diagnostic_evidence(admission)
-    require(admission['fence_sha256'] == guest['preserved']['fence_sha256'], 'fence changed during observation')
+    if mode == 'drained-worker-cgroup-deferred':
+        validate_drained_diagnostic_evidence(admission)
+        require(admission['fence_sha256'] == guest['preserved']['fence_sha256']
+                and admission['owner_sha256'] == guest['preserved']['owner_sha256']
+                and admission['process_receipt_sha256'] == guest['preserved']['process_receipt_sha256'],
+                'drained evidence changed during observation')
+    else:
+        validate_diagnostic_evidence(admission)
+        require(admission['fence_sha256'] == guest['preserved']['fence_sha256'], 'fence changed during observation')
     assert_consumers(control, operation, ids)
-    plan = {'schema': 'fullmag.preowner-probe-stop-plan.v1', 'scope': scope,
+    plan = {'schema': 'fullmag.preowner-probe-stop-plan.v1', 'mode': mode, 'scope': scope,
             'development_sha256': sha(dev_raw), 'resume_sha256': sha(resume_raw),
             'services': {role: service_pin(row) for role, row in actual.items()},
             'admission': admission, 'guest': guest,
             'controller_sha256': sha(Path(__file__).read_bytes()),
-            'probe_sha256': sha(LIVE_PROBE.encode()), 'native_drained': False}
+            'probe_sha256': sha(live_probe.encode()), 'native_drained': False}
     return plan, actual
 
 
-def verify_preserved(control, backend, expected):
+def verify_preserved(control, backend, expected, *, mode='empty-gpu-probe'):
     from docker_build_control import bounded_capture
     from docker_volume_preowner_drained import _python_helper_args
     from docker_volume_linux_supervision_stop import readonly_mount
-    code = PRESERVATION_PROBE + '\nprint(json.dumps(preserved(sys.argv[1])))'
+    if mode == 'drained-worker-cgroup-deferred':
+        code = DRAINED_PRESERVATION_PROBE + '\nprint(json.dumps(preserved_drained(sys.argv[1]),sort_keys=True))'
+    else:
+        code = PRESERVATION_PROBE + '\nprint(json.dumps(preserved(sys.argv[1])))'
     command = 'python3 -I -B -c ' + shlex.quote(code) + ' ' + shlex.quote(expected['fence_path'])
     helper = _python_helper_args(control, command, backend['Image'])
     offset = helper.index('--entrypoint')
@@ -211,7 +457,7 @@ def verify_preserved(control, backend, expected):
     helper[offset:offset] = mounts
     result = bounded_capture(helper, data=b'', timeout=90, maximum=1024 * 1024)
     require(result.returncode == 0 and json.loads(result.stdout) == expected,
-            'preserved empty native control/fence/ledger differs after stop')
+            'preserved native control/fence/ledger differs after stop')
 
 
 def stop(args):
@@ -265,7 +511,7 @@ def stop(args):
                     and state.get('Running') is False and state.get('Pid') == 0
                     and state.get('ExitCode') in ({0} if role == 'backend' else {0, 143})
                     and state.get('OOMKilled') is False, 'graceful stop is not confirmed')
-        verify_preserved(control, actual['backend'], plan['guest']['preserved'])
+        verify_preserved(control, actual['backend'], plan['guest']['preserved'], mode=plan['mode'])
         journal.update(state='stopped-confirmed', data_preserved=True)
         control.write(journal_path, journal)
         operation['daemon_pending'] = False

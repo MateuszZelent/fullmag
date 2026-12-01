@@ -5,6 +5,7 @@
 #include <slepceps.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -695,11 +696,43 @@ void PersistentGpuTargetUpdateAcceptsDifferentSparsePatterns()
           "target-only sparse update must advance the rebuilt solver generation");
 }
 
+void FrequencyWindowReusesSlepcSolverGraphAcrossSubwindows()
+{
+    const WindowSpectrumFixture fixture = make_window_spectrum_fixture(
+        {0.25e9, 1.0e9, 2.0e9, 3.0e9});
+    const fd::PoissonAirboxEigenBlockProblem problem = fixture.problem(
+        0.5e9,
+        2.5e9,
+        2u);
+    fd::PoissonAirboxModalEigenResult result{};
+    const fd::FrequencyDomainStatus status =
+        fd::solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(problem, &result);
+    check(status == fd::FrequencyDomainStatus::ok, result.error_message);
+    check(result.accepted_mode_count == 2u && result.accepted_modes.size() == 2u,
+          "GPU SLEPc subwindow reuse test must accept both in-window modes");
+    // All 50 subwindows reuse the single persistent solver graph (zero per-subwindow
+    // split-mass re-uploads: at most 6 setup transfers total across the whole window).
+    check(result.setup_h2d_transfer_count <= 6u,
+          "GPU SLEPc frequency window must reuse assembled matrices across all 50 subwindows");
+    check(contains(result.diagnostics_json, "\"operator_context_reused\":true") &&
+              contains(result.diagnostics_json, "\"solver_context_reused\":true") &&
+              contains(result.diagnostics_json, "\"public_petsc_object_ids_reused\":true") &&
+              contains(result.diagnostics_json, "\"reuse_mask\":\"0x000003ff\""),
+          "GPU SLEPc frequency window must reuse the persistent EPS/ST/KSP/PC/BV solver graph across subwindows");
+    const std::array<double, 2> expected_hz{1.0e9, 2.0e9};
+    for (std::size_t i = 0; i < expected_hz.size(); ++i) {
+        const double rel_err = std::abs(result.accepted_modes[i].frequency_hz - expected_hz[i]) / expected_hz[i];
+        check(rel_err < 1.0e-10,
+              "GPU SLEPc subwindow reuse must preserve < 1e-10 eigenfrequency parity");
+    }
+}
+
 int run_n3_w1_focused_tests()
 {
     GpuWindowPositiveLowerBoundUsesPositiveExteriorProbe();
     PersistentGpuTargetUpdateAcceptsDifferentSparsePatterns();
     FrequencyWindowPublishesSelectedSearchWithoutCount();
+    FrequencyWindowReusesSlepcSolverGraphAcrossSubwindows();
     FrequencyWindowCertifiesDegenerateGpuSubspace();
     FrequencyWindowRejectsSplitGpuCluster();
     FrequencyWindowFailsClosedForGpuSubwindowFailure();
@@ -1256,6 +1289,7 @@ int run_n3_w2_focused_tests()
     SyntheticContentFallbackDoesNotClaimCanonicalIdentity();
     ProductionGpuRequiresCompleteCanonicalIdentityBeforeAllocation();
     PersistentGpuCallbacksNeverRetainPreviousSolveUserData();
+    FrequencyWindowReusesSlepcSolverGraphAcrossSubwindows();
     EpsSolveErrorFailsClosedWithoutPersistenceClaim();
     check(
         fd::finalize_poisson_airbox_modal_eigen_gpu_petsc_slepc_runtime() ==
@@ -1481,13 +1515,16 @@ int main()
         return run_gpu_degenerate_cluster_focused_test();
     }
     // The canonical just recipe executes this binary without a focused-test
-    // environment variable, so the persistence contract remains part of its
-    // default runtime gate as well.
+    // environment variable, so the persistence and cuDSS augmented contracts
+    // remain part of its default runtime gate as well.
+    verify_gpu_augmented_modal_pencil();
+    verify_gpu_floquet_modal_pencil();
     check(setenv("FULLMAG_N3_W2_FOCUSED", "embedded", 1) == 0,
           "embedded GPU N3-W2 test scope must be enabled");
     PersistentGpuSolverGraphIsReusedForIdenticalSignature();
     PersistentGpuSolverInvalidatesCanonicalIdentityClasses();
     PersistentGpuCallbacksNeverRetainPreviousSolveUserData();
+    FrequencyWindowReusesSlepcSolverGraphAcrossSubwindows();
     check(unsetenv("FULLMAG_N3_W2_FOCUSED") == 0,
           "embedded GPU N3-W2 test scope must be cleared");
     constexpr double two_pi = 6.283185307179586476925286766559;

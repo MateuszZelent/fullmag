@@ -16,6 +16,8 @@ pub struct HysteresisPointSchema {
     pub m_oop: f64,
     pub m_ip: f64,
     pub m_avg: [f64; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_layer_m_avg: Option<BTreeMap<String, [f64; 3]>>,
     pub status: String,
     pub run_status: Option<String>,
     pub settle_status: Option<String>,
@@ -48,6 +50,34 @@ pub struct HysteresisPointSchema {
     pub refinement_reason: Option<Vec<String>>,
     pub refinement_parent_left_point_id: Option<usize>,
     pub refinement_parent_right_point_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_resistance_ohm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_conductance_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_voltage_v: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_current_a: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_tmr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_joule_power_w: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_breakdown_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_core_x_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_core_y_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_core_polarity: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_core_chirality: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_core_radius_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_core_local_energy_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vortex_multi_core_detected: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

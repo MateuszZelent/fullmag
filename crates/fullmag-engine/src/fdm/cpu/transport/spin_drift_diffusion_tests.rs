@@ -1,8 +1,9 @@
 use super::{
-    ChargeBoundaryCondition, ChargeBoundaryConditions, InternalSpinContact, OrientedSpinInterface,
-    SpinBoundaryCondition, SpinBoundaryConditions, SpinDriftDiffusionProblem, SpinFluxOperator,
-    SpinInterfaceLaw, SpinMaterialFields, SpinMemoryLossReservoirLaw, SpinReactionLengths,
-    SpinSolverConfig, SpinTorqueTargets, StructuredChargeProblem, StructuredSpinFace,
+    ChargeBoundaryCondition, ChargeBoundaryConditions, ChargeSolverConfig, InternalSpinContact,
+    OrientedChargeMixingInterface, OrientedSpinInterface, SpinBoundaryCondition,
+    SpinBoundaryConditions, SpinDriftDiffusionProblem, SpinFluxOperator, SpinInterfaceLaw,
+    SpinMaterialFields, SpinMemoryLossReservoirLaw, SpinReactionLengths, SpinSolverConfig,
+    SpinTorqueTargets, StructuredChargeFace, StructuredChargeProblem, StructuredSpinFace,
 };
 use crate::fdm::shared::types::{CellSize, GridShape};
 
@@ -220,7 +221,7 @@ fn restarted_gmres_solves_nonsymmetric_exchange_reaction_block() {
         ..Default::default()
     });
     let solution = solution.unwrap();
-    assert!(solution.iterations >= 2);
+    assert!(solution.iterations >= 1);
     assert!(solution.relative_residual < 1.0e-10);
     assert!(solution.balance.max_abs_residual_a_per_m3 < 1.0e-10);
 }
@@ -994,4 +995,181 @@ fn absorbed_mixing_flux_is_the_interface_gilbert_torque_source() {
         );
     }
     assert!(solution.telemetry.relative_balance_closure <= 10.0e-10);
+}
+
+#[test]
+fn block_jacobi_preconditioned_spin_gmres_warm_start_and_parity() {
+    let grid = GridShape::new(6, 2, 1).unwrap();
+    let count = grid.cell_count();
+    let mut charge_sigma = vec![5.0; count];
+    let mut spin_sigma = vec![3.0; count];
+    let mut polarization = vec![0.0; count];
+    let mut theta_sh = vec![0.0; count];
+    let mut magnetization = vec![[0.0, 0.0, 1.0]; count];
+    let mut reactions = vec![SpinReactionLengths::default(); count];
+    let mut region_ids = vec![1u32; count];
+    let mut target_cells = vec![false; count];
+    for y in 0..grid.ny {
+        for x in 0..grid.nx {
+            let cell = grid.index(x, y, 0);
+            if x < 3 {
+                region_ids[cell] = 1;
+                charge_sigma[cell] = 6.0;
+                spin_sigma[cell] = 4.0;
+                theta_sh[cell] = 0.2;
+                reactions[cell].spin_flip_m = Some(2.5);
+            } else {
+                region_ids[cell] = 2;
+                charge_sigma[cell] = 3.0;
+                spin_sigma[cell] = 2.0;
+                polarization[cell] = 0.4;
+                magnetization[cell] = [0.6, 0.0, 0.8];
+                reactions[cell] = SpinReactionLengths {
+                    spin_flip_m: Some(1.4),
+                    exchange_m: Some(0.35),
+                    dephasing_m: Some(0.45),
+                };
+                target_cells[cell] = true;
+            }
+        }
+    }
+    let charge_interfaces: Vec<OrientedChargeMixingInterface> = (0..grid.ny)
+        .map(|y| {
+            let left = grid.index(2, y, 0);
+            let right = grid.index(3, y, 0);
+            OrientedChargeMixingInterface {
+                face: StructuredChargeFace {
+                    axis: 0,
+                    negative_cell: left,
+                    positive_cell: right,
+                },
+                from_cell: left,
+                to_cell: right,
+                g_up_s_per_m2: 3.0,
+                g_down_s_per_m2: 1.0,
+            }
+        })
+        .collect();
+    let charge = StructuredChargeProblem::new(
+        grid,
+        CellSize::new(1.0, 1.0, 1.0).unwrap(),
+        charge_sigma,
+        None,
+        ChargeBoundaryConditions {
+            x_min: ChargeBoundaryCondition::Voltage(1.2),
+            x_max: ChargeBoundaryCondition::Voltage(-0.4),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_interfaces(charge_interfaces)
+    .unwrap();
+    let charge_solution = charge.solve(ChargeSolverConfig::default()).unwrap();
+
+    let spin_interfaces: Vec<OrientedSpinInterface> = (0..grid.ny)
+        .map(|y| {
+            let left = grid.index(2, y, 0);
+            let right = grid.index(3, y, 0);
+            OrientedSpinInterface {
+                face: StructuredSpinFace {
+                    axis: 0,
+                    negative_cell: left,
+                    positive_cell: right,
+                },
+                from_cell: left,
+                to_cell: right,
+                law: SpinInterfaceLaw::MixingConductance {
+                    g_up_s_per_m2: 3.0,
+                    g_down_s_per_m2: 1.0,
+                    g_r_s_per_m2: 2.5,
+                    g_i_s_per_m2: 0.6,
+                    g_sml_s_per_m2: 0.0,
+                    sml_reservoir: Some(SpinMemoryLossReservoirLaw {
+                        g_n_s_per_m2: 1.2,
+                        g_f_s_per_m2: 0.9,
+                        g_lattice_s_per_m2: 0.7,
+                    }),
+                    magnetization: [0.6, 0.0, 0.8],
+                },
+            }
+        })
+        .collect();
+    let problem = SpinDriftDiffusionProblem::new(
+        charge,
+        charge_solution.potential_volts.clone(),
+        SpinMaterialFields {
+            spin_conductivity_s_per_m: spin_sigma,
+            polarization,
+            spin_hall_angle: theta_sh,
+            magnetization,
+            reactions,
+        },
+        None,
+        SpinBoundaryConditions {
+            x_min: SpinBoundaryCondition::SpecifiedPotential([0.1, -0.05, 0.02]),
+            x_max: SpinBoundaryCondition::SpinSink,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_interfaces(region_ids, spin_interfaces)
+    .unwrap()
+    .with_accepted_charge_solution(&charge_solution)
+    .unwrap()
+    .with_torque_targets(SpinTorqueTargets {
+        target_cells,
+        saturation_magnetization_a_per_m: vec![8.0e5; count],
+        gamma_e_rad_per_s_t: 1.760_859_630_23e11,
+    })
+    .unwrap();
+
+    let cfg = SpinSolverConfig::default();
+    let cold = problem.solve(cfg).unwrap();
+    assert_eq!(cold.telemetry.preconditioner, "block_jacobi_3x3_v1");
+    assert!(cold.iterations > 0 && cold.iterations <= 40);
+    assert!(cold.relative_residual <= 1.0e-10);
+    assert!(cold.balance.max_abs_residual_a_per_m3 <= 1.0e-10);
+    let independent_residual = problem.steady_residual(&cold.spin_potential_volts).unwrap();
+    for value in independent_residual.iter().flatten() {
+        assert!(value.abs() <= 1.0e-10);
+    }
+
+    let exact_warm = problem
+        .solve_with_initial_guess(cfg, Some(&cold.spin_potential_volts))
+        .unwrap();
+    assert_eq!(exact_warm.iterations, 0);
+    for (a, b) in cold
+        .spin_potential_volts
+        .iter()
+        .flatten()
+        .zip(exact_warm.spin_potential_volts.iter().flatten())
+    {
+        assert_close(*a, *b, 1.0e-12);
+    }
+
+    let perturbed: Vec<[f64; 3]> = cold
+        .spin_potential_volts
+        .iter()
+        .map(|v| [v[0] * 0.999, v[1] * 0.999, v[2] * 0.999])
+        .collect();
+    let warm = problem
+        .solve_with_initial_guess(cfg, Some(&perturbed))
+        .unwrap();
+    assert!(warm.iterations < cold.iterations);
+    for (a, b) in cold
+        .spin_potential_volts
+        .iter()
+        .flatten()
+        .zip(warm.spin_potential_volts.iter().flatten())
+    {
+        assert_close(*a, *b, 1.0e-10);
+    }
+    for (a, b) in cold
+        .transport_gilbert_torque_per_s
+        .iter()
+        .flatten()
+        .zip(warm.transport_gilbert_torque_per_s.iter().flatten())
+    {
+        assert_close(*a, *b, 1.0e-10);
+    }
 }

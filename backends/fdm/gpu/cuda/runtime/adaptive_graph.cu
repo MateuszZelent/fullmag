@@ -1,5 +1,6 @@
 #include "context.hpp"
 #include "adaptive_controller.cuh"
+#include "../integrators/fsal_policy.hpp"
 
 #include <cuda_runtime.h>
 
@@ -28,8 +29,24 @@ static cudaError_t add_graph_node_compat(
 #endif
 }
 
-__global__ void reset_adaptive_loop_condition_kernel(
-    cudaGraphConditionalHandle loop_handle,
+template <typename Scalar>
+__global__ void copy_vector_field_graph_kernel(
+    Scalar * __restrict__ dst_x,
+    Scalar * __restrict__ dst_y,
+    Scalar * __restrict__ dst_z,
+    const Scalar * __restrict__ src_x,
+    const Scalar * __restrict__ src_y,
+    const Scalar * __restrict__ src_z,
+    int n)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    dst_x[idx] = src_x[idx];
+    dst_y[idx] = src_y[idx];
+    dst_z[idx] = src_z[idx];
+}
+
+__device__ __forceinline__ bool prepare_adaptive_step_device(
     AdaptiveDeviceControl *control,
     AdaptiveDeviceBatchState *batch)
 {
@@ -37,8 +54,7 @@ __global__ void reset_adaptive_loop_condition_kernel(
         batch->accepted_count >= batch->max_steps ||
         !(batch->current_time < batch->target_time)) {
         if (batch != nullptr) batch->active_step = 0;
-        cudaGraphSetConditional(loop_handle, 0U);
-        return;
+        return false;
     }
     const double remaining = batch->target_time - batch->current_time;
     if (!(remaining > 0.0) || !isfinite(remaining) ||
@@ -46,8 +62,7 @@ __global__ void reset_adaptive_loop_condition_kernel(
         batch->failed = 1;
         batch->terminal_reason = ADAPTIVE_DEVICE_REASON_INVALID_TIMESTEP;
         batch->active_step = 0;
-        cudaGraphSetConditional(loop_handle, 0U);
-        return;
+        return false;
     }
     const double endpoint_scale = fmax(
         fabs(control->dt_candidate), fabs(remaining));
@@ -65,6 +80,51 @@ __global__ void reset_adaptive_loop_condition_kernel(
     control->attempt_index = 0;
     control->next_rejected_attempts = 0;
     batch->active_step = 1;
+    return true;
+}
+
+__global__ void reset_adaptive_loop_condition_kernel(
+    cudaGraphConditionalHandle loop_handle,
+    AdaptiveDeviceControl *control,
+    AdaptiveDeviceBatchState *batch)
+{
+    if (!prepare_adaptive_step_device(control, batch)) {
+        cudaGraphSetConditional(loop_handle, 0U);
+        return;
+    }
+    cudaGraphSetConditional(loop_handle, 1U);
+}
+
+__global__ void reset_adaptive_loop_condition_fsal_kernel(
+    cudaGraphConditionalHandle step_active_handle,
+    cudaGraphConditionalHandle fsal_copy_handle,
+    cudaGraphConditionalHandle k1_compute_handle,
+    cudaGraphConditionalHandle loop_handle,
+    AdaptiveDeviceControl *control,
+    AdaptiveDeviceBatchState *batch)
+{
+    if (!prepare_adaptive_step_device(control, batch)) {
+        cudaGraphSetConditional(step_active_handle, 0U);
+        cudaGraphSetConditional(fsal_copy_handle, 0U);
+        cudaGraphSetConditional(k1_compute_handle, 0U);
+        cudaGraphSetConditional(loop_handle, 0U);
+        return;
+    }
+    const bool fsal_valid = adaptive_batch_fsal_valid(batch->reserved0);
+    uint32_t fsal_reuses = adaptive_batch_fsal_reuse_count(batch->reserved0);
+    uint32_t k1_evals = adaptive_batch_k1_eval_count(batch->reserved0);
+    cudaGraphSetConditional(step_active_handle, 1U);
+    if (fsal_valid) {
+        if (fsal_reuses < ADAPTIVE_BATCH_FSAL_REUSE_MASK) ++fsal_reuses;
+        cudaGraphSetConditional(fsal_copy_handle, 1U);
+        cudaGraphSetConditional(k1_compute_handle, 0U);
+    } else {
+        if (k1_evals < ADAPTIVE_BATCH_K1_EVAL_MASK) ++k1_evals;
+        cudaGraphSetConditional(fsal_copy_handle, 0U);
+        cudaGraphSetConditional(k1_compute_handle, 1U);
+    }
+    batch->reserved0 = adaptive_batch_pack_fsal_state(
+        fsal_valid, fsal_reuses, k1_evals);
     cudaGraphSetConditional(loop_handle, 1U);
 }
 
@@ -78,6 +138,8 @@ __global__ void finalize_adaptive_accepted_step_kernel(
         return;
     }
     batch->active_step = 0;
+    const uint32_t fsal_reuses = adaptive_batch_fsal_reuse_count(batch->reserved0);
+    const uint32_t k1_evals = adaptive_batch_k1_eval_count(batch->reserved0);
     if (control->decision != ADAPTIVE_DEVICE_DECISION_ACCEPTED) {
         if (batch->accepted_count < batch->max_steps &&
             batch->accepted_count < ADAPTIVE_ACCEPTED_BATCH_CAPACITY) {
@@ -85,6 +147,8 @@ __global__ void finalize_adaptive_accepted_step_kernel(
         }
         batch->failed = 1;
         batch->terminal_reason = control->reason;
+        batch->reserved0 = adaptive_batch_pack_fsal_state(
+            false, fsal_reuses, k1_evals);
         return;
     }
     const uint32_t index = batch->accepted_count;
@@ -92,11 +156,17 @@ __global__ void finalize_adaptive_accepted_step_kernel(
         index >= ADAPTIVE_ACCEPTED_BATCH_CAPACITY) {
         batch->failed = 1;
         batch->terminal_reason = ADAPTIVE_DEVICE_REASON_RETRY_LIMIT_EXHAUSTED;
+        batch->reserved0 = adaptive_batch_pack_fsal_state(
+            false, fsal_reuses, k1_evals);
         return;
     }
     accepted_steps[index] = *control;
     batch->current_time += control->dt_attempt;
     batch->accepted_count = index + 1;
+    // Stage 7/4 wrote F(y_end) into k_fsal on acceptance, so the next step in
+    // this batch can reuse k_fsal directly on device without recomputing k1.
+    batch->reserved0 = adaptive_batch_pack_fsal_state(
+        true, fsal_reuses, k1_evals);
 }
 
 bool graph_ok(Context &ctx, const char *operation, cudaError_t error) {
@@ -105,41 +175,62 @@ bool graph_ok(Context &ctx, const char *operation, cudaError_t error) {
     return false;
 }
 
-} // namespace
-
-void context_destroy_adaptive_step_graph(Context &ctx) {
-    if (ctx.adaptive_step_graph_exec != nullptr) {
-        cudaGraphExecDestroy(ctx.adaptive_step_graph_exec);
-        ctx.adaptive_step_graph_exec = nullptr;
+bool add_copy_vector_field_node(
+    Context &ctx,
+    cudaGraph_t target_graph,
+    DeviceVectorField &dst,
+    const DeviceVectorField &src,
+    const char *label)
+{
+    if (dst.x == nullptr || dst.y == nullptr || dst.z == nullptr ||
+        src.x == nullptr || src.y == nullptr || src.z == nullptr ||
+        ctx.cell_count == 0) {
+        return true;
     }
-    if (ctx.adaptive_step_graph != nullptr) {
-        cudaGraphDestroy(ctx.adaptive_step_graph);
-        ctx.adaptive_step_graph = nullptr;
+    int n = static_cast<int>(ctx.cell_count);
+    const int grid = (n + 255) / 256;
+    cudaKernelNodeParams params{};
+    params.gridDim = dim3(static_cast<unsigned int>(grid), 1, 1);
+    params.blockDim = dim3(256, 1, 1);
+    cudaGraphNode_t node = nullptr;
+    if (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE) {
+        auto *dx = static_cast<double *>(dst.x);
+        auto *dy = static_cast<double *>(dst.y);
+        auto *dz = static_cast<double *>(dst.z);
+        auto *sx = static_cast<const double *>(src.x);
+        auto *sy = static_cast<const double *>(src.y);
+        auto *sz = static_cast<const double *>(src.z);
+        void *args[] = {&dx, &dy, &dz, &sx, &sy, &sz, &n};
+        params.func = reinterpret_cast<void *>(copy_vector_field_graph_kernel<double>);
+        params.kernelParams = args;
+        return graph_ok(
+            ctx, label,
+            cudaGraphAddKernelNode(&node, target_graph, nullptr, 0, &params));
     }
-    if (ctx.adaptive_graph_capture_stream != nullptr) {
-        cudaStreamDestroy(ctx.adaptive_graph_capture_stream);
-        ctx.adaptive_graph_capture_stream = nullptr;
-    }
-    ctx.adaptive_graph_capture_active = false;
-    ctx.adaptive_step_graph_body = nullptr;
-    ctx.adaptive_loop_handle = {};
-    ctx.adaptive_graph_integrator = 0;
-    ctx.adaptive_graph_precision = 0;
-    ctx.adaptive_graph_source_revision = 0;
-    ctx.adaptive_graph_field_revision = 0;
-    ctx.adaptive_graph_transport_revision = 0;
-    ctx.adaptive_graph_projection_policy_identity = 0;
-    ctx.adaptive_graph_build_is_recapture = false;
-    context_clear_local_pipeline_graph_template(ctx);
+    auto *dx = static_cast<float *>(dst.x);
+    auto *dy = static_cast<float *>(dst.y);
+    auto *dz = static_cast<float *>(dst.z);
+    auto *sx = static_cast<const float *>(src.x);
+    auto *sy = static_cast<const float *>(src.y);
+    auto *sz = static_cast<const float *>(src.z);
+    void *args[] = {&dx, &dy, &dz, &sx, &sy, &sz, &n};
+    params.func = reinterpret_cast<void *>(copy_vector_field_graph_kernel<float>);
+    params.kernelParams = args;
+    return graph_ok(
+        ctx, label,
+        cudaGraphAddKernelNode(&node, target_graph, nullptr, 0, &params));
 }
 
-bool context_begin_adaptive_step_graph_build(
+bool begin_adaptive_step_graph_build_impl(
     Context &ctx,
-    cudaGraph_t &conditional_body)
+    cudaGraph_t &conditional_body,
+    cudaGraph_t *k1_body_out,
+    bool with_fsal_k1_stage)
 {
     const bool is_recapture = ctx.adaptive_step_graph_exec != nullptr;
     context_destroy_adaptive_step_graph(ctx);
     ctx.adaptive_graph_build_is_recapture = is_recapture;
+    ctx.adaptive_graph_has_k1_stage = with_fsal_k1_stage;
     if (!graph_ok(
             ctx,
             "cudaGraphCreate(adaptive_step)",
@@ -158,28 +249,173 @@ bool context_begin_adaptive_step_graph_build(
         return false;
     }
 
-    cudaKernelNodeParams reset_params{};
-    void *reset_arguments[] = {
-        &ctx.adaptive_loop_handle,
-        &ctx.adaptive_policy_scratch,
-        &ctx.adaptive_batch_state};
-    reset_params.func = reinterpret_cast<void *>(
-        reset_adaptive_loop_condition_kernel);
-    reset_params.gridDim = dim3(1, 1, 1);
-    reset_params.blockDim = dim3(1, 1, 1);
-    reset_params.kernelParams = reset_arguments;
     cudaGraphNode_t reset_node = nullptr;
-    if (!graph_ok(
-            ctx,
-            "cudaGraphAddKernelNode(adaptive_loop_reset)",
-            cudaGraphAddKernelNode(
-                &reset_node,
-                ctx.adaptive_step_graph,
-                nullptr,
-                0,
-                &reset_params))) {
-        context_destroy_adaptive_step_graph(ctx);
-        return false;
+    cudaGraphNode_t while_deps[2] = {nullptr, nullptr};
+    size_t while_dep_count = 0;
+
+    if (with_fsal_k1_stage) {
+        if (!graph_ok(
+                ctx,
+                "cudaGraphConditionalHandleCreate(adaptive_step_active)",
+                cudaGraphConditionalHandleCreate(
+                    &ctx.adaptive_step_active_handle,
+                    ctx.adaptive_step_graph,
+                    0,
+                    0)) ||
+            !graph_ok(
+                ctx,
+                "cudaGraphConditionalHandleCreate(adaptive_fsal_copy)",
+                cudaGraphConditionalHandleCreate(
+                    &ctx.adaptive_fsal_copy_handle,
+                    ctx.adaptive_step_graph,
+                    0,
+                    0)) ||
+            !graph_ok(
+                ctx,
+                "cudaGraphConditionalHandleCreate(adaptive_k1_compute)",
+                cudaGraphConditionalHandleCreate(
+                    &ctx.adaptive_k1_compute_handle,
+                    ctx.adaptive_step_graph,
+                    0,
+                    0))) {
+            context_destroy_adaptive_step_graph(ctx);
+            return false;
+        }
+
+        cudaKernelNodeParams reset_params{};
+        void *reset_arguments[] = {
+            &ctx.adaptive_step_active_handle,
+            &ctx.adaptive_fsal_copy_handle,
+            &ctx.adaptive_k1_compute_handle,
+            &ctx.adaptive_loop_handle,
+            &ctx.adaptive_policy_scratch,
+            &ctx.adaptive_batch_state};
+        reset_params.func = reinterpret_cast<void *>(
+            reset_adaptive_loop_condition_fsal_kernel);
+        reset_params.gridDim = dim3(1, 1, 1);
+        reset_params.blockDim = dim3(1, 1, 1);
+        reset_params.kernelParams = reset_arguments;
+        if (!graph_ok(
+                ctx,
+                "cudaGraphAddKernelNode(adaptive_loop_reset_fsal)",
+                cudaGraphAddKernelNode(
+                    &reset_node,
+                    ctx.adaptive_step_graph,
+                    nullptr,
+                    0,
+                    &reset_params))) {
+            context_destroy_adaptive_step_graph(ctx);
+            return false;
+        }
+
+        // Snapshot tmp <- m ONLY when this step is active (current_time < target_time && !failed).
+        cudaGraphNodeParams snapshot_if_params{};
+        snapshot_if_params.type = cudaGraphNodeTypeConditional;
+        snapshot_if_params.conditional.handle = ctx.adaptive_step_active_handle;
+        snapshot_if_params.conditional.type = cudaGraphCondTypeIf;
+        snapshot_if_params.conditional.size = 1;
+        cudaGraphNode_t snapshot_if_node = nullptr;
+        if (!graph_ok(
+                ctx,
+                "cudaGraphAddNode(adaptive_snapshot_if)",
+                add_graph_node_compat(
+                    &snapshot_if_node,
+                    ctx.adaptive_step_graph,
+                    &reset_node,
+                    1,
+                    &snapshot_if_params))) {
+            context_destroy_adaptive_step_graph(ctx);
+            return false;
+        }
+        if (!add_copy_vector_field_node(
+                ctx,
+                snapshot_if_params.conditional.phGraph_out[0],
+                ctx.tmp,
+                ctx.m,
+                "cudaGraphAddKernelNode(adaptive_snapshot_copy)")) {
+            context_destroy_adaptive_step_graph(ctx);
+            return false;
+        }
+
+        // Reuse k_fsal -> k1 when valid (skips Stage 1 RHS on consecutive steps).
+        cudaGraphNodeParams fsal_if_params{};
+        fsal_if_params.type = cudaGraphNodeTypeConditional;
+        fsal_if_params.conditional.handle = ctx.adaptive_fsal_copy_handle;
+        fsal_if_params.conditional.type = cudaGraphCondTypeIf;
+        fsal_if_params.conditional.size = 1;
+        cudaGraphNode_t fsal_if_node = nullptr;
+        if (!graph_ok(
+                ctx,
+                "cudaGraphAddNode(adaptive_fsal_copy_if)",
+                add_graph_node_compat(
+                    &fsal_if_node,
+                    ctx.adaptive_step_graph,
+                    &snapshot_if_node,
+                    1,
+                    &fsal_if_params))) {
+            context_destroy_adaptive_step_graph(ctx);
+            return false;
+        }
+        if (!add_copy_vector_field_node(
+                ctx,
+                fsal_if_params.conditional.phGraph_out[0],
+                ctx.k1,
+                ctx.k_fsal,
+                "cudaGraphAddKernelNode(adaptive_fsal_copy)")) {
+            context_destroy_adaptive_step_graph(ctx);
+            return false;
+        }
+
+        // Otherwise compute Stage 1 k1 ONCE before the retry WHILE loop.
+        cudaGraphNodeParams k1_if_params{};
+        k1_if_params.type = cudaGraphNodeTypeConditional;
+        k1_if_params.conditional.handle = ctx.adaptive_k1_compute_handle;
+        k1_if_params.conditional.type = cudaGraphCondTypeIf;
+        k1_if_params.conditional.size = 1;
+        cudaGraphNode_t k1_if_node = nullptr;
+        if (!graph_ok(
+                ctx,
+                "cudaGraphAddNode(adaptive_k1_compute_if)",
+                add_graph_node_compat(
+                    &k1_if_node,
+                    ctx.adaptive_step_graph,
+                    &snapshot_if_node,
+                    1,
+                    &k1_if_params))) {
+            context_destroy_adaptive_step_graph(ctx);
+            return false;
+        }
+        ctx.adaptive_step_graph_k1_body = k1_if_params.conditional.phGraph_out[0];
+        if (k1_body_out != nullptr) *k1_body_out = ctx.adaptive_step_graph_k1_body;
+
+        while_deps[0] = fsal_if_node;
+        while_deps[1] = k1_if_node;
+        while_dep_count = 2;
+    } else {
+        cudaKernelNodeParams reset_params{};
+        void *reset_arguments[] = {
+            &ctx.adaptive_loop_handle,
+            &ctx.adaptive_policy_scratch,
+            &ctx.adaptive_batch_state};
+        reset_params.func = reinterpret_cast<void *>(
+            reset_adaptive_loop_condition_kernel);
+        reset_params.gridDim = dim3(1, 1, 1);
+        reset_params.blockDim = dim3(1, 1, 1);
+        reset_params.kernelParams = reset_arguments;
+        if (!graph_ok(
+                ctx,
+                "cudaGraphAddKernelNode(adaptive_loop_reset)",
+                cudaGraphAddKernelNode(
+                    &reset_node,
+                    ctx.adaptive_step_graph,
+                    nullptr,
+                    0,
+                    &reset_params))) {
+            context_destroy_adaptive_step_graph(ctx);
+            return false;
+        }
+        while_deps[0] = reset_node;
+        while_dep_count = 1;
     }
 
     cudaGraphNodeParams conditional_params{};
@@ -194,8 +430,8 @@ bool context_begin_adaptive_step_graph_build(
             add_graph_node_compat(
                 &conditional_node,
                 ctx.adaptive_step_graph,
-                &reset_node,
-                1,
+                while_deps,
+                while_dep_count,
                 &conditional_params))) {
         context_destroy_adaptive_step_graph(ctx);
         return false;
@@ -238,6 +474,47 @@ bool context_begin_adaptive_step_graph_build(
     return true;
 }
 
+} // namespace
+
+void context_destroy_adaptive_step_graph(Context &ctx) {
+    if (ctx.adaptive_step_graph_exec != nullptr) {
+        cudaGraphExecDestroy(ctx.adaptive_step_graph_exec);
+        ctx.adaptive_step_graph_exec = nullptr;
+    }
+    if (ctx.adaptive_step_graph != nullptr) {
+        cudaGraphDestroy(ctx.adaptive_step_graph);
+        ctx.adaptive_step_graph = nullptr;
+    }
+    if (ctx.adaptive_graph_capture_stream != nullptr) {
+        cudaStreamDestroy(ctx.adaptive_graph_capture_stream);
+        ctx.adaptive_graph_capture_stream = nullptr;
+    }
+    ctx.adaptive_graph_capture_active = false;
+    ctx.adaptive_graph_has_k1_stage = false;
+    ctx.adaptive_step_graph_body = nullptr;
+    ctx.adaptive_step_graph_k1_body = nullptr;
+    ctx.adaptive_step_active_handle = {};
+    ctx.adaptive_fsal_copy_handle = {};
+    ctx.adaptive_k1_compute_handle = {};
+    ctx.adaptive_loop_handle = {};
+    ctx.adaptive_graph_integrator = 0;
+    ctx.adaptive_graph_precision = 0;
+    ctx.adaptive_graph_source_revision = 0;
+    ctx.adaptive_graph_field_revision = 0;
+    ctx.adaptive_graph_transport_revision = 0;
+    ctx.adaptive_graph_projection_policy_identity = 0;
+    ctx.adaptive_graph_build_is_recapture = false;
+    context_clear_local_pipeline_graph_template(ctx);
+}
+
+bool context_begin_adaptive_step_graph_build(
+    Context &ctx,
+    cudaGraph_t &conditional_body)
+{
+    return begin_adaptive_step_graph_build_impl(
+        ctx, conditional_body, nullptr, false);
+}
+
 bool context_adaptive_step_graph_key_matches(
     const Context &ctx,
     uint32_t integrator,
@@ -266,6 +543,10 @@ bool context_adaptive_step_graph_configuration_supported(Context &ctx) {
     // time, so a time-dependent drive would be evaluated at a frozen time.
     if (ctx.regional_field_drive_time_dependent) {
         ctx.last_error = "adaptive_device_loop_time_dependent_regional_drive_unsupported";
+        return false;
+    }
+    if (!ctx.slonczewski_time_program.empty()) {
+        ctx.last_error = "adaptive_device_loop_slonczewski_time_expression_unsupported";
         return false;
     }
     if (ctx.gpu_transport_rhs.active) {
@@ -303,6 +584,77 @@ bool context_begin_adaptive_step_graph_body_capture(
         return false;
     }
     context_begin_local_pipeline_graph_capture(ctx);
+    ctx.adaptive_graph_capture_active = true;
+    return true;
+}
+
+bool context_begin_adaptive_step_graph_fsal_capture(
+    Context &ctx,
+    cudaStream_t &capture_stream)
+{
+    cudaGraph_t conditional_body = nullptr;
+    cudaGraph_t k1_body = nullptr;
+    if (!begin_adaptive_step_graph_build_impl(
+            ctx, conditional_body, &k1_body, true)) {
+        return false;
+    }
+    capture_stream = ctx.adaptive_graph_capture_stream;
+    const cudaError_t error = cudaStreamBeginCaptureToGraph(
+        capture_stream,
+        k1_body,
+        nullptr,
+        nullptr,
+        0,
+        cudaStreamCaptureModeRelaxed);
+    if (!graph_ok(
+            ctx,
+            "cudaStreamBeginCaptureToGraph(adaptive_step_k1)",
+            error)) {
+        context_destroy_adaptive_step_graph(ctx);
+        return false;
+    }
+    context_begin_local_pipeline_graph_capture(ctx);
+    ctx.adaptive_graph_capture_active = true;
+    return true;
+}
+
+bool context_switch_adaptive_step_graph_to_attempt_capture(
+    Context &ctx,
+    cudaStream_t capture_stream,
+    bool k1_enqueued)
+{
+    const cudaError_t end_error = cudaStreamEndCapture(capture_stream, nullptr);
+    ctx.adaptive_graph_capture_active = false;
+    if (end_error != cudaSuccess || !k1_enqueued) {
+        if (end_error != cudaSuccess) {
+            set_cuda_error(ctx, "cudaStreamEndCapture(adaptive_step_k1)", end_error);
+        } else if (ctx.last_error.empty()) {
+            ctx.last_error = "adaptive_step_graph_k1_capture_failed";
+        }
+        context_destroy_adaptive_step_graph(ctx);
+        return false;
+    }
+    if (!context_finish_local_pipeline_graph_k1_capture(ctx)) {
+        if (ctx.last_error.empty()) {
+            ctx.last_error = "adaptive_step_graph_local_pipeline_accounting_failed";
+        }
+        context_destroy_adaptive_step_graph(ctx);
+        return false;
+    }
+    const cudaError_t begin_error = cudaStreamBeginCaptureToGraph(
+        capture_stream,
+        ctx.adaptive_step_graph_body,
+        nullptr,
+        nullptr,
+        0,
+        cudaStreamCaptureModeRelaxed);
+    if (!graph_ok(
+            ctx,
+            "cudaStreamBeginCaptureToGraph(adaptive_step_attempt)",
+            begin_error)) {
+        context_destroy_adaptive_step_graph(ctx);
+        return false;
+    }
     ctx.adaptive_graph_capture_active = true;
     return true;
 }
@@ -462,10 +814,15 @@ bool context_launch_adaptive_step_graph_batch(
         ctx.last_error = "adaptive_step_graph_batch_invalid";
         return false;
     }
+    const FsalReuseDecision initial_fsal = ctx.adaptive_graph_has_k1_stage
+        ? rhs_allows_fsal_reuse(ctx, initial_control.dt_candidate)
+        : FsalReuseDecision{false, FULLMAG_FDM_FSAL_INVALIDATION_CACHE_EMPTY};
     AdaptiveDeviceBatchState initial_batch{};
     initial_batch.current_time = current_time;
     initial_batch.target_time = target_time;
     initial_batch.max_steps = max_steps;
+    initial_batch.reserved0 = adaptive_batch_pack_fsal_state(
+        initial_fsal.allowed, 0U, 0U);
     cudaError_t error = cudaMemcpyAsync(
         ctx.adaptive_policy_scratch,
         &initial_control,
@@ -484,14 +841,15 @@ bool context_launch_adaptive_step_graph_batch(
     if (!graph_ok(ctx, "cudaMemcpyAsync(adaptive_batch H2D)", error)) {
         return false;
     }
-    const bool has_snapshot = ctx.m.x != nullptr && ctx.m.y != nullptr &&
+    const bool needs_host_snapshot = !ctx.adaptive_graph_has_k1_stage &&
+        ctx.m.x != nullptr && ctx.m.y != nullptr &&
         ctx.m.z != nullptr && ctx.tmp.x != nullptr && ctx.tmp.y != nullptr &&
         ctx.tmp.z != nullptr && ctx.cell_count != 0;
     const size_t snapshot_bytes = static_cast<size_t>(ctx.cell_count) *
         (ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE
             ? sizeof(double) : sizeof(float));
     for (uint32_t step = 0; step < max_steps; ++step) {
-        if (has_snapshot) {
+        if (needs_host_snapshot) {
             error = cudaMemcpyAsync(
                 ctx.tmp.x, ctx.m.x, snapshot_bytes,
                 cudaMemcpyDeviceToDevice, nullptr);
@@ -571,9 +929,27 @@ bool context_launch_adaptive_step_graph_batch(
     } else {
         ctx.local_pipeline_accounting_valid = false;
     }
+    const uint32_t fsal_reuses =
+        adaptive_batch_fsal_reuse_count(terminal_batch.reserved0);
+    const uint32_t k1_evals =
+        adaptive_batch_k1_eval_count(terminal_batch.reserved0);
+    if (ctx.adaptive_graph_has_k1_stage && (fsal_reuses + k1_evals) > 0) {
+        context_note_fsal_decision(ctx, initial_fsal);
+        const uint32_t initial_reused = initial_fsal.allowed ? 1U : 0U;
+        if (fsal_reuses > initial_reused) {
+            ctx.step_fsal_reused = true;
+            ctx.fsal_invalidation_reason = FULLMAG_FDM_FSAL_INVALIDATION_NONE;
+            ctx.rhs_evaluations_saved +=
+                static_cast<uint64_t>(fsal_reuses - initial_reused);
+        }
+    }
     if (graph_attempt_executions != 0) {
         context_record_local_pipeline_graph_attempts(
-            ctx, graph_attempt_executions);
+            ctx,
+            graph_attempt_executions,
+            ctx.adaptive_graph_has_k1_stage
+                ? static_cast<uint64_t>(k1_evals)
+                : UINT64_MAX);
     }
     accepted_step_count = terminal_batch.accepted_count;
     if (terminal_batch.failed != 0) {

@@ -641,6 +641,99 @@ void oersted_plan_import_validates_exclusive_realizations_and_copies_field() {
         "Oersted length error should identify explicit field length");
 }
 
+int stub_stage_oersted_evaluate(
+    void * /*user_data*/,
+    const double * /*m_xyz*/,
+    uint64_t /*m_len*/,
+    double /*evaluation_time_s*/,
+    uint64_t /*stage_identity*/,
+    double *out_h_xyz,
+    uint64_t out_h_len,
+    uint64_t *out_source_state_revision,
+    char * /*error_buf*/,
+    uint64_t /*error_capacity*/)
+{
+    if (out_h_len >= 3u) {
+        out_h_xyz[0] = 11.0;
+        out_h_xyz[1] = -22.0;
+        out_h_xyz[2] = 33.0;
+    }
+    if (out_source_state_revision != nullptr) {
+        *out_source_state_revision = 7u;
+    }
+    return 0;
+}
+
+void unbinding_stage_oersted_callback_clears_stale_field() {
+    fullmag::fem::Context ctx;
+    ctx.mesh.n_nodes = 1;
+    fullmag_fem_stage_oersted_callback_v1 callback{};
+    callback.abi_version = FULLMAG_FEM_STAGE_OERSTED_CALLBACK_ABI_VERSION;
+    callback.struct_size = sizeof(callback);
+    callback.evaluate = &stub_stage_oersted_evaluate;
+
+    std::string error;
+    check(
+        fullmag::fem::configure_oersted_stage_callback(ctx, &callback, error),
+        error.c_str());
+    const std::vector<double> m = {1.0, 0.0, 0.0};
+    check(
+        fullmag::fem::materialize_oersted_stage_field(ctx, m, 1.0e-12, 1u, error),
+        error.c_str());
+    std::vector<double> h_eff = {1.0, 2.0, 3.0};
+    fullmag::fem::add_oersted_field(ctx, 1.0e-12, h_eff);
+    check_near(h_eff[0], 12.0, 0.0, "bound stage Oersted callback contributes Hx");
+    check_near(h_eff[1], -20.0, 0.0, "bound stage Oersted callback contributes Hy");
+    check_near(h_eff[2], 36.0, 0.0, "bound stage Oersted callback contributes Hz");
+
+    check(
+        fullmag::fem::configure_oersted_stage_callback(ctx, nullptr, error),
+        error.c_str());
+    check(!ctx.oersted.has_stage_callback, "unbound callback flag cleared");
+    check(ctx.oersted.h_xyz.empty(), "unbinding stage Oersted callback clears stale h_xyz");
+    check(!ctx.oersted.materialized_valid, "unbinding stage Oersted callback resets cache flag");
+
+    std::vector<double> h_eff_after_unbind = {1.0, 2.0, 3.0};
+    fullmag::fem::add_oersted_field(ctx, 2.0e-12, h_eff_after_unbind);
+    check_near(h_eff_after_unbind[0], 1.0, 0.0, "unbound stage callback injects zero Hx");
+    check_near(h_eff_after_unbind[1], 2.0, 0.0, "unbound stage callback injects zero Hy");
+    check_near(h_eff_after_unbind[2], 3.0, 0.0, "unbound stage callback injects zero Hz");
+}
+
+void materialize_oersted_field_caches_unchanged_scale_and_avoids_double_scaling() {
+    fullmag::fem::Context ctx;
+    configure_cylinder_context(ctx);
+    ctx.oersted.time_dep_kind = 0u; // constant current
+    std::string error;
+    check(fullmag::fem::normalize_oersted_cylinder_axis(ctx, error), error.c_str());
+    check(fullmag::fem::initialize_oersted_cylinder_field(ctx, error), error.c_str());
+
+    const auto &first = fullmag::fem::materialize_oersted_field(ctx, 0.0);
+    check_near(first[4], 3.0 / (4.0 * kPiTest), 1e-15, "initial cylinder materialize");
+    check(ctx.oersted.materialized_valid, "cylinder materialize sets cache valid");
+
+    // Plant sentinel and call again with identical scale -> cache hit skips rescaling.
+    ctx.oersted.h_xyz[4] = 98765.0;
+    const auto &cached = fullmag::fem::materialize_oersted_field(ctx, 1.0e-9);
+    check_near(cached[4], 98765.0, 0.0,
+               "constant-scale materialize_oersted_field must reuse cached buffer");
+
+    // Changing current alters scale -> cache miss refreshes h_xyz.
+    ctx.oersted.current = 6.0;
+    const auto &refreshed = fullmag::fem::materialize_oersted_field(ctx, 1.0e-9);
+    check_near(refreshed[4], 6.0 / (4.0 * kPiTest), 1e-15,
+               "scale change must refresh materialized Oersted buffer");
+
+    const std::filesystem::path root = fem_source_root();
+    const std::string effective_field =
+        read_text_file(root / "cpu" / "mfem" / "interactions" / "effective_field.cpp");
+    check(
+        effective_field.find("add_materialized_oersted_field(ctx, h_eff_xyz);") !=
+                std::string::npos &&
+            effective_field.find("add_oersted_field(ctx,") == std::string::npos,
+        "effective_field.cpp must call add_materialized_oersted_field after materialize_oersted_stage_field");
+}
+
 } // namespace
 
 int main() {
@@ -659,5 +752,7 @@ int main() {
     gpu_public_oersted_sync_and_async_snapshot_select_realized_buffer();
     public_oersted_field_leaves_explicit_nodal_input_unscaled();
     oersted_plan_import_validates_exclusive_realizations_and_copies_field();
+    unbinding_stage_oersted_callback_clears_stale_field();
+    materialize_oersted_field_caches_unchanged_scale_and_avoids_double_scaling();
     return 0;
 }

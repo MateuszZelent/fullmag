@@ -200,27 +200,26 @@ inline bool equilibrate_and_check_hermitian(OpenAirboxAugmentedPencil &pencil)
     return true;
 }
 
-} // namespace augmented_pencil_detail
-
-// Q is the native complex tangent coordinate. With s = operator_scale and
-// c = shifted_mass_coefficient the magnetic block is s*A_qq - i*c*B_qq.
-// Multiplying the potential rows by -s*mu0 makes the reciprocal coupling
-// Hermitian and leaves the zero potential RHS unchanged. See note 0830.
-inline std::optional<OpenAirboxAugmentedPencil> assemble_open_airbox_augmented_pencil(
+inline std::optional<OpenAirboxAugmentedPencil> assemble_real_airbox_augmented_pencil_impl(
     const PoissonAirboxEigenBlockProblem &problem,
     double operator_scale,
     double shifted_mass_coefficient,
-    double mu0)
+    double mu0,
+    bool allow_periodic_robin)
 {
-    using namespace augmented_pencil_detail;
     constexpr auto limit = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
     const auto q = problem.q_dof_count;
     const auto phi = problem.phi_dof_count;
+    const bool open_k0 = token_is(problem.demag_kind, "open_airbox_k0") &&
+        problem.magnetic_pair_count == 0 && problem.airbox_pair_count == 0;
+    const bool periodic_k0 = allow_periodic_robin &&
+        token_is(problem.demag_kind, "periodic_airbox_k0") &&
+        problem.magnetic_pair_count > 0 && problem.airbox_pair_count > 0 &&
+        std::isfinite(problem.robin_beta) && problem.robin_beta > 0.0;
     if (q == 0 || phi == 0 || phi > limit || q > limit - phi ||
         !problem.k0_only || !problem.alpha_zero_required || !problem.real_fem_blocks ||
-        problem.magnetic_pair_count != 0 || problem.airbox_pair_count != 0 ||
+        (!open_k0 && !periodic_k0) ||
         problem.phi_mean_weights_count != 0 ||
-        !token_is(problem.demag_kind, "open_airbox_k0") ||
         !token_is(problem.outer_boundary_kind, "poisson_robin") ||
         !token_is(problem.gauge_policy, "none") ||
         !std::isfinite(operator_scale) || operator_scale <= 0.0 ||
@@ -241,16 +240,20 @@ inline std::optional<OpenAirboxAugmentedPencil> assemble_open_airbox_augmented_p
     matrix.row_offsets.reserve(q + phi + 1);
     matrix.row_offsets.push_back(0);
 
-    const auto append = [&matrix](std::uint32_t column, std::complex<double> value) {
+    const auto append_structural = [&matrix](std::uint32_t column, std::complex<double> value) {
+        matrix.column_indices.push_back(column);
+        matrix.values.push_back(value);
+    };
+    const auto append_nonzero = [&matrix](std::uint32_t column, std::complex<double> value) {
         if (value != std::complex<double>{}) {
             matrix.column_indices.push_back(column);
             matrix.values.push_back(value);
         }
     };
-    const auto append_real_row = [&append](
+    const auto append_real_row = [&append_nonzero](
         const CsrMatrixView &block, std::uint64_t row, std::uint32_t offset, double scale) {
         for (auto entry = block.row_offsets[row]; entry < block.row_offsets[row + 1]; ++entry) {
-            append(offset + block.column_indices[entry], scale * block.values[entry]);
+            append_nonzero(offset + block.column_indices[entry], scale * block.values[entry]);
         }
     };
     const auto commit_row = [&] {
@@ -272,9 +275,15 @@ inline std::optional<OpenAirboxAugmentedPencil> assemble_open_airbox_augmented_p
             const auto ac = ai < a_end ? a.column_indices[ai] : q_offset;
             const auto bc = bi < b_end ? b.column_indices[bi] : q_offset;
             const auto column = std::min(ac, bc);
-            const double real = ac == column ? operator_scale * a.values[ai++] : 0.0;
-            const double imaginary = bc == column ? -shifted_mass_coefficient * b.values[bi++] : 0.0;
-            append(column, {real, imaginary});
+            const bool has_a = ac == column;
+            const bool has_b = bc == column;
+            const double a_raw = has_a ? a.values[ai++] : 0.0;
+            const double b_raw = has_b ? b.values[bi++] : 0.0;
+            // Preserve the shift-invariant structural union of nonzero A_qq and B_qq
+            // entries so CUDSS_PHASE_ANALYSIS can be reused across all shifts including 0.
+            if (a_raw != 0.0 || b_raw != 0.0) {
+                append_structural(column, {operator_scale * a_raw, -shifted_mass_coefficient * b_raw});
+            }
         }
         append_real_row(problem.A_qphi, row, q_offset, operator_scale);
         if (!commit_row()) {
@@ -292,6 +301,41 @@ inline std::optional<OpenAirboxAugmentedPencil> assemble_open_airbox_augmented_p
         return std::nullopt;
     }
     return result;
+}
+
+} // namespace augmented_pencil_detail
+
+// Q is the native complex tangent coordinate. With s = operator_scale and
+// c = shifted_mass_coefficient the magnetic block is s*A_qq - i*c*B_qq.
+// Multiplying the potential rows by -s*mu0 makes the reciprocal coupling
+// Hermitian and leaves the zero potential RHS unchanged. See note 0830.
+inline std::optional<OpenAirboxAugmentedPencil> assemble_open_airbox_augmented_pencil(
+    const PoissonAirboxEigenBlockProblem &problem,
+    double operator_scale,
+    double shifted_mass_coefficient,
+    double mu0)
+{
+    return augmented_pencil_detail::assemble_real_airbox_augmented_pencil_impl(
+        problem, operator_scale, shifted_mass_coefficient, mu0, /*allow_periodic_robin=*/false);
+}
+
+// Supports both open_airbox_k0 and mathematically eligible coercive-Robin
+// periodic_airbox_k0 (gauge_policy="none", zero mean-weight rows, Hermitian/reciprocal blocks).
+inline std::optional<OpenAirboxAugmentedPencil> assemble_k0_airbox_augmented_pencil(
+    const PoissonAirboxEigenBlockProblem &problem,
+    double operator_scale,
+    double shifted_mass_coefficient,
+    double mu0)
+{
+    return augmented_pencil_detail::assemble_real_airbox_augmented_pencil_impl(
+        problem, operator_scale, shifted_mass_coefficient, mu0, /*allow_periodic_robin=*/true);
+}
+
+inline bool k0_airbox_augmented_pencil_eligible(
+    const PoissonAirboxEigenBlockProblem &problem,
+    double mu0)
+{
+    return assemble_k0_airbox_augmented_pencil(problem, 1.0, 0.0, mu0).has_value();
 }
 
 // Assemble the phase-reduced Floquet shift directly from the five original
@@ -332,13 +376,17 @@ inline std::optional<OpenAirboxAugmentedPencil> assemble_floquet_airbox_augmente
     matrix.row_offsets.reserve(static_cast<std::size_t>(q + phi + 1u));
     matrix.row_offsets.push_back(0u);
 
-    const auto append = [&matrix](std::uint32_t column, std::complex<double> value) {
+    const auto append_structural = [&matrix](std::uint32_t column, std::complex<double> value) {
+        matrix.column_indices.push_back(column);
+        matrix.values.push_back(value);
+    };
+    const auto append_nonzero = [&matrix](std::uint32_t column, std::complex<double> value) {
         if (value != std::complex<double>{}) {
             matrix.column_indices.push_back(column);
             matrix.values.push_back(value);
         }
     };
-    const auto append_complex_row = [&append](
+    const auto append_complex_row = [&append_nonzero](
         const PoissonAirboxSharedDomainComplexCsrMatrix &block,
         std::uint64_t row,
         std::uint32_t column_offset,
@@ -346,7 +394,7 @@ inline std::optional<OpenAirboxAugmentedPencil> assemble_floquet_airbox_augmente
         for (auto entry = block.row_offsets[static_cast<std::size_t>(row)];
              entry < block.row_offsets[static_cast<std::size_t>(row + 1u)]; ++entry) {
             const auto index = static_cast<std::size_t>(entry);
-            append(column_offset + block.column_indices[index], scale * block.values[index]);
+            append_nonzero(column_offset + block.column_indices[index], scale * block.values[index]);
         }
     };
     const auto commit_row = [&matrix] {
@@ -368,14 +416,17 @@ inline std::optional<OpenAirboxAugmentedPencil> assemble_floquet_airbox_augmente
             const auto ac = ai < a_end ? blocks.a_qq.column_indices[static_cast<std::size_t>(ai)] : q_offset;
             const auto bc = bi < b_end ? blocks.b_qq.column_indices[static_cast<std::size_t>(bi)] : q_offset;
             const auto column = std::min(ac, bc);
-            std::complex<double> value{};
+            std::complex<double> a_raw{};
+            std::complex<double> b_raw{};
             if (ac == column) {
-                value += operator_scale * blocks.a_qq.values[static_cast<std::size_t>(ai++)];
+                a_raw = blocks.a_qq.values[static_cast<std::size_t>(ai++)];
             }
             if (bc == column) {
-                value += minus_i_shift * blocks.b_qq.values[static_cast<std::size_t>(bi++)];
+                b_raw = blocks.b_qq.values[static_cast<std::size_t>(bi++)];
             }
-            append(column, value);
+            if (a_raw != std::complex<double>{} || b_raw != std::complex<double>{}) {
+                append_structural(column, operator_scale * a_raw + minus_i_shift * b_raw);
+            }
         }
         append_complex_row(blocks.a_qphi, row, q_offset, operator_scale);
         if (!commit_row()) {

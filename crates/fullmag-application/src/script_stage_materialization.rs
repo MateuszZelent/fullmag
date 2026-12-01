@@ -37,7 +37,11 @@ pub fn resolve_script_until_seconds(
         ),
         fullmag_ir::StudyIR::Eigenmodes { .. } => Ok(0.0),
         fullmag_ir::StudyIR::FrequencyResponse { .. } => Ok(0.0),
-        fullmag_ir::StudyIR::Hysteresis { .. } | fullmag_ir::StudyIR::FieldOnly { .. } => Ok(0.0),
+        fullmag_ir::StudyIR::Hysteresis { .. }
+        | fullmag_ir::StudyIR::IvSweep { .. }
+        | fullmag_ir::StudyIR::BiasCurrentSweep { .. }
+        | fullmag_ir::StudyIR::RfFrequencySweep { .. }
+        | fullmag_ir::StudyIR::FieldOnly { .. } => Ok(0.0),
     }
 }
 
@@ -2523,7 +2527,10 @@ fn normalize_stage_sampling(ir: &mut ProblemIR) {
         fullmag_ir::StudyIR::AntennaFieldSolve { .. } => {}
         fullmag_ir::StudyIR::TimeEvolution { sampling, .. }
         | fullmag_ir::StudyIR::Relaxation { sampling, .. }
-        | fullmag_ir::StudyIR::Hysteresis { sampling, .. } => {
+        | fullmag_ir::StudyIR::Hysteresis { sampling, .. }
+        | fullmag_ir::StudyIR::IvSweep { sampling, .. }
+        | fullmag_ir::StudyIR::BiasCurrentSweep { sampling, .. }
+        | fullmag_ir::StudyIR::RfFrequencySweep { sampling, .. } => {
             *sampling = time_domain_sampling_from(sampling);
         }
         fullmag_ir::StudyIR::Eigenmodes {

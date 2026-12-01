@@ -2146,7 +2146,9 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
     }
 
     // --- Create FFT workspace once for the entire simulation ---
-    let mut fft_workspace = problem.create_workspace();
+    let mut fft_workspace = problem.try_create_workspace().map_err(|error| RunError {
+        message: error.to_string(),
+    })?;
     // Observation FFTs must not rebuild Newell spectra every accepted step or
     // contribute their counters to the integrator's workspace telemetry.
     let mut observation_fft_workspace: Option<FftWorkspace> = None;
@@ -2965,8 +2967,14 @@ pub(crate) fn execute_reference_fdm_with_terminal_context(
                 let mut full_fields_capture_error = None;
                 let cached_preview_fields = if full_fields_due {
                     let observation_workspace = if problem.terms.demag {
-                        Some(observation_fft_workspace
-                            .get_or_insert_with(|| problem.create_workspace()))
+                        if observation_fft_workspace.is_none() {
+                            observation_fft_workspace = Some(
+                                problem.try_create_workspace().map_err(|error| RunError {
+                                    message: error.to_string(),
+                                })?,
+                            );
+                        }
+                        observation_fft_workspace.as_mut()
                     } else {
                         None
                     };

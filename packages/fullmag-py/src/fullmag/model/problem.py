@@ -45,6 +45,12 @@ from fullmag.model.antenna import (
 )
 from fullmag.model.couplings import Coupling
 from fullmag.model.constraints import FrozenSpins
+from fullmag.model.circuit import ExternalCircuit
+from fullmag.model.mtj import (
+    ExchangeBiasInterface,
+    InterfacialAnisotropy,
+    TunnelBarrierInterface,
+)
 from fullmag.model.current_transport import CurrentTransport
 from fullmag.model.discretization import DiscretizationHints, FEM, PerObjectMeshRecipe
 from fullmag.model.dynamics import LLG
@@ -83,7 +89,18 @@ from fullmag.model.structure import (
     ObjectRegion,
     Region,
 )
-from fullmag.model.study import AntennaFieldSolve, Eigenmodes, FieldOnly, FrequencyResponse, Relaxation, TimeEvolution
+from fullmag.model.study import (
+    AntennaFieldSolve,
+    BiasCurrentSweep,
+    Eigenmodes,
+    FieldOnly,
+    FrequencyResponse,
+    Hysteresis,
+    IvSweep,
+    Relaxation,
+    RfFrequencySweep,
+    TimeEvolution,
+)
 from fullmag.model.selection import SelectionDefinition
 
 IR_VERSION = "0.3.0"
@@ -2734,7 +2751,7 @@ class Problem:
     name: str
     magnets: Sequence[Ferromagnet]
     energy: Sequence[EnergyTerm]
-    study: FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | FrequencyResponse | None = None
+    study: FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep | None = None
     dynamics: LLG | None = None
     outputs: Sequence[LegacyOutputSpec] | None = None
     discretization: DiscretizationHints | None = None
@@ -2757,6 +2774,10 @@ class Problem:
     solved_antenna_drives: Sequence[SolvedAntennaDrive] = ()
     antenna_spectrum_requests: Sequence[AntennaSpectrumRequest] = ()
     couplings: Sequence[Coupling] = ()
+    exchange_bias_interfaces: Sequence[ExchangeBiasInterface] = ()
+    interfacial_anisotropies: Sequence[InterfacialAnisotropy] = ()
+    tunnel_barriers: Sequence[TunnelBarrierInterface] = ()
+    external_circuits: Sequence[ExternalCircuit] = ()
     monitors: Sequence[PlanarMonitor] = ()
     excitation_analysis: SpinWaveExcitationAnalysis | None = None
     geometry_asset_cache: dict[str, dict[str, Any] | None] = field(
@@ -3059,6 +3080,35 @@ class Problem:
         ensure_unique_names(
             (coupling.coupling_id for coupling in self.couplings), "coupling ids"
         )
+        for attr, expected in (
+            ("exchange_bias_interfaces", ExchangeBiasInterface),
+            ("interfacial_anisotropies", InterfacialAnisotropy),
+            ("tunnel_barriers", TunnelBarrierInterface),
+            ("external_circuits", ExternalCircuit),
+        ):
+            seq = getattr(self, attr)
+            if any(not isinstance(item, expected) for item in seq):
+                raise TypeError(f"Problem.{attr} must contain {expected.__name__} objects")
+            ensure_unique_names((item.id for item in seq), f"{attr} ids")
+        for eb in self.exchange_bias_interfaces:
+            if eb.target_object_id not in magnet_aliases:
+                raise ValueError(
+                    f"exchange_bias_interfaces entry {eb.id!r} targets unknown magnetic object {eb.target_object_id!r}"
+                )
+        for ipma in self.interfacial_anisotropies:
+            if ipma.target_object_id not in magnet_aliases:
+                raise ValueError(
+                    f"interfacial_anisotropies entry {ipma.id!r} targets unknown magnetic object {ipma.target_object_id!r}"
+                )
+        barrier_ids = {barrier.id for barrier in self.tunnel_barriers}
+        for circuit in self.external_circuits:
+            resolved_bid = circuit.tunnel_barrier_id or (
+                self.tunnel_barriers[0].id if len(self.tunnel_barriers) == 1 else None
+            )
+            if barrier_ids and resolved_bid is not None and resolved_bid not in barrier_ids:
+                raise ValueError(
+                    f"external_circuits entry {circuit.id!r} references unknown tunnel_barrier_id {resolved_bid!r}"
+                )
         if any(not isinstance(monitor, PlanarMonitor) for monitor in self.monitors):
             raise TypeError("Problem.monitors must contain PlanarMonitor objects")
         ensure_unique_names((monitor.id for monitor in self.monitors), "planar monitor ids")
@@ -3446,8 +3496,28 @@ class Problem:
             for name, role in self.auxiliary_geometry_roles.items()
         ]
 
+        default_mtj_barrier_id = (
+            self.tunnel_barriers[0].id if len(self.tunnel_barriers) == 1 else None
+        )
+        has_mtj_fields = bool(
+            self.exchange_bias_interfaces
+            or self.interfacial_anisotropies
+            or self.tunnel_barriers
+            or self.external_circuits
+            or isinstance(self.study, (IvSweep, BiasCurrentSweep, RfFrequencySweep))
+            or (
+                isinstance(self.study, Hysteresis)
+                and (
+                    self.study.record_electrical
+                    or self.study.per_layer_magnetization
+                    or self.study.dc_bias_current != 0.0
+                    or self.study.circuit_id is not None
+                )
+            )
+        )
         result = {
             "ir_version": IR_VERSION,
+            **({"mtj_schema_version": "1.0.0"} if has_mtj_fields else {}),
             "problem_meta": {
                 "name": self.name,
                 "description": self.description,
@@ -3478,6 +3548,31 @@ class Problem:
                 for assignment in self._collect_material_parameter_fields()
             ],
             "couplings": [coupling.to_ir() for coupling in self.couplings],
+            **(
+                {"exchange_bias_interfaces": [item.to_ir() for item in self.exchange_bias_interfaces]}
+                if self.exchange_bias_interfaces
+                else {}
+            ),
+            **(
+                {"interfacial_anisotropies": [item.to_ir() for item in self.interfacial_anisotropies]}
+                if self.interfacial_anisotropies
+                else {}
+            ),
+            **(
+                {"tunnel_barriers": [item.to_ir() for item in self.tunnel_barriers]}
+                if self.tunnel_barriers
+                else {}
+            ),
+            **(
+                {
+                    "external_circuits": [
+                        item.to_ir(default_tunnel_barrier_id=default_mtj_barrier_id)
+                        for item in self.external_circuits
+                    ]
+                }
+                if self.external_circuits
+                else {}
+            ),
             "planar_monitors": [monitor.to_ir() for monitor in self.monitors],
             "field_drives": [drive.to_ir() for drive in self.field_drives],
             **(
@@ -3669,7 +3764,7 @@ class Problem:
             hybrid=self.discretization.hybrid,
         )
 
-    def _normalize_study(self) -> FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | FrequencyResponse:
+    def _normalize_study(self) -> FieldOnly | AntennaFieldSolve | TimeEvolution | Relaxation | Eigenmodes | FrequencyResponse | Hysteresis | IvSweep | BiasCurrentSweep | RfFrequencySweep:
         if self.study is not None and (self.dynamics is not None or self.outputs is not None):
             raise ValueError(
                 "Problem accepts either study=... or the legacy dynamics=... and outputs=... shape, not both"

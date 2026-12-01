@@ -3116,7 +3116,8 @@ def _read_publication_observation(read, *, deadline):
             time.sleep(min(attempt + 1, remaining))
 
 
-def _wait_for_publication(control, operation, backend_id, *, timeout=14400, publication_pins=None):
+def _wait_for_publication(control, operation, backend_id, *, timeout=14400, publication_pins=None,
+                          defer_handoff_log=False):
     """A previous succeeded package is not evidence that this start finished."""
     import fullmag_docker_runtime as runtime
     deadline = time.monotonic() + timeout
@@ -3146,7 +3147,11 @@ def _wait_for_publication(control, operation, backend_id, *, timeout=14400, publ
             handoff_seen = "phase=start state=handoff" in logs
             if handoff_seen:
                 operation["receipt"]["backend_package_cache_hit"] = "phase=start state=cache-hit" in logs
-                control.write(operation["root"] + "/handoff-log.json", {"started_at": started_at, "log": logs})
+                handoff_record = {"started_at": started_at, "log": logs}
+                if defer_handoff_log:
+                    operation["_pending_handoff_log"] = handoff_record
+                else:
+                    control.write(operation["root"] + "/handoff-log.json", handoff_record)
         if handoff_seen:
             raw = _read_publication_observation(lambda budget: docker_capture(
                 "exec", backend_id, "/usr/local/bin/python3", "-c",
@@ -3163,7 +3168,7 @@ def _wait_for_publication(control, operation, backend_id, *, timeout=14400, publ
         if time.monotonic() - last_report > 45:
             mirror_console("Backend startup is in progress (build, package validation or runtime handoff); see backend service logs. Docker data retained.\n")
             last_report = time.monotonic()
-        time.sleep(3)
+        time.sleep(1)
     raise DockerObservationBudgetExceeded("Backend publication observation timed out; services and volumes retained")
 
 
@@ -3202,12 +3207,21 @@ def _finish(control, operation, document, backend_id, frontend_id, selected, sta
     inputs = {"image_id": image, "toolchain_image_id": toolchain["image_id"],
               "guest_provenance_path": "/opt/fullmag/control/backend/runtime-provenance.json",
               **operator_probe_record}
-    receipt, provenance = _wait_for_publication(control, operation, backend_id)
-    control.write(operation["root"] + "/backend-build-receipt.json", receipt)
-    control.write(operation["root"] + "/provenance.json", provenance)
+    delegation_reused = certificate.get("restart_verified") is True
+    cgroup_enabled = (
+        document["services"]["backend"]["environment"].get("FULLMAG_WORKER_CGROUP_PROFILE")
+        is not None
+    )
+    fast_cgroup_first = delegation_reused and cgroup_enabled
+    if fast_cgroup_first:
+        receipt, provenance = _wait_for_publication(
+            control, operation, backend_id, defer_handoff_log=True
+        )
+    else:
+        receipt, provenance = _wait_for_publication(control, operation, backend_id)
     operation["receipt"]["config_sha256"] = hashlib.sha256(canonical(document)).hexdigest()
     operation["receipt"]["storage_profile"] = certificate["storage_profile"]
-    operation["receipt"]["storage_delegation_reused"] = certificate.get("restart_verified") is True
+    operation["receipt"]["storage_delegation_reused"] = delegation_reused
     # Use the existing source/binary validation before rotating Windows admission.
     inputs.update(device_access=document["services"]["backend"]["environment"]["FULLMAG_DOCKER_DEVICE_ACCESS"],
         gpu_preflight="PASS" if document["services"]["backend"]["environment"]["FULLMAG_DOCKER_DEVICE_ACCESS"] == "gpu" else "NOT_REQUIRED",
@@ -3218,25 +3232,58 @@ def _finish(control, operation, document, backend_id, frontend_id, selected, sta
     # Keep the exact frozen operator record in the final operation receipt and
     # in the assembly input consumed by runtime admission.
     operation["receipt"].update(operator_probe_record)
-    assembly = runtime._assembly_from_backend_start(inputs, receipt, provenance, container_id=backend_id)
-    # An admitted delegation intentionally permits subsequent live builds.
-    # Rotating it back to unverified after handoff races the serving process.
-    if certificate.get("restart_verified") is not True:
-        certificate = runtime._refresh_development_certificate(certificate, assembly, inputs)
-        host = _session_host()
-        host.write_bound_evidence(certificate_path, certificate)
-        host.publish_evidence(state / host.OWNER_NAME, certificate)
-    log_writer = lambda output: control.write(operation["root"] + "/storage-probe-log.json", {"log": output})
-    if os.name == "nt":
-        runtime._complete_backend_storage_preflight(docker_text, backend_id, state, certificate_path, certificate, None,
-                                                   log_writer=log_writer)
-    else:
-        _session_host().complete_preflight(docker_text, backend_id, state, certificate_path, certificate,
-                                           log_writer=log_writer)
-    # The backend publishes its cgroup request only after storage admission.
-    # Complete the independent guest probes first to avoid a circular wait.
     import docker_worker_cgroup
-    docker_worker_cgroup.ensure_delegation(control, operation, document, backend_id, image, selected)
+    log_writer = lambda output: control.write(operation["root"] + "/storage-probe-log.json", {"log": output})
+    if fast_cgroup_first:
+        # On a restarted container whose storage delegation is already verified,
+        # backend_dev passes its storage gate immediately and opens a 30s
+        # worker-cgroup restart grace window. Delegate the worker cgroup first
+        # (before control-volume receipt writes and redundant storage probes)
+        # so delegation finishes well inside the grace window, then flush all
+        # receipts and complete storage preflight.
+        receipts_flushed = False
+        def _flush_publication_receipts():
+            nonlocal receipts_flushed
+            if receipts_flushed:
+                return
+            receipts_flushed = True
+            pending_handoff = operation.pop("_pending_handoff_log", None)
+            if pending_handoff is not None:
+                control.write(operation["root"] + "/handoff-log.json", pending_handoff)
+            control.write(operation["root"] + "/backend-build-receipt.json", receipt)
+            control.write(operation["root"] + "/provenance.json", provenance)
+        try:
+            docker_worker_cgroup.ensure_delegation(control, operation, document, backend_id, image, selected)
+        finally:
+            _flush_publication_receipts()
+        runtime._assembly_from_backend_start(inputs, receipt, provenance, container_id=backend_id)
+        if os.name == "nt":
+            runtime._complete_backend_storage_preflight(docker_text, backend_id, state, certificate_path, certificate, None,
+                                                       log_writer=log_writer)
+        else:
+            _session_host().complete_preflight(docker_text, backend_id, state, certificate_path, certificate,
+                                               log_writer=log_writer)
+    else:
+        control.write(operation["root"] + "/backend-build-receipt.json", receipt)
+        control.write(operation["root"] + "/provenance.json", provenance)
+        assembly = runtime._assembly_from_backend_start(inputs, receipt, provenance, container_id=backend_id)
+        # An admitted delegation intentionally permits subsequent live builds.
+        # Rotating it back to unverified after handoff races the serving process.
+        if not delegation_reused:
+            certificate = runtime._refresh_development_certificate(certificate, assembly, inputs)
+            host = _session_host()
+            host.write_bound_evidence(certificate_path, certificate)
+            host.publish_evidence(state / host.OWNER_NAME, certificate)
+        if os.name == "nt":
+            runtime._complete_backend_storage_preflight(docker_text, backend_id, state, certificate_path, certificate, None,
+                                                       log_writer=log_writer)
+        else:
+            _session_host().complete_preflight(docker_text, backend_id, state, certificate_path, certificate,
+                                               log_writer=log_writer)
+        # On a fresh start, the backend publishes its cgroup request only after
+        # storage admission. Complete the independent guest probes first to
+        # avoid a circular wait.
+        docker_worker_cgroup.ensure_delegation(control, operation, document, backend_id, image, selected)
     if ledger_profile.get("profile") == "group-ledger-v1":
         import docker_group_ledger as group_ledger
         ledger_attestation = group_ledger.validate_container(
@@ -8940,6 +8987,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
                     operation["receipt"]["backend_exit_code"] = stopped["State"]["ExitCode"]
                     operation["receipt"]["native_drain_authenticated"] = True
                 return
+            import docker_worker_cgroup
+            docker_worker_cgroup.stage_helper(control, operation, document, selected)
             docker_capture("start", ids["backend"], timeout=90)
             if not headless:
                 docker_capture("start", ids["frontend"], timeout=90)
@@ -9961,6 +10010,8 @@ with urllib.request.urlopen('http://127.0.0.1:8081/v2/platform/health',timeout=5
             operation["daemon_pending"] = True
             compose_capture(document, "start", "frontend", timeout=90)
         if restart_backend:
+            import docker_worker_cgroup
+            docker_worker_cgroup.stage_helper(control, operation, document, selected)
             operation["daemon_pending"] = True
             compose_capture(document, "start", "backend", timeout=90)
         _record_service_pins(control, operation, document, ids["backend"], ids["frontend"])

@@ -9,12 +9,14 @@
 #define FULLMAG_FDM_CONTEXT_HPP
 
 #include "fullmag_fdm.h"
+#include "fullmag_time_expression.h"
 #include "execution_receipt.hpp"
 #include "multilayer_batch_contract.hpp"
 #include "spin_torque.hpp"
 
 #include <cstdint>
 #include <cstddef>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -68,8 +70,12 @@ struct RegionalFieldDriveParams {
 /// Values of the HOST_MULTIPLIER drives at one field-build time, evaluated on
 /// the host and passed to the kernels by value (as mumax3 passes its time
 /// multipliers), so no per-cell time evaluation and no upload per step.
+inline constexpr uint32_t kMaxPrecomputedRegionalDriveMultipliers = 32;
+
 struct RegionalFieldDriveHostMultipliers {
     double value[FULLMAG_FDM_MAX_HOST_MULTIPLIER_DRIVES] = {};
+    double precomputed[kMaxPrecomputedRegionalDriveMultipliers] = {};
+    uint32_t precomputed_count = 0;
 };
 
 // Fixed-size CUDA transfer pool for observable snapshots.  The solver never
@@ -186,6 +192,9 @@ struct DeviceMultilayerLayer {
     DeviceVectorField h_dmi;
     DeviceVectorField h_rotated_dmi;
     DeviceVectorField h_ani;
+    DeviceVectorField h_mtj;
+    DeviceVectorField t_mtj;     // direct Gilbert torque source T_G [s^-1]
+    DeviceVectorField h_oersted; // nonvariational Oersted H_oe,tot [A/m]
     DeviceVectorField tmp;
     DeviceVectorField k1;
     DeviceVectorField k2;
@@ -196,6 +205,94 @@ struct DeviceMultilayerLayer {
     bool periodic_x = false;
     bool periodic_y = false;
     DeviceMultilayerPushMap push_map;
+    uint64_t mtj_iec_row_count = 0;
+    uint32_t *mtj_iec_target_cells = nullptr;
+    uint32_t *mtj_iec_row_offsets = nullptr;
+    uint32_t *mtj_iec_partner_layers = nullptr;
+    uint32_t *mtj_iec_partner_cells = nullptr;
+    double *mtj_iec_areas = nullptr;
+    double *mtj_iec_j1 = nullptr;
+    double *mtj_iec_j2 = nullptr;
+    uint64_t mtj_eb_row_count = 0;
+    uint32_t *mtj_eb_target_cells = nullptr;
+    uint32_t *mtj_eb_row_offsets = nullptr;
+    double *mtj_eb_areas = nullptr;
+    double *mtj_eb_jeb = nullptr;
+    double *mtj_eb_krot = nullptr;
+    double *mtj_eb_dir_x = nullptr;
+    double *mtj_eb_dir_y = nullptr;
+    double *mtj_eb_dir_z = nullptr;
+    uint64_t mtj_ipma_row_count = 0;
+    uint32_t *mtj_ipma_target_cells = nullptr;
+    uint32_t *mtj_ipma_row_offsets = nullptr;
+    double *mtj_ipma_areas = nullptr;
+    double *mtj_ipma_ks = nullptr;
+    double *mtj_ipma_norm_x = nullptr;
+    double *mtj_ipma_norm_y = nullptr;
+    double *mtj_ipma_norm_z = nullptr;
+    double *mtj_ipma_vcma_coeff = nullptr;
+    int32_t *mtj_ipma_vcma_barrier_idx = nullptr;
+    uint32_t *mtj_ipma_vcma_barrier_face = nullptr;
+    std::vector<uint32_t> mtj_ipma_csr_src_ipma_index;
+    std::vector<uint32_t> mtj_ipma_csr_src_face_index;
+};
+
+struct DeviceMultilayerMtjIecInterface {
+    uint32_t lower_layer_index = 0;
+    uint32_t upper_layer_index = 0;
+    uint64_t pair_count = 0;
+    double j1 = 0.0;
+    double j2 = 0.0;
+    uint32_t *lower_cells = nullptr;
+    uint32_t *upper_cells = nullptr;
+    double *face_areas = nullptr;
+};
+
+struct DeviceMultilayerMtjEbInterface {
+    uint32_t target_layer_index = 0;
+    uint64_t face_count = 0;
+    double j_eb = 0.0;
+    double k_rot = 0.0;
+    double dir[3] = {1.0, 0.0, 0.0};
+    uint32_t *target_cells = nullptr;
+    double *face_areas = nullptr;
+};
+
+struct DeviceMultilayerMtjIpmaInterface {
+    uint32_t target_layer_index = 0;
+    uint64_t face_count = 0;
+    double k_s = 0.0;
+    double normal[3] = {0.0, 0.0, 1.0};
+    uint32_t *target_cells = nullptr;
+    double *face_areas = nullptr;
+    bool vcma_enabled = false;
+    double vcma_xi = 0.0;
+    double barrier_thickness_m = 0.0;
+    int32_t vcma_barrier_index = -1;
+    uint32_t *vcma_barrier_face_map = nullptr;
+};
+
+struct MultilayerMtjTransportState;
+struct MultilayerMtjCircuitState;
+struct MultilayerMtjOerstedState;
+struct MultilayerMtjObservablesState;
+
+struct MtjDeviceObservableView {
+    const fullmag_mtj_circuit_stage_state_v1 *d_circuit_stage_state = nullptr;
+    const uint32_t *d_barrier_fl_cell_ids = nullptr;
+    const uint32_t *d_barrier_rl_cell_ids = nullptr;
+    const double *d_barrier_face_areas = nullptr;
+    const double *d_barrier_delta_phi_v = nullptr;
+    const double *d_barrier_g_local_spm2 = nullptr;
+    uint32_t barrier_face_count = 0;
+    uint32_t fl_layer_index = 0;
+    uint32_t rl_layer_index = 0;
+    double r_series_ohm = 0.0;
+    double r_p_ref_ohm = 0.0;
+    double v_breakdown_v = 0.0;
+    double rf_power_w = 0.0;
+    double v_dc_baseline_v = 0.0;
+    bool valid = false;
 };
 
 struct DeviceMultilayerTensorKernel {
@@ -204,6 +301,8 @@ struct DeviceMultilayerTensorKernel {
     uint32_t src_layer = 0;
     double z_shift_meters = 0.0;
     uint64_t kernel_len = 0;
+    uint32_t fft_half_nx = 0;
+    uint64_t half_kernel_len = 0;
     DeviceDemagKernel tensor;
     DeviceMultilayerPullMap dst_pull_map;
 };
@@ -271,14 +370,63 @@ struct AdaptiveDeviceBatchState {
     uint32_t failed = 0;
     uint32_t terminal_reason = 0;
     uint32_t active_step = 0;
+    // Packed device-side FSAL state (bit 0 = fsal_valid, bits 1..15 = fsal_reuse_count,
+    // bits 16..31 = k1_eval_count) preserving the 40-byte struct layout.
     uint32_t reserved0 = 0;
 };
 
 static_assert(sizeof(AdaptiveDeviceBatchState) == 40);
 
+inline constexpr uint32_t ADAPTIVE_BATCH_FSAL_VALID_BIT = 1U;
+inline constexpr uint32_t ADAPTIVE_BATCH_FSAL_REUSE_SHIFT = 1U;
+inline constexpr uint32_t ADAPTIVE_BATCH_FSAL_REUSE_MASK = 0x7FFFU;
+inline constexpr uint32_t ADAPTIVE_BATCH_K1_EVAL_SHIFT = 16U;
+inline constexpr uint32_t ADAPTIVE_BATCH_K1_EVAL_MASK = 0xFFFFU;
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline bool adaptive_batch_fsal_valid(uint32_t packed) {
+    return (packed & ADAPTIVE_BATCH_FSAL_VALID_BIT) != 0U;
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline uint32_t adaptive_batch_fsal_reuse_count(uint32_t packed) {
+    return (packed >> ADAPTIVE_BATCH_FSAL_REUSE_SHIFT) &
+        ADAPTIVE_BATCH_FSAL_REUSE_MASK;
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline uint32_t adaptive_batch_k1_eval_count(uint32_t packed) {
+    return (packed >> ADAPTIVE_BATCH_K1_EVAL_SHIFT) &
+        ADAPTIVE_BATCH_K1_EVAL_MASK;
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline uint32_t adaptive_batch_pack_fsal_state(
+    bool fsal_valid,
+    uint32_t fsal_reuse_count,
+    uint32_t k1_eval_count)
+{
+    return (fsal_valid ? ADAPTIVE_BATCH_FSAL_VALID_BIT : 0U) |
+        ((fsal_reuse_count & ADAPTIVE_BATCH_FSAL_REUSE_MASK) <<
+         ADAPTIVE_BATCH_FSAL_REUSE_SHIFT) |
+        ((k1_eval_count & ADAPTIVE_BATCH_K1_EVAL_MASK) <<
+         ADAPTIVE_BATCH_K1_EVAL_SHIFT);
+}
+
 struct DeviceMultilayerFftWorkspace {
     fullmag_fdm_grid_desc fft_grid{};
+    uint32_t half_nx = 0;
     uint64_t cell_count = 0;
+    uint64_t half_cell_count = 0;
+    uint64_t real_stride = 0;
     uint64_t component_stride = 0;
     void *fft_x = nullptr;
     void *fft_y = nullptr;
@@ -286,11 +434,14 @@ struct DeviceMultilayerFftWorkspace {
     void *work_area = nullptr;
     uint64_t work_area_bytes = 0;
 #if FULLMAG_HAS_CUDA
-    cufftHandle plan = 0;
+    cufftHandle plan = 0;      // Forward plan (D2Z / R2C)
+    cufftHandle plan_inv = 0;  // Inverse plan (Z2D / C2R)
 #else
     void *plan = nullptr;
+    void *plan_inv = nullptr;
 #endif
     bool plan_valid = false;
+    bool plan_inv_valid = false;
     bool components_share_allocation = false;
 };
 
@@ -300,6 +451,7 @@ enum ObservableEndpointFieldMask : uint64_t {
     OBSERVABLE_ENDPOINT_H_ANI = UINT64_C(1) << 2,
     OBSERVABLE_ENDPOINT_H_EFF = UINT64_C(1) << 3,
     OBSERVABLE_ENDPOINT_H_EFF_VISUAL = UINT64_C(1) << 4,
+    OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL = UINT64_C(1) << 5,
 };
 
 constexpr uint64_t OBSERVABLE_ENDPOINT_CORE_FIELDS =
@@ -309,7 +461,8 @@ constexpr uint64_t OBSERVABLE_ENDPOINT_CORE_FIELDS =
 constexpr uint64_t OBSERVABLE_ENDPOINT_ALL_FIELDS =
     OBSERVABLE_ENDPOINT_CORE_FIELDS |
     OBSERVABLE_ENDPOINT_H_ANI |
-    OBSERVABLE_ENDPOINT_H_EFF_VISUAL;
+    OBSERVABLE_ENDPOINT_H_EFF_VISUAL |
+    OBSERVABLE_ENDPOINT_H_DEMAG_VISUAL;
 
 struct EndpointFieldCache {
     uint64_t accepted_state_revision = 0;
@@ -370,6 +523,11 @@ struct Context {
     bool has_region_mask = false;
     bool has_demag_tensor_kernel = false;
     bool thin_film_2d_demag = false;
+    // Active magnetic Z-slab [demag_z_min, demag_z_min + demag_z_span) when
+    // all nonzero magnetic moments reside in a strict contiguous Z subset.
+    bool demag_z_slab_active = false;
+    uint32_t demag_z_min = 0;
+    uint32_t demag_z_span = 0;
     double external_field[3] = {0.0, 0.0, 0.0};
     uint64_t active_cell_count = 0;
     uint64_t frozen_cell_count = 0;
@@ -474,6 +632,15 @@ struct Context {
     double oersted_time_dep_t_off = 0.0; // pulse: t_off [s]
     // Precomputed static Oersted field profile for I = 1 A (SoA layout)
     DeviceVectorField h_oe_static;       // H_oe(x,y,z) for I=1A
+    // Host-side immutable mirror of h_oe_static in solver precision so observable
+    // snapshots avoid allocating temp host vectors and issuing sync D2H copies.
+    std::vector<double> h_oe_static_host_f64_x;
+    std::vector<double> h_oe_static_host_f64_y;
+    std::vector<double> h_oe_static_host_f64_z;
+    std::vector<float> h_oe_static_host_f32_x;
+    std::vector<float> h_oe_static_host_f32_y;
+    std::vector<float> h_oe_static_host_f32_z;
+    bool h_oe_static_host_valid = false;
 
     // Resolved regional time-domain drives. Bases are flattened [drive][cell]
     // in the selected solver precision; waveform parameters and optional PWL
@@ -486,7 +653,12 @@ struct Context {
     uint32_t regional_field_drive_count = 0;
     // True when any uploaded drive has a non-constant waveform.
     bool regional_field_drive_time_dependent = false;
+    // True when any uploaded drive can jump discontinuously (PULSE or HOST_MULTIPLIER).
+    bool regional_field_drive_has_discontinuity = false;
     uint64_t regional_field_drive_point_count = 0;
+    // Host copies of drive parameters/knots for once-per-stage host multiplier precomputation.
+    std::vector<RegionalFieldDriveParams> regional_field_drive_params_host;
+    std::vector<double> regional_field_drive_points_host;
     // Host copies for HOST_MULTIPLIER drives, indexed by their slot: the
     // validated time program and the clock offset of the drive.
     std::vector<std::vector<double>> regional_field_drive_host_programs;
@@ -524,9 +696,21 @@ struct Context {
     uint64_t local_pipeline_pending_graph_fused_nodes = 0;
     uint64_t local_pipeline_pending_graph_unfused_field_nodes = 0;
     uint64_t local_pipeline_pending_graph_unfused_rhs_nodes = 0;
+    uint64_t local_pipeline_pending_graph_k1_fused_nodes = 0;
+    uint64_t local_pipeline_pending_graph_k1_unfused_field_nodes = 0;
+    uint64_t local_pipeline_pending_graph_k1_unfused_rhs_nodes = 0;
+    uint64_t local_pipeline_pending_graph_attempt_fused_nodes = 0;
+    uint64_t local_pipeline_pending_graph_attempt_unfused_field_nodes = 0;
+    uint64_t local_pipeline_pending_graph_attempt_unfused_rhs_nodes = 0;
     uint64_t local_pipeline_current_graph_fused_nodes = 0;
     uint64_t local_pipeline_current_graph_unfused_field_nodes = 0;
     uint64_t local_pipeline_current_graph_unfused_rhs_nodes = 0;
+    uint64_t local_pipeline_current_graph_k1_fused_nodes = 0;
+    uint64_t local_pipeline_current_graph_k1_unfused_field_nodes = 0;
+    uint64_t local_pipeline_current_graph_k1_unfused_rhs_nodes = 0;
+    uint64_t local_pipeline_current_graph_attempt_fused_nodes = 0;
+    uint64_t local_pipeline_current_graph_attempt_unfused_field_nodes = 0;
+    uint64_t local_pipeline_current_graph_attempt_unfused_rhs_nodes = 0;
     bool local_pipeline_accounting_valid = true;
     // Cheap mirror of the receipt phase boundary. CUDA launch sites use this
     // instead of taking the execution-receipt lock for every submission.
@@ -555,6 +739,9 @@ struct Context {
     bool gpu_workspace_accounting_valid = true;
     bool gpu_workspace_setup_complete = false;
     bool gpu_workspace_step_active = false;
+
+    // Keep transport binding changes outside the entire public step.
+    std::atomic_flag gpu_step_transport_busy = ATOMIC_FLAG_INIT;
 
     // Measured host-boundary and operator realization receipt. Accounting is
     // allocation-free and never invokes CUDA APIs or synchronization.
@@ -634,6 +821,13 @@ struct Context {
     uint32_t gpu_transport_pre_step_abm_startup = 0;
     double gpu_transport_pre_step_abm_last_dt = 0.0;
     DeviceVectorField work;   // effective field / scratch
+    // Per-step cached stochastic thermal field H_th (allocated only when temperature > 0).
+    DeviceVectorField thermal_noise;
+    bool thermal_noise_cache_valid = false;
+    uint64_t thermal_noise_cached_step_index = 0;
+    uint64_t thermal_noise_cached_dt_bits = 0;
+    uint64_t thermal_noise_cached_temperature_bits = 0;
+    uint64_t thermal_noise_cached_seed = 0;
 
     // --- DP45-specific stage buffers ---
     DeviceVectorField k2, k3, k4, k5, k6;
@@ -710,10 +904,15 @@ struct Context {
     cudaGraph_t adaptive_step_graph = nullptr;
     cudaGraphExec_t adaptive_step_graph_exec = nullptr;
     cudaGraph_t adaptive_step_graph_body = nullptr;
+    cudaGraph_t adaptive_step_graph_k1_body = nullptr;
+    cudaGraphConditionalHandle adaptive_step_active_handle{};
+    cudaGraphConditionalHandle adaptive_fsal_copy_handle{};
+    cudaGraphConditionalHandle adaptive_k1_compute_handle{};
     cudaGraphConditionalHandle adaptive_loop_handle{};
     cudaStream_t adaptive_graph_capture_stream = nullptr;
 #endif
     bool adaptive_graph_capture_active = false;
+    bool adaptive_graph_has_k1_stage = false;
     uint32_t adaptive_graph_integrator = 0;
     uint32_t adaptive_graph_precision = 0;
     uint64_t adaptive_graph_source_revision = 0;
@@ -827,8 +1026,8 @@ struct Context {
     uint64_t fft_work_area_bytes = 0;
     DeviceDemagKernel demag_kernel;
 #if FULLMAG_HAS_CUDA
-    cufftHandle fft_plan = 0;          // Forward plan (D2Z / R2C single-layer; Z2Z / C2C when bound to multilayer)
-    cufftHandle fft_plan_inv = 0;      // Inverse plan (Z2D / C2R single-layer)
+    cufftHandle fft_plan = 0;          // Forward plan (D2Z / R2C)
+    cufftHandle fft_plan_inv = 0;      // Inverse plan (Z2D / C2R)
 #else
     void *fft_plan = nullptr;
     void *fft_plan_inv = nullptr;
@@ -870,6 +1069,9 @@ struct Context {
     // Native FDM ABI v2 multilayer staging. These buffers are uploaded and
     // stepped separately from the legacy single-grid state.
     bool has_multilayer_plan_v2 = false;
+    // Pending endpoint observable field mask produced by a multilayer step
+    // attempt; published into endpoint_field_cache only on step commit.
+    uint64_t multilayer_pending_endpoint_field_mask = 0;
     // Valid only after the DMI launcher has cleared every multilayer channel.
     // Active DMI invalidates it before writing any nonzero candidate field.
     bool multilayer_dmi_zero_fields_valid = false;
@@ -879,7 +1081,15 @@ struct Context {
     bool multilayer_bb_evaluation_valid = false;
     double *multilayer_bb_partials = nullptr;
     double *multilayer_bb_scalars = nullptr;
+    double *multilayer_bb_host_pinned = nullptr;
     uint64_t multilayer_bb_partial_capacity = 0;
+    uint64_t multilayer_bb_host_pinned_capacity = 0;
+    // Lazily allocated once for lightweight GPU multilayer scalar snapshots.
+    double *multilayer_scalar_partials = nullptr;
+    double *multilayer_scalar_results = nullptr;
+    double *multilayer_scalar_host_pinned = nullptr;
+    uint64_t multilayer_scalar_partial_capacity = 0;
+    uint32_t multilayer_scalar_layer_capacity = 0;
     // Lazily allocated once for single-layer PG-BB scalar reductions.
     bool single_layer_bb_history_valid = false;
     bool single_layer_bb_evaluation_valid = false;
@@ -888,6 +1098,22 @@ struct Context {
     uint64_t single_layer_bb_partial_capacity = 0;
     std::vector<DeviceMultilayerLayer> multilayer_layers;
     std::vector<DeviceMultilayerTensorKernel> multilayer_kernels;
+    bool has_multilayer_mtj = false;
+    std::vector<DeviceMultilayerMtjIecInterface> mtj_iec_interfaces;
+    std::vector<DeviceMultilayerMtjEbInterface> mtj_eb_interfaces;
+    std::vector<DeviceMultilayerMtjIpmaInterface> mtj_ipma_interfaces;
+    void **mtj_layer_mx = nullptr;
+    void **mtj_layer_my = nullptr;
+    void **mtj_layer_mz = nullptr;
+    const uint8_t **mtj_layer_active_mask = nullptr;
+    double *mtj_energy_partials = nullptr;
+    uint64_t mtj_energy_partial_capacity = 0;
+    double *mtj_layer_e_ex = nullptr;
+    double *mtj_layer_e_ani = nullptr;
+    MultilayerMtjTransportState *mtj_transport = nullptr;
+    MultilayerMtjCircuitState *mtj_circuit = nullptr;
+    MultilayerMtjOerstedState *mtj_oersted = nullptr;
+    MultilayerMtjObservablesState *mtj_observables = nullptr;
 
     // Cooperative interrupt hook for interactive control-plane.
     fullmag_fdm_interrupt_poll_fn interrupt_poll = nullptr;
@@ -1091,6 +1317,40 @@ inline void context_begin_local_pipeline_graph_capture(Context &ctx) {
     ctx.local_pipeline_pending_graph_fused_nodes = 0;
     ctx.local_pipeline_pending_graph_unfused_field_nodes = 0;
     ctx.local_pipeline_pending_graph_unfused_rhs_nodes = 0;
+    ctx.local_pipeline_pending_graph_k1_fused_nodes = 0;
+    ctx.local_pipeline_pending_graph_k1_unfused_field_nodes = 0;
+    ctx.local_pipeline_pending_graph_k1_unfused_rhs_nodes = 0;
+    ctx.local_pipeline_pending_graph_attempt_fused_nodes = 0;
+    ctx.local_pipeline_pending_graph_attempt_unfused_field_nodes = 0;
+    ctx.local_pipeline_pending_graph_attempt_unfused_rhs_nodes = 0;
+}
+
+inline bool context_finish_local_pipeline_graph_k1_capture(Context &ctx) {
+    if (ctx.local_pipeline_captured_fused_field_rhs_node_count <
+            ctx.local_pipeline_graph_capture_fused_baseline ||
+        ctx.local_pipeline_captured_unfused_effective_field_node_count <
+            ctx.local_pipeline_graph_capture_unfused_field_baseline ||
+        ctx.local_pipeline_captured_unfused_rhs_node_count <
+            ctx.local_pipeline_graph_capture_unfused_rhs_baseline) {
+        ctx.local_pipeline_accounting_valid = false;
+        return false;
+    }
+    ctx.local_pipeline_pending_graph_k1_fused_nodes =
+        ctx.local_pipeline_captured_fused_field_rhs_node_count -
+        ctx.local_pipeline_graph_capture_fused_baseline;
+    ctx.local_pipeline_pending_graph_k1_unfused_field_nodes =
+        ctx.local_pipeline_captured_unfused_effective_field_node_count -
+        ctx.local_pipeline_graph_capture_unfused_field_baseline;
+    ctx.local_pipeline_pending_graph_k1_unfused_rhs_nodes =
+        ctx.local_pipeline_captured_unfused_rhs_node_count -
+        ctx.local_pipeline_graph_capture_unfused_rhs_baseline;
+    ctx.local_pipeline_graph_capture_fused_baseline =
+        ctx.local_pipeline_captured_fused_field_rhs_node_count;
+    ctx.local_pipeline_graph_capture_unfused_field_baseline =
+        ctx.local_pipeline_captured_unfused_effective_field_node_count;
+    ctx.local_pipeline_graph_capture_unfused_rhs_baseline =
+        ctx.local_pipeline_captured_unfused_rhs_node_count;
+    return true;
 }
 
 inline bool context_finish_local_pipeline_graph_capture(Context &ctx) {
@@ -1103,15 +1363,24 @@ inline bool context_finish_local_pipeline_graph_capture(Context &ctx) {
         ctx.local_pipeline_accounting_valid = false;
         return false;
     }
-    ctx.local_pipeline_pending_graph_fused_nodes =
+    ctx.local_pipeline_pending_graph_attempt_fused_nodes =
         ctx.local_pipeline_captured_fused_field_rhs_node_count -
         ctx.local_pipeline_graph_capture_fused_baseline;
-    ctx.local_pipeline_pending_graph_unfused_field_nodes =
+    ctx.local_pipeline_pending_graph_attempt_unfused_field_nodes =
         ctx.local_pipeline_captured_unfused_effective_field_node_count -
         ctx.local_pipeline_graph_capture_unfused_field_baseline;
-    ctx.local_pipeline_pending_graph_unfused_rhs_nodes =
+    ctx.local_pipeline_pending_graph_attempt_unfused_rhs_nodes =
         ctx.local_pipeline_captured_unfused_rhs_node_count -
         ctx.local_pipeline_graph_capture_unfused_rhs_baseline;
+    ctx.local_pipeline_pending_graph_fused_nodes =
+        ctx.local_pipeline_pending_graph_k1_fused_nodes +
+        ctx.local_pipeline_pending_graph_attempt_fused_nodes;
+    ctx.local_pipeline_pending_graph_unfused_field_nodes =
+        ctx.local_pipeline_pending_graph_k1_unfused_field_nodes +
+        ctx.local_pipeline_pending_graph_attempt_unfused_field_nodes;
+    ctx.local_pipeline_pending_graph_unfused_rhs_nodes =
+        ctx.local_pipeline_pending_graph_k1_unfused_rhs_nodes +
+        ctx.local_pipeline_pending_graph_attempt_unfused_rhs_nodes;
     return true;
 }
 
@@ -1122,33 +1391,94 @@ inline void context_commit_local_pipeline_graph_template(Context &ctx) {
         ctx.local_pipeline_pending_graph_unfused_field_nodes;
     ctx.local_pipeline_current_graph_unfused_rhs_nodes =
         ctx.local_pipeline_pending_graph_unfused_rhs_nodes;
+    ctx.local_pipeline_current_graph_k1_fused_nodes =
+        ctx.local_pipeline_pending_graph_k1_fused_nodes;
+    ctx.local_pipeline_current_graph_k1_unfused_field_nodes =
+        ctx.local_pipeline_pending_graph_k1_unfused_field_nodes;
+    ctx.local_pipeline_current_graph_k1_unfused_rhs_nodes =
+        ctx.local_pipeline_pending_graph_k1_unfused_rhs_nodes;
+    ctx.local_pipeline_current_graph_attempt_fused_nodes =
+        ctx.local_pipeline_pending_graph_attempt_fused_nodes;
+    ctx.local_pipeline_current_graph_attempt_unfused_field_nodes =
+        ctx.local_pipeline_pending_graph_attempt_unfused_field_nodes;
+    ctx.local_pipeline_current_graph_attempt_unfused_rhs_nodes =
+        ctx.local_pipeline_pending_graph_attempt_unfused_rhs_nodes;
 }
 
 inline void context_clear_local_pipeline_graph_template(Context &ctx) {
     ctx.local_pipeline_current_graph_fused_nodes = 0;
     ctx.local_pipeline_current_graph_unfused_field_nodes = 0;
     ctx.local_pipeline_current_graph_unfused_rhs_nodes = 0;
+    ctx.local_pipeline_current_graph_k1_fused_nodes = 0;
+    ctx.local_pipeline_current_graph_k1_unfused_field_nodes = 0;
+    ctx.local_pipeline_current_graph_k1_unfused_rhs_nodes = 0;
+    ctx.local_pipeline_current_graph_attempt_fused_nodes = 0;
+    ctx.local_pipeline_current_graph_attempt_unfused_field_nodes = 0;
+    ctx.local_pipeline_current_graph_attempt_unfused_rhs_nodes = 0;
     ctx.local_pipeline_pending_graph_fused_nodes = 0;
     ctx.local_pipeline_pending_graph_unfused_field_nodes = 0;
     ctx.local_pipeline_pending_graph_unfused_rhs_nodes = 0;
+    ctx.local_pipeline_pending_graph_k1_fused_nodes = 0;
+    ctx.local_pipeline_pending_graph_k1_unfused_field_nodes = 0;
+    ctx.local_pipeline_pending_graph_k1_unfused_rhs_nodes = 0;
+    ctx.local_pipeline_pending_graph_attempt_fused_nodes = 0;
+    ctx.local_pipeline_pending_graph_attempt_unfused_field_nodes = 0;
+    ctx.local_pipeline_pending_graph_attempt_unfused_rhs_nodes = 0;
 }
 
 inline void context_record_local_pipeline_graph_attempts(
     Context &ctx,
-    uint64_t attempts)
+    uint64_t attempts,
+    uint64_t k1_evals = UINT64_MAX)
 {
     uint64_t fused_executions = 0;
     uint64_t unfused_field_executions = 0;
     uint64_t unfused_rhs_executions = 0;
-    if (!context_local_pipeline_checked_product(
-            ctx, ctx.local_pipeline_current_graph_fused_nodes,
-            attempts, fused_executions) ||
-        !context_local_pipeline_checked_product(
-            ctx, ctx.local_pipeline_current_graph_unfused_field_nodes,
-            attempts, unfused_field_executions) ||
-        !context_local_pipeline_checked_product(
-            ctx, ctx.local_pipeline_current_graph_unfused_rhs_nodes,
-            attempts, unfused_rhs_executions)) {
+    if (ctx.adaptive_graph_has_k1_stage && k1_evals != UINT64_MAX) {
+        uint64_t k1_fused = 0;
+        uint64_t k1_unfused_field = 0;
+        uint64_t k1_unfused_rhs = 0;
+        uint64_t attempt_fused = 0;
+        uint64_t attempt_unfused_field = 0;
+        uint64_t attempt_unfused_rhs = 0;
+        if (!context_local_pipeline_checked_product(
+                ctx, ctx.local_pipeline_current_graph_k1_fused_nodes,
+                k1_evals, k1_fused) ||
+            !context_local_pipeline_checked_product(
+                ctx, ctx.local_pipeline_current_graph_k1_unfused_field_nodes,
+                k1_evals, k1_unfused_field) ||
+            !context_local_pipeline_checked_product(
+                ctx, ctx.local_pipeline_current_graph_k1_unfused_rhs_nodes,
+                k1_evals, k1_unfused_rhs) ||
+            !context_local_pipeline_checked_product(
+                ctx, ctx.local_pipeline_current_graph_attempt_fused_nodes,
+                attempts, attempt_fused) ||
+            !context_local_pipeline_checked_product(
+                ctx, ctx.local_pipeline_current_graph_attempt_unfused_field_nodes,
+                attempts, attempt_unfused_field) ||
+            !context_local_pipeline_checked_product(
+                ctx, ctx.local_pipeline_current_graph_attempt_unfused_rhs_nodes,
+                attempts, attempt_unfused_rhs)) {
+            return;
+        }
+        if (k1_fused > UINT64_MAX - attempt_fused ||
+            k1_unfused_field > UINT64_MAX - attempt_unfused_field ||
+            k1_unfused_rhs > UINT64_MAX - attempt_unfused_rhs) {
+            ctx.local_pipeline_accounting_valid = false;
+            return;
+        }
+        fused_executions = k1_fused + attempt_fused;
+        unfused_field_executions = k1_unfused_field + attempt_unfused_field;
+        unfused_rhs_executions = k1_unfused_rhs + attempt_unfused_rhs;
+    } else if (!context_local_pipeline_checked_product(
+                   ctx, ctx.local_pipeline_current_graph_fused_nodes,
+                   attempts, fused_executions) ||
+               !context_local_pipeline_checked_product(
+                   ctx, ctx.local_pipeline_current_graph_unfused_field_nodes,
+                   attempts, unfused_field_executions) ||
+               !context_local_pipeline_checked_product(
+                   ctx, ctx.local_pipeline_current_graph_unfused_rhs_nodes,
+                   attempts, unfused_rhs_executions)) {
         return;
     }
     context_local_pipeline_checked_add(
@@ -1339,6 +1669,13 @@ bool context_adaptive_step_graph_configuration_supported(Context &ctx);
 bool context_begin_adaptive_step_graph_body_capture(
     Context &ctx,
     cudaStream_t &capture_stream);
+bool context_begin_adaptive_step_graph_fsal_capture(
+    Context &ctx,
+    cudaStream_t &capture_stream);
+bool context_switch_adaptive_step_graph_to_attempt_capture(
+    Context &ctx,
+    cudaStream_t capture_stream,
+    bool k1_enqueued);
 bool context_finish_adaptive_step_graph_body_capture(
     Context &ctx,
     cudaStream_t capture_stream,
@@ -1890,10 +2227,13 @@ inline void context_reset_integrator_history(Context &ctx) {
     ctx.fsal_pending = false;
     ctx.accepted_step_pending = false;
     ++ctx.accepted_state_revision;
+    ctx.adaptive_has_previous_error = false;
+    ctx.adaptive_previous_error = 0.0;
     ctx.abm_startup = 0;
     ctx.abm_last_dt = 0.0;
     ctx.single_layer_bb_history_valid = false;
     ctx.single_layer_bb_evaluation_valid = false;
+    ctx.thermal_noise_cache_valid = false;
 }
 
 inline bool fullmag_fdm_should_fill_step_stats_for_step(const Context &ctx, uint64_t step) {
@@ -2147,9 +2487,15 @@ inline TransportReceiptCategory fullmag_fdm_classify_transport_telemetry(
                 ? TransportReceiptCategory::ObservationD2H
                 : TransportReceiptCategory::Invalid;
         case FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_CHECKPOINT_IMPORT_H2D:
-            return transfer && cadence && record.direction ==
-                       FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_H2D
-                ? TransportReceiptCategory::ObservationH2D
+            if (!transfer || record.direction !=
+                    FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_DIRECTION_H2D) {
+                return TransportReceiptCategory::Invalid;
+            }
+            if (cadence) return TransportReceiptCategory::ObservationH2D;
+            // An exact checkpoint import is recorded before binding the LLG
+            // and has no time-step or sample cadence.
+            return !provisional && record.attempt_id == 0 && record.stage_id == 0
+                ? TransportReceiptCategory::SetupH2D
                 : TransportReceiptCategory::Invalid;
         case FULLMAG_FDM_GPU_TRANSPORT_TELEMETRY_REASON_CONTROL_STATE_H2D:
             return transfer && provisional && record.direction ==
@@ -2188,6 +2534,12 @@ inline bool fullmag_fdm_multilayer_has_active_mask(const Context &ctx) {
     return false;
 }
 
+#if FULLMAG_HAS_CUDA
+bool context_mtj_has_interface_stt(const Context &ctx);
+#else
+inline bool context_mtj_has_interface_stt(const Context &) { return false; }
+#endif
+
 inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
     uint64_t required_operator_mask = FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR;
     if (ctx.adaptive_enabled ||
@@ -2215,9 +2567,13 @@ inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
     if (ctx.has_magnetoelastic) required_operator_mask |= FULLMAG_FDM_OPERATOR_MAGNETOELASTIC;
     if (ctx.temperature > 0.0) required_operator_mask |= FULLMAG_FDM_OPERATOR_THERMAL;
     if (ctx.has_zhang_li_stt) required_operator_mask |= FULLMAG_FDM_OPERATOR_ZHANG_LI_STT;
-    if (ctx.has_slonczewski_stt) required_operator_mask |= FULLMAG_FDM_OPERATOR_SLONCZEWSKI_STT;
+    if (ctx.has_slonczewski_stt || context_mtj_has_interface_stt(ctx)) {
+        required_operator_mask |= FULLMAG_FDM_OPERATOR_SLONCZEWSKI_STT;
+    }
     if (ctx.has_sot) required_operator_mask |= FULLMAG_FDM_OPERATOR_SOT;
-    if (ctx.has_oersted_field) required_operator_mask |= FULLMAG_FDM_OPERATOR_OERSTED;
+    if (ctx.has_oersted_field || ctx.mtj_oersted != nullptr) {
+        required_operator_mask |= FULLMAG_FDM_OPERATOR_OERSTED;
+    }
     if (ctx.boundary_tier != 0 || ctx.has_demag_boundary_corr) {
         required_operator_mask |= FULLMAG_FDM_OPERATOR_BOUNDARY_CORRECTION;
     }
@@ -2230,7 +2586,9 @@ inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
                                       FULLMAG_FDM_OPERATOR_MULTILAYER_DEMAG;
         }
     }
-    if (ctx.gpu_transport_rhs.active) required_operator_mask |= FULLMAG_FDM_OPERATOR_GPU_TRANSPORT;
+    if (ctx.gpu_transport_rhs.active || ctx.mtj_transport != nullptr) {
+        required_operator_mask |= FULLMAG_FDM_OPERATOR_GPU_TRANSPORT;
+    }
     return required_operator_mask;
 }
 
@@ -2277,7 +2635,9 @@ inline uint64_t context_local_pipeline_active_feature_mask(const Context &ctx) {
 
 inline bool context_local_pipeline_graph_is_resolved(const Context &ctx) {
     return ctx.adaptive_enabled &&
-        ctx.stats_mode == FULLMAG_FDM_STATS_NONE &&
+        (ctx.stats_mode == FULLMAG_FDM_STATS_NONE ||
+         (ctx.adaptive_public_batch_call_count != 0 &&
+          ctx.stats_mode != FULLMAG_FDM_STATS_FULL)) &&
         (ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
          ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45) &&
         ctx.temperature <= 0.0 &&
@@ -2290,11 +2650,78 @@ inline bool context_local_pipeline_graph_is_resolved(const Context &ctx) {
 
 inline bool context_local_pipeline_fusion_is_resolved(const Context &ctx) {
     const bool local_spin_fusion =
-        ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45 &&
-        ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE;
+        ctx.precision == FULLMAG_FDM_PRECISION_DOUBLE &&
+        (ctx.integrator == FULLMAG_FDM_INTEGRATOR_HEUN ||
+         ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK4 ||
+         ctx.integrator == FULLMAG_FDM_INTEGRATOR_RK23 ||
+         ctx.integrator == FULLMAG_FDM_INTEGRATOR_DP45 ||
+         ctx.integrator == FULLMAG_FDM_INTEGRATOR_ABM3);
     return !ctx.local_pipeline_force_unfused_for_testing &&
         !ctx.has_zhang_li_stt &&
         (local_spin_fusion || (!ctx.has_slonczewski_stt && !ctx.has_sot));
+}
+
+enum class SlonczewskiEventLimit {
+    None,
+    RightLimit,
+    LeftLimit,
+};
+
+inline double context_slonczewski_time_factor(
+    const Context &ctx,
+    double evaluation_time,
+    SlonczewskiEventLimit event_limit = SlonczewskiEventLimit::None)
+{
+    if (ctx.slonczewski_time_program.empty()) return 1.0;
+    double physical_time = ctx.slonczewski_time_origin_s + evaluation_time;
+    if (event_limit != SlonczewskiEventLimit::None &&
+        !ctx.slonczewski_time_events_s.empty()) {
+        const double tolerance =
+            8.0 * std::numeric_limits<double>::epsilon() * std::abs(physical_time);
+        const auto upper = std::lower_bound(
+            ctx.slonczewski_time_events_s.begin(),
+            ctx.slonczewski_time_events_s.end(),
+            physical_time);
+        auto event = upper;
+        if (upper != ctx.slonczewski_time_events_s.begin()) {
+            const auto previous = upper - 1;
+            if (upper == ctx.slonczewski_time_events_s.end() ||
+                std::abs(*previous - physical_time) <= std::abs(*upper - physical_time)) {
+                event = previous;
+            }
+        }
+        if (event != ctx.slonczewski_time_events_s.end() &&
+            std::abs(*event - physical_time) <= tolerance) {
+            if (event_limit == SlonczewskiEventLimit::RightLimit) {
+                physical_time = std::nextafter(*event, INFINITY);
+            } else if (event_limit == SlonczewskiEventLimit::LeftLimit) {
+                physical_time = std::nextafter(*event, -INFINITY);
+            }
+        }
+    }
+    return fullmag_time_expression_eval(
+        ctx.slonczewski_time_program.data(),
+        ctx.slonczewski_time_program.size(),
+        physical_time);
+}
+
+inline bool context_stt_params_at_stage_time(
+    Context &ctx,
+    double evaluation_time,
+    SlonczewskiEventLimit event_limit,
+    SttParams &out_stt)
+{
+    out_stt = stt_params_from_ctx(ctx);
+    if (!ctx.slonczewski_time_program.empty()) {
+        out_stt.stt_cpp_pf *=
+            context_slonczewski_time_factor(ctx, evaluation_time, event_limit);
+        if (!std::isfinite(out_stt.stt_cpp_pf)) {
+            ctx.last_error =
+                "Slonczewski time expression produced a non-finite current at an RK stage";
+            return false;
+        }
+    }
+    return true;
 }
 
 inline fullmag_fdm_local_pipeline_realization_v1
@@ -2541,6 +2968,16 @@ inline void fullmag_fdm_note_multilayer_rhs_device_execution(Context &ctx) {
     }
     if (fullmag_fdm_multilayer_has_active_mask(ctx)) {
         fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_MASKS);
+    }
+    if (ctx.mtj_transport != nullptr) {
+        fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_GPU_TRANSPORT);
+        if (context_mtj_has_interface_stt(ctx)) {
+            fullmag_fdm_note_operator_device_execution(
+                ctx, FULLMAG_FDM_OPERATOR_SLONCZEWSKI_STT);
+        }
+    }
+    if (ctx.mtj_oersted != nullptr) {
+        fullmag_fdm_note_operator_device_execution(ctx, FULLMAG_FDM_OPERATOR_OERSTED);
     }
 }
 
@@ -3015,6 +3452,16 @@ bool context_download_scalar_f32(
 // FP64 PG-BB: op 0 evaluates, 1 captures accepted m/g/H, 2 retracts a
 // trial from accepted state, 3 restores accepted m. Scalars are layer-major.
 bool context_multilayer_bb(Context &, uint32_t, double, double *, uint64_t);
+// GPU scalar-only snapshot for staged v2 multilayer or region-masked stacked handles.
+bool context_prepare_multilayer_scalar_workspace(
+    Context &ctx,
+    uint32_t layer_count);
+bool context_snapshot_multilayer_scalars_v1(
+    Context &ctx,
+    fullmag_fdm_multilayer_layer_scalars_v1 *out_layers,
+    uint32_t layer_count);
+bool launch_rotated_interfacial_dmi_field_fp64(Context &ctx);
+bool launch_rotated_interfacial_dmi_field_fp32(Context &ctx);
 // Single-layer PG-BB: op 0 evaluates, 1 captures accepted m/g/H, 2 retracts a
 // trial from accepted state, 3 restores accepted m.
 bool context_single_layer_bb(Context &, uint32_t, double, double *, uint64_t);
@@ -3067,6 +3514,79 @@ bool context_refresh_observables(Context &ctx);
 bool context_ensure_observable_fields(Context &ctx, uint64_t required_mask);
 void context_invalidate_observables(Context &ctx);
 
+/// Stage multilayer MTJ interface tables (IEC, EB, iPMA) on device before step 0.
+bool context_configure_multilayer_mtj_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_iec_desc_v1 *iecs,
+    uint32_t iec_count,
+    const fullmag_fdm_mtj_eb_desc_v1 *ebs,
+    uint32_t eb_count,
+    const fullmag_fdm_mtj_ipma_desc_v1 *ipmas,
+    uint32_t ipma_count,
+    bool &out_abi_error);
+
+/// Slice M1.2A+B multilayer MTJ transport, circuit, STT, VCMA, and Oersted entrypoints.
+bool context_configure_multilayer_mtj_transport_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_transport_stack_desc_v1 *desc,
+    bool &out_abi_error);
+bool context_configure_multilayer_mtj_circuit_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_circuit_attach_desc_v1 *desc,
+    bool &out_abi_error);
+bool context_reconfigure_multilayer_mtj_circuit_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_circuit_attach_desc_v1 *desc,
+    const double *external_field_am_opt,
+    bool reset_lockin,
+    bool reset_reactive_state,
+    bool &out_abi_error);
+bool context_get_multilayer_mtj_electrical_v1(
+    Context &ctx,
+    fullmag_mtj_circuit_stage_state_v1 *out_stage_state,
+    fullmag_mtj_electrical_observables_v1 *out_observables,
+    fullmag_fdm_mtj_breakdown_info_v1 *out_breakdown,
+    bool &out_abi_error);
+bool context_set_multilayer_mtj_circuit_state_v1(
+    Context &ctx,
+    const fullmag_mtj_circuit_stage_state_v1 *state,
+    bool &out_abi_error);
+void context_destroy_multilayer_mtj_transport_and_circuit(Context &ctx);
+bool context_capture_multilayer_mtj_pre_step_state(Context &ctx);
+bool context_rollback_multilayer_mtj_pre_step_state(Context &ctx);
+const double *context_mtj_barrier_delta_phi_ptr(const Context &ctx, uint32_t barrier_index);
+const double *const *context_mtj_barrier_delta_phi_table(const Context &ctx);
+bool context_mtj_circuit_is_initialized(const Context &ctx);
+MtjDeviceObservableView context_mtj_observable_view(const Context &ctx);
+
+bool launch_multilayer_mtj_stage_eval_fp64(
+    Context &ctx,
+    double t_stage,
+    double dt_stage,
+    uint32_t stage_idx);
+bool launch_multilayer_mtj_commit_step_fp64(
+    Context &ctx,
+    double t_n,
+    double dt);
+bool launch_multilayer_interface_stt_fp64(Context &ctx);
+bool context_configure_multilayer_mtj_oersted_v1(
+    Context &ctx,
+    const fullmag_fdm_mtj_transport_stack_desc_v1 &desc);
+void context_destroy_multilayer_mtj_oersted(Context &ctx);
+bool launch_multilayer_oersted_fp64(Context &ctx);
+
+/// Slice M1.2C device-resident MTJ electrical & vortex core observable reductions.
+bool context_configure_multilayer_mtj_observables_v1(
+    Context &ctx,
+    const fullmag_mtj_vortex_tracker_config_v1 *config,
+    bool &out_abi_error);
+bool context_mtj_observables_vortex_enabled(const Context &ctx);
+bool context_snapshot_multilayer_mtj_observables_v1(
+    Context &ctx,
+    fullmag_mtj_electrical_observables_v1 *out_electrical,
+    fullmag_vortex_core_state_v1 *out_vortex);
+void context_destroy_multilayer_mtj_observables(Context &ctx);
+
 /// Populate only H_demag for the current state without advancing time.
 bool context_refresh_demag_observable(Context &ctx);
 
@@ -3077,6 +3597,14 @@ bool context_refresh_energy_density_observable(
 
 /// Populate full current-step diagnostics from the current device state.
 bool context_fill_current_stats(Context &ctx, fullmag_fdm_step_stats *out_stats);
+
+/// Compute moment-weighted average magnetization (<mx>, <my>, <mz>) on GPU.
+bool reduce_average_m_fp64(Context &ctx, double out_avg_m[3]);
+bool reduce_average_m_fp32(Context &ctx, double out_avg_m[3]);
+
+/// Lazily materialize full-domain h_demag_visual when active Z-slab demag is used.
+bool launch_demag_visual_full_grid_fp64(Context &ctx);
+bool launch_demag_visual_full_grid_fp32(Context &ctx);
 
 /// Begin an asynchronous field snapshot with private staging + pinned host storage.
 AsyncFieldSnapshot *context_begin_async_field_snapshot(

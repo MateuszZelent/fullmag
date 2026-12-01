@@ -475,6 +475,49 @@ bool create_hypre_shift_preconditioner_cuda(
         MatAssemblyEnd(*matrix, MAT_FINAL_ASSEMBLY) == PETSC_SUCCESS;
 }
 
+bool update_hypre_shift_preconditioner_cuda(
+    const CsrMatrixView &a_qq,
+    const CsrMatrixView &mass,
+    double shift,
+    double scale,
+    Mat matrix)
+{
+    if (matrix == nullptr || !std::isfinite(shift) ||
+        !std::isfinite(scale) || scale <= 0.0 ||
+        a_qq.row_count > static_cast<std::uint64_t>(std::numeric_limits<PetscInt>::max()) / 2u) {
+        return false;
+    }
+    if (MatZeroEntries(matrix) != PETSC_SUCCESS) {
+        return false;
+    }
+    const PetscInt base = static_cast<PetscInt>(a_qq.row_count);
+    for (PetscInt row = 0; row < base; ++row) {
+        for (std::uint32_t entry = a_qq.row_offsets[row]; entry < a_qq.row_offsets[row + 1]; ++entry) {
+            const PetscInt column = static_cast<PetscInt>(a_qq.column_indices[entry]);
+            const PetscScalar value = static_cast<PetscScalar>(scale * a_qq.values[entry]);
+            if (MatSetValue(matrix, row, column, value, ADD_VALUES) != PETSC_SUCCESS ||
+                MatSetValue(matrix, row + base, column + base, value, ADD_VALUES) != PETSC_SUCCESS) {
+                return false;
+            }
+        }
+        for (std::uint32_t entry = mass.row_offsets[row]; entry < mass.row_offsets[row + 1]; ++entry) {
+            const PetscInt column = static_cast<PetscInt>(mass.column_indices[entry]);
+            const PetscScalar value =
+                static_cast<PetscScalar>(scale * shift * mass.values[entry]);
+            if (MatSetValue(matrix, row, column + base, value, ADD_VALUES) != PETSC_SUCCESS ||
+                MatSetValue(matrix, row + base, column, -value, ADD_VALUES) != PETSC_SUCCESS) {
+                return false;
+            }
+        }
+        if (MatSetValue(matrix, row, row, 0.0, ADD_VALUES) != PETSC_SUCCESS ||
+            MatSetValue(matrix, row + base, row + base, 0.0, ADD_VALUES) != PETSC_SUCCESS) {
+            return false;
+        }
+    }
+    return MatAssemblyBegin(matrix, MAT_FINAL_ASSEMBLY) == PETSC_SUCCESS &&
+        MatAssemblyEnd(matrix, MAT_FINAL_ASSEMBLY) == PETSC_SUCCESS;
+}
+
 struct GpuSchurContext {
     Mat a_qq = nullptr;
     Mat b_qq = nullptr;
@@ -2249,7 +2292,7 @@ GpuPersistentContext *acquire_cached_gpu_context(
         if (invalidation_reason != nullptr) {
             *invalidation_reason = !cached_owner_matches
                 ? "native_gpu_stage_scope_changed"
-                : cached_operator_key_matches
+                : !same_operator_identity(cached->identity, identity)
                     ? operator_invalidation_reason(cached->identity, identity)
                     : "native_gpu_operator_key_changed";
         }
@@ -2451,6 +2494,21 @@ PetscInt requested_gpu_nev(
         requested));
 }
 
+thread_local PetscInt active_window_min_nev_capacity = 0;
+
+struct ScopedWindowMinNevCapacity {
+    PetscInt previous = 0;
+    explicit ScopedWindowMinNevCapacity(PetscInt min_nev) noexcept
+        : previous(active_window_min_nev_capacity)
+    {
+        active_window_min_nev_capacity = min_nev;
+    }
+    ~ScopedWindowMinNevCapacity() noexcept
+    {
+        active_window_min_nev_capacity = previous;
+    }
+};
+
 bool create_gpu_solver_state(
     const PoissonAirboxEigenBlockProblem &problem,
     GpuPersistentContext *persistent,
@@ -2480,14 +2538,20 @@ bool create_gpu_solver_state(
     // configured.  Do not multiply the split shell a second time.
     persistent->split.operator_scale = 1.0;
     const PetscInt nev = requested_gpu_nev(problem, dimension);
+    const PetscInt maximum_nev = std::max<PetscInt>(1, dimension - 2);
+    const PetscInt capacity_nev = problem.validation_only_adapter
+        ? dimension
+        : std::min<PetscInt>(
+              maximum_nev,
+              std::max(nev, active_window_min_nev_capacity));
     const PetscInt solver_nev = problem.validation_only_adapter ? dimension : nev;
     state.dimension = dimension;
-    state.nev_capacity = solver_nev;
+    state.nev_capacity = capacity_nev;
     state.ncv_capacity = problem.validation_only_adapter
         ? dimension
         : std::min(
               dimension,
-              std::max<PetscInt>(nev + 1, 2 * nev));
+              std::max<PetscInt>(capacity_nev + 1, 2 * capacity_nev));
     state.mass_scale = mass_scale;
     state.angular_frequency_scale = angular_frequency_scale;
     state.operator_scale = operator_scale;
@@ -2634,6 +2698,43 @@ bool create_gpu_solver_state(
     return true;
 }
 
+bool retarget_gpu_solver_state_in_place(
+    const PoissonAirboxEigenBlockProblem &problem,
+    GpuPersistentContext *persistent,
+    double target_omega,
+    double target_eigenvalue)
+{
+    if (persistent == nullptr || !persistent->solver.ready) {
+        return false;
+    }
+    GpuSolverState &state = persistent->solver;
+    if (state.exact_shifted_preconditioner) {
+        // Validation-only EPSLAPACK + STSHIFT solves the materialized pencil directly
+        // without attaching state.preconditioner to ST; any non-validation exact
+        // shifted preconditioner must fall back to full rebuild to avoid stale state.
+        if (!problem.validation_only_adapter) {
+            return false;
+        }
+    } else {
+        if (!update_hypre_shift_preconditioner_cuda(
+                problem.A_qq,
+                problem.B_qq,
+                target_omega,
+                state.operator_scale,
+                state.preconditioner) ||
+            set_st_preconditioner_mat_compat(state.st, state.preconditioner) != PETSC_SUCCESS) {
+            return false;
+        }
+    }
+    if (EPSSetTarget(state.eps, target_eigenvalue) != PETSC_SUCCESS ||
+        STSetShift(state.st, target_eigenvalue) != PETSC_SUCCESS) {
+        return false;
+    }
+    state.target_omega = target_omega;
+    state.target_eigenvalue = target_eigenvalue;
+    return true;
+}
+
 bool configure_gpu_solver_request(
     const PoissonAirboxEigenBlockProblem &problem,
     GpuPersistentContext *persistent)
@@ -2646,12 +2747,17 @@ bool configure_gpu_solver_request(
     const PetscInt solver_nev = problem.validation_only_adapter
         ? state.dimension
         : nev;
+    const PetscInt desired_ncv = problem.validation_only_adapter
+        ? state.dimension
+        : std::min(
+              state.ncv_capacity,
+              std::max<PetscInt>(solver_nev + 1, 2 * solver_nev));
     bool configured = solver_nev <= state.nev_capacity &&
         // EPSSetDimensions explicitly returns a solved EPS to INITIAL without
         // destroying the persistent EPS/ST/KSP/BV graph when capacities stay
         // unchanged.
         EPSSetDimensions(
-            state.eps, solver_nev, state.ncv_capacity, PETSC_DEFAULT) == PETSC_SUCCESS &&
+            state.eps, solver_nev, desired_ncv, PETSC_DEFAULT) == PETSC_SUCCESS &&
         EPSSetTolerances(
             state.eps,
             transformed_eigensolver_tolerance(problem.residual_tolerance),
@@ -3550,6 +3656,10 @@ FrequencyDomainStatus solve_gpu_frequency_window(
         problem.frequency_min_hz - refinement_first_shift_hz;
     const double upper_coverage_margin_hz =
         refinement_last_shift_hz - problem.frequency_max_hz;
+    const ScopedWindowMinNevCapacity window_nev_scope(
+        static_cast<PetscInt>(std::min<std::uint64_t>(
+            refined_nev,
+            static_cast<std::uint64_t>(std::numeric_limits<PetscInt>::max()))));
     const auto window_started_at = std::chrono::steady_clock::now();
     for (std::uint32_t pass_index = 0u;
          pass_index < pass_count && !window_interrupted;
@@ -4563,10 +4673,19 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
     };
     try {
         const char *failure = nullptr;
+        const bool is_window = string_equals(problem.target_kind, "frequency_window");
+        bool periodic_k0 = false;
         if (floquet != nullptr) {
             constexpr auto max_index = static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+            const bool valid_target =
+                string_equals(problem.target_kind, "nearest_frequency") ||
+                (is_window &&
+                 std::isfinite(problem.frequency_min_hz) &&
+                 std::isfinite(problem.frequency_max_hz) &&
+                 problem.frequency_min_hz >= 0.0 &&
+                 problem.frequency_max_hz > problem.frequency_min_hz);
             if (!string_equals(problem.demag_kind, "floquet_airbox") ||
-                !string_equals(problem.target_kind, "nearest_frequency") ||
+                !valid_target ||
                 !std::isfinite(mu0) || mu0 <= 0.0 ||
                 problem.q_dof_count == 0 || problem.phi_dof_count == 0 ||
                 problem.q_dof_count > max_index ||
@@ -4587,7 +4706,11 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
                 return report_failure(FrequencyDomainStatus::operator_error, "cudss_floquet_scaling_invalid");
             }
         } else {
-            if (!string_equals(problem.demag_kind, "open_airbox_k0") ||
+            const bool open_k0 = string_equals(problem.demag_kind, "open_airbox_k0");
+            periodic_k0 = string_equals(problem.demag_kind, "periodic_airbox_k0") &&
+                problem.production_shared_domain && !problem.validation_only_adapter &&
+                gpu::k0_airbox_augmented_pencil_eligible(problem, mu0);
+            if ((!open_k0 && !periodic_k0) ||
                 !std::isfinite(mu0) || mu0 <= 0.0 || !validate_problem(problem, result, &failure)) {
                 return report_failure(FrequencyDomainStatus::validation_error,
                     failure != nullptr ? failure : "cudss_robin_problem_invalid");
@@ -4611,15 +4734,19 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
         }
         const auto setup_begin = fullmag::fem::cuda_trace::host_activity_timestamp_ns();
         const auto solve_begin = std::chrono::steady_clock::now();
-        const bool is_window = string_equals(problem.target_kind, "frequency_window");
-        const auto solve = is_window ? gpu::solve_open_airbox_augmented_window :
-                                       gpu::solve_open_airbox_augmented_nearest;
+        const auto k0_solve = periodic_k0
+            ? (is_window ? gpu::solve_k0_airbox_augmented_window : gpu::solve_k0_airbox_augmented_nearest)
+            : (is_window ? gpu::solve_open_airbox_augmented_window : gpu::solve_open_airbox_augmented_nearest);
         auto solved = floquet != nullptr
-            ? gpu::solve_floquet_airbox_augmented_nearest(
-                problem, *floquet, result->operator_scale, result->mass_scale,
-                result->angular_frequency_scale, mu0, &failure)
-            : solve(problem, result->operator_scale, result->mass_scale,
-                    result->angular_frequency_scale, mu0, &failure);
+            ? (is_window
+                ? gpu::solve_floquet_airbox_augmented_window(
+                    problem, *floquet, result->operator_scale, result->mass_scale,
+                    result->angular_frequency_scale, mu0, &failure)
+                : gpu::solve_floquet_airbox_augmented_nearest(
+                    problem, *floquet, result->operator_scale, result->mass_scale,
+                    result->angular_frequency_scale, mu0, &failure))
+            : k0_solve(problem, result->operator_scale, result->mass_scale,
+                       result->angular_frequency_scale, mu0, &failure);
         if (!solved) {
             return report_failure(
                 poisson_airbox_modal_cancel_requested(problem)
@@ -4764,8 +4891,12 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
                     std::abs(mode.frequency_hz / problem.expected_reference_frequency_hz - 1.0);
             }
         }
-        evidence.eps_iteration_count =
-            static_cast<std::uint64_t>(problem.max_outer_iterations) * solved->subsolves.size();
+        evidence.eps_iteration_count = 0u;
+        for (const auto &shift : solved->subsolves) {
+            evidence.eps_iteration_count += static_cast<std::uint64_t>(
+                shift.completed_sweeps > 0 ? shift.completed_sweeps
+                                           : static_cast<int>(problem.max_outer_iterations));
+        }
         evidence.operator_apply_count = evidence.eps_iteration_count;
         result->status = FrequencyDomainStatus::ok;
         const char *spectrum_completeness = !is_window ? "selected_only" :
@@ -4783,6 +4914,7 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
             "\"accepted_mode_count\":%u,\"truncated_by_requested_count\":%s,"
             "\"cudss_certification_and_ritz_seconds\":%.17g,"
             "\"cudss_certified_inertia_factorizations\":%zu,\"cudss_reused_inertia_probes\":%zu,"
+            "\"cudss_symbolic_analysis_count\":%zu,\"cudss_warm_solve_count\":%zu,"
             "\"magnetic_block_backward_error\":%.17g,\"poisson_block_backward_error\":%.17g,"
             "\"gauge_constraint_backward_error\":%s,\"residual_tolerance\":%.17g,\"full_residual_certified\":true,"
             "\"production_solver_available\":true,\"production_native_solver_available\":true,"
@@ -4801,7 +4933,9 @@ FrequencyDomainStatus solve_airbox_modal_eigen_gpu_augmented(
             problem.target_kind, result->window_complete ? "true" : "false",
             static_cast<unsigned long long>(solved->certified_mode_count), result->accepted_mode_count,
             solved->truncated_by_requested_count ? "true" : "false", certification_and_ritz_seconds,
-            solved->certified_inertia_factorizations, solved->reused_inertia_probes, result->magnetic_block_backward_error,
+            solved->certified_inertia_factorizations, solved->reused_inertia_probes,
+            solved->cudss_analysis_count, solved->cudss_warm_solve_count,
+            result->magnetic_block_backward_error,
             result->poisson_block_backward_error, floquet != nullptr ? "null" : "0",
             problem.residual_tolerance, operator_kind,
             evidence.device_residency_verified ? "true" : "false", evidence.device_residency_verified ? "true" : "false",
@@ -5065,13 +5199,21 @@ FrequencyDomainStatus solve_poisson_airbox_modal_eigen_gpu_petsc_slepc(
              persistent->solver.target_key_sha256 != target_key_sha256 ||
              persistent->solver.target_omega != target_omega ||
              persistent->solver.target_eigenvalue != target_eigenvalue);
+        const bool solver_shape_matches = solver_reused &&
+            persistent->solver.dimension == dimension &&
+            nev <= persistent->solver.nev_capacity &&
+            persistent->solver.mass_scale == mass_scale &&
+            persistent->solver.angular_frequency_scale == angular_frequency_scale &&
+            persistent->solver.operator_scale == operator_scale;
+        bool retargeted_in_place = false;
+        if (solver_shape_matches && target_reconfigured &&
+            problem.retain_window_discovery_pool &&
+            retarget_gpu_solver_state_in_place(
+                problem, persistent, target_omega, target_eigenvalue)) {
+            retargeted_in_place = true;
+        }
         if (solver_reused &&
-            (persistent->solver.dimension != dimension ||
-             nev > persistent->solver.nev_capacity ||
-             persistent->solver.mass_scale != mass_scale ||
-             persistent->solver.angular_frequency_scale != angular_frequency_scale ||
-             persistent->solver.operator_scale != operator_scale ||
-             target_reconfigured)) {
+            (!solver_shape_matches || (target_reconfigured && !retargeted_in_place))) {
             if (!destroy_gpu_solver_state(&persistent->solver)) {
                 return fail(
                     out_result,

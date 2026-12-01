@@ -479,7 +479,10 @@ bool test_portable_policy_env_and_scope_contracts()
         CHECK(!outcome.fallback_to_krylov, "Malformed BUDGET_BYTES must never fall back");
     }
 
-    // 3. Nonzero-k Floquet airbox with demag: Auto falls back explicitly; Required fails hard.
+    // 3. Nonzero-k Floquet airbox with demag:
+    //    (a) Missing sparse blocks -> Auto falls back with demag_sparse_blocks_unavailable; Required fails hard.
+    //    (b) Real k=0 periodic-reduced blocks under nonzero-k Floquet -> Auto falls back with
+    //        floquet_nonzero_k_demag_unsupported; Required fails hard.
     {
         auto req = make_base_request(nodes, freqs, 0.02);
         req.requires_floquet_airbox_dynamic_demag = true;
@@ -488,15 +491,33 @@ bool test_portable_policy_env_and_scope_contracts()
         req.mfem_validation_problem.descriptor.demag_enabled = true;
 
         req.gpu_direct_policy = DrivenFrequencyResponseGpuDirectPolicy::Auto;
+        DrivenResponseCudssOutcome missing_out{};
+        const auto missing_status = solve_driven_response_gpu_cudss(
+            req, drive_re.data(), nullptr, out_re.data(), out_im.data(),
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &missing_out);
+        CHECK(missing_status == FrequencyDomainStatus::ok,
+              "Auto Floquet missing sparse blocks must return ok fallback");
+        CHECK(!missing_out.used_cudss && missing_out.fallback_to_krylov,
+              "Auto Floquet missing sparse blocks must fall back to Krylov");
+        CHECK(missing_out.fallback_reason == "demag_sparse_blocks_unavailable",
+              "Auto Floquet missing sparse blocks fallback reason mismatch");
+
+        DrivenFrequencyResponseDemagSparseBlocks k0_reduced_blocks{};
+        k0_reduced_blocks.is_periodic_reduced = 1u;
+        k0_reduced_blocks.full_node_count = 4u;
+        k0_reduced_blocks.magnetic_node_count = 2u;
+        k0_reduced_blocks.phi_dof_count = 2u;
+        req.demag_sparse_blocks = &k0_reduced_blocks;
+
         DrivenResponseCudssOutcome auto_out{};
         const auto auto_status = solve_driven_response_gpu_cudss(
             req, drive_re.data(), nullptr, out_re.data(), out_im.data(),
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &auto_out);
-        CHECK(auto_status == FrequencyDomainStatus::ok, "Auto Floquet must return ok fallback");
+        CHECK(auto_status == FrequencyDomainStatus::ok, "Auto Floquet k0-reduced blocks must return ok fallback");
         CHECK(!auto_out.used_cudss && auto_out.fallback_to_krylov,
-              "Auto Floquet must fall back to Krylov");
+              "Auto Floquet k0-reduced blocks must fall back to Krylov");
         CHECK(auto_out.fallback_reason == "floquet_nonzero_k_demag_unsupported",
-              "Auto Floquet fallback reason mismatch");
+              "Auto Floquet k0-reduced blocks fallback reason mismatch");
 
         req.gpu_direct_policy = DrivenFrequencyResponseGpuDirectPolicy::Required;
         DrivenResponseCudssOutcome req_out{};
@@ -504,9 +525,9 @@ bool test_portable_policy_env_and_scope_contracts()
             req, drive_re.data(), nullptr, out_re.data(), out_im.data(),
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &req_out);
         CHECK(req_status == FrequencyDomainStatus::unavailable,
-              "Required Floquet must fail hard with unavailable");
+              "Required Floquet k0-reduced blocks must fail hard with unavailable");
         CHECK(!req_out.used_cudss && !req_out.fallback_to_krylov,
-              "Required Floquet must never fall back");
+              "Required Floquet k0-reduced blocks must never fall back");
     }
 
     // 4. Demag enabled without sparse blocks: Auto falls back; Required fails hard.
@@ -1569,6 +1590,522 @@ bool test_asymmetric_1e25_open_airbox_block_prescaling()
     return true;
 }
 
+struct FullmagFemGpuDeviceKrylovStats {
+    unsigned long long completed_frequency_count;
+    unsigned long long total_iteration_count;
+    unsigned long long max_iterations_for_frequency;
+    unsigned long long operator_apply_count;
+    unsigned long long gmres_restart_count;
+    unsigned long long per_matvec_h2d_count;
+    unsigned long long per_matvec_d2h_count;
+    unsigned long long solution_d2h_count;
+};
+
+extern "C" int fullmag_fem_frequency_domain_create_mfem_gpu_operator_context(
+    unsigned long long node_count,
+    unsigned long long tangent_dof_count,
+    const TangentFrameNode *nodes,
+    int exchange_enabled,
+    const TangentOperatorEdgeBlock *exchange_edges,
+    unsigned long long exchange_edge_count,
+    int zeeman_enabled,
+    const double h_ext_a_per_m[3],
+    int uniaxial_anisotropy_enabled,
+    const double uniaxial_anisotropy_axis[3],
+    double uniaxial_anisotropy_field_a_per_m,
+    const double *alpha_per_node,
+    int dmi_enabled,
+    const MfemDmiElementTangentData *dmi_elements,
+    unsigned long long dmi_element_count,
+    const double *dmi_lumped_mass,
+    const double *dmi_ms_field,
+    double dmi_uniform_ms,
+    double alpha,
+    double gamma0,
+    void **out_context,
+    char *error_message,
+    unsigned long long error_message_len);
+
+extern "C" void fullmag_fem_frequency_domain_destroy_mfem_gpu_operator_context(
+    void *opaque_context);
+
+extern "C" int fullmag_fem_frequency_domain_solve_mfem_gpu_device_krylov(
+    void *opaque_context,
+    const double *frequencies_hz,
+    unsigned long long frequency_count,
+    double angular_frequency_sign,
+    const double *drive_real,
+    const double *drive_imag,
+    const unsigned long long *static_periodic_rep_node,
+    const unsigned long long *static_periodic_rep_count,
+    const unsigned long long *floquet_pair_nodes,
+    const double *floquet_pair_phases,
+    unsigned long long floquet_pair_count,
+    double relative_tolerance,
+    double absolute_tolerance,
+    unsigned long long max_iterations,
+    unsigned long long restart_iterations,
+    int (*cancel_requested)(void *user_data),
+    void *cancel_user_data,
+    double *out_response_real,
+    double *out_response_imag,
+    double *out_residual_l2,
+    double *out_relative_residual_l2,
+    FullmagFemGpuDeviceKrylovStats *out_stats,
+    char *error_message,
+    unsigned long long error_message_len);
+
+bool test_floquet_nonzero_k_no_demag_parity_and_single_analysis()
+{
+    const std::vector<TangentFrameNode> nodes = {
+        make_frame(0.0, 0.0, 1.0),
+        make_frame(0.05, 0.0, 0.998749217771909),
+        make_frame(-0.04, 0.03, 0.998749217771909),
+        make_frame(0.0, 0.0, 1.0), // paired with node 0 via Floquet phase
+    };
+    const std::vector<TangentOperatorEdgeBlock> edges = {
+        {FrequencyDomainOperatorTermKind::exchange, 0u, 1u, 1.8e4},
+        {FrequencyDomainOperatorTermKind::exchange, 1u, 2u, 2.1e4},
+        {FrequencyDomainOperatorTermKind::exchange, 2u, 3u, 1.6e4},
+    };
+    const std::vector<double> freqs = {2.2e9, 3.1e9, 4.4e9};
+    const double theta = 0.73;
+    const Complex phase_f(std::cos(theta), std::sin(theta));
+    const FrequencyDomainFloquetPeriodicPair floquet_pair = {
+        "x_faces", 0u, 3u, true, {1.0e-7, 0.0, 0.0}, true, theta};
+
+    auto req = make_base_request(nodes, freqs, 0.03);
+    req.gpu_direct_policy = DrivenFrequencyResponseGpuDirectPolicy::Required;
+    req.has_floquet_k_vector = true;
+    req.floquet_k_vector_rad_per_m[0] = 1.0e7;
+    req.floquet_periodic_pairs = &floquet_pair;
+    req.floquet_periodic_pair_count = 1u;
+    const double h_ext[3] = {0.0, 0.0, 9.0e4};
+    const double aniso_axis[3] = {0.0, 0.0, 1.0};
+    req.mfem_validation_problem.descriptor.exchange_enabled = true;
+    req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+    req.mfem_validation_problem.descriptor.uniaxial_anisotropy_enabled = true;
+    req.mfem_validation_problem.exchange_edges = edges.data();
+    req.mfem_validation_problem.exchange_edge_count = static_cast<std::uint64_t>(edges.size());
+    req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+    req.mfem_validation_problem.h_ext_value_count = 3u;
+    req.mfem_validation_problem.uniaxial_anisotropy_axis = aniso_axis;
+    req.mfem_validation_problem.uniaxial_anisotropy_axis_value_count = 3u;
+    req.mfem_validation_problem.uniaxial_anisotropy_field_a_per_m = 2.0e4;
+
+    const std::size_t n_q = nodes.size() * 2u;
+    // Bloch-consistent drive: f[3] = exp(i*theta) * f[0].
+    std::vector<double> drive_re(n_q, 0.0);
+    std::vector<double> drive_im(n_q, 0.0);
+    const Complex f0_0(1.2e6, 0.3e6);
+    const Complex f0_1(-0.5e6, 0.8e6);
+    drive_re[0] = f0_0.real();
+    drive_im[0] = f0_0.imag();
+    drive_re[1] = f0_1.real();
+    drive_im[1] = f0_1.imag();
+    drive_re[2] = 0.7e6;
+    drive_im[2] = -0.2e6;
+    drive_re[3] = 0.4e6;
+    drive_im[3] = 0.6e6;
+    drive_re[4] = -0.9e6;
+    drive_im[4] = 0.1e6;
+    drive_re[5] = 0.5e6;
+    drive_im[5] = -0.7e6;
+    drive_re[6] = (phase_f * f0_0).real();
+    drive_im[6] = (phase_f * f0_0).imag();
+    drive_re[7] = (phase_f * f0_1).real();
+    drive_im[7] = (phase_f * f0_1).imag();
+
+    std::vector<double> resp_re(freqs.size() * n_q, 0.0);
+    std::vector<double> resp_im(freqs.size() * n_q, 0.0);
+    std::vector<double> res_l2(freqs.size(), 0.0);
+    std::vector<double> rel_l2(freqs.size(), 0.0);
+    DrivenResponseCudssOutcome outcome{};
+    const auto status = solve_driven_response_gpu_cudss(
+        req, drive_re.data(), drive_im.data(), resp_re.data(), resp_im.data(),
+        res_l2.data(), rel_l2.data(), nullptr, nullptr, nullptr, nullptr, &outcome);
+    CHECK(status == FrequencyDomainStatus::ok && outcome.used_cudss,
+          "GPU cuDSS Floquet k!=0 no-demag solve must succeed");
+    CHECK(outcome.symbolic_analysis_count == 1u &&
+              outcome.numeric_factorization_count == freqs.size(),
+          "GPU cuDSS Floquet k!=0 must reuse 1x symbolic analysis across frequencies");
+    CHECK(outcome.max_magnetic_relative_residual_l2 <= 1.0e-11,
+          "GPU cuDSS Floquet k!=0 magnetic residual exceeded 1e-11");
+    CHECK(outcome.airbox_phi_d2h_bytes == 0u,
+          "No-demag Floquet solve must transfer zero airbox phi bytes");
+
+    std::vector<double> k_mat;
+    std::vector<double> m_mat;
+    build_dense_magnetic_km(req, k_mat, m_mat);
+
+    // Dense Bloch reduction oracle: reduced nodes {0, 1, 2}, node 3 = exp(i*theta)*node 0.
+    const std::size_t n_red = 6u;
+    const std::array<std::size_t, 4> node_to_red = {0u, 1u, 2u, 0u};
+    const std::array<Complex, 4> node_phase = {Complex(1.0, 0.0), Complex(1.0, 0.0), Complex(1.0, 0.0), phase_f};
+    const std::array<double, 3> red_inv_size = {0.5, 1.0, 1.0};
+
+    for (std::size_t f = 0; f < freqs.size(); ++f) {
+        const double omega = kTwoPi * freqs[f];
+        std::vector<Complex> z_red(n_red * n_red, Complex(0.0, 0.0));
+        for (std::size_t u = 0; u < 4u; ++u) {
+            for (std::size_t v = 0; v < 4u; ++v) {
+                const Complex phase_uv = std::conj(node_phase[u]) * node_phase[v] * red_inv_size[node_to_red[u]];
+                for (std::size_t cu = 0; cu < 2u; ++cu) {
+                    for (std::size_t cv = 0; cv < 2u; ++cv) {
+                        const std::size_t r_full = 2u * u + cu;
+                        const std::size_t c_full = 2u * v + cv;
+                        const Complex z_full(k_mat[r_full * n_q + c_full], -omega * m_mat[r_full * n_q + c_full]);
+                        z_red[(2u * node_to_red[u] + cu) * n_red + (2u * node_to_red[v] + cv)] +=
+                            phase_uv * z_full;
+                    }
+                }
+            }
+        }
+        std::vector<Complex> rhs_red(n_red, Complex(0.0, 0.0));
+        for (std::size_t u = 0; u < 4u; ++u) {
+            const Complex w = std::conj(node_phase[u]) * red_inv_size[node_to_red[u]];
+            for (std::size_t cu = 0; cu < 2u; ++cu) {
+                rhs_red[2u * node_to_red[u] + cu] +=
+                    w * Complex(drive_re[2u * u + cu], drive_im[2u * u + cu]);
+            }
+        }
+        std::vector<Complex> q_red;
+        CHECK(solve_dense_complex_linear_system(n_red, z_red, rhs_red, q_red),
+              "Dense Floquet Bloch oracle failed");
+        std::vector<Complex> q_full(n_q);
+        for (std::size_t u = 0; u < 4u; ++u) {
+            for (std::size_t cu = 0; cu < 2u; ++cu) {
+                q_full[2u * u + cu] = node_phase[u] * q_red[2u * node_to_red[u] + cu];
+            }
+        }
+        const double err = relative_l2_error(
+            resp_re.data() + f * n_q, resp_im.data() + f * n_q, q_full);
+        CHECK(err < 1.0e-10, "GPU cuDSS Floquet k!=0 no-demag diverged from Bloch oracle");
+        for (std::size_t c = 0; c < 2u; ++c) {
+            const Complex qa(resp_re[f * n_q + c], resp_im[f * n_q + c]);
+            const Complex qb(resp_re[f * n_q + 6u + c], resp_im[f * n_q + 6u + c]);
+            CHECK(std::abs(qb - phase_f * qa) <= 1.0e-12 * std::max(1.0, std::abs(qa)),
+                  "GPU cuDSS Floquet k!=0 violated Bloch boundary phase constraint");
+        }
+    }
+    return true;
+}
+
+bool test_floquet_nonzero_k_coupled_airbox_demag_and_null_phi_d2h_skip()
+{
+    // 3 magnetic nodes (0, 1, 2) inside 5 full airbox nodes (0..4), node 4 is Dirichlet ess_tdof.
+    // Floquet magnetic pair: (0, 2) with phase theta; Floquet airbox phi pairs: (0, 2) and (1, 3) with theta.
+    const std::vector<TangentFrameNode> nodes = {
+        make_frame(0.0, 0.0, 1.0),
+        make_frame(0.06, -0.02, 0.9979979959900),
+        make_frame(0.0, 0.0, 1.0),
+    };
+    const std::vector<TangentOperatorEdgeBlock> edges = {
+        {FrequencyDomainOperatorTermKind::exchange, 0u, 1u, 1.5e4},
+        {FrequencyDomainOperatorTermKind::exchange, 1u, 2u, 1.5e4},
+    };
+    const std::size_t full_nodes = 5u;
+    const std::size_t n_q = 6u;
+    const std::vector<double> freqs = {2.0e9, 3.0e9, 4.2e9};
+    const double theta = 0.61;
+    const Complex phase_f(std::cos(theta), std::sin(theta));
+    const std::vector<FrequencyDomainFloquetPeriodicPair> floquet_pairs = {
+        {"x_faces", 0u, 2u, true, {1.0e-7, 0.0, 0.0}, true, theta},
+        {"x_faces", 1u, 3u, true, {1.0e-7, 0.0, 0.0}, true, theta},
+    };
+    const std::vector<std::uint64_t> airbox_pairs = {
+        0u, 2u,
+        1u, 3u,
+    };
+    const std::vector<std::uint32_t> mag_indices = {0u, 1u, 2u};
+    const std::vector<std::uint32_t> ess_tdofs = {4u};
+
+    // Unreduced SPD Poisson stiffness P (5x5), Dirichlet row/col 4 = identity.
+    std::vector<double> p_dense(full_nodes * full_nodes, 0.0);
+    for (std::size_t i = 0; i < full_nodes; ++i) {
+        p_dense[i * full_nodes + i] = (i == 4u) ? 1.0 : 4.5e-5;
+    }
+    p_dense[0 * full_nodes + 1] = p_dense[1 * full_nodes + 0] = -1.1e-5;
+    p_dense[1 * full_nodes + 2] = p_dense[2 * full_nodes + 1] = -1.0e-5;
+    p_dense[2 * full_nodes + 3] = p_dense[3 * full_nodes + 2] = -0.9e-5;
+    p_dense[0 * full_nodes + 3] = p_dense[3 * full_nodes + 0] = -0.6e-5;
+
+    // RHS_x/y/z (5 x 5) and G_rec_x/y/z (5 x 5), nonzero on magnetic columns/rows.
+    std::vector<double> rhs_x_d(full_nodes * full_nodes, 0.0);
+    std::vector<double> rhs_y_d(full_nodes * full_nodes, 0.0);
+    std::vector<double> rhs_z_d(full_nodes * full_nodes, 0.0);
+    std::vector<double> rec_x_d(full_nodes * full_nodes, 0.0);
+    std::vector<double> rec_y_d(full_nodes * full_nodes, 0.0);
+    std::vector<double> rec_z_d(full_nodes * full_nodes, 0.0);
+    for (std::size_t p = 0; p < 4u; ++p) {
+        for (std::size_t g = 0; g < 3u; ++g) {
+            rhs_x_d[p * full_nodes + g] = (p == g ? 2.5e-6 : -0.4e-6);
+            rhs_y_d[p * full_nodes + g] = (p == g ? -1.8e-6 : 0.3e-6);
+            rhs_z_d[p * full_nodes + g] = 0.2e-6;
+        }
+    }
+    for (std::size_t g = 0; g < 3u; ++g) {
+        for (std::size_t p = 0; p < 4u; ++p) {
+            rec_x_d[g * full_nodes + p] = (g == p ? 1.2e4 : -0.3e4);
+            rec_y_d[g * full_nodes + p] = (g == p ? -0.9e4 : 0.25e4);
+            rec_z_d[g * full_nodes + p] = 0.1e4;
+        }
+    }
+
+    const OwnedCsr p_csr = dense_to_csr(p_dense, full_nodes, full_nodes);
+    const OwnedCsr rhs_x = dense_to_csr(rhs_x_d, full_nodes, full_nodes);
+    const OwnedCsr rhs_y = dense_to_csr(rhs_y_d, full_nodes, full_nodes);
+    const OwnedCsr rhs_z = dense_to_csr(rhs_z_d, full_nodes, full_nodes);
+    const OwnedCsr rec_x = dense_to_csr(rec_x_d, full_nodes, full_nodes);
+    const OwnedCsr rec_y = dense_to_csr(rec_y_d, full_nodes, full_nodes);
+    const OwnedCsr rec_z = dense_to_csr(rec_z_d, full_nodes, full_nodes);
+
+    DrivenFrequencyResponseDemagSparseBlocks blocks{};
+    blocks.full_node_count = full_nodes;
+    blocks.magnetic_node_count = 3u;
+    blocks.phi_dof_count = full_nodes;
+    blocks.is_periodic_reduced = 0u;
+    blocks.magnetic_node_indices = mag_indices.data();
+    blocks.ess_tdofs = ess_tdofs.data();
+    blocks.ess_tdof_count = static_cast<std::uint64_t>(ess_tdofs.size());
+    blocks.poisson_matrix = p_csr.view();
+    blocks.rhs_x = rhs_x.view();
+    blocks.rhs_y = rhs_y.view();
+    blocks.rhs_z = rhs_z.view();
+    blocks.recovery_x = rec_x.view();
+    blocks.recovery_y = rec_y.view();
+    blocks.recovery_z = rec_z.view();
+
+    const double h_ext[3] = {0.0, 0.0, 8.0e4};
+    auto req = make_base_request(nodes, freqs, 0.03);
+    req.gpu_direct_policy = DrivenFrequencyResponseGpuDirectPolicy::Required;
+    req.requires_floquet_airbox_dynamic_demag = true;
+    req.has_floquet_k_vector = true;
+    req.floquet_k_vector_rad_per_m[0] = theta / 1.0e-7;
+    req.floquet_periodic_pairs = floquet_pairs.data();
+    req.floquet_periodic_pair_count = static_cast<std::uint64_t>(floquet_pairs.size());
+    req.periodic_airbox_delta_m_tangent_dof_count = n_q;
+    req.periodic_airbox_delta_phi_dof_count = full_nodes;
+    req.periodic_airbox_magnetostatic_periodic_node_pairs = airbox_pairs.data();
+    req.periodic_airbox_magnetostatic_periodic_node_pair_count = 2u;
+    req.mfem_validation_problem.descriptor.exchange_enabled = true;
+    req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+    req.mfem_validation_problem.descriptor.demag_enabled = true;
+    req.mfem_validation_problem.exchange_edges = edges.data();
+    req.mfem_validation_problem.exchange_edge_count = static_cast<std::uint64_t>(edges.size());
+    req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+    req.mfem_validation_problem.h_ext_value_count = 3u;
+    req.demag_sparse_blocks = &blocks;
+
+    std::vector<double> drive_re(n_q, 0.0);
+    std::vector<double> drive_im(n_q, 0.0);
+    const Complex d0_0(1.0e6, 0.2e6);
+    const Complex d0_1(-0.4e6, 0.5e6);
+    drive_re[0] = d0_0.real();
+    drive_im[0] = d0_0.imag();
+    drive_re[1] = d0_1.real();
+    drive_im[1] = d0_1.imag();
+    drive_re[2] = 0.6e6;
+    drive_im[2] = -0.3e6;
+    drive_re[3] = 0.2e6;
+    drive_im[3] = 0.7e6;
+    drive_re[4] = (phase_f * d0_0).real();
+    drive_im[4] = (phase_f * d0_0).imag();
+    drive_re[5] = (phase_f * d0_1).real();
+    drive_im[5] = (phase_f * d0_1).imag();
+
+    // Run A: request delta_phi and h_demag outputs -> transfers airbox phi D2H.
+    std::vector<double> resp_re_a(freqs.size() * n_q, 0.0);
+    std::vector<double> resp_im_a(freqs.size() * n_q, 0.0);
+    std::vector<double> phi_re_a(freqs.size() * full_nodes, 0.0);
+    std::vector<double> phi_im_a(freqs.size() * full_nodes, 0.0);
+    std::vector<double> h_re_a(freqs.size() * n_q, 0.0);
+    std::vector<double> h_im_a(freqs.size() * n_q, 0.0);
+    DrivenResponseCudssOutcome out_a{};
+    const auto status_a = solve_driven_response_gpu_cudss(
+        req, drive_re.data(), drive_im.data(), resp_re_a.data(), resp_im_a.data(),
+        nullptr, nullptr, phi_re_a.data(), phi_im_a.data(), h_re_a.data(), h_im_a.data(), &out_a);
+    CHECK(status_a == FrequencyDomainStatus::ok && out_a.used_cudss,
+          "GPU cuDSS Floquet k!=0 coupled airbox demag solve must succeed");
+    CHECK(out_a.symbolic_analysis_count == 1u &&
+              out_a.numeric_factorization_count == freqs.size(),
+          "GPU cuDSS Floquet coupled airbox must reuse 1x symbolic analysis");
+    CHECK(out_a.max_magnetic_relative_residual_l2 <= 1.0e-11 &&
+              out_a.max_poisson_relative_residual_l2 <= 1.0e-11,
+          "GPU cuDSS Floquet coupled airbox residuals exceeded 1e-11");
+    // Reduced phi has 3 classes: {0,2}, {1,3}, {4}.
+    const std::uint64_t expected_phi_bytes = freqs.size() * 3u * 2u * sizeof(double);
+    CHECK(out_a.airbox_phi_d2h_bytes == expected_phi_bytes,
+          "Non-null airbox output must record exact reduced phi D2H bytes");
+
+    // Verify Bloch phase constraints on both magnetic q and airbox delta_phi.
+    for (std::size_t f = 0; f < freqs.size(); ++f) {
+        for (std::size_t c = 0; c < 2u; ++c) {
+            const Complex qa(resp_re_a[f * n_q + c], resp_im_a[f * n_q + c]);
+            const Complex qb(resp_re_a[f * n_q + 4u + c], resp_im_a[f * n_q + 4u + c]);
+            CHECK(std::abs(qb - phase_f * qa) <= 1.0e-12 * std::max(1.0, std::abs(qa)),
+                  "Coupled Floquet magnetic response violated Bloch phase");
+        }
+        const Complex p0(phi_re_a[f * full_nodes + 0u], phi_im_a[f * full_nodes + 0u]);
+        const Complex p2(phi_re_a[f * full_nodes + 2u], phi_im_a[f * full_nodes + 2u]);
+        const Complex p1(phi_re_a[f * full_nodes + 1u], phi_im_a[f * full_nodes + 1u]);
+        const Complex p3(phi_re_a[f * full_nodes + 3u], phi_im_a[f * full_nodes + 3u]);
+        CHECK(std::abs(p2 - phase_f * p0) <= 1.0e-12 * std::max(1.0, std::abs(p0)),
+              "Coupled Floquet airbox phi pair (0,2) violated Bloch phase");
+        CHECK(std::abs(p3 - phase_f * p1) <= 1.0e-12 * std::max(1.0, std::abs(p1)),
+              "Coupled Floquet airbox phi pair (1,3) violated Bloch phase");
+        CHECK(std::hypot(phi_re_a[f * full_nodes + 4u], phi_im_a[f * full_nodes + 4u]) <= 1.0e-15,
+              "Coupled Floquet Dirichlet ess_tdof node 4 must remain zero");
+    }
+
+    // Run B: pass nullptr for delta_phi and h_demag -> skips airbox phi D2H completely!
+    std::vector<double> resp_re_b(freqs.size() * n_q, 0.0);
+    std::vector<double> resp_im_b(freqs.size() * n_q, 0.0);
+    DrivenResponseCudssOutcome out_b{};
+    const auto status_b = solve_driven_response_gpu_cudss(
+        req, drive_re.data(), drive_im.data(), resp_re_b.data(), resp_im_b.data(),
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &out_b);
+    CHECK(status_b == FrequencyDomainStatus::ok && out_b.used_cudss,
+          "GPU cuDSS Floquet coupled airbox solve with null phi outputs must succeed");
+    CHECK(out_b.airbox_phi_d2h_bytes == 0u,
+          "Null delta_phi/h_demag outputs must skip airbox phi D2H transfer (0 bytes)");
+    CHECK(out_b.solution_d2h_bytes < out_a.solution_d2h_bytes,
+          "Null delta_phi/h_demag outputs must reduce total solution D2H bytes");
+    for (std::size_t i = 0; i < resp_re_a.size(); ++i) {
+        CHECK(std::hypot(resp_re_a[i] - resp_re_b[i], resp_im_a[i] - resp_im_b[i]) <=
+                  1.0e-14 * std::max(1.0, std::hypot(resp_re_a[i], resp_im_a[i])),
+              "Skipping airbox phi D2H must not alter magnetic response");
+    }
+    return true;
+}
+
+bool test_gpu_device_resident_krylov_parity_and_zero_per_matvec_d2h()
+{
+    const std::vector<TangentFrameNode> nodes = {
+        make_frame(0.0, 0.0, 1.0),
+        make_frame(0.05, 0.0, 0.998749217771909),
+        make_frame(-0.04, 0.03, 0.998749217771909),
+        make_frame(0.0, 0.0, 1.0),
+    };
+    const std::vector<TangentOperatorEdgeBlock> edges = {
+        {FrequencyDomainOperatorTermKind::exchange, 0u, 1u, 1.8e4},
+        {FrequencyDomainOperatorTermKind::exchange, 1u, 2u, 2.1e4},
+        {FrequencyDomainOperatorTermKind::exchange, 2u, 3u, 1.6e4},
+    };
+    const std::vector<double> freqs = {2.2e9, 3.1e9, 4.4e9};
+    const double h_ext[3] = {0.0, 0.0, 9.0e4};
+    const double aniso_axis[3] = {0.0, 0.0, 1.0};
+    const double alpha = 0.03;
+    const std::size_t n_q = nodes.size() * 2u;
+
+    void *gpu_ctx = nullptr;
+    char err_buf[256]{};
+    CHECK(fullmag_fem_frequency_domain_create_mfem_gpu_operator_context(
+              static_cast<unsigned long long>(nodes.size()),
+              static_cast<unsigned long long>(n_q),
+              nodes.data(),
+              1,
+              edges.data(),
+              static_cast<unsigned long long>(edges.size()),
+              1,
+              h_ext,
+              1,
+              aniso_axis,
+              2.0e4,
+              nullptr,
+              0,
+              nullptr,
+              0u,
+              nullptr,
+              nullptr,
+              8.0e5,
+              alpha,
+              kGamma0,
+              &gpu_ctx,
+              err_buf,
+              sizeof(err_buf)) == 0 &&
+              gpu_ctx != nullptr,
+          "create MFEM GPU operator context for device-resident Krylov failed");
+
+    auto req = make_base_request(nodes, freqs, alpha);
+    req.mfem_validation_problem.descriptor.exchange_enabled = true;
+    req.mfem_validation_problem.descriptor.zeeman_enabled = true;
+    req.mfem_validation_problem.descriptor.uniaxial_anisotropy_enabled = true;
+    req.mfem_validation_problem.exchange_edges = edges.data();
+    req.mfem_validation_problem.exchange_edge_count = static_cast<std::uint64_t>(edges.size());
+    req.mfem_validation_problem.h_ext_a_per_m = h_ext;
+    req.mfem_validation_problem.h_ext_value_count = 3u;
+    req.mfem_validation_problem.uniaxial_anisotropy_axis = aniso_axis;
+    req.mfem_validation_problem.uniaxial_anisotropy_axis_value_count = 3u;
+    req.mfem_validation_problem.uniaxial_anisotropy_field_a_per_m = 2.0e4;
+
+    std::vector<double> k_mat;
+    std::vector<double> m_mat;
+    build_dense_magnetic_km(req, k_mat, m_mat);
+
+    const std::vector<double> drive_re = {1.2e6, -0.5e6, 0.7e6, 0.4e6, -0.9e6, 0.5e6, 0.8e6, -0.3e6};
+    const std::vector<double> drive_im = {0.3e6, 0.8e6, -0.2e6, 0.6e6, 0.1e6, -0.7e6, 0.4e6, 0.2e6};
+
+    std::vector<double> resp_re(freqs.size() * n_q, 0.0);
+    std::vector<double> resp_im(freqs.size() * n_q, 0.0);
+    std::vector<double> res_l2(freqs.size(), 0.0);
+    std::vector<double> rel_l2(freqs.size(), 0.0);
+    FullmagFemGpuDeviceKrylovStats stats{};
+    const int rc = fullmag_fem_frequency_domain_solve_mfem_gpu_device_krylov(
+        gpu_ctx,
+        freqs.data(),
+        static_cast<unsigned long long>(freqs.size()),
+        1.0,
+        drive_re.data(),
+        drive_im.data(),
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        0u,
+        1.0e-11,
+        0.0,
+        256u,
+        32u,
+        nullptr,
+        nullptr,
+        resp_re.data(),
+        resp_im.data(),
+        res_l2.data(),
+        rel_l2.data(),
+        &stats,
+        err_buf,
+        sizeof(err_buf));
+    fullmag_fem_frequency_domain_destroy_mfem_gpu_operator_context(gpu_ctx);
+
+    CHECK(rc == 0, "GPU device-resident Krylov solve failed");
+    CHECK(stats.completed_frequency_count == freqs.size(),
+          "GPU device-resident Krylov completed frequency count mismatch");
+    CHECK(stats.per_matvec_h2d_count == 0u && stats.per_matvec_d2h_count == 0u,
+          "GPU device-resident Krylov must perform zero per-matvec H2D/D2H transfers");
+    CHECK(stats.solution_d2h_count == freqs.size(),
+          "GPU device-resident Krylov must download final solution exactly once per frequency");
+
+    for (std::size_t f = 0; f < freqs.size(); ++f) {
+        const double omega = kTwoPi * freqs[f];
+        std::vector<Complex> z_mat(n_q * n_q);
+        for (std::size_t i = 0; i < n_q * n_q; ++i) {
+            z_mat[i] = Complex(k_mat[i], -omega * m_mat[i]);
+        }
+        std::vector<Complex> rhs(n_q);
+        for (std::size_t i = 0; i < n_q; ++i) {
+            rhs[i] = Complex(drive_re[i], drive_im[i]);
+        }
+        std::vector<Complex> q_ref;
+        CHECK(solve_dense_complex_linear_system(n_q, z_mat, rhs, q_ref),
+              "Dense oracle for device-resident Krylov failed");
+        const double err = relative_l2_error(
+            resp_re.data() + f * n_q, resp_im.data() + f * n_q, q_ref);
+        CHECK(err < 1.0e-9, "GPU device-resident Krylov diverged from dense complex oracle");
+    }
+    return true;
+}
+
 #endif // FULLMAG_FEM_CUDSS_DRIVEN_ENABLED
 
 } // namespace
@@ -1589,7 +2126,10 @@ int main()
         !test_divergence_free_mode_poisson_residual_certificate() ||
         !test_vram_budget_guard_auto_vs_required() ||
         !test_singular_undamped_resonance_hard_error_under_auto() ||
-        !test_static_periodic_k0_lifting_and_h_demag_recovery()) {
+        !test_static_periodic_k0_lifting_and_h_demag_recovery() ||
+        !test_floquet_nonzero_k_no_demag_parity_and_single_analysis() ||
+        !test_floquet_nonzero_k_coupled_airbox_demag_and_null_phi_d2h_skip() ||
+        !test_gpu_device_resident_krylov_parity_and_zero_per_matvec_d2h()) {
         return 1;
     }
 #endif

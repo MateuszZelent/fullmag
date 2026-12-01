@@ -1,0 +1,44 @@
+solver,backend,device,precision,timing_method,size_label,n_dof_mag,n_dof_total,ms_per_step,throughput_m_evals_per_s,demag_solver,status,notes
+MuMax3 3.10 (fixed-dt 34 fs),fdm,gpu,single,in_process_cuda_sync_fixdt,32x32x1 (4 nm),1024,1024,0.6399769499999999,3.2001152541509508,Newell_FFT_FP32,ok,"wall=0.0640s, steps=100, nevl=200"
+MuMax3 3.10 (fixed-dt 34 fs),fdm,gpu,single,in_process_cuda_sync_fixdt,64x64x1 (4 nm),4096,4096,0.7714359399999999,10.619157826636908,Newell_FFT_FP32,ok,"wall=0.0771s, steps=100, nevl=200"
+MuMax3 3.10 (fixed-dt 34 fs),fdm,gpu,single,in_process_cuda_sync_fixdt,128x128x1 (4 nm),16384,16384,0.86615593,37.83152532362158,Newell_FFT_FP32,ok,"wall=0.0866s, steps=100, nevl=200"
+MuMax3 3.10 (fixed-dt 34 fs),fdm,gpu,single,in_process_cuda_sync_fixdt,256x256x1 (4 nm),65536,65536,0.8710969300000001,150.46775563771072,Newell_FFT_FP32,ok,"wall=0.0871s, steps=100, nevl=200"
+MuMax3 3.10 (fixed-dt 34 fs),fdm,gpu,single,in_process_cuda_sync_fixdt,512x512x1 (4 nm),262144,262144,1.18803591,441.30652582715277,Newell_FFT_FP32,ok,"wall=0.1188s, steps=100, nevl=200"
+MuMax3 3.10 (fixed-dt 34 fs),fdm,gpu,single,in_process_cuda_sync_fixdt,1024x1024x1 (4 nm),1048576,1048576,3.53057583,593.9971554158632,Newell_FFT_FP32,ok,"wall=0.3531s, steps=100, nevl=200"
+MuMax3 3.10 (fixed-dt 34 fs),fdm,gpu,single,in_process_cuda_sync_fixdt,2048x2048x1 (4 nm),4194304,4194304,13.984193949999998,599.8635337863003,Newell_FFT_FP32,ok,"wall=1.3984s, steps=100, nevl=200"
+MuMax3 3.10 (fixed-dt 34 fs),fdm,gpu,single,in_process_cuda_sync_fixdt,4096x4096x1 (4 nm),16777216,16777216,61.602602559999994,544.6917923202757,Newell_FFT_FP32,ok,"wall=6.1603s, steps=100, nevl=200"
+MuMax3 3.10 (bench.mx3 adaptive),fdm,gpu,single,in_process_cuda_sync_adaptive,32x32x1 (4 nm),1024,1024,0.9002300000000001,2.274974173266832,Newell_FFT_FP32,ok,"wall=0.0900s, steps=100, nevl=200"
+MuMax3 3.10 (bench.mx3 adaptive),fdm,gpu,single,in_process_cuda_sync_adaptive,64x64x1 (4 nm),4096,4096,0.840171,9.75039605032785,Newell_FFT_FP32,ok,"wall=0.0840s, steps=100, nevl=200"
+MuMax3 3.10 (bench.mx3 adaptive),fdm,gpu,single,in_process_cuda_sync_adaptive,128x128x1 (4 nm),16384,16384,0.7187390100000001,45.59095797513481,Newell_FFT_FP32,ok,"wall=0.0719s, steps=100, nevl=200"
+MuMax3 3.10 (bench.mx3 adaptive),fdm,gpu,single,in_process_cuda_sync_adaptive,256x256x1 (4 nm),65536,65536,0.9527289999999999,137.57532309817375,Newell_FFT_FP32,ok,"wall=0.0953s, steps=100, nevl=200"
+MuMax3 3.10 (bench.mx3 adaptive),fdm,gpu,single,in_process_cuda_sync_adaptive,512x512x1 (4 nm),262144,262144,1.2116030100000001,432.722596157961,Newell_FFT_FP32,ok,"wall=0.1212s, steps=100, nevl=200"
+MuMax3 3.10 (bench.mx3 adaptive),fdm,gpu,single,in_process_cuda_sync_adaptive,1024x1024x1 (4 nm),1048576,1048576,3.59830101,582.8172779797541,Newell_FFT_FP32,ok,"wall=0.3598s, steps=100, nevl=200"
+MuMax3 3.10 (bench.mx3 adaptive),fdm,gpu,single,in_process_cuda_sync_adaptive,2048x2048x1 (4 nm),4194304,4194304,14.022206129999999,598.2373901958892,Newell_FFT_FP32,ok,"wall=1.4022s, steps=100, nevl=200"
+MuMax3 3.10 (bench.mx3 adaptive),fdm,gpu,single,in_process_cuda_sync_adaptive,4096x4096x1 (4 nm),16777216,16777216,61.45543352,545.9961809411055,Newell_FFT_FP32,ok,"wall=6.1455s, steps=100, nevl=200"
+Fullmag FDM GPU FP32,fdm,gpu,single,in_process_ctypes_abi_cudaDeviceSynchronize,32x32x1 (4 nm),1024,1024,0.3049535525005922,6.71577682308201,Newell_FFT_FP32_FP64_red,ok,spread=3.92%; rhs_evals/step=2
+Fullmag FDM GPU FP32,fdm,gpu,single,in_process_ctypes_abi_cudaDeviceSynchronize,64x64x1 (4 nm),4096,4096,0.31516550199921767,25.992692563224562,Newell_FFT_FP32_FP64_red,ok,spread=8.17%; rhs_evals/step=2
+Fullmag FDM GPU FP32,fdm,gpu,single,in_process_ctypes_abi_cudaDeviceSynchronize,128x128x1 (4 nm),16384,16384,0.3326342524997017,98.51060061840559,Newell_FFT_FP32_FP64_red,ok,spread=4.17%; rhs_evals/step=2
+Fullmag FDM GPU FP32,fdm,gpu,single,in_process_ctypes_abi_cudaDeviceSynchronize,256x256x1 (4 nm),65536,65536,0.4298845019984583,304.9005009268049,Newell_FFT_FP32_FP64_red,ok,spread=18.51%; rhs_evals/step=2
+Fullmag FDM GPU FP32,fdm,gpu,single,in_process_ctypes_abi_cudaDeviceSynchronize,512x512x1 (4 nm),262144,262144,1.0113945999983116,518.3812529757181,Newell_FFT_FP32_FP64_red,ok,spread=3.18%; rhs_evals/step=2
+Fullmag FDM GPU FP32,fdm,gpu,single,in_process_ctypes_abi_cudaDeviceSynchronize,1024x1024x1 (4 nm),1048576,1048576,3.1398904749948997,667.9060994964822,Newell_FFT_FP32_FP64_red,ok,spread=0.94%; rhs_evals/step=2
+Fullmag FDM GPU FP32,fdm,gpu,single,in_process_ctypes_abi_cudaDeviceSynchronize,2048x2048x1 (4 nm),4194304,4194304,13.626019959992846,615.6315655363538,Newell_FFT_FP32_FP64_red,ok,spread=1.32%; rhs_evals/step=2
+Fullmag FDM GPU FP32,fdm,gpu,single,none,4096x4096x1 (4 nm),16777216,16777216,,,Newell_FFT_FP32_FP64_red,failed,CUDA error in cudaHostAlloc(async_preview_pool.host_xyz): out of memory (2)
+Fullmag FDM GPU FP64,fdm,gpu,double,in_process_ctypes_abi_cudaDeviceSynchronize,32x32x1 (4 nm),1024,1024,0.41911400699973456,4.886498579851322,Newell_FFT_FP64,ok,spread=20.08%; rhs_evals/step=2
+Fullmag FDM GPU FP64,fdm,gpu,double,in_process_ctypes_abi_cudaDeviceSynchronize,64x64x1 (4 nm),4096,4096,0.45663815449916,17.939806210422717,Newell_FFT_FP64,ok,spread=4.69%; rhs_evals/step=2
+Fullmag FDM GPU FP64,fdm,gpu,double,in_process_ctypes_abi_cudaDeviceSynchronize,128x128x1 (4 nm),16384,16384,0.555420155500542,58.99677870074706,Newell_FFT_FP64,ok,spread=1.77%; rhs_evals/step=2
+Fullmag FDM GPU FP64,fdm,gpu,double,in_process_ctypes_abi_cudaDeviceSynchronize,256x256x1 (4 nm),65536,65536,1.3735179169998446,95.42795064974375,Newell_FFT_FP64,ok,spread=14.62%; rhs_evals/step=2
+Fullmag FDM GPU FP64,fdm,gpu,double,in_process_ctypes_abi_cudaDeviceSynchronize,512x512x1 (4 nm),262144,262144,4.710887596003886,111.29282737391969,Newell_FFT_FP64,ok,spread=0.25%; rhs_evals/step=2
+Fullmag FDM GPU FP64,fdm,gpu,double,in_process_ctypes_abi_cudaDeviceSynchronize,1024x1024x1 (4 nm),1048576,1048576,18.177451200008363,115.37107028509227,Newell_FFT_FP64,ok,spread=0.69%; rhs_evals/step=2
+Fullmag FDM GPU FP64,fdm,gpu,double,in_process_ctypes_abi_cudaDeviceSynchronize,2048x2048x1 (4 nm),4194304,4194304,74.61034641997685,112.4322349715556,Newell_FFT_FP64,ok,spread=0.11%; rhs_evals/step=2
+Fullmag FDM CPU FP64,fdm,cpu,double,solver_steps_csv_interior_median,32x32x1 (4 nm),1024,1024,2.0732,0.9878448774840826,Newell_FFT_FP64_CPU,ok,rhs_evals/step=2
+Fullmag FDM CPU FP64,fdm,cpu,double,solver_steps_csv_interior_median,64x64x1 (4 nm),4096,4096,7.2459,1.1305703915317626,Newell_FFT_FP64_CPU,ok,rhs_evals/step=2
+Fullmag FDM CPU FP64,fdm,cpu,double,solver_steps_csv_interior_median,128x128x1 (4 nm),16384,16384,16.959897,1.9320872054824387,Newell_FFT_FP64_CPU,ok,rhs_evals/step=2
+Fullmag FDM CPU FP64,fdm,cpu,double,solver_steps_csv_interior_median,256x256x1 (4 nm),65536,65536,55.178997,2.375396566197099,Newell_FFT_FP64_CPU,ok,rhs_evals/step=2
+Fullmag FEM GPU FP64,fem,gpu,double,solver_steps_csv_interior_median,64x64x4 nm (h=4 nm),672,1524,1.2362,1.0872027180067951,cuDSS_direct,ok,rhs_evals/step=2.0; demag_iters=2.0
+Fullmag FEM GPU FP64,fem,gpu,double,solver_steps_csv_interior_median,128x128x4 nm (h=4 nm),2530,4687,1.7115,2.9564709319310545,cuDSS_direct,ok,rhs_evals/step=2.0; demag_iters=2.0
+Fullmag FEM GPU FP64,fem,gpu,double,solver_steps_csv_interior_median,256x256x4 nm (h=4 nm),9778,19112,4.7133,4.149109965417011,cuDSS_direct,ok,rhs_evals/step=2.0; demag_iters=2.0
+Fullmag FEM GPU FP64,fem,gpu,double,solver_steps_csv_interior_median,512x512x4 nm (h=4 nm),38490,48496,7.1041,10.835996114919553,cuDSS_direct,ok,rhs_evals/step=2.0; demag_iters=2.0
+Fullmag FEM GPU FP64,fem,gpu,double,none,768x768x4 nm (h=4 nm),,,,,cuDSS_direct,skipped,L=512nm status=ok wall=80.06423378800173s > 45s budget
+Fullmag FEM CPU FP64,fem,cpu,double,solver_steps_csv_interior_median,64x64x4 nm (h=4 nm),672,1524,21.160702,0.09527094138937356,CG+AMG,ok,rhs_evals/step=3.0; demag_iters=57.7
+Fullmag FEM CPU FP64,fem,cpu,double,solver_steps_csv_interior_median,128x128x4 nm (h=4 nm),2530,4687,53.3941,0.1421505372316417,CG+AMG,ok,rhs_evals/step=3.0; demag_iters=37.0
+Fullmag FEM CPU FP64,fem,cpu,double,solver_steps_csv_interior_median,256x256x4 nm (h=4 nm),9778,19112,133.214501,0.2202012527149728,CG+AMG,ok,rhs_evals/step=3.0; demag_iters=43.0

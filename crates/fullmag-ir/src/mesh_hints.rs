@@ -279,6 +279,16 @@ pub struct FdmMultilayerPlanIR {
     pub field_refresh: Option<FieldRefreshPolicyIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaxation: Option<RelaxationControlIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interlayer_couplings: Vec<crate::mtj::ResolvedFdmInterlayerCouplingIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exchange_bias_interfaces: Vec<crate::mtj::ResolvedFdmExchangeBiasIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfacial_anisotropies: Vec<crate::mtj::ResolvedFdmInterfacialAnisotropyIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_transport: Option<crate::mtj::ResolvedFdmMtjTransportPlanIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtj_circuit: Option<crate::mtj::ResolvedFdmExternalCircuitIR>,
     pub planner_summary: FdmMultilayerSummaryIR,
 }
 
@@ -609,6 +619,16 @@ struct FdmMultilayerPlanWireIR {
     field_refresh: Option<FieldRefreshPolicyIR>,
     #[serde(default)]
     relaxation: Option<RelaxationControlIR>,
+    #[serde(default)]
+    interlayer_couplings: Vec<crate::mtj::ResolvedFdmInterlayerCouplingIR>,
+    #[serde(default)]
+    exchange_bias_interfaces: Vec<crate::mtj::ResolvedFdmExchangeBiasIR>,
+    #[serde(default)]
+    interfacial_anisotropies: Vec<crate::mtj::ResolvedFdmInterfacialAnisotropyIR>,
+    #[serde(default)]
+    mtj_transport: Option<crate::mtj::ResolvedFdmMtjTransportPlanIR>,
+    #[serde(default)]
+    mtj_circuit: Option<crate::mtj::ResolvedFdmExternalCircuitIR>,
     planner_summary: FdmMultilayerSummaryIR,
 }
 
@@ -825,6 +845,11 @@ impl<'de> Deserialize<'de> for FdmMultilayerPlanIR {
             fixed_timestep: wire.fixed_timestep,
             field_refresh: wire.field_refresh,
             relaxation: wire.relaxation,
+            interlayer_couplings: wire.interlayer_couplings,
+            exchange_bias_interfaces: wire.exchange_bias_interfaces,
+            interfacial_anisotropies: wire.interfacial_anisotropies,
+            mtj_transport: wire.mtj_transport,
+            mtj_circuit: wire.mtj_circuit,
             planner_summary: wire.planner_summary,
         };
         plan.validate()
@@ -1062,6 +1087,212 @@ impl FdmMultilayerPlanIR {
                 ));
             }
         }
+        for (idx, coupling) in self.interlayer_couplings.iter().enumerate() {
+            if coupling.lower_layer_index as usize >= self.layers.len()
+                || coupling.upper_layer_index as usize >= self.layers.len()
+            {
+                errors.push(format!(
+                    "interlayer_couplings[{idx}] layer index out of bounds"
+                ));
+            }
+            if coupling.lower_cell_ids.len() != coupling.upper_cell_ids.len()
+                || coupling.lower_cell_ids.len() != coupling.face_areas_m2.len()
+            {
+                errors.push(format!(
+                    "interlayer_couplings[{idx}] cell/area arrays must have equal length"
+                ));
+            }
+            if coupling
+                .face_areas_m2
+                .iter()
+                .any(|area| !area.is_finite() || *area <= 0.0)
+            {
+                errors.push(format!(
+                    "interlayer_couplings[{idx}].face_areas_m2 must be finite and > 0"
+                ));
+            }
+            if !coupling.j1_j_per_m2.is_finite() || !coupling.j2_j_per_m2.is_finite() {
+                errors.push(format!(
+                    "interlayer_couplings[{idx}] J1/J2 must be finite"
+                ));
+            }
+        }
+        for (idx, eb) in self.exchange_bias_interfaces.iter().enumerate() {
+            if eb.target_layer_index as usize >= self.layers.len() {
+                errors.push(format!(
+                    "exchange_bias_interfaces[{idx}].target_layer_index out of bounds"
+                ));
+            }
+            if eb.target_cell_ids.len() != eb.face_areas_m2.len() {
+                errors.push(format!(
+                    "exchange_bias_interfaces[{idx}] target_cell_ids and face_areas_m2 lengths differ"
+                ));
+            }
+            if eb
+                .face_areas_m2
+                .iter()
+                .any(|area| !area.is_finite() || *area <= 0.0)
+            {
+                errors.push(format!(
+                    "exchange_bias_interfaces[{idx}].face_areas_m2 must be finite and > 0"
+                ));
+            }
+            if !eb.j_eb_j_per_m2.is_finite()
+                || eb.j_eb_j_per_m2 < 0.0
+                || !eb.k_rot_j_per_m2.is_finite()
+                || eb.k_rot_j_per_m2 < 0.0
+            {
+                errors.push(format!(
+                    "exchange_bias_interfaces[{idx}] J_eb and K_rot must be finite and >= 0"
+                ));
+            }
+        }
+        for (idx, ipma) in self.interfacial_anisotropies.iter().enumerate() {
+            if ipma.target_layer_index as usize >= self.layers.len() {
+                errors.push(format!(
+                    "interfacial_anisotropies[{idx}].target_layer_index out of bounds"
+                ));
+            }
+            if ipma.target_cell_ids.len() != ipma.face_areas_m2.len() {
+                errors.push(format!(
+                    "interfacial_anisotropies[{idx}] target_cell_ids and face_areas_m2 lengths differ"
+                ));
+            }
+            if ipma
+                .face_areas_m2
+                .iter()
+                .any(|area| !area.is_finite() || *area <= 0.0)
+            {
+                errors.push(format!(
+                    "interfacial_anisotropies[{idx}].face_areas_m2 must be finite and > 0"
+                ));
+            }
+            if !ipma.k_s_j_per_m2.is_finite() {
+                errors.push(format!(
+                    "interfacial_anisotropies[{idx}].k_s_j_per_m2 must be finite"
+                ));
+            }
+        }
+        if let Some(transport) = self.mtj_transport.as_ref() {
+            if transport.charge_layers.is_empty() {
+                errors.push("mtj_transport.charge_layers must not be empty".to_string());
+            }
+            if transport.tunnel_barriers.is_empty() {
+                errors.push("mtj_transport.tunnel_barriers must not be empty".to_string());
+            }
+            if transport.bottom_terminal_layer_index as usize >= transport.charge_layers.len()
+                || transport.top_terminal_layer_index as usize >= transport.charge_layers.len()
+            {
+                errors.push("mtj_transport terminal layer index out of bounds".to_string());
+            }
+            if transport.bottom_terminal_cells.is_empty() || transport.top_terminal_cells.is_empty()
+            {
+                errors.push("mtj_transport terminal cell sets must not be empty".to_string());
+            }
+            for (c_idx, cl) in transport.charge_layers.iter().enumerate() {
+                if !cl.sigma_scalar_spm.is_finite() || cl.sigma_scalar_spm <= 0.0 {
+                    errors.push(format!(
+                        "mtj_transport.charge_layers[{c_idx}].sigma_scalar_spm must be finite and > 0"
+                    ));
+                }
+                if let Some(mag_idx) = cl.magnetic_layer_index {
+                    if mag_idx as usize >= self.layers.len() {
+                        errors.push(format!(
+                            "mtj_transport.charge_layers[{c_idx}].magnetic_layer_index out of bounds"
+                        ));
+                    }
+                }
+            }
+            for (b_idx, tb) in transport.tunnel_barriers.iter().enumerate() {
+                if tb.lower_charge_layer_index as usize >= transport.charge_layers.len()
+                    || tb.upper_charge_layer_index as usize >= transport.charge_layers.len()
+                    || tb.lower_mag_layer_index as usize >= self.layers.len()
+                    || tb.upper_mag_layer_index as usize >= self.layers.len()
+                {
+                    errors.push(format!(
+                        "mtj_transport.tunnel_barriers[{b_idx}] layer index out of bounds"
+                    ));
+                }
+                if tb.lower_cell_ids.is_empty()
+                    || tb.lower_cell_ids.len() != tb.upper_cell_ids.len()
+                    || tb.lower_cell_ids.len() != tb.face_areas_m2.len()
+                {
+                    errors.push(format!(
+                        "mtj_transport.tunnel_barriers[{b_idx}] face pair arrays must be non-empty and equal length"
+                    ));
+                }
+                if !tb.g_p_s_per_m2.is_finite()
+                    || tb.g_p_s_per_m2 <= 0.0
+                    || !tb.g_ap_s_per_m2.is_finite()
+                    || tb.g_ap_s_per_m2 <= 0.0
+                    || tb.g_ap_s_per_m2 > tb.g_p_s_per_m2
+                    || !tb.v_breakdown_v.is_finite()
+                    || tb.v_breakdown_v <= 0.0
+                {
+                    errors.push(format!(
+                        "mtj_transport.tunnel_barriers[{b_idx}] conductance or breakdown voltage is invalid"
+                    ));
+                }
+            }
+            for (v_idx, vcma) in transport.vcma_bindings.iter().enumerate() {
+                if vcma.ipma_index as usize >= self.interfacial_anisotropies.len()
+                    || vcma.tunnel_barrier_index as usize >= transport.tunnel_barriers.len()
+                {
+                    errors.push(format!(
+                        "mtj_transport.vcma_bindings[{v_idx}] index out of bounds"
+                    ));
+                } else {
+                    let expected_faces =
+                        self.interfacial_anisotropies[vcma.ipma_index as usize]
+                            .target_cell_ids
+                            .len();
+                    if vcma.ipma_to_barrier_face_map.len() != expected_faces {
+                        errors.push(format!(
+                            "mtj_transport.vcma_bindings[{v_idx}] face map length differs from target iPMA face count"
+                        ));
+                    }
+                }
+                if !vcma.vcma_xi_j_per_v_m.is_finite()
+                    || !vcma.barrier_thickness_m.is_finite()
+                    || vcma.barrier_thickness_m <= 0.0
+                {
+                    errors.push(format!(
+                        "mtj_transport.vcma_bindings[{v_idx}] invalid vcma_xi or barrier_thickness_m"
+                    ));
+                }
+            }
+            if !transport.cg_rel_tol.is_finite()
+                || transport.cg_rel_tol <= 0.0
+                || !transport.flux_balance_tol.is_finite()
+                || transport.flux_balance_tol <= 0.0
+            {
+                errors.push("mtj_transport tolerances must be finite and > 0".to_string());
+            }
+        }
+        if let Some(circ) = self.mtj_circuit.as_ref() {
+            let barrier_count = self
+                .mtj_transport
+                .as_ref()
+                .map_or(0, |t| t.tunnel_barriers.len());
+            if circ.tunnel_barrier_index as usize >= barrier_count {
+                errors.push(
+                    "mtj_circuit requires matching mtj_transport tunnel_barrier_index".to_string(),
+                );
+            }
+            if !circ.z0_ohm.is_finite()
+                || circ.z0_ohm <= 0.0
+                || !circ.r_series_ohm.is_finite()
+                || circ.r_series_ohm < 0.0
+                || !circ.c_pad_f.is_finite()
+                || circ.c_pad_f < 0.0
+                || !circ.l_field_line_h.is_finite()
+                || circ.l_field_line_h < 0.0
+                || !circ.newton_tol_v.is_finite()
+                || circ.newton_tol_v <= 0.0
+            {
+                errors.push("mtj_circuit has invalid scalar circuit parameters".to_string());
+            }
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -1233,6 +1464,11 @@ mod multilayer_contract_tests {
             fixed_timestep: Some(1e-13),
             field_refresh: None,
             relaxation: None,
+            interlayer_couplings: Vec::new(),
+            exchange_bias_interfaces: Vec::new(),
+            interfacial_anisotropies: Vec::new(),
+            mtj_transport: None,
+            mtj_circuit: None,
             planner_summary: FdmMultilayerSummaryIR {
                 requested_strategy: "multilayer_convolution".to_string(),
                 selected_strategy: "multilayer_convolution".to_string(),

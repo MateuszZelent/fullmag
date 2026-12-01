@@ -4917,19 +4917,20 @@ export class ControlRoomApi {
           query,
         },
       );
-      return ["complete", "pending", "stale_complete", "error"].includes(
-        meta.state,
-      );
-    } catch (error) {
-      if (shouldMaterializeFieldAfterJsonError(error)) {
-        const solver = await this.requestOptionalJson<SolverStatusResource>(
-          SIMULATION_SOLVER_STATUS_PATH,
-          options,
-        );
-        return solver?.is_busy === true || solver?.runtime_state === "running";
+      if (["complete", "pending", "stale_complete", "error"].includes(meta.state)) {
+        return true;
       }
-      throw error;
+    } catch (error) {
+      if (!shouldMaterializeFieldAfterJsonError(error)) {
+        throw error;
+      }
     }
+    // An unmaterialized field can still be waiting for the active solver's first observation.
+    const solver = await this.requestOptionalJson<SolverStatusResource>(
+      SIMULATION_SOLVER_STATUS_PATH,
+      options,
+    );
+    return solver?.is_busy === true || solver?.runtime_state === "running";
   }
 
   private async materializeFieldsForQuantity(

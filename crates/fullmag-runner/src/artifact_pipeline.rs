@@ -8,7 +8,8 @@
 #[cfg(any(test, feature = "cuda", feature = "fem-native"))]
 use crate::artifacts::field_unit;
 use crate::artifacts::{
-    write_field_snapshot_artifact, write_scalar_row, write_scalars_csv_header, FieldArtifactContext,
+    write_field_snapshot_artifact, write_scalar_row_with_schema,
+    write_scalars_csv_header_with_schema, FieldArtifactContext, ScalarsCsvSchema,
 };
 use crate::autosave_storage::{
     AutosaveTargetState, AutosaveTargetWriter, ContinuousIndexEntry, StageManifest,
@@ -392,6 +393,8 @@ pub(crate) struct ArtifactPipelineSender {
     accepted_step_fields: Arc<Vec<(String, u64)>>,
     #[cfg(feature = "fem-gpu")]
     accepted_step_table_every: Option<u64>,
+    scalars_schema: ScalarsCsvSchema,
+    vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
 }
 
 impl ArtifactPipelineSender {
@@ -592,59 +595,23 @@ impl ArtifactPipelineSender {
     }
 
     fn update_provenance(&self, provenance: ExecutionProvenance) -> Result<(), RunError> {
-        self.update_provenance_with_timeout(provenance, Duration::from_secs(10))
-    }
-
-    fn update_provenance_with_timeout(
-        &self,
-        provenance: ExecutionProvenance,
-        timeout: Duration,
-    ) -> Result<(), RunError> {
-        let deadline = std::time::Instant::now() + timeout;
         let (acknowledgement, completed) = mpsc::channel();
-        let mut job = ArtifactJob::UpdateProvenance {
+        // Final metadata follows earlier samples on the writer queue. Stage
+        // shutdown already joins the writer, so a separate deadline here could
+        // fail the run even when the subsequent drain succeeds.
+        self.push(ArtifactJob::UpdateProvenance {
             provenance,
             acknowledgement,
-        };
-        let queue_depth_after = self.queue_depth.fetch_add(1, Ordering::Relaxed) + 1;
-        self.diagnostics
-            .current_queue_depth
-            .store(queue_depth_after as u64, Ordering::Relaxed);
-        update_atomic_max(&self.diagnostics.max_queue_depth, queue_depth_after as u64);
-        loop {
-            match self.tx.try_send(job) {
-                Ok(()) => break,
-                Err(mpsc::TrySendError::Full(returned)) => {
-                    job = returned;
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        self.rollback_queue_depth();
-                        return Err(RunError {
-                            message: "timed out enqueueing artifact provenance update".into(),
-                        });
-                    }
-                    thread::park_timeout(remaining.min(Duration::from_millis(1)));
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    self.rollback_queue_depth();
-                    return Err(RunError {
-                        message: "artifact writer stopped before provenance update was queued"
-                            .into(),
-                    });
-                }
-            }
-        }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        match completed.recv_timeout(remaining) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(RunError { message }),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(RunError {
-                message: "timed out waiting for artifact provenance update".into(),
-            }),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RunError {
+        })
+        .map_err(|_| RunError {
+            message: "artifact writer stopped before provenance update was queued".into(),
+        })?;
+        completed
+            .recv()
+            .map_err(|_| RunError {
                 message: "artifact writer stopped before provenance update completed".into(),
-            }),
-        }
+            })?
+            .map_err(|message| RunError { message })
     }
 
     #[cfg(any(feature = "cuda", test))]
@@ -731,6 +698,8 @@ pub(crate) struct ArtifactPipeline {
     accepted_step_fields: Arc<Vec<(String, u64)>>,
     #[cfg(feature = "fem-gpu")]
     accepted_step_table_every: Option<u64>,
+    scalars_schema: ScalarsCsvSchema,
+    vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
 }
 
 impl ArtifactPipeline {
@@ -793,7 +762,18 @@ impl ArtifactPipeline {
             crate::physics_graph_execution::PhysicsGraphExecutionContext::from_problem_and_plan(
                 problem, plan,
             )?;
-        Self::start_with_stage_autosave_roots_and_identity(
+        let scalars_schema = ScalarsCsvSchema::from_problem_and_plan(problem, plan);
+        let vortex_tracker_params = match &plan.backend_plan {
+            fullmag_ir::BackendPlanIR::FdmMultilayer(ml) => Some(
+                crate::fdm::multilayer::resolve_vortex_tracker_params(
+                    ml,
+                    Some(&problem.problem_meta.runtime_metadata),
+                ),
+            ),
+            _ => None,
+        };
+        let field_storage = configured_field_artifact_storage()?;
+        Self::start_with_full_config(
             output_dir,
             autosave_root,
             field_context,
@@ -801,6 +781,9 @@ impl ArtifactPipeline {
             stage_autosave,
             Some(physics_execution_context),
             Some(stage_id),
+            field_storage,
+            scalars_schema,
+            vortex_tracker_params,
         )
     }
 
@@ -882,6 +865,35 @@ impl ArtifactPipeline {
         stage_id: Option<String>,
         field_storage: FieldArtifactStorage,
     ) -> Result<Self, RunError> {
+        Self::start_with_full_config(
+            output_dir,
+            autosave_root,
+            field_context,
+            capacity,
+            stage_autosave,
+            physics_execution_context,
+            stage_id,
+            field_storage,
+            ScalarsCsvSchema::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_full_config(
+        output_dir: PathBuf,
+        autosave_root: PathBuf,
+        field_context: FieldArtifactContext,
+        capacity: usize,
+        stage_autosave: Option<StageAutosavePipelineConfig>,
+        physics_execution_context: Option<
+            crate::physics_graph_execution::PhysicsGraphExecutionContext,
+        >,
+        stage_id: Option<String>,
+        field_storage: FieldArtifactStorage,
+        scalars_schema: ScalarsCsvSchema,
+        vortex_tracker_params: Option<crate::fdm::multilayer::ResolvedVortexTrackerParams>,
+    ) -> Result<Self, RunError> {
         fs::create_dir_all(&output_dir).map_err(|error| RunError {
             message: format!(
                 "failed to create artifact output directory '{}': {}",
@@ -934,6 +946,7 @@ impl ArtifactPipeline {
                     stage_autosave,
                     field_storage,
                     stage_id,
+                    scalars_schema,
                 )
             })
             .map_err(|error| RunError {
@@ -951,6 +964,8 @@ impl ArtifactPipeline {
             accepted_step_fields,
             #[cfg(feature = "fem-gpu")]
             accepted_step_table_every,
+            scalars_schema,
+            vortex_tracker_params,
         })
     }
 
@@ -969,6 +984,8 @@ impl ArtifactPipeline {
             accepted_step_fields: Arc::clone(&self.accepted_step_fields),
             #[cfg(feature = "fem-gpu")]
             accepted_step_table_every: self.accepted_step_table_every,
+            scalars_schema: self.scalars_schema,
+            vortex_tracker_params: self.vortex_tracker_params.clone(),
         }
     }
 
@@ -1334,6 +1351,20 @@ pub(crate) struct ArtifactRecorder {
 }
 
 impl ArtifactRecorder {
+    pub(crate) fn requests_vortex_core(&self) -> bool {
+        self.pipeline
+            .as_ref()
+            .is_some_and(|pipeline| pipeline.scalars_schema.include_vortex_core)
+    }
+
+    pub(crate) fn vortex_tracker_params(
+        &self,
+    ) -> Option<&crate::fdm::multilayer::ResolvedVortexTrackerParams> {
+        self.pipeline
+            .as_ref()
+            .and_then(|pipeline| pipeline.vortex_tracker_params.as_ref())
+    }
+
     pub(crate) fn in_memory(provenance: ExecutionProvenance) -> Self {
         Self {
             field_snapshots: Vec::new(),
@@ -2132,6 +2163,7 @@ fn write_terminal_history_line(writer: &mut BufWriter<File>, value: &serde_json:
     writer.write_all(b"\n").map_err(|error| error.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn writer_loop(
     output_dir: &Path,
     autosave_root: &Path,
@@ -2142,6 +2174,7 @@ fn writer_loop(
     stage_autosave_config: Option<StageAutosavePipelineConfig>,
     field_storage: FieldArtifactStorage,
     regular_zarr_stage_id: Option<String>,
+    scalars_schema: ScalarsCsvSchema,
 ) -> Result<ArtifactPipelineSummary, String> {
     fs::create_dir_all(output_dir)
         .map_err(|error| format!("failed to prepare output directory: {}", error))?;
@@ -2195,7 +2228,8 @@ fn writer_loop(
     let mut history_ordinals = std::collections::BTreeMap::<String, u64>::new();
     let mut scalar_byte_offset = {
         let mut header = Vec::new();
-        write_scalars_csv_header(&mut header).map_err(|error| error.to_string())?;
+        write_scalars_csv_header_with_schema(&mut header, scalars_schema)
+            .map_err(|error| error.to_string())?;
         header.len() as u64
     };
     loop {
@@ -2260,23 +2294,26 @@ fn writer_loop(
                         )
                     })?;
                     let mut writer = BufWriter::new(file);
-                    write_scalars_csv_header(&mut writer).map_err(|error| {
-                        format!(
-                            "failed to write scalar trace header '{}': {}",
-                            scalars_path.display(),
-                            error
-                        )
-                    })?;
+                    write_scalars_csv_header_with_schema(&mut writer, scalars_schema).map_err(
+                        |error| {
+                            format!(
+                                "failed to write scalar trace header '{}': {}",
+                                scalars_path.display(),
+                                error
+                            )
+                        },
+                    )?;
                     scalar_writer = Some(writer);
                 }
                 let scalar_row = if terminal_history.is_some() {
                     let mut row = Vec::with_capacity(512);
-                    write_scalar_row(&mut row, &stats).map_err(|error| error.to_string())?;
+                    write_scalar_row_with_schema(&mut row, &stats, scalars_schema)
+                        .map_err(|error| error.to_string())?;
                     row
                 } else { Vec::new() };
                 let writer = scalar_writer.as_mut().expect("scalar writer initialized before row write");
                 (if terminal_history.is_some() { writer.write_all(&scalar_row) }
-                    else { write_scalar_row(writer, &stats) })
+                    else { write_scalar_row_with_schema(writer, &stats, scalars_schema) })
                 .map_err(|error| {
                     format!(
                         "failed to append scalar trace row to '{}': {}",
@@ -3262,6 +3299,8 @@ mod tests {
             accepted_step_fields: Arc::new(Vec::new()),
             #[cfg(feature = "fem-gpu")]
             accepted_step_table_every: None,
+            scalars_schema: ScalarsCsvSchema::default(),
+            vortex_tracker_params: None,
         }
     }
 
@@ -3443,57 +3482,68 @@ mod tests {
     }
 
     #[test]
-    fn provenance_update_full_queue_obeys_one_deadline() {
-        let (tx, receiver) = mpsc::sync_channel(1);
-        tx.send(ArtifactJob::Shutdown).expect("fill queue");
-        let sender = isolated_pipeline_sender(tx, 1);
-        let error = sender
-            .update_provenance_with_timeout(
-                ExecutionProvenance::default(),
-                Duration::from_millis(25),
-            )
-            .expect_err("full queue must time out");
-        assert!(error
-            .message
-            .contains("enqueueing artifact provenance update"));
-        drop(receiver);
-    }
-
-    #[test]
-    fn provenance_update_disconnected_queue_fails_without_waiting_for_ack() {
+    fn provenance_update_reports_a_disconnected_writer() {
         let (tx, receiver) = mpsc::sync_channel(1);
         drop(receiver);
         let sender = isolated_pipeline_sender(tx, 0);
         let error = sender
-            .update_provenance_with_timeout(
-                ExecutionProvenance::default(),
-                Duration::from_millis(25),
-            )
-            .expect_err("disconnected queue must fail");
+            .update_provenance(ExecutionProvenance::default())
+            .expect_err("disconnected writer must fail");
         assert!(error
             .message
-            .contains("before provenance update was queued"));
+            .contains("artifact writer stopped before provenance update was queued"));
     }
 
     #[test]
-    fn provenance_update_stalled_ack_uses_remaining_deadline() {
+    fn terminal_provenance_accepts_acknowledgement_after_slow_writer_drain() {
         let (tx, receiver) = mpsc::sync_channel(1);
         let sender = isolated_pipeline_sender(tx, 0);
-        let stalled = thread::spawn(move || {
-            let job = receiver.recv().expect("receive update job");
-            thread::sleep(Duration::from_millis(75));
-            drop(job);
-        });
-        let error = sender
-            .update_provenance_with_timeout(
-                ExecutionProvenance::default(),
-                Duration::from_millis(25),
-            )
-            .expect_err("stalled acknowledgement must time out");
-        assert!(error
-            .message
-            .contains("waiting for artifact provenance update"));
-        stalled.join().expect("stalled receiver exits");
+        let producer =
+            thread::spawn(move || sender.update_provenance(ExecutionProvenance::default()));
+        let job = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive terminal provenance update");
+        let ArtifactJob::UpdateProvenance {
+            acknowledgement, ..
+        } = job
+        else {
+            panic!("expected terminal provenance update");
+        };
+
+        // Simulate storage completing successfully past the old 10-second limit.
+        thread::sleep(Duration::from_millis(10_100));
+        let _ = acknowledgement.send(Ok(()));
+        producer
+            .join()
+            .expect("producer exits after the writer acknowledgement")
+            .expect("successful write must complete the terminal provenance update");
+    }
+
+    #[test]
+    fn provenance_update_reports_a_write_failure() {
+        let (tx, receiver) = mpsc::sync_channel(1);
+        let sender = isolated_pipeline_sender(tx, 0);
+        let producer =
+            thread::spawn(move || sender.update_provenance(ExecutionProvenance::default()));
+        let job = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive terminal provenance update");
+        let ArtifactJob::UpdateProvenance {
+            acknowledgement, ..
+        } = job
+        else {
+            panic!("expected terminal provenance update");
+        };
+        let write_error = "failed to sync Zarr table metadata";
+        acknowledgement
+            .send(Err(write_error.into()))
+            .expect("send writer failure");
+
+        let error = producer
+            .join()
+            .expect("producer exits after the writer acknowledgement")
+            .expect_err("writer failure must fail the terminal provenance update");
+        assert_eq!(error.message, write_error);
     }
 
     #[test]
@@ -3726,6 +3776,7 @@ mod tests {
             None,
             FieldArtifactStorage::Zarr,
             None,
+            ScalarsCsvSchema::default(),
         )
         .expect("drain field snapshots");
 

@@ -694,6 +694,47 @@ pub struct fullmag_fem_relax_stop {
     pub max_physical_time_s: f64,
 }
 
+pub const FULLMAG_FEM_HYSTERESIS_STAGE_CONFIG_V1_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_hysteresis_stage_config_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub has_external_field: i32,
+    pub precession_enabled: i32,
+    pub adaptive_enabled: i32,
+    pub reserved0: i32,
+    pub external_field_am: [f64; 3],
+    pub stage_start_time_s: f64,
+    pub waveform_origin_time_s: f64,
+    pub dt_seconds: f64,
+    pub relax_stop: fullmag_fem_relax_stop,
+    pub adaptive_config: *const fullmag_fem_adaptive_config,
+    pub adaptive_config_v2: *const fullmag_fem_adaptive_config_v2,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::align_of::<fullmag_fem_hysteresis_stage_config_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, abi_version) == 0);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, struct_size) == 4);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, has_external_field) == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, precession_enabled) == 12);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, adaptive_enabled) == 16);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, reserved0) == 20);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, external_field_am) == 24);
+    assert!(
+        std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, stage_start_time_s) == 48
+    );
+    assert!(
+        std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, waveform_origin_time_s)
+            == 56
+    );
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, dt_seconds) == 64);
+    assert!(std::mem::offset_of!(fullmag_fem_hysteresis_stage_config_v1, relax_stop) == 72);
+};
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct fullmag_fem_stage_completion {
@@ -2545,6 +2586,34 @@ pub struct fullmag_fem_frequency_domain_driven_response_request {
     pub periodic_airbox_coupled_block_drive_imag_value_count: u64,
 }
 
+/// Backward-compatible bitfield encodings inside
+/// `fullmag_fem_frequency_domain_driven_response_request.reserved_contract_flags`
+/// (`0` = unspecified / use runtime default or environment fallback).
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK: u32 = 0x0000_000F;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT: u32 = 0;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_UNSPECIFIED: u32 = 0;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_AUTO: u32 = 1;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_GRAPH_DEMAG_COARSE: u32 = 2;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_DEMAG_COARSE: u32 = 3;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI: u32 = 4;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_NONE: u32 = 5;
+
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK: u32 = 0x0000_00F0;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT: u32 = 4;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_UNSPECIFIED: u32 = 0;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_DEVICE: u32 = 1;
+pub const FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_HYBRID_CPU_POISSON: u32 = 2;
+
+pub const fn pack_driven_response_contract_flags(
+    preconditioner_variant: u32,
+    gpu_demag_mode: u32,
+) -> u32 {
+    ((preconditioner_variant << FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT)
+        & FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK)
+        | ((gpu_demag_mode << FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT)
+            & FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK)
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct fullmag_fem_frequency_domain_solve_result {
@@ -3769,6 +3838,10 @@ extern "C" {
         segment_start_time_s: f64,
         waveform_origin_time_s: f64,
     ) -> i32;
+    pub fn fullmag_fem_backend_reconfigure_hysteresis_stage_v1(
+        handle: *mut fullmag_fem_backend,
+        config: *const fullmag_fem_hysteresis_stage_config_v1,
+    ) -> i32;
     pub fn fullmag_fem_backend_set_gpu_bb_preconditioner(
         handle: *mut fullmag_fem_backend,
         policy: u32,
@@ -3911,6 +3984,11 @@ extern "C" {
         out_len: u64,
         out_delta_phi: *mut f64,
         out_phi_len: u64,
+    ) -> i32;
+
+    pub fn fullmag_fem_backend_current_time(
+        handle: *const fullmag_fem_backend,
+        out_time_seconds: *mut f64,
     ) -> i32;
 
     pub fn fullmag_fem_backend_snapshot_stats(
@@ -4062,6 +4140,76 @@ extern "C" {
     /// Returns `FULLMAG_FEM_ERR_UNAVAILABLE` (-2) when the GPU/cuSolver stack
     /// is not compiled in; the caller should fall back to the CPU path.
     pub fn fullmag_fem_eigen_dense(desc: *mut fullmag_fem_eigen_dense_desc) -> i32;
+}
+
+// ── Persistent steady-transport session ABI (v1) ─────────────────────────
+
+pub const FULLMAG_FEM_STEADY_TRANSPORT_SESSION_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+pub struct fullmag_fem_steady_transport_session_v1 {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct fullmag_fem_steady_transport_session_create_request_v1 {
+    pub abi_version: u32,
+    pub reserved_flags: u32,
+    pub struct_size: u64,
+    pub base: fullmag_fem_steady_transport_request_v1,
+    pub is_reciprocal_m2: u32,
+    pub reserved_model: u32,
+    pub sigma_parallel_spm: f64,
+    pub sigma_perpendicular_spm: f64,
+    pub sigma_ahe_spm: f64,
+    pub session_flags: u64,
+}
+
+#[repr(C)]
+pub struct fullmag_fem_steady_transport_session_diagnostics_v1 {
+    pub abi_version: u32,
+    pub reserved_flags: u32,
+    pub struct_size: u64,
+    pub session_id: u64,
+    pub charge_cache_hits: u64,
+    pub charge_solve_count: u64,
+    pub mesh_rebuild_count: u64,
+    pub warm_start_iterations: i32,
+    pub warm_start_used: i32,
+    pub charge_scaled_from_cache: i32,
+    pub reserved: i32,
+    pub error_message: [c_char; 256],
+}
+
+extern "C" {
+    pub fn fullmag_fem_steady_transport_session_create_v1(
+        request: *const fullmag_fem_steady_transport_session_create_request_v1,
+        out_session: *mut *mut fullmag_fem_steady_transport_session_v1,
+        error_message: *mut c_char,
+        error_message_capacity: u64,
+    ) -> i32;
+
+    pub fn fullmag_fem_steady_transport_session_evaluate_v1(
+        session: *mut fullmag_fem_steady_transport_session_v1,
+        request: *const fullmag_fem_steady_transport_request_v1,
+        result: *mut fullmag_fem_steady_transport_result_v1,
+        diagnostics: *mut fullmag_fem_steady_transport_session_diagnostics_v1,
+    ) -> i32;
+
+    pub fn fullmag_fem_steady_transport_session_evaluate_m2_v1(
+        session: *mut fullmag_fem_steady_transport_session_v1,
+        request: *const fullmag_fem_steady_transport_m2_request_v1,
+        result: *mut fullmag_fem_steady_transport_result_v1,
+        diagnostics: *mut fullmag_fem_steady_transport_session_diagnostics_v1,
+    ) -> i32;
+
+    pub fn fullmag_fem_steady_transport_session_invalidate_v1(
+        session: *mut fullmag_fem_steady_transport_session_v1,
+    );
+
+    pub fn fullmag_fem_steady_transport_session_destroy_v1(
+        session: *mut fullmag_fem_steady_transport_session_v1,
+    );
 }
 
 // ── FND-010: compile-time FFI enum parity checks ──
@@ -4579,6 +4727,63 @@ mod tests {
                     fullmag_fem_steady_transport_result_v1,
                     electric_potential_v
                 )
+        );
+    }
+
+    #[test]
+    fn steady_transport_session_v1_layout_is_versioned_and_stable() {
+        assert_eq!(FULLMAG_FEM_STEADY_TRANSPORT_SESSION_ABI_VERSION, 1);
+        assert_eq!(
+            std::mem::size_of::<fullmag_fem_steady_transport_session_diagnostics_v1>(),
+            320
+        );
+        assert_eq!(
+            std::mem::align_of::<fullmag_fem_steady_transport_session_diagnostics_v1>(),
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_diagnostics_v1,
+                abi_version
+            ),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_diagnostics_v1,
+                session_id
+            ),
+            16
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_diagnostics_v1,
+                error_message
+            ),
+            64
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_create_request_v1,
+                abi_version
+            ),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_create_request_v1,
+                base
+            ),
+            16
+        );
+        assert!(
+            std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_create_request_v1,
+                session_flags
+            ) > std::mem::offset_of!(
+                fullmag_fem_steady_transport_session_create_request_v1,
+                sigma_ahe_spm
+            )
         );
     }
 
@@ -7028,6 +7233,50 @@ mod tests {
     }
 
     #[test]
+    fn frequency_domain_driven_response_solver_option_abi_fields_and_flags_layout() {
+        type Request = fullmag_fem_frequency_domain_driven_response_request;
+
+        let abi_version_off = std::mem::offset_of!(Request, abi_version);
+        let reserved_flags_off = std::mem::offset_of!(Request, reserved_contract_flags);
+        let struct_size_off = std::mem::offset_of!(Request, struct_size);
+        let rtol_off = std::mem::offset_of!(Request, solver_relative_tolerance);
+        let atol_off = std::mem::offset_of!(Request, solver_absolute_tolerance);
+        let max_iter_off = std::mem::offset_of!(Request, solver_max_iterations);
+        let restart_off = std::mem::offset_of!(Request, solver_restart_iterations);
+        let progress_off = std::mem::offset_of!(Request, solver_progress_interval_iterations);
+
+        assert_eq!(reserved_flags_off, abi_version_off + 4);
+        assert_eq!(struct_size_off, reserved_flags_off + 4);
+        assert_eq!(rtol_off, struct_size_off + 8);
+        assert_eq!(atol_off, rtol_off + 8);
+        assert_eq!(max_iter_off, atol_off + 8);
+        assert_eq!(restart_off, max_iter_off + 8);
+        assert_eq!(progress_off, restart_off + 8);
+
+        assert_eq!(
+            pack_driven_response_contract_flags(
+                FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_UNSPECIFIED,
+                FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_UNSPECIFIED,
+            ),
+            0
+        );
+        let packed = pack_driven_response_contract_flags(
+            FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI,
+            FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_HYBRID_CPU_POISSON,
+        );
+        assert_eq!(
+            (packed & FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_MASK)
+                >> FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_SHIFT,
+            FULLMAG_FEM_FREQUENCY_RESPONSE_PRECONDITIONER_BLOCK_JACOBI
+        );
+        assert_eq!(
+            (packed & FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_MASK)
+                >> FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_SHIFT,
+            FULLMAG_FEM_FREQUENCY_RESPONSE_GPU_DEMAG_MODE_HYBRID_CPU_POISSON
+        );
+    }
+
+    #[test]
     fn frequency_domain_dmi_element_abi_exposes_tetra_payload() {
         let element = std::mem::MaybeUninit::<fullmag_fem_frequency_domain_dmi_element>::zeroed();
         let element = unsafe { element.assume_init() };
@@ -7732,5 +7981,43 @@ extern "C" {
         request: *const fullmag_fem_frozen_rt0_direct_request_v1,
         result: *mut fullmag_fem_frozen_rt0_direct_result_v1,
         observer: *const fullmag_fem_antenna_operation_observer_v1,
+    ) -> i32;
+}
+
+pub const FULLMAG_FEM_MANAGED_OPENMPI_CONFIG_ABI_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_env_default_kv_v1 {
+    pub key: *const c_char,
+    pub value: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct fullmag_fem_managed_openmpi_config_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub defaults: *const fullmag_fem_env_default_kv_v1,
+    pub default_count: u64,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<fullmag_fem_env_default_kv_v1>() == 16);
+    assert!(std::mem::align_of::<fullmag_fem_env_default_kv_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_env_default_kv_v1, key) == 0);
+    assert!(std::mem::offset_of!(fullmag_fem_env_default_kv_v1, value) == 8);
+    assert!(std::mem::size_of::<fullmag_fem_managed_openmpi_config_v1>() == 24);
+    assert!(std::mem::align_of::<fullmag_fem_managed_openmpi_config_v1>() == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_managed_openmpi_config_v1, abi_version) == 0);
+    assert!(std::mem::offset_of!(fullmag_fem_managed_openmpi_config_v1, struct_size) == 4);
+    assert!(std::mem::offset_of!(fullmag_fem_managed_openmpi_config_v1, defaults) == 8);
+    assert!(std::mem::offset_of!(fullmag_fem_managed_openmpi_config_v1, default_count) == 16);
+};
+
+extern "C" {
+    pub fn fullmag_fem_configure_managed_openmpi_v1(
+        config: *const fullmag_fem_managed_openmpi_config_v1,
     ) -> i32;
 }

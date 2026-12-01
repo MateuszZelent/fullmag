@@ -1,4 +1,5 @@
 use std::f64::consts::PI;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use fullmag_ir::{
     AntennaFieldSourceModelIR, AntennaIR, CurrentModuleIR, FemPlanIR, FieldTimeOriginIR,
@@ -125,6 +126,217 @@ fn legacy_antenna_current_at_time(drive: &fullmag_ir::RfDriveIR, absolute_time_s
     drive.current_a * time_dependence_multiplier(drive.waveform.as_ref(), absolute_time_s)
 }
 
+const MAX_PER_UNIT_ANTENNA_CACHE_ENTRIES: usize = 4;
+
+#[derive(Clone, PartialEq, Eq)]
+enum AntennaGeometryKey {
+    Microstrip {
+        width: u64,
+        thickness: u64,
+        height_above_magnet: u64,
+        center_x: u64,
+        center_y: u64,
+    },
+    Cpw {
+        signal_width: u64,
+        gap: u64,
+        ground_width: u64,
+        thickness: u64,
+        height_above_magnet: u64,
+        center_x: u64,
+        center_y: u64,
+    },
+}
+
+fn canonical_f64_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+fn antenna_geometry_key(antenna: &AntennaIR) -> AntennaGeometryKey {
+    match antenna {
+        AntennaIR::Microstrip {
+            width,
+            thickness,
+            height_above_magnet,
+            center_x,
+            center_y,
+            ..
+        } => AntennaGeometryKey::Microstrip {
+            width: canonical_f64_bits(*width),
+            thickness: canonical_f64_bits(*thickness),
+            height_above_magnet: canonical_f64_bits(*height_above_magnet),
+            center_x: canonical_f64_bits(*center_x),
+            center_y: canonical_f64_bits(*center_y),
+        },
+        AntennaIR::Cpw {
+            signal_width,
+            gap,
+            ground_width,
+            thickness,
+            height_above_magnet,
+            center_x,
+            center_y,
+            ..
+        } => AntennaGeometryKey::Cpw {
+            signal_width: canonical_f64_bits(*signal_width),
+            gap: canonical_f64_bits(*gap),
+            ground_width: canonical_f64_bits(*ground_width),
+            thickness: canonical_f64_bits(*thickness),
+            height_above_magnet: canonical_f64_bits(*height_above_magnet),
+            center_x: canonical_f64_bits(*center_x),
+            center_y: canonical_f64_bits(*center_y),
+        },
+    }
+}
+
+fn bounds_to_bits(bounds: ([f64; 3], [f64; 3])) -> ([u64; 3], [u64; 3]) {
+    (
+        [
+            canonical_f64_bits(bounds.0[0]),
+            canonical_f64_bits(bounds.0[1]),
+            canonical_f64_bits(bounds.0[2]),
+        ],
+        [
+            canonical_f64_bits(bounds.1[0]),
+            canonical_f64_bits(bounds.1[1]),
+            canonical_f64_bits(bounds.1[2]),
+        ],
+    )
+}
+
+fn hash_nodes_bits(nodes: &[[f64; 3]]) -> u64 {
+    let mut h = 0xcbf29ce484222325_u64 ^ (nodes.len() as u64);
+    for node in nodes {
+        for &coord in node {
+            let bits = canonical_f64_bits(coord);
+            h ^= bits;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+fn nodes_match_bits(nodes: &[[f64; 3]], cached_bits: &[[u64; 3]]) -> bool {
+    if nodes.len() != cached_bits.len() {
+        return false;
+    }
+    nodes.iter().zip(cached_bits.iter()).all(|(node, bits)| {
+        canonical_f64_bits(node[0]) == bits[0]
+            && canonical_f64_bits(node[1]) == bits[1]
+            && canonical_f64_bits(node[2]) == bits[2]
+    })
+}
+
+struct PerUnitAntennaCacheEntry {
+    bounds_bits: ([u64; 3], [u64; 3]),
+    antennas: Vec<Option<AntennaGeometryKey>>,
+    nodes_hash: u64,
+    nodes_bits: Vec<[u64; 3]>,
+    per_unit_fields: Arc<Vec<Vec<[f64; 3]>>>,
+}
+
+fn per_unit_antenna_cache() -> &'static Mutex<Vec<PerUnitAntennaCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<PerUnitAntennaCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn cached_per_unit_antenna_fields_with_bounds(
+    plan: &FemPlanIR,
+    bounds: ([f64; 3], [f64; 3]),
+) -> Arc<Vec<Vec<[f64; 3]>>> {
+    let bounds_bits = bounds_to_bits(bounds);
+    let antennas: Vec<Option<AntennaGeometryKey>> = plan
+        .current_modules
+        .iter()
+        .map(|module| match module {
+            CurrentModuleIR::AntennaFieldSource {
+                model: AntennaFieldSourceModelIR::Mqs2p5dAz,
+                antenna: Some(antenna),
+                ..
+            } => Some(antenna_geometry_key(antenna)),
+            CurrentModuleIR::AntennaFieldSource { .. }
+            | CurrentModuleIR::CurrentTransport { .. } => None,
+        })
+        .collect();
+    let nodes_hash = hash_nodes_bits(&plan.mesh.nodes);
+
+    if let Ok(mut cache) = per_unit_antenna_cache().lock() {
+        if let Some(pos) = cache.iter().position(|entry| {
+            entry.bounds_bits == bounds_bits
+                && entry.nodes_hash == nodes_hash
+                && entry.antennas == antennas
+                && nodes_match_bits(&plan.mesh.nodes, &entry.nodes_bits)
+        }) {
+            let entry = cache.remove(pos);
+            let fields = Arc::clone(&entry.per_unit_fields);
+            cache.push(entry);
+            return fields;
+        }
+    }
+
+    let mut computed = Vec::with_capacity(plan.current_modules.len());
+    for module in &plan.current_modules {
+        match module {
+            CurrentModuleIR::AntennaFieldSource {
+                model: AntennaFieldSourceModelIR::Mqs2p5dAz,
+                antenna: Some(antenna),
+                ..
+            } => {
+                let mut field = vec![[0.0, 0.0, 0.0]; plan.mesh.nodes.len()];
+                add_antenna_field(&mut field, &plan.mesh.nodes, bounds, antenna, 1.0);
+                computed.push(field);
+            }
+            CurrentModuleIR::AntennaFieldSource { .. }
+            | CurrentModuleIR::CurrentTransport { .. } => {
+                computed.push(vec![[0.0, 0.0, 0.0]; plan.mesh.nodes.len()]);
+            }
+        }
+    }
+    let fields = Arc::new(computed);
+
+    if let Ok(mut cache) = per_unit_antenna_cache().lock() {
+        if let Some(pos) = cache.iter().position(|entry| {
+            entry.bounds_bits == bounds_bits
+                && entry.nodes_hash == nodes_hash
+                && entry.antennas == antennas
+                && nodes_match_bits(&plan.mesh.nodes, &entry.nodes_bits)
+        }) {
+            let entry = cache.remove(pos);
+            let existing = Arc::clone(&entry.per_unit_fields);
+            cache.push(entry);
+            return existing;
+        }
+        if cache.len() >= MAX_PER_UNIT_ANTENNA_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        let nodes_bits = plan
+            .mesh
+            .nodes
+            .iter()
+            .map(|node| {
+                [
+                    canonical_f64_bits(node[0]),
+                    canonical_f64_bits(node[1]),
+                    canonical_f64_bits(node[2]),
+                ]
+            })
+            .collect();
+        cache.push(PerUnitAntennaCacheEntry {
+            bounds_bits,
+            antennas,
+            nodes_hash,
+            nodes_bits,
+            per_unit_fields: Arc::clone(&fields),
+        });
+    }
+
+    fields
+}
+
 /// Precompute per-unit-current Biot-Savart fields for each antenna module.
 /// Returns one `Vec<[f64;3]>` per module (using `current_a = 1 A`).
 pub(crate) fn compute_per_unit_antenna_fields(
@@ -139,25 +351,7 @@ pub(crate) fn compute_per_unit_antenna_fields(
             plan.current_modules.len()
         ]);
     };
-    let mut result = Vec::with_capacity(plan.current_modules.len());
-    for module in &plan.current_modules {
-        match module {
-            CurrentModuleIR::AntennaFieldSource {
-                model: AntennaFieldSourceModelIR::Mqs2p5dAz,
-                antenna: Some(antenna),
-                ..
-            } => {
-                let mut field = vec![[0.0, 0.0, 0.0]; plan.mesh.nodes.len()];
-                add_antenna_field(&mut field, &plan.mesh.nodes, bounds, antenna, 1.0);
-                result.push(field);
-            }
-            CurrentModuleIR::AntennaFieldSource { .. }
-            | CurrentModuleIR::CurrentTransport { .. } => {
-                result.push(vec![[0.0, 0.0, 0.0]; plan.mesh.nodes.len()]);
-            }
-        }
-    }
-    Ok(result)
+    Ok((*cached_per_unit_antenna_fields_with_bounds(plan, bounds)).clone())
 }
 
 pub(crate) fn static_antenna_field(
@@ -297,17 +491,6 @@ pub(crate) fn compute_antenna_field_at_time(
         return Ok(vec![[0.0, 0.0, 0.0]; plan.mesh.nodes.len()]);
     }
 
-    let Some(bounds) = magnetic_bounds(plan) else {
-        let mut total = combined_antenna_zeeman_mask_field_at_time(
-            &plan.antenna_zeeman_masks,
-            plan.mesh.nodes.len(),
-            absolute_time_s,
-        );
-        validate_observed_antenna_field(&total, absolute_time_s)?;
-        add_solved_antenna_fields(plan, absolute_time_s, &mut total)?;
-        return Ok(total);
-    };
-
     let mut total = combined_antenna_zeeman_mask_field_at_time(
         &plan.antenna_zeeman_masks,
         plan.mesh.nodes.len(),
@@ -315,24 +498,50 @@ pub(crate) fn compute_antenna_field_at_time(
     );
     validate_observed_antenna_field(&total, absolute_time_s)?;
     add_solved_antenna_fields(plan, absolute_time_s, &mut total)?;
-    for module in &plan.current_modules {
-        match module {
+
+    let has_legacy_mqs_antenna = plan.current_modules.iter().any(|module| {
+        matches!(
+            module,
             CurrentModuleIR::AntennaFieldSource {
                 model: AntennaFieldSourceModelIR::Mqs2p5dAz,
-                antenna: Some(antenna),
-                drive: Some(drive),
+                antenna: Some(_),
+                drive: Some(_),
                 ..
-            } => {
-                // The geometry-dependent basis is evaluated once per call and
-                // the authored scalar waveform is applied at the requested
-                // physical time.  Omitting this multiplier silently turned a
-                // sinusoidal/pulsed legacy source into a DC source in previews
-                // and observations.
-                let current_a = legacy_antenna_current_at_time(drive, absolute_time_s);
-                add_antenna_field(&mut total, &plan.mesh.nodes, bounds, antenna, current_a);
             }
-            CurrentModuleIR::AntennaFieldSource { .. }
-            | CurrentModuleIR::CurrentTransport { .. } => {}
+        )
+    });
+    if has_legacy_mqs_antenna {
+        if let Some(bounds) = magnetic_bounds(plan) {
+            let per_unit_fields = cached_per_unit_antenna_fields_with_bounds(plan, bounds);
+            for (module, basis) in plan.current_modules.iter().zip(per_unit_fields.iter()) {
+                if let CurrentModuleIR::AntennaFieldSource {
+                    model: AntennaFieldSourceModelIR::Mqs2p5dAz,
+                    antenna: Some(_),
+                    drive: Some(drive),
+                    ..
+                } = module
+                {
+                    // Reuse the cached per-unit-current Biot-Savart basis H_0
+                    // and scale by I(t) in O(N) instead of re-running
+                    // rectangular quadrature on every tick.
+                    let current_a = legacy_antenna_current_at_time(drive, absolute_time_s);
+                    if !current_a.is_finite() {
+                        return Err(RunError {
+                            message: format!(
+                                "antenna observation contains a non-finite H field at time {absolute_time_s}"
+                            ),
+                        });
+                    }
+                    if current_a == 0.0 {
+                        continue;
+                    }
+                    for (target, h0) in total.iter_mut().zip(basis.iter()) {
+                        target[0] += h0[0] * current_a;
+                        target[1] += h0[1] * current_a;
+                        target[2] += h0[2] * current_a;
+                    }
+                }
+            }
         }
     }
     validate_observed_antenna_field(&total, absolute_time_s)?;
@@ -667,5 +876,117 @@ mod tests {
         let error = compute_antenna_field_at_time(&plan, 0.0)
             .expect_err("a legacy mask must not publish an overflowing H observation");
         assert!(error.message.contains("non-finite H field"));
+    }
+
+    #[test]
+    fn cached_per_unit_antenna_fields_reuse_unit_basis_and_scale_linearly_in_time() {
+        let mut plan = FemPlanIR::default();
+        plan.mesh.nodes = vec![
+            [-50.0e-9, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [50.0e-9, 0.0, 0.0],
+            [0.0, 20.0e-9, 10.0e-9],
+        ];
+        let antenna = AntennaIR::Microstrip {
+            width: 40.0e-9,
+            thickness: 20.0e-9,
+            height_above_magnet: 15.0e-9,
+            preview_length: 200.0e-9,
+            center_x: 0.0,
+            center_y: 0.0,
+            current_distribution: "uniform".to_string(),
+        };
+        plan.current_modules = vec![CurrentModuleIR::AntennaFieldSource {
+            name: "ms_test".to_string(),
+            model: AntennaFieldSourceModelIR::Mqs2p5dAz,
+            solver: None,
+            antenna: Some(antenna.clone()),
+            drive: Some(fullmag_ir::RfDriveIR {
+                current_a: 2.5,
+                waveform: Some(TimeDependenceIR::Sinusoidal {
+                    frequency_hz: 1.0,
+                    phase_rad: 0.0,
+                    offset: 0.5,
+                }),
+            }),
+            air_box_factor: None,
+            object: None,
+            field: None,
+            spatial_profile: None,
+            waveform: None,
+        }];
+
+        let bounds = magnetic_bounds(&plan).expect("mesh has nodes");
+        let cached_first = cached_per_unit_antenna_fields_with_bounds(&plan, bounds);
+        let cached_second = cached_per_unit_antenna_fields_with_bounds(&plan, bounds);
+        assert!(
+            Arc::ptr_eq(&cached_first, &cached_second),
+            "repeated per-unit antenna lookups for identical geometry must hit cache"
+        );
+
+        let h_t0 = compute_antenna_field_at_time(&plan, 0.0).expect("t=0 antenna field");
+        let h_quarter = compute_antenna_field_at_time(&plan, 0.25).expect("t=0.25 antenna field");
+        let mut expected_quarter = vec![[0.0; 3]; plan.mesh.nodes.len()];
+        add_antenna_field(
+            &mut expected_quarter,
+            &plan.mesh.nodes,
+            bounds,
+            &antenna,
+            2.5 * 1.5,
+        );
+        for (actual, expected) in h_quarter.iter().zip(&expected_quarter) {
+            let node_scale = expected[0]
+                .hypot(expected[1])
+                .hypot(expected[2])
+                .max(1.0);
+            for axis in 0..3 {
+                assert!(
+                    (actual[axis] - expected[axis]).abs() <= 1.0e-13 * node_scale,
+                    "cached scaled H_ant must match direct Biot-Savart evaluation: actual={} expected={} scale={}",
+                    actual[axis],
+                    expected[axis],
+                    node_scale
+                );
+            }
+        }
+        for (at_zero, at_quarter) in h_t0.iter().zip(&h_quarter) {
+            let node_scale = at_quarter[0]
+                .hypot(at_quarter[1])
+                .hypot(at_quarter[2])
+                .max(1.0);
+            for axis in 0..3 {
+                let expected_zero = at_quarter[axis] / 3.0;
+                assert!(
+                    (at_zero[axis] - expected_zero).abs() <= 1.0e-13 * node_scale,
+                    "time scaling must remain linear in instantaneous antenna current: at_zero={} expected_zero={} scale={}",
+                    at_zero[axis],
+                    expected_zero,
+                    node_scale
+                );
+            }
+        }
+
+        // Changing antenna geometry must miss the cache and recompute.
+        if let CurrentModuleIR::AntennaFieldSource {
+            antenna: Some(AntennaIR::Microstrip { width, .. }),
+            ..
+        } = &mut plan.current_modules[0]
+        {
+            *width = 80.0e-9;
+        }
+        let cached_wider = cached_per_unit_antenna_fields_with_bounds(&plan, bounds);
+        assert!(
+            !Arc::ptr_eq(&cached_first, &cached_wider),
+            "antenna geometry change must invalidate per-unit cache key"
+        );
+
+        // Changing mesh coordinates must miss the cache and recompute.
+        plan.mesh.nodes[0][0] = -60.0e-9;
+        let updated_bounds = magnetic_bounds(&plan).expect("updated mesh bounds");
+        let cached_shifted = cached_per_unit_antenna_fields_with_bounds(&plan, updated_bounds);
+        assert!(
+            !Arc::ptr_eq(&cached_wider, &cached_shifted),
+            "mesh node change must invalidate per-unit cache key"
+        );
     }
 }
