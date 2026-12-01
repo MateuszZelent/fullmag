@@ -211,6 +211,7 @@ function SavedFolderPlayback({ source }: { source: SavedFolderPlaybackSelection 
         onCommand={onCommand}
         onExportPng={exportSavedFolderPng}
         onModeChange={setViewport3DExportMode}
+        orientationWidgetsAvailable={false}
         sourceRevisionKey={`${source.itemId}:${stage?.stage_id ?? ""}:${index}:${source.component}:${String(source.colorLimit)}:${String(currentReady)}`}
         visible={inspectorDestination.context === "export"}
       />,
@@ -309,6 +310,7 @@ function StudyResultPlayback({ source }: { source: SavedStudyPlaybackSelection }
           onCommand={onCommand}
           onExportPng={exportSavedStudyPng}
           onModeChange={setViewport3DExportMode}
+          orientationWidgetsAvailable={false}
           sourceRevisionKey={`${source.name}:${source.studyResult.source.case_id}:${source.component}:${String(ready)}`}
           visible={inspectorDestination.context === "export"}
         />,

@@ -39,6 +39,7 @@ export interface Viewport3DExportPanelProps {
   onCommand: (id: string) => void;
   onExportPng?: () => Promise<void> | void;
   onModeChange: (mode: Viewport3DExportMode) => void;
+  orientationWidgetsAvailable?: boolean;
   sourceRevisionKey?: string;
   visible?: boolean;
 }
@@ -57,6 +58,7 @@ export function Viewport3DExportPanel({
   onCommand,
   onExportPng,
   onModeChange,
+  orientationWidgetsAvailable = true,
   sourceRevisionKey,
   visible = true,
 }: Viewport3DExportPanelProps) {
@@ -260,7 +262,11 @@ export function Viewport3DExportPanel({
               <p className="fm-viewport-3d-settings__help">
                 PNG uses the active geometry effects. Large captures may need a lower scale on this device.
               </p>
-              <Viewport3DPngToggles appearance={appearance} idPrefix="fm-view-export" />
+              <Viewport3DPngToggles
+                appearance={appearance}
+                idPrefix="fm-view-export"
+                orientationWidgetsAvailable={orientationWidgetsAvailable}
+              />
               {state.captureError ? (
                 <p className="fm-viewport-3d-settings__error" role="alert">
                   {state.captureError}

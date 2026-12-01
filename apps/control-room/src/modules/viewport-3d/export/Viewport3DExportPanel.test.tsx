@@ -103,6 +103,20 @@ describe("Viewport3DExportPanel", () => {
     expect(html).toMatch(/<button[^>]*role="switch"[^>]*aria-checked="false"[^>]*id="fm-view-export-align"/);
   });
 
+  it("offers axis framing for playback even when its canvas has no orientation widgets", () => {
+    const html = renderToStaticMarkup(
+      <Viewport3DExportPanel
+        activeMode="png"
+        getSource={async () => makeModelSource()}
+        onCommand={() => undefined}
+        onModeChange={() => undefined}
+        orientationWidgetsAvailable={false}
+      />,
+    );
+    expect(html).toContain('id="fm-view-export-align"');
+    expect(html).not.toContain('id="fm-view-export-orientation"');
+  });
+
   it("exports PNG through the capture command and exposes PNG options", async () => {
     const dom = installSimulationPreparationTestDom();
     const container = dom.document.createElement("div");

@@ -32,6 +32,7 @@ const FRAME_OPTIONS = Object.freeze({
 const SETTING_SECTIONS_BY_LABEL = Object.freeze({
   "Grid and axes": "View",
   "Scale coordinates": "View",
+  "HSL reference": "View",
   "Quality profile": "Quality",
   "PNG background": "Export",
   "PNG resolution": "Export",
@@ -275,6 +276,8 @@ export async function runViewportExportBrowserQa(page, {
     }
     await setExportSwitch(page, ORIENTATION_SWITCH, false, timeoutMs);
     await setExportSwitch(page, ALIGN_SWITCH, false, timeoutMs);
+    await choose(page, "HSL reference", "On", "fm-view-hsl-reference", timeoutMs);
+    await setViewportSwitch(page, "View", "View cube", true, timeoutMs);
     if (originalSettings.frame !== FRAME_OPTIONS.floor) {
       await choose(page, "Grid and axes", FRAME_OPTIONS.floor, "fm-view-frame", timeoutMs);
     }
@@ -357,16 +360,21 @@ export async function runViewportExportBrowserQa(page, {
     });
     await setExportSwitch(page, ORIENTATION_SWITCH, true, timeoutMs);
     const oriented = await captureVariant("transparent geometry with orientation widgets");
-    const orientationDelta = compareRasters(transparentWithoutAnnotations.decoded, oriented.decoded);
-    if (orientationDelta.changedPixels === 0) {
-      throw new Error("Including visible orientation widgets did not change the PNG with annotations off");
-    }
+    const orientationDelta = compareOrientationWidgets(transparentWithoutAnnotations.decoded, oriented.decoded);
     await setExportSwitch(page, ORIENTATION_SWITCH, false, timeoutMs);
     await setExportSwitch(page, ALIGN_SWITCH, true, timeoutMs);
     const aligned = await captureVariant("centered axis-aligned geometry");
     const alignmentDelta = compareRasters(transparentWithoutAnnotations.decoded, aligned.decoded);
     assertTransparentGeometryPng(aligned.decoded);
     if (alignmentDelta.changedPixels === 0) throw new Error("Axis framing did not change the PNG");
+    await setExportSwitch(page, ORIENTATION_SWITCH, true, timeoutMs);
+    const alignedWithWidgets = await captureVariant("centered axis-aligned geometry with orientation widgets");
+    const alignedOrientationDelta = compareOrientationWidgets(aligned.decoded, alignedWithWidgets.decoded);
+    await setExportSwitch(page, ORIENTATION_SWITCH, false, timeoutMs);
+    await setExportSwitch(page, ALIGN_SWITCH, false, timeoutMs);
+    const restored = await captureVariant("transparent geometry after axis framing");
+    const restorationDelta = compareRasters(transparentWithoutAnnotations.decoded, restored.decoded);
+    if (restorationDelta.changedPixels !== 0) throw new Error("Unaligned PNG changed after the aligned capture");
     if (cameraBefore.some((value) => value === null) || JSON.stringify(await readCamera()) !== JSON.stringify(cameraBefore)) {
       throw new Error("Axis framing did not preserve the live viewport camera");
     }
@@ -414,8 +422,18 @@ export async function runViewportExportBrowserQa(page, {
         changed_pixels: annotationDifference.changedPixels,
         total_pixels: annotationDifference.totalPixels,
       },
-      orientation_widgets: { changed_pixels_with_annotations_off: orientationDelta.changedPixels },
-      axis_framing: { changed_pixels: alignmentDelta.changedPixels, live_camera_preserved: true },
+      orientation_widgets: {
+        changed_pixels_with_annotations_off: orientationDelta.changedPixels,
+        hsl_sphere_changed_pixels: orientationDelta.bottomLeftChanged,
+        view_cube_changed_pixels: orientationDelta.topRightChanged,
+        transparency_preserved: true,
+      },
+      axis_framing: {
+        changed_pixels: alignmentDelta.changedPixels,
+        changed_pixels_with_orientation: alignedOrientationDelta.changedPixels,
+        changed_pixels_after_restoring: restorationDelta.changedPixels,
+        live_camera_preserved: true,
+      },
       render_quality: {
         before: originalSettings.quality,
         after: qualityAfter,
@@ -477,6 +495,12 @@ export async function runViewportExportBrowserQa(page, {
       });
       await restoreSetting(restorationErrors, ALIGN_SWITCH, async () => {
         await setExportSwitch(page, ALIGN_SWITCH, originalSettings.align, restoreTimeoutMs);
+      });
+      await restoreSetting(restorationErrors, "HSL reference", async () => {
+        await choose(page, "HSL reference", originalSettings.hslReference, "fm-view-hsl-reference", restoreTimeoutMs);
+      });
+      await restoreSetting(restorationErrors, "View cube", async () => {
+        await setViewportSwitch(page, "View", "View cube", originalSettings.viewCube, restoreTimeoutMs);
       });
       await restoreSetting(restorationErrors, "render quality", async () => {
         const quality = await readChoice(page, "Quality profile", restoreTimeoutMs);
@@ -559,6 +583,8 @@ async function readSettings(page, timeout) {
       values.quality = await readChoiceInRegion(sectionSettings, "Quality profile", timeout);
     } else {
       values.frame = await readChoiceInRegion(sectionSettings, "Grid and axes", timeout);
+      values.hslReference = await readChoiceInRegion(sectionSettings, "HSL reference", timeout);
+      values.viewCube = await sectionSettings.getByRole("switch", { name: "View cube", exact: true }).isChecked({ timeout });
     }
   });
   const { background, frame } = values;
@@ -607,10 +633,14 @@ async function setAnnotations(page, _settings, enabled, timeout) {
 }
 
 async function setExportSwitch(page, name, enabled, timeout) {
-  const exportRegion = await ensureSettingsOpen(page, "Export", timeout);
-  const control = exportRegion.getByRole("switch", { name, exact: true });
+  await setViewportSwitch(page, "Export", name, enabled, timeout);
+}
+
+async function setViewportSwitch(page, section, name, enabled, timeout) {
+  const region = await ensureSettingsOpen(page, section, timeout);
+  const control = region.getByRole("switch", { name, exact: true });
   if (await control.isChecked({ timeout }) !== enabled) await control.click({ timeout });
-  await control.and(exportRegion.locator(`[aria-checked="${enabled}"]`)).waitFor({ state: "visible", timeout });
+  await control.and(region.locator(`[aria-checked="${enabled}"]`)).waitFor({ state: "visible", timeout });
 }
 
 async function exportPng(page, _settings, {
@@ -871,6 +901,8 @@ function compareRasters(left, right) {
     throw new Error("Annotation export images have different dimensions");
   }
   let changedPixels = 0;
+  let bottomLeftChanged = 0;
+  let topRightChanged = 0;
   for (let offset = 0; offset < left.data.length; offset += 4) {
     if (
       Math.abs(left.data[offset] - right.data[offset]) > 2 ||
@@ -879,9 +911,22 @@ function compareRasters(left, right) {
       Math.abs(left.data[offset + 3] - right.data[offset + 3]) > 2
     ) {
       changedPixels += 1;
+      const x = (offset / 4) % left.width;
+      const y = Math.floor(offset / 4 / left.width);
+      if (x < left.width / 2 && y >= left.height / 2) bottomLeftChanged += 1;
+      if (x >= left.width / 2 && y < left.height / 2) topRightChanged += 1;
     }
   }
-  return { changedPixels, totalPixels: left.width * left.height };
+  return { changedPixels, bottomLeftChanged, topRightChanged, totalPixels: left.width * left.height };
+}
+
+function compareOrientationWidgets(base, withWidgets) {
+  assertTransparentGeometryPng(withWidgets);
+  const difference = compareRasters(base, withWidgets);
+  if (!difference.bottomLeftChanged || !difference.topRightChanged) {
+    throw new Error("The orientation switch must draw both the HSL sphere and view cube in the PNG");
+  }
+  return difference;
 }
 
 async function waitForRenderedFrame(page) {
@@ -955,9 +1000,11 @@ function sameSettings(left, right) {
     left.annotations === right.annotations &&
     left.background === right.background &&
     left.frame === right.frame &&
+    left.hslReference === right.hslReference &&
     left.orientation === right.orientation &&
     left.quality === right.quality &&
-    left.scale === right.scale;
+    left.scale === right.scale &&
+    left.viewCube === right.viewCube;
 }
 
 function normalizeText(value) {
