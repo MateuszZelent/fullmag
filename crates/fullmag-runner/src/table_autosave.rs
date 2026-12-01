@@ -186,9 +186,7 @@ impl TableStore {
                 let next_sample_t = self
                     .next_sample_t
                     .expect("time cadence owns next sample time");
-                // Keep samples already admitted by the canonical output clock.
-                let eps =
-                    (sample_period_s.abs() * 1e-9).max(crate::schedules::OUTPUT_TIME_TOLERANCE);
+                let eps = crate::schedules::autosave_time_tolerance(sample_period_s);
                 if stats.time + eps < next_sample_t {
                     return Ok(false);
                 }
