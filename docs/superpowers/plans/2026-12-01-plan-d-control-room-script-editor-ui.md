@@ -59,7 +59,7 @@
 **Interfaces:**
 - Consumes: wygenerowane typy OpenAPI v2 z Planu C Task 8.
 - Produces:
-  - `ControlRoomApi`: `platform.dslSchema()`, `model.analyzeScript(req)`, `model.patchScript(req)`, `model.applyScript(req)`, `model.saveScript(req)`.
+  - `ControlRoomApi`: `platform.dslSchema()`, `model.analyzeScript(req)`, `model.patchScript(req)`, `model.applyScript(req)`, `model.saveScript(req)`, `model.restoreScript(req)`.
   - `scriptEditorStore.ts`: `ScriptSyncState = "IN_SYNC" | "BUFFER_AHEAD" | "SCENE_AHEAD" | "SCENE_AHEAD_UNPATCHED" | "DIVERGED"`, `useScriptEditorState(selector)` (SSR-safe `useSyncExternalStore`), metody `hydrateFromServer`, `dispatchBufferEdit`, `applySurgicalPatchFromServer`, `markApplied`, `markDiskConflict`, `resetForSessionChange`.
 
 - [ ] **Step 1: Napisz testy maszyny 4 stanów w `scriptEditorStore.test.ts` (failing — obejmuje Review Focus #5 SSR snapshot)**
@@ -177,14 +177,14 @@
 - Test: `apps/control-room/src/kernel/authoring/ScriptSyncGuardsAndHistory.test.ts`
 
 **Interfaces:**
-- Consumes: `scriptEditorStore` (Task 1), `api.model.patchScript({ mode: "rebase_check" })` i `api.model.applyScript` (Plan C Task 6).
+- Consumes: `scriptEditorStore` (Task 1), `api.model.patchScript({ mode: "rebase_check" })`, `api.model.applyScript` i `api.model.restoreScript` (Plan C Task 6).
 - Produces:
   - `ControlRoomApi.registerBeforeModelMutationGuard(guard)` przechwytujący wszystkie ~25 mutujących wywołań `/v2/sessions/current/model/...` i `/meshing/...` (z wyłączeniem `/model/script/*`) i pokazujący 3-opcyjny `NoDivergenceFenceDialog` (`Apply Script First` | `Disjoint-Span Rebase` | `Discard Script Edits`).
   - `PendingFormMode = "staged" | "liveViewport" | "immediate" | "scriptBuffer"` chroniący `Compute` (2-przyciskowe potwierdzenie) oraz `New Problem` / `Open Project` / `Open Saved Results` / `ScriptProjectActivation` przed cichym `reset()`.
-  - Sparowane Undo w `AuthoringHistoryController` przywracające bajt-po-bajcie `script_before` wraz z `replace_scene`, plus szybka ścieżka z Inspektora poleceń w stanie `IN_SYNC`.
+  - Sparowane Undo/Redo w `AuthoringHistoryController` wywołujące atomowy endpoint `POST /v2/sessions/current/model/script/restore` (przywracający jednocześnie `SceneDocument` `S3` i dokładne historyczne bajty `S2_applied` na serwerze bez `exec()`, z obsługą `409`), plus szybka ścieżka z Inspektora poleceń w stanie `IN_SYNC`.
 
 - [ ] **Step 1: Napisz testy guardów i sparowanego Undo (failing — obejmuje Review Focus #2 i #3)**
-  - Przetestuj: (a) mutacja dowolnego z REST endpointów `api.model.*` podczas `BUFFER_AHEAD` uruchamia `beforeModelMutation` i respektuje wszystkie 3 wybory (`Apply First`, `Disjoint-Span Rebase` tylko gdy `rebase_safe === true`, `Discard`), (b) `PendingFormRegistry.prepareTransition({ applyPendingChanges: false })` NIE robi cichego `reset()` na brudnym `scriptBuffer`, lecz zwraca stan wymagający potwierdzenia, (c) `studyComputeDraftBlockedReason` zwraca dedykowany powód dla `scriptBuffer`, (d) `AuthoringHistoryController.undo()` przywraca dokładny `script_before` z komentarzami po wcześniejszym `ui` lub `script_apply`.
+  - Przetestuj: (a) mutacja dowolnego z REST endpointów `api.model.*` podczas `BUFFER_AHEAD` uruchamia `beforeModelMutation` i respektuje wszystkie 3 wybory (`Apply First`, `Disjoint-Span Rebase` tylko gdy `rebase_safe === true`, `Discard`), (b) `PendingFormRegistry.prepareTransition({ applyPendingChanges: false })` NIE robi cichego `reset()` na brudnym `scriptBuffer`, lecz zwraca stan wymagający potwierdzenia, (c) `studyComputeDraftBlockedReason` zwraca dedykowany powód dla `scriptBuffer`, (d) `AuthoringHistoryController.undo()` wywołuje atomowy `api.model.restoreScript(...)` z `expected_scene_revision`, `expected_script_revision`, `applied_source`, `applied_source_sha256` i przywraca dokładny `script_before` z komentarzami bez ponownego wykonania Pythona.
 
 - [ ] **Step 2: Uruchom test i potwierdź porażkę**
   - Run: `pnpm --dir apps/control-room exec vitest run src/kernel/authoring/ScriptSyncGuardsAndHistory.test.ts`
@@ -217,11 +217,11 @@
 **Interfaces:**
 - Consumes: `api.model.saveScript`, `api.model.applyScript`, `disk_write_policy`, `409 script_disk_conflict`, `409 accepted_execution_input_locked`, `409 script_scene_unpatched_conflict` (Plan C Task 6, 7).
 - Produces:
-  - Komponenty UI dla `DISK_CONFLICT` (`Compare Diff` / `Reload` / `Keep buffer`), `RUN_LOCKED`, `SCENE_AHEAD_UNPATCHED` oraz modal zgody R3 przy pierwszym uruchomieniu pliku z dysku / po zmianie z dysku (bez powtarzania dla własnych edycji w otwartej sesji).
+  - Komponenty UI dla `DISK_CONFLICT` (`Compare Diff` / `Reload` / `Keep buffer`), `RUN_LOCKED`, `SCENE_AHEAD_UNPATCHED` oraz modal zgody R3 przypięty do `(script_binding_id, binding_revision, script_sha256, session_scope)` (wymagany przy pierwszym uruchomieniu pliku z dysku, po każdym `DISK_CONFLICT`, przy innym pliku o identycznych bajtach oraz po re-bindowaniu innego pliku w tej samej sesji; bez powtarzania dla własnych edycji w otwartej sesji na tym samym `script_binding_id` + `binding_revision`).
   - Komenda Tauri `#[tauri::command] pub async fn script_save_and_bind(...) -> Result<Option<WorkspaceItem>, String>` zgodna z R2 (zapisuje przez natywny dialog Save i rejestruje nieprzezroczyste `WorkspaceItem` do podpięcia pod aktywną sesję).
 
 - [ ] **Step 1: Napisz testy frontendowe banerów/zgody R3 i unit testy Rust dla `script_save_and_bind` (failing)**
-  - Frontend: przetestuj wszystkie 4 `disk_write_policy` (`direct`, `explicit_save_only`, `export_copy_only`, `host_dialog_required`), ponowne pytanie R3 wyłącznie po `DISK_CONFLICT` / pierwszym wykonaniu zewnętrznego hasha, oraz obsługę `409 script_scene_unpatched_conflict`.
+  - Frontend: przetestuj wszystkie 4 `disk_write_policy` (`direct`, `explicit_save_only`, `export_copy_only`, `host_dialog_required`), ponowne pytanie R3 po `DISK_CONFLICT`, pierwszym wykonaniu zewnętrznego hasha, innym `script_binding_id` z tym samym `sha256` oraz zmianie `binding_revision`, oraz obsługę `409 script_scene_unpatched_conflict`.
   - Rust (`script_save.rs`): przetestuj `save_and_bind` (atomowy zapis UTF-8 bez BOM, odmowa nadpisania bez potwierdzenia dialogu, brak zaufania do ścieżki z renderera).
 
 - [ ] **Step 2: Uruchom testy i potwierdź porażkę**

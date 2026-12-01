@@ -220,7 +220,7 @@
 - Produces:
   - `AppliedScriptSnapshot { source: String, source_sha256: String, scene_revision: u64, bindings: Vec<ScriptEntityBinding>, unpatched_scene_drift: bool }` oraz `scene_history: VecDeque<SceneDocument>` (cap 32) i `script_revision: u64` na `SessionStateResponse`.
   - `GET /v2/platform/dsl-schema` (z `ETag` i dozwolone w `development_admission.rs:445` i `main.rs:2978`).
-  - Rozszerzony `ScriptSourceResponse` (`script_revision`, `scene_revision`, `source_sha256`, `disk_sha256`, `disk_write_policy`, `unsaved_to_disk`, `disk_drift`, `bindings`; leniwie generuje startowy skrypt dla `origin: "none"`).
+  - Rozszerzony `ScriptSourceResponse` (`script_revision`, `scene_revision`, `script_binding_id`, `binding_revision`, `source_sha256`, `disk_sha256`, `disk_write_policy`, `unsaved_to_disk`, `disk_drift`, `bindings`; leniwie generuje startowy skrypt dla `origin: "none"`).
   - `RealtimeResourceName::Script`, `RealtimeResourceRevisionMap.script_revision`, `CapabilityMap.script_authoring`, usunięty nieudokumentowany `PUT /model/script`.
 
 - [ ] **Step 1: Napisz testy API w `crates/fullmag-api` (failing)**
@@ -243,7 +243,7 @@
 
 ---
 
-### Task 6: Endpointy `POST /v2/sessions/current/model/script/{analyze,patch,apply,save}`, Docker `FULLMAG_SCRIPT_OUTPUT_DIRECTORY`, stat-poll `DISK_CONFLICT` i `.fms`
+### Task 6: Endpointy `POST /v2/sessions/current/model/script/{analyze,patch,apply,save,restore}`, Docker `FULLMAG_SCRIPT_OUTPUT_DIRECTORY`, stat-poll `DISK_CONFLICT` i `.fms`
 
 **Files:**
 - Modify: `crates/fullmag-api/src/router_v2/handlers/model/script_authoring.rs`
@@ -257,18 +257,19 @@
 - Produces:
   - `POST /v2/sessions/current/model/script/analyze` (`<5 ms` Rust CST, bez `exec()`)
   - `POST /v2/sessions/current/model/script/patch` (`preview | rebase_check`, obsługuje `target_scene_revision` z 32-rev ring buffera albo `proposed_target_scene` / `proposed_target_paths`)
-  - `POST /v2/sessions/current/model/script/apply` (R3 `consent` + `x-fullmag-session-scope` + Tauri session pin, szybkie `export-scene-document --source-snapshot --with-provenance`, aktualizuje `S3` + `S2_applied` + `script_revision` + WS `Script`)
+  - `POST /v2/sessions/current/model/script/apply` (R3 `consent: { executed_by_user, script_sha256, script_binding_id, binding_revision }` przypięte do serwerowej tożsamości aktywnego pliku i `binding_revision` + `x-fullmag-session-scope` + Tauri session pin, szybkie `export-scene-document --source-snapshot --with-provenance`, aktualizuje `S3` + `S2_applied` + `script_revision` + WS `Script`)
   - `POST /v2/sessions/current/model/script/save` (R2/R4 bez ścieżki, `expected_disk_sha256` → `409 script_disk_conflict`, Docker DEV `FULLMAG_SCRIPT_OUTPUT_SOURCE_DIR` → `/opt/fullmag/script-output/...` z kontrolą zawierania, kopia w `script-backups/`, atomowy zapis UTF-8 bez BOM z zachowaniem CRLF/LF; 1–2s lekki stat-poll aktywnego `script_path` emitujący WS `Script` `disk_changed`).
+  - `POST /v2/sessions/current/model/script/restore` (atomowe serwerowe sparowane Undo/Redo: `{ expected_scene_revision, expected_script_revision, target_scene_revision | scene_document, applied_source, applied_source_sha256, bindings? }`; bez wykonania Pythona przywraca jednocześnie `SceneDocument` (`S3`) i dokładne historyczne bajty `S2_applied`, weryfikuje `sha256` + kontrolę optymistyczną `409` na obu rewizjach + blokadę `409 accepted_execution_input_locked`, podbija rewizje i emituje WS `SceneDocument` + `Script`).
   - `projects.rs`: zapis `S2_applied` do `project/source.py` + `project/source-history/{sha256}.py` z zachowaniem niemutowalności `project/source/script.py`.
 
-- [ ] **Step 1: Napisz testy integracyjne wszystkich 4 tras i bezpieczeństwa (failing — obejmuje Review Focus #3 i #4)**
-  - Przetestuj: (a) `/analyze` i `/patch` nie uruchamiają subprocessu Pythona dla edycji in-place i działają podczas `RUN_LOCKED`, (b) `/apply` odrzuca brak/niezgodność `consent.script_sha256` (`400`), stary `base_scene_revision` (`409`), aktywny bieg z fizyczną zmianą (`409 accepted_execution_input_locked`), a przy poprawnym wywołaniu zapisuje `S2_applied` i zwraca `bindings`, (c) `/save` przy zmianie z dysku zwraca `409 script_disk_conflict { actual_disk_sha256, disk_source }`, zachowuje CRLF, tworzy backup w `script-backups/`, a w trybie Docker RO lub przy próbie `../` poza `FULLMAG_SCRIPT_OUTPUT_SOURCE_DIR` zwraca `403 script_path_read_only_in_container`, (d) zapis `.fms` nie narusza `project/source/script.py`.
+- [ ] **Step 1: Napisz testy integracyjne wszystkich 5 tras i bezpieczeństwa (failing — obejmuje Review Focus #3 i #4)**
+  - Przetestuj: (a) `/analyze`, `/patch` i `/restore` nie uruchamiają subprocessu Pythona dla edycji in-place / przywracania, a `/analyze` i `/patch` działają podczas `RUN_LOCKED`, (b) `/apply` odrzuca brak/niezgodność `consent.script_sha256` (`400`), niezgodność `consent.script_binding_id` lub `consent.binding_revision` (`400`/`409` — w tym dwa różne pliki o identycznych bajtach lub po re-bindowaniu pliku w tej samej sesji), stary `base_scene_revision` (`409`), aktywny bieg z fizyczną zmianą (`409 accepted_execution_input_locked`), a przy poprawnym wywołaniu zapisuje `S2_applied` i zwraca `bindings`, (c) `/restore` atomowo przywraca `SceneDocument` (`S3`) i bajty `S2_applied` bez `exec()`, podbija `scene_revision` + `script_revision`, emituje WS `SceneDocument` + `Script` oraz zwraca `409` przy niezgodności `expected_scene_revision` lub `expected_script_revision`, (d) `/save` przy zmianie z dysku zwraca `409 script_disk_conflict { actual_disk_sha256, disk_source }`, zachowuje CRLF, tworzy backup w `script-backups/`, a w trybie Docker RO lub przy próbie `../` poza `FULLMAG_SCRIPT_OUTPUT_SOURCE_DIR` zwraca `403 script_path_read_only_in_container`, (e) zapis `.fms` nie narusza `project/source/script.py`.
 
 - [ ] **Step 2: Uruchom testy i potwierdź porażkę**
   - Run: `RUST_MIN_STACK=16777216 cargo test --locked -p fullmag-api --bin fullmag-api script_authoring_routes`
   - Expected: FAIL.
 
-- [ ] **Step 3: Zaimplementuj 4 handlery, stat-poll, mapowanie Docker RW i integrację `.fms`**
+- [ ] **Step 3: Zaimplementuj 5 handlerów, stat-poll, mapowanie Docker RW i integrację `.fms`**
   - Użyj `resolve_session_output_target_for_mapping` (`session_persistence.rs:494-547`) do bezpiecznej translacji `/opt/fullmag/source/<rel>` → `/opt/fullmag/script-output/<rel>`; dla Tauri sprawdź nagłówek/pin sesyjny z `prepare_for_authoring`.
 
 - [ ] **Step 4: Uruchom testy i potwierdź przejście**
@@ -321,14 +322,14 @@
 - Modify (generated): `apps/control-room/src/kernel/api/generated/**` *(wyłącznie przez `just docker-dev-codegen`)*
 
 **Interfaces:**
-- Produces: aktualna specyfikacja OpenAPI v2 i wygenerowane typy TypeScript dla wszystkich 6 endpointów skryptowych i `RealtimeResourceName::Script` gotowe do konsumpcji w Planie D.
+- Produces: aktualna specyfikacja OpenAPI v2 i wygenerowane typy TypeScript dla wszystkich 7 endpointów skryptowych i `RealtimeResourceName::Script` gotowe do konsumpcji w Planie D.
 
 - [ ] **Step 1: Zarejestruj wszystkie nowe ścieżki i DTO w `openapi_v2.rs`**
-  - Dodaj `get_dsl_schema`, `analyze_authoring_script`, `patch_authoring_script`, `apply_authoring_script`, `save_authoring_script` oraz wszystkie powiązane struktury `#[derive(ToSchema)]` do `#[openapi(paths(...), components(schemas(...)))]`.
+  - Dodaj `get_dsl_schema`, `analyze_authoring_script`, `patch_authoring_script`, `apply_authoring_script`, `save_authoring_script`, `restore_authoring_script` oraz wszystkie powiązane struktury `#[derive(ToSchema)]` do `#[openapi(paths(...), components(schemas(...)))]`.
 
 - [ ] **Step 2: Wygeneruj OpenAPI i typy frontendu oficjalną receptą**
   - Run: `just docker-dev-codegen <source_root>` (lub w grupie kontenerowej `pnpm --dir apps/control-room generate:api`).
-  - Expected: wygenerowane typy w `apps/control-room` zawierają `/v2/platform/dsl-schema` i `/v2/sessions/current/model/script/{analyze,patch,apply,save}`, a `PUT /v2/sessions/current/model/script` nie istnieje.
+  - Expected: wygenerowane typy w `apps/control-room` zawierają `/v2/platform/dsl-schema` i `/v2/sessions/current/model/script/{analyze,patch,apply,save,restore}`, a `PUT /v2/sessions/current/model/script` nie istnieje.
 
 - [ ] **Step 3: Uruchom pełny zestaw testów Planu C**
   - Run (w grupie Docker DEV worktree):
