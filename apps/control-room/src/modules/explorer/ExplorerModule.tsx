@@ -220,6 +220,8 @@ function selectExplorerModelRuntimeStatus(status: {
       generation_id: status.data.domain.generation_id,
     },
     resources: {
+      artifact_revision: status.data.resources.artifact_revision,
+      artifacts_revision: status.data.resources.artifacts_revision,
       domain_generation_id: status.data.resources.domain_generation_id,
       mesh_build_revision: status.data.resources.mesh_build_revision,
       mesh_revision: status.data.resources.mesh_revision,
@@ -455,14 +457,30 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
       enabled: modelTabActive && Boolean(activeHysteresisStageId),
     },
   );
+  const modelHasArtifacts =
+    modelTabActive &&
+    ((sessionStatusData?.resources.artifacts_revision ?? 0) > 0 ||
+      (sessionStatusData?.resources.artifact_revision ?? 0) > 0);
+  const modelHasRuntimeResults =
+    modelTabActive &&
+    (modelHasArtifacts ||
+      (sessionStatusData?.resources.stages_revision ?? 0) > 0);
   const frequencyDomainManifest = useFrequencyDomainManifestResource({
-    enabled: frequencyDomainTabActive || modelTabActive || modeVisualizationResourceActive,
+    enabled:
+      frequencyDomainTabActive ||
+      modelHasRuntimeResults ||
+      modeVisualizationResourceActive,
   });
   const currentRun = useCurrentRunResource({
-    enabled: modelTabActive || frequencyDomainTabActive || Boolean(activeAnalysisFieldOverlay),
+    enabled:
+      modelHasRuntimeResults ||
+      frequencyDomainTabActive ||
+      Boolean(activeAnalysisFieldOverlay),
   });
   const commandQueue = useCommandQueueResource({ enabled: runtimeTabActive });
-  const artifacts = useArtifactsResource({ enabled: resultsResourceActive || modelTabActive });
+  const artifacts = useArtifactsResource({
+    enabled: resultsResourceActive || modelHasArtifacts,
+  });
   const fieldCatalog = useFieldCatalogResource({ enabled: resultsResourceActive });
   const tableCatalog = useTableListResource({ enabled: resultsResourceActive });
   const runtimeCommandIds = useMemo(
@@ -496,7 +514,9 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
   );
   const effectiveResultsRunId = resolvedResultContextRunId ?? currentRunId;
   const observationFrames = useObservationFrameListPages({
-    enabled: resultsResourceActive || modelTabActive,
+    enabled:
+      resultsResourceActive ||
+      (modelHasRuntimeResults && Boolean(effectiveResultsRunId)),
     runId: effectiveResultsRunId,
     selectedFrameId: selectedRef?.type === "observation-frame" && selectedRef.runId === effectiveResultsRunId
       ? selectedRef.frameId
@@ -527,22 +547,30 @@ export default function ExplorerModule({ kernel, moduleId }: ModuleProps) {
     ? rebindCommand.disabledReason?.(overlayCommandContext) ?? null
     : "Analysis overlay rebind command is unavailable.";
   const frequencyDomainSpectrum = useFrequencyDomainEigenSpectrumResource({
-    enabled: activeTab === "results" || modelTabActive || modeVisualizationResourceActive,
+    enabled:
+      activeTab === "results" ||
+      modelHasRuntimeResults ||
+      modeVisualizationResourceActive,
   });
   const analysisDefinitions = usePostprocessingDefinitionsResource({
     enabled: activeTab === "results",
   });
   const analysisDatasetCatalog = useAnalysisResultDatasetCatalogResource(effectiveResultsRunId, {
-    enabled: activeTab === "results" || modelTabActive,
+    enabled:
+      activeTab === "results" ||
+      (modelHasRuntimeResults && Boolean(effectiveResultsRunId)),
   });
   const frequencyDomainBranches = useFrequencyDomainEigenBranchesResource({
     enabled: activeTab === "results",
   });
   const frequencyDomainDispersion = useFrequencyDomainEigenDispersionResource({
-    enabled: activeTab === "results" || modelTabActive,
+    enabled: activeTab === "results" || modelHasRuntimeResults,
   });
   const frequencyDomainResponseSweep = useFrequencyDomainResponseSweepResource({
-    enabled: activeTab === "results" || modelTabActive || modeVisualizationResourceActive,
+    enabled:
+      activeTab === "results" ||
+      modelHasRuntimeResults ||
+      modeVisualizationResourceActive,
   });
   const runtimeSnapshot = useMemo(
     () => runtimeExplorerSnapshotFromResources({

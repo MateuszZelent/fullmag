@@ -10,7 +10,7 @@ import {
 import { HysteresisCenterWorkspace } from "./components/HysteresisCenterWorkspace";
 import { HysteresisLeftPanel } from "./components/HysteresisLeftPanel";
 import { HYSTERESIS_RIGHT_TOOL_PANELS } from "./components/HysteresisRightToolPanels";
-import { hysteresisViewStore } from "./hysteresisAnalysisModel";
+import { getActiveHysteresisViewStore } from "./hysteresisAnalysisModel";
 
 export const hysteresisAnalysisPlugin: AnalyzeModulePlugin = {
   id: "analysis.hysteresis",
@@ -42,9 +42,10 @@ export const hysteresisAnalysisPlugin: AnalyzeModulePlugin = {
       category: "Analysis",
       scope: "global",
       run: async () => {
-        const current = hysteresisViewStore.get().fieldUnit;
+        const activeViewStore = getActiveHysteresisViewStore();
+        const current = activeViewStore.get().fieldUnit;
         const next = current === "mT" ? "kA/m" : "mT";
-        hysteresisViewStore.patch({ fieldUnit: next });
+        activeViewStore.patch({ fieldUnit: next });
         return {
           status: "completed",
           commandId: "analysis.hysteresis.toggle-field-unit",
@@ -59,6 +60,7 @@ export const hysteresisAnalysisPlugin: AnalyzeModulePlugin = {
       category: "Analysis",
       scope: "global",
       run: async () => {
+        analysisContextStore.setViewSurface("charts");
         analysisContextStore.setSplitMode("split-2d");
         return {
           status: "completed",

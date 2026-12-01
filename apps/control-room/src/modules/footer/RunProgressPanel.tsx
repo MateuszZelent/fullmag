@@ -812,13 +812,11 @@ function ActivityLog({
   };
 
   const toggleFollow = () => {
-    setFollowLatest((following) => {
-      const next = !following;
-      if (next && listRef.current) {
-        listRef.current.scrollTop = 0;
-      }
-      return next;
-    });
+    const next = !followLatest;
+    setFollowLatest(next);
+    if (next && listRef.current) {
+      listRef.current.scrollTop = 0;
+    }
   };
 
   const hasFilters = toneFilter !== "all" || query.trim().length > 0;

@@ -4,10 +4,13 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  analysisContextStore,
   createAnalysisContextStore,
   type AnalysisDatasetDescriptor,
   type AnalysisSource,
 } from "@/kernel/analysis";
+import { analyzeSessionTabs } from "@/kernel/layout/analyzeSessionTabs";
+import type { CommandContext } from "@/kernel/commands/commandTypes";
 import type {
   HysteresisBranchesResource,
   HysteresisMetricsResource,
@@ -32,13 +35,18 @@ import {
   exportHysteresisPointsCsv,
   formatFieldWithUnit,
   generateHysteresisPythonScript,
+  getActiveHysteresisViewStore,
+  getHysteresisViewStoreForTab,
   HysteresisViewStore,
   loadSessionlessHysteresisStage,
   MU0_MT_PER_KA_M,
+  resetHysteresisTabStoresForTests,
   resolveHysteresisTargetFromSource,
+  resolvePreferredStageIdForSource,
   selectHysteresisPointIntoContext,
   type HysteresisStageData,
 } from "./hysteresisAnalysisModel";
+import { hysteresisAnalysisPlugin } from "./hysteresisAnalysisPlugin";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -507,6 +515,105 @@ describe("analysis-hysteresis sessionless model & #82 fix", () => {
     );
     expect(py).toContain("/data/runs/fem-hyst-1");
     expect(py).toContain("kA/m");
+  });
+
+  it("isolates hysteresis view state per Analyze tab and prevents stage selection bleed across tabs", async () => {
+    analyzeSessionTabs.resetForTests();
+    resetHysteresisTabStoresForTests();
+    analysisContextStore.reset();
+    try {
+      const sourceA: AnalysisSource = {
+        kind: "saved-run",
+        id: "saved-run:run-a",
+        runId: "run-a",
+        label: "Run A",
+      };
+      const sourceB: AnalysisSource = {
+        kind: "saved-run",
+        id: "saved-run:run-b",
+        runId: "run-b",
+        label: "Run B",
+      };
+
+      const tabA = analyzeSessionTabs.openNew({
+        initialAnalysisState: {
+          activeModuleId: "analysis.hysteresis",
+          activeSource: sourceA,
+          focus: { stageId: "sweep-A" },
+        },
+      });
+      const storeA = getActiveHysteresisViewStore();
+      expect(storeA).toBe(getHysteresisViewStoreForTab(tabA.id));
+      storeA.patch({ stageId: "sweep-A", stageSourceId: sourceA.id });
+
+      const toggleCmd = hysteresisAnalysisPlugin.commands.find(
+        (cmd) => cmd.id === "analysis.hysteresis.toggle-field-unit",
+      );
+      expect(toggleCmd).toBeDefined();
+      await toggleCmd!.run({ source: "test" } as CommandContext);
+      expect(storeA.get().fieldUnit).toBe("kA/m");
+
+      const tabB = analyzeSessionTabs.openNew({
+        initialAnalysisState: {
+          activeModuleId: "analysis.hysteresis",
+          activeSource: sourceB,
+          focus: { stageId: "sweep-B" },
+        },
+      });
+      const storeB = getActiveHysteresisViewStore();
+      expect(storeB).not.toBe(storeA);
+      expect(storeB.get().stageId).toBeNull();
+      expect(storeB.get().fieldUnit).toBe("mT");
+
+      const preferredForB = resolvePreferredStageIdForSource(storeB.get(), sourceB);
+      const targetB = resolveHysteresisTargetFromSource(
+        sourceB,
+        analysisContextStore.get().focus,
+        preferredForB,
+      );
+      expect(targetB?.stageId).toBe("sweep-B");
+
+      // Switching back to tab A preserves sweep-A and kA/m without affecting tab B.
+      analyzeSessionTabs.activate(tabA.id);
+      expect(getActiveHysteresisViewStore()).toBe(storeA);
+      expect(storeA.get().stageId).toBe("sweep-A");
+      expect(storeA.get().fieldUnit).toBe("kA/m");
+
+      // Even within the same store, switching to another source ignores stale stageId from sourceA.
+      expect(resolvePreferredStageIdForSource(storeA.get(), sourceB)).toBeNull();
+
+      // Closing tab B prunes its store instance.
+      analyzeSessionTabs.close(tabB.id);
+      expect(getHysteresisViewStoreForTab(tabB.id)).not.toBe(storeB);
+    } finally {
+      analyzeSessionTabs.resetForTests();
+      resetHysteresisTabStoresForTests();
+      analysisContextStore.reset();
+    }
+  });
+
+  it("switches to charts surface when invoking open-field-state-2d from Analyze 2D or 3D solo views", async () => {
+    analysisContextStore.reset();
+    try {
+      const open2dCmd = hysteresisAnalysisPlugin.commands.find(
+        (cmd) => cmd.id === "analysis.hysteresis.open-field-state-2d",
+      );
+      expect(open2dCmd).toBeDefined();
+
+      analysisContextStore.setViewSurface("analyze-3d");
+      analysisContextStore.setSplitMode("solo");
+      await open2dCmd!.run({ source: "test" } as CommandContext);
+      expect(analysisContextStore.get().viewSurface).toBe("charts");
+      expect(analysisContextStore.get().splitMode).toBe("split-2d");
+
+      analysisContextStore.setViewSurface("analyze-2d");
+      analysisContextStore.setSplitMode("solo");
+      await open2dCmd!.run({ source: "test" } as CommandContext);
+      expect(analysisContextStore.get().viewSurface).toBe("charts");
+      expect(analysisContextStore.get().splitMode).toBe("split-2d");
+    } finally {
+      analysisContextStore.reset();
+    }
   });
 
   it("enforces strict modularity, zero live-chart Follow/Pause leaks, and zero visual/API hygiene violations", () => {

@@ -1,9 +1,6 @@
 import { isRenderablePlanarOccupancy } from "../model/planarOccupancy";
 import { directionHslSrgb } from "@/shared/visualization/directionColor";
-import {
-  getScalarColorPaletteStops,
-  scalarColorSrgb,
-} from "@/shared/visualization/scalarColorPalette";
+import { scalarColorSrgb } from "@/shared/visualization/scalarColorPalette";
 
 export interface ColorRange {
   max: number;
@@ -42,27 +39,10 @@ export function colorizeScalarRaster(
     const value = values[index] ?? Number.NaN;
     if (!isRenderablePlanarOccupancy(mask?.[index]) || !Number.isFinite(value)) continue;
     const t = span === 0 ? 0.5 : Math.max(0, Math.min(1, (value - range.min) / span));
-    if (options.colormap === "grayscale") {
-      const shade = Math.round(255 * t);
-      pixels[offset] = shade;
-      pixels[offset + 1] = shade;
-      pixels[offset + 2] = shade;
-    } else if (options.colormap === "twilight") {
-      const stops = getScalarColorPaletteStops("twilight");
-      const scaled = t * (stops.length - 1);
-      const stopIdx = Math.min(Math.floor(scaled), stops.length - 2);
-      const frac = scaled - stopIdx;
-      const s0 = stops[stopIdx]!;
-      const s1 = stops[stopIdx + 1]!;
-      pixels[offset] = Math.round(255 * (s0[0] + (s1[0] - s0[0]) * frac));
-      pixels[offset + 1] = Math.round(255 * (s0[1] + (s1[1] - s0[1]) * frac));
-      pixels[offset + 2] = Math.round(255 * (s0[2] + (s1[2] - s0[2]) * frac));
-    } else {
-      const [red, green, blue] = scalarColorSrgb(t, options.colormap);
-      pixels[offset] = Math.round(255 * red);
-      pixels[offset + 1] = Math.round(255 * green);
-      pixels[offset + 2] = Math.round(255 * blue);
-    }
+    const [red, green, blue] = scalarColorSrgb(t, options.colormap);
+    pixels[offset] = Math.round(255 * red);
+    pixels[offset + 1] = Math.round(255 * green);
+    pixels[offset + 2] = Math.round(255 * blue);
     pixels[offset + 3] = Math.round(255 * opacity);
   }
   return pixels;

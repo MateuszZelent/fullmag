@@ -675,7 +675,9 @@ function RunStageInspectorPanelView({
                   )}
                   onPreviewResult={
                     kernel
-                      ? (result) => openStageResultInAnalyze(kernel, result, "run")
+                      ? (result) => {
+                          void openStageResultInAnalyze(kernel, result);
+                        }
                       : undefined
                   }
                   sceneRevision={sceneRevision}

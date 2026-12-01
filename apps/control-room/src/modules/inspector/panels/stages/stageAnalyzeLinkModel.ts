@@ -1,8 +1,16 @@
 import {
+  buildSavedStudyStageResultFieldRef,
+  derivedDatasetRegistry,
+  hasStudyResultProjectsApi,
+  loadSavedStudyStageResultIntoCache,
   OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
   openAnalyzeForSource,
   resolveStageAnalyzeTarget,
+  SAVED_STUDY_MAGNETIZATION_QUANTITY,
+  savedStudyStageResultIdentityKey,
+  type ActiveResultFieldRef,
   type AnalyzeModuleId,
+  type DerivedDatasetRegistry,
   type OpenAnalyzeForSourceInput,
 } from "@/kernel/analysis";
 import type { StudyStageResult } from "@/kernel/api/apiTypes";
@@ -35,43 +43,80 @@ export function stageAnalyzeModuleLabel(moduleId: AnalyzeModuleId): string {
 
 export function buildSavedStageResultAnalyzeInput(
   result: StudyStageResult,
-  stageKind?: string,
-  stageConfig?: Readonly<Record<string, unknown>> | null,
+  options: {
+    readonly activeResultFieldRef?: ActiveResultFieldRef;
+  } = {},
 ): OpenAnalyzeForSourceInput {
-  const target = resolveStageAnalyzeTarget(stageKind ?? "run", stageConfig);
   const stageLabel = result.authored_stage_id ?? result.source.step_id;
-  const stageResultKey = `${result.source.step_id}:${result.source.case_id}:${result.source.attempt_id}`;
+  const stageResultKey = savedStudyStageResultIdentityKey(result);
+  const fieldRef =
+    options.activeResultFieldRef ?? buildSavedStudyStageResultFieldRef(result);
   return {
     source: {
       kind: "saved-run",
       id: `saved-run:${result.source.run_id}:${stageResultKey}`,
       runId: result.source.run_id,
+      projectId: result.project_id,
       stageResultId: stageResultKey,
-      label: `${stageLabel} · ${result.source.run_id}`,
+      studyStageResult: structuredClone(result),
+      discretization: fieldRef.discretization === "fem" ? "fem" : "fdm",
+      label: `${stageLabel} · ${result.source.case_id} · ${result.source.run_id}`,
     },
-    moduleId: target.moduleId,
+    // Previewing a saved stage magnetization state always targets Postprocess
+    // with the selected saved state's published field reference — never a
+    // destination stage's eigenmodes/resonance module.
+    moduleId: "analysis.postprocess",
     focus: { stageId: stageLabel },
     viewSurface: "analyze-3d",
-    ...(target.rightToolId ? { rightToolId: target.rightToolId } : {}),
+    activeResultFieldRef: fieldRef,
+    availableSpatialQuantities: [SAVED_STUDY_MAGNETIZATION_QUANTITY],
   };
 }
 
-export function openStageResultInAnalyze(
+export interface OpenStageResultInAnalyzeOptions {
+  readonly datasetRegistry?: DerivedDatasetRegistry;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Loads the selected saved `StudyStageResult` state descriptor, topology,
+ * support, and magnetization, publishes its field reference into Analyze
+ * Studio, and enters Analyze 3D showing that exact saved state.
+ */
+export async function openStageResultInAnalyze(
   kernel: KernelApi | null | undefined,
   result: StudyStageResult,
-  stageKind?: string,
-  stageConfig?: Readonly<Record<string, unknown>> | null,
-): void {
+  options: OpenStageResultInAnalyzeOptions = {},
+): Promise<void> {
   if (!kernel) return;
-  const input = buildSavedStageResultAnalyzeInput(result, stageKind, stageConfig);
+  let activeResultFieldRef: ActiveResultFieldRef | undefined;
+  if (hasStudyResultProjectsApi(kernel.api)) {
+    try {
+      const loaded = await loadSavedStudyStageResultIntoCache(
+        kernel.api,
+        result,
+        {
+          datasetRegistry: options.datasetRegistry ?? derivedDatasetRegistry,
+          signal: options.signal,
+        },
+      );
+      activeResultFieldRef = loaded.fieldRef;
+    } catch {
+      // Fall through with the canonical studyStageResult fieldRef so Analyze 3D
+      // opens and surfaces the load error cleanly in SpatialModeViewerPane.
+    }
+  }
+  const input = buildSavedStageResultAnalyzeInput(result, {
+    activeResultFieldRef,
+  });
   if (kernel.commands?.get?.(OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID)) {
-    void kernel.commands.execute(
+    await kernel.commands.execute(
       OPEN_ANALYZE_FOR_SOURCE_COMMAND_ID,
       createCommandContext("inspector", kernel, { input }),
     );
     return;
   }
-  void openAnalyzeForSource(input, {
+  await openAnalyzeForSource(input, {
     analysisContext: kernel.analysisContext,
     layout: kernel.layout,
   });

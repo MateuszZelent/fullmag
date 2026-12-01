@@ -10,12 +10,19 @@
  *   - Strict 1:1 aspect ratio viewport box for circular nanodisks
  */
 
-import type { ActiveResultFieldPlane, ActiveResultFieldRef } from "@/kernel/analysis";
+import {
+  isSavedStudyStageResultSpatialPayload,
+  type ActiveResultFieldPlane,
+  type ActiveResultFieldRef,
+  type SavedStudyStageResultSpatialPayload,
+} from "@/kernel/analysis";
+import { savedSupportNodeIsActive } from "@/kernel/api/codecs/savedSupportCodec";
 import type {
   DecodedComplexFieldVector,
   DecodedFieldVector,
   DecodedTopology,
 } from "@/kernel/api/codecs/types";
+import { buildTopologySurfaceIndicesForElements } from "@/modules/viewport-3d/public";
 import {
   complexModeVectorFromInterleaved,
   computeModeScalarField,
@@ -33,10 +40,7 @@ import {
 import type { PhasorConvention } from "@/shared/domain/analysis/phasorConventionAdapter";
 import type { TrajectoryModeSlice2D } from "@/shared/domain/analysis/trajectoryPostprocessingApi";
 import { directionHslSrgb, isDirectionColormap } from "@/shared/visualization/directionColor";
-import {
-  getScalarColorPaletteStops,
-  scalarColorSrgb,
-} from "@/shared/visualization/scalarColorPalette";
+import { scalarColorSrgb } from "@/shared/visualization/scalarColorPalette";
 
 export type SpatialModeViewerMode = "2d" | "3d" | "compare-ab";
 export type SpatialClipAxis = "x" | "y" | "z";
@@ -556,6 +560,245 @@ export function spatialFieldFromDecodedRealVector(
   };
 }
 
+function buildMultilayerSavedStudySurface(
+  payload: SavedStudyStageResultSpatialPayload,
+  options: { readonly label?: string } = {},
+): SpatialFemSurfaceFieldData {
+  const { state, support, magnetization } = payload;
+  if (state.geometry.kind !== "fdm_multilayer") {
+    throw new Error("Expected fdm_multilayer geometry.");
+  }
+
+  // Emit 8 corner vertices + 12 triangles per active cell across all layers.
+  let activeCellCount = 0;
+  for (const layer of state.geometry.layers) {
+    const [nx, ny, nz] = layer.grid_cells;
+    const cellCount = nx * ny * nz;
+    for (let i = 0; i < cellCount; i += 1) {
+      const sampleIndex = layer.value_offset + i;
+      if (support && !savedSupportNodeIsActive(support, sampleIndex)) continue;
+      activeCellCount += 1;
+    }
+  }
+
+  const vertexCount = activeCellCount * 8;
+  const positions = new Float32Array(vertexCount * 3);
+  const triangles = new Uint32Array(activeCellCount * 36);
+  const reX = new Float64Array(vertexCount);
+  const imX = new Float64Array(vertexCount);
+  const reY = new Float64Array(vertexCount);
+  const imY = new Float64Array(vertexCount);
+  const reZ = new Float64Array(vertexCount);
+  const imZ = new Float64Array(vertexCount);
+
+  const BOX_TRIS = [
+    0, 2, 1, 0, 3, 2, // -z
+    4, 5, 6, 4, 6, 7, // +z
+    0, 1, 5, 0, 5, 4, // -y
+    2, 3, 7, 2, 7, 6, // +y
+    0, 4, 7, 0, 7, 3, // -x
+    1, 2, 6, 1, 6, 5, // +x
+  ] as const;
+
+  let cellCursor = 0;
+  for (const layer of state.geometry.layers) {
+    const [nx, ny, nz] = layer.grid_cells;
+    const [dx, dy, dz] = layer.cell_size_m;
+    const [ox, oy, oz] = layer.origin_m;
+    const cellCount = nx * ny * nz;
+    for (let i = 0; i < cellCount; i += 1) {
+      const sampleIndex = layer.value_offset + i;
+      if (support && !savedSupportNodeIsActive(support, sampleIndex)) continue;
+
+      const ix = i % nx;
+      const iy = Math.floor(i / nx) % ny;
+      const iz = Math.floor(i / (nx * ny));
+      const x0 = ox + ix * dx;
+      const x1 = x0 + dx;
+      const y0 = oy + iy * dy;
+      const y1 = y0 + dy;
+      const z0 = oz + iz * dz;
+      const z1 = z0 + dz;
+
+      const mx = magnetization[sampleIndex * 3] ?? 0;
+      const my = magnetization[sampleIndex * 3 + 1] ?? 0;
+      const mz = magnetization[sampleIndex * 3 + 2] ?? 0;
+
+      const vBase = cellCursor * 8;
+      const corners: readonly [number, number, number][] = [
+        [x0, y0, z0],
+        [x1, y0, z0],
+        [x1, y1, z0],
+        [x0, y1, z0],
+        [x0, y0, z1],
+        [x1, y0, z1],
+        [x1, y1, z1],
+        [x0, y1, z1],
+      ];
+      for (let c = 0; c < 8; c += 1) {
+        const v = vBase + c;
+        const corner = corners[c]!;
+        positions[v * 3] = corner[0];
+        positions[v * 3 + 1] = corner[1];
+        positions[v * 3 + 2] = corner[2];
+        reX[v] = mx;
+        reY[v] = my;
+        reZ[v] = mz;
+      }
+      const tBase = cellCursor * 36;
+      for (let t = 0; t < 36; t += 1) {
+        triangles[tBase + t] = vBase + BOX_TRIS[t]!;
+      }
+      cellCursor += 1;
+    }
+  }
+
+  return {
+    kind: "fem-surface",
+    positions,
+    triangles,
+    tetIndices: null,
+    vector: { reX, imX, reY, imY, reZ, imZ },
+    m0Dir: [0, 0, 1],
+    label: options.label ?? payload.label,
+  };
+}
+
+/**
+ * Converts a loaded saved `StudyStageResult` payload (state descriptor +
+ * optional FEM topology + magnetic support + validated magnetization) into a
+ * unified `SpatialModeFieldData` for Analyze 3D & 2D rendering.
+ */
+export function spatialFieldFromSavedStudyResult(
+  payload: SavedStudyStageResultSpatialPayload,
+  options: { readonly label?: string } = {},
+): SpatialModeFieldData {
+  const { state, topology, support, magnetization } = payload;
+  const label = options.label ?? payload.label;
+  const sampleCount = state.sample_count;
+
+  if (state.geometry.kind === "fem") {
+    if (!topology || topology.nodeCount <= 0) {
+      throw new Error("Saved FEM study result topology is unavailable.");
+    }
+    const n = topology.nodeCount;
+    const reX = new Float64Array(n);
+    const imX = new Float64Array(n);
+    const reY = new Float64Array(n);
+    const imY = new Float64Array(n);
+    const reZ = new Float64Array(n);
+    const imZ = new Float64Array(n);
+
+    for (let i = 0; i < n; i += 1) {
+      if (support && !savedSupportNodeIsActive(support, i)) continue;
+      reX[i] = magnetization[i * 3] ?? 0;
+      reY[i] = magnetization[i * 3 + 1] ?? 0;
+      reZ[i] = magnetization[i * 3 + 2] ?? 0;
+    }
+
+    let triangles: Uint32Array;
+    if (support && topology.cellOffsets && topology.cellNodes) {
+      const activeCells = new Set<number>();
+      const offsets = topology.cellOffsets;
+      const nodes = topology.cellNodes;
+      for (let cell = 0; cell < offsets.length - 1; cell += 1) {
+        let active = true;
+        for (let entry = offsets[cell]!; entry < offsets[cell + 1]!; entry += 1) {
+          if (!savedSupportNodeIsActive(support, nodes[entry]!)) {
+            active = false;
+            break;
+          }
+        }
+        if (active) activeCells.add(cell);
+      }
+      triangles = buildTopologySurfaceIndicesForElements(topology, activeCells);
+      if (triangles.length === 0) {
+        triangles = extractSurfaceTrianglesFromTopology(topology);
+      }
+    } else {
+      triangles = extractSurfaceTrianglesFromTopology(topology);
+    }
+
+    const tetIndices =
+      topology.cellNodes && topology.cellNodes.length >= 4
+        ? topology.cellNodes
+        : topology.indices && topology.indices.length >= 4
+          ? topology.indices
+          : null;
+
+    return {
+      kind: "fem-surface",
+      positions: topology.positions,
+      triangles,
+      tetIndices,
+      vector: { reX, imX, reY, imY, reZ, imZ },
+      m0Dir: [0, 0, 1],
+      label,
+    };
+  }
+
+  if (state.geometry.kind === "fdm_multilayer") {
+    if (state.geometry.layers.length !== 1) {
+      return buildMultilayerSavedStudySurface(payload, { label });
+    }
+    const layer = state.geometry.layers[0]!;
+    const [nx, ny, nz] = layer.grid_cells;
+    const [dx, dy, dz] = layer.cell_size_m;
+    const [ox, oy, oz] = layer.origin_m;
+    const count = nx * ny * nz;
+    const reX = new Float64Array(count);
+    const imX = new Float64Array(count);
+    const reY = new Float64Array(count);
+    const imY = new Float64Array(count);
+    const reZ = new Float64Array(count);
+    const imZ = new Float64Array(count);
+    for (let i = 0; i < count; i += 1) {
+      const sampleIndex = layer.value_offset + i;
+      if (support && !savedSupportNodeIsActive(support, sampleIndex)) continue;
+      reX[i] = magnetization[sampleIndex * 3] ?? 0;
+      reY[i] = magnetization[sampleIndex * 3 + 1] ?? 0;
+      reZ[i] = magnetization[sampleIndex * 3 + 2] ?? 0;
+    }
+    return {
+      kind: "fdm-grid",
+      nx,
+      ny,
+      nz,
+      bounds: [ox, ox + nx * dx, oy, oy + ny * dy, oz, oz + nz * dz],
+      vector: { reX, imX, reY, imY, reZ, imZ },
+      m0Dir: [0, 0, 1],
+      label,
+    };
+  }
+
+  const [nx, ny, nz] = state.geometry.grid_cells;
+  const [dx, dy, dz] = state.geometry.cell_size_m;
+  const [ox, oy, oz] = state.geometry.origin_m;
+  const reX = new Float64Array(sampleCount);
+  const imX = new Float64Array(sampleCount);
+  const reY = new Float64Array(sampleCount);
+  const imY = new Float64Array(sampleCount);
+  const reZ = new Float64Array(sampleCount);
+  const imZ = new Float64Array(sampleCount);
+  for (let i = 0; i < sampleCount; i += 1) {
+    if (support && !savedSupportNodeIsActive(support, i)) continue;
+    reX[i] = magnetization[i * 3] ?? 0;
+    reY[i] = magnetization[i * 3 + 1] ?? 0;
+    reZ[i] = magnetization[i * 3 + 2] ?? 0;
+  }
+
+  return {
+    kind: "fdm-grid",
+    nx,
+    ny,
+    nz,
+    bounds: [ox, ox + nx * dx, oy, oy + ny * dy, oz, oz + nz * dz],
+    vector: { reX, imX, reY, imY, reZ, imZ },
+    m0Dir: [0, 0, 1],
+    label,
+  };
+}
+
 function isTrajectoryModeSlice2D(value: unknown): value is TrajectoryModeSlice2D {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Record<string, unknown>;
@@ -586,6 +829,9 @@ export function resolveSpatialFieldDataFromPayload(
   ref?: ActiveResultFieldRef | null,
 ): SpatialModeFieldData | null {
   if (payload && typeof payload === "object") {
+    if (isSavedStudyStageResultSpatialPayload(payload)) {
+      return spatialFieldFromSavedStudyResult(payload, { label: ref?.label });
+    }
     const obj = payload as Record<string, unknown>;
     if (obj.kind === "fdm-grid" || obj.kind === "fem-surface") {
       return payload as SpatialModeFieldData;
@@ -838,30 +1084,16 @@ export function sampleModeColorRgb(
   backdropRgb: readonly [number, number, number] = DEFAULT_SPATIAL_THEME_COLORS.backdropRgb,
 ): [number, number, number] {
   const clamped = Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 0.5;
-  let r: number;
-  let g: number;
-  let b: number;
+  const [sr, sg, sb] = scalarColorSrgb(clamped, colormap);
+  let r = sr * 255;
+  let g = sg * 255;
+  let b = sb * 255;
 
-  if (colormap === "twilight") {
-    const stops = getScalarColorPaletteStops("twilight");
-    const scaled = clamped * (stops.length - 1);
-    const idx = Math.min(Math.floor(scaled), stops.length - 2);
-    const frac = scaled - idx;
-    const s0 = stops[idx]!;
-    const s1 = stops[idx + 1]!;
-    r = (s0[0] + (s1[0] - s0[0]) * frac) * 255;
-    g = (s0[1] + (s1[1] - s0[1]) * frac) * 255;
-    b = (s0[2] + (s1[2] - s0[2]) * frac) * 255;
-
+  if (colormap.trim().toLowerCase() === "twilight") {
     const mask = Number.isFinite(amplitudeMask) ? Math.max(0, Math.min(1, amplitudeMask)) : 1;
     r = backdropRgb[0] + mask * (r - backdropRgb[0]);
     g = backdropRgb[1] + mask * (g - backdropRgb[1]);
     b = backdropRgb[2] + mask * (b - backdropRgb[2]);
-  } else {
-    const [sr, sg, sb] = scalarColorSrgb(clamped, colormap);
-    r = sr * 255;
-    g = sg * 255;
-    b = sb * 255;
   }
 
   return [

@@ -485,11 +485,9 @@ function EigenmodesStageInspectorPanelView({
                   )}
                   onPreviewResult={
                     kernel
-                      ? (result) =>
-                          openStageResultInAnalyze(kernel, result, "eigenmodes", {
-                            calculation_mode: draft.calculationMode,
-                            k_sampling: { kind: draft.kSamplingMode },
-                          })
+                      ? (result) => {
+                          void openStageResultInAnalyze(kernel, result);
+                        }
                       : undefined
                   }
                   sceneRevision={sceneRevision}

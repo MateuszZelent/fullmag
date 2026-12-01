@@ -22,6 +22,7 @@ import {
   renderModeDifferenceToCanvas,
   renderSpatialMode2DToCanvas,
   renderSpatialMode3DToCanvas,
+  resolveSpatialFieldDataFromPayload,
   sampleModeColorRgb,
   spatialFieldFromDecodedComplex,
   spatialRegularGridFromModeSlice2D,
@@ -376,5 +377,69 @@ describe("SpatialModeViewerPane pure Canvas2D model & contracts (Review Focus #4
     unsub();
     clock.clearLivePhase(0);
     expect(framesDrawn).toBe(3);
+  });
+
+  it("resolves saved StudyStageResult FDM and FEM payloads with support masking for Analyze 3D", () => {
+    const fdmPayload = {
+      kind: "saved-study-stage-result" as const,
+      label: "relax-1 · case-0 · step 12",
+      topology: null,
+      support: { nodeCount: 2, bits: new Uint8Array([0b01]) },
+      magnetization: new Float64Array([0, 0, 1, 0, 1, 0]),
+      state: {
+        project_id: "p1",
+        artifact_id: "a1",
+        artifact_sha256: "a".repeat(64),
+        source: {
+          run_id: "r1",
+          task_id: "t1",
+          step_id: "relax-1",
+          case_id: "case-0",
+          attempt_id: "att-1",
+          ownership_epoch: 1,
+        },
+        domain_generation_id: "b".repeat(64),
+        topology_fingerprint: "c".repeat(64),
+        step: 12,
+        time_s: 1e-9,
+        sample_count: 2,
+        support_available: true,
+        geometry: {
+          kind: "fdm" as const,
+          grid_cells: [2, 1, 1] as [number, number, number],
+          cell_size_m: [5e-9, 5e-9, 5e-9] as [number, number, number],
+          origin_m: [0, 0, 0] as [number, number, number],
+        },
+      },
+    };
+    const fdmField = resolveSpatialFieldDataFromPayload(fdmPayload);
+    expect(fdmField?.kind).toBe("fdm-grid");
+    if (fdmField?.kind === "fdm-grid") {
+      expect(fdmField.bounds).toEqual([0, 10e-9, 0, 5e-9, 0, 5e-9]);
+      expect(fdmField.vector.reZ[0]).toBe(1);
+      // Inactive cell masked out by saved support bitmask
+      expect(fdmField.vector.reY[1]).toBe(0);
+    }
+
+    const { topology } = makeFemCubeMesh();
+    const femPayload = {
+      kind: "saved-study-stage-result" as const,
+      label: "relax-fem · case-0 · step 7",
+      topology,
+      support: { nodeCount: 8, bits: new Uint8Array([0xff]) },
+      magnetization: new Float64Array(8 * 3).fill(0.5),
+      state: {
+        ...fdmPayload.state,
+        step: 7,
+        sample_count: 8,
+        geometry: { kind: "fem" as const, node_count: 8, element_count: 1 },
+      },
+    };
+    const femField = resolveSpatialFieldDataFromPayload(femPayload);
+    expect(femField?.kind).toBe("fem-surface");
+    if (femField?.kind === "fem-surface") {
+      expect(femField.triangles.length).toBe(36);
+      expect(femField.vector.reX[0]).toBe(0.5);
+    }
   });
 });

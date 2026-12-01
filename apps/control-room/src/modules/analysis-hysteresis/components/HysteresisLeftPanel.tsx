@@ -21,13 +21,14 @@ import {
   formatFieldWithUnit,
   formatMomentValue,
   getHysteresisPointYValue,
-  hysteresisViewStore,
   resolveHysteresisTargetFromSource,
+  resolvePreferredStageIdForSource,
   selectHysteresisPointIntoContext,
   type HysteresisStageOption,
   type HysteresisViewMode,
   type HysteresisViewStore,
 } from "../hysteresisAnalysisModel";
+import { useActiveHysteresisViewStore } from "./useActiveHysteresisViewStore";
 
 export interface HysteresisLeftPanelProps extends AnalyzeModulePanelProps {
   readonly store?: AnalysisContextStore;
@@ -44,8 +45,9 @@ const BRANCH_PILLS: readonly { readonly id: HysteresisViewMode; readonly label: 
 
 export function HysteresisLeftPanel({
   store = analysisContextStore,
-  viewStore = hysteresisViewStore,
+  viewStore: explicitViewStore,
 }: HysteresisLeftPanelProps) {
+  const viewStore = useActiveHysteresisViewStore(explicitViewStore);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource, { store });
   const focus = useAnalysisContextSelector((s) => s.focus, { store });
 
@@ -82,8 +84,15 @@ export function HysteresisLeftPanel({
         if (cancelled) return;
         const discovered = discoverHysteresisStagesFromDatasets(datasets);
         setStagesState({ sourceId: activeSource.id, stages: discovered });
-        if (discovered.length > 0 && !viewStore.get().stageId) {
-          viewStore.patch({ stageId: discovered[0]?.stageId ?? null });
+        const existingStageId = resolvePreferredStageIdForSource(
+          viewStore.get(),
+          activeSource,
+        );
+        if (discovered.length > 0 && !existingStageId && !focus?.stageId?.trim()) {
+          viewStore.patch({
+            stageId: discovered[0]?.stageId ?? null,
+            stageSourceId: activeSource.id,
+          });
         }
       })
       .catch(() => {
@@ -93,11 +102,16 @@ export function HysteresisLeftPanel({
       cancelled = true;
       controller.abort();
     };
-  }, [activeSource, viewStore]);
+  }, [activeSource, focus?.stageId, viewStore]);
+
+  const preferredStageId = useMemo(
+    () => resolvePreferredStageIdForSource(settings, activeSource),
+    [activeSource, settings],
+  );
 
   const target = useMemo(
-    () => resolveHysteresisTargetFromSource(activeSource, focus, settings.stageId),
-    [activeSource, focus, settings.stageId],
+    () => resolveHysteresisTargetFromSource(activeSource, focus, preferredStageId),
+    [activeSource, focus, preferredStageId],
   );
 
   const points = useMemo(() => stageData?.points ?? [], [stageData?.points]);
@@ -155,7 +169,7 @@ export function HysteresisLeftPanel({
             <span className="text-[11px] text-[var(--fm-text-muted)]">Hysteresis Stage</span>
             <div className="flex flex-wrap gap-1" role="toolbar" aria-label="Hysteresis stages">
               {stages.map((stage) => {
-                const pressed = (settings.stageId ?? target?.stageId) === stage.stageId;
+                const pressed = (preferredStageId ?? target?.stageId) === stage.stageId;
                 return (
                   <button
                     key={stage.stageId}
@@ -167,7 +181,13 @@ export function HysteresisLeftPanel({
                         : "border-[var(--fm-border-default)] bg-[var(--fm-bg-surface)] text-[var(--fm-text-secondary)]",
                     )}
                     type="button"
-                    onClick={() => viewStore.patch({ stageId: stage.stageId, activePointId: null })}
+                    onClick={() =>
+                      viewStore.patch({
+                        stageId: stage.stageId,
+                        stageSourceId: activeSource?.id ?? null,
+                        activePointId: null,
+                      })
+                    }
                   >
                     {stage.label}
                   </button>

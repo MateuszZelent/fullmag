@@ -766,14 +766,12 @@ export function FooterDiagnosticsView({
                         : "Auto-scroll paused; click to jump to latest"
                     }
                     onClick={() => {
-                      setAutoScroll((current) => {
-                        const next = !current;
-                        if (next && logScrollRef.current) {
-                          logScrollRef.current.scrollTop =
-                            logScrollRef.current.scrollHeight;
-                        }
-                        return next;
-                      });
+                      const next = !autoScroll;
+                      setAutoScroll(next);
+                      if (next && logScrollRef.current) {
+                        logScrollRef.current.scrollTop =
+                          logScrollRef.current.scrollHeight;
+                      }
                     }}
                   >
                     <ArrowDownToLine size={12} aria-hidden="true" />

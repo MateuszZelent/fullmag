@@ -61,4 +61,22 @@ describe("PlanarColorLegend", () => {
     expect(html).toContain('data-interactive="true"');
     expect(html).not.toContain("unit unknown");
   });
+
+  it("renders cyclic twilight stops in the legend gradient instead of falling back to viridis", () => {
+    const html = renderToStaticMarkup(
+      <PlanarColorLegend
+        colormap="twilight"
+        component="z"
+        legendUnit="rad"
+        probeScale={1}
+        quantityId="m"
+        range={{ min: -Math.PI, max: Math.PI }}
+      />,
+    );
+
+    expect(html).toContain('data-colormap="twilight"');
+    expect(html).toContain("rgb(47, 20, 54)");
+    expect(html).toContain("rgb(226, 217, 226)");
+    expect(html).not.toContain("rgb(68, 1, 84)");
+  });
 });

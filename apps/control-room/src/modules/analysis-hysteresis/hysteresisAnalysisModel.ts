@@ -10,6 +10,7 @@ import type {
   FolderBatchOverlayBundlePayload,
 } from "@/kernel/analysis";
 import { analysisContextStore } from "@/kernel/analysis";
+import { analyzeSessionTabs } from "@/kernel/layout/analyzeSessionTabs";
 import type {
   HysteresisBranchesResource,
   HysteresisBranchSchema,
@@ -139,6 +140,8 @@ export interface HysteresisCompareDeltaRow {
 
 export interface HysteresisViewSettings {
   readonly stageId: string | null;
+  /** Source ID that `stageId` was explicitly selected for (prevents stale cross-source bleed). */
+  readonly stageSourceId: string | null;
   readonly viewMode: HysteresisViewMode;
   readonly yAxisKey: YAxisKey;
   readonly fieldUnit: HysteresisFieldUnit;
@@ -180,6 +183,7 @@ export const DEFAULT_HYSTERESIS_MARKER_VISIBILITY: HysteresisMarkerVisibility = 
 
 export const DEFAULT_HYSTERESIS_VIEW_SETTINGS: HysteresisViewSettings = {
   stageId: null,
+  stageSourceId: null,
   viewMode: "full",
   yAxisKey: "m_parallel",
   fieldUnit: "mT",
@@ -299,6 +303,75 @@ export class HysteresisViewStore {
 }
 
 export const hysteresisViewStore = new HysteresisViewStore();
+
+const tabHysteresisViewStores = new Map<string, HysteresisViewStore>();
+let tabCleanupUnsubscribe: (() => void) | null = null;
+
+function ensureTabStoreCleanupSubscribed(): void {
+  if (tabCleanupUnsubscribe) return;
+  tabCleanupUnsubscribe = analyzeSessionTabs.subscribe(() => {
+    const openTabIds = new Set(
+      analyzeSessionTabs.getSnapshot().tabs.map((tab) => tab.id),
+    );
+    for (const tabId of tabHysteresisViewStores.keys()) {
+      if (!openTabIds.has(tabId)) {
+        tabHysteresisViewStores.delete(tabId);
+      }
+    }
+  });
+}
+
+/**
+ * Returns the isolated `HysteresisViewStore` bound to an independent Analyze
+ * session tab (`analyze-*`), or the default live-session store when `tabId` is
+ * `null`. Ensures switching between Analyze tabs never leaks stage selection,
+ * active point, or display settings across tabs.
+ */
+export function getHysteresisViewStoreForTab(
+  tabId: string | null,
+): HysteresisViewStore {
+  if (!tabId) return hysteresisViewStore;
+  ensureTabStoreCleanupSubscribed();
+  let store = tabHysteresisViewStores.get(tabId);
+  if (!store) {
+    store = new HysteresisViewStore();
+    tabHysteresisViewStores.set(tabId, store);
+  }
+  return store;
+}
+
+/** Returns the `HysteresisViewStore` for whichever Analyze tab (or live session) is currently active. */
+export function getActiveHysteresisViewStore(): HysteresisViewStore {
+  return getHysteresisViewStoreForTab(analyzeSessionTabs.getSnapshot().activeTabId);
+}
+
+/** Clears per-tab hysteresis stores and resets the default live store (for unit tests). */
+export function resetHysteresisTabStoresForTests(): void {
+  tabCleanupUnsubscribe?.();
+  tabCleanupUnsubscribe = null;
+  tabHysteresisViewStores.clear();
+  hysteresisViewStore.reset();
+}
+
+/**
+ * Resolves the effective user-selected stage ID for `source`, ignoring any
+ * `stageId` that belonged to a different `AnalysisSource`.
+ */
+export function resolvePreferredStageIdForSource(
+  settings: Pick<HysteresisViewSettings, "stageId" | "stageSourceId">,
+  source: AnalysisSource | null,
+): string | null {
+  const stageId = settings.stageId?.trim() || null;
+  if (!stageId) return null;
+  if (
+    settings.stageSourceId &&
+    source &&
+    settings.stageSourceId !== source.id
+  ) {
+    return null;
+  }
+  return stageId;
+}
 
 export function convertFieldFromMt(
   fieldMt: number,
@@ -590,7 +663,7 @@ export function selectHysteresisPointIntoContext({
   settings,
   revision,
   store = analysisContextStore,
-  viewStore = hysteresisViewStore,
+  viewStore = getActiveHysteresisViewStore(),
 }: {
   readonly point: HysteresisPointSchema;
   readonly source: AnalysisSource;

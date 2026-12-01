@@ -761,7 +761,9 @@ function RelaxStageInspectorPanelView({
                   )}
                   onPreviewResult={
                     kernel
-                      ? (result) => openStageResultInAnalyze(kernel, result, "relax")
+                      ? (result) => {
+                          void openStageResultInAnalyze(kernel, result);
+                        }
                       : undefined
                   }
                   sceneRevision={sceneRevision}

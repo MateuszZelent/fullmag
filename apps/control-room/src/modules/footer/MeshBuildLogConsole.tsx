@@ -109,13 +109,11 @@ export function MeshBuildLogConsole({ rows }: { rows: MeshJobsLogRow[] }) {
   };
 
   const toggleAutoScroll = () => {
-    setAutoScrollPaused((paused) => {
-      const nextPaused = !paused;
-      if (!nextPaused && logRef.current) {
-        logRef.current.scrollTop = logRef.current.scrollHeight;
-      }
-      return nextPaused;
-    });
+    const nextPaused = !autoScrollPaused;
+    setAutoScrollPaused(nextPaused);
+    if (!nextPaused && logRef.current) {
+      logRef.current.scrollTop = logRef.current.scrollHeight;
+    }
   };
 
   return (

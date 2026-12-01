@@ -61,9 +61,9 @@ import {
   formatFieldWithUnit,
   formatMomentValue,
   getHysteresisPointYValue,
-  hysteresisViewStore,
   loadSessionlessHysteresisStage,
   resolveHysteresisTargetFromSource,
+  resolvePreferredStageIdForSource,
   selectHysteresisPointIntoContext,
   type ArchivedTraceMode,
   type HysteresisFieldUnit,
@@ -73,6 +73,7 @@ import {
   type HysteresisViewMode,
   type HysteresisViewStore,
 } from "../hysteresisAnalysisModel";
+import { useActiveHysteresisViewStore } from "./useActiveHysteresisViewStore";
 
 export interface HysteresisCenterWorkspaceProps extends AnalyzeModuleWorkspaceProps {
   readonly store?: AnalysisContextStore;
@@ -86,12 +87,13 @@ export interface HysteresisCenterWorkspaceProps extends AnalyzeModuleWorkspacePr
 export function HysteresisCenterWorkspace({
   splitMode,
   store = analysisContextStore,
-  viewStore = hysteresisViewStore,
+  viewStore: explicitViewStore,
   client,
   loadDeps,
   initialStageData,
   initialArchivedTable = null,
 }: HysteresisCenterWorkspaceProps) {
+  const viewStore = useActiveHysteresisViewStore(explicitViewStore);
   const kernel = useContext(KernelContext);
   const activeSource = useAnalysisContextSelector((s) => s.activeSource, { store });
   const pinnedCompareSources = useAnalysisContextSelector((s) => s.pinnedCompareSources, { store });
@@ -118,9 +120,13 @@ export function HysteresisCenterWorkspace({
   } | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
 
+  const preferredStageId = useMemo(
+    () => resolvePreferredStageIdForSource(settings, activeSource),
+    [activeSource, settings],
+  );
   const target = useMemo(
-    () => resolveHysteresisTargetFromSource(activeSource, focus, settings.stageId),
-    [activeSource, focus, settings.stageId],
+    () => resolveHysteresisTargetFromSource(activeSource, focus, preferredStageId),
+    [activeSource, focus, preferredStageId],
   );
   const targetKey = target
     ? `${target.sourceId}:${target.runId}:${target.folderPath ?? ""}:${target.stageId}:${reloadToken}`
@@ -191,20 +197,20 @@ export function HysteresisCenterWorkspace({
     };
   }, [effectiveLoadDeps, initialStageData, target, targetKey, viewStore]);
 
-  const compareTargets = useMemo(
-    () =>
-      pinnedCompareSources
-        .filter((src) => src.id !== activeSource?.id)
-        .map((src) => ({
-          source: src,
-          target: resolveHysteresisTargetFromSource(src, null, settings.stageId),
-        }))
-        .filter(
-          (item): item is { source: typeof item.source; target: NonNullable<typeof item.target> } =>
-            item.target !== null,
-        ),
-    [activeSource?.id, pinnedCompareSources, settings.stageId],
-  );
+  const compareTargets = useMemo(() => {
+    const items: Array<{
+      readonly source: (typeof pinnedCompareSources)[number];
+      readonly target: NonNullable<ReturnType<typeof resolveHysteresisTargetFromSource>>;
+    }> = [];
+    for (const src of pinnedCompareSources) {
+      if (src.id === activeSource?.id) continue;
+      const compareTarget = resolveHysteresisTargetFromSource(src, null, preferredStageId);
+      if (compareTarget) {
+        items.push({ source: src, target: compareTarget });
+      }
+    }
+    return items;
+  }, [activeSource?.id, pinnedCompareSources, preferredStageId]);
   const compareKey = useMemo(
     () =>
       compareTargets

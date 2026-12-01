@@ -44,53 +44,56 @@ import {
   formatFieldWithUnit,
   formatMomentValue,
   generateHysteresisPythonScript,
-  hysteresisViewStore,
   resolveHysteresisTargetFromSource,
+  resolvePreferredStageIdForSource,
   selectHysteresisPointIntoContext,
   type HysteresisFieldUnit,
   type HysteresisMarkerVisibility,
   type HysteresisViewMode,
+  type HysteresisViewStore,
 } from "../hysteresisAnalysisModel";
+import { useActiveHysteresisViewStore } from "./useActiveHysteresisViewStore";
 
-function useHysteresisViewSettings() {
+const MARKER_TOGGLES: readonly {
+  readonly key: keyof HysteresisMarkerVisibility;
+  readonly label: string;
+}[] = [
+  { key: "coercivity", label: "Coercivity (Hc±)" },
+  { key: "remanence", label: "Remanence (Mr±)" },
+  { key: "saturation", label: "Saturation (Hsat)" },
+  { key: "switching", label: "Switching candidates" },
+  { key: "reversals", label: "Reversal fields" },
+  { key: "adaptive", label: "Adaptive refinement" },
+];
+
+function useHysteresisViewSettings(viewStore: HysteresisViewStore) {
   return useSyncExternalStore(
-    useCallback((cb) => hysteresisViewStore.subscribe(cb), []),
-    useCallback(() => hysteresisViewStore.get(), []),
-    useCallback(() => hysteresisViewStore.get(), []),
+    useCallback((cb) => viewStore.subscribe(cb), [viewStore]),
+    useCallback(() => viewStore.get(), [viewStore]),
+    useCallback(() => viewStore.get(), [viewStore]),
   );
 }
 
-function useHysteresisStageData() {
+function useHysteresisStageData(viewStore: HysteresisViewStore) {
   return useSyncExternalStore(
-    useCallback((cb) => hysteresisViewStore.subscribe(cb), []),
-    useCallback(() => hysteresisViewStore.getStageData(), []),
-    useCallback(() => hysteresisViewStore.getStageData(), []),
+    useCallback((cb) => viewStore.subscribe(cb), [viewStore]),
+    useCallback(() => viewStore.getStageData(), [viewStore]),
+    useCallback(() => viewStore.getStageData(), [viewStore]),
   );
 }
 
-function useHysteresisOverlays() {
+function useHysteresisOverlays(viewStore: HysteresisViewStore) {
   return useSyncExternalStore(
-    useCallback((cb) => hysteresisViewStore.subscribe(cb), []),
-    useCallback(() => hysteresisViewStore.getOverlays(), []),
-    useCallback(() => hysteresisViewStore.getOverlays(), []),
+    useCallback((cb) => viewStore.subscribe(cb), [viewStore]),
+    useCallback(() => viewStore.getOverlays(), [viewStore]),
+    useCallback(() => viewStore.getOverlays(), [viewStore]),
   );
 }
 
 function LoopAndBranchesToolPanel(_props: AnalyzeModulePanelProps) {
-  const settings = useHysteresisViewSettings();
-  const stageData = useHysteresisStageData();
-
-  const markerToggles: readonly {
-    readonly key: keyof HysteresisMarkerVisibility;
-    readonly label: string;
-  }[] = [
-    { key: "coercivity", label: "Coercivity (Hc±)" },
-    { key: "remanence", label: "Remanence (Mr±)" },
-    { key: "saturation", label: "Saturation (Hsat)" },
-    { key: "switching", label: "Switching candidates" },
-    { key: "reversals", label: "Reversal fields" },
-    { key: "adaptive", label: "Adaptive refinement" },
-  ];
+  const viewStore = useActiveHysteresisViewStore();
+  const settings = useHysteresisViewSettings(viewStore);
+  const stageData = useHysteresisStageData(viewStore);
 
   return (
     <section
@@ -107,7 +110,7 @@ function LoopAndBranchesToolPanel(_props: AnalyzeModulePanelProps) {
           <Select
             value={settings.viewMode}
             onValueChange={(value) =>
-              hysteresisViewStore.patch({ viewMode: value as HysteresisViewMode })
+              viewStore.patch({ viewMode: value as HysteresisViewMode })
             }
           >
             <SelectTrigger aria-label="Branch display mode" density="compact">
@@ -130,7 +133,7 @@ function LoopAndBranchesToolPanel(_props: AnalyzeModulePanelProps) {
           <Select
             value={settings.yAxisKey}
             onValueChange={(value) =>
-              hysteresisViewStore.patch({ yAxisKey: value as YAxisKey })
+              viewStore.patch({ yAxisKey: value as YAxisKey })
             }
           >
             <SelectTrigger aria-label="Y-axis magnetization" density="compact">
@@ -157,7 +160,7 @@ function LoopAndBranchesToolPanel(_props: AnalyzeModulePanelProps) {
               { value: "kA/m", label: "kA/m (H)" },
             ]}
             value={settings.fieldUnit}
-            onValueChange={(unit) => hysteresisViewStore.patch({ fieldUnit: unit })}
+            onValueChange={(unit) => viewStore.patch({ fieldUnit: unit })}
           />
         </div>
       </div>
@@ -166,7 +169,7 @@ function LoopAndBranchesToolPanel(_props: AnalyzeModulePanelProps) {
         <span className="text-fm-xs font-medium text-[var(--fm-text-secondary)]">
           Metric Markers
         </span>
-        {markerToggles.map((item) => (
+        {MARKER_TOGGLES.map((item) => (
           <div
             key={item.key}
             className="flex items-center justify-between gap-2 text-fm-xs"
@@ -175,7 +178,7 @@ function LoopAndBranchesToolPanel(_props: AnalyzeModulePanelProps) {
             <Switch
               aria-label={item.label}
               checked={settings.markerVisibility[item.key]}
-              onCheckedChange={() => hysteresisViewStore.toggleMarker(item.key)}
+              onCheckedChange={() => viewStore.toggleMarker(item.key)}
             />
           </div>
         ))}
@@ -213,16 +216,17 @@ function LoopAndBranchesToolPanel(_props: AnalyzeModulePanelProps) {
 }
 
 function FieldStateToolPanel(_props: AnalyzeModulePanelProps) {
+  const viewStore = useActiveHysteresisViewStore();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const splitMode = useAnalysisContextSelector((s) => s.splitMode);
   const activeResultFieldRef = useAnalysisContextSelector((s) => s.activeResultFieldRef);
-  const settings = useHysteresisViewSettings();
-  const stageData = useHysteresisStageData();
+  const settings = useHysteresisViewSettings(viewStore);
+  const stageData = useHysteresisStageData(viewStore);
 
   const syncFieldSettings = useCallback(
     (patch: Partial<typeof settings>) => {
-      hysteresisViewStore.patch(patch);
-      const nextSettings = hysteresisViewStore.get();
+      viewStore.patch(patch);
+      const nextSettings = viewStore.get();
       if (!activeSource || !stageData) return;
       const selectedPoint =
         stageData.points.find((p) => p.point_id === nextSettings.activePointId) ??
@@ -235,9 +239,10 @@ function FieldStateToolPanel(_props: AnalyzeModulePanelProps) {
         stageId: stageData.stageId,
         settings: nextSettings,
         revision: stageData.revision,
+        viewStore,
       });
     },
-    [activeSource, stageData],
+    [activeSource, stageData, viewStore],
   );
 
   return (
@@ -263,7 +268,10 @@ function FieldStateToolPanel(_props: AnalyzeModulePanelProps) {
             { value: "split-3d", label: "+ 3D" },
           ]}
           value={splitMode === "compare-ab" ? "split-2d" : splitMode}
-          onValueChange={(next) => analysisContextStore.setSplitMode(next)}
+          onValueChange={(next) => {
+            analysisContextStore.setViewSurface("charts");
+            analysisContextStore.setSplitMode(next);
+          }}
         />
       </div>
 
@@ -367,10 +375,11 @@ function FieldStateToolPanel(_props: AnalyzeModulePanelProps) {
 }
 
 function CompareRunsToolPanel(_props: AnalyzeModulePanelProps) {
+  const viewStore = useActiveHysteresisViewStore();
   const pinnedCompareSources = useAnalysisContextSelector((s) => s.pinnedCompareSources);
-  const settings = useHysteresisViewSettings();
-  const stageData = useHysteresisStageData();
-  const overlays = useHysteresisOverlays();
+  const settings = useHysteresisViewSettings(viewStore);
+  const stageData = useHysteresisStageData(viewStore);
+  const overlays = useHysteresisOverlays(viewStore);
 
   const rows = useMemo(
     () =>
@@ -417,7 +426,7 @@ function CompareRunsToolPanel(_props: AnalyzeModulePanelProps) {
                     aria-pressed={row.visible}
                     size="sm"
                     variant="ghost"
-                    onClick={() => hysteresisViewStore.toggleCompareVisibility(row.sourceId)}
+                    onClick={() => viewStore.toggleCompareVisibility(row.sourceId)}
                   >
                     {row.visible ? (
                       <Eye aria-hidden="true" className="h-3.5 w-3.5" />
@@ -469,15 +478,21 @@ function CompareRunsToolPanel(_props: AnalyzeModulePanelProps) {
 }
 
 function ExportAndPythonToolPanel(_props: AnalyzeModulePanelProps) {
+  const viewStore = useActiveHysteresisViewStore();
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const focus = useAnalysisContextSelector((s) => s.focus);
-  const settings = useHysteresisViewSettings();
-  const stageData = useHysteresisStageData();
+  const settings = useHysteresisViewSettings(viewStore);
+  const stageData = useHysteresisStageData(viewStore);
   const [copied, setCopied] = useState<"csv" | "json" | "python" | null>(null);
 
+  const preferredStageId = useMemo(
+    () => resolvePreferredStageIdForSource(settings, activeSource),
+    [activeSource, settings],
+  );
+
   const target = useMemo(
-    () => resolveHysteresisTargetFromSource(activeSource, focus, settings.stageId),
-    [activeSource, focus, settings.stageId],
+    () => resolveHysteresisTargetFromSource(activeSource, focus, preferredStageId),
+    [activeSource, focus, preferredStageId],
   );
 
   const pythonScript = useMemo(

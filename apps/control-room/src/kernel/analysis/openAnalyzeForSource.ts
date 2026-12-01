@@ -273,6 +273,12 @@ export async function openAnalyzeForSource(
     ...(input.viewSurface !== undefined ? { viewSurface: input.viewSurface } : {}),
     ...(input.splitMode !== undefined ? { splitMode: input.splitMode } : {}),
     ...(input.rightToolId !== undefined ? { rightToolId: input.rightToolId } : {}),
+    ...(input.activeResultFieldRef !== undefined
+      ? { activeResultFieldRef: input.activeResultFieldRef }
+      : {}),
+    ...(input.availableSpatialQuantities !== undefined
+      ? { availableSpatialQuantities: input.availableSpatialQuantities }
+      : {}),
   });
 
   if (deps.layout) {

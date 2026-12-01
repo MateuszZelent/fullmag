@@ -85,6 +85,8 @@ export interface ApplyOpenTargetInput {
   readonly viewSurface?: AnalyzeViewSurface;
   readonly splitMode?: AnalyzeSplitMode;
   readonly rightToolId?: string;
+  readonly activeResultFieldRef?: ActiveResultFieldRef | null;
+  readonly availableSpatialQuantities?: readonly AnalyzeSpatialQuantityOption[];
 }
 
 type AnalysisContextListener = () => void;
@@ -403,6 +405,29 @@ export class AnalysisContextStore {
           }
         : this.state.activeRightToolIdByModule;
 
+    const nextActiveFieldRef =
+      input.activeResultFieldRef !== undefined
+        ? input.activeResultFieldRef
+        : sourceChanged
+          ? null
+          : this.state.activeResultFieldRef;
+    const nextQuantities =
+      input.availableSpatialQuantities !== undefined
+        ? [...input.availableSpatialQuantities]
+        : sourceChanged
+          ? []
+          : this.state.availableSpatialQuantities;
+    const currentSelectedQty = this.state.spatialVisualization.selectedQuantityId;
+    const nextSelectedQty =
+      input.availableSpatialQuantities !== undefined
+        ? currentSelectedQty !== null &&
+          nextQuantities.some((q) => q.id === currentSelectedQty)
+          ? currentSelectedQty
+          : (nextQuantities[0]?.id ?? null)
+        : sourceChanged
+          ? null
+          : currentSelectedQty;
+
     this.commit({
       ...this.state,
       activeSource: input.source,
@@ -422,9 +447,14 @@ export class AnalysisContextStore {
             ? null
             : this.state.focus,
       activeRightToolIdByModule: nextRightTools,
-      ...(sourceChanged
+      activeResultFieldRef: nextActiveFieldRef,
+      availableSpatialQuantities: nextQuantities,
+      spatialVisualization: {
+        ...this.state.spatialVisualization,
+        selectedQuantityId: nextSelectedQty,
+      },
+      ...(sourceChanged || input.activeResultFieldRef !== undefined
         ? {
-            activeResultFieldRef: null,
             secondaryResultFieldRef: null,
             analyticOnlyNotice: false,
             analyticOnlyNoticeMessage: null,

@@ -131,3 +131,16 @@ export {
   type OpenAnalyzeForSourceOutcome,
   type StageAnalyzeTarget,
 } from "./openAnalyzeForSource";
+
+export {
+  buildSavedStudyStageResultFieldRef,
+  hasStudyResultProjectsApi,
+  isSavedStudyStageResultSpatialPayload,
+  loadSavedStudyStageResultIntoCache,
+  SAVED_STUDY_MAGNETIZATION_QUANTITY,
+  savedStudyStageResultIdentityKey,
+  savedStudyStageResultPayloadLeaseId,
+  type LoadedSavedStudyStageResult,
+  type LoadSavedStudyStageResultOptions,
+  type SavedStudyStageResultSpatialPayload,
+} from "./savedStudyStageResultField";

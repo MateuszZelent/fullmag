@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useContext, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type FormEvent } from "react";
 import {
   ArrowUp,
   Clock,
@@ -57,12 +57,18 @@ interface TauriWindowLike {
   };
 }
 
+const NOOP_SUBSCRIBE = () => () => {};
+const SERVER_FALSE = () => false;
+
 function getTauriInvoke():
   | (<T>(cmd: string, args?: Record<string, unknown>) => Promise<T>)
   | null {
-  if (typeof window === "undefined") return null;
-  const invoke = (window as unknown as TauriWindowLike).__TAURI__?.core?.invoke;
+  const invoke = (globalThis as unknown as TauriWindowLike).__TAURI__?.core?.invoke;
   return typeof invoke === "function" ? invoke : null;
+}
+
+function getClientHasTauriInvoke(): boolean {
+  return getTauriInvoke() !== null;
 }
 
 export interface DirectoryBrowserDialogProps {
@@ -128,7 +134,11 @@ export function DirectoryBrowserDialog({
     loadRecentFoldersFromStorage(),
   );
 
-  const tauriInvoke = useMemo(() => getTauriInvoke(), []);
+  const hasNativeTauriPicker = useSyncExternalStore(
+    NOOP_SUBSCRIBE,
+    getClientHasTauriInvoke,
+    SERVER_FALSE,
+  );
 
   const mergedRecents = useMemo(() => {
     const byPath = new Map<string, RecentFolderEntry>();
@@ -302,6 +312,7 @@ export function DirectoryBrowserDialog({
   );
 
   const handleNativeTauriPick = useCallback(async () => {
+    const tauriInvoke = getTauriInvoke();
     if (!tauriInvoke) return;
     setError(null);
     try {
@@ -317,7 +328,7 @@ export function DirectoryBrowserDialog({
           : "Unable to open native directory dialog.",
       );
     }
-  }, [loadDirectory, tauriInvoke]);
+  }, [loadDirectory]);
 
   const primaryActionPath = selectedEntry?.path ?? currentPath;
   const canConfirm =
@@ -369,7 +380,7 @@ export function DirectoryBrowserDialog({
             <Button disabled={loading} size="sm" type="submit" variant="secondary">
               Go
             </Button>
-            {tauriInvoke ? (
+            {hasNativeTauriPicker ? (
               <Button
                 disabled={loading || submitting}
                 size="sm"

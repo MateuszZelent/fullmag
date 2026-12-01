@@ -577,8 +577,9 @@ function HysteresisStageInspectorPanelView({
                   )}
                   onPreviewResult={
                     kernelFromCtx
-                      ? (result) =>
-                          openStageResultInAnalyze(kernelFromCtx, result, "hysteresis")
+                      ? (result) => {
+                          void openStageResultInAnalyze(kernelFromCtx, result);
+                        }
                       : undefined
                   }
                   sceneRevision={sceneRevision}

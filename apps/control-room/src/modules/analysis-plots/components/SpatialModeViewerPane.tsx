@@ -7,16 +7,22 @@ import {
 } from "lucide-react";
 import {
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 
+import { KernelContext } from "@/kernel/KernelContext";
+import type { ControlRoomApi } from "@/kernel/api/ControlRoomApi";
 import {
   analysisContextStore,
   DEFAULT_ANALYTIC_ONLY_NOTICE_MESSAGE,
   derivedDatasetRegistry,
+  hasStudyResultProjectsApi,
+  loadSavedStudyStageResultIntoCache,
+  savedStudyStageResultPayloadLeaseId,
   useAnalysisContextSelector,
   type ActiveResultFieldPlane,
   type ActiveResultFieldRef,
@@ -85,6 +91,7 @@ export {
   spatialFemSurfaceFromTopology,
   spatialFieldFromDecodedComplex,
   spatialFieldFromDecodedRealVector,
+  spatialFieldFromSavedStudyResult,
   spatialRegularGridFromModeSlice2D,
   toComplexMode3DSource,
   type AspectViewportBox,
@@ -134,6 +141,7 @@ function useResolvedSpatialField(
   ref: ActiveResultFieldRef | null,
   explicitData: SpatialModeFieldData | null | undefined,
   datasetRegistry: DerivedDatasetRegistry,
+  api: ControlRoomApi | null | undefined,
 ): {
   readonly data: SpatialModeFieldData | null;
   readonly loading: boolean;
@@ -159,21 +167,43 @@ function useResolvedSpatialField(
 
   const fetchKey = useMemo(() => {
     if (!ref || cachedSync) return "";
+    if (ref.studyStageResult && hasStudyResultProjectsApi(api)) {
+      return `study-result:${savedStudyStageResultPayloadLeaseId(ref.studyStageResult)}`;
+    }
     if (!ref.runId || !ref.quantityId) return "";
     return `${ref.id}|${ref.runId}|${ref.quantityId}|${ref.folderPath ?? ""}|${ref.snapshotId ?? ""}`;
-  }, [cachedSync, ref]);
+  }, [api, cachedSync, ref]);
 
   useEffect(() => {
-    if (!fetchKey || !ref || !ref.runId || !ref.quantityId) return;
+    if (!fetchKey || !ref) return;
     const controller = new AbortController();
     let active = true;
 
     const loadAsync = async () => {
       try {
+        if (ref.studyStageResult && hasStudyResultProjectsApi(api)) {
+          const loaded = await loadSavedStudyStageResultIntoCache(
+            api,
+            ref.studyStageResult,
+            { datasetRegistry, signal: controller.signal },
+          );
+          if (!active || controller.signal.aborted) return;
+          const resolved = resolveSpatialFieldDataFromPayload(loaded.payload, ref);
+          setFetched({
+            key: fetchKey,
+            data: resolved,
+            loading: false,
+            error: resolved
+              ? null
+              : "Saved Study stage result could not be decoded for spatial display.",
+          });
+          return;
+        }
+        if (!ref.runId || !ref.quantityId) return;
         const fieldResp = await fetchRunScopedVectorField(
           {
-            runId: ref.runId!,
-            quantityId: ref.quantityId!,
+            runId: ref.runId,
+            quantityId: ref.quantityId,
             folderPath: ref.folderPath,
             projectId: ref.projectId,
             stageId: ref.stageId,
@@ -189,8 +219,8 @@ function useResolvedSpatialField(
           try {
             const meshResp = await fetchRunScopedMesh(
               {
-                runId: ref.runId!,
-                quantityId: ref.quantityId!,
+                runId: ref.runId,
+                quantityId: ref.quantityId,
                 folderPath: ref.folderPath,
                 projectId: ref.projectId,
                 stageId: ref.stageId,
@@ -245,7 +275,7 @@ function useResolvedSpatialField(
       active = false;
       controller.abort();
     };
-  }, [datasetRegistry, fetchKey, ref]);
+  }, [api, datasetRegistry, fetchKey, ref]);
 
   if (cachedSync) {
     return { data: cachedSync, loading: false, error: null };
@@ -305,6 +335,7 @@ export function SpatialModeViewerPane({
   secondaryData: secondaryDataProp,
   className,
 }: SpatialModeViewerPaneProps) {
+  const kernel = useContext(KernelContext);
   const storePrimaryRef = useAnalysisContextSelector((s) => s.activeResultFieldRef, { store });
   const storeSecondaryRef = useAnalysisContextSelector((s) => s.secondaryResultFieldRef, { store });
   const analyticOnlyNotice = useAnalysisContextSelector((s) => s.analyticOnlyNotice, { store });
@@ -322,11 +353,17 @@ export function SpatialModeViewerPane({
   const secondaryRef =
     secondaryFieldRefProp !== undefined ? secondaryFieldRefProp : storeSecondaryRef;
 
-  const primaryResolved = useResolvedSpatialField(primaryRef, primaryDataProp, datasetRegistry);
+  const primaryResolved = useResolvedSpatialField(
+    primaryRef,
+    primaryDataProp,
+    datasetRegistry,
+    kernel?.api,
+  );
   const secondaryResolved = useResolvedSpatialField(
     secondaryRef,
     secondaryDataProp,
     datasetRegistry,
+    kernel?.api,
   );
 
   const activeQuantity = useMemo(() => {

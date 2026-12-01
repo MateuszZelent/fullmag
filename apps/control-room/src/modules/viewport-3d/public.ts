@@ -61,6 +61,7 @@ export {
 } from "./components/Viewport3DQualityControl";
 
 export { SessionPreviewViewport } from "./SessionPreviewViewport";
+export { buildTopologySurfaceIndicesForElements } from "./viewport3dTopologyIndexModel";
 export {
   StandaloneFieldViewport3D,
   type StandaloneField3DGeometry,

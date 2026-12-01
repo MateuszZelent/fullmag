@@ -43,12 +43,26 @@ describe("scalar raster colorization", () => {
   });
 
   it("renders every supported scientific palette with distinct colors", () => {
-    const palettes = ["coolwarm", "inferno", "jet", "magma", "viridis"];
+    const palettes = ["coolwarm", "inferno", "jet", "magma", "twilight", "viridis"];
     const colors = palettes.map((colormap) =>
       [...colorizeScalarRaster([0.5], { max: 1, min: 0 }, undefined, { colormap })].slice(0, 3).join(","),
     );
 
     expect(new Set(colors).size).toBe(palettes.length);
+  });
+
+  it("samples cyclic twilight consistently with the shared scalar palette stops", () => {
+    const pixels = colorizeScalarRaster(
+      new Float32Array([0, 0.5, 1]),
+      { min: 0, max: 1 },
+      undefined,
+      { colormap: "twilight" },
+    );
+    expect([...pixels]).toEqual([
+      47, 20, 54, 255,
+      226, 217, 226, 255,
+      47, 20, 54, 255,
+    ]);
   });
 
   it("maps a finite constant field to the palette midpoint instead of its low endpoint", () => {

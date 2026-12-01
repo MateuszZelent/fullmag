@@ -524,13 +524,9 @@ function FrequencyResponseStageInspectorPanelView({
                   )}
                   onPreviewResult={
                     kernel
-                      ? (result) =>
-                          openStageResultInAnalyze(kernel, result, "frequency_response", {
-                            calculation_mode: draft.calculationMode,
-                            ...(draft.kSamplingJson?.trim()
-                              ? { k_sampling: { kind: "k_grid" } }
-                              : {}),
-                          })
+                      ? (result) => {
+                          void openStageResultInAnalyze(kernel, result);
+                        }
                       : undefined
                   }
                   sceneRevision={sceneRevision}

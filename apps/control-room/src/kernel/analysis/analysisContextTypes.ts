@@ -1,6 +1,7 @@
 import type { ComponentType } from "react";
 import type { LucideIcon } from "lucide-react";
 
+import type { StudyStageResult } from "@/kernel/api/apiTypes";
 import type { CommandContribution } from "@/kernel/commands/commandTypes";
 import type { ModeScalarRepresentation } from "@/shared/domain/analysis/modeDiagnostics";
 import type { PhasorConvention } from "@/shared/domain/analysis/phasorConventionAdapter";
@@ -51,6 +52,8 @@ export interface SavedRunAnalysisSource {
   readonly workspaceItemId?: string;
   /** Stage result artifact ID for `openStudyResult` ("Preview last saved result"). */
   readonly stageResultId?: string;
+  /** Full canonical saved Study stage result identity (`step_id`, `case_id`, `attempt_id`, digests). */
+  readonly studyStageResult?: StudyStageResult;
   readonly label: string;
   readonly discretization?: "fdm" | "fem";
   readonly completedAt?: string;
@@ -174,6 +177,8 @@ export interface ActiveResultFieldRef {
   readonly kVectorRadPerM?: readonly [number, number, number];
   /** Optional managed payload lease ID inside `DerivedPayloadCache` (heavy buffers live out of React state). */
   readonly payloadLeaseId?: string;
+  /** Canonical saved `StudyStageResult` identity when previewing a published stage final state. */
+  readonly studyStageResult?: StudyStageResult;
   /** Optional inline lightweight 2D trajectory mode slice metadata/preview. */
   readonly modeSlice2D?: TrajectoryModeSlice2D;
   readonly representation: ModeScalarRepresentation;
@@ -399,6 +404,10 @@ export interface OpenAnalyzeForSourceInput {
   readonly viewSurface?: AnalyzeViewSurface;
   readonly splitMode?: AnalyzeSplitMode;
   readonly rightToolId?: string;
+  /** Optional pre-published spatial field ref (e.g. saved `StudyStageResult` 3D preview). */
+  readonly activeResultFieldRef?: ActiveResultFieldRef | null;
+  /** Optional constrained spatial quantity catalog for the opened field. */
+  readonly availableSpatialQuantities?: readonly AnalyzeSpatialQuantityOption[];
 }
 
 export type FolderBatchAggregationMode = "sweep-map" | "curve-overlay";
