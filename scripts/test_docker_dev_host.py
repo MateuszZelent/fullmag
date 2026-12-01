@@ -156,12 +156,12 @@ class DockerDevHostTests(unittest.TestCase):
         self.assertEqual(args.recovery_authorization, authorization)
 
     def test_linux_bind_rejects_stale_wsl_docker_desktop_cache_on_shadowed_device(self):
-        user_data = "/mnt/fullmag-sp4-data/sp4-user-storage/data/user-data/fullmag-master"
+        user_data = "/mnt/fullmag-test-data/sp4-user-storage/data/user-data/fullmag-master"
         alias_hash = hashlib.sha256(user_data.encode()).hexdigest()
         records = (
             "1 0 8:96 / / rw - ext4 /dev/sdg rw\n"
             f"5039 1 8:96 {user_data} /mnt/wsl/docker-desktop-bind-mounts/Ubuntu2/{alias_hash} rw - ext4 /dev/sdg rw\n"
-            "801 1 8:112 / /mnt/fullmag-sp4-data rw - ext4 /dev/sdh rw\n"
+            "801 1 8:112 / /mnt/fullmag-test-data rw - ext4 /dev/sdh rw\n"
         )
         with mock.patch.dict(os.environ, {"WSL_DISTRO_NAME": "Ubuntu2"}), \
                 mock.patch.object(host.Path, "read_text", return_value=records):
@@ -172,12 +172,12 @@ class DockerDevHostTests(unittest.TestCase):
                 host.validate_linux_mounts({Path(user_data): "DEV backend bind /user-data"})
 
     def test_linux_bind_allows_matching_wsl_docker_desktop_cache_and_ignores_other_distro(self):
-        user_data = "/mnt/fullmag-sp4-data/sp4-user-storage/data/user-data/fullmag-master"
+        user_data = "/mnt/fullmag-test-data/sp4-user-storage/data/user-data/fullmag-master"
         alias_hash = hashlib.sha256(user_data.encode()).hexdigest()
         records = (
             "1 0 8:96 / / rw - ext4 /dev/sdg rw\n"
             f"5039 1 8:96 {user_data} /mnt/wsl/docker-desktop-bind-mounts/OtherDistro/{alias_hash} rw - ext4 /dev/sdg rw\n"
-            "801 1 8:112 / /mnt/fullmag-sp4-data rw - ext4 /dev/sdh rw\n"
+            "801 1 8:112 / /mnt/fullmag-test-data rw - ext4 /dev/sdh rw\n"
             f"1232 1 8:112 /sp4-user-storage/data/user-data/fullmag-master /mnt/wsl/docker-desktop-bind-mounts/Ubuntu2/{alias_hash} rw - ext4 /dev/sdh rw\n"
         )
         with mock.patch.dict(os.environ, {"WSL_DISTRO_NAME": "Ubuntu2"}), \

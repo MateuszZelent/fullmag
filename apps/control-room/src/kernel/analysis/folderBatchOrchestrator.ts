@@ -12,7 +12,6 @@ import type {
   FolderBatchMemberFailure,
   FolderBatchOverlayBundlePayload,
   FolderBatchOverlaySeries,
-  FolderBatchProgress,
   FolderBatchRunOptions,
   FolderBatchRunResult,
   FolderBatchSweepMapPayload,

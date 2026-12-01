@@ -185,7 +185,7 @@ describe("analysis-eigensolve plugin (Decision 2B Stiffness & Call E Bounded LRU
     const loader = createBoundedModeLruLoader({
       maxModes: 3,
       maxBytes: singleBytes * 2 + 64, // allows at most 2 modes in memory at once
-      fetcher: async (req) => {
+      fetcher: async (_req) => {
         fetchCalls += 1;
         return makeCircularVector(vecSize, fetchCalls * 0.2, fetchCalls);
       },

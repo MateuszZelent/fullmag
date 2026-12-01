@@ -37,28 +37,27 @@ function EigensolveCenterWorkspace(_props: AnalyzeModuleWorkspaceProps): JSX.Ele
   const allowClientStiffnessEstimate = useEigensolveSelector((s) => s.allowClientStiffnessEstimate);
   const material = useEigensolveSelector((s) => s.material);
 
-  const bundle = useMemo(
-    () =>
-      resolveEigensolveBundle({
-        activeSource,
-        activeDerivedDatasetId,
-        registry: derivedDatasetRegistry,
-        loader: eigensolveBulkModeLoader,
-        sortBy,
-        selectedModeId,
-        allowClientStiffnessEstimate,
-        material,
-      }),
-    [
-      activeDerivedDatasetId,
+  const bundle = useMemo(() => {
+    void rev;
+    return resolveEigensolveBundle({
       activeSource,
+      activeDerivedDatasetId,
+      registry: derivedDatasetRegistry,
+      loader: eigensolveBulkModeLoader,
+      sortBy,
+      selectedModeId,
       allowClientStiffnessEstimate,
       material,
-      rev,
-      selectedModeId,
-      sortBy,
-    ],
-  );
+    });
+  }, [
+    activeDerivedDatasetId,
+    activeSource,
+    allowClientStiffnessEstimate,
+    material,
+    rev,
+    selectedModeId,
+    sortBy,
+  ]);
 
   return (
     <div

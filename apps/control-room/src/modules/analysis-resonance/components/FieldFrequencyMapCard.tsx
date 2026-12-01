@@ -66,15 +66,14 @@ export function FieldFrequencyMapCard({ bundle }: FieldFrequencyMapCardProps): J
   const fMin = fExtrema?.min ?? 0;
   const fMax = Math.max(fMin + 0.1, fExtrema?.max ?? 20);
 
-  const toCanvasX = (hT: number) => pad.left + ((hT - hMin) / (hMax - hMin)) * plotW;
-  const toCanvasY = (fGHz: number) => pad.top + (1 - (fGHz - fMin) / (fMax - fMin)) * plotH;
-
   const pixels = useMemo(
     () => buildFieldMapPixels(map, fieldMapMode),
     [fieldMapMode, map],
   );
 
   useEffect(() => {
+    const toCanvasX = (hT: number) => pad.left + ((hT - hMin) / (hMax - hMin)) * plotW;
+    const toCanvasY = (fGHz: number) => pad.top + (1 - (fGHz - fMin) / (fMax - fMin)) * plotH;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");

@@ -107,18 +107,24 @@ export function HysteresisCenterWorkspace({
     useCallback(() => viewStore.get(), [viewStore]),
   );
 
-  const [stageData, setStageData] = useState<HysteresisStageData | null>(
-    initialStageData ?? null,
-  );
-  const [overlays, setOverlays] = useState<readonly HysteresisOverlayRun[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loadedStageState, setLoadedStageState] = useState<{
+    readonly key: string;
+    readonly data: HysteresisStageData | null;
+    readonly error: string | null;
+  } | null>(null);
+  const [loadedOverlaysState, setLoadedOverlaysState] = useState<{
+    readonly key: string;
+    readonly items: readonly HysteresisOverlayRun[];
+  } | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
 
   const target = useMemo(
     () => resolveHysteresisTargetFromSource(activeSource, focus, settings.stageId),
     [activeSource, focus, settings.stageId],
   );
+  const targetKey = target
+    ? `${target.sourceId}:${target.runId}:${target.folderPath ?? ""}:${target.stageId}:${reloadToken}`
+    : null;
 
   const effectiveLoadDeps = useMemo<HysteresisSessionlessLoadDeps>(
     () => ({
@@ -129,65 +135,96 @@ export function HysteresisCenterWorkspace({
     [client, kernel?.api, loadDeps],
   );
 
+  const stageData =
+    initialStageData !== undefined
+      ? initialStageData
+      : targetKey !== null && loadedStageState?.key === targetKey
+        ? loadedStageState.data
+        : null;
+  const loading =
+    initialStageData === undefined &&
+    targetKey !== null &&
+    loadedStageState?.key !== targetKey;
+  const error =
+    initialStageData === undefined &&
+    targetKey !== null &&
+    loadedStageState?.key === targetKey
+      ? loadedStageState.error
+      : null;
+
   // Load primary hysteresis stage sessionlessly whenever activeSource or stageId changes.
   useEffect(() => {
     if (initialStageData !== undefined) {
-      setStageData(initialStageData);
       viewStore.setStageData(initialStageData);
       return;
     }
-    if (!target) {
-      setStageData(null);
+    if (!target || targetKey === null) {
       viewStore.setStageData(null);
-      setError(null);
       return;
     }
 
     let cancelled = false;
     const controller = new AbortController();
-    setLoading(true);
-    setError(null);
 
     void loadSessionlessHysteresisStage(target, effectiveLoadDeps, controller.signal)
       .then((loaded) => {
         if (cancelled) return;
-        setStageData(loaded);
+        setLoadedStageState({ key: targetKey, data: loaded, error: null });
         viewStore.setStageData(loaded);
-        setLoading(false);
       })
       .catch((cause) => {
         if (cancelled || controller.signal.aborted) return;
-        setStageData(null);
+        setLoadedStageState({
+          key: targetKey,
+          data: null,
+          error:
+            cause instanceof Error
+              ? cause.message
+              : "Could not load hysteresis loop for the active source.",
+        });
         viewStore.setStageData(null);
-        setError(
-          cause instanceof Error
-            ? cause.message
-            : "Could not load hysteresis loop for the active source.",
-        );
-        setLoading(false);
       });
 
     return () => {
       cancelled = true;
       controller.abort();
     };
-  }, [effectiveLoadDeps, initialStageData, reloadToken, target, viewStore]);
+  }, [effectiveLoadDeps, initialStageData, target, targetKey, viewStore]);
+
+  const compareTargets = useMemo(
+    () =>
+      pinnedCompareSources
+        .filter((src) => src.id !== activeSource?.id)
+        .map((src) => ({
+          source: src,
+          target: resolveHysteresisTargetFromSource(src, null, settings.stageId),
+        }))
+        .filter(
+          (item): item is { source: typeof item.source; target: NonNullable<typeof item.target> } =>
+            item.target !== null,
+        ),
+    [activeSource?.id, pinnedCompareSources, settings.stageId],
+  );
+  const compareKey = useMemo(
+    () =>
+      compareTargets
+        .map(({ source, target: compareTarget }) => `${source.id}:${compareTarget.stageId}`)
+        .join("|"),
+    [compareTargets],
+  );
+  const overlays = useMemo(
+    () =>
+      compareTargets.length === 0
+        ? []
+        : loadedOverlaysState?.key === compareKey
+          ? loadedOverlaysState.items
+          : [],
+    [compareKey, compareTargets.length, loadedOverlaysState],
+  );
 
   // Load pinned comparison runs sessionlessly in parallel.
   useEffect(() => {
-    const compareTargets = pinnedCompareSources
-      .filter((src) => src.id !== activeSource?.id)
-      .map((src) => ({
-        source: src,
-        target: resolveHysteresisTargetFromSource(src, null, settings.stageId),
-      }))
-      .filter(
-        (item): item is { source: typeof item.source; target: NonNullable<typeof item.target> } =>
-          item.target !== null,
-      );
-
     if (compareTargets.length === 0) {
-      setOverlays([]);
       viewStore.setOverlays([]);
       return;
     }
@@ -223,7 +260,7 @@ export function HysteresisCenterWorkspace({
       }),
     ).then((loadedOverlays) => {
       if (cancelled) return;
-      setOverlays(loadedOverlays);
+      setLoadedOverlaysState({ key: compareKey, items: loadedOverlays });
       viewStore.setOverlays(loadedOverlays);
     });
 
@@ -231,7 +268,7 @@ export function HysteresisCenterWorkspace({
       cancelled = true;
       controller.abort();
     };
-  }, [activeSource?.id, effectiveLoadDeps, pinnedCompareSources, settings.stageId, viewStore]);
+  }, [compareKey, compareTargets, effectiveLoadDeps, viewStore]);
 
   const derivedOverlayBundle = useMemo<FolderBatchOverlayBundlePayload | null>(() => {
     if (!activeDerivedDatasetId) return null;
@@ -244,7 +281,7 @@ export function HysteresisCenterWorkspace({
     return null;
   }, [activeDerivedDatasetId]);
 
-  const points = stageData?.points ?? [];
+  const points = useMemo(() => stageData?.points ?? [], [stageData?.points]);
   const activePointIndex = useMemo(() => {
     if (settings.activePointId == null) return points.length > 0 ? 0 : -1;
     const idx = points.findIndex((pt) => pt.point_id === settings.activePointId);

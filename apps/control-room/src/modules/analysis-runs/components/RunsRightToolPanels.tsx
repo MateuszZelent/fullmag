@@ -43,13 +43,20 @@ import {
 
 function RunSummaryToolPanel(_props: AnalyzeModulePanelProps) {
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
-  const [capabilities, setCapabilities] = useState<AnalysisSourceCapabilities | null>(null);
-  const [datasets, setDatasets] = useState<readonly AnalysisDatasetDescriptor[]>([]);
+  const [summaryState, setSummaryState] = useState<{
+    readonly sourceId: string;
+    readonly capabilities: AnalysisSourceCapabilities | null;
+    readonly datasets: readonly AnalysisDatasetDescriptor[];
+  } | null>(null);
+  const capabilities =
+    activeSource && summaryState?.sourceId === activeSource.id ? summaryState.capabilities : null;
+  const datasets = useMemo(
+    () => (activeSource && summaryState?.sourceId === activeSource.id ? summaryState.datasets : []),
+    [activeSource, summaryState],
+  );
 
   useEffect(() => {
     if (!activeSource) {
-      setCapabilities(null);
-      setDatasets([]);
       return;
     }
     let cancelled = false;
@@ -60,14 +67,20 @@ function RunSummaryToolPanel(_props: AnalyzeModulePanelProps) {
     ])
       .then(([caps, list]) => {
         if (!cancelled) {
-          setCapabilities(caps);
-          setDatasets(list);
+          setSummaryState({
+            sourceId: activeSource.id,
+            capabilities: caps,
+            datasets: list,
+          });
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setCapabilities(null);
-          setDatasets([]);
+          setSummaryState({
+            sourceId: activeSource.id,
+            capabilities: null,
+            datasets: [],
+          });
         }
       });
     return () => {
@@ -210,8 +223,11 @@ function SavedRecipesToolPanel(_props: AnalyzeModulePanelProps) {
   const activeModuleId = useAnalysisContextSelector((s) => s.activeModuleId);
   const focus = useAnalysisContextSelector((s) => s.focus);
 
-  const [records, setRecords] = useState<readonly SavedAnalysisRecord[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [recordsState, setRecordsState] = useState<{
+    readonly key: string;
+    readonly items: readonly SavedAnalysisRecord[];
+  } | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
   const [newLabel, setNewLabel] = useState("");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
@@ -230,30 +246,36 @@ function SavedRecipesToolPanel(_props: AnalyzeModulePanelProps) {
     [hasLiveSession, kernel?.api, scope],
   );
 
-  const refreshRecords = useCallback(
-    async (signal?: AbortSignal) => {
-      if (!activeSource) {
-        setRecords([]);
-        return;
-      }
-      setLoading(true);
-      try {
-        const list = await adapter.listRecords(activeSource, signal);
-        if (!signal?.aborted) setRecords(list);
-      } catch {
-        if (!signal?.aborted) setRecords([]);
-      } finally {
-        if (!signal?.aborted) setLoading(false);
-      }
-    },
-    [activeSource, adapter],
+  const recordsKey = activeSource ? `${activeSource.id}:${scope}:${refreshTick}` : null;
+  const records = useMemo(
+    () => (recordsKey !== null && recordsState?.key === recordsKey ? recordsState.items : []),
+    [recordsKey, recordsState],
   );
+  const loading = recordsKey !== null && recordsState?.key !== recordsKey;
+
+  const refreshRecords = useCallback(async () => {
+    setRefreshTick((tick) => tick + 1);
+  }, []);
 
   useEffect(() => {
+    if (!activeSource || recordsKey === null) {
+      return;
+    }
     const controller = new AbortController();
-    void refreshRecords(controller.signal);
+    void adapter
+      .listRecords(activeSource, controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) {
+          setRecordsState({ key: recordsKey, items: list });
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setRecordsState({ key: recordsKey, items: [] });
+        }
+      });
     return () => controller.abort();
-  }, [refreshRecords]);
+  }, [activeSource, adapter, recordsKey]);
 
   const handleSaveBookmark = useCallback(async () => {
     if (!activeSource) return;
@@ -404,12 +426,18 @@ function SavedRecipesToolPanel(_props: AnalyzeModulePanelProps) {
 function ExportAndProvenanceToolPanel(_props: AnalyzeModulePanelProps) {
   const activeSource = useAnalysisContextSelector((s) => s.activeSource);
   const pinnedCompareSources = useAnalysisContextSelector((s) => s.pinnedCompareSources);
-  const [datasets, setDatasets] = useState<readonly AnalysisDatasetDescriptor[]>([]);
+  const [datasetsState, setDatasetsState] = useState<{
+    readonly sourceId: string;
+    readonly items: readonly AnalysisDatasetDescriptor[];
+  } | null>(null);
+  const datasets = useMemo(
+    () => (activeSource && datasetsState?.sourceId === activeSource.id ? datasetsState.items : []),
+    [activeSource, datasetsState],
+  );
   const [copiedTarget, setCopiedTarget] = useState<"json" | "python" | null>(null);
 
   useEffect(() => {
     if (!activeSource) {
-      setDatasets([]);
       return;
     }
     let cancelled = false;
@@ -417,10 +445,10 @@ function ExportAndProvenanceToolPanel(_props: AnalyzeModulePanelProps) {
     void analysisSourceAdapterRegistry
       .listDatasets(activeSource, controller.signal)
       .then((list) => {
-        if (!cancelled) setDatasets(list);
+        if (!cancelled) setDatasetsState({ sourceId: activeSource.id, items: list });
       })
       .catch(() => {
-        if (!cancelled) setDatasets([]);
+        if (!cancelled) setDatasetsState({ sourceId: activeSource.id, items: [] });
       });
     return () => {
       cancelled = true;

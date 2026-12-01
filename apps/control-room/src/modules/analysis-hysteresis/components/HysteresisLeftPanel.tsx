@@ -60,12 +60,18 @@ export function HysteresisLeftPanel({
     useCallback(() => viewStore.getStageData(), [viewStore]),
   );
 
-  const [stages, setStages] = useState<readonly HysteresisStageOption[]>([]);
+  const [stagesState, setStagesState] = useState<{
+    readonly sourceId: string;
+    readonly stages: readonly HysteresisStageOption[];
+  } | null>(null);
   const [pointSearch, setPointSearch] = useState("");
+  const stages = useMemo(
+    () => (activeSource && stagesState?.sourceId === activeSource.id ? stagesState.stages : []),
+    [activeSource, stagesState],
+  );
 
   useEffect(() => {
     if (!activeSource) {
-      setStages([]);
       return;
     }
     let cancelled = false;
@@ -75,13 +81,13 @@ export function HysteresisLeftPanel({
       .then((datasets) => {
         if (cancelled) return;
         const discovered = discoverHysteresisStagesFromDatasets(datasets);
-        setStages(discovered);
+        setStagesState({ sourceId: activeSource.id, stages: discovered });
         if (discovered.length > 0 && !viewStore.get().stageId) {
           viewStore.patch({ stageId: discovered[0]?.stageId ?? null });
         }
       })
       .catch(() => {
-        if (!cancelled) setStages([]);
+        if (!cancelled) setStagesState({ sourceId: activeSource.id, stages: [] });
       });
     return () => {
       cancelled = true;
@@ -94,7 +100,7 @@ export function HysteresisLeftPanel({
     [activeSource, focus, settings.stageId],
   );
 
-  const points = stageData?.points ?? [];
+  const points = useMemo(() => stageData?.points ?? [], [stageData?.points]);
   const metricCards = useMemo(
     () => computeLoopMetricsSummary(stageData?.metrics ?? null, points, settings.fieldUnit),
     [points, settings.fieldUnit, stageData?.metrics],

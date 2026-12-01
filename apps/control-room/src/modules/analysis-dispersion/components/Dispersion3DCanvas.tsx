@@ -16,7 +16,6 @@ import {
   handleDispersionPointPick,
   projectNormalized3D,
   scientificSurfaceHsl,
-  type DispersionSelectedPoint,
   type DispersionUiRegime,
   type ResolvedDispersionBundle,
 } from "../dispersionModel";

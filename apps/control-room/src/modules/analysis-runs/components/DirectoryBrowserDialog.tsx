@@ -121,7 +121,7 @@ export function DirectoryBrowserDialog({
   const [pathInput, setPathInput] = useState<string>(initialPath ?? "");
   const [entries, setEntries] = useState<WorkspaceBrowseEntry[]>([]);
   const [selectedEntry, setSelectedEntry] = useState<WorkspaceBrowseEntry | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [manualLoading, setManualLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [storedRecents, setStoredRecents] = useState<RecentFolderEntry[]>(() =>
@@ -148,7 +148,7 @@ export function DirectoryBrowserDialog({
 
   const loadDirectory = useCallback(
     async (targetPath?: string | null, signal?: AbortSignal) => {
-      setLoading(true);
+      setManualLoading(true);
       setError(null);
       try {
         const response = browseDirectory
@@ -167,18 +167,48 @@ export function DirectoryBrowserDialog({
             : "Could not read directory contents from workspace host.",
         );
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (!signal?.aborted) setManualLoading(false);
       }
     },
     [browseDirectory, clientTarget],
   );
 
+  const [initialLoadedKey, setInitialLoadedKey] = useState<string | null>(null);
+  const initialRequestKey = open ? `open:${initialPath ?? ""}` : null;
+  const loading =
+    manualLoading || (initialRequestKey !== null && initialLoadedKey !== initialRequestKey);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open || initialRequestKey === null) return;
     const controller = new AbortController();
-    void loadDirectory(initialPath ?? null, controller.signal);
+    const requestKey = initialRequestKey;
+    const requestPromise = browseDirectory
+      ? browseDirectory(initialPath ?? null, controller.signal)
+      : browseWorkspaceDirectory(initialPath ?? null, clientTarget, {
+          signal: controller.signal,
+        });
+    void requestPromise
+      .then((response) => {
+        if (controller.signal.aborted) return;
+        setCurrentPath(response.current_path);
+        setPathInput(response.current_path);
+        setParentPath(response.parent_path ?? null);
+        setEntries(sortBrowseEntries(response.entries ?? []));
+        setSelectedEntry(null);
+        setError(null);
+        setInitialLoadedKey(requestKey);
+      })
+      .catch((cause) => {
+        if (controller.signal.aborted) return;
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : "Could not read directory contents from workspace host.",
+        );
+        setInitialLoadedKey(requestKey);
+      });
     return () => controller.abort();
-  }, [open, initialPath, loadDirectory]);
+  }, [browseDirectory, clientTarget, initialPath, initialRequestKey, open]);
 
   const dispatchOpenTarget = useCallback(
     async (targetPath: string, entry?: WorkspaceBrowseEntry | null) => {

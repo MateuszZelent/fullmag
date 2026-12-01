@@ -64,30 +64,45 @@ export function RunsCenterWorkspace({
     useCallback(() => derivedDatasetRegistry.listAll().length, []),
   );
 
-  const [capabilities, setCapabilities] = useState<AnalysisSourceCapabilities | null>(null);
-  const [datasetsBySource, setDatasetsBySource] = useState<
-    ReadonlyMap<string, readonly AnalysisDatasetDescriptor[]>
-  >(new Map());
-  const [loadingDatasets, setLoadingDatasets] = useState(false);
+  const [inspectState, setInspectState] = useState<{
+    readonly key: string;
+    readonly capabilities: AnalysisSourceCapabilities | null;
+    readonly datasetsBySource: ReadonlyMap<string, readonly AnalysisDatasetDescriptor[]>;
+  } | null>(null);
   const [dialogState, setDialogState] = useState<{
     open: boolean;
     mode: "folder" | "file";
   }>({ open: false, mode: "folder" });
 
-  useEffect(() => {
-    const targets = [
+  const targets = useMemo(
+    () => [
       ...(activeSource ? [activeSource] : []),
       ...pinnedCompareSources.filter((src) => src.id !== activeSource?.id),
-    ];
+    ],
+    [activeSource, pinnedCompareSources],
+  );
+  const targetsKey = useMemo(
+    () => `${derivedVersion}:${targets.map((src) => src.id).join("|")}`,
+    [derivedVersion, targets],
+  );
+  const capabilities =
+    targets.length > 0 && inspectState?.key === targetsKey ? inspectState.capabilities : null;
+  const datasetsBySource = useMemo(
+    () =>
+      targets.length > 0 && inspectState?.key === targetsKey
+        ? inspectState.datasetsBySource
+        : new Map<string, readonly AnalysisDatasetDescriptor[]>(),
+    [inspectState, targets.length, targetsKey],
+  );
+  const loadingDatasets = targets.length > 0 && inspectState?.key !== targetsKey;
+
+  useEffect(() => {
     if (targets.length === 0) {
-      setCapabilities(null);
-      setDatasetsBySource(new Map());
       return;
     }
 
     let cancelled = false;
     const controller = new AbortController();
-    setLoadingDatasets(true);
 
     async function inspectAll() {
       const nextMap = new Map<string, readonly AnalysisDatasetDescriptor[]>();
@@ -114,9 +129,11 @@ export function RunsCenterWorkspace({
       );
 
       if (!cancelled) {
-        setDatasetsBySource(nextMap);
-        setCapabilities(nextCaps);
-        setLoadingDatasets(false);
+        setInspectState({
+          key: targetsKey,
+          capabilities: nextCaps,
+          datasetsBySource: nextMap,
+        });
       }
     }
 
@@ -125,7 +142,7 @@ export function RunsCenterWorkspace({
       cancelled = true;
       controller.abort();
     };
-  }, [activeSource, pinnedCompareSources, derivedVersion]);
+  }, [activeSource, targets, targetsKey]);
 
   const coreModules = useMemo(
     () =>
@@ -140,10 +157,10 @@ export function RunsCenterWorkspace({
     [activeSource, datasetsBySource],
   );
 
-  const activeDerived = useMemo(
-    () => (activeSource ? derivedDatasetRegistry.listForSource(activeSource.id) : []),
-    [activeSource, derivedVersion],
-  );
+  const activeDerived = useMemo(() => {
+    void derivedVersion;
+    return activeSource ? derivedDatasetRegistry.listForSource(activeSource.id) : [];
+  }, [activeSource, derivedVersion]);
 
   const compareRows = useMemo(
     () => buildCompareMatrixRows(activeSource, pinnedCompareSources, datasetsBySource),

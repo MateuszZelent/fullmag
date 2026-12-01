@@ -89,7 +89,17 @@ export function RunsSweepsLeftPanel({
   const [workspaceItems, setWorkspaceItems] = useState<WorkspaceItemLike[]>([]);
   const [projectRuns, setProjectRuns] = useState<{ projectId: string; runs: ProjectRunLike[] } | null>(null);
   const [trajectoryEntries, setTrajectoryEntries] = useState<RunShelfEntry[]>([]);
-  const [activeDatasets, setActiveDatasets] = useState<readonly AnalysisDatasetDescriptor[]>([]);
+  const [activeDatasetsState, setActiveDatasetsState] = useState<{
+    readonly sourceId: string;
+    readonly items: readonly AnalysisDatasetDescriptor[];
+  } | null>(null);
+  const activeDatasets = useMemo(
+    () =>
+      activeSource && activeDatasetsState?.sourceId === activeSource.id
+        ? activeDatasetsState.items
+        : [],
+    [activeDatasetsState, activeSource],
+  );
   const [sweepIndexByGroup, setSweepIndexByGroup] = useState<Record<string, number>>({});
   const [dialogState, setDialogState] = useState<{
     open: boolean;
@@ -162,7 +172,6 @@ export function RunsSweepsLeftPanel({
   // Inspect active source datasets for the collapsed Provenance accordion.
   useEffect(() => {
     if (!activeSource) {
-      setActiveDatasets([]);
       return;
     }
     let cancelled = false;
@@ -170,10 +179,10 @@ export function RunsSweepsLeftPanel({
     void analysisSourceAdapterRegistry
       .listDatasets(activeSource, controller.signal)
       .then((list) => {
-        if (!cancelled) setActiveDatasets(list);
+        if (!cancelled) setActiveDatasetsState({ sourceId: activeSource.id, items: list });
       })
       .catch(() => {
-        if (!cancelled) setActiveDatasets([]);
+        if (!cancelled) setActiveDatasetsState({ sourceId: activeSource.id, items: [] });
       });
     return () => {
       cancelled = true;

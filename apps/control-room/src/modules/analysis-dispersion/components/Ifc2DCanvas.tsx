@@ -58,12 +58,11 @@ export function Ifc2DCanvas({ bundle }: Ifc2DCanvasProps): JSX.Element {
   const kzSpan = Math.max(1e-6, grid.kzMaxRadPerUm - grid.kzMinRadPerUm);
   const kySpan = Math.max(1e-6, grid.kyMaxRadPerUm - grid.kyMinRadPerUm);
 
-  const toCanvasX = (kz: number) =>
-    pad.left + ((kz - grid.kzMinRadPerUm) / kzSpan) * plotW;
-  const toCanvasY = (ky: number) =>
-    pad.top + (1 - (ky - grid.kyMinRadPerUm) / kySpan) * plotH;
-
   useEffect(() => {
+    const toCanvasX = (kz: number) =>
+      pad.left + ((kz - grid.kzMinRadPerUm) / kzSpan) * plotW;
+    const toCanvasY = (ky: number) =>
+      pad.top + (1 - (ky - grid.kyMinRadPerUm) / kySpan) * plotH;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
