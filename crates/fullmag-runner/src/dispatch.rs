@@ -219,6 +219,7 @@ pub(crate) struct FemPlanEngineResolution {
 fn fdm_engine_id(engine: FdmEngine) -> &'static str {
     match engine {
         FdmEngine::CpuReference => "fdm_cpu_reference",
+        FdmEngine::CpuNativeHpc => "fdm_cpu_native_hpc",
         FdmEngine::CudaFdm => "fdm_cuda",
     }
 }
@@ -437,6 +438,74 @@ fn magnetic_markers_from_mesh_parts(plan: &FemPlanIR) -> BTreeSet<u32> {
     markers
 }
 
+pub(crate) fn non_magnetic_solid_element_markers(plan: &FemPlanIR) -> BTreeSet<u32> {
+    let Some(mech) = plan.mechanics.as_ref() else {
+        return BTreeSet::new();
+    };
+    if plan.is_elastic_only() || mech.materials_voigt_lab.is_empty() {
+        return BTreeSet::new();
+    }
+    let distinct_nonzero: Vec<u32> = plan
+        .mesh
+        .element_markers
+        .iter()
+        .copied()
+        .filter(|m| *m != 0)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let resolve_marker = |object_id: &str, geometry_name: &str, fallback: u32| -> u32 {
+        for part in &plan.mesh_parts {
+            let matches = part.object_id.as_deref() == Some(object_id)
+                || part.id == object_id
+                || part.geometry_id.as_deref() == Some(geometry_name);
+            if !matches {
+                continue;
+            }
+            match &part.element_selector {
+                fullmag_ir::FemMeshPartSelector::ElementMarkerSet { markers } => {
+                    if let Some(&m) = markers.iter().find(|&&m| m != 0) {
+                        return m;
+                    }
+                }
+                fullmag_ir::FemMeshPartSelector::ElementRange { start, count } => {
+                    let s = *start as usize;
+                    let e = s
+                        .saturating_add(*count as usize)
+                        .min(plan.mesh.element_markers.len());
+                    if let Some(&m) = plan.mesh.element_markers[s..e].iter().find(|&&m| m != 0) {
+                        return m;
+                    }
+                }
+                fullmag_ir::FemMeshPartSelector::BoundaryFaceRange { .. }
+                | fullmag_ir::FemMeshPartSelector::NodeRange { .. } => {}
+            }
+        }
+        if distinct_nonzero.len() == 1 {
+            return distinct_nonzero[0];
+        }
+        if fallback != 0 {
+            fallback
+        } else {
+            distinct_nonzero.first().copied().unwrap_or(1)
+        }
+    };
+    let mut fm_markers = BTreeSet::new();
+    let mut nm_markers = BTreeSet::new();
+    for mat in &mech.materials_voigt_lab {
+        let mk = resolve_marker(&mat.object_id, &mat.geometry_name, u32::from(mat.material_id));
+        if mat.is_ferromagnet {
+            fm_markers.insert(mk);
+        } else if mk != 0 {
+            nm_markers.insert(mk);
+        }
+    }
+    nm_markers
+        .into_iter()
+        .filter(|m| !fm_markers.contains(m))
+        .collect()
+}
+
 pub(crate) fn normalized_runtime_element_markers(plan: &FemPlanIR) -> Result<Vec<u32>, RunError> {
     let markers = &plan.mesh.element_markers;
     let certified_v2_markers = mixed_v2_body_markers(plan);
@@ -448,6 +517,16 @@ pub(crate) fn normalized_runtime_element_markers(plan: &FemPlanIR) -> Result<Vec
                 plan.mesh.cell_count()
             ),
         });
+    }
+
+    // Preserve distinct FM and NM solid body markers for multi-material bidirectional mechanics
+    // (e.g., conforming FM/NM bilayers such as Ni/Al or YIG/GGG).
+    let preserve_mech_body_markers = plan.mechanics.as_ref().is_some_and(|m| {
+        m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain
+            && m.materials_voigt_lab.len() > 1
+    });
+    if preserve_mech_body_markers && certified_v2_markers.is_none() {
+        return Ok(markers.clone());
     }
 
     let distinct_nonzero = markers
@@ -546,6 +625,9 @@ pub(crate) fn normalized_runtime_element_markers(plan: &FemPlanIR) -> Result<Vec
 }
 
 fn normalized_fem_plan_for_runtime(plan: &FemPlanIR) -> Result<FemPlanIR, RunError> {
+    if plan.is_elastic_only() {
+        return Ok(plan.clone());
+    }
     let normalized_markers = normalized_runtime_element_markers(plan)?;
     let mut normalized = plan.clone();
     normalized.mesh.element_markers = normalized_markers;
@@ -569,6 +651,9 @@ fn validate_runtime_initial_magnetization(plan: &FemPlanIR) -> Result<(), RunErr
             ),
         });
     }
+    if plan.is_elastic_only() {
+        return Ok(());
+    }
     if plan.initial_magnetization.len() != node_count {
         return Err(RunError {
             message: format!(
@@ -579,11 +664,12 @@ fn validate_runtime_initial_magnetization(plan: &FemPlanIR) -> Result<(), RunErr
         });
     }
 
+    let nm_solid_markers = non_magnetic_solid_element_markers(plan);
     let mut active_nodes = vec![plan.mesh.element_markers.is_empty(); node_count];
     for cell in plan.mesh.cells.iter() {
         let element_index = cell.ordinal;
         let marker = plan.mesh.element_markers[element_index];
-        if marker == 0 {
+        if marker == 0 || nm_solid_markers.contains(&marker) {
             continue;
         }
         for node in cell.nodes {
@@ -679,6 +765,9 @@ fn resolve_fdm_engine_with_registry(
 
     let mut engine = match resolved.device.as_str() {
         "gpu" => FdmEngine::CudaFdm,
+        _ if crate::solver_runtime::selection::explicit_fdm_cpu_native_hpc_requested(problem) => {
+            FdmEngine::CpuNativeHpc
+        }
         _ => FdmEngine::CpuReference,
     };
     let mut fallback = resolved.fallback;
@@ -819,6 +908,9 @@ const FEM_GPU_RELAXATION_CPU_ONLY_FALLBACK_REASON: &str = "fem_gpu_relaxation_al
 const FEM_GPU_RK_PLAN_INELIGIBLE_FALLBACK_REASON: &str = "fem_gpu_rk_plan_ineligible";
 
 fn fem_gpu_cpu_only_relaxation_algorithm(plan: &FemPlanIR) -> Option<RelaxationAlgorithmIR> {
+    if plan.is_elastic_only() {
+        return None;
+    }
     let algorithm = plan.relaxation.as_ref()?.algorithm;
     crate::fem::relax::algorithm::requires_cpu_mfem_relaxation_lane(algorithm).then_some(algorithm)
 }
@@ -848,6 +940,9 @@ fn fem_gpu_relaxation_cpu_only_error(algorithm: RelaxationAlgorithmIR) -> RunErr
 }
 
 fn fem_gpu_rk_plan_ineligible_message(plan: &FemPlanIR) -> Option<String> {
+    if plan.is_elastic_only() {
+        return None;
+    }
     crate::fem::engine::gpu_rk_plan_preflight_block_reason(plan).map(|reason| {
         format!(
             "native FEM GPU explicit RK plan is ineligible: {reason} \
@@ -1524,7 +1619,8 @@ pub(crate) fn resolve_with_registry_for_plan(
     explicit_selection: bool,
     preview_enabled: bool,
 ) -> Result<DispatchEngineResolution, RunError> {
-    match registry {
+    crate::validate_execution_plan_mechanics_support_for_device(problem, plan)?;
+    let resolved = match registry {
         Some(registry) => match &plan.backend_plan {
             BackendPlanIR::AntennaFieldOnly(_)
             | BackendPlanIR::AntennaRetainedCurrentFieldInspection(_)
@@ -1569,6 +1665,26 @@ pub(crate) fn resolve_with_registry_for_plan(
             BackendPlanIR::FemFrequencyResponse(_) => {
                 resolve_fem_engine_with_registry(problem, registry, explicit_selection, None, false)
             }
+            BackendPlanIR::FdmEigen(fdm_eigen) => {
+                crate::fdm::spectral::validate_fdm_eigen_execution_support(fdm_eigen)?;
+                resolve_fdm_engine_with_registry(
+                    problem,
+                    registry,
+                    explicit_selection,
+                    Some(&fdm_eigen.fdm_base),
+                    None,
+                )
+            }
+            BackendPlanIR::FdmFrequencyResponse(fdm_fr) => {
+                crate::fdm::spectral::validate_fdm_frequency_response_execution_support(fdm_fr)?;
+                resolve_fdm_engine_with_registry(
+                    problem,
+                    registry,
+                    explicit_selection,
+                    Some(&fdm_fr.fdm_base),
+                    None,
+                )
+            }
             BackendPlanIR::AntennaExternalLeadInspection(inspection) => {
                 resolve_antenna_inspection_runtime(inspection, Some(registry))
             }
@@ -1587,7 +1703,7 @@ pub(crate) fn resolve_with_registry_for_plan(
                     resolved_backend: "fdm".to_string(),
                     resolved_device: match resolution.engine {
                         FdmEngine::CudaFdm => "gpu".to_string(),
-                        FdmEngine::CpuReference => "cpu".to_string(),
+                        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => "cpu".to_string(),
                     },
                     resolved_precision: runtime_precision(problem).to_string(),
                     fem_crossover_decision: None,
@@ -1603,7 +1719,7 @@ pub(crate) fn resolve_with_registry_for_plan(
                     resolved_backend: "fdm".to_string(),
                     resolved_device: match resolution.engine {
                         FdmEngine::CudaFdm => "gpu".to_string(),
-                        FdmEngine::CpuReference => "cpu".to_string(),
+                        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => "cpu".to_string(),
                     },
                     resolved_precision: runtime_precision(problem).to_string(),
                     fem_crossover_decision: None,
@@ -1666,11 +1782,70 @@ pub(crate) fn resolve_with_registry_for_plan(
                     fem_crossover_decision: None,
                 })
             }
+            BackendPlanIR::FdmEigen(fdm_eigen) => {
+                crate::fdm::spectral::validate_fdm_eigen_execution_support(fdm_eigen)?;
+                let resolution = resolve_fdm_engine_with_trail(problem)?;
+                Ok(DispatchEngineResolution {
+                    engine: DispatchEngine::Fdm(resolution.engine),
+                    fallback: resolution.fallback,
+                    runtime_family: None,
+                    worker: None,
+                    resolved_backend: "fdm".to_string(),
+                    resolved_device: match resolution.engine {
+                        FdmEngine::CudaFdm => "gpu".to_string(),
+                        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => "cpu".to_string(),
+                    },
+                    resolved_precision: runtime_precision(problem).to_string(),
+                    fem_crossover_decision: None,
+                })
+            }
+            BackendPlanIR::FdmFrequencyResponse(fdm_fr) => {
+                crate::fdm::spectral::validate_fdm_frequency_response_execution_support(fdm_fr)?;
+                let resolution = resolve_fdm_engine_with_trail(problem)?;
+                Ok(DispatchEngineResolution {
+                    engine: DispatchEngine::Fdm(resolution.engine),
+                    fallback: resolution.fallback,
+                    runtime_family: None,
+                    worker: None,
+                    resolved_backend: "fdm".to_string(),
+                    resolved_device: match resolution.engine {
+                        FdmEngine::CudaFdm => "gpu".to_string(),
+                        FdmEngine::CpuReference | FdmEngine::CpuNativeHpc => "cpu".to_string(),
+                    },
+                    resolved_precision: runtime_precision(problem).to_string(),
+                    fem_crossover_decision: None,
+                })
+            }
             BackendPlanIR::AntennaExternalLeadInspection(inspection) => {
                 resolve_antenna_inspection_runtime(inspection, None)
             }
         },
+    }?;
+    let mechanics_permitted = match resolved.engine {
+        DispatchEngine::Fdm(FdmEngine::CpuReference) => true,
+        DispatchEngine::Fdm(FdmEngine::CpuNativeHpc | FdmEngine::CudaFdm) => !preview_enabled,
+        DispatchEngine::Fem(FemEngine::CpuNative | FemEngine::NativeGpu) => !preview_enabled,
+        _ => false,
+    };
+    if !mechanics_permitted {
+        crate::validate_execution_plan_mechanics_support(plan)?;
     }
+    Ok(resolved)
+}
+
+pub(crate) fn resolve_fdm_spectral_use_gpu(
+    problem: &ProblemIR,
+    precision: fullmag_ir::ExecutionPrecision,
+) -> Result<bool, RunError> {
+    if precision != fullmag_ir::ExecutionPrecision::Double {
+        return Err(RunError {
+            message: "UnsupportedPrecision(\"fdm_coupled_spectral_requires_double\"): coupled FDM \
+                      spectral solvers require double precision"
+                .to_string(),
+        });
+    }
+    let resolution = resolve_fdm_engine_with_trail(problem)?;
+    Ok(matches!(resolution.engine, FdmEngine::CudaFdm))
 }
 
 pub(crate) fn resolve_fem_engine_for_plan_with_trail(
@@ -1678,6 +1853,17 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
     plan: &FemPlanIR,
     preview_enabled: bool,
 ) -> Result<FemPlanEngineResolution, RunError> {
+    let requested_device = effective_fem_device_request_for_plan(problem, plan);
+    let bidirectional_mechanics = plan
+        .mechanics
+        .as_ref()
+        .is_some_and(|m| m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain);
+    let allow_native_mechanics = !preview_enabled
+        && matches!(requested_device.as_str(), "cpu" | "gpu" | "auto")
+        && plan.precision == fullmag_ir::ExecutionPrecision::Double;
+    if !allow_native_mechanics {
+        crate::validate_fem_plan_mechanics_execution_support(plan)?;
+    }
     reject_frozen_spins_fem_execution(problem)?;
     reject_frozen_spins_fem_plan_execution(plan)?;
     if !native_fem::is_cpu_available() {
@@ -1687,6 +1873,17 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
                  does not report native FEM CPU availability. Use the managed FEM runtime or rebuild \
                  the launcher with MFEM/libCEED/hypre CPU support."
                     .to_string(),
+        });
+    }
+    if bidirectional_mechanics
+        && requested_device == "cpu"
+        && !fem_gpu_execution_forced()
+        && !strict_fem_gpu_requested(problem)
+    {
+        return Ok(FemPlanEngineResolution {
+            engine: FemEngine::CpuNative,
+            fallback: None,
+            fem_crossover_decision: None,
         });
     }
     if !plan.spin_transport_plans.is_empty() {
@@ -1701,7 +1898,6 @@ pub(crate) fn resolve_fem_engine_for_plan_with_trail(
             fem_crossover_decision: None,
         });
     }
-    let requested_device = effective_fem_device_request_for_plan(problem, plan);
     let fem_crossover_decision =
         (requested_device == "auto").then(|| resolve_auto_fem_plan_device(plan, preview_enabled));
     apply_fem_gpu_plan_constraints(
@@ -1728,6 +1924,9 @@ pub(crate) fn snapshot_fdm_preview(
     }
     match engine {
         FdmEngine::CpuReference => cpu_reference::snapshot_preview(plan, request),
+        FdmEngine::CpuNativeHpc => Err(RunError {
+            message: "fdm_cpu_native_hpc does not support interactive preview snapshots; use fdm_cpu_reference or batch execution".to_string(),
+        }),
         FdmEngine::CudaFdm => snapshot_native_fdm_preview(plan, request),
     }
 }
@@ -1743,6 +1942,9 @@ pub(crate) fn snapshot_fdm_vector_fields(
         FdmEngine::CpuReference => {
             cpu_reference::snapshot_vector_fields(plan, &quantities, request)
         }
+        FdmEngine::CpuNativeHpc => Err(RunError {
+            message: "fdm_cpu_native_hpc does not support interactive vector-field snapshots; use fdm_cpu_reference or batch execution".to_string(),
+        }),
         FdmEngine::CudaFdm => snapshot_native_fdm_vector_fields(plan, &quantities, request),
     }
 }
@@ -1884,6 +2086,8 @@ pub fn stage_step_time_frame(
         }
         BackendPlanIR::FemEigen(_)
         | BackendPlanIR::FemFrequencyResponse(_)
+        | BackendPlanIR::FdmEigen(_)
+        | BackendPlanIR::FdmFrequencyResponse(_)
         | BackendPlanIR::AntennaExternalLeadInspection(_) => StageStepTimeFrame::StageLocal,
     };
     Ok(frame)
@@ -1909,7 +2113,7 @@ pub fn scripted_stage_step_time_frame(
 
 fn fdm_stage_step_time_frame(engine_id: &str) -> Result<StageStepTimeFrame, RunError> {
     match engine_id {
-        "fdm_cpu_reference" => Ok(StageStepTimeFrame::Absolute),
+        "fdm_cpu_reference" | "fdm_cpu_native_hpc" => Ok(StageStepTimeFrame::Absolute),
         "fdm_cuda" => Ok(StageStepTimeFrame::StageLocal),
         engine => Err(RunError {
             message: format!("unknown FDM stage step clock for engine '{engine}'"),
@@ -2441,6 +2645,215 @@ pub(crate) fn execute_fem_in_mode<'a>(
     )
 }
 
+#[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+fn execute_pure_elastic_native_fem(
+    engine: FemEngine,
+    plan: &FemPlanIR,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    artifact_writer: Option<ArtifactPipelineSender>,
+) -> Result<ExecutedRun, RunError> {
+    let Some(mech) = plan.mechanics.as_ref() else {
+        return Err(RunError {
+            message: "FEM elastic_only plan missing resolved FemMechanicalPlanIR".to_string(),
+        });
+    };
+    if mech.mode == fullmag_ir::FemMechanicalModeIR::PrescribedStrain {
+        return Err(RunError {
+            message: "FEM elastic_only execution forbids PrescribedStrain mode".to_string(),
+        });
+    }
+    let use_gpu = engine == FemEngine::NativeGpu;
+    let mut exec_plan = plan.clone();
+    exec_plan.mfem_device_string = Some(if use_gpu { "cuda" } else { "cpu" }.to_string());
+    let mut backend = crate::native_fem::NativeFemBackend::create(&exec_plan)?;
+    let (mfem_version, hypre_version) = if use_gpu {
+        let build_info = crate::native_fem::strict_gpu_runtime_build_info()?;
+        (Some(build_info.mfem_version), Some(build_info.hypre_version))
+    } else {
+        (None, None)
+    };
+    let initial_resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
+    let mut provenance = ExecutionProvenance {
+        execution_engine: if use_gpu {
+            "fem_native_gpu".to_string()
+        } else {
+            "fem_cpu_native".to_string()
+        },
+        precision: "double".to_string(),
+        uses_cuda_kernels: Some(use_gpu),
+        mfem_version,
+        hypre_version,
+        resolved_linear_solver: initial_resolved_solver,
+        fem_mech_submesh_node_indices: Some(backend.copy_mech_vertex_to_parent()?),
+        ..ExecutionProvenance::default()
+    };
+    let mut artifacts = match artifact_writer {
+        Some(writer) => crate::artifact_pipeline::ArtifactRecorder::streaming(
+            provenance.clone(),
+            writer,
+        ),
+        None => crate::artifact_pipeline::ArtifactRecorder::in_memory(provenance.clone()),
+    };
+    let start_time_s = exec_plan.time_stage.start_time_s;
+    let mut field_schedules = crate::schedules::collect_field_schedules(outputs)?;
+    for sched in &mut field_schedules {
+        sched.next_time = start_time_s;
+    }
+    let mut last_sampled_steps: Vec<Option<u64>> = vec![None; field_schedules.len()];
+    let mut steps = Vec::new();
+    let wall_start = std::time::Instant::now();
+
+    let build_stats = |backend: &crate::native_fem::NativeFemBackend,
+                       step: u64,
+                       time: f64,
+                       dt: f64|
+     -> Result<StepStats, RunError> {
+        let mut s = StepStats {
+            step,
+            time,
+            dt,
+            wall_time_ns: wall_start.elapsed().as_nanos() as u64,
+            ..StepStats::default()
+        };
+        backend.populate_mechanics_step_stats(&mut s)?;
+        s.e_total = s.e_el + s.e_kin_el;
+        Ok(s)
+    };
+
+    let record_fields = |backend: &crate::native_fem::NativeFemBackend,
+                         names: &[String],
+                         step: u64,
+                         time: f64,
+                         solver_dt: f64,
+                         artifacts: &mut crate::artifact_pipeline::ArtifactRecorder|
+     -> Result<(), RunError> {
+        for name in names {
+            let snap = backend.copy_mechanics_field_snapshot(name, step, time, solver_dt)?;
+            artifacts.record_field_snapshot(snap)?;
+        }
+        Ok(())
+    };
+
+    if exec_plan.relaxation.is_some()
+        || mech.mode == fullmag_ir::FemMechanicalModeIR::QuasistaticElasticity
+    {
+        backend.solve_mech_quasistatic(start_time_s)?;
+        let stats = build_stats(&backend, 1, start_time_s, 0.0)?;
+        artifacts.record_scalar(&stats)?;
+        steps.push(stats);
+        let all_names: Vec<String> = field_schedules.iter().map(|s| s.name.clone()).collect();
+        record_fields(&backend, &all_names, 1, start_time_s, 0.0, &mut artifacts)?;
+    } else {
+        let end_time_s = start_time_s + until_seconds.max(0.0);
+        let dt_nominal = exec_plan
+            .fixed_timestep
+            .or(mech.mechanical_dt)
+            .unwrap_or(1.0e-13)
+            .max(1.0e-21);
+
+        let stats0 = build_stats(&backend, 0, start_time_s, dt_nominal)?;
+        artifacts.record_scalar(&stats0)?;
+        steps.push(stats0);
+        let mut due_init = Vec::new();
+        for (idx, sched) in field_schedules.iter_mut().enumerate() {
+            if crate::schedules::is_due(start_time_s, sched.next_time) {
+                due_init.push(sched.name.clone());
+                last_sampled_steps[idx] = Some(0);
+                sched.last_sampled_time = Some(start_time_s);
+                if sched.every_seconds > 0.0 {
+                    sched.next_time = start_time_s + sched.every_seconds;
+                } else {
+                    sched.next_time = f64::INFINITY;
+                }
+            }
+        }
+        record_fields(
+            &backend,
+            &due_init,
+            0,
+            start_time_s,
+            dt_nominal,
+            &mut artifacts,
+        )?;
+
+        let mut t = start_time_s;
+        let mut step_count = 0u64;
+        let mut last_dt = dt_nominal;
+        while t + 1.0e-15 * end_time_s.abs().max(1.0) < end_time_s {
+            let dt_step = dt_nominal.min(end_time_s - t);
+            if dt_step <= 0.0 {
+                break;
+            }
+            backend.step_mech_only(t, dt_step)?;
+            t += dt_step;
+            step_count += 1;
+            last_dt = dt_step;
+
+            let stats = build_stats(&backend, step_count, t, dt_step)?;
+            artifacts.record_scalar(&stats)?;
+            steps.push(stats);
+
+            let mut due_names = Vec::new();
+            for (idx, sched) in field_schedules.iter_mut().enumerate() {
+                if crate::schedules::is_due(t, sched.next_time) {
+                    due_names.push(sched.name.clone());
+                    last_sampled_steps[idx] = Some(step_count);
+                    sched.last_sampled_time = Some(t);
+                    if sched.every_seconds > 0.0 {
+                        while sched.next_time <= t + 1.0e-15 * t.abs().max(1.0) {
+                            sched.next_time += sched.every_seconds;
+                        }
+                    } else {
+                        sched.next_time = f64::INFINITY;
+                    }
+                }
+            }
+            record_fields(&backend, &due_names, step_count, t, dt_step, &mut artifacts)?;
+        }
+
+        let missing_final: Vec<String> = field_schedules
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| last_sampled_steps[*idx] != Some(step_count))
+            .map(|(_, s)| s.name.clone())
+            .collect();
+        record_fields(
+            &backend,
+            &missing_final,
+            step_count,
+            t,
+            last_dt,
+            &mut artifacts,
+        )?;
+    }
+
+    let resolved_solver = backend.mechanics_resolved_linear_solver().ok().flatten();
+    if resolved_solver.is_some() && resolved_solver != provenance.resolved_linear_solver {
+        provenance.resolved_linear_solver = resolved_solver;
+        artifacts.replace_provenance_synchronously(provenance.clone())?;
+    }
+    let completion = crate::relaxation::resolve_stage_completion(
+        crate::types::RunStatus::Completed,
+        exec_plan.relaxation.as_ref(),
+        crate::relaxation::RelaxationCompletionMetrics::default(),
+    );
+    let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
+    Ok(ExecutedRun {
+        result: crate::types::RunResult {
+            status: crate::types::RunStatus::Completed,
+            steps,
+            final_magnetization: Vec::new(),
+            completion: Some(completion),
+        },
+        initial_magnetization: Vec::new(),
+        field_snapshots,
+        field_snapshot_count,
+        auxiliary_artifacts: Vec::new(),
+        provenance,
+    })
+}
+
 pub(crate) fn execute_fem_with_context_in_mode<'a>(
     engine: FemEngine,
     plan: &FemPlanIR,
@@ -2457,6 +2870,23 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
     #[cfg(not(any(feature = "fem-gpu", feature = "fem-native")))]
     let _ = physics_execution_context;
     let normalized_plan = normalized_fem_plan_for_runtime(plan)?;
+    #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
+    if normalized_plan.is_elastic_only() {
+        let _ = (stage_context, physics_execution_context, execution_mode);
+        if !matches!(engine, FemEngine::CpuNative | FemEngine::NativeGpu)
+            || normalized_plan.precision != fullmag_ir::ExecutionPrecision::Double
+            || live.is_some()
+        {
+            return Err(crate::fem_bidirectional_mechanics_pending_error());
+        }
+        return execute_pure_elastic_native_fem(
+            engine,
+            &normalized_plan,
+            until_seconds,
+            outputs,
+            artifact_writer,
+        );
+    }
     #[cfg(any(feature = "fem-gpu", feature = "fem-native"))]
     let mut normalized_plan = normalized_plan;
     reject_frozen_spins_fem_plan_execution(&normalized_plan)?;
@@ -2547,6 +2977,7 @@ pub(crate) fn execute_fem_with_context_in_mode<'a>(
             });
         }
         FemStaticPbcLane::ReferenceReduction => {
+            crate::validate_fem_plan_mechanics_execution_support(&normalized_plan)?;
             runtime_log_once(
                 "info",
                 &format!(
@@ -2801,6 +3232,14 @@ pub(crate) fn execute_fem_eigen_with_producer_identity_and_parallel_policy(
     parallel_policy: &fullmag_ir::ParallelExecutionPolicyIR,
     process_root: Option<&std::path::Path>,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fem_eigen_mechanics_execution_support(plan)?;
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        let use_gpu = matches!(execution.lane(), FemEigenExecutionLane::Gpu);
+        let mut executed =
+            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu)?;
+        execution.bind_execution_provenance(&mut executed.provenance);
+        return Ok(executed);
+    }
     // Adaptive policy is meaningful for independent Path points.  A Single
     // (or legacy no-sampling) plan remains one serial work item while the
     // requested policy stays in the execution provenance; rejecting it here
@@ -2905,6 +3344,14 @@ pub(crate) fn execute_fem_eigen_with_progress_and_producer_identity_and_parallel
     parallel_policy: &fullmag_ir::ParallelExecutionPolicyIR,
     process_root: Option<&std::path::Path>,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fem_eigen_mechanics_execution_support(plan)?;
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        let use_gpu = matches!(execution.lane(), FemEigenExecutionLane::Gpu);
+        let mut executed =
+            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu)?;
+        execution.bind_execution_provenance(&mut executed.provenance);
+        return Ok(executed);
+    }
     let mut executed = if let Some(executed) = {
         #[cfg(test)]
         {
@@ -2969,6 +3416,14 @@ pub(crate) fn execute_fem_eigen_with_progress_and_stage_handoff_and_producer_ide
     parallel_policy: &fullmag_ir::ParallelExecutionPolicyIR,
     process_root: Option<&std::path::Path>,
 ) -> Result<ExecutedRun, RunError> {
+    crate::validate_fem_eigen_mechanics_execution_support(plan)?;
+    if plan.include_mechanics || plan.mechanical_plan.is_some() {
+        let use_gpu = matches!(execution.lane(), FemEigenExecutionLane::Gpu);
+        let mut executed =
+            crate::fem::magnon_polaron::execute_fem_coupled_magnon_polaron_eigen(plan, use_gpu)?;
+        execution.bind_execution_provenance(&mut executed.provenance);
+        return Ok(executed);
+    }
     if matches!(plan.k_sampling, Some(fullmag_ir::KSamplingIR::Path { .. })) {
         let mut executed = crate::fem::execute_fem_eigen_path_with_producer_identity_and_parallel_policy(
             execution,
@@ -3477,6 +3932,18 @@ fn record_native_fem_initial_field_snapshots(
                     current_stats.dt,
                 )?,
             )?;
+        } else if backend.has_cpu_mechanics()
+            && crate::fem::relax::snapshots::is_mechanics_field_snapshot(&name)
+        {
+            artifacts.record_field_snapshot(
+                crate::fem::relax::snapshots::build_mechanics_field_snapshot(
+                    backend,
+                    &name,
+                    current_stats.step,
+                    current_stats.time,
+                    current_stats.dt,
+                )?,
+            )?;
         } else if artifacts.is_streaming() {
             let snapshot = backend.begin_field_snapshot(
                 &name,
@@ -3538,6 +4005,23 @@ fn execute_native_fem(
     }
     let native_relaxation_step =
         crate::fem::relax::algorithm::native_step_control(plan.relaxation.as_ref());
+    if let Some(mech) = plan.mechanics.as_ref() {
+        if mech.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain {
+            if !matches!(engine, FemEngine::CpuNative | FemEngine::NativeGpu)
+                || plan.precision != fullmag_ir::ExecutionPrecision::Double
+                || live.is_some()
+            {
+                return Err(crate::fem_bidirectional_mechanics_pending_error());
+            }
+            if native_relaxation_step.is_none() {
+                if let Some(fullmag_ir::IntegratorChoice::Abm3) = plan.integrator {
+                    return Err(RunError {
+                        message: "unsupported_fem_mechanics_integrator: ABM3 is not supported for bidirectional FEM elastodynamics; use RK4, RK45, RK23, or Heun".to_string(),
+                    });
+                }
+            }
+        }
+    }
     let time_events = crate::time_events::build_native_fem_stage_event_schedule(
         &plan.field_drives,
         &plan.solved_antenna_drive_bases,
@@ -3803,6 +4287,10 @@ fn execute_native_fem(
         let build_info = native_fem::strict_gpu_runtime_build_info()?;
         provenance.mfem_version = Some(build_info.mfem_version);
         provenance.hypre_version = Some(build_info.hypre_version);
+    }
+    if backend.has_cpu_mechanics() {
+        provenance.fem_mech_submesh_node_indices = Some(backend.copy_mech_vertex_to_parent()?);
+        provenance.resolved_linear_solver = backend.mechanics_resolved_linear_solver()?;
     }
     let mut artifacts = if let Some(writer) = artifact_writer {
         ArtifactRecorder::streaming(provenance.clone(), writer)
@@ -5111,6 +5599,10 @@ mod tests {
             k0_kittel_validation: None,
             solver_policy: None,
             magnetostatic_bc: Default::default(),
+            include_mechanics: false,
+            mechanical_plan: None,
+            equilibrium_mechanics: None,
+            mechanical_damping_policy: None,
         }
     }
 

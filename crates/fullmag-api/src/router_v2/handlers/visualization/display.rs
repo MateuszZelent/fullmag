@@ -628,6 +628,14 @@ fn valid_tensor_projection(value: &str) -> bool {
             | "spin_flow_x"
             | "spin_flow_y"
             | "spin_flow_z"
+            | "xx"
+            | "yy"
+            | "zz"
+            | "yz"
+            | "xz"
+            | "xy"
+            | "trace"
+            | "von_mises"
     )
 }
 
@@ -635,14 +643,12 @@ fn validate_tensor_projection_quantity(quantity_id: &str) -> Result<(), ApiError
     if fullmag_quantities::quantity_spec(quantity_id)
         .and_then(|spec| spec.tensor_descriptor())
         .is_none_or(|descriptor| {
-            descriptor.rank != 2
-                || descriptor.shape != [3, 3]
-                || descriptor.layout != "flow_major"
-                || descriptor.axes != ["flow", "spin"]
+            !descriptor.supports_flow_major_projections()
+                && !descriptor.supports_symmetric_voigt_6_projections()
         })
     {
         return Err(ApiError::bad_request(
-            "tensor_projection requires canonical flow-major tensor metadata",
+            "tensor_projection requires canonical flow-major or SymmetricVoigt6 tensor metadata",
         ));
     }
     Ok(())
@@ -958,6 +964,14 @@ fn validate_planar_tensor_projection(state: &PlanarVisualizationState) -> Result
             | PlanarFieldComponent::SpinFlowX
             | PlanarFieldComponent::SpinFlowY
             | PlanarFieldComponent::SpinFlowZ
+            | PlanarFieldComponent::Xx
+            | PlanarFieldComponent::Yy
+            | PlanarFieldComponent::Zz
+            | PlanarFieldComponent::Yz
+            | PlanarFieldComponent::Xz
+            | PlanarFieldComponent::Xy
+            | PlanarFieldComponent::Trace
+            | PlanarFieldComponent::VonMises
     ) {
         validate_tensor_projection_quantity(&state.quantity_id)?;
     }
@@ -1897,7 +1911,15 @@ fn project_planar_patch_to_compatibility_slice(
             | crate::schemas::visualization_state::PlanarFieldComponent::Frobenius
             | crate::schemas::visualization_state::PlanarFieldComponent::SpinFlowX
             | crate::schemas::visualization_state::PlanarFieldComponent::SpinFlowY
-            | crate::schemas::visualization_state::PlanarFieldComponent::SpinFlowZ => {
+            | crate::schemas::visualization_state::PlanarFieldComponent::SpinFlowZ
+            | crate::schemas::visualization_state::PlanarFieldComponent::Xx
+            | crate::schemas::visualization_state::PlanarFieldComponent::Yy
+            | crate::schemas::visualization_state::PlanarFieldComponent::Zz
+            | crate::schemas::visualization_state::PlanarFieldComponent::Yz
+            | crate::schemas::visualization_state::PlanarFieldComponent::Xz
+            | crate::schemas::visualization_state::PlanarFieldComponent::Xy
+            | crate::schemas::visualization_state::PlanarFieldComponent::Trace
+            | crate::schemas::visualization_state::PlanarFieldComponent::VonMises => {
                 FieldComponent::Magnitude
             }
         };

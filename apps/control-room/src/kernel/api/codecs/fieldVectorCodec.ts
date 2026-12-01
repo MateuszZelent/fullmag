@@ -468,6 +468,7 @@ function decodeFieldVectorScopeKind(
     case "airbox":
     case "full":
     case "magnetic_only":
+    case "mechanical_domain":
     case "layer":
     case "object":
     case "part":

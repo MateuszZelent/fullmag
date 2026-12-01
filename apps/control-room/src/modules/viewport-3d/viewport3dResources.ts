@@ -1642,6 +1642,14 @@ export interface Viewport3DFieldVectorRequestOptions {
   notifyOnError?: boolean;
   pauseLoad?: boolean;
   preparedSource?: PreparedInitialStateResource | null;
+  /**
+   * Whether to retain the last cached binary payload when the server responds
+   * with `not-applicable` (e.g. 404). Defaults to `true` for primary display
+   * fields; optional auxiliary carriers (such as mechanical warp `u`) pass
+   * `false` so stale displacement buffers are immediately cleared when `u`
+   * becomes unavailable.
+   */
+  retainCachedOnNotApplicable?: boolean;
 }
 
 export function useViewport3DFieldVectorRequest(
@@ -1654,6 +1662,7 @@ export function useViewport3DFieldVectorRequest(
   const quantityId = request.quantityId;
   const query = request.query;
   const preparedSource = preparedFieldSource(request, options.preparedSource);
+  const retainCachedOnNotApplicable = options.retainCachedOnNotApplicable ?? true;
   const unscopedRequestKey = useMemo(
     () => resolveViewport3DFieldVectorRequestResourceKey(request, preparedSource),
     [request, preparedSource],
@@ -1677,7 +1686,7 @@ export function useViewport3DFieldVectorRequest(
             requestKey,
             resources.getRevision(requestKey),
           ),
-          retainCachedOnNotApplicable: true,
+          retainCachedOnNotApplicable,
           signal,
         },
       );
@@ -1692,7 +1701,15 @@ export function useViewport3DFieldVectorRequest(
         ? null
         : resolveCachedFieldVectorEnvelope(fieldVectorCache, requestKey, data);
     },
-    [api, preparedSource, quantityId, query, requestKey, resources],
+    [
+      api,
+      preparedSource,
+      quantityId,
+      query,
+      requestKey,
+      resources,
+      retainCachedOnNotApplicable,
+    ],
   );
   const resolveRevision = useCallback(
     () => fieldVectorCache.peek(requestKey)?.etag ?? null,

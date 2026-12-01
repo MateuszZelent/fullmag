@@ -11,6 +11,7 @@
 #include "context.hpp"
 #include "cpu/mfem/runtime/stage_completion.hpp"
 #include "cpu/mfem/runtime/step_metrics.hpp"
+#include "gpu/cuda/mechanics/mechanical_state.hpp"
 
 #include <cstddef>
 #include <limits>
@@ -60,7 +61,8 @@ void gpu_rk_publish_final_step_stats(
     const double bulk_dmi_energy =
         ctx.dmi.bulk_enabled ? scalar(GpuFinalScalarSlot::BulkDmiEnergy) : 0.0;
     const double magnetoelastic_energy =
-        ctx.magnetoelastic.enabled ? scalar(GpuFinalScalarSlot::MagnetoelasticEnergy) : 0.0;
+        (ctx.magnetoelastic.enabled || gpu_mechanics_is_active(ctx))
+            ? scalar(GpuFinalScalarSlot::MagnetoelasticEnergy) : 0.0;
     const double max_h_eff = scalar(GpuFinalScalarSlot::MaxHEff);
     const double max_h_demag =
         ctx.demag.enabled ? scalar(GpuFinalScalarSlot::MaxHDemag) : 0.0;
@@ -81,6 +83,10 @@ void gpu_rk_publish_final_step_stats(
     stats.total_energy_joules =
         exchange_energy + demag_energy + external_energy + drive_energy + anisotropy_energy + cubic_anisotropy_energy +
         dmi_energy + bulk_dmi_energy + magnetoelastic_energy;
+    if (gpu_mechanics_is_active(ctx)) {
+        stats.total_energy_joules +=
+            ctx.gpu_mechanics->last_e_el_j + ctx.gpu_mechanics->last_e_kin_el_j;
+    }
     stats.max_effective_field_amplitude = max_h_eff;
     stats.max_demag_field_amplitude = max_h_demag;
     stats.max_torque_Apm = max_torque;

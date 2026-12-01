@@ -3004,6 +3004,13 @@ fn resolve_fem_magnetoelastic_plan(
                 )],
             });
         }
+        MagnetostrictionLawIR::Hexagonal { name, .. } => {
+            return Err(PlanError {
+                reasons: vec![format!(
+                    "hexagonal magnetostriction law '{name}' is not executable in legacy one-way prescribed-strain FEM; requires v2 multidomain magnetoelastic planner"
+                )],
+            });
+        }
     };
     Ok(Some((
         FemMagnetoelasticPlanIR {
@@ -3013,6 +3020,7 @@ fn resolve_fem_magnetoelastic_plan(
         },
         FemMechanicalPlanIR {
             mode: FemMechanicalModeIR::PrescribedStrain,
+            mech_object_ids: vec![body.name.clone()],
             body,
             elastic_material,
             magnetostriction_law: law_ir,
@@ -3022,6 +3030,20 @@ fn resolve_fem_magnetoelastic_plan(
             max_picard_iterations: None,
             picard_tolerance: None,
             mechanical_dt: None,
+            rho_inf: None,
+            materials_voigt_lab: Vec::new(),
+            acoustic_drives: Vec::new(),
+            time_scheme: fullmag_ir::FemMechanicalTimeSchemeIR::PrescribedStrain,
+            requested_linear_solver: fullmag_ir::FemMechanicalSolverKindIR::Auto,
+            resolved_linear_solver: fullmag_ir::FemMechanicalSolverKindIR::ExplicitLumpedMass,
+            use_mitc6_ans_eas: false,
+            use_b_bar_sri: false,
+            exclude_air_elements: true,
+            free_component_count: 0,
+            expected_rbm_nullspace_dim: 0,
+            thermal_temperature_k: 0.0,
+            thermal_rng_seed: 0,
+            absorbing_boundaries: Vec::new(),
         },
     )))
 }
@@ -3033,6 +3055,22 @@ fn geometry_to_object_id_map(
         .iter()
         .map(|entry| (entry.geometry_name.as_str(), entry.magnet_name.as_str()))
         .collect()
+}
+
+fn geometry_to_object_id_map_with_solids<'a>(
+    problem: &'a ProblemIR,
+    magnet_entries: &'a [crate::mesh::MagnetPlanningEntry],
+) -> BTreeMap<&'a str, &'a str> {
+    let mut map = geometry_to_object_id_map(magnet_entries);
+    if crate::mechanics::problem_has_v2_mechanics(problem) {
+        for obj in &problem.physics_objects {
+            map.entry(obj.geometry_id.as_str())
+                .or_insert(obj.object_id.as_str());
+            map.entry(obj.name.as_str())
+                .or_insert(obj.object_id.as_str());
+        }
+    }
+    map
 }
 
 fn plan_object_ids_match(a: &str, b: &str) -> bool {
@@ -4288,6 +4326,73 @@ fn gather_fem_material_field_plans(
     material_field_plans
 }
 
+fn elastic_only_placeholder_material() -> fullmag_ir::MaterialIR {
+    fullmag_ir::MaterialIR {
+        name: "elastic_only".to_string(),
+        ..Default::default()
+    }
+}
+
+fn collect_elastic_only_fem_mesh_parts(
+    problem: &ProblemIR,
+    errors: &mut Vec<String>,
+) -> (Vec<(String, fullmag_ir::MeshIR)>, Vec<Option<String>>) {
+    let mut seen_geoms = BTreeSet::new();
+    let mut mesh_parts = Vec::new();
+    let mut mesh_sources = Vec::new();
+    for module in &problem.elasticity_modules {
+        let Some(geometry_name) =
+            crate::mechanics::resolve_object_geometry_name(problem, &module.object_id)
+        else {
+            errors.push(format!(
+                "elastic object '{}' has no resolvable geometry entry",
+                module.object_id
+            ));
+            continue;
+        };
+        if !seen_geoms.insert(geometry_name.clone()) {
+            continue;
+        }
+        let mesh_asset = problem
+            .geometry_assets
+            .as_ref()
+            .and_then(|assets| {
+                assets
+                    .fem_mesh_assets
+                    .iter()
+                    .find(|asset| asset.geometry_name == geometry_name)
+            })
+            .cloned();
+        let Some(mesh_asset) = mesh_asset else {
+            errors.push(format!(
+                "elastic_only geometry '{}' requires a precomputed FEM mesh asset or shared fem_domain_mesh_asset; no MeshIR was provided",
+                geometry_name
+            ));
+            continue;
+        };
+        let mesh = match (&mesh_asset.mesh, &mesh_asset.mesh_source) {
+            (Some(mesh), _) => mesh.clone(),
+            (None, Some(source)) => match load_mesh_from_source(source) {
+                Ok(mesh) => mesh,
+                Err(message) => {
+                    errors.push(message);
+                    continue;
+                }
+            },
+            (None, None) => {
+                errors.push(format!(
+                    "geometry '{}' requires a FEM mesh asset with inline mesh or mesh_source",
+                    geometry_name
+                ));
+                continue;
+            }
+        };
+        mesh_parts.push((geometry_name, mesh));
+        mesh_sources.push(mesh_asset.mesh_source);
+    }
+    (mesh_parts, mesh_sources)
+}
+
 pub(crate) fn plan_fem(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
@@ -4501,6 +4606,15 @@ pub(crate) fn plan_fem(
         mesh_parts.push((geometry_name.to_string(), mesh));
         mesh_sources.push(mesh_asset.mesh_source);
     }
+    if problem.is_elastic_only() {
+        selected_material = Some(elastic_only_placeholder_material());
+        if resolved_domain_mesh_asset.is_none() {
+            let (elastic_parts, elastic_sources) =
+                collect_elastic_only_fem_mesh_parts(problem, &mut errors);
+            mesh_parts.extend(elastic_parts);
+            mesh_sources.extend(elastic_sources);
+        }
+    }
 
     let mut enable_exchange = false;
     let mut enable_demag = false;
@@ -4639,6 +4753,8 @@ pub(crate) fn plan_fem(
                 .to_string(),
         );
     }
+    let has_any_mechanics =
+        has_magnetoelastic || crate::mechanics::problem_has_v2_mechanics(problem);
     if !(enable_exchange
         || enable_demag
         || external_field.is_some()
@@ -4647,7 +4763,7 @@ pub(crate) fn plan_fem(
         || bulk_dmi.is_some()
         || has_material_interfacial_dmi
         || has_material_bulk_dmi
-        || has_magnetoelastic)
+        || has_any_mechanics)
     {
         errors.push(
             "the current FEM planning baseline requires at least one of Exchange, Demag, Zeeman, InterfacialDmi, RotatedInterfacialDmi, BulkDmi, or Magnetoelastic"
@@ -4686,7 +4802,8 @@ pub(crate) fn plan_fem(
         false,
         rotated_interfacial_dmi.is_some(),
         true,
-        has_magnetoelastic,
+        has_any_mechanics,
+        crate::mechanics::problem_has_bidirectional_mechanics(problem),
         problem
             .energy_terms
             .iter()
@@ -4792,21 +4909,28 @@ pub(crate) fn plan_fem(
         }
     }
 
-    let (magnetoelastic, mechanics) = resolve_fem_magnetoelastic_plan(problem)?
-        .map(|(magnetoelastic, mechanics)| (Some(magnetoelastic), Some(mechanics)))
-        .unwrap_or((None, None));
+    let (legacy_magnetoelastic, legacy_mechanics) = if crate::mechanics::problem_has_v2_mechanics(problem) {
+        (None, None)
+    } else {
+        resolve_fem_magnetoelastic_plan(problem)?
+            .map(|(magnetoelastic, mechanics)| (Some(magnetoelastic), Some(mechanics)))
+            .unwrap_or((None, None))
+    };
     let current_transports =
         resolve_current_transports(problem, CurrentTransportExecutableLane::Fem)?;
     let spin_torque =
         resolve_legacy_spin_torque(problem, SpinTorqueExecutableLane::Fem, &current_transports)?;
     let sot = resolve_sot_fields(problem, &current_transports, true)?;
 
-    let base_material =
-        selected_material.expect("validation should have caught missing FEM material");
-    let geometry_to_object_id = geometry_to_object_id_map(&magnet_entries);
+    let base_material = selected_material.unwrap_or_else(elastic_only_placeholder_material);
+    let geometry_to_object_id = geometry_to_object_id_map_with_solids(problem, &magnet_entries);
     let (mesh, raw_object_segments, mesh_source, mut initial_magnetization) =
         if let Some(domain_asset) = resolved_domain_mesh_asset.as_ref() {
-            let mut initial = vec![[0.0, 0.0, 0.0]; domain_asset.mesh.nodes.len()];
+            let mut initial = if problem.is_elastic_only() {
+                Vec::new()
+            } else {
+                vec![[0.0, 0.0, 0.0]; domain_asset.mesh.nodes.len()]
+            };
             for entry in &magnet_entries {
                 let matching_segments = domain_asset
                     .object_segments
@@ -5156,11 +5280,11 @@ pub(crate) fn plan_fem(
         air_box_config.as_ref(),
     );
 
-    // Phase-0C: enforce P1-only constraint.
-    // The native FEM backend currently supports only first-order (P1) H1
-    // finite elements (it asserts GetNDofs() == n_nodes).  Reject higher
-    // orders at the planner level with a clear error.
-    if fem_hints.order != 1 {
+    // Phase-0C: enforce P1-only constraint for magnetic-only lanes; v2
+    // magnetoelastic FEM additionally allows P2 (order=2, Tet10 + B-bar/SRI).
+    let allow_order_2_mechanics =
+        crate::mechanics::problem_has_v2_mechanics(problem) && fem_hints.order == 2;
+    if fem_hints.order != 1 && !allow_order_2_mechanics {
         return Err(PlanError {
             reasons: vec![format!(
                 "FEM backend currently supports only first-order (P1) elements \
@@ -5302,6 +5426,63 @@ pub(crate) fn plan_fem(
         &initial_magnetization,
         fem_hints.order,
     )?;
+
+    let mut material = material;
+    let mut region_materials = region_materials;
+    let (magnetoelastic, mechanics) = if crate::mechanics::problem_has_v2_mechanics(problem) {
+        let lowered = crate::mechanics::lower_fem_v2_mechanics(
+            problem,
+            &mesh,
+            &object_segments,
+            &resolved_mesh_parts,
+            fem_hints.order,
+            false,
+        )?;
+        if let Some(first_magnet) = problem.magnets.first() {
+            let delta_kc1 = first_magnet
+                .object_id
+                .as_deref()
+                .and_then(|oid| lowered.delta_kc1_by_object.get(oid).copied())
+                .or_else(|| lowered.delta_kc1_by_object.get(first_magnet.name.as_str()).copied())
+                .unwrap_or(0.0);
+            if delta_kc1 != 0.0 {
+                material.cubic_anisotropy_kc1 =
+                    Some(material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+                if let Some(axes) = first_magnet
+                    .object_id
+                    .as_deref()
+                    .and_then(|oid| lowered.cubic_axes_by_object.get(oid).copied())
+                    .or_else(|| lowered.cubic_axes_by_object.get(first_magnet.name.as_str()).copied())
+                {
+                    if material.cubic_anisotropy_axis1.is_none() {
+                        material.cubic_anisotropy_axis1 = Some(axes[0]);
+                    }
+                    if material.cubic_anisotropy_axis2.is_none() {
+                        material.cubic_anisotropy_axis2 = Some(axes[1]);
+                    }
+                }
+            }
+        }
+        for rm in &mut region_materials {
+            if let Some(&delta_kc1) = lowered.delta_kc1_by_object.get(rm.object_id.as_str()) {
+                if delta_kc1 != 0.0 {
+                    rm.material.cubic_anisotropy_kc1 =
+                        Some(rm.material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+                    if let Some(&axes) = lowered.cubic_axes_by_object.get(rm.object_id.as_str()) {
+                        if rm.material.cubic_anisotropy_axis1.is_none() {
+                            rm.material.cubic_anisotropy_axis1 = Some(axes[0]);
+                        }
+                        if rm.material.cubic_anisotropy_axis2.is_none() {
+                            rm.material.cubic_anisotropy_axis2 = Some(axes[1]);
+                        }
+                    }
+                }
+            }
+        }
+        (lowered.magnetoelastic, lowered.mechanics)
+    } else {
+        (legacy_magnetoelastic, legacy_mechanics)
+    };
 
     let mut fem_plan = FemPlanIR {
         gpu_bb_preconditioner: fem_hints.gpu_bb_preconditioner,
@@ -6112,6 +6293,14 @@ pub(crate) fn plan_fem_eigen(
     problem: &ProblemIR,
     resolved_backend: BackendTarget,
 ) -> Result<ExecutionPlanIR, PlanError> {
+    plan_fem_eigen_with_mechanics_proxy(problem, resolved_backend, false)
+}
+
+fn plan_fem_eigen_with_mechanics_proxy(
+    problem: &ProblemIR,
+    resolved_backend: BackendTarget,
+    allow_coupled_mechanics_proxy: bool,
+) -> Result<ExecutionPlanIR, PlanError> {
     let mut errors = Vec::new();
     crate::mtj::validate_mtj_problem_legality(problem, resolved_backend, false)?;
 
@@ -6140,10 +6329,34 @@ pub(crate) fn plan_fem_eigen(
         spin_wave_bc,
         magnetostatic_bc,
         mode_tracking,
+        include_mechanics,
+        equilibrium_mechanics,
+        mechanical_damping_policy,
         ..
     } = &problem.study
     else {
         unreachable!("plan_fem_eigen is only called for StudyIR::Eigenmodes");
+    };
+
+    if !*include_mechanics && (equilibrium_mechanics.is_some() || mechanical_damping_policy.is_some())
+    {
+        return Err(PlanError {
+            reasons: vec![
+                "equilibrium_mechanics and mechanical_damping_policy require include_mechanics=true"
+                    .to_string(),
+            ],
+        });
+    }
+    let certified_equilibrium_mechanics = if *include_mechanics {
+        crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
+        let eq_required = !problem.is_elastic_only() || !problem.mechanical_loads.is_empty();
+        crate::mechanics::validate_certified_equilibrium_mechanical_state(
+            equilibrium_mechanics.as_ref(),
+            problem.equilibrium_mechanical_state.as_ref(),
+            eq_required,
+        )?
+    } else {
+        None
     };
 
     if bias_field_sweep.is_some() {
@@ -6392,6 +6605,15 @@ pub(crate) fn plan_fem_eigen(
         mesh_parts.push((geometry_name.to_string(), mesh));
         mesh_sources.push(mesh_asset.mesh_source);
     }
+    if problem.is_elastic_only() {
+        selected_material = Some(elastic_only_placeholder_material());
+        if resolved_domain_mesh_asset.is_none() {
+            let (elastic_parts, elastic_sources) =
+                collect_elastic_only_fem_mesh_parts(problem, &mut errors);
+            mesh_parts.extend(elastic_parts);
+            mesh_sources.extend(elastic_sources);
+        }
+    }
 
     let mut enable_exchange = false;
     let mut enable_demag = false;
@@ -6442,6 +6664,8 @@ pub(crate) fn plan_fem_eigen(
                     "RotatedInterfacialDmi is not implemented for eigen execution".to_string(),
                 );
             }
+            fullmag_ir::EnergyTermIR::Magnetoelastic { .. }
+                if *include_mechanics || allow_coupled_mechanics_proxy => {}
             other => {
                 errors.push(format!(
                     "energy term '{:?}' is not yet executable in the FEM eigen baseline",
@@ -6462,7 +6686,8 @@ pub(crate) fn plan_fem_eigen(
         || enable_demag
         || external_field.is_some()
         || interfacial_dmi.is_some()
-        || bulk_dmi.is_some())
+        || bulk_dmi.is_some()
+        || (problem.is_elastic_only() && (*include_mechanics || allow_coupled_mechanics_proxy)))
     {
         errors.push(
             "the current FEM eigen baseline requires at least one of Exchange, Demag, Zeeman, InterfacialDmi, or BulkDmi"
@@ -6718,8 +6943,7 @@ pub(crate) fn plan_fem_eigen(
         return Err(PlanError { reasons: errors });
     }
 
-    let material =
-        selected_material.expect("validation should have caught missing FEM eigen material");
+    let material = selected_material.unwrap_or_else(elastic_only_placeholder_material);
     if floquet_airbox_dynamic_demag_cpu_path || floquet_airbox_dynamic_demag_gpu_path {
         if let Some(interaction) = first_unsupported_floquet_airbox_local_interaction(
             &material,
@@ -6741,10 +6965,14 @@ pub(crate) fn plan_fem_eigen(
             ],
         });
     }
-    let geometry_to_object_id = geometry_to_object_id_map(&magnet_entries);
+    let geometry_to_object_id = geometry_to_object_id_map_with_solids(problem, &magnet_entries);
     let (mesh, raw_object_segments, mesh_source, mut equilibrium_magnetization) =
         if let Some(domain_asset) = resolved_domain_mesh_asset.as_ref() {
-            let mut equilibrium = vec![[0.0, 0.0, 0.0]; domain_asset.mesh.nodes.len()];
+            let mut equilibrium = if problem.is_elastic_only() {
+                Vec::new()
+            } else {
+                vec![[0.0, 0.0, 0.0]; domain_asset.mesh.nodes.len()]
+            };
             for entry in &magnet_entries {
                 let matching_segments = domain_asset
                     .object_segments
@@ -6884,8 +7112,11 @@ pub(crate) fn plan_fem_eigen(
         return Err(PlanError { reasons: errors });
     }
 
-    // Phase-0C: enforce P1-only constraint (eigen path).
-    if fem_hints.order != 1 {
+    // Phase-0C: enforce P1-only constraint (eigen path), allowing P2 for coupled mechanics.
+    let allow_order_2_mechanics = (*include_mechanics || allow_coupled_mechanics_proxy)
+        && crate::mechanics::problem_has_v2_mechanics(problem)
+        && fem_hints.order == 2;
+    if fem_hints.order != 1 && !allow_order_2_mechanics {
         return Err(PlanError {
             reasons: vec![format!(
                 "FEM backend currently supports only first-order (P1) elements \
@@ -6944,6 +7175,46 @@ pub(crate) fn plan_fem_eigen(
         })
         .unwrap_or_default();
 
+    let mut material = material;
+    let mechanical_plan = if *include_mechanics {
+        let lowered = crate::mechanics::lower_fem_v2_mechanics(
+            problem,
+            &mesh,
+            &object_segments,
+            &resolved_mesh_parts,
+            fem_hints.order,
+            true,
+        )?;
+        if let Some(first_magnet) = problem.magnets.first() {
+            let delta_kc1 = first_magnet
+                .object_id
+                .as_deref()
+                .and_then(|oid| lowered.delta_kc1_by_object.get(oid).copied())
+                .or_else(|| lowered.delta_kc1_by_object.get(first_magnet.name.as_str()).copied())
+                .unwrap_or(0.0);
+            if delta_kc1 != 0.0 {
+                material.cubic_anisotropy_kc1 =
+                    Some(material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+                if let Some(axes) = first_magnet
+                    .object_id
+                    .as_deref()
+                    .and_then(|oid| lowered.cubic_axes_by_object.get(oid).copied())
+                    .or_else(|| lowered.cubic_axes_by_object.get(first_magnet.name.as_str()).copied())
+                {
+                    if material.cubic_anisotropy_axis1.is_none() {
+                        material.cubic_anisotropy_axis1 = Some(axes[0]);
+                    }
+                    if material.cubic_anisotropy_axis2.is_none() {
+                        material.cubic_anisotropy_axis2 = Some(axes[1]);
+                    }
+                }
+            }
+        }
+        lowered.mechanics
+    } else {
+        None
+    };
+
     let fem_plan = FemEigenPlanIR {
         mesh_name: mesh_name.clone(),
         mesh_source,
@@ -6982,6 +7253,10 @@ pub(crate) fn plan_fem_eigen(
         k0_kittel_validation,
         solver_policy,
         magnetostatic_bc: *magnetostatic_bc,
+        include_mechanics: *include_mechanics,
+        mechanical_plan,
+        equilibrium_mechanics: certified_equilibrium_mechanics,
+        mechanical_damping_policy: *mechanical_damping_policy,
     };
 
     if (floquet_airbox_dynamic_demag_cpu_path || floquet_airbox_dynamic_demag_gpu_path)
@@ -7118,9 +7393,32 @@ pub(crate) fn plan_fem_frequency_response(
         frequencies_hz,
         solver_policy,
         sampling,
+        include_mechanics,
+        equilibrium_mechanics,
+        mechanical_damping_policy,
     } = &problem.study
     else {
         unreachable!("plan_fem_frequency_response is only called for StudyIR::FrequencyResponse");
+    };
+
+    if !*include_mechanics && (equilibrium_mechanics.is_some() || mechanical_damping_policy.is_some())
+    {
+        return Err(PlanError {
+            reasons: vec![
+                "equilibrium_mechanics and mechanical_damping_policy require include_mechanics=true"
+                    .to_string(),
+            ],
+        });
+    }
+    let certified_equilibrium_mechanics = if *include_mechanics {
+        crate::mechanics::validate_deferred_v2_1_flags_and_gpu(problem)?;
+        crate::mechanics::validate_certified_equilibrium_mechanical_state(
+            equilibrium_mechanics.as_ref(),
+            problem.equilibrium_mechanical_state.as_ref(),
+            false,
+        )?
+    } else {
+        None
     };
 
     let mut errors = Vec::new();
@@ -7241,11 +7539,57 @@ pub(crate) fn plan_fem_frequency_response(
             }],
         },
         mode_tracking: None,
+        include_mechanics: false,
+        equilibrium_mechanics: None,
+        mechanical_damping_policy: None,
     };
 
-    let eigen_plan = plan_fem_eigen(&eigen_proxy, resolved_backend)?;
-    let BackendPlanIR::FemEigen(eigen) = eigen_plan.backend_plan else {
+    let eigen_plan = plan_fem_eigen_with_mechanics_proxy(
+        &eigen_proxy,
+        resolved_backend,
+        *include_mechanics,
+    )?;
+    let BackendPlanIR::FemEigen(mut eigen) = eigen_plan.backend_plan else {
         unreachable!("FEM eigen proxy must produce BackendPlanIR::FemEigen");
+    };
+
+    let mechanical_plan = if *include_mechanics {
+        let lowered = crate::mechanics::lower_fem_v2_mechanics(
+            problem,
+            &eigen.mesh,
+            &eigen.object_segments,
+            &eigen.mesh_parts,
+            eigen.fe_order,
+            true,
+        )?;
+        if let Some(first_magnet) = problem.magnets.first() {
+            let delta_kc1 = first_magnet
+                .object_id
+                .as_deref()
+                .and_then(|oid| lowered.delta_kc1_by_object.get(oid).copied())
+                .or_else(|| lowered.delta_kc1_by_object.get(first_magnet.name.as_str()).copied())
+                .unwrap_or(0.0);
+            if delta_kc1 != 0.0 {
+                eigen.material.cubic_anisotropy_kc1 =
+                    Some(eigen.material.cubic_anisotropy_kc1.unwrap_or(0.0) + delta_kc1);
+                if let Some(axes) = first_magnet
+                    .object_id
+                    .as_deref()
+                    .and_then(|oid| lowered.cubic_axes_by_object.get(oid).copied())
+                    .or_else(|| lowered.cubic_axes_by_object.get(first_magnet.name.as_str()).copied())
+                {
+                    if eigen.material.cubic_anisotropy_axis1.is_none() {
+                        eigen.material.cubic_anisotropy_axis1 = Some(axes[0]);
+                    }
+                    if eigen.material.cubic_anisotropy_axis2.is_none() {
+                        eigen.material.cubic_anisotropy_axis2 = Some(axes[1]);
+                    }
+                }
+            }
+        }
+        lowered.mechanics
+    } else {
+        None
     };
 
     let response_spin_wave_bc =
@@ -7308,6 +7652,10 @@ pub(crate) fn plan_fem_frequency_response(
         },
         periodic_constraint_sets: Vec::new(),
         equilibrium_provenance: frequency_response_equilibrium_provenance(problem)?,
+        include_mechanics: *include_mechanics,
+        mechanical_plan,
+        equilibrium_mechanics: certified_equilibrium_mechanics,
+        mechanical_damping_policy: *mechanical_damping_policy,
     };
     response_plan.periodic_constraint_sets =
         frequency_response_periodic_constraint_sets(&response_plan);

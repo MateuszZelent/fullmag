@@ -22,12 +22,34 @@ impl QuantitySpec {
                 .map(str::to_string)
                 .collect(),
             }),
+            QuantityId::Eps => Some(QuantityTensorDescriptor {
+                rank: 2,
+                shape: vec![3, 3],
+                layout: "symmetric_voigt_6".to_string(),
+                axes: vec!["spatial".to_string(), "spatial".to_string()],
+                component_labels: ["eps_xx", "eps_yy", "eps_zz", "eps_yz", "eps_xz", "eps_xy"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            }),
+            QuantityId::Sigma => Some(QuantityTensorDescriptor {
+                rank: 2,
+                shape: vec![3, 3],
+                layout: "symmetric_voigt_6".to_string(),
+                axes: vec!["spatial".to_string(), "spatial".to_string()],
+                component_labels: [
+                    "sigma_xx", "sigma_yy", "sigma_zz", "sigma_yz", "sigma_xz", "sigma_xy",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            }),
             _ => None,
         }
     }
 }
 
-const CATALOG: [QuantitySpec; 69] = [
+const CATALOG: [QuantitySpec; 77] = [
     QuantitySpec {
         id: QuantityId::M,
         label: "Magnetization",
@@ -328,35 +350,35 @@ const CATALOG: [QuantitySpec; 69] = [
         description: "Mechanical displacement field",
         shape: QuantityShape::VectorField,
         unit: "m",
-        interactive_preview: false,
-        cached_preview: false,
+        interactive_preview: true,
+        cached_preview: true,
         quick_access_label: Some("u"),
         scalar_metric_key: None,
-        ui_exposed: false,
+        ui_exposed: true,
         n_comp: 3,
         location: QuantityLocation::Node,
-        domain: QuantityDomain::FullDomain,
+        domain: QuantityDomain::MechanicalDomain,
         normalization_hint: NormalizationHint::MaxAbs,
         default_component: QuantityComponent::Vector3,
-        supports_preview_2d: false,
-        supports_preview_3d: false,
+        supports_preview_2d: true,
+        supports_preview_3d: true,
         supports_history: false,
         supports_export: true,
     },
     QuantitySpec {
         id: QuantityId::Eps,
         label: "Strain",
-        description: "Small-strain tensor in Voigt notation",
-        shape: QuantityShape::VectorField,
+        description: "Symmetric small-strain tensor [xx, yy, zz, yz, xz, xy] (tensor shear, no factor 2)",
+        shape: QuantityShape::TensorField,
         unit: "1",
         interactive_preview: false,
         cached_preview: false,
         quick_access_label: Some("eps"),
         scalar_metric_key: None,
-        ui_exposed: false,
+        ui_exposed: true,
         n_comp: 6,
         location: QuantityLocation::Cell,
-        domain: QuantityDomain::FullDomain,
+        domain: QuantityDomain::MechanicalDomain,
         normalization_hint: NormalizationHint::MaxAbs,
         default_component: QuantityComponent::Magnitude,
         supports_preview_2d: false,
@@ -367,17 +389,17 @@ const CATALOG: [QuantitySpec; 69] = [
     QuantitySpec {
         id: QuantityId::Sigma,
         label: "Stress",
-        description: "Cauchy stress tensor in Voigt notation",
-        shape: QuantityShape::VectorField,
+        description: "Symmetric Cauchy stress tensor [xx, yy, zz, yz, xz, xy]",
+        shape: QuantityShape::TensorField,
         unit: "Pa",
         interactive_preview: false,
         cached_preview: false,
         quick_access_label: Some("sigma"),
         scalar_metric_key: None,
-        ui_exposed: false,
+        ui_exposed: true,
         n_comp: 6,
         location: QuantityLocation::Cell,
-        domain: QuantityDomain::FullDomain,
+        domain: QuantityDomain::MechanicalDomain,
         normalization_hint: NormalizationHint::MaxAbs,
         default_component: QuantityComponent::Magnitude,
         supports_preview_2d: false,
@@ -626,10 +648,10 @@ const CATALOG: [QuantitySpec; 69] = [
         cached_preview: false,
         quick_access_label: None,
         scalar_metric_key: Some("e_el"),
-        ui_exposed: false,
+        ui_exposed: true,
         n_comp: 1,
         location: QuantityLocation::Global,
-        domain: QuantityDomain::FullDomain,
+        domain: QuantityDomain::MechanicalDomain,
         normalization_hint: NormalizationHint::None,
         default_component: QuantityComponent::Magnitude,
         supports_preview_2d: false,
@@ -647,10 +669,10 @@ const CATALOG: [QuantitySpec; 69] = [
         cached_preview: false,
         quick_access_label: None,
         scalar_metric_key: Some("e_kin_el"),
-        ui_exposed: false,
+        ui_exposed: true,
         n_comp: 1,
         location: QuantityLocation::Global,
-        domain: QuantityDomain::FullDomain,
+        domain: QuantityDomain::MechanicalDomain,
         normalization_hint: NormalizationHint::None,
         default_component: QuantityComponent::Magnitude,
         supports_preview_2d: false,
@@ -668,10 +690,10 @@ const CATALOG: [QuantitySpec; 69] = [
         cached_preview: false,
         quick_access_label: None,
         scalar_metric_key: Some("elastic_residual_norm"),
-        ui_exposed: false,
+        ui_exposed: true,
         n_comp: 1,
         location: QuantityLocation::Global,
-        domain: QuantityDomain::FullDomain,
+        domain: QuantityDomain::MechanicalDomain,
         normalization_hint: NormalizationHint::None,
         default_component: QuantityComponent::Magnitude,
         supports_preview_2d: false,
@@ -1205,6 +1227,175 @@ const CATALOG: [QuantitySpec; 69] = [
         supports_history: false,
         supports_export: true,
     },
+    // ── Bidirectional magnetoelastic / phonon quantities ──
+    QuantitySpec {
+        id: QuantityId::UDot,
+        label: "Mechanical Velocity",
+        description: "Mechanical displacement velocity v = du/dt (elastodynamics only)",
+        shape: QuantityShape::VectorField,
+        unit: "m/s",
+        interactive_preview: true,
+        cached_preview: true,
+        quick_access_label: Some("u_dot"),
+        scalar_metric_key: None,
+        ui_exposed: true,
+        n_comp: 3,
+        location: QuantityLocation::Node,
+        domain: QuantityDomain::MechanicalDomain,
+        normalization_hint: NormalizationHint::MaxAbs,
+        default_component: QuantityComponent::Vector3,
+        supports_preview_2d: true,
+        supports_preview_3d: true,
+        supports_history: false,
+        supports_export: true,
+    },
+    QuantitySpec {
+        id: QuantityId::EMel,
+        label: "Magnetoelastic Energy",
+        description: "Total magnetoelastic and magnetorotational coupling energy",
+        shape: QuantityShape::GlobalScalar,
+        unit: "J",
+        interactive_preview: false,
+        cached_preview: false,
+        quick_access_label: None,
+        scalar_metric_key: Some("e_mel"),
+        ui_exposed: true,
+        n_comp: 1,
+        location: QuantityLocation::Global,
+        domain: QuantityDomain::MagneticOnly,
+        normalization_hint: NormalizationHint::None,
+        default_component: QuantityComponent::Magnitude,
+        supports_preview_2d: false,
+        supports_preview_3d: false,
+        supports_history: true,
+        supports_export: true,
+    },
+    QuantitySpec {
+        id: QuantityId::EdenEl,
+        label: "Elastic Energy Density",
+        description: "Spatial elastic strain energy density",
+        shape: QuantityShape::SpatialScalar,
+        unit: "J/m³",
+        interactive_preview: true,
+        cached_preview: false,
+        quick_access_label: Some("ε_el"),
+        scalar_metric_key: None,
+        ui_exposed: true,
+        n_comp: 1,
+        location: QuantityLocation::Cell,
+        domain: QuantityDomain::MechanicalDomain,
+        normalization_hint: NormalizationHint::MaxAbs,
+        default_component: QuantityComponent::Magnitude,
+        supports_preview_2d: true,
+        supports_preview_3d: true,
+        supports_history: false,
+        supports_export: true,
+    },
+    QuantitySpec {
+        id: QuantityId::EdenMel,
+        label: "Magnetoelastic Energy Density",
+        description: "Spatial canonical traceless magnetoelastic and magnetorotational energy density",
+        shape: QuantityShape::SpatialScalar,
+        unit: "J/m³",
+        interactive_preview: true,
+        cached_preview: false,
+        quick_access_label: Some("ε_mel"),
+        scalar_metric_key: None,
+        ui_exposed: true,
+        n_comp: 1,
+        location: QuantityLocation::Cell,
+        domain: QuantityDomain::MagneticOnly,
+        normalization_hint: NormalizationHint::MaxAbs,
+        default_component: QuantityComponent::Magnitude,
+        supports_preview_2d: true,
+        supports_preview_3d: true,
+        supports_history: false,
+        supports_export: true,
+    },
+    QuantitySpec {
+        id: QuantityId::EdenKinEl,
+        label: "Elastic Kinetic Energy Density",
+        description: "Spatial mechanical kinetic energy density (elastodynamics only)",
+        shape: QuantityShape::SpatialScalar,
+        unit: "J/m³",
+        interactive_preview: true,
+        cached_preview: false,
+        quick_access_label: Some("ε_kin_el"),
+        scalar_metric_key: None,
+        ui_exposed: true,
+        n_comp: 1,
+        location: QuantityLocation::Cell,
+        domain: QuantityDomain::MechanicalDomain,
+        normalization_hint: NormalizationHint::MaxAbs,
+        default_component: QuantityComponent::Magnitude,
+        supports_preview_2d: true,
+        supports_preview_3d: true,
+        supports_history: false,
+        supports_export: true,
+    },
+    QuantitySpec {
+        id: QuantityId::OmegaRot,
+        label: "Lattice Rotation",
+        description: "Antisymmetric local lattice rotation [omega_23, omega_13, omega_12]",
+        shape: QuantityShape::VectorField,
+        unit: "1",
+        interactive_preview: true,
+        cached_preview: true,
+        quick_access_label: Some("ω_rot"),
+        scalar_metric_key: None,
+        ui_exposed: true,
+        n_comp: 3,
+        location: QuantityLocation::Cell,
+        domain: QuantityDomain::MechanicalDomain,
+        normalization_hint: NormalizationHint::MaxAbs,
+        default_component: QuantityComponent::Vector3,
+        supports_preview_2d: true,
+        supports_preview_3d: true,
+        supports_history: false,
+        supports_export: true,
+    },
+    QuantitySpec {
+        id: QuantityId::SigmaRot,
+        label: "Magnetorotational Stress",
+        description: "Antisymmetric Melcher magnetorotational stress [sigma_rot_23, sigma_rot_13, sigma_rot_12]",
+        shape: QuantityShape::VectorField,
+        unit: "Pa",
+        interactive_preview: true,
+        cached_preview: true,
+        quick_access_label: Some("σ_rot"),
+        scalar_metric_key: None,
+        ui_exposed: true,
+        n_comp: 3,
+        location: QuantityLocation::Cell,
+        domain: QuantityDomain::MagneticOnly,
+        normalization_hint: NormalizationHint::MaxAbs,
+        default_component: QuantityComponent::Vector3,
+        supports_preview_2d: true,
+        supports_preview_3d: true,
+        supports_history: false,
+        supports_export: true,
+    },
+    QuantitySpec {
+        id: QuantityId::ModeHybridizationIndex,
+        label: "Mode Hybridization Index",
+        description: "Dimensionless phonon participation index chi_ph in [0, 1] per coupled eigenmode",
+        shape: QuantityShape::GlobalScalar,
+        unit: "1",
+        interactive_preview: false,
+        cached_preview: false,
+        quick_access_label: None,
+        scalar_metric_key: Some("mode_hybridization_index"),
+        ui_exposed: true,
+        n_comp: 1,
+        location: QuantityLocation::Global,
+        domain: QuantityDomain::MechanicalDomain,
+        normalization_hint: NormalizationHint::None,
+        default_component: QuantityComponent::Magnitude,
+        supports_preview_2d: false,
+        supports_preview_3d: false,
+        supports_history: false,
+        supports_export: true,
+    },
     QuantitySpec {
         id: QuantityId::MtjResistance,
         label: "MTJ Resistance",
@@ -1620,11 +1811,19 @@ mod tests {
     fn mechanical_magnetoelastic_quantities_are_canonical_but_not_previewed_yet() {
         let expected = [
             ("u", QuantityShape::VectorField, "m"),
-            ("eps", QuantityShape::VectorField, "1"),
-            ("sigma", QuantityShape::VectorField, "Pa"),
+            ("u_dot", QuantityShape::VectorField, "m/s"),
+            ("eps", QuantityShape::TensorField, "1"),
+            ("sigma", QuantityShape::TensorField, "Pa"),
+            ("omega_rot", QuantityShape::VectorField, "1"),
+            ("sigma_rot", QuantityShape::VectorField, "Pa"),
+            ("eden_el", QuantityShape::SpatialScalar, "J/m³"),
+            ("eden_mel", QuantityShape::SpatialScalar, "J/m³"),
+            ("eden_kin_el", QuantityShape::SpatialScalar, "J/m³"),
             ("E_el", QuantityShape::GlobalScalar, "J"),
+            ("E_mel", QuantityShape::GlobalScalar, "J"),
             ("E_kin_el", QuantityShape::GlobalScalar, "J"),
             ("elastic_residual_norm", QuantityShape::GlobalScalar, "1"),
+            ("mode_hybridization_index", QuantityShape::GlobalScalar, "1"),
         ];
 
         for (id, shape, unit) in expected {
@@ -1635,8 +1834,21 @@ mod tests {
             );
             assert_eq!(spec.shape, shape);
             assert_eq!(spec.unit, unit);
-            assert!(!spec.interactive_preview);
-            assert!(!spec.cached_preview);
+            assert!(spec.ui_exposed);
+            match shape {
+                QuantityShape::VectorField => {
+                    assert!(spec.interactive_preview);
+                    assert!(spec.cached_preview);
+                }
+                QuantityShape::SpatialScalar => {
+                    assert!(spec.interactive_preview);
+                    assert!(!spec.cached_preview);
+                }
+                QuantityShape::TensorField | QuantityShape::GlobalScalar => {
+                    assert!(!spec.interactive_preview);
+                    assert!(!spec.cached_preview);
+                }
+            }
         }
     }
 
@@ -1725,7 +1937,6 @@ mod tests {
         assert!(materialized.contains(&"spin_current_tensor"));
         assert!(!materialized.contains(&"E_total"));
     }
-
     #[test]
     fn mtj_electrical_spin_diode_and_vortex_quantities_are_canonical() {
         let expected = [

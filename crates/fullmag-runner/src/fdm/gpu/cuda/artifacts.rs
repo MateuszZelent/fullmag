@@ -312,6 +312,22 @@ pub(crate) fn capture_initial_cuda_fields(
         if is_gpu_m1_transport_publication_quantity(&name) {
             continue;
         }
+        if crate::fdm::cpu::elastodynamics_driver::is_mechanical_field_name(&name) {
+            if let Some(elasto) = plan.elastodynamics.as_ref() {
+                let snapshot = super::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(
+                    backend,
+                    elasto,
+                    cell_count,
+                    &name,
+                    stats.step,
+                    super::canonical_fdm_publication_time(plan, stats.time),
+                    stats.dt,
+                )?;
+                artifacts.record_field_snapshot(snapshot)?;
+                capture_ledger.mark_recorded(&name, stats.step, stats.time);
+                continue;
+            }
+        }
         if is_host_resolved_field_quantity(&name) {
             let values =
                 copy_cuda_field_snapshot_with_plan(backend, plan, &name, cell_count, stats.time)?;
@@ -479,6 +495,22 @@ pub(crate) fn record_cuda_due_outputs(
         gpu_transport,
     )?;
     for name in native_names {
+        if crate::fdm::cpu::elastodynamics_driver::is_mechanical_field_name(&name) {
+            if let Some(elasto) = plan.elastodynamics.as_ref() {
+                let snapshot = super::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(
+                    backend,
+                    elasto,
+                    cell_count,
+                    &name,
+                    stats.step,
+                    super::canonical_fdm_publication_time(plan, stats.time),
+                    stats.dt,
+                )?;
+                artifacts.record_field_snapshot(snapshot)?;
+                capture_ledger.mark_recorded(&name, stats.step, stats.time);
+                continue;
+            }
+        }
         if is_host_resolved_field_quantity(&name) {
             let values =
                 copy_cuda_field_snapshot_with_plan(backend, plan, &name, cell_count, stats.time)?;
@@ -549,15 +581,19 @@ pub(crate) fn record_cuda_final_outputs(
     let _ = scalar_schedules;
 
     let mut requested_field_names = Vec::new();
+    let is_direct_minimizer =
+        crate::relaxation::direct_minimizer::direct_minimizer_control(plan.relaxation.as_ref())
+            .is_some();
     append_unique_field_names(
         &mut requested_field_names,
         field_schedules
             .iter()
             .filter(|schedule| {
-                schedule
-                    .last_sampled_time
-                    .map(|time| !same_time(time, latest_stats.time))
-                    .unwrap_or(true)
+                is_direct_minimizer
+                    || schedule
+                        .last_sampled_time
+                        .map(|time| !same_time(time, latest_stats.time))
+                        .unwrap_or(true)
             })
             .map(|schedule| schedule.name.clone()),
     );
@@ -591,6 +627,22 @@ pub(crate) fn record_cuda_final_outputs(
     )?;
 
     for name in native_names {
+        if crate::fdm::cpu::elastodynamics_driver::is_mechanical_field_name(&name) {
+            if let Some(elasto) = plan.elastodynamics.as_ref() {
+                let snapshot = super::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(
+                    backend,
+                    elasto,
+                    cell_count,
+                    &name,
+                    latest_stats.step,
+                    super::canonical_fdm_publication_time(plan, latest_stats.time),
+                    latest_stats.dt,
+                )?;
+                artifacts.record_field_snapshot(snapshot)?;
+                capture_ledger.mark_recorded(&name, latest_stats.step, latest_stats.time);
+                continue;
+            }
+        }
         if is_host_resolved_field_quantity(&name) {
             let values = copy_cuda_field_snapshot_with_plan(
                 backend,

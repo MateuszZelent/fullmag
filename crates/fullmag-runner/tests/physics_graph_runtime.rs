@@ -77,6 +77,7 @@ fn exact_field_drive_direct_minimizer_problem() -> ProblemIR {
             max_relaxation_time_s: None,
         },
         sampling: problem.study.sampling().clone(),
+        mechanics: None,
     };
     problem.physics_graph = Some(serde_json::json!({
         "schema_version": "physics_graph.v1",

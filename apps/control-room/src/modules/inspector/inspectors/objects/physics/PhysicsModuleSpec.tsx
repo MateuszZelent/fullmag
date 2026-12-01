@@ -93,6 +93,7 @@ import {
 } from "./physicsShared";
 import {
   applyThermalOrPbcStudyPatch,
+  buildElasticityAndMagnetoelasticObjectParams,
   buildThermalElasticAndPbcRows,
 } from "./ThermalAndTransportPhysicsSpecs";
 
@@ -226,6 +227,7 @@ export function PhysicsModuleInspectorPanel({
         physicsGraphStatus: physicsGraph.status,
         physicsModuleId: modRef?.physicsModuleId,
         rawKind,
+        scene: scene.data,
         sceneObj,
         sceneStudy: scene.data?.study,
         scopeKind,
@@ -243,7 +245,7 @@ export function PhysicsModuleInspectorPanel({
       physicsGraph.data?.modules?.length,
       physicsGraph.status,
       rawKind,
-      scene.data?.study,
+      scene.data,
       sceneObj,
       scopeKind,
       selectedGraphModule,
@@ -669,6 +671,7 @@ export function PhysicsModuleInspectorPanel({
                   const params: JsonObject =
                     buildAnisotropyObjectParams(draft) ??
                     buildExchangeOrDmiObjectParams(draft) ??
+                    buildElasticityAndMagnetoelasticObjectParams(draft) ??
                     {};
 
                   await runAuthoringMutationWithHistory(

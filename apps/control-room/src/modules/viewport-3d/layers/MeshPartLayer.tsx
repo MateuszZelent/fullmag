@@ -65,7 +65,9 @@ import {
   modeCompositionTargetIdForMeshPart,
   resolveModeCompositionMeshPartRenderPlan,
 } from "../model/modeCompositionViewportProjection";
-import { createMeshPartSurfaceGeometry, resolveMeshPartWireframeEdgeIndices, resolveMeshPartPointNodeSelection, resolveMeshPartScalarColors, resolveRetainedMeshPartScalarColors, scalarColorBufferMatchesRetainedSettings, recordMeshPartSurfaceAdoption, resolveMeshPartVisibleScalarColorState, resolveMeshPartSurfacePassPolicies, createMeshPartScalarShaderMaterials, resolveMeshPartVectorLayerInput, hasMeshPartRenderableLayer, resolveMeshPartSurfacePickIdentity, MESH_PART_SURFACE_USER_DATA } from "./MeshPartLayer.model";
+import { isVisualizationAirboxIdentity } from "@/kernel/selection/selectionTypes";
+import { useViewport3DCommandState } from "../viewport3dStore";
+import { applyMechanicalDisplacementWarp, createMeshPartSurfaceGeometry, resolveMechanicalDisplacementRevisionToken, resolveMeshPartWireframeEdgeIndices, resolveMeshPartPointNodeSelection, resolveMeshPartScalarColors, resolveRetainedMeshPartScalarColors, scalarColorBufferMatchesRetainedSettings, recordMeshPartSurfaceAdoption, resolveMeshPartVisibleScalarColorState, resolveMeshPartSurfacePassPolicies, createMeshPartScalarShaderMaterials, resolveMeshPartVectorLayerInput, hasMeshPartRenderableLayer, resolveMeshPartSurfacePickIdentity, MESH_PART_SURFACE_USER_DATA, type MechanicalDisplacementCarrier } from "./MeshPartLayer.model";
 
 const MESH_PART_GEOMETRY_UPLOAD_FRAME_BUDGET_MS = 3;
 
@@ -83,6 +85,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   renderVisible = true,
   partModel,
   magnetizationTexturePreview,
+  mechanicalDisplacementField,
   meshQualityColors,
   modeCompositionId,
   modeCompositionPhase = null,
@@ -107,6 +110,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   renderVisible?: boolean;
   partModel: Viewport3DTopologyPartRenderModel<Viewport3DMeshPart>;
   magnetizationTexturePreview: Viewport3DMagnetizationTexturePreview | null;
+  mechanicalDisplacementField?: MechanicalDisplacementCarrier | null;
   meshQualityColors: ScalarColorBuffer | null;
   modeCompositionId: string | null;
   /** Live phase cell of the modal layer; materials bind it, renders never read it. */
@@ -136,6 +140,45 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   useEffect(() => () => topologyUploadManager.dispose(), [topologyUploadManager]);
 
   const part = partModel.part;
+  const mechanicalWarpScale = useViewport3DCommandState().widgets.mechanicalWarpScale;
+  const isAirboxPart = isVisualizationAirboxIdentity(part);
+  const resolvedDisplacementField = useMemo<MechanicalDisplacementCarrier | null>(() => {
+    if (isAirboxPart || mechanicalWarpScale <= 0) return null;
+    if (mechanicalDisplacementField && mechanicalDisplacementField.nComp === 3) {
+      return mechanicalDisplacementField;
+    }
+    const partPassBuffer = fieldModel?.targetPasses.get(part.id)?.fieldBuffer;
+    if (
+      partPassBuffer &&
+      partPassBuffer.quantityId === "u" &&
+      partPassBuffer.componentCount === 3
+    ) {
+      return {
+        quantityId: partPassBuffer.quantityId,
+        nComp: partPassBuffer.componentCount,
+        pointCount: partPassBuffer.pointCount,
+        values: partPassBuffer.values,
+        nodeIndices: partPassBuffer.nodeIndices,
+      };
+    }
+    return null;
+  }, [fieldModel, isAirboxPart, mechanicalDisplacementField, mechanicalWarpScale, part.id]);
+  const effectivePositions = useMemo(
+    () =>
+      topologyModel
+        ? applyMechanicalDisplacementWarp({
+            basePositions: topologyModel.positions,
+            displacementField: resolvedDisplacementField,
+            warpScale: mechanicalWarpScale,
+            isAirboxPart,
+          })
+        : null,
+    [isAirboxPart, mechanicalWarpScale, resolvedDisplacementField, topologyModel],
+  );
+  const effectiveWarpKey =
+    !isAirboxPart && resolvedDisplacementField && mechanicalWarpScale > 0
+      ? `:warp=${mechanicalWarpScale}:${resolveMechanicalDisplacementRevisionToken(resolvedDisplacementField)}`
+      : "";
   const topologyRevision = topologyModel?.meshRevision ?? null;
   const surfaceIndices = partModel.surfaceIndices;
   const surfaceGeometryProjection = resolveMeshPartSurfaceGeometryProjection(
@@ -151,31 +194,31 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     indices: Uint32Array | null;
   }>(), []);
   const createSurfaceGeometry = useCallback(() => {
-    if (!topologyModel) return null;
+    if (!topologyModel || !effectivePositions) return null;
     const next = createMeshPartSurfaceGeometry({
       expandSurfaceFaces,
-      positions: topologyModel.positions,
+      positions: effectivePositions,
       surfaceIndices,
     });
-    if (next) surfaceOwners.set(next, { positions: topologyModel.positions, indices: surfaceIndices });
+    if (next) surfaceOwners.set(next, { positions: effectivePositions, indices: surfaceIndices });
     return next;
-  }, [expandSurfaceFaces, surfaceIndices, topologyModel, surfaceOwners]);
+  }, [effectivePositions, expandSurfaceFaces, surfaceIndices, topologyModel, surfaceOwners]);
   const geometry = useViewport3DGeometryUpload({
     createGeometry: createSurfaceGeometry,
     dirtyReason: "mesh-part-surface",
     enabled: Boolean(topologyModel && surfaceIndices?.length),
     estimatedBytes:
-      (topologyModel?.positions.byteLength ?? 0) +
+      (effectivePositions?.byteLength ?? 0) +
       (surfaceIndices?.byteLength ?? 0),
     invalidate,
     itemCount: surfaceIndices?.length ?? 0,
-    key: buildMeshPartSurfaceGeometryUploadKey({
+    key: `${buildMeshPartSurfaceGeometryUploadKey({
       indicesByteLength: surfaceIndices?.byteLength ?? 0,
       partId: part.id,
-      positionsByteLength: topologyModel?.positions.byteLength ?? 0,
+      positionsByteLength: effectivePositions?.byteLength ?? 0,
       projection: surfaceGeometryProjection,
       topologyRevision,
-    }),
+    })}${effectiveWarpKey}`,
     lane: "topology-index",
     targetRevision: topologyRevision === null ? null : String(topologyRevision),
     tracker,
@@ -188,21 +231,21 @@ export const MeshPartLayer = memo(function MeshPartLayer({
     renderSettings.wireframeVisible,
   );
   const createEdgeGeometry = useCallback(() => {
-    if (!topologyModel || !edgeIndices) return null;
+    if (!topologyModel || !effectivePositions || !edgeIndices) return null;
     const next = new BufferGeometry();
-    attachViewport3DSharedTopologyPosition(next, topologyModel.positions);
+    attachViewport3DSharedTopologyPosition(next, effectivePositions);
     next.setIndex(new BufferAttribute(edgeIndices, 1));
     return next;
-  }, [edgeIndices, topologyModel]);
+  }, [edgeIndices, effectivePositions, topologyModel]);
   const edgeGeometry = useViewport3DGeometryUpload({
     createGeometry: createEdgeGeometry,
     dirtyReason: "mesh-part-wireframe",
     enabled: Boolean(topologyModel && edgeIndices?.length),
     estimatedBytes:
-      (topologyModel?.positions.byteLength ?? 0) + (edgeIndices?.byteLength ?? 0),
+      (effectivePositions?.byteLength ?? 0) + (edgeIndices?.byteLength ?? 0),
     invalidate,
     itemCount: edgeIndices?.length ?? 0,
-    key: `mesh-part-wireframe:${part.id}:scope=${renderSettings.wireframeGeometryScope ?? "surface"}:topology=${topologyRevision ?? "none"}:positions=${topologyModel?.positions.byteLength ?? 0}:indices=${edgeIndices?.byteLength ?? 0}`,
+    key: `mesh-part-wireframe:${part.id}:scope=${renderSettings.wireframeGeometryScope ?? "surface"}:topology=${topologyRevision ?? "none"}:positions=${effectivePositions?.byteLength ?? 0}:indices=${edgeIndices?.byteLength ?? 0}${effectiveWarpKey}`,
     lane: "topology-index",
     targetRevision: topologyRevision === null ? null : String(topologyRevision),
     tracker,
@@ -216,15 +259,18 @@ export const MeshPartLayer = memo(function MeshPartLayer({
   const nodeSelectionIndices = meshPartPointSelectionIndices(nodeSelection);
   const createPointGeometry = useCallback(() => {
     if (!renderSettings.pointsVisible) return null;
-    if (!topologyModel) return null;
-    return createViewport3DIndexedPointGeometry(topologyModel, nodeSelection);
-  }, [nodeSelection, renderSettings.pointsVisible, topologyModel]);
+    if (!topologyModel || !effectivePositions) return null;
+    return createViewport3DIndexedPointGeometry(
+      { nodeCount: topologyModel.nodeCount, positions: effectivePositions },
+      nodeSelection,
+    );
+  }, [effectivePositions, nodeSelection, renderSettings.pointsVisible, topologyModel]);
   const pointGeometry = useViewport3DGeometryUpload({
     createGeometry: createPointGeometry,
     dirtyReason: "mesh-part-points",
-    enabled: Boolean(renderSettings.pointsVisible && topologyModel),
+    enabled: Boolean(renderSettings.pointsVisible && topologyModel && effectivePositions),
     estimatedBytes:
-      (topologyModel?.positions.byteLength ?? 0) +
+      (effectivePositions?.byteLength ?? 0) +
       (nodeSelectionIndices?.length ?? 0) * Uint32Array.BYTES_PER_ELEMENT,
     invalidate,
     itemCount:
@@ -232,7 +278,7 @@ export const MeshPartLayer = memo(function MeshPartLayer({
       meshPartPointSelectionCount(nodeSelection) ??
       topologyModel?.nodeCount ??
       0,
-    key: `mesh-part-points:${part.id}:scope=${renderSettings.geometryScope}:topology=${topologyRevision ?? "none"}:positions=${topologyModel?.positions.byteLength ?? 0}:selection=${meshPartPointSelectionRevision(nodeSelection)}`,
+    key: `mesh-part-points:${part.id}:scope=${renderSettings.geometryScope}:topology=${topologyRevision ?? "none"}:positions=${effectivePositions?.byteLength ?? 0}:selection=${meshPartPointSelectionRevision(nodeSelection)}${effectiveWarpKey}`,
     lane: "topology-index",
     targetRevision: topologyRevision === null ? null : String(topologyRevision),
     tracker,

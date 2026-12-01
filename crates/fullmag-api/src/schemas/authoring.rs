@@ -621,6 +621,18 @@ pub struct SceneResource {
     pub spin_torques: Vec<fullmag_authoring::SceneSpinTorque>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oersted_fields: Vec<fullmag_authoring::SceneOerstedField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub elasticity_modules: Vec<fullmag_ir::ObjectElasticityModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub magnetoelastic_modules: Vec<fullmag_ir::ObjectMagnetoelasticModuleIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub acoustic_drives: Vec<fullmag_ir::AcousticDriveIR>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<BTreeMap<String, Value>>)]
+    pub mechanical_bcs: Vec<fullmag_ir::MechanicalBoundaryConditionIR>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(additional_properties, nullable)]
     pub study: Option<BTreeMap<String, Value>>,

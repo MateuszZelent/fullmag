@@ -112,6 +112,8 @@ fn fem_tetra_linear_slice_via_planar_engine(
         crate::field_projection::ComponentSelection::SpinFlow(axis) => {
             PlanarComponent::SpinFlow(axis)
         }
+        crate::field_projection::ComponentSelection::Trace => PlanarComponent::Trace,
+        crate::field_projection::ComponentSelection::VonMises => PlanarComponent::VonMises,
         crate::field_projection::ComponentSelection::AbsIndex(index) => {
             return Err(ApiError::bad_request(format!(
                 "invalid_component: FEM planar slice supports vector components 0..2, got {index}"

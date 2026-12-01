@@ -843,6 +843,7 @@ fn merge_snapshot_preserving_step_telemetry(
         dt_suggested: step_stats.dt_suggested,
         error_estimate: step_stats.error_estimate,
         rejected_attempts: step_stats.rejected_attempts,
+        fsal_reused: step_stats.fsal_reused,
         wall_time_ns: step_stats.wall_time_ns,
         hot_loop_d2h_bytes: step_stats.hot_loop_d2h_bytes,
         hot_loop_host_sync_count: step_stats.hot_loop_host_sync_count,
@@ -919,6 +920,7 @@ fn adaptive_batch_execution_eligible(
     plan.adaptive_timestep.is_some()
         && plan.relaxation.is_none()
         && plan.spin_transport_plans.is_empty()
+        && plan.elastodynamics.is_none()
         // The native batch path captures the RHS in a CUDA graph and freezes
         // scalar parameters at capture time. J(t) requires host-selected RK
         // stages and event clipping, so it must use the regular step loop.
@@ -1225,6 +1227,257 @@ fn adaptive_batch_target(
 }
 
 #[cfg(feature = "cuda")]
+fn execute_pure_elastic_fdm_gpu(
+    requested_device: &str,
+    execution_mode: fullmag_ir::ExecutionMode,
+    plan: &FdmPlanIR,
+    until_seconds: f64,
+    outputs: &[OutputIR],
+    artifact_writer: Option<ArtifactPipelineSender>,
+) -> Result<ExecutedRun, RunError> {
+    let Some(elasto) = plan.elastodynamics.as_ref() else {
+        return Err(RunError {
+            message: "CUDA FDM elastic_only plan missing FdmElastodynamicsPlanIR".to_string(),
+        });
+    };
+    if elasto.mode == fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
+        return Err(RunError {
+            message: "CUDA FDM elastic_only execution forbids PrescribedStrain mode".to_string(),
+        });
+    }
+    super::elastodynamics_binding::ensure_cuda_elastodynamics_supported(Some(elasto))?;
+    if plan.precision == fullmag_ir::ExecutionPrecision::Single
+        && elasto.mode != fullmag_ir::FdmMechanicalModeIR::VerletSubcycled
+    {
+        return Err(RunError {
+            message: format!(
+                "UnsupportedCapability(\"fdm_gpu_elastic_only_precision_unsupported\"): CUDA FDM elastic_only single precision supports VerletSubcycled only; mode={:?} requires double precision",
+                elasto.mode
+            ),
+        });
+    }
+    let mut backend = NativeFdmBackend::create_elastic_only(plan)?;
+    let device_info = backend.device_info()?;
+    let (receipt_lifecycle, initial_execution_receipt) =
+        crate::fdm::gpu::cuda::native::residency::FdmGpuReceiptLifecycle::begin(
+            &backend,
+            requested_device,
+            execution_mode,
+        )?;
+    let precision_str = match plan.precision {
+        fullmag_ir::ExecutionPrecision::Single => "single",
+        fullmag_ir::ExecutionPrecision::Double => "double",
+    };
+    let mut provenance = ExecutionProvenance {
+        execution_engine: "cuda_fdm".to_string(),
+        precision: precision_str.to_string(),
+        uses_cuda_kernels: Some(true),
+        device_name: Some(device_info.name.clone()),
+        compute_capability: Some(device_info.compute_capability.clone()),
+        cuda_driver_version: Some(device_info.driver_version),
+        cuda_runtime_version: Some(device_info.runtime_version),
+        fdm_gpu_execution_receipt: Some(initial_execution_receipt),
+        ..ExecutionProvenance::default()
+    };
+    let mut artifacts = match artifact_writer {
+        Some(writer) => ArtifactRecorder::streaming(provenance.clone(), writer),
+        None => ArtifactRecorder::in_memory(provenance.clone()),
+    };
+    let start_time_s = plan.time_stage.start_time_s;
+    let mut field_schedules = collect_field_schedules(outputs)?;
+    for sched in &mut field_schedules {
+        sched.next_time = start_time_s;
+    }
+    let mut last_sampled_steps: Vec<Option<u64>> = vec![None; field_schedules.len()];
+    let mut steps = Vec::new();
+    let wall_start = Instant::now();
+
+    let record_gpu_mech_fields = |backend: &NativeFdmBackend,
+                                  names: &[String],
+                                  step: u64,
+                                  time: f64,
+                                  solver_dt: f64,
+                                  artifacts: &mut ArtifactRecorder|
+     -> Result<(), RunError> {
+        for name in names {
+            let snap = super::elastodynamics_binding::copy_cuda_mechanical_field_snapshot(
+                backend, elasto, 0, name, step, time, solver_dt,
+            )?;
+            artifacts.record_field_snapshot(snap)?;
+        }
+        Ok(())
+    };
+
+    let build_gpu_elastic_stats = |backend: &NativeFdmBackend,
+                                   step: u64,
+                                   time: f64,
+                                   dt: f64,
+                                   wall_ns: u64|
+     -> Result<StepStats, RunError> {
+        let (e_el, e_kin_el, _e_mel, res_norm, _max_u, _max_eps) = backend.get_mech_scalars()?;
+        Ok(StepStats {
+            step,
+            time,
+            dt,
+            e_el,
+            e_kin_el,
+            e_total: e_el + e_kin_el,
+            elastic_residual_norm: res_norm,
+            wall_time_ns: wall_ns,
+            ..StepStats::default()
+        })
+    };
+
+    if plan.relaxation.is_some()
+        || elasto.mode == fullmag_ir::FdmMechanicalModeIR::Quasistatic
+    {
+        backend.solve_mech_quasistatic(start_time_s)?;
+        let stats = build_gpu_elastic_stats(
+            &backend,
+            1,
+            start_time_s,
+            0.0,
+            wall_start.elapsed().as_nanos() as u64,
+        )?;
+        artifacts.record_scalar(&stats)?;
+        steps.push(stats);
+        let all_names: Vec<String> = field_schedules.iter().map(|s| s.name.clone()).collect();
+        record_gpu_mech_fields(&backend, &all_names, 1, start_time_s, 0.0, &mut artifacts)?;
+    } else {
+        let end_time_s = start_time_s + until_seconds.max(0.0);
+        let default_dt = match elasto.mode {
+            fullmag_ir::FdmMechanicalModeIR::ImexZHevi => elasto.dt_imex_z_cfl_s,
+            _ => elasto.dt_explicit_cfl_s,
+        };
+        let dt_nominal = plan
+            .fixed_timestep
+            .or(elasto.mechanical_dt)
+            .unwrap_or(default_dt)
+            .max(1e-21);
+
+        let stats0 = build_gpu_elastic_stats(
+            &backend,
+            0,
+            start_time_s,
+            dt_nominal,
+            wall_start.elapsed().as_nanos() as u64,
+        )?;
+        artifacts.record_scalar(&stats0)?;
+        steps.push(stats0);
+        let mut due_init = Vec::new();
+        for (idx, sched) in field_schedules.iter_mut().enumerate() {
+            if is_due(start_time_s, sched.next_time) {
+                due_init.push(sched.name.clone());
+                last_sampled_steps[idx] = Some(0);
+                sched.last_sampled_time = Some(start_time_s);
+                if sched.every_seconds > 0.0 {
+                    sched.next_time = start_time_s + sched.every_seconds;
+                } else {
+                    sched.next_time = f64::INFINITY;
+                }
+            }
+        }
+        record_gpu_mech_fields(
+            &backend,
+            &due_init,
+            0,
+            start_time_s,
+            dt_nominal,
+            &mut artifacts,
+        )?;
+
+        let mut t = start_time_s;
+        let mut step_count = 0u64;
+        let mut last_dt = dt_nominal;
+        while t + 1.0e-15 * end_time_s.abs().max(1.0) < end_time_s {
+            let dt_step = dt_nominal.min(end_time_s - t);
+            if dt_step <= 0.0 {
+                break;
+            }
+            backend.step_mech_only(t, dt_step)?;
+            t += dt_step;
+            step_count += 1;
+            last_dt = dt_step;
+
+            let stats = build_gpu_elastic_stats(
+                &backend,
+                step_count,
+                t,
+                dt_step,
+                wall_start.elapsed().as_nanos() as u64,
+            )?;
+            artifacts.record_scalar(&stats)?;
+            steps.push(stats);
+
+            let mut due_names = Vec::new();
+            for (idx, sched) in field_schedules.iter_mut().enumerate() {
+                if is_due(t, sched.next_time) {
+                    due_names.push(sched.name.clone());
+                    last_sampled_steps[idx] = Some(step_count);
+                    sched.last_sampled_time = Some(t);
+                    if sched.every_seconds > 0.0 {
+                        while sched.next_time <= t + 1.0e-15 * t.abs().max(1.0) {
+                            sched.next_time += sched.every_seconds;
+                        }
+                    } else {
+                        sched.next_time = f64::INFINITY;
+                    }
+                }
+            }
+            record_gpu_mech_fields(
+                &backend,
+                &due_names,
+                step_count,
+                t,
+                dt_step,
+                &mut artifacts,
+            )?;
+        }
+
+        let missing_final: Vec<String> = field_schedules
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| last_sampled_steps[*idx] != Some(step_count))
+            .map(|(_, s)| s.name.clone())
+            .collect();
+        record_gpu_mech_fields(
+            &backend,
+            &missing_final,
+            step_count,
+            t,
+            last_dt,
+            &mut artifacts,
+        )?;
+    }
+
+    receipt_lifecycle.finalize_after_outcome(
+        &backend,
+        &mut provenance,
+        Some(&mut artifacts),
+        Ok(()),
+    )?;
+    let completion = crate::relaxation::resolve_stage_completion(
+        RunStatus::Completed,
+        plan.relaxation.as_ref(),
+        crate::relaxation::RelaxationCompletionMetrics::default(),
+    );
+    let (field_snapshots, field_snapshot_count, provenance) = artifacts.finish();
+    Ok(ExecutedRun {
+        result: RunResult {
+            status: RunStatus::Completed,
+            steps,
+            final_magnetization: Vec::new(),
+            completion: Some(completion),
+        },
+        initial_magnetization: Vec::new(),
+        field_snapshots,
+        field_snapshot_count,
+        auxiliary_artifacts: Vec::new(),
+        provenance,
+    })
+}
+
+#[cfg(feature = "cuda")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PersistentCudaFdmSessionStats {
     pub(crate) create_count: usize,
@@ -1409,6 +1662,25 @@ fn execute_cuda_fdm_impl(
     mut terminal: Option<crate::constraints::FdmTerminalContext<'_>>,
     mut persistent_session: Option<&mut PersistentCudaFdmSession>,
 ) -> Result<ExecutedRun, RunError> {
+    if plan.is_elastic_only() {
+        let _ = requested_backend;
+        if live.is_some() {
+            return Err(crate::fdm_bidirectional_mechanics_pending_error());
+        }
+        if terminal.is_some() {
+            return Err(RunError {
+                message: "elastic_only CUDA FDM elastodynamics does not support frozen-spins terminal replay context".to_string(),
+            });
+        }
+        return execute_pure_elastic_fdm_gpu(
+            requested_device,
+            execution_mode,
+            plan,
+            until_seconds,
+            outputs,
+            artifact_writer,
+        );
+    }
     if plan.slonczewski_time_expression.is_some() && execution_mode != fullmag_ir::ExecutionMode::Extended {
         return Err(RunError { message: "Slonczewski CUDA time_expression requires extended mode for scalar substep evaluation".into() });
     }
@@ -1453,6 +1725,25 @@ fn execute_cuda_fdm_impl(
         });
     }
     crate::solver_runtime::selection::reject_frozen_spins_cuda_plan_execution(plan)?;
+    if let Some(elasto) = plan.elastodynamics.as_ref() {
+        if elasto.mode != fullmag_ir::FdmMechanicalModeIR::PrescribedStrain {
+            super::elastodynamics_binding::ensure_cuda_elastodynamics_supported(Some(elasto))?;
+            if direct_minimizer_control(plan.relaxation.as_ref()).is_none() {
+                let integrator = plan.integrator.unwrap_or(fullmag_ir::IntegratorChoice::Heun);
+                if matches!(integrator, fullmag_ir::IntegratorChoice::Abm3)
+                    || (matches!(integrator, fullmag_ir::IntegratorChoice::Rk4)
+                        && plan.precision == fullmag_ir::ExecutionPrecision::Single)
+                {
+                    return Err(RunError {
+                        message: format!(
+                            "UnsupportedCapability(\"fdm_gpu_integrator_elastodynamics_unsupported\"): native CUDA FDM elastodynamics does not support integrator={integrator:?} with precision={:?}",
+                            plan.precision
+                        ),
+                    });
+                }
+            }
+        }
+    }
     if plan.frozen_spins.is_some() && direct_minimizer_control(plan.relaxation.as_ref()).is_some() {
         return Err(RunError {
             message: "frozen_spins_cuda_direct_minimizer_unqualified: native CUDA BB/NCG does not yet consume the resolved frozen reference during trial retractions".to_string(),
@@ -1508,6 +1799,7 @@ fn execute_cuda_fdm_impl(
         && plan.thermal_seed_config.is_none()
         && plan.slonczewski_time_expression.is_none()
         && plan.oersted_time_dep_kind == 0
+        && plan.elastodynamics.is_none()
         && terminal.is_none()
         && outputs.is_empty()
         && artifact_writer.is_none();
@@ -1572,6 +1864,13 @@ fn execute_cuda_fdm_impl(
             NativeFdmBackend::create_with_stats_policy(plan, observation_policy.native)?
         }
     };
+    if plan
+        .elastodynamics
+        .as_ref()
+        .is_some_and(|e| e.mode == fullmag_ir::FdmMechanicalModeIR::Quasistatic)
+    {
+        backend.solve_mech_quasistatic(0.0)?;
+    }
     if let Some(session) = gpu_transport.as_ref() {
         let binding = session.llg_binding().map_err(|error| RunError {
             message: format!("materializing public GPU M1 LLG binding failed: {error}"),
@@ -1765,6 +2064,7 @@ fn execute_cuda_fdm_impl(
         None
     };
 
+    let mut any_fsal_reused = false;
     if let Some(direct_minimizer) = direct_minimizer_control(plan.relaxation.as_ref()) {
         direct_minimizer_ran = true;
         magnetization_cache.invalidate();
@@ -1793,6 +2093,7 @@ fn execute_cuda_fdm_impl(
     } else {
         let mut dt = initial_dt.expect("LLG execution requires a resolved timestep policy");
         let mut last_live_stats_snapshot: Option<Instant> = None;
+        let mut prev_fsal_saved = backend.fsal_rhs_evaluations_saved();
         while current_time < until_seconds {
             if use_adaptive_batch {
                 if current_time + OUTPUT_TIME_TOLERANCE >= until_seconds {
@@ -1958,6 +2259,11 @@ fn execute_cuda_fdm_impl(
             if let Some(next_dt) = stats.dt_suggested {
                 dt = next_dt;
             }
+            let fsal_saved_now = backend.fsal_rhs_evaluations_saved();
+            let step_fsal_reused = fsal_saved_now > prev_fsal_saved;
+            prev_fsal_saved = fsal_saved_now;
+            any_fsal_reused |= step_fsal_reused;
+            stats.fsal_reused = step_fsal_reused;
             let due_scalar_row = scalar_row_due(&scalar_schedules, stats.time);
             let stage_table_due = artifacts.accepted_step_table_due(stats.step);
             let native_relaxation_control = plan.relaxation.is_some()
@@ -2373,6 +2679,7 @@ fn execute_cuda_fdm_impl(
         backend.copy_m(cell_count)?
     };
     if let Some(final_stats) = latest_stats.as_mut() {
+        final_stats.fsal_reused |= any_fsal_reused;
         apply_average_m_to_step_stats_with_active_mask(
             final_stats,
             &final_magnetization,

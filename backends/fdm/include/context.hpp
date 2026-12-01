@@ -121,6 +121,10 @@ struct AsyncPreviewSnapshotPool {
     bool initialized = false;
 };
 
+namespace elastodynamics {
+struct ElastodynamicsDeviceWorkspace;
+} // namespace elastodynamics
+
 struct Context;
 
 enum class GpuTransportStageRole { Rhs, EndpointCandidate };
@@ -747,6 +751,14 @@ struct Context {
     // allocation-free and never invokes CUDA APIs or synchronization.
     std::shared_ptr<ExecutionReceiptState> execution_receipt =
         std::make_shared<ExecutionReceiptState>();
+    fullmag_cuda_wait_mode_provenance_v1 cuda_wait_mode_provenance{
+        FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1,
+        static_cast<uint32_t>(sizeof(fullmag_cuda_wait_mode_provenance_v1)),
+        FULLMAG_CUDA_WAIT_MODE_REQUEST_DEFAULT,
+        FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT,
+        FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_UNKNOWN,
+        0};
+    bool cuda_wait_mode_provenance_valid = false;
     fullmag_fdm_checkpoint_execution_identity_v3 checkpoint_execution_identity_v3{};
     bool checkpoint_execution_identity_v3_valid = false;
     fullmag_fdm_workspace_dependency_identity_v1 workspace_dependency_identity_v1{};
@@ -1119,6 +1131,13 @@ struct Context {
     fullmag_fdm_interrupt_poll_fn interrupt_poll = nullptr;
     void *interrupt_poll_user_data = nullptr;
     bool step_interrupted = false;
+
+    // Native CUDA elastodynamics workspace (Task 8: fdm_gpu_cuda).
+    elastodynamics::ElastodynamicsDeviceWorkspace *elasto_ws = nullptr;
+    bool has_elastodynamics_v1 = false;
+    uint32_t elasto_mode = 0;
+    uint32_t elasto_scheme = 0;
+    uint32_t elasto_solver_resolved = 0;
 };
 
 inline bool context_gpu_workspace_checked_add(
@@ -2541,7 +2560,10 @@ inline bool context_mtj_has_interface_stt(const Context &) { return false; }
 #endif
 
 inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
-    uint64_t required_operator_mask = FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR;
+    const bool elastic_only_ctx =
+        ctx.cell_count == 0u && !ctx.has_multilayer_plan_v2 && ctx.has_elastodynamics_v1;
+    uint64_t required_operator_mask =
+        elastic_only_ctx ? 0ULL : FULLMAG_FDM_OPERATOR_LLG_INTEGRATOR;
     if (ctx.adaptive_enabled ||
         ctx.stats_mode == FULLMAG_FDM_STATS_FULL ||
         ctx.stats_mode == FULLMAG_FDM_STATS_CONTROL) {
@@ -2589,6 +2611,24 @@ inline uint64_t fullmag_fdm_required_operator_mask(const Context &ctx) {
     if (ctx.gpu_transport_rhs.active || ctx.mtj_transport != nullptr) {
         required_operator_mask |= FULLMAG_FDM_OPERATOR_GPU_TRANSPORT;
     }
+    if (ctx.has_elastodynamics_v1) {
+        if (!elastic_only_ctx) {
+            required_operator_mask |= FULLMAG_FDM_OPERATOR_MAGNETOELASTIC;
+        }
+        if (ctx.elasto_mode == FULLMAG_FDM_MECH_MODE_VERLET_SUBCYC) {
+            required_operator_mask |= FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_VERLET;
+        } else if (ctx.elasto_mode == FULLMAG_FDM_MECH_MODE_IMEX_Z_HEVI) {
+            required_operator_mask |= FULLMAG_FDM_OPERATOR_ELASTODYNAMICS_IMEX_Z;
+        } else if (ctx.elasto_mode == FULLMAG_FDM_MECH_MODE_IMPLICIT_HHT) {
+            required_operator_mask |= FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE;
+        } else if (ctx.elasto_mode == FULLMAG_FDM_MECH_MODE_QUASISTATIC) {
+            if (ctx.elasto_solver_resolved == FULLMAG_FDM_LINEAR_SOLVER_DIRECT_CUDSS_MKL) {
+                required_operator_mask |= FULLMAG_FDM_OPERATOR_MECH_DIRECT_SOLVE;
+            } else {
+                required_operator_mask |= FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE;
+            }
+        }
+    }
     return required_operator_mask;
 }
 
@@ -2634,7 +2674,9 @@ inline uint64_t context_local_pipeline_active_feature_mask(const Context &ctx) {
 }
 
 inline bool context_local_pipeline_graph_is_resolved(const Context &ctx) {
-    return ctx.adaptive_enabled &&
+    return ctx.elasto_ws == nullptr &&
+        !ctx.has_elastodynamics_v1 &&
+        ctx.adaptive_enabled &&
         (ctx.stats_mode == FULLMAG_FDM_STATS_NONE ||
          (ctx.adaptive_public_batch_call_count != 0 &&
           ctx.stats_mode != FULLMAG_FDM_STATS_FULL)) &&
@@ -2934,7 +2976,7 @@ inline void fullmag_fdm_commit_operator_residency(Context &ctx) {
     std::lock_guard<std::mutex> lock(state.accounting_mutex);
     const uint64_t required = fullmag_fdm_required_operator_mask(ctx);
     state.required_operator_mask |= required;
-    for (uint64_t bit = 1; bit <= FULLMAG_FDM_OPERATOR_GPU_TRANSPORT; bit <<= 1) {
+    for (uint64_t bit = 1; bit <= FULLMAG_FDM_OPERATOR_MECH_ITERATIVE_SOLVE; bit <<= 1) {
         if ((required & bit) != 0) {
             state.device_operator_mask |= bit;
             state.host_operator_mask &= ~bit;
@@ -3222,12 +3264,19 @@ inline void restore_m_from_tmp(Context &ctx) {
     cudaMemcpy(ctx.m.z, ctx.tmp.z, bytes, cudaMemcpyDeviceToDevice);
 }
 
+namespace elastodynamics {
+bool elasto_restore_state_from_pre_step(Context &ctx, cudaStream_t stream);
+} // namespace elastodynamics
+
 inline void abort_step_after_interrupt(Context &ctx, bool invalidate_fsal = true) {
     ctx.step_interrupted = true;
     if (invalidate_fsal) {
         ctx.fsal_valid = false;
     }
     restore_m_from_tmp(ctx);
+    if (ctx.elasto_ws != nullptr) {
+        (void)elastodynamics::elasto_restore_state_from_pre_step(ctx, nullptr);
+    }
 }
 
 inline bool abort_step_from_tmp(Context &ctx, bool invalidate_fsal = true) {

@@ -70,12 +70,17 @@ pub struct PhysicsModuleIR {
     pub family_payload: Value,
 }
 
+pub const MAGNETOELASTIC_REQUIRES_OBJECT_ELASTICITY: &str =
+    "magnetoelastic_requires_object_elasticity";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PhysicsEdgeIR {
     pub kind: String,
     pub source_id: String,
     pub target_id: String,
     pub status: PhysicsActivation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -211,6 +216,7 @@ pub fn normalize_physics_graph(scene: &SceneDocument) -> Result<PhysicsGraphIR, 
                     source_id: spin.current_source_id.clone(),
                     target_id: spin.id.clone(),
                     status: activation,
+                    reason: None,
                 });
                 let statuses = module_statuses(&modules);
                 for (interface_index, interface) in spin.interfaces.iter().enumerate() {
@@ -292,6 +298,7 @@ pub fn normalize_physics_graph(scene: &SceneDocument) -> Result<PhysicsGraphIR, 
                         source_id,
                         target_id: id,
                         status: activation,
+                        reason: None,
                     });
                 }
             }
@@ -362,6 +369,7 @@ pub fn normalize_physics_graph(scene: &SceneDocument) -> Result<PhysicsGraphIR, 
                         source_id,
                         target_id: id,
                         status: activation,
+                        reason: None,
                     });
                 }
             }
@@ -423,6 +431,145 @@ pub fn normalize_physics_graph(scene: &SceneDocument) -> Result<PhysicsGraphIR, 
                 source_path: "/study/external_field".to_string(),
                 presentation: presentation("external_field", "External magnetic field"),
                 family_payload: serde_json::json!({"field_B_T": field}),
+            },
+        )?;
+    }
+
+    let mut elasticity_by_object: BTreeMap<String, String> = BTreeMap::new();
+    for (index, module) in scene.elasticity_modules.iter().enumerate() {
+        let source_path = format!("/elasticity_modules/{index}");
+        let region = SceneRegionRef {
+            object_id: module.object_id.clone(),
+            region_id: None,
+        };
+        validate_region(&region, &object_ids, scene, &source_path)?;
+        elasticity_by_object
+            .entry(module.object_id.clone())
+            .or_insert_with(|| module.id.clone());
+        push_module(
+            &mut modules,
+            PhysicsModuleIR {
+                id: module.id.clone(),
+                kind: "elasticity".to_string(),
+                applies_to: vec![PhysicsScopeRef::Object {
+                    object_id: module.object_id.clone(),
+                }],
+                solve_domain: vec![region],
+                depends_on: Vec::new(),
+                activation: PhysicsActivation::Active,
+                authored_state: "authored".to_string(),
+                capability: "semantic_only".to_string(),
+                source_path,
+                presentation: presentation("elasticity", "Object elasticity"),
+                family_payload: serde_json::to_value(module).expect("elasticity payload"),
+            },
+        )?;
+    }
+
+    let statuses = module_statuses(&modules);
+    for (index, module) in scene.magnetoelastic_modules.iter().enumerate() {
+        let source_path = format!("/magnetoelastic_modules/{index}");
+        let region = SceneRegionRef {
+            object_id: module.object_id.clone(),
+            region_id: None,
+        };
+        validate_region(&region, &object_ids, scene, &source_path)?;
+        let (depends_on, activation, capability, edge) =
+            if let Some(elasticity_id) = elasticity_by_object.get(&module.object_id) {
+                let activation =
+                    dependency_activation(PhysicsActivation::Active, elasticity_id, &statuses);
+                (
+                    vec![elasticity_id.clone()],
+                    activation,
+                    "semantic_only".to_string(),
+                    PhysicsEdgeIR {
+                        kind: "elasticity_to_magnetoelastic".to_string(),
+                        source_id: elasticity_id.clone(),
+                        target_id: module.id.clone(),
+                        status: activation,
+                        reason: None,
+                    },
+                )
+            } else {
+                let missing_source = format!("missing:elasticity:{}", module.object_id);
+                (
+                    vec![missing_source.clone()],
+                    PhysicsActivation::Blocked,
+                    MAGNETOELASTIC_REQUIRES_OBJECT_ELASTICITY.to_string(),
+                    PhysicsEdgeIR {
+                        kind: "elasticity_to_magnetoelastic".to_string(),
+                        source_id: missing_source,
+                        target_id: module.id.clone(),
+                        status: PhysicsActivation::Blocked,
+                        reason: Some(MAGNETOELASTIC_REQUIRES_OBJECT_ELASTICITY.to_string()),
+                    },
+                )
+            };
+        push_module(
+            &mut modules,
+            PhysicsModuleIR {
+                id: module.id.clone(),
+                kind: "magnetoelastic".to_string(),
+                applies_to: vec![PhysicsScopeRef::Object {
+                    object_id: module.object_id.clone(),
+                }],
+                solve_domain: vec![region],
+                depends_on,
+                activation,
+                authored_state: "authored".to_string(),
+                capability,
+                source_path,
+                presentation: presentation("magnetoelastic", "Magnetoelastic coupling"),
+                family_payload: serde_json::to_value(module).expect("magnetoelastic payload"),
+            },
+        )?;
+        edges.push(edge);
+    }
+
+    let statuses = module_statuses(&modules);
+    for (index, drive) in scene.acoustic_drives.iter().enumerate() {
+        let source_path = format!("/acoustic_drives/{index}");
+        let drive_id = drive.drive_id().to_string();
+        let object_id = drive.object_id().to_string();
+        let region = SceneRegionRef {
+            object_id: object_id.clone(),
+            region_id: None,
+        };
+        validate_region(&region, &object_ids, scene, &source_path)?;
+        let (depends_on, activation) =
+            if let Some(elasticity_id) = elasticity_by_object.get(&object_id) {
+                (
+                    vec![elasticity_id.clone()],
+                    dependency_activation(PhysicsActivation::Active, elasticity_id, &statuses),
+                )
+            } else {
+                (Vec::new(), PhysicsActivation::Blocked)
+            };
+        let pres = match drive {
+            fullmag_ir::AcousticDriveIR::IdtSurfaceTraction { .. } => {
+                presentation("idt_surface_traction", "IDT surface acoustic drive")
+            }
+            fullmag_ir::AcousticDriveIR::PicosecondLaserStrain { .. } => {
+                presentation("picosecond_laser_strain", "Picosecond laser strain pulse")
+            }
+            fullmag_ir::AcousticDriveIR::HarmonicSurfaceTraction { .. } => {
+                presentation("harmonic_surface_traction", "Harmonic surface traction drive")
+            }
+        };
+        push_module(
+            &mut modules,
+            PhysicsModuleIR {
+                id: drive_id,
+                kind: "acoustic_drive".to_string(),
+                applies_to: vec![PhysicsScopeRef::Object { object_id }],
+                solve_domain: vec![region],
+                depends_on,
+                activation,
+                authored_state: "authored".to_string(),
+                capability: "semantic_only".to_string(),
+                source_path,
+                presentation: pres,
+                family_payload: serde_json::to_value(drive).expect("acoustic drive payload"),
             },
         )?;
     }
@@ -497,6 +644,7 @@ fn normalize_auxiliary_objects(
         }
         let object_type = match object.role.as_str() {
             "geometry" => PhysicsObjectTypeIR::Geometry,
+            "solid" => PhysicsObjectTypeIR::Solid,
             "conductor" => PhysicsObjectTypeIR::Conductor,
             "electrode" => PhysicsObjectTypeIR::Electrode,
             "antenna" => PhysicsObjectTypeIR::Antenna,
@@ -556,7 +704,10 @@ fn module_sort_key(module: &PhysicsModuleIR) -> (u8, &str) {
         "oersted_field" => 4,
         "regional_field_drive" => 5,
         "external_field" => 6,
-        _ => 7,
+        "elasticity" => 7,
+        "magnetoelastic" => 8,
+        "acoustic_drive" => 9,
+        _ => 10,
     };
     (rank, module.id.as_str())
 }

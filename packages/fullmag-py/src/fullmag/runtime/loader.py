@@ -240,6 +240,11 @@ class LoadedProblem:
                     dynamics=study.dynamics,
                     outputs=tuple(base_study.outputs),
                     table_autosave=base_study._table_autosave,
+                    mechanics=study.mechanics,
+                    mechanical_scheme=study.mechanical_scheme,
+                    mechanical_solver=study.mechanical_solver,
+                    elastic_rtol=study.elastic_rtol,
+                    mechanical_dt=study.mechanical_dt,
                 )
             if "spin_wave_response" in base_stage_problem.runtime_metadata:
                 runtime_metadata["spin_wave_response"] = (

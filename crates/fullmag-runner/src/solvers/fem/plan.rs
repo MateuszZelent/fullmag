@@ -90,6 +90,14 @@ pub(crate) fn normalized_runtime_element_markers(plan: &FemPlanIR) -> Result<Vec
         return Ok(Vec::new());
     }
 
+    let preserve_mech_body_markers = plan.mechanics.as_ref().is_some_and(|m| {
+        m.mode != fullmag_ir::FemMechanicalModeIR::PrescribedStrain
+            && m.materials_voigt_lab.len() > 1
+    });
+    if preserve_mech_body_markers && certified_v2_markers.is_none() {
+        return Ok(markers.clone());
+    }
+
     let distinct_nonzero = markers
         .iter()
         .copied()

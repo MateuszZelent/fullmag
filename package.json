@@ -26,6 +26,6 @@
     "doctor": "npx react-doctor@latest"
   },
   "devDependencies": {
-    "react-doctor": "^0.9.12"
+    "react-doctor": "^0.9.23"
   }
 }

@@ -18,6 +18,11 @@ import {
   type FullmagChartTokens,
 } from "./fullmagChartTokens";
 import type { ChartScientificTrust } from "./chartScientificTrust";
+import {
+  interpolateHybridizationColor,
+  meanHybridizationIndex,
+  type HybridizationColorStops,
+} from "@/shared/domain/analysis/hybridizationColorScale";
 
 const MAX_TOTAL_INTERACTIVE_LINE_POINTS = 5_000;
 
@@ -35,6 +40,7 @@ export interface ChartRenderPoint {
   branchId?: string | null;
   breakBefore?: boolean;
   itemId?: string | null;
+  modeHybridizationIndex?: number | null;
   rowIndex: number;
   sampleId?: string | null;
   x: number;
@@ -454,7 +460,25 @@ export function chartRenderModelToEChartsOption(
     legend: { show: false },
 
     series: model.series.map((series, visibleIndex) => {
-      const color = chartSeriesColor(series, visibleIndex, palette);
+      const hybridizationStops: HybridizationColorStops | null =
+        palette.length >= 6
+          ? {
+              magnon: palette[0]!,
+              polaron: palette[4]!,
+              phonon: palette[5]!,
+            }
+          : null;
+      const seriesMeanChiPh = hybridizationStops
+        ? meanHybridizationIndex(
+            series.points.map((point) => point.modeHybridizationIndex),
+          )
+        : null;
+      const hasHybridizationColoring =
+        hybridizationStops !== null && seriesMeanChiPh !== null;
+      const color =
+        hasHybridizationColoring
+          ? interpolateHybridizationColor(seriesMeanChiPh, hybridizationStops)
+          : chartSeriesColor(series, visibleIndex, palette);
       const linePointHitTargets =
         series.kind === "line" &&
         series.selectable !== false &&
@@ -462,12 +486,35 @@ export function chartRenderModelToEChartsOption(
       return {
         // NOTE: No `sampling` property — data is already server-decimated.
         connectNulls: false,
-        data: series.points.flatMap((point) => [
-          ...(series.kind === "line" && point.breakBefore
-            ? [[point.x, null, null]]
-            : []),
-          [point.x, point.y, point.rowIndex],
-        ]),
+        data: series.points.flatMap((point) => {
+          const breakEntries =
+            series.kind === "line" && point.breakBefore
+              ? [[point.x, null, null]]
+              : [];
+          if (
+            hasHybridizationColoring &&
+            point.modeHybridizationIndex != null &&
+            Number.isFinite(point.modeHybridizationIndex)
+          ) {
+            const pointColor = interpolateHybridizationColor(
+              point.modeHybridizationIndex,
+              hybridizationStops,
+            );
+            return [
+              ...breakEntries,
+              {
+                value: [
+                  point.x,
+                  point.y,
+                  point.rowIndex,
+                  point.modeHybridizationIndex,
+                ],
+                itemStyle: { color: pointColor },
+              },
+            ];
+          }
+          return [...breakEntries, [point.x, point.y, point.rowIndex]];
+        }),
         emphasis: {
           itemStyle: linePointHitTargets && color ? { color } : undefined,
           lineStyle: { color, width: 3 },
@@ -476,11 +523,16 @@ export function chartRenderModelToEChartsOption(
         // `showSymbol: false` removes LineView's per-datum event targets. Keep
         // bounded lines point-selectable with transparent (but hit-testable)
         // fills; opacity zero is culled by ZRender and cannot receive clicks.
-        itemStyle: linePointHitTargets
-          ? { color: "transparent" }
-          : color
-            ? { color }
-            : undefined,
+        itemStyle:
+          hasHybridizationColoring
+            ? color
+              ? { color }
+              : undefined
+            : linePointHitTargets
+              ? { color: "transparent" }
+              : color
+                ? { color }
+                : undefined,
         lineStyle: { color, width: 1.5 },
         id: series.id,
         name: seriesDisplayName(series, yScales),
@@ -488,9 +540,17 @@ export function chartRenderModelToEChartsOption(
         // Selectable line points share one chart-wide 5,000-point budget.
         // Transparent circles provide dataIndex click targets without visible markers.
         silent: series.selectable === false,
-        showSymbol: series.kind === "scatter" || linePointHitTargets,
+        showSymbol:
+          series.kind === "scatter" ||
+          hasHybridizationColoring ||
+          linePointHitTargets,
         symbol: "circle",
-        symbolSize: series.kind === "line" ? 2 : 4,
+        symbolSize:
+          hasHybridizationColoring
+            ? 5
+            : series.kind === "line"
+              ? 2
+              : 4,
         type: series.kind,
         yAxisIndex: series.yAxis,
       };
@@ -525,7 +585,14 @@ export function chartRenderModelToEChartsOption(
             : Array.isArray(p.value)
             ? String(p.value[1] ?? "—")
             : "—";
-          lines.push(`  ${sanitizeLabelText(p.seriesName ?? "")}: ${yVal}`);
+          const rawChiPh =
+            Array.isArray(p.value) &&
+            typeof p.value[3] === "number" &&
+            Number.isFinite(p.value[3])
+              ? p.value[3]
+              : null;
+          const chiSuffix = rawChiPh !== null ? ` (χ_ph = ${rawChiPh.toFixed(3)})` : "";
+          lines.push(`  ${sanitizeLabelText(p.seriesName ?? "")}: ${yVal}${chiSuffix}`);
         }
         // Row identity stays in the series data for selection; it is an
         // internal key, not a value users read in the tooltip. The HTML

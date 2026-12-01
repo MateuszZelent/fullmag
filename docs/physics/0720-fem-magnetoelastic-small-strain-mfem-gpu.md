@@ -1,172 +1,400 @@
-# FEM magnetoelastic small-strain (MFEM GPU)
+# FEM magnetoelastic small-strain (MFEM CPU & GPU)
 
-- Status: draft
+- Status: reference contract (`FEM CPU` HPC and `FEM GPU` v2 executable cores implemented)
 - Owners: fullmag-core
-- Last updated: 2026-03-31
+- Last updated: 2026-11-28
 - Parent note: `docs/physics/0700-shared-magnetoelastic-semantics.md`
-- Related specs: `docs/specs/mechanical-bc-policy-v0.md`
-- Related physics notes: `docs/physics/0410-fem-exchange-demag-zeeman-mfem-gpu.md`
+- Related specs: `docs/specs/problem-ir-magnetoelastic-v1.md`, `docs/specs/mechanical-bc-policy-v0.md`, `docs/specs/output-naming-policy-magnetoelastic-v1.md`
+- Related physics notes: `docs/physics/0410-fem-exchange-demag-zeeman-mfem-gpu.md`, `docs/physics/0725-coupled-magnon-polaron-frequency-domain.md`
 
+---
+
+(fem-mel-problem-statement)=
 ## 1. Problem statement
 
-This note specifies the FEM discretization of small-strain magnetoelastic interactions using
-the MFEM + libCEED + hypre stack. The FEM elasticity solver reuses the same technology stack
-that FullMag already deploys for FEM exchange/demag, adding displacement as an additional FE
-field variable.
+This note defines the finite-element (FEM) discretization and solver architecture for bidirectional
+small-strain magnetoelasticity and elastodynamics on unstructured and layered mixed meshes in
+Fullmag across `FEM CPU` (OpenMP + Intel oneMKL PARDISO + OpenMPI/ParMETIS/MUMPS) and `FEM GPU`
+(NVIDIA `cuDSS`, `libCEED`, and dual-path `Hypre 3.1.0` GPU `BoomerAMG`). Building directly on
+Fullmag's shared conformal mesh (`0106`), the mechanical subsystem extracts a vacuum-free
+`mfem::SubMesh` / `mfem::ParSubMesh` over $\Omega_{\text{mech}} = \Omega_{\text{FM}} \cup \Omega_{\text{NM}}$
+excluding $\Omega_{\text{air}}$ and all `Pyramid5` air-transition elements, reconstructs exposed
+boundary attributes via `FaceKey`, prevents shear/thickness/volumetric locking, enforces
+multi-component rigid-body Fredholm compatibility, integrates elastodynamics with Chung–Hulbert
+`Generalized-α` + stiffness filter $\phi_{\text{stiff}}$ + Defect-Correction `RK45`, and supports
+both direct GPU Cholesky (`GpuElasticCudssSolver` with Frozen-Factor PCG) and matrix-free
+`libCEED` + `Hypre BoomerAMG` at scale.
 
-## 2. Physical model
+### Support and qualification matrix
 
-See parent note `0700-shared-magnetoelastic-semantics.md` for the continuum formulation.
+| Solver | Device | Status | Scope and evidence summary |
+|---|---|---|---|
+| FEM | CPU | `implemented` | Executable single-node & MPI `SubMesh` + `FaceKey`, 3-constraint `ParMETIS` (`ncon = 3`) + `ParSubMesh::CreateFromDomain`, `MITC6/ANS+EAS-1`, `Tet10` $\bar{\mathbf{B}}$, Intel `oneMKL PARDISO` (In-Core, NVMe OOC, Frozen-Factor PCG + `mkl_sparse_d_mv` Inspector-Executor), distributed `MUMPS` BLR & exact Sylvester inertia, distributed `HyprePCG+BoomerAMG(SetElasticityOptions)`, `Central Difference`, `Generalized-α`, `ADE-CFS-PML`, acoustic drives, and quadrature FDT implemented in `backends/fem/cpu/mfem/mechanics/*`. |
+| FEM | GPU | `implemented` | Executable GPU-resident `GpuElasticCudssSolver` (cuDSS Cholesky + `CudssDeviceGraph` + sync-free Frozen-Factor PCG with explicit Euclidean residual), `CeedElasticOperator` (`libCEED` PA + `Hex27` LOR + `Tet10`/`Prism15` $p$-MG), dual-path `Hypre 3.1.0` GPU `BoomerAMG` (`coarse_relax_type = 18`, 6-RBM `GM-2` migration), `DeviceCsrTriple` (without $w_a$), GPU `ADE-CFS-PML`/drives/Philox FDT/Defect-Correction `RK45`, and primal-dual `PGBB`/`NCG` implemented in `backends/fem/gpu/cuda/mechanics/*` with zero hot-loop compute H2D/D2H/host sync. |
+| FDM | CPU | `not-applicable` | FDM small-strain magnetoelasticity is owned by `docs/physics/0710-fdm-magnetoelastic-small-strain.md`. |
+| FDM | GPU | `not-applicable` | FDM small-strain magnetoelasticity is owned by `docs/physics/0710-fdm-magnetoelastic-small-strain.md`. |
 
-Prescribed-strain FEM/GPU inputs use Voigt engineering-shear order
-`[e11, e22, e33, 2e23, 2e13, 2e12]`. CPU and GPU evaluators convert the last
-three entries to tensor shear before applying the B1/B2 energy and field
-formula, so the factor `2 B2` in the tensor-strain expression is not silently
-absorbed into the public input convention.
+---
 
-## 3. Numerical interpretation — FEM
+(fem-mel-governing-equations)=
+## 2. Governing weak form and discrete operators
 
-### 3.1 Finite element spaces
+### 2.1 `SubMesh` / `ParSubMesh` extraction, `FaceKey` reconstruction, and Galerkin weak form
 
-| Field | Space | Order | Notes |
-|-------|-------|-------|-------|
-| Magnetization $\mathbf{m}$ | $V_h \subset [H^1(\Omega_m)]^3$ | P1 | Existing FEM framework |
-| Displacement $\mathbf{u}$ | $U_h \subset [H^1(\Omega_s)]^d$ | P1 (V1), P2 (future) | New |
-| Demag potential $\phi$ | $W_h \subset H^1(D)$ | P1 | Existing |
+From the parent magnetostatic mesh $\mathcal{T}_D$ covering $D = \Omega_{\text{FM}} \cup \Omega_{\text{NM}} \cup \Omega_{\text{air}}$,
+Fullmag extracts the conformal mechanical submesh `mfem::SubMesh::CreateFromDomain` (or
+`mfem::ParSubMesh::CreateFromDomain` under MPI) restricted strictly to $\Omega_{\text{mech}} = \Omega_{\text{FM}} \cup \Omega_{\text{NM}}$.
+Because `Pyramid5` transition elements exist solely in `transition_air` $\subset \Omega_{\text{air}}$,
+the extracted mechanical submesh $\mathcal{T}_{\text{mech}}$ **contains zero `Pyramid5` elements**
+and uses standard polynomial families (`Tet4`/`Tet10`, `Prism6`/`Prism15`/`Prism18`, `Hex8`/`Hex27`)
+with `Ordering::byVDIM` ($3\times 3$ nodal supernodes). Immediately after extraction,
+`reconstruct_submesh_boundary_attributes` maps every newly exposed $\partial\Omega_{\text{mech}} \cap \partial\Omega_{\text{air}}$
+boundary facet through `GetParentVertexIDMap()` to a canonical sorted vertex tuple **`FaceKey`**,
+restoring authored Dirichlet, IDT traction, and impedance tags stripped during parent airbox
+assembly.
 
-**Important**: $\Omega_m$ (magnetic domain), $\Omega_s$ (elastic domain), and $D$ (demag
-domain including air) may be **different meshes**. In the simplest case $\Omega_m = \Omega_s$
-(same body is both magnetic and elastic). In general, $\Omega_s$ may be larger (e.g., a
-substrate + ferromagnetic film).
+Seeking $\mathbf{u}_h(t) \in \mathcal{U}_{h,D}(t) \subset [H^1(\Omega_{\text{mech}})]^3$ for all
+test functions $\mathbf{w}_h \in \mathcal{U}_{h,0}$ with $\boldsymbol{\Sigma}^{\text{mag}}(\mathbf{m}_h) = \boldsymbol{\sigma}^{\text{mel}}(\mathbf{m}_h) + \boldsymbol{\sigma}^{\text{rot}}(\mathbf{m}_h)$,
+the variational elastodynamic weak form is:
 
-### 3.2 Weak form — quasistatic elasticity
-
-Find $\mathbf{u}_h \in U_h$ such that for all $\mathbf{v}_h \in U_h$:
-
-$$
-\int_{\Omega_s} \boldsymbol{\sigma}(\mathbf{u}_h) : \boldsymbol{\varepsilon}(\mathbf{v}_h) \, dV =
-\int_{\Omega_s} (\mathbf{C} : \boldsymbol{\varepsilon}^{\text{mag}}) : \boldsymbol{\varepsilon}(\mathbf{v}_h) \, dV +
-\int_{\partial\Omega_s^N} \mathbf{t} \cdot \mathbf{v}_h \, dS
-$$
-
-where $\mathbf{t}$ is the prescribed traction on Neumann boundaries.
-
-The LHS bilinear form is:
-
-$$
-a(\mathbf{u}, \mathbf{v}) = \int_{\Omega_s} C_{ijkl} \varepsilon_{kl}(\mathbf{u}) \varepsilon_{ij}(\mathbf{v}) \, dV
-$$
-
-which is symmetric, positive-definite (with Dirichlet BC on part of boundary or constrained
-rigid-body motions).
-
-### 3.3 Boundary conditions
-
-- **Traction-free** (natural BC): no surface integral term. This is the default.
-- **Clamped** (essential BC): $\mathbf{u} = 0$ enforced on boundary DOFs.
-- **Prescribed displacement**: essential BC $\mathbf{u} = \mathbf{u}_0$ on boundary.
-- **Prescribed traction**: Neumann BC adds surface integral $\int \mathbf{t} \cdot \mathbf{v} \, dS$.
-
-### 3.4 MFEM / libCEED / hypre realization
-
-| Component | Role |
-|-----------|------|
-| MFEM | Mesh, FE spaces, bilinear forms, boundary markers |
-| libCEED | Partial assembly / element kernels for elasticity operator |
-| hypre (BoomerAMG) | Preconditioned CG solve |
-
-This is the same technology stack used for exchange, demag, and DMI operators in the existing
-FEM framework.
-
-### 3.5 Transfer operators
-
-When $\Omega_m \neq \Omega_s$ (magnetic and elastic domains are on different meshes), the
-planner must build transfer operators:
-
-1. **$\mathbf{m} \to \boldsymbol{\varepsilon}^{\text{mag}}$** source on the elastic mesh:
-   - If same mesh: direct evaluation.
-   - If different meshes: L2 projection or nearest-point interpolation.
-
-2. **$\mathbf{u}/\boldsymbol{\varepsilon} \to \mathbf{H}_{\text{mel}}$** on magnetization
-   quadrature points:
-   - Direct if same mesh; transfer operator if different.
-
-3. **Mesh-native output**: FEM outputs preserve coordinates, connectivity, and FE metadata.
-   OVF-compatible sampled exports use the existing grid projection contract.
-
-### 3.6 Dynamic coupling (deferred)
-
-Decoupled energy-aware scheme:
-
-1. Mechanical step: implicit Newmark-β or HHT-α.
-2. Magnetic step: tangent-plane or midpoint-stabilized LLG.
-3. Discrete energy monitoring.
-4. Operator / Jacobian hooks from the start.
-
-Based on the scheme in Pfeiler et al. (2023): linear, decoupled, with discrete energy law.
-
-## 4. API, IR, and planner impact
-
-### 4.1 FemPlanIR extensions
-
-```rust
-pub struct FemMechanicalPlanIR {
-    pub displacement_order: u32,
-    pub elastic_material: ElasticMaterialIR,
-    pub magnetostriction_law: MagnetostrictionLawIR,
-    pub mechanical_bcs: Vec<MechanicalBoundaryConditionIR>,
-    pub mechanical_mesh_asset: Option<String>,  // if different from magnetic mesh
-}
+```{math}
+:label: eq-fem-submesh-weak-form
+\begin{aligned}
+\int_{\Omega_{\text{mech}}} \rho\,\ddot{\mathbf{u}}_h\cdot\mathbf{w}_h\,dV
+&+ \int_{\Omega_{\text{mech}}} \left[(\eta_M + \Delta\eta_{\text{ABL}})\rho\,\dot{\mathbf{u}}_h\cdot\mathbf{w}_h + \boldsymbol{\varepsilon}(\mathbf{w}_h):\boldsymbol{\eta}_{\text{KV}}^{\text{lab}}:\boldsymbol{\varepsilon}(\dot{\mathbf{u}}_h)\right] dV
++ \int_{\Gamma_{\text{imp}}} \mathbf{w}_h\cdot\mathbf{Z}_{\text{LK}}\dot{\mathbf{u}}_h\,dS \\
+&+ \int_{\Omega_{\text{mech}}} \bar{\mathbf{B}}(\mathbf{w}_h)^{\mathsf{T}}\mathbf{C}_V^{\text{lab}}\bar{\mathbf{B}}(\mathbf{u}_h)\,dV
+= -\int_{\Omega_{\text{FM}}} \boldsymbol{\Sigma}^{\text{mag}}(\mathbf{m}_h):\nabla\mathbf{w}_h\,dV + \mathcal{L}_{\text{ext}}(t; \mathbf{w}_h).
+\end{aligned}
 ```
 
-### 4.2 Capability matrix impact
+Integrating by parts over $\Omega_{\text{FM}}$ and $\Omega_{\text{NM}}$ shows that **without
+differentiating $\mathbf{m}_h$ and without adding surface terms**, `eq-fem-submesh-weak-form`
+automatically enforces both the inhomogeneous free-surface condition
+$(\boldsymbol{\sigma}^{\text{el}} + \boldsymbol{\sigma}^{\text{visc}})\cdot\mathbf{n} = -\boldsymbol{\Sigma}^{\text{mag}}\cdot\mathbf{n}$
+on $\partial\Omega_{\text{free}} \cap \partial\Omega_{\text{FM}}$ and the exact acoustic pumping
+stress jump across the conformal interface $\Gamma_{\text{FM/NM}}$. To guarantee exact semi-discrete
+energy conservation, the nodal magnetoelastic effective field is computed via the **Discrete
+Variational Adjoint Pair** from the exact same discrete quadrature energy $E_{\text{mel},h}(\mathbf{m}_h, \mathbf{u}_h)$:
+$\mathbf{g}_{\text{mel},a} = \partial E_{\text{mel},h} / \partial \mathbf{m}_a$, projected via
+$\mathbf{H}_{\text{mel},a} = -(\mu_0 M_{s,a} w_a)^{-1}\mathbf{g}_{\text{mel},a}$ (Lumped-Adjoint)
+or consistent weighted mass $\mathbf{M}_{M_s}$ (Consistent-Mass Adjoint).
 
-| Phase | Status |
-|-------|--------|
-| Prescribed strain (Mode 1) | internal-reference |
-| Quasistatic FEM (Mode 2) | internal-reference → public-executable |
-| Dynamic FEM (Mode 3) | semantic-only |
+### 2.2 Anti-locking elements (`MITC6/ANS + EAS-1`), split `Prism6` quadrature, and `Tet` incompressibility policy
 
-## 5. Validation strategy
+1. **`Prism6` thin-film anti-locking (`MITC6/ANS + EAS-1`) and split quadrature:**
+   Naive 1-point centroid reduced integration on `Prism6` drops element stiffness rank from $12$ to
+   $11$ (creating a zero-energy hourglass twist mode $\mathbf{u}_{\text{hg}} = (-(y-y_c)z, (x-x_c)z, 0)^{\mathsf{T}}$).
+   Fullmag uses edge-midpoint Assumed Natural Strain (`MITC6/ANS`) for transverse shear combined
+   with static condensation of a linear-in-$\zeta$ Enhanced Assumed Strain thickness mode (`EAS-1`),
+   preserving **full rank `12` on 18 DOFs** (exact torsion energy $1/36$) and SPD symmetry while
+   eliminating shear and Poisson thickness locking. Crucially, quadrature rules are **strictly split**:
+   - **Elastic stiffness / `MITC6-ANS + EAS-1` on `Prism6` ($p_u = 1$):** `mfem::IntRules.Get(PRISM, 2)` (**`3 × 2 = 6` points**).
+   - **Nonlinear magnetoelastic load and energy ($m^2 \nabla w$) on `Prism6` ($p_m = p_u = 1$):**
+     because $m^2 \partial_\zeta w_z \sim L_1(\xi, \eta)^3$ has degree **$2p_m + p_u = 3$** on the
+     triangle (where the 6-point rule yields $11/216$ instead of exact $1/20$, a $1.852\%$ error),
+     Fullmag mandates **`mfem::IntRules.Get(PRISM, 3)` (`6 × 2 = 12` points)** of directional order
+     $2p_m + p_u$ for quadratic $e_{\text{mel}}^{\text{sym}}$ and uniaxial $K_{u1}$ rotational terms.
+   - **Fourth-order anisotropy terms in $\boldsymbol{\sigma}^{\text{rot}}$ ($K_{c1}, K_{u2} \neq 0$):**
+     because $m^4 \partial_\zeta w_z \sim L_1^5$ has degree **$4p_m + p_u$**, the magnetoelastic
+     quadrature order is elevated to $4p_m + p_u$ on `Prism`/`Hex` ($4p_m + p_u - 1$ on `Tet`).
+2. **Tetrahedral incompressibility policy ($\nu \to 0.5$):**
+   Pure displacement `Tet10` ($P_2/P_1^{\text{disc}}$) does not satisfy the 3D LBB condition on
+   general meshes. Fullmag enforces a strict tiered policy in `v2.0` vs. `v2.1`:
+   - `Tet4`: **blocked fail-closed** for $\nu_{\text{eff}} \ge 0.48$.
+   - `Tet10` (`v2.0`): applies **$\bar{\mathbf{B}}$ cell-averaged dilatation ($P_2/P_0$)** for
+     $0.45 < \nu_{\text{eff}} < 0.499$ (preserving global DOF count and SPD Cholesky structure), and
+     fails closed for $\nu_{\text{eff}} \ge 0.499$ (`tet_extreme_incompressibility_requires_hex_prism_bbar_or_mixed_th`).
+   - **Mixed Taylor–Hood $P_2 / P_1^{\text{cont}}$ (`v2.1`):** scheduled for $\nu_{\text{eff}} \ge 0.499$
+     on general tetrahedral meshes using continuous pressure $p_h \in H^1(\Omega_{\text{mech}}, P_1^{\text{cont}}) \cap L^2_0$
+     and symmetric indefinite saddle-point solves.
 
-### 5.1 Analytical checks
+### 2.3 Multi-component RBM nullspace ($d_{\text{null}} \le 6 N_{\text{free\_comp}}$) and FDT quadrature noise
 
-Same as FDM note `0710`, plus:
-- Convergence rate study: P1 elements should show O(h) convergence in H1 seminorm, O(h²) in L2 for smooth solutions.
-- Patch test: uniform stress state recovered exactly by P1 elements on affine meshes.
+- **Multi-component RBM:** Connected components $\Omega_{\text{mech}} = \bigsqcup_{s=1}^{N_{\text{comp}}} \Omega_{\text{mech}}^{(s)}$
+  are detected via BFS on shared vertices. Each unconstrained component $s$ yields an
+  $\mathbf{M}_s$-orthonormal basis $\mathbf{R}_{M,s}$ of dimension $d_{\text{null}}^{(s)} \le 6$
+  (total $d_{\text{null}} = \sum_s d_{\text{null}}^{(s)} \le 6 N_{\text{free\_comp}}$; for an easy-axis
+  collinear equilibrium $\mathbf{m}_0 \parallel \hat{\mathbf{e}}_{\text{easy}}$ with
+  `include_lattice_rotation = true`, $\mathbf{K}_{\text{rot,2}} \succ 0$ stiffens transverse
+  rotations and reduces $d_{\text{null}}^{(s)}$ from **$6 \to 4$**). Component-wise Fredholm
+  defects $\eta_{\text{rbm}}^{(s)} \le 10^{-11}$ (checking $\boldsymbol{\tau}_{\text{mag}}^{(s)}$
+  and positive definiteness of $\mathbf{K}_{\text{stat}} = \mathbf{K} + \mathbf{K}_{\text{rot,2}}$
+  on $\operatorname{Im}(\mathbf{R}_{M,s})^\perp$) are verified before multi-component 3-2-1
+  isostatic pinning + $\mathbf{Q}$ rotation + $\mathbf{P}_{\perp M}$ post-projection (or saddle-point
+  / deflated PCG when $1 \le d_{\text{null}}^{(s)} < 6$).
+- **Quadrature-point FDT noise for consistent mass:** Independent nodal sampling violates FDT for
+  off-diagonal entries of consistent $\mathbf{D}_{h,\text{mass}}$. Fullmag therefore draws
+  independent $\boldsymbol{\xi}_q^{\text{mass}} \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_3)$ at the
+  exact quadrature points $(\mathbf{x}_q, w_q > 0)$ and assembles
+  $(\Delta\mathbf{p}^{\text{th}})_a = \sum_q \psi_a(\mathbf{x}_q)\sqrt{2 k_B T \Delta t w_q \eta_M(\mathbf{x}_q)\rho(\mathbf{x}_q)}\,\boldsymbol{\xi}_q^{\text{mass}}$,
+  reproducing $\mathbb{E}[\Delta\mathbf{p}^{\text{th}}(\Delta\mathbf{p}^{\text{th}})^{\mathsf{T}}] = 2 k_B T \mathbf{D}_{h,\text{mass}}\Delta t$
+  identically alongside quadrature-point Kelvin–Voigt stress noise $\boldsymbol{\sigma}^{\text{th}}_{V,q}$.
 
-### 5.2 Cross-backend checks
+### 2.4 `Generalized-α`, stiffness filter $\phi_{\text{stiff}}$, and Defect-Correction `RK45`
 
-- FDM vs FEM parity for Box geometry with identical material and initial conditions.
-- Compare $E_{\text{mel}}$, $E_{\text{el}}$, $\langle\mathbf{u}\rangle$, $\langle\sigma_{\text{VM}}\rangle$.
+In mass-scaled incremental form ($\widetilde{\mathbf{K}}(\Delta t)\Delta\mathbf{U} = \widetilde{\mathbf{b}}^n$, units $[\mathrm{kg}]$):
 
-## 6. Completeness checklist
+$$
+\widetilde{\mathbf{K}}(\Delta t) := c_M \mathbf{M} + c_D(\Delta t)\mathbf{D} + c_K(\Delta t)\mathbf{K}, \qquad
+c_M = 1 - \alpha_m = \frac{2 - \rho_\infty}{1 + \rho_\infty} \in \left[\frac{1}{2}, 2\right], \qquad
+\alpha_f = \frac{\rho_\infty}{1 + \rho_\infty},
+$$
 
-- [ ] Python API
-- [ ] ProblemIR
-- [ ] Planner
-- [ ] Capability matrix
-- [ ] FEM backend — Mode 1
-- [ ] FEM backend — Mode 2
-- [ ] FEM backend — Mode 3
-- [ ] Transfer operators
-- [ ] Outputs / observables
-- [ ] Tests / benchmarks
-- [ ] Documentation
+with $\gamma = \frac{1}{2} - \alpha_m + \alpha_f$ and $\beta = \frac{1}{4}(1 - \alpha_m + \alpha_f)^2$
+($c_M \approx 0.5789 > 0$ at default $\rho_\infty = 0.90$, guaranteeing strict SPD $\widetilde{\mathbf{K}}(\Delta t) \succ 0$
+even for unconstrained floating bodies!). Optional explicit `Central Difference` uses diagonal
+lumped mass (positive HRZ scaling for `Tet10`) with damping term $-\mathbf{D}_L\mathbf{V}^{n+1/2}$
+in $(\mathbf{M}_L + \frac{\Delta t}{2}\mathbf{D}_L)\mathbf{A}^{n+1}$.
 
-## 7. Known limits and deferred work
+Within adaptive `RK45` (DP54) trials, the filtered kinematic predictor
+$\widehat{\mathbf{U}}(t^n+\tau) = \mathbf{U}^n + \tau\mathbf{V}^n + \frac{1}{2}\phi_{\text{stiff}}(\Delta t / \Delta t_{\text{CFL}})\tau^2\mathbf{A}^n$
+smoothly zeroes the $\tau^2\mathbf{A}^n$ term for $\Delta t \ge \Delta t_{\text{CFL}}$, preventing
+super-CFL amplification and ensuring zero wasted mechanical solves on rejected RK45 trials. For
+strong coupling ($\zeta_{\text{mel}} \ge 0.05$, e.g., Terfenol-D) or lossless runs, a **1-iteration
+Defect-Correction `RK45`** re-integrates the 6 DP54 stages using cubic Hermite interpolation of
+$(\mathbf{U}^n, \mathbf{V}^n) \to (\mathbf{U}^{n+1}, \mathbf{V}^{n+1})$ rather than degrading
+magnetic accuracy to 2nd order.
 
-1. Only P1 displacement elements in V1.
-2. Transfer operators between different meshes not yet implemented.
-3. Dynamic decoupled scheme not yet implemented.
-4. GPU-native libCEED elasticity kernel not yet profiled.
+---
 
-## 8. References
+(fem-mel-symbols-and-si-units)=
+## 3. Symbols and SI units
 
-See parent note `0700-shared-magnetoelastic-semantics.md`, plus:
+| Token | Meaning | SI unit |
+|---|---|---|
+| $\mathbf{u}_h, \mathbf{w}_h$ | finite-element displacement and test fields in $\mathcal{U}_h$ | $\mathrm{m}$ |
+| $\mathbf{M}, \mathbf{D}, \mathbf{K}$ | consistent mass, damping, and elastic stiffness matrices | $\mathrm{kg}, \mathrm{N\,s\,m^{-1}}, \mathrm{N\,m^{-1}}$ |
+| $\widetilde{\mathbf{K}}(\Delta t)$ | mass-scaled Generalized-$\alpha$ dynamic matrix | $\mathrm{kg}$ |
+| $\rho_\infty$ | Generalized-$\alpha$ high-frequency spectral radius | $1$ |
+| $c_M$ | Chung–Hulbert mass coefficient $1 - \alpha_m = (2-\rho_\infty)/(1+\rho_\infty)$ | $1$ |
+| $\phi_{\text{stiff}}$ | super-CFL kinematic predictor stiffness filter | $1$ |
+| $\boldsymbol{\Sigma}^{\text{mag}}$ | combined asymmetric magnetic stress $\boldsymbol{\sigma}^{\text{mel}} + \boldsymbol{\sigma}^{\text{rot}}$ | $\mathrm{Pa}$ |
+| $\bar{\mathbf{B}}$ | anti-locking projected strain-displacement matrix | $\mathrm{m^{-1}}$ |
+| $\mathbf{Z}_{\text{LK}}$ | Lysmer–Kuhlemeyer boundary impedance tensor | $\mathrm{kg\,m^{-2}\,s^{-1}}$ |
+| $d_{\text{null}}$ | total multi-component rigid-body nullspace dimension | $1$ |
+| $\zeta_{\text{mel}}$ | dimensionless magnetoelastic coupling strength parameter | $1$ |
+| $\tau_{\text{rel}}, \tau_{\text{abs}}$ | explicit Euclidean residual acceptance tolerances | $1, \mathrm{kg\,m}$ |
 
-1. Pfeiler, C.M., Ruggeri, M., Stiftner, B., et al. "A decoupled, convergent and fully linear
-   algorithm for the Landau–Lifshitz–Gilbert equation with magnetoelastic effects."
-   arXiv:2309.00605, 2023.
-2. Anderson, R., et al. "MFEM: A modular finite element methods library." *Computers &
-   Mathematics with Applications*, 81, 42–74, 2021.
+---
+
+(fem-mel-assumptions-and-validity)=
+## 4. Assumptions and validity
+
+1. **Conformal shared mesh in `strict` mode:** $\Omega_{\text{FM}}$ and $\Omega_{\text{NM}}$
+   share conformal interface vertices on $\Gamma_{\text{FM/NM}}$; non-conformal
+   `mechanical_mesh_asset` transfers require conservative `mfem::MortarAssembler` projections in
+   `extended` mode.
+2. **Normington–Ruggeri tangent-plane note:** Linearly decoupled tangent-plane LLG with
+   **implicit Euler (BDF1)** mechanics inherits the discrete energy inequality of Normington &
+   Ruggeri (2025); second-order `Generalized-α` / trapezoidal Newmark schemes are distinct
+   discretizations verified independently by 2nd-order temporal convergence and energy gates.
+3. **Mode 1 Voigt input conversion:** Existing FEM CPU/GPU prescribed-strain paths receive
+   engineering Voigt inputs `[e11, e22, e33, 2e23, 2e13, 2e12]` and multiply the last three entries
+   by `0.5` before applying the tensor-strain `2 B2` formula.
+
+---
+
+(fem-mel-python-api)=
+## 5. Python API
+
+| Python | Type | Default | SI unit | Validation | Meaning | Backend support | ProblemIR |
+|---|---|---|---|---|---|---|---|
+| `study.stages.add_run.mechanics` | `str` | `"none"` | $1$ | `none, prescribed_strain, quasistatic, or elastodynamics` | mechanical execution mode for the FEM run stage | FEM CPU (implemented), FEM GPU (implemented) | `studies[].run.mechanics` |
+| `study.stages.add_run.mechanical_scheme` | `str` | `"auto"` | $1$ | `auto, generalized_alpha, or central_difference` | FEM elastodynamics time-integration scheme | FEM CPU (implemented), FEM GPU (implemented) | `FemPlanIR.mechanical_plan.time_scheme` |
+| `study.stages.add_run.mechanical_solver` | `str` | `"auto"` | $1$ | `auto, direct, or iterative` | requested mechanical linear solver policy (`direct` = cuDSS/PARDISO, `iterative` = libCEED+Hypre BoomerAMG) | FEM CPU (implemented), FEM GPU (implemented) | `FemPlanIR.mechanical_plan.requested_linear_solver` |
+| `study.stages.add_relax.elastic_rtol` | `float` | `1e-10` | $1$ | `finite elastic_rtol > 0` | relative residual tolerance for quasistatic mechanical equilibrium | FEM CPU (implemented), FEM GPU (implemented) | `studies[].relax.elastic_rtol` |
+
+```python
+# %% FEM multilayer prism mesh with Generalized-alpha and auto direct/AMG policy
+import fullmag as fm
+
+study = fm.study("fem_submesh_elastodynamics_contract")
+study.engine("fem")
+study.device("gpu", precision="double")
+study.mode("strict")
+
+sub = study.solid(fm.Box(2.0e-6, 0.5e-6, 0.5e-6).translate((0.0, 0.0, -0.25e-6)), name="GGG", object_id="ggg-fem")
+film = study.geometry(fm.Box(2.0e-6, 0.5e-6, 50.0e-9).translate((0.0, 0.0, 25.0e-9)), name="YIG", object_id="yig-fem")
+film.Ms = 140.0e3
+film.Aex = 3.7e-12
+film.alpha = 2.0e-4
+film.m = fm.init.UniformMagnetization((1.0, 0.0, 0.0))
+film.elasticity = fm.Elasticity(symmetry="cubic", C11=269.0e9, C12=107.7e9, C44=76.4e9, rho=5170.0)
+sub.elasticity = fm.Elasticity(symmetry="cubic", C11=285.7e9, C12=114.9e9, C44=90.2e9, rho=7080.0)
+film.magnetoelastic = fm.MagnetoelasticCoupling(kind="cubic", B1=3.48e5, B2=6.96e5, include_rotation=True)
+sub.mechanical_bc.clamped(faces=("z-",))
+
+study.exchange()
+study.demag(realization="poisson_robin")
+study.stages.add_relax(
+    stage_id="relax_fem",
+    mechanics="quasistatic",
+    elastic_rtol=1.0e-10,
+    mechanical_solver="auto",
+)
+study.stages.add_run(
+    stage_id="run_fem",
+    until=2.0e-9,
+    mechanics="elastodynamics",
+    mechanical_scheme="generalized_alpha",
+    mechanical_solver="auto",
+)
+```
+
+---
+
+(fem-mel-problem-ir)=
+## 6. ProblemIR
+
+Lowers shared `ProblemIR` magnetoelastic modules into `FemPlanIR.mechanical_plan`
+(`FemMechanicalPlanIR`, `docs/specs/problem-ir-magnetoelastic-v1.md`), recording `mech_object_ids`,
+`exclude_air_elements: true`, `use_mitc6_ans_eas`, `use_b_bar_sri`, split quadrature orders,
+`time_scheme`, `requested_linear_solver`, `resolved_linear_solver`, `acoustic_drives`,
+`absorbing_boundaries`, multi-component RBM pinning metadata, and 3-weight `ParMETIS` partitioning
+flags (`ncon = 3`).
+
+---
+
+(fem-mel-round-trip-and-failure-semantics)=
+## 7. Round-trip and failure semantics
+
+- **Requested intent and resolved execution:** Explicit `mechanical_solver = "direct"` fails closed
+  when `cuDSS` VRAM preflight exceeds $B = \min(M_{\text{free}} - \max(512\,\text{MiB}, M_{\text{total}}/20), B_{\text{cap}})$,
+  whereas `mechanical_solver = "auto"` resolves either `cudss_direct` or `ceed_hypre_pcg_amg` and
+  records `requested_linear_solver`, `resolved_linear_solver`, and exact operator bits in
+  `ExecutionReceipt` provenance.
+- **Validation errors:** Rejects non-positive `elastic_rtol`, `rho_inf` outside `[0, 1]`,
+  `Tet4` with $\nu_{\text{eff}} \ge 0.48$, and `Tet10` with $\nu_{\text{eff}} \ge 0.499$ in `v2.0`.
+- **Unsupported combinations:** Requesting FDM-only `mechanical_scheme` values (`verlet`, `imex_z`,
+  `implicit_hht`) on FEM, requesting single-precision `FEM GPU` bidirectional mechanics, requesting
+  `ABM3` / `TangentPlaneImex` on `FEM`, requesting coupled spectral `FEM` (`Eigenmodes` /
+  `FrequencyResponse`) before Task 13, or requesting `v2.1` Taylor–Hood on `v2.0`, returns explicit
+  capability errors without silent CPU fallback.
+
+---
+
+(fem-mel-discrete-realization)=
+## 8. Discrete realization (`cuDSS`, `Hypre 3.1.0`, `oneMKL PARDISO`, 3-weight `ParMETIS`)
+
+- **GPU Direct (`GpuElasticCudssSolver`):** Uses `cuDSS 0.8.0.10` (`CUDSS_MTYPE_SPD`,
+  `CUDSS_MVIEW_LOWER`), `CudssDeviceGraph` H2D$\to$D2D capture rewrite, and **Frozen-Factor PCG**
+  ($\kappa \le \max(\tau^2, \tau^{-2})$, performance target 5–6 iters in $[0.80, 1.25]$ and 11–14
+  iters in $[0.50, 2.00]$). Because Chebyshev bounds control energy error rather than Euclidean
+  residual, the **sole acceptance criterion** is explicit Euclidean residual verification
+  $\|\widetilde{\mathbf{b}}^n - \widetilde{\mathbf{K}}(\Delta t)\Delta\mathbf{U}_k\|_2 \le \tau_{\text{rel}}\|\widetilde{\mathbf{b}}^n\|_2 + \tau_{\text{abs}}$
+  (default $\tau_{\text{rel}} = 10^{-11}$, $\tau_{\text{abs}} = 10^{-22}\,\mathrm{kg\,m}$), triggering
+  immediate `CUDSS_PHASE_REFACTORIZATION` and graph rebuild if the budget is exhausted.
+- **GPU Large-Scale (`libCEED` + dual-path `Hypre 3.1.0` GPU `BoomerAMG`):**
+  - *Path I (elastodynamics):* 100% GPU-native `HYPRE_MEMORY_DEVICE` setup and solve using
+    `SetNumFunctions(3)` + PMIS (`8`) + Extended+i (`6`) regularized by $c_M \mathbf{M} \succ 0$.
+  - *Path II (large-scale quasistatics):* `SetNodal(1)` (Frobenius block norm) + `GM-2`
+    (`SetInterpVecVariant(2)`) + 6 RBM vectors via `--enable-unified-memory` (`cudaMemPrefetchAsync`)
+    or isolated RAII `hypre_ParAMGData` migration (`hypre_amg_internal_migrate.cpp`).
+  Both paths enforce GPU coarse-grid $\ell_1$-Jacobi `type 18` (`max_coarse_size = 96`, 4 sweeps)
+  with zero hot-loop compute H2D/D2H bytes.
+- **CPU HPC (`oneMKL PARDISO`, 3-weight `ParMETIS`, `MUMPS` BLR, distributed `HypreBoomerAMG`):**
+  `oneMKL PARDISO` uses `upper_triangle_csr_with_diagonal` for symmetric/Hermitian types
+  (`mtype = 2`: `iparm[7]=0, iparm[23]=1, iparm[24]=2` In-Core; `mtype in {-2, 6, -4}` or OOC:
+  `iparm[23]=0, iparm[24]=0`) and `full_csr_with_diagonal` with `iparm[23]=10` for `mtype = 13`
+  In-Core. Distributed multi-domain partitioning (`partition_multidomain_mesh_parmetis_ncon3`)
+  builds a **3-weight `ParMETIS`** decomposition (`ncon = 3` balancing $\Omega_{\text{FM}}$,
+  $\Omega_{\text{mech}}$, and $D$, with `adjwgt = 50` on $\Gamma_{\text{FM/NM}}$) and extracts
+  `mfem::ParSubMesh::CreateFromDomain` with distributed `FaceKey` reconstruction so every rank
+  owns $1/P \pm 5\%$ of FM and mechanical elements, paired directly with distributed
+  `MpiMumpsElasticSolver` (`HypreParMatrix` / `dmumps_c` BLR + exact Sylvester inertia) and
+  `MpiHypreElasticAmgSolver` (`SetElasticityOptions` on `ParFiniteElementSpace` with scale-invariant
+  6-RBM normalization). In current E2E time-domain / relaxation runs driven by the single-mesh
+  `FemMeshRuntimeState` context under `mpirun -np > 1`, `mechanical_solver = "direct"` / `"auto"`
+  uses replicated element assembly coupled to distributed `MpiMumpsElasticSolver` BLR over
+  `MPI_COMM_WORLD` (`resolved_linear_solver = "mumps_blr"`), whereas explicitly requesting
+  `HypreBoomerAMG` under multi-rank E2E fails closed (`fem_mpi_hypre_e2e_requires_distributed_parmesh`)
+  until full distributed `ParMesh` E2E magnetic/mechanical state migration lands.
+
+---
+
+(fem-mel-implementation-mapping)=
+## 9. Implementation mapping
+
+Executable `FEM CPU` bidirectional mechanics and HPC scaling reside in
+`backends/fem/core/fem_mechanical_mesh.{hpp,cpp}` (including 3-constraint `ParMETIS` `ncon = 3` and
+`mfem::ParSubMesh::CreateFromDomain`), `backends/fem/core/fem_elastic_material_bond.{hpp,cpp}`,
+`backends/fem/core/fem_mechanical_solver_policy.{hpp,cpp}`, and
+`backends/fem/cpu/mfem/mechanics/{elastic_operators,absorbers_drives_fdt,quasistatic_mechanics,generalized_alpha_stepper,mkl_pardiso_solver,mumps_elastic_solver,hypre_elastic_amg_solver,mechanics_runtime}.{hpp,cpp}`.
+Executable `FEM GPU` bidirectional mechanics resides in `backends/fem/gpu/cuda/mechanics/{mechanical_state,cudss_elastic_solver,hypre_elastic_device_solver}.{hpp,cpp}`,
+`backends/fem/gpu/cuda/mechanics/ceed_elastic_operator.{hpp,cu}`, and `backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu`,
+wired through `backends/fem/src/api.cpp`, GPU RK integrators (`rk_magnetoelastic_field.cu`, `rk_attempt_loop.cu`),
+GPU direct minimizers (`pgbb.cpp`, `nonlinear_cg.cpp`, `direct_energy_increment.cpp`), and
+`crates/fullmag-runner/src/{native_fem.rs,dispatch.rs,fem/relax/*}`.
+Existing Mode 1 prescribed-strain code remains in `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp`
+and `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu`.
+Shared specification contracts (`docs/specs/*.md`) remain cross-referenced via `DOC-ANCHOR` entries.
+
+---
+
+(fem-mel-validation)=
+## 10. Validation
+
+- **Prism6 rank & quadrature check:** Single affine `Prism6` with `MITC6/ANS + EAS-1` has exact
+  stiffness rank `12` (nullity `6`) and torsion energy `1/36`; `6 × 2 = 12`-point quadrature
+  integrates $L_1^3$ to `0.05` within $10^{-15}$ (eliminating the $11/216$ error).
+- **Multi-component RBM & Frozen-Factor PCG:** Two disjoint floating bodies verify 12 RBM modes
+  (and 6 when one body is clamped); Frozen-Factor PCG enforces explicit Euclidean residual
+  $\|b - Ax\|_2 \le \tau_{\text{rel}}\|b\|_2 + \tau_{\text{abs}}$ even on skewed scales.
+- **Temporal convergence & `G1`–`G8`:** Damped Central Difference and `Generalized-α` verify
+  2nd-order convergence (error ratio $\approx 4.0$ under halving $\Delta t$), plus full `G1`–`G8`
+  and `MPI` rank invariance ($N \in \{1, 2, 4\}$).
+
+---
+
+(fem-mel-limitations)=
+## 11. Limitations
+
+- Extreme tetrahedral incompressibility ($\nu_{\text{eff}} \ge 0.499$) is blocked in `v2.0` until
+  mixed Taylor–Hood $P_2 / P_1^{\text{cont}}$ lands in `v2.1`.
+- Non-conformal `mechanical_mesh_asset` mortar transfers are restricted to `extended` mode; touching
+  non-conforming mechanical solid interfaces fail closed during `SubMesh` validation.
+- Coupled spectral (`Eigenmodes`/`FrequencyResponse`, Task 13), `TangentPlaneImex`, and single-precision / live-preview `FEM` bidirectional mechanics
+  remain strictly fail-closed until their respective tasks land.
+
+---
+
+(fem-mel-scientific-bibliography)=
+## 12. Scientific bibliography
+
+1. J. Chung and G. M. Hulbert, *A Time Integration Algorithm for Structural Dynamics With Improved Numerical Dissipation: The Generalized-$\alpha$ Method*, J. Appl. Mech. **60**, 371–375 (1993), DOI: `10.1115/1.2900803`.
+2. T. J. R. Hughes, *Generalization of selective integration procedures to anisotropic and nonlinear media*, Int. J. Numer. Methods Eng. **15**, 1413–1418 (1980).
+3. K.-J. Bathe and E. N. Dvorkin, *A formulation of general shell elements—the use of mixed interpolation of tensorial components*, Int. J. Numer. Methods Eng. **22**, 697–722 (1986).
+4. R. Anderson et al., *MFEM: A modular finite element methods library*, Comput. Math. Appl. **81**, 42–74 (2021).
+5. H. Normington and M. Ruggeri, *A decoupled, convergent and fully linear algorithm for the Landau–Lifshitz–Gilbert equation with magnetoelastic effects* (tangent-plane LLG with **implicit Euler BDF1** for mechanics), Comput. Math. Appl. **187**, 1–29 (2025), `arXiv:2309.00605`.
+6. A. H. Baker, T. V. Kolev, and U. M. Yang, *Improving algebraic multigrid interpolation operators for linear elasticity problems*, Numer. Linear Algebra Appl. **17**, 495–517 (2010).
+
+---
+
+(fem-mel-source-code-index)=
+## 13. Source-code index
+
+| Path | Symbol | Responsibility | Evidence status |
+|---|---|---|---|
+| `backends/fem/cpu/mfem/interactions/magnetoelastic_prescribed_strain.cpp` | `compute_magnetoelastic_field` | Mode 1 FEM CPU prescribed-strain evaluator with Voigt engineering-shear conversion. | `implemented` |
+| `backends/fem/gpu/cuda/interactions/magnetoelastic/magnetoelastic_kernels.cu` | `fullmag_cuda_magnetoelastic_field_energy_blocks` | Mode 1 FEM GPU prescribed-strain CUDA kernel launcher. | `implemented` |
+| `backends/fem/core/fem_mechanical_mesh.cpp` | `build_from_parent` | Vacuum-free `mfem::SubMesh` extraction (zero `Pyramid5`), `FaceKey` boundary reconstruction, non-conforming touching-interface rejection, and multi-component RBM / 3-2-1 isostatic pin builder. | `implemented` |
+| `backends/fem/core/fem_elastic_material_bond.cpp` | `compute_bond_m_sigma` | Lab-frame Bond $M_\sigma(\mathbf{R})$ congruence rotation, traceless v2 magnetoelastic stress/energy, and Melcher $\mathcal{O}(\omega^2)$ rotational stress & stiffness $\mathbf{K}_{\text{rot}}(\mathbf{m})$. | `implemented` |
+| `backends/fem/core/fem_mechanical_solver_policy.cpp` | `resolve_fem_mechanical_cpu_solver_policy` | FEM CPU linear solver selection policy (`oneMKL PARDISO` In-Core/OOC, distributed `MUMPS` BLR, `HyprePCG + HypreBoomerAMG`, explicit lumped mass, dense direct fallback) with fail-closed `TangentPlaneImex` & GPU-on-CPU guards. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/elastic_operators.cpp` | `compute_prism6_mitc6_eas1_element_stiffness` | `MITC6/ANS + EAS-1` anti-locking `Prism6` stiffness (rank 12, torsion 1/36), `Tet10`/`Hex8` $\bar{\mathbf{B}}$ ($P_2/P_0$), split `12`-pt magnetoelastic RHS quadrature, and exact discrete variational adjoint $\mathbf{H}_{\text{mel}}$. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/absorbers_drives_fdt.cpp` | `sample_thermal_force` | Displacement-form `ADE-CFS-PML`, `SpongeAbl`, `LysmerKuhlemeyer`, IDT/Thomsen/Harmonic/Tabulated acoustic drives, and quadrature-sampled FDT Langevin noise matching $2k_B T \mathbf{D}_h \Delta t$. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/quasistatic_mechanics.cpp` | `solve_equilibrium` | Baseline CPU `HyprePCG + HypreBoomerAMG` (`SetElasticityOptions`) quasistatic elasticity solver with Fredholm check, RBM orthogonal projection, and primal-dual energy increment $\Delta\mathcal{E}_{\text{mech}}^*$ for `PGBB`/`NCG`. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/generalized_alpha_stepper.cpp` | `advance_step` | Explicit `Central Difference` ($-\mathbf{D}_L \mathbf{V}^{n+1/2}$) and mass-scaled Chung–Hulbert `Generalized-α` with stiffness filter $\phi_{\text{stiff}}$ and cubic Hermite Defect Correction. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/mechanics_runtime.cpp` | `configure_cpu_mechanics_from_abi` | `FEM CPU` mechanics runtime lifecycle controller wired into `Context`, `api.cpp`, effective field, RK explicit stepping, and nodal observable export. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/mkl_pardiso_solver.cpp` | `solve_dynamic_frozen_pcg` | Intel `oneMKL PARDISO` (`pardiso_64`, GNU `libgomp` only) direct solver with upper/full CSR, NVMe OOC `iparm[59] in {1,2}`, Inspector-Executor `mkl_sparse_d_mv`, and Frozen-Factor PCG with explicit Euclidean residual acceptance. | `implemented` |
+| `backends/fem/core/fem_mechanical_mesh.cpp` | `partition_multidomain_mesh_parmetis_ncon3` | 3-constraint `ParMETIS` (`ncon = 3`, `adjwgt = 50` on $\Gamma_{\text{FM/NM}}$, `ubvec = {1.03, 1.03, 1.05}`) multi-domain mesh partitioning and `mfem::ParSubMesh::CreateFromDomain` extraction with distributed `FaceKey` reconstruction. | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/mumps_elastic_solver.cpp` | `factorize_hypre_par_matrix` | Distributed MPI `MUMPS` (`dmumps_c`) direct solver with `ParMETIS` ordering (`ICNTL(28)=2, ICNTL(29)=2`), BLR compression (`ICNTL(35)=1, CNTL(7)=1e-9`), and exact lossless Sylvester inertia (`ICNTL(13)=1, ICNTL(24)=1, ICNTL(35)=0`). | `implemented` |
+| `backends/fem/cpu/mfem/mechanics/hypre_elastic_amg_solver.cpp` | `solve_free_body_quasistatic` | Distributed MPI `HyprePCG + HypreBoomerAMG` (`SetElasticityOptions` on `ParFiniteElementSpace`) elastic solver for elastodynamics and free-body distributed quasistatics. | `implemented` |
+| `backends/fem/gpu/cuda/mechanics/mechanical_state.cpp` | `configure_gpu_mechanics_from_abi` | `FEM GPU` device-resident mechanics state, transactional GPU D2D snapshot/rollback, stiffness filter $\phi_{\text{stiff}}$, primal-dual $\Delta\mathcal{E}_{\text{mech}}^*$, and submesh export. | `implemented` |
+| `backends/fem/gpu/cuda/mechanics/cudss_elastic_solver.cpp` | `run_frozen_pcg_device` | GPU `cuDSS` SPD Cholesky solver (`GpuElasticCudssSolver`) with VRAM preflight, `CudssElasticDeviceGraph` capture, and sync-free `CUBLAS_POINTER_MODE_DEVICE` Frozen-Factor PCG with explicit Euclidean residual check. | `implemented` |
+| `backends/fem/gpu/cuda/mechanics/ceed_elastic_operator.cu` | `build_coarse_sparse_matrix` | `libCEED` partial-assembly elastic operator (`CeedElasticOperator`) with `Hex27` `LORDiscretization` and `Tet10`/`Prism15` $P_2 \to P_1$ $p$-MG coarse operator. | `implemented` |
+| `backends/fem/gpu/cuda/mechanics/hypre_elastic_device_solver.cpp` | `setup_amg_path2_host_gm2_and_migrate` | Dual-path `Hypre 3.1.0` GPU `BoomerAMG` (`HypreElasticDeviceSolver`: Path I GPU-native elastodynamics PMIS `NumFunctions=3`; Path II `GM-2` $6 N_{\text{free\_comp}}$-RBM migration) with mandatory `coarse_relax_type = 18` and zero hot-loop host transfers. | `implemented` |
+| `backends/fem/gpu/cuda/mechanics/mechanics_kernels.cu` | `launch_device_csr_triple_f_mel_kernel` | `DeviceCsrTriple` variational force/adjoint kernels (strictly without $w_a$ in $\mathbf{f}_{\text{mel}}$), GPU `ADE-CFS-PML`, drives, Philox `cuRAND` FDT noise, `Central Difference`, `Generalized-α`, and nodal field reconstruction. | `implemented` |
+| `docs/specs/problem-ir-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-ir-fem-submesh-solver-plan` | Planned v2 MPI HPC (`oneMKL PARDISO`, 3-weight `ParMETIS`) contract. | `planned_contract` |
+| `docs/specs/mechanical-bc-policy-v0.md` | `DOC-ANCHOR:mel-bc-free-surface-and-interface` | Planned v2 MPI natural free-surface and $\Gamma_{\text{FM/NM}}$ variational BC contract. | `planned_contract` |
+| `docs/specs/output-naming-policy-magnetoelastic-v1.md` | `DOC-ANCHOR:mel-output-canonical-fields-and-scalars` | Planned v2 MPI mechanical observable export contract. | `planned_contract` |
