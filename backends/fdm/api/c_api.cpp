@@ -5622,7 +5622,7 @@ int fullmag_fdm_context_create_elastic_only_v1(
     if (!ctx) {
         return FULLMAG_FDM_ERR_CUDA;
     }
-    if (!select_cuda_device_if_requested(*ctx)) {
+    if (!select_cuda_device_if_requested(*ctx) || !apply_cuda_wait_mode_if_requested(*ctx)) {
         delete ctx;
         return FULLMAG_FDM_ERR_CUDA;
     }

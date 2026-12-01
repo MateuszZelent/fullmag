@@ -42,6 +42,15 @@ def main() -> int:
     assert fdm_native.index("select_cuda_device_if_requested(*ctx)") < fdm_native.index(
         "apply_cuda_wait_mode_if_requested(*ctx)"
     )
+    assert (
+        fdm_native.count("select_cuda_device_if_requested(*ctx)")
+        == fdm_native.count("apply_cuda_wait_mode_if_requested(*ctx)")
+        >= 3
+    ), "every FDM CUDA backend constructor must apply CUDA wait-mode provenance"
+    assert (
+        "if (!select_cuda_device_if_requested(*ctx) || !apply_cuda_wait_mode_if_requested(*ctx))"
+        in fdm_native.split("fullmag_fdm_context_create_elastic_only_v1", 1)[1]
+    ), "elastic-only FDM CUDA constructor must apply CUDA wait-mode provenance"
     assert fem_native.index("cudaSetDevice(selected_device)") < fem_native.index(
         "apply_cuda_wait_mode_if_requested(", fem_native.index("cudaSetDevice(selected_device)")
     )
