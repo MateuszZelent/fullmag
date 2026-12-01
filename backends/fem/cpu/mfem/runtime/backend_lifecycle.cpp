@@ -14,6 +14,7 @@
 #include "cpu/mfem/mechanics/mechanics_runtime.hpp"
 #include "cpu/mfem/runtime/mfem_context.hpp"
 #include "core/fem_mesh.hpp"
+#include "fem_memory_trace.hpp"
 #include "gpu/cuda/integrators/rk/rk_step_stats.hpp"
 #if FULLMAG_HAS_CUDA_RUNTIME
 #include "gpu/cuda/mechanics/mechanical_state.hpp"
@@ -47,6 +48,7 @@ bool initialize_backend_runtime(
 
 void destroy_backend_runtime(Context &ctx)
 {
+    fem_memory_trace_phase("destroy:enter");
     destroy_cpu_mechanics_runtime(ctx);
 #if FULLMAG_HAS_CUDA_RUNTIME
     destroy_gpu_mechanics_runtime(ctx);
@@ -57,6 +59,7 @@ void destroy_backend_runtime(Context &ctx)
 #endif
     gpu_state_destroy(ctx.gpu_state.device);
     gpu_performance_reset(ctx.gpu_state.performance_counters);
+    fem_memory_trace_phase("destroy:exit");
 }
 
 } // namespace fullmag::fem

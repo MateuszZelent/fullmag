@@ -1204,6 +1204,7 @@ pub(super) fn query_execution_receipt(
     requested_mode: fullmag_ir::ExecutionMode,
     device_name: &str,
 ) -> Result<FdmGpuExecutionReceipt, RunError> {
+    let cuda_wait_mode = backend.cuda_wait_mode_provenance()?;
     let mut native = execution_receipt_v2_request();
     let status = unsafe {
         ffi::fullmag_fdm_backend_execution_receipt_v2(backend.handle as *mut _, &mut native)
@@ -1463,6 +1464,7 @@ pub(super) fn query_execution_receipt(
         local_pipeline: Some(local_pipeline),
         gpu_workspace: Some(gpu_workspace),
         precision_policy: Some(precision_policy),
+        cuda_wait_mode: Some(cuda_wait_mode),
         validation_state: "unvalidated".to_string(),
         accounting_valid,
     };

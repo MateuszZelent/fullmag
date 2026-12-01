@@ -6559,6 +6559,42 @@ impl NativeFemBackend {
         runtime_info::NativeFemGpuExecutionReceipt::from_ffi(receipt)
     }
 
+    pub(crate) fn cuda_wait_mode_provenance(
+        &self,
+    ) -> Result<crate::types::CudaWaitModeProvenance, RunError> {
+        let mut native = ffi::fullmag_cuda_wait_mode_provenance_v1 {
+            abi_version: ffi::FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1,
+            struct_size: std::mem::size_of::<ffi::fullmag_cuda_wait_mode_provenance_v1>() as u32,
+            requested_mode: 0,
+            resolution: 0,
+            effective_mode: 0,
+            effective_schedule_flags: 0,
+        };
+        let rc = unsafe {
+            ffi::fullmag_fem_backend_get_cuda_wait_mode_provenance_v1(self.handle, &mut native)
+        };
+        if rc != ffi::FULLMAG_FEM_OK {
+            return Err(self.last_error_or("FEM CUDA wait-mode provenance query failed"));
+        }
+        if native.abi_version != ffi::FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1
+            || native.struct_size
+                != std::mem::size_of::<ffi::fullmag_cuda_wait_mode_provenance_v1>() as u32
+        {
+            return Err(RunError {
+                message: "native FEM CUDA wait-mode provenance ABI mismatch".to_string(),
+            });
+        }
+        crate::types::CudaWaitModeProvenance::from_native_codes(
+            native.requested_mode,
+            native.resolution,
+            native.effective_mode,
+            native.effective_schedule_flags,
+        )
+        .map_err(|error| RunError {
+            message: format!("invalid native FEM CUDA wait-mode provenance: {error}"),
+        })
+    }
+
     pub(crate) fn demag_fem_bem_provenance(
         &self,
     ) -> Result<Option<runtime_info::NativeFemDemagFemBemProvenance>, RunError> {

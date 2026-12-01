@@ -706,6 +706,7 @@ impl NativeFemGpuExecutionReceipt {
             hot_loop_compute_h2d_bytes: self.hot_loop_compute_h2d_bytes,
             hot_loop_compute_d2h_bytes: self.hot_loop_compute_d2h_bytes,
             hot_loop_compute_host_sync_count: self.hot_loop_compute_host_sync_count,
+            cuda_wait_mode: None,
             // ABI v1 intentionally omits this field. Native query success is
             // fail-closed on both plan_resolved and accounting_valid, so Rust
             // may publish true only after that successful query.

@@ -43,6 +43,18 @@ pub const FULLMAG_FEM_SOT_FORMULA_PRESCRIBED_V1: u32 = 1;
 pub const FULLMAG_FEM_SOT_ENVELOPE_ABI_VERSION: u32 = 1;
 pub const FULLMAG_FEM_FROZEN_SPINS_ABI_VERSION: u32 = 1;
 pub const FULLMAG_FEM_GPU_EXECUTION_RECEIPT_ABI_V1: u32 = 1;
+pub const FULLMAG_CUDA_WAIT_MODE_PROVENANCE_ABI_V1: u32 = 1;
+pub const FULLMAG_CUDA_WAIT_MODE_REQUEST_DEFAULT: u32 = 0;
+pub const FULLMAG_CUDA_WAIT_MODE_REQUEST_SPIN: u32 = 1;
+pub const FULLMAG_CUDA_WAIT_MODE_REQUEST_YIELD: u32 = 2;
+pub const FULLMAG_CUDA_WAIT_MODE_REQUEST_BLOCKING: u32 = 3;
+pub const FULLMAG_CUDA_WAIT_MODE_RESOLUTION_CUDA_DEFAULT: u32 = 0;
+pub const FULLMAG_CUDA_WAIT_MODE_RESOLUTION_REQUESTED: u32 = 1;
+pub const FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_AUTO: u32 = 0;
+pub const FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_SPIN: u32 = 1;
+pub const FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_YIELD: u32 = 2;
+pub const FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_BLOCKING: u32 = 4;
+pub const FULLMAG_CUDA_WAIT_MODE_EFFECTIVE_UNKNOWN: u32 = u32::MAX;
 pub const FULLMAG_FEM_DEMAG_FEM_BEM_PROVENANCE_V1_ABI_VERSION: u32 = 1;
 pub const FULLMAG_FEM_GPU_PERFORMANCE_SNAPSHOT_V1_ABI_VERSION: u32 = 1;
 pub const FULLMAG_FEM_GPU_OPERATOR_EXCHANGE: u64 = 1 << 0;
@@ -57,6 +69,17 @@ pub const FULLMAG_FEM_GPU_OPERATOR_REDUCTIONS: u64 = 1 << 8;
 pub const FULLMAG_FEM_GPU_OPERATOR_PRECONDITIONER: u64 = 1 << 9;
 pub const FULLMAG_FEM_GPU_OPERATOR_PROJECTED_GRADIENT_BB: u64 = 1 << 10;
 pub const FULLMAG_FEM_GPU_OPERATOR_NONLINEAR_CG: u64 = 1 << 11;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct fullmag_cuda_wait_mode_provenance_v1 {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub requested_mode: u32,
+    pub resolution: u32,
+    pub effective_mode: u32,
+    pub effective_schedule_flags: u32,
+}
 /// The linear solve applied a sparse direct factorization; no Krylov iteration
 /// and no preconditioner ran. Excludes `FULLMAG_FEM_GPU_OPERATOR_PRECONDITIONER`.
 pub const FULLMAG_FEM_GPU_OPERATOR_DIRECT_SOLVE: u64 = 1 << 12;
@@ -4093,6 +4116,10 @@ extern "C" {
     pub fn fullmag_fem_backend_gpu_execution_receipt_v1(
         handle: *mut fullmag_fem_backend,
         out_receipt: *mut fullmag_fem_gpu_execution_receipt_v1,
+    ) -> i32;
+    pub fn fullmag_fem_backend_get_cuda_wait_mode_provenance_v1(
+        handle: *mut fullmag_fem_backend,
+        out_provenance: *mut fullmag_cuda_wait_mode_provenance_v1,
     ) -> i32;
     pub fn fullmag_fem_backend_demag_fem_bem_provenance_v1(
         handle: *mut fullmag_fem_backend,

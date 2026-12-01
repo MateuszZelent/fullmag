@@ -8089,6 +8089,7 @@ mod tests {
             hot_loop_compute_h2d_bytes: 24,
             hot_loop_compute_d2h_bytes: 24,
             hot_loop_compute_host_sync_count: 2,
+            cuda_wait_mode: None,
             accounting_valid: true,
         });
 
