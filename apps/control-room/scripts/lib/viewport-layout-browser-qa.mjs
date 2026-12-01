@@ -29,7 +29,9 @@ export async function checkFooterReadability(page, { assertCanvas, timeout }) {
   const frame = page.locator('[data-panel-frame="panel-bottom"]');
   await tabs.waitFor({ state: "visible", timeout });
   const [originalTab, originalMode] = await Promise.all([
-    tabs.locator('[aria-selected="true"]').innerText(),
+    tabs.locator('[aria-selected="true"]').evaluate(
+      (node) => (node.querySelector(".fm-footer__tab-label") ?? node).textContent?.trim() ?? "",
+    ),
     frame.getAttribute("data-panel-mode"),
   ]);
   const samples = [];
@@ -144,7 +146,8 @@ export async function checkFooterReadability(page, { assertCanvas, timeout }) {
             return { text: node.textContent.trim().slice(0, 80), ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) };
           });
           return {
-            selected: selected?.textContent.trim(), panels: panels.length,
+            selected: (selected?.querySelector(".fm-footer__tab-label") ?? selected)?.textContent.trim(),
+            panels: panels.length,
             checked_texts: ratios.length,
             checked_panel_texts: leaves.filter((node) => panels[0]?.contains(node)).length,
             lowest_contrast: ratios.reduce((min, row) => Math.min(min, row.ratio), 100),
@@ -212,16 +215,41 @@ export async function checkFooterReadability(page, { assertCanvas, timeout }) {
     const first = tabs.getByRole("tab", { name: "Logs", exact: true });
     await first.click();
     await first.press("End");
-    await page.waitForFunction(() => document.activeElement?.textContent?.trim() === "Quick Chart", null, { timeout });
-    if (await tabs.locator('[aria-selected="true"]').innerText() !== "Logs") throw new Error("Arrow navigation activated an expensive footer panel before confirmation");
+    await page.waitForFunction(
+      () => (document.activeElement?.querySelector(".fm-footer__tab-label") ?? document.activeElement)?.textContent?.trim() === "Quick Chart",
+      null,
+      { timeout },
+    );
+    const selectedAfterEnd = await tabs.locator('[aria-selected="true"]').evaluate(
+      (node) => (node.querySelector(".fm-footer__tab-label") ?? node).textContent?.trim() ?? "",
+    );
+    if (selectedAfterEnd !== "Logs") throw new Error("Arrow navigation activated an expensive footer panel before confirmation");
     await page.keyboard.press("Enter");
     const last = tabs.getByRole("tab", { name: "Quick Chart", exact: true });
-    await page.waitForFunction(() => document.querySelector('.fm-footer__tabs [aria-selected="true"]')?.textContent?.trim() === "Quick Chart", null, { timeout });
+    await page.waitForFunction(
+      () => {
+        const el = document.querySelector('.fm-footer__tabs [aria-selected="true"]');
+        return (el?.querySelector(".fm-footer__tab-label") ?? el)?.textContent?.trim() === "Quick Chart";
+      },
+      null,
+      { timeout },
+    );
     if (await last.getAttribute("aria-selected") !== "true") throw new Error("End/Enter failed to reach last footer tab");
     await last.press("Home");
-    await page.waitForFunction(() => document.activeElement?.textContent?.trim() === "Logs", null, { timeout });
+    await page.waitForFunction(
+      () => (document.activeElement?.querySelector(".fm-footer__tab-label") ?? document.activeElement)?.textContent?.trim() === "Logs",
+      null,
+      { timeout },
+    );
     await page.keyboard.press("Enter");
-    await page.waitForFunction(() => document.querySelector('.fm-footer__tabs [aria-selected="true"]')?.textContent?.trim() === "Logs", null, { timeout });
+    await page.waitForFunction(
+      () => {
+        const el = document.querySelector('.fm-footer__tabs [aria-selected="true"]');
+        return (el?.querySelector(".fm-footer__tab-label") ?? el)?.textContent?.trim() === "Logs";
+      },
+      null,
+      { timeout },
+    );
     await tabs.getByRole("tab", { name: "Telemetry", exact: true }).click();
     const metrics = footer.locator(".fm-footer-telemetry__metrics-grid");
     if (await metrics.count()) {

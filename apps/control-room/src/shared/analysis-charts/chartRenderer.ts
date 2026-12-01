@@ -866,7 +866,7 @@ export function chartRenderModelToEChartsOption(
 
         const headerHtml =
           `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding-bottom:5px;margin-bottom:5px;border-bottom:1px solid ${escapeHtml(borderSubtle)};font-weight:600;color:${escapeHtml(textPrimary)};">` +
-          `<span>${escapeHtml(sanitizeLabelText(xBaseLabel))} = ${escapeHtml(xVal)}</span>` +
+          `<span>${escapeHtml(sanitizeLabelText(xBaseLabel))}: ${escapeHtml(xVal)}</span>` +
           (activeStage
             ? `<span style="color:${escapeHtml(textMuted)};font-weight:500;font-size:10.5px;">${escapeHtml(sanitizeLabelText(activeStage))}</span>`
             : "") +

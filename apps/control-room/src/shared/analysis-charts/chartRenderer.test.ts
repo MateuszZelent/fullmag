@@ -194,12 +194,14 @@ describe("chart renderer owner", () => {
     expect(option.xAxis).toMatchObject({ name: "time [s]" });
     expect(option.yAxis).toEqual(expect.arrayContaining([expect.objectContaining({ name: "magnetization" })]));
     const formatter = (option.tooltip as { formatter: (params: unknown) => string }).formatter;
-    expect(formatter([{
+    const tooltipHtml = formatter([{
       axisValue: 1,
       data: [1, 0.10317, 7],
       seriesName: "mx",
       value: [1, 0.10317, 7],
-    }])).toContain("0.10317");
+    }]);
+    expect(tooltipHtml).toContain("time: 1");
+    expect(tooltipHtml).toContain("0.10317");
     expect(JSON.stringify(option)).not.toContain("var(--fm-");
   });
 

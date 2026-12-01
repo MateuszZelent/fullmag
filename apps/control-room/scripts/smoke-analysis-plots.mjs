@@ -372,9 +372,9 @@ function countResourceFamilies(requests) {
 }
 
 async function openAnalysisPlots(page) {
-  const analysisTab = page
-    .locator(".fm-viewport-tabs__trigger")
-    .filter({ hasText: /^Analysis$/ });
+  const analysisTab = page.locator(
+    '.fm-viewport-tabs__trigger[data-viewport-tab-id="analysis-plots"]',
+  );
   await analysisTab
     .first()
     .waitFor({ state: "visible", timeout: timeoutMs })
@@ -991,12 +991,16 @@ async function verifyReferenceImportResultInspector(browser, workspaceUrl, baseU
     await page.locator("main.fm-workspace-shell").waitFor({ state: "visible", timeout: timeoutMs });
     await openAnalysisPlots(page);
 
-    const resultsTab = page.locator('.fm-side-rail[data-side="left"] [data-rail-item="results"]')
-      .first();
-    await resultsTab.waitFor({ state: "visible", timeout: timeoutMs });
-    if (await resultsTab.getAttribute("data-active") !== "true") {
-      await resultsTab.click({ timeout: timeoutMs });
-    }
+    const resultsRibbonTab = page.locator("#fm-ribbon-tab-results");
+    await resultsRibbonTab.waitFor({ state: "visible", timeout: timeoutMs });
+    await resultsRibbonTab.click({ timeout: timeoutMs });
+    await page.waitForFunction(
+      () =>
+        document.querySelector(".fm-explorer .fm-explorer-tabs__title")?.textContent?.trim() ===
+        "Results",
+      undefined,
+      { timeout: timeoutMs },
+    );
 
     async function expandResultsNode(nodeId) {
       const selector = ".fm-explorer [role=\"treeitem\"][data-node-id=\"" + nodeId + "\"]";
@@ -2280,6 +2284,34 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
     });
   });
 
+  await page.route("**/v2/workspace/items*", async (route) => {
+    const cors = {
+      "access-control-expose-headers": "x-api-contract-version",
+      "access-control-allow-origin": "*",
+      "x-api-contract-version": "1.0.0",
+    };
+    await route.fulfill({
+      body: JSON.stringify({ items: [], outcome: { state: "ready" } }),
+      contentType: "application/json",
+      headers: cors,
+      status: 200,
+    });
+  });
+
+  await page.route("**/v2/analysis/trajectories/list*", async (route) => {
+    const cors = {
+      "access-control-expose-headers": "x-api-contract-version",
+      "access-control-allow-origin": "*",
+      "x-api-contract-version": "1.0.0",
+    };
+    await route.fulfill({
+      body: JSON.stringify({ trajectories: [], scanned_roots: [] }),
+      contentType: "application/json",
+      headers: cors,
+      status: 200,
+    });
+  });
+
   await page.route("**/v2/sessions/current/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -2405,11 +2437,11 @@ async function installAnalysisDatasetFixtureRoutes(page, frequencyDomainFixture 
       });
       return;
     }
-    if (referenceImportEnabled && url.pathname === DATA_ARTIFACTS_FIXTURE_PATH) {
+    if ((referenceImportEnabled || frequencyDomainFixture) && url.pathname === DATA_ARTIFACTS_FIXTURE_PATH) {
       await route.fulfill({ body: "[]", contentType: "application/json", headers: cors, status: 200 });
       return;
     }
-    if (referenceImportEnabled && url.pathname === DATA_OBSERVATION_FRAMES_FIXTURE_PATH) {
+    if ((referenceImportEnabled || frequencyDomainFixture) && url.pathname === DATA_OBSERVATION_FRAMES_FIXTURE_PATH) {
       await route.fulfill({
         body: JSON.stringify({ frames: [], next_cursor: null, run_id: REFERENCE_FIXTURE_RUN_ID }),
         contentType: "application/json",

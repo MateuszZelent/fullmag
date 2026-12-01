@@ -15,6 +15,7 @@ import {
 } from "@/kernel/api/apiPaths";
 import type { ModuleProps } from "@/kernel/types";
 import { createCommandContext } from "@/kernel/commands/commandContext";
+import { analyzeShellState } from "@/kernel/layout/analyzeShellState";
 import { useLayoutActions, useLayoutSelector } from "@/kernel/layout/useLayout";
 import { WorkspaceRenderProfiler } from "@/kernel/performance/reactRenderProfiler";
 import {
@@ -498,8 +499,23 @@ export default function RibbonModule({ kernel }: ModuleProps) {
         dismissed: contextModuleId !== null,
       });
       setActiveTab(tabId);
+      if (tabId === "results") {
+        kernel.layout.setPanelVisible("left", true);
+        analyzeShellState.setLeftDrawerView("explorer");
+        if (kernel.commands.get("explorer.activate-tab")) {
+          void kernel.commands.execute(
+            "explorer.activate-tab",
+            createCommandContext("ribbon", kernel, { input: { tab: "results" } }),
+          );
+        } else {
+          kernel.bus.emit("explorer:tab-requested", {
+            source: "ribbon",
+            tab: "results",
+          });
+        }
+      }
     },
-    [contextModuleId, setActiveTab],
+    [contextModuleId, kernel, setActiveTab],
   );
 
   const tabContent = useMemo(

@@ -262,4 +262,22 @@ describe("AnalyzeStudioHost, AnalyzeTopBarControls & AnalyzeStateNotice contract
     expect(formatted.provenanceLabel).toBe("ANALYTIC MODEL");
     expect(formatted.ariaRole).toBe("status");
   });
+
+  it("delegates live-session analysis.runs to LiveSessionAnalysisWorkbench without static sibling plugin imports", () => {
+    const hostSrc = readFileSync(
+      path.join(process.cwd(), "src/modules/analysis-plots/components/AnalyzeStudioHost.tsx"),
+      "utf8",
+    );
+    const workbenchSrc = readFileSync(
+      path.join(
+        process.cwd(),
+        "src/modules/analysis-plots/components/LiveSessionAnalysisWorkbench.tsx",
+      ),
+      "utf8",
+    );
+    expect(hostSrc).toContain("LiveSessionAnalysisWorkbench");
+    expect(workbenchSrc).not.toMatch(
+      /modules\/analysis-(?:runs|dispersion|resonance|eigensolve|hysteresis|postprocess)/,
+    );
+  });
 });

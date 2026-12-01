@@ -325,7 +325,10 @@ function FooterModuleContent({ kernel }: ModuleProps) {
             }
           }}
         >
-          <TabsTrigger value="logs" className="fm-footer__tab"
+          <TabsTrigger
+            value="logs"
+            className="fm-footer__tab"
+            aria-label="Logs"
             title={
               logErrorCount > 0
                 ? `Command history and HTTP / WebSocket traffic (${logErrorCount} errors)`
@@ -344,7 +347,10 @@ function FooterModuleContent({ kernel }: ModuleProps) {
               </span>
             ) : null}
           </TabsTrigger>
-          <TabsTrigger value="telemetry" className="fm-footer__tab"
+          <TabsTrigger
+            value="telemetry"
+            className="fm-footer__tab"
+            aria-label="Telemetry"
             title={
               physicsModules.acDcActive || physicsModules.eigensolveActive
                 ? "Live simulation metrics and active physics module progress"
@@ -354,7 +360,10 @@ function FooterModuleContent({ kernel }: ModuleProps) {
             <Gauge size={14} aria-hidden="true" />
             <span className="fm-footer__tab-label">Telemetry</span>
           </TabsTrigger>
-          <TabsTrigger value="diagnostics" className="fm-footer__tab"
+          <TabsTrigger
+            value="diagnostics"
+            className="fm-footer__tab"
+            aria-label="Diagnostics"
             title={
               recorderBadge.recording
                 ? "Performance recorder active"
@@ -377,7 +386,10 @@ function FooterModuleContent({ kernel }: ModuleProps) {
               <span className="fm-footer__tab-dot" data-tone="live" aria-hidden="true" />
             ) : null}
           </TabsTrigger>
-          <TabsTrigger value="engine" className="fm-footer__tab"
+          <TabsTrigger
+            value="engine"
+            className="fm-footer__tab"
+            aria-label="Engine"
             title={
               backendErrorCount > 0
                 ? `Runtime logs, solver profile and hardware (${backendErrorCount} backend errors)`
@@ -390,7 +402,10 @@ function FooterModuleContent({ kernel }: ModuleProps) {
               <span className="fm-footer__tab-dot" data-tone="danger" aria-hidden="true" />
             ) : null}
           </TabsTrigger>
-          <TabsTrigger value="operations" className="fm-footer__tab"
+          <TabsTrigger
+            value="operations"
+            className="fm-footer__tab"
+            aria-label="Operations"
             title={
               operationsState === "live"
                 ? "Simulation in progress: steps, timings, commands and errors"
@@ -409,7 +424,10 @@ function FooterModuleContent({ kernel }: ModuleProps) {
               />
             ) : null}
           </TabsTrigger>
-          <TabsTrigger value="problems" className="fm-footer__tab"
+          <TabsTrigger
+            value="problems"
+            className="fm-footer__tab"
+            aria-label="Problems"
             title={
               problemBadgeCount > 0
                 ? `Errors, warnings and preparation issues (${problemErrorCount} errors, ${problemWarningCount} warnings)`
@@ -432,7 +450,10 @@ function FooterModuleContent({ kernel }: ModuleProps) {
               </span>
             ) : null}
           </TabsTrigger>
-          <TabsTrigger value="quick-chart" className="fm-footer__tab"
+          <TabsTrigger
+            value="quick-chart"
+            className="fm-footer__tab"
+            aria-label="Quick Chart"
             title={
               pinnedQuickChartMeta
                 ? `Pinned ${pinnedQuickChartMeta.sourceLabel} trace${pinnedQuickChartMeta.seriesSummary ? `: ${pinnedQuickChartMeta.seriesSummary}` : ""}`

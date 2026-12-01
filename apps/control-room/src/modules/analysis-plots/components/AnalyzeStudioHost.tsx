@@ -22,6 +22,7 @@ import {
   type AnalyzeModuleRegistry,
   type DerivedDatasetRegistry,
 } from "@/kernel/analysis";
+import { useWorkspaceSessionMode } from "@/kernel/layout/WorkspaceContentScope";
 import type { KernelApi } from "@/kernel/types";
 import type { AnalysisFieldOverlayPhaseClock } from "@/kernel/visualization/AnalysisFieldOverlayPhaseClock";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/shared/ui/Resizable";
@@ -35,6 +36,7 @@ import {
   type AnalyzePluginLoadState,
 } from "./analyzeStudioHostModel";
 import { formatAnalyzeModuleFallbackLabel } from "./analyzeTopBarModel";
+import { LiveSessionAnalysisWorkbench } from "./LiveSessionAnalysisWorkbench";
 import { SpatialModeViewerPane } from "./SpatialModeViewerPane";
 
 export {
@@ -140,8 +142,12 @@ export function AnalyzeStudioHost({
 }: AnalyzeStudioHostProps = {}) {
   const activeStore = store ?? kernel?.analysisContext ?? analysisContextStore;
   const resolvedPhaseClock = phaseClock ?? kernel?.analysisFieldOverlay?.phaseClock ?? null;
+  const sessionMode = useWorkspaceSessionMode();
 
   const activeModuleId = useAnalysisContextSelector((s) => s.activeModuleId, {
+    store: activeStore,
+  });
+  const activeSource = useAnalysisContextSelector((s) => s.activeSource, {
     store: activeStore,
   });
   const viewSurface = useAnalysisContextSelector((s) => s.viewSurface, {
@@ -150,6 +156,22 @@ export function AnalyzeStudioHost({
   const splitMode = useAnalysisContextSelector((s) => s.splitMode, {
     store: activeStore,
   });
+
+  const hasLiveKernel = Boolean(
+    kernel &&
+      typeof kernel === "object" &&
+      "selection" in kernel &&
+      kernel.selection &&
+      "resources" in kernel &&
+      kernel.resources &&
+      "api" in kernel &&
+      kernel.api,
+  );
+  const showLiveSessionWorkbench =
+    hasLiveKernel &&
+    sessionMode === "live-session" &&
+    activeSource === null &&
+    activeModuleId === "analysis.runs";
 
   const manifest = useSyncExternalStore(
     useCallback((listener) => registry.subscribe(listener), [registry]),
@@ -200,6 +222,21 @@ export function AnalyzeStudioHost({
   }, []);
 
   const renderMasterWorkspace = () => {
+    if (showLiveSessionWorkbench && kernel) {
+      return (
+        <PluginErrorBoundary
+          key="live-session-workbench"
+          moduleId={activeModuleId}
+          moduleLabel={moduleLabel}
+          onError={onPluginError}
+        >
+          <div className="fm-analyze-studio__master" data-analyze-plugin-master={activeModuleId}>
+            <LiveSessionAnalysisWorkbench kernel={kernel} />
+          </div>
+        </PluginErrorBoundary>
+      );
+    }
+
     if (loadState.status === "loading" || loadState.moduleId !== activeModuleId) {
       return (
         <div className="fm-analyze-studio__scroll">
