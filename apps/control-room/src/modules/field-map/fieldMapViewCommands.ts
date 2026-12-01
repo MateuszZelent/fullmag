@@ -1,4 +1,5 @@
 import type { CommandContext, CommandContribution, CommandResult } from "@/kernel/commands/commandTypes";
+import { isCenterModuleVisible } from "@/kernel/layout/layoutTypes";
 import { obsoleteSessionResult } from "@/kernel/commands/commandSessionScope";
 import { normalizeTensorProjection, tensorProjectionOutputKind } from "@/kernel/api/tensorFieldProjection";
 import { VISUALIZATION_STATE_PATH } from "@/kernel/api/apiPaths";
@@ -76,7 +77,7 @@ export function planarFromContext(context: CommandContext): PlanarState | null {
 }
 
 export function fieldMapActive(context: CommandContext): boolean {
-  return context.layout?.get().activeViewportMainModuleId === "field-map";
+  return isCenterModuleVisible(context.layout?.get(), "field-map");
 }
 
 function unavailable(message: string): CommandResult {

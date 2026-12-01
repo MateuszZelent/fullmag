@@ -5,10 +5,12 @@ import type { ModuleId, SlotId } from "../types";
 import {
   DEFAULT_LAYOUT,
   type BottomPanelTabId,
+  type CenterPaneFocus,
   type LayoutState,
   type PanelPosition,
   type RibbonTabId,
   type ViewportCompanion,
+  type ViewportCompanionPlacement,
   type WorkspaceLayoutPresetId,
 } from "./layoutTypes";
 
@@ -30,6 +32,14 @@ export class LayoutController {
   }
 
   replace(nextState: LayoutState): void {
+    const nextCompanion = validCompanion(
+      nextState.viewportCompanion ?? null,
+      nextState.activeViewportMainModuleId,
+    );
+    const nextFocusedCenterPane = normalizeFocusedCenterPane(
+      nextState.focusedCenterPane,
+      nextCompanion,
+    );
     const next: LayoutState = {
       activeBottomPanelTab:
         nextState.activeBottomPanelTab ?? DEFAULT_LAYOUT.activeBottomPanelTab,
@@ -41,12 +51,10 @@ export class LayoutController {
         nextState.lastSpatialViewportMainModuleId ??
         this.state.lastSpatialViewportMainModuleId ??
         "viewport-3d",
+      focusedCenterPane: nextFocusedCenterPane,
       focusedSlot: nextState.focusedSlot,
       panelVisible: { ...nextState.panelVisible },
-      viewportCompanion: validCompanion(
-        nextState.viewportCompanion ?? null,
-        nextState.activeViewportMainModuleId,
-      ),
+      viewportCompanion: nextCompanion,
     };
     const layoutChanged =
       this.state.activeBottomPanelTab !== next.activeBottomPanelTab ||
@@ -59,7 +67,9 @@ export class LayoutController {
       this.state.panelVisible.left !== next.panelVisible.left ||
       this.state.panelVisible.right !== next.panelVisible.right ||
       this.state.panelVisible.bottom !== next.panelVisible.bottom;
-    const focusChanged = this.state.focusedSlot !== next.focusedSlot;
+    const focusChanged =
+      this.state.focusedSlot !== next.focusedSlot ||
+      (this.state.focusedCenterPane ?? "primary") !== nextFocusedCenterPane;
     if (!layoutChanged && !focusChanged) return;
 
     this.state = next;
@@ -133,6 +143,11 @@ export class LayoutController {
 
   setActiveViewportMainModule(moduleId: ModuleId): void {
     if (this.state.activeViewportMainModuleId === moduleId) return;
+    const nextCompanion = validCompanion(this.state.viewportCompanion ?? null, moduleId);
+    const nextFocusedCenterPane = normalizeFocusedCenterPane(
+      this.state.focusedCenterPane,
+      nextCompanion,
+    );
     this.state = {
       ...this.state,
       activeViewportMainModuleId: moduleId,
@@ -140,7 +155,8 @@ export class LayoutController {
         spatialViewportModule(moduleId) ??
         this.state.lastSpatialViewportMainModuleId ??
         "viewport-3d",
-      viewportCompanion: validCompanion(this.state.viewportCompanion ?? null, moduleId),
+      viewportCompanion: nextCompanion,
+      focusedCenterPane: nextFocusedCenterPane,
     };
     this.notify("workspace:layout-changed");
   }
@@ -148,8 +164,221 @@ export class LayoutController {
   /** Shows `companion` in a split with the active center surface, or closes the split. */
   setViewportCompanion(companion: ViewportCompanion | null): void {
     const next = validCompanion(companion, this.state.activeViewportMainModuleId);
-    if (sameCompanion(this.state.viewportCompanion ?? null, next)) return;
+    const nextFocusedCenterPane = normalizeFocusedCenterPane(
+      this.state.focusedCenterPane,
+      next,
+    );
+    if (
+      sameCompanion(this.state.viewportCompanion ?? null, next) &&
+      (this.state.focusedCenterPane ?? "primary") === nextFocusedCenterPane
+    ) {
+      return;
+    }
+    this.state = {
+      ...this.state,
+      viewportCompanion: next,
+      focusedCenterPane: nextFocusedCenterPane,
+    };
+    this.notify("workspace:layout-changed");
+  }
+
+  /**
+   * Opens or re-orients center split view with a distinct partner surface.
+   * Never duplicates `activeViewportMainModuleId`.
+   */
+  openCenterSplit(
+    placement: ViewportCompanionPlacement,
+    companionModuleId?: ModuleId,
+    availableModuleIds?: readonly ModuleId[],
+  ): void {
+    const active = this.state.activeViewportMainModuleId;
+    const current = this.state.viewportCompanion ?? null;
+
+    let targetModuleId: ModuleId | null = null;
+    if (companionModuleId !== undefined) {
+      const trimmed = companionModuleId.trim();
+      if (trimmed.length === 0 || trimmed === active) return;
+      if (availableModuleIds && !availableModuleIds.includes(trimmed)) return;
+      targetModuleId = trimmed;
+    } else if (
+      current &&
+      current.moduleId !== active &&
+      (!availableModuleIds || availableModuleIds.includes(current.moduleId))
+    ) {
+      targetModuleId = current.moduleId;
+    } else {
+      targetModuleId = resolveDefaultSplitPartner(
+        active,
+        this.state.lastSpatialViewportMainModuleId ?? "viewport-3d",
+        availableModuleIds,
+      );
+    }
+
+    if (!targetModuleId || targetModuleId === active) return;
+
+    const next = validCompanion(
+      {
+        moduleId: targetModuleId,
+        placement,
+        reversed: current?.reversed,
+      },
+      active,
+    );
+    if (!next || sameCompanion(current, next)) return;
+
+    this.state = {
+      ...this.state,
+      lastSpatialViewportMainModuleId:
+        spatialViewportModule(next.moduleId) ??
+        this.state.lastSpatialViewportMainModuleId ??
+        "viewport-3d",
+      viewportCompanion: next,
+    };
+    this.notify("workspace:layout-changed");
+  }
+
+  /**
+   * Flips visual side/top-bottom order of the center split without changing
+   * `activeViewportMainModuleId` (so the primary surface never remounts).
+   */
+  swapViewportSplit(): void {
+    const current = this.state.viewportCompanion ?? null;
+    if (!current) return;
+    const next = validCompanion(
+      {
+        moduleId: current.moduleId,
+        placement: current.placement,
+        reversed: !current.reversed,
+      },
+      this.state.activeViewportMainModuleId,
+    );
+    if (!next || sameCompanion(current, next)) return;
     this.state = { ...this.state, viewportCompanion: next };
+    this.notify("workspace:layout-changed");
+  }
+
+  /** Toggles an active center split between `beside` (columns) and `below` (stacked). */
+  toggleViewportSplitPlacement(): void {
+    const current = this.state.viewportCompanion ?? null;
+    if (!current) return;
+    const nextPlacement: ViewportCompanionPlacement =
+      current.placement === "below" ? "beside" : "below";
+    const next = validCompanion(
+      {
+        moduleId: current.moduleId,
+        placement: nextPlacement,
+        reversed: current.reversed,
+      },
+      this.state.activeViewportMainModuleId,
+    );
+    if (!next || sameCompanion(current, next)) return;
+    this.state = { ...this.state, viewportCompanion: next };
+    this.notify("workspace:layout-changed");
+  }
+
+  setFocusedCenterPane(pane: CenterPaneFocus): void {
+    const nextPane = normalizeFocusedCenterPane(
+      pane,
+      this.state.viewportCompanion ?? null,
+    );
+    if ((this.state.focusedCenterPane ?? "primary") === nextPane) return;
+    this.state = { ...this.state, focusedCenterPane: nextPane };
+    this.notify("workspace:focus-changed");
+  }
+
+  /**
+   * Selects a center surface tab for whichever pane currently has focus in split
+   * mode. Picking the module already shown in the other pane swaps sides via
+   * `reversed` without remounting either surface.
+   */
+  selectCenterTabForFocusedPane(moduleId: ModuleId): void {
+    const trimmed = moduleId.trim();
+    if (trimmed.length === 0) return;
+
+    const current = this.state.viewportCompanion ?? null;
+    if (!current) {
+      this.setActiveViewportMainModule(trimmed);
+      return;
+    }
+
+    const active = this.state.activeViewportMainModuleId;
+    const focused = normalizeFocusedCenterPane(this.state.focusedCenterPane, current);
+
+    if (focused === "companion") {
+      if (trimmed === current.moduleId) return;
+      if (trimmed === active) {
+        const swapped = validCompanion(
+          {
+            moduleId: current.moduleId,
+            placement: current.placement,
+            reversed: !current.reversed,
+          },
+          active,
+        );
+        if (!swapped) return;
+        this.state = {
+          ...this.state,
+          viewportCompanion: swapped,
+          focusedCenterPane: "primary",
+        };
+        this.notify("workspace:layout-changed");
+        this.notify("workspace:focus-changed");
+        return;
+      }
+
+      const nextCompanion = validCompanion(
+        {
+          moduleId: trimmed,
+          placement: current.placement,
+          reversed: current.reversed,
+        },
+        active,
+      );
+      if (!nextCompanion || sameCompanion(current, nextCompanion)) return;
+      this.state = {
+        ...this.state,
+        lastSpatialViewportMainModuleId:
+          spatialViewportModule(trimmed) ??
+          this.state.lastSpatialViewportMainModuleId ??
+          "viewport-3d",
+        viewportCompanion: nextCompanion,
+        focusedCenterPane: "companion",
+      };
+      this.notify("workspace:layout-changed");
+      return;
+    }
+
+    if (trimmed === active) return;
+    if (trimmed === current.moduleId) {
+      const swapped = validCompanion(
+        {
+          moduleId: current.moduleId,
+          placement: current.placement,
+          reversed: !current.reversed,
+        },
+        active,
+      );
+      if (!swapped) return;
+      this.state = {
+        ...this.state,
+        viewportCompanion: swapped,
+        focusedCenterPane: "companion",
+      };
+      this.notify("workspace:layout-changed");
+      this.notify("workspace:focus-changed");
+      return;
+    }
+
+    this.state = {
+      ...this.state,
+      activeViewportMainModuleId: trimmed,
+      lastSpatialViewportMainModuleId:
+        spatialViewportModule(trimmed) ??
+        this.state.lastSpatialViewportMainModuleId ??
+        "viewport-3d",
+      viewportCompanion: validCompanion(current, trimmed),
+      focusedCenterPane: "primary",
+    };
     this.notify("workspace:layout-changed");
   }
 
@@ -190,16 +419,61 @@ export class LayoutController {
 }
 
 function validCompanion(
-  companion: ViewportCompanion | null,
+  companion: ViewportCompanion | null | undefined,
   activeModuleId: ModuleId,
 ): ViewportCompanion | null {
-  // A module is never shown twice; selecting the companion as the active
-  // surface closes the split.
-  return companion && companion.moduleId !== activeModuleId ? companion : null;
+  if (!companion) return null;
+  const moduleId = companion.moduleId.trim();
+  if (
+    moduleId.length === 0 ||
+    moduleId === activeModuleId ||
+    (companion.placement !== "beside" && companion.placement !== "below")
+  ) {
+    return null;
+  }
+  return companion.reversed
+    ? { moduleId, placement: companion.placement, reversed: true }
+    : { moduleId, placement: companion.placement };
 }
 
 function sameCompanion(left: ViewportCompanion | null, right: ViewportCompanion | null): boolean {
-  return left?.moduleId === right?.moduleId && left?.placement === right?.placement;
+  return (
+    left?.moduleId === right?.moduleId &&
+    left?.placement === right?.placement &&
+    Boolean(left?.reversed) === Boolean(right?.reversed)
+  );
+}
+
+function normalizeFocusedCenterPane(
+  pane: CenterPaneFocus | undefined,
+  companion: ViewportCompanion | null,
+): CenterPaneFocus {
+  if (!companion) return "primary";
+  return pane === "companion" ? "companion" : "primary";
+}
+
+function resolveDefaultSplitPartner(
+  activeModuleId: ModuleId,
+  lastSpatialModuleId: "field-map" | "viewport-3d",
+  availableModuleIds?: readonly ModuleId[],
+): ModuleId | null {
+  const isActiveSpatial = spatialViewportModule(activeModuleId) !== null;
+  if (availableModuleIds) {
+    const preferredOrder: readonly ModuleId[] = isActiveSpatial
+      ? ["script-editor", "analysis-plots", "live-charts", ...availableModuleIds]
+      : [lastSpatialModuleId, "viewport-3d", "field-map", ...availableModuleIds];
+    for (const candidate of preferredOrder) {
+      if (candidate !== activeModuleId && availableModuleIds.includes(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  if (!isActiveSpatial) {
+    return lastSpatialModuleId;
+  }
+  return "analysis-plots";
 }
 
 function spatialViewportModule(

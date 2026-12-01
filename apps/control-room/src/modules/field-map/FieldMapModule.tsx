@@ -6,6 +6,7 @@ import { SavedFieldMap } from "./SavedFieldMap";
 import { useSavedFieldPresentation } from "@/kernel/visualization/useObjectVisualization";
 
 import { useKernel } from "@/kernel/KernelContext";
+import { isCenterModuleVisible, useLayoutSelector } from "@/kernel/layout/useLayout";
 import { decodeFieldVector } from "@/kernel/api/codecs";
 import { normalizeTensorProjection } from "@/kernel/api/tensorFieldProjection";
 import {
@@ -130,13 +131,15 @@ function planarLayerSettled(requested: boolean, status: ResourceStatus): boolean
 }
 
 function useFieldMapModuleController() {
-  const { layout, visualizationSync } = useKernel();
+  const { visualizationSync } = useKernel();
   const { resourceKey: sessionFrameKey, sessionIdentity } = useSessionScopedResourceKey("planar-render-frame");
   const [pinned, setPinned] = useState<PlanarCursorUv | null>(null);
   const [compositionFrame, setCompositionFrame] = useState<PlanarCompositionFrame | null>(null);
   const [renderEvidence, setRenderEvidence] =
     useState<PlanarRenderEvidence | null>(null);
-  const active = layout.get().activeViewportMainModuleId === "field-map";
+  const active = useLayoutSelector((state) =>
+    isCenterModuleVisible(state, "field-map"),
+  );
   const visualization = useVisualizationStateResource({ enabled: active });
   const canonicalPlanar = visualization.data?.planar;
   const presentationBase = useMemo(

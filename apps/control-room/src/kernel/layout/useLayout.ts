@@ -5,7 +5,16 @@ import { useCallback, useRef, useSyncExternalStore } from "react";
 import { useKernel } from "../KernelContext";
 import type { ModuleId } from "../types";
 
-import type { LayoutState, PanelPosition, RibbonTabId, ViewportCompanion } from "./layoutTypes";
+import type {
+  CenterPaneFocus,
+  LayoutState,
+  PanelPosition,
+  RibbonTabId,
+  ViewportCompanion,
+  ViewportCompanionPlacement,
+} from "./layoutTypes";
+
+export { isCenterModuleVisible } from "./layoutTypes";
 
 export function useLayoutActions() {
   const { layout } = useKernel();
@@ -30,7 +39,43 @@ export function useLayoutActions() {
     [layout],
   );
 
-  return { setActiveTab, setActiveViewportMainModule, setViewportCompanion, togglePanel } as const;
+  const openCenterSplit = useCallback(
+    (
+      placement: ViewportCompanionPlacement,
+      companionModuleId?: ModuleId,
+      availableModuleIds?: readonly ModuleId[],
+    ) => layout.openCenterSplit(placement, companionModuleId, availableModuleIds),
+    [layout],
+  );
+
+  const swapViewportSplit = useCallback(() => layout.swapViewportSplit(), [layout]);
+
+  const toggleViewportSplitPlacement = useCallback(
+    () => layout.toggleViewportSplitPlacement(),
+    [layout],
+  );
+
+  const setFocusedCenterPane = useCallback(
+    (pane: CenterPaneFocus) => layout.setFocusedCenterPane(pane),
+    [layout],
+  );
+
+  const selectCenterTabForFocusedPane = useCallback(
+    (moduleId: ModuleId) => layout.selectCenterTabForFocusedPane(moduleId),
+    [layout],
+  );
+
+  return {
+    openCenterSplit,
+    selectCenterTabForFocusedPane,
+    setActiveTab,
+    setActiveViewportMainModule,
+    setFocusedCenterPane,
+    setViewportCompanion,
+    swapViewportSplit,
+    togglePanel,
+    toggleViewportSplitPlacement,
+  } as const;
 }
 
 export function useLayoutSelector<T>(

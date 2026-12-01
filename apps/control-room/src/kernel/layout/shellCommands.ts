@@ -86,6 +86,96 @@ function pendingFormUnavailableReason(
     : "Inspector pending-form registry is unavailable in this shell.";
 }
 
+interface SplitCommandInput {
+  availableModuleIds?: readonly string[];
+  companionModuleId?: string;
+}
+
+function readSplitCommandInput(ctx: CommandContext): SplitCommandInput {
+  const raw = ctx.input;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  const record = raw as Record<string, unknown>;
+  const companionModuleId =
+    typeof record.companionModuleId === "string" &&
+    record.companionModuleId.trim().length > 0
+      ? record.companionModuleId.trim()
+      : undefined;
+  const availableModuleIds = Array.isArray(record.availableModuleIds)
+    ? record.availableModuleIds
+        .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+        .map((id) => id.trim())
+    : undefined;
+  return {
+    ...(availableModuleIds && availableModuleIds.length > 0
+      ? { availableModuleIds }
+      : {}),
+    ...(companionModuleId ? { companionModuleId } : {}),
+  };
+}
+
+interface SplitOpenPlanReady {
+  availableModuleIds: readonly string[];
+  companionModuleId?: string;
+  ok: true;
+}
+
+interface SplitOpenPlanUnavailable {
+  ok: false;
+  reason: string;
+}
+
+function resolveSplitOpenPlan(
+  ctx: CommandContext,
+): SplitOpenPlanReady | SplitOpenPlanUnavailable {
+  if (!ctx.layout) {
+    return { ok: false, reason: "Workspace layout is unavailable." };
+  }
+  const { availableModuleIds, companionModuleId } = readSplitCommandInput(ctx);
+  const registeredModuleIds =
+    availableModuleIds ??
+    ctx.modules?.forSlot("viewport-main").map((manifest) => manifest.id);
+
+  if (!registeredModuleIds || registeredModuleIds.length === 0) {
+    return {
+      ok: false,
+      reason: "No secondary center surface is available for split view.",
+    };
+  }
+
+  const active = ctx.layout.get().activeViewportMainModuleId;
+  if (companionModuleId !== undefined) {
+    if (
+      companionModuleId === active ||
+      !registeredModuleIds.includes(companionModuleId)
+    ) {
+      return {
+        ok: false,
+        reason: "Requested split surface is unavailable.",
+      };
+    }
+    return {
+      availableModuleIds: registeredModuleIds,
+      companionModuleId,
+      ok: true,
+    };
+  }
+
+  const hasDistinctPartner = registeredModuleIds.some((id) => id !== active);
+  if (!hasDistinctPartner) {
+    return {
+      ok: false,
+      reason: "No secondary center surface is available for split view.",
+    };
+  }
+
+  return {
+    availableModuleIds: registeredModuleIds,
+    ok: true,
+  };
+}
+
 export const SHELL_COMMANDS: CommandContribution[] = [
   {
     id: "workspace.theme-toggle",
@@ -174,6 +264,173 @@ export const SHELL_COMMANDS: CommandContribution[] = [
     isActive: () => getWorkspaceFullscreen(),
     run: () => {
       toggleWorkspaceFullscreen();
+      return { status: "completed" };
+    },
+  },
+  // ── Center split-screen commands (ADR 0090) ───────────────────────────────
+  {
+    id: "workspace.split-beside",
+    title: "Split Right",
+    group: "layout",
+    category: "View",
+    scope: "global",
+    isEnabled: (ctx) => resolveSplitOpenPlan(ctx).ok,
+    disabledReason: (ctx) => {
+      const plan = resolveSplitOpenPlan(ctx);
+      return plan.ok ? null : plan.reason;
+    },
+    isActive: (ctx) =>
+      ctx.layout?.get().viewportCompanion?.placement === "beside",
+    run: (ctx) => {
+      const plan = resolveSplitOpenPlan(ctx);
+      if (!plan.ok || !ctx.layout) {
+        return {
+          message: plan.ok ? "Workspace layout is unavailable." : plan.reason,
+          status: "failed",
+        };
+      }
+      ctx.layout.openCenterSplit(
+        "beside",
+        plan.companionModuleId,
+        plan.availableModuleIds,
+      );
+      if (!ctx.layout.get().viewportCompanion) {
+        return {
+          message: "No secondary center surface is available for split view.",
+          status: "failed",
+        };
+      }
+      ctx.layout.setFocusedSlot("viewport-main");
+      return { status: "completed" };
+    },
+  },
+  {
+    id: "workspace.split-below",
+    title: "Split Down",
+    group: "layout",
+    category: "View",
+    scope: "global",
+    isEnabled: (ctx) => resolveSplitOpenPlan(ctx).ok,
+    disabledReason: (ctx) => {
+      const plan = resolveSplitOpenPlan(ctx);
+      return plan.ok ? null : plan.reason;
+    },
+    isActive: (ctx) =>
+      ctx.layout?.get().viewportCompanion?.placement === "below",
+    run: (ctx) => {
+      const plan = resolveSplitOpenPlan(ctx);
+      if (!plan.ok || !ctx.layout) {
+        return {
+          message: plan.ok ? "Workspace layout is unavailable." : plan.reason,
+          status: "failed",
+        };
+      }
+      ctx.layout.openCenterSplit(
+        "below",
+        plan.companionModuleId,
+        plan.availableModuleIds,
+      );
+      if (!ctx.layout.get().viewportCompanion) {
+        return {
+          message: "No secondary center surface is available for split view.",
+          status: "failed",
+        };
+      }
+      ctx.layout.setFocusedSlot("viewport-main");
+      return { status: "completed" };
+    },
+  },
+  {
+    id: "workspace.split-swap",
+    title: "Swap Split Panes",
+    group: "layout",
+    category: "View",
+    scope: "global",
+    isEnabled: (ctx) => Boolean(ctx.layout?.get().viewportCompanion),
+    disabledReason: (ctx) => {
+      if (!ctx.layout) return "Workspace layout is unavailable.";
+      return ctx.layout.get().viewportCompanion
+        ? null
+        : "Open split view to swap panes.";
+    },
+    isActive: (ctx) => Boolean(ctx.layout?.get().viewportCompanion?.reversed),
+    run: (ctx) => {
+      if (!ctx.layout) {
+        return {
+          message: "Workspace layout is unavailable.",
+          status: "failed",
+        };
+      }
+      if (!ctx.layout.get().viewportCompanion) {
+        return {
+          message: "Open split view to swap panes.",
+          status: "failed",
+        };
+      }
+      ctx.layout.swapViewportSplit();
+      ctx.layout.setFocusedSlot("viewport-main");
+      return { status: "completed" };
+    },
+  },
+  {
+    id: "workspace.split-flip",
+    title: "Flip Split Orientation",
+    group: "layout",
+    category: "View",
+    scope: "global",
+    isEnabled: (ctx) => Boolean(ctx.layout?.get().viewportCompanion),
+    disabledReason: (ctx) => {
+      if (!ctx.layout) return "Workspace layout is unavailable.";
+      return ctx.layout.get().viewportCompanion
+        ? null
+        : "Open split view to flip orientation.";
+    },
+    run: (ctx) => {
+      if (!ctx.layout) {
+        return {
+          message: "Workspace layout is unavailable.",
+          status: "failed",
+        };
+      }
+      if (!ctx.layout.get().viewportCompanion) {
+        return {
+          message: "Open split view to flip orientation.",
+          status: "failed",
+        };
+      }
+      ctx.layout.toggleViewportSplitPlacement();
+      ctx.layout.setFocusedSlot("viewport-main");
+      return { status: "completed" };
+    },
+  },
+  {
+    id: "workspace.split-close",
+    title: "Close Split View",
+    group: "layout",
+    category: "View",
+    scope: "global",
+    isEnabled: (ctx) => Boolean(ctx.layout?.get().viewportCompanion),
+    disabledReason: (ctx) => {
+      if (!ctx.layout) return "Workspace layout is unavailable.";
+      return ctx.layout.get().viewportCompanion
+        ? null
+        : "Split view is not open.";
+    },
+    run: (ctx) => {
+      if (!ctx.layout) {
+        return {
+          message: "Workspace layout is unavailable.",
+          status: "failed",
+        };
+      }
+      if (!ctx.layout.get().viewportCompanion) {
+        return {
+          message: "Split view is not open.",
+          status: "failed",
+        };
+      }
+      ctx.layout.setViewportCompanion(null);
+      ctx.layout.setFocusedSlot("viewport-main");
       return { status: "completed" };
     },
   },
