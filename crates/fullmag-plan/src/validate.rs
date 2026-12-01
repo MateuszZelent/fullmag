@@ -774,7 +774,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
     enable_vortex_core: bool,
     errors: &mut Vec<String>,
 ) {
-    let allowed_fields = [
+    let allowed_snapshot_fields = [
         "m",
         "H_ex",
         "H_demag",
@@ -786,6 +786,8 @@ pub(crate) fn validate_executable_outputs_with_mtj(
         "H_rotated_dmi",
         "H_mel",
         "H_therm",
+    ];
+    let allowed_field_only_outputs = [
         "FrozenSpins",
         "frozen_spins",
         "eden_ex",
@@ -870,7 +872,8 @@ pub(crate) fn validate_executable_outputs_with_mtj(
             OutputIR::Field { name, .. }
             | OutputIR::FieldAuto { name, .. }
             | OutputIR::FieldResolvedAuto { name, .. } => {
-                if !allowed_fields.contains(&name.as_str())
+                if !allowed_snapshot_fields.contains(&name.as_str())
+                    && !allowed_field_only_outputs.contains(&name.as_str())
                     && !mechanical_fields.contains(&name.as_str())
                     && !(enable_oersted && name == "H_oe")
                     && !(enable_antenna_field && name == "H_ant")
@@ -998,7 +1001,7 @@ pub(crate) fn validate_executable_outputs_with_mtj(
             OutputIR::Snapshot {
                 field, component, ..
             } => {
-                if !allowed_fields.contains(&field.as_str())
+                if !allowed_snapshot_fields.contains(&field.as_str())
                     && !mechanical_fields.contains(&field.as_str())
                     && !(enable_oersted && field == "H_oe")
                     && !(enable_antenna_field && field == "H_ant")
